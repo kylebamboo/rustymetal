@@ -137,17 +137,25 @@ impl GgufWeight {
         let m_shape = [n, m_row];
         let q_elems = validate_shape(&q_shape)?;
         let m_elems = if m_row == 0 { 0 } else { validate_shape(&m_shape)? };
+        let q_dt = format.qs_dtype();
         let m_dt = format.meta_dtype();
-        crate::alloc::check_buffer_bytes(crate::alloc::bucket(q_elems.saturating_mul(4)))?;
+        crate::alloc::check_buffer_bytes(crate::alloc::bucket(q_elems.saturating_mul(q_dt.size())))?;
         crate::alloc::check_buffer_bytes(crate::alloc::bucket(m_elems.saturating_mul(m_dt.size())))?;
-        let mut qs_mem = HostMem::zeroed(q_elems * 4)?;
+        let mut qs_mem = HostMem::zeroed(q_elems * q_dt.size())?;
         let mut meta_mem = if m_row == 0 { None } else { Some(HostMem::zeroed(m_elems * m_dt.size())?) };
-        repack_rows_into(format, raw, n, k, &mut qs_mem.as_mut_slice::<u32>()[..q_elems], meta_mem.as_mut(), m_elems, parallel)?;
+        if q_dt == Dtype::F16 {
+            let dst = &mut qs_mem.as_mut_slice::<u16>()[..q_elems];
+            for (d, &src) in dst.iter_mut().zip(raw.as_chunks::<2>().0) {
+                *d = u16::from_le_bytes(src);
+            }
+        } else {
+            repack_rows_into(format, raw, n, k, &mut qs_mem.as_mut_slice::<u32>()[..q_elems], meta_mem.as_mut(), m_elems, parallel)?;
+        }
         if let Some(scales) = scales {
             let mm = meta_mem.as_mut().ok_or_else(|| invalid("NVFP4: no meta plane".into()))?;
             reference::gguf::apply_nvfp4_scales(&mut mm.as_mut_slice::<u32>()[..m_elems], n, k, scales).map_err(invalid)?;
         }
-        let qs = Array::from_storage(Arc::new(Storage::from_host_mem(qs_mem)?), Dtype::U32, &q_shape, 0, device)?;
+        let qs = Array::from_storage(Arc::new(Storage::from_host_mem(qs_mem)?), q_dt, &q_shape, 0, device)?;
         // an interleaved weight has no meta plane: its header words are in `qs`, and kernels bind the same array twice
         let meta = match meta_mem {
             Some(mm) => Array::from_storage(Arc::new(Storage::from_host_mem(mm)?), m_dt, &m_shape, 0, device)?,
@@ -160,7 +168,7 @@ impl GgufWeight {
     /// words are the file's, so a mapped file serves as the weight without a copy). `qs` is `[N, qs_per_row(K)]`.
     pub(crate) fn from_file_words(format: GgufFormat, shape: Vec<usize>, qs: Array) -> GgufWeight {
         debug_assert!(format.verbatim());
-        let bytes = qs.size() * 4;
+        let bytes = qs.size() * qs.dtype().size();
         let mut w = GgufWeight::new(format, shape, qs.clone(), qs);
         w.ext = Some(Box::new(Ext { rows: None, _mapped: Some(Arc::new(crate::alloc::MappedViewGuard::new(bytes))) }));
         w
@@ -193,16 +201,17 @@ impl GgufWeight {
         self.qs.device()
     }
 
-    /// The aligned planes `(qs U32 [N, qs_per_row(K)], meta [N, meta_per_row(K)])`. For a planar format
-    /// `qs` is `[N, K/per_word]` and meta is F16 `d` for Q8_0 and IQ4_NL (plus 16-bit metadata for MXFP4,
-    /// IQ1_*, TQ*, Q1_0, Q2_0 and PTQ1_0), U32 words otherwise (layouts: `reference::gguf::repack`).
+    /// The aligned planes `(qs [N, qs_per_row(K)], meta [N, meta_per_row(K)])`. `qs` has dtype
+    /// [`GgufFormat::qs_dtype`] (`Dtype::F16` raw 16-bit bit-carrier for verbatim Q6_K; `Dtype::U32`
+    /// otherwise). For a planar format `qs` is `[N, K/per_word]` and meta is F16 `d` for Q8_0 and
+    /// IQ4_NL (plus 16-bit metadata for MXFP4, IQ1_*, TQ*, Q1_0, Q2_0 and PTQ1_0), U32 words otherwise
+    /// (layouts: `reference::gguf::repack`).
     ///
     /// An interleaved format ([`GgufFormat::interleaved`]: Q4_K, Q5_K, Q6_K and Q4_0) has one array per row:
-    /// `qs` is `[N, qs_per_row(K)]` (for Q4_K / Q5_K / Q6_K, per super-block the 4 / 12 / 21 header words then
-    /// the 32 quant words; e.g. Q5_K: the file's 16 header bytes, 8 words of fifth bits; Q6_K: `d`, 4 scale words,
-    /// 16 words of high 2-bit pairs; for Q4_0, pair-interleaved 9 words per two 32-element blocks: word 0 holds
-    /// both f16 `d`, then 4 quant words per block, or 5 words for an odd last block) and the returned `meta` is
-    /// the same array again (no second copy; kernels bind it as both planes).
+    /// `qs` is `[N, qs_per_row(K)]` (Q4_K: 36 `u32` words = the file's 144 bytes verbatim; Q5_K: 12 header +
+    /// 32 quant `u32` words = 176 bytes; Q6_K: 105 `u16` elements in a `Dtype::F16` carrier = the file's 210
+    /// bytes verbatim; Q4_0: pair-interleaved 9 words per two 32-element blocks, or 5 words for an odd last
+    /// block) and the returned `meta` is the same array again (no second copy; kernels bind it as both planes).
     /// Code that transforms the planes row-wise must transform it once and use [`Self::distinct_planes`] for lists.
     ///
     /// A [`GgufWeight::try_split_expert_rows`] view has no planes of its own: the first call copies its rows into
@@ -264,8 +273,15 @@ impl GgufWeight {
         for &rows in sizes {
             let qs3 = q3.try_slice(1, first, first + rows)?;
             first += rows;
-            let view = ExpertRows { stride: n, qs3, flat: Arc::new(OnceLock::new()) };
-            parts.push(GgufWeight { format: self.format, shape: vec![e, rows, self.cols()].into_boxed_slice(), qs: self.qs.clone(), meta: self.meta.clone(), ext: Some(Box::new(Ext { rows: Some(view), _mapped: self.ext.as_ref().and_then(|e| e._mapped.clone()) })) });
+            if !(qs3.offset() * qs3.dtype().size()).is_multiple_of(4) {
+                // 2-byte carrier (`Q6_K`) with odd row prefix and odd K/256: fall back to a
+                // contiguous owned copy so Metal `set_buffer` stays 4-byte aligned.
+                let flat = qs3.try_contiguous()?.try_reshape(&[e * rows, self.qs.shape()[1]])?;
+                parts.push(GgufWeight::new(self.format, vec![e, rows, self.cols()], flat.clone(), flat));
+            } else {
+                let view = ExpertRows { stride: n, qs3, flat: Arc::new(OnceLock::new()) };
+                parts.push(GgufWeight { format: self.format, shape: vec![e, rows, self.cols()].into_boxed_slice(), qs: self.qs.clone(), meta: self.meta.clone(), ext: Some(Box::new(Ext { rows: Some(view), _mapped: self.ext.as_ref().and_then(|e| e._mapped.clone()) })) });
+            }
         }
         Ok(parts)
     }
@@ -333,7 +349,12 @@ impl GgufWeight {
         if self.shape.len() != 2 || start >= end || end > self.rows() {
             return Err(invalid(format!("GGUF slice_rows {start}..{end} out of range for {:?}", self.shape)));
         }
-        let qs = self.qs.try_slice(0, start, end)?;
+        let qs_s = self.qs.try_slice(0, start, end)?;
+        let qs = if (qs_s.offset() * qs_s.dtype().size()).is_multiple_of(4) {
+            qs_s
+        } else {
+            Array::op(Prim::Copy, qs_s.dtype(), qs_s.shape().to_vec(), qs_s.device(), vec![qs_s])?
+        };
         let meta_s = if self.format.interleaved() { qs.clone() } else { self.meta.try_slice(0, start, end)? };
         let meta = if (meta_s.offset() * meta_s.dtype().size()).is_multiple_of(4) {
             meta_s

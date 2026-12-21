@@ -78,7 +78,7 @@ fn q6_k_known_block() {
     let raw = q6k_block(|e| (e % 64) as u8, sc, 0x3800);
     assert_eq!(raw.len(), 210);
     let p = repack(GgufFormat::Q6K, &raw, 1, 256).unwrap();
-    assert_eq!((p.qs.len(), p.meta.len()), (32 + Q6K_META, 0)); // interleaved: header words, then quants
+    assert_eq!((p.qs.len(), p.meta.len()), (105, 0)); // verbatim 210-byte super-block as 105 u16 elements
     for e in 0..256 {
         let want = 0.5 * sc[e / 16] as f32 * ((e % 64) as f32 - 32.0); // exact here
         assert_eq!(dequant_at(GgufFormat::Q6K, Dtype::F32, &p, 256, 0, e), want, "e {e}");
@@ -145,14 +145,13 @@ fn plane_sizes_and_ids() {
             GgufFormat::Q5_0
             | GgufFormat::Q4_0 // a lone block takes the 5-word tail row
             | GgufFormat::Q3K
-            | GgufFormat::Q6K
             | GgufFormat::IQ3XXS
             | GgufFormat::IQ3S
             | GgufFormat::IQ2XS
             | GgufFormat::IQ2S => 2,
             _ => 0,
         };
-        assert_eq!(4 * p.qs.len() + f.meta_dtype().size() * p.meta.len(), f.block_bytes() + pad, "{f:?}");
+        assert_eq!(f.qs_dtype().size() * p.qs.len() + f.meta_dtype().size() * p.meta.len(), f.block_bytes() + pad, "{f:?}");
         assert_eq!(GgufFormat::from_ggml_type(f.ggml_type()), Some(f));
         assert!(k.is_multiple_of(f.per_word() * 2) && (f.block_elems() == 32 || f.per_word() <= 16), "{f:?}");
     }
@@ -196,8 +195,9 @@ fn mxfp4_small_scales_keep_normal_results() {
     assert_eq!(mxfp4_value(255, 3), f32::INFINITY);
 }
 
-/// Q4_K is `verbatim`: the repacked `qs` is the file's bytes as little-endian words (rows back to back), which is
-/// what lets a mapped file serve as the weight; no other format claims it, and `verbatim` implies `interleaved`.
+/// Q4_K and Q6_K are `verbatim`: the repacked `qs` is the file's bytes (little-endian `u32` words for Q4_K,
+/// little-endian `u16` elements for Q6_K, rows back to back), which is what lets a mapped file serve as the weight;
+/// no other format claims it, and `verbatim` implies `interleaved`.
 #[test]
 fn q4k_qs_is_the_files_bytes() {
     let raw: Vec<u8> = (0..2 * 144).map(|i| (i * 37 + 11) as u8).collect();
@@ -205,9 +205,21 @@ fn q4k_qs_is_the_files_bytes() {
     let words: Vec<u32> = raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     assert_eq!(p.qs, words);
     assert!(p.meta.is_empty());
+
+    let raw6: Vec<u8> = (0..3 * 210).map(|i| (i * 53 + 7) as u8).collect();
+    let p6 = repack(GgufFormat::Q6K, &raw6, 3, 256).unwrap();
+    let u16s: Vec<u32> = raw6.as_chunks::<2>().0.iter().map(|c| u32::from(u16::from_le_bytes(*c))).collect();
+    assert_eq!(p6.qs, u16s);
+    assert!(p6.meta.is_empty());
+    assert_eq!(GgufFormat::Q6K.qs_dtype(), Dtype::F16);
+    assert_eq!(GgufFormat::Q6K.k_of_qs_row(105), Some(256));
+    assert_eq!(GgufFormat::Q6K.k_of_qs_row(104), None);
+    assert_eq!(GgufFormat::Q6K.k_of_qs_row(53), None);
+
     for f in GgufFormat::ALL {
-        assert_eq!(f.verbatim(), f == GgufFormat::Q4K, "{f:?}");
+        assert_eq!(f.verbatim(), matches!(f, GgufFormat::Q4K | GgufFormat::Q6K), "{f:?}");
         assert!(!f.verbatim() || f.interleaved());
+        assert_eq!(f.qs_dtype(), if f == GgufFormat::Q6K { Dtype::F16 } else { Dtype::U32 }, "{f:?}");
     }
 }
 

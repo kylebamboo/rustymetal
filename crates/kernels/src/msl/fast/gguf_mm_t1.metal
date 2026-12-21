@@ -175,7 +175,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
             const ulong wi = T1QL<F>::at(col, k_seg, p.k);
             constexpr uint W_PER_SEG = 16u / F::PER;
             uint ws[W_PER_SEG];
-            t1_load_seg_words_shared<W_PER_SEG>(QS, wi, ws);
+            t1_load_seg_words_shared<F, W_PER_SEG>(QS, wi, ws);
             _Pragma("unroll") for (uint jj = 0; jj < W_PER_SEG; ++jj) {
                 const typename F::Meta mw = F::word(seg_m, jj);
                 F::deq_word_half4(ws[jj], mw, &smem.ab.Bs[b_n][(b_sh << 4u) + jj * F::PER]);
@@ -324,7 +324,7 @@ template <typename T, typename F>
             const ulong wi = T1QL<F>::at(col_w, k_seg, p.k);
             constexpr uint W_PER_SEG = 16u / F::PER;
             uint ws[W_PER_SEG];
-            t1_load_seg_words_shared<W_PER_SEG>(QS, wi, ws);
+            t1_load_seg_words_shared<F, W_PER_SEG>(QS, wi, ws);
             _Pragma("unroll") for (uint jj = 0; jj < W_PER_SEG; ++jj) {
                 const typename F::Meta mw = F::word(seg_m, jj);
                 const uint dst = (b_sh << 4u) + jj * F::PER;
@@ -480,7 +480,7 @@ template <typename T, typename F>
             const ulong wi = T1QL<F>::at(col, k_seg, p.k);
             constexpr uint W_PER_SEG = 16u / F::PER;
             uint ws[W_PER_SEG];
-            t1_load_seg_words_shared<W_PER_SEG>(QS, wi, ws);
+            t1_load_seg_words_shared<F, W_PER_SEG>(QS, wi, ws);
             _Pragma("unroll") for (uint jj = 0; jj < W_PER_SEG; ++jj) {
                 const typename F::Meta mw = F::word(seg_m, jj);
                 const uint dst = (b_sh << 4u) + jj * F::PER;

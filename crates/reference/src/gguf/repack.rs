@@ -49,7 +49,7 @@ pub fn repack_into_slices(
         }
         mi += 1;
     };
-    use pack::{pack8_lo_hi, pack16_2bit, pack16_q4, pack32_q4k, pack_s};
+    use pack::{pack16_q4, pack32_q4k, pack_s};
     for blk in raw.chunks_exact(fmt.block_bytes()) {
         match fmt {
             GgufFormat::Q8_0 => {
@@ -83,35 +83,12 @@ pub fn repack_into_slices(
                 qi += 44;
             }
             GgufFormat::Q6K => {
-                // interleaved: the 21 header words (`d`, 4 scale words, 16 words of high 2-bit pairs), then the
-                // 32 quant words (no meta plane)
-                let (ql, qh, sc) = (&blk[..128], &blk[128..192], &blk[192..208]);
-                qs_out[qi] = le16(&blk[208..]);
-                for w in 0..4 {
-                    qs_out[qi + 1 + w] = le32(&sc[4 * w..]);
+                // Verbatim 210-byte super-blocks as 105 little-endian u16 values (zero-extended
+                // in `qs_out`), matching the file mapping's 2-byte-aligned F16 carrier layout.
+                for u in 0..105 {
+                    qs_out[qi + u] = le16(&blk[2 * u..]);
                 }
-                for h in 0..2 {
-                    let qh_h = &qh[32 * h..32 * h + 32];
-                    for t in 0..4 {
-                        let sh = 2 * t as u32;
-                        qs_out[qi + 5 + 8 * h + 2 * t] = pack16_2bit(&qh_h[0..16], sh);
-                        qs_out[qi + 5 + 8 * h + 2 * t + 1] = pack16_2bit(&qh_h[16..32], sh);
-                    }
-                }
-                for h in 0..2 {
-                    let c0 = &ql[64 * h..64 * h + 32];
-                    let c1 = &ql[64 * h + 32..64 * h + 64];
-                    let base = qi + 21 + 16 * h;
-                    for j in 0..4 {
-                        let (l0, h0) = pack8_lo_hi(&c0[8 * j..8 * j + 8]);
-                        let (l1, h1) = pack8_lo_hi(&c1[8 * j..8 * j + 8]);
-                        qs_out[base + j] = l0;
-                        qs_out[base + 4 + j] = l1;
-                        qs_out[base + 8 + j] = h0;
-                        qs_out[base + 12 + j] = h1;
-                    }
-                }
-                qi += 53;
+                qi += 105;
             }
             GgufFormat::Q3K => {
                 push_meta(le16(&blk[108..]));

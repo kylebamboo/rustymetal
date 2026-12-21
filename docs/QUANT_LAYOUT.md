@@ -1,21 +1,23 @@
 # Quantised weight row layout (Q4_K, Q5_K, Q6_K and Q4_0 interleaved)
 
-Q4_K, Q5_K, Q6_K and Q4_0 weights (and only those) are stored as **one `u32` array per row**: per 256-element super-block
-the header words followed by the 32 quant words (the nibble-split words of `reference::gguf::repack`, except Q4_K,
-whose quants are the file's own bytes: see "Q4_K is the file's bytes"):
+Q4_K, Q5_K, Q6_K and Q4_0 weights (and only those) are stored as **one array per row** (`u32` for Q4_K / Q5_K / Q4_0;
+raw 16-bit `Dtype::F16` carrier for Q6_K, 2 bytes per element, never passed to float arithmetic): per 256-element
+super-block the file's bytes verbatim for Q4_K and Q6_K, or the header words followed by the 32 quant words for Q5_K:
 
-| type | header words | block | bytes | planar layout it replaces |
+| type | layout per super-block | elements / block | bytes | planar layout it replaces |
 |---|---|---|---|---|
-| Q4_K | 4: `d \| dmin << 16`, 12 packed scale / min bytes, verbatim from the file | 36 words | 144 (the file's) | QS plane + 16-byte META per block |
-| Q5_K | 12: the Q4_K header, then 8 words of fifth bits (word `j`: element `i` of sub-block `j` at bit `i`) | 44 words | 176 (the file's) | QS plane + 48-byte META per block |
-| Q6_K | 21: `d` (f16, zero-extended), 4 words of int8 scales, 16 words of high 2-bit pairs (element `e` of 16 at bits `2e`) | 53 words | 212 (file 210; the planar planes were already 212) | QS plane + 84-byte META per block |
+| Q4_K | verbatim: 4 header words (`d \| dmin << 16`, 12 scale/min bytes), then 32 quant words (`u32`) | 36 `u32` | 144 (the file's) | QS plane + 16-byte META per block |
+| Q5_K | 12 header words (Q4_K header + 8 words of fifth bits), then 32 quant words (`u32`) | 44 `u32` | 176 (the file's) | QS plane + 48-byte META per block |
+| Q6_K | verbatim: `ql[128]`, `qh[64]`, `scales[16]`, `d` (`f16`) as 105 LE `u16`s (`Dtype::F16` raw bit-carrier) | 105 `u16` | 210 (the file's) | QS plane + 84-byte META per block (was 212 B repacked) |
 
 Q4_0 is the exception to "per 256-element super-block": its row is made of pairs of 32-element blocks, 9 words per
-64 elements (see "Q4_0" below). Q6_K's 53-word block is only 4-byte aligned, so its kernels load through `packed_uint2/4` (the 16-byte
-loads of the other formats were replaced by packed loads too: measured identical for Q4_0 and Q8_0).
-`GgufFormat::interleaved()` names the property (`GgufFormat::verbatim()`: the words are the file's bytes, Q4_K only); `qs_per_row(k)` / `k_of_qs_row(words)` convert between K and
-the row width. The `meta` plane does not exist: `GgufWeight::planes()` returns `qs` twice (the same `Array`,
-no second copy) and every kernel binds that one buffer as both QS and META.
+64 elements (see "Q4_0" below). Q6_K's 210-byte (105-`ushort`) block is 2-byte aligned, so its kernels read through
+`packed_ushort2/4` (`RxQRead<RxGgufQ6K>` / `T1QRead<T1GgufQ6K>`), while the 4-byte-word formats keep `packed_uint2/4`.
+`GgufFormat::interleaved()` names the single-array property (`GgufFormat::verbatim()`: the stored bytes are the file's
+bytes, Q4_K and Q6_K); `GgufFormat::qs_dtype()` returns `Dtype::F16` for Q6_K and `Dtype::U32` for all other formats;
+`qs_per_row(k)` / `k_of_qs_row(elems)` convert between K and the row width. The `meta` plane does not exist:
+`GgufWeight::planes()` returns `qs` twice (the same `Array`, no second copy) and every kernel binds that one buffer
+as both QS and META.
 
 Why: a decode matvec of the previous planar layout read each row from two address streams (the QS plane and
 the 16-byte header plane). With the header next to its quants each row is one contiguous stream, and the
@@ -38,11 +40,18 @@ kernel loads both halves instead. The gathered MoE kernels offset expert `e` by 
 row-range view of a larger stack (`GgufWeight::try_split_expert_rows`: the gate and up halves of a fused
 `ffn_gate_up_exps` in place), `e * N` otherwise.
 
-Q5_K (176 bytes) and Q6_K (212 words-bytes against the file's 210) are not the file's bytes: their fifth bits and high
-pairs are repacked into header words and their quants nibble-split, so they stay repacked copies. A mapped Q6_K
-would need a layout whose rows are the file's 210-byte blocks (`ql[128]`, `qh[64]`, `scales[16]`, `d`): kernels reading
-unaligned blocks (a block is only 2-byte aligned) with the 2-bit high pairs extracted from `qh` per element. Mistral
-Small 4's `down_exps` (31 GB) are Q6_K, so that path is what its remaining copied bytes wait on.
+Q6_K rows are also the file's rows verbatim: 105 little-endian `u16`s (210 bytes: `ql[128]`, `qh[64]`, `scales[16]`,
+`d`) per super-block, stored in a `Dtype::F16` 16-bit bit-carrier (zero new `Dtype` variant; viewed in place via
+`FileImage::u16_view` whenever the tensor starts on a 4-byte boundary inside a window, with odd-row slices /
+`try_split_expert_rows` falling back to an owned contiguous copy when `(offset * 2) % 4 != 0`). `RxGgufQ6K` and
+`T1GgufQ6K` have `PER = 4` (matching Q4_K) and carry `(d * sc, qh16, nibble_shift)` in `Meta`, with `RxQRead<RxGgufQ6K>`
+/ `T1QRead<T1GgufQ6K>` performing 2-byte-aligned `packed_ushort2/4` loads so every generic T2 and T1 dense/MoE template
+stays structurally unchanged and every T2 hash in `tests/quant_layout.rs` stays bit-identical (0-ULP). The T1 decode
+kernel (`msl/fast/gguf_q6k_t1.metal`) uses a quarter-per-lane, zero-shuffle `packed_ushort4` schedule over the 105-`ushort`
+super-block (eliminating `t1_q6k_hi_nibbles` and `simd_shuffle`).
+
+Q5_K (176 bytes) is not yet the file's bytes: its fifth bits are repacked into header words and its quants nibble-split,
+so it stays a repacked copy.
 
 ## Design: change the stored layout for every consumer (not a Fast-only copy)
 
@@ -61,8 +70,8 @@ untouched, so every T2 result is bit-identical (pinned below).
 | `reference::gguf` (`repack_into_slices`, `dequant_f32`, `Planes`) | Q4_K writes/reads the interleaved row; `meta_per_row` is 0 |
 | `GgufWeight` (`from_blocks`, `try_slice_rows`, `try_take_rows`, `from_planes`, `distinct_planes`) | one array; slicing is a row view of it, gather/stack touch it once |
 | `Linear::fuse` (fused QKV, gate/up), MoE expert stacks, DoRA/LoRA merge, abliterate export, MTP weight lists | stack / slice / evaluate `qs` once; row views of `qs` serve both bindings |
-| T2 kernels (`gguf.metal`: dequantise, tiled matmul, transposed matmul, matvec, MoE gather) | `RxQL<F>::at` gives the quant word index (specialised for `RxGgufQ4K`, `RxGgufQ5K`, `RxGgufQ6K`); `RxGgufQ4K` / `Q5K` / `Q6K::meta` and `::seg` read the header at the block base (stride 36 / 44 / 53 words); the fast segment paths `rx_gguf_seg_q4_k` / `rx_gguf_seg_q6_k` of `gguf_qmv.metal` likewise |
-| T1 kernels (`gguf_mm_t1`, `moe_mm_t1`, `*_qmv_t1`, bucket MoE) | `T1QL<F>::at` (`T1QL<T1GgufQ4K / Q5K / Q6K>`); `T1GgufQ4K / Q5K / Q6K::seg` and `load_sb` at the block base; the weight-word loaders `t1_load_seg_words`, `t1_load_seg_words_shared` and `t1_moe_load_seg_words` read `packed_uint2/4` (a 53-word Q6_K block is only 4-byte aligned) |
+| T2 kernels (`gguf.metal`: dequantise, tiled matmul, transposed matmul, matvec, MoE gather) | `RxQL<F>::at` gives the quant index (4-byte word index for `u32` formats; `ushort` index for verbatim `RxGgufQ6K`, stride 105 `ushort`s); `RxQRead<F>` specialises 2-byte-aligned `packed_ushort2` loads for `RxGgufQ6K`; `RxGgufQ4K` / `Q5K` / `Q6K::meta` and `::seg` read the block header (stride 36 / 44 words, 105 `ushort`s); the fast segment paths `rx_gguf_seg_q4_k` / `rx_gguf_seg_q6_k` of `gguf_qmv.metal` likewise |
+| T1 kernels (`gguf_mm_t1`, `moe_mm_t1`, `*_qmv_t1`, bucket MoE) | `T1QL<F>::at` (`T1QL<T1GgufQ4K / Q5K / Q6K>`); `T1QRead<F>` dispatches `packed_uint2/4` for 4-byte formats and `packed_ushort2/4` for verbatim 105-`ushort` `T1GgufQ6K`; `T1GgufQ4K / Q5K / Q6K::seg` and `load_sb` read the block header; `gguf_q6k_t1.metal` uses the quarter-per-lane zero-shuffle `packed_ushort4` schedule |
 | CPU executors (`eval/quant.rs`, `moe/cpu.rs`) and the K derivations (`grad.rs`, `moe/vjp.rs`, `array/quant.rs`) | `k_of_qs_row`; the CPU reads the header from `qs` |
 | Other formats | unchanged (planes), see "Types not ported" |
 
