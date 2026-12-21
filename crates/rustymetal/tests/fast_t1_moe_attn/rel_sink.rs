@@ -160,3 +160,118 @@ fn t1_rel_sink_decode_d256_alignment_gate_falls_back_cleanly() {
         }
     }
 }
+
+/// Head-grouped `BK=2` split-K decode across GQA ratios `G in {1, 2, 4, 8, 12}` (including
+/// `G % G_BLK != 0` tail groups for `G_BLK = 8/4/2`), `Tq in {1, 2, 4}`, `extent in {1, 128}`,
+/// and all 5 Q/KV dtype pairings, checking both accuracy vs T2 exact and 0-ULP repeat-run
+/// GPU determinism (`to_bits()`).
+#[test]
+fn t1_rel_sink_decode_head_groups_tails_and_tq_match_t2_exact() {
+    // (b, hkv, g_ratio, d, tq, tk, window, extent)
+    let cases = [
+        (1usize, 2usize, 1usize, 64usize, 1usize, 195usize, 0u32, 1usize),
+        (2, 2, 2, 64, 2, 261, 128, 128),
+        (1, 2, 4, 64, 4, 333, 0, 128),
+        (1, 2, 8, 64, 1, 515, 0, 1),
+        (1, 2, 12, 64, 2, 259, 131, 128),
+        (1, 2, 1, 128, 1, 197, 0, 1),
+        (1, 2, 2, 128, 2, 263, 128, 128),
+        (1, 2, 12, 128, 4, 201, 0, 1),
+        (1, 2, 1, 256, 1, 135, 0, 1),
+        (1, 2, 3, 256, 2, 141, 64, 128),
+    ];
+    for (b, hkv, g_ratio, d, tq, tk, window, extent) in cases {
+        let h = hkv * g_ratio;
+        let offset = (tk - tq) as u32;
+        let q_vals: Vec<f32> = (0..b * h * tq * d).map(|i| ((i as f32) * 0.031 + 0.1).sin() * 0.85).collect();
+        let k_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.047 - 0.2).cos() * 0.85).collect();
+        let v_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.061 + 0.05).sin() * 0.7).collect();
+        let rt_vals: Vec<f32> = (0..b * h * tq * (extent + 1)).map(|i| ((i as f32) * 0.23).sin() * 1.4 - 0.4).collect();
+        for (q_dt, kv_dt, tol) in [
+            (Dtype::F32, Dtype::F32, 3e-3),
+            (Dtype::F16, Dtype::F16, 4e-3),
+            (Dtype::BF16, Dtype::BF16, 2e-2),
+            (Dtype::F32, Dtype::F16, 4e-3),
+            (Dtype::F32, Dtype::BF16, 2e-2),
+        ] {
+            let q = Array::from_slice(&q_vals, &[b, h, tq, d], Device::Gpu).unwrap().try_astype(q_dt).unwrap();
+            let k = Array::from_slice(&k_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let v = Array::from_slice(&v_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let rt = Array::from_slice(&rt_vals, &[b, h, tq, extent + 1], Device::Gpu).unwrap();
+
+            let fast1 = try_fast_rel_sink_attention(&q, &k, &v, &rt, tk, offset, window, extent).unwrap();
+            let fast2 = try_fast_rel_sink_attention(&q, &k, &v, &rt, tk, offset, window, extent).unwrap();
+            assert_eq!(
+                fast1.to_bits().unwrap(),
+                fast2.to_bits().unwrap(),
+                "non-deterministic GPU bits G={g_ratio} D={d} Tq={tq} Tk={tk} {q_dt:?}/{kv_dt:?}"
+            );
+            let fast = fast1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let exact = try_rel_sink_attention(&q, &k, &v, &rt, tk, offset, window, extent)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            check_close(
+                &fast,
+                &exact,
+                tol,
+                tol,
+                &format!("rel-sink G={g_ratio} D={d} Tq={tq} Tk={tk} win={window} ext={extent} {q_dt:?}/{kv_dt:?}"),
+            );
+        }
+    }
+}
+
+/// 8k-context multi-split decode (`Tk = 8192` & odd `Tk = 8191`, `extent = 1` gpt-oss & `extent = 128`
+/// Inkling 2, full + SWA-128 + odd window) matching T2 exact with 0-ULP repeat-run determinism.
+#[test]
+fn t1_rel_sink_decode_8k_context_odd_vis_and_determinism() {
+    // (hkv, g_ratio, d, tk, window, extent)
+    let cases = [
+        (2usize, 8usize, 64usize, 8192usize, 0u32, 1usize),
+        (2, 8, 64, 8192, 0, 128),
+        (2, 8, 64, 8192, 128, 1),
+        (2, 8, 64, 8191, 0, 1),
+        (2, 12, 64, 8191, 131, 128),
+        (1, 6, 128, 4097, 0, 128),
+    ];
+    for (hkv, g_ratio, d, tk, window, extent) in cases {
+        let (b, tq, h) = (1usize, 1usize, hkv * g_ratio);
+        let offset = (tk - 1) as u32;
+        let q_vals: Vec<f32> = (0..b * h * tq * d).map(|i| ((i as f32) * 0.019 + 0.3).sin() * 0.7).collect();
+        let k_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.013 - 0.1).cos() * 0.7).collect();
+        let v_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.029 + 0.2).sin() * 0.6).collect();
+        let rt_vals: Vec<f32> = (0..b * h * tq * (extent + 1)).map(|i| ((i as f32) * 0.17).sin() * 1.2 - 0.5).collect();
+
+        for (q_dt, kv_dt, tol) in [(Dtype::F32, Dtype::BF16, 2e-2), (Dtype::F16, Dtype::F16, 5e-3)] {
+            let q = Array::from_slice(&q_vals, &[b, h, tq, d], Device::Gpu).unwrap().try_astype(q_dt).unwrap();
+            let k = Array::from_slice(&k_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let v = Array::from_slice(&v_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let rt = Array::from_slice(&rt_vals, &[b, h, tq, extent + 1], Device::Gpu).unwrap();
+
+            let fast1 = try_fast_rel_sink_attention(&q, &k, &v, &rt, tk, offset, window, extent).unwrap();
+            let fast2 = try_fast_rel_sink_attention(&q, &k, &v, &rt, tk, offset, window, extent).unwrap();
+            assert_eq!(
+                fast1.to_bits().unwrap(),
+                fast2.to_bits().unwrap(),
+                "8k non-deterministic GPU bits G={g_ratio} D={d} Tk={tk} win={window} ext={extent} {q_dt:?}/{kv_dt:?}"
+            );
+            let fast = fast1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let exact = try_rel_sink_attention(&q, &k, &v, &rt, tk, offset, window, extent)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            check_close(
+                &fast,
+                &exact,
+                tol,
+                tol,
+                &format!("8k rel-sink G={g_ratio} D={d} Tk={tk} win={window} ext={extent} {q_dt:?}/{kv_dt:?}"),
+            );
+        }
+    }
+}

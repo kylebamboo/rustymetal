@@ -87,6 +87,8 @@ pub(crate) fn encode_rel_sink_gpu(
                 && is_row_major(q.shape(), q.strides())
                 && is_row_major(rt.shape(), rt.strides())
                 && matches!(d, 64 | 128 | 256)
+                && hkv > 0
+                && h.is_multiple_of(hkv)
                 && ((tq >= T1_FLASH_MIN_TQ && ctx.caps.simdgroup_f16_f32)
                     || (tq <= REL_DECODE_MAX_TQ
                         && k.offset().is_multiple_of(ept)
@@ -155,9 +157,21 @@ fn encode_decode(
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
     let d = params.d as usize;
+    let b = params.b as usize;
+    let h = params.h as usize;
+    let hkv = params.hkv as usize;
+    let tq = params.tq as usize;
+    let g_blk = match d {
+        64 => 8usize,
+        128 => 4usize,
+        _ => 2usize,
+    };
+    let g_tiles = (h / hkv).div_ceil(g_blk);
+    let groups = b * hkv * tq * g_tiles;
     let vis = if params.window > 0 { tk.min(params.window as usize) } else { tk };
-    // about 1024 threadgroups (a simdgroup walks its keys one after the other, so the split count is the parallelism), at least 64 keys per split
-    let splits = (vis / 64).clamp(1, 1024usize.div_ceil(rows.max(1)).clamp(2, 32));
+    // Group query heads sharing `(b, kv_h, qi)` into `G_BLK`-wide tiles (8/4/2 for D=64/128/256),
+    // targeting ~512 threadgroups across the GPU with at least 64 keys per split (up to 64 splits).
+    let splits = (vis / 64).clamp(1, 512usize.div_ceil(groups.max(1)).clamp(2, 64));
     let partials = Arc::new(Storage::alloc(rows * splits * (d + 2) * 4)?);
     let bytes = params.to_bytes();
     let splits32 = splits as u32;
@@ -170,7 +184,7 @@ fn encode_decode(
     enc.set_buffer(4, partials.buffer(), 0);
     enc.set_bytes(5, &bytes);
     enc.set_bytes(6, &splits32.to_ne_bytes());
-    enc.dispatch_threadgroups(MTLSize::new(splits, rows, 1), MTLSize::x(128));
+    enc.dispatch_threadgroups(MTLSize::new(splits, groups, 1), MTLSize::x(128));
     enc.set_pipeline(&*ctx.pipeline(&format!("t1_attn_rel_sink_decode_reduce_{}", node.dtype().name()))?);
     enc.set_buffer(0, partials.buffer(), 0);
     enc.set_buffer(1, out.buffer(), 0);
