@@ -11,10 +11,10 @@ use rustmlx::gguf_quantize::encode as gguf_encode;
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
 use rustmlx::wsp::{
     Gemma4Variant, base_nll_drift_t0, dequantize_gguf_column_3d_t0, gemma4_model_turn_prefix,
-    gguf_row_strides, is_gemma4_rmsnorm_weight, should_mmap_gemma4_text_tensor,
-    summarize_column_audits_t0, verify_column_edit_snr_t0,
+    gguf_row_strides, is_gemma4_rmsnorm_weight, read_safetensors_column_streaming,
+    should_mmap_gemma4_text_tensor, summarize_column_audits_t0, verify_column_edit_snr_t0,
 };
-use rustmlx::{Array, Device, Dtype, json, safetensors};
+use rustmlx::{Array, Device, Dtype, Error, json, safetensors};
 use std::path::Path;
 use std::process::Command;
 use tmp_path::TmpPath;
@@ -418,4 +418,32 @@ fn test_6_edit_delta_snr_and_gguf_3d_row_block_strides() {
     .unwrap();
     assert!(audit_q4_col5.whole_col_snr_db > 20.0, "got {}", audit_q4_col5.whole_col_snr_db);
     assert!(audit_q4_col5.edit_delta_snr_db < 6.0, "got {}", audit_q4_col5.edit_delta_snr_db);
+}
+
+#[test]
+fn verify_quant_checked_strides_and_malformed_safetensors_offsets() {
+    assert!(matches!(
+        gguf_row_strides(GgufFormat::Q8_0, 32, usize::MAX),
+        Err(Error::Format(_))
+    ));
+    let nb = [34usize, 68, usize::MAX];
+    assert!(matches!(
+        dequantize_gguf_column_3d_t0(&[0u8; 68], nb, GgufFormat::Q8_0, 64, 2, 2, 0),
+        Err(Error::Format(_))
+    ));
+
+    let work = TmpPath::dir("wsp-vq-bounds", "work");
+    for (sub, hdr) in [
+        ("inverted", br#"{"w":{"dtype":"BF16","shape":[4,4],"data_offsets":[16,8]}}"#.as_slice()),
+        ("truncated", br#"{"w":{"dtype":"BF16","shape":[4,4],"data_offsets":[0,8]}}"#.as_slice()),
+    ] {
+        let dir = work.join(sub);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut raw = (hdr.len() as u64).to_le_bytes().to_vec();
+        raw.extend_from_slice(hdr);
+        raw.extend_from_slice(&[0u8; 32]);
+        std::fs::write(dir.join("model.safetensors"), raw).unwrap();
+        let res = read_safetensors_column_streaming(&dir, &[("w".into(), 0)], 0);
+        assert!(matches!(res, Err(Error::Format(_))), "{sub}: expected Error::Format, got {res:?}");
+    }
 }

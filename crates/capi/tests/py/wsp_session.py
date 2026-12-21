@@ -37,6 +37,7 @@ def main() -> None:
 
         for bad_call in (
             lambda: sess.locate_down_proj_columns(0, rx.WspTarget.DENSE_MLP, d_res, [1.0, 2.0], [1.0]),
+            lambda: sess.locate_down_proj_columns(1 << 65, rx.WspTarget.DENSE_MLP, d_res),
             lambda: sess.locate_attention_heads(0, d_res, [0.5, 0.5], [0.5]),
             lambda: sess.generate_greedy(prompt, max_new_tokens=-1),
         ):

@@ -319,6 +319,9 @@ rx_status_t rx_wsp_session_new(
     uint64_t max_forwards,
     rx_wsp_session_handle *out_handle
 );
+/* Freeing a session auto-rolls back any uncommitted `rx_wsp_snapshot` frames (edits applied
+ * without an open `rx_wsp_snapshot` frame are retained), bumps the model KV-cache epoch, and
+ * releases the model's single-session WSP lock. */
 rx_status_t rx_wsp_session_free(rx_wsp_session_handle handle);
 rx_status_t rx_wsp_forwards_remaining(rx_wsp_session_handle handle, uint64_t *out_remaining);
 rx_status_t rx_wsp_snapshot(rx_wsp_session_handle handle);
@@ -351,6 +354,8 @@ rx_status_t rx_wsp_locate_attention_heads(
     size_t capacity,
     size_t *out_len
 );
+/* Probes `neg_tokens` and `pos_tokens` MLP activations at `layer` (consumes 2 forwards from the
+ * session budget before running) and returns T0 `f64` differential MoE expert column scores. */
 rx_status_t rx_wsp_locate_moe_expert_columns(
     rx_wsp_session_handle handle,
     size_t layer,

@@ -13,9 +13,11 @@ use crate::wsp::{
     rx_wsp_rollback, rx_wsp_session_free, rx_wsp_session_new, rx_wsp_snapshot,
 };
 use crate::{
-    RX_ERR_BUDGET_EXCEEDED, RX_ERR_INVALID_ARGUMENT, RX_ERR_INVALID_HANDLE, RX_ERR_UNSUPPORTED,
-    RX_OK, rx_array_free, rx_array_size, rx_array_to_bits, rx_last_error,
+    FfiError, RX_ERR_BUDGET_EXCEEDED, RX_ERR_INTERNAL, RX_ERR_INVALID_ARGUMENT,
+    RX_ERR_INVALID_HANDLE, RX_ERR_UNSUPPORTED, RX_OK, llama_models, rx_array_free, rx_array_size,
+    rx_array_to_bits, rx_last_error, wsp_sessions,
 };
+use crate::wsp_util::{ActiveSessionGuard, lock_session};
 use rustmlx::{Array, Device, Dtype, safetensors};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
@@ -266,4 +268,148 @@ fn wsp_capi_handles_pointers_exclusivity_budget_epoch_and_auto_rollback() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     let _ = Dtype::F32;
+}
+
+#[test]
+fn wsp_capi_clean_free_epoch_bump_closed_slot_race_and_unaligned_opts_out() {
+    let dir = make_tmp_dir("closed-race");
+    write_tiny_qwen3(&dir);
+    let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+    let mut model = 0u64;
+    // SAFETY: `c_dir` is a valid C string and `model` is an aligned stack output pointer.
+    unsafe {
+        assert_eq!(rx_model_load_safetensors(c_dir.as_ptr(), 0, &mut model), RX_OK);
+    }
+
+    // 1. Unaligned `out` with `struct_size > V1_SIZE` must NOT write zero-fill bytes before failing.
+    let mut sentinel = [0xAAu8; 64];
+    // SAFETY: Intentionally passing `sentinel.as_mut_ptr().add(1)` (unaligned for `RxWspEditOpts`).
+    unsafe {
+        let unaligned_out = sentinel.as_mut_ptr().add(1).cast::<RxWspEditOpts>();
+        assert_eq!(
+            rx_wsp_edit_opts_default(unaligned_out, RX_WSP_EDIT_OPTS_V1_SIZE + 8),
+            RX_ERR_INVALID_ARGUMENT
+        );
+    }
+    assert!(sentinel.iter().all(|&b| b == 0xAA), "unaligned out buffer was modified");
+
+    // 2. Clean `rx_wsp_session_free` (no edits, no snapshots) unconditionally bumps `epoch` AND
+    //    marks `slot.closed = true` so an in-flight thread with a cloned `Arc` gets `InvalidHandle`.
+    let prompt = [1u32, 3, 5];
+    let mut cache = 0u64;
+    let mut sess = 0u64;
+    // SAFETY: Valid handles and aligned stack output pointers.
+    unsafe {
+        assert_eq!(rx_cache_new(model, &mut cache), RX_OK);
+        assert_eq!(rx_wsp_session_new(model, 4, &mut sess), RX_OK);
+    }
+
+    let cloned_entry = wsp_sessions().get_cloned(sess).ok().unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b_worker = barrier.clone();
+    let entry_worker = cloned_entry.clone();
+    let waiter = std::thread::spawn(move || {
+        // Hold the slot mutex briefly so `rx_wsp_session_free` blocks after `remove`, OR release
+        // right before `free` locks it, then re-lock via `lock_session` after `free` finishes.
+        b_worker.wait();
+        while !entry_worker.lock().unwrap().closed {
+            std::thread::yield_now();
+        }
+        matches!(lock_session(&entry_worker, sess), Err(FfiError::InvalidHandle(_)))
+    });
+    barrier.wait();
+    assert_eq!(rx_wsp_session_free(sess), RX_OK);
+    assert!(waiter.join().unwrap(), "cloned slot after free must reject with InvalidHandle");
+
+    // Pre-free cache must now fail stale due to unconditional epoch bump in `rx_wsp_session_free`.
+    let mut logits = 0u64;
+    // SAFETY: Valid handles and prompt slice; testing stale cache rejection.
+    unsafe {
+        assert_eq!(
+            rx_model_forward(model, cache, prompt.as_ptr(), prompt.len(), true, &mut logits),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(rx_cache_free(cache), RX_OK);
+        assert_eq!(rx_model_free(model), RX_OK);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wsp_capi_poison_recovery_and_active_session_guard_unwind() {
+    let dir = make_tmp_dir("poison-recover");
+    write_tiny_qwen3(&dir);
+    let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+    let mut model = 0u64;
+    // SAFETY: `c_dir` is a valid C string and `model` is an aligned stack output pointer.
+    unsafe {
+        assert_eq!(rx_model_load_safetensors(c_dir.as_ptr(), 0, &mut model), RX_OK);
+    }
+    let model_slot = llama_models().get_cloned(model).ok().unwrap();
+
+    // 1. `ActiveSessionGuard` clears `active_wsp_session` on panic unwind unless disarmed.
+    model_slot.active_wsp_session.store(77, Ordering::SeqCst);
+    let ms_clone = model_slot.clone();
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _g = ActiveSessionGuard::new(ms_clone);
+        panic!("simulated init/rollback panic");
+    }));
+    assert!(unwind.is_err());
+    assert_eq!(model_slot.active_wsp_session.load(Ordering::SeqCst), 0);
+
+    // 2. Poison recovery WITH open snapshot recovers BOTH session mutex and model lock + 0-ULP weights.
+    let prompt = [1u32, 3, 5];
+    let base_bits = forward_bits(model, &prompt);
+    let mut sess = 0u64;
+    let cols = [0usize, 2];
+    // SAFETY: Valid model/session handles and stack slice pointers.
+    unsafe {
+        assert_eq!(rx_wsp_session_new(model, 4, &mut sess), RX_OK);
+        assert_eq!(rx_wsp_snapshot(sess), RX_OK);
+        assert_eq!(rx_wsp_apply_scale_columns(sess, 0, 1, cols.as_ptr(), cols.len(), 0.25), RX_OK);
+    }
+    assert_ne!(forward_bits(model, &prompt), base_bits);
+
+    let entry = wsp_sessions().get_cloned(sess).ok().unwrap();
+    let entry_p = entry.clone();
+    let ms_p = model_slot.clone();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _s = entry_p.lock().unwrap();
+        let _m = ms_p.lock.write().unwrap();
+        panic!("simulated mid-apply panic");
+    }));
+    assert!(entry.is_poisoned() && model_slot.lock.is_poisoned());
+
+    // Rollback unwinds the open snapshot and clears poison on BOTH locks!
+    assert_eq!(rx_wsp_rollback(sess), RX_OK);
+    assert!(!entry.is_poisoned(), "session mutex poison must be cleared after rollback");
+    assert!(!model_slot.lock.is_poisoned(), "model lock poison must be cleared after rollback");
+    let mut rem = 0u64;
+    // SAFETY: Valid session handle and aligned output pointer.
+    unsafe {
+        assert_eq!(rx_wsp_forwards_remaining(sess, &mut rem), RX_OK);
+    }
+    assert_eq!(rem, 4);
+    assert_eq!(forward_bits(model, &prompt), base_bits);
+
+    // 3. Poison WITHOUT open snapshot (`!rolled`) MUST preserve poison on rollback AND free,
+    //    while `free` still releases `active_wsp_session`.
+    let entry_p2 = entry.clone();
+    let ms_p2 = model_slot.clone();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _s = entry_p2.lock().unwrap();
+        let _m = ms_p2.lock.write().unwrap();
+        panic!("simulated panic with no snapshot");
+    }));
+    assert!(entry.is_poisoned() && model_slot.lock.is_poisoned());
+    assert_eq!(rx_wsp_rollback(sess), RX_ERR_INTERNAL);
+    assert_eq!(last_err_str(), "cannot recover poisoned model without an open snapshot");
+    assert!(entry.is_poisoned() && model_slot.lock.is_poisoned());
+
+    assert_eq!(rx_wsp_session_free(sess), RX_OK);
+    assert_eq!(model_slot.active_wsp_session.load(Ordering::SeqCst), 0);
+    assert!(model_slot.lock.is_poisoned(), "free without open snapshot must keep model poisoned");
+
+    assert_eq!(rx_model_free(model), RX_OK);
+    let _ = std::fs::remove_dir_all(&dir);
 }

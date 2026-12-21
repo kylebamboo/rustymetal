@@ -223,8 +223,12 @@ pub fn gguf_row_strides(fmt: GgufFormat, ne0: usize, ne1: usize) -> Result<[usiz
         )));
     }
     let nb0 = fmt.block_bytes();
-    let nb1 = (ne0 / block_elems) * nb0;
-    let nb2 = ne1 * nb1;
+    let nb1 = (ne0 / block_elems)
+        .checked_mul(nb0)
+        .ok_or_else(|| Error::Format("gguf_row_strides: nb1 byte stride overflow".into()))?;
+    let nb2 = ne1
+        .checked_mul(nb1)
+        .ok_or_else(|| Error::Format("gguf_row_strides: nb2 byte stride overflow".into()))?;
     Ok([nb0, nb1, nb2])
 }
 
@@ -251,7 +255,11 @@ pub fn dequantize_gguf_column_3d_t0(
     let nb0 = nb[0];
     let mut out = Vec::with_capacity(d_model);
     for row in 0..d_model {
-        let blk_off = expert * nb[2] + row * nb[1] + blk_idx * nb0;
+        let blk_off = expert
+            .checked_mul(nb[2])
+            .and_then(|a| row.checked_mul(nb[1]).and_then(|b| a.checked_add(b)))
+            .and_then(|ab| blk_idx.checked_mul(nb0).and_then(|c| ab.checked_add(c)))
+            .ok_or_else(|| Error::Format("gguf block offset overflow".into()))?;
         let end = blk_off
             .checked_add(nb0)
             .ok_or_else(|| Error::Format("gguf block offset overflow".into()))?;
@@ -303,16 +311,33 @@ pub fn read_gguf_column_streaming(
 
     let io_err = |e: std::io::Error| Error::Io(format!("{}: {e}", gguf_path.display()));
     let mut file = std::fs::File::open(gguf_path).map_err(io_err)?;
-    let data_base = gguf.header().data_start + info.offset;
+    let data_base = gguf
+        .header()
+        .data_start
+        .checked_add(info.offset)
+        .ok_or_else(|| Error::Format("gguf data_base offset overflow".into()))?;
 
     if let Some(dt) = info.ty.dtype() {
         let esz = dt.size();
-        let nb1 = d_ff * esz;
-        let nb2 = if info.dims.len() == 3 { d_model * nb1 } else { 0 };
+        let nb1 = d_ff
+            .checked_mul(esz)
+            .ok_or_else(|| Error::Format("gguf float row stride overflow".into()))?;
+        let nb2 = if info.dims.len() == 3 {
+            d_model
+                .checked_mul(nb1)
+                .ok_or_else(|| Error::Format("gguf float expert stride overflow".into()))?
+        } else {
+            0
+        };
         let mut elem_buf = [0u8; 4];
         let mut out = Vec::with_capacity(d_model);
         for row in 0..d_model {
-            let off = data_base + expert * nb2 + row * nb1 + col * esz;
+            let off = expert
+                .checked_mul(nb2)
+                .and_then(|a| row.checked_mul(nb1).and_then(|b| a.checked_add(b)))
+                .and_then(|ab| col.checked_mul(esz).and_then(|c| ab.checked_add(c)))
+                .and_then(|rel| data_base.checked_add(rel))
+                .ok_or_else(|| Error::Format("gguf float element offset overflow".into()))?;
             file.seek(SeekFrom::Start(off as u64)).map_err(io_err)?;
             file.read_exact(&mut elem_buf[..esz]).map_err(io_err)?;
             let raw = if esz == 4 {
@@ -341,7 +366,12 @@ pub fn read_gguf_column_streaming(
     let mut blk_buf = vec![0u8; nb[0]];
     let mut out = Vec::with_capacity(d_model);
     for row in 0..d_model {
-        let off = data_base + expert * nb[2] + row * nb[1] + blk_idx * nb[0];
+        let off = expert
+            .checked_mul(nb[2])
+            .and_then(|a| row.checked_mul(nb[1]).and_then(|b| a.checked_add(b)))
+            .and_then(|ab| blk_idx.checked_mul(nb[0]).and_then(|c| ab.checked_add(c)))
+            .and_then(|rel| data_base.checked_add(rel))
+            .ok_or_else(|| Error::Format("gguf block file offset overflow".into()))?;
         file.seek(SeekFrom::Start(off as u64)).map_err(io_err)?;
         file.read_exact(&mut blk_buf).map_err(io_err)?;
         let planes = repack(fmt, &blk_buf, 1, block_elems).map_err(Error::Format)?;
@@ -428,12 +458,21 @@ pub fn read_safetensors_column_streaming(
         let offsets = entry
             .get("data_offsets")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| Error::Format(format!("{name:?}: missing data_offsets")))?;
-        let begin = offsets
-            .first()
-            .and_then(|v| v.as_u64())
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| Error::Format(format!("{name:?}: missing or invalid data_offsets")))?;
+        let begin = offsets[0]
+            .as_u64()
             .and_then(|u| usize::try_from(u).ok())
-            .ok_or_else(|| Error::Format(format!("{name:?}: bad data_offsets")))?;
+            .ok_or_else(|| Error::Format(format!("{name:?}: bad data_offsets[0]")))?;
+        let end = offsets[1]
+            .as_u64()
+            .and_then(|u| usize::try_from(u).ok())
+            .ok_or_else(|| Error::Format(format!("{name:?}: bad data_offsets[1]")))?;
+        if end < begin {
+            return Err(Error::Format(format!(
+                "{name:?}: data_offsets end {end} < begin {begin}"
+            )));
+        }
 
         let (n_exp, d_model, d_ff) = match shape.as_slice() {
             &[r, c] => (1usize, r, c),
@@ -451,13 +490,35 @@ pub fn read_safetensors_column_streaming(
         }
 
         let esz = dt.size();
-        let data_base = 8usize + hdr_len + begin;
-        let expert_stride = if shape.len() == 3 { d_model * d_ff * esz } else { 0 };
-        let row_stride = d_ff * esz;
+        let row_stride = d_ff
+            .checked_mul(esz)
+            .ok_or_else(|| Error::Format(format!("{name:?}: row_stride overflow")))?;
+        let mat_bytes = d_model
+            .checked_mul(row_stride)
+            .ok_or_else(|| Error::Format(format!("{name:?}: matrix byte size overflow")))?;
+        let need_bytes = n_exp
+            .checked_mul(mat_bytes)
+            .ok_or_else(|| Error::Format(format!("{name:?}: tensor byte size overflow")))?;
+        if end - begin < need_bytes {
+            return Err(Error::Format(format!(
+                "{name:?}: data_offsets span {} < required {need_bytes} bytes",
+                end - begin
+            )));
+        }
+        let data_base = 8usize
+            .checked_add(hdr_len)
+            .and_then(|h| h.checked_add(begin))
+            .ok_or_else(|| Error::Format(format!("{name:?}: data_base offset overflow")))?;
+        let expert_stride = if shape.len() == 3 { mat_bytes } else { 0 };
         let mut elem_buf = [0u8; 4];
         let mut out = Vec::with_capacity(d_model);
         for row in 0..d_model {
-            let off = data_base + expert * expert_stride + row * row_stride + col * esz;
+            let off = expert
+                .checked_mul(expert_stride)
+                .and_then(|a| row.checked_mul(row_stride).and_then(|b| a.checked_add(b)))
+                .and_then(|ab| col.checked_mul(esz).and_then(|c| ab.checked_add(c)))
+                .and_then(|rel| data_base.checked_add(rel))
+                .ok_or_else(|| Error::Format(format!("{name:?}: element file offset overflow")))?;
             file.seek(SeekFrom::Start(off as u64)).map_err(io_err)?;
             file.read_exact(&mut elem_buf[..esz]).map_err(io_err)?;
             let raw = if esz == 4 {
