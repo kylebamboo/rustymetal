@@ -98,6 +98,8 @@ fn schemes() -> Vec<(&'static str, Scaling)> {
         ("llama3", llama3(8.0, 1.0, 4.0, 8192.0)),
         ("llama3-odd", llama3(6.0, 1.5, 5.0, 6000.0)),
         ("yarn", yarn(4.0, 32768.0, 32.0, 1.0, true, reference::rope::yarn_mscale(4.0, 1.0))),
+        // Ternary-Bonsai-1.7B-Q2_0_g64: factor 4 from an 8192 trained context, beta 32/1
+        ("yarn-bonsai", yarn(4.0, 8192.0, 32.0, 1.0, true, reference::rope::yarn_mscale(4.0, 1.0))),
         ("yarn-odd", yarn(5.0, 3000.0, 24.0, 1.5, true, reference::rope::yarn_mscale(5.0, 1.0))),
         // beta_fast == beta_slow, untruncated: lo == hi (the 0.001 guard)
         ("yarn-degenerate", yarn(2.0, 2048.0, 4.0, 4.0, false, 1.0)),

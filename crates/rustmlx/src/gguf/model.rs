@@ -40,7 +40,7 @@ impl Gguf {
         // Llama 4, Gemma 4 and a plain llama file's divisors load their rope_freqs themselves
         let rs_check = if llama_divisors.is_some() || matches!(mc.arch, Arch::Llama4 | Arch::Gemma4) {
             RopeScaling { freq_factors: false, ..mc.rope_scaling.clone() }
-        } else if matches!(mc.arch, Arch::Llama | Arch::DeepSeek2 | Arch::Glm5Next | Arch::GptOss)
+        } else if matches!(mc.arch, Arch::Llama | Arch::DeepSeek2 | Arch::Glm5Next | Arch::GptOss | Arch::Qwen3)
             && mc.rope_scaling.kind.as_deref() == Some("yarn")
         {
             // Keep `scale_linear` and `freq_factors` intact so unsupported combined scaling is still rejected.
