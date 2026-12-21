@@ -166,6 +166,24 @@ pub fn resolve_checkpoint_every(explicit: Option<usize>, grad_checkpoint: bool, 
     explicit.unwrap_or(usize::from(grad_checkpoint || low_mem))
 }
 
+/// Build the post-load Phase B preflight [`Need`](rustmlx::preflight::Need) using the resolved
+/// `checkpoint_every` interval (`is_dpo: false`).
+pub(crate) fn phase_b_need(
+    model: &LlamaModel,
+    cfg: &LoraConfig,
+    checkpoint_every: usize,
+    seq_len: usize,
+    batch: usize,
+) -> Result<rustmlx::preflight::Need> {
+    let mem_est = estimate_memory_for(model, cfg, checkpoint_every, TrainShape { seq_len, batch, is_dpo: false })?;
+    Ok(rustmlx::preflight::Need {
+        base_weight_bytes: mem_est.resident_base_weight_bytes,
+        trainable_state_bytes: mem_est.master_and_optim_bytes.saturating_add(mem_est.grad_and_accum_bytes),
+        activation_bytes: mem_est.activation_bytes.saturating_add(mem_est.logit_bytes),
+        pool_bytes: mem_est.pool_bytes,
+    })
+}
+
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
@@ -368,7 +386,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if use_ia3 && cfg.use_dora {
         return Err(rustmlx::Error::InvalidArgument("--ia3 and --dora are mutually exclusive".into()));
     }
-    let mem_est = estimate_memory(&model, &cfg, 0)?;
+    let mem_est = estimate_memory(&model, &cfg, checkpoint_every)?;
     let mode_tag = if use_ia3 {
         "IA3"
     } else {
@@ -421,13 +439,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         std::process::exit(2);
     }
     let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
-    let mem_est = estimate_memory_for(&model, &cfg, 0, TrainShape { seq_len: max_seq, batch, is_dpo: false })?;
-    let need_b = rustmlx::preflight::Need {
-        base_weight_bytes: mem_est.resident_base_weight_bytes,
-        trainable_state_bytes: mem_est.master_and_optim_bytes.saturating_add(mem_est.grad_and_accum_bytes),
-        activation_bytes: mem_est.activation_bytes.saturating_add(mem_est.logit_bytes),
-        pool_bytes: mem_est.pool_bytes,
-    };
+    let need_b = phase_b_need(&model, &cfg, checkpoint_every, max_seq, batch)?;
     rustmlx::preflight::run_with_facts(&need_b, &facts, skip_preflight, false)?;
 
     let adapter = if use_ia3 {
