@@ -218,12 +218,19 @@ fn wsp_capi_handles_pointers_exclusivity_budget_epoch_and_auto_rollback() {
         let jstr = std::str::from_utf8(&jbuf[..jlen]).unwrap();
         assert!(jstr.contains("blk.0.ffn_down.weight"));
 
-        // Hard forward budget = 1: first generate succeeds, second returns RX_ERR_BUDGET_EXCEEDED (7)!
+        // Hard forward budget = 1: invalid out_tokens pointer must fail BEFORE consuming budget,
+        // then first valid generate succeeds and second returns RX_ERR_BUDGET_EXCEEDED (7)!
         let mut rem = 99u64;
         assert_eq!(rx_wsp_forwards_remaining(sess, &mut rem), RX_OK);
         assert_eq!(rem, 1);
-        let mut out_toks = [0u32; 4];
         let mut out_len = 0usize;
+        assert_eq!(
+            rx_wsp_generate_greedy(sess, prompt.as_ptr(), prompt.len(), 4, std::ptr::null(), 0, std::ptr::null_mut(), 4, &mut out_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(rx_wsp_forwards_remaining(sess, &mut rem), RX_OK);
+        assert_eq!(rem, 1);
+        let mut out_toks = [0u32; 4];
         assert_eq!(
             rx_wsp_generate_greedy(sess, prompt.as_ptr(), prompt.len(), 4, std::ptr::null(), 0, out_toks.as_mut_ptr(), 4, &mut out_len),
             RX_OK

@@ -147,16 +147,20 @@ fn wsp_cli_auto_deloop_and_verify_quant_end_to_end() {
     let model_dir = work.join("model");
     let out_dir = work.join("out");
     let prompts = work.join("prompts.txt");
+    let corpus = work.join("corpus.txt");
     write_tiny_qwen3_with_tokenizer(&model_dir);
     std::fs::write(&prompts, "a b c\nd e f\n").unwrap();
+    std::fs::write(&corpus, "a b c d e f g h\n").unwrap();
 
-    // 1. Run `rustmlx wsp auto-deloop` with budget 10 on synthetic model -> writes valid edits.json.
+    // 1. Run `rustmlx wsp auto-deloop` with budget 10 + corpus on synthetic model -> writes valid edits.json.
     let run = run_wsp(&[
         "auto-deloop",
         "--model",
         model_dir.to_str().unwrap(),
         "--prompts",
         prompts.to_str().unwrap(),
+        "--corpus",
+        corpus.to_str().unwrap(),
         "--budget",
         "10",
         "--max-new-tokens",
@@ -176,6 +180,9 @@ fn wsp_cli_auto_deloop_and_verify_quant_end_to_end() {
     assert_eq!(doc.get("schema_version").unwrap().as_u64(), Some(1));
     assert_eq!(doc.get("budget").unwrap().as_u64(), Some(10));
     assert!(doc.get("forwards_used").unwrap().as_u64().unwrap() <= 10);
+    let guards = doc.get("guards").unwrap();
+    assert!(guards.get("base_nll_drift").is_some());
+    assert!(guards.get("accepted").is_some());
 
     // 2. End-to-end `rustmlx wsp verify-quant` on real synthetic BF16 safetensors + Q8_0 GGUF.
     let (d_model, d_ff) = (16usize, 64usize);
@@ -242,6 +249,61 @@ fn wsp_cli_auto_deloop_and_verify_quant_end_to_end() {
     assert!(vq_doc.get("median_delta_cosine").unwrap().as_f64().unwrap() >= 0.97);
     assert_eq!(vq_doc.get("outlier_flagged").unwrap(), &json::Json::Bool(false));
     assert_eq!(vq_doc.get("passed").unwrap(), &json::Json::Bool(true));
+
+    // 3. End-to-end 3D MoE `verify-quant` (`experts.down_proj.weight` + 3D `blk.0.ffn_down_exps.weight`).
+    let mut w3_base = vec![0.0_f32; 2 * d_model * d_ff];
+    for exp in 0..2usize {
+        for r in 0..d_model {
+            w3_base[(exp * d_model + r) * d_ff] = -0.80_f32;
+            w3_base[(exp * d_model + r) * d_ff + 5] = 0.50_f32 + 0.01_f32 * (r as f32);
+        }
+    }
+    let mut w3_new = w3_base.clone();
+    for r in 0..d_model {
+        w3_new[(d_model + r) * d_ff + 5] += if r % 2 == 0 { 0.048_f32 } else { -0.044_f32 };
+    }
+    let moe_base_dir = work.join("moe_base_bf16");
+    let moe_edit_dir = work.join("moe_edit_bf16");
+    std::fs::create_dir_all(&moe_base_dir).unwrap();
+    std::fs::create_dir_all(&moe_edit_dir).unwrap();
+    let ab3 = Array::from_slice(&w3_base, &[2, d_model, d_ff], Device::Cpu).unwrap().astype(Dtype::BF16);
+    let ae3 = Array::from_slice(&w3_new, &[2, d_model, d_ff], Device::Cpu).unwrap().astype(Dtype::BF16);
+    safetensors::save(moe_base_dir.join("model.safetensors"), &[("model.layers.0.experts.down_proj.weight", &ab3)], &[]).unwrap();
+    safetensors::save(moe_edit_dir.join("model.safetensors"), &[("model.layers.0.experts.down_proj.weight", &ae3)], &[]).unwrap();
+    let write_q8_moe_gguf = |path: &Path, vals: &[f32]| {
+        let qbytes = gguf_encode(GgmlType::Q8_0, vals, d_ff, 1, None).unwrap();
+        let md = vec![("general.architecture".into(), Value::String("gemma4".into()))];
+        let spec = TensorSpec { name: "blk.0.ffn_down_exps.weight".into(), ty: GgmlType::Q8_0, dims: vec![d_ff, d_model, 2] };
+        let mut w = GgufWriter::new(std::fs::File::create(path).unwrap(), &md, vec![spec]).unwrap();
+        w.write_tensor(&qbytes).unwrap();
+        w.finish().unwrap();
+    };
+    let moe_base_gguf = work.join("moe_base.gguf");
+    let moe_edit_gguf = work.join("moe_edit.gguf");
+    write_q8_moe_gguf(&moe_base_gguf, &w3_base);
+    write_q8_moe_gguf(&moe_edit_gguf, &w3_new);
+    let moe_edits = work.join("moe_edits.json");
+    std::fs::write(
+        &moe_edits,
+        r#"{"targets":[{"layer":0,"expert":1,"target_kind":"moe_down_parallel","gguf_tensor_name":"blk.0.ffn_down_exps.weight","col_indices":[5]}]}"#,
+    )
+    .unwrap();
+    let vq3 = run_wsp(&[
+        "verify-quant",
+        "--base-bf16",
+        moe_base_dir.to_str().unwrap(),
+        "--edited-bf16",
+        moe_edit_dir.to_str().unwrap(),
+        "--edits",
+        moe_edits.to_str().unwrap(),
+        "--base-gguf",
+        moe_base_gguf.to_str().unwrap(),
+        "--edited-gguf",
+        moe_edit_gguf.to_str().unwrap(),
+    ]);
+    assert!(vq3.status.success(), "3D verify-quant failed: {}", String::from_utf8_lossy(&vq3.stderr));
+    let vq3_doc = json::parse_bytes(&vq3.stdout).unwrap();
+    assert_eq!(vq3_doc.get("passed").unwrap(), &json::Json::Bool(true));
 }
 
 /// Direct port of `reference_wsp_t0_contracts::test_5_double_diff_nll_drift_gemma4_channel_tag_and_loader_filter`

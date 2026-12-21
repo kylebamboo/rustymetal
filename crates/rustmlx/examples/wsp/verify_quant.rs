@@ -14,23 +14,26 @@ use rustmlx::{Device, Error, Result};
 fn hf_candidates_for_gguf(gguf_name: &str, layer: usize, expert: Option<usize>) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     let e = expert.unwrap_or(0);
+    let prefixes = ["", "model.", "model.language_model.", "language_model.model."];
     if gguf_name.ends_with(".ffn_down.weight") {
-        for p in ["model", "model.language_model", "language_model.model"] {
-            out.push((format!("{p}.layers.{layer}.mlp.down_proj.weight"), 0));
+        for p in prefixes {
+            out.push((format!("{p}layers.{layer}.mlp.down_proj.weight"), 0));
         }
     } else if gguf_name.ends_with(".attn_output.weight") {
-        for p in ["model", "model.language_model", "language_model.model"] {
-            out.push((format!("{p}.layers.{layer}.self_attn.o_proj.weight"), 0));
+        for p in prefixes {
+            out.push((format!("{p}layers.{layer}.self_attn.o_proj.weight"), 0));
         }
     } else if gguf_name.ends_with(".ffn_down_shexp.weight") {
-        for p in ["model", "model.language_model", "language_model.model"] {
-            out.push((format!("{p}.layers.{layer}.mlp.shared_expert.down_proj.weight"), 0));
+        for p in prefixes {
+            out.push((format!("{p}layers.{layer}.mlp.shared_expert.down_proj.weight"), 0));
         }
     } else if gguf_name.ends_with(".ffn_down_exps.weight") {
-        for p in ["model", "model.language_model", "language_model.model"] {
-            out.push((format!("{p}.layers.{layer}.experts.down_proj"), e));
-            out.push((format!("{p}.layers.{layer}.mlp.experts.down_proj"), e));
-            out.push((format!("{p}.layers.{layer}.mlp.experts.{e}.down_proj.weight"), 0));
+        for p in prefixes {
+            out.push((format!("{p}layers.{layer}.experts.down_proj"), e));
+            out.push((format!("{p}layers.{layer}.experts.down_proj.weight"), e));
+            out.push((format!("{p}layers.{layer}.mlp.experts.down_proj"), e));
+            out.push((format!("{p}layers.{layer}.mlp.experts.down_proj.weight"), e));
+            out.push((format!("{p}layers.{layer}.mlp.experts.{e}.down_proj.weight"), 0));
         }
     }
     out.push((gguf_name.to_string(), e));

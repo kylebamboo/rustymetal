@@ -4,15 +4,17 @@
 
 use super::{AutoDeloopArgs, EditKind, TargetKind};
 use rustmlx::json::{self, Json};
-use rustmlx::nn::{FeedForward, LlamaModel, Mixer};
-use rustmlx::steer::MlpActivationKind;
+use rustmlx::moe::Experts;
+use rustmlx::nn::{FeedForward, Linear, LlamaModel, Mixer};
+use rustmlx::steer::{AttentionWeightsTap, MlpActivationKind};
 use rustmlx::tokenizer::Tokenizer;
 use rustmlx::wsp::{
     ColumnTarget, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE, EditOp, ExpertTarget,
     LoopConfig, LoopReport, MineConfig, Rollout, RouterDriftConfig, TensorTarget,
-    WeightEditSession, check_kl_guard_t0, check_loop_rate_guard, check_ppl_guard_t0,
-    check_wsp_supported, detect_loop, locate_attention_heads, locate_down_proj_columns,
-    locate_moe_expert_columns, mine_contrastive_spans, moe_router_drift_t0,
+    WeightEditSession, base_nll_drift_from_slices_t0, check_kl_guard_t0, check_loop_rate_guard,
+    check_ppl_guard_t0, check_wsp_supported, detect_loop, locate_attention_heads,
+    locate_down_proj_columns, locate_moe_expert_columns, mine_contrastive_spans,
+    moe_router_drift_t0,
 };
 use rustmlx::{Dtype, Error, Result};
 use std::path::Path;
@@ -60,6 +62,70 @@ fn load_prompt_lines(path: &Path) -> Result<Vec<String>> {
     Ok(lines)
 }
 
+fn check_config_not_quantized(model_dir: &Path) -> Result<()> {
+    let cfg_path = model_dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Ok(());
+    }
+    let raw = std::fs::read(&cfg_path)
+        .map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
+    let root = json::parse_bytes(&raw)?;
+    let has_q = |j: &Json| {
+        j.get("quantization").is_some_and(|v| !v.is_null())
+            || j.get("quantization_config").is_some_and(|v| !v.is_null())
+    };
+    if has_q(&root) || root.get("text_config").is_some_and(has_q) {
+        return Err(Error::Unsupported(
+            "WSP requires dense float F32/F16/BF16 safetensors; quantized checkpoints are not supported".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_dense_float_weights(model: &LlamaModel) -> Result<()> {
+    let bad = || -> Error {
+        Error::Unsupported(
+            "WSP requires dense float F32/F16/BF16 weights; quantized models are not supported".into(),
+        )
+    };
+    if model.config.quantization.is_some() {
+        return Err(bad());
+    }
+    let is_dense_lin = |l: &Linear| matches!(l, Linear::Dense { w, .. } if w.dtype().is_float());
+    let is_dense_exp = |e: &Experts| matches!(e, Experts::Dense { w } if w.dtype().is_float());
+    for blk in &model.layers {
+        if let Mixer::Attention(a) = &blk.mixer
+            && !is_dense_lin(&a.o)
+        {
+            return Err(bad());
+        }
+        match &blk.mlp {
+            FeedForward::Dense(mlp) if !is_dense_lin(&mlp.down) => return Err(bad()),
+            FeedForward::Moe(moe) => {
+                if !is_dense_exp(&moe.down) {
+                    return Err(bad());
+                }
+                if let Some(sh) = &moe.shared
+                    && !is_dense_lin(&sh.mlp.down)
+                {
+                    return Err(bad());
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(g4) = &model.gemma4 {
+        for gl in &g4.layers {
+            if let Some(moe) = &gl.moe
+                && !is_dense_exp(&moe.down_exps)
+            {
+                return Err(bad());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn has_moe_layers(model: &LlamaModel) -> bool {
     model.layers.iter().any(|b| matches!(b.mlp, FeedForward::Moe(_)))
         || model
@@ -68,38 +134,76 @@ fn has_moe_layers(model: &LlamaModel) -> bool {
             .is_some_and(|g4| g4.layers.iter().any(|l| l.moe.is_some()))
 }
 
+fn row_nll_t0(row: &[f32], tgt: usize) -> Result<f64> {
+    if tgt >= row.len() {
+        return Err(Error::InvalidArgument(format!("token id {tgt} >= vocab {}", row.len())));
+    }
+    let mut mx = f64::NEG_INFINITY;
+    for &x in row {
+        let xf = f64::from(x);
+        if xf > mx {
+            mx = xf;
+        }
+    }
+    let mut sum_exp = 0.0_f64;
+    for &x in row {
+        sum_exp += reference::rope::exp_f64(f64::from(x) - mx);
+    }
+    let lse = mx + reference::rope::ln_f64(sum_exp);
+    Ok(lse - f64::from(row[tgt]))
+}
+
+/// Single teacher-forced forward returning `(prompt_last_logits, per_token_nlls)`.
+fn eval_kl_and_nlls(model: &LlamaModel, seq: &[u32], prompt_len: usize) -> Result<(Vec<f32>, Vec<f64>)> {
+    let logits = model
+        .forward(seq, &mut model.new_cache(), false)?
+        .try_astype(Dtype::F32)?
+        .to_vec()?;
+    let v = model.config.vocab_size;
+    let kl_pos = prompt_len.saturating_sub(1).min(seq.len().saturating_sub(1));
+    let kl_logits = logits[kl_pos * v..(kl_pos + 1) * v].to_vec();
+    let n_pos = seq.len().saturating_sub(1);
+    let mut nlls = Vec::with_capacity(n_pos);
+    for pos in 0..n_pos {
+        nlls.push(row_nll_t0(&logits[pos * v..(pos + 1) * v], seq[pos + 1] as usize)?);
+    }
+    Ok((kl_logits, nlls))
+}
+
 fn eval_mean_nll(model: &LlamaModel, tokens: &[u32]) -> Result<f64> {
     if tokens.len() < 2 {
         return Ok(0.0);
     }
-    let logits = model
-        .forward(&tokens[..tokens.len() - 1], &mut model.new_cache(), false)?
-        .try_astype(Dtype::F32)?
-        .to_vec()?;
-    let v = model.config.vocab_size;
-    let n_pos = tokens.len() - 1;
+    let (_, nlls) = eval_kl_and_nlls(model, tokens, 1)?;
     let mut sum_nll = 0.0_f64;
-    for pos in 0..n_pos {
-        let row = &logits[pos * v..(pos + 1) * v];
-        let tgt = tokens[pos + 1] as usize;
-        if tgt >= v {
-            return Err(Error::InvalidArgument(format!("token id {tgt} >= vocab {v}")));
-        }
-        let mut mx = f64::NEG_INFINITY;
-        for &x in row {
-            let xf = f64::from(x);
-            if xf > mx {
-                mx = xf;
+    for &x in &nlls {
+        sum_nll += x;
+    }
+    Ok(sum_nll / (nlls.len() as f64))
+}
+
+fn mean_nonsink_head_mass_t0(tap: &AttentionWeightsTap) -> Result<Vec<f64>> {
+    let &[h, q, tk] = tap.weights.shape() else {
+        return Err(Error::InvalidArgument("expected 3D [H, Q, T_k] attention tap".into()));
+    };
+    let vals = tap.weights.try_astype(Dtype::F32)?.to_vec()?;
+    if q == 0 || tk == 0 {
+        return Ok(vec![0.0; h]);
+    }
+    let skip_sink = usize::from(tap.key_offset == 0 && tk > 1);
+    let inv_q = 1.0_f64 / (q as f64);
+    let mut out = vec![0.0_f64; h];
+    for head in 0..h {
+        let mut s = 0.0_f64;
+        for qi in 0..q {
+            let row = &vals[(head * q + qi) * tk..(head * q + qi + 1) * tk];
+            for &w in &row[skip_sink..] {
+                s += f64::from(w);
             }
         }
-        let mut sum_exp = 0.0_f64;
-        for &x in row {
-            sum_exp += reference::rope::exp_f64(f64::from(x) - mx);
-        }
-        let lse = mx + reference::rope::ln_f64(sum_exp);
-        sum_nll += lse - f64::from(row[tgt]);
+        out[head] = s * inv_q;
     }
-    Ok(sum_nll / (n_pos as f64))
+    Ok(out)
 }
 
 fn mean_vec_f64(arr: &rustmlx::Array) -> Result<Vec<f64>> {
@@ -160,9 +264,11 @@ fn bounded_positions(start: usize, end: usize) -> Vec<usize> {
 
 pub fn run(args: &AutoDeloopArgs) -> Result<()> {
     let prompt_strs = load_prompt_lines(&args.prompts)?;
+    check_config_not_quantized(&args.model)?;
     let tok = Tokenizer::from_file(args.model.join("tokenizer.json"))?;
     let mut model = LlamaModel::load(&args.model, args.device)?;
     check_wsp_supported(&model)?;
+    check_dense_float_weights(&model)?;
 
     let num_layers = model.layers.len();
     if args.layer_chunk == 0 || args.layer_chunk > num_layers {
@@ -210,12 +316,10 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
     }
     let base_loop_count = base_reports.iter().filter(|r| r.repetition_loop).count();
 
-    // Baseline KL reference logits on first prompt (bounded to last token).
-    let kl_prompt = &prompt_ids[0];
-    let base_logits = model
-        .forward(kl_prompt, &mut model.new_cache(), true)?
-        .try_astype(Dtype::F32)?
-        .to_vec()?;
+    // Baseline KL reference logits + early/late per-token NLLs on first rollout sequence.
+    let kl_seq = base_rollouts[0].tokens.clone();
+    let kl_prompt_len = prompt_ids[0].len();
+    let (base_logits, base_seq_nlls) = eval_kl_and_nlls(&model, &kl_seq, kl_prompt_len)?;
     let base_ppl_nll = match &corpus_ids {
         Some(c) => Some(eval_mean_nll(&model, c)?),
         None => None,
@@ -224,7 +328,9 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
     let mut session = WeightEditSession::new(&model)?;
     let mut last_kl = 0.0_f64;
     let mut last_ppl_rel: Option<f64> = None;
+    let mut last_nll_drift: Option<f64> = None;
     let mut last_router_passed: Option<bool> = None;
+    let mut accepted_any = false;
     let mut final_loop_count = base_loop_count;
 
     // 2. Mine contrastive spans and run chunked probes + candidate search if loops exist.
@@ -240,8 +346,8 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
         let pos_pos = bounded_positions(pos_span.start, pos_span.end);
         let target_layer = num_layers / 2;
 
-        // Probe pre-MLP residual direction on target_layer + chunked MLP taps.
-        if !neg_pos.is_empty() && !pos_pos.is_empty() && budget.take(1) {
+        // Probe pre-MLP residual direction on target_layer + chunked MLP taps (4 probe forwards).
+        if !neg_pos.is_empty() && !pos_pos.is_empty() && budget.take(4) {
             let pre_neg = model.pre_mlp_states_at(neg_seq, &[target_layer])?;
             let pre_pos = model.pre_mlp_states_at(pos_seq, &[target_layer])?;
             let neg_vals = pre_neg[0].try_astype(Dtype::F32)?.to_vec()?;
@@ -345,18 +451,22 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                 TargetKind::Attention => {
                     if matches!(model.layers[target_layer].mixer, Mixer::Attention(_))
                         && let Ok(d_unit) = session.project_candidate(target_layer, TensorTarget::AttnOut, &d_raw)
+                        && budget.take(2)
                     {
-                        let nh = model.config.num_heads;
-                        let neg_mass = vec![1.0_f64; nh];
-                        let pos_mass = vec![0.0_f64; nh];
-                        let heads = locate_attention_heads(&model, target_layer, &d_unit, &neg_mass, &pos_mass, 1)?;
-                        if let Some(h) = heads.first() {
-                            for &s in SCALE_GRID {
-                                candidates.push((
-                                    TensorTarget::AttnOut,
-                                    d_unit.clone(),
-                                    EditOp::ScaleAttentionHead { layer: target_layer, head: h.head, scale: s },
-                                ));
+                        let neg_at = model.attention_weights_at(neg_seq, &[target_layer], &neg_pos, args.layer_chunk)?;
+                        let pos_at = model.attention_weights_at(pos_seq, &[target_layer], &pos_pos, args.layer_chunk)?;
+                        if let (Some(nt), Some(pt)) = (neg_at.first().and_then(Option::as_ref), pos_at.first().and_then(Option::as_ref)) {
+                            let neg_mass = mean_nonsink_head_mass_t0(nt)?;
+                            let pos_mass = mean_nonsink_head_mass_t0(pt)?;
+                            let heads = locate_attention_heads(&model, target_layer, &d_unit, &neg_mass, &pos_mass, 1)?;
+                            if let Some(h) = heads.first() {
+                                for &s in SCALE_GRID {
+                                    candidates.push((
+                                        TensorTarget::AttnOut,
+                                        d_unit.clone(),
+                                        EditOp::ScaleAttentionHead { layer: target_layer, head: h.head, scale: s },
+                                    ));
+                                }
                             }
                         }
                     }
@@ -367,11 +477,14 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                     } else {
                         ExpertTarget::MoeDown
                     };
+                    let d_loc = session
+                        .project_candidate(target_layer, TensorTarget::SharedDown, &d_raw)
+                        .unwrap_or_else(|_| d_raw.clone());
                     if let Ok(scored) = locate_moe_expert_columns(
                         &model,
                         target_layer,
                         exp_target,
-                        &d_raw,
+                        &d_loc,
                         &neg_taps[0],
                         &pos_taps[0],
                         args.top_cols,
@@ -414,10 +527,9 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                 }
             }
 
-            // 3. Evaluate candidate edits within hard forward budget.
+            // 3. Evaluate candidate edits within hard forward budget (short-circuiting on guard failure).
             for (ttarget, d_unit, op) in candidates {
-                let need_fwds = 1 + prompt_ids.len() + usize::from(corpus_ids.is_some());
-                if !budget.take(need_fwds) {
+                if !budget.take(1) {
                     break;
                 }
                 session.snapshot();
@@ -426,47 +538,74 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                     continue;
                 }
 
-                let edit_logits = model
-                    .forward(kl_prompt, &mut model.new_cache(), true)?
-                    .try_astype(Dtype::F32)?
-                    .to_vec()?;
+                let (edit_logits, edit_seq_nlls) = eval_kl_and_nlls(&model, &kl_seq, kl_prompt_len)?;
                 let kl_rep = check_kl_guard_t0(&base_logits, &edit_logits, args.max_kl)?;
-
-                let ppl_ok = match (&corpus_ids, base_ppl_nll) {
-                    (Some(c), Some(bnll)) => {
-                        let enll = eval_mean_nll(&model, c)?;
-                        let pr = check_ppl_guard_t0(bnll, enll, DEFAULT_MAX_PPL_REL_CHANGE)?;
-                        last_ppl_rel = Some(pr.rel_change);
-                        pr.passed
-                    }
-                    _ => true,
+                last_kl = kl_rep.kl;
+                let nll_drift_ok = if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
+                    let mid = base_seq_nlls.len() / 2;
+                    let nd = base_nll_drift_from_slices_t0(
+                        &base_seq_nlls[..mid],
+                        &base_seq_nlls[mid..],
+                        &edit_seq_nlls[..mid],
+                        &edit_seq_nlls[mid..],
+                        DEFAULT_MAX_NLL_DRIFT,
+                    )?;
+                    last_nll_drift = Some(nd.dd_nll);
+                    nd.passed
+                } else {
+                    true
                 };
+                if !kl_rep.passed || !nll_drift_ok {
+                    session.rollback(&mut model)?;
+                    continue;
+                }
 
-                let router_ok = if let Some(ref base_r) = base_router_seq {
+                if let (Some(c), Some(bnll)) = (&corpus_ids, base_ppl_nll) {
+                    if !budget.take(1) {
+                        session.rollback(&mut model)?;
+                        break;
+                    }
+                    let enll = eval_mean_nll(&model, c)?;
+                    let pr = check_ppl_guard_t0(bnll, enll, DEFAULT_MAX_PPL_REL_CHANGE)?;
+                    last_ppl_rel = Some(pr.rel_change);
+                    if !pr.passed {
+                        session.rollback(&mut model)?;
+                        continue;
+                    }
+                }
+
+                if let Some(ref base_r) = base_router_seq {
+                    if !budget.take(1) {
+                        session.rollback(&mut model)?;
+                        break;
+                    }
                     let new_taps = model.mlp_activations_at(neg_seq, &[target_layer], Some(&neg_pos), args.layer_chunk)?;
                     if let Some(new_r) = extract_router_sparse(&new_taps[0])? {
                         let rs = moe_router_drift_t0(base_r, &new_r)?;
                         let ok = rs.passes(&RouterDriftConfig::default())?;
                         last_router_passed = Some(ok);
-                        ok
-                    } else {
-                        true
+                        if !ok {
+                            session.rollback(&mut model)?;
+                            continue;
+                        }
                     }
-                } else {
-                    true
-                };
+                }
 
+                if !budget.take(prompt_ids.len()) {
+                    session.rollback(&mut model)?;
+                    break;
+                }
                 let mut edit_reports = Vec::with_capacity(prompt_ids.len());
                 for pr in &prompt_ids {
                     let generated = model.generate_greedy(pr, args.max_new_tokens, &[], |_| {})?;
                     edit_reports.push(detect_loop(&generated, Some(args.max_new_tokens), &loop_cfg)?);
                 }
                 let lr_rep = check_loop_rate_guard(&base_reports, &edit_reports)?;
-                last_kl = kl_rep.kl;
 
-                if kl_rep.passed && ppl_ok && router_ok && lr_rep.passed {
+                if lr_rep.passed {
                     let _ = session.commit_direction(target_layer, ttarget, &d_unit);
                     session.commit();
+                    accepted_any = true;
                     final_loop_count = lr_rep.edited_loop_count;
                     break;
                 } else {
@@ -512,6 +651,13 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                     "router_passed".into(),
                     last_router_passed.map_or(Json::Null, Json::Bool),
                 ),
+                (
+                    "base_nll_drift".into(),
+                    last_nll_drift
+                        .and_then(Json::from_f64)
+                        .unwrap_or_else(|| Json::String("skipped".into())),
+                ),
+                ("accepted".into(), Json::Bool(accepted_any)),
             ]),
         ),
         ("session".into(), session_doc),

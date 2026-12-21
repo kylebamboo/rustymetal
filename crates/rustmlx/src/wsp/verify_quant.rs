@@ -63,8 +63,7 @@ pub fn is_gemma4_rmsnorm_weight(safetensor_key: &str) -> bool {
 /// T0 `f64` decibel conversion `10 * log10(sig_sq / max(err_sq, 1e-30))` via owned `ln_f64`.
 pub fn power_ratio_to_db_t0(sig_sq: f64, err_sq: f64) -> f64 {
     let denom = if err_sq > 1e-30 { err_sq } else { 1e-30 };
-    let numer = if sig_sq > 1e-30 { sig_sq } else { 1e-30 };
-    10.0_f64 * (ln_f64(numer / denom) / core::f64::consts::LN_10)
+    10.0_f64 * (ln_f64(sig_sq / denom) / core::f64::consts::LN_10)
 }
 
 /// Per-column quantisation-survival metrics (`whole_col_snr_db`, `edit_delta_snr_db`, `delta_cosine`).
@@ -388,7 +387,16 @@ pub fn read_safetensors_column_streaming(
         let mut file = std::fs::File::open(&shard).map_err(io_err)?;
         let mut hdr_len_bytes = [0u8; 8];
         file.read_exact(&mut hdr_len_bytes).map_err(io_err)?;
-        let hdr_len = u64::from_le_bytes(hdr_len_bytes) as usize;
+        let hdr_len = usize::try_from(u64::from_le_bytes(hdr_len_bytes))
+            .ok()
+            .filter(|&n| n <= crate::safetensors::MAX_HEADER_BYTES)
+            .ok_or_else(|| {
+                Error::Format(format!(
+                    "{}: safetensors header exceeds {}",
+                    shard.display(),
+                    crate::safetensors::MAX_HEADER_BYTES
+                ))
+            })?;
         let mut hdr_buf = vec![0u8; hdr_len];
         file.read_exact(&mut hdr_buf).map_err(io_err)?;
         let doc = json::parse_bytes(&hdr_buf)?;

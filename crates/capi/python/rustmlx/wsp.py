@@ -135,6 +135,26 @@ def configure_wsp_signatures(lib: ctypes.CDLL) -> None:
         fn.restype = restype
 
 
+def _nonneg(val: int, name: str) -> int:
+    iv = int(val)
+    if iv < 0:
+        raise ValueError(f"{name} must be >= 0, got {iv}")
+    return iv
+
+
+def _u32_array(seq: Sequence[int], name: str) -> ctypes.Array[c_uint32]:
+    vals = [int(x) for x in seq]
+    for v in vals:
+        if v < 0 or v > 0xFFFF_FFFF:
+            raise ValueError(f"{name} token id {v} out of uint32 range")
+    return (c_uint32 * len(vals))(*vals)
+
+
+def _size_array(seq: Sequence[int], name: str) -> ctypes.Array[c_size_t]:
+    vals = [_nonneg(x, name) for x in seq]
+    return (c_size_t * len(vals))(*vals)
+
+
 class WeightEditSession:
     """Transactional forward-only weight-editing session (`rx_wsp_session_handle`).
 
@@ -157,8 +177,9 @@ class WeightEditSession:
         self._lib_fn = _lib_fn
         self._check = _check_fn
         self._handle = 0
+        mf = _nonneg(max_forwards, "max_forwards")
         out = c_uint64(0)
-        self._check(self._lib_fn().rx_wsp_session_new(model._handle, int(max_forwards), byref(out)))
+        self._check(self._lib_fn().rx_wsp_session_new(model._handle, mf, byref(out)))
         self._handle = int(out.value)
 
     def close(self) -> None:
@@ -200,7 +221,7 @@ class WeightEditSession:
         self._check(self._lib_fn().rx_wsp_edit_opts_default(byref(opts), ctypes.sizeof(opts)))
         opts.scalar = float(scalar)
         opts.norm_preserving = 1 if norm_preserving else 0
-        opts.expert = int(expert)
+        opts.expert = _nonneg(expert, "expert")
         return opts
 
     def locate_down_proj_columns(
@@ -212,31 +233,39 @@ class WeightEditSession:
         mean_act_pos: Sequence[float] | None = None,
         top_k: int = 64,
     ) -> list[dict[str, Any]]:
+        lyr = _nonneg(layer, "layer")
+        tk = _nonneg(top_k, "top_k")
         c_d = (c_double * len(d_res))(*d_res)
         if mean_act_neg is None and mean_act_pos is None:
             c_neg = None
             c_pos = None
             act_len = 0
         else:
-            assert mean_act_neg is not None and mean_act_pos is not None
+            if mean_act_neg is None or mean_act_pos is None:
+                raise ValueError("mean_act_neg and mean_act_pos must both be None or both provided")
+            if len(mean_act_neg) != len(mean_act_pos):
+                raise ValueError(
+                    f"mean_act_neg/pos length mismatch ({len(mean_act_neg)} != {len(mean_act_pos)})"
+                )
             act_len = len(mean_act_neg)
             c_neg = (c_double * act_len)(*mean_act_neg)
-            c_pos = (c_double * len(mean_act_pos))(*mean_act_pos)
-        buf = (_WspColumnScore * max(top_k, 1))()
+            c_pos = (c_double * act_len)(*mean_act_pos)
+        cap = max(tk, 1)
+        buf = (_WspColumnScore * cap)()
         out_len = c_size_t(0)
         self._check(
             self._lib_fn().rx_wsp_locate_down_proj_columns(
                 self._handle,
-                int(layer),
+                lyr,
                 int(target),
                 c_d,
                 len(d_res),
                 c_neg,
                 c_pos,
                 act_len,
-                int(top_k),
+                tk,
                 buf,
-                max(top_k, 1),
+                cap,
                 byref(out_len),
             )
         )
@@ -258,23 +287,30 @@ class WeightEditSession:
         pos_head_mass: Sequence[float],
         top_k: int = 4,
     ) -> list[dict[str, Any]]:
+        lyr = _nonneg(layer, "layer")
+        tk = _nonneg(top_k, "top_k")
+        if len(neg_head_mass) != len(pos_head_mass):
+            raise ValueError(
+                f"neg_head_mass/pos_head_mass length mismatch ({len(neg_head_mass)} != {len(pos_head_mass)})"
+            )
         c_d = (c_double * len(d_res))(*d_res)
         c_neg = (c_double * len(neg_head_mass))(*neg_head_mass)
         c_pos = (c_double * len(pos_head_mass))(*pos_head_mass)
-        buf = (_WspHeadScore * max(top_k, 1))()
+        cap = max(tk, 1)
+        buf = (_WspHeadScore * cap)()
         out_len = c_size_t(0)
         self._check(
             self._lib_fn().rx_wsp_locate_attention_heads(
                 self._handle,
-                int(layer),
+                lyr,
                 c_d,
                 len(d_res),
                 c_neg,
                 c_pos,
                 len(neg_head_mass),
-                int(top_k),
+                tk,
                 buf,
-                max(top_k, 1),
+                cap,
                 byref(out_len),
             )
         )
@@ -292,15 +328,18 @@ class WeightEditSession:
         pos_tokens: Sequence[int],
         top_k: int = 64,
     ) -> list[dict[str, Any]]:
+        lyr = _nonneg(layer, "layer")
+        tk = _nonneg(top_k, "top_k")
         c_d = (c_double * len(d_res))(*d_res)
-        c_neg = (c_uint32 * len(neg_tokens))(*neg_tokens)
-        c_pos = (c_uint32 * len(pos_tokens))(*pos_tokens)
-        buf = (_WspColumnScore * max(top_k, 1))()
+        c_neg = _u32_array(neg_tokens, "neg_tokens")
+        c_pos = _u32_array(pos_tokens, "pos_tokens")
+        cap = max(tk, 1)
+        buf = (_WspColumnScore * cap)()
         out_len = c_size_t(0)
         self._check(
             self._lib_fn().rx_wsp_locate_moe_expert_columns(
                 self._handle,
-                int(layer),
+                lyr,
                 int(target),
                 c_d,
                 len(d_res),
@@ -308,9 +347,9 @@ class WeightEditSession:
                 len(neg_tokens),
                 c_pos,
                 len(pos_tokens),
-                int(top_k),
+                tk,
                 buf,
-                max(top_k, 1),
+                cap,
                 byref(out_len),
             )
         )
@@ -333,28 +372,32 @@ class WeightEditSession:
         alpha: float = 1.0,
         norm_preserving: bool = False,
     ) -> None:
-        c_cols = (c_size_t * len(cols))(*cols)
+        lyr = _nonneg(layer, "layer")
+        c_cols = _size_array(cols, "cols")
         c_dir = (c_float * len(dir_f32))(*dir_f32)
         opts = self._make_opts(scalar=alpha, norm_preserving=norm_preserving)
         self._check(
             self._lib_fn().rx_wsp_apply_project_columns(
-                self._handle, int(layer), int(target), c_cols, len(cols), c_dir, len(dir_f32), byref(opts)
+                self._handle, lyr, int(target), c_cols, len(cols), c_dir, len(dir_f32), byref(opts)
             )
         )
 
     def apply_scale_columns(
         self, layer: int, target: WspTarget, cols: Sequence[int], scale: float
     ) -> None:
-        c_cols = (c_size_t * len(cols))(*cols)
+        lyr = _nonneg(layer, "layer")
+        c_cols = _size_array(cols, "cols")
         self._check(
             self._lib_fn().rx_wsp_apply_scale_columns(
-                self._handle, int(layer), int(target), c_cols, len(cols), float(scale)
+                self._handle, lyr, int(target), c_cols, len(cols), float(scale)
             )
         )
 
     def apply_scale_attention_head(self, layer: int, head: int, scale: float) -> None:
+        lyr = _nonneg(layer, "layer")
+        hd = _nonneg(head, "head")
         self._check(
-            self._lib_fn().rx_wsp_apply_scale_attention_head(self._handle, int(layer), int(head), float(scale))
+            self._lib_fn().rx_wsp_apply_scale_attention_head(self._handle, lyr, hd, float(scale))
         )
 
     def apply_project_expert_columns(
@@ -367,12 +410,13 @@ class WeightEditSession:
         alpha: float = 1.0,
         norm_preserving: bool = False,
     ) -> None:
-        c_cols = (c_size_t * len(cols))(*cols)
+        lyr = _nonneg(layer, "layer")
+        c_cols = _size_array(cols, "cols")
         c_dir = (c_float * len(dir_f32))(*dir_f32)
         opts = self._make_opts(scalar=alpha, norm_preserving=norm_preserving, expert=expert)
         self._check(
             self._lib_fn().rx_wsp_apply_project_expert_columns(
-                self._handle, int(layer), int(target), c_cols, len(cols), c_dir, len(dir_f32), byref(opts)
+                self._handle, lyr, int(target), c_cols, len(cols), c_dir, len(dir_f32), byref(opts)
             )
         )
 
@@ -384,30 +428,34 @@ class WeightEditSession:
         cols: Sequence[int],
         scale: float,
     ) -> None:
-        c_cols = (c_size_t * len(cols))(*cols)
+        lyr = _nonneg(layer, "layer")
+        exp = _nonneg(expert, "expert")
+        c_cols = _size_array(cols, "cols")
         self._check(
             self._lib_fn().rx_wsp_apply_scale_expert_columns(
-                self._handle, int(layer), int(target), int(expert), c_cols, len(cols), float(scale)
+                self._handle, lyr, int(target), exp, c_cols, len(cols), float(scale)
             )
         )
 
     def generate_greedy(
         self, prompt: Sequence[int], max_new_tokens: int, stop_tokens: Sequence[int] = ()
     ) -> list[int]:
-        c_pr = (c_uint32 * len(prompt))(*prompt)
-        c_st = (c_uint32 * len(stop_tokens))(*stop_tokens)
-        out_buf = (c_uint32 * max(max_new_tokens, 1))()
+        mnt = _nonneg(max_new_tokens, "max_new_tokens")
+        c_pr = _u32_array(prompt, "prompt")
+        c_st = _u32_array(stop_tokens, "stop_tokens")
+        cap = max(mnt, 1)
+        out_buf = (c_uint32 * cap)()
         out_len = c_size_t(0)
         self._check(
             self._lib_fn().rx_wsp_generate_greedy(
                 self._handle,
                 c_pr,
                 len(prompt),
-                int(max_new_tokens),
+                mnt,
                 c_st,
                 len(stop_tokens),
                 out_buf,
-                int(max_new_tokens),
+                cap,
                 byref(out_len),
             )
         )

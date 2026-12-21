@@ -405,3 +405,40 @@ fn training_clis_accept_checkpoint_flags_and_refuse_invalid_counts() {
         assert!(!ok && err.contains("--checkpoint-every needs a count") && err.contains("usage:"), "{cmd}: {err}");
     }
 }
+
+#[test]
+fn wsp_auto_deloop_and_verify_quant_refuse_invalid_flags_before_model_load() {
+    let work = TmpPath::dir("wsp-cli-preload-refusals", "root");
+    let prompts = work.join("prompts.txt");
+    let empty_prompts = work.join("empty.txt");
+    let quant_dir = work.join("quant-model");
+    std::fs::write(&prompts, "hello world\n").unwrap();
+    std::fs::write(&empty_prompts, " \n\t\n").unwrap();
+    std::fs::create_dir_all(&quant_dir).unwrap();
+    std::fs::write(
+        quant_dir.join("config.json"),
+        r#"{"model_type":"qwen3","quantization":{"bits":4,"group_size":64}}"#,
+    )
+    .unwrap();
+    let ps = prompts.to_str().unwrap();
+    let es = empty_prompts.to_str().unwrap();
+    let no_dir = "/nonexistent/rustmlx-cli-refusals/dense-model";
+
+    assert_refused(&["wsp"], "missing wsp subcommand");
+    assert_refused(&["wsp", "bogus"], "unknown wsp subcommand");
+    assert_refused(&["wsp", "auto-deloop", "--bogus"], "unknown option");
+    assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", ps, "--budget", "5"], "--budget must be 10, 25, or 50");
+    assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", ps, "--budget", "10", "--top-cols", "0"], "--top-cols must be >= 1");
+    assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", ps, "--budget", "10", "--max-kl", "nan"], "--max-kl must be finite >= 0");
+    assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", ps, "--budget", "10", "--max-kl", "-0.1"], "--max-kl must be finite >= 0");
+    assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", ps, "--budget", "10", "--edit-kind", "bogus"], "--edit-kind must be project or scale");
+    assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", ps, "--budget", "10", "--target", "bogus"], "--target must be dense|attention|moe|auto");
+    assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", ps, "--budget", "10", "--layer-chunk", "0"], "--layer-chunk must be >= 1");
+    assert_refused(&["wsp", "auto-deloop", "--model", MISSING, "--prompts", ps, "--budget", "10"], "not a .gguf file");
+    assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", es, "--budget", "10"], "contains no non-empty lines");
+    assert_refused(
+        &["wsp", "auto-deloop", "--model", quant_dir.to_str().unwrap(), "--prompts", ps, "--budget", "10"],
+        "quantized checkpoints are not supported",
+    );
+    assert_refused(&["wsp", "verify-quant", "--edits", ps], "--base-bf16 is required");
+}

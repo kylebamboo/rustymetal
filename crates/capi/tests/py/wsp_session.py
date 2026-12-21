@@ -35,6 +35,17 @@ def main() -> None:
         assert report["edit_count"] == 1
         assert report["unique_weights_edited"] == model.hidden_size
 
+        for bad_call in (
+            lambda: sess.locate_down_proj_columns(0, rx.WspTarget.DENSE_MLP, d_res, [1.0, 2.0], [1.0]),
+            lambda: sess.locate_attention_heads(0, d_res, [0.5, 0.5], [0.5]),
+            lambda: sess.generate_greedy(prompt, max_new_tokens=-1),
+        ):
+            try:
+                bad_call()
+                raise AssertionError("expected ValueError for invalid Python bounds")
+            except ValueError:
+                pass
+
         gen = sess.generate_greedy(prompt, max_new_tokens=4)
         assert len(gen) == 4
         assert sess.forwards_remaining == 0
