@@ -160,7 +160,8 @@ pub fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
     s
 }
 
-/// Max-abs-scaled T0 Euclidean norm in `f64` using owned `reference::ops::sqrt_f64` (zero libm).
+/// Max-abs-scaled T0 Euclidean norm in `f64` using correctly rounded IEEE-754 sqrt via
+/// `reference::ops::sqrt_f64`.
 pub fn norm_f64(v: &[f64]) -> f64 {
     let mut scale = 0.0_f64;
     for &x in v {
@@ -394,6 +395,43 @@ pub(crate) fn resolve_gemma4_down_exps_scale(model: &LlamaModel, layer: usize) -
         Error::Unsupported(format!("Gemma 4 layer {layer} has no down_exps_scale tensor"))
     })?;
     Ok((scale_arr, scale_arr.size()))
+}
+
+/// Resolve any [`TargetKey`] to `(weight_array, expert_base, rows, in_features)` for pre-validated
+/// transactional rollback.
+pub(crate) fn resolve_target_slice(
+    model: &LlamaModel,
+    key: TargetKey,
+) -> Result<(&Array, usize, usize, usize)> {
+    match key {
+        TargetKey::AttnOut(l) => {
+            let (w, rows, in_f, _, _) = resolve_column_target(model, l, ColumnTarget::AttnOut)?;
+            Ok((w, 0, rows, in_f))
+        }
+        TargetKey::DenseMlp(l) => {
+            let (w, rows, in_f, _, _) = resolve_column_target(model, l, ColumnTarget::DenseMlp)?;
+            Ok((w, 0, rows, in_f))
+        }
+        TargetKey::SharedExpert(l) => {
+            let (w, rows, in_f, _, _) =
+                resolve_column_target(model, l, ColumnTarget::SharedExpert)?;
+            Ok((w, 0, rows, in_f))
+        }
+        TargetKey::MoeDown(l, e) => {
+            let (w, _, rows, in_f, _, _) =
+                resolve_expert_target(model, l, ExpertTarget::MoeDown, e)?;
+            Ok((w, e * rows * in_f, rows, in_f))
+        }
+        TargetKey::Gemma4MoeDown(l, e) => {
+            let (w, _, rows, in_f, _, _) =
+                resolve_expert_target(model, l, ExpertTarget::Gemma4MoeDown, e)?;
+            Ok((w, e * rows * in_f, rows, in_f))
+        }
+        TargetKey::Gemma4DownExpsScale(l) => {
+            let (w, n) = resolve_gemma4_down_exps_scale(model, l)?;
+            Ok((w, 0, 1, n))
+        }
+    }
 }
 
 /// Validate `cols`: non-empty, all `< in_features`, no duplicates.

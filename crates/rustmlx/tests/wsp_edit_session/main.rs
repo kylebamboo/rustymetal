@@ -6,6 +6,7 @@
 #[path = "../support/moe_synth.rs"]
 pub(crate) mod moe_synth;
 
+mod bit_exact;
 mod models_and_guards;
 
 use moe_synth::TmpPath;

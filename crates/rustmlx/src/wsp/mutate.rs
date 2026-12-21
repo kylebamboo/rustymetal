@@ -200,6 +200,17 @@ pub(crate) fn read_matrix_f32_slice(
     rows: usize,
     cols: usize,
 ) -> Result<Vec<f32>> {
+    if !w.dtype().is_float() {
+        return Err(Error::Unsupported(format!(
+            "WSP locator requires a float weight, got {:?}",
+            w.dtype()
+        )));
+    }
+    if !w.is_row_major() {
+        return Err(Error::Unsupported(
+            "WSP locator requires a row-major weight array".into(),
+        ));
+    }
     let storage = w.storage().ok_or_else(|| {
         Error::Unsupported("WSP locator requires a materialized (State::Ready) weight".into())
     })?;

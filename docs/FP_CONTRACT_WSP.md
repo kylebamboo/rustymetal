@@ -1,9 +1,10 @@
-# Floating-Point Contract: Weight-Space Patching (WSP) Probes & Guards
+# Floating-Point Contract: Weight-Space Patching (WSP) Probes, Guards & Edit Sessions
 
 This document pins the floating-point semantics for `rustmlx::steer` WSP probes
 (`LlamaModel::attention_weights_at`, `LlamaModel::mlp_activations_at`, and Gemma 4
-`LlamaModel::pre_mlp_states_at`) and the landed T0 acceptance guards in `rustmlx::wsp::guards`
-(`80a7659db3e6`).
+`LlamaModel::pre_mlp_states_at`), the landed T0 acceptance guards in `rustmlx::wsp::guards`
+(`80a7659db3e6`), and transactional `WeightEditSession`, `EditOp` rounding, and T0 `f64`
+differential locators in `rustmlx::wsp::{session, ops, locate, mutate}`.
 
 ## 1. Execution Tier Invariant (Probes)
 
@@ -211,3 +212,160 @@ Locked by `crates/rustmlx/tests/wsp_probes/` and `crates/rustmlx/tests/wsp_loop_
 - 0-ULP `Fast`-loaded == `Exact`-loaded probes; 0-ULP `max_layers_per_pass = 1` == `L`; early-exit
   skip proof; LoRA & IA³ `scale_input` / `scale_input_gathered` equivalence; Gemma 4
   `pre_mlp_states_at` (`h_mlp` vs `u`) & `Gemma4MoeBranch::route_tokens`; fail-closed refusal matrix.
+
+## 8. `WeightEditSession`, `EditOp`s & T0 Locators
+
+### 8.1 T0 Host `f64` Vector Primitives & Two-Pass MGS Basis (`wsp::ops`, `wsp::session`)
+
+All localization and orthogonal-basis routines run in **Tier 0 (T0)** host `f64` across machines:
+plain IEEE-754 binary64 `+`, `-`, `*`, `/` with zero FMA (`mul_add` prohibited), correctly rounded
+IEEE-754 square root via `reference::ops::sqrt_f64` (zero platform `libm` transcendentals), and
+fixed ascending index order:
+
+- **`dot_f64(a, b)`:** ascending `i in 0..min(a.len(), b.len())`, `s = 0.0_f64`,
+  `s = R_f64(s + R_f64(a[i] * b[i]))`.
+- **`norm_f64(v)` (two-pass max-abs-scaled Euclidean norm):**
+  1. Pass 1 (ascending `x in v`): if `!x.is_finite()`, return `f64::NAN`; track `scale = max |x|`.
+     If `scale == 0.0` (empty or all-zero slice), return `+0.0_f64`.
+  2. Pass 2 (ascending `x in v`): `inv = R_f64(1.0_f64 / scale)`; accumulate
+     `sum_sq = R_f64(sum_sq + R_f64(r * r))` where `r = R_f64(x * inv)`; return
+     `R_f64(scale * sqrt_f64(sum_sq))`.
+- **`normalize_f64(v)`:** `n = norm_f64(v)`; reject `!n.is_finite() || n == 0.0`
+  (`Error::InvalidArgument`); return `R_f64(v[i] / n)` for `i in 0..v.len()`.
+- **Prospective Two-Pass Modified Gram-Schmidt (`seed_protected_ffn_direction`,
+  `project_candidate`, `commit_direction`):**
+  - Reject out-of-range `layer`, non-finite or zero `d_raw`, and any `d_raw.len()` mismatch against
+    existing protected or committed basis vectors at `layer` (`Error::InvalidArgument`).
+  - Run two sequential passes (`_pass in 0..2`) over `protected_ffn_basis[layer]` (followed by
+    `committed_basis[(layer, target)]` in `project_candidate`): for each basis vector `b`, compute
+    `c = dot_f64(&v, b)` and update `v[i] = R_f64(v[i] - R_f64(c * b[i]))` in ascending `i`.
+  - Compute `perp_norm = norm_f64(&v)` and `ratio = R_f64(perp_norm / raw_norm)`; reject
+    `!ratio.is_finite() || ratio < collinearity_floor` (`DEFAULT_COLLINEARITY_FLOOR = 0.15`), else
+    normalize `v[i] = R_f64(v[i] / perp_norm)`.
+  - `project_candidate` is strictly read-only. `commit_direction` appends the normalized vector to
+    `committed_basis[(layer, target)]` and records `(layer, target)` in the open `SnapshotFrame` so
+    `rollback()` unwinds committed basis vectors in strict LIFO order.
+
+### 8.2 Gemma 4 Post-Norm Pullback (`effective_dir_f64`)
+
+- On non-Gemma-4 models (and `SharedExpert` / `StandardMoeDown`), `d_eff = normalize_f64(d_res)`.
+- On Gemma 4 (`model.gemma4.is_some()`), post-norm gain tensors are read in `f32`
+  (`try_astype(Dtype::F32)?.to_vec()?`), widened elementwise via `f64::from`, and combined in `f64`:
+  - `AttnOut`: `g[i] = f64::from(post_attn_norm.w[i])`
+  - `DenseMlp` without MoE (`gl.moe.is_none()`): `g[i] = f64::from(post_ffn_norm.w[i])`
+  - `DenseMlp` with parallel MoE (`gl.moe.is_some()`):
+    `g[i] = R_f64(f64::from(post_ffn_norm.w[i]) * f64::from(post_ffw_norm_1.w[i]))`
+  - `Gemma4MoeDown`:
+    `g[i] = R_f64(f64::from(post_ffn_norm.w[i]) * f64::from(post_ffw_norm_2.w[i]))`
+- Multiply `pulled[i] = R_f64(d_res[i] * g[i])` in `f64` and normalize in `f64`:
+  `d_eff = normalize_f64(&pulled)`.
+- T0 locators consume `d_eff: Vec<f64>` directly. Column projection edits (`ProjectColumns`,
+  `ProjectExpertColumns`) widen `dir_f32` via `f64::from`, compute `d_eff` in `f64`, and perform a
+  **single `x as f32` (RNE) cast** (`u_hat[i] = d_eff[i] as f32`) before host `f32` column updates.
+
+### 8.3 T0 `f64` Differential Locators (`wsp::locate`)
+
+Read-only matrix reads (`read_matrix_f32_slice`) require `State::Ready`, `w.dtype().is_float()`, and
+`w.is_row_major()` (`Error::Unsupported` otherwise), widening stored bits via `Dtype::load` to `f32`
+and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
+
+- **`locate_expert_columns_differential_t0` & `locate_columns_differential_t0`:**
+  - `locate_columns_differential_t0` delegates to `locate_expert_columns_differential_t0` with
+    `down_exps_scale_e = 1.0_f32`.
+  - Let `s_e = f64::from(down_exps_scale_e)` (rejected if non-finite) and `d_norm = norm_f64(d_eff)`
+    (returns `Ok(vec![])` when `!d_norm.is_finite() || d_norm == 0.0 || top_k == 0`).
+  - For each `col in 0..d_ff`, accumulate in ascending `row in 0..d_model` with `s_e` applied **once
+    per row inside the inner product** (never folded into `delta_a` or factored outside `dot`):
+    `dot = R_f64(dot + R_f64(d_eff[row] * R_f64(s_e * f64::from(w_down[row * d_ff + col]))))`.
+  - Compute `proj = R_f64(dot / d_norm)`, `delta_a = R_f64(mean_act_neg[col] - mean_act_pos[col])`,
+    and `score = R_f64(proj * delta_a)` (signed, GLU-rescaling-invariant, no `||W[:, col]||`
+    denominator).
+  - Retain **strictly positive finite** entries (`score > 0.0 && score.is_finite()`), sort
+    descending by `b.1.total_cmp(&a.1)` with ascending `col` tie-break (`a.0.cmp(&b.0)`), and
+    short-return `min(top_k, pos_scores.len())` (never padded with `<= 0` or `NaN` scores).
+- **`locate_down_proj_columns` static fallback (`mean_act_neg = None, mean_act_pos = None`):**
+  - For each `col in 0..d_ff`, widen `col_buf[row] = f64::from(w_f32[row * d_ff + col])`, accumulate
+    `dot` in ascending `row in 0..d_model` (`dot = R_f64(dot + R_f64(d_eff[row] * col_buf[row]))`),
+    and compute `w_norm = norm_f64(&col_buf)`.
+  - If `w_norm > 0.0 && w_norm.is_finite()`, compute
+    `align = R_f64(dot.abs() / R_f64(d_norm * w_norm)).min(1.0_f64)`.
+  - Filter `align > 0.0 && align.is_finite()`, sort descending by `b.score.total_cmp(&a.score)`
+    with ascending `(layer, expert, col)` tie-break, and truncate to `top_k`.
+- **`unconditional_moe_mean_act_t0` & `locate_moe_expert_columns`:**
+  - `inv_t = R_f64(1.0_f64 / (T as f64))` (`T > 0`).
+  - Accumulate in ascending `tok in 0..T` (and ascending `slot in 0..K` for `MlpActivationTap` with
+    validated `idx: U32 [T * K]`, `weights: [T * K]`, `expert_act: [T, K, I_e]`): when expert `e`
+    fires with finite pre-`down_exps_scale` router probability `r_te = f64::from(prob)`, update
+    `acc[j] = R_f64(acc[j] + R_f64(r_te * f64::from(act[j])))` for `j in 0..d_ff` (`0.0` contributed
+    when absent, eliminating `0.0 / 0.0 = NaN` on zero-fire spans).
+  - Multiply each accumulator entry once at the end: `acc[j] = R_f64(acc[j] * inv_t)`.
+    `down_exps_scale[e]` is **not** applied in activation means; it is applied once in
+    `locate_expert_columns_differential_t0` (`1.0_f32` when `down_exps_scale` is absent on Gemma 4
+    or on standard `FeedForward::Moe`; length mismatches against `num_e` fail closed with
+    `Error::InvalidArgument`).
+  - Stream `e in 0..num_e`, collect positive `ColumnScore`s, sort descending by
+    `b.score.total_cmp(&a.score)` with ascending `(layer, expert, col)` tie-break, and truncate to
+    `top_k`.
+- **`locate_attention_heads`:**
+  - Refuses `Mixer::Linear` layers with `Error::Unsupported`; uses per-layer `head_dim`
+    (`gl.head_dim` on Gemma 4, `config.head_dim` otherwise).
+  - For each head `h in 0..num_heads` (`c0 = h * hd`), accumulate `proj_sq = 0.0_f64` in ascending
+    `col in c0..c0 + hd`: compute ascending `dot` over `row in 0..d_model`,
+    `p = R_f64(dot / d_norm)`, and `proj_sq = R_f64(proj_sq + R_f64(p * p))`.
+  - Compute `head_proj = sqrt_f64(proj_sq)`,
+    `delta_mass = R_f64(neg_head_mass[h] - pos_head_mass[h])`, and
+    `score = R_f64(head_proj * delta_mass)`.
+  - Filter `score > 0.0 && score.is_finite()`, sort descending by `b.score.total_cmp(&a.score)`
+    with ascending `(layer, head)` tie-break, and truncate to `top_k`.
+
+### 8.4 `EditOp` Rounding, Special-Value Rules & Atomic Rollback (`wsp::ops`, `wsp::session`, `wsp::mutate`)
+
+- **Widen, T2-consistent `f32` compute, single `Dtype::store`:**
+  - Stored column bits (`F32`, `F16`, `BF16`) widen via `Dtype::load` to `f32`, compute in fixed
+    ascending row order `0..rows` exclusively through `reference::ops::{add, sub, mul, div, sqrt}`
+    (Apple GPU DAZ/FTZ: subnormal inputs flush to signed zero; pre-rounding tininess `< 2^-126`
+    flushes to signed zero; IEEE-754 RNE; canonical NaN on `sqrt`), and round once back to target
+    bits via `Dtype::store` (RNE + canonical quiet NaN).
+- **Raw-bit no-ops vs active edits:**
+  - `alpha == 0.0` (`ProjectColumns`, `ProjectExpertColumns`, `AddRank1`), `scale == 1.0`
+    (`ScaleColumns`, `ScaleAttentionHead`, `ScaleExpertColumns`, `ScaleExpertScalar`, and per-entry
+    `m == 1.0` in `ScaleExpertScalarsBatch`), and `rollback()` copy raw stored bits without
+    arithmetic or `Dtype::store`, preserving `-0.0`, subnormals, and custom NaN payloads verbatim.
+  - Any non-noop edit runs through `reference::ops` (and `Dtype::store` for columns), so subnormal
+    inputs flush under DAZ/FTZ and NaNs canonicalize.
+- **Per-op arithmetic & special cases:**
+  - **`ProjectColumns` / `ProjectExpertColumns` (`alpha != 0.0`):**
+    1. Ascending `dot`: `dot = 0.0_f32`; for `r in 0..rows`, `dot = add(dot, mul(u_hat[r], w[r]))`.
+    2. `scaled = if alpha == 1.0 { dot } else { mul(alpha, dot) }` (`alpha == 1.0` skips the extra
+       `mul`; `dot` is already DAZ/FTZ-flushed by `add`/`mul`).
+    3. For `r in 0..rows`, `out[r] = sub(w[r], mul(u_hat[r], scaled))`.
+    4. If `norm_preserving`: accumulate `s_old = add(s_old, mul(w[r], w[r]))` and
+       `s_new = add(s_new, mul(out[r], out[r]))` in ascending `r`; `n_old = sqrt(s_old)`,
+       `n_new = sqrt(s_new)`. When `n_new > 0.0 && n_old.is_finite() && n_new.is_finite()`, compute
+       `ratio = div(n_old, n_new)` and update `out[r] = mul(out[r], ratio)` in ascending `r`;
+       otherwise (`n_new == 0.0` or either norm non-finite) **silently skip rescaling** and store
+       `out` directly.
+  - **`ScaleColumns` / `ScaleAttentionHead` / `ScaleExpertColumns` (`scale != 1.0`):**
+    `out[r] = mul(w[r], scale)` for `r in 0..rows`, then `Dtype::store`. Uniform scaling across all
+    `in_features` columns with `scale != 1.0` on post-normed Gemma 4 matrices is refused with
+    `Error::InvalidArgument`.
+  - **`AddRank1` (`alpha != 0.0`):** for each `cols[idx]`, `av = mul(alpha, v_f32[idx])`, then
+    `out[r] = add(w[r], mul(u_f32[r], av))` for `r in 0..rows`, then `Dtype::store`.
+  - **`ScaleExpertScalar` & `ScaleExpertScalarsBatch` (`Gemma4DownExpsScale`, `F32 [E]`):**
+    - Evaluates `(expert, m)` entries sequentially: pushes `(layer, expert, prev_bits)` onto
+      `saved_scalars` and computes
+      `next_bits = if m == 1.0 { prev_bits } else { mul(f32::from_bits(prev_bits), m).to_bits() }`
+      (subnormals survive `m == 1.0` as raw bits and flush under DAZ/FTZ for any `m != 1.0`).
+    - **Per-op uniform-scaling guard:** folds duplicate experts within the op via
+      `entry = mul(entry, m)` starting from `1.0_f32`; if `per_expert.len() == num_e`,
+      `(first - 1.0_f32).abs() > 1e-7`, and all entries satisfy `(v - first).abs() <= 1e-6`
+      (per-op absolute tolerance), refuses with `Error::InvalidArgument` because `post_ffw_norm_2`
+      cancels uniform expert scaling.
+- **In-place `copy_into_b{16,32}` scatter & atomic `rollback()`:**
+  - Mutations stage only touched slices and dispatch `copy_into_b16` / `copy_into_b32` in one
+    synchronous command buffer (`commit_and_wait`), preserving **0-ULP GPU == CPU** coherence on
+    both `StorageKind::Owned` and `StorageKind::Mapped` (`MAP_PRIVATE`).
+  - `rollback()` pre-validates target resolution and whole-model `check_exclusivity` across **every**
+    distinct `TargetKey` in `saved_cols` and **every** distinct `layer` in `saved_scalars` *before*
+    writing any bytes or popping `self.frames`, then restores earliest pre-frame raw bits in LIFO
+    order with zero arithmetic / zero `R_dt`.
