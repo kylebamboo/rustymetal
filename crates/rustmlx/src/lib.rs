@@ -56,6 +56,7 @@ pub mod nemotron_h;
 pub mod nn;
 mod nn_config_checks;
 pub mod optim;
+pub mod preflight;
 pub mod qwen4;
 mod layout;
 pub mod random;

@@ -26,11 +26,69 @@ pub struct LoraMemoryEstimate {
     pub master_and_optim_bytes: u64,
     /// `f32` gradients + accumulation buffers (`8 * total_trainable_elements`).
     pub grad_and_accum_bytes: u64,
+    /// Backward-aware activation footprint for the training shape and checkpoint interval.
+    pub activation_bytes: u64,
+    /// Chunked-logit footprint: `5 * LOSS_CHUNK_ROWS * vocab_size * 4` (logits, log-softmax,
+    /// gathered targets, F32 scratch, output gradient).
+    pub logit_bytes: u64,
+    /// Idle Metal buffer pool cap (`alloc::max_cached_bytes()`; 256 MiB with `--low-mem`).
+    pub pool_bytes: u64,
+    /// Multiplier applied to base weights (`2` for `--no-mmap` or a non-16 KiB page size).
+    pub weight_multiplier: u64,
+    /// Resident base-model weight bytes including [`Self::weight_multiplier`].
+    pub resident_base_weight_bytes: u64,
 }
 
-/// Estimate trainable parameter counts and persistent optimizer/gradient bytes for `config` on
-/// `model`, classifying the run as ordinary dense LoRA vs QLoRA.
-pub fn estimate_memory(model: &LlamaModel, config: &LoraConfig) -> Result<LoraMemoryEstimate> {
+impl LoraMemoryEstimate {
+    /// Saturating peak footprint: resident weights + optimizer/master + gradients/accum +
+    /// activations + chunked logits + Metal pool cap.
+    pub fn total_peak_bytes(&self) -> u64 {
+        [
+            self.resident_base_weight_bytes,
+            self.master_and_optim_bytes,
+            self.grad_and_accum_bytes,
+            self.activation_bytes,
+            self.logit_bytes,
+            self.pool_bytes,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add)
+    }
+}
+
+/// Training shape used to bound activation and logit memory in [`estimate_memory_for`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrainShape {
+    /// Sequence length (`tokens per example`).
+    pub seq_len: usize,
+    /// Micro-batch size.
+    pub batch: usize,
+    /// DPO holds chosen+rejected graphs live together (2x activations).
+    pub is_dpo: bool,
+}
+
+impl Default for TrainShape {
+    fn default() -> Self {
+        TrainShape { seq_len: 4096, batch: 1, is_dpo: false }
+    }
+}
+
+/// Estimate trainable parameter counts, persistent optimizer/gradient bytes, backward-aware
+/// activation/logit bytes and the pool cap for `config` on `model`, classifying the run as
+/// ordinary dense LoRA vs QLoRA. `checkpoint_every == 0` disables activation checkpointing
+/// (every layer's activations stay live); otherwise `min(checkpoint_every, num_layers)` layers
+/// are live at once (gradient checkpointing).
+pub fn estimate_memory(model: &LlamaModel, config: &LoraConfig, checkpoint_every: usize) -> Result<LoraMemoryEstimate> {
+    estimate_memory_for(model, config, checkpoint_every, TrainShape::default())
+}
+
+/// [`estimate_memory`] for an explicit training [`TrainShape`].
+pub fn estimate_memory_for(
+    model: &LlamaModel,
+    config: &LoraConfig,
+    checkpoint_every: usize,
+    shape: TrainShape,
+) -> Result<LoraMemoryEstimate> {
     let c = &model.config;
     crate::lora::config::refuse_gemma4_expert_targets(model, &config.target_modules)?;
     config.validate(c)?;
@@ -56,6 +114,28 @@ pub fn estimate_memory(model: &LlamaModel, config: &LoraConfig) -> Result<LoraMe
     let total = lora_elems.saturating_add(saved_elems);
     let base_weight_bytes = model.base_weight_bytes() as u64;
     let n = total as u64;
+    let s = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
+    let tokens = s(shape.batch).saturating_mul(s(shape.seq_len));
+    let layers_live = if checkpoint_every == 0 { c.num_layers } else { checkpoint_every.min(c.num_layers) };
+    let per_layer = tokens
+        .saturating_mul(4)
+        .saturating_mul(s(c.hidden_size).saturating_mul(32).saturating_add(s(c.intermediate_size).saturating_mul(12)));
+    let boundary = s(c.num_layers).saturating_mul(tokens).saturating_mul(s(c.hidden_size)).saturating_mul(4);
+    let attn_mask = s(c.num_layers)
+        .saturating_mul(s(shape.batch))
+        .saturating_mul(s(shape.seq_len))
+        .saturating_mul(s(shape.seq_len))
+        .saturating_mul(4);
+    let dpo_mult = if shape.is_dpo { 2 } else { 1 };
+    let activation_bytes = s(layers_live)
+        .saturating_mul(per_layer)
+        .saturating_add(boundary)
+        .saturating_add(attn_mask)
+        .saturating_mul(dpo_mult);
+    let logit_bytes = s(crate::lora::train::LOSS_CHUNK_ROWS)
+        .saturating_mul(s(c.vocab_size))
+        .saturating_mul(20);
+    let weight_multiplier = crate::preflight::weight_multiplier();
     Ok(LoraMemoryEstimate {
         is_qlora: !model.is_dense_float(),
         base_summary: model.weight_kind_summary(),
@@ -65,6 +145,11 @@ pub fn estimate_memory(model: &LlamaModel, config: &LoraConfig) -> Result<LoraMe
         total_trainable_elements: total,
         master_and_optim_bytes: n.saturating_mul(12),
         grad_and_accum_bytes: n.saturating_mul(8),
+        activation_bytes,
+        logit_bytes,
+        pool_bytes: s(crate::alloc::max_cached_bytes()),
+        weight_multiplier,
+        resident_base_weight_bytes: base_weight_bytes.saturating_mul(weight_multiplier),
     })
 }
 

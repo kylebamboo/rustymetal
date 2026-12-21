@@ -6,7 +6,8 @@ use rustmlx::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
 use rustmlx::dpo::ref_cache::{RefCacheKey, compute_ref_nlls, load_ref_cache, save_ref_cache_atomic};
 use rustmlx::dpo::{DpoConfig, DpoTrainer, PreferenceBatch, PreferenceLossKind};
 use rustmlx::lora::{
-    Ia3Config, LoraAdapter, LoraConfig, estimate_memory, parse_merge_dtype, save_merged_checkpoint,
+    Ia3Config, LoraAdapter, LoraConfig, TrainShape, estimate_memory, estimate_memory_for,
+    parse_merge_dtype, save_merged_checkpoint,
 };
 use rustmlx::nn::LlamaModel;
 use rustmlx::optim::{LrSchedule, LrScheduleKind};
@@ -62,7 +63,12 @@ training & optimiser options:
   --accum N                        Gradient accumulation micro-batches per step (default: 1)
   --seed S                         Philox seed for A init and training dropout (default: 0)
   --low-mem                        Cap Metal buffer pool cache to 256 MiB for memory-constrained Macs
-  --cpu                            Run on CPU reference stream (bit-identical to GPU)
+  --cpu                            Run on CPU reference stream (bit-identical to GPU; skips Metal wired checks)
+
+preflight (peak-memory check before training):
+  --skip-preflight                 Continue even if preflight refuses (prints the override line and guidance)
+  --preflight-only                 Run the pre-load check, print the report and exit without loading weights
+  --trace-peak-mem                 Sample Metal allocation + vm_stat every 100 ms; print a summary after step 0
 
 adapter rank, DoRA, IA3, targets & export options:
   --dora                           Enable DoRA / QDoRA (PEFT use_dora = true, lora_magnitude_vector)
@@ -87,7 +93,7 @@ adapter rank, DoRA, IA3, targets & export options:
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [--raw] [--dora] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] --out <dir> <model>"
+        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [--raw] [--dora] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -148,6 +154,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut peft_experts, mut save_merged, mut merged_dtype) = (false, None::<String>, None);
     let (mut use_ia3, mut ia3_ffn_spec) = (false, None::<Vec<String>>);
     let (mut rank_set, mut alpha_set, mut dropout_set, mut seed_set) = (false, false, false, false);
+    let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
     let mut seen_flags = Vec::<String>::new();
 
     let mut args = raw_args.into_iter();
@@ -176,6 +183,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         match a.as_str() {
             "--cpu" => cpu = true,
             "--low-mem" => low_mem = true,
+            "--skip-preflight" => skip_preflight = true,
+            "--preflight-only" => preflight_only = true,
+            "--trace-peak-mem" => trace_peak_mem = true,
             "--raw" => raw_mode = true,
             "--cache-ref-logprobs" => cache_ref_logprobs = Some(val("a .safetensors file")),
             "--rewrite-ref-logprobs" => rewrite_ref_logprobs = true,
@@ -251,7 +261,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             _ => usage(),
         }
     }
-    let (Some(model_path), Some(out)) = (model_path, out) else { usage() };
+    let Some(model_path) = model_path else { usage() };
+    let out = match out {
+        Some(o) => o,
+        None if preflight_only => String::new(),
+        None => usage(),
+    };
     // before the --ia3 flag checks: the --init-adapter refusal is the more specific one
     if init_adapter.is_some()
         && (cfg.use_dora
@@ -327,6 +342,18 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     cfg.base_model_name_or_path = Some(model_path.clone());
     let device = if cpu { Device::Cpu } else { Device::Gpu };
     let path = std::path::Path::new(&model_path);
+    let facts = if cpu { rustmlx::preflight::probe_cpu() } else { rustmlx::preflight::probe() };
+    let need_a = rustmlx::preflight::Need {
+        base_weight_bytes: rustmlx::preflight::estimate_weight_bytes(path)?
+            .saturating_mul(rustmlx::preflight::weight_multiplier()),
+        trainable_state_bytes: 0,
+        activation_bytes: 0,
+        pool_bytes: rustmlx::alloc::max_cached_bytes() as u64,
+    };
+    rustmlx::preflight::run_with_facts(&need_a, &facts, skip_preflight, preflight_only)?;
+    if preflight_only {
+        return Ok(());
+    }
     let t0 = Instant::now();
     let (tok, mut model) = if path.extension().is_some_and(|e| e == "gguf") {
         let g = rustmlx::gguf::Gguf::open(path, device)?;
@@ -388,7 +415,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
 
     let active_cfg = model.adapter.as_ref().ok_or_else(|| Error::Internal("missing adapter".into()))?.config.clone();
     let is_ia3 = model.adapter.as_ref().is_some_and(LoraAdapter::is_ia3);
-    let mem_est = estimate_memory(&model, &active_cfg)?;
+    let mem_est = estimate_memory(&model, &active_cfg, 0)?;
     let mode_tag = if is_ia3 {
         "IA3"
     } else {
@@ -420,6 +447,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         .iter()
         .map(|(p, c, r)| delim.encode_pair(&tok, p, c, r))
         .collect::<Result<Vec<_>>>()?;
+    let max_seq = pairs.iter().map(|p| p.chosen_tokens.len().max(p.rejected_tokens.len())).max().unwrap_or(0);
+    let mem_est = estimate_memory_for(&model, &active_cfg, 0, TrainShape { seq_len: max_seq, batch, is_dpo: true })?;
+    let need_b = rustmlx::preflight::Need {
+        base_weight_bytes: mem_est.resident_base_weight_bytes,
+        trainable_state_bytes: mem_est.master_and_optim_bytes.saturating_add(mem_est.grad_and_accum_bytes),
+        activation_bytes: mem_est.activation_bytes.saturating_add(mem_est.logit_bytes),
+        pool_bytes: mem_est.pool_bytes,
+    };
+    rustmlx::preflight::run_with_facts(&need_b, &facts, skip_preflight, false)?;
 
     let pad = ["<|endoftext|>", "<|end_of_text|>", "<|eot|>", "<｜end▁of▁sentence｜>"]
         .iter()
@@ -451,6 +487,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
 
     rustmlx::alloc::reset_peak();
+    let tracer = trace_peak_mem.then(rustmlx::preflight::PeakMemTracer::start);
     let t1 = Instant::now();
     let (mut next, mut total_rows) = (0usize, 0usize);
     for s in 0..steps {
@@ -489,6 +526,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             st.grad_norm,
             dt * 1e3
         );
+        if s == 0 && let Some(t) = &tracer {
+            eprintln!("{}", t.snapshot().summary_line());
+        }
+    }
+    if let Some(t) = tracer {
+        let tr = t.finish();
+        if steps > 1 {
+            eprintln!("{}", tr.summary_line());
+        }
     }
     let total = t1.elapsed().as_secs_f64();
     eprintln!(

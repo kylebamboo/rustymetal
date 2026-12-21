@@ -54,6 +54,13 @@ impl Device {
         unsafe { msg!(u64; self.as_ptr(), "recommendedMaxWorkingSetSize") }
     }
 
+    /// Bytes currently allocated by Metal for this process on the device
+    /// (`[MTLDevice currentAllocatedSize]`). Live counter, not a peak. Diagnostics.
+    pub fn current_allocated_size(&self) -> u64 {
+        // SAFETY: live MTLDevice; property `currentAllocatedSize` returns NSUInteger.
+        unsafe { msg!(NSUInteger; self.as_ptr(), "currentAllocatedSize") as u64 }
+    }
+
     /// Whether this GPU supports `family` (`[MTLDevice supportsFamily:]`).
     pub fn supports_family(&self, family: GpuFamily) -> bool {
         // SAFETY: live MTLDevice; `supportsFamily:` takes MTLGPUFamily (NSInteger) and returns BOOL.
