@@ -25,7 +25,7 @@ still keeps every buffer-local index in a `u32`. A cut moves to a page boundary 
 window is never split (one shared page when two tensors meet on that boundary). Element-indexed operations (slice, concatenate, copy)
 stay 32-bit because the index is local to the window, not to the file. Requirements for a tensor to be used in place, otherwise it is copied and counted as owned:
 
-- the tensor's bytes lie wholly inside one window (a tensor longer than the window, or one that still crosses a cut, is copied);
+- the tensor's bytes lie wholly inside one window (a tensor longer than the window, or one that still crosses a cut, is copied). A span whose page-aligned length is over the window cap is dropped before planning (since `60688c44`): no window can hold it, so a file whose only span is that long gets no window and no Metal buffer at all — `locate` returns `None` and the caller copies it from the read-only map for `slice()`. The cap stays `window_cap(max_buffer)`, so the rule is cap-generic.
 - a single buffer used to be the whole file, so only the first 2^32 words (16 GiB) could be viewed. Mistral Small 4 Q4_K_M (39 GB and 33 GB shards) then kept **25.7 GB of its 72.6 GB mapped** (the Q4_K inside the first 16 GiB of each shard) and copied 29.0 GB of later Q4_K. Windows are what lift that cap; the 25.7 GB figure is the single-buffer measurement, not the windowed one;
 - the tensor starts on a 16-byte boundary of the file (the kernels load a super-block's header words as one 16-byte
   vector; the default GGUF alignment is 32, and the `Q4_K` row size 144 is a multiple of 16, so every row and every
