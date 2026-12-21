@@ -17,7 +17,7 @@ use rustmlx::wsp::{
 use rustmlx::{Array, Device, Error, alloc, json, safetensors};
 use std::path::Path;
 
-fn write_dense_moe_sized(dir: &Path, dt: Dtype, n_exp: usize, d: usize, ie: usize, seed: u64) {
+pub(crate) fn write_dense_moe_sized(dir: &Path, dt: Dtype, n_exp: usize, d: usize, ie: usize, seed: u64) {
     let (v, h, hkv, hd, top_k, is, layers) = (32usize, 4usize, 2usize, d / 4, 2usize, 16usize, 2usize);
     let cfg = format!(
         r#"{{"model_type":"qwen2_moe","hidden_size":{d},"num_hidden_layers":{layers},"num_attention_heads":{h},

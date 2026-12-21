@@ -8,7 +8,7 @@ use super::mutate::{
 use super::ops::{
     ColumnTarget, EditOp, ExpertTarget, TargetKey, compute_projected_col, compute_rank1_col,
     compute_scaled_col, dot_f64, effective_dir_f64, norm_f64, resolve_column_target,
-    resolve_expert_target, resolve_gemma4_down_exps_scale, validate_cols,
+    resolve_expert_target, resolve_gemma4_down_exps_scale, resolve_target_slice, validate_cols,
 };
 use super::report;
 use crate::array::NodeIds;
@@ -198,6 +198,32 @@ impl WeightEditSession {
         true
     }
 
+    fn check_basis_dim(&self, layer: usize, target: Option<TensorTarget>, len: usize) -> Result<()> {
+        if let Some(prot) = self.protected_ffn_basis.get(&layer) {
+            for b in prot {
+                if b.len() != len {
+                    return Err(Error::InvalidArgument(format!(
+                        "MGS direction length {len} != protected basis length {} at layer {layer}",
+                        b.len()
+                    )));
+                }
+            }
+        }
+        for (&(l, t), comm) in &self.committed_basis {
+            if l == layer && target.is_none_or(|want| want == t) {
+                for b in comm {
+                    if b.len() != len {
+                        return Err(Error::InvalidArgument(format!(
+                            "MGS direction length {len} != committed basis length {} at layer {layer}",
+                            b.len()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Seed a layer-level protected control direction (e.g. `u_true_end`) at `(layer, FfnBlock)`
     /// via two-pass Modified Gram-Schmidt. All [`TensorTarget`] candidates at `layer` inherit it.
     pub fn seed_protected_ffn_direction(&mut self, layer: usize, d_raw: &[f64]) -> Result<()> {
@@ -207,6 +233,7 @@ impl WeightEditSession {
                 self.fingerprint.num_layers
             )));
         }
+        self.check_basis_dim(layer, None, d_raw.len())?;
         let raw_norm = norm_f64(d_raw);
         if !raw_norm.is_finite() || raw_norm == 0.0 {
             return Err(Error::InvalidArgument(
@@ -254,6 +281,7 @@ impl WeightEditSession {
                 self.fingerprint.num_layers
             )));
         }
+        self.check_basis_dim(layer, Some(target), d_raw.len())?;
         let raw_norm = norm_f64(d_raw);
         if !raw_norm.is_finite() || raw_norm == 0.0 {
             return Err(Error::InvalidArgument(
@@ -603,57 +631,45 @@ impl WeightEditSession {
 
     /// Pop the top snapshot frame and unwind all saved raw bits and committed basis vectors in
     /// strict reverse (LIFO) order with zero arithmetic / zero `R_dt`.
+    ///
+    /// Pre-validates target resolution and whole-model storage exclusivity on every distinct
+    /// [`TargetKey`] and scalar layer *before* writing any bytes or popping `self.frames`.
     pub fn rollback(&mut self, model: &mut LlamaModel) -> Result<bool> {
         self.verify_model(model)?;
-        let Some(frame) = self.frames.pop() else {
+        let Some(frame) = self.frames.last() else {
             return Ok(false);
         };
 
-        // 1. Unwind saved columns in strict reverse (LIFO) order, batching adjacent same-target writes.
         let mut grouped: BTreeMap<TargetKey, Vec<(usize, RawColumnBits)>> = BTreeMap::new();
-        for (key, col, orig) in frame.saved_cols.into_iter().rev() {
-            grouped.entry(key).or_default().push((col, orig));
+        for (key, col, orig) in frame.saved_cols.iter().rev() {
+            grouped.entry(*key).or_default().push((*col, orig.clone()));
         }
-        for (key, cols) in grouped {
-            match key {
-                TargetKey::AttnOut(l) => {
-                    let (w, rows, in_f, _, _) = resolve_column_target(model, l, ColumnTarget::AttnOut)?;
-                    let storage = check_exclusivity(model, w)?;
-                    write_columns_inplace(w, &storage, 0, rows, in_f, &cols)?;
-                }
-                TargetKey::DenseMlp(l) => {
-                    let (w, rows, in_f, _, _) = resolve_column_target(model, l, ColumnTarget::DenseMlp)?;
-                    let storage = check_exclusivity(model, w)?;
-                    write_columns_inplace(w, &storage, 0, rows, in_f, &cols)?;
-                }
-                TargetKey::SharedExpert(l) => {
-                    let (w, rows, in_f, _, _) =
-                        resolve_column_target(model, l, ColumnTarget::SharedExpert)?;
-                    let storage = check_exclusivity(model, w)?;
-                    write_columns_inplace(w, &storage, 0, rows, in_f, &cols)?;
-                }
-                TargetKey::MoeDown(l, e) => {
-                    let (w, _, rows, in_f, _, _) =
-                        resolve_expert_target(model, l, ExpertTarget::MoeDown, e)?;
-                    let storage = check_exclusivity(model, w)?;
-                    write_columns_inplace(w, &storage, e * rows * in_f, rows, in_f, &cols)?;
-                }
-                TargetKey::Gemma4MoeDown(l, e) => {
-                    let (w, _, rows, in_f, _, _) =
-                        resolve_expert_target(model, l, ExpertTarget::Gemma4MoeDown, e)?;
-                    let storage = check_exclusivity(model, w)?;
-                    write_columns_inplace(w, &storage, e * rows * in_f, rows, in_f, &cols)?;
-                }
-                TargetKey::Gemma4DownExpsScale(_) => {}
-            }
-        }
-
-        // 2. Unwind `down_exps_scale` raw bits in strict reverse (LIFO) order so the earliest
-        //    pre-frame `orig_bits` wins for every touched `(layer, expert)`.
         let mut scalar_restore: BTreeMap<usize, BTreeMap<usize, u32>> = BTreeMap::new();
-        for (layer, expert, orig_bits) in frame.saved_scalars.into_iter().rev() {
+        for &(layer, expert, orig_bits) in frame.saved_scalars.iter().rev() {
             scalar_restore.entry(layer).or_default().insert(expert, orig_bits);
         }
+
+        // Pre-validate every distinct column target and scalar layer before mutating or popping.
+        for &key in grouped.keys() {
+            let (w, _, _, _) = resolve_target_slice(model, key)?;
+            let _ = check_exclusivity(model, w)?;
+        }
+        for &layer in scalar_restore.keys() {
+            let (scale_arr, _) = resolve_gemma4_down_exps_scale(model, layer)?;
+            let _ = check_exclusivity(model, scale_arr)?;
+        }
+
+        // 1. Unwind saved columns in strict reverse (LIFO) order.
+        for (key, cols) in &grouped {
+            if matches!(key, TargetKey::Gemma4DownExpsScale(_)) {
+                continue;
+            }
+            let (w, expert_base, rows, in_f) = resolve_target_slice(model, *key)?;
+            let storage = check_exclusivity(model, w)?;
+            write_columns_inplace(w, &storage, expert_base, rows, in_f, cols)?;
+        }
+
+        // 2. Unwind `down_exps_scale` raw bits in strict reverse (LIFO) order.
         for (layer, per_e) in scalar_restore {
             let (scale_arr, _) = resolve_gemma4_down_exps_scale(model, layer)?;
             let storage = check_exclusivity(model, scale_arr)?;
@@ -661,14 +677,15 @@ impl WeightEditSession {
             write_scalars_f32_inplace(scale_arr, &storage, &entries)?;
         }
 
-        // 3. Unwind committed orthogonal directions in strict LIFO order.
+        // 3. All restores succeeded: pop frame and unwind committed directions & session logs.
+        let Some(frame) = self.frames.pop() else {
+            return Ok(false);
+        };
         for (layer, target) in frame.committed_dirs_pushed.into_iter().rev() {
             if let Some(v) = self.committed_basis.get_mut(&(layer, target)) {
                 v.pop();
             }
         }
-
-        // 4. Revert applied log and deduplicated weight-count map to the frame boundary.
         self.applied.truncate(frame.applied_len_before);
         for (key, col, _) in frame.unique_edited_added {
             self.unique_edited.remove(&(key, col));

@@ -1,13 +1,14 @@
 //! T0 `f64` GLU-invariant signed differential localization (`wsp::locate`).
 //!
-//! Uses plain IEEE-754 `f64` `+ - * /` and owned `reference::ops::sqrt_f64` (zero libm, zero FMA),
-//! fixed ascending iteration order, deterministic descending score with ascending
-//! `(layer, expert, col)` tie-break, and 1-expert-at-a-time streaming for MoE layers.
+//! Uses plain IEEE-754 `f64` `+ - * /` and correctly rounded IEEE-754 sqrt via
+//! `reference::ops::sqrt_f64` (zero FMA), fixed ascending iteration order, deterministic
+//! descending score with ascending `(layer, expert, col)` tie-break, and 1-expert-at-a-time
+//! streaming for MoE layers.
 
 use super::mutate::{check_wsp_supported, read_matrix_f32_slice};
 use super::ops::{
     ColumnTarget, ExpertTarget, effective_dir_f64, norm_f64, resolve_column_target,
-    resolve_expert_target, resolve_gemma4_down_exps_scale,
+    resolve_expert_target,
 };
 use crate::nn::{LlamaModel, Mixer};
 use crate::steer::{MlpActivationKind, MlpActivationTap};
@@ -346,6 +347,22 @@ fn extract_moe_tap_host(tap: &MlpActivationTap, expected_layer: usize) -> Result
             "locate_moe_expert_columns: tap has 0 tokens".into(),
         ));
     }
+    let tk = tokens.checked_mul(top_k).ok_or_else(|| {
+        Error::InvalidArgument("locate_moe_expert_columns: tokens * top_k overflow".into())
+    })?;
+    if idx.dtype() != Dtype::U32 {
+        return Err(Error::InvalidArgument(format!(
+            "locate_moe_expert_columns: expected U32 idx tensor, got {:?}",
+            idx.dtype()
+        )));
+    }
+    if idx.size() != tk || weights.size() != tk {
+        return Err(Error::InvalidArgument(format!(
+            "locate_moe_expert_columns: idx/weights size ({}, {}) != tokens * top_k ({tk})",
+            idx.size(),
+            weights.size()
+        )));
+    }
     let idx_u32 = idx.to_bits()?;
     let w_f32 = weights.try_astype(Dtype::F32)?.to_vec()?;
     let a_f32 = expert_act.try_astype(Dtype::F32)?.to_vec()?;
@@ -419,10 +436,31 @@ pub fn locate_moe_expert_columns(
     let pos_means = accumulate_unconditional_means_all_experts(num_e, &pos_host)?;
 
     let down_scales: Option<Vec<f32>> = match target {
-        ExpertTarget::Gemma4MoeDown => match resolve_gemma4_down_exps_scale(model, layer) {
-            Ok((arr, _)) => Some(arr.to_vec()?),
-            Err(_) => None,
-        },
+        ExpertTarget::Gemma4MoeDown => {
+            let g4 = model.gemma4.as_ref().ok_or_else(|| {
+                Error::InvalidArgument("Gemma4MoeDown requires a Gemma 4 model".into())
+            })?;
+            let gl = g4
+                .layers
+                .get(layer)
+                .ok_or_else(|| Error::InvalidArgument(format!("layer {layer} out of range")))?;
+            let moe = gl.moe.as_ref().ok_or_else(|| {
+                Error::InvalidArgument(format!("Gemma 4 layer {layer} has no MoE branch"))
+            })?;
+            match &moe.down_exps_scale {
+                Some(arr) => {
+                    let v = arr.to_vec()?;
+                    if v.len() != num_e {
+                        return Err(Error::InvalidArgument(format!(
+                            "locate_moe_expert_columns: down_exps_scale len {} != num_experts {num_e}",
+                            v.len()
+                        )));
+                    }
+                    Some(v)
+                }
+                None => None,
+            }
+        }
         ExpertTarget::MoeDown => None,
     };
 
