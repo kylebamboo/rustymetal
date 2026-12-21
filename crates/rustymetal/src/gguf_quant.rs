@@ -274,9 +274,11 @@ impl GgufWeight {
             let qs3 = q3.try_slice(1, first, first + rows)?;
             first += rows;
             if !(qs3.offset() * qs3.dtype().size()).is_multiple_of(4) {
-                // 2-byte carrier (`Q6_K`) with odd row prefix and odd K/256: fall back to a
-                // contiguous owned copy so Metal `set_buffer` stays 4-byte aligned.
-                let flat = qs3.try_contiguous()?.try_reshape(&[e * rows, self.qs.shape()[1]])?;
+                // 2-byte carrier (`Q6_K`) with odd row prefix and odd K/256: fall back to an
+                // unconditional owned `Prim::Copy` (`try_contiguous` would no-op when `e == 1`)
+                // so Metal `set_buffer` stays 4-byte aligned.
+                let flat = Array::op(Prim::Copy, qs3.dtype(), qs3.shape().to_vec(), qs3.device(), vec![qs3])?
+                    .try_reshape(&[e * rows, self.qs.shape()[1]])?;
                 parts.push(GgufWeight::new(self.format, vec![e, rows, self.cols()], flat.clone(), flat));
             } else {
                 let view = ExpertRows { stride: n, qs3, flat: Arc::new(OnceLock::new()) };
