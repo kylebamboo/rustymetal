@@ -25,6 +25,23 @@ struct T1DenseParams {
 }
 
 impl T1DenseParams {
+    fn from_matmul(p: &MatmulParams) -> Self {
+        Self {
+            m: p.m,
+            n: p.n,
+            k: p.k,
+            batch: p.batch,
+            a_bs: p.a_bs,
+            a_rs: p.a_rs,
+            a_cs: p.a_cs,
+            a_off: p.a_off,
+            b_bs: p.b_bs,
+            b_rs: p.b_rs,
+            b_cs: p.b_cs,
+            b_off: p.b_off,
+        }
+    }
+
     fn to_bytes(self) -> [u8; 80] {
         let mut out = [0u8; 80];
         out[0..4].copy_from_slice(&self.m.to_ne_bytes());
@@ -77,9 +94,45 @@ fn decode_matvec(p: &MatmulParams, in_dt: crate::Dtype, out_dt: crate::Dtype) ->
 /// up to 640 columns with too few threadgroups; wide layers already stream at memory bandwidth there).
 const MV_KC_MAX_N: u32 = 640;
 
-/// Encode `Prim::FastMatmul` on GPU: uses `t1_dense_mm{64,32,16}_*` (`simdgroup_matrix` 8x8) when
-/// hardware supports `Apple7+` and `M >= 8`, with automatic Split-K for narrow-N / large-K `M <= 16`
-/// projections, falling back to T2 `matvec` for tiny `M < 8` decode rows.
+/// Ultra-narrow `N` + large `K` Split-K crossover for `M in 4..=8`: when `t1_dense_mv_kc_mr` (`BN = 8`)
+/// would launch fewer than `MV_MR_SPLITK_MAX_TGS` threadgroups across `N` and `batch` and `K >= MV_MR_SPLITK_MIN_K`,
+/// yield to `t1_dense_mm16_sk` so Split-K keeps wide GPUs occupied.
+pub(crate) const MV_MR_SPLITK_MAX_TGS: usize = 32;
+pub(crate) const MV_MR_SPLITK_MIN_K: u32 = 2048;
+
+/// Which multi-row K-contiguous decode GEMV (`t1_dense_mv_kc_m4_*` for `M in 2..=4`,
+/// `t1_dense_mv_kc_m8_*` for `M in 5..=8`) a node runs, if any. Dispatched before `allow_sk_m4` /
+/// `t1_dense_mm16`; keeps `t1_dense_mm16_sk` only when `M >= 4`, `ceil(N / 8) * batch < 32`, and `K >= 2048`.
+pub(crate) fn decode_matvec_mr(p: &MatmulParams, in_dt: crate::Dtype, out_dt: crate::Dtype) -> Option<&'static str> {
+    let dt_ok = matches!(in_dt, crate::Dtype::F16 | crate::Dtype::BF16 | crate::Dtype::F32)
+        && (out_dt == in_dt || out_dt == crate::Dtype::F32);
+    let aligned4 = |v: i64| v >= 0 && v % 4 == 0;
+    if !dt_ok
+        || !(2..=8).contains(&p.m)
+        || p.n == 0
+        || p.k == 0
+        || p.batch == 0
+        || p.b_rs != 1
+        || p.b_cs == 1
+        || p.a_cs != 1
+        || !p.k.is_multiple_of(8)
+        || ![p.a_bs, p.a_rs, p.a_off, p.b_bs, p.b_cs, p.b_off].into_iter().all(aligned4)
+    {
+        return None;
+    }
+    if p.m >= 4
+        && (p.n as usize).div_ceil(8).saturating_mul(p.batch as usize) < MV_MR_SPLITK_MAX_TGS
+        && p.k >= MV_MR_SPLITK_MIN_K
+    {
+        return None;
+    }
+    Some(if p.m <= 4 { "m4" } else { "m8" })
+}
+
+/// Encode `Prim::FastMatmul` on GPU: uses `t1_dense_mv_*` for `M == 1` decode, `t1_dense_mv_kc_{m4,m8}_*`
+/// for K-contiguous `M in 2..=8` (yielding to Split-K on ultra-narrow `N` + large `K`), and
+/// `t1_dense_mm{64,32,16}_*` (`simdgroup_matrix` 8x8) when hardware supports `Apple7+` and `M >= 8`,
+/// falling back to T2 `matvec` for ineligible small-`M` shapes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gpu(
     ctx: &kernels::Context,
@@ -107,6 +160,20 @@ pub(crate) fn encode_gpu(
         }
         return Ok(1);
     }
+    if let Some(mr) = decode_matvec_mr(&p, inputs[0].dtype(), node.dtype()) {
+        let pso = ctx.pipeline(&format!("t1_dense_mv_kc_{mr}_{tag}"))?;
+        let dp = T1DenseParams::from_matmul(&p);
+        enc.set_pipeline(&pso);
+        enc.set_buffer(0, ins[0].buffer(), 0);
+        enc.set_buffer(1, ins[1].buffer(), 0);
+        enc.set_buffer(2, out.buffer(), 0);
+        enc.set_bytes(3, &dp.to_bytes());
+        enc.dispatch_threadgroups(
+            MTLSize::new((p.n as usize).div_ceil(8), 1, p.batch as usize),
+            MTLSize::x(128),
+        );
+        return Ok(1);
+    }
     let allow_sk_m4 = p.m >= 4 && p.m <= 32 && p.k >= 512;
     if !ctx.caps.simdgroup_f16_f32 || (!super::params::use_t1_gemm(p.m) && !allow_sk_m4) || p.k == 0 {
         let (pso, narrow) = matmul::plain_pipeline(ctx, &p, tag)?;
@@ -119,20 +186,7 @@ pub(crate) fn encode_gpu(
         return Ok(1);
     }
 
-    let dp = T1DenseParams {
-        m: p.m,
-        n: p.n,
-        k: p.k,
-        batch: p.batch,
-        a_bs: p.a_bs,
-        a_rs: p.a_rs,
-        a_cs: p.a_cs,
-        a_off: p.a_off,
-        b_bs: p.b_bs,
-        b_rs: p.b_rs,
-        b_cs: p.b_cs,
-        b_off: p.b_off,
-    };
+    let dp = T1DenseParams::from_matmul(&p);
 
     // Narrow-N prefill GEMMs (Qwen4's `[512, 2048] @ [2048, 1 | 256]` router and shared-expert gate fill
     // 8 to 32 of 80+ cores with 64x64 tiles) take the split-K kernel too, with at least two K splits.

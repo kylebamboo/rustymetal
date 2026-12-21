@@ -375,3 +375,110 @@ fn t1_dense_mm16_splitk_matches_t2_exact_across_narrow_n_and_dtypes() {
         }
     }
 }
+
+#[test]
+fn t1_dense_mv_kc_mr_matches_t2_exact_and_is_deterministic() {
+    // Exercises `t1_dense_mv_kc_m4_*` (M in 2..=4) and `t1_dense_mv_kc_m8_*` (M in 5..=8) across
+    // all 5 dtype tags (`f32`, `f16`, `f16_f32`, `bf16`, `bf16_f32`), narrow & wide N (including
+    // odd N where `col0 + 1 == N`), and the ultra-narrow Split-K crossover (`N=129, K=2048`),
+    // asserting T1 vs T2 Exact tolerances and 0-ULP repeat-run GPU determinism (`to_bits()`).
+    let dtype_cases: &[(Dtype, bool, f32, f32)] = &[
+        (Dtype::F32, false, 2e-3, 2e-3),
+        (Dtype::F16, false, 5e-3, 5e-3),
+        (Dtype::F16, true, 5e-3, 5e-3),
+        (Dtype::BF16, false, 5e-2, 5e-2),
+        (Dtype::BF16, true, 5e-2, 5e-2),
+    ];
+
+    // (n, k, ms): single-col + partial-lane K=8, narrow odd N (all M -> mv_kc_mr), wide odd N
+    // (all M -> mv_kc_mr), ultra-narrow N=129 K=2048 (M=2,3 -> mv_kc_m4; M=4..=8 -> mm16_sk),
+    // wide N=1024 K=2048.
+    let shape_cases: &[(usize, usize, &[usize])] = &[
+        (1, 8, &[2, 4, 8]),
+        (13, 256, &[2, 3, 4, 5, 7, 8]),
+        (305, 512, &[2, 3, 4, 5, 7, 8]),
+        (129, 2048, &[2, 3, 4, 5, 7, 8]),
+        (1024, 2048, &[2, 4, 8]),
+    ];
+
+    for &(n, k, ms) in shape_cases {
+        let w_vals: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.017 + 0.1).sin() * 0.25).collect();
+        for &(in_dt, out_f32, abs_tol, rel_tol) in dtype_cases {
+            let wt = Array::from_slice(&w_vals, &[n, k], Device::Gpu)
+                .unwrap()
+                .try_astype(in_dt)
+                .unwrap()
+                .try_transpose(&[1, 0])
+                .unwrap();
+            for &m in ms {
+                let x_vals: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.029 - 0.05).cos() * 0.25).collect();
+                let x = Array::from_slice(&x_vals, &[m, k], Device::Gpu)
+                    .unwrap()
+                    .try_astype(in_dt)
+                    .unwrap();
+                let (fast1, fast2, exact) = if out_f32 {
+                    (
+                        x.try_fast_matmul_f32(&wt).unwrap(),
+                        x.try_fast_matmul_f32(&wt).unwrap(),
+                        x.try_matmul_f32(&wt).unwrap(),
+                    )
+                } else {
+                    (
+                        x.try_fast_matmul(&wt).unwrap(),
+                        x.try_fast_matmul(&wt).unwrap(),
+                        x.try_matmul(&wt).unwrap(),
+                    )
+                };
+                let tag = if out_f32 { format!("{in_dt:?}->F32") } else { format!("{in_dt:?}") };
+                let label = format!("T1 dense_mv_kc_mr {tag} M={m} N={n} K={k}");
+                assert_eq!(fast1.to_bits().unwrap(), fast2.to_bits().unwrap(), "{label}: non-deterministic GPU bits");
+                let got = fast1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let want = exact.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                check_close(&got, &want, abs_tol, rel_tol, &label);
+            }
+        }
+    }
+
+    // Batched & strided 4-aligned view (`B = 2, M = 5, N = 33, K = 256` sliced from `[2, 8, 264]`):
+    // verifies `tg.z = batch`, `a_bs`, `a_rs`, `a_off`, `b_bs`, `b_cs`, `b_off`, and odd `N = 33`.
+    let (b, m, n, k) = (2usize, 5usize, 33usize, 256usize);
+    let x_full: Vec<f32> = (0..b * 8 * 264).map(|i| ((i as f32) * 0.023).sin() * 0.25).collect();
+    let w_full: Vec<f32> = (0..b * n * 264).map(|i| ((i as f32) * 0.019).cos() * 0.25).collect();
+    for &(in_dt, out_f32, abs_tol, rel_tol) in dtype_cases {
+        let x = Array::from_slice(&x_full, &[b, 8, 264], Device::Gpu)
+            .unwrap()
+            .try_astype(in_dt)
+            .unwrap()
+            .try_slice(1, 2, 2 + m)
+            .unwrap()
+            .try_slice(2, 4, 4 + k)
+            .unwrap();
+        let wt = Array::from_slice(&w_full, &[b, n, 264], Device::Gpu)
+            .unwrap()
+            .try_astype(in_dt)
+            .unwrap()
+            .try_slice(2, 4, 4 + k)
+            .unwrap()
+            .try_transpose(&[0, 2, 1])
+            .unwrap();
+        let (fast1, fast2, exact) = if out_f32 {
+            (
+                x.try_fast_matmul_f32(&wt).unwrap(),
+                x.try_fast_matmul_f32(&wt).unwrap(),
+                x.try_matmul_f32(&wt).unwrap(),
+            )
+        } else {
+            (
+                x.try_fast_matmul(&wt).unwrap(),
+                x.try_fast_matmul(&wt).unwrap(),
+                x.try_matmul(&wt).unwrap(),
+            )
+        };
+        let tag = if out_f32 { format!("{in_dt:?}->F32") } else { format!("{in_dt:?}") };
+        let label = format!("T1 dense_mv_kc_mr batched strided {tag}");
+        assert_eq!(fast1.to_bits().unwrap(), fast2.to_bits().unwrap(), "{label}: non-deterministic GPU bits");
+        let got = fast1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+        let want = exact.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+        check_close(&got, &want, abs_tol, rel_tol, &label);
+    }
+}

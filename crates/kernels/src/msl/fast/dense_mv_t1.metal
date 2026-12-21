@@ -97,6 +97,70 @@ template <typename T, typename OT>
     if (lane == 0u) C[ulong(batch) * P.n + col] = OT(s);
 }
 
+// Multi-row K-contiguous decode GEMV (`M in 2..=8`, `T1DenseParams` defined in `dense_matmul_t1.metal`).
+// 4 simdgroups x 32 lanes (128 threads), NR = 2 columns/simdgroup (BN = 8 columns/threadgroup),
+// grid `(ceil(N / 8), 1, batch)`. Zero threadgroup memory and zero barriers: each lane strides over K
+// in steps of 8 elements, loads weight vec4s once, and reuses them across up to MR activation rows.
+template <typename In, typename Out, uint MR>
+[[kernel]] void t1_dense_mv_kc_mr(
+    device const In*        A [[buffer(0)]],
+    device const In*        B [[buffer(1)]],
+    device Out*             C [[buffer(2)]],
+    constant T1DenseParams& P [[buffer(3)]],
+    uint3                   tg    [[threadgroup_position_in_grid]],
+    uint                    sg_id [[simdgroup_index_in_threadgroup]],
+    uint                    lane  [[thread_index_in_simdgroup]]
+) {
+    const uint batch = tg.z;
+    const uint col0 = tg.x * 8u + sg_id * 2u;
+    if (batch >= P.batch || col0 >= P.n) return;
+    const bool has1 = (col0 + 1u) < P.n;
+
+    device const In* a_base = A + P.a_off + long(batch) * P.a_bs;
+    device const In* b0 = B + P.b_off + long(batch) * P.b_bs + long(col0) * P.b_cs;
+    device const In* b1 = has1 ? (b0 + P.b_cs) : b0;
+
+    float acc[2][MR];
+    _Pragma("unroll") for (uint m = 0u; m < MR; ++m) {
+        acc[0][m] = 0.0f;
+        acc[1][m] = 0.0f;
+    }
+
+    for (uint k = lane * 8u; k < P.k; k += 256u) {
+        const float4 w0a = float4(*reinterpret_cast<device const vec<In, 4>*>(b0 + k));
+        const float4 w0b = float4(*reinterpret_cast<device const vec<In, 4>*>(b0 + k + 4u));
+        const float4 w1a = has1 ? float4(*reinterpret_cast<device const vec<In, 4>*>(b1 + k)) : float4(0.0f);
+        const float4 w1b = has1 ? float4(*reinterpret_cast<device const vec<In, 4>*>(b1 + k + 4u)) : float4(0.0f);
+        _Pragma("unroll") for (uint m = 0u; m < MR; ++m) {
+            if (m < P.m) {
+                device const In* am = a_base + long(m) * P.a_rs;
+                const float4 xa = float4(*reinterpret_cast<device const vec<In, 4>*>(am + k));
+                const float4 xb = float4(*reinterpret_cast<device const vec<In, 4>*>(am + k + 4u));
+                acc[0][m] += dot(xa, w0a) + dot(xb, w0b);
+                if (has1) {
+                    acc[1][m] += dot(xa, w1a) + dot(xb, w1b);
+                }
+            }
+        }
+    }
+
+    device Out* c_batch = C + ulong(batch) * ulong(P.m) * ulong(P.n);
+    _Pragma("unroll") for (uint m = 0u; m < MR; ++m) {
+        if (m < P.m) {
+            const float s0 = simd_sum(acc[0][m]);
+            if (lane == 0u) {
+                c_batch[ulong(m) * ulong(P.n) + ulong(col0)] = t1_from_f32<Out>(s0);
+            }
+            if (has1) {
+                const float s1 = simd_sum(acc[1][m]);
+                if (lane == 0u) {
+                    c_batch[ulong(m) * ulong(P.n) + ulong(col0 + 1u)] = t1_from_f32<Out>(s1);
+                }
+            }
+        }
+    }
+}
+
 RX_INSTANTIATE("t1_dense_mv_nc_f32",      t1_dense_mv_nc, float,  float)
 RX_INSTANTIATE("t1_dense_mv_nc_f16",      t1_dense_mv_nc, half,   half)
 RX_INSTANTIATE("t1_dense_mv_nc_f16_f32",  t1_dense_mv_nc, half,   float)
@@ -107,3 +171,14 @@ RX_INSTANTIATE("t1_dense_mv_kc_f16",      t1_dense_mv_kc, half,   half)
 RX_INSTANTIATE("t1_dense_mv_kc_f16_f32",  t1_dense_mv_kc, half,   float)
 RX_INSTANTIATE("t1_dense_mv_kc_bf16",     t1_dense_mv_kc, bfloat, bfloat)
 RX_INSTANTIATE("t1_dense_mv_kc_bf16_f32", t1_dense_mv_kc, bfloat, float)
+
+RX_INSTANTIATE("t1_dense_mv_kc_m4_f32",      t1_dense_mv_kc_mr, float,  float,  4)
+RX_INSTANTIATE("t1_dense_mv_kc_m4_f16",      t1_dense_mv_kc_mr, half,   half,   4)
+RX_INSTANTIATE("t1_dense_mv_kc_m4_f16_f32",  t1_dense_mv_kc_mr, half,   float,  4)
+RX_INSTANTIATE("t1_dense_mv_kc_m4_bf16",     t1_dense_mv_kc_mr, bfloat, bfloat, 4)
+RX_INSTANTIATE("t1_dense_mv_kc_m4_bf16_f32", t1_dense_mv_kc_mr, bfloat, float,  4)
+RX_INSTANTIATE("t1_dense_mv_kc_m8_f32",      t1_dense_mv_kc_mr, float,  float,  8)
+RX_INSTANTIATE("t1_dense_mv_kc_m8_f16",      t1_dense_mv_kc_mr, half,   half,   8)
+RX_INSTANTIATE("t1_dense_mv_kc_m8_f16_f32",  t1_dense_mv_kc_mr, half,   float,  8)
+RX_INSTANTIATE("t1_dense_mv_kc_m8_bf16",     t1_dense_mv_kc_mr, bfloat, bfloat, 8)
+RX_INSTANTIATE("t1_dense_mv_kc_m8_bf16_f32", t1_dense_mv_kc_mr, bfloat, float,  8)
