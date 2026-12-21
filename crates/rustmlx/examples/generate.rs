@@ -3,7 +3,7 @@
 //! (docs/FP_CONTRACT.md "Sampling"), with optional `--top-k K`, `--top-p P` and `--seed N`
 //! (default 0). The same seed gives the same text on every run and on `--cpu`.
 //!
-//! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--] <model-dir> "<prompt>" [max-tokens]
+//! cargo run --release -p rustmlx --example generate -- [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--fuse-adapter DIR] [--attn exact|flash] [--] <model-dir> "<prompt>" [max-tokens]
 //!
 //! By default the prompt is wrapped in a user turn of the model's chat format (ChatML for
 //! Qwen, header tokens for Llama 3 / Llama 4, or DeepSeek-R1-Distill `<｜User｜>`/`<｜Assistant｜>` +
@@ -11,7 +11,9 @@
 //! `--raw` feeds it as is; `--add-special` applies the tokenizer's BOS/EOS rules (as the GGUF reference's
 //! simple example does, e.g. a GGUF with `add_eos_token`). The model is a directory or a `.gguf`
 //! file. Arguments after `--` are never read as flags. `--adapter DIR` applies a LoRA adapter
-//! saved in PEFT's layout (e.g. by the `lora_train` example). `--attn flash` selects the opt-in
+//! saved in PEFT's layout (e.g. by the `lora_train` example); `--fuse-adapter DIR` loads one and
+//! merges it into the dense float weights at load (`load_into` then `merge_attached`, keeping
+//! each dtype; refuses quantised bases; not with `--adapter` or `--mtp`). `--attn flash` selects the opt-in
 //! flash attention (docs/FP_CONTRACT.md, "Flash attention (opt-in)"): a different numerical
 //! definition from the default `exact` attention, so its text may differ.
 //!
@@ -81,6 +83,8 @@ sampling & prompt options:
 
 adapter, attention & long-context KV options:
   --adapter DIR                    Attach a PEFT / Unsloth / rustmlx LoRA adapter directory
+  --fuse-adapter DIR               Load a PEFT / Unsloth / rustmlx LoRA adapter and merge it into the dense float weights at load
+                                   (each weight keeps its dtype; refuses quantised bases; not with --adapter or --mtp K > 0)
   --attn exact|flash               Attention kernel (default: exact; use flash above ~4k-8k tokens)
   --matmul exact|split-k           Dense matmul kernel (default: exact; split-k uses 256-elem segments)
   --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
@@ -90,7 +94,7 @@ adapter, attention & long-context KV options:
   --prefill-chunk N                Split prompt prefill into N-token chunks (default: unchunked; 512 if windowed)
   --mtp[=K], --mtp K               MTP lossless speculative decoding (Qwen4, DeepSeek2 / GLM, GLM-5; K=1..3;
                                    0 disables; the DeepSeek2 / GLM / GLM-5 head is loaded only with K > 0;
-                                   K > 0 is refused with --adapter or --draft-model)
+                                   K > 0 is refused with --adapter, --fuse-adapter, or --draft-model)
   --draft-model PATH               Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
                                    (full sampler chain; same tokens as without it for a given --seed)
   --draft-k K                      Max draft tokens per speculative step (1..=7, default: 4)
@@ -110,10 +114,18 @@ examples:
   rustmlx generate --adapter ./my-adapter --temp 0.7 --top-p 0.9 --seed 42 model.gguf \"Hello!\" 256
   rustmlx generate --attn flash --kv-quant q8 --prefill-chunk 2048 model.gguf \"$(cat doc.txt)\" 256";
 
+/// Load a PEFT / Unsloth / rustmlx LoRA adapter into `model` and merge it into the dense float
+/// weights (`LoraAdapter::load_into` then `merge_attached(model, None)`): each weight keeps its
+/// dtype, `model.adapter` is left `None`, and `merge_attached`'s refusals stay fail-closed.
+pub fn fuse_adapter_into(dir: impl AsRef<std::path::Path>, model: &mut LlamaModel) -> Result<()> {
+    rustmlx::lora::LoraAdapter::load_into(dir, model)?;
+    rustmlx::lora::LoraAdapter::merge_attached(model, None)
+}
+
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let usage = || -> ! {
         eprintln!(
-            "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]\nRun `rustmlx generate --help` for full option details."
+            "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--fuse-adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]\nRun `rustmlx generate --help` for full option details."
         );
         std::process::exit(2)
     };
@@ -122,6 +134,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut custom_breakers: Option<Vec<String>> = None;
     let mut seed = 0u64;
     let mut adapter: Option<String> = None;
+    let mut fuse_adapter: Option<String> = None;
     let mut kv = KvCacheConfig::default();
     let mut attn: Option<rustmlx::AttnImpl> = None;
     let mut matmul = rustmlx::MatmulImpl::Exact;
@@ -200,6 +213,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--mirostat-lr" | "--mirostat-eta" => params.mirostat_eta = value.parse().unwrap_or_else(|_| bad("a non-negative number")),
                 "--seed" => seed = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--adapter" => adapter = Some(value),
+                "--fuse-adapter" => fuse_adapter = Some(value),
                 "--kv-window" => kv.window = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
                 "--kv-sinks" => kv.sinks = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--prefill-chunk" => kv.prefill_chunk = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
@@ -250,10 +264,20 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         eprintln!("{e}");
         usage();
     }
+    // `--fuse-adapter` merges one adapter into the weights at load: attaching a second adapter
+    // (--adapter) would be silently ignored after the fuse, so refuse the pair.
+    if fuse_adapter.is_some() && adapter.is_some() {
+        eprintln!("--fuse-adapter cannot be combined with --adapter (fuse merges one adapter into the weights at load); drop one of them");
+        usage();
+    }
     // MTP drafts with the base model's own head: refuse rather than silently drop it
     if mtp_draft_k.is_some_and(|k| k > 0) {
         if adapter.is_some() {
             eprintln!("--mtp cannot be combined with --adapter (MTP decoding does not run with a LoRA adapter); drop one of them");
+            usage();
+        }
+        if fuse_adapter.is_some() {
+            eprintln!("--mtp cannot be combined with --fuse-adapter (MTP decoding does not run with a LoRA adapter); drop one of them");
             usage();
         }
         if draft_model_path.is_some() {
@@ -277,7 +301,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     rustmlx::set_prefetch_weight_files(flags.iter().any(|a| a == "--prefetch"));
     rustmlx::set_map_weight_files(!flags.iter().any(|a| a == "--no-mmap"));
     // MTP blocks are only loaded when `--mtp` will run (no draft model, no adapter: refused above).
-    let skip_mtp = mtp_draft_k.is_none_or(|k| k == 0) || adapter.is_some() || draft_model_path.is_some();
+    let skip_mtp = mtp_draft_k.is_none_or(|k| k == 0) || adapter.is_some() || fuse_adapter.is_some() || draft_model_path.is_some();
     let dir = std::path::Path::new(dir.as_str());
 
     let t0 = Instant::now();
@@ -294,6 +318,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     };
     if let Some(a) = &adapter {
         rustmlx::lora::LoraAdapter::load_into(a, &mut model)?;
+    }
+    if let Some(f) = &fuse_adapter {
+        fuse_adapter_into(f, &mut model)?;
     }
     if low_mem {
         rustmlx::alloc::set_max_cached_bytes(256 << 20);
@@ -329,7 +356,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         t0.elapsed(),
         model.config.num_layers,
         device,
-        if adapter.is_some() { ", with LoRA adapter" } else { "" },
+        if adapter.is_some() { ", with LoRA adapter" } else if fuse_adapter.is_some() { ", with fused LoRA adapter" } else { "" },
         if resolved_attn == rustmlx::AttnImpl::Flash { ", flash attention" } else { "" }
     );
     let weight_bytes = model.weight_bytes();
@@ -553,7 +580,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         (toks, stats.total_accepted, stats.total_drafted, "Spec")
     } else {
         match (
-            mtp_draft_k.filter(|&k| k > 0 && adapter.is_none()),
+            mtp_draft_k.filter(|&k| k > 0 && adapter.is_none() && fuse_adapter.is_none()),
             model.mtp_head(),
         ) {
             (Some(k), Some(mtp)) => {
