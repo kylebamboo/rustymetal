@@ -663,7 +663,14 @@ impl Array {
     /// True when another `Array` (e.g. a RadixPrefixCache CoW snapshot) shares this node or its
     /// backing `Storage`, so `Prim::WriteSlice` cannot donate in place.
     pub(crate) fn is_shared_storage(&self) -> bool {
-        if Arc::strong_count(&self.0) > 1 {
+        self.is_shared_beyond(1)
+    }
+
+    /// True when more than `max_node_refs` handles reference this node or more than one handle
+    /// references its backing `Storage` (used where `KvGraphUndo` temporarily holds a second
+    /// `Arc<Node>` for an otherwise private cache).
+    pub(crate) fn is_shared_beyond(&self, max_node_refs: usize) -> bool {
+        if Arc::strong_count(&self.0) > max_node_refs {
             return true;
         }
         match &*self.0.state() {

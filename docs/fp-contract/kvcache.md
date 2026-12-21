@@ -80,6 +80,18 @@ The KV-attention op takes any `(S, W, R)` layout but refuses a call of T > 1 que
 (with a smaller ring the call's own writes would evict keys its first rows see). A grown buffer is written
 once: the old rows, the new rows and zero padding as one concatenation (bit copies).
 
+**No-hole ring & capacity shrinking (`KvCache::shrink_to_fit` / `shrink_to`).**
+- **Single-sequence ring has no holes:** restricted to the live positions `0 .. min(len, S)` (sinks) together with
+  `max(S, len - R) .. len` (the live ring window), the map `j → row(j)` is injective and covers every storage row
+  `0 .. min(len, S + R)` with no unused row below that bound. Eviction does not leave a hole: it is the next write's
+  slot.
+- **Shrink contract:** a shrink (`shrink_to_fit` / `shrink_to`) is pure bit movement of the stored rows `0 .. keep`
+  of each attention layer (`keep = len` in full mode, `keep = min(len, S + R)` in window mode; `shrink_to(rows)`
+  clamps `rows` up to `keep` and down to the layer's capacity; rows at or beyond `len` are never read before being
+  overwritten); every later forward on a shrunk cache gives the bits it gives on the unshrunk cache. Positions,
+  layout `(S, W, R)`, length, and linear-attention states are unchanged. GPU == CPU holds by construction via
+  bit-carrier `take_rows` (`b16`/`b32`).
+
 **Schedules (window mode; any schedule must give the bits above).**
 - Single query row (decode): three stages as the "Attention" decode schedule, reading keys through the map:
   scores per (key, row), the softmax with position tree slots, P·V chains over the visible keys as at most

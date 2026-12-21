@@ -93,6 +93,52 @@ fn take_rows_gathers_and_marks_out_of_range() {
     assert_eq!(y.to_vec().unwrap(), vec![3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0]);
 }
 
+/// `docs/COMPACTION.md` milestone 2: `take_rows` is a pure bit carrier (`b16`/`b32`) — verify
+/// raw U32 packed-Q8 rows and raw BF16 NaN payloads, subnormals, and `-0.0` survive bit-for-bit
+/// on both GPU and CPU streams (no float conversion, NaN canonicalization, or FTZ).
+#[test]
+fn take_rows_preserves_raw_u32_and_bf16_bit_patterns() {
+    // Packed-Q8-style U32 table (arbitrary 32-bit patterns incl. float-NaN bit patterns and -0)
+    let u32_table: Vec<u32> = vec![
+        0x0000_0000, 0x8000_0000, 0x0000_0001, 0x7FC1_2345, 0xFF80_0001, 0xFFFF_FFFF,
+        0xDECA_FBAD, 0x7F80_0001, 0x3F80_0000, 0xBF80_0000, 0x0040_0000, 0x8040_0000,
+        0x1234_5678, 0x9ABC_DEF0, 0x7FFF_FFFF, 0x8000_0001, 0x007F_FFFF, 0xFF7F_FFFF,
+        0xCAFE_BABE, 0x0102_0304, 0x55AA_55AA, 0xAA55_AA55, 0x7FC0_0000, 0xFFC0_1234,
+    ];
+    let idx = [3u32, 0, 2, 1, 4, u32::MAX, 2]; // 4 and u32::MAX are out of range -> 0 for U32
+    let got_u32 = on_both(|d| {
+        Array::from_indices(&u32_table, &[4, 6], d)
+            .unwrap()
+            .take_rows(&Array::from_indices(&idx, &[7], d).unwrap())
+    });
+    let want_u32 = reference::index::take_rows(&u32_table, 4, 6, &idx, Dtype::U32);
+    assert_eq!(got_u32, want_u32, "U32 take_rows bits differ from reference");
+    assert_eq!(&got_u32[0..6], &u32_table[18..24], "row 3 bit-exact");
+    assert_eq!(&got_u32[4 * 6..5 * 6], &[0u32; 6], "out-of-range U32 row is 0");
+
+    // Raw BF16 bit patterns: signalling & quiet NaNs with distinct payloads, +/-subnormals, +/-0, +/-inf
+    let bf16_raw: Vec<u16> = vec![
+        0x7FC1, 0x7F81, 0xFFC7, 0xFF83, 0x0001, 0x8001, // row 0: NaN payloads + min subnormals
+        0x007F, 0x807F, 0x8000, 0x0000, 0x7F80, 0xFF80, // row 1: max subnormals, -0, +0, +/-inf
+        0x3F80, 0xBF80, 0x7FFF, 0xFFFF, 0x7FA5, 0xFFA5, // row 2: +/-1, max-payload NaNs
+        0x0002, 0x8002, 0x7FC2, 0xFFC2, 0x3E80, 0xBE80, // row 3: mixed subnormals + NaNs
+    ];
+    let got_bf16 = on_both(|d| {
+        Array::from_bits16(&bf16_raw, &[4, 6], Dtype::BF16, d)
+            .unwrap()
+            .take_rows(&Array::from_indices(&idx, &[7], d).unwrap())
+    });
+    let bf16_u32: Vec<u32> = bf16_raw.iter().map(|&b| u32::from(b)).collect();
+    let want_bf16 = reference::index::take_rows(&bf16_u32, 4, 6, &idx, Dtype::BF16);
+    assert_eq!(got_bf16, want_bf16, "BF16 raw bit patterns differ from reference");
+    // Explicitly check every raw bit survived without canonicalization or FTZ
+    for (out_row, src_row) in [(0usize, 3usize), (1, 0), (2, 2), (3, 1), (6, 2)] {
+        let got_slice = &got_bf16[out_row * 6..(out_row + 1) * 6];
+        let want_slice: Vec<u32> = bf16_raw[src_row * 6..(src_row + 1) * 6].iter().map(|&b| u32::from(b)).collect();
+        assert_eq!(got_slice, want_slice.as_slice(), "BF16 row {src_row} payload/subnormal/-0 altered");
+    }
+}
+
 struct Weights {
     emb: Vec<f32>,
     layers: Vec<[Vec<f32>; 7]>, // wq wk wv wo w1 w2 norm

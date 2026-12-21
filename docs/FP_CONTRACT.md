@@ -233,7 +233,7 @@ Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `args
 
 ## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustmlx::kvcache`)
 
-Full, sliding-window + sinks, 8-bit quantised, and 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches and atomic chunked prefill: [fp-contract/kvcache.md](fp-contract/kvcache.md).
+Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, atomic chunked prefill, and bit-preserving `KvCache::shrink_to_fit` / `shrink_to`: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 
 ## Linear attention (gated delta rule)
 
