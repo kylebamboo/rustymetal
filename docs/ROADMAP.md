@@ -158,3 +158,15 @@ Start only once there is a concrete multi-machine target (an M3 Ultra's two dies
 - **Local compute stays T2:** each rank's matmul and attention are the existing single-device kernels, unchanged.
 - **Deterministic all-reduce:** a primitive whose reduction order (fixed binary tree in rank order) is specified in `reference`, independent of packet arrival order.
 - **Same model:** lazy graph plus explicit `eval`; communication is a graph node, not hidden global state.
+
+## Transposed concepts (research opened 2026-12-21)
+
+Read-only research is open on main `0ce7bbcd`. These are not code slices. Branch `rmx/mapped-window` remains the active implementation work.
+
+1. **Lossless MTP draft early-stop.** External speculative decoding already has `draft_p_min` (`serve/spec/draft.rs`). MTP depth in `mtp/policy.rs` backs off on acceptance after verify. Research: stop a multi-step MTP draft when the top-1 draft probability falls below `p_min`, before verify, with Leviathan rejection unchanged (`research-mtp-early-stop`). Separate research: one Metal submission for the Qwen4 MTP head, norm + `eh_proj` + MoE + LM head (`research-mtp-fused-head`).
+2. **Small-B decode GEMM (`M` in 2..8).** T2 already uses `seg_matvec` at `M <= 4` ([FP_CONTRACT_DENSE_SPLIT_K.md](FP_CONTRACT_DENSE_SPLIT_K.md)). T1 MoE decode already fuses gate + up + SwiGLU for `rows < 32` with no threadgroup memory (`moe_qmv_t1.metal`). Research asks which Fast GEMMs at `M` in 2..8 still take the tiled `simdgroup_matrix` path (`research-small-b-gemm`).
+3. **Register-spill audit in the gate.** `maxTotalThreadsPerThreadgroup` stays 1024 for kernels that spill ([MATMUL_TUNING.md](MATMUL_TUNING.md)), so spills are inferred from cliffs. Research a deterministic Metal spill / occupancy check for T1 decode kernels (`research-spill-audit`).
+4. **Sparse PLE residency.** Qwen4 `per_layer_token_embd` is already a mapped `FileImage`: each call slices rows, dequants on the host, and uploads `ple_emb` ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)). Research what RAM remains after per-buffer mmap windows, and whether a same-bits zero-copy lookup exists (`research-ple-mmap`). No code until `rmx/mapped-window` merges.
+5. **T1 LM-head top-k.** Greedy argmax is already a GPU reduction (`reduce.metal`). Sampling still reads a full logit row. Research a Fast-only coarse quant GEMV plus a small exact rerank for ~248k vocab (`research-t1-lmhead`). `ExecMode::Exact` stays on the full logit path.
+6. **Load-time LoRA / DoRA fuse.** `lora_merge` and runtime `--lora` already ship. Research an opt-in load-time fuse that leaves multi-adapter `--lora` in place (`research-lora-fuse`).
+7. **Parked: DiT text-KV prefix cache.** If an image or audio diffusion model is added later, cache the text-conditioning K/V across denoising steps. No diffusion model is in tree. No research is open.
