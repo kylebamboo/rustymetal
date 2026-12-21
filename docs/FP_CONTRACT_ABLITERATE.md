@@ -422,7 +422,8 @@ and every `rustmlx steer` mode (the auto-selector only steers); pre-MLP taps fee
 |---|---|---|---|---|---|
 | `nn` path (Llama, Qwen2/3, Qwen3-MoE, Qwen3.5 hybrid, Mixtral, Phi-4, ...) | yes | yes | yes | yes (refused on quantised hybrids with tiled linear-attention `out_proj`) | dense float weights only |
 | Llama 4 | yes | yes | yes (`post_attn_norm(x_mid)` from the Llama 4 forward) | yes | dense float weights only |
-| Muse, Gemma 4 | yes (Gemma 4 batched decode refuses it) | yes | refused | refused (post-sublayer norm) | `--include-embed` only (post-sublayer norm) |
+| Muse | yes | yes | refused | refused (post-sublayer norm) | `--include-embed` only (post-sublayer norm) |
+| Gemma 4 | yes (batched decode refuses it) | yes | yes (`h_mlp = post_attn_norm(u)`; [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §4) | refused (post-sublayer norm) | `--include-embed` only (post-sublayer norm) |
 | Qwen4, Inkling 2 | refused | refused | refused | refused | refused |
 | DeepSeek2 / Kimi K2 / GLM-4.7 (`deepseek2`, `kimi_k2`, `glm4_moe_lite`, `glm_moe_dsa`) | yes (hook after each MLA block), so `auto_select` with a loaded bundle too | refused (`Error::Unsupported`: the blocks are not in `model.layers`), so `probe_contrastive` / `probe_moe_routing` too | refused | refused (the forward refuses LoRA) | refused |
 | GLM-5 (`glm5next`) | refused | refused (as DeepSeek2) | refused | refused (the forward refuses LoRA) | refused |
