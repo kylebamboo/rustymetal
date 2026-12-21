@@ -3,17 +3,7 @@
 
   python3 -m unittest scripts/test_bench_router_contention.py
 """
-import contextlib
-import http.server
-import io
-import json
-import os
-import stat
-import sys
-import tempfile
-import threading
-import types
-import unittest
+import contextlib, http.server, io, json, os, stat, sys, tempfile, threading, types, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -89,27 +79,27 @@ class TestDirtyTree(unittest.TestCase):
 class TestIdleCheck(unittest.TestCase):
     PS = "\n".join([
         ps_line(101, 0.0, "/usr/bin/python3 scripts/bench_router_contention.py --skip-idle-check"),
-        ps_line(102, 97.0, "/Users/x/rustmlx/target/release/rustmlx serve --models-config /tmp/m.json"),
+        ps_line(102, 97.0, "/Users/x/rustymetal/target/release/rustymetal serve --models-config /tmp/m.json"),
         ps_line(103, 55.0, "llama-server -m /models/a.gguf --port 8081"),
         ps_line(104, 100.0, "/usr/bin/rustc --crate-name foo src/lib.rs"),
-        ps_line(105, 50.0, "cargo build --release --bin rustmlx"),
-        ps_line(106, 0.0, "grep rustmlx"),
+        ps_line(105, 50.0, "cargo build --release --bin rustymetal"),
+        ps_line(106, 0.0, "grep rustymetal"),
         ps_line(107, 0.0, "/bin/zsh -l"),
         ps_line(108, 0.0, "/Applications/LLaMA.app/Contents/MacOS/llama-cli"),
-        ps_line(109, 0.0, "/usr/local/bin/rustmlx-gate run"),
+        ps_line(109, 0.0, "/usr/local/bin/rustymetal-gate run"),
     ])
 
-    def test_parse_active_processes_detects_rustmlx_and_llama_server_only(self):
+    def test_parse_active_processes_detects_rustymetal_and_llama_server_only(self):
         hits = br.parse_active_processes(self.PS, self_pid=101)
         joined = "\n".join(hits)
         self.assertEqual(len(hits), 2, hits)
-        self.assertIn("rustmlx serve", joined)
+        self.assertIn("rustymetal serve", joined)
         self.assertIn("llama-server", joined)
-        for ignored in ("bench_router_contention.py", "rustc", "cargo build", "grep", "llama-cli", "rustmlx-gate"):
+        for ignored in ("bench_router_contention.py", "rustc", "cargo build", "grep", "llama-cli", "rustymetal-gate"):
             self.assertNotIn(ignored, joined)
 
     def test_parse_active_processes_skips_own_pid(self):
-        ps = ps_line(4242, 99.0, "/opt/bin/rustmlx serve") + "\n" + ps_line(4243, 99.0, "llama-server -m x")
+        ps = ps_line(4242, 99.0, "/opt/bin/rustymetal serve") + "\n" + ps_line(4243, 99.0, "llama-server -m x")
         self.assertEqual(len(br.parse_active_processes(ps, self_pid=4242)), 1)
 
     def test_idle_problems_reports_high_load_and_processes(self):
@@ -117,10 +107,10 @@ class TestIdleCheck(unittest.TestCase):
         high = br.idle_problems(9.5, [], max_load=4.0)
         self.assertEqual(len(high), 1)
         self.assertIn("load average 9.50 > 4.00", high[0])
-        busy = br.idle_problems(0.2, ["123 rustmlx serve"], max_load=4.0)
+        busy = br.idle_problems(0.2, ["123 rustymetal serve"], max_load=4.0)
         self.assertEqual(len(busy), 1)
-        self.assertIn("active rustmlx/llama-server processes", busy[0])
-        both = br.idle_problems(5.0, ["123 rustmlx serve"], max_load=4.0)
+        self.assertIn("active rustymetal/llama-server processes", busy[0])
+        both = br.idle_problems(5.0, ["123 rustymetal serve"], max_load=4.0)
         self.assertEqual(len(both), 2)
 
     def test_require_idle_refuses_high_load_with_exit_2(self):
@@ -135,16 +125,16 @@ class TestIdleCheck(unittest.TestCase):
         self.assertIn("1-min load average 12.00 > 4.00", err.getvalue())
         self.assertIn("--skip-idle-check", err.getvalue())
 
-    def test_require_idle_refuses_active_rustmlx_process(self):
+    def test_require_idle_refuses_active_rustymetal_process(self):
         with mock.patch.object(br.os, "getloadavg", return_value=(0.1, 0.1, 0.1)), \
-                mock.patch.object(br, "active_processes", return_value=["99 rustmlx serve"]):
+                mock.patch.object(br, "active_processes", return_value=["99 rustymetal serve"]):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 with self.assertRaises(SystemExit) as cm:
                     br.require_idle()
         self.assertEqual(cm.exception.code, 2)
         self.assertIn("refusing to benchmark on a busy machine", err.getvalue())
-        self.assertIn("rustmlx serve", err.getvalue())
+        self.assertIn("rustymetal serve", err.getvalue())
 
     def test_require_idle_passes_on_idle_machine(self):
         with mock.patch.object(br.os, "getloadavg", return_value=(0.25, 0.3, 0.4)), \
@@ -175,6 +165,10 @@ class TestBinaryCommitVerification(unittest.TestCase):
                 br.verify_binary(binary, HEAD)
         return cm.exception.code, err.getvalue()
 
+    def test_pinned_constants(self):
+        self.assertEqual(br.SCHEMA, "rustymetal-router-contention-v1")
+        self.assertEqual(br.STAMP_NAME, "rustymetal-commit")
+
     def test_commit_matches(self):
         self.assertTrue(br.commit_matches(HEAD, HEAD))
         self.assertTrue(br.commit_matches(HEAD[:7], HEAD))
@@ -184,7 +178,7 @@ class TestBinaryCommitVerification(unittest.TestCase):
         self.assertFalse(br.commit_matches("", HEAD))
 
     def test_sibling_commit_stamp_matching_head_is_accepted(self):
-        binary = os.path.join(self.tmp, "bin", "rustmlx")
+        binary = os.path.join(self.tmp, "bin", "rustymetal")
         make_executable(binary)
         with open(binary + ".commit", "w") as f:
             f.write(HEAD + "\n")
@@ -192,25 +186,25 @@ class TestBinaryCommitVerification(unittest.TestCase):
         self.assertEqual(br.verify_binary(binary, HEAD), HEAD)
 
     def test_sibling_commit_stamp_prefix_is_accepted(self):
-        binary = os.path.join(self.tmp, "bin", "rustmlx")
+        binary = os.path.join(self.tmp, "bin", "rustymetal")
         make_executable(binary)
         with open(binary + ".commit", "w") as f:
             f.write(HEAD[:12])
         self.assertEqual(br.verify_binary(binary, HEAD), HEAD)
 
     def test_mismatched_stamp_is_refused_exit_2(self):
-        binary = os.path.join(self.tmp, "bin", "rustmlx")
+        binary = os.path.join(self.tmp, "bin", "rustymetal")
         make_executable(binary)
         with open(binary + ".commit", "w") as f:
             f.write("deadbeefdeadbeefdeadbeef\n")
         code, err = self._verify_refused(binary)
         self.assertEqual(code, 2)
-        self.assertIn("refusing to benchmark unverified rustmlx binary", err)
+        self.assertIn("refusing to benchmark unverified rustymetal binary", err)
         self.assertIn("stamp", err)
 
     def test_target_dir_stamp_is_read_for_release_binary(self):
         target = os.path.join(self.tmp, "tagged-target")
-        binary = os.path.join(target, "release", "rustmlx")
+        binary = os.path.join(target, "release", "rustymetal")
         make_executable(binary)
         with open(os.path.join(target, br.STAMP_NAME), "w") as f:
             f.write(HEAD + "\n")
@@ -219,44 +213,44 @@ class TestBinaryCommitVerification(unittest.TestCase):
 
     def test_target_dir_stamp_mismatch_is_refused(self):
         target = os.path.join(self.tmp, "tagged-target")
-        binary = os.path.join(target, "release", "rustmlx")
+        binary = os.path.join(target, "release", "rustymetal")
         make_executable(binary)
         with open(os.path.join(target, br.STAMP_NAME), "w") as f:
             f.write("0" * 40 + "\n")
         code, err = self._verify_refused(binary)
         self.assertEqual(code, 2)
-        self.assertIn("refusing to benchmark unverified rustmlx binary", err)
+        self.assertIn("refusing to benchmark unverified rustymetal binary", err)
 
     def test_commit_tagged_path_without_stamp_is_accepted(self):
-        binary = os.path.join(self.tmp, "target", br.TARGET_SUBDIR, HEAD, "release", "rustmlx")
+        binary = os.path.join(self.tmp, "target", br.TARGET_SUBDIR, HEAD, "release", "rustymetal")
         make_executable(binary)
         self.assertIsNone(br.binary_commit(binary))
         self.assertEqual(br.verify_binary(binary, HEAD), HEAD)
 
     def test_shared_target_release_binary_without_stamp_is_refused(self):
-        binary = os.path.join(self.tmp, "target", "release", "rustmlx")
+        binary = os.path.join(self.tmp, "target", "release", "rustymetal")
         make_executable(binary)
         code, err = self._verify_refused(binary)
         self.assertEqual(code, 2)
-        self.assertIn("refusing to benchmark unverified rustmlx binary", err)
+        self.assertIn("refusing to benchmark unverified rustymetal binary", err)
         self.assertIn("no commit stamp matching HEAD", err)
 
     def test_missing_or_non_executable_binary_is_refused(self):
-        missing = os.path.join(self.tmp, "nope", "rustmlx")
+        missing = os.path.join(self.tmp, "nope", "rustymetal")
         code, err = self._verify_refused(missing)
         self.assertEqual(code, 2)
-        self.assertIn("missing or not executable", err)
-        plain = os.path.join(self.tmp, "plain", "rustmlx")
+        self.assertIn("rustymetal binary is missing or not executable", err)
+        plain = os.path.join(self.tmp, "plain", "rustymetal")
         os.makedirs(os.path.dirname(plain))
         with open(plain, "w") as f:
             f.write("x")
         os.chmod(plain, stat.S_IRUSR | stat.S_IWUSR)
         code, err = self._verify_refused(plain)
         self.assertEqual(code, 2)
-        self.assertIn("missing or not executable", err)
+        self.assertIn("rustymetal binary is missing or not executable", err)
 
     def test_ensure_binary_with_bin_path_verifies_without_building(self):
-        binary = os.path.join(self.tmp, "bin", "rustmlx")
+        binary = os.path.join(self.tmp, "bin", "rustymetal")
         make_executable(binary)
         with open(binary + ".commit", "w") as f:
             f.write(HEAD)
@@ -274,7 +268,7 @@ class TestBinaryCommitVerification(unittest.TestCase):
         def fake_run(cmd, **kwargs):
             calls.append((cmd, kwargs))
             target = cmd[cmd.index("--target-dir") + 1]
-            make_executable(os.path.join(target, "release", "rustmlx"))
+            make_executable(os.path.join(target, "release", "rustymetal"))
             return types.SimpleNamespace(returncode=0)
 
         with mock.patch.object(br.subprocess, "run", side_effect=fake_run), \
@@ -283,11 +277,11 @@ class TestBinaryCommitVerification(unittest.TestCase):
         expected_target = os.path.join(self.tmp, "target", br.TARGET_SUBDIR, HEAD)
         self.assertEqual(len(calls), 1)
         cmd, kwargs = calls[0]
-        self.assertEqual(cmd, ["cargo", "build", "--release", "--bin", "rustmlx",
+        self.assertEqual(cmd, ["cargo", "build", "--release", "--bin", "rustymetal",
                                "--target-dir", expected_target])
         self.assertEqual(kwargs["cwd"], self.tmp)
         self.assertNotIn("CARGO_TARGET_DIR", kwargs["env"])
-        self.assertEqual(info["path"], os.path.join(expected_target, "release", "rustmlx"))
+        self.assertEqual(info["path"], os.path.join(expected_target, "release", "rustymetal"))
         self.assertEqual(info["commit"], HEAD)
         self.assertTrue(info["built"])
         with open(os.path.join(expected_target, br.STAMP_NAME)) as f:
@@ -295,7 +289,7 @@ class TestBinaryCommitVerification(unittest.TestCase):
 
     def test_ensure_binary_reuses_commit_tagged_build_without_running_cargo(self):
         expected_target = os.path.join(self.tmp, "target", br.TARGET_SUBDIR, HEAD)
-        binary = os.path.join(expected_target, "release", "rustmlx")
+        binary = os.path.join(expected_target, "release", "rustymetal")
         make_executable(binary)
         with open(os.path.join(expected_target, br.STAMP_NAME), "w") as f:
             f.write(HEAD + "\n")
@@ -305,7 +299,7 @@ class TestBinaryCommitVerification(unittest.TestCase):
 
     def test_ensure_binary_rebuilds_when_stamp_is_stale(self):
         expected_target = os.path.join(self.tmp, "target", br.TARGET_SUBDIR, HEAD)
-        binary = os.path.join(expected_target, "release", "rustmlx")
+        binary = os.path.join(expected_target, "release", "rustymetal")
         make_executable(binary)
         with open(os.path.join(expected_target, br.STAMP_NAME), "w") as f:
             f.write("0" * 40 + "\n")
@@ -327,6 +321,26 @@ class TestBinaryCommitVerification(unittest.TestCase):
                 br.ensure_binary(self.tmp, HEAD)
         self.assertNotEqual(cm.exception.code, 0)
         self.assertIn("cargo build failed", str(cm.exception.code))
+
+
+class TestWaitReady(unittest.TestCase):
+    def test_wait_ready_exited_process_reports_rustymetal_serve_diagnostic(self):
+        proc = types.SimpleNamespace(poll=lambda: 7, returncode=7)
+        with self.assertRaises(SystemExit) as cm:
+            br.wait_ready(8080, proc, "/nonexistent/serve.log", 2, timeout_s=5)
+        self.assertIn("rustymetal serve exited with status 7 before becoming ready", str(cm.exception.code))
+
+    def test_wait_ready_timeout_reports_rustymetal_serve_diagnostic(self):
+        proc = types.SimpleNamespace(poll=lambda: None, returncode=None)
+        with self.assertRaises(SystemExit) as cm:
+            br.wait_ready(8080, proc, "/nonexistent/serve.log", 2, timeout_s=0)
+        self.assertIn("rustymetal serve did not become ready within 0 s", str(cm.exception.code))
+
+    def test_wait_ready_returns_health_when_all_models_ready(self):
+        proc = types.SimpleNamespace(poll=lambda: None, returncode=None)
+        body = json.dumps({"models_ready": 2, "models_unhealthy": 0})
+        with mock.patch.object(br, "http_json", return_value=(200, body)):
+            self.assertEqual(br.wait_ready(8080, proc, "/nonexistent/serve.log", 2, timeout_s=5)["models_ready"], 2)
 
 
 class TestStallExtraction(unittest.TestCase):
@@ -430,7 +444,7 @@ class TestSchema(unittest.TestCase):
 
     def sample_doc(self):
         machine = {"commit": HEAD, "cpu": "Apple M3 Ultra", "memory_bytes": 96 * 1024 ** 3, "macos": "15.3.1 (24D70)"}
-        binary = {"path": "/repo/target/bench-router-contention/x/release/rustmlx", "commit": HEAD, "built": True}
+        binary = {"path": "/repo/target/bench-router-contention/x/release/rustymetal", "commit": HEAD, "built": True}
         config = {"small_model": "/models/s.gguf", "large_model": "/models/l.gguf", "small_alias": "small",
                   "large_alias": "large", "chunks": [256, 512], "repeats": 2, "small_tokens": 512,
                   "large_prompt_tokens": 4096, "stall_threshold_ms": 50.0}
@@ -444,7 +458,7 @@ class TestSchema(unittest.TestCase):
         self.assertEqual(br.validate_result(doc), [])
         round_trip = json.loads(json.dumps(doc))
         self.assertEqual(br.validate_result(round_trip), [])
-        self.assertEqual(round_trip["schema"], "rustmlx-router-contention-v1")
+        self.assertEqual(round_trip["schema"], "rustymetal-router-contention-v1")
         for key in ("commit", "cpu", "memory_bytes", "macos", "date", "config", "chunks", "binary"):
             self.assertIn(key, round_trip)
         self.assertEqual(round_trip["commit"], HEAD)
@@ -554,13 +568,13 @@ class TestMiscHelpers(unittest.TestCase):
         self.assertEqual(opts["large_model"], br.DEFAULT_LARGE)
 
     def test_parse_args_flags(self):
-        opts = br.parse_args(["--allow-dirty", "--skip-idle-check", "--out", "/tmp/o.json", "--bin", "/x/rustmlx",
+        opts = br.parse_args(["--allow-dirty", "--skip-idle-check", "--out", "/tmp/o.json", "--bin", "/x/rustymetal",
                               "--chunks", "128,256", "--repeats", "1", "--threshold-ms", "75",
                               "--tokens", "16", "--prompt-tokens", "256", "--timeout", "30"])
         self.assertTrue(opts["allow_dirty"])
         self.assertTrue(opts["skip_idle_check"])
         self.assertEqual(opts["out"], "/tmp/o.json")
-        self.assertEqual(opts["bin"], "/x/rustmlx")
+        self.assertEqual(opts["bin"], "/x/rustymetal")
         self.assertEqual(opts["chunks"], [128, 256])
         self.assertEqual(opts["repeats"], 1)
         self.assertEqual(opts["threshold_ms"], 75.0)
@@ -613,13 +627,13 @@ class TestMiscHelpers(unittest.TestCase):
         self.assertEqual(doc["cpu"], "Apple M3 Ultra")
         self.assertEqual(doc["memory_bytes"], 1)
         self.assertEqual(doc["macos"], "15.3.1 (24D70)")
-        self.assertEqual(doc["binary"], {"path": "/bin/rustmlx", "commit": HEAD, "built": False})
+        self.assertEqual(doc["binary"], {"path": "/bin/rustymetal", "commit": HEAD, "built": False})
         self.assertFalse(doc["idle_check_skipped"])
         self.assertEqual(doc["dirty"], [" M x"])
 
     def sample_doc_for_assemble(self):
         machine = {"commit": HEAD, "cpu": "Apple M3 Ultra", "memory_bytes": 1, "macos": "15.3.1 (24D70)"}
-        binary = {"path": "/bin/rustmlx", "commit": HEAD, "built": False}
+        binary = {"path": "/bin/rustymetal", "commit": HEAD, "built": False}
         config = {"chunks": [256], "repeats": 1, "stall_threshold_ms": 50.0}
         return br.assemble_result(machine, binary, config, [], {"skipped": False, "load1": 0.1},
                                   branch="b", dirty=[" M x"])
