@@ -339,14 +339,18 @@ impl LlamaModel {
             )));
         }
         // Standard GQA, Qwen4, Gemma4, DeepSeek2, and Glm5Next slice hidden rows before
-        // `lm_head` inside `forward_batch_tokens_inner`. Other fallbacks return `M_tot` rows.
-        let has_native_slice = (b == 1 && !capture_spec_steps)
-            || (self.steer.is_none()
-                && ((self.qwen4.is_some() && self.attn_impl != crate::AttnImpl::Flash)
-                    || self.gemma4.is_some()
-                    || self.deepseek2.is_some()
-                    || self.glm5.is_some()))
-            || self.generic_gqa_batch();
+        // `lm_head` inside `forward_batch_tokens_inner`. `B == 1` with speculative capture
+        // takes `forward_speculative`, which returns every row, so the post-slice below
+        // keeps the last row when `all_rows_per_slot` is false. Other fallbacks return
+        // `M_tot` rows and use that same post-slice.
+        let has_native_slice = !(b == 1 && capture_spec_steps)
+            && ((b == 1)
+                || (self.steer.is_none()
+                    && ((self.qwen4.is_some() && self.attn_impl != crate::AttnImpl::Flash)
+                        || self.gemma4.is_some()
+                        || self.deepseek2.is_some()
+                        || self.glm5.is_some()))
+                || self.generic_gqa_batch());
         let all = self.forward_batch_tokens_inner(slot_tokens, caches, capture_spec_steps, Some(all_rows_per_slot))?;
         if has_native_slice
             || all_rows_per_slot.iter().zip(slot_tokens).all(|(&keep_all, toks)| keep_all || toks.len() == 1)
