@@ -49,24 +49,35 @@ fn opt_bool_field(n: &Json, key: &str, default: bool) -> Result<bool> {
     }
 }
 
-/// `(lowercase, strip_accents)` as `wordpiece_load::parse_hf_normalizer` resolves them.
-/// BertNormalizer, Lowercase and StripAccents are accepted here; the BPE path still refuses them.
+/// `(lowercase, strip_accents)` for normalizers the GGUF `"bert"`/`"wpm"` loader can match.
+/// That loader hardcodes `clean_text`, `handle_chinese_chars`, and `nfc = false`. A null
+/// normalizer, `NFC`, and a BertNormalizer that turns cleaning or CJK spacing off are refused.
+/// `NFD`, `Lowercase`, `StripAccents`, and a sequence of those stay.
 fn wordpiece_norm_flags(n: &Json) -> Result<(bool, bool)> {
+    if n.is_null() {
+        return Err(unsup("WordPiece normalizer is null or missing (the GGUF bert/wpm loader always cleans text and spaces CJK)"));
+    }
     fn walk(n: &Json, lower: &mut bool, strip: &mut bool) -> Result<()> {
-        if n.is_null() {
-            return Ok(());
-        }
         match n.get("type").and_then(Json::as_str) {
             Some("BertNormalizer") => {
+                if !opt_bool_field(n, "clean_text", true)? {
+                    return Err(unsup("WordPiece BertNormalizer clean_text=false"));
+                }
+                if !opt_bool_field(n, "handle_chinese_chars", true)? {
+                    return Err(unsup("WordPiece BertNormalizer handle_chinese_chars=false"));
+                }
                 *lower = opt_bool_field(n, "lowercase", true)?;
                 *strip = opt_bool_field(n, "strip_accents", *lower)?;
             }
             Some("Lowercase") => *lower = true,
             Some("StripAccents") => *strip = true,
-            Some("NFD" | "NFC") => {}
+            Some("NFD") => {}
+            Some("NFC") => return Err(unsup("WordPiece normalizer NFC")),
             Some("Sequence") => {
                 for x in n.get("normalizers").and_then(Json::as_array).ok_or_else(|| ferr("Sequence normalizer has no normalizers"))? {
-                    walk(x, lower, strip)?;
+                    if !x.is_null() {
+                        walk(x, lower, strip)?;
+                    }
                 }
             }
             other => return Err(unsup(format!("WordPiece normalizer {other:?}"))),
@@ -74,16 +85,39 @@ fn wordpiece_norm_flags(n: &Json) -> Result<(bool, bool)> {
         Ok(())
     }
     let (mut lower, mut strip) = (false, false);
-    if !n.is_null() {
-        walk(n, &mut lower, &mut strip)?;
-    }
+    walk(n, &mut lower, &mut strip)?;
     Ok((lower, strip))
 }
 
-fn wordpiece_clean_spaces(tj: &Json, tc: Option<&Json>) -> Result<bool> {
-    if let Some(v) = tc.and_then(|t| t.get("clean_up_tokenization_spaces")).filter(|v| !v.is_null()) {
-        return v.as_bool().ok_or_else(|| ferr("clean_up_tokenization_spaces is not a boolean"));
+/// `true` when the pre-tokenizer splits punctuation, which is what the GGUF loader hardcodes.
+/// Null, `BertPreTokenizer`, `Whitespace`, and a sequence of only those are accepted.
+fn wordpiece_pretokenizer(pt: &Json) -> Result<()> {
+    fn splits(pt: &Json) -> Result<bool> {
+        if pt.is_null() {
+            return Ok(true);
+        }
+        match pt.get("type").and_then(Json::as_str) {
+            Some("BertPreTokenizer" | "Whitespace") => Ok(true),
+            Some("WhitespaceSplit") => Err(unsup("WordPiece pre_tokenizer WhitespaceSplit")),
+            Some("Sequence") => {
+                let items = pt.get("pretokenizers").and_then(Json::as_array).ok_or_else(|| ferr("Sequence pretokenizer has no pretokenizers"))?;
+                let mut split = false;
+                for item in items {
+                    split |= splits(item)?;
+                }
+                if !split {
+                    return Err(unsup("WordPiece pre_tokenizer Sequence does not split punctuation"));
+                }
+                Ok(true)
+            }
+            other => Err(unsup(format!("WordPiece pre_tokenizer {other:?}"))),
+        }
     }
+    let _ = splits(pt)?;
+    Ok(())
+}
+
+fn wordpiece_clean_spaces(tj: &Json) -> Result<bool> {
     match tj.get("decoder").filter(|d| !d.is_null()) {
         Some(d) if d.get("type").and_then(Json::as_str) == Some("WordPiece") => match d.get("cleanup").filter(|v| !v.is_null()) {
             None => Ok(true),
@@ -153,6 +187,7 @@ fn fill_id(slot: &mut Option<u32>, id: Option<u32>) {
 /// text still matches. A vocabulary that already uses `▁` and has no continuation prefix is
 /// `"wpm"` and is not rewritten. `"bert"` is the `##` WordPiece conversion.
 pub(super) fn wordpiece_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: &Json) -> Result<Vec<(String, Value)>> {
+    wordpiece_pretokenizer(tj.get("pre_tokenizer").unwrap_or(&Json::Null))?;
     let model = tj.get("model").ok_or_else(|| ferr("tokenizer.json has no model"))?;
     let prefix = match model.get("continuing_subword_prefix").filter(|v| !v.is_null()) {
         None => "##".to_string(),
@@ -199,14 +234,8 @@ pub(super) fn wordpiece_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: 
             (bos.is_some(), sep.is_some())
         }
     };
-    let mut add_bos = add_bos;
-    let mut add_sep = add_sep;
-    if let Some(b) = tc.as_ref().and_then(|t| t.get("add_bos_token")).and_then(Json::as_bool) {
-        add_bos = b;
-    }
-    if let Some(b) = tc.as_ref().and_then(|t| t.get("add_sep_token")).and_then(Json::as_bool) {
-        add_sep = b;
-    }
+    // `add_bos_token` / `add_sep_token` come from the post-processor in tokenizer.json.
+    // tokenizer_config.json is not read by `Tokenizer::from_file`.
     fill_id(&mut bos, tc_token(tc.as_ref(), "cls_token").as_deref().and_then(find));
     fill_id(&mut bos, tc_token(tc.as_ref(), "bos_token").as_deref().and_then(find));
     fill_id(&mut bos, cfg_token_id(cfg, "bos_token_id"));
@@ -243,6 +272,9 @@ pub(super) fn wordpiece_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: 
         } else {
             TY_NORMAL
         };
+        if ty == TY_NORMAL && prefix.is_empty() && !src.starts_with('\u{2581}') {
+            return Err(unsup("WordPiece continuing_subword_prefix is empty and a normal piece does not start with ▁"));
+        }
         let piece = if ty != TY_NORMAL {
             src.clone()
         } else if !prefix.is_empty() && let Some(rest) = src.strip_prefix(&prefix) && !rest.is_empty() {
@@ -260,7 +292,7 @@ pub(super) fn wordpiece_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: 
     // (or had no continuation prefix to strip). The loader tells the two shapes apart by the ▁.
     let model_name = if stripped_prefix { "bert" } else { "wpm" };
     let (lowercase, strip_accents) = wordpiece_norm_flags(tj.get("normalizer").unwrap_or(&Json::Null))?;
-    let clean = wordpiece_clean_spaces(tj, tc.as_ref())?;
+    let clean = wordpiece_clean_spaces(tj)?;
     let mut md = vec![
         ("tokenizer.ggml.model".into(), Value::String(model_name.into())),
         ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
@@ -291,41 +323,59 @@ pub(super) fn wordpiece_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: 
     Ok(md)
 }
 
-fn unigram_charsmap(n: &Json) -> Result<Option<Vec<u8>>> {
-    if n.is_null() {
-        return Ok(None);
-    }
-    match n.get("type").and_then(Json::as_str) {
-        Some("Precompiled") => match n.get("precompiled_charsmap").and_then(Json::as_str).filter(|s| !s.is_empty()) {
-            None => Ok(None),
-            Some(b64) => crate::tokenizer::decode_base64(b64).map(Some).map_err(|m| ferr(format!("precompiled_charsmap base64: {m}"))),
-        },
-        Some("Sequence") => {
-            for item in n.get("normalizers").and_then(Json::as_array).unwrap_or(&[]) {
-                if let Some(b) = unigram_charsmap(item)? {
-                    return Ok(Some(b));
-                }
-            }
-            Ok(None)
-        }
-        Some("NFC" | "NFD" | "NFKC" | "NFKD" | "Replace" | "Strip" | "Prepend") => Ok(None),
-        other => Err(unsup(format!("Unigram normalizer {other:?}"))),
-    }
+struct UnigramNorm {
+    charsmap: Option<Vec<u8>>,
+    /// A space-collapse `Replace` (`content` `" "` and regex ` {2,}` or `\s+`).
+    remove_extra: bool,
 }
 
-fn unigram_collapses_space(n: &Json) -> bool {
-    if n.is_null() {
-        return false;
+/// The GGUF `"t5"` loader applies one precompiled charsmap and `remove_extra_whitespaces`.
+/// A null normalizer is kept. A sequence may hold that charsmap and the space-collapse
+/// `Replace` together; anything else `Tokenizer::from_file` would apply is refused.
+fn unigram_normalizer(n: &Json) -> Result<UnigramNorm> {
+    fn space_collapse(n: &Json) -> bool {
+        let content = n.get("content").and_then(Json::as_str).unwrap_or("");
+        let regex = n.get("pattern").and_then(|p| p.get("Regex")).and_then(Json::as_str);
+        content == " " && matches!(regex, Some(" {2,}" | "\\s+"))
     }
-    match n.get("type").and_then(Json::as_str) {
-        Some("Replace") => {
-            let content = n.get("content").and_then(Json::as_str).unwrap_or("");
-            let regex = n.get("pattern").and_then(|p| p.get("Regex")).and_then(Json::as_str);
-            content == " " && matches!(regex, Some(" {2,}" | "\\s+"))
+    fn walk(n: &Json, out: &mut UnigramNorm) -> Result<()> {
+        if n.is_null() {
+            return Ok(());
         }
-        Some("Sequence") => n.get("normalizers").and_then(Json::as_array).unwrap_or(&[]).iter().any(unigram_collapses_space),
-        _ => false,
+        match n.get("type").and_then(Json::as_str) {
+            Some("Precompiled") => match n.get("precompiled_charsmap").and_then(Json::as_str).filter(|s| !s.is_empty()) {
+                None => Ok(()),
+                Some(b64) => {
+                    if out.charsmap.is_some() {
+                        return Err(unsup("Unigram normalizer has a second Precompiled charsmap"));
+                    }
+                    let bytes = crate::tokenizer::decode_base64(b64).map_err(|m| ferr(format!("precompiled_charsmap base64: {m}")))?;
+                    if !bytes.is_empty() {
+                        out.charsmap = Some(bytes);
+                    }
+                    Ok(())
+                }
+            },
+            Some("Replace") => {
+                if !space_collapse(n) {
+                    return Err(unsup("Unigram Replace normalizer (only a space-collapse Replace is converted)"));
+                }
+                out.remove_extra = true;
+                Ok(())
+            }
+            Some("Sequence") => {
+                for item in n.get("normalizers").and_then(Json::as_array).ok_or_else(|| ferr("Sequence normalizer has no normalizers"))? {
+                    walk(item, out)?;
+                }
+                Ok(())
+            }
+            Some(kind @ ("NFC" | "NFD" | "NFKC" | "NFKD" | "Strip" | "Prepend")) => Err(unsup(format!("Unigram normalizer {kind}"))),
+            other => Err(unsup(format!("Unigram normalizer {other:?}"))),
+        }
     }
+    let mut out = UnigramNorm { charsmap: None, remove_extra: false };
+    walk(n, &mut out)?;
+    Ok(out)
 }
 
 /// `(whitespace_split, add_space_prefix)` from the same pre-tokenizer shapes `unigram.rs` accepts.
@@ -433,12 +483,7 @@ pub(super) fn unigram_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: &J
         add_bos = bos.is_some();
         add_eos = eos.is_some();
     }
-    if let Some(b) = tc.as_ref().and_then(|t| t.get("add_bos_token")).and_then(Json::as_bool) {
-        add_bos = b;
-    }
-    if let Some(b) = tc.as_ref().and_then(|t| t.get("add_eos_token")).and_then(Json::as_bool) {
-        add_eos = b;
-    }
+    // `add_bos_token` / `add_eos_token` come from the post-processor in tokenizer.json.
     fill_id(&mut bos, tc_token(tc.as_ref(), "bos_token").as_deref().and_then(find));
     fill_id(&mut bos, cfg_token_id(cfg, "bos_token_id"));
     fill_id(&mut eos, tc_token(tc.as_ref(), "eos_token").as_deref().and_then(find));
@@ -459,9 +504,9 @@ pub(super) fn unigram_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: &J
         };
     }
     let (ws_split, add_prefix) = unigram_space_flags(tj.get("pre_tokenizer").unwrap_or(&Json::Null))?;
-    let norm = tj.get("normalizer").unwrap_or(&Json::Null);
-    let remove_ws = ws_split || unigram_collapses_space(norm);
-    let charsmap = unigram_charsmap(norm)?;
+    let norm = unigram_normalizer(tj.get("normalizer").unwrap_or(&Json::Null))?;
+    let remove_ws = ws_split || norm.remove_extra;
+    let charsmap = norm.charsmap;
     let mut md = vec![
         ("tokenizer.ggml.model".into(), Value::String("t5".into())),
         ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
