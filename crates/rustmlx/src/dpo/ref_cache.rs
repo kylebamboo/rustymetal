@@ -505,7 +505,7 @@ pub fn save_ref_cache_atomic(
 }
 
 fn prefix16(s: &str) -> &str {
-    &s[..s.len().min(16)]
+    s.char_indices().nth(16).map_or(s, |(i, _)| &s[..i])
 }
 
 fn prefix_err(pfx: &str, e: Error) -> Error {
@@ -551,6 +551,13 @@ pub fn load_ref_cache(path: &Path, key: &RefCacheKey, device: Device) -> Result<
     }
     if key.pi_ref != PI_REF_BASE {
         return Err(Error::Unsupported(format!("{pfx}pi_ref {:?} is not supported (expected {PI_REF_BASE:?})", key.pi_ref)));
+    }
+    if key.pair_words.len() != key.num_pairs.saturating_mul(8) {
+        return Err(Error::InvalidArgument(format!(
+            "{pfx}pair_sha256 words length {} != {} * 8",
+            key.pair_words.len(),
+            key.num_pairs
+        )));
     }
     let st = SafeTensors::open(path, Device::Cpu).map_err(|e| prefix_err(&pfx, e))?;
 
