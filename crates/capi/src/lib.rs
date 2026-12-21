@@ -22,6 +22,7 @@
 mod generate;
 mod models;
 mod wsp;
+mod wsp_util;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

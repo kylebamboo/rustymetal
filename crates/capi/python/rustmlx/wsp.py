@@ -137,8 +137,8 @@ def configure_wsp_signatures(lib: ctypes.CDLL) -> None:
 
 def _nonneg(val: int, name: str) -> int:
     iv = int(val)
-    if iv < 0:
-        raise ValueError(f"{name} must be >= 0, got {iv}")
+    if iv < 0 or iv > 0xFFFF_FFFF_FFFF_FFFF:
+        raise ValueError(f"{name} must be in [0, 2^64 - 1], got {iv}")
     return iv
 
 

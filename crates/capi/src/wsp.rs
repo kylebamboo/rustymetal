@@ -3,197 +3,31 @@
 //! Strict lock hierarchy:
 //! 1. `wsp_sessions()` registry mutex -> clone `Arc<Mutex<WspSessionSlot>>` and immediately drop
 //!    registry lock.
-//! 2. `WspSessionSlot` mutex.
+//! 2. `WspSessionSlot` mutex (rejects `slot.closed` with `RX_ERR_INVALID_HANDLE`).
 //! 3. `ModelSlot::lock` (`read` for forward/probe/locate, `write` for apply/rollback/free).
 //!
 //! Zero gradient / backward / VJP / optimizer symbols are exported.
 
+pub use super::wsp_util::{
+    RX_WSP_EDIT_OPTS_V1_SIZE, RX_WSP_OPTS_MAX_SIZE, RxWspColumnScore, RxWspEditOpts, RxWspHeadScore,
+};
+pub(crate) use super::wsp_util::WspSessionSlot;
+
+use super::wsp_util::{
+    ActiveSessionGuard, POISONED_MSG, apply_op_locked, check_finite_f32, check_finite_f64,
+    check_out_buf, check_out_ptr, consume_budget, lock_session, parse_expert_target, parse_target,
+    read_edit_opts, write_col_scores_out,
+};
 use super::{
-    FfiError, ModelSlot, Registry, ffi_guard, llama_models, read_slice, write_out, write_slice,
-    wsp_sessions,
+    FfiError, Registry, ffi_guard, llama_models, read_slice, write_out, write_slice, wsp_sessions,
 };
 use rustmlx::wsp::{
-    ColumnTarget, EditOp, ExpertTarget, WeightEditSession, locate_attention_heads,
-    locate_down_proj_columns, locate_moe_expert_columns,
+    EditOp, WeightEditSession, locate_attention_heads, locate_down_proj_columns,
+    locate_moe_expert_columns,
 };
 use std::ffi::c_char;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-
-const BUDGET_EXHAUSTED_MSG: &str = "forward budget exhausted";
-const POISONED_MSG: &str = "model lock poisoned; rollback or free the WSP session to recover";
-
-pub(crate) struct WspSessionSlot {
-    pub(crate) model_slot: Arc<ModelSlot>,
-    pub(crate) expected_epoch: u64,
-    pub(crate) session: WeightEditSession,
-    pub(crate) forward_budget: u64,
-    pub(crate) forwards_used: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RxWspColumnScore {
-    pub layer: u64,
-    pub expert: u64,
-    pub col: u64,
-    pub score: f64,
-    pub has_expert: u32,
-    pub reserved: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RxWspHeadScore {
-    pub layer: u64,
-    pub head: u64,
-    pub score: f64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RxWspEditOpts {
-    pub struct_size: u32,
-    pub reserved: u32,
-    pub norm_preserving: u32,
-    pub scalar: f32,
-    pub expert: u64,
-}
-
-pub const RX_WSP_COLUMN_SCORE_V1_SIZE: usize = 40;
-pub const RX_WSP_HEAD_SCORE_V1_SIZE: usize = 24;
-pub const RX_WSP_EDIT_OPTS_V1_SIZE: usize = 24;
-pub const RX_WSP_OPTS_MAX_SIZE: usize = 64 * 1024;
-
-const _: () = assert!(std::mem::size_of::<RxWspColumnScore>() == RX_WSP_COLUMN_SCORE_V1_SIZE);
-const _: () = assert!(std::mem::size_of::<RxWspHeadScore>() == RX_WSP_HEAD_SCORE_V1_SIZE);
-const _: () = assert!(std::mem::size_of::<RxWspEditOpts>() == RX_WSP_EDIT_OPTS_V1_SIZE);
-
-fn parse_target(code: i32) -> std::result::Result<ColumnTarget, FfiError> {
-    match code {
-        0 => Ok(ColumnTarget::AttnOut),
-        1 => Ok(ColumnTarget::DenseMlp),
-        2 => Ok(ColumnTarget::SharedExpert),
-        other => Err(FfiError::InvalidArg(format!(
-            "invalid rx_wsp_target_t {other} (expected 0=attn_out, 1=dense_mlp, 2=shared_expert)"
-        ))),
-    }
-}
-
-fn parse_expert_target(code: i32) -> std::result::Result<ExpertTarget, FfiError> {
-    match code {
-        0 => Ok(ExpertTarget::MoeDown),
-        1 => Ok(ExpertTarget::Gemma4MoeDown),
-        other => Err(FfiError::InvalidArg(format!(
-            "invalid rx_wsp_expert_target_t {other} (expected 0=moe_down, 1=gemma4_moe_down)"
-        ))),
-    }
-}
-
-unsafe fn read_edit_opts(ptr: *const RxWspEditOpts) -> std::result::Result<RxWspEditOpts, FfiError> {
-    if ptr.is_null() {
-        return Err(FfiError::InvalidArg("opts pointer is null".into()));
-    }
-    if !ptr.is_aligned() {
-        return Err(FfiError::InvalidArg("opts pointer is unaligned".into()));
-    }
-    // SAFETY: Non-null and aligned; caller promises at least leading `struct_size`.
-    let size = unsafe { ptr.cast::<u32>().read() } as usize;
-    let ours = std::mem::size_of::<RxWspEditOpts>();
-    if size < RX_WSP_EDIT_OPTS_V1_SIZE {
-        return Err(FfiError::InvalidArg(format!(
-            "rx_wsp_edit_opts_t.struct_size {size} < {RX_WSP_EDIT_OPTS_V1_SIZE}"
-        )));
-    }
-    if size > RX_WSP_OPTS_MAX_SIZE {
-        return Err(FfiError::InvalidArg(format!(
-            "rx_wsp_edit_opts_t.struct_size {size} > {RX_WSP_OPTS_MAX_SIZE}"
-        )));
-    }
-    if size > ours {
-        // SAFETY: Caller guarantees `size` readable bytes; `read_slice` validates bounds.
-        let all = unsafe { read_slice(ptr.cast::<u8>(), size, "opts")? };
-        if all[ours..].iter().any(|&b| b != 0) {
-            return Err(FfiError::Rustmlx(rustmlx::Error::Unsupported(format!(
-                "rx_wsp_edit_opts_t has non-zero fields past byte {ours}"
-            ))));
-        }
-    }
-    // SAFETY: Non-null, aligned, at least `ours` readable bytes of plain data.
-    let opts = unsafe { ptr.read() };
-    if opts.reserved != 0 {
-        return Err(FfiError::InvalidArg("rx_wsp_edit_opts_t.reserved must be 0".into()));
-    }
-    if opts.norm_preserving > 1 {
-        return Err(FfiError::InvalidArg(format!(
-            "rx_wsp_edit_opts_t.norm_preserving must be 0 or 1, got {}",
-            opts.norm_preserving
-        )));
-    }
-    if !opts.scalar.is_finite() {
-        return Err(FfiError::InvalidArg(format!(
-            "rx_wsp_edit_opts_t.scalar must be finite, got {}",
-            opts.scalar
-        )));
-    }
-    Ok(opts)
-}
-
-fn check_finite_f32(xs: &[f32], name: &str) -> std::result::Result<(), FfiError> {
-    if xs.iter().any(|v| !v.is_finite()) {
-        return Err(FfiError::InvalidArg(format!("{name} contains non-finite float")));
-    }
-    Ok(())
-}
-
-fn check_finite_f64(xs: &[f64], name: &str) -> std::result::Result<(), FfiError> {
-    if xs.iter().any(|v| !v.is_finite()) {
-        return Err(FfiError::InvalidArg(format!("{name} contains non-finite double")));
-    }
-    Ok(())
-}
-
-fn check_out_ptr<T>(ptr: *mut T, name: &str) -> std::result::Result<(), FfiError> {
-    if ptr.is_null() || !ptr.is_aligned() {
-        return Err(FfiError::InvalidArg(format!("{name} output pointer is null or unaligned")));
-    }
-    Ok(())
-}
-
-fn check_out_buf<T>(ptr: *mut T, len: usize, name: &str) -> std::result::Result<(), FfiError> {
-    if len == 0 {
-        return Ok(());
-    }
-    check_out_ptr(ptr, name)?;
-    if len.checked_mul(std::mem::size_of::<T>()).is_none_or(|b| b > isize::MAX as usize) {
-        return Err(FfiError::InvalidArg(format!("{name} byte length overflows isize::MAX")));
-    }
-    Ok(())
-}
-
-fn lock_session(
-    entry: &Arc<Mutex<WspSessionSlot>>,
-) -> std::result::Result<std::sync::MutexGuard<'_, WspSessionSlot>, FfiError> {
-    entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))
-}
-
-fn consume_budget(slot: &mut WspSessionSlot, cost: u64) -> std::result::Result<(), FfiError> {
-    if slot.forwards_used.saturating_add(cost) > slot.forward_budget {
-        return Err(FfiError::BudgetExceeded(BUDGET_EXHAUSTED_MSG.into()));
-    }
-    slot.forwards_used += cost;
-    Ok(())
-}
-
-fn apply_op_locked(slot: &mut WspSessionSlot, op: &EditOp) -> std::result::Result<(), FfiError> {
-    let mut model = slot.model_slot.lock.write().map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
-    if slot.model_slot.epoch.load(Ordering::SeqCst) != slot.expected_epoch {
-        return Err(FfiError::InvalidArg("model epoch changed outside WSP session".into()));
-    }
-    slot.session.apply(&mut model, op)?;
-    slot.expected_epoch = slot.model_slot.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-    Ok(())
-}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_wsp_edit_opts_default(
@@ -201,6 +35,7 @@ pub unsafe extern "C" fn rx_wsp_edit_opts_default(
     struct_size: usize,
 ) -> i32 {
     ffi_guard(|| {
+        check_out_ptr(out, "out")?;
         let ours = std::mem::size_of::<RxWspEditOpts>();
         if !(RX_WSP_EDIT_OPTS_V1_SIZE..=RX_WSP_OPTS_MAX_SIZE).contains(&struct_size) {
             return Err(FfiError::InvalidArg(format!(
@@ -210,7 +45,7 @@ pub unsafe extern "C" fn rx_wsp_edit_opts_default(
         let size32 = u32::try_from(struct_size)
             .map_err(|_| FfiError::InvalidArg("struct_size overflow".into()))?;
         if struct_size > ours {
-            // SAFETY: `write_slice` validates `out` and byte bounds for `struct_size`.
+            // SAFETY: `out` checked non-null & aligned above; `write_slice` checks byte bounds.
             unsafe { write_slice(out.cast::<u8>(), &vec![0u8; struct_size], "out")? };
         }
         let def = RxWspEditOpts {
@@ -220,7 +55,7 @@ pub unsafe extern "C" fn rx_wsp_edit_opts_default(
             scalar: 1.0,
             expert: 0,
         };
-        // SAFETY: `write_out` checks `out` for non-null and alignment.
+        // SAFETY: `out` checked non-null and aligned above.
         unsafe { write_out(out, def, "out") }
     })
 }
@@ -232,9 +67,7 @@ pub unsafe extern "C" fn rx_wsp_session_new(
     out_handle: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() || !out_handle.is_aligned() {
-            return Err(FfiError::InvalidArg("out_handle is null or unaligned".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         if max_forwards == 0 {
             return Err(FfiError::InvalidArg("max_forwards must be >= 1".into()));
         }
@@ -249,23 +82,16 @@ pub unsafe extern "C" fn rx_wsp_session_new(
                 "model already has an active WSP edit session".into(),
             )));
         }
+        let mut active_guard = ActiveSessionGuard::new(model_slot.clone());
 
-        let init_res = (|| -> std::result::Result<(WeightEditSession, u64), FfiError> {
+        let (session, expected_epoch) = {
             let guard = model_slot
                 .lock
                 .read()
                 .map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
             let epoch = model_slot.epoch.load(Ordering::SeqCst);
             let session = WeightEditSession::new(&guard)?;
-            Ok((session, epoch))
-        })();
-
-        let (session, expected_epoch) = match init_res {
-            Ok(pair) => pair,
-            Err(e) => {
-                model_slot.active_wsp_session.store(0, Ordering::SeqCst);
-                return Err(e);
-            }
+            (session, epoch)
         };
 
         let entry = Arc::new(Mutex::new(WspSessionSlot {
@@ -274,8 +100,10 @@ pub unsafe extern "C" fn rx_wsp_session_new(
             session,
             forward_budget: max_forwards,
             forwards_used: 0,
+            closed: false,
         }));
         wsp_sessions().insert_with_id(session_id, entry);
+        active_guard.disarm();
         // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, session_id, "out_handle") }
     })
@@ -286,7 +114,9 @@ pub extern "C" fn rx_wsp_session_free(handle: u64) -> i32 {
     ffi_guard(|| {
         let entry = wsp_sessions().remove(handle)?;
         let mut slot = entry.lock().unwrap_or_else(|e| e.into_inner());
+        slot.closed = true;
         let model_slot = slot.model_slot.clone();
+        let _active_guard = ActiveSessionGuard::new(model_slot.clone());
         let was_poisoned = model_slot.lock.is_poisoned();
         let mut model = model_slot.lock.write().unwrap_or_else(|e| e.into_inner());
 
@@ -302,14 +132,13 @@ pub extern "C" fn rx_wsp_session_free(handle: u64) -> i32 {
                 }
             }
         }
-        if rolled_any || was_poisoned {
-            model_slot.epoch.fetch_add(1, Ordering::SeqCst);
-        }
+        model_slot.epoch.fetch_add(1, Ordering::SeqCst);
         drop(model);
-        if was_poisoned && rb_err.is_none() {
+        if was_poisoned && rolled_any && rb_err.is_none() {
             model_slot.lock.clear_poison();
         }
-        model_slot.active_wsp_session.store(0, Ordering::SeqCst);
+        drop(_active_guard);
+        drop(slot);
         if let Some(err) = rb_err {
             return Err(err);
         }
@@ -322,7 +151,7 @@ pub unsafe extern "C" fn rx_wsp_forwards_remaining(handle: u64, out_remaining: *
     ffi_guard(|| {
         check_out_ptr(out_remaining, "out_remaining")?;
         let entry = wsp_sessions().get_cloned(handle)?;
-        let slot = lock_session(&entry)?;
+        let slot = lock_session(&entry, handle)?;
         let rem = slot.forward_budget.saturating_sub(slot.forwards_used);
         // SAFETY: `write_out` validates `out_remaining` for non-null and alignment.
         unsafe { write_out(out_remaining, rem, "out_remaining") }
@@ -333,7 +162,7 @@ pub unsafe extern "C" fn rx_wsp_forwards_remaining(handle: u64, out_remaining: *
 pub extern "C" fn rx_wsp_snapshot(handle: u64) -> i32 {
     ffi_guard(|| {
         let entry = wsp_sessions().get_cloned(handle)?;
-        lock_session(&entry)?.session.snapshot();
+        lock_session(&entry, handle)?.session.snapshot();
         Ok(())
     })
 }
@@ -342,7 +171,7 @@ pub extern "C" fn rx_wsp_snapshot(handle: u64) -> i32 {
 pub extern "C" fn rx_wsp_commit(handle: u64) -> i32 {
     ffi_guard(|| {
         let entry = wsp_sessions().get_cloned(handle)?;
-        let _ = lock_session(&entry)?.session.commit();
+        let _ = lock_session(&entry, handle)?.session.commit();
         Ok(())
     })
 }
@@ -351,53 +180,34 @@ pub extern "C" fn rx_wsp_commit(handle: u64) -> i32 {
 pub extern "C" fn rx_wsp_rollback(handle: u64) -> i32 {
     ffi_guard(|| {
         let entry = wsp_sessions().get_cloned(handle)?;
+        let sess_poisoned = entry.is_poisoned();
         let mut slot = entry.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.closed {
+            return Err(FfiError::InvalidHandle(format!("unknown or freed handle {handle}")));
+        }
         let model_slot = slot.model_slot.clone();
         let was_poisoned = model_slot.lock.is_poisoned();
         let mut model = model_slot.lock.write().unwrap_or_else(|e| e.into_inner());
         let rolled = slot.session.rollback(&mut model)?;
-        if rolled || was_poisoned {
+        if was_poisoned && !rolled {
+            return Err(FfiError::Internal(
+                "cannot recover poisoned model without an open snapshot".into(),
+            ));
+        }
+        if rolled {
             let next_epoch = model_slot.epoch.fetch_add(1, Ordering::SeqCst) + 1;
             slot.expected_epoch = next_epoch;
         }
         drop(model);
-        if was_poisoned {
+        if was_poisoned && rolled {
             model_slot.lock.clear_poison();
+        }
+        drop(slot);
+        if sess_poisoned {
+            entry.clear_poison();
         }
         Ok(())
     })
-}
-
-fn write_col_scores_out(
-    scores: Vec<rustmlx::wsp::ColumnScore>,
-    out_scores: *mut RxWspColumnScore,
-    capacity: usize,
-    out_len: *mut usize,
-) -> std::result::Result<(), FfiError> {
-    let c_scores: Vec<RxWspColumnScore> = scores
-        .into_iter()
-        .map(|c| RxWspColumnScore {
-            layer: c.layer as u64,
-            expert: c.expert.unwrap_or(0) as u64,
-            col: c.col as u64,
-            score: c.score,
-            has_expert: u32::from(c.expert.is_some()),
-            reserved: 0,
-        })
-        .collect();
-    // SAFETY: `write_out` checks alignment and non-null.
-    unsafe { write_out(out_len, c_scores.len(), "out_len")? };
-    if out_scores.is_null() && capacity == 0 {
-        return Ok(());
-    }
-    if capacity < c_scores.len() {
-        return Err(FfiError::InvalidArg(format!(
-            "out_scores capacity {capacity} < {}",
-            c_scores.len()
-        )));
-    }
-    // SAFETY: `write_slice` validates `out_scores` non-null, alignment, and bounds.
-    unsafe { write_slice(out_scores, &c_scores, "out_scores") }
 }
 
 #[unsafe(no_mangle)]
@@ -423,9 +233,12 @@ pub unsafe extern "C" fn rx_wsp_locate_down_proj_columns(
         let d_slice = unsafe { read_slice(d_res, d_len, "d_res")? };
         check_finite_f64(d_slice, "d_res")?;
         if mean_act_neg.is_null() != mean_act_pos.is_null() {
-            return Err(FfiError::InvalidArg("mean_act_neg/pos must both be null or non-null".into()));
+            return Err(FfiError::InvalidArg(
+                "mean_act_neg/pos must both be null or non-null".into(),
+            ));
         }
-        let (neg_opt, pos_opt) = if mean_act_neg.is_null() && mean_act_pos.is_null() && act_len == 0 {
+        let (neg_opt, pos_opt) = if mean_act_neg.is_null() && mean_act_pos.is_null() && act_len == 0
+        {
             (None, None)
         } else {
             // SAFETY: `read_slice` checks non-null, alignment, and byte bounds.
@@ -437,7 +250,7 @@ pub unsafe extern "C" fn rx_wsp_locate_down_proj_columns(
             (Some(neg), Some(pos))
         };
         let entry = wsp_sessions().get_cloned(handle)?;
-        let slot = lock_session(&entry)?;
+        let slot = lock_session(&entry, handle)?;
         let model = slot.model_slot.lock.read().map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
         let scores = locate_down_proj_columns(&model, layer, tgt, d_slice, neg_opt, pos_opt, top_k)?;
         write_col_scores_out(scores, out_scores, capacity, out_len)
@@ -471,19 +284,27 @@ pub unsafe extern "C" fn rx_wsp_locate_attention_heads(
         check_finite_f64(neg, "neg_head_mass")?;
         check_finite_f64(pos, "pos_head_mass")?;
         let entry = wsp_sessions().get_cloned(handle)?;
-        let slot = lock_session(&entry)?;
+        let slot = lock_session(&entry, handle)?;
         let model = slot.model_slot.lock.read().map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
-        let c_scores: Vec<RxWspHeadScore> = locate_attention_heads(&model, layer, d_slice, neg, pos, top_k)?
-            .into_iter()
-            .map(|h| RxWspHeadScore { layer: h.layer as u64, head: h.head as u64, score: h.score })
-            .collect();
+        let c_scores: Vec<RxWspHeadScore> =
+            locate_attention_heads(&model, layer, d_slice, neg, pos, top_k)?
+                .into_iter()
+                .map(|h| RxWspHeadScore {
+                    layer: h.layer as u64,
+                    head: h.head as u64,
+                    score: h.score,
+                })
+                .collect();
         // SAFETY: `write_out` checks alignment and non-null.
         unsafe { write_out(out_len, c_scores.len(), "out_len")? };
         if out_scores.is_null() && capacity == 0 {
             return Ok(());
         }
         if capacity < c_scores.len() {
-            return Err(FfiError::InvalidArg(format!("out_scores capacity {capacity} < {}", c_scores.len())));
+            return Err(FfiError::InvalidArg(format!(
+                "out_scores capacity {capacity} < {}",
+                c_scores.len()
+            )));
         }
         // SAFETY: `write_slice` validates `out_scores` non-null, alignment, and bounds.
         unsafe { write_slice(out_scores, &c_scores, "out_scores") }
@@ -518,12 +339,13 @@ pub unsafe extern "C" fn rx_wsp_locate_moe_expert_columns(
         let pos_toks = unsafe { read_slice(pos_tokens, pos_len, "pos_tokens")? };
         check_finite_f64(d_slice, "d_res")?;
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = lock_session(&entry)?;
+        let mut slot = lock_session(&entry, handle)?;
         consume_budget(&mut slot, 2)?;
         let model = slot.model_slot.lock.read().map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
         let neg_taps = model.mlp_activations_at(neg_toks, &[layer], None, 1)?;
         let pos_taps = model.mlp_activations_at(pos_toks, &[layer], None, 1)?;
-        let scores = locate_moe_expert_columns(&model, layer, tgt, d_slice, &neg_taps[0], &pos_taps[0], top_k)?;
+        let scores =
+            locate_moe_expert_columns(&model, layer, tgt, d_slice, &neg_taps[0], &pos_taps[0], top_k)?;
         write_col_scores_out(scores, out_scores, capacity, out_len)
     })
 }
@@ -550,7 +372,7 @@ pub unsafe extern "C" fn rx_wsp_apply_project_columns(
         check_finite_f32(d_slice, "dir_f32")?;
 
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = lock_session(&entry)?;
+        let mut slot = lock_session(&entry, handle)?;
         let op = EditOp::ProjectColumns {
             layer,
             target: tgt,
@@ -581,7 +403,7 @@ pub unsafe extern "C" fn rx_wsp_apply_scale_columns(
         let c_slice = unsafe { read_slice(cols, cols_len, "cols")? };
 
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = lock_session(&entry)?;
+        let mut slot = lock_session(&entry, handle)?;
         let op = EditOp::ScaleColumns { layer, target: tgt, cols: c_slice.to_vec(), scale };
         apply_op_locked(&mut slot, &op)
     })
@@ -599,7 +421,7 @@ pub extern "C" fn rx_wsp_apply_scale_attention_head(
             return Err(FfiError::InvalidArg(format!("scale must be finite, got {scale}")));
         }
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = lock_session(&entry)?;
+        let mut slot = lock_session(&entry, handle)?;
         let op = EditOp::ScaleAttentionHead { layer, head, scale };
         apply_op_locked(&mut slot, &op)
     })
@@ -629,7 +451,7 @@ pub unsafe extern "C" fn rx_wsp_apply_project_expert_columns(
         check_finite_f32(d_slice, "dir_f32")?;
 
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = lock_session(&entry)?;
+        let mut slot = lock_session(&entry, handle)?;
         let op = EditOp::ProjectExpertColumns {
             layer,
             target: tgt,
@@ -662,7 +484,7 @@ pub unsafe extern "C" fn rx_wsp_apply_scale_expert_columns(
         let c_slice = unsafe { read_slice(cols, cols_len, "cols")? };
 
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = lock_session(&entry)?;
+        let mut slot = lock_session(&entry, handle)?;
         let op = EditOp::ScaleExpertColumns { layer, target: tgt, expert, cols: c_slice.to_vec(), scale };
         apply_op_locked(&mut slot, &op)
     })
@@ -694,7 +516,7 @@ pub unsafe extern "C" fn rx_wsp_generate_greedy(
         check_out_buf(out_tokens, max_new_tokens, "out_tokens")?;
 
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = lock_session(&entry)?;
+        let mut slot = lock_session(&entry, handle)?;
         consume_budget(&mut slot, 1)?;
         let model = slot.model_slot.lock.read().map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
         let generated = model.generate_greedy(pr, max_new_tokens, stop, |_| {})?;
@@ -716,7 +538,7 @@ pub unsafe extern "C" fn rx_wsp_export_edits_json(
         check_out_ptr(out_len, "out_len")?;
         check_out_buf(out_buf, capacity, "out_buf")?;
         let entry = wsp_sessions().get_cloned(handle)?;
-        let slot = lock_session(&entry)?;
+        let slot = lock_session(&entry, handle)?;
         let text = slot.session.edits_json();
         let bytes = text.as_bytes();
         // SAFETY: `write_out` checks alignment and non-null.
