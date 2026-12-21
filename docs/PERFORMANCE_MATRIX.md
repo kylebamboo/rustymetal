@@ -328,10 +328,20 @@ Ranked by what could be saved at 8k-32k context:
    columns, f32 accumulation, one rounding (results differ from the exact chain in the last bits only):
    **W_uk 74 -> 10.7 us and W_uv 32 -> 12.8 us per node (740-820 GB/s)**. GLM-4.7-Flash decode at 64 tokens:
    **19.69 -> 16.02 ms/token (50.8 -> 62.4 tok/s, `bench-decode` 60 steps, gpu 18.3 -> 14.7 ms)**.
-   The 46 MoE routers (f32 [64, 2048], K-contiguous, 0.5 MB each) were the other `t1_dense_mm` nodes: a
-   K-contiguous variant `t1_dense_mv_kc` (one simdgroup per output, `simd_sum`) for outputs up to 640 columns
+   The 46 MoE routers (f32 [64, 2048], K-contiguous, 0.5 MB each) were the other `t1_dense_mm` nodes: for `M == 1`, a
+   K-contiguous variant `t1_dense_mv_kc` (one simdgroup per output, `simd_sum`) for outputs up to 640 columns (`MV_KC_MAX_N`)
    takes the profile's `t1_dense_mm` from 3.87 to 2.90 ms (145 nodes, 9 us of that per node is the profile's own
    command buffer) and decode from 15.89 to 15.24 ms/token (62.9 -> 65.6 tok/s).
+   For multi-row K-contiguous decode / small-batch `M in 2..=8` (`t1_dense_mv_kc_m4` for `M in 2..=4`,
+   `t1_dense_mv_kc_m8` for `M in 5..=8`, `dense_mv_t1.metal`), 4 simdgroups each own `NR = 2` output columns (`BN = 8`,
+   unbounded `N`, zero threadgroup memory and zero barriers), yielding to `t1_dense_mm16_sk` only on ultra-narrow `N` +
+   large `K` when `M >= 4`, `ceil(N / 8) * batch < 32` (`MV_MR_SPLITK_MAX_TGS`), and `K >= 2048` (`MV_MR_SPLITK_MIN_K`).
+   Measured on M3 Ultra (`1a655e88`, F32 K-contiguous `W.t()`, min GPU time over 10 reps, `fast` vs `exact`):
+   `N=256 K=2048` M=2 **2.9 us** (vs 7.0), M=4 **3.5 us** (vs 6.9), M=5 **4.6 us** (vs 12.9), M=8 **3.6 us** (vs 12.7);
+   `N=1024 K=2048` M=4 **11.0 us** (vs 14.9), M=5 **11.2 us** (vs 27.5), M=8 **12.0 us** (vs 32.5);
+   `N=4096 K=4096` M=4 **87.4 us** (vs 122.7), M=5 **91.5 us** (vs 216.4), M=8 **106.9 us** (vs 208.2).
+   Narrow-N `M in 2..=3` stays on `t1_dense_mv_kc_m4` (`N=8 K=65536` M=2: **7.2 us** vs 26.8 us exact); `examples/bench_dense_mv`
+   includes both the 15 `M == 1` shapes and this `M in {2, 4, 5, 8}` K-contiguous block.
 3. **Dispatch and small ops, about 6 ms at any context.** `Concat` (0.9 ms), norms (1.5 ms; the kv_a
    layernorm, the q_a layernorm and the pre-attention norm are separate dispatches), elementwise and
    residuals (1.1 ms), `WriteSlice` (0.27 ms), TopK/Rope/GatherLast/Sum (about 1.5 ms). The listed fusions
