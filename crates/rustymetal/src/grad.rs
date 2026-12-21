@@ -385,6 +385,9 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::KvAttention { .. }
         | Prim::KvSoftmaxDots { .. }
         | Prim::KvPvFix { .. }
+        | Prim::PagedKvCopyBlock { .. }
+        | Prim::PagedKvWrite { .. }
+        | Prim::KvAttentionPaged { .. }
         | Prim::QsaAttention { .. } => {
             return Err(Error::Unsupported(format!("gradient of {prim:?}: the KV cache is inference only")));
         }

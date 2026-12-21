@@ -201,6 +201,14 @@ pub(crate) enum Prim {
     /// [B, Hkv, nu, D]]: o, with every zero or NaN element recomputed as the chain over the
     /// visible columns only.
     KvPvFix { offset: u32, layout: reference::kvcache::Layout, shift: u32, tq: u32 },
+    /// Paged KV pool (Plan E): in-place single-block CoW bit copy inside `[num_blocks, Hkv, bs, D]`.
+    PagedKvCopyBlock { src_blk: u32, dst_blk: u32 },
+    /// Paged KV pool (Plan E): in-place scatter write of `[1, Hkv, T, D]` into physical blocks
+    /// `block_ids` (`U32`) starting at logical position `start_pos`.
+    PagedKvWrite { block_size: u32, start_pos: u32 },
+    /// Paged KV pool (Plan E): exact full-mode block-table attention; inputs
+    /// `[q [B,H,Tq,D], k_pool, v_pool [num_blocks,Hkv,bs,D], block_table U32 [B,max_blocks], seq_lens U32 [B], offsets U32 [B]]`.
+    KvAttentionPaged { scale_bits: u32, block_size: u32, max_tk: u32 },
     /// Qwen4 on-device QSA block top-k, ascending block->key expansion, and tail append
     /// (`docs/FP_CONTRACT_QWEN4.md` §3.4); input `s_vis [B, Tq, pool_width]` (`F32`) ->
     /// packed `U32 [B * Tq * (1 + max_keys)]` (`[counts_flat | key_idx_flat]`).
