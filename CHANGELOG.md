@@ -40,6 +40,12 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 - Fast-tier gpt-oss MoE decode fuses `gate`/`up` expert biases + clamped `swiglu_oai` (`aux == 2`) and `down` expert bias (`aux == 1`) into `t1_moe_gguf_[bucket_]qmv[_act]` (Exact tier untouched); Inkling 2 decode (`t <= 4`) now routes onto split-K `t1_attn_rel_sink_decode` under `ExecMode::Fast`.
 - A GGUF file with `prism.hadamard.*` metadata (PrismML's Hadamard-folded weights, whose matmul inputs are rotated) is refused
   at load with `Error::Unsupported`; it used to load as a different, broken model.
+- Benchmark harness (`examples/bench_matrix`, `scripts/bench_matrix.py`): `--kv-dtype auto` resolves after load to the
+  model's activation dtype when that is `f16` / `bf16`, else `f16`, and the load `RESULT` line prints the resolved store
+  as `kv_dtype=<name>` (`scripts/bench_matrix.py rx` now defaults to `auto`; a BF16-embedding GGUF refused a hardcoded `f16`
+  store). The script records `kv_dtype_resolved` in the result JSON, keys `f16` and `auto` alike as `rx`, drops the
+  hardcoded `--kv-dtype f16` from the `spec` serve command, and strips the `/usr/bin/time -l` footer before truncating a
+  failed run's stderr (the truncation used to keep only the footer, hiding the child's error).
 
 ### Fixed
 

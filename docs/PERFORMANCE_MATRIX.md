@@ -31,7 +31,7 @@ Per-quantisation-type matrix (Qwen3-8B Q4_K_M to Q8_0, Muse 1.5 Q4_0 / Q6_K / Q8
 | | rustmlx (`examples/bench_matrix`) | llama.cpp (`llama-bench`, upstream master `8f3abef`) |
 |---|---|---|
 | attention | `--attn flash` (Qwen4: `exact`, flash is refused for its sparse QSA attention) | `-fa 1` |
-| K/V type | f16 (`--kv-dtype f16`; the rustmlx default on a GGUF model is bf16) | `-ctk f16 -ctv f16` |
+| K/V type | f16 (`--kv-dtype f16` on the models above; the rustmlx default on a GGUF model is bf16). Since `6dfcf65d` the driver passes `--kv-dtype auto` by default: f16 under f32 activations, the activation dtype under f16/bf16 ones (`kv_dtype=` on the load line; recorded as `kv_dtype_resolved` in the JSON; `f16` and `auto` share the `rx` result key) | `-ctk f16 -ctv f16` |
 | prefill batch | `--chunk 2048` (one forward over up to 2048 rows) | `-b 2048 -ub 512`; also run with `-ub 2048`, and the table uses the faster of the two |
 | layers on GPU | all | `-ngl 99` |
 | threads | not applicable (GPU) | default (20); the work is GPU-bound |
@@ -72,6 +72,15 @@ Since `f4bbde17` the rustmlx decode cells time `--steps` steps after one untimed
 (8192, 32768) fills the KV cache and the first decode step reallocates and copies it (hundreds of ms at 32k), which the
 earlier cells averaged into the step time. Rows above without a commit are the baseline `4c7528f` cells. `bench_matrix --profile`
 prints per-kernel-class tables, and the `tg` lines carry `gpu_ms` and `build_ms`.
+
+Since `6dfcf65d` `scripts/bench_matrix.py rx` passes `--kv-dtype auto` by default (it was `f16`): the example resolves
+it after load to the model's activation dtype when that is `f16` or `bf16`, else `f16`, and prints the resolved store on
+the `RESULT kind=load` line as `kv_dtype=<name>`. A BF16-embedding file (Qwen3-8B NVFP4) was refused under a hardcoded
+`f16` store. The rustmlx result JSON records `kv_dtype_resolved`, and `f16` / `auto` both write the `rx` result key (the
+resolved dtype is in the JSON); an explicit other `--kv-dtype` writes `rx-<kv>`. `rx --kv-dtype f16` restores the
+literal f16 runs the tables above were measured with. The `spec` runs no longer force `--kv-dtype f16` on `rustmlx serve`,
+and a failed child's stderr is reported with the `/usr/bin/time -l` footer stripped before truncation (the old
+`stderr[-1500:]` showed only that footer and hid the child's error).
 
 ## Baseline matrix (rustmlx `4c7528f`) and after rows (`071e971`)
 
