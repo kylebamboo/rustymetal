@@ -8,7 +8,9 @@ commands that reproduce the measurements are in [QUANTIZE_MEASUREMENTS.md](QUANT
 ## Safetensors input (`convert_hf_to_gguf.py`)
 
 `rustmlx::hf_to_gguf` converts `LlamaForCausalLM`, `Qwen2ForCausalLM` and `Qwen3ForCausalLM`
-directories (dense, F16/BF16/F32 safetensors, byte-level BPE `tokenizer.json`) to F32/F16/BF16 GGUF.
+directories (dense, F16/BF16/F32 safetensors, `tokenizer.json`) to F32/F16/BF16 GGUF:
+byte-level BPE is the gpt2 path below, and WordPiece and Unigram `tokenizer.json` files are written
+as GGUF `"bert"`/`"wpm"` and `"t5"` tokenizer metadata (below).
 It also converts Mistral Small 4 (`Mistral4ForCausalLM`, or `Mistral3ForConditionalGeneration` with a
 `mistral4` `text_config`, vision tower dropped) to GGUF `mistral4`: `kv_b_proj` is split into the
 absorbed `attn_k_b` / `attn_v_b`, the stacked experts stay fused (`ffn_gate_up_exps`, `ffn_down_exps`),
@@ -93,6 +95,25 @@ reproduce:
   `.clean_spaces`. Llama checkpoints must declare `tokenizer_class: PreTrainedTokenizerFast` (as
   Llama 3 repos do): otherwise `AutoTokenizer` picks `LlamaTokenizerFast`, which adds a default
   `<unk>` token to the vocabulary.
+- **WordPiece and Unigram tokenizers** (`hf_to_gguf/encoder_tok.rs`, `hf_to_gguf::tokenizer_gguf_metadata`):
+  `tokenizer_metadata` dispatches on `model.type`; BPE keeps the gpt2 path above and the
+  pre-tokenizer fingerprint stays BPE-only. WordPiece writes GGUF `"bert"`/`"wpm"` keys for
+  `wordpiece_load` (phantom-space `▁` pieces: a `continuing_subword_prefix` such as `##` is
+  stripped and `"bert"` written, an already-`▁` vocabulary is `"wpm"`; token types, special ids,
+  `add_bos_token`/`add_sep_token`, normalizer lowercase/strip-accents flags, `clean_spaces`).
+  Unigram writes GGUF `"t5"` keys for `unigram_gguf` (pieces, f32 scores, token types, special id
+  keys, `add_space_prefix`, `remove_extra_whitespaces`, optional `precompiled_charsmap` decoded from
+  base64; holes filled with `[PAD{id}]` type 5, score -10000). These are metadata only (round-trip
+  tests compare `Tokenizer::from_gguf` with `Tokenizer::from_file`, no tensors); tensor conversion
+  stays on the decoder architectures above. `add_*_token` flags come from `tokenizer.json`'s
+  post-processor, not tokenizer_config.json. Refused because the GGUF loaders cannot match them:
+  WordPiece null/missing or `NFC` normalizers, `BertNormalizer` with `clean_text=false` or
+  `handle_chinese_chars=false`, non-punctuation pre-tokenizers (`WhitespaceSplit`, anything but
+  `BertPreTokenizer`/`Whitespace`), post-processors other than
+  `BertProcessing`/`RobertaProcessing`/`TemplateProcessing`/`ByteLevel` or with more than one
+  prefix or suffix token; Unigram `byte_fallback`, `NFC`/`NFD`/`NFKC`/`NFKD`/`Strip`/`Prepend`
+  normalizers, a `Replace` other than the space-collapse ` {2,}`/`\s+`, a second Precompiled
+  charsmap, Metaspace with a replacement other than `▁`, other pre-tokenizers.
 - **Pre-tokenizer fingerprint** (`get_vocab_base_pre` 2215): SHA-256 of Python's `str()` of
   `tokenizer.encode(chktxt)` (special tokens included). Supported: `0ef9807a...` llama-bpe (Llama 3),
   `e636dc30...`, `d4540891...`, `6e040dfe...` qwen2, `d30d75d9...` qwen35. We compute it with rustmlx's tokenizer.json
@@ -167,7 +188,11 @@ reproduce:
 - **Refused**: other architectures (e.g. Mistral, Mixtral, Phi-4, Gemma), RoPE scaling: a
   non-null `rope_scaling` or `rope_parameters` with any key other than `rope_theta` and
   `rope_type`/`type: "default"` (plus `partial_rotary_factor` and `mrope_*` on Qwen3.5;
-  `hybrid_moe::check_rope_config`), except Llama `rope_type: "llama3"` (above); sentencepiece (`tokenizer.model`) or byte-fallback tokenizers, rerankers and
+  `hybrid_moe::check_rope_config`), except Llama `rope_type: "llama3"` (above); a sentencepiece
+  `tokenizer.model` with no `tokenizer.json`, or beside a BPE `tokenizer.json` (WordPiece/Unigram
+  directories that ship both are converted to metadata); Unigram `byte_fallback`; `tokenizer.json`
+  model types other than BPE, WordPiece and Unigram; normalizer/pre-tokenizer/post-processor shapes
+  the GGUF loaders cannot match (above); rerankers and
   sentence-transformers directories, multimodal or quantised checkpoints, unknown tensors.
 
 `quantize --input <dir> --type q4_k_m` quantises the lossless conversion (F16 if every matrix is
