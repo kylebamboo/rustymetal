@@ -17,6 +17,23 @@ Part of [FP_CONTRACT.md](FP_CONTRACT.md).
     `gelu_erf_f32(x) = (0.5 * x) * (1.0 + erf_f32(x * FRAC_1_SQRT_2))`, where `erf_f32(z)` evaluates a degree-5 Chebyshev odd polynomial `z * P(z^2)` on `|z| <= 1.0`, Abramowitz & Stegun 7.1.26 (`t = 1 / (1 + 0.3275911 * |z|)`, 5-term Horner polynomial times `exp(-min(|z|, 4)^2)`) on `1.0 < |z| < 4.0`, and returns `±1.0` for `|z| >= 4.0` (three regions, two of them polynomial; built from T2 elementwise ops in `bert::erf_f32`) (`|err| <= 1.8e-7`, `<= 3` ULP everywhere, `gelu(-inf) = 0`, `gelu(+inf) = +inf`, `NaN` canonical).
   - **`GeluKind::Tanh`** (HF `"gelu_new"` / `"gelu_pytorch_tanh"` / `"gelu_fast"`, and **every** GGUF `bert` file, matching `llama.cpp` `LLM_FFN_GELU`): `gemma4::gelu_tanh_f32`. A GGUF conversion of an erf-GELU checkpoint therefore runs tanh GELU and is not bit-identical to the safetensors original. Other `hidden_act` values are refused.
 
+- **Cross-Encoder Classification Head (`bert::head`, `ClassHead`):**
+  - Loaded only when both weight tensors are present for the architecture (`ClassHead::Bert`: `pooler.dense` then
+    top-level `classifier`; `ClassHead::Roberta`: `classifier.dense` then `classifier.out_proj`), so an embedding
+    checkpoint with none of them still loads (`has_class_head() == false`). GGUF maps `cls` → `pooler.dense`
+    (RoBERTa: `classifier.dense`) and `cls.output` → `classifier` (RoBERTa: `classifier.out_proj`); unmapped `cls.*`
+    (MLM `cls.predictions`, `cls.norm`) stay skipped. `num_labels` (HF `config.json` `num_labels`, GGUF
+    `{arch}.classifier.output_labels`) other than 1, or a second linear whose output is not 1, is
+    `Error::Unsupported`; shapes other than `D x D` then `1 x D` are `Error::Format`.
+  - `relevance_score(tokens, token_type_ids)` runs one `forward_with_types(tokens, Some(token_type_ids))`, takes
+    `h[0]`, and evaluates `sigmoid_f32(classifier(tanh_f32(pooler_dense(f32(h[0])))))` (BERT) — both linears and `h[0]`
+    widened to `F32`, `inkling2::tanh_f32` and `linear::sigmoid_f32` — `Error::Unsupported` when no head is loaded.
+  - `Tokenizer::encode_pair(query, document)` → `(ids, type_ids)`: text on each side tokenized with
+    `add_special_tokens = false`; `BertProcessing` / GGUF `bert` pairs are `[cls] query [sep] document [sep]` with
+    types 0 then 1; `RobertaProcessing` / GGUF `roberta` / `xlm-roberta` are `[cls] query [sep] [sep] document [sep]`
+    with all types 0; a `TemplateProcessing` `pair` keeps each item's `type_id`. A tokenizer with no pair template
+    (and every other architecture) is `Error::Unsupported`.
+
 - **Pooling, Matryoshka Slicing & L2 Normalisation:**
   - `Pooling::Cls` (`h[0]`), `Pooling::Last` (`h[T_valid - 1]`), `Pooling::Mean` (`sum_{t < T_valid} h[t] / T_valid` in `F32`), `Pooling::None` (`[T, D]`).
   - Optional SentenceTransformers `2_Dense` projection (`dense_2.weight`) runs after pooling, followed by optional Matryoshka truncation `out[.., 0..dim]` (`1 <= dim <= D_out`) and `F32` L2 normalisation `x / max(sqrt(sum(x^2)), 1e-12)` (`torch.nn.functional.normalize`; the shared `embed::l2_normalize_f32`, re-exported as `bert::l2_normalize_f32`, that the causal `Qwen3-Embedding` path also uses, so the same vector gives the same bits on both, [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md) §3).
@@ -33,5 +50,5 @@ Part of [FP_CONTRACT.md](FP_CONTRACT.md).
   - Greedy longest-match-first subword scan (`continuing_subword_prefix`, default `"##"`), rolling back the whole word to `unk_token` on any unmatched suffix or when `chars().count() > max_input_chars_per_word` (default `100`).
 - **GGUF `LLAMA_VOCAB_TYPE_WPM` (`"tokenizer.ggml.model" = "bert"` / `"wpm"`):**
   - Matches `llama.cpp`'s `▁` (`U+2581`) phantom-space vocabulary convention (`▁`-prefixed word starters, bare `##`-stripped continuations, verbatim `CONTROL` specials, `[CLS]` default `101`, `[SEP]` default `102` via `tokenizer.ggml.seperator_token_id`).
-- **Evidence:** `crates/rustmlx/tests/bert.rs`.
-- **Serving:** `rustmlx serve -m <bert or nomic-bert model>` starts the encoder server, which serves `/v1/embeddings` and `/api/embed` from `BertModel` checkpoints ([SERVE_REFERENCE.md](SERVE_REFERENCE.md#encoder-models), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md)); the Rust API and the C / Python bindings ([capi.md](capi.md)) also embed them.
+- **Evidence:** `crates/rustmlx/tests/bert.rs`; cross-encoder head and encoder `/v1/rerank`: `crates/rustmlx/tests/cross_encoder_rerank.rs` (BERT and RoBERTa head scores against a manual `f32` reference, GGUF `cls` head matching SafeTensors bit for bit, the `num_labels` refusals, ModernBERT / Gemma / T5 having no head, encoder `/v1/rerank` JSON, `413`, `context_length_exceeded` and no-head `400`); pair layouts: `crates/rustmlx/tests/encode_pair.rs`.
+- **Serving:** `rustmlx serve -m <bert or nomic-bert model>` starts the encoder server, which serves `/v1/embeddings`, `/api/embed`, and (with a one-label head) cross-encoder `/v1/rerank` / `/rerank` from `BertModel` checkpoints ([SERVE_REFERENCE.md](SERVE_REFERENCE.md#encoder-models), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md)); the Rust API and the C / Python bindings ([capi.md](capi.md)) also embed them.
