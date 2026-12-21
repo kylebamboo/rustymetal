@@ -280,7 +280,7 @@ fn paged_kv_refusals_lock_all_pinned_strings() -> Result<()> {
         other => panic!("expected recurrent-state Unsupported, got {other:?}"),
     }
 
-    // 2. Non-full / quantised KV config refusal.
+    // 2. Non-full / quantised KV config and non-full-causal model architecture refusals.
     let gqa = tiny_gqa_model(Device::Cpu)?;
     for bad_cfg in [
         KvCacheConfig { window: Some(16), ..Default::default() },
@@ -290,6 +290,27 @@ fn paged_kv_refusals_lock_all_pinned_strings() -> Result<()> {
             Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: only full-mode non-quantised KV is supported"),
             other => panic!("expected non-full Unsupported, got {other:?}"),
         }
+    }
+    let mut swa_model = tiny_gqa_model(Device::Cpu)?;
+    swa_model.config.sliding_window = Some(16);
+    match PagedKvPool::check_eligible(&swa_model, &KvCacheConfig::default()) {
+        Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: only full-mode non-quantised KV is supported"),
+        other => panic!("expected sliding_window Unsupported, got {other:?}"),
+    }
+    let mut go_model = tiny_gqa_model(Device::Cpu)?;
+    go_model.gpt_oss = Some(Box::new(rustymetal::gpt_oss::GptOssExtra {
+        config: rustymetal::gpt_oss::GptOssConfig {
+            sliding_window: 128,
+            is_swa: vec![],
+            num_experts: 4,
+            num_experts_per_tok: 2,
+            expert_intermediate_size: 32,
+        },
+        layers: vec![],
+    }));
+    match PagedKvPool::check_eligible(&go_model, &KvCacheConfig::default()) {
+        Err(Error::Unsupported(m)) => assert_eq!(m, "paged_kv: only full-mode non-quantised KV is supported"),
+        other => panic!("expected gpt_oss Unsupported, got {other:?}"),
     }
 
     // 3. Non-Exact AttnImpl refusal (no silent fallback).
@@ -352,5 +373,175 @@ fn paged_kv_refusals_lock_all_pinned_strings() -> Result<()> {
         Err(Error::InvalidArgument(m)) => assert_eq!(m, "fork_prefix: prefix_len 5 exceeds seq.len 4"),
         other => panic!("expected fork_prefix InvalidArgument, got {other:?}"),
     }
+    Ok(())
+}
+
+/// Holding a lazy `try_attention_layer` or cloned `pool.k_pool(0)` across `PagedWriteTx::commit()`
+/// fails closed without in-place pool corruption, rolls back newly allocated CoW/tail blocks, and
+/// leaves `seq` and sibling bits 0-ULP intact on GPU and CPU.
+#[test]
+fn paged_write_tx_refuses_live_pool_aliases_and_rolls_back() -> Result<()> {
+    let _g = ALLOC_GATE.read().unwrap_or_else(|e| e.into_inner());
+    const EXPECTED: &str =
+        "PagedWriteTx: cannot mutate pool in place while external references to k_pool/v_pool are live";
+    let (layers, num_blocks, h, hkv, bs, hd) = (2usize, 12, 4, 2, 4, 8);
+
+    for dev in [Device::Gpu, Device::Cpu] {
+        let mut pool = PagedKvPool::new(layers, num_blocks, hkv, bs, hd, Dtype::F32, dev)?;
+        let k0 = Array::from_slice(&det_vec(401, hkv * 6 * hd, 0.5), &[1, hkv, 6, hd], dev)?;
+        let v0 = Array::from_slice(&det_vec(402, hkv * 6 * hd, 0.5), &[1, hkv, 6, hd], dev)?;
+        let mut seq = pool.new_seq();
+        append_all_layers(&mut pool, &mut seq, &[k0.clone(), k0], &[v0.clone(), v0])?;
+        let sibling = seq.fork()?;
+
+        let orig_free = pool.num_free();
+        let orig_blocks = seq.blocks().to_vec();
+        let seq_bits = pool.gather_layer(1, &seq)?.0.to_bits()?;
+        let sib_bits = pool.gather_layer(1, &sibling)?.0.to_bits()?;
+
+        let k_add = Array::from_slice(&det_vec(403, hkv * 3 * hd, 0.5), &[1, hkv, 3, hd], dev)?;
+        let v_add = Array::from_slice(&det_vec(404, hkv * 3 * hd, 0.5), &[1, hkv, 3, hd], dev)?;
+        let q = Array::from_slice(&det_vec(405, h * hd, 0.5), &[1, h, 1, hd], dev)?;
+        let want_attn = pool.try_attention_layer(0, &seq, &q, 0.25, 5, AttnImpl::Exact)?.to_bits()?;
+
+        // 1. Unevaluated `try_attention_layer` holding `k_pool`/`v_pool` across `tx.commit()`.
+        let lazy_attn = pool.try_attention_layer(0, &seq, &q, 0.25, 5, AttnImpl::Exact)?;
+        {
+            let mut tx = pool.begin_append(&mut seq, 3)?;
+            for l in 0..layers {
+                tx.write_layer(l, &k_add, &v_add)?;
+            }
+            match tx.commit() {
+                Err(Error::InvalidArgument(m)) => assert_eq!(m, EXPECTED),
+                other => panic!("expected live-alias InvalidArgument on {dev:?}, got {other:?}"),
+            }
+        }
+        assert_eq!(pool.num_free(), orig_free, "rollback must restore num_free on {dev:?}");
+        assert_eq!(seq.len(), 6);
+        assert_eq!(seq.blocks(), orig_blocks.as_slice());
+        assert_eq!(pool.refcount(orig_blocks[1]), 2);
+        assert_eq!(lazy_attn.to_bits()?, want_attn, "lazy attention corrupted on {dev:?}");
+        drop(lazy_attn);
+
+        // 2. Cloned `pool.k_pool(0)` held across `tx.commit()`.
+        let held_k = pool.k_pool(0)?.clone();
+        {
+            let mut tx = pool.begin_append(&mut seq, 3)?;
+            for l in 0..layers {
+                tx.write_layer(l, &k_add, &v_add)?;
+            }
+            match tx.commit() {
+                Err(Error::InvalidArgument(m)) => assert_eq!(m, EXPECTED),
+                other => panic!("expected cloned-pool InvalidArgument on {dev:?}, got {other:?}"),
+            }
+        }
+        assert_eq!(pool.num_free(), orig_free);
+        assert_eq!(seq.len(), 6);
+        assert_eq!(seq.blocks(), orig_blocks.as_slice());
+        assert_eq!(pool.refcount(orig_blocks[1]), 2);
+        drop(held_k);
+
+        assert_eq!(pool.gather_layer(1, &seq)?.0.to_bits()?, seq_bits);
+        assert_eq!(pool.gather_layer(1, &sibling)?.0.to_bits()?, sib_bits);
+
+        // Once external aliases are dropped, in-place CoW + append succeeds normally.
+        append_all_layers(&mut pool, &mut seq, &[k_add.clone(), k_add], &[v_add.clone(), v_add])?;
+        assert_eq!(seq.len(), 9);
+        assert_eq!(pool.gather_layer(1, &sibling)?.0.to_bits()?, sib_bits);
+    }
+    Ok(())
+}
+
+/// Evaluated non-contiguous (transposed, sliced-offset, broadcast) `block_table`, `seq_lens`, and
+/// `offsets` views produce 0-ULP GPU == CPU results on valid inputs and enforce host Invariant I1
+/// refusals when OOB values sit outside raw `[0..size]` storage.
+#[test]
+fn paged_attention_non_contiguous_index_views_0ulp_and_oob_refusal() -> Result<()> {
+    let _g = ALLOC_GATE.read().unwrap_or_else(|e| e.into_inner());
+    let (num_blocks, h, hkv, bs, hd) = (8usize, 4, 2, 4, 8);
+    let scale = 0.25f32;
+
+    let mut gpu_cpu_bits = Vec::new();
+    for dev in [Device::Gpu, Device::Cpu] {
+        let mut pool = PagedKvPool::new(1, num_blocks, hkv, bs, hd, Dtype::F32, dev)?;
+        let k_a = Array::from_slice(&det_vec(501, hkv * 6 * hd, 0.5), &[1, hkv, 6, hd], dev)?;
+        let v_a = Array::from_slice(&det_vec(502, hkv * 6 * hd, 0.5), &[1, hkv, 6, hd], dev)?;
+        let k_b = Array::from_slice(&det_vec(503, hkv * 6 * hd, 0.5), &[1, hkv, 6, hd], dev)?;
+        let v_b = Array::from_slice(&det_vec(504, hkv * 6 * hd, 0.5), &[1, hkv, 6, hd], dev)?;
+        let mut seq_a = pool.new_seq();
+        let mut seq_b = pool.new_seq();
+        append_all_layers(&mut pool, &mut seq_a, &[k_a], &[v_a])?;
+        append_all_layers(&mut pool, &mut seq_b, &[k_b], &[v_b])?;
+        let (ba, bb) = (seq_a.blocks(), seq_b.blocks());
+
+        // Valid strided views whose raw `[0..size]` prefixes hold OOB sentinel `99`:
+        // - `bt_view`: sliced + transposed `[2, 2]` (`!is_row_major()`, `offset == 2`)
+        // - `sl_view`: sliced + broadcast `[2]` (`!is_row_major()`, stride `0`, `offset == 1`)
+        // - `off_view`: non-zero-offset slice `[2]` (`offset == 1`)
+        let bt_view = Array::from_indices(&[99, 99, ba[0], bb[0], ba[1], bb[1]], &[3, 2], dev)?
+            .try_slice(0, 1, 3)?
+            .try_transpose(&[1, 0])?;
+        let sl_view = Array::from_indices(&[99u32, 6u32], &[2], dev)?
+            .try_slice(0, 1, 2)?
+            .try_broadcast_to(&[2])?;
+        let off_view = Array::from_indices(&[99u32, 5u32, 3u32], &[3], dev)?.try_slice(0, 1, 3)?;
+        rustymetal::eval(&[&bt_view, &sl_view, &off_view])?;
+        assert!(!bt_view.is_row_major() && !sl_view.is_row_major() && off_view.offset() == 1);
+
+        let q = Array::from_slice(&det_vec(505, 2 * h * hd, 0.5), &[2, h, 1, hd], dev)?;
+        let got = Array::try_kv_attention_paged(
+            &q,
+            pool.k_pool(0)?,
+            pool.v_pool(0)?,
+            &bt_view,
+            &sl_view,
+            &off_view,
+            scale,
+            bs,
+        )?
+        .to_bits()?;
+        let want = pool
+            .try_attention_layer_batch(0, &[&seq_a, &seq_b], &q, scale, &[5, 3], AttnImpl::Exact)?
+            .to_bits()?;
+        assert_eq!(got, want, "strided index views != contiguous batch on {dev:?}");
+        gpu_cpu_bits.push(got);
+
+        // OOB block ID hidden past `st[0..4]` in a sliced + transposed `block_table`.
+        let bt_oob = Array::from_indices(&[0, 0, ba[0], bb[0], ba[1], 99], &[3, 2], dev)?
+            .try_slice(0, 1, 3)?
+            .try_transpose(&[1, 0])?;
+        bt_oob.eval()?;
+        match Array::try_kv_attention_paged(&q, pool.k_pool(0)?, pool.v_pool(0)?, &bt_oob, &sl_view, &off_view, scale, bs) {
+            Err(Error::InvalidArgument(m)) => {
+                assert_eq!(m, "PagedAttention: block_table[1][1] = 99 out of bounds (num_blocks=8)");
+            }
+            other => panic!("expected strided block_table OOB InvalidArgument on {dev:?}, got {other:?}"),
+        }
+
+        // OOB `seq_lens` hidden past `st[0..2]` in a sliced + broadcast `seq_lens` view.
+        let sl_oob = Array::from_indices(&[4u32, 4u32, 99u32], &[3], dev)?
+            .try_slice(0, 2, 3)?
+            .try_broadcast_to(&[2])?;
+        sl_oob.eval()?;
+        match Array::try_kv_attention_paged(&q, pool.k_pool(0)?, pool.v_pool(0)?, &bt_view, &sl_oob, &off_view, scale, bs) {
+            Err(Error::InvalidArgument(m)) => {
+                assert_eq!(m, "paged_kv: seq.len 99 exceeds blocks*block_size 8");
+            }
+            other => panic!("expected strided seq_lens OOB InvalidArgument on {dev:?}, got {other:?}"),
+        }
+
+        // OOB `offsets` hidden past `st[0..2]` in a sliced + broadcast `offsets` view.
+        let off_oob = Array::from_indices(&[0u32, 0u32, 50u32], &[3], dev)?
+            .try_slice(0, 2, 3)?
+            .try_broadcast_to(&[2])?;
+        off_oob.eval()?;
+        match Array::try_kv_attention_paged(&q, pool.k_pool(0)?, pool.v_pool(0)?, &bt_view, &sl_view, &off_oob, scale, bs) {
+            Err(Error::InvalidArgument(m)) => {
+                assert_eq!(m, "paged_kv: offset 50 + tq 1 exceeds seq.len 6");
+            }
+            other => panic!("expected strided offsets OOB InvalidArgument on {dev:?}, got {other:?}"),
+        }
+    }
+    assert_eq!(gpu_cpu_bits[0], gpu_cpu_bits[1], "strided index views GPU != CPU");
     Ok(())
 }

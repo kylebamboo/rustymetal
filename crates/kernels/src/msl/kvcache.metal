@@ -495,7 +495,7 @@ template <typename T, typename KV = T>
         for (uint dd = lt.x; dd < P.d; dd += tpg.x) qs[dd] = Q[qrow * P.d + dd];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!live) return;
-    const uint vis_n = min(Offsets[bb] + i + 1u, SeqLens[bb]);
+    const uint vis_n = min(min(Offsets[bb] + i + 1u, SeqLens[bb]), P.tk);
     if (l >= vis_n) return;
     const uint blk_idx = l / P.block_size;
     const uint in_blk = l % P.block_size;
@@ -526,7 +526,7 @@ template <typename T>
     const uint r = P.r0 + y;
     const uint il = r % P.c, bb = r / (P.c * P.h);
     if (bb >= P.b) return;
-    const uint vis_n = min(Offsets[bb] + P.i0 + il + 1u, SeqLens[bb]);
+    const uint vis_n = min(min(Offsets[bb] + P.i0 + il + 1u, SeqLens[bb]), P.tk);
     device typename T::bits* s_row = Sc + ulong(y) * P.tk;
     float m = -INFINITY;
     for (uint l = t; l < vis_n; l += RX_TG) m = rx_max(m, rx_flush(T::load(s_row[l])));
@@ -552,7 +552,7 @@ template <typename T, typename KV = T>
     if (dd >= P.d || bb >= P.b) return;
     const uint i = P.i0 + il;
     const ulong qrow = (ulong(bb) * P.h + hh) * P.tq + i;
-    const uint vis_n = min(Offsets[bb] + i + 1u, SeqLens[bb]);
+    const uint vis_n = min(min(Offsets[bb] + i + 1u, SeqLens[bb]), P.tk);
     const uint hk = hh / (P.h / P.hkv);
     device const typename T::bits* p = Sc + ulong(gid.y) * P.tk;
     float acc = 0.0f;

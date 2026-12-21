@@ -151,9 +151,10 @@ In full unquantised mode, [`PagedKvPool::try_attention_layer`] and [`PagedKvPool
 position order `j ∈ 0 .. min(offset + i + 1, seq_len)` (`phys = block_table[j / block_size]`, `in_blk = j % block_size`),
 strictly bounding `j < seq_len` so stale tail rows `[seq_len, n_blocks * block_size)` are never read (Invariant I1).
 The three stages (`kv_paged_scores`, `kv_paged_softmax`, `kv_paged_pv`) execute the identical score roundings,
-position-slot softmax reduction tree, and sequential `fma` P·V chain as contiguous `Prim::KvAttention`: **0-ULP
-(`to_bits()`) GPU == CPU == contiguous `try_kv_attention`** across dtypes (`f32`, `f16`, `bf16`, and 16-bit KV stores
-under `f32` queries), permuted block IDs, CoW forks, and ragged batched decode (`B >= 1`).
+position-slot softmax reduction tree, and sequential `fma` P·V chain as contiguous `Prim::KvAttention`
+(`KvLayout::FULL`), inheriting its exact score/softmax/P·V formulas and `NaN`/`±Inf`/`±0`/subnormal special-value
+rules: **0-ULP (`to_bits()`) GPU == CPU == contiguous `try_kv_attention`** across dtypes (`f32`, `f16`, `bf16`, and
+16-bit KV stores under `f32` queries), permuted block IDs, CoW forks, and ragged batched decode (`B >= 1`).
 
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window, quantised,
 hybrid/recurrent, or Fast-tier paged KV caches.
