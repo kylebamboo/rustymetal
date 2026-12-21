@@ -18,7 +18,7 @@ as a `.so` or `.dll`; CI and the test suite run on macOS only.
 ## FFI safety model
 
 1. **Generation-safe opaque handles (`uint64_t`):** Rust objects (`Array`, `Tokenizer`, `LlamaModel`, `KvCache`, `BertModel`) never cross the FFI boundary as raw pointers. They reside in process-wide `Mutex<HashMap<u64, _>>` registries keyed by monotonically increasing non-zero `u64` IDs (`1, 2, ...`). Passing `0`, a forged ID, or an already-freed handle returns `RX_ERR_INVALID_HANDLE` (`6`) deterministically instead of causing use-after-free UB.
-2. **No unwinding across `extern "C"`:** Every exported entry point wraps its body in `std::panic::catch_unwind` and returns an `rx_status` code (`RX_OK = 0`, `RX_ERR_INVALID_ARGUMENT = 1`, `RX_ERR_FORMAT = 2`, `RX_ERR_IO = 3`, `RX_ERR_UNSUPPORTED = 4`, `RX_ERR_INTERNAL = 5`, `RX_ERR_INVALID_HANDLE = 6`).
+2. **No unwinding across `extern "C"`:** Every exported entry point wraps its body in `std::panic::catch_unwind` and returns an `rx_status` code (`RX_OK = 0`, `RX_ERR_INVALID_ARGUMENT = 1`, `RX_ERR_FORMAT = 2`, `RX_ERR_IO = 3`, `RX_ERR_UNSUPPORTED = 4`, `RX_ERR_INTERNAL = 5`, `RX_ERR_INVALID_HANDLE = 6`, `RX_ERR_BUDGET_EXCEEDED = 7`, raised by the weight-edit session when its forward budget is spent).
 3. **Null checks & thread-local diagnostics:** Every pointer argument is validated before slice construction. On any non-zero status, `rx_last_error()` returns a thread-local NUL-terminated UTF-8 message valid until the next `rx_*` call on the same thread.
 
 ## C11 quick start
@@ -99,6 +99,7 @@ Everything is in `crates/capi/include/rustymetal.h`, mirrored one to one by `cra
 | `LlamaModel` | `rx_model_load_safetensors(dir)` / `rx_model_load_gguf(path)`, `rx_model_vocab_size`, `rx_model_hidden_size`, `rx_model_forward`, `rx_model_generate_greedy`, `rx_sampler_params_default` + `rx_model_generate`, `rx_model_lora_load` / `_lora_detach` / `_has_lora`, `rx_model_set_exec_mode` / `rx_model_exec_mode`, `rx_model_free` | `LlamaModel.load_safetensors` / `.load_gguf`, `.forward`, `.generate_greedy`, `.generate` (`SamplerParams`), `.load_lora` / `.detach_lora` / `.has_lora`, `.exec_mode` (`ExecMode`), `.new_cache` |
 | `KvCache` | `rx_cache_new(model)`, `rx_cache_len` (tokens cached), `rx_cache_free` | `KvCache` (`len(cache)`, `.close()`) |
 | `BertModel` | `rx_bert_load_safetensors` / `_load_gguf`, `rx_bert_embedding_dim`, `rx_bert_forward`, `rx_bert_embed` (pooling, Matryoshka `truncate_dim`, `normalize`), `rx_bert_free` | `BertModel` |
+| `WeightEditSession` | `rx_wsp_session_new` / `_free`, `rx_wsp_forwards_remaining`, `rx_wsp_snapshot` / `_rollback` / `_commit`, `rx_wsp_locate_{down_proj_columns,attention_heads,moe_expert_columns}`, `rx_wsp_apply_{project_columns,scale_columns,scale_attention_head,project_expert_columns,scale_expert_columns}`, `rx_wsp_generate_greedy`, `rx_wsp_export_edits_json`, `rx_wsp_edit_opts_default` | `WeightEditSession` (`forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json()`) |
 
 Incremental decoding goes through a cache: create one with `rx_cache_new(model, &cache)` (Python
 `model.new_cache()`), call `rx_model_forward(model, cache, tokens, n, last_only, &logits)` with the prompt
@@ -165,6 +166,23 @@ poison and invalidates old caches. If the panic hit an adapter install after it 
 `modules_to_save` weights (`LlamaModel::install_in_progress`), they may be half-installed with nothing
 recording which, so detach refuses ("model unrecoverable") and `rx_model_free` is the only way out.
 
+### Weight-edit sessions (`WeightEditSession`, `rx_wsp_*`)
+
+The weight-space patching session (`rustymetal::wsp::WeightEditSession`, header `rx_wsp_session_handle`,
+`rx_wsp_edit_opts_t` with `struct_size` + `reserved == 0`, `rx_wsp_column_score_t`, `rx_wsp_head_score_t`)
+is exposed for forward-only, gradient-free column/scalar edits: `rx_wsp_session_{new,free}`,
+`rx_wsp_forwards_remaining`, `rx_wsp_{snapshot,rollback,commit}`,
+`rx_wsp_locate_{down_proj_columns,attention_heads,moe_expert_columns}`,
+`rx_wsp_apply_{project_columns,scale_columns,scale_attention_head,project_expert_columns,scale_expert_columns}`,
+`rx_wsp_generate_greedy`, `rx_wsp_export_edits_json`. No gradient, backward, VJP or optimizer symbol
+is exported. One active session per model (`RX_ERR_UNSUPPORTED` on a second session or a concurrent
+LoRA load/detach), pre-dispatch forward-budget enforcement (`RX_ERR_BUDGET_EXCEEDED`),
+KV-cache epoch invalidation on every apply/rollback/free, and poison-safe auto-rollback of open
+`rx_wsp_snapshot` frames on `rx_wsp_session_free` (edits applied outside a snapshot frame are retained).
+Python: `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwards_remaining`,
+`snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()` and
+`edits_json() -> dict`. Full flag/ABI notes: [CLI_WSP.md](CLI_WSP.md).
+
 ### Execution mode
 
 `rx_model_set_exec_mode(model, RX_EXEC_MODE_EXACT | RX_EXEC_MODE_FAST)` and `rx_model_exec_mode` set
@@ -175,6 +193,6 @@ kernels on the GPU, which are not bit-exact against the CPU. Python: `model.exec
 Models sit behind a read-write lock: forwards and generations on one handle may run concurrently,
 while LoRA load / detach and the exec-mode switch wait for them and take exclusive access.
 
-Not exposed: steering, KV-cache options (`KvCacheConfig`: window, quantised KV, chunked prefill),
+Not exposed: steering (the `rustymetal steer` / `abliterate` CLIs), KV-cache options (`KvCacheConfig`: window, quantised KV, chunked prefill),
 sampled generation continuing a caller's cache, `GgufLoadOptions` (`--f32-residual`), multi-adapter
 LoRA banks with per-adapter scales, batched BERT embedding (`embed_batch`), and training.
