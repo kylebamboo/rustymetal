@@ -2,7 +2,7 @@
 //! plus `#[ignore]` real `Qwen3.5-0.8B` smoke test (`docs/FP_CONTRACT_WSP.md`).
 
 use super::moe_synth::TmpPath;
-use super::{assert_mlp_tap_bits_eq, bits, write_dense_qwen3};
+use super::{assert_mlp_tap_bits_eq, bits, write_dense_qwen3, GPU_DISPATCH_GATE};
 use rustmlx::gguf::{ArrayValue, GgmlType, Gguf, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
 use rustmlx::nn::{LlamaModel, Mixer};
@@ -164,6 +164,7 @@ fn write_gemma4(path: &Path, sp: &G4Spec) {
 
 #[test]
 fn gemma4_dense_and_parallel_moe_probes_and_pre_mlp_zero_ulp() {
+    let _gate = GPU_DISPATCH_GATE.read().unwrap_or_else(|e| e.into_inner());
     let tmp = TmpPath::dir("wsp-probes", "gemma4");
     let toks = [3u32, 11, 24, 37, 5, 19];
     let qpos = [0usize, 2, 5];
@@ -293,25 +294,30 @@ fn early_exit_ordering_cap_and_fail_closed_validation() {
     assert_eq!((m_dup[0].layer, m_dup[1].layer, m_dup[2].layer), (3, 1, 3));
     assert_mlp_tap_bits_eq(&m_dup[0], &m_dup[2], "dup mlp layer 3");
 
-    // 3. Early-exit proof: stop_at = 0 runs strictly fewer GPU dispatches than stop_at = 3
-    let _ = m.attention_weights_at(&toks, &[0], &[0, 2], 4).unwrap(); // warm pipelines
-    let d0 = rustmlx::alloc::dispatches();
-    let a0 = m.attention_weights_at(&toks, &[0], &[0, 2], 4).unwrap();
-    let disp_l0 = rustmlx::alloc::dispatches() - d0;
-    let d1 = rustmlx::alloc::dispatches();
-    let a03 = m.attention_weights_at(&toks, &[0, 3], &[0, 2], 4).unwrap();
-    let disp_l3 = rustmlx::alloc::dispatches() - d1;
-    assert!(disp_l0 < disp_l3, "attn early exit did not skip later layers ({disp_l0} vs {disp_l3})");
-    assert_eq!(bits(&a0[0].as_ref().unwrap().weights), bits(&a03[0].as_ref().unwrap().weights));
+    // 3. Early-exit proof: stop_at = 0 runs strictly fewer GPU dispatches than stop_at = 3.
+    // `alloc::dispatches()` is process-global, so take the write guard for the whole measurement
+    // window: sibling tests hold the read guard and therefore cannot dispatch while we measure.
+    {
+        let _gate = GPU_DISPATCH_GATE.write().unwrap_or_else(|e| e.into_inner());
+        let _ = m.attention_weights_at(&toks, &[0], &[0, 2], 4).unwrap(); // warm pipelines
+        let d0 = rustmlx::alloc::dispatches();
+        let a0 = m.attention_weights_at(&toks, &[0], &[0, 2], 4).unwrap();
+        let disp_l0 = rustmlx::alloc::dispatches() - d0;
+        let d1 = rustmlx::alloc::dispatches();
+        let a03 = m.attention_weights_at(&toks, &[0, 3], &[0, 2], 4).unwrap();
+        let disp_l3 = rustmlx::alloc::dispatches() - d1;
+        assert!(disp_l0 < disp_l3, "attn early exit did not skip later layers ({disp_l0} vs {disp_l3})");
+        assert_eq!(bits(&a0[0].as_ref().unwrap().weights), bits(&a03[0].as_ref().unwrap().weights));
 
-    let d2 = rustmlx::alloc::dispatches();
-    let m0 = m.mlp_activations_at(&toks, &[0], None, 4).unwrap();
-    let mdisp_l0 = rustmlx::alloc::dispatches() - d2;
-    let d3 = rustmlx::alloc::dispatches();
-    let m03 = m.mlp_activations_at(&toks, &[0, 3], None, 4).unwrap();
-    let mdisp_l3 = rustmlx::alloc::dispatches() - d3;
-    assert!(mdisp_l0 < mdisp_l3, "mlp early exit did not skip later layers ({mdisp_l0} vs {mdisp_l3})");
-    assert_mlp_tap_bits_eq(&m0[0], &m03[0], "mlp early exit L0 bits");
+        let d2 = rustmlx::alloc::dispatches();
+        let m0 = m.mlp_activations_at(&toks, &[0], None, 4).unwrap();
+        let mdisp_l0 = rustmlx::alloc::dispatches() - d2;
+        let d3 = rustmlx::alloc::dispatches();
+        let m03 = m.mlp_activations_at(&toks, &[0, 3], None, 4).unwrap();
+        let mdisp_l3 = rustmlx::alloc::dispatches() - d3;
+        assert!(mdisp_l0 < mdisp_l3, "mlp early exit did not skip later layers ({mdisp_l0} vs {mdisp_l3})");
+        assert_mlp_tap_bits_eq(&m0[0], &m03[0], "mlp early exit L0 bits");
+    }
 
     // 4. Fail-closed Error::InvalidArgument checks
     assert!(matches!(m.attention_weights_at(&[], &[0], &[0], 1), Err(Error::InvalidArgument(_))));
