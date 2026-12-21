@@ -81,6 +81,16 @@ except a one-token probe every 32 undrafted tokens (`mtp::MTP_REPROBE_INTERVAL`)
 can recover. `serve`'s Qwen4 batched (`B >= 2`) depth uses stricter tiers but the same probe. `serve` details (n-gram lookup on undrafted steps, prefix reuse) are in
 [SERVE_REFERENCE.md](SERVE_REFERENCE.md#speculative-decoding).
 
+`serve --mtp-p-min P` (default `0.0`, off; per-model `mtp_draft_p_min`) stops an MTP draft
+before appending a logit-backed draft token whose top-1 probability is below `P`. The probability
+is read from the raw pre-mask logit row, `exp(max(x) - logsumexp(x))` (`mtp::draft_top_prob`, the
+same graph as `--draft-model`'s `--draft-p-min`); the comparison is strict, so a token equal to
+`P` stays, and a NaN row (all `-inf`, a `+inf`, or NaN) does not stop the draft. Grammar-forced
+tokens have no logits and stay. `P` is in `[0, 1]` (anything else is refused at startup). `0.0`
+skips the probability path, so drafts are identical to not passing it. It applies to the
+single-slot MTP path (Qwen4, DeepSeek2 and GLM-5 heads, through `mtp::pick_draft_token_with_arrays`);
+the batched Qwen4 `B >= 2` path (`Qwen4MtpHead::propose_draft_batch`) does not read it.
+
 ## Flash attention (opt-in)
 
 `--attn flash` (in code: `model.attn_impl = AttnImpl::Flash`, or `Array::try_flash_attention`

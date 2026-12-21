@@ -25,7 +25,7 @@ go to that model.
 
 **With several `-m`:** every model gets a copy of the shared flags (`--slots N`, `--ctx-size`,
 `--prefill-chunk`, `--profile`, `--coop-prefill-chunk`, `--max-tokens`, chat-template flags,
-`--reasoning-format`, `--kv-*`, `--mtp`, `--spec-ngram*`, `--draft-max/-min/-p-min`, `--lora*`,
+`--reasoning-format`, `--kv-*`, `--mtp`, `--mtp-p-min`, `--spec-ngram*`, `--draft-max/-min/-p-min`, `--lora*`,
 `--slot-save-path`, `--cache-disk*`, `--context-shift`, `--keep`, `--attn`, `--matmul`,
 `--f32-residual`, `--exact`, `--cpu`). `--slot-save-path DIR` and `--cache-disk DIR` become
 `DIR/<alias>` per model. Refused at startup (also with a single `-m ALIAS=PATH`), because they have
@@ -77,7 +77,7 @@ request names no model), `auto_load` (default false), `memory_budget` (bytes, or
 | `jinja`, `chat_template`, `chat_template_kwargs`, `reasoning_format` | as `serve` | Chat rendering (`reasoning_format`: `deepseek`, `auto` or `none`) |
 | `kv_dtype`, `kv_quant`, `kv_window`, `kv_sinks`, `attn`, `matmul`, `f32_residual` | as `serve` | KV cache and kernels (`attn`: `exact`/`flash`; `matmul`: `exact`/`split-k`) |
 | `exact`, `cpu` | `false`, `false` | `exact: true` selects `ExecMode::Exact`; `cpu: true` runs on the CPU reference (implies exact) |
-| `mtp_draft_k`, `draft_model` | `3`, none | Qwen4 MTP depth; same-vocab draft model path |
+| `mtp_draft_k`, `mtp_draft_p_min`, `draft_model` | `3`, `0.0`, none | Qwen4 MTP depth; MTP draft top-1 probability cutoff in `[0, 1]` (`0.0` = off, same as `--mtp-p-min`; not read by the batched `B >= 2` Qwen4 path); same-vocab draft model path |
 | `mmproj`, `image_min_tokens`, `image_max_tokens` | none | Vision projector GGUF for this model (image input; [VISION.md](VISION.md)) and its per-image token budget; the limits need `mmproj` when set on the model itself (limits under `defaults` are ignored by models without one); `mmproj` is refused under `defaults`. A model with a projector is accounted for all shards of the projector file plus the projector-row budget (256 MiB: the most the media store keeps idle for reuse, counted in full; rows held by in-flight requests may briefly exceed it). The budget caps idle cached rows only. It was 128 MiB before, so each vision model's charge is 128 MiB higher than in earlier builds, both in the pre-load estimate and after loading; a missing projector file is an error, not a zero |
 | `lora` | none | Adapter paths, or `{"path", "scale"}` objects, loaded with ids `0, 1, ..` |
 
