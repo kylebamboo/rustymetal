@@ -3,6 +3,7 @@
 //! DoRA, QDoRA, and LoRA+ adapters (`docs/FP_CONTRACT_DPO.md`).
 
 use rustmlx::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
+use rustmlx::dpo::ref_cache::{RefCacheKey, compute_ref_nlls, load_ref_cache, save_ref_cache_atomic};
 use rustmlx::dpo::{DpoConfig, DpoTrainer, PreferenceBatch, PreferenceLossKind};
 use rustmlx::lora::{
     Ia3Config, LoraAdapter, LoraConfig, estimate_memory, parse_merge_dtype, save_merged_checkpoint,
@@ -44,6 +45,8 @@ preference loss options:
   --lambda L                       Preference log-odds weight >= 0 for orpo (default: 0.1)
   --label-smoothing EPS            cDPO label smoothing in [0, 0.5) for dpo/simpo (default: 0.0)
   --init-adapter DIR               Optional SFT warm-start adapter loaded before preference training
+  --cache-ref-logprobs FILE        Load-or-create fail-closed F32 reference NLL cache (.safetensors, --loss dpo only)
+  --rewrite-ref-logprobs           Recompute and atomically replace --cache-ref-logprobs (requires --cache-ref-logprobs)
   --raw                            Encode prompt/chosen/rejected without a chat template
 
 training & optimiser options:
@@ -84,7 +87,7 @@ adapter rank, DoRA, IA3, targets & export options:
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--raw] [--dora] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] --out <dir> <model>"
+        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [--raw] [--dora] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -137,8 +140,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut loss_kind = PreferenceLossKind::Dpo;
     let (mut beta_opt, mut gamma_opt, mut lambda_opt, mut smooth_opt) = (None::<f32>, None::<f32>, None::<f32>, None::<f32>);
     let (mut init_adapter, mut raw_mode) = (None::<String>, false);
+    let (mut cache_ref_logprobs, mut rewrite_ref_logprobs) = (None::<String>, false);
     let (mut batch, mut accum) = (1usize, 1usize);
-    let (mut cpu, mut data, mut out, mut model_path) = (false, None::<String>, None::<String>, None::<String>);
+    let (mut cpu, mut low_mem, mut data, mut out, mut model_path) = (false, false, None::<String>, None::<String>, None::<String>);
     let (mut targets_spec, mut layers_spec) = (None::<String>, None::<String>);
     let (mut train_norms, mut train_lm_head, mut extra_saved) = (false, false, Vec::<String>::new());
     let (mut peft_experts, mut save_merged, mut merged_dtype) = (false, None::<String>, None);
@@ -171,8 +175,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         };
         match a.as_str() {
             "--cpu" => cpu = true,
-            "--low-mem" => rustmlx::alloc::set_max_cached_bytes(256 << 20),
+            "--low-mem" => low_mem = true,
             "--raw" => raw_mode = true,
+            "--cache-ref-logprobs" => cache_ref_logprobs = Some(val("a .safetensors file")),
+            "--rewrite-ref-logprobs" => rewrite_ref_logprobs = true,
             "--dora" => cfg.use_dora = true,
             "--ia3" => use_ia3 = true,
             "--feedforward-modules" => {
@@ -272,6 +278,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if merged_dtype.is_some() && save_merged.is_none() {
         return Err(Error::InvalidArgument("--merged-dtype requires --save-merged <dir>".into()));
     }
+    if cache_ref_logprobs.is_some() && loss_kind != PreferenceLossKind::Dpo {
+        return Err(Error::InvalidArgument("--cache-ref-logprobs is only valid with --loss dpo".into()));
+    }
+    if rewrite_ref_logprobs && loss_kind != PreferenceLossKind::Dpo {
+        return Err(Error::InvalidArgument("--rewrite-ref-logprobs is only valid with --loss dpo".into()));
+    }
+    if rewrite_ref_logprobs && cache_ref_logprobs.is_none() {
+        return Err(Error::InvalidArgument("--rewrite-ref-logprobs requires --cache-ref-logprobs <file>".into()));
+    }
     let dpo_cfg = match loss_kind {
         PreferenceLossKind::Dpo => {
             if gamma_opt.is_some() || lambda_opt.is_some() {
@@ -305,6 +320,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
     };
     dpo_cfg.validate()?;
+    if low_mem {
+        rustmlx::alloc::set_max_cached_bytes(256 << 20);
+    }
 
     cfg.base_model_name_or_path = Some(model_path.clone());
     let device = if cpu { Device::Cpu } else { Device::Gpu };
@@ -403,13 +421,34 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         .map(|(p, c, r)| delim.encode_pair(&tok, p, c, r))
         .collect::<Result<Vec<_>>>()?;
 
-    let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
-    let mut trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
     let pad = ["<|endoftext|>", "<|end_of_text|>", "<|eot|>", "<｜end▁of▁sentence｜>"]
         .iter()
         .find_map(|t| tok.token_to_id(t))
         .filter(|&id| (id as usize) < model.config.vocab_size)
         .unwrap_or(0);
+    let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
+    let mut trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
+    if let Some(cache_path_str) = &cache_ref_logprobs {
+        let cache_path = std::path::Path::new(cache_path_str);
+        let init_dir = init_adapter.as_deref().map(std::path::Path::new);
+        let key = RefCacheKey::from_model_path(&pairs, &delim, raw_mode, path, init_dir, pad)?;
+        let existed = cache_path.symlink_metadata().is_ok();
+        let (ref_w, ref_l) = if existed && !rewrite_ref_logprobs {
+            let loaded = load_ref_cache(cache_path, &key, device)?;
+            eprintln!("ref logprobs: cache hit {cache_path_str} ({} pairs, key {}…)", pairs.len(), key.short_id());
+            loaded
+        } else {
+            let (rw, rl) = compute_ref_nlls(&mut model, &pairs, pad)?;
+            save_ref_cache_atomic(cache_path, &rw, &rl, &key, device)?;
+            if rewrite_ref_logprobs && existed {
+                eprintln!("ref logprobs: recomputed {} pair(s), replaced {cache_path_str} (key {}…)", pairs.len(), key.short_id());
+            } else {
+                eprintln!("ref logprobs: computed {} pair(s) with pi_ref = base, wrote {cache_path_str} (key {}…)", pairs.len(), key.short_id());
+            }
+            (rw, rl)
+        };
+        trainer = trainer.with_ref_cache(ref_w, ref_l)?;
+    }
 
     rustmlx::alloc::reset_peak();
     let t1 = Instant::now();
@@ -417,15 +456,27 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     for s in 0..steps {
         let mut mbs = Vec::with_capacity(accum);
         for _ in 0..accum {
-            let sub = (0..batch).map(|i| pairs[(next + i) % pairs.len()].clone()).collect();
+            let idxs: Vec<usize> = (0..batch).map(|i| (next + i) % pairs.len()).collect();
+            let sub = idxs.iter().map(|&i| pairs[i].clone()).collect();
             next += batch;
-            mbs.push(PreferenceBatch::new(sub, pad)?);
+            mbs.push((PreferenceBatch::new(sub, pad)?, idxs));
         }
-        let rows: usize = mbs.iter().map(PreferenceBatch::forward_rows).sum();
+        let rows: usize = mbs.iter().map(|(b, _)| b.forward_rows()).sum();
         let step_lr = sched.lr_at(s);
         trainer.set_lr(step_lr);
         let ts = Instant::now();
-        let st = if accum == 1 { trainer.step_batch(&mut model, &mbs[0])? } else { trainer.step_accum(&mut model, &mbs)? };
+        let st = if cache_ref_logprobs.is_some() {
+            if accum == 1 {
+                trainer.step_batch_indexed(&mut model, &mbs[0].0, &mbs[0].1)?
+            } else {
+                trainer.step_accum_indexed(&mut model, &mbs)?
+            }
+        } else if accum == 1 {
+            trainer.step_batch(&mut model, &mbs[0].0)?
+        } else {
+            let batches: Vec<_> = mbs.into_iter().map(|(b, _)| b).collect();
+            trainer.step_accum(&mut model, &batches)?
+        };
         let dt = ts.elapsed().as_secs_f64();
         total_rows += rows;
         eprintln!(

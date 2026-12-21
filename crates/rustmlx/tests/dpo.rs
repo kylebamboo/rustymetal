@@ -7,17 +7,27 @@
 //! - `DetachedRefGuard` 0-ULP reference invariance across in-place `modules_to_save` updates;
 //! - non-equivalent length-normalization and completion-mask checks.
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+
 use reference::rng::Rng;
-use rustmlx::dpo::chat::parse_preference_jsonl;
+use rustmlx::dpo::chat::{ChatDelimiters, parse_preference_jsonl};
+use rustmlx::dpo::ref_cache::{
+    NONE_SHA256, RefCacheKey, compute_ref_nlls, load_ref_cache, save_ref_cache_atomic,
+};
 use rustmlx::dpo::{
     DpoConfig, DpoTrainer, PreferenceBatch, PreferenceLossKind, PreferencePair, log_sigmoid_f32,
     log1mexp_neg_f32, preference_batch_loss, ref_pair_nll_sums,
 };
 use rustmlx::grad::value_and_grad;
-use rustmlx::lora::{LoraAdapter, LoraConfig};
+use rustmlx::lora::{LOSS_CHUNK_ROWS_FORCE, LoraAdapter, LoraConfig};
 use rustmlx::nn::{Config, LlamaModel, Weights};
-use rustmlx::{Array, Device, Dtype, json, quantize};
+use rustmlx::{Array, Device, Dtype, Error, alloc, json, live_nodes, quantize};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use tmp_path::TmpPath;
+
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const V: usize = 64;
 const D: usize = 32;
@@ -78,6 +88,7 @@ fn build_pref_model(mlx4: bool, dev: Device) -> LlamaModel {
 
 #[test]
 fn log_sigmoid_and_log1mexp_boundary_exactness_and_vjp() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let zs: Vec<f32> = vec![-100.0, -40.0, -3.5, -1e-7, -0.0, 0.0, 1e-7, 2.25, 40.0, 100.0];
     let z_gpu = Array::from_slice(&zs, &[zs.len()], Device::Gpu).unwrap();
     let z_cpu = Array::from_slice(&zs, &[zs.len()], Device::Cpu).unwrap();
@@ -120,6 +131,7 @@ fn log_sigmoid_and_log1mexp_boundary_exactness_and_vjp() {
 
 #[test]
 fn dpo_simpo_orpo_gpu_eq_cpu_margins_and_detached_ref_guard() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let pair1 = PreferencePair::new(3, vec![1, 5, 9, 12, 18, 22], vec![1, 5, 9, 31, 44, 50, 55, 60]).unwrap();
     let pair2 = PreferencePair::new(2, vec![2, 8, 14, 19, 25, 27, 30], vec![2, 8, 41, 49]).unwrap();
     let batch = PreferenceBatch::new(vec![pair1.clone(), pair2.clone()], 0).unwrap();
@@ -222,6 +234,7 @@ fn dpo_simpo_orpo_gpu_eq_cpu_margins_and_detached_ref_guard() {
 
 #[test]
 fn dpo_config_validation_trainer_guards_and_exact_scalar_loss_oracles() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     use reference::math::{exp_f32, log_f32};
     use reference::ops::{add, div, mul, sub};
     use rustmlx::Error;
@@ -334,6 +347,7 @@ fn dpo_config_validation_trainer_guards_and_exact_scalar_loss_oracles() {
 /// steering attached, at construction and at every step, like full fine-tuning and imatrix.
 #[test]
 fn lora_and_dpo_trainers_refuse_attached_steering() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     use rustmlx::Error;
     use rustmlx::lora::{LoraTrainer, completion_mask};
     use rustmlx::steer::{PositionTarget, ResidualSteer};
@@ -350,4 +364,299 @@ fn lora_and_dpo_trainers_refuse_attached_steering() {
     assert!(steered(lt.step(&mut m, &toks, &completion_mask(2, toks.len())).err()), "LoraTrainer::step trained under steering");
     let pair = PreferencePair::new(2, vec![1, 5, 9, 13, 17], vec![1, 5, 21, 25, 29]).unwrap();
     assert!(steered(dt.step_pair(&mut m, pair).err()), "DpoTrainer::step_pair trained under steering");
+}
+
+fn edge_pairs() -> Vec<PreferencePair> {
+    vec![
+        // prompt_len = 1, asymmetric completion lengths (2 vs 5)
+        PreferencePair::new(1, vec![3, 11, 19], vec![3, 21, 25, 29, 33, 37]).unwrap(),
+        // prompt_len = 3, longer chosen than rejected
+        PreferencePair::new(3, vec![1, 5, 9, 12, 18, 22, 26, 30], vec![1, 5, 9, 41, 45]).unwrap(),
+        // prompt_len = 2, equal completion lengths
+        PreferencePair::new(2, vec![2, 8, 14, 20, 28], vec![2, 8, 34, 40, 46]).unwrap(),
+    ]
+}
+
+fn dummy_key(pairs: &[PreferencePair], pad_id: u32, init_sha: &str) -> RefCacheKey {
+    RefCacheKey::from_parts(
+        pairs,
+        &ChatDelimiters::raw(),
+        true,
+        "a".repeat(64),
+        "b".repeat(64),
+        init_sha.to_string(),
+        pad_id,
+    )
+    .unwrap()
+}
+
+/// 0-ULP round-trip (`live -> save -> load -> to_bits()`), cross-device hit (GPU <-> CPU),
+/// 3-step training equivalence (loss, rewards, grad_norm, final adapter bits), and invariance
+/// across shuffled orderings, batch sizes, `step_accum_indexed`, `pad_id`, and `LOSS_CHUNK_ROWS_FORCE`.
+#[test]
+fn dpo_ref_cache_zero_ulp_roundtrip_training_equivalence_and_invariance() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TmpPath::dir("dpo-ref-cache-eq", "root");
+    let pairs = edge_pairs();
+
+    // 1. Live -> save -> load 0-ULP + cross-device load (Gpu saved, Cpu loaded & vice versa)
+    let mut m_gpu = build_pref_model(true, Device::Gpu);
+    let mut m_cpu = build_pref_model(true, Device::Cpu);
+    let lcfg = LoraConfig { r: 4, alpha: 8.0, use_dora: true, dropout: 0.1, seed: 41, ..LoraConfig::all_linear() };
+    LoraAdapter::new(&m_gpu, lcfg.clone()).unwrap().install_into(&mut m_gpu).unwrap();
+    LoraAdapter::new(&m_cpu, lcfg.clone()).unwrap().install_into(&mut m_cpu).unwrap();
+
+    let (rw_live_gpu, rl_live_gpu) = compute_ref_nlls(&mut m_gpu, &pairs, 0).unwrap();
+    let (rw_live_cpu, rl_live_cpu) = compute_ref_nlls(&mut m_cpu, &pairs, 0).unwrap();
+    assert_eq!(rw_live_gpu.to_bits().unwrap(), rw_live_cpu.to_bits().unwrap());
+    assert_eq!(rl_live_gpu.to_bits().unwrap(), rl_live_cpu.to_bits().unwrap());
+
+    // Compare against batched live `ref_pair_nll_sums` across different pad_ids & LOSS_CHUNK_ROWS_FORCE
+    for pad_id in [0u32, 63u32] {
+        let b_all = PreferenceBatch::new(pairs.clone(), pad_id).unwrap();
+        LOSS_CHUNK_ROWS_FORCE.store(2, Ordering::Relaxed);
+        let (bw, bl) = ref_pair_nll_sums(&mut m_gpu, &b_all).unwrap();
+        LOSS_CHUNK_ROWS_FORCE.store(0, Ordering::Relaxed);
+        assert_eq!(bw.to_bits().unwrap(), rw_live_gpu.to_bits().unwrap(), "pad_id={pad_id} rw mismatch");
+        assert_eq!(bl.to_bits().unwrap(), rl_live_gpu.to_bits().unwrap(), "pad_id={pad_id} rl mismatch");
+    }
+
+    let key = dummy_key(&pairs, 0, NONE_SHA256);
+    let cache_path = root.join("refs.safetensors");
+    save_ref_cache_atomic(&cache_path, &rw_live_gpu, &rl_live_gpu, &key, Device::Gpu).unwrap();
+    let (rw_ld_gpu, rl_ld_gpu) = load_ref_cache(&cache_path, &key, Device::Gpu).unwrap();
+    let (rw_ld_cpu, rl_ld_cpu) = load_ref_cache(&cache_path, &key, Device::Cpu).unwrap();
+    assert_eq!(rw_ld_gpu.to_bits().unwrap(), rw_live_gpu.to_bits().unwrap());
+    assert_eq!(rl_ld_gpu.to_bits().unwrap(), rl_live_gpu.to_bits().unwrap());
+    assert_eq!(rw_ld_cpu.to_bits().unwrap(), rw_live_gpu.to_bits().unwrap());
+    assert_eq!(rl_ld_cpu.to_bits().unwrap(), rl_live_gpu.to_bits().unwrap());
+
+    // 2. 3-step training equivalence (live vs cached) with shuffled order, mixed batch sizes,
+    //    grad accumulation (`step_accum_indexed`), non-zero pad_id, and `LOSS_CHUNK_ROWS_FORCE = 2`.
+    let schedules: &[(&[usize], &[usize])] = &[
+        (&[2, 0], &[]),        // step 0: step_batch_indexed with shuffled batch=2
+        (&[1], &[2, 0]),       // step 1: step_accum_indexed with 2 micro-batches (1 + 2)
+        (&[0, 2, 1], &[]),     // step 2: step_batch_indexed with batch=3
+    ];
+    for dev in [Device::Gpu, Device::Cpu] {
+        let run_seq = |use_cache: bool| {
+            let mut m = build_pref_model(true, dev);
+            let cfg = LoraConfig { r: 4, alpha: 8.0, use_dora: true, dropout: 0.1, seed: 77, ..LoraConfig::all_linear() }
+                .with_all_norms(&m)
+                .with_lm_head();
+            LoraAdapter::new(&m, cfg).unwrap().install_into(&mut m).unwrap();
+            let mut tr = DpoTrainer::new(&m, DpoConfig { label_smoothing: 0.05, ..DpoConfig::dpo(0.2) }, 3e-3, 0.0)
+                .unwrap()
+                .with_loraplus(&m, 8.0)
+                .unwrap();
+            if use_cache {
+                let (rw, rl) = load_ref_cache(&cache_path, &key, dev).unwrap();
+                tr = tr.with_ref_cache(rw, rl).unwrap();
+            }
+            let mut stats = Vec::new();
+            for (s, &(a, b)) in schedules.iter().enumerate() {
+                let pad_id = if s % 2 == 0 { 0 } else { 63 };
+                LOSS_CHUNK_ROWS_FORCE.store(if s == 1 { 2 } else { 0 }, Ordering::Relaxed);
+                let st = if b.is_empty() {
+                    let sub: Vec<_> = a.iter().map(|&i| pairs[i].clone()).collect();
+                    let batch = PreferenceBatch::new(sub, pad_id).unwrap();
+                    if use_cache { tr.step_batch_indexed(&mut m, &batch, a).unwrap() } else { tr.step_batch(&mut m, &batch).unwrap() }
+                } else {
+                    let b1 = PreferenceBatch::new(a.iter().map(|&i| pairs[i].clone()).collect(), pad_id).unwrap();
+                    let b2 = PreferenceBatch::new(b.iter().map(|&i| pairs[i].clone()).collect(), pad_id).unwrap();
+                    if use_cache {
+                        tr.step_accum_indexed(&mut m, &[(b1, a.to_vec()), (b2, b.to_vec())]).unwrap()
+                    } else {
+                        tr.step_accum(&mut m, &[b1, b2]).unwrap()
+                    }
+                };
+                LOSS_CHUNK_ROWS_FORCE.store(0, Ordering::Relaxed);
+                stats.push((
+                    st.loss.to_bits(),
+                    st.grad_norm.to_bits(),
+                    st.chosen_reward.to_bits(),
+                    st.rejected_reward.to_bits(),
+                    st.margin.to_bits(),
+                ));
+            }
+            let pbits: Vec<Vec<u32>> = m.adapter.as_ref().unwrap().params().iter().map(|p| p.to_bits().unwrap()).collect();
+            (stats, pbits)
+        };
+        let live = run_seq(false);
+        let cached = run_seq(true);
+        assert_eq!(cached, live, "{dev:?}: cached DPO training diverged from live DetachedRefGuard");
+    }
+
+    // 3. 1-ULP tamper in cached ref_nll_w MUST change step loss bits (kills silent recompute mutant!)
+    let mut rw_bits = rw_live_cpu.to_bits().unwrap();
+    rw_bits[0] = rw_bits[0].wrapping_add(1);
+    let rw_tampered = Array::from_slice(&rw_bits.into_iter().map(f32::from_bits).collect::<Vec<_>>(), &[pairs.len()], Device::Cpu).unwrap();
+    let tampered_path = root.join("tampered_1ulp.safetensors");
+    save_ref_cache_atomic(&tampered_path, &rw_tampered, &rl_live_cpu, &key, Device::Cpu).unwrap();
+    let (rw_t, rl_t) = load_ref_cache(&tampered_path, &key, Device::Cpu).unwrap();
+    let mut m1 = build_pref_model(false, Device::Cpu);
+    let mut m2 = build_pref_model(false, Device::Cpu);
+    LoraAdapter::new(&m1, LoraConfig::all_linear()).unwrap().install_into(&mut m1).unwrap();
+    LoraAdapter::new(&m2, LoraConfig::all_linear()).unwrap().install_into(&mut m2).unwrap();
+    let mut tr_live = DpoTrainer::new(&m1, DpoConfig::dpo(0.2), 1e-3, 0.0).unwrap();
+    let mut tr_tamp = DpoTrainer::new(&m2, DpoConfig::dpo(0.2), 1e-3, 0.0).unwrap().with_ref_cache(rw_t, rl_t).unwrap();
+    let b0 = PreferenceBatch::single(pairs[0].clone()).unwrap();
+    let st_live = tr_live.step_batch(&mut m1, &b0).unwrap();
+    let st_tamp = tr_tamp.step_batch_indexed(&mut m2, &b0, &[0]).unwrap();
+    assert_ne!(st_live.loss.to_bits(), st_tamp.loss.to_bits(), "1-ULP ref_nll_w tamper did not affect loss bits");
+}
+
+/// Fail-closed `DpoTrainer` guards, atomic overwrite with zero orphan `.tmp.*`, and `--init-adapter`
+/// cache-key isolation while preserving `pi_ref = base` (Slice 1 Design Lock).
+#[test]
+fn dpo_ref_cache_trainer_guards_atomic_save_and_init_adapter_isolation() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TmpPath::dir("dpo-ref-cache-guards", "root");
+    let pairs = edge_pairs();
+    let mut m = build_pref_model(false, Device::Cpu);
+    LoraAdapter::new(&m, LoraConfig { r: 4, alpha: 8.0, seed: 5, ..LoraConfig::all_linear() })
+        .unwrap()
+        .install_into(&mut m)
+        .unwrap();
+
+    // 1. with_ref_cache validation guards
+    let rw_ok = Array::from_slice(&[1.0f32, 2.0, 3.0], &[3], Device::Cpu).unwrap();
+    let rl_ok = Array::from_slice(&[1.5f32, 2.5, 3.5], &[3], Device::Cpu).unwrap();
+    assert!(matches!(DpoTrainer::new(&m, DpoConfig::simpo(2.0, 0.5), 1e-3, 0.0).unwrap().with_ref_cache(rw_ok.clone(), rl_ok.clone()), Err(Error::InvalidArgument(_))));
+    assert!(matches!(DpoTrainer::new(&m, DpoConfig::orpo(0.1), 1e-3, 0.0).unwrap().with_ref_cache(rw_ok.clone(), rl_ok.clone()), Err(Error::InvalidArgument(_))));
+    assert!(matches!(DpoTrainer::new(&m, DpoConfig::dpo(0.1), 1e-3, 0.0).unwrap().with_ref_cache(rw_ok.astype(Dtype::F16), rl_ok.clone()), Err(Error::InvalidArgument(_))));
+    assert!(matches!(DpoTrainer::new(&m, DpoConfig::dpo(0.1), 1e-3, 0.0).unwrap().with_ref_cache(rw_ok.try_reshape(&[3, 1]).unwrap(), rl_ok.clone()), Err(Error::InvalidArgument(_))));
+    let rw_short = Array::from_slice(&[1.0f32, 2.0], &[2], Device::Cpu).unwrap();
+    assert!(matches!(DpoTrainer::new(&m, DpoConfig::dpo(0.1), 1e-3, 0.0).unwrap().with_ref_cache(rw_short, rl_ok.clone()), Err(Error::InvalidArgument(_))));
+    let rw_nan = Array::from_slice(&[1.0f32, f32::NAN, 3.0], &[3], Device::Cpu).unwrap();
+    assert!(matches!(DpoTrainer::new(&m, DpoConfig::dpo(0.1), 1e-3, 0.0).unwrap().with_ref_cache(rw_nan, rl_ok.clone()), Err(Error::InvalidArgument(_))));
+    let rw_gpu = Array::from_slice(&[1.0f32, 2.0, 3.0], &[3], Device::Gpu).unwrap();
+    assert!(matches!(DpoTrainer::new(&m, DpoConfig::dpo(0.1), 1e-3, 0.0).unwrap().with_ref_cache(rw_gpu.clone(), rl_ok.clone()), Err(Error::InvalidArgument(_))));
+    assert!(matches!(DpoTrainer::new(&m, DpoConfig::dpo(0.1), 1e-3, 0.0).unwrap().with_ref_cache(rw_gpu.clone(), rw_gpu), Err(Error::InvalidArgument(_))));
+
+    // 2. Legacy unindexed methods refused fail-closed when ref_cache is set + index bounds checks
+    let mut tr = DpoTrainer::new(&m, DpoConfig::dpo(0.1), 1e-3, 0.0).unwrap().with_ref_cache(rw_ok.clone(), rl_ok.clone()).unwrap();
+    let b1 = PreferenceBatch::single(pairs[0].clone()).unwrap();
+    assert!(matches!(tr.step_pair(&mut m, pairs[0].clone()), Err(Error::InvalidArgument(_))));
+    assert!(matches!(tr.step_batch(&mut m, &b1), Err(Error::InvalidArgument(_))));
+    assert!(matches!(tr.accumulate(&mut m, &b1), Err(Error::InvalidArgument(_))));
+    assert!(matches!(tr.step_accum(&mut m, std::slice::from_ref(&b1)), Err(Error::InvalidArgument(_))));
+    assert!(matches!(tr.step_batch_indexed(&mut m, &b1, &[0, 1]), Err(Error::InvalidArgument(_))));
+    assert!(matches!(tr.step_batch_indexed(&mut m, &b1, &[3]), Err(Error::InvalidArgument(_))));
+    assert!(matches!(tr.step_accum_indexed(&mut m, &[]), Err(Error::InvalidArgument(_))));
+
+    // 3. Atomic save, overwrite, failed save leaves original intact & zero orphan .tmp.*
+    let key = dummy_key(&pairs, 0, NONE_SHA256);
+    let cache_path = root.join("atomic.safetensors");
+    save_ref_cache_atomic(&cache_path, &rw_ok, &rl_ok, &key, Device::Cpu).unwrap();
+    let orig_bytes = std::fs::read(&cache_path).unwrap();
+    let has_tmp = |dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."))
+    };
+    assert!(!has_tmp(&root), "orphan .tmp.* left after save");
+
+    // Failed save (NaN payload) must preserve original bytes and leave no .tmp.*
+    let bad_rw = Array::from_slice(&[f32::NAN, 2.0, 3.0], &[3], Device::Cpu).unwrap();
+    assert!(save_ref_cache_atomic(&cache_path, &bad_rw, &rl_ok, &key, Device::Cpu).is_err());
+    assert_eq!(std::fs::read(&cache_path).unwrap(), orig_bytes, "failed save corrupted existing cache");
+    assert!(!has_tmp(&root), "orphan .tmp.* left after failed save");
+
+    // Missing parent directory fails with Io (no create_dir_all)
+    assert!(matches!(save_ref_cache_atomic(&root.join("no_such_dir/c.st"), &rw_ok, &rl_ok, &key, Device::Cpu), Err(Error::Io(_))));
+
+    // Atomic replacement updates file cleanly with zero orphan .tmp.*
+    let rw_new = Array::from_slice(&[4.0f32, 5.0, 6.0], &[3], Device::Cpu).unwrap();
+    save_ref_cache_atomic(&cache_path, &rw_new, &rl_ok, &key, Device::Cpu).unwrap();
+    assert_ne!(std::fs::read(&cache_path).unwrap(), orig_bytes);
+    assert!(!has_tmp(&root), "orphan .tmp.* left after atomic replace");
+    let (ld_w, _) = load_ref_cache(&cache_path, &key, Device::Cpu).unwrap();
+    assert_eq!(ld_w.to_bits().unwrap(), rw_new.to_bits().unwrap());
+
+    // 4. --init-adapter cache-key isolation while keeping pi_ref = base
+    let (base_rw, base_rl) = compute_ref_nlls(&mut m, &pairs, 0).unwrap();
+    let mut tr_warm = DpoTrainer::new(&m, DpoConfig::dpo(0.2), 5e-3, 0.0).unwrap();
+    tr_warm.step_batch(&mut m, &b1).unwrap(); // makes adapter weights non-zero (SFT-like)
+    let ad_dir = root.join("init_ad");
+    m.adapter.as_ref().unwrap().save(&ad_dir).unwrap();
+    // Even with a non-zero loaded adapter, Slice 1 locks pi_ref = base (0-ULP equal to base)
+    let (init_rw, init_rl) = compute_ref_nlls(&mut m, &pairs, 0).unwrap();
+    assert_eq!(init_rw.to_bits().unwrap(), base_rw.to_bits().unwrap(), "pi_ref must remain base with --init-adapter");
+    assert_eq!(init_rl.to_bits().unwrap(), base_rl.to_bits().unwrap());
+    // Cache keys with vs without --init-adapter must NOT be interchangeable
+    let init_sha = rustmlx::dpo::ref_cache::init_adapter_sha256(Some(&ad_dir)).unwrap();
+    let key_init = dummy_key(&pairs, 0, &init_sha);
+    let key_none = dummy_key(&pairs, 0, NONE_SHA256);
+    let init_cache = root.join("init_cache.safetensors");
+    save_ref_cache_atomic(&init_cache, &init_rw, &init_rl, &key_init, Device::Cpu).unwrap();
+    assert!(matches!(
+        load_ref_cache(&init_cache, &key_none, Device::Cpu),
+        Err(Error::InvalidArgument(s)) if s.contains("init_adapter_sha256")
+    ));
+}
+
+/// Addendum #3: `DetachedRefGuard` `no_grad` reference pass allocates 0 extra weight bytes
+/// (`alloc::owned_bytes()` weight delta == 0, peak delta matches bare base model with 0 extra
+/// bytes for suspending adapter + `modules_to_save`) and retains zero backward tape
+/// (`live_nodes()` delta == 2 while `(rw, rl)` live, 0 once dropped).
+#[test]
+fn detached_ref_guard_zero_extra_weight_bytes_and_no_retained_tape() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let pair = PreferencePair::new(2, vec![1, 5, 9, 13, 17], vec![1, 5, 21, 25, 29]).unwrap();
+    let batch = PreferenceBatch::single(pair).unwrap();
+
+    for dev in [Device::Gpu, Device::Cpu] {
+        // 1. Measure bare base-model forward peak (no adapter installed).
+        let mut m = build_pref_model(false, dev);
+        drop(ref_pair_nll_sums(&mut m, &batch).unwrap());
+        alloc::clear_cache();
+        let bare_owned0 = alloc::owned_bytes();
+        alloc::reset_peak();
+        let (rw0, rl0) = ref_pair_nll_sums(&mut m, &batch).unwrap();
+        let bare_peak_delta = alloc::peak_owned_bytes() - bare_owned0;
+        drop((rw0, rl0));
+        assert_eq!(alloc::owned_bytes() - bare_owned0, 0);
+
+        // 2. Install LoRA + `modules_to_save` (`with_all_norms` + `with_lm_head`) and verify
+        //    `DetachedRefGuard` adds 0 extra owned bytes (live AND peak) and retains 0 tape nodes.
+        let lcfg = LoraConfig { r: 4, alpha: 8.0, seed: 11, ..LoraConfig::all_linear() }
+            .with_all_norms(&m)
+            .with_lm_head();
+        LoraAdapter::new(&m, lcfg).unwrap().install_into(&mut m).unwrap();
+        alloc::clear_cache();
+
+        let weight_bytes_before = m.weight_bytes();
+        let owned_before = alloc::owned_bytes();
+        let nodes_before = live_nodes();
+        alloc::reset_peak();
+
+        let (rw, rl) = ref_pair_nll_sums(&mut m, &batch).unwrap();
+        assert_eq!(m.weight_bytes(), weight_bytes_before, "{dev:?}: model weight_bytes changed during ref pass");
+        assert_eq!(
+            live_nodes() - nodes_before,
+            2,
+            "{dev:?}: DetachedRefGuard retained extra graph/backward-tape nodes beyond (rw, rl)"
+        );
+        let guarded_peak_delta = alloc::peak_owned_bytes() - owned_before;
+        assert_eq!(
+            guarded_peak_delta,
+            bare_peak_delta,
+            "{dev:?}: DetachedRefGuard added {} extra peak bytes over bare base forward",
+            guarded_peak_delta - bare_peak_delta
+        );
+
+        drop((rw, rl));
+        assert_eq!(
+            alloc::owned_bytes() - owned_before,
+            0,
+            "{dev:?}: DetachedRefGuard leaked owned bytes (expected 0 extra weight bytes)"
+        );
+        assert_eq!(
+            live_nodes() - nodes_before,
+            0,
+            "{dev:?}: DetachedRefGuard leaked live graph nodes after dropping outputs"
+        );
+    }
 }

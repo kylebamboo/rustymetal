@@ -37,6 +37,7 @@ pub struct DpoTrainer {
     loraplus_lr_ratio: f32,
     accum: Option<DpoAccum>,
     dropout_step: u32,
+    ref_cache: Option<(Array, Array)>,
 }
 
 impl DpoTrainer {
@@ -50,7 +51,75 @@ impl DpoTrainer {
             loraplus_lr_ratio: 1.0,
             accum: None,
             dropout_step: 0,
+            ref_cache: None,
         })
+    }
+
+    /// Attach precomputed base-model reference NLL sums `(ref_w, ref_l)` (`F32 [N]` each) for DPO.
+    /// Once attached, stepping MUST use [`Self::step_batch_indexed`], [`Self::accumulate_indexed`],
+    /// or [`Self::step_accum_indexed`]; legacy unindexed methods fail closed with `InvalidArgument`.
+    pub fn with_ref_cache(mut self, ref_w: Array, ref_l: Array) -> Result<Self> {
+        self.no_pending()?;
+        if self.config.kind != PreferenceLossKind::Dpo {
+            return Err(Error::InvalidArgument("ref_cache is only valid with PreferenceLossKind::Dpo".into()));
+        }
+        if ref_w.dtype() != Dtype::F32 || ref_l.dtype() != Dtype::F32 {
+            return Err(Error::InvalidArgument(format!(
+                "ref_cache tensors must be F32, got ({:?}, {:?})",
+                ref_w.dtype(),
+                ref_l.dtype()
+            )));
+        }
+        if ref_w.ndim() != 1 || ref_l.ndim() != 1 {
+            return Err(Error::InvalidArgument(format!(
+                "ref_cache tensors must be 1-D [N], got ({:?}, {:?})",
+                ref_w.shape(),
+                ref_l.shape()
+            )));
+        }
+        if ref_w.shape() != ref_l.shape() || ref_w.shape()[0] == 0 {
+            return Err(Error::InvalidArgument(format!(
+                "ref_cache tensors must have equal non-zero length, got ({:?}, {:?})",
+                ref_w.shape(),
+                ref_l.shape()
+            )));
+        }
+        if ref_w.device() != ref_l.device() {
+            return Err(Error::InvalidArgument(format!(
+                "ref_cache tensors must be on the same device, got ({:?}, {:?})",
+                ref_w.device(),
+                ref_l.device()
+            )));
+        }
+        if let Some(st) = self.opt.state().first()
+            && ref_w.device() != st.device()
+        {
+            return Err(Error::InvalidArgument(format!(
+                "ref_cache device {:?} does not match trainer device {:?}",
+                ref_w.device(),
+                st.device()
+            )));
+        }
+        crate::eval(&[&ref_w, &ref_l])?;
+        for (name, arr) in [("ref_nll_w", &ref_w), ("ref_nll_l", &ref_l)] {
+            let vals = arr.to_vec()?;
+            if let Some((i, &v)) = vals.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                return Err(Error::InvalidArgument(format!(
+                    "ref_cache tensor {name:?} contains non-finite value {v} at index {i}"
+                )));
+            }
+        }
+        self.ref_cache = Some((ref_w, ref_l));
+        Ok(self)
+    }
+
+    fn require_unindexed(&self) -> Result<()> {
+        if self.ref_cache.is_some() {
+            return Err(Error::InvalidArgument(
+                "DpoTrainer has a ref_cache installed; use step_batch_indexed / accumulate_indexed / step_accum_indexed".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn lr(&self) -> f32 {
@@ -137,18 +206,78 @@ impl DpoTrainer {
         Ok(stats)
     }
 
+    fn gather_cached_refs(
+        ref_w: &Array,
+        ref_l: &Array,
+        pair_indices: &[usize],
+        batch_len: usize,
+        device: crate::Device,
+    ) -> Result<(Array, Array)> {
+        if pair_indices.len() != batch_len {
+            return Err(Error::InvalidArgument(format!(
+                "pair_indices length {} does not match preference batch length {batch_len}",
+                pair_indices.len()
+            )));
+        }
+        if ref_w.device() != device || ref_l.device() != device {
+            return Err(Error::InvalidArgument(format!(
+                "ref_cache device ({:?}, {:?}) does not match model device {device:?}",
+                ref_w.device(),
+                ref_l.device()
+            )));
+        }
+        let n = ref_w.shape()[0];
+        let mut idx_u32 = Vec::with_capacity(batch_len);
+        for &idx in pair_indices {
+            if idx >= n {
+                return Err(Error::InvalidArgument(format!(
+                    "pair index {idx} out of bounds for ref_cache of length {n}"
+                )));
+            }
+            let u = u32::try_from(idx).map_err(|_| Error::InvalidArgument(format!("pair index {idx} overflows u32")))?;
+            idx_u32.push(u);
+        }
+        let idx_arr = Array::from_indices(&idx_u32, &[batch_len], device)?;
+        let rw = ref_w.try_reshape(&[n, 1])?.try_take_rows(&idx_arr)?.try_reshape(&[batch_len])?;
+        let rl = ref_l.try_reshape(&[n, 1])?.try_take_rows(&idx_arr)?.try_reshape(&[batch_len])?;
+        crate::eval(&[&rw, &rl])?;
+        Ok((rw, rl))
+    }
+
     fn eval_batch_grad(
         &self,
         model: &mut LlamaModel,
         batch: &PreferenceBatch,
         t: &Trainable,
         mb_idx: u32,
+        pair_indices: Option<&[usize]>,
     ) -> Result<(Array, Vec<Array>, Array, Array)> {
         self.config.validate()?;
-        let refs = if self.config.kind == PreferenceLossKind::Dpo {
-            Some(ref_pair_nll_sums(model, batch)?)
+        let refs = if let Some((ref_w, ref_l)) = &self.ref_cache {
+            if self.config.kind != PreferenceLossKind::Dpo {
+                return Err(Error::InvalidArgument("ref_cache is only valid with PreferenceLossKind::Dpo".into()));
+            }
+            let indices = pair_indices.ok_or_else(|| {
+                Error::InvalidArgument(
+                    "DpoTrainer has a ref_cache installed; use step_batch_indexed / accumulate_indexed / step_accum_indexed".into(),
+                )
+            })?;
+            Some(Self::gather_cached_refs(ref_w, ref_l, indices, batch.len(), model.device)?)
         } else {
-            None
+            if let Some(indices) = pair_indices
+                && indices.len() != batch.len()
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "pair_indices length {} does not match preference batch length {}",
+                    indices.len(),
+                    batch.len()
+                )));
+            }
+            if self.config.kind == PreferenceLossKind::Dpo {
+                Some(ref_pair_nll_sums(model, batch)?)
+            } else {
+                None
+            }
         };
         let rewards_slot: RefCell<Option<(Array, Array)>> = RefCell::new(None);
         let cfg = self.config;
@@ -169,16 +298,15 @@ impl DpoTrainer {
         Ok((loss_sum, grads, rw, rl))
     }
 
-    /// One optimizer update on a single [`PreferencePair`].
-    pub fn step_pair(&mut self, model: &mut LlamaModel, pair: PreferencePair) -> Result<DpoStepStats> {
-        self.step_batch(model, &PreferenceBatch::single(pair)?)
-    }
-
-    /// One optimizer update on `batch`.
-    pub fn step_batch(&mut self, model: &mut LlamaModel, batch: &PreferenceBatch) -> Result<DpoStepStats> {
+    fn step_batch_inner(
+        &mut self,
+        model: &mut LlamaModel,
+        batch: &PreferenceBatch,
+        pair_indices: Option<&[usize]>,
+    ) -> Result<DpoStepStats> {
         self.no_pending()?;
         let t = trainable(model)?;
-        let (loss_sum, grads, rw, rl) = self.eval_batch_grad(model, batch, &t, 0)?;
+        let (loss_sum, grads, rw, rl) = self.eval_batch_grad(model, batch, &t, 0, pair_indices)?;
         crate::eval(&[&rw, &rl])?;
         let (rw_v, rl_v) = (rw.to_vec()?, rl.to_vec()?);
         let b = batch.len();
@@ -192,8 +320,34 @@ impl DpoTrainer {
         self.update(model, &t, &loss, &scaled_grads, rs)
     }
 
-    /// Accumulate one preference micro-batch (`docs/FP_CONTRACT_DPO.md` §3).
-    pub fn accumulate(&mut self, model: &mut LlamaModel, batch: &PreferenceBatch) -> Result<()> {
+    /// One optimizer update on a single [`PreferencePair`].
+    pub fn step_pair(&mut self, model: &mut LlamaModel, pair: PreferencePair) -> Result<DpoStepStats> {
+        self.require_unindexed()?;
+        self.step_batch(model, &PreferenceBatch::single(pair)?)
+    }
+
+    /// One optimizer update on `batch`.
+    pub fn step_batch(&mut self, model: &mut LlamaModel, batch: &PreferenceBatch) -> Result<DpoStepStats> {
+        self.require_unindexed()?;
+        self.step_batch_inner(model, batch, None)
+    }
+
+    /// One optimizer update on `batch`, indexing precomputed reference NLLs by `pair_indices`.
+    pub fn step_batch_indexed(
+        &mut self,
+        model: &mut LlamaModel,
+        batch: &PreferenceBatch,
+        pair_indices: &[usize],
+    ) -> Result<DpoStepStats> {
+        self.step_batch_inner(model, batch, Some(pair_indices))
+    }
+
+    fn accumulate_inner(
+        &mut self,
+        model: &mut LlamaModel,
+        batch: &PreferenceBatch,
+        pair_indices: Option<&[usize]>,
+    ) -> Result<()> {
         let t = trainable(model)?;
         let ids = leaf_ids(&t);
         if let Some(a) = &self.accum
@@ -211,7 +365,7 @@ impl DpoTrainer {
             .ok_or_else(|| Error::Unsupported("more than 2^24 preference pairs".into()))?;
         let mb_idx = self.accum.as_ref().map_or(0, |a| a.micro_batches);
         let mb_u32 = u32::try_from(mb_idx).map_err(|_| Error::Unsupported("more than 2^32 micro-batches".into()))?;
-        let (loss_sum, grads, rw, rl) = self.eval_batch_grad(model, batch, &t, mb_u32)?;
+        let (loss_sum, grads, rw, rl) = self.eval_batch_grad(model, batch, &t, mb_u32, pair_indices)?;
         let next = match &self.accum {
             None => DpoAccum {
                 grads,
@@ -246,6 +400,22 @@ impl DpoTrainer {
         Ok(())
     }
 
+    /// Accumulate one preference micro-batch (`docs/FP_CONTRACT_DPO.md` §3).
+    pub fn accumulate(&mut self, model: &mut LlamaModel, batch: &PreferenceBatch) -> Result<()> {
+        self.require_unindexed()?;
+        self.accumulate_inner(model, batch, None)
+    }
+
+    /// Accumulate one preference micro-batch, indexing precomputed reference NLLs by `pair_indices`.
+    pub fn accumulate_indexed(
+        &mut self,
+        model: &mut LlamaModel,
+        batch: &PreferenceBatch,
+        pair_indices: &[usize],
+    ) -> Result<()> {
+        self.accumulate_inner(model, batch, Some(pair_indices))
+    }
+
     /// Apply accumulated preference micro-batches as one AdamW update.
     pub fn apply(&mut self, model: &mut LlamaModel) -> Result<DpoStepStats> {
         let Some(a) = self.accum.as_ref() else {
@@ -272,6 +442,7 @@ impl DpoTrainer {
 
     /// Accumulate `batches` in order and apply one AdamW update (discarding partial state on error).
     pub fn step_accum(&mut self, model: &mut LlamaModel, batches: &[PreferenceBatch]) -> Result<DpoStepStats> {
+        self.require_unindexed()?;
         self.no_pending()?;
         if batches.is_empty() {
             return Err(Error::InvalidArgument("step_accum of no preference micro-batches".into()));
@@ -279,6 +450,29 @@ impl DpoTrainer {
         let res = (|| {
             for b in batches {
                 self.accumulate(model, b)?;
+            }
+            self.apply(model)
+        })();
+        if res.is_err() {
+            self.accum = None;
+        }
+        res
+    }
+
+    /// Accumulate `(batch, pair_indices)` micro-batches in order and apply one AdamW update
+    /// (discarding partial state on error).
+    pub fn step_accum_indexed(
+        &mut self,
+        model: &mut LlamaModel,
+        items: &[(PreferenceBatch, Vec<usize>)],
+    ) -> Result<DpoStepStats> {
+        self.no_pending()?;
+        if items.is_empty() {
+            return Err(Error::InvalidArgument("step_accum_indexed of no preference micro-batches".into()));
+        }
+        let res = (|| {
+            for (b, idxs) in items {
+                self.accumulate_indexed(model, b, idxs)?;
             }
             self.apply(model)
         })();
