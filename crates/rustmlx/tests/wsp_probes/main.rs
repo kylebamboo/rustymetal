@@ -8,6 +8,13 @@ pub(crate) mod moe_synth;
 
 mod gemma4_and_edges;
 
+/// Serializes the process-global `alloc::dispatches()` measurement in
+/// `early_exit_ordering_cap_and_fail_closed_validation` against GPU work from sibling tests in this
+/// binary. Every other active test holds a read guard for its whole body (so they stay parallel
+/// with each other), while the measuring test takes the write guard around its dispatch-count
+/// window so no concurrent thread issues a dispatch while the counters are read.
+pub(crate) static GPU_DISPATCH_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 use moe_synth::TmpPath;
 use reference::dtype::Dtype;
 use reference::rng::Rng;
@@ -191,6 +198,7 @@ fn write_hybrid_qwen35(dir: &Path, dt: Dtype, seed: u64) {
 
 #[test]
 fn dense_and_moe_probes_gpu_eq_cpu_zero_ulp_across_dtypes_and_exec_modes() {
+    let _gate = GPU_DISPATCH_GATE.read().unwrap_or_else(|e| e.into_inner());
     let toks = [3u32, 11, 27, 4, 19, 8, 52, 15, 6];
     let qpos = [0usize, 3, 6, 8];
     let tpos_nc = [1usize, 4, 8];
@@ -294,6 +302,7 @@ fn dense_and_moe_probes_gpu_eq_cpu_zero_ulp_across_dtypes_and_exec_modes() {
 
 #[test]
 fn hybrid_linear_and_gated_attention_probes_zero_ulp() {
+    let _gate = GPU_DISPATCH_GATE.read().unwrap_or_else(|e| e.into_inner());
     let toks = [5u32, 13, 29, 7, 41, 2];
     let qpos = [1usize, 4, 5];
     for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
@@ -334,6 +343,7 @@ fn hybrid_linear_and_gated_attention_probes_zero_ulp() {
 
 #[test]
 fn swa_256_aligned_key_offset_and_attend_equivalence_zero_ulp() {
+    let _gate = GPU_DISPATCH_GATE.read().unwrap_or_else(|e| e.into_inner());
     // T = 600 > W + 512 (W = 64): query_positions = [550, 580, 599]
     // key_offset = (550 - 63) & !255 = 487 & !255 = 256; k_end = 600; T_k = 344.
     let (w, t) = (64usize, 600usize);
@@ -426,6 +436,7 @@ fn swa_256_aligned_key_offset_and_attend_equivalence_zero_ulp() {
 
 #[test]
 fn lora_and_ia3_scale_input_reflected_in_mlp_activations_zero_ulp() {
+    let _gate = GPU_DISPATCH_GATE.read().unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("wsp-probes", "ia3-lora");
     write_dense_qwen3(&dir, Dtype::F32, 2, None, 505);
     let toks = [1u32, 9, 17, 25, 33];
