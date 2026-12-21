@@ -9,7 +9,7 @@
 //! block 0 is used (chained) until the deep blocks are rebuilt from verified hidden states
 //! ([`CascadeMeta::rewind_for_rebuild`]) or the state is cleared.
 
-use super::{DraftSampling, PickedDraft, note_forced_token, pick_draft_token_with_arrays};
+use super::{DraftSampling, PickedDraft, below_mtp_p_min, note_forced_token, pick_draft_token_with_arrays};
 use crate::grammar::{GrammarDraftProbe, VocabByteTrie};
 use crate::random::SamplerState;
 use crate::{Array, Error, Result};
@@ -181,6 +181,9 @@ pub(crate) struct ProposeArgs<'a, 'g> {
     pub(crate) max_draft: usize,
     pub(crate) grammar: Option<(&'a mut GrammarDraftProbe<'g>, &'a VocabByteTrie)>,
     pub(crate) sampling: Option<&'a DraftSampling<'a>>,
+    /// `<= 0` leaves the draft unchanged. Above that, a logit whose top-1 probability is
+    /// lower is not appended.
+    pub(crate) p_min: f32,
 }
 
 fn eval_state<S: CascadeKv>(state: &S, extra: &[&Array]) -> Result<()> {
@@ -194,7 +197,7 @@ fn eval_state<S: CascadeKv>(state: &S, extra: &[&Array]) -> Result<()> {
 /// positions `len_d..L` (its carry plus block `d - 1`'s draft rows); deeper steps chain the last
 /// active block on its own output. Temporary draft rows are rewound before returning.
 pub(crate) fn propose<S: CascadeKv>(run: &mut RunBlock<'_, S>, state: &mut S, args: ProposeArgs<'_, '_>) -> Result<Vec<u32>> {
-    let ProposeArgs { h_last, verified_tok, stop_ids, max_draft, mut grammar, sampling } = args;
+    let ProposeArgs { h_last, verified_tok, stop_ids, max_draft, mut grammar, sampling, p_min } = args;
     let mut local_state = sampling.filter(|ds| ds.params.temperature > 0.0).map(|ds| {
         if ds.params.uses_history() || ds.params.mirostat == 2 {
             ds.state.clone()
@@ -227,9 +230,12 @@ pub(crate) fn propose<S: CascadeKv>(run: &mut RunBlock<'_, S>, state: &mut S, ar
     let (h0, logits0) = populate(run, state, h_last, &[verified_tok], want_first)?;
     let verified = state.meta().clone();
     if let Some(logits) = logits0 {
-        let picked = pick_draft_token_with_arrays(state.arrays(), &h0, &logits, &mut grammar, sampling, &mut local_state, 0)?;
+        let (picked, p_top) = pick_draft_token_with_arrays(state.arrays(), &h0, &logits, &mut grammar, sampling, &mut local_state, 0, p_min)?;
         let PickedDraft::Token(d1) = picked else { return Ok(draft) };
-        if stop_ids.contains(&d1) || grammar.as_mut().is_some_and(|(probe, trie)| probe.accept_token(trie, d1).is_err()) {
+        if below_mtp_p_min(p_min, p_top)
+            || stop_ids.contains(&d1)
+            || grammar.as_mut().is_some_and(|(probe, trie)| probe.accept_token(trie, d1).is_err())
+        {
             return Ok(draft);
         }
         draft.push(d1);
@@ -237,7 +243,9 @@ pub(crate) fn propose<S: CascadeKv>(run: &mut RunBlock<'_, S>, state: &mut S, ar
         eval_state(state, &[&h0])?;
     }
 
-    let res = chain(run, state, &verified, h0, &mut draft, stop_ids, max_draft, &mut grammar, sampling, &mut local_state);
+    let res = chain(
+        run, state, &verified, h0, &mut draft, stop_ids, max_draft, &mut grammar, sampling, &mut local_state, p_min,
+    );
     let lens = verified.lens.clone();
     state.rewind_kv(&lens);
     *state.meta_mut() = verified;
@@ -256,6 +264,7 @@ fn chain<S: CascadeKv>(
     grammar: &mut Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
     sampling: Option<&DraftSampling<'_>>,
     local_state: &mut Option<SamplerState>,
+    p_min: f32,
 ) -> Result<()> {
     let n_active = verified.active_blocks();
     let anchor = verified.lens[0];
@@ -307,9 +316,14 @@ fn chain<S: CascadeKv>(
         let logits = run_depth(state, depth, draft, true, &mut prev_rows, &mut prev_last)?
             .ok_or_else(|| Error::Internal("MTP chained draft missing logits".into()))?;
         depth += 1;
-        let picked = pick_draft_token_with_arrays(state.arrays(), &prev_last, &logits, grammar, sampling, local_state, draft.len())?;
+        let (picked, p_top) = pick_draft_token_with_arrays(
+            state.arrays(), &prev_last, &logits, grammar, sampling, local_state, draft.len(), p_min,
+        )?;
         let PickedDraft::Token(dk) = picked else { return Ok(()) };
-        if stop_ids.contains(&dk) || grammar.as_mut().is_some_and(|(probe, trie)| probe.accept_token(trie, dk).is_err()) {
+        if below_mtp_p_min(p_min, p_top)
+            || stop_ids.contains(&dk)
+            || grammar.as_mut().is_some_and(|(probe, trie)| probe.accept_token(trie, dk).is_err())
+        {
             return Ok(());
         }
         draft.push(dk);

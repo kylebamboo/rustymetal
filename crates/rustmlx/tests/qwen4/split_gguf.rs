@@ -554,11 +554,11 @@ fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
         let mut st_dc = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
         let d_forced_g = {
             let mut pr = gs.draft_probe();
-            mtp_g.propose_draft_with_grammar(&mg, &hc1_g, 5, &mut st_dg, &[3], 3, Some((&mut pr, &trie))).unwrap()
+            mtp_g.propose_draft_with_grammar(&mg, &hc1_g, 5, &mut st_dg, &[3], 3, Some((&mut pr, &trie)), 0.0).unwrap()
         };
         let d_forced_c = {
             let mut pr = gs.draft_probe();
-            mtp_c.propose_draft_with_grammar(&mc, &hc1_c, 5, &mut st_dc, &[3], 3, Some((&mut pr, &trie))).unwrap()
+            mtp_c.propose_draft_with_grammar(&mc, &hc1_c, 5, &mut st_dc, &[3], 3, Some((&mut pr, &trie)), 0.0).unwrap()
         };
         assert_eq!(d_forced_g, vec![4, 5, 6]);
         assert_eq!(d_forced_c, vec![4, 5, 6]);
@@ -574,11 +574,11 @@ fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
         }
         let d_mix_g = {
             let mut pr = gs.draft_probe();
-            mtp_g.propose_draft_with_grammar(&mg, &hc1_g, 5, &mut st_dg, &[3], 3, Some((&mut pr, &trie))).unwrap()
+            mtp_g.propose_draft_with_grammar(&mg, &hc1_g, 5, &mut st_dg, &[3], 3, Some((&mut pr, &trie)), 0.0).unwrap()
         };
         let d_mix_c = {
             let mut pr = gs.draft_probe();
-            mtp_c.propose_draft_with_grammar(&mc, &hc1_c, 5, &mut st_dc, &[3], 3, Some((&mut pr, &trie))).unwrap()
+            mtp_c.propose_draft_with_grammar(&mc, &hc1_c, 5, &mut st_dc, &[3], 3, Some((&mut pr, &trie)), 0.0).unwrap()
         };
         assert_eq!(d_mix_g, d_mix_c, "propose_draft_with_grammar GPU != CPU 0-ULP");
         assert_eq!(d_mix_g.len(), 3);
@@ -632,7 +632,7 @@ fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
             let mut pr = (s == 1).then(|| gs.draft_probe());
             let g_arg = pr.as_mut().map(|p| (p, &trie));
             d_seq.push(
-                mtp_g.propose_draft_with_grammar(&mg, &prev_hcs[s], anchors[s], &mut st_seq[s], &[3], ks[s], g_arg).unwrap(),
+                mtp_g.propose_draft_with_grammar(&mg, &prev_hcs[s], anchors[s], &mut st_seq[s], &[3], ks[s], g_arg, 0.0).unwrap(),
             );
         }
         let prev_refs: Vec<&Array> = prev_hcs.iter().collect();

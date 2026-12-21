@@ -59,16 +59,16 @@ fn cascade_tracks_one_shot(blocks: usize, dev: Device) -> Result<()> {
     let h5 = head.advance_prefill_chunk(&model, Some(&h4), &rows(&h, 5, 6), &toks[5..6], &mut st)?;
     assert_same_state(&st, &one_shot(head, &model, &h, &toks, 6)?, &format!("{tag}, after prefill"));
     // A draft step commits position 5 (`h_5`, `t_6`) in every block and rewinds its draft rows.
-    let draft = head.propose_draft_with_grammar(&model, &h5, toks[6], &mut st, &[], 3, None)?;
+    let draft = head.propose_draft_with_grammar(&model, &h5, toks[6], &mut st, &[], 3, None, 0.0)?;
     assert!(!draft.is_empty(), "{tag}: no draft proposed");
     assert_same_state(&st, &one_shot(head, &model, &h, &toks, 7)?, &format!("{tag}, after a draft step"));
     // Two accepted drafts (positions 6, 7), then another draft step at position 8.
     head.populate_state_only(&model, &rows(&h, 6, 8), &toks[7..9], &mut st)?;
-    head.propose_draft_with_grammar(&model, &rows(&h, 8, 9), toks[9], &mut st, &[], 2, None)?;
+    head.propose_draft_with_grammar(&model, &rows(&h, 8, 9), toks[9], &mut st, &[], 2, None, 0.0)?;
     assert_same_state(&st, &one_shot(head, &model, &h, &toks, 10)?, &format!("{tag}, after accepting drafts"));
     // A multi-token chunk after a rejection (positions 9..11), then a 1-token draft step.
     head.advance_prefill_chunk(&model, Some(&rows(&h, 9, 10)), &rows(&h, 10, 13), &toks[10..13], &mut st)?;
-    head.propose_draft_with_grammar(&model, &rows(&h, 12, 13), toks[13], &mut st, &[], 1, None)?;
+    head.propose_draft_with_grammar(&model, &rows(&h, 12, 13), toks[13], &mut st, &[], 1, None, 0.0)?;
     let full = one_shot(head, &model, &h, &toks, 14)?;
     assert_same_state(&st, &full, &format!("{tag}, after a decode chunk"));
     let want: Vec<usize> = (0..blocks).map(|m| 13 - m).collect();

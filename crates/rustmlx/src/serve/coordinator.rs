@@ -44,6 +44,7 @@ struct RuntimeStatic {
     allow_spec_lookup: bool,
     is_recurrent_model: bool,
     mtp_draft_k: usize,
+    mtp_draft_p_min: f32,
     spec_cfg: SpecConfig,
 }
 
@@ -96,6 +97,7 @@ impl ModelRuntime {
             allow_spec_lookup,
             is_recurrent_model,
             mtp_draft_k,
+            mtp_draft_p_min: cfg.serve.mtp_draft_p_min,
             spec_cfg: cfg.serve.spec,
         };
         let state = {
@@ -132,6 +134,7 @@ fn build_ctx<'a>(
         allow_spec_lookup: meta.allow_spec_lookup,
         is_recurrent_model: meta.is_recurrent_model,
         mtp_draft_k: meta.mtp_draft_k,
+        mtp_draft_p_min: meta.mtp_draft_p_min,
         spec: SpecCtx {
             draft,
             cfg: meta.spec_cfg,

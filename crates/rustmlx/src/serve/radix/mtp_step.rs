@@ -18,6 +18,7 @@ pub(in crate::serve) fn mtp_verify_step(
     stop_ids: &[u32],
     vocab_trie: Option<&VocabByteTrie>,
     mtp_draft_k: usize,
+    mtp_draft_p_min: f32,
     mtp_head: Option<MtpHeadRef<'_>>,
     rem_budget: usize,
     slot: &mut EngineSlot,
@@ -42,7 +43,7 @@ pub(in crate::serve) fn mtp_verify_step(
     }
     let mut g_probe = act.grammar_session.as_mut().map(GrammarSession::draft_probe);
     let g_draft = g_probe.as_mut().zip(vocab_trie);
-    let draft = mtp.propose_draft_with_grammar(model, &prev_hc, sampled, ms, stop_ids, kd, g_draft)?;
+    let draft = mtp.propose_draft_with_grammar(model, &prev_hc, sampled, ms, stop_ids, kd, g_draft, mtp_draft_p_min)?;
     if draft.is_empty() {
         // `propose` already committed `sampled`'s MTP position.
         act.mtp_stats.note_undrafted_token();

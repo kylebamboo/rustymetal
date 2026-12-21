@@ -10,11 +10,12 @@
 use super::{Qwen4MtpHead, Qwen4MtpState};
 use crate::grammar::{GrammarDraftProbe, VocabByteTrie};
 pub use crate::mtp::{DraftPolicy, DraftSampling, MtpRequestStats};
-use crate::mtp::{PickedDraft, note_forced_token, pick_draft_token_with_arrays};
+use crate::mtp::{PickedDraft, below_mtp_p_min, note_forced_token, pick_draft_token_with_arrays};
 use crate::nn::LlamaModel;
 use crate::random::SamplerState;
 use crate::{Array, Error, Result};
 
+#[allow(clippy::too_many_arguments)]
 fn pick_draft_token(
     state: &Qwen4MtpState,
     cur_hc: &Array,
@@ -23,7 +24,8 @@ fn pick_draft_token(
     sampling: Option<&DraftSampling<'_>>,
     local_state: &mut Option<SamplerState>,
     draft_offset: usize,
-) -> Result<PickedDraft> {
+    p_min: f32,
+) -> Result<(PickedDraft, Option<f32>)> {
     pick_draft_token_with_arrays(
         state.arrays(),
         cur_hc,
@@ -32,6 +34,7 @@ fn pick_draft_token(
         sampling,
         local_state,
         draft_offset,
+        p_min,
     )
 }
 
@@ -56,6 +59,7 @@ impl Qwen4MtpHead {
             stop_ids,
             max_draft,
             None,
+            0.0,
         )
     }
 
@@ -72,6 +76,7 @@ impl Qwen4MtpHead {
         stop_ids: &[u32],
         max_draft: usize,
         grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
+        p_min: f32,
     ) -> Result<Vec<u32>> {
         self.propose_draft_with_sampling(
             model,
@@ -82,6 +87,7 @@ impl Qwen4MtpHead {
             max_draft,
             grammar,
             None,
+            p_min,
         )
     }
 
@@ -98,6 +104,7 @@ impl Qwen4MtpHead {
         max_draft: usize,
         mut grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
         sampling: Option<&DraftSampling<'_>>,
+        p_min: f32,
     ) -> Result<Vec<u32>> {
         if max_draft == 0 {
             self.populate_state_only(model, res_hc_last, &[verified_tok], state)?;
@@ -145,7 +152,7 @@ impl Qwen4MtpHead {
             let vlen = state.len();
             let logits =
                 logits_opt.ok_or_else(|| Error::Internal("MTP missing draft logits".into()))?;
-            let PickedDraft::Token(d1) = pick_draft_token(
+            let (picked, p_top) = pick_draft_token(
                 state,
                 &hc0,
                 &logits,
@@ -153,11 +160,16 @@ impl Qwen4MtpHead {
                 sampling,
                 &mut local_state,
                 draft.len(),
-            )?
-            else {
+                p_min,
+            )?;
+            let PickedDraft::Token(d1) = picked else {
                 state.truncate(vlen);
                 return Ok(draft);
             };
+            if below_mtp_p_min(p_min, p_top) {
+                state.truncate(vlen);
+                return Ok(draft);
+            }
             if stop_ids.contains(&d1) {
                 state.truncate(vlen);
                 return Ok(draft);
@@ -210,7 +222,7 @@ impl Qwen4MtpHead {
             unfed_idx += 1;
             let l =
                 l_opt.ok_or_else(|| Error::Internal("MTP missing chained draft logits".into()))?;
-            let PickedDraft::Token(dk) = pick_draft_token(
+            let (picked, p_top) = pick_draft_token(
                 state,
                 &next_hc,
                 &l,
@@ -218,11 +230,15 @@ impl Qwen4MtpHead {
                 sampling,
                 &mut local_state,
                 draft.len(),
-            )?
-            else {
+                p_min,
+            )?;
+            let PickedDraft::Token(dk) = picked else {
                 break;
             };
             cur_hc = next_hc;
+            if below_mtp_p_min(p_min, p_top) {
+                break;
+            }
             if stop_ids.contains(&dk) {
                 break;
             }
