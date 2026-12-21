@@ -4,10 +4,7 @@
 //! - Hybrid `KvCache` reusing `linear` (KDA recurrent state), `mla_kv` (compressed latent KV),
 //!   and `qwen4_idx_k` / `qwen4_idx_pool` (indexer key caches), with full atomic checkpointing.
 
-use super::{
-    DsaIndexShareCache, dsa_select_topk_kpool, dsa_sparse_mla, index_kpool_compress,
-    kda_recurrence_mode, mhc_pre_mix_mode, mhc_sinkhorn_post_mix_mode,
-};
+use super::{DsaIndexShareCache, dsa_sparse_mla, mhc_pre_mix_mode, mhc_sinkhorn_post_mix_mode};
 use crate::deepseek2::{DeepSeek2Config, MlaQueryProj};
 use crate::kvcache::{KvCache, NewLinear};
 use crate::linear::LinearState;
@@ -83,7 +80,7 @@ pub struct Glm5MhcWeights {
 
 impl Glm5MhcWeights {
     /// Compute `(h_pre [B, T, n], h_post [B, T, n], h_res_logits [B, T, n, n])` in `F32`.
-    fn coeffs(&self, x_streams: &Array, mm: crate::MatmulImpl) -> Result<(Array, Array, Array)> {
+    pub(crate) fn coeffs(&self, x_streams: &Array, mm: crate::MatmulImpl) -> Result<(Array, Array, Array)> {
         let &[b, t, n, _c] = x_streams.shape() else {
             return Err(Error::Internal("Glm5MhcWeights: x_streams not 4-D".into()));
         };
@@ -109,9 +106,9 @@ impl Glm5MhcWeights {
                 bres.try_broadcast_to(&[b, t, n, n])?,
             )
         };
-        let h_pre = sigmoid_f32(&pre_raw, dev)?;
+        let h_pre = super::mix::sigmoid_f32(&pre_raw, dev)?;
         let two = Array::scalar(2.0f32, dev)?;
-        let h_post = sigmoid_f32(&post_raw, dev)?.try_binary(&two, BinaryOp::Mul)?;
+        let h_post = super::mix::sigmoid_f32(&post_raw, dev)?.try_binary(&two, BinaryOp::Mul)?;
         Ok((h_pre, h_post, res_raw))
     }
 }
@@ -124,7 +121,7 @@ pub enum KdaQkv {
 }
 
 impl KdaQkv {
-    fn forward_with(&self, h: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+    pub(crate) fn forward_with(&self, h: &Array, mm: crate::MatmulImpl) -> Result<Array> {
         match self {
             KdaQkv::Fused(l) => l.forward_with(h, mm),
             KdaQkv::Split { q, k, v } => {
@@ -215,76 +212,6 @@ pub struct Glm5Extra {
     pub mtp: Option<Box<super::mtp::Glm5MtpHead>>,
 }
 
-fn sigmoid_f32(x: &Array, dev: crate::Device) -> Result<Array> {
-    let one = Array::scalar(1.0f32, dev)?;
-    let denom = x.try_neg()?.try_exp()?.try_binary(&one, BinaryOp::Add)?;
-    one.try_binary(&denom, BinaryOp::Div)
-}
-
-fn softplus_f32(x: &Array, dev: crate::Device) -> Result<Array> {
-    let one = Array::scalar(1.0f32, dev)?;
-    let pos = x.try_relu()?;
-    let neg_abs = x.try_abs()?.try_neg()?;
-    let log1p = neg_abs.try_exp()?.try_binary(&one, BinaryOp::Add)?.try_log()?;
-    pos.try_binary(&log1p, BinaryOp::Add)
-}
-
-fn l2_norm_last_f32(x: &Array, eps: f32, dev: crate::Device) -> Result<Array> {
-    let x32 = x.try_astype(Dtype::F32)?;
-    let sq = x32.try_binary(&x32, BinaryOp::Mul)?.try_sum_axes(&[-1], true)?;
-    let inv = sq.try_binary(&Array::scalar(eps, dev)?, BinaryOp::Add)?.try_rsqrt()?;
-    x32.try_binary(&inv, BinaryOp::Mul)
-}
-
-fn zeros_f32(shape: &[usize], dev: crate::Device) -> Result<Array> {
-    let n: usize = shape.iter().product();
-    Array::from_slice(&vec![0.0f32; n], shape, dev)
-}
-
-fn causal_depthwise_conv1d_with_padded(
-    x: &Array,
-    w: &Array,
-    prev_conv: Option<&Array>,
-    kk: usize,
-) -> Result<(Array, Array, Array)> {
-    let &[b, t, c_tot] = x.shape() else {
-        return Err(Error::Internal("KDA conv1d: input not 3-D".into()));
-    };
-    let dev = x.device();
-    let x32 = x.try_astype(Dtype::F32)?;
-    let hist_len = kk.saturating_sub(1);
-    let hist = match prev_conv {
-        Some(h) => h.try_astype(Dtype::F32)?,
-        None => zeros_f32(&[b, hist_len, c_tot], dev)?,
-    };
-    let padded = if hist_len > 0 {
-        Array::try_concatenate(&[&hist, &x32], 1)?
-    } else {
-        x32.clone()
-    };
-    let new_conv = if hist_len > 0 {
-        let total = hist_len + t;
-        padded.try_slice(1, total - hist_len, total)?.try_contiguous()?
-    } else {
-        zeros_f32(&[b, 0, c_tot], dev)?
-    };
-    let w32 = w.try_astype(Dtype::F32)?; // [C_tot, K]
-    let mut acc: Option<Array> = None;
-    for tap in 0..kk {
-        let x_tap = padded.try_slice(1, tap, tap + t)?; // [B, T, C_tot]
-        let w_tap = w32.try_slice(1, tap, tap + 1)?.try_reshape(&[1, 1, c_tot])?;
-        let term = x_tap.try_binary(&w_tap, BinaryOp::Mul)?;
-        acc = Some(match acc {
-            None => term,
-            Some(a) => a.try_binary(&term, BinaryOp::Add)?,
-        });
-    }
-    let y = acc.ok_or_else(|| Error::InvalidArgument("KDA conv_kernel must be >= 1".into()))?;
-    // SiLU activation: y * sigmoid(y)
-    let y_silu = y.try_binary(&sigmoid_f32(&y, dev)?, BinaryOp::Mul)?;
-    Ok((y_silu, new_conv, padded))
-}
-
 impl Glm5KdaBlock {
     fn forward_with_spec(
         &self,
@@ -294,95 +221,10 @@ impl Glm5KdaBlock {
         fast: bool,
         capture_spec: bool,
     ) -> Result<(Array, LinearState, Option<Vec<LinearState>>)> {
-        let &[b, t, _c] = h_in.shape() else {
-            return Err(Error::Internal("Glm5KdaBlock: h_in not 3-D".into()));
-        };
-        let dt = h_in.dtype();
-        let dev = h_in.device();
-        let qkv_raw = self.qkv.forward_with(h_in, mm)?;
-        let (qkv, new_conv, padded) = causal_depthwise_conv1d_with_padded(
-            &qkv_raw,
-            &self.conv_weight,
-            prev_state.map(|s| &s.conv),
-            self.conv_kernel,
-        )?;
-        let qk_dim = self.hk * self.dk;
-        let v_dim = self.hv * self.dv;
-        let q_raw = qkv.try_slice(2, 0, qk_dim)?.try_reshape(&[b, t, self.hk, self.dk])?;
-        let k_raw = qkv.try_slice(2, qk_dim, 2 * qk_dim)?.try_reshape(&[b, t, self.hk, self.dk])?;
-        let v = qkv.try_slice(2, 2 * qk_dim, 2 * qk_dim + v_dim)?.try_reshape(&[b, t, self.hv, self.dv])?;
-
-        let q_scale = Array::scalar(reference::ops::rsqrt(self.dk as f32), dev)?;
-        let q = l2_norm_last_f32(&q_raw, 1e-6, dev)?.try_binary(&q_scale, BinaryOp::Mul)?;
-        let k = l2_norm_last_f32(&k_raw, 1e-6, dev)?;
-
-        // Channel-wise diagonal decay alpha [B, T, Hv, Dk] in (0, 1).
-        let f_mid = self.f_a.forward_with(h_in, mm)?;
-        let mut f_raw = self.f_b.forward_with(&f_mid, mm)?.try_astype(Dtype::F32)?;
-        if let Some(dtb) = &self.dt_bias {
-            let db = dtb.try_reshape(&[1, 1, self.hv * self.dk])?.try_astype(Dtype::F32)?;
-            f_raw = f_raw.try_binary(&db, BinaryOp::Add)?;
-        }
-        let f_sp = softplus_f32(&f_raw, dev)?.try_reshape(&[b, t, self.hv, self.dk])?;
-        let a_f32 = self.a_log.try_astype(Dtype::F32)?;
-        let a_rate = if self.a_negated { a_f32 } else { a_f32.try_exp()? };
-        let a_bcast = if a_rate.size() == self.hv {
-            a_rate.try_reshape(&[1, 1, self.hv, 1])?
-        } else {
-            a_rate.try_reshape(&[1, 1, self.hv, self.dk])?
-        };
-        let decay = f_sp.try_binary(&a_bcast, BinaryOp::Mul)?;
-        let alpha = if self.a_negated { decay } else { decay.try_neg()? }.try_exp()?;
-        let beta = sigmoid_f32(&self.beta_proj.forward_with(h_in, mm)?.try_astype(Dtype::F32)?, dev)?;
-
-        let s_prev = match prev_state {
-            Some(st) => st.s.clone(),
-            None => zeros_f32(&[b, self.hv, self.dv, self.dk], dev)?,
-        };
-        let (s_new, y, spec_states) = if capture_spec && t > 1 {
-            let hist_len = self.conv_kernel.saturating_sub(1);
-            let c_tot = qkv_raw.shape()[2];
-            let mut s_cur = s_prev;
-            let mut y_steps = Vec::with_capacity(t);
-            let mut states = Vec::with_capacity(t);
-            for step in 0..t {
-                let q_s = q.try_slice(1, step, step + 1)?;
-                let k_s = k.try_slice(1, step, step + 1)?;
-                let v_s = v.try_slice(1, step, step + 1)?;
-                let a_s = alpha.try_slice(1, step, step + 1)?;
-                let b_s = beta.try_slice(1, step, step + 1)?;
-                let (s_next, y_s) = kda_recurrence_mode(&q_s, &k_s, &v_s, &a_s, &b_s, &s_cur, fast)?;
-                let conv_s = if hist_len > 0 {
-                    padded.try_slice(1, step + 1, step + 1 + hist_len)?.try_contiguous()?
-                } else {
-                    zeros_f32(&[b, 0, c_tot], dev)?
-                };
-                states.push(LinearState { conv: conv_s, s: s_next.clone() });
-                s_cur = s_next;
-                y_steps.push(y_s);
-            }
-            let y_refs: Vec<&Array> = y_steps.iter().collect();
-            let y_all = Array::try_concatenate(&y_refs, 1)?;
-            (s_cur, y_all, Some(states))
-        } else {
-            let (s_new, y) = kda_recurrence_mode(&q, &k, &v, &alpha, &beta, &s_prev, fast)?;
-            (s_new, y, None)
-        };
-
-        let y_norm = self.out_norm.forward(&y.try_astype(dt)?)?;
-        let g_mid = self.g_a.forward_with(h_in, mm)?;
-        let g_raw = match &self.g_b {
-            Some(gb) => gb.forward_with(&g_mid, mm)?,
-            None => g_mid,
-        };
-        let g = sigmoid_f32(&g_raw.try_astype(Dtype::F32)?, dev)?
-            .try_reshape(&[b, t, self.hv, self.dv])?
-            .try_astype(dt)?;
-        let gated = y_norm.try_binary(&g, BinaryOp::Mul)?.try_reshape(&[b, t, v_dim])?;
-        let out = self.o_proj.forward_with(&gated, mm)?;
-        Ok((out, LinearState { conv: new_conv, s: s_new }, spec_states))
+        super::mix::kda_forward_with_spec(self, h_in, prev_state, mm, fast, capture_spec)
     }
 }
+
 
 impl Glm5DsaIndexer {
     #[allow(clippy::too_many_arguments)]
@@ -410,62 +252,7 @@ impl Glm5DsaIndexer {
         rope_end: u64,
         mm: crate::MatmulImpl,
     ) -> Result<(Array, Array, Option<Array>)> {
-        let &[b, tq, _c] = h_in.shape() else {
-            return Err(Error::Internal("Glm5DsaIndexer: h_in not 3-D".into()));
-        };
-        let dev = h_in.device();
-        let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("DSA offset beyond 2^32".into()))?;
-        let (cos_q, sin_q) = crate::rope::scaled_tables(off32, tq, self.head_dim, rope_theta, rope_scaling, rope_end, dev)?;
-        let q_idx = self
-            .q_proj
-            .forward_with(h_in, mm)?
-            .try_reshape(&[b, tq, self.num_heads, self.head_dim])?
-            .try_transpose(&[0, 2, 1, 3])?
-            .try_astype(Dtype::F32)?
-            .try_rope(&cos_q, &sin_q, false)?;
-        let k_new = self.k_proj.forward_with(h_in, mm)?.try_astype(Dtype::F32)?;
-        let k_all = match prev_k {
-            Some(prev) => Array::try_concatenate(&[&prev.try_slice(1, 0, offset)?, &k_new], 1)?,
-            None => k_new,
-        };
-        let t_kv = offset + tq;
-        let n_pool = t_kv / self.kpool;
-        let pool_rope = if n_pool > 0 {
-            let (cp, sp) = crate::rope::scaled_strided_tables(
-                0,
-                n_pool,
-                self.kpool,
-                self.head_dim,
-                rope_theta,
-                rope_scaling,
-                rope_end,
-                dev,
-            )?;
-            Some((cp, sp))
-        } else {
-            None
-        };
-        let k_norm_ref = self.k_norm.as_ref().map(|rn| (&rn.weight, rn.eps));
-        let rope_ref = pool_rope.as_ref().map(|(c, s)| (c, s, false));
-        let k_pool = index_kpool_compress(&k_all, self.kpool, k_norm_ref, rope_ref)?;
-        let hw = self
-            .head_weights
-            .forward_with(h_in, mm)?
-            .try_astype(Dtype::F32)?
-            .try_reshape(&[b, tq, self.num_heads, 1])?
-            .try_transpose(&[0, 2, 1, 3])?;
-        let topk_idx = dsa_select_topk_kpool(
-            &q_idx,
-            k_pool.as_ref(),
-            &hw,
-            t_kv,
-            self.kpool,
-            self.topk,
-            self.always_select_tail,
-            offset,
-            true,
-        )?;
-        Ok((topk_idx, k_all, k_pool))
+        super::mix::indexer_select(self, h_in, prev_k, offset, rope_theta, rope_scaling, rope_end, mm)
     }
 }
 

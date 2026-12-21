@@ -6,7 +6,9 @@
 //! GPU == CPU under `ExecMode::Exact` (T2) and routing through `Prim::FastMlaAttention` under
 //! `ExecMode::Fast` (T1).
 
+mod batch_decode;
 mod mtp;
+pub(crate) use batch_decode::forward_batch_tokens_selected;
 pub use mtp::{
     DEEPSEEK2_MTP_DEFAULT_K, DeepSeek2MtpBlock, DeepSeek2MtpHead, DeepSeek2MtpState,
 };

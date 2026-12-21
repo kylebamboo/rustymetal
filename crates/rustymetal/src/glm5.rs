@@ -10,8 +10,11 @@
 
 pub mod kpool;
 pub mod mhc_t1;
+mod mix;
 pub mod model;
 pub mod mtp;
+mod batch_decode;
+pub(crate) use batch_decode::forward_batch_tokens_selected;
 pub use kpool::{
     DSA_INVALID_IDX, GLM5_DEFAULT_INDEX_KPOOL, dsa_select_topk_kpool, index_kpool_compress,
 };

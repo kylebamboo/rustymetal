@@ -6,6 +6,7 @@
 #[path = "../support/tmp_path.rs"]
 mod tmp_path;
 
+mod batch;
 mod cascade;
 mod fixture;
 mod generic;

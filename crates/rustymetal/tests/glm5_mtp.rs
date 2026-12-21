@@ -10,7 +10,7 @@ use rustymetal::gguf::{GgmlType, Gguf, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::kvcache::KvCacheConfig;
 use rustymetal::random::{DryBreakers, Key, SamplerChainParams, SamplerState};
-use rustymetal::{Device, Result};
+use rustymetal::{Array, Device, ExecMode, Result};
 
 fn f32_bytes(xs: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(xs.len() * 4);
@@ -352,5 +352,239 @@ fn glm5_mtp_reads_the_post_norm_hidden_state() -> Result<()> {
     let (a, b) = (logits.try_astype(rustymetal::Dtype::F32)?.to_vec()?, re.try_astype(rustymetal::Dtype::F32)?.to_vec()?);
     let max_diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
     assert!(max_diff < 1e-4, "LM head of the captured hidden differs from the logits by {max_diff}");
+    Ok(())
+}
+
+const FAST_PRIMS: [&str; 5] = [
+    "FastMlaAttention",
+    "FastMhcPreMix",
+    "FastMhcSinkhornPost",
+    "FastKda",
+    "FastFlashAttention",
+];
+
+fn assert_exact(roots: &[&Array]) {
+    let stats = rustymetal::graph_stats(roots);
+    for name in FAST_PRIMS {
+        assert!(!stats.iter().any(|(n, _)| n.contains(name)), "exact batch dispatched {name}: {stats:?}");
+    }
+}
+
+fn same(tag: &str, a: &Array, b: &Array) -> Result<()> {
+    assert_eq!(a.shape(), b.shape(), "{tag} shape");
+    assert_eq!(a.to_bits()?, b.to_bits()?, "{tag}");
+    Ok(())
+}
+
+fn prefix(a: &Array, axis: isize, n: usize) -> Result<Vec<u32>> {
+    let ax = usize::try_from(axis).unwrap_or(0);
+    let len = a.shape()[ax];
+    assert!(len >= n, "store axis {axis} has {len} rows, need {n}");
+    if len == n { a.to_bits() } else { a.try_slice(axis, 0, n)?.try_contiguous()?.to_bits() }
+}
+
+fn caches_full(tag: &str, a: &rustymetal::kvcache::KvCache, b: &rustymetal::kvcache::KvCache) -> Result<()> {
+    assert_eq!(a.len(), b.len(), "{tag} len");
+    for i in 0..8 {
+        match (a.mla_store(i), b.mla_store(i)) {
+            (None, None) => {}
+            (Some(x), Some(y)) => same(&format!("{tag} mla {i}"), x, y)?,
+            _ => panic!("{tag} mla layer {i} presence"),
+        }
+        match (a.linear_state(i), b.linear_state(i)) {
+            (None, None) => {}
+            (Some(x), Some(y)) => {
+                same(&format!("{tag} conv {i}"), &x.conv, &y.conv)?;
+                same(&format!("{tag} s {i}"), &x.s, &y.s)?;
+            }
+            _ => panic!("{tag} linear layer {i} presence"),
+        }
+        let (ak, ap) = a.index_stores(i);
+        let (bk, bp) = b.index_stores(i);
+        match (ak, bk) {
+            (None, None) => {}
+            (Some(x), Some(y)) => same(&format!("{tag} idxk {i}"), x, y)?,
+            _ => panic!("{tag} idx key layer {i} presence"),
+        }
+        match (ap, bp) {
+            (None, None) => {}
+            (Some(x), Some(y)) => same(&format!("{tag} idxpool {i}"), x, y)?,
+            _ => panic!("{tag} idx pool layer {i} presence"),
+        }
+    }
+    Ok(())
+}
+
+fn caches_kept(tag: &str, a: &rustymetal::kvcache::KvCache, b: &rustymetal::kvcache::KvCache) -> Result<()> {
+    assert_eq!(a.len(), b.len(), "{tag} len");
+    let n = a.len();
+    for i in 0..8 {
+        match (a.mla_store(i), b.mla_store(i)) {
+            (None, None) => {}
+            (Some(x), Some(y)) => assert_eq!(prefix(x, 2, n)?, prefix(y, 2, n)?, "{tag} mla {i}"),
+            _ => panic!("{tag} mla layer {i} presence"),
+        }
+        match (a.linear_state(i), b.linear_state(i)) {
+            (None, None) => {}
+            (Some(x), Some(y)) => {
+                same(&format!("{tag} conv {i}"), &x.conv, &y.conv)?;
+                same(&format!("{tag} s {i}"), &x.s, &y.s)?;
+            }
+            _ => panic!("{tag} linear layer {i} presence"),
+        }
+        let (ak, bk) = (a.index_stores(i).0, b.index_stores(i).0);
+        match (ak, bk) {
+            (None, None) => {}
+            (Some(x), Some(y)) => assert_eq!(prefix(x, 1, n)?, prefix(y, 1, n)?, "{tag} idxk {i}"),
+            _ => panic!("{tag} idx key layer {i} presence"),
+        }
+    }
+    Ok(())
+}
+
+fn prefill(model: &rustymetal::nn::LlamaModel, prompts: &[&[u32]]) -> Result<Vec<rustymetal::kvcache::KvCache>> {
+    let mut out = Vec::with_capacity(prompts.len());
+    for p in prompts {
+        let mut cache = model.new_cache_with(KvCacheConfig::default())?;
+        let rows = model.forward(p, &mut cache, true)?;
+        let _ = rows.to_bits()?;
+        cache.set_mtp_capture(true);
+        out.push(cache);
+    }
+    Ok(out)
+}
+
+/// B = 3, distinct offsets, ragged lengths, both `capture_spec_steps` settings, mixed
+/// `all_rows_per_slot`. Exact mode must not build a Fast MLA / mHC / KDA / flash prim.
+/// Rejection restores KDA state and the committed MLA / indexer prefix.
+#[test]
+fn glm5_ragged_batch_matches_single_slot_exact() -> Result<()> {
+    let bytes = build_synthetic_glm5_mtp_gguf(1, true, false)?;
+    let path = write_temp_gguf("glm5_mtp_batch", &bytes)?;
+    let mut model = Gguf::open(&path, Device::Gpu)?.load_model()?;
+    let _ = std::fs::remove_file(&path);
+    model.exec_mode = ExecMode::Exact;
+    assert!(model.supports_batch_decode());
+
+    let prompts: [&[u32]; 3] = [&[3, 11, 25, 7, 42], &[8, 9], &[4, 6, 8, 10, 12, 14, 16, 18]];
+    let verify: [&[u32]; 3] = [&[9, 18, 27], &[3], &[11, 22, 33, 44]];
+    let probe = [7u32];
+
+    let mixed = [false, true, false];
+    let mut batch = prefill(&model, &prompts)?;
+    let mut single = prefill(&model, &prompts)?;
+    let logits = {
+        let mut refs: Vec<&mut rustymetal::kvcache::KvCache> = batch.iter_mut().collect();
+        model.forward_batch_tokens_selected(&verify, &mut refs, false, &mixed)?
+    };
+    let mut singles = Vec::new();
+    for (s, toks) in verify.iter().enumerate() {
+        singles.push(model.forward(toks, &mut single[s], !mixed[s])?);
+    }
+    let mut hrefs = Vec::new();
+    let mut hbatch = Vec::new();
+    for (cache, src) in batch.iter_mut().zip(&mut single) {
+        hbatch.push(cache.take_mtp_hidden());
+        hrefs.push(src.take_mtp_hidden());
+    }
+    let mut roots: Vec<&Array> = vec![&logits];
+    for h in hbatch.iter().flatten() {
+        roots.push(h);
+    }
+    assert_exact(&roots);
+    let mut row = 0usize;
+    for (s, toks) in verify.iter().enumerate() {
+        let n = if mixed[s] || toks.len() == 1 { toks.len() } else { 1 };
+        same(&format!("mixed logits {s}"), &logits.try_slice(0, row, row + n)?, &singles[s])?;
+        row += n;
+        match (&hbatch[s], &hrefs[s]) {
+            (Some(a), Some(b)) => same(&format!("mixed hidden {s}"), a, b)?,
+            (None, None) => panic!("mixed hidden {s} missing"),
+            _ => panic!("mixed hidden {s} presence"),
+        }
+        caches_full(&format!("mixed cache {s}"), &batch[s], &single[s])?;
+    }
+
+    let all = [true, true, true];
+    let mut batch = prefill(&model, &prompts)?;
+    let bases: Vec<usize> = batch.iter().map(|c| c.len()).collect();
+    let mut single = prefill(&model, &prompts)?;
+    let logits = {
+        let mut refs: Vec<&mut rustymetal::kvcache::KvCache> = batch.iter_mut().collect();
+        model.forward_batch_tokens_selected(&verify, &mut refs, true, &all)?
+    };
+    let mut singles = Vec::new();
+    for (s, toks) in verify.iter().enumerate() {
+        singles.push(single[s].forward_speculative(&model, toks)?);
+    }
+    let mut hrefs = Vec::new();
+    let mut hbatch = Vec::new();
+    for (cache, src) in batch.iter_mut().zip(&mut single) {
+        hbatch.push(cache.take_mtp_hidden());
+        hrefs.push(src.take_mtp_hidden());
+    }
+    let mut roots: Vec<&Array> = vec![&logits];
+    for h in hbatch.iter().flatten() {
+        roots.push(h);
+    }
+    assert_exact(&roots);
+    let mut row = 0usize;
+    for (s, toks) in verify.iter().enumerate() {
+        same(&format!("spec logits {s}"), &logits.try_slice(0, row, row + toks.len())?, &singles[s])?;
+        row += toks.len();
+        match (&hbatch[s], &hrefs[s]) {
+            (Some(a), Some(b)) => same(&format!("spec hidden {s}"), a, b)?,
+            _ => panic!("spec hidden {s} presence"),
+        }
+        caches_full(&format!("spec cache {s}"), &batch[s], &single[s])?;
+    }
+
+    let keeps = [bases[0] + 1, bases[1] + 1, bases[2] + 2];
+    batch[0].truncate_speculative_no_eval(keeps[0])?;
+    batch[2].truncate_speculative_no_eval(keeps[2])?;
+    let kept: [&[u32]; 3] = [&verify[0][..1], verify[1], &verify[2][..2]];
+    let mut stepped = prefill(&model, &prompts)?;
+    for (s, toks) in kept.iter().enumerate() {
+        for &tok in *toks {
+            let row = model.forward(&[tok], &mut stepped[s], true)?;
+            let _ = row.to_bits()?;
+        }
+        caches_kept(&format!("rewind {s}"), &batch[s], &stepped[s])?;
+        let pb = model.forward(&probe, &mut batch[s], true)?;
+        let ps = model.forward(&probe, &mut stepped[s], true)?;
+        same(&format!("probe {s}"), &pb, &ps)?;
+    }
+    Ok(())
+}
+
+/// Multi-stream `hnorm` captures the raw `[1, m, hc, D]` streams, one slice per slot.
+#[test]
+fn glm5_ragged_batch_multistream_hidden_shape() -> Result<()> {
+    let bytes = build_synthetic_glm5_mtp_gguf(1, true, true)?;
+    let path = write_temp_gguf("glm5_mtp_batch_ms", &bytes)?;
+    let mut model = Gguf::open(&path, Device::Gpu)?.load_model()?;
+    let _ = std::fs::remove_file(&path);
+    model.exec_mode = ExecMode::Exact;
+    let prompts: [&[u32]; 2] = [&[3, 11, 25], &[8, 9, 4, 6]];
+    let verify: [&[u32]; 2] = [&[9, 18], &[11, 22, 33]];
+    let mut batch = prefill(&model, &prompts)?;
+    let flags = [true, true];
+    let logits = {
+        let mut refs: Vec<&mut rustymetal::kvcache::KvCache> = batch.iter_mut().collect();
+        model.forward_batch_tokens_selected(&verify, &mut refs, true, &flags)?
+    };
+    let mut hidden = Vec::new();
+    for cache in &mut batch {
+        hidden.push(cache.take_mtp_hidden());
+    }
+    let mut roots: Vec<&Array> = vec![&logits];
+    for h in hidden.iter().flatten() {
+        roots.push(h);
+    }
+    assert_exact(&roots);
+    for (s, toks) in verify.iter().enumerate() {
+        let h = hidden[s].as_ref().unwrap_or_else(|| panic!("multistream hidden {s} missing"));
+        assert_eq!(h.shape(), &[1, toks.len(), 4, 64], "multistream hidden {s}");
+    }
     Ok(())
 }
