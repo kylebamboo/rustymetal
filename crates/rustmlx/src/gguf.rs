@@ -33,8 +33,7 @@ compile_error!("GGUF data is read as little-endian; big-endian targets would nee
 
 use crate::filemap::FileImage;
 use crate::{Array, Device, Dtype, Error, Result};
-use std::collections::HashMap;
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 mod config;
 mod deepseek2;
@@ -169,14 +168,10 @@ impl GgmlType {
     }
 
     /// Elements per block (1 for plain types, 32 or 256 for quantised ones).
-    pub fn block_size(self) -> usize {
-        self.entry().2
-    }
+    pub fn block_size(self) -> usize { self.entry().2 }
 
     /// Bytes per block.
-    pub fn type_size(self) -> usize {
-        self.entry().3
-    }
+    pub fn type_size(self) -> usize { self.entry().3 }
 
     /// The rustmlx dtype of a plain float type (F32, F16, BF16).
     pub fn dtype(self) -> Option<Dtype> {
