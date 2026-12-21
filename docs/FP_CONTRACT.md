@@ -251,9 +251,9 @@ and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE chec
 T5 encoders, bidirectional sliding-window attention, and Unigram tokenizers: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
 [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md).
 
-## Residual-stream steering & abliteration (`reference::procrustes`, `reference::abliterate` ↔ `rustmlx::steer`, `rustmlx::abliterate`)
+## Residual-stream steering, abliteration & WSP (`reference::procrustes`, `reference::abliterate` ↔ `rustmlx::steer`, `rustmlx::abliterate`, `rustmlx::wsp`)
 
-Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md).
+Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md). Weight-space patching (WSP) Exact-tier attention/MLP/pre-MLP probes (`attention_weights_at`, `mlp_activations_at`, Gemma 4 `pre_mlp_states_at`, 256-aligned SWA slicing, streaming `max_layers_per_pass`) and T0 host `f64` acceptance guards (`rustmlx::wsp::guards`): [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md).
 
 ## Intentional bit-changing spec updates
 

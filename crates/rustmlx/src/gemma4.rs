@@ -4,8 +4,10 @@
 //! and custom pre-router MoE branch (`docs/FP_CONTRACT_GEMMA4.md`).
 
 mod batch_decode;
-pub(crate) use batch_decode::forward_batch_tokens_selected;
+mod probes;
 pub(crate) mod safetensors;
+pub(crate) use batch_decode::forward_batch_tokens_selected;
+pub(crate) use probes::{probe_attention_weights, probe_mlp_activations};
 
 use crate::inkling2::tanh_f32;
 use crate::kvcache::{KvCache, KvCacheConfig, KvDims, KvEstimate, KvUse};
@@ -72,6 +74,31 @@ pub struct Gemma4MoeBranch {
     pub post_ffw_norm_1: RmsNorm,
     /// `blk.{i}.post_ffw_norm_2.weight` (`[D]`, applied to the MoE branch).
     pub post_ffw_norm_2: RmsNorm,
+}
+
+impl Gemma4MoeBranch {
+    /// Compute top-k expert routing `(idx: U32 [T, top_k], weights: dt [T, top_k])` from the
+    /// post-attention residual `u` (NOT `h_mlp = post_attn_norm(u)`; `docs/FP_CONTRACT_WSP.md` §4).
+    pub fn route_tokens(&self, u: &Array, eps: f32, top_k: usize) -> Result<(Array, Array)> {
+        let d = u.shape().last().copied().unwrap_or(0);
+        let rows = u.size().checked_div(d).unwrap_or(0);
+        if rows == 0 || d == 0 {
+            return Err(Error::InvalidArgument(format!("Gemma4MoeBranch::route_tokens requires non-empty input, got {:?}", u.shape())));
+        }
+        let dev = u.device();
+        let dt = u.dtype();
+        let sqrt_d = reference::ops::sqrt(d as f32);
+        let unit_d_f32 = Array::scalar(1.0, dev)?.try_broadcast_to(&[d])?;
+        let inv_sqrt_d = Array::scalar(reference::ops::div(1.0, sqrt_d), dev)?;
+        let u2 = u.try_reshape(&[rows, d])?;
+        let r_in = u2
+            .try_astype(Dtype::F32)?
+            .try_rms_norm(&unit_d_f32, eps)?
+            .try_binary(&inv_sqrt_d, BinaryOp::Mul)?
+            .try_binary(&self.router_scale, BinaryOp::Mul)?;
+        let logits = self.router.forward_with(&r_in, MatmulImpl::Exact)?;
+        route(&logits, top_k, true, dt)
+    }
 }
 
 /// Per-layer Gemma 4 norms, optional MoE branch, and optional output scalar beyond [`crate::nn::Block`].
@@ -188,7 +215,7 @@ pub(crate) fn forward_hidden(
     Ok(forward_hidden_tapped(model, g4, tokens, b, cache, rope_len, None)?.0)
 }
 
-/// Gemma 4 decoder hidden forward with optional `(stop_at, tap_mask)` residual tapping.
+/// Gemma 4 decoder hidden forward with optional `(stop_at, tap_mask, pre_mlp)` residual tapping.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_hidden_tapped(
     model: &LlamaModel,
@@ -197,7 +224,7 @@ pub(crate) fn forward_hidden_tapped(
     b: usize,
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
-    tap: Option<(usize, &[bool])>,
+    tap: Option<(usize, &[bool], bool)>,
 ) -> Result<(Array, Vec<Option<Array>>)> {
     let has_swa = g4.config.sliding_window > 0 && g4.config.is_swa.iter().any(|&s| s);
     let any_large_hd = g4.layers.iter().any(|l| l.head_dim > 256);
@@ -215,7 +242,7 @@ pub(crate) fn forward_hidden_tapped(
     if g4.layers.len() != n || g4.config.is_swa.len() != n {
         return Err(Error::Internal("Gemma 4 extra layer count mismatch".into()));
     }
-    let stop_at = tap.map_or(n.saturating_sub(1), |(s, _)| s);
+    let (stop_at, pre_mlp) = tap.map_or((n.saturating_sub(1), false), |(s, _, pm)| (s, pm));
     let offset = cache.as_deref().map_or(0, KvCache::len);
     let need = offset + t;
     let dev = model.device;
@@ -273,7 +300,7 @@ pub(crate) fn forward_hidden_tapped(
     let mut captured: Vec<Option<Array>> = vec![None; n];
     steer::check(&model.steer, n, b)?;
     let add = |a: &Array, b: &Array| a.try_binary(b, BinaryOp::Add);
-    let mm = model.effective_matmul();
+    let mm = if pre_mlp { MatmulImpl::Exact } else { model.effective_matmul() };
 
     for (i, (layer, gl)) in model.layers.iter().zip(&g4.layers).enumerate().take(stop_at + 1) {
         let lora_ad = model.active_adapter();
@@ -336,14 +363,30 @@ pub(crate) fn forward_hidden_tapped(
         let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
         // `u = x + post_attn_norm(yo)` and the dense branch's pre-FFN norm of `u`: one fused dispatch on a
         // decode row in the Fast tier (the norm pair Muse-Glimmer uses), else the separate ops
-        let (u, h_mlp) = match crate::muse::norm_pair(model, &yo, &gl.post_attn_norm, &x, &layer.post_attn_norm)? {
-            Some(p) => p,
-            None => {
-                let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
-                let h = layer.post_attn_norm.forward(&u)?;
-                (u, h)
+        let (u, h_mlp) = if pre_mlp {
+            let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
+            let h = layer.post_attn_norm.forward(&u)?;
+            (u, h)
+        } else {
+            match crate::muse::norm_pair(model, &yo, &gl.post_attn_norm, &x, &layer.post_attn_norm)? {
+                Some(p) => p,
+                None => {
+                    let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
+                    let h = layer.post_attn_norm.forward(&u)?;
+                    (u, h)
+                }
             }
         };
+        if pre_mlp {
+            if let Some((_, mask, _)) = tap
+                && mask[i]
+            {
+                captured[i] = Some(h_mlp.try_reshape(&[b * t, c.hidden_size])?);
+            }
+            if i == stop_at {
+                break;
+            }
+        }
 
         // Dense GeGLU branch (Block.mlp)
         let FeedForward::Dense(mlp) = &layer.mlp else {
@@ -377,7 +420,7 @@ pub(crate) fn forward_hidden_tapped(
             z = z.try_astype(Dtype::F32)?.try_binary(ls, BinaryOp::Mul)?.try_astype(dt)?;
         }
         x = steer::hook(&model.steer, i, z, offset, end as usize)?;
-        if let Some((_, mask)) = tap
+        if let Some((_, mask, false)) = tap
             && mask[i]
         {
             captured[i] = Some(x.try_reshape(&[b * t, c.hidden_size])?);
@@ -390,7 +433,7 @@ pub(crate) fn forward_hidden_tapped(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_gemma4_moe(
+pub(super) fn run_gemma4_moe_pre_down(
     moe: &Gemma4MoeBranch,
     u: &Array,
     rows: usize,
@@ -400,7 +443,7 @@ pub(super) fn run_gemma4_moe(
     unit_d_f32: &Array,
     inv_sqrt_d: &Array,
     mm: MatmulImpl,
-) -> Result<Array> {
+) -> Result<(Array, Array, Array)> {
     let dt = u.dtype();
     let u2 = u.try_reshape(&[rows, d])?;
     // Router operates on post-attention residual `u` in f32 (docs/FP_CONTRACT_GEMMA4.md §3.2 step 2)
@@ -421,19 +464,50 @@ pub(super) fn run_gemma4_moe(
             geglu(&g_exp, &u_exp)?
         }
     };
-    let mut d_exp = moe.down_exps.forward_with(&a_exp, &idx, mm)?;
+    Ok((idx, w_route, a_exp))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_gemma4_moe_down(
+    moe: &Gemma4MoeBranch,
+    u: &Array,
+    idx: &Array,
+    w_route: &Array,
+    a_exp: &Array,
+    rows: usize,
+    top_k: usize,
+    mm: MatmulImpl,
+) -> Result<Array> {
+    let dt = u.dtype();
+    let mut d_exp = moe.down_exps.forward_with(a_exp, idx, mm)?;
     if let Some(ds) = &moe.down_exps_scale {
         let idx_flat = idx.try_reshape(&[rows * top_k])?;
         let s_exp = ds.try_reshape(&[ds.size(), 1])?.try_take_rows(&idx_flat)?.try_reshape(&[rows, top_k, 1])?;
         d_exp = d_exp.try_astype(Dtype::F32)?.try_binary(&s_exp, BinaryOp::Mul)?.try_astype(dt)?;
     }
-    let combined = combine(&w_route, &d_exp)?;
+    let combined = combine(w_route, &d_exp)?;
     moe.post_ffw_norm_2.forward(&combined)?.try_reshape(u.shape())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_gemma4_moe(
+    moe: &Gemma4MoeBranch,
+    u: &Array,
+    rows: usize,
+    d: usize,
+    eps: f32,
+    top_k: usize,
+    unit_d_f32: &Array,
+    inv_sqrt_d: &Array,
+    mm: MatmulImpl,
+) -> Result<Array> {
+    let (idx, w_route, a_exp) = run_gemma4_moe_pre_down(moe, u, rows, d, eps, top_k, unit_d_f32, inv_sqrt_d, mm)?;
+    finish_gemma4_moe_down(moe, u, &idx, &w_route, &a_exp, rows, top_k, mm)
 }
 
 /// The chunk-relative `[start, end)` of each image in `tokens`; an image must lie wholly inside
 /// one forward (its rows attend to each other in both directions).
-fn image_spans(model: &LlamaModel, tokens: &[u32]) -> Result<Vec<(usize, usize)>> {
+pub(super) fn image_spans(model: &LlamaModel, tokens: &[u32]) -> Result<Vec<(usize, usize)>> {
     let mut v = Vec::new();
     for (a, e, h) in crate::vision::media::image_runs(tokens)? {
         let n = model.media.as_ref().ok_or_else(|| Error::InvalidArgument(crate::vision::media::NO_PROJECTOR.into()))?.get(h)?.n_tokens();

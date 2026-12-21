@@ -142,3 +142,191 @@ fn moe_forward_adapted(
     }
     out.try_reshape(x.shape())
 }
+
+/// Exact-tier feed-forward for WSP probes (`docs/FP_CONTRACT_WSP.md` §3): forces `MatmulImpl::Exact`,
+/// skips `try_fast_gguf_act`, optionally captures the exact pre-`down` activation (post-SwiGLU,
+/// post gate/up adapters, post IA³ `scale_input` / `scale_input_gathered`), and skips `down` /
+/// `combine` / shared-down when `stop_here` is true.
+pub(crate) fn feed_forward_probed(
+    model: &LlamaModel,
+    i: usize,
+    layer: &Block,
+    h: &Array,
+    capture: bool,
+    stop_here: bool,
+    token_positions: Option<&[usize]>,
+) -> Result<(Option<Array>, Option<crate::steer::MlpActivationTap>)> {
+    use crate::steer::{MlpActivationKind, MlpActivationTap};
+    use Module as M;
+    let mm = MatmulImpl::Exact;
+    let lora_ad = model.active_adapter();
+    let lora = |m: M| lora_ad.get(i, m);
+    match &layer.mlp {
+        FeedForward::Dense(mlp) => {
+            let gu = adapt_all(mlp.gate_up.forward_with(h, mm)?, h, &[lora(M::Gate), lora(M::Up)])?;
+            let [g, u] = gu.as_slice() else {
+                return Err(Error::Internal("gate_up yields two outputs".into()));
+            };
+            let s = Array::try_swiglu(g, u)?;
+            let down_l = lora(M::Down);
+            let act = scale_input(&s, down_l)?;
+            let tap = if capture {
+                let i_dim = act.shape().last().copied().unwrap_or(0);
+                let rows = act.size().checked_div(i_dim).unwrap_or(0);
+                let act2 = act.try_reshape(&[rows, i_dim])?;
+                let gathered = crate::steer::gather_leading_rows(&act2, token_positions)?;
+                Some(MlpActivationTap { layer: i, kind: MlpActivationKind::Dense { act: gathered } })
+            } else {
+                None
+            };
+            if stop_here {
+                return Ok((None, tap));
+            }
+            let yd = match down_l {
+                Some(l) => {
+                    let y = mlp.down.forward_with(&act, mm)?;
+                    l.apply(&act.try_astype(Dtype::F32)?, &y)?
+                }
+                None => mlp.down.forward_with(&act, mm)?,
+            };
+            Ok((Some(yd), tap))
+        }
+        FeedForward::Moe(moe) => moe_forward_probed(
+            moe,
+            i,
+            h,
+            [lora(M::Gate), lora(M::Up), lora(M::Down)],
+            [lora(M::SharedGate), lora(M::SharedUp), lora(M::SharedDown)],
+            capture,
+            stop_here,
+            token_positions,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_forward_probed(
+    moe: &crate::moe::SparseMoe,
+    layer_idx: usize,
+    x: &Array,
+    [gate_l, up_l, down_l]: [Option<&LoraLayer>; 3],
+    [sh_gate_l, sh_up_l, sh_down_l]: [Option<&LoraLayer>; 3],
+    capture: bool,
+    stop_here: bool,
+    token_positions: Option<&[usize]>,
+) -> Result<(Option<Array>, Option<crate::steer::MlpActivationTap>)> {
+    use crate::steer::{MlpActivationKind, MlpActivationTap};
+    let mm = MatmulImpl::Exact;
+    let d = x.shape().last().copied().unwrap_or(0);
+    let t = x.size().checked_div(d).unwrap_or(0);
+    let h = x.try_reshape(&[t, d])?;
+    let dt = h.dtype();
+    let logits = moe.router.forward_with(&h, mm)?;
+    let (idx, w, hb) = if moe.sigmoid_pre_input {
+        let l32 = logits.try_astype(Dtype::F32)?;
+        let idx = l32.try_top_k(moe.top_k)?;
+        let w = crate::moe::sigmoid(&l32.try_gather_last(&idx)?, dt)?;
+        let hb = h
+            .try_reshape(&[t, 1, d])?
+            .try_broadcast_to(&[t, moe.top_k, d])?
+            .try_binary(&w.try_reshape(&[t, moe.top_k, 1])?, BinaryOp::Mul)?;
+        (idx, w, hb)
+    } else if moe.v3_routing.is_active() || moe.exp_probs_b.is_some() {
+        let (idx, w) = crate::moe::route_v3(
+            &logits,
+            moe.top_k,
+            moe.norm_topk_prob,
+            &moe.v3_routing,
+            moe.exp_probs_b.as_ref(),
+            dt,
+        )?;
+        let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?;
+        (idx, w, hb)
+    } else {
+        let (idx, w) = crate::moe::route(&logits, moe.top_k, moe.norm_topk_prob, dt)?;
+        let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?;
+        (idx, w, hb)
+    };
+    let a = if gate_l.is_none() && up_l.is_none() {
+        match (&moe.gate, &moe.up) {
+            (crate::moe::Experts::Gguf { w: g }, crate::moe::Experts::Gguf { w: u }) => {
+                mm.gather_gguf_swiglu(&hb, &idx, g, u)?
+            }
+            (
+                crate::moe::Experts::Quantized { wq: gq, scales: gs, biases: gb, group: gg, bits: gbits },
+                crate::moe::Experts::Quantized { wq: uq, scales: us, biases: ub, group: ug, bits: ubits },
+            ) => hb.try_gather_q_swiglu(&idx, (gq, gs, gb, *gg, *gbits), (uq, us, ub, *ug, *ubits))?,
+            _ => Array::try_swiglu(&moe.gate.forward_with(&hb, &idx, mm)?, &moe.up.forward_with(&hb, &idx, mm)?)?,
+        }
+    } else {
+        let g_base = moe.gate.forward_with(&hb, &idx, mm)?;
+        let u_base = moe.up.forward_with(&hb, &idx, mm)?;
+        let gu = adapt_gathered_all(vec![g_base, u_base], &hb, &idx, &[gate_l, up_l])?;
+        let [g, u] = gu.as_slice() else {
+            return Err(Error::Internal("expert gate_up yields two outputs".into()));
+        };
+        Array::try_swiglu(g, u)?
+    };
+    let a_in = scale_input_gathered(&a, &idx, down_l)?;
+    let sh_act = match &moe.shared {
+        Some(s) => {
+            let gu = adapt_all(s.mlp.gate_up.forward_with(&h, mm)?, &h, &[sh_gate_l, sh_up_l])?;
+            let [sg, su] = gu.as_slice() else {
+                return Err(Error::Internal("shared gate_up yields two outputs".into()));
+            };
+            let sa = Array::try_swiglu(sg, su)?;
+            Some(scale_input(&sa, sh_down_l)?)
+        }
+        None => None,
+    };
+    let tap = if capture {
+        let idx_t = crate::steer::gather_leading_rows(&idx, token_positions)?;
+        let w_t = crate::steer::gather_leading_rows(&w, token_positions)?;
+        let a_t = crate::steer::gather_leading_rows(&a_in, token_positions)?;
+        let sh_t = match &sh_act {
+            Some(sa) => Some(crate::steer::gather_leading_rows(sa, token_positions)?),
+            None => None,
+        };
+        Some(MlpActivationTap {
+            layer: layer_idx,
+            kind: MlpActivationKind::Moe { idx: idx_t, weights: w_t, expert_act: a_t, shared_act: sh_t },
+        })
+    } else {
+        None
+    };
+    if stop_here {
+        return Ok((None, tap));
+    }
+    let y_base = moe.down.forward_with(&a_in, &idx, mm)?;
+    let y = if down_l.is_some() {
+        let [y] = adapt_gathered_all(vec![y_base], &a_in, &idx, &[down_l])?
+            .try_into()
+            .map_err(|_| Error::Internal("expert down yields one output".into()))?;
+        y
+    } else {
+        y_base
+    };
+    let mut out = if moe.sigmoid_pre_input {
+        let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
+        for s in 1..moe.top_k {
+            acc = acc.try_binary(&y.try_slice(1, s, s + 1)?.try_reshape(&[t, d])?, BinaryOp::Add)?;
+        }
+        acc
+    } else {
+        crate::moe::combine(&w, &y)?
+    };
+    if let (Some(s), Some(sa_in)) = (&moe.shared, sh_act) {
+        let mut sh = match sh_down_l {
+            Some(l) => {
+                let y = s.mlp.down.forward_with(&sa_in, mm)?;
+                l.apply(&sa_in.try_astype(Dtype::F32)?, &y)?
+            }
+            None => s.mlp.down.forward_with(&sa_in, mm)?,
+        };
+        if let Some(g) = &s.gate {
+            sh = crate::moe::sigmoid(&g.forward_with(&h, mm)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
+        }
+        out = out.try_binary(&sh, BinaryOp::Add)?;
+    }
+    Ok((Some(out.try_reshape(x.shape())?), tap))
+}

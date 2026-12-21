@@ -76,8 +76,10 @@ impl LlamaModel {
     }
 
     /// Cacheless collection of pre-MLP normed hidden states (`post_attn_norm(x_mid)`) at `layers`
-    /// (each `[T, hidden]`), with early exit after `max(layers)`. Used by MoE routing probes.
-    pub(crate) fn pre_mlp_states_at(&self, tokens: &[u32], layers: &[usize]) -> Result<Vec<Array>> {
+    /// (each `[T, hidden]`), with early exit after `max(layers)`. Used by MoE & WSP routing probes.
+    /// On Gemma 4, returns `h_mlp = layer.post_attn_norm(u)` (dense FFN input; MoE routing reads
+    /// post-attention residual `u` via [`LlamaModel::mlp_activations_at`] or `Gemma4MoeBranch::route_tokens`).
+    pub fn pre_mlp_states_at(&self, tokens: &[u32], layers: &[usize]) -> Result<Vec<Array>> {
         self.check_tappable()?;
         if tokens.is_empty() { return Err(inv("pre_mlp_states_at needs at least one token")); }
         if layers.is_empty() { return Ok(vec![]); }
@@ -176,9 +178,9 @@ impl LlamaModel {
         if let Some(ad) = &self.adapter {
             ad.check_model(self)?;
         }
-        if pre_mlp && (self.muse.is_some() || self.gemma4.is_some()) {
-            // those forwards only capture the post-block residual
-            return Err(Error::Unsupported("pre-MLP residual taps (MoE routing probes) are not supported on Muse or Gemma 4 models".into()));
+        if pre_mlp && self.muse.is_some() {
+            // Muse's forward only captures the post-block residual
+            return Err(Error::Unsupported("pre-MLP residual taps (MoE routing probes) are not supported on Muse models".into()));
         }
         if pre_mlp && self.gpt_oss.is_some() {
             // `SparseMoe::route_tokens` does not reproduce gpt-oss's softmax-over-selected routing
@@ -194,7 +196,7 @@ impl LlamaModel {
             return crate::muse::forward_hidden_tapped(self, mu, tokens, 1, cache, rope_len, Some((stop_at, tap_mask)));
         }
         if let Some(g4) = &self.gemma4 {
-            return crate::gemma4::forward_hidden_tapped(self, g4, tokens, 1, cache, rope_len, Some((stop_at, tap_mask)));
+            return crate::gemma4::forward_hidden_tapped(self, g4, tokens, 1, cache, rope_len, Some((stop_at, tap_mask, pre_mlp)));
         }
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
@@ -208,6 +210,7 @@ impl LlamaModel {
         let mut captured: Vec<Option<Array>> = vec![None; self.layers.len()];
         check(&self.steer, self.layers.len(), 1)?;
         let add = |a: &Array, b: &Array| a.try_binary(b, BinaryOp::Add);
+        let mm = if pre_mlp { crate::MatmulImpl::Exact } else { self.effective_matmul() };
         for (i, layer) in self.layers.iter().enumerate().take(stop_at + 1) {
             let lora = |m: crate::lora::Module| self.adapter.as_ref().and_then(|ad| ad.get(i, m));
             use crate::lora::Module as M;
@@ -216,16 +219,23 @@ impl LlamaModel {
                 Mixer::Linear(la) => {
                     let prev = cache.as_deref().and_then(|c| c.linear_state(i)).cloned();
                     let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
-                    let (y, st) = la.forward_adapted_with(&h, prev.as_ref(), &ads, self.effective_matmul())?;
+                    let (y, st) = la.forward_adapted_with(&h, prev.as_ref(), &ads, mm)?;
                     if cache.is_some() { new_kv.push(None); new_lin.push(Some(st)); }
                     let x = add(&x, &y)?;
                     let hm = layer.post_attn_norm.forward(&x)?;
                     if pre_mlp && tap_mask[i] { captured[i] = Some(hm.try_reshape(&[t, c.hidden_size])?); }
                     if pre_mlp && i == stop_at { break; }
-                    add(&x, &crate::lora::feed_forward(self, i, layer, &hm)?)?
+                    let yd = if pre_mlp {
+                        crate::lora::feed_forward_probed(self, i, layer, &hm, false, false, None)?
+                            .0
+                            .ok_or_else(|| Error::Internal("missing FFN output".into()))?
+                    } else {
+                        crate::lora::feed_forward(self, i, layer, &hm)?
+                    };
+                    add(&x, &yd)?
                 }
                 Mixer::Attention(a) => {
-                    let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, self.effective_matmul())?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+                    let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, mm)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
                     let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("qkv yields three outputs".into())) };
                     let (yq, gate) = if a.output_gate {
                         let qg = yq.try_reshape(&[1, t, c.num_heads, 2 * c.head_dim])?;
@@ -248,12 +258,18 @@ impl LlamaModel {
                         Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
                         None => o,
                     };
-                    let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), self.effective_matmul())?;
+                    let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
                     let x = add(&x, &yo)?;
                     let hm = layer.post_attn_norm.forward(&x)?;
                     if pre_mlp && tap_mask[i] { captured[i] = Some(hm.try_reshape(&[t, c.hidden_size])?); }
                     if pre_mlp && i == stop_at { break; }
-                    let yd = crate::lora::feed_forward(self, i, layer, &hm)?;
+                    let yd = if pre_mlp {
+                        crate::lora::feed_forward_probed(self, i, layer, &hm, false, false, None)?
+                            .0
+                            .ok_or_else(|| Error::Internal("missing FFN output".into()))?
+                    } else {
+                        crate::lora::feed_forward(self, i, layer, &hm)?
+                    };
                     add(&x, &yd)?
                 }
             };
