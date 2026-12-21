@@ -3,7 +3,7 @@
 
   scripts/bench_router_contention.py [--out FILE] [--bin PATH] [--allow-dirty] [--skip-idle-check]
 
-Runs `rustmlx serve` with a small model and a large model in one router process and, for every
+Runs `rustymetal serve` with a small model and a large model in one router process and, for every
 large-model `prefill_chunk` in `256, 512, 1024, 2048` (3 repeats each), measures:
 
   1. solo small-model decode tok/s,
@@ -17,35 +17,20 @@ memory_bytes, macOS (`sw_vers`), binary stamp, config and the per-chunk measurem
 Guards:
 - A dirty git working tree is refused (exit 2, `refusing to benchmark dirty working tree`);
   `--allow-dirty` permits it for dev runs.
-- The `rustmlx` binary is verified against the checked-out `HEAD` commit: `--bin PATH` must be
-  stamped (`<path>.commit` or `<target-dir>/rustmlx-commit`) or live in a commit-tagged path;
-  without `--bin` the script builds `rustmlx` into `<repo>/target/bench-router-contention/<commit>`
+- The `rustymetal` binary is verified against the checked-out `HEAD` commit: `--bin PATH` must be
+  stamped (`<path>.commit` or `<target-dir>/rustymetal-commit`) or live in a commit-tagged path;
+  without `--bin` the script builds `rustymetal` into `<repo>/target/bench-router-contention/<commit>`
   (with its stamp) and reuses that build. A shared, unverified `target/release` binary is refused.
-- The machine must be idle (no other `rustmlx`/`llama-server` process, 1-min load average at most
+- The machine must be idle (no other `rustymetal`/`llama-server` process, 1-min load average at most
   `BENCH_MAX_LOAD_AVG`, default 4.0) unless `--skip-idle-check` is given.
 
 Options: `--small-model NAME|PATH` (default `qwen3-8b`), `--large-model NAME|PATH` (default `qwen4`),
 `--chunks 256,512,1024,2048`, `--repeats 3`, `--tokens 512` (small-model decode length),
 `--prompt-tokens 4096` (large-model prompt length), `--threshold-ms 50.0`, `--timeout 600`.
 """
-import contextlib
-import errno
-import http.client
-import json
-import math
-import os
-import re
-import shutil
-import signal
-import socket
-import statistics
-import subprocess
-import sys
-import tempfile
-import threading
-import time
+import contextlib, errno, http.client, json, math, os, re, shutil, signal, socket, statistics, subprocess, sys, tempfile, threading, time
 
-SCHEMA = "rustmlx-router-contention-v1"
+SCHEMA = "rustymetal-router-contention-v1"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.expanduser("~/models")
 MODELS = {
@@ -55,46 +40,35 @@ MODELS = {
     "mistral-small4": "Mistral-Small-4-GGUF/mistralai_Mistral-Small-4-119B-2603-Q4_K_M-00001-of-00002.gguf",
 }
 DEFAULT_SMALL, DEFAULT_LARGE = "qwen3-8b", "qwen4"
-CHUNKS = [256, 512, 1024, 2048]
-REPEATS = 3
-SMALL_TOKENS = 512
-LARGE_PROMPT_TOKENS = 4096
-STALL_THRESHOLD_MS = 50.0
+CHUNKS, REPEATS, SMALL_TOKENS, LARGE_PROMPT_TOKENS = [256, 512, 1024, 2048], 3, 512, 4096
+STALL_THRESHOLD_MS, OVERLAP_DELAY_S = 50.0, 0.1
 LOAD_AVG_MAX = float(os.environ.get("BENCH_MAX_LOAD_AVG", "4.0"))
-STAMP_NAME = "rustmlx-commit"
-TARGET_SUBDIR = "bench-router-contention"
-OVERLAP_DELAY_S = 0.1
+STAMP_NAME, TARGET_SUBDIR = "rustymetal-commit", "bench-router-contention"
 SMALL_PROMPT = ("Explain, step by step and in plain words, how a transformer language model turns a "
                 "prompt into text.\n\n")
 PROMPT_UNIT = ("The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. "
                "How vexingly quick daft zebras jump. ")
-
 
 def refuse(message):
     """Print `message` to stderr and exit 2 (the refusal code pinned for the benchmark guards)."""
     print(message, file=sys.stderr)
     sys.exit(2)
 
-
 def sh(*cmd):
     r = subprocess.run(cmd, capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else ""
-
 
 def model_path(name):
     p = MODELS.get(name)
     return os.path.join(HOME, p) if p else os.path.expanduser(name)
 
-
 # --- git guards -------------------------------------------------------------------------------
-
 
 def tree_status(root):
     r = subprocess.run(["git", "-C", root, "status", "--porcelain"], capture_output=True, text=True)
     if r.returncode != 0:
         refuse(f"git status failed in {root}: {r.stderr.strip()}")
     return [line for line in r.stdout.splitlines() if line.strip()]
-
 
 def require_clean_tree(root, allow_dirty=False):
     dirty = tree_status(root)
@@ -104,26 +78,22 @@ def require_clean_tree(root, allow_dirty=False):
         print("warning: benchmarking a dirty working tree (--allow-dirty):\n" + "\n".join(dirty), file=sys.stderr)
     return dirty
 
-
 def git_head(root):
     r = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True)
     if r.returncode != 0 or not r.stdout.strip():
         refuse(f"cannot resolve HEAD in {root}: {r.stderr.strip()}")
     return r.stdout.strip()
 
-
 def git_branch(root):
     r = subprocess.run(["git", "-C", root, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else ""
 
-
 # --- idle-machine check -----------------------------------------------------------------------
 
-ACTIVE_RE = re.compile(r"(?:^|/|\s)(rustmlx|llama-server)(?:\s|$)")
-
+ACTIVE_RE = re.compile(r"(?:^|/|\s)(rustymetal|llama-server)(?:\s|$)")
 
 def parse_active_processes(ps_text, self_pid=None):
-    """Other `rustmlx` / `llama-server` processes from `ps -Ao pid=,pcpu=,command=` output."""
+    """Other `rustymetal` / `llama-server` processes from `ps -Ao pid=,pcpu=,command=` output."""
     hits = []
     for line in ps_text.splitlines():
         parts = line.split(None, 2)
@@ -138,20 +108,17 @@ def parse_active_processes(ps_text, self_pid=None):
             hits.append(line.strip()[:160])
     return hits
 
-
 def active_processes():
     out = subprocess.run(["ps", "-Ao", "pid=,pcpu=,command="], capture_output=True, text=True).stdout
     return parse_active_processes(out, self_pid=os.getpid())
-
 
 def idle_problems(load1, procs, max_load=LOAD_AVG_MAX):
     problems = []
     if load1 > max_load:
         problems.append(f"1-min load average {load1:.2f} > {max_load:.2f}")
     if procs:
-        problems.append("active rustmlx/llama-server processes: " + " | ".join(procs))
+        problems.append("active rustymetal/llama-server processes: " + " | ".join(procs))
     return problems
-
 
 def require_idle(skip=False, max_load=None):
     if skip:
@@ -164,9 +131,7 @@ def require_idle(skip=False, max_load=None):
         refuse("refusing to benchmark on a busy machine: " + "; ".join(problems) + " (use --skip-idle-check to override)")
     return {"skipped": False, "load1": load1, "max_load": max_load}
 
-
 # --- binary commit verification ---------------------------------------------------------------
-
 
 def commit_matches(recorded, head):
     recorded, head = recorded.strip().lower(), head.strip().lower()
@@ -174,10 +139,9 @@ def commit_matches(recorded, head):
         return False
     return recorded == head or (len(recorded) >= 7 and head.startswith(recorded))
 
-
 def binary_commit(binary):
-    """Commit recorded beside `binary`: `<binary>.commit`, or `<target>/rustmlx-commit` for a
-    binary at `<target>/release/rustmlx`; None when neither exists."""
+    """Commit recorded beside `binary`: `<binary>.commit`, or `<target>/rustymetal-commit` for a
+    binary at `<target>/release/rustymetal`; None when neither exists."""
     parent = os.path.dirname(os.path.dirname(os.path.abspath(binary)))
     for stamp in (binary + ".commit", os.path.join(parent, STAMP_NAME)):
         try:
@@ -189,25 +153,22 @@ def binary_commit(binary):
             return text
     return None
 
-
 def verify_binary(binary, head):
     """Accept `binary` only when its commit stamp or commit-tagged path matches `head`."""
     if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
-        refuse(f"rustmlx binary is missing or not executable: {binary}")
+        refuse(f"rustymetal binary is missing or not executable: {binary}")
     recorded = binary_commit(binary)
     if recorded is not None:
         if not commit_matches(recorded, head):
-            refuse(f"refusing to benchmark unverified rustmlx binary {binary}: stamp {recorded[:12]} != HEAD {head[:12]}")
+            refuse(f"refusing to benchmark unverified rustymetal binary {binary}: stamp {recorded[:12]} != HEAD {head[:12]}")
         return head
     if head[:7] in os.path.abspath(binary):
         return head
-    refuse(f"refusing to benchmark unverified rustmlx binary {binary}: no commit stamp matching HEAD {head[:12]} "
+    refuse(f"refusing to benchmark unverified rustymetal binary {binary}: no commit stamp matching HEAD {head[:12]} "
            f"(pass --bin from a commit-tagged build, or omit --bin to build into target/{TARGET_SUBDIR}/<commit>)")
-
 
 def bench_target_dir(root, head):
     return os.path.join(root, "target", TARGET_SUBDIR, head)
-
 
 def ensure_binary(root, head, bin_path=None):
     """`--bin PATH` verified against HEAD, else build into a commit-tagged target dir and reuse it."""
@@ -215,7 +176,7 @@ def ensure_binary(root, head, bin_path=None):
         binary = os.path.abspath(os.path.expanduser(bin_path))
         return {"path": binary, "commit": verify_binary(binary, head), "built": False}
     target = bench_target_dir(root, head)
-    binary = os.path.join(target, "release", "rustmlx")
+    binary = os.path.join(target, "release", "rustymetal")
     stamp = os.path.join(target, STAMP_NAME)
     if os.path.isfile(binary) and os.access(binary, os.X_OK):
         try:
@@ -224,17 +185,16 @@ def ensure_binary(root, head, bin_path=None):
                     return {"path": binary, "commit": head, "built": False}
         except OSError:
             pass
-    print(f"building rustmlx at {head[:12]} into {target} ...", flush=True)
+    print(f"building rustymetal at {head[:12]} into {target} ...", flush=True)
     env = dict(os.environ)
     env.pop("CARGO_TARGET_DIR", None)  # the commit-tagged --target-dir is the build location
-    r = subprocess.run(["cargo", "build", "--release", "--bin", "rustmlx", "--target-dir", target], cwd=root, env=env)
+    r = subprocess.run(["cargo", "build", "--release", "--bin", "rustymetal", "--target-dir", target], cwd=root, env=env)
     if r.returncode != 0 or not os.path.isfile(binary):
         sys.exit(f"cargo build failed (exit {r.returncode}); refusing to benchmark without a verified binary")
     os.makedirs(target, exist_ok=True)
     with open(stamp, "w") as f:
         f.write(head + "\n")
     return {"path": binary, "commit": head, "built": True}
-
 
 def parse_sw_vers(text):
     ver = re.search(r"ProductVersion:\s*(\S+)", text)
@@ -243,19 +203,12 @@ def parse_sw_vers(text):
         return ""
     return f"{ver[1]} ({build[1]})" if build else ver[1]
 
-
 def machine_info(head):
     mem = sh("sysctl", "-n", "hw.memsize")
-    return {
-        "commit": head,
-        "cpu": sh("sysctl", "-n", "machdep.cpu.brand_string"),
-        "memory_bytes": int(mem) if mem.isdigit() else None,
-        "macos": parse_sw_vers(sh("sw_vers")),
-    }
-
+    return {"commit": head, "cpu": sh("sysctl", "-n", "machdep.cpu.brand_string"),
+            "memory_bytes": int(mem) if mem.isdigit() else None, "macos": parse_sw_vers(sh("sw_vers"))}
 
 # --- stall extraction and statistics ----------------------------------------------------------
-
 
 def p95_ms(durations):
     """Nearest-rank 95th percentile; 0.0 when there are no stalls."""
@@ -263,7 +216,6 @@ def p95_ms(durations):
         return 0.0
     ordered = sorted(durations)
     return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
-
 
 def stalls_from_arrivals(arrivals, threshold_ms=STALL_THRESHOLD_MS):
     """Every inter-token gap strictly `> threshold_ms`, in chronological (arrival) order."""
@@ -274,24 +226,16 @@ def stalls_from_arrivals(arrivals, threshold_ms=STALL_THRESHOLD_MS):
             events.append({"timestamp": arrivals[i + 1], "token_index": i + 1, "duration_ms": duration_ms})
     return events
 
-
 def stall_summary(events, threshold_ms=STALL_THRESHOLD_MS):
     durations = [e["duration_ms"] for e in events]
-    return {
-        "threshold_ms": threshold_ms,
-        "count": len(events),
-        "max_ms": max(durations) if durations else 0.0,
-        "p95_ms": p95_ms(durations),
-        "events": list(events),
-    }
-
+    return {"threshold_ms": threshold_ms, "count": len(events), "max_ms": max(durations) if durations else 0.0,
+            "p95_ms": p95_ms(durations), "events": list(events)}
 
 def stats(xs):
     xs = [x for x in xs if x is not None]
     if not xs:
         return {"n": 0, "median": 0.0, "min": 0.0, "max": 0.0}
     return {"n": len(xs), "median": statistics.median(xs), "min": min(xs), "max": max(xs)}
-
 
 def stream_stats(t0, arrivals):
     """TTFT, steady-state decode tok/s (first to last token) and wall time of one stream."""
@@ -302,9 +246,7 @@ def stream_stats(t0, arrivals):
     return {"tokens": n, "ttft_ms": ttft_ms, "decode_s": decode_s, "decode_tok_s": tok_s,
             "wall_s": arrivals[-1] - t0 if n else None}
 
-
 # --- HTTP / streaming -------------------------------------------------------------------------
-
 
 def http_json(port, path, body=None, timeout=120):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -318,13 +260,11 @@ def http_json(port, path, body=None, timeout=120):
     finally:
         conn.close()
 
-
 def token_count(port, model, text):
     status, data = http_json(port, "/tokenize", {"model": model, "content": text})
     if status != 200:
         raise RuntimeError(f"/tokenize failed ({status}): {data[:300]}")
     return len(json.loads(data)["tokens"])
-
 
 def calibrate_prompt(port, model, target_tokens, unit=PROMPT_UNIT):
     """Smallest repeat count of `unit` whose tokenised text reaches `target_tokens`."""
@@ -343,7 +283,6 @@ def calibrate_prompt(port, model, target_tokens, unit=PROMPT_UNIT):
     text = unit * lo
     return text, token_count(port, model, text)
 
-
 def usage_fields(usage):
     details = usage.get("prompt_tokens_details") or {}
     out = {}
@@ -353,7 +292,6 @@ def usage_fields(usage):
         if val is not None:
             out[key] = val
     return out
-
 
 def stream_completion(port, body, timeout=600):
     """POST `/v1/completions` with stream=true. Returns `(t0, arrivals, usage)` where `arrivals`
@@ -390,16 +328,13 @@ def stream_completion(port, body, timeout=600):
         conn.close()
     return t0, arrivals, usage
 
-
 def small_body(model, prompt, tokens):
     return {"model": model, "prompt": prompt, "max_tokens": tokens, "temperature": 0, "stream": True,
             "cache_prompt": False, "stream_options": {"include_usage": True}}
 
-
 def large_body(model, prompt):
     return {"model": model, "prompt": prompt, "max_tokens": 1, "temperature": 0, "stream": True,
             "cache_prompt": False, "stream_options": {"include_usage": True}}
-
 
 def run_solo_small(port, body, timeout=600):
     t0, arrivals, usage = stream_completion(port, body, timeout)
@@ -409,7 +344,6 @@ def run_solo_small(port, body, timeout=600):
     out.update(usage_fields(usage))
     return out
 
-
 def run_large_ttft(port, body, timeout=600):
     t0, arrivals, usage = stream_completion(port, body, timeout)
     if not arrivals:
@@ -417,7 +351,6 @@ def run_large_ttft(port, body, timeout=600):
     out = {"ttft_ms": (arrivals[0] - t0) * 1000.0, "tokens": len(arrivals)}
     out.update(usage_fields(usage))
     return out
-
 
 def run_contended(port, small_req, large_req, delay_s=OVERLAP_DELAY_S, timeout=600,
                   threshold_ms=STALL_THRESHOLD_MS):
@@ -452,26 +385,17 @@ def run_contended(port, small_req, large_req, delay_s=OVERLAP_DELAY_S, timeout=6
     large_out.update(usage_fields(l_usage))
     return {"small": small, "large": large_out}
 
-
 # --- router server process --------------------------------------------------------------------
-
 
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
-
 def router_config(port, small_path, large_path, prefill_chunk, ctx_size):
-    return {
-        "host": "127.0.0.1", "port": port, "metrics": True,
-        "defaults": {"ctx_size": ctx_size, "slots": 1},
-        "models": [
-            {"alias": "small", "path": small_path, "prefill_chunk": 512},
-            {"alias": "large", "path": large_path, "prefill_chunk": prefill_chunk},
-        ],
-    }
-
+    return {"host": "127.0.0.1", "port": port, "metrics": True, "defaults": {"ctx_size": ctx_size, "slots": 1},
+            "models": [{"alias": "small", "path": small_path, "prefill_chunk": 512},
+                       {"alias": "large", "path": large_path, "prefill_chunk": prefill_chunk}]}
 
 def read_tail(path, lines=40):
     try:
@@ -480,12 +404,11 @@ def read_tail(path, lines=40):
     except OSError:
         return "(no server log)"
 
-
 def wait_ready(port, proc, log_path, total_models, timeout_s=1800):
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         if proc.poll() is not None:
-            sys.exit(f"rustmlx serve exited with status {proc.returncode} before becoming ready:\n{read_tail(log_path)}")
+            sys.exit(f"rustymetal serve exited with status {proc.returncode} before becoming ready:\n{read_tail(log_path)}")
         try:
             status, data = http_json(port, "/health", timeout=5)
             if status == 200:
@@ -495,33 +418,26 @@ def wait_ready(port, proc, log_path, total_models, timeout_s=1800):
         except OSError:
             pass
         time.sleep(2)
-    sys.exit(f"rustmlx serve did not become ready within {timeout_s} s:\n{read_tail(log_path)}")
-
+    sys.exit(f"rustymetal serve did not become ready within {timeout_s} s:\n{read_tail(log_path)}")
 
 def kill_server(proc):
     if proc is None or proc.poll() is not None:
         return
-    try:
+    with contextlib.suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
     try:
         proc.wait(timeout=30)
     except subprocess.TimeoutExpired:
-        try:
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         proc.wait()
 
-
 class RouterServer:
-    """`rustmlx serve --models-config` in its own process group, ready before `__enter__` returns."""
+    """`rustymetal serve --models-config` in its own process group, ready before `__enter__` returns."""
 
     def __init__(self, binary, cfg, port, workdir):
         self.binary, self.cfg, self.port, self.workdir = binary, cfg, port, workdir
-        self.proc = None
-        self.log = None
+        self.proc, self.log = None, None
 
     def __enter__(self):
         cfg_path = os.path.join(self.workdir, "models.json")
@@ -544,28 +460,19 @@ class RouterServer:
             self.log.close()
             self.log = None
 
-
 # --- benchmark phases -------------------------------------------------------------------------
-
 
 def finalize_chunk(raw, large_prompt_tokens, threshold_ms=STALL_THRESHOLD_MS):
     solo, unc, cont = raw["solo_small_decode"], raw["uncontended_large_ttft"], raw["contended"]
-    events = []
-    for run in cont:
-        events.extend(run["small"]["stalls"]["events"])
+    events = [ev for run in cont for ev in run["small"]["stalls"]["events"]]
     return {
-        "prefill_chunk": raw["prefill_chunk"],
-        "large_prompt_tokens": large_prompt_tokens,
+        "prefill_chunk": raw["prefill_chunk"], "large_prompt_tokens": large_prompt_tokens,
         "solo_small_decode": {"decode_tok_s": stats([r["decode_tok_s"] for r in solo]), "runs": solo},
         "uncontended_large_ttft": {"ttft_ms": stats([r["ttft_ms"] for r in unc]), "runs": unc},
-        "contended": {
-            "small_decode_tok_s": stats([r["small"]["decode_tok_s"] for r in cont]),
-            "large_ttft_ms": stats([r["large"]["ttft_ms"] for r in cont]),
-            "stalls": stall_summary(events, threshold_ms),
-            "runs": cont,
-        },
+        "contended": {"small_decode_tok_s": stats([r["small"]["decode_tok_s"] for r in cont]),
+                      "large_ttft_ms": stats([r["large"]["ttft_ms"] for r in cont]),
+                      "stalls": stall_summary(events, threshold_ms), "runs": cont},
     }
-
 
 def measure_chunk(binary, small_path, large_path, chunk, opts, tmpdir):
     port = free_port()
@@ -586,31 +493,20 @@ def measure_chunk(binary, small_path, large_path, chunk, opts, tmpdir):
             raw["contended"].append(run_contended(port, s_req, l_req, OVERLAP_DELAY_S, timeout, threshold_ms))
     return finalize_chunk(raw, large_tokens, threshold_ms)
 
-
 # --- result document --------------------------------------------------------------------------
-
 
 def assemble_result(machine, binary, config, chunks, idle, branch=None, dirty=None):
     return {
-        "schema": SCHEMA,
-        "commit": machine["commit"],
-        "branch": branch if branch is not None else "",
-        "dirty": list(dirty or []),
-        "cpu": machine["cpu"],
-        "memory_bytes": machine["memory_bytes"],
-        "macos": machine["macos"],
-        "date": time.strftime("%F %T"),
-        "load1": idle.get("load1"),
+        "schema": SCHEMA, "commit": machine["commit"], "branch": branch if branch is not None else "",
+        "dirty": list(dirty or []), "cpu": machine["cpu"], "memory_bytes": machine["memory_bytes"],
+        "macos": machine["macos"], "date": time.strftime("%F %T"), "load1": idle.get("load1"),
         "idle_check_skipped": bool(idle.get("skipped")),
         "binary": {"path": binary["path"], "commit": binary["commit"], "built": bool(binary.get("built", False))},
-        "config": config,
-        "chunks": chunks,
+        "config": config, "chunks": chunks,
     }
-
 
 def _is_number(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
-
 
 def _validate_stall_summary(st, where, problems):
     if not isinstance(st, dict):
@@ -631,8 +527,7 @@ def _validate_stall_summary(st, where, problems):
         return
     if isinstance(st.get("count"), int) and st["count"] != len(events):
         problems.append(f"{where}.count must equal len(events)")
-    last_ts = None
-    durations = []
+    last_ts, durations = None, []
     for j, ev in enumerate(events):
         ew = f"{where}.events[{j}]"
         if not isinstance(ev, dict):
@@ -656,9 +551,8 @@ def _validate_stall_summary(st, where, problems):
     if durations and _is_number(st.get("p95_ms")) and st["p95_ms"] != p95_ms(durations):
         problems.append(f"{where}.p95_ms must equal nearest-rank p95 of event durations")
 
-
 def validate_result(doc):
-    """Return a list of schema problems; empty when `doc` is a valid rustmlx-router-contention-v1."""
+    """Return a list of schema problems; empty when `doc` is a valid rustymetal-router-contention-v1."""
     problems = []
 
     def need(obj, key, types, where):
@@ -722,7 +616,6 @@ def validate_result(doc):
                             need(large, "ttft_ms", (int, float), f"{rw}.large")
     return problems
 
-
 # --- CLI --------------------------------------------------------------------------------------
 
 VALUE_OPTS = {
@@ -730,7 +623,6 @@ VALUE_OPTS = {
     "--chunks": "chunks", "--repeats": "repeats", "--tokens": "tokens", "--prompt-tokens": "prompt_tokens",
     "--threshold-ms": "threshold_ms", "--timeout": "timeout",
 }
-
 
 def parse_args(argv):
     opts = {
@@ -770,7 +662,6 @@ def parse_args(argv):
         sys.exit("--repeats, --tokens and --prompt-tokens must be positive")
     return opts
 
-
 def print_summary(doc):
     for ch in doc["chunks"]:
         c = ch["contended"]
@@ -781,7 +672,6 @@ def print_summary(doc):
               f"contended small decode {c['small_decode_tok_s']['median']:.1f} tok/s, "
               f"stalls > {st['threshold_ms']:.1f} ms: {st['count']} "
               f"(max {st['max_ms']:.1f} ms, p95 {st['p95_ms']:.1f} ms)", flush=True)
-
 
 def main(argv=None):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -816,7 +706,6 @@ def main(argv=None):
         json.dump(doc, f, indent=1)
     print_summary(doc)
     print(f"wrote {opts['out']}")
-
 
 if __name__ == "__main__":
     try:
