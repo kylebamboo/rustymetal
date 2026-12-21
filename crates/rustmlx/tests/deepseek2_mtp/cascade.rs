@@ -101,3 +101,49 @@ fn deepseek2_multi_block_cascade_tracks_one_shot_population_gpu() -> Result<()> 
     }
     Ok(())
 }
+
+/// `p_min = 1.0` stops before the first draft token (mtp/cascade.rs:235), leaving the state with
+/// only the committed verified token — bit-for-bit equal to a one-shot population of 7 tokens.
+/// `p_min = 0.0` proposes a non-empty draft from the same committed position.
+fn p_min_stops_first_token(blocks: usize, dev: Device) -> Result<()> {
+    let bytes = build_synthetic_deepseek2_mtp_gguf("deepseek2", blocks, true, false, 64)?;
+    let model = load(&format!("pmin{blocks}_{dev:?}"), &bytes, dev, GgufLoadOptions::default())?;
+    let head = model.mtp_head().expect("MTP head");
+    let h = hidden(14, dev);
+    let toks: Vec<u32> = (0..15u32).map(|i| (i * 7 + 3) % 64).collect();
+    let tag = format!("{blocks} blocks on {dev:?}");
+
+    let mut st = head.new_state(KvCacheConfig::default());
+    let h4 = head.advance_prefill_chunk(&model, None, &rows(&h, 0, 5), &toks[0..5], &mut st)?;
+    let h5 = head.advance_prefill_chunk(&model, Some(&h4), &rows(&h, 5, 6), &toks[5..6], &mut st)?;
+    assert_same_state(&st, &one_shot(head, &model, &h, &toks, 6)?, &format!("{tag}, after prefill"));
+
+    let draft = head.propose_draft_with_grammar(&model, &h5, toks[6], &mut st, &[], 3, None, 1.0)?;
+    assert!(draft.is_empty(), "{tag}: p_min=1.0 must stop before the first draft token");
+    assert_same_state(&st, &one_shot(head, &model, &h, &toks, 7)?, &format!("{tag}, p_min=1.0 first token"));
+
+    // The same anchor without a cutoff still proposes a draft.
+    let mut st0 = head.new_state(KvCacheConfig::default());
+    let h4b = head.advance_prefill_chunk(&model, None, &rows(&h, 0, 5), &toks[0..5], &mut st0)?;
+    let h5b = head.advance_prefill_chunk(&model, Some(&h4b), &rows(&h, 5, 6), &toks[5..6], &mut st0)?;
+    let draft0 = head.propose_draft_with_grammar(&model, &h5b, toks[6], &mut st0, &[], 3, None, 0.0)?;
+    assert!(!draft0.is_empty(), "{tag}: p_min=0.0 should propose a draft");
+    assert_same_state(&st0, &one_shot(head, &model, &h, &toks, 7)?, &format!("{tag}, p_min=0.0 first token"));
+    Ok(())
+}
+
+#[test]
+fn deepseek2_mtp_p_min_stops_first_token_cpu() -> Result<()> {
+    for blocks in [1, 2, 3] {
+        p_min_stops_first_token(blocks, Device::Cpu)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn deepseek2_mtp_p_min_stops_first_token_gpu() -> Result<()> {
+    for blocks in [2, 3] {
+        p_min_stops_first_token(blocks, Device::Gpu)?;
+    }
+    Ok(())
+}

@@ -591,6 +591,46 @@ fn qwen4exp_fail_closed_when_any_subsystem_is_missing() {
             assert_eq!(bits(ag), bits(ac));
         }
 
+        // p_min coverage (qwen4/mtp_draft.rs): (a) an unconstrained draft stops before its first
+        // token at p_min=1.0, keeping only the committed verified token; p_min=0.0 drafts normally.
+        let mut st_p0_g = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+        let mut st_p0_c = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+        let mut st_p1_g = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+        let mut st_p1_c = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+        let d_p0_g = mtp_g.propose_draft_with_grammar(&mg, &hc1_g, 5, &mut st_p0_g, &[3], 3, None, 0.0).unwrap();
+        let d_p0_c = mtp_c.propose_draft_with_grammar(&mc, &hc1_c, 5, &mut st_p0_c, &[3], 3, None, 0.0).unwrap();
+        let d_p1_g = mtp_g.propose_draft_with_grammar(&mg, &hc1_g, 5, &mut st_p1_g, &[3], 3, None, 1.0).unwrap();
+        let d_p1_c = mtp_c.propose_draft_with_grammar(&mc, &hc1_c, 5, &mut st_p1_c, &[3], 3, None, 1.0).unwrap();
+        assert_eq!(d_p0_g, d_p0_c, "p_min=0.0 unconstrained GPU != CPU 0-ULP");
+        assert!(!d_p0_g.is_empty(), "p_min=0.0 unconstrained should propose a draft");
+        assert!(d_p1_g.is_empty() && d_p1_c.is_empty(), "p_min=1.0 must stop before the first token");
+        assert_eq!(st_p1_g.len(), 1, "p_min=1.0 must keep only the committed verified token");
+        assert_eq!(st_p1_c.len(), 1);
+        for (ag, ac) in st_p1_g.arrays().iter().zip(&st_p1_c.arrays()) {
+            assert_eq!(bits(ag), bits(ac), "p_min=1.0 unconstrained GPU != CPU 0-ULP");
+        }
+
+        // (b) Mixed grammar with p_min=1.0: the forced `:` prefix (7) is kept, but the masked
+        // `8|9` choice is stopped before append (raw pre-mask DraftMaskPlan::Multiple, hits
+        // qwen4/mtp_draft.rs:239).
+        let mut st_b1_g = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+        let mut st_b1_c = rustmlx::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+        let d_b1_g = {
+            let mut pr = gs.draft_probe();
+            mtp_g.propose_draft_with_grammar(&mg, &hc1_g, 5, &mut st_b1_g, &[3], 3, Some((&mut pr, &trie)), 1.0).unwrap()
+        };
+        let d_b1_c = {
+            let mut pr = gs.draft_probe();
+            mtp_c.propose_draft_with_grammar(&mc, &hc1_c, 5, &mut st_b1_c, &[3], 3, Some((&mut pr, &trie)), 1.0).unwrap()
+        };
+        assert_eq!(d_b1_g, vec![7], "p_min=1.0 keeps the forced prefix and stops before the masked choice");
+        assert_eq!(d_b1_c, vec![7]);
+        assert_eq!(st_b1_g.len(), 1);
+        assert_eq!(st_b1_c.len(), 1);
+        for (ag, ac) in st_b1_g.arrays().iter().zip(&st_b1_c.arrays()) {
+            assert_eq!(bits(ag), bits(ac), "p_min=1.0 mixed grammar GPU != CPU 0-ULP");
+        }
+
         // Case C: Batched `propose_draft_batch` + `populate_state_only_batch` across 3 slots at
         // ragged offsets/depths (`K = [3, 2, 3]`, mixed grammar + unconstrained) matches sequential
         // `propose_draft_with_grammar` + `populate_state_only` 0-ULP on GPU!

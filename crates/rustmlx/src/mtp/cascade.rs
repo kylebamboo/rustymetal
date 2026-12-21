@@ -330,3 +330,81 @@ fn chain<S: CascadeKv>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Array, Device, Result};
+
+    /// Minimal single-block [`CascadeKv`] that only tracks per-block lengths and the rewind calls.
+    struct MockState {
+        meta: CascadeMeta,
+        rewinds: Vec<Vec<usize>>,
+    }
+
+    impl MockState {
+        fn new(num_blocks: usize) -> Self {
+            Self { meta: CascadeMeta::new(num_blocks), rewinds: Vec::new() }
+        }
+    }
+
+    impl CascadeKv for MockState {
+        fn meta(&self) -> &CascadeMeta {
+            &self.meta
+        }
+        fn meta_mut(&mut self) -> &mut CascadeMeta {
+            &mut self.meta
+        }
+        fn rewind_kv(&mut self, lens: &[usize]) {
+            self.meta.lens.clone_from_slice(lens);
+            self.rewinds.push(lens.to_vec());
+        }
+        fn arrays(&self) -> Vec<&Array> {
+            Vec::new()
+        }
+    }
+
+    /// A peaked `d1` (token 7) is pushed, then the flat `d2` row (`top-1 = 1/64`) is stopped at
+    /// `p_min = 0.5` inside the chained step (mtp/cascade.rs:323). The returned draft is the
+    /// prefix and the state is rewound to only the committed verified token.
+    #[test]
+    fn chained_step_stops_before_flat_token_and_rewinds() -> Result<()> {
+        let (v, d) = (64usize, 8usize);
+        let mut logits0 = vec![0.0f32; v];
+        logits0[7] = 10.0; // argmax = 7, top-1 well above 0.5
+        let logits1 = vec![0.0f32; v]; // flat: top-1 = 1/64 < 0.5
+        let logits0 = Array::from_slice(&logits0, &[1, v], Device::Cpu)?;
+        let logits1 = Array::from_slice(&logits1, &[1, v], Device::Cpu)?;
+
+        let calls = std::cell::Cell::new(0usize);
+        let mut state = MockState::new(1);
+        let mut run = |st: &mut MockState, m: usize, _h_in: &Array, toks: &[u32], want: bool| -> Result<(Array, Option<Array>)> {
+            assert_eq!(m, 0, "single-block cascade only runs block 0");
+            calls.set(calls.get() + 1);
+            st.meta_mut().lens[0] += toks.len();
+            let out = Array::from_slice(&vec![0.0f32; toks.len() * d], &[1, toks.len(), d], Device::Cpu)?;
+            let logits = want.then(|| if calls.get() == 1 { logits0.clone() } else { logits1.clone() });
+            Ok((out, logits))
+        };
+
+        let h_last = Array::from_slice(&vec![0.0f32; d], &[1, 1, d], Device::Cpu)?;
+        let draft = propose(
+            &mut run,
+            &mut state,
+            ProposeArgs {
+                h_last: &h_last,
+                verified_tok: 5,
+                stop_ids: &[],
+                max_draft: 2,
+                grammar: None,
+                sampling: None,
+                p_min: 0.5,
+            },
+        )?;
+        assert_eq!(draft, vec![7], "d1 kept, flat d2 stopped by p_min");
+        assert_eq!(state.meta().lens, vec![1], "state rewound to the committed verified token");
+        assert_eq!(state.rewinds, vec![vec![1]], "one rewind back to the verified lens");
+        assert_eq!(calls.get(), 2, "populate + one chained step");
+        Ok(())
+    }
+}

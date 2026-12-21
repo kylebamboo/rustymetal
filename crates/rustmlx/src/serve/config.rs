@@ -459,4 +459,35 @@ mod tests {
         assert!(!cfg.models[1].preload);
         assert_eq!(cfg.models[1].max_queue_depth, 32);
     }
+
+    #[test]
+    fn mtp_draft_p_min_validation_and_json_parsing() {
+        // Range validation: `[0, 1]` inclusive, rejecting anything outside including NaN.
+        assert!(ServeConfig { mtp_draft_p_min: 0.0, ..ServeConfig::default() }.validate().is_ok());
+        assert!(ServeConfig { mtp_draft_p_min: 1.0, ..ServeConfig::default() }.validate().is_ok());
+        assert!(ServeConfig { mtp_draft_p_min: 1.5, ..ServeConfig::default() }.validate().is_err());
+        assert!(ServeConfig { mtp_draft_p_min: -0.1, ..ServeConfig::default() }.validate().is_err());
+        assert!(ServeConfig { mtp_draft_p_min: f32::NAN, ..ServeConfig::default() }.validate().is_err());
+
+        // JSON parsing: inherited from "defaults" and overridable per model.
+        let cfg = parse_router_config_json(
+            r#"{
+                "defaults": { "mtp_draft_p_min": 0.35 },
+                "models": [
+                    { "alias": "a", "path": "/tmp/a.gguf" },
+                    { "alias": "b", "path": "/tmp/b.gguf", "mtp_draft_p_min": 0.75 }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.models[0].serve.mtp_draft_p_min, 0.35);
+        assert_eq!(cfg.models[1].serve.mtp_draft_p_min, 0.75);
+
+        // The CLI flag maps to the file field with the per-model/defaults hint.
+        let err = check_models_config_cli_flags(["--mtp-p-min"]).unwrap_err().to_string();
+        assert!(
+            err.contains("--mtp-p-min (set \"mtp_draft_p_min\" in the file, per model or under \"defaults\")"),
+            "{err}"
+        );
+    }
 }
