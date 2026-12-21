@@ -95,8 +95,12 @@ fn decode_matvec(p: &MatmulParams, in_dt: crate::Dtype, out_dt: crate::Dtype) ->
 const MV_KC_MAX_N: u32 = 640;
 
 /// Ultra-narrow `N` + large `K` Split-K crossover for `M in 4..=8`: when `t1_dense_mv_kc_mr` (`BN = 8`)
-/// would launch fewer than `MV_MR_SPLITK_MAX_TGS` threadgroups across `N` and `batch` and `K >= MV_MR_SPLITK_MIN_K`,
-/// yield to `t1_dense_mm16_sk` so Split-K keeps wide GPUs occupied.
+/// would launch fewer than `MV_MR_SPLITK_MAX_TGS` threadgroups across `N` and `batch` (`N <= 248` at
+/// `batch = 1`) and `K >= MV_MR_SPLITK_MIN_K`, yield to `t1_dense_mm16_sk` so Split-K keeps wide GPUs
+/// occupied. Above that floor (M3 Ultra F32 `1a655e88`, K-contiguous `W.t()`): `N=256 K=2048` runs in
+/// 2.9 / 3.5 / 3.6 us (`M=2/4/8` vs 7.0 / 6.9 / 12.7 us exact), `N=1024 K=2048` in 11.0 / 12.0 us
+/// (`M=4/8` vs 14.9 / 32.5 us), `N=4096 K=4096` in 87.4 / 106.9 us (`M=4/8` vs 122.7 / 208.2 us);
+/// `M in 2..=3` stays on `t1_dense_mv_kc_m4` even at narrow `N` (`N=8 K=65536` M=2: 7.2 vs 26.8 us).
 pub(crate) const MV_MR_SPLITK_MAX_TGS: usize = 32;
 pub(crate) const MV_MR_SPLITK_MIN_K: u32 = 2048;
 
