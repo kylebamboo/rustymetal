@@ -1,6 +1,6 @@
 # LoRA interop with PEFT and Unsloth
 
-rustmlx reads and writes LoRA adapters in Hugging Face PEFT's file layout, which is also
+rustymetal reads and writes LoRA adapters in Hugging Face PEFT's file layout, which is also
 what Unsloth saves. This document records the facts the Rust side must match, read from
 the sources below, and how the agreement is tested.
 
@@ -46,13 +46,13 @@ for example `base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight`. De
   their keys end in `.weight`. With `lora_bias=True` there is also `lora_B.bias`.
 - **Embedding and `modules_to_save` targets.** A LoRA on `embed_tokens` saves
   `...embed_tokens.lora_embedding_A` [r, vocab] and `...lora_embedding_B` [hidden, r] with **no**
-  `.weight` suffix (checked by saving one); rustmlx refuses it by name.
+  `.weight` suffix (checked by saving one); rustymetal refuses it by name.
   `modules_to_save` saves full copies as `base_model.model.<path>.weight` (e.g.
   `base_model.model.model.norm.weight`, `base_model.model.lm_head.weight`). Note a subtle matching
   difference: PEFT checks `key.endswith(target)` without a dot boundary (so bare `"norm"` would also
-  match `input_layernorm`, `q_norm`, etc.), whereas rustmlx matches on dot boundaries (`== target`
+  match `input_layernorm`, `q_norm`, etc.), whereas rustymetal matches on dot boundaries (`== target`
   or `endswith("." + target)`) and always writes `"{prefix}norm"` (never bare `"norm"`) to
-  `adapter_config.json` so PEFT and rustmlx select the same modules. rustmlx supports decoder
+  `adapter_config.json` so PEFT and rustymetal select the same modules. rustymetal supports decoder
   RMSNorms and untied dense `lm_head` via `LoraAdapter::load_into`, and refuses `embed_tokens`,
   tied/quantised `lm_head`, and hybrid-model norms.
 - **File metadata** is `{"format": "pt"}` (`peft_model.py:422`). Tensors keep the dtype of the
@@ -97,7 +97,7 @@ alpha = lora_config.alpha_pattern.get(alpha_key, lora_config.lora_alpha)
   JSON object order.
 - rank and alpha are looked up independently. `use_rslora` applies to pattern ranks too.
 
-**rustmlx accepts a subset of these keys.** A `rank_pattern` / `alpha_pattern` key may contain only
+**rustymetal accepts a subset of these keys.** A `rank_pattern` / `alpha_pattern` key may contain only
 `[A-Za-z0-9_.]` with an optional leading `^` (`lora::config::check_pattern_key`); anything else
 (`*`, `|`, `[...]`, `(...)`, `\d`, ...) is refused with `Error::Unsupported` rather than
 approximated. Within that subset the match is PEFT's: `.` matches any one character, the key must
@@ -135,7 +135,7 @@ result = result.to(torch_result_dtype)                 # line 1216
   and rounded **once** to bf16 by `result.to(torch_result_dtype)`.
 - Merging (`merge_and_unload`, `W + scaling · B @ A`, `get_delta_weight`) is mathematically
   equal. In f32 on the fixtures it differs from the unmerged forward by ≤ 2.0e-7 relative
-  (measured). `rustmlx` supports both the unmerged `--adapter` forward and deterministic
+  (measured). `rustymetal` supports both the unmerged `--adapter` forward and deterministic
   dense merging (`LoraAdapter::merge_into` / `merge_attached`, `save_merged_checkpoint`,
   `examples/lora_merge`; [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md)).
 
@@ -175,14 +175,14 @@ Loading (`PeftConfigMixin.from_pretrained`, checked by loading hand-trimmed conf
   `lora_alpha` and `target_modules` are required for a correct load, and `use_rslora`,
   `rank_pattern` and `alpha_pattern` are required whenever they are set.
 - Unknown keys are ignored with a warning (`_check_and_remove_unused_kwargs`, `config.py:43`), for forward
-  compatibility. rustmlx likewise ignores unknown keys that are null, false or empty, honours
+  compatibility. rustymetal likewise ignores unknown keys that are null, false or empty, honours
   `use_dora: true` (`.lora_magnitude_vector` / `.lora_magnitude_vector.weight`) and
   `peft_type: "IA3"` (`.ia3_l` / `.ia3_l.weight`, `feedforward_modules`), and refuses unsupported
   non-default settings (`peft_type: "PREFIX_TUNING"`, `fan_in_fan_out`, `lora_bias`,
   `layer_replication`, `target_parameters`, `trainable_token_indices`, ...).
 - A missing `task_type` loads as a bare `PeftModel`; the forward is the same.
 
-**rustmlx writing.** `peft_type`, `r`, `lora_alpha`, `target_modules`, `use_rslora`,
+**rustymetal writing.** `peft_type`, `r`, `lora_alpha`, `target_modules`, `use_rslora`,
 `rank_pattern`, `alpha_pattern`, `bias: "none"`, `lora_dropout`, `task_type: "CAUSAL_LM"`,
 `base_model_name_or_path` and `inference_mode` are enough for PEFT and Unsloth to load the
 adapter. Keep `rank_pattern`/`alpha_pattern` in insertion order.
@@ -229,7 +229,7 @@ extra config fields or tensor naming. Differences in practice:
 - **Embeddings.** Asking for `embed_tokens`/`lm_head` in `target_modules` moves them to
   `modules_to_save` (`_redirect_embedding_targets`, `:5665`), so the adapter contains full
   `embed_tokens.weight` / `lm_head.weight` copies (section 1), with `ensure_weight_tying`
-  deciding whether tied pairs stay tied (`:5731`). rustmlx does not support this.
+  deciding whether tied pairs stay tied (`:5731`). rustymetal does not support this.
 - **Base model id.** `base_model_name_or_path` is usually an `unsloth/...` repo id, often a
   bitsandbytes 4-bit variant (`...-bnb-4bit`). The adapter was trained against that
   quantised base. Forward agreement is defined against whichever base weights are loaded:
@@ -248,7 +248,7 @@ Read from unsloth 2026.12.6 / unsloth_zoo 2026.12.5 (same wheels as section 6) a
 - The linear-attention projections are `linear_attn.in_proj_qkv`, `in_proj_z`, `in_proj_b`,
   `in_proj_a`, `out_proj` (all `nn.Linear`; `conv1d` is an `nn.Conv1d`, not adapted by `all-linear` or
   Unsloth). `in_proj_qkvz` / `in_proj_ba` are Qwen3-Next's layout (`unsloth/utils/ulysses_hybrid.py:48`),
-  refused at load by rustmlx.
+  refused at load by rustymetal.
 - The published checkpoints are `Qwen3_5ForConditionalGeneration`. The decoder is under
   `model.language_model.`, so PEFT names a module `model.language_model.layers.{i}.linear_attn.in_proj_qkv`.
   Unsloth remaps its own saved state dicts to that layout (`_qwen3_5_vlm_state_dict_for_save`,
@@ -256,7 +256,7 @@ Read from unsloth 2026.12.6 / unsloth_zoo 2026.12.5 (same wheels as section 6) a
 - Unsloth's vision path builds `target_modules` as a regex (`get_peft_regex`,
   `unsloth_zoo/peft_utils.py:180`). It matches every `nn.Linear` leaf of the language layers whose path
   contains an attention or MLP tag (`attn` matches `linear_attn`), so all five linear-attention
-  projections are included. The regex is saved as a string. rustmlx refuses string `target_modules`; a
+  projections are included. The regex is saved as a string. rustymetal refuses string `target_modules`; a
   list of names works.
 
 ## 8. MoE per-expert PEFT layout (`mlp.experts.{0..E}.*`)
@@ -276,12 +276,12 @@ adapters into 2-D PEFT per-expert tensors ([FP_CONTRACT_LORA_MERGE.md](FP_CONTRA
 `scripts/peft_reference.py` (dev-only; the venv setup is in its docstring) has three
 commands:
 
-- `fixtures --out crates/rustmlx/tests/fixtures/peft` regenerates the fixtures, byte for byte
+- `fixtures --out crates/rustymetal/tests/fixtures/peft` regenerates the fixtures, byte for byte
   identical on rerun.
 - `logits --model DIR [--adapter DIR] --tokens ...` prints PEFT's f32 logits as JSON.
 - `compare A.json B.json` reports the gap.
 
-`cargo run --release -p rustmlx --example peft_logits -- DIR tokens` prints rustmlx's logits
+`cargo run --release -p rustymetal --example peft_logits -- DIR tokens` prints rustymetal's logits
 in the same format.
 
 | Fixture | Contents |
@@ -304,12 +304,12 @@ the worst row-normalised gap `max_j |a − b| / max_j |b|`:
 
 | Comparison | Gap |
 |---|---|
-| rustmlx base vs PyTorch f32 (10 fixture tokens) | 2.35e-7 (abs 7.6e-6) |
-| rustmlx base vs PyTorch f32 (64 random tokens) | 2.1e-7 (abs 7.6e-6) |
+| rustymetal base vs PyTorch f32 (10 fixture tokens) | 2.35e-7 (abs 7.6e-6) |
+| rustymetal base vs PyTorch f32 (64 random tokens) | 2.1e-7 (abs 7.6e-6) |
 | PyTorch f32 vs PyTorch f64 (base / adapters) | 1.7e-7 / ≤ 2.6e-7 |
-| rustmlx base vs PyTorch f64 | 2.7e-7 |
+| rustymetal base vs PyTorch f64 | 2.7e-7 |
 | PEFT merged vs unmerged, f32 (3 adapters) | ≤ 2.0e-7 |
-| rustmlx LoRA branch (snapshot) vs PEFT, 3 adapters | ≤ 2.3e-7 |
+| rustymetal LoRA branch (snapshot) vs PEFT, 3 adapters | ≤ 2.3e-7 |
 | adapter effect (adapter vs base logits) | 6.6e-2 to 1.7e-1 |
 
 Element-wise relative error is the wrong metric: near-zero logits come out of cancelling
@@ -317,7 +317,7 @@ sums, and differ by up to 3e-4 relative (thousands of ulps) while being 1e-6 apa
 terms. Both sides are equally "right" there.
 
 **`LOGIT_TOL = 1e-5` row-normalised.** It sits about 40× above every valid implementation
-measured: rustmlx, PyTorch f32, merged and unmerged LoRA are all within 2.7e-7 of each
+measured: rustymetal, PyTorch f32, merged and unmerged LoRA are all within 2.7e-7 of each
 other and of the f64 truth. It also sits more than 6000× below the smallest adapter effect,
 so dropping one module's adapter, a wrong scale (alpha/r vs alpha/√r, a pattern resolved in
 the wrong order) or bf16-rounded adapter weights (≈ 4e-3) all fail. The test also requires
@@ -325,7 +325,7 @@ the adapter logits to differ from the base logits by more than `1e3 × LOGIT_TOL
 
 ## Test
 
-`crates/rustmlx/tests/peft_interop.rs` runs seven checks on every `make check`:
+`crates/rustymetal/tests/peft_interop.rs` runs seven checks on every `make check`:
 
 - `base_model_matches_pytorch`: loads `base/` with `LlamaModel::load`, checks `GPU == CPU` bit for
   bit, and verifies the gap to PyTorch is within `LOGIT_TOL`.

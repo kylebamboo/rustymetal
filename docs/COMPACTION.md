@@ -1,9 +1,9 @@
 # KV-cache compaction: measurements and plan
 
-Question: does rustmlx need llama.cpp-style KV-cache defragmentation ("compaction": moving the
+Question: does rustymetal need llama.cpp-style KV-cache defragmentation ("compaction": moving the
 live rows forward so the free space is one contiguous region)? This note measures the current
 cache first and plans only what the measurements justify. Semantics live in
-[FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes"; code in `crates/rustmlx/src/kvcache.rs` and
+[FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes"; code in `crates/rustymetal/src/kvcache.rs` and
 `kvcache/{estimate,checkpoint,shrink}.rs`.
 
 ## Measurements

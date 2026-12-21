@@ -1,9 +1,9 @@
-# Floating-Point Contract: Native Importance Matrix Collection (`rustmlx imatrix`)
+# Floating-Point Contract: Native Importance Matrix Collection (`rustymetal imatrix`)
 
 Companion to [FP_CONTRACT.md](FP_CONTRACT.md) and [QUANTIZE.md](QUANTIZE.md). Defines the numerical
-contract for `rustmlx::imatrix::collect` (`rustmlx imatrix`), which collects per-column squared
+contract for `rustymetal::imatrix::collect` (`rustymetal imatrix`), which collects per-column squared
 input activations $\sum x_c^2$ and per-matrix token counts over a calibration corpus and writes
-GGUF or legacy `.dat` importance matrices consumed by `rustmlx quantize --imatrix` and
+GGUF or legacy `.dat` importance matrices consumed by `rustymetal quantize --imatrix` and
 `llama-quantize --imatrix`.
 
 ---

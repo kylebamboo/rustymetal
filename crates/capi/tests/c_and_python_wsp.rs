@@ -1,14 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! End-to-end C11 (`-Wall -Wextra -Werror`) and Python `ctypes` ABI tests for WSP
 //! (`rx_wsp_session_handle`, `WeightEditSession`), plus symbol-table check asserting ZERO
-//! gradient / backward / VJP / optimizer exports in `librustmlx_capi`.
+//! gradient / backward / VJP / optimizer exports in `librustymetal_capi`.
 
 mod common;
-#[path = "../../rustmlx/tests/support/tmp_path.rs"]
+#[path = "../../rustymetal/tests/support/tmp_path.rs"]
 mod tmp_path;
 
 use common::{compile_c, find_or_build_cdylib};
-use rustmlx::{Array, Device, safetensors};
+use rustymetal::{Array, Device, safetensors};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tmp_path::TmpPath;
@@ -57,7 +57,7 @@ fn c11_and_python_wsp_session_abi_and_zero_grad_exports() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dylib = find_or_build_cdylib(&manifest_dir);
     let dylib_dir = dylib.parent().unwrap();
-    let work = TmpPath::dir("rustmlx-capi-wsp-abi", "work");
+    let work = TmpPath::dir("rustymetal-capi-wsp-abi", "work");
     let model_dir = work.join("model");
     write_synth_dense(&model_dir);
 
@@ -97,7 +97,7 @@ fn c11_and_python_wsp_session_abi_and_zero_grad_exports() {
         .arg(&model_dir)
         .env("PYTHONPATH", manifest_dir.join("python"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("RUSTMLX_CAPI_LIB", &dylib)
+        .env("RUSTYMETAL_CAPI_LIB", &dylib)
         .output()
         .unwrap();
     assert!(

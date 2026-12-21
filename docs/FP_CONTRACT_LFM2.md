@@ -3,7 +3,7 @@
 Tier T2 (`GPU == CPU`, 0-ULP) contract of the `lfm2moe` and `lfm2` GGUF architectures (Liquid AI LFM2-8B-A1B: 24
 layers, 18 gated short convolutions and 6 grouped-query attention layers, two dense feed-forwards then 22 sparse MoE
 ones with 32 experts, 4 used; the dense LFM2 models are the same graph with a SwiGLU MLP in every layer). Code:
-`crates/rustmlx/src/lfm2.rs`, `gguf/lfm2.rs`, the shared block machinery in `nemotron_h.rs` and `nemotron_h/forward.rs`.
+`crates/rustymetal/src/lfm2.rs`, `gguf/lfm2.rs`, the shared block machinery in `nemotron_h.rs` and `nemotron_h/forward.rs`.
 General rules: [FP_CONTRACT.md](FP_CONTRACT.md).
 
 ## 1. Architecture
@@ -49,7 +49,7 @@ speculative decoding (`--draft-model`, n-gram lookup) and context shift (the con
 ## 2. Tokenizer and chat template
 
 `tokenizer.ggml.model = gpt2`, `pre = lfm2`: the Llama 3 pre-tokenizer with whole-token merge matching, a BOS prefix
-(`add_bos_token`). The ids equal llama.cpp's on 40 corpus strings (`tests/lfm2/template.rs`, ignored, `RUSTMLX_LFM2_VOCAB`).
+(`add_bos_token`). The ids equal llama.cpp's on 40 corpus strings (`tests/lfm2/template.rs`, ignored, `RUSTYMETAL_LFM2_VOCAB`).
 
 The real template (Liquid AI's LFM Open License, not committed) is ChatML with a BOS prefix, the system turn extended
 by `<|tool_list_start|>[tool, ...]<|tool_list_end|>` when tools are given, tool results wrapped in
@@ -69,7 +69,7 @@ the converter's tensor layout, against an independent f64 scalar oracle of the g
 5e-4): GPU == CPU bit for bit, one call == chunked prefill == token by token == the cache-less forward; the refusals;
 `serve` answering a chat twice identically (the second reuses the stored state); resident weight bytes. Removing the RoPE
 rotation or crossing `b` with `c` fails the oracle comparison by 4 and 17 in the logits. `tests/lfm2/real.rs` (ignored,
-`RUSTMLX_LFM2_FILE`): chunked == token by token and the prefill peak against `kv_estimate` on the real file.
+`RUSTYMETAL_LFM2_FILE`): chunked == token by token and the prefill peak against `kv_estimate` on the real file.
 
 ## 4. Measured
 

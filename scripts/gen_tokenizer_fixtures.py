@@ -8,7 +8,7 @@ decodings of a fuzz corpus, so the Rust tokenizer is checked against the referen
 implementation without any model download.
 
 Usage: python3 -m venv /tmp/v && /tmp/v/bin/pip install tokenizers
-       /tmp/v/bin/python scripts/gen_tokenizer_fixtures.py crates/rustmlx/tests/fixtures [kind,kind,...]
+       /tmp/v/bin/python scripts/gen_tokenizer_fixtures.py crates/rustymetal/tests/fixtures [kind,kind,...]
 """
 import json, random, sys, unicodedata as ud
 from tokenizers import Tokenizer, Regex, models, normalizers, pre_tokenizers, decoders, processors, trainers, AddedToken

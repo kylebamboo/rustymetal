@@ -1,5 +1,5 @@
 // GGUF D4-lattice 3-bit importance-quantisation formats IQ3_XXS (ggml_type 18, 98 B / 256)
-// and IQ3_S (ggml_type 21, 110 B / 256) over rustmlx's aligned planes. Twin of
+// and IQ3_S (ggml_type 21, 110 B / 256) over rustymetal's aligned planes. Twin of
 // crates/reference/src/gguf.rs + gguf/iq3.rs; see docs/fp-contract/quant.md.
 //
 // Concatenated after gguf.metal and gguf_moe.metal, instantiating both the dense GGUF family

@@ -1,7 +1,7 @@
-# Floating-point contract: full dense fine-tuning (`rustmlx::finetune`)
+# Floating-point contract: full dense fine-tuning (`rustymetal::finetune`)
 
 This document pins the bit-exact semantics of full-parameter fine-tuning for dense `LlamaModel`
-checkpoints (`rustmlx::finetune`), extending [FP_CONTRACT.md](FP_CONTRACT.md) and
+checkpoints (`rustymetal::finetune`), extending [FP_CONTRACT.md](FP_CONTRACT.md) and
 [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md). Every op is an existing T2 op,
 so training and checkpoint round-trips are bit-identical on GPU and CPU and reproducible across
 runs.
@@ -19,7 +19,7 @@ runs.
   and pass the same checks, but no test trains them.
 - **Refused:**
   - Any model with an attached LoRA adapter (`model.adapter.is_some()`, `Error::InvalidArgument`:
-    use `rustmlx::lora::LoraTrainer`) or attached residual steering (`model.steer.is_some()`,
+    use `rustymetal::lora::LoraTrainer`) or attached residual steering (`model.steer.is_some()`,
     `Error::InvalidArgument`).
   - `save_safetensors` / `save_safetensors_sharded` on a multimodal checkpoint with
     `config.language_model_prefix == true` (`Error::Unsupported`: `LlamaModel` does not hold

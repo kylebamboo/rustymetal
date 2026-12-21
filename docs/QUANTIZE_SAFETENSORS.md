@@ -7,7 +7,7 @@ commands that reproduce the measurements are in [QUANTIZE_MEASUREMENTS.md](QUANT
 
 ## Safetensors input (`convert_hf_to_gguf.py`)
 
-`rustmlx::hf_to_gguf` converts `LlamaForCausalLM`, `Qwen2ForCausalLM` and `Qwen3ForCausalLM`
+`rustymetal::hf_to_gguf` converts `LlamaForCausalLM`, `Qwen2ForCausalLM` and `Qwen3ForCausalLM`
 directories (dense, F16/BF16/F32 safetensors, `tokenizer.json`) to F32/F16/BF16 GGUF:
 byte-level BPE is the gpt2 path below, and WordPiece and Unigram `tokenizer.json` files are written
 as GGUF `"bert"`/`"wpm"` and `"t5"` tokenizer metadata (below).
@@ -76,7 +76,7 @@ reproduce:
   differs from the top-level one, `rope_parameters` and `rope_scaling` that differ, and llama3 on
   non-Llama architectures. A synthetic Llama 3.1 directory converts to a whole file
   byte-identical to the reference converter's (llama.cpp tree of 2026-12-09, `--outtype f16`,
-  fingerprint patched). rustmlx loads such a GGUF: a plain `llama` file's `rope_freqs.weight` becomes
+  fingerprint patched). rustymetal loads such a GGUF: a plain `llama` file's `rope_freqs.weight` becomes
   `Scaling::FreqDivisors` (llama.cpp's `freq_factors`; [FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md)).
 - **llama Q/K permutation** (`LlamaModel.permute`, `llama.py` 176; applied in `modify_tensors` 267):
   `w.reshape(n_head, 2, rows/n_head/2, ...).swapaxes(1, 2)` for q (and its bias) with the head count
@@ -116,7 +116,7 @@ reproduce:
   charsmap, Metaspace with a replacement other than `▁`, other pre-tokenizers.
 - **Pre-tokenizer fingerprint** (`get_vocab_base_pre` 2215): SHA-256 of Python's `str()` of
   `tokenizer.encode(chktxt)` (special tokens included). Supported: `0ef9807a...` llama-bpe (Llama 3),
-  `e636dc30...`, `d4540891...`, `6e040dfe...` qwen2, `d30d75d9...` qwen35. We compute it with rustmlx's tokenizer.json
+  `e636dc30...`, `d4540891...`, `6e040dfe...` qwen2, `d30d75d9...` qwen35. We compute it with rustymetal's tokenizer.json
   implementation and a zero-dependency SHA-256. The converter's `tokenizer` is transformers'
   `AutoTokenizer`, which (4.57.6, `PreTrainedTokenizerFast.__init__`) rebuilds a **top-level**
   pre-tokenizer that has an `add_prefix_space` key with `tokenizer_config.json`'s
@@ -221,11 +221,11 @@ too ([QUANTIZE.md](QUANTIZE.md), Reference pin).
 The real-weight directories were built from the F16 GGUF (no bf16 HF checkpoint of a supported
 architecture was on disk; the MLX one is 4-bit), so the f16 one is exactly those weights.
 
-- **Logits.** The converted GGUF loads in rustmlx with logits bit-identical to loading the directory
+- **Logits.** The converted GGUF loads in rustymetal with logits bit-identical to loading the directory
   directly (F16 from the f16 directory, BF16 from the bf16 one; GPU, all 151,669 logits of a 6-token
   prompt), and the synthetic llama/qwen2/qwen3 conversions too, on CPU and GPU.
-- **llama.cpp.** 20 greedy tokens from `llama-simple` on our converted F16 file, from rustmlx on the
-  same file and from rustmlx on the directory agree for 3 / 3 prompts ("The capital of France is",
+- **llama.cpp.** 20 greedy tokens from `llama-simple` on our converted F16 file, from rustymetal on the
+  same file and from rustymetal on the directory agree for 3 / 3 prompts ("The capital of France is",
   "def fibonacci(n):", "Once upon a time, in a small village,").
 - **Fingerprints.** The directory fingerprint equals transformers 4.57.6's on the Qwen3 tokenizer
   (`e636dc30...`, qwen2), the Llama 3 and Qwen fixtures, and the GPT-2-style fixture (top-level

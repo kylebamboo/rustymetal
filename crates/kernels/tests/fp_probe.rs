@@ -2,7 +2,7 @@
 #![deny(unsafe_code)]
 //! Fast FP-contract probes (see kernels::probe and docs/FP_CONTRACT.md).
 //!
-//! Stricter than `rustmlx::verify_fp_contract`, on purpose: every contract check must pass, and
+//! Stricter than `rustymetal::verify_fp_contract`, on purpose: every contract check must pass, and
 //! every informational check must match the result recorded below. An informational change is
 //! not a contract break, but it fails here so a new chip or OS gets a deliberate look.
 

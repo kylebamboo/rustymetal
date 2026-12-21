@@ -2,7 +2,7 @@
 
 Extracted from [ROADMAP.md](ROADMAP.md) per [FILE_SIZES.md](FILE_SIZES.md) so benchmark logs and A/B kernel measurements live in one dedicated single-read reference.
 
-The rustmlx vs llama.cpp matrix (prefill 512/4096, decode at 64/8k/32k on every local model, MLA decode profile) is in [PERFORMANCE_MATRIX.md](PERFORMANCE_MATRIX.md).
+The rustymetal vs llama.cpp matrix (prefill 512/4096, decode at 64/8k/32k on every local model, MLA decode profile) is in [PERFORMANCE_MATRIX.md](PERFORMANCE_MATRIX.md).
 
 ---
 
@@ -43,7 +43,7 @@ Attention at 8k takes 410 us of GPU time per call. It moves data at 328 GB/s cou
 re-reads, against 344 GB/s for this repo's streaming kernels, so it is bandwidth-bound on the
 re-reads. Reading V once per group with staged p and 4 chains per thread was slower (560 us) even on
 the idle GPU: it loses more in parallelism than it saves in bytes. Fewer bytes per key (KV-cache
-quantisation) or better streaming kernels are the remaining levers. `rustmlx::alloc::gpu_seconds()`
+quantisation) or better streaming kernels are the remaining levers. `rustymetal::alloc::gpu_seconds()`
 gives GPU time without host noise.
 
 Next:
@@ -450,14 +450,14 @@ Bits: logits hashes unchanged (9B, 0.8B, 4B 4-bit), `tests/matvec.rs` (matvec ==
 ### Muse Glimmer 1.5 30B (Q4_K) decode, December 2026
 
 M3 Ultra, `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB, 52 layers, 3:1 SWA), `--attn flash`, default
-Fast tier. Measured with `rustmlx bench-decode <file> 64 <context> --attn flash [--timeline|--profile]` on an
+Fast tier. Measured with `rustymetal bench-decode <file> 64 <context> --attn flash [--timeline|--profile]` on an
 idle GPU (the machine's GPU state drifts by about 5% between sessions: compare only interleaved A/B runs).
 The reference is llama.cpp master (Metal, flash attention on) on the same file, `llama-server` timings.
 
 | Decode, tok/s | 64 tokens | 8k | 32k |
 |---|---|---|---|
-| rustmlx before (d774295, A/B session) | 24.7 | 24.8 | 22.2 (other session) |
-| rustmlx after the T1 short-context decode attention | 26.4 | 24.8 | 22.3 |
+| rustymetal before (d774295, A/B session) | 24.7 | 24.8 | 22.2 (other session) |
+| rustymetal after the T1 short-context decode attention | 26.4 | 24.8 | 22.3 |
 | llama.cpp | 35.1 (16 tokens) | 31.4 (5.6k) | 28.7 (21k) |
 
 Where a 36-40 ms token goes (profile of one step, per-node command buffers, 793 dispatches in 14 command

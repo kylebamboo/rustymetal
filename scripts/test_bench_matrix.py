@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for `scripts/bench_matrix.py` (stdlib unittest; no GPU, no model files): the
-rustmlx result-file key mapping of `--kv-dtype`, the `--attn auto` default and the resolved
+rustymetal result-file key mapping of `--kv-dtype`, the `--attn auto` default and the resolved
 `kv_dtype_resolved` / `attn_resolved` fields of the load line, and the `/usr/bin/time -l` footer
 stripping in failure reports. Run: `python3 scripts/test_bench_matrix.py`."""
 

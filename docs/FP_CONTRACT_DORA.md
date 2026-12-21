@@ -27,7 +27,7 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
      - `modules_to_save` full-rank `f32` masters (`RMSNorm` weights and untied dense `lm_head`).
    - `loraplus_lr_ratio` is an optimizer hyperparameter and is **never** serialized into
      `adapter_config.json`.
-2. **Host-folded `AdamW` step (`rustmlx::optim::AdamW`):**
+2. **Host-folded `AdamW` step (`rustymetal::optim::AdamW`):**
    - `set_lr_mults(mults)` fails closed (`Error::InvalidArgument`) unless `mults.len() == params.len()`
      and every `c in mults` satisfies `c.is_finite() && c >= 0.0`.
    - At step `t`, for parameter `k`, effective step size is folded on the host before graph build:
@@ -144,7 +144,7 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
    Loading an `adapter_config.json` with `"peft_type": "PREFIX_TUNING"` fails closed with
    `Error::Unsupported`, explicitly naming its incompatibility with recurrent `GatedDeltaNet`
    linear-attention states, Qwen4 QSA/PLE caches, and looped Inkling 2 KV slots.
-2. **IA³ configuration & safetensors (`crates/rustmlx/src/lora/ia3.rs`):**
+2. **IA³ configuration & safetensors (`crates/rustymetal/src/lora/ia3.rs`):**
    - `adapter_config.json`: `"peft_type": "IA3"`, `"target_modules"` (default
      `["k_proj", "v_proj", "down_proj"]`), `"feedforward_modules"` (default `["down_proj"]`; every
      entry must match a `target_modules` entry fail-closed), `"init_ia3_weights"` (default `true`),

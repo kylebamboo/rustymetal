@@ -13,7 +13,7 @@ separate primitive (contraction is off):
 - **RMSNorm:** r = rsqrt(tree-sum(x_i * x_i) / n + eps); y_i = (x_i * r) * w_i.
 - **LayerNorm (two-pass):** mu = tree-sum(x) / n; var = tree-sum((x_i - mu)^2) / n;
   y_i = ((x_i - mu) * rsqrt(var + eps)) * w_i + b_i.
-- Evidence: `rustmlx/tests/norms.rs`, which runs every op in f32, f16 and bf16 over row lengths around the
+- Evidence: `rustymetal/tests/norms.rs`, which runs every op in f32, f16 and bf16 over row lengths around the
   256/32 tree boundaries, with NaN, ±0, subnormals, ±inf and ties. A mutation check (reordering one
   multiply in GPU RMSNorm) makes the GPU and CPU streams differ, so the test does detect order changes.
 

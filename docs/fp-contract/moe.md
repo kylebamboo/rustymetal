@@ -1,8 +1,8 @@
-# FP Contract: Mixture of Experts (`rustmlx::moe`)
+# FP Contract: Mixture of Experts (`rustymetal::moe`)
 
 Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 
-## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustmlx::moe`)
+## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustymetal::moe`)
 
 Sources of the semantics, read 2026-12 on `main`: Hugging Face transformers
 `models/qwen3_moe/modeling_qwen3_moe.py` (`Qwen3MoeTopKRouter.forward`, `Qwen3MoeExperts.forward`),
@@ -90,7 +90,7 @@ routing values (routing is data: one gathered-matmul node per projection, never 
   owned exp, and correctly rounded `+ - * / fma`: nothing chip-specific beyond what `fpcheck` already
   measures. `fpcheck` runs a top-k probe (GPU vs reference on tie-heavy and NaN rows), so a run on another
   chip checks it.
-- **Evidence:** `rustmlx/tests/moe_ops.rs`, `moe_model.rs`, `moe_train.rs`, `moe_lora/` (`moe_real.rs`
+- **Evidence:** `rustymetal/tests/moe_ops.rs`, `moe_model.rs`, `moe_train.rs`, `moe_lora/` (`moe_real.rs`
   is ignored: the real checkpoint) and the `reference::moe` tests: top-k GPU == CPU == an independent
   oracle (ties, ±0, subnormals, NaN rows, all-equal rows, a tie storm); gathered matmul (dense and 4/8-bit,
   decode and prefill schedules, out-of-range indices) == per-row `quantized_matmul`/`matmul`; synthetic MoE

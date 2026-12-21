@@ -91,7 +91,7 @@ fn tokenizer_wordpiece_encode_and_decode_through_c_abi() {
             "type": "WordPiece",
             "unk_token": "[UNK]",
             "continuing_subword_prefix": "##",
-            "vocab": {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "rust": 4, "##mlx": 5, "!": 6}
+            "vocab": {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "rust": 4, "##ymetal": 5, "!": 6}
         },
         "post_processor": {
             "type": "BertProcessing",
@@ -108,7 +108,7 @@ fn tokenizer_wordpiece_encode_and_decode_through_c_abi() {
     assert_eq!(unsafe { rx_tokenizer_vocab_size(th, &mut vs) }, RX_OK);
     assert_eq!(vs, 7);
 
-    let text = "RustMLX!";
+    let text = "RustyMetal!";
     let mut need = 0usize;
     // Size query (out_ids = null, capacity = 0)
     assert_eq!(
@@ -137,7 +137,7 @@ fn tokenizer_wordpiece_encode_and_decode_through_c_abi() {
         unsafe { rx_tokenizer_decode(th, ids.as_ptr(), ids.len(), true, buf.as_mut_ptr().cast::<c_char>(), buf.len(), &mut byte_len) },
         RX_OK
     );
-    assert_eq!(std::str::from_utf8(&buf).unwrap(), "rustmlx!");
+    assert_eq!(std::str::from_utf8(&buf).unwrap(), "rustymetal!");
     assert_eq!(rx_tokenizer_free(th), RX_OK);
     assert_eq!(rx_tokenizer_free(th), RX_ERR_INVALID_HANDLE);
 }

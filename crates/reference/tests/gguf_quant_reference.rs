@@ -1,10 +1,10 @@
 //! The GGUF encoder against the GGUF reference's own quantisers, called through
 //! `scripts/ggml_quant_harness.c` linked to the installed ggml-base library (ignored; set
-//! `RUSTMLX_GGML_QUANT_HARNESS` to the built harness binary). Measured, not contractual: see
+//! `RUSTYMETAL_GGML_QUANT_HARNESS` to the built harness binary). Measured, not contractual: see
 //! docs/QUANTIZE_MEASUREMENTS.md.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "../../rustmlx/tests/support/tmp_path.rs"]
+#[path = "../../rustymetal/tests/support/tmp_path.rs"]
 mod tmp_path;
 
 use reference::gguf::GgufFormat;
@@ -17,7 +17,7 @@ use tmp_path::TmpPath;
 /// A fresh scratch directory for one harness call, removed when dropped.
 fn harness_dir(tag: &str) -> TmpPath {
     static N: AtomicU64 = AtomicU64::new(0);
-    TmpPath::dir("rustmlx-quant-harness", &format!("{tag}-{}", N.fetch_add(1, Ordering::Relaxed)))
+    TmpPath::dir("rustymetal-quant-harness", &format!("{tag}-{}", N.fetch_add(1, Ordering::Relaxed)))
 }
 
 /// Rows (256 values each) from many distributions: Gaussian-like, uniform, heavy-tailed,
@@ -63,9 +63,9 @@ fn ggml(harness: &str, ty: &str, x: &[f32]) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "needs RUSTMLX_GGML_QUANT_HARNESS (scripts/ggml_quant_harness.c built against ggml-base)"]
+#[ignore = "needs RUSTYMETAL_GGML_QUANT_HARNESS (scripts/ggml_quant_harness.c built against ggml-base)"]
 fn encoder_matches_ggml_reference_quantisers() {
-    let harness = std::env::var("RUSTMLX_GGML_QUANT_HARNESS").expect("set RUSTMLX_GGML_QUANT_HARNESS");
+    let harness = std::env::var("RUSTYMETAL_GGML_QUANT_HARNESS").expect("set RUSTYMETAL_GGML_QUANT_HARNESS");
     let x = corpus(7, 12 * 6 * 40); // 2880 super-blocks
     let mut failed = vec![];
     for (fmt, ty) in TYPES {
@@ -179,9 +179,9 @@ fn ours_weighted(fmt: GgufFormat, x: &[f32], w: &[f32]) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "needs RUSTMLX_GGML_QUANT_HARNESS (scripts/ggml_quant_harness.c built against ggml-base)"]
+#[ignore = "needs RUSTYMETAL_GGML_QUANT_HARNESS (scripts/ggml_quant_harness.c built against ggml-base)"]
 fn weighted_encoder_matches_ggml_quantisers() {
-    let harness = std::env::var("RUSTMLX_GGML_QUANT_HARNESS").expect("set RUSTMLX_GGML_QUANT_HARNESS");
+    let harness = std::env::var("RUSTYMETAL_GGML_QUANT_HARNESS").expect("set RUSTYMETAL_GGML_QUANT_HARNESS");
     let x = corpus(7, 12 * 6 * 40);
     let mut failed = vec![];
     for (set, w) in weight_sets() {
@@ -262,9 +262,9 @@ pub fn qp_stress(seed: u64, blocks: usize) -> (Vec<f32>, Vec<f32>) {
 const QP_BLOCKS: usize = 20_000;
 
 #[test]
-#[ignore = "needs RUSTMLX_GGML_QUANT_HARNESS (scripts/ggml_quant_harness.c built against ggml-base)"]
+#[ignore = "needs RUSTYMETAL_GGML_QUANT_HARNESS (scripts/ggml_quant_harness.c built against ggml-base)"]
 fn weighted_q4_k_scale_codes_match_ggml() {
-    let harness = std::env::var("RUSTMLX_GGML_QUANT_HARNESS").expect("set RUSTMLX_GGML_QUANT_HARNESS");
+    let harness = std::env::var("RUSTYMETAL_GGML_QUANT_HARNESS").expect("set RUSTYMETAL_GGML_QUANT_HARNESS");
     let (x, w) = qp_stress(5, QP_BLOCKS);
     for (fmt, ty) in [(GgufFormat::Q4K, "q4_K"), (GgufFormat::Q5K, "q5_K")] {
         let ours = quantize(fmt, &x, Some(&w)).unwrap();
@@ -303,9 +303,9 @@ fn ggml_weighted_row(harness: &str, ty: &str, x: &[f32], w: &[f32], n_per_row: u
 /// Subnormal inputs and subnormal intermediates (tiny values, tiny weights), plain and weighted,
 /// against the reference library, which computes with IEEE subnormals.
 #[test]
-#[ignore = "needs RUSTMLX_GGML_QUANT_HARNESS (scripts/ggml_quant_harness.c built against ggml-base)"]
+#[ignore = "needs RUSTYMETAL_GGML_QUANT_HARNESS (scripts/ggml_quant_harness.c built against ggml-base)"]
 fn subnormal_rows_match_ggml() {
-    let harness = std::env::var("RUSTMLX_GGML_QUANT_HARNESS").expect("set RUSTMLX_GGML_QUANT_HARNESS");
+    let harness = std::env::var("RUSTYMETAL_GGML_QUANT_HARNESS").expect("set RUSTYMETAL_GGML_QUANT_HARNESS");
     let k = 256 * 4;
     let rows: Vec<(&str, Vec<f32>)> = vec![
         // -0 and subnormals of both signs (gguf_quant::tests::zero_rows_are_zero_bytes)

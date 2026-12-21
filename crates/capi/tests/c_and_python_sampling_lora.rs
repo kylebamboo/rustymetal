@@ -5,16 +5,16 @@
 //! reproduce them exactly, and detaching a LoRA must restore the base logits bit for bit.
 
 mod common;
-#[path = "../../rustmlx/tests/support/tmp_path.rs"]
+#[path = "../../rustymetal/tests/support/tmp_path.rs"]
 mod tmp_path;
 
 use common::{compile_c, find_or_build_cdylib, write_phi4_and_lora};
-use rustmlx::gguf::Gguf;
-use rustmlx::lora::{LoraAdapter, LoraConfig, LoraTrainer, Targets, completion_mask};
-use rustmlx::nn::LlamaModel;
-use rustmlx::random::{DryBreakers, Key, SamplerChainParams, SamplerState, dry_breakers_from_tokenizer};
-use rustmlx::tokenizer::Tokenizer;
-use rustmlx::{Device, ExecMode};
+use rustymetal::gguf::Gguf;
+use rustymetal::lora::{LoraAdapter, LoraConfig, LoraTrainer, Targets, completion_mask};
+use rustymetal::nn::LlamaModel;
+use rustymetal::random::{DryBreakers, Key, SamplerChainParams, SamplerState, dry_breakers_from_tokenizer};
+use rustymetal::tokenizer::Tokenizer;
+use rustymetal::{Device, ExecMode};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tmp_path::TmpPath;
@@ -93,7 +93,7 @@ fn sampled_generation_lora_and_exec_mode_match_the_rust_api() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dylib = find_or_build_cdylib(&manifest_dir);
     let dylib_dir = dylib.parent().unwrap();
-    let work = TmpPath::dir("rustmlx-capi-sampling", "work");
+    let work = TmpPath::dir("rustymetal-capi-sampling", "work");
     let (model_path, lora_path, peft_dir) = (work.join("phi4.gguf"), work.join("lora.gguf"), work.join("peft"));
     write_phi4_and_lora(&model_path, &lora_path, 0x5341_4d50_4c45_4421);
 
@@ -111,7 +111,7 @@ fn sampled_generation_lora_and_exec_mode_match_the_rust_api() {
     assert_ne!(a, a_no_min_p, "min_p should matter in chain A on this fixture");
     let b_eta = sampled(&cpu, &SamplerChainParams { mirostat_eta: 0.1, ..params_b() }, DryBreakers::default(), 7, &[]);
     assert_ne!(b, b_eta, "mirostat_eta should matter in chain B on this fixture");
-    let tok = Tokenizer::from_json(&rustmlx::json::parse_bytes(DRY_TOKENIZER_JSON.as_bytes()).unwrap()).unwrap();
+    let tok = Tokenizer::from_json(&rustymetal::json::parse_bytes(DRY_TOKENIZER_JSON.as_bytes()).unwrap()).unwrap();
     let pc = params_c();
     let c = sampled(&cpu, &pc, dry_breakers_from_tokenizer(&tok, &pc.dry_sequence_breakers).unwrap(), 99, &[]);
     assert_ne!(c, sampled(&cpu, &pc, DryBreakers::default(), 99, &[]), "the DRY breakers should matter on this fixture");
@@ -166,7 +166,7 @@ fn sampled_generation_lora_and_exec_mode_match_the_rust_api() {
         .arg(DRY_TOKENIZER_JSON)
         .env("PYTHONPATH", manifest_dir.join("python"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("RUSTMLX_CAPI_LIB", &dylib)
+        .env("RUSTYMETAL_CAPI_LIB", &dylib)
         .output()
         .unwrap();
     drop(work);

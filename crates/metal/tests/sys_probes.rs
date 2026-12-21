@@ -10,7 +10,7 @@ fn sysctl_u64_matches_physical_memory_and_reads_integer_sysctls() {
     assert!(sys::sysctl_u64(c"hw.memsize").unwrap() > 0);
     let page = sys::sysctl_u64(c"hw.pagesize").unwrap();
     assert_eq!(Some(page as usize), sys::vm_page_size());
-    assert_eq!(sys::sysctl_u64(c"rustmlx.nonexistent.sysctl"), None);
+    assert_eq!(sys::sysctl_u64(c"rustymetal.nonexistent.sysctl"), None);
 }
 
 #[test]
@@ -39,7 +39,7 @@ fn peer_memory_hogs_excludes_self_and_is_sorted() {
                 if min_rss == u64::MAX {
                     let known = [
                         "llama-server", "llama-cli", "llama_runner", "ollama", "mlx_lm", "lmstudio", "vllm",
-                        "rustmlx", "python3",
+                        "rustymetal", "python3",
                     ];
                     assert!(
                         procs.iter().all(|p| {

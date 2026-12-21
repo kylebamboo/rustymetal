@@ -1,4 +1,4 @@
-# Linear attention gradients (`reference::linear_attention` ↔ `linear_attention_grad.metal`; `rustmlx::linear::grad`)
+# Linear attention gradients (`reference::linear_attention` ↔ `linear_attention_grad.metal`; `rustymetal::linear::grad`)
 
 Part of the floating-point contract ([FP_CONTRACT.md](FP_CONTRACT.md)). It pins the reverse-mode rule of
 `Prim::GatedDeltaRule` ([FP_CONTRACT_LINEAR_ATTENTION.md](FP_CONTRACT_LINEAR_ATTENTION.md), step 6), which LoRA
@@ -108,11 +108,11 @@ FP_CONTRACT.md "LoRA", unchanged. On a hybrid model:
   `model.`, `language_model.layers.` as `layers.`. Loading accepts both prefixes; the same module under
   both is a format error. An adapter is refused on a model whose layer kinds do not have its modules.
 - **Refused** (`Unsupported`): `conv1d` (not a linear layer in PEFT either), the vision tower (`visual`) and
-  the MTP head (`mtp`), which rustmlx does not load; regex `target_modules` strings, as for every model.
+  the MTP head (`mtp`), which rustymetal does not load; regex `target_modules` strings, as for every model.
 
 ## Evidence
 
-`rustmlx/tests/linear_attention/grad.rs` checks:
+`rustymetal/tests/linear_attention/grad.rs` checks:
 - the VJP on GPU == CPU == an independent host oracle (states stored for every t, HF's [Dk, Dv] layout, its own
   loops), on random inputs, Hv = 2·Hk and 3·Hk, Dk not a multiple of 32, T up to 70, nonzero `dS_T`;
 - chunk sizes 1, 3, 7 and T give identical bits;
@@ -129,4 +129,4 @@ Oracle mutants caught: a reversed scan order, a dropped `dβ`, a dropped `dα`, 
 (`D = P`), and a carry from the stale state (`S_t` for `S_{t−1}`). Implementation mutants caught by hand:
 `Kc` unfused, carry without decay (kernel), and the cross-column sum in (column, value head) order instead of
 (value head, column). LoRA on hybrid models is tested in
-`rustmlx/tests/lora/hybrid.rs`.
+`rustymetal/tests/lora/hybrid.rs`.

@@ -37,4 +37,4 @@ fp-baseline-tests.log
 .claude/worktrees/
 
 # Real-template goldens (made locally by scripts/gen_template_fixtures.py local); never committed
-crates/rustmlx/tests/fixtures/local/
+crates/rustymetal/tests/fixtures/local/

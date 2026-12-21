@@ -132,7 +132,7 @@ attention over a 16-bit store with f32 queries (refused: training uses the cache
 
 ## Evidence
 
-`rustmlx/tests/kv_dtype.rs` and `reference::kvcache`: the write equals
+`rustymetal/tests/kv_dtype.rs` and `reference::kvcache`: the write equals
 `reference::kvcache::store_kv` on both streams (RNE ties, NaN of both signs, overflow at ±65520,
 f16 subnormal results, bf16 subnormal inputs); for every
 attention path above (exact decode and prefill, both P·V tiles, forced passes, causal skip on and

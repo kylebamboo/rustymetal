@@ -36,9 +36,9 @@ Those bytes are pinned as hashes in the always-on test `encoder_bytes_are_pinned
 These whole-model runs were measured on Homebrew llama.cpp 1.1.1 / ggml 1.2.0 (historical). The
 reference is now pinned to 1.2.0 (build 13368, `7b923e60a`) / ggml 1.3.0. That version writes
 4-dimension tensor infos padded with 1s, and the synthetic opt-in parity tests
-(`RUSTMLX_REF_QUANTIZE`) are whole-file identical to it ([QUANTIZE.md](QUANTIZE.md), Reference pin).
+(`RUSTYMETAL_REF_QUANTIZE`) are whole-file identical to it ([QUANTIZE.md](QUANTIZE.md), Reference pin).
 
-The ignored test `rustmlx/tests/gguf_quantize.rs::agrees_with_llama_quantize` used this setup:
+The ignored test `rustymetal/tests/gguf_quantize.rs::agrees_with_llama_quantize` used this setup:
 
 - **Input:** `llama-quantize --allow-requantize Qwen3-Embedding-0.6B-Q8_0.gguf f16.gguf F16`, which
   has 310 tensors, 197 of them quantisable (595.7M weights).
@@ -66,7 +66,7 @@ vectorised. Rows are split over `--threads N` (byte-identical for any count); sp
 ### Loading our files
 
 Our files are byte-identical to llama.cpp's, so both engines load them. The table compares 20
-greedy tokens from rustmlx (`generate --raw --add-special`) and `llama-simple` on the same file
+greedy tokens from rustymetal (`generate --raw --add-special`) and `llama-simple` on the same file
 (the file sets `add_eos_token`). The prompts were "The capital of France is", "def fibonacci(n):"
 and "Once upon a time, in a small village,".
 
@@ -107,15 +107,15 @@ matmul on Metal rounds its operands (activations and dequantised weights) to hal
   zero; nearest-grid and weighted RMS bounds for weighted Q4_K/Q5_K/Q6_K; Q5_0 hand-worked blocks
   (integers −16..15 with d = 1, sign of ties, the zero block's `d = −0` and quants 16); Q5_K
   constant 1 (all fifth bits set).
-- **imatrix files** (`rustmlx::imatrix` unit tests): legacy and GGUF round trips, the weights
+- **imatrix files** (`rustymetal::imatrix` unit tests): legacy and GGUF round trips, the weights
   (count 0 → 1, ncall 0 → raw values), refusals (no metadata, a sum without counts, truncation).
   Driver tests: weights per tensor on every row, a missing entry plain, `token_embd` size mismatch
   tolerated, other mismatches and non-finite values refused, the `quantize.imatrix.*` keys.
-- **Safetensors** (`rustmlx/tests/hf_to_gguf.rs`): synthetic llama/qwen2/qwen3 directories (two
+- **Safetensors** (`rustymetal/tests/hf_to_gguf.rs`): synthetic llama/qwen2/qwen3 directories (two
   shards with an index) convert losslessly with logits bit-identical to the directory on CPU and GPU,
   the converter's key order, types, `[PAD]` tokens, token types, special ids, the permutation row by
   row, the GGUF tokenizer encoding as tokenizer.json does, the fingerprints, and refusals.
-- **Driver** (`rustmlx/tests/gguf_quantize.rs`): on a synthetic 8-layer qwen3 it checks the types
+- **Driver** (`rustymetal/tests/gguf_quantize.rs`): on a synthetic 8-layer qwen3 it checks the types
   by rule, bytes equal to the encoder's, metadata keys, order and tags, loading, and GPU == CPU
   logits. Relative logit error against the dense model is 0.005 (Q8_0), 0.019 (Q6_K), 0.055
   (Q4_K_M) and 0.078 (pure Q4_K). Fallbacks and errors are also checked, and a failed run removes
@@ -203,14 +203,14 @@ mixed prose, code and multilingual text (6 chunks, 196 entries), saved as GGUF a
 | Q4_K_M, legacy `.dat` imatrix | yes |
 
 196 of the 197 quantised tensors used imatrix weights; `token_embd.weight` (no entry) did not, as
-in llama.cpp. Ignored test: `rustmlx/tests/gguf_quantize.rs::agrees_with_llama_quantize_imatrix`.
+in llama.cpp. Ignored test: `rustymetal/tests/gguf_quantize.rs::agrees_with_llama_quantize_imatrix`.
 
 ### Q5_0, Q5_K, the 70B rule and the fallback
 
 `plan_70b_rule_and_fallbacks` (always on) checks the types; the ignored
 `rule_70b_and_q5_0_fallback_agree_with_llama_quantize` builds synthetic models with tiny dims
 (embedding 256, feed-forward 288 so that `ffn_down` rows fall back) and compares whole files with
-`llama-quantize`, plain, `--pure` and with a rustmlx-written imatrix:
+`llama-quantize`, plain, `--pure` and with a rustymetal-written imatrix:
 
 | Model | Q4_K_M attn_v | Whole files identical |
 |---|---|---|
@@ -228,23 +228,23 @@ Every model has 40 or 80 Q5_0 `ffn_down` tensors (Q4_K fallback) and, under Q4_K
 ```sh
 # encoder against the installed ggml-base
 cc -O2 -o /tmp/qh scripts/ggml_quant_harness.c -L"$(brew --prefix ggml)/lib" -lggml-base -Wl,-rpath,"$(brew --prefix ggml)/lib"
-RUSTMLX_GGML_QUANT_HARNESS=/tmp/qh cargo test --release -p reference --test gguf_quant_reference -- --ignored --nocapture
+RUSTYMETAL_GGML_QUANT_HARNESS=/tmp/qh cargo test --release -p reference --test gguf_quant_reference -- --ignored --nocapture
 # whole model
 llama-quantize --allow-requantize model-Q8_0.gguf /tmp/f16.gguf F16
 for t in Q8_0 Q6_K Q4_K_M; do llama-quantize /tmp/f16.gguf /tmp/llama_$t.gguf $t; done
-RUSTMLX_QUANT_SRC=/tmp/f16.gguf RUSTMLX_QUANT_REF_Q8_0=/tmp/llama_Q8_0.gguf RUSTMLX_QUANT_REF_Q6_K=/tmp/llama_Q6_K.gguf \
-  RUSTMLX_QUANT_REF_Q4_K_M=/tmp/llama_Q4_K_M.gguf cargo test --release -p rustmlx --test gguf_quantize -- --ignored --nocapture
+RUSTYMETAL_QUANT_SRC=/tmp/f16.gguf RUSTYMETAL_QUANT_REF_Q8_0=/tmp/llama_Q8_0.gguf RUSTYMETAL_QUANT_REF_Q6_K=/tmp/llama_Q6_K.gguf \
+  RUSTYMETAL_QUANT_REF_Q4_K_M=/tmp/llama_Q4_K_M.gguf cargo test --release -p rustymetal --test gguf_quantize -- --ignored --nocapture
 # with an imatrix
 llama-imatrix -m /tmp/f16.gguf -f calib.txt -o /tmp/imatrix.gguf -c 256 --no-ppl
 for t in Q8_0 Q6_K Q4_K_M; do llama-quantize --imatrix /tmp/imatrix.gguf /tmp/f16.gguf /tmp/im_$t.gguf $t; done
-RUSTMLX_QUANT_SRC=/tmp/f16.gguf RUSTMLX_IMATRIX=/tmp/imatrix.gguf RUSTMLX_QUANT_REF_IM_Q4_K_M=/tmp/im_Q4_K_M.gguf \
-  cargo test --release -p rustmlx --test gguf_quantize agrees_with_llama_quantize_imatrix -- --ignored --nocapture
+RUSTYMETAL_QUANT_SRC=/tmp/f16.gguf RUSTYMETAL_IMATRIX=/tmp/imatrix.gguf RUSTYMETAL_QUANT_REF_IM_Q4_K_M=/tmp/im_Q4_K_M.gguf \
+  cargo test --release -p rustymetal --test gguf_quantize agrees_with_llama_quantize_imatrix -- --ignored --nocapture
 # 70B rule and Q5_0 fallback (synthetic 80-layer models)
-RUSTMLX_REF_QUANTIZE=$(which llama-quantize) cargo test --release -p rustmlx --test gguf_quantize rule_70b -- --ignored --nocapture
+RUSTYMETAL_REF_QUANTIZE=$(which llama-quantize) cargo test --release -p rustymetal --test gguf_quantize rule_70b -- --ignored --nocapture
 # safetensors: convert_hf_to_gguf.py in a throwaway venv (transformers 4.57.6, torch, llama.cpp's gguf-py)
 python convert_hf_to_gguf.py <dir> --outtype f16 --outfile /tmp/theirs.gguf
-RUSTMLX_HF_DIR=<dir> RUSTMLX_HF_GGUF_F16=/tmp/theirs.gguf cargo test --release -p rustmlx --test hf_to_gguf -- --ignored --nocapture
+RUSTYMETAL_HF_DIR=<dir> RUSTYMETAL_HF_GGUF_F16=/tmp/theirs.gguf cargo test --release -p rustymetal --test hf_to_gguf -- --ignored --nocapture
 # name / model-card metadata oracle (gguf-py from a llama.cpp checkout; PyYAML, numpy)
-PYTHONPATH=<llama.cpp>/gguf-py python scripts/gen_hf_metadata_fixtures.py crates/rustmlx/tests/fixtures
-cargo test --release -p rustmlx --lib agrees_with_gguf_py -- --nocapture
+PYTHONPATH=<llama.cpp>/gguf-py python scripts/gen_hf_metadata_fixtures.py crates/rustymetal/tests/fixtures
+cargo test --release -p rustymetal --lib agrees_with_gguf_py -- --nocapture
 ```

@@ -1,11 +1,11 @@
-# Weight-Space Patching (`rustmlx wsp` & `crates/capi` `WeightEditSession`)
+# Weight-Space Patching (`rustymetal wsp` & `crates/capi` `WeightEditSession`)
 
 Forward-only weight-space localization and transactional surgical column/scalar editing (`docs/FP_CONTRACT_WSP.md`) with zero gradients, zero full-tensor copies, and bit-identical LIFO rollback.
 
-## 1. CLI `rustmlx wsp auto-deloop`
+## 1. CLI `rustymetal wsp auto-deloop`
 
 ```bash
-rustmlx wsp auto-deloop \
+rustymetal wsp auto-deloop \
   --model <dense-safetensors-dir> \
   --prompts <prompts.txt> \
   --budget <10|25|50> \
@@ -27,12 +27,12 @@ rustmlx wsp auto-deloop \
 | `--corpus <file>` | none | Optional text corpus for T0 PPL guard (`rel_change <= 0.01`); reported `"skipped"` when absent. |
 | `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed echo; writes `<out>/edits.json` (no weight tensors). |
 
-## 2. CLI `rustmlx wsp verify-quant`
+## 2. CLI `rustymetal wsp verify-quant`
 
 Streaming Edit-Delta SNR (`SNR_delta`) & delta-cosine verifier for post-edit GGUF exports (zero full-tensor or 1 GB 3D expert copy):
 
 ```bash
-rustmlx wsp verify-quant \
+rustymetal wsp verify-quant \
   --base-bf16 <base-safetensors-dir> \
   --edited-bf16 <edited-safetensors-dir> \
   --edits <edits.json> \
@@ -44,7 +44,7 @@ Reads only `unique_edited` columns from safetensors and single quantised blocks 
 
 ## 3. C11 ABI & Python `WeightEditSession` (`crates/capi`)
 
-- **Header (`crates/capi/include/rustmlx.h`):** `rx_wsp_session_handle`, `RX_ERR_BUDGET_EXCEEDED = 7` (`rx_last_error()` = `"forward budget exhausted"`), versioned `rx_wsp_edit_opts_t` (`struct_size` + `reserved == 0`), `rx_wsp_column_score_t`, `rx_wsp_head_score_t`.
+- **Header (`crates/capi/include/rustymetal.h`):** `rx_wsp_session_handle`, `RX_ERR_BUDGET_EXCEEDED = 7` (`rx_last_error()` = `"forward budget exhausted"`), versioned `rx_wsp_edit_opts_t` (`struct_size` + `reserved == 0`), `rx_wsp_column_score_t`, `rx_wsp_head_score_t`.
 - **Symbols:** `rx_wsp_session_{new,free}`, `rx_wsp_forwards_remaining`, `rx_wsp_{snapshot,rollback,commit}`, `rx_wsp_locate_{down_proj_columns,attention_heads,moe_expert_columns}`, `rx_wsp_apply_{project_columns,scale_columns,scale_attention_head,project_expert_columns,scale_expert_columns}`, `rx_wsp_generate_greedy`, `rx_wsp_export_edits_json`. Zero gradient / backward / VJP / optimizer symbols are exported.
 - **Safety invariants:** 1 active session per model (`RX_ERR_UNSUPPORTED` on second session or concurrent LoRA load/detach), strict lock hierarchy (`wsp_sessions -> WspSessionSlot -> ModelSlot::lock`), pre-dispatch forward budget enforcement (`rx_wsp_generate_greedy` costs 1 forward; `rx_wsp_locate_moe_expert_columns` costs 2 forwards), KV-cache epoch invalidation on every apply/rollback/free, and poison-safe auto-rollback of open `rx_wsp_snapshot` frames on `rx_wsp_session_free` (edits applied without an active `rx_wsp_snapshot` frame are retained).
-- **Python (`crates/capi/python/rustmlx`):** `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, and `edits_json() -> dict`.
+- **Python (`crates/capi/python/rustymetal`):** `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, and `edits_json() -> dict`.

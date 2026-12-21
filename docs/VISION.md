@@ -1,7 +1,7 @@
 # Vision input (`--mmproj`): design and reference notes
 
 Status: **design** (phase 1; Muse Glimmer 1.5 images added in §4.3). This document records what the reference does, measured on this machine,
-and how rustmlx reproduces it. Later phases update the "Status" lines as pieces land.
+and how rustymetal reproduces it. Later phases update the "Status" lines as pieces land.
 
 Reference: llama.cpp **1.2.0** (Homebrew bottle, build 13368, commit `7b923e60a`), the binary the user's
 `llama-server --mmproj` runs. Source reading used the closest local tree (commit `3a4d304`, 2026-12-09);
@@ -27,7 +27,7 @@ difference was measured, not assumed. Harnesses used for the measurements link t
 | output | 2048 = Qwen4 `n_embd` | 2816 = Gemma 4 `n_embd` |
 
 Both files store only F32 and BF16 tensors; the loader also accepts F16 and the GGUF quant types
-rustmlx already dequantises (a quantised mmproj is legal GGUF), and refuses anything else by name.
+rustymetal already dequantises (a quantised mmproj is legal GGUF), and refuses anything else by name.
 
 ## 2. Image decoding (measured)
 
@@ -44,10 +44,10 @@ GIF, BMP, ...) ahead of stb_image (`nm libmtmd.dylib`: `wuffs_jpeg__decoder__*`,
 | PNG (8/16-bit, gray, gray+alpha, RGBA, palette, 1-bit, Adam7) | identical | — |
 | GIF (first frame), BMP 24-bit and 8-bit palette | identical | — |
 | JPEG baseline / progressive, 4:4:4, 4:2:2, 4:2:0, 4:1:1, 1×2, gray, restart markers, CMYK | **differs** (up to 96 levels on 4:2:2 edges, IDCT ±1–3 elsewhere) | **identical to libjpeg-turbo `djpeg` defaults** (`-dct int` islow IDCT, fancy upsampling) on every fixture, CMYK included; `-nosmooth`, `-dct fast`, `-dct float` all differ |
-| WebP lossy, lossless, lossy+alpha | stb cannot decode | the system `ffmpeg` (`-f rawvideo -pix_fmt rgb24`, what the helper spawns): lossless is identical to it and to `dwebp`; lossy decodes to identical YUV planes but ffmpeg's swscale RGB conversion differs from `dwebp`'s (machine dependent); rustmlx follows `dwebp` (below) |
+| WebP lossy, lossless, lossy+alpha | stb cannot decode | the system `ffmpeg` (`-f rawvideo -pix_fmt rgb24`, what the helper spawns): lossless is identical to it and to `dwebp`; lossy decodes to identical YUV planes but ffmpeg's swscale RGB conversion differs from `dwebp`'s (machine dependent); rustymetal follows `dwebp` (below) |
 
-Consequences for rustmlx (zero crates, so every decoder is ours). **Status: JPEG, PNG, GIF, BMP done; WebP done, verified against libwebp (lossy) and ffmpeg / libwebp (lossless), not against the reference's lossy route**
-(`rustmlx::image`, `crates/rustmlx/tests/image_decode.rs`): 110 fixtures — every JPEG sampling factor
+Consequences for rustymetal (zero crates, so every decoder is ours). **Status: JPEG, PNG, GIF, BMP done; WebP done, verified against libwebp (lossy) and ffmpeg / libwebp (lossless), not against the reference's lossy route**
+(`rustymetal::image`, `crates/rustymetal/tests/image_decode.rs`): 110 fixtures — every JPEG sampling factor
 (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1, 4:2:1-style 4x2), baseline / progressive / restart intervals, gray, CMYK,
 image sizes from 1×1 to 640×481, PNG of every colour type and depth incl. Adam7 and odd widths at 1/2/4 bits,
 GIF transparency / background / interlace, BMP 1/4/8/16 (565, 4444)/24/32-bit — decode to exactly the
@@ -65,14 +65,14 @@ reference's bytes (FNV-1a hashes of the bottle's output in `tests/fixtures/image
   `ONE_HALF` rounding), JFIF / Adobe / component-id colour-space rules, CMYK and YCCK (Adobe-inverted,
   `c·k/255` rounded). **Measured divergence from libjpeg-turbo**: at chroma widths ≤ 2 (images 1–4 px wide)
   libjpeg-turbo switches to box replication; the reference keeps the triangle filter with clamped edges, and
-  so does rustmlx. Arithmetic coding, lossless / hierarchical and 12-bit JPEG are refused.
+  so does rustymetal. Arithmetic coding, lossless / hierarchical and 12-bit JPEG are refused.
 - **GIF** first frame: LZW, global / local palette, interlace. The canvas starts black; transparent pixels of
   the frame stay black; pixels outside the frame take the background colour only when its index is non-zero.
 - **BMP**: 1/4/8-bit palette, 16/32-bit bit fields (channels widened by bit replication), 24/32-bit; RLE refused.
 - **WebP** (phase 2b, **done**): the reference result depends on the machine's `ffmpeg` (its native VP8
-  decoder + swscale to rgb24); without ffmpeg the reference itself cannot decode WebP. So rustmlx's WebP is an
+  decoder + swscale to rgb24); without ffmpeg the reference itself cannot decode WebP. So rustymetal's WebP is an
   extension, verified against **libwebp 1.6.0** (`dwebp -nodither`, default fancy upsampling; Pillow 13's
-  bundled libwebp agrees) rather than against the bottle. `rustmlx::image::webp` (tests: `tests/image_webp.rs`, fixtures in `tests/fixtures/images/webp/` with libwebp's hashes; a lossless WebP of `p_rgb.png` is also pinned to the PNG's pixels through the media store):
+  bundled libwebp agrees) rather than against the bottle. `rustymetal::image::webp` (tests: `tests/image_webp.rs`, fixtures in `tests/fixtures/images/webp/` with libwebp's hashes; a lossless WebP of `p_rgb.png` is also pinned to the PNG's pixels through the media store):
   - *Container*: RIFF; `VP8X` (canvas must equal the image size), unknown chunks and `ALPH` skipped, `VP8 ` /
     `VP8L`. Animation (`VP8X` flag, `ANIM` / `ANMF`) is refused with `Unsupported`. Alpha is dropped like every
     other format (lossless alpha is ignored, an `ALPH` plane is never decoded: the output is RGB8).
@@ -136,14 +136,14 @@ Shapes in row-major `[tokens, features]`; `P = (w̄/16)·(h̄/16)` patches.
   all patches, scale `1/sqrt(72)`.
 - Vision RoPE (`GGML_ROPE_TYPE_VISION`, θ = 10 000, `n_dims = 36`): NeoX pairing `(i, i+36)` over the whole
   72-d head; pair `j < 18` rotates by `y · θ^(−2j/36)`, pair `j ≥ 18` by `x · θ^(−2(j−18)/36)`, where `(y, x)`
-  are the patch row / column in the block order above. In rustmlx this is the ordinary `rope` rotation with
+  are the patch row / column in the block order above. In rustymetal this is the ordinary `rope` rotation with
   host cos/sin tables built per patch.
 - `post_ln`; view `[P/4, 4·1152]` (the 4 patches of a block concatenated); `mm.0` + b, GELU, `mm.2` + b →
   `[P/4, 2048]`. Merged-token order is row-major over the `(gw/2) × (gh/2)` grid.
 
-**Status (Qwen): done** — `rustmlx::vision::VisionModel` (`crates/rustmlx/src/vision/`). Tests
+**Status (Qwen): done** — `rustymetal::vision::VisionModel` (`crates/rustymetal/src/vision/`). Tests
 (`tests/vision_encoder.rs`, `tests/vision_preprocess.rs`): GPU == CPU 0 ULP under `ExecMode::Exact` on
-synthetic BF16 and Q8_0 mmproj files and on the real file (`#[ignore]`d, `RUSTMLX_QWEN_MMPROJ`); an
+synthetic BF16 and Q8_0 mmproj files and on the real file (`#[ignore]`d, `RUSTYMETAL_QWEN_MMPROJ`); an
 independent f64 forward written from this section agrees to 7e-8 relative RMS (swapping the RoPE axes,
 the 2×2 order, the merger layout or the position interpolation each fail it by 2.6e-2 or more); token grids
 equal the reference's for 13 image sizes (1×1 to 4000×3000, extreme aspect ratios); the resampler equals
@@ -159,9 +159,9 @@ Parity with the reference (Metal, 1.2.0 bottle) on the real Qwen4 mmproj, 2048-d
 | 640×488 photo | 20×15 | 8.8 % | 0.48 (0.92) | 0.648 |
 
 The last row is the reference's own instability: on that image its Metal and CPU backends differ by the same
-8.8 % (min cosine 0.642) on the same few high-norm tokens; rustmlx is closer to the reference's CPU result
+8.8 % (min cosine 0.642) on the same few high-norm tokens; rustymetal is closer to the reference's CPU result
 (3.8 %). The reference's GPU-vs-CPU spread is the tolerance class (≈ 1 % typical). Encode time (M3 Ultra,
-1920×1080 → 8160 patches): rustmlx 3.0 s, reference 1.5 s; `ExecMode::Fast` is not faster yet (head dim 72
+1920×1080 → 8160 patches): rustymetal 3.0 s, reference 1.5 s; `ExecMode::Fast` is not faster yet (head dim 72
 has no T1 flash-attention kernel) — a known gap.
 
 ### 4.2 Gemma 4 (`gemma4v`)
@@ -184,7 +184,7 @@ has no T1 flash-attention kernel) — a known gap.
 | 640×488 photo | 13×10 | 6.5 % | 0.933 | 3.35 % (min cos 0.975) |
 
 As for Qwen, the large differences sit on a few high-norm tokens (most tokens agree to cosine ≥ 0.999); on the
-640×488 image rustmlx is 5.3 % from the reference's CPU result and the reference's own backends differ by 3.35 %.
+640×488 image rustymetal is 5.3 % from the reference's CPU result and the reference's own backends differ by 3.35 %.
 Rounding the K/V to f16 (the reference's flash-attention path) or keeping matmul inputs in f32 does not narrow it.
 
 ### 4.3 Muse Glimmer 1.5 (`muse-glimmer-1.5`)
@@ -227,7 +227,7 @@ swapped axes, no windows, aligned-corner positions and a spatial-outer shuffle e
 End to end against llama.cpp master (2026-12-19, Metal) on the real `Muse-Glimmer-1.5-30B-INT4-Q4_K` + mmproj,
 a Golden Gate photo at three sizes (800x500, 300x200, 1600x400), `reasoning_effort: low`, first answer token
 (`Golden`, after ` to=user<|message|>`): prompt token counts identical (695 / 250 / 971), first-token KL
-(top 20, reference vs rustmlx Fast) 2e-5 on all three, same top-1 and 10 of 10 top-10; greedy descriptions agree in
+(top 20, reference vs rustymetal Fast) 2e-5 on all three, same top-1 and 10 of 10 top-10; greedy descriptions agree in
 content and diverge in wording after 24 to 300 characters (near ties).
 A 3840 x 2160 photo at `--image-max-tokens 4096` (4096 image tokens, 16 384 patches, flash attention): 31 s cold
 request (about 11 s of it decode + encode), 1 s when the image repeats; peak footprint 23.8 GB (15.0 GB resident).
@@ -246,7 +246,7 @@ check), `qwen4::mm` unit tests (the position rule, the IMRoPE axis cycle).
 
 - OpenAI `content` parts `{"type":"image_url","image_url":{"url":...}}`: `data:image/...;base64,` URIs,
   bare base64, `http(s)://` (reference downloads public hosts only, 10 MB / 10 s) and `file://` (only with
-  `--media-path`). rustmlx: data URIs and bare base64; `file://` under `--media-path`; **remote URLs are
+  `--media-path`). rustymetal: data URIs and bare base64; `file://` under `--media-path`; **remote URLs are
   refused** with a clear error (no TLS without crates; documented divergence).
 - Each image part becomes a media marker text; a message with media is flattened to one string, parts
   joined by `\n` except next to a marker; the chat template renders that string. The marker is then split
@@ -264,19 +264,19 @@ check), `qwen4::mm` unit tests (the position rule, the IMRoPE axis cycle).
 - `qwen4exp` uses **interleaved M-RoPE** (`LLAMA_ROPE_TYPE_IMROPE`), sections `[11, 11, 10, 0]` over the 64
   rotary dims (32 pairs). Pair `s` takes its position from section `t` if `s % 3 == 0 && s < 33`, `h` if
   `s % 3 == 1 && s < 33`, `w` if `s % 3 == 2 && s < 30`, else `e` (never reached here). Text tokens carry
-  `(p, p, p, 0)`, which is exactly the 1-D table rustmlx uses today — text-only prompts are unchanged, bit
+  `(p, p, p, 0)`, which is exactly the 1-D table rustymetal uses today — text-only prompts are unchanged, bit
   for bit.
 - An image of `nx × ny` merged tokens starting at position `p0` gives token `i` the positions
   `t = p0`, `h = p0 + i / nx`, `w = p0 + i % nx`, and the image advances the position counter by
-  `max(nx, ny)` (not by its token count). So after an image, **RoPE position ≠ KV index**: rustmlx keeps a
+  `max(nx, ny)` (not by its token count). So after an image, **RoPE position ≠ KV index**: rustymetal keeps a
   per-sequence `pos_delta` (sum over images of `max(nx,ny) − nx·ny`) and builds cos/sin tables per token from
   `(t, h, w)` (`reference::rope` gains a per-pair-position table builder; same `sin_cos_f64(pos · inv_j)`
   per entry, so text rows stay bit-identical). The causal mask stays on KV indices.
 - QSA (the lightning-indexer sparse attention) pools keys in blocks of 4 and ropes each pooled key at the
-  **M-RoPE position of the block's first member**; rustmlx's strided pool tables become per-block position
+  **M-RoPE position of the block's first member**; rustymetal's strided pool tables become per-block position
   lookups through the same builder.
 - PLE (per-layer n-gram hash embeddings): an image position hashes as token `ple.image_token_id` = 248056
-  (`<|image_pad|>`), both as the current token and as a predecessor in later windows. rustmlx feeds image
+  (`<|image_pad|>`), both as the current token and as a predecessor in later windows. rustymetal feeds image
   positions with token id 248056 in the token stream, so the existing PLE path is right without change.
 - Causal attention throughout (no bidirectional image block for this model).
 
@@ -287,7 +287,7 @@ check), `qwen4::mm` unit tests (the position rule, the IMRoPE axis cycle).
   already in model scale).
 - For the 26B-A4B (`mmproj n_embd` 2816, i.e. not E2B/E4B) the image block is decoded **non-causally**: every
   image token attends to all tokens of its own image (and everything before), still causal across the rest.
-  rustmlx: a mask variant "causal except bidirectional inside `[a, b)`" for the image span; the image span
+  rustymetal: a mask variant "causal except bidirectional inside `[a, b)`" for the image span; the image span
   must be prefilled in one chunk.
 - No PLE on this model (`embedding_length_per_layer_input = 0`).
 
@@ -307,7 +307,7 @@ tiny random tower (`tests/pixtral_vision.rs`, f32 round-off, GPU == CPU).
 
 ### 5.4 Prompt / prefix cache, persistence and request limits
 
-The reference keys cached image chunks by the SHA-256 of the file bytes. rustmlx's caches key on token ids, so
+The reference keys cached image chunks by the SHA-256 of the file bytes. rustymetal's caches key on token ids, so
 an image of `n` tokens becomes `n` *media ids* (bit 31, outside every vocabulary): a start id
 `bit31 | bit30 | handle` and then `bit31 | k` for `k = 1 .. n-1`. The handle comes from a per-run table
 SHA-256 → handle (30 bits, never reused within a run): the same image gets the same ids and reuses its KV in
@@ -351,17 +351,17 @@ prefix past it. The model sees the placeholder id (PLE) and the projector rows.
   it uses the T1 matmul / flash attention paths; deterministic per chip/OS (T0) only.
 - Parity with the reference is a tolerance, not a contract: the reference itself differs GPU vs CPU by
   **0.68 % relative RMS (max abs 0.18 on |x| ≤ 18.8)** on the Gemma 4 projector for a 67×45 image (77 tokens).
-  Phase 3/5 report rustmlx vs reference (Metal) as max abs / relative RMS and hold the T1 path within a
+  Phase 3/5 report rustymetal vs reference (Metal) as max abs / relative RMS and hold the T1 path within a
   stated bound of the same order.
 - LLM side: image rows enter as embeddings (dtype of the model's embedding rows); the M-RoPE table builder is
   a host T0 function; everything after is the existing T2 / T1 model path.
 
-## 7. What rustmlx needs (plan)
+## 7. What rustymetal needs (plan)
 
 | phase | work |
 |---|---|
-| 2 | **done** (incl. WebP, 2b): `rustmlx::image`: PNG, JPEG (libjpeg-turbo arithmetic), GIF, BMP, WebP (libwebp), magic-byte refusal of TGA/PSD/HDR/PIC/PNM; fixtures + expected-pixel hashes from the bottle; fuzz test. |
-| 3 | **done** (Qwen): `rustmlx::vision`: mmproj GGUF loader (`clip.*` keys, both projector types), preprocessing, Qwen encoder; GPU == CPU test; parity vs the bottle's embeddings (harness dump). |
+| 2 | **done** (incl. WebP, 2b): `rustymetal::image`: PNG, JPEG (libjpeg-turbo arithmetic), GIF, BMP, WebP (libwebp), magic-byte refusal of TGA/PSD/HDR/PIC/PNM; fixtures + expected-pixel hashes from the bottle; fuzz test. |
+| 3 | **done** (Qwen): `rustymetal::vision`: mmproj GGUF loader (`clip.*` keys, both projector types), preprocessing, Qwen encoder; GPU == CPU test; parity vs the bottle's embeddings (harness dump). |
 | 4 | **done** (e2e: §8) Qwen4 integration: multimodal prompt type (tokens + image spans), M-RoPE tables + `pos_delta` in the KV cache, QSA pool positions, `generate --image`, `serve --mmproj` with OpenAI / Anthropic / Ollama image parts, cache keys, refusals; end-to-end vs `llama-mtmd-cli` at temperature 0. |
 | 5 | **done** (e2e: §8) Gemma 4 encoder, non-causal image block, unscaled image rows; same checks. |
 
@@ -370,11 +370,11 @@ Out of scope: video, audio, remote URL download, `--image-*-tokens` beyond the r
 ## 8. End to end (M3 Ultra, 2026-12-18)
 
 The reference side is a harness on the 1.2.0 bottle's `libmtmd` / `libllama` (prompt text with the media
-marker → `mtmd_tokenize` → `mtmd_helper_eval_chunks`, greedy); the rustmlx side renders the same text with the
+marker → `mtmd_tokenize` → `mtmd_helper_eval_chunks`, greedy); the rustymetal side renders the same text with the
 projector's placeholder, `--exec fast`. Token sequences are identical (image positions included: the reference's
 `n_past` after the 640×488 image is 47 = 4 + max(20, 15) + 23, the same as `KvCache::mm_next_pos`).
 
-| model, prompt | first-token KL(ref ‖ rustmlx) | top-1 / top-10 overlap | greedy answer |
+| model, prompt | first-token KL(ref ‖ rustymetal) | top-1 / top-10 overlap | greedy answer |
 |---|---|---|---|
 | Qwen4-35B Q6_K, newspaper (640×488): "main headline?" | 0.17 (0.055 with the reference's own image rows) | same / 6 | "…is "Men Walk on Moon."" — reference continues "; Astronauts Land on Planet, …"; with the reference's image rows the whole answer is identical |
 | Qwen4-35B, Golden Gate (800×450): "describe" | 0.017 | same / 10 | first 17 words identical |
@@ -384,7 +384,7 @@ projector's placeholder, `--exec fast`. Token sequences are identical (image pos
 | Gemma 4 26B, text only | 0.0000 | same / 10 | identical |
 
 On the Qwen newspaper prompt the image rows themselves differ by 8.8 % rel. RMS on a few unstable tokens (§4.1);
-feeding rustmlx the reference's image rows leaves KL 0.055. Checks that the remainder is numerical, not a position
+feeding rustymetal the reference's image rows leaves KL 0.055. Checks that the remainder is numerical, not a position
 error: swapping the h / w M-RoPE axes raises it to 0.21, placing all image rows on the t axis to 0.15, and
 `ExecMode::Exact` gives 0.058.
 

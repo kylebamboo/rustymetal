@@ -1,4 +1,4 @@
-// GGUF ternary and 1-bit formats over rustmlx's aligned planes (twin of crates/reference/src/gguf.rs
+// GGUF ternary and 1-bit formats over rustymetal's aligned planes (twin of crates/reference/src/gguf.rs
 // + gguf/iq1.rs): TQ1_0 (ggml_type 34, 54 B / 256), TQ2_0 (35, 66 B / 256), IQ1_S (19, 50 B / 256),
 // IQ1_M (29, 56 B / 256), and Q1_0 (41), Q2_0 (42), PTQ1_0 (143) below. Concatenated after gguf.metal and gguf_moe.metal.
 //

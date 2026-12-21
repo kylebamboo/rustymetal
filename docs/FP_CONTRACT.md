@@ -60,7 +60,7 @@ route identically to **`ExecMode::Exact`** (the bit-exact T2 contract below).
   always runs the scalar split-K kernel: a verify row is therefore not bit-equal to the same token decoded alone, which is
   already true of every Fast kernel (the matmul tile shapes differ with `tq`). Speculative acceptance compares the target's
   verify logits with the draft (`spec.rs`, `serve`), never against a separate decode, and the logprob paths read the
-  logits of the pass that produced the token, so nothing assumes verify == decode. `RUSTMLX_MLA_SCALAR=1` (debugging /
+  logits of the pass that produced the token, so nothing assumes verify == decode. `RUSTYMETAL_MLA_SCALAR=1` (debugging /
   A-B switch) forces the scalar kernel; both knobs are read once per process.
   The flash decode applies from the first key: until December 2026 a Fast-mode decode of up to 4 rows over
   fewer than 256 keys ran the T2 flash decode, so every Fast-mode model with head dim 64, 128, 256 or 512
@@ -148,7 +148,7 @@ and a canonical NaN (`reference::dtype::Dtype::{load, store}` ↔ `dtype.metal`)
 - Casts are load then store: exact widening, RNE narrowing, no arithmetic (so no DAZ). Raw subnormal
   bits survive f32↔bf16, as on the CPU.
 - Binary ops require equal dtypes. There is no implicit promotion; use `astype`.
-- Evidence: `rustmlx/tests/dtypes.rs`. It tests every f16 and bf16 value for widen, round-trip,
+- Evidence: `rustymetal/tests/dtypes.rs`. It tests every f16 and bf16 value for widen, round-trip,
   cross-casts and `exp`, plus tie-point and random f32→f16/bf16 narrowing, broadcast `+ - * /` over
   random bit patterns, and `sum`, all on both streams against an oracle built from `reference::fp`.
 
@@ -215,23 +215,23 @@ Bit-exact `neg`, `abs`, `maximum`, `minimum`, `relu`, `clamp`, flushed compariso
 
 Connected elementwise region codegen, epilogues/prologues, alias views, and plan caching without changing a single bit: [fp-contract/fusion-autodiff.md](fp-contract/fusion-autodiff.md).
 
-## Autodiff (`rustmlx::grad`)
+## Autodiff (`rustymetal::grad`)
 
 Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains, explicit `SwiGlu` and `exp` VJPs, and `grad_norm`: [fp-contract/fusion-autodiff.md](fp-contract/fusion-autodiff.md). Activation checkpointing, the query-row chunked attention VJP, and the explicit GeGLU VJP: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md).
 
-## LoRA (`rustmlx::lora`)
+## LoRA (`rustymetal::lora`)
 
 Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, gradient accumulation, and links to DoRA/LoRA+/IA³/DPO/merge companion contracts: [fp-contract/lora.md](fp-contract/lora.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md). Per-`N`-layer activation checkpointing (`--checkpoint-every`), sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md).
 
-## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustmlx::random`)
+## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustymetal::random`)
 
 Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `argsort`, `cumsum`, `top_k`/`top_p` nucleus filtering, the extended `llama.cpp`-order stateful sampler chain (penalties, DRY, Mirostat v2, `top_n_sigma`, `typical_p`, `min_p`, XTC), and sign-preserving byte-level Grammar PDA logit masking + Rank 8 forced-token batched fast-forward (`response_format`, JSON Schema, GBNF `grammar`): [fp-contract/sampling.md](fp-contract/sampling.md), [FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md), and [FP_CONTRACT_GRAMMAR_MASK.md](FP_CONTRACT_GRAMMAR_MASK.md).
 
-## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustmlx::moe`)
+## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustymetal::moe`)
 
 `f32` router softmax, deterministic `top_k`, ascending-expert-id combine, shared-expert gating, and bucketed/fused MoE schedules: [fp-contract/moe.md](fp-contract/moe.md).
 
-## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustmlx::kvcache`)
+## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustymetal::kvcache`)
 
 Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, atomic chunked prefill, and bit-preserving `KvCache::shrink_to_fit` / `shrink_to`: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 
@@ -257,9 +257,9 @@ and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE chec
 T5 encoders, bidirectional sliding-window attention, and Unigram tokenizers: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
 [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md).
 
-## Residual-stream steering, abliteration & WSP (`reference::procrustes`, `reference::abliterate` ↔ `rustmlx::steer`, `rustmlx::abliterate`, `rustmlx::wsp`)
+## Residual-stream steering, abliteration & WSP (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`)
 
-Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md). Weight-space patching (WSP) Exact-tier attention/MLP/pre-MLP probes (`attention_weights_at`, `mlp_activations_at`, Gemma 4 `pre_mlp_states_at`, 256-aligned SWA slicing, streaming `max_layers_per_pass`) and T0 host `f64` acceptance guards (`rustmlx::wsp::guards`): [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md).
+Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md). Weight-space patching (WSP) Exact-tier attention/MLP/pre-MLP probes (`attention_weights_at`, `mlp_activations_at`, Gemma 4 `pre_mlp_states_at`, 256-aligned SWA slicing, streaming `max_layers_per_pass`) and T0 host `f64` acceptance guards (`rustymetal::wsp::guards`): [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md).
 
 ## Intentional bit-changing spec updates
 

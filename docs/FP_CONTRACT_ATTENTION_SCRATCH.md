@@ -81,7 +81,7 @@ least `min(5·r, maxBufferLength)` and `cap ≤ maxBufferLength`).
 
 ## Evidence
 
-`rustmlx/tests/attention_scratch.rs`, under a forced small cap (`alloc::set_attention_scratch_cap`, a
+`rustymetal/tests/attention_scratch.rs`, under a forced small cap (`alloc::set_attention_scratch_cap`, a
 test-only knob): GPU == CPU == the unsplit schedule, with the dispatch count showing which schedule ran, for
 caps just below, at and just above one head row and all of a call's rows (one row per pass, several passes, a
 partial last pass, the fused kernel); f32, f16, bf16 and f16/bf16 stores under f32; GQA and MQA, batch 2,

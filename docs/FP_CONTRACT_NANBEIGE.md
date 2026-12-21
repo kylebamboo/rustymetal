@@ -1,7 +1,7 @@
 # FP contract: Nanbeige (looped Llama)
 
 Tier T2 (`GPU == CPU`, 0-ULP) contract of the `nanbeige` GGUF architecture (Nanbeige4.3-3B: 22 distinct
-decoder blocks run twice with the same weights, so 44 logical layers). Code: `crates/rustmlx/src/nanbeige.rs`
+decoder blocks run twice with the same weights, so 44 logical layers). Code: `crates/rustymetal/src/nanbeige.rs`
 (the loop schedule), `gguf/config.rs` (metadata), `gguf/model.rs` (loader), the generic decoder in
 `nn/model.rs` (`hidden`). General rules: [FP_CONTRACT.md](FP_CONTRACT.md).
 
@@ -57,7 +57,7 @@ tested by name.
 never after a special token, and not before text that already starts with a space (llama.cpp's rule; before
 this model the encoder added `▁` after every special token). The ids equal llama.cpp's on 40 corpus strings
 (Chinese, mixed scripts, chat markers, tool XML, whitespace runs) in the three parse modes
-(`tests/nanbeige.rs`, ignored test with `RUSTMLX_NANBEIGE_VOCAB`; the unit test in `tests/gguf_tokenizer.rs`
+(`tests/nanbeige.rs`, ignored test with `RUSTYMETAL_NANBEIGE_VOCAB`; the unit test in `tests/gguf_tokenizer.rs`
 needs no model).
 
 ## 5. Chat template, thinking and tool calls

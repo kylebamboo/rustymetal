@@ -9,8 +9,8 @@ Material copied verbatim into this repository from other projects, with the lice
   repository carries no licence file of its own, so the notice below is the `LICENSE` of the same
   authors' code repository, https://github.com/MoonshotAI/Kimi-Linear, fetched from
   https://raw.githubusercontent.com/MoonshotAI/Kimi-Linear/master/LICENSE).
-- Where: `crates/rustmlx/tests/fixtures/kimi_linear_chat_template.jinja`; the renderings of it in
-  `crates/rustmlx/tests/fixtures/kimi_linear_template_cases.json` are derived from it.
+- Where: `crates/rustymetal/tests/fixtures/kimi_linear_chat_template.jinja`; the renderings of it in
+  `crates/rustymetal/tests/fixtures/kimi_linear_template_cases.json` are derived from it.
 
 ```
 MIT License

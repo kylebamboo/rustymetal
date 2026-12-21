@@ -265,7 +265,7 @@ impl Context {
         self.id
     }
 
-    /// This context's epoch: plans are cached per (context, epoch) (rustmlx's plan cache), so a
+    /// This context's epoch: plans are cached per (context, epoch) (rustymetal's plan cache), so a
     /// change of what planning reads of the context makes them miss. Bumped by exactly: the
     /// environment turning unhealthy (a failing compile) or healthy (a recovery in
     /// `generated_tick`), `clear_generated` (drops ready kernels, health and error),

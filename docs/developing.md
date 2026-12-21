@@ -1,4 +1,4 @@
-# Developing rustmlx
+# Developing rustymetal
 
 ## Crates
 
@@ -15,23 +15,23 @@
   Metal device makes macOS leave a ~7 MB `gpuarchiver-<hex>` folder under
   `$(getconf DARWIN_USER_CACHE_DIR)com.apple.gpuarchiver` and nothing removes them (test runs filled it to
   171 GB). `make lint` runs it as an explicit step (`cargo run -p policy --bin gpu_cache`; plain
-  `cargo test -p policy` never deletes anything). Above a soft limit (20 GB; `RUSTMLX_GPU_CACHE_LIMIT_GB`
+  `cargo test -p policy` never deletes anything). Above a soft limit (20 GB; `RUSTYMETAL_GPU_CACHE_LIMIT_GB`
   overrides) it deletes `gpuarchiver-*` folders with no write anywhere in their tree in the last 60
   minutes, oldest first, down to half the limit, and fails only if a fresh measurement is still above twice
   the limit (entries it never deletes count toward the size; if they alone exceed half the soft limit it only aims
   for the hard limit). Folders it must leave alone (recent, unreadable or oversized trees) are counted in the failure message. Only real directories that are direct children of the cache folder are removed. Sizes are
   estimated (about 1.5 s scan, evenly sampled, scaled by folder count) and re-measured at checkpoints.
-  `RUSTMLX_GPU_CACHE_DIR` points it at another folder, which must be named `com.apple.gpuarchiver` or be
-  allowed with `RUSTMLX_GPU_CACHE_PRUNE=1` (never `/`, `$HOME` or anything shallower than 3 components).
+  `RUSTYMETAL_GPU_CACHE_DIR` points it at another folder, which must be named `com.apple.gpuarchiver` or be
+  allowed with `RUSTYMETAL_GPU_CACHE_PRUNE=1` (never `/`, `$HOME` or anything shallower than 3 components).
   It passes silently off macOS.
-- `crates/rustmlx`: the lazy `Array` graph, `eval` (with fusion and a plan cache), the buffer pool, the
+- `crates/rustymetal`: the lazy `Array` graph, `eval` (with fusion and a plan cache), the buffer pool, the
   GPU (Metal) and CPU (`reference`) streams, autodiff, optimizers, `nn`/`LlamaModel`, `bert`/`BertModel`,
   `moe`, `lora`, GGUF and safetensors I/O, and the BPE / SPM-BPE / WordPiece tokenizers.
-- `crates/capi`: zero-dependency C11 ABI (`librustmlx_capi` `cdylib`/`staticlib`, `include/rustmlx.h`)
-  and Python `ctypes` wrapper (`crates/capi/python/rustmlx`); see [capi.md](capi.md).
+- `crates/capi`: zero-dependency C11 ABI (`librustymetal_capi` `cdylib`/`staticlib`, `include/rustymetal.h`)
+  and Python `ctypes` wrapper (`crates/capi/python/rustymetal`); see [capi.md](capi.md).
 
 ```rust
-use rustmlx::{Array, Device};
+use rustymetal::{Array, Device};
 let a = Array::from_slice(&data, &[1024, 256], Device::Gpu)?.t(); // non-contiguous view
 let b = Array::from_slice(&bias, &[1024], Device::Gpu)?;          // broadcasts
 let y = (&a + &b).exp().sum(-1);                                  // lazy graph
@@ -85,13 +85,13 @@ cargo run --release -p kernels --bin spillcheck          # T1 decode kernel regi
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
 
-`make test-debug` (the `metal`, `kernels` and `reference` crates plus five core `rustmlx` test
+`make test-debug` (the `metal`, `kernels` and `reference` crates plus five core `rustymetal` test
 files, with debug assertions and overflow checks) and `make test-debug-full` (`cargo test
 --workspace`) exist because the reference must give the same bits in every build profile. Release alone hid an LLVM fold that dropped the NaN
 canonicalisation after `sqrt` (see `reference::ops::sqrt`) and a shift overflow in GGUF dequantisation.
 
 Real-model tests are `#[ignore]` and read model paths from environment variables
-(`RUSTMLX_MODEL_DIR`, `RUSTMLX_GGUF`, `RUSTMLX_MOE_DIR`, ...). Dev-only Python oracles (`scripts/`)
+(`RUSTYMETAL_MODEL_DIR`, `RUSTYMETAL_GGUF`, `RUSTYMETAL_MOE_DIR`, ...). Dev-only Python oracles (`scripts/`)
 run in throwaway virtual environments and are never dependencies.
 
 ## Benchmarks

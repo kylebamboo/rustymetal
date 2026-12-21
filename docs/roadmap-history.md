@@ -178,7 +178,7 @@ GPU and the CPU.
 
 ## From exact runtime to practical alternative
 
-These four capabilities are what make rustmlx a practical choice for real users rather than an
+These four capabilities are what make rustymetal a practical choice for real users rather than an
 interesting exact runtime. They take priority over everything below except work already in flight.
 Each stays inside the existing contract: the reference defines the bits, kernels and fusion are
 accepted only when the bit-exact gate passes, and any change of summation order is documented in
@@ -188,7 +188,7 @@ accepted only when the bit-exact gate passes, and any change of summation order 
 |------------|-----------------|--------------------------------|
 | **Quant compatibility** | Load GGUF & safetensors and dequantise with an exact, reference-checked formula (`GPU == CPU` 0-ULP); quantise & collect `imatrix` natively. | **Done:** 25 GGUF types (`F32`/`F16`/`BF16`, `Q8_0`, `Q6_K`..`Q2_K`, `Q5_1`..`Q4_0`, `IQ4_NL`/`XS`, `IQ3_S`/`XXS`, `IQ2_S`/`XS`/`XXS`, `IQ1_S`/`M`, `TQ1_0`/`TQ2_0`, `MXFP4`; `NVFP4` refused), multi-shard GGUF, 4 tokenizer families, native `imatrix` + `llama-quantize`-identical export. |
 | **Training (LoRA / QLoRA / DPO / Full)** | Frozen quantised or dense base + `f32` masters/adapters, `GPU == CPU` bit-exact gradients, PEFT/Unsloth interop. | **Done:** LoRA, QLoRA, LoRA+, DoRA/QDoRA, IA³, DPO/SimPO/ORPO, `modules_to_save`, MoE 3-D & 2-D PEFT expert LoRA, `lora-merge`, `full-train`, and zero-step Procrustes `steer`. |
-| **Long context & serving** | Windowed/quantised/flash KV up to 128k+ and multi-slot HTTP serving with sub-second prefix reuse and structured outputs. | **Done:** `bf16`/`f16`/`f32`/`q8` KV, SWA + sinks, Flash attention, and `rustmlx serve` (OpenAI/Anthropic/Ollama, default-on pure-Rust Jinja2 `tokenizer.chat_template`, CoW `RadixPrefixCache` `0.37–0.68 s` warm 14k TTFT, JSON Schema/GBNF PDA, tools, embeddings/rerank). |
+| **Long context & serving** | Windowed/quantised/flash KV up to 128k+ and multi-slot HTTP serving with sub-second prefix reuse and structured outputs. | **Done:** `bf16`/`f16`/`f32`/`q8` KV, SWA + sinks, Flash attention, and `rustymetal serve` (OpenAI/Anthropic/Ollama, default-on pure-Rust Jinja2 `tokenizer.chat_template`, CoW `RadixPrefixCache` `0.37–0.68 s` warm 14k TTFT, JSON Schema/GBNF PDA, tools, embeddings/rerank). |
 | **Raw decode & prefill speed** | Within ~1.5x of `llama.cpp` Metal on the same quantised model and ~14k context while preserving `0-ULP` `GPU == CPU`. | **Done (`≤ 1.27x` across all 3 flagship models at ~14k ctx, `temp = 0.3`):** Qwen4-35B-A3B `--mtp=3` `56.3–64.6 tok/s` (`38.7–40.6 tok/s` `--no-mtp`, `430–454 tok/s` prefill), Gemma 4 26B-A4B `51.8–86.7 tok/s` (`508–552 tok/s` prefill), Inkling 2 Mini `16.3–19.4 tok/s` (`3.8x` faster cold 10-K wall than `llama.cpp`). |
 
 Order:
@@ -214,11 +214,11 @@ decode runs at about 50 tok/s at short context and 28-30 tok/s at 8k; prefill at
 - **Mixtral & Phi-4 model loaders** ([FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md), `nn/mixtral_phi.rs`, `gguf/{model,moe}.rs`, `tests/mixtral_phi4.rs`):
   - **Mixtral (`MixtralForCausalLM` / `llama` MoE):** SafeTensors HF per-expert `block_sparse_moe.experts.{0..E}.w{1,3,2}` (dense & MLX 4/8-bit), `switch_mlp`, and HF v5 `experts.gate_up_proj`; GGUF `llama` stacked `ffn_{gate,up,down}_exps.weight` and legacy split `blk.{i}.ffn_{gate,up,down}.{0..E}.weight` (with `llama.feed_forward_length` direct per-expert width and `norm_topk_prob = true`).
   - **Phi-4 (`Phi3ForCausalLM` / `phi3`):** SafeTensors fused `self_attn.qkv_proj` (`[Q + 2·KV, D]`) and `mlp.gate_up_proj` (`[2·I, D]`), plus GGUF `general.architecture = "phi3"` (`blk.{i}.attn_qkv` unpermuted NeoX RoPE, `blk.{i}.ffn_up` split into gate + up; LongRoPE `rope_factors_{long,short}.weight` refused fail-closed).
-- **BERT & `nomic-bert` bidirectional encoders + WordPiece tokenizer** ([FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md), `rustmlx::bert`, `tokenizer/wordpiece.rs` + `wordpiece_load.rs`, `tests/bert.rs`):
+- **BERT & `nomic-bert` bidirectional encoders + WordPiece tokenizer** ([FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md), `rustymetal::bert`, `tokenizer/wordpiece.rs` + `wordpiece_load.rs`, `tests/bert.rs`):
   - **WordPiece:** HF `tokenizer.json` (`"WordPiece"` + `BertNormalizer` NFC/NFD-strip-accents/lowercase/clean-text/CJK + `BertPreTokenizer` + `BertProcessing`) and GGUF `LLAMA_VOCAB_TYPE_WPM` (`"bert"` / `"wpm"` `▁` phantom-space prefixing).
   - **Encoders:** classic `bert` (learned position + token-type embeddings, owned 2-region Chebyshev + A&S 7.1.26 `erf_f32`/`gelu_erf_f32` `<= 3` ULP) and `nomic-bert` (NeoX RoPE + SwiGLU `fc11`/`fc12` + post-LayerNorm) from SafeTensors (incl. `sentence-transformers` `1_Pooling` / `2_Dense`) and GGUF; `Pooling::{Mean, Cls, Last}`, Matryoshka truncation, L2 norm, and right-padded `forward_batch` (`GPU == CPU` 0-ULP).
 - **Zero-dependency C11 ABI & Python `ctypes` bindings** ([capi.md](capi.md), `crates/capi`):
-  `librustmlx_capi` (`cdylib` + `staticlib`), C11/C++17 header `crates/capi/include/rustmlx.h`, and pure-stdlib Python `ctypes` package `crates/capi/python/rustmlx` with generation-safe opaque `u64` handle registries, `catch_unwind` at every `extern "C"` boundary, thread-local `rx_last_error()`, and `cc -std=c11 -Wall -Wextra -Werror` + Python 3 end-to-end 0-ULP parity tests.
+  `librustymetal_capi` (`cdylib` + `staticlib`), C11/C++17 header `crates/capi/include/rustymetal.h`, and pure-stdlib Python `ctypes` package `crates/capi/python/rustymetal` with generation-safe opaque `u64` handle registries, `catch_unwind` at every `extern "C"` boundary, thread-local `rx_last_error()`, and `cc -std=c11 -Wall -Wextra -Werror` + Python 3 end-to-end 0-ULP parity tests.
 
 ## Wave 3–4: New architectures, steering, multi-slot HTTP serving & ≤1.4x kernel sprint (done)
 
@@ -228,8 +228,8 @@ decode runs at about 50 tok/s at short context and 28-30 tok/s at 8k; prefill at
   - **Inkling 2 (`inkling2_loop`)** ([FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md)): looped 24L → 48-slot decoder, fused `Prim::RelSinkAttention` (`rel_sink_scores_k32`), causal shortconv, and SiTU MoE.
   - **Llama 4 (`llama4`)** ([FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)) & **Muse-Glimmer (`muse-glimmer`)** ([FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)): iRoPE + temperature-scaled NoPE + sigmoid pre-FFN MoE; 4-norm sandwich + `attn_gate` + logit softcapping.
 - **Multi-slot serving, structured generation & steering:**
-  - `rustmlx serve`: zero-crate OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`), Anthropic (`/v1/messages`), and Ollama (`/api/*`) server with cross-slot CoW `RadixPrefixCache`, lazy-activated JSON Schema & GBNF Grammar PDA ([FP_CONTRACT_GRAMMAR_MASK.md](FP_CONTRACT_GRAMMAR_MASK.md): unified-memory zero-CB masking, 64-entry SHA-256 `GrammarCache`, forced-token batched fast-forward), native tool calling (Qwen, Qwen4, Llama, Gemma 4, DeepSeek, GLM, Mistral, generic polyfill), O(1) incremental UTF-8 stream detokenization, `llama.cpp`-order extended Philox sampler chain ([FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md)) with GPU basic fast-path & `GUMBEL_MAX_UPPER` `0-ULP` pruning (`45.4 ms -> 0.28 ms`), and Prompt-Lookup + Qwen4 MTP speculation.
-  - `rustmlx steer`: frozen orthogonal Procrustes residual-stream steering (`identity`, `cross-layer`, `cross-model`; [STEER_RESULTS.md](STEER_RESULTS.md)).
+  - `rustymetal serve`: zero-crate OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`), Anthropic (`/v1/messages`), and Ollama (`/api/*`) server with cross-slot CoW `RadixPrefixCache`, lazy-activated JSON Schema & GBNF Grammar PDA ([FP_CONTRACT_GRAMMAR_MASK.md](FP_CONTRACT_GRAMMAR_MASK.md): unified-memory zero-CB masking, 64-entry SHA-256 `GrammarCache`, forced-token batched fast-forward), native tool calling (Qwen, Qwen4, Llama, Gemma 4, DeepSeek, GLM, Mistral, generic polyfill), O(1) incremental UTF-8 stream detokenization, `llama.cpp`-order extended Philox sampler chain ([FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md)) with GPU basic fast-path & `GUMBEL_MAX_UPPER` `0-ULP` pruning (`45.4 ms -> 0.28 ms`), and Prompt-Lookup + Qwen4 MTP speculation.
+  - `rustymetal steer`: frozen orthogonal Procrustes residual-stream steering (`identity`, `cross-layer`, `cross-model`; [STEER_RESULTS.md](STEER_RESULTS.md)).
   - **Build & CI velocity:** per-domain 8-way sharded `MTLBinaryArchive` (`kern.osversion` + GPU + source key, `FailOnBinaryArchiveMiss`, debounced reopen-flush + `atexit` flush) and multi-core `policy::run_tests` (`make check` across 94 binaries in ~2m).
 
 ## Wave 5: T1 QMV split, native MLA (`DeepSeek2` / `GLM-4.7-Flash` / `GLM-5.3`), speculative decoding & shader lint (done)
@@ -245,7 +245,7 @@ decode runs at about 50 tok/s at short context and 28-30 tok/s at 8k; prefill at
 
 ## Wave 6: serving parity, niche GGUF quants & multi-model router (done)
 
-- `rustmlx serve` ([SERVE_REFERENCE.md](SERVE_REFERENCE.md)): `/v1/responses`, draft-model speculative decoding, per-request multi-LoRA (`--lora`, GGUF LoRA, `/lora-adapters`) and control vectors, slot save/restore + disk prompt cache + `--context-shift` ([SERVE_PERSISTENCE.md](SERVE_PERSISTENCE.md)), 8 tool-call formats, and the single-GPU multi-model router (`-m ALIAS=PATH`, `--models-config`; [SERVE_ROUTER.md](SERVE_ROUTER.md)).
+- `rustymetal serve` ([SERVE_REFERENCE.md](SERVE_REFERENCE.md)): `/v1/responses`, draft-model speculative decoding, per-request multi-LoRA (`--lora`, GGUF LoRA, `/lora-adapters`) and control vectors, slot save/restore + disk prompt cache + `--context-shift` ([SERVE_PERSISTENCE.md](SERVE_PERSISTENCE.md)), 8 tool-call formats, and the single-GPU multi-model router (`-m ALIAS=PATH`, `--models-config`; [SERVE_ROUTER.md](SERVE_ROUTER.md)).
 - GGUF: `MXFP4` (T2 + T1), `IQ1_S`/`IQ1_M`/`TQ1_0`/`TQ2_0` (T2), `gpt-oss`; quantiser `Q4_K_S`, `Q3_K_L`, `MXFP4_MOE` and per-tensor overrides.
 
 ## Native MLA (Multi-head Latent Attention) — done

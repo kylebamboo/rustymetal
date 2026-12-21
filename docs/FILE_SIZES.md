@@ -41,35 +41,35 @@ files are under 4k tokens and need nothing.
 
 | # | file | lines | bytes | ~tokens | longest | >140 | read as |
 |--:|---|--:|--:|--:|--:|--:|---|
-| 1 | `crates/rustmlx/src/eval.rs` | 2278 | 116170 | 33.2k | 221 | 27 | W |
+| 1 | `crates/rustymetal/src/eval.rs` | 2278 | 116170 | 33.2k | 221 | 27 | W |
 | 2 | `docs/FP_CONTRACT.md` | 1092 | 93924 | 23.5k | 392 | 9 | P |
-| 3 | `crates/rustmlx/tests/lora.rs` | 1331 | 71885 | 20.5k | 268 | 26 | P |
-| 4 | `crates/rustmlx/src/array.rs` | 1377 | 62498 | 17.9k | 154 | 6 | W |
+| 3 | `crates/rustymetal/tests/lora.rs` | 1331 | 71885 | 20.5k | 268 | 26 | P |
+| 4 | `crates/rustymetal/src/array.rs` | 1377 | 62498 | 17.9k | 154 | 6 | W |
 | 5 | `docs/ROADMAP.md` | 853 | 64863 | 16.2k | 888 | 16 | P |
-| 6 | `crates/rustmlx/src/lora.rs` | 1085 | 52082 | 14.9k | 212 | 23 | W |
+| 6 | `crates/rustymetal/src/lora.rs` | 1085 | 52082 | 14.9k | 212 | 23 | W |
 | 7 | `crates/reference/src/gguf_quant.rs` | 1069 | 47483 | 13.6k | 166 | 3 | W |
-| 8 | `crates/rustmlx/src/hf_to_gguf/metadata.rs` | 1088 | 46137 | 13.2k | 226 | 11 | W |
+| 8 | `crates/rustymetal/src/hf_to_gguf/metadata.rs` | 1088 | 46137 | 13.2k | 226 | 11 | W |
 | 9 | `docs/QUANTIZE.md` | 743 | 50896 | 12.7k | 518 | 13 | P |
-| 10 | `crates/rustmlx/src/hf_to_gguf.rs` | 891 | 44267 | 12.6k | 479 | 21 | W |
-| 11 | `crates/rustmlx/tests/gguf_quant.rs` | 852 | 41258 | 11.8k | 180 | 3 | P |
-| 12 | `crates/rustmlx/src/gguf.rs` | 987 | 39732 | 11.4k | 163 | 11 | W |
-| 13 | `crates/rustmlx/src/nn.rs` | 805 | 38015 | 10.9k | 180 | 10 | W |
-| 14 | `crates/rustmlx/tests/gguf.rs` | 784 | 37953 | 10.8k | 198 | 10 | P |
+| 10 | `crates/rustymetal/src/hf_to_gguf.rs` | 891 | 44267 | 12.6k | 479 | 21 | W |
+| 11 | `crates/rustymetal/tests/gguf_quant.rs` | 852 | 41258 | 11.8k | 180 | 3 | P |
+| 12 | `crates/rustymetal/src/gguf.rs` | 987 | 39732 | 11.4k | 163 | 11 | W |
+| 13 | `crates/rustymetal/src/nn.rs` | 805 | 38015 | 10.9k | 180 | 10 | W |
+| 14 | `crates/rustymetal/tests/gguf.rs` | 784 | 37953 | 10.8k | 198 | 10 | P |
 | 15 | `crates/metal/src/lib.rs` | 865 | 37564 | 10.7k | 140 | 0 | W |
-| 16 | `crates/rustmlx/tests/gguf_quantize.rs` | 614 | 34467 | 9.8k | 185 | 9 | P |
-| 17 | `crates/rustmlx/src/tokenizer/mod.rs` | 778 | 34063 | 9.7k | 173 | 6 | W |
-| 18 | `crates/rustmlx/src/moe.rs` | 608 | 29487 | 8.4k | 278 | 8 | W |
-| 19 | `crates/rustmlx/tests/model.rs` | 484 | 25443 | 7.3k | 169 | 7 | P |
+| 16 | `crates/rustymetal/tests/gguf_quantize.rs` | 614 | 34467 | 9.8k | 185 | 9 | P |
+| 17 | `crates/rustymetal/src/tokenizer/mod.rs` | 778 | 34063 | 9.7k | 173 | 6 | W |
+| 18 | `crates/rustymetal/src/moe.rs` | 608 | 29487 | 8.4k | 278 | 8 | W |
+| 19 | `crates/rustymetal/tests/model.rs` | 484 | 25443 | 7.3k | 169 | 7 | P |
 | 20 | `crates/kernels/src/msl/attention.metal` | 461 | 24980 | 7.1k | 134 | 0 | W |
-| 21 | `crates/rustmlx/src/fuse.rs` | 560 | 24249 | 6.9k | 182 | 2 | W |
-| 22 | `crates/rustmlx/tests/hf_to_gguf.rs` | 438 | 23840 | 6.8k | 252 | 14 | P |
-| 23 | `crates/rustmlx/src/alloc.rs` | 542 | 23813 | 6.8k | 153 | 2 | W |
+| 21 | `crates/rustymetal/src/fuse.rs` | 560 | 24249 | 6.9k | 182 | 2 | W |
+| 22 | `crates/rustymetal/tests/hf_to_gguf.rs` | 438 | 23840 | 6.8k | 252 | 14 | P |
+| 23 | `crates/rustymetal/src/alloc.rs` | 542 | 23813 | 6.8k | 153 | 2 | W |
 | 24 | `docs/EVAL.md` | 385 | 26455 | 6.6k | 277 | 3 | P |
-| 25 | `crates/rustmlx/examples/eval_ppl/metrics.rs` | 584 | 22920 | 6.5k | 124 | 0 | W |
+| 25 | `crates/rustymetal/examples/eval_ppl/metrics.rs` | 584 | 22920 | 6.5k | 124 | 0 | W |
 | 26 | `crates/reference/src/gguf.rs` | 536 | 22825 | 6.5k | 131 | 0 | W |
-| 27 | `crates/rustmlx/src/tokenizer/unicode_tables.rs` | 238 | 22207 | 6.3k | 109 | 0 | S (generated) |
-| 28 | `crates/rustmlx/src/gguf_quantize.rs` | 481 | 22202 | 6.3k | 164 | 4 | W |
-| 29 | `crates/rustmlx/tests/flash_attention.rs` | 483 | 22074 | 6.3k | 222 | 2 | P |
+| 27 | `crates/rustymetal/src/tokenizer/unicode_tables.rs` | 238 | 22207 | 6.3k | 109 | 0 | S (generated) |
+| 28 | `crates/rustymetal/src/gguf_quantize.rs` | 481 | 22202 | 6.3k | 164 | 4 | W |
+| 29 | `crates/rustymetal/tests/flash_attention.rs` | 483 | 22074 | 6.3k | 222 | 2 | P |
 | 30 | `crates/kernels/src/msl/gguf.metal` | 447 | 21882 | 6.3k | 129 | 0 | W |
 
 "longest" is the longest line in bytes; ">140" counts lines over 140 characters (reported,
@@ -153,7 +153,7 @@ Common rules for every Rust split:
   crate; a method keeps its visibility and its public path.
 - **Moves only**: no renames, no behaviour change, no reformatting in the same commit.
 
-### 1. `crates/rustmlx/src/eval.rs` (2278 lines, 33k tokens): wait for all three agents
+### 1. `crates/rustymetal/src/eval.rs` (2278 lines, 33k tokens): wait for all three agents
 
 The single largest cost: every scheduler, fusion, kernel-dispatch or CPU-reference change
 reads it. Structure today: module rules and the public API (`eval`, `EvalOptions`,
@@ -223,7 +223,7 @@ add "the index, or the area file it links to"), `docs/contract.md` (2), `docs/lo
 `docs/moe.md`, `docs/inference.md` (4). In-section links between areas (e.g. LoRA citing
 Autodiff) become relative links. Effort: 1 h.
 
-### 3. `crates/rustmlx/src/array.rs` (1377 lines, 18k tokens): after the hybrid agent
+### 3. `crates/rustymetal/src/array.rs` (1377 lines, 18k tokens): after the hybrid agent
 
 The public `Array` API in one `impl` (96 `pub fn`s). Layout today: types (`Device`, `Prim`,
 `ReduceOp`, `State`, `Node`, `ViewKind`), `Array`, `invalid`, `or_panic`, core constructors
@@ -245,7 +245,7 @@ Private helpers used across the new files (`unary_op`, `reduce_axes`, `axis_last
 `along_axis`, `check_sortable`) become `pub(super)`; `new`, `view` stay in the root and need
 nothing. Hotspot: the `Prim` enum and new op constructors (hybrid attention). Effort: 1 h.
 
-### 4. `crates/rustmlx/tests/lora.rs` (1331 lines, 20k tokens): done
+### 4. `crates/rustymetal/tests/lora.rs` (1331 lines, 20k tokens): done
 
 Done: `tests/lora/main.rs` 232 lines / 9.0 KB, `identity.rs` 82 / 4.5 KB, `loss_grad.rs` 205 /
 10.9 KB, `training.rs` 62 / 3.5 KB, `files.rs` 246 / 15.3 KB, `batching.rs` 369 / 20.4 KB,
@@ -261,9 +261,9 @@ Becomes a directory test crate, `tests/lora/main.rs`, so the binary stays `lora`
   `batching.rs` (894–1247, 1318–1331), `real.rs` (the two `#[ignore]` real-model tests).
 Each module starts `use super::*;`. Effort: 40 min.
 
-### 5. `crates/rustmlx/src/lora.rs` (1085 lines, 15k tokens): done
+### 5. `crates/rustymetal/src/lora.rs` (1085 lines, 15k tokens): done
 
-Public module (`rustmlx::lora::*`), used by `nn.rs` only through `Module`, `LoraAdapter` and
+Public module (`rustymetal::lora::*`), used by `nn.rs` only through `Module`, `LoraAdapter` and
 `adapt_all`, all kept by re-exports, so the in-flight `nn.rs` edits do not conflict.
 - `lora.rs` (~60): module docs, `WEIGHTS_FILE`, `CONFIG_FILE`, `PEFT_PREFIX`, re-exports.
 - `lora/config.rs` (~390): `Module`, `Targets`, `LoraConfig` with patterns, validation, JSON.
@@ -285,7 +285,7 @@ Done: root 462 lines / 19.5 KB, `weighted.rs` 212 / 8.2 KB, `tests.rs` 403 / 18.
 - root (~460): entry points, Q8_0, Q5_0, Q4_K / Q5_K, Q6_K.
 Effort: 20 min.
 
-### 7. `crates/rustmlx/src/hf_to_gguf/metadata.rs` (1088 lines, 13k tokens): done
+### 7. `crates/rustymetal/src/hf_to_gguf/metadata.rs` (1088 lines, 13k tokens): done
 
 Done: root 260 lines / 12.1 KB, `names.rs` 261 / 9.4 KB, `yaml.rs` 443 / 17.4 KB, `tests.rs`
 140 / 7.3 KB.
@@ -313,7 +313,7 @@ in in-flight files (`eval.rs`, `quant.metal`) stay valid until they are edited a
 Existing dangling citation to fix: `ROADMAP.md, "Quantiser"` (QUANTIZE.md 351, 526;
 PLAN_NEXT.md 66) names a bullet, not a heading. Effort: 45 min.
 
-### 9. `crates/rustmlx/src/hf_to_gguf.rs` (891 lines, 44 KB, 1 KB under the cap): done
+### 9. `crates/rustymetal/src/hf_to_gguf.rs` (891 lines, 44 KB, 1 KB under the cap): done
 
 Done: root 373 lines / 16.8 KB, `tokenizer.rs` 359 / 19.0 KB, `tensors.rs` 182 / 9.5 KB.
 
@@ -324,7 +324,7 @@ Done: root 373 lines / 16.8 KB, `tokenizer.rs` 359 / 19.0 KB, `tensors.rs` 182 /
 - `hf_to_gguf/tensors.rs` (~175): `Conversion`, `permute_rows` (651–824).
 Effort: 30 min.
 
-### 10. `crates/rustmlx/tests/gguf_quant.rs` (852 lines) and `tests/gguf.rs` (784): done
+### 10. `crates/rustymetal/tests/gguf_quant.rs` (852 lines) and `tests/gguf.rs` (784): done
 
 Done (`gguf_quant`): `tests/gguf_quant/main.rs` 28 lines / 1.1 KB, `decoder.rs` 236 / 11.0 KB,
 `blocks.rs` 128 / 5.9 KB (with `w32`, `check_def`), `synthetic.rs` 279 / 15.0 KB, `real.rs` 214 / 9.8 KB.
@@ -338,7 +338,7 @@ Done (`gguf`): `tests/gguf/main.rs` 20 lines / 0.7 KB, `header.rs` 230 / 11.7 KB
   `quantised.rs` (614–784); `#[path = "../support/gguf_writer.rs"]` from `main.rs`.
 Effort: 30 min each.
 
-### 11. `crates/rustmlx/src/gguf.rs` (987 lines, 40 KB): done
+### 11. `crates/rustymetal/src/gguf.rs` (987 lines, 40 KB): done
 
 Done: root 473 lines / 15.9 KB (with `parse_header`, which stays in the root), `parse.rs` 231 /
 10.2 KB, `model.rs` 299 / 14.3 KB. `ROADMAP.md`'s "loader mapping in `gguf.rs`" still resolves
@@ -369,7 +369,7 @@ included), `device.rs` 162 / 7.2 KB, `compile.rs` 94 / 3.6 KB, `buffer.rs` 187 /
 `handle!` is a `macro_rules!`: it must stay above the `mod` lines. `unsafe` stays legal in all
 of `crates/metal/src/` and `objc_msgSend` stays in `objc.rs`. Effort: 45 min.
 
-### 13. `crates/rustmlx/src/tokenizer/mod.rs` (778 lines, 34 KB): done
+### 13. `crates/rustymetal/src/tokenizer/mod.rs` (778 lines, 34 KB): done
 
 Done: `mod.rs` 385 lines / 17.2 KB, `pretokenize.rs` 198 / 7.1 KB, `load.rs` 213 / 10.6 KB.
 
@@ -378,7 +378,7 @@ Done: `mod.rs` 385 lines / 17.2 KB, `pretokenize.rs` 198 / 7.1 KB, `load.rs` 213
 - `tokenizer/load.rs` (~200): `from_json`, `post_processor`.
 Effort: 30 min.
 
-### 14. `crates/rustmlx/src/nn.rs` (805 lines) and `moe.rs` (608 lines, 29 KB): `nn.rs` done
+### 14. `crates/rustymetal/src/nn.rs` (805 lines) and `moe.rs` (608 lines, 29 KB): `nn.rs` done
 
 Done (`nn`): root 149 lines / 6.7 KB, `weights.rs` 99 / 4.5 KB, `layers.rs` 284 / 12.5 KB,
 `model.rs` 412 / 21.8 KB.
@@ -449,7 +449,7 @@ Files within 3% of a cap were split by topic, move-only, one commit per file:
 | `tests/inkling2.rs` (781 lines) | `tests/inkling2/main.rs` (synthetic GGUF writer) + `primitives.rs`, `loop_and_refusals.rs`, `adapters.rs` |
 | `crates/policy/tests/policy.rs` (799 lines) | `policy.rs` (667 lines) + `size_caps.rs` (the size policy and `OVERSIZED`, 164 lines) |
 
-The two examples are still pulled into the `rustmlx` binary by `#[path]` in `src/bin/rustmlx.rs`
+The two examples are still pulled into the `rustymetal` binary by `#[path]` in `src/bin/rustymetal.rs`
 (now pointing at `.../main.rs`), the same layout as `examples/abliterate/`.
 
 ## Sequencing

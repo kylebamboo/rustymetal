@@ -1,17 +1,17 @@
 # C11 ABI & Python `ctypes` Bindings (`crates/capi`)
 
-`crates/capi` (`rustmlx-capi`) exposes `rustmlx`'s bit-exact Tier-2 (`GPU == CPU` 0-ULP) runtime to C, C++, and Python without adding a single external Rust crate or third-party Python wheel.
+`crates/capi` (`rustymetal-capi`) exposes `rustymetal`'s bit-exact Tier-2 (`GPU == CPU` 0-ULP) runtime to C, C++, and Python without adding a single external Rust crate or third-party Python wheel.
 
 ## Components
 
-- **Shared / static library:** `librustmlx_capi.dylib` and `librustmlx_capi.a`, built via:
+- **Shared / static library:** `librustymetal_capi.dylib` and `librustymetal_capi.a`, built via:
   ```sh
-  cargo build --release -p rustmlx-capi
+  cargo build --release -p rustymetal-capi
   ```
-- **C11 / C++17 header:** `crates/capi/include/rustmlx.h`
-- **Zero-dependency Python `ctypes` package:** `crates/capi/python/rustmlx/__init__.py` (pure Python 3 stdlib `ctypes`)
+- **C11 / C++17 header:** `crates/capi/include/rustymetal.h`
+- **Zero-dependency Python `ctypes` package:** `crates/capi/python/rustymetal/__init__.py` (pure Python 3 stdlib `ctypes`)
 
-**Platform:** macOS on Apple silicon only, like the rest of `rustmlx`. The crate links the Metal
+**Platform:** macOS on Apple silicon only, like the rest of `rustymetal`. The crate links the Metal
 framework unconditionally (`crates/metal/src/lib.rs`) and has no non-Apple backend, so it does not build
 as a `.so` or `.dll`; CI and the test suite run on macOS only.
 
@@ -23,10 +23,10 @@ as a `.so` or `.dll`; CI and the test suite run on macOS only.
 
 ## C11 quick start
 
-Compile against `crates/capi/include/rustmlx.h` and link `-lrustmlx_capi`:
+Compile against `crates/capi/include/rustymetal.h` and link `-lrustymetal_capi`:
 
 ```c
-#include "rustmlx.h"
+#include "rustymetal.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -53,15 +53,15 @@ int main(void) {
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -I crates/capi/include app.c \
-  -L target/release -lrustmlx_capi -Wl,-rpath,"$PWD/target/release" -o app
+  -L target/release -lrustymetal_capi -Wl,-rpath,"$PWD/target/release" -o app
 ```
 
 ## Python `ctypes` quick start
 
-Point `PYTHONPATH` at `crates/capi/python` (override the library path with `RUSTMLX_CAPI_LIB` if `target/release` or `target/debug` is outside the repo tree):
+Point `PYTHONPATH` at `crates/capi/python` (override the library path with `RUSTYMETAL_CAPI_LIB` if `target/release` or `target/debug` is outside the repo tree):
 
 ```python
-import rustmlx as rx
+import rustymetal as rx
 
 # 1. Lazy bit-exact Array ops (Device.GPU and Device.CPU produce identical IEEE-754 bits)
 a = rx.Array.from_f32([1.5, -0.5, 2.0, 0.25, -1.0, 3.0], [2, 3], rx.Device.GPU)
@@ -90,7 +90,7 @@ print(vec.shape, vec.to_list()[:4])
 
 ## What the C API and Python package expose
 
-Everything is in `crates/capi/include/rustmlx.h`, mirrored one to one by `crates/capi/python/rustmlx`:
+Everything is in `crates/capi/include/rustymetal.h`, mirrored one to one by `crates/capi/python/rustymetal`:
 
 | Object | C functions | Python |
 |---|---|---|

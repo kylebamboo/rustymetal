@@ -1,0 +1,27 @@
+[package]
+name = "rustymetal"
+description = "Zero-dependency bit-exact Apple Silicon Metal LLM engine (inference, serving, GGUF quantisation, LoRA/QLoRA/DoRA/DPO, weight-space programming)"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+exclude = ["tests/**"]
+
+[lib]
+name = "rustymetal"
+
+[[bin]]
+name = "rustymetal"
+path = "src/bin/rustymetal.rs"
+
+[dependencies]
+kernels = { package = "rustymetal-kernels", path = "../kernels", version = "0.4.0" }
+reference = { package = "rustymetal-reference", path = "../reference", version = "0.4.0" }
+
+[lints]
+workspace = true

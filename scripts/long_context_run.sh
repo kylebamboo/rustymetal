@@ -9,10 +9,10 @@
 #
 #   scripts/long_context_run.sh <command> [args...]
 #
-# e.g. scripts/long_context_run.sh target/release/examples/long_context bench "$RUSTMLX_GGUF" 32768
-#      scripts/long_context_run.sh llama-bench -m "$RUSTMLX_GGUF" -p 0 -n 128 -d 32768 -fa 1
+# e.g. scripts/long_context_run.sh target/release/examples/long_context bench "$RUSTYMETAL_GGUF" 32768
+#      scripts/long_context_run.sh llama-bench -m "$RUSTYMETAL_GGUF" -p 0 -n 128 -d 32768 -fa 1
 set -eu
-lock="${TMPDIR:-/tmp}/rustmlx-long-context.lock"
+lock="${TMPDIR:-/tmp}/rustymetal-long-context.lock"
 max_wait="${LONG_CONTEXT_MAX_WAIT:-21600}"
 report=$(mktemp)
 held=0

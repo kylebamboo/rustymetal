@@ -26,7 +26,7 @@ including every intermediate rounding R = store-then-load in the dtype:
   - Decode scratch is bounded: rows run in passes under a fixed cap, and a row past the cap runs the single-pass
     fused kernel (which also serves Tk = 0): [FP_CONTRACT_ATTENTION_SCRATCH.md](../FP_CONTRACT_ATTENTION_SCRATCH.md).
   - GQA maps query head h to kv head `h / (H / Hkv)`.
-- Evidence: `rustmlx/tests/attention.rs`. Fused == unfused graph == CPU stream in f32/f16/bf16 (and
+- Evidence: `rustymetal/tests/attention.rs`. Fused == unfused graph == CPU stream in f32/f16/bf16 (and
   f32 over 16-bit KV stores), for no mask, causal, KV-cache offsets, sliding windows (including
   256-aligned zero-copy SWA window views in `KvCache::attend_window`), GQA/MQA, Tk crossing
   256-key blocks, D up to 512, fully masked rows and inputs at odd offsets. Dropping the rounding
@@ -105,7 +105,7 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   row: step 3 skips them) are not run.
 - Autodiff through flash attention is refused (`Error::Unsupported`) in v1: training uses default attention.
 - Shapes: D ≤ 512 (`flash::MAX_D`); the tile is a schedule choice, so every D has the same definition.
-- Evidence: `rustmlx/tests/flash_attention.rs`. GPU == CPU on random and adversarial inputs (−inf masks, NaN
+- Evidence: `rustymetal/tests/flash_attention.rs`. GPU == CPU on random and adversarial inputs (−inf masks, NaN
   and inf in q/k/v, scores up to 1e30, Tk = 1 and Tk off the 32/128 grid, GQA/MQA, sliding windows, cache
   offsets, f32/f16/bf16, both schedules, D up to 512 including 257, 300, 384, 510); both equal an independent hand-written oracle of the steps above;
   a decode row equals the matching prefill row, and a model's cached decode equals its prefill; mutants of

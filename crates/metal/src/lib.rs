@@ -1,4 +1,4 @@
-//! Dependency-free RAII wrappers over the subset of Metal rustmlx needs.
+//! Dependency-free RAII wrappers over the subset of Metal rustymetal needs.
 //!
 //! This crate is the only one in the workspace allowed to contain `unsafe` code. All raw
 //! Objective-C interaction lives in the private [`objc`] module. The public API is safe
@@ -24,7 +24,7 @@
 //! copy bytes through raw pointers, never hold references into the buffer, and accept only
 //! [`Pod`] types, for which every bit pattern is valid. But the values are unspecified (torn
 //! reads, or the GPU seeing partly written input). Callers must `commit_and_wait` first;
-//! the rustmlx runtime always does. Type-enforced fencing is an opt-in design note (docs/roadmap-history.md,
+//! the rustymetal runtime always does. Type-enforced fencing is an opt-in design note (docs/roadmap-history.md,
 //! Phase 6, "Zero-copy CPU views").
 
 // The FFI boundary: the one crate permitted to use `unsafe` (workspace lint opt-out).
@@ -264,7 +264,7 @@ pub use device::{GpuFamily, MTLSize, PipelineArchive, ResourceOptions};
 
 /// The tests' temp-file guard (shared with the other crates' tests).
 #[cfg(test)]
-#[path = "../../rustmlx/tests/support/tmp_path.rs"]
+#[path = "../../rustymetal/tests/support/tmp_path.rs"]
 mod tmp_path;
 
 #[cfg(test)]
@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn file_mapping_and_reading() {
         let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let p = crate::tmp_path::TmpPath::new("rustmlx-metal", "map.bin");
+        let p = crate::tmp_path::TmpPath::new("rustymetal-metal", "map.bin");
         let data: Vec<u8> = (0..PAGE_SIZE + 5).map(|i| (i % 251) as u8).collect();
         std::fs::write(&p, &data).unwrap();
         let mut f = std::fs::File::open(&p).unwrap();
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn map_file_range_is_a_page_aligned_window() {
         let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let p = crate::tmp_path::TmpPath::new("rustmlx-metal", "range.bin");
+        let p = crate::tmp_path::TmpPath::new("rustymetal-metal", "range.bin");
         let mut data = vec![0u8; 3 * PAGE_SIZE];
         for (i, b) in data.iter_mut().enumerate() {
             *b = (i / PAGE_SIZE) as u8 + 1;

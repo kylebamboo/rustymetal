@@ -1,4 +1,4 @@
-# Refusal-direction extraction & directional steering contract (`reference::abliterate` ↔ `rustmlx::abliterate` / `steer`)
+# Refusal-direction extraction & directional steering contract (`reference::abliterate` ↔ `rustymetal::abliterate` / `steer`)
 
 Part of [FP_CONTRACT.md](FP_CONTRACT.md) and an extension of [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md).
 Clean-room specification derived from published literature (Arditi et al., 2024, *"Refusal in
@@ -8,7 +8,7 @@ Two normative parts in Phase 1:
 
 1. **Host `f64` direction extraction (`reference::abliterate`)** in pure-Rust IEEE-754 `f64` with
    pinned ascending index order (**T0 across machines**, [FP_CONTRACT.md](FP_CONTRACT.md#tiers)).
-2. **Runtime directional steering (`rustmlx::steer::{SteerOp::ProjectOut, SteerOp::AddDirection,
+2. **Runtime directional steering (`rustymetal::steer::{SteerOp::ProjectOut, SteerOp::AddDirection,
    SteerOp::Multi}` via `ResidualSteer::multi`)** using only existing contracted `Array` ops
    (`astype`, `matmul`, `mul`, `sub`, `add`, `try_slice`, `try_write_slice`) with **zero new Metal
    kernels** and **zero new `Prim` variants** (**T2 GPU == CPU** and autodiff by construction).
@@ -344,7 +344,7 @@ forming a `d × d` matrix, where `Σ_l = (1 / n_l) L_c^⊤ L_c` is the centered 
 
 ---
 
-## Phase 5B: Verification harness (`rustmlx::abliterate::verify`)
+## Phase 5B: Verification harness (`rustymetal::abliterate::verify`)
 
 All verification statistics execute in host `f64` under **matched, pinned greedy decoding**
 (`temp = 0`, identical `max_new_tokens` and EOS stopping before vs. after) so sampling or length
@@ -371,7 +371,7 @@ differences cannot masquerade as refusal removal or compute speedup:
 
 ---
 
-## Phase 5C: Causal auto-selection (`rustmlx::abliterate::select`)
+## Phase 5C: Causal auto-selection (`rustymetal::abliterate::select`)
 
 Deterministic two-stage layer & strength selector running purely via residual steering hooks
 (`SteerOp::ProjectOut` / `ProjectOutSubspace` by default, or `AddDirection` when
@@ -415,7 +415,7 @@ test `deepseek2_auto_select_with_a_given_bundle`). **Zero weight mutation**,
 
 What each `LlamaModel` architecture accepts (checked in code; anything not listed as refused runs
 the contract above). Residual taps (`hidden_states_at`, `forward_tapped`) feed `--mode probe`
-and every `rustmlx steer` mode (the auto-selector only steers); pre-MLP taps feed the routing probe behind
+and every `rustymetal steer` mode (the auto-selector only steers); pre-MLP taps feed the routing probe behind
 `--moe-experts top-k:K` / `thresh:T`.
 
 | Architecture | `model.steer` forward (incl. `Multi`) | Residual taps | Pre-MLP taps | LoRA export (`to_rank1_lora`) | Excision (`excise_model`) |

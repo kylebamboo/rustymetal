@@ -18,7 +18,7 @@ use crate::{
     rx_array_to_bits, rx_last_error, wsp_sessions,
 };
 use crate::wsp_util::{ActiveSessionGuard, lock_session};
-use rustmlx::{Array, Device, Dtype, safetensors};
+use rustymetal::{Array, Device, Dtype, safetensors};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 fn make_tmp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("rustmlx-capi-wsp-{tag}-{}-{n}", std::process::id()));
+    let p = std::env::temp_dir().join(format!("rustymetal-capi-wsp-{tag}-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&p).unwrap();
     p
 }

@@ -1,18 +1,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! End-to-end integration test for `crates/capi`:
-//! 1. Builds the `cdylib` (`librustmlx_capi.dylib`),
-//! 2. Compiles and runs a C11 consumer against `crates/capi/include/rustmlx.h` with
+//! 1. Builds the `cdylib` (`librustymetal_capi.dylib`),
+//! 2. Compiles and runs a C11 consumer against `crates/capi/include/rustymetal.h` with
 //!    `cc -std=c11 -Wall -Wextra -Werror`,
-//! 3. Runs a zero-dependency `python3` `ctypes` consumer importing `crates/capi/python/rustmlx`
+//! 3. Runs a zero-dependency `python3` `ctypes` consumer importing `crates/capi/python/rustymetal`
 //!    and verifying `0`-ULP `GPU == CPU` parity on `Array`, `Tokenizer` (WordPiece), `LlamaModel`
 //!    (Phi-4 GGUF + KV cache + greedy decode), and `BertModel` (`nomic-bert` GGUF embeddings).
 
 mod common;
-#[path = "../../rustmlx/tests/support/tmp_path.rs"]
+#[path = "../../rustymetal/tests/support/tmp_path.rs"]
 mod tmp_path;
 
 use common::{find_or_build_cdylib, gt_f32, write_gguf};
-use rustmlx::gguf::{ArrayValue, Value};
+use rustymetal::gguf::{ArrayValue, Value};
 use std::path::PathBuf;
 use std::process::Command;
 use tmp_path::TmpPath;
@@ -23,7 +23,7 @@ fn c11_header_and_python_ctypes_bindings_are_bit_exact() {
     let dylib = find_or_build_cdylib(&manifest_dir);
     let dylib_dir = dylib.parent().unwrap();
 
-    let work = TmpPath::dir("rustmlx-capi-e2e", "work");
+    let work = TmpPath::dir("rustymetal-capi-e2e", "work");
 
     // 1. Write synthetic Phi-4 (`phi3`) GGUF and `nomic-bert` + WordPiece GGUF fixtures
     let mut state = 0x4341_5049_5445_5354u64;
@@ -71,7 +71,7 @@ fn c11_header_and_python_ctypes_bindings_are_bit_exact() {
         "[CLS]".into(),
         "[SEP]".into(),
         "\u{2581}rust".into(),
-        "mlx".into(),
+        "ymetal".into(),
         "\u{2581}fast".into(),
         "\u{2581}!".into(),
     ];
@@ -111,13 +111,13 @@ fn c11_header_and_python_ctypes_bindings_are_bit_exact() {
     ];
     write_gguf(&nomic_gguf, &nomic_md, &nomic_ts);
 
-    // 2. Compile and run a strict C11 program against `crates/capi/include/rustmlx.h`
+    // 2. Compile and run a strict C11 program against `crates/capi/include/rustymetal.h`
     let c_src = work.join("consumer.c");
     let c_bin = work.join("consumer");
     std::fs::write(
         &c_src,
         r#"
-#include "rustmlx.h"
+#include "rustymetal.h"
 #include <assert.h>
 #include <string.h>
 
@@ -168,7 +168,7 @@ int main(void) {
         .arg(&c_src)
         .arg("-L")
         .arg(dylib_dir)
-        .arg("-lrustmlx_capi")
+        .arg("-lrustymetal_capi")
         .arg(format!("-Wl,-rpath,{}", dylib_dir.display()))
         .arg("-o")
         .arg(&c_bin)
@@ -181,7 +181,7 @@ int main(void) {
     // 3. Run Python `ctypes` bindings end-to-end across Array, WordPiece Tokenizer, LlamaModel, and BertModel
     let py_script = r#"
 import os, sys
-import rustmlx as rx
+import rustymetal as rx
 
 assert rx.version() == "@VERSION@"
 
@@ -211,9 +211,9 @@ assert mg.generate_greedy([1, 4], 4) == mc.generate_greedy([1, 4], 4), "Python g
 # nomic-bert GGUF + WordPiece tokenizer GPU == CPU
 nomic_path = sys.argv[2]
 tok = rx.Tokenizer.from_gguf(nomic_path)
-ids = tok.encode("RustMLX fast!", add_special_tokens=True)
+ids = tok.encode("RustyMetal fast!", add_special_tokens=True)
 assert ids == [2, 4, 5, 6, 7, 3], f"unexpected WordPiece ids: {ids}"
-assert tok.decode(ids, skip_special_tokens=True) == "rustmlx fast!"
+assert tok.decode(ids, skip_special_tokens=True) == "rustymetal fast!"
 
 eg = rx.BertModel.load_gguf(nomic_path, rx.Device.GPU)
 ec = rx.BertModel.load_gguf(nomic_path, rx.Device.CPU)
@@ -225,11 +225,11 @@ assert em_g.to_bits() == em_c.to_bits(), "Python nomic-bert Matryoshka embed GPU
 norm_sq = sum(x * x for x in em_g.to_list())
 assert abs(norm_sq - 1.0) < 1e-6, f"expected unit L2 norm, got {norm_sq}"
 
-# Error handling surfaces RustMlxError cleanly
+# Error handling surfaces RustyMetalError cleanly
 try:
     eg.embed(ids, truncate_dim=999)
-    raise AssertionError("expected RustMlxError")
-except rx.RustMlxError as exc:
+    raise AssertionError("expected RustyMetalError")
+except rx.RustyMetalError as exc:
     assert "Matryoshka" in exc.message
 "#
     .replace("@VERSION@", env!("CARGO_PKG_VERSION"));
@@ -240,7 +240,7 @@ except rx.RustMlxError as exc:
         .arg(&nomic_gguf)
         .env("PYTHONPATH", manifest_dir.join("python"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("RUSTMLX_CAPI_LIB", &dylib)
+        .env("RUSTYMETAL_CAPI_LIB", &dylib)
         .output()
         .unwrap();
     drop(work);

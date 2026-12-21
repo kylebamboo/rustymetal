@@ -4,12 +4,12 @@
 
 use super::models::{with_model, with_model_mut, with_model_mut_recover};
 use super::{FfiError, ffi_guard, llama_models, read_cstr, read_slice, tokenizers, write_out, write_slice};
-use rustmlx::ExecMode;
-use rustmlx::lora::LoraAdapter;
-use rustmlx::random::{DryBreakers, Key, SamplerChainParams, SamplerState, default_dry_breakers, dry_breakers_from_tokenizer};
+use rustymetal::ExecMode;
+use rustymetal::lora::LoraAdapter;
+use rustymetal::random::{DryBreakers, Key, SamplerChainParams, SamplerState, default_dry_breakers, dry_breakers_from_tokenizer};
 use std::ffi::c_char;
 
-/// `rx_sampler_params_t` (see `include/rustmlx.h`). Every field is an integer, float or raw
+/// `rx_sampler_params_t` (see `include/rustymetal.h`). Every field is an integer, float or raw
 /// pointer, so any byte pattern is a valid value; the layout has no implicit padding.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -171,7 +171,7 @@ unsafe fn read_params(ptr: *const RxSamplerParams) -> std::result::Result<RxSamp
         // SAFETY: The caller promises `struct_size` readable bytes; `read_slice` checks bounds.
         let all = unsafe { read_slice(ptr.cast::<u8>(), size, "params")? };
         if all[ours..].iter().any(|&b| b != 0) {
-            return Err(FfiError::Rustmlx(rustmlx::Error::Unsupported(format!(
+            return Err(FfiError::RustyMetal(rustymetal::Error::Unsupported(format!(
                 "rx_sampler_params_t has non-zero fields past byte {ours} that this library version does not know"
             ))));
         }
@@ -204,7 +204,7 @@ pub unsafe extern "C" fn rx_sampler_params_default(out: *mut RxSamplerParams, st
     })
 }
 
-/// Sampled generation (see `rustmlx.h`): equals `LlamaModel::generate_with_sampler(prompt,
+/// Sampled generation (see `rustymetal.h`): equals `LlamaModel::generate_with_sampler(prompt,
 /// max_new, stop, &params, &mut SamplerState::new(&params, breakers, prompt), Key::new(seed), ..)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_model_generate(
@@ -273,7 +273,7 @@ pub unsafe extern "C" fn rx_model_lora_load(model: u64, path: *const c_char) -> 
         }
         with_model_mut(model, |m| {
             if slot.active_wsp_session.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-                return Err(rustmlx::Error::Unsupported(
+                return Err(rustymetal::Error::Unsupported(
                     "cannot load LoRA adapter while a WSP edit session is active".into(),
                 )
                 .into());
@@ -296,7 +296,7 @@ pub unsafe extern "C" fn rx_model_lora_detach(model: u64, out_detached: *mut boo
         let slot = llama_models().get_cloned(model)?;
         let was = with_model_mut_recover(model, |m| {
             if slot.active_wsp_session.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-                return Err(rustmlx::Error::Unsupported(
+                return Err(rustymetal::Error::Unsupported(
                     "cannot detach LoRA adapter while a WSP edit session is active".into(),
                 )
                 .into());

@@ -1,4 +1,4 @@
-# Grammar-Constrained Logit Masking and Forced-Token Fast-Forward Contract (`rustmlx::grammar`)
+# Grammar-Constrained Logit Masking and Forced-Token Fast-Forward Contract (`rustymetal::grammar`)
 
 This document pins the Tier T2 (`Device::Gpu == Device::Cpu`, 0-ULP) numerical and deterministic state-machine contract for Pushdown-Automaton (PDA) structured output decoding (`grammar` GBNF, OpenAI `response_format` `json_object` / `json_schema`, and `strict: true` tool-call argument schemas) and Rank 8 forced-token batched fast-forward.
 

@@ -1,19 +1,19 @@
-# Tool calling: `rustmlx serve` next to llama-server
+# Tool calling: `rustymetal serve` next to llama-server
 
-How `rustmlx serve` handles OpenAI-style tool calling, compared with llama-server (Homebrew
+How `rustymetal serve` handles OpenAI-style tool calling, compared with llama-server (Homebrew
 llama.cpp 1.2.0, build 13368), so agents built for one work with the other. The short reference is
 [SERVE_REFERENCE.md § Tool calling](SERVE_REFERENCE.md#tool-calling); this page has the full
 matrix, the evidence behind it and the known differences.
 
-Paths: `rx:` is `crates/rustmlx/src/serve/`; `ll:` is the llama.cpp source tree (commit 3a4d304,
+Paths: `rx:` is `crates/rustymetal/src/serve/`; `ll:` is the llama.cpp source tree (commit 3a4d304,
 the closest tree to 1.2.0), `ll:common/` and `ll:tools/server/`.
 
-## Using rustmlx with Goose or Open WebUI
+## Using rustymetal with Goose or Open WebUI
 
 Start the server with the model the agent should use and give it the alias the client will send:
 
 ```sh
-rustmlx serve --port 8097 --slots 2 --ctx-size 65536 --alias qwen4-35b \
+rustymetal serve --port 8097 --slots 2 --ctx-size 65536 --alias qwen4-35b \
   ~/models/qwen4/UD-Q6_K_XL/Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00001-of-00002.gguf
 ```
 
@@ -41,14 +41,14 @@ autoparser", which renders the template with and without a tool call and infers 
 or tagged-argument layout (`ll:common/chat.cpp:1767-1797`, `ll:common/chat-diff-analyzer.cpp`).
 
 "Checked" means the call layout was rendered by the model's own template and parsed by both
-servers. The rustmlx side is `tests/tool_reference.rs`, `tests/tool_messages.rs` and
+servers. The rustymetal side is `tests/tool_reference.rs`, `tests/tool_messages.rs` and
 `tests/tool_formats.rs`; `tests/serve_tool_messages.rs` and `tests/serve_tool_families.rs` run
 whole turns (text answer, one call, parallel calls, a forced call then text) through the serve
 engine on a scripted model. Formats marked *ref* were also run through the reference parser
 (fixtures in `tests/fixtures/tool_reference.json`). Formats marked *parity* are replayed token by
 token against llama.cpp's own trigger, grammar and parser ([Call opening](#call-opening)). Models on this machine are in **bold**.
 
-| Format (models) | Call layout | llama-server | rustmlx |
+| Format (models) | Call layout | llama-server | rustymetal |
 |---|---|---|---|
 | Qwen XML (**Qwen4-35B-A3B**, **Qwen3.5-0.8B/9B**, Qwen3-Coder, **Nemotron-3-Nano-30B-A3B**) | `<tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>` | specialized, `ll:common/parsers/qwen3-coder.cpp:3`; `<tool_call>` also ends `<think>` | **supported** *ref*. Template fingerprint `rx:tools.rs:111`; parser `rx:tools/regions.rs:186`; whitespace-exact strings `rx:tools/regions.rs:128`; early think close `rx:stream/text.rs:108` |
 | Hermes / Qwen JSON (**Qwen3-8B**, Qwen2.5, QwQ, Hermes 2/3, Granite 4) | `<tool_call>\n{"name":..,"arguments":{..}}\n</tool_call>` | autoparser (JSON_NATIVE); `<|python_tag|>` is plain text (Hermes 2 Pro, checked) | **supported** *ref* *parity*, `rx:tools/regions.rs:53`; same |
@@ -66,12 +66,12 @@ token against llama.cpp's own trigger, grammar and parser ([Call opening](#call-
 | Mistral Nemo / 7B v0.3 | `[TOOL_CALLS][{"name":..,"arguments":{..},"id":".."}]` (v0.3 writes a space after the marker) | autoparser: arms on the `[TOOL_CALLS]` token (v0.3: on the text `[TOOL_CALLS] `), one list per `[TOOL_CALLS]`, `id` optional string or number | **supported** *parity*, `rx:tools/grammar.rs:177`; calls without `id` and a space or newline before the list are accepted; a model-written `id` is not kept (the response id is regenerated, 9 alphanumerics, as the templates require) |
 | GPT-OSS (harmony) (**gpt-oss-20b**, gpt-oss-120b) | `<|start|>assistant to=functions.f<|channel|>commentary json<|message|>{..}<|call|>`, or the form the model writes, `<|channel|>commentary to=functions.f <|constrain|>json<|message|>{..}` | specialized, `ll:common/parsers/gpt-oss.cpp:3`; the `analysis` channel is reasoning, `final` and a plain `commentary` preamble are content, grammar armed on the `to=functions.` header | **supported** *parity*, `rx:tools/harmony.rs`, `rx:stream/harmony.rs`: `analysis` -> `reasoning_content`, `final` / preamble -> `content`, a `to=functions.NAME` message -> one call (a call ends the turn: `<|call|>` and `<|return|>` are stop tokens, `<|end|>` only ends a message); a message to a built-in tool (`browser`, `python`) is consumed |
 | Kimi K2 | `<|tool_calls_section_begin|><|tool_call_begin|>functions.f:0<|tool_call_argument_begin|>{..}<|tool_call_end|>` | specialized, `ll:common/parsers/kimi-k2.cpp:5` | **missing** |
-| Functionary v3.2 / v3.1, Firefunction v2, Command R7B, Apertus, LFM2 (pythonic), Seed-OSS, Nemotron Nano v2 (`<TOOLCALL>` JSON; Nemotron-3 Nano is the Qwen XML row above), MiniMax M2/M3, GigaChat 3, Cohere2MoE, Ling 3, Kimi K3, K2-Horizon, MiniCPM5, Olala, Muse Spark | various | specialized parsers (`ll:common/parsers/*.cpp`) or autoparser | **missing** (calls come back as content). rustmlx loads few of these architectures; LFM2-8B-A1B is one (its `<|tool_call_start|>[f(a=1)]<|tool_call_end|>` reply is returned as content with `<|tool_call_end|>` visible, checked on the real model) |
+| Functionary v3.2 / v3.1, Firefunction v2, Command R7B, Apertus, LFM2 (pythonic), Seed-OSS, Nemotron Nano v2 (`<TOOLCALL>` JSON; Nemotron-3 Nano is the Qwen XML row above), MiniMax M2/M3, GigaChat 3, Cohere2MoE, Ling 3, Kimi K3, K2-Horizon, MiniCPM5, Olala, Muse Spark | various | specialized parsers (`ll:common/parsers/*.cpp`) or autoparser | **missing** (calls come back as content). rustymetal loads few of these architectures; LFM2-8B-A1B is one (its `<|tool_call_start|>[f(a=1)]<|tool_call_end|>` reply is returned as content with `<|tool_call_end|>` visible, checked on the real model) |
 | Templates without tool support | none | autoparser, may fail ("Unable to generate parser") | **polyfill**: Hermes JSON format declared in the system prompt, `rx:tools/format.rs` `system_block` |
 
 ## Request and response behaviour
 
-| Behaviour | llama-server | rustmlx |
+| Behaviour | llama-server | rustymetal |
 |---|---|---|
 | `tools` validation | non-`function` type: 500 (`ll:common/chat.cpp:718`) | 400 `unsupported` (`rx:tools.rs:168`); names limited to `[A-Za-z0-9_-]` |
 | `tool_choice` | `auto`, `none`, `required`, `{type:function,function:{name}}`, `{type:allowed_tools,...}` (`ll:common/chat.cpp:339-387`) | same except `allowed_tools` (400); also Anthropic `any` / `tool` (`rx:tools.rs:228`) |
@@ -98,7 +98,7 @@ token against llama.cpp's own trigger, grammar and parser ([Call opening](#call-
 
 ## Call opening
 
-llama.cpp decides where a call starts in two ways, and rustmlx follows the same split
+llama.cpp decides where a call starts in two ways, and rustymetal follows the same split
 (`rx:tools/opener.rs`):
 
 - **Sampler trigger** (generic / autoparser formats): the grammar is lazy and watches all
@@ -120,9 +120,9 @@ token.
 | Gemma 4 (26B-A4B) | the `<|tool_call>` special token | content, never armed | the special token ends the thought and the call is parsed | 54 |
 | DeepSeek R1-Distill (R1-Distill vocabulary, llama.cpp's bundled template) | text `<｜tool▁calls▁begin｜>` (no special token in this vocabulary) | parsed | arms, the call stays in reasoning | 55 |
 | Llama 3.1 (Llama-3 token set, Llama 3.1 template) | `{` ws `"name"` ws `:` anywhere, also after `<|python_tag|>` | n/a (bare JSON) | n/a | 40 |
-| Muse Glimmer (Muse-Glimmer-30B vocabulary and template) | rustmlx: the text `<|message|><atem:function_calls>`; the reference's grammar covers the output from the first token | text in a message, never armed | arms nothing (a `to=self` message is free text); the call stays in reasoning | 62 |
+| Muse Glimmer (Muse-Glimmer-30B vocabulary and template) | rustymetal: the text `<|message|><atem:function_calls>`; the reference's grammar covers the output from the first token | text in a message, never armed | arms nothing (a `to=self` message is free text); the call stays in reasoning | 62 |
 | Inkling 2 (Inkling-2-Mini vocabulary and template) | the `<|content_invoke_tool_json|>` special token, thoughts included | text, never armed | arms (the thought is held to a call) | 72 |
-| gpt-oss (gpt-oss-20b vocabulary and template) | the header text `<|channel|>commentary to=functions.` (also `analysis`, and `<|start|>assistant to=functions.`) with the framing tokens spelled out, thoughts included | text, never armed in the reference; rustmlx arms on the spelled text too | an `analysis` message that mentions `to=functions.` does not arm (no framing tokens) | 121 |
+| gpt-oss (gpt-oss-20b vocabulary and template) | the header text `<|channel|>commentary to=functions.` (also `analysis`, and `<|start|>assistant to=functions.`) with the framing tokens spelled out, thoughts included | text, never armed in the reference; rustymetal arms on the spelled text too | an `analysis` message that mentions `to=functions.` does not arm (no framing tokens) | 121 |
 
 `tests/tool_parity.rs` replays every case (`tests/fixtures/tool_parity.json`, 599 cases, `tool_parity_mistral.json`, 311 cases on the Ministral 3, Devstral, Nemo and v0.3 vocabularies, and `tool_parity_gptoss.json`, 121 cases on the gpt-oss vocabulary)
 through the stream decoder, the call-open detector, the grammar and the parser in the engine's
@@ -140,27 +140,27 @@ false`. How the fixtures were produced and how to regenerate them is in
 
 Each of these is deliberate, and `tests/tool_parity.rs` lists it explicitly:
 
-- **Forced `tool_choice`** (`required` / named): rustmlx constrains the answer from its first
+- **Forced `tool_choice`** (`required` / named): rustymetal constrains the answer from its first
   token. llama.cpp's grammar admits free text before the call, so it arms later and may never
-  call. When the reference's reply is only calls (reasoning split), rustmlx must accept the same
+  call. When the reference's reply is only calls (reasoning split), rustymetal must accept the same
   tokens and parse the same message. That includes a Qwen XML / Gemma 4 marker sampled inside the
   thought: it ends the thought, and the forced grammar continues after it. A marker the forced grammar let through in
-  any spelling is a call in rustmlx. In llama.cpp a spelled Qwen XML / Gemma marker is text.
+  any spelling is a call in rustymetal. In llama.cpp a spelled Qwen XML / Gemma marker is text.
 - **`parallel_tool_calls: false`** admits one call. llama.cpp's Hermes JSON grammar admits more.
   When its grammar did not constrain the calls (GLM markers spelled out), its parser fails the
-  request on a second call; rustmlx returns the calls.
+  request on a second call; rustymetal returns the calls.
 - **Output that does not parse** (GLM or DeepSeek prose that mentions the marker, a call region
   that never closes) is content. llama.cpp answers HTTP 500.
 - **Llama**: `<|python_tag|>` is dropped from `content` (llama.cpp leaves it there next to the
   parsed call). A call to an undeclared function is content (llama.cpp: 500). llama.cpp also arms
-  on the prefix `{"type": "function",`. rustmlx parses such calls but does not constrain them,
+  on the prefix `{"type": "function",`. rustymetal parses such calls but does not constrain them,
   because its envelope grammar starts with `"name"`.
 - **Muse**: the reference constrains the whole output from the first token and names the tool in
-  the message header (`<|start|>assistant to=NAME<|message|>`). rustmlx arms on the call body and
+  the message header (`<|start|>assistant to=NAME<|message|>`). rustymetal arms on the call body and
   holds the invoke name and parameters to the declared tools; it does not check the header name.
   A marker spelled in ordinary tokens (`<|start|>`) is rejected by the reference's token grammar
-  and accepted by rustmlx's byte grammar. A call written inside an unsplit thought is a call in
-  rustmlx and text in the reference.
+  and accepted by rustymetal's byte grammar. A call written inside an unsplit thought is a call in
+  rustymetal and text in the reference.
 - **Muse and Inkling, forced `tool_choice`**: the grammar forces the first call; after that
   message ends it is released, so the model may call again or stop (the reference's `required`
   grammar admits more calls without asking for them). After any message that can be followed by
@@ -172,24 +172,24 @@ Each of these is deliberate, and `tests/tool_parity.rs` lists it explicitly:
   calls allowed); without tools, or with `parallel_tool_calls: false`, they end the turn.
   A user `stop` string does not span two messages: text it held back is released when its
   message ends.
-- **Inkling**: the reference accepts any function name and any JSON arguments in `auto`; rustmlx
+- **Inkling**: the reference accepts any function name and any JSON arguments in `auto`; rustymetal
   holds the call to a declared tool and its parameters. After a call the reference allows only
-  another call block; rustmlx's grammar ends with the call and starts over for the next message,
+  another call block; rustymetal's grammar ends with the call and starts over for the next message,
   so text after a call is content (the reference drops it). A call block whose invoke marker is
-  spelled out is content in rustmlx; the reference drops it. A block without its
+  spelled out is content in rustymetal; the reference drops it. A block without its
   `<|message_model|>` header (the layout earlier assumed here) parses to nothing in the
-  reference and is read leniently by rustmlx. Message-structure tokens inside a thought are
-  dropped from rustmlx's reasoning and kept by the reference.
-- **gpt-oss**: the reference arms on the message-start tokens followed by the header text; rustmlx
+  reference and is read leniently by rustymetal. Message-structure tokens inside a thought are
+  dropped from rustymetal's reasoning and kept by the reference.
+- **gpt-oss**: the reference arms on the message-start tokens followed by the header text; rustymetal
   arms on the header text, so a header spelled out in ordinary tokens arms it (the text stays
   content: only the real framing tokens make a call message). An undeclared function name after the
-  trigger is rejected by the reference's grammar and stays dormant in rustmlx (the call is
+  trigger is rejected by the reference's grammar and stays dormant in rustymetal (the call is
   content). `parallel_tool_calls` has no effect: a call message ends with `<|call|>`, which ends
   the turn in both. Forced `tool_choice` lets the model think first (an `analysis` message) and
   then requires a `commentary` call; the in-role form `<|start|>assistant to=functions.f` is
   accepted too. `reasoning_format: none` keeps no `<|channel|>analysis<|message|>` framing in
   `content` (the reference does). With thinking switched off (`enable_thinking: false`, effort `none`, Ollama `think: false`) gpt-oss still writes an
-  `analysis` message; rustmlx drops it, and only an explicit `reasoning_format: none` merges it into `content`. Several
+  `analysis` message; rustymetal drops it, and only an explicit `reasoning_format: none` merges it into `content`. Several
   messages of one kind (two analysis messages, a preamble before the answer) are joined with a blank line; the reference glues them.
 - **Glued XML templates** (`<tool_call><function=` without newlines) read either body, as the
   reference's template-derived parser does; their grammar and trigger stay the JSON ones.
@@ -199,29 +199,29 @@ Each of these is deliberate, and `tests/tool_parity.rs` lists it explicitly:
 - **R1-Distill's own template** declares tools through the polyfill, and its DeepSeek calls are
   parsed. llama.cpp parses nothing with that template.
 - **Unsplit reasoning formatting** (not tool-specific): llama.cpp repeats the prompt's opening
-  `<think>` and keeps Gemma's `<|channel>thought` / `<channel|>` tags in `content`; rustmlx
+  `<think>` and keeps Gemma's `<|channel>thought` / `<channel|>` tags in `content`; rustymetal
   streams only the generated text, without Gemma's channel tags.
 - When the grammar rejects a character split across byte tokens, llama.cpp reports the
-  rejection on the character's last byte and rustmlx on its first. The decision is the same.
+  rejection on the character's last byte and rustymetal on its first. The decision is the same.
 - **Mistral**: the reference's `[ARGS]` grammar admits no whitespace before the arguments or
   between calls and no `[CALL_ID]`; its JSON-list grammar needs a comma after `arguments` unless
-  an `id` follows, so a call without `id` is rejected and `"arguments": {..},}` accepted. rustmlx
+  an `id` follows, so a call without `id` is rejected and `"arguments": {..},}` accepted. rustymetal
   accepts the first three and rejects the invalid last one. For the v0.3 template the reference
-  arms on the text `[TOOL_CALLS] `, one token after rustmlx's arming on the marker token. A
-  `[TOOL_CALLS]` spelled in prose is text in rustmlx; the reference drops it and what follows.
+  arms on the text `[TOOL_CALLS] `, one token after rustymetal's arming on the marker token. A
+  `[TOOL_CALLS]` spelled in prose is text in rustymetal; the reference drops it and what follows.
   With `parallel_tool_calls: false` a spelled-out marker (no grammar) keeps every call, the
   reference only the first. A `[TOOL_CALLS]` spelled in a `[THINK]` thought stays
-  reasoning text in rustmlx; the reference drops it and the rest of the reply. Unsplit
+  reasoning text in rustymetal; the reference drops it and the rest of the reply. Unsplit
   (`reasoning_format: none`), both keep `[THINK]` ... `[/THINK]` in `content`.
 - Not in the fixtures: Mistral Small 3.2 (the reference parses none of its calls), Llama 4 (llama.cpp fails every tool request).
 
 ## End-to-end check (Qwen4-35B-A3B UD-Q6_K_XL, temperature 0)
 
-Six Goose-style requests were sent to llama-server 1.2.0 (`--jinja`) and to `rustmlx serve`.
+Six Goose-style requests were sent to llama-server 1.2.0 (`--jinja`) and to `rustymetal serve`.
 Both had the same two tools, `developer__shell(command)` and
 `developer__read_file(path, max_lines?)`.
 
-| Request | llama-server | rustmlx |
+| Request | llama-server | rustymetal |
 |---|---|---|
 | "What files are in /tmp/rx-demo?" (non-stream) | `developer__shell {"command":"ls -la /tmp/rx-demo"}`, `tool_calls` | identical call, `tool_calls` |
 | "Read both a.txt and b.txt" (stream, parallel) | two `developer__read_file` calls, `tool_calls`, separate usage chunk | identical two calls, `tool_calls`, separate usage chunk |
@@ -230,7 +230,7 @@ Both had the same two tools, `developer__shell(command)` and
 | `required` on "Hi! How are you?" | no call: text until `length` (2048 tokens) | `developer__shell {"command":"pwd && ls -la"}` (the call is forced) |
 | Final answer after a tool result | "There are 3 files in /tmp/rx-demo." | identical text |
 
-The first run found one rustmlx bug, now fixed. The new `auto` grammar required a newline between
+The first run found one rustymetal bug, now fixed. The new `auto` grammar required a newline between
 two Qwen XML calls, but the Qwen4 template writes them back to back, so the parallel request
 returned only one call.
 

@@ -4,7 +4,7 @@
 
 Qwen3-MoE, Qwen2-MoE (including the Qwen3-VL-MoE text decoder), Qwen3.5-MoE (`qwen3_5_moe`, a hybrid:
 [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md)), and Mixtral (`MixtralForCausalLM`) models load from a model directory like any other model, with `LlamaModel::load(dir, Device::Gpu)`
-or `rustmlx generate`. Experts may be stored:
+or `rustymetal generate`. Experts may be stored:
 - **packed** (`mlx-lm` / `mlx-vlm` `mlp.switch_mlp.{gate,up,down}_proj` or `block_sparse_moe.switch_mlp.*`, dense or MLX 4/8-bit),
 - in standard **Hugging Face per-expert 2-D layout** (`mlp.experts.{0..E}.{gate,up,down}_proj` or Mixtral `block_sparse_moe.experts.{0..E}.w{1,3,2}`, dense `bf16`/`f16`/`f32` or MLX 4/8-bit, stacked once in ascending expert order; [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §4.1, [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), or
 - in **`transformers` v5 fused 3-D layout** (`experts.gate_up_proj` `[E, 2 * I, D]` + `experts.down_proj` `[E, D, I]`), on any of these model types (`SparseMoe::load`; Mixtral under `block_sparse_moe.experts.*`). Float tensors only: MLX-quantised fused experts are refused.
@@ -40,12 +40,12 @@ Machines with 32 GB or less won't hold this model. The buffer-pool cap (see
 
 ## GGUF files
 
-Code: `crates/rustmlx/src/gguf/moe.rs`. Sources: llama.cpp `src/llama-arch.cpp` (key names),
+Code: `crates/rustymetal/src/gguf/moe.rs`. Sources: llama.cpp `src/llama-arch.cpp` (key names),
 `src/llama-model.cpp` (`LLM_ARCH_QWEN3MOE` / `QWEN2MOE`: hyper-parameters and tensor shapes),
 `src/models/qwen3moe.cpp`, `qwen2moe.cpp` and `llama-graph.cpp` (`build_moe_ffn`: the routing), and
 `convert_hf_to_gguf.py` (`Qwen2MoeModel`, `Qwen3MoeModel`).
 
-| GGUF | rustmlx (mlx-lm names) | shape (row-major) |
+| GGUF | rustymetal (mlx-lm names) | shape (row-major) |
 |---|---|---|
 | `blk.N.ffn_gate_inp.weight` | `mlp.gate` (router) | [E, D], F32 in llama.cpp's files |
 | `blk.N.ffn_gate_exps.weight`, `ffn_up_exps` *(or legacy split `ffn_{gate,up}.{0..E}.weight`)* | `mlp.switch_mlp.gate_proj`, `up_proj` | [E, I, D] |
@@ -57,7 +57,7 @@ Code: `crates/rustmlx/src/gguf/moe.rs`. Sources: llama.cpp `src/llama-arch.cpp` 
 | `{arch}.expert_weights_norm` | renormalise the top-k weights (absent: true for `llama` Mixtral and `qwen3moe`, false for `qwen2moe`) | |
 | `{arch}.expert_shared_feed_forward_length` | SI (informational; the tensors decide) | |
 
-The routing keys are checked per architecture (`Gguf::moe_config`, `crates/rustmlx/src/gguf/moe.rs`):
+The routing keys are checked per architecture (`Gguf::moe_config`, `crates/rustymetal/src/gguf/moe.rs`):
 
 | architecture | `expert_gating_func` | `expert_weights_scale` | `expert_group_count` > 1 |
 |---|---|---|---|
@@ -90,8 +90,8 @@ same top token 96.3%; the vocabulary's
 
 Any other value is refused, and so are MoE keys on a dense architecture (`gemma4` reads its own
 routing keys: [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §3.2). The `deepseek2` family and
-`gpt-oss` have no companion contract yet; their routing is in `crates/rustmlx/src/moe.rs`
-(`V3RoutingConfig`) and `crates/rustmlx/src/gpt_oss.rs`. A layer without `ffn_gate_inp` is
+`gpt-oss` have no companion contract yet; their routing is in `crates/rustymetal/src/moe.rs`
+(`V3RoutingConfig`) and `crates/rustymetal/src/gpt_oss.rs`. A layer without `ffn_gate_inp` is
 dense. Packed expert tensors of any supported type (Q4_K, Q6_K, Q8_0, ..., or F32/F16/BF16) load
 as one [E, N, K] weight per projection; block-quantised ones run `gather_gguf_matmul`
 (`Array::try_gather_gguf_matmul`): `gguf_matmul` row by row on the selected expert (the quantised
@@ -108,7 +108,7 @@ per MoE layer and token instead of 24, same bits (FP_CONTRACT.md "Mixture of exp
 llama.cpp's `build_moe_ffn` for `qwen3moe` computes the same function up to rounding and order; our
 definition (FP_CONTRACT.md "Mixture of experts") fixes the bits. The differences:
 
-| step | llama.cpp (`qwen3moe`) | rustmlx |
+| step | llama.cpp (`qwen3moe`) | rustymetal |
 |---|---|---|
 | router | `ffn_gate_inp` F32 matmul in f32 | the same `Linear` in the activation dtype (f32 for a quantised embedding, as in llama.cpp's files) |
 | probabilities | `ggml_soft_max` in f32 (its own max, exp and sum order) | fixed-tree softmax with the owned exp |
@@ -127,11 +127,11 @@ measured below.
 48 layers, 128 experts, top-8, expert width 768, every layer sparse; experts Q4_K (some
 `ffn_down_exps` Q6_K), router F32, embedding Q4_K (so activations are f32, as in llama.cpp).
 
-| | rustmlx | llama.cpp (build 12977, `llama-bench`) |
+| | rustymetal | llama.cpp (build 12977, `llama-bench`) |
 |---|---|---|
 | GPU == CPU logits | bit for bit, 16-token input through all 48 layers (CPU stream about 210 s; `tests/gguf_moe/real.rs`) | |
 | Greedy ("... Answer in one sentence. /no_think") | "The capital of France is Paris." | |
-| Decode | 72-74 tok/s (13.6-13.9 ms/token, `bench_decode`, median after a 20-token prompt; 68.8 before the fused nodes) | 127.8 tok/s (tg64): rustmlx 0.57x |
+| Decode | 72-74 tok/s (13.6-13.9 ms/token, `bench_decode`, median after a 20-token prompt; 68.8 before the fused nodes) | 127.8 tok/s (tg64): rustymetal 0.57x |
 | Prefill 512 / 2048 | 674-680 / 805-816 tok/s (`bench_prefill`; 620 / 678-728 before) | 1968 / 1805 tok/s: 0.34x / 0.45x |
 | Memory | peak footprint 20.1 GB, maximum resident set 38.1 GB (`/usr/bin/time -l`, decode; measured before the file pages were released after the repack, 2026-12-18): see "Memory" below; load 11.5 s (historical: measured before 6399402, see below) | |
 
@@ -144,9 +144,9 @@ Prefill 512: the gathered matmuls are 69 % of GPU time (603 -> 533 ms; the old b
 103 ms); prefill 2048: attention is 12 %.
 
 **Agreement with llama.cpp on this file** (WikiText-2 test, `-c 512`, 10 chunks, 2550 scored tokens:
-`llama-perplexity --kl-divergence-base`, then `eval_ppl --kl-divergence` scoring rustmlx's logits
+`llama-perplexity --kl-divergence-base`, then `eval_ppl --kl-divergence` scoring rustymetal's logits
 against it; docs/EVAL.md): mean KLD **0.0019 ± 0.0001**, median 0.0004, 99th percentile 0.024; same
-top-1 token **98.0 ± 0.3 %**; RMS Δp 1.29 %; PPL 9.744 (rustmlx) against 9.712 (llama.cpp's base;
+top-1 token **98.0 ± 0.3 %**; RMS Δp 1.29 %; PPL 9.744 (rustymetal) against 9.712 (llama.cpp's base;
 9.758 in its own run). For comparison, a dense Qwen3-0.6B Q4_K_M file gives 0.0006 between the
 engines (docs/EVAL.md).
 
@@ -188,7 +188,7 @@ about the 21 GB footprint.
 footprint and resident-set analysis above still holds. What changed is how fast it runs: tensors
 under 8 MiB of blocks are repacked by a pool of up to 16 threads, one tensor per job, and larger
 tensors split their rows across threads, with the bit packing inlined (`Gguf::load_model` in
-`crates/rustmlx/src/gguf/model.rs`, `GgufWeight::from_blocks` in `crates/rustmlx/src/gguf_quant.rs`).
+`crates/rustymetal/src/gguf/model.rs`, `GgufWeight::from_blocks` in `crates/rustymetal/src/gguf_quant.rs`).
 The commit reports a 2.8x faster load on a 109B model. The 11.5 s load of this 30B file was measured
 before that commit and has not been measured again.
 
@@ -198,7 +198,7 @@ Measured on the first 4 WikiText chunks (2048 positions x 48 layers = 98 304 sel
 tokens, mean KLD 0.0021, about the 10-chunk 0.0019). llama.cpp's selections, router logits and
 logits come from `scripts/moe_dump.c` (an eval callback on the installed libllama: the full
 `ffn_moe_topk` and `ffn_moe_logits` per layer); `examples/moe_route_cmp.rs` compares them with
-rustmlx's per layer and token.
+rustymetal's per layer and token.
 
 - **The routing functions never disagree.** On the same logits, both engines' top-8 equal the exact
   ranking of the logits (computed in f64, softmax being monotone) in all 98 304 cases. The pinned

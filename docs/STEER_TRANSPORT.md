@@ -4,7 +4,7 @@ One map, three contrastive directions, orthogonal transport against unrestricted
 
 > **Results only:** the experiment's code (the `steer_transport` example, the transport and linear-map routines, the `concepts.txt` prompt list and the small direction files) was not kept in the repository. The commands and paths below describe how the run was made, not files in this tree.
 
-Run on 2026-12-18, release GPU, Qwen3.5-0.8B (24 layers, width 1024). Donor layer 20 (depth 0.833), recipient layer 22 (depth 0.917). Calibration 160 prompts, held-out 24. Each concept has 12 pairs and 8 eval stems (`crates/rustmlx/examples/steer_data/concepts.txt`).
+Run on 2026-12-18, release GPU, Qwen3.5-0.8B (24 layers, width 1024). Donor layer 20 (depth 0.833), recipient layer 22 (depth 0.917). Calibration 160 prompts, held-out 24. Each concept has 12 pairs and 8 eval stems (`crates/rustymetal/examples/steer_data/concepts.txt`).
 
 ## Result
 
@@ -47,8 +47,8 @@ The saved tensor is unit length. Serve multiplies it by the file alpha and adds 
 | refusal | −2.594 | 0.280 | +2.875 |
 
 ```
-rustmlx serve -m <Qwen3.5-0.8B> --control-vector-scaled \
-  crates/rustmlx/examples/steer_data/qwen35-0.8b-l20-l22/valence.gguf:9.720966
+rustymetal serve -m <Qwen3.5-0.8B> --control-vector-scaled \
+  crates/rustymetal/examples/steer_data/qwen35-0.8b-l20-l22/valence.gguf:9.720966
 ```
 
 Certainty and refusal use the same alpha and the matching file in that directory. Each file is one concept. Metadata keys are `alpha`, `donor_var`, and `recip_var`. The tensor name is `direction.22`.

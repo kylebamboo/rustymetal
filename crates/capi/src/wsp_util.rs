@@ -1,7 +1,7 @@
 //! Internal FFI types, RAII session guard, and validation helpers for `wsp.rs`.
 
 use super::{FfiError, ModelSlot, read_slice, write_out, write_slice};
-use rustmlx::wsp::{ColumnScore, ColumnTarget, EditOp, ExpertTarget, WeightEditSession};
+use rustymetal::wsp::{ColumnScore, ColumnTarget, EditOp, ExpertTarget, WeightEditSession};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -126,7 +126,7 @@ pub(crate) unsafe fn read_edit_opts(
         // SAFETY: Caller guarantees `size` readable bytes; `read_slice` validates bounds.
         let all = unsafe { read_slice(ptr.cast::<u8>(), size, "opts")? };
         if all[ours..].iter().any(|&b| b != 0) {
-            return Err(FfiError::Rustmlx(rustmlx::Error::Unsupported(format!(
+            return Err(FfiError::RustyMetal(rustymetal::Error::Unsupported(format!(
                 "rx_wsp_edit_opts_t has non-zero fields past byte {ours}"
             ))));
         }

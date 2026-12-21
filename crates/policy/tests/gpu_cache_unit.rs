@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 fn tmp(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("rustmlx-gpucache-{}-{name}", std::process::id()));
+    let p = std::env::temp_dir().join(format!("rustymetal-gpucache-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
@@ -95,7 +95,7 @@ fn fails_over_hard_limit_when_everything_is_young() {
 
 #[test]
 fn absent_folder_passes() {
-    let d = std::env::temp_dir().join(format!("rustmlx-gpucache-{}-absent", std::process::id()));
+    let d = std::env::temp_dir().join(format!("rustymetal-gpucache-{}-absent", std::process::id()));
     let r = run(&cfg(&d, 10_000)).unwrap();
     assert_eq!(r.before, 0);
 }

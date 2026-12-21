@@ -154,13 +154,13 @@ mirror HF's rounding points where that is cheap, and fix our own order everywher
 - Attention: our fused exact attention (HF eager/SDPA orders differ).
 
 Measured on Qwen3.5-0.8B (details in "Status and results" below): with the
-checkpoint widened to f32 on both sides, rustmlx and HF agree to 5.8e-6 of each row's max logit (KL
+checkpoint widened to f32 on both sides, rustymetal and HF agree to 5.8e-6 of each row's max logit (KL
 2e-11), so the definitions are the same; in bf16 the gap is 4.6e-2 of the row max (KL 8e-4 against HF
 f32; HF's own bf16 run: 2.5e-2, KL 4e-4). To reproduce (throwaway venv with torch and transformers):
 
 ```
 python scripts/peft_reference.py logits --model <dir> --tokens <ids> --out hf.json
-cargo run --release -p rustmlx --example peft_logits -- <dir> <ids> ours.json
+cargo run --release -p rustymetal --example peft_logits -- <dir> <ids> ours.json
 python scripts/peft_reference.py compare ours.json hf.json
 ```
 
@@ -260,7 +260,7 @@ What is exact and how it is checked (`tests/linear_attention/`):
   partial RoPE. Tokenizer: dropping the mark rule fails `qwen35_style_matches_hf`. (Reordering the
   outer-product update over i is not a mutant: each element is one independent fma.)
 
-Real checkpoints (M3 Ultra; `RUSTMLX_QWEN35_DIR=<dir> cargo test --release --test linear_attention -- --ignored`):
+Real checkpoints (M3 Ultra; `RUSTYMETAL_QWEN35_DIR=<dir> cargo test --release --test linear_attention -- --ignored`):
 - **Qwen3.5-0.8B:** GPU == CPU bit for bit: the logits of an 18-token chat prompt, 8 greedy decode
   steps and every final conv/S state (`qwen35_real_gpu_eq_cpu`, 146 s, the CPU stream dominating).
   Greedy chat output is coherent ("What is the capital of France? Answer briefly." -> "Paris"; a
@@ -276,9 +276,9 @@ Real checkpoints (M3 Ultra; `RUSTMLX_QWEN35_DIR=<dir> cargo test --release --tes
   mode. 373 s (GPU part 9 s; the 8 CPU runs in parallel threads, 364 s, 16 GB peak RSS).
 - **Agreement with HF transformers 5.27.0** (torch 2.15 CPU, eager attention, HF's torch fallbacks
   for the conv and the chunked delta rule; `scripts/peft_reference.py logits` against
-  `examples/peft_logits` on the same 32 ids). With the checkpoint widened to f32 on both sides, rustmlx
+  `examples/peft_logits` on the same 32 ids). With the checkpoint widened to f32 on both sides, rustymetal
   and HF agree to max |diff| / row max |ref| = 5.8e-6 (KL 2e-11, top-1 32/32): the definitions match
-  HF's, and the bf16 gaps are rounding. bf16 rustmlx vs HF f32: row-relative max 4.6e-2 (mean 1.2e-2),
+  HF's, and the bf16 gaps are rounding. bf16 rustymetal vs HF f32: row-relative max 4.6e-2 (mean 1.2e-2),
   KL mean 8.1e-4, top-1 28/32 (the 4 misses are f32 near-ties, top-2 gaps 0.02-0.2). For scale, HF's
   own bf16 vs its f32: 2.5e-2 (1.0e-2), KL 3.6e-4, 32/32; HF bf16 decode vs HF bf16 chunked prefill:
   KL 5.2e-4.
@@ -293,7 +293,7 @@ Real checkpoints (M3 Ultra; `RUSTMLX_QWEN35_DIR=<dir> cargo test --release --tes
   24 recurrences 0.37 ms. Prefill 512: matmuls 88%, recurrences 44 ms (4.4%).
 - **llama.cpp** (build 12977, commit 1579b0254) supports the architecture (`qwen35`; its converter
   registers `Qwen3_5ForConditionalGeneration`). Its BF16 GGUF of the 9B (made with its own converter):
-  pp512 1081 tok/s, tg64 37.9 tok/s (`llama-bench`); tg64 41.4-42.1 in the matvec session. rustmlx:
+  pp512 1081 tok/s, tg64 37.9 tok/s (`llama-bench`); tg64 41.4-42.1 in the matvec session. rustymetal:
   0.46x prefill, 0.64x decode (0.14x before the matvec schedule). The rest of the decode gap: layers
   with K = 4096 / 12288 are bound by the single chain per output (llama.cpp splits K across a
   simdgroup), plus about 5 ms of elementwise and norm steps (docs/PERFORMANCE.md, "Dense matrix-vector
@@ -308,7 +308,7 @@ per token step.
 `Gguf::load_model` maps llama.cpp's `qwen35` files (sources: llama.cpp `src/llama-model.cpp`
 `LLM_ARCH_QWEN35`, `gguf-py/gguf/constants.py`, and the converter at 312cf03
 `convert_hf_to_gguf.py` `Qwen3NextModel` / `_LinearAttentionVReorderBase` and at 1579b02
-`conversion/qwen.py`; code: `crates/rustmlx/src/gguf/hybrid.rs`).
+`conversion/qwen.py`; code: `crates/rustymetal/src/gguf/hybrid.rs`).
 
 | GGUF | Hugging Face | transform applied by the converter (undone / used as stored) |
 |---|---|---|
@@ -369,7 +369,7 @@ stacked layout and the MTP block):
 - **Recurrence speed.** Decode is fused: for B = 1 and T <= 8 (cached decode and MTP verify) a GDN
   layer runs 3 dispatches besides its projections, `gdn_pre_t1` (conv + SiLU, q/k L2 norm, beta,
   alpha), the T = 1 recurrence `rx_gdr_t1_f32` and `gdn_post_norm_t1` (norm, gate, head reorder), all
-  0-ULP T2 (`gdn_decode.metal`, `crates/rustmlx/src/linear/fused_t1.rs`); batched serve decode (B >= 2)
+  0-ULP T2 (`gdn_decode.metal`, `crates/rustymetal/src/linear/fused_t1.rs`); batched serve decode (B >= 2)
   has its own pointer-array kernels in the same file. A LoRA adapter on the layer keeps the fused
   path: the input projections are adapted before `gdn_pre_t1`, and with an adapter on `out_proj`
   the post kernel emits the Hugging Face head order so the adapted projection runs as on the
@@ -384,22 +384,22 @@ stacked layout and the MTP block):
   [FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md)). mlx-lm conversions (conv weights [C, K, 1], norms
   already shifted by 1) are detected and load (`mlx_converted_layout_loads`, synthetic); no real MLX
   Qwen3.5 checkpoint was tried.
-- **bf16 agreement (audited, closed).** In `f32`, `rustmlx` and HF agree to `5.8e-6` (`KL = 2e-11`,
+- **bf16 agreement (audited, closed).** In `f32`, `rustymetal` and HF agree to `5.8e-6` (`KL = 2e-11`,
   top-1 `32/32`), confirming identical mathematical definitions. An ablation on `Qwen3.5-0.8B`
   (`torch 2.12.0`, `transformers 5.9.0` eager CPU vs `examples/peft_logits`, 27-token multi-turn
   sequence) traced every `bf16` divergence source against HF `f32`:
-  - `rustmlx bf16 vs HF f32`: `KL_mean = 5.57e-4` (`KL_tok0 = 2.10e-3`, `KL_rest = 4.97e-4`),
+  - `rustymetal bf16 vs HF f32`: `KL_mean = 5.57e-4` (`KL_tok0 = 2.10e-3`, `KL_rest = 4.97e-4`),
     row-relative max `2.43e-2` (mean `1.13e-2`), top-1 `26/27`.
   - `HF bf16 (64-token WY chunked prefill) vs HF f32`: `KL_mean = 5.42e-4` (`KL_tok0 = 1.95e-3`,
     `KL_rest = 4.88e-4`), row-relative max `2.23e-2` (mean `1.10e-2`), top-1 `26/27`.
   - `HF bf16 (token-by-token recurrent decode) vs HF f32`: `KL_mean = 5.14e-4` (`KL_tok0 = 1.95e-3`,
     `KL_rest = 4.59e-4`), row-relative max `2.23e-2` (mean `1.13e-2`), top-1 `27/27`.
-  - `rustmlx bf16 vs HF bf16 (recurrent)`: `KL_mean = 6.52e-4` (`KL_tok0 = 8.99e-4`, `KL_rest = 6.42e-4`).
+  - `rustymetal bf16 vs HF bf16 (recurrent)`: `KL_mean = 6.52e-4` (`KL_tok0 = 8.99e-4`, `KL_rest = 6.42e-4`).
   Token 0's elevated `KL ~ 2e-3` (~4x `KL_rest`) occurs identically in HF's own `bf16` run (`1.95e-3`
   vs `2.10e-3`: the unconditioned initial position has high output entropy across `V = 248,320`
-  after 24 layers of `bf16` residual/projection rounding). Across `t >= 1`, `rustmlx bf16` (`4.97e-4`)
+  after 24 layers of `bf16` residual/projection rounding). Across `t >= 1`, `rustymetal bf16` (`4.97e-4`)
   and `HF bf16` (`4.88e-4` chunked, `4.59e-4` recurrent) sit at the same `bf16` noise floor; the
-  residual `rustmlx bf16 <-> HF bf16` spread is purely two independent `bf16`-rounded summation
+  residual `rustymetal bf16 <-> HF bf16` spread is purely two independent `bf16`-rounded summation
   schedules (our deterministic left-fold matmul/matvec + `f32` RoPE/conv/SwiGLU vs PyTorch BLAS
   blocked GEMM + `bf16` RoPE/SwiGLU intermediates) at equal radius from the `f32` truth. No code
   change is desirable (matching PyTorch's unspecified CPU BLAS summation tree would break `T2`).

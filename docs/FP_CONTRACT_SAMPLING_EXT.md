@@ -2,8 +2,8 @@
 
 Companion to [FP_CONTRACT.md](FP_CONTRACT.md) ("Sampling") and [fp-contract/sampling.md](fp-contract/sampling.md).
 Defines the stateful host-unified-memory `reference::sampler` pipeline (`SamplerChainParams`,
-`DryBreakers`, `SamplerState`, `sample_token`) used by `rustmlx::random`, `rustmlx generate`, and
-`rustmlx serve`.
+`DryBreakers`, `SamplerState`, `sample_token`) used by `rustymetal::random`, `rustymetal generate`, and
+`rustymetal serve`.
 
 Because both `Device::Gpu` (`MTLResourceStorageModeShared`) and `Device::Cpu` produce Tier T2
 bit-identical `[1, V]` logits and run the exact same `reference::sampler` state machine using
@@ -79,7 +79,7 @@ At decode step `s: u32` (`0, 1, 2, ...`), let the step key be `k_step = root_key
    by `ops::add(mu, ops::mul(eta, tau))` (the update a sampled token with surprise 0 would make,
    Stage 4 step 7). The next sampled token therefore uses the same `k_step = fold_in(root, s)`,
    history and `mu` as if every forced token had been sampled from its one-token distribution
-   (`crates/rustmlx/src/serve/batch_step.rs`, `serve/radix.rs` `emit_verified_token`).
+   (`crates/rustymetal/src/serve/batch_step.rs`, `serve/radix.rs` `emit_verified_token`).
 4. **Mirostat v2 uniform draw:**
    Derived via `fold_in` domain tag `0x4D49_5232` (`"MIR2"`):
    `k_miro2 = fold_in(k_step, 0x4D49_5232)`,
@@ -216,7 +216,7 @@ If `temperature == 0.0`, return `argmax_row_f32(&x)`.
 
 ### GPU fast path for basic parameters
 
-`rustmlx::random::sample_chain` does not read the row back to the host when
+`rustymetal::random::sample_chain` does not read the row back to the host when
 `SamplerChainParams::is_basic()` holds (no history-based penalty or DRY, `min_keep <= 1`, `mirostat == 0`,
 `top_n_sigma <= 0`, `typical_p >= 1`, `min_p <= 0`, XTC off) and the logits are on `Device::Gpu` with
 `V <= kernels::MAX_ROW`: it runs the GPU `random::sample` (temperature, `top_k`, `top_p`;

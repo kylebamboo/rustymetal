@@ -1,6 +1,6 @@
 # Post-training: LoRA, QLoRA, LoRA+, DoRA / QDoRA, IA³, DPO / SimPO / ORPO & full fine-tuning
 
-`rustmlx::lora` and `rustmlx::dpo` train deterministic `f32` adapters on a frozen `LlamaModel`
+`rustymetal::lora` and `rustymetal::dpo` train deterministic `f32` adapters on a frozen `LlamaModel`
 (Llama, Llama 4, Mistral, Mixtral, Phi-4, DeepSeek-R1-Distill-Qwen, Qwen2/2.5/3, Qwen3.5/3.6/3.8 hybrids,
 Qwen2/3/3.5-MoE, Qwen4-35B-A3B, Muse-Glimmer-30B, Gemma 4, and looped Inkling 2; adapters are refused on
 gpt-oss, DeepSeek2 / Kimi K2 / GLM-4.7 and GLM-5: `LoraTrainer` / `DpoTrainer` refuse them at construction), whatever the base
@@ -11,32 +11,32 @@ Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 
 ## Post-training offerings & execution commands
 
-| Method | Base Weights | How to execute in `rustmlx` |
+| Method | Base Weights | How to execute in `rustymetal` |
 |---|---|---|
-| **Ordinary LoRA** | Dense `bf16`/`f16`/`f32` dir | `rustmlx lora-train --rank 16 --alpha 32 --lr 2e-4 --lr-schedule cosine --warmup-steps 10 --steps 100 --data train.jsonl --out adapter --save-merged merged <bf16-dir>` |
-| **QLoRA** | GGUF or MLX 4/8-bit | `rustmlx lora-train --rank 16 --alpha 32 --lr 2e-4 --lr-schedule cosine --warmup-steps 10 --batch 1 --accum 8 --steps 100 --data train.jsonl --out adapter <model.gguf>` |
-| **LoRA+** ($\eta_B = R\,\eta_A$) | Dense, MLX 4/8-bit, or GGUF | `rustmlx lora-train --loraplus-lr-ratio 16 --lr 5e-5 --lr-schedule cosine --warmup-steps 10 --rank 16 --alpha 32 --steps 100 --data train.jsonl --out adapter <model>` |
-| **DoRA / QDoRA** (`use_dora`) | Dense (`DoRA`) or quantised (`QDoRA`) | `rustmlx lora-train --dora --loraplus-lr-ratio 8 --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out dora-adapter <model>` |
-| **IA³** (`peft_type = "IA3"`) | Dense, MLX 4/8-bit, or GGUF | `rustmlx lora-train --ia3 --lr 1e-3 --lr-schedule cosine --warmup-steps 10 --steps 100 --data train.jsonl --out ia3-adapter <model>` |
-| **DPO** (`--loss dpo`, 1-model $\pi_{\text{ref}}$) | Dense, MLX 4/8-bit, or GGUF | `rustmlx dpo-train --loss dpo --beta 0.1 [--dora] [--loraplus-lr-ratio 8] --lr 5e-5 --steps 100 --data prefs.jsonl --out dpo-adapter [--init-adapter sft-adapter] <model>` |
-| **SimPO** (`--loss simpo`, ref-free) | Dense, MLX 4/8-bit, or GGUF | `rustmlx dpo-train --loss simpo --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data prefs.jsonl --out simpo-adapter <model>` |
-| **ORPO** (`--loss orpo`, joint SFT+odds) | Dense, MLX 4/8-bit, or GGUF | `rustmlx dpo-train --loss orpo --lambda 0.1 [--dora] --lr 8e-5 --steps 100 --data prefs.jsonl --out orpo-adapter <model>` |
-| **Full-parameter SFT** | Dense `bf16`/`f16`/`f32` dir | `rustmlx full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-decay 0.01 --freeze-embed --batch 1 --accum 8 --steps 50 --data train.jsonl --out ft-dir <bf16-dir>` |
-| **Adapter merge** (`LoRA`/`DoRA`/`IA³`) | Any adapter -> dense `bf16`/`f16`/`f32` dir | `rustmlx lora-merge --base <bf16-dir> --adapter <adapter-dir> --out <merged-dir> [--dtype bf16]` |
-| **`imatrix` + GGUF export** | Dense dir or float `.gguf` | `rustmlx imatrix -f calib.txt -o imatrix.gguf <merged-dir> && rustmlx quantize --type q4_k_m --imatrix imatrix.gguf --input <merged-dir> --output model-q4_k_m.gguf` |
-| **Procrustes steering** | Dense, MLX 4/8-bit, or GGUF | `rustmlx steer --mode cross-model --donor <big> --recip <small> --donor-layer 32 --recip-layer 28 --calib prompts.txt --save-map map.safetensors` |
+| **Ordinary LoRA** | Dense `bf16`/`f16`/`f32` dir | `rustymetal lora-train --rank 16 --alpha 32 --lr 2e-4 --lr-schedule cosine --warmup-steps 10 --steps 100 --data train.jsonl --out adapter --save-merged merged <bf16-dir>` |
+| **QLoRA** | GGUF or MLX 4/8-bit | `rustymetal lora-train --rank 16 --alpha 32 --lr 2e-4 --lr-schedule cosine --warmup-steps 10 --batch 1 --accum 8 --steps 100 --data train.jsonl --out adapter <model.gguf>` |
+| **LoRA+** ($\eta_B = R\,\eta_A$) | Dense, MLX 4/8-bit, or GGUF | `rustymetal lora-train --loraplus-lr-ratio 16 --lr 5e-5 --lr-schedule cosine --warmup-steps 10 --rank 16 --alpha 32 --steps 100 --data train.jsonl --out adapter <model>` |
+| **DoRA / QDoRA** (`use_dora`) | Dense (`DoRA`) or quantised (`QDoRA`) | `rustymetal lora-train --dora --loraplus-lr-ratio 8 --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out dora-adapter <model>` |
+| **IA³** (`peft_type = "IA3"`) | Dense, MLX 4/8-bit, or GGUF | `rustymetal lora-train --ia3 --lr 1e-3 --lr-schedule cosine --warmup-steps 10 --steps 100 --data train.jsonl --out ia3-adapter <model>` |
+| **DPO** (`--loss dpo`, 1-model $\pi_{\text{ref}}$) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss dpo --beta 0.1 [--dora] [--loraplus-lr-ratio 8] --lr 5e-5 --steps 100 --data prefs.jsonl --out dpo-adapter [--init-adapter sft-adapter] <model>` |
+| **SimPO** (`--loss simpo`, ref-free) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss simpo --beta 2.0 --gamma 0.5 --lr 5e-5 --steps 100 --data prefs.jsonl --out simpo-adapter <model>` |
+| **ORPO** (`--loss orpo`, joint SFT+odds) | Dense, MLX 4/8-bit, or GGUF | `rustymetal dpo-train --loss orpo --lambda 0.1 [--dora] --lr 8e-5 --steps 100 --data prefs.jsonl --out orpo-adapter <model>` |
+| **Full-parameter SFT** | Dense `bf16`/`f16`/`f32` dir | `rustymetal full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-decay 0.01 --freeze-embed --batch 1 --accum 8 --steps 50 --data train.jsonl --out ft-dir <bf16-dir>` |
+| **Adapter merge** (`LoRA`/`DoRA`/`IA³`) | Any adapter -> dense `bf16`/`f16`/`f32` dir | `rustymetal lora-merge --base <bf16-dir> --adapter <adapter-dir> --out <merged-dir> [--dtype bf16]` |
+| **`imatrix` + GGUF export** | Dense dir or float `.gguf` | `rustymetal imatrix -f calib.txt -o imatrix.gguf <merged-dir> && rustymetal quantize --type q4_k_m --imatrix imatrix.gguf --input <merged-dir> --output model-q4_k_m.gguf` |
+| **Procrustes steering** | Dense, MLX 4/8-bit, or GGUF | `rustymetal steer --mode cross-model --donor <big> --recip <small> --donor-layer 32 --recip-layer 28 --calib prompts.txt --save-map map.safetensors` |
 
 *(Note: `"peft_type": "PREFIX_TUNING"` is refused fail-closed with `Error::Unsupported` because virtual past-KV prefixes are incompatible with recurrent `GatedDeltaNet` states, Qwen4 QSA/PLE caches, and looped Inkling 2 KV slots.)*
 
 ## Quick start
 
 ```
-rustmlx lora-train --steps 60 --out my-adapter <model-dir or .gguf>
-rustmlx generate --adapter my-adapter <model-dir or .gguf> "<prompt>"
+rustymetal lora-train --steps 60 --out my-adapter <model-dir or .gguf>
+rustymetal generate --adapter my-adapter <model-dir or .gguf> "<prompt>"
 # On a dense float base, merge the adapter into the weights at load (no checkpoint written):
-rustmlx generate --fuse-adapter my-adapter <dense-bf16-f16-f32-dir> "<prompt>"
+rustymetal generate --fuse-adapter my-adapter <dense-bf16-f16-f32-dir> "<prompt>"
 # On a dense bf16/f16/f32 safetensors model, optionally merge into a standalone HF checkpoint:
-rustmlx lora-merge --base <model-dir> --adapter my-adapter --out my-merged-model
+rustymetal lora-merge --base <model-dir> --adapter my-adapter --out my-merged-model
 ```
 
 `lora_train --data pairs.jsonl` reads one `{"prompt": ..., "response": ...}` object per line. Each
@@ -48,7 +48,7 @@ end-of-turn token) are trained on. By default `lora_train` adapts **attention an
 hybrid models, and **attention only** on MoE models (opt in to MoE experts via `--targets attn+experts`,
 `--targets experts`, or `--targets all-linear`; pass `--peft-experts` to save 2-D `mlp.experts.{0..E}.*`
 PEFT/Unsloth keys instead of packed 3-D `switch_mlp.*`).
-Flags (full table: [CLI_REFERENCE.md](CLI_REFERENCE.md) §2.2, or `rustmlx lora-train --help`):
+Flags (full table: [CLI_REFERENCE.md](CLI_REFERENCE.md) §2.2, or `rustymetal lora-train --help`):
 `--targets SPEC` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`,
 `attn+experts`, `shared-expert`, `attn+shared-expert`, `linear-attn`, or comma-separated names like
 `q_proj,v_proj,gate_proj,up_proj,down_proj`),
@@ -78,7 +78,7 @@ reference: it gives the same bits as the GPU and is what the tests compare again
 On a 0.6B model a CPU step takes minutes (a GPU step about a quarter of a second).
 
 ```rust
-use rustmlx::lora::{completion_mask, LoraAdapter, LoraConfig, LoraTrainer};
+use rustymetal::lora::{completion_mask, LoraAdapter, LoraConfig, LoraTrainer};
 // for_model: r 8, alpha 16, all-linear on dense/hybrid, attention-only on MoE (lora-train's
 // default targets); LoraConfig::default() targets q/k/v/o only
 let cfg = LoraConfig { r: 16, alpha: 32.0, ..LoraConfig::for_model(&model.config) };
@@ -107,7 +107,7 @@ are refused (`Unsupported`), so `--train-norms` fails on those models.
 ## Batches and gradient accumulation
 
 ```rust
-use rustmlx::lora::{Batch, LoraTrainer};
+use rustymetal::lora::{Batch, LoraTrainer};
 // several (tokens, mask) pairs, right-padded with a valid token id (0 or the tokenizer's pad)
 let batch = Batch::new(vec![(tokens_a, mask_a), (tokens_b, mask_b)], pad_id)?;
 let stats = trainer.step_batch(&mut model, &batch)?;      // stats.loss, .grad_norm, .targets
@@ -158,7 +158,7 @@ are refused fail-closed with `Unsupported`: `"PREFIX_TUNING"`, `fan_in_fan_out`,
 `init_lora_weights`, unsupported `modules_to_save` (`embed_tokens`, tied/quantised `lm_head`,
 zero-centred norms), adapters on the embedding or `lm_head`, and bias modes other than `"none"`.
 
-Moving adapters between rustmlx and Unsloth or PEFT is covered in [unsloth.md](unsloth.md). The
+Moving adapters between rustymetal and Unsloth or PEFT is covered in [unsloth.md](unsloth.md). The
 underlying PEFT and Unsloth facts, with sources, are in [LORA_INTEROP.md](LORA_INTEROP.md). On MoE
 models adapters attach to attention and packed experts (`mlp.switch_mlp.{gate,up,down}_proj`,
 [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md)): see [moe.md](moe.md).
@@ -185,7 +185,7 @@ recurrence's gradient is pinned in
   `Qwen3_5ForCausalLM` config (root `model_type` `qwen3_5_text`) saves `model.layers.{i}...`. Both forms load.
   The same holds for every `*ForConditionalGeneration` model (e.g. Qwen3-VL, whose `config.json` nests a
   `text_config`): its adapters use `model.language_model.layers.`.
-- **Refused** (`Unsupported`): `conv1d`, the vision tower and the MTP head (not loaded by rustmlx), a
+- **Refused** (`Unsupported`): `conv1d`, the vision tower and the MTP head (not loaded by rustymetal), a
   full path naming a module its layer does not have, and regex `target_modules` strings. Unsloth's
   vision-model path (`FastVisionModel.get_peft_model`) saves a regex, so convert it to a list of names
   first.
@@ -198,17 +198,17 @@ recurrence's gradient is pinned in
   linear-attention or attention projections and MLP, so steering sees the post-LoRA residual
   ([FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md)). The test `lora_and_steering_coexist_post_lora`
   checks this on a dense model only; the hybrid steering tests run without an adapter. From the CLI,
-  `rustmlx serve --lora DIR --control-vector FILE` (single model) combines them; `rustmlx generate`
-  has no steering flag and `rustmlx steer` no adapter flag. Steering itself is refused on Qwen4,
+  `rustymetal serve --lora DIR --control-vector FILE` (single model) combines them; `rustymetal generate`
+  has no steering flag and `rustymetal steer` no adapter flag. Steering itself is refused on Qwen4,
   Inkling 2 and GLM-5, and LoRA on gpt-oss, DeepSeek2/GLM-4.7 and GLM-5, whatever the other one is.
   Training refuses a model with steering attached: `LoraTrainer` and `DpoTrainer` (`lora-train`,
-  `dpo-train`; at construction and at every step), `full-train` and `rustmlx imatrix`.
+  `dpo-train`; at construction and at every step), `full-train` and `rustymetal imatrix`.
 
 ## Dense Qwen2.5 & DeepSeek-R1-Distill-Qwen models
 
 `DeepSeek-R1-Distill-Qwen-7B`, `DeepSeek-R1-Distill-Qwen-14B`, and base Qwen2.5 dense checkpoints
 (`Qwen2ForCausalLM`, `model_type: "qwen2"`, q/k/v biases, no q/k norms, untied `lm_head`) load
-directly onto `LlamaModel` with no safetensors key renames and use the existing `rustmlx::lora`
+directly onto `LlamaModel` with no safetensors key renames and use the existing `rustymetal::lora`
 path: frozen bf16 dense base weights (or existing MLX 4-bit affine / GGUF Q8_0, Q4_K, Q6_K QLoRA
 weights) with f32 adapters (`base_model.model.model.layers.{i}...`). Both `generate` and
 `lora_train` wrap prompts identically with `<｜begin▁of▁sentence｜><｜User｜>{prompt}<｜Assistant｜><think>\n`
@@ -234,7 +234,7 @@ file (`tokenizer.ggml.add_bos_token = true`) but not on `tokenizer.json`.
 
 ## Ordinary LoRA (`bf16`/`f16`/`f32` safetensors) vs QLoRA, and merging adapters
 
-`rustmlx::lora` uses the same deterministic `f32` low-rank training engine across both modes
+`rustymetal::lora` uses the same deterministic `f32` low-rank training engine across both modes
 (`lora_train` logs which mode is active at startup via `LlamaModel::is_dense_float()` and
 `lora::estimate_memory`):
 
@@ -257,16 +257,16 @@ To merge an adapter into a dense base model ([FP_CONTRACT_LORA_MERGE.md](FP_CONT
 
 ```sh
 # Standalone merge + export (preserves base dtype by default, or convert with --dtype bf16|f16|f32):
-cargo run --release -p rustmlx --example lora_merge -- \
+cargo run --release -p rustymetal --example lora_merge -- \
   --base path/to/bf16-model --adapter my-adapter --out merged-model --dtype bf16
 
 # Or merge directly at the end of lora_train:
-cargo run --release -p rustmlx --example lora_train -- \
+cargo run --release -p rustymetal --example lora_train -- \
   --steps 50 --out my-adapter --save-merged merged-model path/to/bf16-model
 ```
 
 ```rust
-use rustmlx::{Dtype, lora::{LoraAdapter, save_merged_checkpoint}};
+use rustymetal::{Dtype, lora::{LoraAdapter, save_merged_checkpoint}};
 // In-memory merge_and_unload (clears model.adapter = None):
 LoraAdapter::merge_attached(&mut model, None)?;
 // Or merge an adapter and atomically export a standalone HF safetensors directory:
@@ -276,7 +276,7 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
 ## Training memory preflight
 
 `lora-train` and `dpo-train` estimate the run's peak memory before the first step
-(`rustmlx::preflight`) and refuse a run that cannot fit, before it swaps or is OOM-killed:
+(`rustymetal::preflight`) and refuse a run that cannot fit, before it swaps or is OOM-killed:
 
 - **Phase A** (before weights load): `preflight::estimate_weight_bytes(path)` ×
   `preflight::weight_multiplier()` (2 when the weights are not mapped or the page size is not 16 KiB)
@@ -306,19 +306,19 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
   manually. Non-Pass reports name a wired-limit fix of `floor(physical_gib × 7/8)` GiB
   (`sudo sysctl iogpu.wired_limit_mb=86016` on a 96 GiB Mac).
 
-## Full dense fine-tuning (`rustmlx::finetune`)
+## Full dense fine-tuning (`rustymetal::finetune`)
 
 For dense checkpoints (`F32`, `BF16`, or `F16`; Llama, Qwen2/Qwen2.5, DeepSeek-R1-Distill-Qwen,
 Qwen3, and dense hybrid Qwen3.5; Mistral (sliding window included) and Phi-4 pass the same checks but
 are untested; MoE, quantised, Qwen4, Llama 4, Inkling 2, Muse-Glimmer and Gemma 4 models are
-refused), `rustmlx::finetune::FullTrainer` and `rustmlx full-train` train
+refused), `rustymetal::finetune::FullTrainer` and `rustymetal full-train` train
 every parameter full-rank with f32 master weights and export a Hugging Face safetensors checkpoint
 (single-file or 4 GiB sharded) that loads directly into `generate`
 ([FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md)):
 
 ```
-rustmlx full-train --steps 20 --lr 1e-5 --out my-model <model-dir>
-rustmlx generate my-model "<prompt>"
+rustymetal full-train --steps 20 --lr 1e-5 --out my-model <model-dir>
+rustymetal generate my-model "<prompt>"
 ```
 
 ## Limits (v1)
@@ -327,9 +327,9 @@ rustmlx generate my-model "<prompt>"
 - Dropout (`lora_dropout`) is bit-exact during training ([FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md)) and never applied at inference.
 - **Supported post-training surface:** LoRA, QLoRA, LoRA+ (`--loraplus-lr-ratio`), DoRA & QDoRA
   (`--dora`, row-chunked `||W + s BA||_2` with zero persistent dequant cache), IA³ (`--ia3`),
-  preference optimization (`rustmlx dpo-train`: `DPO` with zero-extra-RAM `DetachedRefGuard`,
+  preference optimization (`rustymetal dpo-train`: `DPO` with zero-extra-RAM `DetachedRefGuard`,
   `SimPO`, and `ORPO`), MoE `attn` / `shared-expert` / `experts` (`3-D switch_mlp` & `2-D PEFT`),
   Philox dropout, `modules_to_save` (`RMSNorm` + untied dense `lm_head`), deterministic dense
-  `lora-merge` (`LoRA`, `DoRA`, and `IA³`), and `rustmlx full-train`. Merging into quantised
+  `lora-merge` (`LoRA`, `DoRA`, and `IA³`), and `rustymetal full-train`. Merging into quantised
   (MLX affine or GGUF) base weights is refused fail-closed; merge against the dense
   `bf16`/`f16`/`f32` safetensors base instead.

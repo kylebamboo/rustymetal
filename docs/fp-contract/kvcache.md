@@ -1,8 +1,8 @@
-# FP Contract: KV Cache Modes (`rustmlx::kvcache`)
+# FP Contract: KV Cache Modes (`rustymetal::kvcache`)
 
 Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 
-## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustmlx::kvcache`)
+## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustymetal::kvcache`)
 
 The KV cache has a default mode and opt-in modes. **Every opt-in mode that drops, quantises or narrows cached keys
 is a different model** from the default: its logits are not the default model's logits, and nothing here promises
@@ -148,7 +148,7 @@ rows depend only on the cache contents and the query position:
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; paged or
 shared caches across sequences (PLAN_NEXT E).
 
-**Evidence:** `rustmlx/tests/kvcache.rs`, `rustmlx/tests/kvcache_shrink.rs`, `rustmlx/tests/indexing.rs`, and the `reference::kvcache` tests: KV quantise GPU == CPU ==
+**Evidence:** `rustymetal/tests/kvcache.rs`, `rustymetal/tests/kvcache_shrink.rs`, `rustymetal/tests/indexing.rs`, and the `reference::kvcache` tests: KV quantise GPU == CPU ==
 `reference::quant::quantize` (all dtypes, groups 32/64, bits 4/8, ±0, subnormals, constant groups, non-finite
 poison); KV attention GPU == CPU == a hand-written reference over the visible set, in every mode and dtype,
 single and multi-row, with the ring wrapped many times; window cache == full cache + window mask (decode, S = 0);
@@ -156,6 +156,6 @@ window ≥ length == full cache; quantised attention == attention over the dequa
 (with forced -0 chains and 0 · inf at invisible keys); chunked == one-shot
 prefill on synthetic models in every mode; split multi-row blocks == one block; a failed chunked call (a
 persistent OOM too) keeps the length and visible rows; a retry equals a fresh run; ring layouts one row too small for a
-multi-row call refused; measured growth/rollback-copy peaks == the estimate; bounded live buffers over 10k+ decode steps; single-sequence ring no-hole property and shrink 0-ULP identity (`GPU == CPU == unshrunk`) across full, Q8, window/sinks, hybrid linear-attention, and rollback modes, with `POOL` bypass, peak-estimate bound, MLA fail-closed refusal, and 1000-step in-place write preservation (`rustmlx/tests/kvcache_shrink.rs`, `kvcache::shrink` unit tests); `take_rows` raw `U32`/`BF16` bit-pattern preservation including sNaN/qNaN payloads, `±0`, and subnormals (`rustmlx/tests/indexing.rs`); the
+multi-row call refused; measured growth/rollback-copy peaks == the estimate; bounded live buffers over 10k+ decode steps; single-sequence ring no-hole property and shrink 0-ULP identity (`GPU == CPU == unshrunk`) across full, Q8, window/sinks, hybrid linear-attention, and rollback modes, with `POOL` bypass, peak-estimate bound, MLA fail-closed refusal, and 1000-step in-place write preservation (`rustymetal/tests/kvcache_shrink.rs`, `kvcache::shrink` unit tests); `take_rows` raw `U32`/`BF16` bit-pattern preservation including sNaN/qNaN payloads, `±0`, and subnormals (`rustymetal/tests/indexing.rs`); the
 mutation checks listed there.
 

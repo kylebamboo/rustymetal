@@ -149,13 +149,13 @@ fn files_stay_within_size_caps() {
 fn size_scanner_sees_the_workspace() {
     let all = sized_files();
     let class = |f: &str| all.iter().find(|(p, _)| rel(p) == f).map(|(_, c)| c.map(|c| c.class));
-    assert_eq!(class("crates/rustmlx/src/eval.rs"), Some(Some("source")));
+    assert_eq!(class("crates/rustymetal/src/eval.rs"), Some(Some("source")));
     assert_eq!(class("crates/kernels/src/msl/attention.metal"), Some(Some("metal")));
-    assert_eq!(class("crates/rustmlx/tests/lora/main.rs"), Some(Some("test")));
-    assert_eq!(class("crates/rustmlx/src/linear/tests.rs"), Some(Some("test")));
+    assert_eq!(class("crates/rustymetal/tests/lora/main.rs"), Some(Some("test")));
+    assert_eq!(class("crates/rustymetal/src/linear/tests.rs"), Some(Some("test")));
     assert_eq!(class("docs/FP_CONTRACT.md"), Some(None));
     assert_eq!(class("README.md"), Some(None));
     assert_eq!(class("scripts/gen_unicode_tables.py"), Some(Some("source")));
-    assert_eq!(class("crates/rustmlx/src/tokenizer/unicode_tables.rs"), Some(None));
+    assert_eq!(class("crates/rustymetal/src/tokenizer/unicode_tables.rs"), Some(None));
     assert!(all.iter().filter(|(_, c)| c.is_some()).count() > 120, "expected the workspace files");
 }

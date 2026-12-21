@@ -19,7 +19,7 @@ deterministic for a given chip and OS but not equal to the reference (see "Execu
 
 ## The promise
 
-Under `ExecMode::Exact` (T2), every result rustmlx computes, whether logits, sampled tokens,
+Under `ExecMode::Exact` (T2), every result rustymetal computes, whether logits, sampled tokens,
 gradients or trained weights, is **defined bit for bit** by a pure-Rust reference implementation.
 The GPU (Metal) stream reproduces it exactly. So:
 
@@ -86,7 +86,7 @@ The GPU (Metal) stream reproduces it exactly. So:
 
 ## Checking a machine
 
-`rustmlx::verify_fp_contract()` measures the hardware facts the contract relies on (flush-to-zero
+`rustymetal::verify_fp_contract()` measures the hardware facts the contract relies on (flush-to-zero
 with tininess before rounding, correctly rounded `+ - * / sqrt rsqrt fma`, no contraction, the
 f32 → f16 conversion, the owned `exp`/`log` on all f16/bf16 inputs) in about a second, and returns
 `Error::Unsupported` naming any failed check. The exhaustive sweeps run with

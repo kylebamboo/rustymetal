@@ -2,7 +2,7 @@
 
 Part of [FP_CONTRACT.md](FP_CONTRACT.md).
 
-## 1. Post-LayerNorm Bidirectional Encoder (`rustmlx::bert`)
+## 1. Post-LayerNorm Bidirectional Encoder (`rustymetal::bert`)
 
 - **Architectures (`BertArch`):**
   1. **`BertArch::Bert`** (`model_type = "bert"`, GGUF `general.architecture = "bert"`, e.g. `BAAI/bge-*-en-v1.5`, `all-MiniLM-L6-v2`):
@@ -50,5 +50,5 @@ Part of [FP_CONTRACT.md](FP_CONTRACT.md).
   - Greedy longest-match-first subword scan (`continuing_subword_prefix`, default `"##"`), rolling back the whole word to `unk_token` on any unmatched suffix or when `chars().count() > max_input_chars_per_word` (default `100`).
 - **GGUF `LLAMA_VOCAB_TYPE_WPM` (`"tokenizer.ggml.model" = "bert"` / `"wpm"`):**
   - Matches `llama.cpp`'s `▁` (`U+2581`) phantom-space vocabulary convention (`▁`-prefixed word starters, bare `##`-stripped continuations, verbatim `CONTROL` specials, `[CLS]` default `101`, `[SEP]` default `102` via `tokenizer.ggml.seperator_token_id`).
-- **Evidence:** `crates/rustmlx/tests/bert.rs`; cross-encoder head and encoder `/v1/rerank`: `crates/rustmlx/tests/cross_encoder_rerank.rs` (BERT and RoBERTa head scores against a manual `f32` reference, GGUF `cls` head matching SafeTensors bit for bit, the `num_labels` refusals, ModernBERT / Gemma / T5 having no head, encoder `/v1/rerank` JSON, `413`, `context_length_exceeded` and no-head `400`); pair layouts: `crates/rustmlx/tests/encode_pair.rs`.
-- **Serving:** `rustmlx serve -m <bert or nomic-bert model>` starts the encoder server, which serves `/v1/embeddings`, `/api/embed`, and (with a one-label head) cross-encoder `/v1/rerank` / `/rerank` from `BertModel` checkpoints ([SERVE_REFERENCE.md](SERVE_REFERENCE.md#encoder-models), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md)); the Rust API and the C / Python bindings ([capi.md](capi.md)) also embed them.
+- **Evidence:** `crates/rustymetal/tests/bert.rs`; cross-encoder head and encoder `/v1/rerank`: `crates/rustymetal/tests/cross_encoder_rerank.rs` (BERT and RoBERTa head scores against a manual `f32` reference, GGUF `cls` head matching SafeTensors bit for bit, the `num_labels` refusals, ModernBERT / Gemma / T5 having no head, encoder `/v1/rerank` JSON, `413`, `context_length_exceeded` and no-head `400`); pair layouts: `crates/rustymetal/tests/encode_pair.rs`.
+- **Serving:** `rustymetal serve -m <bert or nomic-bert model>` starts the encoder server, which serves `/v1/embeddings`, `/api/embed`, and (with a one-label head) cross-encoder `/v1/rerank` / `/rerank` from `BertModel` checkpoints ([SERVE_REFERENCE.md](SERVE_REFERENCE.md#encoder-models), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md)); the Rust API and the C / Python bindings ([capi.md](capi.md)) also embed them.

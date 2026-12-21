@@ -3,7 +3,7 @@
 //! Runs identically on `Device::Gpu` (reading the 1-row `[V]` `MTLResourceStorageModeShared`
 //! logits after `eval`) and `Device::Cpu` using exclusively `reference::ops` and `reference::math`.
 //! When all extended stages are at their defaults, produces 0-ULP bit-for-bit identical token IDs
-//! to `fp-contract/sampling.md` (`rustmlx::random::sample`).
+//! to `fp-contract/sampling.md` (`rustymetal::random::sample`).
 
 pub mod dry;
 #[cfg(test)]

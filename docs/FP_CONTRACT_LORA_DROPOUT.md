@@ -1,4 +1,4 @@
-# Floating-point contract: LoRA dropout (`rustmlx::lora`)
+# Floating-point contract: LoRA dropout (`rustymetal::lora`)
 
 This document pins the bit-exact semantics of `LoraConfig::dropout` (`lora_dropout` in PEFT
 `adapter_config.json`), extending the "LoRA" section of [FP_CONTRACT.md](FP_CONTRACT.md).

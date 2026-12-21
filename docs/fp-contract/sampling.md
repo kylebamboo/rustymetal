@@ -2,7 +2,7 @@
 
 Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 
-## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustmlx::random`)
+## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustymetal::random`)
 Sampling is integer arithmetic plus exact selections plus graphs of the ops above, so seeded sampling gives
 the same tokens on both streams and on every run.
 
@@ -91,7 +91,7 @@ the same tokens on both streams and on every run.
   `sample(logits_s, params, key.fold_in(s))`. With T = 0 it equals `generate_greedy` token for token.
 - **Not promised:** compatibility with MLX's or JAX's random streams. They use different key derivations
   and different bit-to-float maps.
-- **Evidence** (`rustmlx/tests/sampling.rs`, `reference::random` tests, `tests/model.rs`):
+- **Evidence** (`rustymetal/tests/sampling.rs`, `reference::random` tests, `tests/model.rs`):
   - the Random123 known-answer vectors for philox4x32 at 7 and 10 rounds;
   - GPU == CPU == independent oracle for `bits`, `uniform`, `argsort`, `argsort_ranks`, `sort`,
     `gather_last` and `cumsum`, in three dtypes, on rows around the power-of-two boundaries, with NaN

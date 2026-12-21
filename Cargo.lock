@@ -3,36 +3,36 @@
 version = 4
 
 [[package]]
-name = "kernels"
-version = "0.4.0"
-dependencies = [
- "metal",
- "reference",
-]
-
-[[package]]
-name = "metal"
-version = "0.4.0"
-
-[[package]]
 name = "policy"
 version = "0.4.0"
 
 [[package]]
-name = "reference"
-version = "0.4.0"
-
-[[package]]
-name = "rustmlx"
+name = "rustymetal"
 version = "0.4.0"
 dependencies = [
- "kernels",
- "reference",
+ "rustymetal-kernels",
+ "rustymetal-reference",
 ]
 
 [[package]]
-name = "rustmlx-capi"
+name = "rustymetal-capi"
 version = "0.4.0"
 dependencies = [
- "rustmlx",
+ "rustymetal",
 ]
+
+[[package]]
+name = "rustymetal-kernels"
+version = "0.4.0"
+dependencies = [
+ "rustymetal-metal",
+ "rustymetal-reference",
+]
+
+[[package]]
+name = "rustymetal-metal"
+version = "0.4.0"
+
+[[package]]
+name = "rustymetal-reference"
+version = "0.4.0"

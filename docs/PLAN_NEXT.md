@@ -4,7 +4,7 @@
 > added over time; several draft statements below are superseded (some are marked). For the current
 > state see [ROADMAP.md](ROADMAP.md) and the [README](../README.md).
 
-Status: A1, A2 and A3 sampling done. A3: Philox-4x32-10 keys/bits/uniform, Gumbel-max `categorical`, `argsort`/`argsort_ranks`/`sort`, `gather_last`, sequential `cumsum`, `random::sample` (temperature, top-k, top-p) and `LlamaModel::generate_sampled`; exit test A passes (seeded sampling identical on GPU and CPU and across runs, tests/model.rs). Still open in A3: `normal`, `pad`, general `gather`/`scatter`, RoPE scaling. A1: sign, selection, comparison, where, axis-set reductions, sum_to_shape, take_along_last, scatter_add_rows. A2: owned log, sqrt/rsqrt, logsumexp, log_softmax, cross_entropy. Decision 2 (log) was resolved by the exp precedent: an exactly specified algorithm, ≤ 1 ULP. Reordered by measurement: C (autodiff) before B (fusion). On an idle GPU a small dependent dispatch costs 5.6 us (4.4 us GPU); decode's fusible patterns (residual add + RMSNorm, q/k-norm + RoPE) would save about 4 dispatches per layer, roughly 0.8 ms of a 20 ms token (~4%). Fusion pays where graphs are long chains of small ops, i.e. training (backward and optimizer), so B's codegen is designed and measured against C's graphs. C done: vjp/grad/value_and_grad with rules for every primitive; SGD and AdamW (`rustmlx::optim`). Exit test C passes: a small decoder trained 50 AdamW steps (loss 7.97 -> 0.0064) has bit-identical parameters on GPU and CPU and across runs (tests/train.rs). Next: fine-tuning `LlamaModel` (parameter access, LoRA over frozen quantised weights), then B (fusion) against these graphs.
+Status: A1, A2 and A3 sampling done. A3: Philox-4x32-10 keys/bits/uniform, Gumbel-max `categorical`, `argsort`/`argsort_ranks`/`sort`, `gather_last`, sequential `cumsum`, `random::sample` (temperature, top-k, top-p) and `LlamaModel::generate_sampled`; exit test A passes (seeded sampling identical on GPU and CPU and across runs, tests/model.rs). Still open in A3: `normal`, `pad`, general `gather`/`scatter`, RoPE scaling. A1: sign, selection, comparison, where, axis-set reductions, sum_to_shape, take_along_last, scatter_add_rows. A2: owned log, sqrt/rsqrt, logsumexp, log_softmax, cross_entropy. Decision 2 (log) was resolved by the exp precedent: an exactly specified algorithm, ≤ 1 ULP. Reordered by measurement: C (autodiff) before B (fusion). On an idle GPU a small dependent dispatch costs 5.6 us (4.4 us GPU); decode's fusible patterns (residual add + RMSNorm, q/k-norm + RoPE) would save about 4 dispatches per layer, roughly 0.8 ms of a 20 ms token (~4%). Fusion pays where graphs are long chains of small ops, i.e. training (backward and optimizer), so B's codegen is designed and measured against C's graphs. C done: vjp/grad/value_and_grad with rules for every primitive; SGD and AdamW (`rustymetal::optim`). Exit test C passes: a small decoder trained 50 AdamW steps (loss 7.97 -> 0.0064) has bit-identical parameters on GPU and CPU and across runs (tests/train.rs). Next: fine-tuning `LlamaModel` (parameter access, LoRA over frozen quantised weights), then B (fusion) against these graphs.
 
 Originally a draft for discussion. It sits between the current state (decode at 50 tok/s short /
 28 tok/s at 8k on a 4-bit Qwen3-4B, bit-identical GPU and CPU) and ROADMAP Phase 5–6 (now in [roadmap-history.md](roadmap-history.md#phases-26)).
@@ -16,7 +16,7 @@ serve them: E and D feed long context; C feeds LoRA.
 ## Documentation restructure (done)
 
 The README becomes a landing page; usage moves to focused guides, one source of truth per topic.
-- `README.md`: one paragraph on what rustmlx is (a bit-exact Metal runtime), a 30-second install
+- `README.md`: one paragraph on what rustymetal is (a bit-exact Metal runtime), a 30-second install
   plus a hello-inference snippet, supported models and formats (Qwen/Llama dense, Qwen MoE, GGUF
   Q8_0/Q4_K/Q6_K/Q4_K_M, MLX 4/8-bit), links to the guides, and a pointer to FP_CONTRACT.md. No
   full flag lists, hyperparameter tables, troubleshooting or contract details. (Later the README
@@ -25,8 +25,8 @@ The README becomes a landing page; usage moves to focused guides, one source of 
   (the pool cap, `device_info`), troubleshooting (unsupported quant types, the first-use compile).
 - `docs/lora.md`: training a LoRA/QLoRA adapter, choosing r and alpha, rsLoRA, PEFT export,
   loading an existing adapter.
-- `docs/unsloth.md`: using an Unsloth-trained adapter in rustmlx and the reverse, through PEFT
-  files. It makes no claim that Unsloth calls rustmlx, and links to `docs/LORA_INTEROP.md` for the
+- `docs/unsloth.md`: using an Unsloth-trained adapter in rustymetal and the reverse, through PEFT
+  files. It makes no claim that Unsloth calls rustymetal, and links to `docs/LORA_INTEROP.md` for the
   facts rather than repeating them.
 - `docs/moe.md`: MoE loading, memory, attention + packed-expert LoRA.
 - `docs/contract.md`: a short version of the T2 rules, linking to the full FP_CONTRACT.md.
@@ -85,8 +85,8 @@ dtype): an option for later is the f32 weights there too.
   card whose relevant keys use YAML outside our subset is refused). Still open: Llama checkpoints
   must declare `PreTrainedTokenizerFast`.
 - Quantiser (superseded, all now done): per-expert imatrix entries (one `counts` per expert
-  matrix, `rustmlx::imatrix`), the Q5_K -> Q5_1 fallback (`gguf_quantize/plan.rs`), the native
-  `rustmlx imatrix` collector, and row-parallel `--threads` ([roadmap-history-capabilities.md](roadmap-history-capabilities.md#gguf-item-1-file-config-tokenizer-quantised-types-quantiser)).
+  matrix, `rustymetal::imatrix`), the Q5_K -> Q5_1 fallback (`gguf_quantize/plan.rs`), the native
+  `rustymetal imatrix` collector, and row-parallel `--threads` ([roadmap-history-capabilities.md](roadmap-history-capabilities.md#gguf-item-1-file-config-tokenizer-quantised-types-quantiser)).
 
 ## Precision & Dual-Mode Execution Policy
 
@@ -302,7 +302,7 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
 4. **Batching API.** Decided (2026-12-11): multi-sequence serving is **not** a goal for now. E
    (paged attention, continuous batching, defragmentation) is deferred until serving is explicitly
    in scope; the single-sequence KV cache is sufficient (docs/COMPACTION.md). *Superseded:*
-   `rustmlx serve` now does multi-slot `B > 1` batched decode over per-slot caches with a CoW radix
+   `rustymetal serve` now does multi-slot `B > 1` batched decode over per-slot caches with a CoW radix
    prefix cache; the block-table pool (`kvcache::PagedKvPool`) exists but serve does not use it yet.
 
 ## Next (decided 2026-12-11)
@@ -310,7 +310,7 @@ about 145 s then; 10.9 s after the prefill milestone), fpcheck baselines on othe
 2. LoRA on hybrid models (remove the refusal).
 3. The bf16 gap vs HF on Qwen3.5 (**done**, `docs/LINEAR_ATTENTION.md`): traced on `Qwen3.5-0.8B`
    against HF `f32`, HF `bf16` WY-chunked prefill, and HF `bf16` recurrent decode (`KL_mean = 5.57e-4`
-   for `rustmlx bf16 vs HF f32` vs `5.42e-4` for `HF bf16 chunked` and `5.14e-4` for `HF bf16 recurrent`;
+   for `rustymetal bf16 vs HF f32` vs `5.42e-4` for `HF bf16 chunked` and `5.14e-4` for `HF bf16 recurrent`;
    the ~4x higher token-0 KL `~2.0e-3` occurs in HF's own `bf16` run as well, and `KL_rest` for `t >= 1`
    is `4.97e-4` vs `4.88e-4`). Both sit at equal `bf16` rounding radius from `f32`; no code change needed.
 4. More quant formats (IQ1/2/3, TQ, MXFP4) only when a wanted model needs one. (Later done: all of
@@ -327,7 +327,7 @@ Then decision 4 above (**done**, `docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`: opt-in
 
 Verified `DeepSeek-R1-Distill-Qwen-7B` (real checkpoint + synthetic), `DeepSeek-R1-Distill-Qwen-14B`
 (verbatim config + tokenizer), and Qwen2.5-family dense checkpoints (`Qwen2ForCausalLM`,
-`model_type: "qwen2"`, q/k/v biases, no q/k norms, untied `lm_head`) on the existing `rustmlx::lora`
+`model_type: "qwen2"`, q/k/v biases, no q/k norms, untied `lm_head`) on the existing `rustymetal::lora`
 path (frozen bf16 base + f32 adapters) and existing MLX 4-bit affine / GGUF QLoRA paths.
 
 **Differences from base Qwen2.5-7B:**
@@ -337,7 +337,7 @@ path (frozen bf16 base + f32 adapters) and existing MLX 4-bit affine / GGUF QLoR
   and `config.json` lists `bos_token_id = eos_token_id = 151643` while `tokenizer_config.json` uses
   `151646` (`<｜begin▁of▁sentence｜>`) for BOS and `151643` (`<｜end▁of▁sentence｜>`) for EOS.
   Safetensors keys are identical to Qwen2.5 (zero renames). Added fail-closed `hidden_act` and
-  sliding-window checks (`crates/rustmlx/src/nn_config_checks.rs`, covering Qwen2/3 `max_window_layers`
+  sliding-window checks (`crates/rustymetal/src/nn_config_checks.rs`, covering Qwen2/3 `max_window_layers`
   default 28, Mistral's absent `use_sliding_window`, and `transformers >= 4.53` `layer_types`).
 - **Tokenizer & chat format:** Official 7B and 14B `tokenizer.json` are identical: `NFC` normalizer,
   exact Qwen `Split` + `ByteLevel` pre-tokenizer, `ByteLevel` post-processor/decoder, and 22 remapped
@@ -358,7 +358,7 @@ path (frozen bf16 base + f32 adapters) and existing MLX 4-bit affine / GGUF QLoR
     (`14.712321 -> 14.317348`) and existing MLX 4-bit affine QLoRA (`14.820312 -> 14.423204`).
   - Synthetic DeepSeek-Qwen2 dense bf16, MLX 4-bit, and GGUF Q8_0/Q4_K/Q6_K QLoRA plus order,
     rounding, `-0`, config, and 4-bit fold (M1–M6) mutation tests run in `make check`
-    (`crates/rustmlx/tests/lora/deepseek_qwen.rs`, `docs/MUTATION.md`).
+    (`crates/rustymetal/tests/lora/deepseek_qwen.rs`, `docs/MUTATION.md`).
 - **User-facing LoRA targets, defaults & dropout (Stages 1–2 done):**
   - `LoraConfig::all_linear()`, `LoraConfig::for_model(&Config)` (defaults to `all-linear` on dense
     and non-MoE hybrid models, and PEFT-interoperable attention-only on MoE models), and
@@ -367,7 +367,7 @@ path (frozen bf16 base + f32 adapters) and existing MLX 4-bit affine / GGUF QLoR
     `--rank-pattern`, `--alpha-pattern`, and `--layers`.
   - Bit-exact Philox-4x32-10 training-time `lora_dropout` (`docs/FP_CONTRACT_LORA_DROPOUT.md`),
     with PEFT `adapter_config.json` round-trip, inference-off guarantee, and GPU == CPU == rerun
-    + finite-difference + mutation tests (`crates/rustmlx/tests/lora/dropout_targets.rs`).
+    + finite-difference + mutation tests (`crates/rustymetal/tests/lora/dropout_targets.rs`).
 - **`modules_to_save` alongside LoRA (Stage 4a done):**
   - Full-rank training of decoder RMSNorms (`input_layernorm`, `post_attention_layernorm`, `q_norm`,
     `k_norm`, final `norm`) and untied dense `lm_head` with f32 master weights
@@ -375,30 +375,30 @@ path (frozen bf16 base + f32 adapters) and existing MLX 4-bit affine / GGUF QLoR
     and CLI flags (`--train-norms`, `--train-lm-head`, `--modules-to-save`) in `lora_train` and
     `generate --adapter`. Verified GPU == CPU == rerun, explicit `Cast(F32 -> BF16)` hand-graph
     gradient parity, T3 finite differences, and mutation tests
-    (`crates/rustmlx/tests/lora/modules_to_save.rs`).
+    (`crates/rustymetal/tests/lora/modules_to_save.rs`).
 - **Full dense fine-tuning & checkpoint export (Stage 4b done):**
-  - `rustmlx::finetune` (`FullTrainer`, `FullTrainConfig`, `save_safetensors`,
+  - `rustymetal::finetune` (`FullTrainer`, `FullTrainConfig`, `save_safetensors`,
     `save_safetensors_sharded`, `save_checkpoint`) and `examples/full_train` for dense `F32`/`BF16`/
     `F16` checkpoints (tied or untied, with or without biases and `q/k` norms, optional
     `--freeze-embed`), with f32 master weights (`docs/FP_CONTRACT_FULL_FINETUNE.md`).
   - Splits fused `qkv`/`gate_up` back into Hugging Face safetensors layout (single file or 4 GiB
     shards + `model.safetensors.index.json`). Verified GPU == CPU == rerun, explicit
     `Cast(F32 -> BF16)` hand-graph gradient parity (tied & untied), T3 finite differences,
-    single/sharded reload parity, and f32-master truncation mutation (`crates/rustmlx/tests/finetune.rs`).
+    single/sharded reload parity, and f32-master truncation mutation (`crates/rustymetal/tests/finetune.rs`).
 - **MoE expert LoRA (Stage 3 done):**
-  - Deterministic chunked `Prim::GatherMatmul` weight gradient `dW` (`crates/rustmlx/src/moe/vjp.rs`,
+  - Deterministic chunked `Prim::GatherMatmul` weight gradient `dW` (`crates/rustymetal/src/moe/vjp.rs`,
     active-primal gated in `grad.rs` so frozen experts build zero `ScatterAddRows` nodes) and opt-in
-    rustmlx-only packed 3-D expert LoRA adapters (`[E, r, in]` / `[E, out, r]` on
+    rustymetal-only packed 3-D expert LoRA adapters (`[E, r, in]` / `[E, out, r]` on
     `mlp.switch_mlp.{gate,up,down}_proj`, `docs/FP_CONTRACT_MOE_LORA.md`). `LoraConfig::for_model`
     keeps attention-only as the PEFT-interoperable MoE default; `--targets` adds `experts` and
     `attn+experts`. Verified GPU == CPU == rerun on dense, MLX 4-bit, and GGUF Q8_0 MoE models with
     dropout, batching, accumulation, `modules_to_save` norms, save/load round-trips, host-oracle
-    and chunked `dW`, T3 finite differences, and order / `-0` mutations (`crates/rustmlx/tests/moe_lora/`).
+    and chunked `dW`, T3 finite differences, and order / `-0` mutations (`crates/rustymetal/tests/moe_lora/`).
 - **Model support matrix additions:**
   - `DeepSeek-R1-Distill-Qwen (7B/14B)` — LoRA, QLoRA, full fine-tune, export.
   - `Qwen35-MoE GGUF` (`qwen35moe`, single-file and multi-shard `*-00001-of-0000N.gguf`, `qwen35`/`qwen4` GGUF pre-tokenizer) — supported (inference, LoRA/QLoRA, `SparseMoe` + packed expert LoRA).
-  - `Qwen4-35B-A3B` (`qwen4exp` GGUF, single-file and multi-shard `*-00001-of-0000N.gguf`) — supported: 4-stream low-rank hyper-connections (`hc_*`, `output_hc_*`), QSA lightning-indexer sparse attention (`indexer.*`), demand-paged sliced 160M-row N-gram `per_layer_token_embd` (`ple_*`), `sigmoid`-gated Gated DeltaNet, `SparseMoe`, and LoRA / packed-expert QLoRA (`docs/FP_CONTRACT_QWEN4.md`, `crates/rustmlx/tests/qwen4.rs`).
-  - `Llama-4-Scout-17B-16E` (`llama4` GGUF, single-file and multi-shard `*-00001-of-0000N.gguf`, `"llama4"` GPT-4o pre-tokenizer) — supported: iRoPE (`3` interleaved-RoPE + post-RoPE Q/K RMSNorm + 8192-chunk local attention + `1` NoPE with temperature scaling), `rope_freqs.weight`, sigmoid pre-input MoE routing (`weight_before_ffn`), ungated shared expert, and LoRA / packed-expert QLoRA (`docs/FP_CONTRACT_LLAMA4.md`, `crates/rustmlx/tests/llama4.rs`).
+  - `Qwen4-35B-A3B` (`qwen4exp` GGUF, single-file and multi-shard `*-00001-of-0000N.gguf`) — supported: 4-stream low-rank hyper-connections (`hc_*`, `output_hc_*`), QSA lightning-indexer sparse attention (`indexer.*`), demand-paged sliced 160M-row N-gram `per_layer_token_embd` (`ple_*`), `sigmoid`-gated Gated DeltaNet, `SparseMoe`, and LoRA / packed-expert QLoRA (`docs/FP_CONTRACT_QWEN4.md`, `crates/rustymetal/tests/qwen4.rs`).
+  - `Llama-4-Scout-17B-16E` (`llama4` GGUF, single-file and multi-shard `*-00001-of-0000N.gguf`, `"llama4"` GPT-4o pre-tokenizer) — supported: iRoPE (`3` interleaved-RoPE + post-RoPE Q/K RMSNorm + 8192-chunk local attention + `1` NoPE with temperature scaling), `rope_freqs.weight`, sigmoid pre-input MoE routing (`weight_before_ffn`), ungated shared expert, and LoRA / packed-expert QLoRA (`docs/FP_CONTRACT_LLAMA4.md`, `crates/rustymetal/tests/llama4.rs`).
 - **Ordinary (`bf16`/`f16`/`f32` safetensors) LoRA, deterministic `merge_into` / `lora_merge`, & HF per-expert MoE interop (done):**
   - `LoraAdapter::merge_into`, `LoraAdapter::merge_attached`, `lora::save_merged_checkpoint`,
     `lora::save_merged_safetensors`, `LlamaModel::is_dense_float`, `lora::estimate_memory`,
@@ -407,5 +407,5 @@ path (frozen bf16 base + f32 adapters) and existing MLX 4-bit affine / GGUF QLoR
     and refusing quantised/GGUF bases fail-closed without mutating `model`.
   - Official Hugging Face dense per-expert 2-D MoE safetensors (`mlp.experts.{0..E}.{gate,up,down}_proj.weight`)
     loading & merged-checkpoint export, plus 2-D PEFT per-expert MoE adapter load and export
-    (`LoraAdapter::save_peft`, `lora_train --peft-experts`; `crates/rustmlx/tests/lora_merge.rs`,
-    `crates/rustmlx/tests/peft_interop.rs`).
+    (`LoraAdapter::save_peft`, `lora_train --peft-experts`; `crates/rustymetal/tests/lora_merge.rs`,
+    `crates/rustymetal/tests/peft_interop.rs`).

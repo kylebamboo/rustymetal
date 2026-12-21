@@ -21,7 +21,7 @@ use super::wsp_util::{
 use super::{
     FfiError, Registry, ffi_guard, llama_models, read_slice, write_out, write_slice, wsp_sessions,
 };
-use rustmlx::wsp::{
+use rustymetal::wsp::{
     EditOp, WeightEditSession, locate_attention_heads, locate_down_proj_columns,
     locate_moe_expert_columns,
 };
@@ -78,7 +78,7 @@ pub unsafe extern "C" fn rx_wsp_session_new(
             .compare_exchange(0, session_id, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            return Err(FfiError::Rustmlx(rustmlx::Error::Unsupported(
+            return Err(FfiError::RustyMetal(rustymetal::Error::Unsupported(
                 "model already has an active WSP edit session".into(),
             )));
         }

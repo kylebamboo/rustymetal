@@ -1,4 +1,4 @@
-# Residual-stream steering & Procrustes contract (`reference::procrustes` ↔ `rustmlx::steer`)
+# Residual-stream steering & Procrustes contract (`reference::procrustes` ↔ `rustymetal::steer`)
 
 Part of [FP_CONTRACT.md](FP_CONTRACT.md) (inheriting `reference::ops`, dtype conversions, matmul
 dispatch, fusion invariance, and [FP_CONTRACT_LINEAR_ATTENTION.md](FP_CONTRACT_LINEAR_ATTENTION.md));
@@ -6,7 +6,7 @@ design plan: [PLAN_STEER.md](PLAN_STEER.md).
 
 Two parts: (1) offline **host `f64` Procrustes fit (`reference::procrustes`)** in pure-Rust IEEE-754
 `f64` with pinned index order (**T0 across machines**, [FP_CONTRACT.md](FP_CONTRACT.md#tiers)); (2) **runtime inference
-(`rustmlx::steer`)** using only existing contracted `Array` ops (`astype`, `sub`, `add`, `mul`,
+(`rustymetal::steer`)** using only existing contracted `Array` ops (`astype`, `sub`, `add`, `mul`,
 `matmul`, `try_slice`, `try_write_slice` / `try_concatenate`) with **zero new Metal kernels** and
 **zero new `Prim` variants** (**T2 GPU == CPU** and autodiff by construction).
 
@@ -243,8 +243,8 @@ Every op below is an existing contracted `Array` op (`reference::ops` DAZ/FTZ f3
 `ProjectOut { dir, alpha }`, `ProjectOutSubspace { basis, alpha }`, `AddDirection { dir, alpha }`
 (built with `ResidualSteer::project_out` / `project_out_subspace` / `add_direction`, which also
 validate `dir` / `basis` on the host), and `Multi(hooks)` (`ResidualSteer::multi`), which applies
-several non-nested hooks, each at its own layer, in slice order. `rustmlx steer` itself only uses
-`BlendTarget` at one layer; `rustmlx abliterate --mode steer` builds directional hooks, wrapped in
+several non-nested hooks, each at its own layer, in slice order. `rustymetal steer` itself only uses
+`BlendTarget` at one layer; `rustymetal abliterate --mode steer` builds directional hooks, wrapped in
 `Multi` when it targets several layers (as the default `--target broadcast` does).
 
 ### Position targeting, batch restriction, and eager validation
@@ -293,7 +293,7 @@ several non-nested hooks, each at its own layer, in slice order. `rustmlx steer`
   `hidden_states_at` / `forward_tapped` operate on the **post-block residual immediately after
   block `i`'s MLP add, before block `i + 1`'s pre-norm and before the model's final RMSNorm** (even
   when `i == num_layers - 1`), identically in **both** `Mixer::Attention` and `Mixer::Linear` blocks
-  (before `continue;` in `crates/rustmlx/src/nn.rs`). `hidden_states_at` early-exits at `max(layers)`:
+  (before `continue;` in `crates/rustymetal/src/nn.rs`). `hidden_states_at` early-exits at `max(layers)`:
   when `self.steer.is_none()`, it returns the bit-identical pre-steering tensor observed by
   `ResidualSteer::apply_to_block_in_call(layer, x, offset, abs_end)` (and standalone wrapper
   `apply_to_block(layer, x, offset)`, which passes `offset.saturating_add(t)`); when
@@ -372,7 +372,7 @@ For `N` ordered eval donor prompts and signed shift `k`, recipient `i` receives 
 
 Future work (Lohe/Kuramoto flow or gradient refinement of `R`) can add a host-side `f64`
 `crates/reference/src/cayley.rs` implementing the *Cayley transform of a skew-symmetric matrix, with a pivot or fallback when a computed eigenvalue is near -1*.
-Because `rustmlx` has no GPU linear-solve `Prim`, GPU `value_and_grad` can differentiate w.r.t.
+Because `rustymetal` has no GPU linear-solve `Prim`, GPU `value_and_grad` can differentiate w.r.t.
 unconstrained `R` or `(U, V)` via existing matmul VJPs and apply a host-side `f64` Wen–Yin
 `2r × 2r` Cayley retraction on the Stiefel manifold (zero new Metal kernels/`Prim`s, bit-exact
 inference). Matrix exponential (`exp(A)`) is deferred unless geodesic interpolation on `SO(r)` is

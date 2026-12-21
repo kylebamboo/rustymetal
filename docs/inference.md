@@ -5,14 +5,14 @@
 - **Model directory** (Hugging Face / MLX layout): `config.json`, `tokenizer.json`, `*.safetensors`.
   Weights may be dense (f32/f16/bf16) or MLX affine-quantised (4/8-bit).
   `LlamaModel::load(dir, Device::Gpu)`; `Tokenizer::from_file(dir.join("tokenizer.json"))`.
-- **GGUF file (single or multi-shard `*-00001-of-0000N.gguf`):** `let g = rustmlx::gguf::Gguf::open(path, Device::Gpu)?`, then `g.load_model()` and
+- **GGUF file (single or multi-shard `*-00001-of-0000N.gguf`):** `let g = rustymetal::gguf::Gguf::open(path, Device::Gpu)?`, then `g.load_model()` and
   `Tokenizer::from_gguf(&g)` (when `split.count > 1`, pass shard 1 and sibling shards open automatically; supports `"gpt2"` byte-level BPE, `"llama"` score-based SentencePiece BPE, `"gemma4"` SPM-BPE, and `"bert"`/`"wpm"` WordPiece). Supported tensor types: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K,
   Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0, Q2_0, PTQ1_0, so standard `_K_M`, `_K_S`, `IQ2_*`/`IQ3_*`/`IQ4_*` and legacy files load. Each
   dequantises bit for bit as llama.cpp does (an NVFP4 tensor's `.scale` tensor is folded into its planes; see
   [QUANT_LAYOUT.md](QUANT_LAYOUT.md)). A file with any other type (Q8_1, Q8_K, integer types) is
   refused at load with an error naming the tensor and its type.
 - **Architectures:** Llama, Llama 4 (`llama4` Scout / Maverick GGUF; see [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)), Mistral, Mixtral (`MixtralForCausalLM` safetensors & `llama` MoE GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Phi-4 (`Phi3ForCausalLM` safetensors & `phi3` GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Gemma 4 (`gemma4` GGUF & multi-shard BF16 HF `model_type = "gemma4"` / `"gemma4_text"` safetensors; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md)), Muse-Glimmer (`muse-glimmer` GGUF; [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)), Inkling 2 (`inkling2` / `inkling2_loop` GGUF; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md)), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), the
-  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), and bidirectional BERT / `nomic-bert` encoders via `rustmlx::bert::BertModel` ([FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); see below).
+  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), and bidirectional BERT / `nomic-bert` encoders via `rustymetal::bert::BertModel` ([FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); see below).
 - `Device::Gpu` and `Device::Cpu` give identical logits bit for bit. The CPU stream is the exact
   reference and is much slower; use the GPU for real work.
 
@@ -21,7 +21,7 @@
 The `generate` example is the quickest way in:
 
 ```sh
-cargo run --release -p rustmlx --example generate -- <model-dir-or.gguf> "<prompt>" [max-tokens]
+cargo run --release -p rustymetal --example generate -- <model-dir-or.gguf> "<prompt>" [max-tokens]
 ```
 
 | Flag | Effect |
@@ -37,7 +37,7 @@ cargo run --release -p rustmlx --example generate -- <model-dir-or.gguf> "<promp
 
 In code, `LlamaModel::generate_greedy(prompt, max_new, stop, on_token)` and
 `generate_sampled(prompt, max_new, stop, &SamplingParams { temperature, top_k, top_p }, Key::new(seed), on_token)`
-(`rustmlx::random`).
+(`rustymetal::random`).
 
 ## Multi-token prediction (MTP) speculative decoding
 
@@ -155,7 +155,7 @@ The `eval_ppl` example computes perplexity and KL divergence exactly as llama.cp
 `--kl-divergence-base` file format, so each tool can score the other engine's logits.
 
 ```
-cargo run --release -p rustmlx --example eval_ppl -- -m model.gguf -f wiki.test.raw --chunks 20
+cargo run --release -p rustymetal --example eval_ppl -- -m model.gguf -f wiki.test.raw --chunks 20
 ```
 
 Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and caveats in
@@ -163,11 +163,11 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
 
 - On the same weights the two engines' PPL agree to 4 significant digits (995.26 against 995.16
   with F32 weights).
-- On the same quantised file, rustmlx is measurably closer to the full-precision output for Q8_0,
+- On the same quantised file, rustymetal is measurably closer to the full-precision output for Q8_0,
   Q4_K_M and Q3_K_M (e.g. Q4_K_M: KLD 0.4082 against 0.4102). The differences are not significant
   for Q6_K, and llama.cpp is slightly closer for Q2_K. llama.cpp's Metal backend rounds activations,
-  the KV cache and dequantised weights to half precision; rustmlx keeps them in f32.
-- An F16 GGUF runs in f16 activations in rustmlx (MLX semantics), which makes it slightly less
+  the KV cache and dequantised weights to half precision; rustymetal keeps them in f32.
+- An F16 GGUF runs in f16 activations in rustymetal (MLX semantics), which makes it slightly less
   exact than llama.cpp's F16 run. Use the F32 file, or a quantised one, as the reference.
 - The differences between the engines are under 1 % of the error that quantisation itself adds.
 
@@ -186,8 +186,8 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   peak footprint unchanged (7.87 / 15.76 GB), load time unchanged within noise. The footprint
   still counts the repacked copy: see [moe.md](moe.md#memory-what-the-repack-costs).
 - Freed GPU buffers are kept for reuse up to a cap: `min(4 GiB, RAM / 16)` by default (3 GiB on a
-  48 GB machine, 4 GiB from 64 GB up). `rustmlx::device_info()` reports physical memory and the cap
-  in effect, and `rustmlx::alloc::set_max_cached_bytes(bytes)` overrides it (lowering it frees memory
+  48 GB machine, 4 GiB from 64 GB up). `rustymetal::device_info()` reports physical memory and the cap
+  in effect, and `rustymetal::alloc::set_max_cached_bytes(bytes)` overrides it (lowering it frees memory
   at once). The `device_info` example prints all of this.
 - **KV cache shrinking (`KvCache::shrink_to_fit` / `KvCache::shrink_to`):** explicit call to reclaim
   unused reserved KV rows (full-mode 4096-row growth slack, pre-wrap window slack, or capacity grown
@@ -220,7 +220,7 @@ prefill. The definitions are in [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes
 | `--prefill-chunk N` | `prefill_chunk: Some(N)` | feed long prompts N tokens per step (bounded activation memory); window mode defaults to 512 |
 
 ```rust
-use rustmlx::kvcache::{KvCacheConfig, KvQuant, KvUse};
+use rustymetal::kvcache::{KvCacheConfig, KvQuant, KvUse};
 let cfg = KvCacheConfig { window: Some(32768), sinks: 4, quant: Some(KvQuant::Q8), ..Default::default() };
 let mut cache = model.new_cache_with(cfg)?;
 let out = model.generate_sampled_in(&mut cache, &ids, 256, &stop, &params, key, |_| {})?;
@@ -354,7 +354,7 @@ Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN):
 ## Troubleshooting
 
 - **"GGUF tensor ... is IQ2_XXS: supported quantised types are ..."**: the file uses a quantisation
-  type rustmlx does not read yet. Re-quantise with a supported type, e.g. with `examples/quantize.rs`
+  type rustymetal does not read yet. Re-quantise with a supported type, e.g. with `examples/quantize.rs`
   or `llama-quantize ... Q4_K_M`, or see [ROADMAP.md](ROADMAP.md#open-items-within-the-shipped-capabilities) for the remaining gaps.
 - **The first run is slow, later runs are fast:** the first use of each fused-kernel pattern compiles
   it, and Metal caches compiled shaders on disk. The first run after an upgrade pays this again.
@@ -386,12 +386,12 @@ Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN):
   architectures) is still refused at load. `--kv-window` alone is a cache-side window you opt into
   on any model.
 
-## Bidirectional embeddings: BERT & `nomic-bert` (`rustmlx::bert`)
+## Bidirectional embeddings: BERT & `nomic-bert` (`rustymetal::bert`)
 
 Bidirectional encoder models (`bert` and `nomic-bert` / `nomic_bert`) load from Hugging Face / `sentence-transformers` directories (`config.json`, `tokenizer.json`, `model.safetensors`, optional `1_Pooling/config.json` and `2_Dense/` projection) or single/quantised GGUF files (`BertModel::from_gguf`), paired with `Tokenizer` (`WordPiece` in `tokenizer.json` or GGUF `tokenizer.ggml.model = "bert"` / `"wpm"` phantom-space `▁` metadata; [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md)):
 
 ```rust
-use rustmlx::{bert::{BertModel, Pooling}, gguf::Gguf, tokenizer::Tokenizer, Device};
+use rustymetal::{bert::{BertModel, Pooling}, gguf::Gguf, tokenizer::Tokenizer, Device};
 
 let g = Gguf::open("nomic-embed-text-v1.5.Q8_0.gguf", Device::Gpu)?;
 let tok = Tokenizer::from_gguf(&g)?;
@@ -403,7 +403,7 @@ let emb = bert.embed_truncated(&ids, Pooling::Mean, Some(256), true)?; // 256-D 
 The GELU follows the checkpoint: HF `bert` directories with `hidden_act: "gelu"` (or none) use the owned
 `erf` GELU, `gelu_new` / `gelu_pytorch_tanh` / `gelu_fast` the `tanh` GELU, and **every GGUF `bert` file
 uses the `tanh` GELU** (as llama.cpp does), so a GGUF conversion of an erf-GELU model differs slightly from
-its safetensors original. `rustmlx serve -m <bert or nomic-bert model>` starts the separate encoder server
+its safetensors original. `rustymetal serve -m <bert or nomic-bert model>` starts the separate encoder server
 (`/v1/embeddings`, `/api/embed`, and cross-encoder `/v1/rerank`; [SERVE_REFERENCE.md](SERVE_REFERENCE.md#encoder-models)).
 
 A BERT or RoBERTa / XLM-R checkpoint with a one-label classification head also reranks: `tok.encode_pair(query, document)`
@@ -414,4 +414,4 @@ the one logit (`pooler.dense → tanh → classifier` for BERT; `classifier.dens
 RoBERTa / XLM-R) via one `forward_with_types` per pair. `encoder.relevance_score(&ids, &types)` is the same through
 `EncoderModel`; Gemma and T5 have no head.
 
-For C11 (`include/rustmlx.h`) and zero-dependency Python `ctypes` (`import rustmlx`) embedding and causal-decoder APIs, see [capi.md](capi.md).
+For C11 (`include/rustymetal.h`) and zero-dependency Python `ctypes` (`import rustymetal`) embedding and causal-decoder APIs, see [capi.md](capi.md).

@@ -4,7 +4,7 @@
 
 #[path = "../tests/common/mod.rs"]
 mod common;
-#[path = "../../rustmlx/tests/support/tmp_path.rs"]
+#[path = "../../rustymetal/tests/support/tmp_path.rs"]
 mod tmp_path;
 
 use super::generate::*;

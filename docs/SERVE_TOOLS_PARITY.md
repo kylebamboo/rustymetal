@@ -1,10 +1,10 @@
 # Tool-calling parity fixtures
 
-`crates/rustmlx/tests/fixtures/tool_parity.json` records what llama.cpp (commit `3a4d304`, the
+`crates/rustymetal/tests/fixtures/tool_parity.json` records what llama.cpp (commit `3a4d304`, the
 tree closest to llama-server 1.2.0) does with a set of generated token sequences, on each model's
 real vocabulary: after which token its grammar first constrains the output, which token the
-grammar rejects, and the message its chat parser returns. `crates/rustmlx/tests/tool_parity.rs`
-replays the same tokens through rustmlx ([SERVE_TOOLS.md § Call opening](SERVE_TOOLS.md#call-opening)).
+grammar rejects, and the message its chat parser returns. `crates/rustymetal/tests/tool_parity.rs`
+replays the same tokens through rustymetal ([SERVE_TOOLS.md § Call opening](SERVE_TOOLS.md#call-opening)).
 `make check` needs no C++: the steps below only matter to regenerate the fixtures, for example
 after a llama.cpp update or to add a format.
 
@@ -228,7 +228,7 @@ clang++ -std=c++17 -O1 -I$H/common -I$H/include -I$H/ggml/include -I$H/vendor -I
 
 ## 3. Cases and the fixture
 
-`models.py` maps each fixture model to its vocabulary, template and rustmlx family. `gen.py`
+`models.py` maps each fixture model to its vocabulary, template and rustymetal family. `gen.py`
 builds each format's sequences and runs every combination through the oracle: reasoning split
 (`auto`) and not (`none`); `auto`, `required` and a named choice; parallel calls on and off.
 It writes `tool_parity.json` and puts the oracle's request files in an `x/` subdirectory, which must exist. `compact.py` keeps the formats under test and stores each
@@ -548,7 +548,7 @@ json.dump(fx,open(TP+'tool_parity.json','w'),ensure_ascii=False,indent=None,sepa
 ```
 
 ```python
-# compact.py: python3 -I compact.py crates/rustmlx/tests/fixtures/tool_parity.json
+# compact.py: python3 -I compact.py crates/rustymetal/tests/fixtures/tool_parity.json
 import json,sys
 fx=json.load(open('tool_parity.json'))
 keep=['qwen3','hermes2pro','qwen35','qwen4','glm47','gemma4','dsr1_bundled','llama31','muse','inkling2']

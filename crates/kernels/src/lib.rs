@@ -131,7 +131,7 @@ pub const NORM_UNROLL: usize = 4;
 /// Threads per flash-attention prefill threadgroup (`RX_FT_NT` in flash_attention.metal).
 pub const FLASH_PREFILL_THREADS: usize = 256;
 /// The same for f32 queries over f32 K/V with head dim <= 128 (`RX_FT_NT_F32`; a 16-bit KV
-/// store under f32 queries takes `FLASH_PREFILL_THREADS`, rustmlx's `flash::prefill_threads`).
+/// store under f32 queries takes `FLASH_PREFILL_THREADS`, rustymetal's `flash::prefill_threads`).
 pub const FLASH_PREFILL_THREADS_F32: usize = 128;
 /// Query rows per flash-attention prefill threadgroup (`RX_FT_R`).
 pub const FLASH_PREFILL_ROWS: usize = 16;
@@ -163,7 +163,7 @@ fn live_contexts() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<
 }
 
 /// Whether the context with this id (`Context::id`) is still alive: state cached per context
-/// (rustmlx's plans) can be dropped once it is not.
+/// (rustymetal's plans) can be dropped once it is not.
 pub fn context_alive(id: u64) -> bool {
     live_contexts().contains(&id)
 }
@@ -172,7 +172,7 @@ pub fn context_alive(id: u64) -> bool {
 static CONTEXT_DROPPED: std::sync::OnceLock<fn(u64)> = std::sync::OnceLock::new();
 
 /// Register `f` to run with a context's id when it drops (once per process; later calls are
-/// ignored): rustmlx drops that context's cached plans, which hold its pipelines.
+/// ignored): rustymetal drops that context's cached plans, which hold its pipelines.
 pub fn on_context_drop(f: fn(u64)) {
     let _ = CONTEXT_DROPPED.set(f);
 }
@@ -301,7 +301,7 @@ impl Context {
         let queue = device.new_command_queue()?;
         let library = device.new_library_with_source(source, &CompileOptions::bit_exact()?)?;
         let max_buffer_length = device.max_buffer_length();
-        let use_pipeline_cache = fold_mutant == 0 && std::env::var_os("RUSTMLX_NO_PIPELINE_CACHE").is_none();
+        let use_pipeline_cache = fold_mutant == 0 && std::env::var_os("RUSTYMETAL_NO_PIPELINE_CACHE").is_none();
         let binary_archive = if use_pipeline_cache {
             open_pipeline_archive(&device, domains::Domain::Core.tag(), source, false)
         } else {

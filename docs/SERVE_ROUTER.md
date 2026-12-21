@@ -1,20 +1,20 @@
-# `rustmlx serve`: multi-model router
+# `rustymetal serve`: multi-model router
 
 One process serves several models on one port. A single GPU coordinator thread steps every loaded
 model; each model keeps its own slots, KV caches, queue and chat template. Code:
-`crates/rustmlx/src/serve/{router,router_serve,coordinator,loader,config}.rs`,
-`serve/router/handle.rs`. Tests: `crates/rustmlx/tests/serve_router/`,
-`crates/rustmlx/tests/serve_router_config.rs`. The single-model server is described in
+`crates/rustymetal/src/serve/{router,router_serve,coordinator,loader,config}.rs`,
+`serve/router/handle.rs`. Tests: `crates/rustymetal/tests/serve_router/`,
+`crates/rustymetal/tests/serve_router_config.rs`. The single-model server is described in
 [SERVE_REFERENCE.md](SERVE_REFERENCE.md).
 
 ## Starting the router
 
 ```sh
 # Several models from the command line (shared flags apply to every model)
-rustmlx serve -m chat=./Qwen3-8B-Q4_K_M.gguf -m small=./Qwen3-0.6B-Q8_0.gguf --memory-budget 48G --metrics
+rustymetal serve -m chat=./Qwen3-8B-Q4_K_M.gguf -m small=./Qwen3-0.6B-Q8_0.gguf --memory-budget 48G --metrics
 
 # Per-model settings from a JSON file
-rustmlx serve --models-config models.json --port 8090
+rustymetal serve --models-config models.json --port 8090
 ```
 
 The router runs when `-m` / `--model` is given as `ALIAS=PATH`, or more than once (a positional
@@ -130,19 +130,19 @@ Resolution: the exact alias; with no model given, `default_model`, else the only
 
 ## Telemetry
 
-- `GET /v1/models` (`/models`): one entry per configured model, loaded or not, with a `rustmlx`
+- `GET /v1/models` (`/models`): one entry per configured model, loaded or not, with a `rustymetal`
   object: `state`, `healthy`, `pinned`, `weight`, `queue_depth`, `active_slots`, `total_slots`,
   `memory_bytes`, `ttft_avg_ms`, `ttft_last_ms`, `prompt_tok_s`, `decode_tok_s`, and `error` when
   unhealthy. `GET /api/tags` lists every model; `GET /api/ps` the ready and draining ones.
 - `GET /health`: `200 {"status":"ok"}` when a model is ready or none is unhealthy, else `503`; adds
   `models_ready`, `models_unhealthy`, `models_total`.
-- `GET /metrics` (`--metrics`, else `501`): `rustmlx:router_memory_used_bytes`,
-  `rustmlx:router_memory_budget_bytes`, and per model `rustmlx:model_<name>{model="alias"}` for
+- `GET /metrics` (`--metrics`, else `501`): `rustymetal:router_memory_used_bytes`,
+  `rustymetal:router_memory_budget_bytes`, and per model `rustymetal:model_<name>{model="alias"}` for
   `queue_depth`, `active_slots`, `ttft_seconds_sum`, `ttft_seconds_count`, `ttft_last_ms`,
   `prompt_tokens_seconds`, `predicted_tokens_seconds`, `prompt_tokens_total`,
   `tokens_predicted_total`, `memory_bytes`, `healthy` (also labelled `state`),
   `requests_rejected_429_total` and `failures_total`. With exactly one configured model, loaded,
-  the single-model unlabelled `rustmlx:` / `llamacpp:` series come first.
+  the single-model unlabelled `rustymetal:` / `llamacpp:` series come first.
 
 ## Persisted KV per model
 

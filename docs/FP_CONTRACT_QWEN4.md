@@ -214,7 +214,7 @@ Multi-Token Prediction (MTP) draft head predicting token $t_{p+2}$ from main-dec
      1-layer indexer (`QsaIndexer::record_keys_only`) and attention K/V weight rows (`Projections::forward_from(1)`)
      are evaluated (`0-ULP` identical cache state to `forward_step`), skipping `yq`/`gate`, `QsaSelect`,
      `QsaAttention`, `o_proj`, and `blk.N`'s `SparseMoe` FFN.
-   - During generation (`rustmlx serve`, `generate --mtp`), MTP draft tokens $[d_1, \dots, d_K]$
+   - During generation (`rustymetal serve`, `generate --mtp`), MTP draft tokens $[d_1, \dots, d_K]$
      (optionally constrained via zero-allocation `GrammarDraftProbe` + deterministic forced-token
      lookahead in `Qwen4MtpHead::propose_draft_with_grammar`) are verified in one batched main-decoder
      call `cache.forward_speculative(model, &[t_L, d_1, ...])` using the exact target sampler
