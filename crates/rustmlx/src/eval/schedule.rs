@@ -274,7 +274,7 @@ thread_local! {
     /// so a test reads only its own counts even while other tests evaluate concurrently.
     pub(crate) static LOCAL_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// Per-thread twin of COMMAND_BUFFERS for tests (same reason).
-    pub(super) static LOCAL_COMMAND_BUFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LOCAL_COMMAND_BUFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Count `d` dispatches and `b` barriers (process-wide diagnostics; per thread in tests).
@@ -357,9 +357,9 @@ impl GpuBatch {
         self.keep_alive.iter().chain(self.inflight.iter().flat_map(|f| f.keep_alive.iter())).any(|k| Arc::ptr_eq(k, st))
     }
 
-    /// Commit the open command buffer without waiting, once it holds SUBMIT_DISPATCHES.
-    pub(super) fn maybe_submit(&mut self) {
-        if self.open_dispatches >= SUBMIT_DISPATCHES {
+    /// Commit the open command buffer without waiting, once it holds `limit` dispatches.
+    pub(super) fn maybe_submit(&mut self, limit: usize) {
+        if self.open_dispatches >= limit {
             self.submit();
         }
     }
@@ -385,7 +385,7 @@ impl GpuBatch {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{EvalOptions, eval, eval_with};
+    use super::super::{EvalOptions, eval, eval_single_cb, eval_with};
     use super::*;
     use crate::alloc::fault::GPU_COUNTERS as SERIAL;
 
@@ -542,5 +542,72 @@ mod tests {
         assert_eq!(b1 - b0, 2, "a level's independent nodes should share one barrier interval");
         let got = z.to_vec().unwrap();
         assert!(got.iter().zip(&xs).all(|(&g, &v)| g == (v + 2.0) + v * 4.0));
+    }
+
+    /// `eval_single_cb` packs a >`SUBMIT_DISPATCHES` GPU graph into 1 command buffer (vs >= 2
+    /// under default `eval`) with strict 0-ULP bit-exact equivalence (`to_bits()`).
+    #[test]
+    fn eval_single_cb_packs_over_64_dispatches_into_one_cb_bit_exact() {
+        use crate::{Array, Device};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let cb_empty = LOCAL_COMMAND_BUFFERS.with(|c| c.get());
+        eval_single_cb(&[]).unwrap();
+        assert_eq!(LOCAL_COMMAND_BUFFERS.with(|c| c.get()) - cb_empty, 0);
+
+        let steps = SUBMIT_DISPATCHES + 6; // 70 non-fusible matmul dispatches
+        let init: Vec<f32> = vec![
+            0.75, -0.25, 0.125, -0.5,
+            -0.125, 0.5, 0.25, 0.375,
+            0.25, 0.125, -0.75, 0.5,
+            -0.5, 0.375, 0.125, 0.625,
+        ];
+        let w_vals: Vec<f32> = vec![
+            0.5, 0.25, -0.125, 0.125,
+            -0.25, 0.5, 0.125, 0.25,
+            0.125, -0.125, 0.5, 0.25,
+            0.25, 0.125, -0.25, 0.5,
+        ];
+        let build = || {
+            let mut x = Array::from_slice(&init, &[4, 4], Device::Gpu).unwrap();
+            let w = Array::from_slice(&w_vals, &[4, 4], Device::Gpu).unwrap();
+            for _ in 0..steps {
+                x = x.try_matmul(&w).unwrap();
+            }
+            x
+        };
+        let x_default = build();
+        let (d0, _) = LOCAL_COUNTS.with(|c| c.get());
+        let cb0 = LOCAL_COMMAND_BUFFERS.with(|c| c.get());
+        eval(&[&x_default]).unwrap();
+        let (d_def, cb_def) = (LOCAL_COUNTS.with(|c| c.get()).0 - d0, LOCAL_COMMAND_BUFFERS.with(|c| c.get()) - cb0);
+        assert!(d_def >= steps, "expected >= {steps} dispatches, got {d_def}");
+        assert!(cb_def >= 2, "default eval should split >64 dispatches into >= 2 CBs, got {cb_def}");
+
+        let x_single = build();
+        let (d1, _) = LOCAL_COUNTS.with(|c| c.get());
+        let cb1 = LOCAL_COMMAND_BUFFERS.with(|c| c.get());
+        eval_single_cb(&[&x_single]).unwrap();
+        let (d_sgl, cb_sgl) = (LOCAL_COUNTS.with(|c| c.get()).0 - d1, LOCAL_COMMAND_BUFFERS.with(|c| c.get()) - cb1);
+        assert_eq!(d_sgl, d_def);
+        assert_eq!(cb_sgl, 1, "eval_single_cb must pack {steps} dispatches into 1 CB, got {cb_sgl}");
+        assert_eq!(x_single.to_bits().unwrap(), x_default.to_bits().unwrap());
+    }
+
+    /// `eval_single_cb` still honors `BATCH_MAX_BYTES` backpressure flushes so oversized graphs
+    /// run in bounded memory while remaining bit-exact.
+    #[test]
+    fn eval_single_cb_keeps_byte_flush_cap() {
+        use crate::{Array, Device};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let half_n = 5 << 20; // 20 MiB f32 -> each concat output is 40 MiB (9 * 40 = 360 MiB > 256 MiB)
+        let half = Array::from_slice(&vec![1.5f32; half_n], &[half_n], Device::Gpu).unwrap();
+        half.eval().unwrap();
+        let outs: Vec<Array> = (0..9).map(|_| Array::try_concatenate(&[&half, &half], 0).unwrap()).collect();
+        let refs: Vec<&Array> = outs.iter().collect();
+        let cb0 = LOCAL_COMMAND_BUFFERS.with(|c| c.get());
+        eval_single_cb(&refs).unwrap();
+        let used = LOCAL_COMMAND_BUFFERS.with(|c| c.get()) - cb0;
+        assert!(used >= 2, "expected BATCH_MAX_BYTES flush under eval_single_cb, got {used} CBs");
+        assert_eq!(outs[0].try_slice(0, 0, 4).unwrap().to_bits().unwrap(), vec![1.5f32.to_bits(); 4]);
     }
 }

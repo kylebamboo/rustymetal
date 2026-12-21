@@ -77,13 +77,11 @@ use region::run_region;
 pub(crate) use schedule::{
     BARRIERS, COMMAND_BUFFERS, DISPATCHES, GPU_NANOS, IN_PLACE_WRITES, NodeEncoder, SCRATCH_CAP_FORCE,
 };
-use schedule::{BATCH_MAX_BYTES, BATCH_MAX_DISPATCHES, GpuBatch, OpenBatch, SCRATCH_CAP, count};
+use schedule::{BATCH_MAX_BYTES, BATCH_MAX_DISPATCHES, GpuBatch, OpenBatch, SCRATCH_CAP, SUBMIT_DISPATCHES, count};
 #[cfg(test)]
 use reference::elementwise::BinaryOp;
 #[cfg(test)]
-pub(crate) use schedule::LOCAL_COUNTS;
-#[cfg(test)]
-use schedule::SUBMIT_DISPATCHES;
+pub(crate) use schedule::{LOCAL_COMMAND_BUFFERS, LOCAL_COUNTS};
 
 type Resolved = HashMap<*const Node, Arc<Storage>, order::PtrHash>;
 
@@ -142,11 +140,26 @@ pub(crate) fn eval_submit(roots: &[&Array]) -> Result<EvalTicket> {
         return Ok(EvalTicket { batch: GpuBatch::new(), resolved: HashMap::default() });
     }
     let roots: HashSet<*const Node> = roots.iter().map(|r| r.ptr_id()).collect();
-    autorelease_pool(|| run_submit(None, order, &pos, &roots, EvalOptions::default()))
+    autorelease_pool(|| run_submit(None, order, &pos, &roots, EvalOptions::default(), SUBMIT_DISPATCHES))
 }
 
 /// [`eval_with`] on `ctx`'s kernels (`None`: the process context).
 pub(crate) fn eval_in(ctx: Option<&kernels::Context>, roots: &[&Array], opts: EvalOptions) -> Result<()> {
+    eval_in_with_submit(ctx, roots, opts, SUBMIT_DISPATCHES)
+}
+
+/// Evaluate `roots` without mid-graph `SUBMIT_DISPATCHES` command-buffer splits, keeping
+/// `BATCH_MAX_BYTES` and `BATCH_MAX_DISPATCHES` flush caps intact. Bit-identical to [`eval`].
+pub(crate) fn eval_single_cb(roots: &[&Array]) -> Result<()> {
+    eval_in_with_submit(None, roots, EvalOptions::default(), BATCH_MAX_DISPATCHES)
+}
+
+fn eval_in_with_submit(
+    ctx: Option<&kernels::Context>,
+    roots: &[&Array],
+    opts: EvalOptions,
+    submit_dispatches: usize,
+) -> Result<()> {
     timeline::mark("eval");
     let (order, pos) = order::ordered(roots);
     timeline::mark("ordered");
@@ -155,7 +168,7 @@ pub(crate) fn eval_in(ctx: Option<&kernels::Context>, roots: &[&Array], opts: Ev
     }
     let roots: HashSet<*const Node> = roots.iter().map(|r| r.ptr_id()).collect();
     autorelease_pool(|| {
-        let mut ticket = run_submit(ctx, order, &pos, &roots, opts)?;
+        let mut ticket = run_submit(ctx, order, &pos, &roots, opts, submit_dispatches)?;
         flush(&mut ticket.batch, &mut ticket.resolved)?;
         timeline::mark("flushed");
         Ok(())
@@ -189,7 +202,14 @@ fn storage_of(a: &Array, resolved: &Resolved) -> Result<Arc<Storage>> {
         .ok_or_else(|| Error::Internal("input used before it was evaluated".into()))
 }
 
-fn run_submit(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Positions, roots: &HashSet<*const Node>, opts: EvalOptions) -> Result<EvalTicket> {
+fn run_submit(
+    ctx: Option<&kernels::Context>,
+    order: Vec<Array>,
+    pos: &order::Positions,
+    roots: &HashSet<*const Node>,
+    opts: EvalOptions,
+    submit_dispatches: usize,
+) -> Result<EvalTicket> {
     let ctx = match ctx { Some(c) => c, None => crate::context()? };
     // Storage for nodes computed during this eval but not yet committed to Ready.
     let mut resolved: Resolved = HashMap::default();
@@ -222,7 +242,7 @@ fn run_submit(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Po
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush_oldest(&mut batch, &mut resolved)?;
                 }
-                batch.maybe_submit();
+                batch.maybe_submit(submit_dispatches);
             }
             let _ = (prim, inputs);
             continue; // computed by its region
@@ -406,7 +426,7 @@ fn run_submit(ctx: Option<&kernels::Context>, order: Vec<Array>, pos: &order::Po
                 if batch.bytes >= BATCH_MAX_BYTES || batch.dispatches >= BATCH_MAX_DISPATCHES {
                     flush_oldest(&mut batch, &mut resolved)?;
                 }
-                batch.maybe_submit();
+                batch.maybe_submit(submit_dispatches);
             }
             Device::Cpu => {
                 flush(&mut batch, &mut resolved)?;

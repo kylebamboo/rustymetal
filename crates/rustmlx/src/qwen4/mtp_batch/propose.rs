@@ -147,19 +147,18 @@ impl Qwen4MtpHead {
                     &commit_state,
                 )?;
 
-                // Evaluate all needed argmax / logits rows + committed state arrays in ONE `crate::eval`.
-                let mut gpu_argmax_rows: Vec<Option<Array>> = vec![None; step_slots.len()];
+                // Evaluate ONE multi-row argmax + committed state arrays in ONE `eval_single_cb`.
+                let gpu_argmax_all = match logits_opt.as_ref() {
+                    Some(lg) => Some(lg.try_argmax(-1)?),
+                    None => None,
+                };
+                let mut slot_lg_idx: Vec<Option<usize>> = vec![None; step_slots.len()];
                 let mut full_logit_rows: Vec<Option<Array>> = vec![None; step_slots.len()];
                 if let Some(ref lg) = logits_opt {
                     for (lg_i, &j) in logit_rows.iter().enumerate() {
-                        let row = lg.try_slice(0, lg_i, lg_i + 1)?;
-                        match plans[j] {
-                            DraftMaskPlan::Dormant => gpu_argmax_rows[j] = Some(row.try_argmax(-1)?),
-                            DraftMaskPlan::Multiple => {
-                                gpu_argmax_rows[j] = Some(row.try_argmax(-1)?);
-                                full_logit_rows[j] = Some(row);
-                            }
-                            DraftMaskPlan::Forced(_) => {}
+                        slot_lg_idx[j] = Some(lg_i);
+                        if matches!(plans[j], DraftMaskPlan::Multiple) {
+                            full_logit_rows[j] = Some(lg.try_slice(0, lg_i, lg_i + 1)?);
                         }
                     }
                 }
@@ -172,17 +171,18 @@ impl Qwen4MtpHead {
                         if !dead_end_flags[j] && step + 1 < k_per_slot[s] {
                             roots.push(&next_hcs[j]);
                         }
-                        if let Some(ref a) = gpu_argmax_rows[j] {
-                            roots.push(a);
-                        }
                         if let Some(ref r) = full_logit_rows[j] {
                             roots.push(r);
                         }
                     }
+                    if let Some(ref am) = gpu_argmax_all {
+                        roots.push(am);
+                    }
                     if !roots.is_empty() {
-                        crate::eval(&roots)?;
+                        crate::eval::eval_single_cb(&roots)?;
                     }
                 }
+                let argmax_bits = read_batched_argmax(gpu_argmax_all.as_ref(), logit_rows.len())?;
 
                 // Fast-path: accept GPU top-1 directly when grammar-legal (0 CPU logit scan);
                 // only scan CPU logits (in parallel when >= 2 slots miss) if top-1 is illegal.
@@ -194,9 +194,8 @@ impl Qwen4MtpHead {
                         && matches!(plans[j], DraftMaskPlan::Multiple)
                         && let Some(ref row) = full_logit_rows[j]
                     {
-                        if let Some(ref am) = gpu_argmax_rows[j]
-                            && let Ok(bits) = am.to_bits()
-                            && let Some(&top1) = bits.first()
+                        if let Some(lg_i) = slot_lg_idx[j]
+                            && let Some(&top1) = argmax_bits.get(lg_i)
                             && let Some((probe, _)) = probes[s].as_ref()
                             && probe.is_token_allowed(top1)
                         {
@@ -229,10 +228,12 @@ impl Qwen4MtpHead {
                     let next_tok = match plan {
                         DraftMaskPlan::Forced(t) => t,
                         DraftMaskPlan::Dormant => {
-                            let am = gpu_argmax_rows[j]
-                                .as_ref()
+                            let lg_i = slot_lg_idx[j]
                                 .ok_or_else(|| Error::Internal("missing draft argmax".into()))?;
-                            am.to_bits()?.first().copied().ok_or_else(|| Error::Internal("empty draft argmax".into()))?
+                            argmax_bits
+                                .get(lg_i)
+                                .copied()
+                                .ok_or_else(|| Error::Internal("empty draft argmax".into()))?
                         }
                         DraftMaskPlan::Multiple => {
                             if let Some(res_tok) = masked_toks[s].take() {
@@ -307,4 +308,86 @@ fn collect_mut_mtp_states<'a>(
         offset = idx + 1;
     }
     Ok(out)
+}
+
+fn read_batched_argmax(gpu_argmax_all: Option<&Array>, expected_rows: usize) -> Result<Vec<u32>> {
+    match gpu_argmax_all {
+        Some(am) => {
+            let bits = am.to_bits()?;
+            if bits.len() != expected_rows {
+                return Err(Error::Internal(format!(
+                    "draft argmax len {} != logit rows {expected_rows}",
+                    bits.len()
+                )));
+            }
+            Ok(bits)
+        }
+        None if expected_rows == 0 => Ok(Vec::new()),
+        None => Err(Error::Internal("missing draft argmax".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_batched_argmax;
+    use crate::eval::{LOCAL_COMMAND_BUFFERS, LOCAL_COUNTS, eval_single_cb};
+    use crate::{Array, Device, Dtype, Result};
+
+    #[test]
+    fn multi_row_argmax_single_cb_matches_per_row_bit_exact() -> Result<()> {
+        for (rows, vocab, want_dispatches) in [(4usize, 64usize, 1usize), (4, 2048 + 37, 2)] {
+            let mut vals = vec![-5.0f32; rows * vocab];
+            // Row 0: tie broken by smallest index; Row 1: +0.0 beats -0.0; Row 2: NaN wins first; Row 3: all -inf -> 0.
+            vals[7] = 3.25;
+            vals[vocab - 1] = 3.25;
+            for v in &mut vals[vocab..2 * vocab] {
+                *v = f32::NEG_INFINITY;
+            }
+            vals[vocab + 2] = -0.0;
+            vals[vocab + 9] = 0.0;
+            vals[2 * vocab + 5] = 10.0;
+            vals[2 * vocab + 11] = f32::NAN;
+            vals[2 * vocab + 19] = f32::NAN;
+            for v in &mut vals[3 * vocab..4 * vocab] {
+                *v = f32::NEG_INFINITY;
+            }
+            for dt in [Dtype::F32, Dtype::BF16] {
+                let lg = Array::from_slice(&vals, &[rows, vocab], Device::Gpu)?.try_astype(dt)?;
+                lg.eval()?;
+                // Per-row baseline
+                let per_row: Vec<Array> = (0..rows)
+                    .map(|r| lg.try_slice(0, r, r + 1)?.try_argmax(-1))
+                    .collect::<Result<_>>()?;
+                let per_refs: Vec<&Array> = per_row.iter().collect();
+                crate::eval(&per_refs)?;
+                let want: Vec<u32> = per_row
+                    .iter()
+                    .map(|a| Ok(a.to_bits()?[0]))
+                    .collect::<Result<_>>()?;
+
+                // Multi-row single-CB fast path
+                let am = lg.try_argmax(-1)?;
+                let (d0, cb0) = (LOCAL_COUNTS.with(|c| c.get()).0, LOCAL_COMMAND_BUFFERS.with(|c| c.get()));
+                eval_single_cb(&[&am])?;
+                let (d1, cb1) = (LOCAL_COUNTS.with(|c| c.get()).0, LOCAL_COMMAND_BUFFERS.with(|c| c.get()));
+                assert_eq!(cb1 - cb0, 1, "expected 1 CB for multi-row argmax");
+                assert_eq!(d1 - d0, want_dispatches, "multi-row argmax dispatches for ({rows}, {vocab}, {dt:?})");
+                let got = read_batched_argmax(Some(&am), rows)?;
+                assert_eq!(got, want, "0-ULP mismatch for ({rows}, {vocab}, {dt:?})");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_batched_argmax_checks_row_count() -> Result<()> {
+        assert!(read_batched_argmax(None, 0)?.is_empty());
+        assert!(read_batched_argmax(None, 1).is_err());
+        let lg = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2], Device::Gpu)?;
+        let am = lg.try_argmax(-1)?;
+        eval_single_cb(&[&am])?;
+        assert_eq!(read_batched_argmax(Some(&am), 2)?, vec![1, 1]);
+        assert!(read_batched_argmax(Some(&am), 3).is_err());
+        Ok(())
+    }
 }
