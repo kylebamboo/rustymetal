@@ -20,6 +20,9 @@ The facts behind this, with PEFT and Unsloth versions and source references, are
 2. Run: `rustmlx generate --adapter my-adapter <model> "<prompt>"`, or in code
    `rustmlx::lora::LoraAdapter::load_into("my-adapter", &mut model)?` (handles both plain LoRA
    and supported `modules_to_save`; plain `LoraAdapter::load` loads LoRA-only adapters).
+   On a dense float (`bf16`/`f16`/`f32`) base you can also merge the adapter into the weights at
+   load with `rustmlx generate --fuse-adapter my-adapter <dense-model> "<prompt>"` (or
+   the `generate` example's `fuse_adapter_into`, which is `load_into` then `merge_attached(model, None)`).
 
 What loads:
 - plain LoRA, rsLoRA, `rank_pattern` / `alpha_pattern` (module-name keys only, see

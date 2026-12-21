@@ -36,6 +36,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- `rustmlx generate --fuse-adapter DIR` loads a PEFT / Unsloth / rustmlx LoRA adapter and merges it into the dense float weights at load (`LoraAdapter::load_into` then `merge_attached(model, None)`): each weight keeps its dtype, `model.adapter` stays `None`, and quantised bases are refused fail-closed by the dense-float merge check. Refused beside `--adapter` or `--mtp K > 0`. Tests (`tests/lora_fuse.rs`) pin bit-identical output versus `--adapter` / a merged checkpoint, an `f32` row gap `<= 1e-5`, the CLI refusals, and the quantised-base refusal.
 - Mapped GGUF and safetensors weights are page-aligned mmap windows (`HostMem::map_file_range`), each at most `min(maxBufferLength, 16 GiB)` and cut so a tensor that fits never straddles a window. Views use buffer-local offsets, so a tensor past the first 16 GiB of a file stays in place instead of being copied.
 - Fast-tier gpt-oss MoE decode fuses `gate`/`up` expert biases + clamped `swiglu_oai` (`aux == 2`) and `down` expert bias (`aux == 1`) into `t1_moe_gguf_[bucket_]qmv[_act]` (Exact tier untouched); Inkling 2 decode (`t <= 4`) now routes onto split-K `t1_attn_rel_sink_decode` under `ExecMode::Fast`.
 - A GGUF file with `prism.hadamard.*` metadata (PrismML's Hadamard-folded weights, whose matmul inputs are rotated) is refused

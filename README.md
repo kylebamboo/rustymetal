@@ -101,6 +101,8 @@ rustmlx serve --port 8090 --slots 2 --ctx-size 32768 --alias local-llm model.ggu
 rustmlx lora-train --rank 16 --alpha 32 --lr 2e-4 --lr-schedule cosine --warmup-steps 10 \
   --steps 100 --data train.jsonl --out adapter model.gguf
 rustmlx generate --adapter adapter model.gguf "Hello!"
+# On a dense bf16/f16/f32 base, merge the adapter into the weights at load (no checkpoint written):
+rustmlx generate --fuse-adapter adapter bf16-model-dir "Hello!"
 
 # 3. Ordinary LoRA (dense bf16 safetensors) + merge into a standalone Hugging Face checkpoint
 rustmlx lora-train --rank 16 --alpha 32 --lr 2e-4 --lr-schedule cosine --warmup-steps 10 \
