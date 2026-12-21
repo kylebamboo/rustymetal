@@ -59,20 +59,30 @@ fn build_gather_indices(hkv: usize, cap: usize, keep: usize, dev: Device) -> Res
 }
 
 impl KvCache {
-    /// Shrink every attention layer's K and V stores to the minimum live row count
-    /// (`len` in full mode, `min(len, S + R)` in window mode), returning net Metal bytes released.
+    /// Shrink every standard attention layer's K and V stores (`KvCache::layers`) to the minimum
+    /// live row count (`len` in full mode, `min(len, S + R)` in window mode), returning net Metal
+    /// bytes released.
     ///
     /// Pure bit movement of stored rows `0 .. keep` (`docs/fp-contract/kvcache.md`): every later
     /// forward produces the exact same bits as on the unshrunk cache. Freed pre-shrink buffers
-    /// bypass `POOL` so released bytes leave the process immediately. Linear-attention states are
-    /// constant-size and untouched.
+    /// bypass `POOL` so released bytes leave the process immediately.
+    ///
+    /// Scope: shrinks only per-attention-layer K/V stores (`KvCache::layers`); MLA latent caches
+    /// (`mla_kv`) return [`Error::Unsupported`], while linear-attention states, Qwen4 QSA/MTP
+    /// stores, and Inkling2 conv stores are constant- or self-sized and untouched. Clears the
+    /// [`KvCache::reserve`] hint when `config().rows_at(reserve)` exceeds `keep`.
     pub fn shrink_to_fit(&mut self) -> Result<usize> {
         self.shrink_to(0)
     }
 
-    /// Shrink every attention layer's K and V stores to at most `rows` rows (clamped up to the
-    /// minimum live row count so no live row is ever dropped, and down to each layer's current
-    /// capacity), returning net Metal bytes released.
+    /// Shrink every standard attention layer's K and V stores (`KvCache::layers`) to at most
+    /// `rows` rows (clamped up to the minimum live row count so no live row is ever dropped, and
+    /// down to each layer's current capacity), returning net Metal bytes released.
+    ///
+    /// Scope: shrinks only per-attention-layer K/V stores (`KvCache::layers`); MLA latent caches
+    /// (`mla_kv`) return [`Error::Unsupported`], while linear-attention states, Qwen4 QSA/MTP
+    /// stores, and Inkling2 conv stores are constant- or self-sized and untouched. Clears the
+    /// [`KvCache::reserve`] hint when `config().rows_at(reserve) > want` (`want = max(rows, keep)`).
     ///
     /// Evaluates and commits one layer at a time so peak memory adds only one layer's shrunk pair
     /// plus the shared gather index buffer (`kvcache::shrink_peak_bytes`). If an allocation fails
@@ -82,6 +92,11 @@ impl KvCache {
         if self.poisoned {
             return Err(Error::Unsupported(
                 "this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into(),
+            ));
+        }
+        if self.mla_kv.iter().any(Option::is_some) {
+            return Err(Error::Unsupported(
+                "KV shrink: MLA latent KV cache (mla_kv) is not shrunk; shrink applies only to standard K/V stores in KvCache::layers".into(),
             ));
         }
         let min_keep = match self.config.max_rows() {
@@ -293,5 +308,51 @@ mod tests {
         cache.poisoned = true;
         let err = cache.shrink_to_fit().unwrap_err();
         assert!(format!("{err}").contains("poisoned") || format!("{err}").contains("inconsistent"), "{err}");
+    }
+
+    #[test]
+    fn mla_latent_cache_refuses_shrink_fail_closed_without_mutation() {
+        let _g = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+        const EXPECTED_MSG: &str = "KV shrink: MLA latent KV cache (mla_kv) is not shrunk; shrink applies only to standard K/V stores in KvCache::layers";
+        let mut cache = KvCache::new_mla_cache(2, Default::default());
+        let z0_vals: Vec<f32> = (0..5 * 16).map(|i| (i as f32) * 0.125 - 3.0).collect();
+        let z1_vals: Vec<f32> = (0..5 * 16).map(|i| (i as f32) * -0.25 + 1.5).collect();
+        let z0 = Array::from_slice(&z0_vals, &[1, 1, 5, 16], Device::Cpu).unwrap();
+        let z1 = Array::from_slice(&z1_vals, &[1, 1, 5, 16], Device::Cpu).unwrap();
+        let (_act0, up0) = cache.mla_append(0, &z0).unwrap();
+        let (_act1, up1) = cache.mla_append(1, &z1).unwrap();
+        cache.commit_mla(vec![Some(up0), Some(up1)], 5).unwrap();
+        cache.reserve(1024);
+
+        let cap_before = cache.capacity();
+        assert_eq!(cap_before, 256);
+        assert_eq!(cache.len(), 5);
+        let store0_shape = cache.mla_store(0).unwrap().shape().to_vec();
+        let store0_bits = cache.mla_store(0).unwrap().to_bits().unwrap();
+        let store1_bits = cache.mla_store(1).unwrap().to_bits().unwrap();
+
+        let err_fit = cache.shrink_to_fit().unwrap_err();
+        assert!(
+            matches!(&err_fit, Error::Unsupported(msg) if msg == EXPECTED_MSG),
+            "unexpected shrink_to_fit error: {err_fit:?}"
+        );
+        assert_eq!(cache.capacity(), cap_before);
+        assert_eq!(cache.len(), 5);
+        assert_eq!(cache.reserve_hint(), 1024);
+        assert_eq!(cache.mla_store(0).unwrap().shape(), store0_shape.as_slice());
+        assert_eq!(cache.mla_store(0).unwrap().to_bits().unwrap(), store0_bits);
+        assert_eq!(cache.mla_store(1).unwrap().to_bits().unwrap(), store1_bits);
+
+        let err_to = cache.shrink_to(16).unwrap_err();
+        assert!(
+            matches!(&err_to, Error::Unsupported(msg) if msg == EXPECTED_MSG),
+            "unexpected shrink_to error: {err_to:?}"
+        );
+        assert_eq!(cache.capacity(), cap_before);
+        assert_eq!(cache.len(), 5);
+        assert_eq!(cache.reserve_hint(), 1024);
+        assert_eq!(cache.mla_store(0).unwrap().shape(), store0_shape.as_slice());
+        assert_eq!(cache.mla_store(0).unwrap().to_bits().unwrap(), store0_bits);
+        assert_eq!(cache.mla_store(1).unwrap().to_bits().unwrap(), store1_bits);
     }
 }

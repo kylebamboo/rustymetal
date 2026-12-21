@@ -85,12 +85,16 @@ once: the old rows, the new rows and zero padding as one concatenation (bit copi
   `max(S, len - R) .. len` (the live ring window), the map `j → row(j)` is injective and covers every storage row
   `0 .. min(len, S + R)` with no unused row below that bound. Eviction does not leave a hole: it is the next write's
   slot.
-- **Shrink contract:** a shrink (`shrink_to_fit` / `shrink_to`) is pure bit movement of the stored rows `0 .. keep`
-  of each attention layer (`keep = len` in full mode, `keep = min(len, S + R)` in window mode; `shrink_to(rows)`
-  clamps `rows` up to `keep` and down to the layer's capacity; rows at or beyond `len` are never read before being
-  overwritten); every later forward on a shrunk cache gives the bits it gives on the unshrunk cache. Positions,
-  layout `(S, W, R)`, length, and linear-attention states are unchanged. GPU == CPU holds by construction via
-  bit-carrier `take_rows` (`b16`/`b32`).
+- **Shrink contract:** a shrink (`shrink_to_fit` / `shrink_to`) applies only to standard per-attention-layer K/V
+  stores (`KvCache::layers`; MLA latent caches `mla_kv` fail closed with `Error::Unsupported`) and is pure bit
+  movement of the stored rows `0 .. result_rows` of each populated layer, with `keep = len` in full mode,
+  `keep = min(len, S + R)` in window mode, and `result rows = min(max(rows, keep), layer capacity)`
+  (`shrink_to_fit()` passes `rows = 0`; any headroom rows `keep .. result_rows` are copied unchanged and never
+  observed by a forward before being overwritten). Bit-carrier `take_rows` (`b16`/`b32` raw indexed copy) preserves
+  all raw bit patterns verbatim (quiet/signaling NaN payloads, `±0`, subnormals, `±inf`, and packed `U32` quantised
+  words), so every later forward on a shrunk cache gives the exact same bits as on the unshrunk cache and GPU == CPU
+  holds by construction. Positions, layout `(S, W, R)`, length, linear-attention states, Qwen4 QSA/MTP stores, and
+  Inkling2 conv stores are unchanged.
 
 **Schedules (window mode; any schedule must give the bits above).**
 - Single query row (decode): three stages as the "Attention" decode schedule, reading keys through the map:
@@ -144,7 +148,7 @@ rows depend only on the cache contents and the query position:
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; paged or
 shared caches across sequences (PLAN_NEXT E).
 
-**Evidence:** `rustmlx/tests/kvcache.rs` and the `reference::kvcache` tests: KV quantise GPU == CPU ==
+**Evidence:** `rustmlx/tests/kvcache.rs`, `rustmlx/tests/kvcache_shrink.rs`, `rustmlx/tests/indexing.rs`, and the `reference::kvcache` tests: KV quantise GPU == CPU ==
 `reference::quant::quantize` (all dtypes, groups 32/64, bits 4/8, ±0, subnormals, constant groups, non-finite
 poison); KV attention GPU == CPU == a hand-written reference over the visible set, in every mode and dtype,
 single and multi-row, with the ring wrapped many times; window cache == full cache + window mask (decode, S = 0);
@@ -152,6 +156,6 @@ window ≥ length == full cache; quantised attention == attention over the dequa
 (with forced -0 chains and 0 · inf at invisible keys); chunked == one-shot
 prefill on synthetic models in every mode; split multi-row blocks == one block; a failed chunked call (a
 persistent OOM too) keeps the length and visible rows; a retry equals a fresh run; ring layouts one row too small for a
-multi-row call refused; measured growth/rollback-copy peaks == the estimate; bounded live buffers over 10k+ decode steps; the
+multi-row call refused; measured growth/rollback-copy peaks == the estimate; bounded live buffers over 10k+ decode steps; single-sequence ring no-hole property and shrink 0-ULP identity (`GPU == CPU == unshrunk`) across full, Q8, window/sinks, hybrid linear-attention, and rollback modes, with `POOL` bypass, peak-estimate bound, MLA fail-closed refusal, and 1000-step in-place write preservation (`rustmlx/tests/kvcache_shrink.rs`, `kvcache::shrink` unit tests); `take_rows` raw `U32`/`BF16` bit-pattern preservation including sNaN/qNaN payloads, `±0`, and subnormals (`rustmlx/tests/indexing.rs`); the
 mutation checks listed there.
 
