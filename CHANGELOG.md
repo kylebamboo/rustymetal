@@ -38,6 +38,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 - Fixed catastrophic cancellation on massive activations over zero weights in the T1 interleaved `Q4_K`, `Q5_K`, and `Q6_K` decode kernels (`gguf_q4k_t1.metal`, `gguf_q5k_t1.metal`, `gguf_q6k_t1.metal`), reducing max relative error from `1.6e-5..3.2e-5` to `~2.1e-8..2.6e-8` (T2 untouched).
 - Fixed `fast_rel_sink.rs` decode vector-load alignment gate to check `EPT = D / 32` (`2/4/8`-element alignment for `D = 64/128/256`) and row-major `q`/`rt`, and dropped its unnecessary `simdgroup_f16_f32` gate on the `simd_sum`-only decode path.
+- Single-model `serve` shutdown now fails the requests active on a slot with `503 server is shutting down` instead of dropping their reply channel and mapping to `500` (`scheduler channel closed unexpectedly`); it matches the router coordinator's shutdown path. Tests: `tests/serve_shutdown.rs` (`shutdown_answers_active_slot_with_503_never_500`, and the queued-jobs test now covers the active request).
 
 ## [0.4.0] - 2026-12-20
 
