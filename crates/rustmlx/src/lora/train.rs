@@ -6,14 +6,37 @@ use crate::nn::{Linear, LlamaModel};
 use crate::optim::AdamW;
 use crate::array::NodeIds;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::Ordering;
 
 /// Target rows per checkpointed vocabulary cross-entropy chunk (`docs/FP_CONTRACT_CHUNKED_LOSS.md`).
 pub const LOSS_CHUNK_ROWS: usize = 128;
 
-/// Test override for [`LOSS_CHUNK_ROWS`] (0 = default 128).
+thread_local! {
+    static LOSS_CHUNK_ROWS_FORCE_TLS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Test override for [`LOSS_CHUNK_ROWS`] (0 = default 128), scoped to the calling thread so
+/// tests running in parallel in one binary cannot observe another test's override.
 #[doc(hidden)]
-pub static LOSS_CHUNK_ROWS_FORCE: AtomicUsize = AtomicUsize::new(0);
+pub static LOSS_CHUNK_ROWS_FORCE: LossChunkRowsForce = LossChunkRowsForce(());
+
+/// Handle for the thread-local [`LOSS_CHUNK_ROWS_FORCE`] override; keeps the `store(value,
+/// Ordering)` / `load(Ordering)` call shape of the former process-wide atomic.
+#[doc(hidden)]
+pub struct LossChunkRowsForce(());
+
+impl LossChunkRowsForce {
+    /// Set this thread's override (the ordering argument is accepted for call-site compatibility).
+    pub fn store(&self, rows: usize, _order: Ordering) {
+        LOSS_CHUNK_ROWS_FORCE_TLS.with(|c| c.set(rows));
+    }
+
+    /// This thread's override (`0` = use [`LOSS_CHUNK_ROWS`]).
+    pub fn load(&self, _order: Ordering) -> usize {
+        LOSS_CHUNK_ROWS_FORCE_TLS.with(|c| c.get())
+    }
+}
 
 fn clone_linear(l: &Linear) -> Linear {
     match l {
@@ -548,7 +571,15 @@ impl LoraTrainer {
             .zip(&t.saved_dtypes)
             .map(|(m, &dt)| if dt == Dtype::F32 { Ok(m.clone()) } else { m.try_astype(dt)?.try_contiguous() })
             .collect::<Result<_>>()?;
-        let mut all: Vec<&Array> = new_lora.iter().chain(&new_saved_masters).chain(&new_model_ws).collect();
+        // Reverse (deepest-layer-first) root order: `eval::order::depth_first` pops `roots[0]`
+        // first, so evaluating layer `L-1`'s update first lets each checkpoint replay be freed
+        // before the next layer's replay is traced (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+        let mut all: Vec<&Array> = new_lora
+            .iter()
+            .rev()
+            .chain(new_saved_masters.iter().rev())
+            .chain(new_model_ws.iter().rev())
+            .collect();
         all.extend([loss, &norm]);
         all.extend(opt.state());
         crate::eval(&all)?;
@@ -621,7 +652,9 @@ impl LoraTrainer {
                 Accum { grads, nll_sum: a.nll_sum.try_binary(&s, BinaryOp::Add)?, targets: a.targets + batch.targets(), micro_batches: a.micro_batches + 1, params: a.params.clone() }
             }
         };
-        let mut all: Vec<&Array> = next.grads.iter().collect();
+        // Reverse (deepest-layer-first) root order so each layer's checkpoint replay is
+        // evaluated and freed before the next (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+        let mut all: Vec<&Array> = next.grads.iter().rev().collect();
         all.push(&next.nll_sum);
         crate::eval(&all)?;
         self.accum = Some(next);

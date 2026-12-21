@@ -7,12 +7,13 @@
 use super::loss::*;
 use super::*;
 use crate::grad::value_and_grad;
-use crate::lora::{LoraAdapter, LoraConfig, target_nlls};
+use crate::lora::{LOSS_CHUNK_ROWS_FORCE, LoraAdapter, LoraConfig, target_nlls};
 use crate::nn::{Config, LlamaModel, Weights};
 use crate::{Array, Device, Dtype, json};
 use reference::rng::Rng;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 const V: usize = 64;
 const D: usize = 32;
@@ -91,83 +92,119 @@ fn joint_nll_sums(
     Ok((nll_w, nll_l))
 }
 
-#[test]
-fn dpo_sequential_pair_grad_zero_ulp_vs_joint() {
+/// One `(objective, dropout, device)` snapshot of the sequential-vs-joint backward check: loss
+/// sum, rewards, and every LoRA leaf gradient as bits; asserts the two schedules agree 0-ULP.
+fn dpo_seq_vs_joint_snap(tag: &str, dev: Device, cfg: &DpoConfig, dropout: f64, seed_off: usize) -> (String, Vec<u32>) {
     let pair1 = PreferencePair::new(3, vec![1, 5, 9, 12, 18, 22], vec![1, 5, 9, 31, 44, 50, 55, 60]).unwrap();
     let pair2 = PreferencePair::new(2, vec![2, 8, 14, 19, 25, 27, 30], vec![2, 8, 41, 49]).unwrap();
     let batch = PreferenceBatch::new(vec![pair1, pair2], 0).unwrap();
-    let cfgs = [DpoConfig::dpo(0.2), DpoConfig::simpo(2.0, 0.5), DpoConfig::orpo(0.25)];
+    let label = format!("{tag} {dev:?} {:?} dropout={dropout}", cfg.kind);
+    let mut m = build_pref_model(dev);
+    let lcfg = LoraConfig { r: 4, alpha: 8.0, dropout, seed: 41 + seed_off as u64, ..LoraConfig::all_linear() };
+    LoraAdapter::new(&m, lcfg).unwrap().install_into(&mut m).unwrap();
+    let refs = if cfg.kind == PreferenceLossKind::Dpo {
+        Some(ref_pair_nll_sums(&mut m, &batch).unwrap())
+    } else {
+        None
+    };
+    let ref_nlls = refs.as_ref().map(|(w, l)| (w, l));
+    // `None` (public `preference_batch_loss` path) and `Some((step, mb))` (trainer path, with a
+    // non-zero step and micro-batch index so the chosen/rejected Philox keys `mb*2` / `mb*2 + 1`
+    // are exercised).
+    let dctx = if dropout == 0.0 { None } else { Some((5u32, 2u32)) };
+    let leaves = m.adapter.as_ref().unwrap().params();
 
+    let rw_seq = RefCell::new(None);
+    let (l_seq, g_seq) = value_and_grad(
+        |_| {
+            let (lsum, rw, rl) = preference_loss_terms(&m, &batch, cfg, ref_nlls, dctx)?;
+            *rw_seq.borrow_mut() = Some((rw, rl));
+            Ok(lsum)
+        },
+        &leaves,
+    )
+    .unwrap();
+
+    let rw_joint = RefCell::new(None);
+    let (l_joint, g_joint) = value_and_grad(
+        |_| {
+            let (nll_w, nll_l) = joint_nll_sums(&m, &batch, dctx)?;
+            let (lsum, rw, rl) = terms_from_nlls(&m, &batch, cfg, ref_nlls, &nll_w, &nll_l)?;
+            *rw_joint.borrow_mut() = Some((rw, rl));
+            Ok(lsum)
+        },
+        &leaves,
+    )
+    .unwrap();
+
+    assert_eq!(l_seq.to_bits().unwrap(), l_joint.to_bits().unwrap(), "{label}: loss sum != joint");
+    let (rw_s, rl_s) = rw_seq.into_inner().unwrap();
+    let (rw_j, rl_j) = rw_joint.into_inner().unwrap();
+    assert_eq!(rw_s.to_bits().unwrap(), rw_j.to_bits().unwrap(), "{label}: chosen rewards != joint");
+    assert_eq!(rl_s.to_bits().unwrap(), rl_j.to_bits().unwrap(), "{label}: rejected rewards != joint");
+    assert_eq!(g_seq.len(), g_joint.len(), "{label}: gradient leaf count");
+    assert!(g_seq.len() >= 16, "{label}: expected all LoRA leaves, got {}", g_seq.len());
+    assert!(
+        g_seq.iter().any(|g| g.to_vec().unwrap().iter().any(|&v| v != 0.0)),
+        "{label}: all gradients are zero"
+    );
+    let mut out: Vec<u32> = Vec::new();
+    out.extend(l_seq.to_bits().unwrap());
+    out.extend(rw_s.to_bits().unwrap());
+    out.extend(rl_s.to_bits().unwrap());
+    for (i, (a, b)) in g_seq.iter().zip(&g_joint).enumerate() {
+        let (ga, gb) = (a.to_bits().unwrap(), b.to_bits().unwrap());
+        assert_eq!(ga, gb, "{label}: gradient {i} != joint");
+        out.extend(ga);
+    }
+    (label, out)
+}
+
+fn dpo_seq_vs_joint_gpu_cpu(tag: &str) {
+    let cfgs = [DpoConfig::dpo(0.2), DpoConfig::simpo(2.0, 0.5), DpoConfig::orpo(0.25)];
     let mut per_device = Vec::new();
     for dev in [Device::Gpu, Device::Cpu] {
         let mut snaps: Vec<(String, Vec<u32>)> = Vec::new();
         for (ci, cfg) in cfgs.iter().enumerate() {
-            for (di, &dropout) in [0.0f64, 0.1].iter().enumerate() {
-                let label = format!("{dev:?} {:?} dropout={dropout}", cfg.kind);
-                let mut m = build_pref_model(dev);
-                let lcfg = LoraConfig { r: 4, alpha: 8.0, dropout, seed: 41 + ci as u64, ..LoraConfig::all_linear() };
-                LoraAdapter::new(&m, lcfg).unwrap().install_into(&mut m).unwrap();
-                let refs = if cfg.kind == PreferenceLossKind::Dpo {
-                    Some(ref_pair_nll_sums(&mut m, &batch).unwrap())
-                } else {
-                    None
-                };
-                let ref_nlls = refs.as_ref().map(|(w, l)| (w, l));
-                // `None` (public `preference_batch_loss` path) and `Some((step, mb))` (trainer path,
-                // with a non-zero step and micro-batch index so the chosen/rejected Philox keys
-                // `mb*2` / `mb*2 + 1` are exercised).
-                let dctx = if di == 0 { None } else { Some((5u32, 2u32)) };
-                let leaves = m.adapter.as_ref().unwrap().params();
-
-                let rw_seq = RefCell::new(None);
-                let (l_seq, g_seq) = value_and_grad(
-                    |_| {
-                        let (lsum, rw, rl) = preference_loss_terms(&m, &batch, cfg, ref_nlls, dctx)?;
-                        *rw_seq.borrow_mut() = Some((rw, rl));
-                        Ok(lsum)
-                    },
-                    &leaves,
-                )
-                .unwrap();
-
-                let rw_joint = RefCell::new(None);
-                let (l_joint, g_joint) = value_and_grad(
-                    |_| {
-                        let (nll_w, nll_l) = joint_nll_sums(&m, &batch, dctx)?;
-                        let (lsum, rw, rl) = terms_from_nlls(&m, &batch, cfg, ref_nlls, &nll_w, &nll_l)?;
-                        *rw_joint.borrow_mut() = Some((rw, rl));
-                        Ok(lsum)
-                    },
-                    &leaves,
-                )
-                .unwrap();
-
-                assert_eq!(l_seq.to_bits().unwrap(), l_joint.to_bits().unwrap(), "{label}: loss sum != joint");
-                let (rw_s, rl_s) = rw_seq.into_inner().unwrap();
-                let (rw_j, rl_j) = rw_joint.into_inner().unwrap();
-                assert_eq!(rw_s.to_bits().unwrap(), rw_j.to_bits().unwrap(), "{label}: chosen rewards != joint");
-                assert_eq!(rl_s.to_bits().unwrap(), rl_j.to_bits().unwrap(), "{label}: rejected rewards != joint");
-                assert_eq!(g_seq.len(), g_joint.len(), "{label}: gradient leaf count");
-                assert!(g_seq.len() >= 16, "{label}: expected all LoRA leaves, got {}", g_seq.len());
-                assert!(
-                    g_seq.iter().any(|g| g.to_vec().unwrap().iter().any(|&v| v != 0.0)),
-                    "{label}: all gradients are zero"
-                );
-                let mut bits: Vec<u32> = Vec::new();
-                bits.extend(l_seq.to_bits().unwrap());
-                bits.extend(rw_s.to_bits().unwrap());
-                bits.extend(rl_s.to_bits().unwrap());
-                for (i, (a, b)) in g_seq.iter().zip(&g_joint).enumerate() {
-                    let (ga, gb) = (a.to_bits().unwrap(), b.to_bits().unwrap());
-                    assert_eq!(ga, gb, "{label}: gradient {i} != joint");
-                    bits.extend(ga);
-                }
-                snaps.push((label, bits));
+            for dropout in [0.0f64, 0.1] {
+                snaps.push(dpo_seq_vs_joint_snap(tag, dev, cfg, dropout, ci));
             }
         }
         per_device.push(snaps);
     }
     for ((la, ba), (lb, bb)) in per_device[0].iter().zip(&per_device[1]) {
-        assert_eq!(ba, bb, "{la} vs {lb}: sequential DPO backward GPU != CPU");
+        assert_eq!(ba, bb, "{la} vs {lb}: {tag} sequential DPO backward GPU != CPU");
     }
+}
+
+#[test]
+fn dpo_sequential_pair_grad_zero_ulp_vs_joint() {
+    dpo_seq_vs_joint_gpu_cpu("default");
+}
+
+struct ChunkForceGuard;
+
+impl ChunkForceGuard {
+    fn set(rows: usize) -> Self {
+        LOSS_CHUNK_ROWS_FORCE.store(rows, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ChunkForceGuard {
+    fn drop(&mut self) {
+        LOSS_CHUNK_ROWS_FORCE.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Forced small-chunk variant (`LOSS_CHUNK_ROWS_FORCE = 5`): the batch above has 8 chosen and 7
+/// rejected target rows, all below the default `LOSS_CHUNK_ROWS = 128`, so the chunked
+/// cross-entropy macro-node would otherwise never be built. With 5 rows per chunk the sequential
+/// passes split chosen as `5 + 3` and rejected as `5 + 2` while the joint concatenation splits as
+/// `5 + 5 + 5` (chunk boundaries misaligned across the two sequences); sequential and joint must
+/// still agree 0-ULP on loss, rewards, and every gradient, `GPU == CPU`.
+#[test]
+fn dpo_sequential_pair_grad_forced_small_chunk_zero_ulp_vs_joint() {
+    let _g = ChunkForceGuard::set(5);
+    dpo_seq_vs_joint_gpu_cpu("chunk=5");
 }

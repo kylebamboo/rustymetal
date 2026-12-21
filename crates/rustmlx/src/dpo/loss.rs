@@ -101,6 +101,33 @@ pub(super) fn sum_segments(nlls: &Array, start: usize, counts: &[usize]) -> Resu
     }
 }
 
+/// One sequence side's per-example completion NLL sums (`F32 [B]`): hidden states through the
+/// active adapter's dropout slot (`(step, mb*2)` for chosen, `(step, mb*2+1)` for rejected), the
+/// chunked cross-entropy [`target_nlls`], and per-example segment sums. Shared by
+/// [`pair_nll_sums`] and the sequential checkpointed DPO backward
+/// (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §4).
+pub(crate) fn side_nll_sums(
+    model: &LlamaModel,
+    batch: &PreferenceBatch,
+    chosen: bool,
+    dropout_ctx: Option<(u32, u32)>,
+) -> Result<Array> {
+    let (seq, counts, slot) = if chosen {
+        (&batch.chosen, &batch.chosen_counts, 0u32)
+    } else {
+        (&batch.rejected, &batch.rejected_counts, 1u32)
+    };
+    let (x, ids) = {
+        let _g = match (model.adapter.as_ref(), dropout_ctx) {
+            (Some(ad), Some((step, mb))) => Some(ad.dropout_guard(step, mb.saturating_mul(2).saturating_add(slot))?),
+            _ => None,
+        };
+        gather_batch_hidden(model, seq)?
+    };
+    let nlls = target_nlls(model, &x, &ids)?;
+    sum_segments(&nlls, 0, counts)
+}
+
 /// Compute per-example completion NLL sums `(nll_w, nll_l)` (`F32 [B]` each) by sequential
 /// chosen-then-rejected checkpointed `target_nlls` passes: each sequence owns its chunked
 /// cross-entropy macro-node, so only one sequence's head-row graph is live during backward
@@ -110,24 +137,8 @@ pub(crate) fn pair_nll_sums(
     batch: &PreferenceBatch,
     dropout_ctx: Option<(u32, u32)>,
 ) -> Result<(Array, Array)> {
-    let (x_w, ids_w) = {
-        let _g = match (model.adapter.as_ref(), dropout_ctx) {
-            (Some(ad), Some((step, mb))) => Some(ad.dropout_guard(step, mb.saturating_mul(2))?),
-            _ => None,
-        };
-        gather_batch_hidden(model, &batch.chosen)?
-    };
-    let nlls_w = target_nlls(model, &x_w, &ids_w)?;
-    let nll_w = sum_segments(&nlls_w, 0, &batch.chosen_counts)?;
-    let (x_l, ids_l) = {
-        let _g = match (model.adapter.as_ref(), dropout_ctx) {
-            (Some(ad), Some((step, mb))) => Some(ad.dropout_guard(step, mb.saturating_mul(2).saturating_add(1))?),
-            _ => None,
-        };
-        gather_batch_hidden(model, &batch.rejected)?
-    };
-    let nlls_l = target_nlls(model, &x_l, &ids_l)?;
-    let nll_l = sum_segments(&nlls_l, 0, &batch.rejected_counts)?;
+    let nll_w = side_nll_sums(model, batch, true, dropout_ctx)?;
+    let nll_l = side_nll_sums(model, batch, false, dropout_ctx)?;
     Ok((nll_w, nll_l))
 }
 

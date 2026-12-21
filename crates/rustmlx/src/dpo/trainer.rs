@@ -1,9 +1,9 @@
 //! `DpoTrainer`: deterministic AdamW (with optional LoRA+) over LoRA / QLoRA / DoRA / QDoRA / IA³
 //! adapters for DPO, SimPO, and ORPO preference optimization (`docs/FP_CONTRACT_DPO.md`).
 
-use super::loss::{preference_loss_terms, ref_pair_nll_sums};
+use super::loss::{pair_nll_sums, preference_loss_terms, ref_pair_nll_sums, side_nll_sums, terms_from_nlls};
 use super::{DpoConfig, DpoStepStats, PreferenceBatch, PreferenceLossKind, PreferencePair};
-use crate::grad::value_and_grad;
+use crate::grad::{value_and_grad, vjp};
 use crate::lora::{Trainable, leaf_ids, scalar_value, trainable, widen_saved_grads};
 use crate::nn::LlamaModel;
 use crate::optim::AdamW;
@@ -184,7 +184,15 @@ impl DpoTrainer {
             .zip(&t.saved_dtypes)
             .map(|(m, &dt)| if dt == Dtype::F32 { Ok(m.clone()) } else { m.try_astype(dt)?.try_contiguous() })
             .collect::<Result<_>>()?;
-        let mut all: Vec<&Array> = new_lora.iter().chain(&new_saved_masters).chain(&new_model_ws).collect();
+        // Reverse (deepest-layer-first) root order: `eval::order::depth_first` pops `roots[0]`
+        // first, so each layer's checkpoint replay is evaluated and freed before the next
+        // (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+        let mut all: Vec<&Array> = new_lora
+            .iter()
+            .rev()
+            .chain(new_saved_masters.iter().rev())
+            .chain(new_model_ws.iter().rev())
+            .collect();
         all.extend([loss, &norm]);
         all.extend(opt.state());
         crate::eval(&all)?;
@@ -282,6 +290,53 @@ impl DpoTrainer {
         let rewards_slot: RefCell<Option<(Array, Array)>> = RefCell::new(None);
         let cfg = self.config;
         let step = self.dropout_step;
+        if model.checkpoint_every > 0 {
+            // Sequential checkpointed backward (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §4):
+            // (a) forward-only NLL sums (no boundaries saved), (b) scalar-only objective backward
+            // for `(g_w, g_l)` (`F32 [B]` each), (c) chosen `vjp` with `g_w` evaluated deepest-layer
+            // first (drops the chosen boundaries), (d) rejected `vjp` with `g_l`, summing in the
+            // same leaf add order as `grad.rs::backward` (0-ULP vs the joint path).
+            let (nll_w, nll_l) = pair_nll_sums(model, batch, Some((step, mb_idx)))?;
+            crate::eval(&[&nll_w, &nll_l])?;
+            let (loss_sum, d_nlls) = value_and_grad(
+                |p| {
+                    let ref_pair = refs.as_ref().map(|(w, l)| (w, l));
+                    let (lsum, rw, rl) = terms_from_nlls(model, batch, &cfg, ref_pair, &p[0], &p[1])?;
+                    *rewards_slot.borrow_mut() = Some((rw, rl));
+                    Ok(lsum)
+                },
+                &[nll_w.clone(), nll_l.clone()],
+            )?;
+            let (rw, rl) = rewards_slot
+                .into_inner()
+                .ok_or_else(|| Error::Internal("preference_loss_terms did not record rewards".into()))?;
+            crate::eval(&[&loss_sum, &d_nlls[0], &d_nlls[1], &rw, &rl])?;
+            let (_, grads_w) = vjp(
+                |_| Ok(vec![side_nll_sums(model, batch, true, Some((step, mb_idx)))?]),
+                &t.leaves,
+                std::slice::from_ref(&d_nlls[0]),
+            )?;
+            {
+                let roots: Vec<&Array> = grads_w.iter().rev().collect();
+                crate::eval(&roots)?;
+            }
+            let (_, grads_l) = vjp(
+                |_| Ok(vec![side_nll_sums(model, batch, false, Some((step, mb_idx)))?]),
+                &t.leaves,
+                std::slice::from_ref(&d_nlls[1]),
+            )?;
+            let grads = grads_l
+                .iter()
+                .zip(&grads_w)
+                .map(|(l, w)| l.try_binary(w, BinaryOp::Add))
+                .collect::<Result<Vec<_>>>()?;
+            {
+                let roots: Vec<&Array> = grads.iter().rev().collect();
+                crate::eval(&roots)?;
+            }
+            let grads = widen_saved_grads(grads, t.n_lora)?;
+            return Ok((loss_sum, grads, rw, rl));
+        }
         let (loss_sum, grads) = value_and_grad(
             |_| {
                 let ref_pair = refs.as_ref().map(|(w, l)| (w, l));
@@ -388,7 +443,9 @@ impl DpoTrainer {
                 params: a.params.clone(),
             },
         };
-        let mut to_eval: Vec<&Array> = next.grads.iter().collect();
+        // Reverse (deepest-layer-first) root order so each layer's checkpoint replay is
+        // evaluated and freed before the next (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+        let mut to_eval: Vec<&Array> = next.grads.iter().rev().collect();
         to_eval.extend([&next.loss_sum, &rw, &rl]);
         crate::eval(&to_eval)?;
         let (rw_v, rl_v) = (rw.to_vec()?, rl.to_vec()?);

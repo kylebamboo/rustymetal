@@ -1,6 +1,24 @@
 use super::*;
+use rustmlx::lora::LOSS_CHUNK_ROWS_FORCE;
+use std::sync::atomic::Ordering;
 
 // ---- batches with right padding, gradient accumulation ---------------------------------------
+
+/// Sets [`LOSS_CHUNK_ROWS_FORCE`] for one test body and restores the default (`0`) on drop.
+struct ChunkForceGuard;
+
+impl ChunkForceGuard {
+    fn set(rows: usize) -> Self {
+        LOSS_CHUNK_ROWS_FORCE.store(rows, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ChunkForceGuard {
+    fn drop(&mut self) {
+        LOSS_CHUNK_ROWS_FORCE.store(0, Ordering::Relaxed);
+    }
+}
 
 /// `n` tokens of the stream `x[t+1] = (5 x[t] + 3) mod V` from `start` (learnable).
 fn lcg_seq(start: u32, n: usize) -> Vec<u32> {
@@ -372,10 +390,13 @@ fn accumulation_rejects_changed_weights() {
 /// (four `accumulate` calls of one sequence) vs `1x4` (one `accumulate` call of the
 /// four-sequence batch). Equal-length sequences are asserted 0-ULP bit-identical on the **loss**
 /// and within the documented bounded ULP band on the gradients (`GPU == CPU` both schedules);
-/// ragged sequences are asserted against the same bounded band on loss and gradients.
+/// ragged sequences are asserted against the same bounded band on loss and gradients. Each
+/// section runs with the default `LOSS_CHUNK_ROWS = 128` (never crossed by these batches) and
+/// with `LOSS_CHUNK_ROWS_FORCE = 4` so the chunked cross-entropy macro-node is exercised.
 #[test]
 fn grad_accum_4x1_vs_1x4_equal_length_zero_ulp_and_ragged_bounded_band() {
-    let accum = |k: Kind, dev: Device, seqs: &[(Vec<u32>, Vec<bool>)], split: bool| -> (Array, Vec<Array>) {
+    let accum = |k: Kind, dev: Device, seqs: &[(Vec<u32>, Vec<bool>)], split: bool, chunk: usize| -> (Array, Vec<Array>) {
+        let _g = ChunkForceGuard::set(chunk);
         let mut m = build(k, dev);
         m.adapter = Some(LoraAdapter::new(&m, all_modules()).unwrap());
         randomise_b(&mut m, 12, 0.05);
@@ -430,28 +451,36 @@ fn grad_accum_4x1_vs_1x4_equal_length_zero_ulp_and_ragged_bounded_band() {
     // chunk boundaries); gradients are within the documented band (the `Prim::Matmul` backward
     // reduces `dW = a^T g` over all `M = 4w` rows in one kernel for `1x4` vs four `w`-row kernels
     // summed in accumulation order). Both schedules are also `GPU == CPU` bit-identical.
-    for k in [Kind::DenseF32, Kind::Mlx4] {
-        let seqs = ragged(&[17, 17, 17, 17]);
-        let mut per_dev = vec![];
-        for dev in [Device::Gpu, Device::Cpu] {
-            let (l_split, g_split) = accum(k, dev, &seqs, true);
-            let (l_batch, g_batch) = accum(k, dev, &seqs, false);
-            assert_eq!(bits(&l_split), bits(&l_batch), "{k:?} {dev:?}: equal-length 4x1 loss != 1x4 (0-ULP)");
-            check_band(k, dev, "equal-length", &l_split, &g_split, &l_batch, &g_batch);
-            per_dev.push((snapshot(&l_split, &g_split), snapshot(&l_batch, &g_batch)));
+    for chunk in [0usize, 4] {
+        for k in [Kind::DenseF32, Kind::Mlx4] {
+            let seqs = ragged(&[17, 17, 17, 17]);
+            let mut per_dev = vec![];
+            for dev in [Device::Gpu, Device::Cpu] {
+                let (l_split, g_split) = accum(k, dev, &seqs, true, chunk);
+                let (l_batch, g_batch) = accum(k, dev, &seqs, false, chunk);
+                assert_eq!(
+                    bits(&l_split),
+                    bits(&l_batch),
+                    "{k:?} {dev:?} chunk={chunk}: equal-length 4x1 loss != 1x4 (0-ULP)"
+                );
+                check_band(k, dev, &format!("equal-length chunk={chunk}"), &l_split, &g_split, &l_batch, &g_batch);
+                per_dev.push((snapshot(&l_split, &g_split), snapshot(&l_batch, &g_batch)));
+            }
+            assert_eq!(per_dev[0].0, per_dev[1].0, "{k:?} chunk={chunk}: equal-length 4x1 GPU != CPU");
+            assert_eq!(per_dev[0].1, per_dev[1].1, "{k:?} chunk={chunk}: equal-length 1x4 GPU != CPU");
         }
-        assert_eq!(per_dev[0].0, per_dev[1].0, "{k:?}: equal-length 4x1 GPU != CPU");
-        assert_eq!(per_dev[0].1, per_dev[1].1, "{k:?}: equal-length 1x4 GPU != CPU");
     }
 
     // Ragged sequences: documented bounded ULP band on loss and every gradient (never 0-ULP),
-    // both dtypes, GPU and CPU.
+    // both dtypes, GPU and CPU, default and forced-4 chunking.
     let seqs = ragged(&[14, 9, 17, 6]);
-    for k in [Kind::DenseF32, Kind::Mlx4] {
-        for dev in [Device::Gpu, Device::Cpu] {
-            let (l_split, g_split) = accum(k, dev, &seqs, true);
-            let (l_batch, g_batch) = accum(k, dev, &seqs, false);
-            check_band(k, dev, "ragged", &l_split, &g_split, &l_batch, &g_batch);
+    for chunk in [0usize, 4] {
+        for k in [Kind::DenseF32, Kind::Mlx4] {
+            for dev in [Device::Gpu, Device::Cpu] {
+                let (l_split, g_split) = accum(k, dev, &seqs, true, chunk);
+                let (l_batch, g_batch) = accum(k, dev, &seqs, false, chunk);
+                check_band(k, dev, &format!("ragged chunk={chunk}"), &l_split, &g_split, &l_batch, &g_batch);
+            }
         }
     }
 }

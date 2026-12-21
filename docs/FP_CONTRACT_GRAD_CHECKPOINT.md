@@ -24,6 +24,8 @@ Gemma 4 (`gemma4.rs`), Muse-Glimmer (`muse.rs`), and the generic `LlamaModel::hi
 - the forward runs **without a KV cache** (`cache.is_none()`, i.e. a training forward);
 - reverse-mode autodiff is tracing (`grad::is_tracing()`, so inference never pays for it);
 - `checkpoint_every > 0`;
+- the model has an installed adapter (`model.adapter.is_some()` — chunks register only adapter
+  leaves, so a base-weight gradient would otherwise be dropped);
 - the model's adapter is the model-owned one (`ActiveAdapter::Model`/`None`, never
   `ActiveAdapter::Shared` — a shared/override adapter has no checkpoint leaf map);
 - for Gemma 4 and Muse-Glimmer: no residual tap (`tap.is_none()`); for the generic loop:
@@ -53,6 +55,20 @@ contiguous groups `[lo, hi)` with `hi = min(lo + N, n)`:
    - otherwise it restores the captured **Philox `DropoutCtx`** (`DropoutCtx::snapshot()` at
      registration time, `DropoutCtx::restore()` at replay time), replays the chunk with
      `grad::vjp(|p| Ok(vec![replay(p[0])]), &captured_inputs, &[g])`, and returns every cotangent.
+
+**Precondition — `ExecMode::Exact`.** Reverse-mode autodiff only runs under `ExecMode::Exact`:
+every fast-domain prim returns `Error::Unsupported("autodiff requires ExecMode::Exact (T2)")`
+(`grad.rs`), so the checkpointed graph never mixes with fast-domain fusions. `replay_snapshot`
+also clears `checkpoint_every` to `0` defensively (replays are forward-only, never traced).
+
+**Root order (deepest-layer-first).** `eval::order::depth_first` pops `roots[0]` first, so the
+trainers pass gradient and parameter-update roots to `crate::eval` in **reverse** order —
+`new_lora.iter().rev().chain(new_saved_masters.iter().rev()).chain(new_model_ws.iter().rev())`
+and `next.grads.iter().rev()` in `LoraTrainer::{update, accumulate}` and
+`DpoTrainer::{update, accumulate_inner}`. Root order changes only evaluation order, never a bit
+(no arithmetic is reordered): each layer's checkpoint replay is evaluated and its replayed
+activations freed before the next layer's replay begins, instead of DFS visiting layer `0` first
+and keeping all `L` layers' replayed inputs and cotangents live simultaneously.
 
 **0-ULP invariant.** `checkpoint_every = 1` and `2` produce bit-identical loss and gradients to
 `checkpoint_every = 0` (GPU and CPU, `dropout = 0.0` and `dropout > 0.0`). Because the chunk replay
@@ -125,8 +141,9 @@ where `attention_chunk_forward` is the `unfused_attention` graph over the sliced
   - GPU == CPU **0-ULP** for the chunked schedule (both streams build the same graph), and
   - a **bounded ULP band** against the unchunked VJP: at most `0.5` ULP (`dt` mantissa) per
     element plus the accumulated rounding of the folded chunk partials, i.e.
-    `|chunked - unfused| <= 8 * eps(dt) * max(|unfused|, max_abs_chunk_partial)` (bf16 `eps = 2^-7`,
-    f32 `eps = 2^-23`); the test asserts the observed maximum is within this band and documents it.
+    `|chunked - unfused| <= 8 * eps(dt) * max(|unfused|, |chunked|)` (global max absolute value of
+    the two outputs; bf16 `eps = 2^-7`, f32 `eps = 2^-23`); the test asserts the observed maximum
+    is within this band and documents it.
 - **Scratch bound.** At most one `[b, h, 256, tk]` score/softmax/`dS` triple is live per chunk
   (`tc * tk * 2 bytes` at bf16 per tensor per head: `256 * 8192 * 2 B * 32 heads` = 128 MiB; three
   live tensors = 384 MiB, plus `dQ`/`dK`/`dV` chunk pieces and the folded `F32` accumulators
@@ -166,6 +183,22 @@ independent leaves of the preference loss, so during reverse mode the chosen and
 backward are evaluated one after the other (neither sequence's head-row activation graph needs to
 be live while the other's runs). The preference-loss scalars (`r_w`, `r_l`, the smoothed BCE and
 `sum`) are evaluated on the two reduced `[batch]` row vectors exactly as before.
+
+**Sequential trainer backward (`checkpoint_every > 0`).** `DpoTrainer::eval_batch_grad` keeps
+only **one** sequence's `L` checkpoint boundaries live at a time:
+
+1. forward-only `pair_nll_sums` (no tracing, no boundaries saved) + `eval(&[&nll_w, &nll_l])`;
+2. `value_and_grad` of `terms_from_nlls` with respect to `[nll_w, nll_l]` alone, giving
+   `loss_sum`, `(rw, rl)` and the scalar cotangents `(g_w, g_l)` (`F32 [B]` each), `eval`;
+3. `vjp` on the chosen side (`side_nll_sums(..., chosen = true)` under dropout slot `mb * 2`) with
+   `g_w` -> `grads_w`, evaluated in reversed root order (frees every chosen boundary);
+4. `vjp` on the rejected side (dropout slot `mb * 2 + 1`) with `g_l` -> `grads_l`, summed per leaf
+   as `l.try_binary(w, Add)` in the same leaf add order as `grad.rs::backward`, evaluated in
+   reversed root order, then `widen_saved_grads`.
+
+The same backward/forward arithmetic is run as the joint trace, so loss, rewards and every
+gradient stay 0-ULP; only the schedule changes (the two sequences' checkpointed `L`-layer graphs
+are never live together). `checkpoint_every = 0` keeps the original joint `value_and_grad`.
 
 **0-ULP invariant.** Row-wise NLLs are bit-identical to the concatenated call because the head
 projection, `f32` cast, `log_softmax(-1)`, `take_along_last` and `neg` are row-independent and the
