@@ -160,6 +160,13 @@ Parameters on the designated recurrent layer `il` (`ple.layers = [il]`): `N = pl
      `Array`) and is **sliced per call** on the host: only the `B * T * H_ple` indexed rows are read,
      dequantised via `reference::gguf::dequant_f32` (scaled by `per_layer_token_embd.scale` in `f32` if
      present), rounded once to `dt`, and uploaded as `ple_emb` (`[B, T, H_ple * D_ple]`).
+   - The table's byte range is validated (`offset + table_bytes <= file_len`) before it is mapped or read.
+     With `--no-mmap` (`set_map_weight_files(false)`) or when the read-only map is unavailable
+     (`Error::Unsupported`, e.g. not a 16-KiB-VM), only `table_bytes` are seek-read into an owned buffer
+     with stored offset 0 — never the whole shard; the gathered rows are bit-identical to the mapped
+     table's. Under `--prefetch`, `Gguf::prefetch_weights` skips `per_layer_token_embd.weight` (the table's
+     residency is the `RAM >= 3x` warmup gate's call) and advises only the shard's prefix and suffix around
+     it; every other shard is prefetched whole.
 3. **Layer injection (`build_ple`, before `hc_attn` on layer `il`):**
    - `key = grouped_rms_norm(linear(ple_key, ple_emb).reshape([B, T, H_c, D]), ple_norm_key, eps)`.
    - `value = linear(ple_value, ple_emb)` (`[B, T, D]`).

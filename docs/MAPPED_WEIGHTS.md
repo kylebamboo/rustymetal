@@ -80,10 +80,32 @@ the OS needs the memory.
 |---|---|
 | (default) | map each weight file privately; first touch of a weight reads its pages from the file |
 | `--prefetch` | after opening a GGUF, `madvise(MADV_WILLNEED)` over all of its tensor data: the kernel reads the file into the page cache in the background, sequentially. Advisory, never waits; it evicts other cached files if the weights do not fit |
-| `--no-mmap` | read each weight file into page-aligned anonymous memory instead of mapping it (`rustmlx::set_map_weight_files(false)`); the image is the loaders' only source (the file is not mapped at all), every tensor is copied or repacked out of it as the load did before tensors were used in place, and the image is freed when loading ends: nothing reads the file afterwards, the steady memory is the weights, the load peaks near twice the file (Qwen3-8B Q4_K_M: 4.7 GiB owned afterwards, footprint peak 10.5 GB) |
+| `--no-mmap` | read each weight file into page-aligned anonymous memory instead of mapping it (`rustmlx::set_map_weight_files(false)`); the image is the loaders' only source (the file is not mapped at all), every tensor is copied or repacked out of it as the load did before tensors were used in place, and the image is freed when loading ends: nothing reads the file afterwards, the steady memory is the weights, the load peaks near twice the file (Qwen3-8B Q4_K_M: 4.7 GiB owned afterwards, footprint peak 10.5 GB). The Qwen4 `per_layer_token_embd.weight` (the ~20 GiB `Q8_0` PLE table) is slice-read the same way — only the table's own `[offset, offset + table_bytes)` bytes are read, never the whole shard, into an owned buffer with stored offset 0, so it costs one table in anonymous memory, not the shard |
+
+`--prefetch` does not pin the PLE shard's table: `Gguf::prefetch_weights` skips `per_layer_token_embd.weight` itself
+(the PLE warmup gate, below, is the sole authority for its residency) and advises only the parts of that shard that
+surround the tensor; every other shard is prefetched whole.
 
 Metadata-only opens (`Gguf::open_header_only`: the router's memory estimates, the encoder architecture sniff) map the file and touch only the header whatever these flags say, so a router config of many GGUFs reads and prefetches only the models it loads. Both flags are on `rustmlx generate`, `rustmlx serve` (single model, router and `--models-config`) and `rustmlx eval-ppl`;
 `rustmlx::set_prefetch_weight_files` / `set_map_weight_files` are the library switches.
+
+## The PLE table (`per_layer_token_embd.weight`)
+
+The Qwen4 PLE table is a `Q8_0` `[rows, head_dim]` table of ~160M rows (~20.3 GiB) that `PleTable` opens
+directly from its shard (`qwen4/ple.rs`), not through the mapped weight windows above:
+
+- **Range checked first.** The row and table byte ranges (`rows * row_bytes`, `offset + table_bytes`) are
+  computed and validated against the file size before any allocation or mapping, so a table that runs past
+  the end of the file fails as `Error::Format`, not as a short read or a panic.
+- **Mapped by default.** The file is mapped read-only and every call slices just the indexed rows out of the
+  page cache. RAM that comfortably holds the model and the clean shard (`RAM >= 3x` the table) lets a
+  background warmup stream the shard into the page cache; the same gate is the sole authority for the
+  table's residency, which is why `Gguf::prefetch_weights` leaves the table's bytes out of its hints.
+- **Read once under `--no-mmap`.** With `set_map_weight_files(false)` — or on a host whose read-only map is
+  not available (`Error::Unsupported`, e.g. not a 16-KiB-VM) — only the table's own bytes are read into an
+  owned buffer: the stored offset is 0 and the shard's leading and trailing data is never touched. No file
+  access happens after load, so `--no-mmap` removes the `SIGBUS` exposure of the PLE table on a removable
+  volume too, at the price of the table in anonymous memory.
 
 ## Safety
 
