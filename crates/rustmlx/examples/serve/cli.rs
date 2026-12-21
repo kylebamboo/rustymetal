@@ -55,7 +55,7 @@ adapter, attention & KV cache options:
   --mtp[=K]                        MTP speculative draft depth for Qwen4 / DeepSeek2 / GLM / GLM-5 heads
                                    (default: 3; --no-mtp or --mtp 0 disables and skips loading the head)
   --mtp-p-min P                    Stop an MTP draft before a token whose top-1 probability is below P
-                                   (default: 0.0, off; 0.35 is a starting value)
+                                   (default: 0.0, off; 0.35 is a starting value; single-slot path)
   --mmproj PATH                    Vision projector GGUF (qwen3vl_merger for Qwen4, gemma4v for Gemma 4,
                                    muse-glimmer-1.5 for Muse Glimmer 1.5, pixtral for Mistral Small 4):
                                    image input via OpenAI image_url data: URIs (docs/VISION.md);
