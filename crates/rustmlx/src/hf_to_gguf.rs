@@ -28,9 +28,12 @@
 //!   merges, special token ids, `add_*_token`, chat template, normalizer and clean-spaces flags.
 //!
 //! Anything outside the supported subset is refused with an error: other architectures, MoE
-//! fields on a dense architecture, RoPE scaling, sentencepiece tokenizers, unknown tensors,
+//! fields on a dense architecture, RoPE scaling, a sentencepiece `tokenizer.model` with no
+//! `tokenizer.json` (and a BPE `tokenizer.json` beside one), unknown tensors,
 //! non-finite weights, and pre-tokenizers whose fingerprint is not llama-bpe, qwen2, qwen35 or pixtral
 //! (unless [`ConvertOptions::pre_tokenizer`] names llama-bpe, qwen2, qwen35, deepseek-r1-qwen or pixtral).
+//! WordPiece and Unigram `tokenizer.json` files are metadata only ([`tokenizer_gguf_metadata`]);
+//! tensor conversion stays on the architectures above. The pre-tokenizer fingerprint stays BPE-only.
 
 use crate::gguf::{GgmlType, Value};
 use crate::gguf_write::{GgufWriter, TensorSpec};
@@ -39,6 +42,7 @@ use crate::safetensors::SafeTensors;
 use crate::{Device, Error, Result};
 use std::path::{Path, PathBuf};
 
+mod encoder_tok;
 mod hybrid_moe;
 mod metadata;
 mod mistral4;
@@ -48,6 +52,15 @@ mod tokenizer;
 
 pub use tensors::Conversion;
 pub use tokenizer::{dir_pre_tokenizer_hash, pre_tokenizer_hash};
+
+/// Tokenizer GGUF metadata for a directory that has `tokenizer.json` (no tensors).
+/// `vocab_size` is the id space (`[PAD{i}]`, type 5, fills holes). BPE stays the gpt2 path;
+/// WordPiece and Unigram follow the GGUF `"bert"`/`"wpm"` and `"t5"` loaders. Llama-only BPE
+/// checks (`HfArch::Llama`) are applied by [`convert_hf_dir`], not here.
+pub fn tokenizer_gguf_metadata(dir: &Path, vocab_size: usize) -> Result<Vec<(String, Value)>> {
+    let cfg = read_json_opt(&dir.join("config.json"))?.unwrap_or(Json::Null);
+    tokenizer::tokenizer_metadata(dir, HfArch::Qwen2, vocab_size, &cfg, None)
+}
 
 /// The architectures converted.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

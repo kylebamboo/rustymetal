@@ -1,5 +1,7 @@
-//! The tokenizer metadata: the pre-tokenizer fingerprint (`tokenizer.ggml.pre`), added
-//! tokens, and `tokenizer_metadata` / `special_vocab` (`_set_vocab_gpt2` + `SpecialVocab`).
+//! The tokenizer metadata. BPE stays the gpt2 path: the pre-tokenizer fingerprint
+//! (`tokenizer.ggml.pre`), added tokens, and `special_vocab` (`_set_vocab_gpt2` + `SpecialVocab`).
+//! WordPiece writes GGUF `"bert"` / `"wpm"` (phantom-space pieces). Unigram writes GGUF `"t5"`
+//! (scores, charsmap, space flags). The fingerprint check stays BPE-only.
 
 use super::{HfArch, ferr, read_json, read_json_opt, unsup};
 use crate::gguf::{ArrayValue, Value};
@@ -136,16 +138,24 @@ pub fn dir_pre_tokenizer_hash(dir: &Path) -> Result<String> {
     pre_tokenizer_hash(&converter_tokenizer(&tj, read_json_opt(&dir.join("tokenizer_config.json"))?.as_ref())?)
 }
 
-/// The tokenizer metadata, in the converter's order (`_set_vocab_gpt2` + `SpecialVocab`).
+/// The tokenizer metadata, in the converter's order (`_set_vocab_gpt2` + `SpecialVocab` for BPE).
 pub(super) fn tokenizer_metadata(dir: &Path, arch: HfArch, vocab_size: usize, cfg: &Json, pre_override: Option<&str>) -> Result<Vec<(String, Value)>> {
-    if dir.join("tokenizer.model").exists() {
+    // A sentencepiece file with no tokenizer.json is still the BPE-only refusal. WordPiece and
+    // Unigram directories often ship both; those are dispatched below and are not refused.
+    if dir.join("tokenizer.model").exists() && !dir.join("tokenizer.json").is_file() {
         return Err(unsup("a sentencepiece tokenizer.model (only tokenizer.json byte-level BPE is converted)"));
     }
     let tj_path = dir.join("tokenizer.json");
     let tj = read_json(&tj_path)?;
     let model = tj.get("model").ok_or_else(|| ferr("tokenizer.json has no model"))?;
-    if model.get("type").and_then(Json::as_str) != Some("BPE") {
-        return Err(unsup("tokenizer.json model is not BPE"));
+    match model.get("type").and_then(Json::as_str) {
+        Some("WordPiece") => return super::encoder_tok::wordpiece_metadata(dir, &tj, vocab_size, cfg),
+        Some("Unigram") => return super::encoder_tok::unigram_metadata(dir, &tj, vocab_size, cfg),
+        Some("BPE") => {}
+        other => return Err(unsup(format!("tokenizer.json model {other:?} (supported: BPE, WordPiece, Unigram)"))),
+    }
+    if dir.join("tokenizer.model").exists() {
+        return Err(unsup("a sentencepiece tokenizer.model (only tokenizer.json byte-level BPE is converted)"));
     }
     if arch == HfArch::Llama {
         // LlamaHfVocab takes byte-fallback BPE with a Sequence decoder (Llama 2 style)
