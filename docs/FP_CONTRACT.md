@@ -217,11 +217,11 @@ Connected elementwise region codegen, epilogues/prologues, alias views, and plan
 
 ## Autodiff (`rustmlx::grad`)
 
-Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains, explicit `SwiGlu` and `exp` VJPs, and `grad_norm`: [fp-contract/fusion-autodiff.md](fp-contract/fusion-autodiff.md).
+Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains, explicit `SwiGlu` and `exp` VJPs, and `grad_norm`: [fp-contract/fusion-autodiff.md](fp-contract/fusion-autodiff.md). Activation checkpointing, the query-row chunked attention VJP, and the explicit GeGLU VJP: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md).
 
 ## LoRA (`rustmlx::lora`)
 
-Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, gradient accumulation, and links to DoRA/LoRA+/IA³/DPO/merge companion contracts: [fp-contract/lora.md](fp-contract/lora.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md).
+Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, gradient accumulation, and links to DoRA/LoRA+/IA³/DPO/merge companion contracts: [fp-contract/lora.md](fp-contract/lora.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md). Per-`N`-layer activation checkpointing (`--checkpoint-every`), sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md).
 
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustmlx::random`)
 

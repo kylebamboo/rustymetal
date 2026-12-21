@@ -34,11 +34,35 @@ pub fn gelu_tanh_f32(x: &Array) -> Result<Array> {
     s(0.5)?.try_binary(x, BinaryOp::Mul)?.try_binary(&one_plus_t, BinaryOp::Mul)
 }
 
-/// `R_dt(gelu_tanh_f32(f32(gate)) * f32(up))` (`docs/FP_CONTRACT_GEMMA4.md` §1).
-pub fn geglu(gate: &Array, up: &Array) -> Result<Array> {
+/// The defining GeGLU graph `R_dt(gelu_tanh_f32(f32(gate)) * f32(up))` (`docs/FP_CONTRACT_GEMMA4.md` §1).
+fn geglu_graph(gate: &Array, up: &Array) -> Result<Array> {
     let dt = gate.dtype();
     let g = gelu_tanh_f32(&gate.try_astype(Dtype::F32)?)?;
     g.try_binary(&up.try_astype(Dtype::F32)?, BinaryOp::Mul)?.try_astype(dt)
+}
+
+/// `R_dt(gelu_tanh_f32(f32(gate)) * f32(up))` (`docs/FP_CONTRACT_GEMMA4.md` §1). During reverse-mode
+/// tracing this registers an explicit `geglu_vjp` over `[gate, up]` that recomputes the defining
+/// graph's backward (0-ULP vs differentiating the defining graph; `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §3).
+pub fn geglu(gate: &Array, up: &Array) -> Result<Array> {
+    let out = geglu_graph(gate, up)?;
+    if crate::grad::is_tracing() {
+        let (g_cap, u_cap) = (gate.clone(), up.clone());
+        let (g_in, u_in) = (g_cap.clone(), u_cap.clone());
+        crate::grad::register_custom_vjp(&out, vec![g_cap.clone(), u_cap.clone()], move |g, active| {
+            let (need_g, need_u) = (active.contains(&g_cap.ptr_id()), active.contains(&u_cap.ptr_id()));
+            if !need_g && !need_u {
+                return Ok(vec![None, None]);
+            }
+            let (_, gs) = crate::grad::vjp(
+                |p| Ok(vec![geglu_graph(&p[0], &p[1])?]),
+                &[g_in.clone(), u_in.clone()],
+                std::slice::from_ref(g),
+            )?;
+            Ok(vec![need_g.then(|| gs[0].clone()), need_u.then(|| gs[1].clone())])
+        });
+    }
+    Ok(out)
 }
 
 /// Gemma 4 (`gemma4`) architecture hyper-parameters beyond [`Config`].
@@ -58,6 +82,7 @@ pub struct Gemma4Config {
 }
 
 /// Parallel 128-expert GeGLU MoE branch on a Gemma 4 layer (`gemma-4-26B-A4B-it`).
+#[derive(Clone)]
 pub struct Gemma4MoeBranch {
     /// `blk.{i}.ffn_gate_inp.weight` (`[E, D]`).
     pub router: Linear,
@@ -102,6 +127,7 @@ impl Gemma4MoeBranch {
 }
 
 /// Per-layer Gemma 4 norms, optional MoE branch, and optional output scalar beyond [`crate::nn::Block`].
+#[derive(Clone)]
 pub struct Gemma4LayerExtra {
     pub head_dim: usize,
     pub num_kv_heads: usize,
@@ -117,6 +143,7 @@ pub struct Gemma4LayerExtra {
 }
 
 /// Extra Gemma 4 configuration, proportional `rope_freqs`, and per-layer weights on [`LlamaModel`].
+#[derive(Clone)]
 pub struct Gemma4Extra {
     pub config: Gemma4Config,
     /// `rope_freqs.weight` (`F32 [head_dim_global / 2]`) applied to global (`!is_swa`) layers.
@@ -295,88 +322,59 @@ pub(crate) fn forward_hidden_tapped(
     let unit_d_f32 = Array::scalar(1.0, dev)?.try_broadcast_to(&[c.hidden_size])?;
     let inv_sqrt_d = Array::scalar(reference::ops::div(1.0, sqrt_d), dev)?;
 
+    steer::check(&model.steer, n, b)?;
+    let env = Gemma4Env {
+        b,
+        t,
+        offset,
+        off32,
+        need,
+        end: end as usize,
+        swa_w,
+        dt,
+        pre_mlp,
+        rope_swa,
+        rope_glo,
+        unit_v_swa,
+        unit_v_glo,
+        unit_d_f32,
+        inv_sqrt_d,
+        img_spans,
+    };
+    if tap.is_none() && cache.is_none() && crate::checkpoint::enabled(model) {
+        // Per-N-layer activation checkpointing (docs/FP_CONTRACT_GRAD_CHECKPOINT.md §1): each
+        // chunk replays its Gemma 4 layers from the chunk input residual in backward.
+        let every = model.checkpoint_every.max(1);
+        let mut lo = 0;
+        while lo < n {
+            let hi = (lo + every).min(n);
+            let x_in = x.clone();
+            let mut xc = x;
+            let mut dummy = Vec::new();
+            for i in lo..hi {
+                xc = gemma4_layer(model, g4, &env, &xc, i, None, &mut dummy, false)?.0;
+            }
+            let env_c = env.clone();
+            crate::checkpoint::register_chunk(model, lo, hi, &x_in, &xc, move |snap, xin| {
+                let g4c = snap.gemma4.as_deref().ok_or_else(|| Error::Internal("checkpoint replay lost Gemma 4 extra".into()))?;
+                let mut y = xin.clone();
+                let mut dummy = Vec::new();
+                for i in lo..hi {
+                    y = gemma4_layer(snap, g4c, &env_c, &y, i, None, &mut dummy, false)?.0;
+                }
+                Ok(y)
+            })?;
+            x = xc;
+            lo = hi;
+        }
+        return Ok((x.try_reshape(&[b * t, c.hidden_size])?, vec![None; n]));
+    }
     let mut new_kv = Vec::with_capacity(n);
     let new_lin = vec![None; n];
     let mut captured: Vec<Option<Array>> = vec![None; n];
-    steer::check(&model.steer, n, b)?;
-    let add = |a: &Array, b: &Array| a.try_binary(b, BinaryOp::Add);
-    let mm = if pre_mlp { MatmulImpl::Exact } else { model.effective_matmul() };
-
-    for (i, (layer, gl)) in model.layers.iter().zip(&g4.layers).enumerate().take(stop_at + 1) {
-        let lora_ad = model.active_adapter();
-        let lora = |m: crate::lora::Module| lora_ad.get(i, m);
-        use crate::lora::Module as M;
-        let Mixer::Attention(a) = &layer.mixer else {
-            return Err(Error::Internal("Gemma 4 layer has non-attention mixer".into()));
-        };
-        let (hd, hkv) = (gl.head_dim, gl.num_kv_heads);
-        let h_in = layer.input_norm.forward(&x)?;
-
-        let (yq, yk, yv) = if gl.has_v_proj {
-            let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K), lora(M::V)])?;
-            let [yq, yk, yv] = qkv.as_slice() else {
-                return Err(Error::Internal("SWA qkv yields three outputs".into()));
-            };
-            (yq.clone(), yk.clone(), yv.clone())
-        } else {
-            let qk = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K)])?;
-            let [yq, yk] = qk.as_slice() else {
-                return Err(Error::Internal("k_eq_v qk yields two outputs".into()));
-            };
-            (yq.clone(), yk.clone(), yk.clone())
-        };
-
-        let q_norm = a.q_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing q_norm".into()))?;
-        let k_norm = a.k_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing k_norm".into()))?;
-        let mut q = q_norm.forward(&yq.try_reshape(&[b, t, c.num_heads, hd])?)?.try_transpose(&[0, 2, 1, 3])?;
-        let mut k = k_norm.forward(&yk.try_reshape(&[b, t, hkv, hd])?)?.try_transpose(&[0, 2, 1, 3])?;
-        let is_swa = g4.config.is_swa[i];
-        let unit_v = if is_swa { &unit_v_swa } else { &unit_v_glo };
-        let v = yv.try_reshape(&[b, t, hkv, hd])?.try_rms_norm(unit_v, c.rms_norm_eps)?.try_transpose(&[0, 2, 1, 3])?;
-
-        let (cos, sin) = if is_swa {
-            rope_swa.as_ref().ok_or_else(|| Error::Internal("missing SWA RoPE tables".into()))?
-        } else {
-            rope_glo.as_ref().ok_or_else(|| Error::Internal("missing global RoPE tables".into()))?
-        };
-        q = q.try_rope(cos, sin, false)?;
-        k = k.try_rope(cos, sin, false)?;
-
-        let window = if is_swa { swa_w } else { 0 };
-        let o = match cache.as_deref() {
-            None => {
-                let o = AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: off32, window })?;
-                image_rows_noncausal(o, &q, &k, &v, &img_spans, offset, window)?
-            }
-            Some(ca) => {
-                let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
-                let o = if img_spans.is_empty() {
-                    o
-                } else {
-                    image_rows_noncausal(o, &q, &kv.0.try_slice(2, 0, need)?, &kv.1.try_slice(2, 0, need)?, &img_spans, offset, window)?
-                };
-                new_kv.push(Some(kv));
-                o
-            }
-        };
-        let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * hd])?;
-        let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
-        // `u = x + post_attn_norm(yo)` and the dense branch's pre-FFN norm of `u`: one fused dispatch on a
-        // decode row in the Fast tier (the norm pair Muse-Glimmer uses), else the separate ops
-        let (u, h_mlp) = if pre_mlp {
-            let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
-            let h = layer.post_attn_norm.forward(&u)?;
-            (u, h)
-        } else {
-            match crate::muse::norm_pair(model, &yo, &gl.post_attn_norm, &x, &layer.post_attn_norm)? {
-                Some(p) => p,
-                None => {
-                    let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
-                    let h = layer.post_attn_norm.forward(&u)?;
-                    (u, h)
-                }
-            }
-        };
+    for i in 0..=stop_at.min(n.saturating_sub(1)) {
+        let (x_out, h_mlp) = gemma4_layer(model, g4, &env, &x, i, cache.as_deref(), &mut new_kv, pre_mlp && i == stop_at)?;
+        x = x_out;
         if pre_mlp {
             if let Some((_, mask, _)) = tap
                 && mask[i]
@@ -386,41 +384,7 @@ pub(crate) fn forward_hidden_tapped(
             if i == stop_at {
                 break;
             }
-        }
-
-        // Dense GeGLU branch (Block.mlp)
-        let FeedForward::Dense(mlp) = &layer.mlp else {
-            return Err(Error::Internal("Gemma 4 Block.mlp must be Dense".into()));
-        };
-        let act_mlp = if lora(M::Gate).is_none()
-            && lora(M::Up).is_none()
-            && let Some(fused) = mlp.gate_up.try_fast_gguf_act(&h_mlp, true, mm)?
-        {
-            fused
-        } else {
-            let gu = crate::lora::adapt_all(mlp.gate_up.forward_with(&h_mlp, mm)?, &h_mlp, &[lora(M::Gate), lora(M::Up)])?;
-            let [yg, yu] = gu.as_slice() else {
-                return Err(Error::Internal("gate_up yields two outputs".into()));
-            };
-            geglu(yg, yu)?
-        };
-        let yd_mlp = crate::lora::linear_adapted(&mlp.down, &act_mlp, lora(M::Down), mm)?;
-
-        let y_ffn = match &gl.moe {
-            None => gl.post_ffn_norm.forward(&yd_mlp)?,
-            Some(moe) => {
-                let y1 = moe.post_ffw_norm_1.forward(&yd_mlp)?;
-                let y2 = run_gemma4_moe(moe, &u, b * t, c.hidden_size, c.rms_norm_eps, g4.config.num_experts_per_tok, &unit_d_f32, &inv_sqrt_d, mm)?;
-                gl.post_ffn_norm.forward(&add(&y1, &y2)?)?
-            }
-        };
-
-        let mut z = add(&u, &y_ffn)?;
-        if let Some(ls) = &gl.layer_output_scale {
-            z = z.try_astype(Dtype::F32)?.try_binary(ls, BinaryOp::Mul)?.try_astype(dt)?;
-        }
-        x = steer::hook(&model.steer, i, z, offset, end as usize)?;
-        if let Some((_, mask, false)) = tap
+        } else if let Some((_, mask, _)) = tap
             && mask[i]
         {
             captured[i] = Some(x.try_reshape(&[b * t, c.hidden_size])?);
@@ -430,6 +394,165 @@ pub(crate) fn forward_hidden_tapped(
         ca.commit(new_kv, new_lin, t);
     }
     Ok((x.try_reshape(&[b * t, c.hidden_size])?, captured))
+}
+
+/// Environment of one Gemma 4 decoder layer call (shared by the forward loop and checkpoint
+/// replay: `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+#[derive(Clone)]
+pub(crate) struct Gemma4Env {
+    b: usize,
+    t: usize,
+    offset: usize,
+    off32: u32,
+    need: usize,
+    end: usize,
+    swa_w: u32,
+    dt: Dtype,
+    /// `pre_mlp` tap mode (WSP MoE routing probes): Exact matmul tier and the separate
+    /// `u = x + post_attn_norm(yo)` / `post_attn_norm(u)` ops instead of the fused norm pair.
+    pre_mlp: bool,
+    rope_swa: Option<(Array, Array)>,
+    rope_glo: Option<(Array, Array)>,
+    unit_v_swa: Array,
+    unit_v_glo: Array,
+    unit_d_f32: Array,
+    inv_sqrt_d: Array,
+    img_spans: Vec<(usize, usize)>,
+}
+
+/// One Gemma 4 decoder layer: SWA / global `k_eq_v` attention, post-attention norm pair, dense
+/// GeGLU branch + optional pre-router MoE branch, output scale, and residual steering hook.
+/// Returns `(x_out, h_mlp)` where `h_mlp` is the normed pre-MLP state `post_attn_norm(u)` used by
+/// the `pre_mlp` tap probes; with `env.pre_mlp && stop_pre_mlp` the FFN branch is skipped.
+#[allow(clippy::too_many_arguments)]
+fn gemma4_layer(
+    model: &LlamaModel,
+    g4: &Gemma4Extra,
+    env: &Gemma4Env,
+    x: &Array,
+    i: usize,
+    cache: Option<&KvCache>,
+    new_kv: &mut Vec<Option<(Array, Array)>>,
+    stop_pre_mlp: bool,
+) -> Result<(Array, Array)> {
+    let c = &model.config;
+    let layer = &model.layers[i];
+    let gl = &g4.layers[i];
+    let (b, t, offset, dt) = (env.b, env.t, env.offset, env.dt);
+    let mm = if env.pre_mlp { MatmulImpl::Exact } else { model.effective_matmul() };
+    let lora_ad = model.active_adapter();
+    let lora = |m: crate::lora::Module| lora_ad.get(i, m);
+    use crate::lora::Module as M;
+    let Mixer::Attention(a) = &layer.mixer else {
+        return Err(Error::Internal("Gemma 4 layer has non-attention mixer".into()));
+    };
+    let (hd, hkv) = (gl.head_dim, gl.num_kv_heads);
+    let h_in = layer.input_norm.forward(x)?;
+
+    let (yq, yk, yv) = if gl.has_v_proj {
+        let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+        let [yq, yk, yv] = qkv.as_slice() else {
+            return Err(Error::Internal("SWA qkv yields three outputs".into()));
+        };
+        (yq.clone(), yk.clone(), yv.clone())
+    } else {
+        let qk = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K)])?;
+        let [yq, yk] = qk.as_slice() else {
+            return Err(Error::Internal("k_eq_v qk yields two outputs".into()));
+        };
+        (yq.clone(), yk.clone(), yk.clone())
+    };
+
+    let q_norm = a.q_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing q_norm".into()))?;
+    let k_norm = a.k_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing k_norm".into()))?;
+    let mut q = q_norm.forward(&yq.try_reshape(&[b, t, c.num_heads, hd])?)?.try_transpose(&[0, 2, 1, 3])?;
+    let mut k = k_norm.forward(&yk.try_reshape(&[b, t, hkv, hd])?)?.try_transpose(&[0, 2, 1, 3])?;
+    let is_swa = g4.config.is_swa[i];
+    let unit_v = if is_swa { &env.unit_v_swa } else { &env.unit_v_glo };
+    let v = yv.try_reshape(&[b, t, hkv, hd])?.try_rms_norm(unit_v, c.rms_norm_eps)?.try_transpose(&[0, 2, 1, 3])?;
+
+    let (cos, sin) = if is_swa {
+        env.rope_swa.as_ref().ok_or_else(|| Error::Internal("missing SWA RoPE tables".into()))?
+    } else {
+        env.rope_glo.as_ref().ok_or_else(|| Error::Internal("missing global RoPE tables".into()))?
+    };
+    q = q.try_rope(cos, sin, false)?;
+    k = k.try_rope(cos, sin, false)?;
+
+    let window = if is_swa { env.swa_w } else { 0 };
+    let o = match cache {
+        None => {
+            let o = AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: env.off32, window })?;
+            image_rows_noncausal(o, &q, &k, &v, &env.img_spans, offset, window)?
+        }
+        Some(ca) => {
+            let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
+            let o = if env.img_spans.is_empty() {
+                o
+            } else {
+                image_rows_noncausal(o, &q, &kv.0.try_slice(2, 0, env.need)?, &kv.1.try_slice(2, 0, env.need)?, &env.img_spans, offset, window)?
+            };
+            new_kv.push(Some(kv));
+            o
+        }
+    };
+    let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * hd])?;
+    let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
+    // `u = x + post_attn_norm(yo)` and the dense branch's pre-FFN norm of `u`: one fused dispatch on a
+    // decode row in the Fast tier (the norm pair Muse-Glimmer uses), else the separate ops
+    let (u, h_mlp) = if env.pre_mlp {
+        let u = x.try_binary(&gl.post_attn_norm.forward(&yo)?, BinaryOp::Add)?;
+        let h = layer.post_attn_norm.forward(&u)?;
+        (u, h)
+    } else {
+        match crate::muse::norm_pair(model, &yo, &gl.post_attn_norm, x, &layer.post_attn_norm)? {
+            Some(p) => p,
+            None => {
+                let u = x.try_binary(&gl.post_attn_norm.forward(&yo)?, BinaryOp::Add)?;
+                let h = layer.post_attn_norm.forward(&u)?;
+                (u, h)
+            }
+        }
+    };
+    if env.pre_mlp && stop_pre_mlp {
+        // `pre_mlp` tap at `stop_at`: return the normed pre-MLP state and skip the FFN branch
+        // and steering hook (the caller breaks after capturing `h_mlp`).
+        return Ok((u, h_mlp));
+    }
+
+    // Dense GeGLU branch (Block.mlp)
+    let FeedForward::Dense(mlp) = &layer.mlp else {
+        return Err(Error::Internal("Gemma 4 Block.mlp must be Dense".into()));
+    };
+    let act_mlp = if lora(M::Gate).is_none()
+        && lora(M::Up).is_none()
+        && let Some(fused) = mlp.gate_up.try_fast_gguf_act(&h_mlp, true, mm)?
+    {
+        fused
+    } else {
+        let gu = crate::lora::adapt_all(mlp.gate_up.forward_with(&h_mlp, mm)?, &h_mlp, &[lora(M::Gate), lora(M::Up)])?;
+        let [yg, yu] = gu.as_slice() else {
+            return Err(Error::Internal("gate_up yields two outputs".into()));
+        };
+        geglu(yg, yu)?
+    };
+    let yd_mlp = crate::lora::linear_adapted(&mlp.down, &act_mlp, lora(M::Down), mm)?;
+
+    let y_ffn = match &gl.moe {
+        None => gl.post_ffn_norm.forward(&yd_mlp)?,
+        Some(moe) => {
+            let y1 = moe.post_ffw_norm_1.forward(&yd_mlp)?;
+            let y2 = run_gemma4_moe(moe, &u, b * t, c.hidden_size, c.rms_norm_eps, g4.config.num_experts_per_tok, &env.unit_d_f32, &env.inv_sqrt_d, mm)?;
+            let y12 = y1.try_binary(&y2, BinaryOp::Add)?;
+            gl.post_ffn_norm.forward(&y12)?
+        }
+    };
+    let mut z = u.try_binary(&y_ffn, BinaryOp::Add)?;
+    if let Some(ls) = &gl.layer_output_scale {
+        z = z.try_astype(Dtype::F32)?.try_binary(ls, BinaryOp::Mul)?.try_astype(dt)?;
+    }
+    let x = steer::hook(&model.steer, i, z, offset, env.end)?;
+    Ok((x, h_mlp))
 }
 
 #[allow(clippy::too_many_arguments)]

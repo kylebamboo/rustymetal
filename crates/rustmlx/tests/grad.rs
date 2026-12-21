@@ -6,7 +6,7 @@
 use reference::dtype::Dtype;
 use reference::rng::Rng;
 use rustmlx::grad::{grad, value_and_grad, vjp};
-use rustmlx::{Array, AttnMask, Device, Result};
+use rustmlx::{Array, AttnMask, BinaryOp, Device, Result};
 
 type F = fn(&[Array]) -> Result<Array>;
 
@@ -296,5 +296,90 @@ fn take_rows_plain_sum_grad_handles_broadcast_src() {
         let idx = Array::from_indices(&[0, 1, 1, 3, 1], &[5], dev).unwrap();
         let gs = grad(|p| sum_all(&p[0].try_take_rows(&idx)?), &[w]).unwrap();
         assert_eq!(gs[0].to_vec().unwrap(), want, "{dev:?} plain sum(take_rows) grad");
+    }
+}
+
+
+/// The unchunked attention graph (`grad::unfused_attention`) rebuilt from public ops: the reference
+/// VJP the chunked `Prim::Attention` schedule is compared against (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §2).
+fn unfused_attn(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
+    let (b, h, tq, d) = (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]);
+    let (hkv, tk) = (k.shape()[1], k.shape()[2]);
+    let gq = h / hkv;
+    let (dt, dev) = (q.dtype(), q.device());
+    let q5 = q.try_reshape(&[b, hkv, gq, tq, d])?;
+    let k5 = k.try_reshape(&[b, hkv, 1, tk, d])?;
+    let v5 = v.try_reshape(&[b, hkv, 1, tk, d])?;
+    let sc = Array::scalar(scale, dev)?.try_astype(dt)?;
+    let mut s = q5.try_matmul(&k5.try_transpose(&[0, 1, 2, 4, 3])?)?.try_binary(&sc, BinaryOp::Mul)?;
+    if !matches!(mask, AttnMask::None) {
+        let m: Vec<f32> = (0..tq * tk).map(|e| if mask.visible(e / tk, e % tk).unwrap_or(false) { 0.0 } else { f32::NEG_INFINITY }).collect();
+        s = s.try_binary(&Array::from_slice(&m, &[tq, tk], dev)?.try_astype(dt)?, BinaryOp::Add)?;
+    }
+    s.try_softmax(-1)?.try_matmul(&v5)?.try_reshape(&[b, h, tq, d])
+}
+
+fn rand_vec(r: &mut Rng, n: usize, lo: f32, hi: f32) -> Vec<f32> {
+    (0..n).map(|_| r.uniform(lo, hi)).collect()
+}
+
+fn max_abs(v: &[f32]) -> f32 {
+    v.iter().fold(0.0f32, |m, &x| m.max(x.abs()))
+}
+
+/// Chunked `Prim::Attention` VJP vs the unchunked graph (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §2):
+/// a single full-range chunk is 0-ULP on all three cotangents; multi-chunk `dQ` is 0-ULP, the
+/// chunked schedule is GPU == CPU 0-ULP on `dQ`/`dK`/`dV`, and multi-chunk `dK`/`dV` (one FMA chain
+/// per 256 query rows folded in F32) stay within `8 * eps(dt) * max(|unfused|, |chunked|)`.
+#[test]
+fn attention_vjp_chunked_matches_unfused_causal_and_swa() {
+    // (name, h, hkv, t, d, scale, mask, dt, k_eq_v)
+    type Case = (&'static str, usize, usize, usize, usize, f32, AttnMask, Dtype, bool);
+    let cases: [Case; 4] = [
+        ("single-chunk SWA window=16", 2, 1, 200, 256, 0.0625, AttnMask::Causal { offset: 0, window: 16 }, Dtype::BF16, false),
+        ("chunked SWA window=16", 2, 1, 520, 256, 0.0625, AttnMask::Causal { offset: 0, window: 16 }, Dtype::BF16, false),
+        ("chunked bidirectional window=8", 2, 1, 300, 128, 0.088_388_35, AttnMask::BidirectionalWindow { half_window: 8 }, Dtype::F32, false),
+        ("chunked global k==v d=512", 1, 1, 300, 512, 0.044_194_35, AttnMask::None, Dtype::F32, true),
+    ];
+    for (ci, (name, h, hkv, t, d, scale, mask, dt, k_eq_v)) in cases.into_iter().enumerate() {
+        let mut r = Rng::new(900 + ci as u64);
+        let qv = rand_vec(&mut r, h * t * d, -1.0, 1.0);
+        let kv = rand_vec(&mut r, hkv * t * d, -1.0, 1.0);
+        let vv = if k_eq_v { kv.clone() } else { rand_vec(&mut r, hkv * t * d, -1.0, 1.0) };
+        let gv = rand_vec(&mut r, h * t * d, -0.5, 0.5);
+        let (sq, sk) = ([1, h, t, d], [1, hkv, t, d]);
+        let eps = if dt == Dtype::BF16 { 2f32.powi(-7) } else { 2f32.powi(-23) };
+        let single = t <= 256 && matches!(mask, AttnMask::None | AttnMask::Causal { offset: 0, .. });
+        let mut per_dev: Vec<Vec<Array>> = Vec::new();
+        for dev in [Device::Gpu, Device::Cpu] {
+            let mk = |v: &[f32], s: &[usize]| Array::from_slice(v, s, dev).unwrap().try_astype(dt).unwrap();
+            let (q, k, v, g) = (mk(&qv, &sq), mk(&kv, &sk), mk(&vv, &sk), mk(&gv, &sq));
+            let chunked_f = |p: &[Array]| Ok(vec![Array::try_attention(&p[0], &p[1], &p[2], scale, mask)?]);
+            let unfused_f = |p: &[Array]| Ok(vec![unfused_attn(&p[0], &p[1], &p[2], scale, mask)?]);
+            let live = rustmlx::alloc::live_bytes();
+            rustmlx::alloc::reset_peak();
+            let cg = vjp(chunked_f, &[q.clone(), k.clone(), v.clone()], std::slice::from_ref(&g)).unwrap().1;
+            let peak = (rustmlx::alloc::peak_bytes() - live) as usize;
+            assert!(peak <= 1 << 30, "{name} {dev:?}: attention backward peak {peak} B exceeds 1.0 GiB");
+            let ug = vjp(unfused_f, &[q, k, v], &[g]).unwrap().1;
+            assert_eq!(cg[0].to_bits().unwrap(), ug[0].to_bits().unwrap(), "{name} {dev:?}: dQ differs from the unchunked VJP");
+            if single {
+                for (p, lbl) in [(1, "dK"), (2, "dV")] {
+                    assert_eq!(cg[p].to_bits().unwrap(), ug[p].to_bits().unwrap(), "{name} {dev:?}: {lbl} differs from the unchunked VJP");
+                }
+            } else {
+                for (p, lbl) in [(1, "dK"), (2, "dV")] {
+                    let (ca, ua) = (cg[p].to_vec().unwrap(), ug[p].to_vec().unwrap());
+                    let scale_abs = max_abs(&ca).max(max_abs(&ua));
+                    let diff = ca.iter().zip(&ua).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+                    let band = 8.0 * eps * scale_abs;
+                    assert!(diff <= band, "{name} {dev:?}: {lbl} max |chunked - unfused| = {diff} exceeds 8*eps({dt:?})*scale = {band}");
+                }
+            }
+            per_dev.push(cg);
+        }
+        for (p, lbl) in [(0, "dQ"), (1, "dK"), (2, "dV")] {
+            assert_eq!(per_dev[0][p].to_bits().unwrap(), per_dev[1][p].to_bits().unwrap(), "{name}: chunked {lbl} GPU != CPU");
+        }
     }
 }

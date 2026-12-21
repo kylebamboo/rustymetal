@@ -17,12 +17,14 @@ use rustmlx::gguf::{ArrayValue, GgmlType, Gguf, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
 use rustmlx::imatrix::{CollectOptions, ImatrixCollector};
 use rustmlx::kvcache::{KvCacheConfig, KvQuant};
+use rustmlx::grad::vjp;
 use rustmlx::lora::{
-    LOSS_CHUNK_ROWS_FORCE, LoraAdapter, LoraConfig, LoraTrainer, Module, base_arrays,
+    Batch, LOSS_CHUNK_ROWS_FORCE, LoraAdapter, LoraConfig, LoraTrainer, Module, base_arrays,
     completion_mask, loss as lora_loss,
 };
+use rustmlx::nn::LlamaModel;
 use rustmlx::tokenizer::Tokenizer;
-use rustmlx::{Array, Device, Dtype, Error};
+use rustmlx::{Array, BinaryOp, Device, Dtype, Error};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -516,4 +518,167 @@ fn gemma4_fail_closed_and_residual_tapping() {
     for (ag, ac) in tg.iter().zip(&tc) {
         assert_eq!(bits(&ag.to_vec().unwrap()), bits(&ac.to_vec().unwrap()));
     }
+}
+
+/// Activation checkpointing (`checkpoint_every` = 1 and 2 vs 0) is 0-ULP bit-identical in loss
+/// and every gradient, on GPU and CPU, with dropout 0.0 and 0.1, for dense and MoE Gemma 4
+/// (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+#[test]
+fn gemma4_grad_checkpoint_zero_ulp_vs_uncheckpointed() {
+    let tmp = TmpPath::dir("rustmlx_gemma4", "ckpt");
+    let tokens = [2u32, 60, 11, 14, 61, 60, 62, 63, 25, 38, 61];
+    let mask = completion_mask(8, tokens.len());
+    let targets = mask.iter().filter(|&&b| b).count();
+    for (tag, opts) in [
+        ("dense", SynthGemma4Opts { has_moe: false, quant_q8: false, ..Default::default() }),
+        ("moe", SynthGemma4Opts::default()),
+    ] {
+        let path = tmp.join(format!("g4_{tag}.gguf"));
+        write_synth_gemma4_gguf(&path, &opts);
+        let mut mg = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+        let mut mc = Gguf::open(&path, Device::Cpu).unwrap().load_model().unwrap();
+        assert_eq!((mg.checkpoint_every, mc.checkpoint_every), (0, 0), "{tag}: checkpoint_every default");
+        let batch = Batch::single(&tokens, &mask).unwrap();
+        let run = |m: &mut LlamaModel, ck: usize| -> (Vec<Vec<u32>>, u32) {
+            m.checkpoint_every = ck;
+            let mut tr = LoraTrainer::new(m, 0.0, 0.0).unwrap();
+            tr.accumulate(m, &batch).unwrap();
+            let (grads, l, n) = tr.accumulated().unwrap();
+            assert_eq!(n, targets);
+            let gb: Vec<Vec<u32>> = grads.iter().map(|g| bits(&g.to_vec().unwrap())).collect();
+            let lb = l.to_vec().unwrap()[0].to_bits();
+            (gb, lb)
+        };
+        for dropout in [0.0_f64, 0.1] {
+            let lcfg = LoraConfig { r: 4, alpha: 8.0, seed: 91, dropout, ..LoraConfig::all_linear() };
+            mg.adapter = Some(LoraAdapter::new(&mg, lcfg.clone()).unwrap());
+            mc.adapter = Some(LoraAdapter::new(&mc, lcfg).unwrap());
+            let (g0, l0) = run(&mut mg, 0);
+            let (c0, cl0) = run(&mut mc, 0);
+            assert_eq!(g0, c0, "{tag} dropout={dropout} ck=0: GPU != CPU grads");
+            assert_eq!(l0, cl0, "{tag} dropout={dropout} ck=0: GPU != CPU loss");
+            assert!(f32::from_bits(l0).is_finite());
+            for ck in [1usize, 2, 100] {
+                let (g, l) = run(&mut mg, ck);
+                assert_eq!(g, g0, "{tag} dropout={dropout} GPU ck={ck} != ck=0 grads");
+                assert_eq!(l, l0, "{tag} dropout={dropout} GPU ck={ck} != ck=0 loss");
+                let (c, cl) = run(&mut mc, ck);
+                assert_eq!(c, c0, "{tag} dropout={dropout} CPU ck={ck} != ck=0 grads");
+                assert_eq!(cl, cl0, "{tag} dropout={dropout} CPU ck={ck} != ck=0 loss");
+                assert_eq!(g, c, "{tag} dropout={dropout} ck={ck}: GPU != CPU grads");
+                assert_eq!(l, cl, "{tag} dropout={dropout} ck={ck}: GPU != CPU loss");
+            }
+            mg.adapter = None;
+            mc.adapter = None;
+            mg.checkpoint_every = 0;
+            mc.checkpoint_every = 0;
+        }
+    }
+}
+
+/// The explicit `geglu` custom VJP is 0-ULP bit-identical to differentiating the defining graph
+/// on GPU and CPU, in F32 and BF16, including large `|x|` saturation
+/// (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §3).
+#[test]
+fn geglu_custom_vjp_zero_ulp_vs_defining_graph() {
+    fn defining(gate: &Array, up: &Array) -> rustmlx::Result<Array> {
+        let dt = gate.dtype();
+        let g = gelu_tanh_f32(&gate.try_astype(Dtype::F32)?)?;
+        g.try_binary(&up.try_astype(Dtype::F32)?, BinaryOp::Mul)?.try_astype(dt)
+    }
+    let mut gv = vec![
+        0.0_f32, -0.0, 1e-20, -1e-20, 0.25, -0.25, 1.0, -1.0, 3.5, -4.5, 20.0, -20.0, 88.0, -88.0,
+        100.0, -100.0, 1000.0, -1000.0,
+    ];
+    gv.extend(synth_vals(256, 17, 8.0));
+    let mut uv = synth_vals(gv.len(), 29, 5.0);
+    uv[16] = -3.0;
+    uv[17] = 1000.0;
+    for dt in [Dtype::F32, Dtype::BF16] {
+        for dev in [Device::Gpu, Device::Cpu] {
+            let gate = Array::from_slice(&gv, &[gv.len()], dev).unwrap().try_astype(dt).unwrap();
+            let up = Array::from_slice(&uv, &[gv.len()], dev).unwrap().try_astype(dt).unwrap();
+            let ones = Array::from_slice(&vec![1.0_f32; gv.len()], &[gv.len()], dev).unwrap().try_astype(dt).unwrap();
+            let (o1, g1) = vjp(|p| Ok(vec![geglu(&p[0], &p[1])?]), &[gate.clone(), up.clone()], std::slice::from_ref(&ones)).unwrap();
+            let (o2, g2) = vjp(|p| Ok(vec![defining(&p[0], &p[1])?]), &[gate.clone(), up.clone()], std::slice::from_ref(&ones)).unwrap();
+            let b = |a: &Array| bits(&a.to_vec().unwrap());
+            assert_eq!(b(&o1[0]), b(&o2[0]), "{dt:?} {dev:?}: geglu value != defining graph");
+            for (i, (x, y)) in g1.iter().zip(&g2).enumerate() {
+                assert_eq!(b(x), b(y), "{dt:?} {dev:?}: grad[{i}] geglu_vjp != defining graph");
+            }
+            if dev == Device::Cpu {
+                let (_, g0) = vjp(|p| Ok(vec![geglu(&p[0], &p[1])?]), &[gate, up], std::slice::from_ref(&ones)).unwrap();
+                for (i, (x, y)) in g1.iter().zip(&g0).enumerate() {
+                    assert_eq!(b(x), b(y), "{dt:?}: grad[{i}] GPU != CPU");
+                }
+            }
+        }
+    }
+}
+
+/// Checkpointing's degraded branches (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1): a `checkpoint_every`
+/// larger than the layer count is a single chunk (covered by `ck = 100` above); a shared override
+/// adapter (`ActiveAdapter::Shared`) disables checkpointing and still trains the override adapter;
+/// an untraced (inference) forward and a residual-tapped forward ignore `checkpoint_every`. All
+/// fall back to the unchunked loop and stay 0-ULP bit-identical to `checkpoint_every = 0`.
+#[test]
+fn grad_checkpoint_shared_adapter_untraced_and_tapped_fall_back() {
+    use rustmlx::grad::value_and_grad;
+    use rustmlx::lora::{batch_nll_sum, override_adapter};
+    let tmp = TmpPath::dir("rustmlx_gemma4", "ckpt_fallback");
+    let path = tmp.join("g4.gguf");
+    write_synth_gemma4_gguf(&path, &SynthGemma4Opts::default());
+    let tokens = [2u32, 60, 11, 14, 61, 60, 62, 63, 25, 38, 61];
+    let mask = completion_mask(8, tokens.len());
+    let batch = Batch::single(&tokens, &mask).unwrap();
+    let lcfg = LoraConfig { r: 4, alpha: 8.0, seed: 91, ..LoraConfig::all_linear() };
+    let mut m = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+
+    // (a) shared override adapter: checkpointing is skipped (unchunked fallback), the override
+    // adapter still receives gradients, and `checkpoint_every = 1` == `0` bit for bit.
+    let shared = std::sync::Arc::new(LoraAdapter::new(&m, lcfg.clone()).unwrap());
+    let leaves = shared.params();
+    let run = |m: &mut LlamaModel, ck: usize| -> (Vec<u32>, Vec<Vec<u32>>) {
+        m.checkpoint_every = ck;
+        let (s, g) = value_and_grad(|_| batch_nll_sum(m, &batch), &leaves).unwrap();
+        (bits(&s.to_vec().unwrap()), g.iter().map(|a| bits(&a.to_vec().unwrap())).collect())
+    };
+    let (a0, a1) = {
+        let _ov = override_adapter(Some(shared.clone()));
+        (run(&mut m, 0), run(&mut m, 1))
+    };
+    assert_eq!(a0.0, a1.0, "shared adapter: checkpoint_every = 1 != 0 loss");
+    assert_eq!(a0.1, a1.1, "shared adapter: checkpoint_every = 1 != 0 grads");
+    assert!(f32::from_bits(a0.0[0]).is_finite(), "shared adapter: non-finite loss");
+    assert!(a0.1.iter().any(|g| g.iter().any(|&b| f32::from_bits(b) != 0.0)), "shared adapter: no gradient flowed");
+    m.checkpoint_every = 0;
+
+    // (b) untraced (inference) forward: `hidden_states` ignores `checkpoint_every`.
+    m.adapter = Some(LoraAdapter::new(&m, lcfg).unwrap());
+    let h0 = m.hidden_states(&tokens).unwrap();
+    m.checkpoint_every = 1;
+    let h1 = m.hidden_states(&tokens).unwrap();
+    assert_eq!(bits(&h0.to_vec().unwrap()), bits(&h1.to_vec().unwrap()), "untraced forward: checkpoint_every = 1 != 0");
+
+    // (c) residual-tapped forward under tracing: the tap disables checkpointing, so the tapped
+    // reverse mode is the unchunked loop and matches `checkpoint_every = 0` bit for bit.
+    let leaves = m.adapter.as_ref().unwrap().params();
+    let tapped = |m: &mut LlamaModel, ck: usize| -> (Vec<u32>, Vec<Vec<u32>>) {
+        m.checkpoint_every = ck;
+        let (s, g) = value_and_grad(
+            |_| {
+                let hs = m.hidden_states_at(&tokens, &[0, 2])?;
+                hs[0].try_sum(-1)?.try_sum(-1)
+            },
+            &leaves,
+        )
+        .unwrap();
+        (bits(&s.to_vec().unwrap()), g.iter().map(|a| bits(&a.to_vec().unwrap())).collect())
+    };
+    let (t0, tg0) = tapped(&mut m, 0);
+    let (t1, tg1) = tapped(&mut m, 1);
+    assert_eq!(t0, t1, "tapped forward: checkpoint_every = 1 != 0 loss");
+    assert_eq!(tg0, tg1, "tapped forward: checkpoint_every = 1 != 0 grads");
+    assert!(tg1.iter().any(|g| g.iter().any(|&b| f32::from_bits(b) != 0.0)), "tapped forward: no gradient flowed");
+    m.checkpoint_every = 0;
 }

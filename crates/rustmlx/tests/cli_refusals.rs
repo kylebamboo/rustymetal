@@ -364,3 +364,44 @@ fn tiny_model_preflight_pass_is_silent_and_preflight_only_reports() {
     assert!(err.contains("preflight: PASS: peak "), "missing PASS line: {err}");
     assert!(out.is_empty(), "unexpected stdout: {out}");
 }
+
+/// `--grad-checkpoint` / `--checkpoint-every N` / `--low-mem` are accepted by both training CLIs
+/// (they pass argument validation and fail later on the missing model), and an invalid
+/// `--checkpoint-every` count is refused with the pinned integer message and usage text.
+#[test]
+fn training_clis_accept_checkpoint_flags_and_refuse_invalid_counts() {
+    for cmd in ["lora-train", "dpo-train"] {
+        for extra in [
+            &["--grad-checkpoint"][..],
+            &["--checkpoint-every", "0"],
+            &["--checkpoint-every", "2"],
+            &["--checkpoint-every", "0", "--grad-checkpoint"],
+            &["--checkpoint-every", "2", "--low-mem"],
+            &["--low-mem", "--grad-checkpoint"],
+        ] {
+            let mut args = vec![cmd];
+            args.extend(extra);
+            args.extend(["--out", "/nonexistent/out", MISSING]);
+            let (ok, err) = run(&args);
+            assert!(!ok, "{args:?} unexpectedly succeeded");
+            assert!(
+                err.contains(MISSING) && !err.contains("usage:") && !err.contains("expected a non-negative integer"),
+                "{args:?}: expected a load error for the model path, got: {err}"
+            );
+        }
+        for (bad, needle) in [
+            ("abc", "expected a non-negative integer, got \"abc\""),
+            ("1.5", "expected a non-negative integer, got \"1.5\""),
+            ("-1", "expected a non-negative integer, got \"-1\""),
+            ("", "expected a non-negative integer, got \"\""),
+            // the next flag is consumed as the count value and refused the same way
+            ("--out", "expected a non-negative integer, got \"--out\""),
+        ] {
+            let (ok, err) = run(&[cmd, "--checkpoint-every", bad, "--out", "/nonexistent/out", MISSING]);
+            assert!(!ok && err.contains(needle) && err.contains("usage:"), "{cmd} --checkpoint-every {bad:?}: {err}");
+        }
+        // a bare trailing `--checkpoint-every` with no value
+        let (ok, err) = run(&[cmd, "--checkpoint-every"]);
+        assert!(!ok && err.contains("--checkpoint-every needs a count") && err.contains("usage:"), "{cmd}: {err}");
+    }
+}

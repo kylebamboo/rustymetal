@@ -343,6 +343,7 @@ impl Gguf {
             // user's flag, so the adapter / excise refusals name Nemotron-H, not a flag nobody passed
             f32_residual: opts.f32_residual,
             media: None,
+            checkpoint_every: 0,
         };
         Ok(model)
     }

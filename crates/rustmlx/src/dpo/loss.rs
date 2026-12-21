@@ -66,7 +66,7 @@ impl Drop for DetachedRefGuard<'_> {
     }
 }
 
-fn gather_batch_hidden(model: &LlamaModel, batch: &Batch) -> Result<(Array, Vec<u32>)> {
+pub(super) fn gather_batch_hidden(model: &LlamaModel, batch: &Batch) -> Result<(Array, Vec<u32>)> {
     let w = batch.width();
     if w == 0 {
         return Err(Error::InvalidArgument("preference batch has no token to predict from".into()));
@@ -86,7 +86,7 @@ fn gather_batch_hidden(model: &LlamaModel, batch: &Batch) -> Result<(Array, Vec<
     Ok((x_tgt, ids))
 }
 
-fn sum_segments(nlls: &Array, start: usize, counts: &[usize]) -> Result<Array> {
+pub(super) fn sum_segments(nlls: &Array, start: usize, counts: &[usize]) -> Result<Array> {
     let mut parts = Vec::with_capacity(counts.len());
     let mut off = start;
     for &c in counts {
@@ -101,20 +101,24 @@ fn sum_segments(nlls: &Array, start: usize, counts: &[usize]) -> Result<Array> {
     }
 }
 
-/// Compute per-example completion NLL sums `(nll_w, nll_l)` (`F32 [B]` each) in a single
-/// checkpointed vocabulary `target_nlls` pass (`docs/FP_CONTRACT_DPO.md` §3).
+/// Compute per-example completion NLL sums `(nll_w, nll_l)` (`F32 [B]` each) by sequential
+/// chosen-then-rejected checkpointed `target_nlls` passes: each sequence owns its chunked
+/// cross-entropy macro-node, so only one sequence's head-row graph is live during backward
+/// (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §4, `docs/FP_CONTRACT_DPO.md` §3).
 pub(crate) fn pair_nll_sums(
     model: &LlamaModel,
     batch: &PreferenceBatch,
     dropout_ctx: Option<(u32, u32)>,
 ) -> Result<(Array, Array)> {
-    let (x_w, mut ids_all) = {
+    let (x_w, ids_w) = {
         let _g = match (model.adapter.as_ref(), dropout_ctx) {
             (Some(ad), Some((step, mb))) => Some(ad.dropout_guard(step, mb.saturating_mul(2))?),
             _ => None,
         };
         gather_batch_hidden(model, &batch.chosen)?
     };
+    let nlls_w = target_nlls(model, &x_w, &ids_w)?;
+    let nll_w = sum_segments(&nlls_w, 0, &batch.chosen_counts)?;
     let (x_l, ids_l) = {
         let _g = match (model.adapter.as_ref(), dropout_ctx) {
             (Some(ad), Some((step, mb))) => Some(ad.dropout_guard(step, mb.saturating_mul(2).saturating_add(1))?),
@@ -122,12 +126,8 @@ pub(crate) fn pair_nll_sums(
         };
         gather_batch_hidden(model, &batch.rejected)?
     };
-    let mw = ids_all.len();
-    ids_all.extend_from_slice(&ids_l);
-    let x_all = Array::try_concatenate(&[&x_w, &x_l], 0)?;
-    let nlls = target_nlls(model, &x_all, &ids_all)?;
-    let nll_w = sum_segments(&nlls, 0, &batch.chosen_counts)?;
-    let nll_l = sum_segments(&nlls, mw, &batch.rejected_counts)?;
+    let nlls_l = target_nlls(model, &x_l, &ids_l)?;
+    let nll_l = sum_segments(&nlls_l, 0, &batch.rejected_counts)?;
     Ok((nll_w, nll_l))
 }
 
@@ -160,16 +160,29 @@ pub(crate) fn preference_loss_terms(
     dropout_ctx: Option<(u32, u32)>,
 ) -> Result<(Array, Array, Array)> {
     cfg.validate()?;
+    let (nll_w, nll_l) = pair_nll_sums(model, batch, dropout_ctx)?;
+    terms_from_nlls(model, batch, cfg, ref_nlls, &nll_w, &nll_l)
+}
+
+/// Objective terms computed from per-example completion NLL sums `(nll_w, nll_l)` (`F32 [B]`).
+pub(crate) fn terms_from_nlls(
+    model: &LlamaModel,
+    batch: &PreferenceBatch,
+    cfg: &DpoConfig,
+    ref_nlls: Option<(&Array, &Array)>,
+    nll_w: &Array,
+    nll_l: &Array,
+) -> Result<(Array, Array, Array)> {
+    cfg.validate()?;
     let dev = model.device;
     let b = batch.len();
-    let (nll_w, nll_l) = pair_nll_sums(model, batch, dropout_ctx)?;
     let s = |v: f32| Array::scalar(v, dev);
 
     let (ell, r_w, r_l) = match cfg.kind {
         PreferenceLossKind::Dpo => {
             let (rw_ref, rl_ref) = ref_nlls.ok_or_else(|| Error::InvalidArgument("DPO loss requires reference NLL sums".into()))?;
-            let dw = rw_ref.try_binary(&nll_w, BinaryOp::Sub)?;
-            let dl = rl_ref.try_binary(&nll_l, BinaryOp::Sub)?;
+            let dw = rw_ref.try_binary(nll_w, BinaryOp::Sub)?;
+            let dl = rl_ref.try_binary(nll_l, BinaryOp::Sub)?;
             let beta = s(cfg.beta)?;
             let rw = dw.try_binary(&beta, BinaryOp::Mul)?;
             let rl = dl.try_binary(&beta, BinaryOp::Mul)?;

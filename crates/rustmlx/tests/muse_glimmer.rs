@@ -9,13 +9,16 @@
 mod tmp_path;
 use tmp_path::TmpPath;
 
+#[path = "support/llama_synth.rs"]
+mod llama_synth;
+
 use rustmlx::finetune::{FullTrainConfig, FullTrainer};
 use rustmlx::gguf::{ArrayValue, GgmlType, Gguf, GgufLoadOptions, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
 use rustmlx::imatrix::{CollectOptions, ImatrixCollector};
 use rustmlx::kvcache::{KvCacheConfig, KvQuant};
 use rustmlx::lora::{
-    LOSS_CHUNK_ROWS_FORCE, LoraAdapter, LoraConfig, LoraTrainer, Module, base_arrays,
+    Batch, LOSS_CHUNK_ROWS_FORCE, LoraAdapter, LoraConfig, LoraTrainer, Module, base_arrays,
     completion_mask, loss as lora_loss,
 };
 use rustmlx::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections};
@@ -726,5 +729,58 @@ fn muse_glimmer_fast_decode_folds_the_attention_gate() {
     assert_eq!((nf, ne), (4, 0), "gated decode nodes per step (Fast, Exact)");
     for (i, (f, e)) in fast.iter().zip(&exact).enumerate() {
         assert!((f - e).abs() <= 0.05 * scale, "logit {i}: fast {f} vs exact {e} (scale {scale})");
+    }
+}
+
+/// Activation checkpointing (`checkpoint_every` = 1 and 2 vs 0) is 0-ULP bit-identical in loss
+/// and every gradient, on GPU and CPU, with dropout 0.0 and 0.1, for Muse-Glimmer and dense
+/// Llama (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+#[test]
+fn muse_and_llama_grad_checkpoint_zero_ulp() {
+    let tmp = TmpPath::dir("rustmlx_muse", "ckpt");
+    let muse = tmp.join("muse_ckpt.gguf");
+    write_synth_muse_gguf(&muse, &SynthMuseOpts::default());
+    let llama = tmp.join("llama_ckpt.gguf");
+    llama_synth::write_synth_llama_gguf(&llama);
+
+    let mt = [58u32, 62, 12, 63, 7, 19, 61, 62, 23, 63, 31, 44, 61];
+    let mm = completion_mask(10, mt.len());
+    let lt = [2u32, 5, 11, 7, 60, 14, 33, 8, 55, 3, 49, 21];
+    let lm = completion_mask(6, lt.len());
+    for (tag, path, tokens, mask, seed) in [("muse", &muse, &mt[..], &mm[..], 77u64), ("llama", &llama, &lt[..], &lm[..], 55)] {
+        let mut mg = Gguf::open(path, Device::Gpu).unwrap().load_model().unwrap();
+        let mut mc = Gguf::open(path, Device::Cpu).unwrap().load_model().unwrap();
+        assert_eq!((mg.checkpoint_every, mc.checkpoint_every), (0, 0), "{tag}: checkpoint_every default");
+        let batch = Batch::single(tokens, mask).unwrap();
+        let targets = mask.iter().filter(|&&b| b).count();
+        let run = |m: &mut LlamaModel, ck: usize| -> (Vec<Vec<u32>>, u32) {
+            m.checkpoint_every = ck;
+            let mut tr = LoraTrainer::new(m, 0.0, 0.0).unwrap();
+            tr.accumulate(m, &batch).unwrap();
+            let (grads, l, n) = tr.accumulated().unwrap();
+            assert_eq!(n, targets);
+            (grads.iter().map(|g| bits(&g.to_vec().unwrap())).collect(), l.to_vec().unwrap()[0].to_bits())
+        };
+        for dropout in [0.0_f64, 0.1] {
+            let lcfg = LoraConfig { r: 4, alpha: 8.0, seed, dropout, ..LoraConfig::all_linear() };
+            mg.adapter = Some(LoraAdapter::new(&mg, lcfg.clone()).unwrap());
+            mc.adapter = Some(LoraAdapter::new(&mc, lcfg).unwrap());
+            let (g0, l0) = run(&mut mg, 0);
+            let (c0, cl0) = run(&mut mc, 0);
+            assert_eq!(g0, c0, "{tag} dropout={dropout} ck=0: GPU != CPU grads");
+            assert_eq!(l0, cl0, "{tag} dropout={dropout} ck=0: GPU != CPU loss");
+            assert!(f32::from_bits(l0).is_finite());
+            for ck in [1usize, 2] {
+                let (g, l) = run(&mut mg, ck);
+                assert_eq!((&g, l), (&g0, l0), "{tag} dropout={dropout} GPU ck={ck} != ck=0");
+                let (c, cl) = run(&mut mc, ck);
+                assert_eq!((&c, cl), (&c0, cl0), "{tag} dropout={dropout} CPU ck={ck} != ck=0");
+                assert_eq!((&g, l), (&c, cl), "{tag} dropout={dropout} ck={ck}: GPU != CPU");
+            }
+            mg.adapter = None;
+            mc.adapter = None;
+            mg.checkpoint_every = 0;
+            mc.checkpoint_every = 0;
+        }
     }
 }

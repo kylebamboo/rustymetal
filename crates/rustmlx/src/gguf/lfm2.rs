@@ -242,6 +242,7 @@ impl Gguf {
             nemotron_h: Some(Box::new(NemotronHExtra { config: nh, layers: blocks })),
             f32_residual: opts.f32_residual,
             media: None,
+            checkpoint_every: 0,
         })
     }
 }
