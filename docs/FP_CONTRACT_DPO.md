@@ -132,7 +132,62 @@ Given a batch of $B \ge 1$ preference pairs $(x_b, y_{w,b}, y_{l,b})$ (`b = 0..B
 
 ---
 
-## 4. Non-Equivalent Mutations Killed by Tests
+## 4. Reference NLL Cache (`--cache-ref-logprobs`)
+
+`rustmlx::dpo::ref_cache` (Cargo-free; streaming `Sha256` digests in 1 MiB file reads; re-exported as
+`rustmlx::dpo::{RefCacheKey, compute_ref_nlls, load_ref_cache, save_ref_cache_atomic}`) lets `dpo-train`
+replace the per-step `DetachedRefGuard` reference forward of §1 with a verified `*.safetensors` cache.
+`pi_ref` is pinned to `"base"` — the same frozen base model §1 scores; the cache stores the pair's full
+reference pass, not a third distribution.
+
+1. **File contents.** Metadata `format = "rustmlx.dpo-ref-nll"`, `version = "1"`, `num_pairs`,
+   `dataset_sha256`, `pairs_sha256`, `delimiters_sha256`, `tokenizer_sha256`, `base_model_sha256`,
+   `init_adapter_sha256` (`"none"` without `--init-adapter`), `pad_id`, `pi_ref = "base"`, `compute_device`;
+   tensors `ref_nll_w` / `ref_nll_l` (`F32 [N]`, the §1 sums) and `pair_sha256` (`U32 [N, 8]`).
+   `dataset_sha256` is the domain-tagged SHA-256 of the tokenized dataset (prompt lengths, chosen and rejected
+   token ids) plus `delimiters_sha256`, `tokenizer_sha256` and `pairs_sha256`; `pairs_sha256` chains each
+   pair's `pair_digest` (`prompt_len`, chosen ids, rejected ids; every field length-prefixed).
+2. **Content-only keys.** `model_and_tokenizer_sha256` streams each weight shard, `config.json` and
+   `tokenizer.json` (HF directory, `Weights::open_dir` selection order) or the single `.gguf` file in 1 MiB
+   chunks with a length-prefixed `(name, length)` frame — no path or mtime, so a copied model hits the cache
+   and a changed file does not. `init_adapter_sha256` streams `adapter_config.json` and
+   `adapter_model.safetensors` (or `"none"` without `--init-adapter`).
+3. **Compute and atomic write.** `compute_ref_nlls` runs `ref_pair_nll_sums` per pair (`DetachedRefGuard`,
+   `no_grad`, §1) and rejects a non-finite sum with `Error::Format`. `save_ref_cache_atomic` writes a
+   sibling `<file>.tmp.<pid>` file, `sync_all`s and renames it; any error removes the temp file. The parent
+   directory must already exist.
+4. **Fail-closed load.** `load_ref_cache` rejects (never recomputes, never falls back): an unknown,
+   duplicate or missing metadata key, a wrong `format`, an empty `compute_device`, or an unparseable
+   `num_pairs` / `pad_id` (`Error::Format`); a `version` or `pi_ref` other than `1` / `base`
+   (`Error::Unsupported`); `num_pairs`, `pad_id` or any of the six digests (`Error::InvalidArgument`,
+   naming the field and, for a digest, a 16-character prefix — never token ids); an extra, missing,
+   wrong-dtype or wrong-shape tensor or a `pair_sha256` byte length disagreeing with `[N, 8]`, or a
+   non-finite `ref_nll_w` / `ref_nll_l` (`Error::Format`); a `pair_sha256` row differing from the key
+   (`Error::InvalidArgument`, 16-character hex prefix). `load_ref_cache` also rejects a key whose
+   `pair_words.len() != num_pairs * 8` (`Error::InvalidArgument`). `prefix16` takes at most 16 Unicode
+   scalar values by `char_indices` (never a byte index), so non-ASCII metadata cannot panic.
+5. **Trainer binding.** `DpoTrainer::with_ref_cache(ref_w, ref_l)` accepts only `PreferenceLossKind::Dpo`,
+   `F32` 1-D arrays of equal non-zero length on one device matching the model and optimizer, and finite
+   values. Once installed, `step_batch_indexed` / `accumulate_indexed` / `step_accum_indexed` gather the
+   pair rows (`gather_cached_refs`, `pair_indices.len()` must equal the batch length and every index must be
+   in range) and `step_batch` / `step_pair` / `accumulate` / `step_accum` fail closed with
+   `Error::InvalidArgument`.
+6. **CLI.** `--cache-ref-logprobs FILE` computes and saves on a miss, loads on a hit and never overwrites a
+   mismatch; `--rewrite-ref-logprobs` recomputes and atomically replaces (requires
+   `--cache-ref-logprobs`). Both are refused before load with `--loss simpo|orpo`. When a cache is
+   installed the per-step reference forward is skipped and the loop steps with `step_batch_indexed`
+   (`accum == 1`) or `step_accum_indexed`. Cache hit / computation reports a key short id
+   (`RefCacheKey::short_id`, 16 hex), not the dataset.
+
+Tests (`crates/rustmlx/tests/dpo.rs`, `crates/rustmlx/src/dpo/ref_cache/tests.rs`,
+`crates/rustmlx/tests/cli_refusals.rs`) pin a 0-ULP live → save → load round trip and GPU ↔ CPU load, 3-step
+training equivalence (loss, rewards, grad norm, final adapter bits) across shuffled orderings, batch sizes,
+`pad_id` and `LOSS_CHUNK_ROWS_FORCE`, the 1-ULP tamper kill, every refusal above, and the CLI
+create/hit/rewrite/corrupt sequence.
+
+---
+
+## 5. Non-Equivalent Mutations Killed by Tests
 
 1. Using `min(z, 0) - log(1 + exp(-|z|))` in `log_sigmoid_f32` (caught by `z = ±0.0` VJP == `0.5` test
    and step-0 DPO gradient check).
