@@ -6,10 +6,16 @@
 //! construction with zero new Metal kernels or `Prim` variants.
 
 mod cvec;
+mod probes;
 mod procrustes;
 mod tap;
 
 pub use cvec::load_control_vectors;
+pub use probes::{ATTN_PROBE_MAX_BYTES, AttentionWeightsTap, MlpActivationKind, MlpActivationTap};
+pub(crate) use probes::{
+    check_attn_probe_cap, compute_key_window, exact_attention_weights, gather_leading_rows,
+    push_mlp_tap_arrays,
+};
 
 pub use procrustes::{FitAudit, ProcrustesMap};
 pub use reference::procrustes::{

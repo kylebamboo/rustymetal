@@ -51,7 +51,7 @@ pub use active::{ActiveAdapter, AdapterOverrideGuard, clear_adapter_override, ov
 pub use adapter::*;
 pub use config::*;
 pub use dora::{DORA_NORM_CHUNK_ROWS, DORA_NORM_CHUNK_ROWS_FORCE};
-pub(crate) use ffn::{feed_forward, linear_adapted};
+pub(crate) use ffn::{feed_forward, feed_forward_probed, linear_adapted};
 pub use ia3::{Ia3Config, check_ia3_cli_flags};
 pub(crate) use ia3::{scale_input, scale_input_gathered};
 pub use merge::*;
