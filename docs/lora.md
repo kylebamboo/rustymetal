@@ -283,7 +283,8 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
   + `alloc::max_cached_bytes()`. With `--preflight-only` the report prints and the run exits
   without loading the model (`--out` may be omitted).
 - **Phase B** (after the model loads, `lora::estimate_memory_for(&model, &cfg, checkpoint_every,
-  TrainShape { seq_len, batch, is_dpo })`; the CLIs pass `checkpoint_every = 0`): resident base
+  TrainShape { seq_len, batch, is_dpo })`; the CLIs pass the resolved `checkpoint_every` from
+  `--checkpoint-every` / `--grad-checkpoint` / `--low-mem`, default `0`): resident base
   weights × multiplier, trainable state (`master_and_optim_bytes` 12 B/elem + `grad_and_accum_bytes`
   8 B/elem, i.e. `20 × trainable_params`), backward-aware activations (`layers_live` layers with
   `layers_live = checkpoint_every.min(num_layers)`, or all layers when `checkpoint_every = 0`)

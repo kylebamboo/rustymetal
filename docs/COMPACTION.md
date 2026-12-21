@@ -4,7 +4,7 @@ Question: does rustmlx need llama.cpp-style KV-cache defragmentation ("compactio
 live rows forward so the free space is one contiguous region)? This note measures the current
 cache first and plans only what the measurements justify. Semantics live in
 [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes"; code in `crates/rustmlx/src/kvcache.rs` and
-`kvcache/{estimate,checkpoint}.rs`.
+`kvcache/{estimate,checkpoint,shrink}.rs`.
 
 ## Measurements
 
