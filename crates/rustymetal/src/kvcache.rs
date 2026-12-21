@@ -417,6 +417,15 @@ impl KvCache {
         self.linear.get(i).and_then(Option::as_ref)
     }
 
+    /// Layer `i`'s DSA indexer keys and KPool (`None` on layers that did not run an indexer).
+    #[doc(hidden)]
+    pub fn index_stores(&self, layer: usize) -> (Option<&Array>, Option<&Array>) {
+        (
+            self.qwen4_idx_k.get(layer).and_then(Option::as_ref),
+            self.qwen4_idx_pool.get(layer).and_then(Option::as_ref),
+        )
+    }
+
     /// The stores of every layer (to evaluate them, e.g. between prefill chunks).
     pub(crate) fn arrays(&self) -> Vec<&Array> {
         let states = self.linear.iter().flatten().flat_map(|s| [&s.conv, &s.s]);

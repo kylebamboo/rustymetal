@@ -528,7 +528,8 @@ impl KvCache {
 
     /// As [`KvCache::truncate_speculative`] without calling `crate::eval` on recurrent caches,
     /// so multi-slot batch verification can drain all rejected slots' lazy rollbacks in one `eval`.
-    pub(crate) fn truncate_speculative_no_eval(&mut self, keep: usize) -> Result<()> {
+    #[doc(hidden)]
+    pub fn truncate_speculative_no_eval(&mut self, keep: usize) -> Result<()> {
         self.capture_spec_steps = false;
         if !self.has_recurrent_state() {
             self.spec_steps = None;

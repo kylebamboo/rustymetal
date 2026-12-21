@@ -28,7 +28,7 @@ impl LlamaModel {
         if self.qwen4.is_some() {
             return self.attn_impl != crate::AttnImpl::Flash;
         }
-        if self.gemma4.is_some() {
+        if self.gemma4.is_some() || self.deepseek2.is_some() || self.glm5.is_some() {
             return true;
         }
         self.generic_gqa_batch()
@@ -111,6 +111,20 @@ impl LlamaModel {
         {
             return crate::gemma4::forward_batch_tokens_selected(
                 self, g4, slot_tokens, caches, all_rows_per_slot,
+            );
+        }
+        if let Some(ds) = &self.deepseek2
+            && self.steer.is_none()
+        {
+            return crate::deepseek2::forward_batch_tokens_selected(
+                self, ds, slot_tokens, caches, capture_spec_steps, all_rows_per_slot,
+            );
+        }
+        if let Some(g5) = &self.glm5
+            && self.steer.is_none()
+        {
+            return crate::glm5::forward_batch_tokens_selected(
+                self, g5, slot_tokens, caches, capture_spec_steps, all_rows_per_slot,
             );
         }
         // Specialized architectures or steering fall back cleanly to per-slot forwards.
@@ -309,7 +323,7 @@ impl LlamaModel {
     /// Like [`Self::forward_batch_tokens`], but when `all_rows_per_slot[s]` is `false` only emits
     /// the last token's logits row for slot `s` (skipping unused `head_hc` + `lm_head` work on
     /// grammar forced-run tokens in Qwen4).
-    pub(crate) fn forward_batch_tokens_selected(
+    pub fn forward_batch_tokens_selected(
         &self,
         slot_tokens: &[&[u32]],
         caches: &mut [&mut KvCache],
@@ -324,12 +338,14 @@ impl LlamaModel {
                 all_rows_per_slot.len()
             )));
         }
-        // Standard GQA, Qwen4, and Gemma4 all slice hidden rows before `lm_head` inside
-        // `forward_batch_tokens_inner`; only non-standard fallback architectures return `M_tot` rows.
+        // Standard GQA, Qwen4, Gemma4, DeepSeek2, and Glm5Next slice hidden rows before
+        // `lm_head` inside `forward_batch_tokens_inner`. Other fallbacks return `M_tot` rows.
         let has_native_slice = (b == 1 && !capture_spec_steps)
             || (self.steer.is_none()
                 && ((self.qwen4.is_some() && self.attn_impl != crate::AttnImpl::Flash)
-                    || self.gemma4.is_some()))
+                    || self.gemma4.is_some()
+                    || self.deepseek2.is_some()
+                    || self.glm5.is_some()))
             || self.generic_gqa_batch();
         let all = self.forward_batch_tokens_inner(slot_tokens, caches, capture_spec_steps, Some(all_rows_per_slot))?;
         if has_native_slice
