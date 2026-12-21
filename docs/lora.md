@@ -237,7 +237,9 @@ file (`tokenizer.ggml.add_bos_token = true`) but not on `tokenizer.json`.
 `lora::estimate_memory`):
 
 - **Ordinary LoRA** (non-quantised `bf16`/`f16`/`f32` safetensors directory, including dense MoE in
-  either standard Hugging Face `mlp.experts.{0..E}.*` or `mlx-lm` `mlp.switch_mlp.*` layout):
+  either standard Hugging Face `mlp.experts.{0..E}.*` or `mlx-lm` `mlp.switch_mlp.*` layout, and
+  Gemma 4 from the multi-shard BF16 HF safetensors loader with `model_type = "gemma4"` /
+  `"gemma4_text"`; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §2.4):
   trains directly against the exact published floating-point weights with zero quantisation noise,
   simplifies parity checks against Hugging Face `transformers` + `peft` / Unsloth `bf16` LoRA, and
   supports **deterministic adapter merging (`merge_and_unload`)** into a standalone Hugging Face

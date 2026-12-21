@@ -92,6 +92,8 @@ surround the tensor; every other shard is prefetched whole.
 Metadata-only opens (`Gguf::open_header_only`: the router's memory estimates, the encoder architecture sniff) map the file and touch only the header whatever these flags say, so a router config of many GGUFs reads and prefetches only the models it loads. Both flags are on `rustmlx generate`, `rustmlx serve` (single model, router and `--models-config`) and `rustmlx eval-ppl`;
 `rustmlx::set_prefetch_weight_files` / `set_map_weight_files` are the library switches.
 
+When a **safetensors** file cannot be mapped (unpadded header, as MLX writes; no window fitting the device's largest buffer; or `--no-mmap`), `SafeTensors::open` prints one line to stderr naming the file — `warning: <path>: safetensors weights are not mapped (unpadded header, no window fit, or --no-mmap); copied into anonymous memory instead of viewed zero-copy` — and its tensors are copied into anonymous memory rather than viewed zero-copy.
+
 ## The PLE table (`per_layer_token_embd.weight`)
 
 The Qwen4 PLE table is a `Q8_0` `[rows, head_dim]` table of ~160M rows (~20.3 GiB) that `PleTable` opens
