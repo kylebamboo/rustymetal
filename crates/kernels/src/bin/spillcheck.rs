@@ -1,0 +1,328 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // tests/examples/tools may unwrap
+//! T1 decode kernel register-spill check (research-spill-audit memo §4).
+//!
+//!   cargo run --release -p kernels --bin spillcheck
+//!
+//! Compiles every T1 decode kernel listed in memo §4 with `CompileOptions::fast_t1()`,
+//! creates its compute pipeline with a non-null reflection out-pointer, and reads
+//! `usageFlags` bit 0 (`kernelRegisterSpill`) and bit 4
+//! (`kernelThreadInvariantRegisterSpill`). Prints one line per kernel:
+//!
+//!   <name> kernelRegisterSpill=<0|1> kernelThreadInvariantRegisterSpill=<0|1>
+//!
+//! Exits 0 iff every listed kernel compiles with reflection and both bits are 0, 1 if any
+//! listed kernel reports a spill bit, and 2 on a tool error (compile failure, nil
+//! reflection, missing `usageFlags` selector).
+
+#![deny(unsafe_code)]
+
+use kernels::metal::{Error, Library, SpillFlags};
+use kernels::Context;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("spillcheck: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run() -> kernels::metal::Result<ExitCode> {
+    if let Some(a) = std::env::args().nth(1) {
+        if a == "-h" || a == "--help" {
+            println!("usage: spillcheck");
+            return Ok(ExitCode::SUCCESS);
+        }
+        eprintln!("spillcheck: unknown option {a:?} (usage: spillcheck)");
+        return Ok(ExitCode::from(2));
+    }
+    let ctx = Context::new()?;
+    let names = decode_kernel_names(ctx.caps.simdgroup_bf16);
+    for name in &names {
+        if !is_decode_kernel(name) {
+            return Err(Error::Internal(format!("generated decode kernel `{name}` is outside the memo §4 filter")));
+        }
+    }
+
+    // One fresh library per T1 fast domain (no binary archive, no cache).
+    let mut libs: HashMap<&'static str, Library> = HashMap::new();
+    for name in &names {
+        let key = domain_group(name);
+        if !libs.contains_key(key) {
+            libs.insert(key, ctx.compile_domain_for(name)?);
+        }
+    }
+
+    let mut out = String::new();
+    let mut spilling = 0usize;
+    for name in &names {
+        let Some(lib) = libs.get(domain_group(name)) else {
+            return Err(Error::Internal(format!("no library compiled for kernel `{name}`")));
+        };
+        let func = lib.function(name)?;
+        let flags: SpillFlags = ctx.device.compute_pipeline_spill_flags(&func)?;
+        let rs = u8::from(flags.register_spill);
+        let tis = u8::from(flags.thread_invariant_register_spill);
+        spilling += usize::from(rs != 0 || tis != 0);
+        let _ = writeln!(out, "{name} kernelRegisterSpill={rs} kernelThreadInvariantRegisterSpill={tis}");
+    }
+    print!("{out}");
+    Ok(if spilling == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+/// The T1 fast domain that owns `name` (matches `domains::Domain::for_kernel`).
+fn domain_group(name: &str) -> &'static str {
+    if name.starts_with("t1_dense_") {
+        "t1_dense"
+    } else if name.starts_with("t1_gguf_") {
+        "t1_gguf"
+    } else if name.starts_with("t1_moe_") {
+        "t1_moe"
+    } else if name.starts_with("t1_attn_") {
+        "t1_attn"
+    } else {
+        "other"
+    }
+}
+
+/// Memo §4 decode-kernel host-name filter (T1 decode only; §5 families excluded).
+fn is_decode_kernel(name: &str) -> bool {
+    const PREFIXES: [&str; 11] = [
+        "t1_dense_mv_",
+        "t1_gguf_qmv_m1_",
+        "t1_gguf_qmv_act_",
+        "t1_moe_gguf_qmv_",
+        "t1_moe_gguf_bucket_qmv_",
+        "t1_attn_flash_decode_",
+        "t1_attn_pv_splitk_",
+        "t1_attn_pv_reduce_",
+        "t1_attn_mla_decode_mm_",
+        "t1_attn_rel_sink_decode_",
+        "t1_attn_norm_add_norm_",
+    ];
+    if PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return true;
+    }
+    // The q4k/q5k/q6k/q40 files are M == 1 decode for the `qmv` and `act` kinds only.
+    const SCHED_PREFIXES: [&str; 4] = ["t1_gguf_q4k_", "t1_gguf_q5k_", "t1_gguf_q6k_", "t1_gguf_q40_"];
+    SCHED_PREFIXES.iter().any(|p| {
+        name.strip_prefix(p)
+            .is_some_and(|rest| rest.starts_with("qmv_") || rest.starts_with("act_"))
+    })
+}
+
+const DTYPES: [&str; 3] = ["f32", "f16", "bf16"];
+const KV_DTYPES: [&str; 5] = ["f32", "f16", "bf16", "f32_kvf16", "f32_kvbf16"];
+const GGUF_FORMATS: [&str; 22] = [
+    "q8_0", "q4_k", "q6_k", "q4_0", "q4_1", "q5_0", "q5_1", "q2_k", "q3_k", "q5_k", "iq4_nl", "iq4_xs",
+    "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "mxfp4", "nvfp4", "q1_0", "q2_0", "ptq1_0",
+];
+const DENSE_MV_DTAGS: [&str; 5] = ["f32", "f16", "f16_f32", "bf16", "bf16_f32"];
+const FLASH_DECODE_D: [u32; 4] = [64, 128, 256, 512];
+const REL_SINK_D: [u32; 3] = [64, 128, 256];
+
+/// Every host name instantiated for the memo §4 decode families, in source order.
+fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    // dense_mv_t1.metal: t1_dense_mv_{nc,kc}_{f32,f16,f16_f32,bf16,bf16_f32}
+    for dt in DENSE_MV_DTAGS {
+        for layout in ["nc", "kc"] {
+            names.push(format!("t1_dense_mv_{layout}_{dt}"));
+        }
+    }
+    // gguf_qmv_t1.metal: m1 (token) and act (T=1 fused epilogue), 22 formats x 3 dtypes
+    for fmt in GGUF_FORMATS {
+        for dt in DTYPES {
+            names.push(format!("t1_gguf_qmv_m1_{fmt}_{dt}"));
+            names.push(format!("t1_gguf_qmv_act_{fmt}_{dt}"));
+        }
+    }
+    // gguf_{q4k,q5k,q6k,q40}_t1.metal: the schedules their host tables instantiate
+    push_schedules(&mut names, "t1_gguf_q4k_", "qmv", &[(2, 2), (3, 4), (6, 1), (6, 2)]);
+    push_schedules(&mut names, "t1_gguf_q4k_", "act", &[(2, 2)]);
+    push_schedules(&mut names, "t1_gguf_q5k_", "qmv", &[(2, 2)]);
+    push_schedules(&mut names, "t1_gguf_q5k_", "act", &[(2, 2)]);
+    push_schedules(&mut names, "t1_gguf_q6k_", "qmv", &[(2, 2)]);
+    push_schedules(&mut names, "t1_gguf_q6k_", "act", &[(2, 4)]);
+    push_schedules(&mut names, "t1_gguf_q40_", "qmv", &[(2, 2), (2, 4), (3, 2), (4, 2), (4, 1)]);
+    push_schedules(&mut names, "t1_gguf_q40_", "act", &[(2, 4), (2, 2), (1, 4)]);
+    // moe_qmv_t1.metal and moe_bucket_qmv_t1.metal: 22 formats x 3 dtypes x {qmv, act}
+    for fmt in GGUF_FORMATS {
+        for dt in DTYPES {
+            names.push(format!("t1_moe_gguf_qmv_{fmt}_{dt}"));
+            names.push(format!("t1_moe_gguf_qmv_act_{fmt}_{dt}"));
+            names.push(format!("t1_moe_gguf_bucket_qmv_{fmt}_{dt}"));
+            names.push(format!("t1_moe_gguf_bucket_qmv_act_{fmt}_{dt}"));
+        }
+    }
+    // flash_decode_t1.metal: decode + batch (5 KV dtags x 4 D), q8 (3 x 4), reduce/gated (3)
+    for dt in KV_DTYPES {
+        for d in FLASH_DECODE_D {
+            names.push(format!("t1_attn_flash_decode_d{d}_{dt}"));
+            names.push(format!("t1_attn_flash_decode_batch_d{d}_{dt}"));
+        }
+    }
+    for dt in DTYPES {
+        for d in FLASH_DECODE_D {
+            names.push(format!("t1_attn_flash_decode_q8_d{d}_{dt}"));
+        }
+        names.push(format!("t1_attn_flash_decode_reduce_{dt}"));
+        names.push(format!("t1_attn_flash_decode_reduce_gated_{dt}"));
+    }
+    // decode_pv_splitk_t1.metal: splitk (5 KV dtags) + reduce (3 dtypes)
+    for dt in KV_DTYPES {
+        names.push(format!("t1_attn_pv_splitk_{dt}"));
+    }
+    for dt in DTYPES {
+        names.push(format!("t1_attn_pv_reduce_{dt}"));
+    }
+    // mla_decode_mm_t1.metal: the two bf16 tags exist only under RX_T1_BF16_SIMDGROUP
+    for tag in ["f16", "f32_f16"] {
+        names.push(format!("t1_attn_mla_decode_mm_{tag}"));
+    }
+    if simdgroup_bf16 {
+        for tag in ["bf16", "f32_bf16"] {
+            names.push(format!("t1_attn_mla_decode_mm_{tag}"));
+        }
+    }
+    // rel_sink_attn_t1.metal: decode d{64,128,256} (5 KV dtags) + decode_reduce (3)
+    for dt in KV_DTYPES {
+        for d in REL_SINK_D {
+            names.push(format!("t1_attn_rel_sink_decode_d{d}_{dt}"));
+        }
+    }
+    for dt in DTYPES {
+        names.push(format!("t1_attn_rel_sink_decode_reduce_{dt}"));
+    }
+    // norm_t1.metal: activation dtype + weight dtype pairs
+    for (dtag, wtag) in [("f32", "f32"), ("f16", "f16"), ("bf16", "bf16"), ("f16", "f32"), ("bf16", "f32")] {
+        names.push(format!("t1_attn_norm_add_norm_{dtag}_{wtag}"));
+    }
+    names
+}
+
+/// Push `{prefix}{kind}_nr{nr}_sg{sg}_{dt}` for every schedule x dtype tag.
+fn push_schedules(names: &mut Vec<String>, prefix: &str, kind: &str, schedules: &[(u32, u32)]) {
+    for &(nr, sg) in schedules {
+        for dt in DTYPES {
+            names.push(format!("{prefix}{kind}_nr{nr}_sg{sg}_{dt}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn decode_name_filter_accepts_memo_section_4_families() {
+        let accepted = [
+            "t1_dense_mv_nc_f32",
+            "t1_dense_mv_kc_bf16_f32",
+            "t1_gguf_qmv_m1_q8_0_bf16",
+            "t1_gguf_qmv_act_ptq1_0_f32",
+            "t1_gguf_q4k_qmv_nr2_sg2_f16",
+            "t1_gguf_q4k_act_nr2_sg2_f32",
+            "t1_gguf_q5k_qmv_nr2_sg2_bf16",
+            "t1_gguf_q6k_act_nr2_sg4_f32",
+            "t1_gguf_q40_qmv_nr4_sg1_f16",
+            "t1_moe_gguf_qmv_q4_k_f16",
+            "t1_moe_gguf_qmv_act_iq4_xs_bf16",
+            "t1_moe_gguf_bucket_qmv_q6_k_f32",
+            "t1_moe_gguf_bucket_qmv_act_mxfp4_bf16",
+            "t1_attn_flash_decode_d64_f32",
+            "t1_attn_flash_decode_q8_d512_bf16",
+            "t1_attn_flash_decode_reduce_f32",
+            "t1_attn_flash_decode_reduce_gated_bf16",
+            "t1_attn_flash_decode_batch_d256_f32_kvbf16",
+            "t1_attn_pv_splitk_f16",
+            "t1_attn_pv_reduce_bf16",
+            "t1_attn_mla_decode_mm_f16",
+            "t1_attn_mla_decode_mm_f32_bf16",
+            "t1_attn_rel_sink_decode_d128_f32_kvf16",
+            "t1_attn_rel_sink_decode_reduce_bf16",
+            "t1_attn_norm_add_norm_bf16_f32",
+        ];
+        for name in accepted {
+            assert!(is_decode_kernel(name), "{name} must be listed as a T1 decode kernel");
+        }
+    }
+
+    #[test]
+    fn decode_name_filter_rejects_memo_section_5_families() {
+        let rejected = [
+            // Prefill / GEMM
+            "t1_dense_mm16_f32",
+            "t1_dense_mm64_bf16",
+            "t1_gguf_mm_nr4_sg2_f16",
+            "t1_gguf_q4k_mm_nr2_sg2_f32",
+            "t1_moe_gguf_mm_q4_k_f32",
+            "t1_moe_dense_mm32_f32",
+            "t1_attn_flash_prefill_d128_f32",
+            "t1_attn_mla_prefill_f16",
+            "t1_attn_rel_sink_prefill_d128_f32",
+            // Not decode-only (MTP / QSA / MLA splitk / shortconv / mhc / kda)
+            "t1_gguf_qmv_m4_q8_0_f32",
+            "t1_gguf_qmv_m7_q8_0_bf16",
+            "t1_attn_qsa_select_f32",
+            "t1_attn_qsa_attn_bf16",
+            "t1_attn_mla_splitk_f16",
+            "t1_attn_mla_reduce_bf16",
+            "t1_attn_shortconv_f32",
+            "t1_kda_f32",
+            "t1_mhc_f32",
+            // T2 kernels
+            "matvec_f32",
+            "qmatvec_q8_0_q8_0",
+            "attention_decode_f32_kvcache",
+            "gguf_matvec_q4_k",
+            "probe_fp32",
+            "matmul_f32",
+            "rmsnorm_f32",
+            "dequantize_q4_0",
+        ];
+        for name in rejected {
+            assert!(!is_decode_kernel(name), "{name} must not be listed as a T1 decode kernel");
+        }
+    }
+
+    #[test]
+    fn decode_list_is_unique_filtered_and_fast_domain() {
+        let names = decode_kernel_names(true);
+        let mut seen = HashSet::new();
+        for name in &names {
+            assert!(seen.insert(name.as_str()), "duplicate decode kernel name {name}");
+            assert!(is_decode_kernel(name), "{name} rejected by the decode filter");
+            assert_ne!(domain_group(name), "other", "{name} has no T1 fast domain");
+        }
+        let count = |p: &str| names.iter().filter(|n| n.starts_with(p)).count();
+        assert_eq!(count("t1_dense_mv_"), 10);
+        assert_eq!(count("t1_gguf_qmv_m1_"), 66);
+        assert_eq!(count("t1_gguf_qmv_act_"), 66);
+        assert_eq!(count("t1_gguf_q4k_"), 15);
+        assert_eq!(count("t1_gguf_q5k_"), 6);
+        assert_eq!(count("t1_gguf_q6k_"), 6);
+        assert_eq!(count("t1_gguf_q40_"), 24);
+        assert_eq!(count("t1_moe_gguf_qmv_"), 132);
+        assert_eq!(count("t1_moe_gguf_bucket_qmv_"), 132);
+        assert_eq!(count("t1_attn_flash_decode_"), 58);
+        assert_eq!(count("t1_attn_pv_"), 8);
+        assert_eq!(count("t1_attn_mla_decode_mm_"), 4);
+        assert_eq!(count("t1_attn_rel_sink_decode_"), 18);
+        assert_eq!(count("t1_attn_norm_add_norm_"), 5);
+        assert_eq!(names.len(), 550);
+
+        let no_bf16 = decode_kernel_names(false);
+        assert_eq!(no_bf16.len(), 548);
+        assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
+        assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
+        assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));
+        assert!(no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_f16"));
+    }
+}

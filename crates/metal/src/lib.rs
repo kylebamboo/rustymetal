@@ -259,7 +259,7 @@ mod compile;
 mod device;
 
 pub use buffer::{HOSTMEM_LIVE, HOSTMEM_MAPPED_LIVE, HostMem, ReadOnlyMap};
-pub use compile::{LanguageVersion, MathMode};
+pub use compile::{LanguageVersion, MathMode, SpillFlags};
 pub use device::{GpuFamily, MTLSize, PipelineArchive, ResourceOptions};
 
 /// The tests' temp-file guard (shared with the other crates' tests).

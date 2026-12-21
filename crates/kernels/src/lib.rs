@@ -369,6 +369,15 @@ impl Context {
         self.device.new_library_with_source(src, opts)
     }
 
+    /// Compile a fresh library for the domain that owns `name` (no binary archive, no
+    /// cache; T1 fast options for fast domains, bit-exact otherwise). Used by tools.
+    pub fn compile_domain_for(&self, name: &str) -> Result<Library> {
+        let dom = domains::Domain::for_kernel(name);
+        let src = dom.source(self.caps.simdgroup_bf16);
+        let opts = if dom.is_fast() { CompileOptions::fast_t1()? } else { CompileOptions::bit_exact()? };
+        self.device.new_library_with_source(&src, &opts)
+    }
+
     /// Cached pipeline for `name`. Rejects pipelines that violate the dispatch contract
     /// (SIMD width 32, at least 256 threads per threadgroup).
     pub fn pipeline(&self, name: &str) -> Result<Arc<ComputePipeline>> {
