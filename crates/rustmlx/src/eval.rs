@@ -43,6 +43,7 @@ pub(crate) mod fast_norm;
 pub(crate) mod fast_matmul;
 pub(crate) mod fast_quant;
 mod gpu;
+pub(crate) mod head_topk;
 pub(crate) mod matmul;
 mod order;
 pub(crate) mod params;
