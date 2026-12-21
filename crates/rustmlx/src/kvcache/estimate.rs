@@ -308,3 +308,79 @@ pub fn check_memory(weight_bytes: usize, kv: &KvEstimate) -> Result<u64> {
     }
     Ok(limit)
 }
+
+/// Memory accounting for [`KvCache::shrink_to`](super::KvCache::shrink_to) /
+/// [`KvCache::shrink_to_fit`](super::KvCache::shrink_to_fit) (`docs/COMPACTION.md` milestone 3).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ShrinkEstimate {
+    /// Storage rows kept per layer after clamping `target_rows` to `[min_keep, cap]`.
+    pub keep_rows: usize,
+    /// Total K + V store bytes across all layers before shrinking (page-rounded).
+    pub bytes_before: usize,
+    /// Total K + V store bytes across all layers after shrinking (page-rounded).
+    pub bytes_after: usize,
+    /// Net Metal bytes returned past `POOL` (`bytes_before - bytes_after`).
+    pub released_bytes: usize,
+    /// Peak owned KV bytes during the layer-by-layer shrink: `bytes_before` + one layer's
+    /// new K and V stores + the shared `U32 [Hkv * keep_rows]` gather index buffer.
+    pub peak_bytes: usize,
+}
+
+/// Estimate bytes before/after, released bytes, and peak owned memory for shrinking a cache of
+/// `len` tokens and `cap` reserved rows per layer toward `target_rows` (`0` for `shrink_to_fit`).
+pub fn shrink_estimate(
+    m: &KvDims,
+    len: usize,
+    cap: usize,
+    target_rows: usize,
+    cfg: &KvCacheConfig,
+) -> ShrinkEstimate {
+    let per_row = cfg.row_bytes(m.head_dim, m.dt);
+    let store = |r: usize| m.kv_heads.saturating_mul(r).saturating_mul(per_row);
+    let min_keep = match cfg.max_rows() {
+        Some(mr) => len.min(mr),
+        None => len,
+    };
+    let keep_rows = target_rows.max(min_keep).min(cap);
+    let store_before = if cap == 0 { 0 } else { crate::alloc::bucket(store(cap)) };
+    let bytes_before = (2 * m.layers).saturating_mul(store_before);
+    if m.layers == 0 || keep_rows >= cap {
+        return ShrinkEstimate {
+            keep_rows: cap,
+            bytes_before,
+            bytes_after: bytes_before,
+            released_bytes: 0,
+            peak_bytes: bytes_before,
+        };
+    }
+    if keep_rows == 0 {
+        return ShrinkEstimate {
+            keep_rows: 0,
+            bytes_before,
+            bytes_after: 0,
+            released_bytes: bytes_before,
+            peak_bytes: bytes_before,
+        };
+    }
+    let store_after = crate::alloc::bucket(store(keep_rows));
+    let bytes_after = (2 * m.layers).saturating_mul(store_after);
+    let released_bytes = bytes_before.saturating_sub(bytes_after);
+    let idx_bytes = crate::alloc::bucket(m.kv_heads.saturating_mul(keep_rows).saturating_mul(4));
+    let peak_bytes = bytes_before
+        .saturating_add(2usize.saturating_mul(store_after))
+        .saturating_add(idx_bytes);
+    ShrinkEstimate { keep_rows, bytes_before, bytes_after, released_bytes, peak_bytes }
+}
+
+/// Peak owned KV bytes during [`KvCache::shrink_to`](super::KvCache::shrink_to) /
+/// [`KvCache::shrink_to_fit`](super::KvCache::shrink_to_fit) (shorthand for
+/// [`shrink_estimate`]`(...).peak_bytes`).
+pub fn shrink_peak_bytes(
+    m: &KvDims,
+    len: usize,
+    cap: usize,
+    target_rows: usize,
+    cfg: &KvCacheConfig,
+) -> usize {
+    shrink_estimate(m, len, cap, target_rows, cfg).peak_bytes
+}

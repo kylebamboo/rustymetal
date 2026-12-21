@@ -37,6 +37,7 @@ mod mm;
 mod ops;
 pub(crate) mod persist;
 mod shift;
+mod shrink;
 pub(crate) use shift::context_shift_unsupported;
 pub mod pool;
 pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedKvPool, SeqBlocks};
@@ -44,7 +45,10 @@ pub(crate) use ops::run_cpu;
 pub(crate) mod store;
 pub(crate) use store::{kernel_dt, operand_ok};
 pub use store::{parse_kv_dtype, parse_kv_quant};
-pub use estimate::{KvDims, KvEstimate, KvUse, WORKING_SET_FRACTION, check_memory, estimate, estimate_reserved};
+pub use estimate::{
+    KvDims, KvEstimate, KvUse, ShrinkEstimate, WORKING_SET_FRACTION, check_memory, estimate,
+    estimate_reserved, shrink_estimate, shrink_peak_bytes,
+};
 
 /// Smallest cache capacity, in tokens.
 const KV_MIN_CAPACITY: usize = 256;
@@ -378,10 +382,10 @@ impl KvCache {
         self.layers.len()
     }
 
-    /// Rows of storage currently reserved per layer.
+    /// Rows of storage currently reserved per layer (largest layer capacity if a partial shrink failed).
     pub fn capacity(&self) -> usize {
-        self.layers.iter().flatten().map(|(k, _)| k.shape()[2]).next()
-            .or_else(|| self.mla_kv.iter().flatten().map(|z| z.shape()[2]).next())
+        self.layers.iter().flatten().map(|(k, _)| k.shape()[2]).max()
+            .or_else(|| self.mla_kv.iter().flatten().map(|z| z.shape()[2]).max())
             .unwrap_or(0)
     }
 
@@ -456,9 +460,13 @@ impl KvCache {
             None => (self.store_rows(k)?, self.store_rows(v)?),
         };
         let target = self.rows_at(need);
+        let fit = match cfg.max_rows() {
+            Some(mr) => need.min(mr),
+            None => need,
+        };
         let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
             let mut store = match buf {
-                Some(b) if b.shape()[2] >= target && (layout.ring > 0 || b.shape()[2] == target || !b.is_shared_storage()) => b.clone(),
+                Some(b) if b.shape()[2] >= fit && (self.reserve == 0 || b.shape()[2] >= target) && (layout.ring > 0 || b.shape()[2] <= target || !b.is_shared_beyond(2)) => b.clone(),
                 _ => {
                     let w = new.shape()[3];
                     let zero = if new.dtype() == Dtype::U32 {

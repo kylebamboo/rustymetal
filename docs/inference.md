@@ -189,6 +189,16 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   48 GB machine, 4 GiB from 64 GB up). `rustmlx::device_info()` reports physical memory and the cap
   in effect, and `rustmlx::alloc::set_max_cached_bytes(bytes)` overrides it (lowering it frees memory
   at once). The `device_info` example prints all of this.
+- **KV cache shrinking (`KvCache::shrink_to_fit` / `KvCache::shrink_to`):** explicit call to reclaim
+  unused reserved KV rows (full-mode 4096-row growth slack, pre-wrap window slack, or capacity grown
+  by a rolled-back chunked call; [COMPACTION.md](COMPACTION.md)). Copies live rows `0 .. keep`
+  layer-by-layer via bit-carrier `take_rows` into standalone donatable stores (so later decode steps
+  still write in place) and releases the replaced pre-shrink buffers **past `POOL`** directly back to
+  Metal so freed bytes leave the process instead of sitting idle in `alloc::cached_bytes()`. The
+  return value counts net bytes released; `kvcache::shrink_estimate` / `kvcache::shrink_peak_bytes`
+  predict the transient peak (`bytes_before` + one layer's shrunk K/V + gather index buffer). Intended
+  for parked caches or after rollback rather than between decode steps (shrinking to `len` triggers
+  regrowth on the next appended token).
 
 ## Long context
 

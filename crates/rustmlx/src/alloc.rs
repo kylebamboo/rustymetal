@@ -6,7 +6,7 @@ use crate::context;
 use kernels::metal::{Buffer, HostMem, PAGE_SIZE, Pod, ResourceOptions, Result};
 use reference::dtype::Dtype;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 #[doc(hidden)]
@@ -268,6 +268,7 @@ pub(crate) fn bucket(bytes: usize) -> usize {
 pub(crate) struct Storage {
     buf: Option<Buffer>,
     kind: StorageKind,
+    bypass_pool: AtomicBool,
 }
 
 impl Storage {
@@ -283,7 +284,7 @@ impl Storage {
         let live = LIVE.fetch_add(1, Ordering::Relaxed) + 1;
         PEAK.fetch_max(live, Ordering::Relaxed);
         count_bytes(isize::try_from(buf.len()).unwrap_or(isize::MAX));
-        Ok(Storage { buf: Some(buf), kind: StorageKind::Pooled })
+        Ok(Storage { buf: Some(buf), kind: StorageKind::Pooled, bypass_pool: AtomicBool::new(false) })
     }
 
     /// Allocate (or reuse) the single resident exact-attention prefill score scratch buffer.
@@ -304,7 +305,7 @@ impl Storage {
         let live = LIVE.fetch_add(1, Ordering::Relaxed) + 1;
         PEAK.fetch_max(live, Ordering::Relaxed);
         count_bytes(isize::try_from(buf.len()).unwrap_or(isize::MAX));
-        Ok(Storage { buf: Some(buf), kind: StorageKind::PrefillScratch })
+        Ok(Storage { buf: Some(buf), kind: StorageKind::PrefillScratch, bypass_pool: AtomicBool::new(false) })
     }
 
     /// Zero-copy wrap of host memory (ownership moves to Metal).
@@ -315,7 +316,7 @@ impl Storage {
         let buf = context()?.device.new_buffer_no_copy(mem)?;
         LIVE.fetch_add(1, Ordering::Relaxed);
         count_bytes(isize::try_from(buf.len()).unwrap_or(isize::MAX));
-        Ok(Storage { buf: Some(buf), kind: StorageKind::Unpooled })
+        Ok(Storage { buf: Some(buf), kind: StorageKind::Unpooled, bypass_pool: AtomicBool::new(false) })
     }
 
     /// Zero-copy wrap of a weight file's private mapping: like [`Storage::from_host_mem`], but
@@ -326,12 +327,18 @@ impl Storage {
         let buf = context()?.device.new_buffer_no_copy(mem)?;
         LIVE.fetch_add(1, Ordering::Relaxed);
         count_mapped(isize::try_from(buf.len()).unwrap_or(isize::MAX));
-        Ok(Storage { buf: Some(buf), kind: StorageKind::Mapped })
+        Ok(Storage { buf: Some(buf), kind: StorageKind::Mapped, bypass_pool: AtomicBool::new(false) })
     }
 
     /// Whether this is a weight file's mapping ([`Storage::from_mapped_file`]).
     pub(crate) fn is_mapped_file(&self) -> bool {
         self.kind == StorageKind::Mapped
+    }
+
+    /// Release this buffer straight back to Metal on drop instead of caching it in `POOL`
+    /// (used by explicit KV-cache shrink so freed bytes leave the process immediately).
+    pub(crate) fn bypass_pool(&self) {
+        self.bypass_pool.store(true, Ordering::Release);
     }
 
     pub(crate) fn buffer(&self) -> &Buffer {
@@ -387,8 +394,12 @@ impl Drop for Storage {
         match self.kind {
             StorageKind::Unpooled | StorageKind::Mapped => {}
             StorageKind::Pooled => {
-                let released = pool().put(buf, max_cached_bytes());
-                drop(released); // released to Metal outside the lock
+                if self.bypass_pool.load(Ordering::Acquire) {
+                    drop(buf);
+                } else {
+                    let released = pool().put(buf, max_cached_bytes());
+                    drop(released); // released to Metal outside the lock
+                }
             }
             StorageKind::PrefillScratch => {
                 if max_cached_bytes() == 0 {
