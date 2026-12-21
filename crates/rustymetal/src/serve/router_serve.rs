@@ -51,6 +51,7 @@ pub fn serve_router_with_listener(
     on_ready: Option<mpsc::Sender<RouterShutdownHandle>>,
 ) -> Result<(RouterShutdownHandle, Result<()>)> {
     router::check_unique_aliases(&models)?;
+    cfg.validate()?;
     let router = Router::new(cfg, models);
     let mut initial = Vec::new();
     let mut used = 0u64;
@@ -86,6 +87,7 @@ pub fn serve_router_preloaded(
     let mut all_cfgs: Vec<ModelEntryConfig> = preloaded.iter().map(|p| p.cfg.clone()).collect();
     all_cfgs.extend(extra_unloaded);
     router::check_unique_aliases(&all_cfgs)?;
+    cfg.validate()?;
     let router = Router::new(cfg, all_cfgs);
     let mut initial = Vec::with_capacity(preloaded.len());
     for p in preloaded {

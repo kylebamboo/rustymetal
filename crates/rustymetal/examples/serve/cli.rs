@@ -21,6 +21,7 @@ server & slot options:
   --prefill-chunk N                Prompt tokens processed per cooperative slot tick (default: 2048)
   --profile auto|interactive|batch Cooperative prefill sizing profile (default: auto)
   --coop-prefill-chunk N           Pin cooperative prefill chunk cap while sibling slots decode (overrides --profile)
+  --prefill-time-budget-ms MS      Per-chunk prefill time budget while a sibling router model decodes (opt-in; default off)
   --max-tokens N                   Default max_tokens when omitted in request JSON (default: 512)
   --alias NAME                     Model ID served in /v1/models and responses (default: file stem)
   --api-key KEY                    Optional Bearer API key required on HTTP requests

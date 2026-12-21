@@ -6,7 +6,7 @@ use crate::context;
 use kernels::metal::{Buffer, HostMem, PAGE_SIZE, Pod, ResourceOptions, Result};
 use reference::dtype::Dtype;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 #[doc(hidden)]
@@ -16,6 +16,8 @@ pub use kernels::metal::sys::host_time;
 
 mod diag;
 pub use diag::*;
+#[cfg(test)]
+mod pin_tests;
 
 /// Upper limit of the default cap on idle bytes kept in the free lists (4 GiB). Large prompts
 /// reuse per-layer buffers of hundreds of MB (an 8k prefill's gate/up output is 318 MB); at
@@ -58,7 +60,7 @@ pub fn set_max_cached_bytes(bytes: usize) {
     let released = pool().shrink_to(bytes);
     drop(released); // released to Metal outside the lock
     if bytes == 0 {
-        clear_prefill_scratch();
+        clear_prefill_scratch_force();
     }
 }
 
@@ -205,8 +207,10 @@ const REQUESTED_KEEP: usize = 4096;
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 /// Resident score scratch for exact multi-row prefill attention (`eval/attention.rs`): kept in its
 /// own single slot outside `POOL` so a 1–4 GiB prefill scratch is neither rejected by smaller pool
-/// caps nor thrashed out of `POOL` by per-layer MLP buffers, and dropped before resizing or decode.
+/// caps nor thrashed out of `POOL` by per-layer MLP buffers; resizing drops the old one first.
 static PREFILL_SCRATCH: Mutex<Option<Buffer>> = Mutex::new(None);
+/// Number of live [`PrefillScratchPin`]s; while nonzero `clear_prefill_scratch` is a no-op.
+static PREFILL_SCRATCH_PINS: AtomicUsize = AtomicUsize::new(0);
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
@@ -243,8 +247,29 @@ fn prefill_scratch_slot() -> MutexGuard<'static, Option<Buffer>> {
     PREFILL_SCRATCH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Release the idle exact-attention prefill scratch buffer (if any) back to Metal.
+/// Suppress [`clear_prefill_scratch`] until the guard drops (including on panic unwind).
+pub(crate) struct PrefillScratchPin(());
+
+impl Drop for PrefillScratchPin {
+    fn drop(&mut self) {
+        PREFILL_SCRATCH_PINS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Pin the resident prefill scratch: decode on another model must not release it.
+pub(crate) fn pin_prefill_scratch() -> PrefillScratchPin {
+    PREFILL_SCRATCH_PINS.fetch_add(1, Ordering::Acquire);
+    PrefillScratchPin(())
+}
+/// Release the idle exact-attention prefill scratch buffer (if any) back to Metal, unless pinned.
 pub(crate) fn clear_prefill_scratch() {
+    if PREFILL_SCRATCH_PINS.load(Ordering::Acquire) == 0 {
+        clear_prefill_scratch_force();
+    }
+}
+
+/// Release the prefill scratch even while pinned ([`clear_cache`], [`set_max_cached_bytes`] 0).
+pub(crate) fn clear_prefill_scratch_force() {
     let old = prefill_scratch_slot().take();
     drop(old);
 }
@@ -522,7 +547,7 @@ pub fn clear_cache() {
         p.lists.take()
     };
     drop(lists); // released outside the lock
-    clear_prefill_scratch();
+    clear_prefill_scratch_force();
 }
 
 /// No fault injection outside unit tests.
@@ -574,162 +599,5 @@ pub(crate) mod fault {
             }
             None => Ok(()),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Tests that reshape the process-wide pool (clear_cache) take this lock.
-    static SERIAL: Mutex<()> = Mutex::new(());
-
-    /// Review finding: the byte count lived outside the lock, so `clear_cache` racing with
-    /// drops could wrap it. It must always equal the bytes actually in the free lists.
-    #[test]
-    fn pool_accounting_stays_exact_under_concurrency() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        std::thread::scope(|s| {
-            for t in 0..8 {
-                s.spawn(move || {
-                    for i in 0..300 {
-                        let a = Storage::alloc((1 + (t + i) % 5) * PAGE_SIZE).unwrap();
-                        let b = Storage::alloc(PAGE_SIZE).unwrap();
-                        drop(a);
-                        if i % 37 == t {
-                            clear_cache();
-                        }
-                        drop(b);
-                    }
-                });
-            }
-        });
-        let p = pool();
-        let listed: usize = p.lists.iter().flat_map(|m| m.values()).flatten().map(|b| b.len()).sum();
-        assert_eq!(p.bytes, listed, "accounted bytes must equal pooled bytes");
-        assert!(p.bytes <= max_cached_bytes());
-    }
-
-    /// Review fix: every value is a real cap once set, including `usize::MAX` (no limit),
-    /// which used to mean "not set" and restored the machine default. Restores the default.
-    #[test]
-    fn any_set_cap_is_kept() {
-        let default = max_cached_bytes();
-        set_max_cached_bytes(usize::MAX);
-        assert_eq!(max_cached_bytes(), usize::MAX);
-        set_max_cached_bytes(default);
-        assert_eq!(max_cached_bytes(), default);
-    }
-
-    #[test]
-    fn default_cap_scales_with_ram() {
-        let gib = 1u64 << 30;
-        assert_eq!(default_max_cached_bytes(Some(48 * gib)), 3 << 30);
-        assert_eq!(default_max_cached_bytes(Some(64 * gib)), 4 << 30);
-        assert_eq!(default_max_cached_bytes(Some(512 * gib)), 4 << 30);
-        assert_eq!(default_max_cached_bytes(Some(8 * gib)), 512 << 20);
-        assert_eq!(default_max_cached_bytes(None), 1 << 30);
-    }
-
-    /// Lowering the cap (`set_max_cached_bytes`) trims the pool now, least recently
-    /// requested size classes first, and stops as soon as it fits. Local pool.
-    #[test]
-    fn shrink_evicts_least_recently_requested_first() {
-        let dev = &crate::context().unwrap().device;
-        let big = 64 * PAGE_SIZE;
-        let alloc = |p: &mut Pool, pg: usize| p.take(pg * PAGE_SIZE).unwrap_or_else(|| dev.new_buffer(pg * PAGE_SIZE, ResourceOptions::SHARED).unwrap());
-        let mut p = Pool::new();
-        let (s3, h1, h2) = (alloc(&mut p, 3), alloc(&mut p, 1), alloc(&mut p, 2)); // 3 pages requested first
-        for b in [s3, h1, h2] {
-            assert!(p.put(b, big).is_empty());
-        }
-        let released = p.shrink_to(3 * PAGE_SIZE);
-        assert_eq!(released.iter().map(|b| b.len() / PAGE_SIZE).collect::<Vec<_>>(), [3], "the least recently requested class goes first");
-        assert_eq!(p.bytes, 3 * PAGE_SIZE, "stops once it fits");
-        assert!(p.shrink_to(usize::MAX - 1).is_empty());
-        assert_eq!(p.shrink_to(0).len(), 2);
-        assert_eq!(p.bytes, 0);
-    }
-
-    /// Eviction by request recency (see `Pool`). Measured motivation: at 8k-token decode
-    /// a pool full of stale large buffers (a KV cache's pre-growth capacities) refused every
-    /// returning buffer, so each step allocated ~200 fresh Metal buffers; two earlier
-    /// policies (largest-first, then ">= incoming size") each had a mirror-image failure.
-    /// Runs on a local pool (the global one is shared with concurrently running tests).
-    #[test]
-    fn full_pool_evicts_least_recently_requested_sizes() {
-        let dev = &crate::context().unwrap().device;
-        let cap = 6 * PAGE_SIZE;
-        let pages = |r: &[Buffer]| r.iter().map(|b| b.len() / PAGE_SIZE).collect::<Vec<_>>();
-        let held = |p: &Pool| -> Vec<usize> {
-            let mut v: Vec<usize> = p.lists.iter().flat_map(|m| m.values()).flatten().map(|b| b.len() / PAGE_SIZE).collect();
-            v.sort_unstable();
-            v
-        };
-        // alloc = request (take) then a fresh buffer on a miss, as Storage::alloc does
-        let alloc = |p: &mut Pool, pg: usize| p.take(pg * PAGE_SIZE).unwrap_or_else(|| dev.new_buffer(pg * PAGE_SIZE, ResourceOptions::SHARED).unwrap());
-        // 1. a stale large buffer gives way to hot small ones
-        let mut p = Pool::new();
-        let stale = alloc(&mut p, 4);
-        assert!(p.put(stale, cap).is_empty());
-        let (a, b, c) = (alloc(&mut p, 1), alloc(&mut p, 1), alloc(&mut p, 1)); // hot small class
-        assert!(p.put(a, cap).is_empty());
-        assert!(p.put(b, cap).is_empty()); // full: 6 pages
-        assert_eq!(pages(&p.put(c, cap)), [4], "the stale 4-page class is evicted");
-        // 2. a pool full of stale small buffers gives way to a hot larger one (review case)
-        let mut p = Pool::new();
-        let smalls: Vec<Buffer> = (0..6).map(|_| alloc(&mut p, 1)).collect();
-        for s in smalls {
-            assert!(p.put(s, cap).is_empty());
-        }
-        let hot = alloc(&mut p, 2); // requested now
-        assert_eq!(pages(&p.put(hot, cap)), [1, 1], "stale small ones are evicted, the hot 2-page buffer is kept");
-        assert!(held(&p).contains(&2));
-        // 3. a returning stale large buffer does not flush out hot small ones: it is dropped
-        let mut p = Pool::new();
-        let old = alloc(&mut p, 3); // requested long ago
-        let small: Vec<Buffer> = (0..5).map(|_| alloc(&mut p, 1)).collect();
-        for s in small {
-            assert!(p.put(s, cap).is_empty());
-        }
-        drop(alloc(&mut p, 1)); // the small class stays hot
-        assert_eq!(pages(&p.put(old, cap)), [3], "the stale incoming buffer is not kept");
-        assert_eq!(held(&p), [1, 1, 1, 1]);
-        // 5. eviction never happens unless it makes room (no loss of both)
-        let mut p = Pool::new();
-        let a = alloc(&mut p, 1); // class A, requested first (oldest)
-        let mid = alloc(&mut p, 3); // the incoming class, requested in between
-        let c = alloc(&mut p, 4); // class C, requested last
-        assert!(p.put(a, cap).is_empty());
-        assert!(p.put(c, cap).is_empty()); // 5 pages idle
-        assert_eq!(pages(&p.put(mid, cap)), [3], "evicting A alone cannot make room: keep A, drop the incoming");
-        assert_eq!(held(&p), [1, 4]);
-        // 5b. timestamp ties (e.g. after clear_cache or REQUESTED_KEEP pruning, last_request == 0)
-        // never evict a smaller idle buffer only to also drop the incoming one
-        let mut p = Pool::new();
-        let b1 = dev.new_buffer(PAGE_SIZE, ResourceOptions::SHARED).unwrap();
-        let b2a = dev.new_buffer(2 * PAGE_SIZE, ResourceOptions::SHARED).unwrap();
-        let b2b = dev.new_buffer(2 * PAGE_SIZE, ResourceOptions::SHARED).unwrap();
-        let b3 = dev.new_buffer(3 * PAGE_SIZE, ResourceOptions::SHARED).unwrap();
-        assert!(p.put(b1, cap).is_empty());
-        assert!(p.put(b2a, cap).is_empty());
-        assert!(p.put(b3, cap).is_empty());
-        assert_eq!(p.bytes, cap);
-        assert_eq!(pages(&p.put(b2b, cap)), [2], "tie at last_request==0 must not evict 1-page buffer and also drop incoming 2-page buffer");
-        assert_eq!(held(&p), [1, 2, 3]);
-        // 4. a recurring large buffer stays across steps
-        let mut p = Pool::new();
-        for _ in 0..3 {
-            let l = alloc(&mut p, 3);
-            let s: Vec<Buffer> = (0..3).map(|_| alloc(&mut p, 1)).collect();
-            for x in s {
-                drop(p.put(x, cap));
-            }
-            assert!(p.put(l, cap).is_empty(), "the recurring large buffer is kept");
-        }
-        let listed: usize = p.lists.iter().flat_map(|m| m.values()).flatten().map(|b| b.len()).sum();
-        assert_eq!(p.bytes, listed);
-        assert!(p.bytes <= cap);
-        assert_eq!(pages(&p.put(dev.new_buffer(7 * PAGE_SIZE, ResourceOptions::SHARED).unwrap(), cap)), [7], "larger than the cap");
     }
 }

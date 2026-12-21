@@ -593,19 +593,26 @@ pub(in crate::serve) fn step_decode_pass(
     prefill_stepped
 }
 
-/// Phase 2 (prefill pass): step at most ONE prefilling slot by this model's `prefill_chunk`.
-pub(in crate::serve) fn step_one_prefill(ctx: &EngineCtx<'_>, st: &mut EngineState) -> bool {
+/// Phase 2 (prefill pass): step at most ONE prefilling slot by this model's `prefill_chunk`,
+/// capped at `max_chunk` tokens when given. Returns how many prompt tokens were prefilled.
+pub(in crate::serve) fn step_one_prefill(ctx: &EngineCtx<'_>, st: &mut EngineState, max_chunk: Option<usize>) -> usize {
     let chosen = pick_next_prefill_slot(st.slots.iter().enumerate().filter_map(|(idx, slot)| {
         let act = slot.active.as_ref()?;
         let rem = act.job.prompt_tokens.len().saturating_sub(act.prefill_pos);
         Some((idx, rem, act.started_at, slot.id))
     }));
     let Some(slot_idx) = chosen else {
-        return false;
+        return 0;
+    };
+    let (before, prompt_len) = match st.slots[slot_idx].active.as_ref() {
+        Some(a) => (a.prefill_pos, a.job.prompt_tokens.len()),
+        None => return 0,
     };
     let step_prefill_chunk = ctx.chunk_policy.chunk_for_slots(&st.slots, ctx.sched.pending_len());
-    step_fallback_slot(ctx, st, slot_idx, step_prefill_chunk);
-    true
+    let chunk = max_chunk.map_or(step_prefill_chunk, |cap| step_prefill_chunk.min(cap));
+    step_fallback_slot(ctx, st, slot_idx, chunk);
+    let after = st.slots[slot_idx].active.as_ref().map_or(prompt_len, |a| a.prefill_pos.min(prompt_len));
+    after.saturating_sub(before)
 }
 
 /// Phase 2 (aux): run the popped embedding / rerank jobs for this model.

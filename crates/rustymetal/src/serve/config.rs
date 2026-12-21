@@ -59,6 +59,12 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
     if let Some(mb) = root.get("memory_budget").filter(|v| !v.is_null()) {
         router.memory_budget_bytes = Some(parse_bytes_json(mb, "memory_budget")?);
     }
+    if let Some(ms) = opt_usize(&root, "prefill_time_budget_ms")? {
+        if ms == 0 {
+            return Err(Error::InvalidArgument("--prefill-time-budget-ms must be >= 1".into()));
+        }
+        router.prefill_time_budget_ms = Some(u64::try_from(ms).unwrap_or(u64::MAX));
+    }
 
     let mut base = ModelEntryConfig::from_serve("", None, ServeConfig::default());
     if let Some(defs) = root.get("defaults").filter(|v| !v.is_null()) {
@@ -110,8 +116,18 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
 }
 
 /// Command-line flags that `rustymetal serve --models-config` applies on top of the file.
-const MODELS_CONFIG_CLI_FLAGS: &[&str] =
-    &["--models-config", "--host", "-p", "--port", "--api-key", "--metrics", "--memory-budget", "--prefetch", "--no-mmap"];
+const MODELS_CONFIG_CLI_FLAGS: &[&str] = &[
+    "--models-config",
+    "--host",
+    "-p",
+    "--port",
+    "--api-key",
+    "--metrics",
+    "--memory-budget",
+    "--prefill-time-budget-ms",
+    "--prefetch",
+    "--no-mmap",
+];
 
 /// The `--models-config` model field a `rustymetal serve` flag corresponds to, if the file has one.
 fn models_config_field(flag: &str) -> Option<&'static str> {
@@ -149,8 +165,9 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
 }
 
 /// Refuse `rustymetal serve` command-line `flags` (names as typed, without `=value`) that
-/// `--models-config` mode would not apply: only `--host`, `--port`, `--api-key`, `--metrics` and
-/// `--memory-budget` override the file. The error names each flag and its file field, if any.
+/// `--models-config` mode would not apply: only `--host`, `--port`, `--api-key`, `--metrics`,
+/// `--memory-budget` and `--prefill-time-budget-ms` override the file. The error names each flag
+/// and its file field, if any.
 pub fn check_models_config_cli_flags<'a>(flags: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let (mut seen, mut bad) = (Vec::new(), Vec::new());
     for flag in flags {
@@ -168,7 +185,7 @@ pub fn check_models_config_cli_flags<'a>(flags: impl IntoIterator<Item = &'a str
         return Ok(());
     }
     Err(Error::InvalidArgument(format!(
-        "with --models-config only --host, --port, --api-key, --metrics, --memory-budget, --prefetch and --no-mmap apply on the command line; \
+        "with --models-config only --host, --port, --api-key, --metrics, --memory-budget, --prefill-time-budget-ms, --prefetch and --no-mmap apply on the command line; \
          refusing {}",
         bad.join(", ")
     )))
@@ -489,5 +506,44 @@ mod tests {
             err.contains("--mtp-p-min (set \"mtp_draft_p_min\" in the file, per model or under \"defaults\")"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn prefill_time_budget_ms_json_validation_and_flag_allowed() {
+        // Absent -> default None.
+        let cfg = parse_router_config_json(r#"{ "models": [ { "alias": "a", "path": "/tmp/a.gguf" } ] }"#).unwrap();
+        assert_eq!(cfg.router.prefill_time_budget_ms, None);
+        assert!(cfg.router.validate().is_ok());
+
+        // Positive integer accepted verbatim.
+        let cfg = parse_router_config_json(
+            r#"{ "prefill_time_budget_ms": 40, "models": [ { "alias": "a", "path": "/tmp/a.gguf" } ] }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.router.prefill_time_budget_ms, Some(40));
+
+        // Zero is refused with the pinned message (parse and validate agree).
+        let err = parse_router_config_json(
+            r#"{ "prefill_time_budget_ms": 0, "models": [ { "alias": "a", "path": "/tmp/a.gguf" } ] }"#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(ref m) if m == "--prefill-time-budget-ms must be >= 1"), "{err:?}");
+        let err = RouterConfig { prefill_time_budget_ms: Some(0), ..RouterConfig::default() }.validate().unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(ref m) if m == "--prefill-time-budget-ms must be >= 1"), "{err:?}");
+        assert!(RouterConfig { prefill_time_budget_ms: Some(1), ..RouterConfig::default() }.validate().is_ok());
+
+        // Negative and non-integer values are refused.
+        for bad in ["-1", "1.5", "\"40\"", "null_not_a_number"] {
+            let text = format!(
+                r#"{{ "prefill_time_budget_ms": {bad}, "models": [ {{ "alias": "a", "path": "/tmp/a.gguf" }} ] }}"#
+            );
+            assert!(parse_router_config_json(&text).is_err(), "{bad} should be refused");
+        }
+
+        // Allowed on the command line alongside --models-config; other single-model flags stay refused.
+        assert!(check_models_config_cli_flags(["--models-config", "--prefill-time-budget-ms"]).is_ok());
+        let err = check_models_config_cli_flags(["--prefill-time-budget-ms", "--ctx-size"]).unwrap_err().to_string();
+        assert!(err.contains("--ctx-size (set \"ctx_size\""), "{err}");
+        assert!(!err.contains("--prefill-time-budget-ms ("), "refused list must not name it: {err}");
     }
 }

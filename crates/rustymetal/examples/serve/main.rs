@@ -40,6 +40,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut multi_models: Vec<String> = Vec::new();
     let mut models_config_path: Option<String> = None;
     let mut memory_budget: Option<u64> = None;
+    let mut prefill_time_budget_ms: Option<u64> = None;
     let mut host_set = false;
     let mut port_set = false;
     let mut metrics_set = false;
@@ -142,6 +143,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--models-config" => models_config_path = Some(val),
                 "--memory-budget" => {
                     memory_budget = Some(parse_bytes(&val).unwrap_or_else(|| bad("a byte count (K/M/G suffix allowed)")));
+                }
+                "--prefill-time-budget-ms" => {
+                    let ms: u64 = val.parse().unwrap_or_else(|_| bad("a positive integer"));
+                    if ms == 0 {
+                        eprintln!("{name}: --prefill-time-budget-ms must be >= 1");
+                        usage()
+                    }
+                    prefill_time_budget_ms = Some(ms);
                 }
                 "--host" => {
                     cfg.host = val;
@@ -254,7 +263,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             return Err(Error::InvalidArgument("with --models-config, list the models in the file's \"models\" array".into()));
         }
         rustymetal::serve::check_models_config_cli_flags(seen_flags.iter().map(String::as_str))?;
-        let mut loaded = load_router_config_file(Path::new(&cfg_path))?;
+        let mut loaded = match load_router_config_file(Path::new(&cfg_path)) {
+            Ok(loaded) => loaded,
+            Err(Error::InvalidArgument(msg)) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+            Err(e) => return Err(e),
+        };
         if host_set {
             loaded.router.host = cfg.host;
         }
@@ -269,6 +285,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
         if let Some(mb) = memory_budget {
             loaded.router.memory_budget_bytes = Some(mb);
+        }
+        if let Some(ms) = prefill_time_budget_ms {
+            loaded.router.prefill_time_budget_ms = Some(ms);
         }
         return serve_router_blocking(loaded.router, loaded.models);
     }
@@ -302,6 +321,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             default_model: None,
             auto_load: false,
             single_model_compat: false,
+            prefill_time_budget_ms,
         };
         let device = if cpu { Device::Cpu } else { Device::Gpu };
         let exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
