@@ -29,6 +29,13 @@ unsafe extern "C" {
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
     static mach_task_self_: u32;
     fn task_info(task: u32, flavor: c_int, info: *mut MachTaskBasicInfo, count: *mut u32) -> c_int;
+    fn mach_host_self() -> u32;
+    fn mach_port_deallocate(task: u32, name: u32) -> c_int;
+    fn host_statistics64(host: u32, flavor: c_int, info: *mut c_int, count: *mut u32) -> c_int;
+    fn getpid() -> c_int;
+    fn proc_listallpids(buffer: *mut c_void, size: c_int) -> c_int;
+    fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, size: c_int) -> c_int;
+    fn proc_name(pid: c_int, buffer: *mut c_void, size: u32) -> c_int;
 }
 
 /// `struct mach_task_basic_info` (`<mach/task_info.h>`, 4-byte packed).
@@ -216,6 +223,154 @@ pub fn physical_memory() -> Option<u64> {
     // SAFETY: `v` is valid for `len` writable bytes; no new value is set.
     let r = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut v).cast(), &mut len, core::ptr::null_mut(), 0) };
     (r == 0 && len == size_of::<u64>() && v > 0).then_some(v)
+}
+
+/// Integer sysctl (`iogpu.wired_limit_mb`, `hw.pagesize`, ...): 4- or 8-byte answer, `None` on
+/// failure/negative. `0` is returned as-is: callers must treat it per key (e.g. wired limit 0 =
+/// kernel default, not 0 MiB).
+pub fn sysctl_u64(name: &CStr) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    let mut len = buf.len();
+    // SAFETY: `buf` is valid for `len` writable bytes; no new value is set.
+    let r = unsafe { sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, core::ptr::null_mut(), 0) };
+    match (r, len) {
+        (0, 8) => Some(u64::from_ne_bytes(buf)),
+        (0, 4) => u64::try_from(i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]])).ok(),
+        _ => None,
+    }
+}
+
+/// `struct vm_statistics64` (`<mach/vm_statistics.h>`, rev6: 416 bytes, 8-byte aligned).
+/// `counters` = zero_fill_count..purges; `vm_rev1` = decompressions..swapouts; `tail` =
+/// total_uncompressed_pages_in_compressor..phantom_ghosts_added (rev1-rev5, all `uint64_t`).
+#[repr(C, align(8))]
+#[derive(Default, Copy, Clone)]
+struct VmStatistics64 {
+    free_count: u32, active_count: u32, inactive_count: u32, wire_count: u32, counters: [u64; 9],
+    purgeable_count: u32, speculative_count: u32, vm_rev1: [u64; 4],
+    compressor_page_count: u32, throttled_count: u32, external_page_count: u32, internal_page_count: u32,
+    tail: [u64; 32], tail_more: [u64; 2],
+}
+const _: () = assert!(size_of::<VmStatistics64>() == 416);
+const HOST_VM_INFO64: c_int = 4;
+
+/// Host VM page accounting in bytes, from Mach `host_statistics64(HOST_VM_INFO64)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmStats {
+    pub page_size: u64,
+    pub free_bytes: u64, pub inactive_bytes: u64, pub speculative_bytes: u64, pub purgeable_bytes: u64,
+    pub active_bytes: u64, pub wired_bytes: u64, pub compressor_bytes: u64,
+}
+
+impl VmStats {
+    /// Reclaimable bytes: free + inactive + speculative + purgeable.
+    pub fn available_bytes(&self) -> u64 {
+        [self.free_bytes, self.inactive_bytes, self.speculative_bytes, self.purgeable_bytes].into_iter().fold(0u64, u64::saturating_add)
+    }
+}
+
+/// Current host VM statistics. `None` if the page size or `host_statistics64` is unavailable.
+pub fn vm_statistics() -> Option<VmStats> {
+    let page = u64::try_from(vm_page_size()?).ok().filter(|&p| p > 0)?;
+    let mut info = VmStatistics64::default();
+    let mut count = (size_of::<VmStatistics64>() / size_of::<u32>()) as u32;
+    // SAFETY: `mach_host_self()` returns a send right this process owns; `info` is a valid
+    // writable `vm_statistics64` and `count` its size in `integer_t` words. The port right is
+    // released immediately with `mach_port_deallocate`.
+    let ok = unsafe {
+        let host = mach_host_self();
+        let r = host_statistics64(host, HOST_VM_INFO64, (&raw mut info).cast(), &mut count);
+        let _ = mach_port_deallocate(mach_task_self_, host);
+        r == 0
+    };
+    if !ok { return None; }
+    let bytes = |pages: u32| u64::from(pages).saturating_mul(page);
+    Some(VmStats {
+        page_size: page,
+        free_bytes: bytes(info.free_count), inactive_bytes: bytes(info.inactive_count),
+        speculative_bytes: bytes(info.speculative_count), purgeable_bytes: bytes(info.purgeable_count),
+        active_bytes: bytes(info.active_count), wired_bytes: bytes(info.wire_count),
+        compressor_bytes: bytes(info.compressor_page_count),
+    })
+}
+
+/// `struct proc_taskinfo` (`<sys/proc_info.h>`, 96 bytes; `PROC_PIDTASKINFO` = 4).
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct ProcTaskInfo {
+    pti_virtual_size: u64, pti_resident_size: u64, pti_total_user: u64, pti_total_system: u64,
+    pti_threads_user: u64, pti_threads_system: u64,
+    pti_policy: i32, pti_faults: i32, pti_pageins: i32, pti_cow_faults: i32, pti_messages_sent: i32,
+    pti_messages_received: i32, pti_syscalls_mach: i32, pti_syscalls_unix: i32, pti_csw: i32,
+    pti_threadnum: i32, pti_numrunning: i32, pti_priority: i32,
+}
+const _: () = assert!(size_of::<ProcTaskInfo>() == 96);
+const PROC_PIDTASKINFO: c_int = 4;
+
+/// One host process reported by [`peer_memory_hogs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerProc { pub pid: i32, pub name: String, pub rss_bytes: u64 }
+
+/// Outcome of [`peer_memory_hogs`]: the matching processes, or `Restricted` when the kernel
+/// refuses the process listing with `EPERM` (e.g. a sandbox) — fail-open, non-fatal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerProbe { Ok(Vec<PeerProc>), Restricted }
+
+const MAX_PIDS: usize = 4096;
+const GPU_HEAVY_NAMES: &[&str] = &[
+    "llama-server", "llama-cli", "llama_runner", "ollama", "mlx_lm", "lmstudio", "vllm", "rustmlx", "python3"];
+
+fn is_eperm() -> bool {
+    std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM
+}
+
+fn proc_display_name(pid: c_int) -> String {
+    let mut buf = [0u8; 128];
+    // SAFETY: `buf` is valid for 128 writable bytes; libproc writes a NUL-terminated name.
+    let n = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 { return String::new(); }
+    let len = (n as usize).min(buf.len());
+    let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// Other processes with resident memory >= `min_rss_bytes` or a known GPU/runtime name
+/// (`GPU_HEAVY_NAMES`), excluding self, sorted by `(name, pid)`. `Restricted` when every query is
+/// refused with `EPERM` (fail-open). Never panics.
+pub fn peer_memory_hogs(min_rss_bytes: u64) -> PeerProbe {
+    let mut pids = vec![0i32; MAX_PIDS];
+    let bytes = (pids.len() * size_of::<i32>()) as c_int;
+    // SAFETY: `pids` is a valid writable buffer of `bytes` bytes.
+    let n = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if n < 0 {
+        return if is_eperm() { PeerProbe::Restricted } else { PeerProbe::Ok(Vec::new()) };
+    }
+    pids.truncate((n as usize).min(pids.len()));
+    // SAFETY: no arguments; returns this process's pid.
+    let self_pid = unsafe { getpid() };
+    let (mut out, mut inspected, mut refused) = (Vec::new(), 0usize, false);
+    for pid in pids {
+        if pid <= 0 || pid == self_pid {
+            continue;
+        }
+        let mut ti = ProcTaskInfo::default();
+        // SAFETY: `ti` is a valid writable `proc_taskinfo` of 96 bytes (PROC_PIDTASKINFO_SIZE).
+        let got = unsafe { proc_pidinfo(pid, PROC_PIDTASKINFO, 0, (&raw mut ti).cast(), size_of::<ProcTaskInfo>() as c_int) };
+        if got as usize != size_of::<ProcTaskInfo>() {
+            refused |= got <= 0 && is_eperm();
+            continue;
+        }
+        inspected += 1;
+        let name = proc_display_name(pid);
+        let lower = name.to_ascii_lowercase();
+        let known = GPU_HEAVY_NAMES.iter().any(|k| lower.contains(k));
+        if known || ti.pti_resident_size >= min_rss_bytes {
+            out.push(PeerProc { pid, name, rss_bytes: ti.pti_resident_size });
+        }
+    }
+    if inspected == 0 && refused { return PeerProbe::Restricted; }
+    out.sort_by(|a, b| (a.name.as_str(), a.pid).cmp(&(b.name.as_str(), b.pid)));
+    PeerProbe::Ok(out)
 }
 
 /// `mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, offset)`. `offset` is a

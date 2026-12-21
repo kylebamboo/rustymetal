@@ -4,7 +4,7 @@
 mod inspect;
 mod patch;
 
-pub use inspect::{LoraMemoryEstimate, estimate_memory};
+pub use inspect::{LoraMemoryEstimate, TrainShape, estimate_memory, estimate_memory_for};
 
 use super::Module;
 use super::adapter::{LoraAdapter, LoraLayer, is_installed};

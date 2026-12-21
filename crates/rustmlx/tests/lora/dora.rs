@@ -224,7 +224,7 @@ fn dora_chunk_size_invariance_training_vjp_and_bias_unscaled() {
         let run = |dev: Device, chunk_override: usize| -> (Vec<u32>, Vec<Vec<u32>>) {
             DORA_NORM_CHUNK_ROWS_FORCE.store(chunk_override, Ordering::Relaxed);
             let mut m = build(k, dev);
-            assert!(estimate_memory(&m, &cfg).unwrap().lora_param_elements > estimate_memory(&m, &LoraConfig { use_dora: false, ..cfg.clone() }).unwrap().lora_param_elements);
+            assert!(estimate_memory(&m, &cfg, 0).unwrap().lora_param_elements > estimate_memory(&m, &LoraConfig { use_dora: false, ..cfg.clone() }, 0).unwrap().lora_param_elements);
             m.adapter = Some(LoraAdapter::new(&m, cfg.clone()).unwrap());
             let mut tr = LoraTrainer::new(&m, 3e-3, 0.0).unwrap();
             let batch = Batch::new(vec![(TOKENS.to_vec(), mask.clone())], 0).unwrap();

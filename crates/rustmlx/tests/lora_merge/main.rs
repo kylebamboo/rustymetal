@@ -221,7 +221,7 @@ fn dense_lora_merge_matches_hand_oracle_unmerged_forward_and_checkpoint_export()
         let mut m = LlamaModel::load(&f32_dir, dev).unwrap();
         let base_l = logits_f32(&m, &TOKENS);
         m.adapter = Some(LoraAdapter::new(&m, cfg.clone()).unwrap());
-        let est = lora::estimate_memory(&m, &cfg).unwrap();
+        let est = lora::estimate_memory(&m, &cfg, 0).unwrap();
         assert!(
             !est.is_qlora
                 && est.lora_param_elements > 0

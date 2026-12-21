@@ -8,6 +8,7 @@
 #[path = "support/tmp_path.rs"]
 mod tmp_path;
 
+use std::path::Path;
 use std::process::Command;
 use tmp_path::TmpPath;
 
@@ -17,6 +18,16 @@ const MISSING: &str = "/nonexistent/rustmlx-cli-refusals/model.gguf";
 fn run(args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_rustmlx")).args(args).output().unwrap();
     (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// `(success, stdout, stderr)` of `rustmlx <args>`.
+fn run_full(args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rustmlx")).args(args).output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 fn assert_refused(args: &[&str], needle: &str) {
@@ -145,14 +156,12 @@ fn dpo_train_refuses_ref_cache_flags_with_non_dpo_or_missing_cache_path() {
     );
 }
 
-#[test]
-fn dpo_train_cli_ref_cache_create_hit_rewrite_and_corrupt_refusal() {
+/// Tiny 1-layer Qwen3 BF16 safetensors checkpoint (vocab 64, hidden 32) + `tokenizer.json`.
+fn write_tiny_model(model_dir: &Path) {
     use reference::rng::Rng;
     use rustmlx::{Array, Device, Dtype, safetensors};
 
-    let root = TmpPath::dir("dpo-cli-ref-cache", "root");
-    let model_dir = root.join("model");
-    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::create_dir_all(model_dir).unwrap();
     let (v, d) = (64usize, 32usize);
     let cfg_json = format!(
         r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":16,"intermediate_size":64,"vocab_size":{v},"rms_norm_eps":1e-6,"tie_word_embeddings":false,"rope_theta":10000.0}}"#
@@ -194,6 +203,13 @@ fn dpo_train_cli_ref_cache_create_hit_rewrite_and_corrupt_refusal() {
     ];
     let refs: Vec<(&str, &Array)> = tensors_owned.iter().map(|(k, a)| (*k, a)).collect();
     safetensors::save(model_dir.join("model.safetensors"), &refs, &[]).unwrap();
+}
+
+#[test]
+fn dpo_train_cli_ref_cache_create_hit_rewrite_and_corrupt_refusal() {
+    let root = TmpPath::dir("dpo-cli-ref-cache", "root");
+    let model_dir = root.join("model");
+    write_tiny_model(&model_dir);
 
     let data_path = root.join("prefs.jsonl");
     std::fs::write(
@@ -271,4 +287,80 @@ fn dpo_train_cli_ref_cache_create_hit_rewrite_and_corrupt_refusal() {
     assert!(!ok, "corrupt cache unexpectedly succeeded");
     assert!(!err4.contains("step "), "corrupt cache fell back into training loop: {err4}");
     assert_eq!(std::fs::read(&cache_path).unwrap(), b"corrupt-bytes", "corrupt cache was overwritten");
+}
+
+#[test]
+fn training_help_lists_preflight_flags_and_never_probes() {
+    for cmd in ["lora-train", "dpo-train"] {
+        let (ok, out, err) = run_full(&[cmd, "--help"]);
+        assert!(ok, "{cmd} --help failed: {err}");
+        for flag in ["--skip-preflight", "--preflight-only", "--trace-peak-mem"] {
+            assert!(out.contains(flag), "{cmd} --help missing {flag}: {out}");
+        }
+        assert!(!out.contains("preflight: estimated") && !err.contains("preflight:"), "{cmd} --help probed: {out} {err}");
+    }
+}
+
+#[test]
+fn preflight_only_missing_model_exits_one_naming_path() {
+    for cmd in ["lora-train", "dpo-train"] {
+        for extra in [&[][..], &["--cpu"][..]] {
+            let mut args = vec![cmd, "--preflight-only"];
+            args.extend_from_slice(extra);
+            args.push(MISSING);
+            let (ok, out, err) = run_full(&args);
+            assert!(!ok, "{args:?} unexpectedly succeeded");
+            assert!(err.contains(MISSING), "{args:?}: error did not name path: {err}");
+            assert!(!err.contains("panicked"), "{args:?} panicked: {err}");
+            assert!(!err.contains("usage:") && !err.contains("preflight: estimated"), "{args:?}: unexpected stderr: {err}");
+            assert!(out.is_empty(), "{args:?}: unexpected stdout: {out}");
+        }
+    }
+}
+
+#[test]
+fn tiny_model_preflight_pass_is_silent_and_preflight_only_reports() {
+    let root = TmpPath::dir("train-preflight-cli", "root");
+    let model_dir = root.join("model");
+    write_tiny_model(&model_dir);
+    let data_path = root.join("prefs.jsonl");
+    std::fs::write(
+        &data_path,
+        "{\"prompt\":\"ab\",\"chosen\":\"cd\",\"rejected\":\"efg\"}\n{\"prompt\":\"hi\",\"chosen\":\"jkl\",\"rejected\":\"mn\"}\n",
+    )
+    .unwrap();
+    let ms = model_dir.to_str().unwrap();
+    let ds = data_path.to_str().unwrap();
+    let out1 = root.join("ad1");
+    let out2 = root.join("ad2");
+
+    // 1. Tiny model GPU training: preflight Pass is silent (no `preflight:` line on stderr)
+    let (ok, _, err) = run_full(&[
+        "dpo-train", "--raw", "--low-mem", "--steps", "1", "--batch", "1", "--rank", "2",
+        "--alpha", "4", "--data", ds, "--out", out1.to_str().unwrap(), ms,
+    ]);
+    assert!(ok, "tiny-model dpo-train failed: {err}");
+    assert!(err.contains("step "), "training did not run a step: {err}");
+    assert!(!err.contains("preflight:"), "Pass preflight was not silent: {err}");
+
+    // 2. --trace-peak-mem prints the measured summary line after step 0
+    let (ok, _, err) = run_full(&[
+        "dpo-train", "--raw", "--low-mem", "--trace-peak-mem", "--steps", "1", "--batch", "1",
+        "--rank", "2", "--alpha", "4", "--data", ds, "--out", out2.to_str().unwrap(), ms,
+    ]);
+    assert!(ok, "tiny-model --trace-peak-mem run failed: {err}");
+    assert!(err.contains("preflight: peak-mem trace: peak metal alloc "), "missing trace line: {err}");
+
+    // 3. --preflight-only without --out: CPU mode prints header/limits/PASS, stdout empty
+    let (ok, out, err) = run_full(&["dpo-train", "--cpu", "--low-mem", "--preflight-only", ms]);
+    assert!(ok, "--preflight-only failed: {err}");
+    assert!(err.contains("preflight: PASS: peak "), "missing PASS line: {err}");
+    assert!(err.contains("  limits: cpu mode (Metal wired checks skipped);"), "missing cpu limits line: {err}");
+    assert!(out.is_empty(), "unexpected stdout: {out}");
+
+    // 4. --skip-preflight parses with --preflight-only (lora-train, no model load)
+    let (ok, out, err) = run_full(&["lora-train", "--cpu", "--low-mem", "--preflight-only", "--skip-preflight", ms]);
+    assert!(ok, "lora-train --preflight-only --skip-preflight failed: {err}");
+    assert!(err.contains("preflight: PASS: peak "), "missing PASS line: {err}");
+    assert!(out.is_empty(), "unexpected stdout: {out}");
 }
