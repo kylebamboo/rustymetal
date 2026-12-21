@@ -72,6 +72,9 @@ pub fn run_engine_loop(
     let mut st = EngineState::new(&ctx)?;
     loop {
         let Some(work) = pop_tick_work(ctx.sched, &st.slots)? else {
+            // Shutdown: fail active slots with 503 so HTTP handlers report service-unavailable
+            // instead of observing a dropped reply channel (500), matching `coordinator.rs`.
+            fail_active_slots(ctx.sched, &mut st, 503, "server is shutting down");
             return Ok(());
         };
         super::slot_ops::run_slot_ops(&ctx, &mut st, work.slot_ops);

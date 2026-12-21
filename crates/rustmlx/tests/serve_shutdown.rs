@@ -169,6 +169,19 @@ fn wait_finished<T>(jh: &std::thread::JoinHandle<T>, limit: Duration) -> bool {
     jh.is_finished()
 }
 
+/// Poll `GET /slots` until any slot reports `is_processing: true` (deterministic active-slot wait).
+fn wait_slot_active(addr: std::net::SocketAddr, limit: Duration) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < limit {
+        let (code, body) = raw_http(addr, "GET", "/slots", None, "");
+        if code == 200 && body.contains("\"is_processing\":true") {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
 #[test]
 fn shutdown_answers_queued_jobs_and_returns() {
     let (handle, jh) = spawn_test_server(cfg(1, 4096, 64, KvCacheConfig::default()));
@@ -184,7 +197,29 @@ fn shutdown_answers_queued_jobs_and_returns() {
     assert!(wait_finished(&b, Duration::from_secs(5)), "queued request never answered");
     assert!(wait_finished(&a, Duration::from_secs(5)), "active request never answered");
     let b_code = b.join().unwrap();
+    let a_code = a.join().unwrap();
     assert!(matches!(b_code, Some(503 | 200) | None), "queued request: {b_code:?}");
+    assert!(matches!(a_code, Some(503 | 200) | None), "active request: {a_code:?}");
+}
+
+#[test]
+fn shutdown_answers_active_slot_with_503_never_500() {
+    // Long prompt + prefill_chunk=1 keeps the single slot deterministically active while we
+    // observe `is_processing: true`, then shut down mid-request.
+    let (handle, jh) = spawn_test_server(cfg(1, 4096, 1, KvCacheConfig::default()));
+    let addr = handle.local_addr();
+    let prompt = "a".repeat(3000);
+    let body = format!(r#"{{"stream":false,"temperature":0.0,"max_tokens":64,"prompt":"{prompt}"}}"#);
+    let a = std::thread::spawn(move || {
+        std::panic::catch_unwind(|| raw_http(addr, "POST", "/v1/completions", None, &body).0).ok()
+    });
+    assert!(wait_slot_active(addr, Duration::from_secs(10)), "request never became active on a slot");
+    handle.shutdown();
+    assert!(wait_finished(&jh, Duration::from_secs(20)), "serve_with_listener did not return after shutdown");
+    assert!(wait_finished(&a, Duration::from_secs(5)), "active request never answered");
+    let a_code = a.join().unwrap();
+    assert_ne!(a_code, Some(500), "active request returned 500 on shutdown");
+    assert!(matches!(a_code, Some(503) | Some(200) | None), "active request: {a_code:?}");
 }
 
 #[test]
