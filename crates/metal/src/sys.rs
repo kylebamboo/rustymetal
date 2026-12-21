@@ -218,12 +218,14 @@ pub fn physical_memory() -> Option<u64> {
     (r == 0 && len == size_of::<u64>() && v > 0).then_some(v)
 }
 
-/// `mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0)`. The caller owns the
-/// returned mapping and must release it with [`unmap`] using the same `len`.
-pub(crate) fn map_private(file: &std::fs::File, len: usize) -> Result<*mut u8> {
+/// `mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, offset)`. `offset` is a
+/// page-aligned file offset (Darwin rejects any other). The caller owns the returned
+/// mapping and must release it with [`unmap`] using the same `len`.
+pub(crate) fn map_private(file: &std::fs::File, len: usize, offset: i64) -> Result<*mut u8> {
     // SAFETY: a fresh mapping at a kernel-chosen address (aliases nothing we own); `fd` is
     // open for the duration of the call (the mapping holds its own file reference).
-    let p = unsafe { mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE, file.as_raw_fd(), 0) };
+    // `offset` is a multiple of the VM page, checked by the caller, so the kernel accepts it.
+    let p = unsafe { mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE, file.as_raw_fd(), offset) };
     if p == MAP_FAILED || p.is_null() {
         return Err(Error::Io(format!("mmap of {len} bytes: {}", std::io::Error::last_os_error())));
     }

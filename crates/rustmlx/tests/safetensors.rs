@@ -181,7 +181,7 @@ fn saving_over_an_open_file_and_oversized_files() {
     assert_eq!(SafeTensors::open(&p, Device::Gpu).unwrap().get("b").unwrap().to_vec().unwrap(), vec![7.0]);
     drop((st, held));
 
-    // a file larger than one Metal buffer may be: tensors are copied one by one
+    // a limit below one page cannot form a window: tensors are copied one by one
     safetensors::save(&p, &[("a", &a), ("b", &b)], &[]).unwrap();
     let st = SafeTensors::open_with_buffer_limit(&p, Device::Gpu, 1024).unwrap();
     assert!(!st.is_mapped() && !st.is_shared("a") && !st.is_shared("b"));

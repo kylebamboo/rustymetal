@@ -1,14 +1,16 @@
 //! safetensors files: zero-copy loading and saving.
 //!
-//! Loading maps the whole file privately (copy-on-write). If the data section starts on an
-//! 8-byte boundary (files written with a padded header, as [`save`] and the reference
-//! `safetensors` writer do), the page-aligned mapping is wrapped as one Metal buffer and
-//! every tensor is an array over that shared storage at an element offset: zero-copy, only
-//! the header is read and the OS pages weights in on use. Otherwise (MLX writes unpadded
-//! headers, so its data section usually starts at an odd byte) the file is copied once into
-//! page-aligned memory shifted so the data section is 8-byte aligned, and tensors share
-//! that copy. A tensor whose position is still not a multiple of its element size, or
-//! whose element range exceeds the kernels' 32-bit indexing, is copied on its own. The format is little-endian; so is every supported target (checked at
+//! Loading maps the file privately (copy-on-write) in page-aligned windows. If the data
+//! section starts on an 8-byte boundary (files written with a padded header, as [`save`]
+//! and the reference `safetensors` writer do), each window is one Metal buffer of at most
+//! `min(maxBufferLength, 16 GiB)`, cut so a tensor that fits never straddles it, and every
+//! tensor is an array over the window that contains it at a buffer-local element offset:
+//! zero-copy, only the header is read and the OS pages weights in on use. Otherwise (MLX
+//! writes unpadded headers, so its data section usually starts at an odd byte) the file is
+//! copied once into page-aligned memory shifted so the data section is 8-byte aligned, and
+//! tensors share that copy when it fits in one buffer. A tensor whose position is still not
+//! a multiple of its element size, or whose buffer-local range exceeds 32-bit indexing, or
+//! which no window contains whole, is copied on its own. The format is little-endian; so is every supported target (checked at
 //! compile time).
 //!
 //! The header is validated strictly: known dtypes only, `data_offsets` within the data
@@ -103,7 +105,8 @@ impl SafeTensors {
     pub fn open_with_buffer_limit(path: impl AsRef<Path>, device: Device, max: usize) -> Result<SafeTensors> {
         let (image, (tensors, metadata)) = FileImage::open(path.as_ref(), max, false, |file, _| {
             let (data_start, tensors, metadata) = parse_header(file)?;
-            Ok((data_start, (tensors, metadata)))
+            let spans = tensors.iter().map(|t| (t.begin, t.end)).collect();
+            Ok((data_start, (tensors, metadata), spans))
         })?;
         let by_name = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
         Ok(SafeTensors { image, tensors, by_name, metadata, device })
@@ -111,7 +114,7 @@ impl SafeTensors {
 
     /// `true` if tensors are views of the file mapping itself (zero-copy). `false` if the
     /// file was copied once into aligned memory (data section not 8-byte aligned, or no
-    /// mapping possible), or is copied per tensor (larger than one Metal buffer).
+    /// mapping possible), or no page-aligned window fits in the device's largest buffer.
     pub fn is_mapped(&self) -> bool {
         self.image.is_mapped()
     }

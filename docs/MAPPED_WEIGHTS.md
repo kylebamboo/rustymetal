@@ -17,14 +17,16 @@ under pressure, not part of the process footprint).
 | `Linear::fuse` stacks (fused QKV, gate/up of a dense layer) and legacy per-expert tensors stacked into one | no: a stack of tensors that sit apart in the file is a copy by construction (Qwen3-8B Q4_K_M: 2.5 of its 4.7 GiB) |
 | Fused `ffn_gate_up_exps` (`[E, 2I, D]`, gate rows then up rows per expert; Mistral Small 4, Gemma 4 MoE) | yes, Q4_K: gate and up are row ranges of every expert of the one stack (`GgufWeight::try_split_expert_rows`), read by the gathered kernels with an expert stride (below); other formats are split by a byte copy |
 
-A weight is `GgufWeight` over `Array`s; for a mapped tensor the array is a view of the file's `Storage` at an element
-offset (`FileImage::words_view`), exactly as the float tensors have always been. The whole file is one Metal buffer
-(`newBufferWithBytesNoCopy` over the page-aligned private mapping; `maxBufferLength` is 62.6 GB on an M3 Ultra, so
-the 39 GB and 33 GB shards of a split GGUF each fit); the kernels bind a tensor by byte offset, but every element-indexed array operation (slice, concatenate, copy) counts in
-32-bit words, so a tensor must lie within the first 2^32 words (16 GiB) of its file to be a view. Requirements for a tensor to be used in place, otherwise it is copied and counted as owned:
+A weight is `GgufWeight` over `Array`s; for a mapped tensor the array is a view of one file window at a buffer-local
+element offset (`FileImage::words_view`), exactly as the float tensors have always been. The file is mapped in
+page-aligned windows (`HostMem::map_file_range`, `newBufferWithBytesNoCopy` on each). Each window is at most
+`min(maxBufferLength, 16 GiB)` — 16 GiB is 2^32 words of 4 bytes, and the cap is the largest page multiple that
+still keeps every buffer-local index in a `u32`. A cut moves to a page boundary so a tensor that fits in one
+window is never split (one shared page when two tensors meet on that boundary). Element-indexed operations (slice, concatenate, copy)
+stay 32-bit because the index is local to the window, not to the file. Requirements for a tensor to be used in place, otherwise it is copied and counted as owned:
 
-- the file is one shared buffer (not larger than the device's largest buffer, not read in pieces);
-- the tensor ends within the first 2^32 words (16 GiB) of the file: element indices are 32-bit, and a view further in could not be concatenated, sliced or copied, so it is repacked. Mistral Small 4 Q4_K_M (39 GB and 33 GB shards): **only 25.7 GB of its 72.6 GB stay mapped**, the Q4_K inside the first 16 GiB of each shard (11.8 GB in shard 1, 13.9 GB in shard 2, the first 16 GiB of each) and 29.0 GB of Q4_K, mostly the later layers' fused gate/up stacks, are copied, next to 18 GB of other formats; a window per buffer would lift this;
+- the tensor's bytes lie wholly inside one window (a tensor longer than the window, or one that still crosses a cut, is copied);
+- a single buffer used to be the whole file, so only the first 2^32 words (16 GiB) could be viewed. Mistral Small 4 Q4_K_M (39 GB and 33 GB shards) then kept **25.7 GB of its 72.6 GB mapped** (the Q4_K inside the first 16 GiB of each shard) and copied 29.0 GB of later Q4_K. Windows are what lift that cap; the 25.7 GB figure is the single-buffer measurement, not the windowed one;
 - the tensor starts on a 16-byte boundary of the file (the kernels load a super-block's header words as one 16-byte
   vector; the default GGUF alignment is 32, and the `Q4_K` row size 144 is a multiple of 16, so every row and every
   expert keeps it);
@@ -56,7 +58,7 @@ the stride in either the Metal dispatch or the CPU executor fails it).
 | Quantity | Meaning |
 |---|---|
 | `alloc::owned_bytes()` | buffers this process owns: repacked or copied weights, KV, activations |
-| `alloc::mapped_bytes()` | the mapped weight files (whole files, page-rounded), part of `live_bytes()` |
+| `alloc::mapped_bytes()` | the mapped weight windows (page-rounded; together the whole file, aside from a leading hole that holds no tensor; a shared boundary page is counted in both windows), part of `live_bytes()` |
 | `LlamaModel::weight_bytes_split()` | `(owned, mapped)` weight bytes of one model; `weight_bytes()` is their sum |
 
 `weight_bytes()` counts, for a mapped file, the bytes of the tensors the model views (deduplicated by storage and

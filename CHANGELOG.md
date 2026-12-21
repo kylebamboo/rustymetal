@@ -28,6 +28,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Mapped GGUF and safetensors weights are page-aligned mmap windows (`HostMem::map_file_range`), each at most `min(maxBufferLength, 16 GiB)` and cut so a tensor that fits never straddles a window. Views use buffer-local offsets, so a tensor past the first 16 GiB of a file stays in place instead of being copied.
 - Fast-tier gpt-oss MoE decode fuses `gate`/`up` expert biases + clamped `swiglu_oai` (`aux == 2`) and `down` expert bias (`aux == 1`) into `t1_moe_gguf_[bucket_]qmv[_act]` (Exact tier untouched); Inkling 2 decode (`t <= 4`) now routes onto split-K `t1_attn_rel_sink_decode` under `ExecMode::Fast`.
 - A GGUF file with `prism.hadamard.*` metadata (PrismML's Hadamard-folded weights, whose matmul inputs are rotated) is refused
   at load with `Error::Unsupported`; it used to load as a different, broken model.
