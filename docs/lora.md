@@ -66,7 +66,9 @@ full-rank with f32 master weights, [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_
 `--save-merged DIR` and `--merged-dtype bf16|f16|f32` (merge and export a standalone Hugging Face
 safetensors checkpoint after training on a dense base, [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md)),
 `--batch B`, `--accum N`,
-`--rslora`, `--seed S`, `--low-mem` (caps the idle Metal buffer pool at 256 MiB), `--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
+`--rslora`, `--seed S`, `--low-mem` (caps the idle Metal buffer pool at 256 MiB),
+`--skip-preflight`, `--preflight-only`, `--trace-peak-mem` (training memory preflight, [below](#training-memory-preflight)),
+`--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
 plus those projections and are mutually exclusive with `--targets`). Pairs
 are taken in file order, cycling; nothing is sorted or bucketed, so a run is reproducible from the
 file alone. Each step prints its tokens, target count, loss, gradient norm, time and tokens/s.
@@ -270,6 +272,38 @@ LoraAdapter::merge_attached(&mut model, None)?;
 // Or merge an adapter and atomically export a standalone HF safetensors directory:
 save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtype::BF16))?;
 ```
+
+## Training memory preflight
+
+`lora-train` and `dpo-train` estimate the run's peak memory before the first step
+(`rustmlx::preflight`) and refuse a run that cannot fit, before it swaps or is OOM-killed:
+
+- **Phase A** (before weights load): `preflight::estimate_weight_bytes(path)` ×
+  `preflight::weight_multiplier()` (2 when the weights are not mapped or the page size is not 16 KiB)
+  + `alloc::max_cached_bytes()`. With `--preflight-only` the report prints and the run exits
+  without loading the model (`--out` may be omitted).
+- **Phase B** (after the model loads, `lora::estimate_memory_for(&model, &cfg, checkpoint_every,
+  TrainShape { seq_len, batch, is_dpo })`; the CLIs pass `checkpoint_every = 0`): resident base
+  weights × multiplier, trainable state (`master_and_optim_bytes` 12 B/elem + `grad_and_accum_bytes`
+  8 B/elem, i.e. `20 × trainable_params`), backward-aware activations (`layers_live` layers with
+  `layers_live = checkpoint_every.min(num_layers)`, or all layers when `checkpoint_every = 0`)
+  doubled for DPO, chunked logits (`LOSS_CHUNK_ROWS 128 × vocab × 20` bytes), and the pool cap.
+  `lora::estimate_memory(&model, &cfg, checkpoint_every)` is the same estimate with
+  `TrainShape::default()` (`seq_len 4096`, `batch 1`, `is_dpo false`).
+- **Verdicts** (`preflight::assess`): **Refuse** (exit 1, `Error::Unsupported`) when the peak
+  exceeds the effective Metal wired limit (`iogpu.wired_limit_mb << 20` when set > 0, else
+  `recommendedMaxWorkingSetSize`) or physical RAM; **Warn** above 90% of
+  `recommendedMaxWorkingSetSize`, 80% of the effective wired limit, 90% of reclaimable memory, the
+  wired limit together with peer GPU process RSS, or 85% of RAM; **Pass** is silent.
+- **Flags:** `--skip-preflight` turns a refusal into the override line and continues;
+  `--preflight-only` prints the report always (including PASS); `--trace-peak-mem` samples Metal
+  `currentAllocatedSize` and `vm_statistics` every 100 ms and prints `preflight: peak-mem trace: ...`
+  after step 0; `--cpu` checks host RAM only (Metal wired checks skipped); `--help` never probes.
+- **Probes** are zero-subprocess FFI (`crates/metal`: `sysctl_u64`, `vm_statistics`,
+  `proc_pidinfo`, `Device::current_allocated_size`) and fail open. When the peer-process scan is
+  refused with `EPERM` a pinned note (`preflight::EPERM_NOTE`) says to check other GPU processes
+  manually. Non-Pass reports name a wired-limit fix of `floor(physical_gib × 7/8)` GiB
+  (`sudo sysctl iogpu.wired_limit_mb=86016` on a 96 GiB Mac).
 
 ## Full dense fine-tuning (`rustmlx::finetune`)
 
