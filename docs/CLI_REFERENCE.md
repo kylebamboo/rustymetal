@@ -265,6 +265,7 @@ rustmlx eval-ppl -m candidate.gguf -f wikitext-2-raw/wiki.test.raw -c 8192 --att
 ## 6. Residual-stream steering (`rustmlx steer` & `rustmlx::steer`)
 
 Moved to [CLI_STEER.md](CLI_STEER.md) to keep this file under the size cap: `rustmlx steer` (orthogonal Procrustes residual-stream steering; flag table, `ProcrustesConfig` defaults, Rust API, when to steer) and `rustmlx abliterate` (refusal-direction probing, steering, LoRA export, weight excision and verification; flag table and Rust API).
+Weight-space patching (`rustmlx wsp auto-deloop`, `rustmlx wsp verify-quant`, and the C11/Python `WeightEditSession` harness) is documented in [CLI_WSP.md](CLI_WSP.md).
 
 ---
 

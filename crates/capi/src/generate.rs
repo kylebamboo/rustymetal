@@ -263,7 +263,7 @@ pub unsafe extern "C" fn rx_model_lora_load(model: u64, path: *const c_char) -> 
     ffi_guard(|| {
         // SAFETY: `read_cstr` validates `path` for non-null and UTF-8.
         let p = std::path::Path::new(unsafe { read_cstr(path, "path")? });
-        llama_models().get_cloned(model)?; // a bad handle is INVALID_HANDLE, whatever the path is
+        let slot = llama_models().get_cloned(model)?; // a bad handle is INVALID_HANDLE, whatever the path is
         let ext = p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
         if p.is_file() && matches!(ext.as_deref(), Some("safetensors" | "json")) {
             return Err(FfiError::InvalidArg(format!(
@@ -272,6 +272,12 @@ pub unsafe extern "C" fn rx_model_lora_load(model: u64, path: *const c_char) -> 
             )));
         }
         with_model_mut(model, |m| {
+            if slot.active_wsp_session.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                return Err(rustmlx::Error::Unsupported(
+                    "cannot load LoRA adapter while a WSP edit session is active".into(),
+                )
+                .into());
+            }
             if p.is_file() {
                 LoraAdapter::load_gguf(p, m)?.install_into(m)?;
             } else {
@@ -287,7 +293,14 @@ pub unsafe extern "C" fn rx_model_lora_load(model: u64, path: *const c_char) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_model_lora_detach(model: u64, out_detached: *mut bool) -> i32 {
     ffi_guard(|| {
+        let slot = llama_models().get_cloned(model)?;
         let was = with_model_mut_recover(model, |m| {
+            if slot.active_wsp_session.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                return Err(rustmlx::Error::Unsupported(
+                    "cannot detach LoRA adapter while a WSP edit session is active".into(),
+                )
+                .into());
+            }
             let was = LoraAdapter::detach_from(m)?.is_some();
             Ok((was, was))
         })?;

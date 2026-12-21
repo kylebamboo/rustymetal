@@ -37,6 +37,8 @@ mod quantize;
 mod serve;
 #[path = "../../examples/steer_poc/main.rs"]
 mod steer_poc;
+#[path = "../../examples/wsp/main.rs"]
+mod wsp;
 
 use rustmlx::Result;
 
@@ -60,6 +62,7 @@ subcommands:
   long-context  (long_context)   32k-128k+ benchmark, needle-in-a-haystack, exactness & profiler harness
   steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
   abliterate                     Contrastive refusal-direction probing & directional residual steering
+  wsp                            Weight-space patching (auto-deloop, verify-quant)
   device-info   (device_info)    Print Metal GPU limits, working set, RAM, and buffer-pool cap
   bench-decode  (bench_decode)   Single-token decode throughput, kernel profile & reference logits hash
   bench-prefill (bench_prefill)  Prompt prefill throughput across sequence lengths
@@ -85,6 +88,7 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         "long-context" | "long_context" => long_context::run_cli(rest),
         "steer" | "steer-poc" | "steer_poc" => steer_poc::run_cli(rest),
         "abliterate" => abliterate::run_cli(rest),
+        "wsp" => wsp::run_cli(rest),
         "device-info" | "device_info" | "info" => device_info::run_cli(rest),
         "bench-decode" | "bench_decode" => bench_decode::run_cli(rest),
         "bench-prefill" | "bench_prefill" => bench_prefill::run_cli(rest),

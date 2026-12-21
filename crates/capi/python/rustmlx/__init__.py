@@ -29,18 +29,23 @@ from pathlib import Path
 import sys
 from typing import Iterable, Sequence
 
+from .wsp import WeightEditSession, WspExpertTarget, WspTarget, configure_wsp_signatures
+
 __all__ = [
     "RustMlxError",
     "Device",
     "Dtype",
     "Pooling",
     "ExecMode",
+    "WspTarget",
+    "WspExpertTarget",
     "SamplerParams",
     "Array",
     "Tokenizer",
     "KvCache",
     "LlamaModel",
     "BertModel",
+    "WeightEditSession",
     "version",
 ]
 
@@ -231,6 +236,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         fn = getattr(lib, fn_name)
         fn.argtypes = argtypes
         fn.restype = restype
+    configure_wsp_signatures(lib)
 
 
 _LIB: ctypes.CDLL | None = None

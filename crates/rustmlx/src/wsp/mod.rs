@@ -13,6 +13,7 @@ pub mod mutate;
 pub mod ops;
 pub mod report;
 pub mod session;
+pub mod verify_quant;
 
 pub use guards::{
     DEFAULT_MAX_KL, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE,
@@ -38,3 +39,9 @@ pub use ops::{
     ColumnTarget, EditOp, ExpertTarget, TargetKey, dot_f64, norm_f64, normalize_f64,
 };
 pub use session::{AppliedEdit, DEFAULT_COLLINEARITY_FLOOR, TensorTarget, WeightEditSession};
+pub use verify_quant::{
+    ColumnQuantAudit, Gemma4Variant, QuantAuditSummary, dequantize_gguf_column_3d_t0,
+    gemma4_model_turn_prefix, ggml_to_ref_format, gguf_row_strides, is_gemma4_rmsnorm_weight,
+    power_ratio_to_db_t0, read_gguf_column_streaming, read_safetensors_column_streaming,
+    should_mmap_gemma4_text_tensor, summarize_column_audits_t0, verify_column_edit_snr_t0,
+};

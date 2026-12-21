@@ -19,7 +19,11 @@ rx_model_lora_detach recovers it when recovery is possible (an install that had 
 if that reports the model unrecoverable, rx_model_free is the only way out";
 
 pub(crate) fn new_model_slot(m: LlamaModel) -> Arc<ModelSlot> {
-    Arc::new(ModelSlot { lock: RwLock::new(m), epoch: AtomicU64::new(0) })
+    Arc::new(ModelSlot {
+        lock: RwLock::new(m),
+        epoch: AtomicU64::new(0),
+        active_wsp_session: AtomicU64::new(0),
+    })
 }
 
 /// Run `f` on the model behind `handle` under its shared read lock.
