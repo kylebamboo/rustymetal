@@ -10,7 +10,9 @@
 mod config;
 mod forward;
 mod gguf;
+mod head;
 mod load;
+pub use head::ClassHead;
 pub(crate) mod ops;
 pub(crate) use config::{discover_sentence_transformers, parse_quantization};
 pub use ops::{erf_f32, gelu_erf_f32, l2_normalize_f32};
@@ -118,6 +120,9 @@ pub struct BertConfig {
     pub default_pooling: Pooling,
     pub normalize_by_default: bool,
     pub quantization: Option<crate::nn::Quantization>,
+    /// `config.json` `num_labels`, or GGUF `{arch}.classifier.output_labels`.
+    /// `None` when the file does not say. A complete head with a value other than 1 is refused.
+    pub num_labels: Option<u32>,
 }
 
 /// Affine LayerNorm (`((x - mu) * rsqrt(var + eps)) * weight + bias` via `Prim::LayerNorm`).
@@ -185,6 +190,9 @@ pub struct BertModel {
     pub final_norm: Option<EncoderNorm>,
     /// Optional SentenceTransformers post-pooling Dense projection chain (`2_Dense`, `3_Dense`, ...).
     pub dense_head: Vec<Linear>,
+    /// Cross-encoder head. `None` on embedding checkpoints and on families without that head.
+    /// Boxed so [`crate::encoder::EncoderModel`] does not carry the two linears in every variant.
+    pub class_head: Option<Box<ClassHead>>,
     pub device: Device,
     pub matmul_impl: MatmulImpl,
     pub exec_mode: crate::ExecMode,

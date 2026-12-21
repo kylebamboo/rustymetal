@@ -199,6 +199,15 @@ impl BertConfig {
             };
 
         let quantization = parse_quantization(root)?;
+        let num_labels = match root.get("num_labels").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|x| u32::try_from(x).ok())
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| cfg_err("num_labels must be a positive integer"))?,
+            ),
+        };
         let default_pooling = match root
             .get("emb_pooler")
             .or_else(|| root.get("classifier_pooling"))
@@ -242,6 +251,7 @@ impl BertConfig {
             default_pooling,
             normalize_by_default: !matches!(arch, BertArch::Bert | BertArch::Roberta),
             quantization,
+            num_labels,
         })
     }
 }

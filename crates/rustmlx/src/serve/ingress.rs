@@ -70,7 +70,7 @@ pub fn classify_decoder_lane(method: &str, path: &str) -> Lane {
 /// Classify an encoder server request into [`Lane::Control`] or [`Lane::Generation`].
 pub fn classify_encoder_lane(method: &str, path: &str) -> Lane {
     match (method, path) {
-        ("POST", "/v1/embeddings" | "/embeddings" | "/api/embed") => Lane::Generation,
+        ("POST", "/v1/embeddings" | "/embeddings" | "/api/embed" | "/v1/rerank" | "/rerank") => Lane::Generation,
         _ => Lane::Control,
     }
 }
