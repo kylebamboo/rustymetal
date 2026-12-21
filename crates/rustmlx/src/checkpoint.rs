@@ -7,10 +7,13 @@ use crate::nn::{LlamaModel, Mixer, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
 
 /// Whether activation checkpointing is eligible for this forward: reverse-mode tracing, a
-/// nonzero interval, and no thread-local shared/override adapter (only the model-owned adapter
-/// has a checkpoint leaf map; `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+/// nonzero interval, an installed model-owned adapter (chunks register only adapter leaves, so
+/// base-weight gradients would otherwise be dropped), and no thread-local shared/override
+/// adapter (only the model-owned adapter has a checkpoint leaf map;
+/// `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
 pub(crate) fn enabled(model: &LlamaModel) -> bool {
     model.checkpoint_every > 0
+        && model.adapter.is_some()
         && crate::grad::is_tracing()
         && !matches!(model.active_adapter(), crate::lora::ActiveAdapter::Shared(_))
 }
@@ -93,7 +96,8 @@ impl LlamaModel {
             nanbeige: None,
             f32_residual: self.f32_residual,
             media: None,
-            checkpoint_every: self.checkpoint_every,
+            // Replays are forward-only and never traced; keep the flag off defensively.
+            checkpoint_every: 0,
         })
     }
 }

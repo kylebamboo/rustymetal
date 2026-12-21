@@ -167,7 +167,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut use_ia3, mut ia3_ffn_spec) = (false, None::<Vec<String>>);
     let (mut rank_set, mut alpha_set, mut dropout_set, mut seed_set) = (false, false, false, false);
     let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
-    let (mut low_mem, mut grad_checkpoint, mut checkpoint_every) = (false, false, None::<usize>);
+    let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
     let mut seen_flags = Vec::<String>::new();
 
     let mut args = raw_args.into_iter();
@@ -318,9 +318,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         return Err(Error::InvalidArgument("--rewrite-ref-logprobs requires --cache-ref-logprobs <file>".into()));
     }
     let checkpoint_every = resolve_checkpoint_every(checkpoint_every, grad_checkpoint, low_mem);
-    if low_mem {
-        rustmlx::alloc::set_max_cached_bytes(256 << 20);
-    }
     let dpo_cfg = match loss_kind {
         PreferenceLossKind::Dpo => {
             if gamma_opt.is_some() || lambda_opt.is_some() {
