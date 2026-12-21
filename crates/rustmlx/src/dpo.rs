@@ -14,9 +14,11 @@ use crate::{Error, Result};
 
 pub mod chat;
 mod loss;
+pub mod ref_cache;
 mod trainer;
 
 pub use loss::{log_sigmoid_f32, log1mexp_neg_f32, preference_batch_loss, ref_pair_nll_sums};
+pub use ref_cache::{RefCacheKey, compute_ref_nlls, load_ref_cache, save_ref_cache_atomic};
 pub use trainer::DpoTrainer;
 
 /// Preference optimization objective (`docs/FP_CONTRACT_DPO.md` §3).

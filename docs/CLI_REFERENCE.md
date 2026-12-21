@@ -145,7 +145,7 @@ let out = model.generate_sampled_in(&mut cache, &prompt_ids, 256, &eos_ids, &sam
 
 ```sh
 rustmlx lora-train [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
-rustmlx dpo-train  [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
+rustmlx dpo-train  [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
 ```
 
 | Flag Group | Flags & Defaults | Guidance |
@@ -155,7 +155,7 @@ rustmlx dpo-train  [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [
 | **Method & rank** | `--rank 8`, `--alpha 16.0`, `--rslora`, `--dora`, `--ia3`, `--feedforward-modules LIST`, `--dropout 0.0` | `--dora` splits magnitude + direction (`use_dora: true`); `--ia3` trains `ia3_l` vectors (it has no rank: `--rank`, `--alpha`, `--rslora`, `--dropout`, `--rank-pattern`, `--alpha-pattern`, `--loraplus-lr-ratio` and `--seed` are refused with it, and `--feedforward-modules` is refused without it); `--rslora` stabilises `rank >= 32`. |
 | **Targets & layers** | `--targets SPEC` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`, `attn+experts`, `shared-expert`, `attn+shared-expert`, `linear-attn`, or list), `--peft-experts`, `--rank-pattern`, `--alpha-pattern`, `--layers 16..32` | Default: `all-linear` on dense/hybrid, `attn` on MoE. `--peft-experts` writes 2-D `mlp.experts.{0..E}.*` keys (`rustmlx` loads 3-D & 2-D). |
 | **Full-rank & merge** | `--train-norms`, `--train-lm-head`, `--modules-to-save LIST`, `--save-merged DIR`, `--merged-dtype bf16\|f16\|f32` | `modules_to_save` trains norms / untied dense `lm_head` in `f32`; `--save-merged` exports a standalone HF dir (dense bases only). Norms are refused on Qwen3.5 / Qwen3.5-MoE hybrids, Qwen4, Muse-Glimmer and Gemma 4 (`lora::saved::resolve`); `lm_head` must be untied, dense and bias-free; `embed_tokens` is refused. |
-| **Preference (`dpo-train`)** | `--loss dpo\|simpo\|orpo` (`dpo`), `--beta` (`0.1` dpo / `2.0` simpo), `--gamma 0.5` (simpo), `--lambda 0.1` (orpo), `--label-smoothing 0.0`, `--init-adapter DIR` | `--init-adapter` warm-starts from an SFT adapter (refused, before any other flag check, with adapter-creation flags such as `--rank`, `--ia3`, `--feedforward-modules`); DPO `DetachedRefGuard` scores $\pi_{\text{ref}}$ with zero extra model RAM. |
+| **Preference (`dpo-train`)** | `--loss dpo\|simpo\|orpo` (`dpo`), `--beta` (`0.1` dpo / `2.0` simpo), `--gamma 0.5` (simpo), `--lambda 0.1` (orpo), `--label-smoothing 0.0`, `--init-adapter DIR`, `--cache-ref-logprobs FILE`, `--rewrite-ref-logprobs` | `--init-adapter` warm-starts from an SFT adapter (refused, before any other flag check, with adapter-creation flags such as `--rank`, `--ia3`, `--feedforward-modules`); DPO `DetachedRefGuard` scores $\pi_{\text{ref}}$ (`pi_ref = base`) with zero extra model RAM. `--cache-ref-logprobs FILE` loads (fail-closed on any model/adapter/tokenizer/delimiter/dataset/pair digest or schema mismatch, zero silent fallback) or computes once and atomically saves 0-ULP `F32` reference NLL sums (`format = "rustmlx.dpo-ref-nll"`, `version = "1"`, `pi_ref = "base"`); `--rewrite-ref-logprobs` recomputes and atomically replaces it (requires `--cache-ref-logprobs`). Both ref-cache flags are refused pre-load with `--loss simpo\|orpo`. |
 
 ### 2.3 `rustmlx lora-merge` & Rust API
 

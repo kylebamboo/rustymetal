@@ -5,7 +5,11 @@
 //! `serve --control-vector-layer-range` without a control vector. The model paths do not exist, so an accepted combination fails later with a
 //! different (load) error.
 
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+
 use std::process::Command;
+use tmp_path::TmpPath;
 
 const MISSING: &str = "/nonexistent/rustmlx-cli-refusals/model.gguf";
 
@@ -104,4 +108,167 @@ fn serve_refuses_control_vector_layer_range_without_a_control_vector() {
         &["serve", "-m", MISSING, "--port", "0", "--control-vector", "/nonexistent/cv.gguf", "--control-vector-layer-range", "0", "1"],
         msg,
     );
+}
+
+#[test]
+fn dpo_train_refuses_ref_cache_flags_with_non_dpo_or_missing_cache_path() {
+    for loss in ["simpo", "orpo"] {
+        assert_refused(
+            &["dpo-train", "--loss", loss, "--cache-ref-logprobs", "/nonexistent/cache.safetensors", "--out", "/nonexistent/out", MISSING],
+            "--cache-ref-logprobs is only valid with --loss dpo",
+        );
+        assert_refused(
+            &["dpo-train", "--loss", loss, "--rewrite-ref-logprobs", "--out", "/nonexistent/out", MISSING],
+            "--rewrite-ref-logprobs is only valid with --loss dpo",
+        );
+        assert_refused(
+            &["dpo-train", "--loss", loss, "--cache-ref-logprobs", "/nonexistent/cache.safetensors", "--rewrite-ref-logprobs", "--out", "/nonexistent/out", MISSING],
+            "--cache-ref-logprobs is only valid with --loss dpo",
+        );
+    }
+    assert_refused(
+        &["dpo-train", "--rewrite-ref-logprobs", "--out", "/nonexistent/out", MISSING],
+        "--rewrite-ref-logprobs requires --cache-ref-logprobs <file>",
+    );
+    assert_refused(
+        &["dpo-train", "--loss", "dpo", "--rewrite-ref-logprobs", "--out", "/nonexistent/out", MISSING],
+        "--rewrite-ref-logprobs requires --cache-ref-logprobs <file>",
+    );
+    // Valid combinations pass flag validation and fail later on the missing model path
+    assert_not_refused(
+        &["dpo-train", "--loss", "dpo", "--cache-ref-logprobs", "/nonexistent/cache.safetensors", "--out", "/nonexistent/out", MISSING],
+        "only valid with --loss dpo",
+    );
+    assert_not_refused(
+        &["dpo-train", "--loss", "dpo", "--cache-ref-logprobs", "/nonexistent/cache.safetensors", "--rewrite-ref-logprobs", "--out", "/nonexistent/out", MISSING],
+        "requires --cache-ref-logprobs",
+    );
+}
+
+#[test]
+fn dpo_train_cli_ref_cache_create_hit_rewrite_and_corrupt_refusal() {
+    use reference::rng::Rng;
+    use rustmlx::{Array, Device, Dtype, safetensors};
+
+    let root = TmpPath::dir("dpo-cli-ref-cache", "root");
+    let model_dir = root.join("model");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let (v, d) = (64usize, 32usize);
+    let cfg_json = format!(
+        r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":16,"intermediate_size":64,"vocab_size":{v},"rms_norm_eps":1e-6,"tie_word_embeddings":false,"rope_theta":10000.0}}"#
+    );
+    std::fs::write(model_dir.join("config.json"), cfg_json).unwrap();
+
+    // Minimal word-level/character tokenizer.json covering ASCII letters & spaces in vocab 0..64
+    let mut vocab_entries = vec![r#""<unk>":0"#.to_string(), r#"" ":1"#.to_string()];
+    for (idx, ch) in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".chars().enumerate() {
+        vocab_entries.push(format!("\"{ch}\":{}", idx + 2));
+    }
+    let tok_json = format!(
+        r#"{{"version":"1.0","model":{{"type":"BPE","vocab":{{{}}},"merges":[]}},"pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}},"decoder":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}},"added_tokens":[]}}"#,
+        vocab_entries.join(",")
+    );
+    std::fs::write(model_dir.join("tokenizer.json"), tok_json).unwrap();
+
+    let mut r = Rng::new(77);
+    let mut make = |shape: &[usize], scale: f32, center: f32| {
+        let n: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..n).map(|_| center + r.uniform(-scale, scale)).collect();
+        Array::from_slice(&vals, shape, Device::Cpu).unwrap().astype(Dtype::BF16)
+    };
+    let tensors_owned = vec![
+        ("model.embed_tokens.weight", make(&[v, d], 0.3, 0.0)),
+        ("model.layers.0.self_attn.q_proj.weight", make(&[d, d], 0.2, 0.0)),
+        ("model.layers.0.self_attn.k_proj.weight", make(&[d, d], 0.2, 0.0)),
+        ("model.layers.0.self_attn.v_proj.weight", make(&[d, d], 0.2, 0.0)),
+        ("model.layers.0.self_attn.o_proj.weight", make(&[d, d], 0.2, 0.0)),
+        ("model.layers.0.self_attn.q_norm.weight", make(&[16], 0.1, 1.0)),
+        ("model.layers.0.self_attn.k_norm.weight", make(&[16], 0.1, 1.0)),
+        ("model.layers.0.input_layernorm.weight", make(&[d], 0.1, 1.0)),
+        ("model.layers.0.post_attention_layernorm.weight", make(&[d], 0.1, 1.0)),
+        ("model.layers.0.mlp.gate_proj.weight", make(&[64, d], 0.2, 0.0)),
+        ("model.layers.0.mlp.up_proj.weight", make(&[64, d], 0.2, 0.0)),
+        ("model.layers.0.mlp.down_proj.weight", make(&[d, 64], 0.2, 0.0)),
+        ("model.norm.weight", make(&[d], 0.1, 1.0)),
+        ("lm_head.weight", make(&[v, d], 0.2, 0.0)),
+    ];
+    let refs: Vec<(&str, &Array)> = tensors_owned.iter().map(|(k, a)| (*k, a)).collect();
+    safetensors::save(model_dir.join("model.safetensors"), &refs, &[]).unwrap();
+
+    let data_path = root.join("prefs.jsonl");
+    std::fs::write(
+        &data_path,
+        "{\"prompt\":\"ab\",\"chosen\":\"cd\",\"rejected\":\"efg\"}\n{\"prompt\":\"hi\",\"chosen\":\"jkl\",\"rejected\":\"mn\"}\n",
+    )
+    .unwrap();
+    let cache_path = root.join("refs.safetensors");
+    let out1 = root.join("ad1");
+    let out2 = root.join("ad2");
+    let out3 = root.join("ad3");
+
+    let ms = model_dir.to_str().unwrap();
+    let ds = data_path.to_str().unwrap();
+    let cs = cache_path.to_str().unwrap();
+
+    // 1. First run creates cache + trains with --batch 2 --accum 2
+    let (ok, err1) = run(&[
+        "dpo-train", "--cpu", "--raw", "--steps", "2", "--batch", "2", "--accum", "2",
+        "--rank", "2", "--alpha", "4", "--data", ds, "--cache-ref-logprobs", cs,
+        "--out", out1.to_str().unwrap(), ms,
+    ]);
+    assert!(ok, "first cached run failed: {err1}");
+    assert!(err1.contains("ref logprobs: computed 2 pair(s) with pi_ref = base"), "unexpected stderr: {err1}");
+    let cached_bytes = std::fs::read(&cache_path).unwrap();
+
+    // 2. Second run hits cache, leaves cache bytes untouched, and matches adapter weights bit-for-bit
+    let (ok, err2) = run(&[
+        "dpo-train", "--cpu", "--raw", "--steps", "2", "--batch", "2", "--accum", "2",
+        "--rank", "2", "--alpha", "4", "--data", ds, "--cache-ref-logprobs", cs,
+        "--out", out2.to_str().unwrap(), ms,
+    ]);
+    assert!(ok, "cache hit run failed: {err2}");
+    assert!(err2.contains("ref logprobs: cache hit"), "expected cache hit, got: {err2}");
+    assert_eq!(std::fs::read(&cache_path).unwrap(), cached_bytes);
+    assert_eq!(
+        std::fs::read(out1.join("adapter_model.safetensors")).unwrap(),
+        std::fs::read(out2.join("adapter_model.safetensors")).unwrap(),
+        "cache hit run produced different adapter weights"
+    );
+
+    // 3. --rewrite-ref-logprobs recomputes and atomically replaces
+    let (ok, err3) = run(&[
+        "dpo-train", "--cpu", "--raw", "--steps", "1", "--rank", "2", "--alpha", "4",
+        "--data", ds, "--cache-ref-logprobs", cs, "--rewrite-ref-logprobs",
+        "--out", out3.to_str().unwrap(), ms,
+    ]);
+    assert!(ok, "rewrite run failed: {err3}");
+    assert!(err3.contains("ref logprobs: recomputed 2 pair(s), replaced"), "unexpected rewrite stderr: {err3}");
+
+    // 4. Dataset key mismatch aborts fail-closed BEFORE step 0 (no `step ` line, cache untouched)
+    let data2_path = root.join("prefs2.jsonl");
+    std::fs::write(
+        &data2_path,
+        "{\"prompt\":\"ab\",\"chosen\":\"cd\",\"rejected\":\"xyz\"}\n{\"prompt\":\"hi\",\"chosen\":\"jkl\",\"rejected\":\"mn\"}\n",
+    )
+    .unwrap();
+    let before_mismatch = std::fs::read(&cache_path).unwrap();
+    let (ok, err_mm) = run(&[
+        "dpo-train", "--cpu", "--raw", "--steps", "1", "--rank", "2", "--alpha", "4",
+        "--data", data2_path.to_str().unwrap(), "--cache-ref-logprobs", cs,
+        "--out", out3.to_str().unwrap(), ms,
+    ]);
+    assert!(!ok, "mismatched dataset unexpectedly hit cache");
+    assert!(err_mm.contains("dataset_sha256") && !err_mm.contains("step "), "unexpected mismatch stderr: {err_mm}");
+    assert_eq!(std::fs::read(&cache_path).unwrap(), before_mismatch, "mismatched run overwrote cache");
+
+    // 5. Corrupt cache aborts fail-closed BEFORE step 0 (no `step ` line, no overwrite)
+    std::fs::write(&cache_path, b"corrupt-bytes").unwrap();
+    let (ok, err4) = run(&[
+        "dpo-train", "--cpu", "--raw", "--steps", "1", "--rank", "2", "--alpha", "4",
+        "--data", ds, "--cache-ref-logprobs", cs,
+        "--out", out3.to_str().unwrap(), ms,
+    ]);
+    assert!(!ok, "corrupt cache unexpectedly succeeded");
+    assert!(!err4.contains("step "), "corrupt cache fell back into training loop: {err4}");
+    assert_eq!(std::fs::read(&cache_path).unwrap(), b"corrupt-bytes", "corrupt cache was overwritten");
 }
