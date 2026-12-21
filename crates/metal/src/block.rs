@@ -54,7 +54,7 @@ pub(crate) static HOSTMEM_UNMAP: GlobalBlock = GlobalBlock {
 };
 
 unsafe extern "C" fn hostmem_unmap(_blk: *const GlobalBlock, ptr: *mut c_void, len: NSUInteger) {
-    // Metal passes back exactly the (pointer, length) of a HostMem::map_file mapping, whose
+    // Metal passes back exactly the (pointer, length) of a file-backed HostMem mapping, whose
     // ownership was transferred to this block when the buffer was created.
     crate::sys::unmap(ptr.cast(), len);
     HOSTMEM_LIVE.fetch_sub(1, Ordering::Relaxed);

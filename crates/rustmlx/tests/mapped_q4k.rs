@@ -107,26 +107,25 @@ fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
-/// The in-place model equals the repacked-copy model (a file split into more than one Metal buffer is read into
-/// a host image and copied tensor by tensor), on the GPU and the CPU stream; its weights are mostly viewed from
-/// the mapping and the copy's all owned; the file is byte for byte what it was.
+/// The in-place model equals the repacked-copy model (a buffer limit below one page cannot form a window, so
+/// every tensor is copied), on the GPU and the CPU stream; its weights are mostly viewed from the mapping and
+/// the copy's all owned; the file is byte for byte what it was.
 #[test]
 fn in_place_q4k_equals_the_repacked_copy_and_leaves_the_file_alone() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let path = write_model(32, 3);
     let before = fnv(&std::fs::read(&path).unwrap());
-    let len = std::fs::metadata(&path).unwrap().len() as usize;
     for dev in [Device::Gpu, Device::Cpu] {
         alloc::clear_cache();
         let g = Gguf::open(&path, dev).unwrap();
         assert!(g.is_mapped());
         let m = g.load_model().unwrap();
         let (owned, mapped) = m.weight_bytes_split();
-        let copy = Gguf::open_with_buffer_limit(&path, dev, len - 1).unwrap();
+        let copy = Gguf::open_with_buffer_limit(&path, dev, kernels::metal::PAGE_SIZE - 1).unwrap();
         let c = copy.load_model().unwrap();
         let (c_owned, c_mapped) = c.weight_bytes_split();
         eprintln!("{dev:?}: in place owned {owned} + mapped {mapped}; copy owned {c_owned} + mapped {c_mapped}");
-        assert_eq!(c_mapped, 0, "{dev:?}: a split file is copied tensor by tensor");
+        assert_eq!(c_mapped, 0, "{dev:?}: a limit below one page copies every tensor");
         assert!(mapped > 0 && owned < c_owned, "{dev:?}: the unstacked matrices (embedding, o_proj, down_proj) are viewed");
         // everything that is a matrix of the file is a weight either way
         assert!(owned + mapped >= c_owned * 9 / 10 && owned + mapped <= c_owned * 11 / 10, "{dev:?}: same weights, accounted either way");
@@ -148,8 +147,7 @@ fn a_misaligned_q4k_tensor_falls_back_to_the_copy() {
         let g = Gguf::open(&path, Device::Gpu).unwrap();
         let m = g.load_model().unwrap();
         let (owned, mapped) = m.weight_bytes_split();
-        let len = std::fs::metadata(&path).unwrap().len() as usize;
-        let c = Gguf::open_with_buffer_limit(&path, Device::Gpu, len - 1).unwrap().load_model().unwrap();
+        let c = Gguf::open_with_buffer_limit(&path, Device::Gpu, kernels::metal::PAGE_SIZE - 1).unwrap().load_model().unwrap();
         assert_eq!(logits(&m), logits(&c), "pad {pad}: logits differ");
         owned_by_pad.push((owned, mapped));
     }
@@ -185,18 +183,22 @@ fn no_mmap_reads_the_file_and_gives_the_same_model() {
     assert!(rustmlx::map_weight_files());
 }
 
-/// A tensor that ends past 2^32 words (16 GiB) into the file cannot be an array view (element indices are 32-bit:
-/// concatenating, slicing or copying it would address the wrong words): it is copied. A file whose weights all sit
-/// there loads with nothing viewed, and equals the same model near the start of its file.
+/// A tensor past 2^32 words (16 GiB) into the file is viewed from a later mmap window. The array's
+/// element offset is local to that window (still a `u32`), and the model matches the same weights
+/// placed at the start of a file.
 #[test]
-fn q4k_tensors_beyond_the_32_bit_element_range_are_copied() {
+fn q4k_tensors_past_16_gib_are_viewed_from_a_later_window() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let near = write_model(32, 3);
     let far = write_model_at(32, 3, 17 << 30);
     let (g_near, g_far) = (Gguf::open(&near, Device::Gpu).unwrap(), Gguf::open(&far, Device::Gpu).unwrap());
+    let words = g_far.raw_words("token_embd.weight").unwrap();
+    // The window starts on a page boundary at most one cap before the tensor, so the index is
+    // a buffer-local `u32`, not the file offset (about 17 GiB / 4).
+    assert!(words.offset() <= u32::MAX as usize && words.offset() < (17 << 28), "buffer-local offset, got {}", words.offset());
     let (m_near, m_far) = (g_near.load_model().unwrap(), g_far.load_model().unwrap());
     assert!(m_near.weight_bytes_split().1 > 0);
-    assert_eq!(m_far.weight_bytes_split().1, 0, "nothing past 2^32 words is viewed");
+    assert!(m_far.weight_bytes_split().1 > 0, "a later window views tensors past 16 GiB");
     assert_eq!(logits(&m_near), logits(&m_far));
 }
 

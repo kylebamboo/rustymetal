@@ -469,7 +469,8 @@ impl Gguf {
     fn open_inner(path: &Path, device: Device, max: usize, header_only: bool) -> Result<Gguf> {
         let (image0, mut header) = FileImage::open(path, max, header_only, |file, total| {
             let h = parse_with(file, total)?;
-            Ok((h.data_start, h))
+            let spans = h.tensors.iter().map(|t| (t.offset, t.offset.saturating_add(t.nbytes))).collect();
+            Ok((h.data_start, h, spans))
         })?;
         let split_no = header_usize(&header, "split.no")?;
         let split_count = header_usize(&header, "split.count")?;
@@ -499,7 +500,8 @@ impl Gguf {
                 }
                 let (sib_img, sib_hdr) = FileImage::open(&sib_path, max, header_only, |file, total| {
                     let h = parse_with(file, total)?;
-                    Ok((h.data_start, h))
+                    let spans = h.tensors.iter().map(|t| (t.offset, t.offset.saturating_add(t.nbytes))).collect();
+                    Ok((h.data_start, h, spans))
                 })?;
                 let sib_no = header_usize(&sib_hdr, "split.no")?
                     .ok_or_else(|| Error::Format(format!("GGUF shard {} missing split.no metadata", sib_path.display())))?;
@@ -634,9 +636,9 @@ impl Gguf {
     }
 
     /// The tensor's bytes `[begin, end)` (offsets as for [`Gguf::tensor_slice`]) used in place as a weight of
-    /// `shape`: no copy, the arrays view the file's mapping ([`crate::GgufWeight::from_file_words`]). `None` for a
-    /// format whose stored words are not the file's bytes ([`crate::GgufFormat::verbatim`]), for a file that is
-    /// not one shared buffer or a misaligned tensor: the caller repacks (copies) those.
+    /// `shape`: no copy, the arrays view the file window that contains them ([`crate::GgufWeight::from_file_words`]).
+    /// `None` for a format whose stored words are not the file's bytes ([`crate::GgufFormat::verbatim`]), for a
+    /// tensor that does not lie wholly in one window, or a misaligned tensor: the caller repacks (copies) those.
     pub(crate) fn mapped_weight(&self, name: &str, begin: usize, end: usize, format: crate::GgufFormat, shape: &[usize]) -> Result<Option<crate::GgufWeight>> {
         if !format.verbatim() {
             return Ok(None);

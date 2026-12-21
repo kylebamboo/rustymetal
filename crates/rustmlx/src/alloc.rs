@@ -473,8 +473,8 @@ pub fn peak_bytes() -> isize {
     PEAK_BYTES.load(Ordering::Relaxed)
 }
 
-/// The part of [`live_bytes`] that is weight-file mappings (whole files viewed zero-copy by
-/// the safetensors and GGUF readers; page-rounded).
+/// The part of [`live_bytes`] that is weight-file mappings (page-aligned windows viewed
+/// zero-copy by the safetensors and GGUF readers; page-rounded).
 pub fn mapped_bytes() -> isize {
     MAPPED_BYTES.load(Ordering::Relaxed)
 }

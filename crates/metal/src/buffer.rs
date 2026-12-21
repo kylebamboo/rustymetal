@@ -85,7 +85,7 @@ impl Buffer {
 /// Number of live [`HostMem`] allocations (including ones owned by no-copy buffers).
 pub static HOSTMEM_LIVE: AtomicIsize = AtomicIsize::new(0);
 
-/// Number of live file mappings ([`HostMem::map_file`]), a subset of [`HOSTMEM_LIVE`]. A mapping
+/// Number of live file mappings ([`HostMem::map_file`], [`HostMem::map_file_range`]), a subset of [`HOSTMEM_LIVE`]. A mapping
 /// owned by a no-copy buffer is released by Metal's deallocator, which may run on another thread
 /// after the last GPU use, so a test checking release must wait for this to drop.
 pub static HOSTMEM_MAPPED_LIVE: AtomicIsize = AtomicIsize::new(0);
@@ -154,14 +154,42 @@ impl HostMem {
         if file_len == 0 {
             return Err(Error::InvalidArgument("cannot map an empty file".into()));
         }
+        Ok((Self::map_file_range(file, 0, file_len)?, file_len))
+    }
+
+    /// Map `[offset, offset + bytes)` of `file` privately (copy-on-write), as one page-aligned
+    /// window. `offset` is a multiple of [`PAGE_SIZE`]; `bytes` is rounded up to a multiple of
+    /// [`PAGE_SIZE`], and that rounded range must lie inside the file's last page. Bytes past
+    /// `bytes` and still inside the rounded length are the file's following bytes, or zero when
+    /// they fall in the file's last page. The same lifetime contract as [`HostMem::map_file`].
+    pub fn map_file_range(file: &std::fs::File, offset: u64, bytes: usize) -> Result<Self> {
+        if bytes == 0 {
+            return Err(Error::InvalidArgument("cannot map an empty range".into()));
+        }
+        let offset = usize::try_from(offset).map_err(|_| Error::Unsupported("map offset does not fit the address space".into()))?;
+        if !offset.is_multiple_of(PAGE_SIZE) {
+            return Err(Error::InvalidArgument(format!("map offset {offset} is not a multiple of {PAGE_SIZE}")));
+        }
         if sys::vm_page_size() != Some(PAGE_SIZE) {
             return Err(Error::Unsupported(format!("VM page size {:?} != {PAGE_SIZE}", sys::vm_page_size())));
         }
-        let len = file_len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes: file_len })?;
-        let ptr = sys::map_private(file, len)?;
+        let file_len = file.metadata().map_err(|e| Error::Io(format!("stat: {e}")))?.len();
+        let file_len = usize::try_from(file_len).map_err(|_| Error::Unsupported("file larger than the address space".into()))?;
+        let file_pages = file_len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes: file_len })?;
+        let len = bytes.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE).ok_or(Error::Allocation { bytes })?;
+        let end = offset.checked_add(len).ok_or(Error::Allocation { bytes: len })?;
+        if end > file_pages {
+            return Err(Error::InvalidArgument(format!("map range [{offset}, {end}) extends past the file ({file_pages} page-rounded bytes)")));
+        }
+        let off = i64::try_from(offset).map_err(|_| Error::Unsupported("map offset does not fit in off_t".into()))?;
+        let ptr = sys::map_private(file, len, off)?;
+        if !(ptr as usize).is_multiple_of(PAGE_SIZE) {
+            sys::unmap(ptr, len);
+            return Err(Error::Internal(format!("file mapping at {ptr:p} is not {PAGE_SIZE}-aligned")));
+        }
         HOSTMEM_LIVE.fetch_add(1, Ordering::Relaxed);
         HOSTMEM_MAPPED_LIVE.fetch_add(1, Ordering::Relaxed);
-        Ok((HostMem { ptr, len, kind: MemKind::Mapped }, file_len))
+        Ok(HostMem { ptr, len, kind: MemKind::Mapped })
     }
 
     /// Read the first `min(bytes, file length)` bytes of a file into a new allocation; returns it with the number of

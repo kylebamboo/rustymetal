@@ -82,7 +82,7 @@ impl Weights {
     }
 
     /// Drop the in-memory arrays and GGUF weights whose names start with `prefix` (file-backed
-    /// safetensors entries stay: they are views of a mapping shared by the whole file).
+    /// safetensors entries stay: they are views of a mapped window).
     pub(crate) fn release_prefix(&mut self, prefix: &str) {
         self.arrays.retain(|k, _| !k.starts_with(prefix));
         self.gguf.retain(|k, _| !k.starts_with(prefix));

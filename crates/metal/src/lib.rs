@@ -300,6 +300,30 @@ mod tests {
         assert!(HostMem::map_file(&std::fs::File::create(&p).unwrap()).is_err(), "empty file");
     }
 
+    /// A page-aligned file window is that range's own bytes, and only a page-aligned offset
+    /// inside the file's last page is accepted. Metal can wrap the window (no-copy).
+    #[test]
+    fn map_file_range_is_a_page_aligned_window() {
+        let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let p = crate::tmp_path::TmpPath::new("rustmlx-metal", "range.bin");
+        let mut data = vec![0u8; 3 * PAGE_SIZE];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i / PAGE_SIZE) as u8 + 1;
+        }
+        std::fs::write(&p, &data).unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        let mid = HostMem::map_file_range(&f, PAGE_SIZE as u64, PAGE_SIZE).unwrap();
+        assert_eq!(mid.len(), PAGE_SIZE);
+        assert_eq!(mid.as_slice::<u8>(), &data[PAGE_SIZE..2 * PAGE_SIZE]);
+        assert!(HostMem::map_file_range(&f, 0, 0).is_err(), "empty range");
+        assert!(HostMem::map_file_range(&f, 1, PAGE_SIZE).is_err(), "unaligned offset");
+        assert!(HostMem::map_file_range(&f, (3 * PAGE_SIZE) as u64, PAGE_SIZE).is_err(), "past the file");
+        let dev = Device::system_default().unwrap();
+        let buf = dev.new_buffer_no_copy(mid).unwrap();
+        assert_eq!(buf.to_vec::<u8>(0, PAGE_SIZE).unwrap(), data[PAGE_SIZE..2 * PAGE_SIZE]);
+        drop(buf);
+    }
+
     /// Review item: `HostMem::zeroed` came from the global allocator, whose free cache kept
     /// freed large blocks dirty (about 0.8 GB of a GGUF load's freed weight buffers stayed in
     /// the footprint, owned by no live allocation). It must be anonymous memory that malloc

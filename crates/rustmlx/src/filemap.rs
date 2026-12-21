@@ -1,12 +1,13 @@
 //! A weight file's bytes as GPU-visible storage, shared by the safetensors and GGUF readers.
 //!
-//! The whole file is mapped privately (copy-on-write). If its data section starts on an
-//! 8-byte boundary, the page-aligned mapping is wrapped as one Metal buffer and tensors are
-//! arrays over that shared storage at an element offset (zero-copy). Otherwise the file is
-//! copied once into page-aligned memory shifted so the data section is 8-byte aligned, and
-//! tensors share that copy. A tensor whose position is still not a multiple of its element
-//! size, or whose element range exceeds the kernels' 32-bit indexing, is copied on its own.
-//! A file larger than one Metal buffer keeps its host image and copies each tensor on use.
+//! The file is mapped privately (copy-on-write) in page-aligned windows ([`HostMem::map_file_range`]).
+//! Each window is at most `min(maxBufferLength, 16 GiB)` and is cut so a tensor that fits in one
+//! window never straddles it. A tensor is an array over the window that contains it, at a
+//! buffer-local element offset, so the kernels' 32-bit indices stay in range past the first
+//! 16 GiB of the file. If the data section does not start on an 8-byte boundary, the file is
+//! copied once into page-aligned memory shifted so it does, when that copy fits in one buffer.
+//! A tensor whose position is still not a multiple of its element size, or whose buffer-local
+//! element range exceeds 32-bit indexing, or which no window contains whole, is copied on its own.
 //!
 //! Host-side byte slices ([`FileImage::slice`]) never borrow from a mutable [`Storage`] /
 //! `metal::Buffer`; they borrow either from a separate hardware write-protected [`ReadOnlyMap`]
@@ -18,7 +19,7 @@
 
 use crate::alloc::Storage;
 use crate::{Array, Device, Dtype, Error, Result};
-use kernels::metal::{HostMem, ReadOnlyMap};
+use kernels::metal::{HostMem, PAGE_SIZE, ReadOnlyMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,18 +73,26 @@ impl ReadOnlyBytes {
     }
 }
 
+/// One Metal buffer: a page-aligned file window, or the single shifted copy of an unaligned file.
+struct Window {
+    storage: Arc<Storage>,
+    /// Coordinate of byte 0 (a file offset for a mapping, 0 for a shifted copy).
+    origin: usize,
+    len: usize,
+}
+
 /// Where tensor bytes live.
 enum Backing {
-    /// One Metal buffer holding the file image (the mapping itself, or one aligned copy);
-    /// the data section starts at byte `data_start` of `storage`, and `raw_data_start` of `ro`.
+    /// Metal windows over the file (or one shifted copy). The data section starts at byte
+    /// `data_start` in window coordinates, and at `raw_data_start` of `ro`.
     Shared {
-        storage: Arc<Storage>,
+        windows: Vec<Window>,
         data_start: usize,
         ro: ReadOnlyBytes,
         raw_data_start: usize,
     },
-    /// The file is larger than one Metal buffer may be: the host image is kept and each
-    /// tensor is copied into its own buffer on use.
+    /// The host image is kept and each tensor is copied into its own buffer on use
+    /// (`--no-mmap`, or a read that does not fit in one buffer).
     Host {
         image: HostMem,
         file_len: usize,
@@ -102,87 +111,53 @@ pub(crate) fn format_err(path: &Path, m: impl std::fmt::Display) -> Error {
 }
 
 impl FileImage {
-    /// Map (or read) `path` and run `parse` on the complete file bytes; it returns the data
-    /// section's start and whatever the format needs. Parse errors become `Error::Format`
+    /// Map (or read) `path` and run `parse` on the complete file bytes. `parse` returns the data
+    /// section's start, whatever the format needs, and each tensor's `[begin, end)` in that
+    /// section (so a window can be cut between tensors). Parse errors become `Error::Format`
     /// naming the file. `max` is the largest Metal buffer. `lazy` (a metadata-only open) maps the file even when
     /// [`set_map_weight_files`] is off: nothing is read beyond the header.
     pub(crate) fn open<T>(
         path: &Path,
         max: usize,
         lazy: bool,
-        parse: impl Fn(&[u8], usize) -> std::result::Result<(usize, T), String>,
+        parse: impl Fn(&[u8], usize) -> std::result::Result<(usize, T, Vec<(usize, usize)>), String>,
     ) -> Result<(FileImage, T)> {
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
         let mut file = std::fs::File::open(path).map_err(io)?;
         let read_all = !map_weight_files() && !lazy;
-        let (image, file_len, ro_map) = if !read_all {
-            match HostMem::map_file(&file) {
-                Ok((m, len)) => (m, len, Some(ReadOnlyMap::map_file(&file)?)),
-                Err(Error::InvalidArgument(m)) => return Err(format_err(path, m)),
-                // e.g. a VM page size other than 16 KiB: read the file instead
-                Err(Error::Unsupported(_)) if lazy => return Self::open_prefix(path, &mut file, &parse),
-                Err(Error::Unsupported(_)) => {
-                    let (m, len) = HostMem::read_file(&mut file, 0)?;
-                    (m, len, None)
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
+        if read_all {
             // `--no-mmap`: the file is read once into anonymous memory and kept as the host image the loaders copy
             // tensors out of: no mapping of the file exists, so nothing can fault on it later
-            let (m, len) = HostMem::read_file(&mut file, 0)?;
-            (m, len, None)
-        };
-        let (data_start, parsed) =
-            parse(&image.as_slice::<u8>()[..file_len], file_len).map_err(|m| format_err(path, m))?;
-        if data_start > file_len {
-            return Err(Error::Internal(format!(
-                "{}: data section starts past the end of the file",
-                path.display()
-            )));
-        }
-        let shift = (8 - data_start % 8) % 8;
-        let from_map = ro_map.is_some();
-        let make_ro = |ro_map: Option<ReadOnlyMap>, img: &HostMem| -> ReadOnlyBytes {
-            match ro_map {
-                Some(m) => ReadOnlyBytes::Mapped(m),
-                None => ReadOnlyBytes::Owned(img.as_slice::<u8>()[..file_len].to_vec().into_boxed_slice()),
+            let (image, file_len) = HostMem::read_file(&mut file, 0)?;
+            let (data_start, parsed, _) = parse(&image.as_slice::<u8>()[..file_len], file_len).map_err(|m| format_err(path, m))?;
+            if data_start > file_len {
+                return Err(past_end(path));
             }
+            return Ok((FileImage { backing: Backing::Host { image, file_len, data_start }, mapped: false }, parsed));
+        }
+        let ro = match ReadOnlyMap::map_file(&file) {
+            Ok(ro) => ro,
+            Err(Error::InvalidArgument(m)) => return Err(format_err(path, m)),
+            // e.g. a VM page size other than 16 KiB: read the file instead
+            Err(Error::Unsupported(_)) if lazy => {
+                return Self::open_prefix(path, &mut file, &|bytes, total| parse(bytes, total).map(|(ds, t, _)| (ds, t)));
+            }
+            Err(Error::Unsupported(_)) => {
+                let (image, file_len) = HostMem::read_file(&mut file, 0)?;
+                let (data_start, parsed, _) = parse(&image.as_slice::<u8>()[..file_len], file_len).map_err(|m| format_err(path, m))?;
+                if data_start > file_len {
+                    return Err(past_end(path));
+                }
+                return Ok((finish_read(image, file_len, max, data_start)?, parsed));
+            }
+            Err(e) => return Err(e),
         };
-        let (backing, mapped) = if read_all {
-            (Backing::Host { image, file_len, data_start }, false)
-        } else if shift == 0 && image.len() <= max {
-            let ro = make_ro(ro_map, &image);
-            let storage = if from_map { Storage::from_mapped_file(image)? } else { Storage::from_host_mem(image)? };
-            (
-                Backing::Shared {
-                    storage: Arc::new(storage),
-                    data_start,
-                    ro,
-                    raw_data_start: data_start,
-                },
-                from_map,
-            )
-        } else if shift + file_len <= max {
-            let ro = make_ro(ro_map, &image);
-            let mut copy = HostMem::zeroed(shift + file_len)?;
-            copy.as_mut_slice::<u8>()[shift..shift + file_len]
-                .copy_from_slice(&image.as_slice::<u8>()[..file_len]);
-            drop(image);
-            (
-                Backing::Shared {
-                    storage: Arc::new(Storage::from_host_mem(copy)?),
-                    data_start: shift + data_start,
-                    ro,
-                    raw_data_start: data_start,
-                },
-                false,
-            )
-        } else {
-            drop(ro_map);
-            (Backing::Host { image, file_len, data_start }, false)
-        };
-        Ok((FileImage { backing, mapped }, parsed))
+        let file_len = ro.as_bytes().len();
+        let (data_start, parsed, spans) = parse(ro.as_bytes(), file_len).map_err(|m| format_err(path, m))?;
+        if data_start > file_len {
+            return Err(past_end(path));
+        }
+        Ok((finish_mapped(&file, ro, file_len, max, data_start, &spans)?, parsed))
     }
 
     /// A metadata-only open of a file that cannot be mapped (a VM page size other than 16 KiB): read a prefix, growing
@@ -212,17 +187,37 @@ impl FileImage {
     }
 
     /// Whether bytes `[begin, end)` can be viewed in place as elements of `esize` bytes.
+    /// The offset is local to the window that contains the range, so it stays within
+    /// [`MAX_ELEMENT`] even when the tensor sits past 16 GiB in the file.
     pub(crate) fn is_shared(&self, begin: usize, end: usize, esize: usize) -> bool {
-        let Backing::Shared { data_start, .. } = &self.backing else { return false };
-        let abs = data_start + begin;
-        esize > 0
-            && abs.is_multiple_of(esize)
-            && (end - begin).is_multiple_of(esize)
-            && (abs + end - begin) / esize <= MAX_ELEMENT
+        self.view_at(begin, end, esize).is_some()
     }
 
-    /// Bytes `[begin, end)` as a row-major `dt` array of `shape`: a view of the shared
-    /// storage when [`FileImage::is_shared`], otherwise a copy.
+    /// The window that contains `[begin, end)` whole, and the byte offset of `begin` in that window.
+    fn view_at(&self, begin: usize, end: usize, esize: usize) -> Option<(&Window, usize)> {
+        let (window, local) = self.locate(begin, end)?;
+        let n = end.checked_sub(begin)?;
+        if esize == 0 || !local.is_multiple_of(esize) || !n.is_multiple_of(esize) {
+            return None;
+        }
+        let endb = local.checked_add(n)?;
+        (endb / esize <= MAX_ELEMENT).then_some((window, local))
+    }
+
+    /// Window and buffer-local byte offset of data-section range `[begin, end)`.
+    fn locate(&self, begin: usize, end: usize) -> Option<(&Window, usize)> {
+        if end < begin {
+            return None;
+        }
+        let Backing::Shared { windows, data_start, .. } = &self.backing else { return None };
+        let lo = data_start.checked_add(begin)?;
+        let hi = data_start.checked_add(end)?;
+        let window = windows.iter().find(|w| w.origin <= lo && hi <= w.origin.saturating_add(w.len))?;
+        Some((window, lo - window.origin))
+    }
+
+    /// Bytes `[begin, end)` as a row-major `dt` array of `shape`: a view of the window that
+    /// contains them when [`FileImage::is_shared`], otherwise a copy.
     pub(crate) fn array(
         &self,
         dt: Dtype,
@@ -231,16 +226,8 @@ impl FileImage {
         end: usize,
         device: Device,
     ) -> Result<Array> {
-        if self.is_shared(begin, end, dt.size())
-            && let Backing::Shared { storage, data_start, .. } = &self.backing
-        {
-            return Array::from_storage(
-                storage.clone(),
-                dt,
-                shape,
-                (data_start + begin) / dt.size(),
-                device,
-            );
+        if let Some((window, local)) = self.view_at(begin, end, dt.size()) {
+            return Array::from_storage(window.storage.clone(), dt, shape, local / dt.size(), device);
         }
         let data = self.bytes(begin, end)?;
         let mut s = Storage::alloc(data.len())?;
@@ -248,19 +235,20 @@ impl FileImage {
         Array::from_storage(Arc::new(s), dt, shape, 0, device)
     }
 
-    /// Bytes `[begin, end)` as a `U32` array of `shape` viewing the shared storage in place (no copy), or `None`
-    /// when the file is not one mapped buffer (an image larger than a Metal buffer, or a copy of the file: a view
-    /// would keep the whole copy alive for the sake of its tensors) or the range is not 16-byte aligned (the
-    /// quantised kernels load a super-block's header words as one 16-byte vector).
+    /// Bytes `[begin, end)` as a `U32` array of `shape` viewing the mapped window in place (no copy), or `None`
+    /// when the file is not mapped (a copy of the file: a view would keep the whole copy alive for the sake of
+    /// its tensors), the range is not inside one window, or it is not 16-byte aligned (the quantised kernels
+    /// load a super-block's header words as one 16-byte vector). The element offset is buffer-local, so it
+    /// fits in `u32` for any window.
     pub(crate) fn words_view(&self, shape: &[usize], begin: usize, end: usize, device: Device) -> Result<Option<Array>> {
-        let Backing::Shared { storage, data_start, .. } = &self.backing else { return Ok(None) };
-        let abs = data_start + begin;
-        // element indices are 32-bit (`is_shared`): a view past 2^32 words (16 GiB into the file) could not be
-        // concatenated, sliced or copied, so those tensors are repacked
-        if !self.mapped || !abs.is_multiple_of(16) || !(end - begin).is_multiple_of(4) || (abs + end - begin) / 4 > MAX_ELEMENT {
+        if !self.mapped {
             return Ok(None);
         }
-        Array::from_storage(storage.clone(), Dtype::U32, shape, abs / 4, device).map(Some)
+        let Some((window, local)) = self.view_at(begin, end, 4) else { return Ok(None) };
+        if !local.is_multiple_of(16) {
+            return Ok(None);
+        }
+        Array::from_storage(window.storage.clone(), Dtype::U32, shape, local / 4, device).map(Some)
     }
 
     /// A zero-copy read-only view of bytes `[begin, end)` in the immutable file mapping / host image.
@@ -329,6 +317,144 @@ impl FileImage {
     }
 }
 
+fn past_end(path: &Path) -> Error {
+    Error::Internal(format!("{}: data section starts past the end of the file", path.display()))
+}
+
+fn shared(windows: Vec<Window>, data_start: usize, raw_data_start: usize, ro: ReadOnlyMap, mapped: bool) -> FileImage {
+    FileImage {
+        backing: Backing::Shared { windows, data_start, ro: ReadOnlyBytes::Mapped(ro), raw_data_start },
+        mapped,
+    }
+}
+
+/// Largest window: a page multiple ≤ `max_buffer` and ≤ 2^32 − 1 `u32` words (just under 16 GiB),
+/// so a buffer-local [`FileImage::words_view`] index fits in `u32`.
+fn window_cap(max_buffer: usize) -> usize {
+    let words = (u32::MAX as usize).saturating_mul(4);
+    max_buffer.min(words) / PAGE_SIZE * PAGE_SIZE
+}
+
+/// Page-aligned `(file_offset, length)` windows. Each length is ≤ [`window_cap`]. A span that
+/// fits in one window is never cut: the next window starts at that span's page, overlapping the
+/// previous by one page when an earlier span shares it. A span longer than the cap is cut (the
+/// caller copies it). Windows that contain no span are omitted, so a leading hole is not a buffer.
+fn plan_windows(file_len: usize, max_buffer: usize, spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let cap = window_cap(max_buffer);
+    if cap < PAGE_SIZE || file_len == 0 {
+        return Vec::new();
+    }
+    let Some(file_end) = file_len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE) else { return Vec::new() };
+    let align_down = |x: usize| x & !(PAGE_SIZE - 1);
+    let align_up = |x: usize| x.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
+    let mut windows = Vec::new();
+    let mut start = 0usize;
+    while start < file_end {
+        let limit = start.saturating_add(cap).min(file_end);
+        let mut end = limit;
+        let mut next = limit;
+        // A span that crosses `limit` but fits in a window of its own starts the next window
+        // at its page. If an earlier span shares that page, this window ends at that span's
+        // page (one page of overlap) instead of cutting either tensor.
+        if let Some(&(b, e)) = spans.iter().filter(|&&(b, e)| b < end && e > end).min_by_key(|&&(b, _)| b) {
+            let lo = align_down(b);
+            let hi = align_up(e.min(file_len));
+            if hi > lo && hi - lo <= cap && lo > start {
+                match spans.iter().filter(|&&(sb, se)| sb < lo && se > lo).map(|&(_, se)| align_up(se)).max() {
+                    None => {
+                        end = lo;
+                        next = lo;
+                    }
+                    Some(tail) if tail > lo && tail <= limit => {
+                        end = tail;
+                        next = lo;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if end <= start || next <= start {
+            break;
+        }
+        windows.push((start, end - start));
+        start = next;
+    }
+    windows.into_iter().filter(|&(off, len)| spans.iter().any(|&(b, e)| b < off.saturating_add(len) && e > off)).collect()
+}
+
+/// Data-section spans as file offsets, dropping any that overflow or sit past the file.
+fn absolute_spans(data_start: usize, file_len: usize, spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(spans.len());
+    for &(b, e) in spans {
+        let (Some(lo), Some(hi)) = (data_start.checked_add(b), data_start.checked_add(e)) else { continue };
+        if hi > lo && lo < file_len {
+            out.push((lo, hi.min(file_len)));
+        }
+    }
+    out
+}
+
+fn map_windows(file: &std::fs::File, plans: &[(usize, usize)]) -> Result<Vec<Window>> {
+    let mut windows = Vec::with_capacity(plans.len());
+    for &(off, len) in plans {
+        let mem = HostMem::map_file_range(file, u64::try_from(off).map_err(|_| Error::Unsupported("map offset does not fit in u64".into()))?, len)?;
+        let mapped_len = mem.len();
+        let storage = Arc::new(Storage::from_mapped_file(mem)?);
+        windows.push(Window { storage, origin: off, len: mapped_len });
+    }
+    Ok(windows)
+}
+
+/// One shared anonymous image when the file cannot be mapped (VM page size other than 16 KiB)
+/// and it fits in `max`; otherwise the host image, copied per tensor.
+fn finish_read(image: HostMem, file_len: usize, max: usize, data_start: usize) -> Result<FileImage> {
+    let shift = (8 - data_start % 8) % 8;
+    let owned = |img: &HostMem| ReadOnlyBytes::Owned(img.as_slice::<u8>()[..file_len].to_vec().into_boxed_slice());
+    let share = |windows, data_start, raw, ro| FileImage { backing: Backing::Shared { windows, data_start, ro, raw_data_start: raw }, mapped: false };
+    if shift == 0 && image.len() <= max {
+        let ro = owned(&image);
+        let len = image.len();
+        let storage = Arc::new(Storage::from_host_mem(image)?);
+        return Ok(share(vec![Window { storage, origin: 0, len }], data_start, data_start, ro));
+    }
+    if let Some(n) = shift.checked_add(file_len) {
+        let pages = n.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
+        if pages > 0 && pages <= max {
+            let ro = owned(&image);
+            let mut copy = HostMem::zeroed(n)?;
+            copy.as_mut_slice::<u8>()[shift..shift + file_len].copy_from_slice(&image.as_slice::<u8>()[..file_len]);
+            drop(image);
+            let len = copy.len();
+            let storage = Arc::new(Storage::from_host_mem(copy)?);
+            return Ok(share(vec![Window { storage, origin: 0, len }], shift + data_start, data_start, ro));
+        }
+    }
+    Ok(FileImage { backing: Backing::Host { image, file_len, data_start }, mapped: false })
+}
+
+/// Windows for a mapped file, or one shifted anonymous copy when the data section is not
+/// 8-byte aligned and that copy fits in `max`. No Metal buffer when nothing fits: slices
+/// still come from `ro`.
+fn finish_mapped(file: &std::fs::File, ro: ReadOnlyMap, file_len: usize, max: usize, data_start: usize, spans: &[(usize, usize)]) -> Result<FileImage> {
+    let shift = (8 - data_start % 8) % 8;
+    if shift == 0 {
+        let plans = plan_windows(file_len, max, &absolute_spans(data_start, file_len, spans));
+        if !plans.is_empty() {
+            return Ok(shared(map_windows(file, &plans)?, data_start, data_start, ro, true));
+        }
+    } else if let Some(n) = shift.checked_add(file_len) {
+        let pages = n.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
+        if pages > 0 && pages <= max {
+            let mut copy = HostMem::zeroed(n)?;
+            copy.as_mut_slice::<u8>()[shift..shift + file_len].copy_from_slice(ro.as_bytes());
+            let len = copy.len();
+            let storage = Arc::new(Storage::from_host_mem(copy)?);
+            return Ok(shared(vec![Window { storage, origin: 0, len }], shift + data_start, data_start, ro, false));
+        }
+    }
+    Ok(shared(Vec::new(), data_start, data_start, ro, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +480,32 @@ mod tests {
         // a file whose header never parses is read up to its end, then refused
         let mut file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         assert!(FileImage::open_prefix(Path::new("x"), &mut file, &|_: &[u8], _| Err::<(usize, ()), _>("bad".to_string())).is_err());
+    }
+
+    /// Windows stay page-aligned and inside the cap. A span that fits is not cut; a span longer
+    /// than the cap is not contained; a leading hole is not a window.
+    #[test]
+    fn windows_do_not_cut_a_span_that_fits() {
+        let page = PAGE_SIZE;
+        let cap = window_cap(usize::MAX);
+        assert!(cap.is_multiple_of(page) && cap <= (u32::MAX as usize) * 4 && cap <= 1 << 34);
+        assert_eq!(window_cap(page - 1), 0);
+        assert_eq!(window_cap(page + 10), page);
+        let max = 2 * page;
+        let file_len = 4 * page;
+        let span = (page + 10, 3 * page - 10); // crosses the naive cut at 2 pages, fits in 2
+        let w = plan_windows(file_len, max, &[span]);
+        assert!(w.iter().all(|&(off, len)| off.is_multiple_of(page) && len.is_multiple_of(page) && len <= window_cap(max) && len > 0));
+        assert!(w.iter().any(|&(off, len)| off <= span.0 && span.1 <= off + len), "span cut: {w:?}");
+        assert!(w.iter().all(|&(off, _)| off > 0), "the leading hole is not a window: {w:?}");
+        let big = (0, 3 * page);
+        let cut = plan_windows(file_len, max, &[big]);
+        assert!(cut.iter().all(|&(off, len)| !(off <= big.0 && big.1 <= off + len)), "oversized span was contained: {cut:?}");
+        // the earlier span ends on the page where the later one starts: both still fit
+        let a = (10, page + 100);
+        let b = (page + 200, 3 * page - 10);
+        let both = plan_windows(file_len, max, &[a, b]);
+        let holds = |s: (usize, usize)| both.iter().any(|&(off, len)| off <= s.0 && s.1 <= off + len);
+        assert!(holds(a) && holds(b), "a shared page cut a span: {both:?}");
     }
 }
