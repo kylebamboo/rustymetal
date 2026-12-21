@@ -77,6 +77,9 @@ pub struct RouterConfig {
     pub auto_load: bool,
     /// Single-model compatibility mode: unknown/missing `"model"` falls back to the sole model.
     pub single_model_compat: bool,
+    /// Optional per-chunk prefill wall-clock budget in milliseconds, applied only while a sibling
+    /// router model has decode work (`None` = off, the default).
+    pub prefill_time_budget_ms: Option<u64>,
 }
 
 impl Default for RouterConfig {
@@ -90,11 +93,20 @@ impl Default for RouterConfig {
             default_model: None,
             auto_load: false,
             single_model_compat: false,
+            prefill_time_budget_ms: None,
         }
     }
 }
 
 impl RouterConfig {
+    /// Reject configurations that would fail closed at runtime.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.prefill_time_budget_ms == Some(0) {
+            return Err(crate::Error::InvalidArgument("--prefill-time-budget-ms must be >= 1".into()));
+        }
+        Ok(())
+    }
+
     pub fn resolved_memory_budget(&self) -> u64 {
         if let Some(b) = self.memory_budget_bytes {
             return b;
