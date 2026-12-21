@@ -118,12 +118,11 @@ impl LlamaModel {
         let mut has_gguf = self.qwen4.is_some()
             || self.llama4.is_some()
             || self.inkling2.is_some()
-            || self.muse.is_some()
-            || self.gemma4.is_some();
+            || self.muse.is_some();
         let mut mlx_bits: Option<u32> = None;
         let mut dense_dt: Option<Dtype> = None;
         inspect_lin(&self.embed.0, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
-        for b in &self.layers {
+        for (i, b) in self.layers.iter().enumerate() {
             match &b.mixer {
                 Mixer::Attention(a) => {
                     inspect_proj(&a.qkv, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
@@ -164,6 +163,27 @@ impl LlamaModel {
                     }
                 }
             }
+            // Gemma 4 inspects its actual weight variants (a BF16 safetensors model is dense float;
+            // a GGUF model's `Linear::Gguf` / `Experts::Gguf` variants set `has_gguf`).
+            if let Some(g) = self.gemma4.as_ref().and_then(|g| g.layers.get(i)) {
+                if dense_dt.is_none() {
+                    dense_dt = Some(g.post_attn_norm.weight.dtype());
+                }
+                if let Some(m) = &g.moe {
+                    inspect_lin(&m.router, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
+                    for ex in [&m.gate_exps, &m.up_exps, &m.down_exps] {
+                        match ex {
+                            Experts::Dense { w } => {
+                                if dense_dt.is_none() {
+                                    dense_dt = Some(w.dtype());
+                                }
+                            }
+                            Experts::Quantized { bits, .. } => mlx_bits = Some(*bits),
+                            Experts::Gguf { .. } => has_gguf = true,
+                        }
+                    }
+                }
+            }
         }
         if let Some(h) = &self.lm_head {
             inspect_lin(h, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
@@ -190,9 +210,6 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
     }
     if model.muse.is_some() {
         return Err(Error::Unsupported("LoRA merge_into does not support Muse-Glimmer GGUF models".into()));
-    }
-    if model.gemma4.is_some() {
-        return Err(Error::Unsupported("LoRA merge_into does not support Gemma 4 GGUF models".into()));
     }
     let check_lin = |l: &Linear, what: &str| -> Result<()> {
         match l {
@@ -274,6 +291,45 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
                         check_lin(g, &format!("layer {i} shared_expert_gate"))?;
                     }
                 }
+            }
+        }
+        // Gemma 4: classify from the actual variants. A BF16 safetensors model (dense 31B or
+        // dense-expert 26B-A4B parallel MoE) is ordinary dense float; a GGUF model's `Linear::Gguf`
+        // / `Experts::Gguf` variants are refused above.
+        if let Some(g) = model.gemma4.as_ref().and_then(|g| g.layers.get(i)) {
+            check_norm(&g.post_attn_norm, &format!("layer {i} post_attention_layernorm"))?;
+            check_norm(&g.post_ffn_norm, &format!("layer {i} post_feedforward_layernorm"))?;
+            if g.layer_output_scale.as_ref().is_some_and(|s| !s.dtype().is_float()) {
+                return Err(Error::Unsupported(format!(
+                    "LoRA merge_into requires float weights (layer {i} layer_output_scale is non-float)"
+                )));
+            }
+            if let Some(m) = &g.moe {
+                check_lin(&m.router, &format!("layer {i} moe router"))?;
+                if !m.router_scale.dtype().is_float() {
+                    return Err(Error::Unsupported(format!(
+                        "LoRA merge_into requires float weights (layer {i} moe router_scale is non-float)"
+                    )));
+                }
+                for (en, ex) in [("gate_proj", &m.gate_exps), ("up_proj", &m.up_exps), ("down_proj", &m.down_exps)] {
+                    match ex {
+                        Experts::Dense { w } if w.dtype().is_float() => {}
+                        Experts::Dense { .. } => return Err(Error::Unsupported(format!("layer {i} experts {en} has non-float weight"))),
+                        _ => {
+                            return Err(Error::Unsupported(format!(
+                                "LoRA merge_into requires dense MoE experts (layer {i} experts {en} is quantised or GGUF)"
+                            )));
+                        }
+                    }
+                }
+                if m.down_exps_scale.as_ref().is_some_and(|s| !s.dtype().is_float()) {
+                    return Err(Error::Unsupported(format!(
+                        "LoRA merge_into requires float weights (layer {i} moe down_exps_scale is non-float)"
+                    )));
+                }
+                check_norm(&m.pre_ffw_norm_2, &format!("layer {i} pre_feedforward_layernorm_2"))?;
+                check_norm(&m.post_ffw_norm_1, &format!("layer {i} post_feedforward_layernorm_1"))?;
+                check_norm(&m.post_ffw_norm_2, &format!("layer {i} post_feedforward_layernorm_2"))?;
             }
         }
     }

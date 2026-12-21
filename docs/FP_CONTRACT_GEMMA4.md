@@ -3,8 +3,9 @@
 This companion contract specifies the exact floating-point, schedule, and tokenizer semantics of
 **Gemma 4** (`general.architecture = "gemma4"`, including dense checkpoints such as
 `gemma-4-31B-it` and parallel Dense + 128-expert MoE checkpoints such as `gemma-4-26B-A4B-it`, plus
-community fine-tunes sharing the `gemma4` GGUF architecture) for inference and LoRA / QLoRA
-fine-tuning. All arithmetic inherits Tier-2 (`Device::Gpu == Device::Cpu`, 0-ULP) from
+community fine-tunes sharing the `gemma4` GGUF architecture, and Hugging Face `model_type =
+"gemma4"` / `"gemma4_text"` multi-shard dense BF16 safetensors checkpoints — §2.4) for inference and
+LoRA / QLoRA fine-tuning. All arithmetic inherits Tier-2 (`Device::Gpu == Device::Cpu`, 0-ULP) from
 [FP_CONTRACT.md](FP_CONTRACT.md) and the owned `tanh_f32` / `softcap_f32` transcendentals from
 [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md); no Metal math-library transcendentals are used.
 Gemma 4 has no shader file of its own, but it added code to shared ones: the T2 MoE decode node
@@ -115,6 +116,88 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
 6. **Output projection, post-attention norm, and residual**:
    $$u = R_{\mathrm{dt}}\!\left(x^{(i)} + \mathrm{rms\_norm}\bigl(\mathcal{L}_{O, i}(a),\, w_{\mathrm{post\_attn\_norm}, i},\, \varepsilon\bigr)\right)$$
 
+### 2.4 Hugging Face BF16 SafeTensors Loader (`model_type = "gemma4" | "gemma4_text"`)
+
+1. **Dispatch and zero-copy mapping.** `LlamaModel::load` inspects the raw `config.json` root: when
+   the root `model_type` or `text_config.model_type` is `"gemma4"` or `"gemma4_text"`, it opens the
+   checkpoint with `Weights::open_dir` (honouring `model.safetensors.index.json` `weight_map`
+   multi-shard files, else `model.safetensors` / `model*.safetensors`) and calls
+   `gemma4::safetensors::load`; other architectures take the generic dense path. Every tensor is
+   read through a `FileImage` mapped window (`docs/MAPPED_WEIGHTS.md`) and retained in its stored
+   dtype (`BF16` / `F32`) as a zero-copy view (`Array::is_mapped_weight` unwraps `Prim::View`
+   chains to the mapped storage). `SafeTensors::open` prints exactly
+   `warning: {path}: safetensors weights are not mapped (unpadded header, no window fit, or --no-mmap); copied into anonymous memory instead of viewed zero-copy`
+   to stderr and falls back to copying when the header cannot be mapped.
+2. **8 GiB mapped-window cap.** `filemap::window_cap` caps a single mapped window at
+   `2 · (2^32 − 1)` bytes page-rounded (~8 GiB). BF16/F16 element indexing uses `esize = 2`, so
+   offsets past 8 GiB remain representable in `u32` element units (`view_at(esize = 2)` stays valid;
+   `docs/MAPPED_WEIGHTS.md`).
+3. **Config keys (`text_config`, falling back to the root).** `hidden_size`, `num_hidden_layers`,
+   `num_attention_heads`, `num_key_value_heads` (default `num_attention_heads`), `head_dim` (SWA
+   head dim; default `hidden_size / num_attention_heads`), `global_head_dim` (default 512; both must
+   be positive, even and `<= 512`), `intermediate_size`, `vocab_size`, `rms_norm_eps` (default
+   `1e-6`), `sliding_window` (default 512), `tie_word_embeddings`, `final_logit_softcapping`
+   (default `0.0`, i.e. off), `hidden_activation` / `hidden_act` (only `gelu_pytorch_tanh`),
+   `layer_types`, `rope_parameters`, `attention_k_eq_v`, `num_global_key_value_heads`,
+   `enable_moe_block`, `num_experts`, `top_k_experts`, `moe_intermediate_size`.
+   - `layer_types`: default 5:1 `sliding_attention` / `full_attention` (`(i + 1) % 6 == 0` is full);
+     only `"sliding_attention"` and `"full_attention"` are accepted, and the last layer is forced to
+     `full_attention` when given as sliding.
+   - Per-layer geometry: `full_attention` layers use `global_head_dim` and (when `attention_k_eq_v`)
+     `num_global_key_value_heads` (default `num_key_value_heads`); `sliding_attention` layers use
+     `head_dim` and `num_key_value_heads`. `has_v_proj = !(attention_k_eq_v && !is_swa)` — global
+     `k_eq_v` layers have no `v_proj` tensor and reuse $v_0 = k_0$ (§2.3).
+   - RoPE: `rope_parameters.sliding_attention` defaults to `rope_type = "default"`,
+     `rope_theta = 10000.0`; `rope_parameters.full_attention` defaults to `rope_type =
+     "proportional"`, `rope_theta = 1000000.0`, `partial_rotary_factor = 0.25`, `factor = 1.0`.
+     Proportional RoPE computes `half = global_head_dim / 2`,
+     `rope_angles = floor(partial_rotary_factor · global_head_dim / 2)` and stores
+     `rope_freqs_global = [factor; rope_angles] ++ [+inf; half − rope_angles]` (unless
+     `rope_angles == half && factor == 1.0`, i.e. plain RoPE) so the unrotated tail's inverse
+     frequencies are zeroed (§2.3 step 4).
+4. **Tensor names and layout.** Decoder prefix $p$ is taken from the shortest
+   `<p>embed_tokens.weight` name (`model.language_model.` on `Gemma4ForConditionalGeneration`).
+   Per layer $i$: `{p}layers.{i}.self_attn.{q,k,o}_proj.weight`, `v_proj.weight` iff
+   `has_v_proj`, `q_norm.weight`, `k_norm.weight` (`[head_dim_i]`), `input_layernorm.weight`,
+   `post_attention_layernorm.weight`, `pre_feedforward_layernorm.weight`,
+   `mlp.{gate,up,down}_proj.weight`, `post_feedforward_layernorm.weight`, optional `layer_scalar`
+   (`[1]` F32; `layer_output_scale.weight` alias). With `enable_moe_block = true`, every layer also
+   has the parallel MoE branch: `router.proj.weight` (`[E, D]` F32 linear), `router.scale` (`[D]`
+   F32), `router.per_expert_scale` (`[E]` F32, gathered per expert as the down-expert scale),
+   `experts.gate_up_proj` (`[E, 2·F_exp, D]`) fused with `experts.down_proj` (`[E, D, F_exp]`)
+   loaded by `Experts::load_hf_fused_v5`, and `pre_feedforward_layernorm_2.weight`,
+   `post_feedforward_layernorm_1.weight`, `post_feedforward_layernorm_2.weight`. Final
+   `{p}norm.weight` and an untied `lm_head.weight` (at the root or alongside the decoder prefix when
+   `tie_word_embeddings` is not `true`). Norms keep their stored dtype; F32 scaling/router arrays
+   are widened only when not already `F32` (mapped views preserved).
+5. **Zero-copy projections and fused experts.**
+   - `Projections::new` returns `Projections::Separate(parts)` unchanged when every part is
+     `Linear::Dense` and at least one weight is a mapped view (never fusing mapped weights into an
+     owned copy); all-owned dense parts still fuse (`Projections::Fused`). `Separate` and `Fused`
+     forward are 0-ULP identical.
+   - Mapped fused `experts.gate_up_proj` is split into strided zero-copy views `GateExps`
+     (`[E, F_exp, D]`, strides `[2·F_exp·D, D, 1]`, offset `o`) and `UpExps` (offset
+     `o + F_exp·D`) via `try_slice(1, ...)`; a non-mapped (owned) weight falls back to contiguous
+     copies (`crate::eval`ed). Both paths produce 0-ULP identical `GatherMatmul` forward, VJP `dx`
+     and `dw` outputs on `Device::Gpu == Device::Cpu`. The GGUF fused split
+     (`crate::gguf::gemma4::load_split_gate_up`) likewise keeps strided views when mapped and only
+     materialises `has_quant` copies for non-mapped weights.
+6. **Fail-closed refusals (`Error::Unsupported` / `Error::Format`):** PLE/mobile-variant tensors
+   (`per_layer_input`, `embed_tokens_per_layer`, `per_layer_model_projection`, `per_layer_projection`),
+   `hidden_size_per_layer_input > 0`, `num_kv_shared_layers > 0`, `use_double_wide_mlp = true`,
+   `attention_bias = true`, `use_bidirectional_attention = "all"`, a non-`gelu_pytorch_tanh`
+   `hidden_activation`/`hidden_act`, an unsupported `layer_types` entry or `rope_type`, a quantised
+   `.scales` tensor, a `v_proj` mismatch against `attention_k_eq_v`/layer type, router/experts
+   presence mismatch against `enable_moe_block`, a missing `lm_head.weight` when
+   `tie_word_embeddings = false`, and a missing `embed_tokens.weight` all fail with a message naming
+   the offending key/tensor (for example `Gemma 4 hidden_size_per_layer_input > 0 (per-layer token
+   embedding mobile variant is not supported)` and
+   `{name}: quantised tensors are not supported by the Gemma 4 safetensors loader (dense float only)`).
+7. **Density for merge.** A BF16 safetensors Gemma 4 model reports `is_dense_float() == true`,
+   `weight_kind_summary() == "bf16 dense"` and `activation_dtype() == BF16`; it passes
+   `merge_into` / `merge_attached` and safetensors export preconditions (see
+   [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §3 for the BF16 merge tolerance).
+
 ---
 
 ## 3. Dense vs Parallel Dense + 128E MoE GeGLU Feed-Forward & Layer Scalar
@@ -192,7 +275,11 @@ $$x^{(i+1)} = \begin{cases}
   ...) are refused: the 128 routed experts take no adapters, and Gemma 4 has no `shared_expert`
   (its always-on branch is the dense `mlp.*` above, adapted by `mlp` / `attn+mlp` / `all-linear`).
   `merge_into` / safetensors export, norm `modules_to_save`, `FullTrainer` and `imatrix` are refused
-  on Gemma 4 GGUF models; deploy an adapter with `--adapter` or `serve --lora`.
+  on Gemma 4 **GGUF** (block-quantised) models; deploy an adapter with `--adapter` or `serve --lora`.
+  Dense floating-point Gemma 4 checkpoints — including the multi-shard BF16 Hugging Face safetensors
+  loader (§2.4) — satisfy `is_dense_float()`, are reported as `weight_kind_summary() == "bf16 dense"`
+  (or `"f32 dense"`), and **are** accepted by `merge_into` / `merge_attached` and safetensors export
+  (subject to the BF16 tolerance in [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §3).
 - `crates/rustmlx/tests/gemma4/main.rs` enforces 0-ULP `Device::Gpu == Device::Cpu == reference` forward
   parity on both dense and parallel Dense+MoE `gemma4` GGUFs (including $d_i = 512$ global `k_eq_v`
   layers and $d_i = 256$ SWA layers past the window boundary), 0-ULP cache/chunk/decode invariance,
@@ -200,3 +287,31 @@ $$x^{(i+1)} = \begin{cases}
   tokenizer + `<0xXX>` fallback round-trips, non-equivalent mutation checks, and fail-closed
   refusals (`shared_kv_layers > 0`, `embedding_length_per_layer_input > 0`, KV window/quant
   overrides).
+- **Zero-copy BF16 Gemma 4 safetensors invariants (tests):**
+  1. *8 GiB window cap:* `crates/rustmlx/src/filemap.rs` `tests::view_at_keeps_bfloat16_elements_in_u32_past_8_gib`
+     asserts an offset past 8 GiB with `esize = 2` (BF16) still resolves `view_at` via `u32` element
+     indexing.
+  2. *Mapped `Separate` projections:* `tests/gemma4/safetensors.rs`
+     `mapped_qkv_and_gate_up_projections_stay_separate_owned_fuse` asserts mapped dense q/k/v and
+     gate/up stay `Projections::Separate` (`owned` copies still fuse), and `Separate` forward is
+     0-ULP bit-identical to `Fused` on both devices.
+  3. *Strided fused experts:* `tests/gemma4/safetensors.rs`
+     `mapped_fused_bf16_experts_keep_strided_views_and_match_contiguous_gather_matmul` asserts
+     mapped `[E, 2·I, D]` gate/up remain zero-copy strided views (`strides = [2·I·D, D, 1]`,
+     `up.offset = gate.offset + I·D`) whose `GatherMatmul` forward + VJP `dx`/`dw` match a contiguous
+     copy 0-ULP; `non_mapped_fused_bf16_experts_fall_back_to_contiguous_copies` asserts the
+     non-mapped fallback copies with row-major strides and identical bits.
+  4. *`--low-mem` multi-shard residency:* `crates/rustmlx/tests/gemma4_zero_copy_memory.rs`
+     `low_mem_multi_shard_bf16_gemma4_loads_with_zero_owned_weight_bytes` (own test binary, 256 MiB
+     `alloc::set_max_cached_bytes` pool) loads a synthetic 2-shard BF16 checkpoint (dense + 4E MoE)
+     with `weight_bytes_split() == (0, mapped)` (owned `== 0` for every BF16 weight), `alloc::owned_bytes()`
+     unchanged (zero shard heap copies), mapped bytes covering all BF16 weights including
+     gate/up/down experts, and all counters restored on drop.
+  5. *BF16 LoRA merge tolerance:* `tests/gemma4/safetensors.rs`
+     `bf16_gemma4_lora_merge_round_trip_matches_documented_tolerance` asserts the merged-vs-unmerged
+     row-normalised logits gap is within `BF16_MERGE_ROW_GAP_TOL = 1.0e-1` (measured `~5.06e-2`;
+     **not** 0-ULP), a bit-exact single-rounding oracle on merged weights,
+     `merge_attached` == `merge_into` logits bits, `B = 0` adapter identity, frozen base weights,
+     and `Device::Gpu == Device::Cpu` merged logits bits. Loader refusal messages are covered by
+     `gemma4_hf_loader_refuses_unsupported_configs_and_tensors`; the unmapped-file warning by
+     `crates/rustmlx/src/safetensors.rs` `tests::not_mapped_warning_names_the_file_and_says_copied`.

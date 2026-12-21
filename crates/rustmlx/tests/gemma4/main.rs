@@ -386,6 +386,7 @@ mod fusion;
 mod growth;
 mod imatrix;
 mod parity;
+mod safetensors;
 mod vision;
 
 /// The Gemma 4 loader releases each block-quantised tensor's file pages once it is repacked.

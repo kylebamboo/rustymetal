@@ -645,6 +645,21 @@ impl Array {
         }
     }
 
+    /// `true` when this array is a view of a mapped weight-file window (zero-copy from the
+    /// file: `Storage::is_mapped_file`). Unwraps pending `Prim::View` nodes, so a slice or
+    /// strided view of a mapped tensor reports `true`; any other pending op (a copy, cast or
+    /// arithmetic) owns its storage and reports `false`.
+    pub(crate) fn is_mapped_weight(&self) -> bool {
+        let mut cur = self.clone();
+        while let Some((Prim::View, mut inputs)) = cur.pending() {
+            if inputs.len() != 1 {
+                return false;
+            }
+            cur = inputs.remove(0);
+        }
+        cur.storage().is_some_and(|s| s.is_mapped_file())
+    }
+
     /// True when another `Array` (e.g. a RadixPrefixCache CoW snapshot) shares this node or its
     /// backing `Storage`, so `Prim::WriteSlice` cannot donate in place.
     pub(crate) fn is_shared_storage(&self) -> bool {

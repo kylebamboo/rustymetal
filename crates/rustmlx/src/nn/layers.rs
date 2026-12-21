@@ -345,6 +345,15 @@ pub enum Projections {
 
 impl Projections {
     pub fn new(parts: Vec<Linear>) -> Result<Projections> {
+        // Safety > fusion: a dense weight viewed zero-copy from a mapped file (`is_mapped_file`)
+        // would be concatenated into a new anonymous buffer by `Linear::fuse` (`cat` + `eval`),
+        // copying tens of GB of dense BF16 weights. Keep the mapped parts separate: the three
+        // projection forms are 0-ULP identical.
+        if parts.iter().all(|p| matches!(p, Linear::Dense { .. }))
+            && parts.iter().any(|p| matches!(p, Linear::Dense { w, .. } if w.is_mapped_weight()))
+        {
+            return Ok(Projections::Separate(parts));
+        }
         let refs: Vec<&Linear> = parts.iter().collect();
         if let Some(layer) = Linear::fuse(&refs)? {
             return Ok(Projections::Fused {

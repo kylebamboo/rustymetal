@@ -24,7 +24,9 @@ Every merge operation is an ordinary `Array` graph evaluated on `model.device`, 
    - If any weight in `model` is MLX affine-quantised (`Linear::Quantized` / `Experts::Quantized`) or GGUF
      block-quantised (`Linear::Gguf` / `Experts::Gguf`), if `model` is a `Qwen4` or `Llama 4` GGUF model, or if
      `target_dtype` is non-float (`Dtype::U32`), merging fails closed with `Error::Unsupported` naming the
-     offending module before mutating `model`.
+     offending module before mutating `model`. Dense BF16 Gemma 4 Hugging Face safetensors models
+     ([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §2.4) are dense float (`is_dense_float() == true`,
+     `weight_kind_summary() == "bf16 dense"`) and **are** mergeable.
 2. **Adapter-to-model compatibility & `modules_to_save` ownership:**
    - `adapter.check_lora_layers(model)` must succeed (matching layer count, projection dimensions, and device).
    - If `model.adapter` currently has **installed** `modules_to_save` weights from a *different* adapter,
@@ -101,6 +103,14 @@ Given dense 3-D expert weight `W` (`[E, out, in]` of dtype `dt_w`) and 3-D `Lora
   the unmerged forward adds the `f32` LoRA branch `(x @ A^T) @ B^T * s` in activation space before rounding
   to `dt`. Consequently, `rustmlx` merged `bf16` logits agree closely with PyTorch/PEFT's `bf16`
   `merge_and_unload()`, while running at full unadapted base-model speed with zero LoRA dispatches.
+  - **Documented BF16 merge tolerance:** merged-vs-unmerged logits are compared row-normalised
+    (`max_j |merged - unmerged| / max_j |unmerged|` per row) and must satisfy
+    `BF16_MERGE_ROW_GAP_TOL = 1.0e-1` (`~5.06e-2` measured on the 2-layer dense + 4E MoE BF16 Gemma 4
+    fixture `tests/gemma4/safetensors.rs::bf16_gemma4_lora_merge_round_trip_matches_documented_tolerance`,
+    where top-$K$ MoE routing amplifies single-rounding weight perturbations). This is **not** a 0-ULP
+    guarantee; the 0-ULP assertions on that path are the single-rounding oracle
+    `BF16(f32(W) + (B @ A) * s)` on each merged weight, `merge_attached` == `merge_into` logits bits,
+    and `Device::Gpu == Device::Cpu` merged logits bits.
 
 ---
 

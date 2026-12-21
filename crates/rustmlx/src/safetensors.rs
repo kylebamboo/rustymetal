@@ -3,7 +3,7 @@
 //! Loading maps the file privately (copy-on-write) in page-aligned windows. If the data
 //! section starts on an 8-byte boundary (files written with a padded header, as [`save`]
 //! and the reference `safetensors` writer do), each window is one Metal buffer of at most
-//! `min(maxBufferLength, 16 GiB)`, cut so a tensor that fits never straddles it, and every
+//! `min(maxBufferLength, 8 GiB)`, cut so a tensor that fits never straddles it, and every
 //! tensor is an array over the window that contains it at a buffer-local element offset:
 //! zero-copy, only the header is read and the OS pages weights in on use. Otherwise (MLX
 //! writes unpadded headers, so its data section usually starts at an odd byte) the file is
@@ -20,6 +20,16 @@
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("safetensors data is little-endian; big-endian targets would need byte swapping");
+
+/// Warning printed when an opened safetensors file is not mapped (`!SafeTensors::is_mapped()`):
+/// an unpadded header (MLX writes them), no window fitting the device's largest buffer, or
+/// `--no-mmap`. Its tensors are copied into anonymous memory instead of viewed zero-copy.
+fn not_mapped_warning(path: &Path) -> String {
+    format!(
+        "warning: {}: safetensors weights are not mapped (unpadded header, no window fit, or --no-mmap); copied into anonymous memory instead of viewed zero-copy",
+        path.display()
+    )
+}
 
 use crate::filemap::FileImage;
 use crate::json::{self, Json};
@@ -108,6 +118,9 @@ impl SafeTensors {
             let spans = tensors.iter().map(|t| (t.begin, t.end)).collect();
             Ok((data_start, (tensors, metadata), spans))
         })?;
+        if !image.is_mapped() {
+            eprintln!("{}", not_mapped_warning(path.as_ref()));
+        }
         let by_name = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
         Ok(SafeTensors { image, tensors, by_name, metadata, device })
     }
@@ -295,6 +308,14 @@ mod tests {
         f.extend_from_slice(header.as_bytes());
         f.extend_from_slice(data);
         f
+    }
+
+    #[test]
+    fn not_mapped_warning_names_the_file_and_says_copied() {
+        assert_eq!(
+            not_mapped_warning(Path::new("/models/x.safetensors")),
+            "warning: /models/x.safetensors: safetensors weights are not mapped (unpadded header, no window fit, or --no-mmap); copied into anonymous memory instead of viewed zero-copy"
+        );
     }
 
     #[test]

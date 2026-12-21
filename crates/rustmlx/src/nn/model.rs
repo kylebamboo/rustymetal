@@ -103,9 +103,21 @@ impl LlamaModel {
         let dir = dir.as_ref();
         let cfg_path = dir.join("config.json");
         let text = std::fs::read(&cfg_path).map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
-        let config = Config::from_json(&json::parse_bytes(&text)?)?;
+        let root = json::parse_bytes(&text)?;
+        let text_mt = root.get("text_config").and_then(|t| t.get("model_type")).and_then(json::Json::as_str);
+        let model_type = root.get("model_type").and_then(json::Json::as_str);
+        // Gemma 4 (`gemma4` / `gemma4_text`) has its own HF safetensors loader
+        // (`docs/FP_CONTRACT_GEMMA4.md` §2.4): nested per-layer-type `rope_parameters`,
+        // `gelu_pytorch_tanh` GeGLU MLPs, and heterogeneous SWA / global `k_eq_v` layers.
+        if matches!(model_type, Some("gemma4" | "gemma4_text"))
+            || matches!(text_mt, Some("gemma4" | "gemma4_text"))
+        {
+            let w = Weights::open_dir(dir, device)?;
+            return crate::gemma4::safetensors::load(&root, &w, device);
+        }
+        let config = Config::from_json(&root)?;
         let w = Weights::open_dir(dir, device)?;
-        LlamaModel::from_weights(config, &w, device)
+        LlamaModel::from_weights_owned(config, w, device)
     }
 
     pub fn from_weights(config: Config, w: &Weights, device: Device) -> Result<LlamaModel> {

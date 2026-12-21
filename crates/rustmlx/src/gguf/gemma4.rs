@@ -234,7 +234,9 @@ impl Gguf {
                 } else if !opts.f32_residual {
                     a = a.try_astype(act)?;
                 }
-                if has_quant {
+                // Mixed-quant GGUFs copy float tensors out of an unmapped file image; a mapped
+                // tensor is already zero-copy and stays a view of its window.
+                if has_quant && !self.is_mapped() {
                     a = a.try_copy()?;
                     detach.push(a.clone());
                 }
@@ -250,7 +252,7 @@ impl Gguf {
             if opts.f32_residual {
                 w = w.try_astype(Dtype::F32)?;
             }
-            if has_quant {
+            if has_quant && !self.is_mapped() {
                 w = w.try_copy()?;
                 detach.push(w.clone());
             }
@@ -262,10 +264,10 @@ impl Gguf {
                 return Err(Error::Format(format!("{name}: expected 1-D float [{dim}], got {:?} {}", t.shape(), t.ty.name())));
             }
             let mut a = self.array(name)?.try_astype(Dtype::F32)?;
-            if has_quant {
+            if has_quant && !self.is_mapped() {
                 a = a.try_copy()?;
+                detach.push(a.clone());
             }
-            detach.push(a.clone());
             Ok(a)
         };
         let load_experts_3d = |name: &str, e: usize, out_dim: usize, in_dim: usize, detach: &mut Vec<Array>| -> Result<Experts> {
@@ -283,7 +285,7 @@ impl Gguf {
                 if !opts.f32_residual {
                     a = a.try_astype(act)?;
                 }
-                if has_quant {
+                if has_quant && !self.is_mapped() {
                     a = a.try_copy()?;
                     detach.push(a.clone());
                 }
@@ -334,6 +336,14 @@ impl Gguf {
                 let mut a = self.array(name)?;
                 if !opts.f32_residual {
                     a = a.try_astype(act)?;
+                }
+                // A mapped tensor kept at its stored dtype stays in the file window: gate and up
+                // are zero-copy strided views of the one `[E, 2I, D]` mapping (`GatherMatmul`
+                // forward + VJP accept arbitrary 3-D strides). Unmapped tensors are copied once.
+                if a.is_mapped_weight() {
+                    let g = a.try_slice(1, 0, im)?;
+                    let u = a.try_slice(1, im, 2 * im)?;
+                    return Ok((Experts::Dense { w: g }, Experts::Dense { w: u }));
                 }
                 let g = a.try_slice(1, 0, im)?.try_contiguous()?;
                 let u = a.try_slice(1, im, 2 * im)?.try_contiguous()?;

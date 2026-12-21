@@ -169,10 +169,20 @@ impl Experts {
                 dn.shape()
             )));
         }
-        let gate = gu.try_slice(1, 0, im)?.try_contiguous()?;
-        let up = gu.try_slice(1, im, gi2)?.try_contiguous()?;
-        let down = dn.try_contiguous()?;
-        crate::eval(&[&gate, &up, &down])?;
+        // A fused tensor mapped from the weight file stays where it is: the gate and up ranges
+        // are zero-copy strided views of the one `[E, 2*I, D]` window (members are row-major
+        // per slice, and `GatherMatmul` forward + VJP accept arbitrary 3-D strides), so the
+        // two `[E, I, D]` arrays cost no anonymous copy. Non-mapped tensors keep the one-shot
+        // contiguous copies.
+        let (gate, up, down) = if gu.is_mapped_weight() && dn.is_mapped_weight() {
+            (gu.try_slice(1, 0, im)?, gu.try_slice(1, im, gi2)?, dn.clone())
+        } else {
+            let gate = gu.try_slice(1, 0, im)?.try_contiguous()?;
+            let up = gu.try_slice(1, im, gi2)?.try_contiguous()?;
+            let down = dn.try_contiguous()?;
+            crate::eval(&[&gate, &up, &down])?;
+            (gate, up, down)
+        };
         Ok((Experts::Dense { w: gate }, Experts::Dense { w: up }, Experts::Dense { w: down }))
     }
 
