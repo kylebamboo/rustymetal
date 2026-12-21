@@ -154,6 +154,14 @@ inverse frequencies themselves:
   bit for bit only when that load is given the same divisors
   (`tests/hf_to_gguf.rs::llama31_gguf_loads_with_rope_freqs`).
 - **Separate bases.** `gemma4` and `muse-glimmer` read `rope.freq_base_swa` for their SWA layers.
+- **GGUF YaRN metadata (`{arch}.rope.scaling.*`).** A GGUF file with `rope.scaling.type = "yarn"` loads its
+  scaling for `llama`, `deepseek2`, `glm5next`, `gpt-oss` and `qwen3` only; every other architecture keeps the
+  scaling refused (`Error::Unsupported`). `factor` must be finite and > 1; `original_context_length`, when
+  absent or 0, falls back to the file's `{arch}.context_length`, then 4096; `yarn_beta_fast` / `yarn_beta_slow`
+  default to 32 / 1. `truncate` is `true`. `attention_factor` is `g(factor, 1)` as above, unless the file gives
+  `attn_factor` (multiplied in) or `yarn_log_multiplier` (then `g(factor, 1) / g(factor, m)`); `deepseek2` and
+  `glm5next` use `1.0` ([moe.md](moe.md)). Combined scaling on these files stays refused: a `rope.scale_linear`
+  other than 1, a `rope_freqs.weight` / per-layer frequency tensor, or any other `rope.scaling.type`.
 
 ## Evidence
 
@@ -172,6 +180,12 @@ inverse frequencies themselves:
   rounding the attention factor to f32 before the product. Config resolution and rotary dims: every bad input
   is an error. `rustmlx/tests/model.rs` `scaled_rope_models`: each scheme in a model, GPU == CPU, and chunked
   prefill == one call (caught when a chunk reads its own L for dynamic NTK).
+  `yarn-bonsai` is the Ternary-Bonsai-1.7B-Q2_0_g64 shape (factor 4, L0 8192, beta 32/1).
+- `rustmlx/tests/qwen3_yarn_model.rs`: a synthetic `qwen3` GGUF with `rope.scaling.type = "yarn"` (factor 4,
+  `original_context_length` 8192, no beta keys, `rope.freq_base` 1e6, q/k-norm) resolves to `Scaling::Yarn`
+  with `attention_factor == yarn_mscale(4.0, 1.0)` and runs 0-ULP GPU == CPU prefill and decode past
+  L0 = 8192, with `ExecMode::Fast` parity. `rustmlx/tests/gguf/models.rs` asserts the resolved
+  `Scaling::Yarn` bits and that YaRN + `scale_linear` and YaRN + `rope_freqs.weight` stay refused.
 - Agreement with HF (`scripts/rope_hf_reference.py`, a throwaway venv with torch 2.15 + transformers 5.27,
   fixture `rustmlx/tests/fixtures/rope_hf.json`; 10 cases: linear, dynamic ×2, llama3 (3.1 8B, 3.2 1B), yarn
   (Qwen3 ×4, an mscale pair, untruncated with an explicit factor, partial rotary), default partial):
