@@ -196,7 +196,10 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   still write in place) and releases the replaced pre-shrink buffers **past `POOL`** directly back to
   Metal so freed bytes leave the process instead of sitting idle in `alloc::cached_bytes()`. The
   return value counts net bytes released; `kvcache::shrink_estimate` / `kvcache::shrink_peak_bytes`
-  predict the transient peak (`bytes_before` + one layer's shrunk K/V + gather index buffer). Intended
+  predict the transient peak (`bytes_before` + one layer's shrunk K/V + gather index buffer). Scope:
+  shrinks only standard per-attention-layer K/V stores (`KvCache::layers`); MLA latent caches
+  (`mla_kv`) fail closed with `Error::Unsupported`, while linear-attention states, Qwen4 QSA/MTP
+  stores, and Inkling2 conv stores are constant- or self-sized and untouched. Intended
   for parked caches or after rollback rather than between decode steps (shrinking to `len` triggers
   regrowth on the next appended token).
 

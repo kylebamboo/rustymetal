@@ -678,3 +678,31 @@ fn shrink_mutation_checks_catch_every_corrupted_shrink() {
     assert!(c1 >= c0 + (256 * 256 * 4), "pool check must detect normal pooled drop ({c0} -> {c1})");
     alloc::clear_cache();
 }
+
+/// Clamp-down above current capacity (`shrink_to(cap)` / `shrink_to(cap + 1)`) is a `Ok(0)` no-op,
+/// and shrinking below `config.rows_at(reserve)` clears the `reserve` hint so subsequent appends
+/// stay within shrunk headroom instead of immediately regrowing to the stale `reserve`.
+#[test]
+fn shrink_to_above_capacity_is_noop_and_clears_excess_reserve() {
+    let _g = serial();
+    let m = dense_model(2, 2, 4, 64, 32, Device::Cpu);
+    let mut cache = m.new_cache();
+    m.forward(&tokens(100, 91), &mut cache, true).unwrap().eval().unwrap();
+    let cap = cache.capacity();
+    assert_eq!(cap, 256);
+    let before = visible_rows(&cache, 2);
+    let k0_bits = cache.stores(0).unwrap().0.to_bits().unwrap();
+
+    assert_eq!(cache.shrink_to(cap).unwrap(), 0);
+    assert_eq!(cache.capacity(), cap);
+    assert_eq!(cache.shrink_to(cap + 1).unwrap(), 0);
+    assert_eq!(cache.capacity(), cap);
+    assert_eq!(visible_rows(&cache, 2), before);
+    assert_eq!(cache.stores(0).unwrap().0.to_bits().unwrap(), k0_bits);
+
+    cache.reserve(1024);
+    cache.shrink_to(128).unwrap();
+    assert_eq!(cache.capacity(), 128);
+    m.forward(&[3], &mut cache, true).unwrap().eval().unwrap();
+    assert_eq!(cache.capacity(), 128, "excess reserve hint must be cleared on shrink");
+}

@@ -326,8 +326,12 @@ pub struct ShrinkEstimate {
     pub peak_bytes: usize,
 }
 
-/// Estimate bytes before/after, released bytes, and peak owned memory for shrinking a cache of
-/// `len` tokens and `cap` reserved rows per layer toward `target_rows` (`0` for `shrink_to_fit`).
+/// Estimate bytes before/after, released bytes, and peak owned memory for shrinking a standard
+/// K/V cache (`m` / `cfg`) of `len` tokens and `cap` reserved rows per layer
+/// ([`KvCache::capacity`](super::KvCache::capacity)) toward `target_rows` (`0` for `shrink_to_fit`).
+///
+/// Assumes uniform `cap` across all `m.layers` attention layers (conservatively over-counts after
+/// a partial shrink failure that left mixed per-layer capacities).
 pub fn shrink_estimate(
     m: &KvDims,
     len: usize,
@@ -383,4 +387,86 @@ pub fn shrink_peak_bytes(
     cfg: &KvCacheConfig,
 ) -> usize {
     shrink_estimate(m, len, cap, target_rows, cfg).peak_bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_dims(layers: usize) -> KvDims {
+        KvDims {
+            layers,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 64,
+            dt: Dtype::BF16,
+            device: Device::Gpu,
+            attn: crate::AttnImpl::Exact,
+        }
+    }
+
+    #[test]
+    fn shrink_estimate_early_return_branches() {
+        let cfg = KvCacheConfig::default();
+
+        // Branch 1: `m.layers == 0` -> zero bytes before/after/released/peak, `keep_rows == cap`
+        let zero_layers = shrink_estimate(&sample_dims(0), 100, 256, 0, &cfg);
+        assert_eq!(
+            zero_layers,
+            ShrinkEstimate {
+                keep_rows: 256,
+                bytes_before: 0,
+                bytes_after: 0,
+                released_bytes: 0,
+                peak_bytes: 0,
+            }
+        );
+        assert_eq!(shrink_peak_bytes(&sample_dims(0), 100, 256, 0, &cfg), 0);
+
+        // Branch 2: `keep_rows >= cap` (`target_rows >= cap` or wrapped `min_keep >= cap`) -> no-op
+        let dims = sample_dims(2);
+        let expected_before = 4 * crate::alloc::bucket(2 * 256 * 64 * 2);
+        for target in [256usize, 257, 1024] {
+            let est = shrink_estimate(&dims, 100, 256, target, &cfg);
+            assert_eq!(
+                est,
+                ShrinkEstimate {
+                    keep_rows: 256,
+                    bytes_before: expected_before,
+                    bytes_after: expected_before,
+                    released_bytes: 0,
+                    peak_bytes: expected_before,
+                }
+            );
+            assert_eq!(shrink_peak_bytes(&dims, 100, 256, target, &cfg), expected_before);
+        }
+        let wcfg = KvCacheConfig { window: Some(32), sinks: 4, prefill_chunk: Some(16), ..Default::default() };
+        let w_cap = wcfg.max_rows().unwrap_or(0);
+        let w_before = 4 * crate::alloc::bucket(2 * w_cap * 64 * 2);
+        let wrapped = shrink_estimate(&dims, 80, w_cap, 0, &wcfg);
+        assert_eq!(
+            wrapped,
+            ShrinkEstimate {
+                keep_rows: w_cap,
+                bytes_before: w_before,
+                bytes_after: w_before,
+                released_bytes: 0,
+                peak_bytes: w_before,
+            }
+        );
+
+        // Branch 3: `keep_rows == 0` with `cap > 0` -> drops reserved stores without gather/new buffers
+        let empty = shrink_estimate(&dims, 0, 256, 0, &cfg);
+        assert_eq!(
+            empty,
+            ShrinkEstimate {
+                keep_rows: 0,
+                bytes_before: expected_before,
+                bytes_after: 0,
+                released_bytes: expected_before,
+                peak_bytes: expected_before,
+            }
+        );
+        assert_eq!(shrink_peak_bytes(&dims, 0, 256, 0, &cfg), expected_before);
+    }
 }

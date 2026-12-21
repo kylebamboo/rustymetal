@@ -352,6 +352,8 @@ impl KvCache {
     /// growing step by step, so the first decode step after a prompt that fills the capacity no longer reallocates
     /// and copies the whole cache. The hint is per request: each call replaces the last (0 clears it), and
     /// forgetting the cache, rewinding it to 0, restoring a zero-length prefix or importing a shared prefix clear it.
+    /// [`KvCache::shrink_to`] and [`KvCache::shrink_to_fit`] also clear the hint when `config().rows_at(reserve)`
+    /// exceeds the shrunk target row count.
     /// It changes no stored value (rows past the length are never read). Stores that size themselves (Qwen4's QSA
     /// indexer and MTP caches) ignore it ([`crate::nn::LlamaModel::reserve_kv`]). Memory:
     /// [`crate::kvcache::estimate_reserved`].
