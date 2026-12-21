@@ -282,7 +282,7 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
     const ulong part_stride = ulong(D) + 2ul;
     if (k_lo >= k_hi) {
         if (sg_id == 0u && lane < nh) {
-            device float* po = partials + (ulong(row0 + lane * P.tq) * splits + sp) * part_stride;
+            device float* po = partials + ((ulong(row0) + ulong(lane) * ulong(P.tq)) * splits + sp) * part_stride;
             po[0] = NEG_LARGE;
             po[1] = 0.0f;
         }
@@ -296,21 +296,24 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
 
     float qv[G_BLK][EPT];
     float o_sg[G_BLK][EPT];
-    float m_sg[G_BLK];
-    float l_sg[G_BLK];
-    float rt_tail[G_BLK];
     _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
         const bool active = (g < nh);
-        const ulong r_g = ulong(row0 + g * P.tq);
-        const ulong q_base_g = r_g * D;
+        const ulong q_base_g = (ulong(row0) + ulong(g) * ulong(P.tq)) * D;
         _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
             qv[g][i] = active ? t1_to_f32(Q[q_base_g + lane * EPT + i]) : 0.0f;
             o_sg[g][i] = 0.0f;
         }
-        m_sg[g] = NEG_LARGE;
-        l_sg[g] = 0.0f;
-        rt_tail[g] = active ? RT[P.rt_off + r_g * rt_stride + P.extent] : 0.0f;
     }
+
+    // Lane `g` (`lane < G_BLK <= 8 < 32`) owns head `g`'s scalar softmax & hoisted `RT[extent]`
+    // state so per-head scalars occupy 1 VGPR instead of `G_BLK` VGPRs (`kernelRegisterSpill=0` at `D=64, G_BLK=8`).
+    const bool head_lane = (lane < nh);
+    const ulong my_rt_base = head_lane
+        ? (P.rt_off + (ulong(row0) + ulong(lane) * ulong(P.tq)) * rt_stride)
+        : 0ul;
+    float my_m = NEG_LARGE;
+    float my_l = 0.0f;
+    const float my_rt_tail = head_lane ? RT[my_rt_base + P.extent] : 0.0f;
 
     uint kp = k_lo + sg_id * 2u;
     for (; kp + 1u < k_hi; kp += 8u) {
@@ -318,11 +321,9 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
         const vec<KVT, EPT> k1 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(kp + 1u) * D)[lane];
         const uint dist0 = q_abs - kp;
         const uint dist1 = dist0 - 1u;
-        const bool in_ext0 = (dist0 < P.extent);
-        const bool in_ext1 = (dist1 < P.extent);
 
-        float s0[G_BLK];
-        float s1[G_BLK];
+        float my_s0 = NEG_LARGE;
+        float my_s1 = NEG_LARGE;
         _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
             if (g < nh) {
                 float d0 = 0.0f;
@@ -331,14 +332,37 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
                     d0 = fma(qv[g][i], float(k0[i]), d0);
                     d1 = fma(qv[g][i], float(k1[i]), d1);
                 }
-                const ulong rt_base_g = P.rt_off + ulong(row0 + g * P.tq) * rt_stride;
-                const float b0 = in_ext0 ? RT[rt_base_g + dist0] : rt_tail[g];
-                const float b1 = in_ext1 ? RT[rt_base_g + dist1] : rt_tail[g];
-                s0[g] = simd_sum(d0) * P.scale + b0;
-                s1[g] = simd_sum(d1) * P.scale + b1;
+                const float sum0 = simd_sum(d0);
+                const float sum1 = simd_sum(d1);
+                if (lane == g) {
+                    my_s0 = sum0;
+                    my_s1 = sum1;
+                }
+            }
+        }
+
+        float my_a = 1.0f;
+        float my_p0 = 0.0f;
+        float my_p1 = 0.0f;
+        ushort my_skip = 1u;
+        if (head_lane) {
+            const float b0 = (dist0 < P.extent) ? RT[my_rt_base + dist0] : my_rt_tail;
+            const float b1 = (dist1 < P.extent) ? RT[my_rt_base + dist1] : my_rt_tail;
+            const float s0 = my_s0 * P.scale + b0;
+            const float s1 = my_s1 * P.scale + b1;
+            const float m_tile = max(s0, s1);
+            if (my_l > 0.0f && m_tile <= my_m) {
+                my_p0 = fast::exp2((s0 - my_m) * LOG2E);
+                my_p1 = fast::exp2((s1 - my_m) * LOG2E);
+                my_l += my_p0 + my_p1;
             } else {
-                s0[g] = NEG_LARGE;
-                s1[g] = NEG_LARGE;
+                my_skip = 0u;
+                const float new_m = (my_l > 0.0f) ? max(my_m, m_tile) : m_tile;
+                my_a = (my_l > 0.0f) ? fast::exp2((my_m - new_m) * LOG2E) : 0.0f;
+                my_p0 = fast::exp2((s0 - new_m) * LOG2E);
+                my_p1 = fast::exp2((s1 - new_m) * LOG2E);
+                my_l = fma(my_l, my_a, my_p0 + my_p1);
+                my_m = new_m;
             }
         }
 
@@ -347,21 +371,14 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
 
         _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
             if (g < nh) {
-                const float m_tile = max(s0[g], s1[g]);
-                if (l_sg[g] > 0.0f && m_tile <= m_sg[g]) {
-                    const float p0 = fast::exp2((s0[g] - m_sg[g]) * LOG2E);
-                    const float p1 = fast::exp2((s1[g] - m_sg[g]) * LOG2E);
-                    l_sg[g] += p0 + p1;
+                const float p0 = simd_shuffle(my_p0, ushort(g));
+                const float p1 = simd_shuffle(my_p1, ushort(g));
+                if (simd_shuffle(my_skip, ushort(g)) != 0u) {
                     _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
                         o_sg[g][i] = fma(p1, float(v1[i]), fma(p0, float(v0[i]), o_sg[g][i]));
                     }
                 } else {
-                    const float new_m = (l_sg[g] > 0.0f) ? max(m_sg[g], m_tile) : m_tile;
-                    const float a = (l_sg[g] > 0.0f) ? fast::exp2((m_sg[g] - new_m) * LOG2E) : 0.0f;
-                    const float p0 = fast::exp2((s0[g] - new_m) * LOG2E);
-                    const float p1 = fast::exp2((s1[g] - new_m) * LOG2E);
-                    l_sg[g] = fma(l_sg[g], a, p0 + p1);
-                    m_sg[g] = new_m;
+                    const float a = simd_shuffle(my_a, ushort(g));
                     _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
                         o_sg[g][i] = fma(p1, float(v1[i]), fma(p0, float(v0[i]), o_sg[g][i] * a));
                     }
@@ -373,36 +390,47 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
     if (kp < k_hi) {
         const vec<KVT, EPT> kr = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(kp) * D)[lane];
         const uint dist = q_abs - kp;
-        const bool in_ext = (dist < P.extent);
-        float sc[G_BLK];
+        float my_sc = NEG_LARGE;
         _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
             if (g < nh) {
                 float d = 0.0f;
                 _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
                     d = fma(qv[g][i], float(kr[i]), d);
                 }
-                const ulong rt_base_g = P.rt_off + ulong(row0 + g * P.tq) * rt_stride;
-                const float bias = in_ext ? RT[rt_base_g + dist] : rt_tail[g];
-                sc[g] = simd_sum(d) * P.scale + bias;
+                const float sum = simd_sum(d);
+                if (lane == g) {
+                    my_sc = sum;
+                }
+            }
+        }
+        float my_a = 1.0f;
+        float my_p = 0.0f;
+        ushort my_skip = 1u;
+        if (head_lane) {
+            const float bias = (dist < P.extent) ? RT[my_rt_base + dist] : my_rt_tail;
+            const float sc = my_sc * P.scale + bias;
+            if (my_l > 0.0f && sc <= my_m) {
+                my_p = fast::exp2((sc - my_m) * LOG2E);
+                my_l += my_p;
             } else {
-                sc[g] = NEG_LARGE;
+                my_skip = 0u;
+                const float new_m = (my_l > 0.0f) ? max(my_m, sc) : sc;
+                my_a = (my_l > 0.0f) ? fast::exp2((my_m - new_m) * LOG2E) : 0.0f;
+                my_p = fast::exp2((sc - new_m) * LOG2E);
+                my_l = fma(my_l, my_a, my_p);
+                my_m = new_m;
             }
         }
         const vec<KVT, EPT> vr = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(kp) * D)[lane];
         _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
             if (g < nh) {
-                if (l_sg[g] > 0.0f && sc[g] <= m_sg[g]) {
-                    const float p = fast::exp2((sc[g] - m_sg[g]) * LOG2E);
-                    l_sg[g] += p;
+                const float p = simd_shuffle(my_p, ushort(g));
+                if (simd_shuffle(my_skip, ushort(g)) != 0u) {
                     _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
                         o_sg[g][i] = fma(p, float(vr[i]), o_sg[g][i]);
                     }
                 } else {
-                    const float new_m = (l_sg[g] > 0.0f) ? max(m_sg[g], sc[g]) : sc[g];
-                    const float a = (l_sg[g] > 0.0f) ? fast::exp2((m_sg[g] - new_m) * LOG2E) : 0.0f;
-                    const float p = fast::exp2((sc[g] - new_m) * LOG2E);
-                    l_sg[g] = fma(l_sg[g], a, p);
-                    m_sg[g] = new_m;
+                    const float a = simd_shuffle(my_a, ushort(g));
                     _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
                         o_sg[g][i] = fma(p, float(vr[i]), o_sg[g][i] * a);
                     }
@@ -414,12 +442,12 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
     threadgroup float M_s[4][G_BLK];
     threadgroup float L_s[4][G_BLK];
     threadgroup float O_s[4][G_BLK * D];
+    if (head_lane) {
+        M_s[sg_id][lane] = my_m;
+        L_s[sg_id][lane] = my_l;
+    }
     _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
         if (g < nh) {
-            if (lane == 0u) {
-                M_s[sg_id][g] = m_sg[g];
-                L_s[sg_id][g] = l_sg[g];
-            }
             _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
                 O_s[sg_id][g * D + lane * EPT + i] = o_sg[g][i];
             }
@@ -438,7 +466,7 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
             w_s[s] = (L_s[s][g] > 0.0f) ? fast::exp2((M_s[s][g] - m_tot) * LOG2E) : 0.0f;
             l_tot += L_s[s][g] * w_s[s];
         }
-        device float* po = partials + (ulong(row0 + g * P.tq) * splits + sp) * part_stride;
+        device float* po = partials + ((ulong(row0) + ulong(g) * ulong(P.tq)) * splits + sp) * part_stride;
         if (lane == 0u) {
             po[0] = m_tot;
             po[1] = l_tot;
