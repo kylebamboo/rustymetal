@@ -36,7 +36,13 @@ route identically to **`ExecMode::Exact`** (the bit-exact T2 contract below).
   `decode_pv_splitk_t1.metal`) and a one-row decode matvec (`dense_mv_t1.metal`: f16 / bf16 / f32 operands, N-contiguous B
   such as the absorbed MLA `W_uk` / `W_uv`, or narrow (N <= 640) K-contiguous B such as MoE routers; K is
   reduced across simdgroups and lanes in a fixed but reordered split reduction, so results differ from Exact in
-  the last bits, instead of the sequential K chain). T2 has no split-K except the pinned-segment definitions (quantised
+  the last bits, instead of the sequential K chain). The same `dense_mv_t1.metal` file adds a multi-row, K-parallel
+  dense GEMV for `M in 2..=8` (`t1_dense_mv_kc_m4_*` for `M in 2..=4`, `t1_dense_mv_kc_m8_*` for `M in 5..=8`): a
+  K-contiguous B (`b_rs == 1`, `K % 8 == 0`, 4-aligned strides/offsets, same f16 / bf16 / f32 operand pairs and 5
+  dtype tags), BN = 8 columns per threadgroup, 4 simdgroups x 32 lanes (128 threads), one weight `vec4` load shared
+  across up to `MR` activation rows, zero threadgroup memory/barriers; dispatched `(ceil(N / 8), 1, batch)`
+  before the GEMM paths, and yielding to `t1_dense_mm16_sk` only when `M >= 4`, `ceil(N / 8) * batch < 32` and
+  `K >= 2048` (`MV_MR_SPLITK_MAX_TGS` / `MV_MR_SPLITK_MIN_K`). T2 has no split-K except the pinned-segment definitions (quantised
   matmuls, and dense matmuls under the opt-in `--matmul split-k`), and no floating-point atomics.
   Fast prefill GEMMs that fill few 64 x 64 tiles (M = 33..1024, fewer than 64 tiles, K >= 4096 for GGUF and 1024
   for dense: Qwen4's hyper-connection mixers, router and shared-expert gate) also use the split-K `mm16_sk` kernels with
