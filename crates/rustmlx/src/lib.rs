@@ -68,6 +68,7 @@ pub mod steer;
 pub mod t5;
 pub mod tokenizer;
 pub mod vision;
+pub mod wsp;
 /// The tests' temp-file guard (shared with the integration tests).
 #[cfg(test)]
 #[path = "../tests/support/tmp_path.rs"]
