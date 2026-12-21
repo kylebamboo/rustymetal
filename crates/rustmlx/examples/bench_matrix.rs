@@ -4,11 +4,16 @@
 //! several context depths, each repeated, one `RESULT` line per repetition.
 //!
 //! cargo run --release -p rustmlx --example bench_matrix -- <file.gguf> [--prefill 512,4096]
-//!     [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash] [--kv-dtype f16|bf16|f32|auto]
+//!     [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash|auto] [--kv-dtype f16|bf16|f32|auto]
 //!     [--chunk 2048] [--reserve] [--profile]
 //!
 //! `--kv-dtype auto` resolves to the model's activation dtype when that is 16-bit (f16 or bf16),
 //! else f16; the load line reports the resolved dtype as `kv_dtype=`.
+//! `--attn auto` resolves to `flash` when the model's decode path supports flash attention
+//! (`LlamaModel::low_mem_flash`: standard GQA up to head_dim 512) and `exact` otherwise (Qwen4 QSA,
+//! Llama 4, Gemma 4, Inkling2); the load line reports the resolved implementation as `attn=`.
+//! Without `--attn` the example runs `exact`; an explicit `flash` on a model that refuses it
+//! (Qwen4) fails closed.
 //! `--reserve` reserves each decode repetition's final length (prompt + first step + `--steps`) on its cache before the
 //! prompt, as `generate` and `serve` do: the first step then never grows the cache.
 //!
@@ -29,10 +34,10 @@
 //! by the script): its shader pipelines compile on first use.
 
 use rustmlx::kvcache::{KvCacheConfig, KvUse};
-use rustmlx::{Device, Dtype, Result, alloc};
+use rustmlx::{AttnImpl, Device, Dtype, Result, alloc};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench_matrix <file.gguf> [--prefill 512,4096] [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash] [--kv-dtype f16|bf16|f32|auto] [--chunk 2048] [--reserve] [--profile]";
+const USAGE: &str = "usage: bench_matrix <file.gguf> [--prefill 512,4096] [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash|auto] [--kv-dtype f16|bf16|f32|auto] [--chunk 2048] [--reserve] [--profile]";
 
 /// The store dtype `--kv-dtype auto` resolves to: a 16-bit activation dtype itself (`f16` or
 /// `bf16`), else `f16` (the dtype every f32-activation benchmark ran with).
@@ -44,9 +49,29 @@ pub fn auto_kv_dtype(act: Dtype) -> Dtype {
     }
 }
 
-/// The `RESULT kind=load` line: load time and the resolved KV store dtype (`default` if none).
-pub fn load_result(secs: f64, store_dtype: Option<Dtype>) -> String {
-    format!("RESULT kind=load secs={secs:.2} kv_dtype={}", store_dtype.map(|d| d.name()).unwrap_or("default"))
+/// The attention `--attn` resolves to: the requested implementation, or for `auto` (`None`)
+/// `flash` when the model's decode path supports it (`LlamaModel::low_mem_flash`), else `exact`.
+/// Qwen4's sparse attention (QSA) needs `exact`; an explicit `flash` still fails closed there.
+pub fn resolve_attn(requested: Option<AttnImpl>, low_mem_flash: bool) -> AttnImpl {
+    requested.unwrap_or(if low_mem_flash { AttnImpl::Flash } else { AttnImpl::Exact })
+}
+
+/// `exact` / `flash` as written on the `RESULT kind=load` line.
+pub fn attn_name(attn: AttnImpl) -> &'static str {
+    match attn {
+        AttnImpl::Exact => "exact",
+        AttnImpl::Flash => "flash",
+    }
+}
+
+/// The `RESULT kind=load` line: load time, the resolved KV store dtype (`default` if none) and
+/// the resolved attention implementation.
+pub fn load_result(secs: f64, store_dtype: Option<Dtype>, attn: AttnImpl) -> String {
+    format!(
+        "RESULT kind=load secs={secs:.2} kv_dtype={} attn={}",
+        store_dtype.map(|d| d.name()).unwrap_or("default"),
+        attn_name(attn)
+    )
 }
 
 #[allow(dead_code)]
@@ -73,7 +98,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let (mut prefill, mut decode, mut steps, mut reps) = (vec![512, 4096], vec![64, 8192, 32768], 256usize, 3usize);
-    let (mut attn, mut chunk) = (rustmlx::AttnImpl::Exact, 2048usize);
+    let (mut attn, mut chunk) = (Some(AttnImpl::Exact), 2048usize);
     let mut kv = KvCacheConfig::default();
     let mut kv_auto = false;
     let mut path = None;
@@ -90,7 +115,10 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--chunk" => chunk = val().parse().unwrap_or_else(|_| usage()),
             "--profile" => {}
             "--reserve" => reserve = true,
-            "--attn" => attn = val().parse().unwrap_or_else(|_| usage()),
+            "--attn" => {
+                let v = val();
+                attn = if v == "auto" { None } else { Some(v.parse().unwrap_or_else(|_| usage())) };
+            }
             "--kv-dtype" => {
                 let v = val();
                 kv_auto = v == "auto";
@@ -108,12 +136,14 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let g = rustmlx::gguf::Gguf::open(&path, Device::Gpu)?;
     g.check_arch()?;
     let mut m = g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual: false, skip_mtp: true })?;
+    drop(g);
+    let attn = resolve_attn(attn, m.low_mem_flash());
     m.attn_impl = attn;
     m.exec_mode = rustmlx::ExecMode::Fast;
     if kv_auto {
         kv.store_dtype = Some(auto_kv_dtype(m.activation_dtype()));
     }
-    println!("{}", load_result(t.elapsed().as_secs_f64(), kv.store_dtype));
+    println!("{}", load_result(t.elapsed().as_secs_f64(), kv.store_dtype, attn));
     let weights = m.weight_bytes();
     let vocab = m.config.vocab_size.max(1) as u32;
     let longest = prefill.iter().chain(&decode).copied().max().unwrap_or(0);

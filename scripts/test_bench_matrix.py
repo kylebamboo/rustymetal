@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Unit tests for `scripts/bench_matrix.py` (stdlib unittest; no GPU, no model files): the
-rustmlx result-file key mapping of `--kv-dtype` and the `/usr/bin/time -l` footer stripping in
-failure reports. Run: `python3 scripts/test_bench_matrix.py`."""
+rustmlx result-file key mapping of `--kv-dtype`, the `--attn auto` default and the resolved
+`kv_dtype_resolved` / `attn_resolved` fields of the load line, and the `/usr/bin/time -l` footer
+stripping in failure reports. Run: `python3 scripts/test_bench_matrix.py`."""
 
+import inspect
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_matrix as bm
@@ -33,6 +36,51 @@ class KeyMapping(unittest.TestCase):
     def test_explicit_other_dtypes_suffix_the_key(self):
         self.assertEqual(bm.rx_key("bf16"), "rx-bf16")
         self.assertEqual(bm.rx_key("f32"), "rx-f32")
+
+
+class AttnAuto(unittest.TestCase):
+    def test_cmd_rx_defaults_to_attn_auto(self):
+        self.assertEqual(inspect.signature(bm.cmd_rx).parameters["attn"].default, "auto")
+
+    def test_main_rx_passes_attn_auto_and_kv_auto_by_default(self):
+        with mock.patch.object(bm, "cmd_rx") as cmd_rx:
+            argv = sys.argv
+            sys.argv = ["bench_matrix.py", "rx", "qwen4"]
+            try:
+                bm.main()
+            finally:
+                sys.argv = argv
+        cmd_rx.assert_called_once()
+        args = cmd_rx.call_args.args
+        self.assertEqual(args[0], "qwen4")
+        self.assertEqual(cmd_rx.call_args.kwargs, {})  # cmd_rx is called positionally
+        self.assertEqual(args[2], "auto")  # kv
+        self.assertEqual(args[4], "auto")  # attn
+        self.assertIsNone(args[5])  # commit
+
+    def test_main_rx_explicit_attn_overrides_auto(self):
+        with mock.patch.object(bm, "cmd_rx") as cmd_rx:
+            argv = sys.argv
+            sys.argv = ["bench_matrix.py", "rx", "qwen4", "--attn", "exact"]
+            try:
+                bm.main()
+            finally:
+                sys.argv = argv
+        self.assertEqual(cmd_rx.call_args.args[4], "exact")
+
+    def test_load_line_records_attn_and_kv_resolved(self):
+        line = "RESULT kind=load secs=1.25 kv_dtype=bf16 attn=exact"
+        self.assertEqual(bm.result_fields(line), {"kind": "load", "secs": "1.25", "kv_dtype": "bf16", "attn": "exact"})
+        self.assertEqual(
+            bm.resolved_fields(bm.result_fields(line)),
+            {"kv_dtype_resolved": "bf16", "attn_resolved": "exact"},
+        )
+        # a load line without `attn=` (an older binary) records only the KV dtype
+        self.assertEqual(bm.resolved_fields(bm.result_fields("RESULT kind=load secs=1.00 kv_dtype=default")), {"kv_dtype_resolved": "default"})
+        self.assertEqual(bm.resolved_fields(bm.result_fields("RESULT kind=load secs=1.00 kv_dtype=f16 attn=flash"))["attn_resolved"], "flash")
+        # non-load lines carry no resolved dtype/attn fields; non-RESULT lines parse to None
+        self.assertEqual(bm.resolved_fields(bm.result_fields("RESULT kind=pp ctx=512 rep=0 tps=100.00")), {})
+        self.assertIsNone(bm.result_fields("PROFILE pp ctx=512 total_ms=1.00"))
 
 
 class Footer(unittest.TestCase):

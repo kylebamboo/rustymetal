@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Repeatable rustmlx vs llama.cpp benchmark matrix (docs/PERFORMANCE_MATRIX.md). Python stdlib only.
 
-  scripts/bench_matrix.py rx    <model> [--kv-dtype auto] [--commit REV] [--reps 3] [--out DIR]   # examples/bench_matrix
+  scripts/bench_matrix.py rx    <model> [--kv-dtype auto] [--attn auto] [--commit REV] [--reps 3] [--out DIR]   # examples/bench_matrix
   scripts/bench_matrix.py llama <model> [--reps 3] [--out DIR]                     # llama-bench
   scripts/bench_matrix.py table [--out DIR] [--after DIR2]                         # markdown from the JSON
   scripts/bench_matrix.py spec  <model> [--out DIR]                                # serve n-gram on/off
@@ -9,7 +9,8 @@
 Both engines also take `--prefill 512` / `--decode 64,8192` to shorten the matrix (tables and ratios show only the lengths that ran).
 <model> is a key of MODELS or a .gguf path (the first shard of a split file). Both engines run the
 same lengths: prefill at 512 and 4096 tokens, decode of 256 greedy tokens after 64, 8192 and 32768
-tokens of context, flash attention, K/V `auto` (f16 under f32 activations, the activation dtype for 16-bit models).
+tokens of context, attention `auto` (flash on models that support it, exact otherwise — Qwen4's sparse
+attention refuses flash), K/V `auto` (f16 under f32 activations, the activation dtype for 16-bit models).
 Environment: LLAMA_BENCH (llama-bench binary),
 RUSTMLX_BIN (target/release/examples/bench_matrix), BENCH_LOCK_DIR (required for a model above
 10 GB: the mkdir lock directory shared with every other big-model job on the machine, for example
@@ -244,7 +245,22 @@ def rx_key(kv):
     return "rx" if kv in ("f16", "auto") else "rx-" + kv
 
 
-def cmd_rx(model, reps, kv, out, attn="flash", commit=None):
+def result_fields(line):
+    """The `key=value` fields of one `RESULT ...` line of the benchmark binary, or None."""
+    return dict(t.split("=") for t in line.split()[1:]) if line.startswith("RESULT") else None
+
+
+def resolved_fields(kv):
+    """The resolved dtype/attention fields recorded from a `RESULT kind=load` line."""
+    d = {}
+    if "kv_dtype" in kv:
+        d["kv_dtype_resolved"] = kv["kv_dtype"]
+    if "attn" in kv:
+        d["attn_resolved"] = kv["attn"]
+    return d
+
+
+def cmd_rx(model, reps, kv, out, attn="auto", commit=None):
     p, name = path_of(model), key_of(model)
     argv = [RX, p, "--prefill", ",".join(map(str, PREFILL)), "--decode", ",".join(map(str, DECODE)),
             "--steps", str(STEPS), "--reps", str(reps), "--attn", attn, "--kv-dtype", kv]
@@ -252,13 +268,12 @@ def cmd_rx(model, reps, kv, out, attn="flash", commit=None):
         stdout, foot = timed(argv)
     res = {"pp": {}, "tg": {}, "pp_at_depth": {}, "first_step_ms": {}, "first_step_peak_gb": {}}
     for line in stdout.splitlines():
-        kv_ = dict(t.split("=") for t in line.split()[1:]) if line.startswith("RESULT") else None
+        kv_ = result_fields(line)
         if not kv_:
             continue
         if kv_["kind"] == "load":
             res["load_s"] = float(kv_["secs"])
-            if "kv_dtype" in kv_:
-                res["kv_dtype_resolved"] = kv_["kv_dtype"]
+            res.update(resolved_fields(kv_))
         elif kv_["kind"] in ("pp", "tg"):
             res[kv_["kind"]].setdefault(kv_["ctx"], []).append(float(kv_["tps"]))
             if kv_["kind"] == "tg":
@@ -446,7 +461,7 @@ def main():
     if len(a) < 2:
         sys.exit(__doc__)
     if a[0] == "rx":
-        cmd_rx(a[1], reps, opt("--kv-dtype", "auto"), out, opt("--attn", "flash"), opt("--commit", None))
+        cmd_rx(a[1], reps, opt("--kv-dtype", "auto"), out, opt("--attn", "auto"), opt("--commit", None))
     elif a[0] == "llama":
         cmd_llama(a[1], reps, out)
     else:

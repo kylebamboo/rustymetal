@@ -7,6 +7,9 @@ use rustmlx::lora::{Batch, LoraAdapter, LoraConfig, LoraTrainer, completion_mask
 use rustmlx::{AttnImpl, Error};
 use std::path::{Path, PathBuf};
 
+#[path = "../../examples/bench_matrix.rs"]
+mod bench_matrix;
+
 #[derive(Clone)]
 struct GTensor {
     name: String,
@@ -291,6 +294,76 @@ fn qwen4exp_split_gguf_inference_chunked_prefill_and_expert_qlora_gpu_eq_cpu() {
     let est = m_gpu.kv_estimate(16, 64, &KvCacheConfig::default(), rustmlx::kvcache::KvUse::MultiTurn);
     assert!(est.checkpoint_bytes > 0, "kv_estimate omitted Qwen4 PLE conv MultiTurn checkpoint");
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `GgufLoadOptions::skip_mtp` is honored for Qwen4 (`gguf/model.rs`): the `blk.<n>.nextn.*` MTP
+/// head is left unloaded and out of `weight_bytes`; and `examples/bench_matrix.rs --attn auto`
+/// resolves to `Exact` on Qwen4 (QSA refuses flash), while an explicit `--attn flash` still fails
+/// closed with the verbatim QSA message.
+#[test]
+fn qwen4_skip_mtp_and_bench_matrix_attn_auto_is_exact() {
+    use rustmlx::gguf::GgufLoadOptions;
+    let dir = TmpPath::dir("rustmlx-qwen4", "skip-mtp");
+    let SynthSplit { md1, s1_ts, s2_ts, .. } = write_synth_qwen4_split(&dir, "q4m");
+    let (d, hc, lr) = (64usize, 4usize, 32usize);
+    let hc_dim = hc * d;
+    let mut rng = super::Rng(0x51a7_4242);
+    let norm_v = |r: &mut super::Rng, len: usize| -> Vec<f32> { r.vec(len, 0.15).into_iter().map(|x| 1.0 + x).collect() };
+    let mut md = md1;
+    md.retain(|(k, _)| !k.starts_with("split."));
+    let mut ts = s1_ts;
+    ts.extend(s2_ts);
+    ts.push(gt("blk.4.nextn.enorm.weight", &norm_v(&mut rng, d), &[d], GgmlType::F32));
+    ts.push(gt("blk.4.nextn.hnorm.weight", &norm_v(&mut rng, hc_dim), &[hc_dim], GgmlType::F32));
+    ts.push(gt("blk.4.nextn.hc_head_norm.weight", &norm_v(&mut rng, hc_dim), &[hc_dim], GgmlType::F32));
+    ts.push(gt("blk.4.nextn.hc_head_down.weight", &rng.vec(lr * hc_dim, 0.25), &[lr, hc_dim], GgmlType::Q8_0));
+    ts.push(gt("blk.4.nextn.hc_head_up.weight", &rng.vec(hc_dim * lr, 0.25), &[hc_dim, lr], GgmlType::Q8_0));
+    let p = dir.join("full_mtp.gguf");
+    write_gguf_at(&p, &md, &ts);
+
+    // default load still parses the MTP head
+    let full = Gguf::open(&p, Device::Gpu).unwrap().load_model().unwrap();
+    assert!(full.qwen4.as_ref().unwrap().mtp.is_some());
+    // `skip_mtp: true` leaves the MTP head unloaded and out of the weight total
+    let skip = Gguf::open(&p, Device::Gpu).unwrap().load_model_with(GgufLoadOptions { f32_residual: false, skip_mtp: true }).unwrap();
+    assert!(skip.qwen4.as_ref().unwrap().mtp.is_none(), "skip_mtp: true must leave qwen4.mtp unloaded");
+    assert!(
+        skip.weight_bytes() < full.weight_bytes(),
+        "skip_mtp did not drop the MTP weights: {} >= {}",
+        skip.weight_bytes(),
+        full.weight_bytes()
+    );
+
+    // bench_matrix `--attn auto` resolves to `Exact` on Qwen4 (QSA does not support Flash)
+    assert!(!full.low_mem_flash(), "Qwen4 must not select flash attention");
+    assert_eq!(bench_matrix::resolve_attn(None, full.low_mem_flash()), AttnImpl::Exact);
+    let args = |attn: &str| -> Vec<String> {
+        let s = |x: &str| x.to_string();
+        vec![
+            p.to_str().unwrap().into(),
+            s("--prefill"),
+            s("4"),
+            s("--decode"),
+            s("4"),
+            s("--steps"),
+            s("1"),
+            s("--reps"),
+            s("1"),
+            s("--kv-dtype"),
+            s("auto"),
+            s("--attn"),
+            attn.into(),
+        ]
+    };
+    bench_matrix::run_cli(args("auto")).unwrap();
+    match bench_matrix::run_cli(args("flash")).unwrap_err() {
+        Error::Unsupported(msg) => assert_eq!(
+            msg,
+            "Qwen4 lightning-indexer sparse attention (QSA) uses its own sparse block mask and does not support AttnImpl::Flash"
+        ),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
