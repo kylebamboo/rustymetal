@@ -54,6 +54,37 @@ impl Drop for DropoutGuard {
     }
 }
 
+/// Snapshot of the thread-local training-time dropout context, captured when a custom VJP
+/// (activation checkpointing) is registered and re-activated around the recompute replay so the
+/// recomputed Philox masks are bit-identical to the forward pass
+/// (docs/FP_CONTRACT_GRAD_CHECKPOINT.md §1). Copyable because the registering rule is an `Fn`.
+#[derive(Copy, Clone)]
+pub(crate) struct DropoutCtx(Option<ActiveDropout>);
+
+impl DropoutCtx {
+    /// Capture the current thread's active dropout state (`None` when inactive).
+    pub(crate) fn snapshot() -> DropoutCtx {
+        DropoutCtx(ACTIVE_DROPOUT.with(Cell::get))
+    }
+
+    /// Activate this snapshot on the current thread until the returned guard drops, restoring
+    /// the previous context. Re-entrant: a nested restore restores the outer snapshot.
+    pub(crate) fn restore(self) -> DropoutRestore {
+        DropoutRestore { prev: ACTIVE_DROPOUT.with(|c| c.replace(self.0)) }
+    }
+}
+
+/// RAII guard returned by [`DropoutCtx::restore`].
+pub(crate) struct DropoutRestore {
+    prev: Option<ActiveDropout>,
+}
+
+impl Drop for DropoutRestore {
+    fn drop(&mut self) {
+        ACTIVE_DROPOUT.with(|c| c.set(self.prev));
+    }
+}
+
 /// One adapter: `A` `[r, in]` and `B` `[out, r]` (or `[E, r, in]` and `[E, out, r]` for packed
 /// MoE experts), f32, optional DoRA magnitude/norm state, and its scale.
 #[derive(Clone)]

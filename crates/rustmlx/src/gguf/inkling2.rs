@@ -468,6 +468,7 @@ impl Gguf {
             nemotron_h: None,
             media: None,
             f32_residual: opts.f32_residual,
+            checkpoint_every: 0,
         };
         let mut held = crate::lora::base_arrays(&model);
         if let Some(ik) = &model.inkling2 {

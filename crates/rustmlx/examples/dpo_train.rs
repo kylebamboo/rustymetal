@@ -63,6 +63,11 @@ training & optimiser options:
   --accum N                        Gradient accumulation micro-batches per step (default: 1)
   --seed S                         Philox seed for A init and training dropout (default: 0)
   --low-mem                        Cap Metal buffer pool cache to 256 MiB for memory-constrained Macs
+                                   (also requests --checkpoint-every 1 unless overridden)
+  --grad-checkpoint                Recompute every decoder layer in backward (same as --checkpoint-every 1,
+                                   0-ULP bit-identical; docs/FP_CONTRACT_GRAD_CHECKPOINT.md)
+  --checkpoint-every N             Activation checkpointing interval in decoder layers (0 = off, default;
+                                   1 = every layer, N = one chunk per N layers; overrides --grad-checkpoint/--low-mem)
   --cpu                            Run on CPU reference stream (bit-identical to GPU; skips Metal wired checks)
 
 preflight (peak-memory check before training):
@@ -93,7 +98,7 @@ adapter rank, DoRA, IA3, targets & export options:
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [--raw] [--dora] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [--raw] [--dora] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -135,6 +140,13 @@ fn main() -> Result<()> {
     run_cli(std::env::args().skip(1).collect())
 }
 
+/// Resolve `--checkpoint-every` from the explicit value and the `--grad-checkpoint` / `--low-mem`
+/// defaults (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §6): an explicit `N` (including `0`) always
+/// wins; otherwise `--grad-checkpoint` or `--low-mem` selects `1`; otherwise `0` (off).
+pub fn resolve_checkpoint_every(explicit: Option<usize>, grad_checkpoint: bool, low_mem: bool) -> usize {
+    explicit.unwrap_or(usize::from(grad_checkpoint || low_mem))
+}
+
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
@@ -155,6 +167,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut use_ia3, mut ia3_ffn_spec) = (false, None::<Vec<String>>);
     let (mut rank_set, mut alpha_set, mut dropout_set, mut seed_set) = (false, false, false, false);
     let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
+    let (mut low_mem, mut grad_checkpoint, mut checkpoint_every) = (false, false, None::<usize>);
     let mut seen_flags = Vec::<String>::new();
 
     let mut args = raw_args.into_iter();
@@ -186,6 +199,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--skip-preflight" => skip_preflight = true,
             "--preflight-only" => preflight_only = true,
             "--trace-peak-mem" => trace_peak_mem = true,
+            "--grad-checkpoint" => grad_checkpoint = true,
+            "--checkpoint-every" => checkpoint_every = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--raw" => raw_mode = true,
             "--cache-ref-logprobs" => cache_ref_logprobs = Some(val("a .safetensors file")),
             "--rewrite-ref-logprobs" => rewrite_ref_logprobs = true,
@@ -301,6 +316,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     if rewrite_ref_logprobs && cache_ref_logprobs.is_none() {
         return Err(Error::InvalidArgument("--rewrite-ref-logprobs requires --cache-ref-logprobs <file>".into()));
+    }
+    let checkpoint_every = resolve_checkpoint_every(checkpoint_every, grad_checkpoint, low_mem);
+    if low_mem {
+        rustmlx::alloc::set_max_cached_bytes(256 << 20);
     }
     let dpo_cfg = match loss_kind {
         PreferenceLossKind::Dpo => {
@@ -463,6 +482,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         .filter(|&id| (id as usize) < model.config.vocab_size)
         .unwrap_or(0);
     let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
+    model.checkpoint_every = checkpoint_every;
     let mut trainer = DpoTrainer::new(&model, dpo_cfg, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
     if let Some(cache_path_str) = &cache_ref_logprobs {
         let cache_path = std::path::Path::new(cache_path_str);

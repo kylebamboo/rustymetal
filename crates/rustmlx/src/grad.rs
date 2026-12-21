@@ -125,11 +125,11 @@ pub fn grad(f: impl FnOnce(&[Array]) -> Result<Array>, primals: &[Array]) -> Res
     value_and_grad(f, primals).map(|(_, g)| g)
 }
 
-fn constant(v: f32, dtype: Dtype, device: crate::Device) -> Result<Array> {
+pub(crate) fn constant(v: f32, dtype: Dtype, device: crate::Device) -> Result<Array> {
     Array::scalar(v, device)?.try_astype(dtype)
 }
 
-fn zeros(shape: &[usize], dtype: Dtype, device: crate::Device) -> Result<Array> {
+pub(crate) fn zeros(shape: &[usize], dtype: Dtype, device: crate::Device) -> Result<Array> {
     constant(0.0, dtype, device)?.try_broadcast_to(shape)
 }
 
@@ -506,8 +506,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         }
         Prim::Attention { scale_bits, mask } => {
             let scale = f32::from_bits(scale_bits);
-            let (_, gs) = vjp(|p| Ok(vec![unfused_attention(&p[0], &p[1], &p[2], scale, mask)?]), &inputs[..3], std::slice::from_ref(g))?;
-            gs.into_iter().map(Some).collect()
+            crate::grad_attention::attention_vjp(&inputs[0], &inputs[1], &inputs[2], g, scale, mask)?
         }
         Prim::RelSinkAttention { .. } if inputs[1].dtype() != inputs[0].dtype() => {
             return Err(Error::Unsupported("gradient of relative-sink attention over a 16-bit KV store (an f32 model's default cache, docs/FP_CONTRACT_KV_DTYPE.md): train with hidden_states (no cache) or a cache with store_dtype Some(F32)".into()));

@@ -518,6 +518,7 @@ impl Gguf {
             nemotron_h: None,
             media: None,
             f32_residual: opts.f32_residual,
+            checkpoint_every: 0,
         })
     }
 }

@@ -260,6 +260,7 @@ impl Linear {
 
 /// Token embedding table (dense or quantised); can serve as a tied output projection.
 /// Second field (`f32_out`): when true (`--f32-residual`), widens `F16`/`BF16` gathered rows to `F32`.
+#[derive(Clone)]
 pub struct Embedding(pub(crate) Linear, pub(crate) bool);
 
 impl Embedding {
@@ -291,6 +292,7 @@ impl Embedding {
     }
 }
 
+#[derive(Clone)]
 pub struct RmsNorm {
     pub weight: Array,
     pub eps: f32,
@@ -310,6 +312,7 @@ impl RmsNorm {
     }
 }
 
+#[derive(Clone)]
 pub struct Attention {
     /// q, k and v projections, stacked into one layer when possible (see [`Linear::fuse`]).
     pub qkv: Projections,
@@ -323,11 +326,13 @@ pub struct Attention {
 }
 
 /// A decoder layer's token mixer: softmax attention or Gated DeltaNet.
+#[derive(Clone)]
 pub enum Mixer {
     Attention(Attention),
     Linear(Box<crate::linear::GatedDeltaNet>),
 }
 
+#[derive(Clone)]
 pub struct Mlp {
     /// gate and up projections, stacked when possible.
     pub gate_up: Projections,
@@ -337,6 +342,7 @@ pub struct Mlp {
 /// Several projections of one input: one stacked layer (outputs split as views), grouped
 /// subsets (for mixed-quant GGUFs where e.g. Q/K share Q4_K and V is Q6_K), or separate layers.
 /// All three give 0-ULP identical bits.
+#[derive(Clone)]
 pub enum Projections {
     Fused { layer: Linear, sizes: Vec<usize> },
     Grouped { groups: Vec<(Linear, Vec<(usize, usize)>)>, count: usize },
@@ -558,6 +564,7 @@ impl Mlp {
 }
 
 /// A block's feed-forward layer: the dense MLP, or a sparse mixture of experts.
+#[derive(Clone)]
 pub enum FeedForward {
     Dense(Mlp),
     Moe(Box<crate::moe::SparseMoe>),
@@ -585,6 +592,7 @@ impl FeedForward {
     }
 }
 
+#[derive(Clone)]
 pub struct Block {
     pub mixer: Mixer,
     pub mlp: FeedForward,

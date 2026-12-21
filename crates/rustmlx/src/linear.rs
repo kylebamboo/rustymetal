@@ -15,6 +15,7 @@ pub struct LinearState {
 }
 
 /// One Gated DeltaNet layer (`linear_attn` of a Qwen3.5 decoder layer).
+#[derive(Clone)]
 pub struct GatedDeltaNet {
     /// in_proj_qkv, in_proj_z, in_proj_b, in_proj_a (stacked when possible).
     pub proj: Projections,

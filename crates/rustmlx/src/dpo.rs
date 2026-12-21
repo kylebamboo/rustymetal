@@ -15,6 +15,8 @@ use crate::{Error, Result};
 pub mod chat;
 mod loss;
 pub mod ref_cache;
+#[cfg(test)]
+mod tests;
 mod trainer;
 
 pub use loss::{log_sigmoid_f32, log1mexp_neg_f32, preference_batch_loss, ref_pair_nll_sums};

@@ -367,3 +367,91 @@ fn accumulation_rejects_changed_weights() {
     tr.accumulate(&m, &b).unwrap();
     tr.apply(&mut m).unwrap();
 }
+
+/// Addendum #6 (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §5): gradient accumulation `4x1`
+/// (four `accumulate` calls of one sequence) vs `1x4` (one `accumulate` call of the
+/// four-sequence batch). Equal-length sequences are asserted 0-ULP bit-identical on the **loss**
+/// and within the documented bounded ULP band on the gradients (`GPU == CPU` both schedules);
+/// ragged sequences are asserted against the same bounded band on loss and gradients.
+#[test]
+fn grad_accum_4x1_vs_1x4_equal_length_zero_ulp_and_ragged_bounded_band() {
+    let accum = |k: Kind, dev: Device, seqs: &[(Vec<u32>, Vec<bool>)], split: bool| -> (Array, Vec<Array>) {
+        let mut m = build(k, dev);
+        m.adapter = Some(LoraAdapter::new(&m, all_modules()).unwrap());
+        randomise_b(&mut m, 12, 0.05);
+        let mut tr = LoraTrainer::new(&m, 1e-2, 0.0).unwrap();
+        if split {
+            for (t, mk) in seqs {
+                tr.accumulate(&m, &lora::Batch::single(t, mk).unwrap()).unwrap();
+            }
+        } else {
+            tr.accumulate(&m, &lora::Batch::new(seqs.to_vec(), 0).unwrap()).unwrap();
+        }
+        let (g, l, n) = tr.accumulated().unwrap();
+        assert_eq!(n, seqs.iter().map(|(_, mk)| mk.iter().filter(|&&b| b).count()).sum::<usize>());
+        assert!(g.iter().all(|a| a.to_vec().unwrap().iter().any(|&v| v != 0.0)));
+        (l, g)
+    };
+    let flat = |a: &Array| a.to_vec().unwrap();
+    let snapshot = |l: &Array, g: &[Array]| -> Vec<u32> {
+        let mut snap = bits(l);
+        for a in g {
+            snap.extend(bits(a));
+        }
+        snap
+    };
+    // eps(dt) for F32 (LoRA masters and loss are F32): 2^-23. The pinned band is
+    // `max_abs_diff <= 4 * eps(dt) * max(|x|, |y|)` over the loss and every gradient.
+    let eps = f32::from_bits(0x3400_0000);
+    let check_band = |k: Kind, dev: Device, what: &str, l_split: &Array, g_split: &[Array], l_batch: &Array, g_batch: &[Array]| {
+        let mut max_diff = 0.0f32;
+        let mut max_mag = 0.0f32;
+        let compare = |a: &Array, b: &Array, max_diff: &mut f32, max_mag: &mut f32| {
+            assert_eq!(a.shape(), b.shape(), "{k:?} {dev:?} {what}: shape");
+            for (x, y) in flat(a).into_iter().zip(flat(b)) {
+                assert!(x.is_finite() && y.is_finite(), "{k:?} {dev:?} {what}: non-finite");
+                *max_diff = (*max_diff).max((x - y).abs());
+                *max_mag = (*max_mag).max(x.abs().max(y.abs()));
+            }
+        };
+        compare(l_split, l_batch, &mut max_diff, &mut max_mag);
+        for (a, b) in g_split.iter().zip(g_batch) {
+            compare(a, b, &mut max_diff, &mut max_mag);
+        }
+        let band = 4.0 * eps * max_mag;
+        assert!(
+            max_diff <= band,
+            "{k:?} {dev:?}: {what} 4x1 vs 1x4 max_abs_diff {max_diff:e} > band {band:e} (ratio {:.3})",
+            max_diff / band
+        );
+    };
+
+    // Equal-length sequences: loss is 0-ULP bit-identical (same target row order and 128-row
+    // chunk boundaries); gradients are within the documented band (the `Prim::Matmul` backward
+    // reduces `dW = a^T g` over all `M = 4w` rows in one kernel for `1x4` vs four `w`-row kernels
+    // summed in accumulation order). Both schedules are also `GPU == CPU` bit-identical.
+    for k in [Kind::DenseF32, Kind::Mlx4] {
+        let seqs = ragged(&[17, 17, 17, 17]);
+        let mut per_dev = vec![];
+        for dev in [Device::Gpu, Device::Cpu] {
+            let (l_split, g_split) = accum(k, dev, &seqs, true);
+            let (l_batch, g_batch) = accum(k, dev, &seqs, false);
+            assert_eq!(bits(&l_split), bits(&l_batch), "{k:?} {dev:?}: equal-length 4x1 loss != 1x4 (0-ULP)");
+            check_band(k, dev, "equal-length", &l_split, &g_split, &l_batch, &g_batch);
+            per_dev.push((snapshot(&l_split, &g_split), snapshot(&l_batch, &g_batch)));
+        }
+        assert_eq!(per_dev[0].0, per_dev[1].0, "{k:?}: equal-length 4x1 GPU != CPU");
+        assert_eq!(per_dev[0].1, per_dev[1].1, "{k:?}: equal-length 1x4 GPU != CPU");
+    }
+
+    // Ragged sequences: documented bounded ULP band on loss and every gradient (never 0-ULP),
+    // both dtypes, GPU and CPU.
+    let seqs = ragged(&[14, 9, 17, 6]);
+    for k in [Kind::DenseF32, Kind::Mlx4] {
+        for dev in [Device::Gpu, Device::Cpu] {
+            let (l_split, g_split) = accum(k, dev, &seqs, true);
+            let (l_batch, g_batch) = accum(k, dev, &seqs, false);
+            check_band(k, dev, "ragged", &l_split, &g_split, &l_batch, &g_batch);
+        }
+    }
+}

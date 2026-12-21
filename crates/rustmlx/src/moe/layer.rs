@@ -60,6 +60,7 @@ fn lookup_router_shared_gate(router: &Linear, gate: &Linear) -> Option<Linear> {
 
 /// One projection of every expert, packed: dense [E, N, K], MLX-quantised, or GGUF
 /// block-quantised (an `ffn_*_exps` tensor).
+#[derive(Clone)]
 pub enum Experts {
     Dense { w: Array },
     Quantized { wq: Array, scales: Array, biases: Array, group: usize, bits: u32 },
@@ -237,6 +238,7 @@ impl Experts {
 
 /// Shared expert added once after the routed combine: `sigmoid(gate(x)) * mlp(x)` on Qwen2-MoE
 /// / Qwen3.5-MoE / Qwen4, or ungated `mlp(x)` when `gate` is `None` (Llama 4).
+#[derive(Clone)]
 pub struct SharedExpert {
     pub mlp: Mlp,
     /// Optional `shared_expert_gate`, `[1, D]`.
@@ -354,6 +356,7 @@ impl MoeConfig {
 }
 
 /// A sparse MoE feed-forward layer (Qwen3-MoE; Qwen2-MoE with its shared expert).
+#[derive(Clone)]
 pub struct SparseMoe {
     /// Router `gate`: [E, D].
     pub router: Linear,

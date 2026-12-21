@@ -6,7 +6,7 @@ mod layer;
 
 pub use layer::LoraLayer;
 pub(crate) use install::SuspendedRef;
-pub(crate) use layer::{adapt_all, adapt_gathered_all};
+pub(crate) use layer::{adapt_all, adapt_gathered_all, DropoutCtx};
 pub(super) use install::{attached_has_installed, is_installed};
 pub(super) use layer::DropoutSlot;
 
@@ -196,6 +196,61 @@ impl LoraAdapter {
         }
         out.extend(self.saved.iter().map(|s| s.master.clone()));
         out
+    }
+
+    /// The trainable leaf arrays used inside decoder layers `[lo, hi)`, matching the leaf order
+    /// of [`LoraAdapter::params`] (per block, `Module::index` order: `ia3_l` or `a`, `b`[,
+    /// `dora.m`]) followed by the layer-indexed `modules_to_save` model weights. These are the
+    /// custom-VJP inputs of a checkpointed chunk (docs/FP_CONTRACT_GRAD_CHECKPOINT.md §1).
+    pub(crate) fn chunk_leaves(&self, model: &LlamaModel, lo: usize, hi: usize) -> Result<Vec<Array>> {
+        let mut out = Vec::new();
+        for slots in self.layers.get(lo..hi.min(self.layers.len())).unwrap_or(&[]) {
+            for l in slots.iter().flatten() {
+                if let Some(ia3_st) = &l.ia3 {
+                    out.push(ia3_st.l.clone());
+                } else {
+                    out.push(l.a.clone());
+                    out.push(l.b.clone());
+                    if let Some(d) = &l.dora {
+                        out.push(d.m.clone());
+                    }
+                }
+            }
+        }
+        for s in &self.saved {
+            let layer = match s.kind {
+                SavedKind::InputNorm(i) | SavedKind::PostAttnNorm(i) | SavedKind::QNorm(i) | SavedKind::KNorm(i) => i,
+                SavedKind::FinalNorm | SavedKind::LmHead => continue,
+            };
+            if layer >= lo && layer < hi {
+                out.push(s.kind.model_weight(model)?.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// A detached replica of this adapter for activation-checkpoint recompute: same adapter id,
+    /// dropout slots, parameters, scales, and saved records, with fresh `-B` caches. Unlike
+    /// [`Clone`] it is not a new adapter identity and changes no installation state
+    /// (docs/FP_CONTRACT_GRAD_CHECKPOINT.md §1).
+    pub(crate) fn replay_snapshot(&self) -> LoraAdapter {
+        let layers = self
+            .layers
+            .iter()
+            .map(|slots| {
+                slots.clone().map(|opt| {
+                    opt.map(|l| LoraLayer::build(l.a.clone(), l.b.clone(), l.scale, l.slot, l.dora.clone(), l.ia3.clone()))
+                })
+            })
+            .collect();
+        LoraAdapter {
+            config: self.config.clone(),
+            ia3_cfg: self.ia3_cfg.clone(),
+            layers,
+            saved: self.saved.clone(),
+            prefix: self.prefix.clone(),
+            id: self.id,
+        }
     }
 
     /// All resident arrays owned by this adapter (trainable parameters, detached DoRA norms,

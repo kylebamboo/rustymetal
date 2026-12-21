@@ -500,6 +500,7 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
         matmul_impl: crate::MatmulImpl::Exact,
         exec_mode: crate::ExecMode::Exact,
         install_in_progress: false,
+        checkpoint_every: 0,
         steer: None,
         decoder_prefix: p,
         lm_head_prefix,

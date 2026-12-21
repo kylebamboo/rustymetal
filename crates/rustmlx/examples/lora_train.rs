@@ -6,7 +6,7 @@
 //! cargo run --release -p rustmlx --example lora_train -- [--cpu] [--steps N] [--lr X] [--rank R]
 //!     [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...]
 //!     [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp]
-//!     [--linear-attn] [--rslora] [--peft-experts] [--save-merged DIR] [--merged-dtype bf16|f16|f32]
+//!     [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32]
 //!     [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] --out <adapter-dir> <model>
 //!
 //! By default adapts attention and FFN (`all-linear`) on dense and hybrid models, and
@@ -55,7 +55,7 @@ const BUILTIN: [(&str, &str); 3] = [
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lora_train [--cpu] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: lora_train [--cpu] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -119,6 +119,11 @@ training & optimiser options:
   --accum N                        Gradient accumulation micro-batches per step (default: 1)
   --seed S                         Philox seed for A init and training dropout (default: 0)
   --low-mem                        Cap Metal buffer pool cache to 256 MiB for memory-constrained Macs
+                                   (also requests --checkpoint-every 1 unless overridden)
+  --grad-checkpoint                Recompute every decoder layer in backward (same as --checkpoint-every 1,
+                                   0-ULP bit-identical; docs/FP_CONTRACT_GRAD_CHECKPOINT.md)
+  --checkpoint-every N             Activation checkpointing interval in decoder layers (0 = off, default;
+                                   1 = every layer, N = one chunk per N layers; overrides --grad-checkpoint/--low-mem)
   --cpu                            Run on CPU reference stream (bit-identical to GPU; skips Metal wired checks)
 
 preflight (peak-memory check before training):
@@ -154,6 +159,13 @@ examples:
   rustmlx lora-train --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out adapter model.gguf
   rustmlx lora-train --rank 16 --alpha 32 --lr 2e-4 --steps 100 --data train.jsonl --out adapter --save-merged merged bf16-dir";
 
+/// Resolve `--checkpoint-every` from the explicit value and the `--grad-checkpoint` / `--low-mem`
+/// defaults (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §6): an explicit `N` (including `0`) always
+/// wins; otherwise `--grad-checkpoint` or `--low-mem` selects `1`; otherwise `0` (off).
+pub fn resolve_checkpoint_every(explicit: Option<usize>, grad_checkpoint: bool, low_mem: bool) -> usize {
+    explicit.unwrap_or(usize::from(grad_checkpoint || low_mem))
+}
+
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
@@ -169,6 +181,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut peft_experts, mut save_merged, mut merged_dtype) = (false, None::<String>, None);
     let (mut use_ia3, mut ia3_ffn_spec, mut low_mem) = (false, None::<Vec<String>>, false);
     let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
+    let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
     let mut seen_flags = Vec::<String>::new();
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
@@ -199,6 +212,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--skip-preflight" => skip_preflight = true,
             "--preflight-only" => preflight_only = true,
             "--trace-peak-mem" => trace_peak_mem = true,
+            "--grad-checkpoint" => grad_checkpoint = true,
+            "--checkpoint-every" => checkpoint_every = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--mlp" => mlp = true,
             "--linear-attn" => linear_attn = true,
             "--rslora" => cfg.use_rslora = true,
@@ -278,6 +293,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         eprintln!("--targets cannot be combined with --mlp or --linear-attn");
         usage();
     }
+    let checkpoint_every = resolve_checkpoint_every(checkpoint_every, grad_checkpoint, low_mem);
     // PEFT tools resolve the base model from the adapter config: record what was trained on
     if low_mem {
         rustmlx::alloc::set_max_cached_bytes(256 << 20);
@@ -436,6 +452,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         eprintln!("note: saving packed 3-D switch_mlp MoE expert adapters (pass --peft-experts for 2-D PEFT/Unsloth per-expert keys, or --targets attn)");
     }
     let sched = LrSchedule::new(sched_kind, lr, min_lr, warmup_steps, steps)?;
+    model.checkpoint_every = checkpoint_every;
     model.adapter = Some(adapter);
     let mut trainer = LoraTrainer::new(&model, lr, 0.0)?.with_loraplus(&model, loraplus_lr_ratio)?;
     // pad with the tokenizer's end-of-text token if it has one (any valid id works: pads are

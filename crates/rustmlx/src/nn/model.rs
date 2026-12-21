@@ -60,6 +60,10 @@ pub struct LlamaModel {
     pub nanbeige: Option<crate::nanbeige::NanbeigeLoop>,
     /// Opt-in `--f32-residual` GGUF inference mode (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
     pub(crate) f32_residual: bool,
+    /// Per-`N`-layer activation checkpointing interval for training forwards (`0` = disabled;
+    /// `1`/`N` = recompute every `N` decoder layers in backward, 0-ULP vs `0`,
+    /// `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
+    pub checkpoint_every: usize,
     /// Images this model can take as media token ids (`crate::vision::media`; set with a
     /// vision projector, `--mmproj`).
     pub media: Option<std::sync::Arc<crate::vision::media::MediaStore>>,
@@ -264,6 +268,7 @@ impl LlamaModel {
             nanbeige: None,
             media: None,
             f32_residual: false,
+            checkpoint_every: 0,
         })
     }
 
@@ -567,6 +572,11 @@ impl LlamaModel {
         let mask = AttnMask::Causal { offset: off32, window: self.swa_window()? };
         let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
         let q_temp = super::attn_temp_scale_array(c.attn_temp_scale, offset, t, x.dtype(), dev)?;
+        steer::check(&self.steer, n, b)?;
+        if cache.is_none() && self.nanbeige.is_none() && n == self.layers.len() && crate::checkpoint::enabled(self) {
+            let genv = crate::checkpoint::GenericEnv { b, t, offset, end: end as usize, cos, sin, scale, mask, q_temp };
+            return crate::checkpoint::hidden_generic(self, x, &genv, n);
+        }
         // new per-layer keys/values, committed to `cache` only if this whole graph is built (a
         // chunked `forward` rolls back its earlier chunks if a later one fails)
         let cap_steps = cache.as_deref().is_some_and(|c| c.capture_spec_steps && t > 1);
@@ -579,7 +589,6 @@ impl LlamaModel {
         };
         let mut spec_lazy: Vec<Array> = Vec::new();
         let mut all_lin_lazy = true;
-        steer::check(&self.steer, n, b)?;
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
         for i in 0..n {
             let layer = &self.layers[i % self.layers.len()];
