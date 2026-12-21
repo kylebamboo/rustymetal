@@ -104,6 +104,14 @@ impl<'a> PagedWriteTx<'a> {
             ));
         }
         if self.t > 0 || !self.cow_new.is_empty() {
+            for l in 0..self.pool.layers {
+                if !self.pool.k_pool[l].donatable(2, 1) || !self.pool.v_pool[l].donatable(2, 1) {
+                    return Err(Error::InvalidArgument(
+                        "PagedWriteTx: cannot mutate pool in place while external references to k_pool/v_pool are live"
+                            .into(),
+                    ));
+                }
+            }
             let mut refs: Vec<&Array> = Vec::with_capacity(self.pool.layers * 2);
             for l in 0..self.pool.layers {
                 refs.push(&self.pending_k[l]);
@@ -184,8 +192,8 @@ impl PagedKvPool {
         Ok(PagedKvPool { layers, hkv, head_dim, block_size, dtype, device, alloc, k_pool, v_pool })
     }
 
-    /// Check that `model` and `cfg` are eligible for [`PagedKvPool`] (stateless GQA, full-mode
-    /// non-quantised KV). Fails closed with pinned [`Error::Unsupported`] diagnostics.
+    /// Check that `model` and `cfg` are eligible for [`PagedKvPool`] (stateless uniform full-causal
+    /// GQA, full-mode non-quantised KV). Fails closed with pinned [`Error::Unsupported`] diagnostics.
     pub fn check_eligible(model: &crate::nn::LlamaModel, cfg: &super::KvCacheConfig) -> Result<()> {
         let has_recurrent = model.qwen4.is_some()
             || model.inkling2.is_some()
@@ -197,7 +205,15 @@ impl PagedKvPool {
                 "paged_kv: model has recurrent state; paged KV is not supported".into(),
             ));
         }
-        if cfg.window.is_some() || cfg.sinks > 0 || cfg.quant.is_some() {
+        let non_full_model = model.config.sliding_window.is_some()
+            || model.config.layer_attn.is_some()
+            || model.gpt_oss.is_some()
+            || model.gemma4.is_some()
+            || model.muse.is_some()
+            || model.deepseek2.is_some()
+            || model.nanbeige.is_some()
+            || model.llama4.as_ref().is_some_and(|l4| l4.config.attn_chunk_size > 0);
+        if non_full_model || cfg.window.is_some() || cfg.sinks > 0 || cfg.quant.is_some() {
             return Err(Error::Unsupported(
                 "paged_kv: only full-mode non-quantised KV is supported".into(),
             ));
@@ -206,6 +222,10 @@ impl PagedKvPool {
     }
 
     /// Check that an existing [`super::KvCache`] is eligible for paged KV.
+    ///
+    /// Note: callers holding a [`crate::nn::LlamaModel`] must also call [`Self::check_eligible`]
+    /// to reject model-level sliding-window, MLA, or non-uniform attention layouts before any
+    /// tokens have populated `cache`.
     pub fn check_cache_eligible(cache: &super::KvCache) -> Result<()> {
         if cache.has_recurrent_state() {
             return Err(Error::Unsupported(
@@ -213,7 +233,11 @@ impl PagedKvPool {
             ));
         }
         let cfg = cache.config();
-        if cfg.window.is_some() || cfg.sinks > 0 || cfg.quant.is_some() {
+        if cache.mla_kv.iter().any(Option::is_some)
+            || cfg.window.is_some()
+            || cfg.sinks > 0
+            || cfg.quant.is_some()
+        {
             return Err(Error::Unsupported(
                 "paged_kv: only full-mode non-quantised KV is supported".into(),
             ));

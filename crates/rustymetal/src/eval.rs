@@ -213,6 +213,7 @@ fn run_submit(
     let ctx = match ctx { Some(c) => c, None => crate::context()? };
     // Storage for nodes computed during this eval but not yet committed to Ready.
     let mut resolved: Resolved = HashMap::default();
+    let mut donated_pools: HashSet<*const Storage> = HashSet::new();
     let mut batch = GpuBatch::new();
 
     // Fusion plan (`plan::regions`): regions run as one generated dispatch at their first member
@@ -278,10 +279,33 @@ fn run_submit(
                 // Ready state + `ins` here (any view, other array or pending GPU use adds more)
                 // (a donation must be idempotent: a failed eval's nodes stay pending and may run
                 // again. write_slice is; an in-place GatedDeltaRule would apply its tokens twice)
-                let donate = (matches!(prim, Prim::PagedKvWrite { .. } | Prim::PagedKvCopyBlock { .. })
-                    && inputs[0].offset() == 0
-                    && inputs[0].is_row_major())
-                    || (matches!(prim, Prim::WriteSlice { .. }) && inputs[0].donatable(2, 2) && !batch.binds(&ins[0]));
+                let donate = match prim {
+                    Prim::PagedKvWrite { .. } | Prim::PagedKvCopyBlock { .. } => {
+                        let pool_ptr = Arc::as_ptr(&ins[0]);
+                        let shape_ok = inputs[0].offset() == 0 && inputs[0].is_row_major();
+                        let node_refs = Arc::strong_count(&inputs[0].0);
+                        if donated_pools.contains(&pool_ptr) {
+                            let unaliased = match &*inputs[0].0.state() {
+                                State::Pending { .. } => node_refs <= 3,
+                                State::Ready(_) => node_refs == 2,
+                            };
+                            shape_ok && unaliased
+                        } else {
+                            let ready_unaliased = matches!(
+                                &*inputs[0].0.state(),
+                                State::Ready(st) if Arc::strong_count(st) == 2
+                            );
+                            if shape_ok && !batch.binds(&ins[0]) && node_refs <= 3 && ready_unaliased {
+                                donated_pools.insert(pool_ptr);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                    Prim::WriteSlice { .. } => inputs[0].donatable(2, 2) && !batch.binds(&ins[0]),
+                    _ => false,
+                };
                 let out = if donate {
                     IN_PLACE_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     ins[0].clone()

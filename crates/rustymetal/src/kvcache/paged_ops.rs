@@ -19,9 +19,16 @@ fn read_ready_u32(a: &Array, what: &str) -> Result<Vec<u32>> {
     let st = a
         .storage()
         .ok_or_else(|| Error::InvalidArgument(format!("kv_attention_paged: {what} must be evaluated")))?;
-    let c = a.try_contiguous()?;
-    let st = c.storage().unwrap_or(st);
-    st.read_bits_range(Dtype::U32, c.offset(), c.offset() + c.size())
+    if a.size() == 0 {
+        return Ok(Vec::new());
+    }
+    if a.is_row_major() {
+        return st.read_bits_range(Dtype::U32, a.offset(), a.offset() + a.size());
+    }
+    let data = bits_of(&st, a)?;
+    Ok((0..a.size())
+        .map(|i| data[crate::layout::strided_offset(i, a.shape(), a.strides(), a.offset())])
+        .collect())
 }
 
 impl Array {
@@ -41,7 +48,11 @@ impl Array {
                 "paged_kv_copy_block: invalid blocks src={src_blk} dst={dst_blk} (num_blocks={num_blocks})"
             )));
         }
-        u32_of(ps[1] * ps[2] * ps[3], "paged kv block elements")?;
+        let blk_elems = ps[1].saturating_mul(ps[2]).saturating_mul(ps[3]);
+        if blk_elems == 0 {
+            return Err(invalid("paged_kv_copy_block: block element count must be non-zero".into()));
+        }
+        u32_of(blk_elems, "paged kv block elements")?;
         Array::op(
             Prim::PagedKvCopyBlock { src_blk, dst_blk },
             pool.dtype(),
@@ -97,6 +108,7 @@ impl Array {
         let end = start_pos
             .checked_add(t)
             .ok_or_else(|| invalid("paged_kv_write: token length overflow".into()))?;
+        u32_of(end, "paged kv end_pos")?;
         let need_blks = end.div_ceil(block_size) - (start_pos / block_size);
         if block_ids.size() < need_blks {
             return Err(invalid(format!(
@@ -118,6 +130,7 @@ impl Array {
     /// `[num_blocks, Hkv, block_size, D]` indexed by `block_table` (`U32 [B, max_blocks]`),
     /// `seq_lens` (`U32 [B]`), and `offsets` (`U32 [B]`).
     ///
+    /// Requires uniform full-causal GQA (`H` a positive multiple of `Hkv`, no sliding window, sinks, or quantisation).
     /// Strictly bounds `j < min(offsets[s] + i + 1, seq_lens[s])` and `phys < num_blocks`
     /// (Invariant I1: stale tail rows are never read); 0-ULP GPU == CPU == contiguous
     /// [`Array::try_kv_attention`] in full mode.
@@ -143,6 +156,7 @@ impl Array {
             && seq_lens.ndim() == 1
             && offsets.ndim() == 1
             && qs[0] > 0
+            && qs[1] > 0
             && qs[2] > 0
             && ks[0] > 0
             && ks[1] > 0
@@ -303,6 +317,12 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             for s in 0..b {
                 let len = sl_vec[s] as usize;
                 let n_blks = len.div_ceil(bs);
+                if n_blks > max_blocks {
+                    return Err(Error::InvalidArgument(format!(
+                        "paged_kv: seq.len {len} exceeds blocks*block_size {}",
+                        max_blocks.saturating_mul(bs)
+                    )));
+                }
                 for bi in 0..n_blks {
                     let phys = bt_vec[s * max_blocks + bi];
                     if (phys as usize) >= num_blocks {
