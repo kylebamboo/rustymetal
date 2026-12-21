@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Repeatable rustmlx vs llama.cpp benchmark matrix (docs/PERFORMANCE_MATRIX.md). Python stdlib only.
 
-  scripts/bench_matrix.py rx    <model> [--kv-dtype f16] [--commit REV] [--reps 3] [--out DIR]   # examples/bench_matrix
+  scripts/bench_matrix.py rx    <model> [--kv-dtype auto] [--commit REV] [--reps 3] [--out DIR]   # examples/bench_matrix
   scripts/bench_matrix.py llama <model> [--reps 3] [--out DIR]                     # llama-bench
   scripts/bench_matrix.py table [--out DIR] [--after DIR2]                         # markdown from the JSON
   scripts/bench_matrix.py spec  <model> [--out DIR]                                # serve n-gram on/off
@@ -9,7 +9,8 @@
 Both engines also take `--prefill 512` / `--decode 64,8192` to shorten the matrix (tables and ratios show only the lengths that ran).
 <model> is a key of MODELS or a .gguf path (the first shard of a split file). Both engines run the
 same lengths: prefill at 512 and 4096 tokens, decode of 256 greedy tokens after 64, 8192 and 32768
-tokens of context, flash attention, f16 K/V. Environment: LLAMA_BENCH (llama-bench binary),
+tokens of context, flash attention, K/V `auto` (f16 under f32 activations, the activation dtype for 16-bit models).
+Environment: LLAMA_BENCH (llama-bench binary),
 RUSTMLX_BIN (target/release/examples/bench_matrix), BENCH_LOCK_DIR (required for a model above
 10 GB: the mkdir lock directory shared with every other big-model job on the machine, for example
 /tmp/bigmem.lock; it is held for each batch and only ever removed by its owner, a stale one is reported,
@@ -163,6 +164,20 @@ def swap_gb():
     return float(m[1]) / (1e3 if m[2] == "M" else 1.0)
 
 
+TIME_FOOTER = re.compile(r"^\s*\d+\.\d+\s+real\s+\d+\.\d+\s+user\s+\d+\.\d+\s+sys\s*$")
+
+
+def error_text(stderr):
+    """`stderr` without the `/usr/bin/time -l` stats footer, which macOS appends after the child's
+    own stderr (the `real user sys` line followed by `count  resource` lines). Truncating raw
+    stderr kept only that footer, hiding the process's own error message."""
+    lines = stderr.splitlines()
+    for i, line in enumerate(lines):
+        if TIME_FOOTER.match(line):
+            return "\n".join(lines[:i]).rstrip()
+    return stderr.rstrip()
+
+
 def timed(cmd):
     """Run under /usr/bin/time -l (in its own process group); return stdout and the peak memory
     footprint in GB. A run that pushes swap above 30 GB (a model too big for the free memory) is
@@ -186,7 +201,7 @@ def timed(cmd):
     stdout, stderr = out if len(out) == 2 else ("", "")
     m = re.search(r"(\d+)\s+peak memory footprint", stderr)
     if p.returncode:
-        sys.exit(f"{cmd[0]} failed ({p.returncode}):\n{stderr[-1500:]}")
+        sys.exit(f"{cmd[0]} failed ({p.returncode}):\n{error_text(stderr)[-1500:]}")
     return stdout, int(m[1]) / 1e9 if m else None
 
 
@@ -223,6 +238,12 @@ def machine(commit=None):
             "date": time.strftime("%F %T"), "loadavg": os.getloadavg()[0], "rustmlx": commit or commit_of(RX)}
 
 
+def rx_key(kv):
+    """Result-file engine key of a rustmlx run: `rx` for the default `f16` and for `auto` (the
+    one rustmlx row per model; the resolved dtype is recorded in the JSON), else `rx-<kv>`."""
+    return "rx" if kv in ("f16", "auto") else "rx-" + kv
+
+
 def cmd_rx(model, reps, kv, out, attn="flash", commit=None):
     p, name = path_of(model), key_of(model)
     argv = [RX, p, "--prefill", ",".join(map(str, PREFILL)), "--decode", ",".join(map(str, DECODE)),
@@ -236,6 +257,8 @@ def cmd_rx(model, reps, kv, out, attn="flash", commit=None):
             continue
         if kv_["kind"] == "load":
             res["load_s"] = float(kv_["secs"])
+            if "kv_dtype" in kv_:
+                res["kv_dtype_resolved"] = kv_["kv_dtype"]
         elif kv_["kind"] in ("pp", "tg"):
             res[kv_["kind"]].setdefault(kv_["ctx"], []).append(float(kv_["tps"]))
             if kv_["kind"] == "tg":
@@ -248,7 +271,7 @@ def cmd_rx(model, reps, kv, out, attn="flash", commit=None):
     for k in ("pp", "tg", "pp_at_depth", "first_step_ms", "first_step_peak_gb"):
         res[k] = {c: summary(v) for c, v in res[k].items()}
     res.update(footprint_gb=foot, argv=argv[1:], attn=attn, kv=kv, size_gb=size_gb(p), commit=commit)
-    save(out, name, "rx" + ("" if kv == "f16" else "-" + kv), res)
+    save(out, name, rx_key(kv), res)
     print(json.dumps({k: res[k] for k in ("load_s", "footprint_gb")}), {k: {c: round(v["median"], 1) for c, v in res[k].items()} for k in ("pp", "tg")})
 
 
@@ -372,7 +395,7 @@ def cmd_spec(model, reps, out):
     for mode, flag in (("off", "--no-spec-ngram"), ("on", "--spec-ngram")):
         with Batch(f"{name} serve ngram {mode}", size_gb(p)):
             srv = subprocess.Popen([os.path.join(ROOT, "target/release/rustmlx"), "serve", "-m", p, "-p", str(port), "-np", "1",
-                                    "-c", "8192", "--attn", "flash", "--kv-dtype", "f16", "--metrics", flag, "--no-mtp"],
+                                    "-c", "8192", "--attn", "flash", "--metrics", flag, "--no-mtp"],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 for _ in range(600):
@@ -423,7 +446,7 @@ def main():
     if len(a) < 2:
         sys.exit(__doc__)
     if a[0] == "rx":
-        cmd_rx(a[1], reps, opt("--kv-dtype", "f16"), out, opt("--attn", "flash"), opt("--commit", None))
+        cmd_rx(a[1], reps, opt("--kv-dtype", "auto"), out, opt("--attn", "flash"), opt("--commit", None))
     elif a[0] == "llama":
         cmd_llama(a[1], reps, out)
     else:
