@@ -4,9 +4,11 @@
 //! several context depths, each repeated, one `RESULT` line per repetition.
 //!
 //! cargo run --release -p rustmlx --example bench_matrix -- <file.gguf> [--prefill 512,4096]
-//!     [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash] [--kv-dtype f16|bf16|f32]
+//!     [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash] [--kv-dtype f16|bf16|f32|auto]
 //!     [--chunk 2048] [--reserve] [--profile]
 //!
+//! `--kv-dtype auto` resolves to the model's activation dtype when that is 16-bit (f16 or bf16),
+//! else f16; the load line reports the resolved dtype as `kv_dtype=`.
 //! `--reserve` reserves each decode repetition's final length (prompt + first step + `--steps`) on its cache before the
 //! prompt, as `generate` and `serve` do: the first step then never grows the cache.
 //!
@@ -27,10 +29,25 @@
 //! by the script): its shader pipelines compile on first use.
 
 use rustmlx::kvcache::{KvCacheConfig, KvUse};
-use rustmlx::{Device, Result, alloc};
+use rustmlx::{Device, Dtype, Result, alloc};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench_matrix <file.gguf> [--prefill 512,4096] [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash] [--kv-dtype f16|bf16|f32] [--chunk 2048] [--reserve] [--profile]";
+const USAGE: &str = "usage: bench_matrix <file.gguf> [--prefill 512,4096] [--decode 64,8192,32768] [--steps 256] [--reps 3] [--attn exact|flash] [--kv-dtype f16|bf16|f32|auto] [--chunk 2048] [--reserve] [--profile]";
+
+/// The store dtype `--kv-dtype auto` resolves to: a 16-bit activation dtype itself (`f16` or
+/// `bf16`), else `f16` (the dtype every f32-activation benchmark ran with).
+pub fn auto_kv_dtype(act: Dtype) -> Dtype {
+    if matches!(act, Dtype::F16 | Dtype::BF16) {
+        act
+    } else {
+        Dtype::F16
+    }
+}
+
+/// The `RESULT kind=load` line: load time and the resolved KV store dtype (`default` if none).
+pub fn load_result(secs: f64, store_dtype: Option<Dtype>) -> String {
+    format!("RESULT kind=load secs={secs:.2} kv_dtype={}", store_dtype.map(|d| d.name()).unwrap_or("default"))
+}
 
 #[allow(dead_code)]
 fn main() -> Result<()> {
@@ -58,6 +75,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let (mut prefill, mut decode, mut steps, mut reps) = (vec![512, 4096], vec![64, 8192, 32768], 256usize, 3usize);
     let (mut attn, mut chunk) = (rustmlx::AttnImpl::Exact, 2048usize);
     let mut kv = KvCacheConfig::default();
+    let mut kv_auto = false;
     let mut path = None;
     let mut reserve = false;
     let profile = args.iter().any(|a| a == "--profile");
@@ -73,7 +91,13 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--profile" => {}
             "--reserve" => reserve = true,
             "--attn" => attn = val().parse().unwrap_or_else(|_| usage()),
-            "--kv-dtype" => kv.store_dtype = rustmlx::kvcache::parse_kv_dtype(&val()).unwrap_or_else(|_| usage()),
+            "--kv-dtype" => {
+                let v = val();
+                kv_auto = v == "auto";
+                if !kv_auto {
+                    kv.store_dtype = rustmlx::kvcache::parse_kv_dtype(&v).unwrap_or_else(|_| usage());
+                }
+            }
             _ if a.starts_with("--") => usage(),
             _ => path = Some(a.clone()),
         }
@@ -86,7 +110,10 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let mut m = g.load_model_with(rustmlx::gguf::GgufLoadOptions { f32_residual: false, skip_mtp: true })?;
     m.attn_impl = attn;
     m.exec_mode = rustmlx::ExecMode::Fast;
-    println!("RESULT kind=load secs={:.2}", t.elapsed().as_secs_f64());
+    if kv_auto {
+        kv.store_dtype = Some(auto_kv_dtype(m.activation_dtype()));
+    }
+    println!("{}", load_result(t.elapsed().as_secs_f64(), kv.store_dtype));
     let weights = m.weight_bytes();
     let vocab = m.config.vocab_size.max(1) as u32;
     let longest = prefill.iter().chain(&decode).copied().max().unwrap_or(0);
