@@ -12,8 +12,10 @@ and [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes"; YaRN in [FP_CONTRACT_ROPE
 - **YaRN** for 64k and 128k (beyond the native 32k): factor 4 over an original 32768, in both engines.
   - Ours: `long_context --yarn 4` sets the `rope_scaling` a Qwen3 `config.json` would carry
     (`rope_type yarn, factor 4, original_max_position_embeddings 32768`; beta 32/1, attention factor
-    `0.1 ln 4 + 1`) through `rope::scaling_from_config`. GGUF files refuse RoPE scaling at load, so the
-    example sets `LlamaModel::config.rope_scaling` after loading.
+    `0.1 ln 4 + 1`) through `rope::scaling_from_config`. A GGUF file with YaRN metadata loads its own
+    scaling only for `llama`, `deepseek2`, `glm5next`, `gpt-oss` and `qwen3` ([FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md));
+    the Qwen3-8B Q4_K_M file measured here carries no scaling keys, so the example sets
+    `LlamaModel::config.rope_scaling` after loading.
   - llama.cpp: `--rope-scaling yarn --rope-scale 4 --yarn-orig-ctx 32768`.
   - 8k and 32k run without scaling.
 - **Machine:** M3 Ultra (Mac15,14), 96 GiB (103.1 GB), macOS 27.2.1. Metal's recommended working set is

@@ -78,7 +78,7 @@ footprint is not comparable (it maps the weights).
 | Qwen3-8B NVFP4, bf16 activations | 12.3519 | 12.371432 | 0.000838 | 98.203 | 12.365845 | 0.000699 | 98.203 |
 | Qwen3-8B NVFP4, `--f32-residual` | 12.3519 | 12.352072 | 0.000003 | 99.869 | 12.351841 | 0.000002 | 99.967 |
 | Qwen3.5-0.8B Q1_0 (`WariHima/Qwen3.5-0.8B-Q1_0-GGUF`; PPL 1.1e7: a 1-bit 0.8B) | 11246702.5 | 11245361.0 | 0.000002 | 99.837 | 11244026.1 | 0.000001 | 99.902 |
-| Ternary-Bonsai 1.7B Q2_0 g64 (`prism-ml`, rope `yarn` patched to `none` in a copy for both engines) | 22.6093 | 22.608619 | 0.000001 | 100.000 | 22.608828 | 0.000000 | 99.967 |
+| Ternary-Bonsai 1.7B Q2_0 g64 (`prism-ml`; measured with rope `yarn` patched to `none` in a copy for both engines; the file's own Qwen3 `yarn` metadata now loads) | 22.6093 | 22.608619 | 0.000001 | 100.000 | 22.608828 | 0.000000 | 99.967 |
 | AitherBits 4B v2 PTQ1_0 (Qwen3.5, `Aitherium`; PPL 2.8e4) | 28013.0 | 28014.43 | 0.000009 | 99.902 | 28017.31 | 0.000016 | 99.641 |
 | Muse 1.5 Q4_0 (planar rows) | 6.2400 | 6.240038 | 0.000002 | 99.935 | - | - | - |
 | Muse 1.5 Q4_0 (pair-interleaved rows) | 6.2400 | 6.240038 | 0.000002 | 99.935 | - | - | - |
@@ -97,8 +97,9 @@ four match. The Qwen3-8B NVFP4 file has a BF16 embedding, so the engine runs bf1
 KLD 7e-4 to 8e-4 against llama.cpp's f32 activations (as gpt-oss MXFP4's 6.8e-4), and with `--f32-residual` the NVFP4 file is at 2e-6 / 3e-6
 (llama.cpp's own CPU backend against its Metal one: 3e-6). The three 2-bit-and-below files are models of 1 to 2 bits, so their PPL is not
 informative; their KLD against the reference is. Not run: Q2_0 / PTQ1_0 files with `prism.hadamard.*` metadata (Ternary-Bonsai-2-4B, tritfold-0.6B:
-the loader refuses them, see QUANT_LAYOUT.md), the 8B Q2_0 g64 file (refused: Qwen3 `yarn` rope scaling) and an NVFP4 file without `.scale` tensors
-(`qikp/Qwen3.5-0.8B-Base-NVFP4-GGUF`; llama.cpp refuses it too). Speed: decode and prefill of the Qwen3-8B NVFP4 file, one run each, f16 K/V for
+the loader refuses them, see QUANT_LAYOUT.md) and an NVFP4 file without `.scale` tensors
+(`qikp/Qwen3.5-0.8B-Base-NVFP4-GGUF`; llama.cpp refuses it too). The 8B Q2_0 g64 file was refused when the
+table was measured (Qwen3 `yarn` rope scaling); Qwen3 GGUF YaRN loads since `c4746d58` ([FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md)). Speed: decode and prefill of the Qwen3-8B NVFP4 file, one run each, f16 K/V for
 llama.cpp and bf16 for rustmlx (the F16 store needs f32 activations); the 2-bit and 1-bit files were not timed on real models, only as matvecs
 (QUANT_LAYOUT.md).
 

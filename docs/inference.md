@@ -339,7 +339,7 @@ Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN):
   results are defined by [the contract](contract.md).
 - **An unsupported RoPE scaling or architecture** is refused at load with a clear error, never run
   approximately. Model directories (`config.json`) support the `rope_type`s `default`, `linear`,
-  `dynamic`, `llama3` (Llama 3.1-3.3) and `yarn` ([FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md)); Phi-3/4 LongRoPE checkpoints (`rope_factors_{long,short}.weight`) are refused fail-closed. Positions stop at 1.6 million (the range of the RoPE tables).
+  `dynamic`, `llama3` (Llama 3.1-3.3) and `yarn` ([FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md)); GGUF files load `rope.scaling.type` `yarn` only for `llama`, `deepseek2`, `glm5next`, `gpt-oss` and `qwen3` (combined `scale_linear` / `rope_freqs.weight` refused); Phi-3/4 LongRoPE checkpoints (`rope_factors_{long,short}.weight`) are refused fail-closed. Positions stop at 1.6 million (the range of the RoPE tables).
 - **Mistral / Mixtral v0.1 and Phi-3 sliding window:** a Mistral, Mixtral or Phi-3 `config.json`
   whose `sliding_window` is non-null and smaller than `max_position_embeddings` (Mistral-7B v0.1:
   4096; Phi-3-mini-4k: 2047), or a `llama` (also `mistral3` / `ministral3`) or `phi3` GGUF file
