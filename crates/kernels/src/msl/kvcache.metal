@@ -416,3 +416,190 @@ RX_INSTANTIATE("kv_pv_kvbf16_f32", kv_pv, RxF32, RxKvDense<RxF32, RxBF16>)
 kernel void kv_params_size(device uint* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i == 0) y[0] = sizeof(RxKvParams);
 }
+
+// ---- paged KV pool (Plan E, exact full-mode) ------------------------------------------------
+
+// Must match `kernels::KvPagedParams::to_bytes`.
+struct RxKvPagedParams {
+    uint b, h, hkv, tq, d;
+    uint num_blocks, block_size, max_blocks;
+    uint tk, i0, c;
+    float scale;
+    uint r0;
+};
+
+// Single-block in-place CoW bit copy inside `[num_blocks, Hkv, block_size, D]`.
+template <typename Elem>
+[[kernel]] void kv_paged_copy_block(device Elem*   Pool       [[buffer(0)]],
+                                    constant uint& src_blk    [[buffer(1)]],
+                                    constant uint& dst_blk    [[buffer(2)]],
+                                    constant uint& blk_elems  [[buffer(3)]],
+                                    constant uint& num_blocks [[buffer(4)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    if (gid >= blk_elems || src_blk >= num_blocks || dst_blk >= num_blocks || src_blk == dst_blk) return;
+    Pool[ulong(dst_blk) * blk_elems + gid] = Pool[ulong(src_blk) * blk_elems + gid];
+}
+
+// In-place scatter write of contiguous `[1, Hkv, T, D]` into physical blocks `BlockIds` starting at
+// logical position `start_pos`. Bit-exact copy; bounds-checked on `rel_blk` and `phys`.
+template <typename Elem>
+[[kernel]] void kv_paged_write(device const Elem* Src          [[buffer(0)]],
+                               device const uint* BlockIds     [[buffer(1)]],
+                               device Elem*       Pool         [[buffer(2)]],
+                               constant uint&     hkv          [[buffer(3)]],
+                               constant uint&     t            [[buffer(4)]],
+                               constant uint&     d            [[buffer(5)]],
+                               constant uint&     block_size   [[buffer(6)]],
+                               constant uint&     start_pos    [[buffer(7)]],
+                               constant uint&     num_blocks   [[buffer(8)]],
+                               constant uint&     n_write_blks [[buffer(9)]],
+                               uint gid [[thread_position_in_grid]]) {
+    const uint total = hkv * t * d;
+    if (gid >= total || block_size == 0u || d == 0u || t == 0u) return;
+    const uint dd = gid % d;
+    const uint tmp = gid / d;
+    const uint ti = tmp % t;
+    const uint hk = tmp / t;
+    const uint pos = start_pos + ti;
+    const uint first_blk = start_pos / block_size;
+    const uint blk_idx = pos / block_size;
+    const uint in_blk = pos % block_size;
+    const uint rel_blk = blk_idx - first_blk;
+    if (rel_blk >= n_write_blks) return;
+    const uint phys = BlockIds[rel_blk];
+    if (phys >= num_blocks) return;
+    const ulong dst = ((ulong(phys) * hkv + hk) * block_size + in_blk) * d + dd;
+    Pool[dst] = Src[gid];
+}
+
+// Paged exact Stage 1: scores `Sc[y, j]` for `j < min(Offsets[bb] + i + 1, SeqLens[bb])`.
+// Invariant I1: stale tail rows (`j >= SeqLens[bb]`) are never read.
+template <typename T, typename KV = T>
+[[kernel]] void kv_paged_scores(device const typename T::bits*  Q          [[buffer(0)]],
+                                device const typename KV::bits* KPool      [[buffer(1)]],
+                                device const uint*              BlockTable [[buffer(2)]],
+                                device const uint*              SeqLens    [[buffer(3)]],
+                                device const uint*              Offsets    [[buffer(4)]],
+                                device typename T::bits*        Sc         [[buffer(5)]],
+                                constant RxKvPagedParams&       P          [[buffer(6)]],
+                                uint3 gid [[thread_position_in_grid]],
+                                uint3 lt  [[thread_position_in_threadgroup]],
+                                uint3 tpg [[threads_per_threadgroup]]) {
+    threadgroup typename T::bits qs[512];
+    const uint l = gid.x, r = P.r0 + gid.y;
+    const uint il = r % P.c, hh = (r / P.c) % P.h, bb = r / (P.c * P.h);
+    const uint i = P.i0 + il;
+    const ulong qrow = (ulong(bb) * P.h + hh) * P.tq + i;
+    const bool live = bb < P.b;
+    if (live)
+        for (uint dd = lt.x; dd < P.d; dd += tpg.x) qs[dd] = Q[qrow * P.d + dd];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!live) return;
+    const uint vis_n = min(Offsets[bb] + i + 1u, SeqLens[bb]);
+    if (l >= vis_n) return;
+    const uint blk_idx = l / P.block_size;
+    const uint in_blk = l % P.block_size;
+    if (blk_idx >= P.max_blocks) return;
+    const uint phys = BlockTable[ulong(bb) * P.max_blocks + blk_idx];
+    if (phys >= P.num_blocks) return;
+    const uint hk = hh / (P.h / P.hkv);
+    device const typename KV::bits* k = KPool + ((ulong(phys) * P.hkv + hk) * P.block_size + in_blk) * P.d;
+    float acc = 0.0f;
+    for (uint dd = 0; dd < P.d; ++dd) acc = fma(T::load(qs[dd]), KV::load(k[dd]), acc);
+    float s = rx_kv_round<T>(acc);
+    s = rx_kv_round<T>(s * P.scale);
+    s = rx_kv_round<T>(s + 0.0f);
+    Sc[ulong(gid.y) * P.tk + l] = T::store(s);
+}
+
+// Paged exact Stage 2: softmax over `0 .. vis_n` with exact position-slot reduction tree.
+template <typename T>
+[[kernel]] void kv_paged_softmax(device typename T::bits*  Sc      [[buffer(0)]],
+                                 device const uint*        SeqLens [[buffer(1)]],
+                                 device const uint*        Offsets [[buffer(2)]],
+                                 constant RxKvPagedParams& P       [[buffer(3)]],
+                                 uint y    [[threadgroup_position_in_grid]],
+                                 uint t    [[thread_position_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[RX_TG / RX_SIMD];
+    const uint r = P.r0 + y;
+    const uint il = r % P.c, bb = r / (P.c * P.h);
+    if (bb >= P.b) return;
+    const uint vis_n = min(Offsets[bb] + P.i0 + il + 1u, SeqLens[bb]);
+    device typename T::bits* s_row = Sc + ulong(y) * P.tk;
+    float m = -INFINITY;
+    for (uint l = t; l < vis_n; l += RX_TG) m = rx_max(m, rx_flush(T::load(s_row[l])));
+    m = rx_tg_max(m, partial, lane, sg);
+    float s = 0.0f;
+    for (uint l = t; l < vis_n; l += RX_TG) s = s + rx_exp(T::load(s_row[l]) - m);
+    s = rx_tg_sum(s, partial, lane, sg);
+    for (uint l = t; l < vis_n; l += RX_TG) s_row[l] = T::store(rx_exp(T::load(s_row[l]) - m) / s);
+}
+
+// Paged exact Stage 3: `O[row, dd]` = sequential FMA chain over `j = 0 .. vis_n` across blocks.
+template <typename T, typename KV = T>
+[[kernel]] void kv_paged_pv(device const typename T::bits*  Sc         [[buffer(0)]],
+                            device const typename KV::bits* VPool      [[buffer(1)]],
+                            device const uint*              BlockTable [[buffer(2)]],
+                            device const uint*              SeqLens    [[buffer(3)]],
+                            device const uint*              Offsets    [[buffer(4)]],
+                            device typename T::bits*        O          [[buffer(5)]],
+                            constant RxKvPagedParams&       P          [[buffer(6)]],
+                            uint3 gid [[thread_position_in_grid]]) {
+    const uint dd = gid.x, r = P.r0 + gid.y;
+    const uint il = r % P.c, hh = (r / P.c) % P.h, bb = r / (P.c * P.h);
+    if (dd >= P.d || bb >= P.b) return;
+    const uint i = P.i0 + il;
+    const ulong qrow = (ulong(bb) * P.h + hh) * P.tq + i;
+    const uint vis_n = min(Offsets[bb] + i + 1u, SeqLens[bb]);
+    const uint hk = hh / (P.h / P.hkv);
+    device const typename T::bits* p = Sc + ulong(gid.y) * P.tk;
+    float acc = 0.0f;
+    uint j = 0u;
+    uint blk_idx = 0u;
+    while (j < vis_n && blk_idx < P.max_blocks) {
+        const uint phys = BlockTable[ulong(bb) * P.max_blocks + blk_idx];
+        const uint take = min(P.block_size, vis_n - j);
+        if (phys < P.num_blocks) {
+            device const typename KV::bits* vb = VPool + (ulong(phys) * P.hkv + hk) * ulong(P.block_size) * P.d + dd;
+            uint u0 = 0u;
+            for (; u0 + RX_KV_U <= take; u0 += RX_KV_U) {
+                float pv[RX_KV_U], vv[RX_KV_U];
+                for (uint u = 0; u < RX_KV_U; ++u) {
+                    pv[u] = T::load(p[j + u0 + u]);
+                    vv[u] = KV::load(vb[ulong(u0 + u) * P.d]);
+                }
+                for (uint u = 0; u < RX_KV_U; ++u) acc = fma(pv[u], vv[u], acc);
+            }
+            for (; u0 < take; ++u0) {
+                acc = fma(T::load(p[j + u0]), KV::load(vb[ulong(u0) * P.d]), acc);
+            }
+        }
+        j += take;
+        blk_idx += 1u;
+    }
+    O[qrow * P.d + dd] = T::store(acc);
+}
+
+RX_INSTANTIATE("kv_paged_copy_block_b32", kv_paged_copy_block, uint)
+RX_INSTANTIATE("kv_paged_copy_block_b16", kv_paged_copy_block, ushort)
+RX_INSTANTIATE("kv_paged_write_b32", kv_paged_write, uint)
+RX_INSTANTIATE("kv_paged_write_b16", kv_paged_write, ushort)
+
+#define RX_KV_PAGED_DT(TN, T)                                                   \
+    RX_INSTANTIATE("kv_paged_scores_" #TN, kv_paged_scores, T, T)               \
+    RX_INSTANTIATE("kv_paged_softmax_" #TN, kv_paged_softmax, T)                \
+    RX_INSTANTIATE("kv_paged_pv_" #TN, kv_paged_pv, T, T)
+
+RX_KV_PAGED_DT(f32, RxF32)
+RX_KV_PAGED_DT(f16, RxF16)
+RX_KV_PAGED_DT(bf16, RxBF16)
+RX_INSTANTIATE("kv_paged_scores_kvf16_f32", kv_paged_scores, RxF32, RxF16)
+RX_INSTANTIATE("kv_paged_scores_kvbf16_f32", kv_paged_scores, RxF32, RxBF16)
+RX_INSTANTIATE("kv_paged_pv_kvf16_f32", kv_paged_pv, RxF32, RxF16)
+RX_INSTANTIATE("kv_paged_pv_kvbf16_f32", kv_paged_pv, RxF32, RxBF16)
+
+kernel void kv_paged_params_size(device uint* y [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i == 0) y[0] = sizeof(RxKvPagedParams);
+}

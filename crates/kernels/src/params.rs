@@ -226,6 +226,54 @@ impl KvParams {
     }
 }
 
+/// Paged KV-cache exact attention parameters. Mirrors `RxKvPagedParams` in kvcache.metal.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct KvPagedParams {
+    pub b: u32,
+    pub h: u32,
+    pub hkv: u32,
+    pub tq: u32,
+    pub d: u32,
+    /// Total physical blocks in the pool.
+    pub num_blocks: u32,
+    /// Tokens per physical block.
+    pub block_size: u32,
+    /// Width of `block_table` (`[B, max_blocks]`).
+    pub max_blocks: u32,
+    /// Scratch row stride (max visible keys across dispatched rows).
+    pub tk: u32,
+    /// First query row of this chunk (`i0 .. i0 + c`).
+    pub i0: u32,
+    pub c: u32,
+    /// Already rounded to the activation dtype.
+    pub scale: f32,
+    /// First row of this pass within `[b, h, c]`.
+    pub r0: u32,
+}
+
+impl KvPagedParams {
+    pub const MSL_SIZE: usize = 52;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .u32s(&[
+                self.b,
+                self.h,
+                self.hkv,
+                self.tq,
+                self.d,
+                self.num_blocks,
+                self.block_size,
+                self.max_blocks,
+                self.tk,
+                self.i0,
+                self.c,
+            ])
+            .0;
+        b.extend_from_slice(&self.scale.to_ne_bytes());
+        Bytes(b).u32s(&[self.r0]).0
+    }
+}
+
 /// Gathered (mixture-of-experts) matmul parameters. Mirrors `RxGatherParams` in moe.metal.
 /// x [t, kk, k] by strides; dense W by expert / output-column / contraction strides.
 #[derive(Copy, Clone, Debug, Default)]

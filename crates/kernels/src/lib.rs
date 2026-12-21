@@ -15,7 +15,7 @@ mod params;
 pub mod probe;
 use archive::{open_pipeline_archive, schedule_background_archive_flush};
 pub use generated::{CacheEntry, ENV_RETRY_EVALS, Environment, GeneratedStats, GeneratedStatus};
-pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvParams, Mamba2Params, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, MlaAttnParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams};
+pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvPagedParams, KvParams, Mamba2Params, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, MlaAttnParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams};
 
 pub const PRELUDE: &str = include_str!("msl/prelude.metal");
 pub(crate) const FAST_PRELUDE: &str = include_str!("msl/fast/prelude_t1.metal");
@@ -592,6 +592,9 @@ mod tests {
         ctx.run_elementwise("kv_params_size", &[&y], 1).unwrap();
         assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![KvParams::MSL_SIZE as u32]);
         assert_eq!(KvParams::default().to_bytes().len(), KvParams::MSL_SIZE);
+        ctx.run_elementwise("kv_paged_params_size", &[&y], 1).unwrap();
+        assert_eq!(y.to_vec::<u32>(0, 1).unwrap(), vec![KvPagedParams::MSL_SIZE as u32]);
+        assert_eq!(KvPagedParams::default().to_bytes().len(), KvPagedParams::MSL_SIZE);
     }
 
     /// Binds `bytes` as the kernel's constant struct and returns what it echoes: the MSL

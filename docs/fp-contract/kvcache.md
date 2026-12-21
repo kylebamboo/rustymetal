@@ -145,8 +145,18 @@ rows depend only on the cache contents and the query position:
   every row still visible from it; in window mode each chunk first copies the visible ring rows it will
   overwrite: at most `W - 1` per layer per call). A one-chunk call is not: the caller evals its rows.
 
-**Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; paged or
-shared caches across sequences (PLAN_NEXT E).
+**Paged full-mode KV pool (`PagedKvPool` ↔ `reference::kvcache::paged_attention` ↔ `kv_paged_*` in `kvcache.metal`).**
+In full unquantised mode, [`PagedKvPool::try_attention_layer`] and [`PagedKvPool::try_attention_layer_batch`]
+(`Prim::KvAttentionPaged`) read keys and values through each sequence's physical block table in ascending logical
+position order `j ∈ 0 .. min(offset + i + 1, seq_len)` (`phys = block_table[j / block_size]`, `in_blk = j % block_size`),
+strictly bounding `j < seq_len` so stale tail rows `[seq_len, n_blocks * block_size)` are never read (Invariant I1).
+The three stages (`kv_paged_scores`, `kv_paged_softmax`, `kv_paged_pv`) execute the identical score roundings,
+position-slot softmax reduction tree, and sequential `fma` P·V chain as contiguous `Prim::KvAttention`: **0-ULP
+(`to_bits()`) GPU == CPU == contiguous `try_kv_attention`** across dtypes (`f32`, `f16`, `bf16`, and 16-bit KV stores
+under `f32` queries), permuted block IDs, CoW forks, and ragged batched decode (`B >= 1`).
+
+**Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window, quantised,
+hybrid/recurrent, or Fast-tier paged KV caches.
 
 **Evidence:** `rustymetal/tests/kvcache.rs`, `rustymetal/tests/kvcache_shrink.rs`, `rustymetal/tests/indexing.rs`, and the `reference::kvcache` tests: KV quantise GPU == CPU ==
 `reference::quant::quantize` (all dtypes, groups 32/64, bits 4/8, ±0, subnormals, constant groups, non-finite

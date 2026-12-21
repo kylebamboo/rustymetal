@@ -278,7 +278,10 @@ fn run_submit(
                 // Ready state + `ins` here (any view, other array or pending GPU use adds more)
                 // (a donation must be idempotent: a failed eval's nodes stay pending and may run
                 // again. write_slice is; an in-place GatedDeltaRule would apply its tokens twice)
-                let donate = matches!(prim, Prim::WriteSlice { .. }) && inputs[0].donatable(2, 2) && !batch.binds(&ins[0]);
+                let donate = (matches!(prim, Prim::PagedKvWrite { .. } | Prim::PagedKvCopyBlock { .. })
+                    && inputs[0].offset() == 0
+                    && inputs[0].is_row_major())
+                    || (matches!(prim, Prim::WriteSlice { .. }) && inputs[0].donatable(2, 2) && !batch.binds(&ins[0]));
                 let out = if donate {
                     IN_PLACE_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     ins[0].clone()

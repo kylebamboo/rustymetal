@@ -2,17 +2,24 @@
 //! and ragged `B > 1` [`LlamaModel::forward_batch_decode`] (`0-ULP` equivalence with independent
 //! single-sequence `forward` under `ExecMode::Exact`, plus `ExecMode::Fast` parity).
 
-#[path = "support/tmp_path.rs"]
+#[path = "../support/tmp_path.rs"]
 mod tmp_path;
 use tmp_path::TmpPath;
 
+mod paged_kv_core;
+
 use reference::rng::Rng;
-use rustymetal::kvcache::{BlockAllocator, PagedKvPool, SeqBlocks};
+use rustymetal::kvcache::{BlockAllocator, PagedKvPool};
 use rustymetal::nn::LlamaModel;
 use rustymetal::{Array, Device, Dtype, ExecMode, Result};
 use std::collections::HashMap;
+use std::sync::RwLock;
 
-#[path = "support/tiny_qwen4.rs"]
+/// Process-wide live-byte tests take `.write()`; sibling GPU/CPU tests in this binary take
+/// `.read()` so `alloc::live_bytes()` deltas are isolated under `--test-threads > 1`.
+static ALLOC_GATE: RwLock<()> = RwLock::new(());
+
+#[path = "../support/tiny_qwen4.rs"]
 mod tiny_qwen4;
 
 fn det_vec(seed: u64, n: usize, scale: f32) -> Vec<f32> {
@@ -68,6 +75,7 @@ fn tiny_gqa_model(dev: Device) -> Result<LlamaModel> {
 
 #[test]
 fn paged_kv_pool_cow_fork_and_0ulp_gpu_cpu() -> Result<()> {
+    let _g = ALLOC_GATE.read().unwrap_or_else(|e| e.into_inner());
     // Unit-check BlockAllocator refcounts & CoW fork
     let mut alloc = BlockAllocator::new(4)?;
     let b0 = alloc.alloc()?;
@@ -92,41 +100,49 @@ fn paged_kv_pool_cow_fork_and_0ulp_gpu_cpu() -> Result<()> {
     type PoolBits = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
     let run = |dev: Device| -> Result<PoolBits> {
         let mut pool = PagedKvPool::new(layers, num_blocks, hkv, bs, hd, Dtype::F32, dev)?;
-        let mut s_pref = SeqBlocks::new();
-        pool.prepare_append(&mut s_pref, 6)?;
+        let mut s_pref = pool.new_seq();
         let kp = Array::from_slice(&k_pref, &[1, hkv, 6, hd], dev)?;
         let vp = Array::from_slice(&v_pref, &[1, hkv, 6, hd], dev)?;
-        for l in 0..layers {
-            pool.write_layer(l, &s_pref, &kp, &vp)?;
+        {
+            let mut tx = pool.begin_append(&mut s_pref, 6)?;
+            for l in 0..layers {
+                tx.write_layer(l, &kp, &vp)?;
+            }
+            tx.commit()?;
         }
-        s_pref.len += 6;
-        pool.eval()?;
 
-        // Fork prefix into two independent sequences A and B
-        let mut seq_a = s_pref.fork(&mut pool.alloc)?;
-        let mut seq_b = s_pref.fork(&mut pool.alloc)?;
-        s_pref.release(&mut pool.alloc)?;
+        // Fork prefix into two independent RAII sequences A and B
+        let mut seq_a = s_pref.fork()?;
+        let mut seq_b = s_pref.fork()?;
+        drop(s_pref);
         // Both share block 0 and tail block 1 (refcount == 2)
-        assert_eq!(pool.alloc.refcount(seq_a.blocks[1]), 2);
+        assert_eq!(pool.refcount(seq_a.blocks()[1]), 2);
 
         // Appending to A must CoW-fork tail block 1 without corrupting B!
-        pool.prepare_append(&mut seq_a, 3)?;
-        assert_ne!(seq_a.blocks[1], seq_b.blocks[1], "CoW fork must allocate fresh tail block");
         let ka = Array::from_slice(&k_a, &[1, hkv, 3, hd], dev)?;
         let va = Array::from_slice(&v_a, &[1, hkv, 3, hd], dev)?;
-        for l in 0..layers {
-            pool.write_layer(l, &seq_a, &ka, &va)?;
+        {
+            let mut tx = pool.begin_append(&mut seq_a, 3)?;
+            assert_ne!(tx.target_blocks()[1], seq_b.blocks()[1], "CoW fork must allocate fresh tail block");
+            // Old CoW block stays retained until commit() finishes eval()
+            assert_eq!(tx.pool().refcount(seq_b.blocks()[1]), 2);
+            for l in 0..layers {
+                tx.write_layer(l, &ka, &va)?;
+            }
+            tx.commit()?;
         }
-        seq_a.len += 3;
+        assert_ne!(seq_a.blocks()[1], seq_b.blocks()[1]);
+        assert_eq!(pool.refcount(seq_b.blocks()[1]), 1);
 
-        pool.prepare_append(&mut seq_b, 2)?;
         let kb = Array::from_slice(&k_b, &[1, hkv, 2, hd], dev)?;
         let vb = Array::from_slice(&v_b, &[1, hkv, 2, hd], dev)?;
-        for l in 0..layers {
-            pool.write_layer(l, &seq_b, &kb, &vb)?;
+        {
+            let mut tx = pool.begin_append(&mut seq_b, 2)?;
+            for l in 0..layers {
+                tx.write_layer(l, &kb, &vb)?;
+            }
+            tx.commit()?;
         }
-        seq_b.len += 2;
-        pool.eval()?;
 
         let (ga_k, ga_v) = pool.gather_layer(1, &seq_a)?;
         let (gb_k, gb_v) = pool.gather_layer(1, &seq_b)?;
@@ -139,9 +155,9 @@ fn paged_kv_pool_cow_fork_and_0ulp_gpu_cpu() -> Result<()> {
         assert_eq!(ga_v.try_slice(2, 6, 9)?.to_bits()?, va.to_bits()?);
 
         let res = (ga_k.to_bits()?, ga_v.to_bits()?, gb_k.to_bits()?, gb_v.to_bits()?);
-        seq_a.release(&mut pool.alloc)?;
-        seq_b.release(&mut pool.alloc)?;
-        assert_eq!(pool.alloc.num_free(), num_blocks, "all blocks must return to free list");
+        drop(seq_a);
+        drop(seq_b);
+        assert_eq!(pool.num_free(), num_blocks, "all blocks must return to free list");
         Ok(res)
     };
 
@@ -151,6 +167,7 @@ fn paged_kv_pool_cow_fork_and_0ulp_gpu_cpu() -> Result<()> {
 
 #[test]
 fn ragged_batch_decode_matches_single_sequence_0ulp_and_fast_parity() -> Result<()> {
+    let _g = ALLOC_GATE.read().unwrap_or_else(|e| e.into_inner());
     let prompts: [&[u32]; 4] = [&[1, 5, 9], &[2, 4, 6, 8, 10, 12, 14], &[3], &[7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43]];
     let step1 = [15u32, 21, 33, 45];
     let step2 = [16u32, 22, 34, 46];
@@ -206,6 +223,7 @@ fn write_tiny_qwen4_gguf(path: &std::path::Path) -> Result<()> {
 
 #[test]
 fn qwen4_hybrid_ragged_batch_decode_0ulp_and_fast_parity() -> Result<()> {
+    let _g = ALLOC_GATE.read().unwrap_or_else(|e| e.into_inner());
     let path = TmpPath::new("rustymetal-qwen4", "batch-decode.gguf");
     write_tiny_qwen4_gguf(&path)?;
 
@@ -283,6 +301,7 @@ fn qwen4_hybrid_ragged_batch_decode_0ulp_and_fast_parity() -> Result<()> {
 /// plus tight `ExecMode::Fast` parity.
 #[test]
 fn qwen4_ragged_multi_token_spec_and_truncate_0ulp() -> Result<()> {
+    let _g = ALLOC_GATE.read().unwrap_or_else(|e| e.into_inner());
     let path = TmpPath::new("rustymetal-qwen4", "ragged-spec.gguf");
     write_tiny_qwen4_gguf(&path)?;
 
@@ -405,6 +424,7 @@ fn random_full_adapter(model: &LlamaModel, seed: u64) -> Result<rustymetal::lora
 /// the single-slot forwards on GPU and CPU, and GPU == CPU.
 #[test]
 fn qwen4_hybrid_adapted_batch_decode_0ulp() -> Result<()> {
+    let _g = ALLOC_GATE.read().unwrap_or_else(|e| e.into_inner());
     let path = std::env::temp_dir().join(format!("rustymetal-qwen4-lora-batch-{}.gguf", std::process::id()));
     write_tiny_qwen4_gguf(&path)?;
     let prompts: [&[u32]; 4] = [&[1, 5], &[2, 3, 7, 11, 13], &[4, 6, 8, 10, 12, 14, 16, 18, 20], &[31, 29, 27, 25, 23, 21]];

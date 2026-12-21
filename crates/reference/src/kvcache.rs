@@ -257,6 +257,51 @@ pub fn slotted(pos: &[usize], e: &[f32]) -> Vec<f32> {
     out
 }
 
+/// Exact full-mode attention of one query row at position `p` over a paged KV pool
+/// (`k_pool`, `v_pool` flattened `[num_blocks, hkv, block_size, d]`, KV head `hk`, sequence
+/// `block_table` for logical blocks `0..seq_len.div_ceil(block_size)`, committed length `seq_len`).
+/// Reads strictly `j < min(p + 1, seq_len)` in ascending logical order (Invariant I1: stale tail
+/// rows `j >= seq_len` are never read); 0-ULP identical to [`attention_row`] under [`Layout::FULL`].
+#[allow(clippy::too_many_arguments)]
+pub fn paged_attention(
+    dt: Dtype,
+    scale_t: f32,
+    hkv: usize,
+    block_size: usize,
+    d: usize,
+    hk: usize,
+    q: &[f32],
+    k_pool: &[f32],
+    v_pool: &[f32],
+    block_table: &[u32],
+    seq_len: usize,
+    p: usize,
+) -> Vec<f32> {
+    let vis_n = (p + 1).min(seq_len);
+    if vis_n == 0 {
+        return vec![0.0; d];
+    }
+    let spec = Spec { d, scale_t, layout: Layout::FULL, dt };
+    let row_off = |j: usize| -> usize {
+        let phys = block_table[j / block_size] as usize;
+        let in_blk = j % block_size;
+        ((phys * hkv + hk) * block_size + in_blk) * d
+    };
+    attention_row(
+        &spec,
+        q,
+        |j| {
+            let off = row_off(j);
+            &k_pool[off..off + d]
+        },
+        |j| {
+            let off = row_off(j);
+            &v_pool[off..off + d]
+        },
+        vis_n - 1,
+    )
+}
+
 /// A 16-bit KV store under f32 activations (docs/FP_CONTRACT_KV_DTYPE.md): the stored bits of
 /// one f32 key or value element written to a cache of storage dtype `store`, exactly the
 /// contract's conversion (`Dtype::store`: round to nearest even, canonical NaN; bf16 by bit
@@ -426,5 +471,44 @@ mod tests {
         x[0] = f32::MAX;
         x[1] = -f32::MAX;
         assert!(dequantize_row(&quantize_row(&x, q, Dtype::F32), q, 32, Dtype::F32).iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn paged_attention_matches_contiguous_with_permuted_blocks_and_nan_tail() {
+        let mut r = Rng::new(71);
+        let (num_blocks, hkv, bs, d, seq_len) = (6usize, 2usize, 4usize, 8usize, 10usize);
+        let mut k_pool = vec![f32::NAN; num_blocks * hkv * bs * d];
+        let mut v_pool = vec![f32::NAN; num_blocks * hkv * bs * d];
+        let block_table = [4u32, 1u32, 5u32]; // permuted; tail slots 2..4 of block 5 stay NaN
+        let mut k_contig = vec![vec![0.0f32; d]; seq_len];
+        let mut v_contig = vec![vec![0.0f32; d]; seq_len];
+        let hk = 1usize;
+        for j in 0..seq_len {
+            let phys = block_table[j / bs] as usize;
+            let in_blk = j % bs;
+            let off = ((phys * hkv + hk) * bs + in_blk) * d;
+            for dd in 0..d {
+                let kv = r.uniform(-1.5, 1.5);
+                let vv = r.uniform(-1.5, 1.5);
+                k_contig[j][dd] = kv;
+                v_contig[j][dd] = vv;
+                k_pool[off + dd] = kv;
+                v_pool[off + dd] = vv;
+            }
+        }
+        let q: Vec<f32> = (0..d).map(|_| r.uniform(-1.0, 1.0)).collect();
+        for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+            let scale_t = dt.load(dt.store(0.25));
+            let spec = Spec { d, scale_t, layout: Layout::FULL, dt };
+            for p in [0usize, 3, 4, 7, 9] {
+                let got = paged_attention(dt, scale_t, hkv, bs, d, hk, &q, &k_pool, &v_pool, &block_table, seq_len, p);
+                let want = attention_row(&spec, &q, |j| &k_contig[j], |j| &v_contig[j], p);
+                assert_eq!(
+                    got.iter().map(|x| dt.store(*x)).collect::<Vec<_>>(),
+                    want.iter().map(|x| dt.store(*x)).collect::<Vec<_>>(),
+                    "{dt:?} p={p}"
+                );
+            }
+        }
     }
 }
