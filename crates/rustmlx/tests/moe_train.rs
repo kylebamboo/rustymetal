@@ -30,27 +30,50 @@ fn spec(dtype: Dtype) -> Spec {
     Spec { quant_experts: true, quant_attn: false, shared: true, norm_topk: true, experts: E, k: KSEL, dtype }
 }
 
-/// The trained parameters: each layer's stacked q/k/v weight and o weight (dense).
+/// The trained parameters: each layer's q/k/v weight(s) (mapped safetensors dense stays
+/// `Projections::Separate`, owned/GGUF dense stacks `Projections::Fused`) and o weight.
 fn params(m: &LlamaModel) -> Vec<Array> {
     let mut p = vec![];
     for l in &m.layers {
-        let Projections::Fused { layer: Linear::Dense { w, .. }, .. } = &l.attn().unwrap().qkv else { panic!("dense stacked qkv expected") };
+        match &l.attn().unwrap().qkv {
+            Projections::Fused { layer: Linear::Dense { w, .. }, .. } => p.push(w.clone()),
+            Projections::Separate(parts) => {
+                for part in parts {
+                    let Linear::Dense { w, .. } = part else { panic!("dense qkv part expected") };
+                    p.push(w.clone());
+                }
+            }
+            _ => panic!("dense qkv expected"),
+        }
         let Linear::Dense { w: o, .. } = &l.attn().unwrap().o else { panic!("dense o_proj expected") };
-        p.push(w.clone());
         p.push(o.clone());
     }
     p
 }
 
 fn set_params(m: &mut LlamaModel, p: &[Array]) {
-    for (l, pp) in m.layers.iter_mut().zip(p.chunks(2)) {
-        if let Projections::Fused { layer: Linear::Dense { w, .. }, .. } = &mut l.attn_mut().unwrap().qkv {
-            *w = pp[0].clone();
+    let mut i = 0;
+    for l in m.layers.iter_mut() {
+        let attn = l.attn_mut().unwrap();
+        match &mut attn.qkv {
+            Projections::Fused { layer: Linear::Dense { w, .. }, .. } => {
+                *w = p[i].clone();
+                i += 1;
+            }
+            Projections::Separate(parts) => {
+                for part in parts {
+                    let Linear::Dense { w, .. } = part else { panic!("dense qkv part expected") };
+                    *w = p[i].clone();
+                    i += 1;
+                }
+            }
+            _ => panic!("dense qkv expected"),
         }
-        if let Linear::Dense { w, .. } = &mut l.attn_mut().unwrap().o {
-            *w = pp[1].clone();
-        }
+        let Linear::Dense { w, .. } = &mut attn.o else { panic!("dense o_proj expected") };
+        *w = p[i].clone();
+        i += 1;
     }
+    assert_eq!(i, p.len());
 }
 
 fn loss(m: &LlamaModel) -> Result<Array> {

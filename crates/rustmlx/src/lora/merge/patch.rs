@@ -99,6 +99,13 @@ impl ProjPatch {
 pub(super) fn plan_projections(p: &Projections, loras: &[Option<&LoraLayer>], target_dt: Option<Dtype>) -> Result<ProjPatch> {
     match p {
         Projections::Separate(ls) => {
+            // Gemma 4 global layers with `attention_k_eq_v` have no `v_proj`, so `Separate` holds
+            // [Q, K] while callers pass [Q, K, V=None]; accept a trailing all-None tail.
+            let loras = if loras.len() > ls.len() && loras[ls.len()..].iter().all(Option::is_none) {
+                &loras[..ls.len()]
+            } else {
+                loras
+            };
             if ls.len() != loras.len() {
                 return Err(Error::Internal("projection count != lora count".into()));
             }

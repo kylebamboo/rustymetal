@@ -1,0 +1,503 @@
+//! Zero-copy mapped dense BF16 Gemma 4 Hugging Face safetensors invariants
+//! (`docs/FP_CONTRACT_GEMMA4.md` §2.4 / §5 Invariants 2, 3, 5;
+//! `docs/FP_CONTRACT_LORA_MERGE.md` §3).
+
+use super::synth_vals;
+use crate::tmp_path::TmpPath;
+use rustmlx::grad::value_and_grad;
+use rustmlx::lora::{LoraAdapter, LoraConfig, LoraTrainer, Module, base_arrays, completion_mask};
+use rustmlx::moe::{Experts, MoeConfig, V3RoutingConfig};
+use rustmlx::nn::{FeedForward, Linear, LlamaModel, Mlp, Projections, Weights};
+use rustmlx::{Array, BinaryOp, Device, Dtype, Error};
+use std::collections::HashMap;
+
+#[path = "../support/gemma4_safetensors.rs"]
+mod g4st;
+
+/// Row-normalised merged-vs-unmerged logits bound for a BF16 weight merge
+/// (`docs/FP_CONTRACT_LORA_MERGE.md` §3); measured `~5.06e-2` on this fixture, ~2x headroom.
+const BF16_MERGE_ROW_GAP_TOL: f64 = 1.0e-1;
+
+fn arr_bits(a: &Array) -> Vec<u32> {
+    a.to_bits().unwrap()
+}
+
+fn bf16_vals(v: &[f32], shape: &[usize], dev: Device) -> Array {
+    Array::from_slice(v, shape, dev).unwrap().try_astype(Dtype::BF16).unwrap()
+}
+
+fn owned_bf16_copy(a: &Array, dev: Device) -> Array {
+    bf16_vals(&a.to_vec().unwrap(), a.shape(), dev)
+}
+
+fn dense_w(l: &Linear) -> Array {
+    match l {
+        Linear::Dense { w, .. } => w.clone(),
+        _ => panic!("expected a dense linear"),
+    }
+}
+
+fn ex_w(e: &Experts) -> Array {
+    match e {
+        Experts::Dense { w } => w.clone(),
+        _ => panic!("expected dense experts"),
+    }
+}
+
+fn sep_parts(p: &Projections) -> &[Linear] {
+    match p {
+        Projections::Separate(ls) => ls,
+        _ => panic!("expected Separate projections"),
+    }
+}
+
+fn moe_cfg() -> MoeConfig {
+    MoeConfig {
+        num_experts: g4st::E,
+        num_experts_per_tok: g4st::TOP_K,
+        moe_intermediate_size: g4st::I_MOE,
+        shared_intermediate_size: None,
+        norm_topk_prob: false,
+        decoder_sparse_step: 1,
+        mlp_only_layers: Vec::new(),
+        sigmoid_pre_input: false,
+        v3_routing: V3RoutingConfig::default(),
+    }
+}
+
+fn logits_f32(m: &LlamaModel) -> Vec<f32> {
+    m.logits_from_hidden(&m.hidden_states(&g4st::TOKENS).unwrap()).unwrap().to_vec().unwrap()
+}
+
+fn logits_bits(m: &LlamaModel) -> Vec<u32> {
+    arr_bits(&m.logits_from_hidden(&m.hidden_states(&g4st::TOKENS).unwrap()).unwrap())
+}
+
+fn row_gap(a: &[f32], b: &[f32], cols: usize) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mut worst = 0.0f64;
+    for (ra, rb) in a.chunks(cols).zip(b.chunks(cols)) {
+        let scale = rb.iter().fold(0.0f64, |m, &y| m.max(f64::from(y).abs())).max(1e-12);
+        let d = ra.iter().zip(rb).fold(0.0f64, |m, (&x, &y)| m.max((f64::from(x) - f64::from(y)).abs()));
+        worst = worst.max(d / scale);
+    }
+    worst
+}
+
+/// `merge_weight`'s single-rounding oracle: `BF16(f32(W) + (B @ A) * scale)`.
+fn merged_oracle(w: &Array, a: &Array, b: &Array, scale: f32) -> Array {
+    let s = Array::scalar(scale, w.device()).unwrap();
+    let delta = b.try_matmul(a).unwrap().try_binary(&s, BinaryOp::Mul).unwrap();
+    let w32 = w.try_astype(Dtype::F32).unwrap().try_binary(&delta, BinaryOp::Add).unwrap();
+    w32.try_astype(Dtype::BF16).unwrap().try_contiguous().unwrap()
+}
+
+/// Invariant 2: mapped dense safetensors q/k/v and gate/up projections stay `Separate` (owned
+/// copies still fuse), and `Separate` forward is 0-ULP identical to `Fused`.
+#[test]
+fn mapped_qkv_and_gate_up_projections_stay_separate_owned_fuse() {
+    let tmp = TmpPath::dir("rustmlx_gemma4_st", "separate");
+    g4st::write_checkpoint(&tmp);
+    let mut per_dev: Vec<Vec<u32>> = Vec::new();
+    for dev in [Device::Cpu, Device::Gpu] {
+        let m = LlamaModel::load(&tmp, dev).unwrap();
+        assert_eq!(m.activation_dtype(), Dtype::BF16, "{dev:?}");
+        assert!(m.is_dense_float(), "{dev:?}");
+        assert_eq!(m.weight_kind_summary(), "bf16 dense", "{dev:?}");
+        assert_eq!(m.weight_bytes_split(), (0, g4st::expected_mapped_bytes()), "{dev:?}");
+        let mut dev_bits: Vec<u32> = Vec::new();
+        for i in 0..g4st::L {
+            let b = &m.layers[i];
+            let attn = b.attn().unwrap();
+            let parts = sep_parts(&attn.qkv);
+            assert_eq!(parts.len(), if i == 0 { 3 } else { 2 }, "layer {i} qkv parts ({dev:?})");
+            let x = bf16_vals(&synth_vals(2 * g4st::D, 500 + i as u64, 0.5), &[2, g4st::D], dev);
+            let mapped_out = attn.qkv.forward(&x).unwrap();
+            let owned: Vec<Linear> = parts
+                .iter()
+                .map(|l| Linear::Dense { w: owned_bf16_copy(&dense_w(l), dev), bias: None })
+                .collect();
+            let fused = Projections::new(owned).unwrap();
+            assert!(matches!(fused, Projections::Fused { .. }), "owned copies should fuse ({dev:?})");
+            let fused_out = fused.forward(&x).unwrap();
+            assert_eq!(mapped_out.len(), fused_out.len());
+            for (p, (mo, fo)) in mapped_out.iter().zip(&fused_out).enumerate() {
+                assert_eq!(arr_bits(mo), arr_bits(fo), "layer {i} qkv part {p} mapped != fused ({dev:?})");
+                dev_bits.extend(arr_bits(mo));
+            }
+            let FeedForward::Dense(mlp) = &b.mlp else {
+                panic!("layer {i}: expected a dense FFN ({dev:?})");
+            };
+            let gu = sep_parts(&mlp.gate_up);
+            assert_eq!(gu.len(), 2, "layer {i} gate_up parts ({dev:?})");
+            let xm = bf16_vals(&synth_vals(2 * g4st::D, 600 + i as u64, 0.5), &[2, g4st::D], dev);
+            let m_gu = mlp.gate_up.forward(&xm).unwrap();
+            let owned_gu: Vec<Linear> = gu
+                .iter()
+                .map(|l| Linear::Dense { w: owned_bf16_copy(&dense_w(l), dev), bias: None })
+                .collect();
+            let fused_gu = Projections::new(owned_gu).unwrap();
+            assert!(matches!(fused_gu, Projections::Fused { .. }), "owned gate/up should fuse ({dev:?})");
+            let f_gu = fused_gu.forward(&xm).unwrap();
+            for (p, (mo, fo)) in m_gu.iter().zip(&f_gu).enumerate() {
+                assert_eq!(arr_bits(mo), arr_bits(fo), "layer {i} gate/up part {p} mapped != fused ({dev:?})");
+                dev_bits.extend(arr_bits(mo));
+            }
+            let owned_mlp = FeedForward::Dense(Mlp {
+                gate_up: fused_gu,
+                down: Linear::Dense { w: owned_bf16_copy(&dense_w(&mlp.down), dev), bias: None },
+            });
+            let mo = b.mlp.forward(&xm).unwrap();
+            let oo = owned_mlp.forward(&xm).unwrap();
+            assert_eq!(arr_bits(&mo), arr_bits(&oo), "layer {i} dense FFN mapped != owned ({dev:?})");
+            dev_bits.extend(arr_bits(&mo));
+        }
+        per_dev.push(dev_bits);
+    }
+    assert_eq!(per_dev[0], per_dev[1], "mapped/fused projection outputs GPU != CPU");
+}
+
+/// Invariant 3: mapped fused BF16 `[E, 2*I, D]` gate/up stay zero-copy strided views and
+/// `GatherMatmul` forward + VJP `dx` match a contiguous copy 0-ULP (forward, dx, dw).
+#[test]
+fn mapped_fused_bf16_experts_keep_strided_views_and_match_contiguous_gather_matmul() {
+    let tmp = TmpPath::dir("rustmlx_gemma4_st", "experts");
+    g4st::write_checkpoint(&tmp);
+    let (t, s, d) = (3usize, 2usize, g4st::D);
+    let idx_v: Vec<u32> = (0..t * s).map(|i| ((i * 3 + 1) % g4st::E) as u32).collect();
+    let mut per_dev: Vec<Vec<u32>> = Vec::new();
+    for dev in [Device::Cpu, Device::Gpu] {
+        let m = LlamaModel::load(&tmp, dev).unwrap();
+        assert_eq!(m.weight_bytes_split(), (0, g4st::expected_mapped_bytes()), "{dev:?}");
+        let moe = m.gemma4.as_ref().unwrap().layers[0].moe.as_ref().unwrap();
+        let gate = ex_w(&moe.gate_exps);
+        let up = ex_w(&moe.up_exps);
+        let down = ex_w(&moe.down_exps);
+        assert_eq!(gate.shape(), &[g4st::E, g4st::I_MOE, d]);
+        assert_eq!(gate.strides(), &[2 * (g4st::I_MOE * d) as isize, d as isize, 1], "{dev:?} gate strides");
+        assert_eq!(up.strides(), gate.strides(), "{dev:?} up strides");
+        assert_eq!(up.offset(), gate.offset() + g4st::I_MOE * d, "{dev:?} up offset");
+        assert_eq!(down.shape(), &[g4st::E, d, g4st::I_MOE]);
+        assert_eq!(down.strides(), &[(d * g4st::I_MOE) as isize, g4st::I_MOE as isize, 1], "{dev:?} down strides");
+        let idx = Array::from_indices(&idx_v, &[t, s], dev).unwrap();
+        let run = |w: &Array| -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+            let n = w.shape()[1];
+            let k = w.shape()[2];
+            let x = bf16_vals(&synth_vals(t * s * k, 111 + k as u64, 0.7), &[t, s, k], dev);
+            let g = bf16_vals(&synth_vals(t * s * n, 222 + n as u64, 0.7), &[t, s, n], dev);
+            let fwd = x.try_gather_matmul(&idx, w).unwrap();
+            let (_, mut grads) = value_and_grad(
+                |p| (&p[0].try_gather_matmul(&idx, &p[1])? * &g).try_sum_axes(&[0, 1, 2], false),
+                &[x.clone(), w.clone()],
+            )
+            .unwrap();
+            let dw = grads.swap_remove(1);
+            (arr_bits(&fwd), arr_bits(&grads[0]), arr_bits(&dw))
+        };
+        let mut dev_bits: Vec<u32> = Vec::new();
+        for (name, w) in [("gate", gate), ("up", up), ("down", down)] {
+            let wc = w.try_contiguous().unwrap();
+            match name {
+                "gate" | "up" => {
+                    assert_eq!(wc.strides(), &[(g4st::I_MOE * d) as isize, d as isize, 1], "{dev:?} {name} contiguous strides");
+                    assert_ne!(w.strides(), wc.strides(), "{dev:?} {name} is not a strided view");
+                }
+                _ => assert_eq!(wc.strides(), &[(d * g4st::I_MOE) as isize, g4st::I_MOE as isize, 1]),
+            }
+            assert_eq!(arr_bits(&w), arr_bits(&wc), "{dev:?} {name} view bits != contiguous copy");
+            let (fwd_v, dx_v, dw_v) = run(&w);
+            let (fwd_c, dx_c, dw_c) = run(&wc);
+            assert_eq!(fwd_v, fwd_c, "{dev:?} {name} GatherMatmul forward view != contiguous");
+            assert_eq!(dx_v, dx_c, "{dev:?} {name} GatherMatmul VJP dx view != contiguous");
+            assert_eq!(dw_v, dw_c, "{dev:?} {name} GatherMatmul VJP dw view != contiguous");
+            dev_bits.extend(fwd_v);
+            dev_bits.extend(dx_v);
+            dev_bits.extend(dw_v);
+        }
+        per_dev.push(dev_bits);
+    }
+    assert_eq!(per_dev[0], per_dev[1], "strided GatherMatmul GPU != CPU");
+}
+
+/// Non-mapped fused experts keep the contiguous copies with row-major strides and identical bits.
+#[test]
+fn non_mapped_fused_bf16_experts_fall_back_to_contiguous_copies() {
+    let tmp = TmpPath::dir("rustmlx_gemma4_st", "fallback");
+    g4st::write_checkpoint(&tmp);
+    let mapped = LlamaModel::load(&tmp, Device::Cpu).unwrap();
+    let mm = mapped.gemma4.as_ref().unwrap().layers[0].moe.as_ref().unwrap();
+    let names = [
+        format!("{}layers.0.experts.gate_up_proj", g4st::PREFIX),
+        format!("{}layers.0.experts.down_proj", g4st::PREFIX),
+    ];
+    let mut map = HashMap::new();
+    for (n, a) in g4st::tensors() {
+        if names.contains(&n) {
+            map.insert(n, a);
+        }
+    }
+    assert_eq!(map.len(), 2);
+    let w = Weights::from_arrays(map);
+    let prefix = format!("{}layers.0.experts", g4st::PREFIX);
+    let (gate, up, down) = Experts::load_hf_fused_v5(&w, &prefix, &moe_cfg()).unwrap();
+    let (gate, up, down) = (ex_w(&gate), ex_w(&up), ex_w(&down));
+    let (d, im, e) = (g4st::D, g4st::I_MOE, g4st::E);
+    assert_eq!(gate.shape(), &[e, im, d]);
+    assert_eq!(gate.strides(), &[(im * d) as isize, d as isize, 1], "non-mapped gate must be contiguous");
+    assert_eq!(up.strides(), &[(im * d) as isize, d as isize, 1], "non-mapped up must be contiguous");
+    assert_eq!(down.shape(), &[e, d, im]);
+    assert_eq!(down.strides(), &[(d * im) as isize, im as isize, 1], "non-mapped down must be contiguous");
+    assert_eq!(arr_bits(&gate), arr_bits(&ex_w(&mm.gate_exps)));
+    assert_eq!(arr_bits(&up), arr_bits(&ex_w(&mm.up_exps)));
+    assert_eq!(arr_bits(&down), arr_bits(&ex_w(&mm.down_exps)));
+}
+
+/// Invariant 5: a BF16 Gemma 4 safetensors LoRA merge round-trip matches the documented
+/// `docs/FP_CONTRACT_LORA_MERGE.md` tolerance (not 0-ULP), with a bit-exact single-rounding
+/// oracle on the merged weights and path equivalence (`merge_attached` == `merge_into`).
+#[test]
+fn bf16_gemma4_lora_merge_round_trip_matches_documented_tolerance() {
+    let tmp = TmpPath::dir("rustmlx_gemma4_st", "merge");
+    g4st::write_checkpoint(&tmp);
+    let mask = completion_mask(4, g4st::TOKENS.len());
+    let mut merged_per_dev: Vec<Vec<u32>> = Vec::new();
+    for dev in [Device::Gpu, Device::Cpu] {
+        let mut m = LlamaModel::load(&tmp, dev).unwrap();
+        assert_eq!(m.activation_dtype(), Dtype::BF16, "{dev:?}");
+        assert!(m.is_dense_float(), "{dev:?}");
+        assert_eq!(m.weight_kind_summary(), "bf16 dense", "{dev:?}");
+        let base_f = logits_f32(&m);
+        let base_bits = logits_bits(&m);
+        let frozen_before: Vec<Vec<u32>> = base_arrays(&m).iter().map(arr_bits).collect();
+        let lcfg = LoraConfig { r: 4, alpha: 8.0, seed: 31, ..LoraConfig::all_linear() };
+        let ad = LoraAdapter::new(&m, lcfg).unwrap();
+        assert_eq!(ad.params().len(), 26, "{dev:?}");
+        assert!(ad.get(0, Module::V).is_some());
+        assert!(ad.get(1, Module::V).is_none());
+        assert_eq!(ad.get(0, Module::Q).unwrap().b.shape(), &[g4st::H * g4st::HD_SWA, 4]);
+        assert_eq!(ad.get(1, Module::Q).unwrap().b.shape(), &[g4st::H * g4st::HD_GLOBAL, 4]);
+        m.adapter = Some(ad);
+        assert_eq!(logits_bits(&m), base_bits, "B=0 adapter changed logits ({dev:?})");
+        let mut tr = LoraTrainer::new(&m, 1e-2, 0.0).unwrap();
+        for _ in 0..3 {
+            tr.step(&mut m, &g4st::TOKENS, &mask).unwrap();
+        }
+        let unmerged_f = logits_f32(&m);
+        let unmerged_bits = logits_bits(&m);
+        let adapted_gap = row_gap(&unmerged_f, &base_f, g4st::V);
+        assert!(adapted_gap > 1e-2, "{dev:?} adapter barely changed logits: row_gap {adapted_gap:e}");
+        let frozen_after: Vec<Vec<u32>> = base_arrays(&m).iter().map(arr_bits).collect();
+        assert_eq!(frozen_before, frozen_after, "frozen base weights mutated ({dev:?})");
+
+        let ad_dir = tmp.join(format!("ad-{dev:?}"));
+        m.adapter.as_ref().unwrap().save(&ad_dir).unwrap();
+        let mut m2 = LlamaModel::load(&tmp, dev).unwrap();
+        LoraAdapter::load_into(&ad_dir, &mut m2).unwrap();
+        assert_eq!(logits_bits(&m2), unmerged_bits, "reloaded adapter logits != trained ({dev:?})");
+
+        // single-rounding oracle on two adapted weights, from the loaded adapter
+        let o_w = dense_w(&m2.layers[0].attn().unwrap().o);
+        let q_w = dense_w(&sep_parts(&m2.layers[0].attn().unwrap().qkv)[0]);
+        let (want_o, want_q) = {
+            let ad2 = m2.adapter.as_ref().unwrap();
+            let lo = ad2.get(0, Module::O).unwrap();
+            let lq = ad2.get(0, Module::Q).unwrap();
+            (merged_oracle(&o_w, &lo.a, &lo.b, lo.scale), merged_oracle(&q_w, &lq.a, &lq.b, lq.scale))
+        };
+        LoraAdapter::merge_attached(&mut m2, None).unwrap();
+        assert!(m2.adapter.is_none(), "{dev:?}");
+        let qkv = &m2.layers[0].attn().unwrap().qkv;
+        assert!(matches!(qkv, Projections::Separate(_)), "mapped Separate qkv fused by merge ({dev:?})");
+        assert_eq!(
+            arr_bits(&dense_w(&m2.layers[0].attn().unwrap().o)),
+            arr_bits(&want_o),
+            "merged o_proj != single-rounding oracle ({dev:?})"
+        );
+        assert_eq!(
+            arr_bits(&dense_w(&sep_parts(qkv)[0])),
+            arr_bits(&want_q),
+            "merged q_proj != single-rounding oracle ({dev:?})"
+        );
+        let merged_f = logits_f32(&m2);
+        let merged_bits = logits_bits(&m2);
+        let merge_gap = row_gap(&merged_f, &unmerged_f, g4st::V);
+        let base_gap = row_gap(&merged_f, &base_f, g4st::V);
+        assert!(base_gap > 1e-2, "{dev:?} merged model matches base logits: row_gap {base_gap:e}");
+        eprintln!(
+            "{dev:?}: BF16 merge row_gap {merge_gap:e} (tol {BF16_MERGE_ROW_GAP_TOL:e}); adapted gap {adapted_gap:e}; base gap {base_gap:e}"
+        );
+        assert!(
+            merge_gap <= BF16_MERGE_ROW_GAP_TOL,
+            "{dev:?} BF16 merged vs unmerged row_gap {merge_gap:e} > tol {BF16_MERGE_ROW_GAP_TOL:e}"
+        );
+
+        let mut m3 = LlamaModel::load(&tmp, dev).unwrap();
+        LoraAdapter::load_into(&ad_dir, &mut m3).unwrap();
+        let ad3 = m3.adapter.take().unwrap();
+        ad3.merge_into(&mut m3, None).unwrap();
+        assert!(m3.adapter.is_none(), "{dev:?}");
+        assert_eq!(logits_bits(&m3), merged_bits, "merge_into bits != merge_attached bits ({dev:?})");
+        merged_per_dev.push(merged_bits);
+    }
+    assert_eq!(merged_per_dev[0], merged_per_dev[1], "merged Gemma 4 logits GPU != CPU");
+}
+
+struct Case {
+    label: &'static str,
+    config: String,
+    tensors: Vec<(String, Array)>,
+    unsupported: bool,
+    want: String,
+}
+
+fn without(names: &[String]) -> Vec<(String, Array)> {
+    g4st::tensors().into_iter().filter(|(n, _)| !names.iter().any(|x| x == n)).collect()
+}
+
+fn with_extra(mut base: Vec<(String, Array)>, name: String, shape: &[usize], dt: Dtype) -> Vec<(String, Array)> {
+    let n: usize = shape.iter().product();
+    let a = Array::from_slice(&synth_vals(n, 4242, 0.1), shape, Device::Cpu).unwrap();
+    base.push((name, if dt == Dtype::F32 { a } else { a.try_astype(dt).unwrap() }));
+    base
+}
+
+/// Fail-closed refusals of the Gemma 4 HF safetensors loader (§2.4): exact variant and string.
+#[test]
+fn gemma4_hf_loader_refuses_unsupported_configs_and_tensors() {
+    let p = g4st::PREFIX;
+    let full = |l: &str| format!("{p}{l}");
+    let l0 = full("layers.0");
+    let cases = vec![
+        Case {
+            label: "ple tensor",
+            config: g4st::config_json(),
+            tensors: with_extra(g4st::tensors(), full("embed_tokens_per_layer.weight"), &[4, g4st::D], Dtype::BF16),
+            unsupported: true,
+            want: format!(
+                "Gemma 4 tensor {:?} is a per-layer token embedding (PLE) weight: the mobile variant is not supported",
+                full("embed_tokens_per_layer.weight")
+            ),
+        },
+        Case {
+            label: "hidden_size_per_layer_input",
+            config: g4st::config_with_text_field(r#""hidden_size_per_layer_input": 16"#),
+            tensors: g4st::tensors(),
+            unsupported: true,
+            want: "Gemma 4 hidden_size_per_layer_input > 0 (per-layer token embedding mobile variant is not supported)".into(),
+        },
+        Case {
+            label: "num_kv_shared_layers",
+            config: g4st::config_with_text_field(r#""num_kv_shared_layers": 1"#),
+            tensors: g4st::tensors(),
+            unsupported: true,
+            want: "Gemma 4 num_kv_shared_layers = 1 (KV-sharing mobile variant is not supported)".into(),
+        },
+        Case {
+            label: "use_double_wide_mlp",
+            config: g4st::config_with_text_field(r#""use_double_wide_mlp": true"#),
+            tensors: g4st::tensors(),
+            unsupported: true,
+            want: "Gemma 4 use_double_wide_mlp is not supported".into(),
+        },
+        Case {
+            label: "attention_bias",
+            config: g4st::config_with_text_field(r#""attention_bias": true"#),
+            tensors: g4st::tensors(),
+            unsupported: true,
+            want: "Gemma 4 attention_bias = true is not supported".into(),
+        },
+        Case {
+            label: "hidden_activation",
+            config: g4st::config_replace(r#""hidden_activation": "gelu_pytorch_tanh""#, r#""hidden_activation": "silu""#),
+            tensors: g4st::tensors(),
+            unsupported: true,
+            want: r#"config.json: hidden_activation "silu" (only "gelu_pytorch_tanh" is supported for Gemma 4)"#.into(),
+        },
+        Case {
+            label: "layer_types",
+            config: g4st::config_replace(
+                r#""layer_types": ["sliding_attention", "full_attention"]"#,
+                r#""layer_types": ["chunked_attention", "full_attention"]"#,
+            ),
+            tensors: g4st::tensors(),
+            unsupported: true,
+            want: r#"Gemma 4 layer_types entry "chunked_attention" is not supported"#.into(),
+        },
+        Case {
+            label: "quantised scales tensor",
+            config: g4st::config_json(),
+            tensors: with_extra(g4st::tensors(), full("layers.0.self_attn.q_proj.scales"), &[g4st::D], Dtype::F32),
+            unsupported: true,
+            want: format!(
+                "{}: quantised tensors are not supported by the Gemma 4 safetensors loader (dense float only)",
+                full("layers.0.self_attn.q_proj")
+            ),
+        },
+        Case {
+            label: "missing v_proj",
+            config: g4st::config_json(),
+            tensors: without(&[full("layers.0.self_attn.v_proj.weight")]),
+            unsupported: false,
+            want: format!(
+                "{}: missing tensor (layer 0 is sliding_attention with attention_k_eq_v = true)",
+                full("layers.0.self_attn.v_proj.weight")
+            ),
+        },
+        Case {
+            label: "unexpected v_proj",
+            config: g4st::config_json(),
+            tensors: with_extra(g4st::tensors(), full("layers.1.self_attn.v_proj.weight"), &[g4st::HKV_GLOBAL * g4st::HD_GLOBAL, g4st::D], Dtype::BF16),
+            unsupported: false,
+            want: format!(
+                "{}: unexpected tensor (layer 1 is full_attention with attention_k_eq_v = true)",
+                full("layers.1.self_attn.v_proj.weight")
+            ),
+        },
+        Case {
+            label: "router without experts",
+            config: g4st::config_json(),
+            tensors: without(&[full("layers.0.router.proj.weight")]),
+            unsupported: false,
+            want: format!("{l0}: router.proj.weight and experts.gate_up_proj must both be present (router missing, experts present)"),
+        },
+        Case {
+            label: "enabled MoE without router or experts",
+            config: g4st::config_json(),
+            tensors: without(&[full("layers.0.router.proj.weight"), full("layers.0.experts.gate_up_proj")]),
+            unsupported: false,
+            want: format!("{l0}: missing {l0}.router.proj.weight (config.json enable_moe_block is true)"),
+        },
+        Case {
+            label: "MoE tensors with MoE disabled",
+            config: g4st::config_replace(r#""enable_moe_block": true"#, r#""enable_moe_block": false"#),
+            tensors: g4st::tensors(),
+            unsupported: false,
+            want: format!("{l0}: router/experts tensors present but config.json does not enable enable_moe_block"),
+        },
+        Case {
+            label: "missing lm_head",
+            config: g4st::config_json(),
+            tensors: without(&["lm_head.weight".to_string()]),
+            unsupported: false,
+            want: "tie_word_embeddings is false but there is no lm_head.weight".into(),
+        },
+        Case {
+            label: "missing embed_tokens",
+            config: g4st::config_json(),
+            tensors: without(&[full("embed_tokens.weight")]),
+            unsupported: false,
+            want: "no embed_tokens.weight tensor".into(),
+        },
+    ];
+    let tmp = TmpPath::dir("rustmlx_gemma4_st", "refusals");
+    for (i, c) in cases.iter().enumerate() {
+        let dir = tmp.join(format!("case-{i}"));
+        g4st::write_single(&dir, &c.config, &c.tensors);
+        match LlamaModel::load(&dir, Device::Cpu) {
+            Err(Error::Unsupported(m)) if c.unsupported => assert_eq!(m, c.want, "case {}", c.label),
+            Err(Error::Format(m)) if !c.unsupported => assert_eq!(m, c.want, "case {}", c.label),
+            Err(e) => panic!("case {} ({}): unexpected error {e}", c.label, i),
+            Ok(_) => panic!("case {} ({}): loaded without error", c.label, i),
+        }
+    }
+}

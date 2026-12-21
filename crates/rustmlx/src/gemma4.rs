@@ -5,6 +5,7 @@
 
 mod batch_decode;
 pub(crate) use batch_decode::forward_batch_tokens_selected;
+pub(crate) mod safetensors;
 
 use crate::inkling2::tanh_f32;
 use crate::kvcache::{KvCache, KvCacheConfig, KvDims, KvEstimate, KvUse};

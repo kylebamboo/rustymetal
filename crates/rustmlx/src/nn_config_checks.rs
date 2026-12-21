@@ -31,13 +31,24 @@ const HF_DEFAULT_MAX_WINDOW_LAYERS: usize = 28;
 ///
 /// Returns the uniform active window, `None` when no layer slides.
 pub(crate) fn check(t: &Json, num_layers: usize) -> Result<Option<usize>> {
-    match t.get("hidden_act").filter(|v| !v.is_null()) {
-        None => {}
-        Some(v) => match v.as_str() {
-            Some("silu") => {}
-            Some(act) => return Err(Error::Unsupported(format!("config.json: hidden_act {act:?} (only \"silu\" is supported)"))),
-            None => return Err(cfg_err(format!("hidden_act {} is not a string", v.to_json()))),
-        },
+    let mt = t.get("model_type").and_then(Json::as_str);
+    let is_gemma4 = matches!(mt, Some("gemma4" | "gemma4_text"));
+    // Gemma 4 (`docs/FP_CONTRACT_GEMMA4.md` §1/§2.4) uses `gelu_pytorch_tanh` GeGLU MLPs; HF
+    // configs spell the key `hidden_activation` (a legacy `hidden_act` is accepted too).
+    let keys: [&str; 2] = if is_gemma4 { ["hidden_act", "hidden_activation"] } else { ["hidden_act", "hidden_act"] };
+    for k in keys {
+        match t.get(k).filter(|v| !v.is_null()) {
+            None => {}
+            Some(v) => match v.as_str() {
+                Some("silu") => {}
+                Some("gelu_pytorch_tanh") if is_gemma4 => {}
+                Some(act) => {
+                    let allowed = if is_gemma4 { "\"gelu_pytorch_tanh\"" } else { "\"silu\"" };
+                    return Err(Error::Unsupported(format!("config.json: {k} {act:?} (only {allowed} is supported)")));
+                }
+                None => return Err(cfg_err(format!("{k} {} is not a string", v.to_json()))),
+            },
+        }
     }
     let use_sw = match t.get("use_sliding_window").filter(|v| !v.is_null()) {
         None => None,
@@ -64,7 +75,6 @@ pub(crate) fn check(t: &Json, num_layers: usize) -> Result<Option<usize>> {
                 .ok_or_else(|| cfg_err(format!("max_window_layers {} must be a non-negative integer", v.to_json())))?,
         ),
     };
-    let mt = t.get("model_type").and_then(Json::as_str);
     let is_qwen = mt.is_some_and(|m| m == "qwen2" || m.starts_with("qwen2_") || m == "qwen3" || m.starts_with("qwen3_"));
     // Explicit `layer_types` (transformers >= 4.53): validate and honour directly.
     // In HF, "sliding_attention" runs full attention when sliding_window is null (or
@@ -80,11 +90,16 @@ pub(crate) fn check(t: &Json, num_layers: usize) -> Result<Option<usize>> {
         for entry in arr {
             match entry.as_str() {
                 Some("full_attention" | "linear_attention") => {}
-                Some("sliding_attention") if !sw_active => {}
+                Some("sliding_attention") if !sw_active || is_gemma4 => {}
                 Some(other) => return Err(Error::Unsupported(format!("config.json: layer_types entry {other:?} (sliding_window = {sw:?}) is not supported"))),
                 None => return Err(cfg_err(format!("layer_types entry {} is not a string", entry.to_json()))),
             }
         }
+        return Ok(None);
+    }
+    // Gemma 4's heterogeneous 5:1 SWA / global schedule is applied per layer by its own loader
+    // (`crate::gemma4::safetensors`); a uniform sliding window does not apply.
+    if is_gemma4 {
         return Ok(None);
     }
     let Some(sw) = sw else {
@@ -138,6 +153,17 @@ mod tests {
         assert!(run(r#"{"hidden_act": "silu"}"#, 28).is_ok());
         assert!(matches!(run(r#"{"hidden_act": "gelu"}"#, 28), Err(Error::Unsupported(_))));
         assert!(matches!(run(r#"{"hidden_act": 42}"#, 28), Err(Error::Format(_))));
+        // `gelu_pytorch_tanh` is refused for other architectures and accepted only for Gemma 4.
+        assert!(matches!(run(r#"{"hidden_act": "gelu_pytorch_tanh"}"#, 28), Err(Error::Unsupported(_))));
+        let g4 = r#"{"model_type":"gemma4_text","hidden_activation":"gelu_pytorch_tanh","sliding_window":512,"layer_types":["sliding_attention","full_attention"]}"#;
+        assert!(run(g4, 2).is_ok());
+        assert!(run(r#"{"model_type":"gemma4","hidden_activation":"silu","sliding_window":512}"#, 2).is_ok());
+        assert!(matches!(run(r#"{"model_type":"gemma4","hidden_activation":"error"}"#, 2), Err(Error::Unsupported(_))));
+        assert!(matches!(run(r#"{"model_type":"gemma4","hidden_activation":7}"#, 2), Err(Error::Format(_))));
+        // Gemma 4's per-layer SWA schedule is handled by its own loader, never as a uniform window.
+        assert_eq!(run(r#"{"model_type":"gemma4_text","sliding_window":512,"max_position_embeddings":131072}"#, 2).unwrap(), None);
+        assert!(run(r#"{"model_type":"gemma4_text","sliding_window":512,"layer_types":["sliding_attention","full_attention"]}"#, 2).is_ok());
+        assert!(matches!(run(r#"{"model_type":"gemma4_text","layer_types":["full_attention","chunked_attention"]}"#, 2), Err(Error::Unsupported(_))));
     }
 
     #[test]

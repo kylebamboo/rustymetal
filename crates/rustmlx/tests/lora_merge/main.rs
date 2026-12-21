@@ -150,11 +150,25 @@ fn zero_b_merge_preserves_logits_and_canonicalises_negative_zero() {
     let dir = tmp_dir("neg-zero");
     write_dense_checkpoint(&dir, Dtype::F32, true, false, 102);
     let mut m = LlamaModel::load(&dir, Device::Gpu).unwrap();
-    if let Projections::Fused { layer: Linear::Dense { w, .. }, .. } = &mut m.layers[0].attn_mut().unwrap().qkv {
-        let mut v = w.to_vec().unwrap();
-        v[0] = -0.0f32;
-        v[H * HD * D] = -0.0f32; // inside k_proj slice (unadapted below)
-        *w = Array::from_slice(&v, w.shape(), Device::Gpu).unwrap();
+    // Mapped safetensors q/k/v stay `Projections::Separate` (zero-copy); GGUF/in-memory dense
+    // checkpoints fuse. Negative zero must canonicalise in both layouts.
+    match &mut m.layers[0].attn_mut().unwrap().qkv {
+        Projections::Fused { layer: Linear::Dense { w, .. }, .. } => {
+            let mut v = w.to_vec().unwrap();
+            v[0] = -0.0f32;
+            v[H * HD * D] = -0.0f32; // inside k_proj slice (unadapted below)
+            *w = Array::from_slice(&v, w.shape(), Device::Gpu).unwrap();
+        }
+        Projections::Separate(parts) => {
+            for (i, part) in parts.iter_mut().enumerate().take(2) {
+                let Linear::Dense { w, .. } = part else { panic!("expected dense qkv part") };
+                let mut v = w.to_vec().unwrap();
+                v[0] = -0.0f32;
+                assert_eq!(v.len(), if i == 0 { H * HD * D } else { HKV * HD * D });
+                *w = Array::from_slice(&v, w.shape(), Device::Gpu).unwrap();
+            }
+        }
+        _ => panic!("expected dense qkv"),
     }
     let cfg = LoraConfig {
         target_modules: lora::Targets::Modules(vec!["q_proj".into()]),
@@ -162,12 +176,21 @@ fn zero_b_merge_preserves_logits_and_canonicalises_negative_zero() {
     };
     let a = LoraAdapter::new(&m, cfg).unwrap();
     a.merge_into(&mut m, None).unwrap();
-    if let Projections::Fused { layer: Linear::Dense { w, .. }, .. } = &m.layers[0].attn().unwrap().qkv {
-        let b = bits(w);
-        assert_eq!(b[0], 0.0f32.to_bits(), "adapted q_proj -0.0 must canonicalise to +0.0");
-        assert_eq!(b[H * HD * D], (-0.0f32).to_bits(), "unadapted k_proj -0.0 must remain -0.0");
-    } else {
-        panic!("expected fused qkv");
+    match &m.layers[0].attn().unwrap().qkv {
+        Projections::Fused { layer: Linear::Dense { w, .. }, .. } => {
+            let b = bits(w);
+            assert_eq!(b[0], 0.0f32.to_bits(), "adapted q_proj -0.0 must canonicalise to +0.0");
+            assert_eq!(b[H * HD * D], (-0.0f32).to_bits(), "unadapted k_proj -0.0 must remain -0.0");
+        }
+        Projections::Separate(parts) => {
+            let (Linear::Dense { w: q, .. }, Linear::Dense { w: k, .. }) = (&parts[0], &parts[1])
+            else {
+                panic!("expected dense q/k parts")
+            };
+            assert_eq!(bits(q)[0], 0.0f32.to_bits(), "adapted q_proj -0.0 must canonicalise to +0.0");
+            assert_eq!(bits(k)[0], (-0.0f32).to_bits(), "unadapted k_proj -0.0 must remain -0.0");
+        }
+        _ => panic!("expected dense qkv"),
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

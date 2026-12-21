@@ -1,10 +1,11 @@
 //! A weight file's bytes as GPU-visible storage, shared by the safetensors and GGUF readers.
 //!
 //! The file is mapped privately (copy-on-write) in page-aligned windows ([`HostMem::map_file_range`]).
-//! Each window is at most `min(maxBufferLength, 16 GiB)` and is cut so a tensor that fits in one
+//! Each window is at most `min(maxBufferLength, 8 GiB)` and is cut so a tensor that fits in one
 //! window never straddles it. A tensor is an array over the window that contains it, at a
 //! buffer-local element offset, so the kernels' 32-bit indices stay in range past the first
-//! 16 GiB of the file. If the data section does not start on an 8-byte boundary, the file is
+//! 8 GiB of the file (the cap is two bytes times `u32::MAX`, so a `u32` element index holds for
+//! 1-byte and 2-byte elements such as BF16/F16 as well as for 4-byte words). If the data section does not start on an 8-byte boundary, the file is
 //! copied once into page-aligned memory shifted so it does, when that copy fits in one buffer.
 //! A tensor whose position is still not a multiple of its element size, or whose buffer-local
 //! element range exceeds 32-bit indexing, or which no window contains whole, is copied on its own.
@@ -188,7 +189,7 @@ impl FileImage {
 
     /// Whether bytes `[begin, end)` can be viewed in place as elements of `esize` bytes.
     /// The offset is local to the window that contains the range, so it stays within
-    /// [`MAX_ELEMENT`] even when the tensor sits past 16 GiB in the file.
+    /// [`MAX_ELEMENT`] even when the tensor sits past 8 GiB in the file.
     pub(crate) fn is_shared(&self, begin: usize, end: usize, esize: usize) -> bool {
         self.view_at(begin, end, esize).is_some()
     }
@@ -328,11 +329,13 @@ fn shared(windows: Vec<Window>, data_start: usize, raw_data_start: usize, ro: Re
     }
 }
 
-/// Largest window: a page multiple ≤ `max_buffer` and ≤ 2^32 − 1 `u32` words (just under 16 GiB),
-/// so a buffer-local [`FileImage::words_view`] index fits in `u32`.
+/// Largest window: a page multiple ≤ `max_buffer` and ≤ 2·(2^32 − 1) bytes (~8 GiB), so a
+/// buffer-local element index fits in `u32` for 1-, 2- and 4-byte elements (BF16/F16 need
+/// `(local + n) / 2 <= u32::MAX`, which is what sets the cap; a 4-byte
+/// [`FileImage::words_view`] index fit inside it with room to spare).
 fn window_cap(max_buffer: usize) -> usize {
-    let words = (u32::MAX as usize).saturating_mul(4);
-    max_buffer.min(words) / PAGE_SIZE * PAGE_SIZE
+    let cap = (u32::MAX as usize).saturating_mul(2);
+    max_buffer.min(cap) / PAGE_SIZE * PAGE_SIZE
 }
 
 /// Page-aligned `(file_offset, length)` windows. Each length is ≤ [`window_cap`]. A span that
@@ -493,13 +496,51 @@ mod tests {
         assert!(FileImage::open_prefix(Path::new("x"), &mut file, &|_: &[u8], _| Err::<(usize, ()), _>("bad".to_string())).is_err());
     }
 
+    /// A BF16 tensor past 8 GiB in the file (second ~8 GiB window) still resolves to a
+    /// buffer-local `u32` element offset, so `view_at` returns `Some` (a view) rather than
+    /// falling back to a copy; a single window longer than `window_cap` would not fit
+    /// (`9 GiB / 2 > u32::MAX`), which is why the cap is `2 · u32::MAX` bytes.
+    #[test]
+    fn view_at_keeps_bfloat16_elements_in_u32_past_8_gib() {
+        let page = PAGE_SIZE;
+        let storage = Arc::new(Storage::from_host_mem(HostMem::zeroed(page).unwrap()).unwrap());
+        let cap = window_cap(usize::MAX);
+        assert!(cap <= (u32::MAX as usize) * 2, "window cap must keep esize=2 indices in u32: {cap}");
+        // Metadata only: two ~8 GiB windows so the locate logic is exercised without allocating them.
+        let window = |origin: usize| Window { storage: storage.clone(), origin, len: cap };
+        let img = FileImage {
+            backing: Backing::Shared {
+                windows: vec![window(0), window(cap)],
+                data_start: 0,
+                ro: ReadOnlyBytes::Owned(Vec::new().into_boxed_slice()),
+                raw_data_start: 0,
+            },
+            mapped: true,
+        };
+        let begin = cap + (1usize << 30); // past 8 GiB in the file, local offset 1 GiB
+        assert!(begin > 8usize << 30, "begin must sit past 8 GiB");
+        assert!(img.view_at(begin, begin + 4, 2).is_some(), "a BF16 range past 8 GiB is viewed in place");
+        assert!(img.view_at(begin, begin + 4, 4).is_some(), "a u32 range past 8 GiB is viewed in place");
+        // At the far end of a capped window the last BF16 element index is still u32::MAX; one past it copies.
+        let mut img1 = img;
+        if let Backing::Shared { windows, .. } = &mut img1.backing {
+            windows.truncate(1);
+            windows[0].len = (u32::MAX as usize) * 2;
+        }
+        assert!(img1.view_at(0, (u32::MAX as usize) * 2, 2).is_some(), "last u32 BF16 element is in range");
+        assert!(img1.view_at(0, (u32::MAX as usize) * 2 + 2, 2).is_none(), "past u32 BF16 elements copies");
+        // A single window no longer spans a 9 GiB offset (which would put BF16 past u32 indexing).
+        assert!(img1.view_at(9usize << 30, (9usize << 30) + 4, 2).is_none(), "a 9 GiB offset is not inside the capped window");
+    }
+
     /// Windows stay page-aligned and inside the cap. A span that fits is not cut; a span longer
     /// than the cap is not contained; a leading hole is not a window.
     #[test]
     fn windows_do_not_cut_a_span_that_fits() {
         let page = PAGE_SIZE;
         let cap = window_cap(usize::MAX);
-        assert!(cap.is_multiple_of(page) && cap <= (u32::MAX as usize) * 4 && cap <= 1 << 34);
+        assert!(cap.is_multiple_of(page) && cap <= (u32::MAX as usize) * 2 && cap <= 1 << 33);
+        assert!(cap > (1 << 33) - 2 * page, "the cap is just under 8 GiB, got {cap}");
         assert_eq!(window_cap(page - 1), 0);
         assert_eq!(window_cap(page + 10), page);
         let max = 2 * page;
