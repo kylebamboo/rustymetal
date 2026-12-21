@@ -153,15 +153,37 @@ fn fuse_adapter_matches_adapter_and_merge_into_and_clears_model_adapter() {
         assert!(m_fuse.adapter.is_none(), "{dt:?}: fuse must leave model.adapter = None");
         assert_eq!(m_fuse.activation_dtype(), dt, "{dt:?}: activation dtype changed");
         let attn = m_fuse.layers[0].attn().unwrap();
-        let Projections::Fused { layer: Linear::Dense { w: qkv, .. }, .. } = &attn.qkv else {
-            panic!("{dt:?}: expected dense fused qkv");
-        };
-        assert_eq!(qkv.dtype(), dt, "{dt:?}: qkv weight dtype changed");
+        match &attn.qkv {
+            Projections::Fused { layer: Linear::Dense { w: qkv, .. }, .. } => {
+                assert_eq!(qkv.dtype(), dt, "{dt:?}: qkv weight dtype changed");
+            }
+            Projections::Separate(parts) => {
+                assert_eq!(parts.len(), 3, "{dt:?}: expected 3 separate qkv parts");
+                for part in parts {
+                    let Linear::Dense { w, .. } = part else {
+                        panic!("{dt:?}: expected dense qkv part");
+                    };
+                    assert_eq!(w.dtype(), dt, "{dt:?}: qkv weight dtype changed");
+                }
+            }
+            _ => panic!("{dt:?}: expected dense fused or separate qkv"),
+        }
         let FeedForward::Dense(mlp) = &m_fuse.layers[0].mlp else { panic!("{dt:?}: expected dense mlp") };
-        let Projections::Fused { layer: Linear::Dense { w, .. }, .. } = &mlp.gate_up else {
-            panic!("{dt:?}: expected dense fused gate/up");
-        };
-        assert_eq!(w.dtype(), dt, "{dt:?}: gate/up weight dtype changed");
+        match &mlp.gate_up {
+            Projections::Fused { layer: Linear::Dense { w, .. }, .. } => {
+                assert_eq!(w.dtype(), dt, "{dt:?}: gate/up weight dtype changed");
+            }
+            Projections::Separate(parts) => {
+                assert_eq!(parts.len(), 2, "{dt:?}: expected 2 separate gate/up parts");
+                for part in parts {
+                    let Linear::Dense { w, .. } = part else {
+                        panic!("{dt:?}: expected dense gate/up part");
+                    };
+                    assert_eq!(w.dtype(), dt, "{dt:?}: gate/up weight dtype changed");
+                }
+            }
+            _ => panic!("{dt:?}: expected dense fused or separate gate/up"),
+        }
         let Linear::Dense { w: down, .. } = &mlp.down else { panic!("{dt:?}: expected dense down") };
         assert_eq!(down.dtype(), dt, "{dt:?}: down weight dtype changed");
 
