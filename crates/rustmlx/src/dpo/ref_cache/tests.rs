@@ -211,4 +211,24 @@ fn fail_closed_on_every_metadata_schema_dtype_shape_nan_and_pair_digest_mismatch
     };
     let key_chat = RefCacheKey::from_parts(&pairs, &chat_delim, false, "1".repeat(64), "2".repeat(64), NONE_SHA256.to_string(), 0).unwrap();
     assert!(matches!(load_ref_cache(&good_path, &key_chat, Device::Cpu), Err(Error::InvalidArgument(s)) if s.contains("delimiters_sha256")));
+
+    // 10. Non-ASCII / multi-byte UTF-8 cached metadata must return InvalidArgument (never panic on char boundary)
+    for utf8_val in ["€€€€€€".to_string(), "€".repeat(20)] {
+        let mut m = base_meta();
+        m.iter_mut().find(|(k, _)| k == "dataset_sha256").unwrap().1 = utf8_val;
+        let p = save_custom("utf8_meta.st", &[("ref_nll_w", &rw), ("ref_nll_l", &rl), ("pair_sha256", &pair_arr)], &m);
+        let err = load_ref_cache(&p, &key, Device::Cpu).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(ref s) if s.contains("dataset_sha256") && s.contains(&key.dataset_sha256[..16])),
+            "non-ASCII dataset_sha256 should return InvalidArgument without panic, got: {err:?}"
+        );
+    }
+
+    // 11. Inconsistent caller-constructed RefCacheKey.pair_words length fails closed with InvalidArgument (never panics)
+    let mut bad_key = key.clone();
+    bad_key.pair_words.pop();
+    assert!(matches!(
+        load_ref_cache(&good_path, &bad_key, Device::Cpu),
+        Err(Error::InvalidArgument(s)) if s.contains("pair_sha256 words length")
+    ));
 }
