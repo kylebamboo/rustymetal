@@ -160,32 +160,37 @@ def verify_binary(binary, head):
     recorded = binary_commit(binary)
     if recorded is not None:
         if not commit_matches(recorded, head):
-            refuse(f"refusing to benchmark unverified rustymetal binary {binary}: stamp {recorded[:12]} != HEAD {head[:12]}")
+            shown = f"{recorded[:12]}-dirty" if recorded.endswith("-dirty") else recorded[:12]
+            refuse(f"refusing to benchmark unverified rustymetal binary {binary}: stamp {shown} != HEAD {head[:12]}")
         return head
-    if head[:7] in os.path.abspath(binary):
+    tagged_re = rf"(?<![0-9a-f]){re.escape(head[:7].lower())}[0-9a-f]*(?!-dirty)(?![0-9a-f])"
+    if re.search(tagged_re, os.path.abspath(binary).lower()):
         return head
     refuse(f"refusing to benchmark unverified rustymetal binary {binary}: no commit stamp matching HEAD {head[:12]} "
            f"(pass --bin from a commit-tagged build, or omit --bin to build into target/{TARGET_SUBDIR}/<commit>)")
 
-def bench_target_dir(root, head):
-    return os.path.join(root, "target", TARGET_SUBDIR, head)
+def bench_target_dir(root, head, dirty=False):
+    return os.path.join(root, "target", TARGET_SUBDIR, f"{head}-dirty" if dirty else head)
 
-def ensure_binary(root, head, bin_path=None):
-    """`--bin PATH` verified against HEAD, else build into a commit-tagged target dir and reuse it."""
+def ensure_binary(root, head, bin_path=None, dirty=()):
+    """`--bin PATH` verified against HEAD, else build into a commit-tagged target dir and reuse clean builds."""
     if bin_path is not None:
         binary = os.path.abspath(os.path.expanduser(bin_path))
         return {"path": binary, "commit": verify_binary(binary, head), "built": False}
-    target = bench_target_dir(root, head)
+    is_dirty = bool(dirty)
+    stamp_val = f"{head}-dirty" if is_dirty else head
+    target = bench_target_dir(root, head, dirty=is_dirty)
     binary = os.path.join(target, "release", "rustymetal")
     stamp = os.path.join(target, STAMP_NAME)
-    if os.path.isfile(binary) and os.access(binary, os.X_OK):
+    if not is_dirty and os.path.isfile(binary) and os.access(binary, os.X_OK):
         try:
             with open(stamp) as f:
                 if commit_matches(f.read().strip(), head):
                     return {"path": binary, "commit": head, "built": False}
         except OSError:
             pass
-    print(f"building rustymetal at {head[:12]} into {target} ...", flush=True)
+    label = f"{head[:12]}-dirty" if is_dirty else head[:12]
+    print(f"building rustymetal at {label} into {target} ...", flush=True)
     env = dict(os.environ)
     env.pop("CARGO_TARGET_DIR", None)  # the commit-tagged --target-dir is the build location
     r = subprocess.run(["cargo", "build", "--release", "--bin", "rustymetal", "--target-dir", target], cwd=root, env=env)
@@ -193,8 +198,8 @@ def ensure_binary(root, head, bin_path=None):
         sys.exit(f"cargo build failed (exit {r.returncode}); refusing to benchmark without a verified binary")
     os.makedirs(target, exist_ok=True)
     with open(stamp, "w") as f:
-        f.write(head + "\n")
-    return {"path": binary, "commit": head, "built": True}
+        f.write(stamp_val + "\n")
+    return {"path": binary, "commit": stamp_val, "built": True}
 
 def parse_sw_vers(text):
     ver = re.search(r"ProductVersion:\s*(\S+)", text)
@@ -660,6 +665,8 @@ def parse_args(argv):
         sys.exit("--chunks must be a non-empty list of positive integers")
     if opts["repeats"] <= 0 or opts["tokens"] <= 0 or opts["prompt_tokens"] <= 0:
         sys.exit("--repeats, --tokens and --prompt-tokens must be positive")
+    if not all(math.isfinite(opts[k]) and opts[k] > 0 for k in ("threshold_ms", "timeout")):
+        sys.exit("--threshold-ms and --timeout must be finite positive numbers")
     return opts
 
 def print_summary(doc):
@@ -679,11 +686,11 @@ def main(argv=None):
     head = git_head(ROOT)
     dirty = require_clean_tree(ROOT, allow_dirty=opts["allow_dirty"])
     idle = require_idle(skip=opts["skip_idle_check"])
-    binary = ensure_binary(ROOT, head, opts["bin"])
     small_path, large_path = model_path(opts["small_model"]), model_path(opts["large_model"])
     for label, path in (("small", small_path), ("large", large_path)):
         if not os.path.exists(path):
             sys.exit(f"{label} model not found: {path}")
+    binary = ensure_binary(ROOT, head, opts["bin"], dirty=dirty)
     machine = machine_info(head)
     tmpdir = tempfile.mkdtemp(prefix="router-contention-")
     chunks = []
