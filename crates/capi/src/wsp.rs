@@ -153,6 +153,30 @@ fn check_finite_f64(xs: &[f64], name: &str) -> std::result::Result<(), FfiError>
     Ok(())
 }
 
+fn check_out_ptr<T>(ptr: *mut T, name: &str) -> std::result::Result<(), FfiError> {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(FfiError::InvalidArg(format!("{name} output pointer is null or unaligned")));
+    }
+    Ok(())
+}
+
+fn check_out_buf<T>(ptr: *mut T, len: usize, name: &str) -> std::result::Result<(), FfiError> {
+    if len == 0 {
+        return Ok(());
+    }
+    check_out_ptr(ptr, name)?;
+    if len.checked_mul(std::mem::size_of::<T>()).is_none_or(|b| b > isize::MAX as usize) {
+        return Err(FfiError::InvalidArg(format!("{name} byte length overflows isize::MAX")));
+    }
+    Ok(())
+}
+
+fn lock_session(
+    entry: &Arc<Mutex<WspSessionSlot>>,
+) -> std::result::Result<std::sync::MutexGuard<'_, WspSessionSlot>, FfiError> {
+    entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))
+}
+
 fn consume_budget(slot: &mut WspSessionSlot, cost: u64) -> std::result::Result<(), FfiError> {
     if slot.forwards_used.saturating_add(cost) > slot.forward_budget {
         return Err(FfiError::BudgetExceeded(BUDGET_EXHAUSTED_MSG.into()));
@@ -162,20 +186,12 @@ fn consume_budget(slot: &mut WspSessionSlot, cost: u64) -> std::result::Result<(
 }
 
 fn apply_op_locked(slot: &mut WspSessionSlot, op: &EditOp) -> std::result::Result<(), FfiError> {
-    let mut model = slot
-        .model_slot
-        .lock
-        .write()
-        .map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
-    let cur_epoch = slot.model_slot.epoch.load(Ordering::SeqCst);
-    if cur_epoch != slot.expected_epoch {
-        return Err(FfiError::InvalidArg(
-            "model epoch changed outside WSP session".into(),
-        ));
+    let mut model = slot.model_slot.lock.write().map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
+    if slot.model_slot.epoch.load(Ordering::SeqCst) != slot.expected_epoch {
+        return Err(FfiError::InvalidArg("model epoch changed outside WSP session".into()));
     }
     slot.session.apply(&mut model, op)?;
-    let next_epoch = slot.model_slot.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-    slot.expected_epoch = next_epoch;
+    slot.expected_epoch = slot.model_slot.epoch.fetch_add(1, Ordering::SeqCst) + 1;
     Ok(())
 }
 
@@ -304,8 +320,9 @@ pub extern "C" fn rx_wsp_session_free(handle: u64) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_wsp_forwards_remaining(handle: u64, out_remaining: *mut u64) -> i32 {
     ffi_guard(|| {
+        check_out_ptr(out_remaining, "out_remaining")?;
         let entry = wsp_sessions().get_cloned(handle)?;
-        let slot = entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))?;
+        let slot = lock_session(&entry)?;
         let rem = slot.forward_budget.saturating_sub(slot.forwards_used);
         // SAFETY: `write_out` validates `out_remaining` for non-null and alignment.
         unsafe { write_out(out_remaining, rem, "out_remaining") }
@@ -316,8 +333,7 @@ pub unsafe extern "C" fn rx_wsp_forwards_remaining(handle: u64, out_remaining: *
 pub extern "C" fn rx_wsp_snapshot(handle: u64) -> i32 {
     ffi_guard(|| {
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))?;
-        slot.session.snapshot();
+        lock_session(&entry)?.session.snapshot();
         Ok(())
     })
 }
@@ -326,8 +342,7 @@ pub extern "C" fn rx_wsp_snapshot(handle: u64) -> i32 {
 pub extern "C" fn rx_wsp_commit(handle: u64) -> i32 {
     ffi_guard(|| {
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))?;
-        let _ = slot.session.commit();
+        let _ = lock_session(&entry)?.session.commit();
         Ok(())
     })
 }
@@ -385,14 +400,6 @@ fn write_col_scores_out(
     unsafe { write_slice(out_scores, &c_scores, "out_scores") }
 }
 
-fn lock_session(
-    entry: &Arc<Mutex<WspSessionSlot>>,
-) -> std::result::Result<std::sync::MutexGuard<'_, WspSessionSlot>, FfiError> {
-    entry
-        .lock()
-        .map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_wsp_locate_down_proj_columns(
     handle: u64,
@@ -409,13 +416,15 @@ pub unsafe extern "C" fn rx_wsp_locate_down_proj_columns(
     out_len: *mut usize,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() {
-            return Err(FfiError::InvalidArg("out_len is null".into()));
-        }
+        check_out_ptr(out_len, "out_len")?;
+        check_out_buf(out_scores, capacity, "out_scores")?;
         let tgt = parse_target(target)?;
         // SAFETY: `read_slice` validates non-null, alignment, and byte bounds.
         let d_slice = unsafe { read_slice(d_res, d_len, "d_res")? };
         check_finite_f64(d_slice, "d_res")?;
+        if mean_act_neg.is_null() != mean_act_pos.is_null() {
+            return Err(FfiError::InvalidArg("mean_act_neg/pos must both be null or non-null".into()));
+        }
         let (neg_opt, pos_opt) = if mean_act_neg.is_null() && mean_act_pos.is_null() && act_len == 0 {
             (None, None)
         } else {
@@ -450,9 +459,8 @@ pub unsafe extern "C" fn rx_wsp_locate_attention_heads(
     out_len: *mut usize,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() {
-            return Err(FfiError::InvalidArg("out_len is null".into()));
-        }
+        check_out_ptr(out_len, "out_len")?;
+        check_out_buf(out_scores, capacity, "out_scores")?;
         // SAFETY: `read_slice` validates non-null, alignment, and byte bounds.
         let d_slice = unsafe { read_slice(d_res, d_len, "d_res")? };
         // SAFETY: `read_slice` validates non-null, alignment, and byte bounds.
@@ -499,9 +507,8 @@ pub unsafe extern "C" fn rx_wsp_locate_moe_expert_columns(
     out_len: *mut usize,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() {
-            return Err(FfiError::InvalidArg("out_len is null".into()));
-        }
+        check_out_ptr(out_len, "out_len")?;
+        check_out_buf(out_scores, capacity, "out_scores")?;
         let tgt = parse_expert_target(target)?;
         // SAFETY: `read_slice` validates non-null, alignment, and byte bounds.
         let d_slice = unsafe { read_slice(d_res, d_len, "d_res")? };
@@ -543,7 +550,7 @@ pub unsafe extern "C" fn rx_wsp_apply_project_columns(
         check_finite_f32(d_slice, "dir_f32")?;
 
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))?;
+        let mut slot = lock_session(&entry)?;
         let op = EditOp::ProjectColumns {
             layer,
             target: tgt,
@@ -574,7 +581,7 @@ pub unsafe extern "C" fn rx_wsp_apply_scale_columns(
         let c_slice = unsafe { read_slice(cols, cols_len, "cols")? };
 
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))?;
+        let mut slot = lock_session(&entry)?;
         let op = EditOp::ScaleColumns { layer, target: tgt, cols: c_slice.to_vec(), scale };
         apply_op_locked(&mut slot, &op)
     })
@@ -592,7 +599,7 @@ pub extern "C" fn rx_wsp_apply_scale_attention_head(
             return Err(FfiError::InvalidArg(format!("scale must be finite, got {scale}")));
         }
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))?;
+        let mut slot = lock_session(&entry)?;
         let op = EditOp::ScaleAttentionHead { layer, head, scale };
         apply_op_locked(&mut slot, &op)
     })
@@ -622,7 +629,7 @@ pub unsafe extern "C" fn rx_wsp_apply_project_expert_columns(
         check_finite_f32(d_slice, "dir_f32")?;
 
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))?;
+        let mut slot = lock_session(&entry)?;
         let op = EditOp::ProjectExpertColumns {
             layer,
             target: tgt,
@@ -655,7 +662,7 @@ pub unsafe extern "C" fn rx_wsp_apply_scale_expert_columns(
         let c_slice = unsafe { read_slice(cols, cols_len, "cols")? };
 
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))?;
+        let mut slot = lock_session(&entry)?;
         let op = EditOp::ScaleExpertColumns { layer, target: tgt, expert, cols: c_slice.to_vec(), scale };
         apply_op_locked(&mut slot, &op)
     })
@@ -674,9 +681,7 @@ pub unsafe extern "C" fn rx_wsp_generate_greedy(
     out_len: *mut usize,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() {
-            return Err(FfiError::InvalidArg("out_len is null".into()));
-        }
+        check_out_ptr(out_len, "out_len")?;
         // SAFETY: `read_slice` validates non-null, alignment, and byte bounds.
         let pr = unsafe { read_slice(prompt, prompt_len, "prompt")? };
         // SAFETY: `read_slice` validates non-null, alignment, and byte bounds.
@@ -686,15 +691,12 @@ pub unsafe extern "C" fn rx_wsp_generate_greedy(
                 "out_tokens capacity {capacity} < max_new_tokens {max_new_tokens}"
             )));
         }
+        check_out_buf(out_tokens, max_new_tokens, "out_tokens")?;
 
         let entry = wsp_sessions().get_cloned(handle)?;
-        let mut slot = entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))?;
+        let mut slot = lock_session(&entry)?;
         consume_budget(&mut slot, 1)?;
-        let model = slot
-            .model_slot
-            .lock
-            .read()
-            .map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
+        let model = slot.model_slot.lock.read().map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
         let generated = model.generate_greedy(pr, max_new_tokens, stop, |_| {})?;
         // SAFETY: `write_out` checks alignment and non-null.
         unsafe { write_out(out_len, generated.len(), "out_len")? };
@@ -711,11 +713,10 @@ pub unsafe extern "C" fn rx_wsp_export_edits_json(
     out_len: *mut usize,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() {
-            return Err(FfiError::InvalidArg("out_len is null".into()));
-        }
+        check_out_ptr(out_len, "out_len")?;
+        check_out_buf(out_buf, capacity, "out_buf")?;
         let entry = wsp_sessions().get_cloned(handle)?;
-        let slot = entry.lock().map_err(|_| FfiError::Internal("WSP session mutex poisoned".into()))?;
+        let slot = lock_session(&entry)?;
         let text = slot.session.edits_json();
         let bytes = text.as_bytes();
         // SAFETY: `write_out` checks alignment and non-null.
