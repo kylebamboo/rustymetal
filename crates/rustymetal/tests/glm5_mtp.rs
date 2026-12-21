@@ -457,12 +457,9 @@ fn prefill(model: &rustymetal::nn::LlamaModel, prompts: &[&[u32]]) -> Result<Vec
 /// B = 3, distinct offsets, ragged lengths, both `capture_spec_steps` settings, mixed
 /// `all_rows_per_slot`. Exact mode must not build a Fast MLA / mHC / KDA / flash prim.
 /// Rejection restores KDA state and the committed MLA / indexer prefix.
-#[test]
-fn glm5_ragged_batch_matches_single_slot_exact() -> Result<()> {
-    let bytes = build_synthetic_glm5_mtp_gguf(1, true, false)?;
-    let path = write_temp_gguf("glm5_mtp_batch", &bytes)?;
-    let mut model = Gguf::open(&path, Device::Gpu)?.load_model()?;
-    let _ = std::fs::remove_file(&path);
+/// Batch and single-slot stay on the same device.
+fn glm5_parity(model: &mut rustymetal::nn::LlamaModel) -> Result<()> {
+    let dev = model.device;
     model.exec_mode = ExecMode::Exact;
     assert!(model.supports_batch_decode());
 
@@ -471,8 +468,8 @@ fn glm5_ragged_batch_matches_single_slot_exact() -> Result<()> {
     let probe = [7u32];
 
     let mixed = [false, true, false];
-    let mut batch = prefill(&model, &prompts)?;
-    let mut single = prefill(&model, &prompts)?;
+    let mut batch = prefill(model, &prompts)?;
+    let mut single = prefill(model, &prompts)?;
     let logits = {
         let mut refs: Vec<&mut rustymetal::kvcache::KvCache> = batch.iter_mut().collect();
         model.forward_batch_tokens_selected(&verify, &mut refs, false, &mixed)?
@@ -495,27 +492,27 @@ fn glm5_ragged_batch_matches_single_slot_exact() -> Result<()> {
     let mut row = 0usize;
     for (s, toks) in verify.iter().enumerate() {
         let n = if mixed[s] || toks.len() == 1 { toks.len() } else { 1 };
-        same(&format!("mixed logits {s}"), &logits.try_slice(0, row, row + n)?, &singles[s])?;
+        same(&format!("{dev:?} mixed logits {s}"), &logits.try_slice(0, row, row + n)?, &singles[s])?;
         row += n;
         match (&hbatch[s], &hrefs[s]) {
-            (Some(a), Some(b)) => same(&format!("mixed hidden {s}"), a, b)?,
-            (None, None) => panic!("mixed hidden {s} missing"),
-            _ => panic!("mixed hidden {s} presence"),
+            (Some(a), Some(b)) => same(&format!("{dev:?} mixed hidden {s}"), a, b)?,
+            (None, None) => panic!("{dev:?} mixed hidden {s} missing"),
+            _ => panic!("{dev:?} mixed hidden {s} presence"),
         }
-        caches_full(&format!("mixed cache {s}"), &batch[s], &single[s])?;
+        caches_full(&format!("{dev:?} mixed cache {s}"), &batch[s], &single[s])?;
     }
 
     let all = [true, true, true];
-    let mut batch = prefill(&model, &prompts)?;
+    let mut batch = prefill(model, &prompts)?;
     let bases: Vec<usize> = batch.iter().map(|c| c.len()).collect();
-    let mut single = prefill(&model, &prompts)?;
+    let mut single = prefill(model, &prompts)?;
     let logits = {
         let mut refs: Vec<&mut rustymetal::kvcache::KvCache> = batch.iter_mut().collect();
         model.forward_batch_tokens_selected(&verify, &mut refs, true, &all)?
     };
     let mut singles = Vec::new();
     for (s, toks) in verify.iter().enumerate() {
-        singles.push(single[s].forward_speculative(&model, toks)?);
+        singles.push(single[s].forward_speculative(model, toks)?);
     }
     let mut hrefs = Vec::new();
     let mut hbatch = Vec::new();
@@ -530,44 +527,53 @@ fn glm5_ragged_batch_matches_single_slot_exact() -> Result<()> {
     assert_exact(&roots);
     let mut row = 0usize;
     for (s, toks) in verify.iter().enumerate() {
-        same(&format!("spec logits {s}"), &logits.try_slice(0, row, row + toks.len())?, &singles[s])?;
+        same(&format!("{dev:?} spec logits {s}"), &logits.try_slice(0, row, row + toks.len())?, &singles[s])?;
         row += toks.len();
         match (&hbatch[s], &hrefs[s]) {
-            (Some(a), Some(b)) => same(&format!("spec hidden {s}"), a, b)?,
-            _ => panic!("spec hidden {s} presence"),
+            (Some(a), Some(b)) => same(&format!("{dev:?} spec hidden {s}"), a, b)?,
+            _ => panic!("{dev:?} spec hidden {s} presence"),
         }
-        caches_full(&format!("spec cache {s}"), &batch[s], &single[s])?;
+        caches_full(&format!("{dev:?} spec cache {s}"), &batch[s], &single[s])?;
     }
 
     let keeps = [bases[0] + 1, bases[1] + 1, bases[2] + 2];
     batch[0].truncate_speculative_no_eval(keeps[0])?;
     batch[2].truncate_speculative_no_eval(keeps[2])?;
     let kept: [&[u32]; 3] = [&verify[0][..1], verify[1], &verify[2][..2]];
-    let mut stepped = prefill(&model, &prompts)?;
+    let mut stepped = prefill(model, &prompts)?;
     for (s, toks) in kept.iter().enumerate() {
         for &tok in *toks {
             let row = model.forward(&[tok], &mut stepped[s], true)?;
             let _ = row.to_bits()?;
         }
-        caches_kept(&format!("rewind {s}"), &batch[s], &stepped[s])?;
+        caches_kept(&format!("{dev:?} rewind {s}"), &batch[s], &stepped[s])?;
         let pb = model.forward(&probe, &mut batch[s], true)?;
         let ps = model.forward(&probe, &mut stepped[s], true)?;
-        same(&format!("probe {s}"), &pb, &ps)?;
+        same(&format!("{dev:?} probe {s}"), &pb, &ps)?;
     }
     Ok(())
 }
 
-/// Multi-stream `hnorm` captures the raw `[1, m, hc, D]` streams, one slice per slot.
+/// Same synthetic file on CPU and GPU. Each device compares its own batch to its own single-slot forwards.
 #[test]
-fn glm5_ragged_batch_multistream_hidden_shape() -> Result<()> {
-    let bytes = build_synthetic_glm5_mtp_gguf(1, true, true)?;
-    let path = write_temp_gguf("glm5_mtp_batch_ms", &bytes)?;
-    let mut model = Gguf::open(&path, Device::Gpu)?.load_model()?;
+fn glm5_ragged_batch_matches_single_slot_exact() -> Result<()> {
+    let bytes = build_synthetic_glm5_mtp_gguf(1, true, false)?;
+    let path = write_temp_gguf("glm5_mtp_batch", &bytes)?;
+    let mut cpu = Gguf::open(&path, Device::Cpu)?.load_model()?;
+    let mut gpu = Gguf::open(&path, Device::Gpu)?.load_model()?;
     let _ = std::fs::remove_file(&path);
+    glm5_parity(&mut cpu)?;
+    glm5_parity(&mut gpu)?;
+    Ok(())
+}
+
+/// Multi-stream `hnorm` captures the raw `[1, m, hc, D]` streams, one slice per slot.
+fn glm5_multistream(model: &mut rustymetal::nn::LlamaModel) -> Result<()> {
+    let dev = model.device;
     model.exec_mode = ExecMode::Exact;
     let prompts: [&[u32]; 2] = [&[3, 11, 25], &[8, 9, 4, 6]];
     let verify: [&[u32]; 2] = [&[9, 18], &[11, 22, 33]];
-    let mut batch = prefill(&model, &prompts)?;
+    let mut batch = prefill(model, &prompts)?;
     let flags = [true, true];
     let logits = {
         let mut refs: Vec<&mut rustymetal::kvcache::KvCache> = batch.iter_mut().collect();
@@ -583,8 +589,21 @@ fn glm5_ragged_batch_multistream_hidden_shape() -> Result<()> {
     }
     assert_exact(&roots);
     for (s, toks) in verify.iter().enumerate() {
-        let h = hidden[s].as_ref().unwrap_or_else(|| panic!("multistream hidden {s} missing"));
-        assert_eq!(h.shape(), &[1, toks.len(), 4, 64], "multistream hidden {s}");
+        let h = hidden[s].as_ref().unwrap_or_else(|| panic!("{dev:?} multistream hidden {s} missing"));
+        assert_eq!(h.shape(), &[1, toks.len(), 4, 64], "{dev:?} multistream hidden {s}");
     }
+    Ok(())
+}
+
+/// Same synthetic file on CPU and GPU.
+#[test]
+fn glm5_ragged_batch_multistream_hidden_shape() -> Result<()> {
+    let bytes = build_synthetic_glm5_mtp_gguf(1, true, true)?;
+    let path = write_temp_gguf("glm5_mtp_batch_ms", &bytes)?;
+    let mut cpu = Gguf::open(&path, Device::Cpu)?.load_model()?;
+    let mut gpu = Gguf::open(&path, Device::Gpu)?.load_model()?;
+    let _ = std::fs::remove_file(&path);
+    glm5_multistream(&mut cpu)?;
+    glm5_multistream(&mut gpu)?;
     Ok(())
 }
