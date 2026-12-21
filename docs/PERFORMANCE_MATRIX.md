@@ -30,7 +30,7 @@ Per-quantisation-type matrix (Qwen3-8B Q4_K_M to Q8_0, Muse 1.5 Q4_0 / Q6_K / Q8
 
 | | rustmlx (`examples/bench_matrix`) | llama.cpp (`llama-bench`, upstream master `8f3abef`) |
 |---|---|---|
-| attention | `--attn flash` (Qwen4: `exact`, flash is refused for its sparse QSA attention) | `-fa 1` |
+| attention | `--attn flash` (Qwen4: `exact`, flash is refused for its sparse QSA attention). Since `60688c44` the driver passes `--attn auto` by default: `flash` where `LlamaModel::low_mem_flash` holds (standard GQA, `head_dim <= 512`), `exact` on Qwen4 QSA / Llama 4 / Gemma 4 / Inkling 2 (`attn=` on the load line; recorded as `attn_resolved` in the JSON) | `-fa 1` |
 | K/V type | f16 (`--kv-dtype f16` on the models above; the rustmlx default on a GGUF model is bf16). Since `6dfcf65d` the driver passes `--kv-dtype auto` by default: f16 under f32 activations, the activation dtype under f16/bf16 ones (`kv_dtype=` on the load line; recorded as `kv_dtype_resolved` in the JSON; `f16` and `auto` share the `rx` result key) | `-ctk f16 -ctv f16` |
 | prefill batch | `--chunk 2048` (one forward over up to 2048 rows) | `-b 2048 -ub 512`; also run with `-ub 2048`, and the table uses the faster of the two |
 | layers on GPU | all | `-ngl 99` |
@@ -57,7 +57,7 @@ cmake --build <llama.cpp build dir> --target llama-bench
 export LLAMA_BENCH=<llama.cpp build dir>/bin/llama-bench BENCH_LOCK_DIR=/tmp/bigmem.lock
 scripts/bench_matrix.py rx    qwen3-8b --out results            # rustmlx: pp 512/4096, tg 64/8k/32k, 3 reps
 scripts/bench_matrix.py llama qwen3-8b --out results            # llama-bench with the same lengths
-scripts/bench_matrix.py rx    qwen4 --attn exact --out results  # Qwen4 cannot use flash attention
+scripts/bench_matrix.py rx    qwen4 --attn exact --out results  # Qwen4 cannot use flash attention (auto already resolves to exact)
 scripts/bench_matrix.py spec  muse15 --out results              # n-gram lookup off/on through `rustmlx serve`
 scripts/bench_matrix.py table --out results [--after results_after]   # the markdown below
 # a later build: RUSTMLX_BIN=<other worktree>/target/release/examples/bench_matrix scripts/bench_matrix.py rx ... --out results_after
@@ -81,6 +81,13 @@ resolved dtype is in the JSON); an explicit other `--kv-dtype` writes `rx-<kv>`.
 literal f16 runs the tables above were measured with. The `spec` runs no longer force `--kv-dtype f16` on `rustmlx serve`,
 and a failed child's stderr is reported with the `/usr/bin/time -l` footer stripped before truncation (the old
 `stderr[-1500:]` showed only that footer and hid the child's error).
+
+Since `60688c44` attention is resolved like the K/V dtype: `scripts/bench_matrix.py rx` passes `--attn auto` by default
+(it was `flash`), the example resolves it after load to `flash` when `LlamaModel::low_mem_flash` holds and `exact`
+otherwise, and prints the resolved implementation on the `RESULT kind=load` line as `attn=<exact|flash>` (the JSON
+records `attn_resolved`). An explicit `--attn flash` on Qwen4 still fails closed with the QSA `Unsupported` error, and
+without `--attn` the example runs `exact`. The example also drops the `Gguf` handle right after `load_model_with`, so
+the file handle and header map are not held for the whole benchmark run.
 
 ## Baseline matrix (rustmlx `4c7528f`) and after rows (`071e971`)
 
@@ -137,7 +144,7 @@ sides, flash attention (Qwen4: exact).
 Notes on single rows:
 
 - **Qwen4** runs `--attn exact`: its lightning-indexer (QSA) attention has its own sparse mask and refuses
-  flash. **The baseline prefill cells (0.43 / 0.53) are polluted by shader compilation on the first repetition**
+  flash (with `--attn auto` it resolves to `exact` on its own). **The baseline prefill cells (0.43 / 0.53) are polluted by shader compilation on the first repetition**
   (pp512 129 to 1150 tok/s, pp4096 361 to 915): warm, the baseline build measured about 1100-1175 tok/s at both
   lengths (about 0.7 against the llama.cpp cells). `bench_matrix` now runs one untimed prefill per length first
   (`kind=ppwarm`). The `461069a9` row is the optimised build (`d4b6567c` split-K for narrow GEMMs, `e946528b` GDN scan,

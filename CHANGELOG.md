@@ -53,6 +53,21 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Fixed
 
+- Benchmark harness `--attn auto` (`examples/bench_matrix`, `scripts/bench_matrix.py`): the example resolves `auto`
+  after load to `flash` when `LlamaModel::low_mem_flash` holds (standard GQA, `head_dim <= 512`) and `exact`
+  otherwise (Qwen4 QSA, Llama 4, Gemma 4, Inkling 2), prints the resolved implementation on the `RESULT kind=load`
+  line as `attn=<exact|flash>`, and drops the `Gguf` handle right after `load_model_with`. The script's `rx` defaults
+  `--attn` to `auto` and records `attn_resolved` in the result JSON; an explicit `--attn flash` on Qwen4 still fails
+  closed with the QSA `Unsupported` error. Tests: `tests/bench_matrix_auto.rs` (`attn_auto_mapping`,
+  `attn_auto_resolves_to_flash_on_standard_gqa`), `tests/qwen4/split_gguf.rs`
+  (`qwen4_skip_mtp_and_bench_matrix_attn_auto_is_exact`), `scripts/test_bench_matrix.py` (`AttnAuto`).
+- Qwen4's `blk.<n>.nextn.*` MTP head now honours `GgufLoadOptions::skip_mtp` (the whole Qwen4 `mtp_layers` count is
+  dropped, so `--mtp 0` / `--no-mtp` and `--draft-model` no longer map the head's weights or count them in
+  `LlamaModel::weight_bytes`), matching the DeepSeek2 / GLM branches (`gguf/model.rs`).
+- `filemap::plan_windows` drops spans whose page-aligned length exceeds the window cap: no window can hold them
+  (`locate` returns `None` and the caller copies them), so they no longer allocate an unused Metal buffer. The cap
+  stays `window_cap(max_buffer)`, so the rule is cap-generic and >cap single-tensor shards plan no window at all.
+  Test: `filemap::tests::a_span_longer_than_the_cap_plans_no_window`.
 - Fixed catastrophic cancellation on massive activations over zero weights in the T1 interleaved `Q4_K`, `Q5_K`, and `Q6_K` decode kernels (`gguf_q4k_t1.metal`, `gguf_q5k_t1.metal`, `gguf_q6k_t1.metal`), reducing max relative error from `1.6e-5..3.2e-5` to `~2.1e-8..2.6e-8` (T2 untouched).
 - Fixed `fast_rel_sink.rs` decode vector-load alignment gate to check `EPT = D / 32` (`2/4/8`-element alignment for `D = 64/128/256`) and row-major `q`/`rt`, and dropped its unnecessary `simdgroup_f16_f32` gate on the `simd_sum`-only decode path.
 - Single-model `serve` shutdown now fails the requests active on a slot with `503 server is shutting down` instead of dropping their reply channel and mapping to `500` (`scheduler channel closed unexpectedly`); it matches the router coordinator's shutdown path. Tests: `tests/serve_shutdown.rs` (`shutdown_answers_active_slot_with_503_never_500`, and the queued-jobs test now covers the active request).

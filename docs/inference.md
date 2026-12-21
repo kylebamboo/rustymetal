@@ -68,7 +68,9 @@ DeepSeek-family heads:
   module's first top-k indices; verified positions always run the module's own indexer.
 - The MTP blocks are loaded only when MTP can run (`GgufLoadOptions::skip_mtp`: `generate` without
   `--mtp K > 0`, which it refuses with `--adapter` or `--draft-model`; `serve --mtp 0` /
-  `--draft-model`). Loaded blocks count towards `LlamaModel::weight_bytes`.
+  `--draft-model`). This covers Qwen4's `blk.<n>.nextn.*` head as well as the DeepSeek-family
+  `nextn` modules (since `60688c44`): `--no-mtp` on a Qwen4 file leaves `qwen4.mtp` unloaded instead
+  of mapping its weights. Loaded blocks count towards `LlamaModel::weight_bytes`.
 - `generate` decodes without MTP when the cache already holds context, with `--kv-window`, or with
   dynamic-NTK RoPE (the MTP state could not follow the cache).
 
