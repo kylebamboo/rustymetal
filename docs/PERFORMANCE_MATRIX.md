@@ -1,6 +1,6 @@
-# Performance matrix: rustmlx vs llama.cpp (M3 Ultra, 96 GB)
+# Performance matrix: rustymetal vs llama.cpp (M3 Ultra, 96 GB)
 
-A repeatable benchmark matrix of rustmlx against llama.cpp on the same GGUF files, with the baseline of main
+A repeatable benchmark matrix of rustymetal against llama.cpp on the same GGUF files, with the baseline of main
 `4c7528f` (before the Q4_K weight-layout and fusion work) and a second set of rows for main `071e971`
 ("after") on the Q4_K models. The kernel tuning log and older A/B measurements stay in
 [PERFORMANCE.md](PERFORMANCE.md); long-context depth sweeps are in
@@ -15,11 +15,11 @@ Per-quantisation-type matrix (Qwen3-8B Q4_K_M to Q8_0, Muse 1.5 Q4_0 / Q6_K / Q8
   the 256 single-token steps, the quantity `llama-bench` reports as `tg`).
 - **Peak footprint:** `peak memory footprint` of `/usr/bin/time -l` for the whole run of one engine (it includes
   the 32k K/V cache). llama.cpp memory-maps the weights and Metal wires them outside this counter, so its figure
-  is far smaller than the real resident size: compare **rustmlx footprint minus weights** with llama.cpp's
+  is far smaller than the real resident size: compare **rustymetal footprint minus weights** with llama.cpp's
   only loosely, and use `top`/`vm_stat` for the true totals.
-- **Load time:** rustmlx: GGUF open plus model load. llama.cpp: wall time of a 1-token `llama-bench` run
+- **Load time:** rustymetal: GGUF open plus model load. llama.cpp: wall time of a 1-token `llama-bench` run
   (model load plus Metal set-up), so it is an upper bound.
-- **Runs:** 3 repetitions per cell, **median** with (min-max) in the table. Every rustmlx process warms the GPU
+- **Runs:** 3 repetitions per cell, **median** with (min-max) in the table. Every rustymetal process warms the GPU
   clock with about 1 s of decode dispatches before the first timed run (a cold GPU reads about half speed on
   sparse dispatches); `llama-bench` does its own warm-up run.
 - **Same inputs:** both sides process synthetic token ids of the same lengths (no tokenizer, greedy). The
@@ -28,10 +28,10 @@ Per-quantisation-type matrix (Qwen3-8B Q4_K_M to Q8_0, Muse 1.5 Q4_0 / Q6_K / Q8
 
 ### Flags used by each side
 
-| | rustmlx (`examples/bench_matrix`) | llama.cpp (`llama-bench`, upstream master `8f3abef`) |
+| | rustymetal (`examples/bench_matrix`) | llama.cpp (`llama-bench`, upstream master `8f3abef`) |
 |---|---|---|
 | attention | `--attn flash` (Qwen4: `exact`, flash is refused for its sparse QSA attention). Since `60688c44` the driver passes `--attn auto` by default: `flash` where `LlamaModel::low_mem_flash` holds (standard GQA, `head_dim <= 512`), `exact` on Qwen4 QSA / Llama 4 / Gemma 4 / Inkling 2 (`attn=` on the load line; recorded as `attn_resolved` in the JSON) | `-fa 1` |
-| K/V type | f16 (`--kv-dtype f16` on the models above; the rustmlx default on a GGUF model is bf16). Since `6dfcf65d` the driver passes `--kv-dtype auto` by default: f16 under f32 activations, the activation dtype under f16/bf16 ones (`kv_dtype=` on the load line; recorded as `kv_dtype_resolved` in the JSON; `f16` and `auto` share the `rx` result key) | `-ctk f16 -ctv f16` |
+| K/V type | f16 (`--kv-dtype f16` on the models above; the rustymetal default on a GGUF model is bf16). Since `6dfcf65d` the driver passes `--kv-dtype auto` by default: f16 under f32 activations, the activation dtype under f16/bf16 ones (`kv_dtype=` on the load line; recorded as `kv_dtype_resolved` in the JSON; `f16` and `auto` share the `rx` result key) | `-ctk f16 -ctv f16` |
 | prefill batch | `--chunk 2048` (one forward over up to 2048 rows) | `-b 2048 -ub 512`; also run with `-ub 2048`, and the table uses the faster of the two |
 | layers on GPU | all | `-ngl 99` |
 | threads | not applicable (GPU) | default (20); the work is GPU-bound |
@@ -52,15 +52,15 @@ tok/s on the baseline). Different engines ran at different times, so a ratio mix
 ## Reproduce
 
 ```sh
-cargo build --release -p rustmlx --example bench_matrix --bin rustmlx
+cargo build --release -p rustymetal --example bench_matrix --bin rustymetal
 cmake --build <llama.cpp build dir> --target llama-bench
 export LLAMA_BENCH=<llama.cpp build dir>/bin/llama-bench BENCH_LOCK_DIR=/tmp/bigmem.lock
-scripts/bench_matrix.py rx    qwen3-8b --out results            # rustmlx: pp 512/4096, tg 64/8k/32k, 3 reps
+scripts/bench_matrix.py rx    qwen3-8b --out results            # rustymetal: pp 512/4096, tg 64/8k/32k, 3 reps
 scripts/bench_matrix.py llama qwen3-8b --out results            # llama-bench with the same lengths
 scripts/bench_matrix.py rx    qwen4 --attn exact --out results  # Qwen4 cannot use flash attention (auto already resolves to exact)
-scripts/bench_matrix.py spec  muse15 --out results              # n-gram lookup off/on through `rustmlx serve`
+scripts/bench_matrix.py spec  muse15 --out results              # n-gram lookup off/on through `rustymetal serve`
 scripts/bench_matrix.py table --out results [--after results_after]   # the markdown below
-# a later build: RUSTMLX_BIN=<other worktree>/target/release/examples/bench_matrix scripts/bench_matrix.py rx ... --out results_after
+# a later build: RUSTYMETAL_BIN=<other worktree>/target/release/examples/bench_matrix scripts/bench_matrix.py rx ... --out results_after
 ```
 
 Model keys (`qwen3-8b`, `muse15`, `gemma4-26b`, `glm47-flash`, `inkling2-mini`, `qwen4`, `mistral-small4`) map to
@@ -68,7 +68,7 @@ files under `~/models`, see `MODELS` in the script; any `.gguf` path works. The 
 the duration of one engine's batch on a model above 10 GB and waits 60 s before every hold so that other
 waiters get in. A run that pushes swap above 30 GB is killed.
 
-Since `f4bbde17` the rustmlx decode cells time `--steps` steps after one untimed step: a prompt of exactly 2^k tokens
+Since `f4bbde17` the rustymetal decode cells time `--steps` steps after one untimed step: a prompt of exactly 2^k tokens
 (8192, 32768) fills the KV cache and the first decode step reallocates and copies it (hundreds of ms at 32k), which the
 earlier cells averaged into the step time. Rows above without a commit are the baseline `4c7528f` cells. `bench_matrix --profile`
 prints per-kernel-class tables, and the `tg` lines carry `gpu_ms` and `build_ms`.
@@ -76,9 +76,9 @@ prints per-kernel-class tables, and the `tg` lines carry `gpu_ms` and `build_ms`
 Since `6dfcf65d` `scripts/bench_matrix.py rx` passes `--kv-dtype auto` by default (it was `f16`): the example resolves
 it after load to the model's activation dtype when that is `f16` or `bf16`, else `f16`, and prints the resolved store on
 the `RESULT kind=load` line as `kv_dtype=<name>`. A BF16-embedding file (Qwen3-8B NVFP4) was refused under a hardcoded
-`f16` store. The rustmlx result JSON records `kv_dtype_resolved`, and `f16` / `auto` both write the `rx` result key (the
+`f16` store. The rustymetal result JSON records `kv_dtype_resolved`, and `f16` / `auto` both write the `rx` result key (the
 resolved dtype is in the JSON); an explicit other `--kv-dtype` writes `rx-<kv>`. `rx --kv-dtype f16` restores the
-literal f16 runs the tables above were measured with. The `spec` runs no longer force `--kv-dtype f16` on `rustmlx serve`,
+literal f16 runs the tables above were measured with. The `spec` runs no longer force `--kv-dtype f16` on `rustymetal serve`,
 and a failed child's stderr is reported with the `/usr/bin/time -l` footer stripped before truncation (the old
 `stderr[-1500:]` showed only that footer and hid the child's error).
 
@@ -89,57 +89,57 @@ records `attn_resolved`). An explicit `--attn flash` on Qwen4 still fails closed
 without `--attn` the example runs `exact`. The example also drops the `Gguf` handle right after `load_model_with`, so
 the file handle and header map are not held for the whole benchmark run.
 
-## Baseline matrix (rustmlx `4c7528f`) and after rows (`071e971`)
+## Baseline matrix (rustymetal `4c7528f`) and after rows (`071e971`)
 
-Cells are median tok/s (min-max). In the llama.cpp prefill cells `*` marks the `-ub 2048` result, which was faster than `-ub 512` and is the one used (so every ratio is the printed rustmlx cell over the printed llama.cpp cell). "ratio" is rustmlx / llama.cpp (1.00 = parity). "rustmlx after" rows are main
+Cells are median tok/s (min-max). In the llama.cpp prefill cells `*` marks the `-ub 2048` result, which was faster than `-ub 512` and is the one used (so every ratio is the printed rustymetal cell over the printed llama.cpp cell). "ratio" is rustymetal / llama.cpp (1.00 = parity). "rustymetal after" rows are main
 `071e971` (Q4_K interleaved layout, new T1 Q4_K decode kernels, fused residual+norm and attention-gate
 fold), Q4_K models only; "after / before" is the speed-up of that build over the baseline. K/V f16 on both
 sides, flash attention (Qwen4: exact).
 
 | model | metric | pp512 | pp4096 | tg@64 | tg@8192 | tg@32768 | load s (see note) | footprint GB |
 |---|---|---|---|---|---|---|---|---|
-| gemma4-26b | rustmlx | 1359.7 (967.1-1371.2) | 1178.7 (1171.0-1188.7) | 82.2 (77.3-82.8) | 71.4 (64.8-72.4) | 44.9 (40.6-46.4) | 20.8 | 34.4 |
+| gemma4-26b | rustymetal | 1359.7 (967.1-1371.2) | 1178.7 (1171.0-1188.7) | 82.2 (77.3-82.8) | 71.4 (64.8-72.4) | 44.9 (40.6-46.4) | 20.8 | 34.4 |
 | gemma4-26b | llama.cpp | 1960.6 (1937.5-1977.0) | 1967.8* (1943.9-2054.7) | 120.5 (114.8-122.6) | 112.2 (107.3-113.5) | 93.7 (86.4-94.4) | 6.8 | 2.8 |
 | gemma4-26b | **ratio** | 0.69 | 0.60 | 0.68 | 0.64 | 0.48 | | |
-| gemma4-26b | rustmlx `f4bbde17` (growth step untimed) | 1471.0 (725.6-1473.0) | 1424.0 (1423.0-1459.8) | 98.3 (98.1-98.7) | 93.6 (92.3-94.6) | 80.4 (80.3-80.5) | 17.0 | 34.4 |
-| gemma4-26b | rustmlx `e2b652b4` | 1470.7 (1414.3-1470.7) | 1435.9 (1429.2-1510.1) | 100.2 (100.1-100.4) | 92.5 (92.4-92.7) | 81.5 (81.5-81.6) | 3.1 | 34.4 |
+| gemma4-26b | rustymetal `f4bbde17` (growth step untimed) | 1471.0 (725.6-1473.0) | 1424.0 (1423.0-1459.8) | 98.3 (98.1-98.7) | 93.6 (92.3-94.6) | 80.4 (80.3-80.5) | 17.0 | 34.4 |
+| gemma4-26b | rustymetal `e2b652b4` | 1470.7 (1414.3-1470.7) | 1435.9 (1429.2-1510.1) | 100.2 (100.1-100.4) | 92.5 (92.4-92.7) | 81.5 (81.5-81.6) | 3.1 | 34.4 |
 | gemma4-26b | **ratio `f4bbde17`** | 0.75 | 0.72 | 0.82 | 0.83 | 0.86 | | |
 | gemma4-26b | **ratio `e2b652b4`** | 0.75 | 0.73 | 0.83 | 0.82 | 0.87 | | |
-| gemma4-26b | rustmlx `bl-wideattn` vs `c7ad06d6` (`bench-prefill`, not `bench_matrix`: 1503-1539 / 1583-1670 before, 1547-1552 / 1621-1700 after) | +3 % | +2 % | | | | | |
+| gemma4-26b | rustymetal `bl-wideattn` vs `c7ad06d6` (`bench-prefill`, not `bench_matrix`: 1503-1539 / 1583-1670 before, 1547-1552 / 1621-1700 after) | +3 % | +2 % | | | | | |
 | gemma4-26b | first decode step ms, before / after the 4096-row growth step | - | - | - | 190-206 / 162-203 | 783-916 / 573-610 | | |
 | gemma4-26b | peak live GB at the first decode step, before / after | - | - | - | 33.0 / 32.2 | 44.1 / 37.8 | | |
-| glm47-flash | rustmlx | 1244.7 (1080.5-1275.4) | 971.6 (950.5-994.3) | 50.3 (49.4-50.4) | 37.2 (28.3-38.4) | 22.1 (18.6-22.8) | 9.5 | 26.5 |
-| glm47-flash | rustmlx after | 1309.4 (1123.9-1310.5) | 886.9 (836.3-917.1) | 44.0 (38.9-51.1) | 38.8 (28.4-39.0) | 21.9 (20.9-22.6) | 10.0 | 26.6 |
+| glm47-flash | rustymetal | 1244.7 (1080.5-1275.4) | 971.6 (950.5-994.3) | 50.3 (49.4-50.4) | 37.2 (28.3-38.4) | 22.1 (18.6-22.8) | 9.5 | 26.5 |
+| glm47-flash | rustymetal after | 1309.4 (1123.9-1310.5) | 886.9 (836.3-917.1) | 44.0 (38.9-51.1) | 38.8 (28.4-39.0) | 21.9 (20.9-22.6) | 10.0 | 26.6 |
 | glm47-flash | llama.cpp | 1480.8 (1470.0-1492.9) | 1115.6* (1086.5-1122.3) | 84.0 (83.8-84.6) | 54.9 (53.6-54.9) | 25.6 (24.8-26.0) | 1.6 | 4.5 |
 | glm47-flash | **ratio** | 0.84 | 0.87 | 0.60 | 0.68 | 0.86 | | |
 | glm47-flash | **ratio after** | 0.88 | 0.80 | 0.52 | 0.71 | 0.86 | | |
-| glm47-flash | rustmlx `dcc3d704` | - | - | 66.4 (65.4-67.3) | 52.3 (51.6-53.0) | 27.6 (27.6-27.6) | | |
+| glm47-flash | rustymetal `dcc3d704` | - | - | 66.4 (65.4-67.3) | 52.3 (51.6-53.0) | 27.6 (27.6-27.6) | | |
 | glm47-flash | **ratio `dcc3d704`** | | | 0.79 | 0.95 | 1.08 | | |
 | glm47-flash | after / before | 1.05 | 0.91 | 0.88 | 1.04 | 0.99 | | |
-| inkling2-mini | rustmlx | 436.4 (296.1-629.3) | 421.9 (173.3-538.4) | 19.8 (18.3-20.4) | 18.3 (18.2-18.3) | 13.1 (3.6-13.3) | 23.1 | 45.6 |
+| inkling2-mini | rustymetal | 436.4 (296.1-629.3) | 421.9 (173.3-538.4) | 19.8 (18.3-20.4) | 18.3 (18.2-18.3) | 13.1 (3.6-13.3) | 23.1 | 45.6 |
 | inkling2-mini | llama.cpp | 676.9 (664.6-689.5) | 557.8* (367.3-563.0) | 16.1 (11.7-16.3) | 14.1 (13.7-14.5) | 8.3 (8.1-8.3) | 11.5 | 4.4 |
 | inkling2-mini | **ratio** | 0.64 | 0.76 | 1.23 | 1.30 | 1.58 | | |
 | mistral-small4 | llama.cpp | 866.3* (860.8-876.7) | 904.7* (899.6-916.8) | 66.2 (64.9-68.0) | 53.9 (53.2-54.0) | 32.9 (32.9-32.9) | 33.1 | 2.3 |
 | muse15-q6k | llama.cpp | 295.4 (287.0-299.6) | 288.8 (282.5-290.8) | 26.7 (26.0-26.7) | 24.7 (20.7-25.6) | 25.2 (25.1-25.2) | 10.7 | 1.9 |
-| muse15 | rustmlx | 211.5 (204.7-230.0) | 234.3 (225.9-234.9) | 23.1 (19.0-24.5) | 21.6 (18.4-24.1) | 21.4 (19.3-21.4) | 11.0 | 23.9 |
-| muse15 | rustmlx after | 221.8 (219.2-233.2) | 248.8 (247.4-249.0) | 30.9 (30.9-31.0) | 28.0 (25.0-28.2) | 24.2 (23.3-24.3) | 6.9 | 23.9 |
+| muse15 | rustymetal | 211.5 (204.7-230.0) | 234.3 (225.9-234.9) | 23.1 (19.0-24.5) | 21.6 (18.4-24.1) | 21.4 (19.3-21.4) | 11.0 | 23.9 |
+| muse15 | rustymetal after | 221.8 (219.2-233.2) | 248.8 (247.4-249.0) | 30.9 (30.9-31.0) | 28.0 (25.0-28.2) | 24.2 (23.3-24.3) | 6.9 | 23.9 |
 | muse15 | llama.cpp | 305.3 (304.1-310.9) | 299.7 (298.8-300.0) | 35.6 (35.1-35.8) | 35.4 (34.2-35.6) | 30.0 (23.8-31.9) | 1.4 | 1.9 |
 | muse15 | **ratio** | 0.69 | 0.78 | 0.65 | 0.61 | 0.71 | | |
 | muse15 | **ratio after** | 0.73 | 0.83 | 0.87 | 0.79 | 0.81 | | |
 | muse15 | after / before | 1.05 | 1.06 | 1.34 | 1.30 | 1.13 | | |
-| qwen3-8b | rustmlx | 770.6 (728.7-792.6) | 716.1 (692.7-723.8) | 72.4 (72.1-72.8) | 53.7 (53.6-53.9) | 29.5 (29.5-29.6) | 1.1 | 19.5 |
-| qwen3-8b | rustmlx after | 844.5 (836.5-853.6) | 738.6 (738.5-742.6) | 74.9 (74.7-75.3) | 55.4 (54.2-55.8) | 30.1 (29.5-30.3) | 2.6 | 19.5 |
+| qwen3-8b | rustymetal | 770.6 (728.7-792.6) | 716.1 (692.7-723.8) | 72.4 (72.1-72.8) | 53.7 (53.6-53.9) | 29.5 (29.5-29.6) | 1.1 | 19.5 |
+| qwen3-8b | rustymetal after | 844.5 (836.5-853.6) | 738.6 (738.5-742.6) | 74.9 (74.7-75.3) | 55.4 (54.2-55.8) | 30.1 (29.5-30.3) | 2.6 | 19.5 |
 | qwen3-8b | llama.cpp | 1114.6* (1098.5-1118.4) | 1023.6* (891.5-1024.3) | 96.2 (95.5-97.3) | 78.7 (78.6-78.9) | 46.9 (45.7-48.0) | 5.2 | 11.5 |
 | qwen3-8b | **ratio** | 0.69 | 0.70 | 0.75 | 0.68 | 0.63 | | |
 | qwen3-8b | **ratio after** | 0.76 | 0.72 | 0.78 | 0.70 | 0.64 | | |
 | qwen3-8b | after / before | 1.10 | 1.03 | 1.03 | 1.03 | 1.02 | | |
-| qwen4 | rustmlx | 703.1 (128.9-1149.6) | 909.0 (361.0-915.4) | 65.0 (64.7-67.4) | 52.2 (52.0-54.0) | 38.0 (19.4-40.9) | 21.3 | 39.1 |
+| qwen4 | rustymetal | 703.1 (128.9-1149.6) | 909.0 (361.0-915.4) | 65.0 (64.7-67.4) | 52.2 (52.0-54.0) | 38.0 (19.4-40.9) | 21.3 | 39.1 |
 | qwen4 | llama.cpp | 1627.8* (1621.1-1633.5) | 1727.3* (1726.9-1729.9) | 72.4 (72.2-72.5) | 70.7 (70.7-71.0) | 66.0 (65.9-66.1) | 4.1 | 2.7 |
 | qwen4 | **ratio** | 0.43 | 0.53 | 0.90 | 0.74 | 0.58 | | |
-| qwen4 | rustmlx `461069a9` | 1441.4 (1440.8-1442.0) | 1160.2 (1155.9-1182.1) | 72.0 (70.9-72.4) | 60.7 (57.5-60.9) | 51.6 (45.3-52.2) | | |
+| qwen4 | rustymetal `461069a9` | 1441.4 (1440.8-1442.0) | 1160.2 (1155.9-1182.1) | 72.0 (70.9-72.4) | 60.7 (57.5-60.9) | 51.6 (45.3-52.2) | | |
 | qwen4 | **ratio `461069a9`** | 0.89 | 0.67 | 1.00 | 0.86 | 0.78 | | |
 
-"load s" is not the same quantity on both rows: rustmlx = GGUF open plus model load inside the process; llama.cpp = wall time of a whole 1-token `llama-bench` process (start-up, Metal set-up, load, one token), an upper bound. The rows' machine commits are in each result JSON (`machine.rustmlx`, taken from the benchmarked binary's checkout).
+"load s" is not the same quantity on both rows: rustymetal = GGUF open plus model load inside the process; llama.cpp = wall time of a whole 1-token `llama-bench` process (start-up, Metal set-up, load, one token), an upper bound. The rows' machine commits are in each result JSON (`machine.rustymetal`, taken from the benchmarked binary's checkout).
 
 Notes on single rows:
 
@@ -166,13 +166,13 @@ Notes on single rows:
 
 ### Muse Glimmer 1.5 Q6_K (extra rows)
 
-`Muse-Glimmer-1.5-30B-Q6_K.gguf` (23.4 GB, bartowski), rustmlx on main `071e971` (the Q4_K work does not touch Q6_K),
+`Muse-Glimmer-1.5-30B-Q6_K.gguf` (23.4 GB, bartowski), rustymetal on main `071e971` (the Q4_K work does not touch Q6_K),
 llama.cpp `8f3abef`, same flags and 3 runs (the main table lists its llama.cpp row alone; `-ub 512` was the faster
 prefill batch here):
 
 | engine | pp512 | pp4096 | tg@64 | tg@8192 | tg@32768 |
 |---|---|---|---|---|---|
-| rustmlx | 213.0 | 223.4 | 22.2 | 21.3 | 19.2 |
+| rustymetal | 213.0 | 223.4 | 22.2 | 21.3 | 19.2 |
 | llama.cpp | 295.4 | 288.8 | 26.7 | 24.7 | 25.2 |
 | ratio | 0.72 | 0.77 | 0.83 | 0.86 | 0.76 |
 
@@ -191,7 +191,7 @@ is in dense/Q8_0/F16 matmuls and MLA attention, not in Q4_K matvecs).
 
 ## Qwen4 with and without MTP speculation
 
-`rustmlx generate --attn exact --kv-dtype f16 --mtp K` on a 44-token chat prompt, 256 greedy tokens, 3 runs per
+`rustymetal generate --attn exact --kv-dtype f16 --mtp K` on a 44-token chat prompt, 256 greedy tokens, 3 runs per
 K (median; the K=0 runs ranged 46.6-61.5 tok/s, the machine was shared). The llama.cpp build used here has
 no MTP decoding, so its row stays at 72.4 tok/s at 64 tokens of context (`llama-bench`).
 
@@ -202,10 +202,10 @@ no MTP decoding, so its row stays at 72.4 tok/s at 64 tokens of context (`llama-
 | 2 | 56.3 | 138 of 234 (59%) |
 | 3 (the `serve` default) | 71.2 | 152 of 309 (49%) |
 
-With K=3 rustmlx decodes Qwen4 at about 1.3x its own plain decode on this prompt, near llama.cpp's non-MTP
-72.4 tok/s (the `bench_matrix` figure for plain rustmlx decode at 64 tokens is 65.0).
+With K=3 rustymetal decodes Qwen4 at about 1.3x its own plain decode on this prompt, near llama.cpp's non-MTP
+72.4 tok/s (the `bench_matrix` figure for plain rustymetal decode at 64 tokens is 65.0).
 
-## N-gram speculation (`rustmlx serve --spec-ngram` / `--no-spec-ngram`)
+## N-gram speculation (`rustymetal serve --spec-ngram` / `--no-spec-ngram`)
 
 Greedy 256 tokens through `/v1/completions` (one slot, flash, f16 K/V, `--no-mtp`), tokens per second from the
 server's `--metrics` counters, 3 requests per cell after one warm-up request. "repetitive" is one sentence
@@ -232,7 +232,7 @@ for those cells (ranks 4 and 8 in particular).
 
 Median ratio over all cells is 0.69 (prefill) and 0.68 (decode). Worst first:
 
-| rank | cell | rustmlx | llama.cpp | ratio | where the time goes |
+| rank | cell | rustymetal | llama.cpp | ratio | where the time goes |
 |---|---|---|---|---|---|
 | 1 | Qwen4 prefill 512 | 703 (1441 after `461069a9`) | 1628 | 0.43 (0.89) | the baseline cell was first-run shader compilation; warm 0.70, profiled and fixed in part, see the note under the table |
 | 2 | Gemma 4 26B-A4B decode at 32k | 44.9 (80.4 re-measured) | 93.7 | 0.48 (0.86) | mostly a measurement artifact: a 32768-token prompt fills the KV cache exactly, the first decode step reallocates and copies it, and the cell averaged that stall into 256 steps; with the first step untimed the cell reads 80.4 tok/s, see [PERFORMANCE_NOTES.md](PERFORMANCE_NOTES.md) |
@@ -354,7 +354,7 @@ Ranked by what could be saved at 8k-32k context:
 | 8192 | 24.5 (40.8) | 19.1 (52.3) | 1.28x | 54.9 | 0.74 -> 0.95 |
 | 32768 | 41.8 (23.9) | 36.3 (27.6) | 1.15x | 25.6 | 0.93 -> 1.08 |
 
-(The ratios use this A/B's `bench-decode` numbers over the matrix's `llama-bench` cells; the matrix rustmlx cells of
+(The ratios use this A/B's `bench-decode` numbers over the matrix's `llama-bench` cells; the matrix rustymetal cells of
 the baseline measured 50.3 / 37.2 / 22.1.) The three commits: the one-row decode matvec for the f32 absorbed `W_uk` /
 `W_uv` (74 and 32 us per node, now 11 and 13) was most of it, the K-contiguous variant for the 46 MoE routers took
 `t1_dense_mm` from 3.87 to 2.90 ms (profile) and 0.6 ms of the step, and the split-K retune moves the attention
@@ -377,10 +377,10 @@ shapes), chosen at encode time from the shape and `GpuCaps::simdgroup_f16_f32` (
 `tq` 2-16 and an f32 latent, keeps the scalar split-K kernel. Q is float, the staged latent keeps its type (never narrowed to half), scores and the output
 accumulate in float. The split scratch is capped at 32 MiB like the scalar path (batches and head groups are dispatched in chunks), and
 the pipeline's thread count and threadgroup memory (31.4 KB at `dk = 576`) are checked before encoding, falling back to the scalar kernel.
-`RUSTMLX_MLA_SCALAR=1` forces the scalar kernel for A/B runs (a debugging switch, read once).
+`RUSTYMETAL_MLA_SCALAR=1` forces the scalar kernel for A/B runs (a debugging switch, read once).
 
 GLM-4.7-Flash-UD-Q4_K_XL, `bench-decode --attn flash --kv-dtype=f16`, 60 steps, 3 interleaved pairs on the same build
-(`RUSTMLX_MLA_SCALAR=1` against the default), on a machine with a load average of 15-19 (other agents ran between the
+(`RUSTYMETAL_MLA_SCALAR=1` against the default), on a machine with a load average of 15-19 (other agents ran between the
 runs, so medians at 8k are unusable and the best step is quoted there; 32k and 64 medians are clean):
 
 | context | scalar kernel ms/token (tok/s) | matrix kernel ms/token (tok/s) | gain |
@@ -404,7 +404,7 @@ medians swing 2x with the other agents' load):
 
 The gain per call is below the 3x aimed at: the quietest pair of runs gives 392 -> 250 us at 32k (1.6x), and in the
 model the 32k token went from 36.5 - 37.8 to 27.6 - 28.3 ms. The matrix kernel needs at least 4096 visible keys
-(`MLA_MM_MIN_KEYS`; `RUSTMLX_MLA_MM_MIN_KEYS` is a test hook, floored at 1): below that it has too few threadgroups
+(`MLA_MM_MIN_KEYS`; `RUSTYMETAL_MLA_MM_MIN_KEYS` is a test hook, floored at 1): below that it has too few threadgroups
 (3 head groups times keys / 256 splits) to hide latency and the scalar kernel is as fast or faster, so shorter contexts keep the scalar kernel.
 Decode numerics (`decode_logits`, 229 teacher-forced steps after a 6000-token prefill, f16 K/V, matrix kernel against
 the scalar kernel): top-1 228/229, mean KL 6.6e-4, max 9.1e-2 at one near-tied step; the same kernel with a different split
@@ -447,7 +447,7 @@ the Fast kernel (item 1) is worth 20 ms per token at 32k in the tier users run; 
 only make the verification mode less painful at long context.
 
 **Mistral Small 4.** llama.cpp decodes it at 66 / 54 / 33 tok/s (64 / 8k / 32k) and prefills 866 / 905 tok/s (`-ub 2048`)
-(table above). The rustmlx baseline row is **not measured**: the first load of the 73 GB file at `4c7528f`
+(table above). The rustymetal baseline row is **not measured**: the first load of the 73 GB file at `4c7528f`
 (3 GB over-commit margin, other jobs resident) thrashed (swap rose from 4 GB to 79 GB, RSS stayed at 125 MB for
 10 min) and was killed; the driver now refuses to start such a hold unless swap is under 10 GB and kills
 a run that pushes swap past 30 GB. Re-run `scripts/bench_matrix.py rx mistral-small4` alone, after the

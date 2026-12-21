@@ -1,5 +1,5 @@
 // GGUF MXFP4 (ggml_type 39, OCP Microscaling FP4; 17 B / 32: E8M0 `e`, then 16 bytes of E2M1
-// nibbles in the legacy Q4_0 order) over rustmlx's aligned planes. Twin of
+// nibbles in the legacy Q4_0 order) over rustymetal's aligned planes. Twin of
 // crates/reference/src/gguf.rs + gguf/mxfp4.rs.
 //
 // Concatenated after gguf.metal and gguf_moe.metal, instantiating both the dense GGUF family

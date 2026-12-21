@@ -4,12 +4,12 @@ use super::{
     CacheSlot, FfiError, ModelSlot, arrays, bert_models, ffi_guard, kv_caches, llama_models, parse_device, read_cstr,
     read_slice, tokenizers, write_out, write_slice,
 };
-use rustmlx::bert::{BertModel, Pooling};
-use rustmlx::gguf::Gguf;
-use rustmlx::json;
-use rustmlx::nn::LlamaModel;
-use rustmlx::tokenizer::Tokenizer;
-use rustmlx::Device;
+use rustymetal::bert::{BertModel, Pooling};
+use rustymetal::gguf::Gguf;
+use rustymetal::json;
+use rustymetal::nn::LlamaModel;
+use rustymetal::tokenizer::Tokenizer;
+use rustymetal::Device;
 use std::ffi::c_char;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -123,7 +123,7 @@ pub unsafe extern "C" fn rx_tokenizer_from_json(
         }
         // SAFETY: `read_slice` validates `json_utf8` for non-null when `json_len > 0`.
         let bytes = unsafe { read_slice(json_utf8.cast::<u8>(), json_len, "json_utf8")? };
-        let j = json::parse_bytes(bytes).map_err(rustmlx::Error::from)?;
+        let j = json::parse_bytes(bytes).map_err(rustymetal::Error::from)?;
         let tok = Tokenizer::from_json(&j)?;
         // SAFETY: `out_handle` verified non-null above.
         unsafe { write_out(out_handle, tokenizers().insert(Arc::new(tok)), "out_handle") }

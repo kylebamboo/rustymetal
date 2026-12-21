@@ -39,7 +39,7 @@ pub(crate) fn schedule_background_archive_flush() {
         let pair: Signal = Arc::new((Mutex::new(0u64), std::sync::Condvar::new()));
         let worker_pair = Arc::clone(&pair);
         let spawned = std::thread::Builder::new()
-            .name("rustmlx-pso-flush".into())
+            .name("rustymetal-pso-flush".into())
             .spawn(move || {
                 let (lock, cvar) = &*worker_pair;
                 let mut seen = 0u64;
@@ -114,7 +114,7 @@ pub(crate) fn open_pipeline_archive(
     if let Some(existing) = map.get(&digest) {
         return Some(existing.clone());
     }
-    let dir = std::env::temp_dir().join("rustmlx-pipeline-cache");
+    let dir = std::env::temp_dir().join("rustymetal-pipeline-cache");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("pso-{tag}-{digest:032x}.metallib"));
     let arch = Arc::new(PipelineArchive::open(device, path)?);

@@ -2,7 +2,7 @@
 
 Companion contract to [`FP_CONTRACT.md`](FP_CONTRACT.md) ("LoRA" and "Autodiff"),
 [`FP_CONTRACT_CHUNKED_LOSS.md`](FP_CONTRACT_CHUNKED_LOSS.md), and
-[`FP_CONTRACT_DORA.md`](FP_CONTRACT_DORA.md). Every operation in `rustmlx::dpo` (`rustmlx dpo-train`)
+[`FP_CONTRACT_DORA.md`](FP_CONTRACT_DORA.md). Every operation in `rustymetal::dpo` (`rustymetal dpo-train`)
 is **Tier T2 (`Device::Gpu == Device::Cpu` 0-ULP bit-identical)**, uses **zero external crates**,
 **zero new Metal shaders**, **zero Metal math-library transcendentals**, and **zero duplicate
 reference-model weights**.
@@ -35,7 +35,7 @@ training:
 
 Using `min(z, 0) - log(1 + exp(-|z|))` produces an incorrect derivative (`1.5` instead of `0.5`) at
 `z = 0.0` (which occurs on step 0 of every DPO run where $\pi_\theta = \pi_{\text{ref}}$) because
-`Minimum` and `Abs` split ties differently at zero. `rustmlx::dpo::log_sigmoid_f32` pins **one**
+`Minimum` and `Abs` split ties differently at zero. `rustymetal::dpo::log_sigmoid_f32` pins **one**
 `CompareOp::Lt` mask for both branches:
 
 ```text
@@ -134,13 +134,13 @@ Given a batch of $B \ge 1$ preference pairs $(x_b, y_{w,b}, y_{l,b})$ (`b = 0..B
 
 ## 4. Reference NLL Cache (`--cache-ref-logprobs`)
 
-`rustmlx::dpo::ref_cache` (Cargo-free; streaming `Sha256` digests in 1 MiB file reads; re-exported as
-`rustmlx::dpo::{RefCacheKey, compute_ref_nlls, load_ref_cache, save_ref_cache_atomic}`) lets `dpo-train`
+`rustymetal::dpo::ref_cache` (Cargo-free; streaming `Sha256` digests in 1 MiB file reads; re-exported as
+`rustymetal::dpo::{RefCacheKey, compute_ref_nlls, load_ref_cache, save_ref_cache_atomic}`) lets `dpo-train`
 replace the per-step `DetachedRefGuard` reference forward of §1 with a verified `*.safetensors` cache.
 `pi_ref` is pinned to `"base"` — the same frozen base model §1 scores; the cache stores the pair's full
 reference pass, not a third distribution.
 
-1. **File contents.** Metadata `format = "rustmlx.dpo-ref-nll"`, `version = "1"`, `num_pairs`,
+1. **File contents.** Metadata `format = "rustymetal.dpo-ref-nll"`, `version = "1"`, `num_pairs`,
    `dataset_sha256`, `pairs_sha256`, `delimiters_sha256`, `tokenizer_sha256`, `base_model_sha256`,
    `init_adapter_sha256` (`"none"` without `--init-adapter`), `pad_id`, `pi_ref = "base"`, `compute_device`;
    tensors `ref_nll_w` / `ref_nll_l` (`F32 [N]`, the §1 sums) and `pair_sha256` (`U32 [N, 8]`).
@@ -179,8 +179,8 @@ reference pass, not a third distribution.
    (`accum == 1`) or `step_accum_indexed`. Cache hit / computation reports a key short id
    (`RefCacheKey::short_id`, 16 hex), not the dataset.
 
-Tests (`crates/rustmlx/tests/dpo.rs`, `crates/rustmlx/src/dpo/ref_cache/tests.rs`,
-`crates/rustmlx/tests/cli_refusals.rs`) pin a 0-ULP live → save → load round trip and GPU ↔ CPU load, 3-step
+Tests (`crates/rustymetal/tests/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
+`crates/rustymetal/tests/cli_refusals.rs`) pin a 0-ULP live → save → load round trip and GPU ↔ CPU load, 3-step
 training equivalence (loss, rewards, grad norm, final adapter bits) across shuffled orderings, batch sizes,
 `pad_id` and `LOSS_CHUNK_ROWS_FORCE`, the 1-ULP tamper kill, every refusal above, and the CLI
 create/hit/rewrite/corrupt sequence.

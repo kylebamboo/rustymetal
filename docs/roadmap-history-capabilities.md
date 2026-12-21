@@ -9,7 +9,7 @@ Open sub-items of these items stay in [ROADMAP.md](ROADMAP.md#open-items-within-
 Part 1: file, config, tokenizer, F32/F16/BF16 weights.
 
 Done:
-- `rustmlx::gguf`: GGUF v2/v3 reader (little-endian only; big-endian files are refused). Every
+- `rustymetal::gguf`: GGUF v2/v3 reader (little-endian only; big-endian files are refused). Every
   metadata type including nested arrays, tensor infos, `general.alignment`, and data offsets.
   Every count and size is checked against the bytes left before anything is allocated, so
   malformed files give `Error::Format` and never a panic or a huge allocation. Tests cover
@@ -59,7 +59,7 @@ Done:
   Q4_K (80 / 88) and Q8_0 (99 / 104).
 - Quantiser: dense F32/F16/BF16 GGUF **or Hugging Face safetensors directory** to Q8_0, Q4_K,
   Q6_K or the Q4_K_M mix, with or without an **imatrix** (`examples/quantize`,
-  `reference::gguf_quant`, `rustmlx::{gguf_quantize, gguf_write, imatrix, hf_to_gguf}`;
+  `reference::gguf_quant`, `rustymetal::{gguf_quantize, gguf_write, imatrix, hf_to_gguf}`;
   docs/quantize-guide.md). Pinned in FP_CONTRACT "GGUF quantisation (encoder)", researched in
   docs/QUANTIZE.md. Encoders: Q8_0, Q5_0, Q4_K, Q5_K, Q6_K, plain and imatrix-weighted, every
   fused site read from llama.cpp's machine code. Byte-identical to llama.cpp: Qwen3-Embedding-0.6B
@@ -68,7 +68,7 @@ Done:
   qwen2, qwen3; the converter's name and model-card metadata included); directory to Q4_K_M with
   imatrix against convert + `llama-quantize --imatrix`; the 70B attn_v Q5_K rule and the Q4_K →
   Q5_0 fallback on synthetic 80-layer models. Extended mixes (`Q5_K_M`, `Q5_K_S`, `Q3_K_M`,
-  `Q3_K_S`, `Q2_K`, `Q2_K_S`, `IQ4_NL`, `IQ4_XS`, `Q5_1`, `Q5_0`, `Q4_0`) and the native `rustmlx imatrix`
+  `Q3_K_S`, `Q2_K`, `Q2_K_S`, `IQ4_NL`, `IQ4_XS`, `Q5_1`, `Q5_0`, `Q4_0`) and the native `rustymetal imatrix`
   collector (`examples/imatrix.rs`, incl. 3-D MoE experts) are also shipped.
   - **Encoder threading: done.** `--threads N` (`QuantizeOptions::threads`, default all cores) splits
     whole rows between workers; output bytes do not depend on the count. The per-row encoder is still
@@ -123,7 +123,7 @@ The remaining gaps are listed in [ROADMAP.md](ROADMAP.md#open-items-within-the-s
 ## LoRA / QLoRA (item 2)
 
 Done (user guide: [lora.md](lora.md); arithmetic: FP_CONTRACT "LoRA"):
-- `rustmlx::lora`: adapters on q/k/v/o (default r 8, alpha 16) and optionally gate/up/down, on
+- `rustymetal::lora`: adapters on q/k/v/o (default r 8, alpha 16) and optionally gate/up/down, on
   frozen dense, MLX-quantised or GGUF base layers; stacked q/k/v and gate/up stay stacked, with
   adapters on the slices. `y = R(f32(base) − ((f32(x) Aᵀ) (−B)ᵀ)·s)`: the form makes B = 0 adapters
   leave every bit unchanged, -0 included (proof in the contract). Scale `f32(alpha / r)` or rsLoRA
@@ -144,7 +144,7 @@ Done (user guide: [lora.md](lora.md); arithmetic: FP_CONTRACT "LoRA"):
   naive `base + s·(h Bᵀ)` (-0 test), the mean over all positions, a prompt position in the loss, a
   trainer that also updates a base weight (gradient-norm check and frozen-weights check), and a cut
   adapter VJP (zero gradient norm).
-- Real model (ignored test `real_model_lora_training`, `RUSTMLX_GGUF`): Qwen3-Embedding-0.6B, three
+- Real model (ignored test `real_model_lora_training`, `RUSTYMETAL_GGUF`): Qwen3-Embedding-0.6B, three
   chat pairs (26-33 tokens), r 8 on q/k/v/o, lr 2e-3, M3 Ultra GPU. Q8_0: loss 7.73 → 0.62-0.74 over
   30 steps, about 240 ms per step, peak live buffers 2.2 GiB (the mapped file included). Q4_K_M copy:
   7.65 → 0.61-0.72 over 36 steps, about 245 ms per step, peak 1.8 GiB. The saved adapter has PEFT's
@@ -169,7 +169,7 @@ Done (user guide: [lora.md](lora.md); arithmetic: FP_CONTRACT "LoRA"):
   loss 7.84 → 0.64.
 
 Completed extensions beyond v1 LoRA ([lora.md](lora.md)):
-- Philox `lora_dropout`, **LoRA+** (`--loraplus-lr-ratio`), **DoRA / QDoRA** (`--dora`), **IA³** (`--ia3`), **DPO / SimPO / ORPO** (`rustmlx dpo-train`), **`modules_to_save`** (`--train-norms`, `--train-lm-head`), deterministic **`lora-merge`**, dense **`full-train`**, 128-row chunked cross-entropy, direct packed-weight `QMatmulT` / `GgufMatmulT` + single-dispatch bucketed `GatherMatmulDw` backward, PEFT/Unsloth + `*ForConditionalGeneration` interop, and hybrid (`Qwen3.5`, `Qwen4`, `Inkling 2`) training.
+- Philox `lora_dropout`, **LoRA+** (`--loraplus-lr-ratio`), **DoRA / QDoRA** (`--dora`), **IA³** (`--ia3`), **DPO / SimPO / ORPO** (`rustymetal dpo-train`), **`modules_to_save`** (`--train-norms`, `--train-lm-head`), deterministic **`lora-merge`**, dense **`full-train`**, 128-row chunked cross-entropy, direct packed-weight `QMatmulT` / `GgufMatmulT` + single-dispatch bucketed `GatherMatmulDw` backward, PEFT/Unsloth + `*ForConditionalGeneration` interop, and hybrid (`Qwen3.5`, `Qwen4`, `Inkling 2`) training.
 
 ## Long context (item 3)
 
@@ -177,7 +177,7 @@ Status: KV cache modes done (plan D, plus a sliding window with sinks and chunke
 FP_CONTRACT "KV cache modes"; user guide: [inference.md](inference.md#long-context).
 
 Done:
-- `rustmlx::kvcache`: `KvCacheConfig { window, sinks, quant, prefill_chunk }`, `KvCache` (moved out of
+- `rustymetal::kvcache`: `KvCacheConfig { window, sinks, quant, prefill_chunk }`, `KvCache` (moved out of
   `nn`), `LlamaModel::new_cache_with`, `kv_estimate`, `generate_sampled_in`; `kvcache::estimate` and
   `check_memory` (weights + KV above 90% of the recommended working set is refused). `generate` gains
   `--kv-window`, `--kv-sinks`, `--kv-quant q8`, `--prefill-chunk`. Works for every model `LlamaModel`
@@ -247,7 +247,7 @@ Open issues: [ROADMAP.md](ROADMAP.md#open-items-within-the-shipped-capabilities)
 
 ## Mixture of experts (v1: frozen experts; done)
 
-Semantics are pinned in docs/FP_CONTRACT.md "Mixture of experts". API (`rustmlx::moe`):
+Semantics are pinned in docs/FP_CONTRACT.md "Mixture of experts". API (`rustymetal::moe`):
 `Array::try_top_k(k)` (U32 indices, ascending), `Array::try_gather_matmul(idx, w)` and
 `try_gather_qmatmul(idx, wq, scales, biases, group, bits)` over packed experts [E, N, K],
 `moe::route(logits, k, norm, dt) -> (idx, w)`, `moe::combine(w, y)`, `moe::sigmoid`, and the layer
@@ -270,7 +270,7 @@ Measured on M3 Ultra (mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit text decoder:
 128 experts, top-8, moe_intermediate 768, 4-bit group 64):
 - Greedy "What is the capital of France? Answer in one sentence." -> "The capital of France is
   Paris."; GPU == CPU logits, bit for bit, on a fixed 32-token input through the whole decoder
-  (CPU stream 347 s; `tests/moe_real.rs`, `RUSTMLX_MOE_DIR`). With both a GPU and a CPU model
+  (CPU stream 347 s; `tests/moe_real.rs`, `RUSTYMETAL_MOE_DIR`). With both a GPU and a CPU model
   loaded, that test peaks at 39.5 GB (each model holds its own aligned copy of the weights).
 - Decode 41.1 tok/s (median of 50 steps after a 20-token prompt; 24.3 ms/token). A one-token
   forward is 23 ms of GPU time: dense qmatvec (attention, head) 7.9 ms, gathered matvec 7.4 ms,

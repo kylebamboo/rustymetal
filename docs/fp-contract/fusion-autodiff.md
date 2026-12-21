@@ -37,7 +37,7 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
   the suite now runs fused. Mutants (no validity check, wrong load dtype, outputs not written) are caught.
   Row heads, RoPE, matvec prologues: `tests/fusion_rows.rs`, `fusion_rope.rs`; mutants: MATMUL_TUNING.md.
 
-## Autodiff (`rustmlx::grad`)
+## Autodiff (`rustymetal::grad`)
 - **Gradients are graphs of contracted ops** (`vjp`, `value_and_grad`, `grad`), so they are bit-identical
   on both streams by construction, and differentiable again.
 - **Batch-shared weights accumulate in one chain.** `x [B.., M, K] @ w [K, N]` with a row-major `x` runs

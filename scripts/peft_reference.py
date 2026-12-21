@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PEFT LoRA reference logits and interop fixtures (dev-only; never a project dependency).
 
-Hugging Face transformers + PEFT are the source of truth for the adapter format rustmlx
+Hugging Face transformers + PEFT are the source of truth for the adapter format rustymetal
 reads and writes (see docs/LORA_INTEROP.md). This script runs them on the CPU in float32
 with eager attention (no SDPA/flash) and a single thread, so the reference is stable.
 
@@ -20,9 +20,9 @@ Modes:
     python scripts/peft_reference.py logits --model DIR [--adapter DIR] --tokens 1,2,3 [--out FILE]
 
     # (re)generate the tiny random Qwen3 model, three adapters and reference logits
-    python scripts/peft_reference.py fixtures --out crates/rustmlx/tests/fixtures/peft
+    python scripts/peft_reference.py fixtures --out crates/rustymetal/tests/fixtures/peft
 
-    # compare two logits JSON files (e.g. rustmlx's examples/peft_logits output vs PEFT)
+    # compare two logits JSON files (e.g. rustymetal's examples/peft_logits output vs PEFT)
     python scripts/peft_reference.py compare A.json B.json [--key base]
 
 Logits JSON: {"tokens": [...], "shape": [T, V], "logits": [[...], ...]}; each number is
@@ -208,7 +208,7 @@ def cmd_fixtures(a):
             shutil.rmtree(adir)
         base = _random_qwen3(seed=1234)
         # a stable, non-path base id: PEFT would otherwise record the local path
-        base.name_or_path = "rustmlx-tiny-qwen3"
+        base.name_or_path = "rustymetal-tiny-qwen3"
         cfg = LoraConfig(task_type="CAUSAL_LM", lora_dropout=0.0, bias="none", **kw)
         pm = get_peft_model(base, cfg)
         _randomise_lora(pm, seed=100 + i)

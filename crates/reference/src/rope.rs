@@ -148,7 +148,7 @@ pub const PI: f64 = f64::from_bits(0x4009_21fb_5444_2d18);
 // Frequency scaling (docs/FP_CONTRACT_ROPE.md, "Inverse frequencies")
 
 /// A RoPE frequency-scaling scheme with its parameters resolved from a config (see
-/// `rustmlx::rope::scaling_from_config`). Each variant's inverse frequencies and attention
+/// `rustymetal::rope::scaling_from_config`). Each variant's inverse frequencies and attention
 /// factor are pinned op for op in docs/FP_CONTRACT_ROPE.md.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum Scaling {

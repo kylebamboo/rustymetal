@@ -94,7 +94,7 @@ The MLA decode attention at depth is a `simdgroup_matrix` kernel (`mla_decode_mm
 each latent row loaded once per group and used as both K and V): GLM-4.7-Flash about 52 -> 55-57 tok/s at 8k and
 27 -> 36 at 32k (64 tokens unchanged: the kernel is used from 4096 visible keys), per call 1.2-1.6x faster at 32k.
 The kernel is bound by the matrix unit, the 16-byte loads and the staging round trip together; the variants that did
-not help are in [PERFORMANCE_MATRIX.md](PERFORMANCE_MATRIX.md). `RUSTMLX_MLA_SCALAR=1` selects the scalar split-K kernel.
+not help are in [PERFORMANCE_MATRIX.md](PERFORMANCE_MATRIX.md). `RUSTYMETAL_MLA_SCALAR=1` selects the scalar split-K kernel.
 
 ## Gemma 4 26B-A4B Q4_0: re-measurement and profile, December 2026
 

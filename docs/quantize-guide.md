@@ -1,6 +1,6 @@
 # Quantising models
 
-rustmlx writes GGUF files that llama.cpp (and rustmlx) load: the K-quant mixes (Q2_K..Q5_K_M/S/L),
+rustymetal writes GGUF files that llama.cpp (and rustymetal) load: the K-quant mixes (Q2_K..Q5_K_M/S/L),
 IQ4_NL/IQ4_XS, Q8_0, Q6_K, the legacy Q4_0/Q4_1/Q5_0/Q5_1, MXFP4_MOE, pure single-type variants, and
 plain F16/BF16/F32 conversions of Hugging Face checkpoints. The full `--type` list and the per-tensor
 override flags are in [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2; this guide walks through the common ones. On the models measured, the output is
@@ -9,11 +9,11 @@ byte-identical to `convert_hf_to_gguf.py` and `llama-quantize` (pinned: Homebrew
 docs/QUANTIZE.md the exact rules).
 
 ```
-rustmlx quantize --type TYPE --input IN --output OUT.gguf [options]
+rustymetal quantize --type TYPE --input IN --output OUT.gguf [options]
 ```
 
-(`rustmlx` is the unified binary from `cargo install --path crates/rustmlx`; without installing it,
-`cargo run --release -p rustmlx -- quantize ...` runs the same code. `rustmlx quantize --help` lists
+(`rustymetal` is the unified binary from `cargo install --path crates/rustymetal`; without installing it,
+`cargo run --release -p rustymetal -- quantize ...` runs the same code. `rustymetal quantize --help` lists
 every option.)
 
 ## From a GGUF file
@@ -21,7 +21,7 @@ every option.)
 The input's matrices must be F32, F16 or BF16 (an already-quantised tensor is refused):
 
 ```
-rustmlx quantize --type q4_k_m --input model-f16.gguf --output model-Q4_K_M.gguf
+rustymetal quantize --type q4_k_m --input model-f16.gguf --output model-Q4_K_M.gguf
 ```
 
 | `--type` | Result | llama-quantize equivalent |
@@ -52,8 +52,8 @@ transformers v5 fused 3-D `experts.gate_up_proj`), and Qwen3.5 (`Qwen3_5[Moe]For
 metadata matching the GGUF loaders; metadata only, no encoder tensors). No other `architectures` value is converted:
 
 ```
-rustmlx quantize --type f16 --input ./Qwen3-0.6B --output qwen3-0.6b-f16.gguf      # convert only
-rustmlx quantize --type q4_k_m --input ./Qwen3-0.6B --output qwen3-0.6b-Q4_K_M.gguf  # convert and quantise
+rustymetal quantize --type f16 --input ./Qwen3-0.6B --output qwen3-0.6b-f16.gguf      # convert only
+rustymetal quantize --type q4_k_m --input ./Qwen3-0.6B --output qwen3-0.6b-Q4_K_M.gguf  # convert and quantise
 ```
 
 `f16`, `bf16` and `f32` only convert (like `convert_hf_to_gguf.py --outtype`). A quantised type
@@ -64,7 +64,7 @@ and base models of a `README.md` model card) are derived as `convert_hf_to_gguf.
 from the model card, `_name_or_path` in `config.json` and the directory name; `--name NAME`
 overrides `general.name`. A model card whose relevant keys use YAML we do not read (block scalars,
 nested mappings) is refused; remove those keys or the card. Everything else is refused with a
-message: other architectures (e.g. Mistral, Mixtral, Phi-4 or Gemma, even where rustmlx loads them
+message: other architectures (e.g. Mistral, Mixtral, Phi-4 or Gemma, even where rustymetal loads them
 for inference), any `rope_scaling` / `rope_parameters` other than `rope_type: "default"` or, on Llama, `"llama3"`
 (Llama 3.1+; we write the reference's generated `rope_freqs` tensor, byte-identical), a sentencepiece `tokenizer.model` with no `tokenizer.json` or beside a BPE `tokenizer.json`, tokenizer model types other than BPE/WordPiece/Unigram, tokenizer normalizer/pre-tokenizer settings the GGUF loaders cannot match (`Unigram` `byte_fallback` included), MLX-quantised checkpoints, and unknown tensors.
 
@@ -76,18 +76,18 @@ one it is.
 ## With an importance matrix
 
 An imatrix weights each column of a matrix by how large its inputs are on calibration text,
-which usually improves low-bit quality. Collect one with `rustmlx imatrix` on the model you are
+which usually improves low-bit quality. Collect one with `rustymetal imatrix` on the model you are
 about to quantise (an HF directory or a float GGUF), then pass it:
 
 ```
-rustmlx imatrix -f calibration.txt -o imatrix.gguf --chunks 100 ./Qwen3-0.6B
-rustmlx quantize --type q4_k_m --input ./Qwen3-0.6B --output qwen3-0.6b-Q4_K_M.gguf --imatrix imatrix.gguf
+rustymetal imatrix -f calibration.txt -o imatrix.gguf --chunks 100 ./Qwen3-0.6B
+rustymetal quantize --type q4_k_m --input ./Qwen3-0.6B --output qwen3-0.6b-Q4_K_M.gguf --imatrix imatrix.gguf
 ```
 
-`rustmlx imatrix` records `Σx²` per input column of every `blk.*` matrix (MoE experts get 3-D
+`rustymetal imatrix` records `Σx²` per input column of every `blk.*` matrix (MoE experts get 3-D
 per-expert entries), GPU and CPU bit-identical ([FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md),
 flags in CLI_QUANTIZE §1.1). It refuses Qwen4, Inkling 2, Muse-Glimmer and Gemma 4 models. Its
-statistic is `llama-imatrix`'s, but the activations come from rustmlx's forward pass, so the values
+statistic is `llama-imatrix`'s, but the activations come from rustymetal's forward pass, so the values
 differ slightly from llama.cpp's. An imatrix from `llama-imatrix` works too.
 
 Both the GGUF imatrix and the legacy `.dat` format are read (write `.gguf` for MoE models). The output records the imatrix's file
@@ -97,7 +97,7 @@ the imatrix.
 ## Loading the result
 
 ```
-rustmlx generate model-Q4_K_M.gguf "The capital of France is"
+rustymetal generate model-Q4_K_M.gguf "The capital of France is"
 ```
 
 See [inference.md](inference.md). The same file runs in llama.cpp (`llama-cli`, `llama-simple`).

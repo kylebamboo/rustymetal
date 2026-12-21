@@ -2,7 +2,7 @@
 //! of it or of another private mapping of the same file. Its own test binary (one process, one
 //! test) so the resident-set reading is not perturbed by other tests.
 
-#[path = "../../rustmlx/tests/support/tmp_path.rs"]
+#[path = "../../rustymetal/tests/support/tmp_path.rs"]
 mod tmp_path;
 
 use metal::{HostMem, PAGE_SIZE, ReadOnlyMap, sys};
@@ -12,7 +12,7 @@ use tmp_path::TmpPath;
 fn release_drops_resident_pages_and_keeps_every_byte() {
     let len = 128 << 20;
     let data: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
-    let p = TmpPath::new("rustmlx-ro-release", "data.bin");
+    let p = TmpPath::new("rustymetal-ro-release", "data.bin");
     std::fs::write(&p, &data).unwrap();
     let f = std::fs::File::open(&p).unwrap();
     let ro = ReadOnlyMap::map_file(&f).unwrap();

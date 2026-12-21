@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repeatable rustmlx vs llama.cpp benchmark matrix (docs/PERFORMANCE_MATRIX.md). Python stdlib only.
+"""Repeatable rustymetal vs llama.cpp benchmark matrix (docs/PERFORMANCE_MATRIX.md). Python stdlib only.
 
   scripts/bench_matrix.py rx    <model> [--kv-dtype auto] [--attn auto] [--commit REV] [--reps 3] [--out DIR]   # examples/bench_matrix
   scripts/bench_matrix.py llama <model> [--reps 3] [--out DIR]                     # llama-bench
@@ -12,7 +12,7 @@ same lengths: prefill at 512 and 4096 tokens, decode of 256 greedy tokens after 
 tokens of context, attention `auto` (flash on models that support it, exact otherwise — Qwen4's sparse
 attention refuses flash), K/V `auto` (f16 under f32 activations, the activation dtype for 16-bit models).
 Environment: LLAMA_BENCH (llama-bench binary),
-RUSTMLX_BIN (target/release/examples/bench_matrix), BENCH_LOCK_DIR (required for a model above
+RUSTYMETAL_BIN (target/release/examples/bench_matrix), BENCH_LOCK_DIR (required for a model above
 10 GB: the mkdir lock directory shared with every other big-model job on the machine, for example
 /tmp/bigmem.lock; it is held for each batch and only ever removed by its owner, a stale one is reported,
 never broken), BENCH_MARGIN_GB (free-memory margin
@@ -33,7 +33,7 @@ MODELS = {
     "mistral-small4": "Mistral-Small-4-GGUF/mistralai_Mistral-Small-4-119B-2603-Q4_K_M-00001-of-00002.gguf",
 }
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RX = os.environ.get("RUSTMLX_BIN", os.path.join(ROOT, "target/release/examples/bench_matrix"))
+RX = os.environ.get("RUSTYMETAL_BIN", os.path.join(ROOT, "target/release/examples/bench_matrix"))
 LLAMA = os.environ.get("LLAMA_BENCH", "llama-bench")
 LOCK = os.environ.get("BENCH_LOCK_DIR")
 GAP = float(os.environ.get("BENCH_GAP_S", "60"))  # seconds to wait before taking the lock
@@ -77,7 +77,7 @@ def busy():
         pid, cpu, cmd = line.split(None, 2)
         if int(pid) == os.getpid() or re.search(r"bench_matrix\.py|grep|rustc|cargo", cmd):
             continue
-        if re.search(r"llama-|examples/|rustmlx |mlx_lm", cmd) and float(cpu) > 10:
+        if re.search(r"llama-|examples/|rustymetal |mlx_lm", cmd) and float(cpu) > 10:
             hits.append(line.strip()[:120])
     return hits
 
@@ -236,12 +236,12 @@ def commit_of(binary):
 def machine(commit=None):
     sh = lambda *c: subprocess.run(c, capture_output=True, text=True).stdout.strip()
     return {"chip": sh("sysctl", "-n", "machdep.cpu.brand_string"), "os": sh("sw_vers", "-productVersion"),
-            "date": time.strftime("%F %T"), "loadavg": os.getloadavg()[0], "rustmlx": commit or commit_of(RX)}
+            "date": time.strftime("%F %T"), "loadavg": os.getloadavg()[0], "rustymetal": commit or commit_of(RX)}
 
 
 def rx_key(kv):
-    """Result-file engine key of a rustmlx run: `rx` for the default `f16` and for `auto` (the
-    one rustmlx row per model; the resolved dtype is recorded in the JSON), else `rx-<kv>`."""
+    """Result-file engine key of a rustymetal run: `rx` for the default `f16` and for `auto` (the
+    one rustymetal row per model; the resolved dtype is recorded in the JSON), else `rx-<kv>`."""
     return "rx" if kv in ("f16", "auto") else "rx-" + kv
 
 
@@ -264,7 +264,7 @@ def cmd_rx(model, reps, kv, out, attn="auto", commit=None):
     p, name = path_of(model), key_of(model)
     argv = [RX, p, "--prefill", ",".join(map(str, PREFILL)), "--decode", ",".join(map(str, DECODE)),
             "--steps", str(STEPS), "--reps", str(reps), "--attn", attn, "--kv-dtype", kv]
-    with Batch(f"{name} rustmlx", size_gb(p)):
+    with Batch(f"{name} rustymetal", size_gb(p)):
         stdout, foot = timed(argv)
     res = {"pp": {}, "tg": {}, "pp_at_depth": {}, "first_step_ms": {}, "first_step_peak_gb": {}}
     for line in stdout.splitlines():
@@ -342,7 +342,7 @@ def best_llama(ll):
 
 
 def cmd_table(out, after=None):
-    """Markdown rows per model: rustmlx, llama.cpp and the ratio; with `after` (a results directory
+    """Markdown rows per model: rustymetal, llama.cpp and the ratio; with `after` (a results directory
     of a later build) also its rows and its ratio against llama.cpp. The llama.cpp prefill cells are
     the faster of its two batch sizes (`*` marks `-ub 2048`), so every ratio is the printed quotient."""
     d, aft = load_all(out), (load_all(after) if after else {})
@@ -354,11 +354,11 @@ def cmd_table(out, after=None):
     for n, e in d.items():
         ll, marked = best_llama(e.get("llama"))
         ra = aft.get(n, {}).get("rx")
-        for label, eng in (("rustmlx", e.get("rx")), ("rustmlx after", ra), ("llama.cpp", ll)):
+        for label, eng in (("rustymetal", e.get("rx")), ("rustymetal after", ra), ("llama.cpp", ll)):
             if eng:
                 stars = [("*" if label == "llama.cpp" and k == "pp" and c in marked else "") for k, c in cols]
                 print(f"| {n} | {label} | " + " | ".join(fmt(cell(eng, k, c), st) for (k, c), st in zip(cols, stars)) + f" | {eng.get('load_s', 0):.1f} | {eng.get('footprint_gb') or 0:.1f} |")
-        for label, key in (("rustmlx first decode step ms", "first_step_ms"), ("rustmlx peak GB at the first step", "first_step_peak_gb")):
+        for label, key in (("rustymetal first decode step ms", "first_step_ms"), ("rustymetal peak GB at the first step", "first_step_peak_gb")):
             for lab2, rx in (("", e.get("rx")), (" after", ra)):
                 if rx and rx.get(key):
                     print(f"| {n} | {label}{lab2} | " + " | ".join(fmt(cell(rx, key, c)) if k == "tg" else "-" for k, c in cols) + " | | |")
@@ -392,7 +392,7 @@ SPEC_PROMPTS = {
 
 
 def metric(text, name):
-    m = re.search(rf"^(?:rustmlx|llamacpp):{name}(?:\{{[^}}]*\}})?\s+(\S+)", text, re.M)
+    m = re.search(rf"^(?:rustymetal|llamacpp):{name}(?:\{{[^}}]*\}})?\s+(\S+)", text, re.M)
     return float(m[1]) if m else 0.0
 
 
@@ -403,26 +403,26 @@ def free_port():
 
 
 def cmd_spec(model, reps, out):
-    """Greedy decode of 256 tokens through `rustmlx serve` with n-gram lookup off and on, on a
+    """Greedy decode of 256 tokens through `rustymetal serve` with n-gram lookup off and on, on a
     repetitive and a normal prompt; tokens per second from the server's own metrics counters."""
     p, name, res, port = path_of(model), key_of(model), {}, free_port()
     get = lambda path: urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=600).read().decode()
     for mode, flag in (("off", "--no-spec-ngram"), ("on", "--spec-ngram")):
         with Batch(f"{name} serve ngram {mode}", size_gb(p)):
-            srv = subprocess.Popen([os.path.join(ROOT, "target/release/rustmlx"), "serve", "-m", p, "-p", str(port), "-np", "1",
+            srv = subprocess.Popen([os.path.join(ROOT, "target/release/rustymetal"), "serve", "-m", p, "-p", str(port), "-np", "1",
                                     "-c", "8192", "--attn", "flash", "--metrics", flag, "--no-mtp"],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 for _ in range(600):
                     if srv.poll() is not None:
-                        sys.exit(f"rustmlx serve exited with status {srv.returncode} before it became healthy")
+                        sys.exit(f"rustymetal serve exited with status {srv.returncode} before it became healthy")
                     try:
                         get("/health")
                         break
                     except OSError:
                         time.sleep(2)
                 else:
-                    sys.exit("rustmlx serve did not become healthy within 20 minutes")
+                    sys.exit("rustymetal serve did not become healthy within 20 minutes")
                 for kind, prompt in SPEC_PROMPTS.items():
                     runs, acc = [], []
                     for i in range(reps + 1):  # the first request warms the GPU and is dropped

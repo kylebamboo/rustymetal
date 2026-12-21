@@ -3,7 +3,7 @@
 Tier T2 (`GPU == CPU`, 0-ULP) contract of the `kimi-linear` GGUF architecture (Moonshot
 Kimi-Linear-48B-A3B-Instruct / Base): 27 blocks, 20 Kimi Delta Attention (KDA) layers and 7 MLA layers
 (every 4th block, and the last), a dense first block and 26 sigmoid-routed MoE blocks with one shared
-expert. Code: `crates/rustmlx/src/gguf/kimi_linear.rs` (metadata and loader), `glm5/model.rs` (the
+expert. Code: `crates/rustymetal/src/gguf/kimi_linear.rs` (metadata and loader), `glm5/model.rs` (the
 decoder, shared with GLM-5), `serve/tools/` (the tool family). General rules: [FP_CONTRACT.md](FP_CONTRACT.md).
 
 ## 1. Architecture
@@ -65,7 +65,7 @@ also serves Kimi K2.
 layout, with the up-projection both split and fused) against a float64 PyTorch reference of the Hugging
 Face slow path: the residual stream after every block and the logits agree within 1e-4, GPU == CPU bit for
 bit, a cached prefill equals token-by-token decode. `contract.rs` pins the fail-closed loading rules,
-`template.rs` the chat template, `tokenizer.rs` (ignored, `RUSTMLX_KIMI_VOCAB`) the GGUF `kimi-k2` pre-tokenizer against llama.cpp's ids. `tests/tool_formats.rs` covers the tool family.
+`template.rs` the chat template, `tokenizer.rs` (ignored, `RUSTYMETAL_KIMI_VOCAB`) the GGUF `kimi-k2` pre-tokenizer against llama.cpp's ids. `tests/tool_formats.rs` covers the tool family.
 
 ## 4. Not supported
 

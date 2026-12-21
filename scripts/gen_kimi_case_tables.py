@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate crates/rustmlx/src/tokenizer/gguf_ref_case_tables.rs (dev-only): which non-ASCII
+"""Generate crates/rustymetal/src/tokenizer/gguf_ref_case_tables.rs (dev-only): which non-ASCII
 letters the GGUF reference's `kimi-k2` pre-tokenizer counts as `\\p{Lu}|\\p{Lt}` (upper only) and
 as `\\p{Ll}` (lower only), measured from the reference binary like gguf_ref_tables.rs.
 
@@ -14,7 +14,7 @@ import os, sys, tempfile, unicodedata
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_gguf_tokenizer_fixtures as g
 
-OUT = os.path.join(g.ROOT, "crates/rustmlx/src/tokenizer/gguf_ref_case_tables.rs")
+OUT = os.path.join(g.ROOT, "crates/rustymetal/src/tokenizer/gguf_ref_case_tables.rs")
 PRE = "kimi-k2"
 
 def probe_after(tmp, p):

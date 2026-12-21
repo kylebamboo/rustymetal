@@ -1,4 +1,4 @@
-# RoPE contract (`reference::rope` ↔ `rope.metal`; tables and scaling: `rustmlx::rope`)
+# RoPE contract (`reference::rope` ↔ `rope.metal`; tables and scaling: `rustymetal::rope`)
 
 Part of the floating-point contract ([FP_CONTRACT.md](FP_CONTRACT.md)). RoPE has two parts: the cos/sin
 **tables**, computed on the host in f64 and uploaded as input data, and the **rotation**, an f32 kernel mirrored
@@ -67,7 +67,7 @@ from `e_j`. Each formula is evaluated left to right as written, one f64 rounding
 
 Every other scheme gives `a = 1`.
 
-**Config resolution** (`rustmlx::rope::scaling_from_config`, on the text config): the scaling object is
+**Config resolution** (`rustymetal::rope::scaling_from_config`, on the text config): the scaling object is
 `rope_parameters` if present and not null, else `rope_scaling` (they must not disagree on the type if both are
 present); its type is `rope_type`, else `type`, else `default`. `default` is the identity (multimodal
 `mrope_section`s with type `default` reduce to it for text). Any other type, including the legacy
@@ -88,7 +88,7 @@ wrapper configs) in `rope::DEFAULT_PARTIAL_FACTORS` (data only: 1 for every dens
 for Qwen3.5), else a load error naming the type (checked before the rest of the config); a policy test requires
 an entry for every model type a loader names. `rd` must be an exact integer (no truncation: HF's `int()` would
 silently drop a fraction), even, and `2 ≤ rd ≤ head_dim`; anything else is a load error.
-`rustmlx::rope::rotary_dim` is the one validator; the dense loader calls it (a dense model must then have
+`rustymetal::rope::rotary_dim` is the one validator; the dense loader calls it (a dense model must then have
 `rd == head_dim`, as the GGUF loader requires), and so does the hybrid (Qwen3.5) loader.
 
 ## Tables
@@ -165,29 +165,29 @@ inverse frequencies themselves:
 
 ## Evidence
 
-- `rustmlx/tests/rope.rs`: rotation GPU == CPU == `reference::rope::rotate` in f32/f16/bf16, both layouts,
+- `rustymetal/tests/rope.rs`: rotation GPU == CPU == `reference::rope::rotate` in f32/f16/bf16, both layouts,
   partial rotary, position offsets.
-- `rustmlx/tests/fusion_rope.rs`: fused == unfused == CPU for q/k-norm + RoPE (both norm styles, both pair
+- `rustymetal/tests/fusion_rope.rs`: fused == unfused == CPU for q/k-norm + RoPE (both norm styles, both pair
   layouts, rotary dims 2, d/4, d/2, d, odd head counts, GQA, NaN/inf/subnormal/±0/huge/tiny activations,
   weights and tables), RoPE in headless regions (input computed in the region or read from an external, T > 1,
   batch dims), the refusals (norm row not a multiple of the rope row; prefill), and decoder graphs in which the
   fused kernels appear exactly where the pattern is. Mutants: MATMUL_TUNING.md "q/k-norm + RoPE and SwiGLU".
-- `rustmlx/tests/rope_scaling.rs`: for every scheme (with real and non-dyadic parameters, so that every
+- `rustymetal/tests/rope_scaling.rs`: for every scheme (with real and non-dyadic parameters, so that every
   reordering inside a formula shows), the f64 `inv_j` bits and the uploaded GPU and CPU tables == an
   independent re-derivation of the formulas above, bit for bit; the rotation with scaled tables GPU == CPU at
   positions 0, 1M and 1.6M − 4; tables past the range are an error (up to `u32::MAX`). Mutations caught:
   reassociating the yarn blend, the llama3 smoothing and the dynamic exponent, dropping the `lo == hi` guard,
   rounding the attention factor to f32 before the product. Config resolution and rotary dims: every bad input
-  is an error. `rustmlx/tests/model.rs` `scaled_rope_models`: each scheme in a model, GPU == CPU, and chunked
+  is an error. `rustymetal/tests/model.rs` `scaled_rope_models`: each scheme in a model, GPU == CPU, and chunked
   prefill == one call (caught when a chunk reads its own L for dynamic NTK).
   `yarn-bonsai` is the Ternary-Bonsai-1.7B-Q2_0_g64 shape (factor 4, L0 8192, beta 32/1).
-- `rustmlx/tests/qwen3_yarn_model.rs`: a synthetic `qwen3` GGUF with `rope.scaling.type = "yarn"` (factor 4,
+- `rustymetal/tests/qwen3_yarn_model.rs`: a synthetic `qwen3` GGUF with `rope.scaling.type = "yarn"` (factor 4,
   `original_context_length` 8192, no beta keys, `rope.freq_base` 1e6, q/k-norm) resolves to `Scaling::Yarn`
   with `attention_factor == yarn_mscale(4.0, 1.0)` and runs 0-ULP GPU == CPU prefill and decode past
-  L0 = 8192, with `ExecMode::Fast` parity. `rustmlx/tests/gguf/models.rs` asserts the resolved
+  L0 = 8192, with `ExecMode::Fast` parity. `rustymetal/tests/gguf/models.rs` asserts the resolved
   `Scaling::Yarn` bits and that YaRN + `scale_linear` and YaRN + `rope_freqs.weight` stay refused.
 - Agreement with HF (`scripts/rope_hf_reference.py`, a throwaway venv with torch 2.15 + transformers 5.27,
-  fixture `rustmlx/tests/fixtures/rope_hf.json`; 10 cases: linear, dynamic ×2, llama3 (3.1 8B, 3.2 1B), yarn
+  fixture `rustymetal/tests/fixtures/rope_hf.json`; 10 cases: linear, dynamic ×2, llama3 (3.1 8B, 3.2 1B), yarn
   (Qwen3 ×4, an mscale pair, untruncated with an explicit factor, partial rotary), default partial):
   `inv_j` vs HF's formulas evaluated in f64: max relative error 2.5e-15; vs HF as shipped (f32): 3.2e-7
   (llama3; ≤ 1.3e-7 for the others); attention factor: equal. Tables vs HF's f32 tables at positions up to

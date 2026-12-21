@@ -3,7 +3,7 @@
 Companion to [FP_CONTRACT.md](FP_CONTRACT.md) ("GGUF quantisation (encoder)"),
 [fp-contract/gguf-quantiser.md](fp-contract/gguf-quantiser.md),
 [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md), and [QUANTIZE.md](QUANTIZE.md).
-Defines the deterministic per-row `reference::gguf_quant` encoders and `rustmlx::gguf_quantize`
+Defines the deterministic per-row `reference::gguf_quant` encoders and `rustymetal::gguf_quantize`
 tensor-mixing rules for `Q2_K`, `Q2_K_S`, `IQ4_NL`, and `IQ4_XS` (both plain and `--imatrix`
 importance-weighted), matching Homebrew `llama.cpp` 1.2.0 / `ggml` 1.3.0 (`7b923e60a`; derived from the 1.1.1 / `ggml` 1.2.0 source at `1579b02`, AppleClang
 arm64) byte-for-byte.

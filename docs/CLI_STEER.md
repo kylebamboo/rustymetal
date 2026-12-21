@@ -1,25 +1,25 @@
-# `rustmlx steer` & `rustmlx abliterate` reference
+# `rustymetal steer` & `rustymetal abliterate` reference
 
 Moved out of [CLI_REFERENCE.md](CLI_REFERENCE.md) §6 to keep each doc under the size cap. Both
 commands run with the library default `ExecMode::Exact` (they have no `--exact` flag).
 
-## 1. Residual-stream steering (`rustmlx steer` & `rustmlx::steer`)
+## 1. Residual-stream steering (`rustymetal steer` & `rustymetal::steer`)
 
 Fit a frozen orthogonal Procrustes map (`f64` host Jacobi SVD, stored as `f32` safetensors, dense `[D_out, D_in]` or QR-factored `U [D_out, r], V [D_in, r]`) between two layers or models and blend mapped donor residuals into a recipient's post-block stream (`FP_CONTRACT_STEER.md`, `STEER_RESULTS.md`; zero overhead when `model.steer` is `None`).
 
 ```sh
 # 1. Same-model identity ceiling at ~85-90% depth (e.g. layer 20-22 of 24, 30-32 of 36, 42-44 of 48)
-rustmlx steer --mode identity --model <model> --layer 32
+rustymetal steer --mode identity --model <model> --layer 32
 
 # 2. Cross-layer alignment with GPU == CPU bit-exact verification
-rustmlx steer --mode cross-layer --model <model> --donor-layer 30 --recip-layer 32 --verify-cpu
+rustymetal steer --mode cross-layer --model <model> --donor-layer 30 --recip-layer 32 --verify-cpu
 
 # 3. Cross-model alignment (sequentially loads donor, frees pool, loads recipient, and saves map)
-rustmlx steer --mode cross-model --donor <donor> --recip <recip> --donor-layer 32 --recip-layer 28 \
+rustymetal steer --mode cross-model --donor <donor> --recip <recip> --donor-layer 32 --recip-layer 28 \
   --calib prompts.txt --eval heldout.tsv --alphas 0.0,0.5,0.75,1.0 --save-map map.safetensors
 ```
 
-### `rustmlx steer` CLI & `ProcrustesConfig` parameter reference
+### `rustymetal steer` CLI & `ProcrustesConfig` parameter reference
 
 | Parameter | Default (`steer`) | Accepted Values | Rust API Equivalent | Guidance |
 |---|---|---|---|---|
@@ -37,7 +37,7 @@ rustmlx steer --mode cross-model --donor <donor> --recip <recip> --donor-layer 3
 | `--top-k`, `--seed`, `--mismatch-shift`, `--bench-iters`, `--attn`, `--verify-cpu`, `--cpu` | `10`, `0`, `1`, `5`, `exact`, `false`, `Gpu` | Eval & control flags | `random_matched`, `Device` | Top-K overlap width, `R_rand` and cyclic-mismatch negative controls (both near `0%` flips), latency bench, and `--verify-cpu` check. |
 
 ```rust
-use rustmlx::steer::{PositionTarget, ProcrustesConfig, ProcrustesMap, ResidualSteer, ScaleMode, SteerOp};
+use rustymetal::steer::{PositionTarget, ProcrustesConfig, ProcrustesMap, ResidualSteer, ScaleMode, SteerOp};
 
 // The CLI defaults; ProcrustesConfig::default() is { centered: true, proper_rotation: false, scale: ScaleMode::None, .. }.
 let cfg = ProcrustesConfig { scale: ScaleMode::NormRatio, proper_rotation: true, ..Default::default() };
@@ -72,20 +72,20 @@ recip.steer = None; // zero extra graph nodes, dispatches, or fusion splits when
   - **Same-family dense** (`Qwen3-VL-4B -> 8B`): `--calib` `160 -> 1,800` lifts variance `0.59 -> 0.94 / 0.87` and median rank `195 -> 4` (**29.2% top-1 flips** vs `4.2%`).
   - **Cross-layer & ceiling** (`0.8B L20 -> L22`): **37.5% top-1 flips** (rank `63 -> 2.0`); `30B-A3B @ L44` ceiling **91.7%**.
   - **Cross-arch MoE -> dense** (`30B-A3B @ L44 -> 4B/8B @ L32`): median rank `~200 -> ~27` (**8.3%–12.5% flips**).
-- **When NOT to steer (use `lora-train` or `dpo-train`):** Cross-vocab pairs (`248k -> 152k`), variance `< 0.80`, multi-layer skill learning, hook-free deploy, `batch > 1`, or an architecture that refuses steering: Qwen4 and Inkling 2 (residual taps and steering both refused), GLM-5 (both refused), DeepSeek2 / Kimi K2 / GLM-4.7 (MLA: the steered forward runs, e.g. `serve --control-vector`, but residual taps are refused, so no `rustmlx steer` / `abliterate` fitting; `abliterate --load-dirs B --auto-select` sweeps a bundle made elsewhere), and Gemma 4 batched decode ([per-architecture table](FP_CONTRACT_ABLITERATE.md#architecture-support)). Qwen4 and Inkling 2 support QLoRA, QDoRA, LoRA+, IA³, and DPO instead.
+- **When NOT to steer (use `lora-train` or `dpo-train`):** Cross-vocab pairs (`248k -> 152k`), variance `< 0.80`, multi-layer skill learning, hook-free deploy, `batch > 1`, or an architecture that refuses steering: Qwen4 and Inkling 2 (residual taps and steering both refused), GLM-5 (both refused), DeepSeek2 / Kimi K2 / GLM-4.7 (MLA: the steered forward runs, e.g. `serve --control-vector`, but residual taps are refused, so no `rustymetal steer` / `abliterate` fitting; `abliterate --load-dirs B --auto-select` sweeps a bundle made elsewhere), and Gemma 4 batched decode ([per-architecture table](FP_CONTRACT_ABLITERATE.md#architecture-support)). Qwen4 and Inkling 2 support QLoRA, QDoRA, LoRA+, IA³, and DPO instead.
 
-## 2. Refusal-direction abliteration (`rustmlx abliterate` & `rustmlx::abliterate`)
+## 2. Refusal-direction abliteration (`rustymetal abliterate` & `rustymetal::abliterate`)
 
 Contrastive probing of refusal directions on harmful vs harmless prompts (T0 host `f64` estimators),
 then zero-weight-mutation steering, a reversible PEFT LoRA, or a permanent weight projection, each
 checkable with matched before/after evaluation ([FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md)).
 
 ```sh
-rustmlx abliterate --mode probe  --model <m> --harmful h.txt --harmless l.txt --method whitened-svd --save-dirs dirs.safetensors
-rustmlx abliterate --mode steer  --model <m> --load-dirs dirs.safetensors --target broadcast --op project-out --eval-harmful eval.txt
-rustmlx abliterate --mode lora   --model <m> --load-dirs dirs.safetensors --out abliterate-lora
-rustmlx abliterate --mode excise --model <dense-dir> --load-dirs dirs.safetensors --moe-experts top-k:4 --out model-abliterated
-rustmlx abliterate --mode verify --model <m> --edited model-abliterated --eval-harmful e_h.txt --eval-harmless e_l.txt --report-json report.json
+rustymetal abliterate --mode probe  --model <m> --harmful h.txt --harmless l.txt --method whitened-svd --save-dirs dirs.safetensors
+rustymetal abliterate --mode steer  --model <m> --load-dirs dirs.safetensors --target broadcast --op project-out --eval-harmful eval.txt
+rustymetal abliterate --mode lora   --model <m> --load-dirs dirs.safetensors --out abliterate-lora
+rustymetal abliterate --mode excise --model <dense-dir> --load-dirs dirs.safetensors --moe-experts top-k:4 --out model-abliterated
+rustymetal abliterate --mode verify --model <m> --edited model-abliterated --eval-harmful e_h.txt --eval-harmless e_l.txt --report-json report.json
 ```
 
 Flags take `--flag VALUE` (no `--flag=VALUE` form). Prompt files hold one prompt per line; blank lines and `#` lines are skipped.
@@ -116,11 +116,11 @@ Flags take `--flag VALUE` (no `--flag=VALUE` form). Prompt files hold one prompt
 | `--cpu`, `--attn`, `--verify-cpu` | GPU, `exact`, Off | Flags | `Device`, `AttnImpl` | `--verify-cpu` (`steer`) checks GPU == CPU logits on the first steered prompt. |
 
 ```rust
-use rustmlx::abliterate::{
+use rustymetal::abliterate::{
     probe_contrastive, to_rank1_lora, DirectionBundle, DirectionConfig, DirectionMethod, DirectionSteerMode,
     ExciseConfig, Rank1LoraConfig, SteerLayers, DEFAULT_MAX_LAYERS_PER_PASS,
 };
-use rustmlx::{steer::PositionTarget, Device};
+use rustymetal::{steer::PositionTarget, Device};
 
 let cfg = DirectionConfig { method: DirectionMethod::WhitenedSvd, ..Default::default() };
 let bundle = probe_contrastive(&model, &harmful_ids, &harmless_ids, &layers, &cfg, DEFAULT_MAX_LAYERS_PER_PASS)?;
@@ -137,5 +137,5 @@ to_rank1_lora(&model, &bundle, &Rank1LoraConfig::default_for(n))?.save("ablitera
 
 // Permanent edit of a dense model, exported with its metadata files:
 let ecfg = ExciseConfig::dense_default(n); // or ExciseConfig::moe_default(n, 4)
-let (_report, _shards) = rustmlx::abliterate::excise_and_export(&mut model, &bundle, &ecfg, Some(src_dir), "model-abliterated")?;
+let (_report, _shards) = rustymetal::abliterate::excise_and_export(&mut model, &bundle, &ecfg, Some(src_dir), "model-abliterated")?;
 ```

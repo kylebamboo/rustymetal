@@ -4,7 +4,7 @@
  * (comma-separated token ids / f32 logits bits computed by the Rust API; the last is a PEFT adapter
  * directory with a trained modules_to_save norm).
  */
-#include "rustmlx.h"
+#include "rustymetal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

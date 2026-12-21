@@ -22,12 +22,12 @@ test:
 
 ## mutants: print the quantised matmul merge-step kill matrix (docs/MUTATION.md; also part of `test`)
 mutants:
-	cargo test --release -q -p rustmlx --test qmm_mutants -- --nocapture
+	cargo test --release -q -p rustymetal --test qmm_mutants -- --nocapture
 
 ## test-debug: debug assertions + integer overflow checks + profile-independence check on core crates & contracts
 test-debug:
-	cargo run --release -q -p policy --bin run_tests -- --lib --tests -p metal -p kernels -p reference
-	cargo run --release -q -p policy --bin run_tests -- -p rustmlx --test invariants_regressions --test array --test matmul --test rope --test quant
+	cargo run --release -q -p policy --bin run_tests -- --lib --tests -p rustymetal-metal -p rustymetal-kernels -p rustymetal-reference
+	cargo run --release -q -p policy --bin run_tests -- -p rustymetal --test invariants_regressions --test array --test matmul --test rope --test quant
 
 ## test-debug-full: entire workspace in default test profile (both profiles already run opt-level = 3)
 test-debug-full:
@@ -35,27 +35,27 @@ test-debug-full:
 
 ## fpcheck: fast FP-contract check; fpcheck-full also writes docs/fp-baselines/
 fpcheck:
-	cargo run --release -q -p kernels --bin fpcheck
+	cargo run --release -q -p rustymetal-kernels --bin fpcheck
 fpcheck-full:
-	cargo run --release -q -p kernels --bin fpcheck -- --full
+	cargo run --release -q -p rustymetal-kernels --bin fpcheck -- --full
 
 ## exhaustive: 2^32 FP sweeps (~10 s on M3 Ultra)
 exhaustive:
-	cargo test --release -q -p kernels --test fp_exhaustive -- --ignored
+	cargo test --release -q -p rustymetal-kernels --test fp_exhaustive -- --ignored
 
-## test-real: opt-in local real-checkpoint integration tests (`RUSTMLX_*` env vars)
+## test-real: opt-in local real-checkpoint integration tests (`RUSTYMETAL_*` env vars)
 test-real:
 	cargo test --workspace --release -q -- --ignored
 
 ## asan: AddressSanitizer over the host-side code (needs a nightly toolchain)
 asan:
 	RUSTFLAGS="-Zsanitizer=address" CARGO_TARGET_DIR=$(ASAN_DIR) \
-	  cargo +nightly test -q --target aarch64-apple-darwin -p metal -p rustmlx -p reference
+	  cargo +nightly test -q --target aarch64-apple-darwin -p rustymetal-metal -p rustymetal -p rustymetal-reference
 
 ## leaks: macOS `leaks` over the example binaries
 leaks:
-	cargo build --release -q -p metal --example vadd
-	cargo build --release -q -p rustmlx --example phase1
+	cargo build --release -q -p rustymetal-metal --example vadd
+	cargo build --release -q -p rustymetal --example phase1
 	leaks --atExit -- ./target/release/examples/vadd 100 | grep "leaks for"
 	leaks --atExit -- ./target/release/examples/phase1 200 | grep "leaks for"
 

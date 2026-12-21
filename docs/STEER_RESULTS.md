@@ -6,7 +6,7 @@ Baseline: `main` (`ab6c30d`; contract: `docs/FP_CONTRACT_STEER.md`, plan: `docs/
 
 **Confirmed: frozen orthogonal Procrustes alignment transfers factual next-token predictions across layers and across distinct models with zero weight updates, bit-exact GPU == CPU execution (T2), and sub-millisecond end-to-end GPU overhead — provided calibration coverage clears the PoC `>= 0.80` held-out captured-variance adequacy heuristic.**
 
-Key results across the 24 held-out factual swap pairs (`crates/rustmlx/examples/steer_data/eval.tsv`):
+Key results across the 24 held-out factual swap pairs (`crates/rustymetal/examples/steer_data/eval.tsv`):
 
 1. **Cross-layer (`Qwen3.5-0.8B`, `L20 → L22`, $D=1024$)**:
    - At `N_calib = 600` (factored rank 599, captured variance `0.960 / 0.950`): fitted $R$ hits **`flip@1 = 37.5%`** (9/24, vs. **58.3%** identity ceiling and **0.0%** for both controls), `p_donor = 0.1854` (**35.0×** unsteered `0.0053`), median `rank_d = 3.5` (from `63.0`), and `kl_donor = 0.2466` (down from `1.6575`, vs. `3.3619` random and `4.5840` mismatch).
@@ -22,15 +22,15 @@ Key results across the 24 held-out factual swap pairs (`crates/rustmlx/examples/
 6. **T0 / T2 / T3 constructive proofs, bit-exactness & idle-GPU latency**:
    - **T0** host `f64` Procrustes bit-identity pinned across multi-sweep Jacobi SVD, thin Householder QR, centered MGS null completion, and Philox + QR `random_orthogonal` (64-bit IEEE hex goldens in `crates/reference/src/procrustes/tests.rs`).
    - **T2** two-point GPU == CPU bit-exactness (**0** residual diffs and **0** logit diffs) verified across **0/248,320** logits on `Qwen3.5-0.8B` (factored `r=159` & dense `1024×1024`) and **0/151,936** logits on `Qwen3-VL-4B-4bit`, `Qwen3-8B-Q4_K_M.gguf` ($D=4096$), `Qwen3-VL-8B-8bit`, and `Qwen3-30B-A3B-Q4_K_M.gguf` (48L MoE, $D=2048$), plus all 7 synthetic model families.
-   - **T3** reverse-mode `value_and_grad` verified against central finite differences (`|ad - fd| < 1e-3`) with bit-identical GPU == CPU gradients, alongside an 8-category contract-mutation kill suite (`crates/rustmlx/tests/steer/`).
+   - **T3** reverse-mode `value_and_grad` verified against central finite differences (`|ad - fd| < 1e-3`) with bit-identical GPU == CPU gradients, alongside an 8-category contract-mutation kill suite (`crates/rustymetal/tests/steer/`).
    - **Idle-GPU end-to-end latency** (`ProcrustesMap::apply` + `BlendTarget` + split fusion boundary at $T=5$, $\alpha=0.5$): **+0.02 to +0.38 ms GPU** (**+0.02 to +0.41 ms wall**, `0.1%–0.5%`) across `0.8B` (factored & dense), `4B` MLX 4-bit, `8B` GGUF `Q4_K_M`, `9B` BF16 hybrid, and `30B-A3B` 48L MoE GGUF `Q4_K_M`.
 
 ---
 
 ## 1. Setup
 
-- **Hardware**: Apple Silicon (Metal GPU vs. CPU reference), `rustmlx` release build.
-- **Committed starter datasets** (`crates/rustmlx/examples/steer_data/`):
+- **Hardware**: Apple Silicon (Metal GPU vs. CPU reference), `rustymetal` release build.
+- **Committed starter datasets** (`crates/rustymetal/examples/steer_data/`):
   - `calib.txt`: **160** diverse completion stems (zero trailing whitespace, strictly disjoint in both prompts and entities from `eval.tsv`).
   - `eval.tsv`: **24** held-out factual swap pairs across 8 categories (capitals, chemical symbols, languages, planets, currencies, famous figures, opposites, math/calendar).
 - **Scaling calibration sets** (`N_calib = 600`, `1,100`, `1,600`, and `1,800`): local multi-template expansion generated from disjoint countries, US states, elements, opposites, grammar, arithmetic, and trivia (verified zero prompt/entity overlap with `eval.tsv`) to test the Pin 5 captured-variance scaling curve beyond the 160-prompt starter set.
@@ -141,13 +141,13 @@ Before introducing Procrustes error ($R = I$, $s = 1$, uncentered), factual tran
      - *Pins 3–6 (Transpose, Null-Space & Partial-Isometry Semantics, Householder QR)*: tall-or-square precondition ($M^\top$ + factor swap when $m < n$); stable descending $\sigma_j$ sort (ascending original column index tie-break) with $\mathrm{rank\_tol} = 10^{-12}$ dropping null roundoff triplets on factored partial isometries ($U^\top U = V^\top V = I_{r_{\mathrm{eff}}}$) or completing square/rectangular dense null columns via two-pass MGS ($\mathrm{MGS\_INDEP\_TOL} = 10^{-12}$) followed by Gaussian-elimination $\det(R) = +1$ last-column sign fix; pinned ascending Householder QR ($\operatorname{sign}(0.0) = +1.0$).
    - **Evidence**: 64-bit IEEE hex goldens (`t0_hardcoded_hex_goldens`) covering 5-sweep dense Jacobi, QR-reduced factored SVD, centered MGS null completion, and square/wide `random_orthogonal`; planted affine recovery; near-tie stable sort; and row-permutation invariance.
 
-2. **T2 — GPU == CPU Bit-Exact Runtime Inference & Structural Invariants (`crates/rustmlx/src/steer.rs`, `tests/steer/{core,models}.rs`)**:
+2. **T2 — GPU == CPU Bit-Exact Runtime Inference & Structural Invariants (`crates/rustymetal/src/steer.rs`, `tests/steer/{core,models}.rs`)**:
    - **By construction from contracted primitives**: **zero new Metal kernels** and **zero new `Prim` variants**. Fitted `f64` parameters round once (`val as f32`) into persistent `Dtype::F32` device constants (`R` or `(U, V)`, `mu_x`, `mu_y`, `scale`) checked by one centralized host validator against the Cauchy–Schwarz post-`f32` Gram bound $\mathrm{ortho\_tol\_f32}(k) = \max(10^{-5},\; 4 k \varepsilon_{\mathrm{f32}})$ and `scale >= f32::MIN_POSITIVE` (rejecting FTZ-flushed positive subnormals). Runtime `ProcrustesMap::apply` and `inject` execute in `reference::ops` DAZ/FTZ `f32` (`astype`, `sub`, `matmul`, `mul`, `add`, `try_slice`, `try_write_slice`) with a single final `R_dt` cast.
    - **Zero-cost / bit-preserving no-op & eager validation**: `steer::check` runs before block 0 across `forward`, `forward_tapped`, `hidden_states`, `hidden_states_at`, and `hidden_states_batch`, rejecting `batch != 1` (`Error::Unsupported`) and `layer >= num_layers` (`Error::InvalidArgument`) upfront even when `alpha == 0.0`. Once validated, `steer: None`, `alpha == 0.0`, and unmatched positions return `x.clone()` with **0 added graph nodes**, **0 extra Metal dispatches**, untouched residual-add + RMSNorm fusion, and exact `-0.0` bit preservation (`zero_overhead_across_three_model_families`).
    - **Evidence**: bit-for-bit `to_bits()` GPU == CPU equality across all 7 synthetic model families (`DenseF32`, `DenseF16`, `DenseBf16`, `Mlx4`, `GgufQ8`, `Moe`, and Qwen3.5 `Hybrid` on both `Mixer::Linear` and `Mixer::Attention` layers), `EvalOptions { fuse: true } == { fuse: false }`, one-shot == chunked prefill across `All` / `Absolute` / `Range` / `LastInCall` (including exact downstream KV caches and hybrid linear-attention `(conv_state, S)` states while upstream layers $\le \ell$ remain bit-identical), post-LoRA ordering (`inject(lora_r, target, alpha)`), and repeated-call plan-cache hit stability.
 
 3. **T3 — Reverse-Mode Autodiff & Contract-Mutation Kill Suite (`tests/steer/{models,mutations}.rs`)**:
-   - **T3 + T2 autodiff (`autodiff_value_and_grad_matches_finite_differences_and_t2`)**: `rustmlx::grad::value_and_grad` through composed `SteerOp::Transform` + `SteerOp::BlendTarget` (dense and factored maps across `All`, `Absolute(2)`, and `Range(1, 3)`) matches central finite differences ($\varepsilon = 10^{-3}$, $|\mathrm{ad} - \mathrm{fd}| < 10^{-3}$) on every input residual and target coordinate while producing **bit-identical `(loss, dx, dtarget)` on GPU and CPU (T2)**.
+   - **T3 + T2 autodiff (`autodiff_value_and_grad_matches_finite_differences_and_t2`)**: `rustymetal::grad::value_and_grad` through composed `SteerOp::Transform` + `SteerOp::BlendTarget` (dense and factored maps across `All`, `Absolute(2)`, and `Range(1, 3)`) matches central finite differences ($\varepsilon = 10^{-3}$, $|\mathrm{ad} - \mathrm{fd}| < 10^{-3}$) on every input residual and target coordinate while producing **bit-identical `(loss, dx, dtarget)` on GPU and CPU (T2)**.
    - **Mutation kill matrix (`mutation_checks_all_detected`)**: explicitly detects and rejects (1) transposing $R$ or swapping $(U, V)$, (2) omitting the $\det(R) = +1$ reflection flip, (3) dropping centering on shifted clouds, (4) off-by-one layer or token position, (5) premature `bf16` rounding at any intermediate `f32` stage in dense `apply`, factored `apply`, or `inject`, (6) `max_sweeps = Some(1)` non-convergence, (7) inflated `rank_tol` rank collapse, and (8) `batch > 1` padded-row steering.
 
 ### Two-Point Real-Model GPU == CPU Bit-Exactness (`--verify-cpu`)
@@ -209,7 +209,7 @@ Profiling `Qwen3-VL-8B-8bit` (L32, $D=4096$, `r=159`) with `alloc::set_timeline(
 **Use residual-stream steering when:**
 - A donor's late-layer (~83%–92% depth) residual carries better next-token signal than the recipient's own residual (larger model, different quantization, or a checkpoint that already knows the fact).
 - You can calibrate on enough diverse prompts/tokens for held-out captured variance to reach `>= 0.80` (hundreds to ~1,000 examples for $D = 2560\text{--}4096$; `N = 160` leaves large models under-covered).
-- You only need intervention at one layer and one position (or a small range); with `steer: None` the graph, dispatch count, and fusion are unchanged. (`rustmlx steer` fits and applies one map at one layer. The `rustmlx::steer` API also composes hooks on several layers with `ResidualSteer::multi` / `SteerOp::Multi`, and has directional `ProjectOut`, `ProjectOutSubspace` and `AddDirection` ops: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md).)
+- You only need intervention at one layer and one position (or a small range); with `steer: None` the graph, dispatch count, and fusion are unchanged. (`rustymetal steer` fits and applies one map at one layer. The `rustymetal::steer` API also composes hooks on several layers with `ResidualSteer::multi` / `SteerOp::Multi`, and has directional `ProjectOut`, `ProjectOutSubspace` and `AddDirection` ops: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md).)
 - For cross-family / cross-vocab pairs, directional rank transfer (without reliable argmax flips) is sufficient.
 
 **Do not use it when:**

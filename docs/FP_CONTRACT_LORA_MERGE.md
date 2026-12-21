@@ -4,8 +4,8 @@ Companion to [FP_CONTRACT.md](FP_CONTRACT.md) ("LoRA"), [FP_CONTRACT_MODULES_TO_
 [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md), and [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md).
 
 Pins the exact arithmetic, fail-closed preconditions, and file layouts for:
-1. Folding a [`rustmlx::lora::LoraAdapter`] into a dense float (`F32`, `BF16`, or `F16`) [`LlamaModel`]
-   (`LoraAdapter::merge_into`, `LoraAdapter::merge_attached`) — the `rustmlx` twin of Hugging Face PEFT's
+1. Folding a [`rustymetal::lora::LoraAdapter`] into a dense float (`F32`, `BF16`, or `F16`) [`LlamaModel`]
+   (`LoraAdapter::merge_into`, `LoraAdapter::merge_attached`) — the `rustymetal` twin of Hugging Face PEFT's
    `PeftModel.merge_and_unload()` and Unsloth's `save_method = "merged_16bit"`.
 2. Exporting a merged dense checkpoint (`lora::save_merged_checkpoint` / `finetune::save_checkpoint`).
 3. Loading official Hugging Face dense per-expert MoE safetensors (`mlp.experts.{e}.{gate,up,down}_proj.weight`)
@@ -101,7 +101,7 @@ Given dense 3-D expert weight `W` (`[E, out, in]` of dtype `dt_w`) and 3-D `Lora
 - **In `BF16` / `F16` (`dt_w = dt_out = BF16 | F16`):** Merging rounds `f32(W) + (B @ A) * s` once onto the
   16-bit weight grid (just as PyTorch/PEFT's `PeftModel.merge_and_unload()` does on a `bf16` model), whereas
   the unmerged forward adds the `f32` LoRA branch `(x @ A^T) @ B^T * s` in activation space before rounding
-  to `dt`. Consequently, `rustmlx` merged `bf16` logits agree closely with PyTorch/PEFT's `bf16`
+  to `dt`. Consequently, `rustymetal` merged `bf16` logits agree closely with PyTorch/PEFT's `bf16`
   `merge_and_unload()`, while running at full unadapted base-model speed with zero LoRA dispatches.
   - **Documented BF16 merge tolerance:** merged-vs-unmerged logits are compared row-normalised
     (`max_j |merged - unmerged| / max_j |unmerged|` per row) and must satisfy
@@ -130,7 +130,7 @@ Given dense 3-D expert weight `W` (`[E, out, in]` of dtype `dt_w`) and 3-D `Lora
      export `{p}.gate.weight` (router), per-expert 2-D `{p}.experts.{e}.{gate,up,down}_proj.weight` for
      `e in 0..E`, and optional `{p}.shared_expert.{gate,up,down}_proj.weight` + `{p}.shared_expert_gate.weight`.
 3. **PEFT 2-D per-expert LoRA adapter load & opt-in save (`LoraAdapter::load` / `save_peft`):**
-   - `LoraAdapter::load` / `load_into` accepts **either** `rustmlx`'s packed 3-D
+   - `LoraAdapter::load` / `load_into` accepts **either** `rustymetal`'s packed 3-D
      `...mlp.switch_mlp.{gate,up,down}_proj.lora_{A,B}.weight` (`[E, r, in]`, `[E, out, r]`) **or** Hugging Face
      PEFT's standard 2-D per-expert `...mlp.experts.{e}.{gate,up,down}_proj.lora_{A,B}.weight` (`[r, in]`,
      `[out, r]` for every `e in 0..E`, with uniform rank/alpha across the `E` experts of a projection),
@@ -139,4 +139,4 @@ Given dense 3-D expert weight `W` (`[E, out, in]` of dtype `dt_w`) and 3-D `Lora
      expert index differently from another) fails closed (`Error::Format` / `Error::Unsupported`).
    - `LoraAdapter::save_peft(dir)` writes 2-D per-expert `...mlp.experts.{e}.{gate,up,down}_proj.lora_{A,B}.weight`
      tensors and leaf/Hugging Face `target_modules` (`mlp.experts.{e}.{gate,up,down}_proj`) so an MoE expert
-     adapter trained in `rustmlx` loads directly into Python `peft.PeftModel.from_pretrained` / Unsloth.
+     adapter trained in `rustymetal` loads directly into Python `peft.PeftModel.from_pretrained` / Unsloth.

@@ -347,7 +347,7 @@ fn msl_uses_owned_transcendentals_and_contract_pragmas() {
     // T1 fast shaders (`msl/fast/`) are isolated from T2 and checked by `t1_isolation.rs`.
     msl.retain(|f| !f.components().any(|c| c.as_os_str() == "fast"));
     // Also scan runtime-generated fused MSL emitter sources.
-    for gen_rs in ["crates/rustmlx/src/fuse/msl.rs", "crates/rustmlx/src/fuse/rope.rs"] {
+    for gen_rs in ["crates/rustymetal/src/fuse/msl.rs", "crates/rustymetal/src/fuse/rope.rs"] {
         let p = root().join(gen_rs);
         if p.exists() {
             msl.push(p);
@@ -443,7 +443,7 @@ fn fold_mutant_violations(rust: &[(String, String)], msl: &[(String, String)]) -
             }
             for hook in ["new_fold_mutant", "eval_with_fold_mutant"] {
                 let is_def = l.contains(&format!("fn {hook}"))
-                    || (r == "crates/rustmlx/src/lib.rs" && l.contains("\"eval_with_fold_mutant: not a fold-mutant context\""));
+                    || (r == "crates/rustymetal/src/lib.rs" && l.contains("\"eval_with_fold_mutant: not a fold-mutant context\""));
                 if l.contains(hook) && !test && !is_def {
                     v.push(format!("{r}:{n}: `{hook}` referenced outside an integration test"));
                 }
@@ -510,9 +510,9 @@ fn fold_mutant_policy_catches_each_forbidden_form() {
         (lib, "pub fn generated_source() -> String {", "    let _ = \"#define RX_MUTANT 1\";"),
         (lib, "    pub fn new() -> Result<Self> {", "        let _ = \"RX_MUTANT\";"),
         (lib, "    pub fn fold_mutant(&self) -> u32 {", "        let _ = \"RX_MUTANT\";"),
-        ("crates/rustmlx/src/eval.rs", "use std::sync::Arc;", "const _: &str = \"RX_MUTANT\";"),
-        ("crates/rustmlx/src/lib.rs", "use std::sync::OnceLock;", "fn _m() { let _ = kernels::Context::new_fold_mutant(1); }"),
-        ("crates/rustmlx/src/moe/dispatch.rs", "use std::sync::Arc;", "fn _e(c: &kernels::Context) { let _ = crate::eval_with_fold_mutant(c, &[]); }"),
+        ("crates/rustymetal/src/eval.rs", "use std::sync::Arc;", "const _: &str = \"RX_MUTANT\";"),
+        ("crates/rustymetal/src/lib.rs", "use std::sync::OnceLock;", "fn _m() { let _ = kernels::Context::new_fold_mutant(1); }"),
+        ("crates/rustymetal/src/moe/dispatch.rs", "use std::sync::Arc;", "fn _e(c: &kernels::Context) { let _ = crate::eval_with_fold_mutant(c, &[]); }"),
     ];
     for (path, anchor, insert) in rust_cases {
         assert!(!fold_mutant_violations(&patch(&rust, path, anchor, insert), &msl).is_empty(), "not caught: {insert} in {path}");
@@ -539,7 +539,7 @@ fn scanner_sees_the_workspace() {
     assert!(rs.len() > 15, "expected the workspace sources, found {}", rs.len());
     assert!(code_lines(&root().join("crates/metal/src/objc.rs")).iter().any(|(_, l)| l.contains("objc_msgSend")));
     // Verify non_test_lines resumes after inline #[cfg(test)] items instead of blinding the rest of the file.
-    let sched = non_test_lines(&root().join("crates/rustmlx/src/eval/schedule.rs"));
+    let sched = non_test_lines(&root().join("crates/rustymetal/src/eval/schedule.rs"));
     assert!(sched.iter().any(|(_, l)| l.contains("struct NodeEncoder")), "non_test_lines missed NodeEncoder in schedule.rs");
     let gq = non_test_lines(&root().join("crates/reference/src/gguf_quant.rs"));
     assert!(gq.len() > 300, "non_test_lines truncated gguf_quant.rs after #[cfg(test)] mod tests; (got {})", gq.len());
@@ -561,7 +561,7 @@ fn raw_compute_encoder_confined_to_the_scheduler() {
     ];
     let mut v = vec![];
     let mut src = vec![];
-    files(&root().join("crates/rustmlx/src"), "rs", &mut src);
+    files(&root().join("crates/rustymetal/src"), "rs", &mut src);
     for f in src {
         let r = rel(&f);
         for (n, l) in non_test_lines(&f) {
@@ -569,7 +569,7 @@ fn raw_compute_encoder_confined_to_the_scheduler() {
                 continue;
             }
             // eval.rs, or its submodules once it is split (docs/FILE_SIZES.md)
-            let in_eval = r == "crates/rustmlx/src/eval.rs" || r.starts_with("crates/rustmlx/src/eval/");
+            let in_eval = r == "crates/rustymetal/src/eval.rs" || r.starts_with("crates/rustymetal/src/eval/");
             let no_alias = !l.contains("ComputeEncoder as");
             let ok = in_eval && no_alias && allowed_eval_lines.iter().any(|a| l.trim_start().starts_with(a));
             if !ok {
@@ -588,7 +588,7 @@ fn raw_compute_encoder_confined_to_the_scheduler() {
 fn node_encoder_has_no_trait_impls() {
     // every runtime source, so the check follows NodeEncoder when eval.rs is split
     let mut src = vec![];
-    files(&root().join("crates/rustmlx/src"), "rs", &mut src);
+    files(&root().join("crates/rustymetal/src"), "rs", &mut src);
     assert!(src.iter().any(|f| fs::read_to_string(f).unwrap().contains("struct NodeEncoder")));
     let mut v = vec![];
     for f in src {
@@ -628,7 +628,7 @@ fn gated_delta_rule_has_one_schedule() {
 /// deciding how much of each head it rotates.
 #[test]
 fn model_types_the_loaders_accept_have_a_partial_factor() {
-    let rope = fs::read_to_string(root().join("crates/rustmlx/src/rope.rs")).unwrap();
+    let rope = fs::read_to_string(root().join("crates/rustymetal/src/rope.rs")).unwrap();
     let table = &rope[rope.find("pub const DEFAULT_PARTIAL_FACTORS").unwrap()..];
     let table = &table[..table.find("];").unwrap()];
     let quoted = |s: &str| -> Vec<String> { s.split('"').skip(1).step_by(2).map(str::to_string).collect() };
@@ -641,13 +641,13 @@ fn model_types_the_loaders_accept_have_a_partial_factor() {
     let rope_types = ["llama3", "llama_4_scaling_beta", "qwen3vl_merger", "gemma4v"];
     let mut v = vec![];
     let mut src = vec![];
-    files(&root().join("crates/rustmlx/src"), "rs", &mut src);
+    files(&root().join("crates/rustymetal/src"), "rs", &mut src);
     for p in src {
         let r = rel(&p);
-        if r == "crates/rustmlx/src/rope.rs"
-            || r.starts_with("crates/rustmlx/src/bin/")
-            || r.starts_with("crates/rustmlx/src/tokenizer/")
-            || r == "crates/rustmlx/src/hf_to_gguf/tokenizer.rs"
+        if r == "crates/rustymetal/src/rope.rs"
+            || r.starts_with("crates/rustymetal/src/bin/")
+            || r.starts_with("crates/rustymetal/src/tokenizer/")
+            || r == "crates/rustymetal/src/hf_to_gguf/tokenizer.rs"
         {
             continue;
         }

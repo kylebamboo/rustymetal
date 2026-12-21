@@ -318,7 +318,7 @@ pub enum PeerProbe { Ok(Vec<PeerProc>), Restricted }
 
 const MAX_PIDS: usize = 4096;
 const GPU_HEAVY_NAMES: &[&str] = &[
-    "llama-server", "llama-cli", "llama_runner", "ollama", "mlx_lm", "lmstudio", "vllm", "rustmlx", "python3"];
+    "llama-server", "llama-cli", "llama_runner", "ollama", "mlx_lm", "lmstudio", "vllm", "rustymetal", "python3"];
 
 fn is_eperm() -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM

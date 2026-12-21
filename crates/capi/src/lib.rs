@@ -1,5 +1,5 @@
 #![allow(unsafe_code, clippy::missing_safety_doc)]
-//! Zero-dependency C ABI (`librustmlx_capi`) for `rustmlx`.
+//! Zero-dependency C ABI (`librustymetal_capi`) for `rustymetal`.
 //!
 //! # Safety
 //! - Every `pub unsafe extern "C"` entry point requires that any non-null input pointer (`data`,
@@ -8,7 +8,7 @@
 //!   path arguments), and that any non-null output pointer (`out_*`) is valid and aligned for writes
 //!   up to the accompanying `capacity` (or `1` scalar). Passing null pointers is checked and
 //!   rejected cleanly with `RX_ERR_INVALID_ARGUMENT` (except explicit size-query calls documented
-//!   in `include/rustmlx.h` where `out_buf == NULL && capacity == 0`).
+//!   in `include/rustymetal.h` where `out_buf == NULL && capacity == 0`).
 //!
 //! Safety architecture:
 //! - Opaque objects (`Array`, `Tokenizer`, `LlamaModel`, `KvCache`, `BertModel`) never cross the
@@ -30,7 +30,7 @@ mod tests_model;
 #[cfg(test)]
 mod tests_wsp;
 
-use rustmlx::{Array, BinaryOp, Device, Dtype, Error};
+use rustymetal::{Array, BinaryOp, Device, Dtype, Error};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
@@ -109,8 +109,8 @@ pub(crate) fn arrays() -> &'static Registry<Array> {
     REG.get_or_init(Registry::new)
 }
 
-pub(crate) fn tokenizers() -> &'static Registry<Arc<rustmlx::tokenizer::Tokenizer>> {
-    static REG: OnceLock<Registry<Arc<rustmlx::tokenizer::Tokenizer>>> = OnceLock::new();
+pub(crate) fn tokenizers() -> &'static Registry<Arc<rustymetal::tokenizer::Tokenizer>> {
+    static REG: OnceLock<Registry<Arc<rustymetal::tokenizer::Tokenizer>>> = OnceLock::new();
     REG.get_or_init(Registry::new)
 }
 
@@ -125,7 +125,7 @@ pub(crate) fn llama_models() -> &'static Registry<Arc<ModelSlot>> {
 /// weight or execution-mode change (LoRA attach / detach, WSP apply/rollback, `rx_model_set_exec_mode`)
 /// increments, and `active_wsp_session` (`0` = none, else owning WSP session handle).
 pub(crate) struct ModelSlot {
-    pub(crate) lock: RwLock<rustmlx::nn::LlamaModel>,
+    pub(crate) lock: RwLock<rustymetal::nn::LlamaModel>,
     pub(crate) epoch: AtomicU64,
     pub(crate) active_wsp_session: AtomicU64,
 }
@@ -138,7 +138,7 @@ pub(crate) fn wsp_sessions() -> &'static Registry<Arc<Mutex<wsp::WspSessionSlot>
 /// A registered KV cache with the model handle and `ModelSlot::epoch` it was created under;
 /// `rx_model_forward` refuses it once either no longer matches.
 pub(crate) struct CacheSlot {
-    pub(crate) cache: Mutex<rustmlx::kvcache::KvCache>,
+    pub(crate) cache: Mutex<rustymetal::kvcache::KvCache>,
     pub(crate) model: u64,
     pub(crate) epoch: u64,
 }
@@ -148,13 +148,13 @@ pub(crate) fn kv_caches() -> &'static Registry<Arc<CacheSlot>> {
     REG.get_or_init(Registry::new)
 }
 
-pub(crate) fn bert_models() -> &'static Registry<Arc<rustmlx::bert::BertModel>> {
-    static REG: OnceLock<Registry<Arc<rustmlx::bert::BertModel>>> = OnceLock::new();
+pub(crate) fn bert_models() -> &'static Registry<Arc<rustymetal::bert::BertModel>> {
+    static REG: OnceLock<Registry<Arc<rustymetal::bert::BertModel>>> = OnceLock::new();
     REG.get_or_init(Registry::new)
 }
 
 pub(crate) enum FfiError {
-    Rustmlx(Error),
+    RustyMetal(Error),
     InvalidHandle(String),
     InvalidArg(String),
     Internal(String),
@@ -163,7 +163,7 @@ pub(crate) enum FfiError {
 
 impl From<Error> for FfiError {
     fn from(e: Error) -> Self {
-        FfiError::Rustmlx(e)
+        FfiError::RustyMetal(e)
     }
 }
 
@@ -174,7 +174,7 @@ impl FfiError {
             FfiError::InvalidArg(m) => (RX_ERR_INVALID_ARGUMENT, m),
             FfiError::Internal(m) => (RX_ERR_INTERNAL, m),
             FfiError::BudgetExceeded(m) => (RX_ERR_BUDGET_EXCEEDED, m),
-            FfiError::Rustmlx(e) => {
+            FfiError::RustyMetal(e) => {
                 let msg = e.to_string();
                 let code = match e {
                     Error::InvalidArgument(_) => RX_ERR_INVALID_ARGUMENT,
@@ -206,7 +206,7 @@ pub(crate) fn ffi_guard(f: impl FnOnce() -> std::result::Result<(), FfiError>) -
             code
         }
         Err(_) => {
-            set_last_error("rustmlx C ABI caught an internal Rust panic".into());
+            set_last_error("rustymetal C ABI caught an internal Rust panic".into());
             RX_ERR_INTERNAL
         }
     }
@@ -326,7 +326,7 @@ pub extern "C" fn rx_last_error() -> *const c_char {
         .unwrap_or_else(|_| EMPTY_CSTR.as_ptr().cast::<c_char>())
 }
 
-/// Copy the last error into `buf` (see `rustmlx.h`). Writes no error of its own on success, so
+/// Copy the last error into `buf` (see `rustymetal.h`). Writes no error of its own on success, so
 /// the stored message survives; a null `out_len` (or `buf` with `capacity > 0`) is refused with
 /// `RX_ERR_INVALID_ARGUMENT` and leaves the stored message unchanged too.
 ///

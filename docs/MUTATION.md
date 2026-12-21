@@ -7,7 +7,7 @@ kernel functions: `rx_qmv_row` (quant.metal, the decode matrix-vector schedule) 
 with segments (matmul.metal, every quantised prefill path). Every consumer goes through them:
 MLX-affine `quantized_matmul`, `gguf_matmul` (every GGUF format) and the MoE `gather_qmatmul`.
 
-`crates/rustmlx/tests/qmm_mutants.rs` is the regression gate: a kill matrix with one cell per
+`crates/rustymetal/tests/qmm_mutants.rs` is the regression gate: a kill matrix with one cell per
 (mutant, consumer, schedule), run by `make check`. Measured on an M3 Ultra: about 2 s once the
 OS shader cache holds the six mutant libraries, and about 20 s on the first run after an MSL or OS
 change, which compiles them (about 2.5 s each) and their pipelines. `make mutants` prints the
@@ -21,7 +21,7 @@ matrix.
 every other branch, so the normal library is the unmutated code. A test builds a mutant with
 `kernels::Context::new_fold_mutant(n)`, which compiles the family's sources (its kernels, what
 they build on, and the elementwise casts and copies) with `#define RX_MUTANT n` prepended. It then
-evaluates a fresh graph on it with `rustmlx::eval_with_fold_mutant(&ctx, roots)`.
+evaluates a fresh graph on it with `rustymetal::eval_with_fold_mutant(&ctx, roots)`.
 Both are `#[doc(hidden)]`.
 
 Why `#if` branches rather than rewriting the source text in a test hook:
@@ -205,7 +205,7 @@ Applied one at a time to the source (a script swaps one string, runs `cargo test
 
 Rows longer than 2048 run `argmax_blocks` (one candidate per block) then `argmax_merge`
 (reduce.metal, `eval/argmax.rs`). Each mutant below was applied to the MSL by hand and
-`cargo test --release -p rustmlx --test argmax` run (measured 2026-12, M3 Ultra):
+`cargo test --release -p rustymetal --test argmax` run (measured 2026-12, M3 Ultra):
 
 | mutant | killed by |
 |---|---|
@@ -223,7 +223,7 @@ Rows longer than 2048 run `argmax_blocks` (one candidate per block) then `argmax
 
 Head dims 257 to 512 run the DC 4 decode kernels and the 8-row, 128-key-chunk prefill tile
 (`flash_attention.metal`, `flash_attention_prefill.metal`, `flash.rs`; FP_CONTRACT_FLASH_KV.md "Head
-dims above 256"). A script applied each mutant below, ran `cargo test --release -p rustmlx --test
+dims above 256"). A script applied each mutant below, ran `cargo test --release -p rustymetal --test
 flash_attention wide` and `--test flash_kv wide`, and restored the file (2026-12, M3 Ultra). Each
 compiled and each made both runs fail:
 
@@ -238,7 +238,7 @@ compiled and each made both runs fail:
 ## DeepSeek-R1-Distill-Qwen dense LoRA & QLoRA
 
 Automated order, rounding, and architecture mutants run on every `make check` in
-`crates/rustmlx/tests/lora/deepseek_qwen.rs` (`deepseek_qwen_order_rounding_and_config_mutations_fail`,
+`crates/rustymetal/tests/lora/deepseek_qwen.rs` (`deepseek_qwen_order_rounding_and_config_mutations_fail`,
 `deepseek_qwen_zero_b_preserves_negative_zero`):
 reversing adapter K-axis FMA order, replacing the fixed 256-lane loss reduction tree with a
 sequential left fold, rounding intermediate `h = x32 @ A^T` or delta `d` to bf16, unsharing `x32`
@@ -258,14 +258,14 @@ reverted; measured 2026-12, M3 Ultra):
 
 ## LoRA dropout (`FP_CONTRACT_LORA_DROPOUT.md`)
 
-Automated mutants in `crates/rustmlx/tests/lora/dropout_targets.rs` (`dropout_matches_hand_graph_mutants_and_finite_differences`):
+Automated mutants in `crates/rustymetal/tests/lora/dropout_targets.rs` (`dropout_matches_hand_graph_mutants_and_finite_differences`):
 omitting `1 / (1 - p)` scaling (`NoScale`), shifting the step key (`WrongStep`), inverting the
 keep mask (`InvertedMask`), and dropping the seed domain-separation XOR (`WrongSeed`). Every
 mutant changes loss/gradient bits on GPU and CPU.
 
 ## `modules_to_save` (`FP_CONTRACT_MODULES_TO_SAVE.md`)
 
-Automated mutants and fail-closed guards in `crates/rustmlx/tests/lora/modules_to_save.rs`:
+Automated mutants and fail-closed guards in `crates/rustymetal/tests/lora/modules_to_save.rs`:
 truncating f32 master weights back to bf16 after each step (stalling small `lr` updates vs f32
 masters), attaching a trained/cloned `modules_to_save` adapter without `install_into` (caught by
 `check_model`), mutating an installed model weight mid-accumulation (caught by `apply()`), and
@@ -275,7 +275,7 @@ against an independent graph with explicit `Cast(F32 -> BF16)` master leaves on 
 
 ## Full dense fine-tuning (`FP_CONTRACT_FULL_FINETUNE.md`)
 
-Automated mutants and parity gates in `crates/rustmlx/tests/finetune.rs`:
+Automated mutants and parity gates in `crates/rustymetal/tests/finetune.rs`:
 truncating f32 master weights back to bf16 after each step while keeping AdamW moments intact
 (diverges from persistent f32 masters), external weight replacement mid-training (caught by
 ABA-free installed handles), explicit `Cast(F32 -> BF16)` hand-graph gradient parity on both tied
@@ -284,7 +284,7 @@ central finite differences, and single-file + sharded safetensors checkpoint rou
 
 ## MoE expert LoRA (`FP_CONTRACT_MOE_LORA.md`)
 
-Automated mutants and parity gates in `crates/rustmlx/tests/moe_lora/` and `crates/rustmlx/src/moe/vjp.rs`:
+Automated mutants and parity gates in `crates/rustymetal/tests/moe_lora/` and `crates/rustymetal/src/moe/vjp.rs`:
 `GatherMatmul` `dW` row-order permutation (`(1e8 + 1.0) - 1e8` vs `(1e8 - 1e8) + 1.0`), chunked vs
 unchunked `dW` bit-identity (`chunk = 1, 2, 3, 5, 13` vs `M` across `F32`/`BF16`/`F16`),
 active-primal pruning asserting zero `ScatterAddRows` nodes in `graph_stats` when experts are frozen,

@@ -1,6 +1,6 @@
 # Test fixture provenance
 
-Where every committed test fixture under `crates/rustmlx/tests/fixtures/` comes from, for the licence and privacy
+Where every committed test fixture under `crates/rustymetal/tests/fixtures/` comes from, for the licence and privacy
 review before a public push. No model weights are committed: the largest model-like files are tiny random
 networks (under 0.5 MB). Items marked **third-party** copy or derive from content that other people wrote.
 

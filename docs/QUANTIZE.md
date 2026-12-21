@@ -1,12 +1,12 @@
 # GGUF quantiser: research notes and measurements
 
-rustmlx writes GGUF files of every type in the list below (the K-quant mixes, the IQ4 and legacy
+rustymetal writes GGUF files of every type in the list below (the K-quant mixes, the IQ4 and legacy
 types, MXFP4_MOE, pure single-type variants) from dense, hybrid or MoE F32/F16/BF16 weights in a
 GGUF file or a Hugging Face safetensors directory, with or without an importance matrix (usage:
 [quantize-guide.md](quantize-guide.md), flags: [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2):
 
 ```
-rustmlx quantize --type TYPE \
+rustymetal quantize --type TYPE \
   --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] \
   [--tensor-type NAME=TYPE]... [--tensor-type-file FILE] [--leave-output-tensor] [--output-tensor-type T] [--token-embedding-type T]
 ```
@@ -17,10 +17,10 @@ derivation and measurements are of those; the later types, the other architectur
 and [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md).
 
 - `reference::gguf_quant`: the per-row encoder, pinned in FP_CONTRACT.md ("GGUF quantisation (encoder)") and [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md) (`Q4_0`, `Q5_1`, `Q3_K`, K-mix rules, and 3-D per-expert imatrix).
-- `rustmlx::gguf_quantize`: the tensor-type rules, per-tensor overrides (`PlanOverrides`) and the file driver. Types: `Q8_0`, `Q6_K`, `Q5_K_M`/`S`/`pure`, `Q4_K_M`/`S`/`pure`, `Q3_K_L`/`M`/`S`/`pure`, `Q2_K`/`S`/`pure`, `IQ4_NL`/`pure`, `IQ4_XS`/`pure`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `MXFP4_MOE`; the current flag table is [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2. The sections below record how each rule was derived; the scope list under "Refused or out of scope" is current.
-- `rustmlx::gguf_write`: the GGUF writer.
-- `rustmlx::imatrix`: imatrix files (GGUF and legacy `.dat`) and native collector (`rustmlx imatrix`), pinned in [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
-- `rustmlx::hf_to_gguf`: safetensors directory to GGUF (dense `Llama`/`Qwen2`/`Qwen3`, MoE `Qwen2Moe`/`Qwen3Moe`, and Qwen3.5 hybrid `Qwen35`/`Qwen35Moe`).
+- `rustymetal::gguf_quantize`: the tensor-type rules, per-tensor overrides (`PlanOverrides`) and the file driver. Types: `Q8_0`, `Q6_K`, `Q5_K_M`/`S`/`pure`, `Q4_K_M`/`S`/`pure`, `Q3_K_L`/`M`/`S`/`pure`, `Q2_K`/`S`/`pure`, `IQ4_NL`/`pure`, `IQ4_XS`/`pure`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `MXFP4_MOE`; the current flag table is [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2. The sections below record how each rule was derived; the scope list under "Refused or out of scope" is current.
+- `rustymetal::gguf_write`: the GGUF writer.
+- `rustymetal::imatrix`: imatrix files (GGUF and legacy `.dat`) and native collector (`rustymetal imatrix`), pinned in [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
+- `rustymetal::hf_to_gguf`: safetensors directory to GGUF (dense `Llama`/`Qwen2`/`Qwen3`, MoE `Qwen2Moe`/`Qwen3Moe`, and Qwen3.5 hybrid `Qwen35`/`Qwen35Moe`).
 
 This document records how llama.cpp quantises, what has to match for the bytes to agree, and how
 closely we match it.
@@ -28,7 +28,7 @@ closely we match it.
 **Reference pin.** The reference quantiser is Homebrew `llama.cpp` **1.2.0** (`llama-cli --version`:
 `1.2.0 (build 13368, commit 7b923e60a)`, full commit `7b923e60af99239b876f33c192b736623ab573cf`),
 linked against Homebrew `ggml` **1.3.0** (`libggml-base.1.3.0.dylib`), AppleClang 21.0.0, arm64.
-The opt-in parity tests (`RUSTMLX_REF_QUANTIZE=/opt/homebrew/bin/llama-quantize`) are whole-file
+The opt-in parity tests (`RUSTYMETAL_REF_QUANTIZE=/opt/homebrew/bin/llama-quantize`) are whole-file
 byte-identical to it. 1.2.0 writes every tensor info with **4 dimensions, padded with 1s**; 1.1.1
 wrote `ggml_n_dims` dimensions. So our quantiser writes padded headers (`GgufWriter::new_padded`).
 Our GGUF reader drops trailing 1s (`ggml_n_dims`) only in a file where every tensor has 4
@@ -381,22 +381,22 @@ latter only if positive). ggml's `gguf_set_val_*` removes a key and appends it, 
 The pinned definitions are FP_CONTRACT "GGUF quantisation (encoder)", weighted Q4_K / Q6_K / Q5_0 /
 Q5_K and "Weights from an imatrix".
 
-### Collecting an imatrix with rustmlx
+### Collecting an imatrix with rustymetal
 
-`rustmlx imatrix` (`examples/imatrix.rs`, `rustmlx::imatrix::collect_imatrix`; flags in
+`rustymetal imatrix` (`examples/imatrix.rs`, `rustymetal::imatrix::collect_imatrix`; flags in
 [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.1, contract in [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md))
 collects the imatrix natively from an HF directory or a GGUF, GPU and CPU bit-identical, with 3-D
 per-expert entries on MoE layers; it refuses Qwen4, Inkling 2, Muse-Glimmer and Gemma 4 models.
 `Imatrix::to_gguf_bytes` writes the GGUF format, which llama-quantize also reads (the 80-layer
-tests in [QUANTIZE_MEASUREMENTS.md](QUANTIZE_MEASUREMENTS.md) feed the same rustmlx-written
+tests in [QUANTIZE_MEASUREMENTS.md](QUANTIZE_MEASUREMENTS.md) feed the same rustymetal-written
 imatrix to both quantisers), and `to_legacy_bytes` the `.dat` one. It follows `llama-imatrix`'s
 statistic definition (Σx² per input column of each `blk.*` matmul input, f32 accumulation, rows
-counted per call), but not its bits: the activations come from rustmlx's forward pass, not
+counted per call), but not its bits: the activations come from rustymetal's forward pass, not
 llama.cpp's (whose k-quant matmuls quantise activations to 8 bits), so the values differ slightly.
 
 ## Safetensors input (`convert_hf_to_gguf.py`)
 
-Moved to [QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md): what `rustmlx::hf_to_gguf` reproduces of
+Moved to [QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md): what `rustymetal::hf_to_gguf` reproduces of
 `convert_hf_to_gguf.py` (tensors, hyper-parameters, the tokenizer, the **Pre-tokenizer fingerprint**,
 **`general.name` and friends**), and its measurements.
 

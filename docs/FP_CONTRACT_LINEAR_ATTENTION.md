@@ -1,4 +1,4 @@
-# Linear attention contract (gated delta rule; `reference::linear_attention` ↔ `linear_attention.metal`; `rustmlx::linear`)
+# Linear attention contract (gated delta rule; `reference::linear_attention` ↔ `linear_attention.metal`; `rustymetal::linear`)
 
 Part of the floating-point contract ([FP_CONTRACT.md](FP_CONTRACT.md)), whose notation, `reference::ops`
 semantics, RMSNorm, RoPE, attention and matmul definitions it uses.
@@ -105,7 +105,7 @@ attention layer have bit-identical states in every mode.
 projections included): [FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md). The conv,
 gates and norms are differentiable graphs. Qwen3.5-MoE hybrids (`qwen3_5_moe_text`, `qwen35moe`) load with a sparse MoE in place of the MLP; Qwen3-Next (`qwen3_next`) is refused at load.
 
-- **Evidence:** `rustmlx/tests/linear_attention/`: the recurrence GPU == CPU == an independent hand-written
+- **Evidence:** `rustymetal/tests/linear_attention/`: the recurrence GPU == CPU == an independent hand-written
   oracle (HF's [Dk, Dv] state layout, its own lane loops) on random and adversarial inputs (NaN/inf in q, k,
   v and the state, decays 0 and 1, `exp(g)` underflow, β = 0 and 1, subnormals, T up to 300, Dk not a
   multiple of 32, Hv = 2·Hk), chunked calls == one call; a re-run after a failed evaluation equals a clean run; a layer

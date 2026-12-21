@@ -4,9 +4,9 @@ Status: **Planned** (not yet implemented; waiting for in-flight repo work to set
 
 ## 1. Goal & Scope (v1)
 
-Implement a minimal, bit-exact proof-of-concept for frozen orthogonal Procrustes alignment and residual-stream steering ("Plato's Key" / `platonic_rotation`) on `rustmlx`, with **no weight updates** and **no fine-tuning**:
+Implement a minimal, bit-exact proof-of-concept for frozen orthogonal Procrustes alignment and residual-stream steering ("Plato's Key" / `platonic_rotation`) on `rustymetal`, with **no weight updates** and **no fine-tuning**:
 
-1. Load two frozen models already supported by `rustmlx` (or one model at the same or different layers).
+1. Load two frozen models already supported by `rustymetal` (or one model at the same or different layers).
 2. Collect post-MLP residual-stream activations at chosen layers for a calibration set of paired prompts (defaulting to each prompt's last token).
 3. Fit one orthogonal Procrustes map $R$ (dense or factored $(U, V)$, with optional centering $(\mu_x, \mu_y)$ and global scale $s$) in pure-Rust `f64` on the host.
 4. At inference time, map a donor residual vector $\hat{y} = \bar{Y} + s \cdot (x_{\text{donor}} - \bar{X}) R^\top$ and blend it into the recipient's residual stream at layer $\ell$, position $t$:
@@ -18,8 +18,8 @@ Implement a minimal, bit-exact proof-of-concept for frozen orthogonal Procrustes
 ## 2. Key Architectural Decisions & Policy Alignment
 
 1. **Zero new Metal kernels and zero new `Prim` variants in v1**
-   - `x @ R.t()` already dispatches through `matvec1` / `matvec4` ($M \le 4$, sub-millisecond on M3 at $D = 4096$) or tiled `matmul` ($M > 4$), and `crates/rustmlx/src/fuse.rs` fuses trailing `Cast`/`Mul`/`Add`/`Sub` ops into `HeadKind::Matvec1`/`Matvec4`/`Matmul` epilogues.
-   - Position-selective injection uses existing `Array::try_slice` + `try_write_slice` / `try_concatenate` (T2-verified and differentiable in `crates/rustmlx/src/grad.rs`).
+   - `x @ R.t()` already dispatches through `matvec1` / `matvec4` ($M \le 4$, sub-millisecond on M3 at $D = 4096$) or tiled `matmul` ($M > 4$), and `crates/rustymetal/src/fuse.rs` fuses trailing `Cast`/`Mul`/`Add`/`Sub` ops into `HeadKind::Matvec1`/`Matvec4`/`Matmul` epilogues.
+   - Position-selective injection uses existing `Array::try_slice` + `try_write_slice` / `try_concatenate` (T2-verified and differentiable in `crates/rustymetal/src/grad.rs`).
    - Consequences: T2 (GPU == CPU) and reverse-mode autodiff (for future regression fine-tuning) hold by construction; **0 lines** touched in `eval.rs` or `array.rs` (both under the `OVERSIZED` ratchet in `crates/policy/tests/size_caps.rs`); no new MSL kernels or `NodeEncoder` risk.
 
 2. **Host-side pure-Rust `f64` Procrustes + SVD**
@@ -46,7 +46,7 @@ Implement a minimal, bit-exact proof-of-concept for frozen orthogonal Procrustes
 
 7. **File-size discipline (`docs/FILE_SIZES.md`) & `nn.rs` hard byte cap**
    - All new files stay well under the target (600 lines / 25 KB for source; 50 KB for docs).
-   - **`crates/rustmlx/src/nn.rs` is at ~44,782 / 45,000 bytes (~200 bytes remaining)**: move `hidden_states_at`, `forward_tapped`, and the hook body into `crates/rustmlx/src/steer.rs` (`impl LlamaModel` or free functions). `nn.rs` receives **only**:
+   - **`crates/rustymetal/src/nn.rs` is at ~44,782 / 45,000 bytes (~200 bytes remaining)**: move `hidden_states_at`, `forward_tapped`, and the hook body into `crates/rustymetal/src/steer.rs` (`impl LlamaModel` or free functions). `nn.rs` receives **only**:
      1. the field `pub steer: Option<crate::steer::ResidualSteer>` (initialized `None`),
      2. a one-line hook call after the attention-arm MLP residual add, and
      3. a one-line hook call **before** the `continue;` in the `Mixer::Linear` arm (`nn.rs:788-797`).
@@ -121,7 +121,7 @@ Write `docs/FP_CONTRACT_STEER.md` **before** any implementation commit (followin
   - Selects QR-reduced factored path when $N < \min(D_x, D_y)$ or `rank.is_some()`, direct Jacobi path otherwise.
 - `random_orthogonal(rows: usize, cols: usize, seed: u64) -> Vec<f64>`: deterministic host `f64` semi-orthogonal matrix via `reference::random` Philox + pinned Householder QR (for matched random controls).
 
-### 4.3 `crates/rustmlx/src/steer.rs`
+### 4.3 `crates/rustymetal/src/steer.rs`
 - `ProcrustesMap` holding `f32` `Array`s on target `Device` (dense `R [D_out, D_in]` or factored `U [D_out, r]`, `V [D_in, r]`, optional `mu_x [D_in]` / `mu_y [D_out]`, `scale: f32`, optional `FitAudit` metadata).
 - **Constructors** (decoupling runtime steering from how $R$ was produced):
   - `ProcrustesMap::from_fit(&ProcrustesFit, Device) -> Result<Self>`
@@ -143,18 +143,18 @@ Write `docs/FP_CONTRACT_STEER.md` **before** any implementation commit (followin
 - `ResidualSteer { layer: usize, position: PositionTarget, op: SteerOp }`:
   - `apply_to_block(&self, layer: usize, x: &Array, offset: usize) -> Result<Array>`: returns `x.clone()` immediately (zero slice/write/graph nodes) if `layer != self.layer`, `alpha == 0.0`, or no position in `offset..offset + t` matches; slices & writes back only affected positions (`T == 1` has zero slice/copy overhead).
 
-### 4.4 `crates/rustmlx/src/nn.rs` (3-line hook only) + `LlamaModel` helpers in `steer.rs`
-- Keep `crates/rustmlx/src/nn.rs` under its 45,000-byte hard cap (~200 bytes headroom):
+### 4.4 `crates/rustymetal/src/nn.rs` (3-line hook only) + `LlamaModel` helpers in `steer.rs`
+- Keep `crates/rustymetal/src/nn.rs` under its 45,000-byte hard cap (~200 bytes headroom):
   - Add `pub steer: Option<crate::steer::ResidualSteer>` on `LlamaModel` (initialized `None`, mirroring `adapter` and `attn_impl`).
   - Add a one-line hook call after the MLP residual add in the `Mixer::Attention` arm.
   - Add a one-line hook call **before** `continue;` in the `Mixer::Linear` arm (`nn.rs:788-797`).
-- Place `LlamaModel::hidden_states_at`, `LlamaModel::forward_tapped`, and the hook helper body in `crates/rustmlx/src/steer.rs` (as `impl LlamaModel` or free functions):
+- Place `LlamaModel::hidden_states_at`, `LlamaModel::forward_tapped`, and the hook helper body in `crates/rustymetal/src/steer.rs` (as `impl LlamaModel` or free functions):
   - `LlamaModel::hidden_states_at(&self, tokens: &[u32], layers: &[usize]) -> Result<Vec<Array>>`: cacheless activation collection with early exit at `max(layers)` so remaining layers and `lm_head` are skipped. Document explicitly in both `docs/FP_CONTRACT_STEER.md` and rustdoc that the tapped tensor for block `i` is the **post-block residual immediately after block `i`'s MLP add, before block `i+1`'s pre-norm and before the model's final RMSNorm** (even when `i == num_layers - 1`), matching the exact tensor seen by `ResidualSteer::apply_to_block` during a normal forward pass.
   - `LlamaModel::forward_tapped(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool, tap_layer: usize) -> Result<(Array, Array)>` (returning `(logits, tapped_residual)` after steering at `tap_layer`, powering the two-point `--verify-cpu` check).
 
 ---
 
-## 5. Tests & Mutation Checks (`crates/rustmlx/tests/steer.rs` + `procrustes.rs`)
+## 5. Tests & Mutation Checks (`crates/rustymetal/tests/steer.rs` + `procrustes.rs`)
 
 - **Host Procrustes & SVD unit tests**:
   - Exact recovery of known rotations ($D_x = D_y$ with $\det = +1$ and reflected $\det = -1$, rectangular $D_x < D_y$ and $D_x > D_y$, rank-deficient $N < D$ subspace mode).
@@ -173,15 +173,15 @@ Write `docs/FP_CONTRACT_STEER.md` **before** any implementation commit (followin
   - `value_and_grad` through `apply` + `inject` matches central finite differences (T3) and GPU == CPU bit-exact.
 - **Mutation checks (verified to fail)**:
   - Transposing $R$ ($R$ vs. $R^\top$), omitting the $\det = +1$ flip on a reflected cloud, dropping $\mu_x$/$\mu_y$ centering, off-by-one layer or token position, and mutating **each intermediate `f32` rounding point** (e.g., rounding intermediate `sub`, `matmul`, or `mul` to `bf16` before the final `astype`).
-- **`#[ignore]` real-model test** (`RUSTMLX_STEER_DONOR`, `RUSTMLX_STEER_RECIP`): GPU == CPU bit-identical steered residual & logits + sanity check vs. random-orthogonal control.
+- **`#[ignore]` real-model test** (`RUSTYMETAL_STEER_DONOR`, `RUSTYMETAL_STEER_RECIP`): GPU == CPU bit-identical steered residual & logits + sanity check vs. random-orthogonal control.
 
 ---
 
-## 6. PoC Experiment Driver (`crates/rustmlx/examples/steer_poc/main.rs`)
+## 6. PoC Experiment Driver (`crates/rustymetal/examples/steer_poc/main.rs`)
 
 Matches `examples/generate.rs`'s zero-dependency CLI style (unified directory/`.gguf` loader, hand-rolled flag parser) and embeds committed starter data files via `include_str!`:
-- `crates/rustmlx/examples/steer_data/calib.txt` (~100–120 diverse completion stems, disjoint from eval; no trailing spaces on prompt lines)
-- `crates/rustmlx/examples/steer_data/eval.tsv` (~20 held-out factual swap pairs: `donor_prompt\trecip_prompt\texpected_donor_next\texpected_recip_next`; no trailing spaces on prompt or expected-token fields so the built-in set triggers zero BPE trailing-space warnings)
+- `crates/rustymetal/examples/steer_data/calib.txt` (~100–120 diverse completion stems, disjoint from eval; no trailing spaces on prompt lines)
+- `crates/rustymetal/examples/steer_data/eval.tsv` (~20 held-out factual swap pairs: `donor_prompt\trecip_prompt\texpected_donor_next\texpected_recip_next`; no trailing spaces on prompt or expected-token fields so the built-in set triggers zero BPE trailing-space warnings)
 - Both paths listed in `--help`, so the example runs out of the box from any working directory.
 
 ### 6.1 Three Modes (Single Code Path)
@@ -220,7 +220,7 @@ Per-$\alpha$ table (default `--alphas 0.0,0.25,0.5,0.75,1.0`, rows for `fitted R
 - In `cross-model` mode where vocabularies differ, explicitly skip `kl_donor` and donor `topK_overlap` and print `n/a` so columns stay aligned across modes.
 
 ### 6.5 Latency & Two-Point Bit-Exactness
-- **Latency (`--bench-iters N`, default `5`)**: after 1 warmup pass, report paired **with-steering vs. without-steering** single-forward timings at the same layer $\ell$ (wall-clock `Instant` and GPU `rustmlx::alloc::gpu_seconds()` side-by-side), capturing both the extra matvec/blend and the split residual-add + RMSNorm fusion boundary at layer $\ell$.
+- **Latency (`--bench-iters N`, default `5`)**: after 1 warmup pass, report paired **with-steering vs. without-steering** single-forward timings at the same layer $\ell$ (wall-clock `Instant` and GPU `rustymetal::alloc::gpu_seconds()` side-by-side), capturing both the extra matvec/blend and the split residual-add + RMSNorm fusion boundary at layer $\ell$.
 - **Bit-exactness (`--verify-cpu`)**: opt-in flag that runs the first held-out steered example at a non-trivial $\alpha$ (e.g. `0.5`) on both GPU and CPU and compares `f32::to_bits` on both:
   1. the **steered residual** at layer $\ell$ (immediately after `ProcrustesMap::apply` + blend), and
   2. the **final logits** after `lm_head`.
@@ -233,7 +233,7 @@ Documented in `docs/FP_CONTRACT_STEER.md`, not part of v1:
 
 - **Orthogonal matrix parameterizations** (for Lohe / Kuramoto flow or gradient refinement of $R$):
   - Add a host-side `f64` `crates/reference/src/cayley.rs` implementing the **Cayley transform of a skew-symmetric matrix, with a pivot or fallback when a computed eigenvalue is near $-1$**.
-  - Because `rustmlx` has no GPU linear-solve `Prim`, GPU gradient refinement via `value_and_grad` can differentiate w.r.t. unconstrained $R$ (or $(U, V)$) using existing matmul VJPs and apply a host-side `f64` Wen–Yin $2r \times 2r$ Cayley retraction on the Stiefel manifold—keeping zero new Metal kernels/`Prim`s and bit-exact inference.
+  - Because `rustymetal` has no GPU linear-solve `Prim`, GPU gradient refinement via `value_and_grad` can differentiate w.r.t. unconstrained $R$ (or $(U, V)$) using existing matmul VJPs and apply a host-side `f64` Wen–Yin $2r \times 2r$ Cayley retraction on the Stiefel manifold—keeping zero new Metal kernels/`Prim`s and bit-exact inference.
   - Matrix exponential ($\exp(A)$) is deferred unless global geodesic interpolation on $\mathrm{SO}(r)$ is empirically needed.
 - **Randomized SVD** (if $N$ grows into the thousands or for multi-checkpoint Platonic centroids):
   - Opt-in behind a `ProcrustesConfig` flag: fixed-seed Philox Rademacher ($\pm 1$) test matrix $\Omega$ (zero transcendentals, T0) + pinned Householder QR power iterations + the same pinned one-sided Jacobi on the small core, reporting sketch error alongside captured variance.
@@ -243,9 +243,9 @@ Documented in `docs/FP_CONTRACT_STEER.md`, not part of v1:
 
 ## 8. Execution & Commit Sequence (Once Repo Is Clean)
 
-Before writing any code, re-check `git status`, `crates/rustmlx/src/nn.rs` line count, and `OVERSIZED` in `crates/policy/tests/size_caps.rs`. Run `make check` (`lint` + `policy` + release & debug tests) after every commit:
+Before writing any code, re-check `git status`, `crates/rustymetal/src/nn.rs` line count, and `OVERSIZED` in `crates/policy/tests/size_caps.rs`. Run `make check` (`lint` + `policy` + release & debug tests) after every commit:
 
 1. **Commit 1**: `docs/FP_CONTRACT_STEER.md` (normative contract + Phase 2 notes).
 2. **Commit 2**: `crates/reference/src/ops.rs` (`sqrt_f64`) + `crates/reference/src/procrustes.rs` (QR + pinned one-sided Jacobi SVD, `random_orthogonal`, unit tests + mutation checks).
-3. **Commit 3**: `crates/rustmlx/src/steer.rs` (`ProcrustesMap` + centralized validator + safetensors save/load + `ResidualSteer`), minimal `crates/rustmlx/src/nn.rs` hooks, and `crates/rustmlx/tests/steer.rs` (T2 GPU == CPU, fused == unfused, chunked == one-shot, autodiff T3, mutation checks, `#[ignore]` real-model test).
-4. **Commit 4**: `crates/rustmlx/examples/steer_data/{calib.txt,eval.tsv}` + `crates/rustmlx/examples/steer_poc/main.rs`.
+3. **Commit 3**: `crates/rustymetal/src/steer.rs` (`ProcrustesMap` + centralized validator + safetensors save/load + `ResidualSteer`), minimal `crates/rustymetal/src/nn.rs` hooks, and `crates/rustymetal/tests/steer.rs` (T2 GPU == CPU, fused == unfused, chunked == one-shot, autodiff T3, mutation checks, `#[ignore]` real-model test).
+4. **Commit 4**: `crates/rustymetal/examples/steer_data/{calib.txt,eval.tsv}` + `crates/rustymetal/examples/steer_poc/main.rs`.

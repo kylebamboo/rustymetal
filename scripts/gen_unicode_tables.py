@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate crates/rustmlx/src/tokenizer/unicode_tables.rs.
+"""Generate crates/rustymetal/src/tokenizer/unicode_tables.rs.
 
 The regex character classes must be the ones Hugging Face `tokenizers` actually uses (its
 bundled Oniguruma, whose Unicode version lags Python's), so they are measured from HF
@@ -16,7 +16,7 @@ Tables (sorted, inclusive code point ranges):
   compose with a preceding character). Text without any of these is already NFC.
 
 Usage (needs `pip install tokenizers`):
-  python3 scripts/gen_unicode_tables.py > crates/rustmlx/src/tokenizer/unicode_tables.rs
+  python3 scripts/gen_unicode_tables.py > crates/rustymetal/src/tokenizer/unicode_tables.rs
 """
 import sys
 import unicodedata as ud

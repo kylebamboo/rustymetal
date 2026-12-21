@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 //! Shared fixtures for the `crates/capi` C / Python ABI integration tests.
 
-use rustmlx::gguf::{GgmlType, Value};
-use rustmlx::gguf_write::{GgufWriter, TensorSpec};
+use rustymetal::gguf::{GgmlType, Value};
+use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -31,23 +31,23 @@ pub fn write_gguf(path: &Path, md: &[(String, Value)], ts: &[(TensorSpec, Vec<u8
 pub fn find_or_build_cdylib(manifest_dir: &Path) -> PathBuf {
     let repo_root = manifest_dir.join("../..").canonicalize().unwrap();
     let dylib_name = if cfg!(target_os = "macos") {
-        "librustmlx_capi.dylib"
+        "librustymetal_capi.dylib"
     } else if cfg!(target_os = "windows") {
-        "rustmlx_capi.dll"
+        "rustymetal_capi.dll"
     } else {
-        "librustmlx_capi.so"
+        "librustymetal_capi.so"
     };
     let is_release = !cfg!(debug_assertions);
     let mut build_cmd = Command::new(env!("CARGO"));
     build_cmd
         .args(["build", "--manifest-path"])
         .arg(repo_root.join("Cargo.toml"))
-        .args(["-p", "rustmlx-capi", "--lib"]);
+        .args(["-p", "rustymetal-capi", "--lib"]);
     if is_release {
         build_cmd.arg("--release");
     }
     let status = build_cmd.status().unwrap();
-    assert!(status.success(), "cargo build -p rustmlx-capi --lib failed");
+    assert!(status.success(), "cargo build -p rustymetal-capi --lib failed");
     let profiles = if is_release {
         ["release", "debug"]
     } else {
@@ -85,7 +85,7 @@ pub fn gt_q8(name: &str, v: &[f32], shape: &[usize]) -> (TensorSpec, Vec<u8>) {
             ty: GgmlType::Q8_0,
             dims: shape.iter().rev().copied().collect(),
         },
-        rustmlx::gguf_quantize::encode(GgmlType::Q8_0, v, k, 1, None).unwrap(),
+        rustymetal::gguf_quantize::encode(GgmlType::Q8_0, v, k, 1, None).unwrap(),
     )
 }
 
@@ -183,7 +183,7 @@ pub fn write_phi4_and_lora(model: &Path, lora: &Path, seed: u64) {
     write_gguf(lora, &lmd, &lts);
 }
 
-/// Compile `src` as strict C11 against `include/rustmlx.h`, link the cdylib, and return the binary.
+/// Compile `src` as strict C11 against `include/rustymetal.h`, link the cdylib, and return the binary.
 pub fn compile_c(manifest_dir: &Path, dylib_dir: &Path, src: &Path, bin: &Path) -> PathBuf {
     let out = Command::new("cc")
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
@@ -191,7 +191,7 @@ pub fn compile_c(manifest_dir: &Path, dylib_dir: &Path, src: &Path, bin: &Path) 
         .arg(src)
         .arg("-L")
         .arg(dylib_dir)
-        .arg("-lrustmlx_capi")
+        .arg("-lrustymetal_capi")
         .arg(format!("-Wl,-rpath,{}", dylib_dir.display()))
         .arg("-o")
         .arg(bin)

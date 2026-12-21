@@ -141,7 +141,7 @@ After layer $L - 1$:
 
 ## 4. Test & Mutation Obligations
 
-`crates/rustmlx/tests/muse_glimmer.rs` enforces:
+`crates/rustymetal/tests/muse_glimmer.rs` enforces:
 1. **0-ULP `Device::Gpu == Device::Cpu == reference`** forward logits parity across mixed SWA +
    global NoPE blocks (both `F32`/quantised `Q8_0` and `BF16` + `--f32-residual`).
 2. **0-ULP invariance** across uncached `hidden_states`, one-shot cached prefill (`F32` KV store),
@@ -187,7 +187,7 @@ Python jinja2 and like llama-server's `/apply-template`
 tokens, channels, tool sections and Jinja features and placeholder prose, against jinja2 goldens made by
 `scripts/gen_template_fixtures.py synthetic`; no vendor template text is committed. To check the real template on a
 machine that has the model, run `python3 scripts/gen_template_fixtures.py local` (jinja2 3.1.6) and
-`cargo test -p rustmlx --test real_template_local -- --nocapture`: it renders the template read from the GGUF
+`cargo test -p rustymetal --test real_template_local -- --nocapture`: it renders the template read from the GGUF
 header and compares with goldens kept in the git-ignored `tests/fixtures/local/`, and prints a skip message when the
 model or the goldens are absent. 2026-12-19: 18 of 18 cases identical). Speed (flash attention, 2048-token chunks): prefill 216 tok/s at 8k and 177 tok/s
 at 32k, decode 23.9 and 21.7 tok/s at 8k and 32k, 26.4 at 64 tokens of context since the T1 short-context decode attention (llama-server: 35 / 31 / 29 tok/s; breakdown and the Q4_K weight-layout finding in [PERFORMANCE.md](PERFORMANCE.md#muse-glimmer-15-30b-q4_k-decode-december-2026)); peak resident 15.8 GB, peak footprint 19.8 GB (8k)

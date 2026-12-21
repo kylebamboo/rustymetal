@@ -1,4 +1,4 @@
-# Floating-point contract: MoE expert LoRA (`rustmlx::lora`, `rustmlx::moe`)
+# Floating-point contract: MoE expert LoRA (`rustymetal::lora`, `rustymetal::moe`)
 
 This document pins the bit-exact semantics of `Prim::GatherMatmul`'s weight gradient and packed
 Mixture-of-Experts LoRA adapters (`gate_proj`, `up_proj`, `down_proj` on `FeedForward::Moe`
@@ -104,12 +104,12 @@ model's decoder prefix (`model.` or `model.language_model.`):
 
 **Interoperability note:** Hugging Face PEFT expects per-expert 2-D `mlp.experts.{e}.*_proj` keys
 and will silently ignore 3-D `switch_mlp.*` tensors, so the default packed layout is
-**rustmlx-only**. For PEFT/Unsloth, save with `LoraAdapter::save_peft` (`rustmlx lora-train
+**rustymetal-only**. For PEFT/Unsloth, save with `LoraAdapter::save_peft` (`rustymetal lora-train
 --peft-experts`), which unstacks each `[E, r, in]` / `[E, out, r]` pair into 2-D
 `mlp.experts.{e}.{gate,up,down}_proj.lora_{A,B}.weight` tensors; `LoraAdapter::load` / `load_into`
 read both layouts back (2-D requires every expert `0..E-1` with one rank;
 [LORA_INTEROP.md](LORA_INTEROP.md) §8, [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §4).
 Attention-only adapters (`--targets attn`, the MoE default) need neither.
-Loading in rustmlx accepts f32/f16/bf16 tensors (widened exactly to f32) and fails closed
+Loading in rustymetal accepts f32/f16/bf16 tensors (widened exactly to f32) and fails closed
 (`Error::Format`) on shape mismatches or if a dense `mlp.{name}` tensor is supplied for a sparse
 MoE layer (or vice versa).

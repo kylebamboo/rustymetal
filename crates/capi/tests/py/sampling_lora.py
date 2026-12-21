@@ -7,7 +7,7 @@ argv: model.gguf peft_dir greedy A B stop A_stop lora_greedy fast_greedy fast_lo
 import ctypes
 import sys
 
-import rustmlx as rx
+import rustymetal as rx
 
 model_path, peft_dir = sys.argv[1], sys.argv[2]
 greedy, a, b, stop, a_stop, lora_greedy, fast_greedy, fast_logits, c = (
@@ -49,8 +49,8 @@ for m in (mg, mc):
 bad = rx.SamplerParams(mirostat=1)
 try:
     mc.generate(PROMPT, MAX_NEW, bad)
-    raise AssertionError("expected RustMlxError")
-except rx.RustMlxError as exc:
+    raise AssertionError("expected RustyMetalError")
+except rx.RustyMetalError as exc:
     assert exc.status == 1 and "mirostat" in exc.message
 
 def last_logits(m):
@@ -69,8 +69,8 @@ mg.exec_mode = rx.ExecMode.EXACT
 assert last_logits(mg) == base_g
 try:
     mg.exec_mode = 5
-    raise AssertionError("expected RustMlxError")
-except rx.RustMlxError as exc:
+    raise AssertionError("expected RustyMetalError")
+except rx.RustyMetalError as exc:
     assert exc.status == 1
 
 # PEFT LoRA directory (saved from the GGUF adapter by the Rust API).
@@ -85,7 +85,7 @@ for m in (mg, mc):
     assert m.generate(PROMPT, MAX_NEW, A) == a
 try:
     mc.load_lora("/nonexistent/adapter")
-    raise AssertionError("expected RustMlxError")
-except rx.RustMlxError as exc:
+    raise AssertionError("expected RustyMetalError")
+except rx.RustyMetalError as exc:
     assert exc.status == 3
 print("ok")

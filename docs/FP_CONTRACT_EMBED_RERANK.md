@@ -1,6 +1,6 @@
-# Causal Embeddings and Reranking Contract (`rustmlx::embed`, `/v1/embeddings`, `/v1/rerank`)
+# Causal Embeddings and Reranking Contract (`rustymetal::embed`, `/v1/embeddings`, `/v1/rerank`)
 
-This document pins the Tier T2 (`Device::Gpu == Device::Cpu`, 0-ULP) numerical definitions for causal decoder-based embedding readout (`Qwen3-Embedding-*` and compatible causal models) and causal binary-logit relevance reranking (`Qwen3-Reranker-*` and compatible causal models) exposed by `rustmlx::embed` and `rustmlx serve`.
+This document pins the Tier T2 (`Device::Gpu == Device::Cpu`, 0-ULP) numerical definitions for causal decoder-based embedding readout (`Qwen3-Embedding-*` and compatible causal models) and causal binary-logit relevance reranking (`Qwen3-Reranker-*` and compatible causal models) exposed by `rustymetal::embed` and `rustymetal serve`.
 
 All operations compose existing contracted Tier T2 primitives (`LlamaModel::hidden_states`, `LlamaModel::norm_hidden_for_logits`, `LlamaModel::forward`, `Array::try_astype(Dtype::F32)`, fixed-tree reductions `try_sum_axes` / `try_mean`, `try_maximum`, `try_rsqrt`, and owned `exp_f32` via `linear::sigmoid_f32`). No new Metal kernels are introduced.
 
@@ -52,7 +52,7 @@ Let `H_32 = f32(H)` (`Array::try_astype(Dtype::F32)`) of shape `[T, D]`:
 
 ---
 
-## 5. Causal Reranking (`rustmlx::embed::rerank`, `POST /v1/rerank`)
+## 5. Causal Reranking (`rustymetal::embed::rerank`, `POST /v1/rerank`)
 
 Given a `query` string, `documents: [doc_0, ..., doc_{N-1}]`, optional `instruction` (defaulting to the official Qwen3-Reranker instruction `"Given a web search query, retrieve relevant passages that answer the query"`), and `(yes_id, no_id)` resolved from the loaded `Tokenizer` (`token_to_id("yes")` vs `token_to_id("no")`, falling back to `"Yes"` / `"No"` if lowercase is absent, and failing closed if neither pair exists or `yes_id == no_id`):
 

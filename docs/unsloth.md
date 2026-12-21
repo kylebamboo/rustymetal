@@ -1,7 +1,7 @@
 # Unsloth and PEFT adapters
 
-rustmlx and Unsloth (or Hugging Face PEFT) exchange **LoRA adapter files**. Unsloth does not call
-rustmlx and rustmlx does not call Unsloth; the interop is the file format. Unsloth saves its LoRA
+rustymetal and Unsloth (or Hugging Face PEFT) exchange **LoRA adapter files**. Unsloth does not call
+rustymetal and rustymetal does not call Unsloth; the interop is the file format. Unsloth saves its LoRA
 adapters with PEFT's own `save_pretrained`, so an adapter from either one is a PEFT adapter:
 
 ```
@@ -13,15 +13,15 @@ my-adapter/
 The facts behind this, with PEFT and Unsloth versions and source references, are in
 [LORA_INTEROP.md](LORA_INTEROP.md). That file is the single source; this page is how to use it.
 
-## An Unsloth (or PEFT) adapter in rustmlx
+## An Unsloth (or PEFT) adapter in rustymetal
 
 1. Use the **same base model** the adapter was trained on: the same Hugging Face checkpoint as a model
    directory, or a GGUF made from it.
-2. Run: `rustmlx generate --adapter my-adapter <model> "<prompt>"`, or in code
-   `rustmlx::lora::LoraAdapter::load_into("my-adapter", &mut model)?` (handles both plain LoRA
+2. Run: `rustymetal generate --adapter my-adapter <model> "<prompt>"`, or in code
+   `rustymetal::lora::LoraAdapter::load_into("my-adapter", &mut model)?` (handles both plain LoRA
    and supported `modules_to_save`; plain `LoraAdapter::load` loads LoRA-only adapters).
    On a dense float (`bf16`/`f16`/`f32`) base you can also merge the adapter into the weights at
-   load with `rustmlx generate --fuse-adapter my-adapter <dense-model> "<prompt>"` (or
+   load with `rustymetal generate --fuse-adapter my-adapter <dense-model> "<prompt>"` (or
    the `generate` example's `fuse_adapter_into`, which is `load_into` then `merge_attached(model, None)`).
 
 What loads:
@@ -48,32 +48,32 @@ What is refused, with a clear error rather than wrong output:
 - partial per-expert subsets (only some experts `e` adapted), the router (`mlp.gate`) and
   `shared_expert_gate`.
   (On MoE models, `LoraAdapter::save` writes packed 3-D `switch_mlp.{gate,up,down}_proj` keys by
-  default; pass `--peft-experts` to `rustmlx lora-train` or call `LoraAdapter::save_peft` to emit standard
+  default; pass `--peft-experts` to `rustymetal lora-train` or call `LoraAdapter::save_peft` to emit standard
   2-D `mlp.experts.{0..E}.*` keys for PEFT/Unsloth — see
   [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) and
   [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md).)
 
-## A rustmlx adapter (or merged checkpoint) in Unsloth or PEFT
+## A rustymetal adapter (or merged checkpoint) in Unsloth or PEFT
 
-`rustmlx lora-train` (or `LoraAdapter::save`, and `LoraAdapter::save_peft` / `--peft-experts` for MoE expert
+`rustymetal lora-train` (or `LoraAdapter::save`, and `LoraAdapter::save_peft` / `--peft-experts` for MoE expert
 adapters) writes PEFT's layout and `adapter_config.json` fields, including `base_model_name_or_path`.
 Load it with `PeftModel.from_pretrained(base, "my-adapter")`, or with Unsloth's loader on the same
 base model.
 
 On a dense `bf16`/`f16`/`f32` safetensors base model (including official Hugging Face per-expert
-`mlp.experts.{0..E}.*` MoE checkpoints), `rustmlx lora-merge` (`--base ... --adapter ... --out ...`)
-or `rustmlx lora-train --save-merged DIR` (`lora::save_merged_checkpoint`) merges `W + (B @ A) * scale` into
+`mlp.experts.{0..E}.*` MoE checkpoints), `rustymetal lora-merge` (`--base ... --adapter ... --out ...`)
+or `rustymetal lora-train --save-merged DIR` (`lora::save_merged_checkpoint`) merges `W + (B @ A) * scale` into
 a standalone Hugging Face safetensors directory (matching `PeftModel.merge_and_unload()`, verified
 against PyTorch + PEFT in `tests/peft_interop.rs`) that `transformers.AutoModelForCausalLM`, vLLM,
-Unsloth (`merged_16bit`), or `rustmlx` (`LlamaModel::load`, `quantize`) load directly with no
+Unsloth (`merged_16bit`), or `rustymetal` (`LlamaModel::load`, `quantize`) load directly with no
 adapter attached.
 
 ## How close the results are
 
-On the same base weights, a PEFT-written adapter applied in rustmlx gives PEFT's logits within
+On the same base weights, a PEFT-written adapter applied in rustymetal gives PEFT's logits within
 2.3e-7 of each row's largest logit. The test tolerance is 1e-5, more than 6000 times below the
 smallest adapter effect. `tests/peft_interop.rs` checks this on every `make check` against fixtures
 written by PEFT itself (`scripts/peft_reference.py`).
 
 Training curves are not expected to match Unsloth's exactly: different kernels sum in different
-orders. Within rustmlx, training is bit-identical on GPU and CPU and across runs.
+orders. Within rustymetal, training is bit-identical on GPU and CPU and across runs.

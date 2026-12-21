@@ -26,7 +26,7 @@ the attention output gate's tensor layout, the tokenizer and the tool-call famil
 between them goes through the Llama 3 branches (contractions, one optional prefix character plus letters,
 punctuation with line breaks, blanks), with merges ignored for whole-token matches. The two-pass order matters
 (`"  123"` is one blank piece here, two for Llama 3). The ids equal llama.cpp's on 46 corpus strings in three
-parse modes (`tests/minicpm5.rs`, ignored test with `RUSTMLX_MINICPM5_VOCAB`).
+parse modes (`tests/minicpm5.rs`, ignored test with `RUSTYMETAL_MINICPM5_VOCAB`).
 
 ## 3. Chat template and tool calls
 

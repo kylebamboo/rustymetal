@@ -9,7 +9,7 @@ Part of [FP_CONTRACT.md](FP_CONTRACT.md) and extends [FP_CONTRACT_BERT.md](FP_CO
   - Masked scores receive `+0.0` if visible else `-inf` with the exact same rounding sequence as `Mask::Causal`: `s_j = R(R(R(dot(q, k)) * R(scale)) + mask_j)`.
   - Encoded in `RxAttnParams::masked = 2u`, `RxAttnParams::window = half_window`. Causal-skip (`flag[0]`) is strictly restricted to `masked == 1u` so bidirectional windows never skip keys `j > i`.
   - Only the default attention (`Array::try_attention`, decode and prefill schedules) implements it. The opt-in flash attentions (`try_flash_attention`, `try_fast_flash_attention`, `try_fast_flash_attention_q8`) refuse it with `Error::Unsupported` on every device: their kernels implement only the causal window, so a GPU run would not match the CPU stream.
-- **Biased bidirectional attention (`rustmlx::bert::bidirectional_attention`):**
+- **Biased bidirectional attention (`rustymetal::bert::bidirectional_attention`):**
   - When no additive bias or ragged key-padding mask is present, dispatches directly to `Array::try_attention` (`Prim::Attention`).
   - When an additive `F32` bias (ALiBi `[1, H, T, T]`, T5 relative position bias `[1, H, T, T]`) and/or ragged key-padding mask (`[B, 1, 1, T]`) is present, evaluates `softmax(f32(Q) @ f32(K)^T * scale + window_mask + bias + key_mask) @ f32(V)` in `F32` and casts once back to the activation dtype (`0`-ULP `GPU == CPU`). This path materialises `[B, H, T, T]` `F32` scores per layer, which the encoder server budgets (section 7).
 
@@ -26,14 +26,14 @@ Part of [FP_CONTRACT.md](FP_CONTRACT.md) and extends [FP_CONTRACT_BERT.md](FP_CO
 - **EuroBERT (`BertArch::EuroBert`):** Pre-RMSNorm, NeoX (`rotate_half`) RoPE with GQA, SwiGLU FFN (`gate_proj` / `up_proj` / `down_proj`), `final_norm`, bidirectional `AttnMask::None`.
 - **`nomic-bert`:** a gated SiLU MLP (`fc12` gate, `fc11` up); `activation_function` / `hidden_act` other than `swiglu`, `silu`, `gated-silu` is refused (`Error::Unsupported`).
 
-## 4. EmbeddingGemma (`rustmlx::gemma_embed::GemmaEncoderModel`)
+## 4. EmbeddingGemma (`rustymetal::gemma_embed::GemmaEncoderModel`)
 
 - Scaled input embeddings: `x = word_emb[tokens] * sqrt(hidden_size)`.
 - Per-layer 4-norm sandwich (`input_layernorm`, `post_attention_layernorm`, `pre_feedforward_layernorm`, `post_feedforward_layernorm`) + per-head `q_norm`/`k_norm` before RoPE. HF SafeTensors adds `+1.0` to RMSNorm weights at load time; GGUF (`gemma-embedding`) already stores pre-shifted weights.
 - 5:1 alternating attention: layer `i` is global (`AttnMask::None`, `rope_theta_global = 1_000_000`) iff `(i + 1) % 6 == 0`, else local bidirectional SWA with `half_window = sliding_window / 2` (`rope_theta_swa = 10_000`): HF's bidirectional Gemma 3 rewrites the window to `sliding_window // 2 + 1` and masks `|i - j| < 257` for `sliding_window = 512`, i.e. `|i - j| <= 256`; the GGUF reference's symmetric window is the same.
 - GeGLU FFN (`gemma4::geglu` using `gelu_tanh_f32`), `output_norm`, `Mean` pooling, ordered SentenceTransformers `2_Dense` + `3_Dense` projection chain, optional Matryoshka truncation, and `F32` L2 normalisation (the shared `embed::l2_normalize_f32`, [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md) §3). Defaults to `BF16` or `F32` activations.
 
-## 5. T5 Encoder (`rustmlx::t5::T5EncoderModel`)
+## 5. T5 Encoder (`rustymetal::t5::T5EncoderModel`)
 
 - Pre-norm T5 RMSNorm (`eps = 1e-6`), **no** absolute position embeddings, **unscaled** attention (`scale = 1.0`).
 - Bidirectional relative position bucket mapping (`t5_relative_position_bucket`, `num_buckets = 32`, `max_distance = 128`, 16 negative + 16 positive buckets) gathered once from layer 0's `relative_attention_bias.weight` (`[num_buckets, H]`) into `[1, H, T, T]` `F32` and reused across all layers. GGUF `attn_rel_b` is `ne = {n_head, n_buckets}`, which reads as exactly that `[num_buckets, H]` layout; any other shape is refused (no transpose by shape, which is ambiguous when `H == num_buckets`, e.g. 32 / 32).
@@ -55,7 +55,7 @@ Part of [FP_CONTRACT.md](FP_CONTRACT.md) and extends [FP_CONTRACT_BERT.md](FP_CO
 
 ## 8. Evidence
 
-- `crates/rustmlx/tests/encoders.rs` (`0`-ULP `GPU == CPU` across all families, ragged-batch equivalence, mutation checks, and HTTP `/v1/embeddings` server tests).
-- `crates/rustmlx/tests/encoder_semantics/` (host `f64` references written from the model code: Jina-v2 GLU order + ALiBi, NeoBERT per-head `qkv` + interleaved RoPE + `w12` / `w1`, `w2`, `w3` SwiGLU; the EmbeddingGemma window edge; the `nomic_bert` activation gate; GGUF vs SafeTensors for T5 with `H == num_buckets` and Jina-v2 fused / split FFN; the flash attentions refusing `BidirectionalWindow`).
-- `crates/rustmlx/tests/encoder_tokenizers.rs` (Metaspace prefixing, the Viterbi unknown candidate, GGUF `"t5"`) and `crates/rustmlx/tests/encoder_serve.rs` (option refusals, connection bound, input and attention budgets).
-- `crates/rustmlx/tests/cross_encoder_rerank.rs` (the one-label `ClassHead` and its `sigmoid_f32` score, GGUF `cls` head, the `num_labels != 1` refusals, and the encoder `POST /v1/rerank` routes) and `crates/rustmlx/tests/encode_pair.rs` (`BertProcessing` / `RobertaProcessing` / `TemplateProcessing` / GGUF pair layouts).
+- `crates/rustymetal/tests/encoders.rs` (`0`-ULP `GPU == CPU` across all families, ragged-batch equivalence, mutation checks, and HTTP `/v1/embeddings` server tests).
+- `crates/rustymetal/tests/encoder_semantics/` (host `f64` references written from the model code: Jina-v2 GLU order + ALiBi, NeoBERT per-head `qkv` + interleaved RoPE + `w12` / `w1`, `w2`, `w3` SwiGLU; the EmbeddingGemma window edge; the `nomic_bert` activation gate; GGUF vs SafeTensors for T5 with `H == num_buckets` and Jina-v2 fused / split FFN; the flash attentions refusing `BidirectionalWindow`).
+- `crates/rustymetal/tests/encoder_tokenizers.rs` (Metaspace prefixing, the Viterbi unknown candidate, GGUF `"t5"`) and `crates/rustymetal/tests/encoder_serve.rs` (option refusals, connection bound, input and attention budgets).
+- `crates/rustymetal/tests/cross_encoder_rerank.rs` (the one-label `ClassHead` and its `sigmoid_f32` score, GGUF `cls` head, the `num_labels != 1` refusals, and the encoder `POST /v1/rerank` routes) and `crates/rustymetal/tests/encode_pair.rs` (`BertProcessing` / `RobertaProcessing` / `TemplateProcessing` / GGUF pair layouts).

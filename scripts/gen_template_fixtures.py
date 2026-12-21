@@ -7,21 +7,21 @@ Two modes.
       Re-renders the committed SYNTHETIC templates (written for this repository, containing no model
       vendor's text) over the inputs already stored in the case files and rewrites their `out` /
       `error` entries:
-        crates/rustmlx/tests/fixtures/muse15_chat_template.jinja  -> muse15_template_cases.json
-        crates/rustmlx/tests/fixtures/mistral_small4_template.jinja -> mistral_small4_template_golden.json
-        crates/rustmlx/tests/fixtures/nemotron_h_chat_template.jinja -> nemotron_h_template_cases.json
-        crates/rustmlx/tests/fixtures/nanbeige_chat_template.jinja -> nanbeige_template_cases.json
-        crates/rustmlx/tests/fixtures/minicpm5_chat_template.jinja -> minicpm5_template_cases.json
-        crates/rustmlx/tests/fixtures/lfm2_chat_template.jinja -> lfm2_template_cases.json
+        crates/rustymetal/tests/fixtures/muse15_chat_template.jinja  -> muse15_template_cases.json
+        crates/rustymetal/tests/fixtures/mistral_small4_template.jinja -> mistral_small4_template_golden.json
+        crates/rustymetal/tests/fixtures/nemotron_h_chat_template.jinja -> nemotron_h_template_cases.json
+        crates/rustymetal/tests/fixtures/nanbeige_chat_template.jinja -> nanbeige_template_cases.json
+        crates/rustymetal/tests/fixtures/minicpm5_chat_template.jinja -> minicpm5_template_cases.json
+        crates/rustymetal/tests/fixtures/lfm2_chat_template.jinja -> lfm2_template_cases.json
       The case files are the only place the inputs (`ctx`) live; add a case by adding an entry with a
       `ctx` and running this mode.
 
   gen_template_fixtures.py local [--muse15 GGUF] [--small4 GGUF] [--nemotron GGUF] [--nanbeige GGUF] [--minicpm5 GGUF] [--lfm2 GGUF] [--models DIR]
       Renders the same inputs through the REAL template embedded in a model's GGUF
-      (`tokenizer.chat_template`) and writes the goldens to crates/rustmlx/tests/fixtures/local/
+      (`tokenizer.chat_template`) and writes the goldens to crates/rustymetal/tests/fixtures/local/
       (git-ignored). The real template text is never written to disk by this script and must not be
-      committed. `cargo test -p rustmlx --test real_template_local -- --ignored` then renders the
-      template read from the same GGUF with rustmlx and compares. Defaults, under $RUSTMLX_MODELS_DIR
+      committed. `cargo test -p rustymetal --test real_template_local -- --ignored` then renders the
+      template read from the same GGUF with rustymetal and compares. Defaults, under $RUSTYMETAL_MODELS_DIR
       or $HOME/models:
         Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
         Mistral-Small-4-GGUF/*-00001-of-00002.gguf
@@ -52,7 +52,7 @@ from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FIX = os.path.join(ROOT, "crates/rustmlx/tests/fixtures")
+FIX = os.path.join(ROOT, "crates/rustymetal/tests/fixtures")
 LOCAL = os.path.join(FIX, "local")
 
 
@@ -136,7 +136,7 @@ def gguf_chat_template(path):
 
 
 def models_dir(arg):
-    return arg or os.environ.get("RUSTMLX_MODELS_DIR") or os.path.expanduser("~/models")
+    return arg or os.environ.get("RUSTYMETAL_MODELS_DIR") or os.path.expanduser("~/models")
 
 
 def main(argv):

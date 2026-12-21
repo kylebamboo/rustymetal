@@ -1,4 +1,4 @@
-# Floating-point contract: `modules_to_save` alongside LoRA (`rustmlx::lora`)
+# Floating-point contract: `modules_to_save` alongside LoRA (`rustymetal::lora`)
 
 This document pins the bit-exact semantics of training full-rank decoder modules (`modules_to_save`:
 RMSNorm weights and untied dense `lm_head`) alongside LoRA adapters, extending the "LoRA" section
@@ -27,7 +27,7 @@ and an f32 master weight `master` stored in `LoraAdapter`:
    (no extra cast during inference; bit-identical to dense inference).
 3. **Backward:** `value_and_grad` differentiates w.r.t. `w_model` (dtype `dt`), producing `g_w`
    of dtype `dt`. The master gradient is `g_master = f32(g_w)` (exact widening, bit-identical to
-   the VJP of `Cast(F32 -> dt)` in `rustmlx::grad`).
+   the VJP of `Cast(F32 -> dt)` in `rustymetal::grad`).
 4. **Parameter order:** for `grad_norm`, `AdamW`, and `LoraAdapter::params()`:
    all LoRA `A`/`B` tensors in their existing fixed order, followed by every saved module's f32
    master weight in fixed order: for each layer `i = 0..num_layers`,

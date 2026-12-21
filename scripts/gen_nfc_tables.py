@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate crates/rustmlx/src/tokenizer/nfc_tables.rs from Python stdlib unicodedata.
+"""Generate crates/rustymetal/src/tokenizer/nfc_tables.rs from Python stdlib unicodedata.
 
 Zero external Python dependencies. Emits sorted static tables for UAX #15 NFC normalisation:
 - CCC_RANGES:   (lo, hi, ccc) inclusive ranges of non-zero Canonical_Combining_Class
@@ -7,7 +7,7 @@ Zero external Python dependencies. Emits sorted static tables for UAX #15 NFC no
 - CANON_COMP:   ((first << 32) | second, composite) non-excluded Primary Composites
 
 Usage:
-  python3 scripts/gen_nfc_tables.py > crates/rustmlx/src/tokenizer/nfc_tables.rs
+  python3 scripts/gen_nfc_tables.py > crates/rustymetal/src/tokenizer/nfc_tables.rs
 """
 import unicodedata as ud
 

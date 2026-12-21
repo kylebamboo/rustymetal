@@ -1,7 +1,7 @@
 # FP contract: Nemotron-H (Mamba2 hybrid)
 
 Tier T2 (`GPU == CPU`, 0-ULP) contract of the `nemotron_h` and `nemotron_h_moe` GGUF architectures
-(NVIDIA Nemotron-3 Nano 30B-A3B, Nemotron-H dense models). Code: `crates/rustmlx/src/nemotron_h.rs`,
+(NVIDIA Nemotron-3 Nano 30B-A3B, Nemotron-H dense models). Code: `crates/rustymetal/src/nemotron_h.rs`,
 `mamba2.rs`, `mamba2/prim.rs`, `gguf/nemotron_h.rs`; spec `crates/reference/src/mamba2.rs`; kernel
 `crates/kernels/src/msl/mamba2.metal`. General rules: [FP_CONTRACT.md](FP_CONTRACT.md).
 
@@ -63,7 +63,7 @@ and is not part of this tier.
 
 `tests/nemotron_h/`: `scan.rs` (GPU == CPU == `reference::mamba2` over five shapes including `N = 100`
 and `N = 256`; chunked == one call; the reference against an f64 recurrence), `ref_files.rs` (ignored,
-`RUSTMLX_NEMOTRON_TINY_DIR`: a tiny random Nemotron-H converted by the GGUF reference's converter,
+`RUSTYMETAL_NEMOTRON_TINY_DIR`: a tiny random Nemotron-H converted by the GGUF reference's converter,
 every block's residual and the logits against a float64 PyTorch reference of the Hugging Face slow
 path, max difference below 1e-4; GPU == CPU bit for bit; cached prefill == token by token).
 `kernels` pins the parameter layout (`mamba2_params_layout`).

@@ -1,5 +1,5 @@
 // GGUF E8-lattice 2-bit importance-quantisation format IQ2_S (ggml_type 22, 82 B / 256)
-// over rustmlx's aligned planes. Twin of crates/reference/src/gguf.rs + gguf/iq2s.rs;
+// over rustymetal's aligned planes. Twin of crates/reference/src/gguf.rs + gguf/iq2s.rs;
 // see docs/fp-contract/quant.md. Concatenated after gguf_iq2.metal.
 //
 //   IQ2_S (PER = 16; QS U32 [N, K/16]: low8_pair | (signs_pair << 16);

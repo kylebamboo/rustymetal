@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Generate crates/rustmlx/tests/fixtures/llama3_rope_freqs.json (dev-only; needs torch).
+"""Generate crates/rustymetal/tests/fixtures/llama3_rope_freqs.json (dev-only; needs torch).
 
 Runs the reference converter's Llama 3.1 `rope_freqs` code (llama.cpp conversion/llama.py
 `LlamaModel.generate_extra_tensors`, Dec 2026) verbatim on real and synthetic `rope_scaling`
 parameters and records the float32 bytes. Measured with torch 2.16.0 on arm64 macOS.
 
-usage: python gen_llama3_rope_freqs_fixture.py > crates/rustmlx/tests/fixtures/llama3_rope_freqs.json
+usage: python gen_llama3_rope_freqs_fixture.py > crates/rustymetal/tests/fixtures/llama3_rope_freqs.json
 """
 import torch, math, json, sys
 def ref(rope_params, hparams):

@@ -1,9 +1,9 @@
-# Quant matrix: rustmlx vs llama.cpp per GGUF quantisation type
+# Quant matrix: rustymetal vs llama.cpp per GGUF quantisation type
 
 One file per type, both engines on the same file (M3 Ultra, 96 GB, 2026-12-19/20): decode and prefill speed, and
 correctness (perplexity and KL divergence against llama.cpp's own logits). Method and flags of the speed side:
 [PERFORMANCE_MATRIX.md](PERFORMANCE_MATRIX.md); of the quality side: [EVAL.md](EVAL.md). Qwen3-8B (Q4_K_M, Q5_0, Q5_K_M, Q6_K,
-Q8_0), Muse Glimmer 1.5 30B (Q4_0, Q6_K, Q8_0), gpt-oss-20b (MXFP4); builds: llama.cpp master of 2026-12-19, rustmlx main
+Q8_0), Muse Glimmer 1.5 30B (Q4_0, Q6_K, Q8_0), gpt-oss-20b (MXFP4); builds: llama.cpp master of 2026-12-19, rustymetal main
 `c3df8532` plus the commits of this branch (the "after" rows).
 
 ## Commands
@@ -27,40 +27,40 @@ footprint is not comparable (it maps the weights).
 
 | model | engine | pp512 | tg@64 | tg@8192 | footprint GB |
 |---|---|---|---|---|---|
-| Qwen3-8B Q4_K_M | rustmlx | 859.3 (809.5-869.5) | 78.4 (64.6-80.1) | 57.9 (44.7-58.6) | 9.4 |
+| Qwen3-8B Q4_K_M | rustymetal | 859.3 (809.5-869.5) | 78.4 (64.6-80.1) | 57.9 (44.7-58.6) | 9.4 |
 | | llama.cpp | 1080.5 (661.7-1124.8) | 76.1 (67.4-97.8) | 59.9 (13.3-79.7) | 2.9 |
 | | **ratio** (median / best) | 0.80 / 0.77 | 1.03 / 0.82 | 0.97 / 0.74 | |
-| Qwen3-8B Q5_0 | rustmlx | 811.9 (750.9-869.6) | 66.0 (35.4-71.2) | 46.5 (23.7-53.0) | 11.7 |
+| Qwen3-8B Q5_0 | rustymetal | 811.9 (750.9-869.6) | 66.0 (35.4-71.2) | 46.5 (23.7-53.0) | 11.7 |
 | | llama.cpp | 1070.2 (664.5-1089.3) | 77.1 (43.1-78.7) | 65.0 (39.1-66.3) | 2.9 |
 | | **ratio** (median / best) | 0.76 / 0.80 | 0.86 / 0.90 | 0.72 / 0.80 | |
-| Qwen3-8B Q5_K_M | rustmlx | 824.9 (634.4-847.3) | 73.2 (43.3-78.0) | 55.0 (35.3-58.4) | 11.4 |
+| Qwen3-8B Q5_K_M | rustymetal | 824.9 (634.4-847.3) | 73.2 (43.3-78.0) | 55.0 (35.3-58.4) | 11.4 |
 | | llama.cpp | 1035.9 (1000.6-1041.7) | 70.2 (31.9-74.5) | 61.4 (47.4-65.2) | 2.9 |
 | | **ratio** (median / best) | 0.80 / 0.81 | 1.04 / 1.05 | 0.90 / 0.90 | |
-| Qwen3-8B Q6_K | rustmlx | 850.1 (814.5-856.7) | 75.9 (66.4-77.6) | 57.2 (49.3-57.8) | 12.2 |
+| Qwen3-8B Q6_K | rustymetal | 850.1 (814.5-856.7) | 75.9 (66.4-77.6) | 57.2 (49.3-57.8) | 12.2 |
 | | llama.cpp | 1097.8 (1096.5-1099.0) | 82.1 (78.9-82.3) | 69.4 (67.6-70.3) | 2.9 |
 | | **ratio** (median / best) | 0.77 / 0.78 | 0.92 / 0.94 | 0.82 / 0.82 | |
-| Qwen3-8B Q8_0 | rustmlx | 865.0 (796.6-876.1) | 67.2 (30.9-68.1) | 51.6 (14.5-52.1) | 14.2 |
+| Qwen3-8B Q8_0 | rustymetal | 865.0 (796.6-876.1) | 67.2 (30.9-68.1) | 51.6 (14.5-52.1) | 14.2 |
 | | llama.cpp | 1170.5 (1110.6-1172.1) | 71.6 (27.2-73.7) | 62.3 (27.4-64.4) | 2.9 |
 | | **ratio** (median / best) | 0.74 / 0.75 | 0.94 / 0.92 | 0.83 / 0.81 | |
-| gpt-oss-20b MXFP4 (before the decode attention kernel) | rustmlx | 1495.7 (1101.2-1689.2) | 86.5 (43.0-109.5) | 54.6 (40.5-63.0) | 16.2 |
+| gpt-oss-20b MXFP4 (before the decode attention kernel) | rustymetal | 1495.7 (1101.2-1689.2) | 86.5 (43.0-109.5) | 54.6 (40.5-63.0) | 16.2 |
 | | llama.cpp | 2153.5 (2007.5-2185.6) | 144.5 (141.5-146.4) | 130.5 (98.6-136.2) | 1.0 |
 | | **ratio** (median / best) | 0.69 / 0.77 | 0.60 / 0.75 | 0.42 / 0.46 | |
-| gpt-oss-20b MXFP4 (after) | rustmlx | 1690.4 (1533.8-1706.4) | 117.4 (116.2-120.1) | 97.9 (97.5-98.3) | 16.1 |
+| gpt-oss-20b MXFP4 (after) | rustymetal | 1690.4 (1533.8-1706.4) | 117.4 (116.2-120.1) | 97.9 (97.5-98.3) | 16.1 |
 | | llama.cpp | 2197.6 (1949.6-2207.9) | 141.1 (139.5-146.4) | 130.3 (98.6-136.2) | 1.0 |
 | | **ratio** (median / best) | 0.77 / 0.77 | 0.83 / 0.82 | 0.75 / 0.72 | |
-| Qwen3-8B NVFP4 (one run, bf16 K/V; `IwakuraRein/Qwen3-8B-NVFP4-GGUF`) | rustmlx | 920.4 | 75.6 | 55.9 | 12.9 |
+| Qwen3-8B NVFP4 (one run, bf16 K/V; `IwakuraRein/Qwen3-8B-NVFP4-GGUF`) | rustymetal | 920.4 | 75.6 | 55.9 | 12.9 |
 | | llama.cpp | 1053.1 | 82.7 | 69.9 | 2.9 |
 | | **ratio** | 0.87 | 0.91 | 0.80 | |
-| Muse 1.5 Q4_0 (planar rows) | rustmlx | 241.1 (232.2-254.3) | 32.5 (31.9-32.6) | 29.7 (28.0-30.1) | 20.2 |
+| Muse 1.5 Q4_0 (planar rows) | rustymetal | 241.1 (232.2-254.3) | 32.5 (31.9-32.6) | 29.7 (28.0-30.1) | 20.2 |
 | | llama.cpp | 339.1 (333.8-339.4) | 36.6 (33.2-37.2) | 36.1 (26.7-36.8) | 1.0 |
 | | **ratio** (median / best) | 0.71 / 0.75 | 0.89 / 0.88 | 0.82 / 0.82 | |
-| Muse 1.5 Q4_0 (pair-interleaved rows) | rustmlx | 241.0 (231.2-260.2) | 35.9 (35.9-35.9) | 32.8 (32.8-32.9) | 20.3 |
+| Muse 1.5 Q4_0 (pair-interleaved rows) | rustymetal | 241.0 (231.2-260.2) | 35.9 (35.9-35.9) | 32.8 (32.8-32.9) | 20.3 |
 | | llama.cpp | 339.0 (338.2-339.8) | 37.0 (33.2-37.2) | 35.8 (26.7-36.8) | 1.0 |
 | | **ratio** (median / best) | 0.71 / 0.77 | 0.97 / 0.97 | 0.92 / 0.89 | |
-| Muse 1.5 Q6_K | rustmlx | 211.9 (171.9-235.8) | 26.7 (25.6-27.1) | 25.3 (22.3-25.6) | 28.1 |
+| Muse 1.5 Q6_K | rustymetal | 211.9 (171.9-235.8) | 26.7 (25.6-27.1) | 25.3 (22.3-25.6) | 28.1 |
 | | llama.cpp | 312.8 (302.8-317.4) | 26.9 (26.8-27.1) | 26.1 (19.5-26.4) | 1.0 |
 | | **ratio** (median / best) | 0.68 / 0.74 | 0.99 / 1.00 | 0.97 / 0.97 | |
-| Muse 1.5 Q8_0 | rustmlx | 198.6 (184.9-226.1) | 17.2 (6.8-22.1) | 12.5 (1.7-21.4) | 35.0 |
+| Muse 1.5 Q8_0 | rustymetal | 198.6 (184.9-226.1) | 17.2 (6.8-22.1) | 12.5 (1.7-21.4) | 35.0 |
 | | llama.cpp | 320.7 (289.3-326.5) | 23.0 (18.4-23.7) | 23.2 (21.6-23.4) | 1.0 |
 | | **ratio** (median / best) | 0.62 / 0.69 | 0.75 / 0.93 | 0.54 / 0.91 | |
 
@@ -100,7 +100,7 @@ informative; their KLD against the reference is. Not run: Q2_0 / PTQ1_0 files wi
 the loader refuses them, see QUANT_LAYOUT.md) and an NVFP4 file without `.scale` tensors
 (`qikp/Qwen3.5-0.8B-Base-NVFP4-GGUF`; llama.cpp refuses it too). The 8B Q2_0 g64 file was refused when the
 table was measured (Qwen3 `yarn` rope scaling); Qwen3 GGUF YaRN loads since `c4746d58` ([FP_CONTRACT_ROPE.md](FP_CONTRACT_ROPE.md)). Speed: decode and prefill of the Qwen3-8B NVFP4 file, one run each, f16 K/V for
-llama.cpp and bf16 for rustmlx (the F16 store needs f32 activations); the 2-bit and 1-bit files were not timed on real models, only as matvecs
+llama.cpp and bf16 for rustymetal (the F16 store needs f32 activations); the 2-bit and 1-bit files were not timed on real models, only as matvecs
 (QUANT_LAYOUT.md).
 
 ## What the matrix shows

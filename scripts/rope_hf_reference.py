@@ -2,11 +2,11 @@
 """RoPE scaling reference fixtures from Hugging Face transformers (dev-only; never a dependency).
 
 HF's `ROPE_INIT_FUNCTIONS` (modeling_rope_utils.py) are the published definitions of the
-`rope_type`s rustmlx resolves (docs/FP_CONTRACT_ROPE.md). For each case this records, from HF:
+`rope_type`s rustymetal resolves (docs/FP_CONTRACT_ROPE.md). For each case this records, from HF:
 
 - `inv_freq_f32`, `attention_factor`: the functions as shipped (they compute in float32);
 - `inv_freq_f64`: the same functions with torch's float32 dtypes patched to float64, i.e. the
-  formulas themselves, which rustmlx evaluates in f64 with owned exp/ln (so agreement is to a
+  formulas themselves, which rustymetal evaluates in f64 with owned exp/ln (so agreement is to a
   few f64 ulps, not bits);
 - `cos_f32`, `sin_f32` at a few positions: HF's rotary embedding forward (f32 angles), for the
   agreement report only.
@@ -15,9 +15,9 @@ Setup (a throwaway venv outside the repo; CPU torch):
 
     python3 -m venv /tmp/ropevenv && /tmp/ropevenv/bin/pip install torch transformers
 
-Run (writes the fixture rustmlx/tests/rope.rs reads):
+Run (writes the fixture rustymetal/tests/rope.rs reads):
 
-    /tmp/ropevenv/bin/python scripts/rope_hf_reference.py crates/rustmlx/tests/fixtures/rope_hf.json
+    /tmp/ropevenv/bin/python scripts/rope_hf_reference.py crates/rustymetal/tests/fixtures/rope_hf.json
 
 Numbers are written with repr() (shortest round-trip decimal of the f64; f32 values are exact
 in f64).
@@ -31,7 +31,7 @@ from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 POSITIONS = [0, 1, 7, 100, 4095, 32767]
 
-# Each case is a text config as rustmlx reads it (head_dim, max_position_embeddings,
+# Each case is a text config as rustymetal reads it (head_dim, max_position_embeddings,
 # rope_theta / rope_parameters, partial_rotary_factor), plus the sequence length for dynamic.
 CASES = [
     ("linear_x4", {"head_dim": 128, "max_position_embeddings": 16384,
@@ -99,7 +99,7 @@ def tables(inv, att):
 
 
 def main():
-    out = sys.argv[1] if len(sys.argv) > 1 else "crates/rustmlx/tests/fixtures/rope_hf.json"
+    out = sys.argv[1] if len(sys.argv) > 1 else "crates/rustymetal/tests/fixtures/rope_hf.json"
     torch.set_num_threads(1)
     cases = []
     for name, text, seq_len in CASES:

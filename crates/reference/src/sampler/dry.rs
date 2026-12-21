@@ -15,7 +15,7 @@ const FLOAT_MAX_LOG: f32 = 88.722_83;
 
 /// Precomputed vocabulary tables for DRY sequence breakers.
 ///
-/// Built once per tokenizer + breaker list (`rustmlx::random::dry_breakers_from_tokenizer`), so
+/// Built once per tokenizer + breaker list (`rustymetal::random::dry_breakers_from_tokenizer`), so
 /// per-token sampling performs zero string decoding or tokenization.
 #[derive(Clone, Debug, Default)]
 pub struct DryBreakers {

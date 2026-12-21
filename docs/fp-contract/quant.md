@@ -77,7 +77,7 @@ chain with f32 weights.
   (`examples/qmm_quality`; docs/PERFORMANCE.md, "Performance analysis", split-K round): the f32 accumulator's
   mean error fell from about 1e-3 to about 1e-7 of the outputs' RMS, and the stored bf16 outputs' from
   1.2-1.7e-3 to 0.9-1.1e-3 (the floor of rounding the exact value to bf16).
-- Evidence: `rustmlx/tests/quant.rs`, `gguf_quant/`, `moe_ops.rs` (GPU == CPU == the unfused graph above
+- Evidence: `rustymetal/tests/quant.rs`, `gguf_quant/`, `moe_ops.rs` (GPU == CPU == the unfused graph above
   == an independent host oracle, for every format in f32/f16/bf16; decode and prefill shapes, M = 16 and 17,
   K a multiple of S, K not a multiple of S, K < S; batched and strided x), the model, LoRA and MoE tests
   (cached decode == prefill, batched == single). Mutants caught: the merge-step kill matrix
@@ -95,14 +95,14 @@ chain with f32 weights.
   `fma(scale, q, bias)` in 256-element segment chains folded in order, one rounding to x's dtype. (Before
   v2 it was `matmul(x, dequantize(w).T)`, one chain over the rounded weights.) This gives MLX *format*
   compatibility, not MLX bit compatibility. `dequantize` itself still rounds: `R(fma(scale, q, bias))`.
-- `rustmlx::quantize` (host side, deterministic, uses only `ops`): bias = group min, scale = (max - min) /
+- `rustymetal::quantize` (host side, deterministic, uses only `ops`): bias = group min, scale = (max - min) /
   (2^bits - 1) (1 for a constant group), both rounded to the dtype; then `q = clamp(rint((w - bias) / scale))`
   using the rounded parameters. Non-finite weights, and groups whose range or rounded parameters are not
   finite in the dtype, are rejected. Round-trip error is at most half a step (`s/2`) for f32. For f16/bf16
   it is at most `s/2 + (2^bits - 1)·|range/(2^bits - 1) - s| + |min - b|` (clamping after the scale and
   bias are rounded) plus the final rounding of the result to the dtype. For 8-bit bf16 that is about one
   step, not half (measured 0.8 on uniform data).
-- Evidence: `rustmlx/tests/quant.rs`, and `reference::quant` tests for the bound in each dtype. In 3 dtypes × {4, 8} bits × {32, 64, 128} groups × decode and prefill
+- Evidence: `rustymetal/tests/quant.rs`, and `reference::quant` tests for the bound in each dtype. In 3 dtypes × {4, 8} bits × {32, 64, 128} groups × decode and prefill
   shapes, dequantize equals the reference oracle and fused equals unfused on both streams, plus batched
   inputs. A two-rounding dequant (`s*q + b`) is detected. Since the fused and unfused kernels share the
   dequant helper, the oracle and CPU-stream comparisons are what guard the formula.
@@ -119,7 +119,7 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
 **Our reference defines the bits**; agreement with llama.cpp is a reported bound.
 
 - **Blocks (GGUF, little-endian, packed, no padding).** A GGUF tensor with `ne = [K, N]` (K innermost) is N
-  rows of K/QK blocks each, rows back to back; in rustmlx shape order it is `[N, K]` (the last axis is the
+  rows of K/QK blocks each, rows back to back; in rustymetal shape order it is `[N, K]` (the last axis is the
   quantised one, K a multiple of QK).
   - **Q8_0**: QK = 32, 34 bytes: `d` (f16), then `qs[32]` (int8, two's complement). Element `i` of the block
     is `qs[i]`.
@@ -323,13 +323,13 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   same model, 4 prompts each (3 raw ChatML, 1 plain; `generate --raw --add-special`): 43 of 44 greedy
   20-token continuations equal `llama-simple`'s byte for byte; the other (Q2_K, first prompt) diverges at
   its 8th token, and there `llama-simple` on that file's F32 copy gives exactly our continuation.
-- Evidence: `rustmlx/tests/gguf_quant/`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
+- Evidence: `rustymetal/tests/gguf_quant/`. GPU == CPU bits for dequantize, the matvec and the tiled matmul, in f32,
   f16 and bf16, on random blocks and adversarial ones (subnormal, ±0, ±inf and NaN `d`/`dmin`; q = -128 and
   127; 6-bit scale/min extremes 0 and 63 in every sub-block slot; Q6_K scales -128, 127, 0, -1 and q = 0,
   63); the reference against an independent
   decoder of the raw bytes written in the test and against hand-worked blocks; `gguf_matmul` == the unfused
-  graph; the x-gradient. Real tensors (ignored tests, `RUSTMLX_GGUF`, `RUSTMLX_GGUF_Q4K`, and optionally
-  `RUSTMLX_GGUF_F32`/`RUSTMLX_GGUF_Q4K_F32` for the llama.cpp comparison): finite dequant, matvec and tiled matmul ==
+  graph; the x-gradient. Real tensors (ignored tests, `RUSTYMETAL_GGUF`, `RUSTYMETAL_GGUF_Q4K`, and optionally
+  `RUSTYMETAL_GGUF_F32`/`RUSTYMETAL_GGUF_Q4K_F32` for the llama.cpp comparison): finite dequant, matvec and tiled matmul ==
   the unfused segmented graph bit for bit. Mutants caught: Q8_0 product rounded to f16 (kernel; and reference), q read
   unsigned; Q4_K `d·sc` rounded to half (kernel), min high bits from the wrong byte, `d·(sc·q - m1/d)`
   (reference); the matvec chain or a tiled K walk reordered. The equivalent form `fma(d1, q, -m1)` passes,
@@ -344,7 +344,7 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   0x00 or 0xff, or a mix of 0x00/0xff/0x0f/0xf0, with the special `d`/`dmin`/`m` values above); a
   hand-worked block per type (Q4_1's with an add that rounds); the x-gradient; `tests/gguf/`: a D = 256
   Qwen3 and Llama model using all 12 types equals its dequantised dense twin on both streams; the
-  ignored `real_mixed_files` (`RUSTMLX_GGUF_MIX`, quantised=F32 file pairs) for the counts above. Mutants
+  ignored `real_mixed_files` (`RUSTYMETAL_GGUF_MIX`, quantised=F32 file pairs) for the counts above. Mutants
   caught (20; each by the decoder test, most also by the matmul and gradient tests): Q5_K high-bit word
   shift (kernel), fifth bit weighted 8 (reference), high bit of sub-block j^1 (repack); Q3_K hmask sign
   swapped and `s - 31` (kernel), `high2` shift by 2(i mod 4) (reference); Q2_K scale/min nibbles swapped

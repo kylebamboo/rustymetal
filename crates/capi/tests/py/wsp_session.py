@@ -1,5 +1,5 @@
 import sys
-import rustmlx as rx
+import rustymetal as rx
 
 
 def forward_bits(model: rx.LlamaModel, toks: list[int]) -> list[int]:
@@ -54,7 +54,7 @@ def main() -> None:
         try:
             sess.generate_greedy(prompt, max_new_tokens=4)
             raise AssertionError("expected budget exhaustion")
-        except rx.RustMlxError as exc:
+        except rx.RustyMetalError as exc:
             assert exc.status == 7, f"expected status 7, got {exc.status}"
             assert "forward budget exhausted" in exc.message
 

@@ -1,5 +1,5 @@
 // GGUF block quantisation (Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL,
-// IQ4_XS) over rustmlx's aligned planes. Twin of crates/reference/src/gguf.rs; see
+// IQ4_XS) over rustymetal's aligned planes. Twin of crates/reference/src/gguf.rs; see
 // docs/FP_CONTRACT.md "GGUF quantisation".
 //   Q8_0: w = R(d * q)
 //   Q4_0: w = R((q - 8) * d);  Q5_0: w = R((q - 16) * d);  Q4_1, Q5_1: w = R(q * d + m)

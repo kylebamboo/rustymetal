@@ -1,10 +1,10 @@
 # Floating-Point Contract: Weight-Space Patching (WSP) Probes, Guards & Edit Sessions
 
-This document pins the floating-point semantics for `rustmlx::steer` WSP probes
+This document pins the floating-point semantics for `rustymetal::steer` WSP probes
 (`LlamaModel::attention_weights_at`, `LlamaModel::mlp_activations_at`, and Gemma 4
-`LlamaModel::pre_mlp_states_at`), the landed T0 acceptance guards in `rustmlx::wsp::guards`
+`LlamaModel::pre_mlp_states_at`), the landed T0 acceptance guards in `rustymetal::wsp::guards`
 (`80a7659db3e6`), and transactional `WeightEditSession`, `EditOp` rounding, and T0 `f64`
-differential locators in `rustmlx::wsp::{session, ops, locate, mutate}`.
+differential locators in `rustymetal::wsp::{session, ops, locate, mutate}`.
 
 ## 1. Execution Tier Invariant (Probes)
 
@@ -169,7 +169,7 @@ combine, post-FFN norms, remaining layers, and `lm_head`). `Mixer::Linear` layer
 
 ## 6. Landed `wsp::guards` T0 Acceptance Guards (`80a7659db3e6`)
 
-`crates/rustmlx/src/wsp/guards.rs` runs strictly on host `f64` (**T0 across machines**): zero
+`crates/rustymetal/src/wsp/guards.rs` runs strictly on host `f64` (**T0 across machines**): zero
 platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_f64, ln_f64}` and
 `reference::ops::sqrt_f64`, and fixed ascending index accumulation:
 
@@ -203,7 +203,7 @@ platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_
 
 ## 7. Verification & Test Suite
 
-Locked by `crates/rustmlx/tests/wsp_probes/` and `crates/rustmlx/tests/wsp_loop_detect.rs`:
+Locked by `crates/rustymetal/tests/wsp_probes/` and `crates/rustymetal/tests/wsp_loop_detect.rs`:
 - 0-ULP GPU == CPU (`to_bits()`) across F32/F16/BF16 on Dense, `FeedForward::Moe`, synthetic hybrid
   `Mixer::Linear`+`Attention` (`output_gate = true`), and synthetic Gemma 4 (Dense + Parallel MoE,
   SWA + global, `head_dim = 256/512`, `k_eq_v`, `down_exps_scale` / `layer_output_scale`).

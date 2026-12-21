@@ -1,4 +1,4 @@
-# Long-context benchmark: rustmlx vs llama.cpp
+# Long-context benchmark: rustymetal vs llama.cpp
 
 Large KV caches (8k to 128k tokens) on one model file, read by both engines: memory, prefill, decode at
 depth, retrieval, perplexity and bit-exactness. KV modes are defined in [inference.md](inference.md#long-context)
@@ -22,7 +22,7 @@ and [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes"; YaRN in [FP_CONTRACT_ROPE
   83.5 GB, so `check_memory`'s limit is 75.1 GB.
 - **llama.cpp:** Homebrew build 12977 (`1579b0254`, ggml 1.2.0), all layers on the GPU, measured
   2026-12-11/12. Its KV cache is f16 unless `-ctk/-ctv q8_0` is given; q8_0 needs `-fa 1`.
-- **rustmlx:** a quantised GGUF runs in f32 activations, so the default cache stores **f32** keys and
+- **rustymetal:** a quantised GGUF runs in f32 activations, so the default cache stores **f32** keys and
   values: twice llama.cpp's f16 bytes. Two code states were measured, and every table says which one a
   number comes from:
   - **R2** (the current numbers): main `1edbdb3` merged into this branch (`cef4cfd`), measured
@@ -42,17 +42,17 @@ and [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes"; YaRN in [FP_CONTRACT_ROPE
     during the runs.
   - Every number comes from a single run unless marked otherwise.
 - **Tools:** `examples/long_context.rs` (`bench`, `needle`, `exact`, `profile`), `examples/eval_ppl`,
-  `llama-bench`, `llama-completion` and `llama-perplexity`. To reproduce, set `RUSTMLX_GGUF` to the file
+  `llama-bench`, `llama-completion` and `llama-perplexity`. To reproduce, set `RUSTYMETAL_GGUF` to the file
   and run, e.g.:
 
 ```sh
-cargo build --release -p rustmlx --example long_context
-scripts/long_context_run.sh target/release/examples/long_context bench "$RUSTMLX_GGUF" 8192 16 --quant q8
-scripts/long_context_run.sh target/release/examples/long_context needle "$RUSTMLX_GGUF" wiki.test.raw 130000 \
+cargo build --release -p rustymetal --example long_context
+scripts/long_context_run.sh target/release/examples/long_context bench "$RUSTYMETAL_GGUF" 8192 16 --quant q8
+scripts/long_context_run.sh target/release/examples/long_context needle "$RUSTYMETAL_GGUF" wiki.test.raw 130000 \
     --yarn 4 --chunk 2048 --save-prompt needle_128k.txt
-scripts/long_context_run.sh llama-completion -m "$RUSTMLX_GGUF" -f needle_128k.txt -n 24 --temp 0 -c 131072 \
+scripts/long_context_run.sh llama-completion -m "$RUSTYMETAL_GGUF" -f needle_128k.txt -n 24 --temp 0 -c 131072 \
     -fa on --rope-scaling yarn --rope-scale 4 --yarn-orig-ctx 32768 -no-cnv --no-display-prompt
-scripts/long_context_run.sh llama-bench -m "$RUSTMLX_GGUF" -p 0 -n 128 -d 0,8192,32768,65536,131072 -fa 0,1
+scripts/long_context_run.sh llama-bench -m "$RUSTYMETAL_GGUF" -p 0 -n 128 -d 0,8192,32768,65536,131072 -fa 0,1
 ```
 
 ## Summary
@@ -90,7 +90,7 @@ scripts/long_context_run.sh llama-bench -m "$RUSTMLX_GGUF" -p 0 -n 128 -d 0,8192
 
 ## KV bytes
 
-| | rustmlx | llama.cpp |
+| | rustymetal | llama.cpp |
 |---|---|---|
 | full (default) | 294,912 B/token (f32: a quantised GGUF runs in f32 activations) | 147,456 B/token (f16) |
 | q8 | 82,944 B/token (MLX affine, 64-wide groups, f32 scale + bias) | 78,336 B/token (q8_0, `-ctk q8_0 -ctv q8_0 -fa 1`) |
@@ -204,7 +204,7 @@ re-measure on the final tile is pending.
 
 ### Profile of a 128k full-mode prefill (exact attention, YaRN)
 
-`long_context profile $RUSTMLX_GGUF 131072 2048 8 --yarn 4` feeds a synthetic 131,072-token prompt as
+`long_context profile $RUSTYMETAL_GGUF 131072 2048 8 --yarn 4` feeds a synthetic 131,072-token prompt as
 64 calls of 2048 tokens: the schedule `--chunk 2048` uses, and the same bits. It times every call. Eight
 evenly spaced calls also run with the per-kernel GPU profile. Two runs of the same command:
 - **before:** this branch at `166d9b6` (base `ec23999`), 2026-12-12 04:12. Total 5175 s (25 tok/s),
@@ -280,7 +280,7 @@ runs, 2026-12-11/12) ended the prompt with token 198 (`\n`) instead of our 271 (
 token is identical. The prompt files now carry one extra newline, and reruns with identical prompts are
 pending.
 
-| Prompt tokens | rustmlx (R2 unless marked) | llama.cpp (first runs, final token differed) |
+| Prompt tokens | rustymetal (R2 unless marked) | llama.cpp (first runs, final token differed) |
 |---|---|---|
 | 31,845 | `amber-falcon-7319`: exact (one call and chunk 2048), flash, q8; window 32k+4 q8 (R1; the window covers the whole prompt) | `amber-falcon-7319`: fa 0, fa 1, fa 1 q8_0 |
 | 63,887 (YaRN) | `amber-falcon-7319`: exact (one call and chunk 2048), flash, q8. Window 32k+4 (R1): `The secret passphrase for the archive is "Ironclad".` (needle evicted) | `amber-falcon-7319`: fa 0, fa 1, fa 1 q8_0 |
@@ -295,7 +295,7 @@ WikiText-2 test (`wiki.test.raw`, 299,079 tokens), llama-perplexity's method: no
 `-c` tokens, the second half of each scored. Ours: `eval_ppl -m ... -f wiki.test.raw -c N` (R2), exact
 attention, one call per chunk, f32. llama.cpp: `llama-perplexity -c N -fa on` (f16 KV).
 
-| Context | chunks | rustmlx | llama.cpp | difference | peak footprint (ours / llama) |
+| Context | chunks | rustymetal | llama.cpp | difference | peak footprint (ours / llama) |
 |---|---|---|---|---|---|
 | 8192 | 36 | 8.4321 ± 0.0636 | 8.4301 ± 0.0636 | +0.02% | 16.7 / 5.4 GB |
 | 32768 | 9 | 8.8345 ± 0.0664 | 8.8321 ± 0.0664 | +0.03% | 40.0 / 16.6 GB |

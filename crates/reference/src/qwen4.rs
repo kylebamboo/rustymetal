@@ -15,14 +15,14 @@ use crate::norm::{rms_norm_row, softmax_row};
 use crate::ops::{add, div, mul, rsqrt};
 use crate::reduce::tree;
 
-/// `x / (1 + exp(-x))` in f32 (twin of `rustmlx::linear::silu_f32`).
+/// `x / (1 + exp(-x))` in f32 (twin of `rustymetal::linear::silu_f32`).
 #[inline]
 pub fn silu_f32(x: f32) -> f32 {
     let d = binary(BinaryOp::Add, 1.0, unary(UnaryOp::Exp, unary(UnaryOp::Neg, x)));
     binary(BinaryOp::Div, x, d)
 }
 
-/// `1 / (1 + exp(-x))` in f32 (twin of `rustmlx::linear::sigmoid_f32`).
+/// `1 / (1 + exp(-x))` in f32 (twin of `rustymetal::linear::sigmoid_f32`).
 #[inline]
 pub fn sigmoid_f32(x: f32) -> f32 {
     let d = binary(BinaryOp::Add, 1.0, unary(UnaryOp::Exp, unary(UnaryOp::Neg, x)));

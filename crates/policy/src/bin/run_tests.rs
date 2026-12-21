@@ -51,7 +51,7 @@ fn json_str_field(line: &str, key: &str) -> Option<String> {
 fn lpt_weight(name: &str) -> u32 {
     match name {
         "lora" => 100,
-        "rustmlx" => 95,
+        "rustymetal" => 95,
         "kernels" | "fp_probe" => 90,
         "gguf_quant" | "fusion" | "kvcache" => 85,
         "kv_dtype" | "linear_attention" | "c_and_python_abi" => 80,

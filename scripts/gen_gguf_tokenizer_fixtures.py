@@ -4,7 +4,7 @@
 The oracle is the GGUF reference's own tokenizer (not a project dependency).
 Three outputs:
 
-1. crates/rustmlx/src/tokenizer/gguf_ref_tables.rs: which non-ASCII code points
+1. crates/rustymetal/src/tokenizer/gguf_ref_tables.rs: which non-ASCII code points
    the GGUF reference's pre-tokenizer treats as \\p{L}, \\p{N} and \\s. The GGUF reference classifies with
    its own Unicode tables (often an older Unicode than Hugging Face's Oniguruma), so they
    are measured from the binary: tokenizer-only GGUF files whose only merges are
@@ -31,8 +31,8 @@ Usage: python3 scripts/gen_gguf_tokenizer_fixtures.py [path/to/model.gguf]
 import json, os, random, struct, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FIX = os.path.join(ROOT, "crates/rustmlx/tests/fixtures")
-TABLES = os.path.join(ROOT, "crates/rustmlx/src/tokenizer/gguf_ref_tables.rs")
+FIX = os.path.join(ROOT, "crates/rustymetal/tests/fixtures")
+TABLES = os.path.join(ROOT, "crates/rustymetal/src/tokenizer/gguf_ref_tables.rs")
 BIN = os.environ.get("REF_TOKENIZE", "llama-tokenize")
 
 # ---- a minimal GGUF v3 writer ----------------------------------------------------------

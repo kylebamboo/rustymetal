@@ -11,7 +11,7 @@ records how PyYAML's `safe_load` types a corpus of scalars. The Rust side
 
 Usage (needs PyYAML and numpy; gguf-py from a GGUF reference checkout at 1579b02):
   python3 -m venv /tmp/v && /tmp/v/bin/pip install pyyaml numpy
-  PYTHONPATH=<reference checkout>/gguf-py /tmp/v/bin/python scripts/gen_hf_metadata_fixtures.py crates/rustmlx/tests/fixtures
+  PYTHONPATH=<reference checkout>/gguf-py /tmp/v/bin/python scripts/gen_hf_metadata_fixtures.py crates/rustymetal/tests/fixtures
 """
 import json, os, sys, tempfile
 from pathlib import Path

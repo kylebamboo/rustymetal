@@ -23,11 +23,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Override for the cache folder (tests, other machines). Must be named `com.apple.gpuarchiver`
 /// unless [`PRUNE_ENV`] is `1`.
-pub const DIR_ENV: &str = "RUSTMLX_GPU_CACHE_DIR";
+pub const DIR_ENV: &str = "RUSTYMETAL_GPU_CACHE_DIR";
 /// Explicit opt-in to prune an overridden folder that is not named `com.apple.gpuarchiver`.
-pub const PRUNE_ENV: &str = "RUSTMLX_GPU_CACHE_PRUNE";
+pub const PRUNE_ENV: &str = "RUSTYMETAL_GPU_CACHE_PRUNE";
 /// Override for the soft limit in GB (fractions allowed); the hard limit is twice this.
-pub const LIMIT_ENV: &str = "RUSTMLX_GPU_CACHE_LIMIT_GB";
+pub const LIMIT_ENV: &str = "RUSTYMETAL_GPU_CACHE_LIMIT_GB";
 const DEFAULT_SOFT_GB: f64 = 20.0;
 const PREFIX: &str = "gpuarchiver-";
 const CACHE_NAME: &str = "com.apple.gpuarchiver";
@@ -330,7 +330,7 @@ pub fn prune(cfg: &Config) -> Report {
         rep.failure = Some(format!(
             "GPU shader cache {} is {:.1} GB (hard limit {:.1} GB): {:.1} GB is in {PREFIX}* folders and {:.1} GB \
              in other entries this check never deletes. Left alone: {} folders written within the last {} min \
-             (something is still launching GPU processes there: test runs, agents, `rustmlx serve`, oracle \
+             (something is still launching GPU processes there: test runs, agents, `rustymetal serve`, oracle \
              launches; stop them and re-run `make lint`), {} too large to check, {} with unreadable entries, \
              {} no longer plain directories, {} failed removals.",
             cfg.dir.display(),

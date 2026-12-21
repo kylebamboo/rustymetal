@@ -280,7 +280,7 @@ $$x^{(i+1)} = \begin{cases}
   loader (§2.4) — satisfy `is_dense_float()`, are reported as `weight_kind_summary() == "bf16 dense"`
   (or `"f32 dense"`), and **are** accepted by `merge_into` / `merge_attached` and safetensors export
   (subject to the BF16 tolerance in [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md) §3).
-- `crates/rustmlx/tests/gemma4/main.rs` enforces 0-ULP `Device::Gpu == Device::Cpu == reference` forward
+- `crates/rustymetal/tests/gemma4/main.rs` enforces 0-ULP `Device::Gpu == Device::Cpu == reference` forward
   parity on both dense and parallel Dense+MoE `gemma4` GGUFs (including $d_i = 512$ global `k_eq_v`
   layers and $d_i = 256$ SWA layers past the window boundary), 0-ULP cache/chunk/decode invariance,
   0-ULP `Device::Gpu == Device::Cpu` QLoRA training + PEFT save/reload parity, `"gemma4"` BPE
@@ -288,7 +288,7 @@ $$x^{(i+1)} = \begin{cases}
   refusals (`shared_kv_layers > 0`, `embedding_length_per_layer_input > 0`, KV window/quant
   overrides).
 - **Zero-copy BF16 Gemma 4 safetensors invariants (tests):**
-  1. *8 GiB window cap:* `crates/rustmlx/src/filemap.rs` `tests::view_at_keeps_bfloat16_elements_in_u32_past_8_gib`
+  1. *8 GiB window cap:* `crates/rustymetal/src/filemap.rs` `tests::view_at_keeps_bfloat16_elements_in_u32_past_8_gib`
      asserts an offset past 8 GiB with `esize = 2` (BF16) still resolves `view_at` via `u32` element
      indexing.
   2. *Mapped `Separate` projections:* `tests/gemma4/safetensors.rs`
@@ -301,7 +301,7 @@ $$x^{(i+1)} = \begin{cases}
      `up.offset = gate.offset + I·D`) whose `GatherMatmul` forward + VJP `dx`/`dw` match a contiguous
      copy 0-ULP; `non_mapped_fused_bf16_experts_fall_back_to_contiguous_copies` asserts the
      non-mapped fallback copies with row-major strides and identical bits.
-  4. *`--low-mem` multi-shard residency:* `crates/rustmlx/tests/gemma4_zero_copy_memory.rs`
+  4. *`--low-mem` multi-shard residency:* `crates/rustymetal/tests/gemma4_zero_copy_memory.rs`
      `low_mem_multi_shard_bf16_gemma4_loads_with_zero_owned_weight_bytes` (own test binary, 256 MiB
      `alloc::set_max_cached_bytes` pool) loads a synthetic 2-shard BF16 checkpoint (dense + 4E MoE)
      with `weight_bytes_split() == (0, mapped)` (owned `== 0` for every BF16 weight), `alloc::owned_bytes()`
@@ -314,4 +314,4 @@ $$x^{(i+1)} = \begin{cases}
      `merge_attached` == `merge_into` logits bits, `B = 0` adapter identity, frozen base weights,
      and `Device::Gpu == Device::Cpu` merged logits bits. Loader refusal messages are covered by
      `gemma4_hf_loader_refuses_unsupported_configs_and_tensors`; the unmapped-file warning by
-     `crates/rustmlx/src/safetensors.rs` `tests::not_mapped_warning_names_the_file_and_says_copied`.
+     `crates/rustymetal/src/safetensors.rs` `tests::not_mapped_warning_names_the_file_and_says_copied`.

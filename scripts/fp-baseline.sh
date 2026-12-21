@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Collect FP-contract evidence on a (possibly rented) Apple-silicon Mac.
 #
-#   git clone https://github.com/kylebamboo/rustmlx.git && cd rustmlx
+#   git clone https://github.com/kylebamboo/rustymetal.git && cd rustymetal
 #   scripts/fp-baseline.sh            # fpcheck --full (~10 s after the build)
 #   scripts/fp-baseline.sh --tests    # also the GPU == CPU test suite (a few minutes)
 #
@@ -25,7 +25,7 @@ fi
 
 status=0
 echo "== fpcheck --full"
-cargo run --release -q -p kernels --bin fpcheck -- --full || status=$?
+cargo run --release -q -p rustymetal-kernels --bin fpcheck -- --full || status=$?
 
 logs=()
 if [[ "${1:-}" == "--tests" ]]; then
