@@ -1,31 +1,9 @@
-//! Text generation with a Llama-family model directory (config.json, tokenizer.json,
-//! *.safetensors; dense or MLX-quantised). Greedy by default; `--temperature T` (> 0) samples
-//! (docs/FP_CONTRACT.md "Sampling"), with optional `--top-k K`, `--top-p P` and `--seed N`
-//! (default 0). The same seed gives the same text on every run and on `--cpu`.
+//! Text generation CLI (`rustymetal generate`) for safetensors directories and GGUF files.
 //!
-//! cargo run --release -p rustymetal --example generate -- [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--fuse-adapter DIR] [--attn exact|flash] [--] <model-dir> "<prompt>" [max-tokens]
-//!
-//! By default the prompt is wrapped in a user turn of the model's chat format (ChatML for
-//! Qwen, header tokens for Llama 3 / Llama 4, or DeepSeek-R1-Distill `<｜User｜>`/`<｜Assistant｜>` +
-//! `<think>\n`, chosen by which special tokens the tokenizer has);
-//! `--raw` feeds it as is; `--add-special` applies the tokenizer's BOS/EOS rules (as the GGUF reference's
-//! simple example does, e.g. a GGUF with `add_eos_token`). The model is a directory or a `.gguf`
-//! file. Arguments after `--` are never read as flags. `--adapter DIR` applies a LoRA adapter
-//! saved in PEFT's layout (e.g. by the `lora_train` example); `--fuse-adapter DIR` loads one and
-//! merges it into the dense float weights at load (`load_into` then `merge_attached`, keeping
-//! each dtype; refuses quantised bases; not with `--adapter` or `--mtp`). `--attn flash` selects the opt-in
-//! flash attention (docs/FP_CONTRACT.md, "Flash attention (opt-in)"): a different numerical
-//! definition from the default `exact` attention, so its text may differ.
-//!
-//! KV cache modes (docs/inference.md "Long context"; each mode other than the default is a
-//! different model, docs/FP_CONTRACT.md "KV cache modes"): `--kv-window N` keeps the last N
-//! positions visible (plus `--kv-sinks S` first positions), in bounded memory; `--kv-quant q8`
-//! stores keys and values 8-bit (`q4`: an experiment; `none`, the default: unquantised);
-//! `--kv-dtype bf16|f16|f32` is the K/V store of an f32-activation model (GGUF): bf16 by default
-//! (docs/FP_CONTRACT_KV_DTYPE.md; `f32` restores the f32 cache; a 16-bit store not with
-//! `--kv-quant`); `--prefill-chunk N` feeds long prompts N tokens at a time (bounded activation
-//! memory). Before generating, the peak KV memory for the prompt plus max-tokens is estimated,
-//! and a context that would not fit is refused.
+//! Supports chat-template rendering, full sampler chain (`--temperature`, `--top-k`/`--top-p`,
+//! DRY, XTC, Mirostat v2, `--seed`), LoRA adapters (`--adapter` / `--fuse-adapter`), KV modes
+//! (`--kv-window`, `--kv-sinks`, `--kv-quant`, `--kv-dtype`, `--prefill-chunk`), and lossless
+//! speculative decoding (`--mtp`, `--mtp-min-accept`, `--draft-model`). See `HELP` / `docs/CLI_REFERENCE.md`.
 
 use rustymetal::kvcache::KvCacheConfig;
 use rustymetal::nn::LlamaModel;
@@ -95,6 +73,8 @@ adapter, attention & long-context KV options:
   --mtp[=K], --mtp K               MTP lossless speculative decoding (Qwen4, DeepSeek2 / GLM, GLM-5; K=1..3;
                                    0 disables; the DeepSeek2 / GLM / GLM-5 head is loaded only with K > 0;
                                    K > 0 is refused with --adapter, --fuse-adapter, or --draft-model)
+  --mtp-min-accept P               Rolling EMA acceptance threshold below which adaptive MTP backs off
+                                   to periodic one-token re-probing (range [0, 1], default: 0.12)
   --draft-model PATH               Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
                                    (full sampler chain; same tokens as without it for a given --seed)
   --draft-k K                      Max draft tokens per speculative step (1..=7, default: 4)
@@ -139,6 +119,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut attn: Option<rustymetal::AttnImpl> = None;
     let mut matmul = rustymetal::MatmulImpl::Exact;
     let mut mtp_draft_k: Option<usize> = None;
+    let mut mtp_min_accept: f32 = rustymetal::mtp::DEFAULT_MTP_MIN_ACCEPT;
     let mut draft_model_path: Option<String> = None;
     let mut draft_k: usize = 4;
     let mut use_jinja = true;
@@ -232,6 +213,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--attn" => attn = Some(value.parse().unwrap_or_else(|_| bad("exact or flash"))),
                 "--matmul" => matmul = value.parse().unwrap_or_else(|_| bad("exact or split-k")),
                 "--mtp" => mtp_draft_k = Some(value.parse().ok().filter(|k| *k <= 3).unwrap_or_else(|| bad("0, 1, 2, or 3"))),
+                "--mtp-min-accept" => {
+                    mtp_min_accept = value.parse().unwrap_or_else(|_| bad("a probability in [0, 1]"));
+                    if !(0.0..=1.0).contains(&mtp_min_accept) {
+                        bad("a probability in [0, 1]");
+                    }
+                }
                 "--draft-model" => draft_model_path = Some(value),
                 "--draft-k" => {
                     draft_k = value.parse().unwrap_or_else(|_| bad("an integer in 1..=7"));
@@ -585,7 +572,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         ) {
             (Some(k), Some(mtp)) => {
                 let mut mtp_state = mtp.new_state(kv);
-                let (toks, acc, prop) = mtp.generate_with_sampler_in(
+                let (toks, acc, prop) = mtp.generate_with_sampler_min_accept_in(
                     &model,
                     &mut cache,
                     &mut mtp_state,
@@ -596,6 +583,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     &mut sampler_state,
                     Key::new(seed),
                     k,
+                    mtp_min_accept,
                     &mut on_tok,
                 )?;
                 (toks, acc, prop, mtp.label())

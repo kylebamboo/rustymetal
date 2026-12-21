@@ -397,6 +397,7 @@ pub(super) fn step_slot(
     allow_spec_lookup: bool,
     mtp_draft_k: usize,
     mtp_draft_p_min: f32,
+    mtp_min_accept: f32,
     spec: &super::spec::SpecCtx<'_>,
     radix: &mut RadixPrefixCache,
     clock: u64,
@@ -548,7 +549,7 @@ pub(super) fn step_slot(
     // Lossless `0-ULP` MTP speculative verification (Qwen4, DeepSeek2 / GLM, GLM-5).
     if allow_spec_lookup
         && let Some(done) = mtp_step::mtp_verify_step(
-            model, tok, stop_ids, vocab_trie, mtp_draft_k, mtp_draft_p_min, mtp_head, rem_budget, slot, act, sampled,
+            model, tok, stop_ids, vocab_trie, mtp_draft_k, mtp_draft_p_min, mtp_min_accept, mtp_head, rem_budget, slot, act, sampled,
         )?
     {
         return Ok(done);

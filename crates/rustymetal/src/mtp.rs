@@ -13,12 +13,15 @@ mod weights;
 pub(crate) use weights::{ffn as ffn_arrays, glm5_trunk_arrays, head_arrays, lin as lin_arrays, norm as norm_arrays, proj as proj_arrays, query as query_arrays};
 
 pub use cascade::CascadeMeta;
-pub use policy::{DraftPolicy, MTP_REPROBE_INTERVAL, MtpRequestStats, adaptive_single_mtp_k};
+pub use policy::{
+    DEFAULT_MTP_MIN_ACCEPT, DraftPolicy, MTP_REPROBE_INTERVAL, MtpRequestStats,
+    adaptive_single_mtp_k, adaptive_single_mtp_k_with_min_accept,
+};
 
 use crate::deepseek2::{DEEPSEEK2_MTP_DEFAULT_K, DeepSeek2MtpHead, DeepSeek2MtpState};
 use crate::glm5::{GLM5_MTP_DEFAULT_K, Glm5MtpHead, Glm5MtpState};
 use crate::grammar::{DraftMaskPlan, GrammarDraftProbe, VocabByteTrie};
-use crate::kvcache::{KvCache, KvCacheConfig};
+use crate::kvcache::KvCacheConfig;
 use crate::nn::LlamaModel;
 use crate::qwen4::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
 use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain_f32_in_place};
@@ -540,53 +543,7 @@ impl<'a> MtpHeadRef<'a> {
         }
     }
 
-    /// Unified `0-ULP` lossless MTP speculative generation loop for any supported MTP head.
-    ///
-    /// Returns `(generated_tokens, accepted_draft_tokens, proposed_draft_tokens)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn generate_with_sampler_in(
-        self,
-        model: &LlamaModel,
-        cache: &mut KvCache,
-        mtp_state: &mut MtpState,
-        prompt: &[u32],
-        max_new: usize,
-        stop_ids: &[u32],
-        params: &SamplerChainParams,
-        sampler_state: &mut SamplerState,
-        seed_key: Key,
-        draft_k: usize,
-        on_token: &mut impl FnMut(u32),
-    ) -> Result<(Vec<u32>, usize, usize)> {
-        match (self, mtp_state) {
-            (Self::Qwen4(h), MtpState::Qwen4(s)) => h.generate_with_sampler_in(
-                model,
-                cache,
-                s,
-                prompt,
-                max_new,
-                stop_ids,
-                params,
-                sampler_state,
-                seed_key,
-                draft_k,
-                on_token,
-            ),
-            (head, state) => head.generate_generic_with_sampler_in(
-                model,
-                cache,
-                state,
-                prompt,
-                max_new,
-                stop_ids,
-                params,
-                sampler_state,
-                seed_key,
-                draft_k,
-                on_token,
-            ),
-        }
-    }
+    // `generate_with_sampler_in` / `generate_with_sampler_min_accept_in` live in `mtp/generate.rs`.
 }
 
 /// Shared prefill-chunk advance: with `prev_last_h` (the hidden at the position before the chunk)

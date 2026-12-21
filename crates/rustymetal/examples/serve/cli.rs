@@ -57,6 +57,8 @@ adapter, attention & KV cache options:
                                    (default: 3; --no-mtp or --mtp 0 disables and skips loading the head)
   --mtp-p-min P                    Stop an MTP draft before a token whose top-1 probability is below P
                                    (default: 0.0, off; 0.35 is a starting value; single-slot path)
+  --mtp-min-accept P               Rolling EMA acceptance threshold below which single-slot MTP backs off
+                                   to periodic one-token re-probing (range [0, 1], default: 0.12)
   --mmproj PATH                    Vision projector GGUF (qwen3vl_merger for Qwen4, gemma4v for Gemma 4,
                                    muse-glimmer-1.5 for Muse Glimmer 1.5, pixtral for Mistral Small 4):
                                    image input via OpenAI image_url data: URIs (docs/VISION.md);

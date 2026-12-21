@@ -208,6 +208,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--mtp-p-min" => {
                     cfg.mtp_draft_p_min = val.parse().unwrap_or_else(|_| bad("a probability in [0, 1]"))
                 }
+                "--mtp-min-accept" => {
+                    cfg.mtp_min_accept = val.parse().unwrap_or_else(|_| bad("a probability in [0, 1]"));
+                    if !(0.0..=1.0).contains(&cfg.mtp_min_accept) {
+                        bad("a probability in [0, 1]");
+                    }
+                }
                 "--spec-ngram-n-min" => cfg.spec.ngram_n_min = val.parse().unwrap_or_else(|_| bad("a positive integer")),
                 "--spec-ngram-n-max" => cfg.spec.ngram_n_max = val.parse().unwrap_or_else(|_| bad("a positive integer")),
                 "--spec-ngram-draft-max" => {
