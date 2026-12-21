@@ -1,13 +1,97 @@
 //! Generic `0-ULP` lossless MTP speculative generation loop for non-Qwen4 MTP heads
 //! (`DeepSeek2`, `Glm5Next`).
 
-use super::{MtpHeadRef, MtpRequestStats, MtpState};
+use super::{DEFAULT_MTP_MIN_ACCEPT, MtpHeadRef, MtpRequestStats, MtpState};
 use crate::kvcache::KvCache;
 use crate::nn::LlamaModel;
 use crate::random::{Key, SamplerChainParams, SamplerState};
 use crate::{Array, Error, Result};
 
 impl MtpHeadRef<'_> {
+    /// Returns `(generated_tokens, accepted_draft_tokens, proposed_draft_tokens)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampler_in(
+        self,
+        model: &LlamaModel,
+        cache: &mut KvCache,
+        mtp_state: &mut MtpState,
+        prompt: &[u32],
+        max_new: usize,
+        stop_ids: &[u32],
+        params: &SamplerChainParams,
+        sampler_state: &mut SamplerState,
+        seed_key: Key,
+        draft_k: usize,
+        on_token: &mut impl FnMut(u32),
+    ) -> Result<(Vec<u32>, usize, usize)> {
+        self.generate_with_sampler_min_accept_in(
+            model,
+            cache,
+            mtp_state,
+            prompt,
+            max_new,
+            stop_ids,
+            params,
+            sampler_state,
+            seed_key,
+            draft_k,
+            DEFAULT_MTP_MIN_ACCEPT,
+            on_token,
+        )
+    }
+
+    /// As [`Self::generate_with_sampler_in`], with an explicit adaptive-backoff acceptance-rate
+    /// threshold `mtp_min_accept` in `[0, 1]` (`--mtp-min-accept`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampler_min_accept_in(
+        self,
+        model: &LlamaModel,
+        cache: &mut KvCache,
+        mtp_state: &mut MtpState,
+        prompt: &[u32],
+        max_new: usize,
+        stop_ids: &[u32],
+        params: &SamplerChainParams,
+        sampler_state: &mut SamplerState,
+        seed_key: Key,
+        draft_k: usize,
+        mtp_min_accept: f32,
+        on_token: &mut impl FnMut(u32),
+    ) -> Result<(Vec<u32>, usize, usize)> {
+        if !(0.0..=1.0).contains(&mtp_min_accept) {
+            return Err(Error::InvalidArgument("--mtp-min-accept must be in [0, 1]".into()));
+        }
+        match (self, mtp_state) {
+            (Self::Qwen4(h), MtpState::Qwen4(s)) => h.generate_with_sampler_in(
+                model,
+                cache,
+                s,
+                prompt,
+                max_new,
+                stop_ids,
+                params,
+                sampler_state,
+                seed_key,
+                draft_k,
+                on_token,
+            ),
+            (head, state) => head.generate_generic_with_sampler_in(
+                model,
+                cache,
+                state,
+                prompt,
+                max_new,
+                stop_ids,
+                params,
+                sampler_state,
+                seed_key,
+                draft_k,
+                mtp_min_accept,
+                on_token,
+            ),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn generate_generic_with_sampler_in(
         self,
@@ -21,6 +105,7 @@ impl MtpHeadRef<'_> {
         sampler_state: &mut SamplerState,
         seed_key: Key,
         draft_k: usize,
+        mtp_min_accept: f32,
         on_token: &mut impl FnMut(u32),
     ) -> Result<(Vec<u32>, usize, usize)> {
         params.validate().map_err(Error::InvalidArgument)?;
@@ -117,7 +202,10 @@ impl MtpHeadRef<'_> {
                     .config()
                     .chunk()
                     .map_or(effective_k, |c| c.saturating_sub(1));
-                let kd = stats.adaptive_k(effective_k).min(rem.saturating_sub(1)).min(chunk_cap);
+                let kd = stats
+                    .adaptive_k_with_min_accept(effective_k, mtp_min_accept)
+                    .min(rem.saturating_sub(1))
+                    .min(chunk_cap);
 
                 if kd == 0 {
                     stats.note_undrafted_token();

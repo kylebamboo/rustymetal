@@ -159,6 +159,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--f32-residual" => "f32_residual",
         "--mtp" | "--no-mtp" => "mtp_draft_k",
         "--mtp-p-min" => "mtp_draft_p_min",
+        "--mtp-min-accept" => "mtp_min_accept",
         "--lora" | "--adapter" | "--lora-scaled" => "lora",
         _ => return None,
     })
@@ -322,6 +323,9 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json) -> Result<()> {
     }
     if let Some(v) = opt_f32(obj, "mtp_draft_p_min")? {
         entry.serve.mtp_draft_p_min = v;
+    }
+    if let Some(v) = opt_f32(obj, "mtp_min_accept")? {
+        entry.serve.mtp_min_accept = v;
     }
     if let Some(arr) = obj.get("lora").and_then(Json::as_array) {
         entry.serve.lora.clear();
@@ -545,5 +549,49 @@ mod tests {
         let err = check_models_config_cli_flags(["--prefill-time-budget-ms", "--ctx-size"]).unwrap_err().to_string();
         assert!(err.contains("--ctx-size (set \"ctx_size\""), "{err}");
         assert!(!err.contains("--prefill-time-budget-ms ("), "refused list must not name it: {err}");
+    }
+
+    #[test]
+    fn mtp_min_accept_validation_and_json_parsing() {
+        assert_eq!(ServeConfig::default().mtp_min_accept, crate::mtp::DEFAULT_MTP_MIN_ACCEPT);
+        assert!(ServeConfig { mtp_min_accept: 0.0, ..ServeConfig::default() }.validate().is_ok());
+        assert!(ServeConfig { mtp_min_accept: 0.12, ..ServeConfig::default() }.validate().is_ok());
+        assert!(ServeConfig { mtp_min_accept: 1.0, ..ServeConfig::default() }.validate().is_ok());
+        for bad in [-0.01f32, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = ServeConfig { mtp_min_accept: bad, ..ServeConfig::default() }
+                .validate()
+                .unwrap_err();
+            assert!(
+                matches!(err, crate::Error::InvalidArgument(ref m) if m == "--mtp-min-accept must be in [0, 1]"),
+                "expected pinned InvalidArgument for {bad}, got {err:?}"
+            );
+        }
+
+        let cfg = parse_router_config_json(
+            r#"{
+                "defaults": { "mtp_min_accept": 0.25 },
+                "models": [
+                    { "alias": "a", "path": "/tmp/a.gguf" },
+                    { "alias": "b", "path": "/tmp/b.gguf", "mtp_min_accept": 0.5 }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.models[0].serve.mtp_min_accept, 0.25);
+        assert_eq!(cfg.models[1].serve.mtp_min_accept, 0.5);
+
+        for bad_json in ["-0.1", "1.5", "\"0.5\"", "true"] {
+            let text = format!(
+                r#"{{ "models": [ {{ "alias": "a", "path": "/tmp/a.gguf", "mtp_min_accept": {bad_json} }} ] }}"#
+            );
+            let err = parse_router_config_json(&text).unwrap_err();
+            assert!(matches!(err, crate::Error::InvalidArgument(_)), "{bad_json}: {err:?}");
+        }
+
+        let err = check_models_config_cli_flags(["--mtp-min-accept"]).unwrap_err().to_string();
+        assert!(
+            err.contains("--mtp-min-accept (set \"mtp_min_accept\" in the file, per model or under \"defaults\")"),
+            "{err}"
+        );
     }
 }

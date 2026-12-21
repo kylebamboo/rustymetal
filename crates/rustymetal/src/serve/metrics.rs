@@ -20,6 +20,7 @@ pub struct ServeMetrics {
     requests_completed: AtomicU64,
     mtp_drafted: AtomicU64,
     mtp_accepted: AtomicU64,
+    mtp_draft_steps: AtomicU64,
     ttft_us_sum: AtomicU64,
     ttft_count: AtomicU64,
     ttft_last_us: AtomicU64,
@@ -51,6 +52,10 @@ pub struct ModelMetricsSnapshot {
     pub ttft_last_ms: f64,
     pub drafted: u64,
     pub accepted: u64,
+    pub mtp_drafted: u64,
+    pub mtp_accepted: u64,
+    pub mtp_draft_steps: u64,
+    pub mtp_avg_accept_len: f64,
 }
 
 impl ServeMetrics {
@@ -77,6 +82,13 @@ impl ServeMetrics {
         self.model_failures.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Fold one request's MTP counters (`proposed`, `accepted`, `draft_steps`) into the server totals.
+    pub(super) fn record_mtp_stats(&self, stats: &crate::mtp::MtpRequestStats) {
+        self.mtp_drafted.fetch_add(stats.proposed as u64, Ordering::Relaxed);
+        self.mtp_accepted.fetch_add(stats.accepted as u64, Ordering::Relaxed);
+        self.mtp_draft_steps.fetch_add(stats.draft_steps as u64, Ordering::Relaxed);
+    }
+
     /// Fold a finished request's prompt/generation token counts, timings, TTFT and MTP stats.
     pub(super) fn record_completion(&self, act: &ActiveJob) {
         let prompt = act.job.prompt_tokens.len().saturating_sub(act.reused_tokens) as u64;
@@ -90,8 +102,7 @@ impl ServeMetrics {
         self.predicted_tokens.fetch_add(act.completion_tokens as u64, Ordering::Relaxed);
         self.predicted_us.fetch_add(clamp(gen_us), Ordering::Relaxed);
         self.requests_completed.fetch_add(1, Ordering::Relaxed);
-        self.mtp_drafted.fetch_add(act.mtp_stats.proposed as u64, Ordering::Relaxed);
-        self.mtp_accepted.fetch_add(act.mtp_stats.accepted as u64, Ordering::Relaxed);
+        self.record_mtp_stats(&act.mtp_stats);
         if let Some(t_first) = act.first_token_at.or(act.prefill_done_at) {
             let ttft_us = clamp(t_first.saturating_duration_since(act.enqueued_at).as_micros());
             self.ttft_us_sum.fetch_add(ttft_us, Ordering::Relaxed);
@@ -111,8 +122,16 @@ impl ServeMetrics {
         let (pt, ps) = (ld(&self.prompt_tokens), secs(&self.prompt_us));
         let (gt, gs) = (ld(&self.predicted_tokens), secs(&self.predicted_us));
         let spec = sched.spec_counters();
-        let drafted = ld(&self.mtp_drafted) + spec.draft_model.drafted + spec.ngram.drafted;
-        let accepted = ld(&self.mtp_accepted) + spec.draft_model.accepted + spec.ngram.accepted;
+        let mtp_drafted = ld(&self.mtp_drafted);
+        let mtp_accepted = ld(&self.mtp_accepted);
+        let mtp_draft_steps = ld(&self.mtp_draft_steps);
+        let mtp_avg_accept_len = if mtp_draft_steps > 0 {
+            1.0 + mtp_accepted as f64 / mtp_draft_steps as f64
+        } else {
+            0.0
+        };
+        let drafted = mtp_drafted + spec.draft_model.drafted + spec.ngram.drafted;
+        let accepted = mtp_accepted + spec.draft_model.accepted + spec.ngram.accepted;
         let ttft_count = ld(&self.ttft_count);
         let ttft_us_sum = ld(&self.ttft_us_sum);
         let ttft_last_us = ld(&self.ttft_last_us);
@@ -138,6 +157,10 @@ impl ServeMetrics {
             ttft_last_ms: ttft_last_us as f64 / 1e3,
             drafted,
             accepted,
+            mtp_drafted,
+            mtp_accepted,
+            mtp_draft_steps,
+            mtp_avg_accept_len,
         }
     }
 }
@@ -155,8 +178,16 @@ fn render(sched: &SharedScheduler) -> String {
     let (gt, gs) = (ld(&m.predicted_tokens), secs(&m.predicted_us));
     // All speculation sources: MTP (Qwen4, DeepSeek2, GLM), draft model, and n-gram prompt lookup.
     let spec = sched.spec_counters();
-    let drafted = ld(&m.mtp_drafted) + spec.draft_model.drafted + spec.ngram.drafted;
-    let accepted = ld(&m.mtp_accepted) + spec.draft_model.accepted + spec.ngram.accepted;
+    let mtp_drafted = ld(&m.mtp_drafted);
+    let mtp_accepted = ld(&m.mtp_accepted);
+    let mtp_draft_steps = ld(&m.mtp_draft_steps);
+    let mtp_avg_accept_len = if mtp_draft_steps > 0 {
+        1.0 + mtp_accepted as f64 / mtp_draft_steps as f64
+    } else {
+        0.0
+    };
+    let drafted = mtp_drafted + spec.draft_model.drafted + spec.ngram.drafted;
+    let accepted = mtp_accepted + spec.draft_model.accepted + spec.ngram.accepted;
     let rows: [(&str, &str, &str, String); 14] = [
         ("prompt_tokens_total", "counter", "Number of prompt tokens processed.", pt.to_string()),
         ("prompt_seconds_total", "counter", "Prompt process time.", format!("{ps}")),
@@ -179,6 +210,12 @@ fn render(sched: &SharedScheduler) -> String {
             let _ = writeln!(out, "# HELP {prefix}:{name} {help}\n# TYPE {prefix}:{name} {kind}\n{prefix}:{name} {val}");
         }
     }
+    let _ = writeln!(
+        out,
+        "# HELP rustymetal:mtp_avg_accept_len Average tokens emitted per MTP verify step (1 + accepted / draft_steps; 0 when no MTP steps).\n\
+         # TYPE rustymetal:mtp_avg_accept_len gauge\n\
+         rustymetal:mtp_avg_accept_len {mtp_avg_accept_len}"
+    );
     out
 }
 
@@ -206,19 +243,11 @@ fn prom_escape(s: &str) -> String {
     out
 }
 
-/// Render per-model labeled Prometheus metrics (and single-model unlabeled compatibility series
-/// when `models.len() == 1` and loaded).
-pub(super) fn handle_router_metrics(
-    stream: &mut TcpStream,
-    enabled: bool,
+fn render_router_metrics(
     memory_used_bytes: u64,
     memory_budget_bytes: u64,
     models: &[(String, Option<&SharedScheduler>, &'static str, bool, u64)],
-) {
-    if !enabled {
-        let _ = super::http::write_error(stream, 501, "not_supported_error", "metrics are disabled (start the server with --metrics)");
-        return;
-    }
+) -> String {
     let mut out = String::new();
     // Single-model drop-in compatibility: emit the unlabeled rustymetal:/llamacpp: series first.
     if models.len() == 1
@@ -235,7 +264,7 @@ pub(super) fn handle_router_metrics(
          # TYPE rustymetal:router_memory_budget_bytes gauge\n\
          rustymetal:router_memory_budget_bytes {memory_budget_bytes}"
     );
-    let defs: [(&str, &str, &str); 13] = [
+    let defs: [(&str, &str, &str); 14] = [
         ("model_queue_depth", "gauge", "Pending requests queued for this model."),
         ("model_active_slots", "gauge", "Active processing slots for this model."),
         ("model_ttft_seconds_sum", "counter", "Cumulative time to first token in seconds."),
@@ -249,6 +278,7 @@ pub(super) fn handle_router_metrics(
         ("model_healthy", "gauge", "Model health (1 = ready/healthy, 0 = otherwise)."),
         ("model_requests_rejected_429_total", "counter", "Requests rejected with HTTP 429 due to full model queue."),
         ("model_failures_total", "counter", "Isolated model-level panics or fatal GPU errors."),
+        ("model_mtp_avg_accept_len", "gauge", "Average tokens emitted per MTP verify step (1 + accepted / draft_steps; 0 when no MTP steps)."),
     ];
     let snaps: Vec<(String, ModelMetricsSnapshot, &'static str, bool, u64)> = models
         .iter()
@@ -274,6 +304,7 @@ pub(super) fn handle_router_metrics(
                 "model_healthy" => u8::from(*healthy).to_string(),
                 "model_requests_rejected_429_total" => s.requests_rejected_429.to_string(),
                 "model_failures_total" => s.model_failures.to_string(),
+                "model_mtp_avg_accept_len" => format!("{}", s.mtp_avg_accept_len),
                 _ => "0".into(),
             };
             if name == "model_healthy" {
@@ -283,6 +314,23 @@ pub(super) fn handle_router_metrics(
             }
         }
     }
+    out
+}
+
+/// Render per-model labeled Prometheus metrics (and single-model unlabeled compatibility series
+/// when `models.len() == 1` and loaded).
+pub(super) fn handle_router_metrics(
+    stream: &mut TcpStream,
+    enabled: bool,
+    memory_used_bytes: u64,
+    memory_budget_bytes: u64,
+    models: &[(String, Option<&SharedScheduler>, &'static str, bool, u64)],
+) {
+    if !enabled {
+        let _ = super::http::write_error(stream, 501, "not_supported_error", "metrics are disabled (start the server with --metrics)");
+        return;
+    }
+    let out = render_router_metrics(memory_used_bytes, memory_budget_bytes, models);
     write_prometheus(stream, &out);
 }
 
@@ -293,4 +341,97 @@ fn write_prometheus(stream: &mut TcpStream, body: &str) {
         body.len()
     );
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mtp::MtpRequestStats;
+    use crate::serve::chat::ChatRenderConfig;
+    use std::sync::Arc;
+
+    fn test_scheduler(alias: &str) -> Arc<SharedScheduler> {
+        SharedScheduler::new(
+            alias.into(),
+            1024,
+            1,
+            64,
+            false,
+            None,
+            false,
+            crate::ExecMode::Exact,
+            Arc::new(ChatRenderConfig {
+                use_jinja: false,
+                default_template: None,
+                tool_use_template: None,
+                default_kwargs: Vec::new(),
+                is_qwen4: false,
+                default_tools_aware: false,
+                default_reads_effort: false,
+                default_small4_effort: false,
+                default_harmony: false,
+                default_nemotron: false,
+            }),
+        )
+    }
+
+    #[test]
+    fn mtp_avg_accept_len_gauges_zero_before_steps_and_exact_after_completion() {
+        let s1 = test_scheduler("alpha");
+        let s2 = test_scheduler("beta");
+
+        // Before any MTP steps: 0.0 on snapshot, single-model render, and router render.
+        let snap0 = s1.metrics.snapshot(&s1);
+        assert_eq!((snap0.mtp_drafted, snap0.mtp_accepted, snap0.mtp_draft_steps), (0, 0, 0));
+        assert_eq!(snap0.mtp_avg_accept_len, 0.0);
+        let single0 = render(&s1);
+        assert!(single0.contains("# TYPE rustymetal:mtp_avg_accept_len gauge\nrustymetal:mtp_avg_accept_len 0\n"), "{single0}");
+
+        // Record completions: alpha 4 steps (8 accepted / 12 proposed -> 1 + 8/4 = 3.0),
+        // beta 2 steps (1 accepted / 6 proposed -> 1 + 1/2 = 1.5).
+        let mut st1 = MtpRequestStats::default();
+        for _ in 0..4 {
+            st1.record_step(3, 2);
+        }
+        s1.metrics.record_mtp_stats(&st1);
+
+        let mut st2 = MtpRequestStats::default();
+        st2.record_step(3, 1);
+        st2.record_step(3, 0);
+        s2.metrics.record_mtp_stats(&st2);
+
+        let snap1 = s1.metrics.snapshot(&s1);
+        assert_eq!((snap1.mtp_drafted, snap1.mtp_accepted, snap1.mtp_draft_steps), (12, 8, 4));
+        assert_eq!(snap1.mtp_avg_accept_len, 3.0);
+        let snap2 = s2.metrics.snapshot(&s2);
+        assert_eq!((snap2.mtp_drafted, snap2.mtp_accepted, snap2.mtp_draft_steps), (6, 1, 2));
+        assert_eq!(snap2.mtp_avg_accept_len, 1.5);
+
+        let single1 = render(&s1);
+        assert!(single1.contains("rustymetal:mtp_avg_accept_len 3\n"), "{single1}");
+
+        // Single-model router compatibility emits unlabeled gauge first, plus per-model gauge.
+        let compat_body = render_router_metrics(
+            512,
+            4096,
+            &[("alpha".into(), Some(s1.as_ref()), "ready", true, 512)],
+        );
+        assert!(compat_body.contains("rustymetal:mtp_avg_accept_len 3\n"), "{compat_body}");
+        assert!(compat_body.contains("rustymetal:model_mtp_avg_accept_len{model=\"alpha\"} 3\n"), "{compat_body}");
+
+        // Router metrics: per-model labeled gauges for loaded and unloaded models.
+        let router_body = render_router_metrics(
+            1024,
+            4096,
+            &[
+                ("alpha".into(), Some(s1.as_ref()), "ready", true, 512),
+                ("beta".into(), Some(s2.as_ref()), "ready", true, 512),
+                ("idle".into(), None, "unloaded", false, 0),
+            ],
+        );
+        assert!(router_body.contains("# TYPE rustymetal:model_mtp_avg_accept_len gauge\n"), "{router_body}");
+        assert!(router_body.contains("rustymetal:model_mtp_avg_accept_len{model=\"alpha\"} 3\n"), "{router_body}");
+        assert!(router_body.contains("rustymetal:model_mtp_avg_accept_len{model=\"beta\"} 1.5\n"), "{router_body}");
+        assert!(router_body.contains("rustymetal:model_mtp_avg_accept_len{model=\"idle\"} 0\n"), "{router_body}");
+    }
 }

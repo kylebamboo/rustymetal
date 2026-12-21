@@ -85,7 +85,19 @@ impl MtpRequestStats {
 
     /// Draft depth for the next single-slot step (see [`adaptive_single_mtp_k`]).
     pub fn adaptive_k(&self, configured_k: usize) -> usize {
-        adaptive_single_mtp_k(self.draft_steps, self.rolling_accept_rate(), self.undrafted_tokens, configured_k)
+        self.adaptive_k_with_min_accept(configured_k, DEFAULT_MTP_MIN_ACCEPT)
+    }
+
+    /// Draft depth for the next single-slot step with an explicit adaptive-backoff threshold
+    /// `min_accept` (see [`adaptive_single_mtp_k_with_min_accept`]).
+    pub fn adaptive_k_with_min_accept(&self, configured_k: usize, min_accept: f32) -> usize {
+        adaptive_single_mtp_k_with_min_accept(
+            self.draft_steps,
+            self.rolling_accept_rate(),
+            self.undrafted_tokens,
+            configured_k,
+            min_accept,
+        )
     }
 
     pub fn accept_rate(&self) -> Option<f32> {
@@ -120,22 +132,45 @@ impl MtpRequestStats {
     }
 }
 
+/// Default rolling acceptance-rate threshold below which single-slot MTP backs off to periodic
+/// one-token re-probing (`--mtp-min-accept`).
+pub const DEFAULT_MTP_MIN_ACCEPT: f32 = 0.12;
+
 /// Tokens decoded without drafting before a backed-off request probes MTP again with one token.
 pub const MTP_REPROBE_INTERVAL: usize = 32;
 
-/// Adaptive single-slot MTP draft depth based on rolling EMA acceptance rate.
-///
-/// Runs a 16-step warmup at full `configured_k`, then dials down if acceptance drops sharply
-/// (avoiding wasted verify FLOPs on high-temperature / out-of-distribution text while preserving
-/// full speed whenever acceptance is healthy). Below `0.12` it stops drafting, but every
-/// [`MTP_REPROBE_INTERVAL`] undrafted tokens it proposes one token again, so a request whose text
-/// turns predictable later (code, quoted context, structured output) recovers its MTP speed.
+/// Adaptive single-slot MTP draft depth based on rolling EMA acceptance rate, using
+/// [`DEFAULT_MTP_MIN_ACCEPT`] (`0.12`) as the backoff threshold.
 #[inline]
 pub fn adaptive_single_mtp_k(
     draft_steps: usize,
     accept_rate: Option<f32>,
     undrafted_tokens: usize,
     configured_k: usize,
+) -> usize {
+    adaptive_single_mtp_k_with_min_accept(
+        draft_steps,
+        accept_rate,
+        undrafted_tokens,
+        configured_k,
+        DEFAULT_MTP_MIN_ACCEPT,
+    )
+}
+
+/// Adaptive single-slot MTP draft depth based on rolling EMA acceptance rate and an explicit
+/// `min_accept` backoff threshold (`--mtp-min-accept`).
+///
+/// Runs a 16-step warmup at full `configured_k`, then backs off when `accept_rate < min_accept`
+/// (re-probing with 1 token every [`MTP_REPROBE_INTERVAL`] undrafted tokens so predictable text
+/// recovers MTP speed), otherwise applies the `>= 0.45 => configured_k`, `>= 0.25 => min(configured_k, 2)`,
+/// else `1` depth ladder.
+#[inline]
+pub fn adaptive_single_mtp_k_with_min_accept(
+    draft_steps: usize,
+    accept_rate: Option<f32>,
+    undrafted_tokens: usize,
+    configured_k: usize,
+    min_accept: f32,
 ) -> usize {
     if configured_k == 0 {
         return 0;
@@ -144,10 +179,12 @@ pub fn adaptive_single_mtp_k(
         return configured_k;
     }
     match accept_rate {
+        Some(r) if r.is_nan() || min_accept.is_nan() || r < min_accept => {
+            usize::from(undrafted_tokens >= MTP_REPROBE_INTERVAL)
+        }
         Some(r) if r >= 0.45 => configured_k,
         Some(r) if r >= 0.25 => configured_k.min(2),
-        Some(r) if r >= 0.12 => 1,
-        Some(_) => usize::from(undrafted_tokens >= MTP_REPROBE_INTERVAL),
+        Some(_) => 1,
         None => configured_k,
     }
 }
@@ -202,5 +239,76 @@ mod tests {
         let s = st.log_suffix();
         assert!(s.contains("mtp=8/12 (66.7%, steps=4, forced=5)"));
         assert!(s.contains("avg_len=3.00"));
+    }
+
+    #[test]
+    fn adaptive_single_mtp_k_with_min_accept_thresholds_and_reprobe() {
+        // Warmup (< 16 steps) always keeps configured_k regardless of min_accept.
+        for min_accept in [0.0f32, DEFAULT_MTP_MIN_ACCEPT, 0.50, 1.0] {
+            assert_eq!(adaptive_single_mtp_k_with_min_accept(0, None, 0, 3, min_accept), 3);
+            assert_eq!(adaptive_single_mtp_k_with_min_accept(15, Some(0.0), 0, 3, min_accept), 3);
+            assert_eq!(adaptive_single_mtp_k_with_min_accept(20, Some(1.0), 0, 0, min_accept), 0);
+        }
+
+        // min_accept = 0.0: never pauses for any finite non-negative rate; keeps existing ladder.
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.0), 0, 3, 0.0), 1);
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.24), 0, 3, 0.0), 1);
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.25), 0, 3, 0.0), 2);
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.45), 0, 3, 0.0), 3);
+
+        // NaN rate or NaN threshold fails closed to periodic reprobe.
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(f32::NAN), 0, 3, DEFAULT_MTP_MIN_ACCEPT), 0);
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(f32::NAN), MTP_REPROBE_INTERVAL, 3, DEFAULT_MTP_MIN_ACCEPT), 1);
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.80), 0, 3, f32::NAN), 0);
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.80), MTP_REPROBE_INTERVAL, 3, f32::NAN), 1);
+
+        // min_accept = 0.12 (DEFAULT_MTP_MIN_ACCEPT): exact equivalence with adaptive_single_mtp_k.
+        for r in [None, Some(0.0), Some(0.119), Some(0.12), Some(0.249), Some(0.25), Some(0.449), Some(0.45), Some(1.0), Some(f32::NAN)] {
+            for undrafted in [0, MTP_REPROBE_INTERVAL - 1, MTP_REPROBE_INTERVAL] {
+                assert_eq!(
+                    adaptive_single_mtp_k(16, r, undrafted, 3),
+                    adaptive_single_mtp_k_with_min_accept(16, r, undrafted, 3, DEFAULT_MTP_MIN_ACCEPT)
+                );
+            }
+        }
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.119), 0, 3, DEFAULT_MTP_MIN_ACCEPT), 0);
+        assert_eq!(
+            adaptive_single_mtp_k_with_min_accept(16, Some(0.119), MTP_REPROBE_INTERVAL - 1, 3, DEFAULT_MTP_MIN_ACCEPT),
+            0
+        );
+        assert_eq!(
+            adaptive_single_mtp_k_with_min_accept(16, Some(0.119), MTP_REPROBE_INTERVAL, 3, DEFAULT_MTP_MIN_ACCEPT),
+            1
+        );
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.12), 0, 3, DEFAULT_MTP_MIN_ACCEPT), 1);
+
+        // min_accept = 0.50: pauses below 0.50 (even above 0.45), full k at >= 0.50, reprobe preserved.
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.49), 0, 3, 0.50), 0);
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.49), MTP_REPROBE_INTERVAL, 3, 0.50), 1);
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.50), 0, 3, 0.50), 3);
+
+        // min_accept = 1.0: pauses below 1.0, full k at 1.0, periodic reprobe preserved.
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.99), 0, 3, 1.0), 0);
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(0.99), MTP_REPROBE_INTERVAL, 3, 1.0), 1);
+        assert_eq!(adaptive_single_mtp_k_with_min_accept(16, Some(1.0), 0, 3, 1.0), 3);
+
+        // MtpRequestStats::adaptive_k_with_min_accept backs off at 0.50 and recovers via reprobing.
+        let mut st = MtpRequestStats::default();
+        for _ in 0..20 {
+            st.record_step(3, 1); // 0.333 < 0.50
+        }
+        assert_eq!(st.adaptive_k_with_min_accept(3, 0.50), 0);
+        let mut probes = 0usize;
+        for _ in 0..(12 * MTP_REPROBE_INTERVAL) {
+            match st.adaptive_k_with_min_accept(3, 0.50) {
+                0 => st.note_undrafted_token(),
+                k => {
+                    probes += 1;
+                    st.record_step(k, k);
+                }
+            }
+        }
+        assert!(probes > 0, "periodic reprobe must fire at min_accept = 0.50");
+        assert_eq!(st.adaptive_k_with_min_accept(3, 0.50), 3, "accepted probes must recover drafting");
     }
 }

@@ -93,6 +93,9 @@ pub struct ServeConfig {
     /// Stop an MTP draft before appending a token whose top-1 probability is below this value.
     /// `0.0` (the default) skips that check, so drafts stay identical. Range `[0, 1]`.
     pub mtp_draft_p_min: f32,
+    /// Rolling EMA acceptance-rate threshold below which single-slot MTP backs off to periodic
+    /// one-token re-probing (`--mtp-min-accept`). Default `0.12`. Range `[0, 1]`.
+    pub mtp_min_accept: f32,
     /// Enable pure-Rust Jinja2 rendering of `tokenizer.chat_template` (default `true`, matching the reference server).
     pub jinja: bool,
     /// Optional Jinja2 template source or preset name override (`--chat-template` / `--chat-template-file`).
@@ -133,6 +136,7 @@ impl Default for ServeConfig {
             kv_config: KvCacheConfig::default(),
             mtp_draft_k: None,
             mtp_draft_p_min: 0.0,
+            mtp_min_accept: crate::mtp::DEFAULT_MTP_MIN_ACCEPT,
             jinja: true,
             chat_template: None,
             chat_template_kwargs: None,
@@ -163,6 +167,9 @@ impl ServeConfig {
         }
         if !(0.0..=1.0).contains(&self.mtp_draft_p_min) {
             return Err(Error::InvalidArgument("--mtp-p-min must be in [0, 1]".into()));
+        }
+        if !(0.0..=1.0).contains(&self.mtp_min_accept) {
+            return Err(Error::InvalidArgument("--mtp-min-accept must be in [0, 1]".into()));
         }
         self.spec.validate()
     }
@@ -302,7 +309,7 @@ pub fn serve_with_listener_spec(
         let mtp_k = if draft.is_some() { 0 } else { model.mtp_head().map_or(0, |h| cfg.mtp_draft_k.unwrap_or(h.default_k())) };
         let res = run_engine_loop(
             model, tok, &sched, kv_cfg, prefill_chunk, cfg.profile, cfg.coop_prefill_chunk, mtp_k,
-            cfg.mtp_draft_p_min, draft, cfg.spec,
+            cfg.mtp_draft_p_min, cfg.mtp_min_accept, draft, cfg.spec,
         );
         sched.signal_shutdown();
         queues.close();

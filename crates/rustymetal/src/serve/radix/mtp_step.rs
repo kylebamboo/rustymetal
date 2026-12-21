@@ -19,6 +19,7 @@ pub(in crate::serve) fn mtp_verify_step(
     vocab_trie: Option<&VocabByteTrie>,
     mtp_draft_k: usize,
     mtp_draft_p_min: f32,
+    mtp_min_accept: f32,
     mtp_head: Option<MtpHeadRef<'_>>,
     rem_budget: usize,
     slot: &mut EngineSlot,
@@ -36,7 +37,10 @@ pub(in crate::serve) fn mtp_verify_step(
     {
         return Ok(None);
     }
-    let kd = act.mtp_stats.adaptive_k(mtp_draft_k.min(mtp.max_k())).min(rem_budget);
+    let kd = act
+        .mtp_stats
+        .adaptive_k_with_min_accept(mtp_draft_k.min(mtp.max_k()), mtp_min_accept)
+        .min(rem_budget);
     if kd == 0 {
         act.mtp_stats.note_undrafted_token();
         return Ok(None);
