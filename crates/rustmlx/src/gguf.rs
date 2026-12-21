@@ -443,6 +443,18 @@ pub struct Gguf {
     device: Device,
 }
 
+/// Page-in hints for a shard in [`Gguf::prefetch_weights`]: the whole data section, or the non-empty prefix/suffix around `per_layer_token_embd.weight` when `ple` is its `(start, end)`.
+fn prefetch_shard_ranges(raw: usize, map_len: usize, ple: Option<(usize, usize)>) -> Vec<(usize, usize)> {
+    let Some((s, e)) = ple else {
+        let len = map_len.saturating_sub(raw);
+        return if len == 0 { Vec::new() } else { vec![(raw, len)] };
+    };
+    let mut out = Vec::with_capacity(2);
+    if s > raw { out.push((raw, s - raw)); }
+    if e < map_len { out.push((e, map_len - e)); }
+    out
+}
+
 impl Gguf {
     /// Open `path` and parse its header (and any sibling shards when `split.count > 1` on
     /// `*-00001-of-0000N.gguf`). Arrays from it are on `device`. As for safetensors, a mapped
@@ -662,7 +674,20 @@ impl Gguf {
     /// do not fit in memory. No effect on a file read into memory ([`crate::set_map_weight_files`]). Every `Gguf::open` does
     /// this when [`crate::set_prefetch_weight_files`] is on.
     pub fn prefetch_weights(&self) {
-        self.images.iter().for_each(FileImage::prefetch);
+        const PLE: &str = "per_layer_token_embd.weight";
+        let Some(&ple) = self.by_name.get(PLE) else {
+            return self.images.iter().for_each(FileImage::prefetch);
+        };
+        let ple_shard = self.tensor_shard[ple];
+        let t = &self.header.tensors[ple];
+        for (i, img) in self.images.iter().enumerate() {
+            if i != ple_shard { img.prefetch(); continue; }
+            // Prefetch all but the PLE tensor's range: PleTable's warmup gate alone decides its residency.
+            let Some((m, s, len)) = img.release_target(t.offset, t.offset + t.nbytes) else { img.prefetch(); continue; };
+            let raw = s - t.offset;
+            let end = s.saturating_add(len);
+            for (a, b) in prefetch_shard_ranges(raw, m.as_bytes().len(), Some((s, end))) { m.advise_willneed(a, b); }
+        }
     }
 
     /// Bytes of block-quantised tensor data whose resident file pages the loaders released after
@@ -724,27 +749,4 @@ impl Gguf {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn type_table_is_complete() {
-        for (ty, id, block, size) in GGML_TYPES {
-            assert_eq!(GgmlType::from_id(id), Some(ty));
-            assert_eq!((ty.id(), ty.block_size(), ty.type_size()), (id, block, size));
-        }
-        let ids: std::collections::HashSet<u32> = GGML_TYPES.iter().map(|t| t.1).collect();
-        assert_eq!(ids.len(), GGML_TYPES.len());
-        assert_eq!(GgmlType::from_id(4), None, "retired id");
-    }
-
-    #[test]
-    fn names_map() {
-        assert_eq!(hf_name("blk.3.attn_q.bias", 4).as_deref(), Some("model.layers.3.self_attn.q_proj.bias"));
-        assert_eq!(hf_name("token_embd.weight", 1).as_deref(), Some("model.embed_tokens.weight"));
-        assert_eq!(hf_name("blk.4.attn_q.weight", 4), None, "layer out of range");
-        assert_eq!(hf_name("blk.01.attn_q.weight", 4), None, "non-canonical layer number");
-        assert_eq!(hf_name("blk.0.attn_q.scales", 4), None);
-        assert_eq!(hf_name("rope_freqs.weight", 4), None);
-    }
-}
+mod tests;

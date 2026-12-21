@@ -10,6 +10,7 @@ use crate::linear::{conv_of_rows, sigmoid_f32, silu_f32};
 use crate::nn::Linear;
 use crate::{Array, BinaryOp, CompareOp, Device, Dtype, Error, GgufFormat, Result};
 use kernels::metal::ReadOnlyMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Minimum gathered N-gram rows (`B * T * n_heads`) to fan out across host worker threads.
@@ -172,6 +173,22 @@ fn decode_mapped_row(
     Ok(())
 }
 
+/// Read exactly `[offset, offset + table_bytes)` from `file` (already validated to be within the
+/// file) into an owned slice: `--no-mmap` and non-16-KiB-VM hosts read only the PLE table's own
+/// bytes, never the whole shard.
+fn read_table_bytes(
+    path: &Path,
+    file: &mut std::fs::File,
+    offset: usize,
+    table_bytes: usize,
+) -> Result<Box<[u8]>> {
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    file.seek(SeekFrom::Start(offset as u64)).map_err(io)?;
+    let mut buf = vec![0u8; table_bytes];
+    file.read_exact(&mut buf).map_err(io)?;
+    Ok(buf.into_boxed_slice())
+}
+
 impl PleTable {
     /// Open a demand-paged read-only host mapping of `path` pointing at `per_layer_token_embd.weight`.
     pub fn from_mapped_file(
@@ -193,14 +210,8 @@ impl PleTable {
             return Err(Error::Unsupported(format!("GGUF per_layer_token_embd type {}", ty.name())));
         }
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-        let file = std::fs::File::open(path).map_err(io)?;
-        let data = match ReadOnlyMap::map_file(&file) {
-            Ok(m) => PleBytes::Mapped(std::sync::Arc::new(m)),
-            Err(Error::InvalidArgument(m)) => return Err(Error::Format(format!("{}: {m}", path.display()))),
-            Err(Error::Unsupported(_)) => PleBytes::Owned(std::fs::read(path).map_err(io)?.into_boxed_slice()),
-            Err(e) => return Err(e),
-        };
-        let file_len = data.as_bytes().len();
+        // Compute `rb`, `table_bytes` and `end` up front (before any mapping/reading) so the file
+        // is never mapped or sliced before the range is known to be well-formed.
         let rb = (cols / bs)
             .checked_mul(ty.type_size())
             .ok_or_else(|| Error::Format("per_layer_token_embd row_bytes overflow".into()))?;
@@ -210,12 +221,75 @@ impl PleTable {
         let end = offset
             .checked_add(table_bytes)
             .ok_or_else(|| Error::Format("per_layer_token_embd byte range overflow".into()))?;
+        let file = std::fs::File::open(path).map_err(io)?;
+        Self::from_file_with_policy(
+            path,
+            file,
+            offset,
+            end,
+            table_bytes,
+            rows,
+            cols,
+            ty,
+            scale,
+            crate::filemap::map_weight_files(),
+        )
+    }
+
+    /// `from_mapped_file` honoring [`crate::filemap::map_weight_files`]: map when `allow_mmap`
+    /// (falling back to a slice read of exactly the table's bytes on `Error::Unsupported`), else
+    /// read only `[offset, end)` into owned memory — never the whole shard.
+    #[allow(clippy::too_many_arguments)]
+    fn from_file_with_policy(
+        path: &Path,
+        mut file: std::fs::File,
+        offset: usize,
+        end: usize,
+        table_bytes: usize,
+        rows: usize,
+        cols: usize,
+        ty: GgmlType,
+        scale: Option<f32>,
+        allow_mmap: bool,
+    ) -> Result<PleTable> {
+        let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+        // Validate the table's byte range against the actual file size before allocating any `Vec`
+        // or mapping the file.
+        let file_len = usize::try_from(file.metadata().map_err(io)?.len())
+            .map_err(|_| Error::Unsupported(format!("{}: file larger than the address space", path.display())))?;
         if end > file_len {
             return Err(Error::Format(format!(
                 "{}: per_layer_token_embd ends at {end} past file size {file_len}",
                 path.display()
             )));
         }
+        let (data, stored_offset) = if allow_mmap {
+            match ReadOnlyMap::map_file(&file) {
+                Ok(m) => {
+                    if end > m.as_bytes().len() {
+                        return Err(Error::Format(format!(
+                            "{}: per_layer_token_embd ends at {end} past file size {}",
+                            path.display(),
+                            m.as_bytes().len()
+                        )));
+                    }
+                    (PleBytes::Mapped(std::sync::Arc::new(m)), offset)
+                }
+                Err(Error::InvalidArgument(m)) => {
+                    return Err(Error::Format(format!("{}: {m}", path.display())))
+                }
+                Err(Error::Unsupported(_)) => (
+                    PleBytes::Owned(read_table_bytes(path, &mut file, offset, table_bytes)?),
+                    0,
+                ),
+                Err(e) => return Err(e),
+            }
+        } else {
+            (
+                PleBytes::Owned(read_table_bytes(path, &mut file, offset, table_bytes)?),
+                0,
+            )
+        };
         let is_owned = matches!(data, PleBytes::Owned(_));
         let warm_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(is_owned));
         // When system RAM comfortably holds the model + clean read-only PLE shard (`RAM >= 3x`
@@ -254,7 +328,7 @@ impl PleTable {
                 });
         }
         Ok(PleTable {
-            backing: PleBacking::HostMap { data, offset, ty, scale, warm_done },
+            backing: PleBacking::HostMap { data, offset: stored_offset, ty, scale, warm_done },
             rows,
             cols,
         })
@@ -521,5 +595,133 @@ impl PleLayer {
         }
         let delta = gated.try_binary(&conv_out, BinaryOp::Add)?;
         Ok((res_hc.try_binary(&delta, BinaryOp::Add)?, next_hist, step_hists))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic raw `Q8_0` bytes for a `[rows, cols]` table: two 34-byte blocks per row of
+    /// 64 columns (each block is an f16 scale `1.0` plus 32 int8 quantised values).
+    fn q8_0_table(rows: usize, cols: usize) -> Vec<u8> {
+        assert!(cols.is_multiple_of(32));
+        let mut out = Vec::with_capacity(rows * (cols / 32) * 34);
+        for r in 0..rows {
+            for blk in 0..(cols / 32) {
+                out.extend_from_slice(&[0x00, 0x3c]); // f16 scale = 1.0
+                for j in 0..32 {
+                    out.push(((r * 32 + j * 7 + blk * 3) % 251) as u8);
+                }
+            }
+        }
+        out
+    }
+
+    /// `--no-mmap` reads only the table's `[offset, end)` bytes (never the prefix/suffix or the
+    /// whole shard) into `PleBytes::Owned` with a zero stored offset, and its `gather` output is
+    /// bit-identical to the mapped table over the same bytes.
+    #[test]
+    fn no_mmap_slices_table_only_and_matches_mmap_gather() {
+        let (cols, rows) = (64usize, 64usize);
+        let rb = (cols / 32) * 34;
+        let table_bytes = rows * rb;
+        let offset = 17usize;
+        let suffix = 13usize;
+        let table = q8_0_table(rows, cols);
+        assert_eq!(table.len(), table_bytes);
+        let path = std::env::temp_dir().join(format!("rustmlx-ple-no-mmap-{}.bin", std::process::id()));
+        let mut file_bytes = vec![0xa5u8; offset];
+        file_bytes.extend_from_slice(&table);
+        file_bytes.extend_from_slice(&vec![0x5au8; suffix][..]);
+        std::fs::write(&path, &file_bytes).unwrap();
+
+        let owned = PleTable::from_file_with_policy(
+            &path,
+            std::fs::File::open(&path).unwrap(),
+            offset,
+            offset + table_bytes,
+            table_bytes,
+            rows,
+            cols,
+            GgmlType::Q8_0,
+            Some(0.5),
+            false,
+        )
+        .unwrap();
+        let PleBacking::HostMap { data, offset: stored_offset, .. } = &owned.backing else {
+            panic!("expected HostMap backing");
+        };
+        assert_eq!(*stored_offset, 0, "--no-mmap table must store offset 0");
+        let PleBytes::Owned(buf) = data else {
+            panic!("expected owned bytes under --no-mmap");
+        };
+        assert_eq!(buf.len(), table_bytes, "--no-mmap must read only the table's bytes");
+        assert_eq!(&buf[..], &table[..]);
+
+        let mapped = PleTable::from_file_with_policy(
+            &path,
+            std::fs::File::open(&path).unwrap(),
+            offset,
+            offset + table_bytes,
+            table_bytes,
+            rows,
+            cols,
+            GgmlType::Q8_0,
+            Some(0.5),
+            true,
+        )
+        .unwrap();
+
+        let pc = PleConfig {
+            layer: 0,
+            ngram_size: 2,
+            heads_per_ngram: 1,
+            head_dim: cols,
+            conv_kernel: 1,
+            eos_token_id: 7,
+            layer_multipliers: vec![0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9],
+            head_offsets: vec![0],
+            head_vocab_sizes: vec![u64::try_from(rows).unwrap()],
+        };
+        let seq: Vec<u32> = (0..8u32).map(|i| (i * 7 + 3) % 63).collect();
+        let own_bits = owned.gather(&[], &seq, 1, &pc, Dtype::F32, Device::Cpu).unwrap().to_bits().unwrap();
+        let map_bits = mapped.gather(&[], &seq, 1, &pc, Dtype::F32, Device::Cpu).unwrap().to_bits().unwrap();
+        assert_eq!(own_bits, map_bits, "owned slice-read gather != mapped gather");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A table whose `end` runs past the file returns `Error::Format` under both modes, before any
+    /// mapping or allocation (no panic, no `Error::Io` from a short read).
+    #[test]
+    fn range_past_file_len_is_format_error_under_both_modes() {
+        let (cols, rows) = (64usize, 64usize);
+        let table_bytes = rows * (cols / 32) * 34;
+        let offset = 4096usize;
+        let end = offset + table_bytes;
+        let path = std::env::temp_dir().join(format!("rustmlx-ple-trunc-{}.bin", std::process::id()));
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        for allow_mmap in [false, true] {
+            match PleTable::from_file_with_policy(
+                &path,
+                std::fs::File::open(&path).unwrap(),
+                offset,
+                end,
+                table_bytes,
+                rows,
+                cols,
+                GgmlType::Q8_0,
+                None,
+                allow_mmap,
+            ) {
+                Err(err) => assert!(
+                    matches!(err, Error::Format(_)),
+                    "expected Error::Format (allow_mmap={allow_mmap}), got {err:?}"
+                ),
+                Ok(_) => panic!("expected Error::Format (allow_mmap={allow_mmap})"),
+            }
+        }
+        std::fs::remove_file(&path).ok();
     }
 }
