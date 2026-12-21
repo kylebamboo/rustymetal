@@ -411,13 +411,14 @@ impl DeepSeek2MtpHead {
         max_draft: usize,
         grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
         sampling: Option<&DraftSampling<'_>>,
+        p_min: f32,
     ) -> Result<Vec<u32>> {
         self.check_state(state)?;
         let dc = self.ds_config(model)?;
         let mut run = |st: &mut DeepSeek2MtpState, m: usize, h: &Array, toks: &[u32], logits: bool| {
             self.blocks[m].forward_step(model, dc, h, toks, Some((st, m)), logits)
         };
-        let args = ProposeArgs { h_last, verified_tok, stop_ids, max_draft, grammar, sampling };
+        let args = ProposeArgs { h_last, verified_tok, stop_ids, max_draft, grammar, sampling, p_min };
         cascade::propose(&mut run, state, args)
     }
 }

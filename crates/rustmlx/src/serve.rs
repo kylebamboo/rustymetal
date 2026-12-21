@@ -90,6 +90,9 @@ pub struct ServeConfig {
     /// Optional NextN/MTP speculative draft depth override for models with an MTP head (Qwen4,
     /// DeepSeek2 / GLM, GLM-5; `None` = the head's default, `3`; `Some(0)` disables MTP speculation).
     pub mtp_draft_k: Option<usize>,
+    /// Stop an MTP draft before appending a token whose top-1 probability is below this value.
+    /// `0.0` (the default) skips that check, so drafts stay identical. Range `[0, 1]`.
+    pub mtp_draft_p_min: f32,
     /// Enable pure-Rust Jinja2 rendering of `tokenizer.chat_template` (default `true`, matching the reference server).
     pub jinja: bool,
     /// Optional Jinja2 template source or preset name override (`--chat-template` / `--chat-template-file`).
@@ -129,6 +132,7 @@ impl Default for ServeConfig {
             reasoning_split: true,
             kv_config: KvCacheConfig::default(),
             mtp_draft_k: None,
+            mtp_draft_p_min: 0.0,
             jinja: true,
             chat_template: None,
             chat_template_kwargs: None,
@@ -156,6 +160,9 @@ impl ServeConfig {
         }
         if self.coop_prefill_chunk == Some(0) {
             return Err(Error::InvalidArgument("--coop-prefill-chunk must be >= 1".into()));
+        }
+        if !(0.0..=1.0).contains(&self.mtp_draft_p_min) {
+            return Err(Error::InvalidArgument("--mtp-p-min must be in [0, 1]".into()));
         }
         self.spec.validate()
     }
@@ -294,7 +301,8 @@ pub fn serve_with_listener_spec(
 
         let mtp_k = if draft.is_some() { 0 } else { model.mtp_head().map_or(0, |h| cfg.mtp_draft_k.unwrap_or(h.default_k())) };
         let res = run_engine_loop(
-            model, tok, &sched, kv_cfg, prefill_chunk, cfg.profile, cfg.coop_prefill_chunk, mtp_k, draft, cfg.spec,
+            model, tok, &sched, kv_cfg, prefill_chunk, cfg.profile, cfg.coop_prefill_chunk, mtp_k,
+            cfg.mtp_draft_p_min, draft, cfg.spec,
         );
         sched.signal_shutdown();
         queues.close();

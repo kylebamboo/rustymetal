@@ -154,6 +154,7 @@ impl MtpHeadRef<'_> {
                     stop_ids,
                     kd,
                     None,
+                    0.0,
                 )?;
                 if draft.is_empty() {
                     stats.note_undrafted_token();

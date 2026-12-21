@@ -30,6 +30,7 @@ pub(in crate::serve) struct EngineCtx<'a> {
     pub(in crate::serve) allow_spec_lookup: bool,
     pub(in crate::serve) is_recurrent_model: bool,
     pub(in crate::serve) mtp_draft_k: usize,
+    pub(in crate::serve) mtp_draft_p_min: f32,
     pub(in crate::serve) spec: SpecCtx<'a>,
 }
 
@@ -57,9 +58,12 @@ pub(in crate::serve) struct TickWork {
 pub fn run_engine_loop(
     model: &LlamaModel, tok: &Tokenizer, sched: &Arc<SharedScheduler>, kv_cfg: KvCacheConfig,
     prefill_chunk: usize, profile: ServeProfile,
-    coop_prefill_chunk: Option<usize>, mtp_draft_k: usize, draft: Option<&LlamaModel>, spec_cfg: SpecConfig,
+    coop_prefill_chunk: Option<usize>, mtp_draft_k: usize, mtp_draft_p_min: f32,
+    draft: Option<&LlamaModel>, spec_cfg: SpecConfig,
 ) -> Result<()> {
-    let mut ctx = EngineCtx::new(model, tok, sched, kv_cfg, prefill_chunk, profile, coop_prefill_chunk, mtp_draft_k)?;
+    let mut ctx = EngineCtx::new(
+        model, tok, sched, kv_cfg, prefill_chunk, profile, coop_prefill_chunk, mtp_draft_k, mtp_draft_p_min,
+    )?;
     ctx.spec.draft = draft;
     ctx.spec.cfg = spec_cfg;
     ctx.spec.media_placeholder = crate::vision::media::draft_placeholder(model, draft);
@@ -95,7 +99,7 @@ impl<'a> EngineCtx<'a> {
     pub(in crate::serve) fn new(
         model: &'a LlamaModel, tok: &'a Tokenizer, sched: &'a Arc<SharedScheduler>, kv_cfg: KvCacheConfig,
         prefill_chunk: usize, profile: ServeProfile,
-        coop_prefill_chunk: Option<usize>, mtp_draft_k: usize,
+        coop_prefill_chunk: Option<usize>, mtp_draft_k: usize, mtp_draft_p_min: f32,
     ) -> Result<Self> {
         let prefill_chunk = prefill_chunk.max(1);
         let chunk_policy = CoopChunkPolicy::for_model(
@@ -131,6 +135,7 @@ impl<'a> EngineCtx<'a> {
             allow_spec_lookup,
             is_recurrent_model,
             mtp_draft_k,
+            mtp_draft_p_min,
             spec: SpecCtx {
                 draft: None,
                 cfg: SpecConfig::default(),
@@ -352,6 +357,7 @@ fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize
         ctx.allow_prefix_reuse,
         ctx.allow_spec_lookup,
         ctx.mtp_draft_k,
+        ctx.mtp_draft_p_min,
         &ctx.spec,
         &mut st.radix,
         st.clock,

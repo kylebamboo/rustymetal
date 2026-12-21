@@ -22,7 +22,7 @@ use crate::kvcache::{KvCache, KvCacheConfig};
 use crate::nn::LlamaModel;
 use crate::qwen4::{QWEN4_MTP_DEFAULT_K, Qwen4MtpHead, Qwen4MtpState};
 use crate::random::{Key, SamplerChainParams, SamplerState, sample_chain_f32_in_place};
-use crate::{Array, Error, Result};
+use crate::{Array, BinaryOp, Device, Dtype, Error, Result};
 
 /// Maximum chained MTP draft depth across architectures (`M = K + 1 <= 4` fits `t1_gguf_qmv_m4`).
 pub const MTP_MAX_DEFAULT_K: usize = 3;
@@ -72,8 +72,59 @@ pub(crate) fn note_forced_token(
     }
 }
 
+/// Top-1 probability of one F32 logit row: `exp(max(x) - logsumexp(x))`.
+///
+/// Same graph as the external drafter (`serve/spec/draft.rs`): cast to F32, `max` and
+/// `logsumexp` over the row (`docs/FP_CONTRACT.md`), subtract, then `exp`. An all-`-inf`
+/// row, a row containing `+inf`, and a row containing NaN yield NaN. NaN does not compare
+/// below `p_min`, so those rows do not end the draft.
+pub(crate) fn draft_top_prob(logits_row: &[f32]) -> Result<f32> {
+    if logits_row.is_empty() {
+        return Err(Error::InvalidArgument("MTP draft_top_prob expects a non-empty logit row".into()));
+    }
+    let row = Array::from_slice(logits_row, &[1, logits_row.len()], Device::Cpu)?;
+    let lf = row.try_astype(Dtype::F32)?;
+    let mx = lf.try_max(-1)?.try_reshape(&[1])?;
+    let lse = lf.try_logsumexp(-1)?.try_reshape(&[1])?;
+    let p = mx.try_binary(&lse, BinaryOp::Sub)?.try_exp()?;
+    let v = p.to_vec()?;
+    if let [value] = v.as_slice() {
+        Ok(*value)
+    } else {
+        Err(Error::Internal("MTP draft_top_prob produced no scalar".into()))
+    }
+}
+
+/// Stop before appending a logit-backed token whose top-1 probability is below `p_min`.
+///
+/// `p_min <= 0` is off, so the token is kept and the probability path is not consulted.
+/// `p_top == None` is a grammar-forced token (it has no logits) and is kept. The
+/// comparison is strict: a probability equal to `p_min` stays.
+pub(crate) fn below_mtp_p_min(p_min: f32, p_top: Option<f32>) -> bool {
+    p_min > 0.0 && p_top.is_some_and(|p| p < p_min)
+}
+
+/// `None` when `p_min <= 0` (the probability path stays off). Otherwise `draft_top_prob`
+/// of the raw logit row. `logits` must already be one row (`[V]`, `[1, V]`, or `[1, 1, V]`).
+fn logit_row_top_prob(logits: &Array, p_min: f32) -> Result<Option<f32>> {
+    if p_min <= 0.0 {
+        return Ok(None);
+    }
+    let shape = logits.shape();
+    let Some((&vocab, prefix)) = shape.split_last() else {
+        return Err(Error::InvalidArgument("MTP draft logits have no rank".into()));
+    };
+    if vocab == 0 || prefix.iter().any(|&d| d != 1) {
+        return Err(Error::InvalidArgument(format!("MTP draft_top_prob expects one logit row, got {shape:?}")));
+    }
+    draft_top_prob(&logits.to_vec()?).map(Some)
+}
+
 /// Pick one draft token from `logits` (greedy argmax, grammar-masked argmax/sample, or coupled
 /// Philox stochastic sample) while evaluating `state_arrays` and `cur_h` in the same `crate::eval`.
+///
+/// The second value is the raw pre-mask top-1 probability when `p_min > 0` and this token was
+/// drawn from logits. Grammar-forced tokens and `p_min <= 0` return `None` without reading it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pick_draft_token_with_arrays(
     state_arrays: Vec<&Array>,
@@ -83,7 +134,8 @@ pub(crate) fn pick_draft_token_with_arrays(
     sampling: Option<&DraftSampling<'_>>,
     local_state: &mut Option<SamplerState>,
     draft_offset: usize,
-) -> Result<PickedDraft> {
+    p_min: f32,
+) -> Result<(PickedDraft, Option<f32>)> {
     let stochastic = sampling.filter(|s| s.params.temperature > 0.0);
     if let Some((probe, trie)) = grammar.as_mut() {
         let vocab = *logits
@@ -96,13 +148,15 @@ pub(crate) fn pick_draft_token_with_arrays(
                 roots.push(cur_h);
                 crate::eval(&roots)?;
                 note_forced_token(stochastic, local_state, only_tok);
-                return Ok(PickedDraft::Token(only_tok));
+                return Ok((PickedDraft::Token(only_tok), None));
             }
             Ok(DraftMaskPlan::Multiple) => {
                 let mut roots = state_arrays;
                 roots.push(cur_h);
                 roots.push(logits);
                 crate::eval(&roots)?;
+                // Raw row, before the grammar mask copies allowed logits into the probe buffer.
+                let p_top = logit_row_top_prob(logits, p_min)?;
                 let tok = if let (Some(ds), Some(st)) = (stochastic, local_state.as_mut()) {
                     let row = probe.masked_row_evaluated(logits)?;
                     let t = sample_draft_row(row, ds, st, draft_offset)?;
@@ -111,14 +165,14 @@ pub(crate) fn pick_draft_token_with_arrays(
                 } else {
                     probe.masked_argmax_evaluated(logits)?
                 };
-                return Ok(PickedDraft::Token(tok));
+                return Ok((PickedDraft::Token(tok), p_top));
             }
             Ok(DraftMaskPlan::Dormant) => {}
             Err(_) => {
                 let mut roots = state_arrays;
                 roots.push(cur_h);
                 crate::eval(&roots)?;
-                return Ok(PickedDraft::DeadEnd);
+                return Ok((PickedDraft::DeadEnd, None));
             }
         }
     }
@@ -145,23 +199,25 @@ pub(crate) fn pick_draft_token_with_arrays(
             crate::eval(&roots)?;
             let t = sampled.to_bits()?[0];
             st.accept(t);
-            return Ok(PickedDraft::Token(t));
+            return Ok((PickedDraft::Token(t), logit_row_top_prob(logits, p_min)?));
         }
         let mut roots = state_arrays;
         roots.push(cur_h);
         roots.push(logits);
         crate::eval(&roots)?;
+        let p_top = logit_row_top_prob(logits, p_min)?;
         let mut row = logits.to_vec()?;
         let t = sample_draft_row(&mut row, ds, st, draft_offset)?;
         st.accept(t);
-        return Ok(PickedDraft::Token(t));
+        return Ok((PickedDraft::Token(t), p_top));
     }
     let arg = logits.try_argmax(-1)?;
     let mut roots = state_arrays;
     roots.push(cur_h);
     roots.push(&arg);
     crate::eval(&roots)?;
-    Ok(PickedDraft::Token(arg.to_bits()?[0]))
+    let p_top = logit_row_top_prob(logits, p_min)?;
+    Ok((PickedDraft::Token(arg.to_bits()?[0]), p_top))
 }
 
 /// Architecture-tagged MTP cache state stored per serving slot, in `RadixPrefixCache`, and on disk.
@@ -391,6 +447,7 @@ impl<'a> MtpHeadRef<'a> {
         stop_ids: &[u32],
         max_draft: usize,
         grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
+        p_min: f32,
     ) -> Result<Vec<u32>> {
         self.propose_draft_with_sampling(
             model,
@@ -401,6 +458,7 @@ impl<'a> MtpHeadRef<'a> {
             max_draft,
             grammar,
             None,
+            p_min,
         )
     }
 
@@ -415,6 +473,7 @@ impl<'a> MtpHeadRef<'a> {
         max_draft: usize,
         grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
         sampling: Option<&DraftSampling<'_>>,
+        p_min: f32,
     ) -> Result<Vec<u32>> {
         match (self, state) {
             (Self::Qwen4(h), MtpState::Qwen4(s)) => h.propose_draft_with_sampling(
@@ -426,6 +485,7 @@ impl<'a> MtpHeadRef<'a> {
                 max_draft,
                 grammar,
                 sampling,
+                p_min,
             ),
             (Self::DeepSeek2(h), MtpState::DeepSeek2(s)) => h.propose_draft_with_sampling(
                 model,
@@ -436,6 +496,7 @@ impl<'a> MtpHeadRef<'a> {
                 max_draft,
                 grammar,
                 sampling,
+                p_min,
             ),
             (Self::Glm5(h), MtpState::Glm5(s)) => h.propose_draft_with_sampling(
                 model,
@@ -446,6 +507,7 @@ impl<'a> MtpHeadRef<'a> {
                 max_draft,
                 grammar,
                 sampling,
+                p_min,
             ),
             _ => Err(Error::Internal("MtpHeadRef / MtpState architecture mismatch".into())),
         }
@@ -564,5 +626,63 @@ impl LlamaModel {
             return Some(MtpHeadRef::Glm5(h));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{below_mtp_p_min, draft_top_prob};
+    use crate::Result;
+
+    #[test]
+    fn draft_top_prob_on_f32_rows_including_non_finite() -> Result<()> {
+        let flat = draft_top_prob(&[0.0, 0.0, 0.0])?;
+        let peaked = draft_top_prob(&[-8.0, -8.0, 0.0])?;
+        // Three equal logits whose max is 0: `exp(0 - log(3))` from this graph.
+        assert_eq!(flat.to_bits(), 1_051_372_203);
+        assert_eq!(peaked.to_bits(), 1_065_341_968);
+        assert!(peaked > flat && peaked < 1.0);
+        // One finite logit among `-inf` is probability 1, and so is a lone finite logit.
+        assert_eq!(draft_top_prob(&[f32::NEG_INFINITY, 1.5, f32::NEG_INFINITY])?, 1.0);
+        assert_eq!(draft_top_prob(&[4.0])?, 1.0);
+        assert!(draft_top_prob(&[f32::NEG_INFINITY, f32::NEG_INFINITY])?.is_nan());
+        assert!(draft_top_prob(&[0.0, f32::NAN, 3.0])?.is_nan());
+        assert!(draft_top_prob(&[f32::NAN])?.is_nan());
+        assert!(draft_top_prob(&[f32::INFINITY, 0.0])?.is_nan());
+        assert!(draft_top_prob(&[]).is_err());
+        Ok(())
+    }
+
+    /// The propose loops stop through [`below_mtp_p_min`] before appending. `0.0` keeps every
+    /// token; a later sub-threshold logit leaves the prefix already drawn.
+    #[test]
+    fn p_min_zero_matches_todays_draft_and_a_low_token_returns_the_prefix() {
+        let steps = [(4u32, Some(0.9)), (5, Some(0.40)), (6, Some(0.10)), (7, Some(0.80))];
+        let keep = |p_min: f32| {
+            let mut draft = Vec::new();
+            for &(tok, p_top) in &steps {
+                if below_mtp_p_min(p_min, p_top) {
+                    break;
+                }
+                draft.push(tok);
+            }
+            draft
+        };
+        assert_eq!(keep(0.0), vec![4, 5, 6, 7]);
+        assert_eq!(keep(-0.0), vec![4, 5, 6, 7]);
+        // 0.40 is not below 0.35; 0.10 is. The token equal to the cutoff stays.
+        assert_eq!(keep(0.35), vec![4, 5]);
+        assert_eq!(keep(0.40), vec![4, 5]);
+        let forced = [(1u32, Some(0.80)), (2, None), (3, Some(0.05))];
+        let mut draft = Vec::new();
+        for &(tok, p_top) in &forced {
+            if below_mtp_p_min(0.50, p_top) {
+                break;
+            }
+            draft.push(tok);
+        }
+        assert_eq!(draft, vec![1, 2], "a grammar-forced token has no logits and stays");
+        assert!(!below_mtp_p_min(0.35, Some(f32::NAN)));
+        assert!(!below_mtp_p_min(1.0, None));
     }
 }

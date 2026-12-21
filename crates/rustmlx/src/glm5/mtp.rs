@@ -504,6 +504,7 @@ impl Glm5MtpHead {
         max_draft: usize,
         grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
         sampling: Option<&DraftSampling<'_>>,
+        p_min: f32,
     ) -> Result<Vec<u32>> {
         self.check_state(state)?;
         let cfg = self.glm5_config(model)?;
@@ -516,7 +517,7 @@ impl Glm5MtpHead {
             runs[m] += 1;
             self.blocks[m].forward_step(model, cfg, h, toks, Some((st, m)), Some((&mut share[m], iter)), logits)
         };
-        let args = ProposeArgs { h_last, verified_tok, stop_ids, max_draft, grammar, sampling };
+        let args = ProposeArgs { h_last, verified_tok, stop_ids, max_draft, grammar, sampling, p_min };
         cascade::propose(&mut run, state, args)
     }
 }

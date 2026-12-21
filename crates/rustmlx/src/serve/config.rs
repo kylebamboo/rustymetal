@@ -142,6 +142,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--cpu" => "cpu",
         "--f32-residual" => "f32_residual",
         "--mtp" | "--no-mtp" => "mtp_draft_k",
+        "--mtp-p-min" => "mtp_draft_p_min",
         "--lora" | "--adapter" | "--lora-scaled" => "lora",
         _ => return None,
     })
@@ -302,6 +303,9 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json) -> Result<()> {
     if let Some(v) = opt_usize(obj, "mtp_draft_k")? {
         entry.serve.mtp_draft_k = Some(v);
     }
+    if let Some(v) = opt_f32(obj, "mtp_draft_p_min")? {
+        entry.serve.mtp_draft_p_min = v;
+    }
     if let Some(arr) = obj.get("lora").and_then(Json::as_array) {
         entry.serve.lora.clear();
         for item in arr {
@@ -336,6 +340,16 @@ fn opt_bool(obj: &Json, key: &str) -> Result<Option<bool>> {
             .as_bool()
             .map(Some)
             .ok_or_else(|| Error::InvalidArgument(format!("\"{key}\" must be a boolean"))),
+    }
+}
+
+fn opt_f32(obj: &Json, key: &str) -> Result<Option<f32>> {
+    match obj.get(key).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .map(|f| Some(f as f32))
+            .ok_or_else(|| Error::InvalidArgument(format!("\"{key}\" must be a number"))),
     }
 }
 

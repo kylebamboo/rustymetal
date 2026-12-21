@@ -36,6 +36,7 @@ impl Qwen4MtpHead {
                 stop_ids,
                 k_per_slot[0],
                 probes.pop().flatten(),
+                0.0,
             )?;
             return Ok(vec![d]);
         }
