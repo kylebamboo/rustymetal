@@ -293,8 +293,8 @@ fn unsupported_models_are_clear_errors() {
     let t = synth(Arch::Qwen3, 960, Dtype::F32);
     let gg = write_gguf(&t, Arch::Qwen3, Dtype::F32, Dtype::F32, 32, "unsup");
     let bytes = std::fs::read(&gg).unwrap();
-    let with = |extra: &[(&str, Md)], name: &str| {
-        // re-write the header with extra metadata, keeping the tensors
+    let with_x = |extra: &[(&str, Md)], extra_t: &[(&str, GgmlType, Vec<u64>, Vec<u8>)], name: &str| {
+        // re-write the header with extra metadata (and optional extra tensors), keeping the tensors
         let g = gguf::parse_header(&bytes).unwrap();
         let mut kvs: Vec<(String, Md)> = vec![];
         for (k, v) in &g.metadata {
@@ -309,22 +309,42 @@ fn unsupported_models_are_clear_errors() {
             }
         }
         kvs.extend(extra.iter().map(|(k, v)| (k.to_string(), v.clone())));
-        let tensors: Vec<T> = g
+        let mut tensors: Vec<T> = g
             .tensors
             .iter()
             .map(|ti| T { name: ti.name.clone(), ty: ti.ty, dims: ti.dims.iter().map(|&d| d as u64).collect(), data: bytes[g.data_start + ti.offset..g.data_start + ti.offset + ti.nbytes].to_vec() })
             .collect();
+        tensors.extend(extra_t.iter().map(|(n, ty, dims, data)| T { name: n.to_string(), ty: *ty, dims: dims.clone(), data: data.clone() }));
         let refs: Vec<(&str, Md)> = kvs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         let p = tmp(&format!("{name}.gguf"));
         std::fs::write(&p, build(&refs, &tensors, 32)).unwrap();
         Gguf::open(&p, Device::Gpu).unwrap()
     };
+    let with = |extra: &[(&str, Md)], name: &str| with_x(extra, &[], name);
     let unsupported = |g: &Gguf| matches!(g.load_model(), Err(Error::Unsupported(_)));
     assert!(with(&[], "plain").load_model().is_ok());
-    let yarn = with(&[("qwen3.rope.scaling.type", Md::Str("yarn".into())), ("qwen3.rope.scaling.factor", Md::F32(4.0)), ("qwen3.rope.scaling.original_context_length", Md::U32(32768))], "yarn");
+    let yarn_md = [("qwen3.rope.scaling.type", Md::Str("yarn".into())), ("qwen3.rope.scaling.factor", Md::F32(4.0)), ("qwen3.rope.scaling.original_context_length", Md::U32(32768))];
+    let yarn = with(&yarn_md, "yarn");
     let rs = yarn.model_config().unwrap().rope_scaling;
     assert_eq!((rs.kind.as_deref(), rs.factor, rs.original_context_length), (Some("yarn"), Some(4.0), Some(32768)));
-    assert!(unsupported(&yarn), "yarn scaling");
+    // Qwen3 YaRN loads: resolved Scaling::Yarn with beta defaults 32/1, truncate, attention_factor = yarn_mscale(4, 1)
+    let ym = yarn.load_model().expect("qwen3 yarn scaling loads");
+    match ym.config.rope_scaling {
+        rustmlx::rope::Scaling::Yarn { factor, original_max_position_embeddings, beta_fast, beta_slow, truncate, attention_factor } => {
+            assert_eq!(factor.to_bits(), 4.0f64.to_bits());
+            assert_eq!(original_max_position_embeddings.to_bits(), 32768.0f64.to_bits());
+            assert_eq!(beta_fast.to_bits(), 32.0f64.to_bits());
+            assert_eq!(beta_slow.to_bits(), 1.0f64.to_bits());
+            assert!(truncate);
+            assert_eq!(attention_factor.to_bits(), reference::rope::yarn_mscale(4.0, 1.0).to_bits());
+        }
+        other => panic!("expected Scaling::Yarn, got {other:?}"),
+    }
+    // combined scaling stays refused: YaRN + scale_linear and YaRN + rope_freqs.weight (freq_factors)
+    let mut yarn_lin = yarn_md.to_vec();
+    yarn_lin.push(("qwen3.rope.scale_linear", Md::F32(2.0)));
+    assert!(unsupported(&with(&yarn_lin, "yarn_scale_linear")), "yarn + scale_linear");
+    assert!(unsupported(&with_x(&yarn_md, &[("rope_freqs.weight", GgmlType::F32, vec![16], vec![0u8; 64])], "yarn_freqs")), "yarn + freq_factors");
     assert!(with(&[("qwen3.rope.scaling.type", Md::Str("none".into()))], "none").load_model().is_ok());
     assert!(with(&[("qwen3.rope.scaling.type", Md::Str("linear".into())), ("qwen3.rope.scaling.factor", Md::F32(1.0))], "lin1").load_model().is_ok());
     assert!(unsupported(&with(&[("qwen3.rope.scaling.type", Md::Str("linear".into())), ("qwen3.rope.scaling.factor", Md::F32(2.0))], "lin2")));
