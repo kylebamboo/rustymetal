@@ -127,10 +127,12 @@ impl BertModel {
         // into `ffn_gate` (first, activated half) and `ffn_up` (second half)
         let split_gate = g.tensors().iter().any(|t| t.name.starts_with("blk.") && t.name.ends_with(".ffn_gate.weight"));
         for t in g.tensors() {
-            if t.name.starts_with("cls.") {
-                continue;
-            }
             let Some(hf) = gguf_bert_hf_name(arch, &t.name, num_layers, split_gate) else {
+                // Unmapped `cls.*` (MLM `cls.predictions`, ModernBERT `cls.norm`) stays skipped
+                // so an embedding GGUF still loads. Mapped `cls` / `cls.output` are the head.
+                if t.name.starts_with("cls.") {
+                    continue;
+                }
                 return Err(Error::Unsupported(format!(
                     "GGUF {arch_name} tensor {:?} has no counterpart in BertModel",
                     t.name
@@ -168,6 +170,16 @@ impl BertModel {
         } else {
             max_position_embeddings
         };
+        let labels_key = format!("{arch_name}.classifier.output_labels");
+        let num_labels = match g.get(&labels_key) {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|x| u32::try_from(x).ok())
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| md_err(format!("{labels_key} must be a positive integer")))?,
+            ),
+        };
         let config = BertConfig {
             arch,
             hidden_size,
@@ -194,6 +206,7 @@ impl BertModel {
             default_pooling,
             normalize_by_default: true,
             quantization: None,
+            num_labels,
         };
         Self::from_weights(config, &Weights::from_parts(arrays, quantised), g.device())
     }
@@ -205,6 +218,17 @@ fn gguf_bert_hf_name(arch: BertArch, gguf: &str, layers: usize, split_gate: bool
         return None;
     }
     match base {
+        // llama.cpp TENSOR_NAMES: `cls` and `cls.output` are the cross-encoder head.
+        "cls" | "cls.output" => {
+            let stem = match (arch, base) {
+                (BertArch::Bert, "cls") => "pooler.dense",
+                (BertArch::Bert, "cls.output") => "classifier",
+                (BertArch::Roberta, "cls") => "classifier.dense",
+                (BertArch::Roberta, "cls.output") => "classifier.out_proj",
+                _ => return None,
+            };
+            return Some(format!("{stem}.{suffix}"));
+        }
         "token_embd" => return Some(format!("embeddings.word_embeddings.{suffix}")),
         "position_embd" if matches!(arch, BertArch::Bert | BertArch::Roberta) => {
             return Some(format!("embeddings.position_embeddings.{suffix}"));

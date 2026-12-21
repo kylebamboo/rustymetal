@@ -16,8 +16,9 @@
 //!   override a top-level ByteLevel's flag from `tokenizer_config.json`; this type does not
 //!   (`hf_to_gguf` applies that override only where it mimics the converter);
 //! - added tokens (matched in the raw text, leftmost-longest) without lstrip/rstrip/
-//!   single_word; post-processor none, `ByteLevel`, one `TemplateProcessing` (single
-//!   sequence), or a `Sequence` of those; decoder `ByteLevel` (HF's per-token rule).
+//!   single_word; post-processor none, `ByteLevel`, `RobertaProcessing`,
+//!   one `TemplateProcessing` (`single`, and `pair` when present), or a `Sequence`
+//!   of those (`BertProcessing` is WordPiece-only); decoder `ByteLevel` (HF's per-token rule).
 //! - duplicate merges and token ids >= 2^24 are refused.
 //!
 //! Character classes: `\p{L}`, `\p{N}` and `\s` exactly as HF's bundled Oniguruma matches
@@ -34,6 +35,7 @@ mod gguf_ref_case_tables;
 mod gguf_ref_tables;
 mod load;
 mod nfc;
+mod pair;
 mod nfc_tables;
 mod pretokenize;
 mod spm_bpe;
@@ -131,6 +133,8 @@ pub struct Tokenizer {
     char_bytes: HashMap<char, u8>,
     prefix: Vec<u32>,
     suffix: Vec<u32>,
+    /// Pair layout for [`Tokenizer::encode_pair`]. `None` when there is no pair form.
+    pair: pair::PairTemplate,
     /// GGUF: the BOS id `encode(.., true)` prepends (the GGUF reference's `add_bos` rule).
     bos: Option<u32>,
     /// Gemma 4 SPM-style `▁` space-escaped raw-UTF-8 BPE with `<0xXX>` byte fallback (`None`: byte-level BPE).

@@ -2,6 +2,7 @@
 //! post-processor template.
 
 use super::pretokenize::{LLAMA3_PATTERN, QWEN35_PATTERN, QWEN_PATTERN};
+use super::pair::{PairPiece, PairSide, PairTemplate, SequenceWrap, merge_pair, roberta_pieces};
 use super::{
     AddedToken, ChatTemplateMeta, Classes, MAX_VOCAB, Pattern, Tokenizer, byte_chars, fmt_err,
     unsupported,
@@ -175,7 +176,7 @@ impl Tokenizer {
             v.sort_by_key(|&i| std::cmp::Reverse(added[i].match_content.len()));
         }
         let mut templates = 0;
-        let (prefix, suffix) = post_processor(get("post_processor"), &mut templates)?;
+        let wrap = post_processor(get("post_processor"), &mut templates)?;
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         Ok(Tokenizer {
             instance_id: super::next_tokenizer_id(),
@@ -199,8 +200,9 @@ impl Tokenizer {
             empty_ids: std::collections::HashSet::new(),
             byte_chars: bc,
             char_bytes,
-            prefix,
-            suffix,
+            prefix: wrap.prefix,
+            suffix: wrap.suffix,
+            pair: wrap.pair,
             bos: None,
             spm_bpe: None,
             wordpiece: None,
@@ -283,11 +285,11 @@ fn load_hf_dir_chat_meta(dir: &Path, tok: &mut Tokenizer) {
     tok.chat_meta = meta;
 }
 
-/// (prefix ids, suffix ids) of the single-sequence template.
-pub(super) fn post_processor(p: &Json, templates: &mut usize) -> Result<(Vec<u32>, Vec<u32>)> {
+/// Single-sequence prefix/suffix, plus the pair template when the processor has one.
+pub(super) fn post_processor(p: &Json, templates: &mut usize) -> Result<SequenceWrap> {
     match p.get("type").and_then(Json::as_str) {
-        None if p.is_null() => Ok((vec![], vec![])),
-        Some("ByteLevel") => Ok((vec![], vec![])),
+        None if p.is_null() => Ok(SequenceWrap::none()),
+        Some("ByteLevel") => Ok(SequenceWrap::none()),
         Some("RobertaProcessing") => {
             let id_of = |key: &str| -> Result<u32> {
                 let arr = p
@@ -299,16 +301,19 @@ pub(super) fn post_processor(p: &Json, templates: &mut usize) -> Result<(Vec<u32
                     .and_then(|x| u32::try_from(x).ok())
                     .ok_or_else(|| fmt_err(format!("RobertaProcessing {key} id")))
             };
-            Ok((vec![id_of("cls")?], vec![id_of("sep")?]))
+            let cls = id_of("cls")?;
+            let sep = id_of("sep")?;
+            Ok(SequenceWrap { prefix: vec![cls], suffix: vec![sep], pair: roberta_pieces(cls, sep) })
         }
         Some("Sequence") => {
-            let (mut pre, mut suf) = (vec![], vec![]);
+            let mut wrap = SequenceWrap::none();
             for q in p.get("processors").and_then(Json::as_array).unwrap_or(&[]) {
-                let (a, b) = post_processor(q, templates)?;
-                pre.extend(a);
-                suf.extend(b);
+                let child = post_processor(q, templates)?;
+                wrap.prefix.extend(child.prefix);
+                wrap.suffix.extend(child.suffix);
+                wrap.pair = merge_pair(wrap.pair, child.pair);
             }
-            Ok((pre, suf))
+            Ok(wrap)
         }
         Some("TemplateProcessing") => {
             // HF applies a Sequence's processors in turn (later prefixes go first); one
@@ -322,6 +327,12 @@ pub(super) fn post_processor(p: &Json, templates: &mut usize) -> Result<(Vec<u32
                 let ids = specials.and_then(|s| s.get(name)).and_then(|s| s.get("ids")).and_then(Json::as_array).ok_or_else(|| fmt_err(format!("template token {name:?}")))?;
                 ids.iter().map(|i| i.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| fmt_err("template id"))).collect()
             };
+            let type_id_of = |obj: &Json| -> Result<u32> {
+                obj.get("type_id")
+                    .and_then(Json::as_u64)
+                    .and_then(|x| u32::try_from(x).ok())
+                    .ok_or_else(|| fmt_err("template item type_id"))
+            };
             let (mut pre, mut suf, mut seen_a) = (vec![], vec![], false);
             for item in p.get("single").and_then(Json::as_array).ok_or_else(|| fmt_err("template without `single`"))? {
                 if let Some(s) = item.get("SpecialToken") {
@@ -333,7 +344,33 @@ pub(super) fn post_processor(p: &Json, templates: &mut usize) -> Result<(Vec<u32
                     return Err(unsupported(format!("template item {}", item.to_json())));
                 }
             }
-            Ok((pre, suf))
+            let pair = match p.get("pair").filter(|v| !v.is_null()) {
+                None => PairTemplate::None,
+                Some(Json::Array(items)) if items.is_empty() => PairTemplate::None,
+                Some(Json::Array(items)) => {
+                    let mut pieces = Vec::with_capacity(items.len());
+                    for item in items {
+                        if let Some(s) = item.get("SpecialToken") {
+                            pieces.push(PairPiece::Ids {
+                                token_ids: ids_of(s.get("id").and_then(Json::as_str).unwrap_or(""))?,
+                                type_id: type_id_of(s)?,
+                            });
+                        } else if let Some(seq) = item.get("Sequence") {
+                            let side = match seq.get("id").and_then(Json::as_str) {
+                                Some("A") => PairSide::Query,
+                                Some("B") => PairSide::Document,
+                                _ => return Err(unsupported(format!("template item {}", item.to_json()))),
+                            };
+                            pieces.push(PairPiece::Text { side, type_id: type_id_of(seq)? });
+                        } else {
+                            return Err(unsupported(format!("template item {}", item.to_json())));
+                        }
+                    }
+                    PairTemplate::Pieces(pieces)
+                }
+                Some(other) => return Err(fmt_err(format!("template pair {}", other.to_json()))),
+            };
+            Ok(SequenceWrap { prefix: pre, suffix: suf, pair })
         }
         _ => Err(unsupported(format!("post_processor {}", p.to_json()))),
     }

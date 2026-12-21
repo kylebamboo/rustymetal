@@ -338,6 +338,7 @@ impl BertModel {
                 dense_head.push(lin(&name)?);
             }
         }
+        let class_head = super::head::load_class_head(&config, w, p)?.map(Box::new);
         Ok(BertModel {
             config,
             word_embeddings,
@@ -347,6 +348,7 @@ impl BertModel {
             layers,
             final_norm,
             dense_head,
+            class_head,
             device,
             matmul_impl: MatmulImpl::Exact,
             exec_mode: crate::ExecMode::Exact,

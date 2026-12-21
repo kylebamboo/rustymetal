@@ -195,6 +195,22 @@ pub(super) fn from_gguf_header(h: &Header) -> Result<Option<Tokenizer>> {
     if add_eos && eos as usize >= n {
         return Err(ferr("EOS token id outside the vocabulary"));
     }
+    let opt_id = |k: &str| -> Result<Option<u32>> {
+        match get(k) {
+            None => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .and_then(|x| u32::try_from(x).ok())
+                .map(Some)
+                .ok_or_else(|| ferr(format!("{k} must be a token id"))),
+        }
+    };
+    let in_vocab = |id: Option<u32>| id.filter(|&i| (i as usize) < n);
+    let sep = in_vocab(opt_id("tokenizer.ggml.seperator_token_id")?)
+        .or(in_vocab(opt_id("tokenizer.ggml.separator_token_id")?))
+        .or(if add_eos { Some(eos) } else { None });
+    let arch = get("general.architecture").and_then(Value::as_str);
+    let pair = super::pair::gguf_encoder_pair(arch, bos, sep);
     let bc = byte_chars();
     let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
     Ok(Some(Tokenizer {
@@ -221,6 +237,7 @@ pub(super) fn from_gguf_header(h: &Header) -> Result<Option<Tokenizer>> {
         char_bytes,
         prefix: bos.into_iter().collect(),
         suffix: if add_eos { vec![eos] } else { vec![] },
+        pair,
         bos,
         spm_bpe: None,
         wordpiece: None,

@@ -274,6 +274,9 @@ fn sizing_scales_past_32_slots_and_classifies_lanes() {
     assert_eq!(classify_encoder_lane("GET", "/v1/models"), Lane::Control);
     assert_eq!(classify_encoder_lane("POST", "/v1/embeddings"), Lane::Generation);
     assert_eq!(classify_encoder_lane("POST", "/api/embed"), Lane::Generation);
+    assert_eq!(classify_encoder_lane("POST", "/v1/rerank"), Lane::Generation);
+    assert_eq!(classify_encoder_lane("POST", "/rerank"), Lane::Generation);
+    assert_eq!(classify_encoder_lane("GET", "/v1/rerank"), Lane::Control);
 }
 
 #[test]

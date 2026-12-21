@@ -445,6 +445,7 @@ impl Tokenizer {
             char_bytes,
             prefix: bos.into_iter().collect(),
             suffix: if add_eos { vec![eos] } else { vec![] },
+            pair: super::pair::PairTemplate::None,
             bos,
             spm_bpe,
             wordpiece: None,

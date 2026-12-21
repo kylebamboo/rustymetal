@@ -1,6 +1,6 @@
 //! Dedicated OpenAI- & Ollama-compatible HTTP server for bidirectional [`EncoderModel`]
-//! checkpoints (`POST /v1/embeddings`, `POST /embeddings`, `POST /api/embed`, `GET /health`,
-//! `GET /v1/models`).
+//! checkpoints (`POST /v1/embeddings`, `POST /embeddings`, `POST /api/embed`,
+//! `POST /v1/rerank`, `POST /rerank`, `GET /health`, `GET /v1/models`).
 //!
 //! Connections go through a bounded queue to a fixed pool of HTTP workers (as the decoder
 //! server); one model thread runs the forwards. Every request is bounded ([`EncoderLimits`]):
@@ -20,11 +20,19 @@ use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use std::fmt::Write as _;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 type EncoderReply = std::result::Result<Vec<Vec<f32>>, (u16, String)>;
+
+#[path = "encoder_rerank.rs"]
+mod encoder_rerank;
+
+enum EncoderWork {
+    Embed(EncoderJob),
+    Rerank(encoder_rerank::RerankJob),
+}
 
 struct EncoderJob {
     inputs: Vec<Vec<u32>>,
@@ -114,6 +122,7 @@ pub fn serve_encoder_with_limits(
     let addr = listener.local_addr().map_err(|e| Error::Io(format!("local_addr: {e}")))?;
     let ctx = ConnCtx {
         tok,
+        next_req: AtomicU64::new(1),
         alias: cfg.alias.clone(),
         api_key: cfg.api_key.clone(),
         max_seq: model.max_seq_len().min(cfg.ctx_size).max(1),
@@ -127,12 +136,20 @@ pub fn serve_encoder_with_limits(
         write_timeout: Duration::from_secs(60),
         ingress_full_error: (503, "server_busy", "too many concurrent HTTP connections"),
     };
-    let (job_tx, job_rx) = mpsc::channel::<EncoderJob>();
+    let (job_tx, job_rx) = mpsc::channel::<EncoderWork>();
     std::thread::scope(|outer| {
         outer.spawn(move || {
-            while let Ok(job) = job_rx.recv() {
-                let res = run_encoder_job(&model, &job, limits.attn_bytes_budget);
-                let _ = job.tx.send(res);
+            while let Ok(work) = job_rx.recv() {
+                match work {
+                    EncoderWork::Embed(job) => {
+                        let res = run_encoder_job(&model, &job, limits.attn_bytes_budget);
+                        let _ = job.tx.send(res);
+                    }
+                    EncoderWork::Rerank(job) => {
+                        let res = encoder_rerank::run_rerank(&model, &job);
+                        let _ = job.tx.send(res);
+                    }
+                }
             }
         });
         {
@@ -156,7 +173,7 @@ pub fn serve_encoder_with_limits(
 }
 
 struct EncoderIngress<'a> {
-    job_tx: Mutex<mpsc::Sender<EncoderJob>>,
+    job_tx: Mutex<mpsc::Sender<EncoderWork>>,
     ctx: &'a ConnCtx,
     shutdown: &'a AtomicBool,
     read_timeout: Duration,
@@ -203,6 +220,8 @@ impl IngressHandler for EncoderIngress<'_> {
 /// What every HTTP worker shares.
 struct ConnCtx {
     tok: Tokenizer,
+    /// First rerank response id is `rerank-rx-1`.
+    next_req: AtomicU64,
     alias: String,
     api_key: Option<String>,
     max_seq: usize,
@@ -327,9 +346,14 @@ fn handle_encoder_control(stream: &mut TcpStream, req: &HttpRequest, ctx: &ConnC
     }
 }
 
-fn handle_encoder_work(stream: &mut TcpStream, req: &HttpRequest, job_tx: &mpsc::Sender<EncoderJob>, ctx: &ConnCtx) {
+fn handle_encoder_work(stream: &mut TcpStream, req: &HttpRequest, job_tx: &mpsc::Sender<EncoderWork>, ctx: &ConnCtx) {
     let path = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path) {
+        ("POST", "/v1/rerank" | "/rerank") => {
+            if let Err((code, kind, msg)) = encoder_rerank::handle(stream, req, job_tx, ctx) {
+                let _ = write_error(stream, code, kind, &msg);
+            }
+        }
         ("POST", "/v1/embeddings" | "/embeddings") => {
             if let Err((code, kind, msg)) = handle_openai_embeddings(stream, req, job_tx, ctx) {
                 let _ = write_error(stream, code, kind, &msg);
@@ -413,7 +437,7 @@ fn parse_inputs(
 fn handle_openai_embeddings(
     stream: &mut TcpStream,
     req: &HttpRequest,
-    job_tx: &mpsc::Sender<EncoderJob>,
+    job_tx: &mpsc::Sender<EncoderWork>,
     ctx: &ConnCtx,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let bad = |m: String| (400u16, "invalid_request_error", m);
@@ -461,7 +485,7 @@ fn handle_openai_embeddings(
     let prompt_tokens: usize = inputs.iter().map(Vec::len).sum();
     let (tx, rx) = mpsc::channel();
     job_tx
-        .send(EncoderJob { inputs, pooling, dimensions, normalize, tx })
+        .send(EncoderWork::Embed(EncoderJob { inputs, pooling, dimensions, normalize, tx }))
         .map_err(|_| (503, "server_error", "encoder worker unavailable".into()))?;
     let vectors = match rx.recv() {
         Ok(Ok(v)) => v,
@@ -489,7 +513,7 @@ fn handle_openai_embeddings(
 fn handle_ollama_embed(
     stream: &mut TcpStream,
     req: &HttpRequest,
-    job_tx: &mpsc::Sender<EncoderJob>,
+    job_tx: &mpsc::Sender<EncoderWork>,
     ctx: &ConnCtx,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
@@ -497,7 +521,7 @@ fn handle_ollama_embed(
     check_request_size(&inputs, ctx)?;
     let (tx, rx) = mpsc::channel();
     job_tx
-        .send(EncoderJob { inputs, pooling: None, dimensions: None, normalize: None, tx })
+        .send(EncoderWork::Embed(EncoderJob { inputs, pooling: None, dimensions: None, normalize: None, tx }))
         .map_err(|_| (503, "server_error", "encoder worker unavailable".into()))?;
     let vectors = match rx.recv() {
         Ok(Ok(v)) => v,

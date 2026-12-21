@@ -297,4 +297,14 @@ impl EncoderModel {
             EncoderModel::T5(m) => m.embed_batch(sequences, pad_id, pooling, dim, norm),
         }
     }
+
+    /// Cross-encoder relevance probability in `[0, 1]` for one already-encoded pair.
+    /// Gemma and T5 have no classification head.
+    pub fn relevance_score(&self, tokens: &[u32], token_type_ids: &[u32]) -> Result<f32> {
+        match self {
+            EncoderModel::Bert(m) => m.relevance_score(tokens, token_type_ids),
+            EncoderModel::Gemma(_) => Err(Error::Unsupported("gemma encoder has no cross-encoder head".into())),
+            EncoderModel::T5(_) => Err(Error::Unsupported("t5 encoder has no cross-encoder head".into())),
+        }
+    }
 }

@@ -279,8 +279,8 @@ impl Unigram {
         }
 
         let mut templates = 0usize;
-        let (prefix, suffix) = match j.get("post_processor") {
-            None | Some(Json::Null) => (vec![], vec![]),
+        let wrap = match j.get("post_processor") {
+            None | Some(Json::Null) => super::pair::SequenceWrap::none(),
             Some(p) => super::load::post_processor(p, &mut templates)?,
         };
 
@@ -323,8 +323,9 @@ impl Unigram {
             empty_ids: HashSet::new(),
             byte_chars: bc,
             char_bytes,
-            prefix,
-            suffix,
+            prefix: wrap.prefix,
+            suffix: wrap.suffix,
+            pair: wrap.pair,
             bos: None,
             spm_bpe: None,
             wordpiece: None,

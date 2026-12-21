@@ -130,7 +130,7 @@ impl WordPiece {
         }
 
         let mut templates = 0usize;
-        let (prefix, suffix) = parse_hf_post_processor(get("post_processor"), &mut templates)?;
+        let wrap = parse_hf_post_processor(get("post_processor"), &mut templates)?;
         let bc = byte_chars();
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         Ok(Some(Tokenizer {
@@ -155,8 +155,9 @@ impl WordPiece {
             empty_ids: HashSet::new(),
             byte_chars: bc,
             char_bytes,
-            prefix,
-            suffix,
+            prefix: wrap.prefix,
+            suffix: wrap.suffix,
+            pair: wrap.pair,
             bos: None,
             spm_bpe: None,
             wordpiece: Some(WordPiece {
@@ -309,6 +310,8 @@ impl WordPiece {
         };
         let bc = byte_chars();
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
+        let arch = get("general.architecture").and_then(Value::as_str);
+        let pair = super::pair::gguf_encoder_pair(arch, bos, if add_sep { Some(sep) } else { None });
         Ok(Some(Tokenizer {
             instance_id: super::next_tokenizer_id(),
             vocab,
@@ -333,6 +336,7 @@ impl WordPiece {
             char_bytes,
             prefix: bos.into_iter().collect(),
             suffix: if add_sep { vec![sep] } else { vec![] },
+            pair,
             bos,
             spm_bpe: None,
             wordpiece: Some(WordPiece {
@@ -442,7 +446,7 @@ fn parse_hf_decoder(d: &Json, m: &Json) -> Result<(String, bool)> {
     }
 }
 
-fn parse_hf_post_processor(p: &Json, templates: &mut usize) -> Result<(Vec<u32>, Vec<u32>)> {
+fn parse_hf_post_processor(p: &Json, templates: &mut usize) -> Result<super::pair::SequenceWrap> {
     if p.get("type").and_then(Json::as_str) == Some("BertProcessing") {
         let pair_id = |k: &str| -> Result<u32> {
             let arr = p.get(k).and_then(Json::as_array).ok_or_else(|| fmt_err(format!("BertProcessing {k} missing")))?;
@@ -451,7 +455,13 @@ fn parse_hf_post_processor(p: &Json, templates: &mut usize) -> Result<(Vec<u32>,
                 .and_then(|x| u32::try_from(x).ok())
                 .ok_or_else(|| fmt_err(format!("BertProcessing {k} id")))
         };
-        return Ok((vec![pair_id("cls")?], vec![pair_id("sep")?]));
+        let cls = pair_id("cls")?;
+        let sep = pair_id("sep")?;
+        return Ok(super::pair::SequenceWrap {
+            prefix: vec![cls],
+            suffix: vec![sep],
+            pair: super::pair::bert_pieces(cls, sep),
+        });
     }
     super::load::post_processor(p, templates)
 }
