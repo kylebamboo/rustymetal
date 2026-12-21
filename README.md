@@ -78,7 +78,7 @@ For comparison on the same machine:
 - `llama.cpp` native runtime ≈ 36 MB (plus OpenSSL)
 - A Python stack that can do the same conversion + PEFT/TRL fine-tuning ≈ 3–6+ GB
 
-The difference comes from purpose-built pure-Rust components, runtime Metal shader compilation cached on disk via `MTLBinaryArchive` (`~3.7 MB` persistent archive, sub-second warm startup), copy-on-write `mmap` weight loading (float tensors and Q4_K GGUF tensors, which are stored as the file's own bytes ([layout](docs/QUANT_LAYOUT.md)), are used in place from the mapping: no copy, resident on demand; the other block-quantised formats (Q5_K, Q6_K and Q4_0 as interleaved rows) are repacked into aligned planes by a parallel load pool; [details](docs/MAPPED_WEIGHTS.md), [repack cost](docs/moe.md#memory-what-the-repack-costs)), and a single shared engine for inference and training.
+The difference comes from purpose-built pure-Rust components, runtime Metal shader compilation cached on disk via `MTLBinaryArchive` (`~3.7 MB` persistent archive, sub-second warm startup), copy-on-write `mmap` weight loading (float tensors and Q4_K / Q6_K GGUF tensors, which are stored as the file's own bytes ([layout](docs/QUANT_LAYOUT.md)), are used in place from the mapping: no copy, resident on demand; the other block-quantised formats (Q5_K and Q4_0 as interleaved rows) are repacked into aligned planes by a parallel load pool; [details](docs/MAPPED_WEIGHTS.md), [repack cost](docs/moe.md#memory-what-the-repack-costs)), and a single shared engine for inference and training.
 
 ## Install and quick start
 
@@ -214,7 +214,7 @@ Measured against llama.cpp on the same GGUF files (M3 Ultra, f16 K/V, flash atte
 | Qwen3-8B (Q4_K_M) | 0.78 / 0.70 | 0.76 / 0.72 | 0.64 at 32k (attention at depth) |
 | gpt-oss-20b (MXFP4) | 0.83 / 0.75 | 0.77 (pp512) | 8k decode 63 to 100 tok/s from a split-K attention kernel |
 
-Where it is still behind: **prefill is 0.68 to 0.80 of llama.cpp on every quantisation type** (the tiled GGUF GEMM; work in progress), decode at depth trails by 0.05 to 0.15 on most dense models, and Q5_0 decode is 0.86 / 0.72. MLA decode (GLM-4.7-Flash, DeepSeek, Mistral Small 4) uses a `simdgroup_matrix` kernel from 4096 keys: GLM-4.7-Flash 52 to 56 tok/s at 8k and 27 to 36 at 32k (`RUSTYMETAL_MLA_SCALAR=1` restores the old kernel; Exact is unchanged). Mistral Small 4 has no recorded rustymetal decode run (a mappable Q6_K layout is still required; the 16 GiB single-buffer view cap is lifted by per-buffer mmap windows). Open items: [docs/ROADMAP.md](docs/ROADMAP.md#what-remains-prioritised).
+Where it is still behind: **prefill is 0.68 to 0.80 of llama.cpp on every quantisation type** (the tiled GGUF GEMM; work in progress), decode at depth trails by 0.05 to 0.15 on most dense models, and Q5_0 decode is 0.86 / 0.72. MLA decode (GLM-4.7-Flash, DeepSeek, Mistral Small 4) uses a `simdgroup_matrix` kernel from 4096 keys: GLM-4.7-Flash 52 to 56 tok/s at 8k and 27 to 36 at 32k (`RUSTYMETAL_MLA_SCALAR=1` restores the old kernel; Exact is unchanged). Mistral Small 4 has no recorded rustymetal decode run (the 16 GiB single-buffer view cap is lifted by per-buffer mmap windows, and Q6_K tensors are now mapped in place from the file). Open items: [docs/ROADMAP.md](docs/ROADMAP.md#what-remains-prioritised).
 
 ### Serving modes, benchmarks and head-to-head numbers
 
@@ -280,7 +280,7 @@ Every subcommand runs via the single `rustymetal` binary (full flag tables, Rust
 - [Output quality vs llama.cpp](docs/EVAL.md) — perplexity and KL-divergence methodology and measurements
 - [The bit-exact contract](docs/contract.md) & [Full FP specification](docs/FP_CONTRACT.md) — T0–T3 tiers, floating-point rules and companion contracts
 - [Matmul tuning inside T2](docs/MATMUL_TUNING.md) — dense prefill / training matmul headroom study
-- [Quantised weight row layout](docs/QUANT_LAYOUT.md) — Q4_K (the file's bytes), Q5_K, Q6_K and Q4_0 interleaved rows, the decode matvec kernels, consumers audited, per-type measurements (which types were not ported and why)
+- [Quantised weight row layout](docs/QUANT_LAYOUT.md) — Q4_K and Q6_K (the file's bytes), Q5_K and Q4_0 interleaved rows, the decode matvec kernels, consumers audited, per-type measurements (which types were not ported and why)
 - [Quant matrix](docs/QUANT_MATRIX.md) — speed, perplexity and KL vs llama.cpp per GGUF type
 - [Weights used in place from the mapped file](docs/MAPPED_WEIGHTS.md) — Q4_K GGUF tensors served by the mapping (no repack), accounting, `--prefetch` / `--no-mmap`, SIGBUS and external-drive notes, measurements
 - [Muse decode fusions](docs/MUSE_DECODE_FUSION.md) — fused norm pairs and the attention-gate fold in the Fast tier, numerics and measurements

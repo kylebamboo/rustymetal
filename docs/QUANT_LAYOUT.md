@@ -182,8 +182,9 @@ KL is not zero because the Fast tier's new kernels regroup the f32 sum (`d * sc 
 
 ## Packed weight loads in the generic T1 kernels
 
-A 53-word Q6_K block is 4-byte aligned only, so `t1_load_seg_words`, `t1_load_seg_words_shared` and
-`t1_moe_load_seg_words` read `packed_uint2/4` for every format. Before / after on synthetic weights (cold ring, min
+The 4-byte-word formats' blocks are only 4-byte aligned, so `t1_load_seg_words`, `t1_load_seg_words_shared` and
+`t1_moe_load_seg_words` read `packed_uint2/4` for every `u32` format, while the verbatim 105-`ushort` Q6_K block is
+2-byte aligned and read through `packed_ushort2/4` (`T1QRead`). Before / after on synthetic weights (cold ring, min
 of 100 reps, two alternating rounds, dense Qwen3-8B shapes and 64 experts x 1536 x 2048 with 8 slots at 8 and 32
 rows through `t1_moe_gguf_qmv` and the bucketed kernels): Q4_0, Q5_0, Q8_0, IQ4_NL, IQ4_XS, Q2_K, Q3_K and MXFP4
 are within +-2% on every shape (single outliers of +30 to +60% in one of two rounds were load from other processes,

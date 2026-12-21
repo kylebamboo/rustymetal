@@ -78,7 +78,7 @@ recurrence is the only schedule; a faster prefill needs a proof of identical bit
 
 - **HF → GGUF export for encoders** (`modules.json`, inverse encoder tensor maps; the WordPiece/Unigram GGUF tokenizer metadata writers are on main) — item 4 below.
 - **MTP polish & batched DeepSeek2 / Glm5Next verify** (`--mtp-min-accept`, per-model avg-accept-length gauge in `/metrics`, `nn/batch_decode.rs`) — item 5 below.
-- **Memory & mapped weights:** a mappable `Q6_K` layout for Mistral Small 4 (the 16 GiB view cap is lifted by per-buffer mmap windows); `KvCache::shrink_to_fit` / `shrink_to` now ship ([COMPACTION.md](COMPACTION.md)) — Open items & item 8 below.
+- **Memory & mapped weights:** Q6_K verbatim 210-byte mapped layout (tensors used in place from the file; the 16 GiB view cap is lifted by per-buffer mmap windows); `KvCache::shrink_to_fit` / `shrink_to` now ship ([COMPACTION.md](COMPACTION.md)) — Open items & item 8 below.
 
 1. **Serving internals:** ragged `B > 1` batched decode (up to 16 slots per weight read) and dual-lane blocking HTTP ingress (`serve/ingress.rs`: dedicated control lane, `total_slots + max_queue_depth` sizing with `429` + `Retry-After`, blocking `accept()`, and whole-request `408` read deadline) already ship; what is left:
    - **Paged KV in serve (Plan E):** `kvcache::PagedKvPool` (refcounted 256-token blocks, CoW) exists as a library primitive, but serve slots still use one contiguous `KvCache` each plus the radix prefix cache, and no attention kernel reads through a block table.
@@ -108,7 +108,7 @@ recurrence is the only schedule; a faster prefill needs a proof of identical bit
    - **Low, conditional: Exact-tier MLA split-K,** only if the matrix shows an occupancy-bound long-context MLA model (Mistral Small 4 is not yet measured): define the split tree in `reference` and regenerate the golden hashes.
    - **Low, only after the matrix: indirect command buffers and a quantised latent cache** (`--kv-quant` is refused for MLA; the MLA kernel is not bandwidth-limited yet).
 8. **Models not done:**
-   - **Mistral Small 4 clean run on a 96 GB machine** (high, blocks its benchmark row): the 16 GiB single-buffer view cap is lifted; a mappable Q6_K layout is still required (Q6_K is copied). The 25.7 of 72.6 GB figure is the old single-buffer measurement.
+   - **Mistral Small 4 clean run on a 96 GB machine** (high, blocks its benchmark row): the 16 GiB single-buffer view cap is lifted and Q6_K is now mapped in place (210-byte verbatim layout); the remaining copied bytes are the Q5_K and Q8_0 tensors. The 25.7 of 72.6 GB figure is the old single-buffer measurement.
    - **Laguna-S-2.1 (117.6B)** (medium): needs an exclusive machine to validate.
    - **NemoChonk / Mistral NemoChonk** (low): re-check stability before claiming support.
    - **LFM2 follow-ups** (low): a Pythonic tool-call family (`<|tool_call_start|>[f(a=1)]<|tool_call_end|>`; calls come back as content today), Fast-tier decode fusions (decode is 0.75 to 0.80 of the reference), a real dense `lfm2` run, LFM3 and the sliding-window and decision-head variants (refused).
