@@ -265,10 +265,11 @@ fn q6k_odd_block_odd_row_and_expert_split_alignment() {
         }
     }
 
-    // Odd-expert split (`E=3, N=6 -> [3, 3], K=256`): part 0 is a view (offset 0), part 1 falls back
-    // to an owned contiguous copy (offset 3*105 = 315 u16s = 630 bytes, 2 mod 4).
+    // Odd-expert split (`E in {1, 3}, N=6 -> [3, 3], K=256`): part 0 is a view (offset 0), part 1 falls back
+    // to an owned contiguous copy (`Prim::Copy`, including `E == 1` where `qs3` is already row-major;
+    // offset 3*105 = 315 u16s = 630 bytes, 2 mod 4).
     // Even-expert split (`E=3, N=8 -> [4, 4], K=256`): both parts stay zero-copy views (4*210 = 840 B, 0 mod 4).
-    for (e, im, k, expect_part1_view) in [(3usize, 3usize, 256usize, false), (3, 4, 256, true)] {
+    for (e, im, k, expect_part1_view) in [(1usize, 3usize, 256usize, false), (3, 3, 256, false), (3, 4, 256, true)] {
         let row_bytes = (k / 256) * 210;
         let g_raw = q6k_blocks(&mut r, e * im * k / 256);
         let u_raw = q6k_blocks(&mut r, e * im * k / 256);
@@ -295,16 +296,16 @@ fn q6k_odd_block_odd_row_and_expert_split_alignment() {
             }
 
             for (view, sep, tag) in [(vg, &g, "gate"), (vu, &u, "up")] {
-                assert_eq!(bits(&view.try_dequantize(Dtype::F32).unwrap()), bits(&sep.try_dequantize(Dtype::F32).unwrap()), "{d:?} im={im} {tag} dequant");
+                assert_eq!(bits(&view.try_dequantize(Dtype::F32).unwrap()), bits(&sep.try_dequantize(Dtype::F32).unwrap()), "{d:?} e={e} im={im} {tag} dequant");
             }
             for (t, s) in [(1usize, 2usize), (3, 2), (10, 2)] {
                 let xv: Vec<f32> = (0..t * s * k).map(|_| r.uniform(-1.0, 1.0)).collect();
-                let ids: Vec<u32> = (0..t * s).map(|i| ((i * 2 + 1) % (e + 1)) as u32).collect();
+                let ids: Vec<u32> = (0..t * s).map(|i| ((i * 3 + 1) % (e + 1)) as u32).collect();
                 let ix = Array::from_indices(&ids, &[t, s], d).unwrap();
                 let x = Array::from_slice(&xv, &[t, s, k], d).unwrap();
-                assert_eq!(bits(&x.try_gather_gguf_matmul(&ix, vg).unwrap()), bits(&x.try_gather_gguf_matmul(&ix, &g).unwrap()), "{d:?} im={im} gate {t}x{s}");
-                assert_eq!(bits(&x.try_gather_gguf_matmul(&ix, vu).unwrap()), bits(&x.try_gather_gguf_matmul(&ix, &u).unwrap()), "{d:?} im={im} up {t}x{s}");
-                assert_eq!(bits(&x.try_gather_gguf_swiglu(&ix, vg, vu).unwrap()), bits(&x.try_gather_gguf_swiglu(&ix, &g, &u).unwrap()), "{d:?} im={im} swiglu {t}x{s}");
+                assert_eq!(bits(&x.try_gather_gguf_matmul(&ix, vg).unwrap()), bits(&x.try_gather_gguf_matmul(&ix, &g).unwrap()), "{d:?} e={e} im={im} gate {t}x{s}");
+                assert_eq!(bits(&x.try_gather_gguf_matmul(&ix, vu).unwrap()), bits(&x.try_gather_gguf_matmul(&ix, &u).unwrap()), "{d:?} e={e} im={im} up {t}x{s}");
+                assert_eq!(bits(&x.try_gather_gguf_swiglu(&ix, vg, vu).unwrap()), bits(&x.try_gather_gguf_swiglu(&ix, &g, &u).unwrap()), "{d:?} e={e} im={im} swiglu {t}x{s}");
                 if d == Device::Gpu {
                     let fg = x.try_fast_gather_gguf_matmul(&ix, vg).unwrap().to_vec().unwrap();
                     let tg = x.try_gather_gguf_matmul(&ix, &g).unwrap().to_vec().unwrap();
@@ -313,9 +314,10 @@ fn q6k_odd_block_odd_row_and_expert_split_alignment() {
                     for (got, want, name) in [(fg, tg, "gate"), (fu, tu, "up")] {
                         let finite_got: Vec<f32> = got.iter().copied().filter(|v| v.is_finite()).collect();
                         let finite_want: Vec<f32> = want.iter().copied().filter(|v| v.is_finite()).collect();
+                        assert!(!finite_want.is_empty());
                         assert_eq!(finite_got.len(), finite_want.len());
                         let (_, rel) = max_rel_err(&finite_got, &finite_want);
-                        assert!(rel < 2e-2, "im={im} fast {name} {t}x{s}: rel={rel}");
+                        assert!(rel < 2e-2, "e={e} im={im} fast {name} {t}x{s}: rel={rel}");
                     }
                 }
             }
