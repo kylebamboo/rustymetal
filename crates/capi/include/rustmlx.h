@@ -25,6 +25,7 @@ typedef uint64_t rx_tokenizer_handle;
 typedef uint64_t rx_model_handle;
 typedef uint64_t rx_cache_handle;
 typedef uint64_t rx_bert_handle;
+typedef uint64_t rx_wsp_session_handle;
 
 typedef enum rx_status_t {
     RX_OK = 0,
@@ -33,7 +34,8 @@ typedef enum rx_status_t {
     RX_ERR_IO = 3,
     RX_ERR_UNSUPPORTED = 4,
     RX_ERR_INTERNAL = 5,
-    RX_ERR_INVALID_HANDLE = 6
+    RX_ERR_INVALID_HANDLE = 6,
+    RX_ERR_BUDGET_EXCEEDED = 7
 } rx_status_t;
 
 typedef enum rx_device_t {
@@ -273,6 +275,157 @@ rx_status_t rx_bert_embed(
     rx_array_handle *out_embedding
 );
 rx_status_t rx_bert_free(rx_bert_handle handle);
+
+/* Weight-Space Patching (WSP) — forward-only localization & transactional surgical weight edits
+ * (zero gradient / backward / vjp / optimizer symbols). */
+typedef enum rx_wsp_target_t {
+    RX_WSP_TARGET_ATTN_OUT = 0,
+    RX_WSP_TARGET_DENSE_MLP = 1,
+    RX_WSP_TARGET_SHARED_EXPERT = 2
+} rx_wsp_target_t;
+
+typedef enum rx_wsp_expert_target_t {
+    RX_WSP_EXPERT_MOE_DOWN = 0,
+    RX_WSP_EXPERT_GEMMA4_MOE_DOWN = 1
+} rx_wsp_expert_target_t;
+
+typedef struct rx_wsp_column_score_t {
+    uint64_t layer;
+    uint64_t expert;      /* valid when has_expert != 0 */
+    uint64_t col;
+    double score;
+    uint32_t has_expert;  /* 0 = dense/shared, 1 = expert */
+    uint32_t reserved;    /* always 0 */
+} rx_wsp_column_score_t;
+
+typedef struct rx_wsp_head_score_t {
+    uint64_t layer;
+    uint64_t head;
+    double score;
+} rx_wsp_head_score_t;
+
+/* Versioned edit options (v1 = 24 bytes); initialise with `rx_wsp_edit_opts_default`. */
+typedef struct rx_wsp_edit_opts_t {
+    uint32_t struct_size;     /* sizeof(rx_wsp_edit_opts_t) */
+    uint32_t reserved;        /* must be 0 */
+    uint32_t norm_preserving; /* 0 = standard projection, 1 = norm-preserving */
+    float scalar;             /* alpha for projection ops */
+    uint64_t expert;          /* expert index for expert projection ops */
+} rx_wsp_edit_opts_t;
+
+rx_status_t rx_wsp_edit_opts_default(rx_wsp_edit_opts_t *out, size_t struct_size);
+rx_status_t rx_wsp_session_new(
+    rx_model_handle model,
+    uint64_t max_forwards,
+    rx_wsp_session_handle *out_handle
+);
+rx_status_t rx_wsp_session_free(rx_wsp_session_handle handle);
+rx_status_t rx_wsp_forwards_remaining(rx_wsp_session_handle handle, uint64_t *out_remaining);
+rx_status_t rx_wsp_snapshot(rx_wsp_session_handle handle);
+rx_status_t rx_wsp_rollback(rx_wsp_session_handle handle);
+rx_status_t rx_wsp_commit(rx_wsp_session_handle handle);
+rx_status_t rx_wsp_locate_down_proj_columns(
+    rx_wsp_session_handle handle,
+    size_t layer,
+    rx_wsp_target_t target,
+    const double *d_res,
+    size_t d_len,
+    const double *mean_act_neg, /* both NULL for explicit static fallback */
+    const double *mean_act_pos,
+    size_t act_len,
+    size_t top_k,
+    rx_wsp_column_score_t *out_scores, /* NULL with capacity == 0 for size query */
+    size_t capacity,
+    size_t *out_len
+);
+rx_status_t rx_wsp_locate_attention_heads(
+    rx_wsp_session_handle handle,
+    size_t layer,
+    const double *d_res,
+    size_t d_len,
+    const double *neg_head_mass,
+    const double *pos_head_mass,
+    size_t num_heads,
+    size_t top_k,
+    rx_wsp_head_score_t *out_scores, /* NULL with capacity == 0 for size query */
+    size_t capacity,
+    size_t *out_len
+);
+rx_status_t rx_wsp_locate_moe_expert_columns(
+    rx_wsp_session_handle handle,
+    size_t layer,
+    rx_wsp_expert_target_t target,
+    const double *d_res,
+    size_t d_len,
+    const uint32_t *neg_tokens,
+    size_t neg_len,
+    const uint32_t *pos_tokens,
+    size_t pos_len,
+    size_t top_k,
+    rx_wsp_column_score_t *out_scores, /* NULL with capacity == 0 for size query */
+    size_t capacity,
+    size_t *out_len
+);
+rx_status_t rx_wsp_apply_project_columns(
+    rx_wsp_session_handle handle,
+    size_t layer,
+    rx_wsp_target_t target,
+    const size_t *cols,
+    size_t cols_len,
+    const float *dir_f32,
+    size_t dir_len,
+    const rx_wsp_edit_opts_t *opts
+);
+rx_status_t rx_wsp_apply_scale_columns(
+    rx_wsp_session_handle handle,
+    size_t layer,
+    rx_wsp_target_t target,
+    const size_t *cols,
+    size_t cols_len,
+    float scale
+);
+rx_status_t rx_wsp_apply_scale_attention_head(
+    rx_wsp_session_handle handle,
+    size_t layer,
+    size_t head,
+    float scale
+);
+rx_status_t rx_wsp_apply_project_expert_columns(
+    rx_wsp_session_handle handle,
+    size_t layer,
+    rx_wsp_expert_target_t target,
+    const size_t *cols,
+    size_t cols_len,
+    const float *dir_f32,
+    size_t dir_len,
+    const rx_wsp_edit_opts_t *opts
+);
+rx_status_t rx_wsp_apply_scale_expert_columns(
+    rx_wsp_session_handle handle,
+    size_t layer,
+    rx_wsp_expert_target_t target,
+    size_t expert,
+    const size_t *cols,
+    size_t cols_len,
+    float scale
+);
+rx_status_t rx_wsp_generate_greedy(
+    rx_wsp_session_handle handle,
+    const uint32_t *prompt,
+    size_t prompt_len,
+    size_t max_new_tokens,
+    const uint32_t *stop_tokens,
+    size_t stop_len,
+    uint32_t *out_tokens,
+    size_t capacity,
+    size_t *out_len
+);
+rx_status_t rx_wsp_export_edits_json(
+    rx_wsp_session_handle handle,
+    char *out_buf, /* NULL with capacity == 0 for size query */
+    size_t capacity,
+    size_t *out_len
+);
 
 #ifdef __cplusplus
 }

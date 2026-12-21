@@ -21,10 +21,13 @@
 
 mod generate;
 mod models;
+mod wsp;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_model;
+#[cfg(test)]
+mod tests_wsp;
 
 use rustmlx::{Array, BinaryOp, Device, Dtype, Error};
 use std::cell::RefCell;
@@ -41,6 +44,7 @@ pub const RX_ERR_IO: i32 = 3;
 pub const RX_ERR_UNSUPPORTED: i32 = 4;
 pub const RX_ERR_INTERNAL: i32 = 5;
 pub const RX_ERR_INVALID_HANDLE: i32 = 6;
+pub const RX_ERR_BUDGET_EXCEEDED: i32 = 7;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 const EMPTY_CSTR: &[u8] = b"\0";
@@ -58,12 +62,20 @@ impl<T> Registry<T> {
         Self { map: Mutex::new(HashMap::new()) }
     }
 
-    pub(crate) fn insert(&self, val: T) -> u64 {
+    pub(crate) fn next_id() -> u64 {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn insert(&self, val: T) -> u64 {
+        let id = Self::next_id();
+        self.insert_with_id(id, val);
+        id
+    }
+
+    pub(crate) fn insert_with_id(&self, id: u64, val: T) {
         let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(id, val);
-        id
     }
 
     pub(crate) fn get_cloned(&self, id: u64) -> std::result::Result<T, FfiError>
@@ -109,10 +121,17 @@ pub(crate) fn llama_models() -> &'static Registry<Arc<ModelSlot>> {
 }
 
 /// A registered causal decoder: the model under its lock plus an `epoch` that every successful
-/// weight or execution-mode change (LoRA attach / detach, `rx_model_set_exec_mode`) increments.
+/// weight or execution-mode change (LoRA attach / detach, WSP apply/rollback, `rx_model_set_exec_mode`)
+/// increments, and `active_wsp_session` (`0` = none, else owning WSP session handle).
 pub(crate) struct ModelSlot {
     pub(crate) lock: RwLock<rustmlx::nn::LlamaModel>,
     pub(crate) epoch: AtomicU64,
+    pub(crate) active_wsp_session: AtomicU64,
+}
+
+pub(crate) fn wsp_sessions() -> &'static Registry<Arc<Mutex<wsp::WspSessionSlot>>> {
+    static REG: OnceLock<Registry<Arc<Mutex<wsp::WspSessionSlot>>>> = OnceLock::new();
+    REG.get_or_init(Registry::new)
 }
 
 /// A registered KV cache with the model handle and `ModelSlot::epoch` it was created under;
@@ -138,6 +157,7 @@ pub(crate) enum FfiError {
     InvalidHandle(String),
     InvalidArg(String),
     Internal(String),
+    BudgetExceeded(String),
 }
 
 impl From<Error> for FfiError {
@@ -152,6 +172,7 @@ impl FfiError {
             FfiError::InvalidHandle(m) => (RX_ERR_INVALID_HANDLE, m),
             FfiError::InvalidArg(m) => (RX_ERR_INVALID_ARGUMENT, m),
             FfiError::Internal(m) => (RX_ERR_INTERNAL, m),
+            FfiError::BudgetExceeded(m) => (RX_ERR_BUDGET_EXCEEDED, m),
             FfiError::Rustmlx(e) => {
                 let msg = e.to_string();
                 let code = match e {
