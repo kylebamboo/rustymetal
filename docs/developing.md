@@ -9,7 +9,7 @@
 - `crates/reference`: the spec. `ops` (GPU-semantics f32 primitives), owned transcendentals, fixed-tree
   reductions, quantisation formats, random numbers, sorting.
 - `crates/kernels`: MSL twins of the reference, a pipeline cache, contract probes, and the `fpcheck`
-  binary.
+  and `spillcheck` binaries.
 - `crates/policy`: source-level checks for the engineering rules (std only; `cargo test -p policy`).
   It also keeps the macOS GPU shader archive cache bounded (`gpu_cache`): every process that opens a
   Metal device makes macOS leave a ~7 MB `gpuarchiver-<hex>` folder under
@@ -81,6 +81,7 @@ make mutants        # print the quantised matmul merge-step kill matrix (docs/MU
 make all            # + whole workspace in the test profile (`make test-debug-full`), fpcheck --full,
                     # 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
 cargo run --release -p kernels --bin fpcheck -- --full   # FP contract check on this machine
+cargo run --release -p kernels --bin spillcheck          # T1 decode kernel register-spill audit (reflection usageFlags)
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
 
