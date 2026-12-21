@@ -657,10 +657,12 @@ impl Gguf {
         if format.raw_len(n, k).map_err(|m| Error::Format(format!("GGUF tensor {name:?}: {m}")))? != end - begin {
             return Ok(None); // the caller's own length check reports it
         }
-        match img.words_view(&q_shape, begin, end, self.device)? {
-            Some(qs) => Ok(Some(crate::GgufWeight::from_file_words(format, shape.to_vec(), qs))),
-            None => Ok(None),
-        }
+        let view = match format.qs_dtype() {
+            Dtype::U32 => img.words_view(&q_shape, begin, end, self.device)?,
+            Dtype::F16 => img.u16_view(&q_shape, begin, end, self.device)?,
+            _ => None,
+        };
+        Ok(view.map(|qs| crate::GgufWeight::from_file_words(format, shape.to_vec(), qs)))
     }
 
     /// Hint the kernel to read every shard's tensor data into the page cache now, sequentially and in the

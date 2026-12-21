@@ -21,17 +21,9 @@ static inline float4 t1_load4(device const T* A, long a_row, uint ko, long a_cs,
         t1_to_f32(A[a_row + long(ko + 3u) * a_cs]));
 }
 
-template <uint W_PER_SEG>
+template <typename F, uint W_PER_SEG>
 static inline void t1_load_seg_words(device const uint* QS, ulong qbase, thread uint out[W_PER_SEG]) {
-    if (W_PER_SEG == 4u) {
-        const packed_uint4 v = *reinterpret_cast<device const packed_uint4*>(QS + qbase);
-        out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
-    } else if (W_PER_SEG == 2u) {
-        const packed_uint2 v = *reinterpret_cast<device const packed_uint2*>(QS + qbase);
-        out[0] = v.x; out[1] = v.y;
-    } else {
-        out[0] = QS[qbase];
-    }
+    T1QRead<F>::template seg_words<W_PER_SEG>(QS, qbase, out);
 }
 
 // Dedicated M == 1 QMV: 2 scalar accumulators + 1 float4 activation + 1 float4 weight (~10 live floats).
@@ -70,8 +62,8 @@ template <typename T, typename F>
         const ulong qbase0 = T1QL<F>::at(col0, seg * 16u, p.k);
         const ulong qbase1 = T1QL<F>::at(col1, seg * 16u, p.k);
         uint ws0[W_PER_SEG], ws1[W_PER_SEG];
-        t1_load_seg_words<W_PER_SEG>(QS, qbase0, ws0);
-        if (has1) t1_load_seg_words<W_PER_SEG>(QS, qbase1, ws1);
+        t1_load_seg_words<F, W_PER_SEG>(QS, qbase0, ws0);
+        if (has1) t1_load_seg_words<F, W_PER_SEG>(QS, qbase1, ws1);
         _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
             const uint w0 = ws0[j];
             const uint w1 = has1 ? ws1[j] : 0u;
@@ -146,8 +138,8 @@ template <typename T, typename F>
         const ulong qbase0 = T1QL<F>::at(col0, seg * 16u, p.k);
         const ulong qbase1 = T1QL<F>::at(col1, seg * 16u, p.k);
         _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-            const uint w0 = QS[qbase0 + j];
-            const uint w1 = QS[qbase1 + j];
+            const uint w0 = T1QRead<F>::word(QS, qbase0, j);
+            const uint w1 = T1QRead<F>::word(QS, qbase1, j);
             const typename F::Meta mw0 = F::word(ms0, j);
             const typename F::Meta mw1 = F::word(ms1, j);
             _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
@@ -246,8 +238,8 @@ template <typename T, typename F>
         const ulong qbase0 = T1QL<F>::at(col0, seg * 16u, p.k);
         const ulong qbase1 = T1QL<F>::at(col1, seg * 16u, p.k);
         uint ws0[W_PER_SEG], ws1[W_PER_SEG];
-        t1_load_seg_words<W_PER_SEG>(QS, qbase0, ws0);
-        if (has1) t1_load_seg_words<W_PER_SEG>(QS, qbase1, ws1);
+        t1_load_seg_words<F, W_PER_SEG>(QS, qbase0, ws0);
+        if (has1) t1_load_seg_words<F, W_PER_SEG>(QS, qbase1, ws1);
         _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
             const uint w0 = ws0[j];
             const uint w1 = has1 ? ws1[j] : 0u;
@@ -327,11 +319,11 @@ template <typename T, typename F>
         const ulong gb1 = T1QL<F>::at(col1, seg * 16u, p.k);
         const ulong ub1 = T1QL<F>::at((col1 + p.n), seg * 16u, p.k);
         uint wgs0[W_PER_SEG], wus0[W_PER_SEG], wgs1[W_PER_SEG], wus1[W_PER_SEG];
-        t1_load_seg_words<W_PER_SEG>(QS, gb0, wgs0);
-        t1_load_seg_words<W_PER_SEG>(QS, ub0, wus0);
+        t1_load_seg_words<F, W_PER_SEG>(QS, gb0, wgs0);
+        t1_load_seg_words<F, W_PER_SEG>(QS, ub0, wus0);
         if (has1) {
-            t1_load_seg_words<W_PER_SEG>(QS, gb1, wgs1);
-            t1_load_seg_words<W_PER_SEG>(QS, ub1, wus1);
+            t1_load_seg_words<F, W_PER_SEG>(QS, gb1, wgs1);
+            t1_load_seg_words<F, W_PER_SEG>(QS, ub1, wus1);
         }
         _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
             const uint wg0 = wgs0[j], wu0 = wus0[j];

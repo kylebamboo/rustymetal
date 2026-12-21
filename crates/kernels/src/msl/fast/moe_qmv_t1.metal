@@ -21,17 +21,9 @@ inline float4 t1_moe_qmv_load4(device const T* X, long base, uint off, long cs, 
     );
 }
 
-template <uint W_PER_SEG>
+template <typename F, uint W_PER_SEG>
 static inline void t1_moe_load_seg_words(device const uint* QS, ulong qbase, thread uint out[W_PER_SEG]) {
-    if (W_PER_SEG == 4u) {
-        const packed_uint4 v = *reinterpret_cast<device const packed_uint4*>(QS + qbase);
-        out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
-    } else if (W_PER_SEG == 2u) {
-        const packed_uint2 v = *reinterpret_cast<device const packed_uint2*>(QS + qbase);
-        out[0] = v.x; out[1] = v.y;
-    } else {
-        out[0] = QS[qbase];
-    }
+    T1QRead<F>::template seg_words<W_PER_SEG>(QS, qbase, out);
 }
 
 template <typename T, typename F>
@@ -87,8 +79,8 @@ template <typename T, typename F>
         const ulong qbase0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
         const ulong qbase1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
         uint ws0[W_PER_SEG], ws1[W_PER_SEG];
-        t1_moe_load_seg_words<W_PER_SEG>(QS, qbase0, ws0);
-        if (has1) t1_moe_load_seg_words<W_PER_SEG>(QS, qbase1, ws1);
+        t1_moe_load_seg_words<F, W_PER_SEG>(QS, qbase0, ws0);
+        if (has1) t1_moe_load_seg_words<F, W_PER_SEG>(QS, qbase1, ws1);
         _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
             const uint w0 = ws0[j];
             const uint w1 = has1 ? ws1[j] : 0u;
@@ -184,11 +176,11 @@ template <typename T, typename F>
         const ulong qbase0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
         const ulong qbase1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
         uint wgs0[W_PER_SEG], wus0[W_PER_SEG], wgs1[W_PER_SEG], wus1[W_PER_SEG];
-        t1_moe_load_seg_words<W_PER_SEG>(G_QS, qbase0, wgs0);
-        t1_moe_load_seg_words<W_PER_SEG>(U_QS, qbase0, wus0);
+        t1_moe_load_seg_words<F, W_PER_SEG>(G_QS, qbase0, wgs0);
+        t1_moe_load_seg_words<F, W_PER_SEG>(U_QS, qbase0, wus0);
         if (has1) {
-            t1_moe_load_seg_words<W_PER_SEG>(G_QS, qbase1, wgs1);
-            t1_moe_load_seg_words<W_PER_SEG>(U_QS, qbase1, wus1);
+            t1_moe_load_seg_words<F, W_PER_SEG>(G_QS, qbase1, wgs1);
+            t1_moe_load_seg_words<F, W_PER_SEG>(U_QS, qbase1, wus1);
         }
         _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
             const uint wg0 = wgs0[j], wu0 = wus0[j];

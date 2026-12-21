@@ -1,57 +1,68 @@
 // Tier T1 Q6_K matvec for M == 1 decode (`ExecMode::Fast`, `K % 256 == 0`, contiguous activations)
-// over the interleaved rows of `reference::gguf` (one u32 array per row: per 256-element super-block
-// 53 words, the 21 header words `[d, 4 scale words, 16 words of high 2-bit pairs]`, then the 32 quant
-// words; the array is bound as both QS and META).
-//   - Lane `l` of a simdgroup owns one 32-element unit (`l & 7`) of super-block `l >> 3`: per row one
-//     16-byte quant load, one 8-byte high-bit load, the scale word and `d`; the 8 lanes of a
-//     super-block read 212 contiguous bytes (4-byte aligned only: packed loads).
-//   - Per 16-element group a row computes `d * sc * sum((q - 32) * x)`; the 6-bit q of four
-//     elements is assembled in the bytes of one word (`(w & 0x0f0f0f0f) | hi << 4`), converted at once,
-//     and offset by 32 before the product (avoiding massive-activation cancellation on `q = 32` zero weights).
-//   - NR rows per simdgroup reuse the activation registers; NSG simdgroups per threadgroup.
+// over the verbatim 210-byte / 105-ushort super-blocks of `reference::gguf` (one F16 raw-16-bit-carrier
+// array per row: `ql[0..64]`, `qh[64..96]`, `scales[96..104]`, `d[104]`; bound as both QS and META).
+//   - Quarter-per-lane zero-shuffle schedule: lane `j = lane & 7` owns half `h = j >> 2` and
+//     8-element group `l_grp = j & 3` across all 4 quarters `{0, 32, 64, 96}` (32 elements/lane,
+//     8 lanes/super-block, 4 super-blocks/simdgroup). Each row loads `ql_c0`, `ql_c1`, `qh`, and
+//     `scales` via 2-byte-aligned `packed_ushort4` plus `d` (210 B/super-block, zero overlap, zero
+//     `simd_shuffle`).
+//   - Per 8-element quarter slice a row computes `sum((q - 32) * x)` using unsigned byte assembly
+//     with offset -32 before multiplication (avoiding cancellation on `q = 32` zero weights), then
+//     combines all 4 quarters with their int8 scales and f16 `d`.
+//   - NR rows per simdgroup reuse the 8 `float4` activation registers; NSG simdgroups per threadgroup.
 // Not the exact tier: the f32 sums regroup the per-element `d * sc * (q - 32)` of the T2 kernel.
 
-// the 4 bytes of `nb` hold, per element pair (2b, 2b + 1) of a quant word, the high bit pairs of the
-// even element in bits 0..1 and of the odd element in bits 2..3
-static inline uint t1_q6k_hi_nibbles(uint pairs16) {
-    uint t = (pairs16 | (pairs16 << 8)) & 0x00ff00ffu;
-    return (t | (t << 4)) & 0x0f0f0f0fu;
+// One row's contribution of the lane's 32 elements (8 elements x 4 quarters in half `h`).
+static inline float t1_q6k_row_dot(device const ushort* blk, uint j, const thread float4 (&xe)[4][2]) {
+    const uint h = j >> 2;
+    const uint l_grp = j & 3u;
+    const uint l_shift = (l_grp >> 1) << 3; // 0 for l0 in {0, 8}, 8 for l0 in {16, 24}
+
+    const packed_ushort4 ql_c0 = *reinterpret_cast<device const packed_ushort4*>(blk + h * 32u + l_grp * 4u);
+    const packed_ushort4 ql_c1 = *reinterpret_cast<device const packed_ushort4*>(blk + h * 32u + 16u + l_grp * 4u);
+    const packed_ushort4 qh    = *reinterpret_cast<device const packed_ushort4*>(blk + 64u + h * 16u + l_grp * 4u);
+    const packed_ushort4 sc    = *reinterpret_cast<device const packed_ushort4*>(blk + 96u + h * 4u);
+    const float d = float(as_type<half>(blk[104u]));
+
+    const uint ql0_a = uint(ql_c0[0]) | (uint(ql_c0[1]) << 16);
+    const uint ql0_b = uint(ql_c0[2]) | (uint(ql_c0[3]) << 16);
+    const uint ql1_a = uint(ql_c1[0]) | (uint(ql_c1[1]) << 16);
+    const uint ql1_b = uint(ql_c1[2]) | (uint(ql_c1[3]) << 16);
+    const uint qh_a  = uint(qh[0])    | (uint(qh[1])    << 16);
+    const uint qh_b  = uint(qh[2])    | (uint(qh[3])    << 16);
+
+    const float4 q0a = float4(as_type<uchar4>((ql0_a & 0x0f0f0f0fu) | ((qh_a & 0x03030303u) << 4))) - 32.0f;
+    const float4 q0b = float4(as_type<uchar4>((ql0_b & 0x0f0f0f0fu) | ((qh_b & 0x03030303u) << 4))) - 32.0f;
+    const float v0 = dot(xe[0][0], q0a) + dot(xe[0][1], q0b);
+
+    const float4 q1a = float4(as_type<uchar4>((ql1_a & 0x0f0f0f0fu) | ((qh_a & 0x0c0c0c0cu) << 2))) - 32.0f;
+    const float4 q1b = float4(as_type<uchar4>((ql1_b & 0x0f0f0f0fu) | ((qh_b & 0x0c0c0c0cu) << 2))) - 32.0f;
+    const float v1 = dot(xe[1][0], q1a) + dot(xe[1][1], q1b);
+
+    const float4 q2a = float4(as_type<uchar4>(((ql0_a >> 4) & 0x0f0f0f0fu) | (qh_a & 0x30303030u))) - 32.0f;
+    const float4 q2b = float4(as_type<uchar4>(((ql0_b >> 4) & 0x0f0f0f0fu) | (qh_b & 0x30303030u))) - 32.0f;
+    const float v2 = dot(xe[2][0], q2a) + dot(xe[2][1], q2b);
+
+    const float4 q3a = float4(as_type<uchar4>(((ql1_a >> 4) & 0x0f0f0f0fu) | ((qh_a >> 2) & 0x30303030u))) - 32.0f;
+    const float4 q3b = float4(as_type<uchar4>(((ql1_b >> 4) & 0x0f0f0f0fu) | ((qh_b >> 2) & 0x30303030u))) - 32.0f;
+    const float v3 = dot(xe[3][0], q3a) + dot(xe[3][1], q3b);
+
+    const float s0 = float(as_type<char>(uchar((sc[0] >> l_shift) & 0xffu)));
+    const float s1 = float(as_type<char>(uchar((sc[1] >> l_shift) & 0xffu)));
+    const float s2 = float(as_type<char>(uchar((sc[2] >> l_shift) & 0xffu)));
+    const float s3 = float(as_type<char>(uchar((sc[3] >> l_shift) & 0xffu)));
+    return d * fma(s0, v0, fma(s1, v1, fma(s2, v2, s3 * v3)));
 }
 
-// sum((q - 32) * x) over one 16-element group: words `wa`, `wb` (8 elements each), `hp` the 16 high pairs
-static inline float t1_q6k_group_dot(uint wa, uint wb, uint hp, const thread float4 (&xv)[4]) {
-    const uint na = t1_q6k_hi_nibbles(hp & 0xffffu), nb = t1_q6k_hi_nibbles(hp >> 16);
-    const float4 qa0 = float4(as_type<uchar4>((wa & 0x0f0f0f0fu) | ((na & 0x03030303u) << 4))) - 32.0f;
-    const float4 qa1 = float4(as_type<uchar4>(((wa >> 4) & 0x0f0f0f0fu) | ((na & 0x0c0c0c0cu) << 2))) - 32.0f;
-    const float4 qb0 = float4(as_type<uchar4>((wb & 0x0f0f0f0fu) | ((nb & 0x03030303u) << 4))) - 32.0f;
-    const float4 qb1 = float4(as_type<uchar4>(((wb >> 4) & 0x0f0f0f0fu) | ((nb & 0x0c0c0c0cu) << 2))) - 32.0f;
-    return (dot(xv[0], qa0) + dot(xv[1], qa1)) + (dot(xv[2], qb0) + dot(xv[3], qb1));
-}
-
-// one row's contribution of the lane's 32-element unit
-static inline float t1_q6k_row_dot(device const uint* blk, uint j, const thread float4 (&xe)[2][4]) {
-    const packed_uint4 q = *reinterpret_cast<device const packed_uint4*>(blk + 21u + j * 4u);
-    const packed_uint2 h = *reinterpret_cast<device const packed_uint2*>(blk + 5u + j * 2u);
-    const uint scw = blk[1u + (j >> 1)] >> ((j & 1u) << 4);
-    const float s0 = float(as_type<char>(uchar(scw & 0xffu)));
-    const float s1 = float(as_type<char>(uchar((scw >> 8) & 0xffu)));
-    const float v0 = t1_q6k_group_dot(q[0], q[1], h[0], xe[0]);
-    const float v1 = t1_q6k_group_dot(q[2], q[3], h[1], xe[1]);
-    return float(as_type<half2>(blk[0]).x) * fma(s0, v0, s1 * v1);
-}
-
-// the lane's 32 activations, regrouped so that a quant word's even (low nibble) and odd (high nibble)
-// elements are float4s
+// The lane's 32 activations: 8 elements from each of the 4 quarters in half `h = j >> 2`.
 template <typename T>
-static inline void t1_q6k_load_x(device const vec<T, 4>* a4, uint sb, uint j, thread float4 (&xe)[2][4]) {
-    device const vec<T, 4>* xp = a4 + (ulong(sb) * 64ul + ulong(j) * 8ul);
-    _Pragma("unroll") for (uint g = 0; g < 2u; ++g) {
-        float4 x[4];
-        _Pragma("unroll") for (uint i = 0; i < 4u; ++i) x[i] = float4(xp[g * 4u + i]);
-        _Pragma("unroll") for (uint w = 0; w < 2u; ++w) {
-            xe[g][2u * w] = float4(x[2u * w].x, x[2u * w].z, x[2u * w + 1u].x, x[2u * w + 1u].z);
-            xe[g][2u * w + 1u] = float4(x[2u * w].y, x[2u * w].w, x[2u * w + 1u].y, x[2u * w + 1u].w);
-        }
+static inline void t1_q6k_load_x(device const vec<T, 4>* a4, uint sb, uint j, thread float4 (&xe)[4][2]) {
+    const uint h = j >> 2;
+    const uint l_grp = j & 3u;
+    device const vec<T, 4>* base = a4 + (ulong(sb) * 64ul + ulong(h * 32u + l_grp * 2u));
+    _Pragma("unroll") for (uint t = 0u; t < 4u; ++t) {
+        xe[t][0] = float4(base[t * 8u]);
+        xe[t][1] = float4(base[t * 8u + 1u]);
     }
 }
 
@@ -72,16 +83,17 @@ template <typename T, uint NR, uint NSG>
     const uint nsb = p.k >> 8;
     const uint j = lane & 7u;
     device const vec<T, 4>* a4 = reinterpret_cast<device const vec<T, 4>*>(A + p.a_off + long(b) * p.a_bs);
-    device const uint* rows[NR];
+    device const ushort* qs16 = reinterpret_cast<device const ushort*>(QS);
+    device const ushort* rows[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-        rows[r] = QS + ulong(min(n_base + r, p.n - 1u)) * (ulong(nsb) * 53ul);
+        rows[r] = qs16 + ulong(min(n_base + r, p.n - 1u)) * (ulong(nsb) * 105ul);
     }
     float acc[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] = 0.0f;
     for (uint sb = lane >> 3; sb < nsb; sb += 4u) {
-        float4 xe[2][4];
+        float4 xe[4][2];
         t1_q6k_load_x<T>(a4, sb, j, xe);
-        _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] += t1_q6k_row_dot(rows[r] + ulong(sb) * 53ul, j, xe);
+        _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] += t1_q6k_row_dot(rows[r] + ulong(sb) * 105ul, j, xe);
     }
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         const float s = simd_sum(acc[r]);
@@ -108,21 +120,22 @@ template <typename T, uint NR, uint NSG>
     const uint nsb = p.k >> 8;
     const uint j = lane & 7u;
     device const vec<T, 4>* a4 = reinterpret_cast<device const vec<T, 4>*>(A + p.a_off + long(b) * p.a_bs);
-    device const uint* g_rows[NR];
-    device const uint* u_rows[NR];
+    device const ushort* qs16 = reinterpret_cast<device const ushort*>(QS);
+    device const ushort* g_rows[NR];
+    device const ushort* u_rows[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         const ulong row = ulong(min(n_base + r, p.n - 1u));
-        g_rows[r] = QS + row * (ulong(nsb) * 53ul);
-        u_rows[r] = QS + (row + ulong(p.n)) * (ulong(nsb) * 53ul);
+        g_rows[r] = qs16 + row * (ulong(nsb) * 105ul);
+        u_rows[r] = qs16 + (row + ulong(p.n)) * (ulong(nsb) * 105ul);
     }
     float acc_g[NR], acc_u[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
     for (uint sb = lane >> 3; sb < nsb; sb += 4u) {
-        float4 xe[2][4];
+        float4 xe[4][2];
         t1_q6k_load_x<T>(a4, sb, j, xe);
         _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-            acc_g[r] += t1_q6k_row_dot(g_rows[r] + ulong(sb) * 53ul, j, xe);
-            acc_u[r] += t1_q6k_row_dot(u_rows[r] + ulong(sb) * 53ul, j, xe);
+            acc_g[r] += t1_q6k_row_dot(g_rows[r] + ulong(sb) * 105ul, j, xe);
+            acc_u[r] += t1_q6k_row_dot(u_rows[r] + ulong(sb) * 105ul, j, xe);
         }
     }
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {

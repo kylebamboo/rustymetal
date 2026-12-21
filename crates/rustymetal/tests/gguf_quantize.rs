@@ -110,32 +110,39 @@ fn logits(path: &Path, dev: Device) -> Vec<f32> {
 }
 
 /// Loading releases each repacked block-quantised tensor's file pages once it is repacked (the resident
-/// set does not keep both copies), and the file view still reads the same bytes afterwards. A Q4_K tensor
-/// is not repacked (the model views the file's bytes in place, or copies them to stack projections), so
-/// its pages are not released.
+/// set does not keep both copies), and the file view still reads the same bytes afterwards. Verbatim
+/// formats (Q4_K and Q6_K) are not repacked (the model views the file's bytes in place, or copies them
+/// to stack projections), so their pages are not released; non-verbatim formats (e.g. Q8_0) are repacked
+/// and their file pages are released.
 #[test]
 fn loading_releases_quantised_file_pages_and_keeps_the_bytes() {
     let src = tmp("release-dense.gguf");
     write_model(&src, &metadata("qwen3"), &model(3));
-    let out = tmp("release-q4_k_m.gguf");
-    quantize_gguf(&src, &out, QuantType::Q4KM, &QuantizeOptions { threads: 2, ..Default::default() }).unwrap();
-    for dev in [Device::Cpu, Device::Gpu] {
-        let g = Gguf::open(&out, dev).unwrap();
-        let before: Vec<Vec<u8>> = g.tensors().iter().map(|t| g.raw_bytes(&t.name).unwrap()).collect();
-        assert_eq!(g.released_bytes(), 0);
-        let m = g.load_model().unwrap();
-        let repacked: usize = g
-            .tensors()
-            .iter()
-            .filter(|t| t.ty.dtype().is_none() && !rustymetal::GgufFormat::from_ggml_type(t.ty.id()).is_some_and(|f| f.verbatim()))
-            .map(|t| t.nbytes)
-            .sum();
-        assert!(repacked > 0, "the Q6_K tensors");
-        assert_eq!(g.released_bytes(), repacked, "{dev:?}");
-        for (t, b) in g.tensors().iter().zip(&before) {
-            assert_eq!(&g.raw_bytes(&t.name).unwrap(), b, "{dev:?}: {} reads back unchanged", t.name);
+    for (qt, tag, expect_repacked) in [(QuantType::Q4KM, "release-q4_k_m.gguf", false), (QuantType::Q8_0, "release-q8_0.gguf", true)] {
+        let out = tmp(tag);
+        quantize_gguf(&src, &out, qt, &QuantizeOptions { threads: 2, ..Default::default() }).unwrap();
+        for dev in [Device::Cpu, Device::Gpu] {
+            let g = Gguf::open(&out, dev).unwrap();
+            let before: Vec<Vec<u8>> = g.tensors().iter().map(|t| g.raw_bytes(&t.name).unwrap()).collect();
+            assert_eq!(g.released_bytes(), 0);
+            let m = g.load_model().unwrap();
+            let repacked: usize = g
+                .tensors()
+                .iter()
+                .filter(|t| t.ty.dtype().is_none() && !rustymetal::GgufFormat::from_ggml_type(t.ty.id()).is_some_and(|f| f.verbatim()))
+                .map(|t| t.nbytes)
+                .sum();
+            if expect_repacked {
+                assert!(repacked > 0, "{tag}: expected non-verbatim tensors to be repacked");
+            } else {
+                assert_eq!(repacked, 0, "{tag}: Q4_K and Q6_K are both verbatim (zero repacked bytes)");
+            }
+            assert_eq!(g.released_bytes(), repacked, "{tag} {dev:?}");
+            for (t, b) in g.tensors().iter().zip(&before) {
+                assert_eq!(&g.raw_bytes(&t.name).unwrap(), b, "{tag} {dev:?}: {} reads back unchanged", t.name);
+            }
+            assert!(m.forward(&TOKENS, &mut m.new_cache(), false).unwrap().to_vec().unwrap().iter().all(|x: &f32| x.is_finite()));
         }
-        assert!(m.forward(&TOKENS, &mut m.new_cache(), false).unwrap().to_vec().unwrap().iter().all(|x: &f32| x.is_finite()));
     }
 }
 

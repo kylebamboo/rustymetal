@@ -261,18 +261,19 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
 - **Storage (exact repack, done on the host when the weight is built).** Raw blocks are repacked into aligned
   planes; this moves bits only. Q8_0: `qs` U32 [N, K/4] (word w = bytes 4w..4w+3 of the row's quants, LE) and
   `d` F16 [N, K/32]. Q4_K, Q5_K, Q6_K and Q4_0 are
-  **interleaved** (one `u32` array per row, bound as both `qs` and `meta`): for the K-quants, per 256-element
+  **interleaved** (one array per row, bound as both `qs` and `meta`): for Q4_K and Q5_K (`Dtype::U32`), per 256-element
   super-block the header words, then the 32 quant words (Q4_K: 4 + 32 words = the file's 144 bytes verbatim,
   `d | dmin << 16`, `scales` as three LE words, and the 128 quant bytes in the file's own nibble order; Q5_K:
   12 + 32 = the file's 176 bytes, those 4 words then 8 words of fifth bits, element k at bit k mod 32 of word
-  k/32, and 32 quant words in MLX order; Q6_K: 21 + 32 = 212 bytes against GGUF's 210, 6.625 bpw against
-  6.5625: `d` zero-extended, `scales` as four LE words, 16 `qh` words with the high 2 bits of element k at bits
-  `2(k mod 16)` of word k/16 in MLX 2-bit order, and 32 quant words in MLX order); for Q4_0, pair-interleaved
+  k/32, and 32 quant words in MLX order); for Q6_K, **verbatim** 210 bytes (105 LE `u16`s per 256-element super-block:
+  `ql[128]`, `qh[64]`, `scales[16]`, `d` f16; 6.5625 bpw, matching the file exactly) carried in a `Dtype::F16` 16-bit
+  raw bit-carrier (never passed to float arithmetic; kernels read 2-byte-aligned `packed_ushort2/4` with `PER = 4`,
+  preserving every T2 dequant/matmul bit 0-ULP); for Q4_0, pair-interleaved
   with 9 words per two 32-element blocks (one word holding both f16 `d`, block `2p` in the low half, then the 4
   MLX-order quant words of block `2p` and of block `2p + 1`; an odd last block takes 5 words: `d`, then 4 quant
   words; 18 bytes per block, no padding). Layout,
-  consumers and measurements: [QUANT_LAYOUT.md](../QUANT_LAYOUT.md). Same bits per weight as GGUF, 4-byte aligned
-  word loads, and one nibble order for every repacked 4-bit kernel.
+  consumers and measurements: [QUANT_LAYOUT.md](../QUANT_LAYOUT.md). Same bits per weight as GGUF, aligned
+  word/halfword loads, and one nibble order for every repacked 4-bit kernel.
   The other types keep the same idea: a `qs` plane of low bits in MLX order (4-bit: element k in nibble k mod 8
   of word k/8, `per_word` 8; 2-bit: element k at bits 2(k mod 16) of word k/16, `per_word` 16) and one meta
   plane; single high bits are stored as element k at bit k mod 32 of a u32 word. Per block (32 weights) or

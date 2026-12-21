@@ -54,12 +54,3 @@ pub(super) fn pack32_q4k(q: &[u8], dst: &mut [u32]) {
     dst[6] = h2;
     dst[7] = h3;
 }
-
-#[inline(always)]
-pub(super) fn pack16_2bit(s: &[u8], shift: u32) -> u32 {
-    let mut w = 0u32;
-    for (i, &b) in s[..16].iter().enumerate() {
-        w |= (((b >> shift) & 3) as u32) << (2 * i);
-    }
-    w
-}

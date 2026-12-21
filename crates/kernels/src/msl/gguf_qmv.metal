@@ -167,29 +167,43 @@ static inline float rx_gguf_seg_q6_k(threadgroup const float* xs, device const u
                                      device const uint* MT, uint K, uint c0, uint col,
                                      uint k0, uint len, float acc) {
     if ((len == 256u || len == 128u) && (k0 & 127u) == 0u && (K & 255u) == 0u) {
-        const ulong h = (ulong(c0 + col) * (K >> 8) + (k0 >> 8)) * 53u; // interleaved super-block: header, then quants
-        const float d = rx_gg_half(MT[h]);
-        const uint u4_base = (k0 & 128u) >> 6, chunks = len >> 6;
-        const packed_uint4 sc4 = *(device const packed_uint4*)(MT + h + 1u);
-        device const packed_uint4* qhp = (device const packed_uint4*)(MT + h + 5u + u4_base * 4u);
-        device const packed_uint4* qp = (device const packed_uint4*)(QS + h + 21u + ((k0 & 128u) >> 3));
-        for (uint c = 0u; c < chunks; ++c) {
-            const uint sc_w = sc4[u4_base + c];
-            const packed_uint4 qh4 = qhp[c];
-            const packed_uint4 q0 = qp[c * 2u], q1 = qp[c * 2u + 1u];
-            const uint words[8] = {q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]};
-            _Pragma("unroll") for (uint u = 0u; u < 4u; ++u) {
-                const float a = d * float(as_type<char>(uchar((sc_w >> (8u * u)) & 0xffu)));
-                const uint qhu = qh4[u];
-                _Pragma("unroll") for (uint jj = 0u; jj < 2u; ++jj) {
-                    const uint w = words[u * 2u + jj];
-                    const RxGgufQ6KMeta dm{a, qhu >> (16u * jj)};
-                    _Pragma("unroll") for (uint e = 0u; e < 8u; e += 4u) {
-                        const float4 xv = *(threadgroup const float4*)&xs[c * 64u + u * 16u + jj * 8u + e];
-                        acc = fma(xv.x, RxGgufQ6K::deq(w, e, dm), acc);
-                        acc = fma(xv.y, RxGgufQ6K::deq(w, e + 1u, dm), acc);
-                        acc = fma(xv.z, RxGgufQ6K::deq(w, e + 2u, dm), acc);
-                        acc = fma(xv.w, RxGgufQ6K::deq(w, e + 3u, dm), acc);
+        device const ushort* blk = (device const ushort*)QS + (ulong(c0 + col) * (K >> 8) + (k0 >> 8)) * 105ul;
+        const float d = float(as_type<half>(blk[104u]));
+        const uint h0 = (k0 & 128u) >> 7, n_halves = len >> 7;
+        for (uint hh = 0u; hh < n_halves; ++hh) {
+            const uint h = h0 + hh;
+            const packed_ushort4 sc4 = *(device const packed_ushort4*)(blk + 96u + h * 4u);
+            _Pragma("unroll") for (uint t = 0u; t < 4u; ++t) {
+                const uint sh = (t >= 2u) ? 4u : 0u;
+                const uint qh_sh = 2u * t;
+                const uint sc_pair = sc4[t];
+                device const ushort* ql_base = blk + h * 32u + (t & 1u) * 16u;
+                device const ushort* qh_base = blk + 64u + h * 16u;
+                _Pragma("unroll") for (uint u = 0u; u < 2u; ++u) {
+                    const float a = d * float(as_type<char>(uchar((sc_pair >> (8u * u)) & 0xffu)));
+                    const packed_ushort4 ql0 = *(device const packed_ushort4*)(ql_base + u * 8u);
+                    const packed_ushort4 ql1 = *(device const packed_ushort4*)(ql_base + u * 8u + 4u);
+                    const packed_ushort4 qh0 = *(device const packed_ushort4*)(qh_base + u * 8u);
+                    const packed_ushort4 qh1 = *(device const packed_ushort4*)(qh_base + u * 8u + 4u);
+                    const uint ql_w[4] = {
+                        uint(ql0[0]) | (uint(ql0[1]) << 16), uint(ql0[2]) | (uint(ql0[3]) << 16),
+                        uint(ql1[0]) | (uint(ql1[1]) << 16), uint(ql1[2]) | (uint(ql1[3]) << 16),
+                    };
+                    const uint qh_w[4] = {
+                        uint(qh0[0]) | (uint(qh0[1]) << 16), uint(qh0[2]) | (uint(qh0[3]) << 16),
+                        uint(qh1[0]) | (uint(qh1[1]) << 16), uint(qh1[2]) | (uint(qh1[3]) << 16),
+                    };
+                    _Pragma("unroll") for (uint jj = 0u; jj < 4u; ++jj) {
+                        const uint w = ql_w[jj], qhw = qh_w[jj];
+                        const float4 xv = *(threadgroup const float4*)&xs[hh * 128u + t * 32u + u * 16u + jj * 4u];
+                        const uint q0 = ((w >> sh) & 0xfu) | (((qhw >> qh_sh) & 3u) << 4);
+                        const uint q1 = ((w >> (8u + sh)) & 0xfu) | (((qhw >> (8u + qh_sh)) & 3u) << 4);
+                        const uint q2 = ((w >> (16u + sh)) & 0xfu) | (((qhw >> (16u + qh_sh)) & 3u) << 4);
+                        const uint q3 = ((w >> (24u + sh)) & 0xfu) | (((qhw >> (24u + qh_sh)) & 3u) << 4);
+                        acc = fma(xv.x, a * float(int(q0) - 32), acc);
+                        acc = fma(xv.y, a * float(int(q1) - 32), acc);
+                        acc = fma(xv.z, a * float(int(q2) - 32), acc);
+                        acc = fma(xv.w, a * float(int(q3) - 32), acc);
                     }
                 }
             }

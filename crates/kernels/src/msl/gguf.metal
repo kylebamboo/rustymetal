@@ -110,40 +110,104 @@ struct RxQL<RxGgufQ4K> {
     }
 };
 
-// a = d * sc (exact); h = the word's 8 high 2-bit pairs (element e at bits 2e)
+// a = d * sc (exact); h = the word's high bits (used by Q3_K / IQ3 / IQ2_S)
 struct RxGgufQ6KMeta {
     float a;
     uint h;
 };
 
+// Verbatim 210-byte / 105-ushort Q6_K sub-segment parameters: a = d * sc (exact), h = 2-bit high
+// pairs packed 2 bits/element, sh = 0 (low ql nibbles, quarters 0/1) or 4 (high ql nibbles, 2/3).
+struct RxGgufQ6KSub {
+    float a;
+    uint h;
+    uint sh;
+};
+
+static inline uint rx_q6k_pack4_hi(uint q, uint sh) {
+    uint v = (q >> sh) & 0x03030303u;
+    v |= (v >> 6u);
+    return (v & 0xfu) | ((v >> 12u) & 0xf0u);
+}
+
+static inline uint rx_q6k_u32(device const ushort* p) {
+    const packed_ushort2 v = *(device const packed_ushort2*)p;
+    return uint(v[0]) | (uint(v[1]) << 16);
+}
+
 struct RxGgufQ6K {
-    static constant constexpr uint PER = 8;
-    typedef RxGgufQ6KMeta Meta;
-    static inline Meta none() { return Meta{0.0f, 0u}; }
+    static constant constexpr uint PER = 4;
+    typedef RxGgufQ6KSub Meta;
+    static inline Meta none() { return Meta{0.0f, 0u, 0u}; }
     static inline Meta meta(device const uint* M, uint col, uint k, uint K) {
-        const ulong h = ulong(col) * (53u * (K / 256u)) + 53u * (k / 256u); // interleaved rows: header, then quants
-        const uint s = (k % 256u) / 16u;
-        const float d = float(as_type<half>(ushort(M[h] & 0xffffu)));                   // exact widening
-        const float sc = float(as_type<char>(uchar((M[h + 1u + s / 4u] >> (8u * (s % 4u))) & 0xffu))); // exact
-        return Meta{d * sc, (M[h + 5u + s] >> (2u * (k & 8u))) & 0xffffu}; // pairs of word k / 8
+        device const ushort* M16 = (device const ushort*)M;
+        const ulong blk = (ulong(col) * (K >> 8) + (k >> 8)) * 105ul;
+        const uint kb = k & 255u, s = kb >> 4, h = kb >> 7, t = (kb >> 5) & 3u;
+        const uint l0 = (kb & 31u) & ~3u;
+        const float d = float(as_type<half>(M16[blk + 104u])); // exact widening
+        const uint scw = M16[blk + 96u + (s >> 1)];
+        const float sc = float(as_type<char>(uchar((scw >> (8u * (s & 1u))) & 0xffu))); // exact
+        const uint qh4 = rx_q6k_u32(M16 + blk + 64u + 16u * h + (l0 >> 1));
+        return Meta{d * sc, rx_q6k_pack4_hi(qh4, 2u * t), ((kb >> 6) & 1u) << 2};
     }
-    // h = the pairs of both words (deq reads bits 0..15 only)
     static inline Meta seg(device const uint* M, uint col, uint k, uint K) {
-        Meta m = meta(M, col, k, K);
-        m.h = M[ulong(col) * (53u * (K / 256u)) + 53u * (k / 256u) + 5u + (k % 256u) / 16u];
-        return m;
+        device const ushort* M16 = (device const ushort*)M;
+        const ulong blk = (ulong(col) * (K >> 8) + (k >> 8)) * 105ul;
+        const uint kb = k & 255u, s = kb >> 4, h = kb >> 7, t = (kb >> 5) & 3u;
+        const float d = float(as_type<half>(M16[blk + 104u]));
+        const uint scw = M16[blk + 96u + (s >> 1)];
+        const float sc = float(as_type<char>(uchar((scw >> (8u * (s & 1u))) & 0xffu)));
+        device const ushort* qp = M16 + blk + 64u + 16u * h + 8u * (s & 1u);
+        const packed_ushort4 qa = *(device const packed_ushort4*)qp;
+        const packed_ushort4 qb = *(device const packed_ushort4*)(qp + 4u);
+        const uint sh2 = 2u * t;
+        const uint p0 = rx_q6k_pack4_hi(uint(qa[0]) | (uint(qa[1]) << 16), sh2);
+        const uint p1 = rx_q6k_pack4_hi(uint(qa[2]) | (uint(qa[3]) << 16), sh2);
+        const uint p2 = rx_q6k_pack4_hi(uint(qb[0]) | (uint(qb[1]) << 16), sh2);
+        const uint p3 = rx_q6k_pack4_hi(uint(qb[2]) | (uint(qb[3]) << 16), sh2);
+        return Meta{d * sc, p0 | (p1 << 8) | (p2 << 16) | (p3 << 24), ((kb >> 6) & 1u) << 2};
     }
-    static inline Meta word(Meta m, uint j) { return Meta{m.a, m.h >> (16u * j)}; }
+    static inline Meta word(Meta m, uint j) { return Meta{m.a, m.h >> (8u * j), m.sh}; }
     static inline float deq(uint w, uint e, Meta m) {
-        const uint q = ((w >> (4u * e)) & 0xfu) | (((m.h >> (2u * e)) & 3u) << 4);
+        const uint q = ((w >> (8u * e + m.sh)) & 0xfu) | (((m.h >> (2u * e)) & 3u) << 4);
         return m.a * float(int(q) - 32); // q - 32 exact
     }
 };
 
 template <>
 struct RxQL<RxGgufQ6K> {
-    static inline ulong at(ulong col, uint k, uint K) { // 53 words per super-block: 21 header words, then 32 quant words
-        return col * (53u * (K / 256u)) + 53u * (k / 256u) + 21u + (k % 256u) / 8u;
+    // 105 ushorts per 256-element super-block (210 bytes verbatim); returns ushort index of the
+    // 4 consecutive `ql` bytes for elements `k .. k + 3`.
+    static inline ulong at(ulong col, uint k, uint K) {
+        const uint kb = k & 255u;
+        return (col * (K >> 8) + (k >> 8)) * 105ul + ((kb >> 7) << 5) + (((kb >> 5) & 1u) << 4) + ((kb & 31u) >> 1);
+    }
+};
+
+// Default 4-byte-word reader for QS; specialised for 2-byte-aligned verbatim Q6_K (`RxGgufQ6K`).
+template <typename F>
+struct RxQRead {
+    static inline uint word(device const uint* QS, ulong wi, uint j) { return QS[wi + j]; }
+    static inline packed_uint2 word2(device const uint* QS, ulong wi) { return *(device const packed_uint2*)(QS + wi); }
+    static inline packed_uint4 word4(device const uint* QS, ulong wi) { return *(device const packed_uint4*)(QS + wi); }
+};
+template <>
+struct RxQRead<RxGgufQ6K> {
+    static inline uint word(device const uint* QS, ulong wi, uint j) {
+        return rx_q6k_u32((device const ushort*)QS + wi + ulong(j) * 2ul);
+    }
+    static inline packed_uint2 word2(device const uint* QS, ulong wi) {
+        device const ushort* q = (device const ushort*)QS + wi;
+        const packed_ushort4 v = *(device const packed_ushort4*)q;
+        return packed_uint2(uint(v[0]) | (uint(v[1]) << 16), uint(v[2]) | (uint(v[3]) << 16));
+    }
+    static inline packed_uint4 word4(device const uint* QS, ulong wi) {
+        device const ushort* q = (device const ushort*)QS + wi;
+        const packed_ushort4 a = *(device const packed_ushort4*)q;
+        const packed_ushort4 b = *(device const packed_ushort4*)(q + 4u);
+        return packed_uint4(
+            uint(a[0]) | (uint(a[1]) << 16), uint(a[2]) | (uint(a[3]) << 16),
+            uint(b[0]) | (uint(b[1]) << 16), uint(b[2]) | (uint(b[3]) << 16));
     }
 };
 
@@ -351,7 +415,7 @@ struct RxGgufIQ4XS {
 template <typename T, typename F>
 static inline float rx_gguf_at(device const uint* QS, device const uint* M, uint n, uint k, uint K) {
     const typename F::Meta m = F::meta(M, n, k, K);
-    const uint w = QS[RxQL<F>::at(n, k - k % F::PER, K)];
+    const uint w = RxQRead<F>::word(QS, RxQL<F>::at(n, k - k % F::PER, K), 0u);
     return T::load(T::store(F::deq(w, k % F::PER, m)));
 }
 
@@ -384,7 +448,7 @@ template <typename F>
     const ulong wi = RxQL<F>::at(col, k0, K);
     const ulong yo = ulong(col) * K + k0;
     _Pragma("unroll") for (uint jj = 0; jj < 16u / F::PER; ++jj) {
-        const uint w = QS[wi + jj];
+        const uint w = RxQRead<F>::word(QS, wi, jj);
         const typename F::Meta mw = F::word(m, jj);
         _Pragma("unroll") for (uint e = 0; e < F::PER; ++e) {
             Y[yo + jj * F::PER + e] = RxF32::store(F::deq(w, e, mw));
@@ -424,13 +488,13 @@ struct RxGgufTile {
         const ulong wi = RxQL<F>::at(c0 + col, k0 + jj0 * PER, K);
         if (ok) {
             if (W_SUB == 4u) {
-                const packed_uint4 v = *(device const packed_uint4*)(QS + wi);
+                const packed_uint4 v = RxQRead<F>::word4(QS, wi);
                 _Pragma("unroll") for (uint jj = 0; jj < W_SUB; ++jj) w[jj] = v[jj];
             } else if (W_SUB == 2u) {
-                const packed_uint2 v = *(device const packed_uint2*)(QS + wi);
+                const packed_uint2 v = RxQRead<F>::word2(QS, wi);
                 _Pragma("unroll") for (uint jj = 0; jj < W_SUB; ++jj) w[jj] = v[jj];
             } else {
-                _Pragma("unroll") for (uint jj = 0; jj < W_SUB; ++jj) w[jj] = QS[wi + jj];
+                _Pragma("unroll") for (uint jj = 0; jj < W_SUB; ++jj) w[jj] = RxQRead<F>::word(QS, wi, jj);
             }
             m = F::seg(MT, c0 + col, k0, K);
         } else {
@@ -498,7 +562,7 @@ struct RxGgufTileT {
         const uint n = n0 + nn, k_seg = col0 + s * 16u;
         const bool ok = tid < 64u && n < n_rows && k_seg < k_cols;
         const ulong wi = RxQL<F>::at(c0 + n, k_seg, k_cols);
-        _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = ok ? QS[wi + jj] : 0u;
+        _Pragma("unroll") for (uint jj = 0; jj < WPT; ++jj) w[jj] = ok ? RxQRead<F>::word(QS, wi, jj) : 0u;
         if (ok) { m = F::seg(MT, c0 + n, k_seg, k_cols); } else { m = F::none(); }
     }
     void commit(threadgroup float (*S)[C::BN], uint tid) const thread {
@@ -548,13 +612,13 @@ struct RxQmvGguf {
         const ulong wi = RxQL<F>::at(c0 + col, k, K);
         if (ok) {
             if (JPL == 4u) {
-                const packed_uint4 v = *(device const packed_uint4*)(QS + wi);
+                const packed_uint4 v = RxQRead<F>::word4(QS, wi);
                 _Pragma("unroll") for (uint jj = 0; jj < JPL; ++jj) w[jj] = v[jj];
             } else if (JPL == 2u) {
-                const packed_uint2 v = *(device const packed_uint2*)(QS + wi);
+                const packed_uint2 v = RxQRead<F>::word2(QS, wi);
                 _Pragma("unroll") for (uint jj = 0; jj < JPL; ++jj) w[jj] = v[jj];
             } else {
-                for (uint jj = 0; jj < JPL; ++jj) w[jj] = QS[wi + jj];
+                for (uint jj = 0; jj < JPL; ++jj) w[jj] = RxQRead<F>::word(QS, wi, jj);
             }
             m = F::seg(MT, c0 + col, k, K);
         } else {

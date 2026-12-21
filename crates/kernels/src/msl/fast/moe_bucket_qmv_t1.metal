@@ -96,8 +96,8 @@ template <typename T, typename F>
                 const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
                 const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
                 uint ws0[W_PER_SEG], ws1[W_PER_SEG];
-                t1_load_seg_words_shared<W_PER_SEG>(QS, qb0, ws0);
-                if (has_c1) t1_load_seg_words_shared<W_PER_SEG>(QS, qb1, ws1);
+                t1_load_seg_words_shared<F, W_PER_SEG>(QS, qb0, ws0);
+                if (has_c1) t1_load_seg_words_shared<F, W_PER_SEG>(QS, qb1, ws1);
                 _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
                     const uint w0 = ws0[j];
                     const uint w1 = has_c1 ? ws1[j] : 0u;
@@ -145,8 +145,8 @@ template <typename T, typename F>
                 const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
                 const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
                 _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                    const uint w0 = QS[qb0 + j];
-                    const uint w1 = QS[qb1 + j];
+                    const uint w0 = T1QRead<F>::word(QS, qb0, j);
+                    const uint w1 = T1QRead<F>::word(QS, qb1, j);
                     const typename F::Meta mw0 = F::word(ms0, j);
                     const typename F::Meta mw1 = F::word(ms1, j);
                     _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {
@@ -294,11 +294,11 @@ template <typename T, typename F>
                 const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
                 const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
                 uint wgs0[W_PER_SEG], wus0[W_PER_SEG], wgs1[W_PER_SEG], wus1[W_PER_SEG];
-                t1_load_seg_words_shared<W_PER_SEG>(G_QS, qb0, wgs0);
-                t1_load_seg_words_shared<W_PER_SEG>(U_QS, qb0, wus0);
+                t1_load_seg_words_shared<F, W_PER_SEG>(G_QS, qb0, wgs0);
+                t1_load_seg_words_shared<F, W_PER_SEG>(U_QS, qb0, wus0);
                 if (has_c1) {
-                    t1_load_seg_words_shared<W_PER_SEG>(G_QS, qb1, wgs1);
-                    t1_load_seg_words_shared<W_PER_SEG>(U_QS, qb1, wus1);
+                    t1_load_seg_words_shared<F, W_PER_SEG>(G_QS, qb1, wgs1);
+                    t1_load_seg_words_shared<F, W_PER_SEG>(U_QS, qb1, wus1);
                 }
                 _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
                     const uint wg0 = wgs0[j], wu0 = wus0[j];
@@ -358,8 +358,8 @@ template <typename T, typename F>
                 const ulong qb0 = T1QL<F>::at(wrow0, seg * 16u, P.k);
                 const ulong qb1 = T1QL<F>::at(wrow1, seg * 16u, P.k);
                 _Pragma("unroll") for (uint j = 0; j < W_PER_SEG; ++j) {
-                    const uint wg0 = G_QS[qb0 + j], wu0 = U_QS[qb0 + j];
-                    const uint wg1 = G_QS[qb1 + j], wu1 = U_QS[qb1 + j];
+                    const uint wg0 = T1QRead<F>::word(G_QS, qb0, j), wu0 = T1QRead<F>::word(U_QS, qb0, j);
+                    const uint wg1 = T1QRead<F>::word(G_QS, qb1, j), wu1 = T1QRead<F>::word(U_QS, qb1, j);
                     const typename F::Meta mwg0 = F::word(mg0, j), mwu0 = F::word(mu0, j);
                     const typename F::Meta mwg1 = F::word(mg1, j), mwu1 = F::word(mu1, j);
                     _Pragma("unroll") for (uint q = 0; q < Q_PER_W; ++q) {

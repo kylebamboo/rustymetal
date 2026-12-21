@@ -252,6 +252,22 @@ impl FileImage {
         Array::from_storage(window.storage.clone(), Dtype::U32, shape, local / 4, device).map(Some)
     }
 
+    /// Bytes `[begin, end)` as an `F16` raw-16-bit-carrier array of `shape` viewing the mapped
+    /// window in place (no copy; used for verbatim 210-byte / 105-`u16` `Q6_K`), or `None` when
+    /// the file is not mapped, the range is not inside one window, `end / 2 > MAX_ELEMENT`, or
+    /// `local` is not 4-byte aligned (Metal `set_buffer` alignment; GGUF tensor bases are 32-byte
+    /// aligned).
+    pub(crate) fn u16_view(&self, shape: &[usize], begin: usize, end: usize, device: Device) -> Result<Option<Array>> {
+        if !self.mapped {
+            return Ok(None);
+        }
+        let Some((window, local)) = self.view_at(begin, end, 2) else { return Ok(None) };
+        if !local.is_multiple_of(4) {
+            return Ok(None);
+        }
+        Array::from_storage(window.storage.clone(), Dtype::F16, shape, local / 2, device).map(Some)
+    }
+
     /// A zero-copy read-only view of bytes `[begin, end)` in the immutable file mapping / host image.
     pub(crate) fn slice(&self, begin: usize, end: usize) -> Result<&[u8]> {
         if end < begin {
