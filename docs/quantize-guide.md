@@ -47,8 +47,9 @@ K-quant mixes) know 17 architectures (CLI_QUANTIZE §1.2); the uniform types wor
 `LlamaForCausalLM`, `Qwen2ForCausalLM` (including DeepSeek-R1-Distill-Qwen),
 `Qwen3ForCausalLM`, `Qwen2MoeForCausalLM` and `Qwen3MoeForCausalLM` (2-D `experts.{0..E}` or
 transformers v5 fused 3-D `experts.gate_up_proj`), and Qwen3.5 (`Qwen3_5[Moe]ForCausalLM` /
-`ForConditionalGeneration`) checkpoints with F16/BF16/F32 safetensors and a byte-level BPE
-`tokenizer.json`. No other `architectures` value is converted:
+`ForConditionalGeneration`) checkpoints with F16/BF16/F32 safetensors and a `tokenizer.json`
+(byte-level BPE for the gpt2 path, or WordPiece/Unigram for GGUF `"bert"`/`"wpm"`/`"t5"` tokenizer
+metadata matching the GGUF loaders; metadata only, no encoder tensors). No other `architectures` value is converted:
 
 ```
 rustmlx quantize --type f16 --input ./Qwen3-0.6B --output qwen3-0.6b-f16.gguf      # convert only
@@ -65,7 +66,7 @@ overrides `general.name`. A model card whose relevant keys use YAML we do not re
 nested mappings) is refused; remove those keys or the card. Everything else is refused with a
 message: other architectures (e.g. Mistral, Mixtral, Phi-4 or Gemma, even where rustmlx loads them
 for inference), any `rope_scaling` / `rope_parameters` other than `rope_type: "default"` or, on Llama, `"llama3"`
-(Llama 3.1+; we write the reference's generated `rope_freqs` tensor, byte-identical), sentencepiece tokenizers, MLX-quantised checkpoints, and unknown tensors.
+(Llama 3.1+; we write the reference's generated `rope_freqs` tensor, byte-identical), a sentencepiece `tokenizer.model` with no `tokenizer.json` or beside a BPE `tokenizer.json`, tokenizer model types other than BPE/WordPiece/Unigram, tokenizer normalizer/pre-tokenizer settings the GGUF loaders cannot match (`Unigram` `byte_fallback` included), MLX-quantised checkpoints, and unknown tensors.
 
 The tokenizer's pre-tokenizer is recognised by llama.cpp's fingerprint (Llama 3 `llama-bpe`, the
 Qwen2/Qwen3 `qwen2` family, Qwen3.5 `qwen35` and DeepSeek-R1-Distill-Qwen `deepseek-r1-qwen`). For a
