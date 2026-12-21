@@ -1,21 +1,27 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
-//! `examples/bench_matrix.rs --kv-dtype auto` and the `scripts/bench_matrix.py` harness changes:
-//! - auto resolves to the model's activation dtype when that is 16-bit (`bf16` on a bf16-embedding
-//!   GGUF, `f16` under f32 activations) and the load line prints `kv_dtype=<resolved>`;
+//! `examples/bench_matrix.rs --kv-dtype auto` / `--attn auto` and the `scripts/bench_matrix.py`
+//! harness changes:
+//! - KV auto resolves to the model's activation dtype when that is 16-bit (`bf16` on a
+//!   bf16-embedding GGUF, `f16` under f32 activations) and the load line prints
+//!   `kv_dtype=<resolved>`;
 //! - an explicit `--kv-dtype f16` on a bf16-activation model is still refused (the dispatch that
 //!   needs auto in the first place);
+//! - `--attn auto` resolves to `flash` on a standard GQA model (`LlamaModel::low_mem_flash`) and
+//!   the load line prints `attn=<resolved>`; the Qwen4 side (`Exact`, explicit `flash` refused
+//!   verbatim) is locked in `tests/qwen4/split_gguf.rs`;
 //! - the Python harness unit tests (`scripts/test_bench_matrix.py`): the `auto`/`f16` -> `rx`
-//!   result key mapping and the `/usr/bin/time -l` footer stripping in failure reports.
+//!   result key mapping, the `--attn auto` default, the resolved load-line fields and the
+//!   `/usr/bin/time -l` footer stripping in failure reports.
 
 #[path = "../examples/bench_matrix.rs"]
 mod bench_matrix;
 #[path = "support/tmp_path.rs"]
 mod tmp_path;
 
-use bench_matrix::{auto_kv_dtype, load_result};
+use bench_matrix::{attn_name, auto_kv_dtype, load_result, resolve_attn};
 use rustmlx::gguf::{GgmlType, Gguf, GgufLoadOptions, Value};
 use rustmlx::gguf_write::{GgufWriter, TensorSpec};
-use rustmlx::{Device, Dtype, Error, Result};
+use rustmlx::{AttnImpl, Device, Dtype, Error, Result};
 use std::io::BufWriter;
 use std::path::Path;
 use tmp_path::TmpPath;
@@ -97,8 +103,15 @@ fn activation(path: &Path) -> Dtype {
 /// `examples/bench_matrix.rs` over a tiny slice of the matrix (`--prefill 4 --decode 4 --steps 1
 /// --reps 1`; the example still runs its one-second GPU warm-up on a successful call).
 fn cli(path: &Path, kv: &str) -> Result<()> {
-    let args = [path.to_str().unwrap(), "--prefill", "4", "--decode", "4", "--steps", "1", "--reps", "1", "--kv-dtype", kv];
-    bench_matrix::run_cli(args.iter().map(|s| s.to_string()).collect())
+    cli_attn(path, kv, None)
+}
+
+fn cli_attn(path: &Path, kv: &str, attn: Option<&str>) -> Result<()> {
+    let mut args = vec![path.to_str().unwrap().to_string(), "--prefill".into(), "4".into(), "--decode".into(), "4".into(), "--steps".into(), "1".into(), "--reps".into(), "1".into(), "--kv-dtype".into(), kv.to_string()];
+    if let Some(a) = attn {
+        args.extend(["--attn".to_string(), a.to_string()]);
+    }
+    bench_matrix::run_cli(args)
 }
 
 #[test]
@@ -106,9 +119,34 @@ fn auto_dtype_mapping_and_load_line() {
     assert_eq!(auto_kv_dtype(Dtype::BF16), Dtype::BF16);
     assert_eq!(auto_kv_dtype(Dtype::F16), Dtype::F16);
     assert_eq!(auto_kv_dtype(Dtype::F32), Dtype::F16);
-    assert_eq!(load_result(1.25, Some(Dtype::BF16)), "RESULT kind=load secs=1.25 kv_dtype=bf16");
-    assert_eq!(load_result(0.5, Some(Dtype::F16)), "RESULT kind=load secs=0.50 kv_dtype=f16");
-    assert_eq!(load_result(0.0, None), "RESULT kind=load secs=0.00 kv_dtype=default");
+    assert_eq!(load_result(1.25, Some(Dtype::BF16), AttnImpl::Exact), "RESULT kind=load secs=1.25 kv_dtype=bf16 attn=exact");
+    assert_eq!(load_result(0.5, Some(Dtype::F16), AttnImpl::Flash), "RESULT kind=load secs=0.50 kv_dtype=f16 attn=flash");
+    assert_eq!(load_result(0.0, None, AttnImpl::Exact), "RESULT kind=load secs=0.00 kv_dtype=default attn=exact");
+    assert_eq!(attn_name(AttnImpl::Exact), "exact");
+    assert_eq!(attn_name(AttnImpl::Flash), "flash");
+}
+
+#[test]
+fn attn_auto_mapping() {
+    // auto: flash only where the model's decode path supports it
+    assert_eq!(resolve_attn(None, true), AttnImpl::Flash);
+    assert_eq!(resolve_attn(None, false), AttnImpl::Exact);
+    // an explicit choice is never overridden by auto resolution
+    assert_eq!(resolve_attn(Some(AttnImpl::Exact), true), AttnImpl::Exact);
+    assert_eq!(resolve_attn(Some(AttnImpl::Flash), false), AttnImpl::Flash);
+}
+
+#[test]
+fn attn_auto_resolves_to_flash_on_standard_gqa() {
+    let f32 = write_qwen3(GgmlType::F32, "attn-gqa.gguf");
+    let model = Gguf::open(&f32, Device::Gpu).unwrap().load_model_with(GgufLoadOptions { f32_residual: false, skip_mtp: true }).unwrap();
+    assert!(model.low_mem_flash(), "standard GQA (head_dim 32 <= 512) supports flash");
+    let resolved = resolve_attn(None, model.low_mem_flash());
+    assert_eq!(resolved, AttnImpl::Flash);
+    assert_eq!(load_result(1.0, Some(Dtype::F16), resolved), "RESULT kind=load secs=1.00 kv_dtype=f16 attn=flash");
+    // the CLI runs `--attn auto` (flash) and explicit `--attn flash` on this GQA model
+    cli_attn(&f32, "auto", Some("auto")).unwrap();
+    cli_attn(&f32, "auto", Some("flash")).unwrap();
 }
 
 #[test]
@@ -117,8 +155,9 @@ fn auto_resolves_to_bf16_under_bf16_activations_and_f16_under_f32() {
     let f32 = write_qwen3(GgmlType::F32, "f32.gguf");
     for (p, act, want) in [(&*bf16, Dtype::BF16, "kv_dtype=bf16"), (&*f32, Dtype::F32, "kv_dtype=f16")] {
         assert_eq!(activation(p), act, "{}", p.display());
-        let line = load_result(1.0, Some(auto_kv_dtype(activation(p))));
+        let line = load_result(1.0, Some(auto_kv_dtype(activation(p))), AttnImpl::Exact);
         assert!(line.contains(want), "{line} (want {want})");
+        assert!(line.ends_with(" attn=exact"), "{line}");
     }
 }
 

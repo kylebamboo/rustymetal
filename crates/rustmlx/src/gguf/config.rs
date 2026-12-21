@@ -202,8 +202,9 @@ pub struct GgufLoadOptions {
     /// Run an `F32` residual stream while keeping 2-D and 3-D `F16`/`BF16` projection and expert
     /// weights in their native file dtype (`--f32-residual`).
     pub f32_residual: bool,
-    /// Leave DeepSeek2 / GLM / GLM-5 `nextn` MTP blocks unloaded (their weights, which include a
-    /// full MoE layer on DeepSeek-V3, are then neither mapped into the model nor counted in
+    /// Leave DeepSeek2 / GLM / GLM-5 / Qwen4 `nextn` MTP blocks unloaded (their weights, which
+    /// include a full MoE layer on DeepSeek-V3 and the Qwen4 `blk.<n>.nextn.*` head, are then
+    /// neither mapped into the model nor counted in
     /// [`crate::nn::LlamaModel::weight_bytes`]). Set it when MTP will not run: `--mtp 0`,
     /// `--draft-model`, or a static adapter.
     pub skip_mtp: bool,

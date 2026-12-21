@@ -337,8 +337,11 @@ fn window_cap(max_buffer: usize) -> usize {
 
 /// Page-aligned `(file_offset, length)` windows. Each length is ≤ [`window_cap`]. A span that
 /// fits in one window is never cut: the next window starts at that span's page, overlapping the
-/// previous by one page when an earlier span shares it. A span longer than the cap is cut (the
-/// caller copies it). Windows that contain no span are omitted, so a leading hole is not a buffer.
+/// previous by one page when an earlier span shares it. A span whose page-aligned length exceeds
+/// the cap can never be held by a window (`locate` returns `None` and the caller copies it from
+/// `ro`), so it is dropped before planning: a file whose only span is that long gets no window
+/// (no Metal buffer) at all. Windows that contain no span are omitted, so a leading hole is not
+/// a buffer.
 fn plan_windows(file_len: usize, max_buffer: usize, spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let cap = window_cap(max_buffer);
     if cap < PAGE_SIZE || file_len == 0 {
@@ -347,6 +350,14 @@ fn plan_windows(file_len: usize, max_buffer: usize, spans: &[(usize, usize)]) ->
     let Some(file_end) = file_len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE) else { return Vec::new() };
     let align_down = |x: usize| x & !(PAGE_SIZE - 1);
     let align_up = |x: usize| x.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
+    let spans: Vec<(usize, usize)> = spans
+        .iter()
+        .copied()
+        .filter(|&(b, e)| align_up(e).saturating_sub(align_down(b)) <= cap)
+        .collect();
+    if spans.is_empty() {
+        return Vec::new();
+    }
     let mut windows = Vec::new();
     let mut start = 0usize;
     while start < file_end {
@@ -501,11 +512,34 @@ mod tests {
         let big = (0, 3 * page);
         let cut = plan_windows(file_len, max, &[big]);
         assert!(cut.iter().all(|&(off, len)| !(off <= big.0 && big.1 <= off + len)), "oversized span was contained: {cut:?}");
+        assert!(cut.is_empty(), "a span longer than the cap must not allocate a window: {cut:?}");
         // the earlier span ends on the page where the later one starts: both still fit
         let a = (10, page + 100);
         let b = (page + 200, 3 * page - 10);
         let both = plan_windows(file_len, max, &[a, b]);
         let holds = |s: (usize, usize)| both.iter().any(|&(off, len)| off <= s.0 && s.1 <= off + len);
         assert!(holds(a) && holds(b), "a shared page cut a span: {both:?}");
+    }
+
+    /// A single span longer than the window cap (a >cap single-tensor shard) plans no window at
+    /// all: `locate` could never match it, so it would only allocate an unused Metal buffer; the
+    /// caller reads it through `ReadOnlyMap` (`slice`). A fitting span beside it still gets a window.
+    #[test]
+    fn a_span_longer_than_the_cap_plans_no_window() {
+        let page = PAGE_SIZE;
+        let max = 2 * page;
+        let cap = window_cap(max);
+        assert_eq!(cap, 2 * page);
+        let file_len = 8 * page;
+        // one page over the cap (3 pages aligned), the only span in the file: empty `Vec`
+        assert_eq!(plan_windows(file_len, max, &[(0, 3 * page - 1)]), Vec::<(usize, usize)>::new());
+        assert_eq!(plan_windows(file_len, max, &[(page, 4 * page)]), Vec::<(usize, usize)>::new());
+        // exactly the cap still fits (a window of its own)
+        let fits = plan_windows(file_len, max, &[(page + 1, 3 * page)]);
+        assert!(fits.iter().any(|&(off, len)| off <= page + 1 && 3 * page <= off + len), "{fits:?}");
+        // an oversized span does not keep a fitting one from its window, nor add one of its own
+        let w = plan_windows(file_len, max, &[(0, 3 * page), (5 * page, 6 * page)]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].0 <= 5 * page && 6 * page <= w[0].0 + w[0].1, "{w:?}");
     }
 }
