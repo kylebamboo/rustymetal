@@ -377,6 +377,15 @@ let emb = bert.embed_truncated(&ids, Pooling::Mean, Some(256), true)?; // 256-D 
 The GELU follows the checkpoint: HF `bert` directories with `hidden_act: "gelu"` (or none) use the owned
 `erf` GELU, `gelu_new` / `gelu_pytorch_tanh` / `gelu_fast` the `tanh` GELU, and **every GGUF `bert` file
 uses the `tanh` GELU** (as llama.cpp does), so a GGUF conversion of an erf-GELU model differs slightly from
-its safetensors original. `rustmlx serve` does not serve these encoders ([SERVE_REFERENCE.md](SERVE_REFERENCE.md)).
+its safetensors original. `rustmlx serve -m <bert or nomic-bert model>` starts the separate encoder server
+(`/v1/embeddings`, `/api/embed`, and cross-encoder `/v1/rerank`; [SERVE_REFERENCE.md](SERVE_REFERENCE.md#encoder-models)).
+
+A BERT or RoBERTa / XLM-R checkpoint with a one-label classification head also reranks: `tok.encode_pair(query, document)`
+returns the token ids plus type ids for one joint sequence (`BertProcessing` `[cls] query [sep] document [sep]`, types 0
+then 1; `RobertaProcessing` and GGUF `roberta` / `xlm-roberta` `[cls] query [sep] [sep] document [sep]`, types all 0;
+`TemplateProcessing` pair keeps each item's `type_id`), and `bert.relevance_score(&ids, &types)` returns the sigmoid of
+the one logit (`pooler.dense → tanh → classifier` for BERT; `classifier.dense → tanh → classifier.out_proj` for
+RoBERTa / XLM-R) via one `forward_with_types` per pair. `encoder.relevance_score(&ids, &types)` is the same through
+`EncoderModel`; Gemma and T5 have no head.
 
 For C11 (`include/rustmlx.h`) and zero-dependency Python `ctypes` (`import rustmlx`) embedding and causal-decoder APIs, see [capi.md](capi.md).
