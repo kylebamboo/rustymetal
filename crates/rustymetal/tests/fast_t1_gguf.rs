@@ -327,10 +327,52 @@ fn t1_q4_0_decode_does_not_cancel_on_a_massive_activation() {
     }
 }
 
-/// Massive activation over an exact-zero weight in `Q4_K`, `Q5_K`, and `Q6_K`: both the plain decode
-/// matvec (`t1_gguf_q{4,5,6}k_qmv`) and the fused gate/up activation (`t1_gguf_q{4,5,6}k_act`) must
-/// match T2 Exact without catastrophic cancellation (the regrouped `d * sc * sum(q * x) - dmin * m * sum(x)`
-/// and `sum(q * x) - 32 * sum(x)` forms drifted by `1.6e-5..3.2e-5` of scale at `x[0] = 6e4`).
+/// Compute the per-row regrouped cancellation magnitude `Σ_g M_g` for Q4_K (`docs/fp-contract/fast_q4k.md`):
+/// `M_g = |d| * (|sc0| * |dot_lo| + |sc1| * |dot_hi|) + |dmin| * (|m0| * |x_sum_lo| + |m1| * |x_sum_hi|)`
+/// summed over all super-blocks `kb = 0..K/256` and lanes `l = 0..31`.
+fn q4k_row_mg_sum(row_raw: &[u8], x: &[f32]) -> f32 {
+    let nsb = x.len() / 256;
+    let mut sum_mg = 0.0f64;
+    for kb in 0..nsb {
+        let blk = &row_raw[kb * 144..(kb + 1) * 144];
+        let d = f64::from(reference::fp::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])).abs());
+        let dmin = f64::from(reference::fp::f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])).abs());
+        let sc = &blk[4..16];
+        let qs = &blk[16..144];
+        let get_sm = |j: usize| -> (f64, f64) {
+            if j < 4 {
+                (f64::from(sc[j] & 63), f64::from(sc[j + 4] & 63))
+            } else {
+                let s = (sc[j + 4] & 0x0f) | ((sc[j - 4] & 0xc0) >> 2);
+                let m = (sc[j + 4] >> 4) | ((sc[j] & 0xc0) >> 2);
+                (f64::from(s), f64::from(m))
+            }
+        };
+        for lane in 0..32usize {
+            let chunk = lane >> 3;
+            let sub = lane & 7;
+            let (sc0, mn0) = get_sm(2 * chunk);
+            let (sc1, mn1) = get_sm(2 * chunk + 1);
+            let (mut dot_lo, mut dot_hi, mut x_sum_lo, mut x_sum_hi) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for b in 0..4usize {
+                let byte = qs[chunk * 32 + sub * 4 + b];
+                let x_lo = f64::from(x[kb * 256 + chunk * 64 + sub * 4 + b]);
+                let x_hi = f64::from(x[kb * 256 + chunk * 64 + 32 + sub * 4 + b]);
+                dot_lo += f64::from(byte & 0x0f) * x_lo;
+                dot_hi += f64::from(byte >> 4) * x_hi;
+                x_sum_lo += x_lo;
+                x_sum_hi += x_hi;
+            }
+            sum_mg += d * (sc0 * dot_lo.abs() + sc1 * dot_hi.abs())
+                + dmin * (mn0 * x_sum_lo.abs() + mn1 * x_sum_hi.abs());
+        }
+    }
+    sum_mg as f32
+}
+
+/// Massive activation over an exact-zero weight in `Q4_K`, `Q5_K`, and `Q6_K`: `Q5_K` and `Q6_K`
+/// keep strict per-element non-cancellation (`2e-6 * scale`), while `Q4_K` (localized per-`kb`
+/// regrouped 32-lane QMV, `docs/fp-contract/fast_q4k.md`) satisfies `|Δ_row| <= 4 * 2^-23 * ΣM_g`.
 #[test]
 #[allow(clippy::unwrap_used)]
 fn t1_k_quants_decode_do_not_cancel_on_a_massive_activation() {
@@ -381,19 +423,24 @@ fn t1_k_quants_decode_do_not_cancel_on_a_massive_activation() {
         let x = Array::from_slice(&xv, &[1, 1, k], Device::Gpu).unwrap();
         let want = x.try_gguf_matmul(&w).unwrap().to_vec().unwrap();
         let got = x.try_fast_gguf_matmul(&w).unwrap().to_vec().unwrap();
+        let row_bytes = nsb * bsz;
         for (i, (g, w_)) in got.iter().zip(&want).enumerate() {
-            let scale = (0..k).map(|c| (wd[i * k + c] * xv[c]).abs()).sum::<f32>();
+            let lim = if fmt == GgufFormat::Q4K {
+                4.0 * 2.0f32.powi(-23) * q4k_row_mg_sum(&raw[i * row_bytes..(i + 1) * row_bytes], &xv)
+            } else {
+                2e-6 * (0..k).map(|c| (wd[i * k + c] * xv[c]).abs()).sum::<f32>()
+            };
             assert!(
-                (g - w_).abs() <= 2e-6 * scale,
-                "{fmt:?} qmv row {i}: {g} vs {w_} diff={} (tol={}, scale={scale})",
+                (g - w_).abs() <= lim,
+                "{fmt:?} qmv row {i}: {g} vs {w_} diff={} (lim={lim})",
                 (g - w_).abs(),
-                2e-6 * scale
             );
         }
         // Fused gate/up SwiGLU (`t1_gguf_q{4,5,6}k_act`): rows 0..n/2 = gate, n/2..n = up
         let x2 = Array::from_slice(&xv, &[1, k], Device::Gpu).unwrap();
         let half = n / 2;
         let gu = x2.try_gguf_matmul(&w).unwrap();
+        let gu_v = gu.to_vec().unwrap();
         let want_act = Array::try_swiglu(&gu.try_slice(-1, 0, half).unwrap(), &gu.try_slice(-1, half, n).unwrap())
             .unwrap()
             .to_vec()
@@ -401,9 +448,21 @@ fn t1_k_quants_decode_do_not_cancel_on_a_massive_activation() {
         let got_act = x2.try_fast_gguf_act(&w, false).unwrap().to_vec().unwrap();
         let act_scale = want_act.iter().fold(1e-3f32, |a, v| a.max(v.abs()));
         for (i, (g, w_)) in got_act.iter().zip(&want_act).enumerate() {
+            let lim = if fmt == GgufFormat::Q4K {
+                let mg_g = q4k_row_mg_sum(&raw[i * row_bytes..(i + 1) * row_bytes], &xv);
+                let mg_u = q4k_row_mg_sum(&raw[(half + i) * row_bytes..(half + i + 1) * row_bytes], &xv);
+                let eg = 4.0 * 2.0f32.powi(-23) * mg_g;
+                let eu = 4.0 * 2.0f32.powi(-23) * mg_u;
+                let gv = gu_v[i];
+                let silu_g = gv / (1.0 + (-gv).exp());
+                1.15 * gu_v[half + i].abs() * eg + silu_g.abs() * eu + 1e-5 * act_scale
+            } else {
+                1e-5 * act_scale
+            };
             assert!(
-                (g - w_).abs() <= 1e-5 * act_scale,
-                "{fmt:?} act row {i}: {g} vs {w_} (scale={act_scale})"
+                (g - w_).abs() <= lim,
+                "{fmt:?} act row {i}: {g} vs {w_} diff={} (lim={lim}, scale={act_scale})",
+                (g - w_).abs(),
             );
         }
     }
@@ -431,5 +490,114 @@ fn t1_new_formats_decode_does_not_cancel_on_a_massive_activation() {
             let scale = (0..k).map(|c| (wd[i * k + c] * xv[c]).abs()).sum::<f32>();
             assert!((g - w_).abs() <= 2e-6 * scale, "{fmt:?} row {i}: {g} vs {w_} (scale {scale})");
         }
+    }
+}
+
+/// Coalesced Q4_K (`docs/fp-contract/fast_q4k.md`): DC-offset activations (`x_k = 1000 + δ`)
+/// satisfy `|Δ_row| <= 4 * 2^-23 * ΣM_g` in F32 (and standard F16/BF16 bounds), and `to_bits()`
+/// is 0-ULP invariant across `(NR, NSG)` schedules (`(4,2)`, `(6,2)`, `(8,2)`), `batch = 1` vs `3`,
+/// odd-row `try_slice_rows`, and dense vs MoE (`t1_gguf_q4k_*` == `t1_moe_gguf_q4k_*`).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn t1_q4k_dc_offset_and_zero_ulp_schedule_batch_slice_dense_moe_invariance() {
+    let mut r = reference::rng::Rng::new(0x4b0c_0123);
+    let (n, k) = (64usize, 1024usize);
+    let nsb = k / 256;
+    let row_bytes = nsb * 144;
+    let raw = random_il(GgufFormat::Q4K, &mut r, n * nsb);
+    let w = GgufWeight::from_blocks(&raw, GgufFormat::Q4K, &[n, k], Device::Gpu).unwrap();
+
+    // (1) DC-offset activations (`x_k = 1000.0 + delta`): verify `|Δ_row| <= 4 * 2^-23 * ΣM_g` in F32.
+    let xv_dc: Vec<f32> = (0..k).map(|_| 1000.0 + r.uniform(-1.0, 1.0)).collect();
+    let x_dc = Array::from_slice(&xv_dc, &[1, 1, k], Device::Gpu).unwrap();
+    let want_dc = x_dc.try_gguf_matmul(&w).unwrap().to_vec().unwrap();
+    let got_dc = x_dc.try_fast_gguf_matmul(&w).unwrap().to_vec().unwrap();
+    for (i, (g, w_)) in got_dc.iter().zip(&want_dc).enumerate() {
+        let lim = 4.0 * 2.0f32.powi(-23) * q4k_row_mg_sum(&raw[i * row_bytes..(i + 1) * row_bytes], &xv_dc);
+        assert!((g - w_).abs() <= lim, "DC-offset row {i}: {g} vs {w_} diff={} lim={lim}", (g - w_).abs());
+    }
+
+    // (2) 0-ULP `to_bits()` schedule invariance across `(4,2)` (n=64), `(6,2)` (n=4096), `(8,2)` (n=65536).
+    let tile_raw = |target_n: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(target_n * row_bytes);
+        while out.len() < target_n * row_bytes {
+            let take = (target_n * row_bytes - out.len()).min(raw.len());
+            out.extend_from_slice(&raw[..take]);
+        }
+        out
+    };
+    let w_mid = GgufWeight::from_blocks(&tile_raw(4096), GgufFormat::Q4K, &[4096, k], Device::Gpu).unwrap();
+    let w_wide = GgufWeight::from_blocks(&tile_raw(65536), GgufFormat::Q4K, &[65536, k], Device::Gpu).unwrap();
+    let xv3: Vec<f32> = (0..3 * k).map(|_| r.uniform(-1.5, 1.5)).collect();
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let x1 = Array::from_slice(&xv3[..k], &[1, 1, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+        let b4 = x1.try_fast_gguf_matmul(&w).unwrap().to_bits().unwrap();
+        let b6 = x1.try_fast_gguf_matmul(&w_mid).unwrap().to_bits().unwrap();
+        let b8 = x1.try_fast_gguf_matmul(&w_wide).unwrap().to_bits().unwrap();
+        assert_eq!(b4, b6[..n], "{dt:?}: schedule (4,2) vs (6,2) must be 0-ULP identical");
+        assert_eq!(b4, b8[..n], "{dt:?}: schedule (4,2) vs (8,2) must be 0-ULP identical");
+
+        // (3) 0-ULP batch=1 vs batch=3 invariance (non-contiguous batch stride keeps p.m=1, p.batch=3
+        // on `t1_gguf_q4k_qmv`, and `[3, k]` exercises batch=3 on `t1_gguf_q4k_act`).
+        let mut xv_pad = vec![0.0f32; 3 * 2 * k];
+        for bi in 0..3 {
+            xv_pad[bi * 2 * k..bi * 2 * k + k].copy_from_slice(&xv3[bi * k..(bi + 1) * k]);
+        }
+        let x3 = Array::from_slice(&xv_pad, &[3, 2, k], Device::Gpu)
+            .unwrap()
+            .try_astype(dt)
+            .unwrap()
+            .try_slice(1, 0, 1)
+            .unwrap();
+        let b_batch = x3.try_fast_gguf_matmul(&w).unwrap().to_bits().unwrap();
+        let x3_act = Array::from_slice(&xv3, &[3, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+        let b_act_batch = x3_act.try_fast_gguf_act(&w, false).unwrap().to_bits().unwrap();
+        let half = n / 2;
+        for bi in 0..3 {
+            let x_single = Array::from_slice(&xv3[bi * k..(bi + 1) * k], &[1, 1, k], Device::Gpu)
+                .unwrap()
+                .try_astype(dt)
+                .unwrap();
+            let b_single = x_single.try_fast_gguf_matmul(&w).unwrap().to_bits().unwrap();
+            assert_eq!(b_single, b_batch[bi * n..(bi + 1) * n], "{dt:?}: qmv batch=1 vs batch=3 [{bi}]");
+            let x_single_act = Array::from_slice(&xv3[bi * k..(bi + 1) * k], &[1, k], Device::Gpu)
+                .unwrap()
+                .try_astype(dt)
+                .unwrap();
+            let b_act_single = x_single_act.try_fast_gguf_act(&w, false).unwrap().to_bits().unwrap();
+            assert_eq!(b_act_single, b_act_batch[bi * half..(bi + 1) * half], "{dt:?}: act batch=1 vs batch=3 [{bi}]");
+        }
+
+        // (4) 0-ULP odd-row `try_slice_rows` invariance (qmv)
+        let sl = w.try_slice_rows(3, n - 5).unwrap();
+        let b_sl = x1.try_fast_gguf_matmul(&sl).unwrap().to_bits().unwrap();
+        assert_eq!(b_sl, b4[3..n - 5], "{dt:?}: try_slice_rows qmv must be 0-ULP identical");
+
+        // (5) 0-ULP dense vs MoE invariance (`t1_gguf_q4k_{qmv,act}` == `t1_moe_gguf_q4k_{qmv,act}`)
+        let mut moe_raw = random_il(GgufFormat::Q4K, &mut r, 3 * n * nsb);
+        moe_raw[n * row_bytes..2 * n * row_bytes].copy_from_slice(&raw);
+        let w_moe = GgufWeight::from_blocks(&moe_raw, GgufFormat::Q4K, &[3, n, k], Device::Gpu).unwrap();
+        let idx = Array::from_indices(&[1u32], &[1, 1], Device::Gpu).unwrap();
+        let b_moe = x1.try_fast_gather_gguf_matmul(&idx, &w_moe).unwrap().to_bits().unwrap();
+        assert_eq!(b4, b_moe, "{dt:?}: dense qmv vs MoE qmv must be 0-ULP identical");
+
+        // Dense act vs MoE act (SwiGLU & GeGLU) on matching `[gate; up]` rows
+        let x2d = Array::from_slice(&xv3[..k], &[1, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+        let mut g_moe_raw = random_il(GgufFormat::Q4K, &mut r, 3 * half * nsb);
+        let mut u_moe_raw = random_il(GgufFormat::Q4K, &mut r, 3 * half * nsb);
+        g_moe_raw[half * row_bytes..2 * half * row_bytes].copy_from_slice(&raw[..half * row_bytes]);
+        u_moe_raw[half * row_bytes..2 * half * row_bytes].copy_from_slice(&raw[half * row_bytes..]);
+        let g_moe = GgufWeight::from_blocks(&g_moe_raw, GgufFormat::Q4K, &[3, half, k], Device::Gpu).unwrap();
+        let u_moe = GgufWeight::from_blocks(&u_moe_raw, GgufFormat::Q4K, &[3, half, k], Device::Gpu).unwrap();
+        let dense_swiglu = x2d.try_fast_gguf_act(&w, false).unwrap().to_bits().unwrap();
+        let moe_swiglu = x1.try_fast_gather_gguf_swiglu(&idx, &g_moe, &u_moe).unwrap().to_bits().unwrap();
+        assert_eq!(dense_swiglu, moe_swiglu, "{dt:?}: dense SwiGLU act vs MoE SwiGLU act must be 0-ULP identical");
+        let dense_geglu = x2d.try_fast_gguf_act(&w, true).unwrap().to_bits().unwrap();
+        let moe_geglu = x1
+            .try_gather_gguf_geglu(&idx, &g_moe, &u_moe, rustymetal::MatmulImpl::Fast)
+            .unwrap()
+            .to_bits()
+            .unwrap();
+        assert_eq!(dense_geglu, moe_geglu, "{dt:?}: dense GeGLU act vs MoE GeGLU act must be 0-ULP identical");
     }
 }
