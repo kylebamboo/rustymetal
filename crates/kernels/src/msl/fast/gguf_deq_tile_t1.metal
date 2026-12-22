@@ -3,20 +3,17 @@
 // Shared prerequisite for `gguf_mm_t1.metal` and `moe_mm_t1.metal` (`Domain::FastGguf`,
 // `Domain::FastMoe`).
 //
-// Specializations:
-//   - `T1DeqTile<F, BK>` (generic):
-//       * `step8` (all 128 threads active when `BN=32, BK=32` and `F::PER <= 8`): 1x8-elem store
-//         into `&Bs[nb][b_k8][lr * 8]`.
-//       * `step` (16 elements per active thread; `if (tid < 64u)` when `BN=32, BK=32, F::PER==16`):
-//         split into 2x8-elem stores `&Bs[nb][kb0][lr * 8]` and `&Bs[nb][kb0 + 1][lr * 8]`,
-//         zeroing BOTH halves on tail `!(col_ok && k_seg < K)`.
-//   - `T1DeqTile<T1GgufQ6K, 64u>`: 1.0x `210 B/SB` bandwidth over `BK=64` (`mm16*`), 2x8-elem
-//     stores at `kb = b_sh` and `kb = b_sh + 4`.
-//   - `T1DeqTile<T1GgufQ6K, 32u>`: 1.0x `210 B/SB` bandwidth over `BK=32` (`mm64` 128T `step8` +
-//     `mm32` 128T 2x8-elem `step`), zero global loads on `(k0 & 127) in {64, 96}`.
-//   - `T1DeqTile<T1GgufQ8_0, 32u>`: caches 4 consecutive `f16` block scales (`128` K-elements)
-//     across `BK=32` steps to eliminate per-16 scale reloads (`mm64` 128T `step8` + `mm32` 2x8
-//     `step`).
+// All T1 GGUF GEMM tiles (`mm64` 256T `64x64x64`, `mm32` 128T `32x64x32`, `mm16` 128T `16x32x64`)
+// satisfy `BN * BK == NT * 16` (`ACTIVE_T == NT`, 100% thread utilization across every format):
+//   - `T1DeqTile<F, BK>` (generic): 16 elements per thread split into 2x8-elem stores
+//     `&Bs[nb][kb0][lr * 8]` and `&Bs[nb][kb0 + 1][lr * 8]`, zeroing BOTH halves on tail.
+//   - `T1DeqTile<T1GgufQ6K, 64u>`: 1.0x `210 B/SB` bandwidth over `BK=64` (`mm64`, `mm16*`),
+//     zero global loads on `(k0 & 127) == 64`.
+//   - `T1DeqTile<T1GgufQ6K, 32u>`: 1.0x `210 B/SB` bandwidth over `BK=32` (`mm32`), zero global
+//     loads on `(k0 & 127) in {64, 96}`.
+//   - `T1DeqTile<T1GgufQ8_0, 64u>` & `<T1GgufQ8_0, 32u>`: cache 4 consecutive `f16` block scales
+//     (`packed_ushort4` across `128` K-elements = 2 `BK=64` or 4 `BK=32` steps), indexing
+//     `st.d4[(k_seg >> 5) & 3u]` with scalar `d_row[k_seg >> 5]` fallback on sub-128 tails.
 
 #ifndef RX_T1_GGUF_DEQ_TILE_H
 #define RX_T1_GGUF_DEQ_TILE_H
@@ -33,37 +30,6 @@ static inline void t1_q6k_store_half4(uint q4, half ha, threadgroup half* dst) {
 template <typename F, uint BK>
 struct T1DeqTile {
     typedef typename F::SB State;
-    typedef typename F::SB State8;
-
-    static inline void step8(
-        device const uint* QS,
-        device const uint* MT,
-        ulong col,
-        bool col_ok,
-        uint k0,
-        uint b_k8,
-        uint K,
-        thread State8& sb,
-        threadgroup half* dst
-    ) {
-        const uint k_seg = k0 + (b_k8 << 3u);
-        if (col_ok && k_seg < K) {
-            if ((k0 & 255u) == 0u) {
-                sb = F::load_sb(MT, col, k_seg, K);
-            }
-            const typename F::Meta seg_m = F::seg_sb(MT, col, k_seg, K, sb);
-            const ulong wi = T1QL<F>::at(col, k_seg, K);
-            constexpr uint W_PER_8 = 8u / F::PER;
-            uint ws[W_PER_8];
-            t1_load_seg_words_shared<F, W_PER_8>(QS, wi, ws);
-            _Pragma("unroll") for (uint jj = 0; jj < W_PER_8; ++jj) {
-                const typename F::Meta mw = F::word(seg_m, jj);
-                F::deq_word_half4(ws[jj], mw, dst + jj * F::PER);
-            }
-        } else {
-            t1_zero_half8(dst);
-        }
-    }
 
     static inline void step(
         device const uint* QS,
@@ -174,68 +140,11 @@ struct T1DeqTile<T1GgufQ6K, 64u> {
 
 template <>
 struct T1DeqTile<T1GgufQ6K, 32u> {
-    struct State8 {
-        float d;
-        half ha1, ha2, ha3;
-        uint2 ql0, ql1, qh;
-    };
     struct State {
         float d;
         half ha1, ha2, ha3;
         uint2 ql0_a, ql0_b, ql1_a, ql1_b, qh_a, qh_b;
     };
-
-    static inline void step8(
-        device const uint* QS,
-        device const uint*,
-        ulong col,
-        bool col_ok,
-        uint k0,
-        uint b_k8,
-        uint K,
-        thread State8& st,
-        threadgroup half* dst
-    ) {
-        if (col_ok && k0 + 32u <= K) {
-            const uint sub = k0 & 127u;
-            if (sub == 0u) {
-                device const ushort* blk = (device const ushort*)QS
-                    + (col * ulong(K >> 8) + ulong(k0 >> 8)) * 105ul;
-                const uint h = (k0 >> 7) & 1u;
-                const uint l_shift = (b_k8 >> 1) << 3u;
-                if ((k0 & 255u) == 0u) {
-                    st.d = float(as_type<half>(blk[104u]));
-                }
-                const packed_ushort4 sc = *reinterpret_cast<device const packed_ushort4*>(blk + 96u + h * 4u);
-                const uint2 ql0 = t1_q6k_u32x2(blk + h * 32u + b_k8 * 4u);
-                const uint2 qh  = t1_q6k_u32x2(blk + 64u + h * 16u + b_k8 * 4u);
-                const half ha0  = half(st.d * float(as_type<char>(uchar((sc[0] >> l_shift) & 0xffu))));
-                st.ha1          = half(st.d * float(as_type<char>(uchar((sc[1] >> l_shift) & 0xffu))));
-                st.ha2          = half(st.d * float(as_type<char>(uchar((sc[2] >> l_shift) & 0xffu))));
-                st.ha3          = half(st.d * float(as_type<char>(uchar((sc[3] >> l_shift) & 0xffu))));
-                st.ql0 = ql0;
-                st.qh  = qh;
-                t1_q6k_store_half4((ql0.x & 0x0f0f0f0fu) | ((qh.x & 0x03030303u) << 4u), ha0, dst);
-                t1_q6k_store_half4((ql0.y & 0x0f0f0f0fu) | ((qh.y & 0x03030303u) << 4u), ha0, dst + 4u);
-            } else if (sub == 32u) {
-                device const ushort* blk = (device const ushort*)QS
-                    + (col * ulong(K >> 8) + ulong(k0 >> 8)) * 105ul;
-                const uint h = (k0 >> 7) & 1u;
-                const uint2 ql1 = t1_q6k_u32x2(blk + h * 32u + 16u + b_k8 * 4u);
-                st.ql1 = ql1;
-                t1_q6k_store_half4((ql1.x & 0x0f0f0f0fu) | ((st.qh.x & 0x0c0c0c0cu) << 2u), st.ha1, dst);
-                t1_q6k_store_half4((ql1.y & 0x0f0f0f0fu) | ((st.qh.y & 0x0c0c0c0cu) << 2u), st.ha1, dst + 4u);
-            } else if (sub == 64u) {
-                t1_q6k_store_half4(((st.ql0.x >> 4u) & 0x0f0f0f0fu) | (st.qh.x & 0x30303030u), st.ha2, dst);
-                t1_q6k_store_half4(((st.ql0.y >> 4u) & 0x0f0f0f0fu) | (st.qh.y & 0x30303030u), st.ha2, dst + 4u);
-            } else {
-                t1_q6k_store_half4(((st.ql1.x >> 4u) & 0x0f0f0f0fu) | ((st.qh.x >> 2u) & 0x30303030u), st.ha3, dst);
-                t1_q6k_store_half4(((st.ql1.y >> 4u) & 0x0f0f0f0fu) | ((st.qh.y >> 2u) & 0x30303030u), st.ha3, dst + 4u);
-            }
-        } else {
-            t1_zero_half8(dst);
-        }
-    }
 
     static inline void step(
         device const uint* QS,
@@ -308,53 +217,52 @@ struct T1DeqTile<T1GgufQ6K, 32u> {
     }
 };
 
-template <>
-struct T1DeqTile<T1GgufQ8_0, 32u> {
-    struct State {
-        packed_ushort4 d4;
-    };
-    typedef State State8;
+struct T1Q8_0ScaleState {
+    packed_ushort4 d4;
+};
 
-    static inline float load_d(
-        device const uint* MT,
-        ulong col,
-        uint k0,
-        uint K,
-        thread State& st
-    ) {
+static inline void t1_q8_0_deq_step(
+    device const uint* QS,
+    device const uint* MT,
+    ulong col,
+    bool col_ok,
+    uint k0,
+    uint b_sh,
+    uint K,
+    thread T1Q8_0ScaleState& st,
+    threadgroup half (*bs_nb)[64],
+    uint lr8
+) {
+    const uint kb0 = b_sh << 1u;
+    threadgroup half* dst0 = &bs_nb[kb0][lr8];
+    threadgroup half* dst1 = &bs_nb[kb0 + 1u][lr8];
+    const uint k_seg = k0 + (b_sh << 4u);
+    if (col_ok && k_seg < K) {
         device const ushort* d_row = (device const ushort*)MT + col * ulong(K >> 5);
-        const uint blk = k0 >> 5;
+        float d;
         if ((k0 & ~127u) + 128u <= K) {
             if ((k0 & 127u) == 0u) {
-                st.d4 = *reinterpret_cast<device const packed_ushort4*>(d_row + blk);
+                st.d4 = *reinterpret_cast<device const packed_ushort4*>(d_row + (k0 >> 5));
             }
-            return float(as_type<half>(st.d4[blk & 3u]));
-        }
-        return float(as_type<half>(d_row[blk]));
-    }
-
-    static inline void step8(
-        device const uint* QS,
-        device const uint* MT,
-        ulong col,
-        bool col_ok,
-        uint k0,
-        uint b_k8,
-        uint K,
-        thread State8& st,
-        threadgroup half* dst
-    ) {
-        const uint k_seg = k0 + (b_k8 << 3u);
-        if (col_ok && k_seg < K) {
-            const float d = load_d(MT, col, k0, K, st);
-            const ulong qbase = col * ulong(K >> 2) + ulong(k_seg >> 2);
-            const packed_uint2 q2 = *reinterpret_cast<device const packed_uint2*>(QS + qbase);
-            *(threadgroup half4*)(dst)      = half4(float4(as_type<char4>(q2.x)) * d);
-            *(threadgroup half4*)(dst + 4u) = half4(float4(as_type<char4>(q2.y)) * d);
+            d = float(as_type<half>(st.d4[(k_seg >> 5) & 3u]));
         } else {
-            t1_zero_half8(dst);
+            d = float(as_type<half>(d_row[k_seg >> 5]));
         }
+        const ulong qbase = col * ulong(K >> 2) + ulong(k_seg >> 2);
+        const packed_uint4 q4 = *reinterpret_cast<device const packed_uint4*>(QS + qbase);
+        *(threadgroup half4*)(dst0)      = half4(float4(as_type<char4>(q4.x)) * d);
+        *(threadgroup half4*)(dst0 + 4u) = half4(float4(as_type<char4>(q4.y)) * d);
+        *(threadgroup half4*)(dst1)      = half4(float4(as_type<char4>(q4.z)) * d);
+        *(threadgroup half4*)(dst1 + 4u) = half4(float4(as_type<char4>(q4.w)) * d);
+    } else {
+        t1_zero_half8(dst0);
+        t1_zero_half8(dst1);
     }
+}
+
+template <>
+struct T1DeqTile<T1GgufQ8_0, 64u> {
+    typedef T1Q8_0ScaleState State;
 
     static inline void step(
         device const uint* QS,
@@ -368,65 +276,37 @@ struct T1DeqTile<T1GgufQ8_0, 32u> {
         threadgroup half (*bs_nb)[64],
         uint lr8
     ) {
-        const uint kb0 = b_sh << 1u;
-        threadgroup half* dst0 = &bs_nb[kb0][lr8];
-        threadgroup half* dst1 = &bs_nb[kb0 + 1u][lr8];
-        const uint k_seg = k0 + (b_sh << 4u);
-        if (col_ok && k_seg < K) {
-            const float d = load_d(MT, col, k0, K, st);
-            const ulong qbase = col * ulong(K >> 2) + ulong(k_seg >> 2);
-            const packed_uint4 q4 = *reinterpret_cast<device const packed_uint4*>(QS + qbase);
-            *(threadgroup half4*)(dst0)      = half4(float4(as_type<char4>(q4.x)) * d);
-            *(threadgroup half4*)(dst0 + 4u) = half4(float4(as_type<char4>(q4.y)) * d);
-            *(threadgroup half4*)(dst1)      = half4(float4(as_type<char4>(q4.z)) * d);
-            *(threadgroup half4*)(dst1 + 4u) = half4(float4(as_type<char4>(q4.w)) * d);
-        } else {
-            t1_zero_half8(dst0);
-            t1_zero_half8(dst1);
-        }
+        t1_q8_0_deq_step(QS, MT, col, col_ok, k0, b_sh, K, st, bs_nb, lr8);
     }
 };
 
-template <typename F, uint BN, uint BK, uint NT, bool USE_8 = ((BN * BK == NT * 8u) && (F::PER <= 8u))>
-struct T1DeqDispatch;
+template <>
+struct T1DeqTile<T1GgufQ8_0, 32u> {
+    typedef T1Q8_0ScaleState State;
 
-// 128-thread 8-elements/thread dispatch for `BM=64, BN=32, BK=32, NSG=4` (`F::PER <= 8`).
-template <typename F, uint BN, uint BK, uint NT>
-struct T1DeqDispatch<F, BN, BK, NT, true> {
-    static_assert(BK == 32u && NT == BN * 4u, "T1DeqDispatch<true>: expected BN*32 == NT*8");
-    typedef typename T1DeqTile<F, BK>::State8 State;
-
-    static inline void run(
+    static inline void step(
         device const uint* QS,
         device const uint* MT,
-        uint n0,
-        uint n_total,
-        ulong exp_col_base,
+        ulong col,
+        bool col_ok,
         uint k0,
+        uint b_sh,
         uint K,
-        uint tid,
         thread State& st,
-        threadgroup half Bs[BN >> 3][BK >> 3][64]
+        threadgroup half (*bs_nb)[64],
+        uint lr8
     ) {
-        const uint b_n = tid >> 2u;
-        const uint b_k8 = tid & 3u;
-        const uint col_local = n0 + b_n;
-        T1DeqTile<F, BK>::step8(
-            QS, MT,
-            exp_col_base + ulong(col_local),
-            col_local < n_total,
-            k0, b_k8, K, st,
-            &Bs[b_n >> 3u][b_k8][(b_n & 7u) << 3u]
-        );
+        t1_q8_0_deq_step(QS, MT, col, col_ok, k0, b_sh, K, st, bs_nb, lr8);
     }
 };
 
-// 16-elements/thread 2x8-elem dispatch (`if (tid < 64u)` when `BN=32, BK=32, F::PER==16`; all 128T on `mm32`/`mm16`).
+// Cooperative 16-elements/thread 2x8-elem dispatch (`mm64` 256T `64x64`, `mm32` 128T `64x32`,
+// `mm16` 128T `32x64`: `BN * BK == NT * 16`, 100% active threads on every GGUF format).
 template <typename F, uint BN, uint BK, uint NT>
-struct T1DeqDispatch<F, BN, BK, NT, false> {
+struct T1DeqDispatch {
     static constant constexpr uint SEG_SHIFT = (BK == 128u) ? 3u : ((BK == 64u) ? 2u : 1u);
     static constant constexpr uint ACTIVE_T = BN << SEG_SHIFT;
-    static_assert((16u << SEG_SHIFT) == BK && ACTIVE_T <= NT, "T1DeqDispatch<false>: invalid tile");
+    static_assert((16u << SEG_SHIFT) == BK && ACTIVE_T == NT, "T1DeqDispatch: expected BN*BK == NT*16");
     typedef typename T1DeqTile<F, BK>::State State;
 
     static inline void run(
@@ -441,19 +321,17 @@ struct T1DeqDispatch<F, BN, BK, NT, false> {
         thread State& st,
         threadgroup half Bs[BN >> 3][BK >> 3][64]
     ) {
-        if (ACTIVE_T == NT || tid < ACTIVE_T) {
-            const uint b_n = tid >> SEG_SHIFT;
-            const uint b_sh = tid & ((1u << SEG_SHIFT) - 1u);
-            const uint col_local = n0 + b_n;
-            T1DeqTile<F, BK>::step(
-                QS, MT,
-                exp_col_base + ulong(col_local),
-                col_local < n_total,
-                k0, b_sh, K, st,
-                Bs[b_n >> 3u],
-                (b_n & 7u) << 3u
-            );
-        }
+        const uint b_n = tid >> SEG_SHIFT;
+        const uint b_sh = tid & ((1u << SEG_SHIFT) - 1u);
+        const uint col_local = n0 + b_n;
+        T1DeqTile<F, BK>::step(
+            QS, MT,
+            exp_col_base + ulong(col_local),
+            col_local < n_total,
+            k0, b_sh, K, st,
+            Bs[b_n >> 3u],
+            (b_n & 7u) << 3u
+        );
     }
 };
 

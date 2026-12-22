@@ -127,10 +127,10 @@ impl MatmulParams {
     pub const SMALL_TILE_N: usize = 64;
     pub const SMALL_THREADS_X: usize = 16;
     pub const SMALL_THREADS_Y: usize = 8;
-    /// Tier T1 `6 KiB` `8x8` SRAM `mm64` geometry (`BM = 64, BN = 32, BK = 32, NSG = 4`, `128` threads)
+    /// Tier T1 `8x8`-unioned SRAM `mm64` geometry (`BM = 64, BN = 64, NSG = 8`, `256` threads)
     /// shared across `dense_matmul_t1.metal`, `gguf_mm_t1.metal`, and `moe_mm_t1.metal`.
-    pub const T1_MM64_BN: usize = 32;
-    pub const T1_MM64_THREADS: usize = 128;
+    pub const T1_MM64_BN: usize = 64;
+    pub const T1_MM64_THREADS: usize = 256;
     /// The dense matrix-vector schedule (`RxMv` in matvec.metal): each threadgroup of
     /// MV_THREADS threads (MV_COLS consumers, then the producers) covers MV_COLS output
     /// columns and every row (M <= MV_MAX_M).

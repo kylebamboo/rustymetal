@@ -1,9 +1,9 @@
 // Tier T1 fused GGUF simdgroup_matrix GEMM (`ExecMode::Fast`).
 // Computes `C [batch, M, N] = A [batch, M, K] @ dequant(W [N, K])^T` in one pass with zero
 // intermediate global-memory dequantization buffer:
-//   - `mm64`: 128 threads (4 simdgroups, 4x1 layout), BM = 64, BN = 32, BK = 32 (`6.0 KiB` SRAM -> 3-4 TGs/core)
-//   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32 (`6.0 KiB` SRAM)
-//   - `mm16`: 128 threads (4 simdgroups, 2x2 layout), BM = 16, BN = 32, BK = 64 (`6.0 KiB` SRAM)
+//   - `mm64`: 256 threads (8 simdgroups, 4x2 layout), BM = 64, BN = 64, BK = 64 (`16.0 KiB` exact SRAM -> 2 TGs/core)
+//   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32 (`6.0 KiB` SRAM -> 4 TGs/core)
+//   - `mm16`: 128 threads (4 simdgroups, 2x2 layout), BM = 16, BN = 32, BK = 64 (`6.0 KiB` SRAM -> 4 TGs/core)
 //   - Contiguous `8x8` block-packed SRAM (`As[BM/8][BK/8][64]`, `Bs[BN/8][BK/8][64]`, stride-8
 //     `simdgroup_load`, zero `+8` padding) unioned with per-SG epilogue `Cs_sg[NSG][64]`
 //   - `simdgroup_half8x8` x `simdgroup_half8x8` -> `simdgroup_float8x8` accumulators
@@ -86,7 +86,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
     constexpr uint MB = BM >> 3;
     constexpr uint NB = BN >> 3;
     constexpr uint KB = BK >> 3;
-    // `mm64` (64x32x32, NSG=4) uses 4M x 1N (`SG_M=4, SG_N=1`, `TM=2, TN=4`);
+    // `mm64` (64x64x64, NSG=8) uses 4M x 2N (`SG_M=4, SG_N=2`, `TM=2, TN=4`);
     // `mm32` (32x64x32, NSG=4) and `mm16` (16x32x64, NSG=4) use 2M x 2N (`SG_M=2, SG_N=2`).
     constexpr uint SG_N = (BN >= 64u || BM < 32u) ? 2u : 1u;
     constexpr uint SG_M = NSG / SG_N;
@@ -97,6 +97,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
     constexpr uint BK4 = BK >> 2;
     constexpr uint BK4_SHIFT = (BK == 128u) ? 5u : ((BK == 64u) ? 4u : 3u);
     constexpr uint BK_SHIFT  = (BK == 128u) ? 7u : ((BK == 64u) ? 6u : 5u);
+    static_assert((1u << BK4_SHIFT) == BK4 && (1u << BK_SHIFT) == BK, "t1_gguf_mm: BK shift mismatch");
 
     const uint n0 = tg.x * BN;
     const uint m0 = tg.y * BM;
@@ -475,7 +476,7 @@ template [[host_name("t1_gguf_sk_reduce_bf16")]]
 
 #define RX_T1_GGUF_DT(NAME, F, T, DTAG)                                                            \
     template [[host_name("t1_gguf_mm64_" #NAME "_" #DTAG)]]                                        \
-    [[kernel]] void t1_gguf_mm<T, F, 64, 32, 32, 4>(                                               \
+    [[kernel]] void t1_gguf_mm<T, F, 64, 64, 64, 8>(                                               \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);                                          \
     template [[host_name("t1_gguf_mm32_" #NAME "_" #DTAG)]]                                        \

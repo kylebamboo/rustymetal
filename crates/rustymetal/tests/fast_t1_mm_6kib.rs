@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Sprint A (`gguf-mm-6kib-tile`) tail, `NaN`-guard, `0-ULP` determinism, and MoE `gx`/qNaN
 //! locking tests across `gguf_mm_t1.metal`, `moe_mm_t1.metal`, `dense_matmul_t1.metal`, and
-//! `gguf_deq_tile_t1.metal` (`T1DeqTile<T1GgufQ6K, 32u>` + `T1DeqTile<T1GgufQ8_0, 32u>`).
+//! `gguf_deq_tile_t1.metal` (`8x8`-unioned SRAM `64x64 NSG=8` `mm64` + `6.0 KiB` `mm32`/`mm16`,
+//! `T1DeqTile<T1GgufQ6K, 64u|32u>`, and `T1DeqTile<T1GgufQ8_0, 64u|32u>`).
 
 use rustymetal::gguf::GgmlType;
 use rustymetal::{Array, Device, Dtype, GgufFormat, GgufWeight};
@@ -67,9 +68,9 @@ fn nan_poisoned_2d(vals: &[f32], m: usize, k: usize, r_off: usize, c_off: usize,
 }
 
 /// Non-multiple `(M, N, K)` tail sweep + `NaN`-poisoned guard + `0-ULP` repeat `to_bits()`
-/// determinism across `T1DeqTile<T1GgufQ6K, 32u>`, `T1DeqTile<T1GgufQ8_0, 32u>` (incl.
-/// `K in {32, 96, 160}` scale-cache tail), `Q4_K`/`Q4_0` (`PER <= 8` 128T `step8`), and
-/// `Q2_K`/`Q2_0` (`PER == 16`, Guard 1 `if (tid < 64u)` + Guard 2 2x8-elem split).
+/// determinism across `T1DeqTile<T1GgufQ6K, 64u|32u>`, `T1DeqTile<T1GgufQ8_0, 64u|32u>` (incl.
+/// `K in {32, 64, 96, 160, 192}` scale-cache tail), `Q4_K`/`Q4_0` (`PER <= 8`), and
+/// `Q2_K`/`Q2_0` (`PER == 16`, 2x8-elem split + dual-half tail zeroing).
 #[test]
 fn t1_mm64_6kib_gguf_tails_nan_guards_and_determinism() {
     let mut r = reference::rng::Rng::new(0x61b0_0001);
@@ -140,8 +141,8 @@ fn t1_mm64_6kib_gguf_tails_nan_guards_and_determinism() {
         }
     }
 
-    // Sub-128 and non-128-multiple K={32, 96, 160} on Q8_0 (`T1DeqTile<T1GgufQ8_0, 32u>::load_d`).
-    for k in [32usize, 96, 160] {
+    // Sub-128 and non-128-multiple K={32, 64, 96, 160, 192} on Q8_0 (`T1DeqTile<T1GgufQ8_0, 64u|32u>`).
+    for k in [32usize, 64, 96, 160, 192] {
         for n in [1usize, 31, 33, 65] {
             let raw = raw_blocks_for(GgufFormat::Q8_0, GgmlType::Q8_0, &wv[..n * k], n, k);
             let wg = GgufWeight::from_blocks(&raw, GgufFormat::Q8_0, &[n, k], Device::Gpu).unwrap();
@@ -199,16 +200,17 @@ fn t1_mm64_6kib_dense_tails_nan_guards_and_determinism() {
     }
 }
 
-/// MoE `t1_moe_gguf_mm{64,32}` and `t1_moe_dense_mm{64,32}` `6.5 / 6.25 KiB` `8x8` SRAM union:
-/// - Guard 4 (`COLS_PER_SG = BN / NSG` on `len < 4` vs `len >= 4`, parameterized `t1_moe_fill_nan`),
-/// - Guard 5 (`moe_bucket` indirect `gx[2..4] = div_ceil(32)` shared across `gate [E, 96, 160]` +
-///   `up [E, 96, 160]` + `down [E, 160, 96]`, where `96/32=3 != 96/64=2` and `160/32=5 != 160/64=3`),
-/// - Guard 6 (`NaN`-poisoned `x` slice, aliased `Cs_sg` barrier),
-/// - `0-ULP` repeat `to_bits()` determinism, and canonical `0x7fc00000u` qNaN on `e >= P.e`.
+/// MoE `t1_moe_gguf_mm{64,32}` and `t1_moe_dense_mm{64,32}` `16.5 / 8.5 / 6.25 KiB` `8x8` SRAM union:
+/// - `COLS_PER_SG = BN / NSG` (`8` on `mm64`, `16` on `mm32`) on `len < 4` vs `len >= 4`,
+///   parameterized `t1_moe_fill_nan<OutT, BN>`,
+/// - `moe_bucket` indirect `gx[2..4] = div_ceil(T1_MM64_BN)` shared across `gate [E, 96, 160]` +
+///   `up [E, 96, 160]` + `down [E, 160, 96]`,
+/// - `NaN`-poisoned `x` slice, aliased `Cs_sg` barrier, `0-ULP` repeat `to_bits()` determinism,
+///   and canonical `0x7fc00000u` qNaN on `e >= P.e`.
 #[test]
 fn t1_mm64_6kib_moe_gguf_and_dense_tails_indirect_gx_and_oob_qnan() {
     let mut r = reference::rng::Rng::new(0x61b0_0003);
-    // `e = 2, t = 260, s = 2` -> `rows = 520 > e * 256 = 512` forces `mm64` (`BM=64, BN=32, BK=32, NSG=4`).
+    // `e = 2, t = 260, s = 2` -> `rows = 520 > e * 256 = 512` forces `mm64` (`BM=64, BN=64, NSG=8`).
     // Expert 0 gets 516 rows (`len >= 4`), expert 1 gets 3 rows (`len < 4`, `COLS_PER_SG = 8`), and row 0 is OOB (`e = 2 >= P.e`).
     let (e, t, s) = (2usize, 260usize, 2usize);
     let rows = t * s;
@@ -269,7 +271,7 @@ fn t1_mm64_6kib_moe_gguf_and_dense_tails_indirect_gx_and_oob_qnan() {
     }
 
     // Shared `moe_bucket` indirect dispatch across `gate [2, 96, 160]` + `up [2, 96, 160]`
-    // (`gx[2] = 96/32 = 3`) and `down [2, 160, 96]` (`gx[3] = 160/32 = 5`) in a single `eval()`.
+    // (`gx[2] = ceil(96/64) = 2`) and `down [2, 160, 96]` (`gx[3] = ceil(160/64) = 3`) in a single `eval()`.
     let (n_im, k_hid) = (96usize, 160usize);
     let mut valid_ids = ids.clone();
     valid_ids[0] = 0;
@@ -333,7 +335,7 @@ fn t1_mm64_6kib_moe_gguf_and_dense_tails_indirect_gx_and_oob_qnan() {
     }
 }
 
-/// Regression lock for `M in {32, 40, 64}` (`t1_dense_mm64_*`, `BM=64, BN=32, BK=32, NSG=4`, `128T`)
+/// Regression lock for `M in {32, 40, 64}` (`t1_dense_mm64_*`, `BM=64, BN=64, BK=32, NSG=8`, `256T`)
 /// on 4-element-aligned (`a_vec4`, `b_row_vec4`, `b_col_vec4`) ModernBERT (`D=128, inter=192`) and
 /// EmbeddingGemma (`D=256, H*hd=512, inter=256`) single-sequence `[M, K]` and batched `[2, M, K]`
 /// projections across `F32`, `F16`, and `BF16`.
