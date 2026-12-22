@@ -59,8 +59,12 @@ pub(super) fn try_encode_bucketed(
     if p.k == 0 {
         return Ok(false);
     }
-    let (variant, mm_bn) = if small { ("mm32", 64usize) } else { ("mm64", 32usize) };
-    let tg_threads = 128usize;
+    let (variant, mm_bn) = if small {
+        ("mm32", kernels::MatmulParams::SMALL_TILE_N)
+    } else {
+        ("mm64", kernels::MatmulParams::T1_MM64_BN)
+    };
+    let tg_threads = kernels::MatmulParams::T1_MM64_THREADS;
     match prim {
         Prim::FastGatherGgufMatmul(fmt) if supports_t1_fused_gguf(fmt) => {
             let rows = (p.t as usize) * (p.kk as usize);
