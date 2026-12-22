@@ -102,10 +102,14 @@ rustymetal wsp apply-edits --model <src-dir> --edits <edits.json> --out <dir> [-
 
 The ordered `ops[]` are replayed through a fresh `WeightEditSession` with snapshot/rollback on any
 failing op; the patched tensors are then collected (`collect_patched_tensors`) and streamed out by
-`save_patched_safetensors` (`<= 32 MiB` streaming writer scratch buffers — 8 MiB chunk buffer +
-1 MiB `BufWriter` — plus resident pages of the patched tensors; zero untouched-shard RSS spike,
-untouched shards symlinked unless `--copy-shards`, metadata symlink-aliasing guarded, atomic staged
-commit).
+`save_patched_safetensors` (APFS CoW: each touched shard is `fclonefileat(..., CLONE_NOFOLLOW_ANY)`
+cloned and only the modified tensor spans are written in 8 MiB `write_all_at` chunks + `sync_all()`;
+on `EPERM | EACCES | EXDEV | EINVAL | ENOTSUP | ENOSYS` it silently falls back to the `<= 32 MiB`
+streaming rewrite — 8 MiB chunk buffer + 1 MiB `BufWriter` — so either path carries resident pages of
+the patched tensors, zero untouched-shard RSS spike; untouched shards symlinked unless
+`--copy-shards`, metadata symlink-aliasing guarded, atomic staged commit). `PatchedReport::bytes_written`
+is the physical payload written (`sum(patched_tensor_bytes)` on CoW range-patched shards, full shard
+bytes on streaming fallback / `--copy-shards`).
 
 `collect_patched_tensors` narrows a runtime `F32` Gemma 4 `router.per_expert_scale` back to the
 checkpoint's on-disk dtype: `BF16`/`F16` shards get the runtime values re-encoded via

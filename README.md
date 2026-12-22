@@ -131,7 +131,7 @@ println!("{}", tok.decode(&out, true)?);
 
 ### Fine-tuning quick start
 
-Training data (`--data train.jsonl`) is one `{"prompt": "...", "response": "..."}` JSON line per example (auto-wrapped in the model's chat template, training on assistant response tokens; omit `--data` for a 3-pair smoke run):
+Training data (`--data train.jsonl`) is one `{"prompt": "...", "response": "...", "append_eos"?: true|false}` JSON line per example (auto-wrapped in the model's chat template, training on assistant response tokens plus the end-of-turn token unless `--no-append-eos` or a per-row `"append_eos": false`; `--raw` skips the chat template; omit `--data` for a 3-pair smoke run):
 
 ```sh
 # QLoRA with gradient accumulation, dropout & cosine decay (add --targets attn+experts on MoE)

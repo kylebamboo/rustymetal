@@ -39,12 +39,15 @@ rustymetal generate --fuse-adapter my-adapter <dense-bf16-f16-f32-dir> "<prompt>
 rustymetal lora-merge --base <model-dir> --adapter my-adapter --out my-merged-model
 ```
 
-`lora_train --data pairs.jsonl` reads one `{"prompt": ..., "response": ...}` object per line. Each
+`lora_train --data pairs.jsonl` reads one `{"prompt": ..., "response": ..., "append_eos"?: bool}` object per line (`dpo::chat::parse_lora_jsonl` → `LoraRow`). Each
 pair is wrapped in one of 7 chat formats detected from the tokenizer's special tokens
 (`dpo::chat::ChatDelimiters`: ChatML, DeepSeek-R1-Distill
 `<｜begin▁of▁sentence｜><｜User｜>...<｜Assistant｜><think>\n...<｜end▁of▁sentence｜>`, Llama 3, Llama 4,
-Muse, Gemma 4, Inkling 2; other vocabularies are refused), and only the response tokens (plus the
-end-of-turn token) are trained on. By default `lora_train` adapts **attention and FFN** (`all-linear`) on dense and
+Muse, Gemma 4, Inkling 2; other vocabularies are refused with `... pass --raw`), and only the response tokens (plus the
+end-of-turn token) are trained on. `--raw` skips the chat template (`ChatDelimiters::raw()`, verbatim
+`prompt`/`response`), `--no-append-eos` omits the trailing `turn_close`, and a per-row `"append_eos"`
+boolean overrides that default (`ChatDelimiters::encode_lora_row`; a row that selects zero target
+tokens, or whose prompt tokens are not a clean BPE prefix of the full sequence, fails closed). By default `lora_train` adapts **attention and FFN** (`all-linear`) on dense and
 hybrid models, and **attention only** on MoE models (opt in to MoE experts via `--targets attn+experts`,
 `--targets experts`, or `--targets all-linear`; pass `--peft-experts` to save 2-D `mlp.experts.{0..E}.*`
 PEFT/Unsloth keys instead of packed 3-D `switch_mlp.*`).
@@ -65,7 +68,8 @@ full-rank with f32 master weights, [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_
 `--peft-experts` (write 2-D `mlp.experts.{0..E}.*` keys on MoE expert adapters),
 `--save-merged DIR` and `--merged-dtype bf16|f16|f32` (merge and export a standalone Hugging Face
 safetensors checkpoint after training on a dense base, [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md)),
-`--batch B`, `--accum N`,
+`--raw` (no chat template; verbatim prompt/response), `--no-append-eos` (omit the trailing
+`turn_close`; a per-row `"append_eos"` boolean overrides it), `--batch B`, `--accum N`,
 `--rslora`, `--seed S`, `--low-mem` (caps the idle Metal buffer pool at 256 MiB),
 `--skip-preflight`, `--preflight-only`, `--trace-peak-mem` (training memory preflight, [below](#training-memory-preflight)),
 `--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
