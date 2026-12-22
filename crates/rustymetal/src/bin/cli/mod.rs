@@ -1,7 +1,16 @@
 //! Extracted CLI subcommand modules (`crates/rustymetal/src/bin/cli/`).
 
+pub mod catalog;
+pub mod config;
+pub mod curl;
+pub mod doctor;
 pub mod hf_to_gguf;
+pub mod models;
 pub mod prune;
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod s1_tests;
 
 #[cfg(test)]
 mod build_script {

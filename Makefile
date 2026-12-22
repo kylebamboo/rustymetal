@@ -17,7 +17,7 @@ lint:
 
 ## test: all tests incl. bit-exact GPU-vs-reference across parallel workers (needs Apple silicon)
 test:
-	cargo run --release -q -p policy --bin run_tests -- --workspace --release --lib --tests
+	cargo run --release -q -p policy --bin run_tests -- --workspace --release --lib --bins --tests
 	cargo test --workspace --release --doc -q
 
 ## mutants: print the quantised matmul merge-step kill matrix (docs/MUTATION.md; also part of `test`)
