@@ -211,40 +211,91 @@ thread_local! {
 
 /// Effective Metal wired-memory ceiling in bytes (`iogpu.wired_limit_mb << 20` when `> 0`, else
 /// `recommendedMaxWorkingSetSize`; `None` when both are unavailable/zero), matching `preflight`.
+/// Cached once per process to avoid per-`eval` `sysctlbyname` and Objective-C queries.
 fn effective_wired_limit(ctx: &kernels::Context) -> Option<u64> {
-    kernels::metal::sys::sysctl_u64(c"iogpu.wired_limit_mb")
-        .filter(|&mb| mb > 0)
-        .and_then(|mb| mb.checked_mul(1 << 20))
-        .or_else(|| {
-            let w = ctx.device.recommended_max_working_set_size();
-            (w > 0).then_some(w)
-        })
+    static WIRED_LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *WIRED_LIMIT.get_or_init(|| {
+        kernels::metal::sys::sysctl_u64(c"iogpu.wired_limit_mb")
+            .filter(|&mb| mb > 0)
+            .and_then(|mb| mb.checked_mul(1 << 20))
+            .or_else(|| {
+                let w = ctx.device.recommended_max_working_set_size();
+                (w > 0).then_some(w)
+            })
+    })
 }
 
-/// Pure mapped-window collector: deduplicates `Storage::is_mapped_file()` inputs reachable from
-/// pending nodes in `order` by `Arc::as_ptr`, returning them only when `>= 2` distinct windows
-/// fit within `budget_bytes`.
-fn collect_pinned_mapped_with_budget(order: &[Array], budget_bytes: u64) -> Vec<Arc<Storage>> {
+/// Inline linear-dedup cap before [`collect_pinned_mapped_with_budget`] allocates a [`HashSet`].
+const PINNED_LINEAR_DEDUP_MAX: usize = 16;
+
+/// Pure mapped-window collector: deduplicates `Storage::is_mapped_file()` storages on ready nodes
+/// in `order` and external inputs of pending nodes in `order` (skipping internal pending edges in
+/// `pos`) by `Arc::as_ptr`, early-exiting on `total_bytes > budget_bytes` and returning `windows`
+/// only when `>= 2` distinct windows fit within `budget_bytes`.
+fn collect_pinned_mapped_with_budget(
+    order: &[Array],
+    pos: &order::Positions,
+    budget_bytes: u64,
+) -> Vec<Arc<Storage>> {
     if budget_bytes == 0 {
         return Vec::new();
     }
-    let mut seen: HashSet<usize, order::PtrHash> = HashSet::default();
     let mut windows: Vec<Arc<Storage>> = Vec::new();
+    let mut seen: Option<HashSet<usize, order::PtrHash>> = None;
     let mut total_bytes: u64 = 0;
+    let mut record = |st: &Arc<Storage>| -> bool {
+        if !st.is_mapped_file() {
+            return true;
+        }
+        let ptr = Arc::as_ptr(st) as usize;
+        if let Some(set) = &mut seen {
+            if !set.insert(ptr) {
+                return true;
+            }
+        } else if windows.iter().any(|w| Arc::as_ptr(w) as usize == ptr) {
+            return true;
+        }
+        total_bytes = total_bytes.saturating_add(st.buffer().len() as u64);
+        if total_bytes > budget_bytes {
+            return false;
+        }
+        windows.push(st.clone());
+        if windows.len() > PINNED_LINEAR_DEDUP_MAX && seen.is_none() {
+            let mut set = HashSet::with_capacity_and_hasher(
+                PINNED_LINEAR_DEDUP_MAX * 2,
+                order::PtrHash::default(),
+            );
+            for w in &windows {
+                set.insert(Arc::as_ptr(w) as usize);
+            }
+            seen = Some(set);
+        }
+        true
+    };
     for node in order {
-        if let State::Pending { inputs, .. } = &*node.0.state() {
-            for i in inputs {
-                if let Some(st) = i.storage()
-                    && st.is_mapped_file()
-                    && seen.insert(Arc::as_ptr(&st) as usize)
-                {
-                    total_bytes = total_bytes.saturating_add(st.buffer().len() as u64);
-                    windows.push(st);
+        let node_id = node.ptr_id();
+        match &*node.0.state() {
+            State::Ready(st) => {
+                if !record(st) {
+                    return Vec::new();
+                }
+            }
+            State::Pending { inputs, .. } => {
+                for i in inputs {
+                    let id = i.ptr_id();
+                    if id == node_id || pos.contains_key(&id) {
+                        continue;
+                    }
+                    if let State::Ready(st) = &*i.0.state()
+                        && !record(st)
+                    {
+                        return Vec::new();
+                    }
                 }
             }
         }
     }
-    if windows.len() >= 2 && total_bytes <= budget_bytes {
+    if windows.len() >= 2 {
         windows
     } else {
         Vec::new()
@@ -252,20 +303,27 @@ fn collect_pinned_mapped_with_budget(order: &[Array], budget_bytes: u64) -> Vec<
 }
 
 /// Mapped weight windows to pin read-only across every command buffer of this `eval`: skipped in
-/// per-dispatch profile mode or when `< 2` windows or above `75%` of [`effective_wired_limit`].
-fn collect_pinned_mapped(ctx: &kernels::Context, order: &[Array]) -> Vec<Arc<Storage>> {
-    if profile_on() {
+/// per-dispatch profile mode, when `< 2` mapped `HostMem` windows are live process-wide, or when
+/// `< 2` reachable windows or above `75%` of [`effective_wired_limit`].
+fn collect_pinned_mapped(
+    ctx: &kernels::Context,
+    order: &[Array],
+    pos: &order::Positions,
+) -> Vec<Arc<Storage>> {
+    if profile_on()
+        || kernels::metal::HOSTMEM_MAPPED_LIVE.load(std::sync::atomic::Ordering::Relaxed) < 2
+    {
         return Vec::new();
     }
     #[cfg(test)]
     if let Some(budget) = TEST_PIN_BUDGET.with(std::cell::Cell::get) {
-        return collect_pinned_mapped_with_budget(order, budget);
+        return collect_pinned_mapped_with_budget(order, pos, budget);
     }
     let Some(limit) = effective_wired_limit(ctx) else {
         return Vec::new();
     };
     let budget = ((u128::from(limit) * 3) / 4) as u64;
-    collect_pinned_mapped_with_budget(order, budget)
+    collect_pinned_mapped_with_budget(order, pos, budget)
 }
 
 fn run_submit(
@@ -281,7 +339,7 @@ fn run_submit(
     let mut resolved: Resolved = HashMap::default();
     let mut donated_pools: HashSet<*const Storage> = HashSet::new();
     let mut batch = GpuBatch::new();
-    batch.pinned_mapped = collect_pinned_mapped(ctx, &order);
+    batch.pinned_mapped = collect_pinned_mapped(ctx, &order, pos);
 
     // Fusion plan (`plan::regions`): regions run as one generated dispatch at their first member
     let (region_of, mut regions) = if opts.fuse { plan::regions(ctx, &order, pos, roots)? } else { (vec![None; order.len()], vec![]) };
