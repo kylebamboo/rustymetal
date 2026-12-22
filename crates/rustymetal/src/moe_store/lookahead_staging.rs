@@ -41,7 +41,7 @@ pub struct LookaheadStagingPool {
 
 impl LookaheadStagingPool {
     pub fn new(capacity_bytes: usize) -> Self {
-        let cap = capacity_bytes.max(1);
+        let cap = capacity_bytes.clamp(1, MAX_STAGING_POOL_BYTES);
         let shared = Arc::new((
             Mutex::new(StagingShared {
                 capacity_bytes: cap,
@@ -88,8 +88,9 @@ impl LookaheadStagingPool {
         st.completed.retain(|&(l, _), _| l == desc.phys_layer);
         st.used_bytes = st.completed.values().map(|v| v.total_bytes).sum();
         let mut queued = 0_usize;
+        let mut seen = std::collections::BTreeSet::new();
         for &exp in candidates {
-            if queued >= max_fit || usize::from(exp) >= desc.num_experts { continue; }
+            if queued >= max_fit || usize::from(exp) >= desc.num_experts || !seen.insert(exp) { continue; }
             if st.completed.contains_key(&(desc.phys_layer, exp)) { continue; }
             if st.used_bytes.saturating_add(exp_bytes.saturating_mul(queued + 1)) > st.capacity_bytes {
                 break;
@@ -119,7 +120,11 @@ impl LookaheadStagingPool {
         }
         while !st.panicked {
             let Some((act_gen, act_l, act_e)) = st.active else { break };
-            if act_l == phys_layer && true_miss_experts.contains(&act_e) && !fulfilled.contains_key(&act_e) {
+            if act_gen == st.cancel_gen
+                && act_l == phys_layer
+                && true_miss_experts.contains(&act_e)
+                && !fulfilled.contains_key(&act_e)
+            {
                 st = done_cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(entry) = st.completed.remove(&(phys_layer, act_e)) {
                     st.used_bytes = st.used_bytes.saturating_sub(entry.total_bytes);

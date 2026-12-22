@@ -21,6 +21,9 @@ fn router_from_linear(
     let Linear::Dense { w, bias } = lin else { return None };
     let &[e, d] = w.shape() else { return None };
     if e > usize::from(u16::MAX) || !w.is_row_major() || !w.dtype().is_float() { return None; }
+    if w.storage().is_none() {
+        crate::eval(&[w]).ok()?;
+    }
     let storage = w.storage()?;
     let rms_norm_weight = if let Some(gs) = gemma4_scale {
         Some(fold_gemma4_router_scale(&gs.to_vec().ok()?))
@@ -59,7 +62,7 @@ fn add_sparse_router(
 
 /// Attach zero-copy resident router lookahead to `store` from a built `LlamaModel` (unless
 /// `RX_MOE_LOOKAHEAD=0` or non-`HybridMoePool`).
-pub(crate) fn attach_model_lookahead(store: &MoeOffloadStore, model: &LlamaModel) {
+pub fn attach_model_lookahead(store: &MoeOffloadStore, model: &LlamaModel) {
     if store.rung() != crate::offload::OffloadRung::HybridMoePool
         || store.offloaded_layer_count() == 0
         || std::env::var("RX_MOE_LOOKAHEAD").ok().as_deref() == Some("0")
@@ -69,7 +72,7 @@ pub(crate) fn attach_model_lookahead(store: &MoeOffloadStore, model: &LlamaModel
     let eps = model.config.rms_norm_eps;
     let mut routers = BTreeMap::new();
     let mut moe_set = BTreeSet::new();
-    let mut n_phys = model.config.num_layers;
+    let n_phys;
     let mut loop_cfg = None;
     if let Some(g4) = &model.gemma4 {
         n_phys = g4.layers.len();
@@ -103,22 +106,33 @@ pub(crate) fn attach_model_lookahead(store: &MoeOffloadStore, model: &LlamaModel
             if let FeedForward::Moe(m) = &l.mlp { add_sparse_router(store, eps, i, m, &l.post_attn_norm.weight, &mut moe_set, &mut routers); }
         }
     } else if let Some(nh) = &model.nemotron_h {
-        n_phys = nh.layers.len();
-        for (i, blk) in nh.layers.iter().enumerate() {
-            match &blk.mixer {
-                crate::nemotron_h::NhMixer::Moe(m) if let Ok(pl) = u16::try_from(i) => {
-                    moe_set.insert(pl);
-                    if store.is_layer_offloaded(pl) && m.latent.is_none()
-                        && let Some(r) = router_from_linear(&m.router, Some(&blk.norm.weight), eps, Some(&m.exp_probs_b), LookaheadRoutingActivation::Sigmoid, 1, 1, None)
-                    { routers.insert(pl, r); }
+        if nh.config.lfm2.is_some() {
+            n_phys = nh.layers.len() / 2;
+            for k in 0..n_phys {
+                let blk = &nh.layers[2 * k + 1];
+                if let crate::nemotron_h::NhMixer::Ffn(FeedForward::Moe(m)) = &blk.mixer {
+                    add_sparse_router(store, eps, k, m, &blk.norm.weight, &mut moe_set, &mut routers);
                 }
-                crate::nemotron_h::NhMixer::Ffn(FeedForward::Moe(m)) => {
-                    add_sparse_router(store, eps, i, m, &blk.norm.weight, &mut moe_set, &mut routers);
+            }
+        } else {
+            n_phys = nh.layers.len();
+            for (i, blk) in nh.layers.iter().enumerate() {
+                match &blk.mixer {
+                    crate::nemotron_h::NhMixer::Moe(m) if let Ok(pl) = u16::try_from(i) => {
+                        moe_set.insert(pl);
+                        if store.is_layer_offloaded(pl) && m.latent.is_none()
+                            && let Some(r) = router_from_linear(&m.router, Some(&blk.norm.weight), eps, Some(&m.exp_probs_b), LookaheadRoutingActivation::Sigmoid, 1, 1, None)
+                        { routers.insert(pl, r); }
+                    }
+                    crate::nemotron_h::NhMixer::Ffn(FeedForward::Moe(m)) => {
+                        add_sparse_router(store, eps, i, m, &blk.norm.weight, &mut moe_set, &mut routers);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     } else {
+        n_phys = model.layers.len();
         for (i, blk) in model.layers.iter().enumerate() {
             if let FeedForward::Moe(m) = &blk.mlp { add_sparse_router(store, eps, i, m, &blk.post_attn_norm.weight, &mut moe_set, &mut routers); }
         }

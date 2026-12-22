@@ -130,6 +130,7 @@ impl LookaheadRuntime {
     }
 
     pub(super) fn abandon(&mut self) {
+        self.cursor_pos = 0;
         self.pending_pred = None;
         self.pool.abandon_pending();
     }

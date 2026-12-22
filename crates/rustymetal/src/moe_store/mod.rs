@@ -52,7 +52,7 @@ pub use lookahead::{
     StepAccuracyTracker, TransitionAccuracyMeter, build_logical_schedule,
     fold_gemma4_router_scale, resolve_lookahead_target,
 };
-pub(crate) use lookahead_attach::attach_model_lookahead;
+pub use lookahead_attach::attach_model_lookahead;
 pub use prefill_ring::{
     BankPlaneBinding, DirectoryLifecycle, GlobalPrefillBank, GpuFenceTicket, GpuStreamSync,
     PrefillStagingRing,
