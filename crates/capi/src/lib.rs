@@ -38,6 +38,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+pub const RX_CAPI_ABI_VERSION: u32 = 1;
+
 pub const RX_OK: i32 = 0;
 pub const RX_ERR_INVALID_ARGUMENT: i32 = 1;
 pub const RX_ERR_FORMAT: i32 = 2;
@@ -309,6 +311,11 @@ pub(crate) unsafe fn write_out<T>(ptr: *mut T, val: T, name: &str) -> std::resul
     // SAFETY: Non-null, aligned output pointer provided by C caller for writing a single `T`.
     unsafe { ptr.write(val) };
     Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rx_abi_version() -> u32 {
+    RX_CAPI_ABI_VERSION
 }
 
 #[unsafe(no_mangle)]
