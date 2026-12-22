@@ -73,7 +73,9 @@ estimated at 0.3 ms and not done. GLM-4.7-Flash (MoE, other norms) decodes the s
 ## Capabilities are decided when the op is built
 
 Both fused ops are created only when the encoder can run them: the norm pair needs a pipeline of 1024-thread groups
-(and at most 16 rows), the gated decode needs hardware `simdgroup_matrix` (Apple7 and later) and head-strided K/V.
+(and at most 16 rows), the gated decode only needs one query row, `D` in `{64, 128, 256, 512}` and head-strided
+(dense) K/V (it folds into the `simd_sum`-only split-K decode, so there is no `simdgroup_f16_f32` gate;
+`fast_fusion_caps().0` is enabled whenever a Metal context is present and `!FORCE_NO_FUSION`).
 The Gemma 4 fused norms check the same 1024-thread-group capability (`fast_fusion_caps().1` probes
 `t1_attn_norm_add_norm_f32_f32`, `t1_moe_combine_rms_norm_f32_f32` and `t1_gemma4_post_attn_norms_f32_f32`). A
 device or call without them gets the separate ops from the same builders (`Array::try_fast_norm_add_norm`,
