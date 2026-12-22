@@ -4,6 +4,18 @@
 #![deny(unsafe_code)]
 
 pub mod cli;
+pub mod plan;
+pub mod report;
+pub mod slot_dir;
+
+pub use plan::{
+    APPLE_VM_PAGE_BYTES, MAX_ENGRAM_ROW_CACHE_BYTES, ModelMemoryFootprint, OffloadPlan,
+    OffloadPlanError, PreflightMemoryLimits, effective_mtp_draft_k, plan_auto_offload,
+};
+pub use report::OffloadReport;
+pub use slot_dir::{
+    ExpertKey, MoeSlotDirectory, PendingSlotBatch, SlotBatchResolution, SlotPoolError,
+};
 
 use crate::gguf::GgmlType;
 use crate::{Dtype, Error, GgufFormat, Result};
@@ -82,6 +94,8 @@ pub struct OffloadOptions {
     pub engram_shard: Option<PathBuf>,
     pub extra_ple_shards: Vec<PathBuf>,
     pub extra_engram_shards: Vec<PathBuf>,
+    /// Physical MoE layer IDs explicitly pinned resident (`--pin-moe-layers`).
+    pub pin_moe_layers: Vec<u16>,
 }
 
 impl OffloadOptions {
@@ -148,7 +162,56 @@ pub enum OffloadWeightFormat {
     Gguf(GgufFormat),
 }
 
+impl PartialOrd for OffloadWeightFormat {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OffloadWeightFormat {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
 impl OffloadWeightFormat {
+    /// Deterministic sort key so `ComponentPoolKey` can be stored in `BTreeMap`.
+    pub fn sort_key(self) -> (u8, u32) {
+        match self {
+            Self::Dense(Dtype::F32) => (0, 0),
+            Self::Dense(Dtype::F16) => (0, 1),
+            Self::Dense(Dtype::BF16) => (0, 2),
+            Self::Dense(Dtype::U32) => (0, 3),
+            Self::F8E4M3 => (1, 43),
+            Self::Gguf(f) => (2, f.ggml_type()),
+        }
+    }
+
+    /// Class 1: verbatim single-plane (`Dense(F32|F16|BF16)` or `Gguf(Q4K|Q6K)`) — direct `pread`.
+    pub const fn is_verbatim_single_plane(self) -> bool {
+        match self {
+            Self::Dense(Dtype::F32 | Dtype::F16 | Dtype::BF16) => true,
+            Self::Gguf(f) => f.verbatim(),
+            Self::Dense(Dtype::U32) | Self::F8E4M3 => false,
+        }
+    }
+
+    /// Class 2: repacked interleaved single-plane (`Gguf(Q5K|Q4_0)`) — `meta == 0`, requires repack.
+    pub const fn is_repacked_single_plane(self) -> bool {
+        match self {
+            Self::Gguf(f) => f.interleaved() && !f.verbatim(),
+            Self::Dense(_) | Self::F8E4M3 => false,
+        }
+    }
+
+    /// Class 3: repacked split-plane `(qs, meta)` (all non-interleaved `GgufFormat` variants).
+    pub const fn is_repacked_split_plane(self) -> bool {
+        match self {
+            Self::Gguf(f) => !f.interleaved(),
+            Self::Dense(_) | Self::F8E4M3 => false,
+        }
+    }
+
     /// Map a [`GgmlType`] to its [`OffloadWeightFormat`], if supported.
     pub fn from_ggml_type(ty: GgmlType) -> Option<Self> {
         match ty {

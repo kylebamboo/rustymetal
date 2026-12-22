@@ -132,8 +132,12 @@ impl NhMoe {
         };
         let width = inp.shape()[1];
         let hb = inp.try_reshape(&[rows, 1, width])?.try_broadcast_to(&[rows, self.top_k, width])?;
-        let a = relu_sq(&self.up.forward_with(&hb, &idx, mm)?)?;
-        let y = self.down.forward_with(&a, &idx, mm)?;
+        let y = if let Experts::Offloaded(h_off) = &self.down {
+            crate::moe_store::dispatch_arch::run_nemotron_h_moe(h_off, &hb, &idx, mm)?
+        } else {
+            let a = relu_sq(&self.up.forward_with(&hb, &idx, mm)?)?;
+            self.down.forward_with(&a, &idx, mm)?
+        };
         let mut routed = combine(&w, &y)?;
         if let Some((_, up)) = &self.latent {
             routed = up.forward_with(&routed, mm)?;

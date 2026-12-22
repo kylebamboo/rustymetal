@@ -67,7 +67,7 @@ impl ModelRuntime {
         let mtp_draft_k = if bundle.draft.is_some() {
             0
         } else {
-            bundle.model.mtp_head().map_or(0, |h| cfg.serve.mtp_draft_k.unwrap_or(h.default_k()))
+            bundle.model.effective_mtp_draft_k(cfg.serve.mtp_draft_k)
         };
         let chunk_policy = CoopChunkPolicy::for_model(
             &bundle.model,

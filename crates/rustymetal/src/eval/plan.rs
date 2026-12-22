@@ -425,7 +425,7 @@ type PlanEntry = (Vec<u64>, PlanSpecs, Option<(u64, u64)>);
 /// Hash of the full key -> the entries with that hash.
 type PlanMap = HashMap<u64, Vec<PlanEntry>>;
 pub(super) static PLAN_CACHE: std::sync::Mutex<Option<PlanMap>> = std::sync::Mutex::new(None);
-pub(super) const PLAN_CACHE_MAX: usize = 64;
+pub(super) const PLAN_CACHE_MAX: usize = 256;
 /// Total key words kept (8 bytes each): graphs whose structure keeps changing (e.g. decode with
 /// a growing KV length) never hit, so their keys must not accumulate.
 pub(super) const PLAN_CACHE_MAX_WORDS: usize = 1 << 20;

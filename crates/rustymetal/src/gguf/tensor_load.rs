@@ -12,6 +12,7 @@ pub(super) struct TensorLoader<'a> {
     pub(super) gguf: &'a Gguf,
     pub(super) act: Dtype,
     pub(super) eps: f32,
+    pub(super) moe_store: Option<&'a std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
 }
 
 impl TensorLoader<'_> {
@@ -64,6 +65,9 @@ impl TensorLoader<'_> {
     }
 
     pub(super) fn experts(&self, name: &str) -> Result<Experts> {
+        if let Some(h) = self.moe_store.and_then(|s| crate::moe_store::handle_for_gguf_tensor(s, name)) {
+            return Ok(Experts::Offloaded(h));
+        }
         let info = self.gguf.need(name)?;
         if info.ty.dtype().is_none() {
             return Ok(Experts::Gguf { w: self.gguf.gguf_weight(name, self.format(name)?, &info.shape())? });

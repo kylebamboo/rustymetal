@@ -263,7 +263,12 @@ impl Gguf {
         })
     }
 
-    pub(super) fn load_glm5_model(&self, mc: &ModelConfig, opts: GgufLoadOptions) -> Result<LlamaModel> {
+    pub(super) fn load_glm5_model(
+        &self,
+        mc: &ModelConfig,
+        opts: GgufLoadOptions,
+        moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+    ) -> Result<LlamaModel> {
         let Some(g5_cfg) = mc.glm5.clone() else {
             return Err(Error::Internal("load_glm5_model without Glm5Config".into()));
         };
@@ -280,7 +285,7 @@ impl Gguf {
             embd_info.ty.dtype().unwrap_or(Dtype::F32)
         };
         let dev = self.device();
-        let tl = TensorLoader { gguf: self, act, eps: c.rms_norm_eps };
+        let tl = TensorLoader { gguf: self, act, eps: c.rms_norm_eps, moe_store };
         let detach = TensorLoader::detach;
         let load_linear = |name: &str| tl.linear(name);
         let load_linear_any = |a: &str, b: &str| -> Result<Linear> {

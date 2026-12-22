@@ -1,8 +1,9 @@
-# Floating-Point Contract — SSD Offloading (`ple_store`, `offload`)
+# Floating-Point Contract — SSD Offloading (`ple_store`, `offload`, `moe_store`)
 
 This area file pins the numerical and determinism guarantees for Apple Silicon NVMe SSD weight and
-lookup-table offloading (`--offload`, `--ple`/`--shard`/`--engram`, `crates/rustymetal/src/ple_store/`,
-and `crates/rustymetal/src/offload/`). It is linked from [FP_CONTRACT.md](FP_CONTRACT.md).
+lookup-table offloading (`--offload`, `--mem-budget-mib`, `--moe-cache-mib`, `--pin-moe-layers`,
+`--ple`/`--shard`/`--engram`, `crates/rustymetal/src/ple_store/`, `crates/rustymetal/src/offload/`,
+and `crates/rustymetal/src/moe_store/`). It is linked from [FP_CONTRACT.md](FP_CONTRACT.md).
 
 ## 1. Scope & Execution Tier
 
@@ -116,3 +117,90 @@ reduction order.
   - `engram: missing metadata key "{key}"`
   - `engram: missing compressed-vocab table "engram.vocab_map"; refusing to guess a Unicode normalisation`
   - `engram: "engram.vocab_map"[{tid}] = {v} >= compressed vocab size {vmax}`
+
+## 6. MoE Hot-Expert Slot Pool & Sequential Layer Double-Buffer (Slice 2, `moe_store`)
+
+### 6.1 Byte Identity & 3-Way Layout Classification (`OffloadWeightFormat`)
+Offloaded MoE expert weights reuse `OffloadWeightFormat { Dense(Dtype), Gguf(GgufFormat) }` across all
+26 `GgufFormat` variants (`Q8_0`, `Q4_K`, `Q6_K`, `Q5_K`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`,
+`Q3_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`,
+`MXFP4`, `NVFP4`, `TQ1_0`, `TQ2_0`, `Q1_0`, `Q2_0`, `PTQ1_0`) and dense floats (`F32`, `F16`,
+`BF16`), with **zero new MSL shaders** and **zero new `Prim`**. Every slot arena stores dense
+row-major planes `[pool_slots, N, qs_per_row]` (and `[pool_slots, N, meta_per_row]` when
+`!interleaved()`) at base offset `0` (`HostMem::zeroed`, `16 KiB` page-aligned, `Unpooled`, exact
+whole-row expert stride `w_es = N`; NO `16 KiB` per-slot stride padding):
+
+1. **Verbatim single-plane** (`Dense(F32|F16|BF16)` | `Gguf(Q4K|Q6K)`): `arena_qs == raw && arena_meta == 0`;
+   direct `read_exact_at` verbatim bytes into slot.
+2. **Repacked interleaved single-plane** (`Gguf(Q5K|Q4_0)`): `arena_qs > 0 && arena_meta == 0`;
+   `read_exact_at` + `reference::gguf::repack_into_slices` with empty `meta` (`None`).
+3. **Repacked split-plane `(qs, meta)`** (all remaining `GgufFormat` variants): `arena_qs > 0 && arena_meta > 0`;
+   `read_exact_at` + `reference::gguf::repack_into_slices` (folding `NVFP4` `.scale` into `meta` via
+   `reference::gguf::apply_nvfp4_scales`).
+
+Slot arenas are keyed **per component** via `ComponentPoolKey { format: OffloadWeightFormat, rows, cols }`
+so mixed dynamic quants (e.g. `UD-IQ1_M`, `Q4_K_M`, WSP `--tensor-type`) share pools without
+whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGateUpDown` on
+`Inkling2` always, and on `Gemma 4`/`Mistral 4` only when dense or (`interleaved()` and
+`(I * qs_per_row(K) * qs_dtype().size()) % 4 == 0`); planar formats and odd-`Q6_K` `I` use 3-arena
+`(gate, up, down)` via one `2*I` read split into `0..I -> gate` and `I..2*I -> up`.
+
+### 6.2 `MoeSlotDirectory` Determinism & Two-Phase Atomic Rollback
+- Each slot holds `(key: Option<ExpertKey>, tier: Free|Probation|Protected, last_touch_tick: u64, pinned_step: u64)`.
+- `step_id` starts at `1`, advances monotonically, and skips `0` on `u64::MAX` wrap.
+- `tick` is strictly monotone; on `u64::MAX` wrap, all occupied slots are renumbered `1..=k` preserving
+  `(tier_rank, last_touch_tick, slot_id)` order before incrementing.
+- `reserve_layer_batch` sorts and deduplicates `active_experts`; if `unique > capacity` it returns
+  `PoolExhaustedByActiveStep { requested_unique, capacity }` before any mutation.
+- **Two-pass resolution:** Pass 1 pins and promotes all warm hits (`pinned_step = cur_step`, tick
+  bump, `Probation -> Protected` only if `pinned_step != cur_step` with `protected_cap = 3 * n / 4`
+  and over-cap demotion preferring unpinned oldest `Protected` while keeping `pinned_step`) BEFORE
+  Pass 2 selects victims for misses (`Free` lowest `slot_id` -> oldest unpinned `Probation` -> oldest
+  unpinned `Protected`, ties broken by lowest `slot_id`).
+- **Two-phase I/O commit/rollback:** Miss slots are reserved outside `index` until LBA-sorted parallel
+  `pread` + repack and safe `Arc::get_mut` + `Storage::write` succeed; `commit_loaded_slots` inserts
+  them in `Probation`, while any `IoFailure` / `RepackFailure` / `ArenaInUse` calls `rollback_misses`,
+  reverting victim slots to `Free` and removing them from `index` (zero stale/half-written hits).
+
+### 6.3 Operation Order, Side-Tensor `orig_idx`, Chunking & Prefill Double-Buffering
+- **Slot remap & OOR guard:** `slot_id` remapping touches ONLY the gathered base-weight index. Routing,
+  `RouteWeights`, shared experts, combine (ascending expert ID `j in 0..k` FMA chain from `+0`,
+  `R_dt` once), `gemma4` `down_exps_scale`, `lora/ffn.rs` (`adapt_gathered_all`, `scale_input_gathered`),
+  and unfused `gpt_oss` bias (`gather_gguf_matmul(&slot_ids)` + `add_expert_bias(&orig_idx)`) use
+  `orig_idx`. Any `expert_id >= E` maps to `u32::MAX` with zero SSD I/O, preserving canonical `NaN`.
+- **Power-of-2 micro-batch chunking (`partition_tokens_by_slot_cap`):** Enforces `pool_slots >= top_k`
+  and `>= 1` token/chunk; non-final chunks are clamped to powers of 2 so `PLAN_CACHE` (`PLAN_CACHE_MAX = 256`)
+  sees `<= 2` extra keys/layer with 0-ULP parity to unchunked evaluation.
+- **Prefill (`S >= 32`) & Rung 3 (`SequentialLayerDoubleBuffer`):** Single global recycled staging
+  pool sized to `max_layer_arena_bytes`:
+  - *Opt A (`pool_budget >= 2 * max_layer_arena_bytes`):* two global `Unpooled` `Arc<Storage>` banks
+    (`Bank 0`/`Bank 1`, offset `0`, 256B-aligned component planes), overlapped via `eval_submit()` +
+    `EvalTicket::wait()` (`Arc::get_mut` exclusivity, zero new `unsafe`).
+  - *Opt B (`pool_budget < 2 * max_layer_arena_bytes`):* single global `Unpooled` GPU bank + one
+    global recycled host bounce `Vec<u8>` (`PrefetchShared`), copied post-`EvalTicket::wait()`.
+  - Multi-turn `Decode -> Prefill` awaits pending decode GPU fence and clears `MoeSlotDirectory`;
+    `Prefill -> Decode` awaits `ticket_last`, restores decode arenas, and seeds only completed banks
+    (`E <= u16::MAX`); mid-prefill `IoFailure` clears `bank_loaded_layer`, clears `MoeSlotDirectory`,
+    awaits live `EvalTicket`s, and RAII-joins workers.
+- **Auto-MTP gating:** When `offloaded_moe_layers > 0` (Rung 2/3), default auto-MTP `draft_num_predict = 0`
+  (respecting explicit `--mtp K` CLI override); Rungs 0–1 retain model default MTP depth.
+- **Training & WSP guards:** Reverse-mode autodiff (`vjp`/`value_and_grad`) refuses Rung 2–3 MoE offload
+  fail-closed. WSP probes run in `ExecMode::Exact` with 0-ULP parity across Rungs 0–3; WSP in-place
+  weight edits on offloaded layers require `--pin-moe-layers`.
+
+### 6.4 Pinned Diagnostic & Failure Strings (Slice 2)
+- `RX_STATS=1` plan telemetry line (stderr):
+  `offload: plan {Rung} budget_mib {b} resident_moe_layers {r}/{m} moe_cache_mib {c} engram_cache_mib {e}`
+- Planner / directory / arena / guard errors:
+  - `offload: invalid expert geometry (moe_layers={m}, bytes_per_expert={b}, top_k_per_token={k})`
+  - `offload: invalid layer geometry (max_layer_bytes={b})`
+  - `offload: slot stride overflow (bytes_per_expert={b})`
+  - `offload: pool exhausted by active step (requested_unique={d}, capacity={p})`
+  - `offload: insufficient memory budget for {plan}`
+  - `offload: slot arena referenced by live Array or in-flight GPU batch (strong_count={n})`
+  - `moe_arena: required active slots ({need}) exceed MAX_EXPERTS (4096)`
+  - `offload: training/backward unsupported on Rung 2/3 MoE offload; use --offload none|engram`
+  - `offload: WSP unsupported on unpinned offloaded layer {layer}; pin via --pin-moe-layers {layer} or use --offload none|engram`
+  - `offload: unknown pinned MoE layer {layer} (valid: {valid:?})`
+  - `offload: cannot stream {name:?}: {fmt} is not readable verbatim or by single-expert repack`
+  - `offload: {name:?} slot offset {byte_offset} is not 4-byte aligned`

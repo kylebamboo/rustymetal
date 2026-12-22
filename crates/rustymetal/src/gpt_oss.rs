@@ -91,29 +91,33 @@ fn moe_ffn(model: &LlamaModel, layer: usize, ex: &GptOssLayerExtra, h: &Array, t
     let logits = moe.router.forward_with(h, mm)?;
     let (idx, w) = route_softmax_selected(&logits, top_k, h.dtype())?;
     let hb = h.try_reshape(&[rows, 1, d])?.try_broadcast_to(&[rows, top_k, d])?;
-    let a = match (mm, &moe.gate, &moe.up) {
-        (MatmulImpl::Fast, Experts::Gguf { w: gw }, Experts::Gguf { w: uw }) => {
-            hb.try_fast_gather_gguf_swiglu_oai(
-                &idx,
-                gw,
-                uw,
-                &ex.gate_bias,
-                &ex.up_bias,
-                SWIGLU_OAI_ALPHA,
-                SWIGLU_OAI_LIMIT,
-            )?
+    let y = if let Experts::Offloaded(h_off) = &moe.down {
+        crate::moe_store::dispatch_arch::run_gpt_oss_moe(h_off, &hb, &idx, &ex.gate_bias, &ex.up_bias, &ex.down_bias, mm)?
+    } else {
+        let a = match (mm, &moe.gate, &moe.up) {
+            (MatmulImpl::Fast, Experts::Gguf { w: gw }, Experts::Gguf { w: uw }) => {
+                hb.try_fast_gather_gguf_swiglu_oai(
+                    &idx,
+                    gw,
+                    uw,
+                    &ex.gate_bias,
+                    &ex.up_bias,
+                    SWIGLU_OAI_ALPHA,
+                    SWIGLU_OAI_LIMIT,
+                )?
+            }
+            _ => {
+                let g = add_expert_bias(&moe.gate.forward_with(&hb, &idx, mm)?, &ex.gate_bias, &idx)?;
+                let u = add_expert_bias(&moe.up.forward_with(&hb, &idx, mm)?, &ex.up_bias, &idx)?;
+                swiglu_oai(&g, &u, SWIGLU_OAI_ALPHA, SWIGLU_OAI_LIMIT)?
+            }
+        };
+        match (mm, &moe.down) {
+            (MatmulImpl::Fast, Experts::Gguf { w: dw }) => {
+                a.try_fast_gather_gguf_matmul_bias(&idx, dw, &ex.down_bias)?
+            }
+            _ => add_expert_bias(&moe.down.forward_with(&a, &idx, mm)?, &ex.down_bias, &idx)?,
         }
-        _ => {
-            let g = add_expert_bias(&moe.gate.forward_with(&hb, &idx, mm)?, &ex.gate_bias, &idx)?;
-            let u = add_expert_bias(&moe.up.forward_with(&hb, &idx, mm)?, &ex.up_bias, &idx)?;
-            swiglu_oai(&g, &u, SWIGLU_OAI_ALPHA, SWIGLU_OAI_LIMIT)?
-        }
-    };
-    let y = match (mm, &moe.down) {
-        (MatmulImpl::Fast, Experts::Gguf { w: dw }) => {
-            a.try_fast_gather_gguf_matmul_bias(&idx, dw, &ex.down_bias)?
-        }
-        _ => add_expert_bias(&moe.down.forward_with(&a, &idx, mm)?, &ex.down_bias, &idx)?,
     };
     let out = combine(&w, &y)?;
     if crate::prune::reap_collect::is_active() {

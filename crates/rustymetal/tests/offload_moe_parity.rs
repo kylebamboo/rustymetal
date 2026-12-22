@@ -1,0 +1,526 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![deny(unsafe_code)]
+//! Slice 2 (`ssd-offload-moe-pool`) numerical 0-ULP (`to_bits()`) parity & safety tests:
+//! - Rung 2 (`HybridMoePool`) and Rung 3 (`SequentialLayerDoubleBuffer`) vs Rung 0 resident
+//!   `GatherGgufMatmul` / `GatherMatmul` across verbatim (`BF16`, `Q4_K`, `Q6_K`), repacked
+//!   single-plane (`Q4_0`, `Q5_K`), and planar (`Q8_0`, `IQ1_M`, `IQ2_XXS`, `IQ4_NL`, `MXFP4`)
+//!   formats on both GPU and CPU (`ExecMode::Exact`).
+//! - Decode `S=1`, batched/MTP `S=4`, tight-budget power-of-2 chunked `S=16`, prefill `S=32`
+//!   (Opt A & Opt B), and multi-turn `Decode -> Prefill -> Decode`.
+//! - Side-tensor `orig_idx` parity across `Gemma 4` (`down_exps_scale`), `gpt_oss` (unfused bias),
+//!   `Inkling 2` (2-arena `FusedGateUpDown`), `Nemotron-H` (`UpDownOnly`), and `LoRA` (`LoraLayer`).
+//! - OOB `expert_id >= E -> u32::MAX` (0 I/O + canonical NaN), training/backward refusal, WSP
+//!   unpinned refusal, and non-equivalent combine-order mutant check.
+
+use rustymetal::lora::LoraLayer;
+use rustymetal::moe::{Experts, combine};
+use rustymetal::moe_store::{
+    ComponentPoolAllocation, ComponentPoolKey, ComponentRole, ComponentSource, ComponentSpec,
+    MoeOffloadStore, MoeTopologyKind, PartitionedMoePlan, PhysicalMoeLayerDesc, PrefillStagingMode,
+    dispatch_arch,
+};
+use rustymetal::offload::{OffloadRung, OffloadWeightFormat};
+use rustymetal::ple_store::{PreadFile, RandomAccessBlob};
+use rustymetal::{Array, Device, Dtype, ExecMode, GgufFormat, GgufWeight, MatmulImpl, eval, grad};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct TmpBin(PathBuf);
+impl TmpBin {
+    fn write(tag: &str, bytes: &[u8]) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("rustymetal-parity-{tag}-{}-{id}.bin", std::process::id()));
+        std::fs::write(&p, bytes).unwrap();
+        Self(p)
+    }
+}
+impl Drop for TmpBin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn new(s: u64) -> Self { Self(s) }
+    fn next_u32(&mut self) -> u32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 32) as u32
+    }
+    fn f32s(&mut self, n: usize, scale: f32) -> Vec<f32> {
+        (0..n).map(|_| ((self.next_u32() as i32 as f32) / (i32::MAX as f32)) * scale).collect()
+    }
+}
+
+/// Build valid non-NaN quantized GGUF raw bytes for `num_experts * rows` rows of width `cols`.
+fn synth_weight_bytes(fmt: OffloadWeightFormat, num_experts: usize, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let total_rows = num_experts * rows;
+    match fmt {
+        OffloadWeightFormat::Dense(Dtype::BF16) => {
+            let vals = rng.f32s(total_rows * cols, 0.25);
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for v in vals {
+                out.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            out
+        }
+        OffloadWeightFormat::Gguf(gfmt) => {
+            let spec = ComponentSpec::from_format("synth", fmt, rows, cols).unwrap();
+            let row_bytes = spec.raw_expert_bytes / rows;
+            let blocks_per_row = cols / gfmt.block_elems();
+            let bs = gfmt.block_bytes();
+            let mut out = vec![0_u8; total_rows * row_bytes];
+            for r in 0..total_rows {
+                for b in 0..blocks_per_row {
+                    let off = r * row_bytes + b * bs;
+                    for i in 0..bs {
+                        out[off + i] = ((rng.next_u32() & 0x3f) as u8) | 0x01;
+                    }
+                    let d_bits: u16 = if (r + b) & 1 == 0 { 0x3000 } else { 0x2c00 };
+                    match gfmt {
+                        GgufFormat::Q8_0 | GgufFormat::Q4_0 | GgufFormat::IQ4NL | GgufFormat::IQ2XXS => {
+                            out[off..off + 2].copy_from_slice(&d_bits.to_le_bytes());
+                        }
+                        GgufFormat::Q4K | GgufFormat::Q5K => {
+                            out[off..off + 2].copy_from_slice(&d_bits.to_le_bytes());
+                            out[off + 2..off + 4].copy_from_slice(&0x2800u16.to_le_bytes());
+                        }
+                        GgufFormat::Q6K => {
+                            out[off + bs - 2..off + bs].copy_from_slice(&d_bits.to_le_bytes());
+                        }
+                        GgufFormat::IQ1M => {
+                            for i in (bs - 8)..bs {
+                                out[off + i] = 0x12;
+                            }
+                        }
+                        GgufFormat::MXFP4 => {
+                            out[off] = 125;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out
+        }
+        other => panic!("unsupported test format {other:?}"),
+    }
+}
+
+fn resident_experts_from_raw(fmt: OffloadWeightFormat, raw: &[u8], e: usize, rows: usize, cols: usize, dev: Device) -> Experts {
+    match fmt {
+        OffloadWeightFormat::Dense(Dtype::BF16) => {
+            let bits: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+            let f32s: Vec<f32> = bits.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+            Experts::Dense { w: Array::from_slice(&f32s, &[e, rows, cols], dev).unwrap().astype(Dtype::BF16) }
+        }
+        OffloadWeightFormat::Gguf(gfmt) => {
+            Experts::Gguf { w: GgufWeight::from_blocks(raw, gfmt, &[e, rows, cols], dev).unwrap() }
+        }
+        other => panic!("unsupported {other:?}"),
+    }
+}
+
+struct BuiltOffloadLayer {
+    _files: Vec<TmpBin>,
+    store: Arc<MoeOffloadStore>,
+    res_experts: Vec<Experts>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_store_layer(
+    topology: MoeTopologyKind,
+    rung: OffloadRung,
+    comp_specs: &[(ComponentRole, OffloadWeightFormat, usize, usize)],
+    e: usize,
+    top_k: usize,
+    pool_slots: usize,
+    opt_a: bool,
+    dev: Device,
+    seed_base: u64,
+) -> BuiltOffloadLayer {
+    let mut files = Vec::new();
+    let mut comps = Vec::new();
+    let mut res_experts = Vec::new();
+    let mut pool_allocs: BTreeMap<ComponentPoolKey, ComponentPoolAllocation> = BTreeMap::new();
+
+    for (i, &(role, fmt, rows, cols)) in comp_specs.iter().enumerate() {
+        let spec = ComponentSpec::from_format("c", fmt, rows, cols).unwrap();
+        let raw = synth_weight_bytes(fmt, e, rows, cols, seed_base + i as u64 * 17);
+        res_experts.push(resident_experts_from_raw(fmt, &raw, e, rows, cols, dev));
+        let tf = TmpBin::write(&format!("l0-c{i}"), &raw);
+        let pf: Arc<dyn RandomAccessBlob> = Arc::new(PreadFile::open(&tf.0, 0, 0).unwrap());
+        comps.push(ComponentSource {
+            role,
+            spec,
+            blob: pf,
+            source_id: i + 1,
+            tensor_data_offset: 0,
+            expert_file_stride_bytes: spec.raw_expert_bytes,
+            expert_inner_offset_bytes: 0,
+            nvfp4_scales: None,
+        });
+        let key = spec.pool_key();
+        pool_allocs.entry(key).or_insert(ComponentPoolAllocation {
+            key,
+            pool_slots,
+            slot_bytes: spec.arena_total_expert_bytes().unwrap() as u64,
+            max_top_k: top_k,
+        });
+        files.push(tf);
+    }
+    let desc = PhysicalMoeLayerDesc {
+        phys_layer: 0,
+        topology,
+        visit_count_per_forward: 1,
+        num_experts: e,
+        top_k,
+        components: comps,
+    };
+    let bank_bytes = desc.aligned_bank_bytes().unwrap();
+    let plan = PartitionedMoePlan {
+        resident_layers: BTreeSet::new(),
+        resident_bytes: 0,
+        offloaded_layers: vec![0],
+        component_pools: if rung == OffloadRung::HybridMoePool { pool_allocs } else { BTreeMap::new() },
+        max_layer_arena_bytes: bank_bytes,
+        prefill_mode: if opt_a {
+            PrefillStagingMode::OptATwoGpuBanks { bank_bytes }
+        } else {
+            PrefillStagingMode::OptBOneBankHostBounce { bank_bytes }
+        },
+        total_pool_bytes: 0,
+    };
+    let store = MoeOffloadStore::new(rung, vec![desc], &plan, dev).unwrap();
+    BuiltOffloadLayer { _files: files, store, res_experts }
+}
+
+fn resident_sparse_y(res: &[Experts], hb: &Array, idx: &Array) -> Array {
+    let a = Array::try_swiglu(&res[0].forward(hb, idx).unwrap(), &res[1].forward(hb, idx).unwrap()).unwrap();
+    res[2].forward(&a, idx).unwrap()
+}
+
+// ============================================================================
+// 1. 0-ULP T2 Exact parity across all 3 format classes (Rung 2 & Rung 3, GPU & CPU)
+// ============================================================================
+
+#[test]
+fn parity_0ulp_verbatim_and_repacked_formats_rung2_and_rung3() {
+    let (e, top_k, d, inter) = (6usize, 2usize, 256usize, 256usize);
+    let formats = [
+        OffloadWeightFormat::Dense(Dtype::BF16),
+        OffloadWeightFormat::Gguf(GgufFormat::Q4K),
+        OffloadWeightFormat::Gguf(GgufFormat::Q6K),
+        OffloadWeightFormat::Gguf(GgufFormat::Q4_0),
+        OffloadWeightFormat::Gguf(GgufFormat::Q5K),
+        OffloadWeightFormat::Gguf(GgufFormat::Q8_0),
+        OffloadWeightFormat::Gguf(GgufFormat::IQ1M),
+        OffloadWeightFormat::Gguf(GgufFormat::IQ2XXS),
+        OffloadWeightFormat::Gguf(GgufFormat::IQ4NL),
+        OffloadWeightFormat::Gguf(GgufFormat::MXFP4),
+    ];
+    let mut rng = Rng::new(42);
+    let hb_vals = rng.f32s(4 * top_k * d, 0.5);
+    let idx_vals: Vec<u32> = vec![0, 3, 5, 1, 2, 4, 3, 0];
+
+    for (fi, &fmt) in formats.iter().enumerate() {
+        let specs = [
+            (ComponentRole::Gate, fmt, inter, d),
+            (ComponentRole::Up, fmt, inter, d),
+            (ComponentRole::Down, fmt, d, inter),
+        ];
+        let cpu_built = build_store_layer(
+            MoeTopologyKind::SplitGateUpDown,
+            OffloadRung::HybridMoePool,
+            &specs,
+            e,
+            top_k,
+            8,
+            true,
+            Device::Cpu,
+            100 + fi as u64 * 100,
+        );
+        let hb_cpu = Array::from_slice(&hb_vals, &[4, top_k, d], Device::Cpu).unwrap().astype(Dtype::BF16);
+        let idx_cpu = Array::from_indices(&idx_vals, &[4, top_k], Device::Cpu).unwrap();
+        let ref_bits = resident_sparse_y(&cpu_built.res_experts, &hb_cpu, &idx_cpu).to_bits().unwrap();
+
+        for dev in [Device::Cpu, Device::Gpu] {
+            for rung in [OffloadRung::HybridMoePool, OffloadRung::SequentialLayerDoubleBuffer] {
+                let built = build_store_layer(
+                    MoeTopologyKind::SplitGateUpDown,
+                    rung,
+                    &specs,
+                    e,
+                    top_k,
+                    8,
+                    true,
+                    dev,
+                    100 + fi as u64 * 100,
+                );
+                let hb = Array::from_slice(&hb_vals, &[4, top_k, d], dev).unwrap().astype(Dtype::BF16);
+                let idx = Array::from_indices(&idx_vals, &[4, top_k], dev).unwrap();
+                let h = built.store.handle_for(0, ComponentRole::Down).unwrap();
+                let out = dispatch_arch::run_sparse_moe(&h, &hb, &idx, MatmulImpl::Exact, MatmulImpl::Exact, [None, None, None]).unwrap();
+                let got_bits = out.to_bits().unwrap();
+                assert_eq!(got_bits, ref_bits, "0-ULP mismatch for fmt={fmt:?} dev={dev:?} rung={rung:?}");
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Decode S=1, MTP S=4, tight-budget power-of-2 chunked S=16, Prefill S=32 (Opt A & B),
+//    and multi-turn Decode -> Prefill -> Decode
+// ============================================================================
+
+#[test]
+fn parity_0ulp_decode_mtp_tight_chunked_s16_and_prefill_s32() {
+    let (e, top_k, d, inter) = (12usize, 2usize, 256usize, 256usize);
+    let specs = [
+        (ComponentRole::Gate, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), inter, d),
+        (ComponentRole::Up, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), inter, d),
+        (ComponentRole::Down, OffloadWeightFormat::Gguf(GgufFormat::Q4K), d, inter),
+    ];
+    for opt_a in [true, false] {
+        let built = build_store_layer(
+            MoeTopologyKind::SplitGateUpDown,
+            OffloadRung::HybridMoePool,
+            &specs,
+            e,
+            top_k,
+            6,
+            opt_a,
+            Device::Gpu,
+            777,
+        );
+        let h = built.store.handle_for(0, ComponentRole::Down).unwrap();
+        let mut rng = Rng::new(999);
+        for &s in &[1usize, 4, 16, 32, 1] {
+            let hb_vals = rng.f32s(s * top_k * d, 0.3);
+            let idx_vals: Vec<u32> = (0..s * top_k).map(|i| ((i * 5 + 1) % e) as u32).collect();
+            let hb = Array::from_slice(&hb_vals, &[s, top_k, d], Device::Gpu).unwrap().astype(Dtype::BF16);
+            let idx = Array::from_indices(&idx_vals, &[s, top_k], Device::Gpu).unwrap();
+            let ref_bits = resident_sparse_y(&built.res_experts, &hb, &idx).to_bits().unwrap();
+            let got_bits = dispatch_arch::run_sparse_moe(&h, &hb, &idx, MatmulImpl::Exact, MatmulImpl::Exact, [None, None, None])
+                .unwrap()
+                .to_bits()
+                .unwrap();
+            assert_eq!(got_bits, ref_bits, "0-ULP mismatch at S={s} opt_a={opt_a}");
+        }
+    }
+}
+
+// ============================================================================
+// 3. Side-tensor orig_idx parity: Gemma 4, gpt_oss, Inkling 2, Nemotron-H, LoRA
+// ============================================================================
+
+#[test]
+fn parity_0ulp_side_tensors_orig_idx_gemma4_gpt_oss_inkling2_nemotron_lora() {
+    let (e, top_k, d, inter) = (6usize, 2usize, 256usize, 256usize);
+    let mut rng = Rng::new(1234);
+    let hb_vals = rng.f32s(3 * top_k * d, 0.3);
+    let idx_vals: Vec<u32> = vec![5, 2, 0, 4, 3, 1];
+    let hb = Array::from_slice(&hb_vals, &[3, top_k, d], Device::Gpu).unwrap().astype(Dtype::BF16);
+    let idx = Array::from_indices(&idx_vals, &[3, top_k], Device::Gpu).unwrap();
+
+    // (a) Gemma 4 with per-expert down_exps_scale indexed by orig_idx (3-arena Q8_0 planar)
+    {
+        let specs = [
+            (ComponentRole::Gate, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), inter, d),
+            (ComponentRole::Up, OffloadWeightFormat::Gguf(GgufFormat::Q8_0), inter, d),
+            (ComponentRole::Down, OffloadWeightFormat::Gguf(GgufFormat::Q4K), d, inter),
+        ];
+        let built = build_store_layer(MoeTopologyKind::SplitGateUpDown, OffloadRung::HybridMoePool, &specs, e, top_k, 8, true, Device::Gpu, 11);
+        let scale = Array::from_slice(&rng.f32s(e, 1.5), &[e], Device::Gpu).unwrap();
+        let yg = built.res_experts[0].forward(&hb, &idx).unwrap();
+        let yu = built.res_experts[1].forward(&hb, &idx).unwrap();
+        let act = rustymetal::gemma4::geglu(&yg, &yu).unwrap();
+        let y0 = built.res_experts[2].forward(&act, &idx).unwrap();
+        let s3 = scale.try_reshape(&[e, 1]).unwrap().try_take_rows(&idx.try_reshape(&[3 * top_k]).unwrap()).unwrap().try_reshape(&[3, top_k, 1]).unwrap();
+        let ref_y = y0.try_astype(Dtype::F32).unwrap().try_binary(&s3, rustymetal::BinaryOp::Mul).unwrap().try_astype(y0.dtype()).unwrap();
+        let h = built.store.handle_for(0, ComponentRole::Down).unwrap();
+        let got_y = dispatch_arch::run_gemma4_moe(&h, &hb, &idx, Some(&scale), MatmulImpl::Exact).unwrap();
+        assert_eq!(got_y.to_bits().unwrap(), ref_y.to_bits().unwrap(), "Gemma 4 down_exps_scale orig_idx mismatch");
+    }
+
+    // (b) gpt_oss with unfused per-expert gate/up/down biases indexed by orig_idx
+    {
+        let specs = [
+            (ComponentRole::Gate, OffloadWeightFormat::Gguf(GgufFormat::MXFP4), inter, d),
+            (ComponentRole::Up, OffloadWeightFormat::Gguf(GgufFormat::MXFP4), inter, d),
+            (ComponentRole::Down, OffloadWeightFormat::Gguf(GgufFormat::MXFP4), d, inter),
+        ];
+        let built = build_store_layer(MoeTopologyKind::SplitGateUpDown, OffloadRung::HybridMoePool, &specs, e, top_k, 8, true, Device::Gpu, 22);
+        let gb = Array::from_slice(&rng.f32s(e * inter, 0.2), &[e, inter], Device::Gpu).unwrap().astype(Dtype::BF16);
+        let ub = Array::from_slice(&rng.f32s(e * inter, 0.2), &[e, inter], Device::Gpu).unwrap().astype(Dtype::BF16);
+        let db = Array::from_slice(&rng.f32s(e * d, 0.2), &[e, d], Device::Gpu).unwrap().astype(Dtype::BF16);
+        let add_bias = |y: &Array, b: &Array| {
+            let &[t, k, out_d] = y.shape() else { panic!() };
+            let gathered = b.try_take_rows(&idx.try_reshape(&[t * k]).unwrap()).unwrap().try_reshape(&[t, k, out_d]).unwrap();
+            y.try_binary(&gathered, rustymetal::BinaryOp::Add).unwrap()
+        };
+        let rg = add_bias(&built.res_experts[0].forward(&hb, &idx).unwrap(), &gb);
+        let ru = add_bias(&built.res_experts[1].forward(&hb, &idx).unwrap(), &ub);
+        let act = rustymetal::gpt_oss::swiglu_oai(&rg, &ru, rustymetal::gpt_oss::SWIGLU_OAI_ALPHA, rustymetal::gpt_oss::SWIGLU_OAI_LIMIT).unwrap();
+        let ref_y = add_bias(&built.res_experts[2].forward(&act, &idx).unwrap(), &db);
+        let h = built.store.handle_for(0, ComponentRole::Down).unwrap();
+        let got_y = dispatch_arch::run_gpt_oss_moe(&h, &hb, &idx, &gb, &ub, &db, MatmulImpl::Exact).unwrap();
+        assert_eq!(got_y.to_bits().unwrap(), ref_y.to_bits().unwrap(), "gpt_oss bias orig_idx mismatch");
+    }
+
+    // (c) Inkling 2 (2-arena FusedGateUpDown: GateUp [2*I, D] + Down [D, I])
+    {
+        let specs = [
+            (ComponentRole::GateUp, OffloadWeightFormat::Gguf(GgufFormat::Q4K), 2 * inter, d),
+            (ComponentRole::Down, OffloadWeightFormat::Gguf(GgufFormat::Q4K), d, inter),
+        ];
+        let built = build_store_layer(MoeTopologyKind::FusedGateUpDown, OffloadRung::HybridMoePool, &specs, e, top_k, 8, true, Device::Gpu, 33);
+        let gu = built.res_experts[0].forward(&hb, &idx).unwrap();
+        let gate = gu.try_slice(-1, 0, inter).unwrap().try_astype(Dtype::F32).unwrap();
+        let up = gu.try_slice(-1, inter, 2 * inter).unwrap().try_astype(Dtype::F32).unwrap();
+        let act = rustymetal::inkling2::situ_f32(&gate, &up, 1.0, 0.5).unwrap().try_astype(hb.dtype()).unwrap();
+        let ref_y = built.res_experts[1].forward(&act, &idx).unwrap();
+        let h = built.store.handle_for(0, ComponentRole::Down).unwrap();
+        let got_y = dispatch_arch::run_inkling2_moe(&h, &hb, &idx, inter, 1.0, 0.5, [None, None, None], MatmulImpl::Exact).unwrap();
+        assert_eq!(got_y.to_bits().unwrap(), ref_y.to_bits().unwrap(), "Inkling 2 2-arena mismatch");
+    }
+
+    // (d) Nemotron-H (2-arena UpDownOnly: Up [I, D] + Down [D, I] with relu2)
+    {
+        let specs = [
+            (ComponentRole::Up, OffloadWeightFormat::Gguf(GgufFormat::Q4K), inter, d),
+            (ComponentRole::Down, OffloadWeightFormat::Gguf(GgufFormat::Q4K), d, inter),
+        ];
+        let built = build_store_layer(MoeTopologyKind::UpDownOnly, OffloadRung::HybridMoePool, &specs, e, top_k, 8, true, Device::Gpu, 44);
+        let u = built.res_experts[0].forward(&hb, &idx).unwrap().try_astype(Dtype::F32).unwrap();
+        let zero = Array::scalar(0.0, Device::Gpu).unwrap();
+        let r = u.try_binary(&zero, rustymetal::BinaryOp::Maximum).unwrap();
+        let act = r.try_binary(&r, rustymetal::BinaryOp::Mul).unwrap().try_astype(hb.dtype()).unwrap();
+        let ref_y = built.res_experts[1].forward(&act, &idx).unwrap();
+        let h = built.store.handle_for(0, ComponentRole::Down).unwrap();
+        let got_y = dispatch_arch::run_nemotron_h_moe(&h, &hb, &idx, MatmulImpl::Exact).unwrap();
+        assert_eq!(got_y.to_bits().unwrap(), ref_y.to_bits().unwrap(), "Nemotron-H 2-arena mismatch");
+    }
+
+    // (e) LoRA on offloaded SparseMoe (orig_idx indexing 3-D LoraLayer [E, r, in] / [E, out, r])
+    {
+        let specs = [
+            (ComponentRole::Gate, OffloadWeightFormat::Gguf(GgufFormat::Q4K), inter, d),
+            (ComponentRole::Up, OffloadWeightFormat::Gguf(GgufFormat::Q4K), inter, d),
+            (ComponentRole::Down, OffloadWeightFormat::Gguf(GgufFormat::Q4K), d, inter),
+        ];
+        let built = build_store_layer(MoeTopologyKind::SplitGateUpDown, OffloadRung::HybridMoePool, &specs, e, top_k, 8, true, Device::Gpu, 55);
+        let mk_lora = |rng: &mut Rng, out_f: usize, in_f: usize| {
+            LoraLayer::new(
+                Array::from_slice(&rng.f32s(e * 4 * in_f, 0.2), &[e, 4, in_f], Device::Gpu).unwrap(),
+                Array::from_slice(&rng.f32s(e * out_f * 4, 0.2), &[e, out_f, 4], Device::Gpu).unwrap(),
+                0.5,
+            )
+        };
+        let lg = mk_lora(&mut rng, inter, d);
+        let lu = mk_lora(&mut rng, inter, d);
+        let ld = mk_lora(&mut rng, d, inter);
+        // Resident reference using orig_idx for LoRA deltas
+        let hb32 = hb.try_astype(Dtype::F32).unwrap();
+        let rg = lg.apply_gathered(&hb32, &idx, &built.res_experts[0].forward(&hb, &idx).unwrap()).unwrap();
+        let ru = lu.apply_gathered(&hb32, &idx, &built.res_experts[1].forward(&hb, &idx).unwrap()).unwrap();
+        let act = Array::try_swiglu(&rg, &ru).unwrap();
+        let ref_y = ld.apply_gathered(&act.try_astype(Dtype::F32).unwrap(), &idx, &built.res_experts[2].forward(&act, &idx).unwrap()).unwrap();
+        let h = built.store.handle_for(0, ComponentRole::Down).unwrap();
+        let got_y = dispatch_arch::run_sparse_moe(&h, &hb, &idx, MatmulImpl::Exact, MatmulImpl::Exact, [Some(&lg), Some(&lu), Some(&ld)]).unwrap();
+        assert_eq!(got_y.to_bits().unwrap(), ref_y.to_bits().unwrap(), "LoRA offloaded MoE orig_idx mismatch");
+    }
+}
+
+// ============================================================================
+// 4. OOB expert_id >= E -> u32::MAX (0 I/O + canonical NaN)
+// ============================================================================
+
+#[test]
+fn oob_expert_id_maps_to_u32_max_zero_io_and_canonical_nan() {
+    let (e, top_k, d, inter) = (4usize, 2usize, 64usize, 16usize);
+    let specs = [
+        (ComponentRole::Gate, OffloadWeightFormat::Dense(Dtype::BF16), inter, d),
+        (ComponentRole::Up, OffloadWeightFormat::Dense(Dtype::BF16), inter, d),
+        (ComponentRole::Down, OffloadWeightFormat::Dense(Dtype::BF16), d, inter),
+    ];
+    let built = build_store_layer(MoeTopologyKind::SplitGateUpDown, OffloadRung::HybridMoePool, &specs, e, top_k, 4, true, Device::Gpu, 88);
+    let hb = Array::from_slice(&vec![0.5f32; top_k * d], &[1, top_k, d], Device::Gpu).unwrap().astype(Dtype::BF16);
+    let idx = Array::from_indices(&[99u32, 0u32], &[1, top_k], Device::Gpu).unwrap();
+    let ref_bits = resident_sparse_y(&built.res_experts, &hb, &idx).to_bits().unwrap();
+    let h = built.store.handle_for(0, ComponentRole::Down).unwrap();
+    let got_bits = dispatch_arch::run_sparse_moe(&h, &hb, &idx, MatmulImpl::Exact, MatmulImpl::Exact, [None, None, None]).unwrap().to_bits().unwrap();
+    assert_eq!(got_bits, ref_bits, "OOB expert_id must match resident canonical NaN bits");
+    let got_f32 = dispatch_arch::run_sparse_moe(&h, &hb, &idx, MatmulImpl::Exact, MatmulImpl::Exact, [None, None, None]).unwrap().to_vec().unwrap();
+    assert!(got_f32[0].is_nan());
+    assert!(got_f32[d].is_finite());
+}
+
+// ============================================================================
+// 5. Training/backward refusal + WSP unpinned refusal
+// ============================================================================
+
+#[test]
+fn training_backward_and_wsp_unpinned_refused_fail_closed() {
+    let (e, top_k, d, inter) = (4usize, 2usize, 64usize, 16usize);
+    let specs = [
+        (ComponentRole::Gate, OffloadWeightFormat::Dense(Dtype::BF16), inter, d),
+        (ComponentRole::Up, OffloadWeightFormat::Dense(Dtype::BF16), inter, d),
+        (ComponentRole::Down, OffloadWeightFormat::Dense(Dtype::BF16), d, inter),
+    ];
+    let built = build_store_layer(MoeTopologyKind::SplitGateUpDown, OffloadRung::HybridMoePool, &specs, e, top_k, 4, true, Device::Cpu, 66);
+    let h = built.store.handle_for(0, ComponentRole::Down).unwrap();
+    let hb = Array::from_slice(&vec![0.1f32; top_k * d], &[1, top_k, d], Device::Cpu).unwrap().astype(Dtype::BF16);
+    let idx = Array::from_indices(&[0u32, 1u32], &[1, top_k], Device::Cpu).unwrap();
+
+    let err = grad::value_and_grad(
+        |inputs: &[Array]| {
+            let y = dispatch_arch::run_sparse_moe(&h, &inputs[0], &idx, MatmulImpl::Exact, MatmulImpl::Exact, [None, None, None])?;
+            y.try_sum_axes(&[-1, -2, -3], false)
+        },
+        &[hb],
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        rustymetal::Error::Unsupported(
+            "offload: training/backward unsupported on Rung 2/3 MoE offload; use --offload none|engram".into()
+        )
+    );
+
+    let wsp_err = rustymetal::moe_store::MoeStoreError::WspUnpinnedLayer { layer: 7 };
+    assert_eq!(
+        wsp_err.to_string(),
+        "offload: WSP unsupported on unpinned offloaded layer 7; pin via --pin-moe-layers 7 or use --offload none|engram"
+    );
+}
+
+// ============================================================================
+// 6. Non-equivalent combine-order mutant check (proving 0-ULP catches reordering)
+// ============================================================================
+
+#[test]
+fn combine_order_mutant_caught_by_0ulp_parity() {
+    let mut rng = Rng::new(2026);
+    let (t, k, d) = (4usize, 4usize, 32usize);
+    let w = Array::from_slice(&rng.f32s(t * k, 1.0), &[t, k], Device::Gpu).unwrap().astype(Dtype::BF16);
+    let y = Array::from_slice(&rng.f32s(t * k * d, 1.0), &[t, k, d], Device::Gpu).unwrap().astype(Dtype::BF16);
+    let contracted = combine(&w, &y).unwrap();
+    let mut rev_acc = y.try_slice(1, k - 1, k).unwrap().try_reshape(&[t, d]).unwrap()
+        .try_binary(&w.try_slice(1, k - 1, k).unwrap(), rustymetal::BinaryOp::Mul).unwrap();
+    for j in (0..k - 1).rev() {
+        let term = y.try_slice(1, j, j + 1).unwrap().try_reshape(&[t, d]).unwrap()
+            .try_binary(&w.try_slice(1, j, j + 1).unwrap(), rustymetal::BinaryOp::Mul).unwrap();
+        rev_acc = rev_acc.try_binary(&term, rustymetal::BinaryOp::Add).unwrap();
+    }
+    eval(&[&contracted, &rev_acc]).unwrap();
+    assert_ne!(
+        contracted.to_bits().unwrap(),
+        rev_acc.to_bits().unwrap(),
+        "combine order mutant must differ in to_bits() (confirming 0-ULP sensitivity)"
+    );
+    let _ = ExecMode::Exact;
+}

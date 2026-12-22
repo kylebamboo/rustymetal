@@ -197,7 +197,12 @@ impl Gguf {
         })
     }
 
-    pub(super) fn load_inkling2_model(&self, mc: &ModelConfig, opts: GgufLoadOptions) -> Result<LlamaModel> {
+    pub(super) fn load_inkling2_model(
+        &self,
+        mc: &ModelConfig,
+        opts: GgufLoadOptions,
+        moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+    ) -> Result<LlamaModel> {
         let c = &mc.config;
         let ic = mc.inkling2.as_ref().ok_or_else(|| Error::Internal("missing Inkling2Config".into()))?.clone();
         let moe_cfg = c.moe.as_ref().ok_or_else(|| md_err("inkling2 requires MoE expert parameters"))?;
@@ -282,6 +287,9 @@ impl Gguf {
                 return Err(Error::Format(format!("GGUF tensor {name:?} has shape {shape:?}, expected [{e}, {out_f}, {in_f}]")));
             }
             seen.insert(name.to_string());
+            if let Some(h) = moe_store.and_then(|s| crate::moe_store::handle_for_gguf_tensor(s, name)) {
+                return Ok(Experts::Offloaded(h));
+            }
             if t.ty.dtype().is_none() {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!("GGUF tensor {name:?} is {}: supported quantised types are {SUPPORTED_QUANT}", t.ty.name()))

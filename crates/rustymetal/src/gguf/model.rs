@@ -73,12 +73,6 @@ impl Gguf {
         if self.device == Device::Cpu && offload.mode.requires_streaming() {
             return Err(Error::InvalidArgument(format!("--cpu cannot be combined with --offload {}", offload.mode.as_str())));
         }
-        if matches!(offload.mode, OffloadMode::Moe | OffloadMode::Layer) {
-            return Err(Error::Unsupported(format!(
-                "offload: --offload {} (Rung 2/3 MoE/layer slot streaming) is deferred to ssd-offload-moe-pool",
-                offload.mode.as_str()
-            )));
-        }
         let ple_table_bytes: u64 = if !ple_overrides.is_empty() {
             ple_overrides.values().fold(0u64, |a, d| a.saturating_add(d.table_bytes()))
         } else {
@@ -87,47 +81,16 @@ impl Gguf {
                 .filter(|t| crate::ple_store::is_ple_table_tensor_name(&t.name))
                 .fold(0u64, |a, t| a.saturating_add(t.nbytes as u64))
         };
-        let non_ple_bytes: u64 = self
-            .tensors()
-            .iter()
-            .filter(|t| !crate::ple_store::is_ple_table_tensor_name(&t.name))
-            .fold(0u64, |a, t| a.saturating_add(t.nbytes as u64));
-        let facts = if self.device == Device::Cpu {
-            crate::preflight::probe_cpu()
-        } else {
-            crate::preflight::probe()
-        };
-        let mem_probe = crate::preflight::offload_memory(&facts);
-        let budget_mib = offload
-            .mem_budget_mib
-            .unwrap_or_else(|| mem_probe.usable_budget_bytes.map_or(0, |b| b >> 20));
-        let (planned_rung, free_ram_bytes) = match offload.mode {
-            OffloadMode::None => (OffloadRung::AllResident, u64::MAX),
-            OffloadMode::Engram => (
-                OffloadRung::StreamEngramOnly,
-                mem_probe.free_ram_bytes.unwrap_or(u64::MAX),
-            ),
-            OffloadMode::Auto => {
-                if self.device == Device::Cpu || !has_ple_or_engram {
-                    (OffloadRung::AllResident, u64::MAX)
-                } else {
-                    let usable = match offload.mem_budget_mib {
-                        Some(mib) => mib.saturating_mul(1 << 20),
-                        None => mem_probe.usable_budget_bytes.ok_or_else(|| {
-                            Error::Unsupported("offload: --offload auto needs system memory limits (probe failed); pass --mem-budget-mib".into())
-                        })?,
-                    };
-                    let rung = if non_ple_bytes.saturating_add(ple_table_bytes) <= usable {
-                        OffloadRung::AllResident
-                    } else {
-                        OffloadRung::StreamEngramOnly
-                    };
-                    (rung, mem_probe.free_ram_bytes.unwrap_or(u64::MAX))
-                }
-            }
-            OffloadMode::Moe => (OffloadRung::HybridMoePool, u64::MAX),
-            OffloadMode::Layer => (OffloadRung::SequentialLayerDoubleBuffer, u64::MAX),
-        };
+        let resolved = crate::moe_store::gguf_load::plan_and_build_gguf_offload(
+            self,
+            &mc,
+            offload,
+            ple_table_bytes,
+            has_ple_or_engram,
+        )?;
+        let planned_rung = resolved.report.rung;
+        let free_ram_bytes = resolved.free_ram_bytes;
+        let moe_store = resolved.moe_store;
         if planned_rung != OffloadRung::AllResident {
             if !crate::filemap::map_weight_files() {
                 return Err(Error::InvalidArgument(format!(
@@ -138,20 +101,7 @@ impl Gguf {
                 eprintln!("offload: --prefetch applies to resident mapped weights only (streamed tables use the bounded hot-row cache)");
             }
         }
-        if std::env::var("RX_STATS").is_ok() {
-            let moe_layers = mc.config.moe.as_ref().map_or_else(
-                || if has_moe { mc.config.num_layers } else { 0 },
-                |moe| (0..mc.config.num_layers).filter(|&i| moe.is_sparse(i)).count(),
-            );
-            let engram_mib = if planned_rung == OffloadRung::StreamEngramOnly {
-                (crate::ple_store::DEFAULT_PLE_CACHE_BYTES >> 20) as u64
-            } else {
-                0
-            };
-            eprintln!(
-                "offload: plan {planned_rung} budget_mib {budget_mib} resident_moe_layers {moe_layers}/{moe_layers} moe_cache_mib 0 engram_cache_mib {engram_mib}"
-            );
-        }
+        resolved.report.emit_if_rx_stats();
         let llama_divisors = super::names::llama_rope_divisors(self, &mc)?;
         // Llama 4, Gemma 4 and a plain llama file's divisors load their rope_freqs themselves
         let rs_check = if llama_divisors.is_some() || matches!(mc.arch, Arch::Llama4 | Arch::Gemma4) {
@@ -172,28 +122,28 @@ impl Gguf {
             return Err(Error::Unsupported(format!("GGUF RoPE scaling {:?}", mc.rope_scaling)));
         }
         if mc.arch.is_inkling2() {
-            return self.load_inkling2_model(&mc, opts);
+            return self.load_inkling2_model(&mc, opts, moe_store.as_ref());
         }
         if mc.arch == Arch::Gemma4 {
-            return self.load_gemma4_model(&mc, opts);
+            return self.load_gemma4_model(&mc, opts, moe_store.as_ref());
         }
         if mc.arch == Arch::DeepSeek2 {
-            return self.load_deepseek2_model(&mc, opts);
+            return self.load_deepseek2_model(&mc, opts, moe_store.as_ref());
         }
         if mc.arch == Arch::Glm5Next {
-            return self.load_glm5_model(&mc, opts);
+            return self.load_glm5_model(&mc, opts, moe_store.as_ref());
         }
         if mc.arch == Arch::KimiLinear {
-            return self.load_kimi_linear_model(&mc, opts);
+            return self.load_kimi_linear_model(&mc, opts, moe_store.as_ref());
         }
         if mc.arch == Arch::GptOss {
-            return self.load_gpt_oss_model(&mc, opts);
+            return self.load_gpt_oss_model(&mc, opts, moe_store.as_ref());
         }
         if mc.arch.is_nemotron_h() {
-            return self.load_nemotron_h_model(&mc, opts);
+            return self.load_nemotron_h_model(&mc, opts, moe_store.as_ref());
         }
         if mc.arch.is_lfm2() {
-            return self.load_lfm2_model(&mc, opts);
+            return self.load_lfm2_model(&mc, opts, moe_store.as_ref());
         }
         let has_divisors = llama_divisors.is_some();
         if let Some(divisors) = llama_divisors {
@@ -208,6 +158,7 @@ impl Gguf {
         let lin = lin.as_ref();
         let mut arrays = HashMap::new();
         let mut quantised = HashMap::new();
+        let mut offloaded_exps: HashMap<String, crate::moe_store::OffloadedExpert> = HashMap::new();
         let mut pending_small_q: Vec<PendingQuant<'_>> = Vec::new();
         // layers whose block-quantised ssm_out keeps the tiled column order (per layer: a file
         // may mix quantised and float ssm_out tensors, and a float one is un-tiled)
@@ -252,6 +203,12 @@ impl Gguf {
             for (part, lo, hi) in pieces {
                 let name = if whole { t.name.clone() } else { format!("blk.{}.{part}.weight", layer.unwrap_or(0)) };
                 let hf = hf_name_for(mc.arch, &name, c.num_layers).ok_or_else(|| Error::Unsupported(format!("GGUF tensor {name:?} has no counterpart in LlamaModel")))?;
+                if whole
+                    && let Some(h) = moe_store.as_ref().and_then(|s| crate::moe_store::handle_for_gguf_tensor(s, &name))
+                {
+                    offloaded_exps.insert(hf, h);
+                    continue;
+                }
                 // Qwen3.5 value heads stored tiled (Hk < Hv): (first row, head size)
                 let tiled = lin.and_then(|l| super::hybrid::tiled_rows(part, l).map(|r| (l, r)));
                 if t.ty.dtype().is_none() {
@@ -376,7 +333,12 @@ impl Gguf {
                     act,
                     opts.f32_residual,
                     &ple_overrides,
-                    planned_rung == OffloadRung::StreamEngramOnly,
+                    matches!(
+                        planned_rung,
+                        OffloadRung::StreamEngramOnly
+                            | OffloadRung::HybridMoePool
+                            | OffloadRung::SequentialLayerDoubleBuffer
+                    ),
                     free_ram_bytes,
                 )?;
                 let unit = Array::scalar(1.0, self.device)?.try_broadcast_to(&[c.hidden_size])?.try_contiguous()?;
@@ -421,7 +383,11 @@ impl Gguf {
             Some(mu) => Some(Box::new(self.load_muse_extra(c, mu, act, opts.f32_residual, !quantised.is_empty())?)),
             None => None,
         };
-        let mut m = LlamaModel::from_weights_owned(mc.config, Weights::from_parts(arrays, quantised), self.device)?;
+        let mut m = LlamaModel::from_weights_owned(
+            mc.config,
+            Weights::from_parts_with_offload(arrays, quantised, offloaded_exps),
+            self.device,
+        )?;
         if mc.arch == Arch::MiniCpm5Moe {
             for b in &mut m.layers {
                 if let Some(a) = b.attn_mut() {

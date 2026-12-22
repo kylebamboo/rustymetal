@@ -73,7 +73,7 @@ pub struct LlamaModel {
 /// (each layer's tensors released once the layer is built).
 enum WeightSrc<'a> {
     Borrowed(&'a Weights),
-    Owned(Weights),
+    Owned(Box<Weights>),
 }
 
 impl WeightSrc<'_> {
@@ -100,6 +100,67 @@ impl LlamaModel {
         } else {
             self.matmul_impl
         }
+    }
+
+    /// Active MoE offload rung and offloaded physical layer count (derived directly from live
+    /// [`crate::moe::Experts::Offloaded`] handles).
+    pub fn moe_offload_info(&self) -> (crate::offload::OffloadRung, usize) {
+        let from_ex = |ex: &crate::moe::Experts| match ex {
+            crate::moe::Experts::Offloaded(h) => Some((h.store.rung(), h.store.offloaded_layer_count())),
+            _ => None,
+        };
+        for b in &self.layers {
+            if let FeedForward::Moe(m) = &b.mlp
+                && let Some(info) = from_ex(&m.down)
+            {
+                return info;
+            }
+        }
+        if let Some(g4) = &self.gemma4 {
+            for l in &g4.layers {
+                if let Some(m) = &l.moe
+                    && let Some(info) = from_ex(&m.down_exps)
+                {
+                    return info;
+                }
+            }
+        }
+        if let Some(ik) = &self.inkling2 {
+            for l in &ik.layers {
+                if let Some(info) = from_ex(&l.moe.down) {
+                    return info;
+                }
+            }
+        }
+        if let Some(nh) = &self.nemotron_h {
+            for b in &nh.layers {
+                match &b.mixer {
+                    crate::nemotron_h::NhMixer::Moe(m) => {
+                        if let Some(info) = from_ex(&m.down) {
+                            return info;
+                        }
+                    }
+                    crate::nemotron_h::NhMixer::Ffn(FeedForward::Moe(m)) => {
+                        if let Some(info) = from_ex(&m.down) {
+                            return info;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (crate::offload::OffloadRung::AllResident, 0)
+    }
+
+    /// Resolve effective MTP draft depth (`draft_num_predict`): defaults to `0` on Rung 2/3 when
+    /// `offloaded_moe_layers > 0`, while preserving model default on Rung 0/1 and honoring any
+    /// explicit CLI override (`--mtp` / `--no-mtp`).
+    pub fn effective_mtp_draft_k(&self, explicit_cli: Option<usize>) -> usize {
+        let Some(head) = self.mtp_head() else {
+            return 0;
+        };
+        let (rung, offloaded) = self.moe_offload_info();
+        crate::offload::effective_mtp_draft_k(explicit_cli, head.default_k(), rung, offloaded)
     }
 
     /// Load `config.json` and the safetensors weights of `dir`.
@@ -133,7 +194,7 @@ impl LlamaModel {
     /// never coexist with every other layer's unstacked originals (the GGUF loader's peak
     /// memory). The model is the same, bit for bit.
     pub fn from_weights_owned(config: Config, w: Weights, device: Device) -> Result<LlamaModel> {
-        Self::build(config, &mut WeightSrc::Owned(w), device)
+        Self::build(config, &mut WeightSrc::Owned(Box::new(w)), device)
     }
 
     fn build(mut config: Config, src: &mut WeightSrc<'_>, device: Device) -> Result<LlamaModel> {
