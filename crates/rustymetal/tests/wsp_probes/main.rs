@@ -36,8 +36,8 @@ pub(crate) fn assert_mlp_tap_bits_eq(a: &MlpActivationTap, b: &MlpActivationTap,
             assert_eq!(bits(x), bits(y), "{label}: dense act bits");
         }
         (
-            MlpActivationKind::Moe { idx: i1, weights: w1, expert_act: e1, shared_act: s1 },
-            MlpActivationKind::Moe { idx: i2, weights: w2, expert_act: e2, shared_act: s2 },
+            MlpActivationKind::Moe { idx: i1, weights: w1, expert_act: e1, shared_act: s1, shared_gate: g1 },
+            MlpActivationKind::Moe { idx: i2, weights: w2, expert_act: e2, shared_act: s2, shared_gate: g2 },
         ) => {
             assert_eq!(bits(i1), bits(i2), "{label}: moe idx bits");
             assert_eq!(bits(w1), bits(w2), "{label}: moe weights bits");
@@ -45,6 +45,10 @@ pub(crate) fn assert_mlp_tap_bits_eq(a: &MlpActivationTap, b: &MlpActivationTap,
             assert_eq!(s1.is_some(), s2.is_some(), "{label}: moe shared presence");
             if let (Some(x), Some(y)) = (s1, s2) {
                 assert_eq!(bits(x), bits(y), "{label}: moe shared_act bits");
+            }
+            assert_eq!(g1.is_some(), g2.is_some(), "{label}: moe shared_gate presence");
+            if let (Some(x), Some(y)) = (g1, g2) {
+                assert_eq!(bits(x), bits(y), "{label}: moe shared_gate bits");
             }
         }
         (
@@ -277,7 +281,7 @@ fn dense_and_moe_probes_gpu_eq_cpu_zero_ulp_across_dtypes_and_exec_modes() {
             assert_mlp_tap_bits_eq(&mmg1[l], &mmc[l], &format!("moe {dt:?} L{l} GPU==CPU"));
             assert_mlp_tap_bits_eq(&mmg1[l], &mmg2[l], &format!("moe {dt:?} L{l} chunk 1==2"));
             assert_mlp_tap_bits_eq(&mmg1[l], &mmf[l], &format!("moe {dt:?} L{l} Fast==Exact"));
-            let MlpActivationKind::Moe { idx, weights, expert_act, shared_act } = &mmg1[l].kind else { panic!("moe") };
+            let MlpActivationKind::Moe { idx, weights, expert_act, shared_act, .. } = &mmg1[l].kind else { panic!("moe") };
             assert_eq!(idx.dtype(), Dtype::U32);
             assert_eq!(idx.shape(), &[toks.len(), 2]);
             assert_eq!(weights.shape(), &[toks.len(), 2]);

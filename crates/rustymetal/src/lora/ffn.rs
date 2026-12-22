@@ -380,16 +380,21 @@ fn moe_forward_probed(
         };
         (scale_input_gathered(&a, &idx, down_l)?, None)
     };
-    let sh_act = match &moe.shared {
+    let (sh_act, sh_gate) = match &moe.shared {
         Some(s) => {
             let gu = adapt_all(s.mlp.gate_up.forward_with(&h, mm)?, &h, &[sh_gate_l, sh_up_l])?;
             let [sg, su] = gu.as_slice() else {
                 return Err(Error::Internal("shared gate_up yields two outputs".into()));
             };
             let sa = Array::try_swiglu(sg, su)?;
-            Some(scale_input(&sa, sh_down_l)?)
+            let sa_in = scale_input(&sa, sh_down_l)?;
+            let g_t = match &s.gate {
+                Some(g) => Some(crate::moe::sigmoid(&g.forward_with(&h, mm)?, dt)?),
+                None => None,
+            };
+            (Some(sa_in), g_t)
         }
-        None => None,
+        None => (None, None),
     };
     let tap = if capture {
         let idx_t = crate::steer::gather_leading_rows(&idx, token_positions)?;
@@ -399,9 +404,19 @@ fn moe_forward_probed(
             Some(sa) => Some(crate::steer::gather_leading_rows(sa, token_positions)?),
             None => None,
         };
+        let sh_g = match &sh_gate {
+            Some(g) => Some(crate::steer::gather_leading_rows(g, token_positions)?),
+            None => None,
+        };
         Some(MlpActivationTap {
             layer: layer_idx,
-            kind: MlpActivationKind::Moe { idx: idx_t, weights: w_t, expert_act: a_t, shared_act: sh_t },
+            kind: MlpActivationKind::Moe {
+                idx: idx_t,
+                weights: w_t,
+                expert_act: a_t,
+                shared_act: sh_t,
+                shared_gate: sh_g,
+            },
         })
     } else {
         None
@@ -440,8 +455,8 @@ fn moe_forward_probed(
             }
             None => s.mlp.down.forward_with(&sa_in, mm)?,
         };
-        if let Some(g) = &s.gate {
-            sh = crate::moe::sigmoid(&g.forward_with(&h, mm)?, dt)?.try_binary(&sh, BinaryOp::Mul)?;
+        if let Some(g_t) = sh_gate {
+            sh = g_t.try_binary(&sh, BinaryOp::Mul)?;
         }
         out = out.try_binary(&sh, BinaryOp::Add)?;
     }

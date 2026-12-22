@@ -5,7 +5,7 @@ use rustymetal::finetune::{PatchOpts, save_patched_safetensors};
 use rustymetal::gguf::Gguf;
 use rustymetal::json::{self, Json};
 use rustymetal::nn::{FeedForward, LlamaModel};
-use rustymetal::steer::{AttentionWeightsTap, MlpActivationKind, MlpActivationTap};
+use rustymetal::steer::{MlpActivationKind, MlpActivationTap};
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::wsp::{
     WeightEditSession, check_wsp_supported, detach_mapped_float_wsp_targets,
@@ -313,30 +313,6 @@ pub fn mean_vec_f64(arr: &Array) -> Result<Vec<f64>> {
     }
     for v in &mut out {
         *v *= inv;
-    }
-    Ok(out)
-}
-
-pub fn mean_nonsink_head_mass_t0(tap: &AttentionWeightsTap) -> Result<Vec<f64>> {
-    let &[h, q, tk] = tap.weights.shape() else {
-        return Err(Error::InvalidArgument("expected 3D [H, Q, T_k] attention tap".into()));
-    };
-    let vals = tap.weights.try_astype(Dtype::F32)?.to_vec()?;
-    if q == 0 || tk == 0 {
-        return Ok(vec![0.0; h]);
-    }
-    let skip_sink = usize::from(tap.key_offset == 0 && tk > 1);
-    let inv_q = 1.0_f64 / (q as f64);
-    let mut out = vec![0.0_f64; h];
-    for head in 0..h {
-        let mut s = 0.0_f64;
-        for qi in 0..q {
-            let row = &vals[(head * q + qi) * tk..(head * q + qi + 1) * tk];
-            for &w in &row[skip_sink..] {
-                s += f64::from(w);
-            }
-        }
-        out[head] = s * inv_q;
     }
     Ok(out)
 }

@@ -23,7 +23,8 @@ pub use moe::{
     select_experts,
 };
 pub use project::{
-    ExciseConfig, ExciseReport, NORM_PRESERVE_EPS, ProjectionMode, check_excise_export_supported, check_excise_supported, excise_and_export,
+    ExciseConfig, ExciseReport, NORM_PRESERVE_EPS, NORM_PRESERVE_MAX_RATIO, NORM_PRESERVE_REL_FLOOR,
+    ProjectionMode, check_excise_export_supported, check_excise_supported, excise_and_export,
     excise_and_export_with_routing, excise_model, excise_model_with_routing, project_bias,
     project_weight_left, project_weight_right,
 };

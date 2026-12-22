@@ -585,6 +585,7 @@ fn reap_collect_special_arches_gemma4_inkling2_loop_nemotron_latent_and_deepseek
             router: mk_lin(8, e, d, dev), router_scale: Array::from_slice(&vec![1.0; d], &[d], dev).unwrap(),
             gate_exps: mk_exps(9, im, d, dev), up_exps: mk_exps(10, im, d, dev), down_exps: mk_exps(11, d, im, dev),
             down_exps_scale: Some(Array::from_slice(&[-0.5, 1.25, -2.0, 0.75], &[e], dev).unwrap()),
+            down_exps_scale_src_dtype: rustymetal::Dtype::F32,
             pre_ffw_norm_2: mk_norm(d, dev), post_ffw_norm_1: mk_norm(d, dev), post_ffw_norm_2: mk_norm(d, dev),
         };
         let g4_cfg = Gemma4Config {

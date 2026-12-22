@@ -5,8 +5,8 @@
 
 use super::common::{
     Budget, bounded_positions, eval_kl_and_nlls, eval_mean_nll, export_edited_outputs,
-    extract_router_sparse, is_gguf_path, load_wsp_model, mean_nonsink_head_mass_t0, mean_vec_f64,
-    physical_num_layers, resolve_target_and_top_cols, select_target_layer,
+    extract_router_sparse, is_gguf_path, load_wsp_model, mean_vec_f64, physical_num_layers,
+    resolve_target_and_top_cols, select_target_layer,
 };
 use super::inkling2_driver::{build_inkling2_candidates, sweep_inkling2_candidates};
 use super::{AutoDeloopArgs, EditKind, TargetKind};
@@ -17,7 +17,7 @@ use rustymetal::wsp::{
     ColumnTarget, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE, EditOp, ExpertTarget,
     LoopConfig, LoopReport, MineConfig, Rollout, RouterDriftConfig, TensorTarget,
     WeightEditSession, base_nll_drift_from_slices_t0, check_kl_guard_t0, check_loop_rate_guard,
-    check_ppl_guard_t0, detect_loop, locate_attention_heads, locate_down_proj_columns,
+    check_ppl_guard_t0, detect_loop, locate_attention_heads_differential, locate_down_proj_columns,
     locate_moe_expert_columns, mine_contrastive_spans, moe_router_drift_t0,
 };
 use rustymetal::{Dtype, Error, Result};
@@ -187,10 +187,10 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                 accepted_any = outcome.accepted_any;
             }
         } else if !neg_pos.is_empty() && !pos_pos.is_empty() && budget.take(4) {
-            let pre_neg = model.pre_mlp_states_at(neg_seq, &[target_layer])?;
-            let pre_pos = model.pre_mlp_states_at(pos_seq, &[target_layer])?;
-            let neg_vals = pre_neg[0].try_astype(Dtype::F32)?.to_vec()?;
-            let pos_vals = pre_pos[0].try_astype(Dtype::F32)?.to_vec()?;
+            let hid_neg = model.hidden_states_at(neg_seq, &[target_layer])?;
+            let hid_pos = model.hidden_states_at(pos_seq, &[target_layer])?;
+            let neg_vals = hid_neg[0].try_astype(Dtype::F32)?.to_vec()?;
+            let pos_vals = hid_pos[0].try_astype(Dtype::F32)?.to_vec()?;
             let d = model.config.hidden_size;
             let mut mean_neg_res = vec![0.0_f64; d];
             let mut mean_pos_res = vec![0.0_f64; d];
@@ -280,12 +280,10 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                         && let Ok(d_unit) = session.project_candidate(target_layer, TensorTarget::AttnOut, &d_raw)
                         && budget.take(2)
                     {
-                        let neg_at = model.attention_weights_at(neg_seq, &[target_layer], &neg_pos, args.layer_chunk)?;
-                        let pos_at = model.attention_weights_at(pos_seq, &[target_layer], &pos_pos, args.layer_chunk)?;
+                        let neg_at = model.attention_o_inputs_at(neg_seq, &[target_layer], Some(&neg_pos), args.layer_chunk)?;
+                        let pos_at = model.attention_o_inputs_at(pos_seq, &[target_layer], Some(&pos_pos), args.layer_chunk)?;
                         if let (Some(nt), Some(pt)) = (neg_at.first().and_then(Option::as_ref), pos_at.first().and_then(Option::as_ref)) {
-                            let neg_mass = mean_nonsink_head_mass_t0(nt)?;
-                            let pos_mass = mean_nonsink_head_mass_t0(pt)?;
-                            let heads = locate_attention_heads(&model, target_layer, &d_unit, &neg_mass, &pos_mass, 1)?;
+                            let heads = locate_attention_heads_differential(&model, target_layer, &d_unit, nt, pt, 1)?;
                             if let Some(h) = heads.first() {
                                 for &s in SCALE_GRID {
                                     candidates.push((

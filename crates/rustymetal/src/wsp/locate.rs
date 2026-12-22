@@ -6,6 +6,10 @@
 //! streaming for MoE layers.
 
 use super::mutate::{check_wsp_supported, read_matrix_f32_slice};
+pub use super::locate_ext::{
+    locate_attention_heads_differential, locate_attention_heads_differential_t0,
+    mean_attention_o_input_t0, mean_shared_expert_act_t0,
+};
 use super::ops::{
     ColumnTarget, ExpertTarget, effective_dir_f64, norm_f64, resolve_column_target,
     resolve_expert_target,

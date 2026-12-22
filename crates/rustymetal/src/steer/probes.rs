@@ -23,6 +23,18 @@ pub struct AttentionWeightsTap {
     pub weights: Array,
 }
 
+/// Captured Exact-tier pre-`o_proj` attention input for one attention layer (`[Q, H * head_dim]`),
+/// post-`P @ V`, post-`output_gate` (`o ⊙ σ(gate)` when `a.output_gate == true`), and post-`o_proj`
+/// IA³ `scale_input` when attached (`docs/FP_CONTRACT_WSP.md` §2.3).
+#[derive(Clone)]
+pub struct AttentionOInputTap {
+    pub layer: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    /// Pre-`o_proj` activation `[Q, H * head_dim]` in model activation dtype `dt`.
+    pub o_input: Array,
+}
+
 /// Captured pre-`down` / pre-`down_exps` MLP activation(s) for one decoder layer.
 #[derive(Clone)]
 pub struct MlpActivationTap {
@@ -37,12 +49,14 @@ pub enum MlpActivationKind {
     /// (including gate/up adapters and `down_proj` feedforward IA³ `scale_input`).
     Dense { act: Array },
     /// Standard `FeedForward::Moe` (`SparseMoe`): routing `(idx: U32 [Q, K], weights: dt [Q, K])`,
-    /// pre-`down` `expert_act: dt [Q, K, I_e]`, and optional pre-`shared.down` `shared_act: dt [Q, I_s]`.
+    /// pre-`down` `expert_act: dt [Q, K, I_e]`, optional pre-`shared.down` `shared_act: dt [Q, I_s]`,
+    /// and optional per-token shared-expert sigmoid gate `shared_gate: dt [Q, 1]` (`σ(w_gate^T h_t)`).
     Moe {
         idx: Array,
         weights: Array,
         expert_act: Array,
         shared_act: Option<Array>,
+        shared_gate: Option<Array>,
     },
     /// Gemma 4 parallel dense + `Gemma4MoeBranch`: `dense_act` pre-`mlp.down`, `idx`/`weights`
     /// routed from post-attention residual `u` (not `h_mlp`), and `expert_act` pre-`down_exps`
@@ -108,6 +122,18 @@ pub(crate) fn check_attn_probe_cap(layer: usize, h: usize, q_len: usize, t_k: us
     if bytes.is_none_or(|b| b > ATTN_PROBE_MAX_BYTES) {
         return Err(inv(format!(
             "attention_weights_at layer {layer}: tensor [H={h}, Q={q_len}, T_k={t_k}] ({dt:?}) exceeds 512 MiB cap ({ATTN_PROBE_MAX_BYTES} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_attn_o_probe_cap(layer: usize, q_len: usize, width: usize, dt: Dtype) -> Result<()> {
+    let bytes = q_len
+        .checked_mul(width)
+        .and_then(|v| v.checked_mul(dt.size()));
+    if bytes.is_none_or(|b| b > ATTN_PROBE_MAX_BYTES) {
+        return Err(inv(format!(
+            "attention_o_inputs_at layer {layer}: tensor [Q={q_len}, W={width}] ({dt:?}) exceeds 512 MiB cap ({ATTN_PROBE_MAX_BYTES} bytes)"
         )));
     }
     Ok(())
@@ -208,12 +234,15 @@ pub(crate) fn gather_leading_rows(x: &Array, pos: Option<&[usize]>) -> Result<Ar
 pub(crate) fn push_mlp_tap_arrays<'a>(tap: &'a MlpActivationTap, out: &mut Vec<&'a Array>) {
     match &tap.kind {
         MlpActivationKind::Dense { act } => out.push(act),
-        MlpActivationKind::Moe { idx, weights, expert_act, shared_act } => {
+        MlpActivationKind::Moe { idx, weights, expert_act, shared_act, shared_gate } => {
             out.push(idx);
             out.push(weights);
             out.push(expert_act);
             if let Some(sh) = shared_act {
                 out.push(sh);
+            }
+            if let Some(sg) = shared_gate {
+                out.push(sg);
             }
         }
         MlpActivationKind::Gemma4Parallel { dense_act, idx, weights, expert_act } => {
@@ -370,6 +399,173 @@ impl LlamaModel {
             for &idx in &pending {
                 if let Some(tap) = &captured[idx] {
                     roots.push(&tap.weights);
+                }
+            }
+            crate::eval(&roots)?;
+        }
+        Ok(layers.iter().map(|&l| captured[l].clone()).collect())
+    }
+
+    /// Cacheless Exact-tier pre-`o_proj` attention inputs (`o_gated = o ⊙ σ(gate)`) at `layers`
+    /// (`[Q, H * head_dim]`), optionally gathered at `token_positions` (`None` at `Mixer::Linear` slots).
+    ///
+    /// Forces `MatmulImpl::Exact` and `AttnImpl::Exact` independent of `self.exec_mode`, flushes
+    /// every `max_layers_per_pass` layers, and exits early right after capturing `max(layers)`.
+    pub fn attention_o_inputs_at(
+        &self,
+        tokens: &[u32],
+        layers: &[usize],
+        token_positions: Option<&[usize]>,
+        max_layers_per_pass: usize,
+    ) -> Result<Vec<Option<AttentionOInputTap>>> {
+        check_probe_supported(self)?;
+        if tokens.is_empty() {
+            return Err(inv("attention_o_inputs_at needs at least one token"));
+        }
+        if max_layers_per_pass == 0 {
+            return Err(inv("max_layers_per_pass must be >= 1"));
+        }
+        if let Some(pos) = token_positions {
+            validate_positions(pos, tokens.len(), "token_positions")?;
+        }
+        let n = self.layers.len();
+        for &l in layers {
+            if l >= n {
+                return Err(inv(format!("layer {l} out of range for model with {n} layers")));
+            }
+        }
+        if layers.is_empty() {
+            return Ok(vec![]);
+        }
+        if let Some(g4) = &self.gemma4 {
+            return crate::gemma4::probe_attention_o_inputs(
+                self, g4, tokens, layers, token_positions, max_layers_per_pass,
+            );
+        }
+
+        let c = &self.config;
+        let q_len = token_positions.map_or(tokens.len(), <[usize]>::len);
+        let dt = self.activation_dtype();
+        let width = c.num_heads * c.head_dim;
+        let mut tap_mask = vec![false; n];
+        let mut stop_at: Option<usize> = None;
+        for &l in layers {
+            if matches!(self.layers[l].mixer, Mixer::Attention(_)) {
+                check_attn_o_probe_cap(l, q_len, width, dt)?;
+                tap_mask[l] = true;
+                stop_at = Some(stop_at.map_or(l, |s| s.max(l)));
+            }
+        }
+        let Some(stop_at) = stop_at else {
+            return Ok(vec![None; layers.len()]);
+        };
+
+        let t = tokens.len();
+        let dev = self.device;
+        let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
+        let (cos, sin) = crate::rope::scaled_tables(0, t, rotary, c.rope_theta, &c.rope_scaling, t as u64, dev)?;
+        let (scale, mask) = (1.0 / (c.head_dim as f32).sqrt(), AttnMask::Causal { offset: 0, window: self.swa_window()? });
+        let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[1, t, c.hidden_size])?;
+        let q_temp = crate::nn::attn_temp_scale_array(c.attn_temp_scale, 0, t, x.dtype(), dev)?;
+        check(&self.steer, n, 1)?;
+
+        let mm = MatmulImpl::Exact;
+        let add = |a: &Array, b: &Array| a.try_binary(b, BinaryOp::Add);
+        let mut captured: Vec<Option<AttentionOInputTap>> = vec![None; n];
+        let mut pending: Vec<usize> = Vec::new();
+        let mut since_flush = 0usize;
+
+        for (i, layer) in self.layers.iter().enumerate().take(stop_at + 1) {
+            let lora_ad = self.active_adapter();
+            let lora = |m: crate::lora::Module| lora_ad.get(i, m);
+            use crate::lora::Module as M;
+            let h = layer.input_norm.forward(&x)?;
+            x = match &layer.mixer {
+                Mixer::Linear(la) => {
+                    let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
+                    let (y, _) = la.forward_adapted_with(&h, None, &ads, mm)?;
+                    let x = add(&x, &y)?;
+                    let hm = layer.post_attn_norm.forward(&x)?;
+                    let (yd, _) = crate::lora::feed_forward_probed(self, i, layer, &hm, false, false, None)?;
+                    add(&x, &yd.ok_or_else(|| Error::Internal("missing FFN output".into()))?)?
+                }
+                Mixer::Attention(a) => {
+                    let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, mm)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+                    let [yq, yk, yv] = qkv.as_slice() else {
+                        return Err(Error::Internal("qkv yields three outputs".into()));
+                    };
+                    let (yq, gate) = if a.output_gate {
+                        let qg = yq.try_reshape(&[1, t, c.num_heads, 2 * c.head_dim])?;
+                        (
+                            qg.try_slice(-1, 0, c.head_dim)?,
+                            Some(qg.try_slice(-1, c.head_dim, 2 * c.head_dim)?.try_reshape(&[1, t, width])?),
+                        )
+                    } else {
+                        (yq.clone(), None)
+                    };
+                    let heads = |y: &Array, nh: usize, nm: &Option<RmsNorm>| -> Result<Array> {
+                        let y = y.try_reshape(&[1, t, nh, c.head_dim])?;
+                        match nm { Some(nm) => nm.forward(&y)?, None => y }.try_transpose(&[0, 2, 1, 3])
+                    };
+                    let q = heads(&yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
+                    let q = match &q_temp { Some(ts) => q.try_binary(ts, BinaryOp::Mul)?, None => q };
+                    let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
+                    let v = heads(yv, c.num_kv_heads, &None)?;
+                    let o = AttnImpl::Exact.attend(&q, &k, &v, scale, mask)?;
+                    let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, t, width])?;
+                    let o = match &gate {
+                        Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
+                        None => o,
+                    };
+                    let o_l = lora(M::O);
+                    let o_in = crate::lora::scale_input(&o, o_l)?;
+                    if tap_mask[i] {
+                        let o_2d = o_in.try_reshape(&[t, width])?;
+                        let o_input = gather_leading_rows(&o_2d, token_positions)?;
+                        captured[i] = Some(AttentionOInputTap {
+                            layer: i,
+                            num_heads: c.num_heads,
+                            head_dim: c.head_dim,
+                            o_input,
+                        });
+                        pending.push(i);
+                    }
+                    if i == stop_at {
+                        break;
+                    }
+                    let yo = match o_l {
+                        Some(l) => {
+                            let y = a.o.forward_with(&o_in, mm)?;
+                            l.apply(&o_in.try_astype(Dtype::F32)?, &y)?
+                        }
+                        None => a.o.forward_with(&o_in, mm)?,
+                    };
+                    let x = add(&x, &yo)?;
+                    let hm = layer.post_attn_norm.forward(&x)?;
+                    let (yd, _) = crate::lora::feed_forward_probed(self, i, layer, &hm, false, false, None)?;
+                    add(&x, &yd.ok_or_else(|| Error::Internal("missing FFN output".into()))?)?
+                }
+            };
+            x = hook(&self.steer, i, x, 0, t)?;
+            since_flush += 1;
+            if since_flush >= max_layers_per_pass {
+                let mut roots: Vec<&Array> = Vec::with_capacity(1 + pending.len());
+                roots.push(&x);
+                for &idx in &pending {
+                    if let Some(tap) = &captured[idx] {
+                        roots.push(&tap.o_input);
+                    }
+                }
+                crate::eval(&roots)?;
+                pending.clear();
+                since_flush = 0;
+            }
+        }
+        if !pending.is_empty() {
+            let mut roots: Vec<&Array> = Vec::with_capacity(pending.len());
+            for &idx in &pending {
+                if let Some(tap) = &captured[idx] {
+                    roots.push(&tap.o_input);
                 }
             }
             crate::eval(&roots)?;

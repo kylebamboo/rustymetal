@@ -99,6 +99,27 @@ configured and post-`output_gate` split when `a.output_gate` is true). On Gemma 
   the loop breaks immediately after capturing `weights`, skipping `P @ V`, `output_gate`, `o_proj`,
   norms, MLP/MoE, remaining layers, and `lm_head`.
 
+### 2.3 `LlamaModel::attention_o_inputs_at`
+
+```rust
+pub fn attention_o_inputs_at(
+    &self,
+    tokens: &[u32],
+    layers: &[usize],
+    token_positions: Option<&[usize]>,
+    max_layers_per_pass: usize,
+) -> Result<Vec<Option<AttentionOInputTap>>>
+```
+
+Captures the exact Exact-tier pre-`o_proj` tensor `o_input: dt [Q, H * head_dim]` (post-`P @ V`,
+post-`output_gate` `o ⊙ σ(gate)` when `a.output_gate == true`, and post-`o_proj` IA³
+`scale_input` when attached; on Gemma 4 using per-layer `gl.head_dim`, unit-weight V-norm, and
+SWA/global mask) gathered along the token axis at `token_positions` (`[T, H * head_dim]` when
+`None`). `Mixer::Linear` layers return `None`. At `i == stop_at` (the maximum requested
+`Mixer::Attention` layer), the loop breaks immediately after capturing `o_input` (skipping
+`o_proj`, post-attention norm, MLP/MoE, remaining layers, and `lm_head`). Output is **0-ULP GPU ==
+CPU** independent of `model.exec_mode`.
+
 ## 3. `LlamaModel::mlp_activations_at`
 
 ```rust
@@ -118,14 +139,17 @@ along the token axis to `[Q, ...]` when `token_positions = Some(pos)` (or `[T, .
 - **`MlpActivationKind::Dense { act }`:** `[Q, I]` post-SwiGLU (standard `FeedForward::Dense`) or
   post-GeGLU (Gemma 4 dense), including gate/up LoRA/DoRA/IA³ and `down_proj` feedforward IA³
   `scale_input`.
-- **`MlpActivationKind::Moe { idx, weights, expert_act, shared_act }`:** Standard
+- **`MlpActivationKind::Moe { idx, weights, expert_act, shared_act, shared_gate }`:** Standard
   `FeedForward::Moe` (`SparseMoe`), preserving the forward's exact routing (`sigmoid_pre_input`,
   `v3_routing` / `exp_probs_b`, or standard `route`):
   - `idx: U32 [Q, K]`, `weights: dt [Q, K]`
   - `expert_act: dt [Q, K, I_e]` pre-`moe.down` (including `gather_gguf_swiglu` / `gather_q_swiglu`
     / `try_swiglu`, expert gate/up adapters, and `down` IA³ `scale_input_gathered`)
   - `shared_act: Option<dt [Q, I_s]>` pre-`shared.mlp.down` (including shared gate/up adapters and
-    shared `down` IA³ `scale_input`) when `moe.shared.is_some()`.
+    shared `down` IA³ `scale_input`) when `moe.shared.is_some()`
+  - `shared_gate: Option<dt [Q, 1]>` = `σ(w_gate^T h_t)` computed once in `moe_forward_probed` when
+    `moe.shared.gate.is_some()` (`Qwen2-MoE`, `Qwen3.5-MoE`) and reused in the forward continuation
+    so forward output is **0-ULP** unchanged.
 - **`MlpActivationKind::Gemma4Parallel { dense_act, idx, weights, expert_act }`:** Gemma 4 parallel
   dense + `Gemma4MoeBranch`:
   - `dense_act: dt [Q, I_dense]` pre-`mlp.down` (post-GeGLU from `h_mlp = post_attn_norm(u)`,
@@ -239,10 +263,16 @@ fire. It does not itself inspect dtypes or `Experts` variants.
   or `model.is_f32_residual()` (`--f32-residual`).
 - `Error::Unsupported` naming the architecture, in this order: `nemotron_h` (Nemotron-H),
   `deepseek2` (DeepSeek2), `glm5` (GLM-5), `nanbeige` (Nanbeige), `qwen4` (Qwen4),
-  `inkling2` (Inkling 2), `muse` (Muse), `gpt_oss` (gpt-oss), `llama4` (Llama 4).
+  `muse` (Muse), `gpt_oss` (gpt-oss), `llama4` (Llama 4), `nemochonk` (NemoChonk).
+- `Error::Unsupported` when any `FeedForward::Moe(m)` layer has `m.sigmoid_pre_input == true`:
+  `"WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input"`.
 - `Error::Unsupported` when `model.gemma4` is set and `Gemma4Config::has_ple_or_kv_sharing`
   (`hidden_size_per_layer_input > 0` or `num_kv_shared_layers > 0`):
   `"Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)"`.
+- `resolve_column_target` refuses any `Linear::Dense { bias: Some(b), .. }` containing any non-zero
+  element (`v != 0.0`) with `Error::Unsupported`:
+  `"WSP edit on layer {layer} {target:?} refused: non-zero Linear::Dense.bias is not yet supported"`.
+  All-zero `bias: Some(0)` is permitted.
 
 `ModelFingerprint` stores process-local `NodeIds` (`Weak::ptr_eq` on the collected weight nodes),
 `num_layers`, `hidden_size`, and `is_gemma4`. The nodes are each layer's attention `o` `Linear::Dense`
@@ -289,10 +319,21 @@ fixed ascending index order:
   - `project_candidate` is strictly read-only. `commit_direction` appends the normalized vector to
     `committed_basis[(layer, target)]` and records `(layer, target)` in the open `SnapshotFrame` so
     `rollback()` unwinds committed basis vectors in strict LIFO order.
+  - **Pullback-space `g^2`-weighted MGS (Gemma 4 & Inkling 2):** At `WeightEditSession::new(model)`,
+    immutable per-`(layer, TensorTarget)` diagonal pullback gains `g_eff: Vec<f64>` are cached
+    (Gemma 4 `post_attn_norm` / `post_ffn_norm * post_ffw_norm_{1,2}` multiplied by
+    `layer_output_scale`; Inkling 2 `1 + tap_last`; `None` on identity linear-residual models).
+    When `g_eff` is present, `project_candidate` and `commit_direction` run two-pass MGS under the
+    `g^2`-weighted inner product `⟨a, b⟩_g = Σ (g_i * a_i) * (g_i * b_i)` (zero FMA, zeroing
+    channels where `g_i == 0.0`, orthonormalizing `protected_ffn_basis[layer]` in `g`-norm on the
+    fly, and storing `g`-unit vectors in `committed_basis`) while returning the Euclidean-normalized
+    residual vector so `EditOp` applies `effective_dir_f64` once with zero double-pullback and zero
+    division by `g_i`. This enforces `d_prot^T (g ⊙ Δw) == 0` and sequential `u_1^T u_2 == 0`.
 
 ### 8.2 Gemma 4 Post-Norm Pullback (`effective_dir_f64`)
 
-- On non-Gemma-4 models (and `SharedExpert` / `StandardMoeDown`), `d_eff = normalize_f64(d_res)`.
+- On non-Gemma-4, non-Inkling-2 models (and `SharedExpert` / `StandardMoeDown`),
+  `d_eff = normalize_f64(d_res)`.
 - On Gemma 4 (`model.gemma4.is_some()`), post-norm gain tensors are read in `f32`
   (`try_astype(Dtype::F32)?.to_vec()?`), widened elementwise via `f64::from`, and combined in `f64`:
   - `AttnOut`: `g[i] = f64::from(post_attn_norm.w[i])`
@@ -301,8 +342,11 @@ fixed ascending index order:
     `g[i] = R_f64(f64::from(post_ffn_norm.w[i]) * f64::from(post_ffw_norm_1.w[i]))`
   - `Gemma4MoeDown`:
     `g[i] = R_f64(f64::from(post_ffn_norm.w[i]) * f64::from(post_ffw_norm_2.w[i]))`
-- Multiply `pulled[i] = R_f64(d_res[i] * g[i])` in `f64` and normalize in `f64`:
-  `d_eff = normalize_f64(&pulled)`.
+- Read `s_l = gl.layer_output_scale.map_or(1.0_f64, |ls| f64::from(ls[0]))`; refuse
+  `!s_l.is_finite() || s_l == 0.0` with `Error::InvalidArgument`:
+  `"effective_dir_f64: Gemma 4 layer {layer} has non-finite or zero layer_output_scale ({s_l})"`.
+- Multiply `pulled[i] = R_f64(R_f64(d_res[i] * g[i]) * s_l)` in `f64` (preserving sign of `s_l`)
+  and normalize in `f64`: `d_eff = normalize_f64(&pulled)`.
 - That product is the whole Gemma 4 pullback. `effective_dir_f64` does not read a pre-norm
   activation and does not project onto an RMSNorm tangent hyperplane. `normalize_f64` refuses a
   zero or non-finite `pulled` (`Error::InvalidArgument`, `"direction vector must be finite and non-zero"`),
@@ -354,9 +398,24 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
   - Stream `e in 0..num_e`, collect positive `ColumnScore`s, sort descending by
     `b.score.total_cmp(&a.score)` with ascending `(layer, expert, col)` tie-break, and truncate to
     `top_k`.
-- **`locate_attention_heads`:**
+- **`locate_attention_heads_differential_t0` & `locate_attention_heads_differential`:**
   - Refuses `Mixer::Linear` layers with `Error::Unsupported`; uses per-layer `head_dim`
-    (`gl.head_dim` on Gemma 4, `config.head_dim` otherwise).
+    (`gl.head_dim` on Gemma 4, `config.head_dim` otherwise) and pre-`o_proj` `AttentionOInputTap`
+    activations `o_input` (post-`P @ V`, post-`output_gate`).
+  - Accumulates `mean_o_neg` and `mean_o_pos` in T0 `f64` (`[H * hd]`), pulls `d_res` through
+    `effective_dir_f64(model, layer, PullbackKind::AttnOut, d_res)`, and scores each head
+    `h in 0..num_heads` by exact signed differential displacement:
+    `score[h] = Σ_{col in h*hd..(h+1)*hd} (d_eff^T W_o[:, col] / ||d_eff||_2) * (mean_o_neg[col] - mean_o_pos[col])`.
+  - Filter `score > 0.0 && score.is_finite()`, sort descending by `b.score.total_cmp(&a.score)`
+    with ascending `(layer, head)` tie-break, and truncate to `top_k`.
+- **`mean_shared_expert_act_t0`:**
+  - Accumulates T0 `f64` mean `SharedExpert` pre-`down` activation from `MlpActivationKind::Moe`,
+    weighting each token `t` by exact `f64::from(shared_gate[t])` (`σ(w_gate^T h_t)`) when
+    `shared_gate` is `Some`, or `1.0` when `None`.
+- **`locate_attention_heads` (scalar head-mass API):**
+  - Retained for C11 ABI compatibility (`rx_wsp_locate_attention_heads`); refuses `Mixer::Linear`
+    layers with `Error::Unsupported`; uses per-layer `head_dim` (`gl.head_dim` on Gemma 4,
+    `config.head_dim` otherwise).
   - For each head `h in 0..num_heads` (`c0 = h * hd`), accumulate `proj_sq = 0.0_f64` in ascending
     `col in c0..c0 + hd`: compute ascending `dot` over `row in 0..d_model`,
     `p = R_f64(dot / d_norm)`, and `proj_sq = R_f64(proj_sq + R_f64(p * p))`.
@@ -389,37 +448,54 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
     3. For `r in 0..rows`, `out[r] = sub(w[r], mul(u_hat[r], scaled))`.
     4. If `norm_preserving`: accumulate `s_old = add(s_old, mul(w[r], w[r]))` and
        `s_new = add(s_new, mul(out[r], out[r]))` in ascending `r`; `n_old = sqrt(s_old)`,
-       `n_new = sqrt(s_new)`. When `n_new > 0.0 && n_old.is_finite() && n_new.is_finite()`, compute
-       `ratio = div(n_old, n_new)` and update `out[r] = mul(out[r], ratio)` in ascending `r`;
-       otherwise (`n_new == 0.0` or either norm non-finite) **silently skip rescaling** and store
-       `out` directly.
+       `n_new = sqrt(s_new)`. Let `floor = self.collinearity_floor as f32` (default `0.15_f32`) and
+       `NORM_PRESERVE_MAX_RATIO = 2.0_f32`. When
+       `n_new >= mul(floor, n_old) && n_new > 0.0 && n_old.is_finite() && n_new.is_finite()`,
+       compute `ratio = div(n_old, n_new).min(NORM_PRESERVE_MAX_RATIO)` and update
+       `out[r] = mul(out[r], ratio)` in ascending `r`; otherwise (`n_new < mul(floor, n_old)`,
+       `n_new == 0.0`, or either norm non-finite) **silently skip rescaling** and store `out`
+       directly (preventing 50x–250x amplification of BF16/F16 rounding noise on collinear columns).
   - **`ScaleColumns` / `ScaleAttentionHead` / `ScaleExpertColumns` (`scale != 1.0`):**
     `out[r] = mul(w[r], scale)` for `r in 0..rows`, then `Dtype::store`. The uniform-scaling
     refusal is **one `EditOp`**: it does not union columns or scales across earlier `apply` calls
-    or snapshot frames.
-    - `ScaleColumns`: if `model.gemma4.is_some()`, `cols.len() == in_features`, and `scale != 1.0`,
-      refuse (`"uniform scaling across all columns on post-normed Gemma 4 matrix cancels in RMSNorm"`).
-      Any `ColumnTarget`. A proper subset of columns is not this check.
-    - `ScaleAttentionHead`: the same `cols.len() == in_features` test on that one head's span
-      `[head * head_dim, (head + 1) * head_dim)`, with its own message
-      (`"uniform scaling across all attention heads on post-normed Gemma 4 matrix cancels in RMSNorm"`).
-      It fires only when that single head covers all of `o_proj`, not when several head ops together do.
-    - `ScaleExpertColumns`: only `ExpertTarget::Gemma4MoeDown` (not `MoeDown`), and only when that
-      op's `cols` are every `in_features` of that one expert and `scale != 1.0`
+    or snapshot frames, and fires **strictly when `scale > 0.0 && scale != 1.0`** (`scale == 0.0`
+    zeroes the branch and `scale < 0.0` negates it — neither cancels in RMSNorm):
+    - `ScaleColumns`: if `model.gemma4.is_some()`, `cols.len() == in_features`, and
+      `scale > 0.0 && scale != 1.0`, refuse
+      (`"uniform scaling across all columns on post-normed Gemma 4 matrix cancels in RMSNorm"`).
+      On Inkling 2 (`model.inkling2.is_some()`), if `target == ColumnTarget::AttnOut`,
+      `layer % attn_res_block_size == 0` (block boundary where `ffn_inp = attn_out` enters
+      `norm_depth_block`), `cols.len() == in_features`, and `scale > 0.0 && scale != 1.0`, refuse
+      (`"uniform scaling across all columns on Inkling 2 block-boundary o_proj cancels in norm_depth_block"`).
+    - `ScaleAttentionHead`: the same `cols.len() == in_features` and `scale > 0.0 && scale != 1.0`
+      test on that one head's span `[head * head_dim, (head + 1) * head_dim)` on Gemma 4
+      (`"uniform scaling across all attention heads on post-normed Gemma 4 matrix cancels in RMSNorm"`)
+      and Inkling 2 block boundaries (`layer % attn_res_block_size == 0`).
+    - `ScaleExpertColumns`: only `ExpertTarget::Gemma4MoeDown` (not `MoeDown`), and only when
+      `(top_k == 1 || num_e == 1)`, `cols.len() == in_features`, and `scale > 0.0 && scale != 1.0`
       (`"uniform scaling across all columns on post-normed Gemma 4 expert matrix cancels in RMSNorm"`).
-  - **`AddRank1` (`alpha != 0.0`):** for each `cols[idx]`, `av = mul(alpha, v_f32[idx])`, then
-    `out[r] = add(w[r], mul(u_f32[r], av))` for `r in 0..rows`, then `Dtype::store`.
+      When `top_k > 1 && num_e > 1`, scaling all columns of a single expert is permitted because
+      `post_ffw_norm_2` normalizes the multi-expert sum.
+  - **`AddRank1` (`alpha != 0.0`):** refused fail-closed (`Error::Unsupported`) on Gemma 4
+    (`"EditOp::AddRank1 is not supported on post-normed Gemma 4 models"`) and Inkling 2 until
+    pre-norm vs. residual coordinate semantics are pinned. On linear-residual models, for each
+    `cols[idx]`, `av = mul(alpha, v_f32[idx])`, then `out[r] = add(w[r], mul(u_f32[r], av))` for
+    `r in 0..rows`, then `Dtype::store`.
   - **`ScaleExpertScalar` & `ScaleExpertScalarsBatch` (`Gemma4DownExpsScale`, `F32 [E]`):**
     - Evaluates `(expert, m)` entries sequentially: pushes `(layer, expert, prev_bits)` onto
       `saved_scalars` and computes
-      `next_bits = if m == 1.0 { prev_bits } else { mul(f32::from_bits(prev_bits), m).to_bits() }`
-      (subnormals survive `m == 1.0` as raw bits and flush under DAZ/FTZ for any `m != 1.0`).
+      `next_bits = if m == 1.0 { prev_bits } else { round_to_src_dtype(mul(f32::from_bits(prev_bits), m), moe.down_exps_scale_src_dtype).to_bits() }`
+      where `round_to_src_dtype` rounds through `f32_to_bf16` → `bf16_to_f32` for `BF16`,
+      `f32_to_f16` → `f16_to_f32` for `F16`, and identity for `F32` (subnormals survive `m == 1.0`
+      as raw bits and flush under DAZ/FTZ for any `m != 1.0`), ensuring in-memory guarded evaluation
+      matches exported checkpoints **0-ULP**.
     - **Per-op uniform-scaling guard (this `multipliers` list only):** folds duplicate experts
-      within the op via `entry = mul(entry, m)` starting from `1.0_f32`; if `per_expert.len() == num_e`,
-      `(first - 1.0_f32).abs() > 1e-7`, and all entries satisfy `(v - first).abs() <= 1e-6`
-      (per-op absolute tolerance), refuses with `Error::InvalidArgument` because `post_ffw_norm_2`
-      cancels uniform expert scaling. Earlier `apply` calls are not consulted.
-      `ScaleExpertScalar` passes a one-pair list, so `per_expert.len() == num_e` only when `num_e == 1`.
+      within the op via `entry = mul(entry, m)` starting from `1.0_f32`; refuses with
+      `Error::InvalidArgument` (`"uniform scaling across all E experts cancels in Gemma 4 post_ffw_norm_2"`)
+      if either:
+      - `top_k == 1` and any expert has `m > 0.0 && (m - 1.0_f32).abs() > 1e-7`; or
+      - `per_expert.len() == num_e`, `first > 0.0`, `(first - 1.0_f32).abs() > 1e-7`, and all
+        entries satisfy `(v - first).abs() <= 1e-6`. Earlier `apply` calls are not consulted.
 - **In-place `copy_into_b{16,32}` scatter & atomic `rollback()`:**
   - Mutations stage only touched slices and dispatch `copy_into_b16` / `copy_into_b32` in one
     synchronous command buffer (`commit_and_wait`), preserving **0-ULP GPU == CPU** coherence on
@@ -561,3 +637,30 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   byte spans (`F32`/`F16`/`BF16`, `w.dtype() == src_dt`) via `FileExt::write_all_at`, `sync_all()`,
   verifies `still_ours()`, and commits via atomic `fs::rename`. Reloaded weights and Exact forward
   logits match the edited in-memory model **0-ULP** (`to_bits()`).
+
+## 10. General Chain-Rule Invariants (All WSP-Enabled Architectures)
+
+Every WSP-enabled architecture and upcoming unlock MUST satisfy these six invariants (verified by
+finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) / ε⟩` in
+`crates/rustymetal/tests/wsp_chain_rule.rs`):
+
+1. **Exact Pre-Projection Activation Tap:** `locate_*` taps the exact vector `a_t` right-multiplying
+   `W` (post-activations, clamps/offsets, pre-`o_proj` `output_gate` `o ⊙ σ(gate)`, gated norms, and
+   pre-input routing weights) and weights by the exact post-projection scalar `m_t` (`r_{t,e} * s_e`
+   once, `1.0` indicator for `sigmoid_pre_input`, `σ(s.gate(h_t))` for gated `SharedExpert`).
+2. **Complete Chain-Rule Pullback (`effective_dir_f64`):** Composes every linear/diagonal map
+   between `W a_t` and the tapped residual `z` in order (post-norm `⊙ g`, `layer_output_scale` `* s_L`
+   preserving sign and refusing `0.0`/non-finite, residual-skip short-conv `⊙ (1 + tap_last)`).
+3. **Pullback-Space MGS Orthogonality:** Runs two-pass MGS (`protected_ffn_basis` and
+   `committed_basis`) in pulled-back weight space (`P^T d` / `g^2`-weighted inner product) so
+   `d_prot^T (P Δw) = 0` and sequential `u_1^T u_2 = 0` hold strictly when `P` has non-uniform
+   channel gains.
+4. **Un-Normed Post-Block Residual Mining:** Mines residual contrast directions `d_res` strictly
+   from un-normed post-block `hidden_states_at`, never from `pre_mlp_states_at` (which is reserved
+   for router-input probing).
+5. **Exact RMSNorm Cancellation Guard:** Uniform scaling cancels iff `scale > 0.0 && scale != 1.0`
+   across *every* term entering the RMSNorm (`top_k == 1` or all `E` experts for multi-expert sums,
+   or block-boundary `o_proj` on Inkling 2; never `scale <= 0.0`).
+6. **Fail-Closed Gates in `check_wsp_supported` & `resolve_column_target`:** Explicitly refuses
+   `SparseMoe.sigmoid_pre_input == true`, non-zero `Linear::Dense.bias`, `AddRank1` on non-identity
+   pullback models, and un-audited weight-aliased/shared-KV/PLE architectures.

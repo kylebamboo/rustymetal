@@ -10,8 +10,9 @@ use super::mutate::{
 };
 use super::ops::{
     ColumnTarget, EditOp, ExpertTarget, TargetKey, compute_projected_col, compute_rank1_col,
-    compute_scaled_col, effective_dir_f64, resolve_column_target, resolve_expert_target,
-    resolve_gemma4_down_exps_scale, resolve_target_slice, validate_cols,
+    compute_scaled_col, effective_dir_f64, read_gemma4_layer_output_scale_f64,
+    resolve_column_target, resolve_expert_target, resolve_gemma4_down_exps_scale,
+    resolve_target_slice, validate_cols,
 };
 use super::report;
 use crate::moe::Experts;
@@ -53,9 +54,10 @@ struct SnapshotFrame {
     unique_edited_added: Vec<(TargetKey, usize, u64)>,
 }
 
-struct Inkling2LayerGains {
+struct LayerPullbackGains {
     attn: Option<Vec<f64>>,
-    ffn: Option<Vec<f64>>,
+    dense_mlp: Option<Vec<f64>>,
+    expert_down: Option<Vec<f64>>,
 }
 
 /// Lifetime-free transactional weight-editing session (`docs/FP_CONTRACT_WSP.md`).
@@ -74,9 +76,10 @@ pub struct WeightEditSession {
     pub(crate) total_model_params: u64,
     protected_ffn_basis: BTreeMap<usize, Vec<Vec<f64>>>,
     committed_basis: BTreeMap<(usize, TensorTarget), Vec<Vec<f64>>>,
-    /// Per-layer Inkling 2 static shortconv diagonal gains `(attn, ffn)` where
-    /// `g[c] = 1.0_f64 + f64::from(tap_last[c])` for pullback-space MGS (`None` on non-Inkling-2).
-    inkling2_gains: Option<Vec<Inkling2LayerGains>>,
+    /// Cached immutable per-layer diagonal pullback gains `(attn, dense_mlp, expert_down)` for
+    /// pullback-space `g^2`-weighted MGS on Gemma 4 (`post_norm * layer_output_scale`) and
+    /// Inkling 2 (`1 + tap_last`). `None` on identity linear-residual models.
+    pullback_gains: Option<Vec<LayerPullbackGains>>,
 }
 
 impl WeightEditSession {
@@ -102,7 +105,7 @@ impl WeightEditSession {
         } else {
             report::MoeTensorLayout::FusedV5
         };
-        let inkling2_gains = if let Some(ink) = &model.inkling2 {
+        let pullback_gains = if let Some(ink) = &model.inkling2 {
             let d_model = model.config.hidden_size;
             let read_gain = |taps: &[crate::Array]| -> Result<Option<Vec<f64>>> {
                 let Some(last) = taps.last() else {
@@ -116,9 +119,48 @@ impl WeightEditSession {
             };
             let mut per_layer = Vec::with_capacity(ink.layers.len());
             for il in &ink.layers {
-                per_layer.push(Inkling2LayerGains {
+                let ffn = read_gain(&il.ffn_post_conv.taps)?;
+                per_layer.push(LayerPullbackGains {
                     attn: read_gain(&il.attn_post_conv.taps)?,
-                    ffn: read_gain(&il.ffn_post_conv.taps)?,
+                    dense_mlp: ffn.clone(),
+                    expert_down: ffn,
+                });
+            }
+            Some(per_layer)
+        } else if let Some(g4) = &model.gemma4 {
+            let d_model = model.config.hidden_size;
+            let read_w = |a: &crate::Array| -> Result<Vec<f64>> {
+                let vals = a.try_astype(crate::Dtype::F32)?.to_vec()?;
+                if vals.len() != d_model {
+                    return Err(Error::Internal(format!(
+                        "Gemma 4 post-norm weight len {} != hidden_size {d_model}",
+                        vals.len()
+                    )));
+                }
+                Ok(vals.into_iter().map(f64::from).collect())
+            };
+            let mut per_layer = Vec::with_capacity(g4.layers.len());
+            for (l_idx, gl) in g4.layers.iter().enumerate() {
+                let s_l = read_gemma4_layer_output_scale_f64(gl, l_idx)?;
+                let g_attn: Vec<f64> =
+                    read_w(&gl.post_attn_norm.weight)?.into_iter().map(|g| g * s_l).collect();
+                let g_ffn = read_w(&gl.post_ffn_norm.weight)?;
+                let (dense_mlp, expert_down) = match &gl.moe {
+                    None => (Some(g_ffn.into_iter().map(|g| g * s_l).collect()), None),
+                    Some(moe) => {
+                        let g1 = read_w(&moe.post_ffw_norm_1.weight)?;
+                        let g2 = read_w(&moe.post_ffw_norm_2.weight)?;
+                        let dm: Vec<f64> =
+                            g_ffn.iter().zip(&g1).map(|(&a, &b)| (a * b) * s_l).collect();
+                        let ed: Vec<f64> =
+                            g_ffn.iter().zip(&g2).map(|(&a, &b)| (a * b) * s_l).collect();
+                        (Some(dm), Some(ed))
+                    }
+                };
+                per_layer.push(LayerPullbackGains {
+                    attn: Some(g_attn),
+                    dense_mlp,
+                    expert_down,
                 });
             }
             Some(per_layer)
@@ -137,7 +179,7 @@ impl WeightEditSession {
             total_model_params: count_model_params(model),
             protected_ffn_basis: BTreeMap::new(),
             committed_basis: BTreeMap::new(),
-            inkling2_gains,
+            pullback_gains,
         })
     }
 
@@ -235,9 +277,10 @@ impl WeightEditSession {
                     .into_iter()
                     .map(|x| x as f32)
                     .collect();
+                let floor = self.collinearity_floor as f32;
                 self.apply_col_transform(
                     model, w, key, 0, rows, in_f, cols, "project_columns", *alpha,
-                    |_, dt, orig| compute_projected_col(dt, orig, &u_hat, *alpha, *norm_preserving),
+                    |_, dt, orig| compute_projected_col(dt, orig, &u_hat, *alpha, *norm_preserving, floor),
                 )?;
             }
             EditOp::ScaleColumns { layer, target, cols, scale } => {
@@ -246,9 +289,20 @@ impl WeightEditSession {
                 }
                 let (w, rows, in_f, key, _) = resolve_column_target(model, *layer, *target)?;
                 validate_cols(cols, in_f)?;
-                if model.gemma4.is_some() && cols.len() == in_f && *scale != 1.0 {
+                if model.gemma4.is_some() && cols.len() == in_f && *scale > 0.0 && *scale != 1.0 {
                     return Err(Error::InvalidArgument(
                         "uniform scaling across all columns on post-normed Gemma 4 matrix cancels in RMSNorm".into(),
+                    ));
+                }
+                if let Some(ink) = &model.inkling2
+                    && matches!(target, ColumnTarget::AttnOut)
+                    && (*layer).is_multiple_of(ink.config.attn_res_block_size)
+                    && cols.len() == in_f
+                    && *scale > 0.0
+                    && *scale != 1.0
+                {
+                    return Err(Error::InvalidArgument(
+                        "uniform scaling across all columns on Inkling 2 block-boundary o_proj cancels in norm_depth_block".into(),
                     ));
                 }
                 self.apply_col_transform(
@@ -285,9 +339,19 @@ impl WeightEditSession {
                 let cols: Vec<usize> = (*head * hd..(*head + 1) * hd).collect();
                 let (w, rows, in_f, key, _) = resolve_column_target(model, *layer, ColumnTarget::AttnOut)?;
                 validate_cols(&cols, in_f)?;
-                if model.gemma4.is_some() && cols.len() == in_f && *scale != 1.0 {
+                if model.gemma4.is_some() && cols.len() == in_f && *scale > 0.0 && *scale != 1.0 {
                     return Err(Error::InvalidArgument(
                         "uniform scaling across all attention heads on post-normed Gemma 4 matrix cancels in RMSNorm".into(),
+                    ));
+                }
+                if let Some(ink) = &model.inkling2
+                    && (*layer).is_multiple_of(ink.config.attn_res_block_size)
+                    && cols.len() == in_f
+                    && *scale > 0.0
+                    && *scale != 1.0
+                {
+                    return Err(Error::InvalidArgument(
+                        "uniform scaling across all attention heads on Inkling 2 block-boundary o_proj cancels in norm_depth_block".into(),
                     ));
                 }
                 self.apply_col_transform(
@@ -296,6 +360,16 @@ impl WeightEditSession {
                 )?;
             }
             EditOp::AddRank1 { layer, target, cols, u_f32, v_f32, alpha } => {
+                if model.gemma4.is_some() {
+                    return Err(Error::Unsupported(
+                        "EditOp::AddRank1 is not supported on post-normed Gemma 4 models".into(),
+                    ));
+                }
+                if model.inkling2.is_some() {
+                    return Err(Error::Unsupported(
+                        "EditOp::AddRank1 is not supported on post-shortconv Inkling 2 models".into(),
+                    ));
+                }
                 if !alpha.is_finite() {
                     return Err(Error::InvalidArgument(format!("alpha must be finite, got {alpha}")));
                 }
@@ -335,22 +409,30 @@ impl WeightEditSession {
                     .into_iter()
                     .map(|x| x as f32)
                     .collect();
+                let floor = self.collinearity_floor as f32;
                 self.apply_col_transform(
                     model, w, key, *expert * rows * in_f, rows, in_f, cols,
                     "project_expert_columns", *alpha,
-                    |_, dt, orig| compute_projected_col(dt, orig, &u_hat, *alpha, *norm_preserving),
+                    |_, dt, orig| compute_projected_col(dt, orig, &u_hat, *alpha, *norm_preserving, floor),
                 )?;
             }
             EditOp::ScaleExpertColumns { layer, target, expert, cols, scale } => {
                 if !scale.is_finite() {
                     return Err(Error::InvalidArgument(format!("scale must be finite, got {scale}")));
                 }
-                let (w, _, rows, in_f, key, _) = resolve_expert_target(model, *layer, *target, *expert)?;
+                let (w, num_e, rows, in_f, key, _) = resolve_expert_target(model, *layer, *target, *expert)?;
                 validate_cols(cols, in_f)?;
-                if matches!(target, ExpertTarget::Gemma4MoeDown) && cols.len() == in_f && *scale != 1.0 {
-                    return Err(Error::InvalidArgument(
-                        "uniform scaling across all columns on post-normed Gemma 4 expert matrix cancels in RMSNorm".into(),
-                    ));
+                if matches!(target, ExpertTarget::Gemma4MoeDown)
+                    && cols.len() == in_f
+                    && *scale > 0.0
+                    && *scale != 1.0
+                {
+                    let top_k = model.gemma4.as_ref().map_or(1, |g4| g4.config.num_experts_per_tok);
+                    if top_k == 1 || num_e == 1 {
+                        return Err(Error::InvalidArgument(
+                            "uniform scaling across all columns on post-normed Gemma 4 expert matrix cancels in RMSNorm".into(),
+                        ));
+                    }
                 }
                 self.apply_col_transform(
                     model, w, key, *expert * rows * in_f, rows, in_f, cols,
@@ -379,7 +461,7 @@ impl WeightEditSession {
         if multipliers.is_empty() {
             return Err(Error::InvalidArgument("multipliers must be non-empty".into()));
         }
-        let (scale_arr, num_e) = resolve_gemma4_down_exps_scale(model, layer)?;
+        let (scale_arr, num_e, src_dt) = resolve_gemma4_down_exps_scale(model, layer)?;
         for &(e, m) in multipliers {
             if e >= num_e {
                 return Err(Error::InvalidArgument(format!(
@@ -392,15 +474,23 @@ impl WeightEditSession {
                 )));
             }
         }
-        // Uniform scaling guard: post_ffw_norm_2 cancels uniform scaling across all E experts.
+        // Uniform scaling guard: post_ffw_norm_2 cancels positive uniform scaling (and any
+        // single-expert positive scaling when `top_k == 1`).
         let mut per_expert: BTreeMap<usize, f32> = BTreeMap::new();
         for &(e, m) in multipliers {
             let entry = per_expert.entry(e).or_insert(1.0_f32);
             *entry = mul(*entry, m);
         }
+        let top_k = model.gemma4.as_ref().map_or(1, |g4| g4.config.num_experts_per_tok);
+        if top_k == 1 && per_expert.values().any(|&m| m > 0.0 && (m - 1.0_f32).abs() > 1e-7) {
+            return Err(Error::InvalidArgument(
+                "uniform scaling across all E experts cancels in Gemma 4 post_ffw_norm_2".into(),
+            ));
+        }
         if per_expert.len() == num_e {
             let mut vals = per_expert.values().copied();
             if let Some(first) = vals.next()
+                && first > 0.0
                 && (first - 1.0_f32).abs() > 1e-7
                 && vals.all(|v| (v - first).abs() <= 1e-6)
             {
@@ -423,7 +513,13 @@ impl WeightEditSession {
             let next_bits = if m == 1.0 {
                 prev_bits
             } else {
-                mul(f32::from_bits(prev_bits), m).to_bits()
+                let prod = mul(f32::from_bits(prev_bits), m);
+                let rounded = match src_dt {
+                    crate::Dtype::BF16 => reference::fp::bf16_to_f32(reference::fp::f32_to_bf16(prod)),
+                    crate::Dtype::F16 => reference::fp::f16_to_f32(reference::fp::f32_to_f16(prod)),
+                    _ => prod,
+                };
+                rounded.to_bits()
             };
             cur_bits.insert(e, next_bits);
             final_writes.insert(e, next_bits);
@@ -501,7 +597,7 @@ impl WeightEditSession {
             let _ = check_exclusivity(model, w)?;
         }
         for &layer in scalar_restore.keys() {
-            let (scale_arr, _) = resolve_gemma4_down_exps_scale(model, layer)?;
+            let (scale_arr, _, _) = resolve_gemma4_down_exps_scale(model, layer)?;
             let _ = check_exclusivity(model, scale_arr)?;
         }
 
@@ -517,7 +613,7 @@ impl WeightEditSession {
 
         // 2. Unwind `down_exps_scale` raw bits in strict reverse (LIFO) order.
         for (layer, per_e) in scalar_restore {
-            let (scale_arr, _) = resolve_gemma4_down_exps_scale(model, layer)?;
+            let (scale_arr, _, _) = resolve_gemma4_down_exps_scale(model, layer)?;
             let storage = check_exclusivity(model, scale_arr)?;
             let entries: Vec<(usize, u32)> = per_e.into_iter().collect();
             write_scalars_f32_inplace(scale_arr, &storage, &entries)?;

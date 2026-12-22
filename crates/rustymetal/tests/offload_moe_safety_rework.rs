@@ -492,6 +492,7 @@ fn gemma4_wsp_probe_0ulp_parity_across_rungs_0_2_3() {
                 router: mk_lin(base + 6, e, d, dev), router_scale: Array::from_slice(&vec![1.0f32; d], &[d], dev).unwrap(),
                 gate_exps, up_exps, down_exps,
                 down_exps_scale: Some(Array::from_slice(&[-0.5f32, 1.25, -2.0, 0.75], &[e], dev).unwrap()),
+                down_exps_scale_src_dtype: Dtype::F32,
                 pre_ffw_norm_2: mk_norm(d, dev), post_ffw_norm_1: mk_norm(d, dev), post_ffw_norm_2: mk_norm(d, dev),
             };
             g4_layers.push(Gemma4LayerExtra {

@@ -14,6 +14,12 @@ use std::path::{Path, PathBuf};
 /// Minimum column/row norm threshold below which norm-preserving rescaling is skipped
 /// to prevent division by zero or amplification of numerical noise.
 pub const NORM_PRESERVE_EPS: f32 = 1e-12;
+/// Minimum relative post-projection norm (`norm_new >= 0.15 * norm_orig`) required for
+/// norm-preserving rescaling, preventing 50x–250x amplification of BF16/F16 rounding noise
+/// on columns nearly collinear with the projected direction (`docs/FP_CONTRACT_ABLITERATE.md`).
+pub const NORM_PRESERVE_REL_FLOOR: f32 = 0.15;
+/// Maximum norm-preserving rescaling multiplier (`norm_orig / norm_new`).
+pub const NORM_PRESERVE_MAX_RATIO: f32 = 2.0;
 
 /// Permanent weight-projection formula.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -194,11 +200,16 @@ fn rescale_norms(w_orig: &Array, w_perp: &Array, axis: isize) -> Result<Array> {
     let norm_orig = w_orig.try_binary(w_orig, BinaryOp::Mul)?.try_sum_axes(&[axis], true)?.try_sqrt()?;
     let norm_new = w_perp.try_binary(w_perp, BinaryOp::Mul)?.try_sum_axes(&[axis], true)?.try_sqrt()?;
     let eps = Array::scalar(NORM_PRESERVE_EPS, dev)?;
+    let rel_floor = Array::scalar(NORM_PRESERVE_REL_FLOOR, dev)?;
+    let max_ratio = Array::scalar(NORM_PRESERVE_MAX_RATIO, dev)?;
     let one = Array::scalar(1.0, dev)?;
-    let safe = norm_new.try_compare(&eps, CompareOp::Gt)?;
-    let denom = Array::try_where(&safe, &norm_new, &one)?;
-    let ratio = norm_orig.try_binary(&denom, BinaryOp::Div)?;
-    let scale = Array::try_where(&safe, &ratio, &one)?;
+    let min_rel = norm_orig.try_binary(&rel_floor, BinaryOp::Mul)?;
+    let safe_abs = norm_new.try_compare(&eps, CompareOp::Gt)?;
+    let safe_rel = norm_new.try_compare(&min_rel, CompareOp::Ge)?;
+    let denom = Array::try_where(&safe_abs, &norm_new, &one)?;
+    let ratio = norm_orig.try_binary(&denom, BinaryOp::Div)?.try_minimum(&max_ratio)?;
+    let scale_abs = Array::try_where(&safe_abs, &ratio, &one)?;
+    let scale = Array::try_where(&safe_rel, &scale_abs, &one)?;
     w_perp.try_binary(&scale, BinaryOp::Mul)
 }
 

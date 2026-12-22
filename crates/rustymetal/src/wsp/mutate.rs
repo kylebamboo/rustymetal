@@ -79,6 +79,15 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
             "Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)".into(),
         ));
     }
+    if model
+        .layers
+        .iter()
+        .any(|b| matches!(&b.mlp, crate::nn::FeedForward::Moe(m) if m.sigmoid_pre_input))
+    {
+        return Err(Error::Unsupported(
+            "WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input".into(),
+        ));
+    }
     if !has_any_float_wsp_target(model) && !has_any_offloaded_moe(model) {
         return Err(Error::Unsupported(
             "WSP requires at least one float F32/F16/BF16 target tensor; all-quantized GGUF models are not supported".into(),

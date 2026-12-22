@@ -558,7 +558,13 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
                 let e = mc.num_experts;
                 let router = f32_linear(&format!("{l}.router.proj"), e, hidden_size)?;
                 let router_scale = f32_1d(&format!("{l}.router.scale"), hidden_size)?;
-                let down_exps_scale = Some(f32_1d(&format!("{l}.router.per_expert_scale"), e)?);
+                let scale_name = format!("{l}.router.per_expert_scale");
+                let scale_raw = w.get(&scale_name)?;
+                if scale_raw.shape() != [e] || !scale_raw.dtype().is_float() {
+                    return Err(Error::Format(format!("{scale_name}: expected 1-D float [{e}], got {:?} {:?}", scale_raw.shape(), scale_raw.dtype())));
+                }
+                let down_exps_scale_src_dtype = scale_raw.dtype();
+                let down_exps_scale = Some(scale_raw.try_astype(Dtype::F32)?);
                 let (gate_exps, up_exps, down_exps) = Experts::load_hf_fused_v5(w, &format!("{l}.experts"), mc)?;
                 let pre_ffw_norm_2 = norm(&format!("{l}.pre_feedforward_layernorm_2"), hidden_size)?;
                 let post_ffw_norm_1 = norm(&format!("{l}.post_feedforward_layernorm_1"), hidden_size)?;
@@ -570,6 +576,7 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
                     up_exps,
                     down_exps,
                     down_exps_scale,
+                    down_exps_scale_src_dtype,
                     pre_ffw_norm_2,
                     post_ffw_norm_1,
                     post_ffw_norm_2,
