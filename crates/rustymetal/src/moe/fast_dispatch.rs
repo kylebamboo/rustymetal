@@ -11,8 +11,9 @@ use kernels::{GatherParams, MatmulParams, THREADGROUP};
 use std::sync::Arc;
 
 pub(crate) use super::fast_route::{
-    encode_combine_sigmoid_gpu, encode_route_softmax_gpu, encode_route_v3_topk_gpu, route_fast,
-    try_fast_moe_combine_sigmoid, try_fast_moe_route_v3_topk,
+    encode_combine_sigmoid_add_gpu, encode_combine_sigmoid_gpu, encode_route_softmax_gpu,
+    encode_route_v3_topk_gpu, route_fast, try_fast_moe_combine_sigmoid,
+    try_fast_moe_combine_sigmoid_add, try_fast_moe_route_v3_topk,
 };
 pub(super) use super::fast_route::{can_fast_route_v3_sigmoid, lazy_v3_weights};
 

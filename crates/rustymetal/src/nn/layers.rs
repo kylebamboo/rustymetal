@@ -63,6 +63,37 @@ impl Linear {
         }
     }
 
+    /// `residual + self.forward_with(x, mm)`: fuses `M == 1` T1 GGUF QMV + immutable residual into
+    /// `Prim::FastGgufMatmulAdd` (strict `0-ULP` vs unfused Fast) when eligible, or silently falls
+    /// back to unfused `forward_with` + `BinaryOp::Add`.
+    pub fn forward_add_with(&self, x: &Array, residual: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+        if mm == crate::MatmulImpl::Fast
+            && crate::eval::fast_norm::fast_fusion_enabled()
+            && let Linear::Gguf { w, bias: None } = self
+            && x.dtype().is_float()
+            && x.device() == Device::Gpu
+            && w.device() == Device::Gpu
+            && residual.device() == Device::Gpu
+            && residual.dtype() == x.dtype()
+            && x.ndim() >= 2
+            && x.shape()[..x.ndim() - 1].iter().product::<usize>() == 1
+            && x.shape()[x.ndim() - 1] == w.cols()
+            && w.shape().len() == 2
+            && w.rows() > 0
+            && w.cols() > 0
+            && w.cols().is_multiple_of(32)
+            && u32::try_from(w.rows()).is_ok()
+            && u32::try_from(w.cols()).is_ok()
+            && residual.ndim() == x.ndim()
+            && residual.shape()[..x.ndim() - 1] == x.shape()[..x.ndim() - 1]
+            && residual.shape()[x.ndim() - 1] == w.rows()
+            && crate::eval::fast_quant::supports_t1_fused_gguf(w.format())
+        {
+            return x.try_fast_gguf_matmul_add(w, residual);
+        }
+        residual.try_binary(&self.forward_with(x, mm)?, crate::BinaryOp::Add)
+    }
+
     /// One layer computing all of `parts` (same input): their weight rows stacked, outputs
     /// concatenated along the last axis. Every output keeps its own FMA chain, so this is
     /// bit-identical to running the parts separately; it only makes fewer, larger
@@ -566,6 +597,16 @@ impl Mlp {
         let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
         self.down.forward_with(&Array::try_swiglu(g, u)?, mm_down)
     }
+
+    /// `residual + self.forward_down_with(x, mm, mm_down)`: fuses `down + residual` when eligible.
+    pub fn forward_down_add_with(&self, x: &Array, residual: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl) -> Result<Array> {
+        if let Some(act) = self.gate_up.try_fast_gguf_act(x, false, mm)? {
+            return self.down.forward_add_with(&act, residual, mm_down);
+        }
+        let gu = self.gate_up.forward_with(x, mm)?;
+        let [g, u] = gu.as_slice() else { return Err(Error::Internal("gate_up yields two outputs".into())) };
+        self.down.forward_add_with(&Array::try_swiglu(g, u)?, residual, mm_down)
+    }
 }
 
 /// A block's feed-forward layer: the dense MLP, or a sparse mixture of experts.
@@ -593,6 +634,15 @@ impl FeedForward {
         match self {
             FeedForward::Dense(m) => m.forward_down_with(x, mm, mm_down),
             FeedForward::Moe(m) => m.forward_down_with(x, mm, mm_down),
+        }
+    }
+
+    /// `residual + self.forward_down_with(x, mm, mm_down)`: fuses `down + residual` (dense) or
+    /// `combine + shared + residual` (V3 sigmoid MoE) when eligible.
+    pub fn forward_down_add_with(&self, x: &Array, residual: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl) -> Result<Array> {
+        match self {
+            FeedForward::Dense(m) => m.forward_down_add_with(x, residual, mm, mm_down),
+            FeedForward::Moe(m) => m.forward_down_add_with(x, residual, mm, mm_down),
         }
     }
 }

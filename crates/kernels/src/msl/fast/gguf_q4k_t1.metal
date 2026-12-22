@@ -79,16 +79,17 @@ static inline float t1_q4k_row_dot(
 
 #endif // RX_T1_Q4K_HELPERS_H
 
-template <typename T, uint NR, uint NSG>
-[[kernel]] void t1_q4k_qmv(
-    device const T*          A  [[buffer(0)]],
-    device const uint*       QS [[buffer(1)]],
-    device const uint*       MT [[buffer(2)]],
-    device T*                C  [[buffer(3)]],
-    constant T1GgufParams&   p  [[buffer(4)]],
-    uint3                    tg [[threadgroup_position_in_grid]],
-    uint                     sg_id [[simdgroup_index_in_threadgroup]],
-    uint                     lane  [[thread_index_in_simdgroup]]
+template <typename T, uint NR, uint NSG, bool ADD_RES>
+static inline void t1_q4k_qmv_body(
+    device const T*          A,
+    device const uint*       QS,
+    device const uint*       MT,
+    device T*                C,
+    device const T*          RES,
+    constant T1GgufParams&   p,
+    uint3                    tg,
+    uint                     sg_id,
+    uint                     lane
 ) {
     (void)MT;
     const uint n_base = (tg.x * NSG + sg_id) * NR;
@@ -126,8 +127,40 @@ template <typename T, uint NR, uint NSG>
     }
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
         const float s = simd_sum(acc[r]);
-        if (lane == 0u && n_base + r < p.n) C[ulong(b) * p.n + n_base + r] = t1_from_f32<T>(s);
+        if (lane == 0u && n_base + r < p.n) {
+            const ulong idx = ulong(b) * p.n + n_base + r;
+            C[idx] = ADD_RES ? t1_matmul_add_store<T>(s, RES[idx]) : t1_from_f32<T>(s);
+        }
     }
+}
+
+template <typename T, uint NR, uint NSG>
+[[kernel]] void t1_q4k_qmv(
+    device const T*          A  [[buffer(0)]],
+    device const uint*       QS [[buffer(1)]],
+    device const uint*       MT [[buffer(2)]],
+    device T*                C  [[buffer(3)]],
+    constant T1GgufParams&   p  [[buffer(4)]],
+    uint3                    tg [[threadgroup_position_in_grid]],
+    uint                     sg_id [[simdgroup_index_in_threadgroup]],
+    uint                     lane  [[thread_index_in_simdgroup]]
+) {
+    t1_q4k_qmv_body<T, NR, NSG, false>(A, QS, MT, C, A, p, tg, sg_id, lane);
+}
+
+template <typename T, uint NR, uint NSG>
+[[kernel]] void t1_q4k_qmv_add(
+    device const T*          A   [[buffer(0)]],
+    device const uint*       QS  [[buffer(1)]],
+    device const uint*       MT  [[buffer(2)]],
+    device T*                C   [[buffer(3)]],
+    constant T1GgufParams&   p   [[buffer(4)]],
+    device const T*          RES [[buffer(5)]],
+    uint3                    tg  [[threadgroup_position_in_grid]],
+    uint                     sg_id [[simdgroup_index_in_threadgroup]],
+    uint                     lane  [[thread_index_in_simdgroup]]
+) {
+    t1_q4k_qmv_body<T, NR, NSG, true>(A, QS, MT, C, RES, p, tg, sg_id, lane);
 }
 
 // Fused dense `[gate; up]` + SwiGLU (p.m == 0) | GeGLU (p.m != 0): rows `0..p.n` of the weight are
@@ -203,10 +236,19 @@ template <typename T, uint NR, uint NSG>
         device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
         constant T1GgufParams&, uint3, uint, uint);
 
+#define RX_T1_Q4K_ADD_INST(NR, NSG, DTAG, DTYPE)                                                   \
+    template [[host_name("t1_gguf_q4k_qmv_add_nr" #NR "_sg" #NSG "_" #DTAG)]]                      \
+    [[kernel]] void t1_q4k_qmv_add<DTYPE, NR, NSG>(                                                \
+        device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
+        constant T1GgufParams&, device const DTYPE*, uint3, uint, uint);
+
 #define RX_T1_Q4K_QMV_DT(NR, NSG)                                                                  \
     RX_T1_Q4K_INST(qmv, NR, NSG, f32, float)                                                       \
     RX_T1_Q4K_INST(qmv, NR, NSG, f16, half)                                                        \
-    RX_T1_Q4K_INST(qmv, NR, NSG, bf16, bfloat)
+    RX_T1_Q4K_INST(qmv, NR, NSG, bf16, bfloat)                                                     \
+    RX_T1_Q4K_ADD_INST(NR, NSG, f32, float)                                                        \
+    RX_T1_Q4K_ADD_INST(NR, NSG, f16, half)                                                         \
+    RX_T1_Q4K_ADD_INST(NR, NSG, bf16, bfloat)
 
 #define RX_T1_Q4K_ACT_DT(NR, NSG)                                                                  \
     RX_T1_Q4K_INST(act, NR, NSG, f32, float)                                                       \

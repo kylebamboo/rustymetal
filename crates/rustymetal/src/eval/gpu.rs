@@ -353,6 +353,9 @@ pub(super) fn encode_gpu(
         Prim::FastGgufAct { fmt, is_geglu } => {
             dispatches = super::fast_quant::encode_act_gpu(ctx, enc, fmt, is_geglu, node, inputs, ins, out)?;
         }
+        Prim::FastGgufMatmulAdd(fmt) => {
+            dispatches = super::fast_quant::encode_matmul_add_gpu(ctx, enc, fmt, node, inputs, ins, out)?;
+        }
         Prim::Dequantize { .. }
         | Prim::QMatmul { .. }
         | Prim::QMatmulT { .. }
@@ -563,14 +566,37 @@ pub(super) fn encode_gpu(
         Prim::FastMoeRouteSoftmax { k, norm } => {
             dispatches = crate::moe::fast_dispatch::encode_route_softmax_gpu(ctx, enc, (k, norm), node, inputs, ins, out)?;
         }
-        Prim::FastMoeCombineSigmoid { norm, scale_bits } => {
-            dispatches = crate::moe::fast_dispatch::encode_combine_sigmoid_gpu(ctx, enc, (norm, scale_bits), node, inputs, ins, out)?;
+        Prim::FastMoeCombineSigmoid { norm, scale_bits, has_sh, has_res } => {
+            if has_sh || has_res {
+                dispatches = crate::moe::fast_dispatch::encode_combine_sigmoid_add_gpu(
+                    ctx,
+                    enc,
+                    (norm, scale_bits, has_sh, has_res),
+                    node,
+                    inputs,
+                    ins,
+                    out,
+                )?;
+            } else {
+                dispatches = crate::moe::fast_dispatch::encode_combine_sigmoid_gpu(ctx, enc, (norm, scale_bits), node, inputs, ins, out)?;
+            }
         }
         Prim::MlaAttention { dv, scale_bits, offset, causal } => {
             dispatches = crate::mla::encode_mla_gpu((ctx, enc), (dv, scale_bits, offset, causal), node, inputs, ins, out, scratch)?;
         }
         Prim::FastMlaAttention { dv, scale_bits, offset, causal } => {
             dispatches = crate::mla::encode_fast_mla_gpu((ctx, enc), (dv, scale_bits, offset, causal), node, inputs, ins, out, scratch)?;
+        }
+        Prim::FastMlaKvPrep { d_c, d_r, eps_bits, traditional } => {
+            dispatches = crate::mla::encode_fast_mla_kv_prep_gpu(
+                ctx,
+                enc,
+                (d_c, d_r, eps_bits, traditional),
+                node,
+                inputs,
+                ins,
+                out,
+            )?;
         }
         Prim::FastMhcPreMix => {
             dispatches = crate::glm5::mhc_t1::encode_mhc_pre_gpu((ctx, enc), node, inputs, ins, out)?;

@@ -76,6 +76,10 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   ascending `sb`, fixed 32-lane `simd_sum`, single `t1_from_f32<T>`), with cancellation bound
   `|Δ_row| <= 8 * 2^-23 * ΣM_g` and 0-ULP schedule/batch/slice/dense-vs-MoE invariance:
   [fp-contract/fast_q4k.md](fp-contract/fast_q4k.md).
+  Fast `M == 1` GGUF matmul+residual fusion (`Prim::FastGgufMatmulAdd`, strict 0-ULP vs unfused Fast via explicit
+  `R_dt(acc)` boundary + `rx_f32_to_bf16` final BF16 store), MLA latent KV prep (`Prim::FastMlaKvPrep`), and MoE
+  sigmoid combine+shared+residual (`Prim::FastMoeCombineSigmoid` `has_sh`/`has_res`, `t1_moe_combine_sigmoid_add`,
+  strict 0-ULP vs unfused `FastMoeCombineSigmoid` + `Add`): [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_q4k_t1.metal`,

@@ -130,6 +130,10 @@ pub(crate) fn forward_hidden(
     crate::steer::check(&model.steer, ds.layers.len(), b)?;
 
     let fast = model.exec_mode == crate::ExecMode::Fast;
+    let fast_add_norm_ok = fast
+        && dev == crate::Device::Gpu
+        && b * t <= crate::array::FAST_NORM_PAIR_MAX_ROWS
+        && crate::eval::fast_norm::fast_fusion_caps().1;
     let d_k = d_nope + d_r;
     let t_kv = offset + t;
     let t_eff = offset + t / 2;
@@ -166,15 +170,35 @@ pub(crate) fn forward_hidden(
         // 2. Latent KV: c_kv = RMSNorm(kv_raw[..., :d_c]), k_pe = RoPE(kv_raw[..., d_c:]),
         //    z_new = [c_kv || k_pe] [B, 1, T, d_c + d_r].
         let kv_raw = layer.kv_a.forward_with(&h_in, mm)?;
-        let c_kv = layer
-            .kv_a_norm
-            .forward(&kv_raw.try_slice(2, 0, d_c)?)?
-            .try_reshape(&[b, 1, t, d_c])?;
-        let k_pe = kv_raw
-            .try_slice(2, d_c, d_c + d_r)?
-            .try_reshape(&[b, 1, t, d_r])?
-            .try_rope(&cos, &sin, dc.rope_traditional)?;
-        let z_new = Array::try_concatenate(&[&c_kv, &k_pe], 3)?;
+        let z_new = if crate::mla::can_fast_mla_kv_prep(
+            &kv_raw,
+            &layer.kv_a_norm.weight,
+            &cos,
+            &sin,
+            d_c,
+            d_r,
+            fast,
+        ) {
+            kv_raw.try_fast_mla_kv_prep(
+                &layer.kv_a_norm.weight,
+                &cos,
+                &sin,
+                d_c,
+                d_r,
+                layer.kv_a_norm.eps,
+                dc.rope_traditional,
+            )?
+        } else {
+            let c_kv = layer
+                .kv_a_norm
+                .forward(&kv_raw.try_slice(2, 0, d_c)?)?
+                .try_reshape(&[b, 1, t, d_c])?;
+            let k_pe = kv_raw
+                .try_slice(2, d_c, d_c + d_r)?
+                .try_reshape(&[b, 1, t, d_r])?
+                .try_rope(&cos, &sin, dc.rope_traditional)?;
+            Array::try_concatenate(&[&c_kv, &k_pe], 3)?
+        };
 
         // 3. Attention:
         //    - T1 prefill (`use_non_absorbed_prefill`): keep `KvCache::mla_kv` compressed,
@@ -250,16 +274,31 @@ pub(crate) fn forward_hidden(
             mm.matmul(&o_lat, &w_uv)?
         };
 
-        // 4. Output projection.
+        // 4. Output projection + residual + post-attention norm.
         let o_flat = o_h.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, h * d_v])?;
-        let yo = layer.o_proj.forward_with(&o_flat, mm)?;
-        x = add(&x, &yo)?;
+        let (x_next, hn) = if fast_add_norm_ok
+            && layer.post_attn_norm.weight.shape() == [c.hidden_size]
+            && (layer.post_attn_norm.weight.dtype() == x.dtype() || layer.post_attn_norm.weight.dtype() == crate::Dtype::F32)
+            && layer.post_attn_norm.weight.device() == dev
+        {
+            let yo = layer.o_proj.forward_with(&o_flat, mm)?;
+            if yo.dtype() == x.dtype() {
+                x.try_fast_add_rms_norm(&yo, &layer.post_attn_norm.weight, layer.post_attn_norm.eps)?
+            } else {
+                let s = add(&x, &yo)?;
+                let h = layer.post_attn_norm.forward(&s)?;
+                (s, h)
+            }
+        } else {
+            let s = layer.o_proj.forward_add_with(&o_flat, &x, mm)?;
+            let h = layer.post_attn_norm.forward(&s)?;
+            (s, h)
+        };
 
-        // 5. Dense or V3-routed MoE feed-forward.
-        let hn = layer.post_attn_norm.forward(&x)?;
+        // 5. Dense or V3-routed MoE feed-forward + residual.
         let _reap_blk = crate::prune::reap_collect::enter_block(i);
-        let yd = layer.mlp.forward_down_with(&hn, mm, if dc.exact_moe_down { crate::MatmulImpl::Exact } else { mm })?;
-        x = add(&x, &yd)?;
+        let down_mm = if dc.exact_moe_down { crate::MatmulImpl::Exact } else { mm };
+        x = layer.mlp.forward_down_add_with(&hn, &x_next, mm, down_mm)?;
         x = crate::steer::hook(&model.steer, i, x, offset, end as usize)?;
     }
 

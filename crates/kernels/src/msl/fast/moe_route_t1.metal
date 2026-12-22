@@ -31,6 +31,21 @@ struct T1MoeCombineSigmoidParams {
     float scale;
 };
 
+struct T1MoeCombineSigmoidAddParams {
+    uint t;
+    uint top_k;
+    uint d;
+    uint e;
+    uint l_stride;
+    uint norm_topk_prob;
+    uint has_scale;
+    float scale;
+    uint has_sh;
+    uint has_res;
+    uint _pad0;
+    uint _pad1;
+};
+
 struct T1MoeRouteSoftmaxParams {
     uint t;
     uint e;
@@ -138,27 +153,38 @@ template <typename LT>
     }
 }
 
-template <typename LT, typename T>
-[[kernel]] void t1_moe_combine_sigmoid(
-    device const T*                      Y      [[buffer(0)]],
-    device const LT*                     LOGITS [[buffer(1)]],
-    device const uint*                   IDX    [[buffer(2)]],
-    device T*                            OUT    [[buffer(3)]],
-    constant T1MoeCombineSigmoidParams&  p      [[buffer(4)]],
-    uint3                                tg     [[threadgroup_position_in_grid]],
-    uint                                 tid    [[thread_index_in_threadgroup]],
-    uint                                 lane   [[thread_index_in_simdgroup]]
+template <typename LT, typename T, bool HAS_ADD>
+static inline void t1_moe_combine_sigmoid_body(
+    device const T*                      Y,
+    device const LT*                     LOGITS,
+    device const uint*                   IDX,
+    device const T*                      SH,
+    device const T*                      RES,
+    device T*                            OUT,
+    uint                                 t,
+    uint                                 top_k,
+    uint                                 d,
+    uint                                 e,
+    uint                                 l_stride,
+    uint                                 norm_topk_prob,
+    uint                                 has_scale,
+    float                                scale,
+    uint                                 has_sh,
+    uint                                 has_res,
+    uint3                                tg,
+    uint                                 tid,
+    uint                                 lane
 ) {
     const uint row = tg.y;
-    if (row >= p.t) return;
+    if (row >= t) return;
 
-    const ulong k_base = ulong(row) * ulong(p.top_k);
-    const ulong l_base = ulong(row) * ulong(p.l_stride);
+    const ulong k_base = ulong(row) * ulong(top_k);
+    const ulong l_base = ulong(row) * ulong(l_stride);
     float s_lane = 0.0f;
     bool bad_w = false;
-    if (lane < p.top_k) {
+    if (lane < top_k) {
         const uint ex = IDX[k_base + ulong(lane)];
-        if (ex >= p.e) {
+        if (ex >= e) {
             bad_w = true;
         } else {
             const float l = t1_to_f32(LOGITS[l_base + ulong(ex)]);
@@ -171,17 +197,17 @@ template <typename LT, typename T>
     }
 
     const uint d_idx = tg.x * 256u + tid;
-    const bool active_d = (d_idx < p.d);
+    const bool active_d = (d_idx < d);
     if (simd_any(bad_w)) {
         if (active_d) {
-            OUT[ulong(row) * ulong(p.d) + ulong(d_idx)] =
+            OUT[ulong(row) * ulong(d) + ulong(d_idx)] =
                 t1_route_store_exact<T>(as_type<float>(0x7fc00000u));
         }
         return;
     }
 
     // Fixed 32-lane XOR butterfly of `sum_axes(-1)` (`reduce.metal` `rx_butterfly_sum`).
-    float tree_sum = (lane < p.top_k) ? (0.0f + s_lane) : 0.0f;
+    float tree_sum = (lane < top_k) ? (0.0f + s_lane) : 0.0f;
     tree_sum = tree_sum + simd_shuffle_xor(tree_sum, ushort(16));
     tree_sum = tree_sum + simd_shuffle_xor(tree_sum, ushort(8));
     tree_sum = tree_sum + simd_shuffle_xor(tree_sum, ushort(4));
@@ -189,29 +215,75 @@ template <typename LT, typename T>
     tree_sum = tree_sum + simd_shuffle_xor(tree_sum, ushort(1));
 
     float w_lane = s_lane;
-    if (lane < p.top_k) {
-        if (p.norm_topk_prob != 0u) {
+    if (lane < top_k) {
+        if (norm_topk_prob != 0u) {
             const float denom = tree_sum + 1e-20f;
             w_lane = w_lane / denom;
         }
-        if (p.has_scale != 0u) {
-            w_lane = w_lane * p.scale;
+        if (has_scale != 0u) {
+            w_lane = w_lane * scale;
         }
         w_lane = t1_to_f32(t1_route_store_exact<T>(w_lane));
     }
 
-    const ulong y_row_base = k_base * ulong(p.d);
+    const ulong y_row_base = k_base * ulong(d);
     float acc = 0.0f;
-    for (uint j = 0u; j < p.top_k; ++j) {
+    for (uint j = 0u; j < top_k; ++j) {
         const float wj = simd_shuffle(w_lane, ushort(j));
         if (active_d) {
-            const float yj = t1_to_f32(Y[y_row_base + ulong(j) * ulong(p.d) + ulong(d_idx)]);
+            const float yj = t1_to_f32(Y[y_row_base + ulong(j) * ulong(d) + ulong(d_idx)]);
             acc = fma(wj, yj, acc);
         }
     }
     if (active_d) {
-        OUT[ulong(row) * ulong(p.d) + ulong(d_idx)] = t1_route_store_exact<T>(acc);
+        const ulong out_idx = ulong(row) * ulong(d) + ulong(d_idx);
+        T v = t1_route_store_exact<T>(acc);
+        if (HAS_ADD) {
+            if (has_sh != 0u) {
+                v = t1_route_store_exact<T>(t1_to_f32(v) + t1_to_f32(SH[out_idx]));
+            }
+            if (has_res != 0u) {
+                v = t1_route_store_exact<T>(t1_to_f32(v) + t1_to_f32(RES[out_idx]));
+            }
+        }
+        OUT[out_idx] = v;
     }
+}
+
+template <typename LT, typename T>
+[[kernel]] void t1_moe_combine_sigmoid(
+    device const T*                      Y      [[buffer(0)]],
+    device const LT*                     LOGITS [[buffer(1)]],
+    device const uint*                   IDX    [[buffer(2)]],
+    device T*                            OUT    [[buffer(3)]],
+    constant T1MoeCombineSigmoidParams&  p      [[buffer(4)]],
+    uint3                                tg     [[threadgroup_position_in_grid]],
+    uint                                 tid    [[thread_index_in_threadgroup]],
+    uint                                 lane   [[thread_index_in_simdgroup]]
+) {
+    t1_moe_combine_sigmoid_body<LT, T, false>(
+        Y, LOGITS, IDX, Y, Y, OUT,
+        p.t, p.top_k, p.d, p.e, p.l_stride, p.norm_topk_prob, p.has_scale, p.scale,
+        0u, 0u, tg, tid, lane);
+}
+
+template <typename LT, typename T>
+[[kernel]] void t1_moe_combine_sigmoid_add(
+    device const T*                         Y      [[buffer(0)]],
+    device const LT*                        LOGITS [[buffer(1)]],
+    device const uint*                      IDX    [[buffer(2)]],
+    device const T*                         SH     [[buffer(3)]],
+    device const T*                         RES    [[buffer(4)]],
+    device T*                               OUT    [[buffer(5)]],
+    constant T1MoeCombineSigmoidAddParams&  p      [[buffer(6)]],
+    uint3                                   tg     [[threadgroup_position_in_grid]],
+    uint                                    tid    [[thread_index_in_threadgroup]],
+    uint                                    lane   [[thread_index_in_simdgroup]]
+) {
+    t1_moe_combine_sigmoid_body<LT, T, true>(
+        Y, LOGITS, IDX, SH, RES, OUT,
+        p.t, p.top_k, p.d, p.e, p.l_stride, p.norm_topk_prob, p.has_scale, p.scale,
+        p.has_sh, p.has_res, tg, tid, lane);
 }
 
 // Tier T1 fused MoE softmax top-k routing (`ExecMode::Fast`, `E <= 512`, `top_k <= 16`):
@@ -357,7 +429,12 @@ RX_T1_MOE_ROUTE_INST(bf16, bfloat)
     template [[host_name("t1_moe_combine_sigmoid_" #LTAG "_" #DTAG)]]                              \
     [[kernel]] void t1_moe_combine_sigmoid<LTYPE, DTYPE>(                                          \
         device const DTYPE*, device const LTYPE*, device const uint*, device DTYPE*,               \
-        constant T1MoeCombineSigmoidParams&, uint3, uint, uint);
+        constant T1MoeCombineSigmoidParams&, uint3, uint, uint);                                   \
+    template [[host_name("t1_moe_combine_sigmoid_add_" #LTAG "_" #DTAG)]]                          \
+    [[kernel]] void t1_moe_combine_sigmoid_add<LTYPE, DTYPE>(                                      \
+        device const DTYPE*, device const LTYPE*, device const uint*, device const DTYPE*,         \
+        device const DTYPE*, device DTYPE*, constant T1MoeCombineSigmoidAddParams&,                \
+        uint3, uint, uint);
 
 RX_T1_MOE_COMBINE_SIGMOID_INST(f32, float, f32, float)
 RX_T1_MOE_COMBINE_SIGMOID_INST(f16, half, f16, half)

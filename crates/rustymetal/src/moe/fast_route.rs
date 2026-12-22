@@ -141,7 +141,7 @@ pub(crate) fn try_fast_moe_combine_sigmoid(
         )));
     }
     Array::op(
-        Prim::FastMoeCombineSigmoid { norm, scale_bits: scale.to_bits() },
+        Prim::FastMoeCombineSigmoid { norm, scale_bits: scale.to_bits(), has_sh: false, has_res: false },
         y.dtype(),
         vec![t, d],
         y.device(),
@@ -250,6 +250,137 @@ pub(crate) fn encode_combine_sigmoid_gpu(
     enc.set_buffer(2, ins[2].buffer(), idx.offset() * idx.dtype().size());
     enc.set_buffer(3, out.buffer(), 0);
     enc.set_bytes(4, &p);
+    enc.dispatch_threadgroups(MTLSize::new(d.div_ceil(256), t, 1), MTLSize::x(256));
+    Ok(1)
+}
+
+/// Build `Prim::FastMoeCombineSigmoidAdd` (`[T, D]`, zero intermediate `w` buffer, optional immutable
+/// shared-expert `sh [T, D]` and/or residual `res [T, D]`). Strict `0-ULP` vs unfused
+/// `FastMoeCombineSigmoid` + `Add(sh)` + `Add(res)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_fast_moe_combine_sigmoid_add(
+    y: &Array,
+    logits: &Array,
+    idx: &Array,
+    sh: Option<&Array>,
+    res: Option<&Array>,
+    norm: bool,
+    scale: f32,
+) -> Result<Array> {
+    if sh.is_none() && res.is_none() {
+        return try_fast_moe_combine_sigmoid(y, logits, idx, norm, scale);
+    }
+    let (&[t, top_k, d], &[lt, e]) = (y.shape(), logits.shape()) else {
+        return Err(crate::array::invalid(format!(
+            "fast_moe_combine_sigmoid_add: expected y [T, k, D] and logits [T, E], got {:?} and {:?}",
+            y.shape(),
+            logits.shape()
+        )));
+    };
+    let ok = t > 0
+        && d > 0
+        && lt == t
+        && (1..=16).contains(&top_k)
+        && top_k <= e
+        && e <= 512
+        && y.dtype().is_float()
+        && (logits.dtype() == y.dtype() || logits.dtype() == crate::Dtype::F32)
+        && logits.device() == y.device()
+        && idx.shape() == [t, top_k]
+        && idx.dtype() == crate::Dtype::U32
+        && idx.device() == y.device()
+        && sh.is_none_or(|s| s.shape() == [t, d] && s.dtype() == y.dtype() && s.device() == y.device())
+        && res.is_none_or(|r| r.shape() == [t, d] && r.dtype() == y.dtype() && r.device() == y.device())
+        && t.checked_mul(top_k)
+            .and_then(|tk| tk.checked_mul(d))
+            .is_some_and(|sz| u32::try_from(sz).is_ok());
+    if !ok {
+        return Err(crate::array::invalid(format!(
+            "fast_moe_combine_sigmoid_add: y {:?} {:?}, logits {:?} {:?}, idx {:?} {:?}",
+            y.shape(),
+            y.dtype(),
+            logits.shape(),
+            logits.dtype(),
+            idx.shape(),
+            idx.dtype()
+        )));
+    }
+    let mut ins = vec![y.try_contiguous()?, prep_logits_rows(logits)?, idx.try_contiguous()?];
+    if let Some(s) = sh {
+        ins.push(s.try_contiguous()?);
+    }
+    if let Some(r) = res {
+        ins.push(r.try_contiguous()?);
+    }
+    Array::op(
+        Prim::FastMoeCombineSigmoid {
+            norm,
+            scale_bits: scale.to_bits(),
+            has_sh: sh.is_some(),
+            has_res: res.is_some(),
+        },
+        y.dtype(),
+        vec![t, d],
+        y.device(),
+        ins,
+    )
+}
+
+/// Encode `Prim::FastMoeCombineSigmoidAdd` on GPU via `t1_moe_combine_sigmoid_add_<lt>_<dt>`.
+pub(crate) fn encode_combine_sigmoid_add_gpu(
+    ctx: &kernels::Context,
+    enc: &crate::eval::NodeEncoder<'_>,
+    (norm, scale_bits, has_sh, has_res): (bool, u32, bool, bool),
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+) -> Result<usize> {
+    let (y, logits, idx) = (&inputs[0], &inputs[1], &inputs[2]);
+    let (&[t, top_k, d], &[_, e]) = (y.shape(), logits.shape()) else {
+        return Err(Error::Internal("FastMoeCombineSigmoidAdd invalid input shapes".into()));
+    };
+    if t == 0 || d == 0 {
+        return Ok(0);
+    }
+    let l_stride = if t <= 1 { e } else { logits.strides()[0] as usize };
+    let has_scale = f32::from_bits(scale_bits) != 1.0f32;
+    let mut p = [0u8; 48];
+    p[0..4].copy_from_slice(&(t as u32).to_ne_bytes());
+    p[4..8].copy_from_slice(&(top_k as u32).to_ne_bytes());
+    p[8..12].copy_from_slice(&(d as u32).to_ne_bytes());
+    p[12..16].copy_from_slice(&(e as u32).to_ne_bytes());
+    p[16..20].copy_from_slice(&(l_stride as u32).to_ne_bytes());
+    p[20..24].copy_from_slice(&u32::from(norm).to_ne_bytes());
+    p[24..28].copy_from_slice(&u32::from(has_scale).to_ne_bytes());
+    p[28..32].copy_from_slice(&scale_bits.to_ne_bytes());
+    p[32..36].copy_from_slice(&u32::from(has_sh).to_ne_bytes());
+    p[36..40].copy_from_slice(&u32::from(has_res).to_ne_bytes());
+    let pso = ctx.pipeline(&format!(
+        "t1_moe_combine_sigmoid_add_{}_{}",
+        logits.dtype().name(),
+        node.dtype().name()
+    ))?;
+    enc.set_pipeline(&pso);
+    enc.set_buffer(0, ins[0].buffer(), y.offset() * y.dtype().size());
+    enc.set_buffer(1, ins[1].buffer(), logits.offset() * logits.dtype().size());
+    enc.set_buffer(2, ins[2].buffer(), idx.offset() * idx.dtype().size());
+    let mut next_in = 3usize;
+    if has_sh {
+        let s = &inputs[next_in];
+        enc.set_buffer(3, ins[next_in].buffer(), s.offset() * s.dtype().size());
+        next_in += 1;
+    } else {
+        enc.set_buffer(3, ins[0].buffer(), 0);
+    }
+    if has_res {
+        let r = &inputs[next_in];
+        enc.set_buffer(4, ins[next_in].buffer(), r.offset() * r.dtype().size());
+    } else {
+        enc.set_buffer(4, ins[0].buffer(), 0);
+    }
+    enc.set_buffer(5, out.buffer(), 0);
+    enc.set_bytes(6, &p);
     enc.dispatch_threadgroups(MTLSize::new(d.div_ceil(256), t, 1), MTLSize::x(256));
     Ok(1)
 }
@@ -400,6 +531,25 @@ mod tests {
             other => panic!("expected verbatim CPU Unsupported error, got {other:?}"),
         }
 
+        let sh_cpu = Array::from_slice(&[0.25f32; 4], &[1, 4], Device::Cpu).unwrap();
+        let res_cpu = Array::from_slice(&[0.75f32; 4], &[1, 4], Device::Cpu).unwrap();
+        let comb_add_cpu = super::try_fast_moe_combine_sigmoid_add(
+            &y_cpu,
+            &logits_cpu,
+            &idx_cpu,
+            Some(&sh_cpu),
+            Some(&res_cpu),
+            true,
+            1.0,
+        )
+        .unwrap();
+        match comb_add_cpu.to_vec() {
+            Err(Error::Unsupported(msg)) => {
+                assert_eq!(msg, "FastMoeCombineSigmoid is GPU-only (ExecMode::Fast)");
+            }
+            other => panic!("expected verbatim CPU Unsupported error, got {other:?}"),
+        }
+
         let logits_gpu = Array::from_slice(&[0.1f32, 0.4, -0.2, 0.8], &[1, 4], Device::Gpu).unwrap();
         let y_gpu = Array::from_slice(&[1.0f32; 8], &[1, 2, 4], Device::Gpu).unwrap();
         let idx_gpu = Array::from_indices(&[1u32, 3], &[1, 2], Device::Gpu).unwrap();
@@ -414,6 +564,29 @@ mod tests {
         assert!(
             matches!(&err_comb, Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"),
             "unexpected combine autodiff error: {err_comb:?}"
+        );
+
+        let sh_gpu = Array::from_slice(&[0.25f32; 4], &[1, 4], Device::Gpu).unwrap();
+        let res_gpu = Array::from_slice(&[0.75f32; 4], &[1, 4], Device::Gpu).unwrap();
+        let err_comb_add = crate::grad::value_and_grad(
+            |p| {
+                super::try_fast_moe_combine_sigmoid_add(
+                    &p[0],
+                    &logits_gpu,
+                    &idx_gpu,
+                    Some(&sh_gpu),
+                    Some(&res_gpu),
+                    true,
+                    1.0,
+                )?
+                .try_sum_axes(&[0, 1], false)
+            },
+            std::slice::from_ref(&y_gpu),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err_comb_add, Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"),
+            "unexpected combine_add autodiff error: {err_comb_add:?}"
         );
 
         let err_route = crate::grad::value_and_grad(

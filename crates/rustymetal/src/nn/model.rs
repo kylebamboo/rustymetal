@@ -571,6 +571,17 @@ impl LlamaModel {
         let mut spec_lazy: Vec<Array> = Vec::new();
         let mut all_lin_lazy = true;
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
+        let fast_add_norm_ok = self.exec_mode == crate::ExecMode::Fast
+            && dev == Device::Gpu
+            && b * t <= crate::array::FAST_NORM_PAIR_MAX_ROWS
+            && crate::eval::fast_norm::fast_fusion_caps().1;
+        let can_add_norm = |x: &Array, y: &Array, norm: &RmsNorm| -> bool {
+            fast_add_norm_ok
+                && y.dtype() == x.dtype()
+                && norm.weight.shape() == [c.hidden_size]
+                && (norm.weight.dtype() == x.dtype() || norm.weight.dtype() == crate::Dtype::F32)
+                && norm.weight.device() == dev
+        };
         for i in 0..n {
             let layer = &self.layers[i % self.layers.len()];
             let lora_ad = self.active_adapter();
@@ -595,8 +606,14 @@ impl LlamaModel {
                             all_lin_lazy = false;
                         }
                     }
-                    x = add(&x, &y)?;
-                    x = add(&x, &crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?)?;
+                    let (x_next, hn) = if can_add_norm(&x, &y, &layer.post_attn_norm) {
+                        x.try_fast_add_rms_norm(&y, &layer.post_attn_norm.weight, layer.post_attn_norm.eps)?
+                    } else {
+                        let s = add(&x, &y)?;
+                        let h = layer.post_attn_norm.forward(&s)?;
+                        (s, h)
+                    };
+                    x = crate::lora::feed_forward_add(self, i, layer, &hn, &x_next)?;
                     x = steer::hook(&self.steer, i, x, offset, end as usize)?;
                     continue;
                 }
@@ -645,10 +662,25 @@ impl LlamaModel {
                 Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(crate::Dtype::F32)?)?.try_astype(o.dtype())?, crate::BinaryOp::Mul)?,
                 None => o,
             };
-            let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), self.effective_matmul())?;
-            x = add(&x, &yo)?;
-            let yd = crate::lora::feed_forward(self, i, layer, &layer.post_attn_norm.forward(&x)?)?;
-            x = add(&x, &yd)?;
+            let (x_next, hn) = if fast_add_norm_ok
+                && layer.post_attn_norm.weight.shape() == [c.hidden_size]
+                && (layer.post_attn_norm.weight.dtype() == x.dtype() || layer.post_attn_norm.weight.dtype() == crate::Dtype::F32)
+                && layer.post_attn_norm.weight.device() == dev
+            {
+                let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), self.effective_matmul())?;
+                if yo.dtype() == x.dtype() {
+                    x.try_fast_add_rms_norm(&yo, &layer.post_attn_norm.weight, layer.post_attn_norm.eps)?
+                } else {
+                    let s = add(&x, &yo)?;
+                    let h = layer.post_attn_norm.forward(&s)?;
+                    (s, h)
+                }
+            } else {
+                let s = crate::lora::linear_adapted_add(&a.o, &o, &x, lora(M::O), self.effective_matmul())?;
+                let h = layer.post_attn_norm.forward(&s)?;
+                (s, h)
+            };
+            x = crate::lora::feed_forward_add(self, i, layer, &hn, &x_next)?;
             x = steer::hook(&self.steer, i, x, offset, end as usize)?;
             if self.nanbeige.is_some_and(|nb| nb.norm_after(i)) {
                 x = self.norm.forward(&x)?;

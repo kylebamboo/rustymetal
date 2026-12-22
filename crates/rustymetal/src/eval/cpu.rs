@@ -409,6 +409,12 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::FastMoeCombineSigmoid { .. } => {
             return Err(Error::Unsupported("FastMoeCombineSigmoid is GPU-only (ExecMode::Fast)".into()));
         }
+        Prim::FastGgufMatmulAdd(_) => {
+            return Err(Error::Unsupported("FastGgufMatmulAdd is GPU-only (ExecMode::Fast)".into()));
+        }
+        Prim::FastMlaKvPrep { .. } => {
+            return Err(Error::Unsupported("FastMlaKvPrep is GPU-only (ExecMode::Fast)".into()));
+        }
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)
