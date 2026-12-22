@@ -266,6 +266,7 @@ rustymetal eval-ppl -m candidate.gguf -f wikitext-2-raw/wiki.test.raw -c 8192 --
 | `bench-prefill` | `<model> [lengths=512,2048,8192] [reps=3] [--profile] [--trace] [--timeline] [--chunk N] [--kv-dtype f16\|bf16\|f32] [--pool-gib=N]` | Prompt prefill `tok/s` across lengths, with the peak owned memory (`--timeline`: one forward's wall time split into GPU time and the idle gaps between command buffers; `--chunk N`: feed the prompt through a KV cache N tokens at a time, as `serve` does with 2048; `--profile`: GPU time per kernel class of one extra pass; `--trace`: also the 40 costliest dispatches grouped by class, primitive, shape and dtype, e.g. `80x 49 ms t1_gguf_mm FastGgufMatmul [1, 512, 260]`; `--pool-gib=N` pool cap; `BENCH_VERBOSE=1` build vs eval ms). |
 | `bench-long` | `<model> <context> [steps=32] [--window N] [--sinks S] [--quant q8\|q4] [--kv-dtype bf16\|f16\|f32] [--chunk N=2048] [--attn exact\|flash] [--matmul exact\|split-k] [--yarn F] [--f32-residual]` | End-to-end 32k–128k+ prefill + decode benchmark (`BENCH_PROFILE=1` kernel breakdown, `BENCH_PER_CHUNK=1` per-chunk timing). |
 | `peft_logits` / quality checks | `peft_logits [--cpu] <dir> <tok,...> [out.json]` · `flash_quality <model> [n=100]` · `kv_quality <dir> <txt> [tokens=4096] [...]` · `qmm_quality <mlx-dir>` | Raw logits dump for `scripts/peft_reference.py`, plus teacher-forced KLD & greedy agreement checks. |
+| `bench` | see [§9.5](#95-rustymetal-bench) | Consumer ScoreCard, throughput, optional `eval-v1` gates, and leaderboard `--share`. Distinct from `bench-decode`, `bench-prefill`, and `bench-long`. |
 | Kernel micro-benches | `bench_flash` (`BENCH_HASH=1`) · `bench_attn_stages` · `bench_kv_attention` · `bench_matvec` · `bench_qmatvec` · `bench_matmul` · `bench_gguf` · `bench_mla` (one MLA decode call, Exact vs Fast) · `bench_matrix` (one model, pp/tg matrix; driven by `scripts/bench_matrix.py`) · `phase1` | Isolated Metal kernel throughput, dispatch-rule verification, and `GPU == CPU` smoke tests. |
 
 ---
@@ -431,6 +432,8 @@ gram.solve_rhs_rows_in_place_t0(&mut rhs, d_model, 8)?; // rhs now holds Delta_W
 
 ## 9. Host diagnostics, model management & persistent configuration (`doctor`, `models`, `config`)
 
+`rustymetal status` and `rustymetal bench` are [§9.4](#94-rustymetal-status) and [§9.5](#95-rustymetal-bench).
+
 ### 9.1 `rustymetal doctor`
 
 Zero-network host and local-model health check. Reads Apple Silicon hardware & Metal limits via `preflight::probe()`, Darwin swap usage & process physical footprint via `metal::host::{swap_usage, self_vm_footprint}`, and scans local GGUF / HF Safetensors checkpoints header-only (`Gguf::open_header_only`, zero weight page faults).
@@ -524,6 +527,8 @@ rustymetal bench <model> [--ctx <N>] [--pp <N>] [--steps <N>] [--exact|--t2] [--
 | `--share` | Off (zero network I/O) | Requires `--eval`. Runs client zero-PII self-check (`bench: refused to share: PII rule "<r>" matched field "<f>"`, exit `1`), prompts TTY `[y/N]` (non-TTY without `--yes` exits `2`: `bench: --share requires interactive confirmation or explicit --yes`), and submits canonical `rustymetal-lb-v1` JSON to `https://rustymetal.org/api/v1/leaderboard` via hardened `/usr/bin/curl`. |
 | `--dry-run`, `--yes` | Off | `--dry-run` prints canonical `rustymetal-lb-v1` wire JSON with zero network I/O; `--yes` confirms `--share` non-interactively. |
 | `--json`, `--markdown` | Terminal ScoreCard-first | `--json` emits a sibling `"scorecard"` (`"scorecard_version":"scorecard-v1"`) alongside local telemetry (never included in `rustymetal-lb-v1` or `payload_sha256`). `--markdown` prints the ScoreCard table first, then raw telemetry. |
+
+**ScoreCard (`scorecard-v1`, `crates/rustymetal/src/bin/cli/scorecard.rs`).** Local presentation only. The weight class is `file_bytes / 1e9` (decimal gigabytes, not `active_bytes`): `Everyday` at `<= 6.2`, `Pro` at `<= 25.0`, `Ultra` above that. Reference anchors `(prefill tok/s, decode tok/s)` are Everyday `(450, 45)`, Pro `(250, 22)`, and Ultra `(140, 12)`. With `r = max(pp / ref_pp, 1e-6)` and `w = max(tg / ref_tg, 1e-6)`, quick mode (context under `32768`, or no positive finite 32K decode) scores `round(1000 * exp(0.375 * ln(r) + 0.625 * ln(w)))`. Full mode (`--ctx >= 32768` and `decode_long_tps` finite and `> 0`) uses `s = max(decode_long_tps / (ref_tg * 0.85), 1e-6)` and `round(1000 * exp(0.30 * ln(r) + 0.50 * ln(w) + 0.20 * ln(s)))`, and reports stamina `100 * decode_long_tps / tg`. Feel uses `turn_sec = 2000/pp + 250/tg` and `write_words_per_s = tg * 0.75`: Instant when `turn_sec < 2.5` and write `>= 90`, Snappy when `turn_sec <= 6` and write `>= 35`, Conversational when `turn_sec <= 15` and write `>= 15`, otherwise Heavy. Non-finite or non-positive prefill or decode fails with `bench: cannot compute scorecard: non-positive or non-finite throughput`. Contract: [FP_CONTRACT_EVAL.md](FP_CONTRACT_EVAL.md).
 
 ### 9.6 `rustymetal daemon` (`up`, `down`)
 

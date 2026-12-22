@@ -225,7 +225,7 @@ Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, ri
 
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustymetal::random`)
 
-Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `argsort`, `cumsum`, `top_k`/`top_p` nucleus filtering, the extended `llama.cpp`-order stateful sampler chain (penalties, DRY, Mirostat v2, `top_n_sigma`, `typical_p`, `min_p`, XTC), and sign-preserving byte-level Grammar PDA logit masking + Rank 8 forced-token batched fast-forward (`response_format`, JSON Schema, GBNF `grammar`): [fp-contract/sampling.md](fp-contract/sampling.md), [FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md), and [FP_CONTRACT_GRAMMAR_MASK.md](FP_CONTRACT_GRAMMAR_MASK.md).
+Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `argsort`, `cumsum`, `top_k`/`top_p` nucleus filtering, the extended `llama.cpp`-order stateful sampler chain (penalties, DRY, Mirostat v2, `top_n_sigma`, `typical_p`, `min_p`, XTC), and sign-preserving byte-level Grammar PDA logit masking + Rank 8 forced-token batched fast-forward (`response_format`, JSON Schema, GBNF `grammar`): [fp-contract/sampling.md](fp-contract/sampling.md), [FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md), and [FP_CONTRACT_GRAMMAR_MASK.md](FP_CONTRACT_GRAMMAR_MASK.md). `rustymetal bench --eval` gate determinism and `rustymetal-lb-v1` canonical hashing: [FP_CONTRACT_EVAL.md](FP_CONTRACT_EVAL.md).
 
 ## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustymetal::moe`)
 
