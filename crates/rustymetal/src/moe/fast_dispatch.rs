@@ -30,7 +30,8 @@ fn dispatch_bucketed(
 }
 
 /// Try to encode a bucketed T1 MoE matmul (`Prim::FastGatherMatmul` or `Prim::FastGatherGgufMatmul`)
-/// using hardware `simdgroup_matrix` (`256` threads `64x64x64` or `128` threads `32x64x32`).
+/// using coalesced bucketed QMV (`t1_moe_gguf_bucket_qmv_*`) or hardware `simdgroup_matrix`
+/// (`256` threads `64x64x64` or `128` threads `32x64x32`).
 /// Returns `Ok(true)` if encoded, or `Ok(false)` to fall back to the T2 bucketed kernel.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_encode_bucketed(
@@ -49,7 +50,7 @@ pub(super) fn try_encode_bucketed(
     max_items: usize,
     small: bool,
 ) -> Result<bool> {
-    if !ctx.caps.simdgroup_f16_f32 || p.k == 0 {
+    if p.k == 0 {
         return Ok(false);
     }
     let (variant, tg_threads) = if small { ("mm32", 128usize) } else { ("mm64", 256usize) };
@@ -72,6 +73,9 @@ pub(super) fn try_encode_bucketed(
                 dispatch_bucketed(enc, sc, ind_off, gx, n.div_ceil(8), max_items, 128);
                 return Ok(true);
             }
+            if !ctx.caps.simdgroup_f16_f32 {
+                return Ok(false);
+            }
             let kname = format!("t1_moe_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
             enc.set_pipeline(&*ctx.pipeline(&kname)?);
             enc.set_buffer(0, ins[0].buffer(), 0);
@@ -84,7 +88,7 @@ pub(super) fn try_encode_bucketed(
             dispatch_bucketed(enc, sc, ind_off, gx, n.div_ceil(64), max_items, tg_threads);
             Ok(true)
         }
-        Prim::FastGatherMatmul => {
+        Prim::FastGatherMatmul if ctx.caps.simdgroup_f16_f32 => {
             let w = &inputs[2];
             let ws = w.strides();
             (p.w_es, p.w_ns, p.w_ks, p.w_off) = (ws[0] as i64, ws[1] as i64, ws[2] as i64, w.offset() as i64);
@@ -121,8 +125,8 @@ fn use_moe_q40_il(fmt: reference::gguf::GgufFormat, p: &GatherParams, k: usize, 
 
 /// Profile-label predicate mirroring [`use_moe_q40_il`] for `Prim::FastGatherGgufMatmul(Q4_0)` and
 /// `Prim::FastGatherGgufAct { fmt: Q4_0, .. }`.
-pub(crate) fn is_moe_q40_decode(ctx: &kernels::Context, x: &Array, w: &Array) -> bool {
-    if !ctx.caps.simdgroup_f16_f32 || x.ndim() != 3 || w.ndim() < 1 {
+pub(crate) fn is_moe_q40_decode(x: &Array, w: &Array) -> bool {
+    if x.ndim() != 3 || w.ndim() < 1 {
         return false;
     }
     let (t, kk, k) = (x.shape()[0], x.shape()[1], x.shape()[2]);
@@ -155,7 +159,7 @@ pub(super) fn try_encode_qmv(
     k: usize,
     rows: usize,
 ) -> Result<bool> {
-    if !ctx.caps.simdgroup_f16_f32 || !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
+    if !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
         return Ok(false);
     }
     let (kname, cols, tg_threads) = if use_moe_q40_il(fmt, p, k, rows) {
@@ -232,7 +236,7 @@ pub(super) fn try_encode_act(
     e: usize,
     rows: usize,
 ) -> Result<Option<usize>> {
-    if !ctx.caps.simdgroup_f16_f32 || !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
+    if !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
         return Ok(None);
     }
     p.aux = u32::from(is_geglu);
@@ -301,7 +305,7 @@ pub(super) fn encode_oai(
     e: usize,
     rows: usize,
 ) -> Result<usize> {
-    if !ctx.caps.simdgroup_f16_f32 || !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
+    if !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
         return Err(Error::Unsupported("FastGatherGgufSwiGluOai requires T1 GGUF QMV support".into()));
     }
     p.aux = 2;
@@ -359,7 +363,7 @@ pub(super) fn encode_qmv_bias(
     e: usize,
     rows: usize,
 ) -> Result<usize> {
-    if !ctx.caps.simdgroup_f16_f32 || !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
+    if !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
         return Err(Error::Unsupported("FastGatherGgufMatmulBias requires T1 GGUF QMV support".into()));
     }
     p.aux = 1;
@@ -701,5 +705,42 @@ mod tests {
             matches!(&err_route, Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"),
             "unexpected route autodiff error: {err_route:?}"
         );
+    }
+
+    #[test]
+    fn is_moe_q40_decode_matches_use_moe_q40_il_and_qmv_refusal_strings() {
+        use crate::array::Prim;
+        use reference::gguf::GgufFormat;
+        let w = Array::from_slice(&[0.0f32; 8], &[8, 1, 1], Device::Cpu).unwrap();
+        let check = |x: &Array, want: bool| {
+            let (t, kk, k, st) = (x.shape()[0], x.shape()[1], x.shape()[2], x.strides());
+            let p = kernels::GatherParams {
+                x_ts: st[0] as i64, x_js: st[1] as i64, x_cs: st[2] as i64, x_off: x.offset() as i64,
+                t: t as u32, kk: kk as u32, k: k as u32, e: 8, ..Default::default()
+            };
+            let il = !super::super::use_fast_bucketed_moe(t * kk, 8)
+                && k > 0 && super::use_moe_q40_il(GgufFormat::Q4_0, &p, k, t * kk);
+            assert_eq!(super::is_moe_q40_decode(x, &w), want);
+            assert_eq!(il, want);
+        };
+        check(&Array::from_slice(&[0.0f32; 512], &[1, 8, 64], Device::Cpu).unwrap(), true);
+        check(&Array::from_slice(&[0.0f32; 1024], &[4, 4, 64], Device::Cpu).unwrap(), true);
+        check(&Array::from_slice(&[0.0f32; 2048], &[4, 8, 64], Device::Cpu).unwrap(), false);
+        check(&Array::from_slice(&[0.0f32; 130], &[1, 2, 65], Device::Cpu).unwrap().try_slice(2, 1, 65).unwrap(), false);
+        check(&Array::from_slice(&[0.0f32; 192], &[1, 4, 48], Device::Cpu).unwrap(), false);
+        check(&Array::from_slice(&[0.0f32; 512], &[1, 64, 8], Device::Cpu).unwrap().try_transpose(&[0, 2, 1]).unwrap(), false);
+        assert!(!super::is_moe_q40_decode(&Array::from_slice(&[0.0f32; 64], &[1, 64], Device::Cpu).unwrap(), &w));
+        let xg = Array::from_slice(&[0.0f32; 64], &[1, 1, 64], Device::Gpu).unwrap();
+        let ig = Array::from_indices(&[0u32], &[1, 1], Device::Gpu).unwrap();
+        let qg = Array::from_indices(&[0u32; 16], &[1, 1, 16], Device::Gpu).unwrap();
+        let bg = Array::from_slice(&[0.0f32], &[1, 1], Device::Gpu).unwrap();
+        let oai = Array::op(
+            Prim::FastGatherGgufSwiGluOai { fmt: GgufFormat::TQ2_0, alpha_bits: 1.0f32.to_bits(), limit_bits: 7.0f32.to_bits() },
+            crate::Dtype::F32, vec![1, 1, 1], Device::Gpu,
+            vec![xg.clone(), ig.clone(), qg.clone(), qg.clone(), qg.clone(), qg.clone(), bg.clone(), bg.clone()],
+        ).unwrap();
+        assert!(matches!(oai.to_vec(), Err(Error::Unsupported(m)) if m == "FastGatherGgufSwiGluOai requires T1 GGUF QMV support"));
+        let mb = Array::op(Prim::FastGatherGgufMatmulBias(GgufFormat::TQ2_0), crate::Dtype::F32, vec![1, 1, 1], Device::Gpu, vec![xg, ig, qg.clone(), qg, bg]).unwrap();
+        assert!(matches!(mb.to_vec(), Err(Error::Unsupported(m)) if m == "FastGatherGgufMatmulBias requires T1 GGUF QMV support"));
     }
 }

@@ -22,10 +22,11 @@ pub(crate) fn fast_fusion_enabled() -> bool {
     !FORCE_NO_FUSION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether this device runs the fused decode ops (`FastNormAddNorm` / `FastMoeCombineRmsNorm` /
-/// `FastGemma4PostAttnNorms`: pipelines of 1024-thread groups; `FastFlashDecodeGated`: hardware
-/// `simdgroup_matrix`, which the decode kernels need). Decided when an op is built, so no op is
-/// ever created that the encoder would refuse.
+/// Whether this device runs the fused decode ops (`.0`: `simd_sum`-only decode fusions such as
+/// `FastFlashDecodeGated`, `FastGatherGgufSwiGluOai`, and `FastGatherGgufMatmulBias`, enabled
+/// whenever a Metal context is available and `!FORCE_NO_FUSION`; `.1`: `FastNormAddNorm` /
+/// `FastAddRmsNorm` / `FastMoeCombineRmsNorm` / `FastGemma4PostAttnNorms`, requiring 1024-thread
+/// pipelines). Decided when an op is built, so no op is ever created that the encoder would refuse.
 pub(crate) fn fast_fusion_caps() -> (bool, bool) {
     static NORM_TG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if FORCE_NO_FUSION.load(std::sync::atomic::Ordering::Relaxed) {
@@ -42,7 +43,7 @@ pub(crate) fn fast_fusion_caps() -> (bool, bool) {
         .iter()
         .all(|k| ctx.pipeline(k).is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 1024))
     });
-    (ctx.caps.simdgroup_f16_f32, norm)
+    (true, norm)
 }
 
 pub(crate) fn check_norm_pair_tg(max_threads: usize) -> Result<()> {
@@ -371,6 +372,24 @@ mod tests {
                 matches!(&err, Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"),
                 "pick_h={pick_h}: unexpected grad error: {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn fast_fusion_caps_enables_simd_sum_decode_fusions_when_context_present() {
+        assert!(super::fast_fusion_enabled());
+        let (decode_cap, norm_cap) = super::fast_fusion_caps();
+        assert_eq!(decode_cap, crate::context().is_ok());
+        if let Ok(ctx) = crate::context() {
+            let want_norm = [
+                "t1_attn_norm_add_norm_f32_f32",
+                "t1_attn_add_rms_norm_f32_f32",
+                "t1_moe_combine_rms_norm_f32_f32",
+                "t1_gemma4_post_attn_norms_f32_f32",
+            ]
+            .iter()
+            .all(|k| ctx.pipeline(k).is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 1024));
+            assert_eq!(norm_cap, want_norm);
         }
     }
 }

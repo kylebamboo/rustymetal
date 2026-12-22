@@ -90,13 +90,13 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastGgufAct { .. } => "t1_gguf_qmv_act".into(),
         Prim::FastGatherMatmul => "t1_moe_mm".into(),
         Prim::FastGatherGgufMatmul(reference::gguf::GgufFormat::Q4_0)
-            if crate::moe::is_moe_q40_decode(ctx, &inputs[0], &inputs[2]) =>
+            if crate::moe::is_moe_q40_decode(&inputs[0], &inputs[2]) =>
         {
             "t1_moe_gguf_q40_qmv".into()
         }
         Prim::FastGatherGgufMatmul(_) => "t1_moe_gguf_mm".into(),
         Prim::FastGatherGgufAct { fmt: reference::gguf::GgufFormat::Q4_0, .. }
-            if crate::moe::is_moe_q40_decode(ctx, &inputs[0], &inputs[2]) =>
+            if crate::moe::is_moe_q40_decode(&inputs[0], &inputs[2]) =>
         {
             "t1_moe_gguf_q40_act".into()
         }

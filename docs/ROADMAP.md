@@ -118,7 +118,7 @@ recurrence is the only schedule; a faster prefill needs a proof of identical bit
 9. **Formats and media not done:** audio and video input and animated WebP (low, parked with the vision work in item 6).
 10. **Speculative decoding and memory:** EAGLE / DFlash drafters and locally trained drafters (low); MoE expert streaming from NVMe for models above RAM (low, large design); paged KV in `serve` stays under item 1.
 11. **Test and hygiene backlog (small, do alongside related work):**
-   - Remove remaining unnecessary `simdgroup_f16_f32` gates on other decode kernels that only use `simd_sum` (done for `fast_rel_sink.rs` alongside its D=256 `EPT = D / 32` alignment gate; K-quant huge-activation cancellation fixes/tests, Q4_0 doc cleanup, `tests/tool_formats/` split, and Nemotron string-arguments retry tests are done).
+   - Done: removed/narrowed remaining unnecessary `simdgroup_f16_f32` gates on `simd_sum`-only decode kernels (`moe/fast_dispatch.rs`, `moe/dispatch.rs`, `moe.rs::bucket_spec`, `eval/fast_quant.rs`, `eval/fast_attn.rs`, `eval/fast_norm.rs`, alongside `fast_rel_sink.rs`; genuine `simdgroup_matrix` gates kept; K-quant huge-activation cancellation fixes/tests, Q4_0 doc cleanup, `tests/tool_formats/` split, and Nemotron string-arguments retry tests are also done).
    - Nemotron real-template local check never run (24.6 GB GGUF; the shipped template is clean-room).
    - Qwen3-style idioms in the Nanbeige and MiniCPM5 synthetic templates (a possible Apache notice); Gemma 4 KV-reserve before / after not measured; radix prefix export is not trimmed.
 

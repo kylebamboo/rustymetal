@@ -328,7 +328,6 @@ pub(crate) fn encode_gpu(
     if !is_bi_window
         && (super::params::use_t1_flash_decode(tq, tk, is_q8) || small_tq_decode)
         && matches!(d, 64 | 128 | 256 | 512)
-        && (is_q8 || ctx.caps.simdgroup_f16_f32)
     {
         return encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch, false);
     }
@@ -612,8 +611,64 @@ pub(crate) fn encode_flash_decode_gated(
     out: &Storage,
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
-    if !ctx.caps.simdgroup_f16_f32 || inputs.len() != 4 || inputs[0].shape()[2] != 1 || !matches!(inputs[0].shape()[3], 64 | 128 | 256 | 512) || inputs[1].dtype() == crate::Dtype::U32 {
-        return Err(Error::Unsupported("gated decode attention needs simdgroup_f16_f32, one query row, D in {64, 128, 256, 512} and dense K/V".into()));
+    if inputs.len() != 4 || inputs[0].shape()[2] != 1 || !matches!(inputs[0].shape()[3], 64 | 128 | 256 | 512) || inputs[1].dtype() == crate::Dtype::U32 {
+        return Err(Error::Unsupported("gated decode attention needs one query row, D in {64, 128, 256, 512} and dense K/V".into()));
     }
     encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch, true)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use crate::array::{AttnMask, Prim};
+    use crate::{Array, Device, Dtype, Error};
+
+    #[test]
+    fn fast_flash_decode_gated_and_asym_refusal_strings_and_determinism() {
+        let scale_bits = 0.125f32.to_bits();
+        let mask = AttnMask::Causal { offset: 15, window: 0 };
+        let q1 = Array::from_slice(&[0.25f32; 2 * 64], &[1, 2, 1, 64], Device::Gpu).unwrap();
+        let k1 = Array::from_slice(&[0.125f32; 16 * 64], &[1, 1, 16, 64], Device::Gpu).unwrap();
+        let v1 = Array::from_slice(&[0.5f32; 16 * 64], &[1, 1, 16, 64], Device::Gpu).unwrap();
+        let g1 = Array::from_slice(&[0.3f32; 2 * 64], &[1, 1, 128], Device::Gpu).unwrap();
+
+        let want_gated_err = "gated decode attention needs one query row, D in {64, 128, 256, 512} and dense K/V";
+        let q_tq2 = Array::from_slice(&[0.25f32; 4 * 64], &[1, 2, 2, 64], Device::Gpu).unwrap();
+        let g_tq2 = Array::from_slice(&[0.3f32; 4 * 64], &[1, 2, 128], Device::Gpu).unwrap();
+        let bad_tq = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask }, Dtype::F32, vec![1, 2, 128], Device::Gpu, vec![q_tq2, k1.clone(), v1.clone(), g_tq2]).unwrap();
+        assert!(matches!(bad_tq.to_vec(), Err(Error::Unsupported(m)) if m == want_gated_err));
+
+        let q_d32 = Array::from_slice(&[0.25f32; 2 * 32], &[1, 2, 1, 32], Device::Gpu).unwrap();
+        let k_d32 = Array::from_slice(&[0.125f32; 16 * 32], &[1, 1, 16, 32], Device::Gpu).unwrap();
+        let g_d32 = Array::from_slice(&[0.3f32; 2 * 32], &[1, 1, 64], Device::Gpu).unwrap();
+        let bad_d = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask }, Dtype::F32, vec![1, 1, 64], Device::Gpu, vec![q_d32, k_d32.clone(), k_d32, g_d32]).unwrap();
+        assert!(matches!(bad_d.to_vec(), Err(Error::Unsupported(m)) if m == want_gated_err));
+
+        let k_u32 = Array::from_indices(&[0u32; 16 * 64], &[1, 1, 16, 64], Device::Gpu).unwrap();
+        let bad_u32 = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask }, Dtype::F32, vec![1, 1, 128], Device::Gpu, vec![q1.clone(), k_u32.clone(), k_u32, g1.clone()]).unwrap();
+        assert!(matches!(bad_u32.to_vec(), Err(Error::Unsupported(m)) if m == want_gated_err));
+
+        let k_unstrided = Array::from_slice(&[0.125f32; 16 * 64], &[1, 1, 64, 16], Device::Gpu).unwrap().try_transpose(&[0, 1, 3, 2]).unwrap();
+        let bad_hs = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask }, Dtype::F32, vec![1, 1, 128], Device::Gpu, vec![q1.clone(), k_unstrided, v1.clone(), g1.clone()]).unwrap();
+        assert!(matches!(bad_hs.to_vec(), Err(Error::Internal(m)) if m == "gated decode attention needs head-strided K/V (refused at op construction)"));
+
+        let q_asym_bad = Array::from_slice(&[0.1f32; 128], &[1, 1, 1, 128], Device::Gpu).unwrap();
+        let v_asym_bad = Array::from_slice(&[0.1f32; 64], &[1, 1, 1, 64], Device::Gpu).unwrap();
+        let bad_asym = Array::op(Prim::FastFlashAttention { scale_bits, mask: AttnMask::None }, Dtype::F32, vec![1, 1, 1, 64], Device::Gpu, vec![q_asym_bad.clone(), q_asym_bad, v_asym_bad]).unwrap();
+        assert!(matches!(bad_asym.to_vec(), Err(Error::Unsupported(m)) if m == "asymmetric FastFlashAttention requires simdgroup_f16_f32 and DK=192, DV=128, got DK=128, DV=64"));
+
+        let q_mis = Array::from_slice(&[0.1f32; 193], &[193], Device::Gpu).unwrap().try_slice(0, 1, 193).unwrap().try_reshape(&[1, 1, 1, 192]).unwrap();
+        let k_192 = Array::from_slice(&[0.1f32; 192], &[1, 1, 1, 192], Device::Gpu).unwrap();
+        let v_128 = Array::from_slice(&[0.1f32; 128], &[1, 1, 1, 128], Device::Gpu).unwrap();
+        let bad_align = Array::op(Prim::FastFlashAttention { scale_bits, mask: AttnMask::None }, Dtype::F32, vec![1, 1, 1, 128], Device::Gpu, vec![q_mis, k_192, v_128]).unwrap();
+        assert!(matches!(bad_align.to_vec(), Err(Error::Unsupported(m)) if m == "asymmetric FastFlashAttention requires 4-element aligned Q/K/V offsets and head strides"));
+
+        let dec1 = Array::try_fast_flash_attention(&q1, &k1, &v1, 0.125, mask).unwrap();
+        let dec2 = Array::try_fast_flash_attention(&q1, &k1, &v1, 0.125, mask).unwrap();
+        assert_eq!(dec1.to_bits().unwrap(), dec2.to_bits().unwrap());
+
+        let fg1 = Array::try_fast_flash_decode_gated(&q1, &k1, &v1, &g1, 0.125, mask).unwrap();
+        let fg2 = Array::try_fast_flash_decode_gated(&q1, &k1, &v1, &g1, 0.125, mask).unwrap();
+        assert_eq!(fg1.to_bits().unwrap(), fg2.to_bits().unwrap());
+    }
 }
