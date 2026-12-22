@@ -59,6 +59,7 @@ pub mod nn;
 mod nn_config_checks;
 pub mod optim;
 pub mod preflight;
+pub mod prune;
 pub mod qwen4;
 mod layout;
 pub mod random;

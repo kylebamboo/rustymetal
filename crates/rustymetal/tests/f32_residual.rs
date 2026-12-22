@@ -157,7 +157,7 @@ fn gguf_f32_residual_loads_native_f16_weights_and_runs_f32_residual_gpu_eq_cpu()
     std::fs::write(dir.join("tokenizer_config.json"), r#"{"bos_token":null,"eos_token":"<|im_end|>"}"#).unwrap();
 
     let gguf_path: PathBuf = dir.join("qwen2_f16.gguf");
-    convert_hf_dir(&dir, &gguf_path, &ConvertOptions { outtype: GgmlType::F16, name: None, pre_tokenizer: Some("qwen2".into()), on_tensor: None }).unwrap();
+    convert_hf_dir(&dir, &gguf_path, &ConvertOptions { outtype: GgmlType::F16, text_only: false, name: None, pre_tokenizer: Some("qwen2".into()), on_tensor: None }).unwrap();
 
     // Load default (F16 residual) vs --f32-residual on GPU and CPU
     let g_gpu = Gguf::open(&gguf_path, Device::Gpu).unwrap();

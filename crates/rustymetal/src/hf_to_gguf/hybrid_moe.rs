@@ -60,36 +60,50 @@ pub(super) enum TensorSource {
 /// Extra parsed configuration for hybrid and/or MoE architectures.
 pub(super) struct ExtraConfig {
     pub is_cond_gen: bool,
+    pub text_only: bool,
     pub hybrid: Option<HybridConfig>,
     pub full_attn_interval: usize,
     pub mrope_sections: [i32; 4],
     pub moe: Option<MoeConfig>,
 }
 
-/// Unwrap `config.json` (handling `Qwen3_5*ForConditionalGeneration`'s `text_config`), refusing
-/// quantised checkpoints and unsupported multimodal wrappers.
-pub(super) fn prepare_config(root: &Json) -> Result<(HfArch, ExtraConfig, Json)> {
-    if root.get("quantization_config").is_some() || root.get("quantization").is_some() {
+/// Unwrap `config.json` (handling `Qwen3_5*ForConditionalGeneration`'s `text_config` and
+/// `--text-only` multimodal unwrapping), refusing quantised checkpoints and unsupported wrappers.
+pub(super) fn prepare_config(root: &Json, text_only: bool) -> Result<(HfArch, ExtraConfig, Json)> {
+    let has_quant = |c: &Json| {
+        c.get("quantization_config").is_some_and(|v| !v.is_null())
+            || c.get("quantization").is_some_and(|v| !v.is_null())
+    };
+    if has_quant(root) || (text_only && root.get("text_config").is_some_and(has_quant)) {
         return Err(unsup("multimodal or quantised checkpoints"));
     }
-    let arch_str = root
-        .get("architectures")
-        .and_then(Json::as_array)
-        .and_then(|a| a.first())
-        .and_then(Json::as_str)
-        .ok_or_else(|| ferr("config.json has no architectures[0]"))?;
-    let arch = super::hf_arch(root)?;
-    let is_cond_gen = matches!(
-        arch_str,
-        "Qwen3_5ForConditionalGeneration" | "Qwen3_5MoeForConditionalGeneration"
-    );
-    let mut eff = if let Some(tc) = root.get("text_config").filter(|v| !v.is_null()) {
-        if !is_cond_gen {
-            return Err(unsup("multimodal or quantised checkpoints"));
-        }
-        tc.clone()
+    let (arch, is_cond_gen, mut eff) = if text_only
+        && root.get("text_config").is_some_and(|v| !v.is_null())
+    {
+        let promoted = crate::prune::strip_vision::promote_text_config(root)?;
+        let arch = super::hf_arch(&promoted)?;
+        (arch, true, promoted)
     } else {
-        root.clone()
+        let arch_str = root
+            .get("architectures")
+            .and_then(Json::as_array)
+            .and_then(|a| a.first())
+            .and_then(Json::as_str)
+            .ok_or_else(|| ferr("config.json has no architectures[0]"))?;
+        let arch = super::hf_arch(root)?;
+        let is_cond_gen = matches!(
+            arch_str,
+            "Qwen3_5ForConditionalGeneration" | "Qwen3_5MoeForConditionalGeneration"
+        );
+        let eff = if let Some(tc) = root.get("text_config").filter(|v| !v.is_null()) {
+            if !is_cond_gen {
+                return Err(unsup("multimodal or quantised checkpoints"));
+            }
+            tc.clone()
+        } else {
+            root.clone()
+        };
+        (arch, is_cond_gen, eff)
     };
     if let Json::Object(kv) = &mut eff {
         for inherit in ["architectures", "_name_or_path", "tie_word_embeddings"] {
@@ -150,7 +164,7 @@ pub(super) fn prepare_config(root: &Json) -> Result<(HfArch, ExtraConfig, Json)>
     };
     Ok((
         arch,
-        ExtraConfig { is_cond_gen, hybrid, full_attn_interval, mrope_sections, moe },
+        ExtraConfig { is_cond_gen, text_only, hybrid, full_attn_interval, mrope_sections, moe },
         eff,
     ))
 }
