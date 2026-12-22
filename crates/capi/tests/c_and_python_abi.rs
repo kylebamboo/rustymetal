@@ -11,7 +11,7 @@ mod common;
 #[path = "../../rustymetal/tests/support/tmp_path.rs"]
 mod tmp_path;
 
-use common::{find_or_build_cdylib, gt_f32, write_gguf};
+use common::{compile_c, find_or_build_cdylib, gt_f32, write_gguf};
 use rustymetal::gguf::{ArrayValue, Value};
 use std::path::PathBuf;
 use std::process::Command;
@@ -122,6 +122,8 @@ fn c11_header_and_python_ctypes_bindings_are_bit_exact() {
 #include <string.h>
 
 int main(void) {
+    assert(RX_CAPI_ABI_VERSION == 1u);
+    assert(rx_abi_version() == RX_CAPI_ABI_VERSION);
     assert(strcmp(rx_version(), "@VERSION@") == 0);
     assert(rx_array_eval(0) == RX_ERR_INVALID_HANDLE);
 
@@ -162,19 +164,7 @@ int main(void) {
         .replace("@VERSION@", env!("CARGO_PKG_VERSION")),
     )
     .unwrap();
-    let cc_out = Command::new("cc")
-        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
-        .arg(manifest_dir.join("include"))
-        .arg(&c_src)
-        .arg("-L")
-        .arg(dylib_dir)
-        .arg("-lrustymetal_capi")
-        .arg(format!("-Wl,-rpath,{}", dylib_dir.display()))
-        .arg("-o")
-        .arg(&c_bin)
-        .output()
-        .unwrap();
-    assert!(cc_out.status.success(), "C11 compile failed:\n{}", String::from_utf8_lossy(&cc_out.stderr));
+    let c_bin = compile_c(&manifest_dir, dylib_dir, &c_src, &c_bin);
     let c_run = Command::new(&c_bin).output().unwrap();
     assert!(c_run.status.success(), "C11 test binary failed:\n{}", String::from_utf8_lossy(&c_run.stderr));
 
@@ -183,6 +173,8 @@ int main(void) {
 import os, sys
 import rustymetal as rx
 
+assert rx.EXPECTED_ABI_VERSION == 1
+assert rx.abi_version() == 1
 assert rx.version() == "@VERSION@"
 
 # Array GPU == CPU 0-ULP parity

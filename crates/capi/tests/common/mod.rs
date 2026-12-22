@@ -185,18 +185,29 @@ pub fn write_phi4_and_lora(model: &Path, lora: &Path, seed: u64) {
 
 /// Compile `src` as strict C11 against `include/rustymetal.h`, link the cdylib, and return the binary.
 pub fn compile_c(manifest_dir: &Path, dylib_dir: &Path, src: &Path, bin: &Path) -> PathBuf {
-    let out = Command::new("cc")
-        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
+    let mut cmd = Command::new("cc");
+    cmd.args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
         .arg(manifest_dir.join("include"))
         .arg(src)
         .arg("-L")
         .arg(dylib_dir)
-        .arg("-lrustymetal_capi")
-        .arg(format!("-Wl,-rpath,{}", dylib_dir.display()))
-        .arg("-o")
-        .arg(bin)
-        .output()
-        .unwrap();
+        .arg("-lrustymetal_capi");
+    #[cfg(target_os = "macos")]
+    {
+        let bin_dir = bin.parent().unwrap();
+        let versioned_link = bin_dir.join("librustymetal_capi.0.dylib");
+        let target = dylib_dir.join("librustymetal_capi.dylib");
+        if versioned_link.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&versioned_link);
+        }
+        std::os::unix::fs::symlink(&target, &versioned_link).unwrap();
+        cmd.arg("-Wl,-rpath,@executable_path");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cmd.arg(format!("-Wl,-rpath,{}", dylib_dir.display()));
+    }
+    let out = cmd.arg("-o").arg(bin).output().unwrap();
     assert!(
         out.status.success(),
         "C11 compile failed:\n{}",

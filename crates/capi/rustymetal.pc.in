@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: rustymetal
+Description: Zero-dependency C11 ABI for RustyMetal (Apple Silicon Metal ML runtime)
+URL: https://rustymetal.org
+Version: @VERSION@
+Libs: -L${libdir} -lrustymetal_capi
+Libs.private: -framework Metal -framework Foundation -framework Accelerate
+Cflags: -I${includedir}

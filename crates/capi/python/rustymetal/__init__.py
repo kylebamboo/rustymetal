@@ -26,12 +26,16 @@ from ctypes import (
 from enum import IntEnum
 import os
 from pathlib import Path
+import platform
 import sys
 from typing import Iterable, Sequence
 
 from .wsp import WeightEditSession, WspExpertTarget, WspTarget, configure_wsp_signatures
 
+EXPECTED_ABI_VERSION = 1
+
 __all__ = [
+    "EXPECTED_ABI_VERSION",
     "RustyMetalError",
     "Device",
     "Dtype",
@@ -46,6 +50,7 @@ __all__ = [
     "LlamaModel",
     "BertModel",
     "WeightEditSession",
+    "abi_version",
     "version",
 ]
 
@@ -147,20 +152,45 @@ def _default_lib_candidates() -> list[Path]:
     pkg_dir = Path(__file__).resolve().parent
     out.append(pkg_dir / name)
     # Workspace target/{release,debug} fallback when running directly from a git checkout
-    repo_root = pkg_dir.parents[3]
-    for profile in ("release", "debug"):
-        out.append(repo_root / "target" / profile / name)
-        out.append(repo_root / "target" / profile / "deps" / name)
+    if len(pkg_dir.parents) > 3:
+        repo_root = pkg_dir.parents[3]
+        for profile in ("release", "debug"):
+            out.append(repo_root / "target" / profile / name)
+            out.append(repo_root / "target" / profile / "deps" / name)
+    # Apple Silicon Homebrew fallback prefixes; explicitly do NOT search /usr/local/lib on
+    # darwin + arm64 to avoid Rosetta x86_64 library collisions.
+    if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
+        out.append(Path("/opt/homebrew/opt/rustymetal/lib") / name)
+        out.append(Path("/opt/homebrew/lib") / name)
     return out
 
 
+def _verify_abi_version(lib: ctypes.CDLL, source: Path | str = "<unknown>") -> None:
+    fn = getattr(lib, "rx_abi_version", None)
+    if fn is None:
+        raise RuntimeError(
+            f"librustymetal_capi ABI mismatch ({source}): missing rx_abi_version symbol "
+            f"(expected ABI version {EXPECTED_ABI_VERSION})"
+        )
+    fn.argtypes = []
+    fn.restype = c_uint32
+    actual = int(fn())
+    if actual != EXPECTED_ABI_VERSION:
+        raise RuntimeError(
+            f"librustymetal_capi ABI version mismatch ({source}): "
+            f"expected ABI version {EXPECTED_ABI_VERSION}, got {actual}"
+        )
+
+
 def _bind_library() -> ctypes.CDLL:
-    for candidate in _default_lib_candidates():
+    candidates = _default_lib_candidates()
+    for candidate in candidates:
         if candidate.is_file():
             lib = ctypes.CDLL(str(candidate))
+            _verify_abi_version(lib, candidate)
             _configure_signatures(lib)
             return lib
-    searched = ", ".join(str(p) for p in _default_lib_candidates())
+    searched = ", ".join(str(p) for p in candidates)
     raise FileNotFoundError(
         f"Could not locate librustymetal_capi shared library (set RUSTYMETAL_CAPI_LIB; searched: {searched})"
     )
@@ -174,6 +204,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     u32_p = POINTER(c_uint32)
 
     specs = [
+        ("rx_abi_version", [], c_uint32),
         ("rx_version", [], c_char_p),
         ("rx_last_error", [], c_char_p),
         ("rx_clear_error", [], None),
@@ -254,6 +285,10 @@ def _check(status: int) -> None:
         raw = _lib().rx_last_error()
         msg = raw.decode("utf-8", errors="replace") if raw else "unknown error"
         raise RustyMetalError(status, msg)
+
+
+def abi_version() -> int:
+    return int(_lib().rx_abi_version())
 
 
 def version() -> str:

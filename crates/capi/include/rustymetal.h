@@ -102,7 +102,10 @@ typedef enum rx_pooling_t {
     RX_POOLING_LAST = 3
 } rx_pooling_t;
 
+#define RX_CAPI_ABI_VERSION 1u
+
 /* Version & thread-local diagnostics */
+uint32_t rx_abi_version(void);
 const char *rx_version(void);
 /* The calling thread's last error message (NUL-terminated UTF-8; "" if none). The pointer is
  * owned by the library and valid only until the next `rx_*` call on this thread (a later error or

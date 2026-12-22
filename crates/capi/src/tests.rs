@@ -10,6 +10,12 @@ fn last_err_str() -> String {
 }
 
 #[test]
+fn abi_version_matches_contract() {
+    assert_eq!(RX_CAPI_ABI_VERSION, 1);
+    assert_eq!(rx_abi_version(), RX_CAPI_ABI_VERSION);
+}
+
+#[test]
 fn handle_safety_null_guards_and_gpu_cpu_bit_parity() {
     // SAFETY: `rx_version` returns a static NUL-terminated string.
     let ver = unsafe { CStr::from_ptr(rx_version()).to_str().unwrap() };
