@@ -78,7 +78,9 @@ Adaptive depth (`generate` for the DeepSeek-family heads, single-slot `serve` st
 the first 16 verify steps draft `K`; then the depth follows the acceptance EMA (`alpha = 0.1`):
 `>= 0.45` gives `K`, `>= 0.25` gives `min(K, 2)`, `>= 0.12` gives 1, and below that no drafting
 except a one-token probe every 32 undrafted tokens (`mtp::MTP_REPROBE_INTERVAL`), so acceptance
-can recover. `serve`'s Qwen4 batched (`B >= 2`) depth uses stricter tiers but the same probe. `serve` details (n-gram lookup on undrafted steps, prefix reuse) are in
+can recover. `serve`'s batched (`B >= 2`) depth uses stricter tiers but the same probe; DeepSeek2 and
+Glm5Next verify in the same ragged batched pass (`deepseek2/batch_decode.rs`, `glm5/batch_decode.rs`)
+with per-slot drafts. `serve` details (n-gram lookup on undrafted steps, prefix reuse) are in
 [SERVE_REFERENCE.md](SERVE_REFERENCE.md#speculative-decoding).
 
 `serve --mtp-p-min P` (default `0.0`, off; per-model `mtp_draft_p_min`) stops an MTP draft
@@ -88,8 +90,9 @@ same graph as `--draft-model`'s `--draft-p-min`); the comparison is strict, so a
 `P` stays, and a NaN row (all `-inf`, a `+inf`, or NaN) does not stop the draft. Grammar-forced
 tokens have no logits and stay. `P` is in `[0, 1]` (anything else is refused at startup). `0.0`
 skips the probability path, so drafts are identical to not passing it. It applies to the
-single-slot MTP path (Qwen4, DeepSeek2 and GLM-5 heads, through `mtp::pick_draft_token_with_arrays`);
-the batched Qwen4 `B >= 2` path (`Qwen4MtpHead::propose_draft_batch`) does not read it.
+single-slot MTP path (Qwen4, DeepSeek2 and GLM-5 heads, through `mtp::pick_draft_token_with_arrays`)
+and the per-slot DeepSeek2 / Glm5Next drafts of a batched `B >= 2` chunk; the batched Qwen4 `B >= 2`
+path (`Qwen4MtpHead::propose_draft_batch`) does not read it.
 
 ## Flash attention (opt-in)
 
