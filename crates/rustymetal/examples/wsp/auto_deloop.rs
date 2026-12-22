@@ -6,7 +6,7 @@
 use super::common::{
     Budget, bounded_positions, eval_kl_and_nlls, eval_mean_nll, export_edited_outputs,
     extract_router_sparse, is_gguf_path, load_wsp_model, mean_nonsink_head_mass_t0, mean_vec_f64,
-    physical_num_layers, resolve_target_and_top_cols,
+    physical_num_layers, resolve_target_and_top_cols, select_target_layer,
 };
 use super::inkling2_driver::{build_inkling2_candidates, sweep_inkling2_candidates};
 use super::{AutoDeloopArgs, EditKind, TargetKind};
@@ -128,7 +128,7 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
         let pos_seq = &base_rollouts[pos_span.rollout_idx].tokens;
         let neg_pos = bounded_positions(neg_span.start, neg_span.end);
         let pos_pos = bounded_positions(pos_span.start, pos_span.end);
-        let target_layer = num_layers / 2;
+        let target_layer = select_target_layer(&model, eff_target);
 
         if model.inkling2.is_some() {
             if let Some((base_accum, candidates)) = build_inkling2_candidates(

@@ -218,6 +218,7 @@ pub(crate) fn create_session_for_model(
         .lock
         .write()
         .map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
+    rustymetal::wsp::check_wsp_supported(&guard)?;
     if guard.inkling2.is_some() {
         let _ = rustymetal::wsp::detach_mapped_float_wsp_targets(&mut guard)?;
     }

@@ -502,6 +502,13 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   2. `pulled[c] = R_f64(d_res[c] * g[c])`
   3. `d_eff = normalize_f64(&pulled)` (`g == 0` contributes `0.0`; `g < 0` flips sign; all-zero
      or non-finite `pulled` fails closed with `"direction vector must be finite and non-zero"`).
+- Causal lag taps `taps[0..K-2]` bleed pre-conv perturbations into future positions `t+1..t+K-1`
+  outside this same-token cotangent and are verified end-to-end by full-sequence KL/NLL guards.
+- In `WeightEditSession` basis projection (`project_candidate`, `commit_direction`) on Inkling 2,
+  two-pass MGS runs under the `g^2`-weighted inner product `g_dot(a, b, g) = sum((g[c]*a[c])*(g[c]*b[c]))`
+  (zero FMA, zeroing `g[c] == 0` channels) and returns the Euclidean-normalized residual vector so
+  `d_prot^T (g * u_hat) = 0` and sequential `u_1^T u_2 = 0` hold after `EditOp` applies
+  `effective_dir_f64` once.
 
 ### 9.3 Signed Multi-Pass Locator (`locate_columns_multipass_t0`, `locate_down_proj_columns_looped`)
 

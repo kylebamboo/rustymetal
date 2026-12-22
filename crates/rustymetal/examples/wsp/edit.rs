@@ -8,6 +8,7 @@ use super::common::{
     Budget, bounded_positions, effective_vocab_size, eval_kl_and_nlls, eval_mean_nll,
     export_edited_outputs, extract_router_sparse, is_gguf_path, load_wsp_model,
     mean_nonsink_head_mass_t0, mean_vec_f64, physical_num_layers, resolve_target_and_top_cols,
+    select_target_layer,
 };
 use super::inkling2_driver::{
     build_inkling2_candidates, seed_inkling2_protect, sweep_inkling2_candidates,
@@ -131,7 +132,7 @@ pub fn run(args: &EditArgs) -> Result<()> {
     };
 
     let mut budget = Budget::new(args.budget);
-    let target_layer = num_layers / 2;
+    let target_layer = select_target_layer(&model, eff_target);
 
     let ref_rec = &args.contrastive_records[0];
     let kl_anchor = ref_rec.pos_span.0.min(ref_rec.neg_span.0);

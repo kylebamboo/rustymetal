@@ -620,6 +620,7 @@ pub fn replay_edits_json(
     for (idx, entry) in parsed_ops.iter().enumerate() {
         check_op_target_in_model(model, src_names.as_ref(), idx, entry)?;
     }
+    super::mutate::check_wsp_supported(model)?;
     if model.inkling2.is_some() {
         let _ = super::mutate::detach_mapped_float_wsp_targets(model)?;
     }

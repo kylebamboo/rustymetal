@@ -11,9 +11,9 @@ use rustymetal::inkling2::{
 use rustymetal::nn::Linear;
 use rustymetal::wsp::{
     ColumnTarget, DEFAULT_MAX_ROUTER_TV, EditOp, ExpertTarget, PassSlotInput, RouterDriftConfig,
-    WeightEditSession, detach_mapped_float_wsp_targets, locate_columns_differential_t0,
-    locate_columns_multipass_t0, locate_down_proj_columns, moe_router_drift_t0,
-    save_patched_gguf_cow,
+    TensorTarget, WeightEditSession, detach_mapped_float_wsp_targets,
+    locate_columns_differential_t0, locate_columns_multipass_t0, locate_down_proj_columns,
+    moe_router_drift_t0, save_patched_gguf_cow,
 };
 use rustymetal::{Array, Device, Dtype, Error};
 use std::path::Path;
@@ -501,4 +501,111 @@ fn write_nvfp4_scale_ink2_gguf(path: &Path) {
         w.write_tensor(bytes).unwrap();
     }
     w.finish().unwrap();
+}
+
+#[test]
+fn pullback_space_mgs_protected_sequential_orthogonality_and_rollback() {
+    let _shared = super::GLOBAL_COUNTERS_LOCK.read().unwrap();
+    let dir = TmpPath::dir("wsp-ink2", "pullback-mgs");
+    let path = dir.join("ink2_mgs.gguf");
+    let mut opts = Ink2FixtureOpts::small_mixed();
+    opts.float_ty = GgmlType::F32;
+    opts.quant_non_targets = false;
+    let d = opts.d;
+    // Strongly non-uniform attn_post_conv tap_last on layer 1, including a zero-gain channel
+    // (tap = -1.0 -> g = 0.0) and mixed positive/negative gains (g = 1 + tap).
+    let pattern = [2.5f32, -0.5, -1.0, 0.75, -2.25, 1.25, -0.25, 3.0];
+    let tap_last: Vec<f32> = (0..d).map(|c| pattern[c % pattern.len()]).collect();
+    let g: Vec<f64> = tap_last.iter().map(|&t| 1.0_f64 + f64::from(t)).collect();
+    opts.custom_attn_post_conv_last_tap = Some((1, tap_last));
+    write_ink2_gguf(&path, &opts);
+
+    let mut model = Gguf::open(&path, Device::Cpu).unwrap().load_model().unwrap();
+    let _ = detach_mapped_float_wsp_targets(&mut model).unwrap();
+
+    let mut session = WeightEditSession::new(&model).unwrap();
+    let d_prot: Vec<f64> = (0..d)
+        .map(|i| (((i as f64) * 1.13 + 0.3).sin()) * 0.8 + 0.1)
+        .collect();
+    session.seed_protected_ffn_direction(1, &d_prot).unwrap();
+
+    // Helper: emulate EditOp::ProjectColumns single pullback on Vec<f32> direction -> unit u_hat.
+    let pull_unit = |dir_f64: &[f64]| -> Vec<f64> {
+        let dir_f32: Vec<f32> = dir_f64.iter().map(|&x| x as f32).collect();
+        let pulled: Vec<f64> = dir_f32
+            .iter()
+            .zip(&g)
+            .map(|(&x, &gi)| f64::from(x) * gi)
+            .collect();
+        let n = pulled.iter().map(|&x| x * x).sum::<f64>().sqrt();
+        assert!(n > 0.0 && n.is_finite());
+        pulled.into_iter().map(|x| x / n).collect()
+    };
+    let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(&x, &y)| x * y).sum() };
+
+    let d_raw_1: Vec<f64> = (0..d)
+        .map(|i| (((i as f64) * 0.71 + 0.5).cos()) * 1.2 + 0.25)
+        .collect();
+    let d_raw_2: Vec<f64> = (0..d)
+        .map(|i| (((i as f64) * 1.91 - 0.2).sin()) * 1.1 - 0.15)
+        .collect();
+
+    session.snapshot();
+    let dir_1 = session.commit_direction(1, TensorTarget::AttnOut, &d_raw_1).unwrap();
+    let u_1 = pull_unit(&dir_1);
+    let prot_leak_1: f64 = d_prot
+        .iter()
+        .zip(&g)
+        .zip(&u_1)
+        .map(|((&p, &gi), &u)| p * (gi * u))
+        .sum();
+    assert!(
+        prot_leak_1.abs() < 1e-6,
+        "edit 1 must satisfy |d_prot^T (g * u_1)| < 1e-6, got {prot_leak_1}"
+    );
+    assert_eq!(dir_1[2], 0.0, "zero-gain channel (tap=-1.0) must be zeroed");
+
+    // Prospective project_candidate on d_raw_2 must match commit_direction 0-ULP and satisfy both
+    // protected orthogonality and edit-2 sequential orthogonality |u_1^T u_2| < 1e-6.
+    let proj_2 = session.project_candidate(1, TensorTarget::AttnOut, &d_raw_2).unwrap();
+    let dir_2 = session.commit_direction(1, TensorTarget::AttnOut, &d_raw_2).unwrap();
+    assert_eq!(
+        proj_2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        dir_2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        "project_candidate must match commit_direction 0-ULP"
+    );
+    let u_2 = pull_unit(&dir_2);
+    let prot_leak_2: f64 = d_prot
+        .iter()
+        .zip(&g)
+        .zip(&u_2)
+        .map(|((&p, &gi), &u)| p * (gi * u))
+        .sum();
+    assert!(
+        prot_leak_2.abs() < 1e-6,
+        "edit 2 must satisfy |d_prot^T (g * u_2)| < 1e-6, got {prot_leak_2}"
+    );
+    let seq_dot = dot(&u_1, &u_2);
+    assert!(
+        seq_dot.abs() < 1e-6,
+        "edit 2 must satisfy |u_1^T u_2| < 1e-6, got {seq_dot}"
+    );
+
+    // Collinear candidate (d_raw_1 again) must fail closed while committed.
+    let err = session
+        .project_candidate(1, TensorTarget::AttnOut, &d_raw_1)
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref s) if s.contains("collinear with basis")),
+        "expected collinear rejection, got {err:?}"
+    );
+
+    // LIFO rollback unwinds both committed directions; re-committing d_raw_1 succeeds with identical bits.
+    session.rollback(&mut model).unwrap();
+    let dir_1_again = session.commit_direction(1, TensorTarget::AttnOut, &d_raw_1).unwrap();
+    assert_eq!(
+        dir_1_again.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        dir_1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        "LIFO rollback must restore Inkling 2 committed basis exactly"
+    );
 }
