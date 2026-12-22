@@ -67,7 +67,7 @@ route identically to **`ExecMode::Exact`** (the bit-exact T2 contract below).
   changed bits (not tier) for contexts under 256 tokens; Exact and `--cpu` did not.
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
-  `gguf_policies_t1.metal`, `gguf_mm_t1.metal`, `moe_mm_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
+  `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `moe_mm_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
   `flash_decode_t1.metal`, `decode_pv_splitk_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
@@ -255,8 +255,8 @@ and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE chec
 `erf_f32`/`gelu_erf_f32` (and `tanh` GELU for GGUF `bert`), pooling/Matryoshka/L2-norm, and HF/GGUF WordPiece tokenizers:
 [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); RoBERTa, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma and
 T5 encoders, bidirectional sliding-window attention, and Unigram tokenizers: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
-[FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). NVMe SSD PLE/Engram lookup streaming (`--offload`, `--ple`/`--shard`/`--engram`, `F8_E4M3` lookup widening, `EngramContextCursor`, segmented 2Q hot-row cache, and 0-ULP placement parity):
-[FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md).
+[FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). NVMe SSD offload (`--offload`, `--ple`/`--shard`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`; PLE/Engram streaming, Rung 2/3 MoE slot pool, and Slice 3 speculative router lookahead):
+[FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) (§6 MoE placement, §7 lookahead). The numerical statements live in that file.
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
 

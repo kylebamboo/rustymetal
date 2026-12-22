@@ -4,8 +4,9 @@
 
 - `crates/metal`: the Metal FFI boundary (one of only two FFI crates allowed `unsafe`, alongside
   `crates/capi`). It has a private Objective-C runtime module, plus safe RAII wrappers: device, queue,
-  bounds-checked buffers (zero-copy included), runtime MSL compilation, pipelines, encoders, and sysctl
-  queries.
+  bounds-checked buffers (zero-copy included), runtime MSL compilation, pipelines, encoders, sysctl
+  queries, and `host` (`swap_usage`, `self_vm_footprint` / `self_phys_footprint`, `pid_rusage`,
+  `signal_term_verified`).
 - `crates/reference`: the spec. `ops` (GPU-semantics f32 primitives), owned transcendentals, fixed-tree
   reductions, quantisation formats, random numbers, sorting.
 - `crates/kernels`: MSL twins of the reference, a pipeline cache, contract probes, and the `fpcheck`
