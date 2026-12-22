@@ -4,6 +4,7 @@
 //! - `tokenizer.ggml.model = "llama"` (`VOCAB_TYPE_SPM`, score-based priority-queue BPE with
 //!   optional `add_space_prefix`, matching the GGUF reference's SPM tokenizer).
 
+use crate::json::Json;
 use crate::{Error, Result};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
@@ -141,7 +142,102 @@ fn byte_tables(
     Ok((hex_byte_ids, id_to_raw_byte))
 }
 
+fn parse_hf_merge_pair(mj: &Json) -> Result<(&str, &str)> {
+    let (a, b) = match mj {
+        Json::String(s) => {
+            let mut it = s.split(' ');
+            match (it.next(), it.next(), it.next()) {
+                (Some(a), Some(b), None) => (a, b),
+                _ => return Err(Error::Format(format!("tokenizer.json: merge {s:?}"))),
+            }
+        }
+        Json::Array(p) => match p.as_slice() {
+            [Json::String(a), Json::String(b)] => (a.as_str(), b.as_str()),
+            _ => return Err(Error::Format(format!("tokenizer.json: merge {}", mj.to_json()))),
+        },
+        _ => return Err(Error::Format(format!("tokenizer.json: merge {}", mj.to_json()))),
+    };
+    if a.is_empty() || b.is_empty() {
+        return Err(Error::Format(format!(
+            "tokenizer.json: merge has empty part ({a:?}, {b:?})"
+        )));
+    }
+    Ok((a, b))
+}
+
 impl SpmBpe {
+    pub(super) fn from_hf_gemma4(
+        vocab: &HashMap<String, u32>,
+        merges_json: &[Json],
+    ) -> Result<SpmBpe> {
+        let mut id_map: FastU64Map<(u32, u32)> = FastU64Map::with_capacity_and_hasher(
+            merges_json.len(),
+            BuildHasherDefault::default(),
+        );
+        let mut all_in_vocab = true;
+        let mut joined = String::new();
+        for (rank, mj) in merges_json.iter().enumerate() {
+            let rank = u32::try_from(rank)
+                .map_err(|_| Error::Format("tokenizer.json: merge rank exceeds u32".into()))?;
+            let (a, b) = parse_hf_merge_pair(mj)?;
+            if all_in_vocab {
+                joined.clear();
+                joined.push_str(a);
+                joined.push_str(b);
+                if let (Some(&lid), Some(&rid), Some(&mid)) =
+                    (vocab.get(a), vocab.get(b), vocab.get(joined.as_str()))
+                    && lid != NO_ID
+                    && rid != NO_ID
+                    && mid != NO_ID
+                {
+                    if id_map.insert(pair_key(lid, rid), (rank, mid)).is_some() {
+                        return Err(Error::Format(format!(
+                            "tokenizer.json: duplicate merge {a:?} {b:?}"
+                        )));
+                    }
+                } else {
+                    all_in_vocab = false;
+                    id_map.clear();
+                    id_map.shrink_to_fit();
+                }
+            }
+        }
+        let (id_merges, str_merges) = if all_in_vocab {
+            (Some(id_map), HashMap::new())
+        } else {
+            let mut sm = HashMap::with_capacity(merges_json.len());
+            for (rank, mj) in merges_json.iter().enumerate() {
+                let rank = u32::try_from(rank)
+                    .map_err(|_| Error::Format("tokenizer.json: merge rank exceeds u32".into()))?;
+                let (a, b) = parse_hf_merge_pair(mj)?;
+                if a.contains(' ') || b.contains(' ') {
+                    return Err(Error::Format(format!(
+                        "tokenizer.json: fallback merge part contains space ({a:?}, {b:?})"
+                    )));
+                }
+                if sm.insert(format!("{a} {b}"), rank).is_some() {
+                    return Err(Error::Format(format!(
+                        "tokenizer.json: duplicate merge {a:?} {b:?}"
+                    )));
+                }
+            }
+            (None, sm)
+        };
+        let mut hex_byte_ids = [None; 256];
+        let mut id_to_raw_byte = HashMap::new();
+        for (b, slot) in hex_byte_ids.iter_mut().enumerate() {
+            if let Some(&id) = vocab.get(&format!("<0x{b:02X}>")) {
+                *slot = Some(id);
+                id_to_raw_byte.insert(id, b as u8);
+            }
+        }
+        Ok(SpmBpe {
+            rules: SpmRules::Gemma4 { id_merges, str_merges },
+            hex_byte_ids,
+            id_to_raw_byte,
+        })
+    }
+
     pub(super) fn from_gguf(
         tokens: &[String],
         types: &[i32],
