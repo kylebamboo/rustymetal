@@ -61,7 +61,7 @@ fn kv_quantize_and_dequantize_match_the_reference() {
     let _g = serial();
     let mut r = Rng::new(1);
     for dt in DTS {
-        for q in [KvQuant { bits: 8, group: 64 }, KvQuant { bits: 8, group: 32 }, KvQuant { bits: 4, group: 64 }, KvQuant { bits: 4, group: 32 }] {
+        for q in [KvQuant::affine(8, 64), KvQuant::affine(8, 32), KvQuant::affine(4, 64), KvQuant::affine(4, 32)] {
             let (rows, d) = (12, 128);
             let x = tricky_rows(&mut r, rows, d, dt);
             let want: Vec<u32> = (0..rows).flat_map(|i| reference::kvcache::quantize_row(&x[i * d..(i + 1) * d], q, dt)).collect();
@@ -210,7 +210,7 @@ fn kv_attention_equals_the_visible_set_oracle_at_every_boundary() {
     for (s, w, ch) in [(0usize, 0usize, 0usize), (0, 5, 1), (3, 5, 2), (4, 7, 3), (2, 300, 4), (300, 20, 1)] {
         let ring = if w == 0 { 0 } else { w + ch };
         for dt in DTS {
-            for quant in [None, Some(KvQuant { bits: 8, group: 32 }), Some(KvQuant::Q8), Some(KvQuant::Q4)] {
+            for quant in [None, Some(KvQuant::affine(8, 32)), Some(KvQuant::Q8), Some(KvQuant::Q4)] {
                 let c = Case { s, w, ring, quant, dt, ..base };
                 // decode rows at every boundary: S, W, S + W, the ring's end, many wraps
                 let mut ps: Vec<usize> = vec![0, 1, 2];
@@ -361,7 +361,7 @@ fn quantised_attention_is_attention_over_the_dequantised_copy() {
     let _g = serial();
     let mut r = Rng::new(5);
     for dt in DTS {
-        for q8 in [KvQuant::Q8, KvQuant { bits: 8, group: 32 }, KvQuant::Q4] {
+        for q8 in [KvQuant::Q8, KvQuant::affine(8, 32), KvQuant::Q4] {
             let (h, hkv, d, n) = (4, 2, 128, 777);
             let x: Vec<f32> = (0..2 * hkv * n * d).map(|_| r.uniform(-2.0, 2.0)).collect();
             let qv: Vec<f32> = (0..h * d).map(|_| r.uniform(-2.0, 2.0)).collect();

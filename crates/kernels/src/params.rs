@@ -62,6 +62,10 @@ impl Bytes {
         v.iter().for_each(|x| self.0.extend_from_slice(&x.to_ne_bytes()));
         self
     }
+    fn u64s(mut self, v: &[u64]) -> Self {
+        v.iter().for_each(|x| self.0.extend_from_slice(&x.to_ne_bytes()));
+        self
+    }
     fn u32s(mut self, v: &[u32]) -> Self {
         v.iter().for_each(|x| self.0.extend_from_slice(&x.to_ne_bytes()));
         self
@@ -541,5 +545,124 @@ impl MlaAttnParams {
                 self.scale_bits,
             ])
             .0
+    }
+}
+
+/// Tier T2 exact Block-H64 Stage-1 TurboQuant KV-cache parameters. Mirrors `RxKvTq4Params` in
+/// `kv_tq4.metal` (`docs/FP_CONTRACT_TQ4.md`). All `u64` (`ulong`) strides come first (no padding).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct KvTq4Params {
+    pub qs_hs: u64,
+    pub meta_hs: u64,
+    pub k_q8_hs: u64,
+    pub src_hs: u64,
+    pub b: u32,
+    pub h: u32,
+    pub hkv: u32,
+    pub tq: u32,
+    pub d: u32,
+    pub offset: u32,
+    pub tk: u32,
+    pub i0: u32,
+    pub c: u32,
+    pub r0: u32,
+    pub kv_source_layer: u32,
+    pub is_v: u32,
+    pub inverse: u32,
+    pub num_blocks: u32,
+    pub block_size: u32,
+    pub max_blocks: u32,
+    pub start_pos: u32,
+    pub n_write_blks: u32,
+    pub k_q8_row_len: u32,
+    pub group: u32,
+    pub scale: f32,
+    pub _pad: u32,
+}
+
+impl KvTq4Params {
+    pub const MSL_SIZE: usize = 120;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .u64s(&[self.qs_hs, self.meta_hs, self.k_q8_hs, self.src_hs])
+            .u32s(&[
+                self.b,
+                self.h,
+                self.hkv,
+                self.tq,
+                self.d,
+                self.offset,
+                self.tk,
+                self.i0,
+                self.c,
+                self.r0,
+                self.kv_source_layer,
+                self.is_v,
+                self.inverse,
+                self.num_blocks,
+                self.block_size,
+                self.max_blocks,
+                self.start_pos,
+                self.n_write_blks,
+                self.k_q8_row_len,
+                self.group,
+            ])
+            .0;
+        b.extend_from_slice(&self.scale.to_ne_bytes());
+        Bytes(b).u32s(&[self._pad]).0
+    }
+}
+
+/// Tier T1 fast Split-K FlashDecode parameters for Block-H64 Stage-1 TurboQuant (`Tq4` & `TqK8V4`).
+/// Mirrors `T1Tq4DecodeParams` in `fast/flash_decode_tq4_t1.metal`. All `u64` strides come first;
+/// buffer element offsets are bound via Metal `set_buffer` byte offsets to keep uniform regs minimal.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct T1Tq4DecodeParams {
+    pub qs_hs: u64,
+    pub meta_hs: u64,
+    pub k_q8_hs: u64,
+    pub b: u32,
+    pub h: u32,
+    pub hkv: u32,
+    pub tq: u32,
+    pub tk: u32,
+    pub d: u32,
+    pub offset: u32,
+    pub causal: u32,
+    pub splits: u32,
+    pub kv_source_layer: u32,
+    pub k_q8_row_words: u32,
+    pub k_q8_group_shift: u32,
+    pub num_blocks: u32,
+    pub block_size: u32,
+    pub max_blocks: u32,
+    pub scale: f32,
+}
+
+impl T1Tq4DecodeParams {
+    pub const MSL_SIZE: usize = 88;
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Bytes(Vec::with_capacity(Self::MSL_SIZE))
+            .u64s(&[self.qs_hs, self.meta_hs, self.k_q8_hs])
+            .u32s(&[
+                self.b,
+                self.h,
+                self.hkv,
+                self.tq,
+                self.tk,
+                self.d,
+                self.offset,
+                self.causal,
+                self.splits,
+                self.kv_source_layer,
+                self.k_q8_row_words,
+                self.k_q8_group_shift,
+                self.num_blocks,
+                self.block_size,
+                self.max_blocks,
+            ])
+            .0;
+        b.extend_from_slice(&self.scale.to_ne_bytes());
+        b
     }
 }

@@ -176,7 +176,11 @@ fn mode(kv: &KvCacheConfig) -> String {
         None => "full".into(),
     };
     if let Some(q) = kv.quant {
-        s += &format!(" q{}", q.bits);
+        match q {
+            rustymetal::kvcache::KvQuant::Affine { bits, .. } => s += &format!(" q{bits}"),
+            rustymetal::kvcache::KvQuant::Tq4 => s += " tq4",
+            rustymetal::kvcache::KvQuant::TqK8V4 => s += " tq-k8v4",
+        }
     }
     if let Some(dt) = kv.store_dtype {
         s += &format!(" kv {}", dt.name());

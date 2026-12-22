@@ -160,7 +160,11 @@ fn describe(mode: &Mode) -> String {
         None => "full".into(),
     };
     if let Some(q) = kv.quant {
-        s += &format!(" q{}", q.bits);
+        match q {
+            rustymetal::kvcache::KvQuant::Affine { bits, .. } => s += &format!(" q{bits}"),
+            rustymetal::kvcache::KvQuant::Tq4 => s += " tq4",
+            rustymetal::kvcache::KvQuant::TqK8V4 => s += " tq-k8v4",
+        }
     }
     s += &format!(", chunk {}", kv.prefill_chunk.map_or("default".into(), |c| c.to_string()));
     if mode.attn == AttnImpl::Flash {

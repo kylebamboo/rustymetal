@@ -14,90 +14,9 @@ mod generated;
 mod params;
 pub mod probe;
 use archive::{open_pipeline_archive, schedule_background_archive_flush};
+pub use domains::{PRELUDE, SOURCES};
 pub use generated::{CacheEntry, ENV_RETRY_EVALS, Environment, GeneratedStats, GeneratedStatus};
-pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvPagedParams, KvParams, Mamba2Params, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, MlaAttnParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams};
-
-pub const PRELUDE: &str = include_str!("msl/prelude.metal");
-pub(crate) const FAST_PRELUDE: &str = include_str!("msl/fast/prelude_t1.metal");
-
-/// Isolated Tier T1 fast shader sources (`msl/fast/*.metal`). Never included in `SOURCES`,
-/// `full_source()`, or `generated_source()`.
-pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
-    ("dense_matmul_t1.metal", include_str!("msl/fast/dense_matmul_t1.metal")),
-    ("dense_mv_t1.metal", include_str!("msl/fast/dense_mv_t1.metal")),
-    ("gguf_policies_t1.metal", include_str!("msl/fast/gguf_policies_t1.metal")),
-    ("gguf_iq3_t1.metal", include_str!("msl/fast/gguf_iq3_t1.metal")),
-    ("gguf_iq2_t1.metal", include_str!("msl/fast/gguf_iq2_t1.metal")),
-    ("gguf_iq2s_t1.metal", include_str!("msl/fast/gguf_iq2s_t1.metal")),
-    ("gguf_fp4_t1.metal", include_str!("msl/fast/gguf_fp4_t1.metal")),
-    ("gguf_lowbit_t1.metal", include_str!("msl/fast/gguf_lowbit_t1.metal")),
-    ("gguf_deq_tile_t1.metal", include_str!("msl/fast/gguf_deq_tile_t1.metal")),
-    ("gguf_mm_t1.metal", include_str!("msl/fast/gguf_mm_t1.metal")),
-    ("gguf_qmv_t1.metal", include_str!("msl/fast/gguf_qmv_t1.metal")),
-    ("gguf_q4k_t1.metal", include_str!("msl/fast/gguf_q4k_t1.metal")),
-    ("gguf_q5k_t1.metal", include_str!("msl/fast/gguf_q5k_t1.metal")),
-    ("gguf_q6k_t1.metal", include_str!("msl/fast/gguf_q6k_t1.metal")),
-    ("gguf_q40_t1.metal", include_str!("msl/fast/gguf_q40_t1.metal")),
-    ("moe_mm_t1.metal", include_str!("msl/fast/moe_mm_t1.metal")),
-    ("moe_qmv_t1.metal", include_str!("msl/fast/moe_qmv_t1.metal")),
-    ("moe_bucket_qmv_t1.metal", include_str!("msl/fast/moe_bucket_qmv_t1.metal")),
-    ("moe_q40_t1.metal", include_str!("msl/fast/moe_q40_t1.metal")),
-    ("moe_q4k_t1.metal", include_str!("msl/fast/moe_q4k_t1.metal")),
-    ("moe_route_t1.metal", include_str!("msl/fast/moe_route_t1.metal")),
-    ("flash_attn_t1.metal", include_str!("msl/fast/flash_attn_t1.metal")),
-    ("flash_attn_wide_t1.metal", include_str!("msl/fast/flash_attn_wide_t1.metal")),
-    ("flash_attn_mla_t1.metal", include_str!("msl/fast/flash_attn_mla_t1.metal")),
-    ("flash_decode_t1.metal", include_str!("msl/fast/flash_decode_t1.metal")),
-    ("decode_pv_splitk_t1.metal", include_str!("msl/fast/decode_pv_splitk_t1.metal")),
-    ("qsa_attn_t1.metal", include_str!("msl/fast/qsa_attn_t1.metal")),
-    ("rel_sink_attn_t1.metal", include_str!("msl/fast/rel_sink_attn_t1.metal")),
-    ("rel_sink_decode_row_t1.metal", include_str!("msl/fast/rel_sink_decode_row_t1.metal")),
-    ("shortconv_t1.metal", include_str!("msl/fast/shortconv_t1.metal")),
-    ("norm_t1.metal", include_str!("msl/fast/norm_t1.metal")),
-    ("mla_attn_t1.metal", include_str!("msl/fast/mla_attn_t1.metal")),
-    ("mla_prefill_t1.metal", include_str!("msl/fast/mla_prefill_t1.metal")),
-    ("mla_decode_mm_t1.metal", include_str!("msl/fast/mla_decode_mm_t1.metal")),
-    ("mhc_t1.metal", include_str!("msl/fast/mhc_t1.metal")),
-    ("kda_t1.metal", include_str!("msl/fast/kda_t1.metal")),
-];
-
-/// Op library sources (concatenated after the prelude into one MTLLibrary).
-pub const SOURCES: &[(&str, &str)] = &[
-    ("dtype.metal", include_str!("msl/dtype.metal")),
-    ("math.metal", include_str!("msl/math.metal")),
-    ("reduce.metal", include_str!("msl/reduce.metal")),
-    ("norm.metal", include_str!("msl/norm.metal")),
-    ("matmul.metal", include_str!("msl/matmul.metal")),
-    ("matvec.metal", include_str!("msl/matvec.metal")),
-    ("rope.metal", include_str!("msl/rope.metal")),
-    ("attention.metal", include_str!("msl/attention.metal")),
-    ("flash_attention.metal", include_str!("msl/flash_attention.metal")),
-    ("flash_attention_prefill.metal", include_str!("msl/flash_attention_prefill.metal")),
-    ("quant.metal", include_str!("msl/quant.metal")),
-    ("gguf.metal", include_str!("msl/gguf.metal")),
-    ("gguf_qmv.metal", include_str!("msl/gguf_qmv.metal")),
-    ("elementwise.metal", include_str!("msl/elementwise.metal")),
-    ("random.metal", include_str!("msl/random.metal")),
-    ("sort.metal", include_str!("msl/sort.metal")),
-    ("moe.metal", include_str!("msl/moe.metal")),
-    ("moe_grad.metal", include_str!("msl/moe_grad.metal")),
-    ("gguf_moe.metal", include_str!("msl/gguf_moe.metal")),
-    ("gguf_iq3.metal", include_str!("msl/gguf_iq3.metal")),
-    ("gguf_iq2.metal", include_str!("msl/gguf_iq2.metal")),
-    ("gguf_iq2s.metal", include_str!("msl/gguf_iq2s.metal")),
-    ("gguf_fp4.metal", include_str!("msl/gguf_fp4.metal")),
-    ("gguf_iq1.metal", include_str!("msl/gguf_iq1.metal")),
-    ("linear_attention.metal", include_str!("msl/linear_attention.metal")),
-    ("gdn_decode.metal", include_str!("msl/gdn_decode.metal")),
-    ("linear_attention_grad.metal", include_str!("msl/linear_attention_grad.metal")),
-    ("mamba2.metal", include_str!("msl/mamba2.metal")),
-    ("kvcache.metal", include_str!("msl/kvcache.metal")),
-    ("qsa_select.metal", include_str!("msl/qsa_select.metal")),
-    ("qsa_attention.metal", include_str!("msl/qsa_attention.metal")),
-    ("rel_sink_attention.metal", include_str!("msl/rel_sink_attention.metal")),
-    ("mla_attention.metal", include_str!("msl/mla_attention.metal")),
-    ("probe.metal", include_str!("msl/probe.metal")),
-];
+pub use params::{AttnParams, FlashParams, GatherParams, GdrParams, KvPagedParams, KvParams, KvTq4Params, Mamba2Params, Layout1, Layout2, Layout3, MAX_DIMS, MatmulParams, MlaAttnParams, QsaAttnParams, QsaSelectParams, RelSinkAttnParams, T1Tq4DecodeParams};
 
 pub fn full_source() -> String {
     source_of(|_| true)
@@ -694,6 +613,8 @@ mod tests {
             (Domain::FastAttn, "t1_attn_flash_prefill_d64_f32"),
             (Domain::MlaAttn, "mla_scores_f32"),
             (Domain::FastGlm5, "t1_mhc_pre_mix_f32"),
+            (Domain::Tq4Kv, "kv_tq4_encode_f32"),
+            (Domain::FastTq4, "t1_tq4_flash_decode_d64_f32"),
         ];
         assert_eq!(probes.len(), domains::NUM_DOMAINS);
         let ctx1 = Context::new().unwrap();

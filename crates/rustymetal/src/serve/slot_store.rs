@@ -149,7 +149,14 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
         c.vocab_size,
         c.rope_theta,
         act.name(),
-        kv.quant.map_or_else(|| "none".to_string(), |q| format!("q{}g{}", q.bits, q.group)),
+        kv.quant.map_or_else(
+            || "none".to_string(),
+            |q| match q {
+                crate::kvcache::KvQuant::Affine { bits, group } => format!("q{bits}g{group}"),
+                crate::kvcache::KvQuant::Tq4 => "tq4".to_string(),
+                crate::kvcache::KvQuant::TqK8V4 => "tq-k8v4".to_string(),
+            },
+        ),
         kv.store_dt(act).name(),
         kv.window,
         // only when set, so the fingerprints of every other model are unchanged

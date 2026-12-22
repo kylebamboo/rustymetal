@@ -40,3 +40,4 @@ pub mod rope;
 pub mod sampler;
 mod sampler_sparse;
 pub mod sort;
+pub mod tq4;

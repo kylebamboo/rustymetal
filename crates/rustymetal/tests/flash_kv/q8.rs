@@ -41,7 +41,7 @@ pub(super) struct Q8 {
 
 pub(super) fn fill_q8(c: &Case, group: u32, p0: usize, tq: usize, seed: u64, edit: impl Fn(usize, usize, &mut [f32])) -> Q8 {
     let mut r = Rng::new(seed);
-    let qz = KvQuant { bits: 8, group };
+    let qz = KvQuant::affine(8, group);
     let rows = p0 + tq + 5;
     let mut store = |which: usize| -> Vec<Vec<Vec<u32>>> {
         (0..c.hkv)
@@ -82,7 +82,7 @@ pub(super) fn q8_oracle(c: &Case, group: u32, x: &Q8, p0: usize, tq: usize, deq:
 
 pub(super) fn q8_flash(c: &Case, group: u32, x: &Q8, p0: usize, tq: usize, dev: Device) -> Vec<u32> {
     let q = Array::from_slice(&x.q, &[1, c.h, tq, c.d], dev).unwrap().astype(c.dt);
-    let qz = Some(KvQuant { bits: 8, group });
+    let qz = Some(KvQuant::affine(8, group));
     Array::try_kv_attention_with(&q, &q8_store(&x.k, dev), &q8_store(&x.v, dev), scale_of(c), p0 as u32, c.lay, qz, AttnImpl::Flash).unwrap().to_bits().unwrap()
 }
 
@@ -107,7 +107,7 @@ fn flash_q8_is_flash_over_the_dequantised_rows() {
                 for dev in [Device::Gpu, Device::Cpu] {
                     let got = q8_flash(&c, group, &x, p0, tq, dev);
                     assert!(got == want, "{dev:?} != oracle: {c:?} G {group} p0 {p0} tq {tq}");
-                    let qz = KvQuant { bits: 8, group };
+                    let qz = KvQuant::affine(8, group);
                     let deq = |st: &[Vec<Vec<u32>>]| Array::try_kv_dequantize(&q8_store(st, dev), d, qz, dt).unwrap().try_slice(2, 0, p0 + tq).unwrap();
                     let q = Array::from_slice(&x.q, &[1, h, tq, d], dev).unwrap().astype(dt);
                     let then = Array::flash_attention(&q, &deq(&x.k), &deq(&x.v), scale_of(&c), AttnMask::Causal { offset: p0 as u32, window: 0 });

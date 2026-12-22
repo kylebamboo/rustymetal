@@ -53,7 +53,8 @@ fn main() -> Result<()> {
             "--new" => new = val().parse().unwrap_or_else(|_| usage()),
             "--group" => {
                 let g = val().parse().unwrap_or_else(|_| usage());
-                mode.quant = Some(KvQuant { group: g, ..mode.quant.unwrap_or(KvQuant::Q8) });
+                let bits = mode.quant.and_then(|q| q.affine_params()).map_or(8, |(b, _)| b);
+                mode.quant = Some(KvQuant::affine(bits, g));
             }
             _ => pos.push(a.clone()),
         }

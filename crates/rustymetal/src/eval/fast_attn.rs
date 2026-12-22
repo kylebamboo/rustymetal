@@ -199,7 +199,7 @@ fn encode_flash_decode(
     let direct_out = !gated && splits == 1;
 
     let (row_words, group, dec_kname) = if is_q8 {
-        let grp = crate::kvcache::KvQuant::Q8.group;
+        let grp = crate::kvcache::KvQuant::Q8.affine_params().map_or(64, |(_, g)| g);
         (
             ks[3] as u32,
             grp,

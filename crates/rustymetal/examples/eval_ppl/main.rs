@@ -353,7 +353,7 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
                     if cfg.window.is_some() && cfg.quant.is_some() {
                         return Err(Error::Unsupported("flash attention does not combine a KV window with KV quantisation".into()));
                     }
-                    if cfg.quant.is_some_and(|q| q.bits != 8) {
+                    if cfg.quant.is_some_and(|q| q.affine_params().is_none_or(|(bits, _)| bits != 8)) {
                         return Err(Error::Unsupported("flash attention needs an 8-bit KV cache; 4-bit is an experiment".into()));
                     }
                 }

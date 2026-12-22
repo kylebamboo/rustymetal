@@ -93,7 +93,7 @@ pub struct LinearBlob {
 pub fn kv_quant_tag(cfg: &KvCacheConfig) -> u8 {
     let q = match cfg.quant {
         None => 0u8,
-        Some(q) => match (q.bits, q.group) {
+        Some(super::KvQuant::Affine { bits, group }) => match (bits, group) {
             (8, 64) => 1,
             (8, 32) => 2,
             (4, 64) => 3,
@@ -102,6 +102,8 @@ pub fn kv_quant_tag(cfg: &KvCacheConfig) -> u8 {
             (4, _) => 6,
             _ => 7,
         },
+        Some(super::KvQuant::Tq4) => 8,
+        Some(super::KvQuant::TqK8V4) => 9,
     };
     let dt = match cfg.store_dtype {
         None => 0u8,
