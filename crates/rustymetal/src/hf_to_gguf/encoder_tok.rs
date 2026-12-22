@@ -472,6 +472,9 @@ pub(super) fn unigram_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: &J
     let unk = unk.ok_or_else(|| ferr("Unigram unk_id is outside the vocabulary"))?;
     let mut bos = None;
     let mut eos = None;
+    let mut sep = None;
+    let mut pad = None;
+    let mut mask = None;
     let (mut add_bos, mut add_eos) = (false, false);
     if let Some(pp) = tj.get("post_processor").filter(|p| !p.is_null()) {
         let (pre, suf) = wordpiece_affixes(pp)?;
@@ -482,18 +485,36 @@ pub(super) fn unigram_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: &J
         eos = suf.first().copied();
         add_bos = bos.is_some();
         add_eos = eos.is_some();
+        if add_bos && add_eos {
+            sep = eos;
+        }
     }
     // `add_bos_token` / `add_eos_token` come from the post-processor in tokenizer.json.
+    fill_id(&mut bos, tc_token(tc.as_ref(), "cls_token").as_deref().and_then(find));
     fill_id(&mut bos, tc_token(tc.as_ref(), "bos_token").as_deref().and_then(find));
     fill_id(&mut bos, cfg_token_id(cfg, "bos_token_id"));
     fill_id(&mut eos, tc_token(tc.as_ref(), "eos_token").as_deref().and_then(find));
     fill_id(&mut eos, cfg_token_id(cfg, "eos_token_id"));
+    fill_id(&mut eos, tc_token(tc.as_ref(), "sep_token").as_deref().and_then(find));
+    fill_id(&mut sep, tc_token(tc.as_ref(), "sep_token").as_deref().and_then(find));
+    fill_id(&mut sep, cfg_token_id(cfg, "sep_token_id"));
+    fill_id(&mut pad, tc_token(tc.as_ref(), "pad_token").as_deref().and_then(find));
+    fill_id(&mut pad, cfg_token_id(cfg, "pad_token_id"));
+    fill_id(&mut mask, tc_token(tc.as_ref(), "mask_token").as_deref().and_then(find));
+    for id in [bos, eos, sep, pad, mask].into_iter().flatten() {
+        if (id as usize) >= tokens.len() {
+            return Err(ferr(format!("token id {id} is outside the Unigram vocabulary")));
+        }
+    }
+    let special_control = |id: u32| {
+        bos == Some(id) || eos == Some(id) || sep == Some(id) || pad == Some(id) || mask == Some(id)
+    };
     let mut types = vec![TY_NORMAL; tokens.len()];
     for i in 0..tokens.len() {
         let id = i as u32;
         types[i] = if id == unk {
             TY_UNKNOWN
-        } else if added.iter().any(|a| a.id == id && a.special) || bos == Some(id) || eos == Some(id) {
+        } else if added.iter().any(|a| a.id == id && a.special) || special_control(id) {
             TY_CONTROL
         } else if added.iter().any(|a| a.id == id) {
             TY_USER
@@ -526,6 +547,15 @@ pub(super) fn unigram_metadata(dir: &Path, tj: &Json, vocab_size: usize, cfg: &J
     }
     if let Some(id) = eos {
         md.push(("tokenizer.ggml.eos_token_id".into(), Value::U32(id)));
+    }
+    if let Some(id) = sep {
+        md.push(("tokenizer.ggml.seperator_token_id".into(), Value::U32(id)));
+    }
+    if let Some(id) = pad {
+        md.push(("tokenizer.ggml.padding_token_id".into(), Value::U32(id)));
+    }
+    if let Some(id) = mask {
+        md.push(("tokenizer.ggml.mask_token_id".into(), Value::U32(id)));
     }
     Ok(md)
 }

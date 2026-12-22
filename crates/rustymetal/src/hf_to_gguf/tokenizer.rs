@@ -232,12 +232,12 @@ pub(super) fn tokenizer_metadata(dir: &Path, arch: HfArch, vocab_size: usize, cf
         ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(tokens))),
         ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(types))),
     ];
-    md.extend(special_vocab(dir, &tj, &added, cfg)?);
+    md.extend(special_vocab(dir, &tj, &added, cfg, arch)?);
     Ok(md)
 }
 
 /// `gguf.SpecialVocab(dir, load_merges=True).add_to_gguf()` for byte-level BPE tokenizers.
-fn special_vocab(dir: &Path, tj: &Json, added: &[AddedTok], cfg: &Json) -> Result<Vec<(String, Value)>> {
+fn special_vocab(dir: &Path, tj: &Json, added: &[AddedTok], cfg: &Json, arch: HfArch) -> Result<Vec<(String, Value)>> {
     const TYPES: [&str; 7] = ["bos", "eos", "unk", "sep", "pad", "cls", "mask"];
     let mut md = vec![];
     // merges: strings as-is; pairs joined by a space, spaces inside a part as U+0120
@@ -272,9 +272,12 @@ fn special_vocab(dir: &Path, tj: &Json, added: &[AddedTok], cfg: &Json) -> Resul
     };
     let special_bos = tc_str(&tc, "bos_token");
     let special_eos = tc_str(&tc, "eos_token");
-    if tc_str(&tc, "cls_token").is_some() || tc_str(&tc, "sep_token").is_some() {
+    let special_cls = tc_str(&tc, "cls_token");
+    let special_sep = tc_str(&tc, "sep_token");
+    if !arch.is_encoder() && (special_cls.is_some() || special_sep.is_some()) {
         return Err(unsup("cls_token / sep_token in tokenizer_config.json"));
     }
+    let (mut pp_bos, mut pp_eos, mut pp_sep): (Option<u64>, Option<u64>, Option<u64>) = (None, None, None);
     if let Some(pp) = tj.get("post_processor").filter(|p| !p.is_null()) {
         let procs: Vec<&Json> = match pp.get("processors").and_then(Json::as_array) {
             Some(a) => a.iter().collect(),
@@ -286,23 +289,39 @@ fn special_vocab(dir: &Path, tj: &Json, added: &[AddedTok], cfg: &Json) -> Resul
                     set_add(&mut add_special, "bos", false, false);
                     set_add(&mut add_special, "eos", false, false);
                 }
+                Some("BertProcessing" | "RobertaProcessing") if arch.is_encoder() => {
+                    let id_of = |key: &str| -> Result<u64> {
+                        let arr = p.get(key).and_then(Json::as_array).ok_or_else(|| ferr(format!("post_processor {key} missing")))?;
+                        arr.get(1).and_then(Json::as_u64).ok_or_else(|| ferr(format!("post_processor {key} id")))
+                    };
+                    let cls_id = id_of("cls")?;
+                    let sep_id = id_of("sep")?;
+                    pp_bos = Some(cls_id);
+                    pp_eos = Some(sep_id);
+                    pp_sep = Some(sep_id);
+                    set_add(&mut add_special, "bos", true, true);
+                    set_add(&mut add_special, "eos", true, true);
+                    set_add(&mut add_special, "sep", true, true);
+                }
                 Some("TemplateProcessing") => {
                     let single = p.get("single").and_then(Json::as_array).unwrap_or(&[]);
                     let pair = p.get("pair").and_then(Json::as_array).unwrap_or(&[]);
                     let sid = |e: &Json| e.get("SpecialToken").and_then(|s| s.get("id")).and_then(Json::as_str).map(str::to_string);
                     let seqid = |e: &Json| e.get("Sequence").and_then(|s| s.get("id")).and_then(Json::as_str).map(str::to_string);
+                    let eff_bos = if arch.is_encoder() { special_bos.as_ref().or(special_cls.as_ref()) } else { special_bos.as_ref() };
+                    let eff_eos = if arch.is_encoder() { special_eos.as_ref().or(special_sep.as_ref()) } else { special_eos.as_ref() };
                     let (mut first, mut last) = (None, None);
                     if single.len() > 1 {
                         first = sid(&single[0]);
                         if let Some(f) = &first {
-                            if tc.is_none() || Some(f) != special_bos.as_ref() {
+                            if tc.is_none() || Some(f) != eff_bos {
                                 return Err(unsup(format!("TemplateProcessing leading token {f:?} is not the tokenizer_config bos_token")));
                             }
                             set_add(&mut add_special, "bos", true, true);
                         }
                         last = sid(&single[single.len() - 1]);
                         if let Some(l) = &last {
-                            if tc.is_none() || Some(l) != special_eos.as_ref() {
+                            if tc.is_none() || Some(l) != eff_eos {
                                 return Err(unsup(format!("TemplateProcessing trailing token {l:?} is not the tokenizer_config eos_token")));
                             }
                             set_add(&mut add_special, "eos", true, true);
@@ -318,16 +337,16 @@ fn special_vocab(dir: &Path, tj: &Json, added: &[AddedTok], cfg: &Json) -> Resul
                             if a.as_deref() == Some("A") && b.as_deref() == Some("B") && !mid.is_empty() {
                                 // A [sep] [eos] B: a separator only if it is the eos (no sep token here)
                                 let mut add_sep = false;
-                                if sid(&mid[0]).is_some_and(|e| Some(&e) == special_eos.as_ref()) && last.is_none() {
+                                if sid(&mid[0]).is_some_and(|e| Some(&e) == eff_eos) && last.is_none() {
                                     add_sep = true;
                                 }
-                                if mid.len() == 2 && sid(&mid[1]).is_some_and(|e| Some(&e) == special_eos.as_ref()) {
+                                if mid.len() == 2 && sid(&mid[1]).is_some_and(|e| Some(&e) == eff_eos) {
                                     add_sep = true;
                                 }
-                                if add_sep {
+                                if add_sep && !arch.is_encoder() {
                                     return Err(unsup("a TemplateProcessing pair separator"));
                                 }
-                                set_add(&mut add_special, "sep", false, true);
+                                set_add(&mut add_special, "sep", add_sep, true);
                             }
                         }
                     }
@@ -344,6 +363,9 @@ fn special_vocab(dir: &Path, tj: &Json, added: &[AddedTok], cfg: &Json) -> Resul
             ids.push((typ.to_string(), id));
         }
     };
+    set_id("bos", pp_bos);
+    set_id("eos", pp_eos);
+    set_id("sep", pp_sep);
     let (mut chat_template, mut clean_spaces) = (None, None);
     if let Some(tcj) = tc.take() {
         let jinja = dir.join("chat_template.jinja");
@@ -379,6 +401,20 @@ fn special_vocab(dir: &Path, tj: &Json, added: &[AddedTok], cfg: &Json) -> Resul
         let v = cfg.get(&format!("{typ}_token_id")).filter(|v| !v.is_null());
         // a list (e.g. several eos ids) is ignored, as the converter ignores non-ints
         set_id(typ, v.and_then(Json::as_u64));
+    }
+    if arch.is_encoder() {
+        let cls_id = ids.iter().find(|(t, _)| t == "cls").map(|(_, id)| *id);
+        let sep_id = ids.iter().find(|(t, _)| t == "sep").map(|(_, id)| *id);
+        if let Some(id) = cls_id
+            && !ids.iter().any(|(t, _)| t == "bos")
+        {
+            ids.push(("bos".to_string(), id));
+        }
+        if let Some(id) = sep_id
+            && !ids.iter().any(|(t, _)| t == "eos")
+        {
+            ids.push(("eos".to_string(), id));
+        }
     }
     for (typ, id) in ids {
         let key = match typ.as_str() {

@@ -42,6 +42,9 @@ use crate::safetensors::SafeTensors;
 use crate::{Device, Error, Result};
 use std::path::{Path, PathBuf};
 
+mod encoder;
+mod encoder_st;
+mod encoder_tensors;
 mod encoder_tok;
 mod hybrid_moe;
 mod metadata;
@@ -74,6 +77,11 @@ pub enum HfArch {
     Qwen35Moe,
     /// Mistral Small 4 (DeepSeek MLA + fused experts), converted by `mistral4`.
     Mistral4,
+    Bert,
+    Roberta,
+    NomicBert,
+    T5Encoder,
+    GemmaEmbedding,
 }
 
 impl HfArch {
@@ -88,7 +96,24 @@ impl HfArch {
             HfArch::Qwen35 => "qwen35",
             HfArch::Qwen35Moe => "qwen35moe",
             HfArch::Mistral4 => "mistral4",
+            HfArch::Bert => "bert",
+            HfArch::Roberta => "roberta",
+            HfArch::NomicBert => "nomic-bert",
+            HfArch::T5Encoder => "t5encoder",
+            HfArch::GemmaEmbedding => "gemma-embedding",
         }
+    }
+
+    /// Whether the architecture is a bidirectional encoder.
+    pub fn is_encoder(self) -> bool {
+        matches!(
+            self,
+            HfArch::Bert
+                | HfArch::Roberta
+                | HfArch::NomicBert
+                | HfArch::T5Encoder
+                | HfArch::GemmaEmbedding
+        )
     }
 
     /// Whether the architecture uses sparse MoE feed-forward layers.
@@ -103,7 +128,14 @@ impl HfArch {
 
     /// Whether full-attention layers carry per-head `q_norm` / `k_norm`.
     pub fn has_qk_norm(self) -> bool {
-        matches!(self, HfArch::Qwen3 | HfArch::Qwen3Moe | HfArch::Qwen35 | HfArch::Qwen35Moe)
+        matches!(
+            self,
+            HfArch::Qwen3
+                | HfArch::Qwen3Moe
+                | HfArch::Qwen35
+                | HfArch::Qwen35Moe
+                | HfArch::GemmaEmbedding
+        )
     }
 }
 
@@ -175,8 +207,12 @@ fn read_json_opt(path: &Path) -> Result<Option<Json>> {
     if path.is_file() { read_json(path).map(Some) } else { Ok(None) }
 }
 
-/// The architecture of `config.json` (`architectures[0]`).
+/// The architecture of `config.json` (`architectures[0]`, with `model_type` fallback for
+/// supported bidirectional encoders when `architectures` is omitted).
 pub fn hf_arch(cfg: &Json) -> Result<HfArch> {
+    if let Some(enc) = encoder::detect_encoder_arch(cfg)? {
+        return Ok(enc);
+    }
     let a = cfg.get("architectures").and_then(Json::as_array).and_then(|a| a.first()).and_then(Json::as_str).ok_or_else(|| ferr("config.json has no architectures[0]"))?;
     match a {
         "LlamaForCausalLM" => Ok(HfArch::Llama),
@@ -187,7 +223,7 @@ pub fn hf_arch(cfg: &Json) -> Result<HfArch> {
         "Qwen3_5ForCausalLM" | "Qwen3_5ForConditionalGeneration" => Ok(HfArch::Qwen35),
         "Qwen3_5MoeForCausalLM" | "Qwen3_5MoeForConditionalGeneration" => Ok(HfArch::Qwen35Moe),
         _ => Err(unsup(format!(
-            "architecture {a:?} (supported: LlamaForCausalLM, Qwen2ForCausalLM, Qwen3ForCausalLM, Qwen2MoeForCausalLM, Qwen3MoeForCausalLM, Qwen3_5[Moe]ForCausalLM/ForConditionalGeneration)"
+            "architecture {a:?} (supported: LlamaForCausalLM, Qwen2ForCausalLM, Qwen3ForCausalLM, Qwen2MoeForCausalLM, Qwen3MoeForCausalLM, Qwen3_5[Moe]ForCausalLM/ForConditionalGeneration, BertModel, RobertaModel, XLMRobertaModel, NomicBertModel, T5EncoderModel, Gemma3TextModel)"
         ))),
     }
 }
@@ -341,7 +377,12 @@ fn hparams(cfg: &Json, arch: HfArch, moe: Option<&crate::moe::MoeConfig>) -> Res
         HfArch::Qwen3 | HfArch::Qwen3Moe | HfArch::Qwen35 | HfArch::Qwen35Moe => {
             Some(raw_head_dim.ok_or_else(|| ferr("config.json lacks head_dim"))?)
         }
-        HfArch::Mistral4 => return Err(unsup("Mistral Small 4 has its own planner")),
+        HfArch::Mistral4
+        | HfArch::Bert
+        | HfArch::Roberta
+        | HfArch::NomicBert
+        | HfArch::T5Encoder
+        | HfArch::GemmaEmbedding => return Err(unsup("architecture has its own planner")),
     };
     let ctx = match int("max_position_embeddings") {
         Some(v) => v?,
@@ -433,10 +474,11 @@ pub fn convert_hf_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> Resul
 }
 
 /// The files a conversion of `dir` reads: the safetensors shards, then the JSON / model-card
-/// files (whether or not they exist).
+/// and SentenceTransformers files (whether or not they exist).
 pub(crate) fn input_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut inputs = shard_paths(dir)?;
     inputs.extend(["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "README.md"].iter().map(|n| dir.join(n)));
+    inputs.extend(encoder_st::st_extra_input_files(dir));
     Ok(inputs)
 }
 
@@ -444,12 +486,15 @@ pub(crate) fn input_files(dir: &Path) -> Result<Vec<PathBuf>> {
 /// every one is BF16, else F32.
 pub fn lossless_outtype(dir: &Path) -> Result<GgmlType> {
     let mut dts = std::collections::BTreeSet::new();
-    for p in shard_paths(dir)? {
+    let mut paths = shard_paths(dir)?;
+    paths.extend(encoder_st::st_dense_shard_paths(dir));
+    for p in paths {
         let st = SafeTensors::open(&p, Device::Cpu)?;
         for t in st.tensors().iter().filter(|t| {
             crate::prune::strip_vision::normalize(&t.name).ok().flatten().is_some_and(|n| {
                 !n.starts_with("mtp.")
                     && !n.starts_with("model.mtp.")
+                    && !n.ends_with("embeddings.position_ids")
                     && (t.shape.len() == 2 || (t.shape.len() == 3 && !n.ends_with(".conv1d.weight")))
             })
         }) {

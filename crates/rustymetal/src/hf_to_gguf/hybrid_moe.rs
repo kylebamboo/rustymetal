@@ -124,6 +124,11 @@ pub(super) fn prepare_config(root: &Json, text_only: bool) -> Result<(HfArch, Ex
                 HfArch::Qwen35 => "qwen3_5_text",
                 HfArch::Qwen35Moe => "qwen3_5_moe_text",
                 HfArch::Mistral4 => "mistral4",
+                HfArch::Bert => "bert",
+                HfArch::Roberta => "roberta",
+                HfArch::NomicBert => "nomic_bert",
+                HfArch::T5Encoder => "t5",
+                HfArch::GemmaEmbedding => "gemma3_text",
             };
             kv.retain(|(k, _)| k != "model_type");
             kv.push(("model_type".into(), Json::String(default_mt.into())));

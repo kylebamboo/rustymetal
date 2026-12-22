@@ -37,6 +37,9 @@ impl Conversion {
         if super::mistral4::is_mistral4(&raw_cfg) {
             return super::mistral4::plan(dir, opts, &raw_cfg);
         }
+        if let Some(arch) = super::encoder::detect_encoder_arch(&raw_cfg)? {
+            return super::encoder::plan(dir, opts, arch, &raw_cfg);
+        }
         let (arch, extra, cfg) = prepare_config(&raw_cfg, opts.text_only)?;
         if arch == HfArch::Qwen3 {
             let readme = std::fs::read_to_string(dir.join("README.md")).unwrap_or_default().to_lowercase();
@@ -281,7 +284,14 @@ fn materialize_tensor(
         }
         TensorSource::ZeroCentredNorm { shard, hf_name } => {
             let (x, _, _) = decode_checked_f32(shards, *shard, hf_name)?;
-            let shifted: Vec<f32> = x.into_iter().map(|v| reference::ops::add(v, 1.0)).collect();
+            let mut shifted = Vec::with_capacity(x.len());
+            for (j, v) in x.into_iter().enumerate() {
+                let s = reference::ops::add(v, 1.0);
+                if !s.is_finite() {
+                    return Err(unsup(format!("tensor {hf_name:?} shifted value at {j} is non-finite")));
+                }
+                shifted.push(s);
+            }
             encode_dense(&shifted, GgmlType::F32, hf_name)
         }
         TensorSource::Squeeze1DF32 { shard, hf_name, len } => {
