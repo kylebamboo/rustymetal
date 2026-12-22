@@ -315,6 +315,8 @@ pub fn forward_hidden(
             let core_len = lp.core_end - lp.core_start;
 
             for pass in 0..lp.num_passes {
+                let pass32 = u32::try_from(pass).map_err(|_| Error::Unsupported("loop pass exceeds u32".into()))?;
+                let _pass_guard = crate::lora::dropout_pass_guard(pass32);
                 let prev_bank = if pass > 0 {
                     let bank = blocks[prelude_blocks.len() + 1..].to_vec();
                     let bank_out_normed = norm_depth_block(&cur, &ink.unit_d)?;

@@ -24,12 +24,18 @@ Every op in the dropout graph is an existing T2 op (`random::uniform`, `compare`
   `dropout_seed = config.seed ^ 0x4452_4F50_4F55_5400_u64` (so dropout masks never reuse the
   Philox stream of `A`'s uniform initialisation).
 - **Per-layer, per-module, per-step key:** for block `i`, module `m` (`Module::index()`),
-  optimizer step `step` (`u32`, starting at `0` for each `LoraTrainer`), and micro-batch index
-  `mb` (`u32`, `0` for `step`/`step_batch`, `0..N` in call order for `accumulate`/`step_accum`):
+  optimizer step `step` (`u32`, starting at `0` for each `LoraTrainer`), micro-batch index
+  `mb` (`u32`, `0` for `step`/`step_batch`, `0..N` in call order for `accumulate`/`step_accum`),
+  and logical loop pass `pass` (`u32`, `0` on unlooped models and pass `0` of looped models;
+  `1..num_passes` on subsequent core passes of Inkling 2 Loop):
   ```text
   base_key = Key::new(dropout_seed).fold_in(i as u32).fold_in(m.index() as u32)
-  key      = base_key.fold_in(step).fold_in(mb)
+  key0     = base_key.fold_in(step).fold_in(mb)
+  key      = if pass > 0 { key0.fold_in(pass) } else { key0 }
   ```
+  When `pass == 0` (including all non-looped models and `num_passes == 1`), `key == key0`
+  preserving **0-ULP** bit-identity with the unlooped schedule; passes `0, 1, ...` draw independent
+  deterministic Philox masks.
 - **Trainer step advancement:** `LoraTrainer` increments `step` by 1 only after a successful
   optimizer update (`step`, `step_batch`, `apply`). A failed step or `discard()` leaves `step`
   unchanged. (Exceeding `u32::MAX` steps returns `Error::Unsupported`.)

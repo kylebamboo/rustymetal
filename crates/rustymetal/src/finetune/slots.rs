@@ -119,6 +119,31 @@ impl Slot {
         })
     }
 
+    /// Per-slot decoupled weight-decay multiplier (`docs/FP_CONTRACT_DORA.md` §1):
+    /// `0.0` for non-`zc_raw` 1-D norms, linear biases, `LinDtBias`, `LinALog`, and `LinNorm`;
+    /// `1.0` for 2-D weights (including `LinConvW`) and Qwen3.5 `zc_raw` `δw` norms.
+    pub(super) fn wd_mult(self, m: &LlamaModel) -> Result<f32> {
+        if let Some(n) = self.norm_ref(m)? {
+            return Ok(if n.zc_raw.is_some() { 1.0 } else { 0.0 });
+        }
+        Ok(match self {
+            Slot::QkvFusedB(_)
+            | Slot::QkvPartB(_, _)
+            | Slot::OB(_)
+            | Slot::LinProjFusedB(_)
+            | Slot::LinProjPartB(_, _)
+            | Slot::LinDtBias(_)
+            | Slot::LinALog(_)
+            | Slot::LinNorm(_)
+            | Slot::LinOutB(_)
+            | Slot::GateUpFusedB(_)
+            | Slot::GateUpPartB(_, _)
+            | Slot::DownB(_)
+            | Slot::LmHeadB => 0.0,
+            _ => 1.0,
+        })
+    }
+
     /// Stored checkpoint-representation weight (`w_raw` of dtype `dt`).
     pub(super) fn raw(self, m: &LlamaModel) -> Result<&Array> {
         if let Some(n) = self.norm_ref(m)? {

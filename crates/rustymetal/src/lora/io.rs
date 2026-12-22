@@ -358,10 +358,19 @@ impl LoraAdapter {
                 match (a, b) {
                     (Some(a), Some(b)) => {
                         if config.use_dora {
-                            let Some(mv) = mag else {
-                                return Err(fmt(format!("missing {PEFT_PREFIX}{}.lora_magnitude_vector", m.path_in_at(c, &prefix, i))));
-                            };
-                            pending_mag[i][m.index()] = Some(mv);
+                            if config.dora_skip_normed && dora::is_rmsnorm_followed(model, i, m) {
+                                if mag.is_some() {
+                                    return Err(fmt(format!(
+                                        "unexpected {PEFT_PREFIX}{}.lora_magnitude_vector with dora_skip_normed = true",
+                                        m.path_in_at(c, &prefix, i)
+                                    )));
+                                }
+                            } else {
+                                let Some(mv) = mag else {
+                                    return Err(fmt(format!("missing {PEFT_PREFIX}{}.lora_magnitude_vector", m.path_in_at(c, &prefix, i))));
+                                };
+                                pending_mag[i][m.index()] = Some(mv);
+                            }
                         }
                         out[m.index()] = Some(LoraLayer::build(a, b, scale, slot, None, None));
                     }

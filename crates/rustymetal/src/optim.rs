@@ -44,6 +44,7 @@ pub struct AdamW {
     pub eps: f32,
     pub weight_decay: f32,
     lr_mults: Option<Vec<f32>>,
+    wd_mults: Option<Vec<f32>>,
     t: u32,
     m: Vec<Array>,
     v: Vec<Array>,
@@ -60,6 +61,7 @@ impl AdamW {
             eps: 1e-8,
             weight_decay,
             lr_mults: None,
+            wd_mults: None,
             t: 0,
             m: params.iter().map(zeros).collect::<Result<_>>()?,
             v: params.iter().map(zeros).collect::<Result<_>>()?,
@@ -100,6 +102,40 @@ impl AdamW {
         Ok(self)
     }
 
+    /// Optional per-parameter weight-decay multipliers (`docs/FP_CONTRACT_DORA.md` §1).
+    pub fn wd_mults(&self) -> Option<&[f32]> {
+        self.wd_mults.as_deref()
+    }
+
+    /// Install per-parameter weight-decay multipliers (`wd_k = reference::ops::mul(self.weight_decay, mults[k])`
+    /// when `mults[k] != 1.0`, `self.weight_decay` when `mults[k] == 1.0`, `0.0` when `mults[k] == 0.0`).
+    /// Fails closed if `mults.len()` mismatches parameter count or any multiplier is negative or non-finite.
+    pub fn set_wd_mults(&mut self, mults: Vec<f32>) -> Result<()> {
+        if mults.len() != self.m.len() {
+            return Err(Error::InvalidArgument(format!(
+                "AdamW: wd_mults length {} does not match parameter count {}",
+                mults.len(),
+                self.m.len()
+            )));
+        }
+        if let Some((i, &c)) = mults.iter().enumerate().find(|(_, c)| !(c.is_finite() && **c >= 0.0)) {
+            return Err(Error::InvalidArgument(format!("AdamW: wd_mults[{i}] = {c} must be finite and >= 0")));
+        }
+        self.wd_mults = Some(mults);
+        Ok(())
+    }
+
+    /// Clear per-parameter weight-decay multipliers (restoring uniform `self.weight_decay`).
+    pub fn clear_wd_mults(&mut self) {
+        self.wd_mults = None;
+    }
+
+    /// Builder form of [`AdamW::set_wd_mults`].
+    pub fn with_wd_mults(mut self, mults: Vec<f32>) -> Result<Self> {
+        self.set_wd_mults(mults)?;
+        Ok(self)
+    }
+
     /// Steps taken.
     pub fn steps(&self) -> u32 {
         self.t
@@ -133,6 +169,35 @@ impl AdamW {
                 out_lrs
             }
         };
+        let wd_ks: Vec<f32> = match &self.wd_mults {
+            None => vec![self.weight_decay; params.len()],
+            Some(ms) => {
+                if !self.weight_decay.is_finite() {
+                    return Err(Error::InvalidArgument(format!(
+                        "AdamW: base weight_decay {} is not finite",
+                        self.weight_decay
+                    )));
+                }
+                let mut out_wds = Vec::with_capacity(ms.len());
+                for (k, &c) in ms.iter().enumerate() {
+                    let wk = if c == 1.0 {
+                        self.weight_decay
+                    } else if c == 0.0 {
+                        0.0
+                    } else {
+                        reference::ops::mul(self.weight_decay, c)
+                    };
+                    if !wk.is_finite() {
+                        return Err(Error::InvalidArgument(format!(
+                            "AdamW: effective weight_decay (weight_decay={} * wd_mults[{k}]={c}) overflowed f32",
+                            self.weight_decay
+                        )));
+                    }
+                    out_wds.push(wk);
+                }
+                out_wds
+            }
+        };
         self.t += 1;
         let pow = |b: f32| (0..self.t).fold(1.0f64, |acc, _| acc * f64::from(b));
         let (c1, c2) = ((1.0 - pow(self.b1)) as f32, (1.0 - pow(self.b2)) as f32);
@@ -145,7 +210,7 @@ impl AdamW {
             let v = bin(&bin(&self.v[k], &s(self.b2)?, BinaryOp::Mul)?, &bin(&g2, &s(1.0 - self.b2)?, BinaryOp::Mul)?, BinaryOp::Add)?;
             let mhat = bin(&m, &s(c1)?, BinaryOp::Div)?;
             let denom = bin(&bin(&v, &s(c2)?, BinaryOp::Div)?.try_sqrt()?, &s(self.eps)?, BinaryOp::Add)?;
-            let upd = bin(&bin(&mhat, &denom, BinaryOp::Div)?, &bin(&p32, &s(self.weight_decay)?, BinaryOp::Mul)?, BinaryOp::Add)?;
+            let upd = bin(&bin(&mhat, &denom, BinaryOp::Div)?, &bin(&p32, &s(wd_ks[k])?, BinaryOp::Mul)?, BinaryOp::Add)?;
             let np = bin(&p32, &bin(&upd, &s(lr_ks[k])?, BinaryOp::Mul)?, BinaryOp::Sub)?.try_astype(p.dtype())?;
             self.m[k] = m;
             self.v[k] = v;

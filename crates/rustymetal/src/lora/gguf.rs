@@ -7,8 +7,8 @@
 //! `ffn_down_shexp`, the converter's names for `mlp.shared_expert.{gate,up,down}_proj`); packed
 //! routed experts (`ffn_*_exps`) and the shared-expert gate (`ffn_gate_inp_shexp`) are refused.
 //! F32 / F16 / BF16 tensors; modules of different ranks keep their own rank (`rank_pattern` / `alpha_pattern`, so `save_peft` round-trips). The scale is llama.cpp's
-//! `alpha / r` (`1` when alpha is 0). For `general.architecture = llama` the converter permutes
-//! the rows of the Q/K `B` matrices like the base weights; they are un-permuted here.
+//! `alpha / r` (`1` when alpha is 0). For `general.architecture` in `llama` / `mistral3` / `ministral3`
+//! the converter permutes the rows of the Q/K `B` matrices like the base weights; they are un-permuted here.
 
 use super::adapter::next_adapter_id;
 use super::io::peft_prefix;
@@ -57,7 +57,7 @@ impl LoraAdapter {
             return Err(ctx("not a GGUF LoRA adapter (general.type = adapter, adapter.type = lora)".into()));
         }
         let alpha = g.get("adapter.lora.alpha").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let permuted = meta_str("general.architecture").as_deref() == Some("llama");
+        let permuted = matches!(meta_str("general.architecture").as_deref(), Some("llama" | "mistral3" | "ministral3"));
         let c = &model.config;
         let mut pairs: Vec<[[Option<Array>; 2]; Module::COUNT]> = (0..c.num_layers).map(|_| Default::default()).collect();
         for t in g.tensors() {

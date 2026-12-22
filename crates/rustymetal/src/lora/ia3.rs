@@ -49,8 +49,17 @@ impl Default for Ia3Config {
 
 /// Training-CLI flags that configure only LoRA / DoRA adapters (IA³ has no rank, alpha, `lora_A`
 /// / `lora_B` pair, random init or dropout).
-const LORA_ONLY_CLI_FLAGS: [&str; 8] =
-    ["--rank", "--alpha", "--rslora", "--dropout", "--seed", "--rank-pattern", "--alpha-pattern", "--loraplus-lr-ratio"];
+const LORA_ONLY_CLI_FLAGS: [&str; 9] = [
+    "--rank",
+    "--alpha",
+    "--rslora",
+    "--dropout",
+    "--seed",
+    "--rank-pattern",
+    "--alpha-pattern",
+    "--loraplus-lr-ratio",
+    "--dora-skip-normed",
+];
 
 /// Refuses explicitly passed adapter-creation flags that would be ignored: the LoRA-only flags
 /// with `--ia3`, and `--feedforward-modules` without it. `seen` holds every `--flag` the user passed.

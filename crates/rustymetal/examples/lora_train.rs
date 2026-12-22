@@ -54,7 +54,7 @@ const BUILTIN: [(&str, &str); 3] = [
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--dora-skip-normed] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -137,6 +137,7 @@ adapter rank, targets & PEFT options:
   --alpha A                        LoRA alpha > 0 (default: 16.0; typically 2 * rank)
   --rslora                         Rank-stabilised scaling alpha / sqrt(r) (recommended for rank >= 32)
   --dora                           Weight-Decomposed LoRA / QDoRA (PEFT use_dora = true, lora_magnitude_vector)
+  --dora-skip-normed               With --dora, keep additive LoRA on RMSNorm-followed projections (q/k_norm, Gemma 4 v/o/down, Muse o/down)
   --ia3                            Train IA3 scaling vectors (PEFT IA3, ia3_l; refuses rank/alpha/rslora/dropout/seed/pattern/LoRA+ flags)
   --feedforward-modules LIST       IA3 input-scaled feedforward modules (needs --ia3; default: down_proj, or o_proj on MoE)
   --dropout P                      Philox training dropout in [0, 1) (default: 0.0; 0.05 regularises small sets)
@@ -240,6 +241,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--linear-attn" => linear_attn = true,
             "--rslora" => cfg.use_rslora = true,
             "--dora" => cfg.use_dora = true,
+            "--dora-skip-normed" => cfg.dora_skip_normed = true,
             "--ia3" => use_ia3 = true,
             "--feedforward-modules" => {
                 ia3_ffn_spec = Some(val("comma-separated module names").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
@@ -307,6 +309,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         None => usage(),
     };
     rustymetal::lora::check_ia3_cli_flags(use_ia3, seen_flags.iter().map(String::as_str))?;
+    if cfg.dora_skip_normed && !cfg.use_dora {
+        return Err(rustymetal::Error::InvalidArgument("--dora-skip-normed requires --dora".into()));
+    }
     if merged_dtype.is_some() && save_merged.is_none() {
         eprintln!("--merged-dtype requires --save-merged <dir>");
         usage();

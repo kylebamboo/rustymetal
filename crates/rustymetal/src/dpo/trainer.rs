@@ -45,14 +45,13 @@ impl DpoTrainer {
     pub fn new(model: &LlamaModel, config: DpoConfig, lr: f32, weight_decay: f32) -> Result<Self> {
         config.validate()?;
         let t = trainable(model)?;
-        Ok(DpoTrainer {
-            opt: AdamW::new(&t.masters, lr, weight_decay)?,
-            config,
-            loraplus_lr_ratio: 1.0,
-            accum: None,
-            dropout_step: 0,
-            ref_cache: None,
-        })
+        let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
+        let mut opt = AdamW::new(&t.masters, lr, weight_decay)?.with_wd_mults(ad.param_wd_mults())?;
+        let lr_mults = ad.param_lr_mults_for_model(model, 1.0)?;
+        if lr_mults.iter().any(|&c| c != 1.0) {
+            opt.set_lr_mults(lr_mults)?;
+        }
+        Ok(DpoTrainer { opt, config, loraplus_lr_ratio: 1.0, accum: None, dropout_step: 0, ref_cache: None })
     }
 
     /// Attach precomputed base-model reference NLL sums `(ref_w, ref_l)` (`F32 [N]` each) for DPO.
@@ -136,8 +135,8 @@ impl DpoTrainer {
 
     pub fn set_loraplus_lr_ratio(&mut self, model: &LlamaModel, ratio: f32) -> Result<()> {
         let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
-        let mults = ad.param_lr_mults(ratio)?;
-        if ratio == 1.0 {
+        let mults = ad.param_lr_mults_for_model(model, ratio)?;
+        if mults.iter().all(|&c| c == 1.0) {
             self.opt.clear_lr_mults();
         } else {
             self.opt.set_lr_mults(mults)?;

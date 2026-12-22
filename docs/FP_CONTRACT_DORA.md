@@ -43,6 +43,36 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
    - `lr_k` is uploaded as `Array::scalar(lr_k, p.device())` in `p_new = sub(p32, mul(upd, lr_k))`.
      At `ratio == 1.0_f32`, zero graph nodes or scalar bits change, preserving **0-ULP bit-identity**
      with plain `AdamW`.
+3. **Inkling 2 Loop (`num_passes > 1`) core-layer LR scaling:**
+   - When `model.inkling2` has `loop_cfg` with `num_passes > 1`, physical layers `ip` in
+     `core_start..core_end` execute `num_passes` times per forward pass. Both `LoraTrainer` and
+     `DpoTrainer` multiply those core-layer parameters' `lr_mults` by
+     `pass_scale = reference::ops::div(1.0_f32, num_passes as f32)` via
+     `reference::ops::mul(base_mult, pass_scale)`, composing multiplicatively with LoRA+
+     `loraplus_lr_ratio`. Layers outside `core_start..core_end` and non-looped models keep `1.0`.
+4. **Per-parameter weight-decay multipliers (`AdamW::wd_mults`):**
+   - `set_wd_mults(mults)` / `with_wd_mults(mults)` mirrors `lr_mults` and fails closed
+     (`Error::InvalidArgument`) unless `mults.len() == params.len()` and every `c in mults`
+     satisfies `c.is_finite() && c >= 0.0`.
+   - At step `t`, before incrementing `self.t` or mutating `m, v`, host folding computes:
+     ```text
+     wd_k = if mults is None or mults[k] == 1.0_f32 {
+                self.weight_decay
+            } else if mults[k] == 0.0_f32 {
+                0.0_f32
+            } else {
+                reference::ops::mul(self.weight_decay, mults[k])
+            };
+     ```
+     Failing closed (`Error::InvalidArgument`) if `!self.weight_decay.is_finite()` or `!wd_k.is_finite()`.
+   - When `wd_k == 0.0_f32` and `grad == 0.0_f32`, parameter `k` receives exact `0.0` decay and stays
+     **0-ULP bit-exact** across optimizer steps.
+   - Default trainer wiring:
+     - `FullTrainer`: `0.0` on non-`zc_raw` 1-D norm weights, linear biases, `LinDtBias`, `LinALog`,
+       and `LinNorm`; `1.0` on 2-D weights (including `LinConvW`) and Qwen3.5 zero-centred `zc_raw`
+       `δw` norms (where `δw -> 0` preserves `1 + δw -> 1`).
+     - `LoraTrainer` / `DpoTrainer`: `0.0` on DoRA `dora.m`, IA³ `ia3_l`, and `modules_to_save` 1-D
+       norms (`SavedKind::is_norm()`); `1.0` on LoRA `A`/`B` and 2-D `modules_to_save` (`lm_head`).
 
 ---
 
@@ -51,7 +81,11 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
 ### 2.1 PEFT Configuration & Safetensors Layout
 
 1. **`adapter_config.json`:** `"peft_type": "LORA"`, `"use_dora": true` (`LoraConfig.use_dora: bool`,
-   default `false`).
+   default `false`), and optional `"dora_skip_normed": true` (`LoraConfig.dora_skip_normed: bool`,
+   default `false`; omitted from JSON when `false`). When `dora_skip_normed == true`, RMSNorm-followed
+   projections (`Q`/`K` with `q_norm`/`k_norm` or Llama 4 RoPE `use_qk_norm`, Gemma 4 `V`/`O`/`Down`,
+   and Muse `O`/`Down`) keep plain additive LoRA (`l.dora = None`, no `.lora_magnitude_vector`
+   tensor) while all other targeted projections retain DoRA.
 2. **`adapter_model.safetensors` keys (matching Hugging Face PEFT 0.14–0.22 `save_pretrained`, which
    strips `.default` and `.weight` from `DoraLinearLayer`):**
    - **2-D linear projection:**
