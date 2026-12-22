@@ -190,7 +190,7 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
         }
     }
 
-    typename F::SB sb;
+    typename T1DeqTile<F, BK>::State deq_st;
     for (uint k0 = 0; k0 < P.k; k0 += BK) {
         const bool full_k = (k0 + BK <= P.k);
         if (full_k && a_contig) {
@@ -224,26 +224,7 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
             }
         }
 
-        const uint k_seg = k0 + (b_sh << 4u);
-        if (col_local < P.n && k_seg < P.k) {
-            if ((k0 & 255u) == 0u) {
-                sb = F::load_sb(MT, col_global, k_seg, P.k);
-            }
-            const typename F::Meta seg_m = F::seg_sb(MT, col_global, k_seg, P.k, sb);
-            const ulong wi = T1QL<F>::at(col_global, k_seg, P.k);
-            constexpr uint W_PER_SEG = 16u / F::PER;
-            uint ws[W_PER_SEG];
-            t1_load_seg_words_shared<F, W_PER_SEG>(QS, wi, ws);
-            _Pragma("unroll") for (uint jj = 0; jj < W_PER_SEG; ++jj) {
-                const typename F::Meta mw = F::word(seg_m, jj);
-                F::deq_word_half4(ws[jj], mw, &smem.ab.Bs[b_n][(b_sh << 4u) + jj * F::PER]);
-            }
-        } else {
-            const uint dst = b_sh << 4u;
-            _Pragma("unroll") for (uint i = 0; i < 16u; i += 4u) {
-                *(threadgroup half4*)(&smem.ab.Bs[b_n][dst + i]) = half4(0.0h);
-            }
-        }
+        T1DeqTile<F, BK>::step(QS, MT, col_global, col_local < P.n, k0, b_sh, P.k, deq_st, &smem.ab.Bs[b_n][0]);
 
         threadgroup_barrier(mem_flags::mem_threadgroup); // As & Bs ready
 

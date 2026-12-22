@@ -23,8 +23,11 @@ constant float T1_IQ4NL[16] = {
 struct T1GgufQ6K;
 
 static inline uint t1_q6k_u32(device const ushort* p) {
-    const packed_ushort2 v = *reinterpret_cast<device const packed_ushort2*>(p);
-    return uint(v.x) | (uint(v.y) << 16);
+    return as_type<uint>(ushort2(*reinterpret_cast<device const packed_ushort2*>(p)));
+}
+
+static inline uint2 t1_q6k_u32x2(device const ushort* p) {
+    return as_type<uint2>(ushort4(*reinterpret_cast<device const packed_ushort4*>(p)));
 }
 
 static inline uint t1_q6k_pack4_hi(uint q, uint sh) {
@@ -63,16 +66,12 @@ struct T1QRead<T1GgufQ6K> {
     static inline void seg_words(device const uint* QS, ulong qbase, thread uint out[W_PER_SEG]) {
         device const ushort* p = (device const ushort*)QS + qbase;
         if (W_PER_SEG == 4u) {
-            const packed_ushort4 a = *reinterpret_cast<device const packed_ushort4*>(p);
-            const packed_ushort4 b = *reinterpret_cast<device const packed_ushort4*>(p + 4u);
-            out[0] = uint(a.x) | (uint(a.y) << 16);
-            out[1] = uint(a.z) | (uint(a.w) << 16);
-            out[2] = uint(b.x) | (uint(b.y) << 16);
-            out[3] = uint(b.z) | (uint(b.w) << 16);
+            const uint2 a = t1_q6k_u32x2(p);
+            const uint2 b = t1_q6k_u32x2(p + 4u);
+            out[0] = a.x; out[1] = a.y; out[2] = b.x; out[3] = b.y;
         } else if (W_PER_SEG == 2u) {
-            const packed_ushort4 a = *reinterpret_cast<device const packed_ushort4*>(p);
-            out[0] = uint(a.x) | (uint(a.y) << 16);
-            out[1] = uint(a.z) | (uint(a.w) << 16);
+            const uint2 a = t1_q6k_u32x2(p);
+            out[0] = a.x; out[1] = a.y;
         } else {
             out[0] = t1_q6k_u32(p);
         }
@@ -538,6 +537,111 @@ struct T1GgufIQ4XS {
         const half4 hi = half4(T1_IQ4NL_H[(w >> 16u) & 0xfu], T1_IQ4NL_H[(w >> 20u) & 0xfu], T1_IQ4NL_H[(w >> 24u) & 0xfu], T1_IQ4NL_H[(w >> 28u) & 0xfu]);
         *(threadgroup half4*)(dst)      = lo * ha;
         *(threadgroup half4*)(dst + 4u) = hi * ha;
+    }
+};
+
+// Cooperative K-tile dequantizer into `Bs` row `bs_row[0..BK]`: default preserves the per-16-element
+// `F::load_sb` / `F::seg_sb` / `T1QL` / `F::deq_word_half4` schedule; `<T1GgufQ6K, 64u>` loads each
+// 210-byte super-block at 1.0x bandwidth (`210 B/SB`, 0 global loads on `(k0 & 127u) == 64u`) with
+// 0-ULP bit-identical `Bs` values.
+template <typename F, uint BK>
+struct T1DeqTile {
+    typedef typename F::SB State;
+    static inline void step(
+        device const uint* QS,
+        device const uint* MT,
+        ulong col,
+        bool col_ok,
+        uint k0,
+        uint b_sh,
+        uint K,
+        thread State& sb,
+        threadgroup half* bs_row
+    ) {
+        const uint dst = b_sh << 4u;
+        const uint k_seg = k0 + dst;
+        if (col_ok && k_seg < K) {
+            if ((k0 & 255u) == 0u) {
+                sb = F::load_sb(MT, col, k_seg, K);
+            }
+            const typename F::Meta seg_m = F::seg_sb(MT, col, k_seg, K, sb);
+            const ulong wi = T1QL<F>::at(col, k_seg, K);
+            constexpr uint W_PER_SEG = 16u / F::PER;
+            uint ws[W_PER_SEG];
+            t1_load_seg_words_shared<F, W_PER_SEG>(QS, wi, ws);
+            _Pragma("unroll") for (uint jj = 0; jj < W_PER_SEG; ++jj) {
+                const typename F::Meta mw = F::word(seg_m, jj);
+                F::deq_word_half4(ws[jj], mw, bs_row + dst + jj * F::PER);
+            }
+        } else {
+            _Pragma("unroll") for (uint i = 0; i < 16u; i += 4u) {
+                *(threadgroup half4*)(bs_row + dst + i) = half4(0.0h);
+            }
+        }
+    }
+};
+
+static inline void t1_q6k_store_half4(uint q4, half ha, threadgroup half* dst) {
+    *(threadgroup half4*)(dst) = (half4(as_type<uchar4>(q4)) - 32.0h) * ha;
+}
+
+template <>
+struct T1DeqTile<T1GgufQ6K, 64u> {
+    struct State {
+        float d;
+        half ha2, ha3;
+        uint2 ql0, ql1, qh;
+    };
+    static inline void step(
+        device const uint* QS,
+        device const uint*,
+        ulong col,
+        bool col_ok,
+        uint k0,
+        uint b_sh,
+        uint K,
+        thread State& st,
+        threadgroup half* bs_row
+    ) {
+        if (col_ok && k0 + 64u <= K) {
+            const uint dst0 = b_sh << 3u;
+            if ((k0 & 127u) == 0u) {
+                device const ushort* blk = (device const ushort*)QS
+                    + (col * ulong(K >> 8) + ulong(k0 >> 8)) * 105ul;
+                const uint h = (k0 >> 7) & 1u;
+                const uint l_shift = (b_sh >> 1) << 3u;
+                if ((k0 & 255u) == 0u) {
+                    st.d = float(as_type<half>(blk[104u]));
+                }
+                const packed_ushort4 sc = *reinterpret_cast<device const packed_ushort4*>(blk + 96u + h * 4u);
+                const uint2 ql0 = t1_q6k_u32x2(blk + h * 32u + b_sh * 4u);
+                const uint2 ql1 = t1_q6k_u32x2(blk + h * 32u + 16u + b_sh * 4u);
+                const uint2 qh  = t1_q6k_u32x2(blk + 64u + h * 16u + b_sh * 4u);
+
+                const half ha0 = half(st.d * float(as_type<char>(uchar((sc[0] >> l_shift) & 0xffu))));
+                const half ha1 = half(st.d * float(as_type<char>(uchar((sc[1] >> l_shift) & 0xffu))));
+                st.ha2         = half(st.d * float(as_type<char>(uchar((sc[2] >> l_shift) & 0xffu))));
+                st.ha3         = half(st.d * float(as_type<char>(uchar((sc[3] >> l_shift) & 0xffu))));
+                st.ql0 = ql0;
+                st.ql1 = ql1;
+                st.qh  = qh;
+
+                t1_q6k_store_half4((ql0.x & 0x0f0f0f0fu) | ((qh.x & 0x03030303u) << 4u), ha0, bs_row + dst0);
+                t1_q6k_store_half4((ql0.y & 0x0f0f0f0fu) | ((qh.y & 0x03030303u) << 4u), ha0, bs_row + dst0 + 4u);
+                t1_q6k_store_half4((ql1.x & 0x0f0f0f0fu) | ((qh.x & 0x0c0c0c0cu) << 2u), ha1, bs_row + 32u + dst0);
+                t1_q6k_store_half4((ql1.y & 0x0f0f0f0fu) | ((qh.y & 0x0c0c0c0cu) << 2u), ha1, bs_row + 32u + dst0 + 4u);
+            } else {
+                t1_q6k_store_half4(((st.ql0.x >> 4u) & 0x0f0f0f0fu) | (st.qh.x & 0x30303030u), st.ha2, bs_row + dst0);
+                t1_q6k_store_half4(((st.ql0.y >> 4u) & 0x0f0f0f0fu) | (st.qh.y & 0x30303030u), st.ha2, bs_row + dst0 + 4u);
+                t1_q6k_store_half4(((st.ql1.x >> 4u) & 0x0f0f0f0fu) | ((st.qh.x >> 2u) & 0x30303030u), st.ha3, bs_row + 32u + dst0);
+                t1_q6k_store_half4(((st.ql1.y >> 4u) & 0x0f0f0f0fu) | ((st.qh.y >> 2u) & 0x30303030u), st.ha3, bs_row + 32u + dst0 + 4u);
+            }
+        } else {
+            const uint dst = b_sh << 4u;
+            _Pragma("unroll") for (uint i = 0; i < 16u; i += 4u) {
+                *(threadgroup half4*)(bs_row + dst + i) = half4(0.0h);
+            }
+        }
     }
 };
 
