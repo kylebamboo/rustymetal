@@ -58,6 +58,25 @@ pub(crate) const fn use_fast_bucketed_moe(rows: usize, e: usize) -> bool {
 /// reading each active expert's weights once across 2 rows per chunk) instead of `mm32`.
 pub(crate) const FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT: usize = 4;
 
+/// Whether `Prim::FastGatherGgufMatmul(fmt)` runs a bucketed T1 kernel (`t1_moe_gguf_bucket_qmv_*`
+/// without `simdgroup_f16_f32` when `rows <= e * 4 && k % 32 == 0`, or `t1_moe_gguf_mm{32,64}_*`
+/// with `simdgroup_f16_f32`).
+#[inline]
+pub(crate) const fn use_fast_gguf_bucketed(
+    fmt: reference::gguf::GgufFormat,
+    rows: usize,
+    e: usize,
+    k: usize,
+    has_simdgroup_f16: bool,
+) -> bool {
+    use_fast_bucketed_moe(rows, e)
+        && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
+        && k > 0
+        && (has_simdgroup_f16
+            || (k.is_multiple_of(32)
+                && rows <= e.saturating_mul(FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT)))
+}
+
 /// Average rows per expert up to which the bucketed prefill schedule uses 32-row tiles
 /// (`RxMmSmall` / `t1_moe_gguf_mm32`, `8.25 KiB` SRAM = 3 TGs/CU) instead of 64-row ones
 /// (`RxMmBig` / `t1_moe_gguf_mm64`, `18.5 KiB` SRAM = 1 TG/CU). `256` keeps both 128-expert
@@ -131,21 +150,20 @@ pub(crate) fn bucket_spec(
         _ => inputs[2].shape()[0],
     };
     let fast_bucket = use_fast_bucketed_moe(rows, e);
-    let is_fast_bucketed = has_simdgroup_f16
-        && match prim {
-            Prim::FastGatherMatmul => fast_bucket,
-            Prim::FastGatherGgufMatmul(fmt) => {
-                fast_bucket && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
-            }
-            Prim::FastGatherGgufAct { fmt, .. }
-            | Prim::FastGatherGgufSwiGluOai { fmt, .. }
-            | Prim::FastGatherGgufMatmulBias(fmt) => {
-                fast_bucket
-                    && k.is_multiple_of(32)
-                    && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
-            }
-            _ => false,
-        };
+    let is_fast_bucketed = match prim {
+        Prim::FastGatherMatmul => has_simdgroup_f16 && fast_bucket,
+        Prim::FastGatherGgufMatmul(fmt) => {
+            use_fast_gguf_bucketed(fmt, rows, e, k, has_simdgroup_f16)
+        }
+        Prim::FastGatherGgufAct { fmt, .. }
+        | Prim::FastGatherGgufSwiGluOai { fmt, .. }
+        | Prim::FastGatherGgufMatmulBias(fmt) => {
+            fast_bucket
+                && k.is_multiple_of(32)
+                && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
+        }
+        _ => false,
+    };
     if !is_fast_bucketed
         && matches!(
             prim,
@@ -156,12 +174,11 @@ pub(crate) fn bucket_spec(
     {
         return Ok(None);
     }
-    if !is_fast_bucketed
+    if !fast_bucket
         && matches!(
             prim,
             Prim::FastGatherGgufMatmul(fmt)
-                if has_simdgroup_f16
-                    && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
+                if crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
                     && k.is_multiple_of(32)
         )
     {

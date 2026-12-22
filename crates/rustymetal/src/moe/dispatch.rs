@@ -312,9 +312,7 @@ pub(crate) fn encode_gpu(
             }
             if let Prim::GatherGgufMatmul(fmt) | Prim::FastGatherGgufMatmul(fmt) = prim
                 && !(matches!(prim, Prim::FastGatherGgufMatmul(_))
-                    && ctx.caps.simdgroup_f16_f32
-                    && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
-                    && fast_bucket)
+                    && super::use_fast_gguf_bucketed(fmt, rows, e, k, ctx.caps.simdgroup_f16_f32))
                 && rows <= GATHER_QMV_MAX_ROWS
             {
                 let use_n8 = n > 0 && rows <= 16 && n.div_ceil(32) * rows < 160;

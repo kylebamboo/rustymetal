@@ -201,7 +201,7 @@ impl Array {
             && k.dtype() != Dtype::U32
             && !matches!(mask, AttnMask::BidirectionalWindow { .. })
             && o.shape() == [b, h, 1, d];
-        // everything the encoder needs, decided here: hardware simdgroup matrices and head-strided K/V
+        // everything the encoder needs, decided here: fast decode fusion enabled and head-strided K/V
         let strided = |ins: &[Array]| matches!((kv_head_stride(ins[1].shape(), ins[1].strides()), kv_head_stride(ins[2].shape(), ins[2].strides())), (Some(a), Some(b)) if a == b);
         if let (true, Some((Prim::FastFlashAttention { scale_bits, mask }, ins))) = (foldable && crate::eval::fast_norm::fast_fusion_caps().0, o.pending())
             && strided(&ins)
