@@ -171,7 +171,7 @@ Prefill profile at 4096 tokens (2 chunks of 2048, 2.38 s in profile mode): `t1_g
 `t1_flash_attn` 352 ms (15%; the 5 global D=512 layers cost about 15 ms per 2048-token chunk at 4.4 TFLOP/s), elementwise 100 ms,
 norms 95 ms, fused elementwise 66 ms, Concat 23 ms. At 512 tokens: moe_mm 41%, gguf_mm 39%, flash 4%. The gap to llama.cpp
 (0.72-0.75) is in the two matmul classes; the Q4_0 interleaved-layout prototype in [QUANT_LAYOUT.md](QUANT_LAYOUT.md) gained
-14-19% on the dense decode shapes and was not adopted.
+14-19% on the dense decode shapes, and the Fast Q4_0 kernels now pair-interleave those rows (`gguf_q40_t1.metal`).
 
 Quality of the norm-pair fusion (Fast tier decode only; prefill chunks of more than 16 rows are untouched, so `eval_ppl` perplexity (512-token chunks) cannot change).
 Muse's pair moved its logits by KL 8e-6; Gemma 4's moves them by 4e-2, so the cause was checked. Direct check: `norm_pair_matches_the_separate_ops_within_a_few_ulp_on_gemma_like_rows`
@@ -208,9 +208,9 @@ Three `ExecMode::Fast` Gemma 4 decode kernels landed and are not yet measured on
 
 Both fused norms need a 1024-thread group pipeline, GPU, `D <= 4096` and at most `FAST_NORM_PAIR_MAX_ROWS` (16) rows;
 they run in single-slot and batched decode. Dispatch lock and `<= 3` ULP parity are pinned by
-`crates/rustymetal/tests/gemma4_fast_decode.rs`. In the Q6_K dense-tile work, `T1DeqTile<T1GgufQ6K, 64u>` halves the
-per-super-block dequant bytes of the four `BK = 64` T1 tile callers (530 -> 210 B/SB, 0 global loads on the second
-half, 0-ULP identical tiles), and `t1_gguf_q6k_*` decode reports `kernelRegisterSpill = 0` under `spillcheck`.
+`crates/rustymetal/tests/gemma4_fast_decode.rs`. In the Q6_K tile work, `T1DeqTile<T1GgufQ6K, 64u>` halves the
+per-super-block dequant bytes of the five `BK = 64` T1 tile callers (`t1_gguf_mm64`, `t1_gguf_mm16`, `t1_gguf_mm16_sk`, `t1_gguf_mm16_act`, `t1_moe_gguf_mm64`). The two `BK = 32` callers (`t1_gguf_mm32`, `t1_moe_gguf_mm32`) use `T1DeqTile<T1GgufQ6K, 32u>` (530 -> 210 B/SB, 0 global loads on the second
+half of a `BK = 64` tile, 0-ULP identical tiles), and `t1_gguf_q6k_*` decode reports `kernelRegisterSpill = 0` under `spillcheck`.
 
 ## Qwen4 prefill (Qwen3.5-35B-A3B-style hybrid), December 2026
 

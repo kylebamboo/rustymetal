@@ -15,8 +15,8 @@ Mixtral configs with an active sliding window (`sliding_window` set and smaller 
 8x22B configs set `sliding_window` to null and run full attention.
 
 GGUF MoE files (llama.cpp `llama` Mixtral, `qwen3moe`, `qwen2moe`, `qwen35moe`, `qwen4exp`, `gemma4`,
-`inkling2` / `inkling2_loop`, `llama4`, `deepseek2` / `kimi_k2` / `mistral4` / `glm4_moe_lite` / `glm_moe_dsa`, and
-`gpt-oss`, single-file or multi-shard) load with `Gguf::open(path, dev)?.load_model()` (below). The
+`inkling2` / `inkling2_loop`, `llama4`, `deepseek2` / `kimi_k2` / `mistral4` / `glm4_moe_lite` / `glm_moe_dsa`,
+`gpt-oss`, `minicpm5_moe`, `nemotron_h_moe` and `lfm2moe`, single-file or multi-shard) load with `Gguf::open(path, dev)?.load_model()` (below). The
 routing described here is the softmax routing of the Qwen MoE and Mixtral families; the others route
 differently (see "GGUF files").
 
@@ -68,6 +68,9 @@ The routing keys are checked per architecture (`Gguf::moe_config`, `crates/rusty
 | `kimi-linear` (Kimi-Linear 48B-A3B) | sigmoid (2) only; softmax is refused and an absent key is refused (the reference requires it): the `deepseek2` sigmoid top-k with `exp_probs_b`, one group; the selected weights are always renormalised (the converter writes no `expert_weights_norm`; an explicit `false` is refused) | > 0: `routed_scaling_factor` (2.446) | `expert_group_count` 1 or absent |
 | `mistral4` (Mistral Small 4) | softmax (1) or absent; `expert_weights_norm`, shared expert, no `exp_probs_b`; experts in one fused `ffn_gate_up_exps` `[E, 2I, D]` (gate rows, then up rows) or split gate/up | 0, 1 or absent | grouped selection, as `deepseek2` (the checkpoint uses 1) |
 | `gpt-oss` | softmax over the selected logits (3) | 0, 1 or absent | refused |
+| `minicpm5_moe` | sigmoid (2), or absent (sigmoid); softmax (1) is refused | > 0: `routed_scaling_factor` | refused |
+| `nemotron_h_moe` | `expert_gating_func` is not read; the loader always uses sigmoid routing (`sigmoid_routing: true`, one group) | `expert_weights_scale` (absent is 1); `expert_weights_norm` absent is false | not read |
+| `lfm2moe` | must be sigmoid (2); an absent key or any other value is refused | `expert_weights_scale` (0 or absent is 1); selected weights are always renormalised | not read (one group) |
 
 Mistral Small 4 (`mistral4`, 119B total / 6B active) is the `deepseek2` MLA graph with this softmax
 routing: 36 layers, 128 routed experts (4 used, `expert_weights_norm`) plus one shared expert, no
@@ -243,7 +246,7 @@ A model with a shared expert (Qwen2-MoE, Qwen3.5-MoE, and Llama 4 or `qwen4exp` 
 Inkling 2 has no shared expert (its routed experts take `experts` targets); Gemma 4 adapts only
 attention and its dense MLP, so `experts` and `shared-expert` targets are refused there
 ([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5). The `deepseek2` family (DeepSeek, Kimi K2,
-GLM-4.7-Flash), GLM-5 and `gpt-oss` refuse adapters altogether (`LlamaModel::adapter_unsupported_arch`).
+GLM-4.7-Flash), GLM-5, `gpt-oss`, Nemotron-H, LFM2, Nanbeige (looped shared layers) and MiniCPM5 (gated attention) refuse adapters altogether (`LlamaModel::adapter_unsupported_arch`).
 Expert base weights (dense, MLX 4/8-bit, or GGUF), the router (`mlp.gate`), and the scalar
 `shared_expert_gate` stay frozen during LoRA training; training (including dropout, batching, gradient accumulation, and
 `modules_to_save` norms) is bit-identical on GPU and CPU (`tests/moe_lora/`, `tests/lora_merge.rs`).

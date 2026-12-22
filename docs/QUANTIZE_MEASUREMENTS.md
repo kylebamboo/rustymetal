@@ -103,8 +103,8 @@ matmul on Metal rounds its operands (activations and dequantised weights) to hal
 - **Determinism:** two runs, and per-row versus whole-tensor calls, give the same bytes. The file
   driver gives the same file for 1 and 3 threads.
 - **Weighted and Q5** (unit tests): Q8_0 ignores weights; Q6_K with weights `x²` equals the plain
-  Q6_K; zero blocks with any weights; Q4_K constant 1 with uniform weights; subnormal weights read as
-  zero; nearest-grid and weighted RMS bounds for weighted Q4_K/Q5_K/Q6_K; Q5_0 hand-worked blocks
+  Q6_K; zero blocks with any weights; Q4_K constant 1 with uniform weights; subnormal weights are
+  kept (`reference::ops::ieee`) and, in `subnormal_weights_are_negligible`, negligible next to the normal weights; nearest-grid and weighted RMS bounds for weighted Q4_K/Q5_K/Q6_K; Q5_0 hand-worked blocks
   (integers −16..15 with d = 1, sign of ties, the zero block's `d = −0` and quants 16); Q5_K
   constant 1 (all fifth bits set).
 - **imatrix files** (`rustymetal::imatrix` unit tests): legacy and GGUF round trips, the weights
@@ -185,7 +185,7 @@ make_qp stress corpus):
 | make_qp no early stop | **survives**: equivalent (a round without change repeats) | 0 |
 | make_qp `>=` in the candidate search | **survives**: equal errors mean equal L, so the same codes | 0 |
 | make_qp `e` unfused; `x·(sl2/slx)` | **survive**: unobservable on 40,160 blocks incl. the stress corpus; the disassembly is the evidence | 0 |
-| weights not flushed | **survives**: equivalent (every `ops` primitive applies DAZ) | 0 |
+| weights not flushed | **survives**: equivalent (recorded difference 0; the encoder keeps IEEE subnormals via `ops::ieee`, and on this corpus they are negligible) | 0 |
 | Q5_0 `round(x·id + 16)` for `trunc(x·id + 16.5)` | **survives**: equal except on rounding of the 16.5 add | 0 |
 | weighted Q5_K without `MIN(63, ·)` | **survives**: make_qp's codes never exceed 63 | 0 |
 

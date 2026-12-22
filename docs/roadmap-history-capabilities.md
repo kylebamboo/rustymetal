@@ -90,7 +90,7 @@ Done:
   | ggml type | status | planes (bpw; GGUF) | decode matvec 4096x4096, bf16 median (`bench_gguf`) |
   |---|---|---|---|
   | Q8_0 | supported | 8.5; 8.5 | 110 us |
-  | Q6_K | supported | 6.625; 6.5625 | 110 us |
+  | Q6_K | supported | 6.5625; 6.5625 | 110 us |
   | Q5_K | supported | 5.5; 5.5 | 113 us |
   | Q4_K | supported | 4.5; 4.5 | 94 us |
   | Q3_K | supported | 3.5; 3.4375 | 82 us |
@@ -116,6 +116,7 @@ Done:
   An unsupported tensor type fails `Gguf::load_model` with `Error::Unsupported` naming the
   tensor, its type and the supported list. Medians measured on a shared GPU (one run of 300
   interleaved repetitions); f32 activations were noisier (minima 65-101 us, same order).
+  Q6_K's planes column used to say 6.625 (the old 212-byte repack). The block is the file's 210 bytes per 256 weights, 6.5625 bpw verbatim.
 
 
 The remaining gaps are listed in [ROADMAP.md](ROADMAP.md#open-items-within-the-shipped-capabilities).

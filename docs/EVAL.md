@@ -138,9 +138,12 @@ such models. KLD and same-top are unaffected (the window cut drops terms of weig
 replica of the tool's arithmetic and file format, unit-tested by `tests/eval_metrics.rs`).
 
 ```
-cargo run --release -p rustymetal --example eval_ppl -- -m MODEL.gguf -f wiki.test.raw [-c 512] [--chunks N]
-    [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--logits FILE] [--tokens-from FILE] [--cpu]
-    [--exact|--t2] [--f32-residual]
+cargo run --release -p rustymetal --example eval_ppl -- (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu]
+    [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE]
+    [--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N]
+    [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap]
+    [--offload auto|none|engram|moe|layer] [--mem-budget-mib N] [--moe-cache-mib N] [--pin-moe-layers L0,L1]
+    [--ple|--shard PATH] [--engram PATH]
 ```
 
 - **Execution mode:** like the other inference CLIs, `eval_ppl` (`rustymetal eval-ppl`) defaults to
@@ -588,10 +591,10 @@ Speed (`bench-decode 64 128` three times, `bench-prefill 512,2048 1`, `llama-ben
 |---|---|---|
 | 196 - 208 / 261 +/- 3 | 3 408 (GPU time 3 800) / 4 344 +/- 5 | 4 290 (GPU time 4 440) / 4 289 +/- 0.4 |
 
-Decode is 0.75 to 0.80 of the reference (441 dispatches and 357 barriers per step, no LFM2-specific fusion yet); the first run
+Decode is 0.75 to 0.80 of the reference (441 dispatches and 357 barriers per step, no LFM2-specific fusion yet; that sentence describes this measurement, which predated LFM2 Fast fusion); the first run
 after a reboot reads the 5 GB file from disk (about 25 s to the first decode, then the figures above). Prefill is on par at 2048.
 Weights resident 4.71 GiB.
 
 `serve` smoke test (greedy, real file): a chat answer, a follow-up turn that reuses the stored conv state at the anchor
 (27 of 42 prompt tokens cached), and a `tools` request, which returns the model's Pythonic call as plain content (no tool
-family yet).
+family yet; that measurement predated `ToolFamily::Lfm2`).

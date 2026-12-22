@@ -160,9 +160,10 @@ reproduce:
   `add_bos_token`/`add_sep_token`, normalizer lowercase/strip-accents flags, `clean_spaces`).
   Unigram writes GGUF `"t5"` keys for `unigram_gguf` (pieces, f32 scores, token types, special id
   keys, `add_space_prefix`, `remove_extra_whitespaces`, optional `precompiled_charsmap` decoded from
-  base64; holes filled with `[PAD{id}]` type 5, score -10000). These are metadata only (round-trip
-  tests compare `Tokenizer::from_gguf` with `Tokenizer::from_file`, no tensors); tensor conversion
-  stays on the decoder architectures above. `add_*_token` flags come from `tokenizer.json`'s
+  base64; holes filled with `[PAD{id}]` type 5, score -10000). The WordPiece and Unigram
+  round-trip tests compare `Tokenizer::from_gguf` with `Tokenizer::from_file` (metadata, no tensors).
+  Tensor conversion also covers the encoder architectures (`encoder_tensors.rs`: `bert`, `roberta`,
+  `nomic-bert`, `t5encoder`, `gemma-embedding`), not only the decoder architectures above. `add_*_token` flags come from `tokenizer.json`'s
   post-processor, not tokenizer_config.json. Refused because the GGUF loaders cannot match them:
   WordPiece null/missing or `NFC` normalizers, `BertNormalizer` with `clean_text=false` or
   `handle_chinese_chars=false`, non-punctuation pre-tokenizers (`WhitespaceSplit`, anything but
@@ -173,7 +174,7 @@ reproduce:
   charsmap, Metaspace with a replacement other than `▁`, other pre-tokenizers.
 - **Pre-tokenizer fingerprint** (`get_vocab_base_pre` 2215): SHA-256 of Python's `str()` of
   `tokenizer.encode(chktxt)` (special tokens included). Supported: `0ef9807a...` llama-bpe (Llama 3),
-  `e636dc30...`, `d4540891...`, `6e040dfe...` qwen2, `d30d75d9...` qwen35. We compute it with rustymetal's tokenizer.json
+  `e636dc30...`, `d4540891...`, `6e040dfe...` qwen2, `d30d75d9...` qwen35, `0e9433cb...` pixtral. We compute it with rustymetal's tokenizer.json
   implementation and a zero-dependency SHA-256. The converter's `tokenizer` is transformers'
   `AutoTokenizer`, which (4.57.6, `PreTrainedTokenizerFast.__init__`) rebuilds a **top-level**
   pre-tokenizer that has an `add_prefix_space` key with `tokenizer_config.json`'s
@@ -251,8 +252,9 @@ reproduce:
   model types other than BPE, WordPiece and Unigram; normalizer/pre-tokenizer/post-processor shapes
   the GGUF loaders cannot match (above); rerankers and
   sentence-transformers directories (decoder checkpoints and `embedding_config.json`; the encoder
-  arches above accept `modules.json` layout described there), multimodal or quantised checkpoints,
-  unknown tensors; encoder families without a GGUF target (`modernbert`, `neobert`, `eurobert`,
+  arches above accept `modules.json` layout described there), multimodal checkpoints unless
+  `hf-to-gguf --text-only` (strips multimodal towers, unwraps `language_model` prefixes, and promotes
+  `text_config`; quantised checkpoints stay refused), unknown tensors; encoder families without a GGUF target (`modernbert`, `neobert`, `eurobert`,
   `jina-bert-v2`), causal `gemma3_text`, and SentenceTransformers entry types other than
   `Transformer`/`Pooling`/`Normalize`/`Dense` or more than three Dense layers.
 
@@ -266,7 +268,7 @@ pure, legacy, imatrix types, `--tensor-type` / `--output-tensor-type`; 1 and 3 t
 equals `convert_hf_to_gguf.py --outtype f16|bf16` + `llama-quantize` for F16/BF16 checkpoints. The
 measurements below were taken with `llama-quantize` 1.1.1 (historical). The pinned reference is now
 1.2.0, whose quantised files differ only in their 4-dimension tensor headers, and we now write those
-too ([QUANTIZE.md](QUANTIZE.md), Reference pin).
+too ([QUANTIZE.md](QUANTIZE.md), Reference pin). `hf-to-gguf` and `quantize` also take `--no-ple` (omit PLE / Engram lookup tables; metadata, the tokenizer and the layer projections stay) and `--ple-only` (export only that lookup shard; layer weights and `tokenizer.*` metadata are dropped). The two flags cannot be combined (exit 2). `quantize` has no `--text-only`.
 
 ## Measurements
 

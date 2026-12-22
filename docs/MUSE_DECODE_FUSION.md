@@ -20,7 +20,8 @@ the pair is its own dispatch, one fewer barrier and launch per norm.
 Numerics of the pair fusion (real Muse, 300 teacher-forced decode steps, fusion off against on, `examples/decode_logits`):
 top-1 299/300, mean KL 8.3e-6, max 2.4e-4: round-off of the 1024-thread against the 256-thread tree, comparable to the
 Q4_K kernel's 1.4e-5. The exact tier keeps its 256-thread tree and is untouched. Only Muse Glimmer uses
-`FastNormAddNorm` there and in Gemma 4 (below); GLM and the other architectures keep their separate norms.
+`FastNormAddNorm` there and in Gemma 4 (below). Nemotron-H uses `FastAddRmsNorm` (`try_fast_add_rms_norm`),
+the fourth kernel in `fast_fusion_caps().1`. GLM keeps its separate norms.
 
 ### Gemma 4
 
@@ -49,8 +50,9 @@ one 1024-thread group per row, at most `FAST_NORM_PAIR_MAX_ROWS` = 16 rows, GPU 
   once and emits the packed `[r_in (F32) | u | h_mlp | h2]` tuple the router and the MoE branch read: the
   router input `r_in` is the `f32` RMSNorm of `u` with `inv_sqrt_d * router_scale` applied on the fly, `h_mlp` is
   the dense branch's `ffn_norm(u)` and `h2` the MoE `pre_ffw_norm_2(u)`. MoE layers take this op in place of the
-  `FastNormAddNorm` pair; dense Gemma 4 layers keep the pair. It needs the three norms' eps to be bit-equal to
-  `rms_norm_eps`, `top_k <= 16`, and only runs under `ExecMode::Fast`, else the unfused ops run.
+  `FastNormAddNorm` pair; dense Gemma 4 layers keep the pair. `eps1` is `post_attn_norm.eps` (its own value).
+  `layer_post_attn_norm.eps` and `pre_ffw_norm_2.eps` must be bit-equal to `rms_norm_eps` (`eps2`). It also needs
+  `top_k <= 16`, and only runs under `ExecMode::Fast`, else the unfused ops run.
 - `Prim::FastGemma4PostFfnNorms` (`t1_gemma4_post_ffn_norms_<dt>_<wt>`) fuses the closing MoE FFN norm chain
   `post_ffw_norm_1(yd_mlp) + y2 -> post_ffn_norm -> + u -> optional layer_output_scale -> optional next-layer input_norm`
   into one 1024-thread dispatch with exact RNE + canonical-NaN `T`-rounding at every intermediate boundary
@@ -83,9 +85,12 @@ estimated at 0.3 ms and not done. GLM-4.7-Flash (MoE, other norms) decodes the s
 Both fused ops are created only when the encoder can run them: the norm pair needs a pipeline of 1024-thread groups
 (and at most 16 rows), the gated decode only needs one query row, `D` in `{64, 128, 256, 512}` and head-strided
 (dense) K/V (it folds into the `simd_sum`-only split-K decode, so there is no `simdgroup_f16_f32` gate;
-`fast_fusion_caps().0` is enabled whenever a Metal context is present and `!FORCE_NO_FUSION`).
+`fast_fusion_caps().0` is that same context-present flag for `FastFlashDecodeGated`, `FastGatherGgufSwiGluOai`
+and `FastGatherGgufMatmulBias`, whenever a Metal context is present and `!FORCE_NO_FUSION`).
 The Gemma 4 fused norms check the same 1024-thread-group capability (`fast_fusion_caps().1` probes
-`t1_attn_norm_add_norm_f32_f32`, `t1_moe_combine_rms_norm_f32_f32` and `t1_gemma4_post_attn_norms_f32_f32`). A
+`t1_attn_norm_add_norm_f32_f32`, `t1_attn_add_rms_norm_f32_f32` (`FastAddRmsNorm`, used by Nemotron-H),
+`t1_moe_combine_rms_norm_f32_f32`, `t1_gemma4_post_attn_norms_f32_f32`, and
+`t1_gemma4_post_ffn_norms_f32_f32` (`FastGemma4PostFfnNorms`)). A
 device or call without them gets the separate ops from the same builders (`Array::try_fast_norm_add_norm`,
 `Array::try_fast_flash_decode_gated`), so a forward never fails at encode time; `tests/fast_fusion_caps.rs` simulates
 a device without the capabilities (`force_no_fast_fusion`) and checks that the norms and the gate are still applied.
