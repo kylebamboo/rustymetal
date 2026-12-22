@@ -34,6 +34,7 @@
 mod block;
 mod clonefile;
 mod file_nocache;
+pub mod host;
 mod objc;
 pub mod sys;
 
