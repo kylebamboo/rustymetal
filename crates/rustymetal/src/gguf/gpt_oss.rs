@@ -120,17 +120,15 @@ impl Gguf {
             }
         };
         let experts = |name: &str, shape: [usize; 3], float: FloatLoader<'_>| -> Result<Experts> {
+            let t = self.need(name)?;
+            if t.shape() != shape {
+                return Err(Error::Format(format!("{name}: expected {shape:?}, got {:?}", t.shape())));
+            }
             if let Some(h) = moe_store.and_then(|s| crate::moe_store::handle_for_gguf_tensor(s, name)) {
                 return Ok(Experts::Offloaded(h));
             }
             match quant(name)? {
-                Some(fmt) => {
-                    let t = self.need(name)?;
-                    if t.shape() != shape {
-                        return Err(Error::Format(format!("{name}: expected {shape:?}, got {:?}", t.shape())));
-                    }
-                    Ok(Experts::Gguf { w: self.gguf_weight(name, fmt, &shape)? })
-                }
+                Some(fmt) => Ok(Experts::Gguf { w: self.gguf_weight(name, fmt, &shape)? }),
                 None => Ok(Experts::Dense { w: float(name, &shape, act)? }),
             }
         };

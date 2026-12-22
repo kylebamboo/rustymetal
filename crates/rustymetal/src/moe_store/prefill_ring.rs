@@ -6,8 +6,8 @@
 
 use super::layout::{PhysicalMoeLayerDesc, PrefillStagingMode};
 pub use super::prefill_bank::{
-    BankPlaneBinding, DirectoryLifecycle, EvalSubmitSync, GlobalPrefillBank, GpuFenceTicket,
-    GpuStreamSync,
+    BankPlaneBinding, DirectoryLifecycle, GlobalPrefillBank, GpuFenceTicket, GpuStreamSync,
+    NoopStreamSync,
 };
 use super::prefill_worker::{
     PrefetchJob, PrefetchShared, compute_layer_plane_offsets, load_layer_into_packed_buf,
@@ -58,12 +58,6 @@ impl PrefillStagingRing {
 
     pub const fn mode(&self) -> PrefillStagingMode { self.mode }
     pub fn bank(&self, bank_idx: usize) -> &GlobalPrefillBank { &self.banks[bank_idx % self.banks.len()] }
-
-    pub fn record_decode_dispatch<S: GpuStreamSync>(&mut self, sync: &mut S) {
-        self.phase = ArenaPhase::InDecode;
-        self.bank_loaded_layer = [None, None];
-        self.last_decode_gpu_ticket = Some(sync.commit_async_with_ticket());
-    }
 
     pub fn enter_prefill<D: DirectoryLifecycle, S: GpuStreamSync>(
         &mut self, dir: &mut D, sync: &mut S, first_layer: Option<u16>, layers: &BTreeMap<u16, PhysicalMoeLayerDesc>,
@@ -204,7 +198,12 @@ impl PrefillStagingRing {
 impl Drop for PrefillStagingRing {
     fn drop(&mut self) {
         let (lock, work_cv, _) = &*self.worker_shared;
-        if let Ok(mut st) = lock.lock() { st.shutdown = true; st.pending = None; work_cv.notify_all(); }
+        {
+            let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.shutdown = true;
+            st.pending = None;
+            work_cv.notify_all();
+        }
         if let Some(h) = self.worker_handle.take() { let _ = h.join(); }
     }
 }

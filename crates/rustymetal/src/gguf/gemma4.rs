@@ -377,12 +377,12 @@ impl Gguf {
             Ok(a)
         };
         let load_experts_3d = |name: &str, e: usize, out_dim: usize, in_dim: usize, detach: &mut Vec<Array>| -> Result<Experts> {
-            if let Some(h) = moe_store.and_then(|s| crate::moe_store::handle_for_gguf_tensor(s, name)) {
-                return Ok(Experts::Offloaded(h));
-            }
             let t = self.need(name)?;
             if t.shape() != [e, out_dim, in_dim] {
                 return Err(Error::Format(format!("{name}: expected [{e}, {out_dim}, {in_dim}], got {:?}", t.shape())));
+            }
+            if let Some(h) = moe_store.and_then(|s| crate::moe_store::handle_for_gguf_tensor(s, name)) {
+                return Ok(Experts::Offloaded(h));
             }
             if t.ty.dtype().is_none() {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
@@ -402,12 +402,12 @@ impl Gguf {
             }
         };
         let load_split_gate_up = |name: &str, e: usize, im: usize, in_dim: usize, detach: &mut Vec<Array>| -> Result<(Experts, Experts)> {
-            if let Some((g, u)) = moe_store.and_then(|s| crate::moe_store::split_gate_up_handles(s, name)) {
-                return Ok((Experts::Offloaded(g), Experts::Offloaded(u)));
-            }
             let t = self.need(name)?;
             if t.shape() != [e, 2 * im, in_dim] {
                 return Err(Error::Format(format!("{name}: expected [{e}, {}, {in_dim}], got {:?}", 2 * im, t.shape())));
+            }
+            if let Some((g, u)) = moe_store.and_then(|s| crate::moe_store::split_gate_up_handles(s, name)) {
+                return Ok((Experts::Offloaded(g), Experts::Offloaded(u)));
             }
             if t.ty.dtype().is_none() {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {

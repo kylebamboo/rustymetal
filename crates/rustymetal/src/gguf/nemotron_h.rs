@@ -120,17 +120,15 @@ impl<'a> TensorReader<'a> {
 
     /// Packed experts `[E, N, K]`.
     pub(super) fn experts(&self, name: &str, shape: [usize; 3]) -> Result<Experts> {
+        let t = self.g.need(name)?;
+        if t.shape() != shape {
+            return Err(Error::Format(format!("{name}: expected {shape:?}, got {:?}", t.shape())));
+        }
         if let Some(h) = self.moe_store.and_then(|s| crate::moe_store::handle_for_gguf_tensor(s, name)) {
             return Ok(Experts::Offloaded(h));
         }
         match self.quant(name)? {
-            Some(fmt) => {
-                let t = self.g.need(name)?;
-                if t.shape() != shape {
-                    return Err(Error::Format(format!("{name}: expected {shape:?}, got {:?}", t.shape())));
-                }
-                Ok(Experts::Gguf { w: self.g.gguf_weight(name, fmt, &shape)? })
-            }
+            Some(fmt) => Ok(Experts::Gguf { w: self.g.gguf_weight(name, fmt, &shape)? }),
             None => Ok(Experts::Dense { w: self.native(name, &shape)? }),
         }
     }

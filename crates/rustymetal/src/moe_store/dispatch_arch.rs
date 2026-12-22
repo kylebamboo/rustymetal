@@ -9,7 +9,15 @@ use crate::lora::{LoraLayer, adapt_gathered_all, scale_input_gathered};
 use crate::moe::Experts;
 use crate::{Array, BinaryOp, Dtype, Error, MatmulImpl, Result};
 
-fn split_fused_gate_up(gu: &Experts, half_rows: usize) -> Result<(Experts, Experts)> {
+/// Split a 2-arena fused `GateUp` `[pool, 2*I, D]` expert view into `(Gate, Up)` `[pool, I, D]`,
+/// deriving `half_i = gu.dims().0 / 2` and asserting `gu.dims().0 == 2 * expected_half_i`.
+pub fn split_fused_gate_up_checked(gu: &Experts, expected_half_i: usize) -> Result<(Experts, Experts)> {
+    let gu_rows = gu.dims().0;
+    let want = expected_half_i.checked_mul(2).ok_or_else(|| Error::Internal("offload: fused gate_up 2*I overflow".into()))?;
+    if gu_rows != want || expected_half_i == 0 {
+        return Err(Error::Internal(format!("offload: fused gate_up rows {gu_rows} != 2 * I ({want})")));
+    }
+    let half_rows = gu_rows / 2;
     match gu {
         Experts::Dense { w } => Ok((
             Experts::Dense { w: w.try_slice(1, 0, half_rows)? },
@@ -26,81 +34,76 @@ fn split_fused_gate_up(gu: &Experts, half_rows: usize) -> Result<(Experts, Exper
     }
 }
 
+fn slice_span(x: &Array, span: &std::ops::Range<usize>) -> Result<Array> {
+    if span.start == 0 && span.end == x.shape()[0] { Ok(x.clone()) } else { x.try_slice(0, span.start, span.end) }
+}
+
 /// Standard `SparseMoe` (and LoRA-adapted) offloaded forward: base weights use `slot_ids`,
 /// while LoRA `adapt_gathered_all` and IA³ `scale_input_gathered` use `orig_idx`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_sparse_moe(
-    handle: &OffloadedExpert,
-    hb: &Array,
-    orig_idx: &Array,
-    mm: MatmulImpl,
-    mm_down: MatmulImpl,
-    adapters: [Option<&LoraLayer>; 3],
+    handle: &OffloadedExpert, hb: &Array, orig_idx: &Array,
+    mm: MatmulImpl, mm_down: MatmulImpl, adapters: [Option<&LoraLayer>; 3],
 ) -> Result<Array> {
     let [gate_l, up_l, down_l] = adapters;
-    let half_i = handle.rows;
+    let expected_i = handle.cols;
     handle.store.eval_layer(handle.phys_layer, orig_idx, &[hb], |views, slots, o_idx, span| {
-        let hb_c = if span.start == 0 && span.end == hb.shape()[0] {
-            hb.clone()
-        } else {
-            hb.try_slice(0, span.start, span.end)?
-        };
+        let hb_c = slice_span(hb, &span)?;
         let (g_ex, u_ex, d_ex, g_idx, u_idx, d_idx) = if views.len() == 2 {
-            let (g, u) = split_fused_gate_up(&views[0], half_i)?;
+            let (g, u) = split_fused_gate_up_checked(&views[0], expected_i)?;
             (g, u, views[1].clone(), &slots[0], &slots[0], &slots[1])
         } else {
             (views[0].clone(), views[1].clone(), views[2].clone(), &slots[0], &slots[1], &slots[2])
         };
         let a = if gate_l.is_none() && up_l.is_none() {
-            let g_out = g_ex.forward_with(&hb_c, g_idx, mm)?;
-            let u_out = u_ex.forward_with(&hb_c, u_idx, mm)?;
-            Array::try_swiglu(&g_out, &u_out)?
+            Array::try_swiglu(&g_ex.forward_with(&hb_c, g_idx, mm)?, &u_ex.forward_with(&hb_c, u_idx, mm)?)?
         } else {
             let g_base = g_ex.forward_with(&hb_c, g_idx, mm)?;
             let u_base = u_ex.forward_with(&hb_c, u_idx, mm)?;
             let gu = adapt_gathered_all(vec![g_base, u_base], &hb_c, o_idx, &[gate_l, up_l])?;
-            let [g, u] = gu.as_slice() else {
-                return Err(Error::Internal("expert gate_up yields two outputs".into()));
-            };
+            let [g, u] = gu.as_slice() else { return Err(Error::Internal("expert gate_up yields two outputs".into())); };
             Array::try_swiglu(g, u)?
         };
         let a_in = scale_input_gathered(&a, o_idx, down_l)?;
         let y_base = d_ex.forward_with(&a_in, d_idx, mm_down)?;
         if down_l.is_some() {
             let [y] = adapt_gathered_all(vec![y_base], &a_in, o_idx, &[down_l])?
-                .try_into()
-                .map_err(|_| Error::Internal("expert down yields one output".into()))?;
+                .try_into().map_err(|_| Error::Internal("expert down yields one output".into()))?;
             Ok(y)
-        } else {
-            Ok(y_base)
-        }
+        } else { Ok(y_base) }
     })
 }
 
 /// Gemma 4 offloaded MoE forward: base weights use `slot_ids`, `down_exps_scale` uses `orig_idx`.
 pub fn run_gemma4_moe(
-    handle: &OffloadedExpert,
-    h2: &Array,
-    orig_idx: &Array,
-    down_exps_scale: Option<&Array>,
-    mm: MatmulImpl,
+    handle: &OffloadedExpert, h2: &Array, orig_idx: &Array, down_exps_scale: Option<&Array>, mm: MatmulImpl,
 ) -> Result<Array> {
-    let half_i = handle.rows;
-    handle.store.eval_layer(handle.phys_layer, orig_idx, &[h2], |views, slots, o_idx, span| {
-        let h_c = if span.start == 0 && span.end == h2.shape()[0] {
-            h2.clone()
-        } else {
-            h2.try_slice(0, span.start, span.end)?
-        };
+    Ok(run_gemma4_moe_tap(handle, h2, orig_idx, down_exps_scale, mm, false, false)?.0)
+}
+
+/// Gemma 4 offloaded MoE forward with optional pre-down `a_exp` capture and `stop_here` short-circuit.
+pub fn run_gemma4_moe_tap(
+    handle: &OffloadedExpert, h2: &Array, orig_idx: &Array,
+    down_exps_scale: Option<&Array>, mm: MatmulImpl, capture_act: bool, stop_here: bool,
+) -> Result<(Array, Option<Array>)> {
+    let expected_i = handle.cols;
+    let mut cap_a: Option<Array> = None;
+    let out = handle.store.eval_layer(handle.phys_layer, orig_idx, &[h2], |views, slots, o_idx, span| {
+        let h_c = slice_span(h2, &span)?;
         let (g_ex, u_ex, d_ex, g_idx, u_idx, d_idx) = if views.len() == 2 {
-            let (g, u) = split_fused_gate_up(&views[0], half_i)?;
+            let (g, u) = split_fused_gate_up_checked(&views[0], expected_i)?;
             (g, u, views[1].clone(), &slots[0], &slots[0], &slots[1])
         } else {
             (views[0].clone(), views[1].clone(), views[2].clone(), &slots[0], &slots[1], &slots[2])
         };
-        let yg = g_ex.forward_with(&h_c, g_idx, mm)?;
-        let yu = u_ex.forward_with(&h_c, u_idx, mm)?;
-        let act = crate::gemma4::geglu(&yg, &yu)?;
+        let act = crate::gemma4::geglu(&g_ex.forward_with(&h_c, g_idx, mm)?, &u_ex.forward_with(&h_c, u_idx, mm)?)?;
+        if capture_act {
+            cap_a = Some(match cap_a.take() {
+                Some(prev) => Array::try_concatenate(&[&prev, &act], 0)?,
+                None => act.clone(),
+            });
+        }
+        if stop_here { return Ok(act); }
         let mut y = d_ex.forward_with(&act, d_idx, mm)?;
         if let Some(sc) = down_exps_scale {
             let (rows_c, k_c) = (o_idx.shape()[0], o_idx.shape()[1]);
@@ -110,7 +113,8 @@ pub fn run_gemma4_moe(
             y = y.try_astype(Dtype::F32)?.try_binary(&s3, BinaryOp::Mul)?.try_astype(dt)?;
         }
         Ok(y)
-    })
+    })?;
+    Ok((out, cap_a))
 }
 
 /// gpt-oss offloaded MoE forward: bypasses fused-bias kernels and runs unfused
@@ -126,11 +130,7 @@ pub fn run_gpt_oss_moe(
     mm: MatmulImpl,
 ) -> Result<Array> {
     handle.store.eval_layer(handle.phys_layer, orig_idx, &[hb], |views, slots, o_idx, span| {
-        let hb_c = if span.start == 0 && span.end == hb.shape()[0] {
-            hb.clone()
-        } else {
-            hb.try_slice(0, span.start, span.end)?
-        };
+        let hb_c = slice_span(hb, &span)?;
         let g = crate::gpt_oss::add_expert_bias(&views[0].forward_with(&hb_c, &slots[0], mm)?, gate_bias, o_idx)?;
         let u = crate::gpt_oss::add_expert_bias(&views[1].forward_with(&hb_c, &slots[1], mm)?, up_bias, o_idx)?;
         let a = crate::gpt_oss::swiglu_oai(&g, &u, crate::gpt_oss::SWIGLU_OAI_ALPHA, crate::gpt_oss::SWIGLU_OAI_LIMIT)?;
@@ -153,11 +153,7 @@ pub fn run_inkling2_moe(
     let [gate_l, up_l, down_l] = adapters;
     let dt = hb.dtype();
     handle.store.eval_layer(handle.phys_layer, orig_idx, &[hb], |views, slots, o_idx, span| {
-        let hb_c = if span.start == 0 && span.end == hb.shape()[0] {
-            hb.clone()
-        } else {
-            hb.try_slice(0, span.start, span.end)?
-        };
+        let hb_c = slice_span(hb, &span)?;
         let gu = views[0].forward_with(&hb_c, &slots[0], mm)?;
         let (gate, up) = if gate_l.is_none() && up_l.is_none() {
             (gu.try_slice(-1, 0, im)?.try_astype(Dtype::F32)?, gu.try_slice(-1, im, 2 * im)?.try_astype(Dtype::F32)?)
@@ -191,11 +187,7 @@ pub fn run_nemotron_h_moe(
 ) -> Result<Array> {
     let dt = hb.dtype();
     handle.store.eval_layer(handle.phys_layer, orig_idx, &[hb], |views, slots, _o_idx, span| {
-        let hb_c = if span.start == 0 && span.end == hb.shape()[0] {
-            hb.clone()
-        } else {
-            hb.try_slice(0, span.start, span.end)?
-        };
+        let hb_c = slice_span(hb, &span)?;
         let u = views[0].forward_with(&hb_c, &slots[0], mm)?.try_astype(Dtype::F32)?;
         let zero = Array::scalar(0.0, u.device())?;
         let r = u.try_binary(&zero, BinaryOp::Maximum)?;

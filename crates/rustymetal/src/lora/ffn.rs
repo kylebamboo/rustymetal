@@ -258,14 +258,7 @@ fn moe_forward_probed(
         let y_opt = h.store.eval_layer(h.phys_layer, &idx, &[&hb], |views, slots, o_idx, span| {
             let hb_c = if span.start == 0 && span.end == hb.shape()[0] { hb.clone() } else { hb.try_slice(0, span.start, span.end)? };
             let (g_ex, u_ex, d_ex, g_i, u_i, d_i) = if views.len() == 2 {
-                let (g, u) = match &views[0] {
-                    crate::moe::Experts::Dense { w } => (crate::moe::Experts::Dense { w: w.try_slice(1, 0, h.rows)? }, crate::moe::Experts::Dense { w: w.try_slice(1, h.rows, 2 * h.rows)? }),
-                    crate::moe::Experts::Gguf { w } => {
-                        let mut p = w.try_split_expert_rows(&[h.rows, h.rows])?.into_iter();
-                        (crate::moe::Experts::Gguf { w: p.next().ok_or_else(|| Error::Internal("split".into()))? }, crate::moe::Experts::Gguf { w: p.next().ok_or_else(|| Error::Internal("split".into()))? })
-                    }
-                    _ => return Err(Error::Unsupported("offload fused split".into())),
-                };
+                let (g, u) = crate::moe_store::dispatch_arch::split_fused_gate_up_checked(&views[0], h.cols)?;
                 (g, u, views[1].clone(), &slots[0], &slots[0], &slots[1])
             } else {
                 (views[0].clone(), views[1].clone(), views[2].clone(), &slots[0], &slots[1], &slots[2])

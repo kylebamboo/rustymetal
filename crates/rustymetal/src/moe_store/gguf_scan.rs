@@ -3,6 +3,7 @@
 
 #![deny(unsafe_code)]
 
+use super::format_ops::{classify_nvfp4_scales, expected_dense_expert_dtype};
 use super::layout::{
     ComponentRole, ComponentSource, ComponentSpec, MoeArchKind, MoeTopologyKind,
     PhysicalMoeLayerDesc, use_fused_gate_up_arena,
@@ -44,9 +45,11 @@ fn visit_count(mc: &ModelConfig, phys_layer: usize) -> u8 {
 pub(super) fn scan_moe_layers(
     g: &Gguf,
     mc: &ModelConfig,
+    f32_residual: bool,
     enable_f_nocache: bool,
 ) -> Result<Vec<PhysicalMoeLayerDesc>> {
     let arch = arch_kind(mc.arch);
+    let embd_ty = g.info("token_embd.weight").map_or(crate::gguf::GgmlType::F32, |t| t.ty);
     let top_k = mc.config.moe.as_ref().map(|m| m.num_experts_per_tok)
         .or_else(|| mc.gemma4.as_ref().map(|g4| g4.num_experts_per_tok))
         .or_else(|| mc.nemotron_h.as_ref().map(|nh| nh.num_experts_per_tok))
@@ -80,14 +83,24 @@ pub(super) fn scan_moe_layers(
         let num_experts = dn_sh[0];
         let mut make_src = |name: &str, role: ComponentRole, rows: usize, cols: usize, stride_mul: usize, inner_mul: usize| -> Result<ComponentSource> {
             let (t, path, file_off) = g.tensor_file_offset(name)?;
-            let fmt = OffloadWeightFormat::from_ggml_type(t.ty).ok_or_else(|| {
+            let raw_fmt = OffloadWeightFormat::from_ggml_type(t.ty).ok_or_else(|| {
                 MoeStoreError::UnsupportedStreamFormat { name: name.to_owned(), fmt: t.ty.name() }
             })?;
-            let spec = ComponentSpec::from_format(name, fmt, rows, cols)?;
+            let (spec, raw_dense_dtype) = if let OffloadWeightFormat::Dense(file_dt) = raw_fmt {
+                let target_dt = expected_dense_expert_dtype(mc.arch, embd_ty, file_dt, f32_residual);
+                let s = ComponentSpec::from_dense_cast(name, file_dt, target_dt, rows, cols)?;
+                (s, (file_dt != target_dt).then_some(file_dt))
+            } else {
+                (ComponentSpec::from_format(name, raw_fmt, rows, cols)?, None)
+            };
             let (source_id, blob) = open_blob(path)?;
-            let nvfp4_scales = if matches!(fmt, OffloadWeightFormat::Gguf(crate::GgufFormat::NVFP4)) {
-                let n_rows = num_experts.checked_mul(rows).ok_or(MoeStoreError::ArithmeticOverflow)?;
-                Some(Arc::<[f32]>::from(g.tensor_scale(name, n_rows, num_experts)?))
+            let nvfp4_scales = if matches!(raw_fmt, OffloadWeightFormat::Gguf(crate::GgufFormat::NVFP4)) {
+                let true_rows = num_experts
+                    .checked_mul(rows)
+                    .and_then(|v| v.checked_mul(stride_mul))
+                    .ok_or(MoeStoreError::ArithmeticOverflow)?;
+                let raw_sc = g.tensor_scale(name, true_rows, num_experts)?;
+                Some(classify_nvfp4_scales(raw_sc, num_experts, rows, stride_mul, inner_mul)?)
             } else {
                 None
             };
@@ -95,7 +108,7 @@ pub(super) fn scan_moe_layers(
                 role, source_id, tensor_data_offset: file_off as u64,
                 expert_file_stride_bytes: spec.raw_expert_bytes.checked_mul(stride_mul).ok_or(MoeStoreError::ArithmeticOverflow)?,
                 expert_inner_offset_bytes: spec.raw_expert_bytes.checked_mul(inner_mul).ok_or(MoeStoreError::ArithmeticOverflow)?,
-                spec, nvfp4_scales, blob,
+                spec, nvfp4_scales, raw_dense_dtype, blob,
             })
         };
         let (topology, components) = if let Some(gu_info) = g.info(&gu_name) {
@@ -110,6 +123,7 @@ pub(super) fn scan_moe_layers(
                 let gu = make_src(&gu_name, ComponentRole::GateUp, gu_sh[1], d, 1, 0)?;
                 (MoeTopologyKind::FusedGateUpDown, vec![gu, dn])
             } else {
+                g.refuse_tensor_scale(&gu_name)?;
                 let gate = make_src(&gu_name, ComponentRole::Gate, half_i, d, 2, 0)?;
                 let up = make_src(&gu_name, ComponentRole::Up, half_i, d, 2, 1)?;
                 (MoeTopologyKind::SplitGateUpDown, vec![gate, up, dn])
