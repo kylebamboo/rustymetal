@@ -81,7 +81,7 @@ make mutants        # print the quantised matmul merge-step kill matrix (docs/MU
 make all            # + whole workspace in the test profile (`make test-debug-full`), fpcheck --full,
                     # 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
 cargo run --release -p kernels --bin fpcheck -- --full   # FP contract check on this machine
-cargo run --release -p kernels --bin spillcheck          # T1 decode kernel register-spill audit (reflection usageFlags); exits 1 if any kernel spills (all 18 t1_attn_rel_sink_decode* pipelines report 0 after the lane-g scalar change)
+cargo run --release -p kernels --bin spillcheck          # T1 decode kernel register-spill audit (reflection usageFlags); exits 1 if any kernel spills (all 18 t1_attn_rel_sink_decode* pipelines and all t1_gguf_q6k_* pipelines report 0; the Gemma 4 Fast decode norms and MoE Q4_0 kernels are in the 566 decode kernels, 564 without simdgroup bf16)
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
 

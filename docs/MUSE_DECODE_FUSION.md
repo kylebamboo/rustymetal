@@ -36,6 +36,27 @@ The kernel against the separate ops on Gemma-shaped rows: within 3 ulp (bf16, f1
 4.4e-2) as the Exact tier is from it (281/300, 5.5e-2), and closer to the Exact tier (286/300, 2.4e-2); teacher-forced Gemma 4 decode on
 generic text is that sensitive to any last-place change. Prefill chunks of more than 16 rows are untouched (a tail chunk or a short prompt of at most 16 rows does take the fused kernel), and the 512-token chunks of `eval_ppl` are more than 16 rows, so that perplexity is unchanged.
 
+### Gemma 4: the other two fused decode norms (`FastMoeCombineRmsNorm`, `FastGemma4PostAttnNorms`)
+
+Two more Fast-tier norm fusions landed for Gemma 4 decode (`msl/fast/norm_t1.metal`, `eval/fast_norm.rs`; both
+one 1024-thread group per row, at most `FAST_NORM_PAIR_MAX_ROWS` = 16 rows, GPU only, `D <= 4096`):
+
+- `Prim::FastMoeCombineRmsNorm` (`t1_moe_combine_rms_norm_<dt>_<wt>`) folds the per-expert `down_exps_scale`
+  multiply, the `combine(w_route, d_exp)` weighted sum and the trailing `post_ffw_norm_2` RMSNorm into one dispatch.
+  A gathered expert index `e >= E` yields a canonical quiet NaN (`0x7fc00000`). Built in
+  `finish_gemma4_moe_down_with` when `fast` is set and the norm weight dtype is `dt` or `F32`.
+- `Prim::FastGemma4PostAttnNorms` (`t1_gemma4_post_attn_norms_<dt>_<wt>`) computes `u = x + post_attn_norm(yo)`
+  once and emits the packed `[r_in (F32) | u | h_mlp | h2]` tuple the router and the MoE branch read: the
+  router input `r_in` is the `f32` RMSNorm of `u` with `inv_sqrt_d * router_scale` applied on the fly, `h_mlp` is
+  the dense branch's `ffn_norm(u)` and `h2` the MoE `pre_ffw_norm_2(u)`. MoE layers take this op in place of the
+  `FastNormAddNorm` pair; dense Gemma 4 layers keep the pair. It needs the three norms' eps to be bit-equal to
+  `rms_norm_eps`, `top_k <= 16`, and only runs under `ExecMode::Fast`, else the unfused ops run.
+
+Both run in single-slot and batched Gemma 4 decode (`gemma4/batch_decode.rs`), and are bypassed under
+`ExecMode::Exact`, row caps over 16, or eps mismatches. Dispatch lock, `<= 3` ULP parity on `BF16`/`F16` outlier rows,
+massive-activation non-cancellation, `e >= E` NaN propagation and silent fallbacks are pinned by
+`crates/rustymetal/tests/gemma4_fast_decode.rs`.
+
 ## Attention gate fold
 
 The attention gate folds into the decode reduce the same way: `Prim::FastFlashDecodeGated` (`Array::try_fast_flash_decode_gated`)
@@ -52,7 +73,9 @@ estimated at 0.3 ms and not done. GLM-4.7-Flash (MoE, other norms) decodes the s
 ## Capabilities are decided when the op is built
 
 Both fused ops are created only when the encoder can run them: the norm pair needs a pipeline of 1024-thread groups
-(and at most 16 rows), the gated decode needs hardware `simdgroup_matrix` (Apple7 and later) and head-strided K/V. A
+(and at most 16 rows), the gated decode needs hardware `simdgroup_matrix` (Apple7 and later) and head-strided K/V.
+The Gemma 4 fused norms check the same 1024-thread-group capability (`fast_fusion_caps().1` probes
+`t1_attn_norm_add_norm_f32_f32`, `t1_moe_combine_rms_norm_f32_f32` and `t1_gemma4_post_attn_norms_f32_f32`). A
 device or call without them gets the separate ops from the same builders (`Array::try_fast_norm_add_norm`,
 `Array::try_fast_flash_decode_gated`), so a forward never fails at encode time; `tests/fast_fusion_caps.rs` simulates
 a device without the capabilities (`force_no_fast_fusion`) and checks that the norms and the gate are still applied.
