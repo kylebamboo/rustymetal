@@ -1,7 +1,11 @@
 //! Deterministic `rustymetal wsp apply-edits` subcommand: replays ordered `ops[]` from a
 //! `schema_version: 2` `edits.json` onto a freshly loaded dense safetensors checkpoint via
 //! [`WeightEditSession`] (exact `f32::from_bits` operands) and exports a standalone patched
-//! safetensors checkpoint via [`save_patched_safetensors`] (`<= 32 MiB` streaming writer RAM).
+//! safetensors checkpoint via [`save_patched_safetensors`] (`<= 32 MiB` streaming writer scratch
+//! buffers: `8 MiB` chunk buffer + `1 MiB` `BufWriter`, zero `Weights::open_dir`, zero
+//! untouched-shard RSS spike; total process RSS also includes resident pages of each patched
+//! tensor read from storage, without ever calling `madvise(MADV_DONTNEED)` on live `MAP_PRIVATE`
+//! edited storage).
 
 use super::ApplyEditsArgs;
 use rustymetal::finetune::export::check_patched_export_dirs;

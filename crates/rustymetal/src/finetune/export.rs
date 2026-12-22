@@ -11,7 +11,8 @@ pub use patched::{PatchOpts, PatchSource, PatchTensor, PatchedReport, save_patch
 #[doc(hidden)]
 pub use patched::check_patched_export_dirs;
 pub(crate) use patched::{
-    precheck_patched_export, read_patched_source_tensor_names, save_patched_safetensors_with_paths,
+    precheck_patched_export, read_patched_source_tensor_dtype, read_patched_source_tensor_names,
+    save_patched_safetensors_with_paths,
 };
 
 use crate::nn::{LlamaModel, Weights};

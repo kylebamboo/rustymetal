@@ -9,10 +9,8 @@ use super::session::WeightEditSession;
 use crate::finetune::{PatchSource, PatchTensor};
 use crate::json::{self, Json};
 use crate::nn::{FeedForward, LlamaModel, Mixer};
-use crate::{Error, Result};
+use crate::{Array, Dtype, Error, Result};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
 /// On-disk Hugging Face safetensors layout for standard `FeedForward::Moe` (`TargetKey::MoeDown`).
@@ -485,53 +483,6 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
     Ok(out)
 }
 
-fn read_checkpoint_tensor_names(src_dir: &Path) -> Result<HashSet<String>> {
-    let idx_path = src_dir.join("model.safetensors.index.json");
-    if idx_path.is_file() {
-        let raw = std::fs::read(&idx_path)
-            .map_err(|e| Error::Io(format!("{}: {e}", idx_path.display())))?;
-        let doc = json::parse_bytes(&raw)?;
-        if let Some(wm) = doc.get("weight_map").and_then(Json::as_object) {
-            return Ok(wm.iter().map(|(k, _)| k.clone()).collect());
-        }
-    }
-    let mut paths = if src_dir.join("model.safetensors").is_file() {
-        vec![src_dir.join("model.safetensors")]
-    } else {
-        std::fs::read_dir(src_dir)
-            .map_err(|e| Error::Io(format!("{}: {e}", src_dir.display())))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                n.starts_with("model") && n.ends_with(".safetensors")
-            })
-            .collect()
-    };
-    paths.sort();
-    let mut names = HashSet::new();
-    for p in paths {
-        let io = |e: std::io::Error| Error::Io(format!("{}: {e}", p.display()));
-        let mut f = File::open(&p).map_err(io)?;
-        let mut n8 = [0u8; 8];
-        f.read_exact(&mut n8).map_err(io)?;
-        let n = usize::try_from(u64::from_le_bytes(n8))
-            .ok()
-            .filter(|&n| n <= crate::safetensors::MAX_HEADER_BYTES)
-            .ok_or_else(|| Error::Format(format!("{}: invalid safetensors header length", p.display())))?;
-        let mut head = vec![0u8; n];
-        f.read_exact(&mut head).map_err(io)?;
-        let doc = json::parse_bytes(&head)?;
-        if let Some(obj) = doc.as_object() {
-            for (k, _) in obj {
-                if k != "__metadata__" {
-                    names.insert(k.clone());
-                }
-            }
-        }
-    }
-    Ok(names)
-}
-
 fn moe_down_candidates(prefix: &str, layer: usize, expert: usize) -> ([String; 6], [String; 4]) {
     let lp = format!("{prefix}layers.{layer}");
     let whole = [
@@ -651,7 +602,7 @@ pub fn replay_edits_json(
 ) -> Result<WeightEditSession> {
     let parsed_ops = parse_edits_json_v2(edits_json_text)?;
     let src_names = match src_dir {
-        Some(d) => Some(read_checkpoint_tensor_names(d)?),
+        Some(d) => Some(crate::finetune::export::read_patched_source_tensor_names(d)?),
         None => None,
     };
     for (idx, entry) in parsed_ops.iter().enumerate() {
@@ -670,14 +621,15 @@ pub fn replay_edits_json(
 }
 
 /// Collect deduplicated [`PatchTensor`]s for all applied edits in `session` against `model` and
-/// `src_dir` (resolving 3-D fused `Whole` vs 2-D per-expert `Slice` MoE layouts from `src_dir`
-/// headers without calling `Weights::open_dir`).
+/// `src_dir` (resolving 3-D fused `Whole` vs 2-D per-expert `Slice` MoE layouts and narrowing
+/// Gemma 4 `F32` `down_exps_scale` back to on-disk `BF16`/`F16` `router.per_expert_scale` from
+/// `src_dir` headers without calling `Weights::open_dir`).
 pub fn collect_patched_tensors(
     model: &LlamaModel,
     src_dir: &Path,
     session: &WeightEditSession,
 ) -> Result<Vec<PatchTensor>> {
-    let src_names = read_checkpoint_tensor_names(src_dir)?;
+    let src_names = crate::finetune::export::read_patched_source_tensor_names(src_dir)?;
     let p = &model.decoder_prefix;
     let mut seen_names = HashSet::new();
     let mut patches = Vec::new();
@@ -687,11 +639,47 @@ pub fn collect_patched_tensors(
         let (w, expert_base, rows, in_f) = resolve_target_slice(model, key)?;
         let lp = format!("{p}layers.{}", key.layer());
         let (name, source) = match key {
-            TargetKey::AttnOut(_) | TargetKey::DenseMlp(_) | TargetKey::SharedExpert(_) | TargetKey::Gemma4DownExpsScale(_) => {
-                (
-                    key.hf_tensor_name(p, session.moe_layout),
-                    PatchSource::Whole(w.clone()),
-                )
+            TargetKey::AttnOut(_) | TargetKey::DenseMlp(_) | TargetKey::SharedExpert(_) => {
+                (key.hf_tensor_name(p, session.moe_layout), PatchSource::Whole(w.clone()))
+            }
+            TargetKey::Gemma4DownExpsScale(_) => {
+                let name = key.hf_tensor_name(p, session.moe_layout);
+                if !seen_names.insert(name.clone()) {
+                    continue;
+                }
+                let src_dt =
+                    crate::finetune::export::read_patched_source_tensor_dtype(src_dir, &name)?;
+                let source = match (w.dtype(), src_dt.as_deref()) {
+                    (Dtype::F32, Some("BF16")) => {
+                        let bits: Vec<u16> = w
+                            .to_vec()?
+                            .into_iter()
+                            .map(reference::fp::f32_to_bf16)
+                            .collect();
+                        PatchSource::Whole(Array::from_bits16(
+                            &bits,
+                            w.shape(),
+                            Dtype::BF16,
+                            w.device(),
+                        )?)
+                    }
+                    (Dtype::F32, Some("F16")) => {
+                        let bits: Vec<u16> = w
+                            .to_vec()?
+                            .into_iter()
+                            .map(reference::fp::f32_to_f16)
+                            .collect();
+                        PatchSource::Whole(Array::from_bits16(
+                            &bits,
+                            w.shape(),
+                            Dtype::F16,
+                            w.device(),
+                        )?)
+                    }
+                    _ => PatchSource::Whole(w.clone()),
+                };
+                patches.push(PatchTensor { name, source });
+                continue;
             }
             TargetKey::Gemma4MoeDown(_, _) => {
                 let primary = format!("{lp}.experts.down_proj");

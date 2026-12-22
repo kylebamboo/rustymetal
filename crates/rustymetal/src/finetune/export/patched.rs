@@ -1,16 +1,19 @@
 //! Streaming, crash-safe partial-shard safetensors checkpoint writer (`save_patched_safetensors`).
 //!
-//! Rewrites only shards containing at least one modified tensor using a single reusable 8 MiB
-//! host buffer (`<= 32 MiB` writer RSS, zero `Weights::open_dir`, zero Metal file mappings,
-//! `--no-mmap` safe) and stages canonical symlinks (or stream copies under `--copy-shards`) for
-//! untouched shards. All outputs in `out_dir` are created via `create_new(true)` + `O_NOFOLLOW`
-//! temporary names under an RAII [`StagedGuard`], synced, and committed atomically via `rename(2)`
-//! without ever following existing symlinks in `out_dir`.
+//! Rewrites only shards containing at least one modified tensor using `<= 32 MiB` streaming writer
+//! scratch buffers (`8 MiB` chunk buffer + `1 MiB` `BufWriter`, zero `Weights::open_dir`, zero
+//! Metal file mappings, zero untouched-shard RSS spike, `--no-mmap` safe; total process RSS also
+//! includes resident pages of each patched tensor read from storage — never call
+//! `madvise(MADV_DONTNEED)` on live `MAP_PRIVATE` edited storage) and stages canonical symlinks
+//! (or stream copies under `--copy-shards`) for untouched shards. All outputs in `out_dir` are
+//! created via `create_new(true)` + `O_NOFOLLOW` temporary names under an RAII [`StagedGuard`],
+//! synced, and committed atomically via `rename(2)` without ever following existing symlinks in
+//! `out_dir`.
 
 mod header;
 mod staging;
 
-pub(crate) use header::read_patched_source_tensor_names;
+pub(crate) use header::{read_patched_source_tensor_dtype, read_patched_source_tensor_names};
 #[doc(hidden)]
 pub use staging::check_patched_export_dirs;
 #[cfg(test)]
@@ -417,9 +420,11 @@ pub(crate) fn precheck_patched_export(
 }
 
 /// Export a standalone Hugging Face safetensors checkpoint directory to `out_dir` from `src_dir`,
-/// rewriting only shards touched by `patches` via an 8 MiB streaming buffer (`<= 32 MiB` host RAM,
-/// zero `Weights::open_dir`) and symlinking (or copying when `opts.copy_shards == true`) untouched
-/// shards.
+/// rewriting only shards touched by `patches` via `<= 32 MiB` streaming writer scratch buffers
+/// (`8 MiB` chunk buffer + `1 MiB` `BufWriter`, zero `Weights::open_dir`, zero untouched-shard RSS
+/// spike; total process RSS also includes resident pages of each patched tensor read from storage,
+/// and live `MAP_PRIVATE` edited storage is never discarded with `madvise(MADV_DONTNEED)`) and
+/// symlinking (or copying when `opts.copy_shards == true`) untouched shards.
 pub fn save_patched_safetensors(
     src_dir: impl AsRef<Path>,
     out_dir: impl AsRef<Path>,
