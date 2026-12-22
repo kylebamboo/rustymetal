@@ -1,12 +1,18 @@
 //! Extracted CLI subcommand modules (`crates/rustymetal/src/bin/cli/`).
 
+pub mod bench;
+pub mod bench_share;
 pub mod catalog;
 pub mod config;
 pub mod curl;
 pub mod doctor;
+pub mod eval_gates;
 pub mod hf_to_gguf;
+pub mod http_client;
 pub mod models;
 pub mod prune;
+pub mod scorecard;
+pub mod status;
 
 #[cfg(test)]
 #[path = "tests.rs"]
