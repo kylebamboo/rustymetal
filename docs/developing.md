@@ -100,3 +100,33 @@ run in throwaway virtual environments and are never dependencies.
 (`--profile` for GPU time per kernel class, `--trace` for the costliest dispatches by shape),
 `bench_gguf.rs`, `bench_gguf_mm.rs` (prefill-shaped fused GGUF and dense GEMMs: GPU time and TFLOP/s per weight shape), `bench_moe_mm.rs` (bucketed MoE prefill GEMM), `bench_gdr.rs` (the Gated DeltaNet scan), `bench_matmul.rs`, `bench_matvec.rs` (decode-shaped dense matmuls), `device_info.rs` (GPU limits and the buffer-pool cap), and
 `qmm_quality.rs` (accuracy of the quantised matmul definition against f64 on real MLX layers).
+
+### Multi-model router contention benchmark
+
+`scripts/bench_router_contention.py` (Python 3 stdlib only, like `scripts/bench_matrix.py`; unit
+tests `python3 -m unittest scripts.test_bench_router_contention`) drives one `rustymetal serve`
+router process with a small model and a large model and, for every large-model `prefill_chunk` in
+`256, 512, 1024, 2048` (3 repeats each), measures solo small-model decode tok/s, uncontended
+large-model 4k TTFT, and contended small-model decode + large-model 4k TTFT with every decode
+inter-token stall `> 50 ms` in chronological order. Results are a structured JSON file
+(`--out`, default `bench-router-contention.json`; schema `rustymetal-router-contention-v1`) with
+commit, CPU, memory, macOS and the binary stamp.
+
+```sh
+scripts/bench_router_contention.py                      # default small qwen3-8b, large qwen4
+# --small-model / --large-model take a known name (qwen3-8b, qwen4, glm47-flash, mistral-small4,
+# looked up under ~/models) or a path; --chunks / --repeats / --tokens / --prompt-tokens override defaults
+scripts/bench_router_contention.py --large-model PATH --chunks 256,512 --out out.json
+```
+
+Guards: a dirty git tree is refused (`refusing to benchmark dirty working tree`, exit 2;
+`--allow-dirty` permits a dev run and builds into `target/bench-router-contention/<head>-dirty`);
+the binary is verified against the checked-out `HEAD` (`--bin PATH` must carry a
+`<path>.commit` / `<target>/rustymetal-commit` stamp or a commit-tagged path; without `--bin` the
+script builds into `target/bench-router-contention/<commit>` and reuses that build; a shared
+`target/release` binary is refused); and the machine must be idle (no other `rustymetal` /
+`llama-server` process, 1-min load average at most `BENCH_MAX_LOAD_AVG`, default `4.0`;
+`--skip-idle-check` overrides). Invalid values (non-positive `--chunks` / `--repeats` / `--tokens` /
+`--prompt-tokens`, non-finite or non-positive `--threshold-ms` / `--timeout`, missing model paths)
+exit 2 before any build. Options: `--small-model`, `--large-model`, `--chunks`, `--repeats`,
+`--tokens`, `--prompt-tokens`, `--threshold-ms`, `--timeout`.
