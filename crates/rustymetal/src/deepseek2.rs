@@ -255,6 +255,7 @@ pub(crate) fn forward_hidden(
 
         // 5. Dense or V3-routed MoE feed-forward.
         let hn = layer.post_attn_norm.forward(&x)?;
+        let _reap_blk = crate::prune::reap_collect::enter_block(i);
         let yd = layer.mlp.forward_down_with(&hn, mm, if dc.exact_moe_down { crate::MatmulImpl::Exact } else { mm })?;
         x = add(&x, &yd)?;
         x = crate::steer::hook(&model.steer, i, x, offset, end as usize)?;

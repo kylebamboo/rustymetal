@@ -239,9 +239,36 @@ pub struct StripVisionReport {
     pub released_bytes: u64,
 }
 
-struct NewDirGuard<'a> {
-    dir: &'a Path,
-    armed: bool,
+struct PlannedTensor {
+    out_name: String,
+    dtype: String,
+    shape: Vec<usize>,
+    begin: usize,
+    end: usize,
+}
+
+struct ShardPlan {
+    shard_name: String,
+    tensors: Vec<PlannedTensor>,
+}
+
+pub(crate) fn create_new_output_dir(output: &Path, subcmd: &str) -> Result<()> {
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::Io(format!("{}: {e}", parent.display())))?;
+    }
+    std::fs::create_dir(output).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::InvalidArgument(format!("{subcmd}: output {} already exists", output.display()))
+        } else {
+            Error::Io(format!("{}: {e}", output.display()))
+        }
+    })
+}
+
+pub(crate) struct NewDirGuard<'a> {
+    pub(crate) dir: &'a Path,
+    pub(crate) armed: bool,
 }
 
 impl Drop for NewDirGuard<'_> {
@@ -257,7 +284,7 @@ fn read_json_file(path: &Path) -> Result<Json> {
     Ok(json::parse_bytes(&bytes)?)
 }
 
-fn discover_shards(input: &Path) -> Result<(Option<Json>, Vec<String>)> {
+pub(crate) fn discover_shards_for(input: &Path, subcmd: &str) -> Result<(Option<Json>, Vec<String>)> {
     let idx_path = input.join(INDEX_FILE);
     if idx_path.is_file() {
         let idx = read_json_file(&idx_path)?;
@@ -301,12 +328,41 @@ fn discover_shards(input: &Path) -> Result<(Option<Json>, Vec<String>)> {
         return Ok((None, vec![SINGLE_SHARD.to_string()]));
     }
     Err(Error::Format(format!(
-        "strip-vision: expected model.safetensors or model.safetensors.index.json in {}",
+        "{subcmd}: expected model.safetensors or model.safetensors.index.json in {}",
         input.display()
     )))
 }
 
-fn format_pruned_index(orig: &Json, weight_map: &[(String, String)], total_bytes: u64) -> String {
+pub(crate) fn scan_sidecars(
+    input: &Path,
+    canonical_inputs: &mut Vec<PathBuf>,
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut sidecars = Vec::new();
+    for entry in std::fs::read_dir(input).map_err(|e| Error::Io(format!("{}: {e}", input.display())))? {
+        let entry = entry.map_err(|e| Error::Io(format!("{}: {e}", input.display())))?;
+        let p = entry.path();
+        if let Ok(cp) = std::fs::canonicalize(&p)
+            && !canonical_inputs.contains(&cp)
+        {
+            canonical_inputs.push(cp);
+        }
+        let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if p.is_file()
+            && fname != CONFIG_FILE
+            && fname != INDEX_FILE
+            && !fname.ends_with(".safetensors")
+            && !(fname.starts_with(".rxq-") && fname.ends_with(".partial"))
+        {
+            sidecars.push((fname, p));
+        }
+    }
+    sidecars.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(sidecars)
+}
+
+pub(crate) fn format_pruned_index(orig: &Json, weight_map: &[(String, String)], total_bytes: u64) -> String {
     let mut meta_fields: Vec<(String, Json)> = orig
         .get("metadata")
         .and_then(Json::as_object)
@@ -323,7 +379,7 @@ fn format_pruned_index(orig: &Json, weight_map: &[(String, String)], total_bytes
     ]))
 }
 
-fn format_json_pretty(j: &Json) -> String {
+pub(crate) fn format_json_pretty(j: &Json) -> String {
     fn write_pretty(j: &Json, indent: usize, out: &mut String) {
         let pad = |n: usize, s: &mut String| {
             for _ in 0..n {
@@ -402,26 +458,23 @@ pub fn strip_vision_dir(
     } else {
         None
     };
-    let (orig_index, shard_names) = discover_shards(input)?;
+    let (orig_index, shard_names) = discover_shards_for(input, "strip-vision")?;
     let promoted_cfg = match promoted_cfg {
         Some(c) => c,
         None => promote_text_config(&read_json_file(&cfg_path)?)?,
     };
 
-    let readers: Vec<StreamReader> = shard_names
-        .iter()
-        .map(|n| StreamReader::open(input.join(n)))
-        .collect::<Result<_>>()?;
-
     let mut stripped_multimodal = 0usize;
     let mut stripped_total = 0usize;
     let mut kept_tensors = 0usize;
     let mut seen_norm: HashSet<String> = HashSet::new();
-    let mut shard_plans: Vec<(&str, &StreamReader, Vec<StreamTensorEntry<'_>>)> = Vec::new();
+    let mut shard_plans: Vec<ShardPlan> = Vec::new();
     let mut weight_map_entries: Vec<(String, String)> = Vec::new();
 
-    for (shard_name, reader) in shard_names.iter().zip(readers.iter()) {
-        let mut entries = Vec::new();
+    // Phase 1: open one StreamReader at a time, validate & plan, and drop immediately.
+    for shard_name in &shard_names {
+        let reader = StreamReader::open(input.join(shard_name))?;
+        let mut tensors = Vec::new();
         for t in reader.tensors() {
             let mm_match = is_multimodal_skip_prefix(&t.name);
             let Some(norm_name) = normalize(&t.name)? else {
@@ -440,17 +493,19 @@ pub fn strip_vision_dir(
                 weight_map_entries.push((norm_name.clone(), shard_name.clone()));
             }
             kept_tensors += 1;
-            entries.push(StreamTensorEntry {
+            tensors.push(PlannedTensor {
                 out_name: norm_name,
                 dtype: t.dtype.clone(),
                 shape: t.shape.clone(),
-                reader,
-                src_begin: t.begin,
-                src_end: t.end,
+                begin: t.begin,
+                end: t.end,
             });
         }
-        if !entries.is_empty() {
-            shard_plans.push((shard_name.as_str(), reader, entries));
+        if !tensors.is_empty() {
+            shard_plans.push(ShardPlan {
+                shard_name: shard_name.clone(),
+                tensors,
+            });
         }
     }
 
@@ -459,45 +514,46 @@ pub fn strip_vision_dir(
             "strip-vision: no tensors matched the multimodal skip list".into(),
         ));
     }
-
-    let mut sidecars: Vec<(String, PathBuf)> = Vec::new();
-    let mut canonical_inputs: Vec<PathBuf> = Vec::new();
-    for entry in std::fs::read_dir(input).map_err(|e| Error::Io(format!("{}: {e}", input.display())))? {
-        let entry = entry.map_err(|e| Error::Io(format!("{}: {e}", input.display())))?;
-        let p = entry.path();
-        if let Ok(cp) = std::fs::canonicalize(&p) {
-            canonical_inputs.push(cp);
-        }
-        let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if p.is_file()
-            && fname != CONFIG_FILE
-            && fname != INDEX_FILE
-            && !fname.ends_with(".safetensors")
-            && !(fname.starts_with(".rxq-") && fname.ends_with(".partial"))
-        {
-            sidecars.push((fname, p));
-        }
+    if kept_tensors == 0 {
+        return Err(Error::InvalidArgument(
+            "strip-vision: no text tensors remained after stripping".into(),
+        ));
     }
-    sidecars.sort_by(|a, b| a.0.cmp(&b.0));
 
-    std::fs::create_dir_all(output)
-        .map_err(|e| Error::Io(format!("{}: {e}", output.display())))?;
+    let mut canonical_inputs: Vec<PathBuf> = Vec::new();
+    let sidecars = scan_sidecars(input, &mut canonical_inputs)?;
+
+    create_new_output_dir(output, "strip-vision")?;
     let mut dir_guard = NewDirGuard { dir: output, armed: true };
 
-    // Commit order: 1) Safetensors shards first, 2) non-safetensors sidecars, 3) index & config last.
+    // Commit order: 1) Safetensors shards first (dropping each StreamReader per shard),
+    // 2) non-safetensors sidecars, 3) index & config last.
     let mut streamed_bytes = 0u64;
+    let mut released_bytes = 0u64;
     let mut tensor_cursor = 0usize;
-    for (shard_name, reader, entries) in &shard_plans {
+    for plan in &shard_plans {
+        let reader = StreamReader::open(input.join(&plan.shard_name))?;
+        let entries: Vec<StreamTensorEntry<'_>> = plan
+            .tensors
+            .iter()
+            .map(|t| StreamTensorEntry {
+                out_name: t.out_name.clone(),
+                dtype: t.dtype.clone(),
+                shape: t.shape.clone(),
+                reader: &reader,
+                src_begin: t.begin,
+                src_end: t.end,
+            })
+            .collect();
         streamed_bytes += write_safetensors_shard(
-            &output.join(shard_name),
+            &output.join(&plan.shard_name),
             reader.metadata(),
-            entries,
+            &entries,
             &canonical_inputs,
             opts.on_tensor.as_ref(),
             &mut tensor_cursor,
         )?;
+        released_bytes += reader.released_bytes() as u64;
     }
     for (fname, src_path) in &sidecars {
         copy_atomic_file(src_path, &output.join(fname), &canonical_inputs)?;
@@ -512,7 +568,6 @@ pub fn strip_vision_dir(
     cfg_text.push('\n');
     write_atomic_bytes(&output.join(CONFIG_FILE), cfg_text.as_bytes(), &canonical_inputs)?;
 
-    let released_bytes: u64 = readers.iter().map(|r| r.released_bytes() as u64).sum();
     dir_guard.armed = false;
     Ok(StripVisionReport {
         stripped_tensors: stripped_total,

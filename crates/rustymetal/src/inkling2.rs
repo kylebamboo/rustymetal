@@ -199,7 +199,11 @@ impl Inkling2Moe {
                 .map_err(|_| Error::Internal("inkling2 expert down yields one output".into()))?;
             ya
         };
-        combine(&w, &y)?.try_reshape(x.shape())
+        let out = combine(&w, &y)?;
+        if crate::prune::reap_collect::is_active() {
+            crate::prune::reap_collect::tap_direct_moe(&idx, &w, &y, None, &out)?;
+        }
+        out.try_reshape(x.shape())
     }
 }
 

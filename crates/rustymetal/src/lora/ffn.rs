@@ -26,6 +26,7 @@ pub(crate) fn linear_adapted(
 /// Block `i`'s feed-forward layer on its normed input `h`, with its LoRA / DoRA / IA³ adapters.
 pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &Block, h: &Array) -> Result<Array> {
     use Module as M;
+    let _reap_blk = crate::prune::reap_collect::enter_block(i);
     let mm = model.effective_matmul();
     let lora_ad = model.active_adapter();
     let lora = |m: M| lora_ad.get(i, m);

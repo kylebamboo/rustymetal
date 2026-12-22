@@ -498,12 +498,16 @@ fn finish_gemma4_moe_down_with(
             )?
             .try_reshape(u.shape());
     }
+    let d_exp_unscaled = crate::prune::reap_collect::is_active().then(|| d_exp.clone());
     if let Some(ds) = &moe.down_exps_scale {
         let idx_flat = idx.try_reshape(&[rows * top_k])?;
         let s_exp = ds.try_reshape(&[ds.size(), 1])?.try_take_rows(&idx_flat)?.try_reshape(&[rows, top_k, 1])?;
         d_exp = d_exp.try_astype(Dtype::F32)?.try_binary(&s_exp, BinaryOp::Mul)?.try_astype(dt)?;
     }
     let combined = combine(w_route, &d_exp)?;
+    if let Some(y_pre) = d_exp_unscaled {
+        crate::prune::reap_collect::tap_direct_moe(idx, w_route, &y_pre, moe.down_exps_scale.as_ref(), &combined)?;
+    }
     moe.post_ffw_norm_2.forward(&combined)?.try_reshape(u.shape())
 }
 

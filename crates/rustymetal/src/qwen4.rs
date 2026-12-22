@@ -436,6 +436,9 @@ pub(crate) fn forward_hidden(
         let y_ffn = crate::lora::feed_forward(model, i, layer, &h_ffn)?;
         res_hc = hc_combine_with(&res_hc, &y_ffn, &inj_ffn, fuse_hc)?;
     }
+    if crate::prune::reap_collect::is_active() {
+        crate::prune::reap_collect::record_qwen4_res_hc(&res_hc);
+    }
 
     let (head_out, _) = q4.head_hc.forward_with_opts(&res_hc, model.effective_matmul(), Some(&q4.unit_d), cache.is_some())?;
     if let Some(ca) = cache {

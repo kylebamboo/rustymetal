@@ -140,6 +140,9 @@ impl NhMoe {
         }
         let shared = self.shared_down.forward_with(&relu_sq(&self.shared_up.forward_with(h, mm)?)?, mm)?;
         let out = routed.try_binary(&shared, BinaryOp::Add)?;
+        if crate::prune::reap_collect::is_active() {
+            crate::prune::reap_collect::tap_nh_moe(self, &logits, &idx, &w, &y, &out, dt)?;
+        }
         debug_assert_eq!(out.shape(), [rows, d]);
         Ok(out)
     }

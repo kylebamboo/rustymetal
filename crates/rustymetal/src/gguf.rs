@@ -538,13 +538,9 @@ impl Gguf {
                 }
             }
         }
-        if let Some(want) = split_total
-            && header.tensors.len() != want
-        {
+        if let Some(want) = split_total && header.tensors.len() != want {
             return Err(Error::Format(format!(
-                "GGUF metadata: split.tensors.count is {want}, found {} tensors across {} shard(s)",
-                header.tensors.len(),
-                images.len()
+                "GGUF metadata: split.tensors.count is {want}, found {} tensors across {} shard(s)", header.tensors.len(), images.len()
             )));
         }
         let g = Gguf { header, images, shard_files, tensor_shard, by_key, by_name, device };
@@ -602,7 +598,7 @@ impl Gguf {
         self.lookup(name).map(|(t, _)| t)
     }
 
-    pub(super) fn tensor_slice(&self, name: &str, begin: usize, end: usize) -> Result<&[u8]> {
+    pub(crate) fn tensor_slice(&self, name: &str, begin: usize, end: usize) -> Result<&[u8]> {
         let (_, img) = self.lookup(name)?;
         img.slice(begin, end)
     }

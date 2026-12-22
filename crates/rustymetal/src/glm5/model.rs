@@ -638,13 +638,19 @@ pub(crate) fn forward_hidden(
             }
             None => (x_streams.try_slice(2, 0, 1)?.try_reshape(&[b, t, c.hidden_size])?, None),
         };
-        let ffn_out = layer.mlp.forward_with(&layer.post_attn_norm.forward(&ffn_in)?, mm)?;
+        let ffn_out = {
+            let _reap_blk = crate::prune::reap_collect::enter_block(i);
+            layer.mlp.forward_with(&layer.post_attn_norm.forward(&ffn_in)?, mm)?
+        };
         x_streams = match ffn_post_c {
             Some((h_post, h_res)) => {
                 mhc_sinkhorn_post_mix_mode(&x_streams, &ffn_out, &h_res, &h_post, cfg.mhc_sinkhorn_iters, fast)?
             }
             None => x_streams.try_binary(&ffn_out.try_reshape(&[b, t, 1, c.hidden_size])?, BinaryOp::Add)?,
         };
+    }
+    if crate::prune::reap_collect::is_active() {
+        crate::prune::reap_collect::record_glm5_streams(&x_streams);
     }
 
     let collapsed = if hc > 1 {

@@ -115,7 +115,12 @@ fn moe_ffn(model: &LlamaModel, layer: usize, ex: &GptOssLayerExtra, h: &Array, t
         }
         _ => add_expert_bias(&moe.down.forward_with(&a, &idx, mm)?, &ex.down_bias, &idx)?,
     };
-    combine(&w, &y)
+    let out = combine(&w, &y)?;
+    if crate::prune::reap_collect::is_active() {
+        let _reap_blk = crate::prune::reap_collect::enter_block(layer);
+        crate::prune::reap_collect::tap_direct_moe(&idx, &w, &y, None, &out)?;
+    }
+    Ok(out)
 }
 
 /// The expert stacks of a gpt-oss layer (tests, diagnostics).
