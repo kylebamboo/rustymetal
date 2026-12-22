@@ -259,8 +259,8 @@ fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
         }
     }
     // gguf_{q4k,q5k,q6k,q40}_t1.metal: the schedules their host tables instantiate
-    push_schedules(&mut names, "t1_gguf_q4k_", "qmv", &[(4, 2), (6, 2), (8, 2)]);
-    push_schedules(&mut names, "t1_gguf_q4k_", "act", &[(4, 2)]);
+    push_schedules(&mut names, "t1_gguf_q4k_", "qmv", &[(2, 2), (3, 4), (6, 1), (6, 2)]);
+    push_schedules(&mut names, "t1_gguf_q4k_", "act", &[(2, 2)]);
     push_schedules(&mut names, "t1_gguf_q5k_", "qmv", &[(2, 2)]);
     push_schedules(&mut names, "t1_gguf_q5k_", "act", &[(2, 2)]);
     push_schedules(&mut names, "t1_gguf_q6k_", "qmv", &[(2, 2)]);
@@ -278,8 +278,8 @@ fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
     }
     push_schedules(&mut names, "t1_moe_gguf_q40_", "qmv", &[(2, 2)]);
     push_schedules(&mut names, "t1_moe_gguf_q40_", "act", &[(2, 4)]);
-    push_schedules(&mut names, "t1_moe_gguf_q4k_", "qmv", &[(4, 2)]);
-    push_schedules(&mut names, "t1_moe_gguf_q4k_", "act", &[(4, 2)]);
+    push_schedules(&mut names, "t1_moe_gguf_q4k_", "qmv", &[(2, 2)]);
+    push_schedules(&mut names, "t1_moe_gguf_q4k_", "act", &[(2, 4)]);
     // moe_route_t1.metal: v3 sigmoid top-k routing + weight-in-registers combine
     for dt in DTYPES {
         names.push(format!("t1_moe_route_v3_topk_{dt}"));
@@ -404,8 +404,8 @@ mod tests {
             "t1_dense_mv_kc_bf16_f32",
             "t1_gguf_qmv_m1_q8_0_bf16",
             "t1_gguf_qmv_act_ptq1_0_f32",
-            "t1_gguf_q4k_qmv_nr4_sg2_f16",
-            "t1_gguf_q4k_act_nr4_sg2_f32",
+            "t1_gguf_q4k_qmv_nr2_sg2_f16",
+            "t1_gguf_q4k_act_nr2_sg2_f32",
             "t1_gguf_q5k_qmv_nr2_sg2_bf16",
             "t1_gguf_q6k_act_nr2_sg4_f32",
             "t1_gguf_q40_qmv_nr4_sg1_f16",
@@ -428,8 +428,8 @@ mod tests {
             "t1_attn_norm_add_norm_bf16_f32",
             "t1_moe_gguf_q40_qmv_nr2_sg2_bf16",
             "t1_moe_gguf_q40_act_nr2_sg4_f16",
-            "t1_moe_gguf_q4k_qmv_nr4_sg2_bf16",
-            "t1_moe_gguf_q4k_act_nr4_sg2_f16",
+            "t1_moe_gguf_q4k_qmv_nr2_sg2_bf16",
+            "t1_moe_gguf_q4k_act_nr2_sg4_f16",
             "t1_moe_combine_rms_norm_bf16_f32",
             "t1_gemma4_post_attn_norms_bf16_f32",
             "t1_attn_add_rms_norm_f32_f32",
@@ -495,7 +495,7 @@ mod tests {
         assert_eq!(count("t1_dense_mv_"), 10);
         assert_eq!(count("t1_gguf_qmv_m1_"), 66);
         assert_eq!(count("t1_gguf_qmv_act_"), 66);
-        assert_eq!(count("t1_gguf_q4k_"), 12);
+        assert_eq!(count("t1_gguf_q4k_"), 15);
         assert_eq!(count("t1_gguf_q5k_"), 6);
         assert_eq!(count("t1_gguf_q6k_"), 6);
         assert_eq!(count("t1_gguf_q40_"), 24);
@@ -514,10 +514,10 @@ mod tests {
         assert_eq!(count("t1_lfm2_shortconv_decode"), 1);
         assert_eq!(count("t1_moe_route_v3_topk_"), 3);
         assert_eq!(count("t1_moe_combine_sigmoid_"), 5);
-        assert_eq!(names.len(), 598);
+        assert_eq!(names.len(), 601);
 
         let no_bf16 = decode_kernel_names(false);
-        assert_eq!(no_bf16.len(), 596);
+        assert_eq!(no_bf16.len(), 599);
         assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));

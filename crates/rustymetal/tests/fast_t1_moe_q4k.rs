@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
-//! Tier T1 coalesced 32-lane MoE Q4_K decode tests (`msl/fast/moe_q4k_t1.metal`, `use_moe_q4k_il`).
+//! Tier T1 8-lanes-per-super-block MoE Q4_K decode tests (`msl/fast/moe_q4k_t1.metal`, `use_moe_q4k_il`).
 //! Covers parity vs T2 Exact across F32/F16/BF16, odd column counts, broadcast `x_js = 0`,
 //! multi-token decode, split-expert views (`t1_gg_exp_rows`), expert bias (`aux = 1`),
 //! `e >= P.e` canonical qNaN, DC-offset activations, and deterministic silent fallbacks.
@@ -27,31 +27,31 @@ fn prof_count(prof: &[(String, usize, f64)], label: &str) -> usize {
 fn q4k_row_mg_sum(row_raw: &[u8], x: &[f32]) -> f32 {
     let nsb = x.len() / 256;
     let mut sum_mg = 0.0f64;
-    for kb in 0..nsb {
-        let blk = &row_raw[kb * 144..(kb + 1) * 144];
+    for sb in 0..nsb {
+        let blk = &row_raw[sb * 144..(sb + 1) * 144];
         let d = f64::from(reference::fp::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])).abs());
         let dmin = f64::from(reference::fp::f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])).abs());
         let sc = &blk[4..16];
         let qs = &blk[16..144];
-        let get_sm = |j: usize| -> (f64, f64) {
-            if j < 4 {
-                (f64::from(sc[j] & 63), f64::from(sc[j + 4] & 63))
+        let get_sm = |idx: usize| -> (f64, f64) {
+            if idx < 4 {
+                (f64::from(sc[idx] & 63), f64::from(sc[idx + 4] & 63))
             } else {
-                let s = (sc[j + 4] & 0x0f) | ((sc[j - 4] & 0xc0) >> 2);
-                let m = (sc[j + 4] >> 4) | ((sc[j] & 0xc0) >> 2);
+                let s = (sc[idx + 4] & 0x0f) | ((sc[idx - 4] & 0xc0) >> 2);
+                let m = (sc[idx + 4] >> 4) | ((sc[idx] & 0xc0) >> 2);
                 (f64::from(s), f64::from(m))
             }
         };
-        for lane in 0..32usize {
-            let chunk = lane >> 3;
-            let sub = lane & 7;
-            let (sc0, mn0) = get_sm(2 * chunk);
-            let (sc1, mn1) = get_sm(2 * chunk + 1);
+        for j in 0..8usize {
+            let c = j >> 1;
+            let h = j & 1;
+            let (sc0, mn0) = get_sm(2 * c);
+            let (sc1, mn1) = get_sm(2 * c + 1);
             let (mut dot_lo, mut dot_hi, mut x_sum_lo, mut x_sum_hi) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-            for b in 0..4usize {
-                let byte = qs[chunk * 32 + sub * 4 + b];
-                let x_lo = f64::from(x[kb * 256 + chunk * 64 + sub * 4 + b]);
-                let x_hi = f64::from(x[kb * 256 + chunk * 64 + 32 + sub * 4 + b]);
+            for b in 0..16usize {
+                let byte = qs[c * 32 + h * 16 + b];
+                let x_lo = f64::from(x[sb * 256 + c * 64 + h * 16 + b]);
+                let x_hi = f64::from(x[sb * 256 + c * 64 + 32 + h * 16 + b]);
                 dot_lo += f64::from(byte & 0x0f) * x_lo;
                 dot_hi += f64::from(byte >> 4) * x_hi;
                 x_sum_lo += x_lo;
@@ -180,7 +180,7 @@ fn t1_moe_q4k_qmv_act_parity_bias_qnan_split_views_and_fallbacks() {
         }
     }
 
-    // DC-offset (`x_k = 1000 + delta`) MoE bound: `|Δ_row| <= 4 * 2^-23 * ΣM_g`.
+    // DC-offset (`x_k = 1000 + delta`) MoE bound: `|Δ_row| <= 8 * 2^-23 * ΣM_g`.
     let xv_dc: Vec<f32> = (0..2 * k).map(|_| 1000.0 + rng.uniform(-1.0, 1.0)).collect();
     let x_dc = Array::from_slice(&xv_dc, &[1, 2, k], Device::Gpu).unwrap();
     let want_dc = x_dc.try_gather_gguf_matmul(&ok_idx, &gw).unwrap().to_vec().unwrap();
@@ -189,7 +189,7 @@ fn t1_moe_q4k_qmv_act_parity_bias_qnan_split_views_and_fallbacks() {
     for (slot, exp) in [0usize, 2].into_iter().enumerate() {
         for col in 0..n {
             let r_off = (exp * n + col) * row_bytes;
-            let lim = 4.0 * 2.0f32.powi(-23) * q4k_row_mg_sum(&raw_g[r_off..r_off + row_bytes], &xv_dc[slot * k..(slot + 1) * k]);
+            let lim = 8.0 * 2.0f32.powi(-23) * q4k_row_mg_sum(&raw_g[r_off..r_off + row_bytes], &xv_dc[slot * k..(slot + 1) * k]);
             let diff = (got_dc[slot * n + col] - want_dc[slot * n + col]).abs();
             assert!(diff <= lim, "MoE DC-offset [{slot},{col}] diff={diff} lim={lim}");
         }

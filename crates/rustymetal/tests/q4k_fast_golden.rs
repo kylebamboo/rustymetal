@@ -4,7 +4,7 @@
 //! SwiGLU. The `BF16`/`F16` dense hashes and `rows40` prefill gather hashes match the values
 //! recorded before the quant words moved to the file's own byte order (docs/QUANT_LAYOUT.md);
 //! the three `F32` dense hashes and the `rows2`/`rows12` unbucketed MoE decode hashes reflect
-//! the coalesced 32-lane localized per-`kb` regrouped decode kernels (`gguf_q4k_t1.metal`,
+//! the 8-lanes/SB localized per-`sb` regrouped decode kernels (`gguf_q4k_t1.metal`,
 //! `moe_q4k_t1.metal`; `docs/fp-contract/fast_q4k.md`).
 
 use reference::dtype::Dtype;
@@ -71,23 +71,23 @@ fn run() -> Vec<(String, u64)> {
 }
 
 const GOLDEN: &[(&str, u64)] = &[
-    ("dense n40 k256 F32", 0xe5f33df8e2db3e7e),
+    ("dense n40 k256 F32", 0xaa76b986470a7b03),
     ("dense n40 k256 BF16", 0x41ab396e9475c504),
     ("dense n40 k256 F16", 0x1da4747e2b8623ea),
-    ("gather n40 k256 rows2", 0x27dac65bc135bd5c),
-    ("gather n40 k256 rows12", 0x881bae29b01d597f),
+    ("gather n40 k256 rows2", 0x573cc3d4e45e9549),
+    ("gather n40 k256 rows12", 0xf133907b30b0e650),
     ("gather n40 k256 rows40", 0x40f2539dfd3f99d8),
-    ("dense n70 k768 F32", 0x5bb8425c58a10f60),
+    ("dense n70 k768 F32", 0x4253fbb5d2bab9a8),
     ("dense n70 k768 BF16", 0xdfa49c4e839c8d4c),
     ("dense n70 k768 F16", 0xe2d632cd08bc14ad),
-    ("gather n70 k768 rows2", 0xc34b451bd4099854),
-    ("gather n70 k768 rows12", 0xe9ab4665a9532a34),
+    ("gather n70 k768 rows2", 0xf1b0fb53cf1caa6d),
+    ("gather n70 k768 rows12", 0xee3264a0bf28a5d2),
     ("gather n70 k768 rows40", 0x48688baf9a99a496),
-    ("dense n18 k1536 F32", 0x9e4f820c4ea6af13),
+    ("dense n18 k1536 F32", 0xf67919bd642e4609),
     ("dense n18 k1536 BF16", 0x87f8627ad7398c89),
     ("dense n18 k1536 F16", 0x845050c185af666b),
-    ("gather n18 k1536 rows2", 0x8ac5f9551e6cce29),
-    ("gather n18 k1536 rows12", 0x3c77e7bb63cf97b3),
+    ("gather n18 k1536 rows2", 0x6ec7ea5f7e835081),
+    ("gather n18 k1536 rows12", 0xe9d91ffe76009f00),
     ("gather n18 k1536 rows40", 0x6fed7fd1a6048925),
 ];
 
