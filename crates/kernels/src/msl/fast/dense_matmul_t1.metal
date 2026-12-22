@@ -1,9 +1,9 @@
 // Tier T1 dense GEMM using Apple Silicon 8x8 hardware `simdgroup_matrix` units.
 // Supports arbitrary (batch, M, N, K) shapes, strided/transposed A & B views, and
 // f16 / bf16 / f32 inputs + mixed (f16,f16)->f32 / (bf16,bf16)->f32 outputs.
-// Contiguous `8x8` block-packed SRAM union (`8.0 KiB` for half / Apple9+ bfloat and `16.0 KiB`
-// for float / Apple7-8 bfloat on `mm64` `64x64x32 NSG=8` -> 2-4 TGs/core; `6.0 / 12.0 KiB` on
-// `mm32` `32x64x32 NSG=4`).
+// Flat bank-conflict-free padded SRAM (`A_STRIDE = BK + 8`, `B_STRIDE = BN + 8`) unioned with
+// `Cs_sg[NSG][64]` (`9,728 B` f16 / Apple9+ bf16 and `19,456 B` f32 / Apple7-8 bf16 on `mm64`
+// `64x64x32 NSG=8`; `7,168 B` / `14,336 B` on `mm32` `32x64x32 NSG=4`).
 
 struct T1DenseParams {
     uint m, n, k, batch;
@@ -31,13 +31,12 @@ kernel void t1_dense_mm_impl(
     if (m0 >= p.m || n0 >= p.n || bz >= p.batch) return;
 
     constexpr uint NT = NSG * 32u;
-    constexpr uint MB = BM >> 3;
-    constexpr uint NB = BN >> 3;
-    constexpr uint KB = BK >> 3;
+    constexpr uint A_STRIDE = BK + 8u;
+    constexpr uint B_STRIDE = BN + 8u;
     threadgroup union {
         struct {
-            alignas(16) Stage As[MB][KB][64];
-            alignas(16) Stage Bs[KB][NB][64];
+            alignas(16) Stage As[BM * A_STRIDE];
+            alignas(16) Stage Bs[BK * B_STRIDE];
         } ab;
         alignas(16) float Cs_sg[NSG][64];
     } smem;
@@ -82,19 +81,19 @@ kernel void t1_dense_mm_impl(
     for (uint k0 = 0; k0 < p.k; k0 += BK) {
         const bool full_k = (k0 + BK <= p.k);
 
-        // Cooperative load A tile [BM, BK] (BK=32) into contiguous 8x8 As[MB][KB][64]
+        // Cooperative load A tile [BM, BK] (BK=32) into bank-conflict-free flat padded As
         if (full_m && full_k && a_vec4) {
             _Pragma("unroll") for (uint vidx = tid; vidx < BM * 8u; vidx += NT) {
                 const uint r = vidx >> 3;
                 const uint c4 = (vidx & 7u) << 2;
                 const vec<In, 4> v = *(device const vec<In, 4>*)(A + a_base + long(m0 + r) * p.a_rs + long(k0 + c4));
-                *(threadgroup vec<Stage, 4>*)(&smem.ab.As[r >> 3][c4 >> 3][((r & 7u) << 3) | (c4 & 7u)]) = vec<Stage, 4>(v);
+                *(threadgroup vec<Stage, 4>*)(smem.ab.As + r * A_STRIDE + c4) = vec<Stage, 4>(v);
             }
         } else if (full_m && full_k && a_row_contig) {
             _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
                 const uint r = idx >> 5;
                 const uint c = idx & 31u;
-                smem.ab.As[r >> 3][c >> 3][((r & 7u) << 3) | (c & 7u)] = Stage(A[a_base + long(m0 + r) * p.a_rs + long(k0 + c)]);
+                smem.ab.As[r * A_STRIDE + c] = Stage(A[a_base + long(m0 + r) * p.a_rs + long(k0 + c)]);
             }
         } else {
             _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
@@ -106,17 +105,17 @@ kernel void t1_dense_mm_impl(
                 if (gr < p.m && gc < p.k) {
                     v = Stage(A[a_base + long(gr) * p.a_rs + long(gc) * p.a_cs]);
                 }
-                smem.ab.As[r >> 3][c >> 3][((r & 7u) << 3) | (c & 7u)] = v;
+                smem.ab.As[r * A_STRIDE + c] = v;
             }
         }
 
-        // Cooperative load B tile [BK, BN] (BK=32, BN=64|32|8) into contiguous 8x8 Bs[KB][NB][64]
+        // Cooperative load B tile [BK, BN] (BK=32, BN=64|32|8) into bank-conflict-free flat padded Bs
         if (full_k && full_n && b_row_vec4) {
             _Pragma("unroll") for (uint vidx = tid; vidx < BK * BN4; vidx += NT) {
                 const uint r = vidx >> BN4_SHIFT;
                 const uint c4 = (vidx & (BN4 - 1u)) << 2;
                 const vec<In, 4> v = *(device const vec<In, 4>*)(B + b_base + long(k0 + r) * p.b_rs + long(n0 + c4));
-                *(threadgroup vec<Stage, 4>*)(&smem.ab.Bs[r >> 3][c4 >> 3][((r & 7u) << 3) | (c4 & 7u)]) = vec<Stage, 4>(v);
+                *(threadgroup vec<Stage, 4>*)(smem.ab.Bs + r * B_STRIDE + c4) = vec<Stage, 4>(v);
             }
         } else if (full_k && full_n && b_col_vec4) {
             // Common transposed-weight layout `W.t()`: B[k, n] = W[n, k] (`b_rs == 1`, `b_cs == K`)
@@ -125,23 +124,22 @@ kernel void t1_dense_mm_impl(
                 const uint r4 = (vidx & 7u) << 2;
                 const vec<In, 4> v = *(device const vec<In, 4>*)(B + b_base + long(n0 + c) * p.b_cs + long(k0 + r4));
                 const vec<Stage, 4> sv = vec<Stage, 4>(v);
-                threadgroup Stage* blk = &smem.ab.Bs[r4 >> 3][c >> 3][((r4 & 4u) << 3) | (c & 7u)];
-                blk[0u]  = sv[0];
-                blk[8u]  = sv[1];
-                blk[16u] = sv[2];
-                blk[24u] = sv[3];
+                smem.ab.Bs[(r4 + 0u) * B_STRIDE + c] = sv[0];
+                smem.ab.Bs[(r4 + 1u) * B_STRIDE + c] = sv[1];
+                smem.ab.Bs[(r4 + 2u) * B_STRIDE + c] = sv[2];
+                smem.ab.Bs[(r4 + 3u) * B_STRIDE + c] = sv[3];
             }
         } else if (full_k && full_n && b_row_contig) {
             _Pragma("unroll") for (uint idx = tid; idx < BK * BN; idx += NT) {
                 const uint r = idx >> BN_SHIFT;
                 const uint c = idx & (BN - 1u);
-                smem.ab.Bs[r >> 3][c >> 3][((r & 7u) << 3) | (c & 7u)] = Stage(B[b_base + long(k0 + r) * p.b_rs + long(n0 + c)]);
+                smem.ab.Bs[r * B_STRIDE + c] = Stage(B[b_base + long(k0 + r) * p.b_rs + long(n0 + c)]);
             }
         } else if (full_k && full_n && b_col_contig) {
             _Pragma("unroll") for (uint idx = tid; idx < BK * BN; idx += NT) {
                 const uint c = idx >> 5;
                 const uint r = idx & 31u;
-                smem.ab.Bs[r >> 3][c >> 3][((r & 7u) << 3) | (c & 7u)] = Stage(B[b_base + long(n0 + c) * p.b_cs + long(k0 + r)]);
+                smem.ab.Bs[r * B_STRIDE + c] = Stage(B[b_base + long(n0 + c) * p.b_cs + long(k0 + r)]);
             }
         } else {
             _Pragma("unroll") for (uint idx = tid; idx < BK * BN; idx += NT) {
@@ -153,22 +151,22 @@ kernel void t1_dense_mm_impl(
                 if (gr < p.k && gc < p.n) {
                     v = Stage(B[b_base + long(gr) * p.b_rs + long(gc) * p.b_cs]);
                 }
-                smem.ab.Bs[r >> 3][c >> 3][((r & 7u) << 3) | (c & 7u)] = v;
+                smem.ab.Bs[r * B_STRIDE + c] = v;
             }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint a_sg_mb = sg_r * TM;
-        const uint b_sg_nb = sg_c * TN;
-        _Pragma("unroll") for (uint kb = 0; kb < KB; ++kb) {
+        const uint a_sg_r = sg_r * SG_M;
+        const uint b_sg_c = sg_c * SG_N;
+        _Pragma("unroll") for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_matrix<Stage, 8, 8> ma[TM];
             simdgroup_matrix<Stage, 8, 8> mb[TN];
             _Pragma("unroll") for (uint mi = 0; mi < TM; ++mi) {
-                simdgroup_load(ma[mi], &smem.ab.As[a_sg_mb + mi][kb][0], 8);
+                simdgroup_load(ma[mi], smem.ab.As + (a_sg_r + mi * 8) * A_STRIDE + kk, A_STRIDE);
             }
             _Pragma("unroll") for (uint ni = 0; ni < TN; ++ni) {
-                simdgroup_load(mb[ni], &smem.ab.Bs[kb][b_sg_nb + ni][0], 8);
+                simdgroup_load(mb[ni], smem.ab.Bs + kk * B_STRIDE + (b_sg_c + ni * 8), B_STRIDE);
             }
             _Pragma("unroll") for (uint mi = 0; mi < TM; ++mi) {
                 _Pragma("unroll") for (uint ni = 0; ni < TN; ++ni) {
@@ -220,14 +218,14 @@ using T1Bf16Stage = bfloat;
 using T1Bf16Stage = float;
 #endif
 
-// Standard 64x64x32 tiles (`M >= 32`, 8 SGs / 256 threads -> 8 accumulators/SG, 8.0 / 16.0 KiB SRAM -> 2-4 TGs/core)
+// Standard 64x64x32 tiles (`M >= 32`, 8 SGs / 256 threads -> 8 accumulators/SG, 9,728 / 19,456 B SRAM)
 RX_INSTANTIATE("t1_dense_mm64_f16",      t1_dense_mm_impl, half,   half,        half,   64, 64, 32, 8)
 RX_INSTANTIATE("t1_dense_mm64_f16_f32",  t1_dense_mm_impl, half,   half,        float,  64, 64, 32, 8)
 RX_INSTANTIATE("t1_dense_mm64_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, bfloat, 64, 64, 32, 8)
 RX_INSTANTIATE("t1_dense_mm64_bf16_f32", t1_dense_mm_impl, bfloat, T1Bf16Stage, float,  64, 64, 32, 8)
 RX_INSTANTIATE("t1_dense_mm64_f32",      t1_dense_mm_impl, float,  float,       float,  64, 64, 32, 8)
 
-// Small-M 32x64x32 tiles (`17 <= M < 32`, 4 SGs / 128 threads -> 8 accumulators/SG, 6.0 / 12.0 KiB SRAM)
+// Small-M 32x64x32 tiles (`17 <= M < 32`, 4 SGs / 128 threads -> 8 accumulators/SG, 7,168 / 14,336 B SRAM)
 RX_INSTANTIATE("t1_dense_mm32_f16",      t1_dense_mm_impl, half,   half,        half,   32, 64, 32, 4)
 RX_INSTANTIATE("t1_dense_mm32_f16_f32",  t1_dense_mm_impl, half,   half,        float,  32, 64, 32, 4)
 RX_INSTANTIATE("t1_dense_mm32_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, bfloat, 32, 64, 32, 4)
