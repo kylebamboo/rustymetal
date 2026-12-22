@@ -458,50 +458,7 @@ fn q6k_f16_carrier_preserves_nan_and_subnormal_bit_patterns() {
     // Write a 1-layer Qwen3 GGUF whose `token_embd.weight` holds the adversarial Q6_K blocks so
     // `Gguf::open` + `load_model` exercises the mapped `FileImage::u16_view` path end-to-end.
     let path = tmp("q6k-carrier-bits.gguf");
-    let mut r = Rng::new(0xca12);
-    let k_pfx = |s: &str| format!("qwen3.{s}");
-    let kvs: Vec<(String, Md)> = vec![
-        ("general.architecture".into(), Md::Str("qwen3".into())),
-        ("general.alignment".into(), Md::U32(32)),
-        (k_pfx("block_count"), Md::U32(1)),
-        (k_pfx("context_length"), Md::U32(4096)),
-        (k_pfx("embedding_length"), Md::U32(D as u32)),
-        (k_pfx("feed_forward_length"), Md::U32(F as u32)),
-        (k_pfx("attention.head_count"), Md::U32(H as u32)),
-        (k_pfx("attention.head_count_kv"), Md::U32(HKV as u32)),
-        (k_pfx("attention.key_length"), Md::U32(HD as u32)),
-        (k_pfx("attention.value_length"), Md::U32(HD as u32)),
-        (k_pfx("rope.freq_base"), Md::F32(1_000_000.0)),
-        (k_pfx("attention.layer_norm_rms_epsilon"), Md::F32(1e-6)),
-        (k_pfx("vocab_size"), Md::U32(n as u32)),
-    ];
-    let q = |name: String, rows: usize, cols: usize, r: &mut Rng| T {
-        name,
-        ty: GgmlType::Q6_K,
-        dims: vec![cols as u64, rows as u64],
-        data: q6k_blocks(r, rows * cols / 256),
-    };
-    let norm = |name: String, len: usize, r: &mut Rng| T { name, ty: GgmlType::F32, dims: vec![len as u64], data: f32s(r, len) };
-    let mut tensors = vec![
-        T { name: "token_embd.weight".into(), ty: GgmlType::Q6_K, dims: vec![k as u64, n as u64], data: raw.clone() },
-        norm("output_norm.weight".into(), D, &mut r),
-    ];
-    for (m, rows, cols) in [
-        ("attn_q", H * HD, D),
-        ("attn_k", HKV * HD, D),
-        ("attn_v", HKV * HD, D),
-        ("attn_output", D, H * HD),
-        ("ffn_gate", F, D),
-        ("ffn_up", F, D),
-        ("ffn_down", D, F),
-    ] {
-        tensors.push(q(format!("blk.0.{m}.weight"), rows, cols, &mut r));
-    }
-    for (m, len) in [("attn_norm", D), ("ffn_norm", D), ("attn_q_norm", HD), ("attn_k_norm", HD)] {
-        tensors.push(norm(format!("blk.0.{m}.weight"), len, &mut r));
-    }
-    let kv_refs: Vec<(&str, Md)> = kvs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    std::fs::write(&path, build(&kv_refs, &tensors, 32)).unwrap();
+    std::fs::write(&path, build_1layer_qwen3_q6k(D, H, HKV, n, Some(raw.clone()), 0xca12)).unwrap();
 
     // Independent reference dequantization of the raw bytes.
     let ref_planes = reference::gguf::repack(GgufFormat::Q6K, &raw, n, k).unwrap();
@@ -543,5 +500,266 @@ fn q6k_f16_carrier_preserves_nan_and_subnormal_bit_patterns() {
             want_fused.extend_from_slice(&want_u16[105..315]);
             assert_eq!(bits(fw.planes().0), want_fused, "{dev:?} {tag}: Linear::fuse altered carrier bits");
         }
+    }
+}
+
+/// Build a 1-layer Qwen3 Q6_K GGUF (`align = 32`); places `custom_emb` first when `Some`,
+/// or generates `token_embd.weight` (`[vocab, d_emb]`) as the final tensor at EOF when `None`.
+fn build_1layer_qwen3_q6k(d_emb: usize, h: usize, hkv: usize, vocab: usize, custom_emb: Option<Vec<u8>>, seed: u64) -> Vec<u8> {
+    let mut r = Rng::new(seed);
+    let kvs: Vec<(&str, Md)> = vec![
+        ("general.architecture", Md::Str("qwen3".into())),
+        ("general.alignment", Md::U32(32)),
+        ("qwen3.block_count", Md::U32(1)),
+        ("qwen3.context_length", Md::U32(4096)),
+        ("qwen3.embedding_length", Md::U32(d_emb as u32)),
+        ("qwen3.feed_forward_length", Md::U32(F as u32)),
+        ("qwen3.attention.head_count", Md::U32(h as u32)),
+        ("qwen3.attention.head_count_kv", Md::U32(hkv as u32)),
+        ("qwen3.attention.key_length", Md::U32(HD as u32)),
+        ("qwen3.attention.value_length", Md::U32(HD as u32)),
+        ("qwen3.rope.freq_base", Md::F32(1_000_000.0)),
+        ("qwen3.attention.layer_norm_rms_epsilon", Md::F32(1e-6)),
+        ("qwen3.vocab_size", Md::U32(vocab as u32)),
+    ];
+    let q = |name: &str, rows: usize, cols: usize, r: &mut Rng| T {
+        name: name.into(),
+        ty: GgmlType::Q6_K,
+        dims: vec![cols as u64, rows as u64],
+        data: q6k_blocks(r, rows * cols / 256),
+    };
+    let norm = |name: &str, len: usize, r: &mut Rng| T { name: name.into(), ty: GgmlType::F32, dims: vec![len as u64], data: f32s(r, len) };
+    let mut tensors = Vec::new();
+    let emb_eof = custom_emb.is_none();
+    if let Some(data) = custom_emb {
+        tensors.push(T { name: "token_embd.weight".into(), ty: GgmlType::Q6_K, dims: vec![d_emb as u64, vocab as u64], data });
+    }
+    tensors.push(norm("output_norm.weight", d_emb, &mut r));
+    for (m_name, rows, cols) in [
+        ("blk.0.attn_q.weight", h * HD, d_emb),
+        ("blk.0.attn_k.weight", hkv * HD, d_emb),
+        ("blk.0.attn_v.weight", hkv * HD, d_emb),
+        ("blk.0.attn_output.weight", d_emb, h * HD),
+        ("blk.0.ffn_gate.weight", F, d_emb),
+        ("blk.0.ffn_up.weight", F, d_emb),
+        ("blk.0.ffn_down.weight", d_emb, F),
+    ] {
+        tensors.push(q(m_name, rows, cols, &mut r));
+    }
+    for (m_name, len) in [("blk.0.attn_norm.weight", d_emb), ("blk.0.ffn_norm.weight", d_emb), ("blk.0.attn_q_norm.weight", HD), ("blk.0.attn_k_norm.weight", HD)] {
+        tensors.push(norm(m_name, len, &mut r));
+    }
+    if emb_eof {
+        tensors.push(q("token_embd.weight", vocab, d_emb, &mut r));
+    }
+    build(&kvs, &tensors, 32)
+}
+
+fn dt_tol(dt: Dtype) -> f32 {
+    match dt {
+        Dtype::F32 => 1e-2,
+        Dtype::F16 => 2e-2,
+        Dtype::BF16 => 3e-2,
+        _ => unreachable!(),
+    }
+}
+
+fn check_det_tol(f1: Array, f2: Array, exact: Array, tol: f32, ctx: &str) {
+    assert_eq!(bits(&f1), bits(&f2), "{ctx}: non-deterministic");
+    let (abs, rel) = max_rel_err(&f1.astype(Dtype::F32).to_vec().unwrap(), &exact.astype(Dtype::F32).to_vec().unwrap());
+    assert!(rel < tol, "{ctx}: abs={abs} rel={rel} tol={tol}");
+}
+
+/// `T1DeqTile<T1GgufQ6K, 64u>` across `mm16`, `mm64`, `mm16_sk` (`m <= 32` & `few_tiles`), and `mm16_act`
+/// (incl. odd-row / odd-SB / split-K / strided & unaligned `A` views) with 0-ULP `to_bits()` determinism.
+#[test]
+fn q6k_t1_bk64_tiles_splitk_and_odd_boundaries_match_t2_and_are_deterministic() {
+    let mut r = Rng::new(0x6b64_0001);
+    let d = Device::Gpu;
+
+    // 1. `mm16` (`M in 8..=16`, `K < 1024`) and `mm64` (`M >= 32`, `K < 4096`) over odd N, 1-SB & odd 3-SB K,
+    //    odd-row sliced weight (`try_slice_rows(1, n)`), transposed `A`, and unaligned `A` offset.
+    for (n, k, ms) in [(3usize, 256usize, &[8usize, 13, 16, 32, 65][..]), (67, 768, &[8, 16, 32, 65][..])] {
+        let w = GgufWeight::from_blocks(&q6k_blocks(&mut r, n * k / 256), GgufFormat::Q6K, &[n, k], d).unwrap();
+        let w_odd = w.try_slice_rows(1, n).unwrap();
+        let xv: Vec<f32> = (0..65 * (k + 1)).map(|_| r.uniform(-1.0, 1.0)).collect();
+        for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+            let tol = dt_tol(dt);
+            for &m in ms {
+                let x = Array::from_slice(&xv[..m * k], &[m, k], d).unwrap().astype(dt);
+                for (wtag, wt) in [("full", &w), ("odd_slice", &w_odd)] {
+                    check_det_tol(x.try_fast_gguf_matmul(wt).unwrap(), x.try_fast_gguf_matmul(wt).unwrap(), x.try_gguf_matmul(wt).unwrap(), tol, &format!("{wtag} {n}x{k} m={m} {dt:?}"));
+                }
+            }
+            let m = 33usize;
+            let x_t = Array::from_slice(&xv[..k * m], &[k, m], d).unwrap().astype(dt).t();
+            let x_off = Array::from_slice(&xv[..m * (k + 1)], &[m, k + 1], d).unwrap().astype(dt).slice(1, 1, 1 + k);
+            for (xtag, x) in [("transposed", &x_t), ("offset", &x_off)] {
+                check_det_tol(x.try_fast_gguf_matmul(&w).unwrap(), x.try_fast_gguf_matmul(&w).unwrap(), x.try_gguf_matmul(&w).unwrap(), tol, &format!("{xtag} A {n}x{k} {dt:?}"));
+            }
+        }
+    }
+
+    // 2. `mm16_sk` split-K (`m <= 32` with `K = 1024` even-SB & `K = 1280` odd 5-SB uneven splits,
+    //    plus `few_tiles` `m = 33, n = 35, K = 4352` odd 17-SB).
+    for (n, k, ms) in [(35usize, 1024usize, &[8usize, 16, 31][..]), (35, 1280, &[8, 16, 31][..]), (35, 4352, &[33][..])] {
+        let w = GgufWeight::from_blocks(&q6k_blocks(&mut r, n * k / 256), GgufFormat::Q6K, &[n, k], d).unwrap();
+        let max_m = *ms.iter().max().unwrap();
+        let xv: Vec<f32> = (0..max_m * k).map(|_| r.uniform(-0.5, 0.5)).collect();
+        for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+            for &m in ms {
+                let x = Array::from_slice(&xv[..m * k], &[m, k], d).unwrap().astype(dt);
+                check_det_tol(x.try_fast_gguf_matmul(&w).unwrap(), x.try_fast_gguf_matmul(&w).unwrap(), x.try_gguf_matmul(&w).unwrap(), dt_tol(dt), &format!("mm16_sk {n}x{k} m={m} {dt:?}"));
+            }
+        }
+    }
+
+    // 3. `mm16_act` (`M in 5..=32`) with odd `im = 19` and odd 3-SB `K = 768` (`W_up` at `2 mod 4` bytes).
+    let (im, k) = (19usize, 768usize);
+    let g_raw = q6k_blocks(&mut r, im * k / 256);
+    let u_raw = q6k_blocks(&mut r, im * k / 256);
+    let mut gu_raw = g_raw.clone();
+    gu_raw.extend_from_slice(&u_raw);
+    let wg = GgufWeight::from_blocks(&g_raw, GgufFormat::Q6K, &[im, k], d).unwrap();
+    let wu = GgufWeight::from_blocks(&u_raw, GgufFormat::Q6K, &[im, k], d).unwrap();
+    let wgu = GgufWeight::from_blocks(&gu_raw, GgufFormat::Q6K, &[2 * im, k], d).unwrap();
+    let xv: Vec<f32> = (0..19 * k).map(|_| r.uniform(-0.5, 0.5)).collect();
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        for m in [5usize, 16, 19] {
+            let x = Array::from_slice(&xv[..m * k], &[m, k], d).unwrap().astype(dt);
+            let (eg, eu) = (x.try_gguf_matmul(&wg).unwrap(), x.try_gguf_matmul(&wu).unwrap());
+            for is_geglu in [false, true] {
+                let exact = if is_geglu { rustymetal::gemma4::geglu(&eg, &eu).unwrap() } else { Array::try_swiglu(&eg, &eu).unwrap() };
+                check_det_tol(x.try_fast_gguf_act(&wgu, is_geglu).unwrap(), x.try_fast_gguf_act(&wgu, is_geglu).unwrap(), exact, 4e-2, &format!("mm16_act m={m} geglu={is_geglu} {dt:?}"));
+            }
+        }
+    }
+}
+
+/// `t1_moe_gguf_mm64_q6_k_<dt>` (`rows > E * 256`, `BK = 64`) over odd `N`, odd 3-SB `K = 768`,
+/// both `len >= 4` (`T1DeqTile<T1GgufQ6K, 64u>`) and `len < 4` (`T1QRead<T1GgufQ6K>`), split expert views, and OOB NaN fill.
+#[test]
+fn q6k_t1_moe_mm64_and_split_views_match_t2_and_are_deterministic() {
+    let mut r = Rng::new(0x6b64_0002);
+    let d = Device::Gpu;
+    let (e, k, t, s) = (2usize, 768usize, 260usize, 2usize); // rows = 520 > e * 256 = 512 -> moe_mm64
+    let rows = t * s;
+    let xv: Vec<f32> = (0..rows * k).map(|_| r.uniform(-0.5, 0.5)).collect();
+    let mut ids = vec![0u32; rows]; // 517 rows -> expert 0 (len >= 4), 3 rows -> expert 1 (len < 4)
+    for idx in [17usize, 259, 518] {
+        ids[idx] = 1;
+    }
+    let ix = Array::from_indices(&ids, &[t, s], d).unwrap();
+
+    for im in [33usize, 34] {
+        let row_bytes = (k / 256) * 210;
+        let g_raw = q6k_blocks(&mut r, e * im * k / 256);
+        let u_raw = q6k_blocks(&mut r, e * im * k / 256);
+        let mut fused_raw = Vec::with_capacity(g_raw.len() + u_raw.len());
+        for ex in 0..e {
+            fused_raw.extend_from_slice(&g_raw[ex * im * row_bytes..(ex + 1) * im * row_bytes]);
+            fused_raw.extend_from_slice(&u_raw[ex * im * row_bytes..(ex + 1) * im * row_bytes]);
+        }
+        let fused = GgufWeight::from_blocks(&fused_raw, GgufFormat::Q6K, &[e, 2 * im, k], d).unwrap();
+        let parts = fused.try_split_expert_rows(&[im, im]).unwrap();
+        let (vg, vu) = (&parts[0], &parts[1]);
+
+        for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+            let x = Array::from_slice(&xv, &[t, s, k], d).unwrap().astype(dt);
+            for (tag, w) in [("fused_full", &fused), ("split_gate", vg), ("split_up", vu)] {
+                check_det_tol(x.try_fast_gather_gguf_matmul(&ix, w).unwrap(), x.try_fast_gather_gguf_matmul(&ix, w).unwrap(), x.try_gather_gguf_matmul(&ix, w).unwrap(), 4e-2, &format!("moe_mm64 im={im} {tag} {dt:?}"));
+            }
+            check_det_tol(x.try_fast_gather_gguf_swiglu(&ix, vg, vu).unwrap(), x.try_fast_gather_gguf_swiglu(&ix, vg, vu).unwrap(), x.try_gather_gguf_swiglu(&ix, vg, vu).unwrap(), 4e-2, &format!("moe_mm64 swiglu im={im} {dt:?}"));
+        }
+    }
+
+    ids[0] = e as u32;
+    let ix_oob = Array::from_indices(&ids, &[t, s], d).unwrap();
+    let w67 = GgufWeight::from_blocks(&q6k_blocks(&mut r, e * 67 * k / 256), GgufFormat::Q6K, &[e, 67, k], d).unwrap();
+    let x = Array::from_slice(&xv, &[t, s, k], d).unwrap();
+    let f_oob = x.try_fast_gather_gguf_matmul(&ix_oob, &w67).unwrap();
+    assert_eq!(bits(&f_oob), bits(&x.try_fast_gather_gguf_matmul(&ix_oob, &w67).unwrap()), "moe_mm64 oob determinism");
+    assert_eq!(&bits(&f_oob)[..67], &bits(&x.try_gather_gguf_matmul(&ix_oob, &w67).unwrap())[..67], "moe_mm64 oob NaN");
+}
+
+/// `gguf_q6k_t1.metal` (`t1_q6k_qmv`, `t1_q6k_act`), `!il_x_ok` fallback to `t1_gguf_qmv_m1`,
+/// exact zero-weight (`q = 32`) `-32` pre-subtraction invariant, and mapped-file EOF `blk[0..104]` bounds.
+#[test]
+fn q6k_t1_decode_qmv_act_zero_weight_and_eof_bounds() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = Rng::new(0x6b64_0003);
+    let d = Device::Gpu;
+
+    // 1. `q6k_qmv` (`M = 1`), `!il_x_ok` fallbacks, and `q6k_act` (`M in 1..=4`) on odd `N = 19`, odd 3-SB `K = 768`.
+    let (n, k) = (19usize, 768usize);
+    let g_raw = q6k_blocks(&mut r, n * k / 256);
+    let u_raw = q6k_blocks(&mut r, n * k / 256);
+    let mut gu_raw = g_raw.clone();
+    gu_raw.extend_from_slice(&u_raw);
+    let wg = GgufWeight::from_blocks(&g_raw, GgufFormat::Q6K, &[n, k], d).unwrap();
+    let wu = GgufWeight::from_blocks(&u_raw, GgufFormat::Q6K, &[n, k], d).unwrap();
+    let wgu = GgufWeight::from_blocks(&gu_raw, GgufFormat::Q6K, &[2 * n, k], d).unwrap();
+    let xv: Vec<f32> = (0..4 * (k + 1)).map(|_| r.uniform(-0.5, 0.5)).collect();
+
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let x_al = Array::from_slice(&xv[..k], &[1, k], d).unwrap().astype(dt);
+        let x_off = Array::from_slice(&xv[..k + 1], &[1, k + 1], d).unwrap().astype(dt).slice(1, 1, 1 + k);
+        let x_tr = Array::from_slice(&xv[..k], &[k, 1], d).unwrap().astype(dt).t();
+        for (xtag, x) in [("q6k_qmv", &x_al), ("fallback_off", &x_off), ("fallback_strided", &x_tr)] {
+            check_det_tol(x.try_fast_gguf_matmul(&wg).unwrap(), x.try_fast_gguf_matmul(&wg).unwrap(), x.try_gguf_matmul(&wg).unwrap(), dt_tol(dt), &format!("{xtag} {dt:?}"));
+        }
+        for m in [1usize, 3, 4] {
+            let x = Array::from_slice(&xv[..m * k], &[m, k], d).unwrap().astype(dt);
+            let (eg, eu) = (x.try_gguf_matmul(&wg).unwrap(), x.try_gguf_matmul(&wu).unwrap());
+            for is_geglu in [false, true] {
+                let exact = if is_geglu { rustymetal::gemma4::geglu(&eg, &eu).unwrap() } else { Array::try_swiglu(&eg, &eu).unwrap() };
+                check_det_tol(x.try_fast_gguf_act(&wgu, is_geglu).unwrap(), x.try_fast_gguf_act(&wgu, is_geglu).unwrap(), exact, 4e-2, &format!("q6k_act m={m} geglu={is_geglu} {dt:?}"));
+            }
+        }
+    }
+
+    // 2. Exact zero-weight (`q = 32`: `ql = 0`, `qh = 0xAA`, nonzero `scales` & `d = 2.0f16`) -> exact `0.0`.
+    let (zn, zk) = (19usize, 1024usize);
+    let mut zblock = [0u8; 210];
+    zblock[128..192].fill(0xAA);
+    for (i, sb) in zblock[192..208].iter_mut().enumerate() {
+        *sb = ((i as i8) * 7 - 53) as u8;
+    }
+    zblock[208..210].copy_from_slice(&0x4000u16.to_le_bytes());
+    let zraw2: Vec<u8> = (0..2 * zn * (zk / 256)).flat_map(|_| zblock).collect();
+    let zw = GgufWeight::from_blocks(&zraw2[..zn * (zk / 256) * 210], GgufFormat::Q6K, &[zn, zk], d).unwrap();
+    let zw_gu = GgufWeight::from_blocks(&zraw2, GgufFormat::Q6K, &[2 * zn, zk], d).unwrap();
+    let zw_moe = GgufWeight::from_blocks(&zraw2, GgufFormat::Q6K, &[2, zn, zk], d).unwrap();
+    let zx_vals: Vec<f32> = (0..520 * zk).map(|i| ((i % 97) as f32 - 48.0) * 3.5).collect();
+    for m in [1usize, 4, 16, 33] {
+        let zx = Array::from_slice(&zx_vals[..m * zk], &[m, zk], d).unwrap();
+        assert!(zx.try_fast_gguf_matmul(&zw).unwrap().to_vec().unwrap().iter().all(|&v| v == 0.0), "q=32 mm m={m}");
+    }
+    for m in [1usize, 8] {
+        let zx = Array::from_slice(&zx_vals[..m * zk], &[m, zk], d).unwrap();
+        for is_geglu in [false, true] {
+            assert!(zx.try_fast_gguf_act(&zw_gu, is_geglu).unwrap().to_vec().unwrap().iter().all(|&v| v == 0.0));
+        }
+    }
+    let zix = Array::from_indices(&vec![0u32; 520], &[260, 2], d).unwrap();
+    let zx_moe = Array::from_slice(&zx_vals[..520 * zk], &[260, 2, zk], d).unwrap();
+    assert!(zx_moe.try_fast_gather_gguf_matmul(&zix, &zw_moe).unwrap().to_vec().unwrap().iter().all(|&v| v == 0.0));
+
+    // 3. Mapped-file EOF bounds check: odd-row, odd-SB (`[19, 768]`, `2 mod 4` file end) last tensor at EOF.
+    let (d_eof, v_eof) = (768usize, 19usize);
+    let eof_path = tmp("q6k-eof-bounds.gguf");
+    let eof_bytes = build_1layer_qwen3_q6k(d_eof, 12, 6, v_eof, None, 0x6b64_e0f0);
+    assert_eq!(eof_bytes.len() % 4, 2, "odd-row odd-SB Q6_K at EOF ends on a 2-mod-4 byte boundary");
+    std::fs::write(&eof_path, eof_bytes).unwrap();
+
+    let g_eof = Gguf::open(&eof_path, d).unwrap();
+    assert!(g_eof.is_mapped());
+    let m_eof = g_eof.load_model().unwrap();
+    let Linear::Gguf { w: w_eof, .. } = m_eof.embed.linear() else { panic!("expected mapped Linear::Gguf") };
+    assert!(m_eof.weight_bytes_split().1 >= v_eof * (d_eof / 256) * 210);
+    let eof_xv: Vec<f32> = (0..64 * d_eof).map(|_| r.uniform(-1.0, 1.0)).collect();
+    for m in [1usize, 16, 64] {
+        let x = Array::from_slice(&eof_xv[..m * d_eof], &[m, d_eof], d).unwrap();
+        check_det_tol(x.try_fast_gguf_matmul(w_eof).unwrap(), x.try_fast_gguf_matmul(w_eof).unwrap(), x.try_gguf_matmul(w_eof).unwrap(), 1e-2, &format!("mapped EOF m={m}"));
     }
 }

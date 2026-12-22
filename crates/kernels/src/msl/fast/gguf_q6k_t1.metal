@@ -18,40 +18,35 @@ static inline float t1_q6k_row_dot(device const ushort* blk, uint j, const threa
     const uint l_grp = j & 3u;
     const uint l_shift = (l_grp >> 1) << 3; // 0 for l0 in {0, 8}, 8 for l0 in {16, 24}
 
-    const packed_ushort4 ql_c0 = *reinterpret_cast<device const packed_ushort4*>(blk + h * 32u + l_grp * 4u);
-    const packed_ushort4 ql_c1 = *reinterpret_cast<device const packed_ushort4*>(blk + h * 32u + 16u + l_grp * 4u);
-    const packed_ushort4 qh    = *reinterpret_cast<device const packed_ushort4*>(blk + 64u + h * 16u + l_grp * 4u);
-    const packed_ushort4 sc    = *reinterpret_cast<device const packed_ushort4*>(blk + 96u + h * 4u);
-    const float d = float(as_type<half>(blk[104u]));
+    const uint2 qh = as_type<uint2>(ushort4(*reinterpret_cast<device const packed_ushort4*>(blk + 64u + h * 16u + l_grp * 4u)));
+    const packed_ushort4 sc = *reinterpret_cast<device const packed_ushort4*>(blk + 96u + h * 4u);
 
-    const uint ql0_a = uint(ql_c0[0]) | (uint(ql_c0[1]) << 16);
-    const uint ql0_b = uint(ql_c0[2]) | (uint(ql_c0[3]) << 16);
-    const uint ql1_a = uint(ql_c1[0]) | (uint(ql_c1[1]) << 16);
-    const uint ql1_b = uint(ql_c1[2]) | (uint(ql_c1[3]) << 16);
-    const uint qh_a  = uint(qh[0])    | (uint(qh[1])    << 16);
-    const uint qh_b  = uint(qh[2])    | (uint(qh[3])    << 16);
-
-    const float4 q0a = float4(as_type<uchar4>((ql0_a & 0x0f0f0f0fu) | ((qh_a & 0x03030303u) << 4))) - 32.0f;
-    const float4 q0b = float4(as_type<uchar4>((ql0_b & 0x0f0f0f0fu) | ((qh_b & 0x03030303u) << 4))) - 32.0f;
+    const uint2 ql0 = as_type<uint2>(ushort4(*reinterpret_cast<device const packed_ushort4*>(blk + h * 32u + l_grp * 4u)));
+    const float4 q0a = float4(as_type<uchar4>((ql0.x & 0x0f0f0f0fu) | ((qh.x & 0x03030303u) << 4))) - 32.0f;
+    const float4 q0b = float4(as_type<uchar4>((ql0.y & 0x0f0f0f0fu) | ((qh.y & 0x03030303u) << 4))) - 32.0f;
     const float v0 = dot(xe[0][0], q0a) + dot(xe[0][1], q0b);
 
-    const float4 q1a = float4(as_type<uchar4>((ql1_a & 0x0f0f0f0fu) | ((qh_a & 0x0c0c0c0cu) << 2))) - 32.0f;
-    const float4 q1b = float4(as_type<uchar4>((ql1_b & 0x0f0f0f0fu) | ((qh_b & 0x0c0c0c0cu) << 2))) - 32.0f;
-    const float v1 = dot(xe[1][0], q1a) + dot(xe[1][1], q1b);
-
-    const float4 q2a = float4(as_type<uchar4>(((ql0_a >> 4) & 0x0f0f0f0fu) | (qh_a & 0x30303030u))) - 32.0f;
-    const float4 q2b = float4(as_type<uchar4>(((ql0_b >> 4) & 0x0f0f0f0fu) | (qh_b & 0x30303030u))) - 32.0f;
+    const float4 q2a = float4(as_type<uchar4>(((ql0.x >> 4) & 0x0f0f0f0fu) | (qh.x & 0x30303030u))) - 32.0f;
+    const float4 q2b = float4(as_type<uchar4>(((ql0.y >> 4) & 0x0f0f0f0fu) | (qh.y & 0x30303030u))) - 32.0f;
     const float v2 = dot(xe[2][0], q2a) + dot(xe[2][1], q2b);
 
-    const float4 q3a = float4(as_type<uchar4>(((ql1_a >> 4) & 0x0f0f0f0fu) | ((qh_a >> 2) & 0x30303030u))) - 32.0f;
-    const float4 q3b = float4(as_type<uchar4>(((ql1_b >> 4) & 0x0f0f0f0fu) | ((qh_b >> 2) & 0x30303030u))) - 32.0f;
+    const float s0 = float(as_type<char>(uchar((sc[0] >> l_shift) & 0xffu)));
+    const float s2 = float(as_type<char>(uchar((sc[2] >> l_shift) & 0xffu)));
+    const float acc = fma(s0, v0, s2 * v2);
+
+    const uint2 ql1 = as_type<uint2>(ushort4(*reinterpret_cast<device const packed_ushort4*>(blk + h * 32u + 16u + l_grp * 4u)));
+    const float4 q1a = float4(as_type<uchar4>((ql1.x & 0x0f0f0f0fu) | ((qh.x & 0x0c0c0c0cu) << 2))) - 32.0f;
+    const float4 q1b = float4(as_type<uchar4>((ql1.y & 0x0f0f0f0fu) | ((qh.y & 0x0c0c0c0cu) << 2))) - 32.0f;
+    const float v1 = dot(xe[1][0], q1a) + dot(xe[1][1], q1b);
+
+    const float4 q3a = float4(as_type<uchar4>(((ql1.x >> 4) & 0x0f0f0f0fu) | ((qh.x >> 2) & 0x30303030u))) - 32.0f;
+    const float4 q3b = float4(as_type<uchar4>(((ql1.y >> 4) & 0x0f0f0f0fu) | ((qh.y >> 2) & 0x30303030u))) - 32.0f;
     const float v3 = dot(xe[3][0], q3a) + dot(xe[3][1], q3b);
 
-    const float s0 = float(as_type<char>(uchar((sc[0] >> l_shift) & 0xffu)));
     const float s1 = float(as_type<char>(uchar((sc[1] >> l_shift) & 0xffu)));
-    const float s2 = float(as_type<char>(uchar((sc[2] >> l_shift) & 0xffu)));
     const float s3 = float(as_type<char>(uchar((sc[3] >> l_shift) & 0xffu)));
-    return d * fma(s0, v0, fma(s1, v1, fma(s2, v2, s3 * v3)));
+    const float d = float(as_type<half>(blk[104u]));
+    return d * fma(s1, v1, fma(s3, v3, acc));
 }
 
 // The lane's 32 activations: 8 elements from each of the 4 quarters in half `h = j >> 2`.
@@ -121,21 +116,23 @@ template <typename T, uint NR, uint NSG>
     const uint j = lane & 7u;
     device const vec<T, 4>* a4 = reinterpret_cast<device const vec<T, 4>*>(A + p.a_off + long(b) * p.a_bs);
     device const ushort* qs16 = reinterpret_cast<device const ushort*>(QS);
+    const ulong sb_stride = ulong(nsb) * 105ul;
+    const ulong row_stride_u = ulong(p.n) * sb_stride;
     device const ushort* g_rows[NR];
-    device const ushort* u_rows[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         const ulong row = ulong(min(n_base + r, p.n - 1u));
-        g_rows[r] = qs16 + row * (ulong(nsb) * 105ul);
-        u_rows[r] = qs16 + (row + ulong(p.n)) * (ulong(nsb) * 105ul);
+        g_rows[r] = qs16 + row * sb_stride;
     }
     float acc_g[NR], acc_u[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
     for (uint sb = lane >> 3; sb < nsb; sb += 4u) {
         float4 xe[4][2];
         t1_q6k_load_x<T>(a4, sb, j, xe);
+        const ulong sb_off = ulong(sb) * 105ul;
         _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
-            acc_g[r] += t1_q6k_row_dot(g_rows[r] + ulong(sb) * 105ul, j, xe);
-            acc_u[r] += t1_q6k_row_dot(u_rows[r] + ulong(sb) * 105ul, j, xe);
+            device const ushort* g_blk = g_rows[r] + sb_off;
+            acc_g[r] += t1_q6k_row_dot(g_blk, j, xe);
+            acc_u[r] += t1_q6k_row_dot(g_blk + row_stride_u, j, xe);
         }
     }
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
