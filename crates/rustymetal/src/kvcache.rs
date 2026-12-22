@@ -39,6 +39,7 @@ mod paged_ops;
 mod pool_alloc;
 pub(crate) use paged_ops::{encode_gpu as encode_gpu_paged, run_cpu as run_cpu_paged};
 pub(crate) mod persist;
+pub mod rewind;
 mod shift;
 mod shrink;
 pub(crate) use shift::context_shift_unsupported;

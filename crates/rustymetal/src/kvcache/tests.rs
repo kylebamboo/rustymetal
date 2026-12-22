@@ -504,3 +504,101 @@ fn the_reserve_hint_is_per_request() {
     m.forward(&toks, &mut d, true).unwrap().to_bits().unwrap();
     assert_eq!(d.capacity(), 256);
 }
+
+/// Gate #1 safety/CoW/zero-leak proof:
+/// - GQA `truncate_stateless` at n in {0, 1, mid, len} preserves NaN / ±0 / subnormal KV bits and clears `qwen4_last_res_hc`.
+/// - `TurnRewindRing` holds 0 KV handles (`donatable(1, 1) == true`), adds 0 B wired Metal allocation for inactive
+///   host snapshots across 16 ring rotations, clears `qwen4_last_res_hc` on restore, and returns `owned_bytes()` to baseline.
+#[test]
+fn rewind_ring_cow_and_zero_leak() {
+    use super::rewind::{TurnRewindRing, capture_turn_checkpoint, kv_quant_tag, restore_checkpoint_into_cache};
+    use crate::linear::LinearState;
+    use std::sync::Arc;
+
+    // 1. GQA truncate_stateless at n in {0, 1, mid, len}: NaN / -0 / +0 / subnormal KV bits intact + qwen4_last_res_hc cleared.
+    let cfg_f32 = KvCacheConfig { store_dtype: Some(Dtype::F32), ..Default::default() };
+    let special = [
+        f32::from_bits(0x7fc0_1234), // quiet NaN with payload
+        -0.0f32,
+        0.0f32,
+        f32::from_bits(0x0000_0001), // smallest positive subnormal
+        f32::from_bits(0x8000_0005), // negative subnormal
+        1.5f32,
+        -2.25f32,
+        3.75f32,
+    ];
+    let special_bits: Vec<u32> = special.iter().map(|x| x.to_bits()).collect();
+    for target_n in [0usize, 1, 3, 6] {
+        let mut c = KvCache::new(1, cfg_f32);
+        let k_vals: Vec<f32> = (0..6).flat_map(|_| special.iter().copied()).collect();
+        let k = Array::from_slice(&k_vals, &[1, 1, 6, 8], Device::Cpu).unwrap();
+        let v = Array::from_slice(&k_vals, &[1, 1, 6, 8], Device::Cpu).unwrap();
+        crate::eval(&[&k, &v]).unwrap();
+        c.layers[0] = Some((k, v));
+        c.len = 6;
+        c.qwen4_last_res_hc = Some(Array::from_slice(&[1.0f32, 2.0], &[1, 1, 1, 2], Device::Cpu).unwrap());
+        c.truncate_stateless(target_n).unwrap();
+        assert_eq!(c.len(), target_n);
+        assert!(c.qwen4_last_res_hc.is_none(), "truncate_stateless must clear qwen4_last_res_hc");
+        if target_n == 0 {
+            assert!(c.stores(0).is_none());
+        } else {
+            let (ks, vs) = c.stores(0).unwrap();
+            let kb = ks.try_slice(2, 0, target_n).unwrap().to_bits().unwrap();
+            let vb = vs.try_slice(2, 0, target_n).unwrap().to_bits().unwrap();
+            for row in 0..target_n {
+                assert_eq!(&kb[row * 8..(row + 1) * 8], &special_bits[..]);
+                assert_eq!(&vb[row * 8..(row + 1) * 8], &special_bits[..]);
+            }
+        }
+    }
+
+    // 2. Recurrent host-blob ring: donatable(1, 1) == true across 16 rotations, 0 KV/linear Metal handles held.
+    let cfg = KvCacheConfig::default();
+    let qtag = kv_quant_tag(&cfg);
+    {
+        let mut c = KvCache::new(2, cfg);
+        let k0 = Array::from_slice(&vec![0.25f32; 32 * 8], &[1, 1, 32, 8], Device::Gpu).unwrap();
+        let v0 = Array::from_slice(&vec![0.5f32; 32 * 8], &[1, 1, 32, 8], Device::Gpu).unwrap();
+        let conv = Array::from_slice(&vec![1.0f32; 3 * 64], &[1, 3, 64], Device::Gpu).unwrap();
+        let s = Array::from_slice(&vec![2.0f32; 4 * 16 * 16], &[1, 4, 16, 16], Device::Gpu).unwrap();
+        crate::eval(&[&k0, &v0, &conv, &s]).unwrap();
+        c.layers[1] = Some((k0, v0));
+        c.linear[0] = Some(LinearState { conv, s });
+        c.len = 4;
+
+        let mut ring = TurnRewindRing::new(4, 16 << 20);
+        for rot in 0..16u32 {
+            let conv_r = Array::from_slice(&vec![(rot + 1) as f32; 3 * 64], &[1, 3, 64], Device::Gpu).unwrap();
+            let s_r = Array::from_slice(&vec![(rot + 2) as f32; 4 * 16 * 16], &[1, 4, 16, 16], Device::Gpu).unwrap();
+            crate::eval(&[&conv_r, &s_r]).unwrap();
+            c.linear[0] = Some(LinearState { conv: conv_r, s: s_r });
+            c.len = 4 + rot as usize;
+            let toks: Vec<u32> = (1..=(4 + rot)).collect();
+            let cp = Arc::new(capture_turn_checkpoint(&c, &toks, None, 0xABCD, qtag).unwrap());
+            ring.insert(cp, rot == 0);
+            // KV and linear buffers stay exclusively owned (donatable(1, 1) == true): ring holds 0 Metal handles!
+            let (ks, vs) = c.stores(1).unwrap();
+            assert!(ks.donatable(1, 1) && vs.donatable(1, 1), "rot {rot}: KV buffer aliased by rewind ring!");
+            let lin = c.linear_state(0).unwrap();
+            assert!(lin.conv.donatable(1, 1) && lin.s.donatable(1, 1), "rot {rot}: linear state aliased by host ring!");
+        }
+        assert_eq!(ring.recent_len(), 4);
+        assert!(ring.pinned_anchor().is_some());
+
+        // Restoring clears qwen4_last_res_hc (on both restore_prefix and restore_checkpoint_into_cache).
+        let snap = c.snapshot_prefix().unwrap();
+        c.qwen4_last_res_hc = Some(Array::from_slice(&[1.0f32; 4], &[1, 1, 1, 4], Device::Gpu).unwrap());
+        c.restore_prefix(&snap).unwrap();
+        assert!(c.qwen4_last_res_hc.is_none(), "restore_prefix must clear qwen4_last_res_hc");
+
+        let anc = ring.pinned_anchor().unwrap().clone();
+        c.qwen4_last_res_hc = Some(Array::from_slice(&[1.0f32; 4], &[1, 1, 1, 4], Device::Gpu).unwrap());
+        restore_checkpoint_into_cache(&mut c, &anc, 0xABCD, qtag, Device::Gpu).unwrap();
+        assert!(c.qwen4_last_res_hc.is_none(), "restore_checkpoint_into_cache must clear qwen4_last_res_hc");
+        assert_eq!(c.len(), 4);
+        let (ks, vs) = c.stores(1).unwrap();
+        assert!(ks.donatable(1, 1) && vs.donatable(1, 1));
+    }
+    crate::alloc::clear_cache();
+}

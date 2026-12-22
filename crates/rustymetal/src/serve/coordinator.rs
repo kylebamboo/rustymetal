@@ -43,6 +43,7 @@ struct RuntimeStatic {
     allow_prefix_reuse: bool,
     allow_spec_lookup: bool,
     is_recurrent_model: bool,
+    rewind_ring: super::radix::RewindRingConfig,
     mtp_draft_k: usize,
     mtp_draft_p_min: f32,
     mtp_min_accept: f32,
@@ -89,6 +90,10 @@ impl ModelRuntime {
             || bundle.model.inkling2.is_some()
             || bundle.model.glm5.is_some()
             || bundle.model.nemotron_h.is_some();
+        let (rw_slots, rw_mib) = bundle.sched.rewind_options();
+        let rewind_ring = super::radix::RewindRingConfig::for_model(
+            rw_slots, rw_mib, allow_prefix_reuse, &bundle.model, &kv_cfg,
+        );
         let meta = RuntimeStatic {
             kv_cfg,
             chunk_policy,
@@ -97,6 +102,7 @@ impl ModelRuntime {
             allow_prefix_reuse,
             allow_spec_lookup,
             is_recurrent_model,
+            rewind_ring,
             mtp_draft_k,
             mtp_draft_p_min: cfg.serve.mtp_draft_p_min,
             mtp_min_accept: cfg.serve.mtp_min_accept,
@@ -135,6 +141,7 @@ fn build_ctx<'a>(
         allow_prefix_reuse: meta.allow_prefix_reuse,
         allow_spec_lookup: meta.allow_spec_lookup,
         is_recurrent_model: meta.is_recurrent_model,
+        rewind_ring: meta.rewind_ring,
         mtp_draft_k: meta.mtp_draft_k,
         mtp_draft_p_min: meta.mtp_draft_p_min,
         mtp_min_accept: meta.mtp_min_accept,
@@ -383,7 +390,9 @@ pub(super) fn run_router_loop(
                     let ctx = build_ctx(&rt.model, rt.draft.as_ref(), &rt.tok, &rt.sched, &rt.meta);
                     run_admit_phase(&ctx, &mut rt.state, work.slot_ops, work.admit);
                 }
-                super::ctx_shift::shift_full_slots(&rt.model, rt.sched.ctx_size, rt.sched.persist(), &mut rt.state.slots);
+                super::ctx_shift::shift_full_slots(
+                    &rt.model, rt.sched.ctx_size, rt.sched.persist(), Some(&rt.sched), &mut rt.state.slots,
+                );
             });
         }
 

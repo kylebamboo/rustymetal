@@ -160,6 +160,8 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--mtp" | "--no-mtp" => "mtp_draft_k",
         "--mtp-p-min" => "mtp_draft_p_min",
         "--mtp-min-accept" => "mtp_min_accept",
+        "--rewind-slots" => "rewind_slots",
+        "--rewind-budget-mib" => "rewind_budget_mib",
         "--lora" | "--adapter" | "--lora-scaled" => "lora",
         _ => return None,
     })
@@ -327,6 +329,12 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json) -> Result<()> {
     if let Some(v) = opt_f32(obj, "mtp_min_accept")? {
         entry.serve.mtp_min_accept = v;
     }
+    if let Some(v) = opt_usize(obj, "rewind_slots")? {
+        entry.serve.rewind_slots = Some(v);
+    }
+    if let Some(v) = opt_u64(obj, "rewind_budget_mib")? {
+        entry.serve.rewind_budget_mib = Some(v);
+    }
     if let Some(arr) = obj.get("lora").and_then(Json::as_array) {
         entry.serve.lora.clear();
         for item in arr {
@@ -380,6 +388,16 @@ fn opt_usize(obj: &Json, key: &str) -> Result<Option<usize>> {
         Some(v) => v
             .as_u64()
             .and_then(|u| usize::try_from(u).ok())
+            .map(Some)
+            .ok_or_else(|| Error::InvalidArgument(format!("\"{key}\" must be a non-negative integer"))),
+    }
+}
+
+fn opt_u64(obj: &Json, key: &str) -> Result<Option<u64>> {
+    match obj.get(key).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
             .map(Some)
             .ok_or_else(|| Error::InvalidArgument(format!("\"{key}\" must be a non-negative integer"))),
     }
@@ -591,6 +609,56 @@ mod tests {
         let err = check_models_config_cli_flags(["--mtp-min-accept"]).unwrap_err().to_string();
         assert!(
             err.contains("--mtp-min-accept (set \"mtp_min_accept\" in the file, per model or under \"defaults\")"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rewind_ring_config() {
+        // Defaults are Option::None (encoder-safe), resolving to 4 slots and 512 MiB.
+        let def = ServeConfig::default();
+        assert_eq!(def.rewind_slots, None);
+        assert_eq!(def.rewind_budget_mib, None);
+        assert_eq!(def.effective_rewind_slots(), 4);
+        assert_eq!(def.effective_rewind_budget_mib(), 512);
+        assert!(def.validate().is_ok());
+
+        // Range 0..=16 accepted; > 16 refused verbatim.
+        for ok in [0, 1, 4, 16] {
+            assert!(ServeConfig { rewind_slots: Some(ok), ..ServeConfig::default() }.validate().is_ok());
+        }
+        let err = ServeConfig { rewind_slots: Some(17), ..ServeConfig::default() }.validate().unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(ref m) if m == "--rewind-slots must be in 0..=16"), "{err:?}");
+
+        // JSON defaults + per-model override.
+        let cfg = parse_router_config_json(
+            r#"{
+                "defaults": { "rewind_slots": 2, "rewind_budget_mib": 256 },
+                "models": [
+                    { "alias": "a", "path": "/tmp/a.gguf" },
+                    { "alias": "b", "path": "/tmp/b.gguf", "rewind_slots": 8, "rewind_budget_mib": 1024 }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.models[0].serve.rewind_slots, Some(2));
+        assert_eq!(cfg.models[0].serve.rewind_budget_mib, Some(256));
+        assert_eq!(cfg.models[1].serve.rewind_slots, Some(8));
+        assert_eq!(cfg.models[1].serve.rewind_budget_mib, Some(1024));
+
+        // JSON out-of-range rewind_slots refused via validate().
+        let bad = r#"{ "models": [ { "alias": "a", "path": "/tmp/a.gguf", "rewind_slots": 17 } ] }"#;
+        let err = parse_router_config_json(bad).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(ref m) if m == "--rewind-slots must be in 0..=16"), "{err:?}");
+
+        // CLI conflicts map verbatim to per-model / defaults JSON keys.
+        let err = check_models_config_cli_flags(["--rewind-slots", "--rewind-budget-mib"]).unwrap_err().to_string();
+        assert!(
+            err.contains("--rewind-slots (set \"rewind_slots\" in the file, per model or under \"defaults\")"),
+            "{err}"
+        );
+        assert!(
+            err.contains("--rewind-budget-mib (set \"rewind_budget_mib\" in the file, per model or under \"defaults\")"),
             "{err}"
         );
     }

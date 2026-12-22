@@ -103,7 +103,7 @@ fn admit_onto_slot(
     };
     let reuse_ok = ctx.allow_prefix_reuse && job.cache_prompt;
     st.clock += 1;
-    crate::serve::ctx_shift::sanitize_slot(&mut st.slots[slot_idx]);
+    crate::serve::ctx_shift::sanitize_slot(&mut st.slots[slot_idx], Some(ctx.sched));
     // Disk entries are base-model KV: only adapter-free requests may promote them.
     if reuse_ok
         && max_reuse > 0
@@ -204,13 +204,15 @@ fn restore_prefix_kv(
     };
     match radix_hit.filter(|(rn, _, _)| *rn > plan.tokens()) {
         Some((rn, shared_pfx, shared_mtp)) => {
-            match crate::serve::radix::import_radix_hit_into_slot(slot, &job.prompt_tokens, rn, &shared_pfx, shared_mtp) {
+            match crate::serve::radix::import_radix_hit_into_slot(
+                slot, &job.prompt_tokens, rn, &shared_pfx, shared_mtp, Some(ctx.sched),
+            ) {
                 Ok(n) => Ok(n),
-                Err(_) => apply_reuse_plan(ctx.model, ctx.kv_cfg, slot, plan),
+                Err(_) => apply_reuse_plan(ctx.model, ctx.kv_cfg, ctx.rewind_ring, Some(ctx.sched), slot, plan),
             }
         }
         None => {
-            let n = apply_reuse_plan(ctx.model, ctx.kv_cfg, slot, plan)?;
+            let n = apply_reuse_plan(ctx.model, ctx.kv_cfg, ctx.rewind_ring, Some(ctx.sched), slot, plan)?;
             if n > 0 && n == max_reuse && peer_lcp == 0 && !slot.cache.has_recurrent_state() {
                 radix.release_exclusive_stateless_entry(&job.prompt_tokens[..n], &slot.cache);
             }

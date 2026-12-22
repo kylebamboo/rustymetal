@@ -7,7 +7,8 @@
 use super::engine::{JobEvent, SharedScheduler, pick_next_prefill_slot};
 use super::radix::{
     ActiveJob, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, PrefixAnchor, RadixPrefixCache,
-    late_bind_radix_prefix, next_prefill_end, publish_completed_anchors,
+    RewindRingConfig, capture_slot_checkpoint, late_bind_radix_prefix, next_prefill_end,
+    publish_completed_anchors,
 };
 use crate::kvcache::KvCacheConfig;
 use crate::nn::LlamaModel;
@@ -207,7 +208,7 @@ pub(super) fn select_piggyback_prefill(
         return None;
     }
     let mut act = slot.active.take()?;
-    late_bind_radix_prefix(model, radix, clock, slot, &mut act, allow_prefix_reuse);
+    late_bind_radix_prefix(model, radix, clock, slot, &mut act, allow_prefix_reuse, None);
     let prompt_len = act.job.prompt_tokens.len();
     let start = act.prefill_pos;
     if start >= prompt_len {
@@ -268,6 +269,8 @@ pub(super) fn advance_prefill_mtp(
 }
 
 /// Commit one evaluated prefill chunk on `slot`, publishing any hit prefix anchors into `radix`.
+/// Returns `(outcome, should_pin_rewind_anchor)` so callers with `&mut [EngineSlot]` can capture
+/// the pinned host rewind anchor at this exact prefill boundary.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finish_prefill_chunk(
     slot: &mut EngineSlot,
@@ -279,7 +282,7 @@ pub(super) fn finish_prefill_chunk(
     radix: &mut RadixPrefixCache,
     clock: u64,
     sched: Option<&SharedScheduler>,
-) -> Result<PrefillOutcome> {
+) -> Result<(PrefillOutcome, bool)> {
     let prompt_len = act.job.prompt_tokens.len();
     slot.mtp_last_hc = new_last_hc;
     slot.cached_tokens.extend_from_slice(&act.job.prompt_tokens[act.prefill_pos..end]);
@@ -332,6 +335,13 @@ pub(super) fn finish_prefill_chunk(
             mtp_last_hc: slot.mtp_last_hc.clone(),
         });
     }
+    let pin_anchor = allow_prefix_reuse
+        && act.job.cache_prompt
+        && slot.cache.has_recurrent_state()
+        && slot.shifted_keep.is_none()
+        && (act.sys_anchor_at == Some(end)
+            || act.shared_anchor_at == Some(end)
+            || (end == prompt_len && !slot.rewind_ring.has_pinned_anchor()));
     if end == prompt_len
         && allow_prefix_reuse
         && act.job.cache_prompt
@@ -351,7 +361,7 @@ pub(super) fn finish_prefill_chunk(
         s.update_slot(slot.id, true, Some(act.job.req_id), slot.cached_tokens.len(), act.completion_tokens);
     }
     if end < prompt_len {
-        return Ok(PrefillOutcome::Intermediate);
+        return Ok((PrefillOutcome::Intermediate, pin_anchor));
     }
     act.prefill_done_at = Some(Instant::now());
     if act.job.max_new == 0 {
@@ -362,31 +372,46 @@ pub(super) fn finish_prefill_chunk(
             completion_tokens: 0,
             tool_calls: Vec::new(),
         });
-        return Ok(PrefillOutcome::DoneMaxNewZero);
+        return Ok((PrefillOutcome::DoneMaxNewZero, pin_anchor));
     }
     act.next_logits = Some(logits);
-    Ok(PrefillOutcome::ReadyToDecode)
+    Ok((PrefillOutcome::ReadyToDecode, pin_anchor))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn complete_slot(
-    slot: &mut EngineSlot, act: &ActiveJob, radix: &mut RadixPrefixCache,
-    sched: &SharedScheduler, allow_prefix_reuse: bool, clock: &mut u64,
+    slots: &mut [EngineSlot], idx: usize, act: &ActiveJob, radix: &mut RadixPrefixCache,
+    sched: &SharedScheduler, allow_prefix_reuse: bool, ring_cfg: RewindRingConfig, clock: &mut u64,
 ) {
     let elapsed = act.started_at.elapsed().as_secs_f64().max(1e-6);
     let dec_s = act.prefill_done_at.map_or(elapsed, |t| t.elapsed().as_secs_f64().max(1e-6));
     let n_gen = act.completion_tokens;
+    let slot_id = slots[idx].id;
     eprintln!(
-        "[slot {}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode{}{})",
-        slot.id, act.job.req_id, act.job.prompt_tokens.len(), act.reused_tokens, n_gen, elapsed,
+        "[slot {slot_id}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode{}{})",
+        act.job.req_id, act.job.prompt_tokens.len(), act.reused_tokens, n_gen, elapsed,
         n_gen.saturating_sub(1) as f64 / dec_s, act.mtp_stats.log_suffix(), act.spec_stats.log_suffix()
     );
     sched.metrics.record_completion(act);
     *clock += 1;
-    slot.last_used = *clock;
+    slots[idx].last_used = *clock;
     publish_completed_anchors(
-        slot, radix, act.job.prompt_tokens.len(), allow_prefix_reuse && act.job.cache_prompt, *clock,
+        &slots[idx], radix, act.job.prompt_tokens.len(), allow_prefix_reuse && act.job.cache_prompt, *clock,
     );
-    sched.update_slot(slot.id, false, None, slot.cached_tokens.len(), n_gen);
+    if !act.job.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = capture_slot_checkpoint(
+            slots,
+            idx,
+            false,
+            allow_prefix_reuse,
+            act.job.cache_prompt,
+            ring_cfg,
+            *clock,
+            Some(sched),
+        );
+    }
+    sched.update_slot(slot_id, false, None, slots[idx].cached_tokens.len(), n_gen);
+    sched.update_slot_rewind(slot_id, slots[idx].rewind_ring.status());
 }
 
 pub(super) fn fail_slot(
@@ -409,6 +434,7 @@ pub(super) fn fail_slot(
     slot.body_anchor = None;
     slot.prompt_anchor = None;
     slot.active = None;
+    slot.invalidate_rewind_ring(Some(sched));
     sched.update_slot(slot.id, false, None, 0, 0);
 }
 

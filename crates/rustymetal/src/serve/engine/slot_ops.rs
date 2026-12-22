@@ -38,7 +38,7 @@ fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpRepl
     if slot.active.is_some() {
         return Err((409, format!("slot {} is busy processing a request; retry when it is idle", op.id)));
     }
-    sanitize_slot(slot);
+    sanitize_slot(slot, Some(ctx.sched));
     let fp = model_fingerprint(ctx.model, &ctx.kv_cfg, &ctx.sched.persist().model_id).map_err(|e| (500, e.to_string()))?;
     let t0 = Instant::now();
     let ms = || t0.elapsed().as_secs_f64() * 1e3;
@@ -61,7 +61,7 @@ fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpRepl
             let (state, n) = decode_state(std::io::BufReader::with_capacity(1 << 20, f), &fp, ctx.model, ctx.kv_cfg, mtp_cfg)
                 .map_err(|e| internal(&e))?;
             let n_tok = state.tokens.len();
-            install_state(slot, state).map_err(|e| internal(&e))?;
+            install_state(slot, state, Some(ctx.sched)).map_err(|e| internal(&e))?;
             slot.last_used = clock;
             eprintln!("[slot {}] restored {n_tok} tokens from {} ({n} bytes)", op.id, path.display());
             restore_reply(op.id, filename, n_tok, n, ms())
@@ -69,7 +69,7 @@ fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpRepl
         SlotOpKind::Erase => {
             let n = slot.cached_tokens.len();
             let fresh = ctx.model.new_cache_with(ctx.kv_cfg).map_err(|e| internal(&e))?;
-            reset_slot(slot, fresh);
+            reset_slot(slot, fresh, Some(ctx.sched));
             format!("{{\"id_slot\":{},\"n_erased\":{n}}}", op.id)
         }
     };
@@ -77,7 +77,11 @@ fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpRepl
     Ok(body)
 }
 
-fn reset_slot(slot: &mut EngineSlot, mut fresh: crate::kvcache::KvCache) {
+fn reset_slot(
+    slot: &mut EngineSlot,
+    mut fresh: crate::kvcache::KvCache,
+    sched: Option<&super::SharedScheduler>,
+) {
     fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
     slot.cache = fresh;
     if let Some(ms) = slot.mtp_state.as_mut() {
@@ -92,13 +96,18 @@ fn reset_slot(slot: &mut EngineSlot, mut fresh: crate::kvcache::KvCache) {
     slot.shifted_keep = None;
     // Restored / erased KV is base-model KV.
     slot.lora = Default::default();
+    slot.invalidate_rewind_ring(sched);
 }
 
 /// Make `state` the slot's KV: a later request whose prompt extends its tokens continues it
 /// (slot reuse plan), and a recurrent model also gets an anchor at the restored boundary.
-fn install_state(slot: &mut EngineSlot, state: SavedState) -> Result<()> {
+fn install_state(
+    slot: &mut EngineSlot,
+    state: SavedState,
+    sched: Option<&super::SharedScheduler>,
+) -> Result<()> {
     let SavedState { tokens, cache, mtp } = state;
-    reset_slot(slot, cache);
+    reset_slot(slot, cache, sched);
     if slot.mtp_state.is_some()
         && let Some((ms, hc)) = mtp
     {

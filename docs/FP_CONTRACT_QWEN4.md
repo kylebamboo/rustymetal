@@ -82,11 +82,16 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
      b. `k_norm[b] = rms_norm(k_mean[b], f32(indexer.k_norm), eps)` (`f32`).
      c. Rotate the first `rotary_dim` features of `k_norm[b]` with split-half RoPE at block `b`'s first
         member position **`pos = b * r`**, yielding `k_pool[b]` (`[D_idx]`, `f32`).
-     - **Incremental block caching:** under position-only RoPE schemes (every scheme except
-       `Scaling::Dynamic`), `k_pool[b]` depends only on `k_raw[b*r .. (b+1)*r]` and `b * r`. Cached
+     - **Incremental block caching & partial-pool recompute on rewind:** under position-only RoPE schemes (every
+       scheme except `Scaling::Dynamic`), `k_pool[b]` depends only on `k_raw[b*r .. (b+1)*r]` and `b * r`. Cached
        generation stores finalized `k_pool` blocks in `KvCache` (`[1, 1, pool_cap, D_idx]`, `f32`) and
        pools/rotates only newly completed blocks `prev_pool_n .. N_pool` (`prev_pool_n = offset / r`;
-       `0` blocks on `r - 1` of every `r` single-token decode steps), changing zero bits.
+       `0` blocks on `r - 1` of every `r` single-token decode steps), changing zero bits. When a prefix rewind
+       (`restore_prefix` or `kvcache::rewind::restore_checkpoint_into_cache`) restores `offset` to a boundary
+       that is not a multiple of `r`, complete blocks `0 .. offset / r` remain intact in `qwen4_idx_pool`, and
+       the next forward's partial boundary block `offset / r` is recomputed from the intact raw `qwen4_idx_k`
+       rows `(offset / r) * r .. offset` concatenated with the new rows (`k_src = &k_store, k_base = 0`),
+       producing **0-ULP** bit-identical `qwen4_idx_pool` and attention outputs to a fresh forward.
 3. **Indexer queries and rectified head scores:**
    - `q_raw = f32(linear(indexer.q_proj, cur)).reshape([B, T, H_idx, D_idx])`.
    - `q_norm = rms_norm(q_raw, f32(indexer.q_norm), eps).transpose([0, 2, 1, 3])` (`[B, H_idx, T, D_idx]`).

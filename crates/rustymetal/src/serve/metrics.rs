@@ -26,6 +26,10 @@ pub struct ServeMetrics {
     ttft_last_us: AtomicU64,
     requests_rejected_429: AtomicU64,
     model_failures: AtomicU64,
+    rewind_ring_hits: AtomicU64,
+    rewind_ring_misses: AtomicU64,
+    rewind_ring_evictions: AtomicU64,
+    rewind_ring_bytes: AtomicU64,
 }
 
 /// Point-in-time telemetry snapshot for one model (used by `GET /v1/models` and `GET /metrics`).
@@ -56,6 +60,10 @@ pub struct ModelMetricsSnapshot {
     pub mtp_accepted: u64,
     pub mtp_draft_steps: u64,
     pub mtp_avg_accept_len: f64,
+    pub rewind_ring_hits: u64,
+    pub rewind_ring_misses: u64,
+    pub rewind_ring_evictions: u64,
+    pub rewind_ring_bytes: u64,
 }
 
 impl ServeMetrics {
@@ -80,6 +88,42 @@ impl ServeMetrics {
     /// Record a model-level failure (panic or fatal GPU error) isolated by the coordinator.
     pub(super) fn inc_model_failure(&self) {
         self.model_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a turn-rewind ring hit.
+    pub(super) fn inc_rewind_hit(&self) {
+        self.rewind_ring_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a turn-rewind ring miss or rejected restore fallback.
+    pub(super) fn inc_rewind_miss(&self) {
+        self.rewind_ring_misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record `n` turn-rewind ring evictions.
+    pub(super) fn add_rewind_evictions(&self, n: u64) {
+        self.rewind_ring_evictions.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Set the current live pageable host bytes held by this model's rewind rings.
+    pub(super) fn set_rewind_bytes(&self, bytes: u64) {
+        self.rewind_ring_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Saturatingly subtract `freed` bytes from the live rewind ring byte gauge.
+    pub(super) fn sub_rewind_bytes(&self, freed: u64) {
+        if freed == 0 {
+            return;
+        }
+        let mut cur = self.rewind_ring_bytes.load(Ordering::Relaxed);
+        while let Err(next) = self.rewind_ring_bytes.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(freed),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
     }
 
     /// Fold one request's MTP counters (`proposed`, `accepted`, `draft_steps`) into the server totals.
@@ -161,6 +205,10 @@ impl ServeMetrics {
             mtp_accepted,
             mtp_draft_steps,
             mtp_avg_accept_len,
+            rewind_ring_hits: ld(&self.rewind_ring_hits),
+            rewind_ring_misses: ld(&self.rewind_ring_misses),
+            rewind_ring_evictions: ld(&self.rewind_ring_evictions),
+            rewind_ring_bytes: ld(&self.rewind_ring_bytes),
         }
     }
 }
@@ -214,7 +262,23 @@ fn render(sched: &SharedScheduler) -> String {
         out,
         "# HELP rustymetal:mtp_avg_accept_len Average tokens emitted per MTP verify step (1 + accepted / draft_steps; 0 when no MTP steps).\n\
          # TYPE rustymetal:mtp_avg_accept_len gauge\n\
-         rustymetal:mtp_avg_accept_len {mtp_avg_accept_len}"
+         rustymetal:mtp_avg_accept_len {mtp_avg_accept_len}\n\
+         # HELP rustymetal:rewind_ring_hits_total Turn-boundary rewind ring hits.\n\
+         # TYPE rustymetal:rewind_ring_hits_total counter\n\
+         rustymetal:rewind_ring_hits_total {}\n\
+         # HELP rustymetal:rewind_ring_misses_total Turn-boundary rewind ring misses and rejected restore fallbacks.\n\
+         # TYPE rustymetal:rewind_ring_misses_total counter\n\
+         rustymetal:rewind_ring_misses_total {}\n\
+         # HELP rustymetal:rewind_ring_evictions_total Turn-boundary rewind ring evictions.\n\
+         # TYPE rustymetal:rewind_ring_evictions_total counter\n\
+         rustymetal:rewind_ring_evictions_total {}\n\
+         # HELP rustymetal:rewind_ring_bytes Live pageable host bytes held by turn-boundary rewind rings.\n\
+         # TYPE rustymetal:rewind_ring_bytes gauge\n\
+         rustymetal:rewind_ring_bytes {}",
+        ld(&m.rewind_ring_hits),
+        ld(&m.rewind_ring_misses),
+        ld(&m.rewind_ring_evictions),
+        ld(&m.rewind_ring_bytes),
     );
     out
 }
@@ -264,7 +328,7 @@ fn render_router_metrics(
          # TYPE rustymetal:router_memory_budget_bytes gauge\n\
          rustymetal:router_memory_budget_bytes {memory_budget_bytes}"
     );
-    let defs: [(&str, &str, &str); 14] = [
+    let defs: [(&str, &str, &str); 18] = [
         ("model_queue_depth", "gauge", "Pending requests queued for this model."),
         ("model_active_slots", "gauge", "Active processing slots for this model."),
         ("model_ttft_seconds_sum", "counter", "Cumulative time to first token in seconds."),
@@ -279,6 +343,10 @@ fn render_router_metrics(
         ("model_requests_rejected_429_total", "counter", "Requests rejected with HTTP 429 due to full model queue."),
         ("model_failures_total", "counter", "Isolated model-level panics or fatal GPU errors."),
         ("model_mtp_avg_accept_len", "gauge", "Average tokens emitted per MTP verify step (1 + accepted / draft_steps; 0 when no MTP steps)."),
+        ("model_rewind_ring_hits_total", "counter", "Turn-boundary rewind ring hits."),
+        ("model_rewind_ring_misses_total", "counter", "Turn-boundary rewind ring misses and rejected restore fallbacks."),
+        ("model_rewind_ring_evictions_total", "counter", "Turn-boundary rewind ring evictions."),
+        ("model_rewind_ring_bytes", "gauge", "Live pageable host bytes held by turn-boundary rewind rings."),
     ];
     let snaps: Vec<(String, ModelMetricsSnapshot, &'static str, bool, u64)> = models
         .iter()
@@ -305,6 +373,10 @@ fn render_router_metrics(
                 "model_requests_rejected_429_total" => s.requests_rejected_429.to_string(),
                 "model_failures_total" => s.model_failures.to_string(),
                 "model_mtp_avg_accept_len" => format!("{}", s.mtp_avg_accept_len),
+                "model_rewind_ring_hits_total" => s.rewind_ring_hits.to_string(),
+                "model_rewind_ring_misses_total" => s.rewind_ring_misses.to_string(),
+                "model_rewind_ring_evictions_total" => s.rewind_ring_evictions.to_string(),
+                "model_rewind_ring_bytes" => s.rewind_ring_bytes.to_string(),
                 _ => "0".into(),
             };
             if name == "model_healthy" {
