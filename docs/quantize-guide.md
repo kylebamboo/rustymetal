@@ -40,16 +40,19 @@ CLI_QUANTIZE §1.2.
 
 Norms and other 1-D tensors are copied. A matrix whose rows are not a multiple of 256 falls back
 as llama.cpp does (Q4_K to Q5_0, Q6_K to Q8_0, else F16). The mixes (`q4_k_m` and the other
-K-quant mixes) know 18 architectures (`K_MIX_ARCHS` in `gguf_quantize/plan.rs`; CLI_QUANTIZE §1.2); the uniform types work for any architecture.
+K-quant mixes) know 19 architectures (`K_MIX_ARCHS` in `gguf_quantize/plan.rs`, including `nemochonk`; CLI_QUANTIZE §1.2); the uniform types work for any architecture.
 
 ## From a Hugging Face directory
 
 `LlamaForCausalLM`, `Qwen2ForCausalLM` (including DeepSeek-R1-Distill-Qwen),
 `Qwen3ForCausalLM`, `Qwen2MoeForCausalLM` and `Qwen3MoeForCausalLM` (2-D `experts.{0..E}` or
 transformers v5 fused 3-D `experts.gate_up_proj`), Qwen3.5 (`Qwen3_5[Moe]ForCausalLM` /
-`ForConditionalGeneration`), and Mistral Small 4 (`Mistral4ForCausalLM`, or
+`ForConditionalGeneration`), Mistral Small 4 (`Mistral4ForCausalLM`, or
 `Mistral3ForConditionalGeneration` whose `text_config.model_type` is `mistral4`; FP8
-`quantization_config` is refused) checkpoints with F16/BF16/F32 safetensors and a `tokenizer.json`
+`quantization_config` is refused), and NemoChonk (`model_type` `nemochonk` or `nemotron_shortcut` on the root or `text_config`,
+or `NemoChonkForCausalLM` / `NemotronShortcutForCausalLM` and the `ForConditionalGeneration` twins;
+streamed by `hf_to_gguf/nemochonk.rs`, default pre-tokenizer `tekken`, `consolidated-*.safetensors` refused)
+checkpoints with F16/BF16/F32 safetensors and a `tokenizer.json`
 (byte-level BPE for the gpt2 path, or WordPiece/Unigram for GGUF `"bert"`/`"wpm"`/`"t5"` tokenizer
 metadata matching the GGUF loaders). Bidirectional encoders (`bert`, `roberta` incl. `xlm-roberta`,
 `nomic-bert`, `t5encoder`, `gemma-embedding`) convert too, including SentenceTransformers
@@ -75,8 +78,8 @@ for inference; Mistral Small 4 is converted, above), any `rope_scaling` / `rope_
 
 The tokenizer's pre-tokenizer is recognised by llama.cpp's fingerprint (Llama 3 `llama-bpe`, the
 Qwen2/Qwen3 `qwen2` family, Qwen3.5 `qwen35`, DeepSeek-R1-Distill-Qwen `deepseek-r1-qwen`, and `pixtral`). For a
-tokenizer that is not recognised, `--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral` names it explicitly, if you know which
-one it is.
+tokenizer that is not recognised, `--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral|tekken` names it explicitly, if you know which
+one it is. The help text of `quantize` and `hf-to-gguf` still omits `tekken`; the converter accepts it.
 
 ## With an importance matrix
 

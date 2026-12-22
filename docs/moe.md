@@ -89,7 +89,7 @@ file differs from the reference's own output only at positions >= 8192. Its SwiG
 reference stages it in bf16 for the same reason). Checked on bartowski's Q4_K_M (119B, 72.6 GB) against the
 reference's own logits, 4 chunks x 512 tokens of this repository's docs: PPL 9.88 vs 9.92, mean KLD 0.0114,
 same top token 96.3%; the vocabulary's
-`tokenizer.ggml.pre` is `pixtral`, read as Tekken (marks join letters, no contractions, BOS added).
+`tokenizer.ggml.pre` is `pixtral`, read as Tekken (marks join letters, no contractions, BOS added). `Pattern::Tekken` (`pretokenize.rs`, llama.cpp #30787) also keeps combining marks out of the punctuation class; both the `TEKKEN_PATTERN` and `TEKKEN_PATTERN_M` regexes select that splitter.
 
 Any other value is refused, and so are MoE keys on a dense architecture (`gemma4` reads its own
 routing keys: [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §3.2). The `deepseek2` family and

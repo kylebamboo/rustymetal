@@ -206,6 +206,8 @@ Three `ExecMode::Fast` Gemma 4 decode kernels landed and are not yet measured on
   and emits `(u, h_mlp, h2, F32 r_in)` with `inv_sqrt_d * router_scale` on the fly, replacing the earlier
   `muse::norm_pair` call for MoE layers (dense Gemma 4 layers keep the pair).
 
+Sprint C1 (`193c795c`) adds, still with no model tok/s recorded: `t1_moe_gguf_q40_qmv` selects `NSG = 4` (128 threads) when `N >= 2048` and `NSG = 2` otherwise (`moe_q40_qmv_schedule`); `Prim::FastMoeRouteSoftmax` (`E <= 512`, `1 <= top_k <= 16`, `precise::exp`); `Prim::FastGemma4PostFfnNorms` (closing MoE FFN norm chain, `ple` off); Split-K FlashDecoding writes `O` directly when `!gated && splits == 1`, and `flash_decode_splits` uses a 16-key floor when `D == 512 && rows <= 16` (64 otherwise). Exact tier stays off these kernels. Dispatch and ULP pins are `tests/gemma4_fast_decode_s2.rs`. Numerics of the fused norms are in [MUSE_DECODE_FUSION.md](MUSE_DECODE_FUSION.md).
+
 Both fused norms need a 1024-thread group pipeline, GPU, `D <= 4096` and at most `FAST_NORM_PAIR_MAX_ROWS` (16) rows;
 they run in single-slot and batched decode. Dispatch lock and `<= 3` ULP parity are pinned by
 `crates/rustymetal/tests/gemma4_fast_decode.rs`. In the Q6_K tile work, `T1DeqTile<T1GgufQ6K, 64u>` halves the

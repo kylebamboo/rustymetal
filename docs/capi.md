@@ -15,6 +15,27 @@
 framework unconditionally (`crates/metal/src/lib.rs`) and has no non-Apple backend, so it does not build
 as a `.so` or `.dll`; CI and the test suite run on macOS only.
 
+## macOS packaging and ABI version
+
+`RX_CAPI_ABI_VERSION` is `1` (`crates/capi/src/lib.rs`, `#define RX_CAPI_ABI_VERSION 1u` in
+`crates/capi/include/rustymetal.h`). `rx_abi_version()` returns that `uint32_t`. The Python package
+exports `EXPECTED_ABI_VERSION` and `abi_version()`. Before it binds any other symbol,
+`_verify_abi_version` raises `RuntimeError` when `rx_abi_version` is missing or returns anything
+other than `1`.
+
+On macOS, `crates/capi/build.rs` sets the cdylib install name to
+`@rpath/librustymetal_capi.0.dylib` and passes `-Wl,-exported_symbols_list` built from every `rx_*(`
+function declared in `include/rustymetal.h` (C comments stripped, identifiers sorted). Non-macOS
+targets skip that link step. `crates/capi/rustymetal.pc.in` is the pkg-config template
+(`Name: rustymetal`, `Libs: -lrustymetal_capi`, private Metal, Foundation, and Accelerate).
+`scripts/sign-release.sh` fills `@PREFIX@` and `@VERSION@` and stages the archive described in
+[RELEASING.md](RELEASING.md).
+
+Python library search order (`_default_lib_candidates`): `RUSTYMETAL_CAPI_LIB`, the package
+directory, then `target/{release,debug}` and `deps` when the package path has a repo root
+(`parents` longer than 3). On darwin arm64 / aarch64 it also looks in
+`/opt/homebrew/opt/rustymetal/lib` and `/opt/homebrew/lib`. It does not search `/usr/local/lib`.
+
 ## FFI safety model
 
 1. **Generation-safe opaque handles (`uint64_t`):** Rust objects (`Array`, `Tokenizer`, `LlamaModel`, `KvCache`, `BertModel`) never cross the FFI boundary as raw pointers. They reside in process-wide `Mutex<HashMap<u64, _>>` registries keyed by monotonically increasing non-zero `u64` IDs (`1, 2, ...`). Passing `0`, a forged ID, or an already-freed handle returns `RX_ERR_INVALID_HANDLE` (`6`) deterministically instead of causing use-after-free UB.
@@ -58,7 +79,7 @@ cc -std=c11 -Wall -Wextra -Werror -I crates/capi/include app.c \
 
 ## Python `ctypes` quick start
 
-Point `PYTHONPATH` at `crates/capi/python` (override the library path with `RUSTYMETAL_CAPI_LIB` if `target/release` or `target/debug` is outside the repo tree):
+Point `PYTHONPATH` at `crates/capi/python` (override the library path with `RUSTYMETAL_CAPI_LIB` if `target/release` or `target/debug` is outside the repo tree). Import checks `rx_abi_version()` against `EXPECTED_ABI_VERSION` (`1`) before any other call:
 
 ```python
 import rustymetal as rx
@@ -100,7 +121,7 @@ Everything is in `crates/capi/include/rustymetal.h`, mirrored one to one by `cra
 | `KvCache` | `rx_cache_new(model)`, `rx_cache_len` (tokens cached), `rx_cache_free` | `KvCache` (`len(cache)`, `.close()`) |
 | `BertModel` | `rx_bert_load_safetensors` / `_load_gguf`, `rx_bert_embedding_dim`, `rx_bert_forward`, `rx_bert_embed` (pooling, Matryoshka `truncate_dim`, `normalize`), `rx_bert_free` | `BertModel` |
 | `WeightEditSession` | `rx_wsp_session_new` / `_free`, `rx_wsp_forwards_remaining`, `rx_wsp_snapshot` / `_rollback` / `_commit`, `rx_wsp_locate_{down_proj_columns,attention_heads,moe_expert_columns}`, `rx_wsp_apply_{project_columns,scale_columns,scale_attention_head,project_expert_columns,scale_expert_columns}`, `rx_wsp_seed_protected_direction`, `rx_wsp_scale_expert_scalar`, `rx_wsp_generate_greedy`, `rx_wsp_export_edits_json`, `rx_wsp_edit_opts_default` | `WeightEditSession` (`forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json()`, `seed_protected_direction()`, `scale_expert_scalar()`); locate/apply targets are `WspTarget` and `WspExpertTarget` |
-| version and last error | `rx_version`, `rx_last_error`, `rx_last_error_copy`, `rx_clear_error` | `rustymetal.version()`; `RustyMetalError` reads `rx_last_error` |
+| version and last error | `rx_abi_version` (`RX_CAPI_ABI_VERSION = 1`), `rx_version`, `rx_last_error`, `rx_last_error_copy`, `rx_clear_error` | `rustymetal.abi_version()`, `rustymetal.version()`; `RustyMetalError` reads `rx_last_error` |
 
 Incremental decoding goes through a cache: create one with `rx_cache_new(model, &cache)` (Python
 `model.new_cache()`), call `rx_model_forward(model, cache, tokens, n, last_only, &logits)` with the prompt

@@ -30,6 +30,7 @@ rustymetal serve --port 8097 --slots 2 --ctx-size 65536 --alias qwen4-35b \
 - Thinking models stream `reasoning_content` the way llama-server does (a thought, for every `<think>` / `[THINK]` model, ends without the whitespace before its close tag or the call that ended it, streamed or not; an answer that begins with a Qwen-XML call has no blank `content`). Send
   `chat_template_kwargs: {"enable_thinking": false}` or `reasoning_effort: "none"` to turn it off. gpt-oss cannot think less than `low`: `none` / `off` / `minimal` map to `low`, `xhigh` / `max` to `high` (default `medium`). Mistral Small 4's template takes only `none` (default) or `high`, so the
   server maps `none` / `off` / `minimal` / `low` to `none` and `medium` / `high` / `xhigh` / `max` to `high`.
+  A Mistral v15 / NemoChonk template (`[MODEL_SETTINGS]` plus `'low'` / `"low"` or `'max'` / `"max"` in the Jinja source; `serve/chat/mistral_effort.rs`) takes `low` / `high` / `max`. The server maps `none` / `off` / `minimal` / `low` to `low`, `medium` / `high` to `high`, and `xhigh` / `max` to `max`. An omitted effort becomes `high`, or `low` when thinking is disabled. An unknown word is left for the template. Small 4 is the `[MODEL_SETTINGS]` template that does not contain those `low` / `max` tokens.
 
 ## Formats
 
