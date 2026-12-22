@@ -94,6 +94,9 @@ impl KvCache {
                 "this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into(),
             ));
         }
+        if self.config.quant.is_some_and(|q| q.is_tq4()) {
+            return Err(Error::Unsupported("kv_tq4: shrink_to is not supported in Slice 1".into()));
+        }
         if self.mla_kv.iter().any(Option::is_some) {
             return Err(Error::Unsupported(
                 "KV shrink: MLA latent KV cache (mla_kv) is not shrunk; shrink applies only to standard K/V stores in KvCache::layers".into(),
@@ -108,7 +111,10 @@ impl KvCache {
         let mut cached_idx: Option<((usize, usize, usize, Device), BypassArray)> = None;
 
         for i in 0..self.layers.len() {
-            let Some((k_ref, v_ref)) = &self.layers[i] else { continue };
+            let Some((k_plane, v_plane)) = &self.layers[i] else { continue };
+            let (Some(k_ref), Some(v_ref)) = (k_plane.as_single(), v_plane.as_single()) else {
+                return Err(Error::Unsupported("kv_tq4: shrink_to is not supported in Slice 1".into()));
+            };
             let (ks, vs) = (k_ref.shape(), v_ref.shape());
             if ks.len() != 4 || vs.len() != 4 {
                 return Err(Error::Internal(format!(
@@ -121,7 +127,7 @@ impl KvCache {
                 continue;
             }
             if want == 0 {
-                if let Some((old_k, old_v)) = self.layers[i].take() {
+                if let Some((super::KvPlane::Single(old_k), super::KvPlane::Single(old_v))) = self.layers[i].take() {
                     released += drop_bypassing_pool(old_k) + drop_bypassing_pool(old_v);
                 }
                 continue;
@@ -172,7 +178,7 @@ impl KvCache {
 
             let new_k_bytes = if keep_k < cap_k { store_buf_bytes(&new_k) } else { 0 };
             let new_v_bytes = if keep_v < cap_v { store_buf_bytes(&new_v) } else { 0 };
-            if let Some((old_k, old_v)) = self.layers[i].replace((new_k, new_v)) {
+            if let Some((super::KvPlane::Single(old_k), super::KvPlane::Single(old_v))) = self.layers[i].replace((super::KvPlane::Single(new_k), super::KvPlane::Single(new_v))) {
                 if keep_k < cap_k {
                     let freed_k = drop_bypassing_pool(old_k);
                     released += freed_k.saturating_sub(new_k_bytes);

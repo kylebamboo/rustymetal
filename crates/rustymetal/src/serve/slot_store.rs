@@ -30,8 +30,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 const MAGIC: &[u8; 8] = b"RMXKVST\0";
-/// Bump on any incompatible layout change.
-pub(crate) const FORMAT_VERSION: u32 = 1;
+/// Bump on any incompatible layout change (`v1` legacy, `v2` tagged TQ4/TqK8V4 planes).
+pub(crate) const FORMAT_VERSION: u32 = 2;
+
+fn state_version_for(kv: &KvCacheConfig) -> u32 {
+    if kv.quant.is_some_and(|q| q.is_tq4()) { FORMAT_VERSION } else { 1 }
+}
 
 /// Persistence and context-management options of [`super::ServeConfig`].
 #[derive(Clone, Debug)]
@@ -136,8 +140,14 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
             g4_extra.push_str(&format!(";kv_shared={}", g4.config.num_kv_shared_layers));
         }
     }
+    let ver = state_version_for(kv);
+    let tq4_extra = if kv.quant.is_some_and(|q| q.is_tq4()) {
+        format!(";tq4_protect={};tq4_schema=tq4_v1", u8::from(kv.tq4_protect_boundaries))
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "v{FORMAT_VERSION};arch={};layers={};cache_layers={};hidden={};heads={};kv_heads={};head_dim={};inter={};vocab={};rope_theta={};act={};kv_quant={};kv_store={};kv_window={:?}{}{};adapter={};steer={};id={}",
+        "v{ver};arch={};layers={};cache_layers={};hidden={};heads={};kv_heads={};head_dim={};inter={};vocab={};rope_theta={};act={};kv_quant={}{};kv_store={};kv_window={:?}{}{};adapter={};steer={};id={}",
         arch.join("+"),
         c.num_layers,
         model.cache_layers(),
@@ -157,6 +167,7 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
                 crate::kvcache::KvQuant::TqK8V4 => "tq-k8v4".to_string(),
             },
         ),
+        tq4_extra,
         kv.store_dt(act).name(),
         kv.window,
         // only when set, so the fingerprints of every other model are unchanged
@@ -194,6 +205,7 @@ pub(crate) struct SavedState {
 
 /// Header of a state file (enough to index the disk cache without reading the payload).
 pub(crate) struct StateHeader {
+    pub(crate) version: u32,
     pub(crate) kind: String,
     pub(crate) fingerprint: String,
     pub(crate) tokens: Vec<u32>,
@@ -206,10 +218,10 @@ fn read_header<R: Read>(r: &mut StateReader<R>) -> Result<StateHeader> {
         return Err(Error::Format("not a rustymetal KV state file (bad magic)".into()));
     }
     let v = r.u32()?;
-    if v != FORMAT_VERSION {
-        return Err(Error::Format(format!("KV state file version {v}, this build reads version {FORMAT_VERSION}")));
+    if !(1..=FORMAT_VERSION).contains(&v) {
+        return Err(Error::Format(format!("KV state file version {v}, this build reads versions 1..={FORMAT_VERSION}")));
     }
-    Ok(StateHeader { kind: r.str()?, fingerprint: r.str()?, tokens: r.u32s()? })
+    Ok(StateHeader { version: v, kind: r.str()?, fingerprint: r.str()?, tokens: r.u32s()? })
 }
 
 /// The header of the state file at `path`.
@@ -233,7 +245,7 @@ pub(crate) fn encode_state<W: Write>(
     }
     let mut sw = StateWriter::new(w);
     sw.bytes(MAGIC)?;
-    sw.u32(FORMAT_VERSION)?;
+    sw.u32(state_version_for(cache.config()))?;
     sw.str(kind)?;
     sw.str(fingerprint)?;
     sw.u32s(tokens)?;
@@ -266,17 +278,25 @@ pub(crate) fn decode_state<R: Read>(
         )));
     }
     let mut cache = model.new_cache_with(kv_cfg)?;
+    let expected_dims = Some((model.config.num_kv_heads, model.config.head_dim));
+    let cap_rows = kv_cfg.rows_at(h.tokens.len()).max(65_536);
+    let model_cap = (model.config.num_kv_heads as u64)
+        .saturating_mul(cap_rows as u64)
+        .saturating_mul(model.config.head_dim as u64)
+        .saturating_mul(4)
+        .clamp(64 << 20, crate::kvcache::persist::DEFAULT_MAX_ARRAY_BYTES);
+    sr.set_max_array_bytes(model_cap);
     let mut mtp = None;
     let mut saw_kv = false;
     for _ in 0..sr.u64()? {
         match sr.str()?.as_str() {
             "kv" => {
-                cache.read_state(&mut sr, model.device)?;
+                cache.read_state_versioned(h.version, &mut sr, model.device, expected_dims)?;
                 saw_kv = true;
             }
             sec @ ("mtp" | "mtp_ds2" | "mtp_glm5") => {
                 let hc = sr.array(model.device)?;
-                let ms = MtpState::read_state(sec, mtp_cfg.unwrap_or(kv_cfg), &mut sr, model.device)?;
+                let ms = MtpState::read_state(sec, mtp_cfg.unwrap_or_else(|| kv_cfg.for_draft()), &mut sr, model.device)?;
                 if mtp_cfg.is_some() {
                     mtp = Some((ms, hc));
                 }

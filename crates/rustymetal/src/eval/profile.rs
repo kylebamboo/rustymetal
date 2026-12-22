@@ -136,6 +136,8 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastGemma4PostAttnNorms { .. } => "t1_gemma4_post_attn_norms".into(),
         Prim::FastGemma4PostFfnNorms { .. } => "t1_gemma4_post_ffn_norms".into(),
         Prim::FastFlashDecodeGated { .. } => "t1_flash_decode_gated".into(),
+        Prim::FastTq4FlashDecode { .. } => "t1_tq4_flash_decode".into(),
+        Prim::FastTq4FlashDecodePaged { .. } => "t1_tq4_flash_decode_paged".into(),
         Prim::MlaAttention { .. } => "mla_attn".into(),
         Prim::FastMlaAttention { .. } => "t1_mla_attn".into(),
         Prim::FastMlaKvPrep { .. } => "t1_mla_kv_prep".into(),

@@ -653,4 +653,4 @@ pub(super) fn step_slot(
 }
 
 mod cache;
-pub(super) use cache::RadixPrefixCache;
+pub(crate) use cache::RadixPrefixCache;

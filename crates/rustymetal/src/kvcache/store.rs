@@ -5,9 +5,9 @@
 //! f32 queries: each is defined as the f32 op over `k.astype(F32)`, `v.astype(F32)`, and its
 //! kernels read the 16-bit rows in place (pipeline names from [`kernel_dt`]).
 
-use super::{KvCache, KvCacheConfig, KvQuant};
+use super::{DEFAULT_WINDOW_CHUNK, KV_GROWTH_STEP, KV_MIN_CAPACITY, KvCache, KvCacheConfig, KvLayout, KvQuant, tq4};
 use crate::array::{Array, invalid};
-use crate::{Dtype, Result};
+use crate::{Dtype, Error, Result};
 
 /// Parse a KV storage dtype as the `generate` CLI takes it (`--kv-dtype`): `bf16` or `f16` (or
 /// `fp16`, `half`; a 16-bit store, f32 activations only), `f32` (or `fp32`: the f32 cache of an
@@ -68,6 +68,116 @@ pub(crate) fn widened(rows: &Array, dt: Dtype) -> Result<Array> {
 }
 
 impl KvCacheConfig {
+    pub fn validate(&self, head_dim: usize) -> Result<()> {
+        if self.window == Some(0) {
+            return Err(invalid("KV window must be at least 1".into()));
+        }
+        if self.sinks > 0 && self.window.is_none() {
+            return Err(invalid("KV sinks need a window".into()));
+        }
+        if self.prefill_chunk == Some(0) {
+            return Err(invalid("prefill chunk must be at least 1 token".into()));
+        }
+        if let Some(q) = self.quant {
+            if q.is_tq4() {
+                if self.window.is_some() {
+                    return Err(Error::Unsupported(tq4::ERR_SWA_WINDOW_SHIFT.into()));
+                }
+                q.check(head_dim).map_err(Error::Unsupported)?;
+            } else {
+                q.check(head_dim).map_err(invalid)?;
+            }
+        }
+        self.check_store_dtype()?;
+        if let Some(rows) = self.max_rows()
+            && u32::try_from(rows).is_err()
+        {
+            return Err(invalid(format!("KV window {:?} + sinks {} + chunk is beyond 2^32 rows", self.window, self.sinks)));
+        }
+        Ok(())
+    }
+
+    /// Tokens per forward call (longer calls are split), if bounded.
+    pub fn chunk(&self) -> Option<usize> {
+        self.prefill_chunk.or(self.window.map(|_| DEFAULT_WINDOW_CHUNK))
+    }
+
+    /// Visibility and storage map: ring `R = W + chunk` after the sinks (FP_CONTRACT).
+    pub fn layout(&self) -> KvLayout {
+        match self.window {
+            None | Some(0) => KvLayout::FULL,
+            Some(w) => {
+                let s = u32::try_from(self.sinks).unwrap_or(u32::MAX);
+                let w32 = u32::try_from(w).unwrap_or(u32::MAX);
+                let c32 = u32::try_from(self.chunk().unwrap_or(DEFAULT_WINDOW_CHUNK)).unwrap_or(u32::MAX);
+                KvLayout { sinks: s, window: w32, ring: w32.saturating_add(c32) }
+            }
+        }
+    }
+
+    /// Storage rows per layer at most (window mode): `S + W + chunk`.
+    pub fn max_rows(&self) -> Option<usize> {
+        self.window.map(|w| self.sinks.saturating_add(w).saturating_add(self.chunk().unwrap_or(DEFAULT_WINDOW_CHUNK)))
+    }
+
+    /// Storage rows reserved per layer once `context` tokens are cached.
+    pub fn rows_at(&self, context: usize) -> usize {
+        let grown = if context <= KV_GROWTH_STEP {
+            context.next_power_of_two().max(KV_MIN_CAPACITY)
+        } else {
+            context.div_ceil(KV_GROWTH_STEP).saturating_mul(KV_GROWTH_STEP)
+        };
+        match self.max_rows() {
+            Some(m) => grown.min(m),
+            None => grown,
+        }
+    }
+
+    /// Bytes of one stored (token, KV head) row of K or V (accounts for `f16 meta` on TQ4).
+    pub fn row_bytes(&self, head_dim: usize, dt: Dtype) -> usize {
+        let (kb, vb) = self.kv_row_bytes(head_dim, dt);
+        (kb + vb) / 2
+    }
+
+    /// Per-side `(k_bytes, v_bytes)` of one stored `(token, KV head)` row, accounting for `f16 meta`
+    /// (`34 B / 64 dims` for `Tq4`) and asymmetric `Q8` K + `Tq4` V (`TqK8V4`).
+    pub fn kv_row_bytes(&self, head_dim: usize, dt: Dtype) -> (usize, usize) {
+        let tq4_bytes = (head_dim / 8) * 4 + (head_dim / 64) * 2;
+        match self.quant {
+            Some(KvQuant::Tq4) => (tq4_bytes, tq4_bytes),
+            Some(KvQuant::TqK8V4) => (KvQuant::Q8.row_words(head_dim, dt) * 4, tq4_bytes),
+            Some(q) => {
+                let b = q.row_words(head_dim, dt) * 4;
+                (b, b)
+            }
+            None => {
+                let b = head_dim * self.store_dt(dt).size();
+                (b, b)
+            }
+        }
+    }
+
+    /// Effective quantisation mode for `layer` in a `num_layers`-layer uniform GQA cache
+    /// (boundary layers `0` and `num_layers - 1` use `Q8` when `tq4_protect_boundaries` is enabled).
+    pub fn layer_quant(&self, layer: usize, num_layers: usize) -> Option<KvQuant> {
+        match self.quant {
+            Some(q) if q.is_tq4() && self.tq4_protect_boundaries && num_layers > 0 && (layer == 0 || layer + 1 == num_layers) => {
+                Some(KvQuant::Q8)
+            }
+            other => other,
+        }
+    }
+
+    /// Derive a draft/MTP KV config from `self`: strips `Tq4`/`TqK8V4` so draft/MTP caches stay
+    /// unquantised (`BF16`/`F16`) and avoids the `store_dt(F32)` widening trap.
+    pub fn for_draft(&self) -> Self {
+        let quant = match self.quant {
+            Some(q) if q.is_tq4() => None,
+            other => other,
+        };
+        Self { quant, tq4_protect_boundaries: false, ..*self }
+    }
+
     /// The dtype of a stored K or V value under `act` activations (unquantised cache).
     /// `store_dtype` if set; else [`DEFAULT_F32_STORE`] (bf16) for an unquantised cache under
     /// f32 activations; else the activation dtype (16-bit models, and a quantised cache, whose
@@ -162,7 +272,13 @@ impl KvCache {
         }
         config.validate(m.config.head_dim)?;
         config.check_activation(m.activation_dtype())?;
-        Ok(KvCache::new(m.cache_layers(), config))
+        let mut cache = KvCache::new(m.cache_layers(), config);
+        let mut attn_idx = m.layers.iter().enumerate().filter_map(|(i, l)| matches!(l.mixer, crate::nn::Mixer::Attention(_)).then_some(i));
+        if let Some(first) = attn_idx.next() {
+            let last = attn_idx.next_back().unwrap_or(first);
+            cache.tq4_boundary = (first, last);
+        }
+        Ok(cache)
     }
 
     /// A call's new K or V rows as the cache stores them: rounded to a 16-bit store dtype

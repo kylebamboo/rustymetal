@@ -10,7 +10,7 @@ use crate::serve::lora_set::AdapterSetKey;
 /// MTP state of a prefix entry and the main model's hidden state at its last position. The hidden
 /// state is absent for entries published without it (stateless learned prefixes) and for partial
 /// (common-prefix) hits, whose MTP state is cut to the hit; `resume_mtp` re-derives it.
-pub(in crate::serve) type SharedMtpPrefix = Option<(MtpState, Option<Array>)>;
+pub(crate) type SharedMtpPrefix = Option<(MtpState, Option<Array>)>;
 
 /// Maximum shareable CoW prefix checkpoints retained across slots (bounded memory; evicted by LRU).
 const MAX_RADIX_ENTRIES: usize = 16;
@@ -41,7 +41,7 @@ struct RadixEntry {
 /// Cross-slot LRU prefix cache of evaluated Copy-on-Write [`KvSharedPrefix`] checkpoints
 /// (bounded by both `cap` and `max_bytes` of distinct physical `Storage` buffers so long-context
 /// 14k–32k prompt anchors coexist with system/learned prefixes without retaining unbounded VRAM).
-pub(in crate::serve) struct RadixPrefixCache {
+pub(crate) struct RadixPrefixCache {
     entries: Vec<RadixEntry>,
     recent_prompts: std::collections::VecDeque<Vec<u32>>,
     cap: usize,
@@ -52,7 +52,7 @@ pub(in crate::serve) struct RadixPrefixCache {
 }
 
 impl RadixPrefixCache {
-    pub(in crate::serve) fn new(num_slots: usize) -> Self {
+    pub(crate) fn new(num_slots: usize) -> Self {
         let cap = (num_slots.max(1).saturating_mul(6)).clamp(6, MAX_RADIX_ENTRIES);
         let max_bytes = default_radix_max_bytes();
         Self {
@@ -127,7 +127,7 @@ impl RadixPrefixCache {
     /// Avoids a full-KV CoW copy storm on 1-token warm retries (e.g. Gemma 4's 2.43 GiB KV)
     /// while leaving shared system prefixes (`exact_tokens != sys_anchor`) and multi-slot shared
     /// entries untouched; `publish_completed_anchors` re-inserts the entry when the request ends.
-    pub(in crate::serve) fn release_exclusive_stateless_entry(
+    pub(crate) fn release_exclusive_stateless_entry(
         &mut self,
         exact_tokens: &[u32],
         cache: &crate::nn::KvCache,
@@ -157,7 +157,7 @@ impl RadixPrefixCache {
     }
 
     /// Longest cached prefix `p` of `prompt_tokens` with `1 <= p.len() <= max_reuse`.
-    pub(in crate::serve) fn lookup(
+    pub(crate) fn lookup(
         &mut self,
         prompt_tokens: &[u32],
         max_reuse: usize,
@@ -206,7 +206,7 @@ impl RadixPrefixCache {
 
     /// Insert or refresh an evaluated CoW prefix checkpoint for `tokens` within `max_bytes`
     /// of distinct `Storage` buffers.
-    pub(in crate::serve) fn insert(
+    pub(crate) fn insert(
         &mut self,
         tokens: Vec<u32>,
         prefix: KvSharedPrefix,

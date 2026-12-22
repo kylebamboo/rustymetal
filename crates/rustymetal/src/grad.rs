@@ -351,6 +351,8 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastGemma4PostAttnNorms { .. }
         | Prim::FastGemma4PostFfnNorms { .. }
         | Prim::FastFlashDecodeGated { .. }
+        | Prim::FastTq4FlashDecode { .. }
+        | Prim::FastTq4FlashDecodePaged { .. }
         | Prim::FastMlaAttention { .. }
         | Prim::FastMlaKvPrep { .. }
         | Prim::FastMhcPreMix
@@ -405,6 +407,11 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::PagedKvCopyBlock { .. }
         | Prim::PagedKvWrite { .. }
         | Prim::KvAttentionPaged { .. }
+        | Prim::KvTq4Encode { .. }
+        | Prim::KvTq4Decode
+        | Prim::KvTq4Rotate { .. }
+        | Prim::KvTq4Attention { .. }
+        | Prim::KvTq4AttentionPaged { .. }
         | Prim::QsaAttention { .. } => {
             return Err(Error::Unsupported(format!("gradient of {prim:?}: the KV cache is inference only")));
         }

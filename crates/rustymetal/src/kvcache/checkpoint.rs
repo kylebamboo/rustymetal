@@ -12,11 +12,11 @@
 //! counts them (up to the stored bytes, a grown-out-of buffer included).
 //! The linear-attention layers' states (constant size) are held whole.
 
-use super::{KvCache, row_runs};
-use crate::alloc::Storage;
-use crate::array::{Array, Prim};
-use crate::{Device, Dtype, Error, Result};
-use std::sync::{Arc, Weak};
+use super::commit::{Pre, PrePlane, evaluated_base, evaluated_plane_base};
+use super::{KvCache, KvLayer, KvPlane, row_runs};
+use crate::array::Array;
+use crate::{Device, Error, Result};
+use std::sync::Arc;
 
 /// What [`KvCache::rollback`] needs to undo a chunked forward.
 pub(crate) struct Checkpoint {
@@ -24,7 +24,7 @@ pub(crate) struct Checkpoint {
     /// Per layer: no stores at the checkpoint (a fresh cache); rollback empties it again.
     empty: Vec<bool>,
     /// Per layer: the K and V stores before the current chunk (evaluated).
-    pre: Vec<Option<(Pre, Pre)>>,
+    pre: Vec<Option<(PrePlane, PrePlane)>>,
     /// Per layer, per chunk: the storage row runs `(first row, rows)` the chunk overwrites
     /// while a query at `len` still sees them, and one evaluated buffer holding their K rows
     /// then their V rows (one allocation per layer and chunk, not per run and store).
@@ -32,7 +32,7 @@ pub(crate) struct Checkpoint {
     /// Per layer, CPU stores in window mode: the stores at the checkpoint, held whole. The CPU
     /// stream never writes in place (holding them costs no in-place write) and its
     /// write-backs would allocate; restoring these needs no allocation, and no rows are saved.
-    whole: Vec<Option<(Array, Array)>>,
+    whole: Vec<Option<KvLayer>>,
     /// The linear-attention layers' states at the checkpoint: evaluated (`checkpoint` evaluates
     /// `arrays()`, the states included) and never written in place (the recurrence always
     /// writes a new buffer), so these handles stay intact through the call.
@@ -120,6 +120,9 @@ impl KvSharedPrefix {
     /// returning the newly added bytes.
     pub(crate) fn add_unique_bytes(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
         let mut total = 0usize;
+        for (k, v) in self.layers.iter().flatten() {
+            total = total.saturating_add(k.add_unique_bytes(seen)).saturating_add(v.add_unique_bytes(seen));
+        }
         let mut add = |a: &Array| {
             if let Some(s) = a.storage()
                 && seen.insert(Arc::as_ptr(&s) as usize)
@@ -127,10 +130,6 @@ impl KvSharedPrefix {
                 total = total.saturating_add(s.buffer().len());
             }
         };
-        for (k, v) in self.layers.iter().flatten() {
-            add(k);
-            add(v);
-        }
         for a in self.qwen4_idx_k.iter().flatten() {
             add(a);
         }
@@ -157,29 +156,6 @@ impl KvSharedPrefix {
 /// One chunk's saved rows of a layer: the row runs and their K rows then V rows.
 type Saved = (Vec<(usize, usize)>, Array);
 
-/// A store before the current chunk: a weak handle to its buffer (a growth reads it through a
-/// view, which keeps the buffer but not the store's node alive) and how to view it again.
-#[derive(Clone)]
-struct Pre {
-    buf: Weak<Storage>,
-    dtype: Dtype,
-    shape: Vec<usize>,
-    offset: usize,
-    device: Device,
-}
-
-impl Pre {
-    fn of(a: &Array) -> Option<Pre> {
-        let buf = Arc::downgrade(&a.storage()?);
-        Some(Pre { buf, dtype: a.dtype(), shape: a.shape().to_vec(), offset: a.offset(), device: a.device() })
-    }
-
-    /// The store again, if its buffer is still alive.
-    fn get(&self) -> Option<Array> {
-        Array::from_storage(self.buf.upgrade()?, self.dtype, &self.shape, self.offset, self.device).ok()
-    }
-}
-
 thread_local! {
     static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -198,7 +174,7 @@ impl KvCache {
         TAKEN.set(TAKEN.get() + 1);
         crate::eval(&self.arrays())?;
         let n = self.layers.len();
-        let cpu = |l: &&(Array, Array)| self.config.window.is_some() && l.0.device() == Device::Cpu;
+        let cpu = |l: &&KvLayer| self.config.window.is_some() && l.0.device() == Device::Cpu;
         let whole = self.layers.iter().map(|l| l.as_ref().filter(cpu).cloned()).collect();
         Ok(Checkpoint {
             len: self.len,
@@ -235,7 +211,7 @@ impl KvCache {
     /// stay alive until the call ends (`KvEstimate::checkpoint_bytes`). CPU window stores
     /// save nothing here: the checkpoint holds them whole.
     pub(crate) fn begin_chunk(&self, ck: &mut Checkpoint, t: usize) -> Result<()> {
-        ck.pre = self.layers.iter().map(|l| l.as_ref().and_then(|(k, v)| Pre::of(k).zip(Pre::of(v)))).collect();
+        ck.pre = self.layers.iter().map(|l| l.as_ref().and_then(|(k, v)| PrePlane::of(k).zip(PrePlane::of(v)))).collect();
         ck.qwen4_idx_pre = self.qwen4_idx_k.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
         ck.qwen4_pool_pre = self.qwen4_idx_pool.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
         ck.mla_kv_pre = self.mla_kv.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
@@ -251,7 +227,7 @@ impl KvCache {
         let runs = row_runs(layout, a, b);
         let mut new: Vec<Vec<Saved>> = vec![vec![]; self.layers.len()];
         for ((keep, layer), whole) in new.iter_mut().zip(&self.layers).zip(&ck.whole) {
-            if let (Some((k, v)), None) = (layer, whole) {
+            if let (Some((KvPlane::Single(k), KvPlane::Single(v))), None) = (layer, whole) {
                 let parts = [k, v].iter().flat_map(|x| runs.iter().map(|&(row, n)| x.try_slice(2, row, row + n))).collect::<Result<Vec<_>>>()?;
                 keep.push((runs.clone(), Array::try_concatenate(&parts.iter().collect::<Vec<_>>(), 2)?));
             }
@@ -309,12 +285,12 @@ impl KvCache {
         self.mla_kv.iter_mut().for_each(|l| *l = None);
         // every layer's base first: a later layer's pending graph still reads the earlier
         // layers' stores, so the whole graph is dropped before any write-back (in place)
-        let bases: Vec<Option<(Option<Array>, Option<Array>)>> = (self.layers.iter().zip(ck.empty).zip(ck.pre).zip(ck.whole))
+        let bases: Vec<Option<(Option<KvPlane>, Option<KvPlane>)>> = (self.layers.iter().zip(ck.empty).zip(ck.pre).zip(ck.whole))
             .map(|(((layer, empty), pre), whole)| {
                 let (wk, wv) = pre.unzip();
                 match whole {
                     Some((k, v)) => Some((Some(k), Some(v))),
-                    None => layer.as_ref().filter(|_| !empty).map(|(k, v)| (evaluated_base(k, wk), evaluated_base(v, wv))),
+                    None => layer.as_ref().filter(|_| !empty).map(|(k, v)| (evaluated_plane_base(k, wk), evaluated_plane_base(v, wv))),
                 }
             })
             .collect();
@@ -323,15 +299,17 @@ impl KvCache {
             for ((layer, base), saved) in self.layers.iter_mut().zip(bases).zip(ck.saved) {
                 let Some(base) = base else { continue }; // empty at the checkpoint
                 let (Some(mut k), Some(mut v)) = base else { return Err(Error::Internal("no evaluated KV store to roll back to".into())) };
-                for (runs, buf) in saved {
-                    let n: usize = runs.iter().map(|r| r.1).sum();
-                    let mut src = 0;
-                    for (row, rows) in runs {
-                        k = Array::try_write_slice(&k, &buf.try_slice(2, src, src + rows)?, 2, row)?;
-                        k.eval()?;
-                        v = Array::try_write_slice(&v, &buf.try_slice(2, n + src, n + src + rows)?, 2, row)?;
-                        v.eval()?;
-                        src += rows;
+                if let (KvPlane::Single(ks), KvPlane::Single(vs)) = (&mut k, &mut v) {
+                    for (runs, buf) in saved {
+                        let n: usize = runs.iter().map(|r| r.1).sum();
+                        let mut src = 0;
+                        for (row, rows) in runs {
+                            *ks = Array::try_write_slice(ks, &buf.try_slice(2, src, src + rows)?, 2, row)?;
+                            ks.eval()?;
+                            *vs = Array::try_write_slice(vs, &buf.try_slice(2, n + src, n + src + rows)?, 2, row)?;
+                            vs.eval()?;
+                            src += rows;
+                        }
                     }
                 }
                 *layer = Some((k, v));
@@ -376,11 +354,7 @@ impl KvCache {
         for (mine, theirs) in self.layers.iter().zip(&shared.layers) {
             match (mine, theirs) {
                 (Some((mk, mv)), Some((sk, sv))) => {
-                    if mk.ptr_id() != sk.ptr_id()
-                        || mv.ptr_id() != sv.ptr_id()
-                        || !mk.donatable(2, 1)
-                        || !mv.donatable(2, 1)
-                    {
+                    if !mk.shares_exclusively_with(sk) || !mv.shares_exclusively_with(sv) {
                         return false;
                     }
                     any = true;
@@ -427,9 +401,8 @@ impl KvCache {
             return Err(Error::InvalidArgument(format!("prefix rewind target {prefix_len} exceeds cache len {}", self.len)));
         }
         for (k, v) in self.layers.iter().flatten() {
-            if k.shape()[2] < prefix_len || v.shape()[2] < prefix_len {
-                return Err(Error::Internal("KV store shorter than rewind prefix".into()));
-            }
+            k.verify_rows(prefix_len)?;
+            v.verify_rows(prefix_len)?;
         }
         for ik in self.qwen4_idx_k.iter().flatten() {
             if ik.shape()[1] < prefix_len {
@@ -717,21 +690,4 @@ pub(crate) fn arrays_have_recurrent_state(
         || qwen4_ple_conv.iter().any(Option::is_some)
         || !qwen4_prev_tokens.is_empty()
         || inkling2_conv.iter().any(Option::is_some)
-}
-
-/// The evaluated store a layer's (possibly pending) store `cur` was built on: `cur` itself
-/// if evaluated, else the first evaluated array down its chain of `write_slice`s, else the
-/// store the chunk started from (`pre`: its buffer is alive while a pending growth reads it).
-fn evaluated_base(cur: &Array, pre: Option<Pre>) -> Option<Array> {
-    let mut x = cur.clone();
-    loop {
-        if x.is_evaluated() {
-            return Some(x);
-        }
-        match x.pending() {
-            Some((Prim::WriteSlice { .. }, ins)) => x = ins[0].clone(),
-            _ => break,
-        }
-    }
-    pre?.get()
 }

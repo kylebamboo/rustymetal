@@ -222,7 +222,7 @@ impl LlamaModel {
         for (&(_, _, m), ca) in spans.iter().zip(caches.iter()) {
             q_temps.push(super::attn_temp_scale_array(c.attn_temp_scale, ca.len(), m, x.dtype(), dev)?);
         }
-        let mut new_kv: Vec<Vec<Option<(Array, Array)>>> =
+        let mut new_kv: Vec<crate::kvcache::NewKv> =
             (0..b).map(|_| Vec::with_capacity(n_layers)).collect();
         let new_lin: Vec<Vec<Option<crate::linear::LinearState>>> =
             (0..b).map(|_| vec![None; n_layers]).collect();

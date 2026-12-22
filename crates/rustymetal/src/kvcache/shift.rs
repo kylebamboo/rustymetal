@@ -52,6 +52,9 @@ pub(crate) fn context_shift_unsupported(model: &LlamaModel, cfg: &KvCacheConfig)
     if cfg.window.is_some() {
         return Some("sliding-window KV caches are not supported");
     }
+    if cfg.quant.is_some_and(|q| q.is_tq4()) {
+        return Some(super::tq4::ERR_SWA_WINDOW_SHIFT);
+    }
     if cfg.quant.is_some() {
         return Some("quantised KV caches are not supported (re-quantising would change the rows)");
     }
@@ -82,6 +85,9 @@ impl KvCache {
     /// the rest down, re-rotating their keys. The cache must belong to `model`.
     pub(crate) fn shift_context(&mut self, model: &LlamaModel, n_keep: usize, n_discard: usize) -> Result<()> {
         if let Some(why) = context_shift_unsupported(model, &self.config) {
+            if why.starts_with("kv_tq4:") {
+                return Err(Error::Unsupported(why.into()));
+            }
             return Err(Error::Unsupported(format!("context shift: {why}")));
         }
         if self.has_recurrent_state() || self.mla_kv.iter().any(Option::is_some) || self.poisoned {
@@ -102,7 +108,7 @@ impl KvCache {
         for l in &self.layers {
             layers.push(match l {
                 None => None,
-                Some((k, v)) => {
+                Some((super::KvPlane::Single(k), super::KvPlane::Single(v))) => {
                     let kt = rerotate_keys(&k.try_slice(2, tail.0, tail.1)?, rotary, c.rope_theta, &c.rope_scaling, n_discard)?;
                     let vt = v.try_slice(2, tail.0, tail.1)?;
                     let join = |store: &Array, t: Array| -> Result<Array> {
@@ -115,8 +121,9 @@ impl KvCache {
                         }
                         Array::try_concatenate(&[&head, &t], 2)
                     };
-                    Some((join(k, kt)?, join(v, vt)?))
+                    Some((super::KvPlane::Single(join(k, kt)?), super::KvPlane::Single(join(v, vt)?)))
                 }
+                Some(_) => return Err(Error::Unsupported(super::tq4::ERR_SWA_WINDOW_SHIFT.into())),
             });
         }
         self.layers = layers;

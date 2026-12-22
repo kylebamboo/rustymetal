@@ -38,7 +38,7 @@ use lora_set::load_bank_entries;
 pub mod ollama;
 mod openai;
 pub mod params;
-mod radix;
+pub(crate) mod radix;
 mod responses;
 pub mod router;
 pub use router::{DrainReason, ModelEntryConfig, ModelHandle, ModelState, PreloadedModel, Router, RouterConfig, StepHook};

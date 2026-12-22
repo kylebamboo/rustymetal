@@ -264,7 +264,7 @@ pub(crate) fn forward_hidden_tapped(
                     let (pk, pv) = ca.stores(i).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
                     let (kb, vb) = (append_kv_4d(pk, &kn, offset, target)?, append_kv_4d(pv, &vn, offset, target)?);
                     let o = attend_disjoint_chunks(&q, &kb, &vb, scale, offset, chunk_sz, dt, fast_attn)?;
-                    new_kv.push(Some((kb, vb)));
+                    new_kv.push(Some((crate::kvcache::KvPlane::Single(kb), crate::kvcache::KvPlane::Single(vb))));
                     o
                 }
             }
