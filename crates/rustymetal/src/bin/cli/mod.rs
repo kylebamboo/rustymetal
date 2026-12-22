@@ -5,13 +5,17 @@ pub mod bench_share;
 pub mod catalog;
 pub mod config;
 pub mod curl;
+pub mod daemon;
 pub mod doctor;
 pub mod eval_gates;
 pub mod hf_to_gguf;
 pub mod http_client;
+pub mod launch;
+pub mod launch_agents;
 pub mod models;
 pub mod prune;
 pub mod scorecard;
+pub mod setup;
 pub mod status;
 
 #[cfg(test)]
@@ -184,5 +188,92 @@ mod tests {
                     && compiled.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
             "unexpected RUSTYMETAL_GIT_SHA: {compiled:?}"
         );
+    }
+
+    #[test]
+    fn daemon_spawn_spec_never_leaks_api_key_and_enforces_loopback() {
+        use super::daemon::{
+            build_serve_spawn_spec, format_startup_log_line, is_loopback_host,
+        };
+        let secret = "sk-super-secret-daemon-key";
+        let spec = build_serve_spawn_spec(
+            "127.0.0.1", 8080, "/tmp/q.gguf", Some("q"), Some(8192), Some("2"),
+            &[], Some(secret.into()), false,
+        )
+        .unwrap_or_else(|e| panic!("unexpected err: {e}"));
+        assert!(spec.args.contains(&"--metrics".to_string()));
+        assert!(!spec.args.iter().any(|a| a.contains("--api-key") || a.contains(secret)));
+        assert_eq!(spec.env_api_key.as_deref(), Some(secret));
+        assert!(spec.api_key_set);
+        let log_line = format_startup_log_line(&spec, 4242);
+        assert!(!log_line.contains(secret) && log_line.contains("api_key_set=true"));
+        assert!(
+            build_serve_spawn_spec(
+                "127.0.0.1", 8080, "/tmp/q.gguf", None, None, None,
+                &["--api-key".into(), secret.into()], None, false,
+            )
+            .is_err()
+        );
+        let refused = build_serve_spawn_spec(
+            "0.0.0.0", 8080, "/tmp/q.gguf", None, None, None, &[], None, false,
+        );
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("daemon: REFUSED: non-loopback bind '0.0.0.0' without api_key (pass --allow-unauthenticated-bind to override)")
+        );
+        assert!(build_serve_spawn_spec("0.0.0.0", 8080, "/tmp/q.gguf", None, None, None, &[], None, true).is_ok());
+        assert!(build_serve_spawn_spec("0.0.0.0", 8080, "/tmp/q.gguf", None, None, None, &[], Some(secret.into()), false).is_ok());
+        assert!(is_loopback_host("127.0.0.1") && is_loopback_host("::1") && is_loopback_host("[::1]") && is_loopback_host("localhost"));
+        assert!(!is_loopback_host("0.0.0.0") && !is_loopback_host("192.168.1.10"));
+    }
+
+    #[test]
+    fn daemon_state_permissions_0700_0600_and_stale_pid_clears_without_signaling() {
+        use super::daemon::{DaemonState, StopOutcome, open_log_file, stop_daemon_with, write_state};
+        use kernels::metal::host::PidRusage;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = TempDir::new("daemon-state");
+        let state_dir = dir.0.join("state");
+        let state = DaemonState {
+            pid: 42424,
+            start_abstime: 999_000_111,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            model: "qwen3-8b.gguf".into(),
+            api_key_set: true,
+        };
+        write_state(&state_dir, &state).unwrap_or_else(|e| panic!("write_state: {e}"));
+        drop(open_log_file(&state_dir).unwrap_or_else(|e| panic!("open_log_file: {e}")));
+
+        assert_eq!(fs::metadata(&state_dir).map(|m| m.permissions().mode() & 0o777).ok(), Some(0o700));
+        for f in ["serve.pid", "serve.json", "serve.log"] {
+            assert_eq!(
+                fs::metadata(state_dir.join(f)).map(|m| m.permissions().mode() & 0o777).ok(),
+                Some(0o600),
+                "{f}"
+            );
+        }
+        let raw = fs::read_to_string(state_dir.join("serve.json")).unwrap_or_default();
+        assert!(raw.contains("\"api_key_set\": true") && !raw.contains("\"api_key\":"));
+
+        let mut signaled = false;
+        let stop = stop_daemon_with(
+            &state_dir,
+            Duration::from_millis(100),
+            |_| Ok(PidRusage { resident_size: 1024, phys_footprint: 1024, peak_phys_footprint: None, start_abstime: 111_222_333 }),
+            |_| Some("rustymetal".into()),
+            |_, _, _| { signaled = true; Ok(()) },
+        )
+        .unwrap_or_else(|e| panic!("stop: {e}"));
+        assert!(!signaled);
+        assert_eq!(
+            stop,
+            StopOutcome::AlreadyStopped {
+                stale_note: Some("daemon: note: stale serve.pid (42424) start_abstime mismatch; cleared state".into())
+            }
+        );
+        assert!(!state_dir.join("serve.pid").exists() && !state_dir.join("serve.json").exists());
     }
 }

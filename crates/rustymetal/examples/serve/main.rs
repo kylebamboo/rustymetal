@@ -299,6 +299,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
     }
 
+    if cfg.api_key.is_none() {
+        cfg.api_key = cli::resolve_api_key(None, std::env::var("RUSTYMETAL_API_KEY").ok());
+    }
+
     if let Err(msg) = rustymetal::offload::cli::validate_cli_combinations(&offload, no_mmap, cpu) {
         eprintln!("{msg}");
         usage();
