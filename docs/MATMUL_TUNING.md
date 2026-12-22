@@ -192,7 +192,8 @@ configuration on the thin shapes. The 2x2 small tiles are 2.4–2.7x faster.
 
 ## Epilogue fusion coverage
 
-**Today** (`fuse.rs`): a region may have one head, a dense `Matmul`, a sum/mean/max row reduction or
+**Today** (`fuse.rs`): a region head is a dense `Matmul` or `MatmulSmall`, `Matvec1` / `Matvec4` /
+`Matvec8` / `Matvec16`, `SegMatmul` / `SegMatvec1` / `SegMatvec4`, a sum/mean/max row reduction or
 RMSNorm, plus same-shape elementwise members computed from the head's stored bits; a sum or RMSNorm
 head may also compute its row input in a prologue (next section). A probe on a dense base
 with LoRA (x [2048, 2560] bf16, W [9728, 2560], r = 16) and a residual add measured this:
@@ -535,7 +536,7 @@ The router of Qwen3-30B-A3B is an F32 [128, 2048] matmul per layer and token. Wi
 threadgroup, `matvec1` runs only 4 threadgroups, and each walks K in 32 tiles of 64 elements: the
 tile round trips bound it, not bandwidth (1 MB in about 32 us). `matvec1n` (8 columns per
 threadgroup, 1 KiB of each column per tile, the same 288 threads) runs 16 threadgroups through 8
-tiles. It is chosen for plain one-row nodes with N <= 256 (`eval::matmul::narrow`; a fused head
+tiles. It is chosen for plain one-row nodes with N <= 640 (`NARROW_MAX_N` in `eval::matmul::narrow`; a fused head
 keeps `matvec1`). Same chains, same bits.
 
 | M3 Ultra, per-node profile on the real model (`bench_decode --trace`) | `matvec1` | `matvec1n` |
@@ -580,6 +581,6 @@ flash tests); GPU times are per call, H 32 / Hkv 8 / D 128, M3 Ultra, minimum of
   tok/s vs ours 73 (measured with the 256-thread f32 tile, before the dtype rule). llama.cpp's
   flash kernel runs both products on `simdgroup_matrix` f16 tiles with f16 K/V; ours runs in-order
   f32 FMA chains on an f32 cache (twice the bytes) at ~4-5 TFLOP/s. The dense matmul study above
-  puts the MMA share at about 2x; f32 vs f16 K/V traffic is most of the rest. Neither is reachable
-  inside T2 without a contract change (FP_CONTRACT.md: no `simdgroup_matrix`; a bf16 KV cache for
-  GGUF models would be a new, separately pinned cache mode).
+  puts the MMA share at about 2x; f32 vs f16 K/V traffic is most of the rest. `simdgroup_matrix`
+  stays off the Exact/T2 path (FP_CONTRACT.md). A bf16 KV store is shipped (`--kv-dtype bf16`; the
+  default store under f32 activations).

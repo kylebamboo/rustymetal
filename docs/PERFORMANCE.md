@@ -233,7 +233,7 @@ the light steps that fusion (candidate 5) would remove.
 | 6 | Fewer columns per matvec threadgroup for narrow layers (the GGUF form of "NP = 8": 16 or 8 columns with 2 or 1 producer simdgroups, same 4 producer lanes per row) | 0.6B Q8_0 decode, interleaved: 32 columns 93.5 tok/s, 16 92.4-92.8, 8 87.5-89.4; after #11: 148.0 vs 142.6 / 135.2 | none | small | rejected: narrow 0.6B layers are latency-bound, not short of threadgroups |
 | 11 | Concurrent encoding: a memory barrier only where a node depends on (or overwrites) a buffer touched since the last one, plus a level-grouped evaluation order (stable sort by dependency level within windows of 64 nodes) | 0.6B decode was bound by the serial chain between dispatches: a concurrent encoder without barriers (incorrect; timing only) ran the same 594 dispatches in 1.9 ms of GPU against 9.7 ms serial. Barriers per token 500 -> 419; interleaved: Q8_0 decode 130.2 -> 144.5 tok/s, Q4_K_M 126.0 -> 141.1, pp512 +3-5%; 4B 4-bit decode +1% (bound by its large matvecs) | none: every dispatch reads what it read on a serial encoder; hashes unchanged (Q8_0, Q4_K_M, 4B); mutations caught: no read-after-write barrier (26 suites fail), no barrier inside a node (10), level sort reversed (28); the write-after-read check is unreachable today (kept as a guard) | medium | done |
 | 7 | Generated kernels compile against their dependencies only | front-end compile of a new fused pattern 41 -> 18 ms; 4B first forward 98 -> 93 ms (warm shader cache) | none (compile only; a missing dependency disables fusion and fails the fusion tests) | small | done |
-| 8 | MoE decode: one gathered gate/up/SwiGLU kernel, router steps fused (7 dispatches per layer) | est. 5-10% of 30B-A3B decode (dispatch-bound router) | low (new fused kernels, fused == unfused tests) | medium | open; `gather_qmatvec` shares #1's row schedule: 30B-A3B decode 24.1 -> 19.0 ms (41.6 -> 52.7 tok/s) with #1, #4 and #7, logits hash unchanged |
+| 8 | MoE decode: one gathered gate/up/SwiGLU kernel, router steps fused (7 dispatches per layer) | est. 5-10% of 30B-A3B decode (dispatch-bound router) | low (new fused kernels, fused == unfused tests) | medium | gpt-oss `FastGatherGgufSwiGluOai` and `FastGatherGgufMatmulBias` shipped (`moe.rs`, gated by `fast_fusion_caps().0`); the 7-dispatch router fusion is still open. `gather_qmatvec` shares #1's row schedule: 30B-A3B decode 24.1 -> 19.0 ms (41.6 -> 52.7 tok/s) with #1, #4 and #7, logits hash unchanged |
 | 9 | Prefill tile order (row tiles fastest, B tile reuse) | inconclusive: within +-15% run-to-run noise on a busy GPU (hashes identical) | none | small | re-measure on an idle GPU |
 | 10 | Planning cost per eval (liveness, plan-cache key) | host sampling shows it is now small next to the GPU (most host samples are in the final wait) | none | medium | low priority |
 
@@ -444,7 +444,8 @@ Bits: logits hashes unchanged (9B, 0.8B, 4B 4-bit), `tests/matvec.rs` (matvec ==
   no schedule tried closes it, MATMUL_TUNING.md); (2) a contract change: dense split-K with the
   quantised family's pinned 256-element segments and left fold (chains of 256: every shape
   bandwidth-bound, est. matvecs 29.7 -> ~21 ms, 9B ~33 tok/s; prefill pays one more accumulator,
-  -2 to -7% as for quantised; every dense model's bits change). Not done: the user's decision.
+  -2 to -7% as for quantised; every dense model's bits change). Shipped as opt-in `MatmulImpl::SplitK`
+  (`--matmul split-k`, `QSEG = 256`, `Prim::SegMatmul`), not the default.
 
 
 ### Muse Glimmer 1.5 30B (Q4_K) decode, December 2026

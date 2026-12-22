@@ -3,7 +3,7 @@
 `rustymetal::lora` and `rustymetal::dpo` train deterministic `f32` adapters on a frozen `LlamaModel`
 (Llama, Llama 4, Mistral, Mixtral, Phi-4, DeepSeek-R1-Distill-Qwen, Qwen2/2.5/3, Qwen3.5/3.6/3.8 hybrids,
 Qwen2/3/3.5-MoE, Qwen4-35B-A3B, Muse-Glimmer-30B, Gemma 4, and looped Inkling 2; adapters are refused on
-gpt-oss, DeepSeek2 / Kimi K2 / GLM-4.7 and GLM-5: `LoraTrainer` / `DpoTrainer` refuse them at construction), whatever the base
+gpt-oss, DeepSeek2 / Kimi K2 / GLM-4.7, GLM-5, Nemotron-H, LFM2, Nanbeige (looped shared layers) and MiniCPM5 (gated attention): `adapter_unsupported_arch`, which `LoraTrainer` / `DpoTrainer` check at construction), whatever the base
 weights are: dense (`f32`/`f16`/`bf16`), MLX 4/8-bit, or GGUF (`Q8_0`/`Q4_K`/`Q6_K`/`IQ4_XS`/`IQ3_S`/`IQ3_XXS`/...).
 Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 [FP_CONTRACT.md](FP_CONTRACT.md) "LoRA", [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md),
@@ -210,7 +210,7 @@ recurrence's gradient is pinned in
   checks this on a dense model only; the hybrid steering tests run without an adapter. From the CLI,
   `rustymetal serve --lora DIR --control-vector FILE` (single model) combines them; `rustymetal generate`
   has no steering flag and `rustymetal steer` no adapter flag. Steering itself is refused on Qwen4,
-  Inkling 2 and GLM-5, and LoRA on gpt-oss, DeepSeek2/GLM-4.7 and GLM-5, whatever the other one is.
+  Inkling 2, GLM-5, Nemotron-H, LFM2 and looped Nanbeige, and LoRA on gpt-oss, DeepSeek2/GLM-4.7, GLM-5, Nemotron-H, LFM2, Nanbeige (looped shared layers) and MiniCPM5 (gated attention), whatever the other one is.
   Training refuses a model with steering attached: `LoraTrainer` and `DpoTrainer` (`lora-train`,
   `dpo-train`; at construction and at every step), `full-train` and `rustymetal imatrix`.
 
@@ -320,7 +320,7 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
 
 For dense checkpoints (`F32`, `BF16`, or `F16`; Llama, Qwen2/Qwen2.5, DeepSeek-R1-Distill-Qwen,
 Qwen3, and dense hybrid Qwen3.5; Mistral (sliding window included) and Phi-4 pass the same checks but
-are untested; MoE, quantised, Qwen4, Llama 4, Inkling 2, Muse-Glimmer and Gemma 4 models are
+are untested; MoE, quantised, Qwen4, Llama 4, Inkling 2, Muse-Glimmer, Gemma 4, Nemotron-H, LFM2, looped Nanbeige and MiniCPM5 (gated attention) models are
 refused), `rustymetal::finetune::FullTrainer` and `rustymetal full-train` train
 every parameter full-rank with f32 master weights and export a Hugging Face safetensors checkpoint
 (single-file or 4 GiB sharded) that loads directly into `generate`

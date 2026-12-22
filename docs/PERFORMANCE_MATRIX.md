@@ -63,7 +63,7 @@ scripts/bench_matrix.py table --out results [--after results_after]   # the mark
 # a later build: RUSTYMETAL_BIN=<other worktree>/target/release/examples/bench_matrix scripts/bench_matrix.py rx ... --out results_after
 ```
 
-Model keys (`qwen3-8b`, `muse15`, `gemma4-26b`, `glm47-flash`, `inkling2-mini`, `qwen4`, `mistral-small4`) map to
+Model keys (`qwen3-8b`, `muse15`, `muse15-q6k`, `gemma4-26b`, `glm47-flash`, `inkling2-mini`, `qwen4`, `mistral-small4`) map to
 files under `~/models`, see `MODELS` in the script; any `.gguf` path works. The script holds the lock only for
 the duration of one engine's batch on a model above 10 GB and waits 60 s before every hold so that other
 waiters get in. A run that pushes swap above 30 GB is killed.
@@ -414,7 +414,7 @@ medians swing 2x with the other agents' load):
 
 The gain per call is below the 3x aimed at: the quietest pair of runs gives 392 -> 250 us at 32k (1.6x), and in the
 model the 32k token went from 36.5 - 37.8 to 27.6 - 28.3 ms. The matrix kernel needs at least 4096 visible keys
-(`MLA_MM_MIN_KEYS`; `RUSTYMETAL_MLA_MM_MIN_KEYS` is a test hook, floored at 1): below that it has too few threadgroups
+(`MIN_KEYS`; `RUSTYMETAL_MLA_MM_MIN_KEYS` is a test hook, floored at 1): below that it has too few threadgroups
 (3 head groups times keys / 256 splits) to hide latency and the scalar kernel is as fast or faster, so shorter contexts keep the scalar kernel.
 Decode numerics (`decode_logits`, 229 teacher-forced steps after a 6000-token prefill, f16 K/V, matrix kernel against
 the scalar kernel): top-1 228/229, mean KL 6.6e-4, max 9.1e-2 at one near-tied step; the same kernel with a different split

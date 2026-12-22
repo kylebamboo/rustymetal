@@ -191,6 +191,8 @@ accepted only when the bit-exact gate passes, and any change of summation order 
 | **Long context & serving** | Windowed/quantised/flash KV up to 128k+ and multi-slot HTTP serving with sub-second prefix reuse and structured outputs. | **Done:** `bf16`/`f16`/`f32`/`q8` KV, SWA + sinks, Flash attention, and `rustymetal serve` (OpenAI/Anthropic/Ollama, default-on pure-Rust Jinja2 `tokenizer.chat_template`, CoW `RadixPrefixCache` `0.37–0.68 s` warm 14k TTFT, JSON Schema/GBNF PDA, tools, embeddings/rerank). |
 | **Raw decode & prefill speed** | Within ~1.5x of `llama.cpp` Metal on the same quantised model and ~14k context while preserving `0-ULP` `GPU == CPU`. | **Done (`≤ 1.27x` across all 3 flagship models at ~14k ctx, `temp = 0.3`):** Qwen4-35B-A3B `--mtp=3` `56.3–64.6 tok/s` (`38.7–40.6 tok/s` `--no-mtp`, `430–454 tok/s` prefill), Gemma 4 26B-A4B `51.8–86.7 tok/s` (`508–552 tok/s` prefill), Inkling 2 Mini `16.3–19.4 tok/s` (`3.8x` faster cold 10-K wall than `llama.cpp`). |
 
+The quant-compatibility cell above is that snapshot (25 types, `NVFP4` refused). Status now: `GgufFormat::ALL` is 26 quant formats, including `NVFP4`, `Q1_0`, `Q2_0` and `PTQ1_0`. With `F32` / `F16` / `BF16` that is 29 GGUF weight types.
+
 Order:
 1. **Quant compatibility**: one format first. Unblocks real models.
 2. **LoRA training path** on top of that quant format, while the model is still small.
