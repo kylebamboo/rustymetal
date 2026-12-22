@@ -3,6 +3,7 @@
 //! `WeightEditSession` alpha sweep within hard forward budget -> guard checks -> `edits.json`.
 
 use super::{AutoDeloopArgs, EditKind, TargetKind};
+use rustymetal::finetune::{PatchOpts, save_patched_safetensors};
 use rustymetal::json::{self, Json};
 use rustymetal::moe::Experts;
 use rustymetal::nn::{FeedForward, Linear, LlamaModel, Mixer};
@@ -265,6 +266,9 @@ fn bounded_positions(start: usize, end: usize) -> Vec<usize> {
 pub fn run(args: &AutoDeloopArgs) -> Result<()> {
     let prompt_strs = load_prompt_lines(&args.prompts)?;
     check_config_not_quantized(&args.model)?;
+    if let Some(ckpt_dir) = &args.save_checkpoint {
+        let _ = rustymetal::finetune::export::check_patched_export_dirs(&args.model, ckpt_dir)?;
+    }
     let tok = Tokenizer::from_file(args.model.join("tokenizer.json"))?;
     let mut model = LlamaModel::load(&args.model, args.device)?;
     check_wsp_supported(&model)?;
@@ -615,12 +619,16 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
         }
     }
 
-    // 4. Write deterministic edits.json (no weight tensors).
+    // 4. Write deterministic edits.json (`schema_version: 2`) and optional patched checkpoint.
     std::fs::create_dir_all(&args.out_dir)
         .map_err(|e| Error::Io(format!("{}: {e}", args.out_dir.display())))?;
     let session_doc = json::parse(&session.edits_json())?;
+    let top_ops = session_doc
+        .get("ops")
+        .cloned()
+        .unwrap_or_else(|| Json::Array(Vec::new()));
     let out_doc = Json::Object(vec![
-        ("schema_version".into(), Json::from_u64(1)),
+        ("schema_version".into(), Json::from_u64(2)),
         ("model".into(), Json::String(args.model.display().to_string())),
         ("seed".into(), Json::from_u64(args.seed)),
         ("budget".into(), Json::from_u64(args.budget as u64)),
@@ -660,11 +668,24 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                 ("accepted".into(), Json::Bool(accepted_any)),
             ]),
         ),
+        ("ops".into(), top_ops),
         ("session".into(), session_doc),
     ]);
     let out_path = args.out_dir.join("edits.json");
     std::fs::write(&out_path, out_doc.to_json())
         .map_err(|e| Error::Io(format!("{}: {e}", out_path.display())))?;
-    println!("{}", out_path.display());
+    if let Some(ckpt_dir) = &args.save_checkpoint {
+        let patches = rustymetal::wsp::report::collect_patched_tensors(&model, &args.model, &session)?;
+        save_patched_safetensors(
+            &args.model,
+            ckpt_dir,
+            &patches,
+            &PatchOpts { copy_shards: args.copy_shards },
+        )?;
+        println!("{}", out_path.display());
+        println!("checkpoint: {}", ckpt_dir.display());
+    } else {
+        println!("{}", out_path.display());
+    }
     Ok(())
 }

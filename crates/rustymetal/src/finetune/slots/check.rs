@@ -75,7 +75,7 @@ impl Slot {
 }
 
 pub(crate) fn check_dense_model(model: &LlamaModel, allow_vl_prefix: bool) -> Result<()> {
-    check_dense_model_inner(model, allow_vl_prefix, false, false)
+    check_dense_model_inner(model, allow_vl_prefix, false, false, false)
 }
 
 pub(crate) fn check_exportable_dense_model(
@@ -83,7 +83,11 @@ pub(crate) fn check_exportable_dense_model(
     allow_vl_prefix: bool,
     allow_attached_adapter: bool,
 ) -> Result<()> {
-    check_dense_model_inner(model, allow_vl_prefix, true, allow_attached_adapter)
+    check_dense_model_inner(model, allow_vl_prefix, true, allow_attached_adapter, false)
+}
+
+pub(crate) fn check_patched_merge_model(model: &LlamaModel) -> Result<()> {
+    check_dense_model_inner(model, true, true, true, true)
 }
 
 fn check_dense_model_inner(
@@ -91,6 +95,7 @@ fn check_dense_model_inner(
     allow_vl_prefix: bool,
     allow_dense_moe: bool,
     allow_attached_adapter: bool,
+    allow_gemma4: bool,
 ) -> Result<()> {
     if !allow_attached_adapter && model.adapter.is_some() {
         return Err(Error::InvalidArgument("model has a LoRA adapter attached: detach it for full fine-tuning or use LoraTrainer".into()));
@@ -98,7 +103,12 @@ fn check_dense_model_inner(
     if model.nanbeige.is_some() {
         return Err(Error::Unsupported("full fine-tuning does not support looped Nanbeige models (one weight set serves several logical layers)".into()));
     }
-    if model.qwen4.is_some() || model.llama4.is_some() || model.inkling2.is_some() || model.muse.is_some() || model.gemma4.is_some() {
+    if model.qwen4.is_some()
+        || model.llama4.is_some()
+        || model.inkling2.is_some()
+        || model.muse.is_some()
+        || (!allow_gemma4 && model.gemma4.is_some())
+    {
         return Err(Error::Unsupported("full fine-tuning does not support Qwen4, Llama 4, Inkling 2, Muse-Glimmer, or Gemma 4 GGUF models".into()));
     }
     if model.steer.is_some() {
@@ -198,6 +208,36 @@ fn check_dense_model_inner(
     check_norm(&model.norm, "final norm")?;
     if let Some(h) = &model.lm_head {
         check_lin(h, "lm_head")?;
+    }
+    if allow_gemma4
+        && let Some(g4) = &model.gemma4
+    {
+        for (i, gl) in g4.layers.iter().enumerate() {
+            check_norm(&gl.post_attn_norm, &format!("layer {i} post_attention_layernorm"))?;
+            check_norm(&gl.post_ffn_norm, &format!("layer {i} post_feedforward_layernorm"))?;
+            if gl.layer_output_scale.as_ref().is_some_and(|s| !s.dtype().is_float()) {
+                return Err(Error::Unsupported(format!("layer {i} layer_output_scale has non-float weight")));
+            }
+            if let Some(m) = &gl.moe {
+                check_lin(&m.router, &format!("layer {i} router.proj"))?;
+                if !m.router_scale.dtype().is_float() {
+                    return Err(Error::Unsupported(format!("layer {i} router.scale has non-float weight")));
+                }
+                for (en, ex) in [("gate_proj", &m.gate_exps), ("up_proj", &m.up_exps), ("down_proj", &m.down_exps)] {
+                    match ex {
+                        crate::moe::Experts::Dense { w } if w.dtype().is_float() => {}
+                        crate::moe::Experts::Dense { .. } => return Err(Error::Unsupported(format!("layer {i} experts {en} has non-float weight"))),
+                        _ => return Err(Error::Unsupported(format!("checkpoint export requires dense weights (layer {i} experts {en} is quantised or GGUF)"))),
+                    }
+                }
+                if m.down_exps_scale.as_ref().is_some_and(|s| !s.dtype().is_float()) {
+                    return Err(Error::Unsupported(format!("layer {i} router.per_expert_scale has non-float weight")));
+                }
+                check_norm(&m.pre_ffw_norm_2, &format!("layer {i} pre_feedforward_layernorm_2"))?;
+                check_norm(&m.post_ffw_norm_1, &format!("layer {i} post_feedforward_layernorm_1"))?;
+                check_norm(&m.post_ffw_norm_2, &format!("layer {i} post_feedforward_layernorm_2"))?;
+            }
+        }
     }
     Ok(())
 }

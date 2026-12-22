@@ -93,12 +93,19 @@ fn wsp_cli_pre_load_refusals_and_help() {
     let help = run_wsp(&["--help"]);
     assert!(help.status.success());
     let help_out = String::from_utf8_lossy(&help.stdout);
-    assert!(help_out.contains("auto-deloop") && help_out.contains("verify-quant"));
+    assert!(
+        help_out.contains("auto-deloop")
+            && help_out.contains("apply-edits")
+            && help_out.contains("verify-quant")
+    );
 
     let bad_cases: &[(&str, Vec<&str>)] = &[
         ("missing subcmd", vec![]),
         ("unknown subcmd", vec!["bogus"]),
         ("unknown flag", vec!["auto-deloop", "--bogus"]),
+        ("save-checkpoint missing val", vec!["auto-deloop", "--model", &fake_model, "--prompts", p_str, "--budget", "10", "--save-checkpoint"]),
+        ("apply-edits missing flags", vec!["apply-edits", "--model", &fake_model]),
+        ("apply-edits unknown opt", vec!["apply-edits", "--bogus"]),
         ("budget 5", vec!["auto-deloop", "--model", &fake_model, "--prompts", p_str, "--budget", "5"]),
         ("top-cols 0", vec!["auto-deloop", "--model", &fake_model, "--prompts", p_str, "--budget", "10", "--top-cols", "0"]),
         ("max-kl nan", vec!["auto-deloop", "--model", &fake_model, "--prompts", p_str, "--budget", "10", "--max-kl", "nan"]),
@@ -121,6 +128,23 @@ fn wsp_cli_pre_load_refusals_and_help() {
         assert!(stderr.starts_with("error: "), "{label}: expected 'error: ' prefix, got {stderr:?}");
         assert!(stderr.contains("usage:"), "{label}: expected usage block in stderr");
     }
+    let sc_missing = run_wsp(&["auto-deloop", "--save-checkpoint"]);
+    assert_eq!(sc_missing.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&sc_missing.stderr)
+            .contains("error: --save-checkpoint requires a value")
+    );
+    let ae_missing = run_wsp(&["apply-edits", "--model", &fake_model]);
+    assert_eq!(ae_missing.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&ae_missing.stderr)
+            .contains("error: apply-edits requires --model, --edits, and --out")
+    );
+    let ae_bogus = run_wsp(&["apply-edits", "--bogus"]);
+    assert_eq!(ae_bogus.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&ae_bogus.stderr).contains("error: unknown option \"--bogus\"")
+    );
 
     // `--target moe` refused on dense-only model.
     let model_dir = work.join("dense-model");
@@ -152,7 +176,9 @@ fn wsp_cli_auto_deloop_and_verify_quant_end_to_end() {
     std::fs::write(&prompts, "a b c\nd e f\n").unwrap();
     std::fs::write(&corpus, "a b c d e f g h\n").unwrap();
 
-    // 1. Run `rustymetal wsp auto-deloop` with budget 10 + corpus on synthetic model -> writes valid edits.json.
+    // 1. Run `rustymetal wsp auto-deloop --save-checkpoint` with budget 10 + corpus -> writes valid schema_version 2 edits.json + checkpoint.
+    let ckpt_dir = work.join("saved-ckpt");
+    let replay_dir = work.join("replayed-ckpt");
     let run = run_wsp(&[
         "auto-deloop",
         "--model",
@@ -167,6 +193,9 @@ fn wsp_cli_auto_deloop_and_verify_quant_end_to_end() {
         "24",
         "--out",
         out_dir.to_str().unwrap(),
+        "--save-checkpoint",
+        ckpt_dir.to_str().unwrap(),
+        "--copy-shards",
         "--cpu",
     ]);
     assert!(
@@ -175,14 +204,53 @@ fn wsp_cli_auto_deloop_and_verify_quant_end_to_end() {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
+    let stdout_txt = String::from_utf8_lossy(&run.stdout);
+    let lines: Vec<&str> = stdout_txt.lines().collect();
+    assert_eq!(lines.len(), 2, "expected edits.json path then checkpoint line, got {lines:?}");
+    assert_eq!(lines[0], out_dir.join("edits.json").display().to_string());
+    assert_eq!(lines[1], format!("checkpoint: {}", ckpt_dir.display()));
+
     let edits_raw = std::fs::read(out_dir.join("edits.json")).unwrap();
     let doc = json::parse_bytes(&edits_raw).unwrap();
-    assert_eq!(doc.get("schema_version").unwrap().as_u64(), Some(1));
+    assert_eq!(doc.get("schema_version").unwrap().as_u64(), Some(2));
+    assert!(doc.get("ops").unwrap().as_array().is_some());
+    assert_eq!(doc.get("session").unwrap().get("schema_version").unwrap().as_u64(), Some(2));
+    assert!(doc.get("session").unwrap().get("ops").unwrap().as_array().is_some());
     assert_eq!(doc.get("budget").unwrap().as_u64(), Some(10));
     assert!(doc.get("forwards_used").unwrap().as_u64().unwrap() <= 10);
     let guards = doc.get("guards").unwrap();
     assert!(guards.get("base_nll_drift").is_some());
     assert!(guards.get("accepted").is_some());
+
+    // Replay the emitted schema_version 2 `edits.json` via `rustymetal wsp apply-edits`.
+    let ae_run = run_wsp(&[
+        "apply-edits",
+        "--model",
+        model_dir.to_str().unwrap(),
+        "--edits",
+        out_dir.join("edits.json").to_str().unwrap(),
+        "--out",
+        replay_dir.to_str().unwrap(),
+        "--low-mem",
+        "--cpu",
+    ]);
+    assert!(
+        ae_run.status.success(),
+        "apply-edits failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ae_run.stdout),
+        String::from_utf8_lossy(&ae_run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ae_run.stdout).trim(),
+        replay_dir.display().to_string()
+    );
+    let m_ckpt = rustymetal::nn::LlamaModel::load(&ckpt_dir, Device::Cpu).unwrap();
+    let m_replay = rustymetal::nn::LlamaModel::load(&replay_dir, Device::Cpu).unwrap();
+    let toks = [2u32, 3, 4, 5];
+    assert_eq!(
+        m_ckpt.forward(&toks, &mut m_ckpt.new_cache(), false).unwrap().to_bits().unwrap(),
+        m_replay.forward(&toks, &mut m_replay.new_cache(), false).unwrap().to_bits().unwrap()
+    );
 
     // 2. End-to-end `rustymetal wsp verify-quant` on real synthetic BF16 safetensors + Q8_0 GGUF.
     let (d_model, d_ff) = (16usize, 64usize);

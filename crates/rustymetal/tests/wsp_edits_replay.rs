@@ -1,0 +1,504 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // test code
+//! Slice A (`gemma4-cow-safetensors-export`) WSP `edits.json` (`schema_version: 2`) ->
+//! `wsp apply-edits` 0-ULP replay & rollback golden suite (`approved-spec.md` §2.2, §2.3, §2.5):
+//! - Freshly loaded BF16 `router.per_expert_scale` eager `eval` (`rmx-safety` S4).
+//! - `-0.0`, subnormal, and custom-NaN-payload exact LIFO rollback.
+//! - All 8 `EditOp` variants (incl. duplicate-expert `ScaleExpertScalarsBatch` ordering) 0-ULP
+//!   replay across 2-shard BF16 Gemma 4 + byte-verbatim untouched tensors.
+//! - Pinned `edits.json` v1 and malformed `ops[]` refusal strings.
+//! - 2-D per-expert `FeedForward::Moe` (`TargetKey::MoeDown` -> `PatchSource::Slice`) 0-ULP replay.
+
+#[path = "support/gemma4_safetensors.rs"]
+mod g4st;
+#[path = "support/tmp_path.rs"]
+mod tmp_path;
+
+use rustymetal::finetune::PatchSource;
+use rustymetal::nn::LlamaModel;
+use rustymetal::safetensors::SafeTensors;
+use rustymetal::wsp::report::{
+    MoeTensorLayout, collect_patched_tensors, parse_edits_json_v2, replay_edits_json,
+};
+use rustymetal::wsp::{ColumnTarget, EditOp, ExpertTarget, TargetKey, WeightEditSession};
+use rustymetal::{Array, Device, Dtype, Error, safetensors};
+use std::path::Path;
+use std::process::Command;
+use tmp_path::TmpPath;
+
+fn write_two_shard_fixture(dir: &Path) {
+    g4st::write_checkpoint(dir);
+    let idx_path = dir.join("model.safetensors.index.json");
+    let raw = std::fs::read_to_string(&idx_path).unwrap();
+    let updated = raw.replacen(
+        r#"{"metadata":{"total_size":"#,
+        r#"{"metadata":{"total_parameters":26544,"total_size":"#,
+        1,
+    );
+    assert_ne!(raw, updated);
+    std::fs::write(&idx_path, updated).unwrap();
+    std::fs::write(dir.join("processor_config.json"), r#"{"image_size":224}"#).unwrap();
+}
+
+#[test]
+fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollback() {
+    let work = TmpPath::dir("wsp-replay-golden", "work");
+
+    // 1. Verify `rmx-safety` S4: a Gemma 4 checkpoint whose `router.per_expert_scale` is stored on
+    //    disk as `BF16` eagerly evaluates `down_exps_scale` on `LlamaModel::load` so immediate
+    //    `ScaleExpertScalar` (before any forward pass!) succeeds without `State::Pending` refusal.
+    let bf16_scale_dir = work.join("g4_bf16_scale");
+    let mut ts_bf16_scale = g4st::tensors();
+    for (name, arr) in &mut ts_bf16_scale {
+        if name.ends_with(".router.per_expert_scale") {
+            *arr = arr.try_astype(Dtype::BF16).unwrap();
+        }
+    }
+    g4st::write_single(&bf16_scale_dir, &g4st::config_json(), &ts_bf16_scale);
+    let mut m_bf16_s = LlamaModel::load(&bf16_scale_dir, Device::Gpu).unwrap();
+    let mut s_bf16 = WeightEditSession::new(&m_bf16_s).unwrap();
+    s_bf16.snapshot();
+    s_bf16
+        .apply(&mut m_bf16_s, &EditOp::ScaleExpertScalar { layer: 0, expert: 1, scale: 0.5 })
+        .expect("freshly loaded BF16 per_expert_scale must be State::Ready for ScaleExpertScalar");
+    assert!(s_bf16.rollback(&mut m_bf16_s).unwrap());
+
+    // 2. Special-value (`-0.0`, subnormal, custom NaN payload) LIFO rollback exactness on 2-shard
+    //    BF16 Gemma 4 checkpoint.
+    let src_dir = work.join("g4_src");
+    let mut all = g4st::tensors();
+    let raw_scale_u32: [u32; 4] = [
+        (-0.0_f32).to_bits(),
+        0x0000_0001,
+        0x7fc0_1234,
+        1.25_f32.to_bits(),
+    ];
+    for (name, arr) in &mut all {
+        if name == &format!("{}layers.0.router.per_expert_scale", g4st::PREFIX) {
+            let f_vals: Vec<f32> = raw_scale_u32.iter().map(|&b| f32::from_bits(b)).collect();
+            *arr = Array::from_slice(&f_vals, &[4], Device::Cpu).unwrap();
+        } else if name == &format!("{}layers.0.mlp.down_proj.weight", g4st::PREFIX) {
+            let mut bits16: Vec<u16> =
+                arr.to_bits().unwrap().into_iter().map(|b| b as u16).collect();
+            bits16[0] = 0x8000; // BF16 -0.0 in col 0, row 0
+            bits16[1] = 0x7fc5; // BF16 custom NaN payload in col 1, row 0
+            bits16[2] = 0x0001; // BF16 subnormal in col 2, row 0
+            *arr = Array::from_bits16(&bits16, arr.shape(), Dtype::BF16, Device::Cpu).unwrap();
+        }
+    }
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(src_dir.join("config.json"), g4st::config_json()).unwrap();
+    let l0_pref = format!("{}layers.0.", g4st::PREFIX);
+    let emb_pref = format!("{}embed_tokens", g4st::PREFIX);
+    let in_s1 = |n: &str| n.starts_with(&emb_pref) || n.starts_with(&l0_pref);
+    let s1: Vec<(String, Array)> = all.iter().filter(|(n, _)| in_s1(n)).cloned().collect();
+    let s2: Vec<(String, Array)> = all.iter().filter(|(n, _)| !in_s1(n)).cloned().collect();
+    let r1: Vec<(&str, &Array)> = s1.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    let r2: Vec<(&str, &Array)> = s2.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    safetensors::save(
+        src_dir.join("model-00001-of-00002.safetensors"),
+        &r1,
+        &[("format", "pt")],
+    )
+    .unwrap();
+    safetensors::save(
+        src_dir.join("model-00002-of-00002.safetensors"),
+        &r2,
+        &[("format", "pt")],
+    )
+    .unwrap();
+    let mut wm_entries = Vec::new();
+    for (n, _) in &s1 {
+        wm_entries.push(format!("\"{n}\":\"model-00001-of-00002.safetensors\""));
+    }
+    for (n, _) in &s2 {
+        wm_entries.push(format!("\"{n}\":\"model-00002-of-00002.safetensors\""));
+    }
+    let total_sz: usize = all.iter().map(|(_, a)| a.size() * a.dtype().size()).sum();
+    std::fs::write(
+        src_dir.join("model.safetensors.index.json"),
+        format!(
+            "{{\"metadata\":{{\"total_size\":{total_sz}}},\"weight_map\":{{{}}}}}",
+            wm_entries.join(",")
+        ),
+    )
+    .unwrap();
+
+    let mut model = LlamaModel::load(&src_dir, Device::Gpu).unwrap();
+    let orig_scale_bits = model
+        .gemma4
+        .as_ref()
+        .unwrap()
+        .layers[0]
+        .moe
+        .as_ref()
+        .unwrap()
+        .down_exps_scale
+        .as_ref()
+        .unwrap()
+        .to_bits()
+        .unwrap();
+    assert_eq!(orig_scale_bits[0], (-0.0_f32).to_bits());
+    assert_eq!(orig_scale_bits[1], 0x0000_0001);
+    assert_eq!(orig_scale_bits[2], 0x7fc0_1234);
+    let orig_down_bits = match &model.layers[0].mlp {
+        rustymetal::nn::FeedForward::Dense(m) => match &m.down {
+            rustymetal::nn::Linear::Dense { w, .. } => w.to_bits().unwrap(),
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    };
+    assert_eq!((orig_down_bits[0], orig_down_bits[1], orig_down_bits[2]), (0x8000, 0x7fc5, 0x0001));
+
+    let mut session = WeightEditSession::new(&model).unwrap();
+    session.snapshot();
+    session
+        .apply(
+            &mut model,
+            &EditOp::ScaleColumns {
+                layer: 0,
+                target: ColumnTarget::DenseMlp,
+                cols: vec![0, 1, 2],
+                scale: 0.0,
+            },
+        )
+        .unwrap();
+    session
+        .apply(
+            &mut model,
+            &EditOp::ScaleExpertScalarsBatch {
+                layer: 0,
+                multipliers: vec![(0, 0.0), (1, 2.0), (2, 0.0)],
+            },
+        )
+        .unwrap();
+    assert!(session.rollback(&mut model).unwrap());
+    let rb_scale_bits = model
+        .gemma4
+        .as_ref()
+        .unwrap()
+        .layers[0]
+        .moe
+        .as_ref()
+        .unwrap()
+        .down_exps_scale
+        .as_ref()
+        .unwrap()
+        .to_bits()
+        .unwrap();
+    assert_eq!(
+        rb_scale_bits, orig_scale_bits,
+        "rollback lost -0.0 / subnormal / NaN payload in down_exps_scale"
+    );
+    let rb_down_bits = match &model.layers[0].mlp {
+        rustymetal::nn::FeedForward::Dense(m) => match &m.down {
+            rustymetal::nn::Linear::Dense { w, .. } => w.to_bits().unwrap(),
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        rb_down_bits, orig_down_bits,
+        "rollback lost -0.0 / subnormal / NaN payload in BF16 columns"
+    );
+
+    // 3. Clean finite checkpoint for full 8-op replay + forward logits 0-ULP comparison.
+    let clean_src = work.join("g4_clean");
+    write_two_shard_fixture(&clean_src);
+    let mut m_live = LlamaModel::load(&clean_src, Device::Gpu).unwrap();
+    let mut s_live = WeightEditSession::new(&m_live).unwrap();
+
+    // Include `-0.0` and subnormals inside `dir_f32` to verify `u32` bit encoding beats JSON float drift.
+    let mut dir: Vec<f32> = (0..g4st::D).map(|i| 0.1 * ((i as f32) - 8.0)).collect();
+    dir[0] = -0.0_f32;
+    dir[1] = f32::from_bits(0x0000_0042);
+    let u_vec: Vec<f32> = (0..g4st::D).map(|i| 0.05 * ((i % 5) as f32 - 2.0)).collect();
+
+    let ops_to_apply = vec![
+        EditOp::ProjectColumns {
+            layer: 0,
+            target: ColumnTarget::DenseMlp,
+            cols: vec![1, 4, 9],
+            dir_f32: dir.clone(),
+            alpha: 1.15,
+            norm_preserving: true,
+        },
+        EditOp::ScaleColumns {
+            layer: 0,
+            target: ColumnTarget::AttnOut,
+            cols: vec![0, 7],
+            scale: 0.625,
+        },
+        EditOp::ScaleAttentionHead {
+            layer: 1,
+            head: 2,
+            scale: 0.5,
+        },
+        EditOp::AddRank1 {
+            layer: 1,
+            target: ColumnTarget::DenseMlp,
+            cols: vec![2, 6],
+            u_f32: u_vec,
+            v_f32: vec![0.3, -0.4],
+            alpha: 0.75,
+        },
+        EditOp::ProjectExpertColumns {
+            layer: 0,
+            target: ExpertTarget::Gemma4MoeDown,
+            expert: 1,
+            cols: vec![0, 3, 5],
+            dir_f32: dir,
+            alpha: 0.9,
+            norm_preserving: false,
+        },
+        EditOp::ScaleExpertColumns {
+            layer: 0,
+            target: ExpertTarget::Gemma4MoeDown,
+            expert: 3,
+            cols: vec![2, 4],
+            scale: 0.375,
+        },
+        EditOp::ScaleExpertScalar {
+            layer: 1,
+            expert: 0,
+            scale: 0.8,
+        },
+        // Duplicate expert 2 in non-monotonic order (`0.5` then `0.75`) + `1.0` raw-bit no-op on expert 1!
+        EditOp::ScaleExpertScalarsBatch {
+            layer: 0,
+            multipliers: vec![(2, 0.5), (1, 1.0), (0, 1.25), (2, 0.75)],
+        },
+    ];
+    for op in &ops_to_apply {
+        s_live.apply(&mut m_live, op).unwrap();
+    }
+
+    assert_eq!(
+        TargetKey::Gemma4MoeDown(0, 1).hf_tensor_name(g4st::PREFIX, MoeTensorLayout::FusedV5),
+        "model.language_model.layers.0.experts.down_proj"
+    );
+    assert_eq!(
+        TargetKey::Gemma4DownExpsScale(0).hf_tensor_name(g4st::PREFIX, MoeTensorLayout::FusedV5),
+        "model.language_model.layers.0.router.per_expert_scale"
+    );
+    assert_eq!(
+        TargetKey::MoeDown(0, 2).hf_tensor_name("model.", MoeTensorLayout::PerExpert),
+        "model.layers.0.mlp.experts.2.down_proj.weight"
+    );
+
+    let edits_str = s_live.edits_json();
+    let edits_path = work.join("edits_v2.json");
+    std::fs::write(&edits_path, &edits_str).unwrap();
+
+    let replay_out = work.join("g4_replayed");
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+        .args([
+            "wsp",
+            "apply-edits",
+            "--model",
+            clean_src.to_str().unwrap(),
+            "--edits",
+            edits_path.to_str().unwrap(),
+            "--out",
+            replay_out.to_str().unwrap(),
+            "--low-mem",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "wsp apply-edits failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&cli_out.stdout).trim(),
+        replay_out.display().to_string()
+    );
+
+    let m_reloaded_gpu = LlamaModel::load(&replay_out, Device::Gpu).unwrap();
+    let m_reloaded_cpu = LlamaModel::load(&replay_out, Device::Cpu).unwrap();
+    let live_logits = m_live
+        .logits_from_hidden(&m_live.hidden_states(&g4st::TOKENS).unwrap())
+        .unwrap()
+        .to_bits()
+        .unwrap();
+    let rel_gpu_logits = m_reloaded_gpu
+        .logits_from_hidden(&m_reloaded_gpu.hidden_states(&g4st::TOKENS).unwrap())
+        .unwrap()
+        .to_bits()
+        .unwrap();
+    let rel_cpu_logits = m_reloaded_cpu
+        .logits_from_hidden(&m_reloaded_cpu.hidden_states(&g4st::TOKENS).unwrap())
+        .unwrap()
+        .to_bits()
+        .unwrap();
+    assert_eq!(rel_gpu_logits, live_logits, "replayed GPU logits != in-memory live logits");
+    assert_eq!(rel_cpu_logits, live_logits, "replayed CPU logits != in-memory live logits");
+
+    let live_patches = collect_patched_tensors(&m_live, &clean_src, &s_live).unwrap();
+    let touched_names: std::collections::HashSet<&str> =
+        live_patches.iter().map(|p| p.name.as_str()).collect();
+    for shard in ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"] {
+        let st_base = SafeTensors::open(clean_src.join(shard), Device::Cpu).unwrap();
+        let st_rep = SafeTensors::open(replay_out.join(shard), Device::Cpu).unwrap();
+        assert_eq!(st_base.metadata(), st_rep.metadata());
+        let base_names: Vec<&str> = st_base.names().collect();
+        let rep_names: Vec<&str> = st_rep.names().collect();
+        assert_eq!(base_names, rep_names, "shard {shard} tensor order changed");
+        for name in base_names {
+            if touched_names.contains(name) {
+                let p = live_patches.iter().find(|p| p.name == name).unwrap();
+                let want_arr = match &p.source {
+                    PatchSource::Whole(a) => a.clone(),
+                    PatchSource::Slice { .. } => unreachable!("Gemma 4 uses Whole tensors"),
+                };
+                assert_eq!(
+                    st_rep.get(name).unwrap().to_bits().unwrap(),
+                    want_arr.to_bits().unwrap(),
+                    "touched tensor {name} in {shard} != 0-ULP in-memory bits"
+                );
+            } else {
+                assert_eq!(
+                    st_rep.raw_bytes(name).unwrap(),
+                    st_base.raw_bytes(name).unwrap(),
+                    "untouched tensor {name} in {shard} not byte-verbatim"
+                );
+            }
+        }
+    }
+
+    // 4. Verify `edits.json` v1 and malformed `ops[]` pinned refusal strings.
+    let v1_err = parse_edits_json_v2(r#"{"schema_version":1,"targets":[]}"#).unwrap_err();
+    match v1_err {
+        Error::Unsupported(msg) => assert_eq!(
+            msg,
+            "edits.json schema_version 1 has no ordered ops log; re-export with schema_version 2"
+        ),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+    let unk_err =
+        parse_edits_json_v2(r#"{"schema_version":2,"ops":[{"op_kind":"bogus_op"}]}"#).unwrap_err();
+    match unk_err {
+        Error::InvalidArgument(msg) => {
+            assert_eq!(msg, r#"edits.json ops[0]: unknown op_kind "bogus_op""#);
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+    let miss_err = parse_edits_json_v2(
+        r#"{"schema_version":2,"ops":[{"op_kind":"scale_expert_scalar","layer":0,"expert":1}]}"#,
+    )
+    .unwrap_err();
+    match miss_err {
+        Error::InvalidArgument(msg) => {
+            assert_eq!(msg, "edits.json ops[0]: missing field scale_bits");
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+    let mut m_chk = LlamaModel::load(&clean_src, Device::Cpu).unwrap();
+    let nf_res = replay_edits_json(
+        &mut m_chk,
+        Some(&clean_src),
+        r#"{"schema_version":2,"ops":[{"op_kind":"scale_columns","layer":99,"target_kind":"dense_mlp","gguf_tensor_name":"blk.99.ffn_down.weight","cols":[0],"scale_bits":1056964608}]}"#,
+    );
+    match nf_res {
+        Err(Error::InvalidArgument(msg)) => {
+            assert_eq!(msg, "edits.json ops[0]: target blk.99.ffn_down.weight not found in model");
+        }
+        Err(other) => panic!("expected InvalidArgument, got {other:?}"),
+        Ok(_) => panic!("expected replay_edits_json to fail on missing layer 99"),
+    }
+
+    // 5. Verify 2-D per-expert `FeedForward::Moe` (`TargetKey::MoeDown` -> `PatchSource::Slice`)
+    //    `edits.json` v2 replay + `save_patched_safetensors` 0-ULP round-trip (`--copy-shards --cpu`).
+    let moe_src = work.join("moe_2d_src");
+    std::fs::create_dir_all(&moe_src).unwrap();
+    let (mv, md, mh, mhkv, mhd, mie) = (32usize, 32usize, 4usize, 2usize, 8usize, 16usize);
+    std::fs::write(
+        moe_src.join("config.json"),
+        format!(
+            r#"{{"model_type":"qwen3_moe","hidden_size":{md},"num_hidden_layers":1,"num_attention_heads":{mh},
+            "num_key_value_heads":{mhkv},"head_dim":{mhd},"intermediate_size":{mie},"moe_intermediate_size":{mie},
+            "num_experts":2,"num_experts_per_tok":1,"vocab_size":{mv},"rms_norm_eps":1e-06,
+            "rope_theta":1000000.0,"tie_word_embeddings":true}}"#
+        ),
+    )
+    .unwrap();
+    let mut moe_arrs: Vec<(String, Array)> = Vec::new();
+    let mut mk_moe = |n: String, sh: &[usize], seed: usize| {
+        let len: usize = sh.iter().product();
+        let vals: Vec<f32> = (0..len)
+            .map(|i| (((i + seed * 17) % 23) as f32 - 11.0) * 0.03)
+            .collect();
+        moe_arrs.push((
+            n,
+            Array::from_slice(&vals, sh, Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap(),
+        ));
+    };
+    mk_moe("model.embed_tokens.weight".into(), &[mv, md], 1);
+    mk_moe("model.layers.0.input_layernorm.weight".into(), &[md], 2);
+    mk_moe("model.layers.0.self_attn.q_proj.weight".into(), &[mh * mhd, md], 3);
+    mk_moe("model.layers.0.self_attn.k_proj.weight".into(), &[mhkv * mhd, md], 4);
+    mk_moe("model.layers.0.self_attn.v_proj.weight".into(), &[mhkv * mhd, md], 5);
+    mk_moe("model.layers.0.self_attn.o_proj.weight".into(), &[md, mh * mhd], 6);
+    mk_moe("model.layers.0.self_attn.q_norm.weight".into(), &[mhd], 7);
+    mk_moe("model.layers.0.self_attn.k_norm.weight".into(), &[mhd], 8);
+    mk_moe("model.layers.0.post_attention_layernorm.weight".into(), &[md], 9);
+    mk_moe("model.layers.0.mlp.gate.weight".into(), &[2, md], 10);
+    for e in 0..2 {
+        mk_moe(format!("model.layers.0.mlp.experts.{e}.gate_proj.weight"), &[mie, md], 11 + e * 3);
+        mk_moe(format!("model.layers.0.mlp.experts.{e}.up_proj.weight"), &[mie, md], 12 + e * 3);
+        mk_moe(format!("model.layers.0.mlp.experts.{e}.down_proj.weight"), &[md, mie], 13 + e * 3);
+    }
+    mk_moe("model.norm.weight".into(), &[md], 20);
+    let moe_refs: Vec<(&str, &Array)> = moe_arrs.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    safetensors::save(moe_src.join("model.safetensors"), &moe_refs, &[("format", "pt")]).unwrap();
+
+    let mut m_moe = LlamaModel::load(&moe_src, Device::Gpu).unwrap();
+    let mut s_moe = WeightEditSession::new(&m_moe).unwrap();
+    let moe_dir_v: Vec<f32> = (0..md).map(|i| 0.1 * (i as f32 + 1.0)).collect();
+    s_moe
+        .apply(
+            &mut m_moe,
+            &EditOp::ProjectExpertColumns {
+                layer: 0,
+                target: ExpertTarget::MoeDown,
+                expert: 1,
+                cols: vec![0, 3, 7],
+                dir_f32: moe_dir_v,
+                alpha: 1.5,
+                norm_preserving: true,
+            },
+        )
+        .unwrap();
+    let moe_edits_path = work.join("moe_edits.json");
+    std::fs::write(&moe_edits_path, s_moe.edits_json()).unwrap();
+    let moe_out = work.join("moe_2d_out");
+    let moe_cli = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+        .args([
+            "wsp",
+            "apply-edits",
+            "--model",
+            moe_src.to_str().unwrap(),
+            "--edits",
+            moe_edits_path.to_str().unwrap(),
+            "--out",
+            moe_out.to_str().unwrap(),
+            "--copy-shards",
+            "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(moe_cli.status.success(), "stderr: {}", String::from_utf8_lossy(&moe_cli.stderr));
+    let m_moe_rel = LlamaModel::load(&moe_out, Device::Gpu).unwrap();
+    let m_toks = [1u32, 5, 9, 12];
+    assert_eq!(
+        m_moe.forward(&m_toks, &mut m_moe.new_cache(), false).unwrap().to_bits().unwrap(),
+        m_moe_rel.forward(&m_toks, &mut m_moe_rel.new_cache(), false).unwrap().to_bits().unwrap()
+    );
+    let st_moe_base = SafeTensors::open(moe_src.join("model.safetensors"), Device::Cpu).unwrap();
+    let st_moe_out = SafeTensors::open(moe_out.join("model.safetensors"), Device::Cpu).unwrap();
+    assert_eq!(
+        st_moe_out.raw_bytes("model.layers.0.mlp.experts.0.down_proj.weight").unwrap(),
+        st_moe_base.raw_bytes("model.layers.0.mlp.experts.0.down_proj.weight").unwrap()
+    );
+}

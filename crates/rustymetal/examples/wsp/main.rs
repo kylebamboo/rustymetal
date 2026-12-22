@@ -1,7 +1,9 @@
 //! Deterministic Weight-Space Patching (`rustymetal wsp`) CLI:
 //! - `rustymetal wsp auto-deloop` — forward-only loop localization, transactional editing & `edits.json`
+//! - `rustymetal wsp apply-edits` — bit-exact `edits.json` (`schema_version: 2`) replay & streaming checkpoint export
 //! - `rustymetal wsp verify-quant` — streaming T0 `f64` Edit-Delta SNR & delta-cosine GGUF verifier
 
+mod apply_edits;
 mod auto_deloop;
 mod verify_quant;
 
@@ -11,29 +13,40 @@ use std::path::PathBuf;
 pub const HELP: &str = "\
 usage:
   rustymetal wsp auto-deloop --model <dir> --prompts <file> --budget <10|25|50> [options]
+  rustymetal wsp apply-edits --model <src-dir> --edits <edits.json> --out <dir> [options]
   rustymetal wsp verify-quant --base-bf16 <dir> --edited-bf16 <dir> --edits <edits.json> --base-gguf <file> --edited-gguf <file>
 
 auto-deloop options:
-  --model <dir>          Dense F32/F16/BF16 safetensors model directory (required)
-  --prompts <file>       One prompt per non-empty line (required; empty refused)
-  --budget <10|25|50>    Hard forward-pass budget: 10, 25, or 50 (required)
-  --top-cols <n>         Top columns per layer/target to edit (default: 64, >= 1)
-  --max-kl <f>           Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0)
-  --edit-kind <k>        Edit operation: project | scale (default: project)
-  --target <t>           Target family: dense | attention | moe | auto (default: auto)
-  --layer-chunk <n>      Layers tapped per probe pass (default: 2, 1..=num_layers)
-  --corpus <file>        Optional text corpus for T0 PPL guard (<= 1% rel change)
-  --max-new-tokens <n>   Max greedy rollout tokens per prompt (default: 128)
-  --seed <u64>           Deterministic seed recorded in edits.json (default: 0)
-  --out <dir>            Output directory for edits.json (default: .)
-  --cpu                  Run on CPU reference stream instead of Metal GPU
+  --model <dir>            Dense F32/F16/BF16 safetensors model directory (required)
+  --prompts <file>         One prompt per non-empty line (required; empty refused)
+  --budget <10|25|50>      Hard forward-pass budget: 10, 25, or 50 (required)
+  --top-cols <n>           Top columns per layer/target to edit (default: 64, >= 1)
+  --max-kl <f>             Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0)
+  --edit-kind <k>          Edit operation: project | scale (default: project)
+  --target <t>             Target family: dense | attention | moe | auto (default: auto)
+  --layer-chunk <n>        Layers tapped per probe pass (default: 2, 1..=num_layers)
+  --corpus <file>          Optional text corpus for T0 PPL guard (<= 1% rel change)
+  --max-new-tokens <n>     Max greedy rollout tokens per prompt (default: 128)
+  --seed <u64>             Deterministic seed recorded in edits.json (default: 0)
+  --out <dir>              Output directory for edits.json (default: .)
+  --save-checkpoint <dir>  Export patched safetensors checkpoint directory
+  --copy-shards            Copy untouched shards instead of symlinking them
+  --cpu                    Run on CPU reference stream instead of Metal GPU
+
+apply-edits options:
+  --model <src-dir>        Source dense F32/F16/BF16 safetensors checkpoint directory (required)
+  --edits <edits.json>     Replayable schema_version 2 edits.json file (required)
+  --out <dir>              Output patched safetensors checkpoint directory (required)
+  --copy-shards            Copy untouched shards instead of symlinking them
+  --low-mem                Cap Metal buffer pool at 256 MiB and flush before streaming export
+  --cpu                    Run on CPU reference stream instead of Metal GPU
 
 verify-quant options:
-  --base-bf16 <dir>      Base BF16/F16/F32 safetensors checkpoint directory (required)
-  --edited-bf16 <dir>    Edited BF16/F16/F32 safetensors checkpoint directory (required)
-  --edits <edits.json>   Session edits.json report with targets + col_indices (required)
-  --base-gguf <file>     Base quantised .gguf file (required)
-  --edited-gguf <file>   Edited quantised .gguf file (required)";
+  --base-bf16 <dir>        Base BF16/F16/F32 safetensors checkpoint directory (required)
+  --edited-bf16 <dir>      Edited BF16/F16/F32 safetensors checkpoint directory (required)
+  --edits <edits.json>     Session edits.json report with targets + col_indices (required)
+  --base-gguf <file>       Base quantised .gguf file (required)
+  --edited-gguf <file>     Edited quantised .gguf file (required)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditKind {
@@ -62,6 +75,17 @@ pub struct AutoDeloopArgs {
     pub max_new_tokens: usize,
     pub seed: u64,
     pub out_dir: PathBuf,
+    pub save_checkpoint: Option<PathBuf>,
+    pub copy_shards: bool,
+    pub device: Device,
+}
+
+pub struct ApplyEditsArgs {
+    pub model: PathBuf,
+    pub edits: PathBuf,
+    pub out: PathBuf,
+    pub copy_shards: bool,
+    pub low_mem: bool,
     pub device: Device,
 }
 
@@ -95,6 +119,8 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
     let mut max_new_tokens: usize = 128;
     let mut seed: u64 = 0;
     let mut out_dir = PathBuf::from(".");
+    let mut save_checkpoint: Option<PathBuf> = None;
+    let mut copy_shards = false;
     let mut device = Device::Gpu;
 
     let mut it = args.iter();
@@ -182,6 +208,10 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
                     .unwrap_or_else(|_| die_usage(&format!("--seed must be a u64, got {raw:?}")));
             }
             "--out" => out_dir = PathBuf::from(next_val(&mut it, "--out")),
+            "--save-checkpoint" => {
+                save_checkpoint = Some(PathBuf::from(next_val(&mut it, "--save-checkpoint")));
+            }
+            "--copy-shards" => copy_shards = true,
             "--cpu" => device = Device::Cpu,
             other => die_usage(&format!("unknown option {other:?}")),
         }
@@ -214,8 +244,40 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
         max_new_tokens,
         seed,
         out_dir,
+        save_checkpoint,
+        copy_shards,
         device,
     }
+}
+
+fn parse_apply_edits(args: &[String]) -> ApplyEditsArgs {
+    let mut model: Option<PathBuf> = None;
+    let mut edits: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut copy_shards = false;
+    let mut low_mem = false;
+    let mut device = Device::Gpu;
+
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{HELP}");
+                std::process::exit(0);
+            }
+            "--model" => model = Some(PathBuf::from(next_val(&mut it, "--model"))),
+            "--edits" => edits = Some(PathBuf::from(next_val(&mut it, "--edits"))),
+            "--out" => out = Some(PathBuf::from(next_val(&mut it, "--out"))),
+            "--copy-shards" => copy_shards = true,
+            "--low-mem" => low_mem = true,
+            "--cpu" => device = Device::Cpu,
+            other => die_usage(&format!("unknown option {other:?}")),
+        }
+    }
+    let (Some(model), Some(edits), Some(out)) = (model, edits, out) else {
+        die_usage("apply-edits requires --model, --edits, and --out");
+    };
+    ApplyEditsArgs { model, edits, out, copy_shards, low_mem, device }
 }
 
 fn parse_verify_quant(args: &[String]) -> VerifyQuantArgs {
@@ -251,7 +313,7 @@ fn parse_verify_quant(args: &[String]) -> VerifyQuantArgs {
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     let Some(sub) = args.first() else {
-        die_usage("missing wsp subcommand (expected auto-deloop or verify-quant)");
+        die_usage("missing wsp subcommand (expected auto-deloop, apply-edits, or verify-quant)");
     };
     match sub.as_str() {
         "-h" | "--help" => {
@@ -261,6 +323,10 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         "auto-deloop" => {
             let parsed = parse_auto_deloop(&args[1..]);
             auto_deloop::run(&parsed)
+        }
+        "apply-edits" => {
+            let parsed = parse_apply_edits(&args[1..]);
+            apply_edits::run(&parsed)
         }
         "verify-quant" => {
             let parsed = parse_verify_quant(&args[1..]);

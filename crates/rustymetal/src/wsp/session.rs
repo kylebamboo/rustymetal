@@ -121,6 +121,9 @@ pub struct WeightEditSession {
     collinearity_floor: f64,
     frames: Vec<SnapshotFrame>,
     pub(crate) applied: Vec<AppliedEdit>,
+    pub(crate) applied_ops: Vec<EditOp>,
+    pub(crate) decoder_prefix: String,
+    pub(crate) moe_layout: report::MoeTensorLayout,
     /// Deduplicated `(TargetKey, col_or_expert_idx) -> element_count` so repeat edits never double-count.
     pub(crate) unique_edited: BTreeMap<(TargetKey, usize), u64>,
     pub(crate) total_model_params: u64,
@@ -142,11 +145,21 @@ impl WeightEditSession {
                 "collinearity_floor must be in (0, 1], got {collinearity_floor}"
             )));
         }
+        let moe_layout = if model.layers.iter().any(|b| {
+            matches!(&b.mlp, FeedForward::Moe(m) if matches!(&m.down, Experts::Dense { w } if !w.is_mapped_weight()))
+        }) {
+            report::MoeTensorLayout::PerExpert
+        } else {
+            report::MoeTensorLayout::FusedV5
+        };
         Ok(Self {
             fingerprint: ModelFingerprint::of(model),
             collinearity_floor,
             frames: Vec::new(),
             applied: Vec::new(),
+            applied_ops: Vec::new(),
+            decoder_prefix: model.decoder_prefix.clone(),
+            moe_layout,
             unique_edited: BTreeMap::new(),
             total_model_params: count_model_params(model),
             protected_ffn_basis: BTreeMap::new(),
@@ -520,6 +533,7 @@ impl WeightEditSession {
                 self.apply_expert_scalars(model, *layer, multipliers, "scale_expert_scalars_batch")?;
             }
         }
+        self.applied_ops.push(op.clone());
         Ok(())
     }
 
@@ -687,6 +701,7 @@ impl WeightEditSession {
             }
         }
         self.applied.truncate(frame.applied_len_before);
+        self.applied_ops.truncate(frame.applied_len_before);
         for (key, col, _) in frame.unique_edited_added {
             self.unique_edited.remove(&(key, col));
         }

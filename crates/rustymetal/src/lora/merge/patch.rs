@@ -1,9 +1,14 @@
 //! Staged weight/projection/norm patch planning and atomic commit helpers for `LoraAdapter::merge_into`.
 
-use crate::lora::LoraLayer;
-use crate::lora::{dora, ia3};
-use crate::nn::{Linear, Projections, RmsNorm};
+use crate::finetune::{PatchSource, PatchTensor};
+use crate::lora::io::peft_prefix;
+use crate::lora::saved::SavedKind;
+use crate::lora::{LoraAdapter, LoraLayer, Module, PEFT_PREFIX, dora, ia3};
+use crate::moe::Experts;
+use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections, RmsNorm};
 use crate::{Array, BinaryOp, Dtype, Error, Result};
+use std::collections::HashSet;
+use std::path::Path;
 
 pub(super) fn merge_weight(w: &Array, lora: Option<&LoraLayer>, target_dt: Option<Dtype>) -> Result<Option<Array>> {
     let dt_out = target_dt.unwrap_or(w.dtype());
@@ -242,4 +247,317 @@ pub(super) struct BlockPatch {
     pub(super) post_attn_norm: NormPatch,
     pub(super) mixer: MixerPatch,
     pub(super) ffn: FfnPatch,
+}
+
+/// True when every dense decoder slot that `merge_into(..., Some(dt))` would cast already has `dt`.
+pub(super) fn all_merge_slots_have_dtype(model: &LlamaModel, dt: Dtype) -> bool {
+    let lin_ok = |l: &Linear| match l {
+        Linear::Dense { w, bias } => {
+            w.dtype() == dt && bias.as_ref().is_none_or(|b| b.dtype() == dt)
+        }
+        _ => false,
+    };
+    let proj_ok = |p: &Projections| match p {
+        Projections::Fused { layer, .. } => lin_ok(layer),
+        Projections::Separate(ls) => ls.iter().all(lin_ok),
+        Projections::Grouped { .. } => false,
+    };
+    let norm_ok = |n: &RmsNorm| match &n.zc_raw {
+        Some(raw) => raw.dtype() == dt,
+        None => n.weight.dtype() == dt,
+    };
+    if !lin_ok(&model.embed.0) || !norm_ok(&model.norm) {
+        return false;
+    }
+    if model.lm_head.as_ref().is_some_and(|h| !lin_ok(h)) {
+        return false;
+    }
+    for b in &model.layers {
+        if !norm_ok(&b.input_norm) || !norm_ok(&b.post_attn_norm) {
+            return false;
+        }
+        let mixer_ok = match &b.mixer {
+            Mixer::Attention(a) => {
+                proj_ok(&a.qkv)
+                    && lin_ok(&a.o)
+                    && a.q_norm.as_ref().is_none_or(norm_ok)
+                    && a.k_norm.as_ref().is_none_or(norm_ok)
+            }
+            Mixer::Linear(la) => {
+                proj_ok(&la.proj)
+                    && lin_ok(&la.out)
+                    && la.conv_w.dtype() == dt
+                    && la.dt_bias_raw.dtype() == dt
+            }
+        };
+        if !mixer_ok {
+            return false;
+        }
+        let ffn_ok = match &b.mlp {
+            FeedForward::Dense(m) => proj_ok(&m.gate_up) && lin_ok(&m.down),
+            FeedForward::Moe(m) => {
+                lin_ok(&m.router)
+                    && [&m.gate, &m.up, &m.down]
+                        .iter()
+                        .all(|ex| matches!(ex, Experts::Dense { w } if w.dtype() == dt))
+                    && m.shared.as_ref().is_none_or(|sh| {
+                        proj_ok(&sh.mlp.gate_up)
+                            && lin_ok(&sh.mlp.down)
+                            && sh.gate.as_ref().is_none_or(lin_ok)
+                    })
+            }
+        };
+        if !ffn_ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_packed_switch_mlp(src_dir: &Path) -> bool {
+    let idx = src_dir.join("model.safetensors.index.json");
+    if let Ok(raw) = std::fs::read(&idx)
+        && let Ok(doc) = crate::json::parse_bytes(&raw)
+        && let Some(wm) = doc.get("weight_map").and_then(crate::json::Json::as_object)
+    {
+        return wm.iter().any(|(k, _)| k.contains(".mlp.switch_mlp."));
+    }
+    let st = src_dir.join("model.safetensors");
+    if let Ok(mut f) = std::fs::File::open(&st) {
+        use std::io::Read;
+        let mut n8 = [0u8; 8];
+        if f.read_exact(&mut n8).is_ok() {
+            let n = usize::try_from(u64::from_le_bytes(n8)).unwrap_or(0);
+            if n > 0 && n <= crate::safetensors::MAX_HEADER_BYTES {
+                let mut head = vec![0u8; n];
+                if f.read_exact(&mut head).is_ok()
+                    && let Ok(s) = std::str::from_utf8(&head)
+                {
+                    return s.contains(".mlp.switch_mlp.");
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Collect modified [`PatchTensor`]s after a same-dtype [`LoraAdapter::merge_into`] on `model`.
+pub(super) fn collect_merged_patches(
+    model: &LlamaModel,
+    adapter: &LoraAdapter,
+    src_dir: &Path,
+) -> Result<Vec<PatchTensor>> {
+    let p = &model.decoder_prefix;
+    let peft_p = peft_prefix(model);
+    let packed_moe = has_packed_switch_mlp(src_dir);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |name: String, source: PatchSource| {
+        if seen.insert(name.clone()) {
+            out.push(PatchTensor { name, source });
+        }
+    };
+    let bias_modified = |lo: Option<&LoraLayer>| -> bool {
+        lo.and_then(|l| l.ia3.as_ref()).is_some_and(|s| !s.is_feedforward)
+    };
+    let push_lin = |push: &mut dyn FnMut(String, PatchSource),
+                    base_name: &str,
+                    lin: &Linear,
+                    lo: Option<&LoraLayer>|
+     -> Result<()> {
+        if lo.is_none() {
+            return Ok(());
+        }
+        let Linear::Dense { w, bias } = lin else {
+            return Err(Error::Internal("expected dense Linear after merge_into".into()));
+        };
+        push(format!("{base_name}.weight"), PatchSource::Whole(w.clone()));
+        if let Some(b) = bias
+            && bias_modified(lo)
+        {
+            push(format!("{base_name}.bias"), PatchSource::Whole(b.clone()));
+        }
+        Ok(())
+    };
+    let push_proj = |push: &mut dyn FnMut(String, PatchSource),
+                     lp: &str,
+                     proj: &Projections,
+                     mods: &[(Module, &str)],
+                     layer_idx: usize|
+     -> Result<()> {
+        match proj {
+            Projections::Separate(parts) => {
+                for (lin, &(m, sub)) in parts.iter().zip(mods) {
+                    push_lin(push, &format!("{lp}.{sub}"), lin, adapter.get(layer_idx, m))?;
+                }
+            }
+            Projections::Fused { layer, sizes } => {
+                let Linear::Dense { w, bias } = layer else {
+                    return Err(Error::Internal("expected dense Fused projection after merge_into".into()));
+                };
+                let in_dim = w.shape().get(1).copied().unwrap_or(0);
+                let mut start_row = 0usize;
+                for (&rows, &(m, sub)) in sizes.iter().zip(mods) {
+                    let lo = adapter.get(layer_idx, m);
+                    if lo.is_some() {
+                        push(
+                            format!("{lp}.{sub}.weight"),
+                            PatchSource::Slice {
+                                array: w.clone(),
+                                elem_offset: start_row * in_dim,
+                                len: rows * in_dim,
+                            },
+                        );
+                        if let Some(b) = bias
+                            && bias_modified(lo)
+                        {
+                            push(
+                                format!("{lp}.{sub}.bias"),
+                                PatchSource::Slice {
+                                    array: b.clone(),
+                                    elem_offset: start_row,
+                                    len: rows,
+                                },
+                            );
+                        }
+                    }
+                    start_row += rows;
+                }
+            }
+            Projections::Grouped { .. } => {
+                return Err(Error::Unsupported(
+                    "lora-merge does not support grouped mixed-quant projections".into(),
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    for (i, b) in model.layers.iter().enumerate() {
+        let lp = format!("{p}layers.{i}");
+        match &b.mixer {
+            Mixer::Attention(a) => {
+                let has_v = match &a.qkv {
+                    Projections::Separate(ls) => ls.len() == 3,
+                    Projections::Fused { sizes, .. } => sizes.len() == 3,
+                    Projections::Grouped { .. } => false,
+                };
+                let mods_3 = [
+                    (Module::Q, "self_attn.q_proj"),
+                    (Module::K, "self_attn.k_proj"),
+                    (Module::V, "self_attn.v_proj"),
+                ];
+                let mods = if has_v { &mods_3[..] } else { &mods_3[..2] };
+                push_proj(&mut push, &lp, &a.qkv, mods, i)?;
+                push_lin(&mut push, &format!("{lp}.self_attn.o_proj"), &a.o, adapter.get(i, Module::O))?;
+            }
+            Mixer::Linear(la) => {
+                let mods = [
+                    (Module::InProjQkv, "linear_attn.in_proj_qkv"),
+                    (Module::InProjZ, "linear_attn.in_proj_z"),
+                    (Module::InProjB, "linear_attn.in_proj_b"),
+                    (Module::InProjA, "linear_attn.in_proj_a"),
+                ];
+                push_proj(&mut push, &lp, &la.proj, &mods, i)?;
+                push_lin(&mut push, &format!("{lp}.linear_attn.out_proj"), &la.out, adapter.get(i, Module::OutProj))?;
+            }
+        }
+        match &b.mlp {
+            FeedForward::Dense(mlp) => {
+                let gu_mods = [(Module::Gate, "mlp.gate_proj"), (Module::Up, "mlp.up_proj")];
+                push_proj(&mut push, &lp, &mlp.gate_up, &gu_mods, i)?;
+                push_lin(&mut push, &format!("{lp}.mlp.down_proj"), &mlp.down, adapter.get(i, Module::Down))?;
+            }
+            FeedForward::Moe(moe) => {
+                for (m, en, ex) in [
+                    (Module::Gate, "gate_proj", &moe.gate),
+                    (Module::Up, "up_proj", &moe.up),
+                    (Module::Down, "down_proj", &moe.down),
+                ] {
+                    if adapter.get(i, m).is_none() {
+                        continue;
+                    }
+                    let Experts::Dense { w } = ex else {
+                        return Err(Error::Internal("expected dense Experts after merge_into".into()));
+                    };
+                    if packed_moe {
+                        push(
+                            format!("{lp}.mlp.switch_mlp.{en}.weight"),
+                            PatchSource::Whole(w.clone()),
+                        );
+                    } else {
+                        let (num_e, rows, cols) = (w.shape()[0], w.shape()[1], w.shape()[2]);
+                        for e in 0..num_e {
+                            push(
+                                format!("{lp}.mlp.experts.{e}.{en}.weight"),
+                                PatchSource::Slice {
+                                    array: w.clone(),
+                                    elem_offset: e * rows * cols,
+                                    len: rows * cols,
+                                },
+                            );
+                        }
+                    }
+                }
+                if let Some(sh) = &moe.shared {
+                    let sgu = [
+                        (Module::SharedGate, "mlp.shared_expert.gate_proj"),
+                        (Module::SharedUp, "mlp.shared_expert.up_proj"),
+                    ];
+                    push_proj(&mut push, &lp, &sh.mlp.gate_up, &sgu, i)?;
+                    push_lin(
+                        &mut push,
+                        &format!("{lp}.mlp.shared_expert.down_proj"),
+                        &sh.mlp.down,
+                        adapter.get(i, Module::SharedDown),
+                    )?;
+                }
+            }
+        }
+    }
+
+    for kind in adapter.saved_kinds() {
+        let name = match kind {
+            SavedKind::LmHead => format!("{}.weight", model.lm_head_prefix),
+            _ => {
+                let peft_n = kind.peft_name(&peft_p);
+                let tail = peft_n.strip_prefix(PEFT_PREFIX).unwrap_or(&peft_n);
+                if p != &peft_p
+                    && let Some(rest) = tail.strip_prefix(&peft_p)
+                {
+                    format!("{p}{rest}")
+                } else {
+                    tail.to_string()
+                }
+            }
+        };
+        let w = match kind {
+            SavedKind::InputNorm(i) => {
+                let n = &model.layers[i].input_norm;
+                n.zc_raw.as_ref().unwrap_or(&n.weight)
+            }
+            SavedKind::PostAttnNorm(i) => {
+                let n = &model.layers[i].post_attn_norm;
+                n.zc_raw.as_ref().unwrap_or(&n.weight)
+            }
+            SavedKind::QNorm(i) => {
+                let n = model.layers[i]
+                    .attn()
+                    .and_then(|a| a.q_norm.as_ref())
+                    .ok_or_else(|| Error::Internal("missing q_norm".into()))?;
+                n.zc_raw.as_ref().unwrap_or(&n.weight)
+            }
+            SavedKind::KNorm(i) => {
+                let n = model.layers[i]
+                    .attn()
+                    .and_then(|a| a.k_norm.as_ref())
+                    .ok_or_else(|| Error::Internal("missing k_norm".into()))?;
+                n.zc_raw.as_ref().unwrap_or(&n.weight)
+            }
+            SavedKind::FinalNorm => model.norm.zc_raw.as_ref().unwrap_or(&model.norm.weight),
+            SavedKind::LmHead => kind.model_weight(model)?,
+        };
+        push(name, PatchSource::Whole(w.clone()));
+    }
+    Ok(out)
 }

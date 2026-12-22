@@ -454,6 +454,14 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
         la_layouts.push(LayerAttnLayout { head_dim: hd, num_kv_heads: hkv, has_v_proj, has_attn_gate: false });
     }
 
+    let scales_to_eval: Vec<&Array> = extra_layers
+        .iter()
+        .filter_map(|gl| gl.moe.as_ref().and_then(|m| m.down_exps_scale.as_ref()))
+        .collect();
+    if !scales_to_eval.is_empty() {
+        crate::eval(&scales_to_eval)?;
+    }
+
     let has_moe = moe_cfg.is_some();
     let g4 = Gemma4Config {
         sliding_window,
