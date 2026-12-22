@@ -308,6 +308,157 @@ fn cli_daemon_dry_run_non_loopback_refusal_and_stale_pid_never_signals() {
 }
 
 #[test]
+fn cli_daemon_restart_dry_run_and_invalid_opts_preserve_running_daemon() {
+    let td = TempDir::new("restart-guard");
+    let xdg_cfg = td.0.join("xdg-cfg");
+    let xdg_state = td.0.join("xdg-state");
+    let models = td.0.join("models");
+    fs::create_dir_all(&models).unwrap();
+
+    // Spawn a real live `rustymetal serve` router (preload=false, zero GPU) and record its real identity.
+    let cfg_path = td.0.join("models.json");
+    let dummy_path = td.0.join("placeholder.gguf");
+    fs::write(&dummy_path, b"not-loaded").unwrap();
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"{{"models":[{{"alias":"lazy-demo","path":{},"preload":false}}]}}"#,
+            Json::String(dummy_path.display().to_string()).to_json()
+        ),
+    )
+    .unwrap();
+
+    let port = pick_free_port();
+    let mut live = Command::new(bin())
+        .args([
+            "serve",
+            "--models-config",
+            cfg_path.to_str().unwrap(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert_eq!(wait_for_http(port, None), 200);
+
+    let pid = live.id() as i32;
+    let ru = kernels::metal::host::pid_rusage(pid).unwrap();
+    let state_dir = xdg_state.join("rustymetal");
+    fs::create_dir_all(&state_dir).unwrap();
+    let pid_file = state_dir.join("serve.pid");
+    let json_file = state_dir.join("serve.json");
+    let saved_json = format!(
+        "{{\"pid\":{pid},\"start_abstime\":{},\"host\":\"127.0.0.1\",\"port\":{port},\"model\":\"lazy-demo\",\"api_key_set\":false}}\n",
+        ru.start_abstime
+    );
+    fs::write(&pid_file, format!("{pid}\n")).unwrap();
+    fs::write(&json_file, &saved_json).unwrap();
+
+    // 1. `daemon restart --dry-run` must succeed and leave the live daemon & state untouched.
+    let dry = Command::new(bin())
+        .args(["daemon", "restart", "qwen3-8b", "--dry-run", "--json", "--models-dir"])
+        .arg(&models)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
+    assert!(live.try_wait().unwrap().is_none(), "restart --dry-run stopped live daemon!");
+    assert_eq!(http_get_status(port, "/v1/models", None), Some(200));
+    assert_eq!(fs::read_to_string(&pid_file).unwrap().trim(), pid.to_string());
+    assert_eq!(fs::read_to_string(&json_file).unwrap(), saved_json);
+
+    // 2. Invalid flag -> exit 2, live daemon & state untouched.
+    let bad_flag = Command::new(bin())
+        .args(["daemon", "restart", "--no-such-flag"])
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .output()
+        .unwrap();
+    assert_eq!(bad_flag.status.code(), Some(2));
+    assert!(live.try_wait().unwrap().is_none(), "invalid flag stopped live daemon!");
+    assert!(pid_file.exists() && json_file.exists());
+
+    // 3. Non-loopback refusal -> exit 2, live daemon & state untouched.
+    let refused = Command::new(bin())
+        .args([
+            "daemon",
+            "restart",
+            dummy_path.to_str().unwrap(),
+            "--host",
+            "0.0.0.0",
+            "--models-dir",
+        ])
+        .arg(&models)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("RUSTYMETAL_API_KEY")
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr).trim(),
+        "daemon: REFUSED: non-loopback bind '0.0.0.0' without api_key (pass --allow-unauthenticated-bind to override)"
+    );
+    assert!(live.try_wait().unwrap().is_none(), "non-loopback refusal stopped live daemon!");
+    assert!(pid_file.exists() && json_file.exists());
+
+    // 4. Missing model -> exit 1, live daemon & state untouched.
+    let missing = Command::new(bin())
+        .args(["daemon", "restart", "definitely-missing-model", "--models-dir"])
+        .arg(&models)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(live.try_wait().unwrap().is_none(), "missing model stopped live daemon!");
+    assert!(pid_file.exists() && json_file.exists());
+
+    // 5. Passthrough --host after '--' -> exit 2, live daemon & state untouched.
+    let passthrough = Command::new(bin())
+        .args(["daemon", "restart", "qwen3-8b", "--dry-run", "--models-dir"])
+        .arg(&models)
+        .args(["--", "--host", "0.0.0.0"])
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .output()
+        .unwrap();
+    assert_eq!(passthrough.status.code(), Some(2));
+    assert!(live.try_wait().unwrap().is_none(), "passthrough refusal stopped live daemon!");
+    assert!(pid_file.exists() && json_file.exists());
+
+    // 6. Cleanly verify live daemon status and stop via verified SIGTERM.
+    let st = Command::new(bin())
+        .args(["daemon", "status", "--json"])
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let st_doc = json::parse(&String::from_utf8_lossy(&st.stdout)).unwrap();
+    assert_eq!(st_doc.get("running").and_then(Json::as_bool), Some(true));
+    assert_eq!(st_doc.get("pid").and_then(Json::as_u64), Some(pid as u64));
+
+    // Reap the child as soon as `daemon stop` delivers verified SIGTERM (matching PID 1 reaping a real daemon).
+    let reaper = thread::spawn(move || live.wait().unwrap());
+    let stop = Command::new(bin())
+        .args(["daemon", "stop", "--json"])
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .output()
+        .unwrap();
+    assert!(stop.status.success(), "stderr: {}", String::from_utf8_lossy(&stop.stderr));
+    let _ = reaper.join().unwrap();
+    assert!(!pid_file.exists() && !json_file.exists());
+}
+
+#[test]
 fn cli_launch_env_config_backups_and_disconnect_drift_flow() {
     let td = TempDir::new("launch");
     let xdg_cfg = td.0.join("xdg-cfg");

@@ -183,6 +183,13 @@ pub fn build_serve_spawn_spec(
         if arg == "--api-key" || arg.starts_with("--api-key=") {
             return Err("daemon: REFUSED: do not pass --api-key after '--' (kept off argv)".into());
         }
+        if arg == "--host" || arg.starts_with("--host=")
+            || arg == "-p" || arg == "--port" || arg.starts_with("--port=")
+        {
+            return Err(format!(
+                "daemon: REFUSED: pass '{arg}' before '--' so bind policy and state stay enforced"
+            ));
+        }
     }
     let mut args = vec![
         "serve".into(), "--metrics".into(), "--host".into(), host.into(), "--port".into(), port.to_string(),
@@ -486,7 +493,7 @@ fn parse_start_opts(args: &[String], usage_str: &str) -> StartOpts {
     o
 }
 
-fn run_start(args: &[String], usage_str: &str) {
+fn prepare_start(args: &[String], usage_str: &str) -> (StartOpts, ServeSpawnSpec) {
     let opts = parse_start_opts(args, usage_str);
     let resolved = config::load_resolved(&CliOverrides {
         host: opts.host.clone(),
@@ -498,6 +505,7 @@ fn run_start(args: &[String], usage_str: &str) {
     .unwrap_or_else(|e| fail(&e));
     let model_query = opts
         .model
+        .clone()
         .or(resolved.default_model)
         .unwrap_or_else(|| fail("no model specified (pass <model> or run `rustymetal models use`)"));
     let facts = preflight::probe();
@@ -518,30 +526,31 @@ fn run_start(args: &[String], usage_str: &str) {
         opts.allow_unauthenticated_bind,
     )
     .unwrap_or_else(|e| refuse(&e));
+    (opts, spec)
+}
 
-    let dir = state_dir();
-    if opts.dry_run {
-        if opts.as_json {
-            let doc = Json::Object(vec![
-                ("dry_run".into(), Json::Bool(true)),
-                ("host".into(), Json::String(spec.host)),
-                ("port".into(), Json::from_u64(u64::from(spec.port))),
-                ("model".into(), Json::String(spec.model)),
-                ("api_key_set".into(), Json::Bool(spec.api_key_set)),
-                ("state_dir".into(), Json::String(dir.display().to_string())),
-                ("args".into(), Json::Array(spec.args.into_iter().map(Json::String).collect())),
-            ]);
-            println!("{}", doc.to_json());
-        } else {
-            println!(
-                "daemon start (dry-run): http://{}:{} model={} api_key_set={} args={}",
-                spec.host, spec.port, spec.model, spec.api_key_set, spec.args.join(" ")
-            );
-        }
-        return;
+fn print_dry_run_plan(opts: &StartOpts, spec: &ServeSpawnSpec, dir: &Path) {
+    if opts.as_json {
+        let doc = Json::Object(vec![
+            ("dry_run".into(), Json::Bool(true)),
+            ("host".into(), Json::String(spec.host.clone())),
+            ("port".into(), Json::from_u64(u64::from(spec.port))),
+            ("model".into(), Json::String(spec.model.clone())),
+            ("api_key_set".into(), Json::Bool(spec.api_key_set)),
+            ("state_dir".into(), Json::String(dir.display().to_string())),
+            ("args".into(), Json::Array(spec.args.iter().cloned().map(Json::String).collect())),
+        ]);
+        println!("{}", doc.to_json());
+    } else {
+        println!(
+            "daemon start (dry-run): http://{}:{} model={} api_key_set={} args={}",
+            spec.host, spec.port, spec.model, spec.api_key_set, spec.args.join(" ")
+        );
     }
+}
 
-    match check_and_clean_state_with(&dir, host::pid_rusage, host::proc_name_for_pid) {
+fn spawn_prepared(opts: StartOpts, spec: ServeSpawnSpec, dir: &Path) {
+    match check_and_clean_state_with(dir, host::pid_rusage, host::proc_name_for_pid) {
         CheckedState::Running { state, .. } => {
             fail(&format!("already running (pid {} on {}:{})", state.pid, state.host, state.port));
         }
@@ -552,7 +561,7 @@ fn run_start(args: &[String], usage_str: &str) {
     }
 
     let exe = std::env::current_exe().unwrap_or_else(|e| fail(&format!("current_exe: {e}")));
-    let mut log_file = open_log_file(&dir).unwrap_or_else(|e| fail(&e));
+    let mut log_file = open_log_file(dir).unwrap_or_else(|e| fail(&e));
     let log_out = log_file.try_clone().unwrap_or_else(|e| fail(&format!("clone log: {e}")));
     let log_err = log_file.try_clone().unwrap_or_else(|e| fail(&format!("clone log: {e}")));
     let mut cmd = Command::new(&exe);
@@ -575,7 +584,11 @@ fn run_start(args: &[String], usage_str: &str) {
         pid, start_abstime: ru.start_abstime, host: spec.host, port: spec.port,
         model: spec.model, api_key_set: spec.api_key_set,
     };
-    write_state(&dir, &state).unwrap_or_else(|e| fail(&e));
+    if let Err(e) = write_state(dir, &state) {
+        let _ = child.kill();
+        let _ = child.wait();
+        fail(&e);
+    }
 
     if opts.as_json {
         let mut fields = vec![("started".into(), Json::Bool(true))];
@@ -588,6 +601,16 @@ fn run_start(args: &[String], usage_str: &str) {
             state.pid, state.host, state.port, dir.join("serve.log").display()
         );
     }
+}
+
+fn run_start(args: &[String], usage_str: &str) {
+    let (opts, spec) = prepare_start(args, usage_str);
+    let dir = state_dir();
+    if opts.dry_run {
+        print_dry_run_plan(&opts, &spec, &dir);
+        return;
+    }
+    spawn_prepared(opts, spec, &dir);
 }
 
 fn run_stop(args: &[String]) {
@@ -700,13 +723,19 @@ pub fn run_cli(args: Vec<String>) {
         "status" => if wants_help { println!("{STATUS_HELP}"); } else { run_status(rest); }
         "restart" => {
             if wants_help { println!("{RESTART_HELP}"); return; }
-            match stop_daemon_with(&state_dir(), Duration::from_millis(DEFAULT_STOP_TIMEOUT_MS), host::pid_rusage, host::proc_name_for_pid, host::signal_term_verified) {
+            let (opts, spec) = prepare_start(rest, RESTART_USAGE);
+            let dir = state_dir();
+            if opts.dry_run {
+                print_dry_run_plan(&opts, &spec, &dir);
+                return;
+            }
+            match stop_daemon_with(&dir, Duration::from_millis(DEFAULT_STOP_TIMEOUT_MS), host::pid_rusage, host::proc_name_for_pid, host::signal_term_verified) {
                 Ok(StopOutcome::Stopped { stale_note, .. } | StopOutcome::AlreadyStopped { stale_note }) => {
                     if let Some(n) = stale_note { eprintln!("{n}"); }
                 }
                 Err(e) => fail(&e),
             }
-            run_start(rest, RESTART_USAGE);
+            spawn_prepared(opts, spec, &dir);
         }
         "logs" => if wants_help { println!("{LOGS_HELP}"); } else { run_logs(rest); }
         _ => usage(USAGE),
