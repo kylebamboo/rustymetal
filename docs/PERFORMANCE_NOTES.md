@@ -192,6 +192,26 @@ A single one-ulp change of one weight element moves the decode distribution as m
 the Exact tier than the unfused one). There is no higher-precision Gemma path to use as a reference (`--f32-residual` leaves its logits
 bit-identical). The fusion stays; the floor of this measurement, not the fusion, is what is large.
 
+## Gemma 4 Fast decode Slice 1 kernels, December 2026
+
+Three `ExecMode::Fast` Gemma 4 decode kernels landed and are not yet measured on a model (Exact tier unchanged):
+
+- `t1_moe_gguf_q40_{qmv,act}_nr2_sg{2,4}_<dt>` (`msl/fast/moe_q40_t1.metal`, `moe/fast_dispatch.rs`): pair-interleaved
+  Q4_0 MoE decode, one lane per 32-element block with the non-cancelling `(q - 8)` order. Chosen for Q4_0, unbucketed
+  `rows < 32` (`FAST_GATHER_BUCKET_MIN_ROWS`), `K % 32 == 0`, `aux <= 1` and 16-byte-aligned contiguous activation
+  rows; any other shape falls back to the generic `t1_moe_gguf_qmv[_act]`.
+- `Prim::FastMoeCombineRmsNorm` / `t1_moe_combine_rms_norm_<dt>_<wt>`: folds `down_exps_scale`, `combine` and the
+  trailing `post_ffw_norm_2` into one 1024-thread-group-per-row dispatch (`e >= E` canonical quiet NaN).
+- `Prim::FastGemma4PostAttnNorms` / `t1_gemma4_post_attn_norms_<dt>_<wt>`: computes `u = x + post_attn_norm(yo)` once
+  and emits `(u, h_mlp, h2, F32 r_in)` with `inv_sqrt_d * router_scale` on the fly, replacing the earlier
+  `muse::norm_pair` call for MoE layers (dense Gemma 4 layers keep the pair).
+
+Both fused norms need a 1024-thread group pipeline, GPU, `D <= 4096` and at most `FAST_NORM_PAIR_MAX_ROWS` (16) rows;
+they run in single-slot and batched decode. Dispatch lock and `<= 3` ULP parity are pinned by
+`crates/rustymetal/tests/gemma4_fast_decode.rs`. In the Q6_K dense-tile work, `T1DeqTile<T1GgufQ6K, 64u>` halves the
+per-super-block dequant bytes of the four `BK = 64` T1 tile callers (530 -> 210 B/SB, 0 global loads on the second
+half, 0-ULP identical tiles), and `t1_gguf_q6k_*` decode reports `kernelRegisterSpill = 0` under `spillcheck`.
+
 ## Qwen4 prefill (Qwen3.5-35B-A3B-style hybrid), December 2026
 
 The matrix's Qwen4 prefill cell (703 tok/s at 512, ratio 0.43) was not a kernel problem on its first run: that

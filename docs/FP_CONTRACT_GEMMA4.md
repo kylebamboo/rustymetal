@@ -12,7 +12,12 @@ Gemma 4 has no shader file of its own, but it added code to shared ones: the T2 
 `Prim::GatherGgufGeglu` runs `rx_geglu_f32` (§1) inside the fused gate + up kernels of
 `gguf_moe.metal`, and the T1 (`ExecMode::Fast`) GGUF MoE tiles in `fast/gguf_mm_t1.metal` have a GeGLU
 epilogue. Under `ExecMode::Fast`, `fast/flash_attn_t1.metal` and `fast/flash_attn_wide_t1.metal` (prefill) and the split-K decode kernels
-also run the `d = 512` global layers (§2.3).
+also run the `d = 512` global layers (§2.3). Gemma 4 decode in the Fast tier also takes fused T1 kernels that are not
+0-ULP against the CPU definition below (Exact tier keeps every one of them off): `t1_moe_gguf_q40_{qmv,act}` for Q4_0
+MoE experts (`msl/fast/moe_q40_t1.metal`; one lane per 32-element block, `d * sum((q - 8) * x)` order),
+`Prim::FastMoeCombineRmsNorm` (folds `down_exps_scale`, `combine` and `post_ffw_norm_2`; `e >= E` yields a canonical
+quiet NaN) and `Prim::FastGemma4PostAttnNorms` (computes `u`, `h_mlp`, `h2` and the `f32` router input in one dispatch);
+the numerics of these fusions are in [MUSE_DECODE_FUSION.md](MUSE_DECODE_FUSION.md) and are not a T2 guarantee.
 
 ---
 
