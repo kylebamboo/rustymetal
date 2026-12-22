@@ -87,9 +87,9 @@ the OS needs the memory.
 | `--prefetch` | after opening a GGUF, `madvise(MADV_WILLNEED)` over all of its tensor data: the kernel reads the file into the page cache in the background, sequentially. Advisory, never waits; it evicts other cached files if the weights do not fit |
 | `--no-mmap` | read each weight file into page-aligned anonymous memory instead of mapping it (`rustymetal::set_map_weight_files(false)`); the image is the loaders' only source (the file is not mapped at all), every tensor is copied or repacked out of it as the load did before tensors were used in place, and the image is freed when loading ends: nothing reads the file afterwards, the steady memory is the weights, the load peaks near twice the file (Qwen3-8B Q4_K_M: 4.7 GiB owned afterwards, footprint peak 10.5 GB). The Qwen4 `per_layer_token_embd.weight` (the ~20 GiB `Q8_0` PLE table) is slice-read the same way — only the table's own `[offset, offset + table_bytes)` bytes are read, never the whole shard, into an owned buffer with stored offset 0, so it costs one table in anonymous memory, not the shard |
 
-`--prefetch` does not pin the PLE shard's table: `Gguf::prefetch_weights` skips `per_layer_token_embd.weight` itself
-(the PLE warmup gate, below, is the sole authority for its residency) and advises only the parts of that shard that
-surround the tensor; every other shard is prefetched whole.
+`--prefetch` does not pin the PLE shard's table: `Gguf::prefetch_weights` skips every `per_layer_token_embd.*` range
+(e.g. `per_layer_token_embd.weight`, `per_layer_token_embd.scale`; the PLE warmup gate below is the sole authority for
+their residency) and advises only the parts of that shard around the table — every other shard is prefetched whole.
 
 Metadata-only opens (`Gguf::open_header_only`: the router's memory estimates, the encoder architecture sniff) map the file and touch only the header whatever these flags say, so a router config of many GGUFs reads and prefetches only the models it loads. Both flags are on `rustymetal generate`, `rustymetal serve` (single model, router and `--models-config`) and `rustymetal eval-ppl`;
 `rustymetal::set_prefetch_weight_files` / `set_map_weight_files` are the library switches.
