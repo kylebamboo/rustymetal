@@ -161,6 +161,25 @@ fn probe_raii_unwind_refusals_parity_and_plan_cache_invariance() {
             let ca: Vec<u64> = a.contrast_mean.iter().map(|x| x.to_bits()).collect();
             let cb: Vec<u64> = b.contrast_mean.iter().map(|x| x.to_bits()).collect();
             assert_eq!(ca, cb, "slot {} contrast Fast != Exact for T={}", a.slot_il, toks.len());
+            let oa: Vec<u64> = a.pre_o_mean.as_ref().unwrap().iter().map(|x| x.to_bits()).collect();
+            let ob: Vec<u64> = b.pre_o_mean.as_ref().unwrap().iter().map(|x| x.to_bits()).collect();
+            assert_eq!(oa, ob, "slot {} pre_o_mean Fast != Exact for T={}", a.slot_il, toks.len());
+            let ra: Vec<Vec<(u16, u32)>> = a
+                .router_sparse
+                .iter()
+                .map(|r| r.iter().map(|&(i, w)| (i, w.to_bits())).collect())
+                .collect();
+            let rb: Vec<Vec<(u16, u32)>> = b
+                .router_sparse
+                .iter()
+                .map(|r| r.iter().map(|&(i, w)| (i, w.to_bits())).collect())
+                .collect();
+            assert_eq!(
+                ra, rb,
+                "slot {} router_sparse Fast != Exact for T={}",
+                a.slot_il,
+                toks.len()
+            );
         }
     }
 

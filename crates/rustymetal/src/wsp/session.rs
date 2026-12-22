@@ -53,6 +53,11 @@ struct SnapshotFrame {
     unique_edited_added: Vec<(TargetKey, usize, u64)>,
 }
 
+struct Inkling2LayerGains {
+    attn: Option<Vec<f64>>,
+    ffn: Option<Vec<f64>>,
+}
+
 /// Lifetime-free transactional weight-editing session (`docs/FP_CONTRACT_WSP.md`).
 ///
 /// Holds no borrow of [`LlamaModel`] so Rust callers and C ABI `'static` registries share one type.
@@ -69,6 +74,9 @@ pub struct WeightEditSession {
     pub(crate) total_model_params: u64,
     protected_ffn_basis: BTreeMap<usize, Vec<Vec<f64>>>,
     committed_basis: BTreeMap<(usize, TensorTarget), Vec<Vec<f64>>>,
+    /// Per-layer Inkling 2 static shortconv diagonal gains `(attn, ffn)` where
+    /// `g[c] = 1.0_f64 + f64::from(tap_last[c])` for pullback-space MGS (`None` on non-Inkling-2).
+    inkling2_gains: Option<Vec<Inkling2LayerGains>>,
 }
 
 impl WeightEditSession {
@@ -94,6 +102,29 @@ impl WeightEditSession {
         } else {
             report::MoeTensorLayout::FusedV5
         };
+        let inkling2_gains = if let Some(ink) = &model.inkling2 {
+            let d_model = model.config.hidden_size;
+            let read_gain = |taps: &[crate::Array]| -> Result<Option<Vec<f64>>> {
+                let Some(last) = taps.last() else {
+                    return Ok(None);
+                };
+                let vals = last.try_astype(crate::Dtype::F32)?.to_vec()?;
+                if vals.len() != d_model {
+                    return Ok(None);
+                }
+                Ok(Some(vals.into_iter().map(|t| 1.0_f64 + f64::from(t)).collect()))
+            };
+            let mut per_layer = Vec::with_capacity(ink.layers.len());
+            for il in &ink.layers {
+                per_layer.push(Inkling2LayerGains {
+                    attn: read_gain(&il.attn_post_conv.taps)?,
+                    ffn: read_gain(&il.ffn_post_conv.taps)?,
+                });
+            }
+            Some(per_layer)
+        } else {
+            None
+        };
         Ok(Self {
             fingerprint: ModelFingerprint::of(model),
             collinearity_floor,
@@ -106,6 +137,7 @@ impl WeightEditSession {
             total_model_params: count_model_params(model),
             protected_ffn_basis: BTreeMap::new(),
             committed_basis: BTreeMap::new(),
+            inkling2_gains,
         })
     }
 

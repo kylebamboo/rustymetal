@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Zero-`unsafe` APFS CoW GGUF float-patch exporter (`docs/FP_CONTRACT_WSP.md` §9.5).
 //!
 //! Clones a single-file base `.gguf` into a staged `.partial` file in `out_gguf`'s parent
@@ -244,6 +245,8 @@ where
     C: FnMut(&File, &File, &CStr) -> std::io::Result<()>,
     H: FnMut(&Path) -> Result<()>,
 {
+    session.verify_model(model)?;
+
     // 1. Canonicalize `base_gguf` & resolve `out_gguf` (MAX_LINKS = 32); refuse dir / in-place.
     let base_canon = std::fs::canonicalize(base_gguf)
         .map_err(|e| Error::Io(format!("{}: {e}", base_gguf.display())))?;
@@ -524,6 +527,13 @@ where
     if same_file(&base_md, &fmd) {
         return Err(Error::Io(format!(
             "{}: staged partial aliases base GGUF",
+            staged.display()
+        )));
+    }
+    if (fmd.dev(), fmd.ino()) != (guard.dev, guard.ino) {
+        guard.disarm();
+        return Err(Error::Io(format!(
+            "{}: partial replaced; output unchanged",
             staged.display()
         )));
     }

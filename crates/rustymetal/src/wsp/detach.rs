@@ -261,11 +261,10 @@ fn account_linear_quant(
     match lin {
         Linear::Dense { .. } => {}
         Linear::Gguf { w, .. } => {
-            let planes = w.distinct_planes();
-            let key = planes.first().map_or(0, |a| a.ptr_id() as usize);
-            for a in planes {
+            for a in w.distinct_planes() {
                 skip_ids.insert(a.ptr_id() as usize);
             }
+            let key = w.logical_ptr_id();
             if key != 0 && seen_logical.insert(key) {
                 *logical_quant = logical_quant.saturating_add(shape_product_u64(w.shape()));
             }
@@ -316,11 +315,10 @@ fn account_experts_quant(
     match ex {
         Experts::Dense { .. } => {}
         Experts::Gguf { w } => {
-            let planes = w.distinct_planes();
-            let key = planes.first().map_or(0, |a| a.ptr_id() as usize);
-            for a in planes {
+            for a in w.distinct_planes() {
                 skip_ids.insert(a.ptr_id() as usize);
             }
+            let key = w.logical_ptr_id();
             if key != 0 && seen_logical.insert(key) {
                 *logical_quant = logical_quant.saturating_add(shape_product_u64(w.shape()));
             }
@@ -432,4 +430,44 @@ pub(crate) fn count_model_params(model: &LlamaModel) -> u64 {
         }
     }
     total.saturating_add(logical_quant)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::Device;
+    use crate::gguf_quant::{GgufFormat, GgufWeight};
+
+    #[test]
+    fn account_experts_quant_counts_both_halves_of_split_expert_rows() {
+        let (e, im, d) = (4usize, 8usize, 256usize);
+        let raw_len = GgufFormat::Q4K.raw_len(e * 2 * im, d).unwrap();
+        let fused =
+            GgufWeight::from_blocks(&vec![0u8; raw_len], GgufFormat::Q4K, &[e, 2 * im, d], Device::Cpu)
+                .unwrap();
+        let mut parts = fused.try_split_expert_rows(&[im, im]).unwrap();
+        let up = parts.pop().unwrap();
+        let gate = parts.pop().unwrap();
+
+        // Both split halves share the underlying qs storage plane, but have distinct logical_ptr_id().
+        assert_eq!(gate.distinct_planes()[0].ptr_id(), up.distinct_planes()[0].ptr_id());
+        assert_ne!(gate.logical_ptr_id(), up.logical_ptr_id());
+
+        let mut skip_ids = HashSet::new();
+        let mut seen_logical = HashSet::new();
+        let mut logical_quant = 0u64;
+        account_experts_quant(&Experts::Gguf { w: gate }, &mut skip_ids, &mut seen_logical, &mut logical_quant);
+        account_experts_quant(&Experts::Gguf { w: up }, &mut skip_ids, &mut seen_logical, &mut logical_quant);
+
+        assert_eq!(
+            logical_quant,
+            (2 * e * im * d) as u64,
+            "both gate and up split expert views must be counted"
+        );
+        assert!(
+            skip_ids.contains(&(fused.distinct_planes()[0].ptr_id() as usize)),
+            "shared packed qs plane must stay in skip_ids"
+        );
+    }
 }

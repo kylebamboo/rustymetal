@@ -318,6 +318,12 @@ impl GgufWeight {
         v
     }
 
+    /// Unique logical node id distinguishing split expert views (`try_split_expert_rows` halves
+    /// share `self.qs` storage but hold distinct `qs3` view nodes).
+    pub(crate) fn logical_ptr_id(&self) -> usize {
+        self.rows_view().map_or(self.qs.ptr_id(), |v| v.qs3.ptr_id()) as usize
+    }
+
     /// The same weight with subsequent ops on `device` (no copy).
     pub fn on(&self, device: Device) -> GgufWeight {
         let mut w = GgufWeight::new(self.format, self.shape.to_vec(), self.qs.on(device), self.meta.on(device));

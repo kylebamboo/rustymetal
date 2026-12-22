@@ -111,6 +111,24 @@ pub fn physical_num_layers(model: &LlamaModel) -> usize {
         .map_or(model.layers.len(), |ink| ink.layers.len())
 }
 
+/// Choose the default physical target layer (`num_layers / 2`, or on heterogeneous Inkling 2
+/// `--target moe` the `Experts::Dense` layer closest to `num_layers / 2`).
+pub fn select_target_layer(model: &LlamaModel, eff_target: TargetKind) -> usize {
+    let mid = physical_num_layers(model) / 2;
+    if eff_target == TargetKind::Moe
+        && let Some(ink) = &model.inkling2
+        && let Some((best, _)) = ink
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| matches!(l.moe.down, rustymetal::moe::Experts::Dense { .. }))
+            .min_by_key(|&(ip, _)| (ip.abs_diff(mid), ip))
+    {
+        return best;
+    }
+    mid
+}
+
 pub fn effective_vocab_size(model: &LlamaModel) -> usize {
     model
         .inkling2

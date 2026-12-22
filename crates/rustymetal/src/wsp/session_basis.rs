@@ -97,7 +97,7 @@ impl ModelFingerprint {
 }
 
 impl WeightEditSession {
-    pub(super) fn verify_model(&self, model: &LlamaModel) -> Result<()> {
+    pub(crate) fn verify_model(&self, model: &LlamaModel) -> Result<()> {
         check_wsp_supported(model)?;
         if !self.fingerprint.matches(model) {
             return Err(Error::InvalidArgument(
@@ -193,15 +193,24 @@ impl WeightEditSession {
         Ok(())
     }
 
-    /// Read-only prospective two-pass Modified Gram-Schmidt projection of `d_raw` against both
-    /// layer-level protected directions and tensor-level committed directions. Never mutates
-    /// basis state, so grid searches over `alpha` never orthogonalize against earlier trials.
-    pub fn project_candidate(
+    fn inkling2_gain(&self, layer: usize, target: TensorTarget) -> Option<&[f64]> {
+        let gains = self.inkling2_gains.as_ref()?.get(layer)?;
+        match target {
+            TensorTarget::AttnOut => gains.attn.as_deref(),
+            TensorTarget::SharedDown | TensorTarget::ExpertDown(_) => gains.ffn.as_deref(),
+        }
+    }
+
+    /// Core prospective two-pass MGS returning `(returned_euclidean_unit, optional_g_unit_for_commit)`.
+    /// On Inkling 2 with cached diagonal shortconv gain `g`, runs MGS under the `g^2`-weighted
+    /// inner product `g_dot(a, b, g) = sum((g[i] * a[i]) * (g[i] * b[i]))` so `d_prot^T (g * u_hat) = 0`
+    /// and sequential `u_1^T u_2 = 0` hold after `effective_dir_f64` pulls the returned residual vector once.
+    fn project_candidate_inner(
         &self,
         layer: usize,
         target: TensorTarget,
         d_raw: &[f64],
-    ) -> Result<Vec<f64>> {
+    ) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
         if layer >= self.fingerprint.num_layers {
             return Err(Error::InvalidArgument(format!(
                 "layer {layer} out of range for model with {} layers",
@@ -209,6 +218,104 @@ impl WeightEditSession {
             )));
         }
         self.check_basis_dim(layer, Some(target), d_raw.len())?;
+
+        if let Some(g) = self.inkling2_gain(layer, target)
+            && g.len() == d_raw.len()
+        {
+            let g_dot = |a: &[f64], b: &[f64]| -> f64 {
+                let mut s = 0.0_f64;
+                for ((&x, &y), &gi) in a.iter().zip(b.iter()).zip(g.iter()) {
+                    s += (gi * x) * (gi * y);
+                }
+                s
+            };
+            let g_norm = |v: &[f64]| -> f64 {
+                let scaled: Vec<f64> = v.iter().zip(g.iter()).map(|(&x, &gi)| gi * x).collect();
+                norm_f64(&scaled)
+            };
+
+            let raw_g_norm = g_norm(d_raw);
+            if !raw_g_norm.is_finite() || raw_g_norm == 0.0 {
+                return Err(Error::InvalidArgument(
+                    "project_candidate: direction must be finite and non-zero".into(),
+                ));
+            }
+
+            // Orthonormalize protected_ffn_basis[layer] in g-norm on the fly (skipping zero g-norm).
+            let mut q_prot: Vec<Vec<f64>> = Vec::new();
+            if let Some(prot) = self.protected_ffn_basis.get(&layer) {
+                for b in prot {
+                    let mut q: Vec<f64> =
+                        b.iter().zip(g.iter()).map(|(&x, &gi)| if gi == 0.0 { 0.0 } else { x }).collect();
+                    for _pass in 0..2 {
+                        for prev in &q_prot {
+                            let c = g_dot(&q, prev);
+                            for (qi, &pi) in q.iter_mut().zip(prev.iter()) {
+                                *qi -= c * pi;
+                            }
+                        }
+                    }
+                    for (qi, &gi) in q.iter_mut().zip(g.iter()) {
+                        if gi == 0.0 {
+                            *qi = 0.0;
+                        }
+                    }
+                    let qn = g_norm(&q);
+                    if qn > 0.0 && qn.is_finite() {
+                        for x in &mut q {
+                            *x /= qn;
+                        }
+                        q_prot.push(q);
+                    }
+                }
+            }
+
+            let mut v: Vec<f64> = d_raw
+                .iter()
+                .zip(g.iter())
+                .map(|(&x, &gi)| if gi == 0.0 { 0.0 } else { x })
+                .collect();
+            for _pass in 0..2 {
+                for b in &q_prot {
+                    let c = g_dot(&v, b);
+                    for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                        *vi -= c * bi;
+                    }
+                }
+                if let Some(comm) = self.committed_basis.get(&(layer, target)) {
+                    for b in comm {
+                        let c = g_dot(&v, b);
+                        for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                            *vi -= c * bi;
+                        }
+                    }
+                }
+                for (vi, &gi) in v.iter_mut().zip(g.iter()) {
+                    if gi == 0.0 {
+                        *vi = 0.0;
+                    }
+                }
+            }
+
+            let perp_g_norm = g_norm(&v);
+            let ratio = perp_g_norm / raw_g_norm;
+            if !ratio.is_finite() || ratio < self.collinearity_floor {
+                return Err(Error::InvalidArgument(format!(
+                    "collinear with basis: residual_ratio = {ratio:.6} < floor {:.6}",
+                    self.collinearity_floor
+                )));
+            }
+            let g_unit: Vec<f64> = v.iter().map(|&x| x / perp_g_norm).collect();
+            let euclid_norm = norm_f64(&v);
+            if !euclid_norm.is_finite() || euclid_norm == 0.0 {
+                return Err(Error::InvalidArgument(
+                    "project_candidate: direction must be finite and non-zero".into(),
+                ));
+            }
+            let ret: Vec<f64> = v.iter().map(|&x| x / euclid_norm).collect();
+            return Ok((ret, Some(g_unit)));
+        }
+
         let raw_norm = norm_f64(d_raw);
         if !raw_norm.is_finite() || raw_norm == 0.0 {
             return Err(Error::InvalidArgument(
@@ -245,7 +352,19 @@ impl WeightEditSession {
         for x in &mut v {
             *x /= perp_norm;
         }
-        Ok(v)
+        Ok((v, None))
+    }
+
+    /// Read-only prospective two-pass Modified Gram-Schmidt projection of `d_raw` against both
+    /// layer-level protected directions and tensor-level committed directions. Never mutates
+    /// basis state, so grid searches over `alpha` never orthogonalize against earlier trials.
+    pub fn project_candidate(
+        &self,
+        layer: usize,
+        target: TensorTarget,
+        d_raw: &[f64],
+    ) -> Result<Vec<f64>> {
+        self.project_candidate_inner(layer, target, d_raw).map(|(ret, _)| ret)
     }
 
     /// Commit a winning unit direction to `(layer, target)`'s orthogonal basis (unwound in LIFO
@@ -256,11 +375,12 @@ impl WeightEditSession {
         target: TensorTarget,
         d_raw: &[f64],
     ) -> Result<Vec<f64>> {
-        let unit_perp = self.project_candidate(layer, target, d_raw)?;
+        let (unit_perp, g_unit) = self.project_candidate_inner(layer, target, d_raw)?;
+        let stored = g_unit.unwrap_or_else(|| unit_perp.clone());
         self.committed_basis
             .entry((layer, target))
             .or_default()
-            .push(unit_perp.clone());
+            .push(stored);
         if let Some(frame) = self.frames.last_mut() {
             frame.committed_dirs_pushed.push((layer, target));
         }
