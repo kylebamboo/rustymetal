@@ -233,4 +233,30 @@ fn low_mem_multi_shard_bf16_gemma4_ple_kvshare_window_barrier_and_zero_owned_byt
         assert_eq!(alloc::owned_bytes(), owned0, "{dev:?}: owned bytes held after drop");
     }
     assert_eq!(per_dev[0], per_dev[1], "low-mem PLE/KV-share Gemma 4 logits GPU != CPU");
+
+    // `--no-mmap`: `SafeTensors::raw_bytes` / `get` and `LlamaModel::load` on the PLE barrier shard
+    // must read the exact non-zero PLE bytes (never zeroed hole bytes) and match mapped 0-ULP.
+    struct MapGuard;
+    impl Drop for MapGuard {
+        fn drop(&mut self) {
+            rustymetal::set_map_weight_files(true);
+        }
+    }
+    let ple_key = "model.language_model.embed_tokens_per_layer.weight";
+    let mapped_st = rustymetal::safetensors::SafeTensors::open(tmp.join(f1), Device::Cpu).unwrap();
+    let want_ple_raw = mapped_st.raw_bytes(ple_key).unwrap();
+    let want_ple_bits = mapped_st.get(ple_key).unwrap().to_bits().unwrap();
+    assert!(want_ple_raw.iter().any(|&b| b != 0));
+    drop(mapped_st);
+    let _mg = MapGuard;
+    rustymetal::set_map_weight_files(false);
+    let unmapped_st = rustymetal::safetensors::SafeTensors::open(tmp.join(f1), Device::Cpu).unwrap();
+    assert!(!unmapped_st.is_mapped());
+    assert_eq!(unmapped_st.raw_bytes(ple_key).unwrap(), want_ple_raw);
+    assert_eq!(unmapped_st.get(ple_key).unwrap().to_bits().unwrap(), want_ple_bits);
+    drop(unmapped_st);
+    let m_nommap = LlamaModel::load(&tmp, Device::Gpu).unwrap();
+    assert_eq!(m_nommap.host_only_ple_owned_bytes(), ple_raw_bytes);
+    let nommap_logits = m_nommap.logits_from_hidden(&m_nommap.hidden_states(&g4st::TOKENS).unwrap()).unwrap();
+    assert_eq!(arr_bits(&nommap_logits), per_dev[0], "--no-mmap PLE/KV-share logits != mapped");
 }
