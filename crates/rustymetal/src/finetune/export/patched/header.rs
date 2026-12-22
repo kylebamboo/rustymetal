@@ -532,6 +532,69 @@ pub(crate) fn read_patched_source_tensor_names(src_dir: &Path) -> Result<HashSet
     Ok(names)
 }
 
+/// Look up the on-disk safetensors dtype string (e.g. `"BF16"`, `"F16"`, `"F32"`) of a single
+/// `tensor_name` in `src_dir` by reading only `model.safetensors.index.json` (when present) and
+/// the single owning shard's JSON header (`File::read_exact`, zero `Weights::open_dir`, zero
+/// Metal buffers or file mappings, `--no-mmap` safe). Returns `Ok(None)` if `tensor_name` is not
+/// present in the index or shard headers.
+pub(crate) fn read_patched_source_tensor_dtype(
+    src_dir: &Path,
+    tensor_name: &str,
+) -> Result<Option<String>> {
+    if !src_dir.is_dir() {
+        return Err(Error::InvalidArgument(format!(
+            "{} is not a model directory",
+            src_dir.display()
+        )));
+    }
+    let index_path = src_dir.join(INDEX_FILE);
+    if index_path.exists() {
+        let raw = std::fs::read(&index_path)
+            .map_err(|e| Error::Io(format!("{}: {e}", index_path.display())))?;
+        let j = json::parse_bytes(&raw)?;
+        let map_obj = j
+            .get("weight_map")
+            .and_then(Json::as_object)
+            .ok_or_else(|| Error::Format("index without weight_map".into()))?;
+        let Some((_, fval)) = map_obj.iter().rfind(|(tname, _)| tname == tensor_name) else {
+            return Ok(None);
+        };
+        let shard_fname = fval
+            .as_str()
+            .ok_or_else(|| Error::Format("weight_map value".into()))?;
+        if bad_weight_map_shard_name(shard_fname) {
+            return Err(Error::Format(format!("weight_map file name {shard_fname:?}")));
+        }
+        let shard_path = src_dir.join(shard_fname);
+        if !shard_path.is_file() {
+            return Err(Error::Io(format!("{}: missing source shard", shard_path.display())));
+        }
+        let hdr = parse_shard_header(&shard_path)?;
+        return Ok(hdr.by_name.get(tensor_name).map(|&i| hdr.tensors[i].dtype.clone()));
+    }
+
+    let mut shard_paths = if src_dir.join("model.safetensors").exists() {
+        vec![src_dir.join("model.safetensors")]
+    } else {
+        std::fs::read_dir(src_dir)
+            .map_err(|e| Error::Io(format!("{}: {e}", src_dir.display())))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                is_weight_file(n)
+            })
+            .collect()
+    };
+    shard_paths.sort();
+    for sp in &shard_paths {
+        let hdr = parse_shard_header(sp)?;
+        if let Some(&i) = hdr.by_name.get(tensor_name) {
+            return Ok(Some(hdr.tensors[i].dtype.clone()));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn check_out_dir_no_extra_tensors(
     out_dir: &Path,
     src_names: &HashSet<String>,
