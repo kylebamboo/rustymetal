@@ -6,7 +6,7 @@ models in one process: [SERVE_ROUTER.md](SERVE_ROUTER.md). KV persistence and co
 
 ## Overview & flags
 
-**`rustymetal serve`** (alias `server`; `examples/serve/main.rs`, `rustymetal::serve`) runs a zero-crate multi-slot OpenAI-, Anthropic-, Ollama-, & `llama-server`-compatible HTTP/SSE/NDJSON daemon sharing one `mmap`ed model in unified memory across `--slots N|auto` (`-np N`, default `2`; `auto` = min of RAM, split-K `32 / (1 + mtp_k)` and batch caps, logged at startup; up to `16` slots per batched decode pass with continuous piggyback prefill+decode) cooperative KV caches. Features:
+**`rustymetal serve`** (alias `server`; `examples/serve/main.rs`, `rustymetal::serve`) runs a zero-crate multi-slot OpenAI-, Anthropic-, Ollama-, & `llama-server`-compatible HTTP/SSE/NDJSON daemon sharing one `mmap`ed model in unified memory across `--slots N|auto` (`-np N`, default `2`; `auto` = min of RAM, split-K `32 / (1 + mtp_k)` and batch caps, logged at startup; up to `16` slots per batched decode pass with continuous piggyback prefill+decode) cooperative KV caches. A Gemma 4 PLE / KV-sharing model (`E4B` / `E2B`) requires `--slots 1` in this build (batched shared-KV decode is not supported yet; `--slots auto` resolves to 1, and an explicit `--slots > 1` is refused with `Error::Unsupported`). Features:
 
 - adaptive `--profile auto|interactive|batch` (default `auto`: architecture-aware MoE/dense floor, queue/saturation ramp, and startup memory-headroom cap) + `--coop-prefill-chunk N` override
 - default-on pure-Rust Jinja2 `tokenizer.chat_template` rendering (`--jinja` / `--no-jinja`, `--chat-template`, `--chat-template-file`, `--chat-template-kwargs`)

@@ -23,6 +23,8 @@ rustymetal imatrix -f calib.txt -o imatrix.gguf --chunks 100 ./merged-model
 | `--no-add-special` | Off (prepends BOS) | Flag | `tok.encode(&text, false)` | Skip leading BOS if your corpus already embeds document delimiters. |
 | `--f32-residual` / `--adapter` / `--cpu` | Off / `None` / `Gpu` | Same as `generate` | `GgufLoadOptions` / `LoraAdapter` / `Device::Cpu` | Optional `f32` GGUF residual, unmerged LoRA calibration, or byte-identical CPU check. |
 
+Gemma 4 PLE / shared-KV models (`E4B` / `E2B`) are refused by `imatrix` in this build (`Error::Unsupported`, deferred to Slice 2; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5 R15).
+
 ### 1.2 `rustymetal quantize` — HF -> GGUF conversion & `llama-quantize`-identical quantiser
 
 The reference is Homebrew `llama-quantize` 1.2.0 (build 13368, `7b923e60a`, ggml 1.3.0). As it does, the quantiser writes every tensor info with 4 dimensions padded with 1s ([QUANTIZE.md](QUANTIZE.md)).

@@ -99,7 +99,21 @@ When a **safetensors** file cannot be mapped (unpadded header, as MLX writes; no
 ## The PLE table (`per_layer_token_embd.weight`)
 
 The Qwen4 PLE table is a `Q8_0` `[rows, head_dim]` table of ~160M rows (~20.3 GiB) that `PleTable` opens
-directly from its shard (`qwen4/ple.rs`), not through the mapped weight windows above:
+directly from its shard (`qwen4/ple.rs`), not through the mapped weight windows above. Gemma 4 `E4B` / `E2B`
+checkpoints carry the same kind of host-only table (`embed_tokens_per_layer.weight` in safetensors,
+`per_layer_token_embd.weight` in GGUF — `5.250 GiB` on `E4B`, `4.375 GiB` on `E2B`), opened through
+`crate::ple::PleTable` ([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §2.4, §3.5):
+
+- **Window barriers.** The Gemma 4 PLE table is registered as a host-only **barrier** in `filemap::plan_windows`:
+  its interior pages `[align_up(b), align_down(e))` are carved out of the Metal `Storage::from_mapped_file`
+  windows (the mapping bytes are read by the host only), so the table adds `0 B` of Metal `MTLBuffer` allocation
+  and stays demand-paged on the host via `ReadOnlyMap`. A `FileImage::slice` wholly inside a barrier resolves
+  from the barrier's own bytes; a partial overlap fails closed (`Error::Internal`).
+- **Unmapped barriers.** With `--no-mmap` (or when no read-only map is available) the barrier span is read once
+  into an owned `Arc<Box<[u8]>>` clone handed to `PleTable` (`PleSource::Owned`), never copied twice; when the
+  map exists but mmap is requested and unavailable, `PleTable` prints
+  `warning: {path}: PLE table mmap unavailable; reading {bytes} bytes into host memory` (W1) and reads the table
+  slice once into host memory.
 
 - **Range checked first.** The row and table byte ranges (`rows * row_bytes`, `offset + table_bytes`) are
   computed and validated against the file size before any allocation or mapping, so a table that runs past

@@ -102,7 +102,13 @@ previously attached `modules_to_save` base weights and installs the new saved we
 `LoraAdapter::detach_from(&mut model)` to detach and restore the base model cleanly. Plain
 `LoraAdapter::load(dir, &model)` refuses adapters with `modules_to_save`. `embed_tokens`, tied or
 quantised `lm_head`, and norms on Qwen3.5 / Qwen3.5-MoE hybrids, Qwen4, Muse-Glimmer and Gemma 4
-are refused (`Unsupported`), so `--train-norms` fails on those models.
+are refused (`Unsupported`), so `--train-norms` fails on those models. On a Gemma 4 PLE model
+(`hidden_size_per_layer_input > 0`), PLE projections (`per_layer_model_projection`,
+`per_layer_input_gate`, `per_layer_projection`, …) are refused as LoRA `target_modules`
+(**R14**), and `merge_into(..., Some(target_dtype))` is refused (same-dtype
+`merge_into(..., None)` is supported on dense float PLE models); the shared-KV layers' `k_proj` /
+`v_proj` do not exist (`q_proj` / `o_proj` and the dense MLP still take adapters)
+([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5).
 
 ## Batches and gradient accumulation
 
