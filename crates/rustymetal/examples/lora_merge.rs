@@ -6,7 +6,8 @@
 //! cargo run --release -p rustymetal --example lora_merge -- [--cpu] [--dtype bf16|f16|f32]
 //!     --adapter <adapter-dir> --out <merged-model-dir> <base-model-dir>
 
-use rustymetal::lora::{LoraAdapter, parse_merge_dtype, save_merged_checkpoint};
+use rustymetal::finetune::PatchOpts;
+use rustymetal::lora::{LoraAdapter, parse_merge_dtype, save_merged_checkpoint_with_opts};
 use rustymetal::nn::LlamaModel;
 use rustymetal::{Device, Dtype, Error, Result};
 use std::path::Path;
@@ -23,6 +24,7 @@ options:
   --adapter DIR    Adapter directory (plain LoRA, rslora, modules_to_save, 3-D switch_mlp or 2-D PEFT MoE)
   --out DIR        Output standalone Hugging Face safetensors directory (crash-safe atomic commit)
   --dtype DTYPE    Optional output float conversion: bf16 | f16 | f32 (default: preserve base dtype)
+  --copy-shards    Copy untouched safetensors shards instead of symlinking them
   --cpu            Run merge on CPU reference stream (bit-identical to GPU)
   -h, --help       Print this help and exit
 
@@ -31,7 +33,7 @@ example:
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lora_merge [--cpu] [--dtype bf16|f16|f32] [--base <base-model-dir>] --adapter <adapter-dir> --out <merged-model-dir> [<base-model-dir>]"
+        "usage: lora_merge [--cpu] [--copy-shards] [--dtype bf16|f16|f32] [--base <base-model-dir>] --adapter <adapter-dir> --out <merged-model-dir> [<base-model-dir>]"
     );
     std::process::exit(2)
 }
@@ -43,6 +45,7 @@ fn main() -> Result<()> {
 
 pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut cpu = false;
+    let mut copy_shards = false;
     let mut target_dtype: Option<Dtype> = None;
     let mut adapter_dir: Option<String> = None;
     let mut out_dir: Option<String> = None;
@@ -58,6 +61,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         };
         match a.as_str() {
             "--cpu" => cpu = true,
+            "--copy-shards" => copy_shards = true,
             "--dtype" => target_dtype = Some(parse_merge_dtype(&val("bf16, f16, or f32"))?),
             "--base" => {
                 if base_dir.is_some() {
@@ -106,7 +110,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         model.config.num_layers
     );
     let t1 = Instant::now();
-    let shards = save_merged_checkpoint(&mut model, &adapter, base_path, &out_dir, target_dtype)?;
+    let shards = save_merged_checkpoint_with_opts(
+        &mut model,
+        &adapter,
+        base_path,
+        &out_dir,
+        target_dtype,
+        &PatchOpts { copy_shards },
+    )?;
     eprintln!(
         "merged and exported {} shard(s) to {out_dir} in {:.2?} (output base: {})",
         shards.len(),

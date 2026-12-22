@@ -92,3 +92,97 @@ fn stale_shard_cleanup_is_best_effort() {
     assert!(keep.exists() && !d.join("model-old.safetensors").exists() && d.join("model-dir.safetensors").exists());
     cleanup_stale_shards(&d.join("missing"), &[]);
 }
+
+#[test]
+fn staged_guard_cleans_tmp_files_and_symlinks_on_error_and_panic_and_midwrite_eof() {
+    use super::patched::{StagedGuard, cleanup_stale_shards_patched, open_staged_file, stage_symlink_with};
+
+    let d = tmp("staged-guard");
+    let target_file = d.join("real.bin");
+    std::fs::write(&target_file, b"abc").unwrap();
+
+    // 1. Early Err unwinds staged `.rxst-*.tmp` regular file and symlink.
+    let res: Result<()> = (|| {
+        let mut g = StagedGuard::new();
+        let (f_tmp, _) = open_staged_file(&d, "s1.safetensors", "0123456789abcdef", &mut g)?;
+        let l_tmp = stage_symlink_with(
+            &d,
+            "s2.safetensors",
+            "0123456789abcdef",
+            &target_file,
+            &d.join("s2.safetensors"),
+            true,
+            &mut g,
+            |s, dst| std::os::unix::fs::symlink(s, dst),
+        )?;
+        assert!(f_tmp.exists() && std::fs::symlink_metadata(&l_tmp).is_ok());
+        Err(Error::Io("simulated mid-stage failure".into()))
+    })();
+    assert!(res.is_err());
+    let rxst_left: Vec<_> = std::fs::read_dir(&d)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".rxst-"))
+        .collect();
+    assert!(rxst_left.is_empty(), "leftover tmp files on Err: {rxst_left:?}");
+
+    // 2. Panic unwind cleans all staged `.rxst-*.tmp` entries.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut g = StagedGuard::new();
+        let (f_tmp, _) = open_staged_file(&d, "p1.safetensors", "fedcba9876543210", &mut g).unwrap();
+        assert!(f_tmp.exists());
+        panic!("simulated mid-write panic");
+    }));
+    assert!(panicked.is_err());
+    let rxst_after_panic: Vec<_> = std::fs::read_dir(&d)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".rxst-"))
+        .collect();
+    assert!(rxst_after_panic.is_empty(), "leftover tmp files on panic: {rxst_after_panic:?}");
+
+    // 3. Stale-shard unlink EPERM formats exact pinned stderr warning and continues.
+    let stale = d.join("model-00099-of-00099.safetensors");
+    std::fs::write(&stale, b"stale").unwrap();
+    let keep = d.join("model-00001-of-00001.safetensors");
+    std::fs::write(&keep, b"keep").unwrap();
+    let warns = cleanup_stale_shards_patched(&d, std::slice::from_ref(&keep), |_| {
+        Err(std::io::Error::from_raw_os_error(1))
+    });
+    assert_eq!(warns.len(), 1);
+    assert_eq!(
+        warns[0],
+        format!(
+            "warning: {}: failed to remove stale shard after commit: {}",
+            stale.display(),
+            std::io::Error::from_raw_os_error(1)
+        )
+    );
+
+    // 4. Symlink EPERM fails closed with exact pinned `--copy-shards` hint.
+    let mut g = StagedGuard::new();
+    let dst_shard = d.join("model-00002-of-00002.safetensors");
+    let sym_err = stage_symlink_with(
+        &d,
+        "model-00002-of-00002.safetensors",
+        "1122334455667788",
+        &target_file,
+        &dst_shard,
+        true,
+        &mut g,
+        |_, _| Err(std::io::Error::from_raw_os_error(1)),
+    )
+    .unwrap_err();
+    match sym_err {
+        Error::Io(msg) => assert_eq!(
+            msg,
+            format!(
+                "{}: failed to symlink untouched shard {}: {} (pass --copy-shards to copy instead)",
+                dst_shard.display(),
+                target_file.display(),
+                std::io::Error::from_raw_os_error(1)
+            )
+        ),
+        other => panic!("expected Error::Io, got {other:?}"),
+    }
+}

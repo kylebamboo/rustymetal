@@ -2,9 +2,15 @@
 //! checkpoints (docs/FP_CONTRACT_FULL_FINETUNE.md).
 
 mod collect;
+mod patched;
 mod writer;
 #[cfg(test)]
 mod tests;
+
+pub use patched::{PatchOpts, PatchSource, PatchTensor, PatchedReport, save_patched_safetensors};
+#[doc(hidden)]
+pub use patched::check_patched_export_dirs;
+pub(crate) use patched::{ensure_no_unwritten_in_patched_out, save_patched_safetensors_with_paths};
 
 use crate::nn::{LlamaModel, Weights};
 use crate::{Error, Result};
@@ -19,7 +25,7 @@ use writer::{
 /// Default maximum shard size for [`save_safetensors`] (4 GiB, under Hugging Face's 5 GB default).
 pub const DEFAULT_SHARD_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
-const METADATA_FILES: [&str; 13] = [
+const METADATA_FILES: [&str; 14] = [
     "config.json",
     "tokenizer.json",
     "tokenizer_config.json",
@@ -31,6 +37,7 @@ const METADATA_FILES: [&str; 13] = [
     "merges.txt",
     "chat_template.jinja",
     "chat_template.json",
+    "processor_config.json",
     "preprocessor_config.json",
     "video_preprocessor_config.json",
 ];

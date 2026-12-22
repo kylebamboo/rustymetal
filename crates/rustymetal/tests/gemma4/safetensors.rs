@@ -342,6 +342,204 @@ fn bf16_gemma4_lora_merge_round_trip_matches_documented_tolerance() {
     assert_eq!(merged_per_dev[0], merged_per_dev[1], "merged Gemma 4 logits GPU != CPU");
 }
 
+/// Patched checkpoint export (`save_merged_checkpoint` / `rustymetal lora-merge`) on multi-shard
+/// BF16 Gemma 4 with vision passthrough + `processor_config.json`: 0-ULP single-rounding oracle,
+/// 0-ULP reloaded logits vs in-memory merge, untouched shard canonical symlink vs `--copy-shards`,
+/// and pinned `Unsupported` refusal on `--dtype != base_dtype` (`docs/FP_CONTRACT_LORA_MERGE.md` §3).
+#[test]
+fn bf16_gemma4_lora_merge_patched_checkpoint_export_and_dtype_refusal() {
+    use rustymetal::finetune::PatchOpts;
+    use rustymetal::lora::{save_merged_checkpoint, save_merged_checkpoint_with_opts};
+    use rustymetal::safetensors::SafeTensors;
+
+    let tmp = TmpPath::dir("rustymetal_gemma4_st", "patched_merge");
+    let src_dir = tmp.join("base");
+    g4st::write_checkpoint(&src_dir);
+    std::fs::write(src_dir.join("processor_config.json"), r#"{"processor_class":"Gemma4Processor"}"#).unwrap();
+
+    let mask = completion_mask(4, g4st::TOKENS.len());
+
+    // 1. Layer-1-only adapter + `lm_head` (`modules_to_save`): Shard 1 (`embed` + `layers.0`) is
+    //    untouched and symlinked, Shard 2 (`layers.1` + `norm` + `lm_head`) is rewritten streaming.
+    let mut m_train = LlamaModel::load(&src_dir, Device::Gpu).unwrap();
+    let base_f = logits_f32(&m_train);
+    let mut lcfg = LoraConfig {
+        r: 4,
+        alpha: 8.0,
+        layers_to_transform: Some(vec![1]),
+        seed: 73,
+        ..LoraConfig::all_linear()
+    };
+    lcfg.modules_to_save = vec!["lm_head".into()];
+    m_train.adapter = Some(LoraAdapter::new(&m_train, lcfg).unwrap());
+    let mut tr = LoraTrainer::new(&m_train, 1e-2, 0.0).unwrap();
+    for _ in 0..3 {
+        tr.step(&mut m_train, &g4st::TOKENS, &mask).unwrap();
+    }
+    let unmerged_f = logits_f32(&m_train);
+    let ad_dir = tmp.join("adapter-l1");
+    m_train.adapter.as_ref().unwrap().save(&ad_dir).unwrap();
+
+    // Capture single-rounding oracle for layer 1 `q_proj` and `mlp.down_proj` before merging.
+    let (want_l1_q, want_l1_down, want_lm_head) = {
+        let ad = m_train.adapter.as_ref().unwrap();
+        let lq = ad.get(1, Module::Q).unwrap();
+        let ld = ad.get(1, Module::Down).unwrap();
+        let qw = dense_w(&sep_parts(&m_train.layers[1].attn().unwrap().qkv)[0]);
+        let dw = match &m_train.layers[1].mlp {
+            FeedForward::Dense(mlp) => dense_w(&mlp.down),
+            _ => panic!("expected dense mlp"),
+        };
+        let hw = dense_w(m_train.lm_head.as_ref().unwrap());
+        (
+            merged_oracle(&qw, &lq.a, &lq.b, lq.scale),
+            merged_oracle(&dw, &ld.a, &ld.b, ld.scale),
+            hw,
+        )
+    };
+
+    // Refuse `--dtype != base_dtype` (`F32`, `F16`) with exact pinned string and zero mutation.
+    for bad_dt in [Dtype::F32, Dtype::F16] {
+        let mut m_ref = LlamaModel::load(&src_dir, Device::Cpu).unwrap();
+        LoraAdapter::load_into(&ad_dir, &mut m_ref).unwrap();
+        let ad_ref = m_ref.adapter.clone().unwrap();
+        let before_bits = logits_bits(&m_ref);
+        let bad_out = tmp.join(format!("bad-dt-{bad_dt:?}"));
+        let err = save_merged_checkpoint(&mut m_ref, &ad_ref, &src_dir, &bad_out, Some(bad_dt)).unwrap_err();
+        match err {
+            Error::Unsupported(msg) => assert_eq!(
+                msg,
+                "lora_merge on a multimodal/Gemma 4 checkpoint preserves the base dtype; drop --dtype or pass the base dtype"
+            ),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        assert!(!bad_out.exists(), "refused dtype cast must not create out_dir");
+        assert!(m_ref.adapter.is_some());
+        assert_eq!(logits_bits(&m_ref), before_bits);
+    }
+
+    // Same-dtype export (`None` with symlinked untouched Shard 1, and `Some(Dtype::BF16)` with `--copy-shards`).
+    let out_cow = tmp.join("merged-cow");
+    let mut m_cow = LlamaModel::load(&src_dir, Device::Gpu).unwrap();
+    LoraAdapter::load_into(&ad_dir, &mut m_cow).unwrap();
+    let ad_cow = m_cow.adapter.take().unwrap();
+    let written_cow = save_merged_checkpoint(&mut m_cow, &ad_cow, &src_dir, &out_cow, None).unwrap();
+    assert_eq!(written_cow.len(), 2);
+    assert!(
+        std::fs::symlink_metadata(out_cow.join("model-00001-of-00002.safetensors"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "untouched Shard 1 must be a canonical symlink"
+    );
+    assert!(
+        std::fs::symlink_metadata(out_cow.join("model-00002-of-00002.safetensors"))
+            .unwrap()
+            .file_type()
+            .is_file(),
+        "touched Shard 2 must be a rewritten regular file"
+    );
+    assert!(out_cow.join("processor_config.json").is_file());
+
+    // Verify 0-ULP single-rounding oracle and byte-verbatim untouched tensors in touched Shard 2.
+    let st_src2 = SafeTensors::open(src_dir.join("model-00002-of-00002.safetensors"), Device::Cpu).unwrap();
+    let st_out2 = SafeTensors::open(out_cow.join("model-00002-of-00002.safetensors"), Device::Cpu).unwrap();
+    assert_eq!(
+        arr_bits(&st_out2.get(&format!("{}layers.1.self_attn.q_proj.weight", g4st::PREFIX)).unwrap()),
+        arr_bits(&want_l1_q)
+    );
+    assert_eq!(
+        arr_bits(&st_out2.get(&format!("{}layers.1.mlp.down_proj.weight", g4st::PREFIX)).unwrap()),
+        arr_bits(&want_l1_down)
+    );
+    assert_eq!(arr_bits(&st_out2.get("lm_head.weight").unwrap()), arr_bits(&want_lm_head));
+    for untouched in [
+        format!("{}layers.1.experts.down_proj", g4st::PREFIX),
+        format!("{}layers.1.router.per_expert_scale", g4st::PREFIX),
+        format!("{}norm.weight", g4st::PREFIX),
+    ] {
+        assert_eq!(
+            st_out2.raw_bytes(&untouched).unwrap(),
+            st_src2.raw_bytes(&untouched).unwrap(),
+            "untouched tensor {untouched} in touched shard must be byte-verbatim"
+        );
+    }
+
+    let rel_gpu = LlamaModel::load(&out_cow, Device::Gpu).unwrap();
+    let rel_cpu = LlamaModel::load(&out_cow, Device::Cpu).unwrap();
+    let merged_bits = logits_bits(&m_cow);
+    assert_eq!(logits_bits(&rel_gpu), merged_bits);
+    assert_eq!(logits_bits(&rel_cpu), merged_bits);
+    let gap = row_gap(&logits_f32(&rel_gpu), &unmerged_f, g4st::V);
+    assert!(gap <= BF16_MERGE_ROW_GAP_TOL, "BF16 merge row_gap {gap:e} > {BF16_MERGE_ROW_GAP_TOL:e}");
+    assert!(row_gap(&logits_f32(&rel_gpu), &base_f, g4st::V) > 1e-2);
+
+    // Explicit `--dtype bf16` (matching base dtype) + `copy_shards: true` writes regular files with identical bits.
+    let out_copy = tmp.join("merged-copy");
+    let mut m_copy = LlamaModel::load(&src_dir, Device::Cpu).unwrap();
+    LoraAdapter::load_into(&ad_dir, &mut m_copy).unwrap();
+    let ad_copy = m_copy.adapter.take().unwrap();
+    save_merged_checkpoint_with_opts(
+        &mut m_copy,
+        &ad_copy,
+        &src_dir,
+        &out_copy,
+        Some(Dtype::BF16),
+        &PatchOpts { copy_shards: true },
+    )
+    .unwrap();
+    assert!(
+        !std::fs::symlink_metadata(out_copy.join("model-00001-of-00002.safetensors"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "--copy-shards must write regular file for untouched Shard 1"
+    );
+    let rel_copy = LlamaModel::load(&out_copy, Device::Cpu).unwrap();
+    assert_eq!(logits_bits(&rel_copy), merged_bits);
+
+    // End-to-end `rustymetal lora-merge` CLI subprocess on Gemma 4 (`--copy-shards` + `--dtype f32` refusal).
+    let cli_bad = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+        .args([
+            "lora-merge",
+            "--cpu",
+            "--dtype",
+            "f32",
+            "--base",
+            src_dir.to_str().unwrap(),
+            "--adapter",
+            ad_dir.to_str().unwrap(),
+            "--out",
+            tmp.join("cli-bad").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_bad.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&cli_bad.stderr).contains(
+            "lora_merge on a multimodal/Gemma 4 checkpoint preserves the base dtype; drop --dtype or pass the base dtype"
+        )
+    );
+    let out_cli = tmp.join("merged-cli");
+    let cli_ok = std::process::Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+        .args([
+            "lora-merge",
+            "--cpu",
+            "--copy-shards",
+            "--base",
+            src_dir.to_str().unwrap(),
+            "--adapter",
+            ad_dir.to_str().unwrap(),
+            "--out",
+            out_cli.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_ok.status.success(), "stderr: {}", String::from_utf8_lossy(&cli_ok.stderr));
+    let rel_cli = LlamaModel::load(&out_cli, Device::Cpu).unwrap();
+    assert_eq!(logits_bits(&rel_cli), merged_bits);
+}
+
 struct Case {
     label: &'static str,
     config: String,

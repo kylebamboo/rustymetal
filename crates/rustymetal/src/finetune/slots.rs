@@ -4,7 +4,7 @@
 mod check;
 
 pub(super) use check::collect_slots;
-pub(crate) use check::{check_dense_model, check_exportable_dense_model};
+pub(crate) use check::{check_dense_model, check_exportable_dense_model, check_patched_merge_model};
 
 use crate::nn::{FeedForward, Linear, LlamaModel, Projections, RmsNorm};
 use crate::{Array, Error, Result};

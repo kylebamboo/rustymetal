@@ -9,11 +9,15 @@ pub use inspect::{LoraMemoryEstimate, TrainShape, estimate_memory, estimate_memo
 use super::Module;
 use super::adapter::{LoraAdapter, LoraLayer, is_installed};
 use super::saved::SavedKind;
+use crate::finetune::PatchOpts;
 use crate::moe::Experts;
 use crate::nn::{FeedForward, LlamaModel, Mixer};
 use crate::{Array, Dtype, Error, Result};
 use inspect::check_all_dense_for_merge;
-use patch::{BlockPatch, FfnPatch, MixerPatch, merge_weight, plan_linear, plan_norm, plan_projections};
+use patch::{
+    BlockPatch, FfnPatch, MixerPatch, all_merge_slots_have_dtype, collect_merged_patches,
+    merge_weight, plan_linear, plan_norm, plan_projections,
+};
 use std::path::{Path, PathBuf};
 
 /// Parse a target dense float dtype name (`"bf16"`, `"f16"`, `"f32"`).
@@ -333,8 +337,54 @@ pub fn save_merged_checkpoint(
     out_dir: impl AsRef<Path>,
     target_dtype: Option<Dtype>,
 ) -> Result<Vec<PathBuf>> {
+    save_merged_checkpoint_with_opts(
+        model,
+        adapter,
+        src_dir,
+        out_dir,
+        target_dtype,
+        &PatchOpts::default(),
+    )
+}
+
+/// Like [`save_merged_checkpoint`], with explicit [`PatchOpts`] (e.g. `copy_shards: true` to copy
+/// untouched shards instead of symlinking them on the same-dtype patched export path).
+pub fn save_merged_checkpoint_with_opts(
+    model: &mut LlamaModel,
+    adapter: &LoraAdapter,
+    src_dir: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    target_dtype: Option<Dtype>,
+    opts: &PatchOpts,
+) -> Result<Vec<PathBuf>> {
     let src_dir = src_dir.as_ref();
     let out_dir = out_dir.as_ref();
+    if !src_dir.is_dir() {
+        return Err(Error::InvalidArgument(format!("{} is not a model directory", src_dir.display())));
+    }
+    let src_cfg = src_dir.join("config.json");
+    if !src_cfg.is_file() {
+        return Err(Error::Io(format!("{}: missing config.json", src_cfg.display())));
+    }
+    let base_dtype = model.activation_dtype();
+    if model.gemma4.is_some() && target_dtype.is_some_and(|dt| dt != base_dtype) {
+        return Err(Error::Unsupported(
+            "lora_merge on a multimodal/Gemma 4 checkpoint preserves the base dtype; drop --dtype or pass the base dtype"
+                .into(),
+        ));
+    }
+    let same_dtype = target_dtype.is_none()
+        || (target_dtype == Some(base_dtype)
+            && (model.gemma4.is_some() || all_merge_slots_have_dtype(model, base_dtype)));
+    if same_dtype {
+        crate::finetune::check_patched_merge_model(model)?;
+        crate::finetune::ensure_no_unwritten_in_patched_out(src_dir, out_dir)?;
+        adapter.merge_into(model, None)?;
+        let patches = collect_merged_patches(model, adapter, src_dir)?;
+        let (_, paths) =
+            crate::finetune::save_patched_safetensors_with_paths(src_dir, out_dir, &patches, opts)?;
+        return Ok(paths);
+    }
     crate::finetune::precheck_merged_export(model, Some(src_dir), out_dir)?;
     adapter.merge_into(model, target_dtype)?;
     crate::finetune::save_checkpoint_merged(model, src_dir, out_dir)

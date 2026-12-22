@@ -8,11 +8,18 @@ use crate::nn::LlamaModel;
 use crate::optim::AdamW;
 use crate::{Array, AttnImpl, BinaryOp, Dtype, Error, Result};
 
-mod export;
+pub mod export;
 mod slots;
 
-pub use export::{DEFAULT_SHARD_BYTES, save_checkpoint, save_safetensors, save_safetensors_sharded};
-pub(crate) use export::{precheck_merged_export, save_checkpoint_merged, save_safetensors_merged};
+pub use export::{
+    DEFAULT_SHARD_BYTES, PatchOpts, PatchSource, PatchTensor, PatchedReport, save_checkpoint,
+    save_patched_safetensors, save_safetensors, save_safetensors_sharded,
+};
+pub(crate) use export::{
+    ensure_no_unwritten_in_patched_out, precheck_merged_export, save_checkpoint_merged,
+    save_patched_safetensors_with_paths, save_safetensors_merged,
+};
+pub(crate) use slots::check_patched_merge_model;
 use slots::{PreparedSlot, Slot, collect_slots};
 
 /// Hyper-parameters for [`FullTrainer`].

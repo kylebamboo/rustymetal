@@ -1,0 +1,557 @@
+//! Safetensors shard header parser (`File::read_exact`, zero Metal mappings), source index
+//! discovery, and patch validation for [`super::save_patched_safetensors`].
+
+use super::super::writer::{DirState, INDEX_FILE, dir_state};
+use super::staging::check_patched_export_dirs;
+use super::{PatchSource, PatchTensor};
+use crate::alloc::Storage;
+use crate::json::{self, Json};
+use crate::{Dtype, Error, Result};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub(super) struct ShardTensorInfo {
+    pub(super) name: String,
+    pub(super) dtype: String,
+    pub(super) shape: Vec<usize>,
+    pub(super) begin: usize,
+    pub(super) end: usize,
+}
+
+pub(super) struct ParsedShardHeader {
+    pub(super) data_start: usize,
+    pub(super) tensors: Vec<ShardTensorInfo>,
+    pub(super) by_name: HashMap<String, usize>,
+    pub(super) metadata: Vec<(String, String)>,
+}
+
+pub(super) struct ValidatedPatch {
+    pub(super) storage: Arc<Storage>,
+    pub(super) start_byte: usize,
+    pub(super) byte_len: usize,
+}
+
+pub(super) struct SourcePlan {
+    pub(super) indexed: bool,
+    pub(super) shards: Vec<String>,
+    /// `tensor_name -> shard_name` (populated when `indexed` or `shards.len() > 1`).
+    pub(super) weight_map: Vec<(String, String)>,
+    pub(super) all_tensor_names: HashSet<String>,
+    pub(super) total_size: u64,
+    pub(super) total_parameters: Option<u64>,
+    pub(super) parsed_headers: HashMap<String, ParsedShardHeader>,
+}
+
+fn dtype_st_name(dt: Dtype) -> &'static str {
+    match dt {
+        Dtype::F32 => "F32",
+        Dtype::F16 => "F16",
+        Dtype::BF16 => "BF16",
+        Dtype::U32 => "U32",
+    }
+}
+
+fn format_dtype_size(name: &str) -> Option<usize> {
+    Some(match name {
+        "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" => 1,
+        "I16" | "U16" | "F16" | "BF16" => 2,
+        "I32" | "U32" | "F32" => 4,
+        "I64" | "U64" | "F64" => 8,
+        _ => return None,
+    })
+}
+
+pub(super) fn is_weight_file(name: &str) -> bool {
+    name.starts_with("model") && name.ends_with(".safetensors")
+}
+
+fn bad_weight_map_shard_name(name: &str) -> bool {
+    name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.starts_with('.')
+}
+
+fn check_src_not_quantised(src_dir: &Path) -> Result<()> {
+    if let Ok(cfg_bytes) = std::fs::read(src_dir.join("config.json"))
+        && let Ok(j) = json::parse_bytes(&cfg_bytes)
+        && (j.get("quantization").is_some_and(|v| !v.is_null())
+            || j.get("quantization_config").is_some_and(|v| !v.is_null())
+            || j.get("text_config").is_some_and(|t| {
+                t.get("quantization").is_some_and(|v| !v.is_null())
+                    || t.get("quantization_config").is_some_and(|v| !v.is_null())
+            }))
+    {
+        return Err(Error::Unsupported(format!(
+            "{}: source directory config.json declares quantised weights; pass the dense safetensors source directory",
+            src_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Read and strictly validate ONLY the JSON header of a `.safetensors` file (`<= 100 MiB`),
+/// allocating zero Metal buffers or `FileImage` mappings (`--no-mmap` safe).
+pub(super) fn parse_shard_header(path: &Path) -> Result<ParsedShardHeader> {
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    let fmt = |m: String| Error::Format(format!("{}: {m}", path.display()));
+    let mut file = File::open(path).map_err(io)?;
+    let file_len_u64 = file.metadata().map_err(io)?.len();
+    let file_len = usize::try_from(file_len_u64)
+        .map_err(|_| fmt("file larger than address space".into()))?;
+    if file_len < 8 {
+        return Err(fmt("file shorter than the 8-byte header length".into()));
+    }
+    let mut n8 = [0u8; 8];
+    file.read_exact(&mut n8).map_err(io)?;
+    let n = usize::try_from(u64::from_le_bytes(n8))
+        .map_err(|_| fmt("header length overflows".into()))?;
+    if n > crate::safetensors::MAX_HEADER_BYTES {
+        return Err(fmt(format!(
+            "header of {n} bytes exceeds {}",
+            crate::safetensors::MAX_HEADER_BYTES
+        )));
+    }
+    let data_start = 8usize
+        .checked_add(n)
+        .filter(|&e| e <= file_len)
+        .ok_or_else(|| fmt("header extends past the end of the file".into()))?;
+    let mut head = vec![0u8; n];
+    file.read_exact(&mut head).map_err(io)?;
+    if head.first() != Some(&b'{') {
+        return Err(fmt("header does not start with `{`".into()));
+    }
+    let j = json::parse_bytes(&head).map_err(|e| fmt(format!("header: {e}")))?;
+    drop(head);
+    let data_len = file_len - data_start;
+    let obj = j.as_object().ok_or_else(|| fmt("header is not an object".into()))?;
+    let mut tensors = Vec::with_capacity(obj.len());
+    let mut metadata = Vec::new();
+    for (name, v) in obj {
+        if name == "__metadata__" {
+            let mobj = v
+                .as_object()
+                .ok_or_else(|| fmt("__metadata__ is not an object".into()))?;
+            for (k, mv) in mobj {
+                let s = mv
+                    .as_str()
+                    .ok_or_else(|| fmt(format!("__metadata__.{k} is not a string")))?;
+                metadata.push((k.clone(), s.to_string()));
+            }
+            continue;
+        }
+        let fields = v
+            .as_object()
+            .ok_or_else(|| fmt(format!("{name}: entry is not an object")))?;
+        if let Some((k, _)) = fields
+            .iter()
+            .find(|(k, _)| !matches!(k.as_str(), "dtype" | "shape" | "data_offsets"))
+        {
+            return Err(fmt(format!("{name}: unknown field {k:?}")));
+        }
+        let dtype = v
+            .get("dtype")
+            .and_then(Json::as_str)
+            .ok_or_else(|| fmt(format!("{name}: missing dtype")))?
+            .to_string();
+        let esize = format_dtype_size(&dtype)
+            .ok_or_else(|| fmt(format!("{name}: unknown dtype {dtype:?}")))?;
+        let as_usize = |x: &Json| x.as_u64().and_then(|u| usize::try_from(u).ok());
+        let shape: Vec<usize> = v
+            .get("shape")
+            .and_then(Json::as_array)
+            .ok_or_else(|| fmt(format!("{name}: missing shape")))?
+            .iter()
+            .map(|d| {
+                as_usize(d).ok_or_else(|| {
+                    fmt(format!("{name}: shape entries must be non-negative integers"))
+                })
+            })
+            .collect::<Result<_>>()?;
+        let offs = v
+            .get("data_offsets")
+            .and_then(Json::as_array)
+            .ok_or_else(|| fmt(format!("{name}: missing data_offsets")))?;
+        let [b, e] = offs else {
+            return Err(fmt(format!("{name}: data_offsets must have two entries")));
+        };
+        let (Some(begin), Some(end)) = (as_usize(b), as_usize(e)) else {
+            return Err(fmt(format!(
+                "{name}: data_offsets must be non-negative integers"
+            )));
+        };
+        if begin > end || end > data_len {
+            return Err(fmt(format!(
+                "{name}: data_offsets [{begin}, {end}) outside the data section of {data_len} bytes"
+            )));
+        }
+        let bytes = shape
+            .iter()
+            .try_fold(esize, |a, &d| a.checked_mul(d))
+            .ok_or_else(|| fmt(format!("{name}: size overflows")))?;
+        if bytes != end - begin {
+            return Err(fmt(format!(
+                "{name}: {dtype} {shape:?} is {bytes} bytes but data_offsets span {}",
+                end - begin
+            )));
+        }
+        tensors.push(ShardTensorInfo { name: name.clone(), dtype, shape, begin, end });
+    }
+    let mut spans: Vec<(usize, usize, &str)> = tensors
+        .iter()
+        .filter(|t| t.end > t.begin)
+        .map(|t| (t.begin, t.end, t.name.as_str()))
+        .collect();
+    spans.sort_unstable();
+    for w in spans.windows(2) {
+        if w[1].0 < w[0].1 {
+            return Err(fmt(format!("tensors {:?} and {:?} overlap", w[0].2, w[1].2)));
+        }
+    }
+    let by_name = tensors
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.name.clone(), i))
+        .collect();
+    Ok(ParsedShardHeader { data_start, tensors, by_name, metadata })
+}
+
+pub(super) fn validate_patch(
+    patch: &PatchTensor,
+    src_info: &ShardTensorInfo,
+) -> Result<ValidatedPatch> {
+    let array = match &patch.source {
+        PatchSource::Whole(a) | PatchSource::Slice { array: a, .. } => a,
+    };
+    if !array.dtype().is_float() {
+        return Err(Error::InvalidArgument(format!(
+            "save_patched_safetensors: modified tensor {:?} must be a materialized row-major float array (got non-float dtype {:?})",
+            patch.name,
+            array.dtype()
+        )));
+    }
+    let Some(storage) = array.storage() else {
+        return Err(Error::InvalidArgument(format!(
+            "save_patched_safetensors: modified tensor {:?} must be a materialized row-major float array (got pending unmaterialized array)",
+            patch.name
+        )));
+    };
+    if !array.is_row_major() {
+        return Err(Error::InvalidArgument(format!(
+            "save_patched_safetensors: modified tensor {:?} must be a materialized row-major float array (got non-row-major strides {:?} for shape {:?})",
+            patch.name,
+            array.strides(),
+            array.shape()
+        )));
+    }
+
+    let got_dt = dtype_st_name(array.dtype());
+    let (got_shape, start_elem, elem_len) = match &patch.source {
+        PatchSource::Whole(_) => (array.shape().to_vec(), array.offset(), array.size()),
+        PatchSource::Slice { elem_offset, len, .. } => {
+            if elem_offset
+                .checked_add(*len)
+                .is_none_or(|end| end > array.size())
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "save_patched_safetensors: modified tensor {:?} slice [{elem_offset}..+{len}) exceeds array size {}",
+                    patch.name,
+                    array.size()
+                )));
+            }
+            let derived = if array.ndim() == src_info.shape.len() + 1 {
+                let plane = array.shape()[1..]
+                    .iter()
+                    .copied()
+                    .try_fold(1usize, usize::checked_mul);
+                if plane == Some(*len) {
+                    array.shape()[1..].to_vec()
+                } else {
+                    vec![*len]
+                }
+            } else if array.ndim() == src_info.shape.len() && array.ndim() >= 1 {
+                let tail = array.shape()[1..]
+                    .iter()
+                    .copied()
+                    .try_fold(1usize, usize::checked_mul);
+                if let Some(te) = tail
+                    && te > 0
+                    && len.is_multiple_of(te)
+                    && elem_offset.is_multiple_of(te)
+                {
+                    let mut s = Vec::with_capacity(array.ndim());
+                    s.push(*len / te);
+                    s.extend_from_slice(&array.shape()[1..]);
+                    s
+                } else {
+                    vec![*len]
+                }
+            } else {
+                vec![*len]
+            };
+            let start = array.offset().checked_add(*elem_offset).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "save_patched_safetensors: modified tensor {:?} element offset overflow",
+                    patch.name
+                ))
+            })?;
+            (derived, start, *len)
+        }
+    };
+
+    if got_dt != src_info.dtype || got_shape != src_info.shape {
+        return Err(Error::InvalidArgument(format!(
+            "save_patched_safetensors: modified tensor {:?} has {got_dt} {got_shape:?} but the source tensor has {} {:?}; patched export requires identical dtype and shape (use the full checkpoint export for dtype conversion)",
+            patch.name, src_info.dtype, src_info.shape
+        )));
+    }
+
+    let esize = array.dtype().size();
+    let start_byte = start_elem.checked_mul(esize).ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "save_patched_safetensors: modified tensor {:?} byte offset overflow",
+            patch.name
+        ))
+    })?;
+    let byte_len = elem_len.checked_mul(esize).ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "save_patched_safetensors: modified tensor {:?} byte length overflow",
+            patch.name
+        ))
+    })?;
+    if byte_len != src_info.end - src_info.begin {
+        return Err(Error::InvalidArgument(format!(
+            "save_patched_safetensors: modified tensor {:?} byte length {byte_len} != source {}",
+            patch.name,
+            src_info.end - src_info.begin
+        )));
+    }
+    if start_byte
+        .checked_add(byte_len)
+        .is_none_or(|end| end > storage.buffer().len())
+    {
+        return Err(Error::InvalidArgument(format!(
+            "save_patched_safetensors: modified tensor {:?} storage range out of bounds",
+            patch.name
+        )));
+    }
+    Ok(ValidatedPatch { storage, start_byte, byte_len })
+}
+
+pub(super) fn discover_source(src_dir: &Path, patches: &[PatchTensor]) -> Result<SourcePlan> {
+    check_src_not_quantised(src_dir)?;
+    let mut seen_patches = HashSet::with_capacity(patches.len());
+    for p in patches {
+        if !seen_patches.insert(p.name.as_str()) {
+            return Err(Error::InvalidArgument(format!(
+                "save_patched_safetensors: duplicate modified tensor {:?}",
+                p.name
+            )));
+        }
+    }
+
+    let index_path = src_dir.join(INDEX_FILE);
+    if index_path.exists() {
+        let raw = std::fs::read(&index_path)
+            .map_err(|e| Error::Io(format!("{}: {e}", index_path.display())))?;
+        let j = json::parse_bytes(&raw)?;
+        let map_obj = j
+            .get("weight_map")
+            .and_then(Json::as_object)
+            .ok_or_else(|| Error::Format("index without weight_map".into()))?;
+        let mut weight_map = Vec::with_capacity(map_obj.len());
+        let mut tensor_to_shard = HashMap::with_capacity(map_obj.len());
+        let mut shards = Vec::new();
+        for (tname, fval) in map_obj {
+            let fname = fval
+                .as_str()
+                .ok_or_else(|| Error::Format("weight_map value".into()))?;
+            if bad_weight_map_shard_name(fname) {
+                return Err(Error::Format(format!("weight_map file name {fname:?}")));
+            }
+            weight_map.push((tname.clone(), fname.to_string()));
+            tensor_to_shard.insert(tname.clone(), fname.to_string());
+            shards.push(fname.to_string());
+        }
+        shards.sort();
+        shards.dedup();
+        if shards.is_empty() {
+            return Err(Error::InvalidArgument(format!(
+                "no .safetensors files in {}",
+                src_dir.display()
+            )));
+        }
+        for fname in &shards {
+            let sp = src_dir.join(fname);
+            if !sp.is_file() {
+                return Err(Error::Io(format!("{}: missing source shard", sp.display())));
+            }
+        }
+        let mut touched_shards = HashSet::new();
+        for p in patches {
+            let Some(sf) = tensor_to_shard.get(&p.name) else {
+                return Err(Error::InvalidArgument(format!(
+                    "save_patched_safetensors: modified tensor {:?} is not present in the source checkpoint index {:?}",
+                    p.name, index_path
+                )));
+            };
+            touched_shards.insert(sf.clone());
+        }
+        let meta = j.get("metadata");
+        let total_parameters =
+            meta.and_then(|m| m.get("total_parameters")).and_then(Json::as_u64);
+        let mut total_size_opt = meta.and_then(|m| m.get("total_size")).and_then(Json::as_u64);
+
+        let mut parsed_headers = HashMap::new();
+        for fname in &shards {
+            if touched_shards.contains(fname) || total_size_opt.is_none() {
+                let hdr = parse_shard_header(&src_dir.join(fname))?;
+                parsed_headers.insert(fname.clone(), hdr);
+            }
+        }
+        let total_size = match total_size_opt.take() {
+            Some(ts) => ts,
+            None => parsed_headers
+                .values()
+                .flat_map(|h| &h.tensors)
+                .fold(0u64, |acc, t| acc.saturating_add((t.end - t.begin) as u64)),
+        };
+        let all_tensor_names = tensor_to_shard.into_keys().collect();
+        return Ok(SourcePlan {
+            indexed: true,
+            shards,
+            weight_map,
+            all_tensor_names,
+            total_size,
+            total_parameters,
+            parsed_headers,
+        });
+    }
+
+    let mut shard_paths = if src_dir.join("model.safetensors").exists() {
+        vec![src_dir.join("model.safetensors")]
+    } else {
+        std::fs::read_dir(src_dir)
+            .map_err(|e| Error::Io(format!("{}: {e}", src_dir.display())))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                is_weight_file(n)
+            })
+            .collect()
+    };
+    shard_paths.sort();
+    if shard_paths.is_empty() {
+        return Err(Error::InvalidArgument(format!(
+            "no .safetensors files in {}",
+            src_dir.display()
+        )));
+    }
+    let mut shards = Vec::with_capacity(shard_paths.len());
+    let mut parsed_headers = HashMap::with_capacity(shard_paths.len());
+    let mut all_tensor_names = HashSet::new();
+    let mut weight_map = Vec::new();
+    let mut total_size = 0u64;
+    let need_headers = shard_paths.len() > 1 || !patches.is_empty();
+    for sp in &shard_paths {
+        let fname = sp
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error::Format(format!("non-UTF-8 shard name {sp:?}")))?
+            .to_string();
+        if need_headers {
+            let hdr = parse_shard_header(sp)?;
+            for t in &hdr.tensors {
+                if !all_tensor_names.insert(t.name.clone()) {
+                    return Err(Error::Format(format!(
+                        "tensor {:?} appears in more than one file",
+                        t.name
+                    )));
+                }
+                total_size = total_size.saturating_add((t.end - t.begin) as u64);
+                weight_map.push((t.name.clone(), fname.clone()));
+            }
+            parsed_headers.insert(fname.clone(), hdr);
+        }
+        shards.push(fname);
+    }
+    if shards.len() > 1 {
+        for p in patches {
+            if !all_tensor_names.contains(&p.name) {
+                return Err(Error::InvalidArgument(format!(
+                    "save_patched_safetensors: modified tensor {:?} is not present in source shard {:?}",
+                    p.name, shard_paths[0]
+                )));
+            }
+        }
+    }
+    Ok(SourcePlan {
+        indexed: shards.len() > 1,
+        shards,
+        weight_map,
+        all_tensor_names,
+        total_size,
+        total_parameters: None,
+        parsed_headers,
+    })
+}
+
+/// Ensure any existing `model*.safetensors` in `out_dir` contains only tensors present in `src_dir`
+/// (reading headers via `File::read_exact`, zero Metal mappings).
+pub(crate) fn ensure_no_unwritten_in_patched_out(
+    src_dir: &Path,
+    out_dir: &Path,
+) -> Result<()> {
+    let (_, _) = check_patched_export_dirs(src_dir, out_dir)?;
+    let out_state = dir_state(out_dir)?;
+    if out_state == DirState::Empty {
+        return Ok(());
+    }
+    let plan = discover_source(src_dir, &[])?;
+    let src_names = if plan.all_tensor_names.is_empty() {
+        let mut names = HashSet::new();
+        for fname in &plan.shards {
+            let hdr = parse_shard_header(&src_dir.join(fname))?;
+            for t in hdr.tensors {
+                names.insert(t.name);
+            }
+        }
+        names
+    } else {
+        plan.all_tensor_names
+    };
+    check_out_dir_no_extra_tensors(out_dir, &src_names)
+}
+
+pub(super) fn check_out_dir_no_extra_tensors(
+    out_dir: &Path,
+    src_names: &HashSet<String>,
+) -> Result<()> {
+    if !out_dir.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(out_dir)
+        .map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?
+    {
+        let entry = entry.map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let p = entry.path();
+        if is_weight_file(s) && p.is_file() {
+            let hdr = parse_shard_header(&p)?;
+            if let Some(extra) = hdr.tensors.iter().find(|t| !src_names.contains(&t.name)) {
+                return Err(Error::Unsupported(format!(
+                    "{}: existing shard contains un-exported tensor {:?}; refusing to overwrite directory (save to a new directory instead)",
+                    p.display(),
+                    extra.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
