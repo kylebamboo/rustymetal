@@ -391,6 +391,18 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::FastShortConv { .. } => {
             return Err(Error::Unsupported("FastShortConv is GPU-only (ExecMode::Fast)".into()));
         }
+        Prim::FastLfm2ShortConv { .. } => {
+            return Err(Error::Unsupported("FastLfm2ShortConv is GPU-only (ExecMode::Fast)".into()));
+        }
+        Prim::FastAddRmsNorm { .. } => {
+            return Err(Error::Unsupported("FastAddRmsNorm is GPU-only (ExecMode::Fast)".into()));
+        }
+        Prim::FastMoeRouteV3TopK { .. } => {
+            return Err(Error::Unsupported("FastMoeRouteV3TopK is GPU-only (ExecMode::Fast)".into()));
+        }
+        Prim::FastMoeCombineSigmoid { .. } => {
+            return Err(Error::Unsupported("FastMoeCombineSigmoid is GPU-only (ExecMode::Fast)".into()));
+        }
         Prim::View => return Err(Error::Internal("views are not computed".into())),
     };
     out.write_bits(odt, &y)

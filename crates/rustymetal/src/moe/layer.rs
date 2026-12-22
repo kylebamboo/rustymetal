@@ -524,7 +524,7 @@ impl SparseMoe {
     }
 
     pub fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
-        Ok(self.forward_traced_with(x, mm)?.out)
+        self.forward_down_with(x, mm, mm)
     }
 
     /// As [`SparseMoe::forward`], also returning the routing.
@@ -558,17 +558,19 @@ impl SparseMoe {
     /// The routed forward with every projection under `mm`: it does not apply Mistral Small 4's exact down
     /// projection (use [`SparseMoe::forward_down_with`], which the decoder does).
     pub fn forward_traced_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<MoeTrace> {
-        self.forward_traced_down(x, mm, mm)
+        let (idx, w, out) = self.forward_inner(x, mm, mm, true)?;
+        Ok(MoeTrace { idx, weights: w.ok_or_else(|| Error::Internal("missing MoE trace weights".into()))?, out })
     }
 
     /// [`SparseMoe::forward_with`] with the down projection under `mm_down` (the rest under `mm`).
     /// Mistral Small 4's SwiGLU outputs exceed the half range the T1 tile kernels stage their input
     /// in, so its down projection takes the f32 `Exact` schedule.
     pub fn forward_down_with(&self, x: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl) -> Result<Array> {
-        Ok(self.forward_traced_down(x, mm, mm_down)?.out)
+        Ok(self.forward_inner(x, mm, mm_down, false)?.2)
     }
 
-    fn forward_traced_down(&self, x: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl) -> Result<MoeTrace> {
+    fn forward_inner(&self, x: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl, want_w: bool) -> Result<(Array, Option<Array>, Array)> {
+        let reap_on = crate::prune::reap_collect::is_active();
         let d = x.shape().last().copied().unwrap_or(0);
         let t = x.size().checked_div(d).unwrap_or(0);
         let h = x.try_reshape(&[t, d])?;
@@ -590,27 +592,25 @@ impl SparseMoe {
             Some(s) => Some(s.mlp.forward_down_with(&h, mm, mm_down)?),
             None => None,
         };
-        let (idx, w, hb) = if self.sigmoid_pre_input {
+        let (idx, w, hb, fast_comb) = if self.sigmoid_pre_input {
             let l32 = logits.try_astype(Dtype::F32)?;
             let idx = l32.try_top_k(self.top_k)?;
             let w = sigmoid(&l32.try_gather_last(&idx)?, dt)?;
             let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?.try_binary(&w.try_reshape(&[t, self.top_k, 1])?, BinaryOp::Mul)?;
-            (idx, w, hb)
+            (idx, Some(w), hb, false)
+        } else if (self.v3_routing.is_active() || self.exp_probs_b.is_some())
+            && !reap_on
+            && super::fast_dispatch::can_fast_route_v3_sigmoid(&logits, self.top_k, &self.v3_routing, self.exp_probs_b.as_ref(), dt, mm, d)
+        {
+            let idx = super::fast_dispatch::try_fast_moe_route_v3_topk(&logits, self.top_k, self.exp_probs_b.as_ref())?;
+            let w = if want_w { Some(super::fast_dispatch::lazy_v3_weights(&logits, &idx, self.norm_topk_prob, self.v3_routing.routed_scaling_factor, dt)?) } else { None };
+            (idx, w, h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?, true)
         } else if self.v3_routing.is_active() || self.exp_probs_b.is_some() {
-            let (idx, w) = route_v3(
-                &logits,
-                self.top_k,
-                self.norm_topk_prob,
-                &self.v3_routing,
-                self.exp_probs_b.as_ref(),
-                dt,
-            )?;
-            let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?;
-            (idx, w, hb)
+            let (idx, w) = route_v3(&logits, self.top_k, self.norm_topk_prob, &self.v3_routing, self.exp_probs_b.as_ref(), dt)?;
+            (idx, Some(w), h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?, false)
         } else {
             let (idx, w) = route(&logits, self.top_k, self.norm_topk_prob, dt)?;
-            let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?;
-            (idx, w, hb)
+            (idx, Some(w), h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?, false)
         };
         let a = match (&self.gate, &self.up) {
             (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => mm.gather_gguf_swiglu(&hb, &idx, g, u)?,
@@ -621,14 +621,16 @@ impl SparseMoe {
             _ => Array::try_swiglu(&self.gate.forward_with(&hb, &idx, mm)?, &self.up.forward_with(&hb, &idx, mm)?)?,
         };
         let y = self.down.forward_with(&a, &idx, mm_down)?;
-        let mut out = if self.sigmoid_pre_input {
+        let mut out = if fast_comb {
+            super::fast_dispatch::try_fast_moe_combine_sigmoid(&y, &logits, &idx, self.norm_topk_prob, self.v3_routing.routed_scaling_factor)?
+        } else if self.sigmoid_pre_input {
             let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
             for s in 1..self.top_k {
                 acc = acc.try_binary(&y.try_slice(1, s, s + 1)?.try_reshape(&[t, d])?, BinaryOp::Add)?;
             }
             acc
         } else {
-            combine(&w, &y)?
+            combine(w.as_ref().ok_or_else(|| Error::Internal("missing MoE combine weights".into()))?, &y)?
         };
         if let (Some(s), Some(mut sh)) = (&self.shared, sh_mlp_out) {
             if let Some(g) = &s.gate {
@@ -640,10 +642,11 @@ impl SparseMoe {
             }
             out = out.try_binary(&sh, BinaryOp::Add)?;
         }
-        if crate::prune::reap_collect::is_active() {
-            crate::prune::reap_collect::tap_sparse_moe(self, &logits, &idx, &w, &y, &out, dt)?;
+        if reap_on {
+            let w_ref = w.as_ref().ok_or_else(|| Error::Internal("missing MoE REAP weights".into()))?;
+            crate::prune::reap_collect::tap_sparse_moe(self, &logits, &idx, w_ref, &y, &out, dt)?;
         }
-        Ok(MoeTrace { idx, weights: w, out: out.try_reshape(x.shape())? })
+        Ok((idx, w, out.try_reshape(x.shape())?))
     }
 }
 

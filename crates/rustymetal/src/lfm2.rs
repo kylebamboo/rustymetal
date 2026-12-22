@@ -79,6 +79,21 @@ impl ShortConv {
             }
         };
         let proj = self.in_proj.forward_with(h, mm)?.try_astype(Dtype::F32)?;
+        if mm == crate::MatmulImpl::Fast
+            && h.device() == Device::Gpu
+            && crate::eval::fast_norm::fast_fusion_enabled()
+            && t == 1
+            && h.dtype() == Dtype::F32
+            && k >= 2
+            && b > 0
+            && st.conv.dtype() == Dtype::F32
+            && st.conv.shape() == [b, k - 1, d]
+            && b.checked_mul(k).and_then(|bk| bk.checked_mul(d)).is_some_and(|n| u32::try_from(n).is_ok())
+        {
+            let (y, next) = crate::eval::fast_shortconv::try_fast_lfm2_shortconv(&proj, &st.conv, &self.conv_w, b, k, d)?;
+            let out = self.out_proj.forward_with(&y, mm)?;
+            return Ok((out, LinearState { conv: next, s: st.s.clone() }));
+        }
         let part = |i: usize| proj.try_slice(-1, i * d, (i + 1) * d);
         let bx = part(0)?.try_binary(&part(2)?, BinaryOp::Mul)?;
         let xp = Array::try_concatenate(&[&st.conv, &bx], 1)?;

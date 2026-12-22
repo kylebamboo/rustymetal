@@ -20,7 +20,7 @@ use kernels::{MatmulParams, THREADGROUP};
 
 mod cpu;
 mod dispatch;
-mod fast_dispatch;
+pub(crate) mod fast_dispatch;
 mod layer;
 mod vjp;
 

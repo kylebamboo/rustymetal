@@ -69,6 +69,7 @@ impl Domain {
         } else if name.starts_with("t1_attn_")
             || name.starts_with("t1_moe_combine_rms_norm_")
             || name.starts_with("t1_gemma4_")
+            || name.starts_with("t1_lfm2_")
         {
             return Domain::FastAttn;
         } else if name.starts_with("t1_moe_") {
@@ -205,7 +206,7 @@ impl Domain {
             ),
             Domain::FastMoe => (
                 &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal"],
-                &["moe_mm_t1.metal", "moe_qmv_t1.metal", "moe_bucket_qmv_t1.metal", "moe_q40_t1.metal"],
+                &["moe_mm_t1.metal", "moe_qmv_t1.metal", "moe_bucket_qmv_t1.metal", "moe_q40_t1.metal", "moe_route_t1.metal"],
             ),
             Domain::FastAttn => (
                 &[],

@@ -5,6 +5,8 @@
 use reference::rng::Rng;
 use rustymetal::Device;
 
+mod fast_decode;
+mod fast_kernels;
 mod real;
 mod synth;
 mod template;

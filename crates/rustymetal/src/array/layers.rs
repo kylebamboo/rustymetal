@@ -216,6 +216,95 @@ impl Array {
         Ok((both.try_slice(0, 0, 1)?.try_reshape(self.shape())?, both.try_slice(0, 1, 2)?.try_reshape(self.shape())?))
     }
 
+    /// Tier T1 fused inter-block residual add + next pre-RMSNorm (`ExecMode::Fast`,
+    /// `msl/fast/norm_t1.metal` `t1_attn_add_rms_norm`, `docs/FP_CONTRACT_LFM2.md` §5.3): `self` is
+    /// residual `x [.., n]`, `out` is sublayer output `[.., n]`; returns `(s, h)` with `s = R(x + out)`
+    /// (`0-ULP` bit-identical to `x + out`) and `h = R(rms_norm(s, w, eps))` (`<= 8 ULP` in `f32`) for
+    /// at most `FAST_NORM_PAIR_MAX_ROWS` (16) rows on a 1024-thread GPU pipeline, or composes the
+    /// separate `Add` + `RmsNorm` ops otherwise.
+    pub fn try_fast_add_rms_norm(&self, out: &Array, w: &Array, eps: f32) -> Result<(Array, Array)> {
+        self.require_float("fast_add_rms_norm")?;
+        let n = self.shape().last().copied().unwrap_or(0);
+        let ok = n > 0
+            && self.size() > 0
+            && out.shape() == self.shape()
+            && out.dtype() == self.dtype()
+            && out.device() == self.device()
+            && w.shape() == [n]
+            && (w.dtype() == self.dtype() || w.dtype() == Dtype::F32)
+            && w.device() == self.device()
+            && kernels::row_len(n).is_ok()
+            && self.size().checked_mul(2).is_some_and(|sz| u32::try_from(sz).is_ok());
+        if !ok {
+            return Err(invalid(format!(
+                "fast_add_rms_norm: x {:?} {:?}, out {:?} {:?}, weight {:?} {:?}",
+                self.shape(),
+                self.dtype(),
+                out.shape(),
+                out.dtype(),
+                w.shape(),
+                w.dtype()
+            )));
+        }
+        if self.device() != crate::Device::Gpu
+            || self.size() / n > FAST_NORM_PAIR_MAX_ROWS
+            || !crate::eval::fast_norm::fast_fusion_caps().1
+        {
+            let s = self.try_binary(out, crate::BinaryOp::Add)?;
+            let h = if w.dtype() == s.dtype() {
+                s.try_rms_norm(w, eps)?
+            } else {
+                s.try_astype(w.dtype())?.try_rms_norm(w, eps)?.try_astype(s.dtype())?
+            };
+            return Ok((s, h));
+        }
+        let mut shape = vec![2];
+        shape.extend_from_slice(self.shape());
+        let both = Array::op(
+            Prim::FastAddRmsNorm { eps_bits: eps.to_bits() },
+            self.dtype(),
+            shape,
+            self.device(),
+            vec![self.try_contiguous()?, out.try_contiguous()?, w.try_contiguous()?],
+        )?;
+        Ok((
+            both.try_slice(0, 0, 1)?.try_reshape(self.shape())?,
+            both.try_slice(0, 1, 2)?.try_reshape(self.shape())?,
+        ))
+    }
+
+    /// Tier T1 fused single-token LFM2 gated shortconv (`ExecMode::Fast`, `docs/FP_CONTRACT_LFM2.md` §5.1):
+    /// `self` is `proj [B, 1, 3*D]` (`F32`); returns `(y [B, 1, D], next [B, K-1, D])`.
+    #[doc(hidden)]
+    pub fn try_fast_lfm2_shortconv(&self, past: &Array, conv_w: &Array) -> Result<(Array, Array)> {
+        let (b, k, d) = (
+            self.shape().first().copied().unwrap_or(0),
+            conv_w.shape().get(1).copied().unwrap_or(0),
+            conv_w.shape().first().copied().unwrap_or(0),
+        );
+        crate::eval::fast_shortconv::try_fast_lfm2_shortconv(self, past, conv_w, b, k, d)
+    }
+
+    /// Tier T1 fused MoE `route_v3` sigmoid top-k (`ExecMode::Fast`, `docs/FP_CONTRACT_LFM2.md` §5.2):
+    /// `self` is `logits [T, E]`; returns `idx: U32 [T, top_k]` in ascending expert-ID order.
+    #[doc(hidden)]
+    pub fn try_fast_moe_route_v3_topk(&self, top_k: usize, exp_probs_b: Option<&Array>) -> Result<Array> {
+        crate::moe::fast_dispatch::try_fast_moe_route_v3_topk(self, top_k, exp_probs_b)
+    }
+
+    /// Tier T1 fused MoE sigmoid weight-in-registers combine (`ExecMode::Fast`, `docs/FP_CONTRACT_LFM2.md` §5.2):
+    /// `self` is `y [T, top_k, D]`; returns `[T, D]`.
+    #[doc(hidden)]
+    pub fn try_fast_moe_combine_sigmoid(
+        &self,
+        logits: &Array,
+        idx: &Array,
+        norm: bool,
+        scale: f32,
+    ) -> Result<Array> {
+        crate::moe::fast_dispatch::try_fast_moe_combine_sigmoid(self, logits, idx, norm, scale)
+    }
+
     /// Tier T1 fused MoE per-expert down-scale + route-weighted combine + post-FFN RMSNorm for decode rows
     /// (`ExecMode::Fast`, `msl/fast/norm_t1.metal` `t1_moe_combine_rms_norm`): `self` is `d_exp [rows, top_k, d]`;
     /// returns `[rows, d]` for `rows <= FAST_NORM_PAIR_MAX_ROWS` (16), `top_k <= 16`, `d <= 4096` on a 1024-thread

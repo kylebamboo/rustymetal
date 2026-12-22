@@ -5,7 +5,7 @@
 
 #[path = "../support/tmp_path.rs"]
 mod tmp_path;
-use tmp_path::TmpPath;
+pub(super) use tmp_path::TmpPath;
 
 use super::*;
 use reference::gguf::{GgufFormat, dequant_f32, repack};
@@ -30,18 +30,18 @@ const THETA: f64 = 10000.0;
 const MOE_LAYERS: &str = "CCACA";
 const DENSE_LAYERS: &str = "CACA";
 
-struct Synth {
-    t: HashMap<String, Vec<f32>>,
-    layers: &'static str,
-    moe: bool,
+pub(super) struct Synth {
+    pub(super) t: HashMap<String, Vec<f32>>,
+    pub(super) layers: &'static str,
+    pub(super) moe: bool,
 }
 
-fn write_synth(path: &Path, moe: bool) -> Synth {
+pub(super) fn write_synth(path: &Path, moe: bool) -> Synth {
     write_synth_with(path, moe, &[])
 }
 
 /// As [`write_synth`], with metadata entries replaced or added (`arch.`-prefixed keys without the prefix).
-fn write_synth_with(path: &Path, moe: bool, tweaks: &[(&str, Value)]) -> Synth {
+pub(super) fn write_synth_with(path: &Path, moe: bool, tweaks: &[(&str, Value)]) -> Synth {
     let layers = if moe { MOE_LAYERS } else { DENSE_LAYERS };
     let arch = if moe { "lfm2moe" } else { "lfm2" };
     let k = |s: &str| format!("{arch}.{s}");
@@ -248,7 +248,7 @@ fn reference_logits(s: &Synth, tokens: &[u32]) -> Vec<f64> {
     x.iter().flat_map(|r| lin(head, &rms(r, g("token_embd_norm.weight")), V)).collect()
 }
 
-fn f32_cache(m: &rustymetal::nn::LlamaModel, chunk: Option<usize>) -> rustymetal::nn::KvCache {
+pub(super) fn f32_cache(m: &rustymetal::nn::LlamaModel, chunk: Option<usize>) -> rustymetal::nn::KvCache {
     m.new_cache_with(KvCacheConfig { store_dtype: Some(rustymetal::Dtype::F32), prefill_chunk: chunk, ..Default::default() }).unwrap()
 }
 
