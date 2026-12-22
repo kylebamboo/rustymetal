@@ -303,6 +303,9 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
             }
         }
     }
+    if let Some(nc) = &model.nemochonk {
+        v.extend(nc.arrays());
+    }
     push_norm(&model.norm, &mut v);
     if let Some(h) = &model.lm_head {
         lin(h, &mut v);

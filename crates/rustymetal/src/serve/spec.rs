@@ -446,7 +446,12 @@ impl SpecCtx<'_> {
 pub fn check_draft_arch(target: &LlamaModel, draft: &LlamaModel, kv_cfg: KvCacheConfig) -> Result<()> {
     let unsupported = |m: String| Err(Error::Unsupported(m));
     let recurrent = |m: &LlamaModel| {
-        m.config.hybrid.is_some() || m.qwen4.is_some() || m.inkling2.is_some() || m.glm5.is_some() || m.nemotron_h.is_some()
+        m.config.hybrid.is_some()
+            || m.qwen4.is_some()
+            || m.inkling2.is_some()
+            || m.glm5.is_some()
+            || m.nemotron_h.is_some()
+            || m.nemochonk.is_some()
     };
     if recurrent(target) {
         return unsupported(

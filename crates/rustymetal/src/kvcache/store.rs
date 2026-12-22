@@ -152,6 +152,11 @@ impl KvCache {
                 "Gemma 4 heterogeneous SWA / global-512 attention does not support --kv-window or --kv-quant cache overrides".into(),
             ));
         }
+        if m.nemochonk.is_some() && (config.window.is_some() || config.quant.is_some()) {
+            return Err(crate::Error::Unsupported(
+                "NemoChonk Sparse-MQA + DSA does not support --kv-window or --kv-quant cache overrides".into(),
+            ));
+        }
         if let Some(why) = m.swa_cache_unsupported(&config) {
             return Err(crate::Error::Unsupported(why));
         }

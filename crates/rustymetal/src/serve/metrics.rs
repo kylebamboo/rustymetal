@@ -441,6 +441,7 @@ mod tests {
                 default_tools_aware: false,
                 default_reads_effort: false,
                 default_small4_effort: false,
+                default_v15_effort: false,
                 default_harmony: false,
                 default_nemotron: false,
             }),

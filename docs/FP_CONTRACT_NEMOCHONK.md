@@ -1,0 +1,208 @@
+# Floating-Point Contract: NemoChonk (`nemochonk` / Mistral 5 Nano & Flash)
+
+This contract specifies the Tier-2 (`ExecMode::Exact`, `0-ULP` GPU == CPU == `crates/reference`)
+semantics for `Arch::NemoChonk` (`general.architecture = "nemochonk"`, Hugging Face
+`nemotron_shortcut`: Mistral 5 Nano 95B-A7B and Flash 422B-A24B).
+
+Every primitive in Slice 1 (`nemochonk-t2-exact`) executes exclusively through existing Tier-2
+primitives and `crates/reference::ops` with `0` new Metal shaders, producing bit-identical
+`to_bits()` outputs between `Device::Gpu` and `Device::Cpu`.
+
+---
+
+## 1. Architecture & Schedule
+
+- **Dimensions:** `d_model = 3072` (Nano, `40` trunk blocks + optional `blk.40` MTP) or `5632`
+  (Flash, `52` trunk blocks); `vocab_size = 262144` (untied `token_embd.weight` and
+  `output.weight`, `tie_word_embeddings = false`).
+- **Positional encoding:** Pure `NoPE` (`rope::DEFAULT_PARTIAL_FACTORS = 0.0` for `"nemochonk"`
+  and `"nemotron_shortcut"`). Zero RoPE dispatches on attention or DSA indexer.
+- **Header-driven per-block schedule:** Each trunk block `i in 0..block_count` has:
+  - Mixer kind: `Gdp` iff `head_count_kv[i] == 0`, else `SparseMqa` (`head_count_kv[i] == 1`,
+    uniform `head_count[i] == num_heads`).
+  - Optional FFN (`Option<NemoChonkFfnKind>`):
+    - `None` (mixer-only) when `feed_forward_length[i] == 0 && expert_feed_forward_length[i] == 0`.
+    - `Some(Dense(ff))` when `feed_forward_length[i] > 0 && expert_feed_forward_length[i] == 0`.
+    - `Some(Moe(ff_exp))` when `feed_forward_length[i] == 0 && expert_feed_forward_length[i] > 0`.
+    - Both non-zero in the same block is refused fail-closed with
+      `"nemochonk: block {i} invalid FFN schedule: {reason}"`.
+  - Inline MTP blocks `blk.{block_count..block_count + nextn_predict_layers}` are skipped in
+    Slice 1 (loaded in Slice 2).
+
+---
+
+## 2. Static FP32 3-Stream Wide Residual
+
+`num_streams = 3` (`hyper_connection.count = 3`). The initial stream state is the token embedding
+widened to `F32` and broadcast across 3 streams: `X in F32[B, T, 3, D]`.
+
+At HF load / `hf_to_gguf` conversion (precomputed once in `F32` and stored in GGUF):
+- `read[k]  = sigmoid_f32(read_logit[k])` (`hc_attn_read`, `hc_ffn_read`, `hc_moe_read`, `hc_head_read`)
+- `write[k] = mul(2.0, sigmoid_f32(write_logit[k]))` (`hc_attn_write`, `hc_ffn_write`)
+- `mix[i,j] = diag(sub(1.0, mul(max_forget, sigmoid_f32(-retention_logit[k]))))` with
+  `max_forget = 0.1` (`hc_attn_mix`, `hc_ffn_mix`)
+
+GGUF loader checks:
+- All `hc_*_read`, `hc_*_write`, `hc_*_mix` weights must be finite; non-finite values fail closed
+  with `"nemochonk: block {i} {param} contains non-finite weight"`.
+- Every off-diagonal entry `(i != j)` of `hc_{attn,ffn}_mix.weight` must be `== 0.0` (diagonal
+  static wide residual only, zero Sinkhorn); non-zero off-diagonals fail closed with
+  `"nemochonk: hc_{name}_mix has non-zero off-diagonal entry at ({i},{j})"`.
+
+Operations (strictly `F32`, **no FMA**):
+- **Read (3-term left fold):**
+  `sum = add(add(mul(read[0], X[0]), mul(read[1], X[1])), mul(read[2], X[2]))`
+  `h_in = RMSNorm(sum, norm_weight, eps = 1e-5)` (cast to activation dtype for projections).
+- **Write (diagonal update):**
+  For each stream `k in 0..3`:
+  `Y[k] = add(mul(mix[k, k], X[k]), mul(write[k], u_f32))`
+- **Shortcut MoE order:** On blocks with an MoE FFN, `shortcut = read(hc_moe_read, ffn_pre_exp_norm)`
+  is computed from `X` **before** the mixer writes to `X`; after the mixer writes, `cur =
+  read(hc_ffn_read, ffn_norm)` feeds the shared expert while `shortcut` feeds the routed MoE path.
+- **Final readout:** `read_head = add(add(mul(head_read[0], X[0]), mul(head_read[1], X[1])),
+  mul(head_read[2], X[2]))`, then `output_norm` (`RMSNorm`, `eps = 1e-5`), then `output.weight`
+  with `unemb_logits_in_fp32 = true` (hidden sliced to last token on `last_only` before `lm_head`).
+
+---
+
+## 3. Gated DeltaProduct (`GDP-3`) — Flattened `GatedDeltaRule`
+
+Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_heads`: `24` Nano,
+`40` Flash; mismatch fails closed with `"nemochonk: gdp num_groups {g} must equal num_heads {h}"`),
+`Dk = ssm.state_size = 128` (`<= MAX_DK = 256`), `Dv = ssm.inner_size / H = 64`,
+`R = num_householder = 3` (`>= 1`), `K_conv = ssm.conv_kernel = 4`.
+
+1. **Projections & layout:**
+   - `q = wq(h)` `[B, T, H * Dk]`
+   - `k = wk(h)` `[B, T, R * H * Dk]` (step-major `[R, H, Dk]` in GGUF; HF `[H, R, Dk]` reordered
+     during `hf_to_gguf`)
+   - `v = wv(h)` `[B, T, R * H * Dv]` (step-major `[R, H, Dv]` in GGUF)
+   - `gate = wg(h)` `[B, T, H * Dv]`
+   - `a = ssm_alpha(h)` `[B, T, H]`, `b = ssm_beta(h)` `[B, T, R * H]` (step-major `[R, H]` in GGUF)
+   - Any GDP multi-step projection dim not divisible by `3 * H` fails closed with
+     `"nemochonk: GDP projection {name:?} dim {got} is not divisible by 3 * {heads}"`.
+2. **Causal depthwise `conv=4` + `SiLU`:**
+   - `qkv = concat([q, k, v], -1)` with `conv_dim = H * (Dk + R * (Dk + Dv))` (`16896` Nano,
+     `28160` Flash; matches upstream `nemochonk.cpp:127,363-367`, `gdp.py:110-114`, and
+     `conversion/nemochonk.py:123-125`: `q_conv1d` is included unreordered at the front of
+     `ssm_conv1d.weight`, while `k_conv1d` and `v_conv1d` are reordered `[H, 3, D] -> [3, H, D]`).
+   - Tap accumulation order follows `FP_CONTRACT_LINEAR_ATTENTION.md`, followed by `silu_f32`.
+3. **L2 normalization (`q, k` only; `v` unnormalized):**
+   - `l2_norm(x) = x * rsqrt(sum_tree(x * x) + 1e-6)` over `Dk`.
+   - `q_hat = l2_norm(q) * rsqrt(f32(Dk))` (`sigma = rsqrt(128.0)`).
+   - `k_hat[r] = l2_norm(k[r])` for `r = 0..3`.
+4. **Gates (`F32`):**
+   - `ssm_a` stores precomputed `-exp_f32(A_log)` (`F32[H]`); `dt_bias` is `F32[H]`. Both must be
+     finite at load.
+   - `g = mul(ssm_a, softplus_f32(add(a_f32, dt_bias)))` where `softplus(x) = x > 20 ? x : log(1 + exp(x))`.
+   - If `ssm.decay_min` (`< 0`) is present, clamp `g = min(max(g, decay_min), 0.0)`.
+   - `alpha_0 = exp_f32(g)` (`[B, T, H]`).
+   - `beta = R_dt(sigmoid_f32(b_f32))` widened to `F32` (**no `x2` multiplier**).
+5. **Flattened `T_eff = 3 * T` on `Prim::GatedDeltaRule`:**
+   - Recurrent state `S` has shape `[B, H, Dv=64, Dk=128]` (`F32`, `24.0 MiB` Nano / `50.0 MiB`
+     Flash across all GDP layers; never triplicated).
+   - For each token `t` and step `r in 0..3`:
+     - `alpha_flat[t, 0] = alpha_0[t]`, `alpha_flat[t, 1] = 1.0`, `alpha_flat[t, 2] = 1.0`
+     - `q_flat[t, 0] = 0.0`, `q_flat[t, 1] = 0.0`, `q_flat[t, 2] = q_hat[t]`
+     - `k_flat[t, r] = k_hat[t, r]`, `v_flat[t, r] = v[t, r]`, `beta_flat[t, r] = beta[t, r]`
+   - Single `Array::try_gated_delta_rule` over `T_eff = 3 * T`; readout `y = y_flat[:, 2::3, :, :]`.
+   - `s_next` is detached (`s1.try_copy()?`) when snapshotted so `[state | y]` is never pinned.
+   - Speculative prefix slicing uses `m * 3` (`m = 1..T-1`) in `gdr_with_steps_r3`.
+6. **Pad-token bitwise invariance:**
+   - When `pad_mask` (`[B, T]`, `1` = pad, `0` = real; shape mismatch returns
+     `"gdp: pad_mask shape {got:?} must match [B, T]"`) is supplied:
+     - Pad rows zero `q, k, v` (`+0.0`), set `alpha_0 = 1.0`, `beta = +0.0`.
+     - `conv` window freezes across pad rows (carrying pre-pad 3 rows bit-identically).
+     - Recurrent state is guarded bitwise per batch row: `S = try_where(all_pad, S_old, S_new)`
+       (and per-step rollback when mixed pad/real rows exist so `(v - kv) * 0` cannot leak `NaN`
+       and `fma` cannot flip `-0.0`).
+     - Pad rows emit `+0.0` for `y` and mixer output.
+7. **Post-recurrence gated group norm:**
+   - Gate BEFORE norm: `g_y = mul(y, silu_f32(gate))` reshaped `[B, T, H, Dv]` (`num_groups == H`).
+   - Per-head `RMSNorm(g_y, ones[Dv], eps = 1e-5)` reshaped `[B, T, H * Dv]`, multiplied by
+     `ssm_norm.weight` (`[H * Dv]`), then `wo(out)`.
+
+---
+
+## 4. `ClampedReLU2(16.0)`, Shortcut Latent MoE & Router Bias
+
+- **`ClampedReLU2(c)` (`c = 16.0`):**
+  - Validate `c.is_finite() && c > 0.0`, else
+    `"nemochonk: ClampedReLU2 clamp {c} must be finite and > 0"`.
+  - T2 `0-ULP` sequence in `F32`:
+    `t = softcap_f32(x_f32, c) = mul(tanh_f32(mul(x_f32, div(1.0, c))), c)` (`div(1.0, 16.0) = 0.0625`
+    exact), `r = maximum(t, +0.0)` (`relu`, canonical NaN on NaN), `out = mul(r, r)`, rounded to
+    activation dtype.
+  - Boundary values: `+inf -> 256.0`, `-inf -> +0.0`, `-0.0 -> +0.0`, `NaN -> canonical 0x7fc00000`.
+  - Used by routed experts, shared experts, and dense MLP blocks.
+- **Router (`router_bias_space = "score"` pinned):**
+  - Refuse any `router_bias_space != "score"` fail-closed with
+    `"nemochonk: router_bias_space {space:?} unsupported; only \"score\" is implemented"`.
+  - `s[e] = sigmoid_f32(logit[e])`; top-`k` (`10`) selection on `add(s[e], exp_probs_b[e])`
+    (ties lower expert id, `-0.0 == +0.0`, subnormals flushed, `NaN` last); weights are unbiased
+    `s[e]` of the top-`k` experts, renormalized `w / (sum + 1e-20)` when `expert_weights_norm` is
+    true, then multiplied by `expert_weights_scale` (`3.16`), rounded to activation dtype.
+- **2-Matrix Latent MoE + `fc2_norm` (`ffn_routed_norm`):**
+  - Refuse `blk.{i}.ffn_gate_exps.weight` fail-closed with
+    `"nemochonk: block {i} unexpected ffn_gate_exps.weight (2-matrix up/down MoE only)"`.
+  - `latent_in = ffn_latent_down(shortcut)` (`3072 -> 768` Nano / `5632 -> 1536` Flash).
+  - Routed experts: `y_e = down_e(ClampedReLU2(16.0, up_e(latent_in)))`.
+  - Combine routed FP32 latent partials (`dot_chain` FMA via `crate::moe::combine`) -> round **ONCE**
+    to activation dtype -> `ffn_routed_norm` (`RMSNorm`, `eps = 1e-5`) -> `ffn_latent_up` ->
+    add shared expert `ffn_down_shexp(ClampedReLU2(16.0, ffn_up_shexp(cur)))`.
+
+---
+
+## 5. Strict FP32 DSA Indexer & `16Q/1KV D=256` NoPE MQA
+
+- **Indexer (`H_idx = 4` Nano / `8` Flash, `D_idx = 128`, `top_k = 2048`, `kpool = 1`):**
+  - All indexer arithmetic runs strictly in `F32` (never narrowed to `F16`/`BF16`):
+    - `k = LayerNorm_f32(indexer_attn_k(x), indexer_k_norm.weight, indexer_k_norm.bias, eps = 1e-6)`
+      (`[B, T_q, D_idx]`, 1 shared key head), cached in `cache.qwen4_idx_k[i]`.
+    - `kpool == 1`: `cache.qwen4_idx_pool[i]` is ALWAYS `None` (`0 B` allocated).
+    - **Silent non-error fallback:** When `n_kv <= top_k` (`<= 2048`), skip `q` / `weights` / top-k
+      selection and run full causal attention with zero warning.
+    - When `n_kv > top_k`:
+      - `q_in = LayerNorm_f32(x_f32, indexer_q_norm.weight, indexer_q_norm.bias, eps = 1e-6)`
+      - `q = reshape(indexer_attn_q_b(q_in), [B, T_q, H_idx, D_idx])` (`F32`)
+      - `w = mul(indexer_proj(x)_f32, rsqrt(f32(D_idx * H_idx)))` (`[B, T_q, H_idx]`)
+      - `scores[b, t, s] = sum_{h=0..H_idx-1} mul(w[b, t, h], relu(dot_chain(q[b, t, h], k[b, s])))`
+        (left fold over `h = 0..H_idx - 1`).
+      - Tiling: when `t_k > 4096` and `t_q > 64`, tile `t_q` into chunks of `<= 64` rows for
+        `Prim::QsaSelect` (`r = 1`, `b_top = top_k`) to bound bitonic scratch memory.
+      - Selection: top-`top_k` over causal-visible keys (`0..=offset + i`), ties lowest key index,
+        `-0.0 == +0.0`, `NaN` last, selected indices emitted in ascending order.
+- **NoPE MQA (`16` Q / `1` KV, `D = 256`):**
+  - Scale `1.0 / sqrt(256.0) = 0.0625`.
+  - Uses `sparse_gqa_attention_cached_with` (`Prim::QsaAttention` when `Gathered`, exact causal
+    attention when `AllCausal`).
+
+---
+
+## 6. Memory Accounting & `hf_to_gguf` Streaming Rules
+
+- **KV + DSA accounting:**
+  - Nano (`8` Sparse-MQA layers, `1` KV head, `D = 256`, BF16 store): `8.0 KiB/tok` K+V +
+    `4.0 KiB/tok` FP32 shared `idx_k` (`0 B` `idx_pool`) = **`12.0 KiB/tok`** (`12288 B/tok`).
+  - Flash (`12` Sparse-MQA layers): `12.0 KiB/tok` K+V + `6.0 KiB/tok` FP32 `idx_k` = **`18.0 KiB/tok`**.
+  - GDP-3 recurrent state (`S` FP32 `[H, 64, 128]` + 3-row `conv` `[3, conv_dim]`):
+    **`~27.0 MiB` Nano** (`24.0 MiB` `S` + `~3.0 MiB` `conv`) / **`~56.25 MiB` Flash** (`50.0 MiB` `S`
+    + `~6.25 MiB` `conv`).
+- **`hf_to_gguf` `0-ULP` & streaming rules:**
+  - Zero `mmap`, zero `unsafe`: parse safetensors headers via plain `std::fs::File`, read tensor
+    payloads via offset-sorted `FileExt::read_exact_at` into slabs `<= 1.5 GiB` through chunked
+    `GgufWriter::begin_tensor` / `write_tensor_chunk` / `end_tensor`.
+  - Skip `*.qscale_weight` ONLY when paired `<base>.weight` is `BF16`/`F16`/`F32` (never multiply
+    `W * qscale_weight`); verify BF16 finiteness directly on raw `u16` (`(bits & 0x7f80) != 0x7f80`,
+    `0-ULP` copy). Emit once to stderr:
+    `"hf_to_gguf: note: skipping {n} BF16 qscale_weight metadata tensors (weights already scaled)"`.
+  - Refuse `FITQ`, `F8_E4M3`/`F8_E5M2`, orphan `*.qscale_weight`, and `consolidated-*.safetensors`.
+
+---
+
+## 7. Numerical Tolerance Rule
+
+- **Tier T2 (`ExecMode::Exact`):** **`0-ULP`** (`to_bits()` identical) across `Device::Gpu`,
+  `Device::Cpu`, and `crates/reference` for every NemoChonk primitive, pad-mask invariance, and
+  `hf_to_gguf` BF16 trunk copy.
+- **Tier T1 (`ExecMode::Fast`, Slice 2):** Bounded, never cross-tier `0-ULP` tested against T2.

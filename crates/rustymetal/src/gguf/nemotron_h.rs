@@ -242,6 +242,7 @@ impl Gguf {
             glm5: None,
             gpt_oss: None,
             nemotron_h: Some(nh),
+            nemochonk: None,
             nanbeige: None,
         })
     }
@@ -349,6 +350,7 @@ impl Gguf {
             gpt_oss: None,
             nanbeige: None,
             nemotron_h: Some(Box::new(NemotronHExtra { config: nh, layers: blocks })),
+            nemochonk: None,
             // `--f32-residual` changes nothing here (the activations are f32 already) but is honoured as the
             // user's flag, so the adapter / excise refusals name Nemotron-H, not a flag nobody passed
             f32_residual: opts.f32_residual,

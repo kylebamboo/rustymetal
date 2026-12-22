@@ -31,6 +31,7 @@ pub struct Conversion {
 impl Conversion {
     /// Read `dir` and plan the conversion (no tensor data is read yet).
     pub fn plan(dir: &Path, opts: &ConvertOptions) -> Result<Conversion> {
+        super::nemochonk::check_unsupported_containers(dir)?;
         if !matches!(opts.outtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
             return Err(Error::InvalidArgument(format!("outtype {} (F32, F16 or BF16)", opts.outtype.name())));
         }

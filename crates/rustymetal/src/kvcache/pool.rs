@@ -199,6 +199,7 @@ impl PagedKvPool {
             || model.inkling2.is_some()
             || model.glm5.is_some()
             || model.nemotron_h.is_some()
+            || model.nemochonk.is_some()
             || model.layers.iter().any(|l| !matches!(l.mixer, crate::nn::Mixer::Attention(_)));
         if has_recurrent {
             return Err(Error::Unsupported(

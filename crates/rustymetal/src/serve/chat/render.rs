@@ -60,9 +60,9 @@ pub struct ChatRenderConfig {
     /// Whether `default_template` reads `reasoning_effort` (the Muse Glimmer 1.5 template, which
     /// accepts only `low` / `medium` / `high` / `xhigh`): the request's controls are mapped onto those.
     pub default_reads_effort: bool,
-    /// Whether `default_template` is Mistral Small 4's (`reasoning_effort` is `none` or `high` only):
-    /// the request's effort word is mapped onto those.
+    /// Whether `default_template` is Mistral Small 4's (`none`|`high`) or `v15` (`low`|`high`|`max`).
     pub default_small4_effort: bool,
+    pub default_v15_effort: bool,
     /// Whether `default_template` is the gpt-oss Harmony template: `reasoning_effort` is mapped
     /// onto `low` / `medium` / `high` and assistant reasoning moves to the `thinking` field.
     pub default_harmony: bool,
@@ -105,13 +105,13 @@ impl ChatRenderConfig {
                 is_qwen4,
                 default_tools_aware: false,
                 default_reads_effort: false,
-                default_small4_effort: false,
+                default_small4_effort: false, default_v15_effort: false,
                 default_harmony: false,
                 default_nemotron: false,
             });
         }
 
-        let compile_src = |raw: &str| -> Result<(ChatTemplate, bool, bool, bool, bool, bool)> {
+        let compile_src = |raw: &str| -> Result<(ChatTemplate, [bool; 6])> {
             let src = if presets::is_jinja_source(raw) {
                 raw
             } else {
@@ -123,11 +123,12 @@ impl ChatRenderConfig {
                 })?
             };
             let harmony = src.contains("<|channel|>analysis<|message|>") && src.contains("message.thinking");
-            Ok((ChatTemplate::parse(src)?, template_mentions_tools(src), src.contains("reasoning_effort_map"), super::mistral_effort::is_small4_template(src), harmony, super::nemotron_effort::is_nemotron_template(src)))
+            let (small4, v15) = super::mistral_effort::detect(src);
+            Ok((ChatTemplate::parse(src)?, [template_mentions_tools(src), src.contains("reasoning_effort_map"), small4, v15, harmony, super::nemotron_effort::is_nemotron_template(src)]))
         };
 
         if let Some(ov) = template_override.map(str::trim).filter(|s| !s.is_empty()) {
-            let (compiled, aware, effort, small4, harmony, nemotron) = compile_src(ov)?;
+            let (compiled, [aware, effort, small4, v15, harmony, nemotron]) = compile_src(ov)?;
             return Ok(Self {
                 use_jinja: true,
                 default_template: Some(compiled),
@@ -136,18 +137,18 @@ impl ChatRenderConfig {
                 is_qwen4,
                 default_tools_aware: aware,
                 default_reads_effort: effort,
-                default_small4_effort: small4,
+                default_small4_effort: small4, default_v15_effort: v15,
                 default_harmony: harmony,
                 default_nemotron: nemotron,
             });
         }
 
-        let (default_template, default_tools_aware, default_reads_effort, default_small4_effort, default_harmony, default_nemotron) = match tok.chat_template() {
+        let (default_template, [default_tools_aware, default_reads_effort, default_small4_effort, default_v15_effort, default_harmony, default_nemotron]) = match tok.chat_template() {
             Some(raw) => {
-                let (t, aware, effort, small4, harmony, nemotron) = compile_src(raw)?;
-                (Some(t), aware, effort, small4, harmony, nemotron)
+                let (t, flags) = compile_src(raw)?;
+                (Some(t), flags)
             }
-            None => (None, false, false, false, false, false),
+            None => (None, [false; 6]),
         };
         let tool_use_template = match tok.chat_template_variant("tool_use") {
             Some(raw) => compile_src(raw).ok().map(|(t, ..)| t),
@@ -162,7 +163,7 @@ impl ChatRenderConfig {
             is_qwen4,
             default_tools_aware,
             default_reads_effort,
-            default_small4_effort,
+            default_small4_effort, default_v15_effort,
             default_harmony,
             default_nemotron,
         })
@@ -528,9 +529,7 @@ impl ChatRenderConfig {
         if is_muse_atem && self.default_reads_effort {
             super::muse_effort::normalize(&mut ctx, disable_thinking);
         }
-        if self.default_small4_effort {
-            super::mistral_effort::normalize(&mut ctx);
-        }
+        super::mistral_effort::normalize_for(self.default_small4_effort, self.default_v15_effort, &mut ctx, disable_thinking);
         if harmony {
             super::harmony_effort::normalize(&mut ctx, disable_thinking);
         }

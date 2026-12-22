@@ -1,0 +1,116 @@
+//! `ClampedReLU2(16.0)`, dense MLP, and Shortcut Latent 2-matrix MoE with `fc2_norm`
+//! (`ffn_routed_norm`) and post-sigmoid `"score"` router bias (`docs/FP_CONTRACT_NEMOCHONK.md` §4).
+
+use super::lin_forward;
+use crate::moe::{Experts, V3RoutingConfig, combine, route_v3};
+use crate::nn::{Linear, RmsNorm};
+use crate::{Array, BinaryOp, Dtype, Error, Result};
+
+/// Tier-2 `0-ULP` `ClampedReLU2(c)` (`c = 16.0`):
+/// `t = softcap_f32(x_f32, c)`, `r = relu(t)`, `out = mul(r, r)`, rounded to `x.dtype()`.
+///
+/// Boundary values: `+inf -> c^2 (256.0)`, `-inf -> +0.0`, `-0.0 -> +0.0`, `NaN -> canonical NaN`.
+pub fn clamped_relu2(x: &Array, clamp: f32) -> Result<Array> {
+    if !clamp.is_finite() || clamp <= 0.0 {
+        return Err(Error::InvalidArgument(format!(
+            "nemochonk: ClampedReLU2 clamp {clamp} must be finite and > 0"
+        )));
+    }
+    let dt = x.dtype();
+    let x32 = x.try_astype(Dtype::F32)?;
+    let t = crate::inkling2::softcap_f32(&x32, clamp)?;
+    let r = t.try_relu()?;
+    r.try_binary(&r, BinaryOp::Mul)?.try_astype(dt)
+}
+
+/// Dense `ClampedReLU2(16.0)` feed-forward block (`down(clamped_relu2(up(x)))`).
+pub struct NemoChonkDenseMlp {
+    pub up: Linear,
+    pub down: Linear,
+    pub relu_clamp: f32,
+}
+
+impl NemoChonkDenseMlp {
+    pub fn forward(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+        let dt = x.dtype();
+        let u = lin_forward(&self.up, x, mm)?.try_astype(dt)?;
+        let a = clamped_relu2(&u, self.relu_clamp)?;
+        lin_forward(&self.down, &a, mm)?.try_astype(dt)
+    }
+
+    pub fn arrays(&self, out: &mut Vec<Array>) {
+        crate::mtp::lin_arrays(&self.up, out);
+        crate::mtp::lin_arrays(&self.down, out);
+    }
+}
+
+/// Shortcut Latent 2-matrix MoE (`up`/`down` experts, `fc2_norm`, shared expert, `"score"` router).
+pub struct NemoChonkMoe {
+    pub router: Linear,
+    pub exp_probs_b: Array,
+    pub latent_down: Linear,
+    pub latent_up: Linear,
+    /// `ffn_routed_norm` (`fc2_norm`): applied after routed combine rounds ONCE to activation dtype.
+    pub routed_norm: RmsNorm,
+    pub up: Experts,
+    pub down: Experts,
+    pub shared_up: Linear,
+    pub shared_down: Linear,
+    pub top_k: usize,
+    pub norm_topk_prob: bool,
+    pub scale: f32,
+    pub relu_clamp: f32,
+}
+
+impl NemoChonkMoe {
+    /// Forward pass: `cur` (`[rows, D]`, post-mixer read) feeds the shared expert, while
+    /// `shortcut` (`[rows, D]`, pre-mixer read) feeds the router and routed latent experts.
+    pub fn forward(&self, cur: &Array, shortcut: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+        let &[rows, d] = cur.shape() else {
+            return Err(Error::InvalidArgument(format!(
+                "nemochonk moe expects 2-D [rows, D], got {:?}",
+                cur.shape()
+            )));
+        };
+        let dt = cur.dtype();
+        let logits = lin_forward(&self.router, shortcut, mm)?;
+        let cfg = V3RoutingConfig {
+            sigmoid_routing: true,
+            routed_scaling_factor: self.scale,
+            n_group: 1,
+            topk_group: 1,
+        };
+        let (idx, w) = route_v3(&logits, self.top_k, self.norm_topk_prob, &cfg, Some(&self.exp_probs_b), dt)?;
+
+        let latent_in = lin_forward(&self.latent_down, shortcut, mm)?.try_astype(dt)?;
+        let l_dim = latent_in.shape()[1];
+        let hb = latent_in
+            .try_reshape(&[rows, 1, l_dim])?
+            .try_broadcast_to(&[rows, self.top_k, l_dim])?;
+        let up_out = clamped_relu2(&self.up.forward_with(&hb, &idx, mm)?, self.relu_clamp)?;
+        let down_out = self.down.forward_with(&up_out, &idx, mm)?;
+
+        // Combine FP32 routed latent partials (dot_chain FMA), rounding ONCE to `dt`, then RMSNorm.
+        let combined = combine(&w, &down_out)?;
+        let normed = self.routed_norm.forward(&combined)?;
+        let routed = lin_forward(&self.latent_up, &normed, mm)?.try_astype(dt)?;
+
+        let sh_u = lin_forward(&self.shared_up, cur, mm)?.try_astype(dt)?;
+        let sh_a = clamped_relu2(&sh_u, self.relu_clamp)?;
+        let shared = lin_forward(&self.shared_down, &sh_a, mm)?.try_astype(dt)?;
+
+        let out = shared.try_binary(&routed, BinaryOp::Add)?;
+        debug_assert_eq!(out.shape(), [rows, d]);
+        Ok(out)
+    }
+
+    pub fn arrays(&self, out: &mut Vec<Array>) {
+        out.push(self.exp_probs_b.clone());
+        out.push(self.routed_norm.weight.clone());
+        for l in [&self.router, &self.latent_down, &self.latent_up, &self.shared_up, &self.shared_down] {
+            crate::mtp::lin_arrays(l, out);
+        }
+        out.extend(self.up.arrays());
+        out.extend(self.down.arrays());
+    }
+}

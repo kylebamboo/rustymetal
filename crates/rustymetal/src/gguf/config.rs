@@ -29,6 +29,7 @@ pub enum Arch {
     GptOss,
     NemotronH,
     NemotronHMoe,
+    NemoChonk,
     Nanbeige,
     MiniCpm5Moe,
     Lfm2,
@@ -37,7 +38,7 @@ pub enum Arch {
 
 /// The GGUF reference's `general.architecture` names, in [`Arch`] order (each has a partial-RoPE factor
 /// in `rope::DEFAULT_PARTIAL_FACTORS`).
-const ARCH_NAMES: [(&str, Arch); 31] = [
+const ARCH_NAMES: [(&str, Arch); 32] = [
     ("llama", Arch::Llama),
     ("mistral3", Arch::Llama),
     ("ministral3", Arch::Llama),
@@ -65,6 +66,7 @@ const ARCH_NAMES: [(&str, Arch); 31] = [
     ("gpt-oss", Arch::GptOss),
     ("nemotron_h", Arch::NemotronH),
     ("nemotron_h_moe", Arch::NemotronHMoe),
+    ("nemochonk", Arch::NemoChonk),
     ("nanbeige", Arch::Nanbeige),
     ("minicpm5_moe", Arch::MiniCpm5Moe),
     ("lfm2", Arch::Lfm2),
@@ -116,7 +118,7 @@ impl Arch {
 
     /// Whether the architecture has sparse MoE layers.
     pub fn is_moe(self) -> bool {
-        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop | Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear | Arch::GptOss | Arch::MiniCpm5Moe)
+        matches!(self, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Qwen35Moe | Arch::Qwen4Exp | Arch::Llama4 | Arch::Inkling2 | Arch::Inkling2Loop | Arch::DeepSeek2 | Arch::Glm5Next | Arch::KimiLinear | Arch::GptOss | Arch::MiniCpm5Moe | Arch::NemoChonk)
     }
 
     /// Whether the architecture is `inkling2` or `inkling2_loop`.
@@ -192,6 +194,8 @@ pub struct ModelConfig {
     pub gpt_oss: Option<crate::gpt_oss::GptOssConfig>,
     /// Nemotron-H (`nemotron_h` / `nemotron_h_moe`) block kinds, Mamba2 and routing hyper-parameters.
     pub nemotron_h: Option<crate::nemotron_h::NemotronHConfig>,
+    /// NemoChonk (`nemochonk`) per-block schedule, GDP-3, FP32 DSA and Shortcut MoE hyper-parameters.
+    pub nemochonk: Option<crate::nemochonk::NemoChonkConfig>,
     /// Nanbeige (`nanbeige`) looped-stack schedule.
     pub nanbeige: Option<crate::nanbeige::NanbeigeLoop>,
 }
@@ -250,6 +254,9 @@ impl Gguf {
         let arch = Arch::check_supported(name)?;
         if arch.is_nemotron_h() {
             return self.nemotron_h_config(arch, name);
+        }
+        if arch == Arch::NemoChonk {
+            return self.nemochonk_config(arch, name);
         }
         if arch.is_lfm2() {
             return self.lfm2_config(arch, name);
@@ -520,6 +527,6 @@ impl Gguf {
             }
             config.sliding_window = Some(sw);
         }
-        Ok(ModelConfig { arch, config, context_length, rope_scaling, mtp_layers, qwen4, llama4, inkling2, muse, gemma4, deepseek2, glm5, gpt_oss, nemotron_h: None, nanbeige })
+        Ok(ModelConfig { arch, config, context_length, rope_scaling, mtp_layers, qwen4, llama4, inkling2, muse, gemma4, deepseek2, glm5, gpt_oss, nemotron_h: None, nemochonk: None, nanbeige })
     }
 }

@@ -517,7 +517,10 @@ impl KvCache {
             )));
         }
         self.capture_spec_steps = tokens.len() > 1
-            && (model.config.hybrid.is_some() || model.qwen4.is_some() || model.glm5.is_some());
+            && (model.config.hybrid.is_some()
+                || model.qwen4.is_some()
+                || model.glm5.is_some()
+                || model.nemochonk.is_some());
         let res = model.forward(tokens, self, false);
         self.capture_spec_steps = false;
         res

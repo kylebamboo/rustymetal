@@ -108,6 +108,14 @@ pub fn attach(
     exec: ExecMode,
     limits: (Option<usize>, Option<usize>),
 ) -> Result<std::sync::Arc<media::MediaStore>> {
+    if model.nemochonk.is_some() {
+        let g = Gguf::open(path, model.device)?;
+        if VisionModel::read_config(&g)?.kind == ProjectorKind::Pixtral {
+            return Err(Error::Unsupported(
+                "Pixtral vision projector for NemoChonk is not supported until Slice 3 (nemochonk-vision-and-ssd-stream)".into(),
+            ));
+        }
+    }
     let mut vm = VisionModel::load(path, model.device)?;
     vm.set_exec_mode(exec);
     vm.set_token_limits(limits.0, limits.1)?;

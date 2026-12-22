@@ -58,6 +58,8 @@ pub const DEFAULT_PARTIAL_FACTORS: &[(&str, f64)] = &[
     ("glm4_moe_lite", 1.0),
     ("nemotron_h", 1.0),
     ("nemotron_h_moe", 1.0),
+    ("nemochonk", 0.0),
+    ("nemotron_shortcut", 0.0),
     ("nanbeige", 1.0),
     ("minicpm5_moe", 1.0),
     ("lfm2", 1.0),

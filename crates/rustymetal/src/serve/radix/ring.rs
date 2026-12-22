@@ -660,7 +660,7 @@ mod tests {
             Arc::new(crate::serve::chat::ChatRenderConfig {
                 use_jinja: false, default_template: None, tool_use_template: None,
                 default_kwargs: Vec::new(), is_qwen4: false, default_tools_aware: false,
-                default_reads_effort: false, default_small4_effort: false,
+                default_reads_effort: false, default_small4_effort: false, default_v15_effort: false,
                 default_harmony: false, default_nemotron: false,
             }),
         );

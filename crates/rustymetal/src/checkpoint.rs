@@ -64,6 +64,7 @@ impl LlamaModel {
             || self.glm5.is_some()
             || self.gpt_oss.is_some()
             || self.nemotron_h.is_some()
+            || self.nemochonk.is_some()
             || self.nanbeige.is_some()
             || self.media.is_some()
         {
@@ -93,6 +94,7 @@ impl LlamaModel {
             glm5: None,
             gpt_oss: None,
             nemotron_h: None,
+            nemochonk: None,
             nanbeige: None,
             f32_residual: self.f32_residual,
             media: None,

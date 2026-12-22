@@ -67,12 +67,13 @@ pub(crate) fn eval_with_states(y: &Array, cache: &crate::kvcache::KvCache) -> Re
 /// embedding's dtype), plus the linear layers' states ([`state_estimate`]).
 pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usize, reserve: usize, config: &crate::kvcache::KvCacheConfig, usage: crate::kvcache::KvUse) -> crate::kvcache::KvEstimate {
     // Qwen4's QSA indexer and MTP stores size themselves from the context, not from the hint
-    let reserve = if m.qwen4.is_some() { 0 } else { reserve };
+    let reserve = if m.qwen4.is_some() || m.nemochonk.is_some() { 0 } else { reserve };
     let c = &m.config;
-    let layers = match (&m.inkling2, &m.nemotron_h) {
+    let layers = match (&m.inkling2, &m.nemotron_h, &m.nemochonk) {
         _ if m.nanbeige.is_some() => m.cache_layers(),
-        (Some(ink), _) => ink.config.cache_slots(),
-        (_, Some(nh)) => nh.config.kinds.iter().filter(|&&k| k == crate::nemotron_h::NhKind::Attention).count(),
+        (Some(ink), _, _) => ink.config.cache_slots(),
+        (_, Some(nh), _) => nh.config.kinds.iter().filter(|&&k| k == crate::nemotron_h::NhKind::Attention).count(),
+        (_, _, Some(nc)) => nc.config.attention_block_count(),
         _ => m.layers.iter().filter(|l| l.attn().is_some()).count(),
     };
     let dt = m.activation_dtype();
@@ -89,6 +90,9 @@ pub(crate) fn kv_estimate(m: &crate::nn::LlamaModel, prompt: usize, context: usi
     }
     if let Some(ds) = &m.deepseek2 {
         crate::deepseek2::adjust_kv_estimate(&mut est, ds, dt, context, config);
+    }
+    if let Some(nc) = &m.nemochonk {
+        crate::nemochonk::adjust_kv_estimate(&mut est, nc, c, dt, prompt, context, config, usage);
     }
     if let Some(l4) = &m.llama4
         && l4.config.attn_chunk_size > 0

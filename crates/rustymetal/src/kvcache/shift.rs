@@ -26,6 +26,7 @@ pub(crate) fn context_shift_unsupported(model: &LlamaModel, cfg: &KvCacheConfig)
         || model.deepseek2.is_some()
         || model.glm5.is_some()
         || model.nemotron_h.is_some()
+        || model.nemochonk.is_some()
     {
         return Some("this architecture (QSA / iRoPE / MLA / per-layer windows / recurrent state) has no position-free key rotation");
     }

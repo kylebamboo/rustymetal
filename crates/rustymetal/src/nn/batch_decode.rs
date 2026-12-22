@@ -52,6 +52,7 @@ impl LlamaModel {
             && self.deepseek2.is_none()
             && self.glm5.is_none()
             && self.nemotron_h.is_none()
+            && self.nemochonk.is_none()
             && self.nanbeige.is_none()
             && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)))
     }

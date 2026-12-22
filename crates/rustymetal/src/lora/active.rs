@@ -116,6 +116,9 @@ impl LlamaModel {
         if self.nemotron_h.is_some() {
             return Err(Error::Unsupported(format!("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on {} models", self.nh_label())));
         }
+        if self.nemochonk.is_some() {
+            return Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on NemoChonk models".into()));
+        }
         if self.config.hybrid.is_none() && self.layers.iter().any(|l| l.attn().is_some_and(|a| a.output_gate)) {
             return Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not supported on MiniCPM5 (gated attention) models".into()));
         }
@@ -136,6 +139,8 @@ impl LlamaModel {
             Some(self.hybrid_arch_label())
         } else if self.nemotron_h.is_some() {
             Some(self.nh_label())
+        } else if self.nemochonk.is_some() {
+            Some("NemoChonk")
         } else if self.nanbeige.is_some() {
             Some("Nanbeige (looped shared layers)")
         } else if self.config.hybrid.is_none() && self.layers.iter().any(|l| l.attn().is_some_and(|a| a.output_gate)) {

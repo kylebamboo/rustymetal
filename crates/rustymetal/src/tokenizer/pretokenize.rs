@@ -18,6 +18,10 @@ pub(super) const QWEN_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}
 /// Qwen3.5: letters joined with combining marks (`[\p{L}\p{M}]+`), single digits.
 pub(super) const QWEN35_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 pub(super) const LLAMA3_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Mistral Tekken (`v11+` / NemoChonk `n4-v6`): camelCase-aware `[\p{L}\p{M}]`, single digits, no contractions.
+pub(super) const TEKKEN_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Tekken variant excluding `\p{M}` from the punctuation class (`llama.cpp #30787`).
+pub(super) const TEKKEN_PATTERN_M: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Pattern {
@@ -376,9 +380,9 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
                 // and matches single `\p{N}` digits; both join `\p{M}` marks to letters.
                 let is_tekken = matches!(pattern, Pattern::Tekken);
                 let is_lm4 = |ch: char| cl.l(ch) || cl.m(ch);
-                let is_up = |ch: char| is_lm4(ch) && !ch.is_ascii_lowercase();
-                let is_lo = |ch: char| is_lm4(ch) && !ch.is_ascii_uppercase();
-                let has_pref = !is_crlf(c) && !is_l(c) && !is_n(c);
+                let is_up = |ch: char| cl.m(ch) || (cl.l(ch) && !cl.kimi_lower_only(ch));
+                let is_lo = |ch: char| cl.m(ch) || (cl.l(ch) && !cl.kimi_upper_only(ch));
+                let has_pref = !is_crlf(c) && !(if is_tekken { is_lm4(c) } else { is_l(c) }) && !is_n(c);
                 // Branch 1: [^\r\n\p{L}\p{N}]? U* L+ (contraction? for Gpt4o)
                 for p in if has_pref { &[1usize, 0][..] } else { &[0][..] } {
                     let s = i + p;
@@ -416,13 +420,14 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
                     }
                     return j;
                 }
-                // Branch 4: ' '?[^\s\p{L}\p{N}]+[\r\n/]*
+                // Branch 4: ' '?[^\s\p{L}\p{N}]+[\r\n/]* (Tekken #30787 excludes \p{M} from punct)
                 let is_crlf_slash = |ch: char| is_crlf(ch) || ch == '/';
-                if c == ' ' && i + 1 < n && cl.other(at(i + 1)) {
-                    return run(run(i + 1, &|ch| cl.other(ch)), &is_crlf_slash);
+                let is_punct = |ch: char| if is_tekken { !cl.s(ch) && !is_lm4(ch) && !cl.n(ch) } else { cl.other(ch) };
+                if c == ' ' && i + 1 < n && is_punct(at(i + 1)) {
+                    return run(run(i + 1, &is_punct), &is_crlf_slash);
                 }
-                if cl.other(c) {
-                    return run(run(i, &|ch| cl.other(ch)), &is_crlf_slash);
+                if is_punct(c) {
+                    return run(run(i, &is_punct), &is_crlf_slash);
                 }
                 // Branches 5-7: \s*[\r\n]+ | \s+(?!\S) | \s+
                 let r = run(i, &is_s);

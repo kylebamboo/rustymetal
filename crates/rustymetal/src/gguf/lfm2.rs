@@ -150,6 +150,7 @@ impl Gguf {
             glm5: None,
             gpt_oss: None,
             nemotron_h: Some(nh),
+            nemochonk: None,
             nanbeige: None,
         })
     }
@@ -245,6 +246,7 @@ impl Gguf {
             gpt_oss: None,
             nanbeige: None,
             nemotron_h: Some(Box::new(NemotronHExtra { config: nh, layers: blocks })),
+            nemochonk: None,
             f32_residual: opts.f32_residual,
             media: None,
             sampling_arch: None,

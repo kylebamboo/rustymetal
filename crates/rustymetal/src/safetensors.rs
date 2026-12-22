@@ -206,6 +206,40 @@ impl SafeTensors {
 
 type Header = (usize, Vec<TensorInfo>, Vec<(String, String)>);
 
+/// Parse only the safetensors header of `path` using plain [`std::fs::File`] I/O (zero `mmap`,
+/// zero `unsafe`). Returns `(data_start, tensors, metadata)`.
+pub(crate) fn parse_header_from_file(path: &Path) -> Result<Header> {
+    use std::io::Read as _;
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    let mut f = std::fs::File::open(path).map_err(io)?;
+    let total = usize::try_from(f.metadata().map_err(io)?.len())
+        .map_err(|_| Error::Format(format!("{}: file length overflows usize", path.display())))?;
+    let mut n8 = [0u8; 8];
+    f.read_exact(&mut n8).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::Format(format!("{}: file shorter than the 8-byte header length", path.display()))
+        } else {
+            io(e)
+        }
+    })?;
+    let n = usize::try_from(u64::from_le_bytes(n8))
+        .map_err(|_| Error::Format(format!("{}: header length overflows", path.display())))?;
+    if n > MAX_HEADER_BYTES {
+        return Err(Error::Format(format!(
+            "{}: header of {n} bytes exceeds {MAX_HEADER_BYTES}",
+            path.display()
+        )));
+    }
+    let data_start = 8usize
+        .checked_add(n)
+        .filter(|&e| e <= total)
+        .ok_or_else(|| Error::Format(format!("{}: header extends past the end of the file", path.display())))?;
+    let mut buf = vec![0u8; data_start];
+    buf[..8].copy_from_slice(&n8);
+    f.read_exact(&mut buf[8..]).map_err(io)?;
+    parse_header(&buf, total).map_err(|m| Error::Format(format!("{}: {m}", path.display())))
+}
+
 /// Parse and validate the header of a file image (or prefix of length `<= total`). Returns (data
 /// section start, tensors in file order, metadata).
 fn parse_header(file: &[u8], total: usize) -> std::result::Result<Header, String> {
