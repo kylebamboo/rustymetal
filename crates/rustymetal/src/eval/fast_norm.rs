@@ -1,10 +1,11 @@
 //! Tier T1 fused decode norm dispatches (`Prim::FastNormAddNorm`, `Prim::FastAddRmsNorm`,
-//! `Prim::FastMoeCombineRmsNorm`, `Prim::FastGemma4PostAttnNorms`, `msl/fast/norm_t1.metal`).
+//! `Prim::FastMoeCombineRmsNorm`, `Prim::FastGemma4PostAttnNorms`, `Prim::FastGemma4PostFfnNorms`,
+//! `msl/fast/norm_t1.metal`).
 
 use super::NodeEncoder;
 use crate::alloc::Storage;
-use crate::array::Array;
-use crate::{Error, Result};
+use crate::array::{Array, FAST_NORM_PAIR_MAX_ROWS, Prim};
+use crate::{BinaryOp, Device, Dtype, Error, Result};
 use kernels::metal::MTLSize;
 use std::sync::Arc;
 
@@ -39,6 +40,7 @@ pub(crate) fn fast_fusion_caps() -> (bool, bool) {
             "t1_attn_add_rms_norm_f32_f32",
             "t1_moe_combine_rms_norm_f32_f32",
             "t1_gemma4_post_attn_norms_f32_f32",
+            "t1_gemma4_post_ffn_norms_f32_f32",
         ]
         .iter()
         .all(|k| ctx.pipeline(k).is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 1024))
@@ -220,6 +222,181 @@ pub(crate) fn encode_gemma4_post_attn_norms_gpu(
     Ok(1)
 }
 
+/// Encode `Prim::FastGemma4PostFfnNorms` on GPU via `t1_gemma4_post_ffn_norms_<dt>_<wt>`: one
+/// 1024-thread threadgroup per row, output `[rows, d]` (`!has_next`) or `[2, rows, d]` (`has_next`).
+pub(crate) fn encode_gemma4_post_ffn_norms_gpu(
+    ctx: &kernels::Context,
+    enc: &NodeEncoder<'_>,
+    (eps1_bits, eps2_bits, eps3_bits, has_scale, has_next): (u32, u32, u32, bool, bool),
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+) -> Result<usize> {
+    let n = inputs[1].size();
+    let rows = inputs[0].size().checked_div(n).unwrap_or(0);
+    if rows == 0 || n == 0 {
+        return Ok(0);
+    }
+    if n > 4096 {
+        return Err(Error::Internal("FastGemma4PostFfnNorms requires D <= 4096".into()));
+    }
+    let mut p = [0u8; 32];
+    p[0..4].copy_from_slice(&(rows as u32).to_ne_bytes());
+    p[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
+    p[8..12].copy_from_slice(&eps1_bits.to_ne_bytes());
+    p[12..16].copy_from_slice(&eps2_bits.to_ne_bytes());
+    p[16..20].copy_from_slice(&eps3_bits.to_ne_bytes());
+    p[20..24].copy_from_slice(&u32::from(has_scale).to_ne_bytes());
+    p[24..28].copy_from_slice(&u32::from(has_next).to_ne_bytes());
+    let pso = ctx.pipeline(&format!(
+        "t1_gemma4_post_ffn_norms_{}_{}",
+        node.dtype().name(),
+        inputs[1].dtype().name()
+    ))?;
+    check_gemma4_norm_tg(pso.max_total_threads_per_threadgroup())?;
+    enc.set_pipeline(&pso);
+    for (j, input) in inputs.iter().enumerate().take(5) {
+        enc.set_buffer(j, ins[j].buffer(), input.offset() * input.dtype().size());
+    }
+    let mut next_idx = 5usize;
+    if has_scale {
+        enc.set_buffer(5, ins[next_idx].buffer(), inputs[next_idx].offset() * inputs[next_idx].dtype().size());
+        next_idx += 1;
+    } else {
+        enc.set_buffer(5, ins[1].buffer(), 0);
+    }
+    if has_next {
+        enc.set_buffer(6, ins[next_idx].buffer(), inputs[next_idx].offset() * inputs[next_idx].dtype().size());
+    } else {
+        enc.set_buffer(6, ins[3].buffer(), 0);
+    }
+    enc.set_buffer(7, out.buffer(), 0);
+    enc.set_bytes(8, &p);
+    enc.dispatch_threadgroups(MTLSize::x(rows), MTLSize::x(1024));
+    Ok(1)
+}
+
+impl Array {
+    /// Tier T1 fused Gemma 4 closing MoE FFN norm chain (`ExecMode::Fast`, `msl/fast/norm_t1.metal`
+    /// `t1_gemma4_post_ffn_norms`): `self` is `yd1 [.., d]`; fuses
+    /// `post_ffw_norm_1(yd1) + y2 -> post_ffn_norm -> + u -> opt layer_output_scale -> opt next_input_norm`
+    /// for `rows <= FAST_NORM_PAIR_MAX_ROWS` (16), `d <= 4096` on a 1024-thread GPU pipeline, or
+    /// composes the exact unfused ops otherwise. Returns `(x, next_h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_fast_gemma4_post_ffn_norms(
+        &self,
+        w1: &Array,
+        y2: &Array,
+        w2: &Array,
+        u: &Array,
+        scale: Option<&Array>,
+        w_next: Option<&Array>,
+        eps1: f32,
+        eps2: f32,
+        eps3: f32,
+    ) -> Result<(Array, Option<Array>)> {
+        if !self.dtype().is_float() {
+            return Err(Error::InvalidArgument(format!(
+                "fast_gemma4_post_ffn_norms requires float input, got {:?}",
+                self.dtype()
+            )));
+        }
+        let d = self.shape().last().copied().unwrap_or(0);
+        let rows = self.size().checked_div(d).unwrap_or(0);
+        let dt = self.dtype();
+        let dev = self.device();
+        let wt = w1.dtype();
+        let ok = d > 0
+            && rows > 0
+            && y2.shape() == self.shape()
+            && y2.dtype() == dt
+            && y2.device() == dev
+            && u.shape() == self.shape()
+            && u.dtype() == dt
+            && u.device() == dev
+            && w1.shape() == [d]
+            && w2.shape() == [d]
+            && w2.dtype() == wt
+            && (wt == dt || wt == Dtype::F32)
+            && w1.device() == dev
+            && w2.device() == dev
+            && scale.is_none_or(|s| s.size() == 1 && s.dtype() == Dtype::F32 && s.device() == dev)
+            && w_next.is_none_or(|wn| wn.shape() == [d] && wn.dtype() == wt && wn.device() == dev)
+            && u32::try_from(self.size()).is_ok();
+        if !ok {
+            return Err(Error::InvalidArgument(format!(
+                "fast_gemma4_post_ffn_norms: yd1 {:?} {:?}, y2 {:?}, u {:?}, w1 {:?} {:?}, w2 {:?} {:?}",
+                self.shape(),
+                dt,
+                y2.shape(),
+                u.shape(),
+                w1.shape(),
+                w1.dtype(),
+                w2.shape(),
+                w2.dtype()
+            )));
+        }
+        if dev != Device::Gpu || rows > FAST_NORM_PAIR_MAX_ROWS || d > 4096 || !fast_fusion_caps().1 {
+            let norm = |a: &Array, w: &Array, e: f32| -> Result<Array> {
+                if w.dtype() == a.dtype() {
+                    a.try_rms_norm(w, e)
+                } else {
+                    a.try_astype(w.dtype())?.try_rms_norm(w, e)?.try_astype(a.dtype())
+                }
+            };
+            let y1 = norm(self, w1, eps1)?;
+            let y12 = y1.try_binary(y2, BinaryOp::Add)?;
+            let y_ffn = norm(&y12, w2, eps2)?;
+            let mut z = u.try_binary(&y_ffn, BinaryOp::Add)?;
+            if let Some(s) = scale {
+                z = z.try_astype(Dtype::F32)?.try_binary(s, BinaryOp::Mul)?.try_astype(dt)?;
+            }
+            let h_next = match w_next {
+                Some(wn) => Some(norm(&z, wn, eps3)?),
+                None => None,
+            };
+            return Ok((z, h_next));
+        }
+        let mut ins = vec![
+            self.try_contiguous()?,
+            w1.try_contiguous()?,
+            y2.try_contiguous()?,
+            w2.try_contiguous()?,
+            u.try_contiguous()?,
+        ];
+        if let Some(s) = scale {
+            ins.push(s.try_contiguous()?);
+        }
+        if let Some(wn) = w_next {
+            ins.push(wn.try_contiguous()?);
+        }
+        let has_scale = scale.is_some();
+        let has_next = w_next.is_some();
+        let out_shape = if has_next { vec![2, rows, d] } else { vec![rows, d] };
+        let packed = Array::op(
+            Prim::FastGemma4PostFfnNorms {
+                eps1_bits: eps1.to_bits(),
+                eps2_bits: eps2.to_bits(),
+                eps3_bits: eps3.to_bits(),
+                has_scale,
+                has_next,
+            },
+            dt,
+            out_shape,
+            dev,
+            ins,
+        )?;
+        if has_next {
+            let x_out = packed.try_slice(0, 0, 1)?.try_reshape(self.shape())?;
+            let h_next = packed.try_slice(0, 1, 2)?.try_reshape(self.shape())?;
+            Ok((x_out, Some(h_next)))
+        } else {
+            Ok((packed.try_reshape(self.shape())?, None))
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -282,6 +459,31 @@ mod tests {
         match add_norm.to_vec() {
             Err(Error::Unsupported(msg)) => {
                 assert_eq!(msg, "FastAddRmsNorm is GPU-only (ExecMode::Fast)");
+            }
+            other => panic!("expected verbatim Unsupported error, got {other:?}"),
+        }
+
+        let yd_cpu = Array::from_slice(&[1.0f32; 4], &[1, 4], Device::Cpu).unwrap();
+        let y2_cpu = Array::from_slice(&[0.5f32; 4], &[1, 4], Device::Cpu).unwrap();
+        let u_cpu = Array::from_slice(&[2.0f32; 4], &[1, 4], Device::Cpu).unwrap();
+        let wn_cpu = Array::from_slice(&[1.0f32; 4], &[4], Device::Cpu).unwrap();
+        let post_ffn = Array::op(
+            Prim::FastGemma4PostFfnNorms {
+                eps1_bits: 1e-6f32.to_bits(),
+                eps2_bits: 1e-6f32.to_bits(),
+                eps3_bits: 1e-6f32.to_bits(),
+                has_scale: false,
+                has_next: false,
+            },
+            Dtype::F32,
+            vec![1, 4],
+            Device::Cpu,
+            vec![yd_cpu, wn_cpu.clone(), y2_cpu, wn_cpu, u_cpu],
+        )
+        .unwrap();
+        match post_ffn.to_vec() {
+            Err(Error::Unsupported(msg)) => {
+                assert_eq!(msg, "FastGemma4PostFfnNorms is GPU-only (ExecMode::Fast)");
             }
             other => panic!("expected verbatim Unsupported error, got {other:?}"),
         }
@@ -373,6 +575,33 @@ mod tests {
                 "pick_h={pick_h}: unexpected grad error: {err:?}"
             );
         }
+
+        let sc = Array::from_slice(&[0.9f32], &[1], Device::Gpu).unwrap();
+        for pick_next in [false, true] {
+            let err = crate::grad::value_and_grad(
+                |p| {
+                    let (z, h_nxt) = p[0].try_fast_gemma4_post_ffn_norms(
+                        &w_norm,
+                        &x,
+                        &w_norm,
+                        &x,
+                        Some(&sc),
+                        Some(&w_norm),
+                        1e-6,
+                        1e-6,
+                        1e-6,
+                    )?;
+                    let t = if pick_next { h_nxt.unwrap() } else { z };
+                    t.try_sum_axes(&[0, 1], false)
+                },
+                std::slice::from_ref(&yo),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"),
+                "pick_next={pick_next}: unexpected grad error: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -386,6 +615,7 @@ mod tests {
                 "t1_attn_add_rms_norm_f32_f32",
                 "t1_moe_combine_rms_norm_f32_f32",
                 "t1_gemma4_post_attn_norms_f32_f32",
+                "t1_gemma4_post_ffn_norms_f32_f32",
             ]
             .iter()
             .all(|k| ctx.pipeline(k).is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 1024));

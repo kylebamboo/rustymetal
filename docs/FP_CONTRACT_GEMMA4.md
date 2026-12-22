@@ -15,9 +15,14 @@ Gemma 4 has no shader file of its own, but it added code to shared ones: the T2 
 epilogue. Under `ExecMode::Fast`, `fast/flash_attn_t1.metal` and `fast/flash_attn_wide_t1.metal` (prefill) and the split-K decode kernels
 also run the `d = 512` global layers (§2.3). Gemma 4 decode in the Fast tier also takes fused T1 kernels that are not
 0-ULP against the CPU definition below (Exact tier keeps every one of them off): `t1_moe_gguf_q40_{qmv,act}` for Q4_0
-MoE experts (`msl/fast/moe_q40_t1.metal`; one lane per 32-element block, `d * sum((q - 8) * x)` order),
+MoE experts (`msl/fast/moe_q40_t1.metal`; one lane per 32-element block, `d * sum((q - 8) * x)` order; `NR = 2, NSG = 4`
+when `N >= 2048` and `NR = 2, NSG = 2` otherwise), `Prim::FastMoeRouteSoftmax` (`msl/fast/moe_route_t1.metal`, 1 SG/row,
+`E <= 512, top_k <= 16`, `precise::exp`, `t1_route_desc_key`, ascending IDs, exact RNE store),
 `Prim::FastMoeCombineRmsNorm` (folds `down_exps_scale`, `combine` and `post_ffw_norm_2`; `e >= E` yields a canonical
-quiet NaN) and `Prim::FastGemma4PostAttnNorms` (computes `u`, `h_mlp`, `h2` and the `f32` router input in one dispatch);
+quiet NaN), `Prim::FastGemma4PostAttnNorms` (computes `u`, `h_mlp`, `h2` and the `f32` router input in one dispatch),
+`Prim::FastGemma4PostFfnNorms` (fuses `post_ffw_norm_1`, `add(y2)`, `post_ffn_norm`, `add(u)`, optional `layer_output_scale`,
+and optional next-layer `input_norm` with exact `T`-rounding at every boundary), and direct-write (`splits == 1`) +
+16-key split floor (`D == 512 && rows <= 16`) on Split-K FlashDecoding;
 the numerics of these fusions are in [MUSE_DECODE_FUSION.md](MUSE_DECODE_FUSION.md) and are not a T2 guarantee.
 
 ---

@@ -109,6 +109,7 @@ struct T1FlashDecodeParams {
     row_words: u32,
     group: u32,
     scale: f32,
+    direct_out: u32,
     kv_hs: u64,
     k_off: u64,
     v_off: u64,
@@ -131,7 +132,7 @@ impl T1FlashDecodeParams {
         out[40..44].copy_from_slice(&self.row_words.to_ne_bytes());
         out[44..48].copy_from_slice(&self.group.to_ne_bytes());
         out[48..52].copy_from_slice(&self.scale.to_ne_bytes());
-        // 52..56: _pad
+        out[52..56].copy_from_slice(&self.direct_out.to_ne_bytes());
         out[56..64].copy_from_slice(&self.kv_hs.to_ne_bytes());
         out[64..72].copy_from_slice(&self.k_off.to_ne_bytes());
         out[72..80].copy_from_slice(&self.v_off.to_ne_bytes());
@@ -146,9 +147,19 @@ fn bidirectional_refused() -> Error {
     Error::Internal("FastFlashAttention decode/asymmetric kernel got AttnMask::BidirectionalWindow".into())
 }
 
-/// 2-dispatch register-resident Split-K FlashDecoding for both dense KV (`BF16`/`F16`/`F32`)
+/// Deterministic Split-K split count for `t1_attn_flash_decode*`:
+/// targets >= 256 TGs on 80-core M3 Ultra while keeping at least `min_keys` keys/split
+/// (`16` when `d == 512 && rows <= 16` so low-head global-512 layers saturate cores at moderate
+/// contexts, `64` otherwise).
+#[inline]
+pub(crate) fn flash_decode_splits(vis_est: usize, rows: usize, d: usize) -> usize {
+    let min_keys = if d == 512 && rows <= 16 { 16 } else { 64 };
+    (vis_est / min_keys).clamp(1, (256usize.div_ceil(rows.max(1))).clamp(2, 32))
+}
+
+/// 1- or 2-dispatch register-resident Split-K FlashDecoding for both dense KV (`BF16`/`F16`/`F32`)
 /// and packed `KvQuant::Q8` (`U32`) across all `D in {64, 128, 256, 512}`, with zero `P_scores`
-/// global scratch buffer.
+/// global scratch buffer. When `!gated && splits == 1`, writes `O` directly in 1 dispatch (0 partials).
 #[allow(clippy::too_many_arguments)]
 fn encode_flash_decode(
     ctx: &kernels::Context,
@@ -184,10 +195,8 @@ fn encode_flash_decode(
     };
     let rows = b * h * tq;
     let vis_est = if window > 0 { tk.min(window as usize) } else { tk };
-    // Target >= 256 TGs on 80-core M3 Ultra while keeping >= 64 keys/split
-    let splits = (vis_est / 64).clamp(1, (256usize.div_ceil(rows.max(1))).clamp(2, 32));
-    let part_stride = d + 2;
-    let partials = Arc::new(Storage::alloc(rows * splits * part_stride * 4)?);
+    let splits = flash_decode_splits(vis_est, rows, d);
+    let direct_out = !gated && splits == 1;
 
     let (row_words, group, dec_kname) = if is_q8 {
         let grp = crate::kvcache::KvQuant::Q8.group;
@@ -215,6 +224,7 @@ fn encode_flash_decode(
         row_words,
         group,
         scale: f32::from_bits(scale_bits),
+        direct_out: u32::from(direct_out),
         kv_hs: kv_hs as u64,
         k_off: k.offset() as u64,
         v_off: v.offset() as u64,
@@ -223,6 +233,20 @@ fn encode_flash_decode(
     let fp_bytes = fp.to_bytes();
 
     let dec_pso = ctx.pipeline(&dec_kname)?;
+    if direct_out {
+        enc.set_pipeline(&dec_pso);
+        enc.set_buffer(0, ins[0].buffer(), 0);
+        enc.set_buffer(1, ins[1].buffer(), 0);
+        enc.set_buffer(2, ins[2].buffer(), 0);
+        enc.set_buffer(3, out.buffer(), 0);
+        enc.set_bytes(4, &fp_bytes);
+        enc.set_buffer(5, out.buffer(), 0);
+        enc.dispatch_threadgroups(MTLSize::new(1, rows, 1), MTLSize::x(128));
+        return Ok(1);
+    }
+
+    let part_stride = d + 2;
+    let partials = Arc::new(Storage::alloc(rows * splits * part_stride * 4)?);
     let red_pso = ctx.pipeline(&format!("t1_attn_flash_decode_reduce{}_{}", if gated { "_gated" } else { "" }, node.dtype().name()))?;
 
     enc.set_pipeline(&dec_pso);
@@ -231,6 +255,7 @@ fn encode_flash_decode(
     enc.set_buffer(2, ins[2].buffer(), 0);
     enc.set_buffer(3, partials.buffer(), 0);
     enc.set_bytes(4, &fp_bytes);
+    enc.set_buffer(5, out.buffer(), 0);
     enc.dispatch_threadgroups(MTLSize::new(splits, rows, 1), MTLSize::x(128));
 
     enc.set_pipeline(&red_pso);
@@ -670,5 +695,20 @@ mod tests {
         let fg1 = Array::try_fast_flash_decode_gated(&q1, &k1, &v1, &g1, 0.125, mask).unwrap();
         let fg2 = Array::try_fast_flash_decode_gated(&q1, &k1, &v1, &g1, 0.125, mask).unwrap();
         assert_eq!(fg1.to_bits().unwrap(), fg2.to_bits().unwrap());
+    }
+
+    #[test]
+    fn flash_decode_splits_uses_16_floor_only_for_d512_and_rows_le_16() {
+        assert_eq!(super::flash_decode_splits(15, 8, 512), 1);
+        assert_eq!(super::flash_decode_splits(16, 8, 512), 1);
+        assert_eq!(super::flash_decode_splits(31, 8, 512), 1);
+        assert_eq!(super::flash_decode_splits(32, 8, 512), 2);
+        assert_eq!(super::flash_decode_splits(64, 8, 512), 4);
+        assert_eq!(super::flash_decode_splits(512, 8, 512), 32);
+        assert_eq!(super::flash_decode_splits(64, 16, 512), 4);
+        assert_eq!(super::flash_decode_splits(64, 17, 512), 1);
+        assert_eq!(super::flash_decode_splits(128, 17, 512), 2);
+        assert_eq!(super::flash_decode_splits(64, 8, 256), 1);
+        assert_eq!(super::flash_decode_splits(128, 8, 256), 2);
     }
 }

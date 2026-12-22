@@ -1,7 +1,8 @@
 // Tier T1 pair-interleaved Q4_0 MoE GGUF QMV (`ExecMode::Fast`, decode `rows < 32`, `K % 32 == 0`,
 // 16-byte-aligned contiguous activation rows, `aux` in `{0, 1}`):
-//   - `t1_moe_gguf_q40_qmv_nr2_sg2_<dt>`: gathered Q4_0 expert matvec (`NR = 2, NSG = 2`, 64 threads,
-//     4 columns/TG; optional expert bias when `P.aux == 1`).
+//   - `t1_moe_gguf_q40_qmv_nr2_sg{2,4}_<dt>`: gathered Q4_0 expert matvec (`NR = 2, NSG = 2`, 64 threads,
+//     4 columns/TG for `N < 2048`; `NR = 2, NSG = 4`, 128 threads, 8 columns/TG for `N >= 2048`;
+//     optional expert bias when `P.aux == 1`).
 //   - `t1_moe_gguf_q40_act_nr2_sg4_<dt>`: fused `gate + up + SwiGLU (P.aux == 0) | GeGLU (P.aux == 1)`
 //     (`NR = 2, NSG = 4`, 128 threads, 8 columns/TG).
 // Reuses `t1_q40_load_x` and `t1_q40_row_dot` (1 lane per 32-element block, `d * sum((q - 8) * x)`
@@ -200,6 +201,10 @@ template <typename T, uint NR, uint NSG>
 RX_T1_MOE_Q40_QMV_INST(2, 2, f32, float)
 RX_T1_MOE_Q40_QMV_INST(2, 2, f16, half)
 RX_T1_MOE_Q40_QMV_INST(2, 2, bf16, bfloat)
+
+RX_T1_MOE_Q40_QMV_INST(2, 4, f32, float)
+RX_T1_MOE_Q40_QMV_INST(2, 4, f16, half)
+RX_T1_MOE_Q40_QMV_INST(2, 4, bf16, bfloat)
 
 RX_T1_MOE_Q40_ACT_INST(2, 4, f32, float)
 RX_T1_MOE_Q40_ACT_INST(2, 4, f16, half)

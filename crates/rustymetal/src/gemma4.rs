@@ -8,7 +8,7 @@ mod probes;
 pub(crate) mod safetensors;
 pub(crate) use batch_decode::forward_batch_tokens_selected;
 pub(crate) use batch_decode::{
-    finish_gemma4_moe_down, post_attn_norms, run_gemma4_moe, run_gemma4_moe_mode,
+    finish_gemma4_moe_down, post_attn_norms, post_ffn_norms, run_gemma4_moe, run_gemma4_moe_mode,
     run_gemma4_moe_pre_down,
 };
 pub(crate) use probes::{probe_attention_weights, probe_mlp_activations};
@@ -466,16 +466,18 @@ pub(crate) fn forward_hidden_tapped(
             let x_in = x.clone();
             let mut xc = x;
             let mut dummy = Vec::new();
+            let mut next_h = None;
             for i in lo..hi {
-                xc = gemma4_layer(model, g4, &env, &xc, i, None, &mut dummy, false)?.0;
+                xc = gemma4_layer(model, g4, &env, &xc, i, None, &mut dummy, &mut next_h, hi, false)?.0;
             }
             let env_c = env.clone();
             crate::checkpoint::register_chunk(model, lo, hi, &x_in, &xc, move |snap, xin| {
                 let g4c = snap.gemma4.as_deref().ok_or_else(|| Error::Internal("checkpoint replay lost Gemma 4 extra".into()))?;
                 let mut y = xin.clone();
                 let mut dummy = Vec::new();
+                let mut next_h = None;
                 for i in lo..hi {
-                    y = gemma4_layer(snap, g4c, &env_c, &y, i, None, &mut dummy, false)?.0;
+                    y = gemma4_layer(snap, g4c, &env_c, &y, i, None, &mut dummy, &mut next_h, hi, false)?.0;
                 }
                 Ok(y)
             })?;
@@ -487,8 +489,11 @@ pub(crate) fn forward_hidden_tapped(
     let mut new_kv = Vec::with_capacity(n_kv);
     let new_lin = vec![None; n_kv];
     let mut captured: Vec<Option<Array>> = vec![None; n];
-    for i in 0..=stop_at.min(n.saturating_sub(1)) {
-        let (x_out, h_mlp) = gemma4_layer(model, g4, &env, &x, i, cache.as_deref(), &mut new_kv, pre_mlp && i == stop_at)?;
+    let last_layer = stop_at.min(n.saturating_sub(1));
+    let chain_end = if pre_mlp { 0 } else { last_layer + 1 };
+    let mut next_h: Option<Array> = None;
+    for i in 0..=last_layer {
+        let (x_out, h_mlp) = gemma4_layer(model, g4, &env, &x, i, cache.as_deref(), &mut new_kv, &mut next_h, chain_end, pre_mlp && i == stop_at)?;
         x = x_out;
         if pre_mlp {
             if let Some((_, mask, _)) = tap
@@ -536,6 +541,8 @@ fn gemma4_layer(
     i: usize,
     cache: Option<&KvCache>,
     new_kv: &mut Vec<Option<(Array, Array)>>,
+    next_h: &mut Option<Array>,
+    chain_end: usize,
     stop_pre_mlp: bool,
 ) -> Result<(Array, Array)> {
     let c = &model.config;
@@ -550,7 +557,10 @@ fn gemma4_layer(
         return Err(Error::Internal("Gemma 4 layer has non-attention mixer".into()));
     };
     let (hd, hkv) = (gl.head_dim, gl.num_kv_heads);
-    let h_in = layer.input_norm.forward(x)?;
+    let h_in = match next_h.take() {
+        Some(h) => h,
+        None => layer.input_norm.forward(x)?,
+    };
     let is_swa = g4.config.is_swa[i];
     let window = if is_swa { env.swa_w } else { 0 };
     let (cos, sin) = if is_swa {
@@ -640,40 +650,46 @@ fn gemma4_layer(
     };
     let yd_mlp = crate::lora::linear_adapted(&mlp.down, &act_mlp, lora(M::Down), mm)?;
 
-    let y_ffn = match &gl.moe {
-        None => gl.post_ffn_norm.forward(&yd_mlp)?,
-        Some(moe) => {
+    let z = match (&gl.moe, &gl.ple) {
+        (Some(moe), None) => {
             let _reap_blk = crate::prune::reap_collect::enter_block(i);
-            let y1 = moe.post_ffw_norm_1.forward(&yd_mlp)?;
             let y2 = run_gemma4_moe_mode(
-                moe,
-                &u,
-                b * t,
-                c.hidden_size,
-                c.rms_norm_eps,
-                g4.config.num_experts_per_tok,
-                &env.unit_d_f32,
-                &env.inv_sqrt_d,
-                mm,
-                moe_norms,
-                fast,
+                moe, &u, b * t, c.hidden_size, c.rms_norm_eps, g4.config.num_experts_per_tok,
+                &env.unit_d_f32, &env.inv_sqrt_d, mm, moe_norms, fast,
             )?;
-            let y12 = y1.try_binary(&y2, BinaryOp::Add)?;
-            gl.post_ffn_norm.forward(&y12)?
+            let next_norm = (fast && i + 1 < chain_end && model.steer.is_none()).then(|| &model.layers[i + 1].input_norm);
+            let (z, h_nxt) = post_ffn_norms(fast, gl, moe, &yd_mlp, &y2, &u, next_norm)?;
+            *next_h = h_nxt;
+            z
+        }
+        _ => {
+            let y_ffn = match &gl.moe {
+                None => gl.post_ffn_norm.forward(&yd_mlp)?,
+                Some(moe) => {
+                    let _reap_blk = crate::prune::reap_collect::enter_block(i);
+                    let y1 = moe.post_ffw_norm_1.forward(&yd_mlp)?;
+                    let y2 = run_gemma4_moe_mode(
+                        moe, &u, b * t, c.hidden_size, c.rms_norm_eps, g4.config.num_experts_per_tok,
+                        &env.unit_d_f32, &env.inv_sqrt_d, mm, moe_norms, fast,
+                    )?;
+                    gl.post_ffn_norm.forward(&y1.try_binary(&y2, BinaryOp::Add)?)?
+                }
+            };
+            let mut z = u.try_binary(&y_ffn, BinaryOp::Add)?;
+            if let Some(lple) = &gl.ple {
+                let ple_all = env.ple_all.as_ref().ok_or_else(|| Error::Internal("missing Gemma 4 Stage A PLE".into()))?;
+                let ple_i = ple_all.try_slice(2, i, i + 1)?.try_reshape(&[b, t, lple.input_gate.out_features()])?;
+                let gated = geglu(&lple.input_gate.forward_with(&z, mm)?, &ple_i)?;
+                let proj = lple.projection.forward_with(&gated, mm)?;
+                let normed = lple.post_norm.forward(&proj)?;
+                z = z.try_binary(&normed, BinaryOp::Add)?;
+            }
+            if let Some(ls) = &gl.layer_output_scale {
+                z = z.try_astype(Dtype::F32)?.try_binary(ls, BinaryOp::Mul)?.try_astype(dt)?;
+            }
+            z
         }
     };
-    let mut z = u.try_binary(&y_ffn, BinaryOp::Add)?;
-    if let Some(lple) = &gl.ple {
-        let ple_all = env.ple_all.as_ref().ok_or_else(|| Error::Internal("missing Gemma 4 Stage A PLE".into()))?;
-        let ple_i = ple_all.try_slice(2, i, i + 1)?.try_reshape(&[b, t, lple.input_gate.out_features()])?;
-        let gated = geglu(&lple.input_gate.forward_with(&z, mm)?, &ple_i)?;
-        let proj = lple.projection.forward_with(&gated, mm)?;
-        let normed = lple.post_norm.forward(&proj)?;
-        z = z.try_binary(&normed, BinaryOp::Add)?;
-    }
-    if let Some(ls) = &gl.layer_output_scale {
-        z = z.try_astype(Dtype::F32)?.try_binary(ls, BinaryOp::Mul)?.try_astype(dt)?;
-    }
     let x = steer::hook(&model.steer, i, z, offset, env.end)?;
     Ok((x, h_mlp))
 }

@@ -173,7 +173,10 @@ fn backward(outs: &[Array], cotangents: &[Array], primals: &[Array], custom: &Ha
             node.pending().is_some_and(|(_, ins)| ins.iter().any(|i| active.contains(&i.ptr_id())))
         };
         if primal_ids.contains(&id) || dep {
-            if matches!(node.pending(), Some((Prim::FastMoeRouteV3TopK { .. }, _))) {
+            if matches!(
+                node.pending(),
+                Some((Prim::FastMoeRouteV3TopK { .. } | Prim::FastMoeRouteSoftmax { .. }, _))
+            ) {
                 return Err(Error::Unsupported("autodiff requires ExecMode::Exact (T2)".into()));
             }
             active.insert(id);
@@ -341,9 +344,11 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastNormAddNorm { .. }
         | Prim::FastAddRmsNorm { .. }
         | Prim::FastMoeRouteV3TopK { .. }
+        | Prim::FastMoeRouteSoftmax { .. }
         | Prim::FastMoeCombineSigmoid { .. }
         | Prim::FastMoeCombineRmsNorm { .. }
         | Prim::FastGemma4PostAttnNorms { .. }
+        | Prim::FastGemma4PostFfnNorms { .. }
         | Prim::FastFlashDecodeGated { .. }
         | Prim::FastMlaAttention { .. }
         | Prim::FastMhcPreMix

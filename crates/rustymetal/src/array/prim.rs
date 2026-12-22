@@ -210,6 +210,9 @@ pub(crate) enum Prim {
     /// Tier T1 fused MoE `route_v3` sigmoid top-k selection (`ExecMode::Fast`, `n_group == 1`, `E <= 512`, `top_k <= 16`):
     /// inputs `[logits [T, E]]` (+ optional `bias F32 [E]`), output `U32 [T, k]` (`msl/fast/moe_route_t1.metal`).
     FastMoeRouteV3TopK { k: u32 },
+    /// Tier T1 fused MoE softmax top-k routing (`ExecMode::Fast`, `E <= 512`, `top_k <= 16`):
+    /// input `[logits [T, E]]`, packed output `[idx (U32 [T, k]) | w (dt [T, k])]` (`msl/fast/moe_route_t1.metal`).
+    FastMoeRouteSoftmax { k: u32, norm: bool },
     /// Tier T1 fused MoE sigmoid weight-in-registers combine (`ExecMode::Fast`, `n_group == 1`, `E <= 512`, `top_k <= 16`):
     /// inputs `[y [T, top_k, D], logits [T, E], idx U32 [T, top_k]]`, output `[T, D]` (`msl/fast/moe_route_t1.metal`).
     FastMoeCombineSigmoid { norm: bool, scale_bits: u32 },
@@ -221,6 +224,10 @@ pub(crate) enum Prim {
     /// inputs `[yo, w_post_attn, x, w_ffn, w_pre_ffw2, router_scale]`, packed output
     /// `[r_in (F32) | u | h_mlp | h2]` (`msl/fast/norm_t1.metal`).
     FastGemma4PostAttnNorms { eps1_bits: u32, eps2_bits: u32 },
+    /// Tier T1 fused Gemma 4 closing MoE FFN norm chain (`ExecMode::Fast`, `rows <= 16, D <= 4096`):
+    /// inputs `[yd1, w1, y2, w2, u]` (+ optional `scale F32 [1]`, + optional `w_next [D]`),
+    /// output `[rows, D]` (`!has_next`) or `[2, rows, D]` (`has_next`) (`msl/fast/norm_t1.metal`).
+    FastGemma4PostFfnNorms { eps1_bits: u32, eps2_bits: u32, eps3_bits: u32, has_scale: bool, has_next: bool },
     /// Tier T1 split-K decode attention of one query row with the pre-`o_proj` gate folded into the reduce
     /// (`ExecMode::Fast`): inputs `[q, k, v, gate [B, 1, H * D]]` as `FastFlashAttention` plus the gate; output
     /// `[B, 1, H * D]` = `R(R(o) * R(sigmoid(gate)))`. Built only by `Array::try_fast_flash_decode_gated`.
