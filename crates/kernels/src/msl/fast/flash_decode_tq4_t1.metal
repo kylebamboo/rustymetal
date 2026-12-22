@@ -75,6 +75,14 @@ static inline float t1_tq4_sub_sum16(float t) {
     return t;
 }
 
+static inline bool t1_is_nan_f16(half h) {
+    return (as_type<ushort>(h) & 0x7fffu) > 0x7c00u;
+}
+
+static inline bool t1_is_nan_f32(float x) {
+    return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+
 static inline float4 t1_tq4_lut4(ushort q16) {
     return float4(
         as_type<float>(T1_TQ4_LUT_BITS[q16 & 0xfu]),
@@ -148,7 +156,7 @@ template <typename QT, bool PAGED, bool K_Q8>
     const uint sp = tg.x;
     const uint row = tg.y;
     const uint rows = P.b * P.h * P.tq;
-    if (sp >= P.splits || row >= rows) return;
+    if (sp >= P.splits || row >= rows || (PAGED && P.block_size == 0u)) return;
 
     const uint qi = row % P.tq;
     const uint bh = row / P.tq;
@@ -197,6 +205,8 @@ template <typename QT, bool PAGED, bool K_Q8>
     float m_hw = NEG_LARGE;
     float l_hw = 0.0f;
     float4 o4 = float4(0.0f);
+    bool has_key = false;
+    bool has_nan = false;
     const uint stream_id = sg_id * 2u + half_sg;
 
     for (uint kp = k_lo + stream_id; kp < k_hi; kp += 8u) {
@@ -224,18 +234,24 @@ template <typename QT, bool PAGED, bool K_Q8>
             dot_v = dot(q4, kv);
         } else {
             const ushort qk = reinterpret_cast<device const ushort*>(KQs + k_qs_row)[sub];
-            const float sk = float(KMeta[k_meta_row]);
+            const half km_h = KMeta[k_meta_row];
+            if (t1_is_nan_f16(km_h)) has_nan = true;
+            const float sk = float(km_h);
             dot_v = sk * dot(q4, t1_tq4_lut4(qk));
         }
         const float score = t1_tq4_sub_sum16(dot_v) * P.scale;
-        const float new_m = (l_hw > 0.0f) ? max(m_hw, score) : score;
-        const float a = (l_hw > 0.0f) ? fast::exp2((m_hw - new_m) * LOG2E) : 0.0f;
+        if (t1_is_nan_f32(score)) has_nan = true;
+        const float new_m = has_key ? max(m_hw, score) : score;
+        const float a = has_key ? fast::exp2((m_hw - new_m) * LOG2E) : 0.0f;
         const float p = fast::exp2((score - new_m) * LOG2E);
         l_hw = l_hw * a + p;
         m_hw = new_m;
+        has_key = true;
 
         const ushort qv = reinterpret_cast<device const ushort*>(VQs + v_qs_row)[sub];
-        const float sv = float(VMeta[v_meta_row]);
+        const half vm_h = VMeta[v_meta_row];
+        if (t1_is_nan_f16(vm_h)) has_nan = true;
+        const float sv = float(vm_h);
         o4 = fma(float4(p * sv), t1_tq4_lut4(qv), o4 * a);
     }
 
@@ -243,7 +259,8 @@ template <typename QT, bool PAGED, bool K_Q8>
     const float m_peer = simd_shuffle_xor(m_hw, 16);
     const float l_peer = simd_shuffle_xor(l_hw, 16);
     const float4 o_peer = simd_shuffle_xor(o4, 16);
-    const bool any_nan_hw = isnan(m_hw) || isnan(l_hw) || isnan(m_peer) || isnan(l_peer);
+    const uint nan_i = (has_nan || t1_is_nan_f32(m_hw) || t1_is_nan_f32(l_hw)) ? 1u : 0u;
+    const bool any_nan_hw = (nan_i | simd_shuffle_xor(nan_i, 16)) != 0u;
     float m_sg = NEG_LARGE;
     if (l_hw > 0.0f) m_sg = max(m_sg, m_hw);
     if (l_peer > 0.0f) m_sg = max(m_sg, m_peer);
@@ -268,7 +285,7 @@ template <typename QT, bool PAGED, bool K_Q8>
         float m_tot = NEG_LARGE;
         bool any_nan = false;
         _Pragma("unroll") for (uint s = 0u; s < 4u; ++s) {
-            if (isnan(M_s[s]) || isnan(L_s[s])) any_nan = true;
+            if (t1_is_nan_f32(M_s[s]) || t1_is_nan_f32(L_s[s])) any_nan = true;
             if (L_s[s] > 0.0f) m_tot = max(m_tot, M_s[s]);
         }
         float w_s[4];
@@ -321,7 +338,7 @@ template <typename QT, uint D, bool PAGED, bool K_Q8>
     const uint sp = tg.x;
     const uint row = tg.y;
     const uint rows = P.b * P.h * P.tq;
-    if (sp >= P.splits || row >= rows) return;
+    if (sp >= P.splits || row >= rows || (PAGED && P.block_size == 0u)) return;
 
     const uint qi = row % P.tq;
     const uint bh = row / P.tq;
@@ -377,6 +394,8 @@ template <typename QT, uint D, bool PAGED, bool K_Q8>
 
     float m_sg = NEG_LARGE;
     float l_sg = 0.0f;
+    bool has_key = false;
+    bool has_nan = false;
 
     for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
         ulong slot = 0ul;
@@ -405,16 +424,20 @@ template <typename QT, uint D, bool PAGED, bool K_Q8>
             device const half* km = KMeta + k_meta_row;
             _Pragma("unroll") for (uint i = 0u; i < V4; ++i) {
                 const ushort qk = k16[i * 32u + lane];
-                const float sk = float(km[2u * i + half_sg]);
+                const half km_h = km[2u * i + half_sg];
+                if (t1_is_nan_f16(km_h)) has_nan = true;
+                const float sk = float(km_h);
                 dot_v = fma(sk, dot(q4[i], t1_tq4_lut4(qk)), dot_v);
             }
         }
         const float score = simd_sum(dot_v) * P.scale;
-        const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
-        const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
+        if (t1_is_nan_f32(score)) has_nan = true;
+        const float new_m = has_key ? max(m_sg, score) : score;
+        const float a = has_key ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
         const float p = fast::exp2((score - new_m) * LOG2E);
         l_sg = l_sg * a + p;
         m_sg = new_m;
+        has_key = true;
 
         const ulong v_qs_row = PAGED ? (slot * QS_WORDS) : (v_qs_base + ulong(kp) * QS_WORDS);
         const ulong v_meta_row = PAGED ? (slot * ulong(N_BLK)) : (v_meta_base + ulong(kp) * ulong(N_BLK));
@@ -422,7 +445,9 @@ template <typename QT, uint D, bool PAGED, bool K_Q8>
         device const half* vm = VMeta + v_meta_row;
         _Pragma("unroll") for (uint i = 0u; i < V4; ++i) {
             const ushort qv = v16[i * 32u + lane];
-            const float sv = float(vm[2u * i + half_sg]);
+            const half vm_h = vm[2u * i + half_sg];
+            if (t1_is_nan_f16(vm_h)) has_nan = true;
+            const float sv = float(vm_h);
             o4[i] = fma(float4(p * sv), t1_tq4_lut4(qv), o4[i] * a);
         }
     }
@@ -430,9 +455,10 @@ template <typename QT, uint D, bool PAGED, bool K_Q8>
     threadgroup float M_s[4];
     threadgroup float L_s[4];
     alignas(16) threadgroup float O_s[4][D];
+    const bool sg_nan = simd_any(has_nan) || t1_is_nan_f32(m_sg) || t1_is_nan_f32(l_sg);
     if (lane == 0u) {
-        M_s[sg_id] = m_sg;
-        L_s[sg_id] = l_sg;
+        M_s[sg_id] = sg_nan ? as_type<float>(0x7fc00000u) : m_sg;
+        L_s[sg_id] = sg_nan ? as_type<float>(0x7fc00000u) : l_sg;
     }
     threadgroup float4* os4 = reinterpret_cast<threadgroup float4*>(O_s[sg_id]);
     _Pragma("unroll") for (uint i = 0u; i < V4; ++i) os4[i * 32u + lane] = o4[i];
@@ -442,7 +468,7 @@ template <typename QT, uint D, bool PAGED, bool K_Q8>
         float m_tot = NEG_LARGE;
         bool any_nan = false;
         _Pragma("unroll") for (uint s = 0u; s < 4u; ++s) {
-            if (isnan(M_s[s]) || isnan(L_s[s])) any_nan = true;
+            if (t1_is_nan_f32(M_s[s]) || t1_is_nan_f32(L_s[s])) any_nan = true;
             if (L_s[s] > 0.0f) m_tot = max(m_tot, M_s[s]);
         }
         float w_s[4];
@@ -506,7 +532,7 @@ template <typename QT>
         const ulong po = base + ulong(s) * part_stride;
         const float ms = partials[po];
         const float ls = partials[po + 1ul];
-        if (isnan(ms) || isnan(ls)) {
+        if (t1_is_nan_f32(ms) || t1_is_nan_f32(ls)) {
             any_nan = true;
             break;
         }
@@ -534,7 +560,8 @@ template <typename QT>
     }
 
     const ulong mask_v = t1_tq4_sign_mask(P.kv_source_layer, kv_h, blk, 1u);
-    const float4 out4 = t1_tq4_apply_signs4(t1_tq4_h64_butterfly(o_tilde, sub), mask_v, sub);
+    const float4 rot4 = t1_tq4_apply_signs4(t1_tq4_h64_butterfly(o_tilde, sub), mask_v, sub);
+    const float4 out4 = any_nan ? float4(as_type<float>(0x7fc00000u)) : rot4;
     const ulong o_off = ulong(row) * P.d + ulong(d0);
     O[o_off] = t1_from_f32<QT>(out4.x);
     O[o_off + 1ul] = t1_from_f32<QT>(out4.y);
