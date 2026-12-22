@@ -212,10 +212,10 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
    `layer_output_scale.weight` alias). When `hidden_size_per_layer_input` ($d_{\mathrm{ple}}$) $> 0$,
    the checkpoint also carries host-only `{p}embed_tokens_per_layer.weight`
    (`[V_ple, L · d_ple]` in `{BF16, F16, F32}`), `{p}per_layer_model_projection.weight`
-   (`[L · d_ple, D]`), `{p}per_layer_projection_norm.weight` (`[d_ple]`, promoted to `F32`), and per
+   (`[L · d_ple, D]`), `{p}per_layer_projection_norm.weight` (`[d_ple]`), and per
    layer `{p}layers.{i}.per_layer_input_gate.weight` (`[d_ple, D]`),
    `{p}layers.{i}.per_layer_projection.weight` (`[D, d_ple]`), and
-   `{p}layers.{i}.post_per_layer_input_norm.weight` (`[D]`, promoted to `F32`). With
+   `{p}layers.{i}.post_per_layer_input_norm.weight` (`[D]`). With
    `enable_moe_block = true`, every layer also has the parallel MoE branch: `router.proj.weight`
    (`[E, D]` F32 linear), `router.scale` (`[D]` F32), `router.per_expert_scale` (`[E]` F32,
    gathered per expert as the down-expert scale), `experts.gate_up_proj` (`[E, 2·F_exp, D]`) fused
@@ -223,10 +223,11 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
    `pre_feedforward_layernorm_2.weight`, `post_feedforward_layernorm_1.weight`,
    `post_feedforward_layernorm_2.weight`. Final `{p}norm.weight` and an untied `lm_head.weight` (at
    the root or alongside the decoder prefix when `tie_word_embeddings` is not `true`). Block norms
-   keep their stored dtype; 1-D PLE norm weights (`per_layer_projection_norm.weight`,
-   `post_per_layer_input_norm.weight`) and F32 scaling/router arrays are widened to materialized
-   `F32` when not already `F32` (so widened `try_rms_norm` collapses via `HeadKind::RmsNorm`;
-   already-`F32` mapped views are preserved). Multimodal towers (`audio_tower.*`, `embed_audio.*`,
+   and safetensors 1-D PLE norm weights (`per_layer_projection_norm.weight`,
+   `post_per_layer_input_norm.weight`) keep their stored dtype (preserving `owned_w == 0` mapped
+   views, widened in `F32` inside `norm.metal` with `HeadKind::RmsNorm` collapse; GGUF 1-D PLE norms
+   decode to `F32`); `F32` scaling/router arrays are widened to materialized `F32` when not already
+   `F32` (already-`F32` mapped views are preserved). Multimodal towers (`audio_tower.*`, `embed_audio.*`,
    `vision_tower.*`, `embed_vision.*`, `multi_modal_projector.*`) and redundant
    `layers.{i}.self_attn.{k_proj,v_proj,k_norm,v_norm}.*` on $i \ge \mathrm{first\_kv\_shared}$ are
    the only silently skipped safetensors prefixes.

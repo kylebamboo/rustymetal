@@ -26,7 +26,7 @@ const PLE_WARMUP_CHUNK_BYTES: usize = 32 << 20;
 #[derive(Clone)]
 enum PleBytes {
     Mapped(Arc<ReadOnlyMap>),
-    Owned(Arc<[u8]>),
+    Owned(Arc<Box<[u8]>>),
 }
 
 impl PleBytes {
@@ -128,12 +128,12 @@ fn decode_mapped_row(
     Ok(())
 }
 
-fn read_table_bytes(path: &Path, file: &mut std::fs::File, offset: usize, table_bytes: usize) -> Result<Arc<[u8]>> {
+fn read_table_bytes(path: &Path, file: &mut std::fs::File, offset: usize, table_bytes: usize) -> Result<Arc<Box<[u8]>>> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     file.seek(SeekFrom::Start(offset as u64)).map_err(io)?;
     let mut buf = vec![0u8; table_bytes];
     file.read_exact(&mut buf).map_err(io)?;
-    Ok(Arc::<[u8]>::from(buf))
+    Ok(Arc::new(buf.into_boxed_slice()))
 }
 
 fn validate_ple_dims(rows: usize, cols: usize, ty: GgmlType) -> Result<usize> {
