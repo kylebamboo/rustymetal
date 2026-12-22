@@ -136,11 +136,24 @@ pub(crate) fn forward_hidden(
     tokens: &[u32],
     b: usize,
     cache: Option<&mut KvCache>,
+    pad_mask: Option<&Array>,
 ) -> Result<Array> {
     if model.steer.is_some() {
         return Err(Error::Unsupported(
             "residual steering is not yet supported on NemoChonk models".into(),
         ));
+    }
+    if let Some(ca) = cache.as_deref() {
+        if ca.poisoned {
+            return Err(Error::Unsupported(
+                "this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into(),
+            ));
+        }
+        if ca.config().window.is_some() || ca.config().quant.is_some() {
+            return Err(Error::Unsupported(
+                "NemoChonk Sparse-MQA + DSA does not support --kv-window or --kv-quant cache overrides".into(),
+            ));
+        }
     }
     let c = &model.config;
     let t = tokens.len() / b;
@@ -179,7 +192,7 @@ pub(crate) fn forward_hidden(
         let mixer_out = match &blk.mixer {
             NemoChonkMixer::Gdp(gdp) => {
                 let prev = cache.as_deref().and_then(|kv| kv.linear_state(i));
-                let (y, st, steps) = gdp.forward(&cur, prev, None, mm, cap_steps)?;
+                let (y, st, steps) = gdp.forward(&cur, prev, pad_mask, mm, cap_steps)?;
                 new_kv.push(None);
                 new_lin.push(Some(st));
                 new_idx_k.push(None);
@@ -291,7 +304,7 @@ pub(crate) fn adjust_kv_estimate(
                     .saturating_mul(context)
                     .saturating_mul(4),
             ));
-            let npow2 = context.next_power_of_two();
+            let npow2 = context.checked_next_power_of_two().unwrap_or(usize::MAX);
             let bitonic = bucket(tq_eff.saturating_mul(npow2).saturating_mul(8));
             let sel_scratch = idx_scores.saturating_add(bitonic);
             let qsa_scores = bucket(
@@ -418,6 +431,33 @@ mod tests {
         );
         assert!(cache.qwen4_idx_k[1].is_some());
         assert!(cache.qwen4_idx_pool.iter().all(Option::is_none));
+
+        // Poisoned KV cache and bypassed window/quant caches fail closed inside forward_hidden.
+        let mut poisoned = model.new_cache();
+        poisoned.poisoned = true;
+        let perr = model.forward(&[1], &mut poisoned, true).unwrap_err();
+        assert!(matches!(perr, Error::Unsupported(ref m) if m.contains("inconsistent")), "{perr}");
+        let mut win_bypass = KvCache::new(
+            model.cache_layers(),
+            KvCacheConfig { window: Some(8), ..Default::default() },
+        );
+        let werr = model.forward(&[1], &mut win_bypass, true).unwrap_err();
+        assert!(matches!(werr, Error::Unsupported(ref m) if m.contains("--kv-window")), "{werr}");
+        let mut q_bypass = KvCache::new(
+            model.cache_layers(),
+            KvCacheConfig { quant: Some(crate::kvcache::KvQuant::Q8), ..Default::default() },
+        );
+        let qerr = model.forward(&[1], &mut q_bypass, true).unwrap_err();
+        assert!(matches!(qerr, Error::Unsupported(ref m) if m.contains("--kv-quant")), "{qerr}");
+
+        // Fingerprints distinguish NemoChonk from dense models with identical Config.
+        let fp_nc = crate::kvcache::rewind::compute_arch_fingerprint(&model, &KvCacheConfig::default());
+        let sf_nc = crate::serve::slot_store::model_fingerprint(&model, &KvCacheConfig::default(), "m")?;
+        assert!(sf_nc.contains("arch=nemochonk;"), "{sf_nc}");
+        let mut dense_twin = model;
+        dense_twin.nemochonk = None;
+        let fp_dense = crate::kvcache::rewind::compute_arch_fingerprint(&dense_twin, &KvCacheConfig::default());
+        assert_ne!(fp_nc, fp_dense, "NemoChonk rewind fingerprint must not collide with dense");
 
         // Ollama shim accepts "think": "max" and maps it to reasoning_effort = "max".
         let req = HttpRequest {

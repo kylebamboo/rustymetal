@@ -192,6 +192,7 @@ impl LlamaModel {
         b: usize,
         cache: &mut Option<&mut KvCache>,
         rope_len: Option<u64>,
+        pad_mask: Option<&Array>,
     ) -> Result<Option<Array>> {
         if let Some(q4) = &self.qwen4 {
             return crate::qwen4::forward_hidden(self, q4, tokens, b, cache.take(), rope_len)
@@ -231,7 +232,7 @@ impl LlamaModel {
                 .map(Some);
         }
         if let Some(nc) = &self.nemochonk {
-            return crate::nemochonk::forward_hidden(self, nc, tokens, b, cache.take()).map(Some);
+            return crate::nemochonk::forward_hidden(self, nc, tokens, b, cache.take(), pad_mask).map(Some);
         }
         if let Some(go) = &self.gpt_oss {
             return crate::gpt_oss::forward_hidden(self, go, tokens, b, cache.take(), rope_len)

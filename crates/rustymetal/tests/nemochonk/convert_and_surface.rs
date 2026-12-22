@@ -213,7 +213,8 @@ fn hf_to_gguf_nemochonk_0ulp_qscale_skip_reorder_and_streaming() {
     ts.push(("layers.0.attention.decay.A_log".into(), "BF16", vec![gdp_h], bf16(&[0.0, 0.0])));
     ts.push(("layers.0.attention.decay.dt_bias".into(), "BF16", vec![gdp_h], bf16(&[-0.1, 0.1])));
     ts.push(("layers.0.attention.o_norm.weight".into(), "BF16", vec![gdp_h * gdp_dv], bf16(&rng.pos_vec(gdp_h * gdp_dv, 0.9, 0.1))));
-    ts.push(("layers.0.attention.q_conv1d.weight".into(), "BF16", vec![gdp_h * gdp_dk, 4], bf16(&vec![1.0; gdp_h * gdp_dk * 4])));
+    // Use PyTorch 3-D [C, 1, K] on q_conv1d alongside 2-D [C, K] on k/v_conv1d to exercise both shapes.
+    ts.push(("layers.0.attention.q_conv1d.weight".into(), "BF16", vec![gdp_h * gdp_dk, 1, 4], bf16(&vec![1.0; gdp_h * gdp_dk * 4])));
     ts.push(("layers.0.attention.k_conv1d.weight".into(), "BF16", vec![3 * gdp_h * gdp_dk, 4], bf16(&vec![2.0; 3 * gdp_h * gdp_dk * 4])));
     ts.push(("layers.0.attention.v_conv1d.weight".into(), "BF16", vec![3 * gdp_h * gdp_dv, 4], bf16(&vec![3.0; 3 * gdp_h * gdp_dv * 4])));
 
@@ -268,6 +269,8 @@ fn hf_to_gguf_nemochonk_0ulp_qscale_skip_reorder_and_streaming() {
     let planned = convert_hf_dir(&dir, &out_gguf, &ConvertOptions::new(GgmlType::BF16)).unwrap();
     assert!(planned.iter().any(|t| t.name == "blk.1.ffn_up_exps.weight"));
     assert!(!planned.iter().any(|t| t.name.contains("qscale")));
+    let wq_b_plan = planned.iter().find(|t| t.name == "blk.1.indexer.attn_q_b.weight").unwrap();
+    assert_eq!(wq_b_plan.ty, GgmlType::F32, "indexer.attn_q_b.weight must be forced to F32");
 
     // 3. Verify 0-ULP BF16 trunk copy (NOT multiplied by qscale_weight), [H,3,D]->[3,H,D] reorder,
     //    ssm_a = -exp(0) = -1.0, wide-residual diagonal mix = 1 - 0.1*0.5 = 0.95, and E2E forward!
@@ -349,6 +352,70 @@ fn hf_to_gguf_refuses_fitq_f8_orphan_qscale_and_consolidated() {
         inner_msg(convert_hf_dir(&f8_dir, &out, &opts).unwrap_err()),
         "HF conversion: tensor \"layers.0.attention.wq.weight\" has unsupported dtype F8_E4M3"
     );
+
+    // 5. Clamp <= 0 -> InvalidArgument with pinned string; finite clamp != 16.0 -> Unsupported.
+    let neg_clamp_dir = crate::tmp_path::TmpPath::dir("nemochonk-clamp-neg", "d");
+    std::fs::write(
+        neg_clamp_dir.join("config.json"),
+        r#"{"model_type":"nemochonk","dim":16,"vocab_size":32,"n_heads":2,"n_kv_heads":1,"head_dim":8,"squared_relu_tanh_clamp_scale":-1.0,"hybrid_layer_pattern":"M","gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":8,"v_head_dim":4,"conv_kernel_size":4,"num_householder":3}}"#,
+    )
+    .unwrap();
+    write_raw_safetensors(&neg_clamp_dir.join("model.safetensors"), &[("tok_embeddings.weight", "F32", vec![32, 16], vec![0u8; 32 * 16 * 4])]);
+    let err_neg = convert_hf_dir(&neg_clamp_dir, &out, &opts).unwrap_err();
+    assert!(matches!(err_neg, rustymetal::Error::InvalidArgument(_)), "{err_neg:?}");
+    assert_eq!(inner_msg(err_neg), "nemochonk: ClampedReLU2 clamp -1 must be finite and > 0");
+
+    let bad_clamp_dir = crate::tmp_path::TmpPath::dir("nemochonk-clamp-8", "d");
+    std::fs::write(
+        bad_clamp_dir.join("config.json"),
+        r#"{"model_type":"nemochonk","dim":16,"vocab_size":32,"n_heads":2,"n_kv_heads":1,"head_dim":8,"squared_relu_tanh_clamp_scale":8.0,"hybrid_layer_pattern":"M","gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":8,"v_head_dim":4,"conv_kernel_size":4,"num_householder":3}}"#,
+    )
+    .unwrap();
+    write_raw_safetensors(&bad_clamp_dir.join("model.safetensors"), &[("tok_embeddings.weight", "F32", vec![32, 16], vec![0u8; 32 * 16 * 4])]);
+    let err_8 = convert_hf_dir(&bad_clamp_dir, &out, &opts).unwrap_err();
+    assert!(matches!(err_8, rustymetal::Error::Unsupported(_)), "{err_8:?}");
+
+    // 6. Malformed shapes (1-D conv1d, mismatched expert shapes, duplicate shard names, missing root) fail closed (no panic).
+    let base_cfg = r#"{"model_type":"nemochonk","dim":16,"vocab_size":32,"n_heads":2,"n_kv_heads":1,"head_dim":8,"hybrid_layer_pattern":"ME","gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":8,"v_head_dim":4,"conv_kernel_size":4,"num_householder":3},"moe":{"num_experts":2,"num_experts_per_tok":1,"expert_hidden_dim":8,"expert_latent_dim":4}}"#;
+    let bad_conv_dir = crate::tmp_path::TmpPath::dir("nemochonk-bad-conv", "d");
+    std::fs::write(bad_conv_dir.join("config.json"), base_cfg).unwrap();
+    write_raw_safetensors(
+        &bad_conv_dir.join("model.safetensors"),
+        &[
+            ("tok_embeddings.weight", "F32", vec![32, 16], vec![0u8; 32 * 16 * 4]),
+            ("norm.weight", "F32", vec![16], vec![0u8; 16 * 4]),
+            ("wide_residual_readout.read_logit", "F32", vec![3], vec![0u8; 12]),
+            ("layers.0.attention.q_conv1d.weight", "F32", vec![16], vec![0u8; 64]),
+            ("layers.0.attention.k_conv1d.weight", "F32", vec![48, 4], vec![0u8; 48 * 16]),
+            ("layers.0.attention.v_conv1d.weight", "F32", vec![24, 4], vec![0u8; 24 * 16]),
+        ],
+    );
+    assert!(matches!(convert_hf_dir(&bad_conv_dir, &out, &opts), Err(rustymetal::Error::Format(_))));
+
+    let bad_exp_dir = crate::tmp_path::TmpPath::dir("nemochonk-bad-exp", "d");
+    std::fs::write(bad_exp_dir.join("config.json"), base_cfg).unwrap();
+    write_raw_safetensors(
+        &bad_exp_dir.join("model.safetensors"),
+        &[
+            ("tok_embeddings.weight", "F32", vec![32, 16], vec![0u8; 32 * 16 * 4]),
+            ("norm.weight", "F32", vec![16], vec![0u8; 16 * 4]),
+            ("wide_residual_readout.read_logit", "F32", vec![3], vec![0u8; 12]),
+            ("layers.1.experts.0.w1.weight", "F32", vec![8, 4], vec![0u8; 8 * 4 * 4]),
+            ("layers.1.experts.1.w1.weight", "F32", vec![6, 4], vec![0u8; 6 * 4 * 4]),
+        ],
+    );
+    assert!(matches!(convert_hf_dir(&bad_exp_dir, &out, &opts), Err(rustymetal::Error::Format(_))));
+
+    let dup_dir = crate::tmp_path::TmpPath::dir("nemochonk-dup-shard", "d");
+    std::fs::write(dup_dir.join("config.json"), base_cfg).unwrap();
+    write_raw_safetensors(&dup_dir.join("model-00001-of-00002.safetensors"), &[("norm.weight", "F32", vec![16], vec![0u8; 64])]);
+    write_raw_safetensors(&dup_dir.join("model-00002-of-00002.safetensors"), &[("norm.weight", "F32", vec![16], vec![0u8; 64])]);
+    assert!(inner_msg(convert_hf_dir(&dup_dir, &out, &opts).unwrap_err()).contains("duplicate tensor"));
+
+    let no_root_dir = crate::tmp_path::TmpPath::dir("nemochonk-no-root", "d");
+    std::fs::write(no_root_dir.join("config.json"), base_cfg).unwrap();
+    write_raw_safetensors(&no_root_dir.join("model.safetensors"), &[("norm.weight", "F32", vec![16], vec![0u8; 64])]);
+    assert!(inner_msg(convert_hf_dir(&no_root_dir, &out, &opts).unwrap_err()).contains("missing required root tensor"));
 }
 
 #[test]
@@ -371,19 +438,62 @@ fn gguf_quantize_plan_nemochonk_4_fixes() {
     let g = Gguf::open(&tmp, Device::Cpu).unwrap();
 
     // Fix 1, 2, 3, 4: K-mix ("nemochonk" in K_MIX_ARCHS) + blk.5 MTP ffn_down_exps succeeds,
-    // hc_*_mix stays F32, and DSA indexer_* stays unquantized (F32).
+    // hc_*_mix stays F32, and DSA indexer.* stays unquantized (F32).
     let planned = plan(&g, QuantType::Q4KM).unwrap();
+    let mut checked_indexer = 0usize;
     for (t, &out_ty) in g.tensors().iter().zip(&planned) {
         if t.name.contains("hc_") && t.name.ends_with("_mix.weight") {
             assert_eq!(out_ty, GgmlType::F32, "{} must stay F32", t.name);
         }
-        if t.name.contains("indexer_") {
+        if t.name.contains(".indexer.") {
             assert_eq!(out_ty, t.ty, "DSA {} must stay unquantized", t.name);
+            checked_indexer += 1;
         }
     }
+    assert!(checked_indexer >= 6, "expected DSA indexer.* tensors in plan, saw {checked_indexer}");
     let mxfp4 = plan(&g, QuantType::MXFP4MoE).unwrap();
     let up_idx = g.tensors().iter().position(|t| t.name == "blk.2.ffn_up_exps.weight").unwrap();
     assert_eq!(mxfp4[up_idx], GgmlType::MXFP4);
+
+    // End-to-end MXFP4MoE quantize -> Gguf::open -> load_model -> GPU == CPU 0-ULP forward!
+    let q_spec = TinyNcSpec {
+        d: 32,
+        latent: 32,
+        ff_dense: 32,
+        ff_exp: 32,
+        gdp_dv: 16,
+        include_mtp: false,
+        ..TinyNcSpec::default()
+    };
+    let q_src_bytes = build_tiny_nemochonk_gguf(
+        &q_spec,
+        &[("tokenizer.ggml.model", rustymetal::gguf::Value::String("gpt2".into()))],
+        |_, _| {},
+        &[],
+    );
+    let q_src_path = crate::tmp_path::TmpPath::new("nemochonk-mxfp4-src", "gguf");
+    let q_out_path = crate::tmp_path::TmpPath::new("nemochonk-mxfp4-out", "gguf");
+    std::fs::write(&q_src_path, &q_src_bytes).unwrap();
+    let g_src = Gguf::open(&q_src_path, Device::Cpu).unwrap();
+    rustymetal::gguf_quantize::quantize(
+        &g_src,
+        &q_out_path,
+        QuantType::MXFP4MoE,
+        &rustymetal::gguf_quantize::QuantizeOptions::default(),
+    )
+    .unwrap();
+    let gq_cpu = Gguf::open(&q_out_path, Device::Cpu).unwrap();
+    assert_eq!(gq_cpu.info("blk.2.ffn_up_exps.weight").unwrap().ty, GgmlType::MXFP4);
+    assert_eq!(gq_cpu.info("blk.2.ffn_down_exps.weight").unwrap().ty, GgmlType::MXFP4);
+    assert_eq!(gq_cpu.info("blk.2.indexer.attn_q_b.weight").unwrap().ty, GgmlType::F32);
+    let m_cpu = gq_cpu.load_model().unwrap();
+    let m_gpu = Gguf::open(&q_out_path, Device::Gpu).unwrap().load_model().unwrap();
+    let mut cc = m_cpu.new_cache();
+    let mut cg = m_gpu.new_cache();
+    let toks = &[1u32, 5, 12, 3, 9, 20];
+    let lc = m_cpu.forward(toks, &mut cc, false).unwrap().to_bits().unwrap();
+    let lg = m_gpu.forward(toks, &mut cg, false).unwrap().to_bits().unwrap();
+    assert_eq!(lg, lc, "MXFP4MoE quantized NemoChonk GPU vs CPU must be 0-ULP");
 }
 
 #[test]

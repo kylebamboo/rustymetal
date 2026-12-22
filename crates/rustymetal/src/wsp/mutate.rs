@@ -60,6 +60,8 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
         Some("gpt-oss")
     } else if model.llama4.is_some() {
         Some("Llama 4")
+    } else if model.nemochonk.is_some() {
+        Some("NemoChonk")
     } else {
         None
     };

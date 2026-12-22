@@ -109,6 +109,7 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
         (model.gpt_oss.is_some(), "gpt-oss"),
         (model.nemotron_h.as_ref().is_some_and(|nh| nh.config.lfm2.is_none()), "nemotron-h"),
         (model.nemotron_h.as_ref().is_some_and(|nh| nh.config.lfm2.is_some()), "lfm2"),
+        (model.nemochonk.is_some(), "nemochonk"),
         (model.nanbeige.is_some(), "nanbeige"),
         (c.hybrid.is_some(), "hybrid"),
         (c.moe.is_some(), "moe"),

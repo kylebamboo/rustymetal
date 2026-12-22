@@ -34,7 +34,14 @@ pub(super) enum NcSource {
     /// Reorder rows `[H, 3, D] -> [3, H, D]` for `wk`, `wv`, `w_beta`.
     GdpReorderRows { entry: ShardEntry, heads: usize },
     /// Concatenate `[q_conv1d, reorder(k_conv1d), reorder(v_conv1d)]` as `F32 [conv_dim, K]`.
-    GdpConvCat { q: ShardEntry, k: ShardEntry, v: ShardEntry, heads: usize },
+    GdpConvCat {
+        q: ShardEntry,
+        k: ShardEntry,
+        v: ShardEntry,
+        heads: usize,
+        k_rows: usize,
+        v_rows: usize,
+    },
     /// Stream per-expert 2-D slices `[E]` into 3-D `[E, rows, cols]` in bounded `<= 1.5 GiB` slabs.
     ExpertSlabs { experts: Vec<ShardEntry>, rows: usize, cols: usize },
 }
@@ -43,27 +50,41 @@ pub(super) fn is_float_dtype(dt: &str) -> bool {
     matches!(dt, "BF16" | "F16" | "F32")
 }
 
+fn src_elem_size(dtype: &str, name: &str) -> Result<usize> {
+    match dtype {
+        "BF16" | "F16" => Ok(2),
+        "F32" => Ok(4),
+        other => Err(Error::Unsupported(format!(
+            "HF conversion: tensor {name:?} has unsupported dtype {other}"
+        ))),
+    }
+}
+
 /// `0-ULP` finiteness check on raw little-endian bytes (`BF16` checks `u16` exponent bits directly).
 pub(super) fn check_raw_finite(raw: &[u8], dtype: &str, name: &str) -> Result<()> {
+    check_raw_finite_at(raw, dtype, name, 0)
+}
+
+fn check_raw_finite_at(raw: &[u8], dtype: &str, name: &str, base_idx: usize) -> Result<()> {
     match dtype {
         "BF16" => {
             for (idx, b) in raw.as_chunks::<2>().0.iter().enumerate() {
                 if (u16::from_le_bytes(*b) & 0x7f80) == 0x7f80 {
-                    return Err(unsup(format!("tensor {name:?} has a non-finite value at {idx}")));
+                    return Err(unsup(format!("tensor {name:?} has a non-finite value at {}", base_idx + idx)));
                 }
             }
         }
         "F16" => {
             for (idx, b) in raw.as_chunks::<2>().0.iter().enumerate() {
                 if (u16::from_le_bytes(*b) & 0x7c00) == 0x7c00 {
-                    return Err(unsup(format!("tensor {name:?} has a non-finite value at {idx}")));
+                    return Err(unsup(format!("tensor {name:?} has a non-finite value at {}", base_idx + idx)));
                 }
             }
         }
         "F32" => {
             for (idx, b) in raw.as_chunks::<4>().0.iter().enumerate() {
                 if !f32::from_le_bytes(*b).is_finite() {
-                    return Err(unsup(format!("tensor {name:?} has a non-finite value at {idx}")));
+                    return Err(unsup(format!("tensor {name:?} has a non-finite value at {}", base_idx + idx)));
                 }
             }
         }
@@ -123,7 +144,7 @@ fn same_dtype(src: &str, ty: GgmlType) -> bool {
 /// Reorder `[H, R, D, cols] -> [R, H, D, cols]` on raw row bytes (`0-ULP`).
 pub(super) fn reorder_gdp_bytes(raw: &[u8], rows: usize, heads: usize, r: usize, name: &str) -> Result<Vec<u8>> {
     let denom = r.saturating_mul(heads);
-    if denom == 0 || !rows.is_multiple_of(denom) || !raw.len().is_multiple_of(rows) {
+    if rows == 0 || denom == 0 || !rows.is_multiple_of(denom) || !raw.len().is_multiple_of(rows) {
         return Err(Error::Format(format!(
             "nemochonk: GDP projection {name:?} dim {rows} is not divisible by {r} * {heads}"
         )));
@@ -148,6 +169,48 @@ fn sigmoid_scalar(x: f32) -> f32 {
     reference::ops::div(1.0, reference::ops::add(1.0, reference::math::exp_f32(-x)))
 }
 
+fn stream_direct<W: std::io::Write>(
+    w: &mut GgufWriter<W>,
+    files: &[File],
+    pt: &PlannedTensor,
+    e: &ShardEntry,
+    budget_bytes: usize,
+) -> Result<()> {
+    let src_elem = src_elem_size(&e.dtype, &pt.hf_name)?;
+    if !e.nbytes.is_multiple_of(src_elem) {
+        return Err(ferr(format!(
+            "{}: byte length {} is not a multiple of {src_elem}",
+            pt.hf_name, e.nbytes
+        )));
+    }
+    let out_elem = pt.ty.dtype().ok_or_else(|| ferr("non-float outtype"))?.size();
+    let chunk_elems = (budget_bytes / src_elem.max(out_elem)).max(1);
+    let chunk_bytes = chunk_elems * src_elem;
+    let _expected = w.begin_tensor()?;
+    let mut raw = vec![0u8; chunk_bytes.min(e.nbytes)];
+    let mut off = 0usize;
+    while off < e.nbytes {
+        let n = (e.nbytes - off).min(chunk_bytes);
+        let slice = &mut raw[..n];
+        let file_pos = e
+            .file_offset
+            .checked_add(off as u64)
+            .ok_or_else(|| ferr("offset overflow"))?;
+        files[e.shard].read_exact_at(slice, file_pos).map_err(|err| {
+            Error::Io(format!("HF conversion: reading {:?} at offset {file_pos}: {err}", pt.hf_name))
+        })?;
+        check_raw_finite_at(slice, &e.dtype, &pt.hf_name, off / src_elem)?;
+        if same_dtype(&e.dtype, pt.ty) {
+            w.write_tensor_chunk(slice)?;
+        } else {
+            let enc = encode_f32(&decode_f32(slice, &e.dtype, &pt.hf_name)?, pt.ty, &pt.hf_name)?;
+            w.write_tensor_chunk(&enc)?;
+        }
+        off += n;
+    }
+    w.end_tensor()
+}
+
 pub(super) fn write_source<W: std::io::Write>(
     w: &mut GgufWriter<W>,
     files: &[File],
@@ -155,15 +218,7 @@ pub(super) fn write_source<W: std::io::Write>(
     src: &NcSource,
 ) -> Result<()> {
     match src {
-        NcSource::Direct(e) => {
-            let raw = read_exact_entry(files, e, &pt.hf_name)?;
-            let out = if same_dtype(&e.dtype, pt.ty) {
-                raw
-            } else {
-                encode_f32(&decode_f32(&raw, &e.dtype, &pt.hf_name)?, pt.ty, &pt.hf_name)?
-            };
-            w.write_tensor(&out)
-        }
+        NcSource::Direct(e) => stream_direct(w, files, pt, e, SLAB_BUDGET_BYTES),
         NcSource::WideSigmoid { entry, scale2 } => {
             let raw = read_exact_entry(files, entry, &pt.hf_name)?;
             let vals: Vec<f32> = decode_f32(&raw, &entry.dtype, &pt.hf_name)?
@@ -217,16 +272,19 @@ pub(super) fn write_source<W: std::io::Write>(
             };
             w.write_tensor(&out)
         }
-        NcSource::GdpConvCat { q, k, v, heads } => {
+        NcSource::GdpConvCat { q, k, v, heads, k_rows, v_rows } => {
             let rq = read_exact_entry(files, q, &pt.name)?;
-            let rk = reorder_gdp_bytes(&read_exact_entry(files, k, &pt.name)?, k.shape[0], *heads, HOUSEHOLDER_R, &pt.name)?;
-            let rv = reorder_gdp_bytes(&read_exact_entry(files, v, &pt.name)?, v.shape[0], *heads, HOUSEHOLDER_R, &pt.name)?;
+            let rk = reorder_gdp_bytes(&read_exact_entry(files, k, &pt.name)?, *k_rows, *heads, HOUSEHOLDER_R, &pt.name)?;
+            let rv = reorder_gdp_bytes(&read_exact_entry(files, v, &pt.name)?, *v_rows, *heads, HOUSEHOLDER_R, &pt.name)?;
             let mut vals = decode_f32(&rq, &q.dtype, &pt.name)?;
             vals.extend(decode_f32(&rk, &k.dtype, &pt.name)?);
             vals.extend(decode_f32(&rv, &v.dtype, &pt.name)?);
             w.write_tensor(&encode_f32(&vals, GgmlType::F32, &pt.name)?)
         }
         NcSource::ExpertSlabs { experts, rows, cols } => {
+            if experts.is_empty() {
+                return Err(ferr(format!("{}: empty expert list", pt.name)));
+            }
             let out_elem = pt.ty.dtype().ok_or_else(|| ferr("non-float outtype"))?.size();
             let plane_out = rows
                 .checked_mul(*cols)
@@ -256,9 +314,25 @@ pub(super) fn write_source<W: std::io::Write>(
                     check_raw_finite(&read_buf, &e.dtype, &pt.name)?;
                     let dst = &mut slab_buf[slot * plane_out..(slot + 1) * plane_out];
                     if same_dtype(&e.dtype, pt.ty) {
+                        if read_buf.len() != plane_out {
+                            return Err(ferr(format!(
+                                "{}: expert {} byte length {} != expected {plane_out}",
+                                pt.name,
+                                chunk_start + slot,
+                                read_buf.len()
+                            )));
+                        }
                         dst.copy_from_slice(&read_buf);
                     } else {
                         let enc = encode_f32(&decode_f32(&read_buf, &e.dtype, &pt.name)?, pt.ty, &pt.name)?;
+                        if enc.len() != plane_out {
+                            return Err(ferr(format!(
+                                "{}: expert {} encoded byte length {} != expected {plane_out}",
+                                pt.name,
+                                chunk_start + slot,
+                                enc.len()
+                            )));
+                        }
                         dst.copy_from_slice(&enc);
                     }
                 }
@@ -266,5 +340,59 @@ pub(super) fn write_source<W: std::io::Write>(
             }
             w.end_tensor()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::Gguf;
+    use crate::gguf_write::TensorSpec;
+
+    #[test]
+    fn stream_direct_multi_chunk_bf16_copy_and_f32_widen_and_zero_rows() -> Result<()> {
+        assert!(reorder_gdp_bytes(&[], 0, 2, HOUSEHOLDER_R, "w").is_err());
+
+        let vals: Vec<f32> = (0..17).map(|i| (i as f32) * 0.5 - 4.0).collect();
+        let raw_bf16: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| reference::fp::f32_to_bf16(v).to_le_bytes())
+            .collect();
+        let src_path = crate::tmp_path::TmpPath::new("nc-direct-chunk", "bin");
+        std::fs::write(&src_path, &raw_bf16).map_err(|e| Error::Io(e.to_string()))?;
+        let f = File::open(&src_path).map_err(|e| Error::Io(e.to_string()))?;
+        let entry = ShardEntry {
+            shard: 0,
+            file_offset: 0,
+            nbytes: raw_bf16.len(),
+            dtype: "BF16".into(),
+            shape: vec![17],
+        };
+
+        for out_ty in [GgmlType::BF16, GgmlType::F32] {
+            let pt = PlannedTensor {
+                hf_name: "tok_embeddings.weight".into(),
+                name: "token_embd.weight".into(),
+                dims: vec![17],
+                src_dtype: "BF16".into(),
+                ty: out_ty,
+            };
+            let specs = vec![TensorSpec { name: pt.name.clone(), ty: out_ty, dims: vec![17] }];
+            let mut buf = Vec::new();
+            let mut w = GgufWriter::new(&mut buf, &[], specs)?;
+            // 16-byte budget forces 5 chunks over 34 input bytes (BF16->BF16 and BF16->F32).
+            stream_direct(&mut w, std::slice::from_ref(&f), &pt, &entry, 16)?;
+            w.finish()?;
+            let out_path = crate::tmp_path::TmpPath::new("nc-direct-out", "gguf");
+            std::fs::write(&out_path, &buf).map_err(|e| Error::Io(e.to_string()))?;
+            let g = Gguf::open(&out_path, crate::Device::Cpu)?;
+            let got = g.array("token_embd.weight")?.try_astype(crate::Dtype::F32)?.to_vec()?;
+            let want: Vec<f32> = vals
+                .iter()
+                .map(|&v| reference::fp::bf16_to_f32(reference::fp::f32_to_bf16(v)))
+                .collect();
+            assert_eq!(got, want);
+        }
+        Ok(())
     }
 }

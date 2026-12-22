@@ -83,9 +83,10 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
      `"nemochonk: GDP projection {name:?} dim {got} is not divisible by 3 * {heads}"`.
 2. **Causal depthwise `conv=4` + `SiLU`:**
    - `qkv = concat([q, k, v], -1)` with `conv_dim = H * (Dk + R * (Dk + Dv))` (`16896` Nano,
-     `28160` Flash; matches upstream `nemochonk.cpp:127,363-367`, `gdp.py:110-114`, and
-     `conversion/nemochonk.py:123-125`: `q_conv1d` is included unreordered at the front of
-     `ssm_conv1d.weight`, while `k_conv1d` and `v_conv1d` are reordered `[H, 3, D] -> [3, H, D]`).
+     `28160` Flash), matching the `llama.cpp PR #35028` GGUF schema (`blk.{i}.ssm_conv1d.weight`
+     concatenates unreordered `q_conv1d` first, followed by `[H, 3, D] -> [3, H, D]` reordered
+     `k_conv1d` and `v_conv1d`; implemented in `crates/rustymetal/src/nemochonk/{config,gdp}.rs`
+     and `crates/rustymetal/src/hf_to_gguf/nemochonk/{plan,io}.rs`).
    - Tap accumulation order follows `FP_CONTRACT_LINEAR_ATTENTION.md`, followed by `silu_f32`.
 3. **L2 normalization (`q, k` only; `v` unnormalized):**
    - `l2_norm(x) = x * rsqrt(sum_tree(x * x) + 1e-6)` over `Dk`.
@@ -157,15 +158,15 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
 
 - **Indexer (`H_idx = 4` Nano / `8` Flash, `D_idx = 128`, `top_k = 2048`, `kpool = 1`):**
   - All indexer arithmetic runs strictly in `F32` (never narrowed to `F16`/`BF16`):
-    - `k = LayerNorm_f32(indexer_attn_k(x), indexer_k_norm.weight, indexer_k_norm.bias, eps = 1e-6)`
+    - `k = LayerNorm_f32(indexer.attn_k(x), indexer.k_norm.weight, indexer.k_norm.bias, eps = 1e-6)`
       (`[B, T_q, D_idx]`, 1 shared key head), cached in `cache.qwen4_idx_k[i]`.
     - `kpool == 1`: `cache.qwen4_idx_pool[i]` is ALWAYS `None` (`0 B` allocated).
     - **Silent non-error fallback:** When `n_kv <= top_k` (`<= 2048`), skip `q` / `weights` / top-k
       selection and run full causal attention with zero warning.
     - When `n_kv > top_k`:
-      - `q_in = LayerNorm_f32(x_f32, indexer_q_norm.weight, indexer_q_norm.bias, eps = 1e-6)`
-      - `q = reshape(indexer_attn_q_b(q_in), [B, T_q, H_idx, D_idx])` (`F32`)
-      - `w = mul(indexer_proj(x)_f32, rsqrt(f32(D_idx * H_idx)))` (`[B, T_q, H_idx]`)
+      - `q_in = LayerNorm_f32(x_f32, indexer.q_norm.weight, indexer.q_norm.bias, eps = 1e-6)`
+      - `q = reshape(indexer.attn_q_b(q_in), [B, T_q, H_idx, D_idx])` (`F32`, unrounded `q_in`)
+      - `w = mul(indexer.proj(x)_f32, rsqrt(f32(D_idx * H_idx)))` (`[B, T_q, H_idx]`)
       - `scores[b, t, s] = sum_{h=0..H_idx-1} mul(w[b, t, h], relu(dot_chain(q[b, t, h], k[b, s])))`
         (left fold over `h = 0..H_idx - 1`).
       - Tiling: when `t_k > 4096` and `t_q > 64`, tile `t_q` into chunks of `<= 64` rows for

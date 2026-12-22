@@ -332,6 +332,11 @@ pub fn check_excise_supported(model: &LlamaModel, cfg: &ExciseConfig) -> Result<
             "excise_model is not supported on Qwen4 or Inkling 2 models (hyper-connection / looped residual)".into(),
         ));
     }
+    if model.nemochonk.is_some() {
+        return Err(Error::Unsupported(
+            "excise_model is not supported on NemoChonk models (wide residual; decoder blocks are not in `model.layers`)".into(),
+        ));
+    }
     // the embedding write does not pass through a post-sublayer norm, so embed-only edits stay valid
     if (model.gemma4.is_some() || model.muse.is_some()) && (cfg.include_attn_out || cfg.include_mlp_down || has_moe_sel) {
         return Err(Error::Unsupported(

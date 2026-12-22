@@ -111,7 +111,7 @@ fn parse_ollama_opts(
     let disable_think = match root.get("think").filter(|v| !v.is_null()) {
         Some(Json::Bool(b)) => !b,
         Some(Json::String(l)) if THINK_LEVELS.contains(&l.to_ascii_lowercase().as_str()) => false,
-        Some(_) => return Err((400u16, "\"think\" must be a boolean or \"low\" / \"medium\" / \"high\"".into())),
+        Some(_) => return Err((400u16, "\"think\" must be a boolean or \"low\" / \"medium\" / \"high\" / \"max\"".into())),
         None => thinking_disabled_with_defaults(root, &sched.chat_render.default_kwargs),
     };
     // Ollama defaults `stream` to `true` when omitted!

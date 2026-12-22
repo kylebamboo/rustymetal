@@ -153,6 +153,16 @@ fn nemochonk_loader_refusals_pinned_strings() {
             && err.contains("is not divisible by 3 * 5"),
         "{err}"
     );
+
+    // 9. Unsupported expert_gating_func (!= 2 / SIGMOID) fails closed with Error::Format.
+    let bad_gating = build_tiny_nemochonk_gguf(
+        &spec,
+        &[("nemochonk.expert_gating_func", Value::U32(1))],
+        |_, _| {},
+        &[],
+    );
+    let g_err = load_err(&bad_gating);
+    assert_eq!(g_err, "nemochonk: unsupported expert_gating_func 1 (expected 2 / SIGMOID)");
 }
 
 #[test]
@@ -184,6 +194,18 @@ fn nemochonk_7_fail_closed_sites_and_memory_accounting() {
         q_err,
         "NemoChonk Sparse-MQA + DSA does not support --kv-window or --kv-quant cache overrides"
     );
+
+    // Fail-closed steering/tapping, WSP, and abliteration excise gates.
+    assert!(matches!(model.steerable_layers(), Err(rustymetal::Error::Unsupported(_))));
+    assert!(matches!(model.hidden_states_at(&[1], &[0]), Err(rustymetal::Error::Unsupported(_))));
+    assert!(matches!(rustymetal::wsp::check_wsp_supported(&model), Err(rustymetal::Error::Unsupported(_))));
+    assert!(matches!(
+        rustymetal::abliterate::check_excise_supported(
+            &model,
+            &rustymetal::abliterate::ExciseConfig::dense_default(model.config.num_layers),
+        ),
+        Err(rustymetal::Error::Unsupported(_))
+    ));
 
     // Site 2: PagedKvPool refused.
     assert!(PagedKvPool::check_eligible(&model, &KvCacheConfig::default()).is_err());

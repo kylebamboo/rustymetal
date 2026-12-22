@@ -490,16 +490,40 @@ impl LlamaModel {
     /// pad ids) every real row equals the single-sequence forward of that row's real tokens, bit
     /// for bit, except for an FTZ zero-sign corner (docs/FP_CONTRACT.md "LoRA", padded batch).
     pub fn hidden_states_batch(&self, tokens: &[u32], batch: usize) -> Result<Array> {
+        self.hidden_states_batch_padded(tokens, batch, None)
+    }
+
+    /// Like [`LlamaModel::hidden_states_batch`], threading an optional `[B, T]` `pad_mask`
+    /// (`1` = pad, `0` = real) into recurrent mixers such as NemoChonk `GDP-3` so padded slots
+    /// freeze recurrent/conv state and emit `+0.0`.
+    pub fn hidden_states_batch_padded(
+        &self,
+        tokens: &[u32],
+        batch: usize,
+        pad_mask: Option<&Array>,
+    ) -> Result<Array> {
         if batch == 0 || !tokens.len().is_multiple_of(batch) {
             return Err(Error::InvalidArgument(format!("{} tokens do not form {batch} equal rows", tokens.len())));
         }
         let t = tokens.len() / batch;
-        self.hidden(tokens, batch, None, None)?.try_reshape(&[batch, t, self.config.hidden_size])
+        self.hidden_with_pad(tokens, batch, None, None, pad_mask)?
+            .try_reshape(&[batch, t, self.config.hidden_size])
     }
 
     /// `b` rows of `tokens.len() / b` tokens (row-major); a cache only with `b == 1`. Returns
     /// [b·T, hidden]. `rope_len`: dynamic NTK's L (default: offset + T).
-    fn hidden(&self, tokens: &[u32], b: usize, mut cache: Option<&mut KvCache>, rope_len: Option<u64>) -> Result<Array> {
+    fn hidden(&self, tokens: &[u32], b: usize, cache: Option<&mut KvCache>, rope_len: Option<u64>) -> Result<Array> {
+        self.hidden_with_pad(tokens, b, cache, rope_len, None)
+    }
+
+    fn hidden_with_pad(
+        &self,
+        tokens: &[u32],
+        b: usize,
+        mut cache: Option<&mut KvCache>,
+        rope_len: Option<u64>,
+        pad_mask: Option<&Array>,
+    ) -> Result<Array> {
         let c = &self.config;
         if b == 0 || !tokens.len().is_multiple_of(b) || (b > 1 && cache.is_some()) {
             return Err(Error::InvalidArgument(format!("forward of {} tokens as {b} rows (a KV cache needs one row)", tokens.len())));
@@ -517,7 +541,7 @@ impl LlamaModel {
             None => 0,
         };
         self.check_active_adapter()?;
-        if let Some(out) = self.dispatch_arch_hidden(tokens, b, &mut cache, rope_len)? {
+        if let Some(out) = self.dispatch_arch_hidden(tokens, b, &mut cache, rope_len, pad_mask)? {
             return Ok(out);
         }
         let dev = self.device;
