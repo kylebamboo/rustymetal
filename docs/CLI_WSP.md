@@ -17,7 +17,7 @@ rustymetal wsp auto-deloop \
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--model <dir>` | required | Dense `F32`/`F16`/`BF16` safetensors directory (supports Dense, `FeedForward::Moe`, Gemma 4 Dense + Parallel MoE); refuses `.gguf`, quantised weights, attached LoRA, and unsupported archs. |
+| `--model <dir>` | required | Dense `F32`/`F16`/`BF16` safetensors directory (supports Dense, `FeedForward::Moe`, Gemma 4 Dense + Parallel MoE); refuses `.gguf`, quantised weights, attached LoRA, and unsupported archs. Gemma 4 PLE / shared-KV models (`E4B` / `E2B`) are refused by `wsp` in this build (`Error::Unsupported`, deferred to Slice 2; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5 R15). |
 | `--prompts <file>` | required | One prompt per non-empty line; empty file refused pre-load. |
 | `--budget <10\|25\|50>` | required | Hard forward-pass budget (`10`, `25`, or `50` only); any other value refused pre-load (`exit(2)`). |
 | `--top-cols <n>` | `64` | Top strictly-positive (`score > 0.0`) differential columns per candidate (`>= 1`). |

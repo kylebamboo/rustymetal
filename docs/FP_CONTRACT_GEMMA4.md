@@ -421,8 +421,9 @@ Given post-FFN residual $z = R_{\mathrm{dt}}(u + y_{\mathrm{comb}})$:
   layers and $d_i = 256$ SWA layers past the window boundary), 0-ULP cache/chunk/decode invariance,
   0-ULP `Device::Gpu == Device::Cpu` QLoRA training + PEFT save/reload parity, `"gemma4"` BPE
   tokenizer + `<0xXX>` fallback round-trips, non-equivalent mutation checks, and fail-closed
-  refusals (`shared_kv_layers > 0`, `embedding_length_per_layer_input > 0`, KV window/quant
-  overrides).
+  refusals (`fused_qkv` / `nvfp4down` `Error::Unsupported`; malformed `shared_kv_layers` /
+  `embedding_length_per_layer_input` topology `Error::Format` per §2.1 **R1**–**R3**; KV
+  window/quant overrides `Error::Unsupported`).
 - **Zero-copy BF16 Gemma 4 safetensors invariants (tests):**
   1. *8 GiB window cap:* `crates/rustymetal/src/filemap.rs` `tests::view_at_keeps_bfloat16_elements_in_u32_past_8_gib`
      asserts an offset past 8 GiB with `esize = 2` (BF16) still resolves `view_at` via `u32` element
