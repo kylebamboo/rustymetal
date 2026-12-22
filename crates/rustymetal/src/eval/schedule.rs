@@ -368,15 +368,23 @@ impl GpuBatch {
     /// Ensure `self.open` holds an open command buffer, pinning every storage in
     /// `self.pinned_mapped` read-only and retaining a clone in `self.keep_alive`.
     /// Returns `Result<()>` (not `&mut OpenBatch`) so callers preserve split-field borrows.
+    #[inline]
     pub(super) fn ensure_open(&mut self, ctx: &kernels::Context) -> Result<()> {
         if self.open.is_none() {
-            let open = OpenBatch::new(ctx)?;
-            for w in &self.pinned_mapped {
-                open.pin_readonly(w.buffer())?;
-                self.keep_alive.push(w.clone());
-            }
-            self.open = Some(open);
+            self.open_batch(ctx)?;
         }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn open_batch(&mut self, ctx: &kernels::Context) -> Result<()> {
+        let open = OpenBatch::new(ctx)?;
+        for w in &self.pinned_mapped {
+            open.pin_readonly(w.buffer())?;
+            self.keep_alive.push(w.clone());
+        }
+        self.open = Some(open);
         Ok(())
     }
 

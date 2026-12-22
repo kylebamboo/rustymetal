@@ -117,3 +117,69 @@ fn multi_window_multi_cb_eval_zero_leak_teardown_and_cpu_gpu_bit_exact() -> Resu
     assert_eq!(live_nodes(), 0, "graph nodes leaked");
     Ok(())
 }
+
+#[test]
+fn single_window_isolated_fast_exit_zero_leak_and_cpu_gpu_bit_exact() -> Result<()> {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = rustymetal::context()?;
+
+    let p_one = TmpPath::new("rmx_mapped_window_pin", "single_win.safetensors");
+    let n = PAGE_SIZE / 4; // 4096 f32 = [64, 64]
+    let v0: Vec<f32> = (0..n).map(|i| ((i % 73) as f32 - 36.0) * 0.015625).collect();
+    let v1: Vec<f32> = (0..n).map(|i| ((i % 53) as f32 - 26.0) * 0.015625).collect();
+    let x_vals: Vec<f32> = (0..n).map(|i| ((i % 37) as f32 - 18.0) * 0.03125).collect();
+    {
+        let c0 = Array::from_slice(&v0, &[64, 64], Device::Cpu)?;
+        let c1 = Array::from_slice(&v1, &[64, 64], Device::Cpu)?;
+        safetensors::save(&p_one, &[("w0", &c0), ("w1", &c1)], &[])?;
+    }
+
+    alloc::clear_cache();
+    let (hm_mapped0, live_hm0) = settle_hostmem(0, HOSTMEM_LIVE.load(Ordering::SeqCst));
+    assert_eq!(hm_mapped0, 0, "baseline HOSTMEM_MAPPED_LIVE must be 0");
+    assert_eq!(alloc::mapped_bytes(), 0, "baseline mapped_bytes must be 0");
+    let live0 = alloc::live_bytes();
+
+    let (gpu_fused, gpu_unfused) = {
+        let st_gpu = SafeTensors::open(&p_one, Device::Gpu)?;
+        assert!(st_gpu.is_mapped());
+        assert_eq!(HOSTMEM_MAPPED_LIVE.load(Ordering::SeqCst), 1, "expected isolated 1-window mapping");
+
+        let run_gpu = |fuse: bool| -> Result<Vec<u32>> {
+            let (w0, w1) = (st_gpu.get("w0")?, st_gpu.get("w1")?);
+            let mut x = Array::from_slice(&x_vals, &[64, 64], Device::Gpu)?;
+            // 70 matmuls (> 64 = SUBMIT_DISPATCHES -> multi-CB) + elementwise tail on 1 mapped window.
+            for i in 0..70 {
+                x = x.try_matmul(if i % 2 == 0 { &w0 } else { &w1 })?;
+            }
+            let out = &(&x + &w0) * &w1;
+            assert_eq!(HOSTMEM_MAPPED_LIVE.load(Ordering::SeqCst), 1);
+            eval_with(&[&out], EvalOptions { fuse })?;
+            out.to_bits()
+        };
+        (run_gpu(true)?, run_gpu(false)?)
+    };
+
+    let cpu_ref = {
+        let w0 = Array::from_slice(&v0, &[64, 64], Device::Cpu)?;
+        let w1 = Array::from_slice(&v1, &[64, 64], Device::Cpu)?;
+        let mut x = Array::from_slice(&x_vals, &[64, 64], Device::Cpu)?;
+        for i in 0..70 {
+            x = x.try_matmul(if i % 2 == 0 { &w0 } else { &w1 })?;
+        }
+        let out = &(&x + &w0) * &w1;
+        eval_with(&[&out], EvalOptions { fuse: false })?;
+        out.to_bits()?
+    };
+    assert_eq!(gpu_fused, cpu_ref, "0-ULP GPU (fused) != CPU on 1-window fast-exit");
+    assert_eq!(gpu_unfused, cpu_ref, "0-ULP GPU (unfused) != CPU on 1-window fast-exit");
+
+    alloc::clear_cache();
+    let (hm_mapped_end, hm_live_end) = settle_hostmem(0, live_hm0);
+    assert_eq!(alloc::live_bytes(), live0, "live_bytes leaked after 1-window fast-exit eval");
+    assert_eq!(alloc::mapped_bytes(), 0, "mapped_bytes non-zero after dropping 1-window file");
+    assert_eq!(hm_mapped_end, 0, "HOSTMEM_MAPPED_LIVE non-zero after 1-window teardown");
+    assert_eq!(hm_live_end, live_hm0, "HOSTMEM_LIVE not restored after 1-window teardown");
+    assert_eq!(live_nodes(), 0, "graph nodes leaked after 1-window teardown");
+    Ok(())
+}
