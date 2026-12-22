@@ -28,7 +28,8 @@
 - `crates/rustymetal`: the lazy `Array` graph, `eval` (with fusion and a plan cache), the buffer pool, the
   GPU (Metal) and CPU (`reference`) streams, autodiff, optimizers, `nn`/`LlamaModel`, `bert`/`BertModel`,
   `moe`, `lora`, GGUF and safetensors I/O, and the BPE / SPM-BPE / WordPiece tokenizers.
-- `crates/capi`: zero-dependency C11 ABI (`librustymetal_capi` `cdylib`/`staticlib`, `include/rustymetal.h`)
+- `crates/capi`: zero-dependency C11 ABI (`librustymetal_capi` `cdylib`/`staticlib`, `include/rustymetal.h`,
+  `RX_CAPI_ABI_VERSION = 1`, macOS install name `@rpath/librustymetal_capi.0.dylib`)
   and Python `ctypes` wrapper (`crates/capi/python/rustymetal`); see [capi.md](capi.md).
 
 ```rust
@@ -82,7 +83,7 @@ make mutants        # print the quantised matmul merge-step kill matrix (docs/MU
 make all            # + whole workspace in the test profile (`make test-debug-full`), fpcheck --full,
                     # 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
 cargo run --release -p rustymetal-kernels --bin fpcheck -- --full   # FP contract check on this machine
-cargo run --release -p rustymetal-kernels --bin spillcheck          # T1 decode kernel register-spill audit (reflection usageFlags); exits 1 if any kernel spills (33 t1_attn_rel_sink_decode* names — 15 head-grouped, 15 row-granular, 3 reduce — and all t1_gguf_q6k_* pipelines are in the set; the Gemma 4 and LFM2 Fast decode norms, MoE Q4_0 and `t1_moe_route_v3_topk_*` / `t1_moe_combine_sigmoid_*` / `t1_attn_add_rms_norm_*` / `t1_lfm2_shortconv_decode` kernels are in the 601 decode kernels, 599 without simdgroup bf16)
+cargo run --release -p rustymetal-kernels --bin spillcheck          # T1 decode kernel register-spill audit (reflection usageFlags); exits 1 if any kernel spills (33 t1_attn_rel_sink_decode* names — 15 head-grouped, 15 row-granular, 3 reduce — and all t1_gguf_q6k_* pipelines are in the set; the Gemma 4 and LFM2 Fast decode norms, MoE Q4_0 (`t1_moe_gguf_q40_*` including `nr2_sg4`), `t1_moe_route_softmax_*`, `t1_gemma4_post_ffn_norms_*`, `t1_moe_route_v3_topk_*` / `t1_moe_combine_sigmoid_*` / `t1_attn_add_rms_norm_*` / `t1_lfm2_shortconv_decode` kernels are in the 614 decode kernels, 612 without simdgroup bf16)
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
 

@@ -18,6 +18,11 @@ and `attention.temperature_scale` / `temperature_length` carry the Llama-4 query
 reference converter omits them). FP8 checkpoints (`quantization_config`) are refused: convert from
 a bfloat16 export. The tiny random `tests/fixtures/mistral4_tiny` checks the result against
 transformers 5.x (logits agree to f32 round-off). `--pre pixtral` names the tokenizer's pre-tokenizer.
+It also converts NemoChonk (`hf_to_gguf/nemochonk.rs`, before the shared planner): `model_type`
+`nemochonk` or `nemotron_shortcut` on the root or `text_config`, or `architectures[0]` `NemoChonkForCausalLM` /
+`NemotronShortcutForCausalLM` and the `ForConditionalGeneration` twins, to GGUF `nemochonk`.
+The default pre-tokenizer is `tekken`. `consolidated-*.safetensors` is refused. See
+[FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md).
 It also converts `Qwen2MoeForCausalLM`, `Qwen3MoeForCausalLM` and Qwen3.5
 (`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`, and their `ForConditionalGeneration` text configs)
 through `hf_to_gguf/hybrid_moe.rs` (2-D, v5 3-D and packed 3-D experts, zero-centred norms,
@@ -180,7 +185,7 @@ reproduce:
   pre-tokenizer that has an `add_prefix_space` key with `tokenizer_config.json`'s
   `add_prefix_space` (default false; a non-boolean value makes the rebuild fail, which it ignores);
   a `Sequence` keeps its nested ByteLevel's flag. We apply the same override before hashing
-  (`dir_pre_tokenizer_hash`). `--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral` (ours only) names the
+  (`dir_pre_tokenizer_hash`). `--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral|tekken` (ours only) names the
   pre-tokenizer for a tokenizer whose fingerprint is not in the table (the converter refuses those).
   When `tokenizer_config.json` names `tokenizer_class: LlamaTokenizerFast` (DeepSeek-R1-Distill-Qwen
   does), transformers replaces tokenizer.json's post-processor with one that adds the bos

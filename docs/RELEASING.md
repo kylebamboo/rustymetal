@@ -1,7 +1,8 @@
 # Releasing
 
-Checklist for cutting a rustymetal release. Nothing here is automated: there is no CI (hosted macOS runners have no
-Metal), so the gate is a local run on Apple silicon. Never push a tag you have not built and tested from a fresh clone.
+Checklist for cutting a rustymetal release. The gate is a local run on Apple silicon (hosted macOS runners have no
+Metal). Never push a tag you have not built and tested from a fresh clone. `scripts/sign-release.sh` only packages
+the macOS archive below; it is not CI and it does not run this checklist.
 
 ## Version rule
 
@@ -67,6 +68,39 @@ git push origin main && git push origin vX.Y.Z # the only step that publishes
 
 Release notes: copy the matching section of CHANGELOG.md into the GitHub release (`gh release create vX.Y.Z
 --notes-file ...`); add the Verification section and the Known issues.
+
+## Package the macOS archive
+
+`scripts/sign-release.sh` is Darwin-only (exit 2 on any other `uname`). With no `--identity` and no
+`CODESIGN_IDENTITY` / `APPLE_SIGNING_IDENTITY` it dry-runs: it still builds (unless `--skip-build`), stages,
+checks the install name and the export list, runs `codesign --verify --deep --strict` on the staged
+binaries, and writes the archives. Developer ID signing (`codesign --force --options runtime
+--timestamp --sign`) and `notarytool` run only when an identity is set and `--dry-run` was not
+passed. The script never embeds keys.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--identity` | `CODESIGN_IDENTITY` or `APPLE_SIGNING_IDENTITY` | Developer ID Application identity. Empty means dry-run. |
+| `--notary-profile` | `NOTARY_PROFILE` | Keychain profile for `xcrun notarytool submit`. Used only outside dry-run. |
+| `--version` | workspace `version` in `Cargo.toml` | Archive name and the pkg-config `Version`. |
+| `--out-dir` | `<repo>/dist` | Where the archives and checksum file are written. |
+| `--prefix` | `/opt/homebrew/opt/rustymetal` | `@PREFIX@` in `crates/capi/rustymetal.pc.in`. |
+| `--target-dir` | `$CARGO_TARGET_DIR` or `<repo>/target` | Cargo target directory. |
+| `--skip-build` | off | Reuse `release/rustymetal` and `release/librustymetal_capi.dylib`. |
+| `--dry-run` | on when no identity is set | Skip Developer ID signing and notarization. |
+
+It builds `cargo build --release -p rustymetal --bin rustymetal` and `-p rustymetal-capi --lib`, then stages
+`rustymetal-<version>-darwin-arm64/`:
+
+- `bin/rustymetal`
+- `lib/librustymetal_capi.0.dylib`, whose Mach-O install name must be `@rpath/librustymetal_capi.0.dylib`, plus the symlink `librustymetal_capi.dylib`
+- `include/rustymetal.h`
+- `lib/pkgconfig/rustymetal.pc` (`@PREFIX@` and `@VERSION@` filled in)
+
+`otool -L` refuses a load command under `/Users/` or `/usr/local/` on either binary. `nm -gU` on the versioned
+dylib must list only `_rx_*` symbols and must include `_rx_abi_version`. Outputs, next to each other in
+`--out-dir`, are `rustymetal-<version>-darwin-arm64.tar.gz`, `.zip` (`ditto -c -k --keepParent`), and `.sha256`
+(`shasum -a 256` of both archives). Notarization is `xcrun notarytool submit <zip> --keychain-profile <name> --wait`.
 
 ## Rollback
 

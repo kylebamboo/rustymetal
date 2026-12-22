@@ -7,7 +7,7 @@ GGUF file or a Hugging Face safetensors directory, with or without an importance
 
 ```
 rustymetal quantize --type TYPE \
-  --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] \
+  --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral|tekken] [--threads N] \
   [--tensor-type NAME=TYPE]... [--tensor-type-file FILE] [--leave-output-tensor] [--output-tensor-type T] [--token-embedding-type T] [--no-ple | --ple-only]
 ```
 
@@ -20,7 +20,7 @@ and [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md).
 - `rustymetal::gguf_quantize`: the tensor-type rules, per-tensor overrides (`PlanOverrides`) and the file driver. Types: `Q8_0`, `Q6_K`, `Q5_K_M`/`S`/`pure`, `Q4_K_M`/`S`/`pure`, `Q3_K_L`/`M`/`S`/`pure`, `Q2_K`/`S`/`pure`, `IQ4_NL`/`pure`, `IQ4_XS`/`pure`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `MXFP4_MOE`; the current flag table is [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2. The sections below record how each rule was derived; the scope list under "Refused or out of scope" is current.
 - `rustymetal::gguf_write`: the GGUF writer.
 - `rustymetal::imatrix`: imatrix files (GGUF and legacy `.dat`) and native collector (`rustymetal imatrix`), pinned in [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
-- `rustymetal::hf_to_gguf`: safetensors directory to GGUF (dense `Llama`/`Qwen2`/`Qwen3`, MoE `Qwen2Moe`/`Qwen3Moe`, Qwen3.5 hybrid `Qwen35`/`Qwen35Moe`, Mistral Small 4 (`Mistral4ForCausalLM` or `Mistral3ForConditionalGeneration` with a `mistral4` text config; FP8 `quantization_config` refused), and the bidirectional encoders `bert`/`roberta`/`nomic-bert`/`t5encoder`/`gemma-embedding` with the SentenceTransformers layout - see [QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md)).
+- `rustymetal::hf_to_gguf`: safetensors directory to GGUF (dense `Llama`/`Qwen2`/`Qwen3`, MoE `Qwen2Moe`/`Qwen3Moe`, Qwen3.5 hybrid `Qwen35`/`Qwen35Moe`, Mistral Small 4 (`Mistral4ForCausalLM` or `Mistral3ForConditionalGeneration` with a `mistral4` text config; FP8 `quantization_config` refused), NemoChonk (`model_type` `nemochonk` / `nemotron_shortcut` on the root or `text_config`, or the `NemoChonk*` / `NemotronShortcut*` causal and conditional architectures; streamed by `hf_to_gguf/nemochonk.rs`, default pre-tokenizer `tekken`, `consolidated-*.safetensors` refused), and the bidirectional encoders `bert`/`roberta`/`nomic-bert`/`t5encoder`/`gemma-embedding` with the SentenceTransformers layout - see [QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md)).
 
 This document records how llama.cpp quantises, what has to match for the bytes to agree, and how
 closely we match it.
@@ -275,7 +275,7 @@ function; their rules are in [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QU
 - **K-quant mixes on other architectures.** The mixes (`q2_k`, `q2_k_s`, `q3_k_*`, `q4_k_s`/`m`,
   `q5_k_s`/`m`, `iq4_nl`, `iq4_xs`) are implemented for `llama`, `llama4`, `qwen2`, `qwen3`,
   `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen4exp`, `gemma4`, `phi3`, `deepseek2`, `kimi_k2`,
-  `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`, `gpt-oss` and `mistral3`, and refused for any other
+  `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`, `gpt-oss`, `mistral3` and `nemochonk`, and refused for any other
   `general.architecture` (e.g. falcon). The pure types, `q6_k`, `q8_0`, the legacy types and
   `mxfp4_moe` work for any architecture.
 - `--include-weights` / `--exclude-weights`.
