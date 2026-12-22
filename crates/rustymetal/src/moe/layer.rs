@@ -65,12 +65,16 @@ pub enum Experts {
     Dense { w: Array },
     Quantized { wq: Array, scales: Array, biases: Array, group: usize, bits: u32 },
     Gguf { w: GgufWeight },
+    Offloaded(crate::moe_store::OffloadedExpert),
 }
 
 impl Experts {
     /// `{name}.weight` [E, N, K] (+ `.scales` / `.biases` if quantised; group and bits from
     /// the config's quantisation for `name`).
     pub fn load(w: &Weights, name: &str, quant: Option<&Quantization>) -> Result<Experts> {
+        if let Some(h) = w.offloaded(&format!("{name}.weight")) {
+            return Ok(Experts::Offloaded(h.clone()));
+        }
         if let Some(g) = w.gguf(&format!("{name}.weight")) {
             if g.shape().len() != 3 {
                 return Err(Error::Format(format!("{name}: GGUF packed experts of shape {:?}", g.shape())));
@@ -192,34 +196,30 @@ impl Experts {
         match self {
             Experts::Dense { w } => vec![w.clone()],
             Experts::Quantized { wq, scales, biases, .. } => vec![wq.clone(), scales.clone(), biases.clone()],
-            Experts::Gguf { w } => {
-                w.distinct_planes().into_iter().cloned().collect()
-            }
+            Experts::Gguf { w } => w.distinct_planes().into_iter().cloned().collect(),
+            Experts::Offloaded(_) => Vec::new(),
         }
     }
 
-    /// Experts E.
     pub fn num_experts(&self) -> usize {
         match self {
             Experts::Dense { w } => w.shape()[0],
             Experts::Quantized { wq, .. } => wq.shape()[0],
             Experts::Gguf { w } => w.shape()[0],
+            Experts::Offloaded(h) => h.num_experts,
         }
     }
 
-    /// (N, K): outputs and inputs per expert.
     pub fn dims(&self) -> (usize, usize) {
         match self {
             Experts::Dense { w } => (w.shape()[1], w.shape()[2]),
             Experts::Quantized { wq, scales, group, .. } => (wq.shape()[1], scales.shape()[2] * group),
             Experts::Gguf { w } => (w.shape()[1], w.shape()[2]),
+            Experts::Offloaded(h) => (h.rows, h.cols),
         }
     }
 
-    /// `y[t, j] = x[t, j] @ W[idx[t, j]]^T`.
-    pub fn forward(&self, x: &Array, idx: &Array) -> Result<Array> {
-        self.forward_with(x, idx, crate::MatmulImpl::Exact)
-    }
+    pub fn forward(&self, x: &Array, idx: &Array) -> Result<Array> { self.forward_with(x, idx, crate::MatmulImpl::Exact) }
 
     pub fn forward_with(&self, x: &Array, idx: &Array, mm: crate::MatmulImpl) -> Result<Array> {
         match self {
@@ -232,6 +232,7 @@ impl Experts {
             }
             Experts::Quantized { wq, scales, biases, group, bits } => x.try_gather_qmatmul(idx, wq, scales, biases, *group, *bits),
             Experts::Gguf { w } => mm.gather_gguf_matmul(x, idx, w),
+            Experts::Offloaded(_) => Err(Error::Internal("offloaded Experts require moe_store dispatch".into())),
         }
     }
 }
@@ -506,14 +507,7 @@ impl SparseMoe {
         let lock = ROUTER_GATE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
         if let Ok(mut map) = lock.write() {
             map.retain(|_, v| v.r_st.strong_count() > 0 && v.g_st.strong_count() > 0);
-            map.insert(
-                (rk, gk),
-                FusedRouterGate {
-                    r_st: Arc::downgrade(&rst),
-                    g_st: Arc::downgrade(&gst),
-                    fused,
-                },
-            );
+            map.insert((rk, gk), FusedRouterGate { r_st: Arc::downgrade(&rst), g_st: Arc::downgrade(&gst), fused });
         }
         Ok(())
     }
@@ -612,15 +606,19 @@ impl SparseMoe {
             let (idx, w) = route(&logits, self.top_k, self.norm_topk_prob, dt)?;
             (idx, Some(w), h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?, false)
         };
-        let a = match (&self.gate, &self.up) {
-            (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => mm.gather_gguf_swiglu(&hb, &idx, g, u)?,
-            (
-                Experts::Quantized { wq: gw, scales: gs, biases: gb, group: gg, bits: gbits },
-                Experts::Quantized { wq: uw, scales: us, biases: ub, group: ug, bits: ubits },
-            ) => hb.try_gather_q_swiglu(&idx, (gw, gs, gb, *gg, *gbits), (uw, us, ub, *ug, *ubits))?,
-            _ => Array::try_swiglu(&self.gate.forward_with(&hb, &idx, mm)?, &self.up.forward_with(&hb, &idx, mm)?)?,
+        let y = if let Experts::Offloaded(h) = &self.down {
+            crate::moe_store::dispatch_arch::run_sparse_moe(h, &hb, &idx, mm, mm_down, [None, None, None])?
+        } else {
+            let a = match (&self.gate, &self.up) {
+                (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => mm.gather_gguf_swiglu(&hb, &idx, g, u)?,
+                (
+                    Experts::Quantized { wq: gw, scales: gs, biases: gb, group: gg, bits: gbits },
+                    Experts::Quantized { wq: uw, scales: us, biases: ub, group: ug, bits: ubits },
+                ) => hb.try_gather_q_swiglu(&idx, (gw, gs, gb, *gg, *gbits), (uw, us, ub, *ug, *ubits))?,
+                _ => Array::try_swiglu(&self.gate.forward_with(&hb, &idx, mm)?, &self.up.forward_with(&hb, &idx, mm)?)?,
+            };
+            self.down.forward_with(&a, &idx, mm_down)?
         };
-        let y = self.down.forward_with(&a, &idx, mm_down)?;
         let mut out = if fast_comb {
             super::fast_dispatch::try_fast_moe_combine_sigmoid(&y, &logits, &idx, self.norm_topk_prob, self.v3_routing.routed_scaling_factor)?
         } else if self.sigmoid_pre_input {
@@ -666,11 +664,7 @@ pub fn route_v3(
     };
     let dev = logits.device();
     let l32 = logits.try_astype(Dtype::F32)?;
-    let probs = if cfg.sigmoid_routing {
-        sigmoid(&l32, Dtype::F32)?
-    } else {
-        l32.try_softmax(-1)?
-    };
+    let probs = if cfg.sigmoid_routing { sigmoid(&l32, Dtype::F32)? } else { l32.try_softmax(-1)? };
     let mut sel = if let Some(bias) = exp_probs_b {
         if bias.shape() != [e] && bias.shape() != [1, e] {
             return Err(Error::InvalidArgument(format!(
@@ -685,23 +679,14 @@ pub fn route_v3(
     };
     if cfg.n_group > 1 {
         if cfg.topk_group == 0 || cfg.topk_group > cfg.n_group {
-            return Err(Error::InvalidArgument(format!(
-                "route_v3: invalid topk_group ({}) for n_group ({})",
-                cfg.topk_group, cfg.n_group
-            )));
+            return Err(Error::InvalidArgument(format!("route_v3: invalid topk_group ({}) for n_group ({})", cfg.topk_group, cfg.n_group)));
         }
         if !e.is_multiple_of(cfg.n_group) {
-            return Err(Error::InvalidArgument(format!(
-                "route_v3: num_experts ({e}) not divisible by n_group ({})",
-                cfg.n_group
-            )));
+            return Err(Error::InvalidArgument(format!("route_v3: num_experts ({e}) not divisible by n_group ({})", cfg.n_group)));
         }
         let g_sz = e / cfg.n_group;
         if top_k > cfg.topk_group * g_sz {
-            return Err(Error::InvalidArgument(format!(
-                "route_v3: top_k ({top_k}) exceeds selected group capacity ({} * {g_sz})",
-                cfg.topk_group
-            )));
+            return Err(Error::InvalidArgument(format!("route_v3: top_k ({top_k}) exceeds selected group capacity ({} * {g_sz})", cfg.topk_group)));
         }
         if cfg.topk_group < cfg.n_group {
             let sel_g = sel.try_reshape(&[t, cfg.n_group, g_sz])?;
@@ -717,10 +702,7 @@ pub fn route_v3(
             let g_mask = Array::try_scatter_along_last(&ones, &g_idx, cfg.n_group)?.try_sum_axes(&[-2], false)?;
             let zero = Array::from_slice(&[0.0f32], &[1], dev)?;
             let neg_inf = Array::from_slice(&[f32::NEG_INFINITY], &[1], dev)?.try_broadcast_to(&[t, cfg.n_group, g_sz])?;
-            let keep = g_mask
-                .try_reshape(&[t, cfg.n_group, 1])?
-                .try_broadcast_to(&[t, cfg.n_group, g_sz])?
-                .try_compare(&zero, crate::CompareOp::Gt)?;
+            let keep = g_mask.try_reshape(&[t, cfg.n_group, 1])?.try_broadcast_to(&[t, cfg.n_group, g_sz])?.try_compare(&zero, crate::CompareOp::Gt)?;
             sel = Array::try_where(&keep, &sel_g, &neg_inf)?.try_reshape(&[t, e])?;
         }
     }

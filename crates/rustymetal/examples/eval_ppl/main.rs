@@ -57,7 +57,7 @@ use std::time::Instant;
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
 [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] \
 [--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap] \
-[--offload auto|none|engram|moe|layer] [--mem-budget-mib N] [--moe-cache-mib N] [--ple|--shard PATH] [--engram PATH]";
+[--offload auto|none|engram|moe|layer] [--mem-budget-mib N] [--moe-cache-mib N] [--pin-moe-layers L0,L1] [--ple|--shard PATH] [--engram PATH]";
 
 #[derive(Default, Debug)]
 pub struct Args {
@@ -213,6 +213,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             (a.offload.mode != rustymetal::offload::OffloadMode::Auto).then_some("--offload"),
             a.offload.mem_budget_mib.is_some().then_some("--mem-budget-mib"),
             (a.offload.moe_cache_mib > 0).then_some("--moe-cache-mib"),
+            (!a.offload.pin_moe_layers.is_empty()).then_some("--pin-moe-layers"),
             (!a.offload.ple_shards().is_empty()).then_some("--ple"),
             (!a.offload.engram_shards().is_empty()).then_some("--engram"),
         ]

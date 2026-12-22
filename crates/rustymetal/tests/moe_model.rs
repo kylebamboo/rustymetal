@@ -330,6 +330,7 @@ fn take(m: &SparseMoe) -> SparseMoe {
         Experts::Dense { w } => Experts::Dense { w: w.clone() },
         Experts::Quantized { wq, scales, biases, group, bits } => Experts::Quantized { wq: wq.clone(), scales: scales.clone(), biases: biases.clone(), group: *group, bits: *bits },
         Experts::Gguf { w } => Experts::Gguf { w: w.clone() },
+        Experts::Offloaded(_) => unreachable!("test only constructs resident experts"),
     };
     SparseMoe { router: lin(&m.router), gate: ex(&m.gate), up: ex(&m.up), down: ex(&m.down), top_k: m.top_k, norm_topk_prob: m.norm_topk_prob, sigmoid_pre_input: m.sigmoid_pre_input, v3_routing: m.v3_routing.clone(), exp_probs_b: m.exp_probs_b.clone(), shared: None }
 }
@@ -372,6 +373,7 @@ fn expert_path_gradient_equals_hand_built_graph() {
                 wd.reshape(&[ee, n, kk])
             }
             Experts::Gguf { w } => w.dequantize(Dtype::BF16),
+            Experts::Offloaded(_) => unreachable!("test only constructs resident experts"),
         };
         let expert_w: Vec<Array> = [&m.gate, &m.up, &m.down].iter().map(|x| dense(x)).collect();
         let path = |p: &[Array]| -> rustymetal::Result<Vec<Array>> {

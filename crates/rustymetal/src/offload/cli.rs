@@ -14,6 +14,7 @@ pub const HELP_FLAGS: &str = "\
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (default: auto)
   --mem-budget-mib N               Override working-set memory budget in MiB (> 0)
   --moe-cache-mib N                MoE hot-expert slot cache size in MiB (0..=65536; 0 = auto)
+  --pin-moe-layers L0,L1,...       Pin physical MoE layer IDs resident in RAM (repeatable)
   --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
   --engram PATH                    External GGUF shard supplying Engram lookup tables (repeatable)";
 
@@ -21,7 +22,13 @@ pub const HELP_FLAGS: &str = "\
 pub fn is_offload_flag(name: &str) -> bool {
     matches!(
         name,
-        "--offload" | "--mem-budget-mib" | "--moe-cache-mib" | "--ple" | "--shard" | "--engram"
+        "--offload"
+            | "--mem-budget-mib"
+            | "--moe-cache-mib"
+            | "--pin-moe-layers"
+            | "--ple"
+            | "--shard"
+            | "--engram"
     )
 }
 
@@ -51,6 +58,20 @@ pub fn parse_offload_flag(
                 .filter(|&n| n <= 65_536)
                 .ok_or("an integer in 0..=65536")?;
             opts.moe_cache_mib = mib;
+            Ok(true)
+        }
+        "--pin-moe-layers" => {
+            if value.is_empty() {
+                return Err("a comma-separated list of layer indices (0..=65535)");
+            }
+            for item in value.split(',') {
+                let id = item
+                    .parse::<u16>()
+                    .map_err(|_| "a comma-separated list of layer indices (0..=65535)")?;
+                if !opts.pin_moe_layers.contains(&id) {
+                    opts.pin_moe_layers.push(id);
+                }
+            }
             Ok(true)
         }
         "--ple" | "--shard" => {

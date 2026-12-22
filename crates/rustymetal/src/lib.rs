@@ -52,6 +52,7 @@ pub mod mamba2;
 pub mod mhc;
 pub mod mla;
 pub mod moe;
+pub mod moe_store;
 pub mod mtp;
 pub mod muse;
 pub mod nanbeige;

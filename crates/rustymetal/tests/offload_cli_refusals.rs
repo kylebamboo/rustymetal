@@ -43,7 +43,8 @@ fn run_with_env(args: &[&str], kvs: &[(&str, &str)]) -> (Option<i32>, String, St
 fn write_minimal_dense_gguf(path: &Path) {
     let (v, d, h, hd, ff) = (16usize, 32usize, 2usize, 16usize, 64usize);
     let u = |x: usize| Value::U32(x as u32);
-    let toks: Vec<String> = (0..v).map(|i| format!("t{i}")).collect();
+    let mut toks: Vec<String> = (0..v).map(|i| format!("t{i}")).collect();
+    toks[0] = "\u{2581}".into();
     let md = vec![
         ("general.architecture".into(), Value::String("qwen3".into())),
         ("qwen3.block_count".into(), u(1)),
@@ -146,7 +147,8 @@ fn write_minimal_qwen4_and_ple(dir: &Path, ple_rows: usize) -> (std::path::PathB
         gt("blk.0.ffn_down_shexp.weight", &f32_v(d * exp_ff, 0.05), &[d, exp_ff], GgmlType::Q8_0),
     ];
     let u = |x: usize| Value::U32(x as u32);
-    let toks: Vec<String> = (0..v).map(|i| format!("t{i}")).collect();
+    let mut toks: Vec<String> = (0..v).map(|i| format!("t{i}")).collect();
+    toks[0] = "\u{2581}".into();
     let md = vec![
         ("general.architecture".into(), Value::String("qwen4exp".into())),
         ("qwen4exp.block_count".into(), u(1)),
@@ -248,6 +250,10 @@ fn offload_refuses_no_mmap_cpu_and_models_config() {
             "--engram: expected a path, got \"\"",
         ),
         (
+            &["generate", "--pin-moe-layers=bad", MISSING, "hi"][..],
+            "--pin-moe-layers: expected",
+        ),
+        (
             &["eval-ppl", "-m", MISSING, "-f", MISSING, "--offload=bogus"][..],
             "--offload: expected auto, none, engram, moe or layer, got \"bogus\"",
         ),
@@ -319,12 +325,16 @@ fn offload_refuses_no_mmap_cpu_and_models_config() {
 
     let (_, _, mc_err) = run_code(&["serve", "--models-config", MISSING, "--offload", "engram"]);
     assert!(mc_err.contains("--offload (no --models-config equivalent)"), "got: {mc_err}");
+    let (_, _, mc_pin) = run_code(&["serve", "--models-config", MISSING, "--pin-moe-layers", "0"]);
+    assert!(mc_pin.contains("--pin-moe-layers (no --models-config equivalent)"), "got: {mc_pin}");
 
     let (_, _, mm_err) = run_code(&["serve", "-m", "a=/nonexistent/a.gguf", "--offload", "engram"]);
     assert!(
         mm_err.contains("--offload is not supported with -m ALIAS=PATH or several -m models (set offload per model in a --models-config file)"),
         "got: {mm_err}"
     );
+    let (_, _, mm_pin) = run_code(&["serve", "-m", "a=/nonexistent/a.gguf", "--pin-moe-layers", "0"]);
+    assert!(mm_pin.contains("--pin-moe-layers is not supported with -m ALIAS=PATH"), "got: {mm_pin}");
 
     // 4. Runtime exit-1 refusals on minimal synthetic GGUF models.
     let dir = TmpPath::dir("rustymetal-offload-cli", "runtime");
@@ -470,5 +480,94 @@ fn offload_prefetch_warns_on_streamed_table() {
     assert!(
         !err.contains("preflight: peak-mem trace:"),
         "summary_line() must not be duplicated on stderr: {err}"
+    );
+}
+
+#[test]
+fn offload_moe_and_layer_cli_end_to_end_and_pin_refusals() {
+    let dir = TmpPath::dir("rustymetal-offload-cli", "moe-e2e");
+    let (q4_p, ple_p) = write_minimal_qwen4_and_ple(&dir, 64);
+    let m = q4_p.to_str().unwrap();
+    let p = ple_p.to_str().unwrap();
+
+    // Unknown pinned layer ID fails closed with exit 1 & verbatim string.
+    let (code, _, err) = run_code(&[
+        "generate", "--raw", "--offload", "moe", "--pin-moe-layers", "99", "--ple", p, m, "t1", "1",
+    ]);
+    assert_eq!(code, Some(1), "expected exit 1, got {code:?}: {err}");
+    assert!(
+        err.contains("offload: unknown pinned MoE layer 99 (valid: [0])"),
+        "got: {err}"
+    );
+
+    // Pinning all MoE layers under explicit `--offload moe` fails closed.
+    let (code, _, err) = run_code(&[
+        "generate", "--raw", "--offload", "moe", "--pin-moe-layers", "0", "--ple", p, m, "t1", "1",
+    ]);
+    assert_eq!(code, Some(1), "expected exit 1, got {code:?}: {err}");
+    assert!(err.contains("offload: --offload moe requires at least one unpinned MoE layer"), "got: {err}");
+
+    // `generate --offload moe --prefetch` with `RX_STATS=1`: exits 0, warns once, emits plan line!
+    let (code, out, err) = run_with_env(
+        &["generate", "--raw", "--exact", "--offload", "moe", "--prefetch", "--ple", p, m, "t1", "2"],
+        &[("RX_STATS", "1")],
+    );
+    assert_eq!(code, Some(0), "generate --offload moe failed: stdout={out}\nstderr={err}");
+    assert!(err.contains("offload: plan HybridMoePool budget_mib "), "missing HybridMoePool RX_STATS line: {err}");
+    assert!(err.contains("resident_moe_layers 0/1 moe_cache_mib "), "missing resident ratio: {err}");
+    assert_eq!(
+        err.matches("offload: --prefetch applies to resident mapped weights only").count(),
+        1,
+        "expected exactly one --prefetch warning: {err}"
+    );
+
+    // `generate --offload layer` with `RX_STATS=1`: exits 0, emits SequentialLayerDoubleBuffer line,
+    // and matches `--offload none --exact` output verbatim!
+    let (code_none, out_none, err_none) = run_code(&["generate", "--raw", "--exact", "--offload", "none", "--ple", p, m, "t1", "2"]);
+    assert_eq!(code_none, Some(0), "none failed: {err_none}");
+    let (code_lay, out_lay, err_lay) = run_with_env(
+        &["generate", "--raw", "--exact", "--offload", "layer", "--ple", p, m, "t1", "2"],
+        &[("RX_STATS", "1")],
+    );
+    assert_eq!(code_lay, Some(0), "layer failed: {err_lay}");
+    assert!(err_lay.contains("offload: plan SequentialLayerDoubleBuffer budget_mib "), "missing Rung 3 line: {err_lay}");
+    assert_eq!(out, out_none, "Rung 2 generate output must match Rung 0");
+    assert_eq!(out_lay, out_none, "Rung 3 generate output must match Rung 0");
+
+    // `eval-ppl --offload moe` end-to-end check
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "t1 t2 t3 t4 t5 t6").unwrap();
+    let (code_ppl, out_ppl, err_ppl) = run_code(&[
+        "eval-ppl", "-m", m, "--ple", p, "--offload", "moe", "--exact", "-f", corpus.to_str().unwrap(), "-c", "4", "--chunks", "1",
+    ]);
+    assert_eq!(code_ppl, Some(0), "eval-ppl --offload moe failed: out={out_ppl}\nerr={err_ppl}");
+
+    // Live WSP edit on an unpinned offloaded MoE layer fails closed with verbatim contract string!
+    let mut off = rustymetal::offload::OffloadOptions {
+        mode: rustymetal::offload::OffloadMode::Moe,
+        ..Default::default()
+    };
+    off.push_ple_shard(ple_p.clone());
+    let g = rustymetal::gguf::Gguf::open_with_offload(&q4_p, rustymetal::Device::Gpu, &off).unwrap();
+    let mut model = g.load_model_with_offload(rustymetal::gguf::GgufLoadOptions::default(), &off).unwrap();
+    model.qwen4 = None; // test generic MoE WSP refusal on the loaded `Experts::Offloaded` block
+    let mut wsp = rustymetal::wsp::WeightEditSession::new(&model).unwrap();
+    let err = wsp
+        .apply(
+            &mut model,
+            &rustymetal::wsp::EditOp::ScaleExpertColumns {
+                layer: 0,
+                target: rustymetal::wsp::ExpertTarget::MoeDown,
+                expert: 0,
+                cols: vec![0],
+                scale: 0.5,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        rustymetal::Error::Unsupported(
+            "offload: WSP unsupported on unpinned offloaded layer 0; pin via --pin-moe-layers 0 or use --offload none|engram".into()
+        )
     );
 }

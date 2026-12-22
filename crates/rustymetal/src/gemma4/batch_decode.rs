@@ -546,6 +546,27 @@ pub(crate) fn run_gemma4_moe_mode(
     pre_norms: Option<(Array, Array)>,
     fast: bool,
 ) -> Result<Array> {
+    if let Experts::Offloaded(h) = &moe.down_exps {
+        let dt = u.dtype();
+        let (h2, r_in) = match pre_norms {
+            Some(pair) => pair,
+            None => {
+                let u2 = u.try_reshape(&[rows, d])?;
+                let r_in = u2
+                    .try_astype(Dtype::F32)?
+                    .try_rms_norm(unit_d_f32, eps)?
+                    .try_binary(inv_sqrt_d, BinaryOp::Mul)?
+                    .try_binary(&moe.router_scale, BinaryOp::Mul)?;
+                (moe.pre_ffw_norm_2.forward(&u2)?, r_in)
+            }
+        };
+        let logits = moe.router.forward_with(&r_in, mm)?;
+        let (idx, w_route) = route(&logits, top_k, true, dt)?;
+        let h2 = h2.try_reshape(&[rows, 1, d])?.try_broadcast_to(&[rows, top_k, d])?;
+        let d_exp = crate::moe_store::dispatch_arch::run_gemma4_moe(h, &h2, &idx, moe.down_exps_scale.as_ref(), mm)?;
+        let combined = combine(&w_route, &d_exp)?;
+        return moe.post_ffw_norm_2.forward(&combined)?.try_reshape(u.shape());
+    }
     let (idx, w_route, a_exp) = run_gemma4_moe_pre_down_with(moe, u, rows, d, eps, top_k, unit_d_f32, inv_sqrt_d, mm, pre_norms)?;
     finish_gemma4_moe_down_with(moe, u, &idx, &w_route, &a_exp, rows, top_k, mm, fast)
 }

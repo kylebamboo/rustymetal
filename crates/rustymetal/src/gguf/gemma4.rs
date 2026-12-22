@@ -268,7 +268,12 @@ impl Gguf {
         Ok(cfg)
     }
 
-    pub(super) fn load_gemma4_model(&self, mc: &ModelConfig, opts: GgufLoadOptions) -> Result<LlamaModel> {
+    pub(super) fn load_gemma4_model(
+        &self,
+        mc: &ModelConfig,
+        opts: GgufLoadOptions,
+        moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+    ) -> Result<LlamaModel> {
         let g4 = mc.gemma4.as_ref().ok_or_else(|| Error::Internal("missing Gemma4Config".into()))?.clone();
         let mut c = mc.config.clone();
         let ffn_inter = self.gemma4_ffn_lengths("gemma4", c.num_layers)?;
@@ -372,6 +377,9 @@ impl Gguf {
             Ok(a)
         };
         let load_experts_3d = |name: &str, e: usize, out_dim: usize, in_dim: usize, detach: &mut Vec<Array>| -> Result<Experts> {
+            if let Some(h) = moe_store.and_then(|s| crate::moe_store::handle_for_gguf_tensor(s, name)) {
+                return Ok(Experts::Offloaded(h));
+            }
             let t = self.need(name)?;
             if t.shape() != [e, out_dim, in_dim] {
                 return Err(Error::Format(format!("{name}: expected [{e}, {out_dim}, {in_dim}], got {:?}", t.shape())));
@@ -394,6 +402,9 @@ impl Gguf {
             }
         };
         let load_split_gate_up = |name: &str, e: usize, im: usize, in_dim: usize, detach: &mut Vec<Array>| -> Result<(Experts, Experts)> {
+            if let Some((g, u)) = moe_store.and_then(|s| crate::moe_store::split_gate_up_handles(s, name)) {
+                return Ok((Experts::Offloaded(g), Experts::Offloaded(u)));
+            }
             let t = self.need(name)?;
             if t.shape() != [e, 2 * im, in_dim] {
                 return Err(Error::Format(format!("{name}: expected [{e}, {}, {in_dim}], got {:?}", 2 * im, t.shape())));

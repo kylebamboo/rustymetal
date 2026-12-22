@@ -316,7 +316,7 @@ pub fn serve_with_listener_spec(
             let _ = tx.send(handle.clone());
         }
 
-        let mtp_k = if draft.is_some() { 0 } else { model.mtp_head().map_or(0, |h| cfg.mtp_draft_k.unwrap_or(h.default_k())) };
+        let mtp_k = if draft.is_some() { 0 } else { model.effective_mtp_draft_k(cfg.mtp_draft_k) };
         let res = run_engine_loop(
             model, tok, &sched, kv_cfg, prefill_chunk, cfg.profile, cfg.coop_prefill_chunk, mtp_k,
             cfg.mtp_draft_p_min, cfg.mtp_min_accept, draft, cfg.spec,

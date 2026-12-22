@@ -360,6 +360,11 @@ pub(crate) fn resolve_expert_target(
             (&moe.down_exps, TargetKey::Gemma4MoeDown(layer, expert), PullbackKind::Gemma4MoeDown)
         }
     };
+    if matches!(ex, Experts::Offloaded(_)) {
+        return Err(Error::Unsupported(format!(
+            "offload: WSP unsupported on unpinned offloaded layer {layer}; pin via --pin-moe-layers {layer} or use --offload none|engram"
+        )));
+    }
     let Experts::Dense { w } = ex else {
         return Err(Error::Unsupported(format!(
             "WSP edit on layer {layer} {target:?} requires Experts::Dense (quantised/GGUF refused)"

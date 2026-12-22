@@ -94,7 +94,12 @@ impl Gguf {
         })
     }
 
-    pub(super) fn load_kimi_linear_model(&self, mc: &ModelConfig, opts: GgufLoadOptions) -> Result<LlamaModel> {
+    pub(super) fn load_kimi_linear_model(
+        &self,
+        mc: &ModelConfig,
+        opts: GgufLoadOptions,
+        moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+    ) -> Result<LlamaModel> {
         let Some(cfg) = mc.glm5.clone() else {
             return Err(Error::Internal("load_kimi_linear_model without a hybrid config".into()));
         };
@@ -105,7 +110,7 @@ impl Gguf {
             }
         }
         let act = if opts.f32_residual { Dtype::F32 } else { self.need("token_embd.weight")?.ty.dtype().unwrap_or(Dtype::F32) };
-        let tl = TensorLoader { gguf: self, act, eps: c.rms_norm_eps };
+        let tl = TensorLoader { gguf: self, act, eps: c.rms_norm_eps, moe_store };
         let detach = TensorLoader::detach;
         let linear = |name: &str| tl.linear(name);
         let norm = |name: &str| tl.norm(name);

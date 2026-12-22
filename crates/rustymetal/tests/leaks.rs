@@ -90,6 +90,72 @@ fn graphs_buffers_and_host_memory_are_released() {
         drop((streamed, mapped));
         std::fs::remove_file(&path).ok();
     }
+    // Slice 2 `MoeOffloadStore` (Rung 2 decode, chunked S=16, prefill S=32 Opt A & Opt B) must
+    // join its prefill worker and release all Unpooled HostMem, Metal buffers, and graph nodes.
+    {
+        use rustymetal::moe_store::{
+            ComponentPoolAllocation, ComponentPoolKey, ComponentRole, ComponentSource,
+            ComponentSpec, MoeOffloadStore, MoeTopologyKind, PartitionedMoePlan,
+            PhysicalMoeLayerDesc, PrefillStagingMode, dispatch_arch,
+        };
+        use rustymetal::offload::{OffloadRung, OffloadWeightFormat};
+        use rustymetal::ple_store::{PreadFile, RandomAccessBlob};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Arc;
+
+        let (e, top_k, d, inter) = (4usize, 2usize, 64usize, 32usize);
+        let fmt = OffloadWeightFormat::Gguf(rustymetal::GgufFormat::Q8_0);
+        let s_gu = ComponentSpec::from_format("gu", fmt, inter, d).unwrap();
+        let s_dn = ComponentSpec::from_format("dn", fmt, d, inter).unwrap();
+        let raw_gu = vec![0x01u8; s_gu.raw_expert_bytes * e];
+        let raw_dn = vec![0x01u8; s_dn.raw_expert_bytes * e];
+        let p_gu = std::env::temp_dir().join(format!("rustymetal-leaks-moe-gu-{}.bin", std::process::id()));
+        let p_dn = std::env::temp_dir().join(format!("rustymetal-leaks-moe-dn-{}.bin", std::process::id()));
+        std::fs::write(&p_gu, &raw_gu).unwrap();
+        std::fs::write(&p_dn, &raw_dn).unwrap();
+        let f_gu: Arc<dyn RandomAccessBlob> = Arc::new(PreadFile::open(&p_gu, 0, 0).unwrap());
+        let f_dn: Arc<dyn RandomAccessBlob> = Arc::new(PreadFile::open(&p_dn, 0, 0).unwrap());
+        for opt_a in [true, false] {
+            for dev in [Device::Gpu, Device::Cpu] {
+                let desc = PhysicalMoeLayerDesc {
+                    phys_layer: 0,
+                    topology: MoeTopologyKind::SplitGateUpDown,
+                    visit_count_per_forward: 1,
+                    num_experts: e,
+                    top_k,
+                    components: vec![
+                        ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: Arc::clone(&f_gu), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None },
+                        ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: Arc::clone(&f_gu), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None },
+                        ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&f_dn), source_id: 3, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None },
+                    ],
+                };
+                let bank_bytes = desc.aligned_bank_bytes().unwrap();
+                let mut pools: BTreeMap<ComponentPoolKey, ComponentPoolAllocation> = BTreeMap::new();
+                for s in [s_gu, s_dn] {
+                    pools.insert(s.pool_key(), ComponentPoolAllocation { key: s.pool_key(), pool_slots: 6, slot_bytes: s.arena_total_expert_bytes().unwrap() as u64, max_top_k: top_k });
+                }
+                let plan = PartitionedMoePlan {
+                    resident_layers: BTreeSet::new(), resident_bytes: 0, offloaded_layers: vec![0],
+                    component_pools: pools, max_layer_arena_bytes: bank_bytes,
+                    prefill_mode: if opt_a { PrefillStagingMode::OptATwoGpuBanks { bank_bytes } } else { PrefillStagingMode::OptBOneBankHostBounce { bank_bytes } },
+                    total_pool_bytes: 0,
+                };
+                let store = MoeOffloadStore::new(OffloadRung::HybridMoePool, vec![desc], &plan, dev).unwrap();
+                let h = store.handle_for(0, ComponentRole::Down).unwrap();
+                for s in [1usize, 16, 32, 1] {
+                    let hb = Array::from_slice(&vec![0.1f32; s * top_k * d], &[s, top_k, d], dev).unwrap().astype(rustymetal::Dtype::BF16);
+                    let idx_v: Vec<u32> = (0..s * top_k).map(|i| (i % e) as u32).collect();
+                    let idx = Array::from_indices(&idx_v, &[s, top_k], dev).unwrap();
+                    let out = dispatch_arch::run_sparse_moe(&h, &hb, &idx, rustymetal::MatmulImpl::Exact, rustymetal::MatmulImpl::Exact, [None, None, None]).unwrap();
+                    let _ = out.to_bits().unwrap();
+                }
+                drop((h, store));
+            }
+        }
+        drop((f_gu, f_dn));
+        std::fs::remove_file(&p_gu).ok();
+        std::fs::remove_file(&p_dn).ok();
+    }
     assert_eq!(live_nodes(), 0, "graph nodes leaked");
     assert_eq!(alloc::live_buffers(), 0, "array storage leaked");
     alloc::clear_cache();

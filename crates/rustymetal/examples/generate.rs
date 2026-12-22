@@ -81,6 +81,7 @@ adapter, attention & long-context KV options:
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (default: auto)
   --mem-budget-mib N               Override working-set memory budget in MiB (> 0)
   --moe-cache-mib N                MoE hot-expert slot cache size in MiB (0..=65536; 0 = auto)
+  --pin-moe-layers L0,L1,...       Pin physical MoE layer IDs resident in RAM (repeatable)
   --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
   --engram PATH                    External GGUF shard supplying Engram lookup tables (repeatable)
   --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)

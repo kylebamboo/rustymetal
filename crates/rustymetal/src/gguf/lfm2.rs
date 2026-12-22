@@ -154,7 +154,12 @@ impl Gguf {
         })
     }
 
-    pub(super) fn load_lfm2_model(&self, mc: &ModelConfig, opts: GgufLoadOptions) -> Result<LlamaModel> {
+    pub(super) fn load_lfm2_model(
+        &self,
+        mc: &ModelConfig,
+        opts: GgufLoadOptions,
+        moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+    ) -> Result<LlamaModel> {
         let nh = mc.nemotron_h.as_ref().ok_or_else(|| Error::Internal("missing NemotronHConfig".into()))?.clone();
         let lf = nh.lfm2.clone().ok_or_else(|| Error::Internal("missing Lfm2Config".into()))?;
         let c = mc.config.clone();
@@ -164,7 +169,7 @@ impl Gguf {
                 return Err(Error::Unsupported(format!("GGUF tensor {:?} has no counterpart in {}", t.name, mc.arch.name())));
             }
         }
-        let rd = TensorReader::new(self);
+        let rd = TensorReader::new(self, moe_store);
         let norm = |w: Array| RmsNorm { weight: w, eps: c.rms_norm_eps, zc_raw: None };
         let embed = rd.linear("token_embd.weight", c.vocab_size, d)?;
         let output_norm = norm(rd.float("token_embd_norm.weight", &[d])?);

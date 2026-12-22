@@ -72,7 +72,12 @@ impl Gguf {
         })
     }
 
-    pub(super) fn load_gpt_oss_model(&self, mc: &ModelConfig, opts: GgufLoadOptions) -> Result<LlamaModel> {
+    pub(super) fn load_gpt_oss_model(
+        &self,
+        mc: &ModelConfig,
+        opts: GgufLoadOptions,
+        moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+    ) -> Result<LlamaModel> {
         let go = mc.gpt_oss.as_ref().ok_or_else(|| Error::Internal("missing GptOssConfig".into()))?.clone();
         let c = mc.config.clone();
         for t in self.tensors() {
@@ -115,6 +120,9 @@ impl Gguf {
             }
         };
         let experts = |name: &str, shape: [usize; 3], float: FloatLoader<'_>| -> Result<Experts> {
+            if let Some(h) = moe_store.and_then(|s| crate::moe_store::handle_for_gguf_tensor(s, name)) {
+                return Ok(Experts::Offloaded(h));
+            }
             match quant(name)? {
                 Some(fmt) => {
                     let t = self.need(name)?;

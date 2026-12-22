@@ -11,6 +11,8 @@ pub struct Weights {
     arrays: HashMap<String, Array>,
     /// GGUF block-quantised weights (Q8_0, Q4_K, Q6_K) by name.
     gguf: HashMap<String, GgufWeight>,
+    /// NVMe SSD offloaded MoE expert handles by name (`--offload moe|layer|auto`).
+    offloaded: HashMap<String, crate::moe_store::OffloadedExpert>,
 }
 
 impl Weights {
@@ -63,17 +65,31 @@ impl Weights {
             }
             files.push(st);
         }
-        Ok(Weights { files, index, arrays: HashMap::new(), gguf: HashMap::new() })
+        Ok(Weights { files, index, arrays: HashMap::new(), gguf: HashMap::new(), offloaded: HashMap::new() })
     }
 
     /// Weights given as arrays by name (e.g. a GGUF file's tensors under Hugging Face names).
     pub fn from_arrays(arrays: HashMap<String, Array>) -> Weights {
-        Weights { files: vec![], index: HashMap::new(), arrays, gguf: HashMap::new() }
+        Weights { files: vec![], index: HashMap::new(), arrays, gguf: HashMap::new(), offloaded: HashMap::new() }
     }
 
     /// Arrays plus GGUF block-quantised weights, by name.
     pub fn from_parts(arrays: HashMap<String, Array>, gguf: HashMap<String, GgufWeight>) -> Weights {
-        Weights { files: vec![], index: HashMap::new(), arrays, gguf }
+        Weights { files: vec![], index: HashMap::new(), arrays, gguf, offloaded: HashMap::new() }
+    }
+
+    /// Arrays, GGUF block-quantised weights, and NVMe SSD offloaded MoE expert handles, by name.
+    pub fn from_parts_with_offload(
+        arrays: HashMap<String, Array>,
+        gguf: HashMap<String, GgufWeight>,
+        offloaded: HashMap<String, crate::moe_store::OffloadedExpert>,
+    ) -> Weights {
+        Weights { files: vec![], index: HashMap::new(), arrays, gguf, offloaded }
+    }
+
+    /// An NVMe SSD offloaded MoE expert handle by name, if `name` is offloaded.
+    pub fn offloaded(&self, name: &str) -> Option<&crate::moe_store::OffloadedExpert> {
+        self.offloaded.get(name)
     }
 
     /// A GGUF block-quantised weight by name, if `name` is one.
@@ -86,10 +102,14 @@ impl Weights {
     pub(crate) fn release_prefix(&mut self, prefix: &str) {
         self.arrays.retain(|k, _| !k.starts_with(prefix));
         self.gguf.retain(|k, _| !k.starts_with(prefix));
+        self.offloaded.retain(|k, _| !k.starts_with(prefix));
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.index.contains_key(name) || self.arrays.contains_key(name) || self.gguf.contains_key(name)
+        self.index.contains_key(name)
+            || self.arrays.contains_key(name)
+            || self.gguf.contains_key(name)
+            || self.offloaded.contains_key(name)
     }
 
     pub fn get(&self, name: &str) -> Result<Array> {
@@ -101,7 +121,12 @@ impl Weights {
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.index.keys().chain(self.arrays.keys()).chain(self.gguf.keys()).map(String::as_str)
+        self.index
+            .keys()
+            .chain(self.arrays.keys())
+            .chain(self.gguf.keys())
+            .chain(self.offloaded.keys())
+            .map(String::as_str)
     }
 
     /// Header metadata for a file-backed safetensors entry (`None` for in-memory or GGUF weights).

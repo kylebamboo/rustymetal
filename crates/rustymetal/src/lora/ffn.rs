@@ -91,31 +91,36 @@ fn moe_forward_adapted(
         let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?;
         (idx, w, hb)
     };
-    let a = if gate_l.is_none() && up_l.is_none() {
-        match (&moe.gate, &moe.up) {
-            (crate::moe::Experts::Gguf { w: g }, crate::moe::Experts::Gguf { w: u }) => {
-                hb.try_gather_gguf_swiglu(&idx, g, u)?
-            }
-            (
-                crate::moe::Experts::Quantized { wq: gq, scales: gs, biases: gb, group: gg, bits: gbits },
-                crate::moe::Experts::Quantized { wq: uq, scales: us, biases: ub, group: ug, bits: ubits },
-            ) => hb.try_gather_q_swiglu(&idx, (gq, gs, gb, *gg, *gbits), (uq, us, ub, *ug, *ubits))?,
-            _ => Array::try_swiglu(&moe.gate.forward_with(&hb, &idx, mm)?, &moe.up.forward_with(&hb, &idx, mm)?)?,
-        }
+    let y = if let crate::moe::Experts::Offloaded(h) = &moe.down {
+        crate::moe_store::dispatch_arch::run_sparse_moe(h, &hb, &idx, mm, mm, [gate_l, up_l, down_l])?
     } else {
-        let g_base = moe.gate.forward_with(&hb, &idx, mm)?;
-        let u_base = moe.up.forward_with(&hb, &idx, mm)?;
-        let gu = adapt_gathered_all(vec![g_base, u_base], &hb, &idx, &[gate_l, up_l])?;
-        let [g, u] = gu.as_slice() else {
-            return Err(Error::Internal("expert gate_up yields two outputs".into()));
+        let a = if gate_l.is_none() && up_l.is_none() {
+            match (&moe.gate, &moe.up) {
+                (crate::moe::Experts::Gguf { w: g }, crate::moe::Experts::Gguf { w: u }) => {
+                    hb.try_gather_gguf_swiglu(&idx, g, u)?
+                }
+                (
+                    crate::moe::Experts::Quantized { wq: gq, scales: gs, biases: gb, group: gg, bits: gbits },
+                    crate::moe::Experts::Quantized { wq: uq, scales: us, biases: ub, group: ug, bits: ubits },
+                ) => hb.try_gather_q_swiglu(&idx, (gq, gs, gb, *gg, *gbits), (uq, us, ub, *ug, *ubits))?,
+                _ => Array::try_swiglu(&moe.gate.forward_with(&hb, &idx, mm)?, &moe.up.forward_with(&hb, &idx, mm)?)?,
+            }
+        } else {
+            let g_base = moe.gate.forward_with(&hb, &idx, mm)?;
+            let u_base = moe.up.forward_with(&hb, &idx, mm)?;
+            let gu = adapt_gathered_all(vec![g_base, u_base], &hb, &idx, &[gate_l, up_l])?;
+            let [g, u] = gu.as_slice() else {
+                return Err(Error::Internal("expert gate_up yields two outputs".into()));
+            };
+            Array::try_swiglu(g, u)?
         };
-        Array::try_swiglu(g, u)?
+        let a_in = scale_input_gathered(&a, &idx, down_l)?;
+        let y_base = moe.down.forward_with(&a_in, &idx, mm)?;
+        let [y] = adapt_gathered_all(vec![y_base], &a_in, &idx, &[down_l])?
+            .try_into()
+            .map_err(|_| Error::Internal("expert down yields one output".into()))?;
+        y
     };
-    let a_in = scale_input_gathered(&a, &idx, down_l)?;
-    let y_base = moe.down.forward_with(&a_in, &idx, mm)?;
-    let [y] = adapt_gathered_all(vec![y_base], &a_in, &idx, &[down_l])?
-        .try_into()
-        .map_err(|_| Error::Internal("expert down yields one output".into()))?;
     let mut out = if moe.sigmoid_pre_input {
         let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
         for s in 1..moe.top_k {
@@ -248,27 +253,74 @@ fn moe_forward_probed(
         let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?;
         (idx, w, hb)
     };
-    let a = if gate_l.is_none() && up_l.is_none() {
-        match (&moe.gate, &moe.up) {
-            (crate::moe::Experts::Gguf { w: g }, crate::moe::Experts::Gguf { w: u }) => {
-                mm.gather_gguf_swiglu(&hb, &idx, g, u)?
+    let (a_in, offloaded_y) = if let crate::moe::Experts::Offloaded(h) = &moe.down {
+        let mut cap_a: Option<Array> = None;
+        let y_opt = h.store.eval_layer(h.phys_layer, &idx, &[&hb], |views, slots, o_idx, span| {
+            let hb_c = if span.start == 0 && span.end == hb.shape()[0] { hb.clone() } else { hb.try_slice(0, span.start, span.end)? };
+            let (g_ex, u_ex, d_ex, g_i, u_i, d_i) = if views.len() == 2 {
+                let (g, u) = match &views[0] {
+                    crate::moe::Experts::Dense { w } => (crate::moe::Experts::Dense { w: w.try_slice(1, 0, h.rows)? }, crate::moe::Experts::Dense { w: w.try_slice(1, h.rows, 2 * h.rows)? }),
+                    crate::moe::Experts::Gguf { w } => {
+                        let mut p = w.try_split_expert_rows(&[h.rows, h.rows])?.into_iter();
+                        (crate::moe::Experts::Gguf { w: p.next().ok_or_else(|| Error::Internal("split".into()))? }, crate::moe::Experts::Gguf { w: p.next().ok_or_else(|| Error::Internal("split".into()))? })
+                    }
+                    _ => return Err(Error::Unsupported("offload fused split".into())),
+                };
+                (g, u, views[1].clone(), &slots[0], &slots[0], &slots[1])
+            } else {
+                (views[0].clone(), views[1].clone(), views[2].clone(), &slots[0], &slots[1], &slots[2])
+            };
+            let g_b = g_ex.forward_with(&hb_c, g_i, mm)?;
+            let u_b = u_ex.forward_with(&hb_c, u_i, mm)?;
+            let a_c = if gate_l.is_none() && up_l.is_none() {
+                Array::try_swiglu(&g_b, &u_b)?
+            } else {
+                let gu = adapt_gathered_all(vec![g_b, u_b], &hb_c, o_idx, &[gate_l, up_l])?;
+                Array::try_swiglu(&gu[0], &gu[1])?
+            };
+            let a_in_c = scale_input_gathered(&a_c, o_idx, down_l)?;
+            if capture {
+                cap_a = Some(match cap_a.take() {
+                    Some(prev) => Array::try_concatenate(&[&prev, &a_in_c], 0)?,
+                    None => a_in_c.clone(),
+                });
             }
-            (
-                crate::moe::Experts::Quantized { wq: gq, scales: gs, biases: gb, group: gg, bits: gbits },
-                crate::moe::Experts::Quantized { wq: uq, scales: us, biases: ub, group: ug, bits: ubits },
-            ) => hb.try_gather_q_swiglu(&idx, (gq, gs, gb, *gg, *gbits), (uq, us, ub, *ug, *ubits))?,
-            _ => Array::try_swiglu(&moe.gate.forward_with(&hb, &idx, mm)?, &moe.up.forward_with(&hb, &idx, mm)?)?,
-        }
+            if stop_here {
+                return Ok(a_in_c);
+            }
+            let yb = d_ex.forward_with(&a_in_c, d_i, mm)?;
+            if down_l.is_some() {
+                let mut v = adapt_gathered_all(vec![yb], &a_in_c, o_idx, &[down_l])?;
+                Ok(v.swap_remove(0))
+            } else {
+                Ok(yb)
+            }
+        })?;
+        let a_cap = cap_a.unwrap_or_else(|| y_opt.clone());
+        (a_cap, Some(y_opt))
     } else {
-        let g_base = moe.gate.forward_with(&hb, &idx, mm)?;
-        let u_base = moe.up.forward_with(&hb, &idx, mm)?;
-        let gu = adapt_gathered_all(vec![g_base, u_base], &hb, &idx, &[gate_l, up_l])?;
-        let [g, u] = gu.as_slice() else {
-            return Err(Error::Internal("expert gate_up yields two outputs".into()));
+        let a = if gate_l.is_none() && up_l.is_none() {
+            match (&moe.gate, &moe.up) {
+                (crate::moe::Experts::Gguf { w: g }, crate::moe::Experts::Gguf { w: u }) => {
+                    mm.gather_gguf_swiglu(&hb, &idx, g, u)?
+                }
+                (
+                    crate::moe::Experts::Quantized { wq: gq, scales: gs, biases: gb, group: gg, bits: gbits },
+                    crate::moe::Experts::Quantized { wq: uq, scales: us, biases: ub, group: ug, bits: ubits },
+                ) => hb.try_gather_q_swiglu(&idx, (gq, gs, gb, *gg, *gbits), (uq, us, ub, *ug, *ubits))?,
+                _ => Array::try_swiglu(&moe.gate.forward_with(&hb, &idx, mm)?, &moe.up.forward_with(&hb, &idx, mm)?)?,
+            }
+        } else {
+            let g_base = moe.gate.forward_with(&hb, &idx, mm)?;
+            let u_base = moe.up.forward_with(&hb, &idx, mm)?;
+            let gu = adapt_gathered_all(vec![g_base, u_base], &hb, &idx, &[gate_l, up_l])?;
+            let [g, u] = gu.as_slice() else {
+                return Err(Error::Internal("expert gate_up yields two outputs".into()));
+            };
+            Array::try_swiglu(g, u)?
         };
-        Array::try_swiglu(g, u)?
+        (scale_input_gathered(&a, &idx, down_l)?, None)
     };
-    let a_in = scale_input_gathered(&a, &idx, down_l)?;
     let sh_act = match &moe.shared {
         Some(s) => {
             let gu = adapt_all(s.mlp.gate_up.forward_with(&h, mm)?, &h, &[sh_gate_l, sh_up_l])?;
@@ -298,14 +350,19 @@ fn moe_forward_probed(
     if stop_here {
         return Ok((None, tap));
     }
-    let y_base = moe.down.forward_with(&a_in, &idx, mm)?;
-    let y = if down_l.is_some() {
-        let [y] = adapt_gathered_all(vec![y_base], &a_in, &idx, &[down_l])?
-            .try_into()
-            .map_err(|_| Error::Internal("expert down yields one output".into()))?;
-        y
-    } else {
-        y_base
+    let y = match offloaded_y {
+        Some(y) => y,
+        None => {
+            let y_base = moe.down.forward_with(&a_in, &idx, mm)?;
+            if down_l.is_some() {
+                let [y] = adapt_gathered_all(vec![y_base], &a_in, &idx, &[down_l])?
+                    .try_into()
+                    .map_err(|_| Error::Internal("expert down yields one output".into()))?;
+                y
+            } else {
+                y_base
+            }
+        }
     };
     let mut out = if moe.sigmoid_pre_input {
         let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;

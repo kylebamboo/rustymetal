@@ -66,7 +66,7 @@ pub fn auto_slots(model: &LlamaModel, weight_bytes: u64, kv_per_slot: u64, mtp_d
     let working_set = info.as_ref().filter(|_| model.device == crate::Device::Gpu).map(|i| i.recommended_working_set);
     let physical = info.as_ref().and_then(|i| i.physical_memory).or_else(kernels::metal::sys::physical_memory);
     let mtp_k = if model.adapter.is_none() {
-        model.mtp_head().map_or(0, |h| mtp_draft_k.unwrap_or(h.default_k()))
+        model.effective_mtp_draft_k(mtp_draft_k)
     } else {
         0
     };

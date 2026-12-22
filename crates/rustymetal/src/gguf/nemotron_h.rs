@@ -59,11 +59,15 @@ fn is_known_tensor(name: &str, layers: usize, mtp: usize) -> bool {
 pub(super) struct TensorReader<'a> {
     g: &'a Gguf,
     owned: std::cell::RefCell<Vec<Array>>,
+    moe_store: Option<&'a std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
 }
 
 impl<'a> TensorReader<'a> {
-    pub(super) fn new(g: &'a Gguf) -> Self {
-        TensorReader { g, owned: std::cell::RefCell::new(Vec::new()) }
+    pub(super) fn new(
+        g: &'a Gguf,
+        moe_store: Option<&'a std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+    ) -> Self {
+        TensorReader { g, owned: std::cell::RefCell::new(Vec::new()), moe_store }
     }
 
     /// The block format of a quantised tensor, `None` for a float one.
@@ -116,6 +120,9 @@ impl<'a> TensorReader<'a> {
 
     /// Packed experts `[E, N, K]`.
     pub(super) fn experts(&self, name: &str, shape: [usize; 3]) -> Result<Experts> {
+        if let Some(h) = self.moe_store.and_then(|s| crate::moe_store::handle_for_gguf_tensor(s, name)) {
+            return Ok(Experts::Offloaded(h));
+        }
         match self.quant(name)? {
             Some(fmt) => {
                 let t = self.g.need(name)?;
@@ -241,7 +248,12 @@ impl Gguf {
         })
     }
 
-    pub(super) fn load_nemotron_h_model(&self, mc: &ModelConfig, opts: GgufLoadOptions) -> Result<LlamaModel> {
+    pub(super) fn load_nemotron_h_model(
+        &self,
+        mc: &ModelConfig,
+        opts: GgufLoadOptions,
+        moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+    ) -> Result<LlamaModel> {
         let nh = mc.nemotron_h.as_ref().ok_or_else(|| Error::Internal("missing NemotronHConfig".into()))?.clone();
         let c = mc.config.clone();
         let (d, layers) = (c.hidden_size, c.num_layers);
@@ -251,7 +263,7 @@ impl Gguf {
             }
         }
         // activations are f32 (the Mamba2 and routing arithmetic is f32 whatever the file's dtype)
-        let rd = TensorReader::new(self);
+        let rd = TensorReader::new(self, moe_store);
         let (float, linear, experts) = (|n: &str, s: &[usize]| rd.float(n, s), |n: &str, o: usize, i: usize| rd.linear(n, o, i), |n: &str, s: [usize; 3]| rd.experts(n, s));
         let norm = |w: Array| RmsNorm { weight: w, eps: c.rms_norm_eps, zc_raw: None };
         let embed = linear("token_embd.weight", c.vocab_size, d)?;
