@@ -152,11 +152,11 @@ clamped SwiGLU, each a separate dispatch; a gathered kernel with the bias and th
 
 - gpt-oss: fuse the expert bias add and `swiglu_oai` into the gathered kernels (`gpt_oss.rs` `moe_ffn`, `moe_qmv_t1.metal`):
   about 240 fewer dispatches per token; estimated 5 to 8%.
-- The rel-sink decode kernel is one simdgroup per key (the 2.17 ms figure above). **Follow-up on main:** the decode kernel
-  is now head-grouped and register-blocked (`G_BLK` 8 / 4 / 2 query heads per tile for `D` 64 / 128 / 256, BK = 2 keys per
-  lane in flight, split count following the group count, dispatch `(splits, groups, 1)` then the reduce kernel), and `D = 64`
-  keeps per-head online-softmax scalars in lane `g` (zero register spill, `spillcheck`). No new measured depth timing is
-  recorded here yet; the row above predates those kernels.
+- The rel-sink decode kernel is no longer one simdgroup per key (the 2.17 ms figure above predates both later kernels).
+  **On main:** Fast decode (`Tq <= 4`) is dual-path. Head-grouped BK=2 (`G_BLK` 8 / 4 / 2 for `D` 64 / 128 / 256, two keys
+  per lane) runs when `g_ratio > 1` and `groups * grouped_splits >= 256`. Otherwise, including `g_ratio == 1` and short
+  visible windows, row-granular `t1_attn_rel_sink_decode_row_*` (`G_BLK = 1`) runs. Both share `_reduce`. No new measured
+  depth timing is recorded here; the row above predates these kernels.
 - Inkling 2's Fast rel-sink attention (`inkling2/forward.rs`, `use_fast_rel`) gates on `t <= 4 || t >= 16`: its decode
   (`t <= 4`) now routes onto split-K `t1_attn_rel_sink_decode` under `ExecMode::Fast` as well (`5..=15` stays on the exact prim).
 - Q4_K / Q5_K / Q6_K decode kernels use the regrouped `d * (sum(q x) - c * sum(x))`, the form that cancelled for Q4_0 on massive
