@@ -99,7 +99,7 @@ Everything is in `crates/capi/include/rustymetal.h`, mirrored one to one by `cra
 | `LlamaModel` | `rx_model_load_safetensors(dir)` / `rx_model_load_gguf(path)`, `rx_model_vocab_size`, `rx_model_hidden_size`, `rx_model_forward`, `rx_model_generate_greedy`, `rx_sampler_params_default` + `rx_model_generate`, `rx_model_lora_load` / `_lora_detach` / `_has_lora`, `rx_model_set_exec_mode` / `rx_model_exec_mode`, `rx_model_free` | `LlamaModel.load_safetensors` / `.load_gguf`, `.forward`, `.generate_greedy`, `.generate` (`SamplerParams`), `.load_lora` / `.detach_lora` / `.has_lora`, `.exec_mode` (`ExecMode`), `.new_cache` |
 | `KvCache` | `rx_cache_new(model)`, `rx_cache_len` (tokens cached), `rx_cache_free` | `KvCache` (`len(cache)`, `.close()`) |
 | `BertModel` | `rx_bert_load_safetensors` / `_load_gguf`, `rx_bert_embedding_dim`, `rx_bert_forward`, `rx_bert_embed` (pooling, Matryoshka `truncate_dim`, `normalize`), `rx_bert_free` | `BertModel` |
-| `WeightEditSession` | `rx_wsp_session_new` / `_free`, `rx_wsp_forwards_remaining`, `rx_wsp_snapshot` / `_rollback` / `_commit`, `rx_wsp_locate_{down_proj_columns,attention_heads,moe_expert_columns}`, `rx_wsp_apply_{project_columns,scale_columns,scale_attention_head,project_expert_columns,scale_expert_columns}`, `rx_wsp_generate_greedy`, `rx_wsp_export_edits_json`, `rx_wsp_edit_opts_default` | `WeightEditSession` (`forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json()`) |
+| `WeightEditSession` | `rx_wsp_session_new` / `_free`, `rx_wsp_forwards_remaining`, `rx_wsp_snapshot` / `_rollback` / `_commit`, `rx_wsp_locate_{down_proj_columns,attention_heads,moe_expert_columns}`, `rx_wsp_apply_{project_columns,scale_columns,scale_attention_head,project_expert_columns,scale_expert_columns}`, `rx_wsp_seed_protected_direction`, `rx_wsp_scale_expert_scalar`, `rx_wsp_generate_greedy`, `rx_wsp_export_edits_json`, `rx_wsp_edit_opts_default` | `WeightEditSession` (`forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json()`, `seed_protected_direction()`, `scale_expert_scalar()`) |
 
 Incremental decoding goes through a cache: create one with `rx_cache_new(model, &cache)` (Python
 `model.new_cache()`), call `rx_model_forward(model, cache, tokens, n, last_only, &logits)` with the prompt
@@ -174,14 +174,26 @@ is exposed for forward-only, gradient-free column/scalar edits: `rx_wsp_session_
 `rx_wsp_forwards_remaining`, `rx_wsp_{snapshot,rollback,commit}`,
 `rx_wsp_locate_{down_proj_columns,attention_heads,moe_expert_columns}`,
 `rx_wsp_apply_{project_columns,scale_columns,scale_attention_head,project_expert_columns,scale_expert_columns}`,
+`rx_wsp_seed_protected_direction`, `rx_wsp_scale_expert_scalar`,
 `rx_wsp_generate_greedy`, `rx_wsp_export_edits_json`. No gradient, backward, VJP or optimizer symbol
 is exported. One active session per model (`RX_ERR_UNSUPPORTED` on a second session or a concurrent
 LoRA load/detach), pre-dispatch forward-budget enforcement (`RX_ERR_BUDGET_EXCEEDED`),
 KV-cache epoch invalidation on every apply/rollback/free, and poison-safe auto-rollback of open
 `rx_wsp_snapshot` frames on `rx_wsp_session_free` (edits applied outside a snapshot frame are retained).
+
+`rx_wsp_seed_protected_direction(handle, layer, target_kind, dir_f64, dir_len)` seeds a layer-level
+protected FFN control direction (`dir_len == hidden_size`, finite non-zero `double`s; `target_kind`
+must be `RX_WSP_TARGET_DENSE_MLP` = 1) via two-pass Modified Gram-Schmidt; it consumes 0 forward
+budget, does not bump the KV-cache epoch, and inside an open snapshot frame `rx_wsp_rollback` /
+`rx_wsp_session_free` unwind seeded directions in strict LIFO order. `rx_wsp_scale_expert_scalar(handle,
+layer, expert, scale)` multiplies one Gemma 4 `router.per_expert_scale[expert]` entry in-place
+(`scale == 1.0f` is a raw-bit no-op, uniform scaling across experts is refused), records pre-op raw
+`u32` bits in any open snapshot frame and bumps the KV-cache epoch (0 forward budget consumed).
 Python: `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwards_remaining`,
-`snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()` and
-`edits_json() -> dict`. Full flag/ABI notes: [CLI_WSP.md](CLI_WSP.md).
+`snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`,
+`edits_json() -> dict`, `seed_protected_direction(layer, target, dir_f64)` and
+`scale_expert_scalar(layer, expert, scale)`; `WspSession` aliases `WeightEditSession`.
+Full flag/ABI notes: [CLI_WSP.md](CLI_WSP.md).
 
 ### Execution mode
 

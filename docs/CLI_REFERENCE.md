@@ -265,7 +265,7 @@ rustymetal eval-ppl -m candidate.gguf -f wikitext-2-raw/wiki.test.raw -c 8192 --
 ## 6. Residual-stream steering (`rustymetal steer` & `rustymetal::steer`)
 
 Moved to [CLI_STEER.md](CLI_STEER.md) to keep this file under the size cap: `rustymetal steer` (orthogonal Procrustes residual-stream steering; flag table, `ProcrustesConfig` defaults, Rust API, when to steer) and `rustymetal abliterate` (refusal-direction probing, steering, LoRA export, weight excision and verification; flag table and Rust API).
-Weight-space patching (`rustymetal wsp auto-deloop`, `rustymetal wsp apply-edits`, `rustymetal wsp verify-quant`, and the C11/Python `WeightEditSession` harness) is documented in [CLI_WSP.md](CLI_WSP.md).
+Weight-space patching (`rustymetal wsp auto-deloop`, `rustymetal wsp edit`, `rustymetal wsp apply-edits`, `rustymetal wsp verify-quant`, and the C11/Python `WeightEditSession` harness) is documented in [CLI_WSP.md](CLI_WSP.md).
 
 ---
 
