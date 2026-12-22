@@ -26,6 +26,8 @@ rustymetal wsp auto-deloop \
 | `--target <t>` | `auto` | `dense`, `attention`, `moe` (refused on dense-only models), or `auto`. |
 | `--layer-chunk <n>` | `2` | Layers tapped per probe pass (`1..=num_layers`) for 96 GB residency discipline. |
 | `--corpus <file>` | none | Optional text corpus for T0 PPL guard (`rel_change <= 0.01`); reported `"skipped"` when absent. |
+| `--max-new-tokens <n>` | `128` | Greedy rollout length per prompt (`>= 1`). |
+| `--cpu` | off | Run on the CPU reference stream instead of the Metal GPU. |
 | `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed echo; writes `<out>/edits.json` (`schema_version: 2`; no weight tensors). |
 | `--save-checkpoint <dir>` | none | After the run, export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, `<= 32 MiB` streaming writer scratch buffers plus resident pages of the patched tensors). Preflight refuses in-place/aliasing `out_dir` before the run. |
 | `--copy-shards` | off | Stream-copy untouched shards into `--save-checkpoint` instead of symlinking them. |

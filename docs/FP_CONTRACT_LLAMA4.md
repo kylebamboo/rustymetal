@@ -31,10 +31,14 @@ divided by `f64(rope_freqs[j])` before computing `tables_from_inv_freq`.
    `Q = rms_norm(Q, 1_{head_dim}, eps)`, `K = rms_norm(K, 1_{head_dim}, eps)`.
 3. **Disjoint chunked local causal mask (`C_swa = 8192`):** Query at absolute position
    `p = offset + r` lies in chunk `c = p / C_swa` and attends only to keys in its own chunk
-   `c * C_swa <= j <= p` (`0.0` in `dt`, else `-inf`). Each active chunk `c` runs fused exact
-   attention (`AttnImpl::Exact` / `Prim::Attention`) over the chunk's `<= C_swa` K/V rows with a
-   local causal mask (`offset = p_start - c * C_swa`), so positions before and after `C_swa` use
-   the exact same kernel and bounded `<= C_swa` key span.
+   `c * C_swa <= j <= p` (`0.0` in `dt`, else `-inf`). Each active chunk `c` is attended by
+   `attend_disjoint_chunks` over the chunk's `<= C_swa` K/V rows with a local causal mask
+   (`offset = p_start - c * C_swa`), so positions before and after `C_swa` share that chunked
+   attend and a bounded `<= C_swa` key span. The call runs only when `chunk_sz > 0 && need > chunk_sz`
+   (`fast_attn` is `exec_mode == ExecMode::Fast`). A chunk takes `Array::try_fast_flash_attention`
+   when that flag is set, the device is GPU, `head_dim` is 64, 128, 256 or 512, and
+   `use_t1_flash_prefill(tq)` (`tq >= 16`) or `use_t1_flash_decode(tq, ku_len, false)`
+   (`tq` in `1..=4` and `tk > 0`); otherwise `AttnImpl::Exact.attend`.
 
 ### 1.3 Full-context NoPE layers (`use_rope == false`)
 1. RoPE and post-RoPE Q/K RMSNorm are skipped.

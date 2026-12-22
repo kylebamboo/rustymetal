@@ -81,8 +81,8 @@ make check          # clippy (all rules denied) + policy + full release test sui
 make mutants        # print the quantised matmul merge-step kill matrix (docs/MUTATION.md)
 make all            # + whole workspace in the test profile (`make test-debug-full`), fpcheck --full,
                     # 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
-cargo run --release -p kernels --bin fpcheck -- --full   # FP contract check on this machine
-cargo run --release -p kernels --bin spillcheck          # T1 decode kernel register-spill audit (reflection usageFlags); exits 1 if any kernel spills (33 t1_attn_rel_sink_decode* names — 15 head-grouped, 15 row-granular, 3 reduce — and all t1_gguf_q6k_* pipelines are in the set; the Gemma 4 and LFM2 Fast decode norms, MoE Q4_0 and `t1_moe_route_v3_topk_*` / `t1_moe_combine_sigmoid_*` / `t1_attn_add_rms_norm_*` / `t1_lfm2_shortconv_decode` kernels are in the 595 decode kernels, 593 without simdgroup bf16)
+cargo run --release -p rustymetal-kernels --bin fpcheck -- --full   # FP contract check on this machine
+cargo run --release -p rustymetal-kernels --bin spillcheck          # T1 decode kernel register-spill audit (reflection usageFlags); exits 1 if any kernel spills (33 t1_attn_rel_sink_decode* names — 15 head-grouped, 15 row-granular, 3 reduce — and all t1_gguf_q6k_* pipelines are in the set; the Gemma 4 and LFM2 Fast decode norms, MoE Q4_0 and `t1_moe_route_v3_topk_*` / `t1_moe_combine_sigmoid_*` / `t1_attn_add_rms_norm_*` / `t1_lfm2_shortconv_decode` kernels are in the 601 decode kernels, 599 without simdgroup bf16)
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
 

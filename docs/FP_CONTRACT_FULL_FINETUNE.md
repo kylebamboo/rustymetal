@@ -28,8 +28,18 @@ runs.
   - Any quantised (`Linear::Quantized`, `Linear::Gguf`), MoE (`FeedForward::Moe`), GGUF-layout
     linear attention (`A` without `A_log`, or tiled `out_proj`), or non-float weight
     (`Error::Unsupported`).
-  - Qwen4, Llama 4, Inkling 2, Muse-Glimmer and Gemma 4 models, and `--f32-residual` GGUF models
-    (`Error::Unsupported`).
+  - `FullTrainer::new` calls `check_adapters_supported` first (`Error::Unsupported`):
+    Nemotron-H or LFM2 (`nh_label()` is `Nemotron-H`, or `LFM2` when `lfm2` is set):
+    `LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on {label} models`;
+    MiniCPM5 gated attention (no hybrid, and an attention `output_gate`):
+    `… are not supported on MiniCPM5 (gated attention) models`;
+    looped Nanbeige:
+    `… are not supported on looped Nanbeige models (one weight set serves several logical layers)`.
+  - Then `--f32-residual`: `full fine-tuning is not supported on --f32-residual models (inference-only)`.
+  - Then `check_dense_model`: `full fine-tuning does not support Qwen4, Llama 4, Inkling 2, Muse-Glimmer, or Gemma 4 GGUF models`
+    (the check is `qwen4` / `llama4` / `inkling2` / `muse` / `gemma4` present), plus quantised, GGUF,
+    non-float, and MoE weights as above. `check_adapters_supported` does not refuse Kimi-Linear, GLM-5,
+    DeepSeek2, or gpt-oss.
   - Flash attention (`model.attn_impl != AttnImpl::Exact`) or a non-exact `ExecMode` / `MatmulImpl`
     (`Error::Unsupported`).
   - Training runs whose upfront estimated peak memory exceeds the budget (`Error::Unsupported`).

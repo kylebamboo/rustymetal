@@ -19,8 +19,9 @@ modes' definitions), which stay as they are.
 - A **score row** is one (batch, query head, query) row: `r = (b·H + h)·Tq + i`, `0 ≤ r < B·H·Tq`. Its scratch
   is `Tk` scores (the KV kernels: the row's visible-key count, the largest over the call's rows) in the
   activation dtype, whatever the KV store's (FP_CONTRACT_KV_DTYPE.md): `row_bytes = Tk · sizeof(dtype)`.
-- **The cap** `cap = min(SCRATCH_CAP, maxBufferLength rounded down to a page)`. `SCRATCH_CAP` = 128 MiB is a
-  static rule in `eval.rs` (next to `BATCH_MAX_BYTES`), with the measurement in its comment. It is never tuned at
+- **The cap** `cap = min(SCRATCH_CAP, maxBufferLength rounded down to a page)`. `SCRATCH_CAP` = 128 MiB
+  (`128 << 20`) and `BATCH_MAX_BYTES` = 256 MiB (`256 << 20`) are `pub(super)` consts in
+  `eval/schedule.rs` (`eval.rs` imports them). It is never tuned at
   run time or selected by the environment; a test-only hook lowers it so that the passes below run at small
   shapes.
 

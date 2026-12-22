@@ -9,13 +9,13 @@
   `Replace(" ", "▁")` normalizer + `Sequence([Replace("▁", " "), ByteFallback, Fuse])` decoder +
   byte-fallback BPE with `<0xXX>` tokens and `▁` space escaping; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §4).
 - **GGUF file (single or multi-shard `*-00001-of-0000N.gguf`):** `let g = rustymetal::gguf::Gguf::open(path, Device::Gpu)?`, then `g.load_model()` and
-  `Tokenizer::from_gguf(&g)` (when `split.count > 1`, pass shard 1 and sibling shards open automatically; supports `"gpt2"` byte-level BPE, `"llama"` score-based SentencePiece BPE, `"gemma4"` SPM-BPE, and `"bert"`/`"wpm"` WordPiece). Supported tensor types: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K,
+  `Tokenizer::from_gguf(&g)` (when `split.count > 1`, pass shard 1 and sibling shards open automatically; supports `"gpt2"` byte-level BPE, `"llama"` score-based SentencePiece BPE, `"gemma4"` SPM-BPE, `"bert"`/`"wpm"` WordPiece, and `"t5"` Unigram). Supported tensor types: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K,
   Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0, Q2_0, PTQ1_0, so standard `_K_M`, `_K_S`, `IQ2_*`/`IQ3_*`/`IQ4_*` and legacy files load. Each
   dequantises bit for bit as llama.cpp does (an NVFP4 tensor's `.scale` tensor is folded into its planes; see
-  [QUANT_LAYOUT.md](QUANT_LAYOUT.md)). A file with any other type (Q8_1, Q8_K, integer types) is
+  [QUANT_LAYOUT.md](QUANT_LAYOUT.md)). `F8_E4M3` (GGML type id 43) is a PLE / Engram lookup dtype, not one of those matmul types. A file with any other type (Q8_1, Q8_K, integer types) is
   refused at load with an error naming the tensor and its type.
 - **Architectures:** Llama, Llama 4 (`llama4` Scout / Maverick GGUF; see [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)), Mistral, Mixtral (`MixtralForCausalLM` safetensors & `llama` MoE GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Phi-4 (`Phi3ForCausalLM` safetensors & `phi3` GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Gemma 4 (`gemma4` GGUF & multi-shard BF16 HF `model_type = "gemma4"` / `"gemma4_text"` safetensors, incl. KV-sharing PLE `E4B` / `E2B` — Per-Layer Embeddings, donor-only KV sharing, `B = 1` / `--slots 1` in this build; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md)), Muse-Glimmer (`muse-glimmer` GGUF; [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)), Inkling 2 (`inkling2` / `inkling2_loop` GGUF; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md)), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), the
-  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), and bidirectional BERT / `nomic-bert` encoders via `rustymetal::bert::BertModel` ([FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); see below).
+  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), `gpt-oss`, DeepSeek2 (`deepseek2`, and the same loader for `kimi_k2`, `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`), `glm5next` / `glm5-next`, `kimi-linear`, `nemotron_h` / `nemotron_h_moe`, `nanbeige`, `minicpm5_moe`, `lfm2` / `lfm2moe`, and bidirectional encoders via `rustymetal::bert::BertModel` (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2` GGUF; [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); see below).
 - `Device::Gpu` and `Device::Cpu` give identical logits bit for bit. The CPU stream is the exact
   reference and is much slower; use the GPU for real work.
 
@@ -120,9 +120,9 @@ What it means:
   computation, bit for bit as before.
 - Training and autodiff use the default attention: a gradient through flash attention
   returns `Error::Unsupported`.
-- It implements no attention mask but the causal one (optionally windowed):
+- It implements no attention mask but the causal one (optionally windowed) on the T2 path:
   `AttnMask::BidirectionalWindow` (the encoders' local attention) returns
-  `Error::Unsupported` on every device.
+  `Error::Unsupported` from T2 `--attn flash` on every device. T1 `ExecMode::Fast` prefill implements it (`mask_mode = 2` in `eval/fast_attn.rs`); split-K decode and asymmetric head-dim 192 do not. T2 Exact attention is unchanged.
 
 ## Qwen3.5 (hybrid linear attention)
 
@@ -139,7 +139,7 @@ state (the conv window and a [heads, 128, 128] f32 matrix), so memory does not g
   rolled back, states included. `kv_estimate` counts the states.
 - Prefill runs the exact recurrence token by token (no chunked approximation of the sum order); it is
   parallel over heads and state columns.
-- Supported on GGUF too (`qwen35` dense, `qwen35moe` MoE, and `qwen4exp` Qwen4-35B-A3B with 4-stream hyper-connections, QSA lightning-indexer sparse attention, and sliced memory-mapped N-gram `per_layer_token_embd`, single-file or multi-shard `*-00001-of-0000N.gguf`, including the `"qwen35"` and `"qwen4"` GGUF pre-tokenizers) and with LoRA / QLoRA ([lora.md](lora.md#hybrid-models-qwen35)). Not supported: `qwen3_5_moe` / `qwen4` HF v5 safetensors (fused `gate_up_proj` experts) and `Qwen3-Next` (`qwen3_next` / `qwen3next`). These are refused early with a clear error.
+- Supported on GGUF too (`qwen35` dense, `qwen35moe` MoE, and `qwen4exp` Qwen4-35B-A3B with 4-stream hyper-connections, QSA lightning-indexer sparse attention, and sliced memory-mapped N-gram `per_layer_token_embd`, single-file or multi-shard `*-00001-of-0000N.gguf`, including the `"qwen35"` and `"qwen4"` GGUF pre-tokenizers) and with LoRA / QLoRA ([lora.md](lora.md#hybrid-models-qwen35)). `qwen3_5_moe` fused v5 `experts.gate_up_proj` loads (`Experts::load_hf_fused_v5`). Not supported: `qwen4` HF safetensors (`qwen4exp` GGUF is the supported path) and `Qwen3-Next` (`qwen3_next` / `qwen3next`, refused in `linear/config.rs`).
 - Speed and agreement with Hugging Face transformers: [LINEAR_ATTENTION.md](LINEAR_ATTENTION.md), "Status and results". Dense bf16
   decode was slow (9B: 5.3 tok/s) before the dense matrix-vector schedule (`matvec.metal`), which took it
   to 26.6 tok/s (historical figures from LINEAR_ATTENTION.md "Open issues").
@@ -186,8 +186,8 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
 
 - Weights are memory-mapped where alignment allows. MLX files with unpadded headers get one aligned
   copy at load.
-- GGUF Q4_K tensors are used in place from the mapped file (no repack; [MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md): flags
-  `--prefetch` and `--no-mmap`, accounting, `SIGBUS` on a vanishing volume). The other GGUF block-quantised tensors
+- GGUF Q4_K tensors, and verbatim Q6_K tensors that lie in one mapped window and are aligned for the `u16` view, are used in place from the mapped file (no repack; a Q6_K tensor that is not is repacked). [MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md): flags
+  `--prefetch` and `--no-mmap`, accounting, `SIGBUS` on a vanishing volume. The other GGUF block-quantised tensors
   are repacked into their own storage at load; once a tensor is
   repacked, its pages of the read-only file view are released (`ReadOnlyMap::release`: the range is
   mapped again, so the bytes stay readable), so the resident set holds the repacked copy, not both.
@@ -395,8 +395,8 @@ Against llama.cpp on the same GGUF file (Qwen3-8B Q4_K_M, 8k to 128k with YaRN):
 
 ## Troubleshooting
 
-- **"GGUF tensor ... is IQ2_XXS: supported quantised types are ..."**: the file uses a quantisation
-  type rustymetal does not read yet. Re-quantise with a supported type, e.g. with `examples/quantize.rs`
+- **"GGUF tensor ... is Q8_1: supported quantised types are ..."** (the same shape for `Q8_K` or an integer type): the file uses a quantisation
+  type rustymetal does not read. Re-quantise with a supported type, e.g. with `examples/quantize.rs`
   or `llama-quantize ... Q4_K_M`, or see [ROADMAP.md](ROADMAP.md#open-items-within-the-shipped-capabilities) for the remaining gaps.
 - **The first run is slow, later runs are fast:** the first use of each fused-kernel pattern compiles
   it, and Metal caches compiled shaders on disk. The first run after an upgrade pays this again.

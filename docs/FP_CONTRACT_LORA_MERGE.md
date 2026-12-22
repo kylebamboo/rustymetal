@@ -8,6 +8,9 @@ Pins the exact arithmetic, fail-closed preconditions, and file layouts for:
    (`LoraAdapter::merge_into`, `LoraAdapter::merge_attached`) — the `rustymetal` twin of Hugging Face PEFT's
    `PeftModel.merge_and_unload()` and Unsloth's `save_method = "merged_16bit"`.
 2. Exporting a merged dense checkpoint (`lora::save_merged_checkpoint` / `finetune::save_checkpoint`).
+   Same-dtype export (`save_merged_checkpoint_with_opts` when `same_dtype`) writes through
+   `finetune::save_patched_safetensors` / `save_patched_safetensors_with_paths`: APFS copy-on-write
+   (`fclonefileat` plus a range patch), with a streaming rewrite when the clone is unavailable.
 3. Loading official Hugging Face dense per-expert MoE safetensors (`mlp.experts.{e}.{gate,up,down}_proj.weight`)
    and exchanging PEFT 2-D per-expert LoRA adapters (`mlp.experts.{e}.{gate,up,down}_proj.lora_{A,B}.weight`).
 
@@ -22,11 +25,20 @@ Every merge operation is an ordinary `Array` graph evaluated on `model.device`, 
    - Every weight in `model` must be a dense floating-point tensor (`Linear::Dense` or `Experts::Dense` with
      `Dtype::F32`, `Dtype::BF16`, or `Dtype::F16`).
    - If any weight in `model` is MLX affine-quantised (`Linear::Quantized` / `Experts::Quantized`) or GGUF
-     block-quantised (`Linear::Gguf` / `Experts::Gguf`), if `model` is a `Qwen4` or `Llama 4` GGUF model, or if
-     `target_dtype` is non-float (`Dtype::U32`), merging fails closed with `Error::Unsupported` naming the
-     offending module before mutating `model`. Dense BF16 Gemma 4 Hugging Face safetensors models
+     block-quantised (`Linear::Gguf` / `Experts::Gguf`), if `model` is a `Qwen4`, `Llama 4`, `Inkling 2`,
+     or `Muse-Glimmer` GGUF model (`check_all_dense_for_merge`), or if
+     `target_dtype` is non-float, merging fails closed with `Error::Unsupported` naming the
+     offending module before mutating `model`. `Experts::Offloaded` takes the same
+     `quantised or GGUF` arm, not a distinct string. `precheck_merge_checked` also refuses
+     `check_adapters_supported` (Nemotron-H / LFM2, MiniCPM5 gated attention, looped Nanbeige),
+     `--f32-residual` (`LoRA merge is not supported on --f32-residual models (inference-only)`),
+     and Gemma 4 PLE with a `target_dtype` (`LoRA merge_into with target_dtype conversion is not supported on Gemma 4 PLE models`).
+     A Gemma 4 checkpoint whose `target_dtype` is not the base dtype is refused separately
+     (`lora_merge on a multimodal/Gemma 4 checkpoint preserves the base dtype`).
+     Dense BF16 Gemma 4 Hugging Face safetensors models
      ([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §2.4) are dense float (`is_dense_float() == true`,
-     `weight_kind_summary() == "bf16 dense"`) and **are** mergeable.
+     `weight_kind_summary() == "bf16 dense"`) and **are** mergeable. A Gemma 4 checkpoint whose
+     linears or experts are `Linear::Gguf` / `Experts::Gguf` fails that dense-weight check.
 2. **Adapter-to-model compatibility & `modules_to_save` ownership:**
    - `adapter.check_lora_layers(model)` must succeed (matching layer count, projection dimensions, and device).
    - If `model.adapter` currently has **installed** `modules_to_save` weights from a *different* adapter,
@@ -129,6 +141,8 @@ Given dense 3-D expert weight `W` (`[E, out, in]` of dtype `dt_w`) and 3-D `Lora
    - Otherwise (standard Hugging Face `src_dir` or `save_safetensors` without `src_dir`), dense MoE layers
      export `{p}.gate.weight` (router), per-expert 2-D `{p}.experts.{e}.{gate,up,down}_proj.weight` for
      `e in 0..E`, and optional `{p}.shared_expert.{gate,up,down}_proj.weight` + `{p}.shared_expert_gate.weight`.
+   - Same-dtype `save_merged_checkpoint_with_opts` does not rewrite the whole checkpoint: it range-patches
+     the merged tensors with `save_patched_safetensors` (APFS `fclonefileat`, streaming fallback).
 3. **PEFT 2-D per-expert LoRA adapter load & opt-in save (`LoraAdapter::load` / `save_peft`):**
    - `LoraAdapter::load` / `load_into` accepts **either** `rustymetal`'s packed 3-D
      `...mlp.switch_mlp.{gate,up,down}_proj.lora_{A,B}.weight` (`[E, r, in]`, `[E, out, r]`) **or** Hugging Face

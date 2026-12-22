@@ -77,15 +77,22 @@ routing values (routing is data: one gathered-matmul node per projection, never 
   expert. Prefill buckets the T·k rows by expert with a deterministic counting sort (one threadgroup,
   no atomics, rows in ascending order within an expert), then runs the tiled (dequantising) matmul per
   (expert, row tile), reading only selected experts. Quantised
-  experts use 32-row tiles when the rows per expert average at most `GATHER_SMALL_ROWS_PER_EXPERT` (the
-  common prefill case), else 64-row tiles; dense experts use 64-row tiles. Same bits either way. A dispatch
+  experts and dense experts both use 32-row tiles (`gather_matmul_small`, and the quantised
+  `gather_qmatmul_small` / `gather_gguf_qmatmul_small` siblings) when `rows <= e * GATHER_SMALL_ROWS_PER_EXPERT`
+  (256), else 64-row tiles. Decode (`rows <= GATHER_QMV_MAX_ROWS`, 32) skips that tile path: dense experts
+  run `gather_matvec1`, or `gather_matvec1n` when `N <= 640` (`NARROW_MAX_N`); GGUF experts run
+  `gather_gguf_qmatvec`, or narrow `gather_gguf_qmatvec_n8` when `n > 0 && rows <= 16 && n.div_ceil(32) * rows < 160`.
+  Same bits either way. A dispatch
   binds a fixed set of buffers (x, idx, the packed weight planes, output, parameters, bucket scratch): the
   count does not depend on E.
 - **Fused nodes** (same bits as the steps above; `moe::route_ops` and the separate ops are the tested
   twins): steps 2-4 always run as two nodes, `RouteTopK` (softmax and top-k) and `RouteWeights`
   (softmax, gather, sum, divide, cast; its VJP is the separate ops' with the same `idx`); GGUF gate + up
-  with one format run as one `gather_gguf_qmatvec_swiglu` node (two folds over one staged x, each stored
-  to dt, then SwiGLU) exactly when T·k ≤ 32 (decode), else as the step-5 ops.
+  that share format and shape run as one `GatherGgufSwiGlu` node (`gather_gguf_qmatvec_swiglu`, or
+  `gather_gguf_qmatvec_swiglu_n8` under the narrow rule above) exactly when T·k ≤ 32 (decode); MLX-quantised
+  gate + up that share group, bits and shape run as `GatherQSwiGlu` (`moe.metal` `gather_qmatvec_swiglu`)
+  on that same row bound; Gemma 4 GGUF GeGLU runs as `GatherGgufGeglu` (the swiglu kernel, with the GeGLU
+  aux) on that bound. Otherwise the step-5 ops.
 - **Chip independence.** Routing uses only bit-flushed comparisons (top-k), the fixed softmax tree with the
   owned exp, and correctly rounded `+ - * / fma`: nothing chip-specific beyond what `fpcheck` already
   measures. `fpcheck` runs a top-k probe (GPU vs reference on tie-heavy and NaN rows), so a run on another

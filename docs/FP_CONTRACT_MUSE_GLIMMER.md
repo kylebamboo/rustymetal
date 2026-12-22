@@ -4,8 +4,12 @@ This companion contract specifies the exact floating-point and schedule semantic
 **Muse-Glimmer** text decoder (`general.architecture = "muse-glimmer"`, e.g. `Muse-Glimmer-30B` and `Muse-Glimmer-1.5-30B`)
 for inference and LoRA / QLoRA fine-tuning. All arithmetic inherits the Tier-2 (`Device::Gpu ==
 Device::Cpu`, 0-ULP) rules in [FP_CONTRACT.md](FP_CONTRACT.md) and the owned `tanh_f32` /
-`softcap_f32` definitions in [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md); no new Metal
-shaders or Metal math-library transcendentals are introduced.
+`softcap_f32` definitions in [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md). Tier T1
+(`ExecMode::Fast`) adds two fused GPU prims: `Prim::FastNormAddNorm`
+(`t1_attn_norm_add_norm` in `crates/kernels/src/msl/fast/norm_t1.metal`, when `can_fuse_norm_pair`)
+and `Prim::FastFlashDecodeGated` (`t1_attn_flash_decode_reduce_gated` in
+`crates/kernels/src/msl/fast/flash_decode_t1.metal`, one-row decode with `B = 1`, `T = 1`).
+No Metal math-library transcendentals are introduced.
 
 ---
 

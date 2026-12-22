@@ -5,7 +5,7 @@ The quantised matmul family (FP_CONTRACT.md "Quantised matmul family") splits K 
 fold in ascending segment order**, rounded once at the store. The merge step lives in two shared
 kernel functions: `rx_qmv_row` (quant.metal, the decode matrix-vector schedule) and `rx_mm_tiles`
 with segments (matmul.metal, every quantised prefill path). Every consumer goes through them:
-MLX-affine `quantized_matmul`, `gguf_matmul` (every GGUF format) and the MoE `gather_qmatmul`.
+MLX-affine `quantized_matmul`, `gguf_matmul` (every GGUF format), the MoE `gather_qmatmul` and `gather_gguf_matmul`, and opt-in dense split-K `seg_matmul` / `seg_matvec*` plus `gather_seg_matmul` / `gather_seg_matvec`.
 
 `crates/rustymetal/tests/qmm_mutants.rs` is the regression gate: a kill matrix with one cell per
 (mutant, consumer, schedule), run by `make check`. Measured on an M3 Ultra: about 2 s once the
@@ -132,11 +132,15 @@ Rates over live cells (a cell is live when the mutant has a form on that schedul
 | GGUF `gguf_matmul` (Q8_0, Q4_K, Q6_K) | 33 | 33 | 100% | 3 (M1 prefill) |
 | MoE `gather_qmatmul` | 11 | 11 | 100% | 1 (M1 prefill) |
 | GGUF MoE `gather_gguf_matmul` (Q8_0 experts) | 11 | 11 | 100% | 1 (M1 prefill) |
-| All | 66 | 66 | 100% | 6 |
+| Dense split-K `seg_matmul` / `seg_matvec*` | 11 | 11 | 100% | 1 (M1 prefill) |
+| Dense split-K MoE `gather_seg_matmul` / `gather_seg_matvec` | 11 | 11 | 100% | 1 (M1 prefill) |
+| All | 88 | 88 | 100% | 8 |
 
 The GGUF MoE column (`GgufMoe`, the same cases as MoE over Q8_0 experts [3, 40, K], K = 1024, 800,
 2560): decode M1 5/5 (6), M2 5/5 (6), M3 5/5 (6), M4 5/5 (6), M5 3/3 (6), M6 2/2 (6); prefill M1 —,
 M2 6/6 (7), M3 7/7 (7), M4 6/6 (7), M5 3/3 (7), M6 7/7 (7).
+
+Dense split-K (`DenseSeg`) and dense split-K MoE (`DenseSegMoe`) are the same shape in `MATRIX`: six mutants, decode killed, prefill killed except reversed (no form). That is 11 live cells and 1 no-form cell each. Eight consumers and six mutants are 96 cells; eight of them are M1 prefill with no form, so 88 are live. The caught/input fractions in the wide table above were not re-measured for these two consumers.
 
 Adding a consumer path means adding its rows to `MATRIX`. `matrix_covers_the_family_and_every_cell`
 checks that every (mutant, consumer) has exactly one row, and that every op or kernel name in the
