@@ -60,6 +60,7 @@ mod nn_config_checks;
 pub mod optim;
 pub mod preflight;
 pub mod prune;
+pub use reference::cholesky as prune_ridge;
 pub mod qwen4;
 mod layout;
 pub mod random;

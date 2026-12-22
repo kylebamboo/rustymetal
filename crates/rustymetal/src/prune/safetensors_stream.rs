@@ -130,6 +130,25 @@ pub struct StreamTensorEntry<'a> {
     pub src_end: usize,
 }
 
+/// Payload source for one output tensor in [`write_safetensors_mixed_shard`].
+pub enum StreamPayloadSource<'a> {
+    /// One or more zero-copy `[begin, end)` spans in a [`StreamReader`] (pages released per span).
+    ReaderSpans {
+        reader: &'a StreamReader,
+        spans: Vec<(usize, usize)>,
+    },
+    /// Caller-owned raw little-endian bytes (e.g. a newly solved `down_proj.weight`).
+    OwnedBytes(&'a [u8]),
+}
+
+/// One output tensor referencing either zero-copy [`StreamReader`] spans or owned bytes.
+pub struct StreamMixedEntry<'a> {
+    pub out_name: String,
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    pub source: StreamPayloadSource<'a>,
+}
+
 /// One output tensor assembled zero-copy from one or more `[begin, end)` spans in a [`StreamReader`].
 pub struct StreamSlicedEntry<'a> {
     pub out_name: String,
@@ -156,9 +175,9 @@ pub fn check_not_input_file(
 
 /// Build an 8-byte space-padded Safetensors header for `entries` and `metadata`, validating that
 /// all byte offsets fit and no duplicate tensor names exist.
-fn build_padded_header_sliced(
+fn build_padded_header_mixed(
     metadata: &[(String, String)],
-    entries: &[StreamSlicedEntry<'_>],
+    entries: &[StreamMixedEntry<'_>],
 ) -> Result<(Vec<u8>, u64)> {
     let mut header = String::from("{");
     let mut first = true;
@@ -180,18 +199,24 @@ fn build_padded_header_sliced(
         if e.out_name == "__metadata__" {
             return Err(Error::InvalidArgument("tensor name __metadata__ is reserved".into()));
         }
-        let mut span = 0usize;
-        for &(b, end_b) in &e.spans {
-            if end_b < b {
-                return Err(Error::Internal(format!(
-                    "inverted tensor range [{b}, {end_b}) for {:?}",
-                    e.out_name
-                )));
+        let span = match &e.source {
+            StreamPayloadSource::ReaderSpans { spans, .. } => {
+                let mut total = 0usize;
+                for &(b, end_b) in spans {
+                    if end_b < b {
+                        return Err(Error::Internal(format!(
+                            "inverted tensor range [{b}, {end_b}) for {:?}",
+                            e.out_name
+                        )));
+                    }
+                    total = total.checked_add(end_b - b).ok_or_else(|| {
+                        Error::InvalidArgument(format!("tensor {:?} slice length overflows", e.out_name))
+                    })?;
+                }
+                total
             }
-            span = span
-                .checked_add(end_b - b)
-                .ok_or_else(|| Error::InvalidArgument(format!("tensor {:?} slice length overflows", e.out_name)))?;
-        }
+            StreamPayloadSource::OwnedBytes(bytes) => bytes.len(),
+        };
         let esize = format_dtype_size(&e.dtype)
             .ok_or_else(|| Error::Format(format!("{}: unknown dtype {:?}", e.out_name, e.dtype)))?;
         let expected = e
@@ -249,12 +274,12 @@ fn build_padded_header_sliced(
     Ok((hbytes, offset))
 }
 
-/// Stream multi-span `entries` atomically to `output` via [`ReplacingFile`], borrowing raw byte
-/// slices zero-copy from their [`StreamReader`]s and releasing mapped file pages per span.
-pub fn write_safetensors_sliced_shard(
+/// Stream mixed zero-copy [`StreamReader`] spans and owned byte slices atomically to `output` via
+/// [`ReplacingFile`], releasing mapped file pages after each span write.
+pub fn write_safetensors_mixed_shard(
     output: &Path,
     metadata: &[(String, String)],
-    entries: &[StreamSlicedEntry<'_>],
+    entries: &[StreamMixedEntry<'_>],
     canonical_inputs: &[PathBuf],
     on_tensor: Option<&TensorHook>,
     tensor_cursor: &mut usize,
@@ -262,7 +287,7 @@ pub fn write_safetensors_sliced_shard(
     let _scope = InterruptScope::enter();
     let out = ReplacingFile::create(output)?;
     check_not_input_file(out.target(), canonical_inputs, output)?;
-    let (hbytes, total_data_bytes) = build_padded_header_sliced(metadata, entries)?;
+    let (hbytes, total_data_bytes) = build_padded_header_mixed(metadata, entries)?;
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", output.display()));
     out.finish(|file| {
         let mut w = BufWriter::with_capacity(1 << 20, file);
@@ -275,16 +300,55 @@ pub fn write_safetensors_sliced_shard(
                 check_interrupt()?;
             }
             *tensor_cursor += 1;
-            for &(b, end_b) in &e.spans {
-                let raw = e.reader.slice(b, end_b)?;
-                w.write_all(raw).map_err(io)?;
-                e.reader.release(b, end_b);
+            match &e.source {
+                StreamPayloadSource::ReaderSpans { reader, spans } => {
+                    for &(b, end_b) in spans {
+                        let raw = reader.slice(b, end_b)?;
+                        w.write_all(raw).map_err(io)?;
+                        reader.release(b, end_b);
+                    }
+                }
+                StreamPayloadSource::OwnedBytes(bytes) => {
+                    w.write_all(bytes).map_err(io)?;
+                }
             }
         }
         w.flush().map_err(io)?;
         Ok(())
     })?;
     Ok(total_data_bytes)
+}
+
+/// Stream multi-span `entries` atomically to `output` via [`ReplacingFile`], borrowing raw byte
+/// slices zero-copy from their [`StreamReader`]s and releasing mapped file pages per span.
+pub fn write_safetensors_sliced_shard(
+    output: &Path,
+    metadata: &[(String, String)],
+    entries: &[StreamSlicedEntry<'_>],
+    canonical_inputs: &[PathBuf],
+    on_tensor: Option<&TensorHook>,
+    tensor_cursor: &mut usize,
+) -> Result<u64> {
+    let mixed: Vec<StreamMixedEntry<'_>> = entries
+        .iter()
+        .map(|e| StreamMixedEntry {
+            out_name: e.out_name.clone(),
+            dtype: e.dtype.clone(),
+            shape: e.shape.clone(),
+            source: StreamPayloadSource::ReaderSpans {
+                reader: e.reader,
+                spans: e.spans.clone(),
+            },
+        })
+        .collect();
+    write_safetensors_mixed_shard(
+        output,
+        metadata,
+        &mixed,
+        canonical_inputs,
+        on_tensor,
+        tensor_cursor,
+    )
 }
 
 /// Stream `entries` atomically to `output` via [`ReplacingFile`], borrowing raw tensor slices
