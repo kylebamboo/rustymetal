@@ -306,15 +306,21 @@ fn test_3_two_pass_mgs_readonly_sweep_and_two_tier_basis() {
     let mut model = LlamaModel::load(&dir, Device::Cpu).unwrap();
     let mut session = WeightEditSession::new(&model).unwrap();
 
-    session.seed_protected_ffn_direction(1, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+    let mut seed_dir = [0.0_f64; 32];
+    seed_dir[0] = 1.0;
+    session.seed_protected_ffn_direction(1, &seed_dir).unwrap();
 
-    let too_collinear = [sqrt_f64(1.0_f64 - 0.01_f64), 0.10, 0.0, 0.0];
+    let mut too_collinear = [0.0_f64; 32];
+    too_collinear[0] = sqrt_f64(1.0_f64 - 0.01_f64);
+    too_collinear[1] = 0.10;
     for target in [TensorTarget::SharedDown, TensorTarget::ExpertDown(42)] {
         let err = session.project_candidate(1, target, &too_collinear).unwrap_err();
         assert!(matches!(err, Error::InvalidArgument(ref s) if s.contains("collinear")), "got {err:?}");
     }
 
-    let valid_cand = [sqrt_f64(1.0_f64 - 0.16_f64 * 0.16_f64), 0.16, 0.0, 0.0];
+    let mut valid_cand = [0.0_f64; 32];
+    valid_cand[0] = sqrt_f64(1.0_f64 - 0.16_f64 * 0.16_f64);
+    valid_cand[1] = 0.16;
     let first_proj = session.project_candidate(1, TensorTarget::SharedDown, &valid_cand).unwrap();
     for _alpha in [0.7, 1.0, 1.3, 1.6, 2.0] {
         let sweep_proj = session.project_candidate(1, TensorTarget::SharedDown, &valid_cand).unwrap();

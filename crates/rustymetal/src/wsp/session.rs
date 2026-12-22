@@ -1,21 +1,24 @@
 //! Lifetime-free transactional [`WeightEditSession`] with bit-exact LIFO slice rollback and
 //! prospective two-pass Modified Gram-Schmidt orthogonalization.
 
+#[path = "session_basis.rs"]
+mod session_basis;
+
 use super::mutate::{
     RawColumnBits, check_exclusivity, check_wsp_supported, count_model_params, read_column_raw,
     read_scalar_f32_bits, write_columns_inplace, write_scalars_f32_inplace,
 };
 use super::ops::{
     ColumnTarget, EditOp, ExpertTarget, TargetKey, compute_projected_col, compute_rank1_col,
-    compute_scaled_col, dot_f64, effective_dir_f64, norm_f64, resolve_column_target,
-    resolve_expert_target, resolve_gemma4_down_exps_scale, resolve_target_slice, validate_cols,
+    compute_scaled_col, effective_dir_f64, resolve_column_target, resolve_expert_target,
+    resolve_gemma4_down_exps_scale, resolve_target_slice, validate_cols,
 };
 use super::report;
-use crate::array::NodeIds;
 use crate::moe::Experts;
-use crate::nn::{FeedForward, Linear, LlamaModel, Mixer};
+use crate::nn::{FeedForward, LlamaModel};
 use crate::{Error, Result};
 use reference::ops::mul;
+use session_basis::ModelFingerprint;
 use std::collections::{BTreeMap, HashSet};
 
 /// Default collinearity floor (`||d_perp||_2 / ||d_raw||_2 >= 0.15`) preventing near-collinear
@@ -39,75 +42,12 @@ pub struct AppliedEdit {
     pub scalar: f32,
 }
 
-#[derive(Clone)]
-struct ModelFingerprint {
-    node_ids: NodeIds,
-    num_layers: usize,
-    hidden_size: usize,
-    is_gemma4: bool,
-}
-
-impl ModelFingerprint {
-    fn of(model: &LlamaModel) -> Self {
-        let mut arrays = Vec::new();
-        for blk in &model.layers {
-            if let Mixer::Attention(a) = &blk.mixer
-                && let Linear::Dense { w, .. } = &a.o
-            {
-                arrays.push(w);
-            }
-            match &blk.mlp {
-                FeedForward::Dense(mlp) => {
-                    if let Linear::Dense { w, .. } = &mlp.down {
-                        arrays.push(w);
-                    }
-                }
-                FeedForward::Moe(moe) => {
-                    if let Experts::Dense { w } = &moe.down {
-                        arrays.push(w);
-                    }
-                    if let Some(sh) = &moe.shared
-                        && let Linear::Dense { w, .. } = &sh.mlp.down
-                    {
-                        arrays.push(w);
-                    }
-                }
-            }
-        }
-        if let Some(g4) = &model.gemma4 {
-            for gl in &g4.layers {
-                if let Some(moe) = &gl.moe {
-                    if let Experts::Dense { w } = &moe.down_exps {
-                        arrays.push(w);
-                    }
-                    if let Some(s) = &moe.down_exps_scale {
-                        arrays.push(s);
-                    }
-                }
-            }
-        }
-        Self {
-            node_ids: NodeIds::of(arrays),
-            num_layers: model.layers.len(),
-            hidden_size: model.config.hidden_size,
-            is_gemma4: model.gemma4.is_some(),
-        }
-    }
-
-    fn matches(&self, model: &LlamaModel) -> bool {
-        let cur = Self::of(model);
-        self.num_layers == cur.num_layers
-            && self.hidden_size == cur.hidden_size
-            && self.is_gemma4 == cur.is_gemma4
-            && self.node_ids == cur.node_ids
-    }
-}
-
 struct SnapshotFrame {
     saved_cols: Vec<(TargetKey, usize, RawColumnBits)>,
     saved_col_keys: HashSet<(TargetKey, usize)>,
     /// Strict LIFO stack of `(layer, expert, orig_bits)` for `down_exps_scale` edits.
     saved_scalars: Vec<(usize, usize, u32)>,
+    protected_dirs_pushed: Vec<usize>,
     committed_dirs_pushed: Vec<(usize, TensorTarget)>,
     applied_len_before: usize,
     unique_edited_added: Vec<(TargetKey, usize, u64)>,
@@ -167,33 +107,24 @@ impl WeightEditSession {
         })
     }
 
-    fn verify_model(&self, model: &LlamaModel) -> Result<()> {
-        check_wsp_supported(model)?;
-        if !self.fingerprint.matches(model) {
-            return Err(Error::InvalidArgument(
-                "WeightEditSession model fingerprint mismatch (model does not match session)".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Push a new LIFO snapshot frame; all subsequent edits and committed directions can be
-    /// unwound bit-identically by [`WeightEditSession::rollback`].
+    /// Push a new LIFO snapshot frame; all subsequent edits, seeded protected directions, and
+    /// committed directions can be unwound bit-identically by [`WeightEditSession::rollback`].
     pub fn snapshot(&mut self) {
         self.frames.push(SnapshotFrame {
             saved_cols: Vec::new(),
             saved_col_keys: HashSet::new(),
             saved_scalars: Vec::new(),
+            protected_dirs_pushed: Vec::new(),
             committed_dirs_pushed: Vec::new(),
             applied_len_before: self.applied.len(),
             unique_edited_added: Vec::new(),
         });
     }
 
-    /// Commit the top snapshot frame (infallible), retaining all applied edits and committed
-    /// directions. If a parent frame is open beneath it, merges backup entries into the parent so
-    /// rolling back the outer frame still unwinds inner-committed edits; otherwise frees all
-    /// backup bytes immediately. Returns `false` if no snapshot frame is open.
+    /// Commit the top snapshot frame (infallible), retaining all applied edits and seeded /
+    /// committed directions. If a parent frame is open beneath it, merges backup entries into the
+    /// parent so rolling back the outer frame still unwinds inner-committed edits; otherwise frees
+    /// all backup bytes immediately. Returns `false` if no snapshot frame is open.
     pub fn commit(&mut self) -> bool {
         let Some(top) = self.frames.pop() else {
             return false;
@@ -205,152 +136,11 @@ impl WeightEditSession {
                 }
             }
             parent.saved_scalars.extend(top.saved_scalars);
+            parent.protected_dirs_pushed.extend(top.protected_dirs_pushed);
             parent.committed_dirs_pushed.extend(top.committed_dirs_pushed);
             parent.unique_edited_added.extend(top.unique_edited_added);
         }
         true
-    }
-
-    fn check_basis_dim(&self, layer: usize, target: Option<TensorTarget>, len: usize) -> Result<()> {
-        if let Some(prot) = self.protected_ffn_basis.get(&layer) {
-            for b in prot {
-                if b.len() != len {
-                    return Err(Error::InvalidArgument(format!(
-                        "MGS direction length {len} != protected basis length {} at layer {layer}",
-                        b.len()
-                    )));
-                }
-            }
-        }
-        for (&(l, t), comm) in &self.committed_basis {
-            if l == layer && target.is_none_or(|want| want == t) {
-                for b in comm {
-                    if b.len() != len {
-                        return Err(Error::InvalidArgument(format!(
-                            "MGS direction length {len} != committed basis length {} at layer {layer}",
-                            b.len()
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Seed a layer-level protected control direction (e.g. `u_true_end`) at `(layer, FfnBlock)`
-    /// via two-pass Modified Gram-Schmidt. All [`TensorTarget`] candidates at `layer` inherit it.
-    pub fn seed_protected_ffn_direction(&mut self, layer: usize, d_raw: &[f64]) -> Result<()> {
-        if layer >= self.fingerprint.num_layers {
-            return Err(Error::InvalidArgument(format!(
-                "layer {layer} out of range for model with {} layers",
-                self.fingerprint.num_layers
-            )));
-        }
-        self.check_basis_dim(layer, None, d_raw.len())?;
-        let raw_norm = norm_f64(d_raw);
-        if !raw_norm.is_finite() || raw_norm == 0.0 {
-            return Err(Error::InvalidArgument(
-                "seed_protected_ffn_direction: direction must be finite and non-zero".into(),
-            ));
-        }
-        let mut v = d_raw.to_vec();
-        if let Some(existing) = self.protected_ffn_basis.get(&layer) {
-            for _pass in 0..2 {
-                for b in existing {
-                    let c = dot_f64(&v, b);
-                    for (vi, &bi) in v.iter_mut().zip(b.iter()) {
-                        *vi -= c * bi;
-                    }
-                }
-            }
-        }
-        let perp_norm = norm_f64(&v);
-        let ratio = perp_norm / raw_norm;
-        if !ratio.is_finite() || ratio < self.collinearity_floor {
-            return Err(Error::InvalidArgument(format!(
-                "collinear with protected basis: residual_ratio = {ratio:.6} < floor {:.6}",
-                self.collinearity_floor
-            )));
-        }
-        for x in &mut v {
-            *x /= perp_norm;
-        }
-        self.protected_ffn_basis.entry(layer).or_default().push(v);
-        Ok(())
-    }
-
-    /// Read-only prospective two-pass Modified Gram-Schmidt projection of `d_raw` against both
-    /// layer-level protected directions and tensor-level committed directions. Never mutates
-    /// basis state, so grid searches over `alpha` never orthogonalize against earlier trials.
-    pub fn project_candidate(
-        &self,
-        layer: usize,
-        target: TensorTarget,
-        d_raw: &[f64],
-    ) -> Result<Vec<f64>> {
-        if layer >= self.fingerprint.num_layers {
-            return Err(Error::InvalidArgument(format!(
-                "layer {layer} out of range for model with {} layers",
-                self.fingerprint.num_layers
-            )));
-        }
-        self.check_basis_dim(layer, Some(target), d_raw.len())?;
-        let raw_norm = norm_f64(d_raw);
-        if !raw_norm.is_finite() || raw_norm == 0.0 {
-            return Err(Error::InvalidArgument(
-                "project_candidate: direction must be finite and non-zero".into(),
-            ));
-        }
-        let mut v = d_raw.to_vec();
-        for _pass in 0..2 {
-            if let Some(prot) = self.protected_ffn_basis.get(&layer) {
-                for b in prot {
-                    let c = dot_f64(&v, b);
-                    for (vi, &bi) in v.iter_mut().zip(b.iter()) {
-                        *vi -= c * bi;
-                    }
-                }
-            }
-            if let Some(comm) = self.committed_basis.get(&(layer, target)) {
-                for b in comm {
-                    let c = dot_f64(&v, b);
-                    for (vi, &bi) in v.iter_mut().zip(b.iter()) {
-                        *vi -= c * bi;
-                    }
-                }
-            }
-        }
-        let perp_norm = norm_f64(&v);
-        let ratio = perp_norm / raw_norm;
-        if !ratio.is_finite() || ratio < self.collinearity_floor {
-            return Err(Error::InvalidArgument(format!(
-                "collinear with basis: residual_ratio = {ratio:.6} < floor {:.6}",
-                self.collinearity_floor
-            )));
-        }
-        for x in &mut v {
-            *x /= perp_norm;
-        }
-        Ok(v)
-    }
-
-    /// Commit a winning unit direction to `(layer, target)`'s orthogonal basis (unwound in LIFO
-    /// order if the open snapshot frame rolls back).
-    pub fn commit_direction(
-        &mut self,
-        layer: usize,
-        target: TensorTarget,
-        d_raw: &[f64],
-    ) -> Result<Vec<f64>> {
-        let unit_perp = self.project_candidate(layer, target, d_raw)?;
-        self.committed_basis
-            .entry((layer, target))
-            .or_default()
-            .push(unit_perp.clone());
-        if let Some(frame) = self.frames.last_mut() {
-            frame.committed_dirs_pushed.push((layer, target));
-        }
-        Ok(unit_perp)
     }
 
     fn record_unique(&mut self, key: TargetKey, col: usize, elems: u64) {
@@ -691,10 +481,15 @@ impl WeightEditSession {
             write_scalars_f32_inplace(scale_arr, &storage, &entries)?;
         }
 
-        // 3. All restores succeeded: pop frame and unwind committed directions & session logs.
+        // 3. All restores succeeded: pop frame and unwind protected/committed directions & logs.
         let Some(frame) = self.frames.pop() else {
             return Ok(false);
         };
+        for layer in frame.protected_dirs_pushed.into_iter().rev() {
+            if let Some(v) = self.protected_ffn_basis.get_mut(&layer) {
+                v.pop();
+            }
+        }
         for (layer, target) in frame.committed_dirs_pushed.into_iter().rev() {
             if let Some(v) = self.committed_basis.get_mut(&(layer, target)) {
                 v.pop();

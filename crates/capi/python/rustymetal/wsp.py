@@ -128,6 +128,16 @@ def configure_wsp_signatures(lib: ctypes.CDLL) -> None:
             c_int32,
         ),
         ("rx_wsp_export_edits_json", [c_uint64, POINTER(c_char), c_size_t, sz_p], c_int32),
+        (
+            "rx_wsp_seed_protected_direction",
+            [c_uint64, c_size_t, c_int32, f64_p, c_size_t],
+            c_int32,
+        ),
+        (
+            "rx_wsp_scale_expert_scalar",
+            [c_uint64, c_size_t, c_size_t, c_float],
+            c_int32,
+        ),
     ]
     for fn_name, argtypes, restype in specs:
         fn = getattr(lib, fn_name)
@@ -469,3 +479,30 @@ class WeightEditSession:
             self._lib_fn().rx_wsp_export_edits_json(self._handle, buf, need.value + 1, byref(need))
         )
         return json.loads(ctypes.string_at(buf, need.value).decode("utf-8"))
+
+    def seed_protected_direction(
+        self,
+        layer: int,
+        target: WspTarget,
+        dir_f64: Sequence[float],
+    ) -> None:
+        lyr = _nonneg(layer, "layer")
+        vals = [float(x) for x in dir_f64]
+        if len(vals) == 0:
+            raise ValueError("dir_f64 must be non-empty")
+        c_dir = (c_double * len(vals))(*vals)
+        self._check(
+            self._lib_fn().rx_wsp_seed_protected_direction(
+                self._handle, lyr, int(target), c_dir, len(vals)
+            )
+        )
+
+    def scale_expert_scalar(self, layer: int, expert: int, scale: float) -> None:
+        lyr = _nonneg(layer, "layer")
+        exp = _nonneg(expert, "expert")
+        self._check(
+            self._lib_fn().rx_wsp_scale_expert_scalar(self._handle, lyr, exp, float(scale))
+        )
+
+
+WspSession = WeightEditSession
