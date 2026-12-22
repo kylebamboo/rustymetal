@@ -3,6 +3,9 @@
 
 #![deny(unsafe_code)]
 
+pub use super::format_ops::{
+    ComponentRole, MoeArchKind, MoeTopologyKind, Nvfp4Scales, use_fused_gate_up_arena,
+};
 use super::MoeStoreError;
 pub use super::partition::{
     ComponentPoolAllocation, PartitionedMoePlan, PoolHardwareCaps, PrefillStagingMode,
@@ -22,45 +25,6 @@ pub struct ComponentPoolKey {
     pub format: OffloadWeightFormat,
     pub rows: usize,
     pub cols: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MoeArchKind {
-    Gemma4, DeepSeek2, Qwen4, Llama4, Inkling2, Lfm2, NemotronH, GptOss, Generic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MoeTopologyKind {
-    FusedGateUpDown,
-    SplitGateUpDown,
-    UpDownOnly,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ComponentRole {
-    GateUp, Gate, Up, Down,
-}
-
-/// True when a fused `ffn_gate_up_exps` `[E, 2*I, D]` tensor stays in a single 2-arena
-/// `FusedGateUpDown` slot pool instead of splitting into 3-arena `(gate, up, down)`.
-pub fn use_fused_gate_up_arena(
-    arch: MoeArchKind,
-    format: OffloadWeightFormat,
-    half_rows: usize,
-    cols: usize,
-) -> bool {
-    match arch {
-        MoeArchKind::Inkling2 => true,
-        MoeArchKind::Gemma4 | MoeArchKind::DeepSeek2 => match format {
-            OffloadWeightFormat::Dense(Dtype::F32 | Dtype::F16 | Dtype::BF16) => true,
-            OffloadWeightFormat::Gguf(fmt) if fmt.interleaved() => half_rows
-                .checked_mul(fmt.qs_per_row(cols))
-                .and_then(|e| e.checked_mul(fmt.qs_dtype().size()))
-                .is_some_and(|b| b.is_multiple_of(4)),
-            _ => false,
-        },
-        _ => false,
-    }
 }
 
 /// Dense Metal `(qs, meta)` plane strides and on-disk raw stride for one MoE projection component.
@@ -110,15 +74,38 @@ impl ComponentSpec {
         }
     }
 
+    /// Derive spec for a dense float component whose on-disk dtype (`raw_dt`) is cast on load to
+    /// the resident arena dtype (`target_dt`).
+    pub fn from_dense_cast(
+        name: &str, raw_dt: Dtype, target_dt: Dtype, rows: usize, cols: usize,
+    ) -> Result<Self, MoeStoreError> {
+        if rows == 0 || cols == 0 { return Err(MoeStoreError::InvalidComponentBytes); }
+        if !matches!(raw_dt, Dtype::F32 | Dtype::F16 | Dtype::BF16) || !matches!(target_dt, Dtype::F32 | Dtype::F16 | Dtype::BF16) {
+            return Err(MoeStoreError::UnsupportedStreamFormat { name: name.to_owned(), fmt: format!("{raw_dt:?}->{target_dt:?}") });
+        }
+        let elems = rows.checked_mul(cols).ok_or(MoeStoreError::ArithmeticOverflow)?;
+        let raw = elems.checked_mul(raw_dt.size()).ok_or(MoeStoreError::ArithmeticOverflow)?;
+        let qs = elems.checked_mul(target_dt.size()).ok_or(MoeStoreError::ArithmeticOverflow)?;
+        Ok(Self { format: OffloadWeightFormat::Dense(target_dt), rows, cols, raw_expert_bytes: raw, arena_qs_expert_bytes: qs, arena_meta_expert_bytes: 0 })
+    }
+
     pub const fn pool_key(&self) -> ComponentPoolKey {
         ComponentPoolKey { format: self.format, rows: self.rows, cols: self.cols }
     }
 
-    /// 3-way validation: verbatim (`qs == raw && meta == 0`), repacked-interleaved
+    /// 3-way validation: verbatim (`qs == raw && meta == 0`, or dense float cast), repacked-interleaved
     /// (`qs > 0 && meta == 0`), or repacked-split (`qs > 0 && meta > 0`).
     pub fn validate(&self) -> bool {
         if self.rows == 0 || self.cols == 0 || self.raw_expert_bytes == 0 {
             return false;
+        }
+        if let OffloadWeightFormat::Dense(dt @ (Dtype::F32 | Dtype::F16 | Dtype::BF16)) = self.format {
+            let Some(elems) = self.rows.checked_mul(self.cols) else { return false };
+            let raw_ok = elems.checked_mul(2) == Some(self.raw_expert_bytes)
+                || elems.checked_mul(4) == Some(self.raw_expert_bytes);
+            return raw_ok
+                && elems.checked_mul(dt.size()) == Some(self.arena_qs_expert_bytes)
+                && self.arena_meta_expert_bytes == 0;
         }
         if self.format.is_verbatim_single_plane() {
             self.arena_qs_expert_bytes == self.raw_expert_bytes && self.arena_meta_expert_bytes == 0
@@ -157,7 +144,9 @@ pub struct ComponentSource {
     pub expert_file_stride_bytes: usize,
     pub expert_inner_offset_bytes: usize,
     pub spec: ComponentSpec,
-    pub nvfp4_scales: Option<Arc<[f32]>>,
+    pub nvfp4_scales: Option<Nvfp4Scales>,
+    /// On-disk float dtype when a dense expert must be cast on load (`None` = identical to `spec.format`).
+    pub raw_dense_dtype: Option<Dtype>,
     pub blob: Arc<dyn RandomAccessBlob>,
 }
 
@@ -165,6 +154,10 @@ impl ComponentSource {
     pub fn expert_file_offset(&self, expert: u16) -> Option<u64> {
         let base = u64::from(expert).checked_mul(self.expert_file_stride_bytes as u64)?;
         self.tensor_data_offset.checked_add(base)?.checked_add(self.expert_inner_offset_bytes as u64)
+    }
+
+    pub fn needs_dense_cast(&self) -> bool {
+        self.raw_dense_dtype.is_some_and(|rd| OffloadWeightFormat::Dense(rd) != self.spec.format)
     }
 }
 

@@ -1,11 +1,12 @@
-//! Two-phase decode span resolution & LBA miss loading for [`super::eval_node::MoeOffloadStore`]
-//! (`docs/FP_CONTRACT_SSD_OFFLOAD.md` §6.2–§6.3).
+//! Two-phase decode span resolution & LBA-sorted parallel miss loading (with coalesced 1-`pread`
+//! split `gate_up`) for [`super::eval_node::MoeOffloadStore`] (`docs/FP_CONTRACT_SSD_OFFLOAD.md` §6.2–§6.3).
 
 #![deny(unsafe_code)]
 
 use super::arena::{MetalComponentPlanes, SharedComponentPlanes};
+use super::format_ops::is_coalesced_split_gate_up;
 use super::layout::{ComponentPoolKey, ComponentSource, PhysicalMoeLayerDesc};
-use super::repack::load_expert_into_slices;
+use super::loader::{DecodeLoadJob, PairedUpTarget, load_decode_jobs_parallel};
 use super::MoeStoreError;
 use crate::moe::Experts;
 use crate::offload::{ExpertKey, MoeSlotDirectory, PendingSlotBatch};
@@ -30,9 +31,7 @@ pub(super) fn rollback_all(
     reserved: Vec<(ComponentPoolKey, PendingSlotBatch)>,
 ) {
     for (key, pending) in reserved {
-        if let Some(p) = pools.get_mut(&key) {
-            p.dir.rollback_misses(pending);
-        }
+        if let Some(p) = pools.get_mut(&key) { p.dir.rollback_misses(pending); }
     }
 }
 
@@ -41,15 +40,50 @@ pub(super) fn effective_layer_slot_cap(
     pools: &BTreeMap<ComponentPoolKey, PoolEntry>,
 ) -> Result<usize> {
     let mut counts: BTreeMap<ComponentPoolKey, usize> = BTreeMap::new();
-    for c in &desc.components {
-        *counts.entry(c.spec.pool_key()).or_insert(0) += 1;
-    }
+    for c in &desc.components { *counts.entry(c.spec.pool_key()).or_insert(0) += 1; }
     let mut cap = usize::MAX;
     for (k, mult) in counts {
         let p = pools.get(&k).ok_or(MoeStoreError::ComponentCountMismatch)?;
         cap = cap.min(p.dir.capacity() / mult.max(1));
     }
     Ok(cap)
+}
+
+fn build_decode_jobs(
+    desc: &PhysicalMoeLayerDesc,
+    raw_misses: Vec<(ComponentPoolKey, usize, u16, usize)>,
+) -> core::result::Result<Vec<DecodeLoadJob>, MoeStoreError> {
+    let coalesced = desc.components.len() >= 2
+        && is_coalesced_split_gate_up(&desc.components[0], &desc.components[1]);
+    let mut up_by_exp: BTreeMap<u16, (ComponentPoolKey, usize)> = BTreeMap::new();
+    if coalesced {
+        for &(key, c_idx, exp, slot) in &raw_misses {
+            if c_idx == 1 { up_by_exp.insert(exp, (key, slot)); }
+        }
+    }
+    let mut jobs = Vec::with_capacity(raw_misses.len());
+    for &(key, c_idx, exp, slot) in &raw_misses {
+        if coalesced && c_idx == 1 && raw_misses.iter().any(|&(_, ci, e, _)| ci == 0 && e == exp) {
+            continue;
+        }
+        let src = &desc.components[c_idx];
+        let file_offset = src.expert_file_offset(exp).ok_or(MoeStoreError::ArithmeticOverflow)?;
+        let paired_up = if coalesced && c_idx == 0 && let Some(&(u_key, u_slot)) = up_by_exp.get(&exp) {
+            let u = &desc.components[1];
+            Some(PairedUpTarget {
+                pool_key: u_key, comp_idx: 1, slot: u_slot, src: u.clone(),
+                qs_buf: vec![0_u8; u.spec.arena_qs_expert_bytes], meta_buf: vec![0_u8; u.spec.arena_meta_expert_bytes],
+            })
+        } else { None };
+        jobs.push(DecodeLoadJob {
+            pool_key: key, phys_layer: desc.phys_layer, expert: exp, comp_idx: c_idx, slot,
+            src: src.clone(), file_offset,
+            qs_buf: vec![0_u8; src.spec.arena_qs_expert_bytes],
+            meta_buf: vec![0_u8; src.spec.arena_meta_expert_bytes],
+            paired_up,
+        });
+    }
+    Ok(jobs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71,77 +105,56 @@ where
         by_pool.entry(c.spec.pool_key()).or_default().push((c_idx, c));
     }
     let mut reserved: Vec<(ComponentPoolKey, PendingSlotBatch)> = Vec::with_capacity(by_pool.len());
-    let mut load_jobs: Vec<(ComponentPoolKey, usize, &ComponentSource, u16, usize)> = Vec::new();
+    let mut raw_misses: Vec<(ComponentPoolKey, usize, u16, usize)> = Vec::new();
     for (key, comps) in &by_pool {
         let entry = pools.get_mut(key).ok_or(MoeStoreError::ComponentCountMismatch)?;
         let mut req = Vec::with_capacity(idx_u32.len() * comps.len());
         for &(c_idx, _) in comps {
             let vl = virt_layer_id(desc.phys_layer, c_idx).ok_or(MoeStoreError::ArithmeticOverflow)?;
             for &e in idx_u32 {
-                if (e as usize) < desc.num_experts {
-                    req.push(ExpertKey { layer: vl, expert: e as u16 });
-                }
+                if (e as usize) < desc.num_experts { req.push(ExpertKey { layer: vl, expert: e as u16 }); }
             }
         }
         match entry.dir.reserve_layer_batch(&req) {
             Ok(pending) => {
                 for &(ek, slot) in &pending.misses_to_load {
                     let c_idx = usize::from(ek.layer - desc.phys_layer * 4);
-                    load_jobs.push((*key, c_idx, &desc.components[c_idx], ek.expert, slot));
+                    raw_misses.push((*key, c_idx, ek.expert, slot));
                 }
                 reserved.push((*key, pending));
             }
-            Err(e) => {
-                rollback_all(pools, reserved);
-                return Err(e.into());
-            }
+            Err(e) => { rollback_all(pools, reserved); return Err(e.into()); }
         }
     }
     let io_res = (|| -> core::result::Result<(), MoeStoreError> {
         for (key, _) in &reserved {
-            if let Some(p) = pools.get_mut(key) {
-                p.arena.check_exclusive()?;
-            }
+            if let Some(p) = pools.get_mut(key) { p.arena.check_exclusive()?; }
         }
-        load_jobs.sort_by(|a, b| {
-            a.2.source_id
-                .cmp(&b.2.source_id)
-                .then_with(|| a.2.expert_file_offset(a.3).cmp(&b.2.expert_file_offset(b.3)))
-        });
-        let (mut raw, mut qs, mut meta) = (Vec::new(), Vec::new(), Vec::new());
-        for (key, c_idx, src, exp, slot) in load_jobs {
-            qs.resize(src.spec.arena_qs_expert_bytes, 0);
-            meta.resize(src.spec.arena_meta_expert_bytes, 0);
-            load_expert_into_slices(desc.phys_layer, exp, c_idx, src, &mut raw, &mut qs, &mut meta)?;
-            let entry = pools.get_mut(&key).ok_or(MoeStoreError::ComponentCountMismatch)?;
-            entry.arena.write_slot(slot, &qs, &meta)?;
+        let mut jobs = build_decode_jobs(desc, raw_misses)?;
+        load_decode_jobs_parallel(&mut jobs, 4)?;
+        for t in &jobs {
+            let entry = pools.get_mut(&t.pool_key).ok_or(MoeStoreError::ComponentCountMismatch)?;
+            entry.arena.write_slot(t.slot, &t.qs_buf, &t.meta_buf)?;
+            if let Some(u) = t.paired_up.as_ref() {
+                let u_entry = pools.get_mut(&u.pool_key).ok_or(MoeStoreError::ComponentCountMismatch)?;
+                u_entry.arena.write_slot(u.slot, &u.qs_buf, &u.meta_buf)?;
+            }
         }
         Ok(())
     })();
-    if let Err(e) = io_res {
-        rollback_all(pools, reserved);
-        return Err(e.into());
-    }
+    if let Err(e) = io_res { rollback_all(pools, reserved); return Err(e.into()); }
     for (key, pending) in reserved {
-        if let Some(p) = pools.get_mut(&key) {
-            p.dir.commit_loaded_slots(pending);
-        }
+        if let Some(p) = pools.get_mut(&key) { p.dir.commit_loaded_slots(pending); }
     }
     let mut views = Vec::with_capacity(desc.components.len());
     let mut slot_arrays = Vec::with_capacity(desc.components.len());
     for (c_idx, c) in desc.components.iter().enumerate() {
         let entry = pools.get(&c.spec.pool_key()).ok_or(MoeStoreError::ComponentCountMismatch)?;
         let vl = virt_layer_id(desc.phys_layer, c_idx).ok_or(MoeStoreError::ArithmeticOverflow)?;
-        let mapped: Vec<u32> = idx_u32
-            .iter()
-            .map(|&e| {
-                if (e as usize) >= desc.num_experts {
-                    u32::MAX
-                } else {
-                    entry.dir.slot_of(ExpertKey { layer: vl, expert: e as u16 }).map_or(u32::MAX, |s| s as u32)
-                }
-            })
-            .collect();
+        let mapped: Vec<u32> = idx_u32.iter().map(|&e| {
+            if (e as usize) >= desc.num_experts { u32::MAX }
+            else { entry.dir.slot_of(ExpertKey { layer: vl, expert: e as u16 }).map_or(u32::MAX, |s| s as u32) }
+        }).collect();
         slot_arrays.push(Array::from_indices(&mapped, &[span.len(), top_k], device)?);
         views.push(entry.arena.as_experts_view(entry.arena.total_slots())?);
     }
@@ -150,11 +163,9 @@ where
 
 /// Resolve a GGUF tensor name (`blk.{i}.ffn_{gate,up,down,gate_up}_exps.weight`) to an offloaded handle.
 pub(crate) fn handle_for_gguf_tensor(
-    store: &std::sync::Arc<super::eval_node::MoeOffloadStore>,
-    name: &str,
+    store: &std::sync::Arc<super::eval_node::MoeOffloadStore>, name: &str,
 ) -> Option<super::eval_node::OffloadedExpert> {
-    let rest = name.strip_prefix("blk.")?;
-    let (layer_str, suffix) = rest.split_once('.')?;
+    let (layer_str, suffix) = name.strip_prefix("blk.")?.split_once('.')?;
     let phys_layer: u16 = layer_str.parse().ok()?;
     let role = match suffix {
         "ffn_gate_up_exps.weight" => super::layout::ComponentRole::GateUp,
@@ -168,11 +179,9 @@ pub(crate) fn handle_for_gguf_tensor(
 
 /// Resolve a fused `blk.{i}.ffn_gate_up_exps.weight` into `(gate, up)` offloaded handles.
 pub(crate) fn split_gate_up_handles(
-    store: &std::sync::Arc<super::eval_node::MoeOffloadStore>,
-    name: &str,
+    store: &std::sync::Arc<super::eval_node::MoeOffloadStore>, name: &str,
 ) -> Option<(super::eval_node::OffloadedExpert, super::eval_node::OffloadedExpert)> {
-    let rest = name.strip_prefix("blk.")?;
-    let (layer_str, suffix) = rest.split_once('.')?;
+    let (layer_str, suffix) = name.strip_prefix("blk.")?.split_once('.')?;
     if suffix != "ffn_gate_up_exps.weight" { return None; }
     let phys_layer: u16 = layer_str.parse().ok()?;
     if !store.is_layer_offloaded(phys_layer) { return None; }

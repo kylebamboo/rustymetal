@@ -26,9 +26,14 @@ pub(crate) struct ResolvedGgufOffload {
     pub free_ram_bytes: u64,
 }
 
+fn mib_to_bytes(mib: u64) -> Result<u64> {
+    mib.checked_mul(1 << 20).ok_or_else(|| MoeStoreError::ArithmeticOverflow.into())
+}
+
 pub(crate) fn plan_and_build_gguf_offload(
     g: &Gguf,
     mc: &ModelConfig,
+    f32_residual: bool,
     offload: &OffloadOptions,
     ple_table_bytes: u64,
     has_ple_or_engram: bool,
@@ -36,7 +41,7 @@ pub(crate) fn plan_and_build_gguf_offload(
     let facts = if g.device() == crate::Device::Cpu { crate::preflight::probe_cpu() } else { crate::preflight::probe() };
     let mem_probe = crate::preflight::offload_memory(&facts);
     let free_ram_bytes = mem_probe.free_ram_bytes.unwrap_or(u64::MAX);
-    let layers0 = scan_moe_layers(g, mc, false)?;
+    let layers0 = scan_moe_layers(g, mc, f32_residual, false)?;
     let valid_ids: Vec<u16> = layers0.iter().map(|l| l.phys_layer).collect();
     for &pin_id in &offload.pin_moe_layers {
         if !valid_ids.contains(&pin_id) {
@@ -44,24 +49,35 @@ pub(crate) fn plan_and_build_gguf_offload(
         }
     }
     let total_moe_layers = layers0.len();
+    if matches!(offload.mode, OffloadMode::Moe | OffloadMode::Layer) && total_moe_layers == 0 {
+        return Err(Error::Unsupported(format!(
+            "offload: --offload {} requires packed 3-D MoE expert tensors (ffn_*_exps.weight); this model has none",
+            offload.mode.as_str()
+        )));
+    }
     let total_moe_bytes: u64 = layers0.iter().filter_map(PhysicalMoeLayerDesc::layer_arena_bytes).sum();
     let max_layer_bytes: u64 = layers0.iter().filter_map(PhysicalMoeLayerDesc::aligned_bank_bytes).max().unwrap_or(0);
     let non_ple_bytes: u64 = g.tensors().iter()
         .filter(|t| !crate::ple_store::is_ple_table_tensor_name(&t.name) && !g.is_nvfp4_scale_of(&t.name))
         .fold(0_u64, |a, t| a.saturating_add(crate::preflight::tensor_repacked_bytes(t)));
     let fixed_backbone_bytes = non_ple_bytes.saturating_sub(total_moe_bytes);
-    let budget_bytes = offload.mem_budget_mib.map(|m| m.saturating_mul(1 << 20))
-        .or(mem_probe.usable_budget_bytes).unwrap_or(0);
+    let budget_bytes = match offload.mem_budget_mib {
+        Some(m) => mib_to_bytes(m)?,
+        None => mem_probe.usable_budget_bytes.unwrap_or(0),
+    };
     let budget_mib = budget_bytes >> 20;
     let kv_est = estimate_load_kv(mc, g.device());
+    let max_experts = layers0.iter().map(|l| l.num_experts).max().unwrap_or(0);
+    let max_top_k = layers0.iter().map(|l| l.top_k).max().unwrap_or(0);
+    let max_bpe = layers0.iter().filter_map(PhysicalMoeLayerDesc::total_arena_expert_bytes).max().unwrap_or(0) as u64;
     let footprint = ModelMemoryFootprint {
         fixed_backbone_bytes,
         kv_and_scratch_bytes: 0,
         engram_table_bytes: ple_table_bytes,
         moe_layers: total_moe_layers,
-        experts_per_layer: layers0.first().map_or(0, |l| l.num_experts),
-        top_k_per_token: layers0.first().map_or(0, |l| l.top_k),
-        bytes_per_expert: layers0.first().and_then(|l| l.total_arena_expert_bytes()).unwrap_or(0) as u64,
+        experts_per_layer: max_experts,
+        top_k_per_token: max_top_k,
+        bytes_per_expert: max_bpe,
         max_layer_bytes: max_layer_bytes.max(fixed_backbone_bytes.min(1 << 20)),
     }
     .with_kv_estimate(&kv_est);
@@ -91,24 +107,28 @@ pub(crate) fn plan_and_build_gguf_offload(
         }
         OffloadMode::Layer => (OffloadRung::SequentialLayerDoubleBuffer, true, 0, def_engram),
     };
-    if !matches!(rung, OffloadRung::HybridMoePool | OffloadRung::SequentialLayerDoubleBuffer) || total_moe_layers == 0 {
+    if !matches!(rung, OffloadRung::HybridMoePool | OffloadRung::SequentialLayerDoubleBuffer) {
         return Ok(ResolvedGgufOffload {
             report: OffloadReport { rung, budget_mib, resident_moe_layers: total_moe_layers, total_moe_layers, moe_cache_mib: 0, engram_cache_mib: engram_mib },
             moe_store: None, free_ram_bytes,
         });
     }
-    let layers = if enable_nocache { scan_moe_layers(g, mc, true)? } else { layers0 };
+    if total_moe_layers == 0 {
+        return Err(Error::Unsupported(format!(
+            "offload: planned {rung} requires packed 3-D MoE expert tensors (ffn_*_exps.weight); this model has none"
+        )));
+    }
+    let layers = if enable_nocache { scan_moe_layers(g, mc, f32_residual, true)? } else { layers0 };
     let caps = PoolHardwareCaps {
         max_buffer_length: crate::context().map_or(usize::MAX / 2, |c| c.device.max_buffer_length()),
         ..PoolHardwareCaps::default()
     };
-    let moe_budget = if offload.moe_cache_mib > 0 {
-        offload.moe_cache_mib.saturating_mul(1 << 20)
-    } else if offload.mode == OffloadMode::Moe || offload.mode == OffloadMode::Layer {
-        budget_bytes.saturating_sub(fixed_backbone_bytes).max(total_moe_bytes)
-    } else {
-        budget_bytes.saturating_sub(fixed_backbone_bytes).max(1)
-    };
+    let engram_bytes = mib_to_bytes(engram_mib)?;
+    let remaining = budget_bytes
+        .saturating_sub(fixed_backbone_bytes)
+        .saturating_sub(kv_est.peak_bytes as u64)
+        .saturating_sub(engram_bytes);
+    let moe_budget = if offload.moe_cache_mib > 0 { mib_to_bytes(offload.moe_cache_mib)? } else { remaining };
     let plan = if rung == OffloadRung::SequentialLayerDoubleBuffer {
         if max_layer_bytes == 0 {
             return Err(Error::InvalidArgument("offload: invalid layer geometry (max_layer_bytes=0)".into()));
@@ -117,7 +137,7 @@ pub(crate) fn plan_and_build_gguf_offload(
         PartitionedMoePlan {
             resident_layers: BTreeSet::new(), resident_bytes: 0, offloaded_layers: off,
             component_pools: BTreeMap::new(), max_layer_arena_bytes: max_layer_bytes,
-            prefill_mode: if budget_bytes >= max_layer_bytes.saturating_mul(2) {
+            prefill_mode: if remaining >= max_layer_bytes.saturating_mul(3) {
                 PrefillStagingMode::OptATwoGpuBanks { bank_bytes: max_layer_bytes }
             } else {
                 PrefillStagingMode::OptBOneBankHostBounce { bank_bytes: max_layer_bytes }
@@ -148,13 +168,8 @@ fn estimate_load_kv(mc: &ModelConfig, device: crate::Device) -> crate::kvcache::
         None => c.num_layers,
     };
     let dims = crate::kvcache::KvDims {
-        layers: attn_layers,
-        heads: c.num_heads,
-        kv_heads: c.num_kv_heads,
-        head_dim: c.head_dim,
-        dt: crate::Dtype::BF16,
-        device,
-        attn: crate::AttnImpl::Flash,
+        layers: attn_layers, heads: c.num_heads, kv_heads: c.num_kv_heads, head_dim: c.head_dim,
+        dt: crate::Dtype::BF16, device, attn: crate::AttnImpl::Flash,
     };
     let ctx = c.sliding_window.unwrap_or(2048).clamp(1, 2048);
     crate::kvcache::estimate(&dims, 1, ctx, &crate::kvcache::KvCacheConfig::default(), crate::kvcache::KvUse::PromptThenDecode)

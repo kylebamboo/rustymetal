@@ -45,10 +45,17 @@ fn pool_hard_cap(spec: ComponentSpec, max_useful: usize, caps: PoolHardwareCaps)
 fn group_stats(offloaded: &[&PhysicalMoeLayerDesc]) -> Result<BTreeMap<ComponentPoolKey, (ComponentSpec, usize, usize)>, MoeStoreError> {
     let mut g: BTreeMap<ComponentPoolKey, (ComponentSpec, usize, usize)> = BTreeMap::new();
     for d in offloaded {
+        let mut layer_mult: BTreeMap<ComponentPoolKey, (ComponentSpec, usize)> = BTreeMap::new();
         for c in &d.components {
-            let e = g.entry(c.spec.pool_key()).or_insert((c.spec, 0, 0));
-            e.1 = e.1.checked_add(d.num_experts).ok_or(MoeStoreError::ArithmeticOverflow)?;
-            e.2 = e.2.max(d.top_k);
+            let e = layer_mult.entry(c.spec.pool_key()).or_insert((c.spec, 0));
+            e.1 += 1;
+        }
+        for (key, (spec, mult)) in layer_mult {
+            let add_exp = d.num_experts.checked_mul(mult).ok_or(MoeStoreError::ArithmeticOverflow)?;
+            let step_slots = d.top_k.checked_mul(mult).ok_or(MoeStoreError::ArithmeticOverflow)?;
+            let e = g.entry(key).or_insert((spec, 0, 0));
+            e.1 = e.1.checked_add(add_exp).ok_or(MoeStoreError::ArithmeticOverflow)?;
+            e.2 = e.2.max(step_slots);
         }
     }
     Ok(g)
@@ -63,11 +70,11 @@ fn eval_floors(offloaded: &[&PhysicalMoeLayerDesc], caps: PoolHardwareCaps) -> R
         }
         let sb = u64::try_from(spec.arena_total_expert_bytes().ok_or(MoeStoreError::ArithmeticOverflow)?)
             .map_err(|_| MoeStoreError::ArithmeticOverflow)?;
-        let min_s = max_k.saturating_mul(8).max(32).min(cap).max(max_k);
+        let min_s = max_k;
         let pad = (spec.plane_count() as u64) * APPLE_VM_PAGE_BYTES;
         let bytes = |s: usize| (s as u64).checked_mul(sb).and_then(|v| v.checked_add(pad)).ok_or(MoeStoreError::ArithmeticOverflow);
         let min_b = bytes(min_s)?;
-        let healthy_b = bytes(max_u.min(cap).min(min_s.saturating_mul(4).max(64)))?;
+        let healthy_b = bytes(max_u.min(cap).min(max_k.saturating_mul(8).max(32)).max(min_s))?;
         min_sum = min_sum.checked_add(min_b).ok_or(MoeStoreError::ArithmeticOverflow)?;
         healthy_sum = healthy_sum.checked_add(healthy_b.max(min_b)).ok_or(MoeStoreError::ArithmeticOverflow)?;
         cap_sum = cap_sum.checked_add(bytes(cap)?).ok_or(MoeStoreError::ArithmeticOverflow)?;
@@ -78,23 +85,17 @@ fn eval_floors(offloaded: &[&PhysicalMoeLayerDesc], caps: PoolHardwareCaps) -> R
 fn validate_layers(layers: &[PhysicalMoeLayerDesc], caps: PoolHardwareCaps) -> Result<(BTreeMap<u16, &PhysicalMoeLayerDesc>, u64), MoeStoreError> {
     let (mut map, mut total_all) = (BTreeMap::<u16, &PhysicalMoeLayerDesc>::new(), 0_u64);
     for l in layers {
-        if map.insert(l.phys_layer, l).is_some() {
-            return Err(MoeStoreError::DuplicateLayerId { phys_layer: l.phys_layer });
-        }
+        if map.insert(l.phys_layer, l).is_some() { return Err(MoeStoreError::DuplicateLayerId { phys_layer: l.phys_layer }); }
         let want = match l.topology {
             MoeTopologyKind::FusedGateUpDown | MoeTopologyKind::UpDownOnly => 2,
             MoeTopologyKind::SplitGateUpDown => 3,
         };
-        if l.components.len() != want {
-            return Err(MoeStoreError::TopologyComponentMismatch { phys_layer: l.phys_layer });
-        }
+        if l.components.len() != want { return Err(MoeStoreError::TopologyComponentMismatch { phys_layer: l.phys_layer }); }
         if l.num_experts == 0 || l.top_k == 0 || l.top_k > l.num_experts || l.num_experts > caps.max_experts {
             return Err(MoeStoreError::InvalidExpertGeometry { phys_layer: l.phys_layer });
         }
         for (idx, c) in l.components.iter().enumerate() {
-            if !c.spec.validate() {
-                return Err(MoeStoreError::InvalidComponentSpec { phys_layer: l.phys_layer, comp_idx: idx });
-            }
+            if !c.spec.validate() { return Err(MoeStoreError::InvalidComponentSpec { phys_layer: l.phys_layer, comp_idx: idx }); }
         }
         total_all = total_all.checked_add(l.layer_arena_bytes().ok_or(MoeStoreError::ArithmeticOverflow)?).ok_or(MoeStoreError::ArithmeticOverflow)?;
     }
@@ -181,7 +182,7 @@ fn partition_inner(
         let cap = pool_hard_cap(spec, max_u, caps)?;
         let sb = u64::try_from(spec.arena_total_expert_bytes().ok_or(MoeStoreError::ArithmeticOverflow)?)
             .map_err(|_| MoeStoreError::ArithmeticOverflow)?;
-        let min_s = max_k.saturating_mul(8).max(32).min(cap).max(max_k);
+        let min_s = max_k;
         let w = (max_u as u128) * (sb as u128);
         weight_sum += w;
         drafts.push((key, sb, min_s, cap, max_k, w));
@@ -195,7 +196,9 @@ fn partition_inner(
         total_pool_bytes = total_pool_bytes.saturating_add((pool_slots as u64).saturating_mul(sb));
         component_pools.insert(key, ComponentPoolAllocation { key, pool_slots, slot_bytes: sb, max_top_k: max_k });
     }
-    let prefill_mode = if max_layer_arena_bytes > 0 && pool_budget >= max_layer_arena_bytes.saturating_mul(2) {
+    // Opt A allocates 2 GPU banks + 1 host recycle_buf (= 3x max_layer_arena_bytes);
+    // Opt B allocates 1 GPU bank + 1 host recycle_buf (= 2x max_layer_arena_bytes).
+    let prefill_mode = if max_layer_arena_bytes > 0 && pool_budget >= max_layer_arena_bytes.saturating_mul(3) {
         PrefillStagingMode::OptATwoGpuBanks { bank_bytes: max_layer_arena_bytes }
     } else {
         PrefillStagingMode::OptBOneBankHostBounce { bank_bytes: max_layer_arena_bytes }

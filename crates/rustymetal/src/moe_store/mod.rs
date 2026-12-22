@@ -11,6 +11,7 @@ pub mod arena;
 mod decode_exec;
 pub mod dispatch_arch;
 pub mod eval_node;
+pub mod format_ops;
 pub(crate) mod gguf_load;
 mod gguf_scan;
 pub mod layout;
@@ -27,6 +28,7 @@ pub use arena::{
 };
 pub(crate) use decode_exec::{handle_for_gguf_tensor, split_gate_up_handles};
 pub use eval_node::{MoeOffloadStore, OffloadedExpert};
+pub use format_ops::{Nvfp4Scales, cast_dense_expert_bytes, classify_nvfp4_scales};
 pub use layout::{
     ComponentPoolAllocation, ComponentPoolKey, ComponentRole, ComponentSource, ComponentSpec,
     MAX_MOE_BUCKET_SLOTS, METAL_BUFFER_OFFSET_ALIGN, MoeArchKind, MoeTopologyKind,
@@ -34,8 +36,8 @@ pub use layout::{
     partition_moe_layers, use_fused_gate_up_arena,
 };
 pub use prefill_ring::{
-    BankPlaneBinding, DirectoryLifecycle, EvalSubmitSync, GlobalPrefillBank, GpuFenceTicket,
-    GpuStreamSync, PrefillStagingRing,
+    BankPlaneBinding, DirectoryLifecycle, GlobalPrefillBank, GpuFenceTicket, GpuStreamSync,
+    PrefillStagingRing,
 };
 pub use repack::repack_expert_bytes;
 

@@ -84,6 +84,7 @@ impl Gguf {
         let resolved = crate::moe_store::gguf_load::plan_and_build_gguf_offload(
             self,
             &mc,
+            opts.f32_residual,
             offload,
             ple_table_bytes,
             has_ple_or_engram,

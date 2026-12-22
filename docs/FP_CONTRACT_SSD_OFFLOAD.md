@@ -141,7 +141,7 @@ whole-row expert stride `w_es = N`; NO `16 KiB` per-slot stride padding):
 Slot arenas are keyed **per component** via `ComponentPoolKey { format: OffloadWeightFormat, rows, cols }`
 so mixed dynamic quants (e.g. `UD-IQ1_M`, `Q4_K_M`, WSP `--tensor-type`) share pools without
 whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGateUpDown` on
-`Inkling2` always, and on `Gemma 4`/`Mistral 4` only when dense or (`interleaved()` and
+`Inkling2` always, and on `Gemma 4`/`DeepSeek2`-family (`Mistral 4`) only when dense or (`interleaved()` and
 `(I * qs_per_row(K) * qs_dtype().size()) % 4 == 0`); planar formats and odd-`Q6_K` `I` use 3-arena
 `(gate, up, down)` via one `2*I` read split into `0..I -> gate` and `I..2*I -> up`.
 

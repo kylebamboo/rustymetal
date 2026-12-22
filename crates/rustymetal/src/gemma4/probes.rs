@@ -301,18 +301,41 @@ pub(crate) fn probe_mlp_activations(
         let i_dense = act_mlp.shape().last().copied().unwrap_or(0);
         let act_mlp_2d = act_mlp.try_reshape(&[t, i_dense])?;
 
+        let mut offloaded_d_exp: Option<Array> = None;
         let moe_pre = match &gl.moe {
-            Some(moe) => Some(run_gemma4_moe_pre_down(
-                moe,
-                &u,
-                t,
-                c.hidden_size,
-                c.rms_norm_eps,
-                g4.config.num_experts_per_tok,
-                &setup.unit_d_f32,
-                &setup.inv_sqrt_d,
-                mm,
-            )?),
+            Some(moe) => {
+                if let crate::moe::Experts::Offloaded(h) = &moe.down_exps {
+                    let u2 = u.try_reshape(&[t, c.hidden_size])?;
+                    let r_in = u2
+                        .try_astype(Dtype::F32)?
+                        .try_rms_norm(&setup.unit_d_f32, c.rms_norm_eps)?
+                        .try_binary(&setup.inv_sqrt_d, BinaryOp::Mul)?
+                        .try_binary(&moe.router_scale, BinaryOp::Mul)?;
+                    let h2 = moe.pre_ffw_norm_2.forward(&u2)?;
+                    let logits = moe.router.forward_with(&r_in, mm)?;
+                    let top_k = g4.config.num_experts_per_tok;
+                    let (idx, w_route) = crate::moe::route(&logits, top_k, true, u.dtype())?;
+                    let h2 = h2.try_reshape(&[t, 1, c.hidden_size])?.try_broadcast_to(&[t, top_k, c.hidden_size])?;
+                    let (d_out, cap_a) = crate::moe_store::dispatch_arch::run_gemma4_moe_tap(
+                        h, &h2, &idx, moe.down_exps_scale.as_ref(), mm, tap_mask[i], i == stop_at,
+                    )?;
+                    let a_exp = cap_a.unwrap_or_else(|| d_out.clone());
+                    offloaded_d_exp = Some(d_out);
+                    Some((idx, w_route, a_exp))
+                } else {
+                    Some(run_gemma4_moe_pre_down(
+                        moe,
+                        &u,
+                        t,
+                        c.hidden_size,
+                        c.rms_norm_eps,
+                        g4.config.num_experts_per_tok,
+                        &setup.unit_d_f32,
+                        &setup.inv_sqrt_d,
+                        mm,
+                    )?)
+                }
+            }
             None => None,
         };
         if tap_mask[i] {
@@ -344,7 +367,12 @@ pub(crate) fn probe_mlp_activations(
             (None, _) => gl.post_ffn_norm.forward(&yd_mlp)?,
             (Some(moe), Some((idx, w_route, a_exp))) => {
                 let y1 = moe.post_ffw_norm_1.forward(&yd_mlp)?;
-                let y2 = finish_gemma4_moe_down(moe, &u, &idx, &w_route, &a_exp, t, g4.config.num_experts_per_tok, mm)?;
+                let y2 = if let Some(d_exp) = offloaded_d_exp {
+                    let combined = crate::moe::combine(&w_route, &d_exp)?;
+                    moe.post_ffw_norm_2.forward(&combined)?.try_reshape(u.shape())?
+                } else {
+                    finish_gemma4_moe_down(moe, &u, &idx, &w_route, &a_exp, t, g4.config.num_experts_per_tok, mm)?
+                };
                 gl.post_ffn_norm.forward(&add(&y1, &y2)?)?
             }
             _ => unreachable!("moe_pre mirrors gl.moe"),

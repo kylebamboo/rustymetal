@@ -117,39 +117,60 @@ fn graphs_buffers_and_host_memory_are_released() {
         let f_dn: Arc<dyn RandomAccessBlob> = Arc::new(PreadFile::open(&p_dn, 0, 0).unwrap());
         for opt_a in [true, false] {
             for dev in [Device::Gpu, Device::Cpu] {
-                let desc = PhysicalMoeLayerDesc {
-                    phys_layer: 0,
-                    topology: MoeTopologyKind::SplitGateUpDown,
-                    visit_count_per_forward: 1,
-                    num_experts: e,
-                    top_k,
-                    components: vec![
-                        ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: Arc::clone(&f_gu), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None },
-                        ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: Arc::clone(&f_gu), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None },
-                        ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&f_dn), source_id: 3, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None },
-                    ],
-                };
-                let bank_bytes = desc.aligned_bank_bytes().unwrap();
-                let mut pools: BTreeMap<ComponentPoolKey, ComponentPoolAllocation> = BTreeMap::new();
-                for s in [s_gu, s_dn] {
-                    pools.insert(s.pool_key(), ComponentPoolAllocation { key: s.pool_key(), pool_slots: 6, slot_bytes: s.arena_total_expert_bytes().unwrap() as u64, max_top_k: top_k });
+                for rung in [OffloadRung::HybridMoePool, OffloadRung::SequentialLayerDoubleBuffer] {
+                    let layers: Vec<PhysicalMoeLayerDesc> = (0..2u16)
+                        .map(|phys_layer| PhysicalMoeLayerDesc {
+                            phys_layer,
+                            topology: MoeTopologyKind::SplitGateUpDown,
+                            visit_count_per_forward: 1,
+                            num_experts: e,
+                            top_k,
+                            components: vec![
+                                ComponentSource { role: ComponentRole::Gate, spec: s_gu, blob: Arc::clone(&f_gu), source_id: 1, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
+                                ComponentSource { role: ComponentRole::Up, spec: s_gu, blob: Arc::clone(&f_gu), source_id: 2, tensor_data_offset: 0, expert_file_stride_bytes: s_gu.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
+                                ComponentSource { role: ComponentRole::Down, spec: s_dn, blob: Arc::clone(&f_dn), source_id: 3, tensor_data_offset: 0, expert_file_stride_bytes: s_dn.raw_expert_bytes, expert_inner_offset_bytes: 0, nvfp4_scales: None, raw_dense_dtype: None },
+                            ],
+                        })
+                        .collect();
+                    let bank_bytes = layers[0].aligned_bank_bytes().unwrap();
+                    let mut pools: BTreeMap<ComponentPoolKey, ComponentPoolAllocation> = BTreeMap::new();
+                    for s in [s_gu, s_dn] {
+                        pools.insert(s.pool_key(), ComponentPoolAllocation { key: s.pool_key(), pool_slots: 6, slot_bytes: s.arena_total_expert_bytes().unwrap() as u64, max_top_k: top_k });
+                    }
+                    let plan = PartitionedMoePlan {
+                        resident_layers: BTreeSet::new(), resident_bytes: 0, offloaded_layers: vec![0, 1],
+                        component_pools: if rung == OffloadRung::HybridMoePool { pools } else { BTreeMap::new() },
+                        max_layer_arena_bytes: bank_bytes,
+                        prefill_mode: if opt_a { PrefillStagingMode::OptATwoGpuBanks { bank_bytes } } else { PrefillStagingMode::OptBOneBankHostBounce { bank_bytes } },
+                        total_pool_bytes: 0,
+                    };
+                    let store = MoeOffloadStore::new(rung, layers, &plan, dev).unwrap();
+                    let h0 = store.handle_for(0, ComponentRole::Down).unwrap();
+                    let h1 = store.handle_for(1, ComponentRole::Down).unwrap();
+                    if rung == OffloadRung::HybridMoePool {
+                        // Decode pools only allocated at construction (4 HostMem planes: qs+meta for gu & dn);
+                        // PrefillStagingRing is NOT simultaneously allocated!
+                        assert_eq!(kernels::metal::HOSTMEM_LIVE.load(std::sync::atomic::Ordering::Relaxed), 4);
+                    }
+                    for s in [1usize, 16, 32, 1] {
+                        let hb = Array::from_slice(&vec![0.1f32; s * top_k * d], &[s, top_k, d], dev).unwrap().astype(rustymetal::Dtype::BF16);
+                        let idx_v: Vec<u32> = (0..s * top_k).map(|i| (i % e) as u32).collect();
+                        let idx = Array::from_indices(&idx_v, &[s, top_k], dev).unwrap();
+                        let out0 = dispatch_arch::run_sparse_moe(&h0, &hb, &idx, rustymetal::MatmulImpl::Exact, rustymetal::MatmulImpl::Exact, [None, None, None]).unwrap();
+                        let out1 = dispatch_arch::run_sparse_moe(&h1, &out0, &idx, rustymetal::MatmulImpl::Exact, rustymetal::MatmulImpl::Exact, [None, None, None]).unwrap();
+                        let _ = out1.to_bits().unwrap();
+                        drop((hb, idx, out0, out1));
+                        if rung == OffloadRung::HybridMoePool {
+                            let want_hm = if s >= 32 { if opt_a { 2 } else { 1 } } else { 4 };
+                            assert_eq!(
+                                kernels::metal::HOSTMEM_LIVE.load(std::sync::atomic::Ordering::Relaxed),
+                                want_hm,
+                                "decode pools & prefill banks must be mutually exclusive (s={s}, opt_a={opt_a}, dev={dev:?})"
+                            );
+                        }
+                    }
+                    drop((h0, h1, store));
                 }
-                let plan = PartitionedMoePlan {
-                    resident_layers: BTreeSet::new(), resident_bytes: 0, offloaded_layers: vec![0],
-                    component_pools: pools, max_layer_arena_bytes: bank_bytes,
-                    prefill_mode: if opt_a { PrefillStagingMode::OptATwoGpuBanks { bank_bytes } } else { PrefillStagingMode::OptBOneBankHostBounce { bank_bytes } },
-                    total_pool_bytes: 0,
-                };
-                let store = MoeOffloadStore::new(OffloadRung::HybridMoePool, vec![desc], &plan, dev).unwrap();
-                let h = store.handle_for(0, ComponentRole::Down).unwrap();
-                for s in [1usize, 16, 32, 1] {
-                    let hb = Array::from_slice(&vec![0.1f32; s * top_k * d], &[s, top_k, d], dev).unwrap().astype(rustymetal::Dtype::BF16);
-                    let idx_v: Vec<u32> = (0..s * top_k).map(|i| (i % e) as u32).collect();
-                    let idx = Array::from_indices(&idx_v, &[s, top_k], dev).unwrap();
-                    let out = dispatch_arch::run_sparse_moe(&h, &hb, &idx, rustymetal::MatmulImpl::Exact, rustymetal::MatmulImpl::Exact, [None, None, None]).unwrap();
-                    let _ = out.to_bits().unwrap();
-                }
-                drop((h, store));
             }
         }
         drop((f_gu, f_dn));

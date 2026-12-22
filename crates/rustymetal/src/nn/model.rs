@@ -132,6 +132,24 @@ impl LlamaModel {
                 }
             }
         }
+        if let Some(ds) = &self.deepseek2 {
+            for b in &ds.layers {
+                if let FeedForward::Moe(m) = &b.mlp
+                    && let Some(info) = from_ex(&m.down)
+                {
+                    return info;
+                }
+            }
+        }
+        if let Some(g5) = &self.glm5 {
+            for l in &g5.layers {
+                if let FeedForward::Moe(m) = &l.mlp
+                    && let Some(info) = from_ex(&m.down)
+                {
+                    return info;
+                }
+            }
+        }
         if let Some(nh) = &self.nemotron_h {
             for b in &nh.layers {
                 match &b.mixer {
