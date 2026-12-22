@@ -128,6 +128,19 @@ checkpoints carry the same kind of host-only table (`embed_tokens_per_layer.weig
   access happens after load, so `--no-mmap` removes the `SIGBUS` exposure of the PLE table on a removable
   volume too, at the price of the table in anonymous memory.
 
+## Streaming the PLE / Engram tables from NVMe (`--offload`)
+
+`--offload engram` (or `--offload auto` when the tables do not fit the usable budget) streams PLE and
+Engram lookup rows from the shard instead of holding the table resident: `ple_store::StreamedPleStore`
+reads rows with `pread` through the active-dtype `PleRowCache2Q` and the 4-worker LBA-sorted
+`PlePrefetchPool`, and `--ple`/`--shard`/`--engram` point the store at an external GGUF shard
+([FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md)). Streamed shards are opened with
+`F_NOCACHE` (`metal::file_nocache::set_file_nocache`, Darwin `fcntl(F_NOCACHE = 48)`; a failure prints
+`warning: offload: F_NOCACHE unavailable for {path} ({errno}); continuing with OS page cache` and
+continues). Streaming needs mapped weights: `--no-mmap` cannot be combined with `--offload engram|moe|layer`
+(exit `2`) and exits `1` if `--offload auto` planned `StreamEngramOnly`; `--prefetch` applies to resident
+mapped weights only and prints a note when a table is streamed.
+
 ## Safety
 
 - The mapping is `MAP_PRIVATE`: a write by the process would land in an anonymous copy-on-write page and never reach
