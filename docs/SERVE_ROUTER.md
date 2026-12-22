@@ -36,7 +36,7 @@ no per-model form: `--draft-model` (use `draft_model` in a `--models-config` fil
 presets `--low-mem` and `--slots auto` (give `--slots N`, or per-model fields in a config file).
 
 **With `--models-config FILE`:** the file defines everything; on the command line only `--host`,
-`--port`, `--api-key`, `--metrics`, `--memory-budget` and the process-wide loading flags `--prefetch` and `--no-mmap` override it. Any other flag, and a model
+`--port`, `--api-key`, `--metrics`, `--memory-budget`, `--prefill-time-budget-ms` and the process-wide loading flags `--prefetch` and `--no-mmap` override it. Any other flag, and a model
 path, is refused at startup with an error naming the flag and the file field to set instead
 (e.g. `--ctx-size` -> `"ctx_size"`), or saying it has no file equivalent.
 
@@ -61,8 +61,9 @@ fails if their estimates together exceed the memory budget. Models default to `E
 
 Top level: `host`, `port`, `api_key`, `metrics` (default false), `default_model` (used when a
 request names no model), `auto_load` (default false), `memory_budget` (bytes, or a string with a
-`K`/`M`/`G`/`T` binary suffix), `defaults` (model fields applied to every entry first) and `models`
-(required, non-empty).
+`K`/`M`/`G`/`T` binary suffix), `prefill_time_budget_ms` (positive integer, default none = off; CLI
+`--prefill-time-budget-ms`, refused in single-model mode), `defaults` (model fields applied to
+every entry first) and `models` (required, non-empty).
 
 | Model field | Default | Meaning |
 |---|---|---|
@@ -116,6 +117,19 @@ embedding job, one rerank job and one prefill chunk. Each model's queue holds at
 request queue is full") for that model only, with `Retry-After: 1` (OpenAI-, Anthropic- and
 Ollama-format errors alike). Too many open connections get
 `503 server_busy`.
+
+Prefill scratch and time-budgeted prefill chunks: the resident exact-attention prefill scratch buffer
+(`alloc::PREFILL_SCRATCH`, 1–4 GiB) is pinned across the decode pass while any model still has a
+prefill pending, so a sibling model's decode does not release it between chunks (`PrefillScratchPin`;
+it is cleared on `!any_work` and in the shutdown epilogue, and `clear_cache()` /
+`set_max_cached_bytes(0)` force-clear it). `--prefill-time-budget-ms MS` (JSON
+`prefill_time_budget_ms`, default off; `MS` must be `>= 1`, exit 2 otherwise) caps a prefill chunk
+only while a sibling model has decode work: the chunk is the policy chunk (`--profile` /
+`--coop-prefill-chunk` / `chunk_for_slots`) capped by `floor(MS / ewma_ms_per_tok)` quantized **down**
+to the power-of-2 ladder `[64, 128, 256, 512, 1024, 2048]` (floor 64, cold-start cap 512 before any
+sample). The per-model pace EWMA (`alpha = 0.25`, reset on attach / unload / unhealthy) is timed
+around `step_one_prefill` and counts only forward-evaluated prompt tokens (cancelled prefills and
+radix prefix reuse do not feed it).
 
 ## Selecting a model
 
