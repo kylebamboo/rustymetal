@@ -97,13 +97,15 @@ pub(super) fn staging_worker_loop(shared: Arc<(Mutex<StagingShared>, Condvar, Co
         let loaded = load_staged_expert(&job.desc, job.expert, &mut raw_scratch);
         let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.active = None;
-        if let Ok(entry) = loaded
-            && !st.shutdown
-            && job.gen_id == st.cancel_gen
-            && st.used_bytes.saturating_add(entry.total_bytes) <= st.capacity_bytes
-        {
-            st.used_bytes += entry.total_bytes;
-            st.completed.insert((entry.phys_layer, entry.expert), entry);
+        if let Ok(entry) = loaded && !st.shutdown && job.gen_id == st.cancel_gen {
+            let key = (entry.phys_layer, entry.expert);
+            let prev_bytes = st.completed.get(&key).map_or(0, |old| old.total_bytes);
+            if st.used_bytes.saturating_sub(prev_bytes).saturating_add(entry.total_bytes) <= st.capacity_bytes {
+                if let Some(old) = st.completed.insert(key, entry) {
+                    st.used_bytes = st.used_bytes.saturating_sub(old.total_bytes);
+                }
+                st.used_bytes += st.completed.get(&key).map_or(0, |e| e.total_bytes);
+            }
         }
         done_cv.notify_all();
     }
