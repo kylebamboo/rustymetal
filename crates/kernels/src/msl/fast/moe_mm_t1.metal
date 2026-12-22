@@ -1,8 +1,9 @@
 // Tier T1 batched MoE simdgroup_matrix GEMM (`ExecMode::Fast`).
 // Consumes the existing deterministic `moe_bucket` tile list (`sc`) with zero extra sorting:
-//   - `t1_moe_gguf_mm{32,64}_<fmt>_<dt>`: fused GGUF expert dequant -> half SRAM -> simdgroup_half8x8
-//   - `t1_moe_dense_mm{32,64}_<tag>`: dense expert weights -> half SRAM -> simdgroup_half8x8
-// Grid: `(ceil(N / 64), max_items, 1)`, `256` threads (8 SGs, `mm64`, `BK=64`) or `128` threads (4 SGs, `mm32`, `BK=32`).
+//   - `t1_moe_gguf_mm{32,64}_<fmt>_<dt>`: fused GGUF expert dequant -> 8x8 half SRAM -> simdgroup_half8x8
+//   - `t1_moe_dense_mm{32,64}_<tag>`: dense expert weights -> 8x8 half SRAM -> simdgroup_half8x8
+// Geometry: `mm64` (`BM=64, BN=32, BK=32, NSG=4`, `6.5 KiB` SRAM incl. `row_base[64]`, 128 threads)
+// and `mm32` (`BM=32, BN=64, BK=32, NSG=4`, `6.25 KiB` SRAM incl. `row_base[32]`, 128 threads).
 
 struct T1MoeGatherParams {
     long x_ts, x_js, x_cs, x_off;
@@ -34,7 +35,7 @@ static inline bool t1_moe_load_item(
     return len_out > 0u;
 }
 
-template <typename OutT>
+template <typename OutT, uint BN>
 static inline void t1_moe_fill_nan(
     device OutT* Y,
     device const uint* rows,
@@ -47,13 +48,39 @@ static inline void t1_moe_fill_nan(
     const float qnan = as_type<float>(0x7fc00000u);
     for (uint r = 0; r < len; ++r) {
         const ulong base = ulong(rows[r]) * n_total;
-        for (uint c = tid; c < 64u; c += nt) {
+        for (uint c = tid; c < BN; c += nt) {
             if (n0 + c < n_total) Y[base + n0 + c] = t1_from_f32<OutT>(qnan);
         }
     }
 }
 
-template <typename T, typename F, uint BM, uint BK, uint NSG>
+template <typename OutT>
+static inline void t1_moe_store_tile(
+    simdgroup_float8x8 acc,
+    device OutT* Y,
+    device const uint* rows,
+    uint tile_r,
+    uint tile_n,
+    uint len,
+    uint n_total,
+    threadgroup float* cs,
+    uint lane
+) {
+    simdgroup_store(acc, cs, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("unroll") for (uint idx = lane; idx < 64u; idx += 32u) {
+        const uint lr = idx >> 3;
+        const uint lc = idx & 7u;
+        const uint r = tile_r + lr;
+        const uint gn = tile_n + lc;
+        if (r < len && gn < n_total) {
+            Y[ulong(rows[r]) * n_total + gn] = t1_from_f32<OutT>(cs[idx]);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
 [[kernel]] void t1_moe_gguf_mm(
     device const T*             A  [[buffer(0)]],
     device const uint*          QS [[buffer(1)]],
@@ -66,15 +93,19 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
     uint                        sg_id [[simdgroup_index_in_threadgroup]],
     uint                        lane [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint BN = 64u;
     constexpr uint NT = NSG * 32u;
-    constexpr uint STRIDE = BK + 8u;
-    constexpr uint TM = (BM / (NSG / 2u)) / 8u; // 2 for both (BM=64,NSG=8) and (BM=32,NSG=4)
-    constexpr uint TN = 4u;                     // 8 accumulators/SG (zero spills)
+    constexpr uint MB = BM >> 3;
+    constexpr uint NB = BN >> 3;
+    constexpr uint KB = BK >> 3;
+    constexpr uint SG_N = (BN >= 64u) ? 2u : 1u;
+    constexpr uint SG_M = NSG / SG_N;
+    constexpr uint TM = (BM / SG_M) >> 3;
+    constexpr uint TN = (BN / SG_N) >> 3;
+    static_assert(SG_M * SG_N == NSG && TM == 2u && TN == 4u, "t1_moe_gguf_mm: expected 8 accs/SG");
+    static_assert(SG_M * TM * 8u == BM && SG_N * TN * 8u == BN, "t1_moe_gguf_mm: tile mismatch");
     constexpr uint BK4 = BK >> 2;
     constexpr uint BK4_SHIFT = (BK == 64u) ? 4u : 3u;
     constexpr uint BK_SHIFT = (BK == 64u) ? 6u : 5u;
-    constexpr uint SEG_SHIFT = (BK == 64u) ? 2u : 1u;
 
     uint e, len;
     device const uint* rows;
@@ -82,22 +113,19 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
     const uint n0 = tg.x * BN;
     if (n0 >= P.n) return;
     if (e >= P.e) {
-        t1_moe_fill_nan<T>(Y, rows, len, n0, P.n, tid, NT);
+        t1_moe_fill_nan<T, BN>(Y, rows, len, n0, P.n, tid, NT);
         return;
     }
 
-    const uint b_n  = tid >> SEG_SHIFT;
-    const uint b_sh = tid & ((1u << SEG_SHIFT) - 1u);
-    const uint col_local = n0 + b_n;
-    const ulong col_global = ulong(e) * ulong(t1_gg_exp_rows(P, P.n)) + ulong(col_local);
+    const ulong e_col_base = ulong(e) * ulong(t1_gg_exp_rows(P, P.n));
 
     // Hybrid len < 4 coalesced K-streaming micro-path (e.g. M=4..8 MTP/SpecDec verify):
-    // NSG SGs split the 64 output cols (8 cols/SG for mm64, 16 cols/SG for mm32).
+    // NSG SGs split the BN output cols (`BN / NSG`: 8 cols/SG for mm64, 16 cols/SG for mm32).
     if (len < 4u) {
         constexpr uint W_PER_SEG = 16u / F::PER;
-        constexpr uint COLS_PER_SG = 64u / NSG;
+        constexpr uint COLS_PER_SG = BN / NSG;
+        static_assert(COLS_PER_SG * NSG == BN, "t1_moe_gguf_mm: BN must divide by NSG");
         const uint n_segs = P.k >> 4;
-        const ulong e_col_base = ulong(e) * ulong(t1_gg_exp_rows(P, P.n));
         const bool contig = (P.x_cs == 1);
         long a_base[3];
         uint out_row[3];
@@ -165,10 +193,10 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
 
     threadgroup union {
         struct {
-            alignas(16) half As[BM][STRIDE];
-            alignas(16) half Bs[BN][STRIDE];
+            alignas(16) half As[MB][KB][64];
+            alignas(16) half Bs[NB][KB][64];
         } ab;
-        alignas(16) float Cs[BM][BN];
+        alignas(16) float Cs_sg[NSG][64];
     } smem;
     threadgroup long row_base[BM];
 
@@ -179,8 +207,8 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
     }
     threadgroup_barrier(mem_flags::mem_threadgroup); // row_base ready
 
-    const uint sg_m = (sg_id >> 1) * (TM * 8u);
-    const uint sg_n = (sg_id & 1u) * (TN * 8u);
+    const uint sg_mb = ((SG_N == 2u) ? (sg_id >> 1) : sg_id) * TM;
+    const uint sg_nb = ((SG_N == 2u) ? (sg_id & 1u) : 0u) * TN;
     const bool a_contig = (P.x_cs == 1);
 
     simdgroup_float8x8 acc[TM][TN];
@@ -190,7 +218,7 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
         }
     }
 
-    typename T1DeqTile<F, BK>::State deq_st;
+    typename T1DeqDispatch<F, BN, BK, NT>::State deq_st;
     for (uint k0 = 0; k0 < P.k; k0 += BK) {
         const bool full_k = (k0 + BK <= P.k);
         if (full_k && a_contig) {
@@ -209,7 +237,7 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
                                    half(t1_to_f32(ap[2])), half(t1_to_f32(ap[3])));
                     }
                 }
-                *(threadgroup half4*)(&smem.ab.As[r][c4]) = hv;
+                *(threadgroup half4*)(&smem.ab.As[r >> 3][c4 >> 3][((r & 7u) << 3) | (c4 & 7u)]) = hv;
             }
         } else {
             _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
@@ -220,22 +248,22 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
                 if (r < len && gk < P.k) {
                     v = half(t1_to_f32(A[row_base[r] + long(gk) * P.x_cs]));
                 }
-                smem.ab.As[r][c] = v;
+                smem.ab.As[r >> 3][c >> 3][((r & 7u) << 3) | (c & 7u)] = v;
             }
         }
 
-        T1DeqTile<F, BK>::step(QS, MT, col_global, col_local < P.n, k0, b_sh, P.k, deq_st, &smem.ab.Bs[b_n][0]);
+        T1DeqDispatch<F, BN, BK, NT>::run(QS, MT, n0, P.n, e_col_base, k0, P.k, tid, deq_st, smem.ab.Bs);
 
         threadgroup_barrier(mem_flags::mem_threadgroup); // As & Bs ready
 
-        _Pragma("unroll") for (uint ks = 0; ks < BK; ks += 8) {
+        _Pragma("unroll") for (uint kb = 0; kb < KB; ++kb) {
             simdgroup_half8x8 ma[TM];
             simdgroup_half8x8 mb[TN];
             _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
-                simdgroup_load(ma[i], &smem.ab.As[sg_m + i * 8][ks], STRIDE);
+                simdgroup_load(ma[i], &smem.ab.As[sg_mb + i][kb][0], 8);
             }
             _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-                simdgroup_load(mb[j], &smem.ab.Bs[sg_n + j * 8][ks], STRIDE, ulong2(0, 0), true);
+                simdgroup_load(mb[j], &smem.ab.Bs[sg_nb + j][kb][0], 8, ulong2(0, 0), true);
             }
             _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
                 _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
@@ -244,38 +272,21 @@ template <typename T, typename F, uint BM, uint BK, uint NSG>
             }
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup); // finish reading As & Bs
+        threadgroup_barrier(mem_flags::mem_threadgroup); // finish reading As & Bs before next K-tile or aliased Cs_sg
     }
 
-    // Single-barrier coalesced vec4 epilogue via aliased smem.Cs[BM][BN]
     _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
+        const uint tile_r = (sg_mb + i) * 8u;
+        if (tile_r >= len) break;
         _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-            simdgroup_store(acc[i][j], &smem.Cs[sg_m + i * 8][sg_n + j * 8], BN);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup); // Cs visible to all threads
-    if ((n0 + BN <= P.n) && ((P.n & 3u) == 0u)) {
-        constexpr uint BN4 = BN >> 2; // 16
-        _Pragma("unroll") for (uint vidx = tid; vidx < BM * BN4; vidx += NT) {
-            const uint r = vidx >> 4;
-            const uint c = (vidx & 15u) << 2;
-            if (r < len) {
-                const float4 fv = *(threadgroup const float4*)(&smem.Cs[r][c]);
-                *(device vec<T, 4>*)(Y + ulong(rows[r]) * P.n + n0 + c) = vec<T, 4>(fv);
-            }
-        }
-    } else {
-        _Pragma("unroll") for (uint idx = tid; idx < BM * BN; idx += NT) {
-            const uint r = idx >> 6;
-            const uint c = idx & 63u;
-            if (r < len && (n0 + c) < P.n) {
-                Y[ulong(rows[r]) * P.n + n0 + c] = t1_from_f32<T>(smem.Cs[r][c]);
-            }
+            const uint tile_n = n0 + (sg_nb + j) * 8u;
+            if (tile_n >= P.n) break;
+            t1_moe_store_tile<T>(acc[i][j], Y, rows, tile_r, tile_n, len, P.n, &smem.Cs_sg[sg_id][0], lane);
         }
     }
 }
 
-template <typename InT, typename OutT, uint BM, uint BK, uint NSG>
+template <typename InT, typename OutT, uint BM, uint BN, uint BK, uint NSG>
 [[kernel]] void t1_moe_dense_mm(
     device const InT*           A  [[buffer(0)]],
     device const InT*           W  [[buffer(1)]],
@@ -287,11 +298,16 @@ template <typename InT, typename OutT, uint BM, uint BK, uint NSG>
     uint                        sg_id [[simdgroup_index_in_threadgroup]],
     uint                        lane [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint BN = 64u;
     constexpr uint NT = NSG * 32u;
-    constexpr uint STRIDE = BK + 8u;
-    constexpr uint TM = (BM / (NSG / 2u)) / 8u;
-    constexpr uint TN = 4u;
+    constexpr uint MB = BM >> 3;
+    constexpr uint NB = BN >> 3;
+    constexpr uint KB = BK >> 3;
+    constexpr uint SG_N = (BN >= 64u) ? 2u : 1u;
+    constexpr uint SG_M = NSG / SG_N;
+    constexpr uint TM = (BM / SG_M) >> 3;
+    constexpr uint TN = (BN / SG_N) >> 3;
+    static_assert(SG_M * SG_N == NSG && TM == 2u && TN == 4u, "t1_moe_dense_mm: expected 8 accs/SG");
+    static_assert(SG_M * TM * 8u == BM && SG_N * TN * 8u == BN, "t1_moe_dense_mm: tile mismatch");
     constexpr uint BK4 = BK >> 2;
     constexpr uint BK4_SHIFT = (BK == 64u) ? 4u : 3u;
     constexpr uint BK_SHIFT = (BK == 64u) ? 6u : 5u;
@@ -302,13 +318,17 @@ template <typename InT, typename OutT, uint BM, uint BK, uint NSG>
     const uint n0 = tg.x * BN;
     if (n0 >= P.n) return;
     if (e >= P.e) {
-        t1_moe_fill_nan<OutT>(Y, rows, len, n0, P.n, tid, NT);
+        t1_moe_fill_nan<OutT, BN>(Y, rows, len, n0, P.n, tid, NT);
         return;
     }
 
-    alignas(16) threadgroup half As[BM][STRIDE];
-    alignas(16) threadgroup half Bs[BN][STRIDE];
-    threadgroup float Cs[NSG][64];
+    threadgroup union {
+        struct {
+            alignas(16) half As[MB][KB][64];
+            alignas(16) half Bs[NB][KB][64];
+        } ab;
+        alignas(16) float Cs_sg[NSG][64];
+    } smem;
     threadgroup long row_base[BM];
 
     if (tid < len) {
@@ -317,8 +337,8 @@ template <typename InT, typename OutT, uint BM, uint BK, uint NSG>
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint sg_m = (sg_id >> 1) * (TM * 8u);
-    const uint sg_n = (sg_id & 1u) * (TN * 8u);
+    const uint sg_mb = ((SG_N == 2u) ? (sg_id >> 1) : sg_id) * TM;
+    const uint sg_nb = ((SG_N == 2u) ? (sg_id & 1u) : 0u) * TN;
 
     simdgroup_float8x8 acc[TM][TN];
     _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
@@ -351,7 +371,7 @@ template <typename InT, typename OutT, uint BM, uint BK, uint NSG>
                                    half(t1_to_f32(ap[2])), half(t1_to_f32(ap[3])));
                     }
                 }
-                *(threadgroup half4*)(&As[r][c4]) = hv;
+                *(threadgroup half4*)(&smem.ab.As[r >> 3][c4 >> 3][((r & 7u) << 3) | (c4 & 7u)]) = hv;
             }
         } else {
             _Pragma("unroll") for (uint idx = tid; idx < BM * BK; idx += NT) {
@@ -362,7 +382,7 @@ template <typename InT, typename OutT, uint BM, uint BK, uint NSG>
                 if (r < len && gk < P.k) {
                     v = half(t1_to_f32(A[row_base[r] + long(gk) * P.x_cs]));
                 }
-                As[r][c] = v;
+                smem.ab.As[r >> 3][c >> 3][((r & 7u) << 3) | (c & 7u)] = v;
             }
         }
 
@@ -371,7 +391,7 @@ template <typename InT, typename OutT, uint BM, uint BK, uint NSG>
                 const uint bn = vidx >> BK4_SHIFT;
                 const uint c4 = (vidx & (BK4 - 1u)) << 2;
                 const vec<InT, 4> wv = *(device const vec<InT, 4>*)(W + w_ebase + long(n0 + bn) * P.w_ns + long(k0 + c4));
-                *(threadgroup half4*)(&Bs[bn][c4]) = half4(float4(wv));
+                *(threadgroup half4*)(&smem.ab.Bs[bn >> 3][c4 >> 3][((bn & 7u) << 3) | (c4 & 7u)]) = half4(float4(wv));
             }
         } else {
             _Pragma("unroll") for (uint idx = tid; idx < BN * BK; idx += NT) {
@@ -383,20 +403,20 @@ template <typename InT, typename OutT, uint BM, uint BK, uint NSG>
                 if (gn < P.n && gk < P.k) {
                     v = half(t1_to_f32(W[w_ebase + long(gn) * P.w_ns + long(gk) * P.w_ks]));
                 }
-                Bs[bn][c] = v;
+                smem.ab.Bs[bn >> 3][c >> 3][((bn & 7u) << 3) | (c & 7u)] = v;
             }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        _Pragma("unroll") for (uint ks = 0; ks < BK; ks += 8) {
+        _Pragma("unroll") for (uint kb = 0; kb < KB; ++kb) {
             simdgroup_half8x8 ma[TM];
             simdgroup_half8x8 mb[TN];
             _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
-                simdgroup_load(ma[i], &As[sg_m + i * 8][ks], STRIDE);
+                simdgroup_load(ma[i], &smem.ab.As[sg_mb + i][kb][0], 8);
             }
             _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-                simdgroup_load(mb[j], &Bs[sg_n + j * 8][ks], STRIDE, ulong2(0, 0), true);
+                simdgroup_load(mb[j], &smem.ab.Bs[sg_nb + j][kb][0], 8, ulong2(0, 0), true);
             }
             _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
                 _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
@@ -405,38 +425,27 @@ template <typename InT, typename OutT, uint BM, uint BK, uint NSG>
             }
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup); // finish reading As & Bs before next K-tile or aliased Cs_sg
     }
 
     _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
-        const uint tile_r = sg_m + i * 8;
+        const uint tile_r = (sg_mb + i) * 8u;
         if (tile_r >= len) break;
         _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-            const uint tile_n = n0 + sg_n + j * 8;
+            const uint tile_n = n0 + (sg_nb + j) * 8u;
             if (tile_n >= P.n) break;
-            simdgroup_store(acc[i][j], &Cs[sg_id][0], 8);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            _Pragma("unroll") for (uint idx = lane; idx < 64u; idx += 32u) {
-                const uint lr = idx >> 3;
-                const uint lc = idx & 7u;
-                const uint r = tile_r + lr;
-                const uint gn = tile_n + lc;
-                if (r < len && gn < P.n) {
-                    Y[ulong(rows[r]) * P.n + gn] = t1_from_f32<OutT>(Cs[sg_id][idx]);
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            t1_moe_store_tile<OutT>(acc[i][j], Y, rows, tile_r, tile_n, len, P.n, &smem.Cs_sg[sg_id][0], lane);
         }
     }
 }
 
 #define RX_T1_MOE_GGUF_DT(NAME, F, T, DTAG)                                                        \
     template [[host_name("t1_moe_gguf_mm64_" #NAME "_" #DTAG)]]                                    \
-    [[kernel]] void t1_moe_gguf_mm<T, F, 64, 64, 8>(                                               \
+    [[kernel]] void t1_moe_gguf_mm<T, F, 64, 32, 32, 4>(                                           \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1MoeGatherParams&, device const uint*, uint3, uint, uint, uint);                 \
     template [[host_name("t1_moe_gguf_mm32_" #NAME "_" #DTAG)]]                                    \
-    [[kernel]] void t1_moe_gguf_mm<T, F, 32, 32, 4>(                                               \
+    [[kernel]] void t1_moe_gguf_mm<T, F, 32, 64, 32, 4>(                                           \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1MoeGatherParams&, device const uint*, uint3, uint, uint, uint);
 
@@ -470,11 +479,11 @@ RX_T1_MOE_GGUF_INST(ptq1_0, T1GgufPTQ1_0)
 
 #define RX_T1_MOE_DENSE_INST(TAG, IN_T, OUT_T)                                                     \
     template [[host_name("t1_moe_dense_mm64_" #TAG)]]                                              \
-    [[kernel]] void t1_moe_dense_mm<IN_T, OUT_T, 64, 64, 8>(                                       \
+    [[kernel]] void t1_moe_dense_mm<IN_T, OUT_T, 64, 32, 32, 4>(                                   \
         device const IN_T*, device const IN_T*, device OUT_T*,                                     \
         constant T1MoeGatherParams&, device const uint*, uint3, uint, uint, uint);                 \
     template [[host_name("t1_moe_dense_mm32_" #TAG)]]                                              \
-    [[kernel]] void t1_moe_dense_mm<IN_T, OUT_T, 32, 32, 4>(                                       \
+    [[kernel]] void t1_moe_dense_mm<IN_T, OUT_T, 32, 64, 32, 4>(                                   \
         device const IN_T*, device const IN_T*, device OUT_T*,                                     \
         constant T1MoeGatherParams&, device const uint*, uint3, uint, uint, uint);
 

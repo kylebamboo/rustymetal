@@ -201,11 +201,11 @@ impl Domain {
             ),
             Domain::FastDense => (&[], &["dense_matmul_t1.metal", "dense_mv_t1.metal"]),
             Domain::FastGguf => (
-                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal"],
+                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal", "gguf_deq_tile_t1.metal"],
                 &["gguf_mm_t1.metal", "gguf_qmv_t1.metal", "gguf_q4k_t1.metal", "gguf_q5k_t1.metal", "gguf_q6k_t1.metal", "gguf_q40_t1.metal"],
             ),
             Domain::FastMoe => (
-                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal"],
+                &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal", "gguf_deq_tile_t1.metal"],
                 &["moe_mm_t1.metal", "moe_qmv_t1.metal", "moe_bucket_qmv_t1.metal", "moe_q40_t1.metal", "moe_route_t1.metal"],
             ),
             Domain::FastAttn => (

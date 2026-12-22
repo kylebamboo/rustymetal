@@ -21,6 +21,7 @@ use kernels::{MatmulParams, THREADGROUP};
 mod cpu;
 mod dispatch;
 pub(crate) mod fast_dispatch;
+mod fast_route;
 mod layer;
 mod vjp;
 
@@ -212,11 +213,12 @@ pub(crate) fn bucket_spec(
     }
     let base_words = 1 + 3 * max_items + rows + (e + 1) * (1 + THREADGROUP / 32);
     let n = if matches!(prim, Prim::GatherMatmulDw { .. }) { 0 } else { node.shape()[2] };
+    let mm_bn = if small { 64 } else { 32 };
     let gx = [
         u32::try_from(n.div_ceil(8)).unwrap_or(0),
         u32::try_from(k.div_ceil(8)).unwrap_or(0),
-        u32::try_from(n.div_ceil(64)).unwrap_or(0),
-        u32::try_from(k.div_ceil(64)).unwrap_or(0),
+        u32::try_from(n.div_ceil(mm_bn)).unwrap_or(0),
+        u32::try_from(k.div_ceil(mm_bn)).unwrap_or(0),
     ];
     Ok(Some(MoeBucketSpec {
         rows,

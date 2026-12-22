@@ -60,7 +60,14 @@ fn main() {
         _ => Dtype::F32,
     };
     let mut r = Rng::new(1);
-    let xv: Vec<f32> = (0..m * 8192).map(|_| r.uniform(-1.0, 1.0)).collect();
+    let max_k = SHAPES
+        .iter()
+        .map(|s| s.3)
+        .chain(DENSE.iter().map(|s| s.2))
+        .max()
+        .unwrap_or(8192)
+        .max(2048);
+    let xv: Vec<f32> = (0..m * max_k).map(|_| r.uniform(-1.0, 1.0)).collect();
     // warm the GPU clock
     let warm = Array::from_slice(&xv[..m * 2048], &[m, 2048], Device::Gpu).unwrap();
     let ww = GgufWeight::from_blocks(&raw_blocks(GgufFormat::Q8_0, 4096, 2048, &mut r), GgufFormat::Q8_0, &[4096, 2048], Device::Gpu).unwrap();

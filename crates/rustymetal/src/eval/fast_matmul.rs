@@ -193,8 +193,8 @@ pub(crate) fn encode_gpu(
     let dp = T1DenseParams::from_matmul(&p);
 
     // Narrow-N prefill GEMMs (Qwen4's `[512, 2048] @ [2048, 1 | 256]` router and shared-expert gate fill
-    // 8 to 32 of 80+ cores with 64x64 tiles) take the split-K kernel too, with at least two K splits.
-    let few_tiles = p.m > 32 && p.m <= 1024 && p.k >= 1024 && (p.n as usize).div_ceil(64) * (p.m as usize).div_ceil(64) * (p.batch as usize) < 64;
+    // 8 to 64 of 80+ cores with 64x32 tiles) take the split-K kernel too, with at least two K splits.
+    let few_tiles = p.m > 32 && p.m <= 1024 && p.k >= 1024 && (p.n as usize).div_ceil(32) * (p.m as usize).div_ceil(64) * (p.batch as usize) < 64;
     if (p.m <= 32 || few_tiles) && p.k >= 512 {
         let m_tiles = (p.m as usize).div_ceil(16);
         let base_tgs = (p.n as usize).div_ceil(8) * m_tiles * (p.batch as usize);
@@ -263,7 +263,7 @@ pub(crate) fn encode_gpu(
     } else if !super::params::use_t1_gemm_mm64(p.m) {
         (32usize, 64usize, 128usize, format!("t1_dense_mm32_{tag}"))
     } else {
-        (64usize, 64usize, 256usize, format!("t1_dense_mm64_{tag}"))
+        (64usize, 32usize, 128usize, format!("t1_dense_mm64_{tag}"))
     };
     let pso = ctx.pipeline(&kname)?;
     enc.set_pipeline(&pso);

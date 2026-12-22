@@ -1,12 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests/examples/tools may unwrap
-//! T1 decode kernel register-spill check (research-spill-audit memo §4).
+//! T1 decode (and opt-in `--include-gemm` prefill GEMM) kernel register-spill check
+//! (research-spill-audit memo §4 + Sprint A `gguf-mm-6kib-tile`).
 //!
 //!   cargo run --release -p kernels --bin spillcheck
+//!   cargo run --release -p kernels --bin spillcheck -- --include-gemm
 //!
-//! Compiles every T1 decode kernel listed in memo §4 with `CompileOptions::fast_t1()`,
-//! creates its compute pipeline with a non-null reflection out-pointer, and reads
-//! `usageFlags` bit 0 (`kernelRegisterSpill`) and bit 4
-//! (`kernelThreadInvariantRegisterSpill`). Prints one line per kernel:
+//! Compiles every listed T1 kernel with `CompileOptions::fast_t1()`, creates its compute
+//! pipeline with a non-null reflection out-pointer, and reads `usageFlags` bit 0
+//! (`kernelRegisterSpill`) and bit 4 (`kernelThreadInvariantRegisterSpill`). Prints one line
+//! per kernel:
 //!
 //!   <name> kernelRegisterSpill=<0|1> kernelThreadInvariantRegisterSpill=<0|1>
 //!
@@ -22,6 +24,33 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
+const USAGE: &str = "usage: spillcheck [--include-gemm]";
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Run { include_gemm: bool },
+    Help,
+}
+
+fn parse_args<I, S>(args: I) -> std::result::Result<CliAction, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut include_gemm = false;
+    for raw in args {
+        let a = raw.as_ref();
+        if a == "-h" || a == "--help" {
+            return Ok(CliAction::Help);
+        } else if a == "--include-gemm" {
+            include_gemm = true;
+        } else {
+            return Err(format!("spillcheck: unknown option {a:?} ({USAGE})"));
+        }
+    }
+    Ok(CliAction::Run { include_gemm })
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -33,20 +62,32 @@ fn main() -> ExitCode {
 }
 
 fn run() -> kernels::metal::Result<ExitCode> {
-    if let Some(a) = std::env::args().nth(1) {
-        if a == "-h" || a == "--help" {
-            println!("usage: spillcheck");
+    let include_gemm = match parse_args(std::env::args().skip(1)) {
+        Ok(CliAction::Help) => {
+            println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
-        eprintln!("spillcheck: unknown option {a:?} (usage: spillcheck)");
-        return Ok(ExitCode::from(2));
-    }
+        Ok(CliAction::Run { include_gemm }) => include_gemm,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return Ok(ExitCode::from(2));
+        }
+    };
     let ctx = Context::new()?;
-    let names = decode_kernel_names(ctx.caps.simdgroup_bf16);
+    let mut names = decode_kernel_names(ctx.caps.simdgroup_bf16);
     for name in &names {
         if !is_decode_kernel(name) {
             return Err(Error::Internal(format!("generated decode kernel `{name}` is outside the memo §4 filter")));
         }
+    }
+    if include_gemm {
+        let gemm = gemm_kernel_names();
+        for name in &gemm {
+            if !is_gemm_kernel(name) {
+                return Err(Error::Internal(format!("generated GEMM kernel `{name}` is outside the T1 GEMM filter")));
+            }
+        }
+        names.extend(gemm);
     }
 
     // One fresh library per T1 fast domain (no binary archive, no cache).
@@ -132,6 +173,28 @@ fn is_decode_kernel(name: &str) -> bool {
     })
 }
 
+/// T1 tiled GEMM host-name filter enabled by `--include-gemm` (`dense_matmul_t1.metal`,
+/// `gguf_mm_t1.metal`, and `moe_mm_t1.metal`).
+fn is_gemm_kernel(name: &str) -> bool {
+    const GEMM_PREFIXES: [&str; 14] = [
+        "t1_dense_mm64_",
+        "t1_dense_mm32_",
+        "t1_dense_mm16_",
+        "t1_dense_sk_reduce_",
+        "t1_gguf_mm64_",
+        "t1_gguf_mm32_",
+        "t1_gguf_mm16_",
+        "t1_gguf_sk_reduce_",
+        "t1_moe_gguf_mm64_",
+        "t1_moe_gguf_mm32_",
+        "t1_moe_dense_mm64_",
+        "t1_moe_dense_mm32_",
+        "t1_dense_mm16_sk_",
+        "t1_gguf_mm16_sk_",
+    ];
+    !is_decode_kernel(name) && GEMM_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
 const DTYPES: [&str; 3] = ["f32", "f16", "bf16"];
 const KV_DTYPES: [&str; 5] = ["f32", "f16", "bf16", "f32_kvf16", "f32_kvbf16"];
 const GGUF_FORMATS: [&str; 22] = [
@@ -141,6 +204,42 @@ const GGUF_FORMATS: [&str; 22] = [
 const DENSE_MV_DTAGS: [&str; 5] = ["f32", "f16", "f16_f32", "bf16", "bf16_f32"];
 const FLASH_DECODE_D: [u32; 4] = [64, 128, 256, 512];
 const REL_SINK_D: [u32; 3] = [64, 128, 256];
+
+/// Every host name instantiated across `dense_matmul_t1.metal`, `gguf_mm_t1.metal`, and
+/// `moe_mm_t1.metal`, audited when `--include-gemm` is supplied.
+fn gemm_kernel_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for tile in ["mm64", "mm32", "mm16"] {
+        for tag in DENSE_MV_DTAGS {
+            names.push(format!("t1_dense_{tile}_{tag}"));
+        }
+    }
+    for dt in DTYPES {
+        names.push(format!("t1_dense_mm16_sk_{dt}"));
+        names.push(format!("t1_dense_sk_reduce_{dt}"));
+    }
+    for fmt in GGUF_FORMATS {
+        for dt in DTYPES {
+            for kind in ["mm64", "mm32", "mm16", "mm16_sk", "mm16_act"] {
+                names.push(format!("t1_gguf_{kind}_{fmt}_{dt}"));
+            }
+        }
+    }
+    for dt in DTYPES {
+        names.push(format!("t1_gguf_sk_reduce_{dt}"));
+    }
+    for fmt in GGUF_FORMATS {
+        for dt in DTYPES {
+            names.push(format!("t1_moe_gguf_mm64_{fmt}_{dt}"));
+            names.push(format!("t1_moe_gguf_mm32_{fmt}_{dt}"));
+        }
+    }
+    for tag in DENSE_MV_DTAGS {
+        names.push(format!("t1_moe_dense_mm64_{tag}"));
+        names.push(format!("t1_moe_dense_mm32_{tag}"));
+    }
+    names
+}
 
 /// Every host name instantiated for the memo §4 decode families, in source order.
 fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
@@ -249,6 +348,50 @@ fn push_schedules(names: &mut Vec<String>, prefix: &str, kind: &str, schedules: 
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn parse_args_handles_default_include_gemm_help_and_unknown_flags() {
+        assert_eq!(parse_args(std::iter::empty::<&str>()), Ok(CliAction::Run { include_gemm: false }));
+        assert_eq!(parse_args(["--include-gemm"]), Ok(CliAction::Run { include_gemm: true }));
+        assert_eq!(parse_args(["-h"]), Ok(CliAction::Help));
+        assert_eq!(parse_args(["--help"]), Ok(CliAction::Help));
+        assert_eq!(parse_args(["--include-gemm", "--help"]), Ok(CliAction::Help));
+        assert_eq!(
+            parse_args(["--bogus"]),
+            Err("spillcheck: unknown option \"--bogus\" (usage: spillcheck [--include-gemm])".to_string())
+        );
+        assert_eq!(
+            parse_args(["--include-gemm", "extra"]),
+            Err("spillcheck: unknown option \"extra\" (usage: spillcheck [--include-gemm])".to_string())
+        );
+    }
+
+    #[test]
+    fn gemm_list_is_unique_disjoint_from_decode_and_covers_all_mm_families() {
+        let gemm = gemm_kernel_names();
+        let decode: HashSet<String> = decode_kernel_names(true).into_iter().collect();
+        let mut seen = HashSet::new();
+        for name in &gemm {
+            assert!(seen.insert(name.as_str()), "duplicate GEMM kernel name {name}");
+            assert!(is_gemm_kernel(name), "{name} rejected by is_gemm_kernel");
+            assert!(!is_decode_kernel(name) && !decode.contains(name), "{name} overlaps decode list");
+            assert_ne!(domain_group(name), "other", "{name} has no T1 fast domain");
+        }
+        let count = |p: &str| gemm.iter().filter(|n| n.starts_with(p)).count();
+        assert_eq!(count("t1_dense_mm64_"), 5);
+        assert_eq!(count("t1_dense_mm32_"), 5);
+        assert_eq!(count("t1_dense_mm16_"), 8); // 5 mm16 + 3 mm16_sk
+        assert_eq!(count("t1_dense_sk_reduce_"), 3);
+        assert_eq!(count("t1_gguf_mm64_"), 66);
+        assert_eq!(count("t1_gguf_mm32_"), 66);
+        assert_eq!(count("t1_gguf_mm16_"), 198); // 66 mm16 + 66 mm16_sk + 66 mm16_act
+        assert_eq!(count("t1_gguf_sk_reduce_"), 3);
+        assert_eq!(count("t1_moe_gguf_mm64_"), 66);
+        assert_eq!(count("t1_moe_gguf_mm32_"), 66);
+        assert_eq!(count("t1_moe_dense_mm64_"), 5);
+        assert_eq!(count("t1_moe_dense_mm32_"), 5);
+        assert_eq!(gemm.len(), 496);
+    }
 
     #[test]
     fn decode_name_filter_accepts_memo_section_4_families() {
