@@ -58,7 +58,7 @@ Details in [CHANGELOG.md](../CHANGELOG.md); numbers in [PERFORMANCE_MATRIX.md](P
 ## Open items within the shipped capabilities
 
 Left (GGUF):
-- T1 fused kernels for `IQ1_S`/`IQ1_M`/`TQ1_0`/`TQ2_0` (these run the exact T2 kernels under `ExecMode::Fast`); `IQ1`/`IQ2`/`IQ3`/`TQ` encoders; a `quantize` target for `NVFP4` (the blocks encode, the file would lack the `.scale` tensors); a 1-bit plane for `Q1_0` (stored as 2-bit codes, 2.125 bits per weight). Pre-tokenizers (`qwen2`/`qwen35`/`qwen4`, `llama3`/`llama4`, `inkling2`, `deepseek-r1-qwen`, `"llama"` & `"gemma4"` SPM-BPE, `"bert"`/`"wpm"` WordPiece) and `llama.cpp` PPL/KLD bounds ([EVAL.md](EVAL.md)) are done.
+- T1 fused kernels for `IQ1_S`/`IQ1_M`/`TQ1_0`/`TQ2_0` (these run the exact T2 kernels under `ExecMode::Fast`); `IQ1`/`IQ2`/`IQ3`/`TQ` encoders; a `quantize` target for `NVFP4` (the blocks encode, the file would lack the `.scale` tensors); a 1-bit plane for `Q1_0` (stored as 2-bit codes, 2.125 bits per weight). Pre-tokenizers (`qwen2`/`qwen35`/`qwen4`, `llama3`/`llama4`, `inkling2`, `deepseek-r1-qwen`, `deepseek-v3`, `"llama"` & `"gemma4"` SPM-BPE, `"bert"`/`"wpm"` WordPiece) and `llama.cpp` PPL/KLD bounds ([EVAL.md](EVAL.md)) are done.
 - Quantiser: the per-row encoder is still the scalar reference, 4–20x slower than `llama-quantize` (rows are already split over `--threads N`, byte-identical for any count); speeding it up is optional polish ([quantize-guide.md](quantize-guide.md)).
 
 Long context (item 3) caveats and open issues:
