@@ -89,7 +89,17 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastGgufAct { fmt: reference::gguf::GgufFormat::Q6K, .. } if q4k_decode(&inputs[0]) => "t1_gguf_q6k_act".into(),
         Prim::FastGgufAct { .. } => "t1_gguf_qmv_act".into(),
         Prim::FastGatherMatmul => "t1_moe_mm".into(),
+        Prim::FastGatherGgufMatmul(reference::gguf::GgufFormat::Q4_0)
+            if crate::moe::is_moe_q40_decode(ctx, &inputs[0], &inputs[2]) =>
+        {
+            "t1_moe_gguf_q40_qmv".into()
+        }
         Prim::FastGatherGgufMatmul(_) => "t1_moe_gguf_mm".into(),
+        Prim::FastGatherGgufAct { fmt: reference::gguf::GgufFormat::Q4_0, .. }
+            if crate::moe::is_moe_q40_decode(ctx, &inputs[0], &inputs[2]) =>
+        {
+            "t1_moe_gguf_q40_act".into()
+        }
         Prim::FastGatherGgufAct { .. } => "t1_moe_gguf_qmv_act".into(),
         Prim::FastGatherGgufSwiGluOai { .. } => "t1_moe_gguf_qmv_oai".into(),
         Prim::FastGatherGgufMatmulBias(_) => "t1_moe_gguf_qmv_bias".into(),
@@ -99,6 +109,8 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastRelSinkAttention { .. } => "t1_rel_sink_attn".into(),
         Prim::FastShortConv { .. } => "t1_shortconv".into(),
         Prim::FastNormAddNorm { .. } => "t1_norm_add_norm".into(),
+        Prim::FastMoeCombineRmsNorm { .. } => "t1_moe_combine_rms_norm".into(),
+        Prim::FastGemma4PostAttnNorms { .. } => "t1_gemma4_post_attn_norms".into(),
         Prim::FastFlashDecodeGated { .. } => "t1_flash_decode_gated".into(),
         Prim::MlaAttention { .. } => "mla_attn".into(),
         Prim::FastMlaAttention { .. } => "t1_mla_attn".into(),

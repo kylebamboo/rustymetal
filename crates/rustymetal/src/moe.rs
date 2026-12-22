@@ -26,6 +26,7 @@ mod vjp;
 
 pub(crate) use cpu::{par_map, run_cpu};
 pub(crate) use dispatch::encode_gpu;
+pub(crate) use fast_dispatch::is_moe_q40_decode;
 pub use layer::{Experts, MoeConfig, MoeTrace, SharedExpert, SparseMoe, V3RoutingConfig, route_v3};
 pub(crate) use vjp::vjp;
 

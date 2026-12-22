@@ -210,6 +210,8 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::FastShortConv { .. } => [35, 0],
         Prim::FastNormAddNorm { .. } => [36, 0],
         Prim::FastFlashDecodeGated { .. } => [37, 0],
+        Prim::FastMoeCombineRmsNorm { .. } => [40, 0],
+        Prim::FastGemma4PostAttnNorms { .. } => [41, 0],
         _ => [0xfe, 0],
     }
 }

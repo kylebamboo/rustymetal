@@ -61,13 +61,162 @@ template <typename T, typename WT>
     }
 }
 
+struct T1MoeCombineNormParams {
+    uint rows;
+    uint top_k;
+    uint d;
+    uint num_experts;
+    uint has_scale;
+    float eps;
+};
+
+// Tier T1 fused MoE per-expert down-scale + route-weighted combine + post-FFN RMSNorm (`ExecMode::Fast`,
+// `rows <= 16, top_k <= 16, D <= 4096`): one 1024-thread threadgroup per row, 0 intermediate memory writes.
+// Out-of-range expert index `e >= num_experts` when `has_scale != 0` emits canonical quiet NaN (`0x7fc00000u`).
+template <typename T, typename WT>
+[[kernel, max_total_threads_per_threadgroup(T1_NORM_TG)]] void t1_moe_combine_rms_norm(
+    device const T*                     D_EXP      [[buffer(0)]],
+    device const T*                     W_ROUTE    [[buffer(1)]],
+    device const uint*                  IDX        [[buffer(2)]],
+    device const WT*                    W_NORM     [[buffer(3)]],
+    device const float*                 DOWN_SCALE [[buffer(4)]],
+    device T*                           OUT        [[buffer(5)]],
+    constant T1MoeCombineNormParams&    p          [[buffer(6)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint t    [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[T1_NORM_TG / 32u];
+    const ulong k_base = ulong(row) * ulong(p.top_k);
+    const ulong out_base = ulong(row) * ulong(p.d);
+    const uint i0 = t;
+    const uint i1 = t + T1_NORM_TG;
+    const uint i2 = t + 2u * T1_NORM_TG;
+    const uint i3 = t + 3u * T1_NORM_TG;
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    float sum2 = 0.0f;
+    float sum3 = 0.0f;
+    bool bad_e = false;
+    for (uint k = 0; k < p.top_k; ++k) {
+        float wk = t1_to_f32(W_ROUTE[k_base + k]);
+        if (p.has_scale != 0u) {
+            const uint e = IDX[k_base + k];
+            if (e >= p.num_experts) {
+                bad_e = true;
+            } else {
+                wk *= DOWN_SCALE[e];
+            }
+        }
+        const ulong d_base = (k_base + ulong(k)) * ulong(p.d);
+        if (i0 < p.d) sum0 += wk * t1_to_f32(D_EXP[d_base + i0]);
+        if (i1 < p.d) sum1 += wk * t1_to_f32(D_EXP[d_base + i1]);
+        if (i2 < p.d) sum2 += wk * t1_to_f32(D_EXP[d_base + i2]);
+        if (i3 < p.d) sum3 += wk * t1_to_f32(D_EXP[d_base + i3]);
+    }
+    if (bad_e) {
+        const T qnan = t1_from_f32<T>(as_type<float>(0x7fc00000u));
+        if (i0 < p.d) OUT[out_base + i0] = qnan;
+        if (i1 < p.d) OUT[out_base + i1] = qnan;
+        if (i2 < p.d) OUT[out_base + i2] = qnan;
+        if (i3 < p.d) OUT[out_base + i3] = qnan;
+        return;
+    }
+
+    const float v0 = (i0 < p.d) ? t1_to_f32(t1_from_f32<T>(sum0)) : 0.0f;
+    const float v1 = (i1 < p.d) ? t1_to_f32(t1_from_f32<T>(sum1)) : 0.0f;
+    const float v2 = (i2 < p.d) ? t1_to_f32(t1_from_f32<T>(sum2)) : 0.0f;
+    const float v3 = (i3 < p.d) ? t1_to_f32(t1_from_f32<T>(sum3)) : 0.0f;
+    const float sq = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+    const float r = rsqrt(t1_norm_tg_sum(sq, partial, lane, sg) / float(p.d) + p.eps);
+
+    if (i0 < p.d) OUT[out_base + i0] = t1_from_f32<T>((v0 * r) * t1_to_f32(W_NORM[i0]));
+    if (i1 < p.d) OUT[out_base + i1] = t1_from_f32<T>((v1 * r) * t1_to_f32(W_NORM[i1]));
+    if (i2 < p.d) OUT[out_base + i2] = t1_from_f32<T>((v2 * r) * t1_to_f32(W_NORM[i2]));
+    if (i3 < p.d) OUT[out_base + i3] = t1_from_f32<T>((v3 * r) * t1_to_f32(W_NORM[i3]));
+}
+
+struct T1Gemma4PostAttnParams {
+    uint rows;
+    uint n;
+    float eps1;
+    float eps2;
+    float inv_sqrt_n;
+};
+
+// Tier T1 fused Gemma 4 post-attention norm + residual add + 3 shared-`u` pre-norms (`ExecMode::Fast`):
+//   u    = R(x + R(rms_norm(yo, w1, eps1)))
+//   r2   = rsqrt(mean(u^2) + eps2)           (computed once)
+//   h1   = R((u * r2) * w2)                  (dense MLP pre-norm `h_mlp`)
+//   h2   = R((u * r2) * w3)                  (MoE `pre_ffw_norm_2`)
+//   r_in = ((f32(u) * r2) * inv_sqrt_n) * router_scale   (`F32`, on-the-fly scaling, zero weight mutation)
+// Packed output buffer: `[r_in (F32 [rows, n]) | u (T [rows, n]) | h1 (T [rows, n]) | h2 (T [rows, n])]`.
+template <typename T, typename WT>
+[[kernel, max_total_threads_per_threadgroup(T1_NORM_TG)]] void t1_gemma4_post_attn_norms(
+    device const T*                  YO      [[buffer(0)]],
+    device const WT*                 W1      [[buffer(1)]],
+    device const T*                  X       [[buffer(2)]],
+    device const WT*                 W2      [[buffer(3)]],
+    device const WT*                 W3      [[buffer(4)]],
+    device const float*              R_SCALE [[buffer(5)]],
+    device float*                    OUT_F32 [[buffer(6)]],
+    constant T1Gemma4PostAttnParams& p       [[buffer(7)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint t    [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[T1_NORM_TG / 32u];
+    const ulong total = ulong(p.rows) * ulong(p.n);
+    const ulong base = ulong(row) * ulong(p.n);
+    device T* U_OUT = reinterpret_cast<device T*>(OUT_F32 + total);
+    device T* H1_OUT = U_OUT + total;
+    device T* H2_OUT = U_OUT + 2ul * total;
+
+    float acc = 0.0f;
+    for (uint i = t; i < p.n; i += T1_NORM_TG) {
+        const float v = t1_to_f32(YO[base + i]);
+        acc += v * v;
+    }
+    const float r1 = rsqrt(t1_norm_tg_sum(acc, partial, lane, sg) / float(p.n) + p.eps1);
+
+    float acc2 = 0.0f;
+    for (uint i = t; i < p.n; i += T1_NORM_TG) {
+        const float nv = t1_to_f32(t1_from_f32<T>((t1_to_f32(YO[base + i]) * r1) * t1_to_f32(W1[i])));
+        const T u_val = t1_from_f32<T>(t1_to_f32(X[base + i]) + nv);
+        U_OUT[base + i] = u_val;
+        const float uv = t1_to_f32(u_val);
+        acc2 += uv * uv;
+    }
+    const float r2 = rsqrt(t1_norm_tg_sum(acc2, partial, lane, sg) / float(p.n) + p.eps2);
+
+    for (uint i = t; i < p.n; i += T1_NORM_TG) {
+        const float ur = t1_to_f32(U_OUT[base + i]) * r2;
+        H1_OUT[base + i] = t1_from_f32<T>(ur * t1_to_f32(W2[i]));
+        H2_OUT[base + i] = t1_from_f32<T>(ur * t1_to_f32(W3[i]));
+        OUT_F32[base + i] = (ur * p.inv_sqrt_n) * R_SCALE[i];
+    }
+}
+
 // weights of the activation dtype, or f32 weights on narrower activations (the norm then runs in f32 and
 // rounds once, as `RmsNorm::forward` does)
 #define RX_T1_NORM_INST(DTAG, DTYPE, WTAG, WTYPE)                                                  \
     template [[host_name("t1_attn_norm_add_norm_" #DTAG "_" #WTAG)]]                               \
     [[kernel]] void t1_attn_norm_add_norm<DTYPE, WTYPE>(                                           \
         device const DTYPE*, device const WTYPE*, device const DTYPE*, device const WTYPE*,        \
-        device DTYPE*, constant T1NormPairParams&, uint, uint, uint, uint);
+        device DTYPE*, constant T1NormPairParams&, uint, uint, uint, uint);                        \
+    template [[host_name("t1_moe_combine_rms_norm_" #DTAG "_" #WTAG)]]                             \
+    [[kernel]] void t1_moe_combine_rms_norm<DTYPE, WTYPE>(                                         \
+        device const DTYPE*, device const DTYPE*, device const uint*, device const WTYPE*,         \
+        device const float*, device DTYPE*, constant T1MoeCombineNormParams&,                      \
+        uint, uint, uint, uint);                                                                   \
+    template [[host_name("t1_gemma4_post_attn_norms_" #DTAG "_" #WTAG)]]                           \
+    [[kernel]] void t1_gemma4_post_attn_norms<DTYPE, WTYPE>(                                       \
+        device const DTYPE*, device const WTYPE*, device const DTYPE*, device const WTYPE*,        \
+        device const WTYPE*, device const float*, device float*, constant T1Gemma4PostAttnParams&, \
+        uint, uint, uint, uint);
 
 RX_T1_NORM_INST(f32, float, f32, float)
 RX_T1_NORM_INST(f16, half, f16, half)

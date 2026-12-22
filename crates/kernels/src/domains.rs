@@ -66,10 +66,13 @@ impl Domain {
             return Domain::FastDense;
         } else if name.starts_with("t1_gguf_") {
             return Domain::FastGguf;
+        } else if name.starts_with("t1_attn_")
+            || name.starts_with("t1_moe_combine_rms_norm_")
+            || name.starts_with("t1_gemma4_")
+        {
+            return Domain::FastAttn;
         } else if name.starts_with("t1_moe_") {
             return Domain::FastMoe;
-        } else if name.starts_with("t1_attn_") {
-            return Domain::FastAttn;
         } else if name.starts_with("t1_mhc_") || name.starts_with("t1_kda_") {
             return Domain::FastGlm5;
         }
@@ -202,7 +205,7 @@ impl Domain {
             ),
             Domain::FastMoe => (
                 &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal"],
-                &["moe_mm_t1.metal", "moe_qmv_t1.metal", "moe_bucket_qmv_t1.metal"],
+                &["moe_mm_t1.metal", "moe_qmv_t1.metal", "moe_bucket_qmv_t1.metal", "moe_q40_t1.metal"],
             ),
             Domain::FastAttn => (
                 &[],
