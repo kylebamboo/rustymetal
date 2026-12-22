@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RustyMetal — Apple Silicon Leaderboard (0-ULP Verified Telemetry)</title>
+  <meta name="description" content="Live Apple Silicon LLM inference leaderboard for RustyMetal: zero-dependency Metal engine with 0-ULP bit-exact evaluation proofs and zero-PII telemetry.">
+  <meta name="theme-color" content="#05070C">
+  <link rel="stylesheet" href="./leaderboard.css">
+</head>
+<body>
+  <div class="bg-reticle" aria-hidden="true">
+    <svg viewBox="0 0 600 600" fill="none">
+      <circle cx="300" cy="300" r="260" stroke="#1E2B42" stroke-width="1" stroke-dasharray="6 10"/>
+      <circle cx="300" cy="300" r="190" stroke="#38D4E8" stroke-opacity="0.18" stroke-width="1"/>
+      <path d="M300 20 V80 M300 520 V580 M20 300 H80 M520 300 H580" stroke="#F27D26" stroke-opacity="0.28" stroke-width="1.5"/>
+    </svg>
+  </div>
+
+  <header class="bridge-bar">
+    <div class="bridge-inner">
+      <a class="brand" href="/leaderboard/" aria-label="RustyMetal Silicon Leaderboard">
+        <svg class="brand-emblem" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
+          <path d="M4 26 L16 4 L28 26 L21 26 L16 15 L11 26 Z" fill="#F27D26"/>
+          <rect x="13" y="23" width="6" height="3" fill="#E8B949"/>
+          <circle cx="16" cy="11" r="1.8" fill="#38D4E8"/>
+        </svg>
+        <span class="brand-title">RUSTYMETAL</span>
+        <span class="brand-ver">v0.4.0 // TELEMETRY</span>
+      </a>
+      <nav class="bridge-nav" aria-label="Primary">
+        <a href="/">Bridge</a>
+        <a href="/leaderboard/" aria-current="page">Leaderboard</a>
+        <a href="/benchmarks.json">benchmarks.json</a>
+        <a href="/llms.txt">llms.txt</a>
+        <a href="https://github.com/kylebamboo/rustymetal" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="deck">
+    <section class="hero-bay" aria-labelledby="hero-heading">
+      <div class="swept-rail" aria-hidden="true">
+        <span class="rail-cap"></span>
+        <span class="rail-copper"></span>
+        <span class="rail-steel"></span>
+        <span class="rail-stamp">SEC.06 // SILICON LEADERBOARD</span>
+      </div>
+
+      <div class="hero-grid">
+        <div class="hero-copy">
+          <div class="pip-row">
+            <span class="pip pip-cyan">● LIVE SQLITE WAL</span>
+            <span class="pip pip-gold">◆ CORE.T2 · 0-ULP GATES</span>
+            <span class="pip pip-ok">▲ ZERO-PII SCHEMA</span>
+          </div>
+          <h1 id="hero-heading">Apple Silicon Benchmark &amp; Proof Matrix</h1>
+          <p class="hero-lead">
+            Cryptographically hashed throughput, memory footprint, and deterministic 4-gate
+            <code>ExecMode::Exact</code> correctness proofs across M1–M5 Macs. Zero external crates, zero tracking.
+          </p>
+        </div>
+
+        <div class="cta-card">
+          <div class="cta-header">
+            <span class="micro-tag">SUBMIT FROM TERMINAL</span>
+            <span class="micro-tag tag-gold">rustymetal-lb-v1</span>
+          </div>
+          <div class="cta-cmd-box">
+            <code id="cta-cmd-text">rustymetal bench --eval --share</code>
+            <button type="button" id="cta-copy-btn" class="btn-amber">Copy</button>
+          </div>
+          <details class="privacy-drawer">
+            <summary>What gets uploaded? (Zero-PII Contract)</summary>
+            <p>
+              Only allowlisted hardware &amp; benchmark numbers: Apple chip name, Mac model identifier, unified RAM tier,
+              macOS version, bare model slug (file paths, usernames, hostnames, and IP literals are rejected client- and server-side),
+              3dp throughput/footprint metrics, and SHA-256 hashes of the 4 greedy <code>eval-v1</code> gate outputs.
+            </p>
+          </details>
+        </div>
+      </div>
+
+      <div class="kpi-strip" role="region" aria-label="Fleet KPI Summary">
+        <div class="kpi-card">
+          <span class="kpi-label">VERIFIED &amp; CI RUNS</span>
+          <strong class="kpi-value" id="kpi-total">—</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">EVAL 4/4 PROOFS</span>
+          <strong class="kpi-value kpi-gold" id="kpi-verified">—</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">SILICON CHIPS / MODELS</span>
+          <strong class="kpi-value" id="kpi-fleet">—</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">PEAK DECODE</span>
+          <strong class="kpi-value kpi-amber" id="kpi-decode">—</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">PEAK PREFILL</span>
+          <strong class="kpi-value kpi-cyan" id="kpi-prefill">—</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">PEAK VS LLAMA.CPP</span>
+          <strong class="kpi-value kpi-ok" id="kpi-ratio">—</strong>
+        </div>
+      </div>
+    </section>
+
+    <section class="filter-bay" aria-label="Leaderboard Filters">
+      <div class="filter-row">
+        <div class="chip-pills" role="group" aria-label="Chip Generation">
+          <button type="button" class="pill active" data-chip="">All Silicon</button>
+          <button type="button" class="pill" data-chip="M1">M1</button>
+          <button type="button" class="pill" data-chip="M2">M2</button>
+          <button type="button" class="pill" data-chip="M3">M3</button>
+          <button type="button" class="pill" data-chip="M4">M4</button>
+          <button type="button" class="pill" data-chip="M5">M5</button>
+        </div>
+
+        <div class="toggle-pills">
+          <button type="button" id="toggle-eval" class="pill pill-gold" aria-pressed="false">
+            ◆ Eval-Verified Only
+          </button>
+          <button type="button" id="toggle-zeroswap" class="pill pill-ok" aria-pressed="false">
+            ▲ Zero-Swap Only
+          </button>
+          <button type="button" id="toggle-best" class="pill pill-cyan" aria-pressed="false">
+            ★ Best per Chip/Model
+          </button>
+        </div>
+      </div>
+
+      <div class="filter-controls">
+        <label class="ctrl-field">
+          <span>Model</span>
+          <select id="filter-model">
+            <option value="">All Models</option>
+          </select>
+        </label>
+
+        <label class="ctrl-field">
+          <span>RAM Tier</span>
+          <select id="filter-ram">
+            <option value="">All RAM</option>
+            <option value="8">8 GB</option>
+            <option value="16">16 GB</option>
+            <option value="18">18 GB</option>
+            <option value="24">24 GB</option>
+            <option value="32">32 GB</option>
+            <option value="36">36 GB</option>
+            <option value="48">48 GB</option>
+            <option value="64">64 GB</option>
+            <option value="96">96 GB</option>
+            <option value="128">128 GB</option>
+            <option value="192">192 GB</option>
+            <option value="256">256 GB</option>
+            <option value="512">512 GB</option>
+          </select>
+        </label>
+
+        <label class="ctrl-field">
+          <span>Provenance</span>
+          <select id="filter-tier">
+            <option value="">All Tiers</option>
+            <option value="community_cli">Community CLI</option>
+            <option value="official_ci">Official CI</option>
+            <option value="verified_audit">Verified Audit</option>
+          </select>
+        </label>
+
+        <label class="ctrl-field">
+          <span>Search</span>
+          <input type="search" id="filter-q" placeholder="Filter model or chip…" autocomplete="off">
+        </label>
+
+        <label class="ctrl-field">
+          <span>Sort By</span>
+          <select id="filter-sort">
+            <option value="decode_tps">Decode (tok/s)</option>
+            <option value="prefill_tps">Prefill (tok/s)</option>
+            <option value="llama_cpp_ratio">vs llama.cpp</option>
+            <option value="hot_ttft_ms">Hot TTFT (ms)</option>
+            <option value="peak_rss_mb">Footprint (MB)</option>
+            <option value="submitted_at">Submitted Time</option>
+          </select>
+        </label>
+
+        <div class="ctrl-actions">
+          <button type="button" id="btn-order" class="btn-ghost" title="Toggle sort direction">DESC ↓</button>
+          <button type="button" id="btn-reset" class="btn-ghost">Reset</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="table-bay" aria-label="Benchmark Results">
+      <div class="status-banner" id="status-banner" hidden></div>
+
+      <div class="table-wrap">
+        <table class="lb-table">
+          <thead>
+            <tr>
+              <th scope="col">#</th>
+              <th scope="col">Silicon &amp; RAM</th>
+              <th scope="col">Model &amp; Quant</th>
+              <th scope="col" class="num sortable" data-sort="decode_tps" aria-sort="descending">Decode tok/s</th>
+              <th scope="col" class="num sortable" data-sort="prefill_tps" aria-sort="none">Prefill tok/s</th>
+              <th scope="col" class="num sortable" data-sort="llama_cpp_ratio" aria-sort="none">vs llama.cpp</th>
+              <th scope="col" class="num sortable" data-sort="peak_rss_mb" aria-sort="none">Footprint</th>
+              <th scope="col">Proof &amp; Tier</th>
+              <th scope="col">Card</th>
+            </tr>
+          </thead>
+          <tbody id="lb-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="pagination-bar">
+        <span class="page-summary" id="page-summary">Loading telemetry…</span>
+        <div class="page-buttons">
+          <button type="button" id="btn-prev" class="btn-ghost" disabled>← Prev</button>
+          <button type="button" id="btn-next" class="btn-ghost" disabled>Next →</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="manifest-footer">
+    <div class="swept-rail" aria-hidden="true">
+      <span class="rail-cap"></span>
+      <span class="rail-copper"></span>
+      <span class="rail-steel"></span>
+      <span class="rail-stamp">SEC.07 // SHIP MANIFEST</span>
+    </div>
+    <div class="footer-links">
+      <a href="/api/v1/leaderboard">/api/v1/leaderboard</a>
+      <a href="/benchmarks.json">/benchmarks.json</a>
+      <a href="/llms.txt">/llms.txt</a>
+      <a href="/llms-full.txt">/llms-full.txt</a>
+      <a href="https://github.com/kylebamboo/rustymetal" rel="noopener noreferrer">github.com/kylebamboo/rustymetal</a>
+    </div>
+  </footer>
+
+  <dialog id="proof-modal" class="proof-dialog" aria-labelledby="modal-title">
+    <div class="modal-shell">
+      <div class="modal-header">
+        <div>
+          <span class="micro-tag" id="modal-id-tag">PROOF // —</span>
+          <h2 id="modal-title">Submission Telemetry Proof</h2>
+        </div>
+        <button type="button" id="modal-close-btn" class="btn-ghost" aria-label="Close modal">✕ Close</button>
+      </div>
+
+      <div class="modal-tabs" role="tablist">
+        <button type="button" class="tab-btn active" id="tab-btn-proof" role="tab" aria-selected="true">
+          Cryptographic Proof &amp; Repro
+        </button>
+        <button type="button" class="tab-btn" id="tab-btn-card" role="tab" aria-selected="false">
+          Shareable Telemetry Card
+        </button>
+      </div>
+
+      <div id="tab-panel-proof" class="tab-panel" role="tabpanel">
+        <div class="repro-box">
+          <span class="micro-tag">REPRODUCE LOCALLY</span>
+          <div class="cta-cmd-box">
+            <code id="modal-repro-cmd">—</code>
+            <button type="button" id="modal-copy-repro" class="btn-amber">Copy</button>
+          </div>
+        </div>
+
+        <div class="hash-grid">
+          <div class="hash-item">
+            <span class="micro-tag">PAYLOAD_SHA256 (CANONICAL 3DP UTF-8 JSON)</span>
+            <code id="modal-payload-sha">—</code>
+          </div>
+          <div class="hash-item">
+            <span class="micro-tag">EVAL_SHA256 (4 GREEDY EXACT GATES)</span>
+            <code id="modal-eval-sha">—</code>
+          </div>
+        </div>
+
+        <div id="modal-gates-section">
+          <h3 class="subhead">eval-v1 Determinism Gates</h3>
+          <table class="gates-table">
+            <thead>
+              <tr>
+                <th>Gate</th>
+                <th>Status</th>
+                <th class="num">Tokens</th>
+                <th class="num">Elapsed (ms)</th>
+                <th>Output SHA-256</th>
+              </tr>
+            </thead>
+            <tbody id="modal-gates-tbody"></tbody>
+          </table>
+        </div>
+
+        <h3 class="subhead">Verified Record JSON</h3>
+        <pre class="json-pre"><code id="modal-json-dump"></code></pre>
+      </div>
+
+      <div id="tab-panel-card" class="tab-panel" role="tabpanel" hidden>
+        <div class="canvas-wrap">
+          <canvas id="share-canvas" width="1200" height="630"></canvas>
+        </div>
+        <div class="card-actions">
+          <button type="button" id="btn-download-png" class="btn-amber">Download 1200×630 PNG</button>
+          <button type="button" id="btn-copy-permalink" class="btn-ghost">Copy Permalink</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="./leaderboard.js" defer></script>
+</body>
+</html>

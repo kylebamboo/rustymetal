@@ -1,0 +1,48 @@
+[Unit]
+Description=RustyMetal Apple Silicon Leaderboard Service (SQLite WAL, stdlib HTTP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rustymetal-lb
+Group=rustymetal-lb
+WorkingDirectory=/opt/rustymetal-lb
+EnvironmentFile=-/etc/rustymetal-lb/env
+ExecStart=/usr/bin/python3 /opt/rustymetal-lb/lb_server.py \
+    --host 127.0.0.1 \
+    --port 8787 \
+    --db /var/lib/rustymetal-lb/leaderboard.db \
+    --web-root /var/www/rustymetal.org/leaderboard
+Restart=on-failure
+RestartSec=3s
+
+# Hard resource caps (matches 32-worker semaphore + 16 KiB body cap + 100k row limit)
+MemoryHigh=96M
+MemoryMax=128M
+TasksMax=64
+LimitNOFILE=1024
+
+# Filesystem & privilege sandboxing
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+ReadWritePaths=/var/lib/rustymetal-lb
+ReadOnlyPaths=/opt/rustymetal-lb /var/www/rustymetal.org/leaderboard /etc/rustymetal-lb
+
+[Install]
+WantedBy=multi-user.target
