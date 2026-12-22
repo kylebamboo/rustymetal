@@ -332,23 +332,25 @@ fn step_slots(ctx: &EngineCtx<'_>, st: &mut EngineState) {
         if is_prefilling && chosen_prefill != Some(slot_idx) {
             continue;
         }
-        step_fallback_slot(ctx, st, slot_idx, step_prefill_chunk);
+        let _ = step_fallback_slot(ctx, st, slot_idx, step_prefill_chunk);
     }
 }
 
 /// Phase 5b: step one fallback slot (prefill chunk or decode token), then retire, keep or reset it.
-fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize, step_prefill_chunk: usize) {
+/// Returns the number of prompt tokens forward-evaluated (`0` on decode, cancel, or error).
+fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize, step_prefill_chunk: usize) -> usize {
     let slot = &mut st.slots[slot_idx];
     let Some(mut act) = slot.active.take() else {
-        return;
+        return 0;
     };
     if act.job.cancelled.load(Ordering::Relaxed) {
         abort_cancelled_slot(ctx, &mut st.radix, &mut st.clock, slot, &act);
-        return;
+        return 0;
     }
     st.clock += 1;
     ctx.sched.metrics.inc_decode();
     let _lora = crate::lora::override_adapter(slot.lora.adapter.clone());
+    let (prev_pos, prev_reused) = (act.prefill_pos, act.reused_tokens);
     let step_res = step_slot(
         ctx.model,
         ctx.tok,
@@ -365,8 +367,15 @@ fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize
         slot,
         &mut act,
     );
+    let evaluated = act
+        .prefill_pos
+        .saturating_sub(prev_pos)
+        .saturating_sub(act.reused_tokens.saturating_sub(prev_reused));
     match step_res {
-        Ok(true) => finish_completed_job(ctx, &mut st.radix, &mut st.clock, slot, &act),
+        Ok(true) => {
+            finish_completed_job(ctx, &mut st.radix, &mut st.clock, slot, &act);
+            evaluated
+        }
         Ok(false) => {
             ctx.sched.update_slot(
                 slot.id,
@@ -376,8 +385,12 @@ fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize
                 act.completion_tokens,
             );
             slot.active = Some(act);
+            evaluated
         }
-        Err(e) => reset_slot_after_error(ctx, slot, &act, &e),
+        Err(e) => {
+            reset_slot_after_error(ctx, slot, &act, &e);
+            0
+        }
     }
 }
 
@@ -587,14 +600,14 @@ pub(in crate::serve) fn step_decode_pass(
             .as_ref()
             .is_some_and(|a| a.prefill_pos >= a.job.prompt_tokens.len());
         if is_decode {
-            step_fallback_slot(ctx, st, slot_idx, step_prefill_chunk);
+            let _ = step_fallback_slot(ctx, st, slot_idx, step_prefill_chunk);
         }
     }
     prefill_stepped
 }
 
 /// Phase 2 (prefill pass): step at most ONE prefilling slot by this model's `prefill_chunk`,
-/// capped at `max_chunk` tokens when given. Returns how many prompt tokens were prefilled.
+/// capped at `max_chunk` tokens when given. Returns how many prompt tokens were forward-evaluated.
 pub(in crate::serve) fn step_one_prefill(ctx: &EngineCtx<'_>, st: &mut EngineState, max_chunk: Option<usize>) -> usize {
     let chosen = pick_next_prefill_slot(st.slots.iter().enumerate().filter_map(|(idx, slot)| {
         let act = slot.active.as_ref()?;
@@ -604,15 +617,9 @@ pub(in crate::serve) fn step_one_prefill(ctx: &EngineCtx<'_>, st: &mut EngineSta
     let Some(slot_idx) = chosen else {
         return 0;
     };
-    let (before, prompt_len) = match st.slots[slot_idx].active.as_ref() {
-        Some(a) => (a.prefill_pos, a.job.prompt_tokens.len()),
-        None => return 0,
-    };
     let step_prefill_chunk = ctx.chunk_policy.chunk_for_slots(&st.slots, ctx.sched.pending_len());
     let chunk = max_chunk.map_or(step_prefill_chunk, |cap| step_prefill_chunk.min(cap));
-    step_fallback_slot(ctx, st, slot_idx, chunk);
-    let after = st.slots[slot_idx].active.as_ref().map_or(prompt_len, |a| a.prefill_pos.min(prompt_len));
-    after.saturating_sub(before)
+    step_fallback_slot(ctx, st, slot_idx, chunk)
 }
 
 /// Phase 2 (aux): run the popped embedding / rerank jobs for this model.

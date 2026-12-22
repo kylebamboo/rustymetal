@@ -453,6 +453,7 @@ pub(super) fn run_router_loop(
         }
         slot.handle.set_unloaded();
     }
+    crate::alloc::clear_prefill_scratch();
     Ok(())
 }
 

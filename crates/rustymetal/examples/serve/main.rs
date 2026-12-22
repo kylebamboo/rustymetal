@@ -352,6 +352,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
 
     let Some(model_str) = model_opt else { usage() };
+    if prefill_time_budget_ms.is_some() {
+        return Err(Error::InvalidArgument(
+            "--prefill-time-budget-ms requires multi-model router mode (-m ALIAS=PATH, multiple -m, or --models-config)".into(),
+        ));
+    }
     if cvec_range.is_some() && cvecs.is_empty() {
         return Err(Error::InvalidArgument(
             "--control-vector-layer-range needs --control-vector or --control-vector-scaled".into(),
