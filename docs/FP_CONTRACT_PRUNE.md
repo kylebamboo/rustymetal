@@ -3,6 +3,7 @@
 Companion area contract to [FP_CONTRACT.md](FP_CONTRACT.md) covering deterministic structural checkpoint pruning:
 1. Multimodal tower stripping & wrapper normalization (`rustymetal prune strip-vision` and `rustymetal hf-to-gguf --text-only`).
 2. Router-Weighted Expert Activation Pruning (`REAP`) calibration collection (`rustymetal prune reap-collect`) and raw-byte expert slicing (`rustymetal prune reap-slice`).
+3. Dense MLP intermediate-width Delta-Ridge pruning (`rustymetal prune width-ridge` and `reference::cholesky` / `rustymetal::prune_ridge`).
 
 ---
 
@@ -14,6 +15,8 @@ Companion area contract to [FP_CONTRACT.md](FP_CONTRACT.md) covering determinist
 | `prune reap-slice` (`prune::reap_slice`) | **Byte-exact (0 FP ops)** | Metadata-driven raw-byte container slicing (`Gguf::tensor_slice` + `GgufWriter::write_tensor_slices` for GGUF, preserving `general.alignment`; `StreamReader` + `write_safetensors_shard` for HF Safetensors). Zero dequantisation or requantisation, `peak_metal_alloc_bytes == 0`. Criterion evaluation `score[e]` runs in **T0** host `f64` plain IEEE-754 `/`. |
 | `prune reap-collect` forward pass (`prune::reap_collect`) | **T2 (`ExecMode::Exact`)** | Forces `ExecMode::Exact`, `AttnImpl::Exact`, and `MatmulImpl::Exact`; refuses `ExecMode::Fast` (`E2.17`). Forward activations on Metal GPU equal the `reference` CPU stream bit-for-bit (`0 ULP`). |
 | `prune reap-collect` host accumulation & JSON (`rustymetal.reap/1`) | **T0 across machines** | Host-only IEEE-754 `f64` `+`, `*`, `/` and `reference::ops::sqrt_f64` only (zero FMA, zero `mul_add`, zero `libm`, zero hardware `.sqrt()`). `GPU == CPU` produces byte-identical `rustymetal.reap/1` JSON (`0 ULP`), and JSON serialization/parsing round-trips finite `f64` bit-for-bit (`.to_bits()`). |
+| `prune width-ridge` forward, activation & strip-triangular Gram/RHS (`prune::width_ridge`) | **T2 (`ExecMode::Exact`)** | Forces `ExecMode::Exact`, `AttnImpl::Exact`, and `MatmulImpl::Exact` (`E3.13` refuses `ExecMode::Fast`). Zero new MSL: reuses T2 `Prim::Matmul` (`matmul_f32` `RxMmBig` 64×64, `reference::linalg::dot_chain`) across preflight-selected power-of-two strip sizes `S_strip ∈ {1024, 512, 256, 128, 64}` (`0 ULP` lower-triangle parity across all `S_strip >= 64` and `GPU == CPU`). Rolling `H_l` `[N, d_model]` stores `BF16` bits updated in-place per `B = 512` microbatch through each newly pruned MLP. |
+| `prune width-ridge` Pass-1 saliency, `PackedTileCholesky` & write-back (`reference::cholesky` / `rustymetal::prune_ridge`) | **T0 across machines** | Zero-`unsafe` host IEEE-754 `f64` `+`, `-`, `*`, `/` and `reference::ops::sqrt_f64` only (zero FMA, zero `fmla`/`fmadd`/`fnmsub` in `update_trailing_tile_t0`). In-place running subtraction matches scalar T0 at `0 ULP` (`.to_bits()`) across arbitrary `n >= 1`, `NB = 64`, `R_BLK ∈ 1..=32`, and `n_threads >= 1`. `W_new = W_old_S + Delta_W_S` rounds once `f64 -> f32` (RNE) then once via `Dtype::store`. |
 
 ---
 
@@ -81,3 +84,65 @@ In strictly ascending token order $t = 0, \dots, T_{\text{chunk}} - 1$ and stric
    - GGUF 3-D `ffn_{gate,up,down,gate_up}_exps.weight` (`ne[2] == E`), 2-D `ffn_{gate,up,down,gate_up}_exps.bias` (`ne[1] == E`), 2-D `ffn_gate_inp.weight` (`ne[1] == E`), and 1-D `[E]` per-expert vectors (`ffn_gate_inp.bias`, `exp_probs_b`, `exp_probs_b.bias`, `exp_probs_b_vl`, `ffn_down_exps.scale`) are contiguous per expert along their outermost stored axis. Slicing copies `[e * (nbytes / E) .. (e + 1) * (nbytes / E)]` verbatim for each `e in keep_indices` without touching block-quantised bits (`Q4_0`..`Q6_K`, `IQ*`, `TQ*`, `MXFP4`, etc.).
    - NVFP4 expert tensors with `.scale` / `.input_scale` companions (`E2.12`), shared-expert slice attempts (`E2.11`), and unrecognized `*_exps*` tensors (`E2.10`) fail closed with `Error::Unsupported`.
    - HF Safetensors checkpoints slice axis 0 of fused 3-D expert tensors and `[E, ...]` router/scale tensors zero-copy, and drop + renumber `ModuleList` `experts.{0..K_keep-1}.*` in ascending `keep_indices` order.
+
+---
+
+## 5. Dense MLP Width Delta-Ridge Pruning (`width-ridge` & `reference::cholesky`)
+
+### 5.1 Pre-Flight Guards, Token Compaction & Rolling `BF16` `H_l`
+
+1. **Alignment, damping & sample-floor invariants:**
+   - Target width $|S| = \text{new\_d\_ff}$ satisfies $\text{new\_d\_ff} \bmod 256 = 0$ unconditionally across `BF16`, `F16`, and `F32` (`E3.3`), with $256 \le \text{new\_d\_ff} \le d_{\text{ff}}$ (`E3.4`, `E3.5`; `--prune-ratio F` with $0 < F < 1$ computes $\lfloor d_{\text{ff}}(1 - F)/256 \rfloor \times 256$).
+   - Relative damping parameter $\lambda_0$ must be finite and in $[0.01, 0.10]$ (`E3.6`, default $0.05$).
+   - Calibration text is pre-filtered via §2.1 into $N_{\text{eff}}$ valid (non-BOS, non-EOS, non-PAD, non-template) tokens in ascending document order, enforcing exact integer sample floor $2 N_{\text{eff}} \ge 5 |S|$ (`E3.7`) before allocating $H_l$, $G_{SS}$, or $\text{RHS}$.
+   - Microbatches use $B = 512$ with an **unpadded** final partial microbatch $B' = N_{\text{eff}} \bmod 512$ ($1 \le B' < 512$ when $N_{\text{eff}} \bmod 512 \ne 0$). Zero-padding and `Z * 0.0` masking are forbidden so negative activations never produce `-0.0` sign flips.
+
+2. **Deterministic preflight strip selection (`S_strip`):**
+   - `S_strip` is selected deterministically up front from $\{1024, 512, 256, 128, 64\}$ to fit the device single-buffer allocation ceiling and preflight scratch budget (emitting one `stderr` note if reduced below `1024`, and failing closed with `E3.14` below `64`). Mid-run GPU OOM retry is prohibited.
+   - Because T2 `Prim::Matmul` (`matmul_f32`) defines every output element $(i, j)$ via `reference::linalg::dot_chain` over $t = 0, \dots, b - 1$ independently of strip height $M$ and width $N$, every `S_strip` $\in \{64, 128, 256, 512, 1024\}$ produces **0-ULP bit-identical** lower-triangle Gram and RHS values.
+
+3. **Token-norm boundary (`--token-weight none|post-norm`):**
+   - Let $z_t \in \mathbb{R}^{d_{\text{ff}}}$ be the `f32`-widened post-gating intermediate activation (`SwiGLU`, Gemma 4 `tanh`-`GeGLU`, or Nemotron-H `relu_sq`) under `ExecMode::Exact`.
+   - With `--token-weight none`, $z'_t = z_t$.
+   - With `--token-weight post-norm`, let $y_t \in \mathbb{R}^{d_{\text{model}}}$ be the `f32`-widened layer dense MLP output **before** any post-feedforward RMSNorm (`post_ffw_norm` / `post_feedforward_layernorm` on Gemma 4 and Muse-Glimmer). Under T2 ops:
+     $$\text{rms}(y_t) = \text{sqrt}\!\left(\text{mean}_{m < d_{\text{model}}}(y_{t,m}^2)\right), \qquad z'_t = z_t \cdot \frac{1.0_{\text{f32}}}{\text{rms}(y_t) + 10^{-6}_{\text{f32}}}$$
+
+### 5.2 Pass 1 (T0 Diagonal Saliency) & Pass 2 (T2 Strip Gram/RHS $\to$ T0 `f64`)
+
+1. **Pass 1 (T0 host `f64` diagonal saliency):**
+   In strictly ascending token order $t = 0, \dots, N_{\text{eff}} - 1$ and row order $m = 0, \dots, d_{\text{model}} - 1$ (from $+0.0_{\text{f64}}$, separate `*` then `+`):
+   $$E_k = \frac{\sum_{t=0}^{N_{\text{eff}}-1} (\text{f64}(z'_{t,k}) \times \text{f64}(z'_{t,k}))}{\text{f64}(N_{\text{eff}})}, \qquad w^2_k = \sum_{m=0}^{d_{\text{model}}-1} (\text{f64}(W_{\text{down}}[m, k]) \times \text{f64}(W_{\text{down}}[m, k])), \qquad \text{score}_k = E_k \times w^2_k$$
+   Columns $k \in \{0, \dots, d_{\text{ff}} - 1\}$ are ranked by `scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))`; the top $|S|$ kept indices $S$ and remaining $|P| = d_{\text{ff}} - |S|$ pruned indices $P$ are each sorted into strictly ascending column order.
+
+2. **Pass 2 (T2 `matmul_f32` microbatch $\to$ T0 host `f64` accumulation):**
+   - On each microbatch $c$ of $b$ tokens in ascending document order, `Z_ST` (`[|S|, b]` `F32`) and `Z_PT` (`[|P|, b]` `F32`) are gathered via `try_take_rows`.
+   - For each strip $[r_0, r_1)$ of height $\le S_{\text{strip}}$, `A_strip = Z_ST[r0..r1, :]` and `B_cols = Z_ST[0..r1, :]^T` are zero-copy views evaluated with `try_matmul_f32` (`[r1 - r0, r1]` `F32`); when $|P| > 0$, `R = Z_PT^T @ W_old_P^T` (`[b, d_model]` `F32`) and `A_strip @ R` (`[r1 - r0, d_model]` `F32`) run with `try_matmul_f32`.
+   - Lower-triangle entries $(i \ge j)$ accumulate in ascending microbatch order from $+0.0_{\text{f64}}$ into `PackedTileCholesky` (`NB = 64`, $32\text{ KiB}$ per tile; upper-triangle and ragged-tail padding remain untouched at $+0.0_{\text{f64}}$), and RHS accumulates into row-major `[d_model, |S|]` `f64`.
+   - Host-only `accumulate_delta_ridge_microbatch_f32_to_f64` accumulates `G[i, j] += f64(z_s[t, i]) * f64(z_s[t, j])` and `r_target[t, m] = sum_{p < |P|} f64(w_old_p[m, p]) * f64(z_p[t, p])`, `RHS[m, s] += r_target[t, m] * f64(z_s[t, s])` in ascending $t, p$ order from $+0.0_{\text{f64}}$ (separate `*` then `+`).
+
+### 5.3 T0 `PackedTileCholesky` Running-Subtraction Contract (Ruling #11)
+
+All three T0 solver kernels in `reference::cholesky` (`rustymetal::prune_ridge`) use **in-place running subtraction** (separate `*` then `-`, zero FMA, `reference::ops::sqrt_f64` only):
+
+1. **Relative damping (`apply_relative_damping_t0`):**
+   - Sum diagonal in strictly ascending $k = 0, \dots, n - 1$ from $+0.0_{\text{f64}}$: $\text{tr} = \sum_{k=0}^{n-1} G[k, k]$.
+   - Refuse non-finite or $\le 0$ $\lambda_0$ or $\text{tr}$ (`CholeskyError::InvalidDamping`; `tr == 0.0` maps to `E3.12`).
+   - Compute $\lambda_{\text{eff}} = \lambda_0 \times (\text{tr} \,/\, \text{f64}(n))$ (never $(\lambda_0 \times \text{tr}) \,/\, n$) and add $A[k, k] \leftarrow G[k, k] + \lambda_{\text{eff}}$.
+
+2. **Blocked right-looking Cholesky factorization (`factorize_t0`):**
+   - Equivalent at `0 ULP` to the scalar sequence for every $0 \le j \le i < n$:
+     $$s \leftarrow A[i, j]; \quad \text{for } p = 0, \dots, j - 1: \; s \leftarrow s - (L[i, p] \times L[j, p])$$
+     with $L[j, j] = \text{sqrt\_f64}(s)$ (failing closed before `sqrt_f64` with exact global `CholeskyError::NotPositiveDefinite { index: j, diag: s }` whenever $\neg\text{is\_finite}(s) \lor s \le 0.0$, `E3.10`) and $L[i, j] = s \,/\, L[j, j]$ for $i > j$.
+   - `update_trailing_tile_t0` unrolls 4 columns (`acc0..acc3`, ascending $p = 0, \dots, k_b - 1$, separate `*` then `-`, zero `fmla`/`fmadd`/`fnmsub`) with a scalar `c < c_lim` tail leaving ragged-tail padding and upper-triangle slots at $+0.0_{\text{f64}}$, so `raw_tiles()` is `.to_bits()`-identical across all `n_threads >= 1`.
+
+3. **In-place multi-RHS forward & hoisted backward TRSM (`solve_rhs_rows_in_place_t0`):**
+   - Solves $L (L^T X^T) = \text{RHS}^T$ directly in-place on row-major `rhs` `[d_model, n]` in row blocks of $R_{\text{BLK}} \in 1..=32$ (`DEFAULT_R_BLK = 32`, `E3.15`), parallelized across disjoint row chunks (`eff_threads = n_threads.max(1).min(n_rhs_rows.max(1))`).
+   - **Forward TRSM ($L z = b$, strictly ascending $p = 0, \dots, i - 1$):**
+     $$s \leftarrow b[\text{row}, i]; \quad \text{for } p = 0, \dots, i - 1: \; s \leftarrow s - (L[i, p] \times z[\text{row}, p]); \quad z[\text{row}, i] \leftarrow s \,/\, L[i, i]$$
+   - **Backward TRSM ($L^T x = z$, strictly descending $p = n - 1, \dots, i + 1$):**
+     $$s \leftarrow z[\text{row}, i]; \quad \text{for } p = n - 1 \text{ down to } i + 1: \; s \leftarrow s - (L[p, i] \times x[\text{row}, p]); \quad x[\text{row}, i] \leftarrow s \,/\, L[i, i]$$
+     Hoisted `solve_row_block_t0` iterates `bi` descending $(n_t - 1) \dots (k + 1)$, `row` in $0..m$, `r2` descending $(r_b - 1) \dots 0$, and unit-stride inner `r` in $0..k_b$ (4-wide unrolled), followed by diagonal tile $(k, k)$ with `r` descending $(k_b - 1) \dots 0$ and `r2` descending $(k_b - 1) \dots (r + 1)$. This cuts $L$-tile DRAM reads by up to $32\times$ while remaining **0-ULP `.to_bits()`-identical** to the 5-line scalar reference across all `NB`, `R_BLK in 1..=32`, and `n_threads >= 1`.
+
+4. **Delta-Ridge write-back & rolling compensation:**
+   - For each $m < d_{\text{model}}$ and $s < |S|$ ($k = S[s]$): $w_{\text{new,f64}} = \text{f64}(W_{\text{old}}[m, k]) + \Delta W_S[m, s]$, narrowed via a single IEEE-754 RNE cast `w_f32 = w_new_f64 as f32` and stored via `Dtype::store(w_f32)` (refusing any non-finite value pre- or post-narrowing with `E3.11`). Zero-excitation calibration columns ($z_{t, k} \equiv +0.0$) yield $\Delta W_S[m, s] \equiv +0.0_{\text{f64}}$ (`0x0000_0000_0000_0000`) and preserve $W_{\text{old}}[m, k]$ bit-for-bit.
+   - `gate` / `up` rows (and optional `[d_ff]` biases) gather kept rows $S$ raw-byte verbatim; `H_l` updates in-place per `B = 512` microbatch through the pruned MLP before calibrating layer $l + 1$.

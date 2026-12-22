@@ -10,9 +10,19 @@
 //!   calibration accumulator (`rustymetal prune reap-collect`).
 //! - [`reap_slice`]: zero-dequant raw-byte GGUF & HF Safetensors MoE slicer
 //!   (`rustymetal prune reap-slice`).
+//! - [`width_ridge`]: Exact-tier (`ExecMode::Exact`) dense MLP intermediate-width Delta-Ridge
+//!   pruner with rolling `BF16` sequential error compensation and zero-`unsafe` T0
+//!   [`prune_ridge::PackedTileCholesky`] (`rustymetal prune width-ridge`).
 
+pub use reference::cholesky as prune_ridge;
 pub mod reap;
 pub mod reap_collect;
 pub mod reap_slice;
 pub mod safetensors_stream;
 pub mod strip_vision;
+pub mod width_ridge;
+mod width_ridge_arch;
+mod width_ridge_inspect;
+mod width_ridge_io;
+mod width_ridge_pass;
+mod width_ridge_solve;

@@ -489,13 +489,13 @@ fn prune_and_hf_to_gguf_cli_help_usage_and_refusals_e1_1_to_e1_10_and_sigbus() {
 
     let (code, out, err) = run_code(&["prune", "--help"]);
     assert_eq!(code, Some(0));
-    assert!(out.contains("strip-vision") && out.contains("reap-collect") && out.contains("reap-slice") && err.is_empty());
+    assert!(out.contains("strip-vision") && out.contains("reap-collect") && out.contains("reap-slice") && out.contains("width-ridge") && err.is_empty());
 
     let (code, out, err) = run_code(&["hf-to-gguf", "--help"]);
     assert_eq!(code, Some(0));
     assert!(out.contains("--text-only") && out.contains("--outtype") && err.is_empty());
 
-    for bad_sub in ["bogus", "width-ridge"] {
+    for bad_sub in ["bogus", "nope"] {
         let (code, _, err) = run_code(&["prune", bad_sub]);
         assert_eq!(code, Some(2), "prune {bad_sub}: {err}");
         assert!(
@@ -504,7 +504,7 @@ fn prune_and_hf_to_gguf_cli_help_usage_and_refusals_e1_1_to_e1_10_and_sigbus() {
         );
     }
 
-    for help_sub in ["reap-collect", "reap-slice"] {
+    for help_sub in ["reap-collect", "reap-slice", "width-ridge"] {
         let (code, out, err) = run_code(&["prune", help_sub, "--help"]);
         assert_eq!(code, Some(0), "{help_sub} --help: {err}");
         assert!(out.contains(help_sub) && err.is_empty());
@@ -766,5 +766,26 @@ fn prune_and_hf_to_gguf_cli_help_usage_and_refusals_e1_1_to_e1_10_and_sigbus() {
         let p = work.join(fname);
         std::fs::write(&p, body).unwrap();
         check_reap_err(&p, needle);
+    }
+
+    // Slice 3 width-ridge CLI parse (exit 2) & pre-load runtime refusals E3.3/E3.6/E3.9 (exit 1).
+    for bad_wr in [
+        &["prune", "width-ridge"][..],
+        &["prune", "width-ridge", "--input", "/tmp/i", "--output", "/tmp/o", "--calib", "/tmp/c"],
+        &["prune", "width-ridge", "--input", "/tmp/i", "--output", "/tmp/o", "--calib", "/tmp/c", "--prune-ratio", "1.0"],
+        &["prune", "width-ridge", "--input", "/tmp/i", "--output", "/tmp/o", "--calib", "/tmp/c", "--keep-d-ff", "256", "--threads", "0"],
+    ] {
+        let (code, _, err) = run_code(bad_wr);
+        assert_eq!(code, Some(2), "{bad_wr:?}: {err}");
+        assert!(err.contains("usage: prune width-ridge --input <gguf|hf-dir> --output <out> --calib <file.txt> (--keep-d-ff N | --prune-ratio F)"), "{err}");
+    }
+    for (args, needle) in [
+        (&["prune", "width-ridge", "--input", MISSING, "--output", "/tmp/o", "--calib", MISSING, "--keep-d-ff", "300"][..], "width-ridge: --keep-d-ff 300 is not a multiple of 256"),
+        (&["prune", "width-ridge", "--input", MISSING, "--output", "/tmp/o", "--calib", MISSING, "--keep-d-ff", "256", "--lambda0", "0.2"], "width-ridge: --lambda0 0.2 is outside [0.01, 0.10]"),
+        (&["prune", "width-ridge", "--input", MISSING, "--output", "/tmp/o", "--calib", MISSING, "--keep-d-ff", "256", "--prune-ratio", "0.5"], "width-ridge: --keep-d-ff and --prune-ratio cannot be combined"),
+    ] {
+        let (code, _, err) = run_code(args);
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(err.contains(needle), "expected {needle:?} in {err:?}");
     }
 }

@@ -369,4 +369,50 @@ rustymetal prune reap-slice --input <gguf|hf-dir> --reap <reap.json> --output <o
 | `reap-slice --criterion <CRIT>` | `reap-mean` | `reap-mean`, `reap-mass` | `reap-mean = wsum[e] / max(fire[e], 1)`; `reap-mass = wsum[e] / max(token_passes, 1)` (`E2.16` refuses non-finite scores; ties broken by ascending expert ID). |
 | `reap-slice --top-k <K>` | Model `top_k` | `1..=max_k` | Optional override for `{arch}.expert_used_count` / `num_experts_per_tok` (`max_k = min(keep_experts, (keep_experts / n_group) * topk_group)` when `n_group > 1`, `E2.8`). |
 
+### 8.4 `rustymetal prune width-ridge` CLI & `rustymetal::prune_ridge` API reference
+
+Dense MLP intermediate-width pruning ([FP_CONTRACT_PRUNE.md](FP_CONTRACT_PRUNE.md) §5) ranks intermediate channels via **T0** host `f64` diagonal output-energy saliency, accumulates strip-triangular **T2** (`ExecMode::Exact`, `Prim::Matmul`) `f32 -> f64` Gram and pruned-residual RHS matrices across `B = 512` unpadded microbatches, solves scale-invariant Delta Ridge $(G_{SS} + \lambda_{\text{eff}} I)\,\Delta W_S^T = Z_S^T (Z_P W_{\text{old},P}^T)$ in-place via zero-`unsafe` **T0** `PackedTileCholesky` (`NB = 64`, `R_BLK = 32`), updates a rolling `BF16` hidden-state buffer `H_l` layer-by-layer through each newly pruned MLP, and streams atomic GGUF or HF Safetensors checkpoints (`BF16`/`F16`/`F32`, emitting `W2.1` on completion).
+
+```sh
+# 1. Inspect resolved 256-aligned target width without loading weights or writing files
+rustymetal prune width-ridge --input <gguf|hf-dir> --output <out> --calib <file.txt> \
+  --prune-ratio 0.20 --dry-run
+
+# 2. Prune dense MLP intermediate width by 20% with bounded Metal pool & peak-memory tracing
+rustymetal prune width-ridge --input <gguf|hf-dir> --output <out> --calib <file.txt> \
+  (--keep-d-ff N | --prune-ratio F) [--lambda0 0.05] [--token-weight none|post-norm] \
+  [--low-mem] [--threads N] [--trace-peak-mem] [--dry-run] [--cpu]
+```
+
+| Parameter | Default | Accepted Values | Guidance |
+|---|---|---|---|
+| `--input <PATH>` | *(required)* | `.gguf` or HF dir | Dense float (`BF16`/`F16`/`F32`) checkpoint with uniform dense MLP widths (`E3.2`, `E3.8`; refuses array `{arch}.feed_forward_length` outside `nemotron_h`, `E3.1`). |
+| `--output <PATH>` | *(required)* | `.gguf` or new dir | Atomic output GGUF (`ReplacingFile`, preserving `general.alignment`) or new HF directory (`safetensors_stream`); refuses input-as-output (SIGBUS guard). |
+| `--calib <FILE>` | *(required)* | UTF-8 `.txt` | Calibration corpus; pre-filtered valid tokens must satisfy `2 * N_eff >= 5 * new_d_ff` (`N_eff >= 2.5 * |S|`, `E3.7`). |
+| `--keep-d-ff <N>` | *(mutually excl.)* | Multiple of `256` in `256..=d_ff` | Explicit kept intermediate width (`E3.3` enforces `% 256 == 0`; `E3.4` enforces `256..=d_ff`; `E3.9` refuses combining with `--prune-ratio`). |
+| `--prune-ratio <F>` | *(mutually excl.)* | `0 < F < 1` | Computes `new_d_ff = floor(d_ff * (1 - F) / 256) * 256` (`E3.5` refuses results `< 256`). |
+| `--lambda0 <F>` | `0.05` | Finite `[0.01, 0.10]` | Scale-invariant relative ridge damping $\lambda_{\text{eff}} = \lambda_0 \cdot (\text{tr}(G_{SS}) / |S|)$ (`E3.6`, `E3.10`, `E3.12`). |
+| `--token-weight <MODE>` | `none` | `none`, `post-norm` | `post-norm` scales each token by $1 / (\text{rms}(y_t) + 10^{-6})$ using `f32` MLP output $y_t$ before post-FFN norm. |
+| `--low-mem` | Off | Flag | Caps idle Metal buffer pool at `256 MiB` and releases completed decoder layers progressively. |
+| `--threads <N>` | Available CPUs | `usize >= 1` | Worker threads for T0 `PackedTileCholesky` factorization and multi-RHS solve (`0-ULP` identical across all `N >= 1`). |
+| `--trace-peak-mem` | Off | Flag | Samples `MTLDevice::currentAllocatedSize` and `vm_statistics` via `PeakMemTracer` and prints summary on `stderr`. |
+| `--dry-run` | Off | Flag | Validates headers and target width, prints `{"keep":new_d_ff,"dropped":d_ff-new_d_ff,"layers":n}`, and writes nothing. |
+| `--cpu` | Off (`Gpu`) | Flag | Runs T2 forward/Gram on the pure-Rust CPU reference stream (`0-ULP` identical output to `Gpu`). |
+
+```rust
+use reference::ops::sqrt_f64;
+use rustymetal::prune_ridge::{
+    CholeskyError, NB, PackedTileCholesky, accumulate_delta_ridge_microbatch_f32_to_f64,
+};
+
+let mut gram = PackedTileCholesky::new_zeroed(n_s);
+let mut rhs = vec![0.0_f64; d_model * n_s];
+accumulate_delta_ridge_microbatch_f32_to_f64(
+    &mut gram, &mut rhs, &z_s, &z_p, &w_old_p, b_tokens, d_model, n_p,
+)?;
+let _lambda_eff = gram.apply_relative_damping_t0(0.05)?;
+gram.factorize_t0(8, sqrt_f64)?;
+gram.solve_rhs_rows_in_place_t0(&mut rhs, d_model, 8)?; // rhs now holds Delta_W_S [d_model, n_s]
+```
+
 ---
