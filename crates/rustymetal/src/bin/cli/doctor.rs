@@ -153,7 +153,7 @@ fn is_secondary_gguf_shard(file_name: &str) -> bool {
     matches!(head[dash + 1..].parse::<u32>(), Ok(n) if n > 1)
 }
 
-fn gguf_file_type_name(ft: u64) -> Option<&'static str> {
+pub(crate) fn gguf_file_type_name(ft: u64) -> Option<&'static str> {
     match ft {
         0 => Some("F32"),
         1 => Some("F16"),

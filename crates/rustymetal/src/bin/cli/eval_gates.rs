@@ -13,12 +13,14 @@ use rustymetal::serve::stream::{TokenStreamDecoder, default_stop_token_ids};
 use rustymetal::serve::tools::{ParsedToolCall, ToolChoice, ToolDef, ToolFamily, ToolStreamParser};
 use rustymetal::sha256::sha256_hex;
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::ExecMode;
+use rustymetal::{AttnImpl, ExecMode, MatmulImpl};
 use std::time::Instant;
 
 pub const EVAL_SUITE_VERSION: &str = "eval-v1";
 pub const EVAL_PREIMAGE_HEADER: &str = "rustymetal-eval-v1\n";
 pub const REQUIRED_GATES: [&str; 4] = ["code", "math", "niah", "tool_call"];
+/// Fixed UTC timestamp (`2026-01-01T00:00:00Z`) pinned for Jinja `strftime_now(...)` in `eval-v1`.
+pub const EVAL_FIXED_NOW_UNIX_SECS: i64 = 1_767_225_600;
 
 pub const NIAH_NEEDLE: &str = "7391-OMEGA";
 
@@ -67,6 +69,19 @@ pub struct EvalSummary {
 /// Fail closed if `mode` is not `ExecMode::Exact`.
 pub fn ensure_exact_mode(mode: ExecMode) -> Result<(), String> {
     if mode != ExecMode::Exact {
+        return Err("bench: eval-v1 requires ExecMode::Exact".into());
+    }
+    Ok(())
+}
+
+/// Fail closed unless execution, attention, and matmul modes are all strictly `Exact`.
+pub fn ensure_exact_execution(
+    exec_mode: ExecMode,
+    attn_impl: AttnImpl,
+    matmul_impl: MatmulImpl,
+) -> Result<(), String> {
+    ensure_exact_mode(exec_mode)?;
+    if attn_impl != AttnImpl::Exact || matmul_impl != MatmulImpl::Exact {
         return Err("bench: eval-v1 requires ExecMode::Exact".into());
     }
     Ok(())
@@ -454,10 +469,16 @@ pub fn run_eval_v1(
     tok: &Tokenizer,
     ctx_len: usize,
 ) -> Result<EvalSummary, String> {
-    ensure_exact_mode(model.exec_mode)?;
+    ensure_exact_execution(model.exec_mode, model.attn_impl, model.matmul_impl)?;
 
-    let render = ChatRenderConfig::build(tok, model.qwen4.is_some(), true, None, None)
+    let mut render = ChatRenderConfig::build(tok, model.qwen4.is_some(), true, None, None)
         .map_err(|e| format!("bench: eval-v1 chat render setup failed: {e}"))?;
+    render.default_template = render
+        .default_template
+        .map(|t| t.with_fixed_now_unix_secs(EVAL_FIXED_NOW_UNIX_SECS));
+    render.tool_use_template = render
+        .tool_use_template
+        .map(|t| t.with_fixed_now_unix_secs(EVAL_FIXED_NOW_UNIX_SECS));
     let family = ToolFamily::detect(tok, model.qwen4.is_some());
     let stop_ids = default_stop_token_ids(tok);
 
@@ -531,10 +552,9 @@ pub fn run_eval_v1(
             true,
         )
         .map_err(|e| format!("bench: eval-v1 gate tool_call encode failed: {e}"))?;
-    let (tool_ids, tool_txt, tool_toks, tool_ms, tool_sha) =
+    let (tool_ids, _tool_txt, tool_toks, tool_ms, tool_sha) =
         run_single_gate(model, tok, &tool_enc.tokens, &stop_ids, TOOL_CALL_MAX_TOKENS)?;
-    let tool_stream_txt = decode_with_tool_tags(tok, &tool_ids, tool_enc.protocol, family)
-        .unwrap_or(tool_txt);
+    let tool_stream_txt = decode_with_tool_tags(tok, &tool_ids, tool_enc.protocol, family)?;
     gates.push(EvalGateResult {
         gate_id: "tool_call".into(),
         suite_version: EVAL_SUITE_VERSION.into(),
@@ -554,4 +574,30 @@ pub fn run_eval_v1(
         eval_sha256,
         gates,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_v1_refuses_flash_attention_and_non_exact_matmul() {
+        let want = Err("bench: eval-v1 requires ExecMode::Exact".into());
+        assert_eq!(
+            ensure_exact_execution(ExecMode::Exact, AttnImpl::Flash, MatmulImpl::Exact),
+            want
+        );
+        assert_eq!(
+            ensure_exact_execution(ExecMode::Exact, AttnImpl::Exact, MatmulImpl::SplitK),
+            want
+        );
+        assert_eq!(
+            ensure_exact_execution(ExecMode::Fast, AttnImpl::Exact, MatmulImpl::Exact),
+            want
+        );
+        assert_eq!(
+            ensure_exact_execution(ExecMode::Exact, AttnImpl::Exact, MatmulImpl::Exact),
+            Ok(())
+        );
+    }
 }

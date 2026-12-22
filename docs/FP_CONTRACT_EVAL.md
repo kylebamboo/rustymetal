@@ -16,9 +16,9 @@ Rust <-> Python golden vectors for `rustymetal bench --eval [--share]` and `site
      Passing `--exact` or `--t2` runs timing in `ExecMode::Exact` (Tier T2 `0-ULP GPU == CPU`).
      The timing execution mode is recorded in `engine.exec_mode` (`"fast"`, `"exact"`, or `"t2"`).
    - **All 4 `eval-v1` correctness gates MUST ALWAYS run in `ExecMode::Exact`** (Tier T2 `0-ULP GPU == CPU`,
-     `MatmulImpl::Exact`), strictly sequential (`batch = 1`, `tq = 1`, `mtp = 0`, no speculative decoding,
-     fresh `KvCache` per gate).
-   - `eval_gates::run_eval_v1` refuses any non-`Exact` execution mode fail-closed with:
+     `AttnImpl::Exact`, `MatmulImpl::Exact`), strictly sequential (`batch = 1`, `tq = 1`, `mtp = 0`,
+     no speculative decoding, fresh unquantized `KvCache` per gate).
+   - `eval_gates::run_eval_v1` refuses any non-`Exact` execution, attention, or matmul mode fail-closed with:
      ```text
      bench: eval-v1 requires ExecMode::Exact
      ```
@@ -41,6 +41,10 @@ Rust <-> Python golden vectors for `rustymetal bench --eval [--share]` and `site
      environment interpolation.
    - `ChatRenderConfig::build(tok, model.qwen4.is_some(), true, None, None)` is constructed cleanly
      for the eval phase, ignoring any user `--chat-template-kwargs`.
+   - Any Jinja `strftime_now(...)` calls inside model chat templates (e.g. gpt-oss / Muse templates)
+     are pinned to the fixed UTC timestamp `2026-01-01T00:00:00Z` (`1767225600` Unix seconds) via
+     `ChatTemplate::with_fixed_now_unix_secs(1_767_225_600)` so `output_sha256` and `eval_sha256`
+     never drift across calendar dates.
    - `enable_thinking = false` (`disable_thinking = true`) is forced on every gate request.
    - Stop condition is strictly token-level EOS/end-of-turn stop IDs (`serve::stream::default_stop_token_ids(tok)`)
      or reaching the gate's pinned `max_tokens`.
@@ -182,5 +186,7 @@ Mirrored verbatim between `site/leaderboard/test_lb_server.py` and `crates/rusty
   (same `git_sha`, model file, and pinned framing).
 - **`payload_sha256` canonical JSON:** **0 bytes / exact byte equality** after fixed-3dp IEEE-754
   round-half-to-even formatting (`-0.000 -> 0.000`).
-- **Consumer ScoreCard (`scorecard.rs`):** IEEE-754 `f64` matched 1:1 to `rustymetal.org/js/leaderboard.js?v=0.4.2`
+- **Consumer ScoreCard (`scorecard.rs`):** IEEE-754 `f64` pinned formula in
+  `crates/rustymetal/src/bin/cli/scorecard.rs` and [CLI_REFERENCE.md](CLI_REFERENCE.md) §9.5
+  (`Everyday <= 6.2 GB`, `Pro <= 25.0 GB`, `Ultra > 25.0 GB`, `1,000`-point geometric-mean baseline),
   with **0 integer score-point drift** and `<= 0.05` 1dp display agreement.

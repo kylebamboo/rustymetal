@@ -580,12 +580,30 @@ pub fn check_share_confirmation(is_tty: bool, assume_yes: bool) -> Result<bool, 
     Ok(false)
 }
 
+/// Pure MoE active-bytes formula (`docs/FP_CONTRACT_EVAL.md` §3.4):
+/// `dense_and_shared_bytes + (top_k / n_experts) * expert_bytes`, clamped to `1..=file_bytes`
+/// without header/padding rescaling.
+pub fn compute_moe_active_bytes(
+    dense_and_shared_bytes: u128,
+    expert_bytes: u128,
+    top_k: u64,
+    n_experts: u64,
+    file_bytes: u64,
+) -> u64 {
+    let cap = file_bytes.max(1);
+    if n_experts == 0 || top_k == 0 || top_k >= n_experts || expert_bytes == 0 {
+        return cap;
+    }
+    let active_tensors = dense_and_shared_bytes
+        .saturating_add(expert_bytes.saturating_mul(u128::from(top_k)) / u128::from(n_experts));
+    u64::try_from(active_tensors).unwrap_or(u64::MAX).clamp(1, cap)
+}
+
 /// Compute `model.active_bytes` (`<= file_bytes`) from GGUF header metadata.
 ///
 /// For dense models, returns `file_bytes`. For MoE models (`expert_count > 0` and
 /// `0 < expert_used_count < expert_count`), partitions tensor bytes into dense/shared vs
-/// routed expert tensors (`_exps.` / `_exp.`) and computes
-/// `dense_and_shared_bytes + (top_k / n_experts) * expert_bytes`.
+/// routed expert tensors (`_exps.` / `_exp.`) and evaluates [`compute_moe_active_bytes`].
 pub fn compute_gguf_active_bytes(gguf: &Gguf, file_bytes: u64) -> u64 {
     let file_bytes = file_bytes.max(1);
     let Some(arch) = gguf.get("general.architecture").and_then(|v| v.as_str()) else {
@@ -621,23 +639,20 @@ pub fn compute_gguf_active_bytes(gguf: &Gguf, file_bytes: u64) -> u64 {
             dense_bytes = dense_bytes.saturating_add(bytes);
         }
     }
-    if expert_bytes == 0 {
-        return file_bytes;
-    }
-    let active_tensors = dense_bytes
-        .saturating_add(expert_bytes.saturating_mul(u128::from(top_k)) / u128::from(n_experts));
-    let total_tensors = dense_bytes.saturating_add(expert_bytes).max(1);
-    let scaled = (active_tensors.saturating_mul(u128::from(file_bytes)) / total_tensors) as u64;
-    scaled.clamp(1, file_bytes)
+    compute_moe_active_bytes(dense_bytes, expert_bytes, top_k, n_experts, file_bytes)
 }
 
 /// Build hardened `/usr/bin/curl` argv for submitting a signed JSON payload to `rustymetal.org`.
 pub fn build_share_curl_args(url: &str) -> Result<Vec<String>, ShareError> {
-    let validated = curl::validate_https_url(url, SHARE_ALLOWLIST)
-        .map_err(|e| ShareError::Usage(format!("bench: {}", e.message())))?;
+    let validated = curl::validate_https_url(url, SHARE_ALLOWLIST).map_err(|e| {
+        let msg = e.message().strip_prefix("models pull: ").unwrap_or(e.message());
+        ShareError::Usage(format!("bench: {msg}"))
+    })?;
     let mut args: Vec<String> = curl::base_curl_args().into_iter().map(String::from).collect();
     args.retain(|a| a != "--fail");
     args.extend([
+        "--max-time".into(),
+        "30".into(),
         "--request".into(),
         "POST".into(),
         "-H".into(),
@@ -690,4 +705,40 @@ pub fn submit_signed_payload(url: &str, wire_json: &str) -> Result<(u16, String)
         ))
     })?;
     Ok((status, body.trim().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moe_active_bytes_unscaled_with_header_gap_and_clamping() {
+        // Header + alignment padding gap: total_tensors = 49_000_000_000 < file_bytes = 52_000_000_000.
+        // Unscaled contract sum: 1_000_000_000 + (8 / 128) * 48_000_000_000 = 4_000_000_000 exact.
+        let active = compute_moe_active_bytes(1_000_000_000, 48_000_000_000, 8, 128, 52_000_000_000);
+        assert_eq!(active, 4_000_000_000);
+        // Clamp upper bound to `file_bytes` when tensor sum exceeds file_bytes.
+        assert_eq!(compute_moe_active_bytes(900, 800, 2, 4, 1_000), 1_000);
+        // Clamp lower bound to 1 when dense == 0 and integer division yields 0.
+        assert_eq!(compute_moe_active_bytes(0, 4, 1, 8, 1_000), 1);
+        // Dense / invalid expert params fall back to `file_bytes`.
+        assert_eq!(compute_moe_active_bytes(500, 0, 2, 8, 1_000), 1_000);
+        assert_eq!(compute_moe_active_bytes(500, 500, 8, 8, 1_000), 1_000);
+    }
+
+    #[test]
+    fn share_curl_args_strips_models_pull_prefix_and_sets_max_time() {
+        let args = match build_share_curl_args(DEFAULT_SHARE_URL) {
+            Ok(a) => a,
+            Err(e) => panic!("unexpected err: {e:?}"),
+        };
+        assert!(args.windows(2).any(|w| w == ["--max-time", "30"]));
+        let err = build_share_curl_args("https://evil.example/api/v1/leaderboard");
+        assert_eq!(
+            err,
+            Err(ShareError::Usage(
+                "bench: REFUSED: host 'evil.example' is not in the HTTPS allowlist".into()
+            ))
+        );
+    }
 }

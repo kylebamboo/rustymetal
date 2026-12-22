@@ -16,7 +16,7 @@ pub enum BuiltinFn {
     Range,
     Namespace,
     RaiseException,
-    StrftimeNow,
+    StrftimeNow(Option<i64>),
     Dict,
     LoopCycle(usize),
 }

@@ -506,17 +506,21 @@ Consumer ScoreCard (`PublicScoreCard` + `FeelTier`), Apple Silicon throughput te
 
 ```sh
 rustymetal bench <model> [--ctx <N>] [--pp <N>] [--steps <N>] [--exact|--t2] [--cpu] \
-  [--attn exact|flash] [--kv-quant none|q8|q4] [--offload auto|none|engram|moe|layer] \
+  [--attn exact|flash] [--kv-quant none|q8|q4] [--kv-dtype default|bf16|f16|f32] \
+  [--offload auto|none|engram|moe|layer] [--models-dir <DIR>] \
   [--eval] [--share [--dry-run] [--yes]] [--json | --markdown]
 ```
 
 | Flag | Default | Guidance |
 |---|---|---|
 | `<model>` / `-m`, `--model` | Config `default_model` | Local path, filename, stem, or catalog slug. |
+| `--models-dir <DIR>` | Config / `RUSTYMETAL_MODELS_DIR` / `$HOME/models` | Override the local models directory searched when resolving `<model>` by name or slug. |
 | `--ctx`, `--ctx-size <N>` | `8192` | Context length; pass `32768` to run 32K long-context decode (`Full` ScoreCard stamina mode; otherwise `Quick` mode with `Long-Project Stamina: N/A (quick mode — run with --ctx 32768)`). |
 | `--pp <N>`, `--steps <N>` | `512`, `64` | Prefill prompt token count and sequential decode steps. |
 | `--exact`, `--t2`, `--cpu` | Off (`Fast` timing) | Run timing phase in `ExecMode::Exact` (`--cpu` implies `--exact`). Recorded in `engine.exec_mode`. |
-| `--eval` | Off | Run all 4 `eval-v1` gates (`code`, `math`, `niah`, `tool_call`) strictly in `ExecMode::Exact`, sequential (`batch=1, tq=1, mtp=0`), neutral greedy sampling (`temperature=0, seed=0, enable_thinking=false`). Fails closed if `niah` exceeds `--ctx`. |
+| `--attn exact\|flash`, `--kv-quant none\|q8\|q4`, `--kv-dtype default\|bf16\|f16\|f32` | `exact`, `none`, `default` | Timing-phase attention kernel, KV quantisation, and KV store dtype (eval phase always resets to `ExecMode::Exact` + `AttnImpl::Exact` + `MatmulImpl::Exact` + fresh unquantized cache). |
+| `--offload auto\|none\|engram\|moe\|layer` | `auto` | Local NVMe SSD offload mode (also accepts `--mem-budget-mib`, `--moe-cache-mib`, `--pin-moe-layers`, `--ple`, `--engram`; validated upfront against `--cpu` via `offload::cli::validate_cli_combinations`, local-only and never sent to `rustymetal-lb-v1`). |
+| `--eval` | Off | Run all 4 `eval-v1` gates (`code`, `math`, `niah`, `tool_call`) strictly in `ExecMode::Exact` + `AttnImpl::Exact` + `MatmulImpl::Exact`, sequential (`batch=1, tq=1, mtp=0`), neutral greedy sampling (`temperature=0, seed=0, enable_thinking=false`, `strftime_now` pinned to `2026-01-01T00:00:00Z`). Fails closed if `niah` exceeds `--ctx`. |
 | `--share` | Off (zero network I/O) | Requires `--eval`. Runs client zero-PII self-check (`bench: refused to share: PII rule "<r>" matched field "<f>"`, exit `1`), prompts TTY `[y/N]` (non-TTY without `--yes` exits `2`: `bench: --share requires interactive confirmation or explicit --yes`), and submits canonical `rustymetal-lb-v1` JSON to `https://rustymetal.org/api/v1/leaderboard` via hardened `/usr/bin/curl`. |
 | `--dry-run`, `--yes` | Off | `--dry-run` prints canonical `rustymetal-lb-v1` wire JSON with zero network I/O; `--yes` confirms `--share` non-interactively. |
 | `--json`, `--markdown` | Terminal ScoreCard-first | `--json` emits a sibling `"scorecard"` (`"scorecard_version":"scorecard-v1"`) alongside local telemetry (never included in `rustymetal-lb-v1` or `payload_sha256`). `--markdown` prints the ScoreCard table first, then raw telemetry. |
