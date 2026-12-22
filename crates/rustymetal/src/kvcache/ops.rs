@@ -16,7 +16,10 @@ impl Array {
         let nd = self.ndim();
         let d = if nd == 0 { 0 } else { self.shape()[nd - 1] };
         quant.check(d).map_err(|e| invalid(format!("kv_quantize: {e}")))?;
-        u32_of(self.size() / d * (d / quant.group as usize), "kv_quantize groups")?;
+        let Some((_, group)) = quant.affine_params() else {
+            return Err(Error::Unsupported(format!("kv_quantize: {quant:?} requires TQ4 SoA ops")));
+        };
+        u32_of(self.size() / d * (d / group as usize), "kv_quantize groups")?;
         let mut shape = self.shape().to_vec();
         shape[nd - 1] = quant.row_words(d, self.dtype());
         Array::op(Prim::KvQuantize(quant), Dtype::U32, shape, self.device(), vec![self.try_contiguous()?])

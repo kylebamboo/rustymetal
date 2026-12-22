@@ -226,8 +226,8 @@ fn configs_estimates_and_bad_inputs() {
         KvCacheConfig { window: Some(0), ..Default::default() },
         KvCacheConfig { sinks: 2, ..Default::default() },
         KvCacheConfig { prefill_chunk: Some(0), ..Default::default() },
-        KvCacheConfig { quant: Some(KvQuant { bits: 3, group: 64 }), ..Default::default() },
-        KvCacheConfig { quant: Some(KvQuant { bits: 8, group: 128 }), ..Default::default() },
+        KvCacheConfig { quant: Some(KvQuant::affine(3, 64)), ..Default::default() },
+        KvCacheConfig { quant: Some(KvQuant::affine(8, 128)), ..Default::default() },
     ] {
         assert!(m.new_cache_with(bad).is_err(), "{bad:?}");
     }

@@ -18,7 +18,7 @@ fn model_in_flash_cache_modes() {
     };
     let g = tiny_model(Device::Gpu);
     let cpu = tiny_model(Device::Cpu);
-    let q8 = |chunk| KvCacheConfig { quant: Some(KvQuant { bits: 8, group: 32 }), prefill_chunk: chunk, ..Default::default() };
+    let q8 = |chunk| KvCacheConfig { quant: Some(KvQuant::affine(8, 32)), prefill_chunk: chunk, ..Default::default() };
     // every config runs more tokens (160 or 300) than the largest split (128), so each split is
     // a real multi-call prefill
     for (cfg, n) in [(w(8, 2, 4), 160), (w(1, 1, 3), 160), (w(40, 3, 16), 300), (w(129, 33, 64), 300), (q8(None), 300), (q8(Some(16)), 160)] {
@@ -34,7 +34,7 @@ fn model_in_flash_cache_modes() {
     assert_eq!(run(&g, w(150, 60, 64), 200, Some(1)), full, "covering sinks + window != the full cache");
     // refused (in `KvCache::attend`, before any schedule runs): window + 8-bit; 4-bit in 1-, 4-
     // and 9-token calls, unchunked and in chunks of 4
-    let q4 = |chunk| KvCacheConfig { quant: Some(KvQuant { bits: 4, group: 32 }), prefill_chunk: chunk, ..Default::default() };
+    let q4 = |chunk| KvCacheConfig { quant: Some(KvQuant::affine(4, 32)), prefill_chunk: chunk, ..Default::default() };
     for (bad, why) in [(KvCacheConfig { window: Some(8), ..q8(Some(4)) }, "window"), (q4(None), "8-bit"), (q4(Some(4)), "8-bit")] {
         for n in [1, 4, 9] {
             let err = g.forward(&toks[..n], &mut g.new_cache_with(bad).unwrap(), true).unwrap_err();

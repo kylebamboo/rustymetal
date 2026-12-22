@@ -84,7 +84,7 @@ fn wide_flash_q8_is_flash_over_the_dequantised_rows() {
                 for dev in [Device::Gpu, Device::Cpu] {
                     let got = q8_flash(&c, group, &x, p0, tq, dev);
                     assert!(got == want, "{dev:?} != oracle: {c:?} G {group} p0 {p0} tq {tq}");
-                    let qz = KvQuant { bits: 8, group };
+                    let qz = KvQuant::affine(8, group);
                     let deq = |st: &[Vec<Vec<u32>>]| Array::try_kv_dequantize(&q8_store(st, dev), d, qz, dt).unwrap().try_slice(2, 0, p0 + tq).unwrap();
                     let q = Array::from_slice(&x.q, &[1, h, tq, d], dev).unwrap().astype(dt);
                     let then = Array::flash_attention(&q, &deq(&x.k), &deq(&x.v), scale_of(&c), AttnMask::Causal { offset: p0 as u32, window: 0 });

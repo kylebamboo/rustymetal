@@ -30,17 +30,18 @@ fn kv_params(q: &[usize], store: &Array, d: usize, offset: u32, layout: KvLayout
         scale,
         kv_hs: u32_of(kv_hs, "kv head stride")?,
         row_len: u32_of(ks[3], "kv row")?,
-        group: quant.map_or(0, |q| q.group),
+        group: quant.and_then(|q| q.affine_params()).map_or(0, |(_, g)| g),
         shift: 0,
         nu: 0,
     })
 }
 
-fn kind(quant: Option<KvQuant>) -> &'static str {
-    match quant.map(|q| q.bits) {
-        Some(8) => "_q8",
-        Some(_) => "_q4",
-        None => "",
+fn kind(quant: Option<KvQuant>) -> Result<&'static str> {
+    match quant {
+        Some(KvQuant::Affine { bits: 8, .. }) => Ok("_q8"),
+        Some(KvQuant::Affine { bits: 4, .. }) => Ok("_q4"),
+        Some(q) => Err(Error::Unsupported(format!("kvcache encode: {q:?} is not supported by affine KV kernels"))),
+        None => Ok(""),
     }
 }
 
@@ -58,26 +59,32 @@ pub(crate) fn encode_gpu(
     let dt = node.dtype();
     match prim {
         Prim::KvQuantize(qz) => {
+            let Some((bits, group)) = qz.affine_params() else {
+                return Err(Error::Unsupported(format!("kv_quantize: {qz:?} is not supported by affine KV kernels")));
+            };
             let x = &inputs[0];
             let d = x.shape()[x.ndim() - 1];
             let rows = x.size() / d;
-            let groups = rows * (d / qz.group as usize);
-            enc.set_pipeline(&*ctx.pipeline(&format!("kv_quantize{}_{}", qz.bits, x.dtype().name()))?);
+            let groups = rows * (d / group as usize);
+            enc.set_pipeline(&*ctx.pipeline(&format!("kv_quantize{bits}_{}", x.dtype().name()))?);
             enc.set_buffer(0, ins[0].buffer(), x.offset() * x.dtype().size());
             enc.set_buffer(1, out.buffer(), 0);
             enc.set_value(2, u32_of(rows, "kv rows")?);
             enc.set_value(3, u32_of(d, "head dim")?);
-            enc.set_value(4, qz.group);
+            enc.set_value(4, group);
             enc.dispatch_threads(MTLSize::x(groups), MTLSize::x(THREADGROUP));
             Ok(1)
         }
         Prim::KvDequantize(qz) => {
+            let Some((bits, _)) = qz.affine_params() else {
+                return Err(Error::Unsupported(format!("kv_dequantize: {qz:?} is not supported by affine KV kernels")));
+            };
             let st = &inputs[0];
             let s = st.shape();
             let d = node.shape()[3];
             let mut p = kv_params(&[s[0], s[1], 1, d], st, d, 0, KvLayout::FULL, Some(qz), 0.0)?;
             p.tk = u32_of(s[2], "kv rows")?;
-            enc.set_pipeline(&*ctx.pipeline(&format!("kv_dequantize{}_{}", qz.bits, dt.name()))?);
+            enc.set_pipeline(&*ctx.pipeline(&format!("kv_dequantize{bits}_{}", dt.name()))?);
             enc.set_buffer(0, ins[0].buffer(), st.offset() * 4);
             enc.set_buffer(1, out.buffer(), 0);
             enc.set_bytes(2, &p.to_bytes());
@@ -115,7 +122,7 @@ pub(crate) fn encode_gpu(
             let sc = Arc::new(Storage::alloc(row_bytes * n)?); // n * row_bytes <= the cap
             let es = k.dtype().size();
             // a 16-bit store under f32: the mixed kernels (FP_CONTRACT_KV_DTYPE.md)
-            let kd = if quant.is_none() && k.dtype() != dt { format!("_kv{}", k.dtype().name()) } else { kind(quant).to_string() };
+            let kd = if quant.is_none() && k.dtype() != dt { format!("_kv{}", k.dtype().name()) } else { kind(quant)?.to_string() };
             let (scores, softmax, pv) = (
                 ctx.pipeline(&format!("kv_scores{kd}_{}", dt.name()))?,
                 ctx.pipeline(&format!("kv_softmax_{}", dt.name()))?,

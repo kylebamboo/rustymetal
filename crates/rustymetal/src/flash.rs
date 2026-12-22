@@ -365,7 +365,8 @@ pub(crate) fn encode_gpu(
 /// window (+ sinks) cache unquantised, the full cache 8-bit quantised.
 pub(crate) fn kv_supported(windowed: bool, quant: Option<KvQuant>) -> Result<()> {
     match quant {
-        Some(q) if q.bits != 8 => Err(Error::Unsupported(format!("flash attention needs an 8-bit KV cache; {}-bit is an experiment (docs/FP_CONTRACT_FLASH_KV.md)", q.bits))),
+        Some(KvQuant::Affine { bits, .. }) if bits != 8 => Err(Error::Unsupported(format!("flash attention needs an 8-bit KV cache; {bits}-bit is an experiment (docs/FP_CONTRACT_FLASH_KV.md)"))),
+        Some(KvQuant::Tq4 | KvQuant::TqK8V4) => Err(Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1".into())),
         Some(_) if windowed => Err(Error::Unsupported(
             "flash attention over a quantised window cache is not implemented (docs/FP_CONTRACT_FLASH_KV.md, \"The triple\"): use the default attention, or flash with an unquantised window or a full quantised cache".into(),
         )),
@@ -416,7 +417,8 @@ fn encode_with(
         _ => (0, 0, tk.div_ceil(SEGMENT)),
     };
     let (q8, row_len, group) = match quant {
-        Some(qz) => ("_q8", qz.row_words(d, dt), qz.group),
+        Some(qz @ KvQuant::Affine { group, .. }) => ("_q8", qz.row_words(d, dt), group),
+        Some(KvQuant::Tq4 | KvQuant::TqK8V4) => return Err(Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1".into())),
         None => ("", d, 0),
     };
     let fparams = |nseg: usize, mode: u32| -> Result<Vec<u8>> {

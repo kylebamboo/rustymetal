@@ -289,7 +289,7 @@ fn check_kv(c: &KvCase, (dt, st): (Dtype, Dtype), quant: Option<KvQuant>, seed: 
                 match (quant, c_layout.window != 0) {
                     // not covered by flash (FP_CONTRACT_FLASH_KV.md): the refusal says what is
                     (Some(_), true) => assert!(err.contains("does not cover a quantised window cache") && flash(&q, &k, &v).is_err(), "{what}: {err}"),
-                    (Some(qz), false) if qz.bits != 8 => assert!(err.contains("needs an 8-bit cache") && flash(&q, &k, &v).is_err(), "{what}: {err}"),
+                    (Some(qz), false) if qz.affine_params().is_none_or(|(bits, _)| bits != 8) => assert!(err.contains("needs an 8-bit cache") && flash(&q, &k, &v).is_err(), "{what}: {err}"),
                     _ => {
                         // flash attention runs there (no score scratch): its own definition, GPU == CPU
                         let (qc, kc, vc) = ins(Device::Cpu);

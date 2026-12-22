@@ -66,35 +66,67 @@ impl Layout {
     }
 }
 
-/// Quantisation of one cached row: `bits` in {4, 8}, `group` dividing D.
+/// Quantisation of one cached row: affine (`bits` in {4, 8}, `group` dividing D) or Block-H64
+/// Stage-1 TurboQuant (`Tq4` for K+V, `TqK8V4` for unrotated Q8 K + TQ4 V).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Quant {
-    pub bits: u32,
-    pub group: u32,
+pub enum Quant {
+    Affine { bits: u32, group: u32 },
+    Tq4,
+    TqK8V4,
 }
 
 impl Quant {
     /// 8-bit, groups of 64 (MLX's default for quantised KV caches): the supported mode.
-    pub const Q8: Quant = Quant { bits: 8, group: 64 };
+    pub const Q8: Quant = Quant::Affine { bits: 8, group: 64 };
     /// 4-bit, groups of 64: an experiment, not a supported mode.
-    pub const Q4: Quant = Quant { bits: 4, group: 64 };
+    pub const Q4: Quant = Quant::Affine { bits: 4, group: 64 };
+
+    /// Construct an affine quantisation mode.
+    pub const fn affine(bits: u32, group: u32) -> Self {
+        Quant::Affine { bits, group }
+    }
+
+    /// True for `Tq4` or `TqK8V4`.
+    pub const fn is_tq4(&self) -> bool {
+        matches!(self, Quant::Tq4 | Quant::TqK8V4)
+    }
+
+    /// Affine `(bits, group)` when this is `Quant::Affine`.
+    pub const fn affine_params(&self) -> Option<(u32, u32)> {
+        match *self {
+            Quant::Affine { bits, group } => Some((bits, group)),
+            Quant::Tq4 | Quant::TqK8V4 => None,
+        }
+    }
 
     pub fn check(&self, d: usize) -> Result<(), String> {
-        if !matches!(self.bits, 4 | 8) {
-            return Err(format!("KV quantisation bits must be 4 or 8, got {}", self.bits));
+        match *self {
+            Quant::Affine { bits, group } => {
+                if !matches!(bits, 4 | 8) {
+                    return Err(format!("KV quantisation bits must be 4 or 8, got {bits}"));
+                }
+                if !matches!(group, 32 | 64) || !d.is_multiple_of(group as usize) {
+                    return Err(format!("KV quantisation group must be 32 or 64 and divide head_dim {d}, got {group}"));
+                }
+                Ok(())
+            }
+            Quant::Tq4 | Quant::TqK8V4 => crate::tq4::check_head_dim(d),
         }
-        if !matches!(self.group, 32 | 64) || !d.is_multiple_of(self.group as usize) {
-            return Err(format!("KV quantisation group must be 32 or 64 and divide head_dim {d}, got {}", self.group));
-        }
-        Ok(())
     }
-    /// u32 words of value data in a row of D values.
+    /// u32 words of value data in a row of D values (`qs` plane for TQ4).
     pub fn value_words(&self, d: usize) -> usize {
-        d * self.bits as usize / 32
+        match *self {
+            Quant::Affine { bits, .. } => d * bits as usize / 32,
+            Quant::Tq4 | Quant::TqK8V4 => d / 8,
+        }
     }
-    /// u32 words of one packed row (values, then per-group parameters).
+    /// u32 words of one packed affine row (values, then per-group parameters).
+    /// For TQ4 modes, returns `qs` words only (scales live in the separate `f16` `meta` plane).
     pub fn row_words(&self, d: usize, dt: Dtype) -> usize {
-        self.value_words(d) + d / self.group as usize * param_words(dt)
+        match *self {
+            Quant::Affine { group, .. } => self.value_words(d) + d / group as usize * param_words(dt),
+            Quant::Tq4 | Quant::TqK8V4 => self.value_words(d),
+        }
     }
 }
 
@@ -122,8 +154,11 @@ fn lo_hi(vals: &[f32]) -> (f32, f32) {
 /// (FP_CONTRACT "KV cache modes", quantised cache). Never fails: a non-finite group is
 /// poisoned (NaN parameters, q = 0).
 pub fn quantize_row(x: &[f32], q: Quant, dt: Dtype) -> Vec<u32> {
+    let Some((bits, group_u32)) = q.affine_params() else {
+        panic!("quantize_row requires Quant::Affine, got {q:?}");
+    };
     let d = x.len();
-    let (bits, group) = (q.bits, q.group as usize);
+    let group = group_u32 as usize;
     let levels = ((1u32 << bits) - 1) as f32;
     let per = 32 / bits as usize;
     let vw = q.value_words(d);
@@ -170,9 +205,12 @@ fn params(row: &[u32], q: Quant, d: usize, dt: Dtype, g: usize) -> (f32, f32) {
 
 /// Dequantised value k of a packed row: `R(fma(s, q, b))`.
 pub fn dequant_at(row: &[u32], q: Quant, d: usize, dt: Dtype, k: usize) -> f32 {
-    let per = 32 / q.bits as usize;
-    let qv = (row[k / per] >> ((k % per) as u32 * q.bits)) & ((1u32 << q.bits) - 1);
-    let (s, b) = params(row, q, d, dt, k / q.group as usize);
+    let Some((bits, group_u32)) = q.affine_params() else {
+        panic!("dequant_at requires Quant::Affine, got {q:?}");
+    };
+    let per = 32 / bits as usize;
+    let qv = (row[k / per] >> ((k % per) as u32 * bits)) & ((1u32 << bits) - 1);
+    let (s, b) = params(row, q, d, dt, k / group_u32 as usize);
     dt.load(dt.store(fma(s, qv as f32, b)))
 }
 
@@ -436,7 +474,7 @@ mod tests {
                         *x = if i % 2 == 0 { 0.0 } else { -0.0 };
                     }
                     let (p, sc, bi) = crate::quant::quantize(&w, n, d, group as usize, bits, dt).unwrap();
-                    let q = Quant { bits, group };
+                    let q = Quant::affine(bits, group);
                     let (vw, gpr) = (q.value_words(d), d / group as usize);
                     for row in 0..n {
                         let got = quantize_row(&w[row * d..(row + 1) * d], q, dt);
@@ -458,7 +496,7 @@ mod tests {
 
     #[test]
     fn non_finite_groups_are_poisoned() {
-        let q = Quant { bits: 8, group: 32 };
+        let q = Quant::affine(8, 32);
         for dt in [Dtype::F32, Dtype::BF16] {
             let mut x = vec![0.5f32; 64];
             x[3] = f32::INFINITY;
