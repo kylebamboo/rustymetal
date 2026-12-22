@@ -94,14 +94,29 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         {
             "t1_moe_gguf_q40_qmv".into()
         }
+        Prim::FastGatherGgufMatmul(reference::gguf::GgufFormat::Q4K)
+            if crate::moe::is_moe_q4k_decode(&inputs[0], &inputs[2], None) =>
+        {
+            "t1_moe_gguf_q4k_qmv".into()
+        }
         Prim::FastGatherGgufMatmul(_) => "t1_moe_gguf_mm".into(),
         Prim::FastGatherGgufAct { fmt: reference::gguf::GgufFormat::Q4_0, .. }
             if crate::moe::is_moe_q40_decode(&inputs[0], &inputs[2]) =>
         {
             "t1_moe_gguf_q40_act".into()
         }
+        Prim::FastGatherGgufAct { fmt: reference::gguf::GgufFormat::Q4K, .. }
+            if crate::moe::is_moe_q4k_decode(&inputs[0], &inputs[2], Some(&inputs[4])) =>
+        {
+            "t1_moe_gguf_q4k_act".into()
+        }
         Prim::FastGatherGgufAct { .. } => "t1_moe_gguf_qmv_act".into(),
         Prim::FastGatherGgufSwiGluOai { .. } => "t1_moe_gguf_qmv_oai".into(),
+        Prim::FastGatherGgufMatmulBias(reference::gguf::GgufFormat::Q4K)
+            if crate::moe::is_moe_q4k_decode(&inputs[0], &inputs[2], None) =>
+        {
+            "t1_moe_gguf_q4k_qmv".into()
+        }
         Prim::FastGatherGgufMatmulBias(_) => "t1_moe_gguf_qmv_bias".into(),
         Prim::FastFlashAttention { .. } => "t1_flash_attn".into(),
         Prim::FastFlashDecodeBatch { .. } => "t1_flash_decode_batch".into(),

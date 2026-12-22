@@ -164,7 +164,7 @@ struct T1GgufQ4K {
     };
     static inline SB load_sb(device const uint* M, ulong col, uint k, uint K) {
         const ulong h = (ulong(col) * (K >> 8) + (k >> 8)) * 36ul; // interleaved super-block: header, then quants
-        const uint4 v = *(device const uint4*)(M + h);
+        const packed_uint4 v = *reinterpret_cast<device const packed_uint4*>(M + h);
         const half2 dd = as_type<half2>(v.x);
         const uint s0 = v.y, s1 = v.z, s2 = v.w;
         const uint sc_lo = s0 & 0x3f3f3f3fu;

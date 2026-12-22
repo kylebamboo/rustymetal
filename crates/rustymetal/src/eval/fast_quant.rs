@@ -95,20 +95,18 @@ fn il_x_ok(gp: &T1GgufParams) -> bool {
     gp.a_cs == 1 && gp.a_off % 4 == 0 && (gp.batch <= 1 || gp.a_bs % 4 == 0)
 }
 
-/// Rows per simdgroup and simdgroups per threadgroup of the `t1_gguf_q4k_{qmv,act}` kernels for an
-/// `n x k` weight (`act`: the fused gate/up kernel). Measured on an M3 Ultra over the Muse Glimmer 1.5 and
-/// Qwen3-8B decode shapes: more rows per lane amortise the activation loads and sums, which the plain
-/// matvec is bound by (its ALU, not the memory system, is the limit), until registers spill; the fused
-/// kernel already shares them between gate and up; narrow outputs keep enough threadgroups for 80 cores.
-fn q4k_schedule(n: usize, k: usize, act: bool) -> (usize, usize) {
+/// Rows per simdgroup and simdgroups per threadgroup of the coalesced 32-lane `t1_gguf_q4k_{qmv,act}`
+/// kernels (`msl/fast/gguf_q4k_t1.metal`, 10-VGPR activation reuse, `NSG = 2`, 64 threads/TG).
+/// Narrow outputs (`n < 4096`) use `NR = 4` (8 cols/TG) for occupancy; medium outputs use `NR = 6`
+/// (12 cols/TG); wide outputs (`n >= 65536`, e.g. `lm_head`) use `NR = 8` (16 cols/TG); fused
+/// gate/up (`act`) uses `NR = 4, NSG = 2` with `g_rows[NR] + row_stride_u`.
+fn q4k_schedule(n: usize, _k: usize, act: bool) -> (usize, usize) {
     if act {
-        (2, 2)
+        (4, 2)
     } else if n >= 65536 {
-        (3, 4)
+        (8, 2)
     } else if n < 4096 {
-        (2, 2)
-    } else if k >= 16384 {
-        (6, 1)
+        (4, 2)
     } else {
         (6, 2)
     }
