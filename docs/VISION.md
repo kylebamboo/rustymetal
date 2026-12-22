@@ -1,6 +1,6 @@
 # Vision input (`--mmproj`): design and reference notes
 
-Status: **design** (phase 1; Muse Glimmer 1.5 images added in §4.3). This document records what the reference does, measured on this machine,
+Status: **shipped** (image decode, `--mmproj` for Qwen4, Gemma 4, Mistral Small 4 and Muse Glimmer, end to end in §8). This document records what the reference does, measured on this machine,
 and how rustymetal reproduces it. Later phases update the "Status" lines as pieces land.
 
 Reference: llama.cpp **1.2.0** (Homebrew bottle, build 13368, commit `7b923e60a`), the binary the user's
@@ -246,8 +246,8 @@ check), `qwen4::mm` unit tests (the position rule, the IMRoPE axis cycle).
 
 - OpenAI `content` parts `{"type":"image_url","image_url":{"url":...}}`: `data:image/...;base64,` URIs,
   bare base64, `http(s)://` (reference downloads public hosts only, 10 MB / 10 s) and `file://` (only with
-  `--media-path`). rustymetal: data URIs and bare base64; `file://` under `--media-path`; **remote URLs are
-  refused** with a clear error (no TLS without crates; documented divergence).
+  `--media-path`). rustymetal: data URIs and bare base64; **`file://` and remote URLs are
+  refused** (`file:// image URLs are not supported: send the image as a data: URI`; no TLS without crates; documented divergence).
 - Each image part becomes a media marker text; a message with media is flattened to one string, parts
   joined by `\n` except next to a marker; the chat template renders that string. The marker is then split
   out of the rendered prompt and replaced by `img_beg` + the image tokens + `img_end`:
@@ -365,13 +365,13 @@ prefix past it. The model sees the placeholder id (PLE) and the projector rows.
 | 4 | **done** (e2e: §8) Qwen4 integration: multimodal prompt type (tokens + image spans), M-RoPE tables + `pos_delta` in the KV cache, QSA pool positions, `generate --image`, `serve --mmproj` with OpenAI / Anthropic / Ollama image parts, cache keys, refusals; end-to-end vs `llama-mtmd-cli` at temperature 0. |
 | 5 | **done** (e2e: §8) Gemma 4 encoder, non-causal image block, unscaled image rows; same checks. |
 
-Out of scope: video, audio, remote URL download, `--image-*-tokens` beyond the reference defaults until asked.
+Out of scope: video, audio, and remote URL download. `--image-min-tokens` / `--image-max-tokens` are serve flags (they need `--mmproj`; a router sets them per model in `--models-config`).
 
 ## 8. End to end (M3 Ultra, 2026-12-18)
 
 The reference side is a harness on the 1.2.0 bottle's `libmtmd` / `libllama` (prompt text with the media
 marker → `mtmd_tokenize` → `mtmd_helper_eval_chunks`, greedy); the rustymetal side renders the same text with the
-projector's placeholder, `--exec fast`. Token sequences are identical (image positions included: the reference's
+projector's placeholder, under the serve/generate default `ExecMode::Fast` (`--exact` / `--t2` select T2; there is no `--exec` flag). Token sequences are identical (image positions included: the reference's
 `n_past` after the 640×488 image is 47 = 4 + max(20, 15) + 23, the same as `KvCache::mm_next_pos`).
 
 | model, prompt | first-token KL(ref ‖ rustymetal) | top-1 / top-10 overlap | greedy answer |

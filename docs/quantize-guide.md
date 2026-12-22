@@ -40,14 +40,16 @@ CLI_QUANTIZE §1.2.
 
 Norms and other 1-D tensors are copied. A matrix whose rows are not a multiple of 256 falls back
 as llama.cpp does (Q4_K to Q5_0, Q6_K to Q8_0, else F16). The mixes (`q4_k_m` and the other
-K-quant mixes) know 17 architectures (CLI_QUANTIZE §1.2); the uniform types work for any architecture.
+K-quant mixes) know 18 architectures (`K_MIX_ARCHS` in `gguf_quantize/plan.rs`; CLI_QUANTIZE §1.2); the uniform types work for any architecture.
 
 ## From a Hugging Face directory
 
 `LlamaForCausalLM`, `Qwen2ForCausalLM` (including DeepSeek-R1-Distill-Qwen),
 `Qwen3ForCausalLM`, `Qwen2MoeForCausalLM` and `Qwen3MoeForCausalLM` (2-D `experts.{0..E}` or
-transformers v5 fused 3-D `experts.gate_up_proj`), and Qwen3.5 (`Qwen3_5[Moe]ForCausalLM` /
-`ForConditionalGeneration`) checkpoints with F16/BF16/F32 safetensors and a `tokenizer.json`
+transformers v5 fused 3-D `experts.gate_up_proj`), Qwen3.5 (`Qwen3_5[Moe]ForCausalLM` /
+`ForConditionalGeneration`), and Mistral Small 4 (`Mistral4ForCausalLM`, or
+`Mistral3ForConditionalGeneration` whose `text_config.model_type` is `mistral4`; FP8
+`quantization_config` is refused) checkpoints with F16/BF16/F32 safetensors and a `tokenizer.json`
 (byte-level BPE for the gpt2 path, or WordPiece/Unigram for GGUF `"bert"`/`"wpm"`/`"t5"` tokenizer
 metadata matching the GGUF loaders). Bidirectional encoders (`bert`, `roberta` incl. `xlm-roberta`,
 `nomic-bert`, `t5encoder`, `gemma-embedding`) convert too, including SentenceTransformers
@@ -67,12 +69,12 @@ and base models of a `README.md` model card) are derived as `convert_hf_to_gguf.
 from the model card, `_name_or_path` in `config.json` and the directory name; `--name NAME`
 overrides `general.name`. A model card whose relevant keys use YAML we do not read (block scalars,
 nested mappings) is refused; remove those keys or the card. Everything else is refused with a
-message: other architectures (e.g. Mistral, Mixtral, Phi-4 or Gemma, even where rustymetal loads them
-for inference), any `rope_scaling` / `rope_parameters` other than `rope_type: "default"` or, on Llama, `"llama3"`
+message: other architectures (e.g. classic Mistral, Mixtral, Phi-4 or Gemma, even where rustymetal loads them
+for inference; Mistral Small 4 is converted, above), any `rope_scaling` / `rope_parameters` other than `rope_type: "default"` or, on Llama, `"llama3"`
 (Llama 3.1+; we write the reference's generated `rope_freqs` tensor, byte-identical), a sentencepiece `tokenizer.model` with no `tokenizer.json` or beside a BPE `tokenizer.json`, tokenizer model types other than BPE/WordPiece/Unigram, tokenizer normalizer/pre-tokenizer settings the GGUF loaders cannot match (`Unigram` `byte_fallback` included), MLX-quantised checkpoints, and unknown tensors.
 
 The tokenizer's pre-tokenizer is recognised by llama.cpp's fingerprint (Llama 3 `llama-bpe`, the
-Qwen2/Qwen3 `qwen2` family, Qwen3.5 `qwen35` and DeepSeek-R1-Distill-Qwen `deepseek-r1-qwen`). For a
+Qwen2/Qwen3 `qwen2` family, Qwen3.5 `qwen35`, DeepSeek-R1-Distill-Qwen `deepseek-r1-qwen`, and `pixtral`). For a
 tokenizer that is not recognised, `--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral` names it explicitly, if you know which
 one it is.
 
@@ -89,7 +91,7 @@ rustymetal quantize --type q4_k_m --input ./Qwen3-0.6B --output qwen3-0.6b-Q4_K_
 
 `rustymetal imatrix` records `Σx²` per input column of every `blk.*` matrix (MoE experts get 3-D
 per-expert entries), GPU and CPU bit-identical ([FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md),
-flags in CLI_QUANTIZE §1.1). It refuses Qwen4, Inkling 2, Muse-Glimmer and Gemma 4 models. Its
+flags in CLI_QUANTIZE §1.1). It collects dense and MoE Gemma 4. It refuses Qwen4, looped Nanbeige, Inkling 2, Muse-Glimmer, Gemma 4 with PLE or shared KV, and a run with residual steering still on. Its
 statistic is `llama-imatrix`'s, but the activations come from rustymetal's forward pass, so the values
 differ slightly from llama.cpp's. An imatrix from `llama-imatrix` works too.
 
@@ -120,4 +122,4 @@ See [inference.md](inference.md). The same file runs in llama.cpp (`llama-cli`, 
   the per-row encoder itself faster is optional polish, as quantising is a one-off offline step.
 - `--tensor-type NAME=TYPE` (repeatable, or `--tensor-type-file`), `--leave-output-tensor`,
   `--output-tensor-type` and `--token-embedding-type` work as in `llama-quantize`
-  (CLI_QUANTIZE §1.2). Split GGUF outputs (`--keep-split`) are not supported.
+  (CLI_QUANTIZE §1.2). `--no-ple` omits PLE / Engram lookup tables and keeps metadata, the tokenizer, and the layer projections; `--ple-only` writes only that lookup shard and drops layer weights and the tokenizer. The two flags cannot be combined. Split GGUF outputs (`--keep-split`) are not supported.

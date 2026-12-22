@@ -257,7 +257,9 @@ several non-nested hooks, each at its own layer, in slice order. `rustymetal ste
   corrupted), and `steer.layer < num_layers` (for `Multi`, every inner hook's layer; rejecting
   out-of-range layers with `Error::InvalidArgument`, never silently no-oping).
 - **Architectures.** The hook runs in the dense / hybrid, Llama 4, Muse, Gemma 4, gpt-oss and
-  DeepSeek2-family forwards; Qwen4, Inkling 2 and GLM-5 forwards refuse an attached `steer`. Per-architecture
+  DeepSeek2-family forwards. `steerable_layers` refuses an attached `steer` on Qwen4, Inkling 2,
+  GLM-5, Kimi-Linear (`hybrid_arch_label()` when `mla_nope`), Nemotron-H / LFM2 (`nh_label()`),
+  and looped Nanbeige. Per-architecture
   table (taps, LoRA export, excision): [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md#architecture-support).
 - **Block hook & standalone wrapper (`B == 1`):** `LlamaModel` calls the 5-argument hook
   `steer::hook(&self.steer, i, x, offset, abs_end)`, which dispatches to
@@ -293,7 +295,7 @@ several non-nested hooks, each at its own layer, in slice order. `rustymetal ste
   `hidden_states_at` / `forward_tapped` operate on the **post-block residual immediately after
   block `i`'s MLP add, before block `i + 1`'s pre-norm and before the model's final RMSNorm** (even
   when `i == num_layers - 1`), identically in **both** `Mixer::Attention` and `Mixer::Linear` blocks
-  (before `continue;` in `crates/rustymetal/src/nn.rs`). `hidden_states_at` early-exits at `max(layers)`:
+  (before `continue;` in `crates/rustymetal/src/nn/model.rs`, `steer::hook` on the linear mixer and on attention). `hidden_states_at` early-exits at `max(layers)`:
   when `self.steer.is_none()`, it returns the bit-identical pre-steering tensor observed by
   `ResidualSteer::apply_to_block_in_call(layer, x, offset, abs_end)` (and standalone wrapper
   `apply_to_block(layer, x, offset)`, which passes `offset.saturating_add(t)`); when
@@ -309,8 +311,11 @@ several non-nested hooks, each at its own layer, in slice order. `rustymetal ste
 
 - **Dense vs. factored selection** is a fixed source constant (pinned by unit test, never a timing
   heuristic): `N < min(D_in, D_out)` or `rank.is_some()` → factored `(U, V)`; else dense `R`.
-- **Matmul dispatch** uses the existing static `M ≤ 4` rule (`matvec1`/`matvec4` vs. tiled
-  `matmul`) with bit-exact epilogue fusion (`fuse.rs`).
+- **Matmul dispatch** is the shared dense schedule (`Array::try_matmul` in `steer/procrustes.rs`,
+  `eval/matmul.rs` `kernel`): `matvec1` (`M <= 1`), `matvec4` (`2..=4`), `matvec8` (`5..=8`),
+  `matvec16` (`9..=16`), `matmul_small` (`17..=64`), `matmul` (`M > 64`). `MV_MAX_M` is 16.
+  A one-row matmul with `N <= 640` (`NARROW_MAX_N`) may run `matvec1n` (same bits), with bit-exact
+  epilogue fusion (`fuse.rs`).
 
 ### Constructor & loader validation tolerances
 
@@ -384,7 +389,7 @@ For large `N` or multi-checkpoint Platonic centroids, an opt-in randomized SVD b
 `ProcrustesConfig` flag can combine a fixed-seed Philox Rademacher (`±1`) sketch `Ω` (zero
 transcendentals, T0), pinned Householder QR power iterations (Pin 6), and the pinned Jacobi core
 (Pins 1–4), reporting sketch error alongside captured variance. Neither Phase 2 option changes
-`ProcrustesMap`, `nn.rs`, or the safetensors format.
+`ProcrustesMap`, `nn/model.rs`, or the safetensors format.
 
 ### Plan-cache note: `PositionTarget::LastInCall` during multi-token decode
 

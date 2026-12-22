@@ -136,7 +136,7 @@ activation dtype `dt` (`reference::ops` DAZ/FTZ `f32` semantics).
   chunked prefill == one-shot prefill.
 - **Idempotence:** `ProjectOut` with `alpha == 1.0` applied twice in `f32` matches a single
   application within `O(D · f32::EPSILON)`, and `⟨ProjectOut(x, dir, 1.0), dir⟩ ≈ 0`.
-- **Zero-overhead:** `steer: None` + `steer_layers: []` and `alpha == 0.0` add 0 graph nodes and
+- **Zero-overhead:** `steer: None` and `alpha == 0.0` add 0 graph nodes and
   0 dispatches.
 - **Mutation checks (must fail):** omitting `biproject` projection, flipping sign of `ProjectOut`
   (`add` instead of `sub`), premature `bf16` rounding of `dot` or `proj`, and non-unit `dir`
@@ -172,11 +172,12 @@ unchanged.
      - `safe = gt(norm_new, 1e-12)`
      - `scale_col = select(safe, div(norm_orig, select(safe, norm_new, 1.0)), 1.0)`
      - `w_out = R_dt(mul(w_perp, scale_col))`
-   - **Optional bias (`project_bias == true`, `bias == Some(b)`):**
+   - **Optional bias (`project_bias`, `bias == Some(b)`):** `try_matmul` against the `[D, k]` basis
+     `U` from `as_basis_2d` (a rank-1 direction is that basis with `k = 1`):
      - `b32 = f32(b)` (`[D]`)
-     - `bd = matmul(reshape(b32, [1, D]), reshape(d, [D, 1]))` (`[1, 1]`)
+     - `bd = try_matmul(reshape(b32, [1, D]), U)` (`[1, k]`)
      - `b_scaled = mul(bd, alpha)` (omitted if `alpha == 1.0`)
-     - `b_out = R_dt(sub(b32, reshape(mul(b_scaled, d), [D])))`
+     - `b_out = R_dt(sub(b32, reshape(try_matmul(b_scaled, U^T), [D])))`
 2. **Optional embedding `embed_tokens [V, D]`** (`include_embed == true`):
    - **Standard:** `proj = matmul(w32, reshape(d, [D, 1]))` (`[V, 1]`), `scaled = mul(proj, alpha)`,
      `delta = matmul(scaled, reshape(d, [1, D]))`, `w_out = R_dt(sub(w32, delta))`.
@@ -427,6 +428,10 @@ and every `rustymetal steer` mode (the auto-selector only steers); pre-MLP taps 
 | Qwen4, Inkling 2 | refused | refused | refused | refused | refused |
 | DeepSeek2 / Kimi K2 / GLM-4.7 (`deepseek2`, `kimi_k2`, `glm4_moe_lite`, `glm_moe_dsa`) | yes (hook after each MLA block), so `auto_select` with a loaded bundle too | refused (`Error::Unsupported`: the blocks are not in `model.layers`), so `probe_contrastive` / `probe_moe_routing` too | refused | refused (the forward refuses LoRA) | refused |
 | GLM-5 (`glm5next`) | refused | refused (as DeepSeek2) | refused | refused (the forward refuses LoRA) | refused |
+| Kimi-Linear (`glm5` with `mla_nope`; `hybrid_arch_label()` is `Kimi-Linear`) | refused (`residual steering is not yet supported on Kimi-Linear models`) | refused (`residual-stream tapping is not supported on Kimi-Linear models`) | refused | refused (`to_rank1_lora` via `adapter_unsupported_arch`) | refused (`excise_model` names `hybrid_arch_label()`) |
+| Nemotron-H / LFM2 (`nemotron_h`; `nh_label()` / `label()` is `Nemotron-H`, or `LFM2` when `lfm2` is set) | refused (`residual steering is not yet supported on {label} models`) | refused (`residual-stream tapping and steering are not supported on {label} models`) | refused | refused (`adapter_unsupported_arch` returns that label) | refused (`excise_model is not supported on {label} models`) |
+| looped Nanbeige | refused (`residual steering is not supported on looped Nanbeige models`) | refused (`residual-stream tapping and steering are not supported on looped Nanbeige models`) | refused | refused (`adapter_unsupported_arch`: `Nanbeige (looped shared layers)`) | refused (`excise_model is not supported on looped Nanbeige models`) |
+| MiniCPM5 (no hybrid, an attention `output_gate`) | yes (`steerable_layers` does not refuse it) | yes | yes | refused (`MiniCPM5 (gated attention)`) | yes (`check_excise_supported` does not refuse it) |
 | gpt-oss | yes | yes: the gpt-oss forward itself (sinks, sliding window, expert biases, clamped SwiGLU), bit-identical to `forward` | refused (`SparseMoe::route_tokens` does not reproduce its softmax-over-selected routing) | refused (the forward refuses LoRA) | dense float weights only; `moe_experts` refused (per-expert `down_proj` biases are not projected) |
 
 Tests: `gpt_oss_taps_and_steering_match_its_forward` (taps == forward bit for bit, cacheless /

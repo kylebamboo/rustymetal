@@ -161,7 +161,9 @@ Resolution: the exact alias; with no model given, `default_model`, else the only
   `queue_depth`, `active_slots`, `ttft_seconds_sum`, `ttft_seconds_count`, `ttft_last_ms`,
   `prompt_tokens_seconds`, `predicted_tokens_seconds`, `prompt_tokens_total`,
   `tokens_predicted_total`, `memory_bytes`, `healthy` (also labelled `state`),
-  `requests_rejected_429_total`, `failures_total`, and `mtp_avg_accept_len`. With exactly one configured model, loaded,
+  `requests_rejected_429_total`, `failures_total`, `mtp_avg_accept_len`,
+  `model_rewind_ring_hits_total`, `model_rewind_ring_misses_total`,
+  `model_rewind_ring_evictions_total`, and `model_rewind_ring_bytes`. With exactly one configured model, loaded,
   the single-model unlabelled `rustymetal:` / `llamacpp:` series come first.
 
 ## Persisted KV per model

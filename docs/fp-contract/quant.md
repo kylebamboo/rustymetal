@@ -50,8 +50,12 @@ chain with f32 weights.
 - **The unfused graph.** `y = astype(fold_s(matmul(f32(x)[.., seg s], dequant_f32(W)[:, seg s].T)), T)` with
   the f32 `add`s in segment order: every op is an existing T2 op (a dense f32 matmul over a K-slice is
   exactly `p_s`), so the fused kernels are checked against this graph bit for bit.
-- **No other split.** This is the only split-K in the runtime: S and the fold order are pinned, there are no
-  atomics, and dense matmul stays one chain per output.
+- **No other split inside this family.** S and the fold order of the quantised matmul above are pinned,
+  there are no atomics, and the default dense matmul stays one chain per output. Opt-in
+  `MatmulImpl::SplitK` (`--matmul split-k`) is a separate dense path: `try_seg_matmul` /
+  `try_seg_matmul_f32` and `try_gather_seg_matmul` / `try_gather_seg_matmul_f32`
+  (`docs/FP_CONTRACT_DENSE_SPLIT_K.md`). `gguf_matmul` and `gather_gguf_matmul` treat `SplitK` like
+  `Exact`.
 - **Kernels** (each a schedule of the definition above):
   - matrix-vector (`rx_qmv_row` for 1 row: `qmatvec`, `gguf_qmatvec`, the gathered kernels; `rx_qmv_row_n8` for 1 row
     with `N <= 1024`: `gguf_qmatvec_n8`, packing 8 columns × 4 segments per simdgroup so narrow-`N`, deep-`K`
@@ -68,10 +72,11 @@ chain with f32 weights.
   - tiled (`rx_mm_tiles` with segment size S, every quantised prefill path): each thread's chains restart
     at +0 at every segment boundary (every 16th k tile) and are added into a running f32 total there (the
     left fold), so one extra accumulator per output is live.
-- **Autodiff is unchanged:** `quantized_matmul`, `gguf_matmul` and `gather_qmatmul` still differentiate
-  w.r.t. x only, `dx = g @ W` with W the *stored* dequantised weights (`dequantize` in x's dtype, a
-  tensor), as a dense matmul over N. For f32 activations this is the transpose of the forward's weights
-  exactly; for bf16/f16 it uses the weights rounded to T (as before), not the f32 values of rule 1.
+- **Autodiff.** The first VJP of `Prim::QMatmul`, `Prim::GgufMatmul`, `Prim::GatherQMatmul` and
+  `Prim::GatherGgufMatmul` is the packed transpose `QMatmulT` / `GgufMatmulT` / `GatherQMatmulT` /
+  `GatherGgufMatmulT` (`try_quantized_matmul_t`, `try_gguf_matmul_t`, and the gather twins in `grad.rs`
+  and `moe/vjp.rs`): `dx` only, quantised weights frozen. Those `*MatmulT` prims' own VJPs dequantise,
+  then dense `matmul` or `gather_matmul`.
 - **Accuracy.** Rule 1 removes one rounding per weight; rule 2 shortens the error-accumulating chain from
   K to S terms plus a fold of ceil(K/S) terms. Measured against f64 on real Qwen3-VL-4B 4-bit layers
   (`examples/qmm_quality`; docs/PERFORMANCE.md, "Performance analysis", split-K round): the f32 accumulator's
@@ -107,7 +112,10 @@ chain with f32 weights.
   inputs. A two-rounding dequant (`s*q + b`) is detected. Since the fused and unfused kernels share the
   dequant helper, the oracle and CPU-stream comparisons are what guard the formula.
 
-## GGUF quantisation (`reference::gguf` ↔ `gguf.metal`)
+## GGUF quantisation (`reference::gguf` ↔ `crates/kernels/src/msl/gguf*.metal`)
+
+T2 sources under `crates/kernels/src/msl/`: `gguf.metal`, `gguf_fp4.metal`, `gguf_iq1.metal`,
+`gguf_iq2.metal`, `gguf_iq2s.metal`, `gguf_iq3.metal`, `gguf_moe.metal`, `gguf_qmv.metal`.
 
 Source of the formats: llama.cpp `ggml/src/ggml-common.h` (`block_q8_0`, `block_q4_K`, `block_q6_K`) and
 `ggml/src/ggml-quants.c` (`dequantize_row_q8_0`, `dequantize_row_q4_K`, `get_scale_min_k4`,

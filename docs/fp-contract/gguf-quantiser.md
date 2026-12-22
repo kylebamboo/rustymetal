@@ -144,8 +144,9 @@ ggml's `GGML_FP32_TO_FP16`, checked exhaustively) and `f32(h)` the exact widenin
   `llama-quantize`'s, whole file included, with and without `--imatrix`.
 - Evidence: `reference::gguf_quant` unit tests (hand-worked Q8_0/Q4_K/Q6_K blocks, zero/subnormal/±max/
   spike rows, NaN/inf/overflow errors, round-trip bounds: Q8_0 `|x - w| <= d/2 + 127|d - f16(d)|`, k-quants
-  nearest grid point; determinism; weighted: Q6_K with weights x² equals the plain path, subnormal weights
-  read as zero), `reference/tests/gguf_quant_reference.rs` (pinned hashes; ignored harness comparison),
+  nearest grid point; determinism; weighted: Q6_K with weights x² equals the plain path; subnormal
+  importance weights are kept (`ops::ieee`) and quantise equal to zero weights because they are
+  negligible next to the normals, `subnormal_weights_are_negligible`), `reference/tests/gguf_quant_reference.rs` (pinned hashes; ignored harness comparison),
   `rustymetal/tests/gguf_quantize.rs` (file driver, imatrix, 70B plan; ignored `llama-quantize` comparisons).
   Mutants: listed in docs/QUANTIZE.md with the ones that survive as equivalent or unobservable forms.
 

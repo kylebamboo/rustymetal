@@ -146,12 +146,10 @@ per lane in flight, `unroll 2`) were slower or equal and were dropped. What rema
 100 vs 130 at 8k): about 700 dispatches per token (gpt-oss spends 6 elementwise nodes per layer on the expert biases and the
 clamped SwiGLU, each a separate dispatch; a gathered kernel with the bias and the OAI activation in its epilogue would remove about
 10 of them per layer), and the rel-sink decode kernel at depth (2.2 ms against about 0.3 ms of K/V bytes). Tested with
-`t1_rel_sink_decode_matches_t2_exact`; 300-step KL against the previous build 4.4e-4, top-1 297/300.
+`t1_rel_sink_decode_matches_t2_exact`; 300-step KL against the previous build 4.4e-4, top-1 297/300. The bias and clamped `swiglu_oai` epilogue described in that gap has since shipped on the Fast path (`gpt_oss.rs` `moe_ffn`: `try_fast_gather_gguf_swiglu_oai`, then `try_fast_gather_gguf_matmul_bias`). The tok/s above are from the run before it.
 
 ## Findings for follow-up
 
-- gpt-oss: fuse the expert bias add and `swiglu_oai` into the gathered kernels (`gpt_oss.rs` `moe_ffn`, `moe_qmv_t1.metal`):
-  about 240 fewer dispatches per token; estimated 5 to 8%.
 - The rel-sink decode kernel is no longer one simdgroup per key (the 2.17 ms figure above predates both later kernels).
   **On main:** Fast decode (`Tq <= 4`) is dual-path. Head-grouped BK=2 (`G_BLK` 8 / 4 / 2 for `D` 64 / 128 / 256, two keys
   per lane) runs when `g_ratio > 1` and `groups * grouped_splits >= 256`. Otherwise, including `g_ratio == 1` and short
@@ -159,7 +157,5 @@ clamped SwiGLU, each a separate dispatch; a gathered kernel with the bias and th
   depth timing is recorded here; the row above predates these kernels.
 - Inkling 2's Fast rel-sink attention (`inkling2/forward.rs`, `use_fast_rel`) gates on `t <= 4 || t >= 16`: its decode
   (`t <= 4`) now routes onto split-K `t1_attn_rel_sink_decode` under `ExecMode::Fast` as well (`5..=15` stays on the exact prim).
-- Q4_K / Q5_K / Q6_K decode kernels use the regrouped `d * (sum(q x) - c * sum(x))`, the form that cancelled for Q4_0 on massive
-  activations. Their 300-step KLs were 1e-5 on the measured prompts, but a unit test with a huge activation over a zero weight
-  (as `t1_q4_0_decode_does_not_cancel_on_a_massive_activation`) has not been run for them.
+- Q4_K decode uses the localized per-super-block pairwise form, bounded by `|Δ_row| <= 8 * 2^-23 * ΣM_g`. Q5_K and Q6_K do not cancel: Q5_K applies `fma(d * sc, q, -dmin * m)` per element before `* x`, and Q6_K subtracts `32.0f` before the dot. `t1_k_quants_decode_do_not_cancel_on_a_massive_activation` (`tests/fast_t1_gguf.rs`) covers Q4_K, Q5_K, and Q6_K (Q5_K and Q6_K within `2e-6 * scale`; Q4_K within the bound). The 300-step KLs of about 1e-5 were measured on an earlier kernel.
 - Prefill `t1_gguf_mm` is 0.7 to 0.8 of llama.cpp on every type.

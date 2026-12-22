@@ -133,8 +133,9 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
      `norm = sqrt(sum(mul(v, v), -1))` (reshaped with trailing `1`),
      `W_merged = R_{dt_out}(mul(v, div(m_col, norm)))`; `bias` is untouched.
    - Because row L2 normalization erases pre-merge row magnitudes `||W_i||_2`, DoRA `merge_into` is
-     mathematically non-invertible; any attempt to unmerge a merged DoRA weight fails closed with
-     `Error::Unsupported`.
+     mathematically non-invertible. There is no unmerge API.
+   - Extracting a DoRA base from `Experts::Offloaded` fails closed (`from_experts_slice`):
+     `offload: DoRA base-weight norm unsupported on Rung 2/3 MoE offload; use --offload none|engram`.
 
 ---
 
@@ -147,7 +148,9 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
 2. **IA³ configuration & safetensors (`crates/rustymetal/src/lora/ia3.rs`):**
    - `adapter_config.json`: `"peft_type": "IA3"`, `"target_modules"` (default
      `["k_proj", "v_proj", "down_proj"]`), `"feedforward_modules"` (default `["down_proj"]`; every
-     entry must match a `target_modules` entry fail-closed), `"init_ia3_weights"` (default `true`),
+     entry must be a subset of `target_modules`, and an input-scaled module must be `down_proj`,
+     `o_proj`, or `out_proj` — `Module::Down`, `SharedDown`, `O`, or `OutProj` — else
+     `Error::Unsupported`: `IA3 feedforward_modules does not support input-shared projection … (supported input-scaled modules: down_proj, o_proj, out_proj)`), `"init_ia3_weights"` (default `true`),
      and `"modules_to_save"`.
    - `adapter_model.safetensors`: `base_model.model.{prefix}layers.{i}.{parent}.{name}.ia3_l` (or
      `.ia3_l.weight` alias on load; `switch_mlp` `[E, ...]` or `experts.{e}` on MoE), stored in `F32`

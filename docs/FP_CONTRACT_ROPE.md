@@ -85,7 +85,7 @@ the ln of a negative). Every value must be finite, factors > 0, L0 and M ≥ 1.
 `rd = head_dim · partial_rotary_factor` (f64 product). The factor is the config's value if it sets one (null
 counts as absent), else the default of its `model_type` (the text config's, else the top level's, as in VL
 wrapper configs) in `rope::DEFAULT_PARTIAL_FACTORS` (data only: 1 for every dense architecture we load, 0.25
-for Qwen3.5), else a load error naming the type (checked before the rest of the config); a policy test requires
+for Qwen3.5 and `qwen4exp`, and 0.0 for the non-RoPE types `bert`, `inkling2` and `inkling2_loop`), else a load error naming the type (checked before the rest of the config); a policy test requires
 an entry for every model type a loader names. `rd` must be an exact integer (no truncation: HF's `int()` would
 silently drop a fraction), even, and `2 ≤ rd ≤ head_dim`; anything else is a load error.
 `rustymetal::rope::rotary_dim` is the one validator; the dense loader calls it (a dense model must then have
@@ -157,7 +157,11 @@ inverse frequencies themselves:
 - **GGUF YaRN metadata (`{arch}.rope.scaling.*`).** A GGUF file with `rope.scaling.type = "yarn"` loads its
   scaling for `llama`, `deepseek2`, `glm5next`, `gpt-oss` and `qwen3` only; every other architecture keeps the
   scaling refused (`Error::Unsupported`). `factor` must be finite and > 1; `original_context_length`, when
-  absent or 0, falls back to the file's `{arch}.context_length`, then 4096; `yarn_beta_fast` / `yarn_beta_slow`
+  absent or 0, falls back to the file's `{arch}.context_length`, then 4096. `mistral4` loads as
+  `Arch::DeepSeek2`, so its yarn is accepted on that list. When the file's `rope.scaling.type` is
+  `yarn` and `original_context_length` is absent, that length is set to `MISTRAL4_YARN_ORIGINAL`
+  (8192) before the fallback (`gguf/config.rs`); a stored 0 still takes the generic fallback.
+  `yarn_beta_fast` / `yarn_beta_slow`
   default to 32 / 1. `truncate` is `true`. `attention_factor` is `g(factor, 1)` as above, unless the file gives
   `attn_factor` (multiplied in) or `yarn_log_multiplier` (then `g(factor, 1) / g(factor, m)`); `deepseek2` and
   `glm5next` use `1.0` ([moe.md](moe.md)). Combined scaling on these files stays refused: a `rope.scale_linear`

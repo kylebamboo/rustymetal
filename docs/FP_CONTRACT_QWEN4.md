@@ -11,6 +11,11 @@ hybrid + `SparseMoe` decoder:
 Every operation below is a fixed composition of existing T2 primitives (`reference::qwen4` / `Array`),
 so `Device::Gpu` and `Device::Cpu` produce identical bits on every run, and reverse-mode autodiff
 (`value_and_grad` / `LoraTrainer`) differentiates through the continuous paths automatically.
+Dedicated schedules of those bits: T2 `Prim::HcReduce` / `Prim::HcCombine` (`rx_hc_reduce` /
+`rx_hc_combine` in `gdn_decode.metal`), `Prim::QsaSelect` (`qsa_select.metal`), and
+`Prim::QsaAttention` (`qsa_attention.metal`); Tier T1 `Prim::FastQsaAttention` is
+`t1_attn_qsa` / `t1_attn_qsa_splitk` / `t1_attn_qsa_reduce` in `fast/qsa_attn_t1.metal`
+(`ExecMode::Fast`). Fused HC and `FastQsaAttention` refuse autodiff.
 
 ---
 
@@ -59,8 +64,8 @@ Given `res_hc` (`[B, T, H_c, D]`), `block_out` (`[B, T, D]`), and `inject` (`[B,
 ## 2. Gated DeltaNet Output Gate Variant (`LinearGate::Sigmoid`)
 
 Linear-attention layers in `qwen4exp` follow [FP_CONTRACT_LINEAR_ATTENTION.md](FP_CONTRACT_LINEAR_ATTENTION.md)
-in every step except step 6's post-recurrence output gate: `qwen4exp` multiplies `rms_norm(y, ssm_norm, eps)`
-by `R_dt(sigmoid_f32(f32(z)))` instead of `silu(z)`.
+in every step except step 7's post-recurrence output gate: `qwen4exp` multiplies `rms_norm(y, ssm_norm, eps)`
+by `R_dt(sigmoid_f32(f32(z)))` instead of `silu(z)`. (`sigmoid_gate` is `arch == "qwen4exp"`.)
 
 ---
 
@@ -107,11 +112,11 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
      lower block index `b`, `NaN` last; invisible blocks `b >= nv(p)` are masked to `NaN` so every visible
      block precedes every invisible block).
      - **Static schedule rule (`Prim::QsaSelect`):** block top-k, ascending block->key expansion,
-       and causal tail append run entirely on-device (`qsa_attention.metal`) with zero host mask or
+       and causal tail append run entirely on-device (`qsa_select.metal`) with zero host mask or
        index-table uploads. When `N_pool <= 4096` (`MAX_EXPERTS`, i.e., `T_k <= 16,387` for `r = 4`),
-       `qsa_select_small` runs in a single threadgroup dispatch (`O(nv log^2 nv)` in-threadgroup
-       bitonic sort + `rx_tg_excl_scan_u32` compaction, shared with `moe_topk`); above `N_pool = 4096`,
-       `qsa_select_init_keys` + global 64-bit bitonic sort + `qsa_select_rekey_asc` + `qsa_select_emit_large`
+       `qsa_select_small` runs in a single threadgroup dispatch (a 4-pass 256-bin radix
+       order-statistic); above `N_pool = 4096`,
+       `qsa_select_init_keys` + global 64-bit bitonic sort (`encode_bitonic_u64`) + `qsa_select_rekey_asc` + `qsa_select_emit_large`
        produces 0-ULP identical `(counts, key_idx)` tensors up to `2^24` blocks.
    - Expanding each selected block `b_u` to `[b_u*r, b_u*r + 1, ..., b_u*r + r - 1]` and appending the
      incomplete causal tail `[nv(p)*r ..= p]` yields the **compacted strictly ascending key list**
@@ -130,7 +135,8 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
      `probs = softmax(scores[0..M(p)])`, `out = dot_chain(M(p), probs, V_{J(p)})`, gated by
      `R_dt(sigmoid_f32(f32(gate)))`, then `o_proj`.
    - **Static schedule rule (`Prim::QsaAttention`):** in cached inference (`head_dim <= 256`), indirect
-     indexed QSA attention (`qsa_attention.metal`: 3-D `qsa_scores` with simdgroup-coalesced `kt[8][32][17]`
+     indexed QSA attention (`qsa_attention.metal`: `qsa_scores`, `qsa_scores_k32`, `qsa_softmax`,
+     `qsa_pv`, `qsa_pv_wide`, `qsa_pv_g8`; the common path is 3-D `qsa_scores` with simdgroup-coalesced `kt[8][32][17]`
      16-column K-sector staging -> `qsa_softmax` -> 32-lane `simd_shuffle` `qsa_pv` with 16-way unrolled V
      prefetching, adaptively slicing `G = H / Hkv` across `tg.z` to keep `>= 64` score TGs and `>= 512`
      32-lane PV TGs without materialising `TakeRows` copies) computes the exact compacted `0..M(p)`
@@ -139,7 +145,9 @@ Parameters: `H_idx = indexer.head_count >= 1`, `D_idx = indexer.key_length >= ro
      (`exp(-inf - max) = +0.0`) and `V = -0.0`. Because `+0.0` is the exact IEEE-754 RNE identity for
      `>= +0.0` `softmax` tree lanes and `(+0.0) * (-0.0) = -0.0` is the universal IEEE-754 RNE additive
      identity (`(-0.0) + acc == acc`), `Prim::QsaAttention`, tiled multi-query prefill, uncached full
-     forward, and single-token decode are 0-ULP bit-identical.
+     forward, and single-token decode are 0-ULP bit-identical. The same cached shape with `fast`
+     set uses `Prim::FastQsaAttention` (`t1_attn_qsa`, `t1_attn_qsa_splitk`, `t1_attn_qsa_reduce`
+     in `fast/qsa_attn_t1.metal`).
 
 ---
 

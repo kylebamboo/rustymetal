@@ -5,12 +5,15 @@ Companion to [FP_CONTRACT.md](FP_CONTRACT.md) ("Matmul", "Mixture of experts") a
 
 ## 1. Motivation & Model Identity
 
-By default (`GgufLoadOptions { f32_residual: false }`), a GGUF file whose `token_embd.weight` is
+By default (`GgufLoadOptions { f32_residual: false, ..Default::default() }`), a GGUF file whose `token_embd.weight` is
 `F16` or `BF16` runs its residual stream in that 16-bit dtype (matching safetensors checkpoints),
 while a file with a quantised `token_embd.weight` runs an `F32` residual stream and converts any
 float projection tensors to `F32` at load time.
 
-Opting into `GgufLoadOptions { f32_residual: true }` (`--f32-residual`) selects a distinct,
+`GgufLoadOptions` also has `skip_mtp` (default `false`): leave DeepSeek2 / GLM / GLM-5 / Qwen4 `nextn`
+MTP blocks unloaded. It is not an f32-residual refusal.
+
+Opting into `GgufLoadOptions { f32_residual: true, ..Default::default() }` (`--f32-residual`) selects a distinct,
 contracted inference model closer to `llama.cpp`'s `F32`-activation execution on `F16` / `BF16` /
 mixed GGUF files:
 
@@ -47,6 +50,15 @@ For input `x` (`[..., M, K]` in `T_w`) and weight `w` (`[..., K, N]` in `T_w`) w
 
 ## 3. Scope (Inference-Only; Fail-Closed Training & Merge)
 
-`--f32-residual` is an inference mode. `LoraAdapter::new`, `LoraTrainer::new`, `FullTrainer::new`,
-`LoraAdapter::merge_into`, and reverse-mode autodiff (`grad.rs`) through mixed-output `matmul_f32` /
-`gather_matmul_f32` fail closed with `Error::Unsupported`.
+`--f32-residual` is an inference mode. These fail closed with `Error::Unsupported`:
+`LoraAdapter::new` (`LoRA is not supported on --f32-residual models (inference-only; reload without --f32-residual)`),
+`LoraAdapter::load`, `load_into`, and `load_gguf` (`LoRA adapters are not supported with --f32-residual`),
+`LoraTrainer::new` (`LoRA training is not supported on --f32-residual models (inference-only)`),
+`LoraAdapter::new_ia3` (`IA3 is not supported on --f32-residual models`),
+`FullTrainer::new` (`full fine-tuning is not supported on --f32-residual models (inference-only)`),
+`LoraAdapter::merge_into` (`LoRA merge is not supported on --f32-residual models (inference-only)`),
+`abliterate::excise_model` (`excise_model is not supported on --f32-residual models`),
+WSP `check_wsp_supported` (`WSP weight editing is not supported on --f32-residual models`),
+and reverse-mode autodiff (`grad.rs`) through mixed-output `Prim::Matmul`
+(`gradient of mixed-output matmul_f32 (--f32-residual is inference only)`) and `Prim::GatherMatmul`
+(`gradient of mixed-output gather_matmul_f32 (--f32-residual is inference only)`).

@@ -33,10 +33,14 @@ The kernels read that order unchanged in value (every hash of `tests/q4k_layout.
 was recorded before the move): `RxGgufQ4K` / `T1GgufQ4K` have `PER` 4 and carry the nibble shift in `Meta::sh`
 (0 for the low nibbles, 4 for the high ones; a function of `k / 32`, shared by a 16-element segment), so the generic
 word loops are unchanged; `RxQL<RxGgufQ4K>::at` addresses the file word of 4 elements; the fast segment path walks
-the 32-byte chunks; the T1 decode matvec (`gguf_q4k_t1.metal`) has a lane pair share the 32 bytes of a chunk (each
-loads 16, exchanging the four partial dots per row by one `float2` shuffle and the x sums per super-block), keeping
-each sub-block's chain: bit for bit the previous kernel, 1 to 3 % slower on a loaded machine; the fused gate/up
-kernel loads both halves instead. The gathered MoE kernels offset expert `e` by `e * w_es` rows when the weight is a
+the 32-byte chunks. The T1 decode matvec (`gguf_q4k_t1.metal`) and the gathered MoE QMV (`moe_q4k_t1.metal`) use
+8 lanes per super-block (`sb = lane >> 3`, then `sb += 4`), zero `simd_shuffle`, and one 16-byte `uint4` quant
+load plus one `uint4` header load per lane. Lane `j = lane & 7` owns half of one 64-element chunk (`c = j >> 1`,
+`h = j & 1`). The contribution is the localized per-super-block pairwise formula
+`d * (sc.x * dot_lo + sc.y * dot_hi) - dmin * (mn.x * x_sum_lo + mn.y * x_sum_hi)` in f32, not folded across
+super-blocks. It is not the exact tier: `|Δ_row| <= 8 * 2^-23 * ΣM_g` against T2 Exact
+([fast_q4k.md](fp-contract/fast_q4k.md)). The fused gate/up kernel reuses one activation load for both halves.
+The gathered MoE kernels offset expert `e` by `e * w_es` rows when the weight is a
 row-range view of a larger stack (`GgufWeight::try_split_expert_rows`: the gate and up halves of a fused
 `ffn_gate_up_exps` in place), `e * N` otherwise.
 
@@ -102,11 +106,12 @@ Single-token matvec per shape (`examples/bench_muse_decode`, synthetic weights, 
 
 The interleaved layout alone, with the unchanged kernels, reads the same bytes and gives logits identical
 byte for byte to the planar build over 300 teacher-forced decode steps (KL 0, top-1 300/300, equal logits
-hash): the layout is pure data movement. The new kernels change the reduction order, stated here: per
-32-element sub-block `d * sc * sum(q * x) - dmin * m * sum(x)` instead of the per-element
-`fma(d * sc, q, -dmin * m)` dot, f32 throughout. Against the planar build: top-1 300/300, mean KL 1.4e-5,
-max 8.0e-4 (`examples/decode_logits`; a different f32 grouping flips some bf16 roundings downstream).
-The exact tier (`--exact`) never runs them.
+hash): the layout is pure data movement. The kernels measured with that layout changed the reduction order:
+per 32-element sub-block `d * sc * sum(q * x) - dmin * m * sum(x)` instead of the per-element
+`fma(d * sc, q, -dmin * m)` dot, f32 throughout. Against the planar build, for that earlier kernel:
+top-1 300/300, mean KL 1.4e-5, max 8.0e-4 (`examples/decode_logits`; a different f32 grouping flips some
+bf16 roundings downstream). The current T1 kernels (`gguf_q4k_t1.metal`, `moe_q4k_t1.metal`) are the
+8-lane schedule above, bounded by `|Δ_row| <= 8 * 2^-23 * ΣM_g`. The exact tier (`--exact`) never runs them.
 
 A load-only copy of the new access pattern reaches 677 to 788 GB/s on these shapes; with the arithmetic
 and a constant activation about 540 to 690: the remaining distance to llama.cpp is ALU work per weight
@@ -134,19 +139,21 @@ Single-token matvec per shape, GB/s (M3 Ultra, min GPU time; the reference kerne
 | Qwen3-8B down 4096x12288 | 457 | 602 | 543 |
 | Qwen3-8B lm_head 151936x4096 | 643 | 768 | 700 |
 
-(+12 to +32%; a prototype of the same kernel on a 56-word padded block with aligned 16-byte loads was no faster
-than the unpadded 53-word block with 4-byte alignment, so the layout keeps the file's bytes. Rows per
-simdgroup 3 or 4 lose 8 to 25%.)
+(+12 to +32%. A prototype on a 56-word padded block with aligned 16-byte loads was no faster than an
+unpadded 53-word, 4-byte-aligned block, so that padding was not adopted. The shipped block is the file's
+210 bytes, 105 `ushort`s, 2-byte aligned, read through `packed_ushort4`. Rows per simdgroup 3 or 4 lose 8 to 25%.)
 
 Q6_K carries 26% of Qwen3-8B Q4_K_M's bytes (ffn_down, attn_v, lm_head), 22% of Mistral Small 4 Q4_K_M, 87% of
 Qwen4 UD-Q6_K_XL (experts) and 90% of a plain Q6_K Muse 1.5. The T2 results are bit-identical (hash pins, GPU and CPU);
-the Fast tier's new kernel groups the f32 sum per 16-element group `d * sc * (sum(q * x) - 32 * sum(x))`.
+the Fast tier's kernel subtracts `32.0f` before the dot, per 8-element quarter: `d * sc * sum((q - 32) * x)` (`gguf_q6k_t1.metal`), not `sum(q * x) - 32 * sum(x)`.
 
 ## Q5_K
 
 Q5_K's decode kernel was the slowest of all (the generic per-element T1 kernel), 30 to 60% behind the reference
-kernel. Same block as Q4_K plus the fifth-bit words (44 words, 16-byte aligned); `t1_gguf_q5k_*` is the Q4_K kernel
-with the fifth bit ORed into the nibble bytes (`((bits & 0x55) * 0x00410410) & 0x10101010`). T2 results bit-identical
+kernel. Same block as Q4_K plus the fifth-bit words (44 words). `t1_gguf_q5k_*` gives lane `l` the 32-element
+sub-block `l & 7` of super-block `l >> 3` and evaluates `fma(d * sc, q, -dmin * m)` per element before `* x`
+(non-cancelling). The fifth bit is still `t1_q5k_hi_bytes`: `((b8 & 0x55u) * 0x00410410u) & 0x10101010u`.
+It is not the Q4_K 8-lane kernel. T2 results bit-identical
 (`quant_layout.rs`, recorded on the planar layout). Q5_K carries 9% of GLM-4.7-Flash UD-Q4_K_XL (the down experts)
 and every Q5_K_M file.
 
@@ -177,8 +184,9 @@ build (`examples/decode_logits`). Peak memory (max RSS) and load time are unchan
 | Qwen3-8B Q4_K_M (26% Q6_K by bytes) | 75.7 -> 78.1 (+3%) | 12.3 -> 11.8 | 300/300 | 2.7e-6 / 4.5e-5 | 5.09 / 5.09 GB |
 
 The Qwen3 figures use the undisturbed runs (other agents' GPU work slowed 3 of the 6 runs to about 18 ms).
-KL is not zero because the Fast tier's new kernels regroup the f32 sum (`d * sc * (sum(q * x) - 32 * sum(x))` per
-16 or 32 elements instead of the per-element chain); the exact tier (`--exact`) never runs them.
+KL is not zero because the Fast tier's kernels are not the exact tier's per-element chain: Q4_K uses the bounded
+per-super-block pairwise form (`|Δ_row| <= 8 * 2^-23 * ΣM_g`), Q5_K applies `fma(d * sc, q, -dmin * m)` before
+`* x`, and Q6_K subtracts `32.0f` before the dot. The exact tier (`--exact`) never runs them.
 
 ## Packed weight loads in the generic T1 kernels
 
