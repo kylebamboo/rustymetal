@@ -42,20 +42,27 @@ SentenceTransformers encoder directory exports to a GGUF that `BertModel::from_g
   `quantization` / `text_config` / `vision_config` (multimodal or quantised checkpoints). Decoder
   architectures are unaffected; `modules.json` on a decoder checkpoint, and `embedding_config.json`
   anywhere, stay refused.
-- **Tensors** (`encoder_tensors.rs`): the inverse of the `bert`/`t5`/`gemma-embed` GGUF maps -
-  `token_embd.weight`, `token_embd_norm.{weight,bias}`, `position_embd.weight` (BERT/RoBERTa),
-  `token_types.weight`, `blk.N.{attn_norm,attn_qkv,attn_q,attn_k,attn_v,attn_output,attn_q_norm,
-  attn_k_norm,ffn_gate,ffn_up,ffn_down,post_attention_norm,post_ffw_norm,attn_output_norm,
-  attn_output_norm.layer_norm,layer_output_norm,layer_output_norm.layer_norm}` and, for T5, the
-  `enc.blk.N.*` / `enc.output_norm` / `attn_rel_b` names.
+- **Tensors** (`encoder_tensors.rs`): the inverse of the `bert`/`t5`/`gemma-embed` GGUF maps.
+  BERT / RoBERTa / `nomic-bert`: `token_embd.weight`, `token_embd_norm.{weight,bias}`,
+  `position_embd.weight` (BERT/RoBERTa), `token_types.weight`, and per layer
+  `blk.N.attn_qkv` (fused `qkv`/`Wqkv`) or `blk.N.{attn_q,attn_k,attn_v}`, plus
+  `blk.N.{attn_output,attn_output_norm.weight,attn_output_norm.bias,ffn_up,ffn_down,
+  layer_output_norm.weight,layer_output_norm.bias}` (`nomic-bert` also `ffn_gate`; biases only
+  where the checkpoint has them).
+  `gemma-embedding` adds `output_norm.weight`, and per layer
+  `blk.N.{attn_norm,attn_q,attn_k,attn_v,attn_q_norm,attn_k_norm,attn_output,post_attention_norm,
+  ffn_norm,ffn_gate,ffn_up,ffn_down,post_ffw_norm}` (the norm sandwich). T5 uses the
+  `enc.blk.N.{attn_norm,attn_q,attn_k,attn_v,attn_o,attn_rel_b,ffn_norm,ffn_gate,ffn_up,ffn_down}`
+  and `enc.output_norm.weight` names.
   Buffer tensors are skipped (`embeddings.position_ids`, `.rotary_emb.inv_freq`, BERT/RoBERTa
   `pooler.dense.*`); shapes are checked against the config (`token_embd` = `[vocab, hidden]`,
-  `token_types` = `[type_vocab_size, hidden]`, `attn_rel_b` = `[rel_buckets, heads]`, norms
-  `[hidden]`), and duplicate or missing required tensors are refused. Only `gemma-embedding`'s
-  RMSNorms (`norm`, the per-layer 4-norm sandwich, `q_norm` / `k_norm`) go through
-  `TensorSource::ZeroCentredNorm` (stored `f32(w) + 1.0` as `F32`) - the same `w + 1` the
-  SafeTensors loader adds, so a GGUF holds pre-shifted weights; a non-finite shifted value is
-  refused.
+  `token_types` = `[type_vocab_size, hidden]`, `attn_rel_b` = `[rel_buckets, heads]`,
+  `attn_q_norm` / `attn_k_norm` = `[head_dim]`, other norms `[hidden]`), and duplicate or missing
+  required tensors are refused. Only `gemma-embedding`'s RMSNorms (`output_norm`, the per-layer
+  `attn_norm` / `post_attention_norm` / `ffn_norm` / `post_ffw_norm` sandwich, `attn_q_norm` /
+  `attn_k_norm`) go through `TensorSource::ZeroCentredNorm` (stored `f32(w) + 1.0` as `F32`) - the
+  same `w + 1` the SafeTensors loader adds, so a GGUF holds pre-shifted weights; a non-finite
+  shifted value is refused.
 - **SentenceTransformers layout** (`encoder_st.rs`, `modules.json` + `1_Pooling/config.json` +
   `2_Dense`..`4_Dense` + `Normalize`): `modules.json` entries must be `Transformer` (root only),
   `Pooling`, `Normalize` or `Dense` (paths are relative to the directory, no `..` / absolute
