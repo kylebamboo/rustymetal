@@ -42,6 +42,39 @@ fn pinned_scratch_survives_clear_and_releases_after_drop() {
 }
 
 #[test]
+fn prefill_scratch_stats_tracks_cold_alloc_pinned_reuse_and_unpinned_realloc() {
+    let _gpu = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let default = max_cached_bytes();
+    set_max_cached_bytes(default.max(4 * PAGE_SIZE));
+    clear_prefill_scratch_force();
+
+    let (a0, r0) = prefill_scratch_stats();
+    assert!(Storage::alloc_prefill_scratch(usize::MAX).is_err());
+    assert_eq!(prefill_scratch_stats(), (a0, r0));
+
+    let s = Storage::alloc_prefill_scratch(2 * PAGE_SIZE).expect("cold alloc prefill scratch");
+    assert_eq!(prefill_scratch_stats(), (a0 + 1, r0));
+    drop(s);
+
+    {
+        let _pin = pin_prefill_scratch();
+        clear_prefill_scratch();
+        let s = Storage::alloc_prefill_scratch(2 * PAGE_SIZE).expect("pinned reuse prefill scratch");
+        assert_eq!(prefill_scratch_stats(), (a0 + 1, r0 + 1));
+        drop(s);
+    }
+
+    clear_prefill_scratch();
+    let s = Storage::alloc_prefill_scratch(2 * PAGE_SIZE).expect("realloc prefill scratch");
+    assert_eq!(prefill_scratch_stats(), (a0 + 2, r0 + 1));
+    drop(s);
+
+    clear_prefill_scratch_force();
+    set_max_cached_bytes(default);
+}
+
+#[test]
 fn clear_cache_and_zero_cap_force_clear_pinned_scratch() {
     let _gpu = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

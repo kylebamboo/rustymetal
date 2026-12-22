@@ -6,7 +6,7 @@ use crate::context;
 use kernels::metal::{Buffer, HostMem, PAGE_SIZE, Pod, ResourceOptions, Result};
 use reference::dtype::Dtype;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 #[doc(hidden)]
@@ -211,6 +211,8 @@ static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 static PREFILL_SCRATCH: Mutex<Option<Buffer>> = Mutex::new(None);
 /// Number of live [`PrefillScratchPin`]s; while nonzero `clear_prefill_scratch` is a no-op.
 static PREFILL_SCRATCH_PINS: AtomicUsize = AtomicUsize::new(0);
+static PREFILL_SCRATCH_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static PREFILL_SCRATCH_REUSES: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
@@ -322,10 +324,15 @@ impl Storage {
         fault::check()?;
         let prev = prefill_scratch_slot().take();
         let buf = match prev {
-            Some(b) if b.len() >= size && b.len() <= size.saturating_mul(2) => b,
+            Some(b) if b.len() >= size && b.len() <= size.saturating_mul(2) => {
+                PREFILL_SCRATCH_REUSES.fetch_add(1, Ordering::Relaxed);
+                b
+            }
             other => {
                 drop(other);
-                context()?.device.new_buffer(size, ResourceOptions::SHARED)?
+                let b = context()?.device.new_buffer(size, ResourceOptions::SHARED)?;
+                PREFILL_SCRATCH_ALLOCS.fetch_add(1, Ordering::Relaxed);
+                b
             }
         };
         let live = LIVE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -537,6 +544,11 @@ pub fn reset_peak() {
 /// Bytes sitting in the free lists (including the resident prefill attention scratch slot).
 pub fn cached_bytes() -> usize {
     pool().bytes + prefill_scratch_slot().as_ref().map_or(0, Buffer::len)
+}
+
+/// Cumulative `(allocs, reuses)` of the resident exact-attention prefill scratch buffer.
+pub fn prefill_scratch_stats() -> (u64, u64) {
+    (PREFILL_SCRATCH_ALLOCS.load(Ordering::Relaxed), PREFILL_SCRATCH_REUSES.load(Ordering::Relaxed))
 }
 
 /// Release every cached buffer back to Metal.
