@@ -27,7 +27,7 @@ rustymetal wsp auto-deloop \
 | `--layer-chunk <n>` | `2` | Layers tapped per probe pass (`1..=num_layers`) for 96 GB residency discipline. |
 | `--corpus <file>` | none | Optional text corpus for T0 PPL guard (`rel_change <= 0.01`); reported `"skipped"` when absent. |
 | `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed echo; writes `<out>/edits.json` (`schema_version: 2`; no weight tensors). |
-| `--save-checkpoint <dir>` | none | After the run, export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, `<= 32 MiB` writer RAM, streaming). Preflight refuses in-place/aliasing `out_dir` before the run. |
+| `--save-checkpoint <dir>` | none | After the run, export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, `<= 32 MiB` streaming writer scratch buffers plus resident pages of the patched tensors). Preflight refuses in-place/aliasing `out_dir` before the run. |
 | `--copy-shards` | off | Stream-copy untouched shards into `--save-checkpoint` instead of symlinking them. |
 
 `edits.json` is `schema_version: 2`: an ordered `ops[]` log (each entry carries `op_kind`,
@@ -102,8 +102,18 @@ rustymetal wsp apply-edits --model <src-dir> --edits <edits.json> --out <dir> [-
 
 The ordered `ops[]` are replayed through a fresh `WeightEditSession` with snapshot/rollback on any
 failing op; the patched tensors are then collected (`collect_patched_tensors`) and streamed out by
-`save_patched_safetensors` (8 MiB chunk buffer, untouched shards symlinked unless `--copy-shards`,
-metadata symlink-aliasing guarded, atomic staged commit).
+`save_patched_safetensors` (`<= 32 MiB` streaming writer scratch buffers — 8 MiB chunk buffer +
+1 MiB `BufWriter` — plus resident pages of the patched tensors; zero untouched-shard RSS spike,
+untouched shards symlinked unless `--copy-shards`, metadata symlink-aliasing guarded, atomic staged
+commit).
+
+`collect_patched_tensors` narrows a runtime `F32` Gemma 4 `router.per_expert_scale` back to the
+checkpoint's on-disk dtype: `BF16`/`F16` shards get the runtime values re-encoded via
+`reference::fp::{f32_to_bf16, f32_to_f16}` (`Array::from_bits16`) so the patched tensor matches the
+source shard's dtype, `F32` stays zero-copy, and any other source dtype is left fail-closed in
+`save_patched_safetensors`. The source dtype is read header-only
+(`finetune::export::patched::header::read_patched_source_tensor_dtype`: index `weight_map` + the
+owning shard's JSON header, zero `Weights::open_dir`, zero mmap).
 
 ## 4. CLI `rustymetal wsp verify-quant`
 
