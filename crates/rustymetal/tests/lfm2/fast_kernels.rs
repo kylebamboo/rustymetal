@@ -462,6 +462,182 @@ fn lfm2_moe_route_v3_topk_and_combine_sigmoid_contract_and_fallbacks() {
 }
 
 #[test]
+fn lfm2_moe_route_v3_and_combine_sigmoid_16bit_dtype_cells_and_edge_cases() {
+    let _g = serial();
+    let mut rng = Rng::new(0x16b1_7c0b);
+    let v3_default = V3RoutingConfig { sigmoid_routing: true, routed_scaling_factor: 1.0, n_group: 1, topk_group: 1 };
+
+    // 1. 16-bit `t1_moe_route_v3_topk_{bf16,f16}` edge cases: ties, ascending-ID order, ±0/subnormals, NaNs.
+    for (ldt, qnan_u16, neg_nan_u16, sub_hi_u16, neg_sub_u16, neg_one_u16) in [
+        (Dtype::BF16, 0x7fc0u16, 0xffc1u16, 0x007fu16, 0x8001u16, 0xbf80u16),
+        (Dtype::F16, 0x7e00u16, 0xfe01u16, 0x03ffu16, 0x83ffu16, 0xbc00u16),
+    ] {
+        for (vals, k, want) in [
+            (vec![0.125f32, 0.5, 0.25, 0.5], 2usize, vec![1u32, 3]),
+            (vec![0.125, 0.375, 0.25, 0.5], 2, vec![1, 3]),
+            (vec![0.375, 0.375, 0.375, 0.375], 2, vec![0, 1]),
+        ] {
+            let l = Array::from_slice(&vals, &[1, vals.len()], Device::Gpu).unwrap().try_astype(ldt).unwrap();
+            let got = l.try_fast_moe_route_v3_topk(k, None).unwrap().to_bits().unwrap();
+            let (idx_ref, _) = route_v3(&l, k, true, &v3_default, None, ldt).unwrap();
+            assert_eq!(got, want, "{ldt:?} tie/order {vals:?} k={k}");
+            assert_eq!(got, idx_ref.to_bits().unwrap(), "{ldt:?} route_v3 tie parity");
+        }
+        let pos_one_u16 = if ldt == Dtype::BF16 { 0x3f80u16 } else { 0x3c00u16 };
+        let want_sub_hi = if ldt == Dtype::BF16 { vec![0u32, 1] } else { vec![0u32, 2] };
+        for (label, raw, k, want) in [
+            ("-0/+0/min_sub", [0x8000u16, 0x0000, 0x0001, neg_one_u16], 2usize, vec![0u32, 1]),
+            ("max_subnormal", [0x8000, 0x0000, sub_hi_u16, neg_sub_u16], 2, want_sub_hi),
+            ("nan_last", [qnan_u16, neg_one_u16, neg_nan_u16, pos_one_u16], 3, vec![0, 1, 3]),
+            ("all_nan_ties", [qnan_u16, neg_nan_u16, qnan_u16, neg_nan_u16], 2, vec![0, 1]),
+        ] {
+            let l = Array::from_bits16(&raw, &[1, 4], ldt, Device::Gpu).unwrap();
+            let got = l.try_fast_moe_route_v3_topk(k, None).unwrap().to_bits().unwrap();
+            let (idx_ref, _) = route_v3(&l, k, true, &v3_default, None, ldt).unwrap();
+            assert_eq!(got, want, "{ldt:?} {label}");
+            assert_eq!(got, idx_ref.to_bits().unwrap(), "{ldt:?} {label} route_v3 parity");
+        }
+    }
+
+    // 2. All 4 remaining `(logits_dt, y_dt)` kernel pairs: `(BF16, BF16)`, `(F16, F16)`, `(F32, BF16)`, `(F32, F16)`.
+    for (ldt, ydt, half_ulp, qnan_bits, sub_floor) in [
+        (Dtype::BF16, Dtype::BF16, 2.0f32.powi(-8), 0x7fc0u32, 0.0f32),
+        (Dtype::F16, Dtype::F16, 2.0f32.powi(-11), 0x7e00u32, 2.0f32.powi(-24)),
+        (Dtype::F32, Dtype::BF16, 2.0f32.powi(-8), 0x7fc0u32, 0.0f32),
+        (Dtype::F32, Dtype::F16, 2.0f32.powi(-11), 0x7e00u32, 2.0f32.powi(-24)),
+    ] {
+        for &(e, top_k, norm, scale, with_bias) in &[
+            (32usize, 4usize, true, 1.0f32, true),
+            (32, 4, false, 1.75, false),
+            (128, 8, true, 2.5, true),
+            (512, 16, true, 1.0, true),
+        ] {
+            let t = 5usize;
+            let mut lv = vec![0.0f32; t * (e + 1)];
+            for r in 0..t {
+                for col in 0..e {
+                    let perm = ((col * 73 + r * 19) % e) as f32;
+                    lv[r * (e + 1) + col] = -2.5 + 5.0 * (perm / (e as f32));
+                }
+                lv[r * (e + 1) + e] = 0.75;
+            }
+            let logits = Array::from_slice(&lv, &[t, e + 1], Device::Gpu)
+                .unwrap()
+                .try_astype(ldt)
+                .unwrap()
+                .try_slice(1, 0, e)
+                .unwrap();
+            let bias = with_bias.then(|| {
+                let bv: Vec<f32> = (0..e).map(|i| ((i * 97 + 13) % e) as f32 * (0.12 / (e as f32)) - 0.06).collect();
+                Array::from_slice(&bv, &[e], Device::Gpu).unwrap()
+            });
+            let cfg = V3RoutingConfig { sigmoid_routing: true, routed_scaling_factor: scale, n_group: 1, topk_group: 1 };
+            let idx_fast = logits.try_fast_moe_route_v3_topk(top_k, bias.as_ref()).unwrap();
+            let (idx_ref, w_ref) = route_v3(&logits, top_k, norm, &cfg, bias.as_ref(), ydt).unwrap();
+            assert_eq!(idx_fast.to_bits().unwrap(), idx_ref.to_bits().unwrap(), "({ldt:?},{ydt:?}) E={e} k={top_k}");
+            let wf = w_ref.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+
+            for (d_test, signed) in [(96usize, false), (99usize, true)] {
+                let yv: Vec<f32> = (0..t * top_k * d_test)
+                    .map(|_| if signed { rng.uniform(-3.0, 3.0) } else { rng.uniform(0.05, 3.0) })
+                    .collect();
+                let y = Array::from_slice(&yv, &[t, top_k, d_test], Device::Gpu).unwrap().try_astype(ydt).unwrap();
+                let y_f32 = y.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let out_fast = y.try_fast_moe_combine_sigmoid(&logits, &idx_fast, norm, scale).unwrap();
+                let out_fast2 = y.try_fast_moe_combine_sigmoid(&logits, &idx_fast, norm, scale).unwrap();
+                assert_eq!(out_fast.to_bits().unwrap(), out_fast2.to_bits().unwrap());
+                let out_ref = combine(&w_ref, &y).unwrap();
+                let of = out_fast.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let or = out_ref.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                for row in 0..t {
+                    for col in 0..d_test {
+                        let flat = row * d_test + col;
+                        let (a, b) = (of[flat], or[flat]);
+                        let slot_mag: f32 = (0..top_k)
+                            .map(|j| (wf[row * top_k + j] * y_f32[(row * top_k + j) * d_test + col]).abs())
+                            .sum();
+                        let ref_scale = if signed { slot_mag.max(a.abs().max(b.abs())) } else { a.abs().max(b.abs()) };
+                        let allow = 3.0 * half_ulp * ref_scale + 2.0 * sub_floor;
+                        assert!(
+                            (a - b).abs() <= allow,
+                            "({ldt:?},{ydt:?}) E={e} k={top_k} d={d_test} signed={signed} scale={scale} [{row},{col}]: {a} vs {b} (allow {allow})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Edge cases on `(ldt, ydt)`: OOB `idx >= E`, NaN selected logit, and NaN/±0/subnormal `y` (`scale != 1.0`).
+        let l_oob = Array::from_slice(&[0.25f32, -0.5, 0.75, 0.125], &[1, 4], Device::Gpu).unwrap().try_astype(ldt).unwrap();
+        let y_oob = Array::from_slice(&[1.0f32; 10], &[1, 2, 5], Device::Gpu).unwrap().try_astype(ydt).unwrap();
+        let idx_oob = Array::from_indices(&[1u32, 4], &[1, 2], Device::Gpu).unwrap();
+        assert_eq!(y_oob.try_fast_moe_combine_sigmoid(&l_oob, &idx_oob, true, 1.5).unwrap().to_bits().unwrap(), vec![qnan_bits; 5]);
+
+        let l_nan_sel = Array::from_slice(&[0.25f32, f32::NAN, -0.5, 0.75], &[1, 4], Device::Gpu).unwrap().try_astype(ldt).unwrap();
+        let idx_nan_sel = Array::from_indices(&[0u32, 1], &[1, 2], Device::Gpu).unwrap();
+        assert_eq!(y_oob.try_fast_moe_combine_sigmoid(&l_nan_sel, &idx_nan_sel, true, 1.25).unwrap().to_bits().unwrap(), vec![qnan_bits; 5]);
+
+        let (y_qnan_u16, y_sub_u16, y_one_u16) = if ydt == Dtype::BF16 {
+            (0x7fc0u16, 0x007fu16, 0x3f80u16)
+        } else {
+            (0x7e00u16, 0x03ffu16, 0x3c00u16)
+        };
+        let y_special = Array::from_bits16(
+            &[0x8000, 0x0000, y_sub_u16, y_qnan_u16, y_one_u16, 0x0001, 0x8000, y_sub_u16, y_one_u16, y_one_u16],
+            &[1, 2, 5],
+            ydt,
+            Device::Gpu,
+        )
+        .unwrap();
+        let cfg_sc = V3RoutingConfig { sigmoid_routing: true, routed_scaling_factor: 1.75, n_group: 1, topk_group: 1 };
+        let idx_sp = l_oob.try_fast_moe_route_v3_topk(2, None).unwrap();
+        let (idx_sp_ref, w_sp_ref) = route_v3(&l_oob, 2, true, &cfg_sc, None, ydt).unwrap();
+        assert_eq!(idx_sp.to_bits().unwrap(), idx_sp_ref.to_bits().unwrap());
+        let out_sp = y_special.try_fast_moe_combine_sigmoid(&l_oob, &idx_sp, true, 1.75).unwrap();
+        let out_sp_ref = combine(&w_sp_ref, &y_special).unwrap();
+        assert_eq!(out_sp.to_bits().unwrap()[3], qnan_bits);
+        assert_eq!(out_sp_ref.to_bits().unwrap()[3], qnan_bits);
+        let sp_f = out_sp.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+        let sp_r = out_sp_ref.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+        for col in [0usize, 1, 2, 4] {
+            let allow = 3.0 * half_ulp * sp_f[col].abs().max(sp_r[col].abs()) + 2.0 * sub_floor;
+            assert!((sp_f[col] - sp_r[col]).abs() <= allow, "({ldt:?},{ydt:?}) special y col={col}: {} vs {}", sp_f[col], sp_r[col]);
+        }
+    }
+
+    // 3. End-to-end shared `SparseMoe::forward_with` in `BF16` and `F16` (`ExecMode::Fast`).
+    for dt in [Dtype::BF16, Dtype::F16] {
+        let (e, d, fe, top_k) = (32usize, 16usize, 16usize, 4usize);
+        let lin = |r: usize, c: usize, s: u64| Linear::Dense {
+            w: Array::from_slice(&rand(r * c, s, -0.3, 0.3), &[r, c], Device::Gpu).unwrap().try_astype(dt).unwrap(),
+            bias: None,
+        };
+        let exp = |r: usize, c: usize, s: u64| Experts::Dense {
+            w: Array::from_slice(&rand(e * r * c, s, -0.3, 0.3), &[e, r, c], Device::Gpu).unwrap().try_astype(dt).unwrap(),
+        };
+        let moe = SparseMoe {
+            router: lin(e, d, 901),
+            gate: exp(fe, d, 902),
+            up: exp(fe, d, 903),
+            down: exp(d, fe, 904),
+            top_k,
+            norm_topk_prob: true,
+            sigmoid_pre_input: false,
+            v3_routing: V3RoutingConfig { sigmoid_routing: true, routed_scaling_factor: 1.5, n_group: 1, topk_group: 1 },
+            exp_probs_b: Some(Array::from_slice(&rand(e, 905, -0.05, 0.05), &[e], Device::Gpu).unwrap()),
+            shared: None,
+        };
+        let x = Array::from_slice(&rand(2 * d, 906, -1.0, 1.0), &[2, d], Device::Gpu).unwrap().try_astype(dt).unwrap();
+        let y1 = moe.forward_with(&x, MatmulImpl::Fast).unwrap();
+        let y2 = moe.forward_with(&x, MatmulImpl::Fast).unwrap();
+        assert_eq!(prim_count(&[&y1], "FastMoeRouteV3TopK"), 1, "{dt:?} SparseMoe must fuse route_v3");
+        assert_eq!(prim_count(&[&y1], "FastMoeCombineSigmoid"), 1, "{dt:?} SparseMoe must fuse combine");
+        assert_eq!(y1.dtype(), dt);
+        assert_eq!(y1.to_bits().unwrap(), y2.to_bits().unwrap(), "{dt:?} SparseMoe repeat-run determinism");
+    }
+}
+
+#[test]
 fn lfm2_fast_prims_cpu_and_autodiff_refusal_strings() {
     let _g = serial();
     let proj_cpu = Array::from_slice(&[1.0f32; 12], &[1, 1, 12], Device::Cpu).unwrap();

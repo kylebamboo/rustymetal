@@ -81,9 +81,20 @@ plus 12 KB of K/V per token (6 attention layers x 2 x 8 heads x 64 x bf16).
 
 Under `ExecMode::Exact` (`--exact`, `--t2`, `--cpu`, library defaults, and autodiff), **zero** `Prim::Fast*` primitives are
 constructed; the Tier T2 `0-ULP` (`GPU == CPU`) contract above and `tests/lfm2/synth.rs` hold untouched. Under
-`ExecMode::Fast` on `Device::Gpu` (when `!force_no_fast_fusion`), three decode fusions collapse single-token dispatch and
-barrier overhead across LFM2, LFM2-MoE, and the shared Nemotron-H block loop while preserving Tier T0 (`0-ULP` repeat-run
-`to_bits()` determinism on the same chip and OS, fixed reduction trees, ascending loops, no atomics):
+`ExecMode::Fast` on `Device::Gpu` (when `!force_no_fast_fusion`), three Fast-tier fusions collapse decode (and short-prefill)
+dispatch and barrier overhead while preserving Tier T0 (`0-ULP` repeat-run `to_bits()` determinism on the same chip and OS,
+fixed reduction trees, ascending loops, no atomics).
+
+**Cross-model reach:** `Prim::FastLfm2ShortConv` is LFM2-specific (`src/lfm2.rs`, single-token `T == 1`), whereas the other
+two fusions live in shared modules and therefore fire under `ExecMode::Fast` on every model meeting their static guards:
+- `Prim::FastMoeRouteV3TopK` + `Prim::FastMoeCombineSigmoid` live in shared `SparseMoe` (`src/moe/layer.rs`), firing on any
+  model that uses sigmoid `route_v3` with `n_group == 1, 1 <= top_k <= 16, top_k <= E <= 512` (including LFM2-MoE,
+  Nemotron-H, MiniCPM5-MoE, Kimi-Linear, and qualifying DeepSeek-V3 / GLM-5 configs) across `F32`, `BF16`, and `F16`
+  activations with matching or `F32` router logits (`(logits_dt, y_dt)` in
+  `{f32/f32, bf16/bf16, f16/f16, f32/bf16, f32/f16}`).
+- `Prim::FastAddRmsNorm` lives in shared `src/nemotron_h/forward.rs`, firing across all Nemotron-H-family block loops
+  (including LFM2 and LFM2-MoE) for `rows = B * T <= 16` — covering both single-token decode (`T == 1`) and short prefill /
+  multi-token steps up to 16 rows.
 
 1. **`Prim::FastLfm2ShortConv` (`t1_lfm2_shortconv_decode`, `msl/fast/shortconv_t1.metal`, `Domain::FastAttn`):**
    - **Trigger:** `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion && T == 1 && F32 && K >= 2` (distinct from
@@ -98,38 +109,54 @@ barrier overhead across LFM2, LFM2-MoE, and the shared Nemotron-H block loop whi
      (allowing FMA contraction of `tap_j * w_j + acc`), `y` does **not** claim `0-ULP` vs `conv_of_rows`: on non-cancelling
      inputs `y` stays within **`<= 4 ULP`** (`f32`; under near-exact tap cancellation, `|y - y_ref| <= 4 * 2^-23 * |c| * sum_j |tap_j * w_j|`), with `0-ULP` repeat-run GPU `to_bits()` determinism.
 2. **`Prim::FastMoeRouteV3TopK` + `Prim::FastMoeCombineSigmoid` (`t1_moe_route_v3_topk_<lt>` + `t1_moe_combine_sigmoid_<lt>_<dt>`, `msl/fast/moe_route_t1.metal`, `Domain::FastMoe`):**
-   - **Trigger:** `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion && n_group == 1 && sigmoid_routing && 1 <= top_k <= 16 && top_k <= E <= 512` (with `F32` `exp_probs_b` when present).
+   - **Trigger:** `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion && n_group == 1 && sigmoid_routing && 1 <= top_k <= 16 && top_k <= E <= 512` for float activations `dt in {F32, BF16, F16}` with `logits.dtype() in {dt, F32}` (and `F32` `exp_probs_b` when present), shared across `SparseMoe` callers.
    - **Schedule:** `t1_moe_route_v3_topk` (one 32-lane simdgroup per token row, 0 SRAM, 0 barriers) evaluates
      `s[e] = 1.0f / (1.0f + precise::exp(-f32(logits[e])))` (never `fast::exp`), `sel[e] = s[e] + bias[e]` in `f32`,
      selects the `top_k` entries first under `(desc_key(sel[e]), e)` (flushed subnormals, `-0 == +0`, ascending expert-ID
      tie-break, NaN last), and emits `idx: U32 [T, top_k]` sorted in **ascending expert-ID order**.
      `t1_moe_combine_sigmoid` recomputes `s_j = 1.0f / (1.0f + precise::exp(-f32(logits[idx[j]])))` in registers (0
-     intermediate `w` buffer; `idx[j] >= E` yields canonical quiet NaN `0x7fc00000`), reduces `sum` with the 32-lane XOR
-     butterfly of `sum_axes(-1)` (`offsets 16, 8, 4, 2, 1`), divides by `sum + 1e-20f` when `norm_topk_prob`, multiplies by
-     `routed_scaling_factor` only when `!= 1.0f` (skipped at `1.0f`), rounds `w_j` once to the activation dtype, and
-     accumulates `acc = fma(w_j, f32(y[j, d]), acc)` from `+0.0f` in ascending slot order `j = 0..top_k - 1` (matching
+     intermediate `w` buffer; `idx[j] >= E` or `NaN` selected logit yields canonical quiet NaN: `0x7fc00000` in `f32`,
+     `0x7fc0` in `bf16`, `0x7e00` in `f16`), reduces `sum` with the 32-lane XOR butterfly of `sum_axes(-1)` (`offsets 16,
+     8, 4, 2, 1`), divides by `sum + 1e-20f` when `norm_topk_prob`, multiplies by `routed_scaling_factor` only when
+     `!= 1.0f` (skipped at `1.0f`), rounds `w_j` once to the activation dtype, and accumulates
+     `acc = fma(w_j, f32(y[j, d]), acc)` from `+0.0f` in ascending slot order `j = 0..top_k - 1` (matching
      `reference::linalg::dot_chain`).
    - **Tolerance class:** Because `Domain::FastMoe` does not link `math.metal`, `precise::exp` does not claim `0-ULP`
-     against owned `exp_f32`. When expert selection margins exceed `precise::exp` last-bit rounding (`> 1e-5`), `idx` is
-     exact (`to_bits()`) against `route_v3` and the combined `f32` output is within **`<= 8 ULP`** on non-cancelling rows
-     (`|out - out_ref| <= 8 * 2^-23 * sum_j |w_j * y[j, d]|` under slot cancellation; `<= 2 ULP` in `bf16`/`f16`), with
-     `0-ULP` repeat-run GPU `to_bits()` determinism.
+     against owned `exp_f32`. When expert selection margins exceed `precise::exp` last-bit rounding (`> 1e-5`, or on exact
+     ties), `idx` is exact (`to_bits()`) against `route_v3`. For `f32/f32`, the combined output is within **`<= 8 ULP`** on
+     non-cancelling rows (`|out - out_ref| <= 8 * 2^-23 * max(sum_j |w_j * y[j, d]|, max(|out|, |out_ref|))` under slot
+     cancellation). For `bf16` (`bf16/bf16`, `f32/bf16`) and `f16` (`f16/f16`, `f32/f16`), the combined output satisfies
+     the measured relative bounds **`|out - out_ref| <= 3 * 2^-8 * max(|out|, |out_ref|)`** in `bf16` and
+     **`|out - out_ref| <= 3 * 2^-11 * max(|out|, |out_ref|) + 2 * 2^-24`** in `f16` on non-cancelling rows (replacing
+     `max(|out|, |out_ref|)` with `max(sum_j |w_j * y[j, d]|, max(|out|, |out_ref|))` under signed slot cancellation;
+     `2 * 2^-24` accounts for `f16` subnormal spacing), with `0-ULP` repeat-run GPU `to_bits()` determinism.
 3. **`Prim::FastAddRmsNorm` (`t1_attn_add_rms_norm_<dt>_<wt>`, `msl/fast/norm_t1.metal`, `Domain::FastAttn`):**
    - **Trigger:** `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion && rows <= 16 && fast_fusion_caps().1 && out.dtype() == x.dtype()` (norm weight in `x.dtype()` or `F32`). Wired across the `N - 1` inter-block boundaries of
-     `nemotron_h/forward.rs` (47 boundaries on 48-block LFM2-8B-A1B; the trailing `token_embd_norm` outside the loop is
-     unfused).
+     shared `nemotron_h/forward.rs` for `rows = B * T <= 16` (both single-token decode and short prefill; 47 boundaries on
+     48-block LFM2-8B-A1B; the trailing `token_embd_norm` outside the loop is unfused).
    - **Schedule & tolerance class:** One 1024-thread threadgroup per row writes `[2, rows, n]`: plane `[0]` is
-     `s = R(x + out)`, **`0-ULP` bit-identical (`to_bits()`)** to unfused `x + out`; plane `[1]` is
-     `h = R(rms_norm(s, w, eps))` reduced over the 1024-thread `t1_norm_tg_sum` tree, bounded within **`<= 8 ULP`** in
-     `f32` (`<= 3 ULP` in `bf16`/`f16`) against the unfused 256-thread `RmsNorm` and within a multi-step teacher-forced KL
-     band (`mean KL < 1e-3`), with `0-ULP` repeat-run GPU `to_bits()` determinism.
+     `s = R(x + out)`, **`0-ULP` bit-identical (`to_bits()`)** to unfused `x + out` across `f32`, `bf16`, and `f16`; plane
+     `[1]` is `h = R(rms_norm(s, w, eps))` reduced over the 1024-thread `t1_norm_tg_sum` tree, bounded within **`<= 8 ULP`**
+     on normal `f32` outputs and within the measured relative bounds **`|h - h_ref| <= 3 * 2^-8 * max(|h|, |h_ref|)`** in
+     `bf16` and **`|h - h_ref| <= 3 * 2^-11 * max(|h|, |h_ref|)`** in `f16` against the unfused 256-thread `RmsNorm`.
+     Across a 300-step teacher-forced rollout, fused `ExecMode::Fast` stays within `mean KL < 1e-4, max KL < 1e-2` vs
+     unfused `ExecMode::Fast` and `mean KL < 1e-3` vs `ExecMode::Exact`, with `0-ULP` repeat-run GPU `to_bits()`
+     determinism.
 
 ### Fallback and Refusal Rules
 
-- **Deterministic silent fallback to unfused ops:** Whenever `exec_mode != ExecMode::Fast`, `device != Device::Gpu`,
-  `force_no_fast_fusion(true)`, `T != 1` (for `ShortConv`), `rows > 16` or `!fast_fusion_caps().1` or
-  `out.dtype() != x.dtype()` (for `FastAddRmsNorm`), or `n_group != 1 || !sigmoid_routing || E > 512 || top_k > 16` (for
-  MoE routing/combine), the builders compose the existing unfused `Array` ops with zero error.
+- **Deterministic silent fallback to unfused ops:** In the model and layer callers (`lfm2.rs`, `nemotron_h/forward.rs`,
+  `moe/layer.rs`), whenever `exec_mode != ExecMode::Fast`, `device != Device::Gpu`, `force_no_fast_fusion(true)`, `T != 1`
+  or non-`F32` (for `ShortConv`), `rows > 16` or `!fast_fusion_caps().1` or `out.dtype() != x.dtype()` (checked in
+  `nemotron_h/forward.rs` before calling `Array::try_fast_add_rms_norm`; `Array::try_fast_add_rms_norm` itself silently
+  falls back on `device != Device::Gpu`, `rows > 16`, or `!fast_fusion_caps().1`), or
+  `n_group != 1 || !sigmoid_routing || E > 512 || top_k > 16` (for MoE routing/combine), the callers compose the existing
+  unfused `Array` ops with zero error.
+- **Direct builder validation (`Error::InvalidArgument`):** Direct calls to `Array::try_fast_add_rms_norm` return
+  `Error::InvalidArgument` on mismatched shape, device, or dtype (including `out.dtype() != self.dtype()` or a weight dtype
+  other than `self.dtype()` / `Dtype::F32`) rather than implicitly casting; direct calls to `try_fast_lfm2_shortconv`,
+  `try_fast_moe_route_v3_topk`, and `try_fast_moe_combine_sigmoid` likewise return `Error::InvalidArgument` on invalid
+  shapes or dtypes.
 - **Pinned errors:**
   - CPU evaluation (`Error::Unsupported`):
     - `"FastLfm2ShortConv is GPU-only (ExecMode::Fast)"`
