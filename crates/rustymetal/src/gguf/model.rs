@@ -42,7 +42,7 @@ impl Gguf {
         if self.get("prism.hadamard.version").is_some() {
             return Err(Error::Unsupported("GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented".into()));
         }
-        let mut mc = self.model_config()?;
+        let mc = self.model_config()?;
         let ple_overrides = crate::ple_store::resolve_external_overrides(offload, Some(self))?;
         if !offload.engram_shards().is_empty() {
             return Err(Error::InvalidArgument(
@@ -122,30 +122,42 @@ impl Gguf {
         if !rs_check.is_identity() {
             return Err(Error::Unsupported(format!("GGUF RoPE scaling {:?}", mc.rope_scaling)));
         }
-        if mc.arch.is_inkling2() {
-            return self.load_inkling2_model(&mc, opts, moe_store.as_ref());
+        let model = if mc.arch.is_inkling2() {
+            self.load_inkling2_model(&mc, opts, moe_store.as_ref())?
+        } else if mc.arch == Arch::Gemma4 {
+            self.load_gemma4_model(&mc, opts, moe_store.as_ref())?
+        } else if mc.arch == Arch::DeepSeek2 {
+            self.load_deepseek2_model(&mc, opts, moe_store.as_ref())?
+        } else if mc.arch == Arch::Glm5Next {
+            self.load_glm5_model(&mc, opts, moe_store.as_ref())?
+        } else if mc.arch == Arch::KimiLinear {
+            self.load_kimi_linear_model(&mc, opts, moe_store.as_ref())?
+        } else if mc.arch == Arch::GptOss {
+            self.load_gpt_oss_model(&mc, opts, moe_store.as_ref())?
+        } else if mc.arch.is_nemotron_h() {
+            self.load_nemotron_h_model(&mc, opts, moe_store.as_ref())?
+        } else if mc.arch.is_lfm2() {
+            self.load_lfm2_model(&mc, opts, moe_store.as_ref())?
+        } else {
+            self.load_standard_model(mc, opts, moe_store.as_ref(), ple_overrides, planned_rung, free_ram_bytes, llama_divisors)?
+        };
+        if let Some(store) = &moe_store {
+            crate::moe_store::attach_model_lookahead(store, &model);
         }
-        if mc.arch == Arch::Gemma4 {
-            return self.load_gemma4_model(&mc, opts, moe_store.as_ref());
-        }
-        if mc.arch == Arch::DeepSeek2 {
-            return self.load_deepseek2_model(&mc, opts, moe_store.as_ref());
-        }
-        if mc.arch == Arch::Glm5Next {
-            return self.load_glm5_model(&mc, opts, moe_store.as_ref());
-        }
-        if mc.arch == Arch::KimiLinear {
-            return self.load_kimi_linear_model(&mc, opts, moe_store.as_ref());
-        }
-        if mc.arch == Arch::GptOss {
-            return self.load_gpt_oss_model(&mc, opts, moe_store.as_ref());
-        }
-        if mc.arch.is_nemotron_h() {
-            return self.load_nemotron_h_model(&mc, opts, moe_store.as_ref());
-        }
-        if mc.arch.is_lfm2() {
-            return self.load_lfm2_model(&mc, opts, moe_store.as_ref());
-        }
+        Ok(model)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_standard_model(
+        &self,
+        mut mc: ModelConfig,
+        opts: GgufLoadOptions,
+        moe_store: Option<&std::sync::Arc<crate::moe_store::MoeOffloadStore>>,
+        ple_overrides: std::collections::BTreeMap<u16, crate::ple_store::PleTensorDescriptor>,
+        planned_rung: OffloadRung,
+        free_ram_bytes: u64,
+        llama_divisors: Option<Vec<f32>>,
+    ) -> Result<LlamaModel> {
         let has_divisors = llama_divisors.is_some();
         if let Some(divisors) = llama_divisors {
             mc.config.rope_scaling = crate::rope::Scaling::FreqDivisors { divisors };

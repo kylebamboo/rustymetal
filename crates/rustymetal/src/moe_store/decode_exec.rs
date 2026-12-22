@@ -19,11 +19,8 @@ pub(super) struct PoolEntry {
     pub arena: MetalComponentPlanes,
 }
 
-const fn virt_layer_id(phys_layer: u16, comp_idx: usize) -> Option<u16> {
-    match phys_layer.checked_mul(4) {
-        Some(base) => base.checked_add(comp_idx as u16),
-        None => None,
-    }
+pub(super) const fn virt_layer_id(phys_layer: u16, comp_idx: usize) -> Option<u16> {
+    match phys_layer.checked_mul(4) { Some(base) => base.checked_add(comp_idx as u16), None => None }
 }
 
 pub(super) fn rollback_all(
@@ -90,6 +87,7 @@ fn build_decode_jobs(
 pub(super) fn eval_decode_span<F>(
     device: Device,
     pools: &mut BTreeMap<ComponentPoolKey, PoolEntry>,
+    lookahead: Option<&mut super::lookahead_runtime::LookaheadRuntime>,
     desc: &PhysicalMoeLayerDesc,
     idx_u32: &[u32],
     orig_idx: &Array,
@@ -130,7 +128,20 @@ where
         for (key, _) in &reserved {
             if let Some(p) = pools.get_mut(key) { p.arena.check_exclusive()?; }
         }
-        let mut jobs = build_decode_jobs(desc, raw_misses)?;
+        let fulfilled = if let Some(la) = lookahead {
+            let mut exps: Vec<u16> = raw_misses.iter().map(|&(_, _, e, _)| e).collect();
+            exps.sort_unstable();
+            exps.dedup();
+            la.fulfill_for_layer(desc.phys_layer, &exps)
+        } else { BTreeMap::new() };
+        let mut rem_misses = Vec::with_capacity(raw_misses.len());
+        for (key, c_idx, exp, slot) in raw_misses {
+            if let Some(st_c) = fulfilled.get(&exp).and_then(|s| s.components.get(c_idx)) {
+                let entry = pools.get_mut(&key).ok_or(MoeStoreError::ComponentCountMismatch)?;
+                entry.arena.write_slot(slot, &st_c.qs, &st_c.meta)?;
+            } else { rem_misses.push((key, c_idx, exp, slot)); }
+        }
+        let mut jobs = build_decode_jobs(desc, rem_misses)?;
         load_decode_jobs_parallel(&mut jobs, 4)?;
         for t in &jobs {
             let entry = pools.get_mut(&t.pool_key).ok_or(MoeStoreError::ComponentCountMismatch)?;

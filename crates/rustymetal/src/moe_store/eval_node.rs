@@ -1,6 +1,6 @@
 //! Runtime `MoeOffloadStore` (`Mutex`-owned zero-`unsafe` arenas + mutually exclusive lazy
-//! `PrefillStagingRing`), decode 1-sync/layer & power-of-2 chunking, and training/WSP guards
-//! (`docs/FP_CONTRACT_SSD_OFFLOAD.md` §6.3).
+//! `PrefillStagingRing` + optional Slice 3 speculative lookahead), decode 1-sync/layer &
+//! power-of-2 chunking, and training/WSP guards (`docs/FP_CONTRACT_SSD_OFFLOAD.md` §§6–7).
 
 #![deny(unsafe_code)]
 
@@ -10,11 +10,13 @@ use super::layout::{
     ComponentPoolKey, ComponentRole, ComponentSpec, PartitionedMoePlan, PhysicalMoeLayerDesc,
     PrefillStagingMode,
 };
-use super::prefill_ring::{DirectoryLifecycle, GpuFenceTicket, NoopStreamSync, PrefillStagingRing};
+use super::lookahead::{LookaheadConfig, LookaheadStats};
+use super::lookahead_runtime::LookaheadRuntime;
+use super::prefill_bank::run_prefill_layer_step;
+use super::prefill_ring::PrefillStagingRing;
 use super::MoeStoreError;
-use crate::eval::eval_submit;
 use crate::moe::Experts;
-use crate::offload::{MoeSlotDirectory, OffloadRung};
+use crate::offload::{MoeSlotDirectory, OffloadRung, SlotDirSnapshot};
 use crate::{Array, Device, Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -31,21 +33,15 @@ pub struct OffloadedExpert {
     pub cols: usize,
 }
 
-struct AllDirs<'a>(&'a mut BTreeMap<ComponentPoolKey, PoolEntry>);
-
-impl DirectoryLifecycle for AllDirs<'_> {
-    fn clear_all(&mut self) { for p in self.0.values_mut() { p.dir.clear_all(); } }
-    fn seed_prefill_banks(&mut self, _b0: Option<(u16, usize)>, _b1: Option<(u16, usize)>, _n: usize) {}
-}
-
 struct MoeStoreState {
     pools: BTreeMap<ComponentPoolKey, PoolEntry>,
     prefill: Option<PrefillStagingRing>,
     prefill_step: usize,
     in_prefill: bool,
+    lookahead: Option<LookaheadRuntime>,
 }
 
-/// Model-level owner of offloaded MoE arenas and mutually exclusive prefill staging (`#![deny(unsafe_code)]`).
+/// Model-level owner of offloaded MoE arenas, prefill staging, and Slice 3 lookahead (`#![deny(unsafe_code)]`).
 pub struct MoeOffloadStore {
     rung: OffloadRung,
     device: Device,
@@ -61,6 +57,13 @@ pub struct MoeOffloadStore {
 impl MoeOffloadStore {
     pub fn new(
         rung: OffloadRung, layers: Vec<PhysicalMoeLayerDesc>, plan: &PartitionedMoePlan, device: Device,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_lookahead(rung, layers, plan, device, None)
+    }
+
+    pub fn new_with_lookahead(
+        rung: OffloadRung, layers: Vec<PhysicalMoeLayerDesc>, plan: &PartitionedMoePlan,
+        device: Device, lookahead: Option<LookaheadConfig>,
     ) -> Result<Arc<Self>> {
         let mut layer_map = BTreeMap::new();
         for l in layers {
@@ -87,11 +90,31 @@ impl MoeOffloadStore {
         let prefill = if rung == OffloadRung::SequentialLayerDoubleBuffer && has_prefill_staging {
             Some(PrefillStagingRing::new(plan.prefill_mode, device)?)
         } else { None };
+        let la_rt = match lookahead {
+            Some(cfg) => Some(LookaheadRuntime::new(cfg, plan.resident_layers.clone())?),
+            None => None,
+        };
         Ok(Arc::new(Self {
             rung, device, layers: layer_map, offloaded_order: plan.offloaded_layers.clone(),
             resident_layers: plan.resident_layers.clone(), pool_specs, prefill_mode: plan.prefill_mode,
-            has_prefill_staging, state: Mutex::new(MoeStoreState { pools, prefill, prefill_step: 0, in_prefill: false }),
+            has_prefill_staging,
+            state: Mutex::new(MoeStoreState { pools, prefill, prefill_step: 0, in_prefill: false, lookahead: la_rt }),
         }))
+    }
+
+    pub fn enable_lookahead(&self, cfg: LookaheadConfig) -> Result<()> {
+        let rt = LookaheadRuntime::new(cfg, self.resident_layers.clone())?;
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).lookahead = Some(rt);
+        Ok(())
+    }
+
+    pub fn lookahead_stats(&self) -> Option<LookaheadStats> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).lookahead.as_ref().map(LookaheadRuntime::stats)
+    }
+
+    pub fn directory_snapshot(&self) -> BTreeMap<ComponentPoolKey, SlotDirSnapshot> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pools.iter().map(|(&k, p)| (k, p.dir.snapshot())).collect()
     }
 
     pub const fn rung(&self) -> OffloadRung { self.rung }
@@ -106,20 +129,16 @@ impl MoeOffloadStore {
     }
 
     fn next_offloaded_layer(&self, phys_layer: u16) -> Option<u16> {
-        let pos = self.offloaded_order.iter().position(|&l| l == phys_layer)?;
-        self.offloaded_order.get(pos + 1).copied()
+        self.offloaded_order.get(self.offloaded_order.iter().position(|&l| l == phys_layer)? + 1).copied()
     }
 
     fn build_decode_pools(&self) -> Result<BTreeMap<ComponentPoolKey, PoolEntry>> {
-        let mut pools = BTreeMap::new();
-        for &(key, slots, spec) in &self.pool_specs {
-            let arena = MetalComponentPlanes::new_zeroed(slots, spec, self.device)?;
-            pools.insert(key, PoolEntry { dir: MoeSlotDirectory::new(slots), arena });
-        }
-        Ok(pools)
+        self.pool_specs.iter().map(|&(key, slots, spec)| {
+            Ok((key, PoolEntry { dir: MoeSlotDirectory::new(slots), arena: MetalComponentPlanes::new_zeroed(slots, spec, self.device)? }))
+        }).collect()
     }
 
-    /// Execute one offloaded MoE layer with 1 GPU sync (decode) or global ping-pong (prefill/Rung 3).
+    /// Execute one offloaded MoE layer with 1 GPU sync (decode + optional lookahead) or global ping-pong (prefill/Rung 3).
     pub fn eval_layer<F>(&self, phys_layer: u16, orig_idx: &Array, eval_deps: &[&Array], mut run_fn: F) -> Result<Array>
     where
         F: FnMut(&[Experts], &[Array], &Array, Range<usize>) -> Result<Array>,
@@ -135,76 +154,42 @@ impl MoeOffloadStore {
         };
         let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.rung == OffloadRung::SequentialLayerDoubleBuffer || (t >= 32 && self.has_prefill_staging) {
-            return self.eval_prefill_layer(&mut st, desc, orig_idx, t, &mut run_fn);
+            if let Some(la) = st.lookahead.as_mut() { la.abandon(); }
+            if st.prefill.is_none() {
+                for p in st.pools.values_mut() { p.arena.check_exclusive()?; }
+                st.pools.clear();
+                st.prefill = Some(PrefillStagingRing::new(self.prefill_mode, self.device)?);
+            }
+            let MoeStoreState { pools, prefill, prefill_step, in_prefill, .. } = &mut *st;
+            let ring = prefill.as_mut().ok_or(MoeStoreError::ArenaBufferTooSmall)?;
+            return run_prefill_layer_step(ring, pools, in_prefill, prefill_step, desc, self.next_offloaded_layer(desc.phys_layer), &self.layers, orig_idx, t, &mut run_fn);
         }
-        if st.in_prefill || st.prefill.is_some() {
-            st.prefill = None;
-            st.in_prefill = false;
-            st.prefill_step = 0;
-        }
+        if st.in_prefill || st.prefill.is_some() { (st.prefill, st.in_prefill, st.prefill_step) = (None, false, 0); }
         if st.pools.is_empty() && !self.pool_specs.is_empty() { st.pools = self.build_decode_pools()?; }
         let idx_u32 = orig_idx.to_bits()?;
+        let cur_step = st.lookahead.as_mut().and_then(|la| la.on_layer_arrive(phys_layer, &idx_u32, desc.num_experts));
         let eff_cap = effective_layer_slot_cap(desc, &st.pools)?;
         let tok_rows: Vec<&[u32]> = idx_u32.chunks_exact(top_k).collect();
         let uniq: BTreeSet<u32> = idx_u32.iter().copied().filter(|&e| (e as usize) < desc.num_experts).collect();
-        if uniq.len() <= eff_cap {
-            return eval_decode_span(self.device, &mut st.pools, desc, &idx_u32, orig_idx, 0..t, top_k, &mut run_fn);
-        }
-        let spans = partition_tokens_by_slot_cap(&tok_rows, desc.num_experts, top_k, eff_cap)?;
-        let mut outs = Vec::with_capacity(spans.len());
-        for span in spans {
-            let sub_idx = orig_idx.try_slice(0, span.start, span.end)?;
-            let sub_u32 = &idx_u32[span.start * top_k..span.end * top_k];
-            let chunk_out = eval_decode_span(self.device, &mut st.pools, desc, sub_u32, &sub_idx, span, top_k, &mut run_fn)?;
-            crate::eval(&[&chunk_out])?;
-            outs.push(chunk_out);
-        }
-        let refs: Vec<&Array> = outs.iter().collect();
-        if refs.len() == 1 { Ok(outs.swap_remove(0)) } else { Array::try_concatenate(&refs, 0) }
-    }
-
-    fn eval_prefill_layer<F>(&self, st: &mut MoeStoreState, desc: &PhysicalMoeLayerDesc, orig_idx: &Array, t: usize, run_fn: &mut F) -> Result<Array>
-    where
-        F: FnMut(&[Experts], &[Array], &Array, Range<usize>) -> Result<Array>,
-    {
-        if st.prefill.is_none() {
-            for p in st.pools.values_mut() { p.arena.check_exclusive()?; }
-            st.pools.clear();
-            st.prefill = Some(PrefillStagingRing::new(self.prefill_mode, self.device)?);
-        }
-        let MoeStoreState { pools, prefill, prefill_step, in_prefill } = st;
-        let ring = prefill.as_mut().ok_or(MoeStoreError::ArenaBufferTooSmall)?;
-        let mut sync = NoopStreamSync;
-        let step_res = (|| -> Result<Array> {
-            if !*in_prefill {
-                ring.enter_prefill(&mut AllDirs(pools), &mut sync, Some(desc.phys_layer), &self.layers)?;
-                *in_prefill = true;
-                *prefill_step = 0;
+        let MoeStoreState { pools, lookahead, .. } = &mut *st;
+        let res = if uniq.len() <= eff_cap {
+            eval_decode_span(self.device, pools, lookahead.as_mut(), desc, &idx_u32, orig_idx, 0..t, top_k, &mut run_fn)?
+        } else {
+            let spans = partition_tokens_by_slot_cap(&tok_rows, desc.num_experts, top_k, eff_cap)?;
+            let mut outs = Vec::with_capacity(spans.len());
+            for span in spans {
+                let sub_idx = orig_idx.try_slice(0, span.start, span.end)?;
+                let sub_u32 = &idx_u32[span.start * top_k..span.end * top_k];
+                let chunk_out = eval_decode_span(self.device, pools, lookahead.as_mut(), desc, sub_u32, &sub_idx, span, top_k, &mut run_fn)?;
+                crate::eval(&[&chunk_out])?;
+                outs.push(chunk_out);
             }
-            let binding = ring.prepare_step_bank(*prefill_step, desc.phys_layer, &self.layers, &mut AllDirs(pools), &mut sync)?;
-            let bank = ring.bank(binding.bank_idx);
-            let mut views = Vec::with_capacity(desc.components.len());
-            for (c, &(q_off, m_off)) in desc.components.iter().zip(&binding.plane_offsets) {
-                views.push(bank.view_experts(c.spec, binding.num_experts, q_off, m_off)?);
-            }
-            let slots: Vec<Array> = vec![orig_idx.clone(); desc.components.len()];
-            let out = run_fn(&views, &slots, orig_idx, 0..t)?;
-            drop(views);
-            let ticket = eval_submit(&[&out])?;
-            let next_l = self.next_offloaded_layer(desc.phys_layer);
-            let pf_res = ring.record_bank_dispatch_and_prefetch_next(binding.bank_idx, GpuFenceTicket(0), next_l, &self.layers);
-            let wait_res = ticket.wait();
-            pf_res?;
-            wait_res?;
-            *prefill_step += 1;
-            Ok(out)
-        })();
-        if let Err(e) = step_res {
-            ring.abort_prefill_on_error(&mut AllDirs(pools), &mut sync);
-            *in_prefill = false;
-            *prefill_step = 0;
-            return Err(e);
+            let refs: Vec<&Array> = outs.iter().collect();
+            if refs.len() == 1 { outs.swap_remove(0) } else { Array::try_concatenate(&refs, 0)? }
+        };
+        if (1..=4).contains(&t) && let (Some(step), Some(la)) = (cur_step, lookahead.as_mut()) {
+            la.dispatch_next_for_decode(step, eval_deps.first().copied(), t, &self.layers, pools);
         }
-        step_res
+        Ok(res)
     }
 }

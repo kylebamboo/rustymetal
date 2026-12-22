@@ -204,3 +204,44 @@ whole-layer tuple fragmentation. Fused `ffn_gate_up_exps` uses 2-arena `FusedGat
   - `offload: unknown pinned MoE layer {layer} (valid: {valid:?})`
   - `offload: cannot stream {name:?}: {fmt} is not readable verbatim or by single-expert repack`
   - `offload: {name:?} slot offset {byte_offset} is not 4-byte aligned`
+
+## 7. Speculative Cross-Layer MoE Router Lookahead (Slice 3, `moe_store/lookahead*`)
+
+Speculative lookahead during decode (`S = 1..4`) is **strictly side-effect-free** with respect to
+numerical output and `MoeSlotDirectory` state:
+
+- **L3 Invariance (0-ULP & Identical 2Q State ON vs OFF):**
+  - Enabling or disabling lookahead MUST produce **0-ULP bit-identical** (`to_bits()`) outputs on
+    both CPU and GPU under `ExecMode::Exact` AND **identical `MoeSlotDirectory` state** (slot
+    assignments, `Free`/`Probation`/`Protected` tiers, `last_touch_tick`, `pinned_step`, `tick`,
+    `step_id`, and `protected_count`).
+  - Speculative reads run on a dedicated background worker into a bounded host-only
+    `LookaheadStagingPool` (`8–16 MiB` cap, zero Metal `HostMem`, zero `unsafe`). They NEVER mutate
+    GPU `MTLStorageModeShared` arenas or `MoeSlotDirectory` prior to `eval(&[orig_idx, ...])`
+    completion and `Arc::get_mut` exclusivity checks.
+  - Background staging repacks `(qs, meta)` planes using the exact same `repack_expert_bytes_with_cast`
+    and `load_split_gate_up_pair` functions as synchronous Slice 2 loading (covering verbatim,
+    repacked single-plane, repacked split-plane, `NVFP4` scales, coalesced split `gate_up`, and
+    dense-float casts matching `expected_dense_expert_dtype`).
+  - `fulfill_true_misses` copies only confirmed post-`eval` true misses into already-reserved victim
+    slots, immediately abandons incomplete false positives without blocking, and falls back
+    seamlessly to synchronous Slice 2 loading if the worker panics (RAII `PanicGuard` + `Drop` join
+    with `PoisonError::into_inner`).
+- **T0 Host Predictor (`LookaheadRouterWeights::predict_candidates_t0`):**
+  - Uses deterministic host `f64` arithmetic with `reference::ops::sqrt_f64` and
+    `reference::rope::exp_f64` (zero `libm`), optional pre-folded Gemma 4 `router.scale / sqrt(d_model)`
+    RMSNorm, optional `pre_gate_bias`, optional `post_gate_bias` (`exp_probs_b`), and group-limited
+    top-`topk_group` routing.
+  - Non-finite (`NaN`/`+/-Inf`) scores are filtered out **before** sorting and summing `top2` per
+    group (`grp_scores`) and before final candidate selection, so `NaN` can never outrank finite
+    scores under `f64::total_cmp`.
+  - `LookaheadRouterWeights::validate()` rejects `num_experts > u16::MAX` fail-closed with:
+    `moe_lookahead: num_experts ({n}) exceeds u16::MAX`.
+- **Schedule & Adaptive Throttling:**
+  - `resolve_lookahead_target` walks the logical execution schedule up to `max_hop_distance = 2`,
+    wrapping multi-pass looped MoE schedules (`inkling2_loop`) and skipping pinned resident layers
+    and non-MoE blocks.
+  - `TransitionAccuracyMeter` is a float-free `u16` 16-prediction shift register (`>= 10/16` boost,
+    `>= 4/16` sustain, `< 4/16` throttle to `0` with periodic 1-expert recovery probe), keyed by
+    **`logical_step_idx`** (NOT `phys_layer`) so looped MoE passes throttle independently while
+    `MoeSlotDirectory` remains keyed by `phys_layer`.

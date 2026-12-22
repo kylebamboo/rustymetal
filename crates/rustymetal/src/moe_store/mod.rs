@@ -16,6 +16,14 @@ pub(crate) mod gguf_load;
 mod gguf_scan;
 pub mod layout;
 mod loader;
+pub mod lookahead;
+mod lookahead_attach;
+mod lookahead_meter;
+mod lookahead_router;
+mod lookahead_runtime;
+mod lookahead_score;
+mod lookahead_staging;
+mod lookahead_worker;
 mod partition;
 mod prefill_bank;
 pub mod prefill_ring;
@@ -35,6 +43,16 @@ pub use layout::{
     PartitionedMoePlan, PhysicalMoeLayerDesc, PoolHardwareCaps, PrefillStagingMode,
     partition_moe_layers, use_fused_gate_up_arena,
 };
+pub use lookahead::{
+    AccuracyRegime, DEFAULT_BASE_PREFETCH_K, DEFAULT_BOOST_PREFETCH_K, DEFAULT_MAX_HOP_DISTANCE,
+    DEFAULT_RECOVERY_PROBE_INTERVAL, DEFAULT_STAGING_POOL_BYTES, LookaheadConfig,
+    LookaheadRouterWeights, LookaheadRoutingActivation, LookaheadScheduleStep,
+    LookaheadStagingPool, LookaheadStats, LookaheadTarget, MAX_STAGING_POOL_BYTES,
+    MIN_STAGING_POOL_BYTES, RouterWeightSource, StagedComponentBytes, StagedExpertPlanes,
+    StepAccuracyTracker, TransitionAccuracyMeter, build_logical_schedule,
+    fold_gemma4_router_scale, resolve_lookahead_target,
+};
+pub(crate) use lookahead_attach::attach_model_lookahead;
 pub use prefill_ring::{
     BankPlaneBinding, DirectoryLifecycle, GlobalPrefillBank, GpuFenceTicket, GpuStreamSync,
     PrefillStagingRing,
