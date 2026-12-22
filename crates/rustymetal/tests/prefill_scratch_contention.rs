@@ -238,47 +238,37 @@ fn router_retains_prefill_scratch_during_decode_and_releases_on_idle() {
     rustymetal::alloc::set_max_cached_bytes(cap);
     rustymetal::alloc::clear_cache();
     assert_eq!(rustymetal::alloc::cached_bytes(), 0);
-    let (chunk, prompt_tokens) = (64usize, 3000usize);
+    // At `chunk = 32` on the 2-head bf16 fixture, `score_bytes` grows by `4 KiB` (`PAGE_SIZE / 4`)
+    // per chunk, so 3 of every 4 chunks reuse the resident 16 KiB-aligned scratch (`allocs = 32,
+    // reuses = 93`, peak scratch `512 KiB`) unless sibling Phase-1 decode clears the slot.
+    let (chunk, prompt_tokens) = (32usize, 4000usize);
     let models = || vec![preloaded("a", 0xA11CE, chunk, 4096), preloaded("b", 0xB0B, chunk, 4096)];
     let (h, jh) = spawn(RouterConfig::default(), models(), vec![]);
     let addr = h.local_addr();
+    let sched_a = h.router().get_handle("a").unwrap().loaded().unwrap().sched;
+    let peak_cached = Arc::new(AtomicUsize::new(0));
+    {
+        let peak_cached = Arc::clone(&peak_cached);
+        h.router().set_step_hook(Arc::new(move |_| {
+            peak_cached.fetch_max(rustymetal::alloc::cached_bytes(), Ordering::Relaxed);
+        }));
+    }
     let prompt = "a".repeat(prompt_tokens);
-    let stop_poll = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let observed = Arc::new(Mutex::new((0usize, 0usize, 0usize)));
-    let poller = {
-        let observed = Arc::clone(&observed);
-        let stop_poll = Arc::clone(&stop_poll);
-        std::thread::spawn(move || {
-            // `max_run` counts the longest streak of consecutive samples above the pool cap.
-            // Without the pin the scratch is only above the cap for a single gap sample between
-            // Phase 2 parking it and the next Phase 1 decode clearing it (`max_run == 1`); with
-            // the pin it stays parked across the whole Phase 1 decode pass.
-            let (mut max, mut above_cap, mut run, mut max_run) = (0usize, 0usize, 0usize, 0usize);
-            while !stop_poll.load(std::sync::atomic::Ordering::Relaxed) {
-                let c = rustymetal::alloc::cached_bytes();
-                max = max.max(c);
-                if c > cap {
-                    above_cap += 1;
-                    run += 1;
-                    max_run = max_run.max(run);
-                } else {
-                    run = 0;
-                }
-                std::thread::sleep(Duration::from_micros(200));
-            }
-            *observed.lock().unwrap() = (max, max_run, above_cap);
-        })
-    };
+    let (allocs0, reuses0) = rustymetal::alloc::prefill_scratch_stats();
     let decode = std::thread::spawn(move || complete(addr, "a", "hi", 600));
-    std::thread::sleep(Duration::from_millis(5));
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < wait_deadline && sched_a.slot_snapshots()[0].n_decoded < 1 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(sched_a.slot_snapshots()[0].is_processing, "model a must be actively decoding");
     let prefill = std::thread::spawn(move || complete(addr, "b", &prompt, 1));
     let (code_a, body_a) = decode.join().unwrap();
     let (code_b, body_b) = prefill.join().unwrap();
     assert_eq!(code_a, 200, "{body_a}");
     assert_eq!(code_b, 200, "{body_b}");
-    stop_poll.store(true, std::sync::atomic::Ordering::Relaxed);
-    poller.join().unwrap();
-    let (contended_max, max_run, samples_above_cap) = *observed.lock().unwrap();
+    let (allocs1, reuses1) = rustymetal::alloc::prefill_scratch_stats();
+    let (allocs, reuses) = (allocs1 - allocs0, reuses1 - reuses0);
+    let contended_max = peak_cached.load(Ordering::Relaxed);
 
     // After both requests finish the router is idle and releases the scratch (back to pool-only).
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -290,8 +280,8 @@ fn router_retains_prefill_scratch_during_decode_and_releases_on_idle() {
     stop(h, jh);
     rustymetal::alloc::set_max_cached_bytes(saved_cap);
     assert!(
-        max_run >= 4 && contended_max >= 512 << 10 && samples_above_cap >= 10,
-        "prefill scratch not retained during decode+prefill: max cached {contended_max} bytes, longest run above the {cap}-byte pool cap {max_run} samples ({samples_above_cap} total)"
+        reuses >= 20 && reuses > allocs && contended_max >= 512 << 10,
+        "prefill scratch not retained during decode+prefill: allocs={allocs}, reuses={reuses}, max cached {contended_max} bytes (pool cap {cap})"
     );
     assert!(
         idle_after <= cap,
