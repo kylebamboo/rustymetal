@@ -56,6 +56,7 @@ pub mod moe_store;
 pub mod mtp;
 pub mod muse;
 pub mod nanbeige;
+pub mod nemochonk;
 pub mod nemotron_h;
 pub mod nn;
 mod nn_config_checks;

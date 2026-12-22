@@ -51,7 +51,8 @@ impl Gguf {
         }
         let has_moe = mc.config.moe.is_some()
             || mc.gemma4.as_ref().is_some_and(|g| g.num_experts > 0)
-            || mc.nemotron_h.as_ref().is_some_and(|n| n.num_experts > 0);
+            || mc.nemotron_h.as_ref().is_some_and(|n| n.num_experts > 0)
+            || mc.nemochonk.as_ref().is_some_and(|n| n.has_moe());
         let has_ple_or_engram = mc.qwen4.as_ref().is_some_and(|q| q.ple.is_some());
         if !has_ple_or_engram && !ple_overrides.is_empty() {
             return Err(Error::InvalidArgument(
@@ -136,6 +137,8 @@ impl Gguf {
             self.load_gpt_oss_model(&mc, opts, moe_store.as_ref())?
         } else if mc.arch.is_nemotron_h() {
             self.load_nemotron_h_model(&mc, opts, moe_store.as_ref())?
+        } else if mc.arch == Arch::NemoChonk {
+            self.load_nemochonk_model(&mc, opts, moe_store.as_ref())?
         } else if mc.arch.is_lfm2() {
             self.load_lfm2_model(&mc, opts, moe_store.as_ref())?
         } else {

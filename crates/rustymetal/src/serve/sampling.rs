@@ -34,7 +34,7 @@ impl SamplingArch {
         let lower = tag.trim().to_ascii_lowercase();
         if lower.starts_with("qwen4") {
             Some(Self::Qwen4Exp)
-        } else if lower == "nemochonk" {
+        } else if lower == "nemochonk" || lower == "nemotron_shortcut" {
             Some(Self::NemoChonk)
         } else if lower.starts_with("gemma4") {
             Some(Self::Gemma4)

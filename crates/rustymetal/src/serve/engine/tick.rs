@@ -129,7 +129,8 @@ impl<'a> EngineCtx<'a> {
                 || model.qwen4.is_some()
                 || model.inkling2.is_some()
                 || model.glm5.is_some()
-                || model.nemotron_h.is_some();
+                || model.nemotron_h.is_some()
+                || model.nemochonk.is_some();
         let (rw_slots, rw_mib) = sched.rewind_options();
         let rewind_ring = RewindRingConfig::for_model(rw_slots, rw_mib, allow_prefix_reuse, model, &kv_cfg);
         Ok(EngineCtx {

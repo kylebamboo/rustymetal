@@ -26,6 +26,8 @@ impl LlamaModel {
             g5.layers.len()
         } else if let Some(nh) = &self.nemotron_h {
             nh.layers.len()
+        } else if let Some(nc) = &self.nemochonk {
+            nc.layers.len()
         } else {
             self.layers.len()
         }
@@ -82,7 +84,7 @@ impl LlamaModel {
     /// honour the hint (not Qwen4, whose indexer / pool stores size themselves); the hint [`LlamaModel::kv_estimate_reserved`]
     /// assumes. Returns the tokens reserved (0: none).
     pub fn reserve_kv(&self, cache: &mut KvCache, tokens: usize) -> usize {
-        let tokens = if self.qwen4.is_some() { 0 } else { tokens };
+        let tokens = if self.qwen4.is_some() || self.nemochonk.is_some() { 0 } else { tokens };
         cache.reserve(tokens);
         tokens
     }
@@ -102,6 +104,11 @@ impl LlamaModel {
         {
             return (g4.config.num_experts, g4.config.num_experts_per_tok);
         }
+        if let Some(nc) = &self.nemochonk
+            && nc.config.has_moe()
+        {
+            return (nc.config.moe.num_experts.max(1), nc.config.moe.num_experts_per_tok.max(1));
+        }
         for layer in &self.layers {
             if let FeedForward::Moe(m) = &layer.mlp {
                 return (m.down.num_experts().max(1), m.top_k.max(1));
@@ -112,12 +119,13 @@ impl LlamaModel {
 
     /// Whether unchunked multi-token `forward` must run inside `linear::atomic_call` so recurrent
     /// or multi-tier cache states roll back cleanly on error.
-    pub(super) fn requires_atomic_multi_token_forward(&self) -> bool {
+    pub(crate) fn requires_atomic_multi_token_forward(&self) -> bool {
         self.config.hybrid.is_some()
             || self.qwen4.is_some()
             || self.inkling2.is_some()
             || self.glm5.is_some()
             || self.nemotron_h.is_some()
+            || self.nemochonk.is_some()
     }
 
     /// Final post-stack normalisation applied before the output head (identity on Qwen4).
@@ -165,9 +173,13 @@ impl LlamaModel {
     /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
     /// op is per row, so any subset of rows gives the bits of the full forward's rows.
     pub fn logits_from_hidden(&self, x: &Array) -> Result<Array> {
-        let raw = self
-            .head_linear()
-            .forward_with(&self.norm_hidden_for_logits(x)?, self.effective_matmul())?;
+        let mut h = self.norm_hidden_for_logits(x)?;
+        if self.nemochonk.as_ref().is_some_and(|nc| nc.config.unemb_logits_in_fp32)
+            && h.dtype() != crate::Dtype::F32
+        {
+            h = h.try_astype(crate::Dtype::F32)?;
+        }
+        let raw = self.head_linear().forward_with(&h, self.effective_matmul())?;
         self.head_post().apply(&raw)
     }
 
@@ -217,6 +229,9 @@ impl LlamaModel {
         if let Some(nh) = &self.nemotron_h {
             return crate::nemotron_h::forward_hidden(self, nh, tokens, b, cache.take(), rope_len)
                 .map(Some);
+        }
+        if let Some(nc) = &self.nemochonk {
+            return crate::nemochonk::forward_hidden(self, nc, tokens, b, cache.take()).map(Some);
         }
         if let Some(go) = &self.gpt_oss {
             return crate::gpt_oss::forward_hidden(self, go, tokens, b, cache.take(), rope_len)

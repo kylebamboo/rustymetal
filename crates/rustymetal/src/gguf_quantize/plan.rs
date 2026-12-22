@@ -84,7 +84,8 @@ fn is_unquantized_hc_param(name: &str) -> bool {
     name.contains("hc_")
         && (name.ends_with("_fn.weight")
             || name.ends_with("_base.weight")
-            || name.ends_with("_scale.weight"))
+            || name.ends_with("_scale.weight")
+            || name.ends_with("_mix.weight"))
 }
 
 /// GGUF reference `tensor_allows_quantization` for dense, hybrid (Qwen3.5), MoE, and mHC/Engram models.
@@ -106,6 +107,9 @@ fn allows_quantization(t: &TensorInfo, leave_output: bool) -> bool {
         && !n.contains("indexer_compressor_ape.weight")
         && !n.contains("indexer.q_proj.weight")
         && !n.contains("indexer.k_proj.weight")
+        && !n.contains("indexer_attn_q_b.weight")
+        && !n.contains("indexer_attn_k.weight")
+        && !n.contains("indexer_proj.weight")
         && !is_unquantized_hc_param(n)
 }
 
@@ -167,9 +171,9 @@ pub fn plan_with(g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatrix: bo
 /// The architectures whose K-quant mixes are implemented: the GGUF reference's rules depend on the
 /// architecture only through `LLM_ARCH_FALCON` and the `LLM_TYPE_70B` size class (80-layer
 /// `llama` with GQA and `qwen2`), so every listed one runs the same rules.
-const K_MIX_ARCHS: [&str; 18] = [
+const K_MIX_ARCHS: [&str; 19] = [
     "llama", "llama4", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "qwen35", "qwen35moe", "gemma4", "phi3", "deepseek2", "kimi_k2",
-    "mistral4", "glm4_moe_lite", "glm_moe_dsa", "gpt-oss", "mistral3", "qwen4exp",
+    "mistral4", "glm4_moe_lite", "glm_moe_dsa", "gpt-oss", "mistral3", "qwen4exp", "nemochonk",
 ];
 
 /// First entry of a per-layer metadata value (an integer or an integer array, as Gemma 4's
@@ -184,6 +188,7 @@ pub fn plan_overridden(g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatr
     let tensors = g.tensors();
     let arch = g.get("general.architecture").and_then(Value::as_str).unwrap_or("");
     let n_layer = g.get(&format!("{arch}.block_count")).and_then(Value::as_u64).unwrap_or(0) as usize;
+    let n_mtp = g.get(&format!("{arch}.nextn_predict_layers")).and_then(Value::as_u64).unwrap_or(0) as usize;
     let n_expert = g.get(&format!("{arch}.expert_count")).and_then(Value::as_u64).unwrap_or(0) as usize;
     if qt == QuantType::Q2KS && !has_imatrix {
         return Err(Error::InvalidArgument("Q2_K_S requires an importance matrix (--imatrix), matching the reference quantiser".into()));
@@ -206,10 +211,11 @@ pub fn plan_overridden(g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatr
     let n_attn_v = tensors.iter().filter(|t| category(&t.name) == Category::AttnV).count();
     let ffn_idx = |name: &str, ctr: usize| -> Result<(usize, usize)> {
         let total = if n_layer > 0 { n_layer } else { tensors.iter().filter(|t| category(&t.name) == Category::FfnDown).count() };
+        let upper = total.saturating_add(n_mtp);
         if n_expert >= 2 {
             let l = layer_of(name);
-            let lu = usize::try_from(l).ok().filter(|&u| u < total).ok_or_else(|| {
-                Error::Format(format!("MoE ffn_down tensor {name:?} has layer {l} outside 0..{total}"))
+            let lu = usize::try_from(l).ok().filter(|&u| u < upper).ok_or_else(|| {
+                Error::Format(format!("MoE ffn_down tensor {name:?} has layer {l} outside 0..{upper}"))
             })?;
             Ok((lu, total))
         } else {

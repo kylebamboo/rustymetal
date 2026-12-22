@@ -27,7 +27,9 @@ pub use qsa::*;
 pub use qsa_sparse::*;
 pub use qsa_attn::try_fast_qsa_attention;
 pub(crate) use qsa_attn::{choose_qsa_gc, encode_gpu as encode_qsa_gpu, run_cpu as run_qsa_cpu};
-pub(crate) use qsa_select::{encode_gpu as encode_qsa_select_gpu, run_cpu as run_qsa_select_cpu};
+pub(crate) use qsa_select::{
+    encode_gpu as encode_qsa_select_gpu, run_cpu as run_qsa_select_cpu, try_qsa_select,
+};
 
 /// Qwen4 (`qwen4exp`) architecture hyper-parameters beyond `nn::Config`.
 #[derive(Clone, Debug, PartialEq, Eq)]

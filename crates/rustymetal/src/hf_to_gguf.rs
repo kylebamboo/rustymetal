@@ -38,8 +38,7 @@
 use crate::gguf::{GgmlType, Value};
 use crate::gguf_write::{GgufWriter, PleExportMode, TensorSpec};
 use crate::json::{self, Json};
-use crate::safetensors::SafeTensors;
-use crate::{Device, Error, Result};
+use crate::{Error, Result};
 use std::path::{Path, PathBuf};
 
 mod encoder;
@@ -49,6 +48,7 @@ mod encoder_tok;
 mod hybrid_moe;
 mod metadata;
 mod mistral4;
+mod nemochonk;
 mod rope_freqs;
 mod tensors;
 mod tokenizer;
@@ -77,6 +77,8 @@ pub enum HfArch {
     Qwen35Moe,
     /// Mistral Small 4 (DeepSeek MLA + fused experts), converted by `mistral4`.
     Mistral4,
+    /// NemoChonk (Mistral 5 Nano / Flash), streamed by `nemochonk`.
+    NemoChonk,
     Bert,
     Roberta,
     NomicBert,
@@ -96,6 +98,7 @@ impl HfArch {
             HfArch::Qwen35 => "qwen35",
             HfArch::Qwen35Moe => "qwen35moe",
             HfArch::Mistral4 => "mistral4",
+            HfArch::NemoChonk => "nemochonk",
             HfArch::Bert => "bert",
             HfArch::Roberta => "roberta",
             HfArch::NomicBert => "nomic-bert",
@@ -424,6 +427,7 @@ fn hparams(cfg: &Json, arch: HfArch, moe: Option<&crate::moe::MoeConfig>) -> Res
             Some(raw_head_dim.ok_or_else(|| ferr("config.json lacks head_dim"))?)
         }
         HfArch::Mistral4
+        | HfArch::NemoChonk
         | HfArch::Bert
         | HfArch::Roberta
         | HfArch::NomicBert
@@ -495,6 +499,10 @@ fn sampling_metadata(dir: &Path) -> Result<Vec<(String, Value)>> {
 pub fn convert_hf_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> Result<Vec<PlannedTensor>> {
     // a stop requested before the call is honoured; whatever the outcome, none outlives the run
     let _end = crate::gguf_write::InterruptScope::enter();
+    nemochonk::check_unsupported_containers(dir)?;
+    if opts.ple_export != PleExportMode::PleOnly && nemochonk::is_nemochonk_dir(dir)? {
+        return nemochonk::convert_dir(dir, output, opts);
+    }
     let out = crate::gguf_write::ReplacingFile::create(output)?;
     // never truncate an input (the shards are memory-mapped: a truncated mapping faults on read)
     if input_files(dir)?.iter().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == out.target())) {
@@ -535,14 +543,17 @@ pub fn lossless_outtype(dir: &Path) -> Result<GgmlType> {
     let mut paths = shard_paths(dir)?;
     paths.extend(encoder_st::st_dense_shard_paths(dir));
     for p in paths {
-        let st = SafeTensors::open(&p, Device::Cpu)?;
-        for t in st.tensors().iter().filter(|t| {
-            crate::prune::strip_vision::normalize(&t.name).ok().flatten().is_some_and(|n| {
-                !n.starts_with("mtp.")
-                    && !n.starts_with("model.mtp.")
-                    && !n.ends_with("embeddings.position_ids")
-                    && (t.shape.len() == 2 || (t.shape.len() == 3 && !n.ends_with(".conv1d.weight")))
-            })
+        let (_, tensors, _) = crate::safetensors::parse_header_from_file(&p)?;
+        for t in tensors.iter().filter(|t| {
+            !t.name.ends_with(".qscale_weight")
+                && !t.name.starts_with("vision_encoder.")
+                && !t.name.starts_with("mtp_")
+                && crate::prune::strip_vision::normalize(&t.name).ok().flatten().is_some_and(|n| {
+                    !n.starts_with("mtp.")
+                        && !n.starts_with("model.mtp.")
+                        && !n.ends_with("embeddings.position_ids")
+                        && (t.shape.len() == 2 || (t.shape.len() == 3 && !n.ends_with(".conv1d.weight")))
+                })
         }) {
             dts.insert(t.dtype.clone());
         }

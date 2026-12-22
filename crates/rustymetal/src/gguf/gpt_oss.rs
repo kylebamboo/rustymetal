@@ -206,6 +206,7 @@ impl Gguf {
             gpt_oss: Some(Box::new(GptOssExtra { config: go, layers: extra })),
             nanbeige: None,
             nemotron_h: None,
+            nemochonk: None,
             f32_residual: opts.f32_residual,
             media: None,
             sampling_arch: None,

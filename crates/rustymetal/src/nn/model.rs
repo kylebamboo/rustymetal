@@ -56,6 +56,8 @@ pub struct LlamaModel {
     pub gpt_oss: Option<Box<crate::gpt_oss::GptOssExtra>>,
     /// Nemotron-H (`nemotron_h` / `nemotron_h_moe`) Mamba2 + attention + MoE blocks (`layers` is empty).
     pub nemotron_h: Option<Box<crate::nemotron_h::NemotronHExtra>>,
+    /// NemoChonk (`nemochonk`) GDP-3 + Sparse-MQA/DSA + 3-stream wide residual blocks (`layers` is empty).
+    pub nemochonk: Option<Box<crate::nemochonk::NemoChonkExtra>>,
     /// Nanbeige (`nanbeige`) looped stack: `layers` holds the physical blocks, run `loops` times.
     pub nanbeige: Option<crate::nanbeige::NanbeigeLoop>,
     /// Opt-in `--f32-residual` GGUF inference mode (`docs/FP_CONTRACT_GGUF_F32_RESIDUAL.md`).
@@ -173,6 +175,15 @@ impl LlamaModel {
                 }
             }
         }
+        if let Some(nc) = &self.nemochonk {
+            for b in &nc.layers {
+                if let Some(crate::nemochonk::NemoChonkFfn::Moe { moe, .. }) = &b.ffn
+                    && let Some(info) = from_ex(&moe.down)
+                {
+                    return info;
+                }
+            }
+        }
         (crate::offload::OffloadRung::AllResident, 0)
     }
 
@@ -197,6 +208,9 @@ impl LlamaModel {
         }
         if self.gemma4.is_some() {
             return Some(crate::serve::SamplingArch::Gemma4);
+        }
+        if self.nemochonk.is_some() {
+            return Some(crate::serve::SamplingArch::NemoChonk);
         }
         None
     }
@@ -371,6 +385,7 @@ impl LlamaModel {
             glm5: None,
             gpt_oss: None,
             nemotron_h: None,
+            nemochonk: None,
             nanbeige: None,
             media: None,
             sampling_arch: None,

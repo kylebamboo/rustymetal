@@ -89,7 +89,8 @@ impl ModelRuntime {
             || bundle.model.qwen4.is_some()
             || bundle.model.inkling2.is_some()
             || bundle.model.glm5.is_some()
-            || bundle.model.nemotron_h.is_some();
+            || bundle.model.nemotron_h.is_some()
+            || bundle.model.nemochonk.is_some();
         let (rw_slots, rw_mib) = bundle.sched.rewind_options();
         let rewind_ring = super::radix::RewindRingConfig::for_model(
             rw_slots, rw_mib, allow_prefix_reuse, &bundle.model, &kv_cfg,
