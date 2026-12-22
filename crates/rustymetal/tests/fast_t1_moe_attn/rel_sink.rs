@@ -275,3 +275,119 @@ fn t1_rel_sink_decode_8k_context_odd_vis_and_determinism() {
         }
     }
 }
+
+/// Explicit `RowGranular` (`t1_attn_rel_sink_decode_row_*`) regression coverage: `gpt-oss-20b`
+/// `ctx=64` and SWA-128 shapes (`b=1, hkv=8, G=8, D=64`), `vis=1`, odd `vis`, `D in {64, 128, 256}`,
+/// and all 5 Q/KV dtype pairings — verifying accuracy vs T2 exact and 0-ULP repeat-run determinism.
+#[test]
+fn t1_rel_sink_decode_row_granular_gpt_oss_and_edge_shapes_match_t2_exact() {
+    // (b, hkv, g_ratio, d, tq, tk, window, extent) — every case has grouped_tgs < 256 -> RowGranular.
+    let cases = [
+        (1usize, 8usize, 8usize, 64usize, 1usize, 64usize, 0u32, 1usize),
+        (1, 8, 8, 64, 1, 512, 128, 1),
+        (1, 8, 8, 64, 1, 1, 0, 1),
+        (1, 4, 4, 128, 1, 129, 0, 128),
+        (1, 2, 2, 256, 2, 195, 131, 128),
+    ];
+    for (b, hkv, g_ratio, d, tq, tk, window, extent) in cases {
+        let h = hkv * g_ratio;
+        let offset = (tk - tq) as u32;
+        let q_vals: Vec<f32> = (0..b * h * tq * d).map(|i| ((i as f32) * 0.029 + 0.15).sin() * 0.85).collect();
+        let k_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.043 - 0.25).cos() * 0.85).collect();
+        let v_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.059 + 0.07).sin() * 0.7).collect();
+        let rt_vals: Vec<f32> = (0..b * h * tq * (extent + 1)).map(|i| ((i as f32) * 0.21).sin() * 1.3 - 0.3).collect();
+
+        for (q_dt, kv_dt, tol) in [
+            (Dtype::F32, Dtype::F32, 3e-3),
+            (Dtype::F16, Dtype::F16, 4e-3),
+            (Dtype::BF16, Dtype::BF16, 2e-2),
+            (Dtype::F32, Dtype::F16, 4e-3),
+            (Dtype::F32, Dtype::BF16, 2e-2),
+        ] {
+            let q = Array::from_slice(&q_vals, &[b, h, tq, d], Device::Gpu).unwrap().try_astype(q_dt).unwrap();
+            let k = Array::from_slice(&k_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let v = Array::from_slice(&v_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let rt = Array::from_slice(&rt_vals, &[b, h, tq, extent + 1], Device::Gpu).unwrap();
+
+            let fast1 = try_fast_rel_sink_attention(&q, &k, &v, &rt, tk, offset, window, extent).unwrap();
+            let fast2 = try_fast_rel_sink_attention(&q, &k, &v, &rt, tk, offset, window, extent).unwrap();
+            assert_eq!(
+                fast1.to_bits().unwrap(),
+                fast2.to_bits().unwrap(),
+                "RowGranular non-deterministic GPU bits G={g_ratio} D={d} Tq={tq} Tk={tk} win={window} {q_dt:?}/{kv_dt:?}"
+            );
+            let fast = fast1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let exact = try_rel_sink_attention(&q, &k, &v, &rt, tk, offset, window, extent)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            check_close(
+                &fast,
+                &exact,
+                tol,
+                tol,
+                &format!("RowGranular G={g_ratio} D={d} Tq={tq} Tk={tk} win={window} ext={extent} {q_dt:?}/{kv_dt:?}"),
+            );
+        }
+    }
+}
+
+/// Explicit `HeadGrouped` (`t1_attn_rel_sink_decode_*`, `grouped_tgs >= 256`) coverage across
+/// `D in {64, 128, 256}` including `G % G_BLK != 0` tail tiles (`G in {12, 6, 3}`) and the
+/// `gpt-oss` full tile (`hkv=8, G=8, D=64`), checking accuracy vs T2 exact and 0-ULP repeat-run
+/// determinism across all 5 Q/KV dtype pairings.
+#[test]
+fn t1_rel_sink_decode_head_grouped_high_occupancy_tails_match_t2_exact() {
+    // (hkv, g_ratio, d, tk, extent) — every case has groups=8, splits=32 -> 256 TGs >= 256 -> HeadGrouped.
+    let cases = [
+        (4usize, 12usize, 64usize, 2049usize, 128usize),
+        (8, 8, 64, 2051, 1),
+        (4, 6, 128, 2051, 128),
+        (4, 3, 256, 2053, 128),
+    ];
+    for (hkv, g_ratio, d, tk, extent) in cases {
+        let (b, tq, h) = (1usize, 1usize, hkv * g_ratio);
+        let offset = (tk - 1) as u32;
+        let q_vals: Vec<f32> = (0..b * h * tq * d).map(|i| ((i as f32) * 0.023 + 0.2).sin() * 0.75).collect();
+        let k_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.017 - 0.15).cos() * 0.75).collect();
+        let v_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.031 + 0.1).sin() * 0.65).collect();
+        let rt_vals: Vec<f32> = (0..b * h * tq * (extent + 1)).map(|i| ((i as f32) * 0.19).sin() * 1.1 - 0.4).collect();
+
+        for (q_dt, kv_dt, tol) in [
+            (Dtype::F32, Dtype::F32, 3e-3),
+            (Dtype::F16, Dtype::F16, 4e-3),
+            (Dtype::BF16, Dtype::BF16, 2e-2),
+            (Dtype::F32, Dtype::F16, 4e-3),
+            (Dtype::F32, Dtype::BF16, 2e-2),
+        ] {
+            let q = Array::from_slice(&q_vals, &[b, h, tq, d], Device::Gpu).unwrap().try_astype(q_dt).unwrap();
+            let k = Array::from_slice(&k_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let v = Array::from_slice(&v_vals, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(kv_dt).unwrap();
+            let rt = Array::from_slice(&rt_vals, &[b, h, tq, extent + 1], Device::Gpu).unwrap();
+
+            let fast1 = try_fast_rel_sink_attention(&q, &k, &v, &rt, tk, offset, 0, extent).unwrap();
+            let fast2 = try_fast_rel_sink_attention(&q, &k, &v, &rt, tk, offset, 0, extent).unwrap();
+            assert_eq!(
+                fast1.to_bits().unwrap(),
+                fast2.to_bits().unwrap(),
+                "HeadGrouped non-deterministic GPU bits G={g_ratio} D={d} Tk={tk} ext={extent} {q_dt:?}/{kv_dt:?}"
+            );
+            let fast = fast1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let exact = try_rel_sink_attention(&q, &k, &v, &rt, tk, offset, 0, extent)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            check_close(
+                &fast,
+                &exact,
+                tol,
+                tol,
+                &format!("HeadGrouped G={g_ratio} D={d} Tk={tk} ext={extent} {q_dt:?}/{kv_dt:?}"),
+            );
+        }
+    }
+}

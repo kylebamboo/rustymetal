@@ -50,6 +50,7 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("decode_pv_splitk_t1.metal", include_str!("msl/fast/decode_pv_splitk_t1.metal")),
     ("qsa_attn_t1.metal", include_str!("msl/fast/qsa_attn_t1.metal")),
     ("rel_sink_attn_t1.metal", include_str!("msl/fast/rel_sink_attn_t1.metal")),
+    ("rel_sink_decode_row_t1.metal", include_str!("msl/fast/rel_sink_decode_row_t1.metal")),
     ("shortconv_t1.metal", include_str!("msl/fast/shortconv_t1.metal")),
     ("norm_t1.metal", include_str!("msl/fast/norm_t1.metal")),
     ("mla_attn_t1.metal", include_str!("msl/fast/mla_attn_t1.metal")),
