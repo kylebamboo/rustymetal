@@ -113,10 +113,10 @@ inter-token stall `> 50 ms` in chronological order. Results are a structured JSO
 commit, CPU, memory, macOS and the binary stamp.
 
 ```sh
-scripts/bench_router_contention.py                      # default small qwen3-8b, large qwen4
+python3 scripts/bench_router_contention.py                     # default small qwen3-8b, large qwen4
 # --small-model / --large-model take a known name (qwen3-8b, qwen4, glm47-flash, mistral-small4,
 # looked up under ~/models) or a path; --chunks / --repeats / --tokens / --prompt-tokens override defaults
-scripts/bench_router_contention.py --large-model PATH --chunks 256,512 --out out.json
+python3 scripts/bench_router_contention.py --large-model PATH --chunks 256,512 --out out.json
 ```
 
 Guards: a dirty git tree is refused (`refusing to benchmark dirty working tree`, exit 2;
@@ -126,7 +126,8 @@ the binary is verified against the checked-out `HEAD` (`--bin PATH` must carry a
 script builds into `target/bench-router-contention/<commit>` and reuses that build; a shared
 `target/release` binary is refused); and the machine must be idle (no other `rustymetal` /
 `llama-server` process, 1-min load average at most `BENCH_MAX_LOAD_AVG`, default `4.0`;
-`--skip-idle-check` overrides). Invalid values (non-positive `--chunks` / `--repeats` / `--tokens` /
-`--prompt-tokens`, non-finite or non-positive `--threshold-ms` / `--timeout`, missing model paths)
-exit 2 before any build. Options: `--small-model`, `--large-model`, `--chunks`, `--repeats`,
+`--skip-idle-check` overrides). Missing model paths and invalid option values (a non-numeric
+value, an empty or non-positive `--chunks`, non-positive `--repeats` / `--tokens` /
+`--prompt-tokens`, non-finite or non-positive `--threshold-ms` / `--timeout`, unknown options) exit
+non-zero (1) before any build. Options: `--small-model`, `--large-model`, `--chunks`, `--repeats`,
 `--tokens`, `--prompt-tokens`, `--threshold-ms`, `--timeout`.
