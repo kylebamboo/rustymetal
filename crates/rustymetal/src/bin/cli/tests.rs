@@ -623,3 +623,61 @@ fn models_pull_dry_run_zero_network_and_local_ops() {
     assert_eq!(removed, vec![st_dir.clone()]);
     assert!(!st_dir.exists());
 }
+
+#[test]
+fn models_resolve_and_rm_refuse_non_model_directories_and_bound_shard_count() {
+    let td = TempDir::new("non-model-dir");
+    let models_dir = td.0.join("models");
+    let plain_dir = td.0.join("not-a-model");
+    if let Err(e) = fs::create_dir_all(&models_dir).and_then(|()| fs::create_dir_all(&plain_dir)) {
+        panic!("mkdir: {e}");
+    }
+    let sentinel = plain_dir.join("important.txt");
+    if let Err(e) = fs::write(&sentinel, b"do not delete") {
+        panic!("write sentinel: {e}");
+    }
+
+    let facts = preflight::Facts {
+        gpu: "Apple M3".into(),
+        recommended_working_set: 16 * GIB,
+        physical_memory: Some(24 * GIB),
+        ..preflight::Facts::default()
+    };
+
+    // 1. Direct path to plain non-model dir and "." must NOT resolve as a model.
+    assert_eq!(models::resolve_local_model(&plain_dir.display().to_string(), &models_dir, &facts), None);
+    assert_eq!(models::resolve_local_model(".", &models_dir, &facts), None);
+
+    // 2. When a non-model directory exists in CWD (e.g. "crates"), resolve_local_model skips it
+    //    and falls through to models_dir to find a matching model there.
+    let colliding = models_dir.join("crates");
+    if let Err(e) = fs::create_dir_all(&colliding)
+        .and_then(|()| fs::write(colliding.join("config.json"), r#"{"model_type":"qwen3"}"#))
+        .and_then(|()| fs::write(colliding.join("model.safetensors"), b"weights"))
+    {
+        panic!("setup colliding model: {e}");
+    }
+    let resolved = models::resolve_local_model("crates", &models_dir, &facts)
+        .unwrap_or_else(|| panic!("expected fallthrough to models_dir/crates"));
+    assert_eq!(resolved.path, colliding);
+
+    // 3. Defense-in-depth: remove_local_model refuses a plain non-model directory without deleting it.
+    let err = models::remove_local_model(&plain_dir)
+        .err()
+        .unwrap_or_else(|| panic!("expected refusal on non-model directory"));
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(
+        err.message(),
+        format!("models rm: REFUSED: unsafe path or symlink at '{}'", plain_dir.display())
+    );
+    assert!(sentinel.is_file(), "non-model directory contents must remain intact");
+
+    // 4. Crafted huge split-shard suffix does not loop billions of times.
+    let crafted = models_dir.join("huge-00001-of-4294967295.gguf");
+    if let Err(e) = fs::write(&crafted, b"stub") {
+        panic!("write crafted: {e}");
+    }
+    let removed = models::remove_local_model(&crafted).unwrap_or_else(|e| panic!("rm crafted: {e}"));
+    assert_eq!(removed, vec![crafted.clone()]);
+    assert!(!crafted.exists());
+}

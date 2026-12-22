@@ -478,8 +478,8 @@ pub fn open_part_nofollow(part_path: &Path, create: bool) -> Result<fs::File, Cu
         })
 }
 
-/// Hash the full `.part` file via streaming `Sha256::update_file`, unlink on mismatch, or
-/// `sync_all()` + atomic `rename` to `final_path` on match.
+/// Hash the full `.part` file via streaming `Sha256::update_reader` on the already-open
+/// `O_NOFOLLOW` descriptor, unlink on mismatch, or `sync_all()` + atomic `rename` on match.
 pub fn verify_and_commit_part(
     part_path: &Path,
     final_path: &Path,
@@ -487,11 +487,11 @@ pub fn verify_and_commit_part(
     expected_sha256: Option<&str>,
 ) -> Result<VerifiedDownload, CurlError> {
     guard_non_symlink(final_path)?;
-    let part_file = open_part_nofollow(part_path, false)?;
+    let mut part_file = open_part_nofollow(part_path, false)?;
 
     let mut hasher = Sha256::new();
     let bytes = hasher
-        .update_file(part_path)
+        .update_reader(&mut part_file)
         .map_err(|e| CurlError::Runtime(format!("models pull: failed hashing {filename}: {e}")))?;
     let got = hasher.finalize_hex();
 
