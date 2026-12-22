@@ -289,6 +289,78 @@ impl<W: Write> GgufWriter<W> {
     }
 }
 
+/// PLE / Engram export partition filter (`--no-ple` / `--ple-only`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PleExportMode {
+    #[default]
+    All,
+    NoPle,
+    PleOnly,
+}
+
+/// True for PLE / Engram table & companion scale tensors (`per_layer_token_embd.{weight,scale}`,
+/// `engram.*.{weight,scale}`).
+pub fn is_ple_table_tensor(name: &str) -> bool {
+    crate::ple_store::is_ple_table_tensor_name(name)
+}
+
+/// Export an existing GGUF model (or split set) into `output` under `mode` (`--no-ple` / `--ple-only`),
+/// stripping `split.*` metadata (and `tokenizer.*` metadata under `PleOnly`). Returns tensors written.
+pub fn export_gguf_ple_split(src: &crate::gguf::Gguf, output: &std::path::Path, mode: PleExportMode) -> Result<usize> {
+    let _end = InterruptScope::enter();
+    let out = ReplacingFile::create(output)?;
+    if src.shard_paths().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == out.target())) {
+        return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
+    }
+    let keep = |name: &str| match mode {
+        PleExportMode::All => true,
+        PleExportMode::NoPle => !is_ple_table_tensor(name),
+        PleExportMode::PleOnly => is_ple_table_tensor(name),
+    };
+    let indices: Vec<usize> = src
+        .tensors()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| keep(&t.name).then_some(i))
+        .collect();
+    if mode == PleExportMode::PleOnly && indices.is_empty() {
+        return Err(Error::InvalidArgument(
+            "GGUF export --ple-only: input contains no PLE table tensors".into(),
+        ));
+    }
+    let md: Vec<(String, Value)> = src
+        .header()
+        .metadata
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(k.as_str(), "split.no" | "split.count" | "split.tensors.count")
+                && !(mode == PleExportMode::PleOnly && k.starts_with("tokenizer."))
+        })
+        .cloned()
+        .collect();
+    let specs: Vec<TensorSpec> = indices
+        .iter()
+        .map(|&i| {
+            let t = &src.tensors()[i];
+            TensorSpec { name: t.name.clone(), ty: t.ty, dims: t.dims.clone() }
+        })
+        .collect();
+    let count = specs.len();
+    out.finish(|file| {
+        let mut w = GgufWriter::new(std::io::BufWriter::new(file), &md, specs)?;
+        for &i in &indices {
+            check_interrupt()?;
+            let t = &src.tensors()[i];
+            let raw = src.raw_bytes(&t.name)?;
+            src.release_tensor_bytes(&t.name, t.offset, t.offset + t.nbytes)?;
+            w.write_tensor(&raw)?;
+        }
+        w.finish()?;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

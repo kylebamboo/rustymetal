@@ -373,3 +373,56 @@ pub fn plan_overridden(g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatr
     }
     Ok(out)
 }
+
+/// Plan target types for `--ple-only` sidecar export: rejects already-quantised source tensors,
+/// applies `--token-embedding-type` and `--tensor-type` (when `!qt.is_pure()`), maps 2-D
+/// `MXFP4MoE` tables to `Q8_0`, and runs [`fallback`] on unusual row lengths.
+pub fn plan_ple_only(
+    g: &(impl QuantSource + ?Sized),
+    qt: QuantType,
+    ov: &PlanOverrides,
+) -> Result<Vec<GgmlType>> {
+    let tensors = g.tensors();
+    let mut out = vec![GgmlType::F32; tensors.len()];
+    for (i, t) in tensors.iter().enumerate() {
+        if !crate::gguf_write::is_ple_table_tensor(&t.name)
+            || !allows_quantization(t, ov.leave_output_tensor)
+        {
+            out[i] = t.ty;
+            continue;
+        }
+        if t.ty.dtype().is_none() {
+            return Err(Error::Unsupported(format!(
+                "tensor {:?} is {}: dense F32/F16/BF16 input is required",
+                t.name,
+                t.ty.name()
+            )));
+        }
+        if category(&t.name) == Category::TokenEmbd
+            && let Some(ty) = ov.token_embedding_type
+        {
+            out[i] = ty;
+            continue;
+        }
+        let mut ty = qt.base();
+        let manual = if qt.is_pure() {
+            None
+        } else {
+            ov.tensor_types
+                .iter()
+                .find(|(re, q)| re.is_match(&t.name) && *q != ty)
+                .map(|&(_, q)| q)
+        };
+        if let Some(m) = manual {
+            ty = m;
+        } else if !qt.is_pure() && qt == QuantType::MXFP4MoE {
+            ty = if t.dims.get(2).is_some_and(|&e| e > 1) {
+                GgmlType::MXFP4
+            } else {
+                GgmlType::Q8_0
+            };
+        }
+        out[i] = fallback(t, ty)?;
+    }
+    Ok(out)
+}

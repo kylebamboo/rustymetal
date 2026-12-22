@@ -77,6 +77,24 @@ pub fn bf16_to_f32(h: u16) -> f32 {
     canon(f32::from_bits((h as u32) << 16))
 }
 
+/// Exact widening OCP FP8 E4M3FN (`GGML_TYPE_F8_E4M3`, bias 7, no infinities; `0x7f`/`0xff` -> canonical NaN) -> f32.
+#[inline]
+pub fn f8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = u32::from(b >> 7) << 31;
+    let exp = u32::from((b >> 3) & 0x0f);
+    let man = u32::from(b & 0x07);
+    match (exp, man) {
+        (0, 0) => f32::from_bits(sign),
+        (0, m) => {
+            // subnormal E4M3: (-1)^s * m * 2^-9, exact normal f32 (`2^-9` = 0x3b00_0000).
+            let v = crate::ops::mul(m as f32, f32::from_bits(0x3b00_0000));
+            if sign != 0 { -v } else { v }
+        }
+        (0x0f, 0x07) => f32::from_bits(CANONICAL_NAN_F32),
+        (e, m) => f32::from_bits(sign | ((e + 120) << 23) | (m << 20)),
+    }
+}
+
 /// f32 -> bf16, round-to-nearest-even, NaN -> canonical.
 #[inline]
 pub fn f32_to_bf16(x: f32) -> u16 {
@@ -142,6 +160,38 @@ mod tests {
             } else {
                 assert_eq!(back, h);
             }
+        }
+    }
+
+    #[test]
+    fn f8_e4m3_widening_exhaustive() {
+        assert_eq!(f8_e4m3_to_f32(0x00).to_bits(), 0x0000_0000);
+        assert_eq!(f8_e4m3_to_f32(0x80).to_bits(), 0x8000_0000);
+        assert_eq!(f8_e4m3_to_f32(0x01), 1.0 / 512.0);
+        assert_eq!(f8_e4m3_to_f32(0x07), 7.0 / 512.0);
+        assert_eq!(f8_e4m3_to_f32(0x08), 1.0 / 64.0);
+        assert_eq!(f8_e4m3_to_f32(0x38), 1.0);
+        assert_eq!(f8_e4m3_to_f32(0xb8), -1.0);
+        assert_eq!(f8_e4m3_to_f32(0x7e), 448.0);
+        assert_eq!(f8_e4m3_to_f32(0xfe), -448.0);
+        assert_eq!(f8_e4m3_to_f32(0x7f).to_bits(), CANONICAL_NAN_F32);
+        assert_eq!(f8_e4m3_to_f32(0xff).to_bits(), CANONICAL_NAN_F32);
+        for b in 0..=u8::MAX {
+            let got = f8_e4m3_to_f32(b).to_bits();
+            let sign = u32::from(b >> 7);
+            let exp = u32::from((b >> 3) & 0x0f);
+            let man = u32::from(b & 0x07);
+            let want = if exp == 15 && man == 7 {
+                CANONICAL_NAN_F32
+            } else if exp == 0 && man == 0 {
+                sign << 31
+            } else if exp == 0 {
+                let mag = (man as f32) * (1.0 / 512.0);
+                (if sign == 1 { -mag } else { mag }).to_bits()
+            } else {
+                (sign << 31) | ((exp + 120) << 23) | (man << 20)
+            };
+            assert_eq!(got, want, "f8_e4m3_to_f32({b:#04x}): got {got:#010x} != want {want:#010x}");
         }
     }
 }

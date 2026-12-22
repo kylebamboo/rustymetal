@@ -167,8 +167,8 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
 
 /// Refuse `rustymetal serve` command-line `flags` (names as typed, without `=value`) that
 /// `--models-config` mode would not apply: only `--host`, `--port`, `--api-key`, `--metrics`,
-/// `--memory-budget` and `--prefill-time-budget-ms` override the file. The error names each flag
-/// and its file field, if any.
+/// `--memory-budget`, `--prefill-time-budget-ms`, `--prefetch` and `--no-mmap` override the file.
+/// The error names each flag and its file field, if any.
 pub fn check_models_config_cli_flags<'a>(flags: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let (mut seen, mut bad) = (Vec::new(), Vec::new());
     for flag in flags {

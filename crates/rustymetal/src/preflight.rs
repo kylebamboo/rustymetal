@@ -313,6 +313,37 @@ pub fn override_line(r: &Report) -> String {
     s
 }
 
+/// Host and Metal working-set limits derived from [`Facts`] for SSD offload planning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OffloadMemory {
+    pub working_set_bytes: Option<u64>,
+    pub physical_bytes: Option<u64>,
+    pub free_ram_bytes: Option<u64>,
+    pub usable_budget_bytes: Option<u64>,
+}
+
+/// Read-only projection of [`Facts`] into [`OffloadMemory`] (`usable = min(floor(0.9 * working_set), floor(0.9 * physical))`).
+pub fn offload_memory(facts: &Facts) -> OffloadMemory {
+    let scale_90 = |b: u64| ((u128::from(b) * 9) / 10) as u64;
+    let working_set_bytes = facts.effective_wired_limit();
+    let physical_bytes = facts.physical_memory.filter(|&p| p > 0);
+    let free_ram_bytes = facts.reclaimable_bytes;
+    let usable_budget_bytes = if facts.cpu {
+        physical_bytes.map(scale_90)
+    } else {
+        working_set_bytes.map(|ws| match physical_bytes {
+            Some(p) => scale_90(ws).min(scale_90(p)),
+            None => scale_90(ws),
+        })
+    };
+    OffloadMemory {
+        working_set_bytes,
+        physical_bytes,
+        free_ram_bytes,
+        usable_budget_bytes,
+    }
+}
+
 /// Probe the host and Metal defaults. Every probe fails open (`None`/empty/unavailable).
 pub fn probe() -> Facts {
     let (gpu, recommended_working_set) = match kernels::metal::Device::system_default() {
@@ -627,6 +658,24 @@ impl PeakMemTracer {
     /// Current trace without stopping the sampler.
     pub fn snapshot(&self) -> PeakMemTrace {
         self.shared.lock().map(|t| sanitized(&t)).unwrap_or_default()
+    }
+
+    /// Take an immediate synchronous sample of `MTLDevice::currentAllocatedSize` and
+    /// `vm_statistics()` on the calling thread and fold it into the running peaks (capturing
+    /// short load/prefill spikes between 100 ms background ticks).
+    pub fn sample_now(&self) {
+        let metal = kernels::metal::Device::system_default()
+            .ok()
+            .map_or(0, |d| d.current_allocated_size());
+        let stats = kernels::metal::sys::vm_statistics();
+        if let Ok(mut t) = self.shared.lock() {
+            t.samples = t.samples.saturating_add(1);
+            t.peak_metal_alloc_bytes = t.peak_metal_alloc_bytes.max(metal);
+            if let Some(s) = stats {
+                t.peak_wired_bytes = t.peak_wired_bytes.max(s.wired_bytes);
+                t.min_avail_bytes = t.min_avail_bytes.min(s.available_bytes());
+            }
+        }
     }
 
     fn shutdown(&mut self) {

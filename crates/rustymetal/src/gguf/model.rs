@@ -5,7 +5,8 @@ pub use super::names::{hf_name, hf_name_for, unpermute_rows};
 use super::repack::{PendingQuant, repack_parallel};
 use super::{Gguf, SUPPORTED_QUANT};
 use crate::nn::{LlamaModel, Weights};
-use crate::{Array, Dtype, Error, Result};
+use crate::offload::{OffloadMode, OffloadOptions, OffloadRung};
+use crate::{Array, Device, Dtype, Error, Result};
 use std::collections::HashMap;
 
 use super::config::*;
@@ -30,12 +31,127 @@ impl Gguf {
 
     /// Load the decoder with explicit [`GgufLoadOptions`] (e.g. `f32_residual: true`).
     pub fn load_model_with(&self, opts: GgufLoadOptions) -> Result<LlamaModel> {
+        self.load_model_with_offload(opts, &OffloadOptions::default())
+    }
+
+    /// Load the decoder honoring both [`GgufLoadOptions`] and [`OffloadOptions`] (`--offload`,
+    /// `--ple`/`--shard`/`--engram`, `--mem-budget-mib`, `--moe-cache-mib`).
+    pub fn load_model_with_offload(&self, opts: GgufLoadOptions, offload: &OffloadOptions) -> Result<LlamaModel> {
         // Hadamard-folded weights (PrismML files: `prism.hadamard.*`) read a rotated input; ignoring the rotation would
         // load a different, broken model
         if self.get("prism.hadamard.version").is_some() {
             return Err(Error::Unsupported("GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented".into()));
         }
         let mut mc = self.model_config()?;
+        let ple_overrides = crate::ple_store::resolve_external_overrides(offload, Some(self))?;
+        if !offload.engram_shards().is_empty() {
+            return Err(Error::InvalidArgument(
+                "offload: --engram requires an Engram model; this model has no Engram layers".into(),
+            ));
+        }
+        let has_moe = mc.config.moe.is_some()
+            || mc.gemma4.as_ref().is_some_and(|g| g.num_experts > 0)
+            || mc.nemotron_h.as_ref().is_some_and(|n| n.num_experts > 0);
+        let has_ple_or_engram = mc.qwen4.as_ref().is_some_and(|q| q.ple.is_some());
+        if !has_ple_or_engram && !ple_overrides.is_empty() {
+            return Err(Error::InvalidArgument(
+                "offload: --ple requires a PLE model; this model has no PLE layers".into(),
+            ));
+        }
+        if offload.moe_cache_mib > 0 && !has_moe {
+            return Err(Error::InvalidArgument("offload: --moe-cache-mib requires MoE layers".into()));
+        }
+        if offload.mode == OffloadMode::Moe && !has_moe {
+            return Err(Error::InvalidArgument("offload: --offload moe requires a MoE model; this model has no MoE layers".into()));
+        }
+        if offload.mode == OffloadMode::Engram && !has_ple_or_engram {
+            return Err(Error::InvalidArgument("offload: --offload engram requires a PLE or Engram table; this model has none".into()));
+        }
+        if !crate::filemap::map_weight_files() && offload.mode.requires_streaming() {
+            return Err(Error::InvalidArgument(format!("--no-mmap cannot be combined with --offload {}", offload.mode.as_str())));
+        }
+        if self.device == Device::Cpu && offload.mode.requires_streaming() {
+            return Err(Error::InvalidArgument(format!("--cpu cannot be combined with --offload {}", offload.mode.as_str())));
+        }
+        if matches!(offload.mode, OffloadMode::Moe | OffloadMode::Layer) {
+            return Err(Error::Unsupported(format!(
+                "offload: --offload {} (Rung 2/3 MoE/layer slot streaming) is deferred to ssd-offload-moe-pool",
+                offload.mode.as_str()
+            )));
+        }
+        let ple_table_bytes: u64 = if !ple_overrides.is_empty() {
+            ple_overrides.values().fold(0u64, |a, d| a.saturating_add(d.table_bytes()))
+        } else {
+            self.tensors()
+                .iter()
+                .filter(|t| crate::ple_store::is_ple_table_tensor_name(&t.name))
+                .fold(0u64, |a, t| a.saturating_add(t.nbytes as u64))
+        };
+        let non_ple_bytes: u64 = self
+            .tensors()
+            .iter()
+            .filter(|t| !crate::ple_store::is_ple_table_tensor_name(&t.name))
+            .fold(0u64, |a, t| a.saturating_add(t.nbytes as u64));
+        let facts = if self.device == Device::Cpu {
+            crate::preflight::probe_cpu()
+        } else {
+            crate::preflight::probe()
+        };
+        let mem_probe = crate::preflight::offload_memory(&facts);
+        let budget_mib = offload
+            .mem_budget_mib
+            .unwrap_or_else(|| mem_probe.usable_budget_bytes.map_or(0, |b| b >> 20));
+        let (planned_rung, free_ram_bytes) = match offload.mode {
+            OffloadMode::None => (OffloadRung::AllResident, u64::MAX),
+            OffloadMode::Engram => (
+                OffloadRung::StreamEngramOnly,
+                mem_probe.free_ram_bytes.unwrap_or(u64::MAX),
+            ),
+            OffloadMode::Auto => {
+                if self.device == Device::Cpu || !has_ple_or_engram {
+                    (OffloadRung::AllResident, u64::MAX)
+                } else {
+                    let usable = match offload.mem_budget_mib {
+                        Some(mib) => mib.saturating_mul(1 << 20),
+                        None => mem_probe.usable_budget_bytes.ok_or_else(|| {
+                            Error::Unsupported("offload: --offload auto needs system memory limits (probe failed); pass --mem-budget-mib".into())
+                        })?,
+                    };
+                    let rung = if non_ple_bytes.saturating_add(ple_table_bytes) <= usable {
+                        OffloadRung::AllResident
+                    } else {
+                        OffloadRung::StreamEngramOnly
+                    };
+                    (rung, mem_probe.free_ram_bytes.unwrap_or(u64::MAX))
+                }
+            }
+            OffloadMode::Moe => (OffloadRung::HybridMoePool, u64::MAX),
+            OffloadMode::Layer => (OffloadRung::SequentialLayerDoubleBuffer, u64::MAX),
+        };
+        if planned_rung != OffloadRung::AllResident {
+            if !crate::filemap::map_weight_files() {
+                return Err(Error::InvalidArgument(format!(
+                    "offload: --no-mmap forbids reading the shard during inference, but --offload auto planned {planned_rung}; pass --offload none"
+                )));
+            }
+            if crate::filemap::prefetch_weight_files() {
+                eprintln!("offload: --prefetch applies to resident mapped weights only (streamed tables use the bounded hot-row cache)");
+            }
+        }
+        if std::env::var("RX_STATS").is_ok() {
+            let moe_layers = mc.config.moe.as_ref().map_or_else(
+                || if has_moe { mc.config.num_layers } else { 0 },
+                |moe| (0..mc.config.num_layers).filter(|&i| moe.is_sparse(i)).count(),
+            );
+            let engram_mib = if planned_rung == OffloadRung::StreamEngramOnly {
+                (crate::ple_store::DEFAULT_PLE_CACHE_BYTES >> 20) as u64
+            } else {
+                0
+            };
+            eprintln!(
+                "offload: plan {planned_rung} budget_mib {budget_mib} resident_moe_layers {moe_layers}/{moe_layers} moe_cache_mib 0 engram_cache_mib {engram_mib}"
+            );
+        }
         let llama_divisors = super::names::llama_rope_divisors(self, &mc)?;
         // Llama 4, Gemma 4 and a plain llama file's divisors load their rope_freqs themselves
         let rs_check = if llama_divisors.is_some() || matches!(mc.arch, Arch::Llama4 | Arch::Gemma4) {
@@ -253,7 +369,16 @@ impl Gguf {
         let q4_extra = match &mc.qwen4 {
             Some(q4) => {
                 let mtp_layers = if opts.skip_mtp { 0 } else { mc.mtp_layers };
-                let extra = self.load_qwen4_extra(c, q4, mtp_layers, act, opts.f32_residual)?;
+                let extra = self.load_qwen4_extra(
+                    c,
+                    q4,
+                    mtp_layers,
+                    act,
+                    opts.f32_residual,
+                    &ple_overrides,
+                    planned_rung == OffloadRung::StreamEngramOnly,
+                    free_ram_bytes,
+                )?;
                 let unit = Array::scalar(1.0, self.device)?.try_broadcast_to(&[c.hidden_size])?.try_contiguous()?;
                 crate::eval(&[&unit])?;
                 arrays.insert("model.norm.weight".into(), unit.clone());

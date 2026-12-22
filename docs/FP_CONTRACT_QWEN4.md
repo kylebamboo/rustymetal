@@ -166,7 +166,10 @@ Parameters on the designated recurrent layer `il` (`ple.layers = [il]`): `N = pl
      with stored offset 0 — never the whole shard; the gathered rows are bit-identical to the mapped
      table's. Under `--prefetch`, `Gguf::prefetch_weights` skips `per_layer_token_embd.weight` (the table's
      residency is the `RAM >= 3x` warmup gate's call) and advises only the shard's prefix and suffix around
-     it; every other shard is prefetched whole.
+     it; every other shard is prefetched whole. Under `--offload engram` (or `--offload auto` Rung 1) and
+     external `--ple`/`--shard` overrides (including `F8_E4M3` with absent `.scale -> 1.0_f32`), rows stream via
+     `ple_store` (`PlePrefetchPool` + active-`dt` `PleRowCache2Q`) with 0-ULP identity to resident `PleTable::gather`
+     ([FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md)).
 3. **Layer injection (`build_ple`, before `hc_attn` on layer `il`):**
    - `key = grouped_rms_norm(linear(ple_key, ple_emb).reshape([B, T, H_c, D]), ple_norm_key, eps)`.
    - `value = linear(ple_value, ple_emb)` (`[B, T, D]`).

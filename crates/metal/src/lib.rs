@@ -32,8 +32,11 @@
 #![allow(unsafe_code)]
 
 mod block;
+mod file_nocache;
 mod objc;
 pub mod sys;
+
+pub use file_nocache::set_file_nocache;
 
 use objc::{Id, id};
 

@@ -539,6 +539,9 @@ fn finish_mapped(
     spans: &[(usize, usize)],
     barriers: &[(usize, usize)],
 ) -> Result<FileImage> {
+    if spans.is_empty() {
+        return Ok(shared(Vec::new(), data_start, data_start, ro, true));
+    }
     let shift = (8 - data_start % 8) % 8;
     if shift == 0 {
         let abs_spans = absolute_spans(data_start, file_len, spans);

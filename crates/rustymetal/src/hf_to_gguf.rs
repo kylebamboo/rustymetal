@@ -36,7 +36,7 @@
 //! tensor conversion stays on the architectures above. The pre-tokenizer fingerprint stays BPE-only.
 
 use crate::gguf::{GgmlType, Value};
-use crate::gguf_write::{GgufWriter, TensorSpec};
+use crate::gguf_write::{GgufWriter, PleExportMode, TensorSpec};
 use crate::json::{self, Json};
 use crate::safetensors::SafeTensors;
 use crate::{Device, Error, Result};
@@ -159,6 +159,8 @@ pub struct ConvertOptions {
     /// the stop check of the previous one): progress reporting, or a deterministic place for a
     /// test to call [`crate::gguf_write::request_interrupt`].
     pub on_tensor: Option<TensorHook>,
+    /// Partition filter for PLE / Engram table tensors (`--no-ple` / `--ple-only`).
+    pub ple_export: PleExportMode,
 }
 
 /// A callback taking a tensor's plan index ([`ConvertOptions::on_tensor`]).
@@ -174,7 +176,14 @@ impl std::fmt::Debug for TensorHook {
 impl ConvertOptions {
     /// Convert to `outtype` with the converter's defaults.
     pub fn new(outtype: GgmlType) -> ConvertOptions {
-        ConvertOptions { outtype, text_only: false, name: None, pre_tokenizer: None, on_tensor: None }
+        ConvertOptions {
+            outtype,
+            text_only: false,
+            name: None,
+            pre_tokenizer: None,
+            on_tensor: None,
+            ple_export: PleExportMode::All,
+        }
     }
 }
 
@@ -264,11 +273,48 @@ fn shard_paths(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(names.into_iter().map(|n| dir.join(n)).collect())
 }
 
+/// Map an HF PLE / Engram table or companion `.scale` tensor name to its GGUF name.
+pub(crate) fn hf_ple_gguf_name(hf: &str) -> Option<String> {
+    match hf {
+        "model.embed_tokens_per_layer.weight"
+        | "embed_tokens_per_layer.weight"
+        | "per_layer_token_embd.weight"
+        | "model.per_layer_token_embd.weight" => return Some("per_layer_token_embd.weight".into()),
+        "model.embed_tokens_per_layer.scale"
+        | "embed_tokens_per_layer.scale"
+        | "per_layer_token_embd.scale"
+        | "model.per_layer_token_embd.scale" => return Some("per_layer_token_embd.scale".into()),
+        "engram.token_embd.weight" | "model.engram.token_embd.weight" => {
+            return Some("engram.token_embd.weight".into());
+        }
+        "engram.token_embd.scale" | "model.engram.token_embd.scale" => {
+            return Some("engram.token_embd.scale".into());
+        }
+        _ => {}
+    }
+    let rest = hf
+        .strip_prefix("model.layers.")
+        .or_else(|| hf.strip_prefix("blk."))?;
+    let (idx_str, part) = rest.split_once('.')?;
+    let id = idx_str.parse::<u16>().ok().filter(|&i| idx_str == i.to_string())?;
+    let gg_part = match part {
+        "per_layer_token_embd.weight" | "embed_tokens_per_layer.weight" => "per_layer_token_embd.weight",
+        "per_layer_token_embd.scale" | "embed_tokens_per_layer.scale" => "per_layer_token_embd.scale",
+        "engram.token_embd.weight" => "engram.token_embd.weight",
+        "engram.token_embd.scale" => "engram.token_embd.scale",
+        _ => return None,
+    };
+    Some(format!("blk.{id}.{gg_part}"))
+}
+
 /// The GGUF reference's name of a Hugging Face tensor (`None`: dropped, as the converter drops
 /// rotary inverse frequencies).
 fn gguf_tensor_name(hf: &str, arch: HfArch, layers: usize) -> Result<Option<String>> {
     if hf.ends_with(".rotary_emb.inv_freq") || hf.ends_with(".attention.masked_bias") || hf.ends_with(".attention.bias") {
         return Ok(None);
+    }
+    if let Some(ple) = hf_ple_gguf_name(hf) {
+        return Ok(Some(ple));
     }
     let bad = || unsup(format!("tensor {hf:?} has no GGUF counterpart for {}", arch.gguf_name()));
     let (base, suffix) = hf.rsplit_once('.').ok_or_else(bad)?;

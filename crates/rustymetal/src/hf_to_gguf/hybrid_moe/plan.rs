@@ -76,7 +76,17 @@ pub(in crate::hf_to_gguf) fn plan_all_tensors(
             }
             let bad = || unsup(format!("tensor {:?} has no GGUF counterpart for {}", t.name, arch.gguf_name()));
 
-            // Top-level tensors (`model.embed_tokens`, `model.norm`, `lm_head`)
+            // Top-level tensors (`model.embed_tokens`, `model.norm`, `lm_head`, PLE/Engram tables)
+            if let Some(ple_name) = crate::hf_to_gguf::hf_ple_gguf_name(&norm_hf) {
+                if t.shape.is_empty() || t.shape.len() > 2 {
+                    return Err(unsup(format!("tensor {:?} of shape {:?}", t.name, t.shape)));
+                }
+                let dims: Vec<usize> = t.shape.iter().rev().copied().collect();
+                let ty = tensor_type(&ple_name, dims.len(), outtype);
+                tensors.push(PlannedTensor { hf_name: t.name.clone(), name: ple_name, dims, src_dtype: t.dtype, ty });
+                sources.push(TensorSource::Direct { shard: si, hf_name: t.name });
+                continue;
+            }
             if matches!(norm_hf.as_str(), "model.embed_tokens.weight" | "model.norm.weight" | "lm_head.weight") {
                 if t.shape.is_empty() || t.shape.len() > 2 {
                     return Err(unsup(format!("tensor {:?} of shape {:?}", t.name, t.shape)));

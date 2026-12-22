@@ -25,8 +25,9 @@
 //!
 //! The output depends only on the input, `--type`, the imatrix and the per-tensor type overrides.
 
-use rustymetal::gguf::GgmlType;
+use rustymetal::gguf::{GgmlType, Gguf};
 use rustymetal::gguf_quantize::{HfSource, QuantImatrix, QuantType, QuantizeOptions, parse_ggml_type, quantize, quantize_gguf};
+use rustymetal::gguf_write::{PleExportMode, export_gguf_ple_split};
 use rustymetal::hf_to_gguf::{ConvertOptions, convert_hf_dir, lossless_outtype};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -69,6 +70,8 @@ options:
   --tensor-type-file FILE  NAME=TYPE overrides separated by whitespace
   --leave-output-tensor    Copy output.weight unchanged
   --output-tensor-type T   Type of output.weight (token_embd.weight when tied);  --token-embedding-type T: type of token_embd.weight
+  --no-ple                 Omit PLE / Engram lookup tables (retain metadata, tokenizer, and layer projections)
+  --ple-only               Export standalone external PLE / Engram lookup shard only (omit layer weights & tokenizer)
   -h, --help               Print this help and exit
 
 example:
@@ -81,7 +84,7 @@ pub fn run_cli(raw_args: Vec<String>) {
     }
     let usage = || -> ! {
         eprintln!(
-            "usage: quantize --type q8_0|q6_k|q5_k_m|q5_k|q5_k_s|q5_k_pure|q4_k_m|q4_k|q4_k_pure|q3_k_m|q3_k|q3_k_s|q3_k_pure|q2_k|q2_k_m|q2_k_s|q2_k_pure|iq4_nl|iq4_nl_pure|iq4_xs|iq4_xs_pure|q5_1|q5_0|q4_1|q4_0|q4_k_s|q3_k_l|mxfp4_moe|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] [--tensor-type NAME=TYPE]... [--tensor-type-file FILE] [--leave-output-tensor] [--output-tensor-type T] [--token-embedding-type T]\n\
+            "usage: quantize --type q8_0|q6_k|q5_k_m|q5_k|q5_k_s|q5_k_pure|q4_k_m|q4_k|q4_k_pure|q3_k_m|q3_k|q3_k_s|q3_k_pure|q2_k|q2_k_m|q2_k_s|q2_k_pure|iq4_nl|iq4_nl_pure|iq4_xs|iq4_xs_pure|q5_1|q5_0|q4_1|q4_0|q4_k_s|q3_k_l|mxfp4_moe|f16|bf16|f32 --input <model.gguf|hf-dir> --output <out.gguf> [--imatrix <imatrix.gguf|.dat>] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral] [--threads N] [--tensor-type NAME=TYPE]... [--tensor-type-file FILE] [--leave-output-tensor] [--output-tensor-type T] [--token-embedding-type T] [--no-ple | --ple-only]\n\
              --name NAME: general.name for a directory input. Without it the name comes from the model card, \
              config.json `_name_or_path`, or the directory name as given (as the reference converter does: \
              `--input .` gives none; pass --name or the directory's real path)"
@@ -89,6 +92,7 @@ pub fn run_cli(raw_args: Vec<String>) {
         std::process::exit(2)
     };
     let (mut ty, mut input, mut output, mut name, mut pre) = (None, None, None, None, None);
+    let (mut no_ple, mut ple_only) = (false, false);
     let mut opts = QuantizeOptions::default();
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
@@ -99,6 +103,8 @@ pub fn run_cli(raw_args: Vec<String>) {
             "--output" => output = Some(PathBuf::from(val())),
             "--name" => name = Some(val()),
             "--pre" => pre = Some(val()),
+            "--no-ple" => no_ple = true,
+            "--ple-only" => ple_only = true,
             "--threads" => opts.threads = val().parse().ok().filter(|&n| n > 0).unwrap_or_else(|| usage()),
             "--tensor-type" => opts.overrides.push_tensor_type(&val()).unwrap_or_else(|e| fail(e)),
             "--tensor-type-file" => {
@@ -120,6 +126,15 @@ pub fn run_cli(raw_args: Vec<String>) {
             _ => usage(),
         }
     }
+    if no_ple && ple_only {
+        eprintln!("error: --no-ple cannot be combined with --ple-only");
+        usage();
+    }
+    opts.ple_export = match (no_ple, ple_only) {
+        (true, false) => PleExportMode::NoPle,
+        (false, true) => PleExportMode::PleOnly,
+        _ => PleExportMode::All,
+    };
     let (Some(ty), Some(input), Some(output)) = (ty, input, output) else { usage() };
     // a directory, a path ending in '/', a missing directory or a file we may not write is
     // refused before any model is read
@@ -138,18 +153,27 @@ pub fn run_cli(raw_args: Vec<String>) {
             if opts.imatrix.is_some() {
                 fail("--imatrix needs a quantised --type");
             }
-            let plan = convert_hf_dir(&input, &output, &ConvertOptions { outtype, text_only: false, name, pre_tokenizer: pre, on_tensor: None }).unwrap_or_else(|e| fail_run(e));
+            let plan = convert_hf_dir(&input, &output, &ConvertOptions { outtype, text_only: false, name, pre_tokenizer: pre, on_tensor: None, ple_export: opts.ple_export }).unwrap_or_else(|e| fail_run(e));
             println!("converted {} tensors from {} ({}) in {:.1} s", plan.len(), input.display(), outtype.name(), t0.elapsed().as_secs_f64());
             return;
         }
         let qt = QuantType::parse(&ty).unwrap_or_else(|| usage());
         let outtype = lossless_outtype(&input).unwrap_or_else(|e| fail(e));
-        let src = HfSource::open(&input, &ConvertOptions { outtype, text_only: false, name, pre_tokenizer: pre, on_tensor: None }).unwrap_or_else(|e| fail(e));
+        let src = HfSource::open(&input, &ConvertOptions { outtype, text_only: false, name, pre_tokenizer: pre, on_tensor: None, ple_export: opts.ple_export }).unwrap_or_else(|e| fail(e));
         println!("converting {} ({}) while quantising", input.display(), outtype.name());
         report(quantize(&src, &output, qt, &opts).unwrap_or_else(|e| fail_run(e)), t0);
         return;
     }
     if outtype.is_some() {
+        if opts.ple_export != PleExportMode::All {
+            if opts.imatrix.is_some() {
+                fail("--imatrix needs a quantised --type");
+            }
+            let g = Gguf::open(&input, rustymetal::Device::Cpu).unwrap_or_else(|e| fail(e));
+            let n = export_gguf_ple_split(&g, &output, opts.ple_export).unwrap_or_else(|e| fail_run(e));
+            println!("exported {n} tensors from {} in {:.1} s", input.display(), t0.elapsed().as_secs_f64());
+            return;
+        }
         fail("--type f16/bf16/f32 converts a Hugging Face directory; a GGUF input needs a quantised type");
     }
     let qt = QuantType::parse(&ty).unwrap_or_else(|| usage());

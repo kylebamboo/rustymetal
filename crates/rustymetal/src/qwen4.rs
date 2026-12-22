@@ -264,13 +264,14 @@ pub(crate) fn forward_hidden(
     let hc = q4.config.hc_count;
     let mut res_hc = emb.try_reshape(&[b, t, 1, c.hidden_size])?.try_broadcast_to(&[b, t, hc, c.hidden_size])?.try_contiguous()?;
 
-    let ple_emb = match (&q4.config.ple, &q4.ple_table) {
-        (Some(pc), Some(tbl)) => {
-            let prev = cache.as_deref().map_or(&[][..], |ca| ca.qwen4_prev_tokens.as_slice());
-            Some(tbl.gather(prev, tokens, b, pc, dt, dev)?)
-        }
+    let prev_ple_toks = cache.as_deref().map_or(&[][..], |ca| ca.qwen4_prev_tokens.as_slice());
+    let (mut ple_emb, mut ple_ticket) = match (&q4.config.ple, &q4.ple_table) {
+        (Some(pc), Some(tbl)) => match tbl.submit_step(prev_ple_toks, tokens, b, pc, dt)? {
+            Some(tkt) => (None, Some(tkt)),
+            None => (Some(tbl.gather(prev_ple_toks, tokens, b, pc, dt, dev)?), None),
+        },
         (Some(_), None) => return Err(Error::Format("Qwen4 PLE configured without per_layer_token_embd".into())),
-        _ => None,
+        _ => (None, None),
     };
 
     let cap_steps = cache.as_deref().is_some_and(|ca| ca.capture_spec_steps && t > 1);
@@ -298,6 +299,13 @@ pub(crate) fn forward_hidden(
         use crate::lora::Module as M;
 
         if let Some(ple) = &ql.ple {
+            if ple_emb.is_none() {
+                if let Some(tkt) = ple_ticket.take() {
+                    ple_emb = Some(tkt.finish(dev)?);
+                } else if let (Some(pc), Some(tbl)) = (&q4.config.ple, &q4.ple_table) {
+                    ple_emb = Some(tbl.gather(prev_ple_toks, tokens, b, pc, dt, dev)?);
+                }
+            }
             let pe = ple_emb.as_ref().ok_or_else(|| Error::Internal("PLE layer without gathered embeddings".into()))?;
             let prev_c = cache.as_deref().and_then(|ca| ca.qwen4_ple_conv.get(i).and_then(Option::as_ref));
             let (r1, next_c, step_cs) = ple.forward_with_spec(&res_hc, pe, prev_c, model.effective_matmul(), cap_steps, Some(&q4.unit_d))?;
