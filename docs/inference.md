@@ -32,6 +32,7 @@ cargo run --release -p rustymetal --example generate -- <model-dir-or.gguf> "<pr
 | `--temperature T --top-k K --top-p P --seed N` | seeded sampling; the same seed gives the same text on every run and on `--cpu` |
 | `--adapter DIR` | apply a LoRA adapter saved in PEFT's layout (see [lora.md](lora.md)) |
 | `--fuse-adapter DIR` | load a LoRA adapter and merge it into the dense float weights at load (`load_into` then `merge_attached`, each weight keeps its dtype; refuses quantised bases; not with `--adapter` or `--mtp K > 0`) |
+| `--mtp-min-accept P` | rolling-EMA acceptance threshold in `[0, 1]` (default `0.12`) below which adaptive MTP backs off to periodic one-token re-probing (with `--mtp`; also on `serve`) |
 | `--attn flash` | opt-in flash attention (default `--attn exact`); see below |
 | `--cpu` | run on the CPU reference stream |
 
@@ -76,9 +77,13 @@ DeepSeek-family heads:
 
 Adaptive depth (`generate` for the DeepSeek-family heads, single-slot `serve` steps for all heads):
 the first 16 verify steps draft `K`; then the depth follows the acceptance EMA (`alpha = 0.1`):
-`>= 0.45` gives `K`, `>= 0.25` gives `min(K, 2)`, `>= 0.12` gives 1, and below that no drafting
-except a one-token probe every 32 undrafted tokens (`mtp::MTP_REPROBE_INTERVAL`), so acceptance
-can recover. `serve`'s batched (`B >= 2`) depth uses stricter tiers but the same probe; DeepSeek2 and
+below `--mtp-min-accept P` (default `0.12`, range `[0, 1]`) there is no drafting except a
+one-token probe every 32 undrafted tokens (`mtp::MTP_REPROBE_INTERVAL`), so acceptance can
+recover; otherwise `>= 0.45` gives `K`, `>= 0.25` gives `min(K, 2)`, else 1. The comparison is
+strict, so a rate equal to `P` keeps drafting (the `0.12` default reproduces the earlier ladder),
+and a NaN rate or NaN threshold fails closed to the backoff. `--mtp-min-accept` is accepted by
+`generate` and `serve` (per-model `mtp_min_accept`; refused on the CLI under `--models-config`).
+`serve`'s batched (`B >= 2`) depth uses stricter tiers but the same probe; DeepSeek2 and
 Glm5Next verify in the same ragged batched pass (`deepseek2/batch_decode.rs`, `glm5/batch_decode.rs`)
 with per-slot drafts. `serve` details (n-gram lookup on undrafted steps, prefix reuse) are in
 [SERVE_REFERENCE.md](SERVE_REFERENCE.md#speculative-decoding).

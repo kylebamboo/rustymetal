@@ -80,7 +80,7 @@ recurrence is the only schedule; a faster prefill needs a proof of identical bit
 ### Next parallel wave (disjoint, ready to pick up)
 
 - **HF → GGUF export for encoders** (`modules.json`, inverse encoder tensor maps; the WordPiece/Unigram GGUF tokenizer metadata writers are on main) — item 4 below.
-- **MTP polish & batched DeepSeek2 / Glm5Next verify** (`--mtp-min-accept`, per-model avg-accept-length gauge in `/metrics`, `nn/batch_decode.rs`) — item 5 below.
+- **MTP polish & batched DeepSeek2 / Glm5Next verify** — landed: `--mtp-min-accept` / `mtp_min_accept`, the `rustymetal:mtp_avg_accept_len` / `rustymetal:model_mtp_avg_accept_len` gauges, and ragged `B >= 2` verify. Item 5 below.
 - **Memory & mapped weights:** Q6_K verbatim 210-byte mapped layout (tensors used in place from the file; the 16 GiB view cap is lifted by per-buffer mmap windows); `KvCache::shrink_to_fit` / `shrink_to` now ship ([COMPACTION.md](COMPACTION.md)) — Open items & item 8 below.
 
 1. **Serving internals:** ragged `B > 1` batched decode (up to 16 slots per weight read) and dual-lane blocking HTTP ingress (`serve/ingress.rs`: dedicated control lane, `total_slots + max_queue_depth` sizing with `429` + `Retry-After`, blocking `accept()`, and whole-request `408` read deadline) already ship; what is left:
@@ -98,7 +98,7 @@ recurrence is the only schedule; a faster prefill needs a proof of identical bit
 5. **MTP follow-ups (Qwen4 and DeepSeek2/GLM MTP are on main):**
    - **Real-checkpoint validation:** so far only synthetic GGUF tests (`0-ULP` `GPU == CPU`, MTP lossless vs no-MTP). On real DeepSeek-V3/R1 and `glm4_moe_lite` / `glm_moe_dsa` / `glm5next` GGUFs with `nextn_predict_layers > 0`: first-step MTP logits against the reference implementations, real acceptance rate, the best default draft depth, and tok/s against `--spec-ngram`.
    - **Batched (`B > 1`) MTP verify for DeepSeek2 / Glm5Next** — landed: ragged `B >= 2` verify for both (`deepseek2/batch_decode.rs`, `glm5/batch_decode.rs`, `serve/batch_step/mtp_heads.rs`); drafts stay per slot, Qwen4 keeps `propose_draft_batch`.
-   - **Polish:** a CLI knob for the adaptive-backoff acceptance threshold (e.g. `--mtp-min-accept`; fixed constants today), tuned on top of the periodic re-probing backoff in `mtp/policy.rs`; a per-model average-accept-length gauge in `/metrics` (today only `n_draft_total` / `n_draft_accepted_total`, summed over MTP, draft model and n-gram).
+   - **Polish** — landed: `--mtp-min-accept P` / per-model `mtp_min_accept` (default `0.12`, `[0, 1]`; `mtp::adaptive_single_mtp_k_with_min_accept`) and the `/metrics` gauges `rustymetal:mtp_avg_accept_len` and `rustymetal:model_mtp_avg_accept_len{model="..."}` (`1 + accepted / draft_steps`, `0` before any MTP steps). **Still open:** tune the default on a real-checkpoint acceptance-rate measurement.
    - **Gemma 4 MTP: gated, not planned now:** official Gemma 4 checkpoints ship no NextN weights; `--draft-model` and `--spec-ngram` already work on Gemma 4.
 6. **Demand-driven extensions (parked):**
    - **More vision and other media:** image input ships for Qwen4, Gemma 4, Mistral Small 4 and Muse Glimmer 1.5 (`--mmproj`, [VISION.md](VISION.md)); parked: Qwen3/3.5-VL and Llama 4 projectors, animated WebP, video and audio input.
