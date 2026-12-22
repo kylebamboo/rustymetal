@@ -18,7 +18,7 @@
 
 use super::pool_alloc::lock_alloc;
 pub use super::pool_alloc::{BlockAllocator, PagedSeq, SeqBlocks};
-use super::{KvPlane, KvQuant};
+use super::{KvPlane, KvQuant, u32_of};
 use crate::{Array, AttnImpl, Device, Dtype, Error, Result};
 use std::sync::{Arc, Mutex};
 
@@ -627,6 +627,13 @@ impl PagedKvPool {
         let seq_lens = Array::from_indices(&sl_host, &[b], self.device)?;
         let offsets_arr = Array::from_indices(offsets, &[b], self.device)?;
         if self.quant.is_some() {
+            if q.dtype() != self.dtype {
+                return Err(Error::InvalidArgument(format!(
+                    "paged_kv: query dtype {:?} does not match quantised pool dtype {:?}",
+                    q.dtype(),
+                    self.dtype
+                )));
+            }
             return super::tq4::paged_attention_layer_tq4(
                 layer,
                 &self.k_pool[layer],
@@ -700,16 +707,24 @@ impl PagedKvPool {
         Ok((gather_plane(&self.k_pool[layer])?, gather_plane(&self.v_pool[layer])?))
     }
 
-    /// Gather `seq`'s active K and V tensors (`[1, Hkv, seq.len, D]`) from physical blocks (`0-ULP` GPU == CPU).
+    /// Gather `seq`'s active K and V tensors (`[1, Hkv, seq.len, D]`) in `self.dtype`
+    /// (original unrotated K/V space, `0-ULP` GPU == CPU).
     pub fn gather_layer(&self, layer: usize, seq: &PagedSeq) -> Result<(Array, Array)> {
         let (kp, vp) = self.gather_layer_planes(layer, seq)?;
-        let unpack = |p: KvPlane| -> Result<Array> {
+        let (layer_u32, hkv32) = (u32_of(layer, "layer")?, u32_of(self.hkv, "hkv")?);
+        let unpack = |p: KvPlane, is_v: bool| -> Result<Array> {
             match p {
+                KvPlane::Single(a) if self.quant.is_some() && a.dtype() == Dtype::U32 => {
+                    Array::try_kv_dequantize(&a, self.head_dim, KvQuant::Q8, self.dtype)
+                }
                 KvPlane::Single(a) => Ok(a),
-                KvPlane::Tq4 { qs, meta } => Array::try_kv_tq4_decode(&qs, &meta, self.dtype),
+                KvPlane::Tq4 { qs, meta } => {
+                    let dec = Array::try_kv_tq4_decode(&qs, &meta, self.dtype)?;
+                    Array::try_kv_tq4_rotate(&dec, layer_u32, hkv32, is_v, true)
+                }
             }
         };
-        Ok((unpack(kp)?, unpack(vp)?))
+        Ok((unpack(kp, false)?, unpack(vp, true)?))
     }
 
     /// Materialize all pending pool buffers.

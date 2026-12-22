@@ -277,6 +277,13 @@ pub(crate) fn decode_state<R: Read>(
             fingerprint_diff(fingerprint, &h.fingerprint)
         )));
     }
+    let expected_ver = state_version_for(&kv_cfg);
+    if h.version != expected_ver {
+        return Err(Error::Format(format!(
+            "KV state file version {} does not match cache mode (expected version {expected_ver})",
+            h.version
+        )));
+    }
     let mut cache = model.new_cache_with(kv_cfg)?;
     let expected_dims = Some((model.config.num_kv_heads, model.config.head_dim));
     let cap_rows = kv_cfg.rows_at(h.tokens.len()).max(65_536);
