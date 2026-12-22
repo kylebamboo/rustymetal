@@ -143,3 +143,55 @@ impl GlobalPrefillBank {
         }
     }
 }
+
+struct AllPoolDirs<'a>(&'a mut std::collections::BTreeMap<super::layout::ComponentPoolKey, super::decode_exec::PoolEntry>);
+
+impl DirectoryLifecycle for AllPoolDirs<'_> {
+    fn clear_all(&mut self) { for p in self.0.values_mut() { p.dir.clear_all(); } }
+    fn seed_prefill_banks(&mut self, _b0: Option<(u16, usize)>, _b1: Option<(u16, usize)>, _n: usize) {}
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_prefill_layer_step<F>(
+    ring: &mut super::prefill_ring::PrefillStagingRing,
+    pools: &mut std::collections::BTreeMap<super::layout::ComponentPoolKey, super::decode_exec::PoolEntry>,
+    in_prefill: &mut bool,
+    prefill_step: &mut usize,
+    desc: &super::layout::PhysicalMoeLayerDesc,
+    next_layer: Option<u16>,
+    layers: &std::collections::BTreeMap<u16, super::layout::PhysicalMoeLayerDesc>,
+    orig_idx: &Array,
+    t: usize,
+    run_fn: &mut F,
+) -> Result<Array>
+where
+    F: FnMut(&[Experts], &[Array], &Array, std::ops::Range<usize>) -> Result<Array>,
+{
+    let mut sync = NoopStreamSync;
+    let step_res = (|| -> Result<Array> {
+        if !*in_prefill {
+            ring.enter_prefill(&mut AllPoolDirs(pools), &mut sync, Some(desc.phys_layer), layers)?;
+            (*in_prefill, *prefill_step) = (true, 0);
+        }
+        let binding = ring.prepare_step_bank(*prefill_step, desc.phys_layer, layers, &mut AllPoolDirs(pools), &mut sync)?;
+        let bank = ring.bank(binding.bank_idx);
+        let views: Vec<Experts> = desc.components.iter().zip(&binding.plane_offsets)
+            .map(|(c, &(q_off, m_off))| bank.view_experts(c.spec, binding.num_experts, q_off, m_off))
+            .collect::<Result<_>>()?;
+        let out = run_fn(&views, &vec![orig_idx.clone(); desc.components.len()], orig_idx, 0..t)?;
+        drop(views);
+        let ticket = crate::eval::eval_submit(&[&out])?;
+        let pf_res = ring.record_bank_dispatch_and_prefetch_next(binding.bank_idx, GpuFenceTicket(0), next_layer, layers);
+        let wait_res = ticket.wait();
+        pf_res?;
+        wait_res?;
+        *prefill_step += 1;
+        Ok(out)
+    })();
+    if let Err(e) = step_res {
+        ring.abort_prefill_on_error(&mut AllPoolDirs(pools), &mut sync);
+        (*in_prefill, *prefill_step) = (false, 0);
+        return Err(e);
+    }
+    step_res
+}

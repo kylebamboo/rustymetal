@@ -95,6 +95,18 @@ impl From<SlotPoolError> for Error {
     }
 }
 
+/// Read-only full-state snapshot of [`MoeSlotDirectory`] for determinism & lookahead invariance tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotDirSnapshot {
+    pub tick: u64,
+    pub step_id: u64,
+    pub protected_cap: usize,
+    pub protected_count: usize,
+    pub index: BTreeMap<ExpertKey, usize>,
+    /// Per-slot `(key, tier_rank, last_touch_tick, pinned_step)`.
+    pub slots: Vec<(Option<ExpertKey>, u8, u64, u64)>,
+}
+
 /// Deterministic 2Q-LRU directory over `n_slots` physical expert slots.
 pub struct MoeSlotDirectory {
     slots: Vec<SlotMeta>,
@@ -159,6 +171,22 @@ impl MoeSlotDirectory {
 
     pub fn step_id(&self) -> u64 {
         self.step_id
+    }
+
+    /// Capture a complete read-only snapshot of every slot, tier, tick, and index entry.
+    pub fn snapshot(&self) -> SlotDirSnapshot {
+        SlotDirSnapshot {
+            tick: self.tick,
+            step_id: self.step_id,
+            protected_cap: self.protected_cap,
+            protected_count: self.protected_count,
+            index: self.index.clone(),
+            slots: self
+                .slots
+                .iter()
+                .map(|m| (m.key, m.tier.rank(), m.last_touch_tick, m.pinned_step))
+                .collect(),
+        }
     }
 
     #[inline]

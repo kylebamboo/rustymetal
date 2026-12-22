@@ -14,7 +14,8 @@ pub use plan::{
 };
 pub use report::OffloadReport;
 pub use slot_dir::{
-    ExpertKey, MoeSlotDirectory, PendingSlotBatch, SlotBatchResolution, SlotPoolError,
+    ExpertKey, MoeSlotDirectory, PendingSlotBatch, SlotBatchResolution, SlotDirSnapshot,
+    SlotPoolError,
 };
 
 use crate::gguf::GgmlType;

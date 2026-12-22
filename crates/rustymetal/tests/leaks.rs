@@ -95,8 +95,9 @@ fn graphs_buffers_and_host_memory_are_released() {
     {
         use rustymetal::moe_store::{
             ComponentPoolAllocation, ComponentPoolKey, ComponentRole, ComponentSource,
-            ComponentSpec, MoeOffloadStore, MoeTopologyKind, PartitionedMoePlan,
-            PhysicalMoeLayerDesc, PrefillStagingMode, dispatch_arch,
+            ComponentSpec, LookaheadConfig, LookaheadRouterWeights, MoeOffloadStore,
+            MoeTopologyKind, PartitionedMoePlan, PhysicalMoeLayerDesc, PrefillStagingMode,
+            build_logical_schedule, dispatch_arch,
         };
         use rustymetal::offload::{OffloadRung, OffloadWeightFormat};
         use rustymetal::ple_store::{PreadFile, RandomAccessBlob};
@@ -144,7 +145,15 @@ fn graphs_buffers_and_host_memory_are_released() {
                         prefill_mode: if opt_a { PrefillStagingMode::OptATwoGpuBanks { bank_bytes } } else { PrefillStagingMode::OptBOneBankHostBounce { bank_bytes } },
                         total_pool_bytes: 0,
                     };
-                    let store = MoeOffloadStore::new(rung, layers, &plan, dev).unwrap();
+                    let la_cfg = (rung == OffloadRung::HybridMoePool && opt_a).then(|| {
+                        let mut routers = BTreeMap::new();
+                        routers.insert(1u16, LookaheadRouterWeights::from_f32(e, d, vec![0.1f32; e * d]));
+                        let sched = build_logical_schedule(2, &[0u16, 1].into_iter().collect(), None);
+                        let mut cfg = LookaheadConfig::new(sched, routers);
+                        cfg.staging_budget_bytes = 8 * 1024 * 1024;
+                        cfg
+                    });
+                    let store = MoeOffloadStore::new_with_lookahead(rung, layers, &plan, dev, la_cfg).unwrap();
                     let h0 = store.handle_for(0, ComponentRole::Down).unwrap();
                     let h1 = store.handle_for(1, ComponentRole::Down).unwrap();
                     if rung == OffloadRung::HybridMoePool {
