@@ -320,6 +320,7 @@ template <typename T, bool PAGED, bool K_Q8>
                                    uint3 tg [[threadgroup_position_in_grid]],
                                    uint3 lt [[thread_position_in_threadgroup]]) {
     threadgroup float qs[512];
+    if (P.d > 512u || (PAGED && P.block_size == 0u)) return;
     const uint r = P.r0 + tg.y;
     const uint il = r % P.c;
     const uint hh = (r / P.c) % P.h;
@@ -363,9 +364,15 @@ template <typename T, bool PAGED, bool K_Q8>
     if (PAGED) {
         const uint blk_idx = l / P.block_size;
         const uint in_blk = l % P.block_size;
-        if (blk_idx >= P.max_blocks) return;
+        if (blk_idx >= P.max_blocks) {
+            Sc[ulong(tg.y) * P.tk + ulong(l)] = T::store(-INFINITY);
+            return;
+        }
         const uint phys = BlockTable[ulong(bb) * P.max_blocks + blk_idx];
-        if (phys >= P.num_blocks) return;
+        if (phys >= P.num_blocks) {
+            Sc[ulong(tg.y) * P.tk + ulong(l)] = T::store(-INFINITY);
+            return;
+        }
         const ulong slot = (ulong(phys) * P.hkv + hk) * P.block_size + in_blk;
         k_qs_off = slot * ulong(K_Q8 ? P.k_q8_row_len : (n_blk * 8u));
         k_meta_off = slot * ulong(n_blk);

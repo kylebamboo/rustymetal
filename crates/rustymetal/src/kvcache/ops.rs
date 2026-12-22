@@ -29,6 +29,9 @@ impl Array {
     /// (rows contiguous, heads evenly spaced: e.g. a slice of a cache buffer along axis 2).
     pub fn try_kv_dequantize(store: &Array, d: usize, quant: KvQuant, dt: Dtype) -> Result<Array> {
         quant.check(d).map_err(|e| invalid(format!("kv_dequantize: {e}")))?;
+        if quant.affine_params().is_none() {
+            return Err(Error::Unsupported(format!("kv_dequantize: {quant:?} requires TQ4 SoA ops")));
+        }
         let ok = store.dtype() == Dtype::U32
             && dt.is_float()
             && store.ndim() == 4
@@ -70,6 +73,9 @@ impl Array {
         let (want_dt, want_e) = match quant {
             Some(qz) => {
                 qz.check(d).map_err(|e| invalid(format!("kv_attention: {e}")))?;
+                if qz.affine_params().is_none() {
+                    return Err(Error::Unsupported(format!("kv_attention: {qz:?} requires TQ4 SoA ops")));
+                }
                 (Dtype::U32, qz.row_words(d, q.dtype()))
             }
             None => (if store::kv_dtype_ok(q.dtype(), k.dtype()) { k.dtype() } else { q.dtype() }, d),
@@ -151,6 +157,9 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
     let odt = node.dtype();
     match prim {
         Prim::KvQuantize(qz) => {
+            if qz.affine_params().is_none() {
+                return Err(Error::Unsupported(format!("kv_quantize: {qz:?} requires TQ4 SoA ops")));
+            }
             let x = &inputs[0];
             let xb = bits_of(&ins[0], x)?;
             let d = x.shape()[x.ndim() - 1];
@@ -162,6 +171,9 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             Ok(out.into_iter().flatten().collect())
         }
         Prim::KvDequantize(qz) => {
+            if qz.affine_params().is_none() {
+                return Err(Error::Unsupported(format!("kv_dequantize: {qz:?} requires TQ4 SoA ops")));
+            }
             let st = &inputs[0];
             let sb = bits_of(&ins[0], st)?;
             let s = st.shape();
@@ -176,6 +188,11 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             Ok(out.into_iter().flatten().collect())
         }
         Prim::KvAttention { scale_bits, offset, layout, quant, flash } => {
+            if let Some(qz) = quant
+                && qz.affine_params().is_none()
+            {
+                return Err(Error::Unsupported(format!("kv_attention: {qz:?} requires TQ4 SoA ops")));
+            }
             let (q, k, v) = (&inputs[0], &inputs[1], &inputs[2]);
             let qs = q.shape();
             let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
@@ -257,5 +274,56 @@ pub(crate) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
             Ok(out.into_iter().flatten().collect())
         }
         p => Err(Error::Internal(format!("{p:?} is not a KV-cache prim"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AttnImpl, Device};
+
+    #[test]
+    fn tq4_affine_ops_reject_unsupported_on_cpu_and_gpu() -> Result<()> {
+        let d = 64usize;
+        let q_vals = vec![0.25f32; d];
+        for dev in [Device::Cpu, Device::Gpu] {
+            let q = Array::from_slice(&q_vals, &[1, 1, 1, d], dev)?;
+            for quant in [KvQuant::Tq4, KvQuant::TqK8V4] {
+                let rw = quant.row_words(d, Dtype::F32);
+                let store = Array::from_indices(&vec![0u32; rw], &[1, 1, 1, rw], dev)?;
+                assert!(
+                    matches!(q.try_kv_quantize(quant), Err(Error::Unsupported(_))),
+                    "try_kv_quantize({quant:?}) on {dev:?} must return Err(Unsupported)"
+                );
+                assert!(
+                    matches!(Array::try_kv_dequantize(&store, d, quant, Dtype::F32), Err(Error::Unsupported(_))),
+                    "try_kv_dequantize({quant:?}) on {dev:?} must return Err(Unsupported)"
+                );
+                assert!(
+                    matches!(Array::try_kv_attention(&q, &store, &store, 0.125, 0, KvLayout::FULL, Some(quant)), Err(Error::Unsupported(_))),
+                    "try_kv_attention({quant:?}) on {dev:?} must return Err(Unsupported)"
+                );
+                assert!(
+                    matches!(Array::try_kv_attention_with(&q, &store, &store, 0.125, 0, KvLayout::FULL, Some(quant), AttnImpl::Flash), Err(Error::Unsupported(_))),
+                    "try_kv_attention_with(Flash, {quant:?}) on {dev:?} must return Err(Unsupported)"
+                );
+            }
+        }
+        // Defense-in-depth: run_cpu rejects non-affine KvQuant directly without panicking.
+        let dummy = Array::from_slice(&q_vals, &[1, 1, 1, d], Device::Cpu)?;
+        for quant in [KvQuant::Tq4, KvQuant::TqK8V4] {
+            assert!(matches!(run_cpu(Prim::KvQuantize(quant), &dummy, &[], &[]), Err(Error::Unsupported(_))));
+            assert!(matches!(run_cpu(Prim::KvDequantize(quant), &dummy, &[], &[]), Err(Error::Unsupported(_))));
+            assert!(matches!(
+                run_cpu(
+                    Prim::KvAttention { scale_bits: 0.125f32.to_bits(), offset: 0, layout: KvLayout::FULL, quant: Some(quant), flash: false },
+                    &dummy,
+                    &[],
+                    &[],
+                ),
+                Err(Error::Unsupported(_))
+            ));
+        }
+        Ok(())
     }
 }

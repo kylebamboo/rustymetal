@@ -283,30 +283,28 @@ fn tq4_f16_overflow_boundary_and_t1_poison_propagation() {
     assert_eq!(gpu_meta[2], CANONICAL_NAN_F16);
     assert_eq!(&gpu_qs[QS_WORDS_PER_BLOCK..3 * QS_WORDS_PER_BLOCK], &[0u32; 2 * QS_WORDS_PER_BLOCK]);
 
-    // T1 FlashDecode propagates poisoned meta=0x7e00 to NaN across D=64 (2-keys/SG) and D=128 (wide).
+    // T1 FlashDecode propagates poisoned meta=0x7e00 on key 0 across multi-iteration streams
+    // (tk=24: 3 iters/stream for D=64, 6 iters/stream for D=128) for both KMeta and VMeta.
     for d_check in [64usize, 128] {
+        let tk = 24usize;
         let n_blk = d_check / BLOCK;
         let qs_w = n_blk * QS_WORDS_PER_BLOCK;
         let q_buf = ctx.buffer(&vec![0.5f32; d_check]).unwrap();
-        let k_qs = ctx.buffer(&vec![0u32; 2 * qs_w]).unwrap();
-        let mut k_meta_vec = vec![0x3c00u16; 2 * n_blk];
-        k_meta_vec[n_blk] = CANONICAL_NAN_F16;
-        let k_meta = ctx.buffer(&k_meta_vec).unwrap();
-        let v_qs = ctx.buffer(&vec![0u32; 2 * qs_w]).unwrap();
-        let v_meta = ctx.buffer(&vec![0x3c00u16; 2 * n_blk]).unwrap();
+        let k_qs = ctx.buffer(&vec![0u32; tk * qs_w]).unwrap();
+        let v_qs = ctx.buffer(&vec![0u32; tk * qs_w]).unwrap();
         let partials = ctx.empty::<f32>(d_check + 2).unwrap();
         let o_buf = ctx.empty::<f32>(d_check).unwrap();
         let dummy = ctx.empty::<u32>(1).unwrap();
         let tp = T1Tq4DecodeParams {
-            qs_hs: (2 * qs_w) as u64,
-            meta_hs: (2 * n_blk) as u64,
+            qs_hs: (tk * qs_w) as u64,
+            meta_hs: (tk * n_blk) as u64,
             b: 1,
             h: 1,
             hkv: 1,
             tq: 1,
-            tk: 2,
+            tk: tk as u32,
             d: d_check as u32,
-            offset: 1,
+            offset: (tk - 1) as u32,
             causal: 1,
             splits: 1,
             kv_source_layer: 0,
@@ -316,29 +314,48 @@ fn tq4_f16_overflow_boundary_and_t1_poison_propagation() {
         let tp_bytes = tp.to_bytes();
         let dec_pso = ctx.pipeline(&format!("t1_tq4_flash_decode_d{d_check}_f32")).unwrap();
         let red_pso = ctx.pipeline("t1_tq4_flash_decode_reduce_f32").unwrap();
-        ctx.run(|enc| {
-            enc.set_pipeline(&dec_pso);
-            enc.set_buffer(0, &q_buf, 0);
-            enc.set_buffer(1, &k_qs, 0);
-            enc.set_buffer(2, &k_meta, 0);
-            enc.set_buffer(3, &v_qs, 0);
-            enc.set_buffer(4, &v_meta, 0);
-            enc.set_buffer(5, &partials, 0);
-            enc.set_bytes(6, &tp_bytes);
-            enc.set_buffer(7, &dummy, 0);
-            enc.set_buffer(8, &dummy, 0);
-            enc.set_buffer(9, &dummy, 0);
-            enc.dispatch_threadgroups(MTLSize::new(1, 1, 1), MTLSize::x(128));
 
-            enc.set_pipeline(&red_pso);
-            enc.set_buffer(0, &partials, 0);
-            enc.set_buffer(1, &o_buf, 0);
-            enc.set_bytes(2, &tp_bytes);
-            enc.dispatch_threadgroups(MTLSize::new(d_check.div_ceil(128), 1, 1), MTLSize::x(32));
-            Ok(())
-        })
-        .unwrap();
-        let out = o_buf.to_vec::<f32>(0, d_check).unwrap();
-        assert!(out.iter().all(|v| v.is_nan()), "T1 D={d_check} must propagate poisoned K meta=0x7e00 to NaN");
+        for (label, poison_v, blk_idx) in [
+            ("KMeta[0]", false, 0usize),
+            ("VMeta[0]", true, 0usize),
+            ("VMeta[last_blk]", true, n_blk - 1),
+        ] {
+            let mut k_meta_vec = vec![0x3c00u16; tk * n_blk];
+            let mut v_meta_vec = vec![0x3c00u16; tk * n_blk];
+            if poison_v {
+                v_meta_vec[blk_idx] = CANONICAL_NAN_F16;
+            } else {
+                k_meta_vec[blk_idx] = CANONICAL_NAN_F16;
+            }
+            let k_meta = ctx.buffer(&k_meta_vec).unwrap();
+            let v_meta = ctx.buffer(&v_meta_vec).unwrap();
+            ctx.run(|enc| {
+                enc.set_pipeline(&dec_pso);
+                enc.set_buffer(0, &q_buf, 0);
+                enc.set_buffer(1, &k_qs, 0);
+                enc.set_buffer(2, &k_meta, 0);
+                enc.set_buffer(3, &v_qs, 0);
+                enc.set_buffer(4, &v_meta, 0);
+                enc.set_buffer(5, &partials, 0);
+                enc.set_bytes(6, &tp_bytes);
+                enc.set_buffer(7, &dummy, 0);
+                enc.set_buffer(8, &dummy, 0);
+                enc.set_buffer(9, &dummy, 0);
+                enc.dispatch_threadgroups(MTLSize::new(1, 1, 1), MTLSize::x(128));
+
+                enc.set_pipeline(&red_pso);
+                enc.set_buffer(0, &partials, 0);
+                enc.set_buffer(1, &o_buf, 0);
+                enc.set_bytes(2, &tp_bytes);
+                enc.dispatch_threadgroups(MTLSize::new(d_check.div_ceil(128), 1, 1), MTLSize::x(32));
+                Ok(())
+            })
+            .unwrap();
+            let out = o_buf.to_vec::<f32>(0, d_check).unwrap();
+            assert!(
+                out.iter().all(|v| v.is_nan()),
+                "T1 D={d_check} tk={tk} must propagate poisoned {label}=0x7e00 on key 0 to NaN"
+            );
+        }
     }
 }

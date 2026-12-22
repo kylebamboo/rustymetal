@@ -100,22 +100,32 @@ fn t1_t2_msl_isolation() {
         }
     }
 
-    // Verify T2 `SOURCES` in `crates/kernels/src/lib.rs` never includes any `msl/fast/` file.
-    let lib_rs = fs::read_to_string(root.join("crates/kernels/src/lib.rs")).unwrap();
+    // Verify T2 `SOURCES` in `crates/kernels/src/domains.rs` never includes any `msl/fast/` file.
+    let domains_rs = fs::read_to_string(root.join("crates/kernels/src/domains.rs")).unwrap();
+    let mut saw_t2_sources = false;
     let mut in_t2_sources = false;
-    for (i, line) in lib_rs.lines().enumerate() {
+    for (i, line) in domains_rs.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("pub const SOURCES:") {
+            saw_t2_sources = true;
             in_t2_sources = true;
         } else if in_t2_sources && trimmed == "];" {
             in_t2_sources = false;
         } else if in_t2_sources && trimmed.contains("msl/fast/") {
             violations.push(format!(
-                "crates/kernels/src/lib.rs:{}: T2 SOURCES must never include msl/fast/",
+                "crates/kernels/src/domains.rs:{}: T2 SOURCES must never include msl/fast/",
                 i + 1
             ));
         }
     }
+    assert!(
+        saw_t2_sources,
+        "crates/kernels/src/domains.rs: expected `pub const SOURCES:` block"
+    );
+    assert!(
+        !in_t2_sources,
+        "crates/kernels/src/domains.rs: unterminated `pub const SOURCES:` block"
+    );
 
     assert!(
         violations.is_empty(),

@@ -116,9 +116,9 @@ pub fn check_head_dim(d: usize) -> Result<(), String> {
     }
 }
 
-/// Check `hkv > 0` and `h % hkv == 0`.
+/// Check `h > 0`, `hkv > 0`, and `h % hkv == 0`.
 pub fn check_heads(layer: u64, head: u64, h: usize, hkv: usize) -> Result<(), String> {
-    if hkv == 0 || !h.is_multiple_of(hkv) {
+    if h == 0 || hkv == 0 || !h.is_multiple_of(hkv) {
         return Err(format!("tq4: seed field out of range: layer={layer} head={head} blk64=0"));
     }
     Ok(())
@@ -438,6 +438,10 @@ mod tests {
         );
         assert_eq!(
             check_heads(2, 5, 6, 4).unwrap_err(),
+            "tq4: seed field out of range: layer=2 head=5 blk64=0"
+        );
+        assert_eq!(
+            check_heads(2, 5, 0, 4).unwrap_err(),
             "tq4: seed field out of range: layer=2 head=5 blk64=0"
         );
         assert_eq!(
