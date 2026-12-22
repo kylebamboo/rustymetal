@@ -181,12 +181,23 @@ impl SafeTensors {
         self.image.bytes(t.begin, t.end)
     }
 
+    /// Zero-copy read-only view of the tensor's raw bytes (little-endian, row-major), for any dtype.
+    pub(crate) fn raw_slice(&self, name: &str) -> Result<&[u8]> {
+        let t = self.info(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))?;
+        self.image.slice(t.begin, t.end)
+    }
+
     /// Drop the process's resident file pages of `name`'s bytes once they have been copied (see
     /// `ReadOnlyMap::release`): the bytes stay readable, arrays viewing the file are unaffected.
     pub(crate) fn release_tensor_bytes(&self, name: &str) {
         if let Some(t) = self.info(name) {
             self.image.release(t.begin, t.end);
         }
+    }
+
+    /// Bytes released from the read-only file mapping so far via [`Self::release_tensor_bytes`].
+    pub fn released_bytes(&self) -> usize {
+        self.image.released_bytes()
     }
 
     /// Whether [`SafeTensors::get`] shares the file's storage for `name` (no per-tensor

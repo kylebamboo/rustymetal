@@ -36,6 +36,13 @@ impl Conversion {
             return Err(Error::InvalidArgument(format!("outtype {} (F32, F16 or BF16)", opts.outtype.name())));
         }
         let raw_cfg_opt = read_json_opt(&dir.join("config.json"))?;
+        if raw_cfg_opt.as_ref().is_some_and(super::inkling2::is_inkling2)
+            && opts.ple_export == PleExportMode::PleOnly
+        {
+            return Err(Error::Unsupported(
+                "hf-to-gguf: Inkling 2 has no PLE tables; --ple-only is not supported".into(),
+            ));
+        }
         if opts.ple_export == PleExportMode::PleOnly {
             let cfg_val = raw_cfg_opt.unwrap_or(Json::Null);
             return plan_ple_only(dir, opts, &cfg_val);

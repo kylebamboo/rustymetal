@@ -46,6 +46,7 @@ mod encoder_st;
 mod encoder_tensors;
 mod encoder_tok;
 mod hybrid_moe;
+mod inkling2;
 mod metadata;
 mod mistral4;
 mod nemochonk;
@@ -79,6 +80,8 @@ pub enum HfArch {
     Mistral4,
     /// NemoChonk (Mistral 5 Nano / Flash), streamed by `nemochonk`.
     NemoChonk,
+    /// Inkling 2 / Inkling 2 Loop, streamed by `inkling2`.
+    Inkling2,
     Bert,
     Roberta,
     NomicBert,
@@ -99,6 +102,7 @@ impl HfArch {
             HfArch::Qwen35Moe => "qwen35moe",
             HfArch::Mistral4 => "mistral4",
             HfArch::NemoChonk => "nemochonk",
+            HfArch::Inkling2 => "inkling2",
             HfArch::Bert => "bert",
             HfArch::Roberta => "roberta",
             HfArch::NomicBert => "nomic-bert",
@@ -250,8 +254,8 @@ fn shard_paths(dir: &Path) -> Result<Vec<PathBuf>> {
         let map = j.get("weight_map").and_then(Json::as_object).ok_or_else(|| ferr("index without weight_map"))?;
         let v: Vec<String> = map.iter().map(|(_, f)| f.as_str().map(str::to_string).ok_or_else(|| ferr("weight_map value is not a string"))).collect::<Result<_>>()?;
         // names are validated before any existence check, as the loader does
-        if let Some(bad) = v.iter().find(|n| n.contains('/') || n.contains('\\') || n.starts_with('.')) {
-            return Err(ferr(format!("weight_map file name {bad:?}")));
+        if let Some(bad) = v.iter().find(|n| n.contains("..") || n.contains('/') || n.contains('\\') || n.starts_with('.')) {
+            return Err(Error::Format(format!("weight_map file name {bad:?} contains forbidden path traversal")));
         }
         v.iter().all(|n| dir.join(n).exists()).then_some(v)
     } else {
@@ -428,6 +432,7 @@ fn hparams(cfg: &Json, arch: HfArch, moe: Option<&crate::moe::MoeConfig>) -> Res
         }
         HfArch::Mistral4
         | HfArch::NemoChonk
+        | HfArch::Inkling2
         | HfArch::Bert
         | HfArch::Roberta
         | HfArch::NomicBert
@@ -500,6 +505,14 @@ pub fn convert_hf_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> Resul
     // a stop requested before the call is honoured; whatever the outcome, none outlives the run
     let _end = crate::gguf_write::InterruptScope::enter();
     nemochonk::check_unsupported_containers(dir)?;
+    if inkling2::is_inkling2_dir(dir)? {
+        if opts.ple_export == PleExportMode::PleOnly {
+            return Err(Error::Unsupported(
+                "hf-to-gguf: Inkling 2 has no PLE tables; --ple-only is not supported".into(),
+            ));
+        }
+        return inkling2::convert_dir(dir, output, opts);
+    }
     if opts.ple_export != PleExportMode::PleOnly && nemochonk::is_nemochonk_dir(dir)? {
         return nemochonk::convert_dir(dir, output, opts);
     }

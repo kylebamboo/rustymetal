@@ -15,6 +15,7 @@ use crate::{Array, BinaryOp, CompareOp, Device, Dtype, Error, MatmulImpl, Result
 
 mod forward;
 mod rel_attn;
+pub(crate) mod safetensors;
 pub mod wsp_probe;
 pub use forward::forward_hidden;
 pub use rel_attn::{REL_SINK_ATTN_MAX_D, try_fast_rel_sink_attention, try_rel_sink_attention};

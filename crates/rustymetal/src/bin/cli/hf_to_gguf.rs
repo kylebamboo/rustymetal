@@ -7,13 +7,13 @@ use rustymetal::hf_to_gguf::{ConvertOptions, convert_hf_dir};
 use std::path::PathBuf;
 use std::time::Instant;
 
-const USAGE: &str = "usage: hf-to-gguf --input <hf-dir> --output <out.gguf> [--outtype f16|bf16|f32] [--text-only] [--no-ple | --ple-only] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral]";
+const USAGE: &str = "usage: hf-to-gguf --input <hf-dir> --output <out.gguf> [--outtype f16|bf16|f32] [--text-only] [--no-ple | --ple-only] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral|tekken|inkling2]";
 
 const HELP: &str = "\
 rustymetal hf-to-gguf — Hugging Face safetensors directory -> GGUF (f16, bf16 or f32)
 
 usage:
-  rustymetal hf-to-gguf --input <hf-dir> --output <out.gguf> [--outtype f16|bf16|f32] [--text-only] [--no-ple | --ple-only] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral]
+  rustymetal hf-to-gguf --input <hf-dir> --output <out.gguf> [--outtype f16|bf16|f32] [--text-only] [--no-ple | --ple-only] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral|tekken|inkling2]
 
 options:
   --input <hf-dir>         Hugging Face safetensors model directory (required)
@@ -23,7 +23,7 @@ options:
   --no-ple                 Omit PLE / Engram lookup tables (retain metadata, tokenizer, and layer projections)
   --ple-only               Export standalone external PLE / Engram lookup shard only (omit layer weights & tokenizer)
   --name <NAME>            general.name metadata override
-  --pre <PRE>              Fallback GGUF pre-tokenizer label (llama-bpe | qwen2 | qwen35 | deepseek-r1-qwen | pixtral)
+  --pre <PRE>              Fallback GGUF pre-tokenizer label (llama-bpe | qwen2 | qwen35 | deepseek-r1-qwen | pixtral | tekken | inkling2)
   -h, --help               Print this help and exit";
 
 fn usage() -> ! {

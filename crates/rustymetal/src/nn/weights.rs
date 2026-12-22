@@ -30,8 +30,8 @@ impl Weights {
             let mut names: Vec<&str> = map.iter().map(|(_, f)| f.as_str().ok_or_else(|| Error::Format("weight_map value".into()))).collect::<Result<_>>()?;
             names.sort_unstable();
             names.dedup();
-            if let Some(bad) = names.iter().find(|n| n.contains('/') || n.contains('\\') || n.starts_with('.')) {
-                return Err(Error::Format(format!("weight_map file name {bad:?}")));
+            if let Some(bad) = names.iter().find(|n| n.contains("..") || n.contains('/') || n.contains('\\') || n.starts_with('.')) {
+                return Err(Error::Format(format!("weight_map file name {bad:?} contains forbidden path traversal")));
             }
             let paths: Vec<_> = names.into_iter().map(|n| dir.join(n)).collect();
             if paths.iter().all(|p| p.exists()) {
@@ -139,6 +139,24 @@ impl Weights {
     pub(crate) fn raw_file_bytes(&self, name: &str) -> Result<Vec<u8>> {
         let &f = self.index.get(name).ok_or_else(|| Error::Format(format!("missing safetensors entry {name:?}")))?;
         self.files[f].raw_bytes(name)
+    }
+
+    /// Zero-copy read-only byte slice of a file-backed safetensors entry (any safetensors dtype or rank).
+    pub(crate) fn raw_file_slice(&self, name: &str) -> Result<&[u8]> {
+        let &f = self.index.get(name).ok_or_else(|| Error::Format(format!("missing safetensors entry {name:?}")))?;
+        self.files[f].raw_slice(name)
+    }
+
+    /// Drop resident file pages of `name`'s raw bytes after repacking/dequantizing.
+    pub(crate) fn release_tensor_bytes(&self, name: &str) {
+        if let Some(&f) = self.index.get(name) {
+            self.files[f].release_tensor_bytes(name);
+        }
+    }
+
+    /// Total bytes released across all opened safetensors shards via [`release_tensor_bytes`].
+    pub fn released_bytes(&self) -> usize {
+        self.files.iter().map(SafeTensors::released_bytes).sum()
     }
 
     /// Backing file location `(info, path, image)` for host-only safetensors tables (`PleTable`).
