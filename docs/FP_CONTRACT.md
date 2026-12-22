@@ -270,6 +270,15 @@ Changes that deliberately alter output bits (each keeps `GPU == CPU` 0-ULP):
   `embed_tokens`, `/v1/embeddings`) now uses the shared `embed::l2_normalize_f32`, `x / max(sqrt(tree_sum(x^2)), 1e-12)`,
   like BERT and the other encoders, instead of `x * rsqrt(max(tree_sum(x^2), 1e-24))`. Causal embeddings can differ from
   earlier releases in the last bits: [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md) §3.
+- **mHC Sinkhorn-Knopp unified on per-row max shift (`rustymetal::mhc::sinkhorn_knopp`).** Manifold-constrained
+  hyper-connection projection (`[..., n, n]`) shifts each row independently by `m_row = max_axes(f32(logits), [-1], keepdims=true)`
+  (`shifted = f32(logits) - m_row`, dropping `glm5`'s earlier second `max_axes(m_row, [-2])` matrix-wide shift), then
+  evaluates `m_0 = exp_f32(shifted)` and `iters` alternating row-then-column divisions `(m / (sum_axes(m, [-1]) + eps))`
+  followed by `(m / (sum_axes(m, [-2]) + eps))` (`eps = 1e-20_f32` by default) strictly through `Array` / `reference::ops`
+  with no artificial FTZ threshold clamp (`eval/cpu.rs` and GPU share DAZ/FTZ `reference::ops` + `math::exp_f32` `0-ULP`).
+  Rows sitting `> ~87.34` below another row's peak no longer collapse to FTZ zero; any `NaN` or `+inf` logit produces
+  canonical NaN `0x7fc00000` (`+inf - +inf = NaN`), while `-inf` entries alongside a finite entry in the row evaluate to
+  `+0.0` (`GPU == CPU` 0-ULP).
 
 ## Rules for future ops
 - **Comparisons and boolean casts** (`any`, `all`, `astype(bool)` when added) flush operands by bit

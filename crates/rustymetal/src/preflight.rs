@@ -473,11 +473,42 @@ fn gguf_bytes(path: &Path, fallback_len: u64) -> u64 {
     if sum == 0 { fallback_len } else { sum }
 }
 
-fn gguf_ple_bytes(path: &Path) -> u64 {
-    crate::gguf::Gguf::open_header_only(path, crate::Device::Cpu)
-        .ok()
-        .and_then(|g| g.info("per_layer_token_embd.weight").map(|t| t.nbytes as u64))
-        .unwrap_or(0)
+fn is_host_only_gguf_ple_tensor(name: &str) -> bool {
+    name == "per_layer_token_embd" || name.starts_with("per_layer_token_embd.")
+}
+
+/// Repacked `(qs + meta)` Metal byte footprint of one GGUF tensor (`IQ1_S` `50 -> 66 B`,
+/// `IQ1_M` `56 -> 66 B`, `IQ2_XXS` `66 -> 72 B` per 256-weight block; exact `nbytes` for plain
+/// float/integer tensors).
+pub(crate) fn tensor_repacked_bytes(t: &crate::gguf::TensorInfo) -> u64 {
+    let Some(fmt) = crate::GgufFormat::from_ggml_type(t.ty.id()) else {
+        return t.nbytes as u64;
+    };
+    let Some((&k, rest)) = t.dims.split_first() else {
+        return t.nbytes as u64;
+    };
+    let n = rest.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64));
+    let q_bytes = (fmt.qs_per_row(k) as u64).saturating_mul(fmt.qs_dtype().size() as u64);
+    let m_bytes = (fmt.meta_per_row(k) as u64).saturating_mul(fmt.meta_dtype().size() as u64);
+    n.saturating_mul(q_bytes.saturating_add(m_bytes))
+}
+
+/// Header-only `(repacked_metal_weight_bytes, raw_ple_weight_bytes)` summed across all shards of a
+/// GGUF file (without faulting tensor pages). Returns `None` if `path` is not a parseable GGUF
+/// header (callers fall back to raw file sizes).
+fn gguf_bytes_split(path: &Path) -> Option<(u64, u64)> {
+    let g = crate::gguf::Gguf::open_header_only(path, crate::Device::Cpu).ok()?;
+    let (mut metal, mut ple) = (0u64, 0u64);
+    for t in g.tensors() {
+        if is_host_only_gguf_ple_tensor(&t.name) {
+            if t.name == "per_layer_token_embd.weight" {
+                ple = ple.saturating_add(t.nbytes as u64);
+            }
+        } else if !g.is_nvfp4_scale_of(&t.name) {
+            metal = metal.saturating_add(tensor_repacked_bytes(t));
+        }
+    }
+    Some((metal, ple))
 }
 
 /// Phase A `(metal_weight_bytes, host_only_owned_ple_bytes)` from headers/metadata only:
@@ -512,9 +543,8 @@ pub fn estimate_weight_split(path: &Path, map_files: bool) -> Result<(u64, u64)>
         }
         Ok((metal, if map_files { 0 } else { ple }))
     } else if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
-        let total = gguf_bytes(path, meta.len());
-        let ple = gguf_ple_bytes(path).min(total);
-        Ok((total.saturating_sub(ple), if map_files { 0 } else { ple }))
+        let (metal, ple) = gguf_bytes_split(path).unwrap_or_else(|| (gguf_bytes(path, meta.len()), 0));
+        Ok((metal, if map_files { 0 } else { ple }))
     } else if path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
         let (m, pl) = safetensors_bytes_split(path).unwrap_or((meta.len(), 0));
         Ok((m, if map_files { 0 } else { pl }))

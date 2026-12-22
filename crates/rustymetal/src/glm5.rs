@@ -23,78 +23,12 @@ pub use mhc_t1::{
 };
 pub use model::{Glm5Config, Glm5Extra, Glm5LayerKind};
 pub use mtp::{GLM5_MTP_DEFAULT_K, Glm5MtpBlock, Glm5MtpHead, Glm5MtpHnorm, Glm5MtpState};
+pub use crate::mhc::{
+    MHC_DEFAULT_EPS, MHC_DEFAULT_SINKHORN_ITERS, mhc_post_mix, mhc_pre_mix, sinkhorn_knopp,
+    sinkhorn_knopp_with_eps,
+};
 
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
-
-/// Default Sinkhorn-Knopp normalization iterations (DeepSeek mHC paper uses 20).
-pub const MHC_DEFAULT_SINKHORN_ITERS: usize = 20;
-
-/// Project raw mixing logits `[..., n, n]` onto the Birkhoff polytope of doubly stochastic
-/// matrices via `iters` alternating row/column normalizations (`0-ULP` GPU == CPU).
-pub fn sinkhorn_knopp(logits: &Array, iters: usize) -> Result<Array> {
-    if logits.ndim() < 2 {
-        return Err(Error::InvalidArgument(format!(
-            "sinkhorn_knopp: expected rank >= 2 [..., n, n], got {:?}",
-            logits.shape()
-        )));
-    }
-    let nd = logits.ndim();
-    let (r, c) = (logits.shape()[nd - 2], logits.shape()[nd - 1]);
-    if r == 0 || r != c {
-        return Err(Error::InvalidArgument(format!(
-            "sinkhorn_knopp: expected square last two dims, got [{r}, {c}]"
-        )));
-    }
-    let dev = logits.device();
-    let x = logits.try_astype(Dtype::F32)?;
-    // Shift by per-matrix max for numerical stability without changing the Sinkhorn fixed point.
-    let m_row = x.try_max_axes(&[-1], true)?;
-    let m_mat = m_row.try_max_axes(&[-2], true)?;
-    let shifted = x.try_binary(&m_mat, BinaryOp::Sub)?;
-    let mut m = shifted.try_exp()?;
-    let eps = Array::from_slice(&[1e-20f32], &[1], dev)?;
-    for _ in 0..iters {
-        let rsum = m.try_sum_axes(&[-1], true)?.try_binary(&eps, BinaryOp::Add)?;
-        m = m.try_binary(&rsum, BinaryOp::Div)?;
-        let csum = m.try_sum_axes(&[-2], true)?.try_binary(&eps, BinaryOp::Add)?;
-        m = m.try_binary(&csum, BinaryOp::Div)?;
-    }
-    Ok(m)
-}
-
-/// mHC pre-sublayer stream aggregation: `h_pre @ x_streams` (`[B, T, 1, n] @ [B, T, n, C] -> [B, T, C]`).
-pub fn mhc_pre_mix(x_streams: &Array, h_pre: &Array) -> Result<Array> {
-    let &[b, t, n, c] = x_streams.shape() else {
-        return Err(Error::InvalidArgument(format!(
-            "mhc_pre_mix: expected x_streams [B, T, n, C], got {:?}",
-            x_streams.shape()
-        )));
-    };
-    let hp = h_pre.try_reshape(&[b, t, 1, n])?.try_astype(x_streams.dtype())?;
-    hp.try_matmul(x_streams)?.try_reshape(&[b, t, c])
-}
-
-/// mHC post-sublayer doubly-stochastic residual update:
-/// `x_{l+1} = H_res @ x_l + H_post * sub_out` (`[B, T, n, C]`).
-pub fn mhc_post_mix(
-    x_streams: &Array,
-    sub_out: &Array,
-    h_res: &Array,
-    h_post: &Array,
-) -> Result<Array> {
-    let &[b, t, n, c] = x_streams.shape() else {
-        return Err(Error::InvalidArgument(format!(
-            "mhc_post_mix: expected x_streams [B, T, n, C], got {:?}",
-            x_streams.shape()
-        )));
-    };
-    let dt = x_streams.dtype();
-    let hr = h_res.try_astype(dt)?;
-    let hp = h_post.try_reshape(&[b, t, n, 1])?.try_astype(dt)?;
-    let res_mix = hr.try_matmul(x_streams)?;
-    let sub_exp = sub_out.try_reshape(&[b, t, 1, c])?.try_binary(&hp, BinaryOp::Mul)?;
-    res_mix.try_binary(&sub_exp, BinaryOp::Add)
-}
 
 /// Cross-layer & MTP-iteration `IndexShare` cache (GLM-5.2 / GLM-5.3 / `Glm5Next`): maps an
 /// indexer `(share_group_id, mtp_iter)` to the selected top-k key indices (`[B, T_q, K_sel]` `U32`)

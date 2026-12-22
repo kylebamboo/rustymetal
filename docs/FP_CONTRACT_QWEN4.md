@@ -158,15 +158,19 @@ Parameters on the designated recurrent layer `il` (`ple.layers = [il]`): `N = pl
    - Because `per_layer_token_embd.weight` (~160M rows, ~20.3 GiB in `Q8_0`) exceeds `Array`'s `2^32 - 1`
      32-bit word-index bound, the table remains memory-mapped in `FileImage` (not resident as a single GPU
      `Array`) and is **sliced per call** on the host: only the `B * T * H_ple` indexed rows are read,
-     dequantised via `reference::gguf::dequant_f32` (scaled by `per_layer_token_embd.scale` in `f32` if
-     present), rounded once to `dt`, and uploaded as `ple_emb` (`[B, T, H_ple * D_ple]`).
+     dequantised via `reference::gguf::dequant_f32` (with zero-allocation raw block fast paths for 34-byte
+     `Q8_0` and 18-byte `IQ4_NL`, `ops::mul(f16_to_f32(d), KVALUES_IQ4NL[q] as f32)`, `0-ULP` identical to
+     `dequant_f32`, plus PLE-only `GgmlType::F8_E4M3 = 43` widening OCP E4M3FN bytes with `0x7f`/`0xff ->
+     0x7fc00000` canonical NaN and default `scale = 1.0_f32` via `ops::mul`; matmuls continue refusing
+     `F8_E4M3`), scaled by `per_layer_token_embd.scale` in `f32` if present, rounded once to `dt`
+     (`reference::dtype::Dtype::store`), and uploaded as `ple_emb` (`[B, T, H_ple * D_ple]`).
    - The table's byte range is validated (`offset + table_bytes <= file_len`) before it is mapped or read.
      With `--no-mmap` (`set_map_weight_files(false)`) or when the read-only map is unavailable
      (`Error::Unsupported`, e.g. not a 16-KiB-VM), only `table_bytes` are seek-read into an owned buffer
      with stored offset 0 — never the whole shard; the gathered rows are bit-identical to the mapped
-     table's. Under `--prefetch`, `Gguf::prefetch_weights` skips `per_layer_token_embd.weight` (the table's
-     residency is the `RAM >= 3x` warmup gate's call) and advises only the shard's prefix and suffix around
-     it; every other shard is prefetched whole. Under `--offload engram` (or `--offload auto` Rung 1) and
+     table's. Under `--prefetch`, `Gguf::prefetch_weights` skips all `per_layer_token_embd.*` ranges (the table's
+     residency is the `RAM >= 3x` warmup gate's call) and advises only the shard's non-PLE spans around
+     them; every other shard is prefetched whole. Under `--offload engram` (or `--offload auto` Rung 1) and
      external `--ple`/`--shard` overrides (including `F8_E4M3` with absent `.scale -> 1.0_f32`), rows stream via
      `ple_store` (`PlePrefetchPool` + active-`dt` `PleRowCache2Q`) with 0-ULP identity to resident `PleTable::gather`
      ([FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md)).

@@ -51,6 +51,7 @@ mod moe;
 mod names;
 mod muse;
 mod parse;
+mod prefetch;
 mod qwen4;
 mod repack;
 mod scale;
@@ -427,18 +428,6 @@ pub struct Gguf {
     device: Device,
 }
 
-/// Page-in hints for a shard in [`Gguf::prefetch_weights`]: the whole data section, or the non-empty prefix/suffix around `per_layer_token_embd.weight` when `ple` is its `(start, end)`.
-fn prefetch_shard_ranges(raw: usize, map_len: usize, ple: Option<(usize, usize)>) -> Vec<(usize, usize)> {
-    let Some((s, e)) = ple else {
-        let len = map_len.saturating_sub(raw);
-        return if len == 0 { Vec::new() } else { vec![(raw, len)] };
-    };
-    let mut out = Vec::with_capacity(2);
-    if s > raw { out.push((raw, s - raw)); }
-    if e < map_len { out.push((e, map_len - e)); }
-    out
-}
-
 impl Gguf {
     /// Open `path` and parse its header (and any sibling shards when `split.count > 1` on
     /// `*-00001-of-0000N.gguf`). Arrays from it are on `device`. As for safetensors, a mapped
@@ -586,28 +575,6 @@ impl Gguf {
             _ => None,
         };
         Ok(view.map(|qs| crate::GgufWeight::from_file_words(format, shape.to_vec(), qs)))
-    }
-
-    /// Hint the kernel to read every shard's tensor data into the page cache now, sequentially and in the
-    /// background (`--prefetch`): a model that is not cached otherwise pages its weights in on demand, in the order
-    /// its first tokens touch them. Advisory, nothing waits; it can evict other cached files when the weights
-    /// do not fit in memory. No effect on a file read into memory ([`crate::set_map_weight_files`]). Every `Gguf::open` does
-    /// this when [`crate::set_prefetch_weight_files`] is on.
-    pub fn prefetch_weights(&self) {
-        const PLE: &str = "per_layer_token_embd.weight";
-        let Some(&ple) = self.by_name.get(PLE) else {
-            return self.images.iter().for_each(FileImage::prefetch);
-        };
-        let ple_shard = self.tensor_shard[ple];
-        let t = &self.header.tensors[ple];
-        for (i, img) in self.images.iter().enumerate() {
-            if i != ple_shard { img.prefetch(); continue; }
-            // Prefetch all but the PLE tensor's range: PleTable's warmup gate alone decides its residency.
-            let Some((m, s, len)) = img.release_target(t.offset, t.offset + t.nbytes) else { img.prefetch(); continue; };
-            let raw = s - t.offset;
-            let end = s.saturating_add(len);
-            for (a, b) in prefetch_shard_ranges(raw, m.as_bytes().len(), Some((s, end))) { m.advise_willneed(a, b); }
-        }
     }
 
     /// Bytes of block-quantised tensor data whose resident file pages the loaders released after

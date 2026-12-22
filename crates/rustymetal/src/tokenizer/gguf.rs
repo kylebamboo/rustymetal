@@ -4,8 +4,10 @@
 //! `tokenizer.ggml.pre` of the Qwen2/3/3.5 family (`qwen2`, `qwen35`, `deepseek-r1-qwen`),
 //! Qwen4 (`qwen4`; `\p{M}` joined to letters, `ignore_merges` as in tiktoken), Llama 3
 //! (`llama3`, `llama-v3`, `llama-bpe`; merges ignored for whole words in the vocabulary),
-//! Llama 4 / gpt-oss (`llama4`, `gpt-4o`; the GGUF reference's `PRE_TYPE_GPT4O` splitter), or Inkling 2
-//! (`inkling2`; `PRE_TYPE_GPT4O` with `ignore_merges = true` and no default BOS);
+//! DeepSeek-V3 / V4.1 (`deepseek-v3`; `\p{N}{1,3}` + CJK/kana + punct-ASCII / `[\p{L}\p{M}]+`,
+//! `ignore_merges = false`, no default BOS), Llama 4 / gpt-oss (`llama4`, `gpt-4o`; the GGUF
+//! reference's `PRE_TYPE_GPT4O` splitter), or Inkling 2 (`inkling2`; `PRE_TYPE_GPT4O` with
+//! `ignore_merges = true` and no default BOS);
 //! `tokenizer.ggml.model = "llama"` (score-based SentencePiece BPE, `VOCAB_TYPE_SPM`);
 //! `tokenizer.ggml.model = "gemma4"` (`PRE_TYPE_GEMMA4` SPM-BPE); and
 //! `tokenizer.ggml.model = "bert"` / `"wpm"` (WordPiece); and `"t5"` (Unigram, `unigram_gguf`).
@@ -116,6 +118,8 @@ const INKLING2_PRES: [&str; 1] = ["inkling2"];
 const GEMMA4_PRES: [&str; 1] = ["gemma4"];
 /// Kimi K2 / Kimi-Linear (`PRE_TYPE_KIMI_K2`), no BOS by default.
 const KIMI_K2_PRES: [&str; 1] = ["kimi-k2"];
+/// DeepSeek-V3 / DeepSeek-V4.1 (`PRE_TYPE_DEEPSEEK3_LLM`), no BOS by default.
+const DEEPSEEK_V3_PRES: [&str; 1] = ["deepseek-v3"];
 
 impl Tokenizer {
     /// The GGUF reference's BOS decision for the vocabulary in GGUF metadata:
@@ -144,7 +148,7 @@ impl Tokenizer {
             Some(v) => v.as_bool().ok_or_else(|| ferr("tokenizer.ggml.add_bos_token must be a bool"))?,
             None => match pre {
                 _ if model == "llama" => true,
-                Some(p) if model == "gpt2" && (QWEN2_PRES.contains(&p) || QWEN35_PRES.contains(&p) || LLAMA4_PRES.contains(&p) || INKLING2_PRES.contains(&p) || KIMI_K2_PRES.contains(&p) || p == "glm4") => false,
+                Some(p) if model == "gpt2" && (QWEN2_PRES.contains(&p) || QWEN35_PRES.contains(&p) || LLAMA4_PRES.contains(&p) || INKLING2_PRES.contains(&p) || KIMI_K2_PRES.contains(&p) || DEEPSEEK_V3_PRES.contains(&p) || p == "glm4") => false,
                 Some(p) if model == "gemma4" && GEMMA4_PRES.contains(&p) => false,
                 Some(p) if model == "gpt2" && (LLAMA3_PRES.contains(&p) || TEKKEN_PRES.contains(&p) || p == "lfm2") => true,
                 _ => return Err(unsupported(format!("no tokenizer.ggml.add_bos_token, and the GGUF reference's default for model {model:?} with pre-tokenizer {pre:?} is not modelled"))),
@@ -219,9 +223,10 @@ impl Tokenizer {
                 _ if !is_gemma4 && INKLING2_PRES.contains(&pre) => (Some(Pattern::Gpt4o), true, false),
                 "minicpm5" if !is_gemma4 => (Some(Pattern::MiniCpm5), true, false),
                 _ if !is_gemma4 && KIMI_K2_PRES.contains(&pre) => (Some(Pattern::KimiK2), false, false),
+                _ if !is_gemma4 && DEEPSEEK_V3_PRES.contains(&pre) => (Some(Pattern::DeepSeekV3), false, false),
                 _ if !is_gemma4 && TEKKEN_PRES.contains(&pre) => (Some(Pattern::Tekken), true, false),
                 _ if GEMMA4_PRES.contains(&pre) => (None, false, true),
-                _ => return Err(unsupported(format!("pre-tokenizer {pre:?} for model {model:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, llama3, llama-v3, llama-bpe, glm4, llama4, gpt-4o, inkling2, kimi-k2, minicpm5, lfm2, tekken, pixtral, gemma4)"))),
+                _ => return Err(unsupported(format!("pre-tokenizer {pre:?} for model {model:?} (supported: qwen2, qwen35, qwen4, deepseek-r1-qwen, deepseek-v3, llama3, llama-v3, llama-bpe, glm4, llama4, gpt-4o, inkling2, kimi-k2, minicpm5, lfm2, tekken, pixtral, gemma4)"))),
             }
         };
         // The GGUF reference sets lstrip/rstrip on some tokens by model name or architecture

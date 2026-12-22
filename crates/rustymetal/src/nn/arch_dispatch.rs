@@ -1,0 +1,237 @@
+//! Architecture-specific [`LlamaModel`] dispatch helpers (KV slot counts, cache reservation,
+//! MoE geometry, logit head post-processing, atomic forward predicates, and specialized decoder
+//! `forward_hidden` routing), split out of `nn/model.rs`.
+
+use super::{FeedForward, KvCache, KvCacheConfig, Linear, LlamaModel};
+use crate::{Array, Error, Result};
+
+impl LlamaModel {
+    /// Whether this model was loaded in opt-in `--f32-residual` inference mode.
+    pub fn is_f32_residual(&self) -> bool {
+        self.f32_residual
+    }
+
+    /// Logical KV cache slots (`config.num_layers`, `first_kv_shared` on KV-sharing Gemma 4, or
+    /// `cache_slots()` on `inkling2_loop`).
+    pub fn cache_layers(&self) -> usize {
+        if let Some(g4) = &self.gemma4 {
+            g4.topology.cache_layers
+        } else if let Some(nb) = &self.nanbeige {
+            nb.logical_layers()
+        } else if let Some(ink) = &self.inkling2 {
+            ink.config.cache_slots()
+        } else if let Some(ds) = &self.deepseek2 {
+            ds.layers.len()
+        } else if let Some(g5) = &self.glm5 {
+            g5.layers.len()
+        } else if let Some(nh) = &self.nemotron_h {
+            nh.layers.len()
+        } else {
+            self.layers.len()
+        }
+    }
+
+    /// Whether prefill chunks must keep images whole: every model with image input (an image is
+    /// identified by its start id, which a later chunk would not see; Gemma 4 also decodes the
+    /// image block non-causally).
+    pub fn whole_images_per_forward(&self) -> bool {
+        self.media.is_some()
+    }
+
+    /// An empty cache in the default (full) mode.
+    pub fn new_cache(&self) -> KvCache {
+        KvCache::new(self.cache_layers(), KvCacheConfig::default())
+    }
+
+    /// An empty cache in mode `config` (docs/FP_CONTRACT.md "KV cache modes": every mode other
+    /// than the default is a different model).
+    pub fn new_cache_with(&self, config: KvCacheConfig) -> Result<KvCache> {
+        KvCache::for_model(self, config)
+    }
+
+    /// KV memory of this model for a cache in mode `config` whose first call has `prompt`
+    /// tokens and which reaches `context` tokens, used as `usage` says ([`crate::kvcache::estimate`];
+    /// hybrids: the attention layers' rows plus the linear layers' constant-size states).
+    pub fn kv_estimate(
+        &self,
+        prompt: usize,
+        context: usize,
+        config: &KvCacheConfig,
+        usage: crate::kvcache::KvUse,
+    ) -> crate::kvcache::KvEstimate {
+        crate::linear::kv_estimate(self, prompt, context, 0, config, usage)
+    }
+
+    /// [`LlamaModel::kv_estimate`] for a cache that reserved `reserve` tokens
+    /// ([`KvCache::reserve`](crate::kvcache::KvCache::reserve)) before its first call: no growth overlap when
+    /// `reserve >= context`. Only the stores sized by the hint count it (the K/V stores and DeepSeek / GLM MLA
+    /// latents do; Qwen4's QSA indexer and MTP stores size themselves, so a Qwen4 estimate ignores `reserve` and keeps
+    /// its growth overlap), see [`LlamaModel::reserve_kv`].
+    pub fn kv_estimate_reserved(
+        &self,
+        prompt: usize,
+        context: usize,
+        reserve: usize,
+        config: &KvCacheConfig,
+        usage: crate::kvcache::KvUse,
+    ) -> crate::kvcache::KvEstimate {
+        crate::linear::kv_estimate(self, prompt, context, reserve, config, usage)
+    }
+
+    /// Reserve `tokens` on `cache` ([`KvCache::reserve`](crate::kvcache::KvCache::reserve)) if this model's stores
+    /// honour the hint (not Qwen4, whose indexer / pool stores size themselves); the hint [`LlamaModel::kv_estimate_reserved`]
+    /// assumes. Returns the tokens reserved (0: none).
+    pub fn reserve_kv(&self, cache: &mut KvCache, tokens: usize) -> usize {
+        let tokens = if self.qwen4.is_some() { 0 } else { tokens };
+        cache.reserve(tokens);
+        tokens
+    }
+
+    /// MoE routing geometry `(num_experts, top_k)` across this model's layers, or `(1, 1)` for
+    /// dense models.
+    pub fn moe_geometry(&self) -> (usize, usize) {
+        if let Some(mc) = &self.config.moe
+            && mc.num_experts > 0
+            && mc.num_experts_per_tok > 0
+        {
+            return (mc.num_experts, mc.num_experts_per_tok);
+        }
+        if let Some(g4) = &self.gemma4
+            && g4.config.num_experts > 0
+            && g4.config.num_experts_per_tok > 0
+        {
+            return (g4.config.num_experts, g4.config.num_experts_per_tok);
+        }
+        for layer in &self.layers {
+            if let FeedForward::Moe(m) = &layer.mlp {
+                return (m.down.num_experts().max(1), m.top_k.max(1));
+            }
+        }
+        (1, 1)
+    }
+
+    /// Whether unchunked multi-token `forward` must run inside `linear::atomic_call` so recurrent
+    /// or multi-tier cache states roll back cleanly on error.
+    pub(super) fn requires_atomic_multi_token_forward(&self) -> bool {
+        self.config.hybrid.is_some()
+            || self.qwen4.is_some()
+            || self.inkling2.is_some()
+            || self.glm5.is_some()
+            || self.nemotron_h.is_some()
+    }
+
+    /// Final post-stack normalisation applied before the output head (identity on Qwen4).
+    pub(crate) fn norm_hidden_for_logits(&self, x: &Array) -> Result<Array> {
+        if self.qwen4.is_some() {
+            Ok(x.clone())
+        } else {
+            self.norm.forward(x)
+        }
+    }
+
+    /// Output vocabulary projection (`lm_head`, or tied `embed_tokens`).
+    pub(crate) fn head_linear(&self) -> &Linear {
+        self.lm_head.as_ref().unwrap_or(&self.embed.0)
+    }
+
+    /// Differentiable post-`lm_head` logit transform (`logit_scale`, `final_logit_softcapping`,
+    /// and unpadded vocabulary slice) shared by inference and training loss.
+    pub(crate) fn head_post(&self) -> crate::muse::HeadPost {
+        if let Some(ink) = &self.inkling2 {
+            let v_unpad = ink.config.vocab_size_unpadded;
+            return crate::muse::HeadPost {
+                logit_scale: None,
+                final_logit_softcap: ink.config.final_logit_softcapping,
+                vocab_slice: (v_unpad < self.config.vocab_size).then_some(v_unpad),
+            };
+        }
+        if let Some(mu) = &self.muse {
+            return crate::muse::HeadPost {
+                logit_scale: mu.config.logit_scale,
+                final_logit_softcap: mu.config.final_logit_softcapping,
+                vocab_slice: None,
+            };
+        }
+        if let Some(g4) = &self.gemma4 {
+            return crate::muse::HeadPost {
+                logit_scale: None,
+                final_logit_softcap: g4.config.final_logit_softcapping,
+                vocab_slice: None,
+            };
+        }
+        crate::muse::HeadPost::default()
+    }
+
+    /// Final norm and output projection of hidden rows [N, hidden]: logits [N, vocab]. Every
+    /// op is per row, so any subset of rows gives the bits of the full forward's rows.
+    pub fn logits_from_hidden(&self, x: &Array) -> Result<Array> {
+        let raw = self
+            .head_linear()
+            .forward_with(&self.norm_hidden_for_logits(x)?, self.effective_matmul())?;
+        self.head_post().apply(&raw)
+    }
+
+    /// Dispatch specialized architecture stacks (`qwen4`, `llama4`, `inkling2`, `muse`, `gemma4`,
+    /// `deepseek2`, `nemotron_h`, `gpt_oss`, `glm5`), returning `Ok(None)` without consuming
+    /// `cache` when the model uses the generic `self.layers` stack.
+    pub(super) fn dispatch_arch_hidden(
+        &self,
+        tokens: &[u32],
+        b: usize,
+        cache: &mut Option<&mut KvCache>,
+        rope_len: Option<u64>,
+    ) -> Result<Option<Array>> {
+        if let Some(q4) = &self.qwen4 {
+            return crate::qwen4::forward_hidden(self, q4, tokens, b, cache.take(), rope_len)
+                .map(Some);
+        }
+        if let Some(l4) = &self.llama4 {
+            return crate::llama4::forward_hidden(self, l4, tokens, b, cache.take(), rope_len)
+                .map(Some);
+        }
+        if let Some(ink) = &self.inkling2 {
+            if self.steer.is_some() {
+                return Err(Error::Unsupported(
+                    "residual steering is not yet supported on Inkling 2 models".into(),
+                ));
+            }
+            return crate::inkling2::forward_hidden(self, ink, tokens, b, cache.take()).map(Some);
+        }
+        if self.nanbeige.is_some() && self.steer.is_some() {
+            return Err(Error::Unsupported(
+                "residual steering is not supported on looped Nanbeige models".into(),
+            ));
+        }
+        if let Some(mu) = &self.muse {
+            return crate::muse::forward_hidden(self, mu, tokens, b, cache.take(), rope_len)
+                .map(Some);
+        }
+        if let Some(g4) = &self.gemma4 {
+            return crate::gemma4::forward_hidden(self, g4, tokens, b, cache.take(), rope_len)
+                .map(Some);
+        }
+        if let Some(ds) = &self.deepseek2 {
+            return crate::deepseek2::forward_hidden(self, ds, tokens, b, cache.take(), rope_len)
+                .map(Some);
+        }
+        if let Some(nh) = &self.nemotron_h {
+            return crate::nemotron_h::forward_hidden(self, nh, tokens, b, cache.take(), rope_len)
+                .map(Some);
+        }
+        if let Some(go) = &self.gpt_oss {
+            return crate::gpt_oss::forward_hidden(self, go, tokens, b, cache.take(), rope_len)
+                .map(Some);
+        }
+        if let Some(g5) = &self.glm5 {
+            if self.steer.is_some() {
+                return Err(Error::Unsupported(format!(
+                    "residual steering is not yet supported on {} models",
+                    self.hybrid_arch_label()
+                )));
+            }
+            return crate::glm5::model::forward_hidden(self, g5, tokens, b, cache.take(), rope_len)
+                .map(Some);
+        }
+        Ok(None)
+    }
+}

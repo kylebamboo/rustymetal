@@ -151,7 +151,7 @@ fn gguf_tokenizer_metadata() {
     let ok = base("qwen2", &tokens, &types, &["a b"]);
     let t = tok_of(&ok).unwrap();
     // review fix: no merge table is an error except for Tekken, even with `ignore_merges` (qwen4)
-    for (pre, accepted) in [("qwen2", false), ("qwen4", false), ("llama-bpe", false), ("tekken", true), ("pixtral", true)] {
+    for (pre, accepted) in [("qwen2", false), ("qwen4", false), ("deepseek-v3", false), ("llama-bpe", false), ("tekken", true), ("pixtral", true)] {
         let mut kvs = base(pre, &tokens, &types, &[]);
         kvs.retain(|(k, _)| *k != "tokenizer.ggml.merges");
         assert_eq!(tok_of(&kvs).is_ok(), accepted, "{pre} without tokenizer.ggml.merges");
@@ -522,4 +522,269 @@ fn real_mistral_small4_tokenizer_matches_gguf_reference() {
     assert_eq!(tok.vocab_size(), 131072);
     let n = check_cases(&tok, &fixture("mistral4_tok_cases.json"));
     eprintln!("{n} cases identical to the reference tokenizer");
+}
+
+#[test]
+fn deepseek_v3_gguf_tokenizer_matches_b13368_and_bos_rules() {
+    use std::collections::{HashMap, HashSet};
+    let mut tokens: Vec<String> = Vec::new();
+    let mut extra = 0u32;
+    for b in 0..256u32 {
+        let printable = (0x21..=0x7e).contains(&b) || (0xa1..=0xac).contains(&b) || (0xae..=0xff).contains(&b);
+        tokens.push(char::from_u32(if printable { b } else { extra += 1; 255 + extra }).unwrap().to_string());
+    }
+    let byte_toks: Vec<String> = tokens[..256].to_vec();
+    let mut vocab_ids: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, s)| (s.clone(), i as u32)).collect();
+    let mut merges: Vec<String> = Vec::new();
+    let mut merge_seen: HashSet<String> = HashSet::new();
+    let gpt2_piece = |s: &str| -> String {
+        s.as_bytes().iter().map(|&b| byte_toks[b as usize].as_str()).collect()
+    };
+    let mut add_merge = |left: &str, right: &str| -> u32 {
+        let combined = format!("{left}{right}");
+        let id = *vocab_ids.entry(combined.clone()).or_insert_with(|| {
+            let next = tokens.len() as u32;
+            tokens.push(combined);
+            next
+        });
+        let rule = format!("{left} {right}");
+        if merge_seen.insert(rule.clone()) {
+            merges.push(rule);
+        }
+        id
+    };
+    let mut push_merged = |raw: &str| -> u32 {
+        let bs = raw.as_bytes();
+        let mut cur = byte_toks[bs[0] as usize].clone();
+        let mut id = u32::from(bs[0]);
+        for &b in &bs[1..] {
+            let rhs = &byte_toks[b as usize];
+            id = add_merge(&cur, rhs);
+            cur.push_str(rhs);
+        }
+        id
+    };
+    // Explicit pairwise merges for BPE (`ignore_merges = false` for `deepseek-v3`, matching `b13368`).
+    // Pre-tokenizer boundaries still prevent `"!中"`, `" 中"`, `"ア・"`, `"あ゛"`, `"゠ア"`, or
+    // `"一\u{3040}"` from firing their cross-boundary merge rules, while `"・゠"` stays one piece.
+    let zhong = push_merged("中");
+    let quote_xyz = push_merged("'xyz");
+    let quote_sxyz = push_merged("'sxyz");
+    let d123 = push_merged("123");
+    let d45 = push_merged("45");
+    let cafe_mark = push_merged("cafe\u{0301}");
+    let a_kata = push_merged("ア");
+    let middot = push_merged("・");
+    let i_kata = push_merged("イ");
+    let a_hira = push_merged("あ");
+    let dakuten = push_merged("゛");
+    let dbl_hyphen = push_merged("゠");
+    let yi = push_merged("一");
+    let u3040 = push_merged("\u{3040}");
+    let _bang_zhong = add_merge(&gpt2_piece("!"), &gpt2_piece("中"));
+    let _sp_zhong = add_merge(&gpt2_piece(" "), &gpt2_piece("中"));
+    let _a_middot = add_merge(&gpt2_piece("ア"), &gpt2_piece("・"));
+    let _a_dakuten = add_merge(&gpt2_piece("あ"), &gpt2_piece("゛"));
+    let _dbl_a = add_merge(&gpt2_piece("゠"), &gpt2_piece("ア"));
+    let _yi_u3040 = add_merge(&gpt2_piece("一"), &gpt2_piece("\u{3040}"));
+    let middot_dbl_hyphen = add_merge(&gpt2_piece("・"), &gpt2_piece("゠"));
+    let bos_id = tokens.len() as u32;
+    tokens.push("<s>".to_string());
+    let mut types = vec![1i32; tokens.len()];
+    types[bos_id as usize] = 3;
+    let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let merge_refs: Vec<&str> = merges.iter().map(String::as_str).collect();
+    let make_tok = |add_bos: Option<bool>, merge_list: &[&str]| -> Tokenizer {
+        let mut kvs: Vec<(&str, Md)> = vec![
+            ("tokenizer.ggml.model", Md::Str("gpt2".into())),
+            ("tokenizer.ggml.pre", Md::Str("deepseek-v3".into())),
+            ("tokenizer.ggml.tokens", strs(&refs)),
+            ("tokenizer.ggml.token_type", Md::Arr(5, types.iter().map(|&t| Md::I32(t)).collect())),
+            ("tokenizer.ggml.merges", strs(merge_list)),
+            ("tokenizer.ggml.bos_token_id", Md::U32(bos_id)),
+        ];
+        if let Some(ab) = add_bos {
+            kvs.push(("tokenizer.ggml.add_bos_token", Md::Bool(ab)));
+        }
+        Tokenizer::from_gguf_header(&gguf::parse_header(&build(&kvs, &[], 32)).unwrap()).unwrap()
+    };
+
+    let tok = make_tok(None, &merge_refs);
+    // Default `add_bos = false` for `deepseek-v3`
+    assert_eq!(tok.adds_bos(), None);
+    // `"!中"` splits into `["!", "中"]` (pass 2 CJK + pass 3 ASCII-only punct+letter branch;
+    // `pre_tokenize` returns the GPT-2 byte-level mapped pieces).
+    assert_eq!(tok.pre_tokenize("!中"), vec!["!".to_string(), gpt2_piece("中")]);
+    assert_eq!(tok.encode("!中", true).unwrap(), vec![u32::from(b'!'), zhong]);
+    assert_eq!(tok.encode(" 中", false).unwrap(), vec![u32::from(b' '), zhong]);
+    assert_eq!(tok.encode("a中b", false).unwrap(), vec![u32::from(b'a'), zhong, u32::from(b'b')]);
+    // `"'xyz"` and `"'sxyz"` stay single punct+ASCII pieces (no `'s` contraction split) and merge via BPE rules
+    assert_eq!(tok.pre_tokenize("'xyz"), vec!["'xyz"]);
+    assert_eq!(tok.encode("'xyz", false).unwrap(), vec![quote_xyz]);
+    assert_eq!(tok.encode("'xyz", true).unwrap(), vec![quote_xyz]);
+    assert_eq!(tok.encode("'sxyz", false).unwrap(), vec![quote_sxyz]);
+    // `\p{N}{1,3}` chunks digits into groups of up to 3 (`"12345"` -> `["123", "45"]`)
+    assert_eq!(tok.pre_tokenize("12345"), vec!["123", "45"]);
+    assert_eq!(tok.encode("12345", false).unwrap(), vec![d123, d45]);
+    // `[\p{L}\p{M}]+` keeps combining marks attached to letters
+    assert_eq!(tok.encode("cafe\u{0301}", false).unwrap(), vec![cafe_mark]);
+    // Pass 2 CJK/kana pieces flow through Pass 3 (splitting kana `[\p{P}\p{S}]` and unassigned `U+3040`)
+    assert_eq!(tok.pre_tokenize("ア・イ"), vec![gpt2_piece("ア"), gpt2_piece("・"), gpt2_piece("イ")]);
+    assert_eq!(tok.encode("ア・イ", false).unwrap(), vec![a_kata, middot, i_kata]);
+    assert_eq!(tok.pre_tokenize("あ゛"), vec![gpt2_piece("あ"), gpt2_piece("゛")]);
+    assert_eq!(tok.encode("あ゛", false).unwrap(), vec![a_hira, dakuten]);
+    assert_eq!(tok.pre_tokenize("゠ア"), vec![gpt2_piece("゠"), gpt2_piece("ア")]);
+    assert_eq!(tok.encode("゠ア", false).unwrap(), vec![dbl_hyphen, a_kata]);
+    assert_eq!(tok.pre_tokenize("・゠"), vec![gpt2_piece("・゠")]);
+    assert_eq!(tok.encode("・゠", false).unwrap(), vec![middot_dbl_hyphen]);
+    assert_eq!(tok.pre_tokenize("一\u{3040}"), vec![gpt2_piece("一"), gpt2_piece("\u{3040}")]);
+    assert_eq!(tok.encode("一\u{3040}", false).unwrap(), vec![yi, u3040]);
+    // `ignore_merges = false` (matching `b13368`): with empty merges, whole-piece vocab entries are
+    // NOT short-circuited and encoding falls back to raw byte tokens.
+    let tok_no_merges = make_tok(None, &[]);
+    assert_eq!(
+        tok_no_merges.encode("'xyz", false).unwrap(),
+        "'xyz".as_bytes().iter().map(|&b| u32::from(b)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        tok_no_merges.encode("中", false).unwrap(),
+        "中".as_bytes().iter().map(|&b| u32::from(b)).collect::<Vec<_>>()
+    );
+    // Explicit `tokenizer.ggml.add_bos_token = true` overrides the default
+    let tok_bos = make_tok(Some(true), &merge_refs);
+    assert_eq!(tok_bos.adds_bos(), Some(bos_id));
+    assert_eq!(tok_bos.encode("'xyz", true).unwrap(), vec![bos_id, quote_xyz]);
+
+    // Golden token-ID parity against `llama-tokenize` `b13368` on `gguf_tok_qwen35.gguf`
+    // with `tokenizer.ggml.pre` set to `"deepseek-v3"`.
+    let g35 = Gguf::open(fixture("gguf_tok_qwen35.gguf"), Device::Cpu).unwrap();
+    let mut hdr_ds = g35.header().clone();
+    for (k, v) in &mut hdr_ds.metadata {
+        if k == "tokenizer.ggml.pre" {
+            *v = gguf::Value::String("deepseek-v3".into());
+        }
+    }
+    let tok_ds = Tokenizer::from_gguf_header(&hdr_ds).unwrap();
+    assert_eq!(tok_ds.adds_bos(), None);
+    let b13368_cases: &[(&str, &[u32])] = &[
+        ("!中", &[3, 283]),
+        (" 中", &[223, 283]),
+        ("a中文b", &[67, 283, 165, 247, 232, 68]),
+        ("'xyz", &[9, 90, 91, 92]),
+        ("'sxyz", &[436, 90, 91, 92]),
+        ("!abc", &[3, 67, 68, 69]),
+        ("12345", &[19, 20, 21, 22, 23]),
+        ("  123 ab", &[263, 19, 20, 21, 320, 68]),
+        ("cafe\u{0301}", &[69, 67, 72, 71, 139, 226]),
+        ("Hello, 世界! 1234", &[42, 367, 78, 81, 14, 223, 280, 247, 166, 246, 237, 3, 223, 19, 20, 21, 22]),
+        ("foo_bar!baz", &[72, 81, 81, 65, 68, 67, 84, 3, 68, 67, 92]),
+        ("「こんにちは」123456", &[289, 237, 162, 226, 244, 162, 227, 244, 162, 226, 107, 162, 226, 97, 162, 226, 110, 289, 238, 19, 20, 21, 22, 23, 24]),
+        ("ア・イ", &[162, 227, 98, 162, 228, 122, 162, 227, 100]),
+        ("あ゛", &[162, 226, 227, 162, 227, 252]),
+        ("あ゜", &[162, 226, 227, 162, 227, 253]),
+        ("゠ア", &[162, 227, 257, 162, 227, 98]),
+        ("・゠", &[162, 228, 122, 162, 227, 257]),
+        ("一\u{3040}", &[280, 225, 162, 226, 225]),
+    ];
+    for &(text, want) in b13368_cases {
+        assert_eq!(tok_ds.encode(text, true).unwrap(), want, "b13368 mismatch on {text:?}");
+    }
+}
+
+#[test]
+fn zero_tensor_shard1_multishard_gguf_stays_mapped_and_refuses_non_ple_f8_e4m3() {
+    use gguf_writer::{T, TmpPath};
+    let dir = TmpPath::dir("rustymetal-ds41-split", "shards");
+    let s1_path = dir.join("ds41-00001-of-00003.gguf");
+    let s2_path = dir.join("ds41-00002-of-00003.gguf");
+    let s3_path = dir.join("ds41-00003-of-00003.gguf");
+
+    // Shard 1: 0 tensors and unaligned file length (`len % 8 == 5`, `shift = 3`), matching
+    // metadata-only DeepSeek-V4.1 Shard 1 (`5,782,365` B).
+    let base_s1 = build(
+        &[
+            ("general.architecture", Md::Str("llama".into())),
+            ("general.name", Md::Str("".into())),
+            ("split.no", Md::U16(0)),
+            ("split.count", Md::U16(3)),
+            ("split.tensors.count", Md::U32(3)),
+        ],
+        &[],
+        32,
+    );
+    let pad_n = (5 + 8 - (base_s1.len() % 8)) % 8;
+    let s1_bytes = build(
+        &[
+            ("general.architecture", Md::Str("llama".into())),
+            ("general.name", Md::Str("x".repeat(pad_n))),
+            ("split.no", Md::U16(0)),
+            ("split.count", Md::U16(3)),
+            ("split.tensors.count", Md::U32(3)),
+        ],
+        &[],
+        32,
+    );
+    assert_eq!(s1_bytes.len() % 8, 5, "Shard 1 must exercise unaligned shift = 3");
+    std::fs::write(&s1_path, &s1_bytes).unwrap();
+
+    let s2_bytes = build(
+        &[
+            ("split.no", Md::U16(1)),
+            ("split.count", Md::U16(3)),
+            ("split.tensors.count", Md::U32(3)),
+        ],
+        &[T { name: "token_embd.weight".into(), ty: GgmlType::F32, dims: vec![8, 4], data: vec![0u8; 128] }],
+        32,
+    );
+    std::fs::write(&s2_path, &s2_bytes).unwrap();
+
+    let s3_bytes = build(
+        &[
+            ("split.no", Md::U16(2)),
+            ("split.count", Md::U16(3)),
+            ("split.tensors.count", Md::U32(3)),
+        ],
+        &[
+            T { name: "per_layer_token_embd.weight".into(), ty: GgmlType::F8_E4M3, dims: vec![32, 4], data: vec![0x38u8; 128] },
+            T { name: "per_layer_token_embd.scale".into(), ty: GgmlType::F32, dims: vec![1], data: 1.0_f32.to_le_bytes().to_vec() },
+        ],
+        32,
+    );
+    std::fs::write(&s3_path, &s3_bytes).unwrap();
+
+    let g = Gguf::open(&s1_path, Device::Gpu).unwrap();
+    assert_eq!(g.shard_count(), 3);
+    assert!(g.is_mapped(), "0-tensor unaligned Shard 1 must keep Gguf::is_mapped() == true");
+    assert!(g.is_shared("token_embd.weight"));
+    g.prefetch_weights();
+
+    // Non-PLE matmul weights with `GgmlType::F8_E4M3` are refused via `SUPPORTED_QUANT`.
+    let bad_f8_path = dir.join("bad_f8_matmul.gguf");
+    let bad_f8_bytes = build(
+        &[
+            ("general.architecture", Md::Str("llama".into())),
+            ("llama.block_count", Md::U32(1)),
+            ("llama.context_length", Md::U32(32)),
+            ("llama.embedding_length", Md::U32(32)),
+            ("llama.feed_forward_length", Md::U32(64)),
+            ("llama.attention.head_count", Md::U32(2)),
+            ("llama.attention.head_count_kv", Md::U32(2)),
+            ("llama.attention.layer_norm_rms_epsilon", Md::F32(1e-5)),
+        ],
+        &[
+            T { name: "token_embd.weight".into(), ty: GgmlType::F32, dims: vec![32, 16], data: vec![0u8; 2048] },
+            T { name: "output_norm.weight".into(), ty: GgmlType::F32, dims: vec![32], data: vec![0u8; 128] },
+            T { name: "output.weight".into(), ty: GgmlType::F32, dims: vec![32, 16], data: vec![0u8; 2048] },
+            T { name: "blk.0.attn_norm.weight".into(), ty: GgmlType::F32, dims: vec![32], data: vec![0u8; 128] },
+            T { name: "blk.0.attn_q.weight".into(), ty: GgmlType::F8_E4M3, dims: vec![32, 32], data: vec![0x38u8; 1024] },
+        ],
+        32,
+    );
+    std::fs::write(&bad_f8_path, &bad_f8_bytes).unwrap();
+    match Gguf::open(&bad_f8_path, Device::Cpu).unwrap().load_model().err() {
+        Some(Error::Unsupported(msg)) => {
+            assert!(msg.contains("F8_E4M3") && msg.contains(gguf::SUPPORTED_QUANT), "unexpected refusal: {msg}");
+        }
+        other => panic!("expected Unsupported for non-PLE F8_E4M3 matmul weight, got {other:?}"),
+    }
 }
