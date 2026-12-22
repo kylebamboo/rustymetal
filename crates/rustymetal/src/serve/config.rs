@@ -162,6 +162,12 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--mtp-min-accept" => "mtp_min_accept",
         "--rewind-slots" => "rewind_slots",
         "--rewind-budget-mib" => "rewind_budget_mib",
+        "--no-arch-sampling-defaults" => "arch_sampling_defaults",
+        "--temp" | "--temperature" => "sampling_defaults.temperature",
+        "--top-p" => "sampling_defaults.top_p",
+        "--top-k" => "sampling_defaults.top_k",
+        "--min-p" => "sampling_defaults.min_p",
+        "--presence-penalty" | "--pres-penalty" => "sampling_defaults.presence_penalty",
         "--lora" | "--adapter" | "--lora-scaled" => "lora",
         _ => return None,
     })
@@ -334,6 +340,12 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json) -> Result<()> {
     }
     if let Some(v) = opt_u64(obj, "rewind_budget_mib")? {
         entry.serve.rewind_budget_mib = Some(v);
+    }
+    if let Some(v) = opt_bool(obj, "arch_sampling_defaults")? {
+        entry.serve.arch_sampling_defaults = v;
+    }
+    if let Some(sd) = obj.get("sampling_defaults").filter(|v| !v.is_null()) {
+        super::sampling::apply_models_config_sampling_defaults(&mut entry.serve.sampling_defaults, sd)?;
     }
     if let Some(arr) = obj.get("lora").and_then(Json::as_array) {
         entry.serve.lora.clear();

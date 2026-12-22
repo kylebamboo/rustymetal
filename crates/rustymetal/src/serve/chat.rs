@@ -213,6 +213,50 @@ pub fn thinking_disabled(root: &Json) -> bool {
     )
 }
 
+fn kwargs_thinking_override(entries: &[(String, Json)]) -> Option<bool> {
+    let mut disabled = None;
+    for (k, v) in entries {
+        match k.as_str() {
+            "enable_thinking" => {
+                if let Some(b) = v.as_bool() {
+                    disabled = Some(!b);
+                }
+            }
+            "reasoning_strength" | "reasoning_effort" => {
+                if let Some(s) = v.as_str() {
+                    disabled = Some(s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none"));
+                }
+            }
+            _ => {}
+        }
+    }
+    disabled
+}
+
+/// Whether server-level `--chat-template-kwargs` disables thinking by default.
+pub fn thinking_disabled_from_default_kwargs(default_kwargs: &[(String, Json)]) -> bool {
+    kwargs_thinking_override(default_kwargs).unwrap_or(false)
+}
+
+/// Resolve effective `ThinkingMode` (`true` = thinking disabled): per-request controls first
+/// (`chat_template_kwargs` > top-level `enable_thinking` / `reasoning_effort`), else server-level
+/// `ChatRenderConfig::default_kwargs`, else thinking enabled (`false`).
+pub fn thinking_disabled_with_defaults(root: &Json, default_kwargs: &[(String, Json)]) -> bool {
+    let mut disabled = thinking_disabled_from_default_kwargs(default_kwargs);
+    if let Some(s) = root.get("reasoning_effort").and_then(Json::as_str) {
+        disabled = s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none");
+    }
+    if let Some(b) = root.get("enable_thinking").and_then(Json::as_bool) {
+        disabled = !b;
+    }
+    if let Some(Json::Object(entries)) = root.get("chat_template_kwargs")
+        && let Some(d) = kwargs_thinking_override(entries)
+    {
+        disabled = d;
+    }
+    disabled
+}
+
 
 /// Model-family thought-channel framing active on a generation job.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

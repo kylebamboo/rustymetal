@@ -31,6 +31,12 @@ server & slot options:
   --chat-template NAME_OR_JINJA    Override chat template (preset name or inline Jinja2 string)
   --chat-template-file PATH        Load override Jinja2 chat template from file
   --chat-template-kwargs JSON      Default JSON object kwargs passed to Jinja2 chat template
+  --no-arch-sampling-defaults      Disable HF generation_config.json and architecture sampling presets
+  --temp, --temperature F          Server default sampling temperature >= 0.0 (L2 over arch presets)
+  --top-p P                        Server default nucleus top-p in [0.0, 1.0]
+  --top-k K                        Server default top-k >= 0 (0 = disabled)
+  --min-p P                        Server default min-p in [0.0, 1.0]
+  --presence-penalty, --pres-penalty P  Server default presence penalty in [-2.0, 2.0]
 
 adapter, attention & KV cache options:
   --lora PATH[,PATH...]            Load LoRA adapters (PEFT dir or llama.cpp GGUF; ids 0,1,.. in

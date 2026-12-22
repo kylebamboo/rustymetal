@@ -1,12 +1,13 @@
 //! Anthropic Messages API (`POST /v1/messages` and `POST /v1/messages/count_tokens`) for
 //! drop-in compatibility with Anthropic SDKs, Claude Code, and IDE agents.
 
-use super::chat::json_quote;
+use super::chat::{json_quote, thinking_disabled_with_defaults};
 #[cfg(test)]
 use super::chat::ChatMessage;
 use super::engine::{GenerationJob, JobEvent, SharedScheduler};
 use super::http::{HttpRequest, begin_sse, write_json};
 use super::params::parse_gen_opts;
+use super::sampling::SamplingContext;
 use super::parse_json_body;
 use super::tools::{
     ToolChoice, ToolDef, ToolFamily, compile_tool_grammar_with, parse_parallel_tool_calls,
@@ -134,6 +135,14 @@ fn map_stop_reason(finish_reason: &str) -> &'static str {
     }
 }
 
+fn anthropic_thinking_disabled(root: &Json, default_kwargs: &[(String, Json)]) -> bool {
+    match root.get("thinking").and_then(|t| t.get("type")).and_then(Json::as_str) {
+        Some("disabled") => true,
+        Some("enabled") => false,
+        _ => thinking_disabled_with_defaults(root, default_kwargs),
+    }
+}
+
 /// Handle `POST /v1/messages/count_tokens`.
 pub fn handle_count_tokens(
     stream: &mut TcpStream,
@@ -145,7 +154,8 @@ pub fn handle_count_tokens(
     let family = ToolFamily::detect(tok, sched.is_qwen4);
     let (tools, choice) = parse_anthropic_tools(&root)?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
-    let (msgs, extras, disable_think, history_calls) = parse_anthropic_messages(&root, family, media.as_mut())?;
+    let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, family, media.as_mut())?;
+    let disable_think = anthropic_thinking_disabled(&root, &sched.chat_render.default_kwargs);
     let root = match sched.vision() {
         Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&root, &v.marker),
         _ => root,
@@ -169,7 +179,8 @@ pub fn handle_messages(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
-    let mut opts = parse_gen_opts(&root, sched)?;
+    let disable_think = anthropic_thinking_disabled(&root, &sched.chat_render.default_kwargs);
+    let mut opts = parse_gen_opts(&root, sched, SamplingContext::chat(disable_think))?;
     // Anthropic `stop_sequences` alias
     if let Some(ss_val) = root.get("stop_sequences").filter(|v| !v.is_null()) {
         let ss = ss_val.as_array().ok_or_else(|| {
@@ -194,7 +205,7 @@ pub fn handle_messages(
     let family = ToolFamily::detect(tok, sched.is_qwen4);
     let (tools, choice) = parse_anthropic_tools(&root)?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
-    let (msgs, extras, disable_think, history_calls) = parse_anthropic_messages(&root, family, media.as_mut())?;
+    let (msgs, extras, _, history_calls) = parse_anthropic_messages(&root, family, media.as_mut())?;
     let root = match sched.vision() {
         Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&root, &v.marker),
         _ => root,

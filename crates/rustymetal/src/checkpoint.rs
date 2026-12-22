@@ -96,6 +96,8 @@ impl LlamaModel {
             nanbeige: None,
             f32_residual: self.f32_residual,
             media: None,
+            sampling_arch: self.sampling_arch,
+            source_dir: self.source_dir.clone(),
             // Replays are forward-only and never traced; keep the flag off defensively.
             checkpoint_every: 0,
         })

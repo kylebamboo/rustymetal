@@ -8,10 +8,11 @@
 
 mod output;
 
-use super::chat::{EncodedChat, thinking_disabled};
+use super::chat::{EncodedChat, thinking_disabled_with_defaults};
 use super::engine::{GenerationJob, JobEvent, SharedScheduler};
 use super::http::{HttpRequest, begin_sse, write_json};
 use super::params::{ParsedGenOpts, parse_gen_opts};
+use super::sampling::SamplingContext;
 use super::{parse_json_body, tools};
 use crate::grammar::{Grammar, GrammarActivation};
 use crate::json::Json;
@@ -288,7 +289,8 @@ struct Prepared {
 /// Translate + parse + render: the same pipeline `/v1/chat/completions` runs.
 fn prepare(root: &Json, sched: &SharedScheduler, tok: &Tokenizer) -> Result<Prepared, HttpErr> {
     let chat_root = translate_request(root)?;
-    let opts = parse_gen_opts(&chat_root, sched)?;
+    let disable_think = thinking_disabled_with_defaults(&chat_root, &sched.chat_render.default_kwargs);
+    let opts = parse_gen_opts(&chat_root, sched, SamplingContext::chat(disable_think))?;
     // `logit_bias` applies as on chat; per-token logprobs have no Responses output shape here yet.
     if chat_root.get("top_logprobs").is_some_and(|v| !v.is_null()) || chat_root.get("logprobs").is_some_and(|v| !v.is_null()) {
         return Err(bad("\"top_logprobs\"/\"logprobs\" are not supported on /v1/responses"));
@@ -311,7 +313,7 @@ fn prepare(root: &Json, sched: &SharedScheduler, tok: &Tokenizer) -> Result<Prep
             &tool_defs,
             &tool_choice,
             family,
-            thinking_disabled(&chat_root),
+            disable_think,
         )
         .map_err(|e| bad(e.to_string()))?;
     let mut enc = enc;

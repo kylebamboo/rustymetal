@@ -2,12 +2,13 @@
 //! `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`) for `rustymetal serve`.
 
 use super::chat::{
-    ChatMessage, ThoughtProtocol, json_quote, thinking_disabled,
+    ChatMessage, ThoughtProtocol, json_quote, thinking_disabled_with_defaults,
 };
 use super::embed::EmbedJob;
 use super::engine::{GenerationJob, JobEvent, SharedScheduler};
 use super::http::{HttpRequest, begin_ndjson, write_json, write_ndjson_line};
 use super::params::{ParsedGenOpts, parse_gen_opts};
+use super::sampling::SamplingContext;
 use super::tools::{
     ParsedToolCall, ToolChoice, ToolFamily, compile_tool_grammar_with, parse_parallel_tool_calls,
     parse_tools_and_choice,
@@ -105,7 +106,14 @@ pub(super) fn handle_router_ps(stream: &mut TcpStream, router: &super::router::R
 fn parse_ollama_opts(
     root: &Json,
     sched: &SharedScheduler,
+    apply_presets: bool,
 ) -> std::result::Result<(ParsedGenOpts, bool), (u16, String)> {
+    let disable_think = match root.get("think").filter(|v| !v.is_null()) {
+        Some(Json::Bool(b)) => !b,
+        Some(Json::String(l)) if THINK_LEVELS.contains(&l.to_ascii_lowercase().as_str()) => false,
+        Some(_) => return Err((400u16, "\"think\" must be a boolean or \"low\" / \"medium\" / \"high\"".into())),
+        None => thinking_disabled_with_defaults(root, &sched.chat_render.default_kwargs),
+    };
     // Ollama defaults `stream` to `true` when omitted!
     let stream_default_true = match root.get("stream").filter(|v| !v.is_null()) {
         None => true,
@@ -155,7 +163,8 @@ fn parse_ollama_opts(
         }
     }
     let synth = Json::Object(merged);
-    let mut opts = parse_gen_opts(&synth, sched).map_err(|(c, _, m)| (c, m))?;
+    let ctx = if apply_presets { SamplingContext::chat(disable_think) } else { SamplingContext::raw() };
+    let mut opts = parse_gen_opts(&synth, sched, ctx).map_err(|(c, _, m)| (c, m))?;
     if unlimited_predict {
         opts.max_tokens = sched.ctx_size;
     }
@@ -182,12 +191,6 @@ fn parse_ollama_opts(
         }
     }
 
-    let disable_think = match root.get("think").filter(|v| !v.is_null()) {
-        Some(Json::Bool(b)) => !b,
-        Some(Json::String(l)) if THINK_LEVELS.contains(&l.to_ascii_lowercase().as_str()) => false,
-        Some(_) => return Err((400u16, "\"think\" must be a boolean or \"low\" / \"medium\" / \"high\"".into())),
-        None => thinking_disabled(root),
-    };
     Ok((opts, disable_think))
 }
 
@@ -223,7 +226,7 @@ pub fn handle_chat(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, String)> {
     let root = parse_body(req)?;
-    let (opts, disable_think) = parse_ollama_opts(&root, sched)?;
+    let (opts, disable_think) = parse_ollama_opts(&root, sched, true)?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
     let raw_messages: Vec<ChatMessage> =
         super::chat::parse_messages_media(&root, media.as_mut()).map_err(|e| (400u16, e.to_string()))?;
@@ -320,7 +323,7 @@ pub fn handle_generate(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, String)> {
     let root = parse_body(req)?;
-    let (opts, disable_think) = parse_ollama_opts(&root, sched)?;
+    let (opts, disable_think) = parse_ollama_opts(&root, sched, false)?;
     let prompt_str = root
         .get("prompt")
         .and_then(Json::as_str)

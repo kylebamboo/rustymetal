@@ -340,6 +340,16 @@ pub(crate) fn build_loaded_bundle(
     sched.set_wake_hook(wake_hook);
     sched.set_persist(persist_for(cfg));
     sched.set_rewind_options(cfg.serve.effective_rewind_slots(), cfg.serve.effective_rewind_budget_mib());
+    let model_dir = model
+        .source_dir
+        .as_deref()
+        .or_else(|| cfg.path.as_deref().filter(|p| p.is_dir()));
+    sched.set_sampling(super::sampling::ResolvedSamplingConfig::build(
+        model.effective_sampling_arch(),
+        model_dir,
+        cfg.serve.arch_sampling_defaults,
+        cfg.serve.sampling_defaults,
+    ));
     super::media::attach_front(&sched, &model, &tok)?;
     if !cfg.serve.lora.is_empty() {
         if let Some(arch) = model.adapter_unsupported_arch() {

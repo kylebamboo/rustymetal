@@ -120,6 +120,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg.jinja = true;
         } else if a == "--no-jinja" {
             cfg.jinja = false;
+        } else if a == "--no-arch-sampling-defaults" {
+            cfg.arch_sampling_defaults = false;
         } else {
             let (name, inline) = match a.split_once('=') {
                 Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -196,6 +198,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     "none" => cfg.reasoning_split = false,
                     _ => bad("deepseek or none"),
                 },
+                "--temp" | "--temperature" | "--top-p" | "--top-k" | "--min-p" | "--presence-penalty" | "--pres-penalty" => {
+                    rustymetal::serve::parse_cli_sampling_flag(name.as_str(), &val, &mut cfg.sampling_defaults)
+                        .unwrap_or_else(|what| bad(what));
+                }
                 "-md" | "--model-draft" | "--draft-model" => draft_path = Some(val),
                 "-mm" | "--mmproj" => mmproj = Some(val),
                 "--image-min-tokens" => img_min = Some(val.parse().unwrap_or_else(|_| bad("a positive integer"))),
