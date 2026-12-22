@@ -77,7 +77,7 @@ use region::run_region;
 pub(crate) use schedule::{
     BARRIERS, COMMAND_BUFFERS, DISPATCHES, GPU_NANOS, IN_PLACE_WRITES, NodeEncoder, SCRATCH_CAP_FORCE,
 };
-use schedule::{BATCH_MAX_BYTES, BATCH_MAX_DISPATCHES, GpuBatch, OpenBatch, SCRATCH_CAP, SUBMIT_DISPATCHES, count};
+use schedule::{BATCH_MAX_BYTES, BATCH_MAX_DISPATCHES, GpuBatch, SCRATCH_CAP, SUBMIT_DISPATCHES, count};
 #[cfg(test)]
 use reference::elementwise::BinaryOp;
 #[cfg(test)]
@@ -202,6 +202,71 @@ fn storage_of(a: &Array, resolved: &Resolved) -> Result<Arc<Storage>> {
         .ok_or_else(|| Error::Internal("input used before it was evaluated".into()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Unit-test override of the mapped-window pin byte budget (`None`: live `75%` wired ceiling).
+    static TEST_PIN_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Effective Metal wired-memory ceiling in bytes (`iogpu.wired_limit_mb << 20` when `> 0`, else
+/// `recommendedMaxWorkingSetSize`; `None` when both are unavailable/zero), matching `preflight`.
+fn effective_wired_limit(ctx: &kernels::Context) -> Option<u64> {
+    kernels::metal::sys::sysctl_u64(c"iogpu.wired_limit_mb")
+        .filter(|&mb| mb > 0)
+        .and_then(|mb| mb.checked_mul(1 << 20))
+        .or_else(|| {
+            let w = ctx.device.recommended_max_working_set_size();
+            (w > 0).then_some(w)
+        })
+}
+
+/// Pure mapped-window collector: deduplicates `Storage::is_mapped_file()` inputs reachable from
+/// pending nodes in `order` by `Arc::as_ptr`, returning them only when `>= 2` distinct windows
+/// fit within `budget_bytes`.
+fn collect_pinned_mapped_with_budget(order: &[Array], budget_bytes: u64) -> Vec<Arc<Storage>> {
+    if budget_bytes == 0 {
+        return Vec::new();
+    }
+    let mut seen: HashSet<usize, order::PtrHash> = HashSet::default();
+    let mut windows: Vec<Arc<Storage>> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for node in order {
+        if let State::Pending { inputs, .. } = &*node.0.state() {
+            for i in inputs {
+                if let Some(st) = i.storage()
+                    && st.is_mapped_file()
+                    && seen.insert(Arc::as_ptr(&st) as usize)
+                {
+                    total_bytes = total_bytes.saturating_add(st.buffer().len() as u64);
+                    windows.push(st);
+                }
+            }
+        }
+    }
+    if windows.len() >= 2 && total_bytes <= budget_bytes {
+        windows
+    } else {
+        Vec::new()
+    }
+}
+
+/// Mapped weight windows to pin read-only across every command buffer of this `eval`: skipped in
+/// per-dispatch profile mode or when `< 2` windows or above `75%` of [`effective_wired_limit`].
+fn collect_pinned_mapped(ctx: &kernels::Context, order: &[Array]) -> Vec<Arc<Storage>> {
+    if profile_on() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    if let Some(budget) = TEST_PIN_BUDGET.with(std::cell::Cell::get) {
+        return collect_pinned_mapped_with_budget(order, budget);
+    }
+    let Some(limit) = effective_wired_limit(ctx) else {
+        return Vec::new();
+    };
+    let budget = ((u128::from(limit) * 3) / 4) as u64;
+    collect_pinned_mapped_with_budget(order, budget)
+}
+
 fn run_submit(
     ctx: Option<&kernels::Context>,
     order: Vec<Array>,
@@ -215,6 +280,7 @@ fn run_submit(
     let mut resolved: Resolved = HashMap::default();
     let mut donated_pools: HashSet<*const Storage> = HashSet::new();
     let mut batch = GpuBatch::new();
+    batch.pinned_mapped = collect_pinned_mapped(ctx, &order);
 
     // Fusion plan (`plan::regions`): regions run as one generated dispatch at their first member
     let (region_of, mut regions) = if opts.fuse { plan::regions(ctx, &order, pos, roots)? } else { (vec![None; order.len()], vec![]) };
@@ -384,9 +450,7 @@ fn run_submit(
                     }
                     None => None,
                 };
-                if batch.open.is_none() {
-                    batch.open = Some(OpenBatch::new(ctx)?);
-                }
+                batch.ensure_open(ctx)?;
                 let held = batch.keep_alive.len();
                 if let Some(open) = &mut batch.open {
                     let mut reads: Vec<&Storage> = ins.iter().map(|s| &**s).collect();
@@ -552,3 +616,5 @@ fn flush(batch: &mut GpuBatch, resolved: &mut Resolved) -> Result<()> {
 
 #[cfg(test)]
 mod plan_cache_tests;
+#[cfg(test)]
+mod mapped_pin_tests;
