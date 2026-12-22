@@ -95,6 +95,7 @@ fn wsp_cli_pre_load_refusals_and_help() {
     let help_out = String::from_utf8_lossy(&help.stdout);
     assert!(
         help_out.contains("auto-deloop")
+            && help_out.contains("edit")
             && help_out.contains("apply-edits")
             && help_out.contains("verify-quant")
     );

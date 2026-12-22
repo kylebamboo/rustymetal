@@ -1,3 +1,4 @@
+import math
 import sys
 import rustymetal as rx
 
@@ -15,27 +16,25 @@ def forward_bits(model: rx.LlamaModel, toks: list[int]) -> list[int]:
 
 
 def main() -> None:
-    model_dir = sys.argv[1]
-    model = rx.LlamaModel.load_safetensors(model_dir, rx.Device.GPU)
+    dense_dir = sys.argv[1]
+    g4_dir = sys.argv[2]
     prompt = [1, 4, 7]
+
+    # 1. Dense model: locate, seed_protected_direction, refusal checks, budget & auto-rollback.
+    model = rx.LlamaModel.load_safetensors(dense_dir, rx.Device.GPU)
     base_bits = forward_bits(model, prompt)
+    live_cache = model.new_cache()
 
     with rx.WeightEditSession(model, max_forwards=1) as sess:
         assert sess.forwards_remaining == 1
         d_res = [1.0 if i % 2 == 0 else -0.5 for i in range(model.hidden_size)]
-        located = sess.locate_down_proj_columns(0, rx.WspTarget.DENSE_MLP, d_res, top_k=3)
-        assert len(located) == 3
 
-        sess.snapshot()
-        sess.apply_project_columns(0, rx.WspTarget.DENSE_MLP, [located[0]["col"]], d_res, alpha=1.0)
-        edit_bits = forward_bits(model, prompt)
-        assert edit_bits != base_bits
-
-        report = sess.edits_json()
-        assert report["edit_count"] == 1
-        assert report["unique_weights_edited"] == model.hidden_size
-
+        # Python ValueError checks for empty dir_f64 & negative indices.
         for bad_call in (
+            lambda: sess.seed_protected_direction(0, rx.WspTarget.DENSE_MLP, []),
+            lambda: sess.seed_protected_direction(-1, rx.WspTarget.DENSE_MLP, d_res),
+            lambda: sess.scale_expert_scalar(-1, 0, 0.5),
+            lambda: sess.scale_expert_scalar(0, -1, 0.5),
             lambda: sess.locate_down_proj_columns(0, rx.WspTarget.DENSE_MLP, d_res, [1.0, 2.0], [1.0]),
             lambda: sess.locate_down_proj_columns(1 << 65, rx.WspTarget.DENSE_MLP, d_res),
             lambda: sess.locate_attention_heads(0, d_res, [0.5, 0.5], [0.5]),
@@ -46,6 +45,68 @@ def main() -> None:
                 raise AssertionError("expected ValueError for invalid Python bounds")
             except ValueError:
                 pass
+
+        # CAPI status refusals for bad target, NaN, wrong len, zero vector, and non-Gemma-4 scale_expert_scalar.
+        for fn, want_status, substr in (
+            (
+                lambda: sess.seed_protected_direction(0, rx.WspTarget.ATTN_OUT, d_res),
+                1,
+                "rx_wsp_seed_protected_direction: target must be RX_WSP_TARGET_DENSE_MLP (1), got 0",
+            ),
+            (
+                lambda: sess.seed_protected_direction(0, rx.WspTarget.DENSE_MLP, [math.nan] * model.hidden_size),
+                1,
+                "dir_f64 contains non-finite double",
+            ),
+            (
+                lambda: sess.seed_protected_direction(0, rx.WspTarget.DENSE_MLP, [1.0] * (model.hidden_size - 1)),
+                1,
+                "seed_protected_ffn_direction: direction length",
+            ),
+            (
+                lambda: sess.seed_protected_direction(0, rx.WspTarget.DENSE_MLP, [0.0] * model.hidden_size),
+                1,
+                "seed_protected_ffn_direction: direction must be finite and non-zero",
+            ),
+            (
+                lambda: sess.scale_expert_scalar(0, 0, math.inf),
+                1,
+                "scale must be finite, got inf",
+            ),
+            (
+                lambda: sess.scale_expert_scalar(0, 0, 0.5),
+                4,
+                "ScaleExpertScalar requires a Gemma 4 model",
+            ),
+        ):
+            try:
+                fn()
+                raise AssertionError(f"expected RustyMetalError({want_status}, {substr!r})")
+            except rx.RustyMetalError as exc:
+                assert exc.status == want_status, f"got {exc.status}: {exc.message}"
+                assert substr in exc.message, f"missing {substr!r} in {exc.message!r}"
+
+        # Seed inside snapshot: preserves live KvCache epoch & 0 budget, then unwinds on rollback.
+        sess.snapshot()
+        sess.seed_protected_direction(0, rx.WspTarget.DENSE_MLP, d_res)
+        assert sess.forwards_remaining == 1
+        arr = model.forward(prompt, live_cache, last_only=True)
+        arr.close()
+        live_cache.close()
+        sess.rollback()
+        # Re-seeding identical vector succeeds because rollback unwound the seed!
+        sess.snapshot()
+        sess.seed_protected_direction(0, rx.WspTarget.DENSE_MLP, d_res)
+
+        located = sess.locate_down_proj_columns(0, rx.WspTarget.DENSE_MLP, d_res, top_k=3)
+        assert len(located) == 3
+        sess.apply_project_columns(0, rx.WspTarget.DENSE_MLP, [located[0]["col"]], d_res, alpha=1.0)
+        edit_bits = forward_bits(model, prompt)
+        assert edit_bits != base_bits
+
+        report = sess.edits_json()
+        assert report["edit_count"] == 1
+        assert report["unique_weights_edited"] == model.hidden_size
 
         gen = sess.generate_greedy(prompt, max_new_tokens=4)
         assert len(gen) == 4
@@ -58,9 +119,45 @@ def main() -> None:
             assert exc.status == 7, f"expected status 7, got {exc.status}"
             assert "forward budget exhausted" in exc.message
 
-    # Context exit auto-rolled back the uncommitted snapshot!
     assert forward_bits(model, prompt) == base_bits
     model.close()
+
+    # 2. Freshly loaded BF16 Gemma 4: scale_expert_scalar before any forward + 0-ULP rollback.
+    g4 = rx.LlamaModel.load_safetensors(g4_dir, rx.Device.GPU)
+    stale_cache = g4.new_cache()
+    with rx.WeightEditSession(g4, max_forwards=2) as gs:
+        gs.snapshot()
+        # Layer 1 has BF16 router.per_expert_scale on disk: works immediately on fresh load!
+        gs.scale_expert_scalar(1, 0, 0.25)
+        assert gs.forwards_remaining == 2
+        try:
+            g4.forward(prompt, stale_cache, last_only=True)
+            raise AssertionError("expected stale KV cache error after scale_expert_scalar")
+        except rx.RustyMetalError as exc:
+            assert exc.status == 1 and "stale KV cache" in exc.message
+        stale_cache.close()
+        gs.rollback()
+
+        g4_base = forward_bits(g4, prompt)
+        gs.snapshot()
+        gs.scale_expert_scalar(0, 1, 1.0)
+        assert forward_bits(g4, prompt) == g4_base, "scale == 1.0 must be a raw-bit no-op"
+        gs.scale_expert_scalar(0, 0, 0.0)
+        gs.scale_expert_scalar(1, 1, 0.0)
+        assert forward_bits(g4, prompt) != g4_base
+        j = gs.edits_json()
+        assert j["schema_version"] == 2
+        assert any(op["op_kind"] == "scale_expert_scalar" for op in j["ops"])
+        gs.rollback()
+        assert forward_bits(g4, prompt) == g4_base
+
+        # Leave an uncommitted snapshot to test auto-rollback on context exit.
+        gs.snapshot()
+        gs.seed_protected_direction(0, rx.WspTarget.DENSE_MLP, [1.0] * g4.hidden_size)
+        gs.scale_expert_scalar(0, 2, 0.0)
+
+    assert forward_bits(g4, prompt) == g4_base
+    g4.close()
 
 
 if __name__ == "__main__":

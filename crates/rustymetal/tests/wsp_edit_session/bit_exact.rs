@@ -656,13 +656,15 @@ fn defensive_guards_moe_tap_down_scale_len_row_major_and_mgs_dim() {
     write_dense_qwen3(&dir, Dtype::F32, 2, 840);
     let mut dm = LlamaModel::load(&dir, Device::Gpu).unwrap();
     let mut sess = WeightEditSession::new(&dm).unwrap();
-    sess.seed_protected_ffn_direction(0, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+    let mut seed32 = [0.0_f64; 32];
+    seed32[0] = 1.0;
+    sess.seed_protected_ffn_direction(0, &seed32).unwrap();
     assert!(matches!(
-        sess.seed_protected_ffn_direction(0, &[0.0, 1.0, 0.0]),
+        sess.seed_protected_ffn_direction(0, &[0.0_f64; 31]),
         Err(Error::InvalidArgument(ref s)) if s.contains("length")
     ));
     assert!(matches!(
-        sess.project_candidate(0, TensorTarget::SharedDown, &[0.0, 1.0, 0.0, 0.0, 0.0]),
+        sess.project_candidate(0, TensorTarget::SharedDown, &[0.0_f64; 33]),
         Err(Error::InvalidArgument(ref s)) if s.contains("length")
     ));
     sess.commit_direction(1, TensorTarget::SharedDown, &[1.0, 0.0, 0.0]).unwrap();

@@ -1,14 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! End-to-end C11 (`-Wall -Wextra -Werror`) and Python `ctypes` ABI tests for WSP
-//! (`rx_wsp_session_handle`, `WeightEditSession`), plus symbol-table check asserting ZERO
-//! gradient / backward / VJP / optimizer exports in `librustymetal_capi`.
+//! (`rx_wsp_session_handle`, `rx_wsp_seed_protected_direction`, `rx_wsp_scale_expert_scalar`,
+//! `WeightEditSession`), plus symbol-table check asserting ZERO gradient / backward / VJP /
+//! optimizer exports in `librustymetal_capi`.
 
 mod common;
+#[path = "../../rustymetal/tests/support/gemma4_safetensors.rs"]
+mod g4st;
 #[path = "../../rustymetal/tests/support/tmp_path.rs"]
 mod tmp_path;
 
 use common::{compile_c, find_or_build_cdylib};
-use rustymetal::{Array, Device, safetensors};
+use rustymetal::{Array, Device, Dtype, safetensors};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tmp_path::TmpPath;
@@ -52,6 +55,29 @@ fn write_synth_dense(dir: &Path) {
     safetensors::save(dir.join("model.safetensors"), &refs, &[("format", "pt")]).unwrap();
 }
 
+/// Write a 2-layer synthetic BF16 Gemma 4 checkpoint where layer 0 `router.per_expert_scale` holds
+/// F32 special values (`-0.0` + subnormal `0x0000_0001` + normal values) and layer 1
+/// `router.per_expert_scale` is stored on disk as `BF16` (exercising eager `eval` on fresh load).
+fn write_synth_gemma4_bf16(dir: &Path) {
+    let mut ts = g4st::tensors();
+    let l0_scale = format!("{}layers.0.router.per_expert_scale", g4st::PREFIX);
+    let l1_scale = format!("{}layers.1.router.per_expert_scale", g4st::PREFIX);
+    let special_l0: [f32; 4] = [
+        1.35_f32,
+        f32::from_bits(0x0000_0001),
+        -0.85_f32,
+        f32::from_bits((-0.0_f32).to_bits()),
+    ];
+    for (name, arr) in &mut ts {
+        if name == &l0_scale {
+            *arr = Array::from_slice(&special_l0, &[4], Device::Cpu).unwrap();
+        } else if name == &l1_scale {
+            *arr = arr.try_astype(Dtype::BF16).unwrap();
+        }
+    }
+    g4st::write_single(dir, &g4st::config_json(), &ts);
+}
+
 #[test]
 fn c11_and_python_wsp_session_abi_and_zero_grad_exports() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -59,15 +85,24 @@ fn c11_and_python_wsp_session_abi_and_zero_grad_exports() {
     let dylib_dir = dylib.parent().unwrap();
     let work = TmpPath::dir("rustymetal-capi-wsp-abi", "work");
     let model_dir = work.join("model");
+    let g4_dir = work.join("gemma4");
     write_synth_dense(&model_dir);
+    write_synth_gemma4_bf16(&g4_dir);
 
     // 1. Verify zero exported gradient / backward / VJP / optimizer symbols in the cdylib.
     let nm = Command::new("nm").args(["-gU"]).arg(&dylib).output().unwrap();
     assert!(nm.status.success(), "nm -gU failed");
     let syms = String::from_utf8_lossy(&nm.stdout);
+    let mut saw_seed = false;
+    let mut saw_scale_scalar = false;
     for line in syms.lines() {
         if let Some(sym) = line.split_whitespace().last() {
             let trimmed = sym.trim_start_matches('_');
+            if trimmed == "rx_wsp_seed_protected_direction" {
+                saw_seed = true;
+            } else if trimmed == "rx_wsp_scale_expert_scalar" {
+                saw_scale_scalar = true;
+            }
             if trimmed.starts_with("rx_") {
                 for banned in ["grad", "backward", "vjp", "optim", "adam"] {
                     assert!(
@@ -78,11 +113,13 @@ fn c11_and_python_wsp_session_abi_and_zero_grad_exports() {
             }
         }
     }
+    assert!(saw_seed, "missing exported symbol rx_wsp_seed_protected_direction");
+    assert!(saw_scale_scalar, "missing exported symbol rx_wsp_scale_expert_scalar");
 
-    // 2. Compile and run strict C11 (-Wall -Wextra -Werror) consumer.
+    // 2. Compile and run strict C11 (-Wall -Wextra -Werror) consumer on Dense + BF16 Gemma 4.
     let c_src = manifest_dir.join("tests/c/wsp_session.c");
     let c_bin = compile_c(&manifest_dir, dylib_dir, &c_src, &work.join("wsp_session"));
-    let c_run = Command::new(&c_bin).arg(&model_dir).output().unwrap();
+    let c_run = Command::new(&c_bin).arg(&model_dir).arg(&g4_dir).output().unwrap();
     assert!(
         c_run.status.success(),
         "C11 wsp_session failed:\nstdout:\n{}\nstderr:\n{}",
@@ -90,11 +127,12 @@ fn c11_and_python_wsp_session_abi_and_zero_grad_exports() {
         String::from_utf8_lossy(&c_run.stderr)
     );
 
-    // 3. Run Python ctypes consumer.
+    // 3. Run Python ctypes consumer on Dense + BF16 Gemma 4.
     let py_run = Command::new("python3")
         .arg("-B")
         .arg(manifest_dir.join("tests/py/wsp_session.py"))
         .arg(&model_dir)
+        .arg(&g4_dir)
         .env("PYTHONPATH", manifest_dir.join("python"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("RUSTYMETAL_CAPI_LIB", &dylib)

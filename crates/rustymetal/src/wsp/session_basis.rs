@@ -1,0 +1,246 @@
+//! Model fingerprint verification and prospective two-pass Modified Gram-Schmidt orthogonal-basis
+//! management for [`super::WeightEditSession`] (`docs/FP_CONTRACT_WSP.md` §8.1).
+
+use super::super::mutate::check_wsp_supported;
+use super::super::ops::{dot_f64, norm_f64};
+use super::{TensorTarget, WeightEditSession};
+use crate::array::NodeIds;
+use crate::moe::Experts;
+use crate::nn::{FeedForward, Linear, LlamaModel, Mixer};
+use crate::{Error, Result};
+
+#[derive(Clone)]
+pub(super) struct ModelFingerprint {
+    node_ids: NodeIds,
+    pub(super) num_layers: usize,
+    pub(super) hidden_size: usize,
+    is_gemma4: bool,
+}
+
+impl ModelFingerprint {
+    pub(super) fn of(model: &LlamaModel) -> Self {
+        let mut arrays = Vec::new();
+        for blk in &model.layers {
+            if let Mixer::Attention(a) = &blk.mixer
+                && let Linear::Dense { w, .. } = &a.o
+            {
+                arrays.push(w);
+            }
+            match &blk.mlp {
+                FeedForward::Dense(mlp) => {
+                    if let Linear::Dense { w, .. } = &mlp.down {
+                        arrays.push(w);
+                    }
+                }
+                FeedForward::Moe(moe) => {
+                    if let Experts::Dense { w } = &moe.down {
+                        arrays.push(w);
+                    }
+                    if let Some(sh) = &moe.shared
+                        && let Linear::Dense { w, .. } = &sh.mlp.down
+                    {
+                        arrays.push(w);
+                    }
+                }
+            }
+        }
+        if let Some(g4) = &model.gemma4 {
+            for gl in &g4.layers {
+                if let Some(moe) = &gl.moe {
+                    if let Experts::Dense { w } = &moe.down_exps {
+                        arrays.push(w);
+                    }
+                    if let Some(s) = &moe.down_exps_scale {
+                        arrays.push(s);
+                    }
+                }
+            }
+        }
+        Self {
+            node_ids: NodeIds::of(arrays),
+            num_layers: model.layers.len(),
+            hidden_size: model.config.hidden_size,
+            is_gemma4: model.gemma4.is_some(),
+        }
+    }
+
+    pub(super) fn matches(&self, model: &LlamaModel) -> bool {
+        let cur = Self::of(model);
+        self.num_layers == cur.num_layers
+            && self.hidden_size == cur.hidden_size
+            && self.is_gemma4 == cur.is_gemma4
+            && self.node_ids == cur.node_ids
+    }
+}
+
+impl WeightEditSession {
+    pub(super) fn verify_model(&self, model: &LlamaModel) -> Result<()> {
+        check_wsp_supported(model)?;
+        if !self.fingerprint.matches(model) {
+            return Err(Error::InvalidArgument(
+                "WeightEditSession model fingerprint mismatch (model does not match session)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_basis_dim(&self, layer: usize, target: Option<TensorTarget>, len: usize) -> Result<()> {
+        if let Some(prot) = self.protected_ffn_basis.get(&layer) {
+            for b in prot {
+                if b.len() != len {
+                    return Err(Error::InvalidArgument(format!(
+                        "MGS direction length {len} != protected basis length {} at layer {layer}",
+                        b.len()
+                    )));
+                }
+            }
+        }
+        for (&(l, t), comm) in &self.committed_basis {
+            if l == layer && target.is_none_or(|want| want == t) {
+                for b in comm {
+                    if b.len() != len {
+                        return Err(Error::InvalidArgument(format!(
+                            "MGS direction length {len} != committed basis length {} at layer {layer}",
+                            b.len()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read-only view of the layer-level protected FFN orthonormal basis at `layer` (`&[]` if none).
+    pub fn protected_ffn_basis(&self, layer: usize) -> &[Vec<f64>] {
+        self.protected_ffn_basis.get(&layer).map_or(&[], Vec::as_slice)
+    }
+
+    /// Seed a layer-level protected control direction (e.g. `u_true_end`) at `(layer, FfnBlock)`
+    /// via two-pass Modified Gram-Schmidt. All [`TensorTarget`] candidates at `layer` inherit it.
+    ///
+    /// Validates `d_raw.len() == hidden_size` upfront and records `layer` in any open snapshot
+    /// frame so [`WeightEditSession::rollback`] unwinds seeded directions in strict LIFO order.
+    pub fn seed_protected_ffn_direction(&mut self, layer: usize, d_raw: &[f64]) -> Result<()> {
+        if layer >= self.fingerprint.num_layers {
+            return Err(Error::InvalidArgument(format!(
+                "layer {layer} out of range for model with {} layers",
+                self.fingerprint.num_layers
+            )));
+        }
+        let d_model = self.fingerprint.hidden_size;
+        if d_raw.len() != d_model {
+            return Err(Error::InvalidArgument(format!(
+                "seed_protected_ffn_direction: direction length {} != hidden_size {d_model}",
+                d_raw.len()
+            )));
+        }
+        self.check_basis_dim(layer, None, d_raw.len())?;
+        let raw_norm = norm_f64(d_raw);
+        if !raw_norm.is_finite() || raw_norm == 0.0 {
+            return Err(Error::InvalidArgument(
+                "seed_protected_ffn_direction: direction must be finite and non-zero".into(),
+            ));
+        }
+        let mut v = d_raw.to_vec();
+        if let Some(existing) = self.protected_ffn_basis.get(&layer) {
+            for _pass in 0..2 {
+                for b in existing {
+                    let c = dot_f64(&v, b);
+                    for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                        *vi -= c * bi;
+                    }
+                }
+            }
+        }
+        let perp_norm = norm_f64(&v);
+        let ratio = perp_norm / raw_norm;
+        if !ratio.is_finite() || ratio < self.collinearity_floor {
+            return Err(Error::InvalidArgument(format!(
+                "collinear with protected basis: residual_ratio = {ratio:.6} < floor {:.6}",
+                self.collinearity_floor
+            )));
+        }
+        for x in &mut v {
+            *x /= perp_norm;
+        }
+        self.protected_ffn_basis.entry(layer).or_default().push(v);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.protected_dirs_pushed.push(layer);
+        }
+        Ok(())
+    }
+
+    /// Read-only prospective two-pass Modified Gram-Schmidt projection of `d_raw` against both
+    /// layer-level protected directions and tensor-level committed directions. Never mutates
+    /// basis state, so grid searches over `alpha` never orthogonalize against earlier trials.
+    pub fn project_candidate(
+        &self,
+        layer: usize,
+        target: TensorTarget,
+        d_raw: &[f64],
+    ) -> Result<Vec<f64>> {
+        if layer >= self.fingerprint.num_layers {
+            return Err(Error::InvalidArgument(format!(
+                "layer {layer} out of range for model with {} layers",
+                self.fingerprint.num_layers
+            )));
+        }
+        self.check_basis_dim(layer, Some(target), d_raw.len())?;
+        let raw_norm = norm_f64(d_raw);
+        if !raw_norm.is_finite() || raw_norm == 0.0 {
+            return Err(Error::InvalidArgument(
+                "project_candidate: direction must be finite and non-zero".into(),
+            ));
+        }
+        let mut v = d_raw.to_vec();
+        for _pass in 0..2 {
+            if let Some(prot) = self.protected_ffn_basis.get(&layer) {
+                for b in prot {
+                    let c = dot_f64(&v, b);
+                    for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                        *vi -= c * bi;
+                    }
+                }
+            }
+            if let Some(comm) = self.committed_basis.get(&(layer, target)) {
+                for b in comm {
+                    let c = dot_f64(&v, b);
+                    for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                        *vi -= c * bi;
+                    }
+                }
+            }
+        }
+        let perp_norm = norm_f64(&v);
+        let ratio = perp_norm / raw_norm;
+        if !ratio.is_finite() || ratio < self.collinearity_floor {
+            return Err(Error::InvalidArgument(format!(
+                "collinear with basis: residual_ratio = {ratio:.6} < floor {:.6}",
+                self.collinearity_floor
+            )));
+        }
+        for x in &mut v {
+            *x /= perp_norm;
+        }
+        Ok(v)
+    }
+
+    /// Commit a winning unit direction to `(layer, target)`'s orthogonal basis (unwound in LIFO
+    /// order if the open snapshot frame rolls back).
+    pub fn commit_direction(
+        &mut self,
+        layer: usize,
+        target: TensorTarget,
+        d_raw: &[f64],
+    ) -> Result<Vec<f64>> {
+        let unit_perp = self.project_candidate(layer, target, d_raw)?;
+        self.committed_basis
+            .entry((layer, target))
+            .or_default()
+            .push(unit_perp.clone());
+        if let Some(frame) = self.frames.last_mut() {
+            frame.committed_dirs_pushed.push((layer, target));
+        }
+        Ok(unit_perp)
+    }
+}

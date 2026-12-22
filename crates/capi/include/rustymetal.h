@@ -431,6 +431,29 @@ rx_status_t rx_wsp_export_edits_json(
     size_t capacity,
     size_t *out_len
 );
+/* Seed a layer-level protected FFN control direction (`dir_f64` of length `hidden_size`,
+ * finite non-zero `double`s; `target_kind` must be `RX_WSP_TARGET_DENSE_MLP`) via two-pass
+ * Modified Gram-Schmidt. Consumes 0 forwards and does not bump the KV-cache epoch. When
+ * called inside an open `rx_wsp_snapshot` frame, `rx_wsp_rollback` and `rx_wsp_session_free`
+ * unwind seeded protected directions in strict LIFO order (`rx_wsp_commit` merges into the
+ * parent snapshot frame or retains at session level). */
+rx_status_t rx_wsp_seed_protected_direction(
+    rx_wsp_session_handle handle,
+    size_t layer,
+    rx_wsp_target_t target_kind,
+    const double *dir_f64,
+    size_t dir_len
+);
+/* Multiply a single Gemma 4 `router.per_expert_scale[expert]` entry in-place (`scale == 1.0f`
+ * is a raw-bit no-op; uniform scaling across all experts is refused), recording pre-op raw
+ * `uint32_t` bits in any open `rx_wsp_snapshot` frame for bit-exact LIFO rollback and bumping
+ * the model KV-cache epoch (0 forward budget consumed). */
+rx_status_t rx_wsp_scale_expert_scalar(
+    rx_wsp_session_handle handle,
+    size_t layer,
+    size_t expert,
+    float scale
+);
 
 #ifdef __cplusplus
 }
