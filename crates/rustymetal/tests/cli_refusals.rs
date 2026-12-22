@@ -442,3 +442,269 @@ fn wsp_auto_deloop_and_verify_quant_refuse_invalid_flags_before_model_load() {
     );
     assert_refused(&["wsp", "verify-quant", "--edits", ps], "--base-bf16 is required");
 }
+
+fn run_code(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rustymetal")).args(args).output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn write_raw_safetensors(path: &Path, entries: &[(&str, &str, &[usize], &[u8])]) {
+    let mut header = String::from("{");
+    let mut off = 0usize;
+    for (i, (name, dtype, shape, bytes)) in entries.iter().enumerate() {
+        if i > 0 {
+            header.push(',');
+        }
+        let end = off + bytes.len();
+        let sh: Vec<String> = shape.iter().map(usize::to_string).collect();
+        header.push_str(&format!(
+            "{name:?}:{{\"dtype\":{dtype:?},\"shape\":[{}],\"data_offsets\":[{off},{end}]}}",
+            sh.join(",")
+        ));
+        off = end;
+    }
+    header.push('}');
+    let mut h = header.into_bytes();
+    h.resize(h.len().div_ceil(8) * 8, b' ');
+    let mut file = (h.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(&h);
+    for (_, _, _, bytes) in entries {
+        file.extend_from_slice(bytes);
+    }
+    std::fs::write(path, file).unwrap();
+}
+
+#[test]
+fn prune_and_hf_to_gguf_cli_help_usage_and_refusals_e1_1_to_e1_10_and_sigbus() {
+    let work = TmpPath::dir("prune-cli-refusals", "root");
+
+    // Bare `rustymetal prune` prints help and exits 0; unknown sub exits 2 with exact usage string.
+    let (code, out, err) = run_code(&["prune"]);
+    assert_eq!(code, Some(0), "bare prune failed: {err}");
+    assert!(out.contains("strip-vision") && err.is_empty(), "out={out:?} err={err:?}");
+
+    let (code, out, err) = run_code(&["prune", "--help"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("strip-vision") && err.is_empty());
+
+    let (code, out, err) = run_code(&["hf-to-gguf", "--help"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("--text-only") && out.contains("--outtype") && err.is_empty());
+
+    for bad_sub in ["bogus", "reap-collect", "reap-slice", "width-ridge"] {
+        let (code, _, err) = run_code(&["prune", bad_sub]);
+        assert_eq!(code, Some(2), "prune {bad_sub}: {err}");
+        assert!(
+            err.contains("usage: prune strip-vision|reap-collect|reap-slice|width-ridge"),
+            "prune {bad_sub}: {err}"
+        );
+    }
+
+    for bad_strip in [
+        &["prune", "strip-vision"][..],
+        &["prune", "strip-vision", "--input", "/tmp/a"],
+        &["prune", "strip-vision", "--bogus"],
+    ] {
+        let (code, _, err) = run_code(bad_strip);
+        assert_eq!(code, Some(2), "{bad_strip:?}: {err}");
+        assert!(
+            err.contains("usage: prune strip-vision --input <hf-dir> --output <out-dir>"),
+            "{bad_strip:?}: {err}"
+        );
+    }
+
+    for bad_hf in [
+        &["hf-to-gguf"][..],
+        &["hf-to-gguf", "--input", "/tmp/a"],
+        &["hf-to-gguf", "--bogus"],
+    ] {
+        let (code, _, err) = run_code(bad_hf);
+        assert_eq!(code, Some(2), "{bad_hf:?}: {err}");
+        assert!(err.contains("usage: hf-to-gguf --input <hf-dir> --output <out.gguf>"), "{bad_hf:?}: {err}");
+    }
+
+    // E1.7: invalid --outtype (exit 1)
+    let out_gguf = work.join("out.gguf");
+    let (code, _, err) = run_code(&[
+        "hf-to-gguf",
+        "--input",
+        MISSING,
+        "--output",
+        out_gguf.to_str().unwrap(),
+        "--outtype",
+        "q4_k_m",
+    ]);
+    assert_eq!(code, Some(1), "E1.7 exit code: {err}");
+    assert!(
+        err.contains("hf-to-gguf: --outtype must be f16, bf16 or f32, got \"q4_k_m\""),
+        "E1.7 stderr: {err}"
+    );
+
+    // E1.8: --input is not a directory (file and nonexistent path, exit 1)
+    let regular_file = work.join("not_a_dir.bin");
+    std::fs::write(&regular_file, b"x").unwrap();
+    for bad_in in [regular_file.to_str().unwrap(), MISSING] {
+        let (code, _, err) = run_code(&[
+            "hf-to-gguf",
+            "--input",
+            bad_in,
+            "--output",
+            out_gguf.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(1), "E1.8 exit code for {bad_in}: {err}");
+        assert!(
+            err.contains(&format!("hf-to-gguf: --input {bad_in} is not a directory")),
+            "E1.8 stderr: {err}"
+        );
+    }
+
+    // SIGBUS guard on hf-to-gguf: output == input model.safetensors
+    let sigbus_dir = work.join("sigbus-model");
+    write_tiny_model(&sigbus_dir);
+    let in_shard = sigbus_dir.join("model.safetensors");
+    let shard_before = std::fs::read(&in_shard).unwrap();
+    let (code, _, err) = run_code(&[
+        "hf-to-gguf",
+        "--input",
+        sigbus_dir.to_str().unwrap(),
+        "--output",
+        in_shard.to_str().unwrap(),
+        "--pre",
+        "qwen2",
+    ]);
+    assert_eq!(code, Some(1), "SIGBUS exit code: {err}");
+    assert!(
+        err.contains(&format!("output {} is one of the input files", in_shard.display())),
+        "SIGBUS stderr: {err}"
+    );
+    assert_eq!(std::fs::read(&in_shard).unwrap(), shard_before, "input shard mutated");
+
+    // E1.1: output is the input directory
+    let (code, _, err) = run_code(&[
+        "prune",
+        "strip-vision",
+        "--input",
+        sigbus_dir.to_str().unwrap(),
+        "--output",
+        sigbus_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(1), "E1.1: {err}");
+    assert!(
+        err.contains(&format!("strip-vision: output {} is the input directory", sigbus_dir.display())),
+        "E1.1 stderr: {err}"
+    );
+
+    // E1.2: output already exists
+    let existing_out = work.join("already-here");
+    std::fs::create_dir_all(&existing_out).unwrap();
+    let (code, _, err) = run_code(&[
+        "prune",
+        "strip-vision",
+        "--input",
+        sigbus_dir.to_str().unwrap(),
+        "--output",
+        existing_out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(1), "E1.2: {err}");
+    assert!(
+        err.contains(&format!("strip-vision: output {} already exists", existing_out.display())),
+        "E1.2 stderr: {err}"
+    );
+
+    // E1.5: config.json has no text_config
+    let fresh_out = work.join("never-created");
+    let (code, _, err) = run_code(&[
+        "prune",
+        "strip-vision",
+        "--input",
+        sigbus_dir.to_str().unwrap(),
+        "--output",
+        fresh_out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(1), "E1.5: {err}");
+    assert!(err.contains("strip-vision: config.json has no text_config"), "E1.5 stderr: {err}");
+    assert!(!fresh_out.exists(), "E1.5 created output dir");
+
+    // E1.6: expected model.safetensors or model.safetensors.index.json in {input}
+    let no_st_dir = work.join("no-safetensors");
+    std::fs::create_dir_all(&no_st_dir).unwrap();
+    std::fs::write(no_st_dir.join("config.json"), r#"{"text_config":{"model_type":"qwen3"}}"#).unwrap();
+    let (code, _, err) = run_code(&[
+        "prune",
+        "strip-vision",
+        "--input",
+        no_st_dir.to_str().unwrap(),
+        "--output",
+        fresh_out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(1), "E1.6: {err}");
+    assert!(
+        err.contains(&format!(
+            "strip-vision: expected model.safetensors or model.safetensors.index.json in {}",
+            no_st_dir.display()
+        )),
+        "E1.6 stderr: {err}"
+    );
+
+    // Helper for E1.3, E1.4, E1.9, E1.10 CLI runs
+    let check_strip_err = |tag: &str, tensors: &[(&str, &str, &[usize], &[u8])], needle: &str| {
+        let d = work.join(tag);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.json"), r#"{"text_config":{"model_type":"qwen3"}}"#).unwrap();
+        write_raw_safetensors(&d.join("model.safetensors"), tensors);
+        let out_d = work.join(format!("{tag}-out"));
+        let (code, _, err) = run_code(&[
+            "prune",
+            "strip-vision",
+            "--input",
+            d.to_str().unwrap(),
+            "--output",
+            out_d.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(1), "{tag}: {err}");
+        assert!(err.contains(needle), "{tag}: expected {needle:?}, got {err:?}");
+        assert!(!out_d.exists(), "{tag}: output dir was created on error");
+    };
+
+    // E1.3: no tensors matched the multimodal skip list
+    check_strip_err(
+        "e1-3",
+        &[("model.embed_tokens.weight", "BF16", &[2, 2], &[0u8; 8])],
+        "strip-vision: no tensors matched the multimodal skip list",
+    );
+
+    // E1.4: protected tensor under a skip prefix
+    check_strip_err(
+        "e1-4",
+        &[
+            ("vision_tower.patch.weight", "BF16", &[2, 2], &[0u8; 8]),
+            ("vision_tower.per_layer_token_embd.weight", "BF16", &[2, 2], &[0u8; 8]),
+        ],
+        "strip-vision: refusing to strip protected tensor \"vision_tower.per_layer_token_embd.weight\"",
+    );
+
+    // E1.9: wrapper normalization collision
+    check_strip_err(
+        "e1-9",
+        &[
+            ("vision_tower.patch.weight", "BF16", &[2, 2], &[0u8; 8]),
+            ("model.embed_tokens.weight", "BF16", &[2, 2], &[0u8; 8]),
+            ("model.language_model.embed_tokens.weight", "BF16", &[2, 2], &[0u8; 8]),
+        ],
+        "strip-vision: tensor \"model.embed_tokens.weight\" collides after wrapper normalization",
+    );
+
+    // E1.10: leftover non-text tensor after normalization
+    check_strip_err(
+        "e1-10",
+        &[
+            ("vision_tower.patch.weight", "BF16", &[2, 2], &[0u8; 8]),
+            ("model.mm_projector.0.weight", "BF16", &[2, 2], &[0u8; 8]),
+        ],
+        "strip-vision: leftover non-text tensor \"model.mm_projector.0.weight\" after normalization; refusing to write",
+    );
+}

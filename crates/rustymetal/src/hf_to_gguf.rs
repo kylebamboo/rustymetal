@@ -112,6 +112,9 @@ impl HfArch {
 pub struct ConvertOptions {
     /// F32, F16 or BF16 for the matrices (`--outtype`).
     pub outtype: GgmlType,
+    /// Strip multimodal towers, promote `config.json` `text_config`, and unwrap `language_model`
+    /// wrapper prefixes (`--text-only`).
+    pub text_only: bool,
     /// `general.name` (`--model-name`; default: from the model card, `_name_or_path` or the
     /// directory name, as the converter derives it).
     pub name: Option<String>,
@@ -139,7 +142,7 @@ impl std::fmt::Debug for TensorHook {
 impl ConvertOptions {
     /// Convert to `outtype` with the converter's defaults.
     pub fn new(outtype: GgmlType) -> ConvertOptions {
-        ConvertOptions { outtype, name: None, pre_tokenizer: None, on_tensor: None }
+        ConvertOptions { outtype, text_only: false, name: None, pre_tokenizer: None, on_tensor: None }
     }
 }
 
@@ -444,12 +447,11 @@ pub fn lossless_outtype(dir: &Path) -> Result<GgmlType> {
     for p in shard_paths(dir)? {
         let st = SafeTensors::open(&p, Device::Cpu)?;
         for t in st.tensors().iter().filter(|t| {
-            !t.name.starts_with("model.visual.")
-                && !t.name.starts_with("visual.")
-                && !t.name.starts_with("mtp.")
-                && !t.name.starts_with("model.mtp.")
-                && !t.name.starts_with("model.language_model.mtp.")
-                && (t.shape.len() == 2 || (t.shape.len() == 3 && !t.name.ends_with(".conv1d.weight")))
+            crate::prune::strip_vision::normalize(&t.name).ok().flatten().is_some_and(|n| {
+                !n.starts_with("mtp.")
+                    && !n.starts_with("model.mtp.")
+                    && (t.shape.len() == 2 || (t.shape.len() == 3 && !n.ends_with(".conv1d.weight")))
+            })
         }) {
             dts.insert(t.dtype.clone());
         }

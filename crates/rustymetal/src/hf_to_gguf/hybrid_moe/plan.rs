@@ -5,9 +5,10 @@ use super::{ExtraConfig, TensorSource};
 use crate::gguf::GgmlType;
 use crate::hf_to_gguf::{HfArch, PlannedTensor, ferr, gguf_tensor_name, tensor_type, unsup};
 use crate::linear::LayerKind;
+use crate::prune::strip_vision;
 use crate::safetensors::{SafeTensors, TensorInfo};
-use crate::Result;
-use std::collections::BTreeMap;
+use crate::{Error, Result};
+use std::collections::{BTreeMap, HashSet};
 
 /// Plan all output GGUF tensors across `shards` for `arch`.
 pub(in crate::hf_to_gguf) fn plan_all_tensors(
@@ -17,8 +18,8 @@ pub(in crate::hf_to_gguf) fn plan_all_tensors(
     extra: &ExtraConfig,
     outtype: GgmlType,
 ) -> Result<(Vec<PlannedTensor>, Vec<TensorSource>, Option<usize>)> {
-    if !arch.is_hybrid() && !arch.is_moe() && !extra.is_cond_gen {
-        return plan_dense_tensors(shards, arch, layers, outtype);
+    if !arch.is_hybrid() && !arch.is_moe() {
+        return plan_dense_tensors(shards, arch, layers, outtype, extra.text_only);
     }
     let mut tensors = Vec::new();
     let mut sources = Vec::new();
@@ -45,12 +46,30 @@ pub(in crate::hf_to_gguf) fn plan_all_tensors(
         Ok(())
     };
 
+    let mut seen_norm: HashSet<String> = HashSet::new();
     for (si, st) in shards.iter().enumerate() {
         let mut infos: Vec<TensorInfo> = st.tensors().to_vec();
         infos.sort_by(|a, b| a.name.cmp(&b.name));
         for t in infos {
-            let Some(norm_hf) = normalize_hf_name(&t.name, arch, extra.is_cond_gen) else {
-                continue;
+            let norm_hf = if extra.text_only {
+                if t.name.ends_with(".attention.masked_bias") || t.name.ends_with(".attention.bias") {
+                    continue;
+                }
+                let Some(n) = strip_vision::normalize(&t.name)? else { continue };
+                if arch.is_hybrid() && (n.starts_with("mtp.") || n.starts_with("model.mtp.")) {
+                    continue;
+                }
+                if !seen_norm.insert(n.clone()) {
+                    return Err(Error::Format(format!(
+                        "strip-vision: tensor {n:?} collides after wrapper normalization"
+                    )));
+                }
+                n
+            } else {
+                let Some(n) = normalize_hf_name(&t.name, arch, extra.is_cond_gen) else {
+                    continue;
+                };
+                n
             };
             if !matches!(t.dtype.as_str(), "F16" | "BF16" | "F32") {
                 return Err(unsup(format!("tensor {:?} has dtype {}", t.name, t.dtype)));
@@ -416,14 +435,30 @@ fn plan_dense_tensors(
     arch: HfArch,
     layers: usize,
     outtype: GgmlType,
+    text_only: bool,
 ) -> Result<(Vec<PlannedTensor>, Vec<TensorSource>, Option<usize>)> {
     let mut tensors = Vec::new();
     let mut sources = Vec::new();
+    let mut seen_norm: HashSet<String> = HashSet::new();
     for (si, st) in shards.iter().enumerate() {
         let mut infos: Vec<TensorInfo> = st.tensors().to_vec();
         infos.sort_by(|a, b| a.name.cmp(&b.name));
         for t in infos {
-            let Some(name) = gguf_tensor_name(&t.name, arch, layers)? else { continue };
+            let norm_hf = if text_only {
+                if t.name.ends_with(".attention.masked_bias") || t.name.ends_with(".attention.bias") {
+                    continue;
+                }
+                let Some(n) = strip_vision::normalize(&t.name)? else { continue };
+                if !seen_norm.insert(n.clone()) {
+                    return Err(Error::Format(format!(
+                        "strip-vision: tensor {n:?} collides after wrapper normalization"
+                    )));
+                }
+                n
+            } else {
+                t.name.clone()
+            };
+            let Some(name) = gguf_tensor_name(&norm_hf, arch, layers)? else { continue };
             if !matches!(t.dtype.as_str(), "F16" | "BF16" | "F32") {
                 return Err(unsup(format!("tensor {:?} has dtype {}", t.name, t.dtype)));
             }
@@ -436,7 +471,14 @@ fn plan_dense_tensors(
             tensors.push(PlannedTensor { hf_name: t.name, name, dims, src_dtype: t.dtype, ty });
         }
     }
-    let dummy = ExtraConfig { is_cond_gen: false, hybrid: None, full_attn_interval: 0, mrope_sections: [0; 4], moe: None };
+    let dummy = ExtraConfig {
+        is_cond_gen: false,
+        text_only,
+        hybrid: None,
+        full_attn_interval: 0,
+        mrope_sections: [0; 4],
+        moe: None,
+    };
     check_layer_completeness(&tensors, arch, layers, &dummy)?;
     Ok((tensors, sources, None))
 }

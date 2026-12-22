@@ -37,7 +37,7 @@ impl Conversion {
         if super::mistral4::is_mistral4(&raw_cfg) {
             return super::mistral4::plan(dir, opts, &raw_cfg);
         }
-        let (arch, extra, cfg) = prepare_config(&raw_cfg)?;
+        let (arch, extra, cfg) = prepare_config(&raw_cfg, opts.text_only)?;
         if arch == HfArch::Qwen3 {
             let readme = std::fs::read_to_string(dir.join("README.md")).unwrap_or_default().to_lowercase();
             let dname = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();

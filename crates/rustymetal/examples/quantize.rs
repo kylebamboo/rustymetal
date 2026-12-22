@@ -138,13 +138,13 @@ pub fn run_cli(raw_args: Vec<String>) {
             if opts.imatrix.is_some() {
                 fail("--imatrix needs a quantised --type");
             }
-            let plan = convert_hf_dir(&input, &output, &ConvertOptions { outtype, name, pre_tokenizer: pre, on_tensor: None }).unwrap_or_else(|e| fail_run(e));
+            let plan = convert_hf_dir(&input, &output, &ConvertOptions { outtype, text_only: false, name, pre_tokenizer: pre, on_tensor: None }).unwrap_or_else(|e| fail_run(e));
             println!("converted {} tensors from {} ({}) in {:.1} s", plan.len(), input.display(), outtype.name(), t0.elapsed().as_secs_f64());
             return;
         }
         let qt = QuantType::parse(&ty).unwrap_or_else(|| usage());
         let outtype = lossless_outtype(&input).unwrap_or_else(|e| fail(e));
-        let src = HfSource::open(&input, &ConvertOptions { outtype, name, pre_tokenizer: pre, on_tensor: None }).unwrap_or_else(|e| fail(e));
+        let src = HfSource::open(&input, &ConvertOptions { outtype, text_only: false, name, pre_tokenizer: pre, on_tensor: None }).unwrap_or_else(|e| fail(e));
         println!("converting {} ({}) while quantising", input.display(), outtype.name());
         report(quantize(&src, &output, qt, &opts).unwrap_or_else(|e| fail_run(e)), t0);
         return;

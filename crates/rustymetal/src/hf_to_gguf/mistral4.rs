@@ -9,28 +9,16 @@ use super::hybrid_moe::TensorSource;
 use super::{ConvertOptions, Conversion, HfArch, PlannedTensor, ferr, metadata, sampling_metadata, shard_paths, tensor_type, unsup};
 use crate::gguf::{GgmlType, Value};
 use crate::json::Json;
+use crate::prune::strip_vision;
 use crate::safetensors::SafeTensors;
-use crate::{Device, Result};
+use crate::{Device, Error, Result};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Whether `root` (a `config.json`) is a Mistral Small 4 checkpoint.
 pub(super) fn is_mistral4(root: &Json) -> bool {
     let mt = |j: &Json| j.get("model_type").and_then(Json::as_str) == Some("mistral4");
     mt(root) || root.get("text_config").is_some_and(mt) || root.get("architectures").and_then(Json::as_array).and_then(|a| a.first()).and_then(Json::as_str) == Some("Mistral4ForCausalLM")
-}
-
-/// The text-only tensor name (`model.layers.N...`, `model.embed_tokens...`, `lm_head...`) of a
-/// checkpoint tensor, `None` for the vision tower, the projector and rotary buffers.
-fn normalize(name: &str) -> Option<String> {
-    const SKIP: [&str; 4] = ["vision_tower.", "multi_modal_projector.", "model.vision_tower.", "model.multi_modal_projector."];
-    if SKIP.iter().any(|p| name.starts_with(p)) || name.ends_with(".rotary_emb.inv_freq") {
-        return None;
-    }
-    Some(if let Some(r) = name.strip_prefix("model.language_model.") {
-        format!("model.{r}")
-    } else {
-        name.strip_prefix("language_model.").unwrap_or(name).to_string()
-    })
 }
 
 fn gguf_name(hf: &str, layers: usize) -> Result<String> {
@@ -113,6 +101,7 @@ pub(super) fn plan(dir: &Path, opts: &ConvertOptions, root: &Json) -> Result<Con
     let shards: Vec<SafeTensors> = shard_paths(dir)?.iter().map(|p| SafeTensors::open(p, Device::Cpu)).collect::<Result<_>>()?;
     let mut tensors: Vec<PlannedTensor> = Vec::new();
     let mut sources: Vec<TensorSource> = Vec::new();
+    let mut seen_norm: HashSet<String> = HashSet::new();
     let mut push = |hf_name: &str, name: String, dims: Vec<usize>, dtype: &str, src: TensorSource| {
         let ty = tensor_type(&name, dims.len(), opts.outtype);
         tensors.push(PlannedTensor { hf_name: hf_name.to_string(), name, dims, src_dtype: dtype.to_string(), ty });
@@ -122,7 +111,12 @@ pub(super) fn plan(dir: &Path, opts: &ConvertOptions, root: &Json) -> Result<Con
         let mut infos = st.tensors().to_vec();
         infos.sort_by(|a, b| a.name.cmp(&b.name));
         for t in infos {
-            let Some(n) = normalize(&t.name) else { continue };
+            let Some(n) = strip_vision::normalize(&t.name)? else { continue };
+            if opts.text_only && !seen_norm.insert(n.clone()) {
+                return Err(Error::Format(format!(
+                    "strip-vision: tensor {n:?} collides after wrapper normalization"
+                )));
+            }
             if !matches!(t.dtype.as_str(), "F16" | "BF16" | "F32") {
                 return Err(unsup(format!("tensor {:?} has dtype {}", t.name, t.dtype)));
             }

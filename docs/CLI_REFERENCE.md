@@ -285,3 +285,57 @@ Weight-space patching (`rustymetal wsp auto-deloop`, `rustymetal wsp verify-quan
 - **Zero-dependency C11 ABI & Python `ctypes` bindings (`crates/capi`, [capi.md](capi.md)):** Build `librustymetal_capi` via `cargo build --release -p rustymetal-capi`, include `crates/capi/include/rustymetal.h` from C11/C++17, or run with `PYTHONPATH=crates/capi/python` in Python 3 (`rx.Array`, `rx.Tokenizer`, `rx.LlamaModel`, `rx.KvCache`, `rx.BertModel`).
 
 ---
+
+## 8. Structural model pruning & text-only HF -> GGUF export (`rustymetal prune` & `rustymetal hf-to-gguf`)
+
+### 8.1 `rustymetal hf-to-gguf` CLI reference
+
+Thin unquantised Hugging Face Safetensors -> GGUF converter (`f16`, `bf16`, or `f32`) with optional `--text-only` multimodal tower stripping and `language_model` wrapper unwrapping:
+
+```sh
+rustymetal hf-to-gguf --input <hf-dir> --output <out.gguf> [--outtype f16|bf16|f32] [--text-only] [--name NAME] [--pre llama-bpe|qwen2|qwen35|deepseek-r1-qwen|pixtral]
+```
+
+| Parameter | Default | Accepted Values | Rust API Equivalent | Guidance |
+|---|---|---|---|---|
+| `--input <hf-dir>` | *(required)* | HF Safetensors directory | `dir` in `hf_to_gguf::convert_hf_dir` | Directory holding `config.json`, `tokenizer.json`, and `model.safetensors` or `model.safetensors.index.json` + shards. Refuses non-directory paths (`E1.8`). |
+| `--output <out.gguf>` | *(required)* | `.gguf` file path | `output` in `hf_to_gguf::convert_hf_dir` | Written via `ReplacingFile` + `InterruptScope`; refuses overwriting any input shard/file (SIGBUS guard). |
+| `--outtype <TYPE>` | `f16` | `f16`, `bf16`, `f32` | `ConvertOptions.outtype` | Matrix output dtype (`1-D` tensors and `*_norm.weight` stay `F32` per reference converter rules). Invalid types exit `1` (`E1.7`). |
+| `--text-only` | Off (`false`) | Flag | `ConvertOptions.text_only` | Drops multimodal towers (`strip_vision::normalize`), promotes `config.json` `text_config` (preserving `tie_word_embeddings`), and unwraps `language_model` prefixes in one streaming pass. |
+| `--name <NAME>` | Derived | UTF-8 string | `ConvertOptions.name` | Overrides `general.name` in GGUF metadata. |
+| `--pre <PRE>` | Fingerprinted | `llama-bpe`, `qwen2`, `qwen35`, `deepseek-r1-qwen`, `pixtral` | `ConvertOptions.pre_tokenizer` | Fallback `tokenizer.ggml.pre` label when a custom BPE regex fingerprint is not in the reference hash table. |
+
+### 8.2 `rustymetal prune` & `rustymetal prune strip-vision` CLI reference
+
+`rustymetal prune` groups deterministic structural pruning operations (`rustymetal prune` prints subcommand help and exits `0`; an unknown subcommand prints `usage: prune strip-vision|reap-collect|reap-slice|width-ridge` and exits `2`).
+
+```sh
+rustymetal prune strip-vision --input <hf-dir> --output <out-dir>
+```
+
+- **Pure raw-byte zero-copy streaming (`rustymetal::prune::safetensors_stream`):** Streams kept tensor payloads directly from read-only `FileImage::slice` views into `ReplacingFile` `.partial` shards (`1 MiB` `BufWriter`, zero FP arithmetic, zero `safetensors::save` full-shard buffering, zero Metal allocations) and releases mapped pages after each tensor (`FileImage::release`). Commits all shards first, copies non-safetensors sidecar files verbatim, and commits pruned `model.safetensors.index.json` and promoted `config.json` last.
+- **Exact skip rules & wrapper unwrapping (`rustymetal::prune::strip_vision`):**
+  - **Protected-first (`E1.4`):** Never strips PLE weights (`per_layer_token_embd.weight|.scale`, `blk.*.ple_*`, `embed_tokens_per_layer.weight`, `per_layer_model_projection.weight`, `per_layer_projection.*`, `per_layer_input.*`). `embed_tokens.weight` and `lm_head.weight` are copied byte-identically, preserving `vocab_size` and `<image>` / `<audio>` token IDs.
+  - **Exact multimodal skip list:** Strips prefixes `vision_tower.`, `vision_model.`, `visual.`, `audio_tower.`, `multi_modal_projector.`, `embed_vision.`, `embed_audio.` (plus `model.`-prefixed variants) and non-persistent suffix `.rotary_emb.inv_freq`. Refuses checkpoints where zero tensors match the multimodal skip prefixes (`E1.3`).
+  - **Unwrap & collision / residual checks:** Unwraps `model.language_model.X -> model.X`, `language_model.model.X -> model.X`, `language_model.lm_head.X -> lm_head.X`, and `language_model.X -> X`, failing closed on duplicate normalized names (`E1.9`) or leftover `vision_` / `visual.` / `audio_` / `multi_modal_` / `mm_projector` prefixes (`E1.10`). Refuses in-place (`E1.1`) or pre-existing (`E1.2`) `--output` directories, missing `text_config` (`E1.5`), and directories without `model.safetensors` or `model.safetensors.index.json` (`E1.6`).
+
+```rust
+use rustymetal::gguf::GgmlType;
+use rustymetal::hf_to_gguf::{ConvertOptions, convert_hf_dir};
+use rustymetal::prune::strip_vision::{StripVisionOptions, strip_vision_dir};
+use std::path::Path;
+
+// 1. Standalone multimodal -> text-only HF Safetensors directory
+let report = strip_vision_dir(
+    Path::new("./Gemma-4-26B-A4B-it"),
+    Path::new("./Gemma-4-26B-A4B-it-text"),
+    &StripVisionOptions::default(),
+)?;
+
+// 2. Direct one-step multimodal HF directory -> text-only BF16 GGUF
+let mut opts = ConvertOptions::new(GgmlType::BF16);
+opts.text_only = true;
+convert_hf_dir(Path::new("./Mistral-Small-4"), Path::new("./mistral4-bf16.gguf"), &opts)?;
+```
+
+---
