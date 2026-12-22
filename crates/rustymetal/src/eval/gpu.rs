@@ -531,6 +531,12 @@ pub(super) fn encode_gpu(
         Prim::FastNormAddNorm { eps1_bits, eps2_bits } => {
             dispatches = super::fast_norm::encode_norm_add_norm_gpu(ctx, enc, (eps1_bits, eps2_bits), node, inputs, ins, out)?;
         }
+        Prim::FastMoeCombineRmsNorm { eps_bits } => {
+            dispatches = super::fast_norm::encode_moe_combine_rms_norm_gpu(ctx, enc, eps_bits, node, inputs, ins, out)?;
+        }
+        Prim::FastGemma4PostAttnNorms { eps1_bits, eps2_bits } => {
+            dispatches = super::fast_norm::encode_gemma4_post_attn_norms_gpu(ctx, enc, (eps1_bits, eps2_bits), node, inputs, ins, out)?;
+        }
         Prim::FastShortConv { k, h_kv, scale_bits } => {
             dispatches = super::fast_attn::encode_shortconv_gpu(ctx, enc, (k, h_kv, scale_bits), node, inputs, ins, out)?;
         }

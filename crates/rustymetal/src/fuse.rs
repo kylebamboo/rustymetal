@@ -53,7 +53,7 @@ fn alias_view_of(a: &Array, prim: Prim, inputs: &[Array]) -> bool {
         return false;
     }
     let Some(src) = inputs.first() else { return false };
-    prim == Prim::View && src.device() == a.device() && src.size() == a.size() && src.offset() == 0 && row_major(a) && row_major(src) && src.ndim() <= MAX_DIMS
+    prim == Prim::View && src.dtype() == a.dtype() && src.device() == a.device() && src.size() == a.size() && src.offset() == 0 && row_major(a) && row_major(src) && src.ndim() <= MAX_DIMS
 }
 
 fn fusible_prim(a: &Array, prim: Prim) -> bool {

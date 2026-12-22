@@ -103,8 +103,44 @@ pub(super) fn try_encode_bucketed(
     }
 }
 
+/// Static eligibility predicate for the pair-interleaved Q4_0 MoE decode kernels
+/// (`t1_moe_gguf_q40_{qmv,act}_nr2_sg{2,4}_<dt>`, `msl/fast/moe_q40_t1.metal`):
+/// `fmt == Q4_0`, unbucketed `rows < 32`, `K % 32 == 0`, non-OAI (`aux <= 1`), and 16-byte-aligned
+/// contiguous activation rows (`vec<T, 4>` loads). Falls back deterministically to generic
+/// `t1_moe_gguf_qmv[_act]` otherwise.
+fn use_moe_q40_il(fmt: reference::gguf::GgufFormat, p: &GatherParams, k: usize, rows: usize) -> bool {
+    fmt == reference::gguf::GgufFormat::Q4_0
+        && rows < super::FAST_GATHER_BUCKET_MIN_ROWS
+        && k.is_multiple_of(32)
+        && p.aux <= 1
+        && p.x_cs == 1
+        && p.x_off % 4 == 0
+        && (p.t <= 1 || p.x_ts % 4 == 0)
+        && (p.kk <= 1 || p.x_js % 4 == 0)
+}
+
+/// Profile-label predicate mirroring [`use_moe_q40_il`] for `Prim::FastGatherGgufMatmul(Q4_0)` and
+/// `Prim::FastGatherGgufAct { fmt: Q4_0, .. }`.
+pub(crate) fn is_moe_q40_decode(ctx: &kernels::Context, x: &Array, w: &Array) -> bool {
+    if !ctx.caps.simdgroup_f16_f32 || x.ndim() != 3 || w.ndim() < 1 {
+        return false;
+    }
+    let (t, kk, k) = (x.shape()[0], x.shape()[1], x.shape()[2]);
+    let rows = t * kk;
+    let e = w.shape()[0];
+    let st = x.strides();
+    !super::use_fast_bucketed_moe(rows, e)
+        && rows < super::FAST_GATHER_BUCKET_MIN_ROWS
+        && k > 0
+        && k.is_multiple_of(32)
+        && st[2] == 1
+        && x.offset().is_multiple_of(4)
+        && (t <= 1 || st[0] % 4 == 0)
+        && (kk <= 1 || st[1] % 4 == 0)
+}
+
 /// Encode `Prim::FastGatherGgufMatmul(fmt)` decode rows (`rows < FAST_GATHER_BUCKET_MIN_ROWS`)
-/// with the T1 coalesced K-parallel `t1_moe_gguf_qmv` kernel (`0` SRAM, `0` TG barriers).
+/// with `t1_moe_gguf_q40_qmv` (interleaved Q4_0) or generic `t1_moe_gguf_qmv` (`0` SRAM, `0` TG barriers).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_encode_qmv(
     ctx: &kernels::Context,
@@ -122,7 +158,11 @@ pub(super) fn try_encode_qmv(
     if !ctx.caps.simdgroup_f16_f32 || !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
         return Ok(false);
     }
-    let kname = format!("t1_moe_gguf_qmv_{}_{}", fmt.name(), dt.name());
+    let (kname, cols, tg_threads) = if use_moe_q40_il(fmt, p, k, rows) {
+        (format!("t1_moe_gguf_q40_qmv_nr2_sg2_{}", dt.name()), 4usize, 64usize)
+    } else {
+        (format!("t1_moe_gguf_qmv_{}_{}", fmt.name(), dt.name()), 8usize, 128usize)
+    };
     enc.set_pipeline(&*ctx.pipeline(&kname)?);
     enc.set_buffer(0, ins[0].buffer(), 0);
     for j in 2..4 {
@@ -132,7 +172,7 @@ pub(super) fn try_encode_qmv(
     enc.set_buffer(4, out.buffer(), 0);
     enc.set_bytes(5, &p.to_bytes());
     enc.set_buffer(6, ins[1].buffer(), 0);
-    enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(8), rows, 1), MTLSize::x(128));
+    enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(cols), rows, 1), MTLSize::x(tg_threads));
     Ok(true)
 }
 
@@ -212,6 +252,19 @@ pub(super) fn try_encode_act(
         enc.set_buffer(9, ins[0].buffer(), 0);
         dispatch_bucketed(enc, sc, ind_off, gx, n.div_ceil(8), max_items, 128);
         return Ok(Some(built + 1));
+    }
+    if use_moe_q40_il(fmt, p, k, rows) {
+        let kname = format!("t1_moe_gguf_q40_act_nr2_sg4_{}", dt.name());
+        enc.set_pipeline(&*ctx.pipeline(&kname)?);
+        enc.set_buffer(0, ins[0].buffer(), 0);
+        for (slot, j) in [(1, 2), (2, 3), (3, 4), (4, 5)] {
+            enc.set_buffer(slot, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+        }
+        enc.set_buffer(5, out.buffer(), 0);
+        enc.set_bytes(6, &p.to_bytes());
+        enc.set_buffer(7, ins[1].buffer(), 0);
+        enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(8), rows, 1), MTLSize::x(128));
+        return Ok(Some(1));
     }
     let kname = format!("t1_moe_gguf_qmv_act_{}_{}", fmt.name(), dt.name());
     enc.set_pipeline(&*ctx.pipeline(&kname)?);
@@ -327,7 +380,11 @@ pub(super) fn encode_qmv_bias(
         dispatch_bucketed(enc, sc, ind_off, gx, n.div_ceil(8), max_items, 128);
         return Ok(built + 1);
     }
-    let kname = format!("t1_moe_gguf_qmv_{}_{}", fmt.name(), dt.name());
+    let (kname, cols, tg_threads) = if use_moe_q40_il(fmt, p, k, rows) {
+        (format!("t1_moe_gguf_q40_qmv_nr2_sg2_{}", dt.name()), 4usize, 64usize)
+    } else {
+        (format!("t1_moe_gguf_qmv_{}_{}", fmt.name(), dt.name()), 8usize, 128usize)
+    };
     enc.set_pipeline(&*ctx.pipeline(&kname)?);
     enc.set_buffer(0, ins[0].buffer(), 0);
     for j in 2..4 {
@@ -337,6 +394,6 @@ pub(super) fn encode_qmv_bias(
     enc.set_buffer(4, out.buffer(), 0);
     enc.set_bytes(5, &p.to_bytes());
     enc.set_buffer(6, ins[1].buffer(), 0);
-    enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(8), rows, 1), MTLSize::x(128));
+    enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(cols), rows, 1), MTLSize::x(tg_threads));
     Ok(1)
 }

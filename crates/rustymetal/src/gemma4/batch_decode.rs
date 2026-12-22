@@ -10,11 +10,12 @@
 //! adapter (shared by every slot of the call) adapts `q/k/v/o` and the dense MLP as in the
 //! single-slot forward.
 
-use super::{Gemma4Extra, geglu, run_gemma4_moe};
+use super::{Gemma4Extra, Gemma4LayerExtra, Gemma4MoeBranch, geglu};
 use crate::kvcache::KvCache;
 use crate::llama4::scaled_tables_with_freqs;
-use crate::nn::{FeedForward, LlamaModel, Mixer};
-use crate::{Array, BinaryOp, Dtype, Error, Result};
+use crate::moe::{Experts, combine, route};
+use crate::nn::{FeedForward, LlamaModel, Mixer, RmsNorm};
+use crate::{Array, BinaryOp, Device, Dtype, Error, MatmulImpl, Result};
 
 struct Gemma4SlotSpan {
     lo: usize,
@@ -242,13 +243,21 @@ pub(crate) fn forward_batch_tokens_selected(
             Array::try_concatenate(&o_refs, 1)?
         };
         let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
-        let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
+        let (u, h_mlp, moe_norms) = post_attn_norms(
+            model,
+            gl,
+            &layer.post_attn_norm,
+            &yo,
+            &x,
+            c.rms_norm_eps,
+            g4.config.num_experts_per_tok,
+            false,
+        )?;
 
         // Batched dense GeGLU branch (Block.mlp)
         let FeedForward::Dense(mlp) = &layer.mlp else {
             return Err(Error::Internal("Gemma 4 Block.mlp must be Dense".into()));
         };
-        let h_mlp = layer.post_attn_norm.forward(&u)?;
         let act_mlp = if lora(M::Gate).is_none()
             && lora(M::Up).is_none()
             && let Some(fused) = mlp.gate_up.try_fast_gguf_act(&h_mlp, true, mm)?
@@ -268,9 +277,10 @@ pub(crate) fn forward_batch_tokens_selected(
             None => gl.post_ffn_norm.forward(&yd_mlp)?,
             Some(moe) => {
                 let y1 = moe.post_ffw_norm_1.forward(&yd_mlp)?;
-                let y2 = run_gemma4_moe(
+                let y2 = run_gemma4_moe_mode(
                     moe, &u, m_tot, c.hidden_size, c.rms_norm_eps,
                     g4.config.num_experts_per_tok, &unit_d_f32, &inv_sqrt_d, mm,
+                    moe_norms, fast,
                 )?;
                 gl.post_ffn_norm.forward(&add(&y1, &y2)?)?
             }
@@ -319,4 +329,213 @@ pub(crate) fn forward_batch_tokens_selected(
         ca.commit(kv, vec![None; n], sl.m);
     }
     Ok(logits)
+}
+
+pub(crate) type PostAttnNorms = (Array, Array, Option<(Array, Array)>);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_attn_norms(
+    model: &LlamaModel,
+    gl: &Gemma4LayerExtra,
+    layer_post_attn_norm: &RmsNorm,
+    yo: &Array,
+    x: &Array,
+    rms_norm_eps: f32,
+    top_k: usize,
+    pre_mlp: bool,
+) -> Result<PostAttnNorms> {
+    if !pre_mlp && model.exec_mode == crate::ExecMode::Fast {
+        if let Some(moe) = &gl.moe {
+            let d = yo.shape().last().copied().unwrap_or(0);
+            let rows = yo.size().checked_div(d).unwrap_or(0);
+            let wt = gl.post_attn_norm.weight.dtype();
+            let can_fuse = d > 0
+                && d <= 4096
+                && rows > 0
+                && rows <= crate::array::FAST_NORM_PAIR_MAX_ROWS
+                && top_k > 0
+                && top_k <= 16
+                && yo.device() == Device::Gpu
+                && crate::eval::fast_norm::fast_fusion_caps().1
+                && layer_post_attn_norm.eps.to_bits() == rms_norm_eps.to_bits()
+                && moe.pre_ffw_norm_2.eps.to_bits() == rms_norm_eps.to_bits()
+                && x.shape() == yo.shape()
+                && x.dtype() == yo.dtype()
+                && x.device() == yo.device()
+                && [&gl.post_attn_norm.weight, &layer_post_attn_norm.weight, &moe.pre_ffw_norm_2.weight]
+                    .iter()
+                    .all(|w| w.shape() == [d] && w.dtype() == wt && w.device() == yo.device())
+                && (wt == yo.dtype() || wt == Dtype::F32)
+                && moe.router_scale.shape() == [d]
+                && moe.router_scale.dtype() == Dtype::F32
+                && moe.router_scale.device() == yo.device();
+            if can_fuse {
+                let (u, h_mlp, h2, r_in) = yo.try_fast_gemma4_post_attn_norms(
+                    &gl.post_attn_norm.weight,
+                    x,
+                    &layer_post_attn_norm.weight,
+                    &moe.pre_ffw_norm_2.weight,
+                    &moe.router_scale,
+                    gl.post_attn_norm.eps,
+                    rms_norm_eps,
+                )?;
+                return Ok((u, h_mlp, Some((h2, r_in))));
+            }
+        } else if let Some((u, h_mlp)) = crate::muse::norm_pair(model, yo, &gl.post_attn_norm, x, layer_post_attn_norm)? {
+            return Ok((u, h_mlp, None));
+        }
+    }
+    let u = x.try_binary(&gl.post_attn_norm.forward(yo)?, BinaryOp::Add)?;
+    let h_mlp = layer_post_attn_norm.forward(&u)?;
+    Ok((u, h_mlp, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_gemma4_moe_pre_down(
+    moe: &Gemma4MoeBranch,
+    u: &Array,
+    rows: usize,
+    d: usize,
+    eps: f32,
+    top_k: usize,
+    unit_d_f32: &Array,
+    inv_sqrt_d: &Array,
+    mm: MatmulImpl,
+) -> Result<(Array, Array, Array)> {
+    run_gemma4_moe_pre_down_with(moe, u, rows, d, eps, top_k, unit_d_f32, inv_sqrt_d, mm, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gemma4_moe_pre_down_with(
+    moe: &Gemma4MoeBranch,
+    u: &Array,
+    rows: usize,
+    d: usize,
+    eps: f32,
+    top_k: usize,
+    unit_d_f32: &Array,
+    inv_sqrt_d: &Array,
+    mm: MatmulImpl,
+    pre_norms: Option<(Array, Array)>,
+) -> Result<(Array, Array, Array)> {
+    let dt = u.dtype();
+    let (h2, r_in) = match pre_norms {
+        Some(pair) => pair,
+        None => {
+            let u2 = u.try_reshape(&[rows, d])?;
+            let r_in = u2
+                .try_astype(Dtype::F32)?
+                .try_rms_norm(unit_d_f32, eps)?
+                .try_binary(inv_sqrt_d, BinaryOp::Mul)?
+                .try_binary(&moe.router_scale, BinaryOp::Mul)?;
+            (moe.pre_ffw_norm_2.forward(&u2)?, r_in)
+        }
+    };
+    let logits = moe.router.forward_with(&r_in, mm)?;
+    let (idx, w_route) = route(&logits, top_k, true, dt)?;
+    let h2 = h2.try_reshape(&[rows, 1, d])?.try_broadcast_to(&[rows, top_k, d])?;
+    let a_exp = match (&moe.gate_exps, &moe.up_exps) {
+        (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => h2.try_gather_gguf_geglu(&idx, g, u, mm)?,
+        _ => {
+            let g_exp = moe.gate_exps.forward_with(&h2, &idx, mm)?;
+            let u_exp = moe.up_exps.forward_with(&h2, &idx, mm)?;
+            geglu(&g_exp, &u_exp)?
+        }
+    };
+    Ok((idx, w_route, a_exp))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_gemma4_moe_down(
+    moe: &Gemma4MoeBranch,
+    u: &Array,
+    idx: &Array,
+    w_route: &Array,
+    a_exp: &Array,
+    rows: usize,
+    top_k: usize,
+    mm: MatmulImpl,
+) -> Result<Array> {
+    finish_gemma4_moe_down_with(moe, u, idx, w_route, a_exp, rows, top_k, mm, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_gemma4_moe_down_with(
+    moe: &Gemma4MoeBranch,
+    u: &Array,
+    idx: &Array,
+    w_route: &Array,
+    a_exp: &Array,
+    rows: usize,
+    top_k: usize,
+    mm: MatmulImpl,
+    fast: bool,
+) -> Result<Array> {
+    let dt = u.dtype();
+    let mut d_exp = moe.down_exps.forward_with(a_exp, idx, mm)?;
+    let d = d_exp.shape()[2];
+    let wt = moe.post_ffw_norm_2.weight.dtype();
+    if fast
+        && d_exp.device() == Device::Gpu
+        && crate::eval::fast_norm::fast_fusion_caps().1
+        && rows <= crate::array::FAST_NORM_PAIR_MAX_ROWS
+        && d <= 4096
+        && top_k <= 16
+        && moe.post_ffw_norm_2.weight.shape() == [d]
+        && (wt == dt || wt == Dtype::F32)
+        && moe.post_ffw_norm_2.weight.device() == d_exp.device()
+        && moe.down_exps_scale.as_ref().is_none_or(|ds| {
+            ds.ndim() == 1 && ds.size() > 0 && ds.dtype() == Dtype::F32 && ds.device() == d_exp.device()
+        })
+    {
+        return d_exp
+            .try_fast_moe_combine_rms_norm(
+                w_route,
+                idx,
+                &moe.post_ffw_norm_2.weight,
+                moe.down_exps_scale.as_ref(),
+                moe.post_ffw_norm_2.eps,
+            )?
+            .try_reshape(u.shape());
+    }
+    if let Some(ds) = &moe.down_exps_scale {
+        let idx_flat = idx.try_reshape(&[rows * top_k])?;
+        let s_exp = ds.try_reshape(&[ds.size(), 1])?.try_take_rows(&idx_flat)?.try_reshape(&[rows, top_k, 1])?;
+        d_exp = d_exp.try_astype(Dtype::F32)?.try_binary(&s_exp, BinaryOp::Mul)?.try_astype(dt)?;
+    }
+    let combined = combine(w_route, &d_exp)?;
+    moe.post_ffw_norm_2.forward(&combined)?.try_reshape(u.shape())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_gemma4_moe(
+    moe: &Gemma4MoeBranch,
+    u: &Array,
+    rows: usize,
+    d: usize,
+    eps: f32,
+    top_k: usize,
+    unit_d_f32: &Array,
+    inv_sqrt_d: &Array,
+    mm: MatmulImpl,
+) -> Result<Array> {
+    run_gemma4_moe_mode(moe, u, rows, d, eps, top_k, unit_d_f32, inv_sqrt_d, mm, None, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_gemma4_moe_mode(
+    moe: &Gemma4MoeBranch,
+    u: &Array,
+    rows: usize,
+    d: usize,
+    eps: f32,
+    top_k: usize,
+    unit_d_f32: &Array,
+    inv_sqrt_d: &Array,
+    mm: MatmulImpl,
+    pre_norms: Option<(Array, Array)>,
+    fast: bool,
+) -> Result<Array> {
+    let (idx, w_route, a_exp) = run_gemma4_moe_pre_down_with(moe, u, rows, d, eps, top_k, unit_d_f32, inv_sqrt_d, mm, pre_norms)?;
+    finish_gemma4_moe_down_with(moe, u, &idx, &w_route, &a_exp, rows, top_k, mm, fast)
 }

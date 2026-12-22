@@ -216,6 +216,180 @@ impl Array {
         Ok((both.try_slice(0, 0, 1)?.try_reshape(self.shape())?, both.try_slice(0, 1, 2)?.try_reshape(self.shape())?))
     }
 
+    /// Tier T1 fused MoE per-expert down-scale + route-weighted combine + post-FFN RMSNorm for decode rows
+    /// (`ExecMode::Fast`, `msl/fast/norm_t1.metal` `t1_moe_combine_rms_norm`): `self` is `d_exp [rows, top_k, d]`;
+    /// returns `[rows, d]` for `rows <= FAST_NORM_PAIR_MAX_ROWS` (16), `top_k <= 16`, `d <= 4096` on a 1024-thread
+    /// GPU pipeline, or composes the exact unfused ops otherwise.
+    pub fn try_fast_moe_combine_rms_norm(
+        &self,
+        w_route: &Array,
+        idx: &Array,
+        w_norm: &Array,
+        down_scale: Option<&Array>,
+        eps: f32,
+    ) -> Result<Array> {
+        self.require_float("fast_moe_combine_rms_norm")?;
+        let (rows, top_k, d) = if self.ndim() == 3 {
+            (self.shape()[0], self.shape()[1], self.shape()[2])
+        } else {
+            (0, 0, 0)
+        };
+        let ok = rows > 0
+            && top_k > 0
+            && d > 0
+            && w_route.shape() == [rows, top_k]
+            && w_route.dtype() == self.dtype()
+            && w_route.device() == self.device()
+            && idx.shape() == [rows, top_k]
+            && idx.dtype() == Dtype::U32
+            && idx.device() == self.device()
+            && w_norm.shape() == [d]
+            && (w_norm.dtype() == self.dtype() || w_norm.dtype() == Dtype::F32)
+            && w_norm.device() == self.device()
+            && down_scale.is_none_or(|ds| {
+                ds.ndim() == 1 && ds.size() > 0 && ds.dtype() == Dtype::F32 && ds.device() == self.device()
+            })
+            && u32::try_from(self.size()).is_ok();
+        if !ok {
+            return Err(invalid(format!(
+                "fast_moe_combine_rms_norm: d_exp {:?} {:?}, w_route {:?}, idx {:?}, w_norm {:?}",
+                self.shape(),
+                self.dtype(),
+                w_route.shape(),
+                idx.shape(),
+                w_norm.shape()
+            )));
+        }
+        if self.device() != crate::Device::Gpu
+            || rows > FAST_NORM_PAIR_MAX_ROWS
+            || top_k > 16
+            || d > 4096
+            || !crate::eval::fast_norm::fast_fusion_caps().1
+        {
+            let dt = self.dtype();
+            let mut d_exp = self.clone();
+            if let Some(ds) = down_scale {
+                let idx_flat = idx.try_reshape(&[rows * top_k])?;
+                let s_exp = ds.try_reshape(&[ds.size(), 1])?.try_take_rows(&idx_flat)?.try_reshape(&[rows, top_k, 1])?;
+                d_exp = d_exp.try_astype(Dtype::F32)?.try_binary(&s_exp, crate::BinaryOp::Mul)?.try_astype(dt)?;
+            }
+            let combined = crate::moe::combine(w_route, &d_exp)?;
+            if w_norm.dtype() == dt {
+                return combined.try_rms_norm(w_norm, eps);
+            }
+            return combined.try_astype(w_norm.dtype())?.try_rms_norm(w_norm, eps)?.try_astype(dt);
+        }
+        let mut ins = vec![
+            self.try_contiguous()?,
+            w_route.try_contiguous()?,
+            idx.try_contiguous()?,
+            w_norm.try_contiguous()?,
+        ];
+        if let Some(ds) = down_scale {
+            ins.push(ds.try_contiguous()?);
+        }
+        Array::op(
+            Prim::FastMoeCombineRmsNorm { eps_bits: eps.to_bits() },
+            self.dtype(),
+            vec![rows, d],
+            self.device(),
+            ins,
+        )
+    }
+
+    /// Tier T1 fused Gemma 4 post-attention residual norm + 3 shared-`u` pre-norms (`h_mlp`, `h2`, `r_in`)
+    /// for decode rows (`ExecMode::Fast`, `msl/fast/norm_t1.metal` `t1_gemma4_post_attn_norms`): `self` is
+    /// `yo [.., d]`; returns `(u, h_mlp, h2, r_in)` for `rows <= FAST_NORM_PAIR_MAX_ROWS` (16), `d <= 4096`
+    /// on a 1024-thread GPU pipeline, or composes the exact unfused ops otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_fast_gemma4_post_attn_norms(
+        &self,
+        w_post_attn: &Array,
+        x: &Array,
+        w_ffn: &Array,
+        w_pre_ffw2: &Array,
+        router_scale: &Array,
+        eps1: f32,
+        eps2: f32,
+    ) -> Result<(Array, Array, Array, Array)> {
+        self.require_float("fast_gemma4_post_attn_norms")?;
+        let d = self.shape().last().copied().unwrap_or(0);
+        let rows = self.size().checked_div(d).unwrap_or(0);
+        let ok = d > 0
+            && rows > 0
+            && x.shape() == self.shape()
+            && x.dtype() == self.dtype()
+            && x.device() == self.device()
+            && [w_post_attn, w_ffn, w_pre_ffw2].iter().all(|w| {
+                w.shape() == [d]
+                    && (w.dtype() == self.dtype() || w.dtype() == Dtype::F32)
+                    && w.dtype() == w_post_attn.dtype()
+                    && w.device() == self.device()
+            })
+            && router_scale.shape() == [d]
+            && router_scale.dtype() == Dtype::F32
+            && router_scale.device() == self.device()
+            && u32::try_from(self.size()).is_ok();
+        if !ok {
+            return Err(invalid(format!(
+                "fast_gemma4_post_attn_norms: yo {:?} {:?}, x {:?}, weights {:?} {:?} {:?}, router_scale {:?}",
+                self.shape(),
+                self.dtype(),
+                x.shape(),
+                w_post_attn.shape(),
+                w_ffn.shape(),
+                w_pre_ffw2.shape(),
+                router_scale.shape()
+            )));
+        }
+        if self.device() != crate::Device::Gpu
+            || rows > FAST_NORM_PAIR_MAX_ROWS
+            || d > 4096
+            || !crate::eval::fast_norm::fast_fusion_caps().1
+        {
+            let dev = self.device();
+            let norm = |a: &Array, w: &Array, e: f32| -> Result<Array> {
+                if w.dtype() == a.dtype() {
+                    a.try_rms_norm(w, e)
+                } else {
+                    a.try_astype(w.dtype())?.try_rms_norm(w, e)?.try_astype(a.dtype())
+                }
+            };
+            let u = x.try_binary(&norm(self, w_post_attn, eps1)?, crate::BinaryOp::Add)?;
+            let h_mlp = norm(&u, w_ffn, eps2)?;
+            let u2 = u.try_reshape(&[rows, d])?;
+            let h2 = norm(&u2, w_pre_ffw2, eps2)?;
+            let unit_d_f32 = Array::scalar(1.0, dev)?.try_broadcast_to(&[d])?;
+            let inv_sqrt_d = Array::scalar(reference::ops::div(1.0, reference::ops::sqrt(d as f32)), dev)?;
+            let r_in = u2
+                .try_astype(Dtype::F32)?
+                .try_rms_norm(&unit_d_f32, eps2)?
+                .try_binary(&inv_sqrt_d, crate::BinaryOp::Mul)?
+                .try_binary(router_scale, crate::BinaryOp::Mul)?;
+            return Ok((u, h_mlp, h2, r_in));
+        }
+        let k_f32 = 4 / self.dtype().size();
+        let packed = Array::op(
+            Prim::FastGemma4PostAttnNorms { eps1_bits: eps1.to_bits(), eps2_bits: eps2.to_bits() },
+            self.dtype(),
+            vec![k_f32 + 3, rows, d],
+            self.device(),
+            vec![
+                self.try_contiguous()?,
+                w_post_attn.try_contiguous()?,
+                x.try_contiguous()?,
+                w_ffn.try_contiguous()?,
+                w_pre_ffw2.try_contiguous()?,
+                router_scale.try_contiguous()?,
+            ],
+        )?;
+        let r_in = packed.fast_bytes_view(Dtype::F32, vec![rows, d], 0)?;
+        let u = packed.try_slice(0, k_f32, k_f32 + 1)?.try_reshape(self.shape())?;
+        let h_mlp = packed.try_slice(0, k_f32 + 1, k_f32 + 2)?.try_reshape(self.shape())?;
+        let h2 = packed.try_slice(0, k_f32 + 2, k_f32 + 3)?.try_reshape(&[rows, d])?;
+        Ok((u, h_mlp, h2, r_in))
+    }
+
     /// LayerNorm over the last axis (two-pass variance): `((x - mu) * rsqrt(var + eps)) * w + b`.
     pub fn try_layer_norm(&self, weight: &Array, bias: &Array, eps: f32) -> Result<Array> {
         self.require_float("layer_norm")?;

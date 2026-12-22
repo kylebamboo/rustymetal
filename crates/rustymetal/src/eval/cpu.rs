@@ -382,6 +382,12 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::FastNormAddNorm { .. } => {
             return Err(Error::Unsupported("FastNormAddNorm is GPU-only (ExecMode::Fast)".into()));
         }
+        Prim::FastMoeCombineRmsNorm { .. } => {
+            return Err(Error::Unsupported("FastMoeCombineRmsNorm is GPU-only (ExecMode::Fast)".into()));
+        }
+        Prim::FastGemma4PostAttnNorms { .. } => {
+            return Err(Error::Unsupported("FastGemma4PostAttnNorms is GPU-only (ExecMode::Fast)".into()));
+        }
         Prim::FastShortConv { .. } => {
             return Err(Error::Unsupported("FastShortConv is GPU-only (ExecMode::Fast)".into()));
         }

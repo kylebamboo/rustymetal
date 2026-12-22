@@ -299,6 +299,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
                 ViewKind::Reshape => g.try_reshape(x.shape())?,
                 ViewKind::Slice { axis, start } => Array::try_write_slice(&zeros(x.shape(), dt, dev)?, g, *axis as isize, *start)?,
                 ViewKind::Device => g.on(x.device()),
+                ViewKind::FastBytes => return Err(Error::Unsupported("autodiff requires ExecMode::Exact (T2)".into())),
             };
             vec![Some(gx)]
         }
@@ -334,6 +335,8 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastRelSinkAttention { .. }
         | Prim::FastShortConv { .. }
         | Prim::FastNormAddNorm { .. }
+        | Prim::FastMoeCombineRmsNorm { .. }
+        | Prim::FastGemma4PostAttnNorms { .. }
         | Prim::FastFlashDecodeGated { .. }
         | Prim::FastMlaAttention { .. }
         | Prim::FastMhcPreMix
