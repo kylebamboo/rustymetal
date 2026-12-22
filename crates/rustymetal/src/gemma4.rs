@@ -72,17 +72,101 @@ pub fn geglu(gate: &Array, up: &Array) -> Result<Array> {
 /// Gemma 4 (`gemma4`) architecture hyper-parameters beyond [`Config`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gemma4Config {
-    pub sliding_window: usize,
-    pub is_swa: Vec<bool>,
-    pub head_dim_global: usize,
-    pub head_dim_swa: usize,
-    pub num_kv_heads_per_layer: Vec<usize>,
-    pub rope_freq_base_global: f64,
-    pub rope_freq_base_swa: f64,
-    pub final_logit_softcapping: f32,
-    pub num_experts: usize,
-    pub num_experts_per_tok: usize,
-    pub expert_intermediate_size: usize,
+    pub sliding_window: usize, pub is_swa: Vec<bool>, pub head_dim_global: usize, pub head_dim_swa: usize,
+    pub num_kv_heads_per_layer: Vec<usize>, pub rope_freq_base_global: f64, pub rope_freq_base_swa: f64,
+    pub final_logit_softcapping: f32, pub num_experts: usize, pub num_experts_per_tok: usize,
+    pub expert_intermediate_size: usize, pub hidden_size_per_layer_input: usize,
+    pub vocab_size_per_layer_input: usize, pub num_kv_shared_layers: usize, pub use_double_wide_mlp: bool,
+}
+
+impl Gemma4Config {
+    pub fn has_ple_or_kv_sharing(&self) -> bool {
+        self.hidden_size_per_layer_input > 0 || self.num_kv_shared_layers > 0
+    }
+}
+
+/// Validated donor-only KV-sharing and per-layer FFN topology (`docs/FP_CONTRACT_GEMMA4.md` §2.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gemma4Topology {
+    pub cache_layers: usize, pub kv_slot: Vec<usize>, pub mlp_intermediate: Vec<usize>,
+    pub donor_kv_heads_swa: usize, pub donor_kv_heads_global: usize,
+}
+
+/// Validate KV-sharing donor topology, PLE dimension bounds, and double-wide FFN geometry.
+pub fn resolve_gemma4_layer_topology(cfg: &Gemma4Config, num_layers: usize, base_inter: usize, ffn_inter: &[usize]) -> Result<Gemma4Topology> {
+    if cfg.num_kv_shared_layers >= num_layers {
+        return Err(Error::Format(format!("Gemma 4 topology: num_kv_shared_layers ({}) must be < num_hidden_layers ({num_layers})", cfg.num_kv_shared_layers)));
+    }
+    let first_kv_shared = num_layers - cfg.num_kv_shared_layers;
+    if cfg.hidden_size_per_layer_input > 0 && (cfg.vocab_size_per_layer_input == 0 || num_layers.checked_mul(cfg.hidden_size_per_layer_input).is_none()) {
+        return Err(Error::Format("Gemma 4 PLE: vocab_size_per_layer_input must be > 0 and num_layers * hidden_size_per_layer_input must not overflow".into()));
+    }
+    let doubled = if cfg.use_double_wide_mlp {
+        if cfg.num_kv_shared_layers == 0 || cfg.num_experts > 0 {
+            return Err(Error::Format("Gemma 4 use_double_wide_mlp = true requires num_kv_shared_layers > 0 and dense FFN".into()));
+        }
+        base_inter.checked_mul(2).ok_or_else(|| Error::Format(format!("Gemma 4 double-wide intermediate_size {base_inter} * 2 overflows")))?
+    } else {
+        base_inter
+    };
+    let mut kv_slot = Vec::with_capacity(num_layers);
+    let mut swa_donor = None;
+    let mut glo_donor = None;
+    for i in 0..first_kv_shared {
+        let (swa, hkv) = (cfg.is_swa[i], cfg.num_kv_heads_per_layer[i]);
+        let (kind, seen) = if swa { ("sliding", &mut swa_donor) } else { ("global", &mut glo_donor) };
+        match *seen {
+            Some((r, a)) if a != hkv => return Err(Error::Format(format!("Gemma 4 donor layers of kind {kind} disagree on attention head_count_kv (layer {r} has {a}, layer {i} has {hkv})"))),
+            None => *seen = Some((i, hkv)),
+            Some(_) => {}
+        }
+        kv_slot.push(i);
+    }
+    for l in first_kv_shared..num_layers {
+        let swa = cfg.is_swa[l];
+        let kind = if swa { "sliding" } else { "global" };
+        let donor = (0..first_kv_shared).rev().find(|&r| cfg.is_swa[r] == swa).ok_or_else(|| {
+            Error::Format(format!("Gemma 4 topology: shared layer {l} ({kind}) has no non-shared donor in 0..{first_kv_shared}"))
+        })?;
+        let (want, got) = (cfg.num_kv_heads_per_layer[donor], cfg.num_kv_heads_per_layer[l]);
+        if got != 0 && got != want {
+            return Err(Error::Format(format!("Gemma 4 topology: shared layer {l} num_key_value_heads ({got}) != donor layer {donor} ({want})")));
+        }
+        kv_slot.push(donor);
+    }
+    let mlp_intermediate = if !ffn_inter.is_empty() {
+        ffn_inter.to_vec()
+    } else {
+        (0..num_layers).map(|i| if cfg.use_double_wide_mlp && i >= first_kv_shared { doubled } else { base_inter }).collect()
+    };
+    Ok(Gemma4Topology {
+        cache_layers: first_kv_shared, kv_slot, mlp_intermediate,
+        donor_kv_heads_swa: swa_donor.map_or(0, |(_, h)| h), donor_kv_heads_global: glo_donor.map_or(0, |(_, h)| h),
+    })
+}
+
+/// Model-level Per-Layer Embedding (Stage A) weights and pinned `f64 -> f32` scale constants.
+#[derive(Clone)]
+pub struct Gemma4Ple {
+    pub dim: usize, pub table: crate::ple::PleTable, pub model_projection: Linear, pub projection_norm: RmsNorm,
+    pub s_p: f32, pub s_ctx: f32, pub s_comb: f32,
+}
+
+impl Gemma4Ple {
+    /// Pinned `f64 -> f32` scales `(s_p, s_ctx, s_comb)` (`docs/FP_CONTRACT_GEMMA4.md` §3.5.1).
+    pub fn scales(d_ple: usize, d_model: usize) -> (f32, f32, f32) {
+        (
+            reference::ops::sqrt_f64(d_ple as f64) as f32,
+            (1.0_f64 / reference::ops::sqrt_f64(d_model as f64)) as f32,
+            (1.0_f64 / reference::ops::sqrt_f64(2.0_f64)) as f32,
+        )
+    }
+}
+
+/// Per-layer Per-Layer Embedding (Stage B) gated injection weights.
+#[derive(Clone)]
+pub struct Gemma4LayerPle {
+    pub input_gate: Linear, pub projection: Linear, pub post_norm: RmsNorm,
 }
 
 /// Parallel 128-expert GeGLU MoE branch on a Gemma 4 layer (`gemma-4-26B-A4B-it`).
@@ -136,20 +220,25 @@ pub struct Gemma4LayerExtra {
     pub head_dim: usize,
     pub num_kv_heads: usize,
     pub has_v_proj: bool,
+    pub mlp_intermediate: usize,
     /// `blk.{i}.post_attention_norm.weight` (`[D]`).
     pub post_attn_norm: RmsNorm,
     /// `blk.{i}.post_ffw_norm.weight` (`[D]`).
     pub post_ffn_norm: RmsNorm,
     /// Optional `blk.{i}.layer_output_scale.weight` (`F32 [1]`).
     pub layer_output_scale: Option<Array>,
-    /// Optional parallel MoE branch (`Some` on `26B-A4B`, `None` on dense `31B`).
+    /// Optional parallel MoE branch (`Some` on `26B-A4B`, `None` on dense `31B` / `E4B` / `E2B`).
     pub moe: Option<Gemma4MoeBranch>,
+    /// Optional Stage B Per-Layer Embedding weights (`Some` when `hidden_size_per_layer_input > 0`).
+    pub ple: Option<Gemma4LayerPle>,
 }
 
-/// Extra Gemma 4 configuration, proportional `rope_freqs`, and per-layer weights on [`LlamaModel`].
+/// Extra Gemma 4 configuration, topology, optional PLE, proportional `rope_freqs`, and per-layer weights.
 #[derive(Clone)]
 pub struct Gemma4Extra {
     pub config: Gemma4Config,
+    pub topology: Gemma4Topology,
+    pub ple: Option<Gemma4Ple>,
     /// `rope_freqs.weight` (`F32 [head_dim_global / 2]`) applied to global (`!is_swa`) layers.
     pub rope_freqs_global: Option<Vec<f32>>,
     pub layers: Vec<Gemma4LayerExtra>,
@@ -175,7 +264,7 @@ pub(crate) fn adjust_kv_estimate(
     let mut hkv_swa = 0usize;
     let mut n_glo = 0usize;
     let mut hkv_glo = 0usize;
-    for (i, &swa) in g4.config.is_swa.iter().enumerate() {
+    for (i, &swa) in g4.config.is_swa[..g4.topology.cache_layers].iter().enumerate() {
         if swa {
             n_swa += 1;
             hkv_swa = g4.config.num_kv_heads_per_layer[i];
@@ -270,11 +359,34 @@ pub(crate) fn forward_hidden_tapped(
     let c = &model.config;
     let t = tokens.len() / b;
     let n = model.layers.len();
-    if g4.layers.len() != n || g4.config.is_swa.len() != n {
+    let n_kv = g4.topology.cache_layers;
+    if g4.layers.len() != n || g4.config.is_swa.len() != n || g4.topology.kv_slot.len() != n {
         return Err(Error::Internal("Gemma 4 extra layer count mismatch".into()));
+    }
+    if cache.is_some() && b > 1 && g4.config.has_ple_or_kv_sharing() {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / KV-sharing model does not support batched decode (B > 1) in this build: use B = 1".into(),
+        ));
     }
     let (stop_at, pre_mlp) = tap.map_or((n.saturating_sub(1), false), |(s, _, pm)| (s, pm));
     let offset = cache.as_deref().map_or(0, KvCache::len);
+    if let Some(ca) = cache.as_deref() {
+        if ca.num_layers() != n_kv {
+            return Err(Error::InvalidArgument(format!("cache has {} layers, model {n_kv}", ca.num_layers())));
+        }
+        if stop_at + 1 < n_kv {
+            return Err(Error::InvalidArgument(format!(
+                "cached Gemma 4 tapped forward stop_at {stop_at} < donor layers {n_kv}"
+            )));
+        }
+        if offset > 0 {
+            for i in 0..n_kv {
+                if ca.stores(i).is_none() {
+                    return Err(Error::Internal(format!("Gemma 4 donor KV slot {i} missing at cache len {offset}")));
+                }
+            }
+        }
+    }
     let need = offset + t;
     let dev = model.device;
     let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
@@ -321,6 +433,19 @@ pub(crate) fn forward_hidden_tapped(
         x = crate::qwen4::mm::splice_rows(model, tokens_in, &x.try_reshape(&[t, c.hidden_size])?)?.try_reshape(&[b, t, c.hidden_size])?;
     }
 
+    // Stage A Per-Layer Embeddings precomputed once before layer 0 (docs/FP_CONTRACT_GEMMA4.md §3.5.1).
+    let ple_all = match &g4.ple {
+        None => None,
+        Some(ple) => {
+            let t_all = ple.table.gather_tokens(tokens_in, b, n, ple.dim, Some(ple.s_p), dt, dev)?;
+            let mm_a = if pre_mlp { MatmulImpl::Exact } else { model.effective_matmul() };
+            let proj = ple.model_projection.forward_with(&x, mm_a)?.try_reshape(&[b, t, n, ple.dim])?;
+            let proj_scaled = proj.try_astype(Dtype::F32)?.try_binary(&Array::scalar(ple.s_ctx, dev)?, BinaryOp::Mul)?.try_astype(dt)?;
+            let ctx = ple.projection_norm.forward(&proj_scaled)?;
+            Some(ctx.try_astype(Dtype::F32)?.try_binary(&t_all.try_astype(Dtype::F32)?, BinaryOp::Add)?.try_binary(&Array::scalar(ple.s_comb, dev)?, BinaryOp::Mul)?.try_astype(dt)?)
+        }
+    };
+
     let unit_v_swa = Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[g4.config.head_dim_swa])?;
     let unit_v_glo = Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[g4.config.head_dim_global])?;
     let unit_d_f32 = Array::scalar(1.0, dev)?.try_broadcast_to(&[c.hidden_size])?;
@@ -328,24 +453,10 @@ pub(crate) fn forward_hidden_tapped(
 
     steer::check(&model.steer, n, b)?;
     let env = Gemma4Env {
-        b,
-        t,
-        offset,
-        off32,
-        need,
-        end: end as usize,
-        swa_w,
-        dt,
-        pre_mlp,
-        rope_swa,
-        rope_glo,
-        unit_v_swa,
-        unit_v_glo,
-        unit_d_f32,
-        inv_sqrt_d,
-        img_spans,
+        b, t, offset, off32, need, end: end as usize, swa_w, dt, pre_mlp,
+        rope_swa, rope_glo, unit_v_swa, unit_v_glo, unit_d_f32, inv_sqrt_d, img_spans, ple_all,
     };
-    if tap.is_none() && cache.is_none() && crate::checkpoint::enabled(model) {
+    if tap.is_none() && cache.is_none() && !g4.config.has_ple_or_kv_sharing() && crate::checkpoint::enabled(model) {
         // Per-N-layer activation checkpointing (docs/FP_CONTRACT_GRAD_CHECKPOINT.md §1): each
         // chunk replays its Gemma 4 layers from the chunk input residual in backward.
         let every = model.checkpoint_every.max(1);
@@ -373,8 +484,8 @@ pub(crate) fn forward_hidden_tapped(
         }
         return Ok((x.try_reshape(&[b * t, c.hidden_size])?, vec![None; n]));
     }
-    let mut new_kv = Vec::with_capacity(n);
-    let new_lin = vec![None; n];
+    let mut new_kv = Vec::with_capacity(n_kv);
+    let new_lin = vec![None; n_kv];
     let mut captured: Vec<Option<Array>> = vec![None; n];
     for i in 0..=stop_at.min(n.saturating_sub(1)) {
         let (x_out, h_mlp) = gemma4_layer(model, g4, &env, &x, i, cache.as_deref(), &mut new_kv, pre_mlp && i == stop_at)?;
@@ -404,24 +515,12 @@ pub(crate) fn forward_hidden_tapped(
 /// replay: `docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
 #[derive(Clone)]
 pub(crate) struct Gemma4Env {
-    b: usize,
-    t: usize,
-    offset: usize,
-    off32: u32,
-    need: usize,
-    end: usize,
-    swa_w: u32,
-    dt: Dtype,
-    /// `pre_mlp` tap mode (WSP MoE routing probes): Exact matmul tier and the separate
-    /// `u = x + post_attn_norm(yo)` / `post_attn_norm(u)` ops instead of the fused norm pair.
+    b: usize, t: usize, offset: usize, off32: u32, need: usize, end: usize, swa_w: u32, dt: Dtype,
+    /// `pre_mlp` tap mode (WSP MoE routing probes): Exact matmul tier and unfused post-attn norms.
     pre_mlp: bool,
-    rope_swa: Option<(Array, Array)>,
-    rope_glo: Option<(Array, Array)>,
-    unit_v_swa: Array,
-    unit_v_glo: Array,
-    unit_d_f32: Array,
-    inv_sqrt_d: Array,
-    img_spans: Vec<(usize, usize)>,
+    rope_swa: Option<(Array, Array)>, rope_glo: Option<(Array, Array)>,
+    unit_v_swa: Array, unit_v_glo: Array, unit_d_f32: Array, inv_sqrt_d: Array,
+    img_spans: Vec<(usize, usize)>, ple_all: Option<Array>,
 }
 
 /// One Gemma 4 decoder layer: SWA / global `k_eq_v` attention, post-attention norm pair, dense
@@ -452,52 +551,56 @@ fn gemma4_layer(
     };
     let (hd, hkv) = (gl.head_dim, gl.num_kv_heads);
     let h_in = layer.input_norm.forward(x)?;
-
-    let (yq, yk, yv) = if gl.has_v_proj {
-        let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K), lora(M::V)])?;
-        let [yq, yk, yv] = qkv.as_slice() else {
-            return Err(Error::Internal("SWA qkv yields three outputs".into()));
-        };
-        (yq.clone(), yk.clone(), yv.clone())
-    } else {
-        let qk = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K)])?;
-        let [yq, yk] = qk.as_slice() else {
-            return Err(Error::Internal("k_eq_v qk yields two outputs".into()));
-        };
-        (yq.clone(), yk.clone(), yk.clone())
-    };
-
-    let q_norm = a.q_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing q_norm".into()))?;
-    let k_norm = a.k_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing k_norm".into()))?;
-    let mut q = q_norm.forward(&yq.try_reshape(&[b, t, c.num_heads, hd])?)?.try_transpose(&[0, 2, 1, 3])?;
-    let mut k = k_norm.forward(&yk.try_reshape(&[b, t, hkv, hd])?)?.try_transpose(&[0, 2, 1, 3])?;
     let is_swa = g4.config.is_swa[i];
-    let unit_v = if is_swa { &env.unit_v_swa } else { &env.unit_v_glo };
-    let v = yv.try_reshape(&[b, t, hkv, hd])?.try_rms_norm(unit_v, c.rms_norm_eps)?.try_transpose(&[0, 2, 1, 3])?;
-
+    let window = if is_swa { env.swa_w } else { 0 };
     let (cos, sin) = if is_swa {
         env.rope_swa.as_ref().ok_or_else(|| Error::Internal("missing SWA RoPE tables".into()))?
     } else {
         env.rope_glo.as_ref().ok_or_else(|| Error::Internal("missing global RoPE tables".into()))?
     };
-    q = q.try_rope(cos, sin, false)?;
-    k = k.try_rope(cos, sin, false)?;
+    let q_norm = a.q_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing q_norm".into()))?;
+    let is_shared = i >= g4.topology.cache_layers;
 
-    let window = if is_swa { env.swa_w } else { 0 };
-    let o = match cache {
-        None => {
-            let o = AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: env.off32, window })?;
-            image_rows_noncausal(o, &q, &k, &v, &env.img_spans, offset, window)?
+    let o = if is_shared {
+        let q_only = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q)])?;
+        let [yq] = q_only.as_slice() else { return Err(Error::Internal("shared-KV q yields one output".into())) };
+        let q = q_norm.forward(&yq.try_reshape(&[b, t, c.num_heads, hd])?)?.try_transpose(&[0, 2, 1, 3])?.try_rope(cos, sin, false)?;
+        let donor = g4.topology.kv_slot[i];
+        let (kb, vb) = new_kv.get(donor).and_then(Option::as_ref).ok_or_else(|| Error::Internal(format!("Gemma 4 missing donor KV slot {donor} for shared layer {i}")))?;
+        match cache {
+            None => image_rows_noncausal(AttnImpl::Exact.attend(&q, kb, vb, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, kb, vb, &env.img_spans, offset, window)?,
+            Some(ca) => {
+                let o = ca.attend_readonly(&q, kb, vb, t, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
+                if env.img_spans.is_empty() { o } else { image_rows_noncausal(o, &q, &kb.try_slice(2, 0, env.need)?, &vb.try_slice(2, 0, env.need)?, &env.img_spans, offset, window)? }
+            }
         }
-        Some(ca) => {
-            let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
-            let o = if env.img_spans.is_empty() {
+    } else {
+        let (yq, yk, yv) = if gl.has_v_proj {
+            let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+            let [yq, yk, yv] = qkv.as_slice() else { return Err(Error::Internal("SWA qkv yields three outputs".into())) };
+            (yq.clone(), yk.clone(), yv.clone())
+        } else {
+            let qk = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K)])?;
+            let [yq, yk] = qk.as_slice() else { return Err(Error::Internal("k_eq_v qk yields two outputs".into())) };
+            (yq.clone(), yk.clone(), yk.clone())
+        };
+        let k_norm = a.k_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing k_norm".into()))?;
+        let q = q_norm.forward(&yq.try_reshape(&[b, t, c.num_heads, hd])?)?.try_transpose(&[0, 2, 1, 3])?.try_rope(cos, sin, false)?;
+        let k = k_norm.forward(&yk.try_reshape(&[b, t, hkv, hd])?)?.try_transpose(&[0, 2, 1, 3])?.try_rope(cos, sin, false)?;
+        let unit_v = if is_swa { &env.unit_v_swa } else { &env.unit_v_glo };
+        let v = yv.try_reshape(&[b, t, hkv, hd])?.try_rms_norm(unit_v, c.rms_norm_eps)?.try_transpose(&[0, 2, 1, 3])?;
+        match cache {
+            None => {
+                let o = image_rows_noncausal(AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, &k, &v, &env.img_spans, offset, window)?;
+                if g4.config.num_kv_shared_layers > 0 { new_kv.push(Some((k, v))); }
                 o
-            } else {
-                image_rows_noncausal(o, &q, &kv.0.try_slice(2, 0, env.need)?, &kv.1.try_slice(2, 0, env.need)?, &env.img_spans, offset, window)?
-            };
-            new_kv.push(Some(kv));
-            o
+            }
+            Some(ca) => {
+                let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
+                let o = if env.img_spans.is_empty() { o } else { image_rows_noncausal(o, &q, &kv.0.try_slice(2, 0, env.need)?, &kv.1.try_slice(2, 0, env.need)?, &env.img_spans, offset, window)? };
+                new_kv.push(Some(kv));
+                o
+            }
         }
     };
     let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * hd])?;
@@ -560,6 +663,14 @@ fn gemma4_layer(
         }
     };
     let mut z = u.try_binary(&y_ffn, BinaryOp::Add)?;
+    if let Some(lple) = &gl.ple {
+        let ple_all = env.ple_all.as_ref().ok_or_else(|| Error::Internal("missing Gemma 4 Stage A PLE".into()))?;
+        let ple_i = ple_all.try_slice(2, i, i + 1)?.try_reshape(&[b, t, lple.input_gate.out_features()])?;
+        let gated = geglu(&lple.input_gate.forward_with(&z, mm)?, &ple_i)?;
+        let proj = lple.projection.forward_with(&gated, mm)?;
+        let normed = lple.post_norm.forward(&proj)?;
+        z = z.try_binary(&normed, BinaryOp::Add)?;
+    }
     if let Some(ls) = &gl.layer_output_scale {
         z = z.try_astype(Dtype::F32)?.try_binary(ls, BinaryOp::Mul)?.try_astype(dt)?;
     }

@@ -131,6 +131,7 @@ impl Module {
         let linear = crate::linear::layer_kind(c, layer).is_ok_and(|k| k == crate::nn::LayerKind::Linear);
         let la_ovr = c.layer_attn.as_ref().and_then(|v| v.get(layer));
         match self {
+            Module::K => !linear && la_ovr.is_none_or(|l| l.has_k_proj),
             Module::V => !linear && la_ovr.is_none_or(|l| l.has_v_proj),
             Module::AttnGate => !linear && la_ovr.is_some_and(|l| l.has_attn_gate),
             _ => match self.parent() {
@@ -179,10 +180,16 @@ impl Module {
             let kv = la.num_kv_heads * la.head_dim;
             match self {
                 Module::Q => return (d, q),
-                Module::K => return (d, kv),
+                Module::K => return if la.has_k_proj { (d, kv) } else { (0, 0) },
                 Module::V => return if la.has_v_proj { (d, kv) } else { (0, 0) },
                 Module::O => return (q, d),
                 Module::AttnGate => return if la.has_attn_gate { (d, q) } else { (0, 0) },
+                Module::Gate | Module::Up if la.intermediate_size.is_some() => {
+                    return (d, la.intermediate_size.unwrap_or(c.intermediate_size));
+                }
+                Module::Down if la.intermediate_size.is_some() => {
+                    return (la.intermediate_size.unwrap_or(c.intermediate_size), d);
+                }
                 _ => {}
             }
         }

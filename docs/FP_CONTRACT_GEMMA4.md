@@ -2,8 +2,9 @@
 
 This companion contract specifies the exact floating-point, schedule, and tokenizer semantics of
 **Gemma 4** (`general.architecture = "gemma4"`, including dense checkpoints such as
-`gemma-4-31B-it` and parallel Dense + 128-expert MoE checkpoints such as `gemma-4-26B-A4B-it`, plus
-community fine-tunes sharing the `gemma4` GGUF architecture, and Hugging Face `model_type =
+`gemma-4-31B-it`, parallel Dense + 128-expert MoE checkpoints such as `gemma-4-26B-A4B-it`,
+KV-sharing Per-Layer Embedding (PLE) checkpoints such as `gemma-4-E4B-it` and `gemma-4-E2B-it`,
+plus community fine-tunes sharing the `gemma4` GGUF architecture, and Hugging Face `model_type =
 "gemma4"` / `"gemma4_text"` multi-shard dense BF16 safetensors checkpoints — §2.4) for inference and
 LoRA / QLoRA fine-tuning. All arithmetic inherits Tier-2 (`Device::Gpu == Device::Cpu`, 0-ULP) from
 [FP_CONTRACT.md](FP_CONTRACT.md) and the owned `tanh_f32` / `softcap_f32` transcendentals from
@@ -50,19 +51,39 @@ Let $D$ be `embedding_length`, $L$ be `block_count`, $H$ be `attention.head_coun
 `attention.sliding_window` (`1024`), and $\varepsilon = \text{f32}(\text{layer\_norm\_rms\_epsilon})$
 (`1e-6`).
 
-### 2.1 Fail-Closed Variant Scope
+### 2.1 KV-Sharing Topology, Donor Resolution, and Per-Layer Geometry
 
-- `attention.shared_kv_layers` must be `0` (or absent) and `embedding_length_per_layer_input` must
-  be `0` (or absent); checkpoints setting either $> 0$ (e.g. `E2B`/`E4B` KV-sharing PLE mobile
-  variants) or fused `blk.{i}.attn_qkv.weight` are refused fail-closed with `Error::Unsupported`
-  naming the feature.
+- Fused `blk.{i}.attn_qkv.weight` is refused fail-closed with `Error::Unsupported`.
+- Let $N_{\mathrm{shared}} = \text{num\_kv\_shared\_layers}$ (`gemma4.attention.shared_kv_layers`,
+  default `0`, e.g. `18` on `E4B`, `20` on `E2B`, `0` on `26B`/`31B`). Loaders require
+  $0 \le N_{\mathrm{shared}} < L$ (`Error::Format`, **R1**) and define
+  $\mathrm{first\_kv\_shared} = L - N_{\mathrm{shared}}$.
+  - Layers $i \in [0, \mathrm{first\_kv\_shared})$ are **donor** layers; `KvCache` allocates
+    exactly $\mathrm{first\_kv\_shared}$ cache slots (`LlamaModel::cache_layers()`, zero aliased
+    clones).
+  - Layers $i \in [\mathrm{first\_kv\_shared}, L)$ are **shared-KV** layers (`has_k_proj = false`,
+    `has_v_proj = false`, `[Q]`-only projection). Each resolves its same-kind donor
+    $r_i = \max\{\, k < \mathrm{first\_kv\_shared} \mid \mathrm{is\_swa}[k] = \mathrm{is\_swa}[i] \,\}$,
+    failing closed (`Error::Format`, **R2**) if no non-shared donor of that attention kind exists.
 - Per-layer $\mathrm{is\_swa}[i]$ ($i \in [0, L)$) is read from
   `attention.sliding_window_pattern` (`[true, true, true, true, true, false, ...]` 5:1 cycle).
 - Per-layer head dimension and KV head count:
   - $d_i = \text{attention.key\_length\_swa}$ (`256`) if $\mathrm{is\_swa}[i]$ else
     $\text{attention.key\_length}$ (`512`), requiring `value_length[_swa] == key_length[_swa]`.
-  - $H_{kv, i} = \text{attention.head\_count\_kv}[i]$ (scalar or length-$L$ integer array; e.g.
-    `8` on SWA layers and `2` on global layers for `26B-A4B`, `16` / `4` for `31B`).
+  - Donor layers $i < \mathrm{first\_kv\_shared}$ require $H_{kv, i} > 0$ and homogeneous
+    `head_count_kv` across all donors of the same attention kind (`sliding` vs `global`, **R3**).
+    Shared layers $i \ge \mathrm{first\_kv\_shared}$ inherit $H_{kv, r_i}$ (GGUF allows
+    `head_count_kv[i] == 0` on shared layers and refuses any positive $H_{kv, i} \ne H_{kv, r_i}$
+    with **R3**).
+- Tensor-presence-driven GGUF $\mathrm{has\_v\_proj}_i$ (matching §2.3):
+  - Shared layers $i \ge \mathrm{first\_kv\_shared}$ construct `[Q]`-only projections without
+    probing `attn_k`, `attn_v`, or `attn_k_norm`.
+  - SWA donors ($i < \mathrm{first\_kv\_shared} \land \mathrm{is\_swa}[i]$) require
+    `blk.{i}.attn_v.weight` (`Error::Format`, **R16**; never alias $V = K$ on SWA).
+  - Global donors ($i < \mathrm{first\_kv\_shared} \land \neg\mathrm{is\_swa}[i]$) enforce
+    all-or-none uniformity for `blk.{i}.attn_v.weight` across all global donors (`Error::Format`,
+    **R17**): all-present when `attention_k_eq_v = false` (`E4B`/`E2B`), or all-absent ($v_0 = k_0$)
+    when `attention_k_eq_v = true` (`26B`/`31B`).
 
 ### 2.2 Embedding Scale
 
@@ -133,10 +154,18 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
    chains to the mapped storage). `SafeTensors::open` prints exactly
    `warning: {path}: safetensors weights are not mapped (unpadded header, no window fit, or --no-mmap); copied into anonymous memory instead of viewed zero-copy`
    to stderr and falls back to copying when the header cannot be mapped.
-2. **8 GiB mapped-window cap.** `filemap::window_cap` caps a single mapped window at
-   `2 · (2^32 − 1)` bytes page-rounded (~8 GiB). BF16/F16 element indexing uses `esize = 2`, so
-   offsets past 8 GiB remain representable in `u32` element units (`view_at(esize = 2)` stays valid;
-   `docs/MAPPED_WEIGHTS.md`).
+2. **8 GiB mapped-window cap and host-only PLE window barriers.** `filemap::window_cap` caps a
+   single mapped window at `2 · (2^32 − 1)` bytes page-rounded (~8 GiB). BF16/F16 element indexing
+   uses `esize = 2`, so offsets past 8 GiB remain representable in `u32` element units
+   (`view_at(esize = 2)` stays valid; `docs/MAPPED_WEIGHTS.md`). Host-only Per-Layer Embedding
+   tables (`{p}embed_tokens_per_layer.weight` in safetensors, `per_layer_token_embd.weight` in GGUF;
+   `5.250 GiB` on `E4B`, `4.375 GiB` on `E2B`) are registered as **window barriers** in
+   `filemap::plan_windows`, carving interior pages `[align_up(b), align_down(e))` out of Metal
+   `Storage::from_mapped_file` windows so the PLE table adds `0 B` of Metal `MTLBuffer` allocation
+   and is demand-paged strictly on the host via `PleTable` (`ReadOnlyMap`). When `mmap` is
+   requested (`map_weight_files() == true`) but unavailable, `PleTable` prints
+   `warning: {path}: PLE table mmap unavailable; reading {bytes} bytes into host memory` (**W1**)
+   to stderr and reads the table slice once into host memory.
 3. **Config keys (`text_config`, falling back to the root).** `hidden_size`, `num_hidden_layers`,
    `num_attention_heads`, `num_key_value_heads` (default `num_attention_heads`), `head_dim` (SWA
    head dim; default `hidden_size / num_attention_heads`), `global_head_dim` (default 512; both must
@@ -144,14 +173,25 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
    `1e-6`), `sliding_window` (default 512), `tie_word_embeddings`, `final_logit_softcapping`
    (default `0.0`, i.e. off), `hidden_activation` / `hidden_act` (only `gelu_pytorch_tanh`),
    `layer_types`, `rope_parameters`, `attention_k_eq_v`, `num_global_key_value_heads`,
-   `enable_moe_block`, `num_experts`, `top_k_experts`, `moe_intermediate_size`.
+   `num_kv_shared_layers` (default `0`), `use_double_wide_mlp` (default `false`),
+   `hidden_size_per_layer_input` (default `0`), `vocab_size_per_layer_input` (default `vocab_size`
+   when `hidden_size_per_layer_input > 0`), `enable_moe_block`, `num_experts`, `top_k_experts`,
+   `moe_intermediate_size`. Optional integer keys (`num_global_key_value_heads`,
+   `num_kv_shared_layers`, `hidden_size_per_layer_input`, `vocab_size_per_layer_input`) reject
+   non-null malformed types fail-closed (`Error::Format`, **R18**).
    - `layer_types`: default 5:1 `sliding_attention` / `full_attention` (`(i + 1) % 6 == 0` is full);
      only `"sliding_attention"` and `"full_attention"` are accepted, and the last layer is forced to
      `full_attention` when given as sliding.
    - Per-layer geometry: `full_attention` layers use `global_head_dim` and (when `attention_k_eq_v`)
-     `num_global_key_value_heads` (default `num_key_value_heads`); `sliding_attention` layers use
-     `head_dim` and `num_key_value_heads`. `has_v_proj = !(attention_k_eq_v && !is_swa)` — global
-     `k_eq_v` layers have no `v_proj` tensor and reuse $v_0 = k_0$ (§2.3).
+     `num_global_key_value_heads` (default `num_key_value_heads`; when `attention_k_eq_v = false`
+     and `num_global_key_value_heads = null`, as on `E4B`/`E2B`, all donor layers use
+     `num_key_value_heads` and `has_v_proj = true`); `sliding_attention` layers use `head_dim` and
+     `num_key_value_heads`. On donor layers $i < \mathrm{first\_kv\_shared}$,
+     `has_v_proj = !(attention_k_eq_v && !is_swa)`; on shared layers $i \ge \mathrm{first\_kv\_shared}$,
+     `has_k_proj = false` and `has_v_proj = false`. When `use_double_wide_mlp = true` (requiring
+     `num_kv_shared_layers > 0 && !enable_moe_block`, **R7**), shared layers
+     $i \ge \mathrm{first\_kv\_shared}$ double dense FFN intermediate width to
+     `2 · intermediate_size` via `checked_mul(2)` (**R7** on overflow).
    - RoPE: `rope_parameters.sliding_attention` defaults to `rope_type = "default"`,
      `rope_theta = 10000.0`; `rope_parameters.full_attention` defaults to `rope_type =
      "proportional"`, `rope_theta = 1000000.0`, `partial_rotary_factor = 0.25`, `factor = 1.0`.
@@ -160,21 +200,36 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
      `rope_freqs_global = [factor; rope_angles] ++ [+inf; half − rope_angles]` (unless
      `rope_angles == half && factor == 1.0`, i.e. plain RoPE) so the unrotated tail's inverse
      frequencies are zeroed (§2.3 step 4).
-4. **Tensor names and layout.** Decoder prefix $p$ is taken from the shortest
+4. **Tensor names, PLE weights, and allowed skips.** Decoder prefix $p$ is taken from the shortest
    `<p>embed_tokens.weight` name (`model.language_model.` on `Gemma4ForConditionalGeneration`).
-   Per layer $i$: `{p}layers.{i}.self_attn.{q,k,o}_proj.weight`, `v_proj.weight` iff
-   `has_v_proj`, `q_norm.weight`, `k_norm.weight` (`[head_dim_i]`), `input_layernorm.weight`,
-   `post_attention_layernorm.weight`, `pre_feedforward_layernorm.weight`,
-   `mlp.{gate,up,down}_proj.weight`, `post_feedforward_layernorm.weight`, optional `layer_scalar`
-   (`[1]` F32; `layer_output_scale.weight` alias). With `enable_moe_block = true`, every layer also
-   has the parallel MoE branch: `router.proj.weight` (`[E, D]` F32 linear), `router.scale` (`[D]`
-   F32), `router.per_expert_scale` (`[E]` F32, gathered per expert as the down-expert scale),
-   `experts.gate_up_proj` (`[E, 2·F_exp, D]`) fused with `experts.down_proj` (`[E, D, F_exp]`)
-   loaded by `Experts::load_hf_fused_v5`, and `pre_feedforward_layernorm_2.weight`,
-   `post_feedforward_layernorm_1.weight`, `post_feedforward_layernorm_2.weight`. Final
-   `{p}norm.weight` and an untied `lm_head.weight` (at the root or alongside the decoder prefix when
-   `tie_word_embeddings` is not `true`). Norms keep their stored dtype; F32 scaling/router arrays
-   are widened only when not already `F32` (mapped views preserved).
+   Per layer $i$: `{p}layers.{i}.self_attn.q_proj.weight`, `{p}layers.{i}.self_attn.o_proj.weight`,
+   `q_norm.weight` (`[head_dim_i]`), and — on donor layers $i < \mathrm{first\_kv\_shared}$ only —
+   `k_proj.weight`, `k_norm.weight` (`[head_dim_i]`), and `v_proj.weight` iff `has_v_proj`;
+   `input_layernorm.weight`, `post_attention_layernorm.weight`, `pre_feedforward_layernorm.weight`,
+   `mlp.{gate,up,down}_proj.weight` (`intermediate_size` on $i < \mathrm{first\_kv\_shared}$, or
+   `2 · intermediate_size` on $i \ge \mathrm{first\_kv\_shared}$ when `use_double_wide_mlp`),
+   `post_feedforward_layernorm.weight`, optional `layer_scalar` (`[1]` F32;
+   `layer_output_scale.weight` alias). When `hidden_size_per_layer_input` ($d_{\mathrm{ple}}$) $> 0$,
+   the checkpoint also carries host-only `{p}embed_tokens_per_layer.weight`
+   (`[V_ple, L · d_ple]` in `{BF16, F16, F32}`), `{p}per_layer_model_projection.weight`
+   (`[L · d_ple, D]`), `{p}per_layer_projection_norm.weight` (`[d_ple]`, promoted to `F32`), and per
+   layer `{p}layers.{i}.per_layer_input_gate.weight` (`[d_ple, D]`),
+   `{p}layers.{i}.per_layer_projection.weight` (`[D, d_ple]`), and
+   `{p}layers.{i}.post_per_layer_input_norm.weight` (`[D]`, promoted to `F32`). With
+   `enable_moe_block = true`, every layer also has the parallel MoE branch: `router.proj.weight`
+   (`[E, D]` F32 linear), `router.scale` (`[D]` F32), `router.per_expert_scale` (`[E]` F32,
+   gathered per expert as the down-expert scale), `experts.gate_up_proj` (`[E, 2·F_exp, D]`) fused
+   with `experts.down_proj` (`[E, D, F_exp]`) loaded by `Experts::load_hf_fused_v5`, and
+   `pre_feedforward_layernorm_2.weight`, `post_feedforward_layernorm_1.weight`,
+   `post_feedforward_layernorm_2.weight`. Final `{p}norm.weight` and an untied `lm_head.weight` (at
+   the root or alongside the decoder prefix when `tie_word_embeddings` is not `true`). Block norms
+   keep their stored dtype; 1-D PLE norm weights (`per_layer_projection_norm.weight`,
+   `post_per_layer_input_norm.weight`) and F32 scaling/router arrays are widened to materialized
+   `F32` when not already `F32` (so widened `try_rms_norm` collapses via `HeadKind::RmsNorm`;
+   already-`F32` mapped views are preserved). Multimodal towers (`audio_tower.*`, `embed_audio.*`,
+   `vision_tower.*`, `embed_vision.*`, `multi_modal_projector.*`) and redundant
+   `layers.{i}.self_attn.{k_proj,v_proj,k_norm,v_norm}.*` on $i \ge \mathrm{first\_kv\_shared}$ are
+   the only silently skipped safetensors prefixes.
 5. **Zero-copy projections and fused experts.**
    - `Projections::new` returns `Projections::Separate(parts)` unchanged when every part is
      `Linear::Dense` and at least one weight is a mapped view (never fusing mapped weights into an
@@ -187,17 +242,18 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
      and `dw` outputs on `Device::Gpu == Device::Cpu`. The GGUF fused split
      (`crate::gguf::gemma4::load_split_gate_up`) likewise keeps strided views when mapped and only
      materialises `has_quant` copies for non-mapped weights.
-6. **Fail-closed refusals (`Error::Unsupported` / `Error::Format`):** PLE/mobile-variant tensors
-   (`per_layer_input`, `embed_tokens_per_layer`, `per_layer_model_projection`, `per_layer_projection`),
-   `hidden_size_per_layer_input > 0`, `num_kv_shared_layers > 0`, `use_double_wide_mlp = true`,
-   `attention_bias = true`, `use_bidirectional_attention = "all"`, a non-`gelu_pytorch_tanh`
-   `hidden_activation`/`hidden_act`, an unsupported `layer_types` entry or `rope_type`, a quantised
-   `.scales` tensor, a `v_proj` mismatch against `attention_k_eq_v`/layer type, router/experts
-   presence mismatch against `enable_moe_block`, a missing `lm_head.weight` when
-   `tie_word_embeddings = false`, and a missing `embed_tokens.weight` all fail with a message naming
-   the offending key/tensor (for example `Gemma 4 hidden_size_per_layer_input > 0 (per-layer token
-   embedding mobile variant is not supported)` and
-   `{name}: quantised tensors are not supported by the Gemma 4 safetensors loader (dense float only)`).
+6. **Fail-closed refusals (`Error::Unsupported` / `Error::Format`):** invalid KV-sharing topology
+   (`num_kv_shared_layers >= num_hidden_layers` **R1**, missing same-kind donor **R2**, shared/donor
+   `num_key_value_heads` mismatch **R3**), invalid PLE dimensions (`vocab_size_per_layer_input == 0`
+   or `num_layers * d_ple` overflow **R4**), PLE tensor present when `d_ple == 0` (**R5**) or
+   missing when `d_ple > 0` (**R6**), `use_double_wide_mlp = true` without KV-sharing or with MoE or
+   `intermediate_size * 2` overflow (**R7**), PLE table dtype outside `{BF16, F16, F32}` (**R9**),
+   malformed non-null optional integer in `config.json` (**R18**), `attention_bias = true`,
+   `use_bidirectional_attention = "all"`, a non-`gelu_pytorch_tanh` `hidden_activation`/`hidden_act`,
+   an unsupported `layer_types` entry or `rope_type`, a quantised `.scales` tensor, a donor `v_proj`
+   mismatch against `attention_k_eq_v`/layer type, router/experts presence mismatch against
+   `enable_moe_block`, a missing `lm_head.weight` when `tie_word_embeddings = false`, and a missing
+   `embed_tokens.weight` all fail closed before GPU allocation.
 7. **Density for merge.** A BF16 safetensors Gemma 4 model reports `is_dense_float() == true`,
    `weight_kind_summary() == "bf16 dense"` and `activation_dtype() == BF16`; it passes
    `merge_into` / `merge_attached` and safetensors export preconditions (see
@@ -241,9 +297,11 @@ $$y_{\mathrm{comb}} = \mathrm{rms\_norm}(y_f, w_{\mathrm{post\_ffw\_norm}, i}, \
 ### 3.3 Residual & Per-Layer Scalar (`layer_output_scale`)
 
 $$z = R_{\mathrm{dt}}(u + y_{\mathrm{comb}})$$
+When $d_{\mathrm{ple}} = 0$, $z' = z$; when $d_{\mathrm{ple}} > 0$, Stage B gated PLE injection
+(§3.5.2) maps $z \mapsto z'$ before `layer_output_scale`:
 $$x^{(i+1)} = \begin{cases}
-  R_{\mathrm{dt}}\!\bigl(\text{f32}(z) \cdot \alpha_{\mathrm{layer}, i}\bigr) & \text{if } \texttt{blk.\{i\}.layer\_output\_scale.weight} \text{ present} \\
-  z & \text{otherwise}
+  R_{\mathrm{dt}}\!\bigl(\text{f32}(z') \cdot \alpha_{\mathrm{layer}, i}\bigr) & \text{if } \texttt{blk.\{i\}.layer\_output\_scale.weight} \text{ present} \\
+  z' & \text{otherwise}
 \end{cases}$$
 
 ### 3.4 Output Head & `tanh` Softcap ($C = 30.0$)
@@ -252,6 +310,71 @@ $$x^{(i+1)} = \begin{cases}
 2. $z_0 = \mathcal{L}_{\mathrm{head}}(h_{\mathrm{out}})$ (`output.weight`, or tied `token_embd.weight`).
 3. Apply `final_logit_softcapping` ($C = 30.0$) in `f32` via `softcap_f32` (`HeadPost`), shared by
    `logits_from_hidden` and `lora::train::target_nlls`.
+
+### 3.5 Per-Layer Embeddings (PLE Stage A & Stage B), Shared-KV Reuse, and Quant Floor
+
+When $d_{\mathrm{ple}} = \text{hidden\_size\_per\_layer\_input}$
+(`gemma4.embedding_length_per_layer_input`) $> 0$ (e.g. $d_{\mathrm{ple}} = 256$,
+$V_{\mathrm{ple}} = 262144$ on `gemma-4-E4B-it` and `gemma-4-E2B-it`):
+
+#### 3.5.1 Stage A — Precomputation Once Before Layer `0`
+
+1. **Raw token IDs and OOB / media zero-fill**: Stage A inspects raw `tokens_in` *before*
+   `model_tokens()` media clamping. For any token with `(id as i32) < 0`, `(id as usize) >= V_ple`,
+   or `vision::media::is_media(id)`, $t_{b, s, i} = +0.0_{\mathrm{dt}}^{d_{\mathrm{ple}}}$ with
+   **zero table gather** (and zero `madvise` / slice indexing).
+2. **Pinned `f64 → f32` scale constants** (`reference::ops::sqrt_f64`, never `1.0_f32 / sqrt_f32(D)`
+   which suffers a 1-ULP error `0x3cd105eb` at $D = 1536$):
+   - $s_p = \text{f32}\!\bigl(\sqrt{\text{f64}(d_{\mathrm{ple}})}\bigr)$ (`0x41800000` at
+     $d_{\mathrm{ple}} = 256$).
+   - $s_{\mathrm{ctx}} = \text{f32}\!\bigl(1.0_{\text{f64}} / \sqrt{\text{f64}(D)}\bigr)$
+     (`0x3cd105ec` at `E2B` $D = 1536$; `0x3ca1e89b` at `E4B` $D = 2560$).
+   - $s_{\mathrm{comb}} = \text{f32}\!\bigl(1.0_{\text{f64}} / \sqrt{2.0_{\text{f64}}}\bigr)$
+     (`0x3f3504f3`).
+3. **Stage A evaluation order** (reshaping $\mathcal{L}_{\mathrm{model\_proj}}(x^{(0)})$ from
+   $[B, T, L \cdot d_{\mathrm{ple}}]$ to $[B, T, L, d_{\mathrm{ple}}]$ *before* $s_{\mathrm{ctx}}$
+   scaling so T2 `fuse.rs` collapses steps (b)–(d) into **1 0-ULP `HeadKind::RmsNorm` dispatch**):
+   - (a) Host table gather + `reference` decode + scale:
+     $$t_i = R_{\mathrm{dt}}\!\bigl(\text{f32}(E_{\mathrm{ple}}[\mathrm{id}, i, :]) \cdot s_p\bigr) \in \mathrm{dt}^{[B, T, d_{\mathrm{ple}}]}$$
+   - (b) Context projection & scale:
+     $$p = R_{\mathrm{dt}}\!\bigl(\text{f32}(\mathrm{reshape}(\mathcal{L}_{\mathrm{model\_proj}}(x^{(0)}), [B, T, L, d_{\mathrm{ple}}])) \cdot s_{\mathrm{ctx}}\bigr)$$
+   - (c) Widened F32 RMSNorm (`w_proj_norm_f32` $\in \text{F32}^{[d_{\mathrm{ple}}]}$):
+     $$c = R_{\mathrm{dt}}\!\bigl(\mathrm{rms\_norm\_row}(\text{f32}(p),\, w_{\mathrm{proj\_norm}, \text{f32}},\, \varepsilon)\bigr)$$
+   - (d) Combine:
+     $$\mathrm{ple} = R_{\mathrm{dt}}\!\bigl((\text{f32}(c) + \text{f32}(t)) \cdot s_{\mathrm{comb}}\bigr) \in \mathrm{dt}^{[B, T, L, d_{\mathrm{ple}}]}$$
+     Per-layer slice $\mathrm{ple}_i$ (`[B, T, d_ple]`) is extracted via `try_slice(2, i, i + 1)` +
+     `try_reshape(&[B, T, d_ple])`.
+
+#### 3.5.2 Stage B — End-of-Layer Gated Injection (Three-Rounding Tail)
+
+Given post-FFN residual $z = R_{\mathrm{dt}}(u + y_{\mathrm{comb}})$:
+
+1. $\mathrm{gated}_i = \mathrm{geglu}\!\bigl(\mathcal{L}_{\mathrm{inp\_gate}, i}(z),\, \mathrm{ple}_i\bigr) = R_{\mathrm{dt}}\!\bigl(\mathrm{gelu\_tanh\_f32}(\text{f32}(\mathcal{L}_{\mathrm{inp\_gate}, i}(z))) \cdot \text{f32}(\mathrm{ple}_i)\bigr)$.
+2. $\mathrm{proj}_i = \mathcal{L}_{\mathrm{proj}, i}(\mathrm{gated}_i) \in \mathrm{dt}^{[B, T, D]}$.
+3. **Locked three-rounding tail** (widened `w_post_norm_f32` $\in \text{F32}^{[D]}$, collapsed by T2
+   `fuse.rs` into **1 0-ULP `HeadKind::RmsNorm` dispatch** preserving every intermediate `dt`
+   rounding):
+   $$\mathrm{normed}_i = R_{\mathrm{dt}}\!\bigl(\mathrm{rms\_norm\_row}(\text{f32}(\mathrm{proj}_i),\, w_{\mathrm{post\_norm}, i, \text{f32}},\, \varepsilon)\bigr)$$
+   $$z' = R_{\mathrm{dt}}\!\bigl(\text{f32}(z) + \text{f32}(\mathrm{normed}_i)\bigr)$$
+   $$x^{(i+1)} = R_{\mathrm{dt}}\!\bigl(\text{f32}(z') \cdot \alpha_{\mathrm{layer}, i}\bigr) \quad (\text{or } z' \text{ if } \alpha_{\mathrm{layer}, i} \text{ absent})$$
+
+#### 3.5.3 Shared-KV Read-Only Reuse & Upstream GGUF Mapping
+
+- Shared layers $i \ge \mathrm{first\_kv\_shared}$ attend over post-`k_norm`, post-`v_norm`,
+  post-RoPE $(K_{r_i}, V_{r_i})$ appended by donor layer $r_i$ in the **current** forward pass
+  (`new_kv[r_i]` via `KvCache::attend_readonly`, never stale `ca.layers[r_i]`), with zero cache
+  append, zero donor cursor advance, and zero RoPE re-application (0-ULP identical to a
+  byte-identical copy).
+- Upstream Gemma 3n / Gemma 4 GGUF tensor stems: `per_layer_token_embd.weight`,
+  `per_layer_model_proj.weight`, `per_layer_proj_norm.weight`, and per-layer
+  `blk.{i}.{inp_gate,proj,post_norm,layer_output_scale}.weight`; `gemma4.feed_forward_length`
+  parses either a scalar `u32` (`E4B`) or a length-$L$ integer array (`E2B` double-wide shared
+  layers, **R8**).
+- **GGUF PLE quant floor (**R9**):** all PLE tensors (`per_layer_{token_embd,model_proj,proj_norm}.weight`
+  and `blk.{i}.{inp_gate,proj,post_norm}.weight`) accept only `{F32, F16, BF16, Q8_0, Q6_K, Q5_K,
+  Q4_K}` and refuse sub-`Q4_K` types (`Q2_K`, `Q3_K`, `IQ*`, etc.). For custom quantisation with
+  `gguf_quantize`, `>= Q5_K` (`BF16`/`F16`/`Q8_0` preferred) on `per_layer_token_embd.weight` via
+  `--tensor-type` is recommended.
 
 ---
 
@@ -272,10 +395,17 @@ $$x^{(i+1)} = \begin{cases}
 
 ## 5. Native LoRA / QLoRA & Test Obligations
 
-- Every block's 2-D projections (`self_attn.{q,k,o}_proj`, `self_attn.v_proj` on layers with
-  `attn_v.weight`, and dense `mlp.{gate,up,down}_proj`) are adaptable via `LoraAdapter` /
-  `LoraTrainer` with PEFT path prefix `base_model.model.model.language_model.` (matching Hugging
-  Face PEFT on `Gemma4ForConditionalGeneration`).
+- Every block's 2-D projections (`self_attn.{q,o}_proj`, `self_attn.k_proj` on donor layers
+  $i < \mathrm{first\_kv\_shared}$ [`has_k_proj`], `self_attn.v_proj` on donor layers with
+  `attn_v.weight` [`has_v_proj`], and dense `mlp.{gate,up,down}_proj` honoring per-layer
+  `intermediate_size`) are adaptable via `LoraAdapter` / `LoraTrainer` with PEFT path prefix
+  `base_model.model.model.language_model.` (matching Hugging Face PEFT on
+  `Gemma4ForConditionalGeneration`). PLE projections (`per_layer_model_projection`,
+  `per_layer_input_gate`, `per_layer_projection`) do not take LoRA adapters (**R14**), and
+  `merge_into(..., Some(target_dtype))` is refused on PLE models (**R14**; same-dtype
+  `merge_into(..., None)` is supported on dense float PLE models). Slice 1 refuses `B > 1` batched
+  decode (**R10**), `serve --slots > 1` (**R11**), and `wsp` / `probes` / `imatrix` (**R15**) on
+  PLE / shared-KV models.
 - `--targets` that name MoE experts or a shared expert (`experts`, `attn+experts`, `shared-expert`,
   ...) are refused: the 128 routed experts take no adapters, and Gemma 4 has no `shared_expert`
   (its always-on branch is the dense `mlp.*` above, adapted by `mlp` / `attn+mlp` / `all-linear`).

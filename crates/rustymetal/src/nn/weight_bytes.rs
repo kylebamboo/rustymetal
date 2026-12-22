@@ -29,6 +29,22 @@ impl LlamaModel {
         self.count_weight_bytes(true)
     }
 
+    /// Anonymous host heap bytes held by a non-Metal host-only `PleTable` (`0` when `mmap`'d;
+    /// full table bytes under `--no-mmap` or `mmap` fallback).
+    pub fn host_only_ple_owned_bytes(&self) -> usize {
+        let g4 = self
+            .gemma4
+            .as_ref()
+            .and_then(|g| g.ple.as_ref())
+            .map_or(0, |p| p.table.host_owned_bytes());
+        let q4 = self
+            .qwen4
+            .as_ref()
+            .and_then(|q| q.ple_table.as_ref())
+            .map_or(0, |t| t.host_owned_bytes());
+        g4.saturating_add(q4)
+    }
+
     fn count_weight_bytes(&self, include_adapter: bool) -> (usize, usize) {
         let mut seen_bufs = std::collections::HashSet::new();
         let mut seen_views = std::collections::HashSet::new();
@@ -75,6 +91,7 @@ impl LlamaModel {
                 add(a);
             }
         }
+        owned = owned.saturating_add(self.host_only_ple_owned_bytes());
         (owned, mapped)
     }
 }

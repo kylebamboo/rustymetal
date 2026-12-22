@@ -28,7 +28,10 @@ impl LlamaModel {
         if self.qwen4.is_some() {
             return self.attn_impl != crate::AttnImpl::Flash;
         }
-        if self.gemma4.is_some() || self.deepseek2.is_some() || self.glm5.is_some() {
+        if let Some(g4) = &self.gemma4 {
+            return !g4.config.has_ple_or_kv_sharing();
+        }
+        if self.deepseek2.is_some() || self.glm5.is_some() {
             return true;
         }
         self.generic_gqa_batch()
@@ -106,12 +109,17 @@ impl LlamaModel {
                 self, q4, slot_tokens, caches, capture_spec_steps, all_rows_per_slot,
             );
         }
-        if let Some(g4) = &self.gemma4
-            && self.steer.is_none()
-        {
-            return crate::gemma4::forward_batch_tokens_selected(
-                self, g4, slot_tokens, caches, all_rows_per_slot,
-            );
+        if let Some(g4) = &self.gemma4 {
+            if g4.config.has_ple_or_kv_sharing() {
+                return Err(Error::Unsupported(
+                    "Gemma 4 PLE / KV-sharing model does not support batched decode (B > 1) in this build: use B = 1".into(),
+                ));
+            }
+            if self.steer.is_none() {
+                return crate::gemma4::forward_batch_tokens_selected(
+                    self, g4, slot_tokens, caches, all_rows_per_slot,
+                );
+            }
         }
         if let Some(ds) = &self.deepseek2
             && self.steer.is_none()

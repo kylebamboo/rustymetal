@@ -68,6 +68,11 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
             "WSP weight editing is not supported on {arch} models"
         )));
     }
+    if model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)".into(),
+        ));
+    }
     Ok(())
 }
 

@@ -383,8 +383,13 @@ impl KvCache {
         self.len == 0
     }
 
-    pub(crate) fn num_layers(&self) -> usize {
+    pub fn num_layers(&self) -> usize {
         self.layers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_layer_for_test(&mut self, i: usize) {
+        self.layers[i] = None;
     }
 
     /// Rows of storage currently reserved per layer (largest layer capacity if a partial shrink failed).
@@ -558,6 +563,23 @@ impl KvCache {
     /// cache itself is in full unquantised mode) and `fast_attn` for T1 `simdgroup_matrix` prefill.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend_window_mode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<(Array, (Array, Array))> {
+        let t = k.shape()[2];
+        self.check_attend_preconditions(t, layer_window, attn)?;
+        Self::release_prefill_scratch(t);
+        let (kb, vb) = self.append_kv_raw(i, k, v)?;
+        let o = self.attend_over_stores(q, &kb, &vb, t, scale, layer_window, attn, fast_attn)?;
+        Ok((o, (kb, vb)))
+    }
+
+    /// Read-only attention over post-append donor `(kb, vb)` stores from the current forward pass
+    /// (`docs/FP_CONTRACT_GEMMA4.md` §3.5.3): zero `append_kv_raw`, zero cursor advance.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attend_readonly(&self, q: &Array, kb: &Array, vb: &Array, t: usize, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<Array> {
+        self.check_attend_preconditions(t, layer_window, attn)?;
+        self.attend_over_stores(q, kb, vb, t, scale, layer_window, attn, fast_attn)
+    }
+
+    fn check_attend_preconditions(&self, t: usize, layer_window: u32, attn: crate::AttnImpl) -> Result<()> {
         let cfg = &self.config;
         if layer_window > 0 && (cfg.window.is_some() || cfg.quant.is_some()) {
             return Err(Error::Unsupported("per-layer sliding-window attention does not support --kv-window or --kv-quant cache overrides".into()));
@@ -568,16 +590,17 @@ impl KvCache {
         if attn == crate::AttnImpl::Flash {
             crate::flash::kv_supported(cfg.window.is_some(), cfg.quant)?;
         }
-        let (offset, t) = (self.len, k.shape()[2]);
-        Self::release_prefill_scratch(t);
-        let (need, hkv, d, layout) = (offset + t, k.shape()[1], k.shape()[3], cfg.layout());
-        if let Some(c) = cfg.chunk()
-            && cfg.window.is_some()
-            && t > c
-        {
+        if let Some(c) = cfg.chunk() && cfg.window.is_some() && t > c {
             return Err(Error::Internal(format!("window-mode forward of {t} tokens exceeds the chunk of {c}")));
         }
-        let (kb, vb) = self.append_kv_raw(i, k, v)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_over_stores(&self, q: &Array, kb: &Array, vb: &Array, t: usize, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<Array> {
+        let (cfg, offset) = (&self.config, self.len);
+        let (need, hkv, layout) = (offset + t, kb.shape()[1], cfg.layout());
+        let d = q.shape()[3];
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let o = match (cfg.window, cfg.quant) {
             (None, None) => {
@@ -611,7 +634,7 @@ impl KvCache {
                 Array::try_fast_flash_attention_q8(q, &ks, &vs, scale, AttnMask::Causal { offset: off32, window: layer_window })?
             }
             // flash over the 8-bit cache: one node reading the packed rows, any T
-            (None, Some(qz)) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, &kb, &vb, scale, off32, layout, Some(qz), attn)?,
+            (None, Some(qz)) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, kb, vb, scale, off32, layout, Some(qz), attn)?,
             (None, Some(qz)) if t > 1 => {
                 // multi-row calls: attention over the dequantised rows (T1 flash prefill when fast)
                 let dk = Array::try_kv_dequantize(&kb.try_slice(2, 0, need)?, d, qz, q.dtype())?;
@@ -624,13 +647,8 @@ impl KvCache {
                 }
             }
             // flash over the window (+ sinks) cache: one node, any T (docs/FP_CONTRACT_FLASH_KV.md)
-            (Some(_), None) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, &kb, &vb, scale, off32, layout, None, attn)?,
+            (Some(_), None) if attn == crate::AttnImpl::Flash => Array::try_kv_attention_with(q, kb, vb, scale, off32, layout, None, attn)?,
             (Some(_), quant) if t > 1 => {
-                // multi-row calls: the call's key range (sinks, then the first row's window start
-                // to the last position) gathered dense (only those rows dequantised), the dot
-                // products by matmul (each R(dot_chain_d) exactly), then the per-row softmax and
-                // P.V over the visible keys. Query rows are independent, so they run in blocks
-                // whose scores fit KV_PREFILL_SCRATCH: bounded memory, the same bits.
                 let (s, first, last) = (layout.sinks as usize, layout.visible(offset), need - 1);
                 let su = s.min(need);
                 let wl = first.w0.max(s);
@@ -649,7 +667,7 @@ impl KvCache {
                         None => store::widened(&rows, q.dtype()),
                     }
                 };
-                let (ku, vu) = (gather(&kb)?, gather(&vb)?);
+                let (ku, vu) = (gather(kb)?, gather(vb)?);
                 let kt = ku.try_transpose(&[0, 1, 3, 2])?;
                 let g = q.shape()[1] / hkv;
                 let flat = KvLayout { ring: 0, ..layout };
@@ -666,9 +684,9 @@ impl KvCache {
                 let refs: Vec<&Array> = outs.iter().collect();
                 if refs.len() == 1 { outs.swap_remove(0) } else { Array::try_concatenate(&refs, 2)? }
             }
-            (_, quant) => Array::try_kv_attention(q, &kb, &vb, scale, off32, layout, quant)?,
+            (_, quant) => Array::try_kv_attention(q, kb, vb, scale, off32, layout, quant)?,
         };
-        Ok((o, (kb, vb)))
+        Ok(o)
     }
 }
 

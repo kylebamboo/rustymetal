@@ -277,9 +277,12 @@ impl LlamaModel {
         self.f32_residual
     }
 
-    /// Logical KV cache slots (`config.num_layers`, or `cache_slots()` on `inkling2_loop`).
-    pub(crate) fn cache_layers(&self) -> usize {
-        if let Some(nb) = &self.nanbeige {
+    /// Logical KV cache slots (`config.num_layers`, `first_kv_shared` on KV-sharing Gemma 4, or
+    /// `cache_slots()` on `inkling2_loop`).
+    pub fn cache_layers(&self) -> usize {
+        if let Some(g4) = &self.gemma4 {
+            g4.topology.cache_layers
+        } else if let Some(nb) = &self.nanbeige {
             nb.logical_layers()
         } else if let Some(ink) = &self.inkling2 {
             ink.config.cache_slots()

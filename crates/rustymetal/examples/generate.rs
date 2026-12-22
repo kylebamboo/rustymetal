@@ -292,6 +292,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let dir = std::path::Path::new(dir.as_str());
 
     let t0 = Instant::now();
+    if low_mem {
+        rustymetal::alloc::set_max_cached_bytes(256 << 20);
+    }
     // a model directory (safetensors + tokenizer.json) or a single .gguf file
     let (tok, mut model) = if dir.extension().is_some_and(|e| e == "gguf") {
         let g = rustymetal::gguf::Gguf::open(dir, device)?;
@@ -310,7 +313,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         fuse_adapter_into(f, &mut model)?;
     }
     if low_mem {
-        rustymetal::alloc::set_max_cached_bytes(256 << 20);
         kv.prefill_chunk = kv.prefill_chunk.or(Some(512));
         if attn.is_none() && model.low_mem_flash() {
             attn = Some(rustymetal::AttnImpl::Flash);

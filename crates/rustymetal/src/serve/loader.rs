@@ -37,33 +37,21 @@ pub(crate) fn estimate_model_bytes(cfg: &ModelEntryConfig) -> Result<u64> {
 
 fn estimate_path_weight_bytes(path: &Path) -> Result<u64> {
     if path.is_file() {
-        // Multi-shard GGUF (`*-00001-of-0000N.gguf`): sum all shards if present.
-        if let Some(total) = sum_gguf_shards(path) {
-            return Ok(total);
-        }
-        let meta = std::fs::metadata(path)
-            .map_err(|e| Error::Io(format!("stat {}: {e}", path.display())))?;
-        return Ok(meta.len());
+        return crate::preflight::estimate_weight_bytes_with(path, crate::filemap::map_weight_files());
     }
     if path.is_dir() {
-        let mut total = 0u64;
         let rd = std::fs::read_dir(path)
             .map_err(|e| Error::Io(format!("read_dir {}: {e}", path.display())))?;
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("safetensors")
-                && let Ok(m) = entry.metadata()
-            {
-                total = total.saturating_add(m.len());
-            }
-        }
-        if total == 0 {
+        let any_st = rd
+            .flatten()
+            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("safetensors"));
+        if !any_st {
             return Err(Error::Format(format!(
                 "no .safetensors weight files found in {}",
                 path.display()
             )));
         }
-        return Ok(total);
+        return crate::preflight::estimate_weight_bytes_with(path, crate::filemap::map_weight_files());
     }
     Err(Error::Io(format!("model path does not exist: {}", path.display())))
 }
@@ -83,23 +71,38 @@ fn vision_bytes(has_media: bool, mmproj: Option<&Path>) -> Result<u64> {
     Ok(file.saturating_add(crate::vision::DEFAULT_MEDIA_BUDGET as u64))
 }
 
-fn sum_gguf_shards(first: &Path) -> Option<u64> {
-    let name = first.file_name()?.to_str()?;
-    let idx = name.find("-00001-of-")?;
-    let rest = &name[idx + "-00001-of-".len()..];
-    let n_str = rest.strip_suffix(".gguf")?;
-    let total_shards: usize = n_str.parse().ok()?;
-    if total_shards <= 1 || total_shards > 256 {
+fn gemma4_safetensors_kv_elems_per_token(root: &crate::json::Json) -> Option<u64> {
+    let mt = root
+        .get("model_type")
+        .and_then(crate::json::Json::as_str)
+        .or_else(|| root.get("text_config").and_then(|t| t.get("model_type")).and_then(crate::json::Json::as_str))?;
+    if mt != "gemma4" && mt != "gemma4_text" {
         return None;
     }
-    let dir = first.parent()?;
-    let prefix = &name[..idx];
-    let mut sum = 0u64;
-    for i in 1..=total_shards {
-        let shard = dir.join(format!("{prefix}-{i:05}-of-{total_shards:05}.gguf"));
-        sum = sum.saturating_add(std::fs::metadata(&shard).ok()?.len());
+    let t = crate::rope::text_config(root).ok()?;
+    let int = |k: &str| t.get(k).and_then(crate::json::Json::as_u64);
+    let num_layers = usize::try_from(int("num_hidden_layers")?).ok()?;
+    let shared = usize::try_from(int("num_kv_shared_layers").unwrap_or(0)).ok()?;
+    let donors = num_layers.saturating_sub(shared);
+    let heads = int("num_attention_heads")?;
+    let hkv_base = int("num_key_value_heads").unwrap_or(heads);
+    let k_eq_v = t.get("attention_k_eq_v").and_then(crate::json::Json::as_bool).unwrap_or(false);
+    let hkv_glo = int("num_global_key_value_heads").filter(|&n| n > 0).unwrap_or(hkv_base);
+    let hd_swa = int("head_dim").or_else(|| int("hidden_size").map(|d| d / heads.max(1)))?;
+    let hd_glo = int("global_head_dim").or_else(|| root.get("global_head_dim").and_then(crate::json::Json::as_u64)).unwrap_or(512);
+    let mut is_swa: Vec<bool> = match t.get("layer_types").and_then(crate::json::Json::as_array) {
+        Some(arr) if arr.len() == num_layers => arr.iter().map(|v| v.as_str() == Some("sliding_attention")).collect(),
+        _ => (0..num_layers).map(|i| (i + 1) % 6 != 0).collect(),
+    };
+    if let Some(last) = is_swa.last_mut() {
+        *last = false;
     }
-    Some(sum)
+    let mut elems = 0u64;
+    for &swa in &is_swa[..donors] {
+        let (hkv, hd) = if swa { (hkv_base, hd_swa) } else { (if k_eq_v { hkv_glo } else { hkv_base }, hd_glo) };
+        elems = elems.saturating_add(hkv.saturating_mul(hd).saturating_mul(2));
+    }
+    Some(elems)
 }
 
 fn estimate_path_kv_bytes(path: &Path, ctx_size: usize, slots: usize, kv_cfg: &KvCacheConfig) -> u64 {
@@ -115,14 +118,18 @@ fn estimate_path_kv_bytes(path: &Path, ctx_size: usize, slots: usize, kv_cfg: &K
     if path.is_dir()
         && let Ok(bytes) = std::fs::read(path.join("config.json"))
         && let Ok(j) = crate::json::parse_bytes(&bytes)
-        && let Ok(c) = Config::from_json(&j)
     {
-        let per_tok = (c.num_layers as u64)
-            .saturating_mul(c.num_kv_heads as u64)
-            .saturating_mul(c.head_dim as u64)
-            .saturating_mul(2)
-            .saturating_mul(elem_bytes);
-        return per_tok.saturating_mul(eff_ctx).saturating_mul(slots as u64);
+        if let Some(elems) = gemma4_safetensors_kv_elems_per_token(&j) {
+            return elems.saturating_mul(elem_bytes).saturating_mul(eff_ctx).saturating_mul(slots as u64);
+        }
+        if let Ok(c) = Config::from_json(&j) {
+            let per_tok = (c.num_layers as u64)
+                .saturating_mul(c.num_kv_heads as u64)
+                .saturating_mul(c.head_dim as u64)
+                .saturating_mul(2)
+                .saturating_mul(elem_bytes);
+            return per_tok.saturating_mul(eff_ctx).saturating_mul(slots as u64);
+        }
     }
     // GGUF: the KV geometry from the header (the file is mapped, never read into memory). The
     // fixed fallback only applies when the header lacks it.
@@ -154,6 +161,32 @@ fn gguf_kv_elems_per_token(path: &Path) -> Option<u64> {
     let heads = int("attention.head_count")?;
     let key_len = int("attention.key_length").or_else(|| int("embedding_length").map(|d| d / heads.max(1)))?;
     let value_len = int("attention.value_length").unwrap_or(key_len);
+    if arch == "gemma4" {
+        let n_layers = usize::try_from(layers).ok()?;
+        let shared = usize::try_from(int("attention.shared_kv_layers").unwrap_or(0)).ok()?;
+        let donors = n_layers.saturating_sub(shared);
+        let key_swa = int("attention.key_length_swa").unwrap_or(key_len);
+        let val_swa = int("attention.value_length_swa").unwrap_or(key_swa);
+        let is_swa: Vec<bool> = match get("attention.sliding_window_pattern") {
+            Some(v) if v.as_array().is_some() => v.as_array()?.as_bools()?.get(..n_layers)?.to_vec(),
+            Some(v) => reference::muse::swa_pattern_from_period(n_layers, usize::try_from(v.as_u64()?).ok()?),
+            None => reference::muse::swa_pattern_from_period(n_layers, 6),
+        };
+        let hkvs: Vec<u64> = match get("attention.head_count_kv") {
+            None => vec![heads; n_layers],
+            Some(v) => match (v.as_u64(), v.as_array()) {
+                (Some(n), _) => vec![n; n_layers],
+                (None, Some(a)) => a.to_u64s()?.get(..n_layers)?.to_vec(),
+                (None, None) => return None,
+            },
+        };
+        let mut elems = 0u64;
+        for i in 0..donors {
+            let kv_dim = if is_swa[i] { key_swa.saturating_add(val_swa) } else { key_len.saturating_add(value_len) };
+            elems = elems.saturating_add(hkvs[i].saturating_mul(kv_dim));
+        }
+        return Some(elems);
+    }
     let kv_heads_total = match get("attention.head_count_kv") {
         None => heads.saturating_mul(layers),
         Some(v) => match (v.as_u64(), v.as_array()) {
@@ -266,6 +299,11 @@ pub(crate) fn build_loaded_bundle(
     wake_hook: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<LoadedBundle> {
     cfg.serve.validate()?;
+    if cfg.serve.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
+        ));
+    }
     if let Some(dm) = draft.as_ref() {
         check_draft_arch(&model, dm, cfg.serve.kv_config)?;
     }

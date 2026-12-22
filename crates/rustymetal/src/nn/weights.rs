@@ -115,4 +115,10 @@ impl Weights {
         let &f = self.index.get(name).ok_or_else(|| Error::Format(format!("missing safetensors entry {name:?}")))?;
         self.files[f].raw_bytes(name)
     }
+
+    /// Backing file location `(info, path, image)` for host-only safetensors tables (`PleTable`).
+    pub(crate) fn file_location(&self, name: &str) -> Option<(&crate::safetensors::TensorInfo, &Path, &crate::filemap::FileImage)> {
+        let &f = self.index.get(name)?;
+        self.files[f].ple_location(name)
+    }
 }

@@ -3,7 +3,11 @@
 //! loader (`docs/FP_CONTRACT_GEMMA4.md` §2.4). Every tensor is read through `Weights::open_dir`
 //! mapped windows and kept in its stored dtype (zero-copy dense weights).
 
-use super::{Gemma4Config, Gemma4Extra, Gemma4LayerExtra, Gemma4MoeBranch};
+use super::{
+    Gemma4Config, Gemma4Extra, Gemma4LayerExtra, Gemma4LayerPle, Gemma4MoeBranch, Gemma4Ple,
+    resolve_gemma4_layer_topology,
+};
+use crate::gguf::GgmlType;
 use crate::json::Json;
 use crate::moe::{Experts, MAX_EXPERTS, MoeConfig, V3RoutingConfig};
 use crate::nn::{
@@ -20,16 +24,66 @@ fn as_bool(t: &Json, k: &str) -> Result<Option<bool>> {
     }
 }
 
-fn unsupported_tensors(w: &Weights) -> Result<()> {
-    for n in w.names() {
-        if n.contains("per_layer_input")
-            || n.contains("embed_tokens_per_layer")
-            || n.contains("per_layer_model_projection")
-            || n.contains("per_layer_projection")
-        {
-            return Err(Error::Unsupported(format!(
-                "Gemma 4 tensor {n:?} is a per-layer token embedding (PLE) weight: the mobile variant is not supported"
+fn is_skipped_multimodal_tensor(name: &str) -> bool {
+    const PREFIXES: [&str; 5] = [
+        "audio_tower.",
+        "embed_audio.",
+        "vision_tower.",
+        "embed_vision.",
+        "multi_modal_projector.",
+    ];
+    let rel = name.strip_prefix("model.").unwrap_or(name);
+    PREFIXES.iter().any(|p| name.starts_with(p) || rel.starts_with(p))
+}
+
+fn is_ple_safetensor_candidate(name: &str) -> bool {
+    name.contains("per_layer_input")
+        || name.contains("embed_tokens_per_layer")
+        || name.contains("per_layer_model_projection")
+        || name.contains("per_layer_projection")
+}
+
+fn validate_ple_safetensors(w: &Weights, p: &str, num_layers: usize, d_ple: usize) -> Result<()> {
+    if d_ple == 0 {
+        for n in w.names() {
+            if !is_skipped_multimodal_tensor(n) && is_ple_safetensor_candidate(n) {
+                return Err(Error::Format(format!(
+                    "Gemma 4 PLE tensor {n:?} present without hidden_size_per_layer_input > 0"
+                )));
+            }
+        }
+        return Ok(());
+    }
+    let mut allowed = std::collections::HashSet::with_capacity(3 + 3 * num_layers);
+    for stem in ["embed_tokens_per_layer.weight", "per_layer_model_projection.weight", "per_layer_projection_norm.weight"] {
+        let req = format!("{p}{stem}");
+        if !w.contains(&req) {
+            return Err(Error::Format(format!(
+                "Gemma 4 hidden_size_per_layer_input = {d_ple} but tensor {req:?} is missing"
             )));
+        }
+        allowed.insert(req);
+    }
+    for i in 0..num_layers {
+        for stem in ["per_layer_input_gate.weight", "per_layer_projection.weight", "post_per_layer_input_norm.weight"] {
+            let req = format!("{p}layers.{i}.{stem}");
+            if !w.contains(&req) {
+                return Err(Error::Format(format!(
+                    "Gemma 4 hidden_size_per_layer_input = {d_ple} but tensor {req:?} is missing"
+                )));
+            }
+            allowed.insert(req);
+        }
+    }
+    for n in w.names() {
+        if !is_skipped_multimodal_tensor(n) && is_ple_safetensor_candidate(n) && !allowed.contains(n) {
+            if n.ends_with(".scales") {
+                let base = n.trim_end_matches(".scales");
+                return Err(Error::Unsupported(format!(
+                    "{base}: quantised tensors are not supported by the Gemma 4 safetensors loader (dense float only)"
+                )));
+            }
+            return Err(Error::Unsupported(format!("Gemma 4 unexpected PLE tensor {n:?}")));
         }
     }
     Ok(())
@@ -121,18 +175,23 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
             },
         }
     }
-    if int("hidden_size_per_layer_input").unwrap_or(0) > 0 {
-        return Err(Error::Unsupported("Gemma 4 hidden_size_per_layer_input > 0 (per-layer token embedding mobile variant is not supported)".into()));
-    }
-    if int("num_kv_shared_layers").unwrap_or(0) > 0 {
-        return Err(Error::Unsupported(format!(
-            "Gemma 4 num_kv_shared_layers = {} (KV-sharing mobile variant is not supported)",
-            int("num_kv_shared_layers").unwrap_or(0)
-        )));
-    }
-    if as_bool(&t, "use_double_wide_mlp")? == Some(true) {
-        return Err(Error::Unsupported("Gemma 4 use_double_wide_mlp is not supported".into()));
-    }
+    let opt_int = |k: &str| -> Result<Option<usize>> {
+        match t.get(k).filter(|v| !v.is_null()) {
+            None => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| Error::Format(format!("config.json: {k} must be a non-negative integer or null"))),
+        }
+    };
+    let d_ple = opt_int("hidden_size_per_layer_input")?.unwrap_or(0);
+    let vocab_ple = match opt_int("vocab_size_per_layer_input")? {
+        Some(v) => v,
+        None => if d_ple > 0 { vocab_size } else { 0 },
+    };
+    let num_kv_shared_layers = opt_int("num_kv_shared_layers")?.unwrap_or(0);
+    let use_double_wide_mlp = as_bool(&t, "use_double_wide_mlp")?.unwrap_or(false);
     if as_bool(&t, "attention_bias")? == Some(true) {
         return Err(Error::Unsupported("Gemma 4 attention_bias = true is not supported".into()));
     }
@@ -145,8 +204,7 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
         Some(v) => return Err(cfg_err(format!("use_bidirectional_attention {} is not supported", v.to_json()))),
     }
     let attention_k_eq_v = as_bool(&t, "attention_k_eq_v")?.unwrap_or(false);
-    let num_global_kv = int("num_global_key_value_heads").filter(|&n| n > 0);
-    unsupported_tensors(w)?;
+    let num_global_kv = opt_int("num_global_key_value_heads")?.filter(|&n| n > 0);
 
     // Layer types: HF default is 5:1 sliding:full; the last layer is always full_attention.
     let mut layer_types: Vec<String> = match t.get("layer_types").filter(|v| !v.is_null()) {
@@ -282,11 +340,32 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
     // Decoder prefix from the (shortest) `<prefix>embed_tokens.weight`.
     let embed_name = w
         .names()
-        .filter(|n| n.ends_with("embed_tokens.weight"))
+        .filter(|n| !is_skipped_multimodal_tensor(n) && n.ends_with("embed_tokens.weight"))
         .min_by_key(|n| n.len())
         .ok_or_else(|| Error::Format("no embed_tokens.weight tensor".into()))?
         .to_string();
     let p = embed_name.trim_end_matches("embed_tokens.weight").to_string();
+
+    let has_moe = moe_cfg.is_some();
+    let g4 = Gemma4Config {
+        sliding_window,
+        is_swa: is_swa.clone(),
+        head_dim_global,
+        head_dim_swa,
+        num_kv_heads_per_layer: hkv_per_layer.clone(),
+        rope_freq_base_global,
+        rope_freq_base_swa,
+        final_logit_softcapping,
+        num_experts: if has_moe { num_experts } else { 0 },
+        num_experts_per_tok: if has_moe { top_k } else { 0 },
+        expert_intermediate_size: if has_moe { moe_int } else { 0 },
+        hidden_size_per_layer_input: d_ple,
+        vocab_size_per_layer_input: vocab_ple,
+        num_kv_shared_layers,
+        use_double_wide_mlp,
+    };
+    let topology = resolve_gemma4_layer_topology(&g4, num_layers, intermediate_size, &[])?;
+    validate_ple_safetensors(w, &p, num_layers, d_ple)?;
 
     let lin = |name: &str, out_dim: usize, in_dim: usize| -> Result<Linear> {
         if w.contains(&format!("{name}.scales")) {
@@ -346,6 +425,61 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
         (Some(false), None) => return Err(Error::Format("tie_word_embeddings is false but there is no lm_head.weight".into())),
     };
 
+    let ple_model = if d_ple > 0 {
+        let total_ple = num_layers * d_ple;
+        let tbl_name = format!("{p}embed_tokens_per_layer.weight");
+        let table = if let Some((info, path, img)) = w.file_location(&tbl_name) {
+            let ggml_ty = match info.dtype.as_str() {
+                "BF16" => GgmlType::BF16,
+                "F16" => GgmlType::F16,
+                "F32" => GgmlType::F32,
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "{tbl_name}: Gemma 4 PLE table must be BF16, F16 or F32, got {other}"
+                    )));
+                }
+            };
+            if info.shape != [vocab_ple, total_ple] {
+                return Err(Error::Format(format!(
+                    "{tbl_name}: expected shape [{vocab_ple}, {total_ple}], got {:?}",
+                    info.shape
+                )));
+            }
+            crate::ple::PleTable::from_file_image(
+                path,
+                img,
+                info.begin,
+                vocab_ple,
+                total_ple,
+                ggml_ty,
+                None,
+                crate::filemap::prefetch_weight_files(),
+            )?
+        } else {
+            let a = w.get(&tbl_name)?;
+            if !matches!(a.dtype(), Dtype::BF16 | Dtype::F16 | Dtype::F32) {
+                return Err(Error::Unsupported(format!(
+                    "{tbl_name}: Gemma 4 PLE table must be BF16, F16 or F32, got {:?}",
+                    a.dtype()
+                )));
+            }
+            if a.shape() != [vocab_ple, total_ple] {
+                return Err(Error::Format(format!(
+                    "{tbl_name}: expected shape [{vocab_ple}, {total_ple}], got {:?}",
+                    a.shape()
+                )));
+            }
+            crate::ple::PleTable::from_f32(a.try_astype(Dtype::F32)?.to_vec()?, vocab_ple, total_ple)?
+        };
+        let model_projection = lin(&format!("{p}per_layer_model_projection"), total_ple, hidden_size)?;
+        let projection_norm = norm(&format!("{p}per_layer_projection_norm"), d_ple)?;
+        let (s_p, s_ctx, s_comb) = Gemma4Ple::scales(d_ple, hidden_size);
+        Some(Gemma4Ple { dim: d_ple, table, model_projection, projection_norm, s_p, s_ctx, s_comb })
+    } else {
+        None
+    };
+
+    let first_kv_shared = topology.cache_layers;
     let mut blocks = Vec::with_capacity(num_layers);
     let mut extra_layers = Vec::with_capacity(num_layers);
     let mut la_layouts = Vec::with_capacity(num_layers);
@@ -354,33 +488,47 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
         let swa = is_swa[i];
         let hd = if swa { head_dim_swa } else { head_dim_global };
         let hkv = hkv_per_layer[i];
-        let has_v_proj = !(attention_k_eq_v && !swa);
-        let v_name = format!("{l}.self_attn.v_proj.weight");
-        let v_present = w.contains(&v_name);
-        if v_present != has_v_proj {
-            return Err(Error::Format(format!(
-                "{v_name}: {} (layer {i} is {} with attention_k_eq_v = {attention_k_eq_v})",
-                if v_present { "unexpected tensor" } else { "missing tensor" },
-                layer_types[i]
-            )));
-        }
+        let is_shared = i >= first_kv_shared;
         let q = lin(&format!("{l}.self_attn.q_proj"), num_heads * hd, hidden_size)?;
-        let k = lin(&format!("{l}.self_attn.k_proj"), hkv * hd, hidden_size)?;
-        let mut qkv_parts = vec![q, k];
-        if has_v_proj {
-            qkv_parts.push(lin(&format!("{l}.self_attn.v_proj"), hkv * hd, hidden_size)?);
-        }
-        let qkv = Projections::new(qkv_parts)?;
+        let (qkv, k_norm, has_v_proj) = if is_shared {
+            (Projections::new(vec![q])?, None, false)
+        } else {
+            let has_v = !(attention_k_eq_v && !swa);
+            let v_name = format!("{l}.self_attn.v_proj.weight");
+            let v_present = w.contains(&v_name);
+            if v_present != has_v {
+                return Err(Error::Format(format!(
+                    "{v_name}: {} (layer {i} is {} with attention_k_eq_v = {attention_k_eq_v})",
+                    if v_present { "unexpected tensor" } else { "missing tensor" },
+                    layer_types[i]
+                )));
+            }
+            let k = lin(&format!("{l}.self_attn.k_proj"), hkv * hd, hidden_size)?;
+            let mut qkv_parts = vec![q, k];
+            if has_v {
+                qkv_parts.push(lin(&format!("{l}.self_attn.v_proj"), hkv * hd, hidden_size)?);
+            }
+            (Projections::new(qkv_parts)?, Some(norm(&format!("{l}.self_attn.k_norm"), hd)?), has_v)
+        };
         let o = lin(&format!("{l}.self_attn.o_proj"), hidden_size, num_heads * hd)?;
         let q_norm = Some(norm(&format!("{l}.self_attn.q_norm"), hd)?);
-        let k_norm = Some(norm(&format!("{l}.self_attn.k_norm"), hd)?);
         let input_norm = norm(&format!("{l}.input_layernorm"), hidden_size)?;
         let post_attn_norm = norm(&format!("{l}.post_attention_layernorm"), hidden_size)?;
         let pre_ffw_norm = norm(&format!("{l}.pre_feedforward_layernorm"), hidden_size)?;
         let post_ffw_norm = norm(&format!("{l}.post_feedforward_layernorm"), hidden_size)?;
-        let fg = lin(&format!("{l}.mlp.gate_proj"), intermediate_size, hidden_size)?;
-        let fu = lin(&format!("{l}.mlp.up_proj"), intermediate_size, hidden_size)?;
-        let fd = lin(&format!("{l}.mlp.down_proj"), hidden_size, intermediate_size)?;
+        let inter_i = topology.mlp_intermediate[i];
+        let fg = lin(&format!("{l}.mlp.gate_proj"), inter_i, hidden_size)?;
+        let fu = lin(&format!("{l}.mlp.up_proj"), inter_i, hidden_size)?;
+        let fd = lin(&format!("{l}.mlp.down_proj"), hidden_size, inter_i)?;
+        let layer_ple = if d_ple > 0 {
+            Some(Gemma4LayerPle {
+                input_gate: lin(&format!("{l}.per_layer_input_gate"), d_ple, hidden_size)?,
+                projection: lin(&format!("{l}.per_layer_projection"), hidden_size, d_ple)?,
+                post_norm: norm(&format!("{l}.post_per_layer_input_norm"), hidden_size)?,
+            })
+        } else {
+            None
+        };
 
         // HF persistent buffer `layer_scalar` [1]; also accept a `layer_output_scale.weight` alias.
         let mut layer_output_scale = None;
@@ -446,12 +594,21 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
             head_dim: hd,
             num_kv_heads: hkv,
             has_v_proj,
+            mlp_intermediate: inter_i,
             post_attn_norm,
             post_ffn_norm: post_ffw_norm,
             layer_output_scale,
             moe,
+            ple: layer_ple,
         });
-        la_layouts.push(LayerAttnLayout { head_dim: hd, num_kv_heads: hkv, has_v_proj, has_attn_gate: false });
+        la_layouts.push(LayerAttnLayout {
+            head_dim: hd,
+            num_kv_heads: hkv,
+            has_k_proj: !is_shared,
+            has_v_proj,
+            has_attn_gate: false,
+            intermediate_size: (inter_i != intermediate_size).then_some(inter_i),
+        });
     }
 
     let scales_to_eval: Vec<&Array> = extra_layers
@@ -462,20 +619,6 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
         crate::eval(&scales_to_eval)?;
     }
 
-    let has_moe = moe_cfg.is_some();
-    let g4 = Gemma4Config {
-        sliding_window,
-        is_swa,
-        head_dim_global,
-        head_dim_swa,
-        num_kv_heads_per_layer: hkv_per_layer,
-        rope_freq_base_global,
-        rope_freq_base_swa,
-        final_logit_softcapping,
-        num_experts: if has_moe { num_experts } else { 0 },
-        num_experts_per_tok: if has_moe { top_k } else { 0 },
-        expert_intermediate_size: if has_moe { moe_int } else { 0 },
-    };
     let config = Config {
         hidden_size,
         num_layers,
@@ -516,7 +659,13 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
         llama4: None,
         inkling2: None,
         muse: None,
-        gemma4: Some(Box::new(Gemma4Extra { config: g4, rope_freqs_global, layers: extra_layers })),
+        gemma4: Some(Box::new(Gemma4Extra {
+            config: g4,
+            topology,
+            ple: ple_model,
+            rope_freqs_global,
+            layers: extra_layers,
+        })),
         deepseek2: None,
         glm5: None,
         gpt_oss: None,

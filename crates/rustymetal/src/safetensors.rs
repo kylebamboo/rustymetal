@@ -91,11 +91,17 @@ fn format_dtype_size(name: &str) -> Option<usize> {
 
 /// An opened safetensors file.
 pub struct SafeTensors {
+    path: std::path::PathBuf,
+    data_start: usize,
     image: FileImage,
     tensors: Vec<TensorInfo>,
     by_name: HashMap<String, usize>,
     metadata: Vec<(String, String)>,
     device: Device,
+}
+
+pub(crate) fn is_host_only_ple_safetensor(name: &str) -> bool {
+    name == "embed_tokens_per_layer.weight" || name.ends_with(".embed_tokens_per_layer.weight")
 }
 
 impl SafeTensors {
@@ -113,16 +119,25 @@ impl SafeTensors {
     /// (tests the per-tensor path without a huge file).
     #[doc(hidden)]
     pub fn open_with_buffer_limit(path: impl AsRef<Path>, device: Device, max: usize) -> Result<SafeTensors> {
-        let (image, (tensors, metadata)) = FileImage::open(path.as_ref(), max, false, |file, _| {
-            let (data_start, tensors, metadata) = parse_header(file)?;
-            let spans = tensors.iter().map(|t| (t.begin, t.end)).collect();
-            Ok((data_start, (tensors, metadata), spans))
+        let p = path.as_ref();
+        let (image, (data_start, tensors, metadata)) = FileImage::open_with_barriers(p, max, false, |file, total| {
+            let (data_start, tensors, metadata) = parse_header(file, total)?;
+            let mut spans = Vec::with_capacity(tensors.len());
+            let mut barriers = Vec::new();
+            for t in &tensors {
+                if is_host_only_ple_safetensor(&t.name) {
+                    barriers.push((t.begin, t.end));
+                } else {
+                    spans.push((t.begin, t.end));
+                }
+            }
+            Ok((data_start, (data_start, tensors, metadata), spans, barriers))
         })?;
         if !image.is_mapped() {
-            eprintln!("{}", not_mapped_warning(path.as_ref()));
+            eprintln!("{}", not_mapped_warning(p));
         }
         let by_name = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        Ok(SafeTensors { image, tensors, by_name, metadata, device })
+        Ok(SafeTensors { path: p.to_path_buf(), data_start, image, tensors, by_name, metadata, device })
     }
 
     /// `true` if tensors are views of the file mapping itself (zero-copy). `false` if the
@@ -179,25 +194,33 @@ impl SafeTensors {
     pub fn is_shared(&self, name: &str) -> bool {
         self.info(name).and_then(|t| t.rustymetal_dtype().map(|dt| (t, dt))).is_some_and(|(t, dt)| self.image.is_shared(t.begin, t.end, dt.size()))
     }
+
+    /// Backing file path, data-section-relative tensor info, and [`FileImage`] for host-only
+    /// tables such as Gemma 4's `embed_tokens_per_layer.weight`.
+    pub(crate) fn ple_location(&self, name: &str) -> Option<(&TensorInfo, &Path, &FileImage)> {
+        let t = self.info(name)?;
+        let _ = self.data_start;
+        Some((t, self.path.as_path(), &self.image))
+    }
 }
 
 type Header = (usize, Vec<TensorInfo>, Vec<(String, String)>);
 
-/// Parse and validate the header of a complete file image. Returns (data section start,
-/// tensors in file order, metadata).
-fn parse_header(file: &[u8]) -> std::result::Result<Header, String> {
+/// Parse and validate the header of a file image (or prefix of length `<= total`). Returns (data
+/// section start, tensors in file order, metadata).
+fn parse_header(file: &[u8], total: usize) -> std::result::Result<Header, String> {
     let n8: [u8; 8] = file.get(..8).and_then(|b| b.try_into().ok()).ok_or("file shorter than the 8-byte header length")?;
     let n = usize::try_from(u64::from_le_bytes(n8)).map_err(|_| "header length overflows")?;
     if n > MAX_HEADER_BYTES {
         return Err(format!("header of {n} bytes exceeds {MAX_HEADER_BYTES}"));
     }
-    let data_start = 8usize.checked_add(n).filter(|&e| e <= file.len()).ok_or("header extends past the end of the file")?;
-    let head = &file[8..data_start];
+    let data_start = 8usize.checked_add(n).filter(|&e| e <= total).ok_or("header extends past the end of the file")?;
+    let head = file.get(8..data_start).ok_or("header extends past prefix")?;
     if head.first() != Some(&b'{') {
         return Err("header does not start with `{`".into());
     }
     let j = json::parse_bytes(head).map_err(|e| format!("header: {e}"))?;
-    let data_len = file.len() - data_start;
+    let data_len = total - data_start;
     let mut tensors = vec![];
     let mut metadata = vec![];
     for (name, v) in j.as_object().ok_or("header is not an object")? {
@@ -321,7 +344,7 @@ mod tests {
     #[test]
     fn header_validation() {
         let ok = file(r#"{"__metadata__":{"format":"pt"},"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"I64","shape":[],"data_offsets":[8,16]}}"#, &[0; 16]);
-        let (start, t, m) = parse_header(&ok).unwrap_or_else(|e| panic!("{e}"));
+        let (start, t, m) = parse_header(&ok, ok.len()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((start, t.len(), m), (ok.len() - 16, 2, vec![("format".to_string(), "pt".to_string())]));
         let bad = [
             r#"{"a":{"dtype":"F32","shape":[3],"data_offsets":[0,8]}}"#,  // size mismatch
@@ -338,13 +361,15 @@ mod tests {
             r#"{"a":{"dtype":"F32","shape":[18446744073709551615,2],"data_offsets":[0,8]}}"#,
         ];
         for h in bad {
-            assert!(parse_header(&file(h, &[0; 8])).is_err(), "accepted {h}");
+            let f = file(h, &[0; 8]);
+            assert!(parse_header(&f, f.len()).is_err(), "accepted {h}");
         }
         let mut long = file("{}", &[]);
         long[..8].copy_from_slice(&1000u64.to_le_bytes());
-        assert!(parse_header(&long).is_err(), "header past EOF");
-        assert!(parse_header(&[1, 2, 3]).is_err());
+        assert!(parse_header(&long, long.len()).is_err(), "header past EOF");
+        assert!(parse_header(&[1, 2, 3], 3).is_err());
         // trailing spaces (padding) in the header are fine
-        assert!(parse_header(&file("{}      ", &[])).is_ok());
+        let padded = file("{}      ", &[]);
+        assert!(parse_header(&padded, padded.len()).is_ok());
     }
 }

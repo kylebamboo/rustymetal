@@ -126,8 +126,17 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
         Some(s) => format!("{:016x}", s.content_digest()?),
         None => "none".to_string(),
     };
+    let mut g4_extra = String::new();
+    if let Some(g4) = &model.gemma4 {
+        if g4.config.hidden_size_per_layer_input > 0 {
+            g4_extra.push_str(&format!(";ple={}", g4.config.hidden_size_per_layer_input));
+        }
+        if g4.config.num_kv_shared_layers > 0 {
+            g4_extra.push_str(&format!(";kv_shared={}", g4.config.num_kv_shared_layers));
+        }
+    }
     Ok(format!(
-        "v{FORMAT_VERSION};arch={};layers={};cache_layers={};hidden={};heads={};kv_heads={};head_dim={};inter={};vocab={};rope_theta={};act={};kv_quant={};kv_store={};kv_window={:?}{};adapter={};steer={};id={}",
+        "v{FORMAT_VERSION};arch={};layers={};cache_layers={};hidden={};heads={};kv_heads={};head_dim={};inter={};vocab={};rope_theta={};act={};kv_quant={};kv_store={};kv_window={:?}{}{};adapter={};steer={};id={}",
         arch.join("+"),
         c.num_layers,
         model.cache_layers(),
@@ -144,6 +153,7 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
         kv.window,
         // only when set, so the fingerprints of every other model are unchanged
         c.sliding_window.map_or_else(String::new, |w| format!(";swa={w}")),
+        g4_extra,
         adapter,
         steer,
         model_id
@@ -424,5 +434,163 @@ mod tests {
         let d = fingerprint_diff("v1;layers=2;kv_quant=none", "v1;layers=3;kv_quant=none");
         assert!(d.contains("layers") && !d.contains("kv_quant"), "{d}");
         assert_eq!(query_param("a=1&action=save", "action"), Some("save"));
+    }
+
+    #[test]
+    fn gemma4_ple_kvshare_radix_donation_persist_and_corrupt_donor_slot() {
+        use crate::gguf::{ArrayValue, GgmlType, Gguf, Value};
+        use crate::gguf_write::{GgufWriter, TensorSpec};
+        use crate::serve::lora_set::AdapterSetKey;
+        use crate::serve::radix::RadixPrefixCache;
+        use crate::{Device, Dtype, Error};
+
+        let tmp = crate::tmp_path::TmpPath::dir("rustymetal_g4_slot", "kvshare");
+        let path = tmp.join("g4_ple_kvshare.gguf");
+        let (d, im, h, hd_swa, hd_glo, n_layers, shared, d_ple, vocab) = (32usize, 32usize, 2usize, 8usize, 16usize, 4usize, 2usize, 8usize, 32usize);
+        let is_swa = vec![true, false, true, false];
+        let hkv = vec![2u32, 1, 0, 0];
+        let ffn_lens = vec![im as i32, im as i32, (2 * im) as i32, (2 * im) as i32];
+        let toks: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+        let types = vec![1i32; vocab];
+        let md = vec![
+            ("general.architecture".into(), Value::String("gemma4".into())),
+            ("gemma4.block_count".into(), Value::U32(n_layers as u32)),
+            ("gemma4.context_length".into(), Value::U32(128)),
+            ("gemma4.embedding_length".into(), Value::U32(d as u32)),
+            ("gemma4.feed_forward_length".into(), Value::Array(ArrayValue::I32(ffn_lens))),
+            ("gemma4.attention.head_count".into(), Value::U32(h as u32)),
+            ("gemma4.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(hkv.clone()))),
+            ("gemma4.attention.key_length".into(), Value::U32(hd_glo as u32)),
+            ("gemma4.attention.value_length".into(), Value::U32(hd_glo as u32)),
+            ("gemma4.attention.key_length_swa".into(), Value::U32(hd_swa as u32)),
+            ("gemma4.attention.value_length_swa".into(), Value::U32(hd_swa as u32)),
+            ("gemma4.rope.freq_base".into(), Value::F32(1_000_000.0)),
+            ("gemma4.rope.freq_base_swa".into(), Value::F32(10_000.0)),
+            ("gemma4.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
+            ("gemma4.attention.sliding_window".into(), Value::U32(4)),
+            ("gemma4.attention.sliding_window_pattern".into(), Value::Array(ArrayValue::Bool(is_swa.clone()))),
+            ("gemma4.attention.shared_kv_layers".into(), Value::U32(shared as u32)),
+            ("gemma4.embedding_length_per_layer_input".into(), Value::U32(d_ple as u32)),
+            ("gemma4.final_logit_softcapping".into(), Value::F32(30.0)),
+            ("gemma4.vocab_size".into(), Value::U32(vocab as u32)),
+            ("tokenizer.ggml.model".into(), Value::String("gemma4".into())),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String(toks))),
+            ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(types))),
+            ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
+        ];
+        let mut entries: Vec<(TensorSpec, Vec<u8>)> = Vec::new();
+        let mut seed = 101u64;
+        let mut push = |name: &str, ty: GgmlType, dims: Vec<usize>, center: f32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let n: usize = dims.iter().product();
+            let vals: Vec<f32> = (0..n).map(|k| center + (((seed.wrapping_add(k as u64 * 17) >> 16) % 200) as f32 - 100.0) * 0.002).collect();
+            let bytes: Vec<u8> = match ty {
+                GgmlType::F32 => vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                GgmlType::BF16 => vals.iter().flat_map(|&v| (reference::dtype::Dtype::BF16.store(v) as u16).to_le_bytes()).collect(),
+                _ => unreachable!(),
+            };
+            entries.push((TensorSpec { name: name.into(), ty, dims }, bytes));
+        };
+        push("token_embd.weight", GgmlType::BF16, vec![d, vocab], 0.0);
+        push("output_norm.weight", GgmlType::F32, vec![d], 1.0);
+        push("per_layer_token_embd.weight", GgmlType::BF16, vec![n_layers * d_ple, vocab], 0.0);
+        push("per_layer_model_proj.weight", GgmlType::BF16, vec![d, n_layers * d_ple], 0.0);
+        push("per_layer_proj_norm.weight", GgmlType::F32, vec![d_ple], 1.0);
+        for i in 0..n_layers {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let hd = if is_swa[i] { hd_swa } else { hd_glo };
+            let fi = if i < 2 { im } else { 2 * im };
+            push(&p("attn_norm.weight"), GgmlType::F32, vec![d], 1.0);
+            push(&p("attn_q.weight"), GgmlType::BF16, vec![d, h * hd], 0.0);
+            if i < 2 {
+                let hk = hkv[i] as usize;
+                push(&p("attn_k.weight"), GgmlType::BF16, vec![d, hk * hd], 0.0);
+                push(&p("attn_v.weight"), GgmlType::BF16, vec![d, hk * hd], 0.0);
+                push(&p("attn_k_norm.weight"), GgmlType::F32, vec![hd], 1.0);
+            }
+            push(&p("attn_output.weight"), GgmlType::BF16, vec![h * hd, d], 0.0);
+            push(&p("attn_q_norm.weight"), GgmlType::F32, vec![hd], 1.0);
+            push(&p("post_attention_norm.weight"), GgmlType::F32, vec![d], 1.0);
+            push(&p("ffn_norm.weight"), GgmlType::F32, vec![d], 1.0);
+            push(&p("ffn_gate.weight"), GgmlType::BF16, vec![d, fi], 0.0);
+            push(&p("ffn_up.weight"), GgmlType::BF16, vec![d, fi], 0.0);
+            push(&p("ffn_down.weight"), GgmlType::BF16, vec![fi, d], 0.0);
+            push(&p("post_ffw_norm.weight"), GgmlType::F32, vec![d], 1.0);
+            push(&p("inp_gate.weight"), GgmlType::BF16, vec![d, d_ple], 0.0);
+            push(&p("proj.weight"), GgmlType::BF16, vec![d_ple, d], 0.0);
+            push(&p("post_norm.weight"), GgmlType::F32, vec![d], 1.0);
+            push(&p("layer_output_scale.weight"), GgmlType::F32, vec![1], 0.9);
+        }
+        let specs: Vec<TensorSpec> = entries.iter().map(|(s, _)| s.clone()).collect();
+        let mut w = GgufWriter::new(std::fs::File::create(&path).unwrap(), &md, specs).unwrap();
+        for (_, b) in &entries {
+            w.write_tensor(b).unwrap();
+        }
+        w.finish().unwrap();
+
+        let mg = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+        let kv_cfg = KvCacheConfig::default();
+        let fp = model_fingerprint(&mg, &kv_cfg, "synth-g4").unwrap();
+        assert!(fp.contains(";cache_layers=2;") && fp.contains(";ple=8;kv_shared=2;"), "{fp}");
+
+        let mut cache = mg.new_cache();
+        cache.reserve(1024);
+        assert_eq!(cache.num_layers(), 2);
+        let pre = [2u32, 5, 7, 11];
+        let _ = mg.forward(&pre, &mut cache, true).unwrap();
+        crate::eval(&cache.arrays()).unwrap();
+        assert_eq!(cache.len(), 4);
+        for donor in 0..2 {
+            let (kb, vb) = cache.stores(donor).unwrap();
+            assert!(kb.donatable(1, 1) && vb.donatable(1, 1), "donor {donor} aliased!");
+        }
+        assert!(cache.stores(2).is_none());
+
+        // RadixPrefixCache CoW fork + release_exclusive_stateless_entry
+        let mut radix = RadixPrefixCache::new(1);
+        let shared_pref = cache.export_shared_stateless_at(4).unwrap();
+        radix.insert(pre.to_vec(), shared_pref, None, 1, &AdapterSetKey::default());
+        assert!(!cache.stores(0).unwrap().0.donatable(1, 1));
+        {
+            let (mlen, hit, _) = radix.lookup(&[2, 5, 7, 11, 13], 4, 2, &AdapterSetKey::default()).unwrap();
+            assert_eq!(mlen, 4);
+            let mut c2 = mg.new_cache();
+            c2.import_shared_prefix(&hit).unwrap();
+            let y_cow = mg.forward(&[13], &mut c2, true).unwrap().try_astype(Dtype::F32).unwrap().to_bits().unwrap();
+            let y_unc = mg.logits_from_hidden(&mg.hidden_states(&[2, 5, 7, 11, 13]).unwrap()).unwrap()
+                .try_slice(0, 4, 5).unwrap().try_reshape(&[vocab]).unwrap().try_astype(Dtype::F32).unwrap().to_bits().unwrap();
+            assert_eq!(y_cow, y_unc);
+        }
+        assert!(radix.release_exclusive_stateless_entry(&pre, &cache));
+        assert!(cache.stores(0).unwrap().0.donatable(1, 1));
+
+        // truncate_stateless + shrink_to_fit + persist round-trip
+        cache.truncate_stateless(3).unwrap();
+        assert_eq!(cache.len(), 3);
+        let _ = mg.forward(&[11], &mut cache, true).unwrap();
+        let released = cache.shrink_to_fit().unwrap();
+        assert!(released > 0);
+        let y_orig = mg.forward(&[13], &mut cache, true).unwrap().try_astype(Dtype::F32).unwrap().to_bits().unwrap();
+        let (buf, _) = encode_state(Vec::new(), "slot", &fp, &[2, 5, 7, 11, 13], &cache, None).unwrap();
+        let (mut saved, _) = decode_state(buf.as_slice(), &fp, &mg, kv_cfg, None).unwrap();
+        assert_eq!(saved.cache.num_layers(), 2);
+        let y_next_a = mg.forward(&[9], &mut cache, true).unwrap().try_astype(Dtype::F32).unwrap().to_bits().unwrap();
+        let y_next_b = mg.forward(&[9], &mut saved.cache, true).unwrap().try_astype(Dtype::F32).unwrap().to_bits().unwrap();
+        assert_eq!(y_next_a, y_next_b);
+        assert_eq!(y_orig.len(), vocab);
+
+        // R12: cached Gemma 4 tapped forward with stop_at + 1 < donor layers (2) fails closed verbatim.
+        let mut c_tap = mg.new_cache();
+        match crate::gemma4::forward_hidden_tapped(&mg, mg.gemma4.as_ref().unwrap(), &[2, 5], 1, Some(&mut c_tap), None, Some((0, &[true, false, false, false], false))) {
+            Err(Error::InvalidArgument(msg)) => assert_eq!(msg, "cached Gemma 4 tapped forward stop_at 0 < donor layers 2"),
+            other => panic!("expected R12 InvalidArgument, got {:?}", other.err()),
+        }
+
+        // R13: corrupt donor KV slot None at offset > 0 fails closed verbatim.
+        cache.clear_layer_for_test(1);
+        match mg.forward(&[4], &mut cache, false) {
+            Err(Error::Internal(msg)) => assert_eq!(msg, "Gemma 4 donor KV slot 1 missing at cache len 6"),
+            other => panic!("expected R13 Internal error, got {:?}", other.err()),
+        }
     }
 }

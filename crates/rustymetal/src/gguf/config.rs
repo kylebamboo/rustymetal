@@ -268,8 +268,19 @@ impl Gguf {
         if num_heads == 0 || hidden_size == 0 {
             return Err(md_err("embedding_length and attention.head_count must be positive"));
         }
+        let g4_shared_kv = if arch == Arch::Gemma4 {
+            let skv = self.usize_key(&k("attention.shared_kv_layers"))?.unwrap_or(0);
+            if skv >= num_layers {
+                return Err(Error::Format(format!(
+                    "Gemma 4 topology: num_kv_shared_layers ({skv}) must be < num_hidden_layers ({num_layers})"
+                )));
+            }
+            skv
+        } else {
+            0
+        };
         let g4_kv_heads = if arch == Arch::Gemma4 {
-            Some(self.gemma4_kv_heads(name, num_layers, num_heads)?)
+            Some(self.gemma4_kv_heads(name, num_layers, num_heads, g4_shared_kv)?)
         } else {
             None
         };
@@ -309,7 +320,12 @@ impl Gguf {
         if !arch.is_moe() && !matches!(arch, Arch::Llama | Arch::Gemma4) && self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
             return Err(Error::Unsupported(format!("mixture-of-experts layers in a {name:?} GGUF file")));
         }
-        let ff = self.usize_key(&k("feed_forward_length"))?;
+        let (ff, g4_ffn) = if arch == Arch::Gemma4 {
+            let list = self.gemma4_ffn_lengths(name, num_layers)?;
+            (Some(list[0]), Some(list))
+        } else {
+            (self.usize_key(&k("feed_forward_length"))?, None)
+        };
         let moe = if matches!(arch, Arch::Llama | Arch::Qwen4Exp | Arch::Glm5Next | Arch::KimiLinear | Arch::MiniCpm5Moe) {
             if self.usize_key(&k("expert_count"))?.is_some_and(|e| e > 0) {
                 Some(self.moe_config(arch, name, num_layers, ff)?)
@@ -364,7 +380,16 @@ impl Gguf {
             None
         };
         let gemma4 = match (arch, g4_kv_heads) {
-            (Arch::Gemma4, Some(kv_list)) => Some(self.gemma4_config(name, num_layers, num_heads, head_dim, kv_list, rope_theta)?),
+            (Arch::Gemma4, Some(kv_list)) => Some(self.gemma4_config(
+                name,
+                num_layers,
+                num_heads,
+                head_dim,
+                kv_list,
+                rope_theta,
+                vocab_size,
+                g4_ffn.as_deref().unwrap_or(&[]),
+            )?),
             _ => None,
         };
         let mut rope_scaling = RopeScaling {
@@ -448,8 +473,10 @@ impl Gguf {
                     crate::nn::LayerAttnLayout {
                         head_dim,
                         num_kv_heads,
+                        has_k_proj: true,
                         has_v_proj: true,
                         has_attn_gate: true,
+                        intermediate_size: None,
                     };
                     num_layers
                 ]

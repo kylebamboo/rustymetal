@@ -117,6 +117,11 @@ pub(super) fn plan_projections(p: &Projections, loras: &[Option<&LoraLayer>], ta
         }
         Projections::Grouped { .. } => Err(Error::Unsupported("lora-merge does not support grouped mixed-quant projections".into())),
         Projections::Fused { layer, sizes } => {
+            let loras = if loras.len() > sizes.len() && loras[sizes.len()..].iter().all(Option::is_none) {
+                &loras[..sizes.len()]
+            } else {
+                loras
+            };
             if sizes.len() != loras.len() {
                 return Err(Error::Internal("fused sizes count != lora count".into()));
             }
@@ -434,17 +439,17 @@ pub(super) fn plan_merged_patches(
         let lp = format!("{p}layers.{i}");
         match &b.mixer {
             Mixer::Attention(a) => {
-                let has_v = match &a.qkv {
-                    Projections::Separate(ls) => ls.len() == 3,
-                    Projections::Fused { sizes, .. } => sizes.len() == 3,
-                    Projections::Grouped { .. } => false,
+                let n_qkv = match &a.qkv {
+                    Projections::Separate(ls) => ls.len(),
+                    Projections::Fused { sizes, .. } => sizes.len(),
+                    Projections::Grouped { .. } => 0,
                 };
                 let mods_3 = [
                     (Module::Q, "self_attn.q_proj"),
                     (Module::K, "self_attn.k_proj"),
                     (Module::V, "self_attn.v_proj"),
                 ];
-                let mods = if has_v { &mods_3[..] } else { &mods_3[..2] };
+                let mods = &mods_3[..n_qkv.min(mods_3.len())];
                 push_proj(&mut push, &lp, &a.qkv, mods, Some("self_attn.qkv_proj"), i)?;
                 push_lin(
                     &mut push,

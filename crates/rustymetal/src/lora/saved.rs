@@ -370,9 +370,18 @@ pub fn base_arrays(model: &LlamaModel) -> Vec<Array> {
     v.extend(crate::mtp::glm5_trunk_arrays(model));
     v.extend(crate::mtp::head_arrays(model));
     if let Some(g4) = &model.gemma4 {
+        if let Some(ple) = &g4.ple {
+            lin(&ple.model_projection, &mut v);
+            v.push(ple.projection_norm.weight.clone());
+        }
         for gl in &g4.layers {
             v.extend([gl.post_attn_norm.weight.clone(), gl.post_ffn_norm.weight.clone()]);
             v.extend(gl.layer_output_scale.iter().cloned());
+            if let Some(lple) = &gl.ple {
+                lin(&lple.input_gate, &mut v);
+                lin(&lple.projection, &mut v);
+                v.push(lple.post_norm.weight.clone());
+            }
             if let Some(moe) = &gl.moe {
                 lin(&moe.router, &mut v);
                 v.push(moe.router_scale.clone());

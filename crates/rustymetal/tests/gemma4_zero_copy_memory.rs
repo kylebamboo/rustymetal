@@ -104,3 +104,133 @@ fn low_mem_multi_shard_bf16_gemma4_loads_with_zero_owned_weight_bytes() {
     }
     assert_eq!(per_dev[0], per_dev[1], "low-mem Gemma 4 logits GPU != CPU");
 }
+
+#[test]
+fn low_mem_multi_shard_bf16_gemma4_ple_kvshare_window_barrier_and_zero_owned_bytes() {
+    let _g = SERIAL.lock().unwrap();
+    let tmp = TmpPath::dir("rustymetal_gemma4_mem", "ple_barrier");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (d, h, hkv, hd_swa, hd_glo, f_base, v, v_ple, d_ple, n_layers, shared) =
+        (32usize, 4usize, 2usize, 8usize, 16usize, 32usize, 64usize, 512usize, 64usize, 4usize, 2usize);
+    let total_ple = n_layers * d_ple;
+    let ple_raw_bytes = v_ple * total_ple * 2; // 262_144 B = 16 * 16_384 B pages
+    assert!(ple_raw_bytes >= 16 * g4st::PAGE_BUCKET);
+    let cfg = format!(
+        r#"{{
+  "architectures": ["Gemma4ForConditionalGeneration"],
+  "model_type": "gemma4",
+  "text_config": {{
+    "model_type": "gemma4_text",
+    "hidden_size": {d}, "num_hidden_layers": {n_layers}, "num_attention_heads": {h},
+    "num_key_value_heads": {hkv}, "head_dim": {hd_swa}, "global_head_dim": {hd_glo},
+    "num_global_key_value_heads": null, "attention_k_eq_v": false,
+    "intermediate_size": {f_base}, "enable_moe_block": false, "vocab_size": {v},
+    "hidden_size_per_layer_input": {d_ple}, "vocab_size_per_layer_input": {v_ple},
+    "num_kv_shared_layers": {shared}, "use_double_wide_mlp": true,
+    "rms_norm_eps": 1e-06, "sliding_window": 4, "tie_word_embeddings": true,
+    "hidden_activation": "gelu_pytorch_tanh", "final_logit_softcapping": 30.0,
+    "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]
+  }}
+}}"#
+    );
+    std::fs::write(tmp.join("config.json"), cfg).unwrap();
+
+    let p = g4st::PREFIX;
+    let mut seed = 8800u64;
+    let mut mk = |shape: &[usize], scale: f32, center: f32, dt: Dtype| -> Array {
+        seed += 1;
+        let n: usize = shape.iter().product();
+        let vals: Vec<f32> = (0..n).map(|k| center + (((seed.wrapping_add(k as u64 * 13) >> 8) % 200) as f32 - 100.0) * scale).collect();
+        let a = Array::from_slice(&vals, shape, Device::Cpu).unwrap();
+        if dt == Dtype::F32 { a } else { a.try_astype(dt).unwrap() }
+    };
+    let mut s1: Vec<(String, Array)> = Vec::new();
+    let mut s2: Vec<(String, Array)> = Vec::new();
+    // Shard 1 sandwiches the 256 KiB host-only PLE table between GPU-mapped tensors so
+    // `filemap::plan_windows_with_barriers` must split around its interior pages.
+    s1.push((format!("{p}embed_tokens.weight"), mk(&[v, d], 0.003, 0.0, Dtype::BF16)));
+    s1.push((format!("{p}embed_tokens_per_layer.weight"), mk(&[v_ple, total_ple], 0.002, 0.0, Dtype::BF16)));
+    s1.push((format!("{p}per_layer_model_projection.weight"), mk(&[total_ple, d], 0.003, 0.0, Dtype::BF16)));
+    s1.push((format!("{p}per_layer_projection_norm.weight"), mk(&[d_ple], 0.001, 1.0, Dtype::BF16)));
+
+    for i in 0..n_layers {
+        let dst = if i < 2 { &mut s1 } else { &mut s2 };
+        let l = format!("{p}layers.{i}");
+        let hd = if i % 2 == 0 { hd_swa } else { hd_glo };
+        let fi = if i < 2 { f_base } else { 2 * f_base };
+        dst.push((format!("{l}.self_attn.q_proj.weight"), mk(&[h * hd, d], 0.003, 0.0, Dtype::BF16)));
+        if i < 2 {
+            dst.push((format!("{l}.self_attn.k_proj.weight"), mk(&[hkv * hd, d], 0.003, 0.0, Dtype::BF16)));
+            dst.push((format!("{l}.self_attn.v_proj.weight"), mk(&[hkv * hd, d], 0.003, 0.0, Dtype::BF16)));
+            dst.push((format!("{l}.self_attn.k_norm.weight"), mk(&[hd], 0.001, 1.0, Dtype::BF16)));
+        }
+        dst.push((format!("{l}.self_attn.o_proj.weight"), mk(&[d, h * hd], 0.003, 0.0, Dtype::BF16)));
+        dst.push((format!("{l}.self_attn.q_norm.weight"), mk(&[hd], 0.001, 1.0, Dtype::BF16)));
+        dst.push((format!("{l}.input_layernorm.weight"), mk(&[d], 0.001, 1.0, Dtype::BF16)));
+        dst.push((format!("{l}.post_attention_layernorm.weight"), mk(&[d], 0.001, 1.0, Dtype::BF16)));
+        dst.push((format!("{l}.pre_feedforward_layernorm.weight"), mk(&[d], 0.001, 1.0, Dtype::BF16)));
+        dst.push((format!("{l}.post_feedforward_layernorm.weight"), mk(&[d], 0.001, 1.0, Dtype::BF16)));
+        dst.push((format!("{l}.mlp.gate_proj.weight"), mk(&[fi, d], 0.003, 0.0, Dtype::BF16)));
+        dst.push((format!("{l}.mlp.up_proj.weight"), mk(&[fi, d], 0.003, 0.0, Dtype::BF16)));
+        dst.push((format!("{l}.mlp.down_proj.weight"), mk(&[d, fi], 0.003, 0.0, Dtype::BF16)));
+        dst.push((format!("{l}.per_layer_input_gate.weight"), mk(&[d_ple, d], 0.003, 0.0, Dtype::BF16)));
+        dst.push((format!("{l}.per_layer_projection.weight"), mk(&[d, d_ple], 0.003, 0.0, Dtype::BF16)));
+        dst.push((format!("{l}.post_per_layer_input_norm.weight"), mk(&[d], 0.001, 1.0, Dtype::BF16)));
+        dst.push((format!("{l}.layer_scalar"), mk(&[1], 0.0, 0.9, Dtype::F32)));
+    }
+    s2.push((format!("{p}norm.weight"), mk(&[d], 0.001, 1.0, Dtype::BF16)));
+
+    let (f1, f2) = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors");
+    let save = |file: &str, ts: &[(String, Array)]| {
+        let refs: Vec<(&str, &Array)> = ts.iter().map(|(n, a)| (n.as_str(), a)).collect();
+        rustymetal::safetensors::save(tmp.join(file), &refs, &[("format", "pt")]).unwrap();
+    };
+    save(f1, &s1);
+    save(f2, &s2);
+    let mut wmap: Vec<String> = s1.iter().map(|(n, _)| format!("\"{n}\":\"{f1}\"")).collect();
+    wmap.extend(s2.iter().map(|(n, _)| format!("\"{n}\":\"{f2}\"")));
+    std::fs::write(tmp.join("model.safetensors.index.json"), format!("{{\"weight_map\":{{{}}}}}", wmap.join(","))).unwrap();
+    let len1 = std::fs::metadata(tmp.join(f1)).unwrap().len() as usize;
+    let len2 = std::fs::metadata(tmp.join(f2)).unwrap().len() as usize;
+    let unbarred_mapped_bytes = g4st::bucket(len1) + g4st::bucket(len2);
+    drop(s1);
+    drop(s2);
+
+    alloc::clear_cache();
+    let (owned0, mapped0, live0) = (alloc::owned_bytes(), alloc::mapped_bytes(), alloc::live_bytes());
+    let prev = alloc::max_cached_bytes();
+    let _cap = CapGuard(prev);
+    alloc::set_max_cached_bytes(256 << 20);
+
+    let mut per_dev: Vec<Vec<u32>> = Vec::new();
+    for dev in [Device::Gpu, Device::Cpu] {
+        let m = LlamaModel::load(&tmp, dev).unwrap();
+        assert_eq!(m.cache_layers(), 2);
+        assert_eq!(m.host_only_ple_owned_bytes(), 0);
+        let (owned_w, mapped_w) = m.weight_bytes_split();
+        assert_eq!(owned_w, 0, "{dev:?}: PLE/KV-shared BF16 weights copied into owned RAM");
+        assert!(mapped_w > 0);
+        assert_eq!(alloc::owned_bytes(), owned0, "{dev:?}: anonymous shard allocation");
+        let mapped_delta = (alloc::mapped_bytes() - mapped0) as usize;
+        // Window barrier proof: interior pages of the 256 KiB PLE table (>= 14 * 16 KiB = 224 KiB)
+        // must NOT be mapped into Metal `Storage::from_mapped_file` windows!
+        assert!(
+            mapped_delta + (ple_raw_bytes - 2 * g4st::PAGE_BUCKET) <= unbarred_mapped_bytes,
+            "{dev:?}: Metal mapped_delta {mapped_delta} failed to exclude PLE barrier ({ple_raw_bytes} B of {unbarred_mapped_bytes} B)"
+        );
+        let ple = m.gemma4.as_ref().unwrap().ple.as_ref().unwrap();
+        assert!(ple.table.is_mapped());
+        assert_eq!(ple.table.mapped_bytes(), ple_raw_bytes);
+        assert_eq!(ple.table.host_owned_bytes(), 0);
+
+        let logits = m.logits_from_hidden(&m.hidden_states(&g4st::TOKENS).unwrap()).unwrap();
+        per_dev.push(arr_bits(&logits));
+        drop(logits);
+        drop(m);
+        alloc::clear_cache();
+        assert_eq!(alloc::live_bytes(), live0, "{dev:?}: live bytes not restored");
+        assert_eq!(alloc::mapped_bytes(), mapped0, "{dev:?}: mapped windows held after drop");
+        assert_eq!(alloc::owned_bytes(), owned0, "{dev:?}: owned bytes held after drop");
+    }
+    assert_eq!(per_dev[0], per_dev[1], "low-mem PLE/KV-share Gemma 4 logits GPU != CPU");
+}
