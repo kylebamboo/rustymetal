@@ -110,8 +110,14 @@ Given rotated 64-dim block `rx`:
 10. Pack 8 nibbles LSB-first per `u32` (`qs`: `D/8` words), store `meta`: `D/64` `f16` values.
 
 - **Decode:** `scale = f16_to_f32(meta)`; `d_i = canon(mul(scale, C[q_i]))`. Guarded zero-norm blocks (`meta = 0x0000, qs = 0`) decode to `-0.0` per dim (`mul(+0.0, C[0])`). Poisoned blocks (`meta = 0x7e00`) decode to `CANONICAL_NAN_F32`.
-- **`Tq4` attention:** rotate `q` with `h64_forward(..., is_v = false)`, run `reference::kvcache::attention_row` over decoded `k_hat, v_hat`, apply `h64_inverse(..., is_v = true)` in `f32`, then `spec.dt.store`.
-- **`TqK8V4` attention:** K uses existing unrotated `KvQuant::Q8` verbatim (`q` unrotated); V uses `Tq4` (`is_v = true`) with the `R_V^T` epilogue.
+- **`Tq4` attention (`T2Exact`):** rotate `q` with `h64_forward(..., is_v = false)`, run `reference::kvcache::attention_row` over decoded `k_hat, v_hat`, apply `h64_inverse(..., is_v = true)` in `f32`, then `spec.dt.store`.
+- **`TqK8V4` attention (`T2Exact`):** K uses existing unrotated `KvQuant::Q8` verbatim (`q` unrotated); V uses `Tq4` (`is_v = true`) with the `R_V^T` epilogue.
+- **`Tq4` / `TqK8V4` flash prefill (`T2FlashPrefillDecoded`, `AttnImpl::Flash`, `fast_attn = false`, `Tq > 4`, full cache only):** defined as the 4-step schedule:
+  1. `KvTq4Decode` to activation dtype (`k_hat`, `v_hat` for `Tq4`; `v_hat` for `TqK8V4`).
+  2. For `Tq4`, `KvTq4Rotate` forward (`is_v = false, inverse = false`) on `q`; for `TqK8V4`, `KvDequantize` (`KvQuant::Q8`) on `k` (with `q` unrotated).
+  3. `Array::try_flash_attention` with `AttnMask::Causal { offset, window: 0 }`.
+  4. `KvTq4Rotate` inverse (`is_v = true, inverse = true`) on the flash output.
+  Per [FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md), this combination is **its own T2 numerical definition** (`0-ULP` GPU == CPU under the 4-step schedule above); it is **not** `0-ULP` equal to `T2Exact` (`KvTq4Attention`). Windowed flash over `Tq4`/`TqK8V4` is refused with `Error::Unsupported`.
 
 ---
 
@@ -123,4 +129,4 @@ Given rotated 64-dim block `rx`:
 - **T2 Exact (`reference::tq4` <-> `msl/kv_tq4.metal`):** strict **0-ULP** (`to_bits()`) on `qs`, `f16 meta`, decoded 64-dim blocks, and full attention output across `D in {64, 128, 256, 512}`, including `NaN`, `±Inf`, `±0.0`, `1e-35`, and `65520.0`.
 - **T2 paged scores (`kv_tq4_scores_impl`):** the kernel returns without writing when `P.d > 512` or (`PAGED` and `P.block_size == 0`). A visible paged lane whose block index is `>= max_blocks`, or whose block-table entry is `>= num_blocks`, stores `T::store(-INFINITY)` in that score and returns. It does not leave the lane untouched.
 - **T1 Fast (`msl/fast/flash_decode_tq4_t1.metal`, `Domain::FastTq4`):** outside T2; chip/OS-deterministic. Paged launches with `block_size == 0` return before the key loop. Online softmax uses a `has_key` latch (the first key initialises `m`, including a score of `0`), not `l > 0`. NaN meta (`f16` payload, `t1_is_nan_f16`) and NaN scores (`t1_is_nan_f32`, not Metal `isnan`) poison the split; poisoned partials and the reduced output store canonical `f32` NaN `0x7fc00000` before the dtype store.
-- **Slice-1 public refusals (these kernels are not the affine KV prims):** `Prim::KvQuantize`, `Prim::KvDequantize`, and `Prim::KvAttention` (including `AttnImpl::Flash`) return `Error::Unsupported` with `"kv_quantize: {quant:?} requires TQ4 SoA ops"`, `"kv_dequantize: {quant:?} requires TQ4 SoA ops"`, or `"kv_attention: {quant:?} requires TQ4 SoA ops"` for `KvQuant::Tq4` and `KvQuant::TqK8V4` (`kvcache/ops.rs`). `flash::kv_supported` and flash encode return `Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1")` (`flash.rs`). `--kv-quant` does not accept `tq4`.
+- **Affine-prim & CLI refusals (these kernels are not the affine KV prims):** `Prim::KvQuantize`, `Prim::KvDequantize`, and `Prim::KvAttention` (including `AttnImpl::Flash`) return `Error::Unsupported` with `"kv_quantize: {quant:?} requires TQ4 SoA ops"`, `"kv_dequantize: {quant:?} requires TQ4 SoA ops"`, or `"kv_attention: {quant:?} requires TQ4 SoA ops"` for `KvQuant::Tq4` and `KvQuant::TqK8V4` (`kvcache/ops.rs`). `flash::kv_supported` accepts full-cache `Tq4` / `TqK8V4` (routed through `T2FlashPrefillDecoded` in §5) and refuses windowed caches with `Error::Unsupported`; the affine `Prim::KvAttention` flash encoder refuses `Tq4` / `TqK8V4` with `Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1")` (`flash.rs`). `--kv-quant` does not accept `tq4` (deferred to Slice 3).

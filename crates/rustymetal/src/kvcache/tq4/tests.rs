@@ -231,7 +231,7 @@ fn v2_malformed_and_poison_guards() -> Result<()> {
         let trunc = &buf[..buf.len() - 4];
         assert!(decode_state(trunc, &fp, &m, cfg, None).is_err());
 
-        // Bad header version (0 and 3) -> exact pinned string.
+        // Bad header version (0 and 3) -> exact pinned string; v1 header with TQ4 fingerprint -> Error::Format.
         for bad_v in [0u32, 3] {
             let mut vbuf = buf.clone();
             vbuf[8..12].copy_from_slice(&bad_v.to_le_bytes());
@@ -241,6 +241,23 @@ fn v2_malformed_and_poison_guards() -> Result<()> {
                 "unexpected version err: {err:?}"
             );
         }
+        {
+            let mut v1buf = buf.clone();
+            v1buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+            assert!(matches!(decode_state(v1buf.as_slice(), &fp, &m, cfg, None), Err(Error::Format(_))));
+        }
+    }
+    // Direct read_state_versioned(1, ...) on TQ4 cache must also reject with Error::Format.
+    {
+        let raw = {
+            let mut sw = StateWriter::new(Vec::new());
+            sw.usize(1)?;
+            sw.usize(1)?;
+            sw.finish()?.0
+        };
+        let mut c = KvCache::new(1, KvCacheConfig { quant: Some(KvQuant::Tq4), ..Default::default() });
+        let mut sr = StateReader::new(raw.as_slice());
+        assert!(matches!(c.read_state_versioned(1, &mut sr, Device::Cpu, Some((2, 64))), Err(Error::Format(_))));
     }
 
     // 2. Malformed streams: rank-2 V (no panic), tag 255, 64 GiB bomb, bad trim, mismatched cap.
@@ -348,29 +365,56 @@ fn v2_malformed_and_poison_guards() -> Result<()> {
         );
     }
 
-    // 3. Poison / zero-norm / f16-overflow 0-ULP GPU == CPU parity via Array::try_kv_tq4_encode.
+    // 2f. Boundary Q8 plane with invalid shape[3] in v2 -> rejected with Error::Format.
+    {
+        let raw = build_stream(&|sw| {
+            sw.usize(2)?;
+            sw.usize(1)?;
+            let bad_q8 = Array::from_indices(&[0u32; 2 * 2 * 5], &[1, 2, 2, 5], Device::Cpu)?;
+            sw.u8(1)?; // K Single
+            sw.array(Some(&bad_q8), Some((2, 2)))?;
+            sw.u8(1)?; // V Single
+            sw.array(Some(&bad_q8), Some((2, 2)))?;
+            Ok(())
+        });
+        let mut c = KvCache::new(1, KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() });
+        let mut sr = StateReader::new(raw.as_slice());
+        assert!(matches!(c.read_state_versioned(2, &mut sr, Device::Cpu, Some((2, 64))), Err(Error::Format(_))));
+    }
+
+    // 3. Poison / zero-norm / exact 65520.0 f16 overflow-tie 0-ULP GPU == CPU parity via Array::try_kv_tq4_encode.
     {
         let d = 64usize;
-        let mut rows = vec![0.0f32; 8 * d];
+        let mask3 = reference::tq4::sign_mask(3, 0, 0, false).unwrap();
+        let s0 = if mask3 & 1 == 1 { -1.0f32 } else { 1.0f32 };
+        let c11 = f32::from_bits(0x3dee_909b);
+        let mut rows = vec![0.0f32; 10 * d];
         rows[0..d].fill(0.0);
         rows[d..2 * d].fill(-0.0);
         rows[2 * d..3 * d].fill(1e-35);
         rows[3 * d + 5] = f32::from_bits(0x7fa0_0001); // NaN
         rows[4 * d + 7] = f32::INFINITY;
         rows[5 * d + 9] = f32::NEG_INFINITY;
-        rows[6 * d] = 65_520.0 * 16.0;
-        rows[7 * d] = -65_520.0 * 16.0;
+        rows[6 * d] = s0 * 8.0 * (65_520.0 * c11); // exact +65520.0 f16 overflow tie
+        rows[7 * d] = -s0 * 8.0 * (65_520.0 * c11); // exact -65520.0 f16 overflow tie
+        rows[8 * d] = s0 * 8.0 * (65_519.0 * c11); // max finite f16 (0x7bff = 65504.0)
+        rows[9 * d] = -s0 * 8.0 * (65_519.0 * c11); // min finite f16 (0xfbff = -65504.0)
 
-        let x_cpu = Array::from_slice(&rows, &[1, 1, 8, d], Device::Cpu)?;
-        let x_gpu = Array::from_slice(&rows, &[1, 1, 8, d], Device::Gpu)?;
+        let x_cpu = Array::from_slice(&rows, &[1, 1, 10, d], Device::Cpu)?;
+        let x_gpu = Array::from_slice(&rows, &[1, 1, 10, d], Device::Gpu)?;
         let (q_cpu, m_cpu) = Array::try_kv_tq4_encode(&x_cpu, 3, false)?;
         let (q_gpu, m_gpu) = Array::try_kv_tq4_encode(&x_gpu, 3, false)?;
-        assert_eq!(q_gpu.to_bits()?, q_cpu.to_bits()?, "poison qs GPU != CPU");
+        let qb = q_gpu.to_bits()?;
+        assert_eq!(qb, q_cpu.to_bits()?, "poison qs GPU != CPU");
         let mb = m_gpu.to_bits()?;
         assert_eq!(mb, m_cpu.to_bits()?, "poison meta GPU != CPU");
         assert_eq!(&mb[0..3], &[0x0000, 0x0000, 0x0000]);
         assert_eq!(&mb[3..8], &[u32::from(CANONICAL_NAN_F16); 5]);
-        assert!(q_gpu.to_bits()?.iter().all(|&w| w == 0));
+        assert!(qb[..8 * 8].iter().all(|&w| w == 0));
+        assert_eq!(mb[8], 0x7bff, "expected max finite f16 just below +65520 tie");
+        assert_eq!(mb[9], 0x7bff, "expected max finite f16 just below -65520 tie");
+        assert!(qb[8 * 8..9 * 8].iter().all(|&w| w == 0xbbbb_bbbb), "expected bin 11 for +65519");
+        assert!(qb[9 * 8..10 * 8].iter().all(|&w| w == 0x4444_4444), "expected bin 4 for -65519");
     }
 
     // 4. Seed bounds refusal (`kv_head=65536`, `blk64=32768`, `h % hkv != 0`).
@@ -552,6 +596,54 @@ fn tq4_static_dispatch_and_refusal_strings() -> Result<()> {
     match Array::try_kv_tq4_decode(&bad_qs, &dummy_meta, Dtype::F32) {
         Err(Error::InvalidArgument(m)) => assert_eq!(m, "kv_tq4: invalid SoA plane shapes qs=[1, 1, 1, 4] meta=[1, 1, 1, 1] for head_dim=64"),
         other => panic!("expected bad SoA InvalidArgument, got {other:?}"),
+    }
+    let bad_rank = Array::from_indices(&[0u32; 8], &[1, 8], Device::Cpu)?;
+    assert!(matches!(Array::try_kv_tq4_decode(&bad_rank, &dummy_meta, Dtype::F32), Err(Error::InvalidArgument(_))));
+    let q_empty = Array::from_slice(&[], &[1, 1, 0, 64], Device::Cpu)?;
+    assert!(matches!(
+        Array::try_kv_tq4_attention(&q_empty, &dummy_qs, Some(&dummy_meta), &dummy_qs, &dummy_meta, 0.125, 0, 0, false),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        Array::try_fast_tq4_flash_decode(&q_empty, &dummy_qs, Some(&dummy_meta), &dummy_qs, &dummy_meta, 0.125, AttnMask::None, 0, false),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        Array::try_fast_tq4_flash_decode(&q, &dummy_qs, Some(&dummy_meta), &dummy_qs, &dummy_meta, 0.125, AttnMask::Causal { offset: u32::MAX, window: 0 }, 0, false),
+        Err(Error::InvalidArgument(_))
+    ));
+    Ok(())
+}
+
+/// Pins `T2FlashPrefillDecoded` (`AttnImpl::Flash`, `fast_attn = false`, `t = 8`) at `0-ULP`
+/// GPU == CPU for both `Tq4` and `TqK8V4`, plus `T1FlashPrefillDecoded` (`t = 16`, fast GPU)
+/// run-to-run determinism (`docs/FP_CONTRACT_TQ4.md` §5, `docs/FP_CONTRACT_FLASH_KV.md`).
+#[test]
+fn tq4_t2_flash_prefill_0ulp_and_t1_prefill_determinism() -> Result<()> {
+    let mut rng = Rng::new(0x7049);
+    let (h, hkv, d, t2_t, t1_t) = (4usize, 2usize, 64usize, 8usize, 16usize);
+    let scale = 1.0 / (d as f32).sqrt();
+    let q_vals = rand_vec(&mut rng, h * t1_t * d);
+    let k_vals = rand_vec(&mut rng, hkv * t1_t * d);
+    let v_vals = rand_vec(&mut rng, hkv * t1_t * d);
+
+    for qmode in [KvQuant::Tq4, KvQuant::TqK8V4] {
+        let cfg = KvCacheConfig { quant: Some(qmode), tq4_protect_boundaries: false, ..Default::default() };
+        let run = |dev: Device, t: usize, fast: bool| -> Result<Vec<u32>> {
+            let q = Array::from_slice(&q_vals[..h * t * d], &[1, h, t, d], dev)?.try_astype(Dtype::BF16)?;
+            let k = Array::from_slice(&k_vals[..hkv * t * d], &[1, hkv, t, d], dev)?.try_astype(Dtype::BF16)?;
+            let v = Array::from_slice(&v_vals[..hkv * t * d], &[1, hkv, t, d], dev)?.try_astype(Dtype::BF16)?;
+            let cache = KvCache::new(3, cfg);
+            let (out, _) = cache.attend_window_mode(1, &q, &k, &v, scale, 0, AttnImpl::Flash, fast)?;
+            out.to_bits()
+        };
+        let t2_cpu = run(Device::Cpu, t2_t, false)?;
+        let t2_gpu = run(Device::Gpu, t2_t, false)?;
+        assert_eq!(t2_gpu, t2_cpu, "{qmode:?} T2FlashPrefillDecoded (t={t2_t}) GPU != CPU");
+
+        let t1_a = run(Device::Gpu, t1_t, true)?;
+        let t1_b = run(Device::Gpu, t1_t, true)?;
+        assert_eq!(t1_a, t1_b, "{qmode:?} T1FlashPrefillDecoded (t={t1_t}) non-deterministic");
     }
     Ok(())
 }

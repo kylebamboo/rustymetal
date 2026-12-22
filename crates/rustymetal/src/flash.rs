@@ -362,7 +362,8 @@ pub(crate) fn encode_gpu(
 }
 
 /// The flash + KV cache combinations implemented (docs/FP_CONTRACT_FLASH_KV.md): the full or
-/// window (+ sinks) cache unquantised, the full cache 8-bit quantised.
+/// window (+ sinks) cache unquantised, the full cache 8-bit quantised, and the full cache
+/// Block-H64 Stage-1 TurboQuant (`Tq4` / `TqK8V4`).
 pub(crate) fn kv_supported(windowed: bool, quant: Option<KvQuant>) -> Result<()> {
     match quant {
         Some(KvQuant::Affine { bits, .. }) if bits != 8 => Err(Error::Unsupported(format!("flash attention needs an 8-bit KV cache; {bits}-bit is an experiment (docs/FP_CONTRACT_FLASH_KV.md)"))),

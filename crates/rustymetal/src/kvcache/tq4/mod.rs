@@ -562,6 +562,9 @@ pub(crate) fn paged_attention_layer_tq4(
     offsets_slice: &[u32],
     num_blocks: usize,
 ) -> Result<Array> {
+    if q.ndim() != 4 || q.shape()[0] != seqs.len() {
+        return Err(invalid(format!("paged_kv: q shape {:?} must be 4-D with batch {}", q.shape(), seqs.len())));
+    }
     let layer_u32 = u32_of(layer, "kv_source_layer")?;
     match (k_plane, v_plane) {
         (KvPlane::Tq4 { qs: k_qs, meta: k_meta }, KvPlane::Tq4 { qs: v_qs, meta: v_meta }) => {

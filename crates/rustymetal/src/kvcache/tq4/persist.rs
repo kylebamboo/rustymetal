@@ -142,10 +142,16 @@ fn validate_single_plane(i: usize, plane: &KvPlane, expect_u32: bool, expected_d
     if expect_u32 && a.dtype() != Dtype::U32 {
         return Err(plane_mismatch_err(i, hkv_exp, len, d_exp));
     }
-    if let Some((hkv, _)) = expected_dims
-        && a.shape()[1] != hkv
-    {
-        return Err(plane_mismatch_err(i, hkv, len, d_exp));
+    if let Some((hkv, d)) = expected_dims {
+        if a.shape()[1] != hkv {
+            return Err(plane_mismatch_err(i, hkv, len, d));
+        }
+        if expect_u32
+            && a.shape()[3] != KvQuant::Q8.row_words(d, Dtype::BF16)
+            && a.shape()[3] != KvQuant::Q8.row_words(d, Dtype::F32)
+        {
+            return Err(plane_mismatch_err(i, hkv, len, d));
+        }
     }
     Ok(())
 }

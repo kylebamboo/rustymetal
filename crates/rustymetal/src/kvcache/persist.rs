@@ -447,6 +447,11 @@ impl KvCache {
         if n != self.layers.len() {
             return Err(Error::InvalidArgument(format!("KV state has {n} layers, this model's cache has {}", self.layers.len())));
         }
+        if self.config.quant.is_some_and(|q| q.is_tq4()) && version != 2 {
+            return Err(Error::Format(format!(
+                "KV state file version {version} cannot hydrate TQ4 KV cache (expected version 2)"
+            )));
+        }
         let layers = if version == 2 {
             super::tq4::persist::read_layers_v2(self, r, n, len, device, expected_dims)?
         } else {

@@ -146,7 +146,14 @@ impl Array {
         if !dt.is_float() {
             return Err(invalid(format!("kv_tq4_decode: target dtype {dt:?} must be float")));
         }
-        let d = if meta.ndim() == 4 { meta.shape()[3].saturating_mul(BLOCK) } else { 0 };
+        if qs.ndim() != 4 || meta.ndim() != 4 {
+            return Err(invalid(format!(
+                "kv_tq4: invalid SoA plane shapes qs={:?} meta={:?} for head_dim=0",
+                qs.shape(),
+                meta.shape()
+            )));
+        }
+        let d = meta.shape()[3].saturating_mul(BLOCK);
         check_head_dim(d).map_err(Error::Unsupported)?;
         check_soa_planes(qs, meta, d)?;
         let s = qs.shape();
@@ -194,6 +201,9 @@ impl Array {
         let &[b, h, tq, d] = q.shape() else {
             return Err(invalid(format!("kv_tq4_attention: q {:?} must be 4-D", q.shape())));
         };
+        if b == 0 || tq == 0 {
+            return Err(invalid(format!("kv_tq4_attention: non-empty B and Tq required, got {:?}", q.shape())));
+        }
         check_head_dim(d).map_err(Error::Unsupported)?;
         check_soa_planes(v_qs, v_meta, d)?;
         let hkv = v_qs.shape()[1];
@@ -260,6 +270,12 @@ impl Array {
         let &[b, h, tq, d] = q.shape() else {
             return Err(invalid(format!("fast_tq4_flash_decode: q {:?} must be 4-D", q.shape())));
         };
+        if b == 0 || tq == 0 {
+            return Err(invalid(format!("fast_tq4_flash_decode: non-empty B and Tq required, got {:?}", q.shape())));
+        }
+        if causal && u64::from(offset).saturating_add(tq as u64) > u64::from(u32::MAX) {
+            return Err(invalid(format!("fast_tq4_flash_decode: offset {offset} + Tq {tq} overflows u32")));
+        }
         check_head_dim(d).map_err(Error::Unsupported)?;
         check_soa_planes(v_qs, v_meta, d)?;
         let hkv = v_qs.shape()[1];
