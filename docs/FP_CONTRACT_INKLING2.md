@@ -16,7 +16,7 @@ contracted T2 primitives plus one dedicated T2 kernel, `Prim::RelSinkAttention`
 (`rel_sink_attention.metal`, §2), so `Device::Gpu` and `Device::Cpu` produce bit-identical (`0 ULP`)
 outputs on every run under `ExecMode::Exact`. Under `ExecMode::Fast` (the `generate` / `serve`
 default) two Tier T1 kernels may replace T2 paths on the GPU: `Prim::FastRelSinkAttention`
-(`fast/rel_sink_attn_t1.metal`: the tile prefill for `Tq >= 16`, and for `Tq <= 4` and `D` 64 / 128 / 256 a split-K decode pair `t1_attn_rel_sink_decode_*` + `_reduce` that merges the splits with the zero sink; gpt-oss uses it for every decode step, Inkling 2's own forward still gates on `Tq >= 16`) and `Prim::FastShortConv` (`fast/shortconv_t1.metal`, §3);
+(`fast/rel_sink_attn_t1.metal`: the tile prefill for `Tq >= 16`, and for `Tq <= 4` and `D` 64 / 128 / 256 a head-grouped, BK=2 register-blocked split-K decode pair `t1_attn_rel_sink_decode_*` + `_reduce` that merges the splits with the zero sink; the decode kernel tiles `G_BLK` query heads (`8` / `4` / `2` for `D` 64 / 128 / 256) per threadgroup and picks the split count from the group count; gpt-oss uses it for every decode step; Inkling 2's forward gates Fast rel-sink on `Tq <= 4 || Tq >= 16` under `ExecMode::Fast` and `5..=15` stays on the exact prim) and `Prim::FastShortConv` (`fast/shortconv_t1.metal`, §3);
 these are outside the 0-ULP guarantee. The MoE decode node shares `gguf_moe.metal` with the other
 GGUF MoE architectures.
 

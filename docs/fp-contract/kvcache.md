@@ -159,6 +159,14 @@ rules: **0-ULP (`to_bits()`) GPU == CPU == contiguous `try_kv_attention`** acros
 **Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window, quantised,
 hybrid/recurrent, or Fast-tier paged KV caches.
 
+**Evidence (paged pool):** `rustymetal/tests/paged_batch_decode/paged_kv_core.rs` (0-ULP GPU == CPU == contiguous
+`try_kv_attention` with permuted block IDs, CoW forks, NaN tail rows, and non-contiguous index views; ragged batched decode
+with forked sequences, 0-ULP vs single-sequence; no full-pool copy / bounded live bytes; RAII drop, `truncate`,
+`fork_prefix`, rollback; refusal strings pinned; live-pool-alias refusal and rollback), `rustymetal/tests/paged_batch_decode/main.rs`
+(`PagedKvPool` CoW fork, 0-ULP GPU == CPU, ragged batch decode vs single sequence with Fast parity), and the `kvcache::pool`
+unit test `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings` (injected allocation fault mid-commit rolls back
+and preserves sibling blocks).
+
 **Evidence:** `rustymetal/tests/kvcache.rs`, `rustymetal/tests/kvcache_shrink.rs`, `rustymetal/tests/indexing.rs`, and the `reference::kvcache` tests: KV quantise GPU == CPU ==
 `reference::quant::quantize` (all dtypes, groups 32/64, bits 4/8, ±0, subnormals, constant groups, non-finite
 poison); KV attention GPU == CPU == a hand-written reference over the visible set, in every mode and dtype,

@@ -202,6 +202,37 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   stores, and Inkling2 conv stores are constant- or self-sized and untouched. Intended
   for parked caches or after rollback rather than between decode steps (shrinking to `len` triggers
   regrowth on the next appended token).
+- **Paged KV pool (`kvcache::PagedKvPool`):** a library primitive for block-table paged attention — `serve`
+  does not use it yet (slots still hold one contiguous `KvCache` each plus the radix prefix cache).
+  The pool allocates fixed-size physical blocks `[num_blocks, Hkv, block_size, D]` per layer
+  (`KV_BLOCK_SIZE = 256`) with refcounted Copy-on-Write sharing across sequences. Each sequence is a
+  `PagedSeq` (alias `SeqBlocks`) owning its blocks by RAII: `fork()` / `fork_prefix(n)` share blocks,
+  `truncate(new_len)` trims, `Drop` returns every block to the free list. Appending is a two-phase
+  transaction, `pool.begin_append(&mut seq, t)` → `tx.write_layer(layer, &k_new, &v_new)` for every layer →
+  `tx.commit()`: CoW and tail blocks are allocated up front and written in place (`Prim::PagedKvCopyBlock` /
+  `Prim::PagedKvWrite`, no full-pool copy); dropping the transaction (or an allocation fault) frees only the
+  newly allocated blocks and leaves `seq` and its siblings bit-identical; a commit refuses while external
+  references to `k_pool` / `v_pool` are live. Attention reads through the block table with
+  `pool.try_attention_layer(layer, &seq, &q, scale, offset, AttnImpl::Exact)` (or
+  `try_attention_layer_batch` over ragged sequences); it is exact only (`AttnImpl::Exact`, no silent
+  fallback to `gather_layer`) and 0-ULP `GPU == CPU == contiguous try_kv_attention` across dtypes, permuted
+  block IDs, CoW forks and ragged batched decode (`B >= 1`). Eligibility is fail-closed:
+  `PagedKvPool::check_eligible` / `check_cache_eligible` / `for_model` refuse with `Error::Unsupported`
+  anything but full-mode non-quantised KV (sliding window, per-layer attention, gpt-oss, Gemma 4, Muse,
+  DeepSeek2, Nanbeige, chunked Llama 4, populated `mla_kv`, recurrent-state models, quantised or windowed
+  caches). Contract: [fp-contract/kvcache.md](fp-contract/kvcache.md).
+
+```rust
+use rustymetal::kvcache::{AttnImpl, PagedKvPool, KvCacheConfig};
+let mut pool = PagedKvPool::for_model(&model, 1024, 256, &KvCacheConfig::default())?; // 1024 blocks x 256 tokens
+let mut seq = pool.new_seq();
+let mut tx = pool.begin_append(&mut seq, t)?;         // t new tokens at seq.len()
+for l in 0..pool.layers() {
+    tx.write_layer(l, &k_new[l], &v_new[l])?;          // [1, Hkv, t, D] each
+}
+tx.commit()?;                                          // in-place eval; old CoW blocks released after
+let out = pool.try_attention_layer(layer, &seq, &q, scale, offset, AttnImpl::Exact)?;
+```
 
 ## Long context
 
