@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Sprint A (`gguf-mm-6kib-tile`) tail, `NaN`-guard, `0-ULP` determinism, and MoE `gx`/qNaN
 //! locking tests across `gguf_mm_t1.metal`, `moe_mm_t1.metal`, `dense_matmul_t1.metal`, and
-//! `gguf_deq_tile_t1.metal` (`8x8`-unioned SRAM `64x64 NSG=8` `mm64` + `6.0 KiB` `mm32`/`mm16`,
-//! `T1DeqTile<T1GgufQ6K, 64u|32u>`, and `T1DeqTile<T1GgufQ8_0, 64u|32u>`).
+//! `gguf_deq_tile_t1.metal` (flat bank-conflict-free `STRIDE = BK + 8u` unioned SRAM across
+//! `64x64 NSG=8` `mm64` + `mm32`/`mm16`, `T1DeqTile<T1GgufQ6K, 64u|32u>`, and generic
+//! `T1DeqTile<F, BK>`).
 
 use rustymetal::gguf::GgmlType;
 use rustymetal::{Array, Device, Dtype, GgufFormat, GgufWeight};
@@ -47,7 +48,7 @@ fn raw_blocks_for(fmt: GgufFormat, ty: GgmlType, w_f32: &[f32], n: usize, k: usi
 
 /// Build a `[m, k]` view sliced from a larger `[m + r_off + 3, k + c_off + 5]` GPU buffer whose
 /// out-of-bounds rows and columns are poisoned with `f32::NAN`, catching any OOB read or missing
-/// `0.0h` tail zero-fill (`0 * NaN = NaN`) in `8x8` block-packed SRAM staging.
+/// `0.0h` tail zero-fill (`0 * NaN = NaN`) in flat-padded unioned SRAM staging.
 fn nan_poisoned_2d(vals: &[f32], m: usize, k: usize, r_off: usize, c_off: usize, dt: Dtype) -> Array {
     let mp = m + r_off + 3;
     let kp = k + c_off + 5;
@@ -68,9 +69,9 @@ fn nan_poisoned_2d(vals: &[f32], m: usize, k: usize, r_off: usize, c_off: usize,
 }
 
 /// Non-multiple `(M, N, K)` tail sweep + `NaN`-poisoned guard + `0-ULP` repeat `to_bits()`
-/// determinism across `T1DeqTile<T1GgufQ6K, 64u|32u>`, `T1DeqTile<T1GgufQ8_0, 64u|32u>` (incl.
-/// `K in {32, 64, 96, 160, 192}` scale-cache tail), `Q4_K`/`Q4_0` (`PER <= 8`), and
-/// `Q2_K`/`Q2_0` (`PER == 16`, 2x8-elem split + dual-half tail zeroing).
+/// determinism across `T1DeqTile<T1GgufQ6K, 64u|32u>`, generic `T1DeqTile<T1GgufQ8_0, BK>` (incl.
+/// `K in {32, 64, 96, 160, 192}` tails), `Q4_K`/`Q4_0` (`PER <= 8`), and
+/// `Q2_K`/`Q2_0` (`PER == 16`, 16-half `t1_zero_half16` tail zeroing).
 #[test]
 fn t1_mm64_6kib_gguf_tails_nan_guards_and_determinism() {
     let mut r = reference::rng::Rng::new(0x61b0_0001);
@@ -141,7 +142,7 @@ fn t1_mm64_6kib_gguf_tails_nan_guards_and_determinism() {
         }
     }
 
-    // Sub-128 and non-128-multiple K={32, 64, 96, 160, 192} on Q8_0 (`T1DeqTile<T1GgufQ8_0, 64u|32u>`).
+    // Sub-128 and non-128-multiple K={32, 64, 96, 160, 192} on Q8_0 (`T1DeqTile<T1GgufQ8_0, BK>`).
     for k in [32usize, 64, 96, 160, 192] {
         for n in [1usize, 31, 33, 65] {
             let raw = raw_blocks_for(GgufFormat::Q8_0, GgmlType::Q8_0, &wv[..n * k], n, k);
@@ -158,9 +159,10 @@ fn t1_mm64_6kib_gguf_tails_nan_guards_and_determinism() {
     }
 }
 
-/// Dense `t1_dense_mm{64,32,16}` `8x8` SRAM union + Guard 3 (`BN == 32` shifts & `static_assert`)
-/// across non-multiple `K in {1, 7, 31, 33}`, `M in {1..65}`, `N in {1..260}`, `F32`/`F16`/`BF16`,
-/// row-major `[K, N]` and transposed `[N, K].t()` weights, and `NaN`-poisoned guard bands.
+/// Dense `t1_dense_mm{64,32,16}` flat-padded (`A_STRIDE = BK + 8u`, `B_STRIDE = BN + 8u`) unioned
+/// SRAM + `BN` shift/`static_assert` guards across non-multiple `K in {1, 7, 31, 33}`,
+/// `M in {1..65}`, `N in {1..260}`, `F32`/`F16`/`BF16`, row-major `[K, N]` and transposed
+/// `[N, K].t()` weights, and `NaN`-poisoned guard bands.
 #[test]
 fn t1_mm64_6kib_dense_tails_nan_guards_and_determinism() {
     let mut r = reference::rng::Rng::new(0x61b0_0002);
@@ -200,7 +202,8 @@ fn t1_mm64_6kib_dense_tails_nan_guards_and_determinism() {
     }
 }
 
-/// MoE `t1_moe_gguf_mm{64,32}` and `t1_moe_dense_mm{64,32}` `16.5 / 8.5 / 6.25 KiB` `8x8` SRAM union:
+/// MoE `t1_moe_gguf_mm{64,32}` and `t1_moe_dense_mm{64,32}` flat-padded (`STRIDE = BK + 8u`)
+/// unioned SRAM (`18,944 / 10,752 / 7,936 B` incl. `row_base[BM]` outside the union):
 /// - `COLS_PER_SG = BN / NSG` (`8` on `mm64`, `16` on `mm32`) on `len < 4` vs `len >= 4`,
 ///   parameterized `t1_moe_fill_nan<OutT, BN>`,
 /// - `moe_bucket` indirect `gx[2..4] = div_ceil(T1_MM64_BN)` shared across `gate [E, 96, 160]` +

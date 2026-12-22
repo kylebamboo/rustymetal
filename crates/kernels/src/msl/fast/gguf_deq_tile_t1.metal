@@ -11,9 +11,6 @@
 //     zero global loads on `(k0 & 127) == 64`.
 //   - `T1DeqTile<T1GgufQ6K, 32u>`: 1.0x `210 B/SB` bandwidth over `BK=32` (`mm32`), zero global
 //     loads on `(k0 & 127) in {64, 96}`.
-//   - `T1DeqTile<T1GgufQ8_0, 64u>` & `<T1GgufQ8_0, 32u>`: cache 4 consecutive `f16` block scales
-//     (`packed_ushort4` across `128` K-elements = 2 `BK=64` or 4 `BK=32` steps), indexing
-//     `st.d4[(k_seg >> 5) & 3u]` with scalar `d_row[k_seg >> 5]` fallback on sub-128 tails.
 
 #ifndef RX_T1_GGUF_DEQ_TILE_H
 #define RX_T1_GGUF_DEQ_TILE_H
@@ -194,84 +191,6 @@ struct T1DeqTile<T1GgufQ6K, 32u> {
         } else {
             t1_zero_half16(dst);
         }
-    }
-};
-
-struct T1Q8_0ScaleState {
-    packed_ushort4 d4;
-};
-
-static inline void t1_q8_0_deq_step(
-    device const uint* QS,
-    device const uint* MT,
-    ulong col,
-    bool col_ok,
-    uint k0,
-    uint b_sh,
-    uint K,
-    thread T1Q8_0ScaleState& st,
-    threadgroup half* bs_row
-) {
-    const uint dst_off = b_sh << 4u;
-    threadgroup half* dst = bs_row + dst_off;
-    const uint k_seg = k0 + dst_off;
-    if (col_ok && k_seg < K) {
-        device const ushort* d_row = (device const ushort*)MT + col * ulong(K >> 5);
-        float d;
-        if ((k0 & ~127u) + 128u <= K) {
-            if ((k0 & 127u) == 0u) {
-                st.d4 = *reinterpret_cast<device const packed_ushort4*>(d_row + (k0 >> 5));
-            }
-            d = float(as_type<half>(st.d4[(k_seg >> 5) & 3u]));
-        } else {
-            d = float(as_type<half>(d_row[k_seg >> 5]));
-        }
-        const ulong qbase = col * ulong(K >> 2) + ulong(k_seg >> 2);
-        const packed_uint4 q4 = *reinterpret_cast<device const packed_uint4*>(QS + qbase);
-        *(threadgroup half4*)(dst)       = half4(float4(as_type<char4>(q4.x)) * d);
-        *(threadgroup half4*)(dst + 4u)  = half4(float4(as_type<char4>(q4.y)) * d);
-        *(threadgroup half4*)(dst + 8u)  = half4(float4(as_type<char4>(q4.z)) * d);
-        *(threadgroup half4*)(dst + 12u) = half4(float4(as_type<char4>(q4.w)) * d);
-    } else {
-        t1_zero_half16(dst);
-    }
-}
-
-template <>
-struct T1DeqTile<T1GgufQ8_0, 64u> {
-    typedef T1Q8_0ScaleState State;
-
-    static inline void step(
-        device const uint* QS,
-        device const uint* MT,
-        ulong col,
-        bool col_ok,
-        uint k0,
-        uint b_sh,
-        uint K,
-        thread State& st,
-        threadgroup half* bs_row
-    ) {
-        t1_q8_0_deq_step(QS, MT, col, col_ok, k0, b_sh, K, st, bs_row);
-    }
-};
-
-template <>
-struct T1DeqTile<T1GgufQ8_0, 32u> {
-    typedef T1Q8_0ScaleState State;
-
-    static inline void step(
-        device const uint* QS,
-        device const uint* MT,
-        ulong col,
-        bool col_ok,
-        uint k0,
-        uint b_sh,
-        uint K,
-        thread State& st,
-        threadgroup half* bs_row
-    ) {
-        t1_q8_0_deq_step(QS, MT, col, col_ok, k0, b_sh, K, st, bs_row);
     }
 };
 
