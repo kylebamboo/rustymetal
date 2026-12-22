@@ -253,17 +253,7 @@ fn handle_router_control(stream: &mut TcpStream, req: &HttpRequest, router: &Arc
         ("POST", "/models/unload" | "/v1/models/unload") => router.handle_model_lifecycle(stream, req, false),
         ("GET", "/props") => match resolve_ready_from_query(router, req) {
             Ok(lh) => {
-                let mode = match lh.sched.exec_mode {
-                    crate::ExecMode::Fast => "fast",
-                    crate::ExecMode::Exact => "exact",
-                };
-                let body = format!(
-                    "{{\"default_generation_settings\":{{\"n_ctx\":{}}},\"total_slots\":{},\"model_alias\":{},\"exec_mode\":{}}}",
-                    lh.sched.ctx_size,
-                    lh.sched.num_slots,
-                    json_quote(&lh.sched.alias),
-                    json_quote(mode)
-                );
+                let body = sampling::format_props_json(&lh.sched);
                 let _ = write_json(stream, 200, &body);
             }
             Err((code, kind, msg)) => {

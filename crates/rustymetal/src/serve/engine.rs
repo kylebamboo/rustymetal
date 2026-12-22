@@ -218,6 +218,8 @@ pub struct SharedScheduler {
     pub(crate) lora: super::lora_set::LoraBank,
     /// Image input (`--mmproj`): the model's media store, set once at load.
     vision: std::sync::OnceLock<VisionFront>,
+    /// Server-level resolved sampling defaults (`L2` CLI/config, `L3` HF `generation_config.json`, `L4` arch table).
+    sampling: std::sync::OnceLock<super::sampling::ResolvedSamplingConfig>,
 }
 
 /// What request threads need for image input: the store (decode, hash, token grid, handles),
@@ -271,6 +273,7 @@ impl SharedScheduler {
             rewind_options: std::sync::OnceLock::new(),
             lora: super::lora_set::LoraBank::default(),
             vision: std::sync::OnceLock::new(),
+            sampling: std::sync::OnceLock::new(),
         })
     }
 
@@ -306,6 +309,17 @@ impl SharedScheduler {
             .get()
             .copied()
             .unwrap_or((super::DEFAULT_REWIND_SLOTS, super::DEFAULT_REWIND_BUDGET_MIB))
+    }
+
+    /// Install server-level sampling defaults (first call wins).
+    pub(crate) fn set_sampling(&self, cfg: super::sampling::ResolvedSamplingConfig) {
+        let _ = self.sampling.set(cfg);
+    }
+
+    /// Resolved server-level sampling defaults (empty `L2`/`L3`/`L4` when unset).
+    pub(crate) fn sampling(&self) -> &super::sampling::ResolvedSamplingConfig {
+        static DEFAULT: std::sync::OnceLock<super::sampling::ResolvedSamplingConfig> = std::sync::OnceLock::new();
+        self.sampling.get().unwrap_or_else(|| DEFAULT.get_or_init(super::sampling::ResolvedSamplingConfig::default))
     }
 
     /// Configure a per-model bounded queue depth (`0` = unbounded).

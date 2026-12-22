@@ -3,10 +3,11 @@
 
 use crate::json::Json;
 use crate::tokenizer::Tokenizer;
-use super::chat::{ChatMessage, ThoughtProtocol, json_quote, thinking_disabled};
+use super::chat::{ChatMessage, ThoughtProtocol, json_quote, thinking_disabled_with_defaults};
 use super::engine::{GenerationJob, JobEvent, SharedScheduler};
 use super::http::{HttpRequest, begin_sse, write_json, write_sse_data};
 use super::params::parse_gen_opts;
+use super::sampling::SamplingContext;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -24,7 +25,8 @@ pub(super) fn handle_chat_completions(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
-    let opts = parse_gen_opts(&root, sched)?;
+    let disable_think = thinking_disabled_with_defaults(&root, &sched.chat_render.default_kwargs);
+    let opts = parse_gen_opts(&root, sched, SamplingContext::chat(disable_think))?;
     let (ext, lp_out) = logprobs::parse_sample_ext(&root, true, tok.vocab_size())?;
     let mut media = sched.vision().map(|v| super::chat::MediaParts { marker: v.marker.clone(), files: Vec::new() });
     let raw_messages: Vec<ChatMessage> = super::chat::parse_messages_media(&root, media.as_mut())
@@ -32,7 +34,6 @@ pub(super) fn handle_chat_completions(
     let family = tools::ToolFamily::detect(tok, sched.is_qwen4);
     let (tool_defs, tool_choice) = tools::parse_tools_and_choice(&root)
         .map_err(|e| (400, "invalid_request_error", e.to_string()))?;
-    let disable_think = thinking_disabled(&root);
     let root = match sched.vision() {
         Some(v) if media.as_ref().is_some_and(|m| !m.files.is_empty()) => super::media::flatten_media(&root, &v.marker),
         _ => root,
@@ -275,7 +276,7 @@ pub(super) fn handle_raw_completions(
     tok: &Tokenizer,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
-    let opts = parse_gen_opts(&root, sched)?;
+    let opts = parse_gen_opts(&root, sched, SamplingContext::raw())?;
     let (ext, lp_out) = logprobs::parse_sample_ext(&root, false, tok.vocab_size())?;
     let Some(prompt_str) = root.get("prompt").and_then(Json::as_str) else {
         return Err((400, "invalid_request_error", "missing string \"prompt\" field".into()));

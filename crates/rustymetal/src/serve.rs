@@ -44,6 +44,12 @@ pub mod router;
 pub use router::{DrainReason, ModelEntryConfig, ModelHandle, ModelState, PreloadedModel, Router, RouterConfig, StepHook};
 mod router_serve;
 pub use router_serve::{RouterShutdownHandle, serve_router_blocking, serve_router_preloaded, serve_router_with_listener};
+pub mod sampling;
+pub use sampling::{
+    MAX_GENERATION_CONFIG_BYTES, ResolvedSamplingConfig, SamplingArch, SamplingContext, SamplingDefaults, ValidationMode,
+    format_props_json, load_generation_config, load_generation_config_with_warnings, parse_cli_sampling_flag,
+    validate_serve_sampling,
+};
 pub mod slot_store;
 pub use slot_store::PersistConfig;
 mod slots;
@@ -134,6 +140,12 @@ pub struct ServeConfig {
     /// Explicit override for pageable host-RAM rewind ring budget in MiB (`--rewind-budget-mib MIB`;
     /// `None` = effective default `512` MiB, or `128` MiB under `--low-mem`; `Some(0)` disables).
     pub rewind_budget_mib: Option<u64>,
+    /// Enable model-aware sampling defaults (`generation_config.json` + architecture presets;
+    /// default `true`, `--no-arch-sampling-defaults` disables `L3` and `L4`).
+    pub arch_sampling_defaults: bool,
+    /// Server-level sampling defaults (`L2`: `--temp`, `--top-p`, `--top-k`, `--min-p`,
+    /// `--presence-penalty`, or `"sampling_defaults"` in `--models-config`).
+    pub sampling_defaults: SamplingDefaults,
 }
 
 impl Default for ServeConfig {
@@ -166,6 +178,8 @@ impl Default for ServeConfig {
             request_read_timeout: None,
             rewind_slots: None,
             rewind_budget_mib: None,
+            arch_sampling_defaults: true,
+            sampling_defaults: SamplingDefaults::default(),
         }
     }
 }
@@ -201,6 +215,7 @@ impl ServeConfig {
         if self.rewind_slots.is_some_and(|n| n > MAX_REWIND_SLOTS) {
             return Err(Error::InvalidArgument("--rewind-slots must be in 0..=16".into()));
         }
+        self.sampling_defaults.validate_server_config()?;
         self.spec.validate()
     }
 }
@@ -323,6 +338,12 @@ pub fn serve_with_listener_spec(
     sched.set_persist(cfg.persist.clone());
     sched.set_rewind_options(cfg.effective_rewind_slots(), cfg.effective_rewind_budget_mib());
     sched.set_max_queue_depth(cfg.max_queue_depth);
+    sched.set_sampling(ResolvedSamplingConfig::build(
+        model.effective_sampling_arch(),
+        model.source_dir.as_deref(),
+        cfg.arch_sampling_defaults,
+        cfg.sampling_defaults,
+    ));
 
     let sizing = IngressSizing::for_single_model(cfg.slots, cfg.max_queue_depth);
     let read_timeout = cfg.request_read_timeout.unwrap_or(DEFAULT_REQUEST_READ_TIMEOUT);
@@ -425,17 +446,7 @@ fn handle_control_request(stream: &mut TcpStream, req: &HttpRequest, sched: &Arc
             let _ = write_json(stream, 200, &body);
         }
         ("GET", "/props") => {
-            let mode = match sched.exec_mode {
-                crate::ExecMode::Fast => "fast",
-                crate::ExecMode::Exact => "exact",
-            };
-            let body = format!(
-                "{{\"default_generation_settings\":{{\"n_ctx\":{}}},\"total_slots\":{},\"model_alias\":{},\"exec_mode\":{}}}",
-                sched.ctx_size,
-                sched.num_slots,
-                json_quote(&sched.alias),
-                json_quote(mode)
-            );
+            let body = sampling::format_props_json(sched);
             let _ = write_json(stream, 200, &body);
         }
         ("GET", "/slots") => {

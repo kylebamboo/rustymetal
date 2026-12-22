@@ -67,6 +67,12 @@ pub struct LlamaModel {
     /// Images this model can take as media token ids (`crate::vision::media`; set with a
     /// vision projector, `--mmproj`).
     pub media: Option<std::sync::Arc<crate::vision::media::MediaStore>>,
+    /// Structural architecture tag captured at load from GGUF `general.architecture` or HF
+    /// `model_type` / `text_config.model_type` (never inferred from alias substrings).
+    pub sampling_arch: Option<crate::serve::SamplingArch>,
+    /// Source model directory when loaded from a Hugging Face safetensors directory (`None` for GGUF
+    /// and in-memory models; used by `serve` to probe `generation_config.json`).
+    pub(crate) source_dir: Option<std::path::PathBuf>,
 }
 
 /// The weights [`LlamaModel::from_weights`] builds from: borrowed (kept whole) or owned
@@ -181,6 +187,20 @@ impl LlamaModel {
         crate::offload::effective_mtp_draft_k(explicit_cli, head.default_k(), rung, offloaded)
     }
 
+    /// Effective structural [`crate::serve::SamplingArch`] for serve sampling presets.
+    pub fn effective_sampling_arch(&self) -> Option<crate::serve::SamplingArch> {
+        if let Some(a) = self.sampling_arch {
+            return Some(a);
+        }
+        if self.qwen4.is_some() {
+            return Some(crate::serve::SamplingArch::Qwen4Exp);
+        }
+        if self.gemma4.is_some() {
+            return Some(crate::serve::SamplingArch::Gemma4);
+        }
+        None
+    }
+
     /// Load `config.json` and the safetensors weights of `dir`.
     pub fn load(dir: impl AsRef<Path>, device: Device) -> Result<LlamaModel> {
         let dir = dir.as_ref();
@@ -189,6 +209,7 @@ impl LlamaModel {
         let root = json::parse_bytes(&text)?;
         let text_mt = root.get("text_config").and_then(|t| t.get("model_type")).and_then(json::Json::as_str);
         let model_type = root.get("model_type").and_then(json::Json::as_str);
+        let sampling_arch = crate::serve::SamplingArch::from_hf_config(&root);
         // Gemma 4 (`gemma4` / `gemma4_text`) has its own HF safetensors loader
         // (`docs/FP_CONTRACT_GEMMA4.md` §2.4): nested per-layer-type `rope_parameters`,
         // `gelu_pytorch_tanh` GeGLU MLPs, and heterogeneous SWA / global `k_eq_v` layers.
@@ -196,11 +217,17 @@ impl LlamaModel {
             || matches!(text_mt, Some("gemma4" | "gemma4_text"))
         {
             let w = Weights::open_dir(dir, device)?;
-            return crate::gemma4::safetensors::load(&root, &w, device);
+            let mut m = crate::gemma4::safetensors::load(&root, &w, device)?;
+            m.sampling_arch = sampling_arch;
+            m.source_dir = Some(dir.to_path_buf());
+            return Ok(m);
         }
         let config = Config::from_json(&root)?;
         let w = Weights::open_dir(dir, device)?;
-        LlamaModel::from_weights_owned(config, w, device)
+        let mut m = LlamaModel::from_weights_owned(config, w, device)?;
+        m.sampling_arch = sampling_arch;
+        m.source_dir = Some(dir.to_path_buf());
+        Ok(m)
     }
 
     pub fn from_weights(config: Config, w: &Weights, device: Device) -> Result<LlamaModel> {
@@ -346,6 +373,8 @@ impl LlamaModel {
             nemotron_h: None,
             nanbeige: None,
             media: None,
+            sampling_arch: None,
+            source_dir: None,
             f32_residual: false,
             checkpoint_every: 0,
         })

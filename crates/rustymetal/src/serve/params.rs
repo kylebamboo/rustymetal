@@ -2,6 +2,7 @@
 //! and `POST /v1/completions`).
 
 use super::engine::SharedScheduler;
+use super::sampling::{SamplingContext, SamplingDefaults, ValidationMode, parse_json_f32, validate_serve_sampling};
 use crate::json::Json;
 use crate::random::SamplerChainParams;
 
@@ -27,10 +28,10 @@ fn parse_f32_opt(
 ) -> std::result::Result<Option<f32>, (u16, &'static str, String)> {
     for &k in keys {
         if let Some(v) = root.get(k).filter(|v| !v.is_null()) {
-            let f = v.as_f64().ok_or_else(|| {
+            let f = parse_json_f32(v).ok_or_else(|| {
                 (400u16, "invalid_request_error", format!("{k:?} must be a number"))
             })?;
-            return Ok(Some(f as f32));
+            return Ok(Some(f));
         }
     }
     Ok(None)
@@ -83,24 +84,26 @@ fn parse_i32_opt(
 pub(crate) fn parse_gen_opts(
     root: &Json,
     sched: &SharedScheduler,
+    sampling_ctx: SamplingContext,
 ) -> std::result::Result<ParsedGenOpts, (u16, &'static str, String)> {
     let bad = |m: String| (400u16, "invalid_request_error", m);
-    let mut params = SamplerChainParams::default();
+    let req_sampling = SamplingDefaults {
+        temperature: parse_f32_opt(root, &["temperature"])?,
+        top_p: parse_f32_opt(root, &["top_p"])?,
+        top_k: parse_usize_opt(root, &["top_k"])?,
+        min_p: parse_f32_opt(root, &["min_p"])?,
+        presence_penalty: parse_f32_opt(root, &["presence_penalty"])?,
+        frequency_penalty: parse_f32_opt(root, &["frequency_penalty"])?,
+        repeat_penalty: parse_f32_opt(root, &["repeat_penalty"])?,
+        repeat_last_n: parse_i32_opt(root, &["repeat_last_n"])?,
+    };
+    validate_serve_sampling(&req_sampling, ValidationMode::HttpRequest).map_err(bad)?;
 
-    if let Some(t) = parse_f32_opt(root, &["temperature"])? {
-        params.temperature = t;
-    }
-    if let Some(p) = parse_f32_opt(root, &["top_p"])? {
-        params.top_p = p;
-    }
-    if let Some(k) = parse_usize_opt(root, &["top_k"])? {
-        params.top_k = k;
-    }
+    let mut params = SamplerChainParams::default();
+    sched.sampling().resolve_request(req_sampling, sampling_ctx, &mut params);
+
     if let Some(mk) = parse_usize_opt(root, &["min_keep"])? {
         params.min_keep = mk;
-    }
-    if let Some(mp) = parse_f32_opt(root, &["min_p"])? {
-        params.min_p = mp;
     }
     if let Some(ns) = parse_f32_opt(root, &["top_n_sigma"])? {
         params.top_n_sigma = ns;
@@ -113,18 +116,6 @@ pub(crate) fn parse_gen_opts(
     }
     if let Some(xt) = parse_f32_opt(root, &["xtc_threshold"])? {
         params.xtc_threshold = xt;
-    }
-    if let Some(rp) = parse_f32_opt(root, &["repeat_penalty"])? {
-        params.repeat_penalty = rp;
-    }
-    if let Some(rn) = parse_i32_opt(root, &["repeat_last_n"])? {
-        params.repeat_last_n = rn;
-    }
-    if let Some(fp) = parse_f32_opt(root, &["frequency_penalty"])? {
-        params.frequency_penalty = fp;
-    }
-    if let Some(pp) = parse_f32_opt(root, &["presence_penalty"])? {
-        params.presence_penalty = pp;
     }
     if let Some(dm) = parse_f32_opt(root, &["dry_multiplier"])? {
         params.dry_multiplier = dm;

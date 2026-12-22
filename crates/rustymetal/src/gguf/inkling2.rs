@@ -475,6 +475,8 @@ impl Gguf {
             nanbeige: None,
             nemotron_h: None,
             media: None,
+            sampling_arch: None,
+            source_dir: None,
             f32_residual: opts.f32_residual,
             checkpoint_every: 0,
         };
