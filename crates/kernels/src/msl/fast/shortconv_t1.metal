@@ -69,3 +69,63 @@ template <typename T>
 RX_T1_SHORTCONV_INST(f32, float)
 RX_T1_SHORTCONV_INST(f16, half)
 RX_T1_SHORTCONV_INST(bf16, bfloat)
+
+// Tier T1 fused single-token (`T == 1`) LFM2 / LFM2-MoE gated short-convolution decode (`ExecMode::Fast`,
+// `docs/FP_CONTRACT_LFM2.md` §5.1; distinct from Inkling 2 `t1_attn_shortconv` above).
+// Inputs: `PROJ [B, 1, 3*D]` (`[b | c | x]`, F32), `PAST [B, K-1, D]` (F32), `CONV_W [D, K]` (F32).
+// Packed single output `OUT [B * K, D]` (F32): rows `0..B` = `y [B, 1, D]`, rows `B..B*K` = `next [B, K-1, D]`.
+struct T1Lfm2ShortConvParams {
+    uint b;
+    uint d;
+    uint k;
+    uint _pad;
+};
+
+static inline float t1_lfm2_canon_f32(float x) {
+    return ((as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u)
+        ? as_type<float>(0x7fc00000u)
+        : x;
+}
+
+[[kernel]] void t1_lfm2_shortconv_decode(
+    device const float*             PROJ   [[buffer(0)]],
+    device const float*             PAST   [[buffer(1)]],
+    device const float*             CONV_W [[buffer(2)]],
+    device float*                   OUT    [[buffer(3)]],
+    constant T1Lfm2ShortConvParams& p      [[buffer(4)]],
+    uint                            gid    [[thread_position_in_grid]]
+) {
+    const ulong bd = ulong(p.b) * ulong(p.d);
+    if (ulong(gid) >= bd) return;
+    const uint d_idx = gid % p.d;
+    const uint b_idx = gid / p.d;
+    const uint km1 = p.k - 1u;
+
+    const ulong proj_base = ulong(b_idx) * (3ul * ulong(p.d));
+    const float b_val = PROJ[proj_base + ulong(d_idx)];
+    const float c_val = PROJ[proj_base + ulong(p.d) + ulong(d_idx)];
+    const float x_val = PROJ[proj_base + 2ul * ulong(p.d) + ulong(d_idx)];
+    const float bx = t1_lfm2_canon_f32(b_val * x_val);
+
+    const ulong past_base = ulong(b_idx) * ulong(km1) * ulong(p.d) + ulong(d_idx);
+    const ulong next_base = bd + past_base;
+    const ulong w_base = ulong(d_idx) * ulong(p.k);
+
+    // Persistent conv-state rows [B, K - 1, D]: bit-exact 32-bit shift of PAST[1..K-1], then R(b * x).
+    device const uint* past_u32 = reinterpret_cast<device const uint*>(PAST);
+    device uint* out_u32 = reinterpret_cast<device uint*>(OUT);
+    for (uint r = 0u; r + 1u < km1; ++r) {
+        out_u32[next_base + ulong(r) * ulong(p.d)] =
+            past_u32[past_base + ulong(r + 1u) * ulong(p.d)];
+    }
+    OUT[next_base + ulong(km1 - 1u) * ulong(p.d)] = bx;
+
+    // Causal K-tap depthwise conv in ascending tap order j = 0..K-1, then y = c * conv.
+    float acc = PAST[past_base] * CONV_W[w_base];
+    for (uint j = 1u; j < km1; ++j) {
+        const float tap = PAST[past_base + ulong(j) * ulong(p.d)];
+        acc += tap * CONV_W[w_base + ulong(j)];
+    }
+    acc += bx * CONV_W[w_base + ulong(km1)];
+    OUT[ulong(b_idx) * ulong(p.d) + ulong(d_idx)] = t1_lfm2_canon_f32(c_val * acc);
+}

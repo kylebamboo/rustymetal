@@ -531,6 +531,9 @@ pub(super) fn encode_gpu(
         Prim::FastNormAddNorm { eps1_bits, eps2_bits } => {
             dispatches = super::fast_norm::encode_norm_add_norm_gpu(ctx, enc, (eps1_bits, eps2_bits), node, inputs, ins, out)?;
         }
+        Prim::FastAddRmsNorm { eps_bits } => {
+            dispatches = super::fast_norm::encode_add_rms_norm_gpu(ctx, enc, eps_bits, node, inputs, ins, out)?;
+        }
         Prim::FastMoeCombineRmsNorm { eps_bits } => {
             dispatches = super::fast_norm::encode_moe_combine_rms_norm_gpu(ctx, enc, eps_bits, node, inputs, ins, out)?;
         }
@@ -539,6 +542,15 @@ pub(super) fn encode_gpu(
         }
         Prim::FastShortConv { k, h_kv, scale_bits } => {
             dispatches = super::fast_attn::encode_shortconv_gpu(ctx, enc, (k, h_kv, scale_bits), node, inputs, ins, out)?;
+        }
+        Prim::FastLfm2ShortConv { b, k } => {
+            dispatches = super::fast_shortconv::encode_lfm2_shortconv_gpu(ctx, enc, (b, k), node, inputs, ins, out)?;
+        }
+        Prim::FastMoeRouteV3TopK { k } => {
+            dispatches = crate::moe::fast_dispatch::encode_route_v3_topk_gpu(ctx, enc, k, node, inputs, ins, out)?;
+        }
+        Prim::FastMoeCombineSigmoid { norm, scale_bits } => {
+            dispatches = crate::moe::fast_dispatch::encode_combine_sigmoid_gpu(ctx, enc, (norm, scale_bits), node, inputs, ins, out)?;
         }
         Prim::MlaAttention { dv, scale_bits, offset, causal } => {
             dispatches = crate::mla::encode_mla_gpu((ctx, enc), (dv, scale_bits, offset, causal), node, inputs, ins, out, scratch)?;

@@ -198,9 +198,21 @@ pub(crate) enum Prim {
     FastRelSinkAttention { tk: u32, offset: u32, window: u32, extent: u32 },
     /// Tier T1 fused Inkling 2 causal depthwise shortconv (`ExecMode::Fast`).
     FastShortConv { k: u32, h_kv: u32, scale_bits: u32 },
+    /// Tier T1 fused single-token LFM2 gated shortconv (`ExecMode::Fast`, `msl/fast/shortconv_t1.metal`);
+    /// inputs `[proj [B, 1, 3*D], past [B, K-1, D], conv_w [D, K]]`, packed F32 output `[B * K, D]`.
+    FastLfm2ShortConv { b: u32, k: u32 },
     /// Tier T1 fused decode residual norm pair (`ExecMode::Fast`): inputs `[yo, w1, x, w2]`, output `[2, .., n]` =
     /// `s = R(x + R(rms_norm(yo, w1)))` then `R(rms_norm(s, w2))` (`msl/fast/norm_t1.metal`).
     FastNormAddNorm { eps1_bits: u32, eps2_bits: u32 },
+    /// Tier T1 fused inter-block residual add + pre-RMSNorm (`ExecMode::Fast`, Nemotron-H / LFM2):
+    /// inputs `[x, out, w]`, output `[2, .., n]` = `[s = R(x + out), h = R(rms_norm(s, w))]` (`msl/fast/norm_t1.metal`).
+    FastAddRmsNorm { eps_bits: u32 },
+    /// Tier T1 fused MoE `route_v3` sigmoid top-k selection (`ExecMode::Fast`, `n_group == 1`, `E <= 512`, `top_k <= 16`):
+    /// inputs `[logits [T, E]]` (+ optional `bias F32 [E]`), output `U32 [T, k]` (`msl/fast/moe_route_t1.metal`).
+    FastMoeRouteV3TopK { k: u32 },
+    /// Tier T1 fused MoE sigmoid weight-in-registers combine (`ExecMode::Fast`, `n_group == 1`, `E <= 512`, `top_k <= 16`):
+    /// inputs `[y [T, top_k, D], logits [T, E], idx U32 [T, top_k]]`, output `[T, D]` (`msl/fast/moe_route_t1.metal`).
+    FastMoeCombineSigmoid { norm: bool, scale_bits: u32 },
     /// Tier T1 fused MoE per-expert down-scale + combine + post-FFN RMSNorm (`ExecMode::Fast`):
     /// inputs `[d_exp [rows, top_k, D], w_route [rows, top_k], idx U32 [rows, top_k], w_norm [D]]`
     /// (+ optional `down_scale F32 [E]`), output `[rows, D]` (`msl/fast/norm_t1.metal`).

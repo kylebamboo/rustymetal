@@ -71,10 +71,19 @@ pub(crate) fn forward_hidden(model: &LlamaModel, nh: &NemotronHExtra, tokens: &[
         }
         None => None,
     };
+    let rows = b * t;
+    let can_fast_add_norm = model.exec_mode == crate::ExecMode::Fast
+        && dev == crate::Device::Gpu
+        && rows <= crate::array::FAST_NORM_PAIR_MAX_ROWS
+        && crate::eval::fast_norm::fast_fusion_caps().1;
     let mut new_kv = Vec::with_capacity(n);
     let mut new_lin = Vec::with_capacity(n);
+    let mut next_h: Option<Array> = None;
     for (i, blk) in nh.layers.iter().enumerate() {
-        let h = blk.norm.forward(&x)?;
+        let h = match next_h.take() {
+            Some(h_pre) => h_pre,
+            None => blk.norm.forward(&x)?,
+        };
         let (out, kv, lin) = match &blk.mixer {
             NhMixer::Mamba(m) => {
                 let prev = cache.as_deref().and_then(|ca| ca.linear_state(i));
@@ -103,11 +112,26 @@ pub(crate) fn forward_hidden(model: &LlamaModel, nh: &NemotronHExtra, tokens: &[
                 (m.forward(&h.try_reshape(&[b * t, c.hidden_size])?, mm)?.try_reshape(&[b, t, c.hidden_size])?, None, None)
             }
         };
-        x = x.try_binary(&out.try_astype(dt)?, BinaryOp::Add)?;
+        if can_fast_add_norm
+            && out.dtype() == dt
+            && let Some(nblk) = nh.layers.get(i + 1)
+            && nblk.norm.weight.shape() == [c.hidden_size]
+            && (nblk.norm.weight.dtype() == dt || nblk.norm.weight.dtype() == crate::Dtype::F32)
+            && nblk.norm.weight.device() == x.device()
+        {
+            let (s, nh_h) = x.try_fast_add_rms_norm(&out, &nblk.norm.weight, nblk.norm.eps)?;
+            x = s;
+            next_h = Some(nh_h);
+        } else {
+            x = x.try_binary(&out.try_astype(dt)?, BinaryOp::Add)?;
+        }
         // A multi-token call evaluates block by block: a lazy graph over all blocks would keep every
         // block's intermediates (about 0.4 of `[t, 2 * inner + ..]` f32 each) alive until its end.
         if t > 1 {
             let mut roots = vec![&x];
+            if let Some(ref nh_h) = next_h {
+                roots.push(nh_h);
+            }
             roots.extend(lin.iter().flat_map(|s| [&s.conv, &s.s]));
             roots.extend(kv.iter().flat_map(|(k, v)| [k, v]));
             crate::eval(&roots)?;

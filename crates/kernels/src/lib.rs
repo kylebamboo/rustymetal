@@ -41,6 +41,7 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("moe_qmv_t1.metal", include_str!("msl/fast/moe_qmv_t1.metal")),
     ("moe_bucket_qmv_t1.metal", include_str!("msl/fast/moe_bucket_qmv_t1.metal")),
     ("moe_q40_t1.metal", include_str!("msl/fast/moe_q40_t1.metal")),
+    ("moe_route_t1.metal", include_str!("msl/fast/moe_route_t1.metal")),
     ("flash_attn_t1.metal", include_str!("msl/fast/flash_attn_t1.metal")),
     ("flash_attn_wide_t1.metal", include_str!("msl/fast/flash_attn_wide_t1.metal")),
     ("flash_attn_mla_t1.metal", include_str!("msl/fast/flash_attn_mla_t1.metal")),

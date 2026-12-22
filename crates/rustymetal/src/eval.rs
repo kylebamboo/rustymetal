@@ -40,6 +40,7 @@ mod dispatch_tests;
 pub(crate) mod fast_attn;
 pub(crate) mod fast_rel_sink;
 pub(crate) mod fast_norm;
+pub(crate) mod fast_shortconv;
 pub(crate) mod fast_matmul;
 pub(crate) mod fast_quant;
 mod gpu;

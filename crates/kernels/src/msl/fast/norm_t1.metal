@@ -200,6 +200,62 @@ template <typename T, typename WT>
     }
 }
 
+struct T1AddNormParams {
+    uint rows;
+    uint n;
+    float eps;
+    uint _pad;
+};
+
+// Bit-exact RNE + canonical-NaN rounding matching T2 elementwise store (`RxF32`, `RxF16`, `RxBF16`),
+// so `s = R(x + out)` in `t1_attn_add_rms_norm` is 0-ULP bit-identical to unfused `BinaryOp::Add`.
+template <typename T> inline T t1_norm_store_exact(float x);
+template <> inline float t1_norm_store_exact<float>(float x) {
+    return ((as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u) ? as_type<float>(0x7fc00000u) : x;
+}
+template <> inline half t1_norm_store_exact<half>(float x) {
+    return ((as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u) ? as_type<half>(ushort(0x7e00u)) : half(x);
+}
+template <> inline bfloat t1_norm_store_exact<bfloat>(float x) {
+    const uint b = as_type<uint>(x);
+    const ushort h = ((b & 0x7fffffffu) > 0x7f800000u)
+        ? ushort(0x7fc0u)
+        : ushort((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);
+    return as_type<bfloat>(h);
+}
+
+// Tier T1 fused inter-block residual add + pre-RMSNorm (`ExecMode::Fast`, Nemotron-H / LFM2):
+//   s = R(x + out)                      (0-ULP bit-identical to unfused `x + out`)
+//   h = R(rms_norm(s, w, eps))          (1024-thread group reduction, <= 8 ULP f32)
+// Packed single output `[2, rows, n]`: `[0]` = `s`, `[1]` = `h`.
+template <typename T, typename WT>
+[[kernel, max_total_threads_per_threadgroup(T1_NORM_TG)]] void t1_attn_add_rms_norm(
+    device const T*           X   [[buffer(0)]],
+    device const T*           YO  [[buffer(1)]],
+    device const WT*          W   [[buffer(2)]],
+    device T*                 OUT [[buffer(3)]],
+    constant T1AddNormParams& p   [[buffer(4)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint t    [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[T1_NORM_TG / 32u];
+    const ulong base = ulong(row) * ulong(p.n);
+    float acc = 0.0f;
+    for (uint i = t; i < p.n; i += T1_NORM_TG) {
+        const T s = t1_norm_store_exact<T>(t1_to_f32(X[base + i]) + t1_to_f32(YO[base + i]));
+        OUT[base + i] = s;
+        const float sv = t1_to_f32(s);
+        acc += sv * sv;
+    }
+    const float r = rsqrt(t1_norm_tg_sum(acc, partial, lane, sg) / float(p.n) + p.eps);
+    const ulong h_base = ulong(p.rows) * ulong(p.n) + base;
+    for (uint i = t; i < p.n; i += T1_NORM_TG) {
+        OUT[h_base + i] = t1_norm_store_exact<T>((t1_to_f32(OUT[base + i]) * r) * t1_to_f32(W[i]));
+    }
+}
+
 // weights of the activation dtype, or f32 weights on narrower activations (the norm then runs in f32 and
 // rounds once, as `RmsNorm::forward` does)
 #define RX_T1_NORM_INST(DTAG, DTYPE, WTAG, WTYPE)                                                  \
@@ -207,6 +263,10 @@ template <typename T, typename WT>
     [[kernel]] void t1_attn_norm_add_norm<DTYPE, WTYPE>(                                           \
         device const DTYPE*, device const WTYPE*, device const DTYPE*, device const WTYPE*,        \
         device DTYPE*, constant T1NormPairParams&, uint, uint, uint, uint);                        \
+    template [[host_name("t1_attn_add_rms_norm_" #DTAG "_" #WTAG)]]                                \
+    [[kernel]] void t1_attn_add_rms_norm<DTYPE, WTYPE>(                                            \
+        device const DTYPE*, device const DTYPE*, device const WTYPE*,                             \
+        device DTYPE*, constant T1AddNormParams&, uint, uint, uint, uint);                         \
     template [[host_name("t1_moe_combine_rms_norm_" #DTAG "_" #WTAG)]]                             \
     [[kernel]] void t1_moe_combine_rms_norm<DTYPE, WTYPE>(                                         \
         device const DTYPE*, device const DTYPE*, device const uint*, device const WTYPE*,         \
