@@ -254,11 +254,129 @@ pub(crate) fn encode_combine_sigmoid_gpu(
     Ok(1)
 }
 
+/// Static eligibility predicate for fused Fast-tier softmax top-k routing
+/// (`Prim::FastMoeRouteSoftmax`, `msl/fast/moe_route_t1.metal`):
+/// `fast && Device::Gpu && !force_no_fast_fusion && E <= 512 && top_k <= 16`.
+pub(crate) fn can_fast_route_softmax(
+    logits: &Array,
+    top_k: usize,
+    dt: crate::Dtype,
+    fast: bool,
+) -> bool {
+    if !fast || logits.device() != crate::Device::Gpu || !crate::eval::fast_norm::fast_fusion_enabled() {
+        return false;
+    }
+    let &[t, e] = logits.shape() else { return false };
+    t > 0
+        && (1..=16).contains(&top_k)
+        && top_k <= e
+        && e <= 512
+        && dt.is_float()
+        && logits.dtype().is_float()
+        && (logits.dtype() == dt || logits.dtype() == crate::Dtype::F32)
+        && u32::try_from(t).is_ok()
+        && t.checked_mul(top_k).is_some_and(|tk| u32::try_from(tk).is_ok())
+}
+
+/// Build `Prim::FastMoeRouteSoftmax` returning packed `(idx: U32 [T, top_k], w: dt [T, top_k])`.
+pub(crate) fn try_fast_moe_route_softmax(
+    logits: &Array,
+    top_k: usize,
+    norm: bool,
+    dt: crate::Dtype,
+) -> Result<(Array, Array)> {
+    let &[t, e] = logits.shape() else {
+        return Err(crate::array::invalid(format!(
+            "fast_moe_route_softmax: expected [T, E], got {:?}",
+            logits.shape()
+        )));
+    };
+    let ok = t > 0
+        && (1..=16).contains(&top_k)
+        && top_k <= e
+        && e <= 512
+        && dt.is_float()
+        && logits.dtype().is_float()
+        && (logits.dtype() == dt || logits.dtype() == crate::Dtype::F32)
+        && u32::try_from(t).is_ok()
+        && t.checked_mul(top_k).is_some_and(|tk| u32::try_from(tk).is_ok());
+    if !ok {
+        return Err(crate::array::invalid(format!(
+            "fast_moe_route_softmax: logits {:?} {:?}, top_k {top_k}, dt {dt:?}",
+            logits.shape(),
+            logits.dtype()
+        )));
+    }
+    let k_u32 = 4 / dt.size();
+    let packed = Array::op(
+        Prim::FastMoeRouteSoftmax { k: top_k as u32, norm },
+        dt,
+        vec![k_u32 + 1, t, top_k],
+        logits.device(),
+        vec![prep_logits_rows(logits)?],
+    )?;
+    let idx = packed.fast_bytes_view(crate::Dtype::U32, vec![t, top_k], 0)?;
+    let w = packed.try_slice(0, k_u32, k_u32 + 1)?.try_reshape(&[t, top_k])?;
+    Ok((idx, w))
+}
+
+/// Softmax top-k routing choosing `Prim::FastMoeRouteSoftmax` when eligible under `ExecMode::Fast`,
+/// or silently falling back to unfused T2 `moe::route`.
+pub(crate) fn route_fast(
+    logits: &Array,
+    top_k: usize,
+    norm: bool,
+    dt: crate::Dtype,
+    fast: bool,
+) -> Result<(Array, Array)> {
+    if can_fast_route_softmax(logits, top_k, dt, fast) {
+        return try_fast_moe_route_softmax(logits, top_k, norm, dt);
+    }
+    super::route(logits, top_k, norm, dt)
+}
+
+/// Encode `Prim::FastMoeRouteSoftmax` on GPU via `t1_moe_route_softmax_<lt>_<dt>`.
+pub(crate) fn encode_route_softmax_gpu(
+    ctx: &kernels::Context,
+    enc: &crate::eval::NodeEncoder<'_>,
+    (k, norm): (u32, bool),
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+) -> Result<usize> {
+    let logits = &inputs[0];
+    let &[t, e] = logits.shape() else {
+        return Err(Error::Internal("FastMoeRouteSoftmax requires 2-D logits".into()));
+    };
+    if t == 0 || k == 0 {
+        return Ok(0);
+    }
+    let l_stride = if t <= 1 { e } else { logits.strides()[0] as usize };
+    let mut p = [0u8; 32];
+    p[0..4].copy_from_slice(&(t as u32).to_ne_bytes());
+    p[4..8].copy_from_slice(&(e as u32).to_ne_bytes());
+    p[8..12].copy_from_slice(&k.to_ne_bytes());
+    p[12..16].copy_from_slice(&(l_stride as u32).to_ne_bytes());
+    p[16..20].copy_from_slice(&u32::from(norm).to_ne_bytes());
+    let pso = ctx.pipeline(&format!(
+        "t1_moe_route_softmax_{}_{}",
+        logits.dtype().name(),
+        node.dtype().name()
+    ))?;
+    enc.set_pipeline(&pso);
+    enc.set_buffer(0, ins[0].buffer(), logits.offset() * logits.dtype().size());
+    enc.set_buffer(1, out.buffer(), 0);
+    enc.set_bytes(2, &p);
+    enc.dispatch_threadgroups(MTLSize::x(t.div_ceil(4)), MTLSize::x(128));
+    Ok(1)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{try_fast_moe_combine_sigmoid, try_fast_moe_route_v3_topk};
-    use crate::{Array, Device, Error};
+    use super::{try_fast_moe_combine_sigmoid, try_fast_moe_route_softmax, try_fast_moe_route_v3_topk};
+    use crate::{Array, Device, Dtype, Error};
 
     #[test]
     fn fast_moe_v3_prims_refuse_cpu_and_autodiff_with_verbatim_strings() {
@@ -310,5 +428,113 @@ mod tests {
             matches!(&err_route, Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"),
             "unexpected route autodiff error: {err_route:?}"
         );
+
+        let (sm_idx_cpu, sm_w_cpu) = try_fast_moe_route_softmax(&logits_cpu, 2, true, Dtype::F32).unwrap();
+        for res in [sm_idx_cpu.to_bits(), sm_w_cpu.to_bits()] {
+            match res {
+                Err(Error::Unsupported(msg)) => {
+                    assert_eq!(msg, "FastMoeRouteSoftmax is GPU-only (ExecMode::Fast)");
+                }
+                other => panic!("expected verbatim CPU Unsupported error, got {other:?}"),
+            }
+        }
+        for pick_w in [false, true] {
+            let err_sm = crate::grad::value_and_grad(
+                |p| {
+                    let (idx, w) = try_fast_moe_route_softmax(&p[0], 2, true, Dtype::F32)?;
+                    if pick_w {
+                        w.try_sum_axes(&[0, 1], false)
+                    } else {
+                        p[0].try_gather_last(&idx)?.try_sum_axes(&[0, 1], false)
+                    }
+                },
+                std::slice::from_ref(&logits_gpu),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err_sm, Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"),
+                "pick_w={pick_w}: unexpected route softmax autodiff error: {err_sm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_moe_route_softmax_matches_t2_ties_nan_determinism_and_fallbacks() {
+        let mut rng = reference::rng::Rng::new(0x50f7_a128);
+        for &(t, e, top_k) in &[(1usize, 8usize, 8usize), (4, 128, 8), (5, 512, 16), (3, 19, 1)] {
+            let lv: Vec<f32> = (0..t * e).map(|_| rng.uniform(-4.0, 4.0)).collect();
+            for &(lt, dt) in &[
+                (Dtype::F32, Dtype::F32),
+                (Dtype::F16, Dtype::F16),
+                (Dtype::BF16, Dtype::BF16),
+                (Dtype::F32, Dtype::F16),
+                (Dtype::F32, Dtype::BF16),
+            ] {
+                let logits = Array::from_slice(&lv, &[t, e], Device::Gpu).unwrap().try_astype(lt).unwrap();
+                for norm in [false, true] {
+                    let (idx_f, w_f) = super::route_fast(&logits, top_k, norm, dt, true).unwrap();
+                    let (idx_f2, w_f2) = super::route_fast(&logits, top_k, norm, dt, true).unwrap();
+                    assert_eq!(idx_f.to_bits().unwrap(), idx_f2.to_bits().unwrap(), "idx determinism");
+                    assert_eq!(w_f.to_bits().unwrap(), w_f2.to_bits().unwrap(), "w determinism");
+
+                    let (idx_ref, w_ref) = crate::moe::route(&logits, top_k, norm, dt).unwrap();
+                    let gi = idx_f.to_bits().unwrap();
+                    let wi = idx_ref.to_bits().unwrap();
+                    assert_eq!(gi, wi, "idx mismatch t={t} e={e} k={top_k} {lt:?}->{dt:?} norm={norm}");
+                    for row in 0..t {
+                        for j in 1..top_k {
+                            assert!(gi[row * top_k + j - 1] < gi[row * top_k + j], "ascending IDs");
+                        }
+                    }
+
+                    let gw = w_f.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                    let rw = w_ref.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                    let tol = match dt {
+                        Dtype::F32 => 2e-6f32,
+                        Dtype::F16 => 2e-3,
+                        Dtype::BF16 => 1e-2,
+                        Dtype::U32 => 0.0,
+                    };
+                    for (i, (&a, &b)) in gw.iter().zip(&rw).enumerate() {
+                        assert!(
+                            (a - b).abs() <= tol * b.abs().max(1e-3),
+                            "w[{i}] t={t} e={e} k={top_k} {lt:?}->{dt:?} norm={norm}: {a} vs {b}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Exact ties (-0.0 == +0.0 and equal positive logits) break to ascending lowest expert IDs.
+        let ties = Array::from_slice(&[-0.0f32, 0.0, 2.5, 2.5, 2.5, -1.0, 2.5, 0.0], &[1, 8], Device::Gpu).unwrap();
+        let (ti, tw) = super::try_fast_moe_route_softmax(&ties, 3, true, Dtype::F32).unwrap();
+        assert_eq!(ti.to_bits().unwrap(), vec![2, 3, 4]);
+        let (ti_ref, tw_ref) = crate::moe::route(&ties, 3, true, Dtype::F32).unwrap();
+        assert_eq!(ti.to_bits().unwrap(), ti_ref.to_bits().unwrap());
+        for (a, b) in tw.to_vec().unwrap().iter().zip(&tw_ref.to_vec().unwrap()) {
+            assert!((a - b).abs() <= 1e-6);
+        }
+
+        // NaN in logits: idx = 0..top_k, canonical qNaN weights.
+        let mut nan_v = vec![0.1f32; 16];
+        nan_v[7] = f32::NAN;
+        let nan_l = Array::from_slice(&nan_v, &[1, 16], Device::Gpu).unwrap();
+        for (dt, qnan) in [(Dtype::F32, 0x7fc0_0000u32), (Dtype::F16, 0x7e00), (Dtype::BF16, 0x7fc0)] {
+            let (ni, nw) = super::try_fast_moe_route_softmax(&nan_l, 4, true, dt).unwrap();
+            assert_eq!(ni.to_bits().unwrap(), vec![0, 1, 2, 3]);
+            assert!(nw.to_bits().unwrap().iter().all(|&b| b == qnan), "{dt:?} NaN must emit canonical qNaN");
+        }
+
+        // Silent fallbacks: E = 513, top_k = 17, CPU, fast = false.
+        let e513 = Array::from_slice(&[0.1f32; 513], &[1, 513], Device::Gpu).unwrap();
+        assert!(!super::can_fast_route_softmax(&e513, 8, Dtype::F32, true));
+        let e32 = Array::from_slice(&[0.1f32; 32], &[1, 32], Device::Gpu).unwrap();
+        assert!(!super::can_fast_route_softmax(&e32, 17, Dtype::F32, true));
+        assert!(!super::can_fast_route_softmax(&e32, 8, Dtype::F32, false));
+        let cpu32 = Array::from_slice(&[0.1f32; 32], &[1, 32], Device::Cpu).unwrap();
+        assert!(!super::can_fast_route_softmax(&cpu32, 8, Dtype::F32, true));
+        let (fb_i, fb_w) = super::route_fast(&e513, 8, true, Dtype::F32, true).unwrap();
+        assert_eq!(fb_i.to_bits().unwrap().len(), 8);
+        assert_eq!(fb_w.to_vec().unwrap().len(), 8);
     }
 }

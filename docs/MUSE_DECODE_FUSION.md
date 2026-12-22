@@ -51,11 +51,19 @@ one 1024-thread group per row, at most `FAST_NORM_PAIR_MAX_ROWS` = 16 rows, GPU 
   the dense branch's `ffn_norm(u)` and `h2` the MoE `pre_ffw_norm_2(u)`. MoE layers take this op in place of the
   `FastNormAddNorm` pair; dense Gemma 4 layers keep the pair. It needs the three norms' eps to be bit-equal to
   `rms_norm_eps`, `top_k <= 16`, and only runs under `ExecMode::Fast`, else the unfused ops run.
+- `Prim::FastGemma4PostFfnNorms` (`t1_gemma4_post_ffn_norms_<dt>_<wt>`) fuses the closing MoE FFN norm chain
+  `post_ffw_norm_1(yd_mlp) + y2 -> post_ffn_norm -> + u -> optional layer_output_scale -> optional next-layer input_norm`
+  into one 1024-thread dispatch with exact RNE + canonical-NaN `T`-rounding at every intermediate boundary
+  (`rows <= 16`, `D <= 4096`, `ple.is_none()`, `next_norm` disabled on the final layer or when steering is active).
+- `Prim::FastMoeRouteSoftmax` (`t1_moe_route_softmax_<lt>_<dt>`, `msl/fast/moe_route_t1.metal`) fuses softmax,
+  deterministic `t1_route_desc_key` top-`k` selection (ascending expert IDs), optional fixed-tree renormalization,
+  and exact RNE store into one 1-simdgroup-per-row dispatch (`E <= 512`, `top_k <= 16`, `precise::exp`, 0 SRAM),
+  emitting packed `[idx (U32) | w (dt)]`.
 
-Both run in single-slot and batched Gemma 4 decode (`gemma4/batch_decode.rs`), and are bypassed under
-`ExecMode::Exact`, row caps over 16, or eps mismatches. Dispatch lock, `<= 3` ULP parity on `BF16`/`F16` outlier rows,
-massive-activation non-cancellation, `e >= E` NaN propagation and silent fallbacks are pinned by
-`crates/rustymetal/tests/gemma4_fast_decode.rs`.
+All four run in single-slot and batched Gemma 4 decode (`gemma4/batch_decode.rs`), and are bypassed under
+`ExecMode::Exact`, row/size caps, `force_no_fast_fusion`, or eps mismatches. Dispatch lock, `<= 3` ULP parity on
+`BF16`/`F16` outlier rows, massive-activation non-cancellation, `e >= E` NaN propagation and silent fallbacks are
+pinned by `crates/rustymetal/tests/gemma4_fast_decode.rs` and `crates/rustymetal/tests/gemma4_fast_decode_s2.rs`.
 
 ## Attention gate fold
 

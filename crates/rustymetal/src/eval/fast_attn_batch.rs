@@ -97,9 +97,8 @@ pub(crate) fn encode_flash_decode_batch_gpu(
         build_slot_kv_tables(&inputs[2..2 + b], &ins[2..2 + b], &inputs[2 + b..], &ins[2 + b..], enc)?;
 
     let rows = m_tot * h;
-    let splits = ((max_vis as usize) / 64).clamp(1, (256usize.div_ceil(rows.max(1))).clamp(2, 32));
-    let part_stride = d + 2;
-    let partials = Arc::new(Storage::alloc(rows * splits * part_stride * 4)?);
+    let splits = super::fast_attn::flash_decode_splits(max_vis as usize, rows, d);
+    let direct_out = splits == 1;
 
     let mut fp = [0u8; 88];
     fp[0..4].copy_from_slice(&1u32.to_ne_bytes()); // b = 1
@@ -111,10 +110,27 @@ pub(crate) fn encode_flash_decode_batch_gpu(
     fp[36..40].copy_from_slice(&(splits as u32).to_ne_bytes());
     fp[40..44].copy_from_slice(&(d as u32).to_ne_bytes());
     fp[48..52].copy_from_slice(&scale_bits.to_ne_bytes());
+    fp[52..56].copy_from_slice(&u32::from(direct_out).to_ne_bytes());
     fp[80..88].copy_from_slice(&(q.offset() as u64).to_ne_bytes());
 
     let dt = crate::kvcache::kernel_dt(node.dtype(), inputs[2].dtype());
     let dec_pso = ctx.pipeline(&format!("t1_attn_flash_decode_batch_d{d}_{dt}"))?;
+    if direct_out {
+        enc.set_pipeline(&dec_pso);
+        enc.set_buffer(0, ins[0].buffer(), 0);
+        enc.set_bytes(1, &k_ptrs);
+        enc.set_bytes(2, &v_ptrs);
+        enc.set_bytes(3, &kv_hs_bytes);
+        enc.set_buffer(4, ins[1].buffer(), meta.offset() * 4);
+        enc.set_buffer(5, out.buffer(), 0);
+        enc.set_bytes(6, &fp);
+        enc.set_buffer(7, out.buffer(), 0);
+        enc.dispatch_threadgroups(MTLSize::new(1, rows, 1), MTLSize::x(128));
+        return Ok(1);
+    }
+
+    let part_stride = d + 2;
+    let partials = Arc::new(Storage::alloc(rows * splits * part_stride * 4)?);
     let red_pso = ctx.pipeline(&format!("t1_attn_flash_decode_reduce_{}", node.dtype().name()))?;
 
     enc.set_pipeline(&dec_pso);
@@ -125,6 +141,7 @@ pub(crate) fn encode_flash_decode_batch_gpu(
     enc.set_buffer(4, ins[1].buffer(), meta.offset() * 4);
     enc.set_buffer(5, partials.buffer(), 0);
     enc.set_bytes(6, &fp);
+    enc.set_buffer(7, out.buffer(), 0);
     enc.dispatch_threadgroups(MTLSize::new(splits, rows, 1), MTLSize::x(128));
 
     enc.set_pipeline(&red_pso);
@@ -135,4 +152,66 @@ pub(crate) fn encode_flash_decode_batch_gpu(
 
     scratch.push(partials);
     Ok(2)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use crate::{Array, AttnMask, Device, Dtype};
+
+    #[test]
+    fn fast_flash_decode_batch_d512_direct_write_split_floor_and_empty_nan() {
+        let mut rng = reference::rng::Rng::new(0x0512_ba7c);
+        let (d, h, hkv) = (512usize, 8usize, 2usize);
+        for (tk, max_vis) in [(12usize, 12u32), (64, 64)] {
+            let qv: Vec<f32> = (0..h * 2 * d).map(|_| rng.uniform(-0.6, 0.6)).collect();
+            let kv0: Vec<f32> = (0..hkv * tk * d).map(|_| rng.uniform(-0.6, 0.6)).collect();
+            let vv0: Vec<f32> = (0..hkv * tk * d).map(|_| rng.uniform(-0.6, 0.6)).collect();
+            let kv1: Vec<f32> = (0..hkv * tk * d).map(|_| rng.uniform(-0.6, 0.6)).collect();
+            let vv1: Vec<f32> = (0..hkv * tk * d).map(|_| rng.uniform(-0.6, 0.6)).collect();
+            let q = Array::from_slice(&qv, &[1, h, 2, d], Device::Gpu).unwrap().try_astype(Dtype::BF16).unwrap();
+            let k0 = Array::from_slice(&kv0, &[1, hkv, tk, d], Device::Gpu).unwrap().try_astype(Dtype::BF16).unwrap();
+            let v0 = Array::from_slice(&vv0, &[1, hkv, tk, d], Device::Gpu).unwrap().try_astype(Dtype::BF16).unwrap();
+            let k1 = Array::from_slice(&kv1, &[1, hkv, tk, d], Device::Gpu).unwrap().try_astype(Dtype::BF16).unwrap();
+            let v1 = Array::from_slice(&vv1, &[1, hkv, tk, d], Device::Gpu).unwrap().try_astype(Dtype::BF16).unwrap();
+            let meta = Array::from_indices(&[0u32, 0, 0, tk as u32, 1, 0, 0, tk as u32], &[2, 4], Device::Gpu).unwrap();
+            let b1 = Array::try_fast_flash_decode_batch(
+                &q, &meta, &[k0.clone(), k1.clone()], &[v0.clone(), v1.clone()], 1.0 / 22.627417, max_vis,
+            )
+            .unwrap();
+            let b2 = Array::try_fast_flash_decode_batch(
+                &q, &meta, &[k0.clone(), k1], &[v0.clone(), v1], 1.0 / 22.627417, max_vis,
+            )
+            .unwrap();
+            assert_eq!(b1.to_bits().unwrap(), b2.to_bits().unwrap(), "batch d=512 tk={tk} determinism");
+
+            let q0 = q.try_slice(2, 0, 1).unwrap();
+            let s0 = Array::try_fast_flash_attention(
+                &q0, &k0, &v0, 1.0 / 22.627417, AttnMask::Causal { offset: (tk - 1) as u32, window: 0 },
+            )
+            .unwrap()
+            .try_transpose(&[0, 2, 1, 3])
+            .unwrap()
+            .try_reshape(&[1, 1, h * d])
+            .unwrap();
+            let got0 = b1.try_slice(1, 0, 1).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let ref0 = s0.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let scale = ref0.iter().fold(0.0f32, |a, x| a.max(x.abs())).max(1e-3);
+            for (i, (a, b)) in got0.iter().zip(&ref0).enumerate() {
+                assert!((a - b).abs() <= 2e-2 * scale, "batch vs single d=512 tk={tk} [{i}]: {a} vs {b}");
+            }
+        }
+
+        // Empty visible range (`k_start == k_end`) under `splits == 1` direct-write emits canonical qNaN
+        let q = Array::from_slice(&vec![0.5f32; h * 2 * d], &[1, h, 2, d], Device::Gpu).unwrap();
+        let k0 = Array::from_slice(&vec![0.5f32; hkv * 4 * d], &[1, hkv, 4, d], Device::Gpu).unwrap();
+        let v0 = Array::from_slice(&vec![0.5f32; hkv * 4 * d], &[1, hkv, 4, d], Device::Gpu).unwrap();
+        let meta = Array::from_indices(&[0u32, 0, 2, 2, 0, 0, 0, 4], &[2, 4], Device::Gpu).unwrap();
+        let out = Array::try_fast_flash_decode_batch(&q, &meta, &[k0.clone(), k0], &[v0.clone(), v0], 0.05, 4)
+            .unwrap()
+            .to_bits()
+            .unwrap();
+        assert!(out[..h * d].iter().all(|&b| b == 0x7fc0_0000), "empty slot 0 must emit canonical qNaN");
+        assert!(out[h * d..].iter().all(|&b| b != 0x7fc0_0000), "valid slot 1 must stay finite");
+    }
 }

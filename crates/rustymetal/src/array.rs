@@ -174,8 +174,9 @@ impl Array {
     }
 
     /// Typed byte-offset view into a packed multi-dtype `ExecMode::Fast` output buffer (e.g.
-    /// `Prim::FastGemma4PostAttnNorms`'s `F32` `r_in` sub-buffer).
-    pub(super) fn fast_bytes_view(&self, dtype: Dtype, shape: Vec<usize>, offset: usize) -> Result<Array> {
+    /// `Prim::FastGemma4PostAttnNorms`'s `F32` `r_in` sub-buffer or `Prim::FastMoeRouteSoftmax`'s
+    /// `U32` `idx` sub-buffer).
+    pub(crate) fn fast_bytes_view(&self, dtype: Dtype, shape: Vec<usize>, offset: usize) -> Result<Array> {
         let strides = row_major_strides(&shape);
         let mut a = Array::new(dtype, shape, strides, offset, self.device(), State::Pending { prim: Prim::View, inputs: vec![self.clone()] })?;
         if let Some(n) = Arc::get_mut(&mut a.0) {

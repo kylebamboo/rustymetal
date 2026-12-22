@@ -388,6 +388,9 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::FastGemma4PostAttnNorms { .. } => {
             return Err(Error::Unsupported("FastGemma4PostAttnNorms is GPU-only (ExecMode::Fast)".into()));
         }
+        Prim::FastGemma4PostFfnNorms { .. } => {
+            return Err(Error::Unsupported("FastGemma4PostFfnNorms is GPU-only (ExecMode::Fast)".into()));
+        }
         Prim::FastShortConv { .. } => {
             return Err(Error::Unsupported("FastShortConv is GPU-only (ExecMode::Fast)".into()));
         }
@@ -399,6 +402,9 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         }
         Prim::FastMoeRouteV3TopK { .. } => {
             return Err(Error::Unsupported("FastMoeRouteV3TopK is GPU-only (ExecMode::Fast)".into()));
+        }
+        Prim::FastMoeRouteSoftmax { .. } => {
+            return Err(Error::Unsupported("FastMoeRouteSoftmax is GPU-only (ExecMode::Fast)".into()));
         }
         Prim::FastMoeCombineSigmoid { .. } => {
             return Err(Error::Unsupported("FastMoeCombineSigmoid is GPU-only (ExecMode::Fast)".into()));

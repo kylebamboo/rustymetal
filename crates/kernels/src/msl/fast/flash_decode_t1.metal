@@ -8,7 +8,8 @@ struct T1FlashDecodeParams {
     uint b, h, hkv, tq;
     uint tk, d, offset, window;
     uint causal, splits, row_words, group;
-    float scale, _pad;
+    float scale;
+    uint direct_out;
     ulong kv_hs;
     ulong k_off;
     ulong v_off;
@@ -56,6 +57,7 @@ template <typename QT, typename KVT, uint D, bool IS_Q8>
     device const KVT*             V        [[buffer(2)]],
     device float*                 partials [[buffer(3)]],
     constant T1FlashDecodeParams& P        [[buffer(4)]],
+    device QT*                    O        [[buffer(5)]],
     uint3                         tg       [[threadgroup_position_in_grid]],
     uint                          sg_id    [[simdgroup_index_in_threadgroup]],
     uint                          lane     [[thread_index_in_simdgroup]]
@@ -90,7 +92,15 @@ template <typename QT, typename KVT, uint D, bool IS_Q8>
     device float* p_out = partials + (ulong(row) * P.splits + sp) * part_stride;
 
     if (k_lo >= k_hi) {
-        if (sg_id == 0u && lane == 0u) {
+        if (P.direct_out != 0u) {
+            if (sg_id == 0u) {
+                const QT qnan = t1_from_f32<QT>(as_type<float>(0x7fc00000u));
+                const ulong o_row = ulong(row) * D;
+                _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+                    O[o_row + lane + i * 32u] = qnan;
+                }
+            }
+        } else if (sg_id == 0u && lane == 0u) {
             p_out[0] = NEG_LARGE;
             p_out[1] = 0.0f;
         }
@@ -209,17 +219,30 @@ template <typename QT, typename KVT, uint D, bool IS_Q8>
             w_s[s] = (L_s[s] > 0.0f) ? fast::exp2((M_s[s] - m_tot) * LOG2E) : 0.0f;
             l_tot += L_s[s] * w_s[s];
         }
-        if (lane == 0u) {
-            p_out[0] = any_nan ? as_type<float>(0x7fc00000u) : m_tot;
-            p_out[1] = any_nan ? as_type<float>(0x7fc00000u) : l_tot;
-        }
-        _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
-            const uint dd = lane + i * 32u;
-            float acc = 0.0f;
-            _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
-                acc = fma(w_s[s], O_s[s][dd], acc);
+        if (P.direct_out != 0u) {
+            const bool bad = any_nan || !(l_tot > 0.0f);
+            const ulong o_row = ulong(row) * D;
+            _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+                const uint dd = lane + i * 32u;
+                float acc = 0.0f;
+                _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
+                    acc = fma(w_s[s], O_s[s][dd], acc);
+                }
+                O[o_row + dd] = t1_from_f32<QT>(bad ? as_type<float>(0x7fc00000u) : (acc / l_tot));
             }
-            p_out[2u + dd] = acc;
+        } else {
+            if (lane == 0u) {
+                p_out[0] = any_nan ? as_type<float>(0x7fc00000u) : m_tot;
+                p_out[1] = any_nan ? as_type<float>(0x7fc00000u) : l_tot;
+            }
+            _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+                const uint dd = lane + i * 32u;
+                float acc = 0.0f;
+                _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
+                    acc = fma(w_s[s], O_s[s][dd], acc);
+                }
+                p_out[2u + dd] = acc;
+            }
         }
     }
 }
@@ -329,7 +352,7 @@ template <typename QT>
     template [[host_name("t1_attn_flash_decode_d" #D "_" #DTAG)]]                                  \
     [[kernel]] void t1_attn_flash_decode_impl<QT, KVT, D, false>(                                  \
         device const QT*, device const KVT*, device const KVT*, device float*,                     \
-        constant T1FlashDecodeParams&, uint3, uint, uint);
+        constant T1FlashDecodeParams&, device QT*, uint3, uint, uint);
 
 #define RX_T1_FD_ALL_D(DTAG, QT, KVT)                                                              \
     RX_T1_FD_INST(DTAG, QT, KVT, 64)                                                               \
@@ -347,7 +370,7 @@ RX_T1_FD_ALL_D(f32_kvbf16, float, bfloat)
     template [[host_name("t1_attn_flash_decode_q8_d" #D "_" #DTAG)]]                               \
     [[kernel]] void t1_attn_flash_decode_impl<QT, uint, D, true>(                                  \
         device const QT*, device const uint*, device const uint*, device float*,                   \
-        constant T1FlashDecodeParams&, uint3, uint, uint);
+        constant T1FlashDecodeParams&, device QT*, uint3, uint, uint);
 
 #define RX_T1_FD_Q8_ALL_D(DTAG, QT)                                                                \
     RX_T1_FD_Q8_INST(DTAG, QT, 64)                                                                 \
@@ -390,6 +413,7 @@ template <typename QT, typename KVT, uint D>
     device const uint4*           meta      [[buffer(4)]],
     device float*                 partials  [[buffer(5)]],
     constant T1FlashDecodeParams& P         [[buffer(6)]],
+    device QT*                    O         [[buffer(7)]],
     uint3                         tg        [[threadgroup_position_in_grid]],
     uint                          sg_id     [[simdgroup_index_in_threadgroup]],
     uint                          lane      [[thread_index_in_simdgroup]]
@@ -421,7 +445,15 @@ template <typename QT, typename KVT, uint D>
     device float* p_out = partials + (ulong(row) * P.splits + sp) * part_stride;
 
     if (k_lo >= k_hi) {
-        if (sg_id == 0u && lane == 0u) {
+        if (P.direct_out != 0u) {
+            if (sg_id == 0u) {
+                const QT qnan = t1_from_f32<QT>(as_type<float>(0x7fc00000u));
+                const ulong o_row = ulong(row) * D;
+                _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+                    O[o_row + lane + i * 32u] = qnan;
+                }
+            }
+        } else if (sg_id == 0u && lane == 0u) {
             p_out[0] = NEG_LARGE;
             p_out[1] = 0.0f;
         }
@@ -530,17 +562,30 @@ template <typename QT, typename KVT, uint D>
             w_s[s] = (L_s[s] > 0.0f) ? fast::exp2((M_s[s] - m_tot) * LOG2E) : 0.0f;
             l_tot += L_s[s] * w_s[s];
         }
-        if (lane == 0u) {
-            p_out[0] = any_nan ? as_type<float>(0x7fc00000u) : m_tot;
-            p_out[1] = any_nan ? as_type<float>(0x7fc00000u) : l_tot;
-        }
-        _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
-            const uint dd = lane + i * 32u;
-            float acc = 0.0f;
-            _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
-                acc = fma(w_s[s], O_s[s][dd], acc);
+        if (P.direct_out != 0u) {
+            const bool bad = any_nan || !(l_tot > 0.0f);
+            const ulong o_row = ulong(row) * D;
+            _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+                const uint dd = lane + i * 32u;
+                float acc = 0.0f;
+                _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
+                    acc = fma(w_s[s], O_s[s][dd], acc);
+                }
+                O[o_row + dd] = t1_from_f32<QT>(bad ? as_type<float>(0x7fc00000u) : (acc / l_tot));
             }
-            p_out[2u + dd] = acc;
+        } else {
+            if (lane == 0u) {
+                p_out[0] = any_nan ? as_type<float>(0x7fc00000u) : m_tot;
+                p_out[1] = any_nan ? as_type<float>(0x7fc00000u) : l_tot;
+            }
+            _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
+                const uint dd = lane + i * 32u;
+                float acc = 0.0f;
+                _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
+                    acc = fma(w_s[s], O_s[s][dd], acc);
+                }
+                p_out[2u + dd] = acc;
+            }
         }
     }
 }
@@ -549,7 +594,7 @@ template <typename QT, typename KVT, uint D>
     template [[host_name("t1_attn_flash_decode_batch_d" #D "_" #DTAG)]]                            \
     [[kernel]] void t1_attn_flash_decode_batch_impl<QT, KVT, D>(                                   \
         device const QT*, constant ulong*, constant ulong*, constant ulong*,                       \
-        device const uint4*, device float*, constant T1FlashDecodeParams&, uint3, uint, uint);
+        device const uint4*, device float*, constant T1FlashDecodeParams&, device QT*, uint3, uint, uint);
 
 #define RX_T1_FDB_ALL_D(DTAG, QT, KVT)                                                             \
     RX_T1_FDB_INST(DTAG, QT, KVT, 64)                                                              \

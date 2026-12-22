@@ -11,8 +11,8 @@ use kernels::{GatherParams, MatmulParams, THREADGROUP};
 use std::sync::Arc;
 
 pub(crate) use super::fast_route::{
-    encode_combine_sigmoid_gpu, encode_route_v3_topk_gpu, try_fast_moe_combine_sigmoid,
-    try_fast_moe_route_v3_topk,
+    encode_combine_sigmoid_gpu, encode_route_softmax_gpu, encode_route_v3_topk_gpu, route_fast,
+    try_fast_moe_combine_sigmoid, try_fast_moe_route_v3_topk,
 };
 pub(super) use super::fast_route::{can_fast_route_v3_sigmoid, lazy_v3_weights};
 
@@ -207,6 +207,18 @@ pub(crate) fn is_moe_q4k_decode(x: &Array, w: &Array, u: Option<&Array>) -> bool
         && u_off_ok
 }
 
+/// Deterministic schedule rule for `t1_moe_gguf_q40_qmv` (`msl/fast/moe_q40_t1.metal`):
+/// `NSG = 4` (128 threads, 8 cols/TG) for `n >= 2048` (e.g. Gemma 4 `down_exps` `N = 2816`)
+/// and `NSG = 2` (64 threads, 4 cols/TG) otherwise. Both compute identical per-SG `simd_sum`s.
+#[inline]
+pub(crate) fn moe_q40_qmv_schedule(n: usize, dt: crate::Dtype) -> (String, usize, usize) {
+    if n >= 2048 {
+        (format!("t1_moe_gguf_q40_qmv_nr2_sg4_{}", dt.name()), 8usize, 128usize)
+    } else {
+        (format!("t1_moe_gguf_q40_qmv_nr2_sg2_{}", dt.name()), 4usize, 64usize)
+    }
+}
+
 /// Encode `Prim::FastGatherGgufMatmul(fmt)` decode rows (`rows < FAST_GATHER_BUCKET_MIN_ROWS`)
 /// with `t1_moe_gguf_q40_qmv` (interleaved Q4_0), `t1_moe_gguf_q4k_qmv` (coalesced Q4_K), or
 /// generic `t1_moe_gguf_qmv` (`0` SRAM, `0` TG barriers).
@@ -229,7 +241,7 @@ pub(super) fn try_encode_qmv(
     }
     let qs_off_bytes = inputs[2].offset() * inputs[2].dtype().size();
     let (kname, cols, tg_threads) = if use_moe_q40_il(fmt, p, k, rows) {
-        (format!("t1_moe_gguf_q40_qmv_nr2_sg2_{}", dt.name()), 4usize, 64usize)
+        moe_q40_qmv_schedule(n, dt)
     } else if use_moe_q4k_il(fmt, p, k, rows, qs_off_bytes) {
         (format!("t1_moe_gguf_q4k_qmv_nr2_sg2_{}", dt.name()), 4usize, 64usize)
     } else {
@@ -469,7 +481,7 @@ pub(super) fn encode_qmv_bias(
     }
     let qs_off_bytes = inputs[2].offset() * inputs[2].dtype().size();
     let (kname, cols, tg_threads) = if use_moe_q40_il(fmt, p, k, rows) {
-        (format!("t1_moe_gguf_q40_qmv_nr2_sg2_{}", dt.name()), 4usize, 64usize)
+        moe_q40_qmv_schedule(n, dt)
     } else if use_moe_q4k_il(fmt, p, k, rows, qs_off_bytes) {
         (format!("t1_moe_gguf_q4k_qmv_nr2_sg2_{}", dt.name()), 4usize, 64usize)
     } else {
@@ -564,5 +576,23 @@ mod tests {
         let p0 = kernels::GatherParams { x_cs: 1, t: 1, kk: 4, k: 256, e: 8, ..Default::default() };
         assert!(!super::use_moe_q4k_il(GgufFormat::Q8_0, &p0, 256, 4, 0));
         assert!(!super::is_moe_q4k_decode(&Array::from_slice(&[0.0f32; 256], &[1, 256], Device::Cpu).unwrap(), &w, None));
+    }
+
+    #[test]
+    fn moe_q40_qmv_schedule_selects_sg4_at_n_ge_2048() {
+        for (dt, tag) in [(crate::Dtype::F32, "f32"), (crate::Dtype::F16, "f16"), (crate::Dtype::BF16, "bf16")] {
+            assert_eq!(
+                super::moe_q40_qmv_schedule(2047, dt),
+                (format!("t1_moe_gguf_q40_qmv_nr2_sg2_{tag}"), 4, 64)
+            );
+            assert_eq!(
+                super::moe_q40_qmv_schedule(2048, dt),
+                (format!("t1_moe_gguf_q40_qmv_nr2_sg4_{tag}"), 8, 128)
+            );
+            assert_eq!(
+                super::moe_q40_qmv_schedule(2816, dt),
+                (format!("t1_moe_gguf_q40_qmv_nr2_sg4_{tag}"), 8, 128)
+            );
+        }
     }
 }

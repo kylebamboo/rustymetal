@@ -256,6 +256,100 @@ template <typename T, typename WT>
     }
 }
 
+struct T1Gemma4PostFfnParams {
+    uint rows;
+    uint n;
+    float eps1;
+    float eps2;
+    float eps3;
+    uint has_scale;
+    uint has_next;
+    uint _pad;
+};
+
+// Tier T1 fused Gemma 4 closing MoE FFN norm chain (`ExecMode::Fast`, `rows <= 16, D <= 4096`):
+//   y1    = R((yd1 * r1) * w1)              (`post_ffw_norm_1`, `eps1`)
+//   y12   = R(y1 + y2)
+//   y_ffn = R((y12 * r2) * w2)              (`post_ffn_norm`, `eps2`)
+//   z     = R(u + y_ffn)
+//   x     = has_scale ? R(f32(z) * scale[0]) : z
+//   h_nxt = R((x * r3) * w_next)            (optional next-layer `input_norm`, `eps3`)
+// Exact RNE + canonical-NaN `T`-rounding at every boundary (`t1_norm_store_exact<T>`).
+// Output: `[rows, n]` (`x`) when `!has_next`, or packed `[2, rows, n]` (`x`, then `h_nxt`) when `has_next`.
+template <typename T, typename WT>
+[[kernel, max_total_threads_per_threadgroup(T1_NORM_TG)]] void t1_gemma4_post_ffn_norms(
+    device const T*                  YD1    [[buffer(0)]],
+    device const WT*                 W1     [[buffer(1)]],
+    device const T*                  Y2     [[buffer(2)]],
+    device const WT*                 W2     [[buffer(3)]],
+    device const T*                  U      [[buffer(4)]],
+    device const float*              SCALE  [[buffer(5)]],
+    device const WT*                 W_NEXT [[buffer(6)]],
+    device T*                        OUT    [[buffer(7)]],
+    constant T1Gemma4PostFfnParams&  p      [[buffer(8)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint t    [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[T1_NORM_TG / 32u];
+    const ulong base = ulong(row) * ulong(p.n);
+    const uint i0 = t;
+    const uint i1 = t + T1_NORM_TG;
+    const uint i2 = t + 2u * T1_NORM_TG;
+    const uint i3 = t + 3u * T1_NORM_TG;
+
+    float v0 = (i0 < p.n) ? t1_to_f32(YD1[base + i0]) : 0.0f;
+    float v1 = (i1 < p.n) ? t1_to_f32(YD1[base + i1]) : 0.0f;
+    float v2 = (i2 < p.n) ? t1_to_f32(YD1[base + i2]) : 0.0f;
+    float v3 = (i3 < p.n) ? t1_to_f32(YD1[base + i3]) : 0.0f;
+    const float sq1 = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+    const float r1 = rsqrt(t1_norm_tg_sum(sq1, partial, lane, sg) / float(p.n) + p.eps1);
+
+    if (i0 < p.n) v0 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v0 * r1) * t1_to_f32(W1[i0]))) + t1_to_f32(Y2[base + i0])));
+    if (i1 < p.n) v1 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v1 * r1) * t1_to_f32(W1[i1]))) + t1_to_f32(Y2[base + i1])));
+    if (i2 < p.n) v2 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v2 * r1) * t1_to_f32(W1[i2]))) + t1_to_f32(Y2[base + i2])));
+    if (i3 < p.n) v3 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v3 * r1) * t1_to_f32(W1[i3]))) + t1_to_f32(Y2[base + i3])));
+    const float sq2 = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+    const float r2 = rsqrt(t1_norm_tg_sum(sq2, partial, lane, sg) / float(p.n) + p.eps2);
+
+    const float sc = (p.has_scale != 0u) ? SCALE[0] : 1.0f;
+    if (i0 < p.n) {
+        T zt = t1_norm_store_exact<T>(t1_to_f32(U[base + i0]) + t1_to_f32(t1_norm_store_exact<T>((v0 * r2) * t1_to_f32(W2[i0]))));
+        if (p.has_scale != 0u) zt = t1_norm_store_exact<T>(t1_to_f32(zt) * sc);
+        OUT[base + i0] = zt;
+        v0 = t1_to_f32(zt);
+    }
+    if (i1 < p.n) {
+        T zt = t1_norm_store_exact<T>(t1_to_f32(U[base + i1]) + t1_to_f32(t1_norm_store_exact<T>((v1 * r2) * t1_to_f32(W2[i1]))));
+        if (p.has_scale != 0u) zt = t1_norm_store_exact<T>(t1_to_f32(zt) * sc);
+        OUT[base + i1] = zt;
+        v1 = t1_to_f32(zt);
+    }
+    if (i2 < p.n) {
+        T zt = t1_norm_store_exact<T>(t1_to_f32(U[base + i2]) + t1_to_f32(t1_norm_store_exact<T>((v2 * r2) * t1_to_f32(W2[i2]))));
+        if (p.has_scale != 0u) zt = t1_norm_store_exact<T>(t1_to_f32(zt) * sc);
+        OUT[base + i2] = zt;
+        v2 = t1_to_f32(zt);
+    }
+    if (i3 < p.n) {
+        T zt = t1_norm_store_exact<T>(t1_to_f32(U[base + i3]) + t1_to_f32(t1_norm_store_exact<T>((v3 * r2) * t1_to_f32(W2[i3]))));
+        if (p.has_scale != 0u) zt = t1_norm_store_exact<T>(t1_to_f32(zt) * sc);
+        OUT[base + i3] = zt;
+        v3 = t1_to_f32(zt);
+    }
+
+    if (p.has_next != 0u) {
+        const float sq3 = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+        const float r3 = rsqrt(t1_norm_tg_sum(sq3, partial, lane, sg) / float(p.n) + p.eps3);
+        const ulong h_base = ulong(p.rows) * ulong(p.n) + base;
+        if (i0 < p.n) OUT[h_base + i0] = t1_norm_store_exact<T>((v0 * r3) * t1_to_f32(W_NEXT[i0]));
+        if (i1 < p.n) OUT[h_base + i1] = t1_norm_store_exact<T>((v1 * r3) * t1_to_f32(W_NEXT[i1]));
+        if (i2 < p.n) OUT[h_base + i2] = t1_norm_store_exact<T>((v2 * r3) * t1_to_f32(W_NEXT[i2]));
+        if (i3 < p.n) OUT[h_base + i3] = t1_norm_store_exact<T>((v3 * r3) * t1_to_f32(W_NEXT[i3]));
+    }
+}
+
 // weights of the activation dtype, or f32 weights on narrower activations (the norm then runs in f32 and
 // rounds once, as `RmsNorm::forward` does)
 #define RX_T1_NORM_INST(DTAG, DTYPE, WTAG, WTYPE)                                                  \
@@ -276,7 +370,12 @@ template <typename T, typename WT>
     [[kernel]] void t1_gemma4_post_attn_norms<DTYPE, WTYPE>(                                       \
         device const DTYPE*, device const WTYPE*, device const DTYPE*, device const WTYPE*,        \
         device const WTYPE*, device const float*, device float*, constant T1Gemma4PostAttnParams&, \
-        uint, uint, uint, uint);
+        uint, uint, uint, uint);                                                                   \
+    template [[host_name("t1_gemma4_post_ffn_norms_" #DTAG "_" #WTAG)]]                            \
+    [[kernel]] void t1_gemma4_post_ffn_norms<DTYPE, WTYPE>(                                        \
+        device const DTYPE*, device const WTYPE*, device const DTYPE*, device const WTYPE*,        \
+        device const DTYPE*, device const float*, device const WTYPE*, device DTYPE*,              \
+        constant T1Gemma4PostFfnParams&, uint, uint, uint, uint);
 
 RX_T1_NORM_INST(f32, float, f32, float)
 RX_T1_NORM_INST(f16, half, f16, half)

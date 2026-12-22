@@ -540,6 +540,17 @@ pub(super) fn encode_gpu(
         Prim::FastGemma4PostAttnNorms { eps1_bits, eps2_bits } => {
             dispatches = super::fast_norm::encode_gemma4_post_attn_norms_gpu(ctx, enc, (eps1_bits, eps2_bits), node, inputs, ins, out)?;
         }
+        Prim::FastGemma4PostFfnNorms { eps1_bits, eps2_bits, eps3_bits, has_scale, has_next } => {
+            dispatches = super::fast_norm::encode_gemma4_post_ffn_norms_gpu(
+                ctx,
+                enc,
+                (eps1_bits, eps2_bits, eps3_bits, has_scale, has_next),
+                node,
+                inputs,
+                ins,
+                out,
+            )?;
+        }
         Prim::FastShortConv { k, h_kv, scale_bits } => {
             dispatches = super::fast_attn::encode_shortconv_gpu(ctx, enc, (k, h_kv, scale_bits), node, inputs, ins, out)?;
         }
@@ -548,6 +559,9 @@ pub(super) fn encode_gpu(
         }
         Prim::FastMoeRouteV3TopK { k } => {
             dispatches = crate::moe::fast_dispatch::encode_route_v3_topk_gpu(ctx, enc, k, node, inputs, ins, out)?;
+        }
+        Prim::FastMoeRouteSoftmax { k, norm } => {
+            dispatches = crate::moe::fast_dispatch::encode_route_softmax_gpu(ctx, enc, (k, norm), node, inputs, ins, out)?;
         }
         Prim::FastMoeCombineSigmoid { norm, scale_bits } => {
             dispatches = crate::moe::fast_dispatch::encode_combine_sigmoid_gpu(ctx, enc, (norm, scale_bits), node, inputs, ins, out)?;
