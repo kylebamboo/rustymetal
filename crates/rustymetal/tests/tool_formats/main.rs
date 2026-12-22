@@ -27,7 +27,14 @@ pub(crate) const KIMI_CALL_BEGIN: &str = "<|tool_call_begin|>";
 pub(crate) const KIMI_ARG: &str = "<|tool_call_argument_begin|>";
 pub(crate) const KIMI_CALL_END: &str = "<|tool_call_end|>";
 
-pub(crate) const ALL_FAMILIES: [ToolFamily; 10] = [
+pub(crate) const LFM2_CALL_START: &str = "<|tool_call_start|>";
+pub(crate) const LFM2_CALL_END: &str = "<|tool_call_end|>";
+pub(crate) const LFM2_LIST_START: &str = "<|tool_list_start|>";
+pub(crate) const LFM2_LIST_END: &str = "<|tool_list_end|>";
+pub(crate) const LFM2_RESP_START: &str = "<|tool_response_start|>";
+pub(crate) const LFM2_RESP_END: &str = "<|tool_response_end|>";
+
+pub(crate) const ALL_FAMILIES: [ToolFamily; 11] = [
     ToolFamily::QwenJson,
     ToolFamily::Qwen4Xml,
     ToolFamily::LlamaPythonTag,
@@ -37,6 +44,7 @@ pub(crate) const ALL_FAMILIES: [ToolFamily; 10] = [
     ToolFamily::Glm,
     ToolFamily::Mistral { args_tag: true },
     ToolFamily::Mistral { args_tag: false },
+    ToolFamily::Lfm2,
     ToolFamily::Generic,
 ];
 

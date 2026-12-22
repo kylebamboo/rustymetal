@@ -9,9 +9,10 @@
 
 use super::format::{
     self, ATEM_CLOSE, ATEM_OPEN, DS_CALL_BEGIN, DS_CALL_END, DS_CALLS_BEGIN, DS_CALLS_END, GEMMA_CLOSE, GEMMA_OPEN,
-    HARMONY_OPEN, INKLING_INVOKE, KIMI_CALL_BEGIN, KIMI_CALL_END, KIMI_CALLS_BEGIN, KIMI_CALLS_END,
+    HARMONY_OPEN, INKLING_INVOKE, KIMI_CALL_BEGIN, KIMI_CALL_END, KIMI_CALLS_BEGIN, KIMI_CALLS_END, LFM2_CALL_END,
+    LFM2_CALL_START,
 };
-use super::harmony;
+use super::{harmony, lfm2};
 use super::opener::{llama_json_start, open_tag};
 use super::regions::{self, Call, MistralStep, json_value_end};
 use super::{ParsedToolCall, ToolCallDelta, ToolDef, ToolFamily};
@@ -39,6 +40,8 @@ enum Region {
     InklingJson,
     /// gpt-oss `NAME HARMONY_SEP {args}` (written by the stream decoder): ends with the JSON arguments.
     Harmony,
+    /// LFM2 `<|tool_call_start|>[fn(a="x", b=1), ...]<|tool_call_end|>`.
+    Lfm2,
 }
 
 impl Region {
@@ -50,6 +53,7 @@ impl Region {
             Self::Kimi => Some(KIMI_CALL_END),
             Self::Atem => Some(ATEM_CLOSE),
             Self::MiniCpm => Some("</function>"),
+            Self::Lfm2 => Some(LFM2_CALL_END),
             Self::PythonTag | Self::Mistral | Self::InklingJson | Self::Harmony => None,
         }
     }
@@ -84,6 +88,7 @@ fn scan_tags(family: ToolFamily, in_section: bool) -> &'static [(&'static str, O
         ToolFamily::MiniCpm => &[(super::format::MINICPM_OPEN, Open::Region(Region::MiniCpm))],
         ToolFamily::Inkling => &[(INKLING_INVOKE, Open::Region(Region::InklingJson))],
         ToolFamily::Harmony => &[(HARMONY_OPEN, Open::Region(Region::Harmony))],
+        ToolFamily::Lfm2 => &[(LFM2_CALL_START, Open::Region(Region::Lfm2))],
         ToolFamily::LlamaPythonTag => &[("<|python_tag|>", Open::Region(Region::PythonTag))],
         ToolFamily::QwenJson | ToolFamily::Qwen4Xml | ToolFamily::Glm | ToolFamily::Generic => {
             &[("<tool_call>", Open::Region(Region::Tagged))]
@@ -207,6 +212,7 @@ impl ToolStreamParser {
     fn parse_closed(&self, region: Region, inner: &str) -> Option<Vec<Call>> {
         match region {
             Region::Atem => regions::atem_calls(inner, &self.tools),
+            Region::Lfm2 => lfm2::parse_calls(inner),
             _ => self.parse_one(region, inner).map(|c| vec![c]),
         }
     }
@@ -218,7 +224,7 @@ impl ToolStreamParser {
             Region::Kimi => regions::kimi_call(inner),
             Region::PythonTag => regions::json_envelope(inner).filter(|c| self.declared(c)),
             Region::InklingJson => regions::json_envelope(inner),
-            Region::Mistral | Region::Atem => None,
+            Region::Mistral | Region::Atem | Region::Lfm2 => None,
             Region::MiniCpm => regions::minicpm_call(inner, &self.tools),
             Region::Harmony => harmony::region(inner).and_then(|(_, c)| c).filter(|c| self.declared(c)),
             // Each format takes only its own body: a JSON call inside a Qwen XML or GLM region

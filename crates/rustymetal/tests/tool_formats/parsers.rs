@@ -2,7 +2,8 @@
 
 use super::{
     ALL_FAMILIES, DS_CALL_BEGIN, DS_CALL_END, DS_CALLS_BEGIN, DS_CALLS_END, DS_SEP, KIMI_ARG, KIMI_CALL_BEGIN,
-    KIMI_CALL_END, KIMI_CALLS_BEGIN, KIMI_CALLS_END, check, defs,
+    KIMI_CALL_END, KIMI_CALLS_BEGIN, KIMI_CALLS_END, LFM2_CALL_END, LFM2_CALL_START, LFM2_LIST_END, LFM2_LIST_START,
+    LFM2_RESP_END, LFM2_RESP_START, check, defs,
 };
 use rustymetal::json;
 use rustymetal::serve::chat::{history_call_count, parse_messages};
@@ -245,4 +246,79 @@ fn three_family_tool_stream_parsers_and_type_coercion() {
     assert_eq!(dl4.len(), 2);
     assert_eq!(p_l4.completed_calls()[0].name, "get_weather");
     assert_eq!(p_l4.completed_calls()[0].arguments_json, r#"{"city":"Tokyo","days":2}"#);
+}
+
+#[test]
+fn lfm2_pythonic_calls_parse_literals_parallel_escapes_and_malformed_fallback() {
+    // Single + parallel calls with double/single quotes, escapes, ints/floats, True/False/None,
+    // nested lists, tuples, dicts, trailing commas, and surrounding prose.
+    let text = format!(
+        "Checking now.{LFM2_CALL_START}[get_weather(city=\"New York, NY\", days=3, temp=-1.5, ratio=.25, whole=2., exp=1e-3, metric=True, dry=False, note=None, tags=['a\\nb', \"c'd\", \"\\x41\\u00e9\\uD83D\\uDE00\"], pair=(1, 2), meta={{\"k\": \"v\", 'nested': [True, None]}}), get_time(tz='UTC', empty=\"\",),] {LFM2_CALL_END} Done."
+    );
+    check(
+        ToolFamily::Lfm2,
+        &text,
+        "Checking now. Done.",
+        &[
+            (
+                "get_weather",
+                r#"{"city":"New York, NY","days":3,"temp":-1.5,"ratio":0.25,"whole":2.0,"exp":1e-3,"metric":true,"dry":false,"note":null,"tags":["a\nb","c'd","Aé😀"],"pair":[1,2],"meta":{"k":"v","nested":[true,null]}}"#,
+            ),
+            ("get_time", r#"{"tz":"UTC","empty":""}"#),
+        ],
+    );
+
+    // Zero-argument call + triple-quoted string + two separate call blocks in one turn.
+    let two_blocks = format!(
+        "{LFM2_CALL_START}[get_time()]{LFM2_CALL_END}\n{LFM2_CALL_START}[get_weather(city=\"\"\"line1\nline2\"\"\")]{LFM2_CALL_END}"
+    );
+    check(
+        ToolFamily::Lfm2,
+        &two_blocks,
+        "",
+        &[("get_time", "{}"), ("get_weather", r#"{"city":"line1\nline2"}"#)],
+    );
+
+    // Unterminated valid call at EOS is parsed leniently.
+    check(
+        ToolFamily::Lfm2,
+        &format!("{LFM2_CALL_START}[get_time(tz=\"UTC\")]"),
+        "",
+        &[("get_time", r#"{"tz":"UTC"}"#)],
+    );
+
+    // Malformed regions fall back verbatim to plain content (never silently dropped).
+    let malformed_cases = [
+        format!("a {LFM2_CALL_START}garbage{LFM2_CALL_END} b"),
+        format!("a {LFM2_CALL_START}[]{LFM2_CALL_END} b"),
+        format!("a {LFM2_CALL_START}[get_time(tz=\"unclosed)]{LFM2_CALL_END} b"),
+        format!("a {LFM2_CALL_START}[get_time(\"positional\")]{LFM2_CALL_END} b"),
+        format!("a {LFM2_CALL_START}[get_weather(metric=true)]{LFM2_CALL_END} b"),
+        format!("a {LFM2_CALL_START}[get_time(tz=\"UTC\")] stray{LFM2_CALL_END} b"),
+        format!("a {LFM2_CALL_START}[get_time(tz=\"U"),
+    ];
+    for bad in &malformed_cases {
+        check(ToolFamily::Lfm2, bad, bad, &[]);
+    }
+
+    // Foreign `<tool_call>` JSON is plain text under LFM2.
+    let foreign = "<tool_call>\n{\"name\":\"get_time\",\"arguments\":{}}\n</tool_call>";
+    check(ToolFamily::Lfm2, foreign, foreign, &[]);
+
+    // Non-Jinja history formatting uses LFM2 tool_list / tool_call / tool_response tags.
+    let req = json::parse(
+        r#"{"messages":[
+            {"role":"user","content":"Time?"},
+            {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_time","arguments":"{\"tz\":\"UTC\"}"}}]},
+            {"role":"tool","tool_call_id":"c1","content":"12:00"}
+        ]}"#,
+    )
+    .unwrap();
+    let msgs = parse_messages(&req).unwrap();
+    let out = apply_tools_to_messages(&msgs, req.get("messages"), &defs(), &ToolChoice::Auto, ToolFamily::Lfm2);
+    assert_eq!(out[0].role, "system");
+    assert!(out[0].content.contains(LFM2_LIST_START) && out[0].content.contains(LFM2_LIST_END), "{}", out[0].content);
+    assert_eq!(out[2].content, format!("{LFM2_CALL_START}[get_time(tz=\"UTC\")]{LFM2_CALL_END}"));
+    assert_eq!(out[3].role, "tool");
+    assert_eq!(out[3].content, format!("{LFM2_RESP_START}12:00{LFM2_RESP_END}"));
 }

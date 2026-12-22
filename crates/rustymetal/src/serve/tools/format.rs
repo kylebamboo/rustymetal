@@ -40,6 +40,13 @@ pub const MISTRAL_CALLS: &str = "[TOOL_CALLS]";
 pub const GEMMA_OPEN: &str = "<|tool_call>";
 pub const GEMMA_CLOSE: &str = "<tool_call|>";
 pub const GEMMA_QUOTE: &str = "<|\"|>";
+/// LFM2 / LFM2-MoE Pythonic tool-call, tool-list, and tool-response delimiters.
+pub const LFM2_CALL_START: &str = "<|tool_call_start|>";
+pub const LFM2_CALL_END: &str = "<|tool_call_end|>";
+pub const LFM2_LIST_START: &str = "<|tool_list_start|>";
+pub const LFM2_LIST_END: &str = "<|tool_list_end|>";
+pub const LFM2_RESP_START: &str = "<|tool_response_start|>";
+pub const LFM2_RESP_END: &str = "<|tool_response_end|>";
 
 /// Render a JSON value in Gemma 4's argument syntax: bare keys, `<|"|>`-quoted strings.
 pub fn gemma_value(v: &Json, out: &mut String) {
@@ -120,6 +127,7 @@ pub fn render_calls_from(family: ToolFamily, calls: &[(String, String)], first: 
                 .collect();
             return format!("[TOOL_CALLS][{}]", items.join(", "));
         }
+        ToolFamily::Lfm2 => return super::lfm2::render_calls(calls),
         _ => {}
     }
     for (i, (name, args)) in calls.iter().enumerate() {
@@ -192,7 +200,7 @@ pub fn render_calls_from(family: ToolFamily, calls: &[(String, String)], first: 
             ToolFamily::Mistral { .. } => out.push_str(&format!("[TOOL_CALLS]{name}[ARGS]{args}")),
             // the built-in Harmony layout (`chat/template.rs`) writes the messages: it reads these records
             ToolFamily::Harmony => out.push_str(&format!("{HARMONY_CALL_MARK}{name}{HARMONY_FIELD_MARK}{args}")),
-            ToolFamily::DeepSeek | ToolFamily::Kimi => {}
+            ToolFamily::DeepSeek | ToolFamily::Kimi | ToolFamily::Lfm2 => {}
         }
     }
     out
@@ -220,6 +228,7 @@ pub fn render_result(family: ToolFamily, name: &str, call_id: Option<&str>, cont
         ToolFamily::MuseAtem => ("user", format!("<tool_output name=\"{name}\">\n{content}\n</tool_output>")),
         ToolFamily::Harmony => ("functions", format!("{name}{HARMONY_FIELD_MARK}{content}")),
         ToolFamily::Kimi => ("tool", format!("## Return of {}\n{content}", call_id.map_or_else(|| format!("functions.{name}:0"), str::to_string))),
+        ToolFamily::Lfm2 => ("tool", format!("{LFM2_RESP_START}{content}{LFM2_RESP_END}")),
         ToolFamily::QwenJson | ToolFamily::Qwen4Xml | ToolFamily::MiniCpm | ToolFamily::Glm | ToolFamily::Inkling | ToolFamily::Generic => {
             ("user", format!("<tool_response>\n{content}\n</tool_response>"))
         }
@@ -268,6 +277,10 @@ pub fn system_block(family: ToolFamily, specs: &str) -> String {
         ),
         ToolFamily::Mistral { args_tag: false } => format!(
             "[AVAILABLE_TOOLS][{}][/AVAILABLE_TOOLS]\nTo call functions, reply with [TOOL_CALLS][{{\"name\": \"function_name\", \"arguments\": {{...}}}}].",
+            specs.replace('\n', ", ")
+        ),
+        ToolFamily::Lfm2 => format!(
+            "Available tools: {LFM2_LIST_START}[{}]{LFM2_LIST_END}\nTo call a tool, reply with {LFM2_CALL_START}[function_name(arg=\"value\")]{LFM2_CALL_END}.",
             specs.replace('\n', ", ")
         ),
     }

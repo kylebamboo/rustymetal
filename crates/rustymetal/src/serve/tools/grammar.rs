@@ -188,6 +188,7 @@ fn compile_family(tools: &[ToolDef], choice: &ToolChoice, family: ToolFamily, pa
             Ok(Some((g.with_restart(parallel), act(ATEM_OPEN))))
         }
         ToolFamily::Harmony => Ok(Some(super::harmony::grammar(&active, forced)?)),
+        ToolFamily::Lfm2 => Ok(Some(super::lfm2::grammar(&active, forced, parallel)?)),
         ToolFamily::Inkling => {
             let env = |t: &&ToolDef| GNode::Schema(envelope_schema(&[*t], "args", false));
             let node = if forced {
@@ -307,7 +308,7 @@ fn ws() -> GNode {
     GNode::opt(GNode::Gbnf(r"root ::= [ \t\n]+".into()))
 }
 
-fn check_ident(kind: &str, k: &str) -> Result<()> {
+pub(super) fn check_ident(kind: &str, k: &str) -> Result<()> {
     if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return Err(Error::InvalidArgument(format!(
             "{kind} tool property name {k:?} must contain only [A-Za-z0-9_-]"
@@ -316,7 +317,7 @@ fn check_ident(kind: &str, k: &str) -> Result<()> {
     Ok(())
 }
 
-fn property_names(t: &ToolDef) -> Vec<&str> {
+pub(super) fn property_names(t: &ToolDef) -> Vec<&str> {
     match t.parameters.get("properties") {
         Some(Json::Object(entries)) => entries.iter().map(|(k, _)| k.as_str()).collect(),
         _ => Vec::new(),
@@ -324,7 +325,7 @@ fn property_names(t: &ToolDef) -> Vec<&str> {
 }
 
 /// Escape `s` as the body of a GBNF double-quoted literal.
-fn gbnf_lit(s: &str) -> String {
+pub(super) fn gbnf_lit(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {

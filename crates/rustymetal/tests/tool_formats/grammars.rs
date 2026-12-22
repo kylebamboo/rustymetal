@@ -1,6 +1,9 @@
 //! Forced, lazy, strict, and parallel tool-calling grammar compilation and acceptance checks.
 
-use super::{ALL_FAMILIES, DS_CALL_BEGIN, DS_CALL_END, DS_CALLS_BEGIN, DS_CALLS_END, DS_SEP, KIMI_CALLS_BEGIN, defs};
+use super::{
+    ALL_FAMILIES, DS_CALL_BEGIN, DS_CALL_END, DS_CALLS_BEGIN, DS_CALLS_END, DS_SEP, KIMI_CALLS_BEGIN, LFM2_CALL_END,
+    LFM2_CALL_START, defs,
+};
 use rustymetal::grammar::{Grammar, GrammarActivation};
 use rustymetal::json;
 use rustymetal::serve::tools::format::render_calls;
@@ -75,6 +78,7 @@ fn strict_tools_arm_lazy_grammars_on_each_family_open_tag() {
         (ToolFamily::Glm, "<tool_call>", "get_time<arg_key>tz</arg_key><arg_value>A</arg_value></tool_call>"),
         (ToolFamily::Mistral { args_tag: true }, "[TOOL_CALLS]", "get_time[ARGS]{\"tz\":\"A\"}"),
         (ToolFamily::Mistral { args_tag: false }, "[TOOL_CALLS]", "[{\"name\":\"get_time\",\"arguments\":{\"tz\":\"A\"}}]"),
+        (ToolFamily::Lfm2, LFM2_CALL_START, "[get_time(tz=\"A\")]<|tool_call_end|>"),
     ];
     for (fam, trig, tail) in cases {
         let (g, act) = compile_tool_grammar_with(&strict, &ToolChoice::Auto, fam, true).unwrap().unwrap();
@@ -96,4 +100,47 @@ fn parallel_tool_calls_request_fields() {
     assert_eq!(parse_parallel_tool_calls(&json::parse("{}").unwrap()), None);
     assert!(!ToolFamily::LlamaPythonTag.default_parallel());
     assert!(ToolFamily::Mistral { args_tag: true }.default_parallel());
+    assert!(ToolFamily::Lfm2.default_parallel());
+}
+
+#[test]
+fn lfm2_pythonic_grammars_auto_required_named_and_schema_validation() {
+    // 1. Auto (plain): arms lazily on `<|tool_call_start|>`, accepts single & parallel Pythonic calls.
+    let (auto_g, auto_act) = compile_tool_grammar(&defs(), &ToolChoice::Auto, ToolFamily::Lfm2).unwrap().unwrap();
+    assert_eq!(auto_act, GrammarActivation::AfterTriggerToken(LFM2_CALL_START.into()));
+    assert!(accepts(&auto_g, &format!("[get_weather(city=\"Rome\", days=2, metric=True, unit='c')]{LFM2_CALL_END}")));
+    assert!(accepts(&auto_g, &format!("[get_weather(city='Paris'), get_time(tz=\"UTC\")]{LFM2_CALL_END}")));
+    assert!(accepts(&auto_g, &format!("[get_time()]{LFM2_CALL_END}")));
+    // Schema rejections: wrong type, invalid enum, JSON lowercase bool, empty args when required non-empty, undeclared tool/arg.
+    assert!(!accepts(&auto_g, &format!("[get_weather(days=\"3\")]{LFM2_CALL_END}")), "string for integer");
+    assert!(!accepts(&auto_g, &format!("[get_weather(unit=\"k\")]{LFM2_CALL_END}")), "invalid enum");
+    assert!(!accepts(&auto_g, &format!("[get_weather(metric=true)]{LFM2_CALL_END}")), "lowercase json bool");
+    assert!(!accepts(&auto_g, &format!("[get_weather()]{LFM2_CALL_END}")), "empty args despite required city");
+    assert!(!accepts(&auto_g, &format!("[get_time(unknown=\"x\")]{LFM2_CALL_END}")), "undeclared arg");
+    assert!(!accepts(&auto_g, &format!("[nope()]{LFM2_CALL_END}")), "undeclared fn");
+    assert!(!accepts(&auto_g, &format!("[]{LFM2_CALL_END}")), "empty call list");
+    assert!(!accepts(&auto_g, "[get_time(tz=\"UTC\")]"), "missing close tag");
+
+    // 2. Required: starts on `<|tool_call_start|>`, respects parallel flag.
+    let req_par = forced(ToolFamily::Lfm2, true);
+    let req_one = forced(ToolFamily::Lfm2, false);
+    let two = format!("{LFM2_CALL_START}[get_weather(city=\"NYC\"), get_time(tz=\"EST\")]{LFM2_CALL_END}");
+    let one = format!("{LFM2_CALL_START}[get_time(tz=\"EST\")]{LFM2_CALL_END}");
+    assert!(accepts(&req_par, &one) && accepts(&req_par, &two));
+    assert!(accepts(&req_one, &one) && !accepts(&req_one, &two));
+    assert!(!accepts(&req_par, "[get_time(tz=\"EST\")]<|tool_call_end|>"), "forced requires open tag");
+
+    // 3. Named: only the named function is accepted and strictly single-call even with parallel=true.
+    let (named_g, named_act) =
+        compile_tool_grammar_with(&defs(), &ToolChoice::Named("get_time".into()), ToolFamily::Lfm2, true)
+            .unwrap()
+            .unwrap();
+    assert_eq!(named_act, GrammarActivation::OnAnswerStart);
+    assert!(accepts(&named_g, &format!("{LFM2_CALL_START}[get_time(tz='UTC')]{LFM2_CALL_END}")));
+    assert!(accepts(&named_g, &format!("{LFM2_CALL_START}[get_time()]{LFM2_CALL_END}")));
+    assert!(!accepts(&named_g, &format!("{LFM2_CALL_START}[get_weather(city=\"NYC\")]{LFM2_CALL_END}")));
+    assert!(!accepts(&named_g, &format!("{LFM2_CALL_START}[get_time(), get_time()]{LFM2_CALL_END}")));
+
+    // 4. None: no grammar compiled.
+    assert!(compile_tool_grammar(&defs(), &ToolChoice::None, ToolFamily::Lfm2).unwrap().is_none());
 }
