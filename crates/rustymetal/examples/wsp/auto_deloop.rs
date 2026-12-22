@@ -1,21 +1,24 @@
 //! Deterministic `rustymetal wsp auto-deloop` pipeline: greedy rollouts -> loop detection &
-//! contrastive mining -> chunked probes -> T0 `f64` differential locate -> transactional
-//! `WeightEditSession` alpha sweep within hard forward budget -> guard checks -> `edits.json`.
+//! contrastive mining -> chunked or 48-slot Inkling 2 probes -> T0 `f64` differential locate ->
+//! transactional `WeightEditSession` alpha sweep within hard forward budget -> guard checks ->
+//! `edits.json` and optional `--save-checkpoint` / `--save-gguf`.
 
+use super::common::{
+    Budget, bounded_positions, eval_kl_and_nlls, eval_mean_nll, export_edited_outputs,
+    extract_router_sparse, is_gguf_path, load_wsp_model, mean_nonsink_head_mass_t0, mean_vec_f64,
+    physical_num_layers, resolve_target_and_top_cols,
+};
+use super::inkling2_driver::{build_inkling2_candidates, sweep_inkling2_candidates};
 use super::{AutoDeloopArgs, EditKind, TargetKind};
-use rustymetal::finetune::{PatchOpts, save_patched_safetensors};
 use rustymetal::json::{self, Json};
-use rustymetal::moe::Experts;
-use rustymetal::nn::{FeedForward, Linear, LlamaModel, Mixer};
-use rustymetal::steer::{AttentionWeightsTap, MlpActivationKind};
-use rustymetal::tokenizer::Tokenizer;
+use rustymetal::nn::Mixer;
+use rustymetal::steer::MlpActivationKind;
 use rustymetal::wsp::{
     ColumnTarget, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE, EditOp, ExpertTarget,
     LoopConfig, LoopReport, MineConfig, Rollout, RouterDriftConfig, TensorTarget,
     WeightEditSession, base_nll_drift_from_slices_t0, check_kl_guard_t0, check_loop_rate_guard,
-    check_ppl_guard_t0, check_wsp_supported, detect_loop, locate_attention_heads,
-    locate_down_proj_columns, locate_moe_expert_columns, mine_contrastive_spans,
-    moe_router_drift_t0,
+    check_ppl_guard_t0, detect_loop, locate_attention_heads, locate_down_proj_columns,
+    locate_moe_expert_columns, mine_contrastive_spans, moe_router_drift_t0,
 };
 use rustymetal::{Dtype, Error, Result};
 use std::path::Path;
@@ -23,27 +26,6 @@ use std::path::Path;
 const GEMMA4_ALPHAS: &[f32] = &[0.7, 1.0, 1.3, 1.6, 2.0];
 const PRENORM_ALPHAS: &[f32] = &[1.0, 2.0, 4.0, 6.0];
 const SCALE_GRID: &[f32] = &[0.5, 0.25, 0.0];
-const MAX_PROBE_POSITIONS: usize = 64;
-
-struct Budget {
-    max: usize,
-    used: usize,
-}
-
-impl Budget {
-    fn new(max: usize) -> Self {
-        Self { max, used: 0 }
-    }
-
-    fn take(&mut self, n: usize) -> bool {
-        if self.used.saturating_add(n) <= self.max {
-            self.used += n;
-            true
-        } else {
-            false
-        }
-    }
-}
 
 fn load_prompt_lines(path: &Path) -> Result<Vec<String>> {
     let raw = std::fs::read_to_string(path)
@@ -63,230 +45,28 @@ fn load_prompt_lines(path: &Path) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-fn check_config_not_quantized(model_dir: &Path) -> Result<()> {
-    let cfg_path = model_dir.join("config.json");
-    if !cfg_path.is_file() {
-        return Ok(());
-    }
-    let raw = std::fs::read(&cfg_path)
-        .map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
-    let root = json::parse_bytes(&raw)?;
-    let has_q = |j: &Json| {
-        j.get("quantization").is_some_and(|v| !v.is_null())
-            || j.get("quantization_config").is_some_and(|v| !v.is_null())
-    };
-    if has_q(&root) || root.get("text_config").is_some_and(has_q) {
-        return Err(Error::Unsupported(
-            "WSP requires dense float F32/F16/BF16 safetensors; quantized checkpoints are not supported".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn check_dense_float_weights(model: &LlamaModel) -> Result<()> {
-    let bad = || -> Error {
-        Error::Unsupported(
-            "WSP requires dense float F32/F16/BF16 weights; quantized models are not supported".into(),
-        )
-    };
-    if model.config.quantization.is_some() {
-        return Err(bad());
-    }
-    let is_dense_lin = |l: &Linear| matches!(l, Linear::Dense { w, .. } if w.dtype().is_float());
-    let is_dense_exp = |e: &Experts| matches!(e, Experts::Dense { w } if w.dtype().is_float());
-    for blk in &model.layers {
-        if let Mixer::Attention(a) = &blk.mixer
-            && !is_dense_lin(&a.o)
-        {
-            return Err(bad());
-        }
-        match &blk.mlp {
-            FeedForward::Dense(mlp) if !is_dense_lin(&mlp.down) => return Err(bad()),
-            FeedForward::Moe(moe) => {
-                if !is_dense_exp(&moe.down) {
-                    return Err(bad());
-                }
-                if let Some(sh) = &moe.shared
-                    && !is_dense_lin(&sh.mlp.down)
-                {
-                    return Err(bad());
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(g4) = &model.gemma4 {
-        for gl in &g4.layers {
-            if let Some(moe) = &gl.moe
-                && !is_dense_exp(&moe.down_exps)
-            {
-                return Err(bad());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn has_moe_layers(model: &LlamaModel) -> bool {
-    model.layers.iter().any(|b| matches!(b.mlp, FeedForward::Moe(_)))
-        || model
-            .gemma4
-            .as_ref()
-            .is_some_and(|g4| g4.layers.iter().any(|l| l.moe.is_some()))
-}
-
-fn row_nll_t0(row: &[f32], tgt: usize) -> Result<f64> {
-    if tgt >= row.len() {
-        return Err(Error::InvalidArgument(format!("token id {tgt} >= vocab {}", row.len())));
-    }
-    let mut mx = f64::NEG_INFINITY;
-    for &x in row {
-        let xf = f64::from(x);
-        if xf > mx {
-            mx = xf;
-        }
-    }
-    let mut sum_exp = 0.0_f64;
-    for &x in row {
-        sum_exp += reference::rope::exp_f64(f64::from(x) - mx);
-    }
-    let lse = mx + reference::rope::ln_f64(sum_exp);
-    Ok(lse - f64::from(row[tgt]))
-}
-
-/// Single teacher-forced forward returning `(prompt_last_logits, per_token_nlls)`.
-fn eval_kl_and_nlls(model: &LlamaModel, seq: &[u32], prompt_len: usize) -> Result<(Vec<f32>, Vec<f64>)> {
-    let logits = model
-        .forward(seq, &mut model.new_cache(), false)?
-        .try_astype(Dtype::F32)?
-        .to_vec()?;
-    let v = model.config.vocab_size;
-    let kl_pos = prompt_len.saturating_sub(1).min(seq.len().saturating_sub(1));
-    let kl_logits = logits[kl_pos * v..(kl_pos + 1) * v].to_vec();
-    let n_pos = seq.len().saturating_sub(1);
-    let mut nlls = Vec::with_capacity(n_pos);
-    for pos in 0..n_pos {
-        nlls.push(row_nll_t0(&logits[pos * v..(pos + 1) * v], seq[pos + 1] as usize)?);
-    }
-    Ok((kl_logits, nlls))
-}
-
-fn eval_mean_nll(model: &LlamaModel, tokens: &[u32]) -> Result<f64> {
-    if tokens.len() < 2 {
-        return Ok(0.0);
-    }
-    let (_, nlls) = eval_kl_and_nlls(model, tokens, 1)?;
-    let mut sum_nll = 0.0_f64;
-    for &x in &nlls {
-        sum_nll += x;
-    }
-    Ok(sum_nll / (nlls.len() as f64))
-}
-
-fn mean_nonsink_head_mass_t0(tap: &AttentionWeightsTap) -> Result<Vec<f64>> {
-    let &[h, q, tk] = tap.weights.shape() else {
-        return Err(Error::InvalidArgument("expected 3D [H, Q, T_k] attention tap".into()));
-    };
-    let vals = tap.weights.try_astype(Dtype::F32)?.to_vec()?;
-    if q == 0 || tk == 0 {
-        return Ok(vec![0.0; h]);
-    }
-    let skip_sink = usize::from(tap.key_offset == 0 && tk > 1);
-    let inv_q = 1.0_f64 / (q as f64);
-    let mut out = vec![0.0_f64; h];
-    for head in 0..h {
-        let mut s = 0.0_f64;
-        for qi in 0..q {
-            let row = &vals[(head * q + qi) * tk..(head * q + qi + 1) * tk];
-            for &w in &row[skip_sink..] {
-                s += f64::from(w);
-            }
-        }
-        out[head] = s * inv_q;
-    }
-    Ok(out)
-}
-
-fn mean_vec_f64(arr: &rustymetal::Array) -> Result<Vec<f64>> {
-    let vals = arr.try_astype(Dtype::F32)?.to_vec()?;
-    let shape = arr.shape();
-    let (&rows, &cols) = match shape {
-        [r, c] => (r, c),
-        _ => {
-            return Err(Error::InvalidArgument(format!(
-                "expected 2D activation tensor, got {shape:?}"
-            )));
-        }
-    };
-    if rows == 0 {
-        return Ok(vec![0.0; cols]);
-    }
-    let inv = 1.0_f64 / (rows as f64);
-    let mut out = vec![0.0_f64; cols];
-    for r in 0..rows {
-        let row = &vals[r * cols..(r + 1) * cols];
-        for (dst, &v) in out.iter_mut().zip(row) {
-            *dst += f64::from(v);
-        }
-    }
-    for v in &mut out {
-        *v *= inv;
-    }
-    Ok(out)
-}
-
-type SparseRouterSeq = Vec<Vec<(u16, f32)>>;
-
-fn extract_router_sparse(tap: &rustymetal::steer::MlpActivationTap) -> Result<Option<SparseRouterSeq>> {
-    let (idx, weights) = match &tap.kind {
-        MlpActivationKind::Moe { idx, weights, .. }
-        | MlpActivationKind::Gemma4Parallel { idx, weights, .. } => (idx, weights),
-        MlpActivationKind::Dense { .. } => return Ok(None),
-    };
-    let &[t, k] = weights.shape() else { return Ok(None) };
-    let idx_u32 = idx.to_bits()?;
-    let w_f32 = weights.try_astype(Dtype::F32)?.to_vec()?;
-    let mut seq = Vec::with_capacity(t);
-    for tok in 0..t {
-        let mut row = Vec::with_capacity(k);
-        for s in 0..k {
-            let flat = tok * k + s;
-            row.push((idx_u32[flat] as u16, w_f32[flat]));
-        }
-        seq.push(row);
-    }
-    Ok(Some(seq))
-}
-
-fn bounded_positions(start: usize, end: usize) -> Vec<usize> {
-    let len = end.saturating_sub(start).min(MAX_PROBE_POSITIONS);
-    (start..start + len).collect()
-}
-
 pub fn run(args: &AutoDeloopArgs) -> Result<()> {
     let prompt_strs = load_prompt_lines(&args.prompts)?;
-    check_config_not_quantized(&args.model)?;
     if let Some(ckpt_dir) = &args.save_checkpoint {
+        if is_gguf_path(&args.model) {
+            return Err(Error::InvalidArgument(
+                "--save-checkpoint requires a safetensors directory --model input".into(),
+            ));
+        }
         let _ = rustymetal::finetune::export::check_patched_export_dirs(&args.model, ckpt_dir)?;
     }
-    let tok = Tokenizer::from_file(args.model.join("tokenizer.json"))?;
-    let mut model = LlamaModel::load(&args.model, args.device)?;
-    check_wsp_supported(&model)?;
-    check_dense_float_weights(&model)?;
 
-    let num_layers = model.layers.len();
+    let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, true)?;
+    let tok = tok_opt.ok_or_else(|| Error::Internal("missing tokenizer".into()))?;
+    let num_layers = physical_num_layers(&model);
     if args.layer_chunk == 0 || args.layer_chunk > num_layers {
         return Err(Error::InvalidArgument(format!(
             "--layer-chunk {} must be in 1..={num_layers}",
             args.layer_chunk
         )));
     }
-    let model_is_moe = has_moe_layers(&model);
-    if args.target == TargetKind::Moe && !model_is_moe {
-        return Err(Error::InvalidArgument(
-            "--target moe refused: model has no MoE layers".into(),
-        ));
-    }
+    let (eff_target, eff_top_cols) =
+        resolve_target_and_top_cols(&model, args.target, args.top_cols)?;
 
     let prompt_ids: Vec<Vec<u32>> = prompt_strs
         .iter()
@@ -322,8 +102,8 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
 
     // Baseline KL reference logits + early/late per-token NLLs on first rollout sequence.
     let kl_seq = base_rollouts[0].tokens.clone();
-    let kl_prompt_len = prompt_ids[0].len();
-    let (base_logits, base_seq_nlls) = eval_kl_and_nlls(&model, &kl_seq, kl_prompt_len)?;
+    let kl_pos = prompt_ids[0].len().saturating_sub(1);
+    let (base_logits, base_seq_nlls) = eval_kl_and_nlls(&model, &kl_seq, kl_pos)?;
     let base_ppl_nll = match &corpus_ids {
         Some(c) => Some(eval_mean_nll(&model, c)?),
         None => None,
@@ -337,7 +117,7 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
     let mut accepted_any = false;
     let mut final_loop_count = base_loop_count;
 
-    // 2. Mine contrastive spans and run chunked probes + candidate search if loops exist.
+    // 2. Mine contrastive spans and run chunked or 48-slot Inkling 2 probes + candidate search.
     let mine_cfg = MineConfig { include_clean_prefixes: true, ..MineConfig::default() };
     if let Ok(mined) = mine_contrastive_spans(&base_rollouts, &mine_cfg)
         && let (Some(neg_span), Some(pos_span)) =
@@ -350,8 +130,63 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
         let pos_pos = bounded_positions(pos_span.start, pos_span.end);
         let target_layer = num_layers / 2;
 
-        // Probe pre-MLP residual direction on target_layer + chunked MLP taps (4 probe forwards).
-        if !neg_pos.is_empty() && !pos_pos.is_empty() && budget.take(4) {
+        if model.inkling2.is_some() {
+            if let Some((base_accum, candidates)) = build_inkling2_candidates(
+                &model,
+                &session,
+                neg_seq,
+                &neg_pos,
+                pos_seq,
+                &pos_pos,
+                target_layer,
+                eff_target,
+                args.edit_kind,
+                eff_top_cols,
+                &mut budget,
+            )? {
+                let outcome = sweep_inkling2_candidates(
+                    &mut model,
+                    &mut session,
+                    target_layer,
+                    candidates,
+                    &kl_seq,
+                    kl_pos,
+                    &base_logits,
+                    &base_seq_nlls,
+                    neg_seq,
+                    &neg_pos,
+                    &base_accum,
+                    corpus_ids.as_deref(),
+                    base_ppl_nll,
+                    args.max_kl,
+                    &mut budget,
+                    |m, b| {
+                        if !b.take(prompt_ids.len()) {
+                            return Ok(None);
+                        }
+                        let mut edit_reports = Vec::with_capacity(prompt_ids.len());
+                        for pr in &prompt_ids {
+                            let generated = m.generate_greedy(pr, args.max_new_tokens, &[], |_| {})?;
+                            edit_reports.push(detect_loop(
+                                &generated,
+                                Some(args.max_new_tokens),
+                                &loop_cfg,
+                            )?);
+                        }
+                        let lr_rep = check_loop_rate_guard(&base_reports, &edit_reports)?;
+                        if lr_rep.passed {
+                            final_loop_count = lr_rep.edited_loop_count;
+                        }
+                        Ok(Some(lr_rep.passed))
+                    },
+                )?;
+                last_kl = outcome.last_kl;
+                last_ppl_rel = outcome.last_ppl_rel;
+                last_nll_drift = outcome.last_nll_drift;
+                last_router_passed = outcome.last_router_passed;
+                accepted_any = outcome.accepted_any;
+            }
+        } else if !neg_pos.is_empty() && !pos_pos.is_empty() && budget.take(4) {
             let pre_neg = model.pre_mlp_states_at(neg_seq, &[target_layer])?;
             let pre_pos = model.pre_mlp_states_at(pos_seq, &[target_layer])?;
             let neg_vals = pre_neg[0].try_astype(Dtype::F32)?.to_vec()?;
@@ -383,18 +218,6 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
             let pos_taps = model.mlp_activations_at(pos_seq, &[target_layer], Some(&pos_pos), args.layer_chunk)?;
             let base_router_seq = extract_router_sparse(&neg_taps[0])?;
 
-            let eff_target = match args.target {
-                TargetKind::Auto => {
-                    if model_is_moe {
-                        TargetKind::Moe
-                    } else {
-                        TargetKind::Dense
-                    }
-                }
-                other => other,
-            };
-
-            // Build candidate ops using read-only `project_candidate` + T0 `f64` differential locate.
             let mut candidates: Vec<(TensorTarget, Vec<f64>, EditOp)> = Vec::new();
             let alphas: &[f32] = match args.edit_kind {
                 EditKind::Scale => SCALE_GRID,
@@ -425,7 +248,7 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                             &d_unit,
                             neg_m.as_deref(),
                             pos_m.as_deref(),
-                            args.top_cols,
+                            eff_top_cols,
                         )?;
                         let cols: Vec<usize> = scored.into_iter().map(|c| c.col).collect();
                         if !cols.is_empty() {
@@ -491,7 +314,7 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                         &d_loc,
                         &neg_taps[0],
                         &pos_taps[0],
-                        args.top_cols,
+                        eff_top_cols,
                     ) && let Some(top) = scored.first()
                         && let Some(e) = top.expert
                     {
@@ -531,7 +354,7 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                 }
             }
 
-            // 3. Evaluate candidate edits within hard forward budget (short-circuiting on guard failure).
+            // 3. Evaluate candidate edits within hard forward budget.
             for (ttarget, d_unit, op) in candidates {
                 if !budget.take(1) {
                     break;
@@ -542,7 +365,7 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                     continue;
                 }
 
-                let (edit_logits, edit_seq_nlls) = eval_kl_and_nlls(&model, &kl_seq, kl_prompt_len)?;
+                let (edit_logits, edit_seq_nlls) = eval_kl_and_nlls(&model, &kl_seq, kl_pos)?;
                 let kl_rep = check_kl_guard_t0(&base_logits, &edit_logits, args.max_kl)?;
                 last_kl = kl_rep.kl;
                 let nll_drift_ok = if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
@@ -619,29 +442,20 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
         }
     }
 
-    // 4. Write deterministic edits.json (`schema_version: 2`) and optional patched checkpoint.
+    // 4. Write deterministic edits.json (`schema_version: 2`) and optional patched checkpoint/GGUF.
     std::fs::create_dir_all(&args.out_dir)
         .map_err(|e| Error::Io(format!("{}: {e}", args.out_dir.display())))?;
     let session_doc = json::parse(&session.edits_json())?;
-    let top_ops = session_doc
-        .get("ops")
-        .cloned()
-        .unwrap_or_else(|| Json::Array(Vec::new()));
+    let top_ops = session_doc.get("ops").cloned().unwrap_or_else(|| Json::Array(Vec::new()));
     let out_doc = Json::Object(vec![
         ("schema_version".into(), Json::from_u64(2)),
         ("model".into(), Json::String(args.model.display().to_string())),
         ("seed".into(), Json::from_u64(args.seed)),
         ("budget".into(), Json::from_u64(args.budget as u64)),
         ("forwards_used".into(), Json::from_u64(budget.used as u64)),
-        ("top_cols".into(), Json::from_u64(args.top_cols as u64)),
-        (
-            "max_kl".into(),
-            Json::from_f64(args.max_kl).unwrap_or(Json::Null),
-        ),
-        (
-            "max_nll_drift".into(),
-            Json::from_f64(DEFAULT_MAX_NLL_DRIFT).unwrap_or(Json::Null),
-        ),
+        ("top_cols".into(), Json::from_u64(eff_top_cols as u64)),
+        ("max_kl".into(), Json::from_f64(args.max_kl).unwrap_or(Json::Null)),
+        ("max_nll_drift".into(), Json::from_f64(DEFAULT_MAX_NLL_DRIFT).unwrap_or(Json::Null)),
         ("baseline_loop_count".into(), Json::from_u64(base_loop_count as u64)),
         ("final_loop_count".into(), Json::from_u64(final_loop_count as u64)),
         (
@@ -655,10 +469,7 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                         .and_then(Json::from_f64)
                         .unwrap_or_else(|| Json::String("skipped".into())),
                 ),
-                (
-                    "router_passed".into(),
-                    last_router_passed.map_or(Json::Null, Json::Bool),
-                ),
+                ("router_passed".into(), last_router_passed.map_or(Json::Null, Json::Bool)),
                 (
                     "base_nll_drift".into(),
                     last_nll_drift
@@ -674,18 +485,14 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
     let out_path = args.out_dir.join("edits.json");
     std::fs::write(&out_path, out_doc.to_json())
         .map_err(|e| Error::Io(format!("{}: {e}", out_path.display())))?;
-    if let Some(ckpt_dir) = &args.save_checkpoint {
-        let patches = rustymetal::wsp::report::collect_patched_tensors(&model, &args.model, &session)?;
-        save_patched_safetensors(
-            &args.model,
-            ckpt_dir,
-            &patches,
-            &PatchOpts { copy_shards: args.copy_shards },
-        )?;
-        println!("{}", out_path.display());
-        println!("checkpoint: {}", ckpt_dir.display());
-    } else {
-        println!("{}", out_path.display());
-    }
-    Ok(())
+    export_edited_outputs(
+        &model,
+        &session,
+        &args.model,
+        &out_path,
+        args.save_checkpoint.as_deref(),
+        args.save_gguf.as_deref(),
+        args.copy_shards,
+        accepted_any,
+    )
 }

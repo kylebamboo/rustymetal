@@ -15,15 +15,14 @@ pub(crate) use super::wsp_util::WspSessionSlot;
 
 use super::wsp_util::{
     ActiveSessionGuard, POISONED_MSG, apply_op_locked, check_finite_f32, check_finite_f64,
-    check_out_buf, check_out_ptr, consume_budget, lock_session, parse_expert_target, parse_target,
-    read_edit_opts, write_col_scores_out,
+    check_out_buf, check_out_ptr, consume_budget, create_session_for_model, lock_session,
+    parse_expert_target, parse_target, read_edit_opts, write_col_scores_out,
 };
 use super::{
     FfiError, Registry, ffi_guard, llama_models, read_slice, write_out, write_slice, wsp_sessions,
 };
 use rustymetal::wsp::{
-    EditOp, WeightEditSession, locate_attention_heads, locate_down_proj_columns,
-    locate_moe_expert_columns,
+    EditOp, locate_attention_heads, locate_down_proj_columns, locate_moe_expert_columns,
 };
 use std::ffi::c_char;
 use std::sync::atomic::Ordering;
@@ -84,15 +83,7 @@ pub unsafe extern "C" fn rx_wsp_session_new(
         }
         let mut active_guard = ActiveSessionGuard::new(model_slot.clone());
 
-        let (session, expected_epoch) = {
-            let guard = model_slot
-                .lock
-                .read()
-                .map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
-            let epoch = model_slot.epoch.load(Ordering::SeqCst);
-            let session = WeightEditSession::new(&guard)?;
-            (session, epoch)
-        };
+        let (session, expected_epoch) = create_session_for_model(&model_slot)?;
 
         let entry = Arc::new(Mutex::new(WspSessionSlot {
             model_slot,
@@ -676,7 +667,7 @@ mod slice_b_tests {
         write_g4_1l(&g4_dir, 4, false, &raw_s);
         write_g4_1l(&g4_1e_dir, 1, true, &[1.0_f32.to_bits()]);
         let mut rust_m = rustymetal::nn::LlamaModel::load(&g4_dir, Device::Gpu).unwrap();
-        let mut rust_s = WeightEditSession::new(&rust_m).unwrap();
+        let mut rust_s = rustymetal::wsp::WeightEditSession::new(&rust_m).unwrap();
         let c_p = CString::new(g4_dir.to_str().unwrap()).unwrap();
         let (mut m, mut sess, mut cache) = (0u64, 0u64, 0u64);
         // SAFETY: Valid C string and aligned stack output pointers.

@@ -1,0 +1,377 @@
+//! Shared loader, vocab/layer helpers, T0 KL/NLL evaluation, and output export for `rustymetal wsp`.
+
+use super::TargetKind;
+use rustymetal::finetune::{PatchOpts, save_patched_safetensors};
+use rustymetal::gguf::Gguf;
+use rustymetal::json::{self, Json};
+use rustymetal::nn::{FeedForward, LlamaModel};
+use rustymetal::steer::{AttentionWeightsTap, MlpActivationKind, MlpActivationTap};
+use rustymetal::tokenizer::Tokenizer;
+use rustymetal::wsp::{
+    WeightEditSession, check_wsp_supported, detach_mapped_float_wsp_targets,
+    has_any_float_moe_target, save_patched_gguf_cow,
+};
+use rustymetal::{Array, Device, Dtype, Error, Result};
+use std::path::Path;
+
+pub const MAX_PROBE_POSITIONS: usize = 64;
+pub const DEFAULT_TOP_COLS: usize = 64;
+pub const INKLING2_ATTN_DEFAULT_TOP_COLS: usize = 24;
+
+pub type SparseRouterSeq = Vec<Vec<(u16, f32)>>;
+
+pub struct Budget {
+    pub max: usize,
+    pub used: usize,
+}
+
+impl Budget {
+    pub fn new(max: usize) -> Self {
+        Self { max, used: 0 }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.max.saturating_sub(self.used)
+    }
+
+    pub fn take(&mut self, n: usize) -> bool {
+        if self.used.saturating_add(n) <= self.max {
+            self.used += n;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn is_gguf_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+}
+
+pub fn check_config_not_quantized(model_dir: &Path) -> Result<()> {
+    let cfg_path = model_dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Ok(());
+    }
+    let raw = std::fs::read(&cfg_path)
+        .map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
+    let root = json::parse_bytes(&raw)?;
+    let has_q = |j: &Json| {
+        j.get("quantization").is_some_and(|v| !v.is_null())
+            || j.get("quantization_config").is_some_and(|v| !v.is_null())
+    };
+    if has_q(&root) || root.get("text_config").is_some_and(has_q) {
+        return Err(Error::Unsupported(
+            "WSP requires dense float F32/F16/BF16 safetensors; quantized checkpoints are not supported"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Load a safetensors directory or `.gguf` model for WSP, validate `check_wsp_supported`, and
+/// detach mapped float targets when `model.inkling2.is_some()`.
+pub fn load_wsp_model(
+    path: &Path,
+    device: Device,
+    need_tokenizer: bool,
+) -> Result<(LlamaModel, Option<Tokenizer>)> {
+    if is_gguf_path(path) {
+        let gguf = Gguf::open(path, device)?;
+        let tok = if need_tokenizer { Some(Tokenizer::from_gguf(&gguf)?) } else { None };
+        let mut model = gguf.load_model()?;
+        drop(gguf);
+        check_wsp_supported(&model)?;
+        if model.inkling2.is_some() {
+            let _ = detach_mapped_float_wsp_targets(&mut model)?;
+        }
+        return Ok((model, tok));
+    }
+    if !path.is_dir() {
+        return Err(Error::InvalidArgument(format!("{} is not a model directory", path.display())));
+    }
+    check_config_not_quantized(path)?;
+    let tok = if need_tokenizer {
+        Some(Tokenizer::from_file(path.join("tokenizer.json"))?)
+    } else {
+        None
+    };
+    let mut model = LlamaModel::load(path, device)?;
+    check_wsp_supported(&model)?;
+    if model.inkling2.is_some() {
+        let _ = detach_mapped_float_wsp_targets(&mut model)?;
+    }
+    Ok((model, tok))
+}
+
+pub fn physical_num_layers(model: &LlamaModel) -> usize {
+    model
+        .inkling2
+        .as_ref()
+        .map_or(model.layers.len(), |ink| ink.layers.len())
+}
+
+pub fn effective_vocab_size(model: &LlamaModel) -> usize {
+    model
+        .inkling2
+        .as_ref()
+        .map_or(model.config.vocab_size, |ink| ink.config.vocab_size_unpadded)
+}
+
+pub fn has_any_moe_layers(model: &LlamaModel) -> bool {
+    model.inkling2.is_some()
+        || model.layers.iter().any(|b| matches!(b.mlp, FeedForward::Moe(_)))
+        || model
+            .gemma4
+            .as_ref()
+            .is_some_and(|g4| g4.layers.iter().any(|l| l.moe.is_some()))
+}
+
+/// Resolve effective `--target` and `--top-cols` (`24` default on Inkling 2 `--target attention`,
+/// `64` otherwise; explicit `--top-cols <n>` always wins).
+pub fn resolve_target_and_top_cols(
+    model: &LlamaModel,
+    target: TargetKind,
+    top_cols: Option<usize>,
+) -> Result<(TargetKind, usize)> {
+    let float_moe = has_any_float_moe_target(model);
+    if model.inkling2.is_some() {
+        return match target {
+            TargetKind::Dense => Err(Error::InvalidArgument(
+                "--target dense refused: Inkling 2 has no FeedForward::Dense layers".into(),
+            )),
+            TargetKind::Moe => {
+                if !float_moe {
+                    return Err(Error::Unsupported(
+                        "--target moe refused: model has no float MoE down_proj targets (use --target attention or --target auto)".into(),
+                    ));
+                }
+                Ok((TargetKind::Moe, top_cols.unwrap_or(DEFAULT_TOP_COLS)))
+            }
+            TargetKind::Attention => {
+                Ok((TargetKind::Attention, top_cols.unwrap_or(INKLING2_ATTN_DEFAULT_TOP_COLS)))
+            }
+            TargetKind::Auto => {
+                if float_moe {
+                    Ok((TargetKind::Moe, top_cols.unwrap_or(DEFAULT_TOP_COLS)))
+                } else {
+                    eprintln!(
+                        "warning: wsp: --target auto skipping quantized MoE layers; targeting float attention o_proj"
+                    );
+                    Ok((
+                        TargetKind::Attention,
+                        top_cols.unwrap_or(INKLING2_ATTN_DEFAULT_TOP_COLS),
+                    ))
+                }
+            }
+        };
+    }
+
+    let any_moe = has_any_moe_layers(model);
+    match target {
+        TargetKind::Moe => {
+            if !any_moe {
+                return Err(Error::InvalidArgument(
+                    "--target moe refused: model has no MoE layers".into(),
+                ));
+            }
+            if !float_moe {
+                return Err(Error::Unsupported(
+                    "--target moe refused: model has no float MoE down_proj targets (use --target attention or --target auto)".into(),
+                ));
+            }
+            Ok((TargetKind::Moe, top_cols.unwrap_or(DEFAULT_TOP_COLS)))
+        }
+        TargetKind::Auto => {
+            if float_moe {
+                Ok((TargetKind::Moe, top_cols.unwrap_or(DEFAULT_TOP_COLS)))
+            } else if any_moe {
+                eprintln!(
+                    "warning: wsp: --target auto skipping quantized MoE layers; targeting float attention o_proj"
+                );
+                Ok((TargetKind::Attention, top_cols.unwrap_or(DEFAULT_TOP_COLS)))
+            } else {
+                Ok((TargetKind::Dense, top_cols.unwrap_or(DEFAULT_TOP_COLS)))
+            }
+        }
+        other => Ok((other, top_cols.unwrap_or(DEFAULT_TOP_COLS))),
+    }
+}
+
+pub fn row_nll_t0(row: &[f32], tgt: usize) -> Result<f64> {
+    if tgt >= row.len() {
+        return Err(Error::InvalidArgument(format!("token id {tgt} >= vocab {}", row.len())));
+    }
+    let mut mx = f64::NEG_INFINITY;
+    for &x in row {
+        let xf = f64::from(x);
+        if xf > mx {
+            mx = xf;
+        }
+    }
+    let mut sum_exp = 0.0_f64;
+    for &x in row {
+        sum_exp += reference::rope::exp_f64(f64::from(x) - mx);
+    }
+    let lse = mx + reference::rope::ln_f64(sum_exp);
+    Ok(lse - f64::from(row[tgt]))
+}
+
+/// Extract `(kl_logits, per_token_nlls)` from an already-computed `[T, V_eff]` logits array.
+pub fn logits_to_kl_and_nlls(
+    logits_arr: &Array,
+    seq: &[u32],
+    kl_pos: usize,
+) -> Result<(Vec<f32>, Vec<f64>)> {
+    let &[t_rows, v] = logits_arr.shape() else {
+        return Err(Error::Internal(format!(
+            "expected 2-D [T, V] logits, got {:?}",
+            logits_arr.shape()
+        )));
+    };
+    if t_rows != seq.len() || v == 0 {
+        return Err(Error::Internal(format!(
+            "logits shape [{t_rows}, {v}] mismatches seq len {}",
+            seq.len()
+        )));
+    }
+    let logits = logits_arr.try_astype(Dtype::F32)?.to_vec()?;
+    let kl_idx = kl_pos.min(seq.len().saturating_sub(1));
+    let kl_logits = logits[kl_idx * v..(kl_idx + 1) * v].to_vec();
+    let n_pos = seq.len().saturating_sub(1);
+    let mut nlls = Vec::with_capacity(n_pos);
+    for pos in 0..n_pos {
+        nlls.push(row_nll_t0(&logits[pos * v..(pos + 1) * v], seq[pos + 1] as usize)?);
+    }
+    Ok((kl_logits, nlls))
+}
+
+/// Single teacher-forced forward returning `(kl_logits, per_token_nlls)`, using the actual
+/// unpadded logit width `logits.shape()[1]` (safe on Inkling 2 `vocab_size_unpadded < vocab_size`).
+pub fn eval_kl_and_nlls(
+    model: &LlamaModel,
+    seq: &[u32],
+    kl_pos: usize,
+) -> Result<(Vec<f32>, Vec<f64>)> {
+    let logits_arr = model.forward(seq, &mut model.new_cache(), false)?;
+    logits_to_kl_and_nlls(&logits_arr, seq, kl_pos)
+}
+
+pub fn eval_mean_nll(model: &LlamaModel, tokens: &[u32]) -> Result<f64> {
+    if tokens.len() < 2 {
+        return Ok(0.0);
+    }
+    let (_, nlls) = eval_kl_and_nlls(model, tokens, 0)?;
+    let mut sum_nll = 0.0_f64;
+    for &x in &nlls {
+        sum_nll += x;
+    }
+    Ok(sum_nll / (nlls.len() as f64))
+}
+
+pub fn bounded_positions(start: usize, end: usize) -> Vec<usize> {
+    let len = end.saturating_sub(start).min(MAX_PROBE_POSITIONS);
+    (start..start + len).collect()
+}
+
+pub fn mean_vec_f64(arr: &Array) -> Result<Vec<f64>> {
+    let vals = arr.try_astype(Dtype::F32)?.to_vec()?;
+    let &[rows, cols] = arr.shape() else {
+        return Err(Error::InvalidArgument(format!(
+            "expected 2D activation tensor, got {:?}",
+            arr.shape()
+        )));
+    };
+    if rows == 0 {
+        return Ok(vec![0.0; cols]);
+    }
+    let inv = 1.0_f64 / (rows as f64);
+    let mut out = vec![0.0_f64; cols];
+    for r in 0..rows {
+        let row = &vals[r * cols..(r + 1) * cols];
+        for (dst, &v) in out.iter_mut().zip(row) {
+            *dst += f64::from(v);
+        }
+    }
+    for v in &mut out {
+        *v *= inv;
+    }
+    Ok(out)
+}
+
+pub fn mean_nonsink_head_mass_t0(tap: &AttentionWeightsTap) -> Result<Vec<f64>> {
+    let &[h, q, tk] = tap.weights.shape() else {
+        return Err(Error::InvalidArgument("expected 3D [H, Q, T_k] attention tap".into()));
+    };
+    let vals = tap.weights.try_astype(Dtype::F32)?.to_vec()?;
+    if q == 0 || tk == 0 {
+        return Ok(vec![0.0; h]);
+    }
+    let skip_sink = usize::from(tap.key_offset == 0 && tk > 1);
+    let inv_q = 1.0_f64 / (q as f64);
+    let mut out = vec![0.0_f64; h];
+    for head in 0..h {
+        let mut s = 0.0_f64;
+        for qi in 0..q {
+            let row = &vals[(head * q + qi) * tk..(head * q + qi + 1) * tk];
+            for &w in &row[skip_sink..] {
+                s += f64::from(w);
+            }
+        }
+        out[head] = s * inv_q;
+    }
+    Ok(out)
+}
+
+pub fn extract_router_sparse(tap: &MlpActivationTap) -> Result<Option<SparseRouterSeq>> {
+    let (idx, weights) = match &tap.kind {
+        MlpActivationKind::Moe { idx, weights, .. }
+        | MlpActivationKind::Gemma4Parallel { idx, weights, .. } => (idx, weights),
+        MlpActivationKind::Dense { .. } => return Ok(None),
+    };
+    let &[t, k] = weights.shape() else { return Ok(None) };
+    let idx_u32 = idx.to_bits()?;
+    let w_f32 = weights.try_astype(Dtype::F32)?.to_vec()?;
+    let mut seq = Vec::with_capacity(t);
+    for tok in 0..t {
+        let mut row = Vec::with_capacity(k);
+        for s in 0..k {
+            let flat = tok * k + s;
+            row.push((idx_u32[flat] as u16, w_f32[flat]));
+        }
+        seq.push(row);
+    }
+    Ok(Some(seq))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_edited_outputs(
+    model: &LlamaModel,
+    session: &WeightEditSession,
+    base_model: &Path,
+    edits_path: &Path,
+    save_checkpoint: Option<&Path>,
+    save_gguf: Option<&Path>,
+    copy_shards: bool,
+    accepted_any: bool,
+) -> Result<()> {
+    println!("{}", edits_path.display());
+    if let Some(ckpt_dir) = save_checkpoint {
+        let patches =
+            rustymetal::wsp::report::collect_patched_tensors(model, base_model, session)?;
+        save_patched_safetensors(
+            base_model,
+            ckpt_dir,
+            &patches,
+            &PatchOpts { copy_shards },
+        )?;
+        println!("checkpoint: {}", ckpt_dir.display());
+    }
+    if let Some(out_gguf) = save_gguf
+        && accepted_any
+    {
+        let _ = save_patched_gguf_cow(base_model, out_gguf, model, session)?;
+        println!("gguf: {}", out_gguf.display());
+    }
+    Ok(())
+}

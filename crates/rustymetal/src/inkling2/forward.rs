@@ -40,7 +40,10 @@ fn run_layer(
     let &[b, t, d] = cur.shape() else {
         return Err(Error::Internal("run_layer expects [B, T, D]".into()));
     };
-    let (dt, dev, mm) = (cur.dtype(), cur.device(), model.effective_matmul());
+    let probe_exact = super::wsp_probe::is_active();
+    let _wsp_slot = super::wsp_probe::enter_slot(il, ip);
+    let mm = if probe_exact { crate::MatmulImpl::Exact } else { model.effective_matmul() };
+    let (dt, dev) = (cur.dtype(), cur.device());
     let is_swa = cfg.is_swa[ip];
     let c_kv = c.num_kv_heads * c.head_dim;
     let k_hist = cfg.shortconv_l_cache - 1;
@@ -131,7 +134,7 @@ fn run_layer(
     };
     let k_lin = crate::lora::linear_adapted(&layer.k_proj, &inputs[1], lora(M::K), mm)?;
     let v_lin = crate::lora::linear_adapted(&layer.v_proj, &inputs[2], lora(M::V), mm)?;
-    let fast_sc = model.exec_mode == crate::ExecMode::Fast;
+    let fast_sc = !probe_exact && model.exec_mode == crate::ExecMode::Fast;
     let (k_conv, next_k) = shortconv_mode(&past_k, &k_lin, &layer.k_conv, dyn_k.as_ref(), fast_sc)?;
     let (v_conv, next_v) = shortconv_mode(&past_v, &v_lin, &layer.v_conv, dyn_v.as_ref(), fast_sc)?;
 
@@ -178,7 +181,7 @@ fn run_layer(
     };
     // Decode (t <= 4) takes the split-K rel-sink kernel; prefill (t >= 16) takes Flash prefill;
     // 5..15 keeps the differentiable exact prim (matching gpt_oss.rs).
-    let use_fast_rel = model.exec_mode == crate::ExecMode::Fast && (t <= 4 || t >= 16);
+    let use_fast_rel = !probe_exact && model.exec_mode == crate::ExecMode::Fast && (t <= 4 || t >= 16);
     let attn_ctx = match state.cache {
         None => {
             if use_fast_rel {
@@ -206,6 +209,9 @@ fn run_layer(
     let attn_flat = attn_ctx.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
     let gate_sig = sigmoid_f32(&gate_raw.try_astype(Dtype::F32)?)?.try_astype(dt)?;
     let gated_attn = attn_flat.try_binary(&gate_sig, BinaryOp::Mul)?;
+    if probe_exact {
+        super::wsp_probe::tap_pre_o_proj(&gated_attn)?;
+    }
     let o_lin = crate::lora::linear_adapted(&layer.o_proj, &gated_attn, lora(M::O), mm)?;
     let (attn_out, next_ap) = shortconv_mode(&past_ap, &o_lin, &layer.attn_post_conv, None, fast_sc)?;
 
@@ -220,6 +226,9 @@ fn run_layer(
     } else {
         inp_sa.try_binary(&attn_out, BinaryOp::Add)?
     };
+    if probe_exact {
+        super::wsp_probe::tap_attn_contrast(&ffn_inp)?;
+    }
 
     // MoE FFN with depth mix, optional cross-pass controller `LOOP_CTRL_FFN = 3`, and post-conv.
     let ffn_normed = norm_depth_block(&ffn_inp, &ink.unit_d)?;
@@ -232,6 +241,9 @@ fn run_layer(
     let h_ffn = layer.ffn_norm.forward(&h_ffn)?;
     let moe_out = layer.moe.forward_adapted_with(&h_ffn, [lora(M::Gate), lora(M::Up), lora(M::Down)], mm)?;
     let (ffn_out, next_fp) = shortconv_mode(&past_fp, &moe_out, &layer.ffn_post_conv, None, fast_sc)?;
+    if probe_exact {
+        super::wsp_probe::tap_moe_contrast(&ffn_out)?;
+    }
 
     if state.cache.is_some() {
         state.new_conv[il] = Some(Array::try_concatenate(&[&next_k, &next_v, &next_ap, &next_fp], 2)?);
@@ -250,6 +262,11 @@ pub fn forward_hidden(
 ) -> Result<Array> {
     let c = &model.config;
     let cfg = &ink.config;
+    let probe_exact = super::wsp_probe::is_active();
+    if probe_exact && cache.is_some() {
+        return Err(Error::InvalidArgument("inkling2 WSP probe is cacheless".into()));
+    }
+    let top_mm = if probe_exact { crate::MatmulImpl::Exact } else { model.effective_matmul() };
     if model.steer.is_some() {
         return Err(Error::Unsupported("residual-stream steering is not yet supported on Inkling 2 looped models".into()));
     }
@@ -313,7 +330,7 @@ pub fn forward_hidden(
                     let il = if pass == 0 { ip } else { n_phys + (pass - 1) * core_len + (ip - lp.core_start) };
                     if let Some((bank, bank_out_normed, bank_dt)) = &prev_bank {
                         let ll = &ink.loop_layers[ip - lp.core_start];
-                        let msgs = depth_mix_normed(bank, bank_out_normed, *bank_dt, &ll.msg_query, model.effective_matmul())?;
+                        let msgs = depth_mix_normed(bank, bank_out_normed, *bank_dt, &ll.msg_query, top_mm)?;
                         cur = run_layer(
                             model,
                             ink,
@@ -341,7 +358,7 @@ pub fn forward_hidden(
     }
 
     let out_normed = norm_depth_block(&cur, &ink.unit_d)?;
-    let out = depth_mix_normed(&blocks, &out_normed, cur.dtype(), &ink.output_res_query, model.effective_matmul())?
+    let out = depth_mix_normed(&blocks, &out_normed, cur.dtype(), &ink.output_res_query, top_mm)?
         .try_reshape(&[b * t, c.hidden_size])?;
     let SlotState { new_kv, new_conv, .. } = state;
     if let Some(ca) = cache {

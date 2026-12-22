@@ -211,6 +211,21 @@ pub(crate) fn consume_budget(
     Ok(())
 }
 
+pub(crate) fn create_session_for_model(
+    model_slot: &ModelSlot,
+) -> std::result::Result<(WeightEditSession, u64), FfiError> {
+    let mut guard = model_slot
+        .lock
+        .write()
+        .map_err(|_| FfiError::Internal(POISONED_MSG.into()))?;
+    if guard.inkling2.is_some() {
+        let _ = rustymetal::wsp::detach_mapped_float_wsp_targets(&mut guard)?;
+    }
+    let epoch = model_slot.epoch.load(Ordering::SeqCst);
+    let session = WeightEditSession::new(&guard)?;
+    Ok((session, epoch))
+}
+
 pub(crate) fn apply_op_locked(
     slot: &mut WspSessionSlot,
     op: &EditOp,

@@ -474,3 +474,75 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   is a JSON bool, not a bit. Root siblings of the two arrays are `edit_count`,
   `unique_weights_edited`, `total_model_params`, `weights_edited_pct` (`Json::from_f64`),
   `per_layer_counts`, and `targets`.
+
+## 9. Inkling 2 / Inkling 2 Loop WSP Probes, Pullback, Multi-Pass Locator & CoW GGUF Export
+
+### 9.1 Ownership Detach & Exclusivity (`wsp::mutate`, `wsp::session_basis`)
+
+- **`detach_mapped_float_wsp_targets(&mut LlamaModel)`:** Detaches editable float targets
+  (`ink.layers[ip].o_proj` when `Linear::Dense`, `ink.layers[ip].moe.down` when `Experts::Dense`,
+  plus dense `model.layers` / Gemma 4 targets when explicitly called) into dedicated `Pooled`
+  buffers (`offset == 0`, `ref_count == 1`, `strong_count == 1`, `!is_mapped_file()`) in a single
+  batched `eval`, leaving `Experts::Gguf` and `Experts::Offloaded` zero-copy `mmap`-ed. Runs
+  before `WeightEditSession::new` so `ModelFingerprint` captures the detached `NodeId`s.
+- **Scoped mapped-file refusal:** On Inkling 2 (`model.inkling2.is_some()`), `check_exclusivity`
+  refuses any target whose `Storage` is still file-mapped (`is_mapped_file()`). Non-Inkling-2
+  models retain the §8.4 `StorageKind::Mapped` (`MAP_PRIVATE`) zero-copy contract.
+- **Per-layer `Experts::Dense` boundary:** `wsp::mutate`, `inkling2::wsp_probe`, and
+  `ModelFingerprint` inspect `Experts::Dense` vs `Experts::Gguf`/`Offloaded` strictly per physical
+  layer (supporting mixed-precision Inkling 2 checkpoints and selective per-layer BF16 upcast).
+
+### 9.2 Static ShortConv Cotangent Pullback (`effective_dir_f64`)
+
+- On Inkling 2 (`model.inkling2.is_some()`), `attn_post_conv` (`AttnOut`) and `ffn_post_conv`
+  (`StandardMoeDown`) apply `y[t, c] = R_dt((cur[t, c] * (1 + tap_last[c]) + past) * rsqrt(k + 1))`.
+- The matched-prefix cotangent pullback runs in pure T0 `f64` with zero FMA, omitting the
+  uniform positive scalar `rsqrt(k + 1)`:
+  1. `g[c] = R_f64(1.0_f64 + f64::from(tap_last[c]))`
+  2. `pulled[c] = R_f64(d_res[c] * g[c])`
+  3. `d_eff = normalize_f64(&pulled)` (`g == 0` contributes `0.0`; `g < 0` flips sign; all-zero
+     or non-finite `pulled` fails closed with `"direction vector must be finite and non-zero"`).
+
+### 9.3 Signed Multi-Pass Locator (`locate_columns_multipass_t0`, `locate_down_proj_columns_looped`)
+
+- When `slots.len() == 1`, `locate_columns_multipass_t0` delegates directly to
+  `locate_columns_differential_t0` on the pulled `d_eff` and returns those exact bits (**0-ULP**,
+  no extra `+ 0.0`).
+- When `slots.len() > 1`, each virtual slot `il` computes its signed differential score
+  `s_il = (d_eff_il^T W[:, col] / ||d_eff_il||_2) * (mean_act_neg_il[col] - mean_act_pos_il[col])`
+  using its own `d_eff_il` and shared physical `W`, accumulates `total = s_0; total += s_i` in
+  strictly ascending `il` order, and retains `total > 0.0 && total.is_finite()` **only after**
+  summing across all passes (allowing opposing-sign passes to cancel before filtering).
+
+### 9.4 48-Slot RAII Probe, 5-Site Exact Pinning & Worst-Slot Router Guard (`inkling2::wsp_probe`)
+
+- Uses thread-local `PROBE_ACTIVE: Cell<bool>` + panic-safe RAII `ProbeStepGuard` / `enter_slot(il, ip)`
+  with zero allocation on normal forward. Cacheless only; validates `query_positions` non-empty,
+  strictly increasing, `< T`; caps staged tap bytes at `<= 512 MiB` before `eval`.
+- Forces `ExecMode::Exact` probe-locally (without mutating `model.exec_mode`) at all 5 sites:
+  `run_layer` `mm = MatmulImpl::Exact`, `fast_sc = false`, `use_fast_rel = false`,
+  `depth_mix_normed` (`msgs` + `output_res_query`), and `logits_from_hidden`.
+- Lazy-slices `query_positions` inside tap hooks (indexed by logical slot `il`, never `.push()`)
+  and evaluates `logits` plus all slot taps in ONE batched `crate::eval(&roots)`:
+  - `--target attention`: pre-`o_proj` `gated_attn` and post-`attn_post_conv` contrast `ffn_inp`.
+  - `--target moe`: per-layer `Experts::Dense` pre-`down` `act` (skipping quantized/offloaded
+    layers) and post-`ffn_post_conv` contrast `ffn_out` (pre-residual-add).
+  - Router guard: captures unbiased `F32` `(idx as u16, w_raw)` before `+ 1e-20`, `route_scale`,
+    and `R_dt`; runs `moe_router_drift_t0` independently per virtual slot `il in 0..N_slot` and
+    enforces thresholds on the **worst virtual slot** (`min_{il} mean_jaccard >= min_jaccard`,
+    `max_{il} mean_tv <= max_tv`, `max_{il} mean_d_js_nats <= max_d_js_nats`) — never averaged
+    across slots.
+- **Looped `o_proj` cascade guidance:** Because core `o_proj` weights run up to 3x per token,
+  chained sequences of 3–5+ edits on looped Inkling 2 `o_proj` should use tighter per-operator KL
+  budgets (`--max-kl <= 0.012`), and CLI `--target attention` defaults `--top-cols` to `24` when
+  omitted on Inkling 2.
+
+### 9.5 APFS CoW Float-Patch GGUF Export (`wsp::gguf_export`)
+
+- `#![forbid(unsafe_code)]`, single-file GGUF only. Clones `base_gguf` via
+  `kernels::metal::sys::clone_file_exclusive` (`CLONE_NOFOLLOW_ANY`) into a staged `.partial` file
+  in `out_gguf`'s parent directory (falling back to an `8 MiB` `create_new | O_NOFOLLOW` streaming
+  copy with a stderr warning ONLY on `errno 1|13|18|22|45|78`), patches only touched float tensor
+  byte spans (`F32`/`F16`/`BF16`, `w.dtype() == src_dt`) via `FileExt::write_all_at`, `sync_all()`,
+  verifies `still_ours()`, and commits via atomic `fs::rename`. Reloaded weights and Exact forward
+  logits match the edited in-memory model **0-ULP** (`to_bits()`).

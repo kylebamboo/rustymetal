@@ -434,7 +434,14 @@ fn wsp_auto_deloop_and_verify_quant_refuse_invalid_flags_before_model_load() {
     assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", ps, "--budget", "10", "--edit-kind", "bogus"], "--edit-kind must be project or scale");
     assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", ps, "--budget", "10", "--target", "bogus"], "--target must be dense|attention|moe|auto");
     assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", ps, "--budget", "10", "--layer-chunk", "0"], "--layer-chunk must be >= 1");
-    assert_refused(&["wsp", "auto-deloop", "--model", MISSING, "--prompts", ps, "--budget", "10"], "not a .gguf file");
+    assert_refused(
+        &["wsp", "auto-deloop", "--model", no_dir, "--prompts", ps, "--budget", "10", "--save-gguf", "out.gguf"],
+        "--save-gguf requires a .gguf --model input",
+    );
+    assert_refused(
+        &["wsp", "auto-deloop", "--model", MISSING, "--prompts", ps, "--budget", "10", "--save-gguf", "out.gguf", "--copy-shards"],
+        "--save-gguf cannot be combined with --save-checkpoint or --copy-shards",
+    );
     assert_refused(&["wsp", "auto-deloop", "--model", no_dir, "--prompts", es, "--budget", "10"], "contains no non-empty lines");
     assert_refused(
         &["wsp", "auto-deloop", "--model", quant_dir.to_str().unwrap(), "--prompts", ps, "--budget", "10"],

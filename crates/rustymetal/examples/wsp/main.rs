@@ -6,26 +6,29 @@
 
 mod apply_edits;
 mod auto_deloop;
+mod common;
 mod edit;
+mod inkling2_driver;
 mod verify_quant;
 
+use common::is_gguf_path;
 use rustymetal::wsp::miner::{LabeledContrastiveSpan, parse_contrastive_spans_jsonl};
 use rustymetal::{Device, Error, Result};
 use std::path::PathBuf;
 
 pub const HELP: &str = "\
 usage:
-  rustymetal wsp auto-deloop --model <dir> --prompts <file> --budget <10|25|50> [options]
-  rustymetal wsp edit --model <dir> --contrastive-spans <jsonl> [options]
-  rustymetal wsp apply-edits --model <src-dir> --edits <edits.json> --out <dir> [options]
+  rustymetal wsp auto-deloop --model <dir|file.gguf> --prompts <file> --budget <10|25|50> [options]
+  rustymetal wsp edit --model <dir|file.gguf> --contrastive-spans <jsonl> [options]
+  rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json> --out <dir|file.gguf> [options]
   rustymetal wsp verify-quant --base-bf16 <dir> --edited-bf16 <dir> --edits <edits.json> --base-gguf <file> --edited-gguf <file>
 
 auto-deloop options:
-  --model <dir>            Dense F32/F16/BF16 safetensors model directory (required)
+  --model <dir|file.gguf>  Float safetensors directory or mixed-float .gguf file (required)
   --prompts <file>         One prompt per non-empty line (required; empty refused)
   --budget <10|25|50>      Hard forward-pass budget: 10, 25, or 50 (required)
-  --top-cols <n>           Top columns per layer/target to edit (default: 64, >= 1)
-  --max-kl <f>             Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0)
+  --top-cols <n>           Top columns per layer/target to edit (default: 24 on Inkling 2 --target attention, 64 otherwise; >= 1)
+  --max-kl <f>             Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0; note: 3-5+ chained edits on looped Inkling 2 o_proj should use --max-kl <= 0.012)
   --edit-kind <k>          Edit operation: project | scale (default: project)
   --target <t>             Target family: dense | attention | moe | auto (default: auto)
   --layer-chunk <n>        Layers tapped per probe pass (default: 2, 1..=num_layers)
@@ -34,16 +37,17 @@ auto-deloop options:
   --seed <u64>             Deterministic seed recorded in edits.json (default: 0)
   --out <dir>              Output directory for edits.json (default: .)
   --save-checkpoint <dir>  Export patched safetensors checkpoint directory
+  --save-gguf <file>       Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)
   --copy-shards            Copy untouched shards instead of symlinking them
   --cpu                    Run on CPU reference stream instead of Metal GPU
 
 edit options:
-  --model <dir>                Dense F32/F16/BF16 safetensors model directory (required)
+  --model <dir|file.gguf>      Float safetensors directory or mixed-float .gguf file (required)
   --contrastive-spans <jsonl>  Token-ID contrastive spans JSONL (required)
   --protect-spans <jsonl>      Optional token-ID spans JSONL to seed protected FFN direction
   --budget <10|25|50>          Hard forward-pass budget: 10, 25, or 50 (default: 25)
-  --top-cols <n>               Top columns per layer/target to edit (default: 64, >= 1)
-  --max-kl <f>                 Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0)
+  --top-cols <n>               Top columns per layer/target to edit (default: 24 on Inkling 2 --target attention, 64 otherwise; >= 1)
+  --max-kl <f>                 Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0; note: 3-5+ chained edits on looped Inkling 2 o_proj should use --max-kl <= 0.012)
   --edit-kind <k>              Edit operation: project | scale (default: project)
   --target <t>                 Target family: dense | attention | moe | auto (default: auto)
   --layer-chunk <n>            Layers tapped per probe pass (default: 2, 1..=num_layers)
@@ -51,16 +55,17 @@ edit options:
   --seed <u64>                 Deterministic seed recorded in edits.json (default: 0)
   --out <dir>                  Output directory for edits.json (default: .)
   --save-checkpoint <dir>      Export patched safetensors checkpoint directory
+  --save-gguf <file>           Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)
   --copy-shards                Copy untouched shards instead of symlinking them
   --cpu                        Run on CPU reference stream instead of Metal GPU
 
 apply-edits options:
-  --model <src-dir>        Source dense F32/F16/BF16 safetensors checkpoint directory (required)
-  --edits <edits.json>     Replayable schema_version 2 edits.json file (required)
-  --out <dir>              Output patched safetensors checkpoint directory (required)
-  --copy-shards            Copy untouched shards instead of symlinking them
-  --low-mem                Cap Metal buffer pool at 256 MiB and flush before streaming export
-  --cpu                    Run on CPU reference stream instead of Metal GPU
+  --model <src-dir|file.gguf>  Source safetensors checkpoint directory or mixed-float .gguf file (required)
+  --edits <edits.json>         Replayable schema_version 2 edits.json file (required)
+  --out <dir|file.gguf>        Output patched safetensors directory or CoW .gguf file (required)
+  --copy-shards                Copy untouched shards instead of symlinking them
+  --low-mem                    Cap Metal buffer pool at 256 MiB and flush before streaming export
+  --cpu                        Run on CPU reference stream instead of Metal GPU
 
 verify-quant options:
   --base-bf16 <dir>        Base BF16/F16/F32 safetensors checkpoint directory (required)
@@ -87,7 +92,7 @@ pub struct AutoDeloopArgs {
     pub model: PathBuf,
     pub prompts: PathBuf,
     pub budget: usize,
-    pub top_cols: usize,
+    pub top_cols: Option<usize>,
     pub max_kl: f64,
     pub edit_kind: EditKind,
     pub target: TargetKind,
@@ -97,6 +102,7 @@ pub struct AutoDeloopArgs {
     pub seed: u64,
     pub out_dir: PathBuf,
     pub save_checkpoint: Option<PathBuf>,
+    pub save_gguf: Option<PathBuf>,
     pub copy_shards: bool,
     pub device: Device,
 }
@@ -108,7 +114,7 @@ pub struct EditArgs {
     pub protect_spans: Option<PathBuf>,
     pub protect_records: Option<Vec<LabeledContrastiveSpan>>,
     pub budget: usize,
-    pub top_cols: usize,
+    pub top_cols: Option<usize>,
     pub max_kl: f64,
     pub edit_kind: EditKind,
     pub target: TargetKind,
@@ -117,6 +123,7 @@ pub struct EditArgs {
     pub seed: u64,
     pub out_dir: PathBuf,
     pub save_checkpoint: Option<PathBuf>,
+    pub save_gguf: Option<PathBuf>,
     pub copy_shards: bool,
     pub device: Device,
 }
@@ -151,7 +158,7 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
     let mut model: Option<PathBuf> = None;
     let mut prompts: Option<PathBuf> = None;
     let mut budget: Option<usize> = None;
-    let mut top_cols: usize = 64;
+    let mut top_cols: Option<usize> = None;
     let mut max_kl: f64 = 0.08;
     let mut edit_kind = EditKind::Project;
     let mut target = TargetKind::Auto;
@@ -161,6 +168,7 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
     let mut seed: u64 = 0;
     let mut out_dir = PathBuf::from(".");
     let mut save_checkpoint: Option<PathBuf> = None;
+    let mut save_gguf: Option<PathBuf> = None;
     let mut copy_shards = false;
     let mut device = Device::Gpu;
 
@@ -191,7 +199,7 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
                 if n == 0 {
                     die_usage("--top-cols must be >= 1, got 0");
                 }
-                top_cols = n;
+                top_cols = Some(n);
             }
             "--max-kl" => {
                 let raw = next_val(&mut it, "--max-kl");
@@ -252,6 +260,9 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
             "--save-checkpoint" => {
                 save_checkpoint = Some(PathBuf::from(next_val(&mut it, "--save-checkpoint")));
             }
+            "--save-gguf" => {
+                save_gguf = Some(PathBuf::from(next_val(&mut it, "--save-gguf")));
+            }
             "--copy-shards" => copy_shards = true,
             "--cpu" => device = Device::Cpu,
             other => die_usage(&format!("unknown option {other:?}")),
@@ -262,9 +273,11 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
     let prompts = prompts.unwrap_or_else(|| die_usage("--prompts is required"));
     let budget = budget.unwrap_or_else(|| die_usage("--budget <10|25|50> is required"));
 
-    // Pre-load checks: refuse GGUF files (WSP requires dense float safetensors) and empty prompts.
-    if model.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
-        die_usage("--model must be a dense float safetensors directory, not a .gguf file");
+    if save_gguf.is_some() && (save_checkpoint.is_some() || copy_shards) {
+        die_usage("--save-gguf cannot be combined with --save-checkpoint or --copy-shards");
+    }
+    if save_gguf.is_some() && !is_gguf_path(&model) {
+        die_usage("--save-gguf requires a .gguf --model input");
     }
     let prompt_text = std::fs::read_to_string(&prompts)
         .unwrap_or_else(|e| die_usage(&format!("failed to read --prompts {}: {e}", prompts.display())));
@@ -286,6 +299,7 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
         seed,
         out_dir,
         save_checkpoint,
+        save_gguf,
         copy_shards,
         device,
     }
@@ -306,7 +320,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let mut contrastive_spans: Option<PathBuf> = None;
     let mut protect_spans: Option<PathBuf> = None;
     let mut budget: usize = 25;
-    let mut top_cols: usize = 64;
+    let mut top_cols: Option<usize> = None;
     let mut max_kl: f64 = 0.08;
     let mut edit_kind = EditKind::Project;
     let mut target = TargetKind::Auto;
@@ -315,6 +329,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let mut seed: u64 = 0;
     let mut out_dir = PathBuf::from(".");
     let mut save_checkpoint: Option<PathBuf> = None;
+    let mut save_gguf: Option<PathBuf> = None;
     let mut copy_shards = false;
     let mut device = Device::Gpu;
 
@@ -350,7 +365,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
                 if n == 0 {
                     die_usage("--top-cols must be >= 1, got 0");
                 }
-                top_cols = n;
+                top_cols = Some(n);
             }
             "--max-kl" => {
                 let raw = next_val(&mut it, "--max-kl");
@@ -405,6 +420,9 @@ fn parse_edit(args: &[String]) -> EditArgs {
             "--save-checkpoint" => {
                 save_checkpoint = Some(PathBuf::from(next_val(&mut it, "--save-checkpoint")));
             }
+            "--save-gguf" => {
+                save_gguf = Some(PathBuf::from(next_val(&mut it, "--save-gguf")));
+            }
             "--copy-shards" => copy_shards = true,
             "--cpu" => device = Device::Cpu,
             other => die_usage(&format!("unknown option {other:?}")),
@@ -414,8 +432,11 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let (Some(model), Some(contrastive_spans)) = (model, contrastive_spans) else {
         die_usage("edit requires --model and --contrastive-spans");
     };
-    if model.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
-        die_usage("--model must be a dense float safetensors directory, not a .gguf file");
+    if save_gguf.is_some() && (save_checkpoint.is_some() || copy_shards) {
+        die_usage("--save-gguf cannot be combined with --save-checkpoint or --copy-shards");
+    }
+    if save_gguf.is_some() && !is_gguf_path(&model) {
+        die_usage("--save-gguf requires a .gguf --model input");
     }
     let contrastive_records = load_spans_or_die("--contrastive-spans", &contrastive_spans);
     let protect_records = protect_spans
@@ -438,6 +459,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
         seed,
         out_dir,
         save_checkpoint,
+        save_gguf,
         copy_shards,
         device,
     }

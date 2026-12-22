@@ -15,8 +15,14 @@ use crate::{Array, BinaryOp, CompareOp, Device, Dtype, Error, MatmulImpl, Result
 
 mod forward;
 mod rel_attn;
+pub mod wsp_probe;
 pub use forward::forward_hidden;
 pub use rel_attn::{REL_SINK_ATTN_MAX_D, try_fast_rel_sink_attention, try_rel_sink_attention};
+pub use wsp_probe::{
+    MAX_PROBE_TAP_BYTES, WorstSlotRouterReport, WspInklingAccum, WspInklingStep, WspProbeTarget,
+    WspSlotAccum, check_inkling2_accum_router_drift, check_inkling2_router_drift_worst_slot,
+    probe_inkling2_step,
+};
 pub(crate) use rel_attn::{
     encode_gpu as encode_rel_sink_gpu, run_cpu as run_rel_sink_cpu, unfused_rel_sink_attention,
 };
@@ -170,6 +176,9 @@ impl Inkling2Moe {
             .try_binary(&w_sum, BinaryOp::Div)?
             .try_binary(&Array::scalar(self.route_scale, dev)?, BinaryOp::Mul)?
             .try_astype(dt)?;
+        if wsp_probe::is_active() {
+            wsp_probe::tap_router(&idx, &w_raw, &w)?;
+        }
 
         let hb = h.try_reshape(&[n_tok, 1, d])?.try_broadcast_to(&[n_tok, self.top_k, d])?;
         let y = if let Experts::Offloaded(h_off) = &self.down {
@@ -194,6 +203,11 @@ impl Inkling2Moe {
                 (ga.try_astype(Dtype::F32)?, ua.try_astype(Dtype::F32)?)
             };
             let act = situ_f32(&gate, &up, self.situ_beta, self.situ_linear_beta)?.try_astype(dt)?;
+            if wsp_probe::is_active()
+                && matches!(&self.down, Experts::Dense { w } if w.dtype().is_float())
+            {
+                wsp_probe::tap_moe_act(&act)?;
+            }
             if down_l.is_none() {
                 self.down.forward_with(&act, &idx, mm)?
             } else {

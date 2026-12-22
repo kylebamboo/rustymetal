@@ -206,8 +206,9 @@ pub(crate) enum PullbackKind {
     StandardMoeDown,
 }
 
-/// Pull residual-stream direction `d_res` back through Gemma 4 post-norm gains (`d_eff = normalize(d ⊙ g)`).
-/// On non-Gemma-4 linear-residual models, returns `normalize_f64(d_res)`.
+/// Pull residual-stream direction `d_res` back through Gemma 4 post-norm gains or Inkling 2
+/// static post-shortconv gains (`d_eff = normalize(d ⊙ g)`).
+/// On linear-residual models, returns `normalize_f64(d_res)`.
 pub(crate) fn effective_dir_f64(
     model: &LlamaModel,
     layer: usize,
@@ -220,6 +221,47 @@ pub(crate) fn effective_dir_f64(
             "direction length {} != hidden_size {d_model}",
             d_res.len()
         )));
+    }
+    if model.gemma4.is_some() && model.inkling2.is_some() {
+        return Err(Error::Internal(
+            "effective_dir_f64: gemma4 and inkling2 both set".into(),
+        ));
+    }
+    if let Some(ink) = &model.inkling2 {
+        let il = ink.layers.get(layer).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "layer {layer} out of range for model with {} layers",
+                ink.layers.len()
+            ))
+        })?;
+        let conv = match kind {
+            PullbackKind::AttnOut => &il.attn_post_conv,
+            PullbackKind::StandardMoeDown => &il.ffn_post_conv,
+            _ => {
+                return Err(Error::InvalidArgument(format!(
+                    "effective_dir_f64: unsupported Inkling 2 target kind {kind:?}"
+                )));
+            }
+        };
+        let Some(tap_arr) = conv.taps.last() else {
+            return Err(Error::InvalidArgument(
+                "effective_dir_f64: Inkling 2 shortconv has no taps".into(),
+            ));
+        };
+        let tap_last = tap_arr.try_astype(Dtype::F32)?.to_vec()?;
+        if tap_last.len() != d_res.len() {
+            return Err(Error::Internal(format!(
+                "effective_dir_f64: Inkling 2 shortconv tap len {} != hidden_size {}",
+                tap_last.len(),
+                d_res.len()
+            )));
+        }
+        let mut pulled = Vec::with_capacity(d_res.len());
+        for (&d, &t) in d_res.iter().zip(&tap_last) {
+            let g = 1.0_f64 + f64::from(t);
+            pulled.push(d * g);
+        }
+        return normalize_f64(&pulled);
     }
     let Some(g4) = &model.gemma4 else {
         return normalize_f64(d_res);
@@ -275,39 +317,61 @@ pub(crate) fn resolve_column_target(
     layer: usize,
     target: ColumnTarget,
 ) -> Result<(&Array, usize, usize, TargetKey, PullbackKind)> {
-    let blk = model.layers.get(layer).ok_or_else(|| {
-        Error::InvalidArgument(format!(
-            "layer {layer} out of range for model with {} layers",
-            model.layers.len()
-        ))
-    })?;
-    let (lin, key, pb) = match target {
-        ColumnTarget::AttnOut => {
-            let Mixer::Attention(a) = &blk.mixer else {
-                return Err(Error::Unsupported(format!(
-                    "layer {layer} is Mixer::Linear (no AttnOut o_proj)"
-                )));
-            };
-            (&a.o, TargetKey::AttnOut(layer), PullbackKind::AttnOut)
-        }
-        ColumnTarget::DenseMlp => {
-            let FeedForward::Dense(mlp) = &blk.mlp else {
+    let (lin, key, pb) = if let Some(ink) = &model.inkling2 {
+        let il = ink.layers.get(layer).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "layer {layer} out of range for model with {} layers",
+                ink.layers.len()
+            ))
+        })?;
+        match target {
+            ColumnTarget::AttnOut => (&il.o_proj, TargetKey::AttnOut(layer), PullbackKind::AttnOut),
+            ColumnTarget::DenseMlp => {
+                return Err(Error::InvalidArgument(
+                    "--target dense refused: Inkling 2 has no FeedForward::Dense layers".into(),
+                ));
+            }
+            ColumnTarget::SharedExpert => {
                 return Err(Error::InvalidArgument(format!(
-                    "layer {layer} is not FeedForward::Dense"
+                    "layer {layer} Inkling 2 has no shared_expert"
                 )));
-            };
-            (&mlp.down, TargetKey::DenseMlp(layer), PullbackKind::DenseMlp)
+            }
         }
-        ColumnTarget::SharedExpert => {
-            let FeedForward::Moe(moe) = &blk.mlp else {
-                return Err(Error::InvalidArgument(format!(
-                    "layer {layer} is not FeedForward::Moe"
-                )));
-            };
-            let sh = moe.shared.as_ref().ok_or_else(|| {
-                Error::InvalidArgument(format!("layer {layer} MoE has no shared_expert"))
-            })?;
-            (&sh.mlp.down, TargetKey::SharedExpert(layer), PullbackKind::SharedExpert)
+    } else {
+        let blk = model.layers.get(layer).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "layer {layer} out of range for model with {} layers",
+                model.layers.len()
+            ))
+        })?;
+        match target {
+            ColumnTarget::AttnOut => {
+                let Mixer::Attention(a) = &blk.mixer else {
+                    return Err(Error::Unsupported(format!(
+                        "layer {layer} is Mixer::Linear (no AttnOut o_proj)"
+                    )));
+                };
+                (&a.o, TargetKey::AttnOut(layer), PullbackKind::AttnOut)
+            }
+            ColumnTarget::DenseMlp => {
+                let FeedForward::Dense(mlp) = &blk.mlp else {
+                    return Err(Error::InvalidArgument(format!(
+                        "layer {layer} is not FeedForward::Dense"
+                    )));
+                };
+                (&mlp.down, TargetKey::DenseMlp(layer), PullbackKind::DenseMlp)
+            }
+            ColumnTarget::SharedExpert => {
+                let FeedForward::Moe(moe) = &blk.mlp else {
+                    return Err(Error::InvalidArgument(format!(
+                        "layer {layer} is not FeedForward::Moe"
+                    )));
+                };
+                let sh = moe.shared.as_ref().ok_or_else(|| {
+                    Error::InvalidArgument(format!("layer {layer} MoE has no shared_expert"))
+                })?;
+                (&sh.mlp.down, TargetKey::SharedExpert(layer), PullbackKind::SharedExpert)
+            }
         }
     };
     let Linear::Dense { w, .. } = lin else {
@@ -333,18 +397,33 @@ pub(crate) fn resolve_expert_target(
 ) -> Result<(&Array, usize, usize, usize, TargetKey, PullbackKind)> {
     let (ex, key, pb) = match target {
         ExpertTarget::MoeDown => {
-            let blk = model.layers.get(layer).ok_or_else(|| {
-                Error::InvalidArgument(format!(
-                    "layer {layer} out of range for model with {} layers",
-                    model.layers.len()
-                ))
-            })?;
-            let FeedForward::Moe(moe) = &blk.mlp else {
-                return Err(Error::InvalidArgument(format!(
-                    "layer {layer} is not FeedForward::Moe"
-                )));
-            };
-            (&moe.down, TargetKey::MoeDown(layer, expert), PullbackKind::StandardMoeDown)
+            if let Some(ink) = &model.inkling2 {
+                let il = ink.layers.get(layer).ok_or_else(|| {
+                    Error::InvalidArgument(format!(
+                        "layer {layer} out of range for model with {} layers",
+                        ink.layers.len()
+                    ))
+                })?;
+                if !matches!(&il.moe.down, Experts::Dense { .. }) {
+                    return Err(Error::Unsupported(format!(
+                        "inkling2 wsp probe: --target moe requires dense float ffn_down_exps (layer {layer} is quantized or offloaded)"
+                    )));
+                }
+                (&il.moe.down, TargetKey::MoeDown(layer, expert), PullbackKind::StandardMoeDown)
+            } else {
+                let blk = model.layers.get(layer).ok_or_else(|| {
+                    Error::InvalidArgument(format!(
+                        "layer {layer} out of range for model with {} layers",
+                        model.layers.len()
+                    ))
+                })?;
+                let FeedForward::Moe(moe) = &blk.mlp else {
+                    return Err(Error::InvalidArgument(format!(
+                        "layer {layer} is not FeedForward::Moe"
+                    )));
+                };
+                (&moe.down, TargetKey::MoeDown(layer, expert), PullbackKind::StandardMoeDown)
+            }
         }
         ExpertTarget::Gemma4MoeDown => {
             let g4 = model.gemma4.as_ref().ok_or_else(|| {

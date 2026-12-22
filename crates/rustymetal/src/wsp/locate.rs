@@ -243,16 +243,25 @@ pub fn locate_attention_heads(
     top_k: usize,
 ) -> Result<Vec<HeadScore>> {
     check_wsp_supported(model)?;
-    let blk = model.layers.get(layer).ok_or_else(|| {
-        Error::InvalidArgument(format!(
-            "layer {layer} out of range for model with {} layers",
-            model.layers.len()
-        ))
-    })?;
-    if !matches!(blk.mixer, Mixer::Attention(_)) {
-        return Err(Error::Unsupported(format!(
-            "locate_attention_heads: layer {layer} is Mixer::Linear (no attention heads)"
-        )));
+    if let Some(ink) = &model.inkling2 {
+        if layer >= ink.layers.len() {
+            return Err(Error::InvalidArgument(format!(
+                "layer {layer} out of range for model with {} layers",
+                ink.layers.len()
+            )));
+        }
+    } else {
+        let blk = model.layers.get(layer).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "layer {layer} out of range for model with {} layers",
+                model.layers.len()
+            ))
+        })?;
+        if !matches!(blk.mixer, Mixer::Attention(_)) {
+            return Err(Error::Unsupported(format!(
+                "locate_attention_heads: layer {layer} is Mixer::Linear (no attention heads)"
+            )));
+        }
     }
     let num_heads = model.config.num_heads;
     let hd = match &model.gemma4 {
@@ -485,6 +494,220 @@ pub fn locate_moe_expert_columns(
             top_k,
         )?;
         for (col, score) in scored {
+            all_pos.push(ColumnScore { layer, expert: Some(e), col, score });
+        }
+    }
+    all_pos.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| (a.layer, a.expert, a.col).cmp(&(b.layer, b.expert, b.col)))
+    });
+    all_pos.truncate(top_k);
+    Ok(all_pos)
+}
+
+/// Per-virtual-slot pulled direction and differential activation means for
+/// [`locate_columns_multipass_t0`].
+#[derive(Clone, Copy, Debug)]
+pub struct PassSlotInput<'a> {
+    pub slot_il: usize,
+    pub d_eff: &'a [f64],
+    pub mean_act_neg: &'a [f64],
+    pub mean_act_pos: &'a [f64],
+}
+
+/// Signed multi-pass T0 `f64` differential column locator (`docs/FP_CONTRACT_WSP.md` §9.3).
+///
+/// - When `slots.len() == 1`, delegates directly to [`locate_columns_differential_t0`] and returns
+///   those exact bits (`0-ULP`, zero extra `+ 0.0`).
+/// - When `slots.len() > 1`, computes each pass's signed score
+///   `(d_eff_il^T W[:, col] / ||d_eff_il||_2) * (mean_act_neg_il[col] - mean_act_pos_il[col])`,
+///   sums in strictly ascending `slot_il` order (`total = s0; total += si`), and filters
+///   `total > 0.0 && total.is_finite()` **only after** summing across all passes.
+pub fn locate_columns_multipass_t0(
+    w_down: &[f32],
+    d_model: usize,
+    d_ff: usize,
+    slots: &[PassSlotInput<'_>],
+    top_k: usize,
+) -> Result<Vec<(usize, f64)>> {
+    if slots.is_empty() {
+        return Err(Error::InvalidArgument(
+            "locate_columns_multipass_t0: slots must be non-empty".into(),
+        ));
+    }
+    if slots.len() == 1 {
+        let s = slots[0];
+        return locate_columns_differential_t0(
+            w_down,
+            d_model,
+            d_ff,
+            s.d_eff,
+            s.mean_act_neg,
+            s.mean_act_pos,
+            top_k,
+        );
+    }
+    if w_down.len() != d_model.saturating_mul(d_ff) {
+        return Err(Error::InvalidArgument(format!(
+            "locate_columns_multipass_t0: w_down len {} != {d_model} * {d_ff}",
+            w_down.len()
+        )));
+    }
+    for s in slots {
+        if s.d_eff.len() != d_model {
+            return Err(Error::InvalidArgument(format!(
+                "locate_columns_multipass_t0: slot {} d_eff len {} != {d_model}",
+                s.slot_il,
+                s.d_eff.len()
+            )));
+        }
+        if s.mean_act_neg.len() != d_ff || s.mean_act_pos.len() != d_ff {
+            return Err(Error::InvalidArgument(format!(
+                "locate_columns_multipass_t0: slot {} activation mean len ({}, {}) != {d_ff}",
+                s.slot_il,
+                s.mean_act_neg.len(),
+                s.mean_act_pos.len()
+            )));
+        }
+    }
+    if top_k == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut ordered: Vec<usize> = (0..slots.len()).collect();
+    ordered.sort_by_key(|&i| (slots[i].slot_il, i));
+    let norms: Vec<f64> = ordered.iter().map(|&i| norm_f64(slots[i].d_eff)).collect();
+
+    let mut pos_scores = Vec::new();
+    for col in 0..d_ff {
+        let mut total = 0.0_f64;
+        for (ord_k, &slot_idx) in ordered.iter().enumerate() {
+            let s = slots[slot_idx];
+            let d_norm = norms[ord_k];
+            let pass_score = if !d_norm.is_finite() {
+                f64::NAN
+            } else if d_norm == 0.0 {
+                0.0_f64
+            } else {
+                let mut dot = 0.0_f64;
+                for row in 0..d_model {
+                    dot += s.d_eff[row] * f64::from(w_down[row * d_ff + col]);
+                }
+                let proj = dot / d_norm;
+                let delta_a = s.mean_act_neg[col] - s.mean_act_pos[col];
+                proj * delta_a
+            };
+            if ord_k == 0 {
+                total = pass_score;
+            } else {
+                total += pass_score;
+            }
+        }
+        if total > 0.0 && total.is_finite() {
+            pos_scores.push((col, total));
+        }
+    }
+    pos_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pos_scores.truncate(top_k);
+    Ok(pos_scores)
+}
+
+/// Per-virtual-slot residual contrast and unconditional MoE activation means (`[E][I_e]`) for
+/// [`locate_moe_expert_columns_looped`].
+#[derive(Clone, Copy, Debug)]
+pub struct MoePassSlotInput<'a> {
+    pub slot_il: usize,
+    pub d_res: &'a [f64],
+    pub mean_act_neg: &'a [Vec<f64>],
+    pub mean_act_pos: &'a [Vec<f64>],
+}
+
+/// Multi-pass wrapper around [`locate_columns_multipass_t0`] for a 2-D dense projection at
+/// physical `layer` (`AttnOut`, `DenseMlp`, or `SharedExpert`), pulling each virtual slot's
+/// residual contrast `d_eff` (= raw `d_res_il`) through [`effective_dir_f64`] before scoring.
+pub fn locate_down_proj_columns_looped(
+    model: &LlamaModel,
+    layer: usize,
+    target: ColumnTarget,
+    slots: &[PassSlotInput<'_>],
+    top_k: usize,
+) -> Result<Vec<ColumnScore>> {
+    check_wsp_supported(model)?;
+    if slots.is_empty() {
+        return Err(Error::InvalidArgument(
+            "locate_down_proj_columns_looped: slots must be non-empty".into(),
+        ));
+    }
+    let (w, d_model, d_ff, _, pb) = resolve_column_target(model, layer, target)?;
+    let mut pulled = Vec::with_capacity(slots.len());
+    for s in slots {
+        pulled.push(effective_dir_f64(model, layer, pb, s.d_eff)?);
+    }
+    let w_f32 = read_matrix_f32_slice(w, 0, d_model, d_ff)?;
+    let inputs: Vec<PassSlotInput<'_>> = slots
+        .iter()
+        .zip(&pulled)
+        .map(|(s, d_eff)| PassSlotInput {
+            slot_il: s.slot_il,
+            d_eff,
+            mean_act_neg: s.mean_act_neg,
+            mean_act_pos: s.mean_act_pos,
+        })
+        .collect();
+    let scored = locate_columns_multipass_t0(&w_f32, d_model, d_ff, &inputs, top_k)?;
+    Ok(scored
+        .into_iter()
+        .map(|(col, score)| ColumnScore { layer, expert: None, col, score })
+        .collect())
+}
+
+/// Multi-pass MoE expert column locator for looped Inkling 2 `Experts::Dense` layers, streaming
+/// 1 expert `[D, I_e]` at a time and scoring across virtual slots via [`locate_columns_multipass_t0`].
+pub fn locate_moe_expert_columns_looped(
+    model: &LlamaModel,
+    layer: usize,
+    target: ExpertTarget,
+    slots: &[MoePassSlotInput<'_>],
+    top_k: usize,
+) -> Result<Vec<ColumnScore>> {
+    check_wsp_supported(model)?;
+    if slots.is_empty() {
+        return Err(Error::InvalidArgument(
+            "locate_moe_expert_columns_looped: slots must be non-empty".into(),
+        ));
+    }
+    let (w, num_e, d_model, d_ff, _, pb) = resolve_expert_target(model, layer, target, 0)?;
+    let mut pulled = Vec::with_capacity(slots.len());
+    for s in slots {
+        if s.mean_act_neg.len() != num_e || s.mean_act_pos.len() != num_e {
+            return Err(Error::InvalidArgument(format!(
+                "locate_moe_expert_columns_looped: slot {} expert count ({}, {}) != {num_e}",
+                s.slot_il,
+                s.mean_act_neg.len(),
+                s.mean_act_pos.len()
+            )));
+        }
+        pulled.push(effective_dir_f64(model, layer, pb, s.d_res)?);
+    }
+    if top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let mut all_pos = Vec::new();
+    let expert_stride = d_model * d_ff;
+    for e in 0..num_e {
+        let w_e = read_matrix_f32_slice(w, e * expert_stride, d_model, d_ff)?;
+        let inputs: Vec<PassSlotInput<'_>> = slots
+            .iter()
+            .zip(&pulled)
+            .map(|(s, d_eff)| PassSlotInput {
+                slot_il: s.slot_il,
+                d_eff,
+                mean_act_neg: &s.mean_act_neg[e],
+                mean_act_pos: &s.mean_act_pos[e],
+            })
+            .collect();
+        for (col, score) in locate_columns_multipass_t0(&w_e, d_model, d_ff, &inputs, top_k)? {
             all_pos.push(ColumnScore { layer, expert: Some(e), col, score });
         }
     }

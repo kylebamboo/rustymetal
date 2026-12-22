@@ -13,6 +13,11 @@ use kernels::{Layout2, MAX_DIMS, THREADGROUP};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+pub(crate) use super::detach::{count_model_params, has_any_offloaded_moe};
+pub use super::detach::{
+    detach_mapped_float_wsp_targets, has_any_float_moe_target, has_any_float_wsp_target,
+};
+
 /// Stored raw bit pattern of one matrix column (`rows` elements), used for zero-arithmetic
 /// bit-exact snapshot/rollback (`-0.0`, subnormals, and NaN payloads preserved verbatim).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,9 +28,10 @@ pub(crate) enum RawColumnBits {
 
 /// Fail-closed architecture gate for WSP weight editing (`docs/FP_CONTRACT_WSP.md`).
 ///
-/// Allows Dense (`F32`/`F16`/`BF16`), `FeedForward::Moe` (`Experts::Dense`), and Gemma 4
-/// (31B Dense + 26B-A4B parallel Dense + `Gemma4MoeBranch`). Refuses adapters, steering hooks,
-/// `--f32-residual`, and unsupported architectures.
+/// Allows Dense (`F32`/`F16`/`BF16`), `FeedForward::Moe` (`Experts::Dense`), Gemma 4
+/// (31B Dense + 26B-A4B parallel Dense + `Gemma4MoeBranch`), and Inkling 2 / Inkling 2 Loop
+/// with at least one float target tensor. Refuses adapters, steering hooks, `--f32-residual`,
+/// all-quantized models, and unsupported architectures.
 pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
     if model.adapter.is_some() {
         return Err(Error::Unsupported(
@@ -52,8 +58,6 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
         Some("Nanbeige")
     } else if model.qwen4.is_some() {
         Some("Qwen4")
-    } else if model.inkling2.is_some() {
-        Some("Inkling 2")
     } else if model.muse.is_some() {
         Some("Muse")
     } else if model.gpt_oss.is_some() {
@@ -75,11 +79,18 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
             "Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)".into(),
         ));
     }
+    if !has_any_float_wsp_target(model) && !has_any_offloaded_moe(model) {
+        return Err(Error::Unsupported(
+            "WSP requires at least one float F32/F16/BF16 target tensor; all-quantized GGUF models are not supported".into(),
+        ));
+    }
     Ok(())
 }
 
 /// Pre-mutation ownership proof: verifies `w` is a materialized, row-major float `Array` with
 /// `ref_count() == 1` whose underlying `Arc<Storage>` is not shared outside `model`.
+/// On Inkling 2 (`model.inkling2.is_some()`), also refuses file-mapped storage until
+/// [`detach_mapped_float_wsp_targets`] has been called.
 pub(crate) fn check_exclusivity(model: &LlamaModel, w: &Array) -> Result<Arc<Storage>> {
     if !w.dtype().is_float() {
         return Err(Error::Unsupported(format!(
@@ -101,11 +112,20 @@ pub(crate) fn check_exclusivity(model: &LlamaModel, w: &Array) -> Result<Arc<Sto
     let target_storage = w.storage().ok_or_else(|| {
         Error::Unsupported("WSP in-place edit requires a materialized (State::Ready) weight".into())
     })?;
+    if model.inkling2.is_some() && target_storage.is_mapped_file() {
+        return Err(Error::Unsupported(
+            "WSP in-place edit refused: weight Storage is file-mapped (call detach_mapped_float_wsp_targets before WeightEditSession::new)".into(),
+        ));
+    }
 
     // Count distinct Ready nodes inside `model` that hold a reference to `target_storage`.
     let mut seen_nodes = HashSet::new();
     let mut internal_refs = 0usize;
     let mut stack = crate::lora::base_arrays(model);
+    if let Some(ink) = &model.inkling2 {
+        stack.push(ink.unit_d.clone());
+        stack.push(ink.unit_hd.clone());
+    }
     if let Some(g4) = &model.gemma4 {
         for gl in &g4.layers {
             for zc in gl
@@ -152,18 +172,6 @@ pub(crate) fn check_exclusivity(model: &LlamaModel, w: &Array) -> Result<Arc<Sto
         )));
     }
     Ok(target_storage)
-}
-
-/// Count total distinct weight elements across `model` (deduplicated by `Node` identity).
-pub(crate) fn count_model_params(model: &LlamaModel) -> u64 {
-    let mut seen = HashSet::new();
-    let mut total = 0u64;
-    for a in crate::lora::base_arrays(model) {
-        if seen.insert(a.ptr_id()) {
-            total = total.saturating_add(a.size() as u64);
-        }
-    }
-    total
 }
 
 /// Read raw stored bits of column `col` (`rows` elements at `w.offset() + expert_base + r * in_features + col`).
