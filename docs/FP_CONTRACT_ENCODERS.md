@@ -51,7 +51,7 @@ Part of [FP_CONTRACT.md](FP_CONTRACT.md) and extends [FP_CONTRACT_BERT.md](FP_CO
 
 - Connections queue (at most `4 x workers`) for a fixed pool of HTTP workers (`4 x --slots`, 8 to 32); beyond the queue a connection gets `503 server_busy`. One model thread runs every forward.
 - Per request: at most 2048 inputs and 300,000 tokens (`413 request_too_large`). Each forward may materialise at most 8 GiB of attention scores (`2B + 1` `F32` `[H, T, T]` tensors on the unfused path: Jina-v2 and T5 always, the others for ragged batches); a request over it runs as contiguous micro-batches, and an input that cannot fit alone is refused with `413`. `serve_encoder_with_limits` takes other bounds (`EncoderLimits`).
-- Decoder-only options are refused at startup rather than ignored: `--lora`, `--mtp`, `--slot-save-path`, `--cache-disk`, `--context-shift`, KV-cache options, and in the CLI `--draft-model`, `--control-vector`, `--f32-residual`, `--attn flash`.
+- Decoder-only options are refused at startup rather than ignored: `--lora`, `--mtp`, `--slot-save-path`, `--cache-disk`, `--context-shift`, `--rewind-*`, KV-cache options, and in the CLI `--draft-model`, `--control-vector`, `--f32-residual`, `--attn flash`.
 
 ## 8. Evidence
 
