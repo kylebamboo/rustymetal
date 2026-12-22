@@ -260,7 +260,9 @@ pub fn inspect_gguf_header_only(path: &Path, facts: &preflight::Facts) -> LocalM
     }
 }
 
-fn is_safetensors_model_dir(dir: &Path) -> bool {
+/// True when `dir` looks like a Hugging Face safetensors checkpoint (`config.json` plus a
+/// safetensors payload or index file).
+pub fn is_safetensors_model_dir(dir: &Path) -> bool {
     dir.join("config.json").is_file()
         && (dir.join("model.safetensors").is_file()
             || dir.join("model.safetensors.index.json").is_file())

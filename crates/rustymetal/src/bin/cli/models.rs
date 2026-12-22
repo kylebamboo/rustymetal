@@ -279,7 +279,7 @@ pub fn resolve_local_model(
         if meta.is_file() && direct.extension().and_then(|s| s.to_str()) == Some("gguf") {
             return Some(doctor::inspect_gguf_header_only(direct, facts));
         }
-        if meta.is_dir() {
+        if meta.is_dir() && doctor::is_safetensors_model_dir(direct) {
             return Some(doctor::inspect_safetensors_dir(direct, facts));
         }
     }
@@ -307,16 +307,24 @@ pub fn remove_local_model(path: &Path) -> Result<Vec<PathBuf>, CurlError> {
         )));
     }
     if meta.is_dir() {
+        if !doctor::is_safetensors_model_dir(path) {
+            return Err(CurlError::Refused(format!(
+                "models rm: REFUSED: unsafe path or symlink at '{}'",
+                path.display()
+            )));
+        }
         fs::remove_dir_all(path).map_err(|e| {
             CurlError::Runtime(format!("models rm: cannot remove {}: {e}", path.display()))
         })?;
         return Ok(vec![path.to_path_buf()]);
     }
+    const MAX_SPLIT_SHARDS: u32 = 1024;
     let mut targets = vec![path.to_path_buf()];
     if let Some(fname) = path.file_name().and_then(|s| s.to_str())
         && let Some(stem) = fname.strip_suffix(".gguf")
         && let Some(idx) = stem.rfind("-00001-of-")
         && let Ok(total) = stem[idx + "-00001-of-".len()..].parse::<u32>()
+        && (2..=MAX_SPLIT_SHARDS).contains(&total)
     {
         let prefix = &stem[..idx];
         for i in 2..=total {
