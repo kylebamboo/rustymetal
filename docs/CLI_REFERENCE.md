@@ -381,7 +381,7 @@ rustymetal prune width-ridge --input <gguf|hf-dir> --output <out> --calib <file.
 # 2. Prune dense MLP intermediate width by 20% with bounded Metal pool & peak-memory tracing
 rustymetal prune width-ridge --input <gguf|hf-dir> --output <out> --calib <file.txt> \
   (--keep-d-ff N | --prune-ratio F) [--lambda0 0.05] [--token-weight none|post-norm] \
-  [--low-mem] [--threads N] [--trace-peak-mem] [--dry-run] [--cpu]
+  [--low-mem] [--threads N] [--trace-peak-mem] [--dry-run] [--skip-preflight] [--cpu]
 ```
 
 | Parameter | Default | Accepted Values | Guidance |
@@ -397,6 +397,7 @@ rustymetal prune width-ridge --input <gguf|hf-dir> --output <out> --calib <file.
 | `--threads <N>` | Available CPUs | `usize >= 1` | Worker threads for T0 `PackedTileCholesky` factorization and multi-RHS solve (`0-ULP` identical across all `N >= 1`). |
 | `--trace-peak-mem` | Off | Flag | Samples `MTLDevice::currentAllocatedSize` and `vm_statistics` via `PeakMemTracer` and prints summary on `stderr`. |
 | `--dry-run` | Off | Flag | Validates headers and target width, prints `{"keep":new_d_ff,"dropped":d_ff-new_d_ff,"layers":n}`, and writes nothing. |
+| `--skip-preflight` | Off | Flag | Continue past a preflight peak-memory refusal (`E3.14` strip-buffer allocation ceiling remains enforced). |
 | `--cpu` | Off (`Gpu`) | Flag | Runs T2 forward/Gram on the pure-Rust CPU reference stream (`0-ULP` identical output to `Gpu`). |
 
 ```rust

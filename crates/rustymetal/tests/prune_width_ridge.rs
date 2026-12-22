@@ -24,10 +24,11 @@ use rustymetal::prune::reap_collect::filter_valid_calibration_tokens;
 use rustymetal::prune::reap_slice::IMATRIX_INVALIDATION_WARNING;
 use rustymetal::prune::safetensors_stream::StreamReader;
 use rustymetal::prune::width_ridge::{
-    WidthRidgeOptions, WidthTarget, check_model_exact_contract, map_cholesky_damping_err,
-    map_cholesky_factorize_err, resolve_target_width, select_gram_strip_rows,
-    select_saliency_columns_t0, validate_calibration_token_floor, validate_pre_load_options,
-    width_ridge_dry_run_path, width_ridge_path,
+    WidthRidgeOptions, WidthTarget, auto_gram_strip_budget_bytes, check_model_exact_contract,
+    map_cholesky_damping_err, map_cholesky_factorize_err, pass2_fixed_scratch_bytes,
+    resolve_target_width, select_gram_strip_rows, select_saliency_columns_t0,
+    validate_calibration_token_floor, validate_pre_load_options, width_ridge_dry_run_path,
+    width_ridge_path,
 };
 use rustymetal::prune_ridge::{
     CholeskyError, NB, PackedTileCholesky, accumulate_delta_ridge_microbatch_f32_to_f64,
@@ -390,6 +391,12 @@ fn width_ridge_refusals_e3_1_to_e3_15_strip_note_sigbus_and_dry_run() {
         select_gram_strip_rows(256, 64 * 256 * 4 - 1).unwrap_err(),
         Error::Unsupported("width-ridge: strip buffer [64, 256] f32 exceeds device allocation limit".into())
     );
+    // 31B Pass-2 buffer accounting: `3*B*old_d_ff*4 + B*d_model*4 + d_model*(old_d_ff-keep)*4` (pruned terms 0 when keep==old),
+    // and concurrent `g_strip + rs` (`67 MiB + 21 MiB = 88 MiB` at strip=1024) halves 80 MiB headroom to strip=512 (kept at 1024 when keep==old).
+    assert_eq!(pass2_fixed_scratch_bytes(512, 5376, 21504, 17152), 3 * 512 * 21504 * 4 + 512 * 5376 * 4 + 5376 * 4352 * 4);
+    assert_eq!(pass2_fixed_scratch_bytes(512, 5376, 21504, 21504), 3 * 512 * 21504 * 4);
+    assert_eq!(select_gram_strip_rows(17152, auto_gram_strip_budget_bytes(Some(80 << 20), 16 << 30, 5376, 21504, 17152)).unwrap().0, 512);
+    assert_eq!(select_gram_strip_rows(21504, auto_gram_strip_budget_bytes(Some(86 << 20), 16 << 30, 5376, 21504, 21504)).unwrap().0, 1024);
 
     assert_eq!(
         map_cholesky_factorize_err(CholeskyError::NotPositiveDefinite { index: 129, diag: -0.25 }, 3),

@@ -383,6 +383,63 @@ pub fn width_ridge_dry_run_path(
     })
 }
 
+/// Exact concurrent fixed (strip-independent) Pass-2 GPU graph buffer footprint in bytes for one
+/// microbatch of `b_tok` tokens (`docs/FP_CONTRACT_PRUNE.md` §5.2):
+/// - Always live: `z_w` (`[B, old_d_ff] f32`) + `z_wt` (`[old_d_ff, B] f32`) + `z_st` (`[keep_dim, B] f32`).
+/// - Live iff `keep_dim < old_d_ff`: `z_pt` (`[old_d_ff - keep_dim, B] f32`) + `rt` (`[B, d_model] f32`)
+///   + `w_old_p_arr` (`[d_model, old_d_ff - keep_dim] f32`).
+pub fn pass2_fixed_scratch_bytes(
+    b_tok: usize,
+    d_model: usize,
+    old_d_ff: usize,
+    keep_dim: usize,
+) -> u64 {
+    let b = b_tok as u64;
+    let dm = d_model as u64;
+    let old_ff = old_d_ff as u64;
+    let keep_ff = keep_dim as u64;
+    let base_z = b
+        .saturating_mul(old_ff.saturating_mul(2).saturating_add(keep_ff))
+        .saturating_mul(4);
+    if keep_dim < old_d_ff {
+        let n_p = (old_d_ff - keep_dim) as u64;
+        let z_pt = b.saturating_mul(n_p).saturating_mul(4);
+        let rt = b.saturating_mul(dm).saturating_mul(4);
+        let w_old_p = dm.saturating_mul(n_p).saturating_mul(4);
+        base_z.saturating_add(z_pt).saturating_add(rt).saturating_add(w_old_p)
+    } else {
+        base_z
+    }
+}
+
+/// Convert remaining Pass-2 memory headroom (`lim - fixed`, where both `g_strip` `[strip, keep_dim]`
+/// and, when `keep_dim < old_d_ff`, `rs` `[strip, d_model]` are simultaneously live in
+/// `eval(&[&g_strip, &rs])`) and `max_buf` into an equivalent `[strip, keep_dim] f32` byte budget
+/// for [`select_gram_strip_rows`].
+pub fn auto_gram_strip_budget_bytes(
+    avail_after_fixed: Option<u64>,
+    max_buf: u64,
+    d_model: usize,
+    old_d_ff: usize,
+    keep_dim: usize,
+) -> u64 {
+    let rs_cols = if keep_dim < old_d_ff { d_model as u64 } else { 0 };
+    let g_row_bytes = (keep_dim as u64).saturating_mul(4);
+    let per_strip_row_bytes = (keep_dim as u64).saturating_add(rs_cols).saturating_mul(4);
+    let max_buf_for_g = if rs_cols > 0 {
+        max_buf.min((max_buf / (rs_cols * 4)).saturating_mul(g_row_bytes))
+    } else {
+        max_buf
+    };
+    match avail_after_fixed {
+        Some(avail) => {
+            let max_rows = avail / per_strip_row_bytes.max(1);
+            max_rows.saturating_mul(g_row_bytes).min(max_buf_for_g)
+        }
+        None => max_buf_for_g,
+    }
+}
+
 fn compute_preflight_and_strip(
     input: &Path,
     device: Device,
@@ -409,33 +466,37 @@ fn compute_preflight_and_strip(
     let rhs_bytes = (d_model as u64).saturating_mul(keep_dim as u64).saturating_mul(8);
     let solver_host_bytes = h_l_bytes.saturating_add(g_ss_bytes).saturating_add(rhs_bytes);
 
-    // Phase-A style resident base estimate (for `--low-mem` progressive layer drop, at most the
-    // mapped weight footprint + pool cap + B=512 GPU microbatch scratch).
-    let raw_weights = preflight::estimate_weight_bytes(input).unwrap_or(0);
+    // Phase-A resident weight estimate + pool cap + all concurrent Pass-2 microbatch buffers.
+    let raw_weights = preflight::estimate_weight_bytes(input)?;
     let base_weight_bytes = raw_weights.saturating_mul(preflight::weight_multiplier());
     let pool_bytes = crate::alloc::max_cached_bytes() as u64;
-    let b_tok = (n_eff.min(MICROBATCH_TOKENS)) as u64;
-    let z_scratch = b_tok.saturating_mul(old_d_ff as u64).saturating_mul(4 * 2);
-
-    // Determine the strip buffer budget before allocating H_l / G_SS / RHS.
-    let auto_strip_budget = match facts.effective_wired_limit().or(facts.physical_memory) {
-        Some(lim) => {
-            let fixed = base_weight_bytes
-                .saturating_add(solver_host_bytes)
-                .saturating_add(pool_bytes)
-                .saturating_add(z_scratch);
-            lim.saturating_sub(fixed).min(max_buf)
-        }
-        None => max_buf,
+    let b_tok = n_eff.min(MICROBATCH_TOKENS);
+    let pass2_fixed_scratch = pass2_fixed_scratch_bytes(b_tok, d_model, old_d_ff, keep_dim);
+    let fixed = base_weight_bytes
+        .saturating_add(solver_host_bytes)
+        .saturating_add(pool_bytes)
+        .saturating_add(pass2_fixed_scratch);
+    let avail_after_fixed = facts
+        .effective_wired_limit()
+        .or(facts.physical_memory)
+        .map(|lim| lim.saturating_sub(fixed));
+    let auto_strip_budget =
+        auto_gram_strip_budget_bytes(avail_after_fixed, max_buf, d_model, old_d_ff, keep_dim);
+    let strip_budget = match opts.gram_strip_budget_bytes {
+        Some(override_bytes) => override_bytes.min(max_buf),
+        None => auto_strip_budget,
     };
-    let strip_budget = opts.gram_strip_budget_bytes.unwrap_or(auto_strip_budget).min(max_buf);
     let (strip_rows, note) = select_gram_strip_rows(keep_dim, strip_budget)?;
 
-    let strip_bytes = (strip_rows as u64).saturating_mul(keep_dim as u64).saturating_mul(4);
+    let rs_cols = if keep_dim < old_d_ff { d_model as u64 } else { 0 };
+    let g_strip_bytes = (strip_rows as u64).saturating_mul(keep_dim as u64).saturating_mul(4);
+    let rs_strip_bytes = (strip_rows as u64).saturating_mul(rs_cols).saturating_mul(4);
     let need = Need {
         base_weight_bytes,
         trainable_state_bytes: solver_host_bytes,
-        activation_bytes: z_scratch.saturating_add(strip_bytes),
+        activation_bytes: pass2_fixed_scratch
+            .saturating_add(g_strip_bytes)
+            .saturating_add(rs_strip_bytes),
         pool_bytes,
     };
     preflight::run_with_facts(&need, &facts, opts.skip_preflight, false)?;

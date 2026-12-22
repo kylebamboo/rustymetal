@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![allow(unused_variables, clippy::needless_range_loop)]
+#![allow(unused_variables)]
 use reference::ops::sqrt_f64;
 use rustymetal::prune_ridge::{
     accumulate_delta_ridge_microbatch_f32_to_f64, CholeskyError, PackedTileCholesky, NB,
