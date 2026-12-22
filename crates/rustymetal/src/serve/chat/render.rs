@@ -235,6 +235,7 @@ impl ChatRenderConfig {
             );
             return self.render_and_encode(tok, tmpl, &json_msgs, &flat, None, Some(root), disable_thinking);
         }
+        let raw_json_msgs = crate::serve::tools::lfm2::maybe_inline_calls(family, raw_json_msgs);
         let tools_val = if active_tools {
             Some(tools_to_jinja_value(root.get("tools"), tool_defs))
         } else {
@@ -303,6 +304,7 @@ impl ChatRenderConfig {
             };
             return self.render_and_encode(tok, tmpl, &json_msgs, &flat, None, Some(root), disable_thinking);
         }
+        let json_msgs = crate::serve::tools::lfm2::maybe_inline_calls(family, json_msgs);
         let tools_val = if active_tools {
             Some(tools_to_jinja_value(None, tool_defs))
         } else {

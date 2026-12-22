@@ -12,7 +12,7 @@
 //!
 //! A call region that does not parse is returned as content.
 
-use super::format::{ATEM_OPEN, DS_CALLS_BEGIN, GEMMA_OPEN, HARMONY_OPEN, INKLING_INVOKE, KIMI_CALLS_BEGIN};
+use super::format::{ATEM_OPEN, DS_CALLS_BEGIN, GEMMA_OPEN, HARMONY_OPEN, INKLING_INVOKE, KIMI_CALLS_BEGIN, LFM2_CALL_START};
 use super::{ToolCallDelta, ToolFamily, ToolStreamParser};
 use crate::grammar::GrammarSession;
 use crate::tokenizer::Tokenizer;
@@ -30,6 +30,7 @@ pub fn open_tag(family: ToolFamily) -> &'static str {
         ToolFamily::MiniCpm => super::format::MINICPM_OPEN,
         ToolFamily::Inkling => INKLING_INVOKE,
         ToolFamily::Harmony => HARMONY_OPEN,
+        ToolFamily::Lfm2 => LFM2_CALL_START,
     }
 }
 

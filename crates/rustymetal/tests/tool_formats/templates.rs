@@ -2,7 +2,8 @@
 //! Nemotron / Jinja `tool_calls[].function.arguments` string-arguments retry path.
 
 use super::{
-    DS_CALL_BEGIN, DS_CALLS_BEGIN, KIMI_ARG, KIMI_CALL_BEGIN, KIMI_CALL_END, KIMI_CALLS_BEGIN, KIMI_CALLS_END, common,
+    DS_CALL_BEGIN, DS_CALLS_BEGIN, KIMI_ARG, KIMI_CALL_BEGIN, KIMI_CALL_END, KIMI_CALLS_BEGIN, KIMI_CALLS_END,
+    LFM2_CALL_END, LFM2_CALL_START, LFM2_LIST_END, LFM2_LIST_START, LFM2_RESP_END, LFM2_RESP_START, common,
     synthetic_tok, synthetic_tok_with, tool_request,
 };
 use rustymetal::grammar::VocabByteTrie;
@@ -15,6 +16,7 @@ const NO_TOOLS_TEMPLATE: &str =
     "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}\n{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}";
 
 const NEMOTRON_TEMPLATE: &str = include_str!("../fixtures/nemotron_h_chat_template.jinja");
+const LFM2_TEMPLATE: &str = include_str!("../fixtures/lfm2_chat_template.jinja");
 
 #[test]
 fn family_detection_from_special_tokens() {
@@ -23,6 +25,9 @@ fn family_detection_from_special_tokens() {
         (&[DS_CALLS_BEGIN, "<|im_start|>", "<tool_call>"], ToolFamily::DeepSeek),
         (&["<｜User｜>", "<｜Assistant｜>", "<tool_call>"], ToolFamily::DeepSeek),
         (&[KIMI_CALLS_BEGIN, KIMI_CALL_BEGIN, "<|start_header_id|>"], ToolFamily::Kimi),
+        (&[KIMI_CALLS_BEGIN, KIMI_CALL_BEGIN, KIMI_CALL_END], ToolFamily::Kimi),
+        (&["<|im_start|>", "<|im_end|>", LFM2_CALL_START, LFM2_CALL_END], ToolFamily::Lfm2),
+        (&["<|im_start|>", LFM2_LIST_START, LFM2_LIST_END], ToolFamily::Lfm2),
         (&["<arg_key>", "<arg_value>", "<tool_call>"], ToolFamily::Glm),
         (&["[TOOL_CALLS]", "[ARGS]"], ToolFamily::Mistral { args_tag: true }),
         (&["[TOOL_CALLS]"], ToolFamily::Mistral { args_tag: false }),
@@ -44,6 +49,8 @@ fn family_detection_from_special_tokens() {
     assert_eq!(ToolFamily::detect(&hermes, false), ToolFamily::QwenJson);
     let plain = synthetic_tok_with(&["<s>"], Some("{% if tools %}{{ tools }}{% endif %}"));
     assert_eq!(ToolFamily::detect(&plain, false), ToolFamily::QwenJson);
+    let lfm2_tpl = synthetic_tok_with(&["<|im_start|>", "<|im_end|>"], Some(LFM2_TEMPLATE));
+    assert_eq!(ToolFamily::detect(&lfm2_tpl, false), ToolFamily::Lfm2);
     assert!(template_mentions_tools("{% if tools %}x{% endif %}"));
     assert!(!template_mentions_tools("{{ message.tool_calls }} {{ my_tools_x }}"));
 }
@@ -72,6 +79,19 @@ fn in_band_tool_tokens_survive_decoding_and_reach_the_grammar_trie() {
         content.push_str(&dec.push_token(&tok, &stops, id).unwrap().content_delta);
     }
     assert_eq!(content, format!("{KIMI_CALLS_BEGIN}{KIMI_CALL_BEGIN}f{KIMI_ARG}{{}}{KIMI_CALL_END}{KIMI_CALLS_END}"));
+
+    // LFM2's call start/end tokens are control tokens that must survive decoding and reach VocabByteTrie.
+    let tok = synthetic_tok(&[LFM2_CALL_START, LFM2_CALL_END]);
+    let stops = default_stop_token_ids(&tok);
+    let mut dec = TokenStreamDecoder::new(ThoughtProtocol::XmlThink { prefilled_open: false }, false, vec![]);
+    let mut content = String::new();
+    for id in [256, u32::from(b'['), u32::from(b'f'), u32::from(b'('), u32::from(b')'), u32::from(b']'), 257] {
+        content.push_str(&dec.push_token(&tok, &stops, id).unwrap().content_delta);
+    }
+    assert_eq!(content, format!("{LFM2_CALL_START}[f()]{LFM2_CALL_END}"));
+    let trie = VocabByteTrie::build(&tok, &stops, 260).unwrap();
+    assert_eq!(trie.bytes_of_token(256), LFM2_CALL_START.as_bytes());
+    assert_eq!(trie.bytes_of_token(257), LFM2_CALL_END.as_bytes());
 }
 
 #[test]
@@ -303,4 +323,94 @@ fn nemotron_string_arguments_malformed_and_double_failure_edge_cases() {
     let err_msg = format!("{err:?}");
     assert!(err_msg.contains("FIRST_PASS_MAP_ERROR"), "expected first_err, got {err_msg}");
     assert!(!err_msg.contains("RETRY_STRING_ERROR"), "retry error leaked: {err_msg}");
+}
+
+/// LFM2 template round-trip: detection, `<|tool_list_start|>[...]<|tool_list_end|>` declaration,
+/// assistant Pythonic `<|tool_call_start|>[...]<|tool_call_end|>` turn rendering (both Jinja and
+/// `--no-jinja`), `<|tool_response_start|>...<|tool_response_end|>` tool turn, and end-to-end
+/// token-stream + `CallOpener` + `ToolStreamParser` parsing.
+#[test]
+fn lfm2_template_round_trip_with_tool_list_calls_and_responses() {
+    use rustymetal::serve::tools::opener::{CallOpener, TokenText, route_answer};
+    use rustymetal::serve::tools::{ToolStreamParser, compile_tool_grammar_with};
+
+    let tok = synthetic_tok_with(
+        &[
+            "<|im_start|>",
+            "<|im_end|>",
+            LFM2_LIST_START,
+            LFM2_LIST_END,
+            LFM2_CALL_START,
+            LFM2_CALL_END,
+            LFM2_RESP_START,
+            LFM2_RESP_END,
+        ],
+        Some(LFM2_TEMPLATE),
+    );
+    let family = ToolFamily::detect(&tok, false);
+    assert_eq!(family, ToolFamily::Lfm2);
+
+    let req = tool_request();
+    let msgs = parse_messages(&req).unwrap();
+    let (defs, choice) = parse_tools_and_choice(&req).unwrap();
+
+    // 1. Jinja path (matches `lfm2_chat_template.jinja`, which ignores `turn.tool_calls` unless inlined).
+    let cfg = ChatRenderConfig::build(&tok, false, true, None, None).unwrap();
+    assert!(cfg.default_tools_aware);
+    let enc = cfg.encode_openai_request(&tok, &req, &msgs, &defs, &choice, family, false).unwrap();
+    let text = tok.decode(&enc.tokens, false).unwrap();
+    assert!(text.contains(LFM2_LIST_START) && text.contains(LFM2_LIST_END), "missing tool list:\n{text}");
+    assert!(text.contains("\"name\": \"get_time\""), "missing tool decl:\n{text}");
+    assert!(
+        text.contains(&format!("<|im_start|>assistant\n{LFM2_CALL_START}[get_time(tz=\"UTC\")]{LFM2_CALL_END}<|im_end|>")),
+        "assistant call not rendered:\n{text}"
+    );
+    assert!(
+        text.contains(&format!("<|im_start|>tool\n{LFM2_RESP_START}12:00{LFM2_RESP_END}<|im_end|>")),
+        "tool response not rendered:\n{text}"
+    );
+    assert!(enc.system_prefix_len > 0 && enc.system_prefix_len < enc.tokens.len());
+
+    // 2. Non-Jinja fallback path produces the same LFM2 wire markers.
+    let cfg_no_jinja = ChatRenderConfig::build(&tok, false, false, None, None).unwrap();
+    let enc_nj = cfg_no_jinja.encode_openai_request(&tok, &req, &msgs, &defs, &choice, family, false).unwrap();
+    let text_nj = tok.decode(&enc_nj.tokens, false).unwrap();
+    assert!(text_nj.contains(LFM2_LIST_START) && text_nj.contains(LFM2_LIST_END), "{text_nj}");
+    assert!(text_nj.contains(&format!("{LFM2_CALL_START}[get_time(tz=\"UTC\")]{LFM2_CALL_END}")), "{text_nj}");
+    assert!(text_nj.contains(&format!("{LFM2_RESP_START}12:00{LFM2_RESP_END}")), "{text_nj}");
+
+    // 3. Token-level decode + CallOpener + lazy auto grammar + ToolStreamParser round-trip.
+    let stops = default_stop_token_ids(&tok);
+    let trie = VocabByteTrie::build(&tok, &stops, tok.vocab_size()).unwrap();
+    let (gram, act) = compile_tool_grammar_with(&defs, &ToolChoice::Auto, family, true).unwrap().unwrap();
+    let mut gs = rustymetal::grammar::GrammarSession::new(&gram, act, true, tok.vocab_size()).unwrap();
+    gs.use_external_trigger();
+    let mut opener = CallOpener::new(family, &tok, false);
+    let mut parser = ToolStreamParser::new(true, family, defs, 9);
+    let mut dec = TokenStreamDecoder::new(ThoughtProtocol::XmlThink { prefilled_open: false }, false, vec![]);
+
+    let reply = format!("One moment.{LFM2_CALL_START}[get_time(tz=\"UTC\")]{LFM2_CALL_END}");
+    let reply_ids = tok.encode_rendered_chat(&reply).unwrap();
+    let mut content = String::new();
+    for id in reply_ids {
+        if gs.is_active() {
+            gs.accept_token(&trie, id).unwrap();
+        }
+        let piece = trie.bytes_of_token(id).to_vec();
+        let step = dec.push_token(&tok, &stops, id).unwrap();
+        let (c, _) = route_answer(
+            Some(&mut opener),
+            Some(&mut gs),
+            &mut parser,
+            TokenText { sampled: Some(id), piece: &piece, reasoning: &step.reasoning_delta, content: &step.content_delta, unseen: false, message_end: false },
+        );
+        content.push_str(&c);
+    }
+    let (tail, _) = parser.finish();
+    content.push_str(&tail);
+    assert!(gs.is_active() && gs.is_accepting(), "lazy LFM2 grammar should be armed and accepting at end");
+    assert_eq!(content, "One moment.");
+    assert_eq!(parser.completed_calls().len(), 1);
+    assert_eq!(parser.completed_calls()[0].name, "get_time");
+    assert_eq!(parser.completed_calls()[0].arguments_json, r#"{"tz":"UTC"}"#);
 }

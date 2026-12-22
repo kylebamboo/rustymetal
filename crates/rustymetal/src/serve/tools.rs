@@ -13,7 +13,8 @@
 //! 9. **Inkling 2 (`ToolFamily::Inkling`):** `fn<|content_invoke_tool_json|>{"name":"fn","args":{..}}` model block.
 //!    **gpt-oss (`ToolFamily::Harmony`):** a message to `functions.fn` on the commentary channel, JSON arguments, ended by `<|call|>`.
 //!    Harmony message framing (gpt-oss, `ToolFamily::Harmony`): `<|channel|>commentary to=functions.fn <|constrain|>json<|message|>{..}<|call|>`.
-//! 10. **Anything else (`ToolFamily::Generic`):** the Qwen JSON `<tool_call>` format, declared via a
+//! 10. **LFM2 / LFM2-MoE (`ToolFamily::Lfm2`):** Pythonic `<|tool_call_start|>[fn(a="x", b=1)]<|tool_call_end|>` + `<|tool_list_start|>` / `<|tool_response_start|>`.
+//! 11. **Anything else (`ToolFamily::Generic`):** the Qwen JSON `<tool_call>` format, declared via a
 //!     polyfilled system prompt because the chat template has no `tools` support.
 //!
 //! Includes `tools` / `tool_choice` / `parallel_tool_calls` parsing, strict tool-call grammar
@@ -53,6 +54,8 @@ pub enum ToolFamily {
     Harmony,
     /// MiniCPM5 `<function name="fn"><param name="k">v</param></function>` (CDATA for values with `<`, `&` or a newline).
     MiniCpm,
+    /// LFM2 / LFM2-MoE Pythonic `<|tool_call_start|>[fn(a="x", b=1)]<|tool_call_end|>`.
+    Lfm2,
     /// Templates without tool support: Qwen JSON `<tool_call>` + a polyfilled system prompt.
     Generic,
 }
@@ -78,6 +81,11 @@ impl ToolFamily {
             Self::Gemma4
         } else if has(format::KIMI_CALLS_BEGIN) && has(format::KIMI_CALL_BEGIN) {
             Self::Kimi
+        } else if (has(format::LFM2_CALL_START) && has(format::LFM2_CALL_END))
+            || has(format::LFM2_LIST_START)
+            || any_template(&|t: &str| t.contains(format::LFM2_LIST_START) || t.contains(format::LFM2_CALL_START))
+        {
+            Self::Lfm2
         } else if has(format::DS_CALLS_BEGIN) || has("<｜Assistant｜>") {
             Self::DeepSeek
         } else if has("<arg_key>") && has("<arg_value>") {
@@ -485,6 +493,7 @@ pub mod opener;
 mod grammar;
 pub use grammar::{compile_tool_grammar, compile_tool_grammar_with};
 mod harmony;
+pub(crate) mod lfm2;
 mod parser;
 mod regions;
 pub use parser::ToolStreamParser;

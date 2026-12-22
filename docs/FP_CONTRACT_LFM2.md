@@ -58,9 +58,13 @@ tool calls. The committed stand-in (`tests/fixtures/lfm2_chat_template.jinja`, o
 byte as Python jinja2 (`scripts/gen_template_fixtures.py synthetic`), and the real one is checked locally against jinja2
 (`... local --lfm2`, `tests/real_template_local.rs`, goldens git-ignored; 12 of 12 identical).
 
-The model writes its calls as `<|tool_call_start|>[fn(arg=value, ...)]<|tool_call_end|>` (Pythonic). There is no
-`ToolFamily` for that format: `serve` treats an LFM2 request with `tools` like a Qwen-JSON one, which the model does not
-answer in, so tool calls come back as content (docs/SERVE_TOOLS.md).
+The model writes its calls as `<|tool_call_start|>[fn(arg=value, ...)]<|tool_call_end|>` (Pythonic). `serve` detects
+`ToolFamily::Lfm2` from `<|tool_call_start|>` + `<|tool_call_end|>` or `<|tool_list_start|>` (`serve/tools.rs`,
+`serve/tools/lfm2.rs`), parses single and parallel calls with Python literal values (single/double/triple-quoted strings
+with escapes, numbers, `True`/`False`/`None`, lists/tuples, dicts), falls back malformed regions to plain content,
+inlines assistant `tool_calls` when rendering LFM2 templates (which ignore `turn.tool_calls`), round-trips tool results
+via `<|tool_response_start|>...<|tool_response_end|>`, and compiles strict/auto/named Pythonic tool-call grammars
+(`docs/SERVE_TOOLS.md`).
 
 ## 3. Tests
 

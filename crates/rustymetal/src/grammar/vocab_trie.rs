@@ -116,6 +116,7 @@ pub const IN_BAND_TOOL_TOKENS: &[&str] = &[
     "<|tool_calls_section_end|>",
     "<|tool_call_begin|>",
     "<|tool_call_argument_begin|>",
+    "<|tool_call_start|>",
     "<|tool_call_end|>",
     "<function",
     "</function>",
