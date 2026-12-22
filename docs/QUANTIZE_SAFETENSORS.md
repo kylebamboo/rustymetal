@@ -25,6 +25,56 @@ through `hf_to_gguf/hybrid_moe.rs` (2-D, v5 3-D and packed 3-D experts, zero-cen
 Qwen3.5 directories (including v5 fused float experts) also load directly in `LlamaModel::load`,
 and the `tests/quantize_ext` round-trip checks that the converted GGUF gives logits bit-identical
 to the directory on CPU and GPU (synthetic checkpoints).
+It also converts the bidirectional encoders (`hf_to_gguf/{encoder,encoder_st,encoder_tensors}.rs`,
+picked in `Conversion::plan` before the decoder path) - `bert`, `roberta` (also `xlm-roberta` /
+`camembert`), `nomic-bert`, `t5encoder` and `gemma-embedding` - so a Hugging Face or
+SentenceTransformers encoder directory exports to a GGUF that `BertModel::from_gguf`,
+`T5EncoderModel::from_gguf`, `GemmaEncoderModel::from_gguf` and `EncoderModel::load` read back:
+
+- **Detection** (`encoder::detect_encoder_arch`, tried before `hf_arch`): `config.json`
+  `architectures[0]` first (`BertModel`, `RobertaModel` / `XLMRobertaModel` / `CamembertModel`,
+  `NomicBertModel`, `T5EncoderModel`, `Gemma3TextModel` / `Gemma3BidirectionalModel`), else
+  `model_type` (`bert`, `roberta` / `xlm-roberta` / `camembert`, `nomic_bert` / `nomic-bert`, `t5`,
+  `gemma3_text` only with `use_bidirectional_attention = true` or `is_causal = false`). Refused
+  fail-closed: `modernbert`, `neobert`, `eurobert`, `jina-bert-v2` (no GGUF target), rerankers
+  (`*ForSequenceClassification` or `sbert_ce_default_activation_function`), causal `gemma3_text`,
+  non-absolute `position_embedding_type`, `feed_forward_type`, and `quantization_config` /
+  `quantization` / `text_config` / `vision_config` (multimodal or quantised checkpoints). Decoder
+  architectures are unaffected; `modules.json` on a decoder checkpoint, and `embedding_config.json`
+  anywhere, stay refused.
+- **Tensors** (`encoder_tensors.rs`): the inverse of the `bert`/`t5`/`gemma-embed` GGUF maps -
+  `token_embd.weight`, `token_embd_norm.{weight,bias}`, `position_embd.weight` (BERT/RoBERTa),
+  `token_types.weight`, `blk.N.{attn_norm,attn_qkv,attn_q,attn_k,attn_v,attn_output,attn_q_norm,
+  attn_k_norm,ffn_gate,ffn_up,ffn_down,post_attention_norm,post_ffw_norm,attn_output_norm,
+  attn_output_norm.layer_norm,layer_output_norm,layer_output_norm.layer_norm}` and, for T5, the
+  `enc.blk.N.*` / `enc.output_norm` / `attn_rel_b` names.
+  Buffer tensors are skipped (`embeddings.position_ids`, `.rotary_emb.inv_freq`, BERT/RoBERTa
+  `pooler.dense.*`); shapes are checked against the config (`token_embd` = `[vocab, hidden]`,
+  `token_types` = `[type_vocab_size, hidden]`, `attn_rel_b` = `[rel_buckets, heads]`, norms
+  `[hidden]`), and duplicate or missing required tensors are refused. Only `gemma-embedding`'s
+  RMSNorms (`norm`, the per-layer 4-norm sandwich, `q_norm` / `k_norm`) go through
+  `TensorSource::ZeroCentredNorm` (stored `f32(w) + 1.0` as `F32`) - the same `w + 1` the
+  SafeTensors loader adds, so a GGUF holds pre-shifted weights; a non-finite shifted value is
+  refused.
+- **SentenceTransformers layout** (`encoder_st.rs`, `modules.json` + `1_Pooling/config.json` +
+  `2_Dense`..`4_Dense` + `Normalize`): `modules.json` entries must be `Transformer` (root only),
+  `Pooling`, `Normalize` or `Dense` (paths are relative to the directory, no `..` / absolute
+  paths); at most three Dense layers, whose `linear.weight` / `linear.bias` become
+  `dense_2..4.{weight,bias}` with a non-`Identity` `activation_function` refused.
+  `pooling_mode` (`none` / `mean` / `cls` / `lasttoken`) or the `pooling_mode_*` booleans become
+  `{arch}.pooling_type` (0 none, 1 mean, 2 cls, 3 last), and `Normalize` / `nomic-bert` /
+  `gemma-embedding` set `{arch}.normalize_by_default`; T5 supports Mean only. `input_files`
+  includes the extra ST JSON/safetensors so the SIGBUS input-as-output guard covers them, and
+  `lossless_outtype` scans the Dense shards too (and skips `embeddings.position_ids`).
+- **Tokenizers**: the existing WordPiece/Unigram writers (below) carry the encoder tokenizers,
+  plus Unigram's `padding_token_id` / `seperator_token_id` / `mask_token_id` from
+  `tokenizer_config.json` / `config.json` (ids outside the vocabulary refused), control type
+  for those ids, and the BPE path allows `cls_token`/`sep_token` and `BertProcessing` /
+  `RobertaProcessing` post-processors only for encoders (decoder BPE refusals stay).
+- **Tests** (`tests/hf_to_gguf_encoder.rs`): 0-ULP `to_bits()` F32/BF16 parity of `BertModel`,
+  `T5EncoderModel`, `GemmaEncoderModel` and `EncoderModel` for directory vs GGUF (CPU and GPU),
+  the SentenceTransformers layout and poolings, and the refusal list above.
+
 llama.cpp 1579b02 splits the converter into `convert_hf_to_gguf.py` plus `conversion/` (`base.py`,
 `llama.py`, `qwen.py`) and `gguf-py/gguf/` (`gguf_writer.py`, `vocab.py`, `metadata.py`,
 `utility.py`, `quants.py`, `tensor_mapping.py`). What it does for these architectures, and what we
@@ -193,7 +243,11 @@ reproduce:
   directories that ship both are converted to metadata); Unigram `byte_fallback`; `tokenizer.json`
   model types other than BPE, WordPiece and Unigram; normalizer/pre-tokenizer/post-processor shapes
   the GGUF loaders cannot match (above); rerankers and
-  sentence-transformers directories, multimodal or quantised checkpoints, unknown tensors.
+  sentence-transformers directories (decoder checkpoints and `embedding_config.json`; the encoder
+  arches above accept `modules.json` layout described there), multimodal or quantised checkpoints,
+  unknown tensors; encoder families without a GGUF target (`modernbert`, `neobert`, `eurobert`,
+  `jina-bert-v2`), causal `gemma3_text`, and SentenceTransformers entry types other than
+  `Transformer`/`Pooling`/`Normalize`/`Dense` or more than three Dense layers.
 
 `quantize --input <dir> --type q4_k_m` quantises the lossless conversion (F16 if every matrix is
 F16, BF16 if every one is BF16, else F32) one tensor at a time as it is read from the

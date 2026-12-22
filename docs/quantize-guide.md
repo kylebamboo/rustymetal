@@ -49,7 +49,10 @@ K-quant mixes) know 17 architectures (CLI_QUANTIZE §1.2); the uniform types wor
 transformers v5 fused 3-D `experts.gate_up_proj`), and Qwen3.5 (`Qwen3_5[Moe]ForCausalLM` /
 `ForConditionalGeneration`) checkpoints with F16/BF16/F32 safetensors and a `tokenizer.json`
 (byte-level BPE for the gpt2 path, or WordPiece/Unigram for GGUF `"bert"`/`"wpm"`/`"t5"` tokenizer
-metadata matching the GGUF loaders; metadata only, no encoder tensors). No other `architectures` value is converted:
+metadata matching the GGUF loaders). Bidirectional encoders (`bert`, `roberta` incl. `xlm-roberta`,
+`nomic-bert`, `t5encoder`, `gemma-embedding`) convert too, including SentenceTransformers
+directories (`modules.json`, `1_Pooling`, `2_Dense`..`4_Dense`, `Normalize`); see
+[QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md). No other `architectures` value is converted:
 
 ```
 rustymetal quantize --type f16 --input ./Qwen3-0.6B --output qwen3-0.6b-f16.gguf      # convert only

@@ -20,7 +20,7 @@ and [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md).
 - `rustymetal::gguf_quantize`: the tensor-type rules, per-tensor overrides (`PlanOverrides`) and the file driver. Types: `Q8_0`, `Q6_K`, `Q5_K_M`/`S`/`pure`, `Q4_K_M`/`S`/`pure`, `Q3_K_L`/`M`/`S`/`pure`, `Q2_K`/`S`/`pure`, `IQ4_NL`/`pure`, `IQ4_XS`/`pure`, `Q5_1`, `Q5_0`, `Q4_1`, `Q4_0`, `MXFP4_MOE`; the current flag table is [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.2. The sections below record how each rule was derived; the scope list under "Refused or out of scope" is current.
 - `rustymetal::gguf_write`: the GGUF writer.
 - `rustymetal::imatrix`: imatrix files (GGUF and legacy `.dat`) and native collector (`rustymetal imatrix`), pinned in [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
-- `rustymetal::hf_to_gguf`: safetensors directory to GGUF (dense `Llama`/`Qwen2`/`Qwen3`, MoE `Qwen2Moe`/`Qwen3Moe`, and Qwen3.5 hybrid `Qwen35`/`Qwen35Moe`).
+- `rustymetal::hf_to_gguf`: safetensors directory to GGUF (dense `Llama`/`Qwen2`/`Qwen3`, MoE `Qwen2Moe`/`Qwen3Moe`, Qwen3.5 hybrid `Qwen35`/`Qwen35Moe`, and the bidirectional encoders `bert`/`roberta`/`nomic-bert`/`t5encoder`/`gemma-embedding` with the SentenceTransformers layout - see [QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md)).
 
 This document records how llama.cpp quantises, what has to match for the bytes to agree, and how
 closely we match it.
