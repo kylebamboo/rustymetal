@@ -525,4 +525,53 @@ rustymetal bench <model> [--ctx <N>] [--pp <N>] [--steps <N>] [--exact|--t2] [--
 | `--dry-run`, `--yes` | Off | `--dry-run` prints canonical `rustymetal-lb-v1` wire JSON with zero network I/O; `--yes` confirms `--share` non-interactively. |
 | `--json`, `--markdown` | Terminal ScoreCard-first | `--json` emits a sibling `"scorecard"` (`"scorecard_version":"scorecard-v1"`) alongside local telemetry (never included in `rustymetal-lb-v1` or `payload_sha256`). `--markdown` prints the ScoreCard table first, then raw telemetry. |
 
+### 9.6 `rustymetal daemon` (`up`, `down`)
+
+Managed background `rustymetal serve` lifecycle with `0700` state directory (`$XDG_STATE_HOME/rustymetal`, fallback `$HOME/.local/state/rustymetal`), `0600` state/log files (`serve.pid`, `serve.json`, `serve.log`), env-only `RUSTYMETAL_API_KEY` delivery, loopback-by-default bind policy, and Darwin PID-reuse verification (`start_abstime` + `proc_name == "rustymetal"`).
+
+```sh
+rustymetal daemon start [<model>] [--host <HOST>] [--port <PORT>] [--alias <NAME>] [--ctx-size <N>] [--slots <N|auto>] [--api-key <KEY>] [--allow-unauthenticated-bind] [--models-dir <DIR>] [--dry-run] [--json] [-- <serve-args...>]
+rustymetal daemon stop [--timeout-ms <MS>] [--json]
+rustymetal daemon status [--json]
+rustymetal daemon restart [<model>] [start-options...]
+rustymetal daemon logs [--lines <N>]
+rustymetal up [<model>] [start-options...]    # alias for `daemon start`
+rustymetal down [--timeout-ms <MS>] [--json]  # alias for `daemon stop`
+```
+
+- **Secret hygiene (`RUSTYMETAL_API_KEY`):** `rustymetal serve` accepts `RUSTYMETAL_API_KEY` as a fallback when `--api-key` is omitted (CLI `--api-key` takes precedence; empty env is ignored). `daemon` passes the API key to `serve` strictly via the `RUSTYMETAL_API_KEY` environment variable — never on argv, never in `serve.json` (which records only `api_key_set: bool`), and never in `serve.log`.
+- **Loopback bind guard:** Managed `serve` starts with `--metrics` on `127.0.0.1` by default. Non-loopback binds without an API key are refused with exit `2` (`daemon: REFUSED: non-loopback bind '<HOST>' without api_key (pass --allow-unauthenticated-bind to override)`).
+- **PID-reuse safety:** Before `status` or `stop`, `daemon` verifies `pid > 1`, `metal::host::pid_rusage(pid).start_abstime == saved`, and `proc_name_for_pid(pid) == Some("rustymetal")` (signaling exclusively via `metal::host::signal_term_verified`). On mismatch, state is cleared with `daemon: note: stale serve.pid (<PID>) start_abstime mismatch; cleared state` on `stderr` and no signal is sent.
+
+### 9.7 `rustymetal launch` & `rustymetal disconnect`
+
+Connect coding agents to a local `rustymetal serve` instance with reversible, hash-verified config patching and proxy-loopback hygiene.
+
+```sh
+rustymetal launch list [--json]
+rustymetal launch <claude|aider|opencode|cline|open-webui|editor> [--host <HOST>] [--port <PORT>] [--model <ALIAS>] [--api-key <KEY>] [--config-dir <DIR>] [--dry-run] [--json] [-- <tool-args...>]
+rustymetal disconnect [<tool> | --all] [--force] [--json]
+```
+
+| Tool | Mode | Behavior |
+|---|---|---|
+| `list` | Read-only | Lists all supported adapters, default config directories, and active backup state with zero writes. |
+| `claude` | Env | Exports `ANTHROPIC_BASE_URL=http://<host>:<port>` (no `/v1`), `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY=""`, `ANTHROPIC_MODEL`, plus case-insensitive unioned `NO_PROXY` & `no_proxy` containing `127.0.0.1,localhost,::1`. |
+| `aider` | Env | Exports `OPENAI_API_BASE=http://<host>:<port>/v1`, `OPENAI_API_KEY`, unioned `NO_PROXY` & `no_proxy`, and passes `--model openai/<alias>`. |
+| `opencode`, `cline`, `open-webui`, `editor` | Config | Fails closed if the tool's config directory is missing (`launch <tool>: config dir <dir> not found; pass --dry-run to preview`, exit `1`). `--dry-run` previews patched JSON with zero writes. Saves backups in `0700` `<state>/backups/` (`0600` `<tool>.orig.json` and `manifest.json` with `{tool, target_path, backup_file, orig_sha256, patched_sha256, existed, mode}`), never overwriting an existing `.orig.json` while active in `manifest.json`. |
+
+- **Hash-verified atomic `disconnect`:** Verifies `sha256(current) == patched_sha256` before restoring. External edits are refused with exit `1` (`disconnect: REFUSED: '<PATH>' modified since launch (pass --force to overwrite)`). Restores atomically via `.restore.tmp.<pid>` + original file mode + `sync_all()` + `rename`, or deletes the newly created config file when `existed == false`.
+
+### 9.8 `rustymetal setup`
+
+Interactive Apple Silicon RAM-tier wizard mapping `preflight::probe()` unified memory to curated `catalog.rs` presets (zero network I/O).
+
+```sh
+rustymetal setup [--models-dir <DIR>] [--model <ID>] [--host <HOST>] [--port <PORT>] [--dry-run] [--yes] [--json]
+```
+
+- `--dry-run` prints the detected RAM tier, wired-memory guidance, recommended presets, and next steps with zero writes and zero stdin blocking.
+- Non-TTY invocations without `--yes` or `--dry-run` exit `2` cleanly without hanging (`setup: non-interactive stdin requires --yes or --dry-run`).
+- `--yes` (or interactive confirmation on a TTY) creates `models_dir` if absent and atomically saves `config.json` (`0700`/`0600`).
+
 ---

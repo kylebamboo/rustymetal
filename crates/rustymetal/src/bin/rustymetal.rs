@@ -72,6 +72,10 @@ subcommands:
   models        (model)          List, pull (hardened HTTPS), inspect, select, and remove local models
   config                         Inspect and update persistent CLI settings (~/.config/rustymetal/config.json)
   status                         Live loopback dashboard for a running rustymetal serve instance (--watch, --json)
+  daemon        (up, down)       Manage a background rustymetal serve daemon (start, stop, status, restart, logs)
+  launch                         Launch or configure coding agents (claude, aider, opencode, cline, open-webui, editor)
+  disconnect                     Restore config files backed up by rustymetal launch (SHA-256 verified)
+  setup                          Interactive Apple Silicon RAM-tier setup wizard & catalog recommender
   bench                          Consumer ScoreCard, throughput benchmark, Exact eval-v1 gates & optional --share
   bench-decode  (bench_decode)   Single-token decode throughput, kernel profile & reference logits hash
   bench-prefill (bench_prefill)  Prompt prefill throughput across sequence lengths
@@ -121,6 +125,30 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         }
         "status" => {
             cli::status::run_cli(rest);
+            Ok(())
+        }
+        "daemon" => {
+            cli::daemon::run_cli(rest);
+            Ok(())
+        }
+        "up" => {
+            cli::daemon::run_up(rest);
+            Ok(())
+        }
+        "down" => {
+            cli::daemon::run_down(rest);
+            Ok(())
+        }
+        "launch" => {
+            cli::launch::run_cli(rest);
+            Ok(())
+        }
+        "disconnect" => {
+            cli::launch::run_disconnect_cli(rest);
+            Ok(())
+        }
+        "setup" => {
+            cli::setup::run_cli(rest);
             Ok(())
         }
         "bench" => {

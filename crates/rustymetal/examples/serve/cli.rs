@@ -24,7 +24,7 @@ server & slot options:
   --prefill-time-budget-ms MS      Per-chunk prefill time budget while a sibling router model decodes (opt-in; default off)
   --max-tokens N                   Default max_tokens when omitted in request JSON (default: 512)
   --alias NAME                     Model ID served in /v1/models and responses (default: file stem)
-  --api-key KEY                    Optional Bearer API key required on HTTP requests
+  --api-key KEY                    Optional Bearer API key required on HTTP requests (fallback: RUSTYMETAL_API_KEY env)
   --reasoning-format deepseek|none Split <think>...</think> into reasoning_content (default: deepseek)
   --jinja / --no-jinja             Render GGUF/HF Jinja chat_template (default: --jinja on)
   --metrics                        Expose Prometheus GET /metrics (default: off)
@@ -140,6 +140,11 @@ pub fn parse_bytes(s: &str) -> Option<u64> {
     num.trim().parse::<u64>().ok()?.checked_mul(mul)
 }
 
+/// Resolve `serve` API key: CLI `--api-key` wins over `RUSTYMETAL_API_KEY` env (empty env ignored).
+pub fn resolve_api_key(cli: Option<String>, env_val: Option<String>) -> Option<String> {
+    cli.or_else(|| env_val.filter(|v| !v.is_empty()))
+}
+
 /// Whether the PEFT adapter directory `dir` declares `modules_to_save`.
 pub fn has_modules_to_save(dir: &str) -> bool {
     std::fs::read(std::path::Path::new(dir).join(rustymetal::lora::CONFIG_FILE))
@@ -147,4 +152,27 @@ pub fn has_modules_to_save(dir: &str) -> bool {
         .and_then(|b| rustymetal::json::parse_bytes(&b).ok())
         .and_then(|j| j.get("modules_to_save").and_then(|m| m.as_array().map(|a| !a.is_empty())))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_api_key;
+
+    #[test]
+    fn serve_api_key_cli_precedence_and_empty_env_ignored() {
+        assert_eq!(resolve_api_key(None, None), None);
+        assert_eq!(resolve_api_key(None, Some(String::new())), None);
+        assert_eq!(
+            resolve_api_key(None, Some("env-secret".into())),
+            Some("env-secret".into())
+        );
+        assert_eq!(
+            resolve_api_key(Some("cli-secret".into()), Some("env-secret".into())),
+            Some("cli-secret".into())
+        );
+        assert_eq!(
+            resolve_api_key(Some("cli-secret".into()), None),
+            Some("cli-secret".into())
+        );
+    }
 }
