@@ -4,7 +4,7 @@ use super::order::PtrHash;
 use super::timeline;
 use crate::alloc::Storage;
 use crate::array::Array;
-use kernels::metal::{CommandBuffer, ComputeEncoder, Error, MTLSize, Result};
+use kernels::metal::{Buffer, CommandBuffer, ComputeEncoder, Error, MTLSize, Result};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -67,6 +67,14 @@ impl OpenBatch {
 
     pub(super) fn node_encoder(&self) -> Result<NodeEncoder<'_>> {
         Ok(NodeEncoder::new(self.encoder()?))
+    }
+
+    /// Declare a mapped weight window read-only resident on this command buffer's encoder
+    /// directly (read-only weights introduce no hazards or barriers and sit outside any single
+    /// node's `check_bindings` set).
+    pub(super) fn pin_readonly(&self, buf: &Buffer) -> Result<()> {
+        self.encoder()?.use_resource(buf, false);
+        Ok(())
     }
 
     /// Order the next node (reading `reads`, writing `writes`) after the dispatches it
@@ -223,7 +231,7 @@ impl NodeEncoder<'_> {
 pub(super) struct InFlight {
     cb: Option<CommandBuffer>,
     pub(super) nodes: Vec<Array>,
-    keep_alive: Vec<Arc<Storage>>,
+    pub(super) keep_alive: Vec<Arc<Storage>>,
     pub(super) bytes: usize,
     pub(super) dispatches: usize,
     rec: Option<timeline::CbRecord>,
@@ -322,6 +330,10 @@ pub(super) struct GpuBatch {
     pub(super) open_bytes: usize,
     /// Committed command buffers, in commit order.
     pub(super) inflight: Vec<InFlight>,
+    /// Active multi-window mapped weight storages pinned read-only onto every command buffer
+    /// opened during this eval (`<= 75%` of effective wired ceiling). Declared after `inflight`
+    /// so unwinding waits on all committed command buffers first.
+    pub(super) pinned_mapped: Vec<Arc<Storage>>,
     /// Resident `(scores, bound)` buffers reused across exact-attention prefill nodes in this eval.
     /// Declared after `inflight` so unwinding drops/waits all in-flight command buffers first.
     pub(super) prefill_scratch: Option<(Arc<Storage>, Arc<Storage>)>,
@@ -344,12 +356,28 @@ impl GpuBatch {
             open_dispatches: 0,
             open_bytes: 0,
             inflight: vec![],
+            pinned_mapped: vec![],
             prefill_scratch: None,
             dequant_scratch: None,
             moe_buckets: vec![],
             bytes: 0,
             dispatches: 0,
         }
+    }
+
+    /// Ensure `self.open` holds an open command buffer, pinning every storage in
+    /// `self.pinned_mapped` read-only and retaining a clone in `self.keep_alive`.
+    /// Returns `Result<()>` (not `&mut OpenBatch`) so callers preserve split-field borrows.
+    pub(super) fn ensure_open(&mut self, ctx: &kernels::Context) -> Result<()> {
+        if self.open.is_none() {
+            let open = OpenBatch::new(ctx)?;
+            for w in &self.pinned_mapped {
+                open.pin_readonly(w.buffer())?;
+                self.keep_alive.push(w.clone());
+            }
+            self.open = Some(open);
+        }
+        Ok(())
     }
 
     /// Whether pending GPU work (open or in flight) binds `st`.

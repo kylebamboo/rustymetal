@@ -1,7 +1,7 @@
 //! Dispatch of one planned fusion region (`crate::fuse`): the generated kernel with the
 //! head's parameters bound exactly as the head's own kernel binds them.
 
-use super::{GpuBatch, OpenBatch, ReadyRegion, RegionRun, RegionSpec, Resolved, count, matmul, matmul_params, storage_of};
+use super::{GpuBatch, ReadyRegion, RegionRun, RegionSpec, Resolved, count, matmul, matmul_params, storage_of};
 use crate::alloc::Storage;
 use crate::array::{Array, Prim};
 use kernels::THREADGROUP;
@@ -22,9 +22,7 @@ pub(super) fn run_region(ctx: &kernels::Context, batch: &mut GpuBatch, resolved:
     let n = members[0].size();
     let written: Vec<&Array> = members.iter().zip(write).filter(|(_, w)| **w).map(|(m, _)| m).collect();
     let outs = written.iter().map(|m| Storage::alloc(m.size() * m.dtype().size()).map(Arc::new)).collect::<Result<Vec<_>>>()?;
-    if batch.open.is_none() {
-        batch.open = Some(OpenBatch::new(ctx)?);
-    }
+    batch.ensure_open(ctx)?;
     if let Some(open) = &mut batch.open {
         let reads: Vec<&Storage> = ins.iter().chain(&head_ins).map(|s| &**s).collect();
         let writes: Vec<&Storage> = outs.iter().map(|s| &**s).collect();
