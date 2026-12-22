@@ -608,4 +608,31 @@ fn pullback_space_mgs_protected_sequential_orthogonality_and_rollback() {
         dir_1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
         "LIFO rollback must restore Inkling 2 committed basis exactly"
     );
+
+    // L8: Inkling 2 block-boundary (`ip % attn_res_block_size == 0`) uniform `o_proj` scaling guard:
+    // layer 0 is a block boundary (`0 % block_size == 0`), layer 1 is intra-block when `block_size == 2`.
+    let in_f = model.config.num_heads * model.config.head_dim;
+    let all_cols: Vec<usize> = (0..in_f).collect();
+    assert!(matches!(
+        session.apply(&mut model, &EditOp::ScaleColumns { layer: 0, target: ColumnTarget::AttnOut, cols: all_cols.clone(), scale: 0.5 }),
+        Err(Error::InvalidArgument(ref s)) if s.contains("norm_depth_block")
+    ));
+    session.snapshot();
+    // `scale == 0.0` and `scale < 0.0` allowed on block boundary; positive scaling allowed off-boundary (layer 1).
+    session.apply(&mut model, &EditOp::ScaleColumns { layer: 0, target: ColumnTarget::AttnOut, cols: all_cols.clone(), scale: 0.0 }).unwrap();
+    session.apply(&mut model, &EditOp::ScaleColumns { layer: 0, target: ColumnTarget::AttnOut, cols: all_cols.clone(), scale: -0.5 }).unwrap();
+    if model.inkling2.as_ref().unwrap().config.attn_res_block_size > 1 {
+        session.apply(&mut model, &EditOp::ScaleColumns { layer: 1, target: ColumnTarget::AttnOut, cols: all_cols, scale: 0.5 }).unwrap();
+    }
+    session.rollback(&mut model).unwrap();
+
+    // L7: AddRank1 refused on Inkling 2.
+    let d_hid = model.config.hidden_size;
+    assert!(matches!(
+        session.apply(&mut model, &EditOp::AddRank1 {
+            layer: 0, target: ColumnTarget::AttnOut, cols: vec![0],
+            u_f32: vec![1.0; d_hid], v_f32: vec![1.0], alpha: 0.5,
+        }),
+        Err(Error::Unsupported(_))
+    ));
 }

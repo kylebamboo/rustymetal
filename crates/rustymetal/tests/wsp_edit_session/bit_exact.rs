@@ -37,8 +37,9 @@ fn ref_project_col(dt: Dtype, orig: &[u32], u_hat: &[f32], alpha: f32, norm_pres
             s_new = add(s_new, mul(xn, xn));
         }
         let (n_old, n_new) = (sqrt(s_old), sqrt(s_new));
-        if n_new > 0.0 && n_old.is_finite() && n_new.is_finite() {
-            let ratio = div(n_old, n_new);
+        let floor = rustymetal::wsp::DEFAULT_COLLINEARITY_FLOOR as f32;
+        if n_new >= mul(floor, n_old) && n_new > 0.0 && n_old.is_finite() && n_new.is_finite() {
+            let ratio = div(n_old, n_new).min(rustymetal::wsp::NORM_PRESERVE_MAX_RATIO);
             for v in &mut out {
                 *v = mul(*v, ratio);
             }

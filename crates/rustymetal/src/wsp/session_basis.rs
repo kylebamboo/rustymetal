@@ -193,18 +193,20 @@ impl WeightEditSession {
         Ok(())
     }
 
-    fn inkling2_gain(&self, layer: usize, target: TensorTarget) -> Option<&[f64]> {
-        let gains = self.inkling2_gains.as_ref()?.get(layer)?;
+    fn pullback_gain(&self, layer: usize, target: TensorTarget) -> Option<&[f64]> {
+        let gains = self.pullback_gains.as_ref()?.get(layer)?;
         match target {
             TensorTarget::AttnOut => gains.attn.as_deref(),
-            TensorTarget::SharedDown | TensorTarget::ExpertDown(_) => gains.ffn.as_deref(),
+            TensorTarget::SharedDown => gains.dense_mlp.as_deref(),
+            TensorTarget::ExpertDown(_) => gains.expert_down.as_deref(),
         }
     }
 
     /// Core prospective two-pass MGS returning `(returned_euclidean_unit, optional_g_unit_for_commit)`.
-    /// On Inkling 2 with cached diagonal shortconv gain `g`, runs MGS under the `g^2`-weighted
-    /// inner product `g_dot(a, b, g) = sum((g[i] * a[i]) * (g[i] * b[i]))` so `d_prot^T (g * u_hat) = 0`
-    /// and sequential `u_1^T u_2 = 0` hold after `effective_dir_f64` pulls the returned residual vector once.
+    /// On Gemma 4 and Inkling 2 with cached diagonal pullback gain `g`, runs MGS under the
+    /// `g^2`-weighted inner product `g_dot(a, b, g) = sum((g[i] * a[i]) * (g[i] * b[i]))` so
+    /// `d_prot^T (g * u_hat) = 0` and sequential `u_1^T u_2 = 0` hold after `effective_dir_f64`
+    /// pulls the returned residual vector once.
     fn project_candidate_inner(
         &self,
         layer: usize,
@@ -219,7 +221,7 @@ impl WeightEditSession {
         }
         self.check_basis_dim(layer, Some(target), d_raw.len())?;
 
-        if let Some(g) = self.inkling2_gain(layer, target)
+        if let Some(g) = self.pullback_gain(layer, target)
             && g.len() == d_raw.len()
         {
             let g_dot = |a: &[f64], b: &[f64]| -> f64 {

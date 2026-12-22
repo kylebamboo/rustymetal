@@ -395,10 +395,10 @@ fn wsp_edit_contrastive_and_protect_spans_end_to_end_replay_0_ulp() {
     let dir_bits_prot = ops_prot[0].get("dir_f32_bits").unwrap();
     assert_ne!(dir_bits_unprot, dir_bits_prot, "--protect-spans must orthogonalize edit direction");
 
-    // Verify orthogonalization directly against mined protected direction at target_layer = 1.
+    // Verify orthogonalization directly against mined post-block hidden direction at target_layer = 1 (L1).
     let m_base = LlamaModel::load(&dense_dir, Device::Cpu).unwrap();
-    let pre = m_base.pre_mlp_states_at(&[14, 13, 12, 2, 5, 8], &[1]).unwrap();
-    let pv = pre[0].try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+    let hid = m_base.hidden_states_at(&[14, 13, 12, 2, 5, 8], &[1]).unwrap();
+    let pv = hid[0].try_astype(Dtype::F32).unwrap().to_vec().unwrap();
     let d_prot: Vec<f64> = (0..16)
         .map(|j| {
             let neg = (f64::from(pv[4 * 16 + j]) + f64::from(pv[5 * 16 + j])) * 0.5;

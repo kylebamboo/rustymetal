@@ -299,7 +299,7 @@ fn moe_and_gemma4_dense_moe_snapshot_rollback_and_post_norm_pullback() {
     let mut g4 = Gguf::open(&p_moe, Device::Gpu).unwrap().load_model().unwrap();
     let mut gs = WeightEditSession::new(&g4).unwrap();
 
-    // Uniform scaling across all columns on post-normed Gemma 4 matrices must be refused.
+    // Uniform positive scaling across all columns on post-normed Gemma 4 dense matrix is refused.
     assert!(matches!(
         gs.apply(
             &mut g4,
@@ -307,19 +307,20 @@ fn moe_and_gemma4_dense_moe_snapshot_rollback_and_post_norm_pullback() {
         ),
         Err(Error::InvalidArgument(_))
     ));
-    assert!(matches!(
-        gs.apply(
-            &mut g4,
-            &EditOp::ScaleExpertColumns {
-                layer: 0,
-                target: ExpertTarget::Gemma4MoeDown,
-                expert: 0,
-                cols: (0..16).collect(),
-                scale: 0.5,
-            }
-        ),
-        Err(Error::InvalidArgument(_))
-    ));
+    // Single-expert all-column scaling is allowed when `top_k > 1 && num_e > 1` (L8); rollback cleanly.
+    gs.snapshot();
+    gs.apply(
+        &mut g4,
+        &EditOp::ScaleExpertColumns {
+            layer: 0,
+            target: ExpertTarget::Gemma4MoeDown,
+            expert: 0,
+            cols: (0..16).collect(),
+            scale: 0.5,
+        },
+    )
+    .unwrap();
+    assert!(gs.rollback(&mut g4).unwrap());
 
     // Measure post-norm component along `d_res` before & after `ProjectColumns` (`post_ffn_norm ⊙ post_ffw_norm_1`).
     let d_res: Vec<f32> = (0..d).map(|i| if i % 3 == 0 { 1.0 } else { 0.5 }).collect();

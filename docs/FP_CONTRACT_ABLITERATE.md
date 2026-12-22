@@ -169,8 +169,12 @@ unchanged.
      - `norm_orig = sqrt(sum(mul(w32, w32), axis=0, keep_dims=true))` (`[1, K]`)
      - `w_perp = sub(w32, delta)` (same `delta` as Standard)
      - `norm_new = sqrt(sum(mul(w_perp, w_perp), axis=0, keep_dims=true))` (`[1, K]`)
-     - `safe = gt(norm_new, 1e-12)`
-     - `scale_col = select(safe, div(norm_orig, select(safe, norm_new, 1.0)), 1.0)`
+     - `safe = gt(norm_new, NORM_PRESERVE_EPS) & ge(norm_new, mul(NORM_PRESERVE_REL_FLOOR, norm_orig))`
+       (`NORM_PRESERVE_EPS = 1e-12`, `NORM_PRESERVE_REL_FLOOR = 0.15_f32`)
+     - `ratio = minimum(div(norm_orig, select(safe_abs, norm_new, 1.0)), NORM_PRESERVE_MAX_RATIO)`
+       (`NORM_PRESERVE_MAX_RATIO = 2.0_f32`)
+     - `scale_col = select(safe, ratio, 1.0)` (prevents 50x–250x amplification of BF16/F16 rounding
+       noise on columns nearly collinear with `U`)
      - `w_out = R_dt(mul(w_perp, scale_col))`
    - **Optional bias (`project_bias`, `bias == Some(b)`):** `try_matmul` against the `[D, k]` basis
      `U` from `as_basis_2d` (a rank-1 direction is that basis with `k = 1`):
@@ -182,7 +186,8 @@ unchanged.
    - **Standard:** `proj = matmul(w32, reshape(d, [D, 1]))` (`[V, 1]`), `scaled = mul(proj, alpha)`,
      `delta = matmul(scaled, reshape(d, [1, D]))`, `w_out = R_dt(sub(w32, delta))`.
    - **Norm-preserving:** row-wise `l2` norm preservation along `axis = -1` (`keep_dims = true`)
-     with the same `1e-12` zero-column/row guard.
+     with the same `NORM_PRESERVE_EPS` (`1e-12`), `NORM_PRESERVE_REL_FLOOR` (`0.15`), and
+     `NORM_PRESERVE_MAX_RATIO` (`2.0`) guards.
 3. **Atomic plan-then-commit & fail-closed guards:**
    - `excise_model` refuses `model.adapter.is_some()`, `model.is_f32_residual()`, any targeted
      non-dense (`Quantized` / `Gguf`) weight, and the architectures listed in

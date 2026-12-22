@@ -615,24 +615,20 @@ impl Gguf {
                     return Err(Error::Unsupported("Gemma 4 ffn_down_exps in NVFP4: its .scale tensor is the model's own down-projection scale".into()));
                 }
                 let down_exps = load_experts_3d(&p("ffn_down_exps.weight"), e, c.hidden_size, eff, &mut detach_list)?;
-                let down_exps_scale = if self.info(&p("ffn_down_exps.scale")).is_some() {
-                    Some(load_f32_1d(&p("ffn_down_exps.scale"), e, &mut detach_list)?)
-                } else {
-                    None
+                let (down_exps_scale, down_exps_scale_src_dtype) = match self.info(&p("ffn_down_exps.scale")) {
+                    Some(info) => (
+                        Some(load_f32_1d(&p("ffn_down_exps.scale"), e, &mut detach_list)?),
+                        match info.ty { super::GgmlType::BF16 => Dtype::BF16, super::GgmlType::F16 => Dtype::F16, _ => Dtype::F32 },
+                    ),
+                    None => (None, Dtype::F32),
                 };
                 let pre_ffw_norm_2 = load_norm(&p("pre_ffw_norm_2.weight"), c.hidden_size, &mut detach_list)?;
                 let post_ffw_norm_1 = load_norm(&p("post_ffw_norm_1.weight"), c.hidden_size, &mut detach_list)?;
                 let post_ffw_norm_2 = load_norm(&p("post_ffw_norm_2.weight"), c.hidden_size, &mut detach_list)?;
                 Some(Gemma4MoeBranch {
-                    router,
-                    router_scale,
-                    gate_exps,
-                    up_exps,
-                    down_exps,
-                    down_exps_scale,
-                    pre_ffw_norm_2,
-                    post_ffw_norm_1,
-                    post_ffw_norm_2,
+                    router, router_scale, gate_exps, up_exps, down_exps,
+                    down_exps_scale, down_exps_scale_src_dtype,
+                    pre_ffw_norm_2, post_ffw_norm_1, post_ffw_norm_2,
                 })
             } else {
                 None

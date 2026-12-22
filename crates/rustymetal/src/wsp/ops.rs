@@ -7,6 +7,10 @@ use crate::nn::{FeedForward, Linear, LlamaModel, Mixer};
 use crate::{Array, Dtype, Error, Result};
 use reference::ops::{add, div, mul, sqrt, sqrt_f64, sub};
 
+/// Maximum norm-preserving rescaling multiplier (`n_old / n_new`) in [`compute_projected_col`],
+/// preventing rounding-noise blowup on columns nearly collinear with the projected direction.
+pub const NORM_PRESERVE_MAX_RATIO: f32 = 2.0;
+
 /// Dense 2-D weight matrix target inside a decoder layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ColumnTarget {
@@ -206,8 +210,28 @@ pub(crate) enum PullbackKind {
     StandardMoeDown,
 }
 
-/// Pull residual-stream direction `d_res` back through Gemma 4 post-norm gains or Inkling 2
-/// static post-shortconv gains (`d_eff = normalize(d ⊙ g)`).
+/// Read Gemma 4's optional `layer_output_scale` (`F32 [1]`) as `f64` (`1.0` when absent).
+pub(crate) fn read_gemma4_layer_output_scale_f64(
+    gl: &crate::gemma4::Gemma4LayerExtra,
+    layer: usize,
+) -> Result<f64> {
+    match &gl.layer_output_scale {
+        None => Ok(1.0_f64),
+        Some(ls) => {
+            let v = ls.try_astype(Dtype::F32)?.to_vec()?;
+            if v.len() != 1 {
+                return Err(Error::Internal(format!(
+                    "Gemma 4 layer {layer} layer_output_scale len {} != 1",
+                    v.len()
+                )));
+            }
+            Ok(f64::from(v[0]))
+        }
+    }
+}
+
+/// Pull residual-stream direction `d_res` back through Gemma 4 post-norm gains (+ `layer_output_scale`)
+/// or Inkling 2 static post-shortconv gains (`d_eff = normalize(d ⊙ g)`).
 /// On linear-residual models, returns `normalize_f64(d_res)`.
 pub(crate) fn effective_dir_f64(
     model: &LlamaModel,
@@ -307,7 +331,13 @@ pub(crate) fn effective_dir_f64(
         }
     };
 
-    let pulled: Vec<f64> = d_res.iter().zip(&gain).map(|(&d, &g)| d * g).collect();
+    let s_l = read_gemma4_layer_output_scale_f64(gl, layer)?;
+    if !s_l.is_finite() || s_l == 0.0 {
+        return Err(Error::InvalidArgument(format!(
+            "effective_dir_f64: Gemma 4 layer {layer} has non-finite or zero layer_output_scale ({s_l})"
+        )));
+    }
+    let pulled: Vec<f64> = d_res.iter().zip(&gain).map(|(&d, &g)| (d * g) * s_l).collect();
     normalize_f64(&pulled)
 }
 
@@ -374,11 +404,19 @@ pub(crate) fn resolve_column_target(
             }
         }
     };
-    let Linear::Dense { w, .. } = lin else {
+    let Linear::Dense { w, bias } = lin else {
         return Err(Error::Unsupported(format!(
             "WSP edit on layer {layer} {target:?} requires Linear::Dense (quantised/GGUF refused)"
         )));
     };
+    if let Some(b) = bias {
+        let vals = b.try_astype(Dtype::F32)?.to_vec()?;
+        if vals.iter().any(|&v| v != 0.0) {
+            return Err(Error::Unsupported(format!(
+                "WSP edit on layer {layer} {target:?} refused: non-zero Linear::Dense.bias is not yet supported"
+            )));
+        }
+    }
     let &[rows, cols] = w.shape() else {
         return Err(Error::Internal(format!(
             "expected 2-D weight for layer {layer} {target:?}, got {:?}",
@@ -463,8 +501,11 @@ pub(crate) fn resolve_expert_target(
     Ok((w, num_e, rows, cols, key, pb))
 }
 
-/// Resolve Gemma 4 `down_exps_scale` (`F32 [E]`) at `layer`.
-pub(crate) fn resolve_gemma4_down_exps_scale(model: &LlamaModel, layer: usize) -> Result<(&Array, usize)> {
+/// Resolve Gemma 4 `down_exps_scale` (`F32 [E]`) and its on-disk source dtype at `layer`.
+pub(crate) fn resolve_gemma4_down_exps_scale(
+    model: &LlamaModel,
+    layer: usize,
+) -> Result<(&Array, usize, Dtype)> {
     let g4 = model.gemma4.as_ref().ok_or_else(|| {
         Error::Unsupported("ScaleExpertScalar requires a Gemma 4 model".into())
     })?;
@@ -478,7 +519,7 @@ pub(crate) fn resolve_gemma4_down_exps_scale(model: &LlamaModel, layer: usize) -
     let scale_arr = moe.down_exps_scale.as_ref().ok_or_else(|| {
         Error::Unsupported(format!("Gemma 4 layer {layer} has no down_exps_scale tensor"))
     })?;
-    Ok((scale_arr, scale_arr.size()))
+    Ok((scale_arr, scale_arr.size(), moe.down_exps_scale_src_dtype))
 }
 
 /// Resolve any [`TargetKey`] to `(weight_array, expert_base, rows, in_features)` for pre-validated
@@ -512,7 +553,7 @@ pub(crate) fn resolve_target_slice(
             Ok((w, e * rows * in_f, rows, in_f))
         }
         TargetKey::Gemma4DownExpsScale(l) => {
-            let (w, n) = resolve_gemma4_down_exps_scale(model, l)?;
+            let (w, n, _) = resolve_gemma4_down_exps_scale(model, l)?;
             Ok((w, 0, 1, n))
         }
     }
@@ -558,6 +599,7 @@ pub(crate) fn compute_projected_col(
     u_hat_f32: &[f32],
     alpha: f32,
     norm_preserving: bool,
+    collinearity_floor: f32,
 ) -> RawColumnBits {
     if alpha == 0.0 {
         return orig.clone();
@@ -581,8 +623,12 @@ pub(crate) fn compute_projected_col(
         }
         let n_old = sqrt(s_old);
         let n_new = sqrt(s_new);
-        if n_new > 0.0 && n_old.is_finite() && n_new.is_finite() {
-            let ratio = div(n_old, n_new);
+        if n_new >= mul(collinearity_floor, n_old)
+            && n_new > 0.0
+            && n_old.is_finite()
+            && n_new.is_finite()
+        {
+            let ratio = div(n_old, n_new).min(NORM_PRESERVE_MAX_RATIO);
             for v in &mut out {
                 *v = mul(*v, ratio);
             }

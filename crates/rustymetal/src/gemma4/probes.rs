@@ -7,8 +7,9 @@ use super::{
 use crate::llama4::scaled_tables_with_freqs;
 use crate::nn::{FeedForward, LlamaModel, Mixer};
 use crate::steer::{
-    self, AttentionWeightsTap, MlpActivationKind, MlpActivationTap, check_attn_probe_cap,
-    compute_key_window, exact_attention_weights, gather_leading_rows, push_mlp_tap_arrays,
+    self, AttentionOInputTap, AttentionWeightsTap, MlpActivationKind, MlpActivationTap,
+    check_attn_o_probe_cap, check_attn_probe_cap, compute_key_window, exact_attention_weights,
+    gather_leading_rows, push_mlp_tap_arrays,
 };
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, MatmulImpl, Result};
 
@@ -214,6 +215,152 @@ pub(crate) fn probe_attention_weights(
         for &idx in &pending {
             if let Some(tap) = &captured[idx] {
                 roots.push(&tap.weights);
+            }
+        }
+        crate::eval(&roots)?;
+    }
+    Ok(layers.iter().map(|&l| captured[l].clone()).collect())
+}
+
+pub(crate) fn probe_attention_o_inputs(
+    model: &LlamaModel,
+    g4: &Gemma4Extra,
+    tokens: &[u32],
+    layers: &[usize],
+    token_positions: Option<&[usize]>,
+    max_layers_per_pass: usize,
+) -> Result<Vec<Option<AttentionOInputTap>>> {
+    if g4.config.has_ple_or_kv_sharing() {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / shared-KV models are not yet supported by attention/MLP probes (deferred to Slice 2)".into(),
+        ));
+    }
+    let n = model.layers.len();
+    let c = &model.config;
+    let dt_act = model.activation_dtype();
+    let q_len = token_positions.map_or(tokens.len(), <[usize]>::len);
+    let mut tap_mask = vec![false; n];
+    let mut stop_at = 0usize;
+    for &l in layers {
+        let hd = g4.layers[l].head_dim;
+        check_attn_o_probe_cap(l, q_len, c.num_heads * hd, dt_act)?;
+        tap_mask[l] = true;
+        stop_at = stop_at.max(l);
+    }
+
+    let setup = prepare_gemma4_probe(model, g4, tokens)?;
+    let t = tokens.len();
+    let mut x = setup.x;
+    let mm = MatmulImpl::Exact;
+    let add = |a: &Array, b: &Array| a.try_binary(b, BinaryOp::Add);
+    let mut captured: Vec<Option<AttentionOInputTap>> = vec![None; n];
+    let mut pending: Vec<usize> = Vec::new();
+    let mut since_flush = 0usize;
+
+    for (i, (layer, gl)) in model.layers.iter().zip(&g4.layers).enumerate().take(stop_at + 1) {
+        let lora_ad = model.active_adapter();
+        let lora = |m: crate::lora::Module| lora_ad.get(i, m);
+        use crate::lora::Module as M;
+        let Mixer::Attention(a) = &layer.mixer else {
+            return Err(Error::Internal("Gemma 4 layer has non-attention mixer".into()));
+        };
+        let (hd, hkv) = (gl.head_dim, gl.num_kv_heads);
+        let h_in = layer.input_norm.forward(&x)?;
+        let (yq, yk, yv) = if gl.has_v_proj {
+            let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K), lora(M::V)])?;
+            let [yq, yk, yv] = qkv.as_slice() else {
+                return Err(Error::Internal("SWA qkv yields three outputs".into()));
+            };
+            (yq.clone(), yk.clone(), yv.clone())
+        } else {
+            let qk = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q), lora(M::K)])?;
+            let [yq, yk] = qk.as_slice() else {
+                return Err(Error::Internal("k_eq_v qk yields two outputs".into()));
+            };
+            (yq.clone(), yk.clone(), yk.clone())
+        };
+        let q_norm = a.q_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing q_norm".into()))?;
+        let k_norm = a.k_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing k_norm".into()))?;
+        let is_swa = g4.config.is_swa[i];
+        let (cos, sin) = if is_swa {
+            setup.rope_swa.as_ref().ok_or_else(|| Error::Internal("missing SWA RoPE tables".into()))?
+        } else {
+            setup.rope_glo.as_ref().ok_or_else(|| Error::Internal("missing global RoPE tables".into()))?
+        };
+        let q = q_norm.forward(&yq.try_reshape(&[1, t, c.num_heads, hd])?)?.try_transpose(&[0, 2, 1, 3])?.try_rope(cos, sin, false)?;
+        let k = k_norm.forward(&yk.try_reshape(&[1, t, hkv, hd])?)?.try_transpose(&[0, 2, 1, 3])?.try_rope(cos, sin, false)?;
+        let unit_v = if is_swa { &setup.unit_v_swa } else { &setup.unit_v_glo };
+        let v = yv.try_reshape(&[1, t, hkv, hd])?.try_rms_norm(unit_v, c.rms_norm_eps)?.try_transpose(&[0, 2, 1, 3])?;
+        let window = if is_swa { setup.swa_w } else { 0 };
+        let o = AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: 0, window })?;
+        let width = c.num_heads * hd;
+        let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, t, width])?;
+        let o_l = lora(M::O);
+        let o_in = crate::lora::scale_input(&o, o_l)?;
+        if tap_mask[i] {
+            let o_2d = o_in.try_reshape(&[t, width])?;
+            let o_input = gather_leading_rows(&o_2d, token_positions)?;
+            captured[i] = Some(AttentionOInputTap {
+                layer: i,
+                num_heads: c.num_heads,
+                head_dim: hd,
+                o_input,
+            });
+            pending.push(i);
+        }
+        if i == stop_at {
+            break;
+        }
+        let yo = match o_l {
+            Some(l) => {
+                let y = a.o.forward_with(&o_in, mm)?;
+                l.apply(&o_in.try_astype(Dtype::F32)?, &y)?
+            }
+            None => a.o.forward_with(&o_in, mm)?,
+        };
+        let u = add(&x, &gl.post_attn_norm.forward(&yo)?)?;
+        let h_mlp = layer.post_attn_norm.forward(&u)?;
+        let FeedForward::Dense(mlp) = &layer.mlp else {
+            return Err(Error::Internal("Gemma 4 Block.mlp must be Dense".into()));
+        };
+        let gu = crate::lora::adapt_all(mlp.gate_up.forward_with(&h_mlp, mm)?, &h_mlp, &[lora(M::Gate), lora(M::Up)])?;
+        let [yg, yu] = gu.as_slice() else {
+            return Err(Error::Internal("gate_up yields two outputs".into()));
+        };
+        let act_mlp = geglu(yg, yu)?;
+        let yd_mlp = crate::lora::linear_adapted(&mlp.down, &act_mlp, lora(M::Down), mm)?;
+        let y_ffn = match &gl.moe {
+            None => gl.post_ffn_norm.forward(&yd_mlp)?,
+            Some(moe) => {
+                let y1 = moe.post_ffw_norm_1.forward(&yd_mlp)?;
+                let y2 = run_gemma4_moe(moe, &u, t, c.hidden_size, c.rms_norm_eps, g4.config.num_experts_per_tok, &setup.unit_d_f32, &setup.inv_sqrt_d, mm)?;
+                gl.post_ffn_norm.forward(&add(&y1, &y2)?)?
+            }
+        };
+        let mut z = add(&u, &y_ffn)?;
+        if let Some(ls) = &gl.layer_output_scale {
+            z = z.try_astype(Dtype::F32)?.try_binary(ls, BinaryOp::Mul)?.try_astype(setup.dt)?;
+        }
+        x = steer::hook(&model.steer, i, z, 0, t)?;
+        since_flush += 1;
+        if since_flush >= max_layers_per_pass {
+            let mut roots: Vec<&Array> = Vec::with_capacity(1 + pending.len());
+            roots.push(&x);
+            for &idx in &pending {
+                if let Some(tap) = &captured[idx] {
+                    roots.push(&tap.o_input);
+                }
+            }
+            crate::eval(&roots)?;
+            pending.clear();
+            since_flush = 0;
+        }
+    }
+    if !pending.is_empty() {
+        let mut roots: Vec<&Array> = Vec::with_capacity(pending.len());
+        for &idx in &pending {
+            if let Some(tap) = &captured[idx] {
+                roots.push(&tap.o_input);
             }
         }
         crate::eval(&roots)?;

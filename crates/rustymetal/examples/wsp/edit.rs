@@ -6,9 +6,8 @@
 
 use super::common::{
     Budget, bounded_positions, effective_vocab_size, eval_kl_and_nlls, eval_mean_nll,
-    export_edited_outputs, extract_router_sparse, is_gguf_path, load_wsp_model,
-    mean_nonsink_head_mass_t0, mean_vec_f64, physical_num_layers, resolve_target_and_top_cols,
-    select_target_layer,
+    export_edited_outputs, extract_router_sparse, is_gguf_path, load_wsp_model, mean_vec_f64,
+    physical_num_layers, resolve_target_and_top_cols, select_target_layer,
 };
 use super::inkling2_driver::{
     build_inkling2_candidates, seed_inkling2_protect, sweep_inkling2_candidates,
@@ -22,8 +21,8 @@ use rustymetal::wsp::miner::{LabeledContrastiveSpan, mine_labeled_contrastive_sp
 use rustymetal::wsp::{
     ColumnTarget, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE, EditOp, ExpertTarget,
     MineConfig, RouterDriftConfig, TensorTarget, WeightEditSession, base_nll_drift_from_slices_t0,
-    check_kl_guard_t0, check_ppl_guard_t0, locate_attention_heads, locate_down_proj_columns,
-    locate_moe_expert_columns, moe_router_drift_t0,
+    check_kl_guard_t0, check_ppl_guard_t0, locate_attention_heads_differential,
+    locate_down_proj_columns, locate_moe_expert_columns, moe_router_drift_t0,
 };
 use rustymetal::{Dtype, Error, Result};
 
@@ -63,8 +62,8 @@ fn mine_residual_direction_t0(
             break;
         }
         let rec = &records[rq.rollout_idx];
-        let pre = model.pre_mlp_states_at(&rec.prompt_tokens, &[target_layer])?;
-        let vals = pre[0].try_astype(Dtype::F32)?.to_vec()?;
+        let hid = model.hidden_states_at(&rec.prompt_tokens, &[target_layer])?;
+        let vals = hid[0].try_astype(Dtype::F32)?.to_vec()?;
         for p in bounded_positions(rec.neg_span.0, rec.neg_span.1) {
             let row = &vals[p * d..(p + 1) * d];
             for (dst, &v) in sum_neg.iter_mut().zip(row) {
@@ -378,26 +377,24 @@ pub fn run(args: &EditArgs) -> Result<()> {
                     session.project_candidate(target_layer, TensorTarget::AttnOut, &d_raw)
                 && budget.take(2)
             {
-                let neg_at = model.attention_weights_at(
+                let neg_at = model.attention_o_inputs_at(
                     &ref_rec.prompt_tokens,
                     &[target_layer],
-                    &neg_pos,
+                    Some(&neg_pos),
                     args.layer_chunk,
                 )?;
-                let pos_at = model.attention_weights_at(
+                let pos_at = model.attention_o_inputs_at(
                     &ref_rec.prompt_tokens,
                     &[target_layer],
-                    &pos_pos,
+                    Some(&pos_pos),
                     args.layer_chunk,
                 )?;
                 if let (Some(nt), Some(pt)) = (
                     neg_at.first().and_then(Option::as_ref),
                     pos_at.first().and_then(Option::as_ref),
                 ) {
-                    let neg_mass = mean_nonsink_head_mass_t0(nt)?;
-                    let pos_mass = mean_nonsink_head_mass_t0(pt)?;
                     let heads =
-                        locate_attention_heads(&model, target_layer, &d_unit, &neg_mass, &pos_mass, 1)?;
+                        locate_attention_heads_differential(&model, target_layer, &d_unit, nt, pt, 1)?;
                     if let Some(h) = heads.first() {
                         for &s in SCALE_GRID {
                             candidates.push((

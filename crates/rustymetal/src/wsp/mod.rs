@@ -9,6 +9,7 @@ mod detach;
 pub mod gguf_export;
 pub mod guards;
 pub mod locate;
+mod locate_ext;
 pub mod loop_detect;
 pub mod miner;
 pub mod mutate;
@@ -33,6 +34,10 @@ pub use locate::{
     locate_down_proj_columns_looped, locate_expert_columns_differential_t0,
     locate_moe_expert_columns, locate_moe_expert_columns_looped, unconditional_moe_mean_act_t0,
 };
+pub use locate_ext::{
+    locate_attention_heads_differential, locate_attention_heads_differential_t0,
+    mean_attention_o_input_t0, mean_shared_expert_act_t0,
+};
 pub use loop_detect::{LoopConfig, LoopReport, detect_loop};
 pub use miner::{
     ContrastiveSpans, MineConfig, Rollout, RolloutQueries, TokenSpan, mine_contrastive_spans,
@@ -43,7 +48,8 @@ pub use mutate::{
     has_any_float_wsp_target,
 };
 pub use ops::{
-    ColumnTarget, EditOp, ExpertTarget, TargetKey, dot_f64, norm_f64, normalize_f64,
+    ColumnTarget, EditOp, ExpertTarget, NORM_PRESERVE_MAX_RATIO, TargetKey, dot_f64, norm_f64,
+    normalize_f64,
 };
 pub use session::{AppliedEdit, DEFAULT_COLLINEARITY_FLOOR, TensorTarget, WeightEditSession};
 pub use verify_quant::{

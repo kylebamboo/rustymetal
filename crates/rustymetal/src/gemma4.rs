@@ -11,7 +11,7 @@ pub(crate) use batch_decode::{
     finish_gemma4_moe_down, post_attn_norms, post_ffn_norms, run_gemma4_moe, run_gemma4_moe_mode,
     run_gemma4_moe_pre_down,
 };
-pub(crate) use probes::{probe_attention_weights, probe_mlp_activations};
+pub(crate) use probes::{probe_attention_o_inputs, probe_attention_weights, probe_mlp_activations};
 
 use crate::inkling2::tanh_f32;
 use crate::kvcache::{KvCache, KvCacheConfig, KvDims, KvEstimate, KvUse};
@@ -181,6 +181,7 @@ pub struct Gemma4MoeBranch {
     pub down_exps: Experts,
     /// Optional `blk.{i}.ffn_down_exps.scale` (`F32 [E]`).
     pub down_exps_scale: Option<Array>,
+    pub down_exps_scale_src_dtype: Dtype,
     /// `blk.{i}.pre_ffw_norm_2.weight` (`[D]`).
     pub pre_ffw_norm_2: RmsNorm,
     /// `blk.{i}.post_ffw_norm_1.weight` (`[D]`, applied to the dense shared MLP branch).

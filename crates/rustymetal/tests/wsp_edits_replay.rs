@@ -191,6 +191,10 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
     dir[0] = -0.0_f32;
     dir[1] = f32::from_bits(0x0000_0042);
     let u_vec: Vec<f32> = (0..g4st::D).map(|i| 0.05 * ((i % 5) as f32 - 2.0)).collect();
+    let r1_err = s_live.apply(&mut m_live, &EditOp::AddRank1 {
+        layer: 1, target: ColumnTarget::DenseMlp, cols: vec![2, 6], u_f32: u_vec, v_f32: vec![0.3, -0.4], alpha: 0.75,
+    }).unwrap_err();
+    assert!(matches!(r1_err, Error::Unsupported(ref m) if m == "EditOp::AddRank1 is not supported on post-normed Gemma 4 models"));
 
     let ops_to_apply = vec![
         EditOp::ProjectColumns {
@@ -211,14 +215,6 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
             layer: 1,
             head: 2,
             scale: 0.5,
-        },
-        EditOp::AddRank1 {
-            layer: 1,
-            target: ColumnTarget::DenseMlp,
-            cols: vec![2, 6],
-            u_f32: u_vec,
-            v_f32: vec![0.3, -0.4],
-            alpha: 0.75,
         },
         EditOp::ProjectExpertColumns {
             layer: 0,
@@ -611,6 +607,10 @@ fn gemma4_scalar_export_narrows_bf16_and_f16_gpu_cpu_no_mmap_0_ulp() {
         let expected_bytes: Vec<u8> = expected_u16.iter().flat_map(|u| u.to_le_bytes()).collect();
         let expected_rel_bits: Vec<u32> =
             expected_u16.iter().copied().map(|u| widen_fn(u).to_bits()).collect();
+        assert_eq!(
+            post_f32_bits, expected_rel_bits,
+            "{tag}: L10 in-memory pre-rounded down_exps_scale must match exported checkpoint 0-ULP"
+        );
         let edits_txt = s_author.edits_json();
         let shard_fname =
             if indexed { "model-00001-of-00002.safetensors" } else { "model.safetensors" };
