@@ -392,6 +392,26 @@ Given post-FFN residual $z = R_{\mathrm{dt}}(u + y_{\mathrm{comb}})$:
    `token_to_id`, falling back per byte to `<0xXX>` uppercase hex tokens when a symbol is absent.
 4. **Decoding**: `<0xXX>` byte tokens emit raw byte `0xXX`; normal tokens replace `"▁"` with `' '`.
 
+**Hugging Face `tokenizer.json` (`Tokenizer::from_file`, `tokenizer/load.rs` + `tokenizer/spm_bpe.rs`)**
+— the same model loaded from the HF file rather than the GGUF metadata:
+
+- **Accepted config**: normalizer `Sequence([Replace(" ", "▁")])`; pre-tokenizer `null` or
+  `Split { pattern: " ", behavior: "MergedWithPrevious", invert: false }`; decoder
+  `Sequence([Replace("▁", " "), ByteFallback, Fuse])`; model `BPE` with `byte_fallback: true`, no
+  dropout, no `ignore_merges`, and no `continuing_subword_prefix` / `end_of_word_suffix`. Anything
+  else is refused fail-closed (`normalizer …`, `pre_tokenizer …`, `decoder …`,
+  `HF Gemma 4 model must be byte-fallback BPE without dropout, ignore_merges or affixes`).
+- **Added tokens** are matched verbatim before the model (`verbatim_ids`), so a text span matching
+  a control token is never merged into neighbours; an added token with `normalized: true` is
+  refused (`HF Gemma 4 added token {content:?} uses normalized: true`).
+- **Merges** are ranked by their index in `model.merges` (packed `(left_id, right_id) ->
+  (rank, merged_id)` fast table when every merged token is in the vocab, else a `"left right"`
+  string fallback for synthetic merges); `▁` whitespace escaping and `<0xXX>` byte fallback are the
+  same rules as items 2–4 above. Missing `<0xXX>` for a byte that must be produced is refused
+  fail-closed.
+- Tests: `crates/rustymetal/tests/hf_gemma4_tokenizer.rs` (synthetic `tokenizer.json` round-trips,
+  fail-closed config validation, `dpo::chat` SFT/preference encoding).
+
 ---
 
 ## 5. Native LoRA / QLoRA & Test Obligations

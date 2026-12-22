@@ -35,7 +35,7 @@ no per-model form: `--draft-model` (use `draft_model` in a `--models-config` fil
 `--control-vector*` (including `--control-vector-layer-range`), the single-model sizing
 presets `--low-mem` and `--slots auto` (give `--slots N`, or per-model fields in a config file),
 and the single-model SSD offload flags `--offload`, `--mem-budget-mib`, `--moe-cache-mib`,
-`--ple`/`--shard` and `--engram` (refused: `--offload (no --models-config equivalent)`).
+`--pin-moe-layers`, `--ple`/`--shard` and `--engram` (refused: `--offload (no --models-config equivalent)`).
 `--mem-budget-mib` also cannot be combined with `--memory-budget` (exit `2`).
 
 **With `--models-config FILE`:** the file defines everything; on the command line only `--host`,

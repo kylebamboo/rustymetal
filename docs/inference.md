@@ -4,7 +4,10 @@
 
 - **Model directory** (Hugging Face / MLX layout): `config.json`, `tokenizer.json`, `*.safetensors`.
   Weights may be dense (f32/f16/bf16) or MLX affine-quantised (4/8-bit).
-  `LlamaModel::load(dir, Device::Gpu)`; `Tokenizer::from_file(dir.join("tokenizer.json"))`.
+  `LlamaModel::load(dir, Device::Gpu)`; `Tokenizer::from_file(dir.join("tokenizer.json"))`
+  (WordPiece, Unigram and byte-level BPE `tokenizer.json` files, plus Hugging Face Gemma 4 SPM-style BPE:
+  `Replace(" ", "▁")` normalizer + `Sequence([Replace("▁", " "), ByteFallback, Fuse])` decoder +
+  byte-fallback BPE with `<0xXX>` tokens and `▁` space escaping; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §4).
 - **GGUF file (single or multi-shard `*-00001-of-0000N.gguf`):** `let g = rustymetal::gguf::Gguf::open(path, Device::Gpu)?`, then `g.load_model()` and
   `Tokenizer::from_gguf(&g)` (when `split.count > 1`, pass shard 1 and sibling shards open automatically; supports `"gpt2"` byte-level BPE, `"llama"` score-based SentencePiece BPE, `"gemma4"` SPM-BPE, and `"bert"`/`"wpm"` WordPiece). Supported tensor types: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K,
   Q2_K, Q5_0, Q5_1, Q4_0, Q4_1, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M, TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0, Q2_0, PTQ1_0, so standard `_K_M`, `_K_S`, `IQ2_*`/`IQ3_*`/`IQ4_*` and legacy files load. Each
