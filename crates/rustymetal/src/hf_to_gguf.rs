@@ -547,6 +547,9 @@ pub fn lossless_outtype(dir: &Path) -> Result<GgmlType> {
         for t in tensors.iter().filter(|t| {
             !t.name.ends_with(".qscale_weight")
                 && !t.name.starts_with("vision_encoder.")
+                && !t.name.starts_with("vision_language_adapter.")
+                && !t.name.starts_with("patch_merger.")
+                && !t.name.starts_with("pre_mm_projector_norm.")
                 && !t.name.starts_with("mtp_")
                 && crate::prune::strip_vision::normalize(&t.name).ok().flatten().is_some_and(|n| {
                     !n.starts_with("mtp.")

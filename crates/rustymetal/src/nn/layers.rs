@@ -302,6 +302,11 @@ pub struct RmsNorm {
 }
 
 impl RmsNorm {
+    /// Create a plain (non-zero-centred) RMSNorm layer.
+    pub fn new(weight: Array, eps: f32) -> Self {
+        Self { weight, eps, zc_raw: None }
+    }
+
     /// `rms_norm(x, w)`; with an f32 weight on a narrower `x` (Qwen3.5's zero-centred norms,
     /// `w = 1 + stored`), the norm runs in f32 and rounds once: `R(rms_norm(f32(x), w))`.
     pub fn forward(&self, x: &Array) -> Result<Array> {

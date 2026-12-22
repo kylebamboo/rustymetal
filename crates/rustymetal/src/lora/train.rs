@@ -367,6 +367,21 @@ impl Batch {
         out
     }
 
+    /// `[B·W]` right-padding mask (`1` = pad, `0` = real), or `None` when every sequence fills `W`.
+    pub fn pad_mask(&self) -> Option<Vec<u32>> {
+        let w = self.width();
+        if self.seqs.iter().all(|(t, _)| t.len() - 1 == w) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.len() * w);
+        for (t, _) in &self.seqs {
+            let real = t.len() - 1;
+            out.extend(std::iter::repeat_n(0u32, real));
+            out.extend(std::iter::repeat_n(1u32, w - real));
+        }
+        Some(out)
+    }
+
     /// The targets in loss order (sequence, then position): (flattened input row, label).
     pub fn target_rows(&self) -> Vec<(usize, u32)> {
         let w = self.width();
@@ -397,7 +412,8 @@ pub fn batch_nll_sum(model: &LlamaModel, batch: &Batch) -> Result<Array> {
     let rows: Vec<u32> = tr.iter().map(|&(r, _)| to_u32(r)).collect::<Result<_>>()?;
     let ids: Vec<u32> = tr.iter().map(|&(_, id)| id).collect();
     let b = batch.len();
-    let x = model.hidden_states_batch(&batch.input_ids(), b)?.try_reshape(&[b * w, model.config.hidden_size])?;
+    let pad = batch.pad_mask().map(|m| Array::from_indices(&m, &[b, w], dev)).transpose()?;
+    let x = model.hidden_states_batch_padded(&batch.input_ids(), b, pad.as_ref())?.try_reshape(&[b * w, model.config.hidden_size])?;
     let x = x.try_take_rows(&Array::from_indices(&rows, &[n], dev)?)?;
     target_nlls(model, &x, &ids)?.try_sum(-1)
 }

@@ -81,7 +81,8 @@ pub(super) fn gather_batch_hidden(model: &LlamaModel, batch: &Batch) -> Result<(
     let rows: Vec<u32> = tr.iter().map(|&(r, _)| to_u32(r)).collect::<Result<_>>()?;
     let ids: Vec<u32> = tr.iter().map(|&(_, id)| id).collect();
     let b = batch.len();
-    let x = model.hidden_states_batch(&batch.input_ids(), b)?.try_reshape(&[b * w, model.config.hidden_size])?;
+    let pad = batch.pad_mask().map(|m| Array::from_indices(&m, &[b, w], model.device)).transpose()?;
+    let x = model.hidden_states_batch_padded(&batch.input_ids(), b, pad.as_ref())?.try_reshape(&[b * w, model.config.hidden_size])?;
     let x_tgt = x.try_take_rows(&Array::from_indices(&rows, &[n], model.device)?)?;
     Ok((x_tgt, ids))
 }

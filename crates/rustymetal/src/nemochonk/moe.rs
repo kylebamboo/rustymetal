@@ -62,6 +62,37 @@ pub struct NemoChonkMoe {
     pub relu_clamp: f32,
 }
 
+/// Run `ex` emitting `F32` partials so `combine` runs `dot_chain` in `F32` and rounds ONCE to `dt`.
+fn experts_forward_f32(
+    ex: &Experts,
+    x: &Array,
+    idx: &Array,
+    mm: crate::MatmulImpl,
+) -> Result<Array> {
+    match ex {
+        Experts::Dense { w } => {
+            if x.dtype() == w.dtype() {
+                mm.gather_matmul_f32(x, idx, w)
+            } else {
+                mm.gather_matmul_f32(&x.try_astype(w.dtype())?, idx, w)
+            }
+        }
+        Experts::Gguf { w } => {
+            let x32 = if x.dtype() == Dtype::F32 { x.clone() } else { x.try_astype(Dtype::F32)? };
+            mm.gather_gguf_matmul(&x32, idx, w)
+        }
+        Experts::Quantized { wq, scales, biases, group, bits } => {
+            if scales.dtype() == Dtype::F32 {
+                let x32 = if x.dtype() == Dtype::F32 { x.clone() } else { x.try_astype(Dtype::F32)? };
+                x32.try_gather_qmatmul(idx, wq, scales, biases, *group, *bits)
+            } else {
+                x.try_gather_qmatmul(idx, wq, scales, biases, *group, *bits)?.try_astype(Dtype::F32)
+            }
+        }
+        Experts::Offloaded(_) => Err(Error::Internal("offloaded Experts require moe_store dispatch".into())),
+    }
+}
+
 impl NemoChonkMoe {
     /// Forward pass: `cur` (`[rows, D]`, post-mixer read) feeds the shared expert, while
     /// `shortcut` (`[rows, D]`, pre-mixer read) feeds the router and routed latent experts.
@@ -88,10 +119,11 @@ impl NemoChonkMoe {
             .try_reshape(&[rows, 1, l_dim])?
             .try_broadcast_to(&[rows, self.top_k, l_dim])?;
         let up_out = clamped_relu2(&self.up.forward_with(&hb, &idx, mm)?, self.relu_clamp)?;
-        let down_out = self.down.forward_with(&up_out, &idx, mm)?;
+        let down_f32 = experts_forward_f32(&self.down, &up_out, &idx, mm)?;
 
         // Combine FP32 routed latent partials (dot_chain FMA), rounding ONCE to `dt`, then RMSNorm.
-        let combined = combine(&w, &down_out)?;
+        let w_f32 = if w.dtype() == Dtype::F32 { w } else { w.try_astype(Dtype::F32)? };
+        let combined = combine(&w_f32, &down_f32)?.try_astype(dt)?;
         let normed = self.routed_norm.forward(&combined)?;
         let routed = lin_forward(&self.latent_up, &normed, mm)?.try_astype(dt)?;
 

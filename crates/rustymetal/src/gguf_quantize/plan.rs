@@ -107,9 +107,9 @@ fn allows_quantization(t: &TensorInfo, leave_output: bool) -> bool {
         && !n.contains("indexer_compressor_ape.weight")
         && !n.contains("indexer.q_proj.weight")
         && !n.contains("indexer.k_proj.weight")
-        && !n.contains("indexer_attn_q_b.weight")
-        && !n.contains("indexer_attn_k.weight")
-        && !n.contains("indexer_proj.weight")
+        && !n.contains("indexer.attn_q_b.weight")
+        && !n.contains("indexer.attn_k.weight")
+        && !n.contains("indexer.proj.weight")
         && !is_unquantized_hc_param(n)
 }
 

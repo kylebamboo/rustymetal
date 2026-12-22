@@ -57,13 +57,13 @@ fn map_block_part(part: &str, is_gdp: bool) -> Option<(&'static str, bool, bool)
         "attention.w_beta.weight" if is_gdp => Some(("ssm_beta.weight", false, true)),
         "attention.decay.dt_bias" | "attention.decay.dt_bias.bias" if is_gdp => Some(("ssm_dt.bias", true, false)),
         "attention.o_norm.weight" if is_gdp => Some(("ssm_norm.weight", true, false)),
-        "attention.indexer.q_input_norm.weight" if !is_gdp => Some(("indexer_q_norm.weight", true, false)),
-        "attention.indexer.q_input_norm.bias" if !is_gdp => Some(("indexer_q_norm.bias", true, false)),
-        "attention.indexer.k_norm.weight" if !is_gdp => Some(("indexer_k_norm.weight", true, false)),
-        "attention.indexer.k_norm.bias" if !is_gdp => Some(("indexer_k_norm.bias", true, false)),
-        "attention.indexer.wq_b.weight" if !is_gdp => Some(("indexer_attn_q_b.weight", false, false)),
-        "attention.indexer.wk.weight" if !is_gdp => Some(("indexer_attn_k.weight", false, false)),
-        "attention.indexer.weights_proj.weight" if !is_gdp => Some(("indexer_proj.weight", true, false)),
+        "attention.indexer.q_input_norm.weight" if !is_gdp => Some(("indexer.q_norm.weight", true, false)),
+        "attention.indexer.q_input_norm.bias" if !is_gdp => Some(("indexer.q_norm.bias", true, false)),
+        "attention.indexer.k_norm.weight" if !is_gdp => Some(("indexer.k_norm.weight", true, false)),
+        "attention.indexer.k_norm.bias" if !is_gdp => Some(("indexer.k_norm.bias", true, false)),
+        "attention.indexer.wq_b.weight" if !is_gdp => Some(("indexer.attn_q_b.weight", true, false)),
+        "attention.indexer.wk.weight" if !is_gdp => Some(("indexer.attn_k.weight", false, false)),
+        "attention.indexer.weights_proj.weight" if !is_gdp => Some(("indexer.proj.weight", true, false)),
         "ffn.ffn.w1.weight" | "mlp.up_proj.weight" => Some(("ffn_up.weight", false, false)),
         "ffn.ffn.w2.weight" | "mlp.down_proj.weight" => Some(("ffn_down.weight", false, false)),
         "gate.weight" | "mlp.gate.weight" => Some(("ffn_gate_inp.weight", true, false)),
@@ -102,6 +102,9 @@ pub(super) fn plan_tensors(
                 dtype: t.dtype,
                 shape: t.shape,
             };
+            if raw_index.contains_key(&t.name) {
+                return Err(ferr(format!("duplicate tensor {:?} across safetensors shards", t.name)));
+            }
             ordered_names.push(t.name.clone());
             raw_index.insert(t.name, entry);
         }
@@ -250,15 +253,26 @@ pub(super) fn plan_tensors(
         let (Some(q), Some(k), Some(v)) = (q, k, v) else {
             return Err(ferr(format!("block {bid}: incomplete q/k/v_conv1d.weight set")));
         };
-        let conv_dim = q.shape[0] + k.shape[0] + v.shape[0];
-        let kk = q.shape[1];
+        let (qc, qk) = conv_shape_2d(&q.shape, bid, "q")?;
+        let (kc, kk_k) = conv_shape_2d(&k.shape, bid, "k")?;
+        let (vc, vk) = conv_shape_2d(&v.shape, bid, "v")?;
+        if qk != hp.gdp_conv || kk_k != hp.gdp_conv || vk != hp.gdp_conv {
+            return Err(ferr(format!(
+                "block {bid}: q/k/v_conv1d kernel widths ({qk}, {kk_k}, {vk}) must all equal {}",
+                hp.gdp_conv
+            )));
+        }
+        let conv_dim = qc
+            .checked_add(kc)
+            .and_then(|s| s.checked_add(vc))
+            .ok_or_else(|| ferr(format!("block {bid}: conv_dim overflow")))?;
         push(
             format!("layers.{bid}.attention.conv1d.weight"),
             format!("blk.{bid}.ssm_conv1d.weight"),
-            vec![kk, conv_dim],
+            vec![hp.gdp_conv, conv_dim],
             q.dtype.clone(),
             GgmlType::F32,
-            NcSource::GdpConvCat { q, k, v, heads: hp.gdp_heads },
+            NcSource::GdpConvCat { q, k, v, heads: hp.gdp_heads, k_rows: kc, v_rows: vc },
         );
     }
 
@@ -267,6 +281,9 @@ pub(super) fn plan_tensors(
         .map(|(b, m)| (b, "ffn_up_exps.weight", m))
         .chain(exp_w2.into_iter().map(|(b, m)| (b, "ffn_down_exps.weight", m)))
     {
+        if hp.num_experts == 0 {
+            return Err(ferr(format!("block {bid} {kind_name}: num_experts must be > 0")));
+        }
         if map.len() != hp.num_experts {
             return Err(ferr(format!(
                 "block {bid} {kind_name}: found {} experts, expected {}",
@@ -275,11 +292,35 @@ pub(super) fn plan_tensors(
             )));
         }
         let mut experts = Vec::with_capacity(hp.num_experts);
+        let mut want_dims: Option<(usize, usize)> = None;
         for eid in 0..hp.num_experts {
             let e = map.get(&eid).ok_or_else(|| ferr(format!("block {bid}: missing expert {eid}")))?;
+            let &[r, c] = e.shape.as_slice() else {
+                return Err(ferr(format!(
+                    "block {bid} {kind_name} expert {eid}: expected 2-D [rows, cols], got {:?}",
+                    e.shape
+                )));
+            };
+            if r == 0 || c == 0 {
+                return Err(ferr(format!(
+                    "block {bid} {kind_name} expert {eid}: empty shape {:?}",
+                    e.shape
+                )));
+            }
+            match want_dims {
+                None => want_dims = Some((r, c)),
+                Some((wr, wc)) if (r, c) != (wr, wc) => {
+                    return Err(ferr(format!(
+                        "block {bid} {kind_name} expert {eid}: shape [{r}, {c}] != [{wr}, {wc}]"
+                    )));
+                }
+                Some(_) => {}
+            }
             experts.push(e.clone());
         }
-        let (rows, cols) = (experts[0].shape[0], experts[0].shape[1]);
+        let Some((rows, cols)) = want_dims else {
+            return Err(ferr(format!("block {bid} {kind_name}: empty expert list")));
+        };
         let src_dt = experts[0].dtype.clone();
         push(
             format!("layers.{bid}.experts.*.{kind_name}"),
@@ -291,7 +332,22 @@ pub(super) fn plan_tensors(
         );
     }
 
+    for req in ["token_embd.weight", "output_norm.weight", "hc_head_read.weight"] {
+        if !planned.iter().any(|t| t.name == req) {
+            return Err(ferr(format!("nemochonk: missing required root tensor {req:?}")));
+        }
+    }
+
     Ok((planned, sources))
+}
+
+fn conv_shape_2d(shape: &[usize], bid: usize, which: &str) -> Result<(usize, usize)> {
+    match shape {
+        &[c, k] | &[c, 1, k] if c > 0 && k > 0 => Ok((c, k)),
+        _ => Err(ferr(format!(
+            "block {bid}: {which}_conv1d.weight must be 2-D [C, K] or 3-D [C, 1, K], got {shape:?}"
+        ))),
+    }
 }
 
 fn map_precomputed(

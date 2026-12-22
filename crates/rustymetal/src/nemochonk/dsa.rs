@@ -69,6 +69,21 @@ fn append_idx_k_3d(buf: Option<&Array>, new_rows: &Array, offset: usize, target:
     }
 }
 
+/// Multiply unrounded `F32` `x32` by `lin` without narrowing `x32` to BF16/F16.
+fn linear_f32_unrounded(lin: &Linear, x32: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+    match lin {
+        Linear::Dense { w, bias } if w.dtype() != Dtype::F32 => {
+            let w32 = w.try_astype(Dtype::F32)?;
+            let y = mm.matmul(x32, &w32.try_t()?)?;
+            match bias {
+                Some(b) => y.try_binary(&b.try_astype(Dtype::F32)?, BinaryOp::Add),
+                None => Ok(y),
+            }
+        }
+        _ => lin_forward(lin, x32, mm)?.try_astype(Dtype::F32),
+    }
+}
+
 impl NemoChonkDsaIndexer {
     /// Update cached FP32 `idx_k` (`kpool = 1`, `qwen4_idx_pool = None`) and compute sparse key
     /// selection [`QsaSelection`]. When `t_k <= self.top_k`, returns `AllCausal` silently without
@@ -114,18 +129,16 @@ impl NemoChonkDsaIndexer {
             return Ok((QsaSelection::AllCausal, next_k));
         }
 
-        // 2. Strict FP32 query + head weights.
+        // 2. Strict FP32 query + head weights (never narrow `q_in` or `x32` to BF16/F16).
         let dev = x.device();
         let x32 = x.try_astype(Dtype::F32)?;
         let q_in = x32.try_layer_norm(&self.q_input_norm.weight, &self.q_input_norm.bias, self.q_input_norm.eps)?;
-        let q = lin_forward(&self.wq_b, &q_in, mm)?
-            .try_astype(Dtype::F32)?
+        let q = linear_f32_unrounded(&self.wq_b, &q_in, mm)?
             .try_reshape(&[b, t_q, self.num_heads, self.head_dim])?
             .try_transpose(&[0, 2, 1, 3])?; // [B, H_idx, T_q, D_idx]
 
         let w_scale = reference::ops::rsqrt((self.head_dim * self.num_heads) as f32);
-        let w = lin_forward(&self.weights_proj, &x32, mm)?
-            .try_astype(Dtype::F32)?
+        let w = linear_f32_unrounded(&self.weights_proj, &x32, mm)?
             .try_binary(&Array::scalar(w_scale, dev)?, BinaryOp::Mul)?
             .try_transpose(&[0, 2, 1])?
             .try_reshape(&[b, self.num_heads, t_q, 1])?; // [B, H_idx, T_q, 1]
@@ -299,71 +312,81 @@ mod tests {
 
     #[test]
     fn dsa_select_tiled_tq_gt_64_matches_untiled_0ulp() -> Result<()> {
-        let (d, h_idx, d_idx, top_k) = (4usize, 1usize, 4usize, 8usize);
-        let dev = Device::Cpu;
-        let q_ln = LayerNorm {
-            weight: Array::from_slice(&vec![1.0f32; d], &[d], dev)?,
-            bias: Array::from_slice(&vec![0.0f32; d], &[d], dev)?,
-            eps: 1e-6,
-        };
-        let k_ln = LayerNorm {
-            weight: Array::from_slice(&vec![1.0f32; d_idx], &[d_idx], dev)?,
-            bias: Array::from_slice(&vec![0.0f32; d_idx], &[d_idx], dev)?,
-            eps: 1e-6,
-        };
-        let mk = |rows: usize, cols: usize, scale: f32| -> Result<Linear> {
-            let vals: Vec<f32> = (0..rows * cols).map(|i| (((i * 17 + 3) % 19) as f32 - 9.0) * scale).collect();
-            Ok(Linear::Dense { w: Array::from_slice(&vals, &[rows, cols], dev)?, bias: None })
-        };
-        let idx = NemoChonkDsaIndexer {
-            num_heads: h_idx,
-            head_dim: d_idx,
-            top_k,
-            q_input_norm: q_ln,
-            wq_b: mk(h_idx * d_idx, d, 0.05)?,
-            wk: mk(d_idx, d, 0.05)?,
-            k_norm: k_ln,
-            weights_proj: mk(h_idx, d, 0.05)?,
-        };
-
-        // Pre-populated k_store with offset = 4030, plus t_q = 70 (> DSA_SELECT_Q_TILE = 64)
-        // -> t_k = 4100 (> DSA_TILE_TK_THRESHOLD = 4096), triggering the tiled selection loop.
+        let (d, h_idx, d_idx, top_k) = (4usize, 4usize, 4usize, 8usize);
         let offset = 4030usize;
         let t_q = 70usize;
         let t_k = offset + t_q;
         let prev_vals: Vec<f32> = (0..offset * d_idx).map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.04).collect();
-        let prev_k = Array::from_slice(&prev_vals, &[1, offset, d_idx], dev)?;
         let x_vals: Vec<f32> = (0..t_q * d).map(|i| (((i * 29 + 5) % 31) as f32 - 15.0) * 0.05).collect();
-        let x = Array::from_slice(&x_vals, &[1, t_q, d], dev)?;
-        let cfg = KvCacheConfig::default();
 
-        let (sel, next_k) = idx.select_keys(&x, Some(&prev_k), Some(&cfg), offset, MatmulImpl::Exact)?;
-        let (tiled_idx, tiled_cnt) = match sel {
-            QsaSelection::Gathered { key_idx, counts, .. } => (key_idx, counts),
-            QsaSelection::AllCausal => return Err(Error::Internal("expected Gathered selection".into())),
-        };
-        // Compute direct untiled selection from the same k_store and verify bit-identical match.
-        let k_store = next_k.ok_or_else(|| Error::Internal("missing next_k".into()))?;
-        let x32 = x.try_astype(Dtype::F32)?;
-        let q_in = x32.try_layer_norm(&idx.q_input_norm.weight, &idx.q_input_norm.bias, idx.q_input_norm.eps)?;
-        let q = lin_forward(&idx.wq_b, &q_in, MatmulImpl::Exact)?
-            .try_astype(Dtype::F32)?
-            .try_reshape(&[1, t_q, h_idx, d_idx])?
-            .try_transpose(&[0, 2, 1, 3])?;
-        let w_scale = reference::ops::rsqrt((d_idx * h_idx) as f32);
-        let w = lin_forward(&idx.weights_proj, &x32, MatmulImpl::Exact)?
-            .try_astype(Dtype::F32)?
-            .try_binary(&Array::scalar(w_scale, dev)?, BinaryOp::Mul)?
-            .try_transpose(&[0, 2, 1])?
-            .try_reshape(&[1, h_idx, t_q, 1])?;
-        let k_t = k_store
-            .try_slice(1, 0, t_k)?
-            .try_reshape(&[1, 1, t_k, d_idx])?
-            .try_transpose(&[0, 1, 3, 2])?;
-        let s_full = idx.score_tile(&q, &w, &k_t, 1, t_q, t_k)?;
-        let (ref_idx, ref_cnt) = try_qsa_select(&s_full, offset, t_k, 1, top_k, top_k)?;
-        assert_eq!(tiled_idx.to_bits()?, ref_idx.to_bits()?);
-        assert_eq!(tiled_cnt.to_bits()?, ref_cnt.to_bits()?);
+        let mut cpu_bits = None;
+        let mut gpu_bits = None;
+        for dev in [Device::Cpu, Device::Gpu] {
+            let q_ln = LayerNorm {
+                weight: Array::from_slice(&vec![1.0f32; d], &[d], dev)?,
+                bias: Array::from_slice(&vec![0.0f32; d], &[d], dev)?,
+                eps: 1e-6,
+            };
+            let k_ln = LayerNorm {
+                weight: Array::from_slice(&vec![1.0f32; d_idx], &[d_idx], dev)?,
+                bias: Array::from_slice(&vec![0.0f32; d_idx], &[d_idx], dev)?,
+                eps: 1e-6,
+            };
+            let mk = |rows: usize, cols: usize, scale: f32| -> Result<Linear> {
+                let vals: Vec<f32> = (0..rows * cols).map(|i| (((i * 17 + 3) % 19) as f32 - 9.0) * scale).collect();
+                Ok(Linear::Dense { w: Array::from_slice(&vals, &[rows, cols], dev)?, bias: None })
+            };
+            let idx = NemoChonkDsaIndexer {
+                num_heads: h_idx,
+                head_dim: d_idx,
+                top_k,
+                q_input_norm: q_ln,
+                wq_b: mk(h_idx * d_idx, d, 0.05)?,
+                wk: mk(d_idx, d, 0.05)?,
+                k_norm: k_ln,
+                weights_proj: mk(h_idx, d, 0.05)?,
+            };
+
+            // Pre-populated k_store with offset = 4030, plus t_q = 70 (> DSA_SELECT_Q_TILE = 64)
+            // -> t_k = 4100 (> DSA_TILE_TK_THRESHOLD = 4096), triggering the tiled selection loop
+            // with H_idx = 4 (> 1) so the multi-head left-fold runs on both CPU and GPU.
+            let prev_k = Array::from_slice(&prev_vals, &[1, offset, d_idx], dev)?;
+            let x = Array::from_slice(&x_vals, &[1, t_q, d], dev)?;
+            let cfg = KvCacheConfig::default();
+
+            let (sel, next_k) = idx.select_keys(&x, Some(&prev_k), Some(&cfg), offset, MatmulImpl::Exact)?;
+            let (tiled_idx, tiled_cnt) = match sel {
+                QsaSelection::Gathered { key_idx, counts, .. } => (key_idx, counts),
+                QsaSelection::AllCausal => return Err(Error::Internal("expected Gathered selection".into())),
+            };
+            let k_store = next_k.ok_or_else(|| Error::Internal("missing next_k".into()))?;
+            let x32 = x.try_astype(Dtype::F32)?;
+            let q_in = x32.try_layer_norm(&idx.q_input_norm.weight, &idx.q_input_norm.bias, idx.q_input_norm.eps)?;
+            let q = linear_f32_unrounded(&idx.wq_b, &q_in, MatmulImpl::Exact)?
+                .try_reshape(&[1, t_q, h_idx, d_idx])?
+                .try_transpose(&[0, 2, 1, 3])?;
+            let w_scale = reference::ops::rsqrt((d_idx * h_idx) as f32);
+            let w = linear_f32_unrounded(&idx.weights_proj, &x32, MatmulImpl::Exact)?
+                .try_binary(&Array::scalar(w_scale, dev)?, BinaryOp::Mul)?
+                .try_transpose(&[0, 2, 1])?
+                .try_reshape(&[1, h_idx, t_q, 1])?;
+            let k_t = k_store
+                .try_slice(1, 0, t_k)?
+                .try_reshape(&[1, 1, t_k, d_idx])?
+                .try_transpose(&[0, 1, 3, 2])?;
+            let s_full = idx.score_tile(&q, &w, &k_t, 1, t_q, t_k)?;
+            let (ref_idx, ref_cnt) = try_qsa_select(&s_full, offset, t_k, 1, top_k, top_k)?;
+            let ti = tiled_idx.to_bits()?;
+            let tc = tiled_cnt.to_bits()?;
+            assert_eq!(ti, ref_idx.to_bits()?, "tiled vs untiled key_idx mismatch on {dev:?}");
+            assert_eq!(tc, ref_cnt.to_bits()?, "tiled vs untiled counts mismatch on {dev:?}");
+            if dev == Device::Cpu {
+                cpu_bits = Some((ti, tc));
+            } else {
+                gpu_bits = Some((ti, tc));
+            }
+        }
+        assert_eq!(gpu_bits, cpu_bits, "tiled H_idx=4 QsaSelect GPU vs CPU must be 0-ULP identical");
         Ok(())
     }
 }

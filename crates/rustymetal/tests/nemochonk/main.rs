@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod convert_and_surface;
+mod fp_invariants;
 mod safety_and_refusals;
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;
@@ -214,13 +215,13 @@ pub(crate) fn build_tiny_nemochonk_gguf(
             add(p("attn_k.weight"), vec![d, kv_out], wt, rng.vec(kv_out * d, 0.15));
             add(p("attn_v.weight"), vec![d, kv_out], wt, rng.vec(kv_out * d, 0.15));
             add(p("attn_output.weight"), vec![q_out, d], wt, rng.vec(d * q_out, 0.15));
-            add(p("indexer_q_norm.weight"), vec![d], GgmlType::F32, rng.pos_vec(d, 0.9, 0.2));
-            add(p("indexer_q_norm.bias"), vec![d], GgmlType::F32, rng.vec(d, 0.05));
-            add(p("indexer_k_norm.weight"), vec![spec.dsa_d], GgmlType::F32, rng.pos_vec(spec.dsa_d, 0.9, 0.2));
-            add(p("indexer_k_norm.bias"), vec![spec.dsa_d], GgmlType::F32, rng.vec(spec.dsa_d, 0.05));
-            add(p("indexer_attn_q_b.weight"), vec![d, spec.dsa_h * spec.dsa_d], wt, rng.vec(spec.dsa_h * spec.dsa_d * d, 0.15));
-            add(p("indexer_attn_k.weight"), vec![d, spec.dsa_d], wt, rng.vec(spec.dsa_d * d, 0.15));
-            add(p("indexer_proj.weight"), vec![d, spec.dsa_h], GgmlType::F32, rng.vec(spec.dsa_h * d, 0.15));
+            add(p("indexer.q_norm.weight"), vec![d], GgmlType::F32, rng.pos_vec(d, 0.9, 0.2));
+            add(p("indexer.q_norm.bias"), vec![d], GgmlType::F32, rng.vec(d, 0.05));
+            add(p("indexer.k_norm.weight"), vec![spec.dsa_d], GgmlType::F32, rng.pos_vec(spec.dsa_d, 0.9, 0.2));
+            add(p("indexer.k_norm.bias"), vec![spec.dsa_d], GgmlType::F32, rng.vec(spec.dsa_d, 0.05));
+            add(p("indexer.attn_q_b.weight"), vec![d, spec.dsa_h * spec.dsa_d], wt, rng.vec(spec.dsa_h * spec.dsa_d * d, 0.15));
+            add(p("indexer.attn_k.weight"), vec![d, spec.dsa_d], wt, rng.vec(spec.dsa_d * d, 0.15));
+            add(p("indexer.proj.weight"), vec![d, spec.dsa_h], GgmlType::F32, rng.vec(spec.dsa_h * d, 0.15));
         }
 
         if ff_arr[i] > 0 {
@@ -350,7 +351,7 @@ fn wide_residual_0ulp_gpu_cpu_and_reference() {
     }
 }
 
-fn make_gdp_layer(dev: Device) -> NemoChonkGdpLayer {
+pub(crate) fn make_gdp_layer(dev: Device) -> NemoChonkGdpLayer {
     let mut rng = Rng::new(42);
     let cfg = NemoChonkGdpConfig {
         num_groups: 2,
@@ -494,4 +495,28 @@ fn tiny_random_nemochonk_e2e_0ulp_gpu_cpu_and_prefill_decode_match() {
     let _ = m_gpu.forward(&tokens[..4], &mut c_direct, true).unwrap();
     let direct_next = m_gpu.forward(&[tokens[4]], &mut c_direct, true).unwrap().to_bits().unwrap();
     assert_eq!(after_rewind, direct_next, "m*3 speculative GDP rewind must be 0-ULP bit-identical");
+
+    // Padded B=2 hidden_states_batch_padded matches individual unpadded prefixes 0-ULP GPU == CPU.
+    let r0 = &[1u32, 5, 12];
+    let r1 = &[3u32, 9, 20, 7, 2];
+    let batch_toks = [1u32, 5, 12, 0, 0, 3, 9, 20, 7, 2];
+    let mask_vals = [0u32, 0, 0, 1, 1, 0, 0, 0, 0, 0];
+    let mut bh_cpu = Vec::new();
+    let mut bh_gpu = Vec::new();
+    for (dev, m) in [(Device::Cpu, &m_cpu), (Device::Gpu, &m_gpu)] {
+        let pm = Array::from_indices(&mask_vals, &[2, 5], dev).unwrap();
+        let bh = m.hidden_states_batch_padded(&batch_toks, 2, Some(&pm)).unwrap();
+        let ref0 = m.hidden_states(r0).unwrap().to_bits().unwrap();
+        let ref1 = m.hidden_states(r1).unwrap().to_bits().unwrap();
+        let got0 = bh.try_slice(0, 0, 1).unwrap().try_slice(1, 0, 3).unwrap().to_bits().unwrap();
+        let got1 = bh.try_slice(0, 1, 2).unwrap().to_bits().unwrap();
+        assert_eq!(got0, ref0, "padded batch row 0 prefix mismatch on {dev:?}");
+        assert_eq!(got1, ref1, "padded batch row 1 mismatch on {dev:?}");
+        if dev == Device::Cpu {
+            bh_cpu = bh.to_bits().unwrap();
+        } else {
+            bh_gpu = bh.to_bits().unwrap();
+        }
+    }
+    assert_eq!(bh_gpu, bh_cpu, "hidden_states_batch_padded GPU vs CPU must be 0-ULP");
 }

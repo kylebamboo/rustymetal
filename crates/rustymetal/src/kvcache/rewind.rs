@@ -139,7 +139,8 @@ pub fn compute_arch_fingerprint(model: &LlamaModel, kv: &KvCacheConfig) -> u64 {
         | (u32::from(model.nemotron_h.as_ref().is_some_and(|nh| nh.config.lfm2.is_some())) << 9)
         | (u32::from(model.nanbeige.is_some()) << 10)
         | (u32::from(c.hybrid.is_some()) << 11)
-        | (u32::from(c.moe.is_some()) << 12);
+        | (u32::from(c.moe.is_some()) << 12)
+        | (u32::from(model.nemochonk.is_some()) << 13);
     for v in [
         u64::from(flags), c.num_layers as u64, model.cache_layers() as u64, c.hidden_size as u64,
         c.num_heads as u64, c.num_kv_heads as u64, c.head_dim as u64, c.intermediate_size as u64,

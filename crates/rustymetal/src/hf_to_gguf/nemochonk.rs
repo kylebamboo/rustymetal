@@ -182,12 +182,18 @@ fn parse_hparams(root: &Json) -> Result<(NcHparams, Json)> {
     let ff_dense = get_u(cfg, &["intermediate_size", "hidden_dim"]).unwrap_or(0);
     let eps = get_f(cfg, &["rms_norm_eps", "norm_eps"]).unwrap_or(1e-5) as f32;
 
-    if let Some(c) = get_f(cfg, &["squared_relu_tanh_clamp_scale", "activation_clamp_value"])
-        && (c as f32 - DEFAULT_RELU_CLAMP).abs() > 1e-6
-    {
-        return Err(Error::InvalidArgument(format!(
-            "nemochonk: ClampedReLU2 clamp {c} must be finite and > 0"
-        )));
+    if let Some(c) = get_f(cfg, &["squared_relu_tanh_clamp_scale", "activation_clamp_value"]) {
+        let cf = c as f32;
+        if !cf.is_finite() || cf <= 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "nemochonk: ClampedReLU2 clamp {cf} must be finite and > 0"
+            )));
+        }
+        if (cf - DEFAULT_RELU_CLAMP).abs() > 1e-6 {
+            return Err(unsup(format!(
+                "nemochonk: ClampedReLU2 clamp {cf} is not supported (expected {DEFAULT_RELU_CLAMP})"
+            )));
+        }
     }
 
     let gdp_obj = cfg.get("gdp").unwrap_or(cfg);

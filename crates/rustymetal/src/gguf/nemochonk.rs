@@ -40,13 +40,13 @@ const LAYER_TENSORS: [&str; 38] = [
     "ssm_a",
     "ssm_dt.bias",
     "ssm_norm.weight",
-    "indexer_q_norm.weight",
-    "indexer_q_norm.bias",
-    "indexer_k_norm.weight",
-    "indexer_k_norm.bias",
-    "indexer_attn_q_b.weight",
-    "indexer_attn_k.weight",
-    "indexer_proj.weight",
+    "indexer.q_norm.weight",
+    "indexer.q_norm.bias",
+    "indexer.k_norm.weight",
+    "indexer.k_norm.bias",
+    "indexer.attn_q_b.weight",
+    "indexer.attn_k.weight",
+    "indexer.proj.weight",
     "ffn_norm.weight",
     "ffn_pre_exp_norm.weight",
     "ffn_routed_norm.weight",
@@ -246,6 +246,13 @@ impl Gguf {
             .get(&k("expert_weights_norm"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        if let Some(gf) = self.usize_key(&k("expert_gating_func"))?
+            && gf != 2
+        {
+            return Err(Error::Format(format!(
+                "nemochonk: unsupported expert_gating_func {gf} (expected 2 / SIGMOID)"
+            )));
+        }
         let routed_scale = self
             .f64_key(&k("expert_weights_scale"))?
             .map_or(1.0, |x| x as f32);
@@ -345,6 +352,9 @@ impl Gguf {
         let (d, layers) = (c.hidden_size, c.num_layers);
 
         for t in self.tensors() {
+            if self.is_nvfp4_scale_of(&t.name) {
+                continue;
+            }
             if let Some((l, rest)) = t.name.strip_prefix("blk.").and_then(|r| r.split_once('.'))
                 && let Ok(i) = l.parse::<usize>()
                 && l == i.to_string()
@@ -367,7 +377,18 @@ impl Gguf {
         let rd = TensorReader::new(self, moe_store);
         let float = |n: &str, s: &[usize]| rd.float(n, s);
         let linear = |n: &str, o: usize, i: usize| rd.linear(n, o, i);
+        let linear_f32_if_dense = |n: &str, o: usize, i: usize| -> Result<crate::nn::Linear> {
+            if self.need(n)?.ty.dtype().is_some() {
+                Ok(crate::nn::Linear::Dense { w: rd.float(n, &[o, i])?, bias: None })
+            } else {
+                rd.linear(n, o, i)
+            }
+        };
         let experts = |n: &str, s: [usize; 3]| rd.experts(n, s);
+        let mul_dim = |a: usize, b: usize, ctx: &str| -> Result<usize> {
+            a.checked_mul(b)
+                .ok_or_else(|| Error::Format(format!("nemochonk: dimension overflow for {ctx}")))
+        };
         let rms = |w: Array| RmsNorm { weight: w, eps: c.rms_norm_eps, zc_raw: None };
 
         let embed = linear("token_embd.weight", c.vocab_size, d)?;
@@ -410,47 +431,55 @@ impl Gguf {
 
                 let conv_w = float(&p("ssm_conv1d.weight"), &[g.conv_dim(), kk])?;
                 let conv_taps = NemoChonkGdpLayer::split_conv_taps(&conv_w, g.conv_dim(), kk)?;
+                let hn_dk = mul_dim(hn, dk, "gdp hn * dk")?;
+                let r_hn_dk = mul_dim(r, hn_dk, "gdp r * hn * dk")?;
+                let hn_dv = mul_dim(hn, dv, "gdp hn * dv")?;
+                let r_hn_dv = mul_dim(r, hn_dv, "gdp r * hn * dv")?;
+                let r_hn = mul_dim(r, hn, "gdp r * hn")?;
                 NemoChonkMixer::Gdp(Box::new(NemoChonkGdpLayer {
                     cfg: g.clone(),
-                    wq: linear(&p("attn_q.weight"), hn * dk, d)?,
-                    wk: linear(&p("attn_k.weight"), r * hn * dk, d)?,
-                    wv: linear(&p("attn_v.weight"), r * hn * dv, d)?,
-                    wg: linear(&p("attn_gate.weight"), hn * dv, d)?,
-                    wo: linear(&p("attn_output.weight"), d, hn * dv)?,
+                    wq: linear(&p("attn_q.weight"), hn_dk, d)?,
+                    wk: linear(&p("attn_k.weight"), r_hn_dk, d)?,
+                    wv: linear(&p("attn_v.weight"), r_hn_dv, d)?,
+                    wg: linear(&p("attn_gate.weight"), hn_dv, d)?,
+                    wo: linear(&p("attn_output.weight"), d, hn_dv)?,
                     ssm_alpha: linear(&p("ssm_alpha.weight"), hn, d)?,
-                    ssm_beta: linear(&p("ssm_beta.weight"), r * hn, d)?,
+                    ssm_beta: linear(&p("ssm_beta.weight"), r_hn, d)?,
                     conv_taps,
                     ssm_a: float(&a_name, &[hn])?,
                     dt_bias: float(&p("ssm_dt.bias"), &[hn])?,
-                    ssm_norm: float(&p("ssm_norm.weight"), &[hn * dv])?,
+                    ssm_norm: float(&p("ssm_norm.weight"), &[hn_dv])?,
                     eps: c.rms_norm_eps,
                 }))
             } else {
                 let dsa = &nc.dsa;
-                let q = linear(&p("attn_q.weight"), h_mqa * hd_mqa, d)?;
-                let kk = linear(&p("attn_k.weight"), hkv_mqa * hd_mqa, d)?;
-                let v = linear(&p("attn_v.weight"), hkv_mqa * hd_mqa, d)?;
+                let q_out = mul_dim(h_mqa, hd_mqa, "mqa num_heads * head_dim")?;
+                let kv_out = mul_dim(hkv_mqa, hd_mqa, "mqa num_kv_heads * head_dim")?;
+                let idx_q_out = mul_dim(dsa.num_heads, dsa.head_dim, "dsa num_heads * head_dim")?;
+                let q = linear(&p("attn_q.weight"), q_out, d)?;
+                let kk = linear(&p("attn_k.weight"), kv_out, d)?;
+                let v = linear(&p("attn_v.weight"), kv_out, d)?;
                 let indexer = NemoChonkDsaIndexer {
                     q_input_norm: LayerNorm {
-                        weight: float(&p("indexer_q_norm.weight"), &[d])?,
-                        bias: float(&p("indexer_q_norm.bias"), &[d])?,
+                        weight: float(&p("indexer.q_norm.weight"), &[d])?,
+                        bias: float(&p("indexer.q_norm.bias"), &[d])?,
                         eps: dsa.norm_eps,
                     },
                     k_norm: LayerNorm {
-                        weight: float(&p("indexer_k_norm.weight"), &[dsa.head_dim])?,
-                        bias: float(&p("indexer_k_norm.bias"), &[dsa.head_dim])?,
+                        weight: float(&p("indexer.k_norm.weight"), &[dsa.head_dim])?,
+                        bias: float(&p("indexer.k_norm.bias"), &[dsa.head_dim])?,
                         eps: dsa.norm_eps,
                     },
-                    wq_b: linear(&p("indexer_attn_q_b.weight"), dsa.num_heads * dsa.head_dim, d)?,
-                    wk: linear(&p("indexer_attn_k.weight"), dsa.head_dim, d)?,
-                    weights_proj: linear(&p("indexer_proj.weight"), dsa.num_heads, d)?,
+                    wq_b: linear_f32_if_dense(&p("indexer.attn_q_b.weight"), idx_q_out, d)?,
+                    wk: linear(&p("indexer.attn_k.weight"), dsa.head_dim, d)?,
+                    weights_proj: linear_f32_if_dense(&p("indexer.proj.weight"), dsa.num_heads, d)?,
                     num_heads: dsa.num_heads,
                     head_dim: dsa.head_dim,
                     top_k: dsa.top_k,
                 };
                 NemoChonkMixer::Mqa(Box::new(NemoChonkMqaLayer {
                     qkv: Projections::new(vec![q, kk, v])?,
-                    wo: linear(&p("attn_output.weight"), d, h_mqa * hd_mqa)?,
+                    wo: linear(&p("attn_output.weight"), d, q_out)?,
                     indexer,
                     num_heads: h_mqa,
                     num_kv_heads: hkv_mqa,
