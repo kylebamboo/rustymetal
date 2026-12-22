@@ -201,12 +201,12 @@ pub(crate) fn try_encode_gpu(
         enc.dispatch_threadgroups(grid, MTLSize::x(128));
         return Ok(1);
     }
-    // Narrow-N / large-K GEMMs with few 64x64 tiles (Qwen4's hyper-connection `[512, 8192] @ [260, 8192]^T`
-    // fills 40 of 80+ cores) take the split-K path too, with up to 16 splits (an `N = 1` gate; `N = 260`
+    // Narrow-N / large-K GEMMs with few 64x32 tiles (Qwen4's hyper-connection `[512, 8192] @ [260, 8192]^T`)
+    // take the split-K path too, with up to 16 splits (an `N = 1` gate; `N = 260`
     // gets 4): the split count aims at 1024 threadgroups of 16 x 32 tiles. That kernel re-reads the weights
     // once per 16 rows, which `bench_gguf_mm 64|128|256 mid` measured as harmless or better up to
     // N = 1920 (Q8_0, K = 4096 / 8192: M = 64 1.4x to 6x faster than the 64x64 GEMM, M = 128 1.35x to 4x, M = 256 equal).
-    let few_tiles = p.m > 32 && p.m <= 1024 && p.k >= 4096 && (p.n as usize).div_ceil(64) * (p.m as usize).div_ceil(64) * (p.batch as usize) < 64;
+    let few_tiles = p.m > 32 && p.m <= 1024 && p.k >= 4096 && (p.n as usize).div_ceil(32) * (p.m as usize).div_ceil(64) * (p.batch as usize) < 64;
     if (p.m <= 32 || few_tiles) && p.k >= 1024 && p.k.is_multiple_of(256) {
         let m_tiles = (p.m as usize).div_ceil(16);
         let base_tgs = (p.n as usize).div_ceil(32) * m_tiles * (p.batch as usize);
@@ -263,7 +263,7 @@ pub(crate) fn try_encode_gpu(
     } else if !super::params::use_t1_gemm_mm64(p.m) {
         (32usize, 64usize, 128usize, "mm32")
     } else {
-        (64usize, 64usize, 256usize, "mm64")
+        (64usize, 32usize, 128usize, "mm64")
     };
     let kname = format!("t1_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
     let pso = ctx.pipeline(&kname)?;
@@ -426,12 +426,18 @@ mod tests {
             assert!(crate::moe::bucket_spec(gg, &out1, &ins1, cap).unwrap().is_none());
             let (out2, ins2) = mk_inputs(40, 256, 32, 64);
             assert!(crate::moe::bucket_spec(gg, &out2, &ins2, cap).unwrap().is_none());
-            let (out3, ins3) = mk_inputs(32, 8, 32, 64);
+            let (out3, ins3) = mk_inputs(32, 8, 96, 160);
             let spec = crate::moe::bucket_spec(gg, &out3, &ins3, cap).unwrap().unwrap();
             assert_eq!(spec.bm, MatmulParams::SMALL_TILE_M);
-            assert!(crate::moe::use_fast_gguf_bucketed(GgufFormat::Q4_0, 32, 8, 64, cap));
-            let (out5, ins5) = mk_inputs(64, 4, 32, 64);
+            assert_eq!(spec.gx, [12, 20, 2, 3]); // small (mm32, BN=64): [96/8, 160/8, ceil(96/64), ceil(160/64)]
+            assert!(crate::moe::use_fast_gguf_bucketed(GgufFormat::Q4_0, 32, 8, 160, cap));
+            let (out5, ins5) = mk_inputs(64, 4, 96, 160);
             assert!(crate::moe::bucket_spec(gg, &out5, &ins5, cap).unwrap().is_some());
+            // Large bucket (`rows > e * 256` -> `mm64`, `BN = 32`): `gx[2..4]` holds `div_ceil(32)`.
+            let (out_big, ins_big) = mk_inputs(520, 2, 96, 160);
+            let spec_big = crate::moe::bucket_spec(gg, &out_big, &ins_big, cap).unwrap().unwrap();
+            assert_eq!(spec_big.bm, MatmulParams::TILE_M);
+            assert_eq!(spec_big.gx, [12, 20, 3, 5]); // [96/8, 160/8, 96/32, 160/32]
         }
         let (out_ns32, ins_ns32) = mk_inputs(32, 4, 32, 64);
         assert!(crate::moe::bucket_spec(gg, &out_ns32, &ins_ns32, true).unwrap().is_some());
