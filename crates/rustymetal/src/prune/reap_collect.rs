@@ -3,6 +3,7 @@
 
 use super::reap::{
     REAP_SCHEMA, ReapArtifact, ReapBlock, ReapCriterionMeta, ReapModelMeta, TokenWeight,
+    check_gguf_trailing_blocks, precheck_gguf_unloaded_mtp,
 };
 use super::safetensors_stream::write_atomic_bytes;
 use crate::gguf::{Gguf, GgufLoadOptions, Value};
@@ -23,7 +24,7 @@ static REAP_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 pub(crate) fn is_active() -> bool {
-    REAP_ACTIVE_COUNT.load(Ordering::Relaxed) != 0
+    REAP_ACTIVE_COUNT.load(Ordering::Relaxed) != 0 && SESSION.with(|c| c.borrow().is_some())
 }
 
 /// Options for [`collect_reap_model`] and [`collect_reap_path`].
@@ -214,6 +215,7 @@ impl Drop for SessionGuard {
     }
 }
 
+#[must_use]
 pub(crate) struct BlockScope {
     prev: Option<usize>,
     active: bool,
@@ -393,6 +395,7 @@ struct LoadedMoeGeometry {
     expert_count: usize,
     expert_used_count: usize,
     block_is_moe: Vec<bool>,
+    moe_mtp_depth: usize,
     is_gemma4: bool,
     is_inkling2_loop: bool,
     is_nemotron_h_latent: bool,
@@ -409,6 +412,7 @@ impl LoadedMoeGeometry {
             expert_count: e,
             expert_used_count: k,
             block_is_moe,
+            moe_mtp_depth: 0,
             is_gemma4: false,
             is_inkling2_loop: false,
             is_nemotron_h_latent: false,
@@ -454,33 +458,44 @@ fn inspect_loaded_model(model: &LlamaModel) -> Result<LoadedMoeGeometry> {
     let cfg_ek = model.config.moe.as_ref().map(|m| (m.num_experts, m.num_experts_per_tok));
     if let Some(ds) = &model.deepseek2 {
         let mut mask: Vec<bool> = ds.layers.iter().map(|l| matches!(l.mlp, FeedForward::Moe(_))).collect();
+        let mut mtp_depth = 0;
         if let Some(mtp) = &ds.mtp {
-            mask.extend(mtp.blocks.iter().map(|b| matches!(b.block.mlp, FeedForward::Moe(_))));
+            for (m, b) in mtp.blocks.iter().enumerate() {
+                let is_m = matches!(b.block.mlp, FeedForward::Moe(_));
+                if is_m { mtp_depth = m + 1; }
+                mask.push(is_m);
+            }
         }
-        let (e, k) = cfg_ek
-            .or_else(|| first_moe_pair(ds.layers.iter().map(|l| &l.mlp).chain(ds.mtp.iter().flat_map(|m| m.blocks.iter().map(|b| &b.block.mlp)))))
-            .unwrap_or((0, 0));
-        return LoadedMoeGeometry::plain("deepseek2", mask, e, k);
+        let (e, k) = cfg_ek.or_else(|| first_moe_pair(ds.layers.iter().map(|l| &l.mlp).chain(ds.mtp.iter().flat_map(|m| m.blocks.iter().map(|b| &b.block.mlp))))).unwrap_or((0, 0));
+        let mut g = LoadedMoeGeometry::plain("deepseek2", mask, e, k)?;
+        g.moe_mtp_depth = mtp_depth;
+        return Ok(g);
     }
     if let Some(g5) = &model.glm5 {
         let mut mask: Vec<bool> = g5.layers.iter().map(|l| matches!(l.mlp, FeedForward::Moe(_))).collect();
+        let mut mtp_depth = 0;
         if let Some(mtp) = &g5.mtp {
-            mask.extend(mtp.blocks.iter().map(|b| matches!(b.mlp, FeedForward::Moe(_))));
+            for (m, b) in mtp.blocks.iter().enumerate() {
+                let is_m = matches!(b.mlp, FeedForward::Moe(_));
+                if is_m { mtp_depth = m + 1; }
+                mask.push(is_m);
+            }
         }
-        let (e, k) = cfg_ek
-            .or_else(|| first_moe_pair(g5.layers.iter().map(|l| &l.mlp).chain(g5.mtp.iter().flat_map(|m| m.blocks.iter().map(|b| &b.mlp)))))
-            .unwrap_or((0, 0));
-        return LoadedMoeGeometry::plain("glm5next", mask, e, k);
+        let (e, k) = cfg_ek.or_else(|| first_moe_pair(g5.layers.iter().map(|l| &l.mlp).chain(g5.mtp.iter().flat_map(|m| m.blocks.iter().map(|b| &b.mlp))))).unwrap_or((0, 0));
+        let mut g = LoadedMoeGeometry::plain("glm5next", mask, e, k)?;
+        g.moe_mtp_depth = mtp_depth;
+        return Ok(g);
     }
     if let Some(q4) = &model.qwen4 {
         let mut mask: Vec<bool> = model.layers.iter().map(|l| matches!(l.mlp, FeedForward::Moe(_))).collect();
-        if let Some(mtp) = &q4.mtp {
-            mask.push(matches!(mtp.ffn, FeedForward::Moe(_)));
+        let mtp_moe = q4.mtp.as_ref().is_some_and(|mtp| matches!(mtp.ffn, FeedForward::Moe(_)));
+        if q4.mtp.is_some() {
+            mask.push(mtp_moe);
         }
-        let (e, k) = cfg_ek
-            .or_else(|| first_moe_pair(model.layers.iter().map(|l| &l.mlp).chain(q4.mtp.iter().map(|m| &m.ffn))))
-            .unwrap_or((0, 0));
-        return LoadedMoeGeometry::plain("qwen4exp", mask, e, k);
+        let (e, k) = cfg_ek.or_else(|| first_moe_pair(model.layers.iter().map(|l| &l.mlp).chain(q4.mtp.iter().map(|m| &m.ffn)))).unwrap_or((0, 0));
+        let mut g = LoadedMoeGeometry::plain("qwen4exp", mask, e, k)?;
+        g.moe_mtp_depth = usize::from(mtp_moe);
+        return Ok(g);
     }
     let mask = model.layers.iter().map(|l| matches!(l.mlp, FeedForward::Moe(_))).collect();
     let (e, k) = if let Some(go) = &model.gpt_oss {
@@ -512,14 +527,10 @@ pub fn filter_valid_calibration_tokens(tok: &Tokenizer, raw_ids: &[u32], extra_e
 /// pre-filtered `valid_tokens` under `ExecMode::Exact` (`E2.17`).
 pub fn collect_reap_model(model: &LlamaModel, valid_tokens: &[u32], opts: &ReapCollectOptions) -> Result<ReapArtifact> {
     if model.exec_mode == ExecMode::Fast {
-        return Err(Error::Unsupported(
-            "reap-collect: ExecMode::Fast is outside the T2 contract; use the default Exact mode".into(),
-        ));
+        return Err(Error::Unsupported("reap-collect: ExecMode::Fast is outside the T2 contract; use the default Exact mode".into()));
     }
     if model.matmul_impl != MatmulImpl::Exact || model.attn_impl != crate::AttnImpl::Exact {
-        return Err(Error::Unsupported(
-            "reap-collect: non-Exact matmul_impl or attn_impl is outside the T2 contract".into(),
-        ));
+        return Err(Error::Unsupported("reap-collect: non-Exact matmul_impl or attn_impl is outside the T2 contract".into()));
     }
     if model.active_adapter().is_some() {
         return Err(Error::Unsupported("reap-collect: merge LoRA adapters before collecting REAP statistics".into()));
@@ -540,6 +551,12 @@ pub fn collect_reap_model(model: &LlamaModel, valid_tokens: &[u32], opts: &ReapC
     };
     if usable.is_empty() {
         return Err(Error::InvalidArgument("reap-collect: calibration file yielded 0 usable tokens".into()));
+    }
+    if geom.moe_mtp_depth > 0 && (opts.ctx <= geom.moe_mtp_depth || usable.len() <= geom.moe_mtp_depth) {
+        return Err(Error::InvalidArgument(format!(
+            "reap-collect: MoE MTP depth {} requires --ctx > {0} and > {0} usable tokens (got ctx={}, tokens={})",
+            geom.moe_mtp_depth, opts.ctx, usable.len()
+        )));
     }
 
     let init_blocks = geom.block_is_moe.iter().map(|&m| m.then(|| ReapBlock::new_zeroed(geom.expert_count))).collect();
@@ -611,22 +628,20 @@ pub fn collect_reap_model(model: &LlamaModel, valid_tokens: &[u32], opts: &ReapC
     }
 
     let blocks = guard.take_blocks()?;
+    if let Some((b, _)) = blocks.iter().enumerate().find(|(_, blk)| blk.as_ref().is_some_and(|rb| rb.token_passes == 0)) {
+        return Err(Error::InvalidArgument(format!("reap-collect: MoE block {b} recorded 0 token_passes")));
+    }
     let arch = opts.arch_override.clone().unwrap_or_else(|| geom.default_arch.to_string());
     Ok(ReapArtifact {
         schema: REAP_SCHEMA.into(),
         model: ReapModelMeta {
-            arch,
-            block_count: geom.block_count,
-            expert_count: geom.expert_count,
-            expert_used_count: geom.expert_used_count,
-            hidden_size: model.config.hidden_size,
+            arch, block_count: geom.block_count, expert_count: geom.expert_count,
+            expert_used_count: geom.expert_used_count, hidden_size: model.config.hidden_size,
         },
         total_tokens: usable.len() as u64,
         criterion_meta: ReapCriterionMeta {
-            renormalize_router_weights: true,
-            gemma4_single_scale: geom.is_gemma4,
-            inkling2_loop_pass_norm: geom.is_inkling2_loop,
-            nemotron_h_latent_norm: geom.is_nemotron_h_latent,
+            renormalize_router_weights: true, gemma4_single_scale: geom.is_gemma4,
+            inkling2_loop_pass_norm: geom.is_inkling2_loop, nemotron_h_latent_norm: geom.is_nemotron_h_latent,
             token_weight: opts.token_weight,
         },
         blocks,
@@ -658,18 +673,17 @@ pub fn collect_reap_path(
         canonical_inputs.push(c);
     }
     let is_gguf = model_path.is_file() || model_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-    let (mut model, tok, extra_excluded, arch_name) = if is_gguf {
+    let (mut model, tok, extra_excluded, arch_name, pad_gguf_bc) = if is_gguf {
         if let Ok(c) = std::fs::canonicalize(model_path) {
             canonical_inputs.push(c);
         }
         let g = Gguf::open(model_path, device)?;
         for sp in g.shard_paths() {
-            if let Ok(cp) = std::fs::canonicalize(sp)
-                && !canonical_inputs.contains(&cp)
-            {
+            if let Ok(cp) = std::fs::canonicalize(sp) && !canonical_inputs.contains(&cp) {
                 canonical_inputs.push(cp);
             }
         }
+        precheck_gguf_unloaded_mtp(&g)?;
         let arch = g.get("general.architecture").and_then(Value::as_str).map(str::to_string);
         let mut excl = Vec::new();
         for key in [
@@ -680,15 +694,15 @@ pub fn collect_reap_path(
                 excl.push(id);
             }
         }
-        (g.load_model_with(GgufLoadOptions::default())?, Tokenizer::from_gguf(&g)?, excl, arch)
+        let loaded = g.load_model_with(GgufLoadOptions::default())?;
+        let pad_bc = check_gguf_trailing_blocks(&g, inspect_loaded_model(&loaded)?.block_count)?;
+        (loaded, Tokenizer::from_gguf(&g)?, excl, arch, pad_bc)
     } else {
         if !model_path.is_dir() {
             return Err(Error::Io(format!("{}: no such GGUF file or HF directory", model_path.display())));
         }
         for entry in std::fs::read_dir(model_path).map_err(|e| Error::Io(format!("{}: {e}", model_path.display())))? {
-            if let Ok(ent) = entry
-                && let Ok(cp) = std::fs::canonicalize(ent.path())
-            {
+            if let Ok(ent) = entry && let Ok(cp) = std::fs::canonicalize(ent.path()) {
                 canonical_inputs.push(cp);
             }
         }
@@ -702,7 +716,7 @@ pub fn collect_reap_path(
             push_json_token_ids(&root, k, &mut excl);
             push_json_token_ids(tc, k, &mut excl);
         }
-        (LlamaModel::load(model_path, device)?, Tokenizer::from_file(model_path.join("tokenizer.json"))?, excl, arch)
+        (LlamaModel::load(model_path, device)?, Tokenizer::from_file(model_path.join("tokenizer.json"))?, excl, arch, None)
     };
 
     model.exec_mode = ExecMode::Exact;
@@ -715,7 +729,10 @@ pub fn collect_reap_path(
     if run_opts.arch_override.is_none() {
         run_opts.arch_override = arch_name;
     }
-    let artifact = collect_reap_model(&model, &valid_ids, &run_opts)?;
+    let mut artifact = collect_reap_model(&model, &valid_ids, &run_opts)?;
+    if let Some(gguf_bc) = pad_gguf_bc {
+        artifact.pad_trailing_dense_blocks(gguf_bc);
+    }
     let json_bytes = artifact.to_json_bytes()?;
     write_atomic_bytes(output_path, &json_bytes, &canonical_inputs)?;
     Ok(artifact)

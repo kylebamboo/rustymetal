@@ -1,6 +1,7 @@
 //! `rustymetal.reap/1` JSON calibration schema, strict reader/writer (`<= 1 MiB`), and T0
 //! deterministic expert selection (`docs/FP_CONTRACT_PRUNE.md` §§3–4).
 
+use crate::gguf::{ArrayValue, Gguf, Value};
 use crate::json::{self, Json};
 use crate::{Error, Result};
 use std::io::Read;
@@ -98,11 +99,7 @@ pub struct ReapBlock {
 
 impl ReapBlock {
     pub fn new_zeroed(expert_count: usize) -> Self {
-        Self {
-            token_passes: 0,
-            fire: vec![0u64; expert_count],
-            wsum: vec![0.0_f64; expert_count],
-        }
+        Self { token_passes: 0, fire: vec![0u64; expert_count], wsum: vec![0.0_f64; expert_count] }
     }
 }
 
@@ -144,16 +141,12 @@ pub struct ReapSelectionPlan {
 fn check_exact_keys(fields: &[(String, Json)], allowed: &[&str]) -> Result<()> {
     for (k, _) in fields {
         if !allowed.contains(&k.as_str()) {
-            return Err(Error::Format(format!(
-                "reap-slice: REAP file has unknown field {k:?}"
-            )));
+            return Err(Error::Format(format!("reap-slice: REAP file has unknown field {k:?}")));
         }
     }
     for &req in allowed {
         if !fields.iter().any(|(k, _)| k == req) {
-            return Err(Error::Format(format!(
-                "reap-slice: REAP file is missing field {req:?}"
-            )));
+            return Err(Error::Format(format!("reap-slice: REAP file is missing field {req:?}")));
         }
     }
     Ok(())
@@ -579,9 +572,7 @@ impl ReapArtifact {
         self.validate_for_model(spec)?;
         let e_tot = spec.expert_count;
         if keep_experts == 0 || keep_experts > e_tot {
-            return Err(Error::InvalidArgument(format!(
-                "reap-slice: --keep-experts {keep_experts} is outside 1..={e_tot}"
-            )));
+            return Err(Error::InvalidArgument(format!("reap-slice: --keep-experts {keep_experts} is outside 1..={e_tot}")));
         }
         let n_group = spec.n_group.max(1);
         if n_group > 1 {
@@ -608,9 +599,7 @@ impl ReapArtifact {
         };
         let eff_top_k = top_k_override.unwrap_or(spec.expert_used_count);
         if eff_top_k == 0 || eff_top_k > max_k {
-            return Err(Error::InvalidArgument(format!(
-                "reap-slice: --top-k {eff_top_k} is outside 1..={max_k}"
-            )));
+            return Err(Error::InvalidArgument(format!("reap-slice: --top-k {eff_top_k} is outside 1..={max_k}")));
         }
 
         let group_size = e_tot / n_group;
@@ -652,10 +641,93 @@ impl ReapArtifact {
             keep_per_block.push(Some(kept));
         }
 
-        Ok(ReapSelectionPlan {
-            keep_experts,
-            eff_top_k,
-            keep_per_block,
-        })
+        Ok(ReapSelectionPlan { keep_experts, eff_top_k, keep_per_block })
     }
+
+    /// Extend `blocks` with `None` up to `gguf_block_count` for GGUFs whose trailing
+    /// `nextn_predict_layers` blocks are dense or had `nextn.*` tensors stripped.
+    pub(crate) fn pad_trailing_dense_blocks(&mut self, gguf_block_count: usize) {
+        if gguf_block_count > self.blocks.len() {
+            self.blocks.resize(gguf_block_count, None);
+            self.model.block_count = gguf_block_count;
+        }
+    }
+}
+
+pub(crate) fn parse_blk_prefix(name: &str) -> Option<(usize, &str)> {
+    let rest = name.strip_prefix("blk.")?;
+    let (b_str, tail) = rest.split_once('.')?;
+    let b = b_str.parse::<usize>().ok().filter(|&i| b_str == i.to_string())?;
+    Some((b, tail))
+}
+
+pub(crate) fn gguf_usize_or_first(v: &Value) -> Option<usize> {
+    if let Some(u) = v.as_u64() {
+        return usize::try_from(u).ok();
+    }
+    v.as_array()
+        .and_then(ArrayValue::to_u64s)
+        .and_then(|vec| vec.into_iter().find(|&x| x > 0).or(Some(0)))
+        .and_then(|u| usize::try_from(u).ok())
+}
+
+pub(crate) fn is_gguf_split_expert_stem(tn: &str) -> bool {
+    tn.split_once('.').is_some_and(|(p, r)| {
+        matches!(p, "ffn_gate" | "ffn_up" | "ffn_down" | "ffn_gate_up")
+            && r.bytes().next().is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+pub(crate) fn is_gguf_routed_moe_tail(tn: &str) -> bool {
+    tn == "ffn_gate_inp.weight"
+        || (!tn.contains("_shexp") && tn.contains("_exps."))
+        || is_gguf_split_expert_stem(tn)
+}
+
+/// Inspect GGUF `{arch}.block_count` (`gguf_bc`) against `loaded_block_count`.
+/// Fails closed (`Error::Unsupported`) if any unloaded trailing block `b in loaded_block_count..gguf_bc`
+/// carries routed MoE tensors; otherwise returns `Ok(Some(gguf_bc))` when trailing `None` padding is needed.
+pub(crate) fn check_gguf_trailing_blocks(g: &Gguf, loaded_block_count: usize) -> Result<Option<usize>> {
+    let Some(arch) = g.get("general.architecture").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(gguf_bc) = g.get(&format!("{arch}.block_count")).and_then(gguf_usize_or_first) else {
+        return Ok(None);
+    };
+    if gguf_bc <= loaded_block_count {
+        return Ok(None);
+    }
+    for t in g.tensors() {
+        if let Some((b, tail)) = parse_blk_prefix(&t.name)
+            && (loaded_block_count..gguf_bc).contains(&b)
+            && is_gguf_routed_moe_tail(tail.strip_prefix("nextn.").unwrap_or(tail))
+        {
+            return Err(Error::Unsupported(format!(
+                "reap-collect: GGUF trailing MTP block {b} carries unloaded MoE tensor {:?} and cannot be calibrated",
+                t.name
+            )));
+        }
+    }
+    Ok(Some(gguf_bc))
+}
+
+/// Upfront pre-load refusal for GGUF architectures whose loader never instantiates `nextn_predict_layers`.
+pub(crate) fn precheck_gguf_unloaded_mtp(g: &Gguf) -> Result<()> {
+    let Some(arch) = g.get("general.architecture").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if matches!(
+        arch,
+        "deepseek2" | "kimi_k2" | "mistral4" | "glm_moe_dsa" | "glm4_moe_lite" | "glm5next" | "glm5-next" | "qwen4exp"
+    ) {
+        return Ok(());
+    }
+    let mtp = g.get(&format!("{arch}.nextn_predict_layers")).and_then(gguf_usize_or_first).unwrap_or(0);
+    let Some(bc) = g.get(&format!("{arch}.block_count")).and_then(gguf_usize_or_first) else {
+        return Ok(());
+    };
+    if mtp > 0 && bc > mtp {
+        let _ = check_gguf_trailing_blocks(g, bc - mtp)?;
+    }
+    Ok(())
 }
