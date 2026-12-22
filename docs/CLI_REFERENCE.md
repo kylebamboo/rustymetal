@@ -480,4 +480,45 @@ rustymetal config [show [--json] | path | get <key> | set <key> <value> | unset 
 - **Allowed keys:** `schema_version` (`1`), `host`, `port` (`1..=65535`), `models_dir`, `default_model`, `api_key`. Unknown keys are rejected fail-closed (`config: unknown key "<k>" in <path>`, exit `1`).
 - **Security:** Directories are created `0700`, writes go through `.config.json.tmp.<pid>` with `0600` + `create_new` + `sync_all()` + atomic `rename`, and `api_key` is always masked (`***`) in text and `--json` output.
 
+### 9.4 `rustymetal status`
+
+Zero-crate loopback status & `--watch` dashboard for a running `rustymetal serve` instance. Polls `GET /health`, `/props`, `/slots`, and `/metrics` over `std::net::TcpStream` (sending `Authorization: Bearer <api_key>` whenever `api_key` is configured via CLI, `RUSTYMETAL_API_KEY`, or `config.json`).
+
+```sh
+rustymetal status [--host <HOST>] [--port <PORT>] [--api-key <KEY>] [--pid <PID>] [--watch] [--interval-ms <MS>] [--json]
+```
+
+| Flag | Default | Guidance |
+|---|---|---|
+| `--host <HOST>`, `--port <PORT>` | Config / env / `127.0.0.1:8080` | Target server endpoint. |
+| `--api-key <KEY>` | Config / `RUSTYMETAL_API_KEY` | Optional Bearer token sent to authenticated servers. |
+| `--pid <PID>` | Managed `serve.pid` (if present) | Optional PID for Darwin `phys_footprint` inspection (`proc_pid_rusage`). |
+| `--watch`, `--interval-ms <MS>` | Off, `1000` (min `50`) | Continuously poll until `SIGINT`/`SIGTERM` (`install_interrupt_handler()`). |
+| `--json` | Off | Emit structured JSON snapshot(s) on stdout. |
+
+- **`/metrics` `501` handling:** If `serve` was started without `--metrics`, exits `0` cleanly with `"metrics_enabled":false` (`--json`) or `metrics: disabled (start serve with --metrics)` (terminal).
+- **`EPERM` footprint fallback:** If Darwin refuses `proc_pid_rusage` for `--pid`, emits `status: note: process footprint unavailable for pid <PID> (EPERM)` on `stderr` and continues.
+- **Terminal hygiene:** Honors `NO_COLOR` and non-TTY (zero ANSI escape codes).
+
+### 9.5 `rustymetal bench`
+
+Consumer ScoreCard (`PublicScoreCard` + `FeelTier`), Apple Silicon throughput telemetry, deterministic `ExecMode::Exact` `eval-v1` correctness gates, and opt-in zero-PII `rustymetal-lb-v1` leaderboard sharing ([FP_CONTRACT_EVAL.md](FP_CONTRACT_EVAL.md)).
+
+```sh
+rustymetal bench <model> [--ctx <N>] [--pp <N>] [--steps <N>] [--exact|--t2] [--cpu] \
+  [--attn exact|flash] [--kv-quant none|q8|q4] [--offload auto|none|engram|moe|layer] \
+  [--eval] [--share [--dry-run] [--yes]] [--json | --markdown]
+```
+
+| Flag | Default | Guidance |
+|---|---|---|
+| `<model>` / `-m`, `--model` | Config `default_model` | Local path, filename, stem, or catalog slug. |
+| `--ctx`, `--ctx-size <N>` | `8192` | Context length; pass `32768` to run 32K long-context decode (`Full` ScoreCard stamina mode; otherwise `Quick` mode with `Long-Project Stamina: N/A (quick mode — run with --ctx 32768)`). |
+| `--pp <N>`, `--steps <N>` | `512`, `64` | Prefill prompt token count and sequential decode steps. |
+| `--exact`, `--t2`, `--cpu` | Off (`Fast` timing) | Run timing phase in `ExecMode::Exact` (`--cpu` implies `--exact`). Recorded in `engine.exec_mode`. |
+| `--eval` | Off | Run all 4 `eval-v1` gates (`code`, `math`, `niah`, `tool_call`) strictly in `ExecMode::Exact`, sequential (`batch=1, tq=1, mtp=0`), neutral greedy sampling (`temperature=0, seed=0, enable_thinking=false`). Fails closed if `niah` exceeds `--ctx`. |
+| `--share` | Off (zero network I/O) | Requires `--eval`. Runs client zero-PII self-check (`bench: refused to share: PII rule "<r>" matched field "<f>"`, exit `1`), prompts TTY `[y/N]` (non-TTY without `--yes` exits `2`: `bench: --share requires interactive confirmation or explicit --yes`), and submits canonical `rustymetal-lb-v1` JSON to `https://rustymetal.org/api/v1/leaderboard` via hardened `/usr/bin/curl`. |
+| `--dry-run`, `--yes` | Off | `--dry-run` prints canonical `rustymetal-lb-v1` wire JSON with zero network I/O; `--yes` confirms `--share` non-interactively. |
+| `--json`, `--markdown` | Terminal ScoreCard-first | `--json` emits a sibling `"scorecard"` (`"scorecard_version":"scorecard-v1"`) alongside local telemetry (never included in `rustymetal-lb-v1` or `payload_sha256`). `--markdown` prints the ScoreCard table first, then raw telemetry. |
+
 ---

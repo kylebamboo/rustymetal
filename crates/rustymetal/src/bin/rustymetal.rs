@@ -71,6 +71,8 @@ subcommands:
   doctor                         Host hardware, Metal wired limit, swap & header-only local model check
   models        (model)          List, pull (hardened HTTPS), inspect, select, and remove local models
   config                         Inspect and update persistent CLI settings (~/.config/rustymetal/config.json)
+  status                         Live loopback dashboard for a running rustymetal serve instance (--watch, --json)
+  bench                          Consumer ScoreCard, throughput benchmark, Exact eval-v1 gates & optional --share
   bench-decode  (bench_decode)   Single-token decode throughput, kernel profile & reference logits hash
   bench-prefill (bench_prefill)  Prompt prefill throughput across sequence lengths
   bench-long    (bench_long)     Long-context prefill + decode benchmark
@@ -115,6 +117,14 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         }
         "config" => {
             cli::config::run_cli(rest);
+            Ok(())
+        }
+        "status" => {
+            cli::status::run_cli(rest);
+            Ok(())
+        }
+        "bench" => {
+            cli::bench::run_cli(rest);
             Ok(())
         }
         "bench-decode" | "bench_decode" => bench_decode::run_cli(rest),
