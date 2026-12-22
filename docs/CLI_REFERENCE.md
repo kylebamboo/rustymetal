@@ -432,7 +432,7 @@ gram.solve_rhs_rows_in_place_t0(&mut rhs, d_model, 8)?; // rhs now holds Delta_W
 
 ## 9. Host diagnostics, model management & persistent configuration (`doctor`, `models`, `config`)
 
-`rustymetal status` and `rustymetal bench` are [§9.4](#94-rustymetal-status) and [§9.5](#95-rustymetal-bench).
+`rustymetal status` and `rustymetal bench` are [§9.4](#94-rustymetal-status) and [§9.5](#95-rustymetal-bench). `rustymetal daemon` (`up`, `down`), `launch` / `disconnect`, and `setup` are [§9.6](#96-rustymetal-daemon-up-down), [§9.7](#97-rustymetal-launch--rustymetal-disconnect), and [§9.8](#98-rustymetal-setup).
 
 ### 9.1 `rustymetal doctor`
 
@@ -539,14 +539,16 @@ rustymetal daemon start [<model>] [--host <HOST>] [--port <PORT>] [--alias <NAME
 rustymetal daemon stop [--timeout-ms <MS>] [--json]
 rustymetal daemon status [--json]
 rustymetal daemon restart [<model>] [start-options...]
-rustymetal daemon logs [--lines <N>]
+rustymetal daemon logs [-n|--lines <N>]
 rustymetal up [<model>] [start-options...]    # alias for `daemon start`
 rustymetal down [--timeout-ms <MS>] [--json]  # alias for `daemon stop`
 ```
 
-- **Secret hygiene (`RUSTYMETAL_API_KEY`):** `rustymetal serve` accepts `RUSTYMETAL_API_KEY` as a fallback when `--api-key` is omitted (CLI `--api-key` takes precedence; empty env is ignored). `daemon` passes the API key to `serve` strictly via the `RUSTYMETAL_API_KEY` environment variable — never on argv, never in `serve.json` (which records only `api_key_set: bool`), and never in `serve.log`.
-- **Loopback bind guard:** Managed `serve` starts with `--metrics` on `127.0.0.1` by default. Non-loopback binds without an API key are refused with exit `2` (`daemon: REFUSED: non-loopback bind '<HOST>' without api_key (pass --allow-unauthenticated-bind to override)`).
-- **PID-reuse safety:** Before `status` or `stop`, `daemon` verifies `pid > 1`, `metal::host::pid_rusage(pid).start_abstime == saved`, and `proc_name_for_pid(pid) == Some("rustymetal")` (signaling exclusively via `metal::host::signal_term_verified`). On mismatch, state is cleared with `daemon: note: stale serve.pid (<PID>) start_abstime mismatch; cleared state` on `stderr` and no signal is sent.
+- **Secret hygiene (`RUSTYMETAL_API_KEY`):** `daemon` resolves the key as CLI `--api-key`, then `RUSTYMETAL_API_KEY`, then `config.json` (empty env is ignored). The child `serve` receives it only as `RUSTYMETAL_API_KEY`; when no key is set, that variable is removed from the child. It is never placed on argv, never written to `serve.json` (which records only `api_key_set: bool`), and never written to `serve.log`. `rustymetal serve` itself uses `--api-key` when present, otherwise a non-empty `RUSTYMETAL_API_KEY`, and does not read `config.json`. With `--models-config`, a resolved key replaces the file's `api_key`.
+- **Passthrough refusals:** Arguments after `--` are forwarded to `serve`, except bind and key flags, which exit `2` before any process is signaled. `--api-key` and `--api-key=...` print `daemon: REFUSED: do not pass --api-key after '--' (kept off argv)`. `--host`, `--host=...`, `-p`, `--port`, and `--port=...` print `daemon: REFUSED: pass '<arg>' before '--' so bind policy and state stay enforced`.
+- **Loopback bind guard:** Managed `serve` always starts with `--metrics`. Defaults are `127.0.0.1` and port `8080` (`-p` / `--port` must be `> 0`; `-c` / `--ctx-size` must be `>= 2`). A non-loopback host without an API key is refused with exit `2` (`daemon: REFUSED: non-loopback bind '<HOST>' without api_key (pass --allow-unauthenticated-bind to override)`). Loopback is `localhost` (any case), `::1`, or any address `IpAddr::is_loopback` accepts, including `127.0.0.0/8`.
+- **Restart validates before stop:** `daemon restart` resolves the model, bind policy, and `--` passthrough before it signals the running process. `--dry-run` prints that plan (`daemon start (dry-run): http://<host>:<port> model=<path> api_key_set=<bool> args=<argv>`, or JSON `dry_run`, `host`, `port`, `model`, `api_key_set`, `state_dir`, `args`) and does not stop or spawn. A usage error or bind/passthrough refusal exits `2`. Without `--dry-run`, a missing model exits `1` with `no model specified (pass <model> or run rustymetal models use)` or `model '<id>' not found in <dir>`. Those exits leave the live process and `serve.pid` / `serve.json` untouched. `--dry-run` keeps an unresolved name as the model string and also does not stop. A path that exists on disk is accepted even when it is not in the models directory. A plan that passes stops with the default timeout of `5000` ms (`restart` has no `--timeout-ms`) and then starts. `start` while a verified daemon is already running exits `1` (`already running (pid <PID> on <HOST>:<PORT>)`). If the new pid cannot be recorded (`pid_rusage` failure, or the `serve.json` / `serve.pid` write), the child is killed and the command exits `1`.
+- **PID-reuse safety:** `start`, `status`, `stop`, and `restart` require `pid > 1`, a non-zero saved `start_abstime`, `metal::host::pid_rusage(pid).start_abstime == saved`, and `proc_name_for_pid(pid) == Some("rustymetal")`. A mismatch clears `serve.pid` and `serve.json` and prints `daemon: note: stale serve.pid (<PID>) start_abstime mismatch; cleared state` on stderr. No signal is sent unless `metal::host::signal_term_verified` confirms that identity. `EPERM` from `pid_rusage` does not clear state and does not signal (`daemon: cannot verify pid <PID> (EPERM); not signaling`, exit `1`). `stop` `--timeout-ms` defaults to `5000` and must be `>= 50`; a timeout exits `1` with `daemon: timed out waiting for pid <PID> to exit`. `logs` prints the last `-n` / `--lines` lines of `serve.log` (default `50`, must be `> 0`). `up` is `daemon start` and `down` is `daemon stop`, both as top-level commands and as `daemon` subcommands. Short flags on start: `-m` / `--model`, `-p` / `--port`, `-c` / `--ctx-size`, `-np` / `--slots`.
 
 ### 9.7 `rustymetal launch` & `rustymetal disconnect`
 
@@ -558,25 +560,34 @@ rustymetal launch <claude|aider|opencode|cline|open-webui|editor> [--host <HOST>
 rustymetal disconnect [<tool> | --all] [--force] [--json]
 ```
 
+Defaults are host `127.0.0.1` and port `8080` (`-p` must be `> 0`). The model alias is `-m` / `--model`, else config `default_model`, else `rustymetal`. The API key is CLI `--api-key`, then `RUSTYMETAL_API_KEY`, then `config.json`. When none is set, env and config patches use the placeholder token `rustymetal`. `--dry-run` masks a real key as `***`.
+
 | Tool | Mode | Behavior |
 |---|---|---|
 | `list` | Read-only | Lists all supported adapters, default config directories, and active backup state with zero writes. |
-| `claude` | Env | Exports `ANTHROPIC_BASE_URL=http://<host>:<port>` (no `/v1`), `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY=""`, `ANTHROPIC_MODEL`, plus case-insensitive unioned `NO_PROXY` & `no_proxy` containing `127.0.0.1,localhost,::1`. |
-| `aider` | Env | Exports `OPENAI_API_BASE=http://<host>:<port>/v1`, `OPENAI_API_KEY`, unioned `NO_PROXY` & `no_proxy`, and passes `--model openai/<alias>`. |
-| `opencode`, `cline`, `open-webui`, `editor` | Config | Fails closed if the tool's config directory is missing (`launch <tool>: config dir <dir> not found; pass --dry-run to preview`, exit `1`). `--dry-run` previews patched JSON with zero writes. Saves backups in `0700` `<state>/backups/` (`0600` `<tool>.orig.json` and `manifest.json` with `{tool, target_path, backup_file, orig_sha256, patched_sha256, existed, mode}`), never overwriting an existing `.orig.json` while active in `manifest.json`. |
+| `claude` | Env | Runs `claude`. Sets `ANTHROPIC_BASE_URL=http://<host>:<port>` (no `/v1`; a bare IPv6 host is bracketed), `ANTHROPIC_AUTH_TOKEN` (resolved key or `rustymetal`), `ANTHROPIC_API_KEY=""`, `ANTHROPIC_MODEL`, plus case-insensitive unioned `NO_PROXY` and `no_proxy` that always include `127.0.0.1`, `localhost`, and `::1`. Extra args after `--` are the process args. |
+| `aider` | Env | Runs `aider` with `--model openai/<alias>` before any extra args. Sets `OPENAI_API_BASE=http://<host>:<port>/v1`, `OPENAI_API_KEY` (resolved key or `rustymetal`), and the same `NO_PROXY` / `no_proxy` union. |
+| `opencode` | Config | `$XDG_CONFIG_HOME/opencode` or `$HOME/.config/opencode`, file `opencode.json`. Sets `provider.rustymetal` (`name` `RustyMetal`, `options.baseURL` with `/v1`, `options.apiKey`) plus a model entry, and `model` to `rustymetal/<alias>`. |
+| `cline` | Config | `$XDG_CONFIG_HOME/cline` or `$HOME/.cline`, file `settings.json`. Sets `apiProvider` `openai`, `openAiBaseUrl` (with `/v1`), `openAiApiKey`, and `openAiModelId`. |
+| `open-webui` | Config | `$XDG_CONFIG_HOME/open-webui` or `$HOME/.open-webui`, file `config.json`. Sets `openai_api_base_urls`, `openai_api_keys`, and `default_models`. |
+| `editor` | Config | `$XDG_CONFIG_HOME/continue` or `$HOME/.continue`, file `config.json`. Upserts the `models[]` entry whose `title` is `RustyMetal` (`provider` `openai`, `apiBase` with `/v1`, `apiKey`, `model`). |
 
-- **Hash-verified atomic `disconnect`:** Verifies `sha256(current) == patched_sha256` before restoring. External edits are refused with exit `1` (`disconnect: REFUSED: '<PATH>' modified since launch (pass --force to overwrite)`). Restores atomically via `.restore.tmp.<pid>` + original file mode + `sync_all()` + `rename`, or deletes the newly created config file when `existed == false`.
+- **Config patch:** A missing config directory fails closed (`launch <tool>: config dir <dir> not found; pass --dry-run to preview`, exit `1`). `--dry-run` prints the patched JSON and writes nothing. A symlink target is refused. Backups live in `0700` `<state>/backups/` as `0600` `<tool>.orig.json` and `manifest.json` (`schema_version` `1`; fields `tool`, `target_path`, `backup_file`, `orig_sha256`, `patched_sha256`, `existed`, `mode`). An existing `.orig.json` is not overwritten while that tool is still in the manifest. A second launch whose path differs exits `1` (`launch <tool>: active backup exists for '<path>' (run rustymetal disconnect <tool> first)`). `manifest.json` is saved before the live config file is replaced, so a failed replace still has the backup. `disconnect` then sees a hash mismatch and refuses until `--force`.
+- **Hash-verified atomic `disconnect`:** Verifies `sha256(current) == patched_sha256` before restoring. External edits, or a file that was never replaced, are refused with exit `1` (`disconnect: REFUSED: '<PATH>' modified since launch (pass --force to overwrite)`). A backup whose bytes do not match `orig_sha256` is refused (`disconnect: backup '<path>' integrity mismatch`). Symlink targets and symlink backups are refused. Restore writes `.restore.tmp.<pid>` with the original mode, `sync_all()`, and `rename`, or deletes the file when `existed == false`. `--all` together with a tool name is a usage error (exit `2`). No matching manifest entry prints `disconnect: no active backup for '<tool>'`.
 
 ### 9.8 `rustymetal setup`
 
 Interactive Apple Silicon RAM-tier wizard mapping `preflight::probe()` unified memory to curated `catalog.rs` presets (zero network I/O).
 
 ```sh
-rustymetal setup [--models-dir <DIR>] [--model <ID>] [--host <HOST>] [--port <PORT>] [--dry-run] [--yes] [--json]
+rustymetal setup [--models-dir <DIR>] [-m|--model <ID>] [--host <HOST>] [-p|--port <PORT>] [--dry-run] [-y|--yes] [--json]
 ```
+
+RAM tier is `preflight::probe().physical_memory >> 30` (missing memory is `0`): `0..=18` is `8-18 GB`, `19..=28` is `24 GB`, `29..=40` is `32-36 GB`, `41..=56` is `48 GB`, `57..=80` is `64 GB`, and anything larger is `96-128+ GB`. Recommendations are the catalog entries with `ram_tier_gb <= ram_gb`, largest tier then largest file first, at most four. If none fit, the first two catalog entries are used. The default selection is the first recommendation. `--model` must be a catalog id or filename (`setup: unknown catalog preset '<id>' (run rustymetal models list --catalog)`). Wired-limit text is the same guidance `doctor` prints. Next steps are `models pull` when the selection is not already in `models_dir`, then `daemon start`, `launch claude --model <id>`, and `status`.
 
 - `--dry-run` prints the detected RAM tier, wired-memory guidance, recommended presets, and next steps with zero writes and zero stdin blocking.
 - Non-TTY invocations without `--yes` or `--dry-run` exit `2` cleanly without hanging (`setup: non-interactive stdin requires --yes or --dry-run`).
-- `--yes` (or interactive confirmation on a TTY) creates `models_dir` if absent and atomically saves `config.json` (`0700`/`0600`).
+- On a TTY, the first prompt is `Choose preset [1-N] (Enter for <id>)`. Enter keeps the default. A number in range picks that recommendation. Any other catalog id or filename is accepted. Anything else exits `1` (`setup: invalid selection "<text>"`). The second prompt is `Write defaults ...? [Y/n]`. `y`, `yes`, or an empty line applies. Any other answer prints `setup: cancelled (no changes written)`.
+- `--yes` (`-y`) skips both prompts. It creates `models_dir` when it is absent and atomically saves `host`, `port`, `models_dir`, and `default_model` in `config.json` (`0700` / `0600`). A symlink or non-directory is refused (`setup: refusing non-directory or symlink models_dir <path>`).
 
 ---
