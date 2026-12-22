@@ -296,9 +296,9 @@ pub fn apply_config_launch(
             (false, orig_mode)
         };
 
+    save_manifest(backups, &manifest)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     atomic_write_mode(&target_path, &format!(".{filename}.tmp.{}.{seq}", std::process::id()), patched_json.as_bytes(), write_mode)?;
-    save_manifest(backups, &manifest)?;
 
     Ok(ConfigLaunchResult {
         tool: tool.into(), target_path, backup_path: Some(backup_path), patched_json,

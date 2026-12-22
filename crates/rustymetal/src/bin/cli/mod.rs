@@ -207,13 +207,24 @@ mod tests {
         assert!(spec.api_key_set);
         let log_line = format_startup_log_line(&spec, 4242);
         assert!(!log_line.contains(secret) && log_line.contains("api_key_set=true"));
-        assert!(
-            build_serve_spawn_spec(
-                "127.0.0.1", 8080, "/tmp/q.gguf", None, None, None,
-                &["--api-key".into(), secret.into()], None, false,
-            )
-            .is_err()
-        );
+        for forbidden in [
+            vec!["--api-key".into(), secret.into()],
+            vec!["--api-key=secret".into()],
+            vec!["--host".into(), "0.0.0.0".into()],
+            vec!["--host=0.0.0.0".into()],
+            vec!["-p".into(), "9000".into()],
+            vec!["--port".into(), "9000".into()],
+            vec!["--port=9000".into()],
+        ] {
+            assert!(
+                build_serve_spawn_spec(
+                    "127.0.0.1", 8080, "/tmp/q.gguf", None, None, None,
+                    &forbidden, None, false,
+                )
+                .is_err(),
+                "expected passthrough refusal for {forbidden:?}"
+            );
+        }
         let refused = build_serve_spawn_spec(
             "0.0.0.0", 8080, "/tmp/q.gguf", None, None, None, &[], None, false,
         );
