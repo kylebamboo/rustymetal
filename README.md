@@ -65,7 +65,7 @@ Vision: `rustymetal serve --mmproj mmproj-BF16.gguf gemma-4-26B-A4B-it-Q4_0.gguf
 - Vision input is images only: no video or audio; animated WebP is refused; TGA/PSD/HDR/PNM are refused; at most 16 images per request.
 - Not every architecture has vision, speculative decoding or LoRA; unsupported GGUF architectures are refused at load with a clear error.
 - The Nemotron-H and LFM2 chat templates are clean-room ones (Nemotron's real-template check is not run; LFM2's real template renders identically to Python jinja2 on the committed cases). LFM2 tool calls (`<|tool_call_start|>[f(a=1)]`) are not parsed: they come back as content.
-- Paged KV is not used by `serve` (each slot holds a contiguous cache); long contexts need memory (Muse 1.5: 3.5 GB of KV at 32k).
+- Paged KV is not used by `serve` (each slot holds a contiguous cache); long contexts need memory (Muse 1.5: 3.5 GB of KV at 32k). The block-table pool exists as a library primitive (`kvcache::PagedKvPool`, 256-token CoW blocks, exact `Prim::KvAttentionPaged`; [inference.md](docs/inference.md)).
 - Speed: decode is 0.7 to 1.0 of llama.cpp on most models and prefill 0.68 to 0.80 (table [above](#what-040-changed-in-speed)). The default `Fast` tier is not bit-exact against the CPU reference; `--exact` is.
 - Pre-1.0: flags and the Rust API can change between minor versions ([CHANGELOG.md](CHANGELOG.md)).
 
