@@ -248,6 +248,7 @@ fn prefill_scratch_slot() -> MutexGuard<'static, Option<Buffer>> {
 }
 
 /// Suppress [`clear_prefill_scratch`] until the guard drops (including on panic unwind).
+#[must_use = "the scratch stays pinned only until this guard is dropped"]
 pub(crate) struct PrefillScratchPin(());
 
 impl Drop for PrefillScratchPin {

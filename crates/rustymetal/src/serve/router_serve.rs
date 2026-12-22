@@ -28,6 +28,8 @@ impl RouterShutdownHandle {
 
 /// Bind `cfg.host:cfg.port` and run the multi-model router until shutdown.
 pub fn serve_router_blocking(cfg: RouterConfig, models: Vec<ModelEntryConfig>) -> Result<()> {
+    router::check_unique_aliases(&models)?;
+    cfg.validate()?;
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| Error::Io(format!("bind {bind_addr}: {e}")))?;

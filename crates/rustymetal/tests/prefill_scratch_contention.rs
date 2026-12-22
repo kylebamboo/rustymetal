@@ -12,13 +12,18 @@ mod common;
 
 use common::{D, F, V, temp_dir, tiny_model_sized, tokenizer};
 use rustymetal::kvcache::KvCacheConfig;
+use rustymetal::random::SamplerChainParams;
+use rustymetal::serve::chat::ThoughtProtocol;
+use rustymetal::serve::engine::GenerationJob;
+use rustymetal::serve::logprobs::SampleExt;
 use rustymetal::serve::{
-    ModelEntryConfig, PersistConfig, PreloadedModel, RouterConfig, RouterShutdownHandle, ServeConfig,
-    check_models_config_cli_flags, parse_router_config_json, serve_router_preloaded,
+    AdapterSetKey, ModelEntryConfig, PersistConfig, PreloadedModel, RouterConfig, RouterShutdownHandle, ServeConfig,
+    check_models_config_cli_flags, parse_router_config_json, serve_router_blocking, serve_router_preloaded,
 };
 use rustymetal::{AttnImpl, Device, Error, ExecMode};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,6 +53,8 @@ fn serve_cli(args: &[&str]) -> (Option<i32>, String) {
 }
 
 const PINNED_ZERO: &str = "--prefill-time-budget-ms must be >= 1";
+const PINNED_SINGLE_MODEL: &str =
+    "--prefill-time-budget-ms requires multi-model router mode (-m ALIAS=PATH, multiple -m, or --models-config)";
 
 #[test]
 fn cli_refuses_zero_and_invalid_prefill_time_budget_ms_with_exit_2() {
@@ -118,6 +125,27 @@ fn models_config_zero_budget_exits_2_and_flag_is_allowed() {
     let (code, err) = serve_cli(&["--models-config", missing.to_str().unwrap(), "--port", "0", "--prefill-time-budget-ms", "40"]);
     assert_ne!(code, Some(2), "{err}");
     assert!(err.contains("read --models-config") && !err.contains("refusing"), "{err}");
+}
+
+#[test]
+fn cli_refuses_prefill_time_budget_ms_in_single_model_mode_and_validates_pre_bind() {
+    for args in [
+        vec!["--prefill-time-budget-ms", "40", "--port", "0", "/nonexistent/single.gguf"],
+        vec!["--prefill-time-budget-ms=40", "--port", "0", "-m", "/nonexistent/single.gguf"],
+    ] {
+        let (code, err) = serve_cli(&args);
+        assert!(code.is_some_and(|c| c != 0), "{args:?}: expected non-zero exit, got {code:?}: {err}");
+        assert!(err.contains(PINNED_SINGLE_MODEL), "{args:?}: {err}");
+        assert!(!err.contains("cannot bind"), "{args:?}: must refuse pre-bind: {err}");
+    }
+    // serve_router_blocking validates RouterConfig before attempting TcpListener::bind.
+    let bad_cfg = RouterConfig {
+        host: "invalid.host:bad".into(),
+        prefill_time_budget_ms: Some(0),
+        ..RouterConfig::default()
+    };
+    let err = serve_router_blocking(bad_cfg, vec![entry("a", 64, 128)]).unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(ref m) if m == PINNED_ZERO), "{err:?}");
 }
 
 #[test]
@@ -268,5 +296,192 @@ fn router_retains_prefill_scratch_during_decode_and_releases_on_idle() {
     assert!(
         idle_after <= cap,
         "prefill scratch not released on idle: cached {idle_after} bytes (pool cap {cap}, contended max {contended_max})"
+    );
+}
+
+fn preloaded_slots(alias: &str, seed: u64, slots: usize, chunk: usize, ctx: usize) -> PreloadedModel {
+    let mut p = preloaded(alias, seed, chunk, ctx);
+    p.cfg.serve.slots = slots;
+    p
+}
+
+fn complete_opts(
+    addr: SocketAddr, model: &str, prompt: &str, max_tokens: usize, cache_prompt: bool, logprobs: bool,
+) -> (u16, String) {
+    let lp = if logprobs { ",\"logprobs\":1" } else { "" };
+    let body = format!(
+        r#"{{"model":"{model}","prompt":"{prompt}","max_tokens":{max_tokens},"temperature":0,"cache_prompt":{cache_prompt}{lp}}}"#
+    );
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    write!(
+        s,
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let (head, payload) = resp.split_once("\r\n\r\n").unwrap();
+    let code = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (code, payload.to_string())
+}
+
+fn make_job(req_id: u64, prompt_tokens: Vec<u32>, cancelled: Arc<AtomicBool>) -> GenerationJob {
+    let (tx, _rx) = mpsc::channel();
+    GenerationJob {
+        req_id,
+        prompt_tokens,
+        system_prefix_len: 0,
+        history_calls: 0,
+        explicit_prefix_len: None,
+        cache_prompt: false,
+        stream: false,
+        protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
+        split_reasoning: false,
+        max_new: 2,
+        params: SamplerChainParams::default(),
+        custom_dry_breakers: false,
+        seed: 0,
+        stop_strings: Vec::new(),
+        grammar: None,
+        tools: None,
+        ext: SampleExt::default(),
+        lora: AdapterSetKey::default(),
+        media: Vec::new(),
+        cancelled,
+        tx,
+    }
+}
+
+/// Under `prefill_time_budget_ms: Some(1)` and active sibling decode on `"a"`:
+/// 1. A cancelled 2000-token prefill on `"b"` returns `0` tokens so `ewma_ms_per_tok` stays
+///    unpoisoned (`None`) and the next prefill still cold-starts at `512` (not `2048`).
+/// 2. Budget-chunked Exact prefills (including 2-slot `late_bind_radix_prefix` prefix reuse)
+///    produce identical greedy tokens + logprobs (`choices`) to an uncontended `None`-budget run.
+/// 3. Mid-prefill router shutdown releases the resident prefill scratch in the shutdown epilogue.
+#[test]
+fn router_time_budget_under_sibling_decode_preserves_exact_output_and_ignores_cancel() {
+    let _g = GPU_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let saved_cap = rustymetal::alloc::max_cached_bytes();
+    let cap = 256 << 10;
+    rustymetal::alloc::set_max_cached_bytes(cap);
+    rustymetal::alloc::clear_cache();
+
+    let eval_prompt: String = (0..1200).map(|i| (b'a' + (i % 7) as u8) as char).collect();
+    let ext_prompt = format!("{eval_prompt}{}", "z".repeat(200));
+    let choices_of = |payload: &str| rustymetal::json::parse(payload).unwrap().get("choices").unwrap().clone();
+
+    // Baseline (`prefill_time_budget_ms: None`, single-chunk 2048 prefill).
+    let (ref_h, ref_jh) = spawn(RouterConfig::default(), vec![preloaded("b", 0xB0B, 2048, 4096)], vec![]);
+    let (c1, ref_eval_body) = complete_opts(ref_h.local_addr(), "b", &eval_prompt, 8, false, true);
+    let (c2, ref_ext_body) = complete_opts(ref_h.local_addr(), "b", &ext_prompt, 8, false, true);
+    assert_eq!((c1, c2), (200, 200));
+    let (ref_eval, ref_ext) = (choices_of(&ref_eval_body), choices_of(&ref_ext_body));
+    stop(ref_h, ref_jh);
+
+    // Contended router (`prefill_time_budget_ms: Some(1)`, configured `prefill_chunk: 2048`).
+    let rcfg = RouterConfig { prefill_time_budget_ms: Some(1), ..RouterConfig::default() };
+    let pre = vec![preloaded("a", 0xA11CE, 2048, 4096), preloaded_slots("b", 0xB0B, 2, 2048, 4096)];
+    let (h, jh) = spawn(rcfg, pre, vec![]);
+    let addr = h.local_addr();
+    let sched_a = h.router().get_handle("a").unwrap().loaded().unwrap().sched;
+    let sched_b = h.router().get_handle("b").unwrap().loaded().unwrap().sched;
+
+    let seen_b_past: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+    let b_steps = Arc::new(AtomicUsize::new(0));
+    let arm_pause = Arc::new(AtomicBool::new(false));
+    let paused_mid_prefill = Arc::new(AtomicBool::new(false));
+    {
+        let router_ref = Arc::clone(h.router());
+        let sched_b_hook = Arc::clone(&sched_b);
+        let seen_hook = Arc::clone(&seen_b_past);
+        let steps_hook = Arc::clone(&b_steps);
+        let arm_hook = Arc::clone(&arm_pause);
+        let paused_hook = Arc::clone(&paused_mid_prefill);
+        h.router().set_step_hook(Arc::new(move |alias| {
+            if alias == "a" {
+                std::thread::sleep(Duration::from_millis(2));
+            } else if alias == "b" {
+                steps_hook.fetch_add(1, Ordering::Relaxed);
+                let mut hit_mid_prefill = false;
+                for s in sched_b_hook.slot_snapshots() {
+                    if s.is_processing && s.n_decoded == 0 {
+                        seen_hook.lock().unwrap().push(s.n_past);
+                        if s.n_past >= 512 {
+                            hit_mid_prefill = true;
+                        }
+                    }
+                }
+                if arm_hook.load(Ordering::Acquire) && hit_mid_prefill {
+                    paused_hook.store(true, Ordering::Release);
+                    while !router_ref.is_shutdown() {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+        }));
+    }
+
+    let decode_a = std::thread::spawn(move || complete_opts(addr, "a", "hi", 400, false, false));
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < wait_deadline && sched_a.slot_snapshots()[0].n_decoded < 1 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(sched_a.slot_snapshots()[0].is_processing, "model a must be actively decoding");
+
+    // 1. Enqueue an already-cancelled 2000-token job while `ewma_ms_per_tok` is still `None`.
+    let start_steps = b_steps.load(Ordering::Relaxed);
+    let cancel_req = sched_b.alloc_req_id();
+    sched_b
+        .try_enqueue(make_job(cancel_req, vec![1u32; 2000], Arc::new(AtomicBool::new(true))))
+        .unwrap();
+    while Instant::now() < wait_deadline
+        && (b_steps.load(Ordering::Relaxed) < start_steps + 3
+            || sched_b.slot_snapshots().iter().any(|s| s.is_processing))
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 2. Two concurrent Exact completions sharing the 1200-token prefix (exercises cold-start 512,
+    //    budgeted chunks, and 2-slot `late_bind_radix_prefix` reuse) while `a` is still decoding.
+    seen_b_past.lock().unwrap().clear();
+    let p_eval = eval_prompt.clone();
+    let t_eval = std::thread::spawn(move || complete_opts(addr, "b", &p_eval, 8, true, true));
+    let t_ext = std::thread::spawn(move || complete_opts(addr, "b", &ext_prompt, 8, true, true));
+    let (ce1, body_eval) = t_eval.join().unwrap();
+    let (ce2, body_ext) = t_ext.join().unwrap();
+    assert_eq!((ce1, ce2), (200, 200), "{body_eval} / {body_ext}");
+    assert_eq!(choices_of(&body_eval), ref_eval, "Exact choices drifted under prefill_time_budget_ms=1");
+    assert_eq!(choices_of(&body_ext), ref_ext, "Exact prefix-reused choices drifted under prefill_time_budget_ms=1");
+    let snapshots = seen_b_past.lock().unwrap().clone();
+    assert!(
+        snapshots.contains(&512),
+        "expected cold-start 512 chunk (unpoisoned by cancelled prefill), saw n_past snapshots {snapshots:?}"
+    );
+
+    let (ca, body_a) = decode_a.join().unwrap();
+    assert_eq!(ca, 200, "{body_a}");
+
+    // 3. Mid-prefill shutdown must release the resident prefill scratch in the shutdown epilogue.
+    arm_pause.store(true, Ordering::Release);
+    let mid_req = sched_b.alloc_req_id();
+    sched_b
+        .try_enqueue(make_job(mid_req, vec![2u32; 3000], Arc::new(AtomicBool::new(false))))
+        .unwrap();
+    while Instant::now() < wait_deadline && !paused_mid_prefill.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(paused_mid_prefill.load(Ordering::Acquire), "model b did not pause mid-prefill");
+    assert!(
+        rustymetal::alloc::cached_bytes() > cap,
+        "expected resident prefill scratch above {cap} before mid-prefill shutdown"
+    );
+    stop(h, jh);
+    let after_shutdown = rustymetal::alloc::cached_bytes();
+    rustymetal::alloc::set_max_cached_bytes(saved_cap);
+    assert!(
+        after_shutdown <= cap,
+        "mid-prefill router shutdown leaked scratch: cached {after_shutdown} bytes > cap {cap}"
     );
 }
