@@ -2,6 +2,7 @@
 //! size) and private file mappings (zero-copy safetensors).
 
 use crate::{Error, Result};
+pub use crate::clonefile::clone_file_exclusive;
 pub use crate::file_nocache::set_file_nocache;
 use core::ffi::{CStr, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, RawFd};

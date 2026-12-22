@@ -3,7 +3,7 @@
 //! or a `.gguf` file; dense or quantised) stays frozen. Training is deterministic: the same
 //! data, seed and flags give the same losses and adapter bits on every run, on GPU or `--cpu`.
 //!
-//! cargo run --release -p rustymetal --example lora_train -- [--cpu] [--steps N] [--lr X] [--rank R]
+//! cargo run --release -p rustymetal --example lora_train -- [--cpu] [--raw] [--no-append-eos] [--steps N] [--lr X] [--rank R]
 //!     [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...]
 //!     [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp]
 //!     [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32]
@@ -24,10 +24,10 @@
 //! `--modules-to-save LIST` train decoder RMSNorms and/or an untied dense `lm_head` full-rank
 //! alongside LoRA adapters with f32 master weights (saved under PEFT's `modules_to_save` layout).
 //!
-//! `--data`: one JSON object per line, `{"prompt": "...", "response": "..."}`; without it a
-//! small built-in set is used. Each pair is wrapped in the model's chat format (ChatML,
-//! Llama 3 / Llama 4 headers, or DeepSeek-R1-Distill `<｜User｜>`/`<｜Assistant｜>` + `<think>\n`) and only
-//! the response tokens (and the end-of-turn token) are trained on.
+//! `--data`: one JSON object per line, `{"prompt": "...", "response": "...", "append_eos"?: bool}`;
+//! without it a small built-in set is used. Unless `--raw` is passed, each pair is wrapped in the
+//! model's chat format and only the response tokens (plus `turn_close` unless `--no-append-eos` or
+//! `"append_eos": false`) are trained on.
 //! Each step trains on `--accum N` micro-batches (default 1) of `--batch B` sequences
 //! (default 1), right-padded to the longest sequence of the micro-batch, taken from the pairs
 //! in file order, cycling (no sorting or bucketing). The loss is the mean over all response
@@ -35,11 +35,10 @@
 //! models and checks; train real models on the GPU. Then try the adapter with
 //! `generate --adapter <adapter-dir> <model> "<prompt>"`.
 
-use rustymetal::dpo::chat::ChatDelimiters;
-use rustymetal::json;
+use rustymetal::dpo::chat::{ChatDelimiters, LoraRow, parse_lora_jsonl};
 use rustymetal::lora::{
-    Batch, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, TrainShape, completion_mask,
-    estimate_memory, estimate_memory_for, parse_merge_dtype, save_merged_checkpoint,
+    Batch, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, TrainShape, estimate_memory,
+    estimate_memory_for, parse_merge_dtype, save_merged_checkpoint,
 };
 use rustymetal::nn::LlamaModel;
 use rustymetal::optim::{LrSchedule, LrScheduleKind};
@@ -55,7 +54,7 @@ const BUILTIN: [(&str, &str); 3] = [
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lora_train [--cpu] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: lora_train [--cpu] [--raw] [--no-append-eos] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--loraplus-lr-ratio R] [--dora] [--rank R] [--alpha A] [--dropout P] [--targets SPEC] [--rank-pattern K:R,...] [--alpha-pattern K:A,...] [--layers SPEC] [--train-norms] [--train-lm-head] [--modules-to-save LIST] [--mlp] [--linear-attn] [--rslora] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--merged-dtype bf16|f16|f32] [--seed S] [--batch B] [--accum N] [--data pairs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -108,7 +107,9 @@ usage:
 
 training & optimiser options:
   --out DIR                        Output PEFT adapter directory (required)
-  --data FILE.jsonl                JSONL {\"prompt\": ..., \"response\": ...} dataset (default: 3 built-in pairs)
+  --data FILE.jsonl                JSONL {\"prompt\": ..., \"response\": ..., \"append_eos\"?: bool} dataset (default: 3 built-in pairs)
+  --raw                            Encode prompt/response verbatim without a chat template
+  --no-append-eos                  Omit trailing ChatDelimiters.turn_close (\"\" under --raw; per-row \"append_eos\" overrides)
   --steps N                        AdamW optimiser steps (default: 60)
   --lr X                           Peak AdamW learning rate (default: 1e-3; use 1e-4..3e-4 on real datasets)
   --lr-schedule KIND               constant | cosine | linear decay after warmup (default: constant)
@@ -200,6 +201,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut use_ia3, mut ia3_ffn_spec, mut low_mem) = (false, None::<Vec<String>>, false);
     let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
     let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
+    let (mut raw_mode, mut no_append_eos) = (false, false);
     let mut seen_flags = Vec::<String>::new();
     let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
@@ -232,6 +234,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--trace-peak-mem" => trace_peak_mem = true,
             "--grad-checkpoint" => grad_checkpoint = true,
             "--checkpoint-every" => checkpoint_every = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
+            "--raw" => raw_mode = true,
+            "--no-append-eos" => no_append_eos = true,
             "--mlp" => mlp = true,
             "--linear-attn" => linear_attn = true,
             "--rslora" => cfg.use_rslora = true,
@@ -405,39 +409,30 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         mem_est.base_weight_bytes as f64 / (1u64 << 30) as f64
     );
 
-    let pairs: Vec<(String, String)> = match &data {
-        None => BUILTIN.iter().map(|(p, r)| (p.to_string(), r.to_string())).collect(),
-        Some(f) => {
-            let text = std::fs::read_to_string(f).map_err(|e| rustymetal::Error::Io(format!("{f}: {e}")))?;
-            text.lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| {
-                    let j = json::parse(l)?;
-                    let field = |k: &str| j.get(k).and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| rustymetal::Error::Format(format!("{f}: each line needs string \"{k}\"")));
-                    Ok((field("prompt")?, field("response")?))
+    let (source, rows): (&str, Vec<LoraRow>) = match &data {
+        None => (
+            "<builtin>",
+            BUILTIN
+                .iter()
+                .map(|(p, r)| LoraRow {
+                    prompt: (*p).to_string(),
+                    response: (*r).to_string(),
+                    append_eos: None,
                 })
-                .collect::<Result<_>>()?
+                .collect(),
+        ),
+        Some(f) => {
+            let text =
+                std::fs::read_to_string(f).map_err(|e| rustymetal::Error::Io(format!("{f}: {e}")))?;
+            (f.as_str(), parse_lora_jsonl(&text, f)?)
         }
     };
-    let delim = ChatDelimiters::detect(&tok).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(2)
-    });
-    let mut examples = vec![];
-    for (p, r) in &pairs {
-        let prompt = tok.encode(&format!("{}{p}{}", delim.user_open, delim.assistant_open), false)?;
-        let full = tok.encode(&format!("{}{p}{}{r}{}", delim.user_open, delim.assistant_open, delim.turn_close), false)?;
-        if full.get(..prompt.len()) != Some(&prompt[..]) {
-            eprintln!("the prompt's tokens are not a prefix of the full sequence: {p:?}");
-            std::process::exit(2);
-        }
-        let mask = completion_mask(prompt.len(), full.len());
-        examples.push((full, mask));
-    }
-    if examples.is_empty() {
-        eprintln!("no training pairs");
-        std::process::exit(2);
-    }
+    let delim = if raw_mode { ChatDelimiters::raw() } else { ChatDelimiters::detect(&tok)? };
+    let examples: Vec<(Vec<u32>, Vec<bool>)> = rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| delim.encode_lora_row(&tok, row, !no_append_eos, source, idx + 1))
+        .collect::<Result<_>>()?;
     let max_seq = examples.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
     let need_b = phase_b_need(&model, &cfg, checkpoint_every, max_seq, batch)?;
     rustymetal::preflight::run_with_facts(&need_b, &facts, skip_preflight, false)?;

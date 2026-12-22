@@ -95,11 +95,43 @@ fn stale_shard_cleanup_is_best_effort() {
 
 #[test]
 fn staged_guard_cleans_tmp_files_and_symlinks_on_error_and_panic_and_midwrite_eof() {
-    use super::patched::{StagedGuard, cleanup_stale_shards_patched, open_staged_file, stage_symlink_with};
+    use super::patched::{
+        CowStageOutcome, StagedGuard, cleanup_stale_shards_patched, open_staged_file,
+        stage_cow_clone, stage_cow_clone_with, stage_symlink_with,
+    };
 
     let d = tmp("staged-guard");
     let target_file = d.join("real.bin");
     std::fs::write(&target_file, b"abc").unwrap();
+
+    // 0. `stage_cow_clone` stages a CoW clone registered in `StagedGuard`, and `stage_cow_clone_with`
+    //    maps `EXDEV` (18) to `CowStageOutcome::FallbackToStream`.
+    {
+        let mut g = StagedGuard::new();
+        if let CowStageOutcome::Cloned(c_tmp) =
+            stage_cow_clone(&d, "cow.safetensors", "0123456789abcdef", &target_file, &mut g).unwrap()
+        {
+            assert_eq!(std::fs::read(&c_tmp).unwrap(), b"abc");
+        }
+        assert_eq!(
+            stage_cow_clone_with(
+                &d,
+                "cowfb.safetensors",
+                "0123456789abcdef",
+                &target_file,
+                &mut g,
+                |_, _, _| Err(std::io::Error::from_raw_os_error(18)),
+            )
+            .unwrap(),
+            CowStageOutcome::FallbackToStream
+        );
+        let wx_dir = d.join("wx_only");
+        std::fs::create_dir_all(&wx_dir).unwrap();
+        std::fs::set_permissions(&wx_dir, std::os::unix::fs::PermissionsExt::from_mode(0o311)).unwrap();
+        let wx_out = stage_cow_clone(&wx_dir, "wx.safetensors", "0123456789abcdef", &target_file, &mut g);
+        std::fs::set_permissions(&wx_dir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(wx_out.unwrap(), CowStageOutcome::FallbackToStream);
+    }
 
     // 1. Early Err unwinds staged `.rxst-*.tmp` regular file and symlink.
     let res: Result<()> = (|| {

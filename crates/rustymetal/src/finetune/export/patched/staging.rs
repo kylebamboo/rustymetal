@@ -3,15 +3,15 @@
 
 use crate::{Error, Result};
 use std::collections::VecDeque;
-use std::ffi::OsString;
+use std::ffi::{CStr, CString, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `<fcntl.h>` `O_NOFOLLOW` on macOS.
-const O_NOFOLLOW: i32 = 0x0100;
+pub(super) const O_NOFOLLOW: i32 = 0x0100;
 /// Maximum symlink hops resolved when canonicalizing `out_dir`.
 const MAX_LINKS: usize = 32;
 
@@ -100,6 +100,90 @@ pub(in crate::finetune::export) fn open_staged_file(
         }
     }
     Err(Error::Io(format!("{}: no free temporary file name", out_dir.display())))
+}
+
+/// Outcome of attempting an atomic APFS CoW clone of a touched source shard into `out_dir`.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::finetune::export) enum CowStageOutcome {
+    Cloned(PathBuf),
+    FallbackToStream,
+}
+
+/// Attempt to stage an exclusive APFS CoW clone of `canon_src` in `out_dir` using `clone_fn`
+/// (production passes [`kernels::metal::sys::clone_file_exclusive`]). Falls back to streaming
+/// (`CowStageOutcome::FallbackToStream`) ONLY on `EPERM | EACCES | EXDEV | EINVAL | ENOTSUP | ENOSYS`
+/// (`1 | 13 | 18 | 22 | 45 | 78`) or `EPERM | EACCES` opening `out_dir`.
+pub(in crate::finetune::export) fn stage_cow_clone_with<F>(
+    out_dir: &Path,
+    target_name: &str,
+    rand: &str,
+    canon_src: &Path,
+    guard: &mut StagedGuard,
+    mut clone_fn: F,
+) -> Result<CowStageOutcome>
+where
+    F: FnMut(&File, &File, &CStr) -> std::io::Result<()>,
+{
+    let src_file =
+        File::open(canon_src).map_err(|e| Error::Io(format!("{}: {e}", canon_src.display())))?;
+    let out_dir_fd = match File::open(out_dir) {
+        Ok(f) => f,
+        Err(e)
+            if matches!(e.raw_os_error(), Some(1 | 13))
+                || e.kind() == ErrorKind::PermissionDenied =>
+        {
+            return Ok(CowStageOutcome::FallbackToStream);
+        }
+        Err(e) => return Err(Error::Io(format!("{}: {e}", out_dir.display()))),
+    };
+    let tag = tag_hex(target_name);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fname = format!(".rxst-{tag}-{rand}-{pid}-{seq}.tmp");
+        let c_fname = CString::new(fname.as_bytes()).map_err(|e| {
+            Error::InvalidArgument(format!("invalid temporary file name {fname:?}: {e}"))
+        })?;
+        let tmp = out_dir.join(&fname);
+        match clone_fn(&src_file, &out_dir_fd, &c_fname) {
+            Ok(()) => {
+                guard.push_tmp(tmp.clone());
+                let md = std::fs::symlink_metadata(&tmp)
+                    .map_err(|e| Error::Io(format!("{}: {e}", tmp.display())))?;
+                if !md.file_type().is_file() || md.file_type().is_symlink() {
+                    return Err(Error::Io(format!(
+                        "{}: cloned temporary path is not a regular file",
+                        tmp.display()
+                    )));
+                }
+                return Ok(CowStageOutcome::Cloned(tmp));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) if matches!(e.raw_os_error(), Some(1 | 13 | 18 | 22 | 45 | 78)) => {
+                return Ok(CowStageOutcome::FallbackToStream);
+            }
+            Err(e) => return Err(Error::Io(format!("{}: {e}", tmp.display()))),
+        }
+    }
+    Err(Error::Io(format!("{}: no free temporary file name", out_dir.display())))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::finetune::export) fn stage_cow_clone(
+    out_dir: &Path,
+    target_name: &str,
+    rand: &str,
+    canon_src: &Path,
+    guard: &mut StagedGuard,
+) -> Result<CowStageOutcome> {
+    stage_cow_clone_with(
+        out_dir,
+        target_name,
+        rand,
+        canon_src,
+        guard,
+        kernels::metal::sys::clone_file_exclusive,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -9,7 +9,7 @@ mod tests;
 
 pub use patched::{PatchOpts, PatchSource, PatchTensor, PatchedReport, save_patched_safetensors};
 #[doc(hidden)]
-pub use patched::check_patched_export_dirs;
+pub use patched::{check_patched_export_dirs, save_patched_safetensors_with_io};
 pub(crate) use patched::{
     precheck_patched_export, read_patched_source_tensor_dtype, read_patched_source_tensor_names,
     save_patched_safetensors_with_paths,

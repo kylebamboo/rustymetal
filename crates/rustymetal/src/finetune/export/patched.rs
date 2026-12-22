@@ -1,12 +1,12 @@
-//! Streaming, crash-safe partial-shard safetensors checkpoint writer (`save_patched_safetensors`).
+//! APFS copy-on-write (`fclonefileat` + `FileExt::write_all_at`) and streaming crash-safe
+//! partial-shard safetensors checkpoint writer (`save_patched_safetensors`).
 //!
-//! Rewrites only shards containing at least one modified tensor using `<= 32 MiB` streaming writer
-//! scratch buffers (`8 MiB` chunk buffer + `1 MiB` `BufWriter`, zero `Weights::open_dir`, zero
-//! Metal file mappings, zero untouched-shard RSS spike, `--no-mmap` safe; total process RSS also
-//! includes resident pages of each patched tensor read from storage — never call
-//! `madvise(MADV_DONTNEED)` on live `MAP_PRIVATE` edited storage) and stages canonical symlinks
-//! (or stream copies under `--copy-shards`) for untouched shards. All outputs in `out_dir` are
-//! created via `create_new(true)` + `O_NOFOLLOW` temporary names under an RAII [`StagedGuard`],
+//! Clones touched shards via atomic APFS `fclonefileat` and range-patches only modified tensor
+//! spans in `8 MiB` chunks (falling back to `<= 32 MiB` streaming rewrite on non-CoW filesystems;
+//! zero `Weights::open_dir`, zero Metal file mappings, zero untouched-shard RSS spike, `--no-mmap`
+//! safe; never calls `madvise(MADV_DONTNEED)` on live `MAP_PRIVATE` edited storage) and stages
+//! canonical symlinks (or stream copies under `--copy-shards`) for untouched shards. All outputs in
+//! `out_dir` are created via exclusive `O_NOFOLLOW` temporary names under an RAII [`StagedGuard`],
 //! synced, and committed atomically via `rename(2)` without ever following existing symlinks in
 //! `out_dir`.
 
@@ -17,7 +17,10 @@ pub(crate) use header::{read_patched_source_tensor_dtype, read_patched_source_te
 #[doc(hidden)]
 pub use staging::check_patched_export_dirs;
 #[cfg(test)]
-pub(super) use staging::{StagedGuard, open_staged_file, stage_symlink_with};
+pub(super) use staging::{
+    CowStageOutcome, StagedGuard, open_staged_file, stage_cow_clone, stage_cow_clone_with,
+    stage_symlink_with,
+};
 
 use super::METADATA_FILES;
 use super::writer::{DirState, INDEX_FILE, dir_state};
@@ -28,12 +31,14 @@ use header::{
     check_out_dir_no_extra_tensors, discover_source, is_weight_file, parse_shard_header,
     validate_patch_inner,
 };
-use staging::random_hex;
 #[cfg(not(test))]
-use staging::{StagedGuard, open_staged_file, stage_symlink_with};
+use staging::{CowStageOutcome, StagedGuard, open_staged_file, stage_cow_clone_with, stage_symlink_with};
+use staging::{O_NOFOLLOW, random_hex};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::ffi::CStr;
+use std::fs::{File, OpenOptions, Permissions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Single reusable streaming buffer size (8 MiB).
@@ -70,31 +75,23 @@ pub struct PatchOpts {
 pub struct PatchedReport {
     pub shards_rewritten: usize,
     pub shards_linked: usize,
+    /// Physical payload bytes written: `sum(patched_tensor_bytes)` on APFS CoW range-patched
+    /// shards, plus full shard bytes on streaming fallback or `--copy-shards` copies.
     pub bytes_written: u64,
 }
 
 fn choose_indexed_dst_names(out_dir: &Path, src_shards: &[String]) -> Result<Vec<String>> {
-    let free = |names: &[String]| {
-        names
-            .iter()
-            .all(|f| std::fs::symlink_metadata(out_dir.join(f)).is_err())
-    };
-    let all_valid_indexed = src_shards
-        .iter()
-        .all(|s| is_weight_file(s) && s.as_str() != "model.safetensors");
+    let free = |names: &[String]| names.iter().all(|f| std::fs::symlink_metadata(out_dir.join(f)).is_err());
+    let all_valid_indexed = src_shards.iter().all(|s| is_weight_file(s) && s.as_str() != "model.safetensors");
     if all_valid_indexed && free(src_shards) {
         return Ok(src_shards.to_vec());
     }
     let n = src_shards.len();
-    let plain: Vec<String> = (1..=n)
-        .map(|i| format!("model-{i:05}-of-{n:05}.safetensors"))
-        .collect();
+    let plain: Vec<String> = (1..=n).map(|i| format!("model-{i:05}-of-{n:05}.safetensors")).collect();
     if free(&plain) {
         return Ok(plain);
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let pid = std::process::id();
     for attempt in 0u32..1000 {
         let suffix = format!("-g{pid:x}{nanos:x}{attempt:x}");
@@ -259,6 +256,75 @@ fn stream_touched_shard(
     Ok(8u64 + (hbytes.len() as u64) + data_bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cow_patch_touched_shard<C, W>(
+    out_dir: &Path, dst_fname: &str, rand: &str, canon_src_shard: &Path, hdr: &ParsedShardHeader,
+    validated: &HashMap<String, ValidatedPatch>, guard: &mut StagedGuard, buf: &mut [u8],
+    clone_fn: &mut C, write_at_fn: &mut W,
+) -> Result<(PathBuf, u64)>
+where
+    C: FnMut(&File, &File, &CStr) -> std::io::Result<()>,
+    W: FnMut(&File, &[u8], u64) -> std::io::Result<()>,
+{
+    let src_len = std::fs::metadata(canon_src_shard).map_err(|e| Error::Io(format!("{}: {e}", canon_src_shard.display())))?.len();
+    let tmp = match stage_cow_clone_with(out_dir, dst_fname, rand, canon_src_shard, guard, clone_fn)? {
+        CowStageOutcome::FallbackToStream => {
+            let (tmp, file) = open_staged_file(out_dir, dst_fname, rand, guard)?;
+            let nb = stream_touched_shard(canon_src_shard, hdr, validated, file, &tmp, buf)?;
+            return Ok((tmp, nb));
+        }
+        CowStageOutcome::Cloned(tmp) => tmp,
+    };
+    let io_dst = |e: std::io::Error| Error::Io(format!("{}: {e}", tmp.display()));
+    let md = std::fs::symlink_metadata(&tmp).map_err(io_dst)?;
+    if !md.file_type().is_file() || md.file_type().is_symlink() {
+        return Err(Error::Io(format!("{}: cloned temporary path is not a regular file", tmp.display())));
+    }
+    let mode = md.permissions().mode();
+    if mode & 0o200 == 0 {
+        std::fs::set_permissions(&tmp, Permissions::from_mode(mode | 0o200)).map_err(io_dst)?;
+    }
+    let file = OpenOptions::new().write(true).custom_flags(O_NOFOLLOW).open(&tmp).map_err(io_dst)?;
+    let cloned_len = file.metadata().map_err(io_dst)?.len();
+    if cloned_len != src_len {
+        return Err(Error::Io(format!("{}: cloned shard length {cloned_len} != source length {src_len}", tmp.display())));
+    }
+    let mut patched_bytes = 0u64;
+    for info in &hdr.tensors {
+        let Some(vp) = validated.get(&info.name) else { continue };
+        let span = info.end.checked_sub(info.begin).ok_or_else(|| {
+            Error::Format(format!("{}: invalid span for {:?}", canon_src_shard.display(), info.name))
+        })?;
+        if vp.byte_len != span {
+            return Err(Error::InvalidArgument(format!(
+                "save_patched_safetensors: modified tensor {:?} byte length {} != source {span}",
+                info.name, vp.byte_len
+            )));
+        }
+        let file_off = hdr.data_start.checked_add(info.begin).and_then(|b| u64::try_from(b).ok()).ok_or_else(|| {
+            Error::InvalidArgument(format!("save_patched_safetensors: modified tensor {:?} file offset overflow", info.name))
+        })?;
+        if !file_off.checked_add(vp.byte_len as u64).is_some_and(|end| end <= src_len) {
+            return Err(Error::Format(format!(
+                "{}: tensor {:?} range [{}..+{}) exceeds shard length {src_len}",
+                canon_src_shard.display(), info.name, file_off, vp.byte_len
+            )));
+        }
+        let (mut rem, mut src_off, mut cur_off) = (vp.byte_len, vp.start_byte, file_off);
+        while rem > 0 {
+            let take = rem.min(buf.len());
+            vp.storage.buffer().read::<u8>(src_off, &mut buf[..take])?;
+            write_at_fn(&file, &buf[..take], cur_off).map_err(io_dst)?;
+            src_off += take;
+            cur_off += take as u64;
+            rem -= take;
+        }
+        patched_bytes = patched_bytes.saturating_add(vp.byte_len as u64);
+    }
+    file.sync_all().map_err(io_dst)?;
+    Ok((tmp, patched_bytes))
+}
+
 pub(crate) fn format_stale_unlink_warning(path: &Path, os_err: &std::io::Error) -> String {
     format!("warning: {}: failed to remove stale shard after commit: {os_err}", path.display())
 }
@@ -325,11 +391,7 @@ fn preflight_patched_inner(
     }
 
     // Map each patch to its owning source shard and validate dtype, shape (and storage when ready).
-    let tensor_to_src_shard: HashMap<&str, &str> = plan
-        .weight_map
-        .iter()
-        .map(|(t, s)| (t.as_str(), s.as_str()))
-        .collect();
+    let tensor_to_src_shard: HashMap<&str, &str> = plan.weight_map.iter().map(|(t, s)| (t.as_str(), s.as_str())).collect();
     let mut per_shard_validated: HashMap<String, HashMap<String, ValidatedPatch>> = HashMap::new();
     for p in patches {
         let src_fname = if plan.shards.len() == 1 && !plan.indexed {
@@ -441,6 +503,45 @@ pub(crate) fn save_patched_safetensors_with_paths(
     patches: &[PatchTensor],
     opts: &PatchOpts,
 ) -> Result<(PatchedReport, Vec<PathBuf>)> {
+    save_patched_safetensors_inner(
+        src_dir,
+        out_dir,
+        patches,
+        opts,
+        kernels::metal::sys::clone_file_exclusive,
+        |file, slice, off| file.write_all_at(slice, off),
+    )
+}
+
+#[doc(hidden)]
+pub fn save_patched_safetensors_with_io<C, W>(
+    src_dir: &Path,
+    out_dir: &Path,
+    patches: &[PatchTensor],
+    opts: &PatchOpts,
+    clone_fn: C,
+    write_at_fn: W,
+) -> Result<PatchedReport>
+where
+    C: FnMut(&File, &File, &CStr) -> std::io::Result<()>,
+    W: FnMut(&File, &[u8], u64) -> std::io::Result<()>,
+{
+    save_patched_safetensors_inner(src_dir, out_dir, patches, opts, clone_fn, write_at_fn)
+        .map(|(rep, _)| rep)
+}
+
+fn save_patched_safetensors_inner<C, W>(
+    src_dir: &Path,
+    out_dir: &Path,
+    patches: &[PatchTensor],
+    opts: &PatchOpts,
+    mut clone_fn: C,
+    mut write_at_fn: W,
+) -> Result<(PatchedReport, Vec<PathBuf>)>
+where
+    C: FnMut(&File, &File, &CStr) -> std::io::Result<()>,
+    W: FnMut(&File, &[u8], u64) -> std::io::Result<()>,
+{
     let PreflightedExport {
         out_state,
         plan,
@@ -476,8 +577,18 @@ pub(crate) fn save_patched_safetensors_with_paths(
                 byte_buf.resize(CHUNK_BYTES, 0);
             }
             let hdr = &plan.parsed_headers[src_fname];
-            let (tmp, file) = open_staged_file(out_dir, dst_fname, &rand, &mut guard)?;
-            let nb = stream_touched_shard(canon_src_shard, hdr, validated, file, &tmp, &mut byte_buf)?;
+            let (tmp, nb) = cow_patch_touched_shard(
+                out_dir,
+                dst_fname,
+                &rand,
+                canon_src_shard,
+                hdr,
+                validated,
+                &mut guard,
+                &mut byte_buf,
+                &mut clone_fn,
+                &mut write_at_fn,
+            )?;
             shards_rewritten += 1;
             bytes_written = bytes_written.saturating_add(nb);
             staged_shards.push((tmp, dst_path.clone()));

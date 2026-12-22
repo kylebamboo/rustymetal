@@ -32,6 +32,7 @@
 #![allow(unsafe_code)]
 
 mod block;
+mod clonefile;
 mod file_nocache;
 mod objc;
 pub mod sys;
