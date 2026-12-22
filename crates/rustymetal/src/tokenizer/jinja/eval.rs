@@ -37,7 +37,11 @@ pub struct Evaluator {
 }
 
 impl Evaluator {
-    pub fn new(context: HashMap<String, Value>, stmts: &[Stmt]) -> Self {
+    pub fn new(
+        context: HashMap<String, Value>,
+        stmts: &[Stmt],
+        fixed_now_unix_secs: Option<i64>,
+    ) -> Self {
         let mut globals = HashMap::new();
         globals.insert("range".into(), Value::Builtin(BuiltinFn::Range));
         globals.insert("namespace".into(), Value::Builtin(BuiltinFn::Namespace));
@@ -48,7 +52,7 @@ impl Evaluator {
         );
         globals.insert(
             "strftime_now".into(),
-            Value::Builtin(BuiltinFn::StrftimeNow),
+            Value::Builtin(BuiltinFn::StrftimeNow(fixed_now_unix_secs)),
         );
 
         let mut macros = HashMap::new();

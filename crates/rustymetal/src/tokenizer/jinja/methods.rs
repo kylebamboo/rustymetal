@@ -461,15 +461,17 @@ pub fn call_builtin(func: &BuiltinFn, args: &EvalArgs) -> Result<Value> {
                 .map_or_else(|| "template exception".into(), Value::render);
             Err(merr(msg))
         }
-        BuiltinFn::StrftimeNow => {
+        BuiltinFn::StrftimeNow(fixed_secs) => {
             let fmt = args
                 .pos
                 .first()
                 .and_then(Value::as_str)
                 .ok_or_else(|| merr("strftime_now() requires a format string"))?;
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()) as i64;
+            let secs = fixed_secs.unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()) as i64
+            });
             Ok(Value::Str(format_utc_timestamp(secs, fmt)))
         }
         BuiltinFn::LoopCycle(idx0) => {

@@ -241,6 +241,7 @@ where
         Ok(_) | Err(_) => (false, None),
     };
 
+    let pid = pid.filter(|&v| v > 0);
     let mut stderr_notes = Vec::new();
     let (pid_rusage, eperm_note) = probe_pid_footprint_with(pid, probe_pid);
     if let Some(note) = eperm_note {
@@ -330,15 +331,15 @@ pub fn render_json(s: &StatusSnapshot) -> String {
         None => Json::Null,
     };
 
-    let proc_json = match (s.pid, s.pid_rusage) {
+    let proc_json = match (s.pid.and_then(|p| u64::try_from(p).ok()), s.pid_rusage) {
         (Some(pid), Some(ru)) => Json::Object(vec![
-            ("pid".into(), Json::from_u64(pid as u64)),
+            ("pid".into(), Json::from_u64(pid)),
             ("phys_footprint_bytes".into(), Json::from_u64(ru.phys_footprint)),
             ("peak_phys_footprint_bytes".into(), opt_u64_json(ru.peak_phys_footprint)),
             ("resident_size_bytes".into(), Json::from_u64(ru.resident_size)),
         ]),
         (Some(pid), None) => Json::Object(vec![
-            ("pid".into(), Json::from_u64(pid as u64)),
+            ("pid".into(), Json::from_u64(pid)),
             ("phys_footprint_bytes".into(), Json::Null),
             ("peak_phys_footprint_bytes".into(), Json::Null),
             ("resident_size_bytes".into(), Json::Null),

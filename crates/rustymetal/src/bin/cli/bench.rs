@@ -11,6 +11,7 @@ use crate::cli::bench_share::{
     PROVENANCE_COMMUNITY_CLI, SCHEMA_VERSION,
 };
 use crate::cli::config::{self, CliOverrides};
+use crate::cli::doctor;
 use crate::cli::eval_gates::{self, EVAL_SUITE_VERSION, EvalSummary};
 use crate::cli::models;
 use crate::cli::scorecard::{self, PublicScoreCard, ScoreCardInput};
@@ -225,7 +226,13 @@ fn load_model_and_meta(
         }
         let active_bytes = bench_share::compute_gguf_active_bytes(&g, file_bytes);
         let family = g.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-        let quant = g.tensors().first().map_or_else(|| "UNKNOWN".into(), |t| t.ty.name());
+        let quant = g
+            .get("general.file_type")
+            .and_then(|v| v.as_u64())
+            .and_then(doctor::gguf_file_type_name)
+            .map(String::from)
+            .or_else(|| g.tensors().first().map(|t| t.ty.name()))
+            .unwrap_or_else(|| "UNKNOWN".into());
         let tok = Tokenizer::from_gguf(&g).map_err(|e| format!("bench: failed loading GGUF tokenizer: {e}"))?;
         let model = g.load_model_with_offload(GgufLoadOptions::default(), offload)
             .map_err(|e| format!("bench: failed loading GGUF model: {e}"))?;
@@ -458,6 +465,9 @@ pub fn run_cli(args: Vec<String>) {
         return;
     }
     let cfg = parse_args(args);
+    if let Err(msg) = rustymetal::offload::cli::validate_cli_combinations(&cfg.offload, false, cfg.cpu) {
+        fail_code(&msg, 2);
+    }
     if cfg.share && !cfg.run_eval {
         fail_code("bench: --share requires --eval", 2);
     }
@@ -499,9 +509,11 @@ pub fn run_cli(args: Vec<String>) {
     let swap_after = host::swap_usage().map_or(swap_before, |s| s.used_bytes);
     let swap_mb = swap_after.saturating_sub(swap_before) as f64 / (1024.0 * 1024.0);
 
-    // Eval phase ALWAYS runs in `ExecMode::Exact` (sequential batch=1, tq=1, mtp=0).
+    // Eval phase ALWAYS runs in `ExecMode::Exact` + `AttnImpl::Exact` + `MatmulImpl::Exact`
+    // (sequential batch=1, tq=1, mtp=0).
     let eval_summary = if cfg.run_eval {
         model.exec_mode = ExecMode::Exact;
+        model.attn_impl = AttnImpl::Exact;
         model.matmul_impl = MatmulImpl::Exact;
         Some(eval_gates::run_eval_v1(&model, &tok, cfg.ctx_len).unwrap_or_else(|e| fail_code(&e, 1)))
     } else {
@@ -541,5 +553,19 @@ pub fn run_cli(args: Vec<String>) {
     } else {
         print!("{}", scorecard::render_terminal(&card, &model_info.model_name, !no_color && is_tty, no_color || !is_tty));
         print!("{}", render_telemetry_text(&hw, &eng, &model_info, &metrics, eval_summary.as_ref()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gguf_file_type_lookup_maps_presets_before_tensor_fallback() {
+        assert_eq!(doctor::gguf_file_type_name(15), Some("Q4_K_M"));
+        assert_eq!(doctor::gguf_file_type_name(17), Some("Q5_K_M"));
+        assert_eq!(doctor::gguf_file_type_name(18), Some("Q6_K"));
+        assert_eq!(doctor::gguf_file_type_name(0), Some("F32"));
+        assert_eq!(doctor::gguf_file_type_name(999), None);
     }
 }
