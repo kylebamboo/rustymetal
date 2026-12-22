@@ -2,7 +2,7 @@
 //! post-processor template.
 
 use super::pretokenize::{
-    LLAMA3_PATTERN, QWEN35_PATTERN, QWEN_PATTERN, TEKKEN_PATTERN, TEKKEN_PATTERN_M,
+    GPT4O_PATTERN, LLAMA3_PATTERN, QWEN35_PATTERN, QWEN_PATTERN, TEKKEN_PATTERN, TEKKEN_PATTERN_M,
 };
 use super::pair::{PairPiece, PairSide, PairTemplate, SequenceWrap, merge_pair, roberta_pieces};
 use super::{
@@ -141,6 +141,7 @@ impl Tokenizer {
                         Some(QWEN_PATTERN) => Pattern::Qwen,
                         Some(QWEN35_PATTERN) => Pattern::Qwen35,
                         Some(LLAMA3_PATTERN) => Pattern::Llama3,
+                        Some(GPT4O_PATTERN) => Pattern::Gpt4o,
                         Some(TEKKEN_PATTERN | TEKKEN_PATTERN_M) => Pattern::Tekken,
                         _ => return Err(unsupported(format!("split pattern {pat:?}"))),
                     };

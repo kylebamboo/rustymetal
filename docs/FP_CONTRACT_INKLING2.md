@@ -219,3 +219,46 @@ Total logical cache slots: `N_slot = N_phys + (num_passes - 1) * (core_end - cor
 Inkling 2 and `inkling2_loop` are accepted by `check_wsp_supported`. The 48-slot probe, static
 shortconv cotangent, pullback-space two-pass MGS, signed multi-pass locator, and single-file APFS
 CoW GGUF export are [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §9. CLI flags are [CLI_WSP.md](CLI_WSP.md).
+
+---
+
+## 8. Hugging Face Mixed-Precision Safetensors Loader & Streaming Export
+
+Official Hugging Face checkpoints (`thinkingmachines/Inkling-2-Mini`, `model_type = "inkling2"` /
+`"inkling2_loop"`, `hf_quant_config.json`) store `BF16` attention/embedding/norm/controller/router
+weights, `F32` AttnRes / cross-pass queries and router biases, `NVFP4` MoE experts (`layers 0..=19`,
+`[1, 16]`, `amax_denominator`), and `MXFP8` MoE experts (`layers 20..=23`, `F8_E4M3` + OCP `ue8m0`):
+
+1. **Tensor layout canonicalization:**
+   - `mlp.experts.w13_weight` rows are interleaved `[gate_0, up_0, gate_1, up_1, ...]` per expert
+     and are de-interleaved into `[gate_0..gate_{I-1}, up_0..up_{I-1}]` (`[E, 2*I, D]`).
+   - `attn.rel_logits_proj.proj` (`[D_rel, E_layer]`) is transposed to `[E_layer, D_rel]` in `f32`
+     before appending the trailing zero row.
+   - Global-layer `attn.{k,v}_sconv.static_w` (`[K_conv, H_kv*D_h]`) is transposed and reversed
+     along the tap axis (`out[c, k] = static_w[K_conv - 1 - k, c]`); SWA `[C, 1, K_conv]` weights
+     squeeze directly to `[C, K_conv]`.
+   - `middle_cycle_cross_pass_queries` and `middle_cycle_cross_pass_kv_queries` (`[2 * core_len, D]`)
+     assemble each core layer `idx = ip - core_start`'s `[4, D]` `msg_query` as
+     `[queries[2*idx], kv_queries[2*idx], kv_queries[2*idx + 1], queries[2*idx + 1]]`.
+   - `mlp.gate.weight` (`BF16`) is widened to `F32` on load (§5).
+2. **`NVFP4` experts (`GgufFormat::NVFP4` via `GgufWeight::from_nvfp4_planes`):**
+   - Packed `U8 [E, N, K/2]` uses adjacent nibble order (`lo = byte & 0xf` is element `2j`,
+     `hi = byte >> 4` is element `2j + 1`), mapping directly to little-endian `U32` `qs [E*N, K/8]`.
+   - Companion `F32` `amax` and `outer_scale_denominator` scales must be finite and strictly positive
+     (`!val.is_finite() || val <= 0.0` is refused fail-closed).
+   - Per-16 `F8_E4M3` block scale `d` (`d` must be non-NaN and non-negative) bakes into `meta`:
+     `scale_bits = mul(mul(0.5_f32, f8_e4m3_to_f32(d)), div(amax[e], denom)).to_bits()`.
+   - Dequantization and Exact T2 matmul match `reference::gguf::nvfp4_value(scale_bits, KVALUES_MXFP4[q])`
+     at `0-ULP` (`to_bits()`, `GPU == CPU`). Fast T1 matmul stays bounded by `eval/fast_quant.rs`.
+3. **`MXFP8` experts (`Experts::Dense { w: BF16 }` at load):**
+   - `F8_E4M3 [E, N, K]` with OCP `ue8m0` `U8` scale (`[E, N, K/32]` or `[E, N/32, K/32]`; `0xff`
+     NaN or any other shape is refused fail-closed).
+   - Exact DAZ-safe `f32` value (`e in 0..=254`):
+     - `e < 2`: `mul(mul(f8_e4m3_to_f32(q), 2^-64), 2^(e - 63))` (two exact normal `f32` products).
+     - `e >= 2`: `mul(f8_e4m3_to_f32(q), 2^(e - 127))`.
+   - Rounded once via `reference::fp::f32_to_bf16` (RNE, canonical `0x7fc0` NaN). `0-ULP` (`GPU == CPU`).
+4. **Streaming `hf-to-gguf --outtype bf16 --text-only` upcast export:**
+   - Streams 1 layer / 1 expert disk-to-disk via `FileExt::read_exact_at` (zero `mmap`, `<= 4 GiB`
+     RSS), skipping `model.visual.*` and `mtp.safetensors`, dequantizing `NVFP4`/`MXFP8` experts via
+     the formulas above + single RNE rounding to `--outtype`. No `0-ULP` claim is made between an
+     upcast `BF16` export and the quantized `NVFP4` forward. `--ple-only` is refused fail-closed.

@@ -125,6 +125,7 @@ pub(super) fn prepare_config(root: &Json, text_only: bool) -> Result<(HfArch, Ex
                 HfArch::Qwen35Moe => "qwen3_5_moe_text",
                 HfArch::Mistral4 => "mistral4",
                 HfArch::NemoChonk => "nemochonk",
+                HfArch::Inkling2 => "inkling2",
                 HfArch::Bert => "bert",
                 HfArch::Roberta => "roberta",
                 HfArch::NomicBert => "nomic_bert",

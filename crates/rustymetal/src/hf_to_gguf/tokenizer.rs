@@ -197,9 +197,9 @@ pub(super) fn tokenizer_metadata(dir: &Path, arch: HfArch, vocab_size: usize, cf
     let hash = pre_tokenizer_hash(&tok)?;
     let pre = match (PRE_HASHES.iter().find(|(h, _)| *h == hash), pre_override) {
         (Some((_, p)), _) => *p,
-        (None, Some(p @ ("llama-bpe" | "qwen2" | "qwen35" | "deepseek-r1-qwen" | "pixtral" | "tekken"))) => p,
-        (None, Some(p)) => return Err(Error::InvalidArgument(format!("pre-tokenizer {p:?} (llama-bpe, qwen2, qwen35, deepseek-r1-qwen, pixtral or tekken)"))),
-        (None, None) => return Err(unsup(format!("pre-tokenizer fingerprint {hash} is not the GGUF reference's llama-bpe, qwen2, qwen35, deepseek-r1-qwen, pixtral or tekken"))),
+        (None, Some(p @ ("llama-bpe" | "qwen2" | "qwen35" | "deepseek-r1-qwen" | "pixtral" | "tekken" | "inkling2"))) => p,
+        (None, Some(p)) => return Err(Error::InvalidArgument(format!("pre-tokenizer {p:?} (llama-bpe, qwen2, qwen35, deepseek-r1-qwen, pixtral, tekken or inkling2)"))),
+        (None, None) => return Err(unsup(format!("pre-tokenizer fingerprint {hash} is not the GGUF reference's llama-bpe, qwen2, qwen35, deepseek-r1-qwen, pixtral, tekken or inkling2"))),
     };
     let mut tokens = Vec::with_capacity(vocab_size);
     let mut types = Vec::with_capacity(vocab_size);

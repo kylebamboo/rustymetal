@@ -236,6 +236,18 @@ impl LlamaModel {
             m.source_dir = Some(dir.to_path_buf());
             return Ok(m);
         }
+        // Inkling 2 / Inkling 2 Loop (`inkling2` / `inkling2_loop`) mixed-precision HF loader
+        // (`docs/FP_CONTRACT_INKLING2.md` §7): NVFP4 MoE layers repacked into `GgufFormat::NVFP4`
+        // and MXFP8 MoE layers dequantized to `BF16` `Experts::Dense`.
+        if matches!(model_type, Some("inkling2" | "inkling2_loop" | "inkling2_text" | "inkling2_loop_text"))
+            || matches!(text_mt, Some("inkling2" | "inkling2_loop" | "inkling2_text" | "inkling2_loop_text"))
+        {
+            let w = Weights::open_dir(dir, device)?;
+            let mut m = crate::inkling2::safetensors::load(dir, &root, &w, device)?;
+            m.sampling_arch = sampling_arch;
+            m.source_dir = Some(dir.to_path_buf());
+            return Ok(m);
+        }
         let config = Config::from_json(&root)?;
         let w = Weights::open_dir(dir, device)?;
         let mut m = LlamaModel::from_weights_owned(config, w, device)?;

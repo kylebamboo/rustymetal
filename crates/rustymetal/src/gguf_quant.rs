@@ -249,6 +249,38 @@ impl GgufWeight {
         GgufWeight::new(format, shape, qs, meta)
     }
 
+    /// Construct an `NVFP4` weight from validated pre-repacked `U32` planes:
+    /// `qs [N, K / 8]` (little-endian E2M1 nibbles in element order) and
+    /// `meta [N, K / 16]` (`f32` bits of per-16-weight scales `0.5 * f8_e4m3_to_f32(d) * s`).
+    pub fn from_nvfp4_planes(shape: Vec<usize>, qs: Array, meta: Array) -> Result<GgufWeight> {
+        let Some((&k, lead)) = shape.split_last() else {
+            return Err(invalid("NVFP4 planes: empty shape".into()));
+        };
+        if shape.len() < 2 || k == 0 || !k.is_multiple_of(GgufFormat::NVFP4.block_elems()) {
+            return Err(invalid(format!("NVFP4 planes: invalid shape {shape:?} (K must be a positive multiple of 64)")));
+        }
+        let n = lead
+            .iter()
+            .try_fold(1usize, |a, &x| a.checked_mul(x))
+            .ok_or_else(|| invalid(format!("NVFP4 planes: shape {shape:?} overflows")))?;
+        if qs.dtype() != Dtype::U32 || meta.dtype() != Dtype::U32 {
+            return Err(invalid(format!("NVFP4 planes: expected U32 planes, got {:?} and {:?}", qs.dtype(), meta.dtype())));
+        }
+        let want_q = [n, GgufFormat::NVFP4.qs_per_row(k)];
+        let want_m = [n, GgufFormat::NVFP4.meta_per_row(k)];
+        if qs.shape() != want_q || meta.shape() != want_m {
+            return Err(invalid(format!(
+                "NVFP4 planes: expected qs {want_q:?} and meta {want_m:?}, got {:?} and {:?}",
+                qs.shape(),
+                meta.shape()
+            )));
+        }
+        if qs.device() != meta.device() {
+            return Err(invalid(format!("NVFP4 planes: device mismatch {:?} vs {:?}", qs.device(), meta.device())));
+        }
+        Ok(GgufWeight::new(GgufFormat::NVFP4, shape, qs, meta))
+    }
+
     /// The only constructor: an interleaved format's `meta` is always `qs` itself (same node, offset
     /// and storage), so the two bindings of a kernel can never diverge.
     fn new(format: GgufFormat, shape: Vec<usize>, qs: Array, meta: Array) -> GgufWeight {

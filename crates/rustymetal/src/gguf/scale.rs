@@ -32,7 +32,15 @@ impl Gguf {
             return Err(Error::Unsupported(format!("GGUF scale tensor {name:?} ({} x {n}) for {weight:?} of {rows} rows in {lead} slices", t.ty.name())));
         }
         let raw = self.raw_bytes(&name)?;
-        Ok(raw.as_chunks::<4>().0.iter().map(|&w| f32::from_le_bytes(w)).collect())
+        let mut scales = Vec::with_capacity(n);
+        for &w in raw.as_chunks::<4>().0 {
+            let val = f32::from_le_bytes(w);
+            if !val.is_finite() || val <= 0.0 {
+                return Err(Error::Format(format!("inkling2 hf: NVFP4 scale {name:?} non-finite or <=0 ({val})")));
+            }
+            scales.push(val);
+        }
+        Ok(scales)
     }
 
     /// `Unsupported` when `weight` is NVFP4: the caller rebuilds its rows from raw bytes and cannot apply the tensor
@@ -41,6 +49,33 @@ impl Gguf {
         match self.info(weight) {
             Some(t) if t.ty == GgmlType::NVFP4 => Err(Error::Unsupported(format!("GGUF tensor {weight:?} is NVFP4: this loader cannot apply its weight scale tensor"))),
             _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf_write::{GgufWriter, TensorSpec};
+    use crate::{Device, GgufFormat};
+
+    #[test]
+    fn nvfp4_tensor_scale_rejects_non_finite_or_non_positive() {
+        for bad_val in [0.0_f32, -2.5_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let p = crate::tmp_path::TmpPath::new("nvfp4-bad-scale", "gguf");
+            let specs = vec![
+                TensorSpec { name: "w.weight".into(), ty: GgmlType::NVFP4, dims: vec![64, 2] },
+                TensorSpec { name: "w.scale".into(), ty: GgmlType::F32, dims: vec![1] },
+            ];
+            let mut buf = Vec::new();
+            let mut gw = GgufWriter::new(&mut buf, &[], specs).unwrap_or_else(|e| panic!("{e}"));
+            gw.write_tensor(&[0u8; 72]).unwrap_or_else(|e| panic!("{e}"));
+            gw.write_tensor(&bad_val.to_le_bytes()).unwrap_or_else(|e| panic!("{e}"));
+            gw.finish().unwrap_or_else(|e| panic!("{e}"));
+            std::fs::write(&p, &buf).unwrap_or_else(|e| panic!("{e}"));
+            let g = Gguf::open(&p, Device::Cpu).unwrap_or_else(|e| panic!("{e}"));
+            let err = g.gguf_weight("w.weight", GgufFormat::NVFP4, &[2, 64]).err().unwrap_or_else(|| panic!("expected err"));
+            assert_eq!(err, Error::Format(format!("inkling2 hf: NVFP4 scale \"w.scale\" non-finite or <=0 ({bad_val})")));
         }
     }
 }
