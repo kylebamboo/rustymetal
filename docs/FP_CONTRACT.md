@@ -70,7 +70,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   The flash decode applies from the first key: until December 2026 a Fast-mode decode of up to 4 rows over
   fewer than 256 keys ran the T2 flash decode, so every Fast-mode model with head dim 64, 128, 256 or 512
   changed bits (not tier) for contexts under 256 tokens; Exact and `--cpu` did not.
-  Fast Q4_K single-token decode (dense `gguf_q4k_t1.metal` and MoE `moe_q4k_t1.metal`) uses the 8-lanes/SB
+- **Fast Q4_K decode:** Single-token decode (dense `gguf_q4k_t1.metal` and MoE `moe_q4k_t1.metal`) uses the 8-lanes/SB
   (`sb = lane >> 3; sb += 4u`) localized per-super-block regrouped sequence
   (`d*(sc0*dot_lo + sc1*dot_hi) - dmin*(m0*x_sum_lo + m1*x_sum_hi)` in `f32`, pairwise 16-elem dots/sums,
   ascending `sb`, fixed 32-lane `simd_sum`, single `t1_from_f32<T>`), with cancellation bound
