@@ -241,6 +241,24 @@ impl OffloadWeightFormat {
                     }
                 }
             }
+            Self::Gguf(GgufFormat::IQ4NL) => {
+                // Direct raw 18-byte IQ4_NL block decode (zero heap allocations): exact 0-ULP
+                // identity with `reference::gguf::dequant_f32(GgufFormat::IQ4NL)`.
+                for (blk, out32) in src.as_chunks::<18>().0.iter().zip(dst.as_chunks_mut::<32>().0) {
+                    let d = reference::fp::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    for j in 0..16 {
+                        let q = blk[2 + j];
+                        out32[j] = reference::ops::mul(
+                            d,
+                            reference::gguf::KVALUES_IQ4NL[(q & 0xf) as usize] as f32,
+                        );
+                        out32[j + 16] = reference::ops::mul(
+                            d,
+                            reference::gguf::KVALUES_IQ4NL[(q >> 4) as usize] as f32,
+                        );
+                    }
+                }
+            }
             Self::Gguf(GgufFormat::NVFP4) => {
                 let sc = scale.ok_or_else(|| {
                     Error::Unsupported(

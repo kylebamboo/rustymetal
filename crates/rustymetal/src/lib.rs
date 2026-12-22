@@ -49,6 +49,7 @@ pub mod linear;
 pub mod llama4;
 pub mod lora;
 pub mod mamba2;
+pub mod mhc;
 pub mod mla;
 pub mod moe;
 pub mod mtp;

@@ -301,4 +301,157 @@ mod tests {
         }
         std::fs::remove_file(&path).ok();
     }
+
+    #[test]
+    fn iq4_nl_zero_alloc_and_f8_e4m3_ple_decode_0ulp_gpu_cpu_ref() {
+        let store_bits = |v: f32, dt: Dtype| -> u32 {
+            match dt {
+                Dtype::F32 => v.to_bits(),
+                Dtype::F16 => reference::dtype::Dtype::F16.store(v),
+                Dtype::BF16 => reference::dtype::Dtype::BF16.store(v),
+                _ => unreachable!(),
+            }
+        };
+
+        // 1. Raw 18-byte IQ4_NL zero-alloc PLE decode (`rows = 4, cols = 64` -> 8 blocks).
+        let (iq_rows, iq_cols) = (4usize, 64usize);
+        let d_f16s: [u16; 8] = [0x3c00, 0xba00, 0x0001, 0x0000, 0x8000, 0x4c00, 0x3555, 0x807f];
+        let mut iq_raw = Vec::with_capacity(iq_rows * (iq_cols / 32) * 18);
+        for (bi, &d16) in d_f16s.iter().enumerate() {
+            iq_raw.extend_from_slice(&d16.to_le_bytes());
+            for j in 0..16u8 {
+                let lo = (j.wrapping_add(bi as u8)) & 0xf;
+                let hi = (15u8.wrapping_sub(j).wrapping_add((bi * 3) as u8)) & 0xf;
+                iq_raw.push(lo | (hi << 4));
+            }
+        }
+        let iq_planes = reference::gguf::repack(crate::GgufFormat::IQ4NL, &iq_raw, iq_rows, iq_cols).unwrap();
+        let iq_path = std::env::temp_dir().join(format!("rustymetal-ple-iq4nl-{}.bin", std::process::id()));
+        std::fs::write(&iq_path, &iq_raw).unwrap();
+        let pc_iq = PleConfig {
+            layer: 0,
+            ngram_size: 2,
+            heads_per_ngram: 1,
+            head_dim: iq_cols,
+            conv_kernel: 1,
+            eos_token_id: 3,
+            layer_multipliers: vec![1, 3],
+            head_offsets: vec![0],
+            head_vocab_sizes: vec![iq_rows as u64],
+        };
+        let iq_toks = [0u32, 1, 2, 3];
+        let iq_ngram_rows = reference::qwen4::ple_ngram_rows(
+            &[], &iq_toks, 1, 2, 1, 3, &pc_iq.layer_multipliers, &pc_iq.head_offsets, &pc_iq.head_vocab_sizes,
+        );
+        for scale in [None, Some(0.375_f32)] {
+            for allow_mmap in [true, false] {
+                let tbl = PleTable::from_file_with_policy(
+                    &iq_path,
+                    std::fs::File::open(&iq_path).unwrap(),
+                    0,
+                    iq_raw.len(),
+                    iq_raw.len(),
+                    iq_rows,
+                    iq_cols,
+                    GgmlType::IQ4_NL,
+                    scale,
+                    allow_mmap,
+                    false,
+                    false,
+                )
+                .unwrap();
+                for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+                    let mut ref_tok_bits = Vec::with_capacity(iq_rows * iq_cols);
+                    for r in 0..iq_rows {
+                        for c in 0..iq_cols {
+                            let mut v = reference::gguf::dequant_f32(crate::GgufFormat::IQ4NL, &iq_planes, iq_cols, r, c);
+                            if let Some(sc) = scale {
+                                v = reference::ops::mul(v, sc);
+                            }
+                            ref_tok_bits.push(store_bits(v, dt));
+                        }
+                    }
+                    let gt_g = tbl.gather_tokens(&iq_toks, 1, 2, 32, None, dt, Device::Gpu).unwrap().to_bits().unwrap();
+                    let gt_c = tbl.gather_tokens(&iq_toks, 1, 2, 32, None, dt, Device::Cpu).unwrap().to_bits().unwrap();
+                    assert_eq!(gt_g, gt_c, "IQ4_NL gather_tokens GPU != CPU ({dt:?}, scale={scale:?}, mmap={allow_mmap})");
+                    assert_eq!(gt_g, ref_tok_bits, "IQ4_NL gather_tokens != reference ({dt:?}, scale={scale:?})");
+
+                    let mut ref_ng_bits = Vec::with_capacity(iq_ngram_rows.len() * iq_cols);
+                    for &r in &iq_ngram_rows {
+                        for c in 0..iq_cols {
+                            let mut v = reference::gguf::dequant_f32(crate::GgufFormat::IQ4NL, &iq_planes, iq_cols, r, c);
+                            if let Some(sc) = scale {
+                                v = reference::ops::mul(v, sc);
+                            }
+                            ref_ng_bits.push(store_bits(v, dt));
+                        }
+                    }
+                    let ng_g = tbl.gather(&[], &iq_toks, 1, &pc_iq, dt, Device::Gpu).unwrap().to_bits().unwrap();
+                    let ng_c = tbl.gather(&[], &iq_toks, 1, &pc_iq, dt, Device::Cpu).unwrap().to_bits().unwrap();
+                    assert_eq!(ng_g, ng_c, "IQ4_NL gather GPU != CPU ({dt:?}, scale={scale:?}, mmap={allow_mmap})");
+                    assert_eq!(ng_g, ref_ng_bits, "IQ4_NL gather != reference ({dt:?}, scale={scale:?})");
+                }
+            }
+        }
+        std::fs::remove_file(&iq_path).ok();
+
+        // 2. PLE-only GgmlType::F8_E4M3 = 43 across all 256 byte values `0x00..=0xff`
+        // (`scale = None` -> default `1.0_f32`, plus explicit `scale = Some(0.5_f32)`).
+        let (f8_rows, f8_cols) = (8usize, 32usize);
+        let f8_raw: Vec<u8> = (0..=255u8).collect();
+        let f8_path = std::env::temp_dir().join(format!("rustymetal-ple-f8e4m3-{}.bin", std::process::id()));
+        std::fs::write(&f8_path, &f8_raw).unwrap();
+        let pc_f8 = PleConfig {
+            layer: 0,
+            ngram_size: 2,
+            heads_per_ngram: 1,
+            head_dim: f8_cols,
+            conv_kernel: 1,
+            eos_token_id: 7,
+            layer_multipliers: vec![1, 5],
+            head_offsets: vec![0],
+            head_vocab_sizes: vec![f8_rows as u64],
+        };
+        let f8_toks: Vec<u32> = (0..8u32).collect();
+        for scale in [None, Some(0.5_f32)] {
+            let eff_sc = scale.unwrap_or(1.0_f32);
+            let tbl = PleTable::from_file_with_policy(
+                &f8_path,
+                std::fs::File::open(&f8_path).unwrap(),
+                0,
+                f8_raw.len(),
+                f8_raw.len(),
+                f8_rows,
+                f8_cols,
+                GgmlType::F8_E4M3,
+                scale,
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+            for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+                let ref_all: Vec<u32> = f8_raw
+                    .iter()
+                    .map(|&b| store_bits(reference::ops::mul(reference::fp::f8_e4m3_to_f32(b), eff_sc), dt))
+                    .collect();
+                let gt_g = tbl.gather_tokens(&f8_toks, 1, 2, 16, None, dt, Device::Gpu).unwrap().to_bits().unwrap();
+                let gt_c = tbl.gather_tokens(&f8_toks, 1, 2, 16, None, dt, Device::Cpu).unwrap().to_bits().unwrap();
+                assert_eq!(gt_g, gt_c, "F8_E4M3 gather_tokens GPU != CPU ({dt:?}, scale={scale:?})");
+                assert_eq!(gt_g, ref_all, "F8_E4M3 gather_tokens != reference ({dt:?}, scale={scale:?})");
+                if dt == Dtype::F32 && scale.is_none() {
+                    assert_eq!(gt_g[0x00], 0.0_f32.to_bits());
+                    assert_eq!(gt_g[0x80], (-0.0_f32).to_bits());
+                    assert_eq!(gt_g[0x7e], 448.0_f32.to_bits());
+                    assert_eq!(gt_g[0xfe], (-448.0_f32).to_bits());
+                    assert_eq!(gt_g[0x7f], reference::fp::CANONICAL_NAN_F32);
+                    assert_eq!(gt_g[0xff], reference::fp::CANONICAL_NAN_F32);
+                }
+                let ng_g = tbl.gather(&[], &f8_toks, 1, &pc_f8, dt, Device::Gpu).unwrap().to_bits().unwrap();
+                let ng_c = tbl.gather(&[], &f8_toks, 1, &pc_f8, dt, Device::Cpu).unwrap().to_bits().unwrap();
+                assert_eq!(ng_g, ng_c, "F8_E4M3 gather GPU != CPU ({dt:?}, scale={scale:?})");
+            }
+        }
+        std::fs::remove_file(&f8_path).ok();
+    }
 }

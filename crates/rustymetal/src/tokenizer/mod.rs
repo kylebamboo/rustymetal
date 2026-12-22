@@ -32,6 +32,7 @@
 mod gguf;
 pub mod jinja;
 mod gguf_ref_case_tables;
+mod gguf_ref_ps_tables;
 mod gguf_ref_tables;
 mod load;
 mod nfc;
@@ -672,6 +673,26 @@ mod tests {
         assert_eq!(s("  123 ab", Pattern::Llama3), [" ", " ", "123", " ab"]);
         assert_eq!(s("a1234567b", Pattern::MiniCpm5), ["a", "123", "456", "7", "b"]);
         assert_eq!(s("", Pattern::MiniCpm5), Vec::<&str>::new());
+        // DeepSeek-V3 / V4.1 (`deepseek-v3`): `\p{N}{1,3}`, CJK/kana pass, then punct+ASCII / `[\p{L}\p{M}]+`
+        fn ds3(t: &str) -> Vec<&str> {
+            split(t, Pattern::DeepSeekV3, Classes::GgufRef)
+        }
+        assert_eq!(ds3("!中"), ["!", "中"]);
+        assert_eq!(ds3(" 中"), [" ", "中"]);
+        assert_eq!(ds3("a中文b"), ["a", "中文", "b"]);
+        assert_eq!(ds3("'xyz"), ["'xyz"]);
+        assert_eq!(ds3("'sxyz"), ["'sxyz"]);
+        assert_eq!(ds3("!abc"), ["!abc"]);
+        assert_eq!(ds3("  123 ab"), ["  ", "123", " ab"]);
+        assert_eq!(ds3("12345"), ["123", "45"]);
+        assert_eq!(ds3("cafe\u{0301}"), ["cafe\u{0301}"]);
+        // Pass 2 CJK/kana spans flow through Pass 3 (splitting kana `[\p{P}\p{S}]` and unassigned codepoints)
+        assert_eq!(ds3("ア・イ"), ["ア", "・", "イ"]);
+        assert_eq!(ds3("あ゛"), ["あ", "゛"]);
+        assert_eq!(ds3("あ゜"), ["あ", "゜"]);
+        assert_eq!(ds3("゠ア"), ["゠", "ア"]);
+        assert_eq!(ds3("・゠"), ["・゠"]);
+        assert_eq!(ds3("一\u{3040}"), ["一", "\u{3040}"]);
         assert_eq!(s("a\n\n  b", Pattern::Qwen), ["a", "\n\n", " ", " b"]);
         assert_eq!(s("hi!!\n", Pattern::Qwen), ["hi", "!!\n"]);
         assert_eq!(s("x   ", Pattern::Qwen), ["x", "   "]);

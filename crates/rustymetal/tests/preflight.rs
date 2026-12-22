@@ -606,3 +606,69 @@ fn peak_mem_tracer_samples_over_one_dpo_step() {
     assert!(snap.min_avail_bytes != u64::MAX);
     drop(idle);
 }
+
+#[test]
+fn gguf_repacked_weight_bytes_inflates_iq1_iq2xxs_and_excludes_mapped_ple() {
+    use rustymetal::gguf::{GgmlType, Value};
+    use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+    use rustymetal::preflight::{estimate_weight_bytes_with, estimate_weight_split};
+
+    let dir = TmpPath::dir("preflight-gguf-repack", "shards");
+    let s1 = dir.join("ds41-00001-of-00003.gguf");
+    let s2 = dir.join("ds41-00002-of-00003.gguf");
+    let s3 = dir.join("ds41-00003-of-00003.gguf");
+
+    let write_shard = |path: &std::path::Path, no: u16, specs: Vec<(TensorSpec, Vec<u8>)>| {
+        let md = vec![
+            ("general.architecture".into(), Value::String("llama".into())),
+            ("split.no".into(), Value::U16(no)),
+            ("split.count".into(), Value::U16(3)),
+            ("split.tensors.count".into(), Value::U32(7)),
+        ];
+        let dir_specs: Vec<TensorSpec> = specs.iter().map(|(s, _)| s.clone()).collect();
+        let mut w = GgufWriter::new(std::fs::File::create(path).unwrap(), &md, dir_specs).unwrap();
+        for (_, bytes) in &specs {
+            w.write_tensor(bytes).unwrap();
+        }
+        w.finish().unwrap();
+    };
+    let ts = |name: &str, ty: GgmlType, dims: &[usize]| -> (TensorSpec, Vec<u8>) {
+        let spec = TensorSpec { name: name.into(), ty, dims: dims.to_vec() };
+        let n = spec.nbytes().unwrap();
+        (spec, vec![0u8; n])
+    };
+
+    // Shard 1: 0 tensors (metadata only).
+    write_shard(&s1, 0, Vec::new());
+    // Shard 2: two 256-weight blocks each of IQ1_S (`50 -> 66 B/blk`), IQ1_M (`56 -> 66 B/blk`),
+    // IQ2_XXS (`66 -> 72 B/blk`), plus Q4_K (`144 -> 144 B/blk`) and F32 (`64 B`).
+    write_shard(
+        &s2,
+        1,
+        vec![
+            ts("blk.0.ffn_gate_exps.weight", GgmlType::IQ1_S, &[256, 2]),
+            ts("blk.0.ffn_up_exps.weight", GgmlType::IQ1_M, &[256, 2]),
+            ts("blk.0.ffn_down_exps.weight", GgmlType::IQ2_XXS, &[256, 2]),
+            ts("blk.0.attn_q.weight", GgmlType::Q4_K, &[256, 1]),
+            ts("output_norm.weight", GgmlType::F32, &[16]),
+        ],
+    );
+    // Shard 3: host-only Engram PLE table (`per_layer_token_embd.weight`: `8 * 18 = 144 B` raw)
+    // and companion `per_layer_token_embd.scale` (`4 B`, also excluded from Metal weights).
+    write_shard(
+        &s3,
+        2,
+        vec![
+            ts("per_layer_token_embd.weight", GgmlType::IQ4_NL, &[64, 4]),
+            ts("per_layer_token_embd.scale", GgmlType::F32, &[1]),
+        ],
+    );
+
+    let want_repacked_metal: u64 = 2 * 66 + 2 * 66 + 2 * 72 + 144 + 64;
+    let raw_non_ple: u64 = 2 * 50 + 2 * 56 + 2 * 66 + 144 + 64;
+    assert_eq!(want_repacked_metal - raw_non_ple, 32 + 20 + 12, "IQ1_S/IQ1_M/IQ2_XXS repack inflation");
+    assert_eq!(estimate_weight_split(&s1, true).unwrap(), (want_repacked_metal, 0));
+    assert_eq!(estimate_weight_split(&s1, false).unwrap(), (want_repacked_metal, 144));
+    assert_eq!(estimate_weight_bytes_with(&s1, true).unwrap(), want_repacked_metal);
+    assert_eq!(estimate_weight_bytes_with(&s1, false).unwrap(), want_repacked_metal + 144);
+}

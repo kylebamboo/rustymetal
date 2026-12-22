@@ -64,7 +64,7 @@ pub(super) fn category(name: &str) -> Category {
         Category::AttnK
     } else if ["attn_qkv.weight", "attn_qkv_gate.weight", "attn_kv_b.weight", "attn_v.weight"].iter().any(|p| name.contains(p)) {
         Category::AttnV
-    } else if name.contains("attn_output.weight") {
+    } else if name.contains("attn_output.weight") || name.contains("attn_output_a.weight") {
         Category::AttnOut
     } else if ["attn_q.weight", "ffn_up", "ffn_gate", "ffn_latent", "attn_gate.weight"].iter().any(|p| name.contains(p)) {
         Category::Other // matched before ffn_down in the GGUF reference, so e.g. "ffn_gate_down" is not ffn_down
@@ -80,7 +80,14 @@ pub(super) fn n_dims(dims: &[usize]) -> usize {
     dims.iter().rposition(|&d| d > 1).map_or(1, |i| i + 1)
 }
 
-/// GGUF reference `tensor_allows_quantization` for dense, hybrid (Qwen3.5), and MoE models.
+fn is_unquantized_hc_param(name: &str) -> bool {
+    name.contains("hc_")
+        && (name.ends_with("_fn.weight")
+            || name.ends_with("_base.weight")
+            || name.ends_with("_scale.weight"))
+}
+
+/// GGUF reference `tensor_allows_quantization` for dense, hybrid (Qwen3.5), MoE, and mHC/Engram models.
 fn allows_quantization(t: &TensorInfo, leave_output: bool) -> bool {
     let n = &t.name;
     n_dims(&t.dims) >= 2
@@ -93,6 +100,13 @@ fn allows_quantization(t: &TensorInfo, leave_output: bool) -> bool {
         && !n.contains("ssm_conv1d.weight")
         && !n.contains("rope_freqs.weight")
         && !n.contains("mm.a.code_embd")
+        && !n.contains("engram_gate.weight")
+        && !n.contains("engram_kv_b.weight")
+        && !n.contains("engram_hc_scale.weight")
+        && !n.contains("indexer_compressor_ape.weight")
+        && !n.contains("indexer.q_proj.weight")
+        && !n.contains("indexer.k_proj.weight")
+        && !is_unquantized_hc_param(n)
 }
 
 /// GGUF reference `use_more_bits`.

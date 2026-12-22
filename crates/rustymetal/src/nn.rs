@@ -6,6 +6,7 @@
 //! on the GPU and CPU streams. Activations stay in the weights' dtype (e.g. bf16); the
 //! SiLU gate is computed in f32 and rounded once.
 
+mod arch_dispatch;
 mod batch_decode;
 mod generate;
 mod layers;

@@ -2,7 +2,7 @@
 //! scanners with leftmost-first alternation, their character classes (HF's or the GGUF reference's
 //! tables), and the GPT-2 byte <-> character map.
 
-use super::{gguf_ref_case_tables, gguf_ref_tables, unicode_tables};
+use super::{gguf_ref_case_tables, gguf_ref_ps_tables, gguf_ref_tables, unicode_tables};
 
 /// Whose regex semantics the pre-tokenizer scanners reproduce.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -39,6 +39,10 @@ pub(super) enum Pattern {
     /// MiniCPM5 (`minicpm5`): digit runs of 1..=3 are cut out first, the text between them is split with
     /// the Llama 3 pattern (the reference applies the two regexes one after the other).
     MiniCpm5,
+    /// DeepSeek-V3 / V4.1 (`deepseek-v3`, `PRE_TYPE_DEEPSEEK3_LLM`): `\p{N}{1,3}` digit runs,
+    /// `[一-龥\u3040-\u309f\u30a0-\u30ff]+` CJK/kana runs, then ASCII-punct + `[A-Za-z]+`,
+    /// `[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+`, ` ?[\p{P}\p{S}]+[\r\n]*`, and whitespace.
+    DeepSeekV3,
     /// GPT-2 (ByteLevel `use_regex`).
     Gpt2,
 }
@@ -113,6 +117,14 @@ impl Classes {
             (false, Classes::GgufRef) => in_table(gguf_ref_tables::MARK, c),
         }
     }
+    /// `[\p{P}\p{S}]` (`deepseek-v3` pre-tokenizer, probed from `llama-tokenize` `b13368`).
+    fn ps(self, c: char) -> bool {
+        if c.is_ascii() {
+            c.is_ascii_punctuation()
+        } else {
+            in_table(gguf_ref_ps_tables::PUNCT_SYM, c)
+        }
+    }
     /// A letter the `kimi-k2` pre-tokenizer counts as lowercase (the reference's lowercase flag): the
     /// complement, within letters, of the upper class `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`.
     fn kimi_lower_only(self, c: char) -> bool {
@@ -140,6 +152,114 @@ fn is_crlf(c: char) -> bool {
     c == '\r' || c == '\n'
 }
 
+fn is_deepseek_cjk_kana(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30FF | 0x4E00..=0x9FA5)
+}
+
+fn split_deepseek_v3_pass3<'a>(span: &'a str, cl: Classes, out: &mut Vec<&'a str>) {
+    if span.is_empty() {
+        return;
+    }
+    let cs: Vec<(usize, char)> = span.char_indices().collect();
+    let n = cs.len();
+    let at = |i: usize| cs[i].1;
+    let byte = |i: usize| if i < n { cs[i].0 } else { span.len() };
+    let run = |from: usize, f: &dyn Fn(char) -> bool| {
+        let mut j = from;
+        while j < n && f(at(j)) {
+            j += 1;
+        }
+        j
+    };
+    let is_lm = |ch: char| cl.l(ch) || cl.m(ch);
+    let is_ps = |ch: char| cl.ps(ch);
+    let is_s = |ch: char| cl.s(ch);
+    let match_at = |i: usize| -> Option<usize> {
+        let c = at(i);
+        // [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+        if c.is_ascii_punctuation() && i + 1 < n && at(i + 1).is_ascii_alphabetic() {
+            return Some(run(i + 1, &|ch| ch.is_ascii_alphabetic()));
+        }
+        // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+        if !is_crlf(c) && !cl.l(c) && !is_ps(c) && i + 1 < n && is_lm(at(i + 1)) {
+            return Some(run(i + 1, &is_lm));
+        }
+        if is_lm(c) {
+            return Some(run(i, &is_lm));
+        }
+        //  ?[\p{P}\p{S}]+[\r\n]*
+        if c == ' ' && i + 1 < n && is_ps(at(i + 1)) {
+            return Some(run(run(i + 1, &is_ps), &is_crlf));
+        }
+        if is_ps(c) {
+            return Some(run(run(i, &is_ps), &is_crlf));
+        }
+        // \s*[\r\n]+|\s+(?!\S)|\s+
+        if is_s(c) {
+            let r = run(i, &is_s);
+            if let Some(p) = (i..r).rev().find(|&p| is_crlf(at(p))) {
+                return Some(p + 1);
+            }
+            return Some(if r == n || r - i < 2 { r } else { r - 1 });
+        }
+        None
+    };
+    let mut i = 0;
+    while i < n {
+        if let Some(end) = match_at(i) {
+            out.push(&span[byte(i)..byte(end)]);
+            i = end;
+        } else {
+            let start = i;
+            i += 1;
+            while i < n && match_at(i).is_none() {
+                i += 1;
+            }
+            out.push(&span[byte(start)..byte(i)]);
+        }
+    }
+}
+
+fn split_deepseek_v3_non_digit<'a>(span: &'a str, cl: Classes, out: &mut Vec<&'a str>) {
+    let mut start = 0;
+    let mut it = span.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if !is_deepseek_cjk_kana(c) {
+            continue;
+        }
+        split_deepseek_v3_pass3(&span[start..i], cl, out);
+        let mut end = i + c.len_utf8();
+        while let Some((j, d)) = it.next_if(|&(_, d)| is_deepseek_cjk_kana(d)) {
+            end = j + d.len_utf8();
+        }
+        split_deepseek_v3_pass3(&span[i..end], cl, out);
+        start = end;
+    }
+    split_deepseek_v3_pass3(&span[start..], cl, out);
+}
+
+fn split_deepseek_v3(text: &str, cl: Classes) -> Vec<&str> {
+    let (mut out, mut start) = (Vec::new(), 0);
+    let mut it = text.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if !cl.n(c) {
+            continue;
+        }
+        split_deepseek_v3_non_digit(&text[start..i], cl, &mut out);
+        let mut end = i + c.len_utf8();
+        for _ in 1..3 {
+            match it.next_if(|&(_, d)| cl.n(d)) {
+                Some((j, d)) => end = j + d.len_utf8(),
+                None => break,
+            }
+        }
+        out.push(&text[i..end]);
+        start = end;
+    }
+    split_deepseek_v3_non_digit(&text[start..], cl, &mut out);
+    out
+}
+
 /// Whether NFC could change text containing `c`.
 pub(super) fn nfc_unstable(c: char) -> bool {
     !c.is_ascii() && in_table(unicode_tables::NFC_UNSTABLE, c)
@@ -147,6 +267,9 @@ pub(super) fn nfc_unstable(c: char) -> bool {
 
 /// Pre-tokenize `text` into pieces (byte ranges) with leftmost-first alternation.
 pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
+    if pattern == Pattern::DeepSeekV3 {
+        return split_deepseek_v3(text, cl);
+    }
     if pattern == Pattern::MiniCpm5 {
         // `\p{N}{1,3}` first; each piece between digit runs then through the Llama 3 branches without digits
         let (mut out, mut start) = (vec![], 0);
@@ -355,7 +478,7 @@ pub(super) fn split(text: &str, pattern: Pattern, cl: Classes) -> Vec<&str> {
                 }
                 if r == n || r - i < 2 { r } else { r - 1 }
             })(),
-            Pattern::MiniCpm5 => unreachable!("handled before the scan"),
+            Pattern::MiniCpm5 | Pattern::DeepSeekV3 => unreachable!("handled before the scan"),
             Pattern::Gpt2 => (|| {
                 if let Some(e) = contraction(i, false) {
                     return e;

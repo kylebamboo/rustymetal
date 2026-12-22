@@ -11,6 +11,7 @@ use rustymetal::glm5::{
     dsa_select_topk_kpool, dsa_sparse_mla, index_kpool_compress, kda_recurrence_mode,
     mhc_post_mix, mhc_pre_mix, mhc_pre_mix_mode, mhc_sinkhorn_post_mix_mode, sinkhorn_knopp,
 };
+use rustymetal::mhc;
 use rustymetal::{Array, Device, Dtype, Result};
 
 fn rand_vec(seed: u64, n: usize, scale: f32) -> Vec<f32> {
@@ -87,6 +88,19 @@ fn mhc_sinkhorn_knopp_doubly_stochastic_and_0ulp_gpu_cpu() -> Result<()> {
     assert_eq!(hg, hc, "sinkhorn_knopp GPU != CPU");
     assert_eq!(preg, prec, "mhc_pre_mix GPU != CPU");
     assert_eq!(postg, postc, "mhc_post_mix GPU != CPU");
+    // Shared `rustymetal::mhc` entry point matches `rustymetal::glm5` re-export bit-for-bit,
+    // including extreme [-120, +120] FTZ subnormal band and non-finite canonical NaN handling.
+    let extreme: [f32; 16] = [
+        120.0, 32.67, 119.5, 32.66,
+        -112.0, -111.0, -114.0, -120.0,
+        -87.34, -0.0, 0.0, -0.5,
+        10.0, 9.5, f32::NEG_INFINITY, 9.75,
+    ];
+    let eg = mhc::sinkhorn_knopp(&Array::from_slice(&extreme, &[1, 1, 4, 4], Device::Gpu)?, MHC_DEFAULT_SINKHORN_ITERS)?;
+    let ec = mhc::sinkhorn_knopp(&Array::from_slice(&extreme, &[1, 1, 4, 4], Device::Cpu)?, MHC_DEFAULT_SINKHORN_ITERS)?;
+    assert_eq!(eg.to_bits()?, ec.to_bits()?, "mhc::sinkhorn_knopp extreme FTZ GPU != CPU");
+    let row1_sum: f32 = eg.to_vec()?[4..8].iter().sum();
+    assert!((row1_sum - 1.0).abs() < 1e-4, "per-row shift must prevent FTZ collapse: {row1_sum}");
 
     // Verify doubly stochastic: all entries >= 0, every row & col sums to 1.0
     for ti in 0..t {
