@@ -47,6 +47,25 @@ GOLDEN_CANONICAL_JSON = (
     '"provenance_tier":"community_cli","schema_version":"rustymetal-lb-v1"}'
 )
 
+GOLDEN_NULL_AND_FAILED_GATE_EVAL_SHA256 = "76703027f41373c27a00102020dbb57f6d926061f250fc70caf759cd2a44988f"
+GOLDEN_NULL_AND_FAILED_GATE_PAYLOAD_SHA256 = "50eb3d7b71bef0626f0dc8f975cf893baf98b1720c44668081a32b22cd6a8bc8"
+GOLDEN_NULL_AND_FAILED_GATE_CANONICAL_JSON = (
+    '{"client_ts":1766400000,'
+    '"engine":{"exec_mode":"fast","git_sha":"d211413c4899a5d1a5f5622cfc66fba0b93eca5a",'
+    '"kv_quant":"f16","rustymetal_version":"0.4.0","spec_mode":"none"},'
+    '"eval":{"eval_sha256":"76703027f41373c27a00102020dbb57f6d926061f250fc70caf759cd2a44988f",'
+    '"gates":['
+    '{"elapsed_ms":780.125,"gate_id":"code","output_sha256":"' + ("1" * 64) + '","passed":1,"suite_version":"eval-v1","tokens_generated":64},'
+    '{"elapsed_ms":390.000,"gate_id":"math","output_sha256":"' + ("2" * 64) + '","passed":1,"suite_version":"eval-v1","tokens_generated":31},'
+    '{"elapsed_ms":1205.500,"gate_id":"niah","output_sha256":"' + ("3" * 64) + '","passed":1,"suite_version":"eval-v1","tokens_generated":16},'
+    '{"elapsed_ms":512.375,"gate_id":"tool_call","output_sha256":"' + ("4" * 64) + '","passed":0,"suite_version":"eval-v1","tokens_generated":42}],'
+    '"passed":3,"suite_version":"eval-v1","total":4},'
+    '"hardware":{"chip":"Apple M3 Ultra","gpu_cores":60,"macos_version":"15.4","model_id":"Mac15,14","ram_gb":96},'
+    '"metrics":{"ctx_len":8192,"decode_long_tps":null,"decode_tps":75.412,"hot_ttft_ms":null,"llama_cpp_ratio":null,"peak_rss_mb":5038.080,"prefill_tps":907.680,"swap_mb":0.000},'
+    '"model":{"active_bytes":5030000000,"file_bytes":5030000000,"format":"gguf","model_family":"qwen3","model_name":"Qwen3-8B-Q4_K_M","quant":"Q4_K_M"},'
+    '"provenance_tier":"community_cli","schema_version":"rustymetal-lb-v1"}'
+)
+
 
 def make_valid_payload() -> dict[str, Any]:
     return {
@@ -83,10 +102,13 @@ def resign_payload(payload: dict[str, Any]) -> dict[str, Any]:
         k: (lb_server.CanonFloat(float(v)) if k in fkeys and v is not None and type(v) in (int, float) else v)
         for k, v in p["metrics"].items()
     }
-    c_gates = [
-        {**g, "elapsed_ms": lb_server.CanonFloat(float(g["elapsed_ms"])) if type(g.get("elapsed_ms")) in (int, float) else g.get("elapsed_ms")}
-        for g in p["eval"]["gates"]
-    ]
+    c_gates = sorted(
+        [
+            {**g, "elapsed_ms": lb_server.CanonFloat(float(g["elapsed_ms"])) if type(g.get("elapsed_ms")) in (int, float) else g.get("elapsed_ms")}
+            for g in p["eval"]["gates"]
+        ],
+        key=lambda item: str(item.get("gate_id", "")),
+    )
     c_doc = {k: v for k, v in p.items() if k not in ("payload_sha256", "metrics", "eval")}
     c_doc["metrics"] = c_metrics
     c_doc["eval"] = {**p["eval"], "gates": c_gates}
@@ -152,6 +174,27 @@ class CanonicalGoldenVectorsTests(unittest.TestCase):
         ).encode("utf-8")
         _, rec_alt = lb_server.validate_and_canonicalize(lb_server._scan_json_depth_and_parse(raw_alt))
         self.assertEqual(rec_alt["payload_sha256"], GOLDEN_PAYLOAD_SHA256)
+
+    def test_golden_null_optional_metrics_and_failed_gate_vector(self) -> None:
+        p = make_valid_payload()
+        p["metrics"]["decode_long_tps"] = None
+        p["metrics"]["hot_ttft_ms"] = None
+        p["metrics"]["llama_cpp_ratio"] = None
+        p["eval"]["gates"][3]["passed"] = 0
+        p["eval"]["passed"] = 3
+        p["eval"]["eval_sha256"] = GOLDEN_NULL_AND_FAILED_GATE_EVAL_SHA256
+        p["payload_sha256"] = GOLDEN_NULL_AND_FAILED_GATE_PAYLOAD_SHA256
+        # Permute gates in wire input to verify canonicalization sorts gates alongside null metrics.
+        p["eval"]["gates"] = list(reversed(p["eval"]["gates"]))
+        canon_tree, rec = lb_server.validate_and_canonicalize(p)
+        self.assertEqual(lb_server.canonical_json(canon_tree), GOLDEN_NULL_AND_FAILED_GATE_CANONICAL_JSON)
+        self.assertEqual(
+            hashlib.sha256(GOLDEN_NULL_AND_FAILED_GATE_CANONICAL_JSON.encode("utf-8")).hexdigest(),
+            GOLDEN_NULL_AND_FAILED_GATE_PAYLOAD_SHA256,
+        )
+        self.assertEqual(rec["eval_sha256"], GOLDEN_NULL_AND_FAILED_GATE_EVAL_SHA256)
+        self.assertEqual(rec["payload_sha256"], GOLDEN_NULL_AND_FAILED_GATE_PAYLOAD_SHA256)
+        self.assertEqual(rec["eval_passed"], 3)
 
 
 class _SocketPairHTTPConnection(http.client.HTTPConnection):
@@ -302,6 +345,7 @@ class LeaderboardServerIntegrationTests(unittest.TestCase):
         for bad_raw in (
             b'{"decode_tps": NaN}', b'{"decode_tps": Infinity}', b'{"decode_tps": -Infinity}',
             b"[" * 9 + b"1" + b"]" * 9, b"[" * 4096 + b"]" * 4096, b'{"a": 1, "a": 2}', b"{bad json",
+            b'{"client_ts": ' + (b"9" * 5000) + b"}",
         ):
             st, _, raw = self._request("POST", "/api/v1/leaderboard", body=bad_raw, headers={"Content-Type": "application/json"})
             self.assertEqual(st, 400)
@@ -606,6 +650,113 @@ class LeaderboardServerIntegrationTests(unittest.TestCase):
             txt = raw.decode("utf-8")
             for forbidden in ("/Users/", "alice", "should_be_stripped", "build-secret-host"):
                 self.assertNotIn(forbidden, txt)
+
+    def test_permuted_gates_dedup_200_and_unsorted_signature_422(self) -> None:
+        p_sorted = make_valid_payload()
+        st1, _, b1 = self._post_json(p_sorted)
+        self.assertEqual(st1, 201)
+        orig_id = b1["id"]
+
+        # Permuted gates carrying canonical sorted payload_sha256 -> exact dedup 200 returning original id.
+        p_perm_canon = make_valid_payload()
+        p_perm_canon["eval"]["gates"] = [
+            p_perm_canon["eval"]["gates"][3],
+            p_perm_canon["eval"]["gates"][2],
+            p_perm_canon["eval"]["gates"][1],
+            p_perm_canon["eval"]["gates"][0],
+        ]
+        st2, _, b2 = self._post_json(p_perm_canon)
+        self.assertEqual(st2, 200)
+        self.assertEqual(b2["status"], "duplicate")
+        self.assertEqual(b2["id"], orig_id)
+
+        # Permuted gates signed over unsorted gate order -> 422 payload_sha256_mismatch.
+        p_unsorted_sig = copy.deepcopy(p_perm_canon)
+        fkeys = {"decode_tps", "decode_long_tps", "prefill_tps", "hot_ttft_ms", "peak_rss_mb", "swap_mb", "llama_cpp_ratio"}
+        unsorted_doc = {
+            k: v for k, v in p_unsorted_sig.items() if k not in ("payload_sha256", "metrics", "eval")
+        }
+        unsorted_doc["metrics"] = {
+            k: (lb_server.CanonFloat(float(v)) if k in fkeys and v is not None else v)
+            for k, v in p_unsorted_sig["metrics"].items()
+        }
+        unsorted_doc["eval"] = {
+            **p_unsorted_sig["eval"],
+            "gates": [
+                {**g, "elapsed_ms": lb_server.CanonFloat(float(g["elapsed_ms"]))}
+                for g in p_unsorted_sig["eval"]["gates"]
+            ],
+        }
+        p_unsorted_sig["payload_sha256"] = lb_server.compute_payload_sha256(unsorted_doc)
+        self.assertNotEqual(p_unsorted_sig["payload_sha256"], GOLDEN_PAYLOAD_SHA256)
+
+        st3, _, b3 = self._post_json(p_unsorted_sig)
+        self.assertEqual(st3, 422)
+        self.assertEqual(
+            b3,
+            {"error": "validation_failed", "reason": "payload_sha256_mismatch", "field": "payload_sha256"},
+        )
+
+    def test_integer_upper_bounds_return_422_never_503(self) -> None:
+        p_ts = make_valid_payload()
+        p_ts["client_ts"] = 1 << 63
+        st_ts, _, b_ts = self._post_json(p_ts)
+        self.assertEqual(st_ts, 422)
+        self.assertEqual(b_ts, {"error": "validation_failed", "reason": "invalid_type", "field": "client_ts"})
+
+        p_ctx = make_valid_payload()
+        p_ctx["metrics"]["ctx_len"] = 1 << 31
+        st_ctx, _, b_ctx = self._post_json(p_ctx)
+        self.assertEqual(st_ctx, 422)
+        self.assertEqual(b_ctx, {"error": "validation_failed", "reason": "invalid_type", "field": "metrics.ctx_len"})
+
+        p_huge = make_valid_payload()
+        p_huge["model"]["file_bytes"] = 10**400
+        p_huge["model"]["active_bytes"] = 10**400
+        st_huge, _, b_huge = self._post_json(p_huge)
+        self.assertEqual(st_huge, 422)
+        self.assertEqual(b_huge, {"error": "validation_failed", "reason": "invalid_type", "field": "model.file_bytes"})
+
+        p_f53 = make_valid_payload()
+        p_f53["model"]["file_bytes"] = 1 << 53
+        p_f53["model"]["active_bytes"] = 1 << 53
+        st_f53, _, b_f53 = self._post_json(p_f53)
+        self.assertEqual(st_f53, 422)
+        self.assertEqual(b_f53, {"error": "validation_failed", "reason": "invalid_type", "field": "model.file_bytes"})
+
+    def test_non_ascii_content_length_leading_dash_model_and_unprefixed_chip(self) -> None:
+        # Non-ASCII digit Content-Length (superscript '²', str.isdigit() == True) -> 400
+        conn = self._open_conn()
+        try:
+            conn.putrequest("POST", "/api/v1/leaderboard")
+            conn.putheader("Content-Length", "²")
+            conn.putheader("X-Real-IP", self._next_ip())
+            conn.endheaders()
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 400)
+            self.assertEqual(json.loads(resp.read().decode("utf-8"))["error"], "bad_request")
+        finally:
+            conn.close()
+
+        # Leading '-' model_name rejected -> 422 invalid_type
+        p_dash = make_valid_payload()
+        p_dash["model"]["model_name"] = "--flag-injection"
+        st_dash, _, b_dash = self._post_json(p_dash)
+        self.assertEqual(st_dash, 422)
+        self.assertEqual(b_dash, {"error": "validation_failed", "reason": "invalid_type", "field": "model.model_name"})
+
+        # Unprefixed "M3 Pro" matched by `?chip=M3`
+        p_m3 = make_valid_payload()
+        p_m3["hardware"]["chip"] = "M3 Pro"
+        p_m3 = resign_payload(p_m3)
+        st_ins, _, b_ins = self._post_json(p_m3)
+        self.assertEqual(st_ins, 201)
+
+        st_q, _, raw_q = self._request("GET", "/api/v1/leaderboard?chip=M3")
+        self.assertEqual(st_q, 200)
+        items = json.loads(raw_q.decode("utf-8"))["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], b_ins["id"])
 
 
 if __name__ == "__main__":

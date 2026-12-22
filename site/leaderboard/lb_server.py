@@ -41,6 +41,10 @@ MAX_DB_ROWS = 100_000
 WORKER_SEMAPHORE_LIMIT = 32
 SOCKET_TIMEOUT_S = 5.0
 
+MAX_I64 = (1 << 63) - 1
+MAX_EXACT_F64_INT = (1 << 53) - 1
+MAX_I32 = (1 << 31) - 1
+
 MAX_DECODE_TPS = 1500.0
 MAX_DECODE_BW_BPS = 1.2e12
 MAX_RSS_OVER_RAM_RATIO = 1.25
@@ -105,6 +109,14 @@ class ValidationError(Exception):
         super().__init__(f"{reason}: {field}")
         self.reason = reason
         self.field = field
+
+
+class CapacityExceededError(Exception):
+    pass
+
+
+class IdCollisionError(Exception):
+    pass
 
 
 class CanonFloat:
@@ -241,7 +253,7 @@ def _scan_json_depth_and_parse(raw_bytes: bytes) -> Any:
         obj = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_dup_pairs)
     except BadRequestError:
         raise
-    except (json.JSONDecodeError, RecursionError) as exc:
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise BadRequestError("malformed JSON payload") from exc
 
     stack: list[tuple[Any, int]] = [(obj, 1 if isinstance(obj, (dict, list)) else 0)]
@@ -312,7 +324,7 @@ def validate_and_canonicalize(
     schema_version = _req_str(top["schema_version"], "schema_version")
     if schema_version != SCHEMA_VERSION:
         raise ValidationError("invalid_type", "schema_version")
-    client_ts = _req_int(top["client_ts"], "client_ts", min_val=0)
+    client_ts = _req_int(top["client_ts"], "client_ts", min_val=0, max_val=MAX_I64)
     tier = _req_str(top["provenance_tier"], "provenance_tier")
     if (allow_official_ci and tier not in VALID_TIERS) or (not allow_official_ci and tier != "community_cli"):
         raise ValidationError("invalid_provenance_tier", "provenance_tier")
@@ -338,19 +350,21 @@ def validate_and_canonicalize(
 
     mod_in = _check_dict_keys(top["model"], MODEL_KEYS, "model")
     model_name = _req_str(mod_in["model_name"], "model.model_name")
+    if model_name.startswith("-"):
+        raise ValidationError("invalid_type", "model.model_name")
     model_family = _req_str(mod_in["model_family"], "model.model_family")
     quant = _req_str(mod_in["quant"], "model.quant")
     fmt = _req_str(mod_in["format"], "model.format")
     if fmt not in VALID_FORMATS:
         raise ValidationError("invalid_type", "model.format")
-    file_bytes = _req_int(mod_in["file_bytes"], "model.file_bytes", min_val=1)
+    file_bytes = _req_int(mod_in["file_bytes"], "model.file_bytes", min_val=1, max_val=MAX_EXACT_F64_INT)
     active_bytes = _req_int(mod_in["active_bytes"], "model.active_bytes", min_val=1, max_val=file_bytes)
 
     met_in = _check_dict_keys(top["metrics"], METRICS_KEYS, "metrics")
     decode_tps = _req_float(met_in["decode_tps"], "metrics.decode_tps")
     decode_long_tps = _req_float(met_in["decode_long_tps"], "metrics.decode_long_tps", nullable=True)
     prefill_tps = _req_float(met_in["prefill_tps"], "metrics.prefill_tps")
-    ctx_len = _req_int(met_in["ctx_len"], "metrics.ctx_len", min_val=1)
+    ctx_len = _req_int(met_in["ctx_len"], "metrics.ctx_len", min_val=1, max_val=MAX_I32)
     hot_ttft_ms = _req_float(met_in["hot_ttft_ms"], "metrics.hot_ttft_ms", nullable=True)
     peak_rss_mb = _req_float(met_in["peak_rss_mb"], "metrics.peak_rss_mb")
     swap_mb = _req_float(met_in["swap_mb"], "metrics.swap_mb")
@@ -420,6 +434,7 @@ def validate_and_canonicalize(
     if client_eval_sha is not None and client_eval_sha != compute_eval_sha256(canon_gates):
         raise ValidationError("eval_sha256_mismatch", "eval.eval_sha256")
 
+    canon_gates.sort(key=lambda g: str(g["gate_id"]))
     canon_tree: dict[str, Any] = {
         "client_ts": client_ts,
         "engine": {"exec_mode": exec_mode, "git_sha": git_sha, "kv_quant": kv_quant, "rustymetal_version": rm_ver, "spec_mode": spec_mode},
@@ -605,11 +620,11 @@ class LeaderboardDB:
                     return False, str(existing["id"])
                 if int(conn.execute("SELECT COUNT(*) AS n FROM submissions;").fetchone()["n"]) >= self.max_rows:
                     conn.execute("ROLLBACK;")
-                    raise OverflowError(f"row cap of {self.max_rows} reached")
+                    raise CapacityExceededError(f"row cap of {self.max_rows} reached")
                 sub_id = rec["id"]
                 if conn.execute("SELECT 1 FROM submissions WHERE id = ?;", (sub_id,)).fetchone() is not None:
                     conn.execute("ROLLBACK;")
-                    raise OverflowError("submission id prefix collision")
+                    raise IdCollisionError("submission id prefix collision")
                 conn.execute(
                     "INSERT INTO submissions ("
                     "id, schema_version, submitted_at, client_ts, provenance_tier, dedup_key, "
@@ -672,8 +687,8 @@ class LeaderboardDB:
             c_val = params["chip"].strip()
             if CHIP_GEN_RE.match(c_val):
                 cl = c_val.lower()
-                where.append("(LOWER(chip) = ? OR LOWER(chip) LIKE ? OR LOWER(chip) LIKE ?)")
-                binds.extend([cl, f"% {cl}", f"% {cl} %"])
+                where.append("(LOWER(chip) = ? OR LOWER(chip) LIKE ? OR LOWER(chip) LIKE ? OR LOWER(chip) LIKE ?)")
+                binds.extend([cl, f"{cl} %", f"% {cl}", f"% {cl} %"])
             else:
                 where.append("LOWER(chip) = LOWER(?)")
                 binds.append(c_val)
@@ -1042,7 +1057,7 @@ class LeaderboardRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": "bad_request", "detail": "multiple Content-Length headers"})
             return
         cl_raw = cl_headers[0].strip()
-        if not cl_raw.isdigit():
+        if not (cl_raw.isascii() and cl_raw.isdigit()):
             self._send_json(400, {"error": "bad_request", "detail": "invalid Content-Length"})
             return
         content_len = int(cl_raw)
@@ -1085,8 +1100,11 @@ class LeaderboardRequestHandler(http.server.BaseHTTPRequestHandler):
         except ValidationError as exc:
             self._send_json(422, {"error": "validation_failed", "reason": exc.reason, "field": exc.field})
             return
-        except OverflowError:
+        except CapacityExceededError:
             self._send_json(503, {"error": "capacity_exceeded", "max_rows": self.lb_server.db.max_rows})
+            return
+        except IdCollisionError:
+            self._send_json(409, {"error": "id_collision"})
             return
         except Exception:
             self._send_json(500, {"error": "internal_error"})

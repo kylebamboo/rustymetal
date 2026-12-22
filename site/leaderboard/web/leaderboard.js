@@ -19,6 +19,7 @@
     sort: "decode_tps",
     order: "desc",
     offset: 0,
+    openId: "",
     selectedDetail: null
   };
 
@@ -71,7 +72,9 @@
     state.order = sp.get("order") === "asc" ? "asc" : "desc";
     var rawOff = parseInt(sp.get("offset") || "0", 10);
     state.offset = Number.isFinite(rawOff) && rawOff >= 0 ? rawOff : 0;
-    return sp.get("id") || "";
+    var rawId = sp.get("id") || "";
+    state.openId = ID_RE.test(rawId) ? rawId : "";
+    return state.openId;
   }
 
   function writeUrlState(openId) {
@@ -312,7 +315,7 @@
   function fetchLeaderboard() {
     showError("");
     syncControlsFromState();
-    writeUrlState("");
+    writeUrlState(state.openId);
     fetch(buildApiQuery(), { headers: { "Accept": "application/json" } })
       .then(function (res) {
         if (!res.ok) {
@@ -347,6 +350,8 @@
 
   function openProofModal(subId, openCardTab) {
     if (!ID_RE.test(subId)) { return; }
+    state.openId = subId;
+    writeUrlState(subId);
     fetch("/api/v1/leaderboard/" + encodeURIComponent(subId), {
       headers: { "Accept": "application/json" }
     })
@@ -389,6 +394,8 @@
         }
       })
       .catch(function (err) {
+        state.openId = "";
+        writeUrlState("");
         showError("Could not load proof " + subId + ": " + err.message);
       });
   }
@@ -599,10 +606,16 @@
 
     var dlg = byId("proof-modal");
     byId("modal-close-btn").addEventListener("click", function () {
-      dlg.close();
+      state.openId = "";
+      if (dlg.open && typeof dlg.close === "function") {
+        dlg.close();
+      } else {
+        dlg.removeAttribute("open");
+      }
       writeUrlState("");
     });
     dlg.addEventListener("close", function () {
+      state.openId = "";
       writeUrlState("");
     });
 

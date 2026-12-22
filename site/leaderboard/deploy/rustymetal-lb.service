@@ -42,7 +42,7 @@ LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 ReadWritePaths=/var/lib/rustymetal-lb
-ReadOnlyPaths=/opt/rustymetal-lb /var/www/rustymetal.org/leaderboard /etc/rustymetal-lb
+ReadOnlyPaths=/opt/rustymetal-lb /var/www/rustymetal.org/leaderboard -/etc/rustymetal-lb
 
 [Install]
 WantedBy=multi-user.target
