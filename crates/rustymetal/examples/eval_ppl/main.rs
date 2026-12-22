@@ -56,7 +56,8 @@ use std::time::Instant;
 
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
 [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] \
-[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap]";
+[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap] \
+[--offload auto|none|engram|moe|layer] [--mem-budget-mib N] [--moe-cache-mib N] [--ple|--shard PATH] [--engram PATH]";
 
 #[derive(Default, Debug)]
 pub struct Args {
@@ -84,6 +85,7 @@ pub struct Args {
     pub prefetch: bool,
     /// `--no-mmap`: read weight files into memory instead of mapping them (set once by `run_cli`).
     pub no_mmap: bool,
+    pub offload: rustymetal::offload::OffloadOptions,
 }
 
 impl Args {
@@ -129,6 +131,11 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
     let mut a = Args::default();
     let mut it = args.into_iter();
     while let Some(f) = it.next() {
+        if let Some((name, inline_val)) = f.split_once('=').filter(|(n, _)| rustymetal::offload::cli::is_offload_flag(n)) {
+            rustymetal::offload::cli::parse_offload_flag(name, inline_val, &mut a.offload)
+                .map_err(|what| format!("{name}: expected {what}, got {inline_val:?}"))?;
+            continue;
+        }
         let mut val = || it.next().ok_or_else(|| format!("{f} needs a value"));
         let num = |s: String| s.parse::<usize>().map_err(|_| format!("{f}: {s:?} is not a count"));
         match f.as_str() {
@@ -154,9 +161,15 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             "--f32-residual" => a.f32_residual = true,
             "--prefetch" => a.prefetch = true,
             "--no-mmap" => a.no_mmap = true,
+            name if rustymetal::offload::cli::is_offload_flag(name) => {
+                let v = val()?;
+                rustymetal::offload::cli::parse_offload_flag(name, &v, &mut a.offload)
+                    .map_err(|what| format!("{name}: expected {what}, got {v:?}"))?;
+            }
             _ => return Err(format!("unknown flag {f}")),
         }
     }
+    rustymetal::offload::cli::validate_cli_combinations(&a.offload, a.no_mmap, a.cpu)?;
     if a.model.is_some() == a.logits.is_some() {
         return Err("give exactly one of -m MODEL.gguf and --logits FILE".into());
     }
@@ -197,6 +210,11 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             a.attn.is_some().then_some("--attn"),
             a.matmul.is_some().then_some("--matmul"),
             a.f32_residual.then_some("--f32-residual"),
+            (a.offload.mode != rustymetal::offload::OffloadMode::Auto).then_some("--offload"),
+            a.offload.mem_budget_mib.is_some().then_some("--mem-budget-mib"),
+            (a.offload.moe_cache_mib > 0).then_some("--moe-cache-mib"),
+            (!a.offload.ple_shards().is_empty()).then_some("--ple"),
+            (!a.offload.engram_shards().is_empty()).then_some("--engram"),
         ]
         .into_iter()
         .flatten()
@@ -298,7 +316,7 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
     // the model side
     let mut tokenizer: Option<Tokenizer> = None;
     let mut source = if let Some(m) = &a.model {
-        let g = Gguf::open(m, device)?;
+        let g = Gguf::open_with_offload(m, device, &a.offload)?;
         g.check_arch()?;
         let n_vocab = match g.get("tokenizer.ggml.tokens").and_then(Value::as_array) {
             Some(t) => t.len(),
@@ -314,7 +332,10 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
         } else {
             Tokenizer::gguf_bos(g.header())?
         };
-        let mut model = g.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual: a.f32_residual, ..Default::default() })?;
+        let mut model = g.load_model_with_offload(
+            rustymetal::gguf::GgufLoadOptions { f32_residual: a.f32_residual, ..Default::default() },
+            &a.offload,
+        )?;
         if let Some(s) = &a.matmul {
             model.matmul_impl = s.parse()?;
         }

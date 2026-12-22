@@ -330,7 +330,7 @@ fn streaming_from_safetensors_matches_converting_first_byte_for_byte() {
         }
         for (n, (qt, with_im, ov)) in cases(kind).into_iter().enumerate() {
             let imatrix = with_im.then(|| im.clone());
-            let qo = |threads| QuantizeOptions { threads, imatrix: imatrix.clone(), overrides: ov.clone() };
+            let qo = |threads| QuantizeOptions { threads, imatrix: imatrix.clone(), overrides: ov.clone(), ..Default::default() };
             let (a, b, c) = (out.join(format!("{n}-two-step.gguf")), out.join(format!("{n}-stream.gguf")), out.join(format!("{n}-stream-t1.gguf")));
             let ra = quantize_gguf(&converted, &a, qt, &qo(3)).unwrap();
             let rb = quantize(&src, &b, qt, &qo(3)).unwrap();

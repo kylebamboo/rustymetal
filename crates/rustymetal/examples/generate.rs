@@ -78,6 +78,11 @@ adapter, attention & long-context KV options:
   --draft-model PATH               Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
                                    (full sampler chain; same tokens as without it for a given --seed)
   --draft-k K                      Max draft tokens per speculative step (1..=7, default: 4)
+  --offload auto|none|engram|moe|layer  NVMe SSD offload mode (default: auto)
+  --mem-budget-mib N               Override working-set memory budget in MiB (> 0)
+  --moe-cache-mib N                MoE hot-expert slot cache size in MiB (0..=65536; 0 = auto)
+  --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
+  --engram PATH                    External GGUF shard supplying Engram lookup tables (repeatable)
   --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files (zero-copy 16-bit weights)
   --prefetch                       Read the GGUF weight files into the page cache in the background before use
@@ -128,6 +133,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut system_prompt: Option<String> = None;
     let mut mmproj: Option<String> = None;
     let mut images: Vec<String> = Vec::new();
+    let mut offload = rustymetal::offload::OffloadOptions::default();
     let mut low_mem = false;
     let mut only_pos = false;
     let mut args = raw_args.into_iter().peekable();
@@ -237,6 +243,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--system" => system_prompt = Some(value),
                 "--mmproj" => mmproj = Some(value),
                 "--image" => images.push(value),
+                _ if rustymetal::offload::cli::is_offload_flag(name.as_str()) => {
+                    rustymetal::offload::cli::parse_offload_flag(name.as_str(), &value, &mut offload)
+                        .unwrap_or_else(|what| bad(what));
+                }
                 _ => {
                     eprintln!("unknown flag {name}");
                     usage();
@@ -272,6 +282,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             usage();
         }
     }
+    let cpu = flags.iter().any(|a| a == "--cpu");
+    let no_mmap = flags.iter().any(|a| a == "--no-mmap");
+    if let Err(msg) = rustymetal::offload::cli::validate_cli_combinations(&offload, no_mmap, cpu) {
+        eprintln!("{msg}");
+        usage();
+    }
     let (Some(dir), Some(prompt)) = (pos.first(), pos.get(1)) else { usage() };
     let max_new: usize = match pos.get(2) {
         None => 64,
@@ -283,10 +299,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if pos.len() > 3 {
         usage();
     }
-    let device = if flags.iter().any(|a| a == "--cpu") { Device::Cpu } else { Device::Gpu };
+    let device = if cpu { Device::Cpu } else { Device::Gpu };
     let f32_residual = flags.iter().any(|a| a == "--f32-residual");
     rustymetal::set_prefetch_weight_files(flags.iter().any(|a| a == "--prefetch"));
-    rustymetal::set_map_weight_files(!flags.iter().any(|a| a == "--no-mmap"));
+    rustymetal::set_map_weight_files(!no_mmap);
     // MTP blocks are only loaded when `--mtp` will run (no draft model, no adapter: refused above).
     let skip_mtp = mtp_draft_k.is_none_or(|k| k == 0) || adapter.is_some() || fuse_adapter.is_some() || draft_model_path.is_some();
     let dir = std::path::Path::new(dir.as_str());
@@ -297,12 +313,21 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     // a model directory (safetensors + tokenizer.json) or a single .gguf file
     let (tok, mut model) = if dir.extension().is_some_and(|e| e == "gguf") {
-        let g = rustymetal::gguf::Gguf::open(dir, device)?;
+        let g = rustymetal::gguf::Gguf::open_with_offload(dir, device, &offload)?;
         g.check_arch()?;
-        (Tokenizer::from_gguf(&g)?, g.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp })?)
+        (
+            Tokenizer::from_gguf(&g)?,
+            g.load_model_with_offload(
+                rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp },
+                &offload,
+            )?,
+        )
     } else {
         if f32_residual {
             return Err(rustymetal::Error::Unsupported("--f32-residual applies to .gguf files only".into()));
+        }
+        if !offload.is_default() {
+            return Err(rustymetal::Error::Unsupported("offload flags apply to .gguf files only".into()));
         }
         (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
     };
@@ -313,23 +338,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         fuse_adapter_into(f, &mut model)?;
     }
     if low_mem {
-        kv.prefill_chunk = kv.prefill_chunk.or(Some(512));
-        if attn.is_none() && model.low_mem_flash() {
-            attn = Some(rustymetal::AttnImpl::Flash);
-        }
-        let prelim_attn = attn.unwrap_or(rustymetal::AttnImpl::Exact);
-        if kv.quant.is_none()
-            && kv.store_dtype.is_none()
-            && !(prelim_attn == rustymetal::AttnImpl::Flash && kv.window.is_some())
-        {
-            let probe = KvCacheConfig {
-                quant: Some(rustymetal::kvcache::KvQuant::Q8),
-                ..kv
-            };
-            if model.new_cache_with(probe).is_ok() {
-                kv.quant = Some(rustymetal::kvcache::KvQuant::Q8);
-            }
-        }
+        rustymetal::offload::cli::apply_low_mem_generate(&model, &mut kv, &mut attn);
     }
     let resolved_attn = attn.unwrap_or(rustymetal::AttnImpl::Exact);
     model.attn_impl = resolved_attn;
@@ -483,23 +492,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
 
     // KV cache mode and the memory it needs for the prompt plus max-tokens
-    let mut cache = model.new_cache_with(kv)?;
-    // the final length is known: reserve the stores once (no growth step, no copy of the whole cache at 2^k)
-    let reserved = model.reserve_kv(&mut cache, ids.len() + max_new);
-    let est = model.kv_estimate_reserved(ids.len(), ids.len() + max_new, reserved, &kv, rustymetal::kvcache::KvUse::PromptThenDecode);
-    let limit = rustymetal::kvcache::check_memory(weight_bytes, &est)?;
-    if kv != KvCacheConfig::default() || std::env::var("RX_STATS").is_ok() {
-        eprintln!(
-            "KV cache {kv:?}: {} bytes/token, {} rows/layer, {:.2} GB for {} tokens ({:.2} GB at peak) (weights {:.2} GB, limit {:.1} GB)",
-            est.bytes_per_token,
-            est.rows,
-            est.bytes as f64 / 1e9,
-            ids.len() + max_new,
-            est.peak_bytes as f64 / 1e9,
-            weight_bytes as f64 / 1e9,
-            limit as f64 / 1e9
-        );
-    }
+    let mut cache = rustymetal::offload::cli::reserve_and_check_generate_kv(
+        &model,
+        &kv,
+        weight_bytes,
+        ids.len(),
+        max_new,
+    )?;
 
     let draft_model = if let Some(ref dpath) = draft_model_path {
         let ddir = std::path::Path::new(dpath.as_str());

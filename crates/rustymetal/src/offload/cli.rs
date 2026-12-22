@@ -1,0 +1,166 @@
+//! Shared CLI flag parsing, `--low-mem` preset, and KV working-set check for `generate`,
+//! `eval-ppl`, `serve`, and `bench-decode`.
+
+#![deny(unsafe_code)]
+
+use super::{OffloadMode, OffloadOptions};
+use crate::kvcache::{KvCacheConfig, KvQuant, KvUse, check_memory};
+use crate::nn::{KvCache, LlamaModel};
+use crate::{AttnImpl, Result};
+use std::path::PathBuf;
+
+/// Shared help lines for SSD offload and external PLE/Engram shard flags.
+pub const HELP_FLAGS: &str = "\
+  --offload auto|none|engram|moe|layer  NVMe SSD offload mode (default: auto)
+  --mem-budget-mib N               Override working-set memory budget in MiB (> 0)
+  --moe-cache-mib N                MoE hot-expert slot cache size in MiB (0..=65536; 0 = auto)
+  --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
+  --engram PATH                    External GGUF shard supplying Engram lookup tables (repeatable)";
+
+/// True if `name` is one of the valued offload CLI flags.
+pub fn is_offload_flag(name: &str) -> bool {
+    matches!(
+        name,
+        "--offload" | "--mem-budget-mib" | "--moe-cache-mib" | "--ple" | "--shard" | "--engram"
+    )
+}
+
+/// Parse one valued offload CLI flag (`name`, `value`) into `opts`.
+///
+/// Returns `Ok(true)` when consumed, `Ok(false)` when `name` is unrelated, or
+/// `Err(expected_what)` suitable for `{name}: expected {what}, got {value:?}` (exit 2).
+pub fn parse_offload_flag(
+    name: &str,
+    value: &str,
+    opts: &mut OffloadOptions,
+) -> core::result::Result<bool, &'static str> {
+    match name {
+        "--offload" => {
+            opts.mode = OffloadMode::parse(value).ok_or("auto, none, engram, moe or layer")?;
+            Ok(true)
+        }
+        "--mem-budget-mib" => {
+            let mib = value.parse::<u64>().ok().filter(|&n| n > 0).ok_or("a positive integer")?;
+            opts.mem_budget_mib = Some(mib);
+            Ok(true)
+        }
+        "--moe-cache-mib" => {
+            let mib = value
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n <= 65_536)
+                .ok_or("an integer in 0..=65536")?;
+            opts.moe_cache_mib = mib;
+            Ok(true)
+        }
+        "--ple" | "--shard" => {
+            if value.is_empty() {
+                return Err("a path");
+            }
+            opts.push_ple_shard(PathBuf::from(value));
+            Ok(true)
+        }
+        "--engram" => {
+            if value.is_empty() {
+                return Err("a path");
+            }
+            opts.push_engram_shard(PathBuf::from(value));
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Validate incompatible flag combinations before any model file is opened (exit 2 on `Err`).
+pub fn validate_cli_combinations(
+    opts: &OffloadOptions,
+    no_mmap: bool,
+    cpu: bool,
+) -> core::result::Result<(), String> {
+    if no_mmap && opts.mode.requires_streaming() {
+        return Err(format!(
+            "--no-mmap cannot be combined with --offload {}",
+            opts.mode.as_str()
+        ));
+    }
+    if cpu && opts.mode.requires_streaming() {
+        return Err(format!(
+            "--cpu cannot be combined with --offload {}",
+            opts.mode.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// Validate `serve`-specific mutual exclusion between single-model `--mem-budget-mib` and router
+/// `--memory-budget` (exit 2 on `Err`).
+pub fn validate_serve_budget_flags(
+    opts: &OffloadOptions,
+    router_memory_budget_set: bool,
+) -> core::result::Result<(), &'static str> {
+    if opts.mem_budget_mib.is_some() && router_memory_budget_set {
+        return Err(
+            "--mem-budget-mib cannot be combined with --memory-budget; --memory-budget is the multi-model router budget (bytes)",
+        );
+    }
+    Ok(())
+}
+
+/// Apply the `--low-mem` preset (256 MiB idle pool cap, 512-token prefill chunk, and `Flash` +
+/// `Q8` KV quantisation where supported by `model`).
+pub fn apply_low_mem_generate(
+    model: &LlamaModel,
+    kv: &mut KvCacheConfig,
+    attn: &mut Option<AttnImpl>,
+) {
+    crate::alloc::set_max_cached_bytes(256 << 20);
+    kv.prefill_chunk = kv.prefill_chunk.or(Some(512));
+    if attn.is_none() && model.low_mem_flash() {
+        *attn = Some(AttnImpl::Flash);
+    }
+    let prelim_attn = attn.unwrap_or(AttnImpl::Exact);
+    if kv.quant.is_none()
+        && kv.store_dtype.is_none()
+        && !(prelim_attn == AttnImpl::Flash && kv.window.is_some())
+    {
+        let probe = KvCacheConfig { quant: Some(KvQuant::Q8), ..*kv };
+        if model.new_cache_with(probe).is_ok() {
+            kv.quant = Some(KvQuant::Q8);
+        }
+    }
+}
+
+/// Reserve KV stores for `prompt_len + max_new`, run working-set `check_memory`, and log `RX_STATS`
+/// KV diagnostics for `generate`.
+pub fn reserve_and_check_generate_kv(
+    model: &LlamaModel,
+    kv: &KvCacheConfig,
+    weight_bytes: usize,
+    prompt_len: usize,
+    max_new: usize,
+) -> Result<KvCache> {
+    let mut cache = model.new_cache_with(*kv)?;
+    let total_tokens = prompt_len + max_new;
+    let reserved = model.reserve_kv(&mut cache, total_tokens);
+    let est = model.kv_estimate_reserved(
+        prompt_len,
+        total_tokens,
+        reserved,
+        kv,
+        KvUse::PromptThenDecode,
+    );
+    let limit = check_memory(weight_bytes, &est)?;
+    if *kv != KvCacheConfig::default() || std::env::var("RX_STATS").is_ok() {
+        eprintln!(
+            "KV cache {kv:?}: {} bytes/token, {} rows/layer, {:.2} GB for {} tokens ({:.2} GB at peak) (weights {:.2} GB, limit {:.1} GB)",
+            est.bytes_per_token,
+            est.rows,
+            est.bytes as f64 / 1e9,
+            total_tokens,
+            est.peak_bytes as f64 / 1e9,
+            weight_bytes as f64 / 1e9,
+            limit as f64 / 1e9
+        );
+    }
+    Ok(cache)
+}

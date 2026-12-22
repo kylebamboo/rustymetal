@@ -54,6 +54,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut f32_residual = false;
     let mut exact_t2 = false;
     let mut cpu = false;
+    let mut no_mmap = false;
+    let mut offload = rustymetal::offload::OffloadOptions::default();
+    let mut offload_flag_seen: Option<String> = None;
     let mut only_pos = false;
     let mut draft_path: Option<String> = None;
     let mut mmproj: Option<String> = None;
@@ -86,6 +89,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         } else if a == "--prefetch" {
             rustymetal::set_prefetch_weight_files(true);
         } else if a == "--no-mmap" {
+            no_mmap = true;
             rustymetal::set_map_weight_files(false);
         } else if a == "--low-mem" {
             low_mem = true;
@@ -256,12 +260,28 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                         usage()
                     })
                 }
+                _ if rustymetal::offload::cli::is_offload_flag(name.as_str()) => {
+                    rustymetal::offload::cli::parse_offload_flag(name.as_str(), &val, &mut offload)
+                        .unwrap_or_else(|what| bad(what));
+                    if offload_flag_seen.is_none() {
+                        offload_flag_seen = Some(name);
+                    }
+                }
                 _ => {
                     eprintln!("unknown flag {name}");
                     usage()
                 }
             }
         }
+    }
+
+    if let Err(msg) = rustymetal::offload::cli::validate_cli_combinations(&offload, no_mmap, cpu) {
+        eprintln!("{msg}");
+        usage();
+    }
+    if let Err(msg) = rustymetal::offload::cli::validate_serve_budget_flags(&offload, memory_budget.is_some()) {
+        eprintln!("{msg}");
+        usage();
     }
 
     if let Some(cfg_path) = models_config_path {
@@ -311,6 +331,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             (!cvecs.is_empty() || cvec_range.is_some(), "--control-vector*", "control vectors need a single model"),
             (low_mem, "--low-mem", "set prefill_chunk / attn / kv_quant per model in a --models-config file"),
             (slots_auto, "--slots auto", "give --slots N, or per-model \"slots\" in a --models-config file"),
+            (
+                offload_flag_seen.is_some(),
+                offload_flag_seen.as_deref().unwrap_or("--offload"),
+                "set offload per model in a --models-config file",
+            ),
         ] {
             if set {
                 return Err(Error::InvalidArgument(format!(
@@ -408,6 +433,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             (!cvecs.is_empty(), "--control-vector"),
             (f32_residual, "--f32-residual"),
             (attn == Some(AttnImpl::Flash), "--attn flash"),
+            (offload_flag_seen.is_some(), offload_flag_seen.as_deref().unwrap_or("--offload")),
         ] {
             if set {
                 return Err(Error::InvalidArgument(format!("{flag} does not apply to a bidirectional encoder model")));
@@ -458,12 +484,21 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     // MTP blocks are only loaded when MTP can run (`--mtp 0` / `--no-mtp` and `--draft-model` disable it).
     let skip_mtp = cfg.mtp_draft_k == Some(0) || draft_path.is_some();
     let (tok, mut model) = if path.extension().is_some_and(|e| e == "gguf") {
-        let g = rustymetal::gguf::Gguf::open(path, device)?;
+        let g = rustymetal::gguf::Gguf::open_with_offload(path, device, &offload)?;
         g.check_arch()?;
-        (Tokenizer::from_gguf(&g)?, g.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp })?)
+        (
+            Tokenizer::from_gguf(&g)?,
+            g.load_model_with_offload(
+                rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp },
+                &offload,
+            )?,
+        )
     } else {
         if f32_residual {
             return Err(Error::Unsupported("--f32-residual applies to .gguf files only".into()));
+        }
+        if !offload.is_default() {
+            return Err(Error::Unsupported("offload flags apply to .gguf files only".into()));
         }
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };

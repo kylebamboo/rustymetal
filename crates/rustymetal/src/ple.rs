@@ -1,19 +1,25 @@
-//! Shared host-only memory-mapped Per-Layer Embedding table ([`PleTable`]).
+//! Shared host-only memory-mapped or NVMe-streamed Per-Layer Embedding table ([`PleTable`]).
 //!
-//! Used by Qwen4 (`per_layer_token_embd.weight` N-gram hashed lookup, `docs/FP_CONTRACT_QWEN4.md` §4)
-//! and Gemma 4 (`embed_tokens_per_layer.weight` / `per_layer_token_embd.weight` raw token lookup,
-//! `docs/FP_CONTRACT_GEMMA4.md` §2.4 & §3.5). Kept strictly in hardware write-protected host
-//! virtual memory (`ReadOnlyMap`, `0 B` Metal `MTLBuffer` allocation) and decoded on demand on the
-//! host via `crates/reference`.
+//! Used by Qwen4 (`per_layer_token_embd.weight` N-gram hashed lookup, `docs/FP_CONTRACT_QWEN4.md` §4,
+//! `docs/FP_CONTRACT_SSD_OFFLOAD.md`) and Gemma 4 (`embed_tokens_per_layer.weight` /
+//! `per_layer_token_embd.weight` raw token lookup, `docs/FP_CONTRACT_GEMMA4.md` §2.4 & §3.5).
+//! Kept strictly in hardware write-protected host virtual memory (`ReadOnlyMap`, `0 B` Metal
+//! `MTLBuffer` allocation) or streamed via `PlePrefetchPool` + `PleRowCache2Q`, and decoded on
+//! demand on the host via `crates/reference`.
+
+#![deny(unsafe_code)]
 
 use crate::filemap::{FileImage, PleSource};
 use crate::gguf::GgmlType;
-use crate::{Array, Device, Dtype, Error, GgufFormat, Result};
+use crate::offload::OffloadWeightFormat;
+use crate::ple_store::{PleTensorDescriptor, StreamedPleStore};
+use crate::{Array, Device, Dtype, Error, Result};
 use kernels::metal::ReadOnlyMap;
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Minimum gathered rows to fan out across host worker threads.
 const PAR_PLE_MIN_ROWS: usize = 16;
@@ -49,16 +55,43 @@ enum PleBacking {
     HostMap {
         data: PleBytes,
         offset: usize,
-        ty: GgmlType,
+        fmt: OffloadWeightFormat,
         scale: Option<f32>,
         warm_done: Arc<AtomicBool>,
     },
+    Streamed(Arc<Mutex<StreamedPleStore>>),
     Dense(Arc<[f32]>),
 }
 
-/// Memory-mapped (or host-owned / in-memory test) per-layer token embedding table, sliced per call
-/// on the host so multi-GiB tables (`5.250 GiB` Gemma 4 E4B, `~20 GiB` Qwen4) never exceed
-/// `Array`'s 32-bit element bound or allocate a Metal `MTLBuffer`.
+/// RAII ticket owning an in-flight [`StreamedPleStore`] batch across Layers `0..l_ple`.
+///
+/// Holds the store `MutexGuard` while the 4 background `PlePrefetchPool` workers (which lock only
+/// `PoolShared`) perform `pread` + dequant concurrently, serializing concurrent `&PleTable` callers
+/// cleanly without spurious `BatchAlreadyInFlight` failures. Cancels and drains on early `Drop`.
+pub struct PleStepTicket<'a>(Option<MutexGuard<'a, StreamedPleStore>>);
+
+impl PleStepTicket<'_> {
+    /// Join the in-flight prefetch batch and assemble the `[B, T, H_ple * D_ple]` `Array` on `dev`.
+    pub fn finish(mut self, dev: Device) -> Result<Array> {
+        let mut g = self
+            .0
+            .take()
+            .ok_or_else(|| Error::Internal("PleStepTicket already consumed".into()))?;
+        g.finish_step(dev)
+    }
+}
+
+impl Drop for PleStepTicket<'_> {
+    fn drop(&mut self) {
+        if let Some(mut g) = self.0.take() {
+            g.cancel_and_drain();
+        }
+    }
+}
+
+/// Memory-mapped, NVMe-streamed, or host-owned / in-memory test per-layer token embedding table,
+/// sliced per call on the host so multi-GiB tables (`5.250 GiB` Gemma 4 E4B, `~20 GiB` Qwen4) never
+/// exceed `Array`'s 32-bit element bound or allocate a Metal `MTLBuffer`.
 #[derive(Clone)]
 pub struct PleTable {
     backing: PleBacking,
@@ -79,53 +112,10 @@ pub fn ple_mmap_fallback_warning(path: &Path, bytes: usize) -> String {
 fn decode_mapped_row(
     dst: &mut [f32],
     src: &[u8],
-    cols: usize,
-    ty: GgmlType,
-    fmt: Option<GgufFormat>,
+    fmt: OffloadWeightFormat,
     scale: Option<f32>,
 ) -> Result<()> {
-    match ty.dtype() {
-        Some(Dtype::F32) => {
-            for (o, &c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                *o = f32::from_le_bytes(c);
-            }
-        }
-        Some(Dtype::F16) => {
-            for (o, &c) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
-                *o = reference::fp::f16_to_f32(u16::from_le_bytes(c));
-            }
-        }
-        Some(Dtype::BF16) => {
-            for (o, &c) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
-                *o = f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16);
-            }
-        }
-        _ => match fmt {
-            Some(GgufFormat::Q8_0) => {
-                // Direct raw 34-byte Q8_0 block decode: exact 0-ULP identity with
-                // `reference::gguf::dequant_f32(GgufFormat::Q8_0)` (`mul(f16_to_f32(d), q as i8 as f32)`).
-                for (blk, out32) in src.as_chunks::<34>().0.iter().zip(dst.as_chunks_mut::<32>().0) {
-                    let d = reference::fp::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                    for j in 0..32 {
-                        out32[j] = reference::ops::mul(d, (blk[2 + j] as i8) as f32);
-                    }
-                }
-            }
-            Some(f) => {
-                let planes = reference::gguf::repack(f, src, 1, cols).map_err(Error::Format)?;
-                for (c, o) in dst.iter_mut().enumerate() {
-                    *o = reference::gguf::dequant_f32(f, &planes, cols, 0, c);
-                }
-            }
-            None => return Err(Error::Unsupported(format!("PLE type {}", ty.name()))),
-        },
-    }
-    if let Some(sc) = scale {
-        for v in dst.iter_mut() {
-            *v = reference::ops::mul(*v, sc);
-        }
-    }
-    Ok(())
+    fmt.decode_row_f32(dst, src, scale)
 }
 
 fn read_table_bytes(path: &Path, file: &mut std::fs::File, offset: usize, table_bytes: usize) -> Result<Arc<Box<[u8]>>> {
@@ -136,7 +126,7 @@ fn read_table_bytes(path: &Path, file: &mut std::fs::File, offset: usize, table_
     Ok(Arc::new(buf.into_boxed_slice()))
 }
 
-fn validate_ple_dims(rows: usize, cols: usize, ty: GgmlType) -> Result<usize> {
+fn validate_ple_dims(rows: usize, cols: usize, ty: GgmlType, scale: Option<f32>) -> Result<(OffloadWeightFormat, usize)> {
     let bs = ty.block_size();
     if rows == 0 || cols == 0 || bs == 0 || !cols.is_multiple_of(bs) {
         return Err(Error::Format(format!(
@@ -144,14 +134,20 @@ fn validate_ple_dims(rows: usize, cols: usize, ty: GgmlType) -> Result<usize> {
             ty.name()
         )));
     }
-    if ty.dtype().is_none() && GgufFormat::from_ggml_type(ty.id()).is_none() {
-        return Err(Error::Unsupported(format!("GGUF per_layer_token_embd type {}", ty.name())));
+    let fmt = OffloadWeightFormat::from_ggml_type(ty)
+        .ok_or_else(|| Error::Unsupported(format!("GGUF per_layer_token_embd type {}", ty.name())))?;
+    if ty == GgmlType::NVFP4 && scale.is_none() {
+        return Err(Error::Unsupported(
+            "GGUF tensor \"per_layer_token_embd.weight\" is NVFP4 and needs its weight scale tensor \"per_layer_token_embd.scale\", which the file lacks (re-convert the model)".into(),
+        ));
     }
-    let rb = (cols / bs)
-        .checked_mul(ty.type_size())
+    let rb = fmt
+        .row_bytes(cols)
         .ok_or_else(|| Error::Format("per_layer_token_embd row_bytes overflow".into()))?;
-    rows.checked_mul(rb)
-        .ok_or_else(|| Error::Format("per_layer_token_embd byte range overflow".into()))
+    let tb = rows
+        .checked_mul(rb)
+        .ok_or_else(|| Error::Format("per_layer_token_embd byte range overflow".into()))?;
+    Ok((fmt, tb))
 }
 
 fn maybe_spawn_warmup(data: &PleBytes, offset: usize, table_bytes: usize, warm_done: &Arc<AtomicBool>, allow_warmup: bool) {
@@ -186,9 +182,14 @@ fn maybe_spawn_warmup(data: &PleBytes, offset: usize, table_bytes: usize, warm_d
     }
 }
 
-fn upload_ple_f32(vals: Vec<f32>, shape: &[usize], dt: Dtype, dev: Device) -> Result<Array> {
+fn upload_ple_f32(mut vals: Vec<f32>, shape: &[usize], dt: Dtype, dev: Device) -> Result<Array> {
     match dt {
-        Dtype::F32 => Array::from_slice(&vals, shape, dev),
+        Dtype::F32 => {
+            for v in &mut vals {
+                *v = reference::fp::canon(*v);
+            }
+            Array::from_slice(&vals, shape, dev)
+        }
         Dtype::F16 | Dtype::BF16 => {
             let rdt = if dt == Dtype::F16 {
                 reference::dtype::Dtype::F16
@@ -217,7 +218,7 @@ impl PleTable {
         scale: Option<f32>,
         allow_warmup: bool,
     ) -> Result<PleTable> {
-        let table_bytes = validate_ple_dims(rows, cols, ty)?;
+        let (fmt, table_bytes) = validate_ple_dims(rows, cols, ty, scale)?;
         let end = begin
             .checked_add(table_bytes)
             .ok_or_else(|| Error::Format("per_layer_token_embd byte range overflow".into()))?;
@@ -233,7 +234,7 @@ impl PleTable {
         let warm_done = Arc::new(AtomicBool::new(is_owned || !allow_warmup));
         maybe_spawn_warmup(&data, stored_offset, table_bytes, &warm_done, allow_warmup);
         Ok(PleTable {
-            backing: PleBacking::HostMap { data, offset: stored_offset, ty, scale, warm_done },
+            backing: PleBacking::HostMap { data, offset: stored_offset, fmt, scale, warm_done },
             rows,
             cols,
         })
@@ -248,7 +249,7 @@ impl PleTable {
         ty: GgmlType,
         scale: Option<f32>,
     ) -> Result<PleTable> {
-        let table_bytes = validate_ple_dims(rows, cols, ty)?;
+        let (_, table_bytes) = validate_ple_dims(rows, cols, ty, scale)?;
         let end = offset
             .checked_add(table_bytes)
             .ok_or_else(|| Error::Format("per_layer_token_embd byte range overflow".into()))?;
@@ -270,6 +271,25 @@ impl PleTable {
         )
     }
 
+    /// Open an NVMe-streamed [`PleTable`] backed by [`StreamedPleStore`] (`PlePrefetchPool` +
+    /// bounded active-dtype `PleRowCache2Q`, zero `mmap`, zero `"rustymetal-ple-warm"` thread).
+    pub fn from_streamed_descriptor(
+        desc: PleTensorDescriptor,
+        cache_cap_bytes: usize,
+        dt: Dtype,
+        system_free_ram_bytes: u64,
+    ) -> Result<PleTable> {
+        let (rows, cols) = (desc.rows, desc.cols);
+        let mut descs = BTreeMap::new();
+        descs.insert(desc.table_id, desc);
+        let store = StreamedPleStore::open(descs, cache_cap_bytes, dt, system_free_ram_bytes)?;
+        Ok(PleTable {
+            backing: PleBacking::Streamed(Arc::new(Mutex::new(store))),
+            rows,
+            cols,
+        })
+    }
+
     /// Test hook exercising the `mmap`-unavailable fallback (**W1** + `Owned` slice read).
     #[doc(hidden)]
     pub fn open_forced_mmap_fallback(
@@ -280,7 +300,7 @@ impl PleTable {
         ty: GgmlType,
         scale: Option<f32>,
     ) -> Result<(PleTable, String)> {
-        let table_bytes = validate_ple_dims(rows, cols, ty)?;
+        let (_, table_bytes) = validate_ple_dims(rows, cols, ty, scale)?;
         let end = offset
             .checked_add(table_bytes)
             .ok_or_else(|| Error::Format("per_layer_token_embd byte range overflow".into()))?;
@@ -308,6 +328,7 @@ impl PleTable {
         force_mmap_unsupported: bool,
         allow_warmup: bool,
     ) -> Result<PleTable> {
+        let (fmt, _) = validate_ple_dims(rows, cols, ty, scale)?;
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
         let file_len = usize::try_from(file.metadata().map_err(io)?.len())
             .map_err(|_| Error::Unsupported(format!("{}: file larger than the address space", path.display())))?;
@@ -348,7 +369,7 @@ impl PleTable {
         let warm_done = Arc::new(AtomicBool::new(is_owned || !allow_warmup));
         maybe_spawn_warmup(&data, stored_offset, table_bytes, &warm_done, allow_warmup);
         Ok(PleTable {
-            backing: PleBacking::HostMap { data, offset: stored_offset, ty, scale, warm_done },
+            backing: PleBacking::HostMap { data, offset: stored_offset, fmt, scale, warm_done },
             rows,
             cols,
         })
@@ -378,21 +399,26 @@ impl PleTable {
         matches!(&self.backing, PleBacking::HostMap { data: PleBytes::Mapped(_), .. })
     }
 
-    /// Anonymous host heap bytes owned by this table (`0` when `mmap`'d; full table byte size
-    /// under `--no-mmap` or `mmap` fallback). Never backed by a Metal `MTLBuffer`.
+    /// Whether this table is backed by an NVMe-streamed [`StreamedPleStore`] (`pread` + 2Q cache).
+    pub fn is_streamed(&self) -> bool {
+        matches!(&self.backing, PleBacking::Streamed(_))
+    }
+
+    /// Anonymous host heap bytes owned by this table (`0` when `mmap`'d or streamed; full table
+    /// byte size under `--no-mmap` or `mmap` fallback). Never backed by a Metal `MTLBuffer`.
     pub fn host_owned_bytes(&self) -> usize {
         match &self.backing {
-            PleBacking::HostMap { data: PleBytes::Mapped(_), .. } => 0,
+            PleBacking::HostMap { data: PleBytes::Mapped(_), .. } | PleBacking::Streamed(_) => 0,
             PleBacking::HostMap { data: PleBytes::Owned(b), .. } => b.len(),
             PleBacking::Dense(v) => v.len().saturating_mul(size_of::<f32>()),
         }
     }
 
-    /// Virtual bytes covered by the read-only host mapping (`0` when owned in host memory).
+    /// Virtual bytes covered by the read-only host mapping (`0` when owned in host memory or streamed).
     pub fn mapped_bytes(&self) -> usize {
         match &self.backing {
-            PleBacking::HostMap { data: PleBytes::Mapped(_), ty, .. } => {
-                (self.cols / ty.block_size()).saturating_mul(ty.type_size()).saturating_mul(self.rows)
+            PleBacking::HostMap { data: PleBytes::Mapped(_), fmt, .. } => {
+                (self.cols / fmt.block_elems()).saturating_mul(fmt.block_bytes()).saturating_mul(self.rows)
             }
             _ => 0,
         }
@@ -451,18 +477,15 @@ impl PleTable {
                     }
                 }
             }
-            PleBacking::HostMap { data, offset, ty, scale: tbl_scale, warm_done } => {
+            PleBacking::Streamed(_) => {
+                return Err(Error::Unsupported(
+                    "Gemma 4 streamed PLE gather_tokens is not wired in this build".into(),
+                ));
+            }
+            PleBacking::HostMap { data, offset, fmt, scale: tbl_scale, warm_done } => {
                 let bytes = data.as_bytes();
-                let rb = (cols / ty.block_size()) * ty.type_size();
-                let fmt = if ty.dtype().is_none() {
-                    Some(
-                        GgufFormat::from_ggml_type(ty.id())
-                            .ok_or_else(|| Error::Unsupported(format!("PLE type {}", ty.name())))?,
-                    )
-                } else {
-                    None
-                };
-                let (off, ty_v, sc_v) = (*offset, *ty, scale.or(*tbl_scale));
+                let rb = (cols / fmt.block_elems()) * fmt.block_bytes();
+                let (off, fmt_v, sc_v) = (*offset, *fmt, scale.or(*tbl_scale));
                 if !warm_done.load(Ordering::Relaxed) {
                     for &tok in tokens {
                         if let Some(r) = valid_row(tok) {
@@ -481,7 +504,7 @@ impl PleTable {
                     for (ri, &tok) in tokens.iter().enumerate() {
                         if let Some(r) = valid_row(tok) {
                             let s = &bytes[off + r * rb..off + (r + 1) * rb];
-                            decode_mapped_row(&mut vals[ri * cols..(ri + 1) * cols], s, cols, ty_v, fmt, sc_v)?;
+                            decode_mapped_row(&mut vals[ri * cols..(ri + 1) * cols], s, fmt_v, sc_v)?;
                         }
                     }
                 } else {
@@ -498,9 +521,7 @@ impl PleTable {
                                         decode_mapped_row(
                                             &mut out_chunk[local_i * cols..(local_i + 1) * cols],
                                             s,
-                                            cols,
-                                            ty_v,
-                                            fmt,
+                                            fmt_v,
                                             sc_v,
                                         )?;
                                     }
@@ -520,17 +541,13 @@ impl PleTable {
         upload_ple_f32(vals, &[total, cols], dt, dev)?.try_reshape(&[b, t, num_layers, d_ple])
     }
 
-    /// Hash N-grams and gather/dequantise `[B, T, H_ple * D_ple]` in `dt` on `dev`
-    /// (`docs/FP_CONTRACT_QWEN4.md` §4.1–4.2).
-    pub fn gather(
+    fn hash_validated_rows(
         &self,
         prev: &[u32],
         tokens: &[u32],
         b: usize,
         cfg: &crate::qwen4::PleConfig,
-        dt: Dtype,
-        dev: Device,
-    ) -> Result<Array> {
+    ) -> Result<(usize, Vec<usize>)> {
         if b == 0 || tokens.is_empty() || !tokens.len().is_multiple_of(b) {
             return Err(Error::InvalidArgument(format!(
                 "PleTable::gather: tokens len {} must be positive and divisible by batch {b}",
@@ -556,6 +573,42 @@ impl PleTable {
         if let Some(&bad) = row_ids.iter().find(|&&r| r >= self.rows) {
             return Err(Error::Format(format!("PLE N-gram row {bad} >= table rows {}", self.rows)));
         }
+        Ok((t, row_ids))
+    }
+
+    /// Submit an asynchronous step-entry prefetch on a streamed [`PleTable`] across Layers `0..l_ple`.
+    /// Returns `Ok(None)` when the table is resident (`HostMap` / `Dense`).
+    pub fn submit_step<'a>(
+        &'a self,
+        prev: &[u32],
+        tokens: &[u32],
+        b: usize,
+        cfg: &crate::qwen4::PleConfig,
+        dt: Dtype,
+    ) -> Result<Option<PleStepTicket<'a>>> {
+        let PleBacking::Streamed(m) = &self.backing else { return Ok(None) };
+        let (t, row_ids) = self.hash_validated_rows(prev, tokens, b, cfg)?;
+        let reqs: Vec<(u16, Option<u64>)> = row_ids.into_iter().map(|r| (0u16, Some(r as u64))).collect();
+        let mut guard = m.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.submit_step(&reqs, b, t, cfg.n_heads() * self.cols, dt)?;
+        Ok(Some(PleStepTicket(Some(guard))))
+    }
+
+    /// Hash N-grams and gather/dequantise `[B, T, H_ple * D_ple]` in `dt` on `dev`
+    /// (`docs/FP_CONTRACT_QWEN4.md` §4.1–4.2).
+    pub fn gather(
+        &self,
+        prev: &[u32],
+        tokens: &[u32],
+        b: usize,
+        cfg: &crate::qwen4::PleConfig,
+        dt: Dtype,
+        dev: Device,
+    ) -> Result<Array> {
+        if let Some(tkt) = self.submit_step(prev, tokens, b, cfg, dt)? {
+            return tkt.finish(dev);
+        }
+        let (t, row_ids) = self.hash_validated_rows(prev, tokens, b, cfg)?;
         let total = row_ids.len();
         let cols = self.cols;
         let n_elems = total
@@ -568,18 +621,13 @@ impl PleTable {
                     vals[ri * cols..(ri + 1) * cols].copy_from_slice(&data[r * cols..(r + 1) * cols]);
                 }
             }
-            PleBacking::HostMap { data, offset, ty, scale, warm_done } => {
+            PleBacking::Streamed(_) => {
+                return Err(Error::Internal("streamed PLE handled by submit_step".into()));
+            }
+            PleBacking::HostMap { data, offset, fmt, scale, warm_done } => {
                 let bytes = data.as_bytes();
-                let rb = (cols / ty.block_size()) * ty.type_size();
-                let fmt = if ty.dtype().is_none() {
-                    Some(
-                        GgufFormat::from_ggml_type(ty.id())
-                            .ok_or_else(|| Error::Unsupported(format!("PLE type {}", ty.name())))?,
-                    )
-                } else {
-                    None
-                };
-                let (off, ty_v, sc_v) = (*offset, *ty, *scale);
+                let rb = (cols / fmt.block_elems()) * fmt.block_bytes();
+                let (off, fmt_v, sc_v) = (*offset, *fmt, *scale);
                 if !warm_done.load(Ordering::Relaxed) {
                     for &r in &row_ids {
                         data.advise_willneed(off + r * rb, rb);
@@ -595,7 +643,7 @@ impl PleTable {
                 if threads <= 1 {
                     for (ri, &r) in row_ids.iter().enumerate() {
                         let s = &bytes[off + r * rb..off + (r + 1) * rb];
-                        decode_mapped_row(&mut vals[ri * cols..(ri + 1) * cols], s, cols, ty_v, fmt, sc_v)?;
+                        decode_mapped_row(&mut vals[ri * cols..(ri + 1) * cols], s, fmt_v, sc_v)?;
                     }
                 } else {
                     let rows_per_chunk = total.div_ceil(threads).max(1);
@@ -610,9 +658,7 @@ impl PleTable {
                                     decode_mapped_row(
                                         &mut out_chunk[local_i * cols..(local_i + 1) * cols],
                                         s,
-                                        cols,
-                                        ty_v,
-                                        fmt,
+                                        fmt_v,
                                         sc_v,
                                     )?;
                                 }

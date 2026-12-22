@@ -14,7 +14,7 @@
 //! Deterministic: output bytes depend only on the input, [`QuantType`], and the imatrix.
 
 use crate::gguf::{GgmlType, Gguf, TensorInfo, Value};
-use crate::gguf_write::{GgufWriter, TensorSpec};
+use crate::gguf_write::{GgufWriter, PleExportMode, TensorSpec, is_ple_table_tensor};
 use crate::imatrix::Imatrix;
 use crate::{Device, Error, Result};
 use reference::gguf::GgufFormat;
@@ -24,7 +24,10 @@ use std::path::Path;
 mod plan;
 mod regex;
 mod source;
-pub use plan::{PlanOverrides, parse_ggml_type, plan, plan_overridden, plan_with, reference_order};
+pub use plan::{
+    PlanOverrides, parse_ggml_type, plan, plan_overridden, plan_ple_only, plan_with,
+    reference_order,
+};
 pub use regex::Regex;
 pub use source::{HfSource, QuantSource};
 
@@ -215,11 +218,18 @@ pub struct QuantizeOptions {
     pub imatrix: Option<QuantImatrix>,
     /// Per-tensor type overrides and output-tensor options ([`PlanOverrides`]).
     pub overrides: PlanOverrides,
+    /// PLE / Engram partition filter (`--no-ple` / `--ple-only`).
+    pub ple_export: PleExportMode,
 }
 
 impl Default for QuantizeOptions {
     fn default() -> Self {
-        QuantizeOptions { threads: std::thread::available_parallelism().map_or(1, |n| n.get()), imatrix: None, overrides: PlanOverrides::default() }
+        QuantizeOptions {
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            imatrix: None,
+            overrides: PlanOverrides::default(),
+            ple_export: PleExportMode::All,
+        }
     }
 }
 
@@ -391,8 +401,14 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
     if src.input_files().iter().any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == out.target())) {
         return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
     }
-    check_required(src)?;
-    let types = plan_overridden(src, qt, opts.imatrix.is_some(), &opts.overrides)?;
+    if opts.ple_export != PleExportMode::PleOnly {
+        check_required(src)?;
+    }
+    let types = if opts.ple_export == PleExportMode::PleOnly {
+        plan_ple_only(src, qt, &opts.overrides)?
+    } else {
+        plan_overridden(src, qt, opts.imatrix.is_some(), &opts.overrides)?
+    };
     let values = match &opts.imatrix {
         Some(im) => {
             let v = im.imatrix.quant_weights();
@@ -403,8 +419,23 @@ pub fn quantize(src: &(impl QuantSource + ?Sized), output: &Path, qt: QuantType,
         }
         None => BTreeMap::new(),
     };
-    let md = out_metadata(src.metadata(), qt, opts.imatrix.as_ref().map(|im| (im, values.len())))?;
-    let order = reference_order(src.tensors());
+    let mut md = out_metadata(src.metadata(), qt, opts.imatrix.as_ref().map(|im| (im, values.len())))?;
+    if opts.ple_export == PleExportMode::PleOnly {
+        md.retain(|(k, _)| !k.starts_with("tokenizer."));
+    }
+    let order: Vec<usize> = reference_order(src.tensors())
+        .into_iter()
+        .filter(|&i| match opts.ple_export {
+            PleExportMode::All => true,
+            PleExportMode::NoPle => !is_ple_table_tensor(&src.tensors()[i].name),
+            PleExportMode::PleOnly => is_ple_table_tensor(&src.tensors()[i].name),
+        })
+        .collect();
+    if opts.ple_export == PleExportMode::PleOnly && order.is_empty() {
+        return Err(Error::InvalidArgument(
+            "quantize --ple-only: input contains no PLE table tensors".into(),
+        ));
+    }
     let specs: Vec<TensorSpec> = order.iter().map(|&i| TensorSpec { name: src.tensors()[i].name.clone(), ty: types[i], dims: src.tensors()[i].dims.clone() }).collect();
     // written beside `output` and renamed over it on success: a failure midway (a conversion
     // error in a streamed tensor, a full disk) leaves an existing `output` as it was

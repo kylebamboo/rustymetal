@@ -226,7 +226,9 @@ fn build_dense_qwen3_hf(dir: &Path, d_ff: usize, use_bf16: bool, multimodal: boo
 }
 
 fn convert_to_gguf(hf_dir: &Path, out_gguf: &Path, outtype: GgmlType) {
-    convert_hf_dir(hf_dir, out_gguf, &ConvertOptions { outtype, text_only: false, name: None, pre_tokenizer: Some("qwen2".into()), on_tensor: None }).unwrap();
+    let mut opts = ConvertOptions::new(outtype);
+    opts.pre_tokenizer = Some("qwen2".into());
+    convert_hf_dir(hf_dir, out_gguf, &opts).unwrap();
 }
 
 fn eval_logits_f32(m: &LlamaModel, tokens: &[u32]) -> Vec<f32> {

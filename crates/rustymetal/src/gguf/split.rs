@@ -1,0 +1,249 @@
+//! Multi-shard (`*-00001-of-0000N.gguf`) GGUF opener supporting 0-tensor metadata-only Shard 1
+//! checkpoints and absent/overridden PLE-only split shards (`--ple`).
+
+use super::parse::parse_with;
+use super::{Gguf, Header, header_usize};
+use crate::filemap::FileImage;
+use crate::offload::OffloadOptions;
+use crate::{Device, Error, Result};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Parse `<stem>-00001-of-<count:05>.<ext>` on shard 1 of a split GGUF, returning `(dir, stem, ext)`.
+pub(super) fn split_shard1_parts(path: &Path, count: usize) -> Result<(PathBuf, String, String)> {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::Format(format!("non-UTF-8 GGUF filename: {}", path.display())))?;
+    let (base, ext) = fname
+        .rsplit_once('.')
+        .filter(|(_, e)| e.eq_ignore_ascii_case("gguf"))
+        .ok_or_else(|| {
+            Error::Format(format!(
+                "GGUF split.count is {count}, expected shard 1 filename ending with -00001-of-{count:05}.gguf: {}",
+                path.display()
+            ))
+        })?;
+    let suffix = format!("-00001-of-{count:05}");
+    let stem = base.strip_suffix(&suffix).filter(|s| !s.is_empty()).ok_or_else(|| {
+        Error::Format(format!(
+            "GGUF split.count is {count}, expected shard 1 filename ending with {suffix}.{ext}: {}",
+            path.display()
+        ))
+    })?;
+    let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    Ok((dir, stem.to_string(), ext.to_string()))
+}
+
+fn infer_zero_tensor_split_count(path: &Path) -> Option<usize> {
+    let fname = path.file_name()?.to_str()?;
+    let (base, ext) = fname.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("gguf") {
+        return None;
+    }
+    let idx = base.rfind("-00001-of-")?;
+    if idx == 0 {
+        return None;
+    }
+    let count: usize = base[idx + "-00001-of-".len()..].parse().ok()?;
+    if count <= 1 {
+        return None;
+    }
+    let stem = &base[..idx];
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let sib2 = dir.join(format!("{stem}-00002-of-{count:05}.{ext}"));
+    sib2.is_file().then_some(count)
+}
+
+fn open_shard_image(path: &Path, max: usize, header_only: bool) -> Result<(FileImage, Header)> {
+    FileImage::open_with_barriers(path, max, header_only, |file, total| {
+        let h = parse_with(file, total)?;
+        if max == 0 {
+            return Ok((h.data_start, h, Vec::new(), Vec::new()));
+        }
+        let (mut spans, mut barriers) = (Vec::with_capacity(h.tensors.len()), Vec::new());
+        for t in &h.tensors {
+            let r = (t.offset, t.offset.saturating_add(t.nbytes));
+            if crate::ple_store::is_ple_table_tensor_name(&t.name) {
+                barriers.push(r);
+            } else {
+                spans.push(r);
+            }
+        }
+        Ok((h.data_start, h, spans, barriers))
+    })
+}
+
+pub(super) fn open_gguf_inner(
+    path: &Path,
+    device: Device,
+    max: usize,
+    header_only: bool,
+    offload: Option<&OffloadOptions>,
+) -> Result<Gguf> {
+    let (image0, mut header) = open_shard_image(path, max, header_only)?;
+    let split_no = header_usize(&header, "split.no")?;
+    let mut split_count = header_usize(&header, "split.count")?;
+    let mut split_total = header_usize(&header, "split.tensors.count")?;
+    if split_count == Some(0) {
+        return Err(Error::Format("GGUF metadata: split.count must be positive".into()));
+    }
+    if let Some(no) = split_no.filter(|&n| n > 0) {
+        let msg = match split_count {
+            Some(c) if no < c => format!(
+                "GGUF split shard {} of {c}: open shard 1 (*-00001-of-{c:05}.gguf) instead",
+                no + 1
+            ),
+            Some(c) => return Err(Error::Format(format!("GGUF metadata: split.no {no} >= split.count {c}"))),
+            None => format!("GGUF split shard {}: open shard 1 instead", no + 1),
+        };
+        return Err(Error::InvalidArgument(msg));
+    }
+    if split_count.is_none() && header.tensors.is_empty() {
+        split_count = infer_zero_tensor_split_count(path);
+    }
+    let mut images = vec![image0];
+    let mut shard_files = vec![(path.to_path_buf(), header.data_start)];
+    let mut tensor_shard = vec![0usize; header.tensors.len()];
+    let by_key = header
+        .metadata
+        .iter()
+        .enumerate()
+        .map(|(i, (k, _))| (k.clone(), i))
+        .collect();
+    let mut by_name: HashMap<String, usize> = header
+        .tensors
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.name.clone(), i))
+        .collect();
+    let mut first_missing: Option<usize> = None;
+    let mut skipped_ple_tensors = 0usize;
+
+    if let Some(count) = split_count.filter(|&c| c > 1) {
+        let ple_overrides = match offload.filter(|o| !o.ple_shards().is_empty()) {
+            Some(o) => {
+                let ple_only = OffloadOptions {
+                    ple_shard: o.ple_shard.clone(),
+                    extra_ple_shards: o.extra_ple_shards.clone(),
+                    ..OffloadOptions::default()
+                };
+                Some(crate::ple_store::resolve_external_overrides(&ple_only, None)?)
+            }
+            None => None,
+        };
+        let (dir, stem, ext) = split_shard1_parts(path, count)?;
+        for s in 1..count {
+            let sib_path = dir.join(format!("{stem}-{:05}-of-{count:05}.{ext}", s + 1));
+            if !sib_path.is_file() {
+                if ple_overrides.is_some() {
+                    first_missing = first_missing.or(Some(s + 1));
+                    continue;
+                }
+                return Err(Error::Io(format!(
+                    "missing GGUF split shard {} of {count}: {}",
+                    s + 1,
+                    sib_path.display()
+                )));
+            }
+            let (sib_img, sib_hdr) = if let Some(ref ov) = ple_overrides
+                && !header_only
+            {
+                let (_, hdr_only) = open_shard_image(&sib_path, 0, true)?;
+                if !hdr_only.tensors.is_empty()
+                    && hdr_only.tensors.iter().all(|t| {
+                        crate::ple_store::ple_only_tensor_table_id(&t.name)
+                            .is_some_and(|tid| ov.contains_key(&tid))
+                    })
+                {
+                    validate_sibling_split_meta(&sib_path, &hdr_only, s, count, &mut split_total)?;
+                    skipped_ple_tensors += hdr_only.tensors.len();
+                    continue;
+                }
+                open_shard_image(&sib_path, max, false)?
+            } else {
+                open_shard_image(&sib_path, max, header_only)?
+            };
+            validate_sibling_split_meta(&sib_path, &sib_hdr, s, count, &mut split_total)?;
+            let shard_idx = images.len();
+            images.push(sib_img);
+            shard_files.push((sib_path, sib_hdr.data_start));
+            for t in sib_hdr.tensors {
+                let idx = header.tensors.len();
+                if by_name.insert(t.name.clone(), idx).is_some() {
+                    return Err(Error::Format(format!(
+                        "duplicate tensor {:?} across GGUF split shards",
+                        t.name
+                    )));
+                }
+                header.tensors.push(t);
+                tensor_shard.push(shard_idx);
+            }
+        }
+        if let (Some(missing_1based), Some(ov)) = (first_missing, &ple_overrides) {
+            let adj_total = split_total.map(|w| w.saturating_sub(skipped_ple_tensors));
+            crate::ple_store::validate_absent_ple_split(
+                missing_1based,
+                count,
+                adj_total,
+                &header.tensors,
+                ov,
+            )?;
+        }
+    }
+    if first_missing.is_none()
+        && let Some(want) = split_total
+        && header.tensors.len() + skipped_ple_tensors != want
+    {
+        return Err(Error::Format(format!(
+            "GGUF metadata: split.tensors.count is {want}, found {} tensors across {} shard(s)",
+            header.tensors.len() + skipped_ple_tensors,
+            images.len()
+        )));
+    }
+    let g = Gguf { header, images, shard_files, tensor_shard, by_key, by_name, device };
+    if !header_only && crate::filemap::prefetch_weight_files() {
+        g.prefetch_weights();
+    }
+    Ok(g)
+}
+
+fn validate_sibling_split_meta(
+    sib_path: &Path,
+    sib_hdr: &Header,
+    s: usize,
+    count: usize,
+    split_total: &mut Option<usize>,
+) -> Result<()> {
+    let sib_no = header_usize(sib_hdr, "split.no")?.ok_or_else(|| {
+        Error::Format(format!("GGUF shard {} missing split.no metadata", sib_path.display()))
+    })?;
+    if sib_no != s {
+        return Err(Error::Format(format!(
+            "GGUF shard {} has split.no {sib_no} (expected {s})",
+            sib_path.display()
+        )));
+    }
+    let sib_cnt = header_usize(sib_hdr, "split.count")?.ok_or_else(|| {
+        Error::Format(format!("GGUF shard {} missing split.count metadata", sib_path.display()))
+    })?;
+    if sib_cnt != count {
+        return Err(Error::Format(format!(
+            "GGUF shard {} has split.count {sib_cnt} (expected {count})",
+            sib_path.display()
+        )));
+    }
+    if let Some(got) = header_usize(sib_hdr, "split.tensors.count")? {
+        match *split_total {
+            Some(want) if got != want => {
+                return Err(Error::Format(format!(
+                    "GGUF shard {} has split.tensors.count {got} (expected {want})",
+                    sib_path.display()
+                )));
+            }
+            None => *split_total = Some(got),
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}

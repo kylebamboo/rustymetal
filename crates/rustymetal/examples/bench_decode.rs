@@ -40,98 +40,175 @@ fn main() -> Result<()> {
 }
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
+    let usage = || -> ! {
+        eprintln!(
+            "usage: rustymetal bench-decode [--model PATH | <model-dir|file.gguf>] [--steps N | steps=50] [--context N | context=20] [--tq=N] [--profile] [--trace] [--timeline] [--mem-trace] [--exact|--t2] [--cpu] [--prefetch] [--no-mmap] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=q8|q4] [--f32-residual] [--offload auto|none|engram|moe|layer] [--mem-budget-mib N] [--moe-cache-mib N] [--ple|--shard PATH] [--engram PATH]"
+        );
+        std::process::exit(2)
+    };
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: rustymetal bench-decode <model-dir|file.gguf> [steps=50] [context=20] [--tq=N] [--profile] [--trace] [--timeline] [--exact|--t2] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=q8|q4] [--f32-residual]"
+            "usage: rustymetal bench-decode [--model PATH | <model-dir|file.gguf>] [--steps N | steps=50] [--context N | context=20] [--tq=N] [--profile] [--trace] [--timeline] [--mem-trace] [--exact|--t2] [--cpu] [--prefetch] [--no-mmap] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=q8|q4] [--f32-residual]\n{}",
+            rustymetal::offload::cli::HELP_FLAGS
         );
         return Ok(());
     }
-    let trace = args.iter().any(|a| a == "--trace");
-    let timeline = args.iter().any(|a| a == "--timeline");
-    let profile = trace || args.iter().any(|a| a == "--profile");
-    let f32_residual = args.iter().any(|a| a == "--f32-residual");
-    let exact_t2 = args.iter().any(|a| a == "--exact" || a == "--t2");
-    // --attn VALUE or --attn=VALUE; --matmul VALUE or --matmul=VALUE
-    let attn = match args.iter().position(|a| a == "--attn") {
-        Some(i) => args.get(i + 1).map_or(Err(rustymetal::Error::InvalidArgument("--attn needs exact or flash".into())), |v| v.parse())?,
-        None => match args.iter().find_map(|a| a.strip_prefix("--attn=")) {
-            Some(v) => v.parse()?,
-            None => rustymetal::AttnImpl::Exact,
-        },
-    };
-    let matmul = match args.iter().position(|a| a == "--matmul") {
-        Some(i) => args.get(i + 1).map_or(Err(rustymetal::Error::InvalidArgument("--matmul needs exact or split-k".into())), |v| v.parse())?,
-        None => match args.iter().find_map(|a| a.strip_prefix("--matmul=")) {
-            Some(v) => v.parse()?,
-            None => rustymetal::MatmulImpl::Exact,
-        },
-    };
-    // --kv-dtype=f32|bf16|f16|default (FP_CONTRACT_KV_DTYPE.md; default: bf16 under f32 activations)
-    let kv_dtype = match args.iter().find_map(|a| a.strip_prefix("--kv-dtype=")) {
-        Some(v) => rustymetal::kvcache::parse_kv_dtype(v)?,
-        None => None,
-    };
-    let kv_quant = match args.iter().find_map(|a| a.strip_prefix("--kv-quant=")) {
-        Some(v) => rustymetal::kvcache::parse_kv_quant(v)?,
-        None => None,
-    };
-    let tq: usize = match args.iter().find_map(|a| a.strip_prefix("--tq=")) {
-        Some(v) => v.parse::<usize>().map_err(|_| rustymetal::Error::InvalidArgument(format!("invalid --tq={v}")))?.max(1),
-        None => 1,
-    };
-    if let Some(bad) = args.iter().find(|a| {
-        a.starts_with("--")
-            && *a != "--profile"
-            && *a != "--trace"
-            && *a != "--timeline"
-            && *a != "--f32-residual"
-            && *a != "--exact"
-            && *a != "--t2"
-            && *a != "--attn"
-            && !a.starts_with("--attn=")
-            && *a != "--matmul"
-            && !a.starts_with("--matmul=")
-            && !a.starts_with("--kv-dtype=")
-            && !a.starts_with("--kv-quant=")
-            && !a.starts_with("--tq=")
-    }) {
-        eprintln!("unknown flag {bad}");
-        std::process::exit(2);
+    let (mut trace, mut timeline, mut profile, mut mem_trace) = (false, false, false, false);
+    let (mut f32_residual, mut exact_t2, mut cpu, mut prefetch, mut no_mmap) = (false, false, false, false, false);
+    let mut attn = rustymetal::AttnImpl::Exact;
+    let mut matmul = rustymetal::MatmulImpl::Exact;
+    let (mut kv_dtype, mut kv_quant) = (None, None);
+    let mut tq: usize = 1;
+    let mut model_flag: Option<String> = None;
+    let mut steps_flag: Option<usize> = None;
+    let mut context_flag: Option<u32> = None;
+    let mut offload = rustymetal::offload::OffloadOptions::default();
+    let mut pos: Vec<String> = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if !a.starts_with('-') {
+            pos.push(a);
+            continue;
+        }
+        match a.as_str() {
+            "--trace" => {
+                trace = true;
+                profile = true;
+                continue;
+            }
+            "--timeline" => {
+                timeline = true;
+                continue;
+            }
+            "--profile" => {
+                profile = true;
+                continue;
+            }
+            "--mem-trace" => {
+                mem_trace = true;
+                continue;
+            }
+            "--f32-residual" => {
+                f32_residual = true;
+                continue;
+            }
+            "--exact" | "--t2" => {
+                exact_t2 = true;
+                continue;
+            }
+            "--cpu" => {
+                cpu = true;
+                continue;
+            }
+            "--prefetch" => {
+                prefetch = true;
+                continue;
+            }
+            "--no-mmap" => {
+                no_mmap = true;
+                continue;
+            }
+            _ => {}
+        }
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) => (n.to_string(), Some(v.to_string())),
+            None => (a, None),
+        };
+        let Some(val) = inline.or_else(|| it.next()) else {
+            eprintln!("{name} needs a value");
+            usage()
+        };
+        let bad = |what: &str| -> ! {
+            eprintln!("{name}: expected {what}, got {val:?}");
+            usage()
+        };
+        match name.as_str() {
+            "-m" | "--model" => {
+                if val.is_empty() {
+                    bad("a path");
+                }
+                model_flag = Some(val);
+            }
+            "--steps" => steps_flag = Some(val.parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or_else(|| bad("a positive integer"))),
+            "--context" => context_flag = Some(val.parse::<u32>().ok().filter(|&n| n >= 1).unwrap_or_else(|| bad("a positive integer"))),
+            "--attn" => attn = val.parse().unwrap_or_else(|_| bad("exact or flash")),
+            "--matmul" => matmul = val.parse().unwrap_or_else(|_| bad("exact or split-k")),
+            "--kv-dtype" => kv_dtype = rustymetal::kvcache::parse_kv_dtype(&val)?,
+            "--kv-quant" => kv_quant = rustymetal::kvcache::parse_kv_quant(&val)?,
+            "--tq" => tq = val.parse::<usize>().map_err(|_| rustymetal::Error::InvalidArgument(format!("invalid --tq={val}")))?.max(1),
+            _ if rustymetal::offload::cli::is_offload_flag(name.as_str()) => {
+                rustymetal::offload::cli::parse_offload_flag(name.as_str(), &val, &mut offload)
+                    .unwrap_or_else(|what| bad(what));
+            }
+            _ => {
+                eprintln!("unknown flag {name}");
+                std::process::exit(2);
+            }
+        }
     }
-    let attn_value = args.iter().position(|a| a == "--attn").map(|i| i + 1);
-    let matmul_value = args.iter().position(|a| a == "--matmul").map(|i| i + 1);
-    let pos: Vec<&String> = args
-        .iter()
-        .enumerate()
-        .filter(|&(i, a)| !a.starts_with("--") && Some(i) != attn_value && Some(i) != matmul_value)
-        .map(|(_, a)| a)
-        .collect();
-    let Some(dir) = pos.first() else {
-        eprintln!("usage: bench_decode <model-dir|file.gguf> [steps] [context] [--profile] [--trace] [--timeline] [--attn exact|flash] [--kv-dtype=f32|bf16|f16]");
-        std::process::exit(2);
+    if let Err(msg) = rustymetal::offload::cli::validate_cli_combinations(&offload, no_mmap, cpu) {
+        eprintln!("{msg}");
+        usage();
+    }
+    rustymetal::set_prefetch_weight_files(prefetch);
+    rustymetal::set_map_weight_files(!no_mmap);
+    let mut pos_it = pos.into_iter();
+    let Some(dir) = model_flag.or_else(|| pos_it.next()) else {
+        usage();
     };
-    let steps: usize = pos.get(1).and_then(|s| s.parse().ok()).unwrap_or(50).max(1);
-    let context: u32 = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(20).max(1);
+    let steps: usize = steps_flag
+        .or_else(|| pos_it.next().and_then(|s| s.parse().ok()))
+        .unwrap_or(50)
+        .max(1);
+    let context: u32 = context_flag
+        .or_else(|| pos_it.next().and_then(|s| s.parse().ok()))
+        .unwrap_or(20)
+        .max(1);
+    let device = if cpu { Device::Cpu } else { Device::Gpu };
+    let mem_tracer = mem_trace.then(rustymetal::preflight::PeakMemTracer::start);
+    let (h_start, m_start, _) = rustymetal::plan_cache_stats();
     // a model directory, or a single .gguf file
     let mut m = if std::path::Path::new(dir.as_str()).extension().is_some_and(|e| e == "gguf") {
-        rustymetal::gguf::Gguf::open(dir.as_str(), Device::Gpu)?.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual, ..Default::default() })?
+        let g = rustymetal::gguf::Gguf::open_with_offload(dir.as_str(), device, &offload)?;
+        if let Some(ref tr) = mem_tracer {
+            tr.sample_now();
+        }
+        let loaded = g.load_model_with_offload(
+            rustymetal::gguf::GgufLoadOptions { f32_residual, ..Default::default() },
+            &offload,
+        )?;
+        if let Some(ref tr) = mem_tracer {
+            tr.sample_now();
+        }
+        loaded
     } else {
         if f32_residual {
             return Err(rustymetal::Error::Unsupported("--f32-residual applies to .gguf files only".into()));
         }
-        LlamaModel::load(dir.as_str(), Device::Gpu)?
+        if !offload.is_default() {
+            return Err(rustymetal::Error::Unsupported("offload flags apply to .gguf files only".into()));
+        }
+        let loaded = LlamaModel::load(dir.as_str(), device)?;
+        if let Some(ref tr) = mem_tracer {
+            tr.sample_now();
+        }
+        loaded
     };
     m.attn_impl = attn;
     m.matmul_impl = matmul;
-    m.exec_mode = if exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
+    m.exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
     let mut cache = m.new_cache_with(rustymetal::kvcache::KvCacheConfig { store_dtype: kv_dtype, quant: kv_quant, prefill_chunk: std::env::var("BD_CHUNK").ok().map(|v| v.parse().unwrap_or_else(|_| panic!("BD_CHUNK must be a token count, got {v:?}"))), ..Default::default() })?;
-    let prompt: Vec<u32> = (0..context).map(|i| 1000 + i % 5000).collect();
+    let v_mod = (m.config.vocab_size.max(1)) as u32;
+    let prompt: Vec<u32> = (0..context).map(|i| (1000 + i % 5000) % v_mod).collect();
     let t = Instant::now();
     m.forward(&prompt, &mut cache, true)?.try_argmax(-1)?.to_bits()?;
+    if let Some(ref tr) = mem_tracer {
+        tr.sample_now();
+    }
     println!("prefill {} tokens: {:.2?}", prompt.len(), t.elapsed());
     let mut ts: Vec<Duration> = vec![];
     let (mut builds, mut gpus, mut disp, mut bars) = (vec![], vec![], vec![], vec![]);
-    let step_toks: Vec<u32> = (0..tq).map(|i| 1234 + i as u32).collect();
+    let step_toks: Vec<u32> = (0..tq).map(|i| (1234 + i as u32) % v_mod).collect();
     for _ in 0..steps {
         let (g0, d0, b0) = (alloc::gpu_seconds(), alloc::dispatches(), alloc::barriers());
         let t = Instant::now();
@@ -162,8 +239,18 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         median(&mut disp),
         median(&mut bars)
     );
-    let logits = m.forward(&[1234], &mut cache, true)?;
+    let logits = m.forward(&[1234 % v_mod], &mut cache, true)?;
     println!("  logits hash {:016x}", fnv(&logits.to_bits()?));
+    if let Some(tr) = mem_tracer {
+        let (h_end, m_end, entries) = rustymetal::plan_cache_stats();
+        let rep = tr.finish();
+        println!(
+            "  mem-trace: {} | plan cache: {} hits, {} misses, {entries} entries",
+            rep.summary_line(),
+            h_end.saturating_sub(h_start),
+            m_end.saturating_sub(m_start)
+        );
+    }
     if timeline {
         print_timeline(&m, &mut cache, &step_toks)?;
     }

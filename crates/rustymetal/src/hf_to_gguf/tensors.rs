@@ -5,8 +5,9 @@ use super::hybrid_moe::{
 };
 use super::tokenizer::tokenizer_metadata;
 use super::{ConvertOptions, HfArch, PlannedTensor, ferr, hparams, metadata, read_json, read_json_opt};
-use super::{sampling_metadata, shard_paths, unsup};
+use super::{sampling_metadata, shard_paths, tensor_type, unsup};
 use crate::gguf::{GgmlType, Value};
+use crate::gguf_write::{PleExportMode, is_ple_table_tensor};
 use crate::json::Json;
 use crate::linear::LinearAttnConfig;
 use crate::safetensors::SafeTensors;
@@ -33,7 +34,15 @@ impl Conversion {
         if !matches!(opts.outtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
             return Err(Error::InvalidArgument(format!("outtype {} (F32, F16 or BF16)", opts.outtype.name())));
         }
-        let raw_cfg = read_json(&dir.join("config.json"))?;
+        let raw_cfg_opt = read_json_opt(&dir.join("config.json"))?;
+        if opts.ple_export == PleExportMode::PleOnly {
+            let cfg_val = raw_cfg_opt.unwrap_or(Json::Null);
+            return plan_ple_only(dir, opts, &cfg_val);
+        }
+        let raw_cfg = match raw_cfg_opt {
+            Some(c) => c,
+            None => read_json(&dir.join("config.json"))?,
+        };
         if super::mistral4::is_mistral4(&raw_cfg) {
             return super::mistral4::plan(dir, opts, &raw_cfg);
         }
@@ -116,6 +125,19 @@ impl Conversion {
         if arch == HfArch::Llama && !head_dim.is_multiple_of(2) {
             return Err(ferr("odd head_dim"));
         }
+        if opts.ple_export == PleExportMode::NoPle {
+            let keep: Vec<bool> = tensors.iter().map(|t| !is_ple_table_tensor(&t.name)).collect();
+            let mut kt = Vec::with_capacity(tensors.len());
+            let mut ks = Vec::with_capacity(sources.len());
+            for ((t, s), ok) in tensors.into_iter().zip(sources).zip(keep) {
+                if ok {
+                    kt.push(t);
+                    ks.push(s);
+                }
+            }
+            tensors = kt;
+            sources = ks;
+        }
         let linear = extra.hybrid.map(|h| h.linear);
         Ok(Conversion { arch, metadata: md, tensors, shards, sources, heads: hp.heads, kv_heads: hp.kv_heads, linear })
     }
@@ -143,6 +165,65 @@ impl Conversion {
             &self.sources[i],
         )
     }
+}
+
+fn plan_ple_only(dir: &Path, opts: &ConvertOptions, raw_cfg: &Json) -> Result<Conversion> {
+    let mut shards = Vec::new();
+    for p in shard_paths(dir)? {
+        shards.push(SafeTensors::open(&p, Device::Cpu)?);
+    }
+    let (mut tensors, mut sources) = (Vec::new(), Vec::new());
+    for (si, st) in shards.iter().enumerate() {
+        let mut infos = st.tensors().to_vec();
+        infos.sort_by(|a, b| a.name.cmp(&b.name));
+        for t in infos {
+            let norm = if opts.text_only {
+                let Some(n) = crate::prune::strip_vision::normalize(&t.name)? else { continue };
+                n
+            } else {
+                t.name.clone()
+            };
+            let Some(ple_name) = super::hf_ple_gguf_name(&norm) else { continue };
+            if !matches!(t.dtype.as_str(), "F16" | "BF16" | "F32") {
+                return Err(unsup(format!("tensor {:?} has dtype {}", t.name, t.dtype)));
+            }
+            if t.shape.is_empty() || t.shape.len() > 2 {
+                return Err(unsup(format!("tensor {:?} of shape {:?}", t.name, t.shape)));
+            }
+            if tensors.iter().any(|u: &PlannedTensor| u.name == ple_name) {
+                return Err(ferr(format!("tensor {:?} appears twice", t.name)));
+            }
+            let dims: Vec<usize> = t.shape.iter().rev().copied().collect();
+            let ty = tensor_type(&ple_name, dims.len(), opts.outtype);
+            sources.push(TensorSource::Direct { shard: si, hf_name: t.name.clone() });
+            tensors.push(PlannedTensor { hf_name: t.name, name: ple_name, dims, src_dtype: t.dtype, ty });
+        }
+    }
+    if tensors.is_empty() {
+        return Err(Error::InvalidArgument(
+            "HF conversion --ple-only: checkpoint contains no PLE table tensors".into(),
+        ));
+    }
+    let arch_opt = super::hf_arch(raw_cfg).ok();
+    let arch_str = arch_opt
+        .map(HfArch::gguf_name)
+        .or_else(|| raw_cfg.get("model_type").and_then(Json::as_str))
+        .unwrap_or("qwen4exp");
+    let ftype = match opts.outtype {
+        GgmlType::F32 => 0,
+        GgmlType::F16 => 1,
+        _ => 32,
+    };
+    let mut md = vec![
+        ("general.architecture".into(), Value::String(arch_str.into())),
+        ("general.type".into(), Value::String("model".into())),
+        ("general.file_type".into(), Value::U32(ftype)),
+        ("general.quantization_version".into(), Value::U32(2)),
+    ];
+    if let Some(n) = &opts.name {
+        md.insert(2, ("general.name".into(), Value::String(n.clone())));
+    }
+    Ok(Conversion::from_parts(arch_opt.unwrap_or(HfArch::Qwen3), md, tensors, shards, sources))
 }
 
 /// `LlamaModel.permute`: `w.reshape(heads, 2, rows/heads/2, ...).swapaxes(1, 2)` on whole rows:

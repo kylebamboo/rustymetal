@@ -6,7 +6,7 @@
 use super::grouped_rms_norm_with;
 use crate::linear::{conv_of_rows, sigmoid_f32, silu_f32};
 use crate::nn::Linear;
-pub use crate::ple::PleTable;
+pub use crate::ple::{PleStepTicket, PleTable};
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, Result};
 
 /// N-gram hashed Per-Layer Embedding (PLE) hyper-parameters (`qwen4exp.ple.*`).

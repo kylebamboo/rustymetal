@@ -74,6 +74,11 @@ adapter, attention & KV cache options:
   --spec-ngram-n-min N             Shortest n-gram suffix matched (default: 2)
   --spec-ngram-n-max N             Longest n-gram suffix matched (default: 4)
   --spec-ngram-draft-max N         Max tokens proposed per n-gram match (1..=16, default: 3)
+  --offload auto|none|engram|moe|layer  NVMe SSD offload mode (single-model GGUF; default: auto)
+  --mem-budget-mib N               Override single-model working-set memory budget in MiB (> 0)
+  --moe-cache-mib N                MoE hot-expert slot cache size in MiB (0..=65536; 0 = auto)
+  --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
+  --engram PATH                    External GGUF shard supplying Engram lookup tables (repeatable)
   --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files
   --prefetch                       Read each GGUF's weights into the page cache in the background at load

@@ -3,7 +3,7 @@
 //! Sparse Attention (`indexer.*`), and N-gram Per-Layer Embeddings (`ple_*`, `per_layer_token_embd`).
 
 use super::config::md_err;
-use super::{GgmlType, Gguf, SUPPORTED_QUANT};
+use super::{Gguf, SUPPORTED_QUANT};
 use crate::linear::LayerKind;
 use crate::moe::{Experts, SharedExpert, SparseMoe};
 use crate::nn::{Attention, Config, FeedForward, Linear, Mlp, Projections, RmsNorm};
@@ -210,6 +210,7 @@ impl Gguf {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn load_qwen4_extra(
         &self,
         c: &Config,
@@ -217,6 +218,9 @@ impl Gguf {
         mtp_layers: usize,
         act: Dtype,
         f32_residual: bool,
+        ple_overrides: &std::collections::BTreeMap<u16, crate::ple_store::PleTensorDescriptor>,
+        stream_ple: bool,
+        free_ram_bytes: u64,
     ) -> Result<Qwen4Extra> {
         if mtp_layers > 1 {
             return Err(Error::Unsupported(format!(
@@ -298,30 +302,75 @@ impl Gguf {
 
         let ple_table = match &q4.ple {
             Some(pc) => {
-                let (t, shard_path, abs_off) = self
-                    .tensor_file_offset("per_layer_token_embd.weight")
-                    .map_err(|_| Error::Format("missing Qwen4 PLE table tensor \"per_layer_token_embd.weight\"".into()))?;
-                let min_rows = pc.head_offsets.iter().zip(&pc.head_vocab_sizes).map(|(&o, &v)| (o + v) as usize).max().unwrap_or(0);
-                if t.dims.len() != 2 || t.dims[0] != pc.head_dim || t.dims[1] < min_rows {
-                    return Err(Error::Format(format!(
-                        "per_layer_token_embd.weight has ggml dims {:?}, need [{}, >= {min_rows}]",
-                        t.dims, pc.head_dim
+                if let Some((&bad_tid, _)) = ple_overrides.iter().find(|&(&tid, _)| tid != 0) {
+                    return Err(Error::InvalidArgument(format!(
+                        "offload: Qwen4 uses single PLE table_id 0, got unconsumed override table_id {bad_tid}"
                     )));
                 }
-                let scale = match self.info("per_layer_token_embd.scale") {
-                    Some(st) => {
-                        if st.ty != GgmlType::F32 || st.shape() != [1] {
-                            return Err(Error::Format(format!("per_layer_token_embd.scale must be F32 [1], got {:?} {}", st.shape(), st.ty.name())));
+                let desc = match ple_overrides.get(&0) {
+                    Some(d) => d.clone(),
+                    None => {
+                        if self.info("per_layer_token_embd.weight").is_none() {
+                            return Err(Error::Format(
+                                "missing Qwen4 PLE table tensor \"per_layer_token_embd.weight\"".into(),
+                            ));
                         }
-                        Some(self.array("per_layer_token_embd.scale")?.to_vec()?[0])
+                        crate::ple_store::descriptor_from_gguf(
+                            self,
+                            0,
+                            "per_layer_token_embd.weight",
+                            "per_layer_token_embd.scale",
+                        )?
                     }
-                    None => None,
                 };
-                Some(PleTable::from_mapped_file(shard_path, abs_off, t.dims[1], pc.head_dim, t.ty, scale)?)
+                let min_rows = pc
+                    .head_offsets
+                    .iter()
+                    .zip(&pc.head_vocab_sizes)
+                    .map(|(&o, &v)| (o + v) as usize)
+                    .max()
+                    .unwrap_or(0);
+                if desc.cols != pc.head_dim || desc.rows < min_rows {
+                    return Err(Error::Format(format!(
+                        "per_layer_token_embd.weight has ggml dims [{}, {}], need [{}, >= {min_rows}]",
+                        desc.cols, desc.rows, pc.head_dim
+                    )));
+                }
+                if stream_ple {
+                    let ple_dt = if f32_residual { Dtype::F32 } else { act };
+                    let decoded_bytes = (desc.rows as u64)
+                        .saturating_mul(desc.cols as u64)
+                        .saturating_mul(ple_dt.size() as u64);
+                    let cap = usize::try_from(
+                        decoded_bytes.min(crate::ple_store::DEFAULT_PLE_CACHE_BYTES as u64),
+                    )
+                    .unwrap_or(crate::ple_store::DEFAULT_PLE_CACHE_BYTES);
+                    Some(PleTable::from_streamed_descriptor(desc, cap, ple_dt, free_ram_bytes)?)
+                } else {
+                    let off = usize::try_from(desc.data_offset).map_err(|_| {
+                        Error::Unsupported(format!(
+                            "{}: offset larger than address space",
+                            desc.shard_path.display()
+                        ))
+                    })?;
+                    Some(PleTable::from_mapped_file(
+                        &desc.shard_path,
+                        off,
+                        desc.rows,
+                        desc.cols,
+                        desc.format.ggml_type(),
+                        desc.scale,
+                    )?)
+                }
             }
             None => {
-                if self.info("per_layer_token_embd.weight").is_some() || self.info("per_layer_token_embd.scale").is_some() {
-                    return Err(Error::Format("per_layer_token_embd tensor present without qwen4exp.ple.layers metadata".into()));
+                if !ple_overrides.is_empty()
+                    || self.info("per_layer_token_embd.weight").is_some()
+                    || self.info("per_layer_token_embd.scale").is_some()
+                {
+                    return Err(Error::Format(
+                        "per_layer_token_embd tensor present without qwen4exp.ple.layers metadata".into(),
+                    ));
                 }
                 None
             }

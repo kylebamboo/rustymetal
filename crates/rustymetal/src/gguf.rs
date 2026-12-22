@@ -54,11 +54,12 @@ mod parse;
 mod qwen4;
 mod repack;
 mod scale;
+mod split;
 mod tensor_load;
 
 pub use config::{Arch, GgufLoadOptions, ModelConfig, RopeScaling};
 pub use model::{hf_name, hf_name_for, unpermute_rows};
-use parse::{parse, parse_with};
+use parse::parse;
 
 /// Deepest nesting of array values accepted (an array of arrays is depth 2).
 pub const MAX_DEPTH: usize = 8;
@@ -106,6 +107,7 @@ pub enum GgmlType {
     NVFP4,
     Q1_0,
     Q2_0,
+    F8_E4M3,
     PTQ1_0,
 }
 
@@ -113,7 +115,7 @@ pub enum GgmlType {
 pub const SUPPORTED_QUANT: &str = "Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, IQ1_S, IQ1_M, TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0, Q2_0 and PTQ1_0";
 
 /// (type, id, elements per block, bytes per block), as ggml defines them.
-const GGML_TYPES: [(GgmlType, u32, usize, usize); 36] = [
+const GGML_TYPES: [(GgmlType, u32, usize, usize); 37] = [
     (GgmlType::F32, 0, 1, 4),
     (GgmlType::F16, 1, 1, 2),
     (GgmlType::Q4_0, 2, 32, 18),
@@ -149,6 +151,7 @@ const GGML_TYPES: [(GgmlType, u32, usize, usize); 36] = [
     (GgmlType::NVFP4, 40, 64, 36),
     (GgmlType::Q1_0, 41, 128, 18),
     (GgmlType::Q2_0, 42, 64, 18),
+    (GgmlType::F8_E4M3, 43, 1, 1),
     (GgmlType::PTQ1_0, 143, 128, 28),
 ];
 
@@ -413,20 +416,6 @@ fn header_usize(h: &Header, key: &str) -> Result<Option<usize>> {
     }
 }
 
-/// Parse `<stem>-00001-of-<count:05>.<ext>` on shard 1 of a split GGUF, returning `(dir, stem, ext)`.
-fn split_shard1_parts(path: &Path, count: usize) -> Result<(std::path::PathBuf, String, String)> {
-    let fname = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::Format(format!("non-UTF-8 GGUF filename: {}", path.display())))?;
-    let (base, ext) = fname.rsplit_once('.').filter(|(_, e)| e.eq_ignore_ascii_case("gguf")).ok_or_else(|| {
-        Error::Format(format!("GGUF split.count is {count}, expected shard 1 filename ending with -00001-of-{count:05}.gguf: {}", path.display()))
-    })?;
-    let suffix = format!("-00001-of-{count:05}");
-    let stem = base.strip_suffix(&suffix).filter(|s| !s.is_empty()).ok_or_else(|| {
-        Error::Format(format!("GGUF split.count is {count}, expected shard 1 filename ending with {suffix}.{ext}: {}", path.display()))
-    })?;
-    let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-    Ok((dir, stem.to_string(), ext.to_string()))
-}
-
 /// An opened GGUF file (or multi-shard `*-00001-of-0000N.gguf` split set).
 pub struct Gguf {
     header: Header,
@@ -456,7 +445,18 @@ impl Gguf {
     /// file must not be modified or truncated while it (or an array from it) is alive.
     pub fn open(path: impl AsRef<Path>, device: Device) -> Result<Gguf> {
         let max = crate::context()?.device.max_buffer_length();
-        Gguf::open_inner(path.as_ref(), device, max, false)
+        split::open_gguf_inner(path.as_ref(), device, max, false, None)
+    }
+
+    /// Open `path` honoring [`crate::offload::OffloadOptions`] (skipping absent or overridden
+    /// PLE-only split shards when `--ple` supplies `per_layer_token_embd.weight`).
+    pub fn open_with_offload(
+        path: impl AsRef<Path>,
+        device: Device,
+        offload: &crate::offload::OffloadOptions,
+    ) -> Result<Gguf> {
+        let max = crate::context()?.device.max_buffer_length();
+        split::open_gguf_inner(path.as_ref(), device, max, false, Some(offload))
     }
 
     /// Open `path` to read its metadata and tensor directory only (router memory estimates, architecture sniffing):
@@ -464,91 +464,17 @@ impl Gguf {
     /// [`crate::set_prefetch_weight_files`] say. Do not load a model from it.
     pub fn open_header_only(path: impl AsRef<Path>, device: Device) -> Result<Gguf> {
         let max = crate::context()?.device.max_buffer_length();
-        Gguf::open_inner(path.as_ref(), device, max, true)
+        split::open_gguf_inner(path.as_ref(), device, max, true, None)
+    }
+
+    pub(crate) fn open_external_header(path: &Path) -> Result<Gguf> {
+        split::open_gguf_inner(path, Device::Cpu, 0, true, None)
     }
 
     /// [`Gguf::open`] as if the device's largest buffer were `max` bytes.
     #[doc(hidden)]
     pub fn open_with_buffer_limit(path: impl AsRef<Path>, device: Device, max: usize) -> Result<Gguf> {
-        Gguf::open_inner(path.as_ref(), device, max, false)
-    }
-
-    fn open_inner(path: &Path, device: Device, max: usize, header_only: bool) -> Result<Gguf> {
-        let parse_shard = |file: &[u8], total: usize| {
-            let h = parse_with(file, total)?;
-            let (mut spans, mut barriers) = (Vec::with_capacity(h.tensors.len()), Vec::new());
-            for t in &h.tensors {
-                let r = (t.offset, t.offset.saturating_add(t.nbytes));
-                if t.name == "per_layer_token_embd.weight" { barriers.push(r); } else { spans.push(r); }
-            }
-            Ok((h.data_start, h, spans, barriers))
-        };
-        let (image0, mut header) = FileImage::open_with_barriers(path, max, header_only, parse_shard)?;
-        let split_no = header_usize(&header, "split.no")?;
-        let split_count = header_usize(&header, "split.count")?;
-        let split_total = header_usize(&header, "split.tensors.count")?;
-        if split_count == Some(0) {
-            return Err(Error::Format("GGUF metadata: split.count must be positive".into()));
-        }
-        if let Some(no) = split_no.filter(|&n| n > 0) {
-            let msg = match split_count {
-                Some(c) if no < c => format!("GGUF split shard {} of {c}: open shard 1 (*-00001-of-{c:05}.gguf) instead", no + 1),
-                Some(c) => return Err(Error::Format(format!("GGUF metadata: split.no {no} >= split.count {c}"))),
-                None => format!("GGUF split shard {}: open shard 1 instead", no + 1),
-            };
-            return Err(Error::InvalidArgument(msg));
-        }
-        let mut images = vec![image0];
-        let mut shard_files = vec![(path.to_path_buf(), header.data_start)];
-        let mut tensor_shard = vec![0usize; header.tensors.len()];
-        let by_key = header.metadata.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
-        let mut by_name: HashMap<String, usize> = header.tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
-        if let Some(count) = split_count.filter(|&c| c > 1) {
-            let (dir, stem, ext) = split_shard1_parts(path, count)?;
-            for s in 1..count {
-                let sib_path = dir.join(format!("{stem}-{:05}-of-{count:05}.{ext}", s + 1));
-                if !sib_path.is_file() {
-                    return Err(Error::Io(format!("missing GGUF split shard {} of {count}: {}", s + 1, sib_path.display())));
-                }
-                let (sib_img, sib_hdr) = FileImage::open_with_barriers(&sib_path, max, header_only, parse_shard)?;
-                let sib_no = header_usize(&sib_hdr, "split.no")?
-                    .ok_or_else(|| Error::Format(format!("GGUF shard {} missing split.no metadata", sib_path.display())))?;
-                if sib_no != s {
-                    return Err(Error::Format(format!("GGUF shard {} has split.no {sib_no} (expected {s})", sib_path.display())));
-                }
-                let sib_cnt = header_usize(&sib_hdr, "split.count")?
-                    .ok_or_else(|| Error::Format(format!("GGUF shard {} missing split.count metadata", sib_path.display())))?;
-                if sib_cnt != count {
-                    return Err(Error::Format(format!("GGUF shard {} has split.count {sib_cnt} (expected {count})", sib_path.display())));
-                }
-                if let (Some(want), Some(got)) = (split_total, header_usize(&sib_hdr, "split.tensors.count")?)
-                    && got != want
-                {
-                    return Err(Error::Format(format!("GGUF shard {} has split.tensors.count {got} (expected {want})", sib_path.display())));
-                }
-                let sib_data_start = sib_hdr.data_start;
-                images.push(sib_img);
-                shard_files.push((sib_path, sib_data_start));
-                for t in sib_hdr.tensors {
-                    let idx = header.tensors.len();
-                    if by_name.insert(t.name.clone(), idx).is_some() {
-                        return Err(Error::Format(format!("duplicate tensor {:?} across GGUF split shards", t.name)));
-                    }
-                    header.tensors.push(t);
-                    tensor_shard.push(s);
-                }
-            }
-        }
-        if let Some(want) = split_total && header.tensors.len() != want {
-            return Err(Error::Format(format!(
-                "GGUF metadata: split.tensors.count is {want}, found {} tensors across {} shard(s)", header.tensors.len(), images.len()
-            )));
-        }
-        let g = Gguf { header, images, shard_files, tensor_shard, by_key, by_name, device };
-        if !header_only && crate::filemap::prefetch_weight_files() {
-            g.prefetch_weights();
-        }
-        Ok(g)
+        split::open_gguf_inner(path.as_ref(), device, max, false, None)
     }
 
     /// Parsed GGUF header (for multi-shard split GGUFs, `tensors` concatenates all shards'
@@ -691,7 +617,7 @@ impl Gguf {
         self.images.iter().map(FileImage::released_bytes).sum()
     }
 
-    pub(super) fn tensor_file_offset(&self, name: &str) -> Result<(&TensorInfo, &Path, usize)> {
+    pub(crate) fn tensor_file_offset(&self, name: &str) -> Result<(&TensorInfo, &Path, usize)> {
         let &i = self.by_name.get(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))?;
         let t = &self.header.tensors[i];
         let (path, data_start) = &self.shard_files[self.tensor_shard[i]];
