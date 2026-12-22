@@ -266,7 +266,7 @@ fn muse_layer(
     x: &Array,
     i: usize,
     cache: Option<&KvCache>,
-    new_kv: &mut Vec<Option<(Array, Array)>>,
+    new_kv: &mut crate::kvcache::NewKv,
     next_h: &mut Option<Array>,
     chain_end: usize,
 ) -> Result<Array> {

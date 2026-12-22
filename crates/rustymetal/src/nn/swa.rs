@@ -25,6 +25,7 @@ impl LlamaModel {
                 "--kv-window {n} with {} sinks would show keys beyond the model's sliding_window {w}: use --kv-window <= {w} without sinks, or no --kv-window",
                 cfg.sinks
             )),
+            None if cfg.quant.is_some_and(|q| q.is_tq4()) => Some(crate::kvcache::tq4::ERR_SWA_WINDOW_SHIFT.into()),
             None if cfg.quant.is_some() => Some(format!("the model's sliding_window {w} needs a full unquantised KV cache or --kv-window <= {w}: --kv-quant is not supported")),
             None => None,
         }
@@ -33,7 +34,7 @@ impl LlamaModel {
     /// Attention of layer `i` against `cache` with the model's window: the cache's per-layer window
     /// `W` on a full cache, none on a `--kv-window N <= W` ring (which hides every key `W` does).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attend_swa(&self, cache: &KvCache, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, fast: bool) -> Result<(Array, (Array, Array))> {
+    pub(crate) fn attend_swa(&self, cache: &KvCache, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, fast: bool) -> Result<(Array, crate::kvcache::KvLayer)> {
         if let Some(why) = self.swa_cache_unsupported(cache.config()) {
             return Err(Error::Unsupported(why));
         }

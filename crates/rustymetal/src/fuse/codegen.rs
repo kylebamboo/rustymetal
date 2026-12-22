@@ -220,6 +220,13 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::FastMoeRouteSoftmax { .. } => [47, 0],
         Prim::FastGgufMatmulAdd(fmt) => [48, fmt as u8],
         Prim::FastMlaKvPrep { .. } => [49, 0],
+        Prim::KvTq4Encode { .. } => [50, 0],
+        Prim::KvTq4Decode => [51, 0],
+        Prim::KvTq4Rotate { .. } => [52, 0],
+        Prim::KvTq4Attention { .. } => [53, 0],
+        Prim::KvTq4AttentionPaged { .. } => [54, 0],
+        Prim::FastTq4FlashDecode { .. } => [55, 0],
+        Prim::FastTq4FlashDecodePaged { .. } => [56, 0],
         _ => [0xfe, 0],
     }
 }

@@ -121,6 +121,7 @@ impl Args {
                 None => None,
             },
             prefill_chunk: self.prefill_chunk,
+            ..Default::default()
         };
         Ok(Some((attn, cfg)))
     }

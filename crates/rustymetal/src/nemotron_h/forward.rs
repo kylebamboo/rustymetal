@@ -11,7 +11,7 @@ type Rope = (Array, Array);
 
 /// Grouped-query attention of block `i` on the normed input `h` `[B, T, D]`: NoPE on Nemotron-H; on LFM2 the
 /// per-head q / k RMSNorm then RoPE (`rope`) before the cache.
-fn attention(model: &LlamaModel, a: &Attention, i: usize, h: &Array, cache: Option<&KvCache>, rope: Option<&Rope>) -> Result<(Array, Option<(Array, Array)>)> {
+fn attention(model: &LlamaModel, a: &Attention, i: usize, h: &Array, cache: Option<&KvCache>, rope: Option<&Rope>) -> Result<(Array, Option<crate::kvcache::KvLayer>)> {
     let c = &model.config;
     let (b, t) = (h.shape()[0], h.shape()[1]);
     let mm = model.effective_matmul();
@@ -133,7 +133,10 @@ pub(crate) fn forward_hidden(model: &LlamaModel, nh: &NemotronHExtra, tokens: &[
                 roots.push(nh_h);
             }
             roots.extend(lin.iter().flat_map(|s| [&s.conv, &s.s]));
-            roots.extend(kv.iter().flat_map(|(k, v)| [k, v]));
+            if let Some((k, v)) = &kv {
+                k.push_arrays(&mut roots);
+                v.push_arrays(&mut roots);
+            }
             crate::eval(&roots)?;
         }
         new_kv.push(kv);

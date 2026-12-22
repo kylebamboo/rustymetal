@@ -534,7 +534,7 @@ fn rewind_ring_cow_and_zero_leak() {
         let k = Array::from_slice(&k_vals, &[1, 1, 6, 8], Device::Cpu).unwrap();
         let v = Array::from_slice(&k_vals, &[1, 1, 6, 8], Device::Cpu).unwrap();
         crate::eval(&[&k, &v]).unwrap();
-        c.layers[0] = Some((k, v));
+        c.layers[0] = Some((KvPlane::Single(k), KvPlane::Single(v)));
         c.len = 6;
         c.qwen4_last_res_hc = Some(Array::from_slice(&[1.0f32, 2.0], &[1, 1, 1, 2], Device::Cpu).unwrap());
         c.truncate_stateless(target_n).unwrap();
@@ -563,7 +563,7 @@ fn rewind_ring_cow_and_zero_leak() {
         let conv = Array::from_slice(&vec![1.0f32; 3 * 64], &[1, 3, 64], Device::Gpu).unwrap();
         let s = Array::from_slice(&vec![2.0f32; 4 * 16 * 16], &[1, 4, 16, 16], Device::Gpu).unwrap();
         crate::eval(&[&k0, &v0, &conv, &s]).unwrap();
-        c.layers[1] = Some((k0, v0));
+        c.layers[1] = Some((KvPlane::Single(k0), KvPlane::Single(v0)));
         c.linear[0] = Some(LinearState { conv, s });
         c.len = 4;
 

@@ -151,7 +151,7 @@ pub(crate) fn forward_batch_tokens_selected(
     let unit_d_f32 = Array::scalar(1.0, dev)?.try_broadcast_to(&[c.hidden_size])?;
     let inv_sqrt_d = Array::scalar(reference::ops::div(1.0, sqrt_d), dev)?;
 
-    let mut new_kv: Vec<Vec<Option<(Array, Array)>>> = (0..b).map(|_| Vec::with_capacity(n)).collect();
+    let mut new_kv: Vec<crate::kvcache::NewKv> = (0..b).map(|_| Vec::with_capacity(n)).collect();
     let mut next_h: Option<Array> = None;
 
     for (i, (layer, gl)) in model.layers.iter().zip(&g4.layers).enumerate() {
@@ -234,7 +234,7 @@ pub(crate) fn forward_batch_tokens_selected(
                     max_vis = max_vis.max(k_end - k_start);
                     meta_u32.extend_from_slice(&[s as u32, 0, k_start, k_end]);
                 }
-                new_kv[s].push(Some((kb.clone(), vb.clone())));
+                new_kv[s].push(Some((crate::kvcache::KvPlane::Single(kb.clone()), crate::kvcache::KvPlane::Single(vb.clone()))));
                 ks.push(kb);
                 vs.push(vb);
             }

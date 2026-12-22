@@ -212,7 +212,7 @@ pub(crate) fn forward_hidden_tapped(
             Some(ca) => {
                 let (kb, vb) = ca.append_kv_raw(i, &k, &v)?;
                 let o = attend(&kb, &vb, need)?;
-                new_kv.push(Some((kb, vb)));
+                new_kv.push(Some((crate::kvcache::KvPlane::Single(kb), crate::kvcache::KvPlane::Single(vb))));
                 o
             }
         };

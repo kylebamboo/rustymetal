@@ -513,6 +513,15 @@ pub(super) fn encode_gpu(
         Prim::PagedKvCopyBlock { .. } | Prim::PagedKvWrite { .. } | Prim::KvAttentionPaged { .. } => {
             dispatches = crate::kvcache::encode_gpu_paged((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }
+        Prim::KvTq4Encode { .. }
+        | Prim::KvTq4Decode
+        | Prim::KvTq4Rotate { .. }
+        | Prim::KvTq4Attention { .. }
+        | Prim::KvTq4AttentionPaged { .. }
+        | Prim::FastTq4FlashDecode { .. }
+        | Prim::FastTq4FlashDecodePaged { .. } => {
+            dispatches = crate::kvcache::encode_gpu_tq4((ctx, enc), prim, node, inputs, ins, out, scratch)?;
+        }
         Prim::QsaSelect(params) => {
             dispatches = crate::qwen4::encode_qsa_select_gpu((ctx, enc), &params, inputs, ins, out, scratch)?;
         }

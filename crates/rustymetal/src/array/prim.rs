@@ -184,6 +184,21 @@ pub(crate) enum Prim {
     /// Paged KV pool (Plan E): exact full-mode block-table attention; inputs
     /// `[q [B,H,Tq,D], k_pool, v_pool [num_blocks,Hkv,bs,D], block_table U32 [B,max_blocks], seq_lens U32 [B], offsets U32 [B]]`.
     KvAttentionPaged { scale_bits: u32, block_size: u32, max_tk: u32 },
+    /// Block-H64 Stage-1 TurboQuant SoA encode (`msl/kv_tq4.metal`, 0-ULP): `[B,Hkv,T,D]` -> packed
+    /// `F16` buffer sliced into `(qs: U32 [B,Hkv,T,D/8], meta: F16 [B,Hkv,T,D/64])`.
+    KvTq4Encode { kv_source_layer: u32, is_v: bool },
+    /// Block-H64 Stage-1 TurboQuant SoA decode (`msl/kv_tq4.metal`, 0-ULP): `[qs, meta]` -> `[B,Hkv,N,D]`.
+    KvTq4Decode,
+    /// Block-H64 Stage-1 TurboQuant forward/inverse rotation (`msl/kv_tq4.metal`, 0-ULP).
+    KvTq4Rotate { kv_source_layer: u32, hkv: u32, is_v: bool, inverse: bool },
+    /// Block-H64 Stage-1 TurboQuant T2 Exact contiguous attention (`Tq4` or `TqK8V4`, 0-ULP).
+    KvTq4Attention { scale_bits: u32, offset: u32, kv_source_layer: u32, k_q8: bool, k_q8_group: u32 },
+    /// Block-H64 Stage-1 TurboQuant T2 Exact paged attention (`Tq4` or `TqK8V4`, 0-ULP).
+    KvTq4AttentionPaged { scale_bits: u32, block_size: u32, max_tk: u32, kv_source_layer: u32, k_q8: bool, k_q8_group: u32 },
+    /// Block-H64 Stage-1 TurboQuant T1 Fast Split-K FlashDecode contiguous (`ExecMode::Fast`, GPU-only).
+    FastTq4FlashDecode { scale_bits: u32, offset: u32, causal: bool, kv_source_layer: u32, k_q8: bool, k_q8_group: u32 },
+    /// Block-H64 Stage-1 TurboQuant T1 Fast Split-K FlashDecode paged (`ExecMode::Fast`, GPU-only).
+    FastTq4FlashDecodePaged { scale_bits: u32, block_size: u32, max_tk: u32, kv_source_layer: u32, k_q8: bool, k_q8_group: u32 },
     /// Qwen4 on-device QSA block top-k, ascending block->key expansion, and tail append
     /// (`docs/FP_CONTRACT_QWEN4.md` §3.4); input `s_vis [B, Tq, pool_width]` (`F32`) ->
     /// packed `U32 [B * Tq * (1 + max_keys)]` (`[counts_flat | key_idx_flat]`).

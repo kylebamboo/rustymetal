@@ -22,7 +22,7 @@
 
 #[cfg(test)]
 use crate::alloc::Storage;
-use crate::array::{Array, Prim, invalid};
+use crate::array::{Array, Prim};
 use crate::{AttnMask, Dtype, Error, Result};
 pub use reference::kvcache::{Layout as KvLayout, Quant as KvQuant};
 
@@ -49,6 +49,9 @@ pub(crate) use ops::run_cpu;
 pub(crate) mod store;
 pub(crate) use store::{kernel_dt, operand_ok};
 pub use store::{parse_kv_dtype, parse_kv_quant};
+pub(crate) mod tq4;
+pub use tq4::KvPlane;
+pub(crate) use tq4::{KvLayer, encode_gpu as encode_gpu_tq4, run_cpu as run_cpu_tq4};
 pub use estimate::{
     KvDims, KvEstimate, KvUse, ShrinkEstimate, WORKING_SET_FRACTION, check_memory, estimate,
     estimate_reserved, shrink_estimate, shrink_peak_bytes,
@@ -149,7 +152,7 @@ fn prefill_block_rows(row_bytes: usize, t: usize) -> usize {
 }
 
 /// How a [`KvCache`] stores and exposes keys and values.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct KvCacheConfig {
     /// Sliding window W: query p sees keys with `p - j < W` (plus the sinks). `None`: every key.
     pub window: Option<usize>,
@@ -164,89 +167,31 @@ pub struct KvCacheConfig {
     /// Most tokens one forward call processes; longer calls run as chunks of this size (bounded
     /// activation memory). `None`: unchunked in full mode, [`DEFAULT_WINDOW_CHUNK`] in window mode.
     pub prefill_chunk: Option<usize>,
+    /// Protect boundary full-attention layers (`min F`, `max F`) with `KvQuant::Q8` when using
+    /// `Tq4` or `TqK8V4` (default `true`).
+    pub tq4_protect_boundaries: bool,
 }
 
-impl KvCacheConfig {
-    pub fn validate(&self, head_dim: usize) -> Result<()> {
-        if self.window == Some(0) {
-            return Err(invalid("KV window must be at least 1".into()));
-        }
-        if self.sinks > 0 && self.window.is_none() {
-            return Err(invalid("KV sinks need a window".into()));
-        }
-        if self.prefill_chunk == Some(0) {
-            return Err(invalid("prefill chunk must be at least 1 token".into()));
-        }
-        if let Some(q) = self.quant {
-            q.check(head_dim).map_err(invalid)?;
-        }
-        self.check_store_dtype()?;
-        if let Some(rows) = self.max_rows()
-            && u32::try_from(rows).is_err()
-        {
-            return Err(invalid(format!("KV window {:?} + sinks {} + chunk is beyond 2^32 rows", self.window, self.sinks)));
-        }
-        Ok(())
-    }
-
-    /// Tokens per forward call (longer calls are split), if bounded.
-    pub fn chunk(&self) -> Option<usize> {
-        self.prefill_chunk.or(self.window.map(|_| DEFAULT_WINDOW_CHUNK))
-    }
-
-    /// Visibility and storage map: ring `R = W + chunk` after the sinks (FP_CONTRACT).
-    /// Saturates cleanly on unvalidated extreme values so `ring == 0 || ring >= window` holds.
-    pub fn layout(&self) -> KvLayout {
-        match self.window {
-            None | Some(0) => KvLayout::FULL,
-            Some(w) => {
-                let s = u32::try_from(self.sinks).unwrap_or(u32::MAX);
-                let w32 = u32::try_from(w).unwrap_or(u32::MAX);
-                let c32 = u32::try_from(self.chunk().unwrap_or(DEFAULT_WINDOW_CHUNK)).unwrap_or(u32::MAX);
-                KvLayout { sinks: s, window: w32, ring: w32.saturating_add(c32) }
-            }
-        }
-    }
-
-    /// Storage rows per layer at most (window mode): `S + W + chunk`.
-    pub fn max_rows(&self) -> Option<usize> {
-        self.window.map(|w| self.sinks.saturating_add(w).saturating_add(self.chunk().unwrap_or(DEFAULT_WINDOW_CHUNK)))
-    }
-
-    /// Storage rows reserved per layer once `context` tokens are cached: doubling from 256 up to
-    /// [`KV_GROWTH_STEP`], then the next multiple of it (at most one step unused), capped at
-    /// [`KvCacheConfig::max_rows`] in window mode.
-    pub fn rows_at(&self, context: usize) -> usize {
-        let grown = if context <= KV_GROWTH_STEP {
-            context.next_power_of_two().max(KV_MIN_CAPACITY)
-        } else {
-            context.div_ceil(KV_GROWTH_STEP).saturating_mul(KV_GROWTH_STEP)
-        };
-        match self.max_rows() {
-            Some(m) => grown.min(m),
-            None => grown,
-        }
-    }
-
-    /// Bytes of one stored (token, KV head) row of K or V.
-    pub fn row_bytes(&self, head_dim: usize, dt: Dtype) -> usize {
-        match self.quant {
-            Some(q) => q.row_words(head_dim, dt) * 4,
-            None => head_dim * self.store_dt(dt).size(),
+impl Default for KvCacheConfig {
+    fn default() -> Self {
+        Self {
+            window: None,
+            sinks: 0,
+            quant: None,
+            store_dtype: None,
+            prefill_chunk: None,
+            tq4_protect_boundaries: true,
         }
     }
 }
 
 /// Per-layer keys and values of the tokens processed so far, in the mode of its
-/// [`KvCacheConfig`]. Each layer keeps K and V in buffers [1, Hkv, rows, D] (or packed rows when
-/// quantised); a step writes its new rows with `Array::write_slice`, which reuses the buffer in
-/// place because the cache is its only holder. Full mode doubles the rows from 256 (then grows by
-/// [`KV_GROWTH_STEP`]) when
-/// exhausted; window mode grows the same way up to `S + W + chunk` rows and then reuses evicted
-/// rows as a ring.
+/// [`KvCacheConfig`]. Each layer keeps K and V in buffers [1, Hkv, rows, D] (packed U32 rows for
+/// affine Q8/Q4, or SoA `(qs: U32, meta: F16)` planes for TQ4).
 pub struct KvCache {
     config: KvCacheConfig,
-    layers: Vec<Option<(Array, Array)>>,
+    layers: Vec<Option<KvLayer>>,
+    tq4_boundary: (usize, usize),
     /// Linear-attention layers' recurrent states (`crate::linear`; `None` for attention layers
     /// and before the first token). Constant size, whatever the mode or context.
     pub(crate) linear: NewLinear,
@@ -282,7 +227,7 @@ pub struct KvCache {
 }
 
 /// Per-layer (K, V) stores produced by one forward, committed only if it succeeds.
-pub(crate) type NewKv = Vec<Option<(Array, Array)>>;
+pub(crate) type NewKv = Vec<Option<KvLayer>>;
 /// Per-layer recurrent states produced by one forward (linear-attention layers).
 pub(crate) type NewLinear = Vec<Option<crate::linear::LinearState>>;
 
@@ -305,6 +250,7 @@ impl KvCache {
         KvCache {
             config,
             layers: (0..layers).map(|_| None).collect(),
+            tq4_boundary: (0, layers.saturating_sub(1)),
             linear: (0..layers).map(|_| None).collect(),
             qwen4_idx_k: (0..layers).map(|_| None).collect(),
             qwen4_idx_pool: (0..layers).map(|_| None).collect(),
@@ -395,7 +341,7 @@ impl KvCache {
 
     /// Rows of storage currently reserved per layer (largest layer capacity if a partial shrink failed).
     pub fn capacity(&self) -> usize {
-        self.layers.iter().flatten().map(|(k, _)| k.shape()[2]).max()
+        self.layers.iter().flatten().map(|(k, _)| k.rows()).max()
             .or_else(|| self.mla_kv.iter().flatten().map(|z| z.shape()[2]).max())
             .unwrap_or(0)
     }
@@ -434,48 +380,67 @@ impl KvCache {
 
     /// The stores of every layer (to evaluate them, e.g. between prefill chunks).
     pub(crate) fn arrays(&self) -> Vec<&Array> {
-        let states = self.linear.iter().flatten().flat_map(|s| [&s.conv, &s.s]);
-        let q4 = self.qwen4_idx_k.iter().flatten().chain(self.qwen4_idx_pool.iter().flatten()).chain(self.qwen4_ple_conv.iter().flatten());
-        let ink = self.inkling2_conv.iter().flatten().chain(self.mla_kv.iter().flatten());
-        let spec_lin = self.spec_steps.iter().filter(|sp| sp.lazy_keep.is_empty()).flat_map(|sp| sp.linear.iter().flatten().flatten()).flat_map(|s| [&s.conv, &s.s]);
-        let spec_lazy = self.spec_steps.iter().flat_map(|sp| sp.lazy_keep.iter());
-        let spec_ple = self.spec_steps.iter().flat_map(|sp| sp.qwen4_ple_conv.iter().flatten().flatten());
-        self.layers.iter().flatten().flat_map(|(k, v)| [k, v]).chain(states).chain(q4).chain(ink).chain(spec_lin).chain(spec_lazy).chain(spec_ple).collect()
+        let mut out = Vec::with_capacity(self.layers.len() * 4);
+        for (k, v) in self.layers.iter().flatten() {
+            k.push_arrays(&mut out);
+            v.push_arrays(&mut out);
+        }
+        out.extend(self.linear.iter().flatten().flat_map(|s| [&s.conv, &s.s]));
+        out.extend(self.qwen4_idx_k.iter().flatten().chain(self.qwen4_idx_pool.iter().flatten()).chain(self.qwen4_ple_conv.iter().flatten()));
+        out.extend(self.inkling2_conv.iter().flatten().chain(self.mla_kv.iter().flatten()));
+        out.extend(self.spec_steps.iter().filter(|sp| sp.lazy_keep.is_empty()).flat_map(|sp| sp.linear.iter().flatten().flatten()).flat_map(|s| [&s.conv, &s.s]));
+        out.extend(self.spec_steps.iter().flat_map(|sp| sp.lazy_keep.iter()));
+        out.extend(self.spec_steps.iter().flat_map(|sp| sp.qwen4_ple_conv.iter().flatten().flatten()));
+        out
     }
 
-    /// Layer `layer`'s raw K and V stores (the physical layout of docs/FP_CONTRACT.md "KV cache
-    /// modes": position j at row `config().layout().row(j)`; packed U32 rows when quantised),
-    /// or `None` before the first forward. For inspection and tests.
+    /// Layer `layer`'s raw single-plane K and V stores (`None` before first forward or for split TQ4).
     pub fn stores(&self, layer: usize) -> Option<(&Array, &Array)> {
+        let (k, v) = self.layers.get(layer)?.as_ref()?;
+        Some((k.as_single()?, v.as_single()?))
+    }
+
+    /// Layer `layer`'s `(K, V)` planes (`Single` or split `Tq4 { qs, meta }`), or `None` if empty.
+    pub fn planes(&self, layer: usize) -> Option<(&KvPlane, &KvPlane)> {
         self.layers.get(layer)?.as_ref().map(|(k, v)| (k, v))
     }
 
-    /// Write layer `i`'s new keys and values (k, v [1, Hkv, T, D], post-RoPE) at positions
-    /// `len .. len + T` and attend `q` [1, H, T, D] over the cache. Returns the attention output
-    /// [1, H, T, D] and the layer's new stores (to commit).
+    pub(crate) fn layer_ref(&self, layer: usize) -> Option<&KvLayer> {
+        self.layers.get(layer)?.as_ref()
+    }
+
+    /// Effective quantisation mode for layer `i` (applies TQ4 boundary protection `{min F, max F}` -> `Q8`).
+    pub(crate) fn effective_layer_quant(&self, i: usize) -> Option<KvQuant> {
+        match self.config.quant {
+            Some(q) if q.is_tq4() && self.config.tq4_protect_boundaries && !self.layers.is_empty() && (i == self.tq4_boundary.0 || i == self.tq4_boundary.1) => Some(KvQuant::Q8),
+            other => other,
+        }
+    }
+
     #[cfg(test)]
-    pub(crate) fn attend(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, attn: crate::AttnImpl) -> Result<(Array, (Array, Array))> {
+    pub(crate) fn attend(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, attn: crate::AttnImpl) -> Result<(Array, KvLayer)> {
         self.attend_window_mode(i, q, k, v, scale, 0, attn, false)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attend_mode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, attn: crate::AttnImpl, fast_attn: bool) -> Result<(Array, (Array, Array))> {
+    pub(crate) fn attend_mode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, attn: crate::AttnImpl, fast_attn: bool) -> Result<(Array, KvLayer)> {
         self.attend_window_mode(i, q, k, v, scale, 0, attn, fast_attn)
     }
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attend_window(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl) -> Result<(Array, (Array, Array))> {
+    pub(crate) fn attend_window(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl) -> Result<(Array, KvLayer)> {
         self.attend_window_mode(i, q, k, v, scale, layer_window, attn, false)
     }
 
-    /// Append new K/V rows (`[1, Hkv, T, D]`) into layer `i`'s cache storage without running attention.
+    /// Append new K/V rows (`[1, Hkv, T, D]`) into single-plane layer `i` (dense / affine Q8/Q4).
     pub(crate) fn append_kv_raw(&self, i: usize, k: &Array, v: &Array) -> Result<(Array, Array)> {
         let cfg = &self.config;
+        let lq = self.effective_layer_quant(i);
         let (offset, t) = (self.len, k.shape()[2]);
         let (need, hkv) = (offset + t, k.shape()[1]);
         let layout = cfg.layout();
-        let (kn, vn) = match cfg.quant {
+        let (kn, vn) = match lq {
             Some(qz) => (k.try_kv_quantize(qz)?, v.try_kv_quantize(qz)?),
             None => (self.store_rows(k)?, self.store_rows(v)?),
         };
@@ -523,10 +488,21 @@ impl KvCache {
             Ok(store)
         };
         let (pk, pv) = match &self.layers[i] {
-            Some((a, b)) => (Some(a), Some(b)),
+            Some((KvPlane::Single(a), KvPlane::Single(b))) => (Some(a), Some(b)),
             None => (None, None),
+            Some(_) => return Err(Error::Internal("append_kv_raw called on TQ4 layer".into())),
         };
         Ok((append(pk, &kn)?, append(pv, &vn)?))
+    }
+
+    pub(crate) fn append_kv_layer(&self, i: usize, k: &Array, v: &Array) -> Result<KvLayer> {
+        if let Some(q) = self.effective_layer_quant(i)
+            && q.is_tq4()
+        {
+            return tq4::append_kv_tq4(self, i, q, k, v);
+        }
+        let (kb, vb) = self.append_kv_raw(i, k, v)?;
+        Ok((KvPlane::Single(kb), KvPlane::Single(vb)))
     }
 
     /// A decode-size call (`t <= 4` rows) no longer needs the prefill scratch: free it before attending.
@@ -540,7 +516,7 @@ impl KvCache {
     /// gated output `[B, 1, H * D]` (see `Array::try_fast_flash_decode_gated`) and the new cache, or `None`
     /// (nothing appended) when the call is not a full-precision single-row decode, so the caller takes the ungated path.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attend_gated_decode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl, gate: &Array) -> Result<Option<(Array, (Array, Array))>> {
+    pub(crate) fn attend_gated_decode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl, gate: &Array) -> Result<Option<(Array, KvLayer)>> {
         let cfg = &self.config;
         let (offset, t, d) = (self.len, k.shape()[2], k.shape()[3]);
         if t != 1 || q.shape()[0] != 1 || cfg.window.is_some() || cfg.quant.is_some() || self.poisoned || q.device() != crate::Device::Gpu || !matches!(d, 64 | 128 | 256 | 512) {
@@ -556,32 +532,32 @@ impl KvCache {
         };
         let mask = AttnMask::Causal { offset: u32_of(offset - w0, "context")?, window: layer_window };
         let o = Array::try_fast_flash_decode_gated(q, &kb.try_slice(2, w0, need)?, &vb.try_slice(2, w0, need)?, gate, scale, mask)?;
-        Ok(Some((o, (kb, vb))))
+        Ok(Some((o, (KvPlane::Single(kb), KvPlane::Single(vb)))))
     }
 
-    /// As [`KvCache::attend`], with an optional intrinsic per-layer sliding-window width `layer_window`
-    /// (`0`: full causal history; `> 0`: `AttnMask::Causal { offset, window: layer_window }` when the
-    /// cache itself is in full unquantised mode) and `fast_attn` for T1 `simdgroup_matrix` prefill.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attend_window_mode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<(Array, (Array, Array))> {
+    pub(crate) fn attend_window_mode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<(Array, KvLayer)> {
         let t = k.shape()[2];
         self.check_attend_preconditions(t, layer_window, attn)?;
         Self::release_prefill_scratch(t);
-        let (kb, vb) = self.append_kv_raw(i, k, v)?;
-        let o = self.attend_over_stores(q, &kb, &vb, t, scale, layer_window, attn, fast_attn)?;
+        let (kb, vb) = self.append_kv_layer(i, k, v)?;
+        let o = self.attend_over_stores(u32_of(i, "kv_source_layer")?, q, &kb, &vb, t, scale, layer_window, attn, fast_attn)?;
         Ok((o, (kb, vb)))
     }
 
     /// Read-only attention over post-append donor `(kb, vb)` stores from the current forward pass
-    /// (`docs/FP_CONTRACT_GEMMA4.md` §3.5.3): zero `append_kv_raw`, zero cursor advance.
+    /// (`docs/FP_CONTRACT_GEMMA4.md` §3.5.3): zero append, zero cursor advance.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attend_readonly(&self, q: &Array, kb: &Array, vb: &Array, t: usize, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<Array> {
+    pub(crate) fn attend_readonly(&self, kv_source_layer: u32, q: &Array, kb: &KvPlane, vb: &KvPlane, t: usize, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<Array> {
         self.check_attend_preconditions(t, layer_window, attn)?;
-        self.attend_over_stores(q, kb, vb, t, scale, layer_window, attn, fast_attn)
+        self.attend_over_stores(kv_source_layer, q, kb, vb, t, scale, layer_window, attn, fast_attn)
     }
 
     fn check_attend_preconditions(&self, t: usize, layer_window: u32, attn: crate::AttnImpl) -> Result<()> {
         let cfg = &self.config;
+        if cfg.quant.is_some_and(|q| q.is_tq4()) && (layer_window > 0 || cfg.window.is_some()) {
+            return Err(Error::Unsupported(tq4::ERR_SWA_WINDOW_SHIFT.into()));
+        }
         if layer_window > 0 && (cfg.window.is_some() || cfg.quant.is_some()) {
             return Err(Error::Unsupported("per-layer sliding-window attention does not support --kv-window or --kv-quant cache overrides".into()));
         }
@@ -598,12 +574,19 @@ impl KvCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attend_over_stores(&self, q: &Array, kb: &Array, vb: &Array, t: usize, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<Array> {
+    fn attend_over_stores(&self, kv_source_layer: u32, q: &Array, kb: &KvPlane, vb: &KvPlane, t: usize, scale: f32, layer_window: u32, attn: crate::AttnImpl, fast_attn: bool) -> Result<Array> {
+        if kb.is_tq4() || vb.is_tq4() {
+            return tq4::attend_tq4_stores(q, kb, vb, kv_source_layer, self.len, t, scale, attn, fast_attn);
+        }
+        let (Some(kb), Some(vb)) = (kb.as_single(), vb.as_single()) else {
+            return Err(Error::Internal("expected single KV planes".into()));
+        };
         let (cfg, offset) = (&self.config, self.len);
+        let lq = self.effective_layer_quant(kv_source_layer as usize);
         let (need, hkv, layout) = (offset + t, kb.shape()[1], cfg.layout());
         let d = q.shape()[3];
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
-        let o = match (cfg.window, cfg.quant) {
+        let o = match (cfg.window, lq) {
             (None, None) => {
                 let use_t1_prefill = fast_attn && t >= crate::eval::fast_attn::T1_FLASH_MIN_TQ && matches!(d, 64 | 128 | 256 | 512);
                 let use_t1_decode_splitk = fast_attn && t <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ && matches!(d, 64 | 128 | 256 | 512);

@@ -8,15 +8,15 @@
 //! their row axis and padded back with zeros to their original capacity on load, so a restored
 //! cache is a bit-identical replica of the saved one for every row attention can read.
 
-use super::KvCache;
+use super::{KvCache, KvPlane};
 use crate::alloc::Storage;
 use crate::array::Array;
 use crate::{Device, Dtype, Error, Result};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-/// Largest single array payload accepted on read (corrupt-length guard): 64 GiB.
-const MAX_ARRAY_BYTES: u64 = 64 << 30;
+/// Default maximum single array payload accepted on read (4 GiB; rejects 64 GiB bombs pre-alloc).
+pub(crate) const DEFAULT_MAX_ARRAY_BYTES: u64 = 4 << 30;
 /// Largest token / u32 list accepted on read.
 const MAX_U32S: u64 = 1 << 28;
 const NO_TRIM: u8 = u8::MAX;
@@ -194,11 +194,16 @@ pub(crate) struct StateReader<R: Read> {
     r: R,
     hash: StateHash,
     read: u64,
+    max_array_bytes: u64,
 }
 
 impl<R: Read> StateReader<R> {
     pub(crate) fn new(r: R) -> Self {
-        StateReader { r, hash: StateHash::new(), read: 0 }
+        StateReader { r, hash: StateHash::new(), read: 0, max_array_bytes: DEFAULT_MAX_ARRAY_BYTES }
+    }
+
+    pub(crate) fn set_max_array_bytes(&mut self, cap: u64) {
+        self.max_array_bytes = cap;
     }
 
     pub(crate) fn fill(&mut self, buf: &mut [u8]) -> Result<()> {
@@ -253,8 +258,16 @@ impl<R: Read> StateReader<R> {
 
     /// An optional array written by [`StateWriter::array`], on `device`.
     pub(crate) fn array(&mut self, device: Device) -> Result<Option<Array>> {
-        if self.u8()? == 0 {
-            return Ok(None);
+        self.kv_array(device, None)
+    }
+
+    /// An optional array with optional strict K/V axis-2 trim validation (`expected_trim_len`) and
+    /// bounded pre-allocation cap check (`max_array_bytes`).
+    pub(crate) fn kv_array(&mut self, device: Device, expected_trim_len: Option<usize>) -> Result<Option<Array>> {
+        match self.u8()? {
+            0 => return Ok(None),
+            1 => {}
+            other => return Err(Error::Format(format!("KV state: invalid array presence flag {other}"))),
         }
         let dt = dtype_of(self.u8()?)?;
         let ndim = usize::from(self.u8()?);
@@ -267,37 +280,64 @@ impl<R: Read> StateReader<R> {
         let es = dt.size();
         let full_elems = shape.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).ok_or_else(|| Error::Format("KV state: shape overflow".into()))?;
         let full_bytes = full_elems.checked_mul(es).ok_or_else(|| Error::Format("KV state: shape overflow".into()))?;
-        if full_bytes as u64 > MAX_ARRAY_BYTES {
-            return Err(Error::Format(format!("KV state: array of {full_bytes} bytes")));
+        if (full_bytes as u64) > self.max_array_bytes {
+            return Err(Error::Format(format!(
+                "KV state: array of {full_bytes} bytes exceeds cap {}",
+                self.max_array_bytes
+            )));
         }
-        let mut host = vec![0u8; full_bytes];
+        if let Some(len) = expected_trim_len {
+            let valid_trim = if axis == NO_TRIM {
+                kept == 0
+            } else {
+                axis == 2 && kept == len && ndim == 4 && kept <= shape[2]
+            };
+            if !valid_trim {
+                return Err(Error::Format(format!(
+                    "KV state: invalid K/V trim axis={axis} kept={kept} for len={len}"
+                )));
+            }
+        }
         if axis == NO_TRIM {
             if nbytes != full_bytes as u64 {
                 return Err(Error::Format(format!("KV state: payload {nbytes} != {full_bytes} bytes of {shape:?}")));
             }
+            let mut host = vec![0u8; full_bytes];
             self.fill(&mut host)?;
-        } else {
-            let axis = usize::from(axis);
-            if axis >= ndim || kept > shape[axis] {
-                return Err(Error::Format(format!("KV state: trim {axis}:{kept} outside {shape:?}")));
-            }
-            let outer: usize = shape[..axis].iter().product();
-            let inner: usize = shape[axis + 1..].iter().product::<usize>() * es;
-            let (saved_row, full_row) = (kept * inner, shape[axis] * inner);
-            if nbytes != (outer * saved_row) as u64 {
-                return Err(Error::Format(format!("KV state: trimmed payload {nbytes} bytes does not match {shape:?} @ {kept}")));
-            }
-            for o in 0..outer {
-                let base = o * full_row;
-                self.fill(&mut host[base..base + saved_row])?;
-            }
+            let mut s = Storage::alloc(full_bytes.max(es))?;
+            s.write(0, &host)?;
+            return Ok(Some(Array::from_storage(Arc::new(s), dt, &shape, 0, device)?));
+        }
+        let axis_idx = usize::from(axis);
+        if axis_idx >= ndim || kept > shape[axis_idx] {
+            return Err(Error::Format(format!("KV state: trim {axis_idx}:{kept} outside {shape:?}")));
+        }
+        let outer = shape[..axis_idx]
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))
+            .ok_or_else(|| Error::Format("KV state: trim outer overflow".into()))?;
+        let inner = shape[axis_idx + 1..]
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))
+            .and_then(|v| v.checked_mul(es))
+            .ok_or_else(|| Error::Format("KV state: trim inner overflow".into()))?;
+        let saved_row = kept.checked_mul(inner).ok_or_else(|| Error::Format("KV state: trim saved_row overflow".into()))?;
+        let full_row = shape[axis_idx].checked_mul(inner).ok_or_else(|| Error::Format("KV state: trim full_row overflow".into()))?;
+        let expected_nbytes = outer.checked_mul(saved_row).ok_or_else(|| Error::Format("KV state: trim payload overflow".into()))?;
+        if nbytes != expected_nbytes as u64 {
+            return Err(Error::Format(format!("KV state: trimmed payload {nbytes} bytes does not match {shape:?} @ {kept}")));
+        }
+        let mut host = vec![0u8; full_bytes];
+        for o in 0..outer {
+            let base = o * full_row;
+            self.fill(&mut host[base..base + saved_row])?;
         }
         let mut s = Storage::alloc(full_bytes.max(es))?;
         s.write(0, &host)?;
         Ok(Some(Array::from_storage(Arc::new(s), dt, &shape, 0, device)?))
     }
 
-    /// Read and verify the trailing checksum; returns the bytes read (including it).
+    /// Read and verify the trailing checksum and reject any trailing bytes past EOF.
     pub(crate) fn finish(mut self) -> Result<u64> {
         let want = self.hash.digest();
         let mut b = [0u8; 8];
@@ -305,7 +345,12 @@ impl<R: Read> StateReader<R> {
         if u64::from_le_bytes(b) != want {
             return Err(Error::Format("KV state checksum mismatch: the file is corrupt".into()));
         }
-        Ok(self.read + 8)
+        let mut extra = [0u8; 1];
+        match self.r.read(&mut extra) {
+            Ok(0) => Ok(self.read + 8),
+            Ok(_) => Err(Error::Format("KV state: trailing bytes past checksum".into())),
+            Err(e) => Err(io_err("check trailing bytes in KV state", e)),
+        }
     }
 }
 
@@ -346,14 +391,21 @@ impl KvCache {
         w.usize(len)?;
         w.usize(n)?;
         let pos = Some((2usize, len));
-        for l in &self.layers {
-            match (len, l) {
-                (1.., Some((k, v))) => {
-                    w.u8(1)?;
-                    w.array(Some(k), pos)?;
-                    w.array(Some(v), pos)?;
+        if self.config.quant.is_some_and(|q| q.is_tq4()) {
+            super::tq4::persist::write_layers_v2(w, &self.layers, len)?;
+        } else {
+            for l in &self.layers {
+                match (len, l) {
+                    (1.., Some((KvPlane::Single(k), KvPlane::Single(v)))) => {
+                        w.u8(1)?;
+                        w.array(Some(k), pos)?;
+                        w.array(Some(v), pos)?;
+                    }
+                    (1.., Some(_)) => {
+                        return Err(Error::Internal("legacy v1 write_state encountered TQ4 plane".into()));
+                    }
+                    _ => w.u8(0)?,
                 }
-                _ => w.u8(0)?,
             }
         }
         for st in &self.linear {
@@ -376,31 +428,57 @@ impl KvCache {
     }
 
     /// Replace this (fresh, same-model) cache's state with one written by [`KvCache::write_state`].
+    #[allow(dead_code)]
     pub(crate) fn read_state<R: Read>(&mut self, r: &mut StateReader<R>, device: Device) -> Result<()> {
+        let ver = if self.config.quant.is_some_and(|q| q.is_tq4()) { 2 } else { 1 };
+        self.read_state_versioned(ver, r, device, None)
+    }
+
+    /// Version-aware state hydration (`v1` legacy single-plane or `v2` tagged single/TQ4 planes).
+    pub(crate) fn read_state_versioned<R: Read>(
+        &mut self,
+        version: u32,
+        r: &mut StateReader<R>,
+        device: Device,
+        expected_dims: Option<(usize, usize)>,
+    ) -> Result<()> {
         let len = r.usize()?;
         let n = r.usize()?;
         if n != self.layers.len() {
             return Err(Error::InvalidArgument(format!("KV state has {n} layers, this model's cache has {}", self.layers.len())));
         }
-        let mut layers = Vec::with_capacity(n);
-        for _ in 0..n {
-            layers.push(if r.u8()? == 1 {
-                let k = r.array(device)?.ok_or_else(|| Error::Format("KV state: missing K".into()))?;
-                let v = r.array(device)?.ok_or_else(|| Error::Format("KV state: missing V".into()))?;
-                Some((k, v))
-            } else {
-                None
-            });
-        }
+        let layers = if version == 2 {
+            super::tq4::persist::read_layers_v2(self, r, n, len, device, expected_dims)?
+        } else {
+            let trim_len = (len > 0).then_some(len);
+            let mut v = Vec::with_capacity(n);
+            for i in 0..n {
+                match r.u8()? {
+                    0 => v.push(None),
+                    1 => {
+                        let k = r.kv_array(device, trim_len)?.ok_or_else(|| Error::Format("KV state: missing K".into()))?;
+                        let val = r.kv_array(device, trim_len)?.ok_or_else(|| Error::Format("KV state: missing V".into()))?;
+                        if k.ndim() != 4 || val.ndim() != 4 || k.shape()[2] < len || val.shape()[2] < len {
+                            return Err(Error::Format("KV state: K/V store shorter than its length".into()));
+                        }
+                        v.push(Some((KvPlane::Single(k), KvPlane::Single(val))));
+                    }
+                    tag => return Err(Error::Format(format!("KV state: unknown plane tag {tag} at layer {i}"))),
+                }
+            }
+            v
+        };
         let mut linear = Vec::with_capacity(n);
-        for _ in 0..n {
-            linear.push(if r.u8()? == 1 {
-                let conv = r.array(device)?.ok_or_else(|| Error::Format("KV state: missing conv".into()))?;
-                let s = r.array(device)?.ok_or_else(|| Error::Format("KV state: missing state".into()))?;
-                Some(crate::linear::LinearState { conv, s })
-            } else {
-                None
-            });
+        for i in 0..n {
+            match r.u8()? {
+                0 => linear.push(None),
+                1 => {
+                    let conv = r.array(device)?.ok_or_else(|| Error::Format("KV state: missing conv".into()))?;
+                    let s = r.array(device)?.ok_or_else(|| Error::Format("KV state: missing state".into()))?;
+                    linear.push(Some(crate::linear::LinearState { conv, s }));
+                }
+                tag => return Err(Error::Format(format!("KV state: unknown plane tag {tag} at layer {i}"))),
+            }
         }
         let idx_k = read_opts(r, n, device, "indexer")?;
         let idx_pool = read_opts(r, n, device, "indexer pool")?;
@@ -408,11 +486,6 @@ impl KvCache {
         let prev = r.u32s()?;
         let ink = read_opts(r, n, device, "shortconv")?;
         let mla = read_opts(r, n, device, "MLA")?;
-        for (k, v) in layers.iter().flatten() {
-            if k.ndim() != 4 || k.shape()[2] < len || v.shape()[2] < len {
-                return Err(Error::Format("KV state: K/V store shorter than its length".into()));
-            }
-        }
         self.layers = layers;
         self.linear = linear;
         self.qwen4_idx_k = idx_k;
@@ -439,7 +512,7 @@ impl KvCache {
             .layers
             .iter()
             .map(|l| match l {
-                Some((k, v)) => Ok(Some((k.try_copy()?, v.try_copy()?))),
+                Some((k, v)) => Ok(Some((k.try_copy_plane()?, v.try_copy_plane()?))),
                 None => Ok(None),
             })
             .collect::<Result<_>>()?;
@@ -454,6 +527,7 @@ impl KvCache {
         let out = KvCache {
             config: self.config,
             layers,
+            tq4_boundary: self.tq4_boundary,
             linear,
             qwen4_idx_k: self.qwen4_idx_k.iter().map(cp_opt).collect::<Result<_>>()?,
             qwen4_idx_pool: self.qwen4_idx_pool.iter().map(cp_opt).collect::<Result<_>>()?,

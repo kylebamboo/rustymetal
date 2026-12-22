@@ -541,7 +541,7 @@ fn gemma4_layer(
     x: &Array,
     i: usize,
     cache: Option<&KvCache>,
-    new_kv: &mut Vec<Option<(Array, Array)>>,
+    new_kv: &mut crate::kvcache::NewKv,
     next_h: &mut Option<Array>,
     chain_end: usize,
     stop_pre_mlp: bool,
@@ -579,10 +579,10 @@ fn gemma4_layer(
         let donor = g4.topology.kv_slot[i];
         let (kb, vb) = new_kv.get(donor).and_then(Option::as_ref).ok_or_else(|| Error::Internal(format!("Gemma 4 missing donor KV slot {donor} for shared layer {i}")))?;
         match cache {
-            None => image_rows_noncausal(AttnImpl::Exact.attend(&q, kb, vb, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, kb, vb, &env.img_spans, offset, window)?,
+            None => { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_noncausal(AttnImpl::Exact.attend(&q, ka, va, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, ka, va, &env.img_spans, offset, window)? }
             Some(ca) => {
-                let o = ca.attend_readonly(&q, kb, vb, t, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
-                if env.img_spans.is_empty() { o } else { image_rows_noncausal(o, &q, &kb.try_slice(2, 0, env.need)?, &vb.try_slice(2, 0, env.need)?, &env.img_spans, offset, window)? }
+                let o = ca.attend_readonly(donor as u32, &q, kb, vb, t, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
+                if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_noncausal(o, &q, &ka.try_slice(2, 0, env.need)?, &va.try_slice(2, 0, env.need)?, &env.img_spans, offset, window)? }
             }
         }
     } else {
@@ -603,12 +603,12 @@ fn gemma4_layer(
         match cache {
             None => {
                 let o = image_rows_noncausal(AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, &k, &v, &env.img_spans, offset, window)?;
-                if g4.config.num_kv_shared_layers > 0 { new_kv.push(Some((k, v))); }
+                if g4.config.num_kv_shared_layers > 0 { new_kv.push(Some((crate::kvcache::KvPlane::Single(k), crate::kvcache::KvPlane::Single(v)))); }
                 o
             }
             Some(ca) => {
                 let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
-                let o = if env.img_spans.is_empty() { o } else { image_rows_noncausal(o, &q, &kv.0.try_slice(2, 0, env.need)?, &kv.1.try_slice(2, 0, env.need)?, &env.img_spans, offset, window)? };
+                let o = if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(&kv.0, &kv.1)?; image_rows_noncausal(o, &q, &ka.try_slice(2, 0, env.need)?, &va.try_slice(2, 0, env.need)?, &env.img_spans, offset, window)? };
                 new_kv.push(Some(kv));
                 o
             }

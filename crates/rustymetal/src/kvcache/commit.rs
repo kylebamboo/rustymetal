@@ -1,8 +1,81 @@
 //! Committing a forward call's new stores into the cache (plain, speculative, Qwen4, Inkling2)
 //! and the graph-construction undo snapshot. Split from `kvcache.rs`.
 
-use super::{KvCache, KvGraphUndo, NewKv, NewLinear, checkpoint};
-use crate::array::Array;
+use super::{KvCache, KvGraphUndo, KvPlane, NewKv, NewLinear, checkpoint};
+use crate::alloc::Storage;
+use crate::array::{Array, Prim};
+use crate::{Device, Dtype};
+use std::sync::{Arc, Weak};
+
+/// Weak handle to an evaluated buffer before a chunk (used by `checkpoint.rs` rollback).
+#[derive(Clone)]
+pub(super) struct Pre {
+    buf: Weak<Storage>,
+    dtype: Dtype,
+    shape: Vec<usize>,
+    offset: usize,
+    device: Device,
+}
+
+impl Pre {
+    pub(super) fn of(a: &Array) -> Option<Pre> {
+        let buf = Arc::downgrade(&a.storage()?);
+        Some(Pre { buf, dtype: a.dtype(), shape: a.shape().to_vec(), offset: a.offset(), device: a.device() })
+    }
+
+    pub(super) fn get(&self) -> Option<Array> {
+        Array::from_storage(self.buf.upgrade()?, self.dtype, &self.shape, self.offset, self.device).ok()
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum PrePlane {
+    Single(Pre),
+    Tq4 { qs: Pre, meta: Pre },
+}
+
+impl PrePlane {
+    pub(super) fn of(p: &KvPlane) -> Option<Self> {
+        match p {
+            KvPlane::Single(a) => Some(Self::Single(Pre::of(a)?)),
+            KvPlane::Tq4 { qs, meta } => Some(Self::Tq4 { qs: Pre::of(qs)?, meta: Pre::of(meta)? }),
+        }
+    }
+}
+
+pub(super) fn evaluated_plane_base(cur: &KvPlane, pre: Option<PrePlane>) -> Option<KvPlane> {
+    match (cur, pre) {
+        (KvPlane::Single(a), Some(PrePlane::Single(p))) => Some(KvPlane::Single(evaluated_base(a, Some(p))?)),
+        (KvPlane::Single(a), None) => Some(KvPlane::Single(evaluated_base(a, None)?)),
+        (KvPlane::Tq4 { qs, meta }, Some(PrePlane::Tq4 { qs: pq, meta: pm })) => Some(KvPlane::Tq4 {
+            qs: evaluated_base(qs, Some(pq))?,
+            meta: evaluated_base(meta, Some(pm))?,
+        }),
+        (KvPlane::Tq4 { qs, meta }, None) => Some(KvPlane::Tq4 {
+            qs: evaluated_base(qs, None)?,
+            meta: evaluated_base(meta, None)?,
+        }),
+        _ => None,
+    }
+}
+
+pub(super) fn evaluated_base(cur: &Array, pre: Option<Pre>) -> Option<Array> {
+    let mut x = cur.clone();
+    loop {
+        if x.is_evaluated() {
+            return Some(x);
+        }
+        match x.pending() {
+            Some((Prim::WriteSlice { .. }, ins)) => x = ins[0].clone(),
+            _ => break,
+        }
+    }
+    pre?.get()
+}
+
+fn single_layers(new: Vec<Option<(Array, Array)>>) -> NewKv {
+    new.into_iter().map(|l| l.map(|(k, v)| (KvPlane::Single(k), KvPlane::Single(v)))).collect()
+}
 
 impl KvCache {
     pub(crate) fn commit(&mut self, new: NewKv, linear: NewLinear, t: usize) {
@@ -36,7 +109,7 @@ impl KvCache {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_qwen4(
         &mut self,
-        new: NewKv,
+        new: Vec<Option<(Array, Array)>>,
         linear: NewLinear,
         idx_k: Vec<Option<Array>>,
         idx_pool: Vec<Option<Array>>,
@@ -64,7 +137,7 @@ impl KvCache {
                 }
             }
         }
-        self.layers = new;
+        self.layers = single_layers(new);
         self.linear = linear;
         self.qwen4_idx_k = idx_k;
         self.qwen4_idx_pool = idx_pool;
@@ -96,8 +169,8 @@ impl KvCache {
         }
     }
 
-    pub(crate) fn commit_inkling2(&mut self, new: NewKv, conv: Vec<Option<Array>>, t: usize) {
-        self.layers = new;
+    pub(crate) fn commit_inkling2(&mut self, new: Vec<Option<(Array, Array)>>, conv: Vec<Option<Array>>, t: usize) {
+        self.layers = single_layers(new);
         self.inkling2_conv = conv;
         self.spec_steps = None;
         self.len += t;

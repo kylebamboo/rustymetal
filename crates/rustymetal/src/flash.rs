@@ -366,7 +366,8 @@ pub(crate) fn encode_gpu(
 pub(crate) fn kv_supported(windowed: bool, quant: Option<KvQuant>) -> Result<()> {
     match quant {
         Some(KvQuant::Affine { bits, .. }) if bits != 8 => Err(Error::Unsupported(format!("flash attention needs an 8-bit KV cache; {bits}-bit is an experiment (docs/FP_CONTRACT_FLASH_KV.md)"))),
-        Some(KvQuant::Tq4 | KvQuant::TqK8V4) => Err(Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1".into())),
+        Some(KvQuant::Tq4 | KvQuant::TqK8V4) if windowed => Err(Error::Unsupported(crate::kvcache::tq4::ERR_SWA_WINDOW_SHIFT.into())),
+        Some(KvQuant::Tq4 | KvQuant::TqK8V4) => Ok(()),
         Some(_) if windowed => Err(Error::Unsupported(
             "flash attention over a quantised window cache is not implemented (docs/FP_CONTRACT_FLASH_KV.md, \"The triple\"): use the default attention, or flash with an unquantised window or a full quantised cache".into(),
         )),
