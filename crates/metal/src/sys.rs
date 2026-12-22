@@ -30,7 +30,7 @@ unsafe extern "C" {
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
     static mach_task_self_: u32;
-    fn task_info(task: u32, flavor: c_int, info: *mut MachTaskBasicInfo, count: *mut u32) -> c_int;
+    fn task_info(task: u32, flavor: c_int, info: *mut c_void, count: *mut u32) -> c_int;
     fn mach_host_self() -> u32;
     fn mach_port_deallocate(task: u32, name: u32) -> c_int;
     fn host_statistics64(host: u32, flavor: c_int, info: *mut c_int, count: *mut u32) -> c_int;
@@ -62,7 +62,7 @@ pub fn resident_size() -> Option<u64> {
     let mut count = (size_of::<MachTaskBasicInfo>() / size_of::<u32>()) as u32;
     // SAFETY: `mach_task_self_` is libSystem's initialised task port for this process; `info`
     // is a valid, writable `mach_task_basic_info` and `count` its size in `natural_t` words.
-    let r = unsafe { task_info(mach_task_self_, MACH_TASK_BASIC_INFO, &raw mut info, &mut count) };
+    let r = unsafe { task_info(mach_task_self_, MACH_TASK_BASIC_INFO, (&raw mut info).cast(), &mut count) };
     (r == 0).then_some(info.resident_size)
 }
 

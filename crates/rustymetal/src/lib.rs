@@ -72,7 +72,7 @@ pub mod random;
 pub mod rope;
 pub mod safetensors;
 pub mod serve;
-mod sha256;
+pub mod sha256;
 pub mod spec;
 pub mod steer;
 pub mod t5;
