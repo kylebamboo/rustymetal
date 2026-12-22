@@ -12,6 +12,60 @@ use crate::{Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
+fn is_string_pattern(v: &Json, expected: &str) -> bool {
+    v.as_object().is_some_and(|m| m.len() == 1)
+        && v.get("String").and_then(Json::as_str) == Some(expected)
+}
+
+fn is_replace_step(v: &Json, from: &str, to: &str) -> bool {
+    v.as_object().is_some_and(|m| m.len() == 3)
+        && v.get("type").and_then(Json::as_str) == Some("Replace")
+        && v.get("pattern").is_some_and(|p| is_string_pattern(p, from))
+        && v.get("content").and_then(Json::as_str) == Some(to)
+}
+
+fn is_type_only(v: &Json, expected: &str) -> bool {
+    v.as_object().is_some_and(|m| m.len() == 1)
+        && v.get("type").and_then(Json::as_str) == Some(expected)
+}
+
+fn is_hf_gemma4_normalizer(norm: &Json) -> bool {
+    is_replace_step(norm, " ", "\u{2581}")
+}
+
+fn is_hf_gemma4_pre_tokenizer(pt: &Json) -> bool {
+    if pt.is_null() {
+        return true;
+    }
+    let Some(entries) = pt.as_object() else {
+        return false;
+    };
+    let expected_len = match pt.get("invert") {
+        None => 3,
+        Some(Json::Bool(false)) => 4,
+        Some(_) => return false,
+    };
+    entries.len() == expected_len
+        && pt.get("type").and_then(Json::as_str) == Some("Split")
+        && pt.get("pattern").is_some_and(|p| is_string_pattern(p, " "))
+        && pt.get("behavior").and_then(Json::as_str) == Some("MergedWithPrevious")
+}
+
+fn is_hf_gemma4_decoder(dec: &Json) -> bool {
+    let Some(entries) = dec.as_object() else {
+        return false;
+    };
+    if entries.len() != 2 || dec.get("type").and_then(Json::as_str) != Some("Sequence") {
+        return false;
+    }
+    let Some([d0, d1, d2]) = dec.get("decoders").and_then(Json::as_array) else {
+        return false;
+    };
+    is_replace_step(d0, "\u{2581}", " ")
+        && is_type_only(d1, "ByteFallback")
+        && is_type_only(d2, "Fuse")
+}
+
 impl Tokenizer {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Tokenizer> {
         let path = path.as_ref();
@@ -31,56 +85,87 @@ impl Tokenizer {
             return Ok(ug);
         }
         let get = |k: &str| j.get(k).unwrap_or(&Json::Null);
-        // normalizer
-        let nfc = match get("normalizer") {
-            Json::Null => false,
-            n if n.get("type").and_then(Json::as_str) == Some("NFC") => true,
-            n if n.get("type").and_then(Json::as_str) == Some("Sequence") && n.get("normalizers").and_then(Json::as_array).is_some_and(|a| a.is_empty()) => false,
-            n => return Err(unsupported(format!("normalizer {}", n.to_json()))),
-        };
-        // pre-tokenizer
+        let norm = get("normalizer");
         let pt = get("pre_tokenizer");
+        let dec = get("decoder");
+        let m = get("model");
         let ty = |x: &Json| x.get("type").and_then(Json::as_str).unwrap_or("").to_string();
         let flag = |x: &Json, k: &str| x.get(k).and_then(Json::as_bool).unwrap_or(false);
-        // ByteLevel's use_regex defaults to true when absent (as in HF)
-        let use_regex = |x: &Json| x.get("use_regex").and_then(Json::as_bool).unwrap_or(true);
-        let (split, add_prefix_space, byte_level_regex) = match ty(pt).as_str() {
-            "ByteLevel" => (None, flag(pt, "add_prefix_space"), use_regex(pt)),
-            "Sequence" => {
-                let items = pt.get("pretokenizers").and_then(Json::as_array).unwrap_or(&[]);
-                let [split_cfg, bl] = items else { return Err(unsupported(format!("pre_tokenizer {}", pt.to_json()))) };
-                let pat = split_cfg.get("pattern").and_then(|p| p.get("Regex")).and_then(Json::as_str);
-                let pattern = match pat {
-                    Some(QWEN_PATTERN) => Pattern::Qwen,
-                    Some(QWEN35_PATTERN) => Pattern::Qwen35,
-                    Some(LLAMA3_PATTERN) => Pattern::Llama3,
-                    _ => return Err(unsupported(format!("split pattern {pat:?}"))),
-                };
-                let ok = ty(split_cfg) == "Split"
-                    && split_cfg.get("behavior").and_then(Json::as_str) == Some("Isolated")
-                    && !flag(split_cfg, "invert")
-                    && ty(bl) == "ByteLevel";
-                if !ok {
-                    return Err(unsupported(format!("pre_tokenizer {}", pt.to_json())));
-                }
-                (Some(pattern), flag(bl, "add_prefix_space"), use_regex(bl))
-            }
-            _ => return Err(unsupported(format!("pre_tokenizer {}", pt.to_json()))),
-        };
-        if ty(get("decoder")) != "ByteLevel" {
-            return Err(unsupported(format!("decoder {}", get("decoder").to_json())));
-        }
-        // model
-        let m = get("model");
         let empty_or_null = |k: &str| m.get(k).is_none_or(|v| v.is_null() || v.as_str() == Some(""));
-        let model_ok = ty(m) == "BPE"
-            && m.get("dropout").is_none_or(Json::is_null)
-            && !flag(m, "byte_fallback")
-            && empty_or_null("continuing_subword_prefix")
-            && empty_or_null("end_of_word_suffix");
-        if !model_ok {
-            return Err(unsupported("model must be byte-level BPE without dropout, byte fallback or affixes"));
-        }
+        let hf_gemma4 = is_hf_gemma4_normalizer(norm);
+        let (nfc, split, add_prefix_space, byte_level_regex) = if hf_gemma4 {
+            if !is_hf_gemma4_pre_tokenizer(pt) {
+                return Err(unsupported(format!("pre_tokenizer {}", pt.to_json())));
+            }
+            if !is_hf_gemma4_decoder(dec) {
+                return Err(unsupported(format!("decoder {}", dec.to_json())));
+            }
+            let model_ok = ty(m) == "BPE"
+                && m.get("byte_fallback").and_then(Json::as_bool) == Some(true)
+                && m.get("dropout").is_none_or(Json::is_null)
+                && empty_or_null("continuing_subword_prefix")
+                && empty_or_null("end_of_word_suffix")
+                && m.get("ignore_merges").is_none_or(|v| matches!(v, Json::Bool(false)));
+            if !model_ok {
+                return Err(unsupported(
+                    "HF Gemma 4 model must be byte-fallback BPE without dropout, ignore_merges or affixes",
+                ));
+            }
+            (false, None, false, false)
+        } else {
+            // normalizer
+            let nfc = match norm {
+                Json::Null => false,
+                n if n.get("type").and_then(Json::as_str) == Some("NFC") => true,
+                n if n.get("type").and_then(Json::as_str) == Some("Sequence")
+                    && n.get("normalizers").and_then(Json::as_array).is_some_and(|a| a.is_empty()) =>
+                {
+                    false
+                }
+                n => return Err(unsupported(format!("normalizer {}", n.to_json()))),
+            };
+            // pre-tokenizer
+            // ByteLevel's use_regex defaults to true when absent (as in HF)
+            let use_regex = |x: &Json| x.get("use_regex").and_then(Json::as_bool).unwrap_or(true);
+            let (split, add_prefix_space, byte_level_regex) = match ty(pt).as_str() {
+                "ByteLevel" => (None, flag(pt, "add_prefix_space"), use_regex(pt)),
+                "Sequence" => {
+                    let items = pt.get("pretokenizers").and_then(Json::as_array).unwrap_or(&[]);
+                    let [split_cfg, bl] = items else {
+                        return Err(unsupported(format!("pre_tokenizer {}", pt.to_json())));
+                    };
+                    let pat = split_cfg.get("pattern").and_then(|p| p.get("Regex")).and_then(Json::as_str);
+                    let pattern = match pat {
+                        Some(QWEN_PATTERN) => Pattern::Qwen,
+                        Some(QWEN35_PATTERN) => Pattern::Qwen35,
+                        Some(LLAMA3_PATTERN) => Pattern::Llama3,
+                        _ => return Err(unsupported(format!("split pattern {pat:?}"))),
+                    };
+                    let ok = ty(split_cfg) == "Split"
+                        && split_cfg.get("behavior").and_then(Json::as_str) == Some("Isolated")
+                        && !flag(split_cfg, "invert")
+                        && ty(bl) == "ByteLevel";
+                    if !ok {
+                        return Err(unsupported(format!("pre_tokenizer {}", pt.to_json())));
+                    }
+                    (Some(pattern), flag(bl, "add_prefix_space"), use_regex(bl))
+                }
+                _ => return Err(unsupported(format!("pre_tokenizer {}", pt.to_json()))),
+            };
+            if ty(dec) != "ByteLevel" {
+                return Err(unsupported(format!("decoder {}", dec.to_json())));
+            }
+            // model
+            let model_ok = ty(m) == "BPE"
+                && m.get("dropout").is_none_or(Json::is_null)
+                && !flag(m, "byte_fallback")
+                && empty_or_null("continuing_subword_prefix")
+                && empty_or_null("end_of_word_suffix");
+            if !model_ok {
+                return Err(unsupported("model must be byte-level BPE without dropout, byte fallback or affixes"));
+            }
+            (nfc, split, add_prefix_space, byte_level_regex)
+        };
         let mut vocab = HashMap::new();
         let mut id_to_token: Vec<Option<String>> = vec![];
         let put = |id_to_token: &mut Vec<Option<String>>, id: u32, s: &str| -> Result<()> {
@@ -102,33 +187,43 @@ impl Tokenizer {
             put(&mut id_to_token, id, tok)?;
             vocab.insert(tok.clone(), id);
         }
-        let mut merges = HashMap::new();
-        for (rank, mj) in m.get("merges").and_then(Json::as_array).ok_or_else(|| fmt_err("model.merges missing"))?.iter().enumerate() {
-            let (a, b) = match mj {
-                Json::String(s) => {
-                    let mut it = s.split(' ');
-                    match (it.next(), it.next(), it.next()) {
-                        (Some(a), Some(b), None) => (a.to_string(), b.to_string()),
-                        _ => return Err(fmt_err(format!("merge {s:?}"))),
-                    }
-                }
-                Json::Array(p) => match p.as_slice() {
-                    [Json::String(a), Json::String(b)] => (a.clone(), b.clone()),
-                    _ => return Err(fmt_err(format!("merge {}", mj.to_json()))),
-                },
-                _ => return Err(fmt_err(format!("merge {}", mj.to_json()))),
-            };
-            let id = |s: &str| vocab.get(s).copied().ok_or_else(|| fmt_err(format!("merge token {s:?} not in vocab")));
-            let (ia, ib, im) = (id(&a)?, id(&b)?, id(&format!("{a}{b}"))?);
-            if merges.insert((ia, ib), (rank as u32, im)).is_some() {
-                return Err(fmt_err(format!("duplicate merge {a:?} {b:?}")));
-            }
-        }
+        let merges_arr = m
+            .get("merges")
+            .and_then(Json::as_array)
+            .ok_or_else(|| fmt_err("model.merges missing"))?;
         let bc = byte_chars();
-        let mut byte_ids = [None; 256];
-        for (b, c) in bc.iter().enumerate() {
-            byte_ids[b] = vocab.get(&c.to_string()).copied();
-        }
+        let (merges, byte_ids, spm_bpe) = if hf_gemma4 {
+            let spm = super::spm_bpe::SpmBpe::from_hf_gemma4(&vocab, merges_arr)?;
+            (HashMap::new(), [None; 256], Some(spm))
+        } else {
+            let mut merges = HashMap::new();
+            for (rank, mj) in merges_arr.iter().enumerate() {
+                let (a, b) = match mj {
+                    Json::String(s) => {
+                        let mut it = s.split(' ');
+                        match (it.next(), it.next(), it.next()) {
+                            (Some(a), Some(b), None) => (a.to_string(), b.to_string()),
+                            _ => return Err(fmt_err(format!("merge {s:?}"))),
+                        }
+                    }
+                    Json::Array(p) => match p.as_slice() {
+                        [Json::String(a), Json::String(b)] => (a.clone(), b.clone()),
+                        _ => return Err(fmt_err(format!("merge {}", mj.to_json()))),
+                    },
+                    _ => return Err(fmt_err(format!("merge {}", mj.to_json()))),
+                };
+                let id = |s: &str| vocab.get(s).copied().ok_or_else(|| fmt_err(format!("merge token {s:?} not in vocab")));
+                let (ia, ib, im) = (id(&a)?, id(&b)?, id(&format!("{a}{b}"))?);
+                if merges.insert((ia, ib), (rank as u32, im)).is_some() {
+                    return Err(fmt_err(format!("duplicate merge {a:?} {b:?}")));
+                }
+            }
+            let mut byte_ids = [None; 256];
+            for (b, c) in bc.iter().enumerate() {
+                byte_ids[b] = vocab.get(&c.to_string()).copied();
+            }
+            (merges, byte_ids, None)
+        };
         // added tokens
         let mut added = vec![];
         let mut special_ids = std::collections::HashSet::new();
@@ -145,6 +240,11 @@ impl Tokenizer {
             }
             let special = flag(t, "special");
             let normalized = t.get("normalized").and_then(Json::as_bool).unwrap_or(!special);
+            if hf_gemma4 && normalized {
+                return Err(unsupported(format!(
+                    "HF Gemma 4 added token {content:?} uses normalized: true"
+                )));
+            }
             put(&mut id_to_token, id, &content)?;
             if special {
                 special_ids.insert(id);
@@ -178,6 +278,11 @@ impl Tokenizer {
         let mut templates = 0;
         let wrap = post_processor(get("post_processor"), &mut templates)?;
         let char_bytes = bc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
+        let verbatim_ids = if hf_gemma4 {
+            added.iter().map(|t| t.id).collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         Ok(Tokenizer {
             instance_id: super::next_tokenizer_id(),
             vocab,
@@ -189,7 +294,7 @@ impl Tokenizer {
             split,
             classes: Classes::Hf,
             special_order: None,
-            verbatim_ids: std::collections::HashSet::new(),
+            verbatim_ids,
             add_prefix_space,
             byte_level_regex,
             added,
@@ -204,7 +309,7 @@ impl Tokenizer {
             suffix: wrap.suffix,
             pair: wrap.pair,
             bos: None,
-            spm_bpe: None,
+            spm_bpe,
             wordpiece: None,
             unigram: None,
             chat_meta: ChatTemplateMeta::default(),
