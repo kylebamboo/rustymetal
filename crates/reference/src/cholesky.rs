@@ -13,6 +13,8 @@
 //!   [`PackedTileCholesky::solve_row_block_t0`] cuts `L`-tile DRAM traffic by up to `32x` while
 //!   matching the 5-line scalar backward reference bit-for-bit.
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 use std::thread;
 
