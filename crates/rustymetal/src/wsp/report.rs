@@ -532,6 +532,25 @@ fn read_checkpoint_tensor_names(src_dir: &Path) -> Result<HashSet<String>> {
     Ok(names)
 }
 
+fn moe_down_candidates(prefix: &str, layer: usize, expert: usize) -> ([String; 6], [String; 4]) {
+    let lp = format!("{prefix}layers.{layer}");
+    let whole = [
+        format!("{lp}.mlp.experts.down_proj"),
+        format!("{lp}.mlp.experts.down_proj.weight"),
+        format!("{lp}.mlp.switch_mlp.down_proj.weight"),
+        format!("{lp}.block_sparse_moe.switch_mlp.down_proj.weight"),
+        format!("{lp}.experts.down_proj"),
+        format!("{lp}.experts.down_proj.weight"),
+    ];
+    let slice = [
+        format!("{lp}.mlp.experts.{expert}.down_proj.weight"),
+        format!("{lp}.block_sparse_moe.experts.{expert}.down_proj.weight"),
+        format!("{lp}.block_sparse_moe.experts.{expert}.w2.weight"),
+        format!("{lp}.experts.{expert}.down_proj.weight"),
+    ];
+    (whole, slice)
+}
+
 fn check_op_target_in_model(
     model: &LlamaModel,
     src_names: Option<&HashSet<String>>,
@@ -544,12 +563,31 @@ fn check_op_target_in_model(
             entry.target_label
         ))
     };
-    if let (Some(names), Some(st_name)) = (src_names, entry.safetensors_tensor_name.as_deref())
-        && !names.contains(st_name)
-    {
-        return Err(Error::InvalidArgument(format!(
-            "edits.json ops[{idx}]: target {st_name} not found in model"
-        )));
+    if let (Some(names), Some(st_name)) = (src_names, entry.safetensors_tensor_name.as_deref()) {
+        let st_ok = if names.contains(st_name) {
+            true
+        } else {
+            match &entry.op {
+                EditOp::ProjectExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. }
+                | EditOp::ScaleExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. } => {
+                    let (w, s) = moe_down_candidates(&model.decoder_prefix, *layer, *expert);
+                    w.iter().chain(s.iter()).any(|c| c == st_name)
+                        && w.iter().chain(s.iter()).any(|c| names.contains(c))
+                }
+                EditOp::ProjectExpertColumns { layer, target: ExpertTarget::Gemma4MoeDown, .. }
+                | EditOp::ScaleExpertColumns { layer, target: ExpertTarget::Gemma4MoeDown, .. } => {
+                    let lp = format!("{}layers.{layer}", model.decoder_prefix);
+                    let (a, b) = (format!("{lp}.experts.down_proj"), format!("{lp}.experts.down_proj.weight"));
+                    (st_name == a || st_name == b) && (names.contains(&a) || names.contains(&b))
+                }
+                _ => false,
+            }
+        };
+        if !st_ok {
+            return Err(Error::InvalidArgument(format!(
+                "edits.json ops[{idx}]: target {st_name} not found in model"
+            )));
+        }
     }
     match &entry.op {
         EditOp::ProjectColumns { layer, target, .. }
@@ -605,7 +643,7 @@ fn check_op_target_in_model(
 }
 
 /// Replay ordered `ops[]` from an `edits.json` (`schema_version: 2`) onto `model` using a fresh
-/// [`WeightEditSession`].
+/// [`WeightEditSession`], pre-validating all targets upfront and rolling back atomically on error.
 pub fn replay_edits_json(
     model: &mut LlamaModel,
     src_dir: Option<&Path>,
@@ -616,11 +654,18 @@ pub fn replay_edits_json(
         Some(d) => Some(read_checkpoint_tensor_names(d)?),
         None => None,
     };
-    let mut session = WeightEditSession::new(model)?;
     for (idx, entry) in parsed_ops.iter().enumerate() {
         check_op_target_in_model(model, src_names.as_ref(), idx, entry)?;
-        session.apply(model, &entry.op)?;
     }
+    let mut session = WeightEditSession::new(model)?;
+    session.snapshot();
+    for entry in &parsed_ops {
+        if let Err(e) = session.apply(model, &entry.op) {
+            let _ = session.rollback(model);
+            return Err(e);
+        }
+    }
+    let _ = session.commit();
     Ok(session)
 }
 
@@ -658,19 +703,8 @@ pub fn collect_patched_tensors(
                 };
                 (chosen, PatchSource::Whole(w.clone()))
             }
-            TargetKey::MoeDown(_, e) => {
-                let whole_cands = [
-                    format!("{lp}.mlp.experts.down_proj"),
-                    format!("{lp}.mlp.experts.down_proj.weight"),
-                    format!("{lp}.mlp.switch_mlp.down_proj.weight"),
-                    format!("{lp}.experts.down_proj"),
-                    format!("{lp}.experts.down_proj.weight"),
-                ];
-                let slice_cands = [
-                    format!("{lp}.mlp.experts.{e}.down_proj.weight"),
-                    format!("{lp}.block_sparse_moe.experts.{e}.down_proj.weight"),
-                    format!("{lp}.experts.{e}.down_proj.weight"),
-                ];
+            TargetKey::MoeDown(l, e) => {
+                let (whole_cands, slice_cands) = moe_down_candidates(p, l, e);
                 if let Some(found) = whole_cands.iter().find(|c| src_names.contains(*c)) {
                     (found.clone(), PatchSource::Whole(w.clone()))
                 } else if let Some(found) = slice_cands.iter().find(|c| src_names.contains(*c)) {

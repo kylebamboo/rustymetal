@@ -16,8 +16,8 @@ pub use export::{
     save_patched_safetensors, save_safetensors, save_safetensors_sharded,
 };
 pub(crate) use export::{
-    ensure_no_unwritten_in_patched_out, precheck_merged_export, save_checkpoint_merged,
-    save_patched_safetensors_with_paths, save_safetensors_merged,
+    precheck_merged_export, precheck_patched_export, read_patched_source_tensor_names,
+    save_checkpoint_merged, save_patched_safetensors_with_paths, save_safetensors_merged,
 };
 pub(crate) use slots::check_patched_merge_model;
 use slots::{PreparedSlot, Slot, collect_slots};

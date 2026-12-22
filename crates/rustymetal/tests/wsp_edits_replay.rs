@@ -501,4 +501,97 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
         st_moe_out.raw_bytes("model.layers.0.mlp.experts.0.down_proj.weight").unwrap(),
         st_moe_base.raw_bytes("model.layers.0.mlp.experts.0.down_proj.weight").unwrap()
     );
+
+    // 6. Verify `--no-mmap` fused-v5 MoE (`mlp.experts.{gate_up_proj,down_proj}`) `edits.json` v2
+    //    replay + `collect_patched_tensors` + `save_patched_safetensors` 0-ULP round-trip, and
+    //    multi-op `replay_edits_json` failure atomicity (`ops[0]` valid, `ops[1]` invalid).
+    let v5_src = work.join("moe_v5_src");
+    std::fs::create_dir_all(&v5_src).unwrap();
+    std::fs::write(
+        v5_src.join("config.json"),
+        std::fs::read(moe_src.join("config.json")).unwrap(),
+    )
+    .unwrap();
+    let mut v5_arrs: Vec<(String, Array)> = moe_arrs
+        .into_iter()
+        .filter(|(n, _)| !n.contains(".mlp.experts."))
+        .collect();
+    let mk_3d = |sh: &[usize], seed: usize| -> Array {
+        let len: usize = sh.iter().product();
+        let vals: Vec<f32> = (0..len)
+            .map(|i| (((i + seed * 19) % 23) as f32 - 11.0) * 0.03)
+            .collect();
+        Array::from_slice(&vals, sh, Device::Cpu).unwrap().try_astype(Dtype::BF16).unwrap()
+    };
+    v5_arrs.push(("model.layers.0.mlp.experts.gate_up_proj".into(), mk_3d(&[2, 2 * mie, md], 30)));
+    v5_arrs.push(("model.layers.0.mlp.experts.down_proj".into(), mk_3d(&[2, md, mie], 31)));
+    let v5_refs: Vec<(&str, &Array)> = v5_arrs.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    safetensors::save(v5_src.join("model.safetensors"), &v5_refs, &[("format", "pt")]).unwrap();
+
+    struct MapGuard(bool);
+    impl Drop for MapGuard {
+        fn drop(&mut self) {
+            rustymetal::set_map_weight_files(self.0);
+        }
+    }
+    let _mg = MapGuard(rustymetal::map_weight_files());
+    rustymetal::set_map_weight_files(false);
+
+    let mut m_v5_live = LlamaModel::load(&v5_src, Device::Cpu).unwrap();
+    let mut s_v5_live = WeightEditSession::new(&m_v5_live).unwrap();
+    s_v5_live
+        .apply(
+            &mut m_v5_live,
+            &EditOp::ScaleExpertColumns {
+                layer: 0,
+                target: ExpertTarget::MoeDown,
+                expert: 1,
+                cols: vec![1, 5],
+                scale: 0.25,
+            },
+        )
+        .unwrap();
+    let v5_edits_json = s_v5_live.edits_json();
+
+    let mut m_v5_rep = LlamaModel::load(&v5_src, Device::Cpu).unwrap();
+    let s_v5_rep = replay_edits_json(&mut m_v5_rep, Some(&v5_src), &v5_edits_json).unwrap();
+    let v5_patches = collect_patched_tensors(&m_v5_rep, &v5_src, &s_v5_rep).unwrap();
+    let v5_out = work.join("moe_v5_out");
+    rustymetal::finetune::save_patched_safetensors(
+        &v5_src,
+        &v5_out,
+        &v5_patches,
+        &rustymetal::finetune::PatchOpts::default(),
+    )
+    .unwrap();
+    let m_v5_rel = LlamaModel::load(&v5_out, Device::Cpu).unwrap();
+    assert_eq!(
+        m_v5_live.forward(&m_toks, &mut m_v5_live.new_cache(), false).unwrap().to_bits().unwrap(),
+        m_v5_rel.forward(&m_toks, &mut m_v5_rel.new_cache(), false).unwrap().to_bits().unwrap()
+    );
+    drop(_mg);
+
+    // Multi-op `replay_edits_json` atomicity: `ops[0]` is a valid destructive `scale = 0.0`, while
+    // `ops[1]` fails either target precheck (`layer: 99`) or mid-apply column bounds (`cols: [9999]`).
+    let mut m_atom = LlamaModel::load(&clean_src, Device::Cpu).unwrap();
+    let atom_before = m_atom
+        .logits_from_hidden(&m_atom.hidden_states(&g4st::TOKENS).unwrap())
+        .unwrap()
+        .to_bits()
+        .unwrap();
+    for bad_second_op in [
+        r#"{"op_kind":"scale_columns","layer":99,"target_kind":"dense_mlp","gguf_tensor_name":"blk.99.ffn_down.weight","cols":[0],"scale_bits":0}"#,
+        r#"{"op_kind":"scale_columns","layer":0,"target_kind":"dense_mlp","gguf_tensor_name":"blk.0.ffn_down.weight","cols":[9999],"scale_bits":0}"#,
+    ] {
+        let two_op_json = format!(
+            r#"{{"schema_version":2,"ops":[{{"op_kind":"scale_columns","layer":0,"target_kind":"dense_mlp","gguf_tensor_name":"blk.0.ffn_down.weight","cols":[0,1,2],"scale_bits":0}},{bad_second_op}]}}"#
+        );
+        assert!(replay_edits_json(&mut m_atom, Some(&clean_src), &two_op_json).is_err());
+        let atom_after = m_atom
+            .logits_from_hidden(&m_atom.hidden_states(&g4st::TOKENS).unwrap())
+            .unwrap()
+            .to_bits()
+            .unwrap();
+        assert_eq!(atom_after, atom_before, "failed multi-op replay_edits_json mutated model");
+    }
 }
