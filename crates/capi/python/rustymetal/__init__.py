@@ -30,7 +30,7 @@ import platform
 import sys
 from typing import Iterable, Sequence
 
-from .wsp import WeightEditSession, WspExpertTarget, WspTarget, configure_wsp_signatures
+from .wsp import WeightEditSession, WspExpertTarget, WspSession, WspTarget, configure_wsp_signatures
 
 EXPECTED_ABI_VERSION = 1
 
@@ -50,6 +50,7 @@ __all__ = [
     "LlamaModel",
     "BertModel",
     "WeightEditSession",
+    "WspSession",
     "abi_version",
     "version",
 ]

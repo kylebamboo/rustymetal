@@ -362,7 +362,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             (
                 offload_flag_seen.is_some(),
                 offload_flag_seen.as_deref().unwrap_or("--offload"),
-                "set offload per model in a --models-config file",
+                "offload needs a single model",
             ),
         ] {
             if set {

@@ -20,6 +20,9 @@ def main() -> None:
     g4_dir = sys.argv[2]
     prompt = [1, 4, 7]
 
+    assert rx.WspSession is rx.WeightEditSession
+    assert "WspSession" in rx.__all__
+
     # 1. Dense model: locate, seed_protected_direction, refusal checks, budget & auto-rollback.
     model = rx.LlamaModel.load_safetensors(dense_dir, rx.Device.GPU)
     base_bits = forward_bits(model, prompt)

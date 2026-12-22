@@ -453,7 +453,10 @@ fn test_2_sparse_router_js_tv_jaccard_and_postscale_simplex() -> Result<()> {
     assert!((stats.mean_jaccard - (8.0 / 9.0)).abs() < 1e-15);
     assert_eq!(stats.mean_tv, 1.0 / 128.0);
     assert!((stats.mean_d_js_nats - (1.0 / 128.0) * std::f64::consts::LN_2).abs() < 1e-15);
-    assert_eq!(stats.js_distance_nats().to_bits(), sqrt_f64(stats.mean_d_js_nats).to_bits());
+    assert_eq!(stats.js_distance().to_bits(), sqrt_f64(stats.mean_d_js_nats).to_bits());
+    #[allow(deprecated)]
+    let legacy_js_dist = stats.js_distance_nats();
+    assert_eq!(stats.js_distance().to_bits(), legacy_js_dist.to_bits());
     assert!(stats.passes_default_guard());
     assert!(stats.passes(&RouterDriftConfig::default())?);
 
@@ -487,11 +490,49 @@ fn test_2_sparse_router_js_tv_jaccard_and_postscale_simplex() -> Result<()> {
     assert_eq!(renorm_stats.mean_d_js_nats, 0.0);
     assert_eq!(renorm_stats.mean_tv, 0.0);
     assert_eq!(renorm_stats.mean_jaccard, 1.0);
+    assert_eq!(renorm_stats.js_distance().to_bits(), 0.0_f64.to_bits());
 
-    // Zero simplex mass, empty sequence, length mismatch, non-finite weight, and bad config errors.
+    // Exact +0.0 and -0.0 entries are excluded from Jaccard support (measure-identical pairs pass).
+    let with_pos_zero = vec![(0_u16, 1.0_f32), (1_u16, 0.0_f32)];
+    let with_neg_zero = vec![(0_u16, 1.0_f32), (1_u16, -0.0_f32)];
+    let unit = vec![(0_u16, 1.0_f32)];
+    for zero_tagged in [&with_pos_zero, &with_neg_zero] {
+        let z_stats = moe_router_drift_t0(std::slice::from_ref(zero_tagged), std::slice::from_ref(&unit))?;
+        assert_eq!(z_stats.mean_jaccard, 1.0);
+        assert_eq!(z_stats.mean_tv, 0.0);
+        assert_eq!(z_stats.mean_d_js_nats, 0.0);
+        assert!(z_stats.passes_default_guard());
+    }
+
+    // Strictly negative weights are refused on both baseline and edited sides (no abs() masking).
+    assert_invalid_arg(
+        moe_router_drift_t0(
+            &[vec![(0_u16, -0.7_f32), (1_u16, -0.3_f32)]],
+            &[vec![(0_u16, 0.7_f32), (1_u16, 0.3_f32)]],
+        ),
+        "moe_router_drift_t0: negative baseline weight at token 0",
+    );
+    assert_invalid_arg(
+        moe_router_drift_t0(
+            &[unit.clone(), unit.clone()],
+            &[unit.clone(), vec![(0_u16, -1e-4_f32)]],
+        ),
+        "moe_router_drift_t0: negative edited weight at token 1",
+    );
+
+    // Zero simplex mass (+0.0-only, -0.0-only, empty), empty sequence, length mismatch, non-finite weight, and bad config errors.
     let zeroed: Vec<(u16, f32)> = (0..8).map(|e| (e, 0.0_f32)).collect();
     assert_invalid_arg(
         moe_router_drift_t0(std::slice::from_ref(&zeroed), std::slice::from_ref(&zeroed)),
+        "zero simplex mass at token 0",
+    );
+    let neg_zeroed: Vec<(u16, f32)> = vec![(0_u16, -0.0_f32), (1_u16, -0.0_f32)];
+    assert_invalid_arg(
+        moe_router_drift_t0(std::slice::from_ref(&neg_zeroed), std::slice::from_ref(&unit)),
+        "zero simplex mass at token 0",
+    );
+    assert_invalid_arg(
+        moe_router_drift_t0(&[Vec::new()], std::slice::from_ref(&unit)),
         "zero simplex mass at token 0",
     );
     let empty_seq: &[Vec<(u16, f32)>] = &[];
