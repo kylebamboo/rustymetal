@@ -332,3 +332,67 @@ fn t1_mm64_6kib_moe_gguf_and_dense_tails_indirect_gx_and_oob_qnan() {
         }
     }
 }
+
+/// Regression lock for `M in {32, 40, 64}` (`t1_dense_mm64_*`, `BM=64, BN=32, BK=32, NSG=4`, `128T`)
+/// on 4-element-aligned (`a_vec4`, `b_row_vec4`, `b_col_vec4`) ModernBERT (`D=128, inter=192`) and
+/// EmbeddingGemma (`D=256, H*hd=512, inter=256`) single-sequence `[M, K]` and batched `[2, M, K]`
+/// projections across `F32`, `F16`, and `BF16`.
+#[test]
+fn t1_mm64_6kib_dense_m40_aligned_vec4_row_and_transposed_regression() {
+    let mut r = reference::rng::Rng::new(0x61b0_0040);
+    let xv: Vec<f32> = (0..2 * 64 * 512).map(|_| r.uniform(-0.75, 0.75)).collect();
+    let wv: Vec<f32> = (0..512 * 512).map(|_| r.uniform(-0.75, 0.75)).collect();
+
+    for &(k, n) in &[
+        (128usize, 128usize),
+        (128, 384),
+        (192, 128),
+        (256, 256),
+        (256, 512),
+        (512, 256),
+    ] {
+        for (dt, abs_tol, rel_tol) in [
+            (Dtype::F32, 1e-4f32, 1e-4f32),
+            (Dtype::F16, 1e-2, 5e-3),
+            (Dtype::BF16, 3.5e-2, 2.5e-2),
+        ] {
+            let b_row = Array::from_slice(&wv[..k * n], &[k, n], Device::Gpu)
+                .unwrap()
+                .try_astype(dt)
+                .unwrap();
+            let b_col = Array::from_slice(&wv[..n * k], &[n, k], Device::Gpu)
+                .unwrap()
+                .try_astype(dt)
+                .unwrap()
+                .try_transpose(&[1, 0])
+                .unwrap();
+            for m in [32usize, 40, 64] {
+                for batch in [1usize, 2] {
+                    let a_shape: &[usize] = if batch == 1 { &[m, k] } else { &[batch, m, k] };
+                    let a = Array::from_slice(&xv[..batch * m * k], a_shape, Device::Gpu)
+                        .unwrap()
+                        .try_astype(dt)
+                        .unwrap();
+                    for (btag, b) in [("b_row_vec4", &b_row), ("b_col_vec4", &b_col)] {
+                        let y1 = a.try_fast_matmul(b).unwrap();
+                        let y2 = a.try_fast_matmul(b).unwrap();
+                        assert_eq!(
+                            y1.to_bits().unwrap(),
+                            y2.to_bits().unwrap(),
+                            "m40 aligned det {btag} {dt:?} B={batch} M={m} N={n} K={k}"
+                        );
+                        let got = y1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                        let want = a.try_matmul(b).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                        check_close(
+                            &got,
+                            &want,
+                            abs_tol,
+                            rel_tol,
+                            &format!("m40 aligned {btag} {dt:?} B={batch} M={m} N={n} K={k}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

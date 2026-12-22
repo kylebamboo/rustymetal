@@ -2,10 +2,12 @@
 //! Locks Sprint A (`gguf-mm-6kib-tile`) static threadgroup SRAM byte budgets (`6.0 KiB` dense GGUF
 //! & f16 dense, `6.5 KiB` MoE GGUF & dense, `12.0 KiB` f32 dense) and `kernelRegisterSpill == 0`.
 
-use kernels::Context;
+use kernels::{Context, MatmulParams};
 
 #[test]
 fn t1_mm64_6kib_static_threadgroup_memory_and_zero_register_spill() {
+    assert_eq!(MatmulParams::T1_MM64_BN, 32);
+    assert_eq!(MatmulParams::T1_MM64_THREADS, 128);
     let ctx = Context::new().unwrap();
     for (name, exact_bytes) in [
         ("t1_gguf_mm64_q6_k_f16", 6144usize),

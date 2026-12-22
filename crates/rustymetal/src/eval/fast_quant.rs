@@ -206,7 +206,7 @@ pub(crate) fn try_encode_gpu(
     // gets 4): the split count aims at 1024 threadgroups of 16 x 32 tiles. That kernel re-reads the weights
     // once per 16 rows, which `bench_gguf_mm 64|128|256 mid` measured as harmless or better up to
     // N = 1920 (Q8_0, K = 4096 / 8192: M = 64 1.4x to 6x faster than the 64x64 GEMM, M = 128 1.35x to 4x, M = 256 equal).
-    let few_tiles = p.m > 32 && p.m <= 1024 && p.k >= 4096 && (p.n as usize).div_ceil(32) * (p.m as usize).div_ceil(64) * (p.batch as usize) < 64;
+    let few_tiles = p.m > 32 && p.m <= 1024 && p.k >= 4096 && (p.n as usize).div_ceil(MatmulParams::T1_MM64_BN) * (p.m as usize).div_ceil(MatmulParams::TILE_M) * (p.batch as usize) < 64;
     if (p.m <= 32 || few_tiles) && p.k >= 1024 && p.k.is_multiple_of(256) {
         let m_tiles = (p.m as usize).div_ceil(16);
         let base_tgs = (p.n as usize).div_ceil(32) * m_tiles * (p.batch as usize);
@@ -263,7 +263,7 @@ pub(crate) fn try_encode_gpu(
     } else if !super::params::use_t1_gemm_mm64(p.m) {
         (32usize, 64usize, 128usize, "mm32")
     } else {
-        (64usize, 32usize, 128usize, "mm64")
+        (MatmulParams::TILE_M, MatmulParams::T1_MM64_BN, MatmulParams::T1_MM64_THREADS, "mm64")
     };
     let kname = format!("t1_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
     let pso = ctx.pipeline(&kname)?;
