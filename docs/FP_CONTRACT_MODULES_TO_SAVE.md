@@ -12,9 +12,10 @@ bit-identical on GPU and CPU and reproducible across runs.
   (`model.layers.{i}.input_layernorm`, `model.norm`, etc.).
 - **Output head:** untied dense `lm_head` (`model.lm_head` is `Some(Linear::Dense { bias: None, .. })`).
 - **Refused (`Error::Unsupported`):** `embed_tokens`, tied `lm_head` (`model.lm_head.is_none()`),
-  quantised or GGUF `lm_head`, `lm_head` with a bias, norm `modules_to_save` on any hybrid model
-  (`config.hybrid.is_some()`, whether zero-centred HF or 1+w GGUF/MLX), and unknown/non-decoder
-  module names.
+  quantised or GGUF `lm_head`, `lm_head` with a bias, norm `modules_to_save` on a hybrid
+  (`config.hybrid.is_some()`, whether zero-centred HF or 1+w GGUF/MLX), on Qwen4
+  (`model.qwen4.is_some()`), on Muse-Glimmer (`model.muse.is_some()`), or on Gemma 4
+  (`model.gemma4.is_some()`), and unknown/non-decoder module names.
 
 ## Mixed-dtype f32 master weights
 

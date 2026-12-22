@@ -141,9 +141,10 @@ Given block input $x^{(i)} \in \mathrm{dt}^{[B, T, D]}$:
      instead, whatever `--attn` says: `flash_attn_t1` for prefill calls of at least
      `T1_FLASH_MIN_TQ` rows and the split-K FlashDecoding kernel for decode of up to 4 rows at any key count
      (before December 2026 only from 256 visible keys: at 64 keys the T2 flash decode took 46 us per call
-     against 17 us). These are T1 (not 0-ULP against the CPU). A T1 call those kernels do not take (5 to 15 rows:
-     above the T1 decode cap and below the T1 prefill minimum) runs T2 flash, at every $d_i \le 512$, which
-     is the CPU stream's definition.
+     against 17 us). These are T1 (not 0-ULP against the CPU). A call those kernels do not take (5 to 15 rows:
+     above the decode cap of 4 and below `T1_FLASH_MIN_TQ` of 16) dispatches `model.attn_impl`
+     (`KvCache::attend_over_stores` → `AttnImpl::attend`: Exact `try_attention`, or opt-in T2 flash), not
+     unconditionally T2 flash.
 6. **Output projection, post-attention norm, and residual**:
    $$u = R_{\mathrm{dt}}\!\left(x^{(i)} + \mathrm{rms\_norm}\bigl(\mathcal{L}_{O, i}(a),\, w_{\mathrm{post\_attn\_norm}, i},\, \varepsilon\bigr)\right)$$
 
@@ -400,7 +401,7 @@ Given post-FFN residual $z = R_{\mathrm{dt}}(u + y_{\mathrm{comb}})$:
 **Hugging Face `tokenizer.json` (`Tokenizer::from_file`, `tokenizer/load.rs` + `tokenizer/spm_bpe.rs`)**
 — the same model loaded from the HF file rather than the GGUF metadata:
 
-- **Accepted config**: normalizer `Sequence([Replace(" ", "▁")])`; pre-tokenizer `null` or
+- **Accepted config**: normalizer is a top-level `Replace(" ", "▁")` (exactly three fields: `type`, `pattern`, `content`), not `Sequence([Replace(...)])`; pre-tokenizer `null` or
   `Split { pattern: " ", behavior: "MergedWithPrevious", invert: false }`; decoder
   `Sequence([Replace("▁", " "), ByteFallback, Fuse])`; model `BPE` with `byte_fallback: true`, no
   dropout, no `ignore_merges`, and no `continuing_subword_prefix` / `end_of_word_suffix`. Anything
@@ -435,8 +436,10 @@ Given post-FFN residual $z = R_{\mathrm{dt}}(u + y_{\mathrm{comb}})$:
 - `--targets` that name MoE experts or a shared expert (`experts`, `attn+experts`, `shared-expert`,
   ...) are refused: the 128 routed experts take no adapters, and Gemma 4 has no `shared_expert`
   (its always-on branch is the dense `mlp.*` above, adapted by `mlp` / `attn+mlp` / `all-linear`).
-  `merge_into` / safetensors export, norm `modules_to_save`, `FullTrainer` and `imatrix` are refused
+  `merge_into` / safetensors export, norm `modules_to_save`, and `FullTrainer` are refused
   on Gemma 4 **GGUF** (block-quantised) models; deploy an adapter with `--adapter` or `serve --lora`.
+  `imatrix` runs on dense and MoE `gemma4` GGUF (`imatrix::collect::gemma4`) and refuses PLE / shared-KV
+  variants (`Error::Unsupported`).
   Dense floating-point Gemma 4 checkpoints — including the multi-shard BF16 Hugging Face safetensors
   loader (§2.4) — satisfy `is_dense_float()`, are reported as `weight_kind_summary() == "bf16 dense"`
   (or `"f32 dense"`), and **are** accepted by `merge_into` / `merge_attached` and safetensors export
@@ -450,7 +453,7 @@ Given post-FFN residual $z = R_{\mathrm{dt}}(u + y_{\mathrm{comb}})$:
   `embedding_length_per_layer_input` topology `Error::Format` per §2.1 **R1**–**R3**; KV
   window/quant overrides `Error::Unsupported`).
 - **Zero-copy BF16 Gemma 4 safetensors invariants (tests):**
-  1. *8 GiB window cap:* `crates/rustymetal/src/filemap.rs` `tests::view_at_keeps_bfloat16_elements_in_u32_past_8_gib`
+  1. *8 GiB window cap:* `crates/rustymetal/src/filemap/tests.rs` `tests::view_at_keeps_bfloat16_elements_in_u32_past_8_gib`
      asserts an offset past 8 GiB with `esize = 2` (BF16) still resolves `view_at` via `u32` element
      indexing.
   2. *Mapped `Separate` projections:* `tests/gemma4/safetensors.rs`

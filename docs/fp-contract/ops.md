@@ -21,13 +21,19 @@ separate primitive (contraction is off):
 
 - C[i, j] = one FMA chain in k order: `acc = +0; for k in 0..K { acc = fma(A[i,k], B[k,j], acc) }` with
   `ops::fma` semantics, then a single store in the output dtype. K = 0 gives +0.
-- Two schedules, same bits: tiled (64×64 output tiles, 16-wide k tiles) and, for M ≤ 4 (decode),
-  matrix-vector (`matvec.metal`, one lane per output column; 32 columns per threadgroup, or 8 with longer k tiles for a plain one-row node with N ≤ 256, `matvec1n`). Both stage exactly widened values through
-  threadgroup memory, walk k in order and stop at K (no `fma` against padding: 0 × inf gives NaN).
+- Schedules, same bits: matrix-vector for `M <= 16` (`MV_MAX_M`; `matvec.metal`, one lane per output
+  column, 32 columns per threadgroup: `matvec1` for `M <= 1`, `matvec4` for `M = 2..=4`, `matvec8` for
+  `M = 5..=8`, `matvec16` for `M = 9..=16`; a plain one-row node with `N <= 640` (`NARROW_MAX_N`) uses
+  `matvec1n`, 8 columns per threadgroup), `matmul_small` for `M = 17..=64` (32×64 tiles) and `matmul` for
+  `M > 64` (64×64 tiles). Both tiled schedules walk K in 16-wide tiles. Every schedule stages exactly
+  widened values through threadgroup memory, walks k in order and stops at K (no `fma` against padding:
+  0 × inf gives NaN).
 - Operands may be strided or transposed views (`x.matmul(&w.t())` reads `w` in place). Broadcast batch
   dims are used in place when they collapse to one stride, and copied otherwise.
-- Dense matmul has no split-K; `simdgroup_matrix` is not part of T2. The only split-K is the pinned
-  segmentation of the quantised matmul family (next section).
+- Default dense matmul (`MatmulImpl::Exact`) has no split-K; `simdgroup_matrix` is not part of T2.
+  Opt-in `MatmulImpl::SplitK` (`--matmul split-k`) dispatches `Prim::SegMatmul` and `Prim::GatherSegMatmul`
+  (pinned `QSEG = 256` segments: [FP_CONTRACT_DENSE_SPLIT_K.md](../FP_CONTRACT_DENSE_SPLIT_K.md)). The
+  quantised matmul family keeps its own pinned segmentation.
 - Evidence: `tests/matmul.rs` and `tests/matvec.rs` (tile edges, M = 1..5, every dtype and weight
   layout, batches, K = 0, cancellation, NaN/inf/subnormals, order-sensitive inputs, fused epilogues;
   matvec rows == tiled rows). Mutants caught: k reversed in a tile; for matvec also k reversed in a

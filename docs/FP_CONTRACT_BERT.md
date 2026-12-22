@@ -40,7 +40,7 @@ Part of [FP_CONTRACT.md](FP_CONTRACT.md).
   - API: `BertModel::forward` / `forward_with_types` (unpooled `[T, D]`), `forward_batch(sequences, pad_id)` (unpooled `[B, T_max, D]` + lengths), `embed(tokens, pooling, normalize)`, `embed_truncated(.., dim, ..)`, and `embed_batch` (pooled `[B, D_out]`).
   - Ragged `forward_batch` / `embed_batch` apply an exact `F32` additive key-padding mask (`0.0` on valid keys, `-inf` on padded keys) and mask-aware pooling.
 
-- **Bit-exactness:** `0` ULP `GPU == CPU` across all layers, activations, pooling modes, dense/MLX-quantised SafeTensors, and GGUF weights of every type the loader accepts (`F32`, `F16`, `BF16` and the 22 block-quantised types of `gguf::SUPPORTED_QUANT`, `Q8_0` .. `MXFP4`; 2-D tensors only), which all run the shared GGUF matmul kernels (`tests/bert.rs` exercises `F32` and `IQ3_XXS` / `IQ3_S`); and `0` ULP between `F32` SafeTensors (with `GeluKind::Tanh`) and `F32` GGUF (separate Q/K/V and fused QKV alike).
+- **Bit-exactness:** `0` ULP `GPU == CPU` across all layers, activations, pooling modes, dense/MLX-quantised SafeTensors, and GGUF weights of every type the loader accepts (`F32`, `F16`, `BF16` and the 26 block-quantised types of `gguf::SUPPORTED_QUANT`, `Q8_0` .. `PTQ1_0`; 2-D tensors only), which all run the shared GGUF matmul kernels (`tests/bert.rs` exercises `F32` and `IQ3_XXS` / `IQ3_S`); and `0` ULP between `F32` SafeTensors (with `GeluKind::Tanh`) and `F32` GGUF (separate Q/K/V and fused QKV alike).
 
 ## 2. WordPiece Tokenizer (`tokenizer::wordpiece`, loaders in `wordpiece_load.rs`)
 

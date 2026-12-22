@@ -1,10 +1,17 @@
 # KV-cache compaction: measurements and plan
 
+> **Status (main `0db5743a`).** Single-sequence shrink (`KvCache::shrink_to_fit` / `shrink_to`) and
+> paged KV (`KV_BLOCK_SIZE` 256, `Prim::KvAttentionPaged`) have landed. The measurement log below
+> stays the M3 Ultra record at beae3b9. Shrink uses existing `take_rows`. This note does not claim
+> a dedicated gather kernel.
+
 Question: does rustymetal need llama.cpp-style KV-cache defragmentation ("compaction": moving the
 live rows forward so the free space is one contiguous region)? This note measures the current
 cache first and plans only what the measurements justify. Semantics live in
-[FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes"; code in `crates/rustymetal/src/kvcache.rs` and
-`kvcache/{estimate,checkpoint,shrink}.rs`.
+[fp-contract/kvcache.md](fp-contract/kvcache.md). Code: `crates/rustymetal/src/kvcache.rs`,
+`kvcache/shrink.rs` (`shrink_to_fit`, `shrink_to`), `kvcache/estimate.rs` (`shrink_estimate`,
+`shrink_peak_bytes`), `kvcache/pool.rs` (`KV_BLOCK_SIZE`, `PagedKvPool`), and
+`kvcache/checkpoint.rs`.
 
 ## Measurements
 
@@ -123,7 +130,7 @@ done with existing ops (`take_rows`), with no new kernel.**
 
 ## Operations
 
-### Recommended: `KvCache::shrink_to_fit()` (milestone 1)
+### Recommended: `KvCache::shrink_to_fit()` (milestones list item 2; shipped)
 
 **Semantics.** Each attention layer's K and V stores are replaced by stores of `keep` rows holding
 the same bits:
@@ -137,7 +144,7 @@ are dropped. Positions, the layout `(S, W, R)`, the length and the linear-attent
 unchanged. In full mode the row map is the identity; in window mode `keep ≤ S + R` rows are
 already where the map puts them.
 
-Contract statement (for FP_CONTRACT "KV cache modes", before code): *a shrink is pure bit
+Contract statement (landed in [fp-contract/kvcache.md](fp-contract/kvcache.md), "No-hole ring & capacity shrinking"; originally written for FP_CONTRACT "KV cache modes" before the code): *a shrink is pure bit
 movement of the stored rows `0 .. keep` of each layer; every later forward on a shrunk cache gives
 the bits it gives on the unshrunk cache.* This is stronger than T2 (GPU == CPU). It holds by
 construction: attention never reads a row it did not read before, and every row it reads has the
@@ -168,8 +175,9 @@ of live rows: about 36 × 2 × 0.132 ms = 10 ms.
 
 **Accounting.** Peak = the current stores + one layer's new K and V (`2 · Hkv · keep · row bytes`)
 + the index buffer, because the old stores of a committed layer are dropped before the next
-layer's copy. Add a `KvEstimate::shrink_peak_bytes` (or a `kvcache::shrink_estimate(dims, len,
-cap, cfg)`) and test it against the measured peak, as the growth test does. **The freed stores
+layer's copy. Shipped as `kvcache::shrink_estimate` / `shrink_peak_bytes` (not a method on
+`KvEstimate`), tested against the measured peak the way the growth test is. Plan text: add a
+`KvEstimate::shrink_peak_bytes` (or a `kvcache::shrink_estimate(dims, len, cap, cfg)`). **The freed stores
 must leave the process, not sit in the pool**: otherwise up to 4 GiB of the released bytes stay
 resident as idle pooled buffers. Either release them past the pool (a pool-bypass drop on
 `Storage`) or shrink the pool back to its size before the call. The return value counts only
@@ -243,7 +251,10 @@ measurement on prefill, and is not part of this plan.
 
 **Verdict: no new kernel.** `take_rows` (T2-tested in `tests/indexing.rs`, b16 and b32, with
 out-of-range indices giving canonical-NaN rows instead of out-of-bounds reads) expresses every copy
-this plan needs: a shrink, and later a defrag gather. It reaches 74% of the measured ceiling. One gap to close in milestone 2: that test covers f32, f16 and bf16 tables of finite values only. Add a U32 table (packed q8 rows), plus bf16 rows holding NaN payloads, subnormals and -0, so that "bit copy" is tested and not just assumed.
+this plan needs: a shrink, and later a defrag gather. It reaches 74% of the measured ceiling. The
+milestone-2 bit-copy gap (a U32 table of packed q8 rows, plus bf16 rows holding NaN payloads,
+subnormals and -0) is covered by `take_rows_preserves_raw_u32_and_bf16_bit_patterns` in
+`crates/rustymetal/tests/indexing.rs` (line 100). No dedicated gather kernel was added.
 
 If a later measurement (multi-sequence defrag, §"Multi-sequence") ever justifies a dedicated
 gather, the notes' sketch needs these changes to fit our conventions:
@@ -268,7 +279,8 @@ gather, the notes' sketch needs these changes to fit our conventions:
 ## Multi-sequence future (sketch; depends on plan E / continuous batching)
 
 Only with several sequences sharing one KV pool do holes appear (finished or evicted sequences).
-Sketch, to be reconciled with PLAN_NEXT E's paged design before any code:
+Sketch, written to be reconciled with PLAN_NEXT E before any code. The paged pool has since
+landed (milestone 5); a defrag pass has not:
 - **Slot map.** A pool of rows `[Hkv, slots, E]` per layer, an occupancy bitmap / free list, and
   per sequence a position → slot map (u32), either per row or per block of B rows. Paged blocks
   make defrag mostly unnecessary, because any free block serves any sequence.
@@ -290,13 +302,20 @@ Sketch, to be reconciled with PLAN_NEXT E's paged design before any code:
 
 ## Milestones
 
-1. **Contract text.** Add the shrink statement above to FP_CONTRACT "KV cache modes", and state
+1. **Contract text. Shipped.** The shrink statement and the no-hole ring are in
+   [fp-contract/kvcache.md](fp-contract/kvcache.md) ("No-hole ring & capacity shrinking"). The
+   property test is `ring_layout_has_no_holes_and_catches_mutations` in
+   `crates/rustymetal/tests/kvcache_shrink.rs` (an off-by-one map and an `R - 1` ring fail it).
+   Plan: add the shrink statement above to FP_CONTRACT "KV cache modes", and state
    explicitly that the single-sequence ring has no holes (§1). Test: a property test over random
    (S, W, C, len) that the map `j → row(j)` restricted to the live positions `max(0, len - R) ..
    len` plus the sinks is injective and covers rows `0 .. min(len, S + R)` with no unused row
    below that bound. Mutation checks: a map off by one (`(j - S + 1) mod R`) and a ring of `R - 1`
    rows must fail it.
-2. **`shrink_to_fit` / `shrink_to` (existing ops).** Tests:
+2. **`shrink_to_fit` / `shrink_to` (existing ops). Shipped** in `crates/rustymetal/src/kvcache/shrink.rs`
+   (`shrink_to_fit` calls `shrink_to(0)`; `shrink_to` clamps up to the live row count). Tests in
+   `crates/rustymetal/tests/kvcache_shrink.rs` (identity, memory and pool bypass, in-place writes,
+   rollback, hybrid, mutations). The plan's test list:
    - **identity:** for every mode (full, q8 full, window, q8 window, sinks) and both streams,
      prefill, shrink, then decode N steps (and a later chunked call): logits are bit-identical to
      the same run without the shrink. This includes the window-mode no-op after wrapping and a
@@ -318,12 +337,22 @@ Sketch, to be reconciled with PLAN_NEXT E's paged design before any code:
      stride taken as `keep` instead of `cap`; keeping `len - 1` rows; in window mode, shrinking a
      wrapped ring to `len mod R` rows; committing a view (caught by the in-place test); releasing
      the old stores into the pool (caught by the pool check).
-3. **Estimate.** `shrink_peak_bytes` in `kvcache::estimate` (or a separate function), with the
-   measured-peak test of milestone 2, and docs/inference.md "Memory" documenting shrink plus the
-   pool.
-4. **(Separate perf item, optional.)** The row-run fast path for `copy_into` / `copy_strided`:
-   bit-identical outputs for every existing copy test and the full model suite, plus measured
-   prefill and growth times. It is not part of compaction.
-5. **(After plan E.)** Multi-sequence slot map and defrag, gated by a measurement showing that
-   fragmentation of a paged pool actually blocks allocation. Exit test: N sequences, defragmented
-   mid-run, give logits bit-identical to each sequence run alone.
+3. **Estimate. Shipped.** `shrink_estimate` and `shrink_peak_bytes` are in
+   `crates/rustymetal/src/kvcache/estimate.rs` (`ShrinkEstimate` carries `peak_bytes`). The
+   measured-peak test is `shrink_memory_peak_estimate_and_pool_bypass` in
+   `crates/rustymetal/tests/kvcache_shrink.rs`. [inference.md](inference.md) "Memory" documents
+   shrink and the paged pool. Plan: `shrink_peak_bytes` in `kvcache::estimate` (or a separate
+   function), with the measured-peak test of milestone 2, and docs/inference.md "Memory"
+   documenting shrink plus the pool.
+4. **(Separate perf item, optional. Not shipped.)** The row-run fast path for `copy_into` /
+   `copy_strided`: bit-identical outputs for every existing copy test and the full model suite,
+   plus measured prefill and growth times. It is not part of compaction. `copy_into` and
+   `copy_strided` in `crates/kernels/src/msl/elementwise.metal` are still per-element copies.
+   No dedicated gather kernel.
+5. **(After plan E.) Paged KV shipped; defrag not claimed.** `KV_BLOCK_SIZE = 256` and
+   `PagedKvPool` are in `crates/rustymetal/src/kvcache/pool.rs`. `Prim::KvAttentionPaged` is in
+   `crates/rustymetal/src/array/prim.rs`. No defrag symbol was found under `kvcache/`, and this
+   note does not claim a dedicated gather kernel. The rest stays the gate: multi-sequence slot
+   map and defrag, only if a measurement shows that fragmentation of a paged pool actually
+   blocks allocation. Exit test: N sequences, defragmented mid-run, give logits bit-identical
+   to each sequence run alone.

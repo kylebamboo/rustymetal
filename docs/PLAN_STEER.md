@@ -1,6 +1,8 @@
 # Plan: Frozen Orthogonal Procrustes Rotation & Residual-Stream Steering PoC
 
-Status: **Planned** (not yet implemented; waiting for in-flight repo work to settle).
+> **Archived design record.** This is the original plan. v1 shipped (contract, reference procrustes, steer module, steer-poc, steer_data). The live contract is [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md); the live CLI is [CLI_STEER.md](CLI_STEER.md). The numerical plan below is the design record.
+
+Status: **Shipped** (v1). `ResidualSteer` and `steer::hook` are in `crates/rustymetal/src/steer.rs`; `ProcrustesMap` is in `steer/procrustes.rs`; `hidden_states_at` / `forward_tapped` are in `steer/tap.rs`. The model field and the two hook calls are in `crates/rustymetal/src/nn/model.rs` (`LlamaModel::hidden`), not the old monolithic `nn.rs`. The PoC is `examples/steer_poc/main.rs`.
 
 ## 1. Goal & Scope (v1)
 
@@ -20,12 +22,12 @@ Implement a minimal, bit-exact proof-of-concept for frozen orthogonal Procrustes
 1. **Zero new Metal kernels and zero new `Prim` variants in v1**
    - `x @ R.t()` already dispatches through `matvec1` / `matvec4` ($M \le 4$, sub-millisecond on M3 at $D = 4096$) or tiled `matmul` ($M > 4$), and `crates/rustymetal/src/fuse.rs` fuses trailing `Cast`/`Mul`/`Add`/`Sub` ops into `HeadKind::Matvec1`/`Matvec4`/`Matmul` epilogues.
    - Position-selective injection uses existing `Array::try_slice` + `try_write_slice` / `try_concatenate` (T2-verified and differentiable in `crates/rustymetal/src/grad.rs`).
-   - Consequences: T2 (GPU == CPU) and reverse-mode autodiff (for future regression fine-tuning) hold by construction; **0 lines** touched in `eval.rs` or `array.rs` (both under the `OVERSIZED` ratchet in `crates/policy/tests/size_caps.rs`); no new MSL kernels or `NodeEncoder` risk.
+   - Consequences: T2 (GPU == CPU) and reverse-mode autodiff (for future regression fine-tuning) hold by construction; no new MSL kernels or `NodeEncoder` risk. `eval.rs` and `array.rs` do not reference `steer`. `OVERSIZED` in `crates/policy/tests/size_caps.rs` is empty (`&[]`); those files are not on a ratchet, and a new file is not added to it.
 
 2. **Host-side pure-Rust `f64` Procrustes + SVD**
    - Follows the pattern of `reference::rope` and `reference::gguf_quant`. Apple GPUs lack `f64`, and fitting $R$ is an offline one-off step where `f64` preserves $\|U^\top U - I\|_F \sim 10^{-15}$.
    - Computing the fit in pure-Rust `f64` (IEEE `+ - * /` with no FMA, plus `sqrt_f64`, in pinned index order) guarantees **T0 cross-machine bit-identity**. Uploading the resulting `f32` arrays as constants guarantees **T2 GPU == CPU** inference.
-   - **Policy rule (`reference_math_goes_through_ops`)**: verified in `crates/policy/tests/policy.rs:159-177` — the check forbids only method calls (`.mul_add(`, `.sqrt()`, `.exp()`, `.ln()`, `.powf(`, `.powi(`, `.recip()`, `.round_ties_even()`) outside `ops.rs`, **not** raw `+ - * /` on `f64` (already used by `rope.rs`). Adding `pub fn sqrt_f64(a: f64) -> f64` in `crates/reference/src/ops.rs` satisfies the policy with no allowlist change (if the policy is ever tightened to flag raw `f64` operators, route Jacobi through `ops::{add,sub,mul,div}_f64` or add a documented host-only T0 allowlist entry).
+   - **Policy rule (`reference_math_goes_through_ops`)**: `fn reference_math_goes_through_ops` at `crates/policy/tests/policy.rs:321` — the check forbids only method calls (`.mul_add(`, `.sqrt()`, `.exp()`, `.ln()`, `.powf(`, `.powi(`, `.recip()`, `.round_ties_even()`) outside `ops.rs`, **not** raw `+ - * /` on `f64` (already used by `rope.rs`). `pub fn sqrt_f64(a: f64) -> f64` is in `crates/reference/src/ops.rs` (line 126) and satisfies the policy with no allowlist change (if the policy is ever tightened to flag raw `f64` operators, route Jacobi through `ops::{add,sub,mul,div}_f64` or add a documented host-only T0 allowlist entry).
 
 3. **Row-vector transpose convention (`[D_out, D_in]`, matching `Linear`)**
    - For row-vector clouds $X_c \in \mathbb{R}^{N \times D_x}$ and $Y_c \in \mathbb{R}^{N \times D_y}$, minimizing $\|X_c R^\top - Y_c\|_F^2$ forms $M = Y_c^\top X_c \in \mathbb{R}^{D_y \times D_x} = U \Sigma V^\top$ and sets $R = U V^\top \in \mathbb{R}^{D_y \times D_x}$.
@@ -44,13 +46,13 @@ Implement a minimal, bit-exact proof-of-concept for frozen orthogonal Procrustes
 6. **Cross-model tokenizer alignment**
    - Tokenize donor and recipient prompts independently with their own tokenizers and pair at explicit token positions (default: each prompt's last token), never blind index-by-index alignment.
 
-7. **File-size discipline (`docs/FILE_SIZES.md`) & `nn.rs` hard byte cap**
-   - All new files stay well under the target (600 lines / 25 KB for source; 50 KB for docs).
-   - **`crates/rustymetal/src/nn.rs` is at ~44,782 / 45,000 bytes (~200 bytes remaining)**: move `hidden_states_at`, `forward_tapped`, and the hook body into `crates/rustymetal/src/steer.rs` (`impl LlamaModel` or free functions). `nn.rs` receives **only**:
-     1. the field `pub steer: Option<crate::steer::ResidualSteer>` (initialized `None`),
-     2. a one-line hook call after the attention-arm MLP residual add, and
-     3. a one-line hook call **before** the `continue;` in the `Mixer::Linear` arm (`nn.rs:788-797`).
-     If in-flight edits push `nn.rs` past the cap even with those 3 lines, split `nn.rs` per `docs/FILE_SIZES.md` item 14 in a separate moves-only commit first.
+7. **File-size discipline (`docs/FILE_SIZES.md`) & the old `nn.rs` byte cap**
+   - All new files stay under the source target (600 lines / 25 KB). Docs have no policy cap; 25 KB is advice (`docs/FILE_SIZES.md`).
+   - The plan was written when monolithic `crates/rustymetal/src/nn.rs` sat within a few hundred bytes of 45,000, so the hook body was not to grow that file. That split has landed (`docs/FILE_SIZES.md` item 14): `nn.rs` is the module root and `LlamaModel` is `nn/model.rs`. The live hook is not `nn.rs:788-797`:
+     1. the field `pub steer: Option<steer::ResidualSteer>` on `LlamaModel` (`nn/model.rs:36`, initialized `None` at line 362),
+     2. `steer::hook` after the attention-arm MLP residual add (`nn/model.rs:613`), and
+     3. `steer::hook` **before** `continue;` in the `Mixer::Linear` arm (`nn/model.rs:561-562`).
+     `hidden_states_at` and `forward_tapped` are `impl LlamaModel` in `crates/rustymetal/src/steer/tap.rs` (lines 62 and 103). `OVERSIZED` is empty; do not put a new file on it.
 
 ---
 
@@ -122,6 +124,7 @@ Write `docs/FP_CONTRACT_STEER.md` **before** any implementation commit (followin
 - `random_orthogonal(rows: usize, cols: usize, seed: u64) -> Vec<f64>`: deterministic host `f64` semi-orthogonal matrix via `reference::random` Philox + pinned Householder QR (for matched random controls).
 
 ### 4.3 `crates/rustymetal/src/steer.rs`
+The module root is still `steer.rs` (`ResidualSteer` at line 104, `steer::hook` at line 396). `ProcrustesMap` is `steer/procrustes.rs` (line 119, re-exported). The list below is the v1 design record; the file has since grown past it.
 - `ProcrustesMap` holding `f32` `Array`s on target `Device` (dense `R [D_out, D_in]` or factored `U [D_out, r]`, `V [D_in, r]`, optional `mu_x [D_in]` / `mu_y [D_out]`, `scale: f32`, optional `FitAudit` metadata).
 - **Constructors** (decoupling runtime steering from how $R$ was produced):
   - `ProcrustesMap::from_fit(&ProcrustesFit, Device) -> Result<Self>`
@@ -143,18 +146,18 @@ Write `docs/FP_CONTRACT_STEER.md` **before** any implementation commit (followin
 - `ResidualSteer { layer: usize, position: PositionTarget, op: SteerOp }`:
   - `apply_to_block(&self, layer: usize, x: &Array, offset: usize) -> Result<Array>`: returns `x.clone()` immediately (zero slice/write/graph nodes) if `layer != self.layer`, `alpha == 0.0`, or no position in `offset..offset + t` matches; slices & writes back only affected positions (`T == 1` has zero slice/copy overhead).
 
-### 4.4 `crates/rustymetal/src/nn.rs` (3-line hook only) + `LlamaModel` helpers in `steer.rs`
-- Keep `crates/rustymetal/src/nn.rs` under its 45,000-byte hard cap (~200 bytes headroom):
-  - Add `pub steer: Option<crate::steer::ResidualSteer>` on `LlamaModel` (initialized `None`, mirroring `adapter` and `attn_impl`).
-  - Add a one-line hook call after the MLP residual add in the `Mixer::Attention` arm.
-  - Add a one-line hook call **before** `continue;` in the `Mixer::Linear` arm (`nn.rs:788-797`).
-- Place `LlamaModel::hidden_states_at`, `LlamaModel::forward_tapped`, and the hook helper body in `crates/rustymetal/src/steer.rs` (as `impl LlamaModel` or free functions):
+### 4.4 `nn/model.rs` hook + `LlamaModel` helpers in `steer/tap.rs`
+Landed. `nn.rs` is no longer the 45,000-byte monolith this section was written against (`docs/FILE_SIZES.md` item 14). The three additions are in `crates/rustymetal/src/nn/model.rs`:
+  - `pub steer: Option<steer::ResidualSteer>` on `LlamaModel` (`model.rs:36`, initialized `None` at line 362, mirroring `adapter` and `attn_impl`).
+  - `steer::hook` after the MLP residual add in the `Mixer::Attention` arm (`model.rs:613`).
+  - `steer::hook` **before** `continue;` in the `Mixer::Linear` arm (`model.rs:561-562`).
+- `LlamaModel::hidden_states_at` and `LlamaModel::forward_tapped` are `impl LlamaModel` in `crates/rustymetal/src/steer/tap.rs` (lines 62 and 103). `steer::hook` is in `steer.rs` (line 396). Design of those helpers:
   - `LlamaModel::hidden_states_at(&self, tokens: &[u32], layers: &[usize]) -> Result<Vec<Array>>`: cacheless activation collection with early exit at `max(layers)` so remaining layers and `lm_head` are skipped. Document explicitly in both `docs/FP_CONTRACT_STEER.md` and rustdoc that the tapped tensor for block `i` is the **post-block residual immediately after block `i`'s MLP add, before block `i+1`'s pre-norm and before the model's final RMSNorm** (even when `i == num_layers - 1`), matching the exact tensor seen by `ResidualSteer::apply_to_block` during a normal forward pass.
   - `LlamaModel::forward_tapped(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool, tap_layer: usize) -> Result<(Array, Array)>` (returning `(logits, tapped_residual)` after steering at `tap_layer`, powering the two-point `--verify-cpu` check).
 
 ---
 
-## 5. Tests & Mutation Checks (`crates/rustymetal/tests/steer.rs` + `procrustes.rs`)
+## 5. Tests & Mutation Checks (`crates/rustymetal/tests/steer/` + `crates/reference/src/procrustes/tests.rs`)
 
 - **Host Procrustes & SVD unit tests**:
   - Exact recovery of known rotations ($D_x = D_y$ with $\det = +1$ and reflected $\det = -1$, rectangular $D_x < D_y$ and $D_x > D_y$, rank-deficient $N < D$ subspace mode).
@@ -180,8 +183,8 @@ Write `docs/FP_CONTRACT_STEER.md` **before** any implementation commit (followin
 ## 6. PoC Experiment Driver (`crates/rustymetal/examples/steer_poc/main.rs`)
 
 Matches `examples/generate.rs`'s zero-dependency CLI style (unified directory/`.gguf` loader, hand-rolled flag parser) and embeds committed starter data files via `include_str!`:
-- `crates/rustymetal/examples/steer_data/calib.txt` (~100–120 diverse completion stems, disjoint from eval; no trailing spaces on prompt lines)
-- `crates/rustymetal/examples/steer_data/eval.tsv` (~20 held-out factual swap pairs: `donor_prompt\trecip_prompt\texpected_donor_next\texpected_recip_next`; no trailing spaces on prompt or expected-token fields so the built-in set triggers zero BPE trailing-space warnings)
+- `crates/rustymetal/examples/steer_data/calib.txt` (plan band ~100–120 stems). Committed file: 162 lines, all non-empty — two leading `#` comments and 160 prompt lines; no trailing spaces on prompt lines; disjoint from eval.
+- `crates/rustymetal/examples/steer_data/eval.tsv` (plan band ~20 pairs). Committed file: 25 lines, all non-empty — one `#` header and 24 rows of `donor_prompt\trecip_prompt\texpected_donor_next\texpected_recip_next`; no trailing spaces on prompt or expected-token fields so the built-in set triggers zero BPE trailing-space warnings.
 - Both paths listed in `--help`, so the example runs out of the box from any working directory.
 
 ### 6.1 Three Modes (Single Code Path)
@@ -237,15 +240,15 @@ Documented in `docs/FP_CONTRACT_STEER.md`, not part of v1:
   - Matrix exponential ($\exp(A)$) is deferred unless global geodesic interpolation on $\mathrm{SO}(r)$ is empirically needed.
 - **Randomized SVD** (if $N$ grows into the thousands or for multi-checkpoint Platonic centroids):
   - Opt-in behind a `ProcrustesConfig` flag: fixed-seed Philox Rademacher ($\pm 1$) test matrix $\Omega$ (zero transcendentals, T0) + pinned Householder QR power iterations + the same pinned one-sided Jacobi on the small core, reporting sketch error alongside captured variance.
-  - Because `ProcrustesMap` consumes only validated dense `R` or factored `(U, V)`, neither Phase 2 option requires changing the runtime steering path, `nn.rs`, or safetensors format.
+  - Because `ProcrustesMap` consumes only validated dense `R` or factored `(U, V)`, neither Phase 2 option requires changing the runtime steering path, the `nn/model.rs` hook, or the safetensors format.
 
 ---
 
-## 8. Execution & Commit Sequence (Once Repo Is Clean)
+## 8. Execution & Commit Sequence (landed)
 
-Before writing any code, re-check `git status`, `crates/rustymetal/src/nn.rs` line count, and `OVERSIZED` in `crates/policy/tests/size_caps.rs`. Run `make check` (`lint` + `policy` + release & debug tests) after every commit:
+The four deliverables are in the tree. This is no longer a "before writing any code" checklist. `OVERSIZED` in `crates/policy/tests/size_caps.rs` is `&[]`. The model hook is `nn/model.rs`, not a line-count check of a monolithic `nn.rs`.
 
-1. **Commit 1**: `docs/FP_CONTRACT_STEER.md` (normative contract + Phase 2 notes).
-2. **Commit 2**: `crates/reference/src/ops.rs` (`sqrt_f64`) + `crates/reference/src/procrustes.rs` (QR + pinned one-sided Jacobi SVD, `random_orthogonal`, unit tests + mutation checks).
-3. **Commit 3**: `crates/rustymetal/src/steer.rs` (`ProcrustesMap` + centralized validator + safetensors save/load + `ResidualSteer`), minimal `crates/rustymetal/src/nn.rs` hooks, and `crates/rustymetal/tests/steer.rs` (T2 GPU == CPU, fused == unfused, chunked == one-shot, autodiff T3, mutation checks, `#[ignore]` real-model test).
-4. **Commit 4**: `crates/rustymetal/examples/steer_data/{calib.txt,eval.tsv}` + `crates/rustymetal/examples/steer_poc/main.rs`.
+1. **Commit 1** (present): `docs/FP_CONTRACT_STEER.md` (normative contract + Phase 2 notes).
+2. **Commit 2** (present): `crates/reference/src/ops.rs` (`sqrt_f64`, line 126) + `crates/reference/src/procrustes.rs` (QR + pinned one-sided Jacobi SVD, `random_orthogonal`; tests in `procrustes/tests.rs`).
+3. **Commit 3** (present): `crates/rustymetal/src/steer.rs` (`ResidualSteer`, `steer::hook`) and `steer/procrustes.rs` (`ProcrustesMap`, validator, safetensors save/load), hooks in `nn/model.rs`, and `crates/rustymetal/tests/steer/` (`main.rs`, `core.rs`, `models.rs`, `mutations.rs`) rather than a single `tests/steer.rs`.
+4. **Commit 4** (present): `crates/rustymetal/examples/steer_data/{calib.txt,eval.tsv}` + `crates/rustymetal/examples/steer_poc/main.rs` (flag parsing is `steer_poc/args.rs`).

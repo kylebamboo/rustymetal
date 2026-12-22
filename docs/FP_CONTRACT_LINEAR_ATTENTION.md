@@ -7,7 +7,7 @@ The Qwen3.5 hybrid decoder (sources and the HF comparison: [LINEAR_ATTENTION.md]
 Notation: `R(x)` = store-then-load in the activation dtype dt; `+ − · / fma rsqrt` are `reference::ops`;
 `exp`, `log` the owned `exp_f32`/`log_f32`; `neg` the sign-bit flip. Everything except the recurrence is a
 graph of contracted ops (so GPU == CPU by construction, and fusion never changes it); the recurrence is one
-primitive, `Prim::GatedDeltaRule`.
+primitive, `Prim::GatedDeltaRule` (`gdr_f32_eN` for `T > 1`, `gdr_t1_f32_eN` for `T == 1`, `gdr_kda_f32_eN` for 4-D KDA alpha).
 
 Shared definitions (f32, each op rounded once):
 - `silu(x) = x / (1 + exp(neg(x)))` (the SwiGLU gate's definition); `sigmoid(x) = 1 / (1 + exp(neg(x)))`.
@@ -80,10 +80,9 @@ input: an exhaustive bit comparison of the state update and the outputs, plus mu
 the comparison catches order changes. "Close" is not acceptable. A path with different bits is a contract
 change: a new pinned definition, written here first, and an explicit opt-in (as flash attention is), never the
 default. Guard: `crates/policy` (`gated_delta_rule_has_one_schedule`) fails if `linear_attention.metal` gains a
-second kernel.
+second kernel. The `T == 1` and batched kernels in `gdn_decode.metal` are same-bits specializations of this column recurrence; `gdr_kda_f32` is the channel-wise KDA recurrence (`reference::linear_attention::kda_column`), also 0-ULP. None of them is a different-bits schedule.
 
-**Kernel** (`gdr_f32_eN`, N = ceil(Dk/32) state elements per lane, Dk ≤ 256): one simdgroup per (b, h, j),
-4 simdgroups per threadgroup (columns j..j+3 of one head). Each lane keeps its N state elements in registers
+**Kernel.** Bulk `gdr_f32_eN` (`T > 1`, scalar alpha; `linear_attention.metal`; N = ceil(Dk/32) state elements per lane, Dk ≤ 256) packs `RX_GDR_CPS = 4` value columns per simdgroup and 4 simdgroups per threadgroup (16 columns of one head). `T == 1` dispatches `gdr_t1_f32_eN` in `gdn_decode.metal` (one column per simdgroup, 4 per threadgroup). 4-D KDA alpha dispatches `gdr_kda_f32_eN` in that same file, also one column per simdgroup. Single-token fused GDN (`linear/fused_t1.rs`) is `gdn_pre_t1` + `gdr_t1_f32` + `gdn_post_norm_t1`. Ragged batched decode (`linear/batch_t1.rs`, `gdn_decode.metal`) is `gdn_pre_batch_t1` / `gdn_conv_shift_batch` and `gdr_t1_batch_f32_eN` (one column per simdgroup, `RX_GDR_COLS = 4` per threadgroup). `policy::gated_delta_rule_has_one_schedule` still requires `linear_attention.metal` to instantiate only `gdr_f32`; the T = 1, KDA, and batch kernels live in `gdn_decode.metal`. On the bulk kernel each lane keeps its N state elements in registers
 for all T steps, loads its N values of q̂ and k̂ per step (issued one token ahead: the same loads, earlier),
 and runs steps 1-5 with the shared butterfly (`rx_butterfly_sum`). Output buffer: `[S (B·Hv·Dv·Dk) | y (B·T·Hv·Dv)]`, f32. **Never in place:** every
 call writes a new buffer, on both streams. A failed evaluation leaves its nodes pending and evaluating again

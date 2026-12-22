@@ -64,6 +64,9 @@ configured and post-`output_gate` split when `a.output_gate` is true). On Gemma 
      Aligning `key_offset` to `256` (`RX_TG`) preserves `(j - key_offset) % 256 == j % 256` in
      `softmax_rows` (`norm.metal:19-28`), guaranteeing **0-ULP** bit identity with the full
      `[0, T)` softmax reduction tree (`docs/FP_CONTRACT_GEMMA4.md` §2.3.5).
+     The mask is `steer/probes.rs` `compute_key_window` (`p_min.saturating_sub(window - 1) & !255`);
+     nothing under `wsp/` computes `key_offset`. That `& !255` is this softmax-lane congruence.
+     No comment next to the mask states a `MatmulImpl::Exact` K-tile rule.
    - If `window == 0` (global causal attention): `key_offset = 0`.
    - `T_k = k_end - key_offset`; slice `k_sub = k[:, :, key_offset..k_end, :]`.
 2. **Per-layer byte cap (`ATTN_PROBE_MAX_BYTES`):** Before executing any layer, verify
@@ -82,7 +85,9 @@ configured and post-`output_gate` split when `a.output_gate` is true). On Gemma 
    `dt`; masked entries are exact `+0.0`), reshaped to `weights: [H, Q, T_k]`.
 7. **Equivalence:** `p.try_matmul(&v5_sub)?` (where `v_sub = v[:, :, key_offset..k_end, :]`) is
    **0-ULP** bit-identical to `AttnImpl::Exact.attend(&q, &k, &v, scale, mask)` sliced at
-   `query_positions` on finite `v`.
+   `query_positions` on finite `v` (`tests/wsp_probes`: `weights @ v_sub` versus that attend).
+   The sources do not state a further modulo for all-`-0.0` `V` columns, and they do not state
+   that `& !255` preserves `MatmulImpl::Exact` K-tile divisibility.
 
 ### 2.2 Hybrid `Mixer::Linear` & Early Exit
 
@@ -174,32 +179,44 @@ platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_
 `reference::ops::sqrt_f64`, and fixed ascending index accumulation:
 
 - **`log_softmax_t0` / `kl_divergence_logits_t0`:**
-  1. Reject empty, mismatched-length, or non-finite logit slices (`Error::InvalidArgument`).
-  2. `max_v = max_i f64::from(xs[i])` in ascending `i`; `sum_exp = sum_i exp_f64(f64::from(xs[i]) - max_v)`;
-     `lse = max_v + ln_f64(sum_exp)`; `lp[i] = f64::from(xs[i]) - lse`.
-  3. Accumulate `kl += p * (lp[i] - lq[i])` in ascending `i` where `p = exp_f64(lp[i])` and
+  1. `kl_divergence_logits_t0(baseline, edited)` is `KL(P_baseline || Q_edited)`: `P = softmax(baseline)`
+     from the **first** argument and `Q = softmax(edited)` from the **second**. Swapping the slices
+     is a different divergence and is not this guard (`guards.rs`).
+  2. Reject empty, mismatched-length, or non-finite logit slices (`Error::InvalidArgument`).
+  3. `max_v = max_i f64::from(xs[i])` in ascending `i`; `sum_exp = sum_i exp_f64(f64::from(xs[i]) - max_v)`;
+     `lse = max_v + ln_f64(sum_exp)`; `lp[i] = f64::from(xs[i]) - lse` (and the same for `lq` on `edited`).
+  4. Accumulate `kl += p * (lp[i] - lq[i])` in ascending `i` where `p = exp_f64(lp[i])` and
      `p > 0.0`. Clamp negative round-off (`if kl < 0.0 { 0.0 } else { kl }`).
 - **`ppl_from_mean_nll_t0` / `check_ppl_guard_t0`:** `ppl = exp_f64(mean_nll)` (must be finite and
   `> 0.0`); `rel_change = (edited_ppl - base_ppl) / base_ppl <= max_rel_change`.
 - **`base_nll_drift_t0` / `base_nll_drift_from_slices_t0`:** ascending mean in `f64`,
   `dd_nll = (edited_late_nll - edited_early_nll) - (base_late_nll - base_early_nll) <= max_nll_drift`.
 - **`moe_router_drift_t0`:**
-  - `normalize_sparse_into`: reject non-finite weights, map `|f64::from(w)|`, canonical ascending
-    `(expert_id, weight.to_bits())` sort, merge duplicate `expert_id`s in ascending order, L1
-    renormalize by `mass = sum(val)` (reject `mass <= 0.0 || !mass.is_finite()`).
+  - `normalize_sparse_into` (current bits, not a stricter reading): reject non-finite weights only.
+    Every finite weight is stored as `f64::from(w).abs()`. A negative router weight is silently
+    absolutized; the function does **not** refuse `w < 0`. Entries with `val == 0.0` are **not**
+    stripped before the Jaccard support: a zero stays in the buffer, survives the duplicate merge,
+    and counts in `union_count` / `inter_count`. Then canonical ascending `(expert_id, weight.to_bits())`
+    sort, merge duplicate `expert_id`s by summing in ascending order, and L1-renormalize by
+    `mass = sum(val)` (reject `mass <= 0.0 || !mass.is_finite()`). This is weaker than a
+    refuse-on-negative / strip-zeros reading: a reimplementation must copy `abs()` and retain `0.0`
+    to match today's bits.
   - Merge-walk `S_base U S_new` in ascending `expert_id` order accumulating per-token Jaccard
     `inter / union`, `TV = 0.5 * sum(|p - q|)`, and `D_JS = 0.5 * sum(kl_term_nats(p, m) + kl_term_nats(q, m))`
     where `m = 0.5 * (p + q)` and `kl_term_nats(p, m)` returns `p * ln_f64(p / m)` iff
     `p > 0.0 && m > 0.0 && (p / m) >= f64::MIN_POSITIVE`, else `0.0`.
-  - Mean over `N` tokens multiplies by `1.0_f64 / (N as f64)`; `RouterDriftStats::js_distance_nats()`
-    returns `sqrt_f64(mean_d_js_nats)` when `> 0.0`, else `0.0`.
+  - Mean over `N` tokens multiplies by `1.0_f64 / (N as f64)`. `mean_d_js_nats` is that mean of
+    `D_JS` and is in nats. `RouterDriftStats::js_distance_nats()` returns `sqrt_f64(mean_d_js_nats)`
+    when `mean_d_js_nats > 0.0`, else `0.0`, so its unit is sqrt(nats), not nats, despite the name.
 - **Pinned default thresholds & operators:**
   - `DEFAULT_MAX_KL = 0.08` (`<=`)
   - `DEFAULT_MAX_PPL_REL_CHANGE = 0.01` (`<=`)
   - `DEFAULT_MAX_NLL_DRIFT = 0.35` nats (`<=`)
   - `DEFAULT_MIN_ROUTER_JACCARD = 0.80` (`>=`)
   - `DEFAULT_MAX_ROUTER_TV = 0.10` (`<=`)
-  - `DEFAULT_MAX_ROUTER_D_JS_NATS = 0.015` nats (`<=`)
+  - `DEFAULT_MAX_ROUTER_D_JS_NATS = 0.015` gates `mean_d_js_nats` (`<=`), the divergence in nats
+    (`passes_default_guard` / `passes`). It does **not** gate `js_distance_nats()`. Comparing that
+    square root to `0.015` does not match the guard.
 
 ## 7. Verification & Test Suite
 
@@ -214,6 +231,31 @@ Locked by `crates/rustymetal/tests/wsp_probes/` and `crates/rustymetal/tests/wsp
   `pre_mlp_states_at` (`h_mlp` vs `u`) & `Gemma4MoeBranch::route_tokens`; fail-closed refusal matrix.
 
 ## 8. `WeightEditSession`, `EditOp`s & T0 Locators
+
+`WeightEditSession::verify_model` calls `check_wsp_supported` (`mutate.rs`) and then
+`ModelFingerprint::matches`. `check_wsp_supported` returns `Ok` when none of the refusals below
+fire. It does not itself inspect dtypes or `Experts` variants.
+
+- `Error::Unsupported` if `model.adapter` is set (LoRA/IA³), `model.steer` is set (`ResidualSteer`),
+  or `model.is_f32_residual()` (`--f32-residual`).
+- `Error::Unsupported` naming the architecture, in this order: `nemotron_h` (Nemotron-H),
+  `deepseek2` (DeepSeek2), `glm5` (GLM-5), `nanbeige` (Nanbeige), `qwen4` (Qwen4),
+  `inkling2` (Inkling 2), `muse` (Muse), `gpt_oss` (gpt-oss), `llama4` (Llama 4).
+- `Error::Unsupported` when `model.gemma4` is set and `Gemma4Config::has_ple_or_kv_sharing`
+  (`hidden_size_per_layer_input > 0` or `num_kv_shared_layers > 0`):
+  `"Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)"`.
+
+`ModelFingerprint` stores process-local `NodeIds` (`Weak::ptr_eq` on the collected weight nodes),
+`num_layers`, `hidden_size`, and `is_gemma4`. The nodes are each layer's attention `o` `Linear::Dense`
+weight, dense `down` `Linear::Dense` weight, MoE `down` `Experts::Dense` weight and shared-expert
+`down` `Linear::Dense` weight when present, plus Gemma 4 `down_exps` `Experts::Dense` and
+`down_exps_scale` when present. `matches` requires all four fields. A mismatch is
+`Error::InvalidArgument` (`"WeightEditSession model fingerprint mismatch ..."`).
+
+`check_exclusivity` (before any in-place write) requires a float dtype, row-major layout,
+`w.ref_count() == 1`, and `State::Ready` storage. It walks `base_arrays` plus Gemma 4 `zc_raw` on
+`post_attn_norm`, `post_ffn_norm`, and (when present) `pre_ffw_norm_2`, `post_ffw_norm_1`, and
+`post_ffw_norm_2`, and refuses unless `Arc::strong_count(storage) == internal_refs + 1`.
 
 ### 8.1 T0 Host `f64` Vector Primitives & Two-Pass MGS Basis (`wsp::ops`, `wsp::session`)
 
@@ -236,9 +278,12 @@ fixed ascending index order:
   `project_candidate`, `commit_direction`):**
   - Reject out-of-range `layer`, non-finite or zero `d_raw`, and any `d_raw.len()` mismatch against
     existing protected or committed basis vectors at `layer` (`Error::InvalidArgument`).
-  - Run two sequential passes (`_pass in 0..2`) over `protected_ffn_basis[layer]` (followed by
-    `committed_basis[(layer, target)]` in `project_candidate`): for each basis vector `b`, compute
-    `c = dot_f64(&v, b)` and update `v[i] = R_f64(v[i] - R_f64(c * b[i]))` in ascending `i`.
+  - Copy `v = d_raw.to_vec()` **once** before the loop. Two passes (`_pass in 0..2`) then update
+    that same `v`. Pass 2 does **not** reload `d_raw`. Inside each pass, `project_candidate`
+    subtracts protected basis `P` at `layer` and then committed basis `C` at `(layer, target)`
+    (`(P then C)` per pass). `seed_protected_ffn_direction` runs the same two passes over `P` only.
+    For each basis vector `b`, `c = dot_f64(&v, b)` and `v[i] = R_f64(v[i] - R_f64(c * b[i]))`
+    in ascending `i`.
   - Compute `perp_norm = norm_f64(&v)` and `ratio = R_f64(perp_norm / raw_norm)`; reject
     `!ratio.is_finite() || ratio < collinearity_floor` (`DEFAULT_COLLINEARITY_FLOOR = 0.15`), else
     normalize `v[i] = R_f64(v[i] / perp_norm)`.
@@ -259,6 +304,10 @@ fixed ascending index order:
     `g[i] = R_f64(f64::from(post_ffn_norm.w[i]) * f64::from(post_ffw_norm_2.w[i]))`
 - Multiply `pulled[i] = R_f64(d_res[i] * g[i])` in `f64` and normalize in `f64`:
   `d_eff = normalize_f64(&pulled)`.
+- That product is the whole Gemma 4 pullback. `effective_dir_f64` does not read a pre-norm
+  activation and does not project onto an RMSNorm tangent hyperplane. `normalize_f64` refuses a
+  zero or non-finite `pulled` (`Error::InvalidArgument`, `"direction vector must be finite and non-zero"`),
+  including a direction whose only non-zero entries sit on zero gain.
 - T0 locators consume `d_eff: Vec<f64>` directly. Column projection edits (`ProjectColumns`,
   `ProjectExpertColumns`) widen `dir_f32` via `f64::from`, compute `d_eff` in `f64`, and perform a
   **single `x as f32` (RNE) cast** (`u_hat[i] = d_eff[i] as f32`) before host `f32` column updates.
@@ -346,9 +395,19 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
        otherwise (`n_new == 0.0` or either norm non-finite) **silently skip rescaling** and store
        `out` directly.
   - **`ScaleColumns` / `ScaleAttentionHead` / `ScaleExpertColumns` (`scale != 1.0`):**
-    `out[r] = mul(w[r], scale)` for `r in 0..rows`, then `Dtype::store`. Uniform scaling across all
-    `in_features` columns with `scale != 1.0` on post-normed Gemma 4 matrices is refused with
-    `Error::InvalidArgument`.
+    `out[r] = mul(w[r], scale)` for `r in 0..rows`, then `Dtype::store`. The uniform-scaling
+    refusal is **one `EditOp`**: it does not union columns or scales across earlier `apply` calls
+    or snapshot frames.
+    - `ScaleColumns`: if `model.gemma4.is_some()`, `cols.len() == in_features`, and `scale != 1.0`,
+      refuse (`"uniform scaling across all columns on post-normed Gemma 4 matrix cancels in RMSNorm"`).
+      Any `ColumnTarget`. A proper subset of columns is not this check.
+    - `ScaleAttentionHead`: the same `cols.len() == in_features` test on that one head's span
+      `[head * head_dim, (head + 1) * head_dim)`, with its own message
+      (`"uniform scaling across all attention heads on post-normed Gemma 4 matrix cancels in RMSNorm"`).
+      It fires only when that single head covers all of `o_proj`, not when several head ops together do.
+    - `ScaleExpertColumns`: only `ExpertTarget::Gemma4MoeDown` (not `MoeDown`), and only when that
+      op's `cols` are every `in_features` of that one expert and `scale != 1.0`
+      (`"uniform scaling across all columns on post-normed Gemma 4 expert matrix cancels in RMSNorm"`).
   - **`AddRank1` (`alpha != 0.0`):** for each `cols[idx]`, `av = mul(alpha, v_f32[idx])`, then
     `out[r] = add(w[r], mul(u_f32[r], av))` for `r in 0..rows`, then `Dtype::store`.
   - **`ScaleExpertScalar` & `ScaleExpertScalarsBatch` (`Gemma4DownExpsScale`, `F32 [E]`):**
@@ -356,11 +415,12 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
       `saved_scalars` and computes
       `next_bits = if m == 1.0 { prev_bits } else { mul(f32::from_bits(prev_bits), m).to_bits() }`
       (subnormals survive `m == 1.0` as raw bits and flush under DAZ/FTZ for any `m != 1.0`).
-    - **Per-op uniform-scaling guard:** folds duplicate experts within the op via
-      `entry = mul(entry, m)` starting from `1.0_f32`; if `per_expert.len() == num_e`,
+    - **Per-op uniform-scaling guard (this `multipliers` list only):** folds duplicate experts
+      within the op via `entry = mul(entry, m)` starting from `1.0_f32`; if `per_expert.len() == num_e`,
       `(first - 1.0_f32).abs() > 1e-7`, and all entries satisfy `(v - first).abs() <= 1e-6`
       (per-op absolute tolerance), refuses with `Error::InvalidArgument` because `post_ffw_norm_2`
-      cancels uniform expert scaling.
+      cancels uniform expert scaling. Earlier `apply` calls are not consulted.
+      `ScaleExpertScalar` passes a one-pair list, so `per_expert.len() == num_e` only when `num_e == 1`.
 - **In-place `copy_into_b{16,32}` scatter & atomic `rollback()`:**
   - Mutations stage only touched slices and dispatch `copy_into_b16` / `copy_into_b32` in one
     synchronous command buffer (`commit_and_wait`), preserving **0-ULP GPU == CPU** coherence on
@@ -369,3 +429,49 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
     distinct `TargetKey` in `saved_cols` and **every** distinct `layer` in `saved_scalars` *before*
     writing any bytes or popping `self.frames`, then restores earliest pre-frame raw bits in LIFO
     order with zero arithmetic / zero `R_dt`.
+
+### 8.5 Nested Snapshots and `edits.json` Schema 2 (`wsp::session`, `wsp::report`)
+
+`snapshot` pushes one `SnapshotFrame` whose `applied_len_before` is `applied.len()` at that moment
+(`applied` and `applied_ops` stay index-aligned: `apply` pushes both). `commit` pops the top frame
+and returns `false` when none is open. If a parent frame is still open, column backups merge only
+when `(TargetKey, col)` is new to the parent (the parent's first raw bits stay); `saved_scalars`,
+protected-direction pushes, committed-direction pushes, and `unique_edited_added` are appended.
+If no parent is open, those backups are dropped and the edits remain. `rollback` of a frame
+truncates **both** `applied` and `applied_ops` to that frame's `applied_len_before`. An outer
+rollback therefore drops log entries from a nested frame that was already `commit`ted, because
+the parent's `applied_len_before` was captured before the inner edits. Scalar restore walks
+`saved_scalars` in reverse and `BTreeMap::insert`s `(layer, expert)`, so the earliest bits in the
+vec win after a nested append.
+
+`edits_json` writes `schema_version` `2` (a JSON integer). `parse_edits_json_v2` reads
+`schema_version` from the root, otherwise from `session.schema_version`, and reads `ops` the same
+way (root, otherwise `session.ops`). Version `1` is `Error::Unsupported`
+(`"edits.json schema_version 1 has no ordered ops log; re-export with schema_version 2"`). A missing
+version is that same v1 error when `targets`, `applied`, or `session` is present, and
+`Error::InvalidArgument` (`"edits.json: missing field schema_version"`) otherwise. Any other
+version is `Error::Unsupported`. The serializer defines
+**no** packed flag-bit constants and no bit shifts. `ops[]` stores raw `f32::to_bits` payloads as
+JSON integers; `applied[]` is a summary and is not the replay source.
+
+- **`applied[]`** (from `AppliedEdit`, one object per `apply`): `op_kind`, `layer`, `target_kind`,
+  `gguf_tensor_name`, `expert` when `TargetKey::expert()` is `Some`, `cols`, and `scalar`.
+  `scalar` is `Json::from_f64(f64::from(f32))` (JSON `null` when `from_f64` fails). It is not a
+  `u32` bit pattern. For `ScaleExpertScalar` / `ScaleExpertScalarsBatch`, that summary `scalar` is
+  only `multipliers[0].1`, and `cols` are the expert ids written (`BTreeMap` key order), not the
+  full multiplier list.
+- **`ops[]`** (zip of `applied` with `applied_ops`, replayed by `f32::from_bits` on each `u32`):
+  every entry has `op_kind`, `layer`, `target_kind`, `safetensors_tensor_name`, `gguf_tensor_name`,
+  and `cols`. Float fields, by `op_kind`:
+  - `project_columns`: `dir_f32_bits`, `alpha_bits`, `norm_preserving`
+  - `project_expert_columns`: `expert`, `dir_f32_bits`, `alpha_bits`, `norm_preserving`
+  - `add_rank1`: `u_f32_bits`, `v_f32_bits`, `alpha_bits`
+  - `scale_columns`: `scale_bits`
+  - `scale_expert_columns`: `expert`, `scale_bits`
+  - `scale_attention_head`: `head`, `scale_bits`
+  - `scale_expert_scalar`: `expert`, `scale_bits`
+  - `scale_expert_scalars_batch`: `multipliers` entries `[expert, scale_bits]`
+  `dir_f32_bits` / `u_f32_bits` / `v_f32_bits` are arrays of those `u32` patterns. `norm_preserving`
+  is a JSON bool, not a bit. Root siblings of the two arrays are `edit_count`,
+  `unique_weights_edited`, `total_model_params`, `weights_edited_pct` (`Json::from_f64`),
+  `per_layer_counts`, and `targets`.

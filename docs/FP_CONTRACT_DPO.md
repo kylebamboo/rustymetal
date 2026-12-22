@@ -81,13 +81,18 @@ Given a batch of $B \ge 1$ preference pairs $(x_b, y_{w,b}, y_{l,b})$ (`b = 0..B
      $n_{l,b} \ge 1$ target tokens per example).
    - Under Philox LoRA dropout at optimizer step `step` and accumulation index `mb`, `chosen_batch`
      uses `micro_batch = 2 * mb` and `rejected_batch` uses `micro_batch = 2 * mb + 1`.
-   - Target hidden states from `chosen_batch` (`M_w = sum_b n_{w,b}` rows) and `rejected_batch`
-     (`M_l = sum_b n_{l,b}` rows) are concatenated to `[M_w + M_l, D]` and scored in **one**
-     checkpointed `target_nlls` call (`LOSS_CHUNK_ROWS = 128`, `FP_CONTRACT_CHUNKED_LOSS.md`, including
-     any `HeadPost` logit scaling / softcapping).
+   - `pair_nll_sums` does **not** concatenate chosen and rejected hidden rows into one
+     `[M_w + M_l, D]` tensor. It calls `side_nll_sums` twice, in order: chosen (`chosen = true`,
+     dropout slot `0`) then rejected (`chosen = false`, slot `1`). Each side gathers only its own
+     completion rows (`gather_batch_hidden`: reshape to `[B * W, D]`, then `try_take_rows` of the
+     target positions, `M_w` or `M_l` rows) and scores that `[M, D]` tensor in its **own**
+     checkpointed `target_nlls` call (`LOSS_CHUNK_ROWS = 128`, `FP_CONTRACT_CHUNKED_LOSS.md`,
+     including that side's `HeadPost` logit scaling / softcapping). The per-token NLL vector is
+     not scaled.
    - Per-example NLL sums $N_\theta(w_b) = \sum_{t=1}^{n_{w,b}} \text{nll}_{w,b,t}$ and
-     $N_\theta(l_b) = \sum_{t=1}^{n_{l,b}} \text{nll}_{l,b,t}$ are reduced in `F32` via `try_sum(-1)`
-     over each example's contiguous slice `[lo..hi]` (`log pi_theta(y | x) = -N_theta(y)`).
+     $N_\theta(l_b) = \sum_{t=1}^{n_{l,b}} \text{nll}_{l,b,t}$ are unscaled `F32` totals.
+     `sum_segments` starts at offset `0` on **that side's** NLL vector and reduces each example's
+     contiguous `[off, off + count)` with `try_sum(-1)` (`log pi_theta(y | x) = -N_theta(y)`).
 
 2. **Per-pair objective $\ell_b$ (`F32`):**
    - **DPO** (`beta > 0`, `label_smoothing = eps in [0.0, 0.5)`):
