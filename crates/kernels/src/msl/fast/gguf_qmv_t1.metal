@@ -26,17 +26,19 @@ static inline void t1_load_seg_words(device const uint* QS, ulong qbase, thread 
     T1QRead<F>::template seg_words<W_PER_SEG>(QS, qbase, out);
 }
 
-// Dedicated M == 1 QMV: 2 scalar accumulators + 1 float4 activation + 1 float4 weight (~10 live floats).
-template <typename T, typename F>
-[[kernel]] void t1_gguf_qmv_m1(
-    device const T*          A  [[buffer(0)]],
-    device const uint*       QS [[buffer(1)]],
-    device const uint*       MT [[buffer(2)]],
-    device T*                C  [[buffer(3)]],
-    constant T1GgufParams&   p  [[buffer(4)]],
-    uint3                    tg [[threadgroup_position_in_grid]],
-    uint                     sg_id [[simdgroup_index_in_threadgroup]],
-    uint                     lane  [[thread_index_in_simdgroup]]
+// Dedicated M == 1 QMV body shared by `t1_gguf_qmv_m1` and `t1_gguf_qmv_m1_add`:
+// 2 scalar accumulators + 1 float4 activation + 1 float4 weight (~10 live floats).
+template <typename T, typename F, bool ADD_RES>
+static inline void t1_gguf_qmv_m1_body(
+    device const T*          A,
+    device const uint*       QS,
+    device const uint*       MT,
+    device T*                C,
+    device const T*          RES,
+    constant T1GgufParams&   p,
+    uint3                    tg,
+    uint                     sg_id,
+    uint                     lane
 ) {
     constexpr uint NR = 2;
     constexpr uint W_PER_SEG = 16u / F::PER;
@@ -88,9 +90,42 @@ template <typename T, typename F>
     const float sum0 = simd_sum(acc0);
     const float sum1 = simd_sum(acc1);
     if (lane == 0u) {
-        C[ulong(b) * p.n + col0] = t1_from_f32<T>(sum0);
-        if (has1) C[ulong(b) * p.n + col1] = t1_from_f32<T>(sum1);
+        const ulong idx0 = ulong(b) * p.n + col0;
+        C[idx0] = ADD_RES ? t1_matmul_add_store<T>(sum0, RES[idx0]) : t1_from_f32<T>(sum0);
+        if (has1) {
+            const ulong idx1 = ulong(b) * p.n + col1;
+            C[idx1] = ADD_RES ? t1_matmul_add_store<T>(sum1, RES[idx1]) : t1_from_f32<T>(sum1);
+        }
     }
+}
+
+template <typename T, typename F>
+[[kernel]] void t1_gguf_qmv_m1(
+    device const T*          A  [[buffer(0)]],
+    device const uint*       QS [[buffer(1)]],
+    device const uint*       MT [[buffer(2)]],
+    device T*                C  [[buffer(3)]],
+    constant T1GgufParams&   p  [[buffer(4)]],
+    uint3                    tg [[threadgroup_position_in_grid]],
+    uint                     sg_id [[simdgroup_index_in_threadgroup]],
+    uint                     lane  [[thread_index_in_simdgroup]]
+) {
+    t1_gguf_qmv_m1_body<T, F, false>(A, QS, MT, C, A, p, tg, sg_id, lane);
+}
+
+template <typename T, typename F>
+[[kernel]] void t1_gguf_qmv_m1_add(
+    device const T*          A   [[buffer(0)]],
+    device const uint*       QS  [[buffer(1)]],
+    device const uint*       MT  [[buffer(2)]],
+    device T*                C   [[buffer(3)]],
+    constant T1GgufParams&   p   [[buffer(4)]],
+    device const T*          RES [[buffer(5)]],
+    uint3                    tg  [[threadgroup_position_in_grid]],
+    uint                     sg_id [[simdgroup_index_in_threadgroup]],
+    uint                     lane  [[thread_index_in_simdgroup]]
+) {
+    t1_gguf_qmv_m1_body<T, F, true>(A, QS, MT, C, RES, p, tg, sg_id, lane);
 }
 
 // Dedicated M in 2..4 QMV (MTP verify): hoisted vectorized float4 A loads reused across NR=2 rows,
@@ -377,6 +412,10 @@ template <typename T, typename F>
     [[kernel]] void t1_gguf_qmv_m1<DTYPE, FTYPE>(                                                  \
         device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
         constant T1GgufParams&, uint3, uint, uint);                                                \
+    template [[host_name("t1_gguf_qmv_m1_add_" #FTAG "_" #DTAG)]]                                  \
+    [[kernel]] void t1_gguf_qmv_m1_add<DTYPE, FTYPE>(                                              \
+        device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
+        constant T1GgufParams&, device const DTYPE*, uint3, uint, uint);                           \
     template [[host_name("t1_gguf_qmv_m4_" #FTAG "_" #DTAG)]]                                      \
     [[kernel]] void t1_gguf_qmv_m4<DTYPE, FTYPE>(                                                  \
         device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \

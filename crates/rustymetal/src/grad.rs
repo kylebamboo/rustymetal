@@ -329,6 +329,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         }
         Prim::FastMatmul
         | Prim::FastGgufMatmul(_)
+        | Prim::FastGgufMatmulAdd(_)
         | Prim::FastGgufAct { .. }
         | Prim::FastGatherMatmul
         | Prim::FastGatherGgufMatmul(_)
@@ -351,6 +352,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastGemma4PostFfnNorms { .. }
         | Prim::FastFlashDecodeGated { .. }
         | Prim::FastMlaAttention { .. }
+        | Prim::FastMlaKvPrep { .. }
         | Prim::FastMhcPreMix
         | Prim::FastMhcSinkhornPost { .. }
         | Prim::FastKda => {

@@ -350,6 +350,81 @@ template <typename T, typename WT>
     }
 }
 
+struct T1MlaKvPrepParams {
+    uint rows;
+    uint t;
+    uint d_c;
+    uint d_r;
+    float eps;
+    uint traditional;
+    uint _pad0;
+    uint _pad1;
+};
+
+constant constexpr uint T1_MLA_KV_PREP_TG = 256;
+
+// Tier T1 fused MLA latent KV preparation (`ExecMode::Fast`, `deepseek2.rs`):
+//   kv_raw [B, T, d_c + d_r] -> z_new [B, 1, T, d_c + d_r]
+//   z_new[..., :d_c] = R(rms_norm(kv_raw[..., :d_c], w_norm, eps))
+//   z_new[..., d_c:] = R(rope(kv_raw[..., d_c:], cos[t], sin[t], traditional))
+// One 256-thread threadgroup (8 SGs) per (b, t) row: 32 B SRAM, 1 barrier.
+template <typename T, typename WT>
+[[kernel, max_total_threads_per_threadgroup(T1_MLA_KV_PREP_TG)]] void t1_mla_kv_prep(
+    device const T*              KV_RAW [[buffer(0)]],
+    device const WT*             W      [[buffer(1)]],
+    device const float*          COS    [[buffer(2)]],
+    device const float*          SIN    [[buffer(3)]],
+    device T*                    OUT    [[buffer(4)]],
+    constant T1MlaKvPrepParams&  p      [[buffer(5)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint t    [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= p.rows) return;
+    threadgroup float partial[T1_MLA_KV_PREP_TG / 32u];
+    const ulong stride = ulong(p.d_c + p.d_r);
+    const ulong base = ulong(row) * stride;
+
+    float acc = 0.0f;
+    for (uint i = t; i < p.d_c; i += T1_MLA_KV_PREP_TG) {
+        const float v = t1_to_f32(KV_RAW[base + i]);
+        acc += v * v;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ss = lane < (T1_MLA_KV_PREP_TG / 32u) ? partial[lane] : 0.0f;
+    ss = simd_sum(ss);
+    const float r = rsqrt(ss / float(p.d_c) + p.eps);
+
+    for (uint i = t; i < p.d_c; i += T1_MLA_KV_PREP_TG) {
+        OUT[base + i] = t1_norm_store_exact<T>((t1_to_f32(KV_RAW[base + i]) * r) * t1_to_f32(W[i]));
+    }
+
+    const uint half_r = p.d_r >> 1;
+    const ulong cs_base = ulong(row % p.t) * ulong(half_r);
+    const ulong kpe_base = base + ulong(p.d_c);
+    for (uint dd = t; dd < p.d_r; dd += T1_MLA_KV_PREP_TG) {
+        uint j, partner;
+        bool first;
+        if (p.traditional != 0u) {
+            j = dd >> 1;
+            first = (dd & 1u) == 0u;
+            partner = first ? (dd + 1u) : (dd - 1u);
+        } else {
+            first = dd < half_r;
+            j = first ? dd : (dd - half_r);
+            partner = first ? (dd + half_r) : (dd - half_r);
+        }
+        const float xv = t1_to_f32(KV_RAW[kpe_base + dd]);
+        const float xp = t1_to_f32(KV_RAW[kpe_base + partner]);
+        const float c = COS[cs_base + j];
+        const float s = SIN[cs_base + j];
+        OUT[kpe_base + dd] = t1_norm_store_exact<T>(first ? (xv * c - xp * s) : (xv * c + xp * s));
+    }
+}
+
 // weights of the activation dtype, or f32 weights on narrower activations (the norm then runs in f32 and
 // rounds once, as `RmsNorm::forward` does)
 #define RX_T1_NORM_INST(DTAG, DTYPE, WTAG, WTYPE)                                                  \
@@ -375,7 +450,11 @@ template <typename T, typename WT>
     [[kernel]] void t1_gemma4_post_ffn_norms<DTYPE, WTYPE>(                                        \
         device const DTYPE*, device const WTYPE*, device const DTYPE*, device const WTYPE*,        \
         device const DTYPE*, device const float*, device const WTYPE*, device DTYPE*,              \
-        constant T1Gemma4PostFfnParams&, uint, uint, uint, uint);
+        constant T1Gemma4PostFfnParams&, uint, uint, uint, uint);                                  \
+    template [[host_name("t1_mla_kv_prep_" #DTAG "_" #WTAG)]]                                      \
+    [[kernel]] void t1_mla_kv_prep<DTYPE, WTYPE>(                                                  \
+        device const DTYPE*, device const WTYPE*, device const float*, device const float*,        \
+        device DTYPE*, constant T1MlaKvPrepParams&, uint, uint, uint, uint);
 
 RX_T1_NORM_INST(f32, float, f32, float)
 RX_T1_NORM_INST(f16, half, f16, half)

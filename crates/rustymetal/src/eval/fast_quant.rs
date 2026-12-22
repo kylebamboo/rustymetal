@@ -367,6 +367,65 @@ pub(crate) fn encode_act_gpu(
     Ok(1)
 }
 
+/// Encode `Prim::FastGgufMatmulAdd(fmt)` (`rows == 1`, `K % 32 == 0`, immutable `RES [[buffer(5)]]`)
+/// using the exact same `il_kernel` vs `t1_gguf_qmv_m1` selection as `try_encode_gpu` for strict
+/// `0-ULP` fused == unfused Fast parity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_matmul_add_gpu(
+    ctx: &kernels::Context,
+    enc: &NodeEncoder<'_>,
+    fmt: GgufFormat,
+    node: &Array,
+    inputs: &[Array],
+    ins: &[Arc<Storage>],
+    out: &Storage,
+) -> Result<usize> {
+    let x = &inputs[0];
+    let res = &inputs[3];
+    let nd = x.ndim();
+    let k = x.shape()[nd - 1];
+    let n = node.shape()[node.ndim() - 1];
+    if n == 0 || k == 0 {
+        return Ok(0);
+    }
+    let gp = T1GgufParams {
+        m: 1,
+        n: n as u32,
+        k: k as u32,
+        batch: 1,
+        a_bs: 0,
+        a_rs: 0,
+        a_cs: x.strides()[nd - 1] as i64,
+        a_off: x.offset() as i64,
+    };
+    if let Some(il) = il_kernel(fmt).filter(|il| k.is_multiple_of(il.k_unit) && il_x_ok(&gp)) {
+        let (nr, nsg) = (il.schedule)(n, k, false);
+        let kname = format!("t1_gguf_{}_qmv_add_nr{nr}_sg{nsg}_{}", il.tag, node.dtype().name());
+        enc.set_pipeline(&*ctx.pipeline(&kname)?);
+        enc.set_buffer(0, ins[0].buffer(), 0);
+        for j in 1..3 {
+            enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+        }
+        enc.set_buffer(3, out.buffer(), 0);
+        enc.set_bytes(4, &gp.to_bytes());
+        enc.set_buffer(5, ins[3].buffer(), res.offset() * res.dtype().size());
+        enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(nr * nsg), 1, 1), MTLSize::x(32 * nsg));
+        return Ok(1);
+    }
+    let kname = format!("t1_gguf_qmv_m1_add_{}_{}", fmt.name(), node.dtype().name());
+    let pso = ctx.pipeline(&kname)?;
+    enc.set_pipeline(&pso);
+    enc.set_buffer(0, ins[0].buffer(), 0);
+    for j in 1..3 {
+        enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+    }
+    enc.set_buffer(3, out.buffer(), 0);
+    enc.set_bytes(4, &gp.to_bytes());
+    enc.set_buffer(5, ins[3].buffer(), res.offset() * res.dtype().size());
+    enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(8), 1, 1), MTLSize::x(128));
+    Ok(1)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -374,6 +433,71 @@ mod tests {
     use crate::{Array, Device, Dtype, GgufWeight};
     use kernels::MatmulParams;
     use reference::gguf::GgufFormat;
+
+    #[test]
+    fn fast_gguf_matmul_add_refuses_cpu_invalid_builder_and_autodiff_with_verbatim_strings() {
+        let (n, k) = (8usize, 32usize);
+        let raw = vec![0u8; n * GgufFormat::Q4_0.block_bytes()];
+        let wg = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[n, k], Device::Gpu).unwrap();
+        let wc = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[n, k], Device::Cpu).unwrap();
+
+        // Direct Prim on CPU refuses with verbatim string.
+        let x_cpu = Array::from_slice(&vec![1.0f32; k], &[1, k], Device::Cpu).unwrap();
+        let r_cpu = Array::from_slice(&vec![0.5f32; n], &[1, n], Device::Cpu).unwrap();
+        let (qs_c, mt_c) = wc.planes();
+        let cpu_node = Array::op(
+            Prim::FastGgufMatmulAdd(GgufFormat::Q4_0),
+            Dtype::F32,
+            vec![1, n],
+            Device::Cpu,
+            vec![x_cpu.clone(), qs_c.clone(), mt_c.clone(), r_cpu.clone()],
+        )
+        .unwrap();
+        match cpu_node.to_vec() {
+            Err(crate::Error::Unsupported(msg)) => {
+                assert_eq!(msg, "FastGgufMatmulAdd is GPU-only (ExecMode::Fast)");
+            }
+            other => panic!("expected verbatim CPU Unsupported error, got {other:?}"),
+        }
+
+        // Direct builder refuses invalid shape, dtype, device, and format with verbatim string.
+        const WANT: &str = "fast_gguf_matmul_add: shape/dtype/device unsupported";
+        let x_gpu = Array::from_slice(&vec![1.0f32; k], &[1, k], Device::Gpu).unwrap();
+        let r_gpu = Array::from_slice(&vec![0.5f32; n], &[1, n], Device::Gpu).unwrap();
+        let x_m2 = Array::from_slice(&vec![1.0f32; 2 * k], &[2, k], Device::Gpu).unwrap();
+        let r_m2 = Array::from_slice(&vec![0.5f32; 2 * n], &[2, n], Device::Gpu).unwrap();
+        let r_bad_shape = Array::from_slice(&vec![0.5f32; n + 1], &[1, n + 1], Device::Gpu).unwrap();
+        let r_f16 = r_gpu.try_astype(Dtype::F16).unwrap();
+        let x_u32 = Array::from_indices(&vec![1u32; k], &[1, k], Device::Gpu).unwrap();
+        let raw_tq = vec![0u8; n * GgufFormat::TQ2_0.block_bytes()];
+        let w_tq = GgufWeight::from_blocks(&raw_tq, GgufFormat::TQ2_0, &[n, 256], Device::Gpu).unwrap();
+        let x_256 = Array::from_slice(&vec![1.0f32; 256], &[1, 256], Device::Gpu).unwrap();
+        for err in [
+            x_cpu.try_fast_gguf_matmul_add(&wc, &r_cpu).unwrap_err(),
+            x_gpu.try_fast_gguf_matmul_add(&wg, &r_cpu).unwrap_err(),
+            x_m2.try_fast_gguf_matmul_add(&wg, &r_m2).unwrap_err(),
+            x_gpu.try_fast_gguf_matmul_add(&wg, &r_bad_shape).unwrap_err(),
+            x_gpu.try_fast_gguf_matmul_add(&wg, &r_f16).unwrap_err(),
+            x_u32.try_fast_gguf_matmul_add(&wg, &r_gpu).unwrap_err(),
+            x_256.try_fast_gguf_matmul_add(&w_tq, &r_gpu).unwrap_err(),
+        ] {
+            match err {
+                crate::Error::InvalidArgument(msg) => assert_eq!(msg, WANT),
+                other => panic!("expected verbatim InvalidArgument({WANT:?}), got {other:?}"),
+            }
+        }
+
+        // Autodiff refuses with verbatim T2 string.
+        let err_ad = crate::grad::value_and_grad(
+            |p| p[0].try_fast_gguf_matmul_add(&wg, &r_gpu)?.try_sum_axes(&[0, 1], false),
+            std::slice::from_ref(&x_gpu),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err_ad, crate::Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"),
+            "unexpected autodiff error: {err_ad:?}"
+        );
+    }
 
     #[test]
     fn bucket_spec_qmv_prims_and_sparse_gguf_are_independent_of_simdgroup_cap() {

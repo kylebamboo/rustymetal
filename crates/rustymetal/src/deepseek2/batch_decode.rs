@@ -172,6 +172,10 @@ pub(crate) fn forward_batch_tokens_selected(
     let mut new_mla: Vec<Vec<Option<Array>>> = (0..caches.len()).map(|_| Vec::with_capacity(n_layers)).collect();
     let add = |a: &Array, rhs: &Array| a.try_binary(rhs, crate::BinaryOp::Add);
     let down_mm = if dc.exact_moe_down { crate::MatmulImpl::Exact } else { mm };
+    let fast_add_norm_ok = fast
+        && dev == crate::Device::Gpu
+        && m_tot <= crate::array::FAST_NORM_PAIR_MAX_ROWS
+        && crate::eval::fast_norm::fast_fusion_caps().1;
 
     for (i, layer) in ds.layers.iter().enumerate() {
         let h_in = layer.input_norm.forward(&x)?;
@@ -198,9 +202,25 @@ pub(crate) fn forward_batch_tokens_selected(
         let o_lat = concat(&o_parts, 2)?;
         let o_h = mm.matmul(&o_lat, &layer.w_uv.try_reshape(&[1, h, d_c, d_v])?)?;
         let o_flat = o_h.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, m_tot, h * d_v])?;
-        x = add(&x, &layer.o_proj.forward_with(&o_flat, mm)?)?;
-        let hn = layer.post_attn_norm.forward(&x)?;
-        x = add(&x, &layer.mlp.forward_down_with(&hn, mm, down_mm)?)?;
+        let (x_next, hn) = if fast_add_norm_ok
+            && layer.post_attn_norm.weight.shape() == [c.hidden_size]
+            && (layer.post_attn_norm.weight.dtype() == x.dtype() || layer.post_attn_norm.weight.dtype() == crate::Dtype::F32)
+            && layer.post_attn_norm.weight.device() == dev
+        {
+            let yo = layer.o_proj.forward_with(&o_flat, mm)?;
+            if yo.dtype() == x.dtype() {
+                x.try_fast_add_rms_norm(&yo, &layer.post_attn_norm.weight, layer.post_attn_norm.eps)?
+            } else {
+                let s = add(&x, &yo)?;
+                let h = layer.post_attn_norm.forward(&s)?;
+                (s, h)
+            }
+        } else {
+            let s = layer.o_proj.forward_add_with(&o_flat, &x, mm)?;
+            let h = layer.post_attn_norm.forward(&s)?;
+            (s, h)
+        };
+        x = layer.mlp.forward_down_add_with(&hn, &x_next, mm, down_mm)?;
     }
 
     let (head_in, n_rows) = selected_rows(&x, &spans, all_rows_per_slot)?;

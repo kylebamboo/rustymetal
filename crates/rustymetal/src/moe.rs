@@ -23,12 +23,14 @@ mod dispatch;
 pub(crate) mod fast_dispatch;
 mod fast_route;
 mod layer;
+mod route_v3;
 mod vjp;
 
 pub(crate) use cpu::{par_map, run_cpu};
 pub(crate) use dispatch::encode_gpu;
 pub(crate) use fast_dispatch::{is_moe_q40_decode, is_moe_q4k_decode};
-pub use layer::{Experts, MoeConfig, MoeTrace, SharedExpert, SparseMoe, V3RoutingConfig, route_v3};
+pub use layer::{Experts, MoeConfig, MoeTrace, SharedExpert, SparseMoe, V3RoutingConfig};
+pub use route_v3::route_v3;
 pub(crate) use vjp::vjp;
 
 /// Experts per row the top-k kernel accepts (`RX_MOE_MAX_E` in moe.metal).

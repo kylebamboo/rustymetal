@@ -158,6 +158,7 @@ impl Domain {
             || name.starts_with("t1_moe_combine_rms_norm_")
             || name.starts_with("t1_gemma4_")
             || name.starts_with("t1_lfm2_")
+            || name.starts_with("t1_mla_")
         {
             return Domain::FastAttn;
         } else if name.starts_with("t1_moe_") {

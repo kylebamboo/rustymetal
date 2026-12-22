@@ -461,6 +461,49 @@ impl Array {
         self.gguf_matmul_prim(w, Prim::FastGgufMatmul(w.format))
     }
 
+    /// Tier T1 fast `M == 1` GGUF QMV fused with immutable residual add (`ExecMode::Fast`, GPU-only).
+    /// Strict `0-ULP` (`to_bits()`) bit-identical to `self.try_fast_gguf_matmul(w)?.try_binary(residual, BinaryOp::Add)`.
+    pub fn try_fast_gguf_matmul_add(&self, w: &GgufWeight, residual: &Array) -> Result<Array> {
+        const ERR_MSG: &str = "fast_gguf_matmul_add: shape/dtype/device unsupported";
+        let nd = self.ndim();
+        if !self.dtype().is_float() || nd < 2 || w.shape.len() != 2 {
+            return Err(Error::InvalidArgument(ERR_MSG.into()));
+        }
+        let (n, k) = (w.rows(), w.cols());
+        let rows: usize = self.shape()[..nd - 1].iter().product();
+        let mut out_shape = self.shape().to_vec();
+        out_shape[nd - 1] = n;
+        if rows != 1
+            || n == 0
+            || k == 0
+            || !k.is_multiple_of(32)
+            || self.shape()[nd - 1] != k
+            || u32::try_from(n).is_err()
+            || u32::try_from(k).is_err()
+            || self.device() != Device::Gpu
+            || w.device() != Device::Gpu
+            || residual.device() != Device::Gpu
+            || residual.dtype() != self.dtype()
+            || residual.shape() != out_shape.as_slice()
+            || !crate::eval::fast_quant::supports_t1_fused_gguf(w.format)
+        {
+            return Err(Error::InvalidArgument(ERR_MSG.into()));
+        }
+        let nb = nd - 2;
+        let x = if collapse_batch(&self.shape()[..nb], &self.strides()[..nb]).is_some() {
+            self.clone()
+        } else {
+            self.try_contiguous()?
+        };
+        let ins = vec![
+            x,
+            w.qs.try_contiguous()?,
+            w.meta.try_contiguous()?,
+            residual.try_contiguous()?,
+        ];
+        Array::op(Prim::FastGgufMatmulAdd(w.format), self.dtype(), out_shape, Device::Gpu, ins)
+    }
+
     /// Tier T1 fused dense GGUF `[gate; up]` + SwiGLU (`is_geglu = false`) | GeGLU (`is_geglu = true`)
     /// for small-batch GPU decode (`ExecMode::Fast`, `1..=16` token rows). `w` must have shape `[2 * N, K]`.
     pub fn try_fast_gguf_act(&self, w: &GgufWeight, is_geglu: bool) -> Result<Array> {

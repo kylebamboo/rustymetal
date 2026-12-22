@@ -88,6 +88,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastGgufAct { fmt: reference::gguf::GgufFormat::Q5K, .. } if q4k_decode(&inputs[0]) => "t1_gguf_q5k_act".into(),
         Prim::FastGgufAct { fmt: reference::gguf::GgufFormat::Q6K, .. } if q4k_decode(&inputs[0]) => "t1_gguf_q6k_act".into(),
         Prim::FastGgufAct { .. } => "t1_gguf_qmv_act".into(),
+        Prim::FastGgufMatmulAdd(_) => "t1_gguf_qmv_add".into(),
         Prim::FastGatherMatmul => "t1_moe_mm".into(),
         Prim::FastGatherGgufMatmul(reference::gguf::GgufFormat::Q4_0)
             if crate::moe::is_moe_q40_decode(&inputs[0], &inputs[2]) =>
@@ -128,13 +129,16 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastAddRmsNorm { .. } => "t1_add_rms_norm".into(),
         Prim::FastMoeRouteV3TopK { .. } => "t1_moe_route_v3_topk".into(),
         Prim::FastMoeRouteSoftmax { .. } => "t1_moe_route_softmax".into(),
-        Prim::FastMoeCombineSigmoid { .. } => "t1_moe_combine_sigmoid".into(),
+        Prim::FastMoeCombineSigmoid { has_sh, has_res, .. } => {
+            if has_sh || has_res { "t1_moe_combine_sigmoid_add" } else { "t1_moe_combine_sigmoid" }.into()
+        }
         Prim::FastMoeCombineRmsNorm { .. } => "t1_moe_combine_rms_norm".into(),
         Prim::FastGemma4PostAttnNorms { .. } => "t1_gemma4_post_attn_norms".into(),
         Prim::FastGemma4PostFfnNorms { .. } => "t1_gemma4_post_ffn_norms".into(),
         Prim::FastFlashDecodeGated { .. } => "t1_flash_decode_gated".into(),
         Prim::MlaAttention { .. } => "mla_attn".into(),
         Prim::FastMlaAttention { .. } => "t1_mla_attn".into(),
+        Prim::FastMlaKvPrep { .. } => "t1_mla_kv_prep".into(),
         Prim::FastMhcPreMix => "t1_mhc_pre".into(),
         Prim::FastMhcSinkhornPost { .. } => "t1_mhc_sinkhorn_post".into(),
         Prim::FastKda => "t1_kda".into(),

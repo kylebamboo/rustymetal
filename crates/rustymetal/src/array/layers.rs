@@ -305,6 +305,21 @@ impl Array {
         crate::moe::fast_dispatch::try_fast_moe_combine_sigmoid(self, logits, idx, norm, scale)
     }
 
+    /// Tier T1 fused MoE sigmoid combine + optional shared expert + optional residual (`ExecMode::Fast`, GPU-only).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_fast_moe_combine_sigmoid_add(
+        &self,
+        logits: &Array,
+        idx: &Array,
+        sh: Option<&Array>,
+        res: Option<&Array>,
+        norm: bool,
+        scale: f32,
+    ) -> Result<Array> {
+        crate::moe::fast_dispatch::try_fast_moe_combine_sigmoid_add(self, logits, idx, sh, res, norm, scale)
+    }
+
     /// Tier T1 fused MoE per-expert down-scale + route-weighted combine + post-FFN RMSNorm for decode rows
     /// (`ExecMode::Fast`, `msl/fast/norm_t1.metal` `t1_moe_combine_rms_norm`): `self` is `d_exp [rows, top_k, d]`;
     /// returns `[rows, d]` for `rows <= FAST_NORM_PAIR_MAX_ROWS` (16), `top_k <= 16`, `d <= 4096` on a 1024-thread

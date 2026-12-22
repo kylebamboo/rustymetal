@@ -58,6 +58,9 @@ pub(crate) enum Prim {
     FastGgufMatmul(reference::gguf::GgufFormat),
     /// Tier T1 fused dense GGUF `[gate; up]` + SwiGLU|GeGLU for T=1 decode (`ExecMode::Fast`).
     FastGgufAct { fmt: reference::gguf::GgufFormat, is_geglu: bool },
+    /// Tier T1 fast `M == 1` GGUF QMV + immutable residual add (`ExecMode::Fast`, GPU-only):
+    /// inputs `[x, qs, meta, residual]`, strict 0-ULP vs unfused Fast `matmul` + `add`.
+    FastGgufMatmulAdd(reference::gguf::GgufFormat),
     /// g [.., M, N] @ gguf_dequantize(W [N, K]) (`SEG = 0` VJP); inputs [g view, qs, meta].
     GgufMatmulT(reference::gguf::GgufFormat),
     /// Batched matmul; inputs are views [batch.., M, K] and [batch.., K, N] whose batch dims
@@ -214,8 +217,9 @@ pub(crate) enum Prim {
     /// input `[logits [T, E]]`, packed output `[idx (U32 [T, k]) | w (dt [T, k])]` (`msl/fast/moe_route_t1.metal`).
     FastMoeRouteSoftmax { k: u32, norm: bool },
     /// Tier T1 fused MoE sigmoid weight-in-registers combine (`ExecMode::Fast`, `n_group == 1`, `E <= 512`, `top_k <= 16`):
-    /// inputs `[y [T, top_k, D], logits [T, E], idx U32 [T, top_k]]`, output `[T, D]` (`msl/fast/moe_route_t1.metal`).
-    FastMoeCombineSigmoid { norm: bool, scale_bits: u32 },
+    /// inputs `[y [T, top_k, D], logits [T, E], idx U32 [T, top_k]]` (+ optional `sh [T, D]`, + optional `res [T, D]`),
+    /// output `[T, D]` (`msl/fast/moe_route_t1.metal`: `t1_moe_combine_sigmoid` / `t1_moe_combine_sigmoid_add`).
+    FastMoeCombineSigmoid { norm: bool, scale_bits: u32, has_sh: bool, has_res: bool },
     /// Tier T1 fused MoE per-expert down-scale + combine + post-FFN RMSNorm (`ExecMode::Fast`):
     /// inputs `[d_exp [rows, top_k, D], w_route [rows, top_k], idx U32 [rows, top_k], w_norm [D]]`
     /// (+ optional `down_scale F32 [E]`), output `[rows, D]` (`msl/fast/norm_t1.metal`).
@@ -237,6 +241,9 @@ pub(crate) enum Prim {
     MlaAttention { dv: u32, scale_bits: u32, offset: u32, causal: bool },
     /// Tier T1 fast Split-K register-resident MLA (`ExecMode::Fast`).
     FastMlaAttention { dv: u32, scale_bits: u32, offset: u32, causal: bool },
+    /// Tier T1 fused MLA latent KV preparation (`kv_a_norm + RoPE(k_pe) + concat`, `ExecMode::Fast`, GPU-only):
+    /// inputs `[kv_raw [B, T, d_c + d_r], w_norm [d_c], cos [T, d_r/2], sin [T, d_r/2]]`, output `[B, 1, T, d_c + d_r]`.
+    FastMlaKvPrep { d_c: u32, d_r: u32, eps_bits: u32, traditional: bool },
     /// Tier T1 fused mHC pre-sublayer `n`-stream aggregation (`ExecMode::Fast`).
     FastMhcPreMix,
     /// Tier T1 fused 20-iter Sinkhorn-Knopp + post-sublayer mHC stream update (`ExecMode::Fast`).

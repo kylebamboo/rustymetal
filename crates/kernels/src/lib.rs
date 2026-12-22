@@ -622,6 +622,14 @@ mod tests {
             assert_eq!(Domain::for_kernel(k), dom, "domain routing for {k}");
             let _ = ctx1.pipeline(k).unwrap();
         }
+        for &(dom, k) in &[
+            (Domain::FastGguf, "t1_gguf_qmv_m1_add_q8_0_f32"),
+            (Domain::FastAttn, "t1_mla_kv_prep_f32_f32"),
+            (Domain::FastMoe, "t1_moe_combine_sigmoid_add_f32_f32"),
+        ] {
+            assert_eq!(Domain::for_kernel(k), dom, "domain routing for {k}");
+            let _ = ctx1.pipeline(k).unwrap();
+        }
         ctx1.flush_binary_archive();
         let (h0, _) = ctx1.binary_archive_stats();
 

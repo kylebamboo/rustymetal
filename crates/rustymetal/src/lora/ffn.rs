@@ -23,6 +23,21 @@ pub(crate) fn linear_adapted(
     l.apply(&x_in.try_astype(Dtype::F32)?, &y)
 }
 
+/// `residual + linear_adapted(lin, x, lora, mm)`: fuses `M == 1` T1 GGUF QMV + residual when
+/// `lora.is_none()` and eligible, or falls back silently to unfused add.
+pub(crate) fn linear_adapted_add(
+    lin: &Linear,
+    x: &Array,
+    residual: &Array,
+    lora: Option<&LoraLayer>,
+    mm: MatmulImpl,
+) -> Result<Array> {
+    if lora.is_none() {
+        return lin.forward_add_with(x, residual, mm);
+    }
+    residual.try_binary(&linear_adapted(lin, x, lora, mm)?, BinaryOp::Add)
+}
+
 /// Block `i`'s feed-forward layer on its normed input `h`, with its LoRA / DoRA / IA³ adapters.
 pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &Block, h: &Array) -> Result<Array> {
     use Module as M;
@@ -52,6 +67,57 @@ pub(crate) fn feed_forward(model: &LlamaModel, i: usize, layer: &Block, h: &Arra
             [lora(M::SharedGate), lora(M::SharedUp), lora(M::SharedDown)],
             mm,
         ),
+    }
+}
+
+/// `residual + feed_forward(model, i, layer, h)`: fuses `down_proj + residual` (dense) or
+/// `combine + shared + residual` (V3 sigmoid MoE) when no LoRA adapter blocks the epilogue.
+pub(crate) fn feed_forward_add(
+    model: &LlamaModel,
+    i: usize,
+    layer: &Block,
+    h: &Array,
+    residual: &Array,
+) -> Result<Array> {
+    use Module as M;
+    let _reap_blk = crate::prune::reap_collect::enter_block(i);
+    let mm = model.effective_matmul();
+    let lora_ad = model.active_adapter();
+    let lora = |m: M| lora_ad.get(i, m);
+    match &layer.mlp {
+        FeedForward::Dense(mlp) => {
+            if lora(M::Gate).is_none()
+                && lora(M::Up).is_none()
+                && let Some(s) = mlp.gate_up.try_fast_gguf_act(h, false, mm)?
+            {
+                return linear_adapted_add(&mlp.down, &s, residual, lora(M::Down), mm);
+            }
+            let gu = adapt_all(mlp.gate_up.forward_with(h, mm)?, h, &[lora(M::Gate), lora(M::Up)])?;
+            let [g, u] = gu.as_slice() else {
+                return Err(Error::Internal("gate_up yields two outputs".into()));
+            };
+            let s = Array::try_swiglu(g, u)?;
+            linear_adapted_add(&mlp.down, &s, residual, lora(M::Down), mm)
+        }
+        FeedForward::Moe(moe) => {
+            let no_lora = lora(M::Gate).is_none()
+                && lora(M::Up).is_none()
+                && lora(M::Down).is_none()
+                && lora(M::SharedGate).is_none()
+                && lora(M::SharedUp).is_none()
+                && lora(M::SharedDown).is_none();
+            if no_lora {
+                return moe.forward_down_add_with(h, residual, mm, mm);
+            }
+            let yd = moe_forward_adapted(
+                moe,
+                h,
+                [lora(M::Gate), lora(M::Up), lora(M::Down)],
+                [lora(M::SharedGate), lora(M::SharedUp), lora(M::SharedDown)],
+                mm,
+            )?;
+            residual.try_binary(&yd, BinaryOp::Add)
+        }
     }
 }
 

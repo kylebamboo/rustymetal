@@ -552,7 +552,7 @@ impl SparseMoe {
     /// The routed forward with every projection under `mm`: it does not apply Mistral Small 4's exact down
     /// projection (use [`SparseMoe::forward_down_with`], which the decoder does).
     pub fn forward_traced_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<MoeTrace> {
-        let (idx, w, out) = self.forward_inner(x, mm, mm, true)?;
+        let (idx, w, out) = self.forward_inner(x, None, mm, mm, true)?;
         Ok(MoeTrace { idx, weights: w.ok_or_else(|| Error::Internal("missing MoE trace weights".into()))?, out })
     }
 
@@ -560,10 +560,16 @@ impl SparseMoe {
     /// Mistral Small 4's SwiGLU outputs exceed the half range the T1 tile kernels stage their input
     /// in, so its down projection takes the f32 `Exact` schedule.
     pub fn forward_down_with(&self, x: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl) -> Result<Array> {
-        Ok(self.forward_inner(x, mm, mm_down, false)?.2)
+        Ok(self.forward_inner(x, None, mm, mm_down, false)?.2)
     }
 
-    fn forward_inner(&self, x: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl, want_w: bool) -> Result<(Array, Option<Array>, Array)> {
+    /// `residual + self.forward_down_with(x, mm, mm_down)`: fuses `+ shared + residual` into
+    /// `Prim::FastMoeCombineSigmoidAdd` when the fast sigmoid route/combine path is active.
+    pub fn forward_down_add_with(&self, x: &Array, residual: &Array, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl) -> Result<Array> {
+        Ok(self.forward_inner(x, Some(residual), mm, mm_down, false)?.2)
+    }
+
+    fn forward_inner(&self, x: &Array, residual: Option<&Array>, mm: crate::MatmulImpl, mm_down: crate::MatmulImpl, want_w: bool) -> Result<(Array, Option<Array>, Array)> {
         let reap_on = crate::prune::reap_collect::is_active();
         let d = x.shape().last().copied().unwrap_or(0);
         let t = x.size().checked_div(d).unwrap_or(0);
@@ -619,103 +625,59 @@ impl SparseMoe {
             };
             self.down.forward_with(&a, &idx, mm_down)?
         };
+        let sh_ready = match (&self.shared, sh_mlp_out) {
+            (Some(s), Some(mut sh)) => {
+                if let Some(g) = &s.gate {
+                    let g_out = match sh_gate_raw {
+                        Some(raw) => raw.try_broadcast_to(&[t, d])?,
+                        None => g.forward_with(&h, mm)?,
+                    };
+                    sh = sigmoid(&g_out, dt)?.try_binary(&sh, BinaryOp::Mul)?;
+                }
+                Some(sh)
+            }
+            _ => None,
+        };
+        let res_2d = match residual {
+            Some(r) if r.shape() == x.shape() && r.dtype() == dt && r.device() == h.device() => Some(r.try_reshape(&[t, d])?),
+            _ => None,
+        };
+        let mut fused_res = false;
         let mut out = if fast_comb {
-            super::fast_dispatch::try_fast_moe_combine_sigmoid(&y, &logits, &idx, self.norm_topk_prob, self.v3_routing.routed_scaling_factor)?
-        } else if self.sigmoid_pre_input {
-            let mut acc = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
-            for s in 1..self.top_k {
-                acc = acc.try_binary(&y.try_slice(1, s, s + 1)?.try_reshape(&[t, d])?, BinaryOp::Add)?;
+            if sh_ready.is_some() || res_2d.is_some() {
+                fused_res = res_2d.is_some();
+                super::fast_dispatch::try_fast_moe_combine_sigmoid_add(
+                    &y, &logits, &idx, sh_ready.as_ref(), res_2d.as_ref(),
+                    self.norm_topk_prob, self.v3_routing.routed_scaling_factor,
+                )?
+            } else {
+                super::fast_dispatch::try_fast_moe_combine_sigmoid(&y, &logits, &idx, self.norm_topk_prob, self.v3_routing.routed_scaling_factor)?
+            }
+        } else {
+            let mut acc = if self.sigmoid_pre_input {
+                let mut a = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
+                for s in 1..self.top_k {
+                    a = a.try_binary(&y.try_slice(1, s, s + 1)?.try_reshape(&[t, d])?, BinaryOp::Add)?;
+                }
+                a
+            } else {
+                combine(w.as_ref().ok_or_else(|| Error::Internal("missing MoE combine weights".into()))?, &y)?
+            };
+            if let Some(sh) = sh_ready {
+                acc = acc.try_binary(&sh, BinaryOp::Add)?;
             }
             acc
-        } else {
-            combine(w.as_ref().ok_or_else(|| Error::Internal("missing MoE combine weights".into()))?, &y)?
         };
-        if let (Some(s), Some(mut sh)) = (&self.shared, sh_mlp_out) {
-            if let Some(g) = &s.gate {
-                let g_out = match sh_gate_raw {
-                    Some(raw) => raw.try_broadcast_to(&[t, d])?,
-                    None => g.forward_with(&h, mm)?,
-                };
-                sh = sigmoid(&g_out, dt)?.try_binary(&sh, BinaryOp::Mul)?;
-            }
-            out = out.try_binary(&sh, BinaryOp::Add)?;
-        }
         if reap_on {
             let w_ref = w.as_ref().ok_or_else(|| Error::Internal("missing MoE REAP weights".into()))?;
             crate::prune::reap_collect::tap_sparse_moe(self, &logits, &idx, w_ref, &y, &out, dt)?;
         }
-        Ok((idx, w, out.try_reshape(x.shape())?))
+        out = out.try_reshape(x.shape())?;
+        if let Some(r) = residual && !fused_res {
+            out = r.try_binary(&out, BinaryOp::Add)?;
+        }
+        Ok((idx, w, out))
     }
 }
 
-/// DeepSeek-V3 / GLM-5 / Kimi K2 MoE routing (`0-ULP` GPU == CPU over contracted `Array` ops):
-/// post-expert sigmoid (or softmax), optional `exp_probs_b` selection bias, optional grouped
-/// top-k (`n_group`, `topk_group`), optional renormalization (`+ 1e-20`), and `routed_scaling_factor`.
-pub fn route_v3(
-    logits: &Array,
-    top_k: usize,
-    norm_topk_prob: bool,
-    cfg: &V3RoutingConfig,
-    exp_probs_b: Option<&Array>,
-    dt: Dtype,
-) -> Result<(Array, Array)> {
-    let &[t, e] = logits.shape() else {
-        return Err(Error::InvalidArgument(format!("route_v3: expected [T, E], got {:?}", logits.shape())));
-    };
-    let dev = logits.device();
-    let l32 = logits.try_astype(Dtype::F32)?;
-    let probs = if cfg.sigmoid_routing { sigmoid(&l32, Dtype::F32)? } else { l32.try_softmax(-1)? };
-    let mut sel = if let Some(bias) = exp_probs_b {
-        if bias.shape() != [e] && bias.shape() != [1, e] {
-            return Err(Error::InvalidArgument(format!(
-                "route_v3: exp_probs_b shape {:?} incompatible with num_experts {e}",
-                bias.shape()
-            )));
-        }
-        let b32 = bias.try_astype(Dtype::F32)?.try_reshape(&[1, e])?;
-        probs.try_binary(&b32, BinaryOp::Add)?
-    } else {
-        probs.clone()
-    };
-    if cfg.n_group > 1 {
-        if cfg.topk_group == 0 || cfg.topk_group > cfg.n_group {
-            return Err(Error::InvalidArgument(format!("route_v3: invalid topk_group ({}) for n_group ({})", cfg.topk_group, cfg.n_group)));
-        }
-        if !e.is_multiple_of(cfg.n_group) {
-            return Err(Error::InvalidArgument(format!("route_v3: num_experts ({e}) not divisible by n_group ({})", cfg.n_group)));
-        }
-        let g_sz = e / cfg.n_group;
-        if top_k > cfg.topk_group * g_sz {
-            return Err(Error::InvalidArgument(format!("route_v3: top_k ({top_k}) exceeds selected group capacity ({} * {g_sz})", cfg.topk_group)));
-        }
-        if cfg.topk_group < cfg.n_group {
-            let sel_g = sel.try_reshape(&[t, cfg.n_group, g_sz])?;
-            let g_scores = if exp_probs_b.is_some() && g_sz >= 2 {
-                let top2 = sel_g.try_top_k(2)?;
-                sel_g.try_gather_last(&top2)?.try_sum_axes(&[-1], false)?
-            } else {
-                let top1 = sel_g.try_top_k(1)?;
-                sel_g.try_gather_last(&top1)?.try_reshape(&[t, cfg.n_group])?
-            };
-            let g_idx = g_scores.try_top_k(cfg.topk_group)?;
-            let ones = Array::from_slice(&[1.0f32], &[1], dev)?.try_broadcast_to(&[t, cfg.topk_group])?.try_contiguous()?;
-            let g_mask = Array::try_scatter_along_last(&ones, &g_idx, cfg.n_group)?.try_sum_axes(&[-2], false)?;
-            let zero = Array::from_slice(&[0.0f32], &[1], dev)?;
-            let neg_inf = Array::from_slice(&[f32::NEG_INFINITY], &[1], dev)?.try_broadcast_to(&[t, cfg.n_group, g_sz])?;
-            let keep = g_mask.try_reshape(&[t, cfg.n_group, 1])?.try_broadcast_to(&[t, cfg.n_group, g_sz])?.try_compare(&zero, crate::CompareOp::Gt)?;
-            sel = Array::try_where(&keep, &sel_g, &neg_inf)?.try_reshape(&[t, e])?;
-        }
-    }
-    let idx = sel.try_top_k(top_k)?;
-    let mut w = probs.try_gather_last(&idx)?;
-    if norm_topk_prob {
-        let eps = Array::from_slice(&[1e-20f32], &[1], dev)?;
-        let denom = w.try_sum_axes(&[-1], true)?.try_binary(&eps, BinaryOp::Add)?;
-        w = w.try_binary(&denom, BinaryOp::Div)?;
-    }
-    if cfg.routed_scaling_factor != 1.0 {
-        let sc = Array::from_slice(&[cfg.routed_scaling_factor], &[1], dev)?;
-        w = w.try_binary(&sc, BinaryOp::Mul)?;
-    }
-    Ok((idx, w.try_astype(dt)?))
-}
+pub use super::route_v3::route_v3;

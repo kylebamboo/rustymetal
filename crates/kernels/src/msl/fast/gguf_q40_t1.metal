@@ -36,17 +36,19 @@ static inline float t1_q40_row_dot(device const uint* row, uint b, const thread 
     return d * acc;
 }
 
-template <typename T, uint NR, uint NSG>
-[[kernel]] void t1_q40_qmv(
-    device const T*          A  [[buffer(0)]],
-    device const uint*       QS [[buffer(1)]],
-    device const uint*       MT [[buffer(2)]],
-    device T*                C  [[buffer(3)]],
-    constant T1GgufParams&   p  [[buffer(4)]],
-    uint3                    tg [[threadgroup_position_in_grid]],
-    uint                     sg_id [[simdgroup_index_in_threadgroup]],
-    uint                     lane  [[thread_index_in_simdgroup]]
+template <typename T, uint NR, uint NSG, bool ADD_RES>
+static inline void t1_q40_qmv_body(
+    device const T*          A,
+    device const uint*       QS,
+    device const uint*       MT,
+    device T*                C,
+    device const T*          RES,
+    constant T1GgufParams&   p,
+    uint3                    tg,
+    uint                     sg_id,
+    uint                     lane
 ) {
+    (void)MT;
     const uint n_base = (tg.x * NSG + sg_id) * NR;
     const uint b = tg.z;
     if (n_base >= p.n || b >= p.batch) return;
@@ -59,15 +61,47 @@ template <typename T, uint NR, uint NSG>
     }
     float acc[NR];
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] = 0.0f;
-    for (uint b = lane; b < nb; b += 32u) {
+    for (uint blk = lane; blk < nb; blk += 32u) {
         float4 xe[4][2];
-        t1_q40_load_x<T>(a4, b, xe);
-        _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] += t1_q40_row_dot(rows[r], b, xe);
+        t1_q40_load_x<T>(a4, blk, xe);
+        _Pragma("unroll") for (uint r = 0; r < NR; ++r) acc[r] += t1_q40_row_dot(rows[r], blk, xe);
     }
     _Pragma("unroll") for (uint r = 0; r < NR; ++r) {
         const float s = simd_sum(acc[r]);
-        if (lane == 0u && n_base + r < p.n) C[ulong(b) * p.n + n_base + r] = t1_from_f32<T>(s);
+        if (lane == 0u && n_base + r < p.n) {
+            const ulong idx = ulong(b) * p.n + n_base + r;
+            C[idx] = ADD_RES ? t1_matmul_add_store<T>(s, RES[idx]) : t1_from_f32<T>(s);
+        }
     }
+}
+
+template <typename T, uint NR, uint NSG>
+[[kernel]] void t1_q40_qmv(
+    device const T*          A  [[buffer(0)]],
+    device const uint*       QS [[buffer(1)]],
+    device const uint*       MT [[buffer(2)]],
+    device T*                C  [[buffer(3)]],
+    constant T1GgufParams&   p  [[buffer(4)]],
+    uint3                    tg [[threadgroup_position_in_grid]],
+    uint                     sg_id [[simdgroup_index_in_threadgroup]],
+    uint                     lane  [[thread_index_in_simdgroup]]
+) {
+    t1_q40_qmv_body<T, NR, NSG, false>(A, QS, MT, C, A, p, tg, sg_id, lane);
+}
+
+template <typename T, uint NR, uint NSG>
+[[kernel]] void t1_q40_qmv_add(
+    device const T*          A   [[buffer(0)]],
+    device const uint*       QS  [[buffer(1)]],
+    device const uint*       MT  [[buffer(2)]],
+    device T*                C   [[buffer(3)]],
+    constant T1GgufParams&   p   [[buffer(4)]],
+    device const T*          RES [[buffer(5)]],
+    uint3                    tg  [[threadgroup_position_in_grid]],
+    uint                     sg_id [[simdgroup_index_in_threadgroup]],
+    uint                     lane  [[thread_index_in_simdgroup]]
+) {
+    t1_q40_qmv_body<T, NR, NSG, true>(A, QS, MT, C, RES, p, tg, sg_id, lane);
 }
 
 // Fused dense `[gate; up]` + SwiGLU (p.m == 0) | GeGLU (p.m != 0): rows `0..p.n` of the weight are
@@ -139,8 +173,20 @@ template <typename T, uint NR, uint NSG>
     RX_T1_Q40_INST(act, NR, NSG, f16, half)                                                        \
     RX_T1_Q40_INST(act, NR, NSG, bf16, bfloat)
 
+#define RX_T1_Q40_ADD_INST(NR, NSG, DTAG, DTYPE)                                                   \
+    template [[host_name("t1_gguf_q40_qmv_add_nr" #NR "_sg" #NSG "_" #DTAG)]]                      \
+    [[kernel]] void t1_q40_qmv_add<DTYPE, NR, NSG>(                                                \
+        device const DTYPE*, device const uint*, device const uint*, device DTYPE*,                \
+        constant T1GgufParams&, device const DTYPE*, uint3, uint, uint);
+
+#define RX_T1_Q40_QMV_ADD_DT(NR, NSG)                                                              \
+    RX_T1_Q40_ADD_INST(NR, NSG, f32, float)                                                        \
+    RX_T1_Q40_ADD_INST(NR, NSG, f16, half)                                                         \
+    RX_T1_Q40_ADD_INST(NR, NSG, bf16, bfloat)
+
 // the schedules `q40_schedule` (eval/fast_quant.rs) picks
 RX_T1_Q40_QMV_DT(2, 2)
+RX_T1_Q40_QMV_ADD_DT(2, 2)
 RX_T1_Q40_QMV_DT(2, 4)
 RX_T1_Q40_QMV_DT(3, 2)
 RX_T1_Q40_QMV_DT(4, 2)
