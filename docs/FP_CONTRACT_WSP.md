@@ -192,22 +192,21 @@ platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_
 - **`base_nll_drift_t0` / `base_nll_drift_from_slices_t0`:** ascending mean in `f64`,
   `dd_nll = (edited_late_nll - edited_early_nll) - (base_late_nll - base_early_nll) <= max_nll_drift`.
 - **`moe_router_drift_t0`:**
-  - `normalize_sparse_into` (current bits, not a stricter reading): reject non-finite weights only.
-    Every finite weight is stored as `f64::from(w).abs()`. A negative router weight is silently
-    absolutized; the function does **not** refuse `w < 0`. Entries with `val == 0.0` are **not**
-    stripped before the Jaccard support: a zero stays in the buffer, survives the duplicate merge,
-    and counts in `union_count` / `inter_count`. Then canonical ascending `(expert_id, weight.to_bits())`
-    sort, merge duplicate `expert_id`s by summing in ascending order, and L1-renormalize by
-    `mass = sum(val)` (reject `mass <= 0.0 || !mass.is_finite()`). This is weaker than a
-    refuse-on-negative / strip-zeros reading: a reimplementation must copy `abs()` and retain `0.0`
-    to match today's bits.
-  - Merge-walk `S_base U S_new` in ascending `expert_id` order accumulating per-token Jaccard
+  - `normalize_sparse_into`: reject non-finite weights (`moe_router_drift_t0: non-finite {side} weight at token {token_idx}`),
+    reject strictly negative weights `w < 0.0` (`moe_router_drift_t0: negative {side} weight at token {token_idx}`;
+    `-0.0` is permitted and dropped below), widen via `f64::from(w)` (no `abs`), canonical ascending
+    `(expert_id, weight.to_bits())` sort, merge duplicate `expert_id`s in ascending order, drop
+    `!(val > 0.0)` (`+0.0` and `-0.0` do not enter Jaccard support), then L1 renormalize by
+    `mass = sum(val)` (reject `mass <= 0.0 || !mass.is_finite()` with
+    `moe_router_drift_t0: zero simplex mass at token {token_idx}`).
+  - Merge-walk positive-mass `S_base U S_new` in ascending `expert_id` order accumulating per-token Jaccard
     `inter / union`, `TV = 0.5 * sum(|p - q|)`, and `D_JS = 0.5 * sum(kl_term_nats(p, m) + kl_term_nats(q, m))`
     where `m = 0.5 * (p + q)` and `kl_term_nats(p, m)` returns `p * ln_f64(p / m)` iff
     `p > 0.0 && m > 0.0 && (p / m) >= f64::MIN_POSITIVE`, else `0.0`.
   - Mean over `N` tokens multiplies by `1.0_f64 / (N as f64)`. `mean_d_js_nats` is that mean of
-    `D_JS` and is in nats. `RouterDriftStats::js_distance_nats()` returns `sqrt_f64(mean_d_js_nats)`
-    when `mean_d_js_nats > 0.0`, else `0.0`, so its unit is sqrt(nats), not nats, despite the name.
+    `D_JS` and is in nats. `RouterDriftStats::js_distance()` (and deprecated alias
+    `js_distance_nats()`) returns `sqrt_f64(mean_d_js_nats)` when `mean_d_js_nats > 0.0`, else
+    `0.0`, so its unit is `sqrt(nats)`, not nats.
 - **Pinned default thresholds & operators:**
   - `DEFAULT_MAX_KL = 0.08` (`<=`)
   - `DEFAULT_MAX_PPL_REL_CHANGE = 0.01` (`<=`)
@@ -215,8 +214,8 @@ platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_
   - `DEFAULT_MIN_ROUTER_JACCARD = 0.80` (`>=`)
   - `DEFAULT_MAX_ROUTER_TV = 0.10` (`<=`)
   - `DEFAULT_MAX_ROUTER_D_JS_NATS = 0.015` gates `mean_d_js_nats` (`<=`), the divergence in nats
-    (`passes_default_guard` / `passes`). It does **not** gate `js_distance_nats()`. Comparing that
-    square root to `0.015` does not match the guard.
+    (`passes_default_guard` / `passes`). It does **not** gate `js_distance()` / deprecated
+    `js_distance_nats()`. Comparing that square root to `0.015` does not match the guard.
 
 ## 7. Verification & Test Suite
 

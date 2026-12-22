@@ -2,8 +2,8 @@
 //! T1 decode (and opt-in `--include-gemm` prefill GEMM) kernel register-spill check
 //! (research-spill-audit memo §4 + Sprint A `gguf-mm-6kib-tile`).
 //!
-//!   cargo run --release -p kernels --bin spillcheck
-//!   cargo run --release -p kernels --bin spillcheck -- --include-gemm
+//!   cargo run --release -p rustymetal-kernels --bin spillcheck
+//!   cargo run --release -p rustymetal-kernels --bin spillcheck -- --include-gemm
 //!
 //! Compiles every listed T1 kernel with `CompileOptions::fast_t1()`, creates its compute
 //! pipeline with a non-null reflection out-pointer, and reads `usageFlags` bit 0

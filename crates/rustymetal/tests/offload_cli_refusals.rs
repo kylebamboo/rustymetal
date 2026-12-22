@@ -330,7 +330,7 @@ fn offload_refuses_no_mmap_cpu_and_models_config() {
 
     let (_, _, mm_err) = run_code(&["serve", "-m", "a=/nonexistent/a.gguf", "--offload", "engram"]);
     assert!(
-        mm_err.contains("--offload is not supported with -m ALIAS=PATH or several -m models (set offload per model in a --models-config file)"),
+        mm_err.contains("--offload is not supported with -m ALIAS=PATH or several -m models (offload needs a single model)"),
         "got: {mm_err}"
     );
     let (_, _, mm_pin) = run_code(&["serve", "-m", "a=/nonexistent/a.gguf", "--pin-moe-layers", "0"]);

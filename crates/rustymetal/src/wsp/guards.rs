@@ -332,13 +332,20 @@ pub struct RouterDriftStats {
 }
 
 impl RouterDriftStats {
-    /// Jensen-Shannon distance `sqrt(mean_d_js_nats)` computed with owned `reference::ops::sqrt_f64`.
-    pub fn js_distance_nats(&self) -> f64 {
+    /// Jensen-Shannon distance `sqrt(mean_d_js_nats)` in `sqrt(nats)`, computed with owned
+    /// `reference::ops::sqrt_f64`.
+    pub fn js_distance(&self) -> f64 {
         if self.mean_d_js_nats > 0.0 {
             sqrt_f64(self.mean_d_js_nats)
         } else {
             0.0
         }
+    }
+
+    /// Deprecated alias for [`Self::js_distance`].
+    #[deprecated(note = "returns Jensen-Shannon distance in sqrt(nats), not divergence in nats; use js_distance()")]
+    pub fn js_distance_nats(&self) -> f64 {
+        self.js_distance()
     }
 
     /// Check against default guard thresholds (`Jaccard >= 0.80`, `TV <= 0.10`, `D_JS <= 0.015`).
@@ -407,12 +414,17 @@ fn normalize_sparse_into(
                 "moe_router_drift_t0: non-finite {side} weight at token {token_idx}"
             )));
         }
-        buf.push((expert_id, f64::from(w).abs()));
+        if w < 0.0 {
+            return Err(Error::InvalidArgument(format!(
+                "moe_router_drift_t0: negative {side} weight at token {token_idx}"
+            )));
+        }
+        buf.push((expert_id, f64::from(w)));
     }
     // Canonical ascending (expert_id, weight_bits) sort with zero heap allocations.
     buf.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_bits().cmp(&b.1.to_bits())));
 
-    // Merge duplicate expert_ids in ascending order.
+    // Merge duplicate expert_ids in ascending order, then drop non-positive (+0.0 / -0.0) mass.
     let mut write = 0usize;
     for read in 0..buf.len() {
         let (id, val) = buf[read];
@@ -424,6 +436,7 @@ fn normalize_sparse_into(
         }
     }
     buf.truncate(write);
+    buf.retain(|&(_, val)| val > 0.0);
 
     let mut mass = 0.0_f64;
     for &(_, val) in buf.iter() {
@@ -442,11 +455,13 @@ fn normalize_sparse_into(
 
 /// Per-token sparse MoE router drift guard over top-k `(expert_id, weight)` pairs.
 ///
-/// Defensively L1-renormalizes `|w_i| / sum(|w_j|)` (returning `Error::InvalidArgument` on zero
-/// simplex mass), sorts and merges duplicates in reused scratch `Vec<(u16, f64)>` buffers (zero
-/// per-token heap allocations), and accumulates Jaccard overlap, Total Variation (`TV`), and
-/// natural-log Jensen-Shannon divergence (`D_JS` in nats via owned `reference::rope::ln_f64`)
-/// strictly in ascending `expert_id` order over the union `S_base U S_new`.
+/// Rejects non-finite and strictly negative (`w < 0.0`) weights, sorts and merges duplicates in
+/// reused scratch `Vec<(u16, f64)>` buffers (zero per-token heap allocations), drops non-positive
+/// (`!(val > 0.0)`) entries from the support, defensively L1-renormalizes `w_i / sum(w_j)`
+/// (returning `Error::InvalidArgument` on zero simplex mass), and accumulates Jaccard overlap,
+/// Total Variation (`TV`), and natural-log Jensen-Shannon divergence (`D_JS` in nats via owned
+/// `reference::rope::ln_f64`) strictly in ascending `expert_id` order over the positive-mass union
+/// `S_base U S_new`.
 pub fn moe_router_drift_t0<S: AsRef<[(u16, f32)]>>(
     base_seq: &[S],
     new_seq: &[S],
