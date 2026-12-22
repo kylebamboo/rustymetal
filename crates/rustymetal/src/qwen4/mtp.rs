@@ -305,7 +305,10 @@ impl Qwen4MtpHead {
         let (h_ffn, inj_ffn) = self.hc_ffn.forward_with_unit(&res_hc, model.effective_matmul(), unit_d)?;
         let inj_ffn =
             inj_ffn.ok_or_else(|| Error::Internal("MTP hc_ffn missing inject".into()))?;
-        let y_ffn = self.ffn.forward_with(&h_ffn, model.effective_matmul())?;
+        let y_ffn = {
+            let _reap_blk = crate::prune::reap_collect::enter_block(model.layers.len());
+            self.ffn.forward_with(&h_ffn, model.effective_matmul())?
+        };
         res_hc = hc_combine_fused(&res_hc, &y_ffn, &inj_ffn)?;
 
         if !compute_logits {

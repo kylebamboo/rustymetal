@@ -228,6 +228,7 @@ fn run_layer(
         let msg_ffn = msgs.try_slice(2, 3, 4)?.try_reshape(&[b, t, d])?;
         h_ffn = loop_control(&h_ffn, &msg_ffn, &ll.ctrls[3], &ink.unit_d, mm)?;
     }
+    let _reap_ink = crate::prune::reap_collect::enter_inkling2_ffn(ip, cfg.loop_cfg.is_some(), &h_ffn);
     let h_ffn = layer.ffn_norm.forward(&h_ffn)?;
     let moe_out = layer.moe.forward_adapted_with(&h_ffn, [lora(M::Gate), lora(M::Up), lora(M::Down)], mm)?;
     let (ffn_out, next_fp) = shortconv_mode(&past_fp, &moe_out, &layer.ffn_post_conv, None, fast_sc)?;

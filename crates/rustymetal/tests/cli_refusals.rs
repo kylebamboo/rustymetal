@@ -489,19 +489,48 @@ fn prune_and_hf_to_gguf_cli_help_usage_and_refusals_e1_1_to_e1_10_and_sigbus() {
 
     let (code, out, err) = run_code(&["prune", "--help"]);
     assert_eq!(code, Some(0));
-    assert!(out.contains("strip-vision") && err.is_empty());
+    assert!(out.contains("strip-vision") && out.contains("reap-collect") && out.contains("reap-slice") && err.is_empty());
 
     let (code, out, err) = run_code(&["hf-to-gguf", "--help"]);
     assert_eq!(code, Some(0));
     assert!(out.contains("--text-only") && out.contains("--outtype") && err.is_empty());
 
-    for bad_sub in ["bogus", "reap-collect", "reap-slice", "width-ridge"] {
+    for bad_sub in ["bogus", "width-ridge"] {
         let (code, _, err) = run_code(&["prune", bad_sub]);
         assert_eq!(code, Some(2), "prune {bad_sub}: {err}");
         assert!(
             err.contains("usage: prune strip-vision|reap-collect|reap-slice|width-ridge"),
             "prune {bad_sub}: {err}"
         );
+    }
+
+    for help_sub in ["reap-collect", "reap-slice"] {
+        let (code, out, err) = run_code(&["prune", help_sub, "--help"]);
+        assert_eq!(code, Some(0), "{help_sub} --help: {err}");
+        assert!(out.contains(help_sub) && err.is_empty());
+    }
+    for bad_rc in [
+        &["prune", "reap-collect"][..],
+        &["prune", "reap-collect", "--model", "/tmp/m", "--calib", "/tmp/c"],
+        &["prune", "reap-collect", "--model", "/tmp/m", "--calib", "/tmp/c", "--output", "/tmp/o", "--ctx", "0"],
+        &["prune", "reap-collect", "--model", "/tmp/m", "--calib", "/tmp/c", "--output", "/tmp/o", "--max-tokens", "0"],
+        &["prune", "reap-collect", "--model", "/tmp/m", "--calib", "/tmp/c", "--output", "/tmp/o", "--token-weight", "bogus"],
+        &["prune", "reap-collect", "--bogus"],
+    ] {
+        let (code, _, err) = run_code(bad_rc);
+        assert_eq!(code, Some(2), "{bad_rc:?}: {err}");
+        assert!(err.contains("usage: prune reap-collect --model <gguf|hf-dir> --calib <file.txt> --output <reap.json> [--ctx N] [--max-tokens N] [--token-weight none|post-norm]"), "{err}");
+    }
+    for bad_rs in [
+        &["prune", "reap-slice"][..],
+        &["prune", "reap-slice", "--input", "/tmp/i", "--reap", "/tmp/r", "--output", "/tmp/o"],
+        &["prune", "reap-slice", "--input", "/tmp/i", "--reap", "/tmp/r", "--output", "/tmp/o", "--keep-experts", "abc"],
+        &["prune", "reap-slice", "--input", "/tmp/i", "--reap", "/tmp/r", "--output", "/tmp/o", "--keep-experts", "2", "--criterion", "bogus"],
+        &["prune", "reap-slice", "--bogus"],
+    ] {
+        let (code, _, err) = run_code(bad_rs);
+        assert_eq!(code, Some(2), "{bad_rs:?}: {err}");
+        assert!(err.contains("usage: prune reap-slice --input <gguf|hf-dir> --reap <reap.json> --output <out.gguf|dir> --keep-experts N [--criterion reap-mean|reap-mass] [--top-k K]"), "{err}");
     }
 
     for bad_strip in [
@@ -707,4 +736,35 @@ fn prune_and_hf_to_gguf_cli_help_usage_and_refusals_e1_1_to_e1_10_and_sigbus() {
         ],
         "strip-vision: leftover non-text tensor \"model.mm_projector.0.weight\" after normalization; refusing to write",
     );
+
+    // Slice 2 REAP CLI refusals (E2.1, E2.2, E2.3, E2.14 — exit 1).
+    let big_reap = work.join("oversized.reap.json");
+    std::fs::write(&big_reap, vec![b' '; 1_048_577]).unwrap();
+    let check_reap_err = |reap_file: &Path, needle: &str| {
+        let out_p = work.join("never-sliced.gguf");
+        let (code, _, err) = run_code(&[
+            "prune", "reap-slice", "--input", MISSING, "--reap", reap_file.to_str().unwrap(),
+            "--output", out_p.to_str().unwrap(), "--keep-experts", "2",
+        ]);
+        assert_eq!(code, Some(1), "expected exit 1 for {needle}: {err}");
+        assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+        assert!(!out_p.exists());
+    };
+    check_reap_err(&big_reap, &format!("reap-slice: REAP file {} is 1048577 bytes, over the 1048576-byte limit", big_reap.display()));
+    for (fname, body, needle) in [
+        ("e2-2a.json", r#"{"total_tokens":1}"#, "reap-slice: REAP file is missing schema"),
+        ("e2-2b.json", r#"{"schema":"wrong/0"}"#, "reap-slice: unsupported REAP schema \"wrong/0\" (expected \"rustymetal.reap/1\")"),
+        ("e2-3a.json", r#"{"schema":"rustymetal.reap/1","wsum_q":[]}"#, "reap-slice: REAP file has unknown field \"wsum_q\""),
+        ("e2-3b.json", r#"{"schema":"rustymetal.reap/1","model":{}}"#, "reap-slice: REAP file is missing field \"total_tokens\""),
+        ("e2-3c.json", r#"{"schema":"rustymetal.reap/1","schema":"rustymetal.reap/1"}"#, "reap-slice: REAP JSON contains duplicate key \"schema\""),
+        (
+            "e2-14.json",
+            r#"{"schema":"rustymetal.reap/1","model":{"arch":"qwen3moe","block_count":1,"expert_count":2,"expert_used_count":1,"hidden_size":8},"total_tokens":0,"criterion_meta":{"renormalize_router_weights":true,"gemma4_single_scale":false,"inkling2_loop_pass_norm":false,"nemotron_h_latent_norm":false,"token_weight":"none"},"blocks":[null]}"#,
+            "reap-slice: REAP file has total_tokens 0",
+        ),
+    ] {
+        let p = work.join(fname);
+        std::fs::write(&p, body).unwrap();
+        check_reap_err(&p, needle);
+    }
 }

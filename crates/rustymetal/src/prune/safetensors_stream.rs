@@ -130,6 +130,15 @@ pub struct StreamTensorEntry<'a> {
     pub src_end: usize,
 }
 
+/// One output tensor assembled zero-copy from one or more `[begin, end)` spans in a [`StreamReader`].
+pub struct StreamSlicedEntry<'a> {
+    pub out_name: String,
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    pub reader: &'a StreamReader,
+    pub spans: Vec<(usize, usize)>,
+}
+
 /// Canonical SIGBUS guard: refuse if the resolved `target` equals any canonicalized input file.
 pub fn check_not_input_file(
     target: &Path,
@@ -147,9 +156,9 @@ pub fn check_not_input_file(
 
 /// Build an 8-byte space-padded Safetensors header for `entries` and `metadata`, validating that
 /// all byte offsets fit and no duplicate tensor names exist.
-fn build_padded_header(
+fn build_padded_header_sliced(
     metadata: &[(String, String)],
-    entries: &[StreamTensorEntry<'_>],
+    entries: &[StreamSlicedEntry<'_>],
 ) -> Result<(Vec<u8>, u64)> {
     let mut header = String::from("{");
     let mut first = true;
@@ -171,11 +180,17 @@ fn build_padded_header(
         if e.out_name == "__metadata__" {
             return Err(Error::InvalidArgument("tensor name __metadata__ is reserved".into()));
         }
-        if e.src_end < e.src_begin {
-            return Err(Error::Internal(format!(
-                "inverted tensor range [{}, {}) for {:?}",
-                e.src_begin, e.src_end, e.out_name
-            )));
+        let mut span = 0usize;
+        for &(b, end_b) in &e.spans {
+            if end_b < b {
+                return Err(Error::Internal(format!(
+                    "inverted tensor range [{b}, {end_b}) for {:?}",
+                    e.out_name
+                )));
+            }
+            span = span
+                .checked_add(end_b - b)
+                .ok_or_else(|| Error::InvalidArgument(format!("tensor {:?} slice length overflows", e.out_name)))?;
         }
         let esize = format_dtype_size(&e.dtype)
             .ok_or_else(|| Error::Format(format!("{}: unknown dtype {:?}", e.out_name, e.dtype)))?;
@@ -184,7 +199,6 @@ fn build_padded_header(
             .iter()
             .try_fold(esize, |a, &d| a.checked_mul(d))
             .ok_or_else(|| Error::InvalidArgument(format!("tensor {:?} size overflows", e.out_name)))?;
-        let span = e.src_end - e.src_begin;
         if expected != span {
             return Err(Error::InvalidArgument(format!(
                 "tensor {:?}: {} {:?} needs {expected} bytes, slice has {span}",
@@ -235,12 +249,12 @@ fn build_padded_header(
     Ok((hbytes, offset))
 }
 
-/// Stream `entries` atomically to `output` via [`ReplacingFile`], borrowing raw tensor slices
-/// zero-copy from their [`StreamReader`]s and releasing mapped file pages after each tensor write.
-pub fn write_safetensors_shard(
+/// Stream multi-span `entries` atomically to `output` via [`ReplacingFile`], borrowing raw byte
+/// slices zero-copy from their [`StreamReader`]s and releasing mapped file pages per span.
+pub fn write_safetensors_sliced_shard(
     output: &Path,
     metadata: &[(String, String)],
-    entries: &[StreamTensorEntry<'_>],
+    entries: &[StreamSlicedEntry<'_>],
     canonical_inputs: &[PathBuf],
     on_tensor: Option<&TensorHook>,
     tensor_cursor: &mut usize,
@@ -248,7 +262,7 @@ pub fn write_safetensors_shard(
     let _scope = InterruptScope::enter();
     let out = ReplacingFile::create(output)?;
     check_not_input_file(out.target(), canonical_inputs, output)?;
-    let (hbytes, total_data_bytes) = build_padded_header(metadata, entries)?;
+    let (hbytes, total_data_bytes) = build_padded_header_sliced(metadata, entries)?;
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", output.display()));
     out.finish(|file| {
         let mut w = BufWriter::with_capacity(1 << 20, file);
@@ -261,14 +275,46 @@ pub fn write_safetensors_shard(
                 check_interrupt()?;
             }
             *tensor_cursor += 1;
-            let raw = e.reader.slice(e.src_begin, e.src_end)?;
-            w.write_all(raw).map_err(io)?;
-            e.reader.release(e.src_begin, e.src_end);
+            for &(b, end_b) in &e.spans {
+                let raw = e.reader.slice(b, end_b)?;
+                w.write_all(raw).map_err(io)?;
+                e.reader.release(b, end_b);
+            }
         }
         w.flush().map_err(io)?;
         Ok(())
     })?;
     Ok(total_data_bytes)
+}
+
+/// Stream `entries` atomically to `output` via [`ReplacingFile`], borrowing raw tensor slices
+/// zero-copy from their [`StreamReader`]s and releasing mapped file pages after each tensor write.
+pub fn write_safetensors_shard(
+    output: &Path,
+    metadata: &[(String, String)],
+    entries: &[StreamTensorEntry<'_>],
+    canonical_inputs: &[PathBuf],
+    on_tensor: Option<&TensorHook>,
+    tensor_cursor: &mut usize,
+) -> Result<u64> {
+    let sliced: Vec<StreamSlicedEntry<'_>> = entries
+        .iter()
+        .map(|e| StreamSlicedEntry {
+            out_name: e.out_name.clone(),
+            dtype: e.dtype.clone(),
+            shape: e.shape.clone(),
+            reader: e.reader,
+            spans: vec![(e.src_begin, e.src_end)],
+        })
+        .collect();
+    write_safetensors_sliced_shard(
+        output,
+        metadata,
+        &sliced,
+        canonical_inputs,
+        on_tensor,
+        tensor_cursor,
+    )
 }
 
 /// Atomically write `bytes` to `output` via [`ReplacingFile`] after checking interrupts and the

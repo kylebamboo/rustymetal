@@ -59,7 +59,7 @@ subcommands:
   imatrix                        Collect bit-exact calibration importance matrices for GGUF quantisation
   hf-to-gguf    (hf_to_gguf)     Convert HF safetensors -> GGUF (f16, bf16, f32; optional --text-only)
   quantize                       Convert HF safetensors -> GGUF and quantise (Q4_K_M, Q5_K_M, Q3_K_M, ...)
-  prune                          Structural model pruning (strip-vision)
+  prune                          Structural model pruning (strip-vision, reap-collect, reap-slice)
   eval-ppl      (eval_ppl, ppl)  Chunked perplexity and KL-divergence evaluation (reference perplexity method)
   long-context  (long_context)   32k-128k+ benchmark, needle-in-a-haystack, exactness & profiler harness
   steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
@@ -231,12 +231,19 @@ options:
 }
 
 mod prune_cli {
-    use rustymetal::Error;
+    use rustymetal::prune::reap::{ReapCriterion, TokenWeight};
+    use rustymetal::prune::reap_collect::{ReapCollectOptions, collect_reap_path};
+    use rustymetal::prune::reap_slice::{
+        IMATRIX_INVALIDATION_WARNING, ReapSliceOptions, reap_slice_path,
+    };
     use rustymetal::prune::strip_vision::{StripVisionOptions, strip_vision_dir};
+    use rustymetal::{Device, Error};
     use std::path::PathBuf;
 
     const SUB_USAGE: &str = "usage: prune strip-vision|reap-collect|reap-slice|width-ridge";
     const STRIP_USAGE: &str = "usage: prune strip-vision --input <hf-dir> --output <out-dir>";
+    const REAP_COLLECT_USAGE: &str = "usage: prune reap-collect --model <gguf|hf-dir> --calib <file.txt> --output <reap.json> [--ctx N] [--max-tokens N] [--token-weight none|post-norm]";
+    const REAP_SLICE_USAGE: &str = "usage: prune reap-slice --input <gguf|hf-dir> --reap <reap.json> --output <out.gguf|dir> --keep-experts N [--criterion reap-mean|reap-mass] [--top-k K]";
 
     const HELP: &str = "\
 rustymetal prune — Structural model pruning CLI
@@ -246,6 +253,8 @@ usage:
 
 subcommands:
   strip-vision   Strip multimodal vision/audio towers, unwrap language_model prefixes & promote text_config
+  reap-collect   Collect bit-exact T0 REAP MoE calibration statistics (ExecMode::Exact)
+  reap-slice     Zero-dequant raw-byte MoE expert slicing for GGUF and HF Safetensors checkpoints
 
 Run `rustymetal prune <subcommand> --help` for subcommand options.";
 
@@ -258,6 +267,37 @@ usage:
 options:
   --input <hf-dir>         Multimodal Hugging Face safetensors directory (required)
   --output <out-dir>       New output directory path (required; refuses existing or input directory)
+  -h, --help               Print this help and exit";
+
+    const REAP_COLLECT_HELP: &str = "\
+rustymetal prune reap-collect — Collect Exact-tier T0 REAP MoE expert activation statistics
+
+usage:
+  rustymetal prune reap-collect --model <gguf|hf-dir> --calib <file.txt> --output <reap.json> [--ctx N] [--max-tokens N] [--token-weight none|post-norm]
+
+options:
+  --model <gguf|hf-dir>    Source MoE GGUF file or Hugging Face safetensors directory (required)
+  --calib <file.txt>       UTF-8 calibration text file (required; BOS/PAD/template tokens filtered)
+  --output <reap.json>     Output rustymetal.reap/1 JSON path (required; <= 1 MiB atomic write)
+  --ctx <N>                Tokens per cacheless calibration chunk >= 1 (default: 512)
+  --max-tokens <N>         Maximum compacted calibration tokens >= 1 (default: all)
+  --token-weight <MODE>    Token weighting: none | post-norm (default: none)
+  --cpu                    Run on pure-Rust CPU reference stream (byte-identical JSON to GPU)
+  -h, --help               Print this help and exit";
+
+    const REAP_SLICE_HELP: &str = "\
+rustymetal prune reap-slice — Zero-dequant raw-byte MoE expert slicer for GGUF & HF Safetensors
+
+usage:
+  rustymetal prune reap-slice --input <gguf|hf-dir> --reap <reap.json> --output <out.gguf|dir> --keep-experts N [--criterion reap-mean|reap-mass] [--top-k K]
+
+options:
+  --input <gguf|hf-dir>    Input MoE GGUF file or Hugging Face safetensors directory (required)
+  --reap <reap.json>       rustymetal.reap/1 JSON calibration file from reap-collect (required)
+  --output <out.gguf|dir>  Output .gguf file or new HF directory (required; atomic commit)
+  --keep-experts <N>       Routed experts kept per MoE block (required; multiple of n_group)
+  --criterion <CRIT>       Scoring rule: reap-mean | reap-mass (default: reap-mean)
+  --top-k <K>              Override expert_used_count / num_experts_per_tok (default: model top_k)
   -h, --help               Print this help and exit";
 
     fn fail_err(e: Error) -> ! {
@@ -278,6 +318,8 @@ options:
         match sub.as_str() {
             "-h" | "--help" => println!("{HELP}"),
             "strip-vision" => run_strip_vision(&args[1..]),
+            "reap-collect" => run_reap_collect(&args[1..]),
+            "reap-slice" => run_reap_slice(&args[1..]),
             _ => {
                 eprintln!("{SUB_USAGE}");
                 std::process::exit(2);
@@ -328,6 +370,135 @@ options:
             report.stripped_tensors,
             report.kept_tensors,
             report.written_shards,
+            output.display()
+        );
+    }
+
+    fn run_reap_collect(args: &[String]) {
+        if args.iter().any(|a| a == "-h" || a == "--help") {
+            println!("{REAP_COLLECT_HELP}");
+            return;
+        }
+        let usage = || -> ! {
+            eprintln!("{REAP_COLLECT_USAGE}");
+            std::process::exit(2)
+        };
+        let mut model: Option<PathBuf> = None;
+        let mut calib: Option<PathBuf> = None;
+        let mut output: Option<PathBuf> = None;
+        let mut opts = ReapCollectOptions::default();
+        let mut cpu = false;
+
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            if arg == "--cpu" {
+                cpu = true;
+                continue;
+            }
+            let (flag, val) = match arg.split_once('=') {
+                Some((f, v)) => (f, v),
+                None => (arg.as_str(), it.next().map(String::as_str).unwrap_or_else(|| usage())),
+            };
+            if val.is_empty() {
+                usage();
+            }
+            match flag {
+                "--model" => model = Some(PathBuf::from(val)),
+                "--calib" => calib = Some(PathBuf::from(val)),
+                "--output" => output = Some(PathBuf::from(val)),
+                "--ctx" => {
+                    opts.ctx = val.parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or_else(|| usage());
+                }
+                "--max-tokens" => {
+                    opts.max_tokens =
+                        Some(val.parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or_else(|| usage()));
+                }
+                "--token-weight" => {
+                    opts.token_weight = TokenWeight::parse(val).unwrap_or_else(|| usage());
+                }
+                _ => usage(),
+            }
+        }
+        let (Some(model), Some(calib), Some(output)) = (model, calib, output) else {
+            usage()
+        };
+        rustymetal::gguf_write::install_interrupt_handler();
+        let dev = if cpu { Device::Cpu } else { Device::Gpu };
+        let art = collect_reap_path(&model, &calib, &output, dev, &opts).unwrap_or_else(|e| fail_err(e));
+        let moe_blocks = art.blocks.iter().filter(|b| b.is_some()).count();
+        println!(
+            "reap-collect: collected {} token(s) across {moe_blocks}/{} MoE block(s) (E={}) -> {}",
+            art.total_tokens,
+            art.model.block_count,
+            art.model.expert_count,
+            output.display()
+        );
+    }
+
+    fn run_reap_slice(args: &[String]) {
+        if args.iter().any(|a| a == "-h" || a == "--help") {
+            println!("{REAP_SLICE_HELP}");
+            return;
+        }
+        let usage = || -> ! {
+            eprintln!("{REAP_SLICE_USAGE}");
+            std::process::exit(2)
+        };
+        let mut input: Option<PathBuf> = None;
+        let mut reap: Option<PathBuf> = None;
+        let mut output: Option<PathBuf> = None;
+        let mut keep_experts: Option<usize> = None;
+        let mut criterion = ReapCriterion::ReapMean;
+        let mut top_k: Option<usize> = None;
+
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let (flag, val) = match arg.split_once('=') {
+                Some((f, v)) => (f, v),
+                None => (arg.as_str(), it.next().map(String::as_str).unwrap_or_else(|| usage())),
+            };
+            if val.is_empty() {
+                usage();
+            }
+            match flag {
+                "--input" => input = Some(PathBuf::from(val)),
+                "--reap" => reap = Some(PathBuf::from(val)),
+                "--output" => output = Some(PathBuf::from(val)),
+                "--keep-experts" => {
+                    keep_experts = Some(val.parse::<usize>().unwrap_or_else(|_| usage()));
+                }
+                "--criterion" => {
+                    criterion = ReapCriterion::parse(val).unwrap_or_else(|| usage());
+                }
+                "--top-k" => {
+                    top_k = Some(val.parse::<usize>().unwrap_or_else(|_| usage()));
+                }
+                _ => usage(),
+            }
+        }
+        let (Some(input), Some(reap), Some(output), Some(keep_experts)) =
+            (input, reap, output, keep_experts)
+        else {
+            usage()
+        };
+        rustymetal::gguf_write::install_interrupt_handler();
+        let opts = ReapSliceOptions {
+            keep_experts,
+            criterion,
+            top_k,
+            on_tensor: None,
+        };
+        let report = reap_slice_path(&input, &reap, &output, &opts).unwrap_or_else(|e| fail_err(e));
+        eprintln!("{IMATRIX_INVALIDATION_WARNING}");
+        println!(
+            "reap-slice: kept {}/{} experts (top_k={}) across {} MoE block(s) ({} sliced, {} copied, {} dropped) -> {}",
+            report.kept_experts,
+            report.old_experts,
+            report.eff_top_k,
+            report.moe_blocks_sliced,
+            report.sliced_tensors,
+            report.copied_tensors,
+            report.dropped_tensors,
             output.display()
         );
     }

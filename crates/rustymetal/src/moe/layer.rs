@@ -640,6 +640,9 @@ impl SparseMoe {
             }
             out = out.try_binary(&sh, BinaryOp::Add)?;
         }
+        if crate::prune::reap_collect::is_active() {
+            crate::prune::reap_collect::tap_sparse_moe(self, &logits, &idx, &w, &y, &out, dt)?;
+        }
         Ok(MoeTrace { idx, weights: w, out: out.try_reshape(x.shape())? })
     }
 }

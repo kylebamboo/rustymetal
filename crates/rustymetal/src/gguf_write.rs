@@ -232,16 +232,49 @@ impl<W: Write> GgufWriter<W> {
         self.tensors.get(self.next)
     }
 
+    /// Write zero padding up to the file's `general.alignment` without heap allocation.
+    fn write_pad(&mut self, mut pad: usize) -> Result<()> {
+        const ZEROS: [u8; 4096] = [0u8; 4096];
+        while pad > 0 {
+            let chunk = pad.min(ZEROS.len());
+            self.out.write_all(&ZEROS[..chunk]).map_err(io)?;
+            pad -= chunk;
+        }
+        Ok(())
+    }
+
     /// Write the next tensor's bytes (exactly its `nbytes`), then zero padding to the alignment.
     pub fn write_tensor(&mut self, data: &[u8]) -> Result<()> {
-        let t = self.tensors.get(self.next).ok_or_else(|| Error::InvalidArgument("GGUF write: every tensor is already written".into()))?;
+        self.write_tensor_slices(&[data])
+    }
+
+    /// Stream the next tensor's raw payload across zero-copy `slices` (whose byte lengths must sum
+    /// to `nbytes`), followed by zero padding to `general.alignment` without intermediate buffers.
+    pub fn write_tensor_slices(&mut self, slices: &[&[u8]]) -> Result<()> {
+        let t = self
+            .tensors
+            .get(self.next)
+            .ok_or_else(|| Error::InvalidArgument("GGUF write: every tensor is already written".into()))?;
         let (_, nbytes) = self.layout[self.next];
-        if data.len() != nbytes {
-            return Err(Error::InvalidArgument(format!("GGUF tensor {:?} ({} {:?}): {} bytes, expected {nbytes}", t.name, t.ty.name(), t.dims, data.len())));
+        let total = slices
+            .iter()
+            .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
+            .ok_or_else(|| Error::InvalidArgument(format!("GGUF tensor {:?}: slice length overflows", t.name)))?;
+        if total != nbytes {
+            return Err(Error::InvalidArgument(format!(
+                "GGUF tensor {:?} ({} {:?}): {total} bytes, expected {nbytes}",
+                t.name,
+                t.ty.name(),
+                t.dims
+            )));
         }
-        self.out.write_all(data).map_err(io)?;
+        for s in slices {
+            if !s.is_empty() {
+                self.out.write_all(s).map_err(io)?;
+            }
+        }
         let pad = nbytes.next_multiple_of(self.align) - nbytes;
-        self.out.write_all(&vec![0u8; pad]).map_err(io)?;
+        self.write_pad(pad)?;
         self.next += 1;
         Ok(())
     }
@@ -380,5 +413,46 @@ mod tests {
         assert!(w.write_tensor(&[]).is_err());
         let file = w.finish().unwrap();
         assert_eq!(parse_header(&file).unwrap().tensors.len(), 0);
+    }
+
+    #[test]
+    fn write_tensor_slices_matches_contiguous_and_preserves_16k_alignment() {
+        for align in [None, Some(64u32), Some(16384u32)] {
+            let mut m = md();
+            if let Some(a) = align {
+                m.push(("general.alignment".into(), Value::U32(a)));
+            }
+            let sp = vec![
+                TensorSpec { name: "exps".into(), ty: GgmlType::Q8_0, dims: vec![32, 2, 2] },
+                TensorSpec { name: "bias".into(), ty: GgmlType::F32, dims: vec![2] },
+            ];
+            let chunk0: Vec<u8> = (0..68u8).collect();
+            let chunk1: Vec<u8> = (100..168u8).collect();
+            let mut full_exps = chunk0.clone();
+            full_exps.extend_from_slice(&chunk1);
+            let b0 = 1.5f32.to_le_bytes();
+            let b1 = (-2.25f32).to_le_bytes();
+            let mut full_bias = Vec::from(b0);
+            full_bias.extend_from_slice(&b1);
+
+            let mut w_contig = GgufWriter::new(Vec::new(), &m, sp.clone()).unwrap();
+            w_contig.write_tensor(&full_exps).unwrap();
+            w_contig.write_tensor(&full_bias).unwrap();
+            let expected = w_contig.finish().unwrap();
+
+            let mut w_sliced = GgufWriter::new(Vec::new(), &m, sp).unwrap();
+            assert!(w_sliced.write_tensor_slices(&[&chunk0[..67], &chunk1]).is_err());
+            w_sliced.write_tensor_slices(&[&chunk0, &[], &chunk1]).unwrap();
+            w_sliced.write_tensor_slices(&[&b0, &b1]).unwrap();
+            let got = w_sliced.finish().unwrap();
+
+            assert_eq!(got, expected, "align={align:?}");
+            let h = parse_header(&got).unwrap();
+            assert_eq!(h.alignment, align.unwrap_or(32) as usize);
+            assert_eq!(h.data_start % h.alignment, 0);
+            for t in &h.tensors {
+                assert_eq!(t.offset % h.alignment, 0);
+            }
+        }
     }
 }

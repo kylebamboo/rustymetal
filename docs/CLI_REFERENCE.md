@@ -338,4 +338,34 @@ opts.text_only = true;
 convert_hf_dir(Path::new("./Mistral-Small-4"), Path::new("./mistral4-bf16.gguf"), &opts)?;
 ```
 
+### 8.3 `rustymetal prune reap-collect` & `rustymetal prune reap-slice` CLI reference
+
+Router-Weighted Expert Activation Pruning (`REAP`, [FP_CONTRACT_PRUNE.md](FP_CONTRACT_PRUNE.md)) collects exact **T0** host `f64` per-expert firing counts and router-weighted output norms under **`ExecMode::Exact`** (`GPU == CPU` byte-identical `rustymetal.reap/1` JSON, `<= 1 MiB`) and slices GGUF or Hugging Face Safetensors MoE checkpoints via zero-dequant raw-byte streaming (`peak_metal_alloc_bytes == 0`).
+
+```sh
+# 1. Collect exact REAP calibration statistics (ExecMode::Exact; refuses ExecMode::Fast)
+rustymetal prune reap-collect --model <gguf|hf-dir> --calib <file.txt> --output <reap.json> \
+  [--ctx N] [--max-tokens N] [--token-weight none|post-norm] [--cpu]
+
+# 2. Slice GGUF or HF Safetensors MoE checkpoint to N experts per block (zero dequantisation)
+rustymetal prune reap-slice --input <gguf|hf-dir> --reap <reap.json> --output <out.gguf|dir> \
+  --keep-experts N [--criterion reap-mean|reap-mass] [--top-k K]
+```
+
+| Subcommand & Flag | Default | Accepted Values | Guidance |
+|---|---|---|---|
+| `reap-collect --model <PATH>` | *(required)* | `.gguf` or HF dir | MoE model checkpoint; evaluated strictly in `ExecMode::Exact` (`E2.17` refuses `Fast`). |
+| `reap-collect --calib <FILE>` | *(required)* | UTF-8 `.txt` | Calibration text; BOS/EOS/PAD/template tokens are pre-filtered before chunking and the final partial chunk runs unpadded. |
+| `reap-collect --output <FILE>` | *(required)* | `.json` path | Atomically writes `rustymetal.reap/1` JSON (`<= 1,048,576 B`, `E2.13`; aborts without writing on non-finite values, `E2.15`). |
+| `reap-collect --ctx <N>` | `512` | `>= 1` | Maximum tokens per cacheless calibration forward pass. |
+| `reap-collect --max-tokens <N>` | All valid | `>= 1` | Optional cap on compacted valid calibration tokens. |
+| `reap-collect --token-weight <MODE>` | `none` | `none`, `post-norm` | Optional RMS normalization of expert norms by layer MoE output (`none` required on `inkling2_loop`, which uses pre-`ffn_norm` pass-norm). |
+| `reap-collect --cpu` | Off (`Gpu`) | Flag | Runs the pure-Rust CPU reference stream (byte-identical `rustymetal.reap/1` JSON to `Gpu`). |
+| `reap-slice --input <PATH>` | *(required)* | `.gguf` or HF dir | Source MoE GGUF file or HF Safetensors directory (`E2.4–E2.6` verify header & `criterion_meta` match). |
+| `reap-slice --reap <FILE>` | *(required)* | `rustymetal.reap/1` | Calibration artifact from `reap-collect` (`<= 1 MiB`, `E2.1–E2.3`, `E2.14`). |
+| `reap-slice --output <PATH>` | *(required)* | `.gguf` or new dir | Atomic output GGUF (`GgufWriter::write_tensor_slices`, preserving `general.alignment`) or new HF directory (`safetensors_stream`). Emits `W2.1` imatrix invalidation warning on `stderr`. |
+| `reap-slice --keep-experts <N>` | *(required)* | `1..=E` | Routed experts kept per MoE block (`E2.7`). Group-routed models (`n_group > 1`) require `N % n_group == 0` (`E2.9`), keeping top `N / n_group` per contiguous group. |
+| `reap-slice --criterion <CRIT>` | `reap-mean` | `reap-mean`, `reap-mass` | `reap-mean = wsum[e] / max(fire[e], 1)`; `reap-mass = wsum[e] / max(token_passes, 1)` (`E2.16` refuses non-finite scores; ties broken by ascending expert ID). |
+| `reap-slice --top-k <K>` | Model `top_k` | `1..=max_k` | Optional override for `{arch}.expert_used_count` / `num_experts_per_tok` (`max_k = min(keep_experts, (keep_experts / n_group) * topk_group)` when `n_group > 1`, `E2.8`). |
+
 ---

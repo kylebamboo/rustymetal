@@ -94,8 +94,14 @@ pub(crate) fn forward_hidden(model: &LlamaModel, nh: &NemotronHExtra, tokens: &[
                 let (y, st) = m.forward(&h, prev, mm)?;
                 (y, None, Some(st))
             }
-            NhMixer::Ffn(f) => (f.forward_with(&h.try_reshape(&[b * t, c.hidden_size])?, mm)?.try_reshape(&[b, t, c.hidden_size])?, None, None),
-            NhMixer::Moe(m) => (m.forward(&h.try_reshape(&[b * t, c.hidden_size])?, mm)?.try_reshape(&[b, t, c.hidden_size])?, None, None),
+            NhMixer::Ffn(f) => {
+                let _reap_blk = crate::prune::reap_collect::enter_block(if nh.config.lfm2.is_some() { i / 2 } else { i });
+                (f.forward_with(&h.try_reshape(&[b * t, c.hidden_size])?, mm)?.try_reshape(&[b, t, c.hidden_size])?, None, None)
+            }
+            NhMixer::Moe(m) => {
+                let _reap_blk = crate::prune::reap_collect::enter_block(i);
+                (m.forward(&h.try_reshape(&[b * t, c.hidden_size])?, mm)?.try_reshape(&[b, t, c.hidden_size])?, None, None)
+            }
         };
         x = x.try_binary(&out.try_astype(dt)?, BinaryOp::Add)?;
         // A multi-token call evaluates block by block: a lazy graph over all blocks would keep every

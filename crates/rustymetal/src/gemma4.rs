@@ -540,6 +540,7 @@ fn gemma4_layer(
     let y_ffn = match &gl.moe {
         None => gl.post_ffn_norm.forward(&yd_mlp)?,
         Some(moe) => {
+            let _reap_blk = crate::prune::reap_collect::enter_block(i);
             let y1 = moe.post_ffw_norm_1.forward(&yd_mlp)?;
             let y2 = run_gemma4_moe_mode(
                 moe,
