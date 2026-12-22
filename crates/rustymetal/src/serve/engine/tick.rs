@@ -11,7 +11,10 @@ use crate::serve::batch_prefill::{CoopChunkPolicy, ServeProfile};
 use crate::serve::chat::default_stop_token_ids;
 use crate::serve::embed::{EmbedJob, RerankJob};
 use crate::serve::spec::{SlotDraftState, SpecConfig, SpecCtx};
-use crate::serve::radix::{ActiveJob, EngineSlot, RadixPrefixCache, publish_completed_anchors, step_slot};
+use crate::serve::radix::{
+    ActiveJob, EngineSlot, RadixPrefixCache, RewindRingConfig, SlotRewindRing, cancel_active_slot,
+    capture_slot_checkpoint, publish_completed_anchors, step_slot,
+};
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use std::sync::Arc;
@@ -29,6 +32,7 @@ pub(in crate::serve) struct EngineCtx<'a> {
     pub(in crate::serve) allow_prefix_reuse: bool,
     pub(in crate::serve) allow_spec_lookup: bool,
     pub(in crate::serve) is_recurrent_model: bool,
+    pub(in crate::serve) rewind_ring: RewindRingConfig,
     pub(in crate::serve) mtp_draft_k: usize,
     pub(in crate::serve) mtp_draft_p_min: f32,
     pub(in crate::serve) mtp_min_accept: f32,
@@ -86,7 +90,9 @@ pub fn run_engine_loop(
         admit_jobs(&ctx, &mut st, work.admit);
         run_embed_jobs(ctx.model, work.embed);
         run_rerank_jobs(ctx.model, ctx.tok, &mut st.rerank_cache, work.rerank);
-        crate::serve::ctx_shift::shift_full_slots(ctx.model, ctx.sched.ctx_size, ctx.sched.persist(), &mut st.slots);
+        crate::serve::ctx_shift::shift_full_slots(
+            ctx.model, ctx.sched.ctx_size, ctx.sched.persist(), Some(ctx.sched), &mut st.slots,
+        );
         step_slots(&ctx, &mut st);
         if let Some(disk) = st.disk.as_mut() {
             disk.drain_spills(ctx.model, ctx.kv_cfg, st.radix.take_spills());
@@ -124,6 +130,8 @@ impl<'a> EngineCtx<'a> {
                 || model.inkling2.is_some()
                 || model.glm5.is_some()
                 || model.nemotron_h.is_some();
+        let (rw_slots, rw_mib) = sched.rewind_options();
+        let rewind_ring = RewindRingConfig::for_model(rw_slots, rw_mib, allow_prefix_reuse, model, &kv_cfg);
         Ok(EngineCtx {
             model,
             tok,
@@ -135,6 +143,7 @@ impl<'a> EngineCtx<'a> {
             allow_prefix_reuse,
             allow_spec_lookup,
             is_recurrent_model,
+            rewind_ring,
             mtp_draft_k,
             mtp_draft_p_min,
             mtp_min_accept,
@@ -190,9 +199,14 @@ impl EngineState {
                     active: None,
                     shifted_keep: None,
                     lora: Default::default(),
+                    cache_gen: 0,
+                    rewind_ring: SlotRewindRing::new(id, ctx.rewind_ring),
                 })
             })
             .collect::<Result<_>>()?;
+        for s in &slots {
+            ctx.sched.update_slot_rewind(s.id, s.rewind_ring.status());
+        }
         let rerank_cache = model.new_cache_with(kv_cfg)?;
         let vocab_trie = VocabByteTrie::build(ctx.tok, &ctx.stop_ids, model.config.vocab_size).ok();
         Ok(EngineState { radix, clock: 0, slots, rerank_cache, vocab_trie, disk })
@@ -308,6 +322,7 @@ fn step_slots(ctx: &EngineCtx<'_>, st: &mut EngineState) {
         ctx.allow_prefix_reuse,
         ctx.allow_spec_lookup,
         true,
+        ctx.rewind_ring,
         ctx.mtp_draft_k,
         ctx.mtp_draft_p_min,
         &ctx.spec,
@@ -341,17 +356,16 @@ fn step_slots(ctx: &EngineCtx<'_>, st: &mut EngineState) {
 /// Phase 5b: step one fallback slot (prefill chunk or decode token), then retire, keep or reset it.
 /// Returns the number of prompt tokens forward-evaluated (`0` on decode, cancel, or error).
 fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize, step_prefill_chunk: usize) -> usize {
-    let slot = &mut st.slots[slot_idx];
-    let Some(mut act) = slot.active.take() else {
+    let Some(mut act) = st.slots[slot_idx].active.take() else {
         return 0;
     };
     if act.job.cancelled.load(Ordering::Relaxed) {
-        abort_cancelled_slot(ctx, &mut st.radix, &mut st.clock, slot, &act);
+        abort_cancelled_slot(ctx, &mut st.radix, &mut st.clock, &mut st.slots[slot_idx], &act);
         return 0;
     }
     st.clock += 1;
     ctx.sched.metrics.inc_decode();
-    let _lora = crate::lora::override_adapter(slot.lora.adapter.clone());
+    let _lora = crate::lora::override_adapter(st.slots[slot_idx].lora.adapter.clone());
     let (prev_pos, prev_reused) = (act.prefill_pos, act.reused_tokens);
     let step_res = step_slot(
         ctx.model,
@@ -366,8 +380,11 @@ fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize
         ctx.mtp_min_accept,
         &ctx.spec,
         &mut st.radix,
+        ctx.rewind_ring,
+        ctx.sched,
         st.clock,
-        slot,
+        &mut st.slots,
+        slot_idx,
         &mut act,
     );
     let evaluated = act
@@ -376,10 +393,11 @@ fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize
         .saturating_sub(act.reused_tokens.saturating_sub(prev_reused));
     match step_res {
         Ok(true) => {
-            finish_completed_job(ctx, &mut st.radix, &mut st.clock, slot, &act);
+            finish_completed_job(ctx, &mut st.radix, &mut st.clock, &mut st.slots, slot_idx, &act);
             evaluated
         }
         Ok(false) => {
+            let slot = &mut st.slots[slot_idx];
             ctx.sched.update_slot(
                 slot.id,
                 true,
@@ -391,45 +409,33 @@ fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize
             evaluated
         }
         Err(e) => {
-            reset_slot_after_error(ctx, slot, &act, &e);
+            reset_slot_after_error(ctx, &mut st.slots[slot_idx], &act, &e);
             0
         }
     }
 }
 
-/// Phase 5b (cancelled): flush pending MTP state, publish completed anchors and mark the slot idle.
+/// Phase 5b (cancelled): unified SSE cancel cleanup (drain cache, never push aborted turn).
 fn abort_cancelled_slot(
     ctx: &EngineCtx<'_>, radix: &mut RadixPrefixCache, clock: &mut u64, slot: &mut EngineSlot, act: &ActiveJob,
 ) {
-    eprintln!("[slot {}] req #{}: client disconnected, aborting slot", slot.id, act.job.req_id);
-    if let Err(e) = crate::serve::radix::flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref()) {
-        eprintln!("[slot {}] req #{}: mtp flush on cancel failed: {e}", slot.id, act.job.req_id);
-        if let Some(ms) = slot.mtp_state.as_mut() {
-            ms.clear();
-        }
-        slot.mtp_last_hc = None;
-    }
-    *clock += 1;
-    publish_completed_anchors(
-        slot,
-        radix,
-        act.job.prompt_tokens.len(),
-        ctx.allow_prefix_reuse && act.job.cache_prompt,
-        *clock,
+    cancel_active_slot(
+        ctx.model, ctx.kv_cfg, ctx.allow_prefix_reuse, radix, ctx.sched, clock, slot, act,
     );
-    ctx.sched.update_slot(slot.id, false, None, slot.cached_tokens.len(), 0);
 }
 
-/// Phase 5b (done): log request throughput, publish completed anchors and mark the slot idle.
+/// Phase 5b (done): log request throughput, publish completed anchors, capture turn-end ring
+/// checkpoint, and mark the slot idle.
 fn finish_completed_job(
-    ctx: &EngineCtx<'_>, radix: &mut RadixPrefixCache, clock: &mut u64, slot: &mut EngineSlot, act: &ActiveJob,
+    ctx: &EngineCtx<'_>, radix: &mut RadixPrefixCache, clock: &mut u64,
+    slots: &mut [EngineSlot], slot_idx: usize, act: &ActiveJob,
 ) {
     let elapsed = act.started_at.elapsed().as_secs_f64().max(1e-6);
     let dec_s = act.prefill_done_at.map_or(elapsed, |t| t.elapsed().as_secs_f64().max(1e-6));
     let n_gen = act.completion_tokens;
+    let slot_id = slots[slot_idx].id;
     eprintln!(
-        "[slot {}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode{}{})",
-        slot.id,
+        "[slot {slot_id}] req #{}: done ({} prompt [{} cached] + {} gen tokens in {:.2}s, {:.1} tok/s decode{}{})",
         act.job.req_id,
         act.job.prompt_tokens.len(),
         act.reused_tokens,
@@ -441,15 +447,28 @@ fn finish_completed_job(
     );
     ctx.sched.metrics.record_completion(act);
     *clock += 1;
-    slot.last_used = *clock;
+    slots[slot_idx].last_used = *clock;
     publish_completed_anchors(
-        slot,
+        &slots[slot_idx],
         radix,
         act.job.prompt_tokens.len(),
         ctx.allow_prefix_reuse && act.job.cache_prompt,
         *clock,
     );
-    ctx.sched.update_slot(slot.id, false, None, slot.cached_tokens.len(), n_gen);
+    if !act.job.cancelled.load(Ordering::Relaxed) {
+        let _ = capture_slot_checkpoint(
+            slots,
+            slot_idx,
+            false,
+            ctx.allow_prefix_reuse,
+            act.job.cache_prompt,
+            ctx.rewind_ring,
+            *clock,
+            Some(ctx.sched),
+        );
+    }
+    ctx.sched.update_slot(slot_id, false, None, slots[slot_idx].cached_tokens.len(), n_gen);
+    ctx.sched.update_slot_rewind(slot_id, slots[slot_idx].rewind_ring.status());
 }
 
 /// Phase 5b (error): report the error to the client and reset the slot to a fresh, anchor-free cache.
@@ -469,6 +488,7 @@ fn reset_slot_after_error(ctx: &EngineCtx<'_>, slot: &mut EngineSlot, act: &Acti
     slot.shared_anchor = None;
     slot.body_anchor = None;
     slot.prompt_anchor = None;
+    slot.invalidate_rewind_ring(Some(ctx.sched));
     ctx.sched.update_slot(slot.id, false, None, 0, 0);
 }
 
@@ -588,6 +608,7 @@ pub(in crate::serve) fn step_decode_pass(
         ctx.allow_prefix_reuse,
         ctx.allow_spec_lookup,
         allow_piggyback,
+        ctx.rewind_ring,
         ctx.mtp_draft_k,
         ctx.mtp_draft_p_min,
         &ctx.spec,

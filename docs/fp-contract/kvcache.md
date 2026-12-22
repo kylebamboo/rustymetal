@@ -145,6 +145,28 @@ rows depend only on the cache contents and the query position:
   every row still visible from it; in window mode each chunk first copies the visible ring rows it will
   overwrite: at most `W - 1` per layer per call). A one-chunk call is not: the caller evals its rows.
 
+**Turn-boundary host-blob rewind ring (`kvcache::rewind`, `serve::radix::ring`).**
+For full-mode (`config.window.is_none()`) recurrent/hybrid caches (`has_recurrent_state() == true`, canonical
+predicate across `linear`, `qwen4_ple_conv`, `qwen4_prev_tokens`, `inkling2_conv`), [`kvcache::rewind`] captures
+turn-boundary and pinned-prefix checkpoints into pageable host `Box<[u8]>` buffers (`0 B` wired Metal RAM for
+inactive entries, `#![forbid(unsafe_code)]`, zero in-place `MTLBuffer` mutation):
+- **Captured fields:** per-layer `LinearState` (`conv`, `s`), `qwen4_ple_conv`, `qwen4_prev_tokens`,
+  `inkling2_conv`, `mm_pos`, and optional `mtp_last_hc` (`<= 32 KiB`). Zero KV (`layers`, `qwen4_idx_*`, `mla_kv`)
+  or `MtpState` KV handles are held; in-slot rewind reuses intact KV rows `0..token_len` in place (preserving
+  `donatable(2, 2)` and avoiding CoW) and truncates `MtpState` in place to `token_len.saturating_sub(1)`.
+- **Capture & restore:** capture runs `try_contiguous` + `crate::eval` + `st.buffer().to_vec::<u8>` into
+  `Box<[u8]>`; restore validates `(slot_id, cache_gen, lora, arch_fingerprint, kv_quant_tag, layer_count,
+  layer_mask, tensor (dtype, shape, bytes), token_len <= cache.len())` atomically before any mutation, allocates
+  fresh pooled `Storage::alloc` + `s.write` + `Array::from_storage`, and clears `qwen4_last_res_hc = None` (also
+  cleared by `truncate_stateless` and `restore_prefix`).
+- **Schedule invariant & 0-ULP guarantee:** under `ExecMode::Exact` with matching post-boundary forward call
+  segmentation, rewinding to a checkpoint and continuing produces **0-ULP (`to_bits()`)** identical logits and
+  recurrent states to a fresh forward of the rewound prefix plus suffix (the full-mode prefill FTZ zero-sign
+  corner above is an inter-schedule artefact, not a tolerance). Any metadata, shape, or budget violation fails
+  closed without mutating the live cache (dropping oversized/failed snapshots or rejecting restore to a fresh
+  prefill with HTTP 200).
+
+
 **Paged full-mode KV pool (`PagedKvPool` ↔ `reference::kvcache::paged_attention` ↔ `kv_paged_*` in `kvcache.metal`).**
 In full unquantised mode, [`PagedKvPool::try_attention_layer`] and [`PagedKvPool::try_attention_layer_batch`]
 (`Prim::KvAttentionPaged`) read keys and values through each sequence's physical block table in ascending logical

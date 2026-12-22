@@ -283,9 +283,11 @@ fn handle_router_control(stream: &mut TcpStream, req: &HttpRequest, router: &Arc
                 for s in lh.sched.slot_snapshots() {
                     let task = s.req_id.map_or_else(|| "null".into(), |id| id.to_string());
                     items.push(format!(
-                        "{{\"model\":{},\"id\":{},\"is_processing\":{},\"id_task\":{task},\"n_ctx\":{},\"n_past\":{},\"n_decoded\":{}}}",
+                        "{{\"model\":{},\"id\":{},\"is_processing\":{},\"id_task\":{task},\"n_ctx\":{},\"n_past\":{},\"n_decoded\":{},\"rewind_ring_entries\":{},\"rewind_ring_cap\":{},\"rewind_ring_bytes\":{},\"rewind_ring_hits\":{},\"rewind_anchor_tokens\":{}}}",
                         json_quote(h.alias()),
-                        s.id, s.is_processing, s.n_ctx, s.n_past, s.n_decoded
+                        s.id, s.is_processing, s.n_ctx, s.n_past, s.n_decoded,
+                        s.rewind_ring_entries, s.rewind_ring_cap, s.rewind_ring_bytes,
+                        s.rewind_ring_hits, s.rewind_anchor_tokens
                     ));
                 }
             }

@@ -11,8 +11,8 @@ use super::batch_sample::sample_for_slot;
 use super::engine::SharedScheduler;
 use super::spec::SpecCtx;
 use super::radix::{
-    EngineSlot, RadixPrefixCache, emit_verified_token, flush_pending_mtp,
-    publish_completed_anchors,
+    EngineSlot, RadixPrefixCache, RewindRingConfig, cancel_active_slot, capture_slot_checkpoint,
+    emit_verified_token, flush_pending_mtp,
 };
 use crate::grammar::VocabByteTrie;
 use crate::kvcache::KvCacheConfig;
@@ -76,9 +76,9 @@ fn route_to_fallback(slots: &mut [EngineSlot], items: &[ReadySlot], fallback: &m
 fn run_decode_chunk(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     mtp_head: Option<MtpHeadRef<'_>>, allow_prefix_reuse: bool, allow_spec_lookup: bool,
-    mtp_draft_k: usize, mtp_draft_p_min: f32, spec: &SpecCtx<'_>, radix: &mut RadixPrefixCache,
-    sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot], chunk: &[ReadySlot],
-    piggyback: Option<super::batch_prefill::PiggybackPrefill>,
+    ring_cfg: RewindRingConfig, mtp_draft_k: usize, mtp_draft_p_min: f32, spec: &SpecCtx<'_>,
+    radix: &mut RadixPrefixCache, sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
+    chunk: &[ReadySlot], piggyback: Option<super::batch_prefill::PiggybackPrefill>,
     prof: &mut super::batch_profile::BatchStepClock,
 ) -> Result<()> {
     // 1. Emit any grammar forced-run tokens up front (identical to `radix.rs:487-502`),
@@ -116,8 +116,9 @@ fn run_decode_chunk(
             }
             if finished {
                 flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
-                if let Some(act) = slot.active.take() {
-                    complete_slot(slot, &act, radix, sched, allow_prefix_reuse, clock);
+                let done_act = slot.active.take();
+                if let Some(act) = done_act {
+                    complete_slot(slots, item.idx, &act, radix, sched, allow_prefix_reuse, ring_cfg, clock);
                 }
                 continue;
             }
@@ -311,12 +312,19 @@ fn run_decode_chunk(
             let new_lhc = prefill_new_hc.take_if(|(idx, _)| *idx == pi).map(|(_, a)| a);
             let last_logits = all_logits.try_slice(0, hi - 1, hi)?;
             let Some(mut act) = slot.active.take() else { continue };
+            let cache_prompt = act.job.cache_prompt;
             let out = super::batch_prefill::finish_prefill_chunk(
                 slot, &mut act, pend, last_logits, new_lhc,
                 allow_prefix_reuse, radix, *clock, Some(sched),
             );
             slot.active = Some(act);
-            if matches!(out?, super::batch_prefill::PrefillOutcome::DoneMaxNewZero) {
+            let (outcome, pin_anchor) = out?;
+            if pin_anchor {
+                let _ = capture_slot_checkpoint(
+                    slots, p.idx, true, allow_prefix_reuse, cache_prompt, ring_cfg, *clock, Some(sched),
+                );
+            }
+            if matches!(outcome, super::batch_prefill::PrefillOutcome::DoneMaxNewZero) {
                 completed_indices.push(p.idx);
             }
             continue;
@@ -451,9 +459,9 @@ fn run_decode_chunk(
         }
     }
     for idx in completed_indices {
-        let slot = &mut slots[idx];
-        if let Some(act) = slot.active.take() {
-            complete_slot(slot, &act, radix, sched, allow_prefix_reuse, clock);
+        let done_act = slots[idx].active.take();
+        if let Some(act) = done_act {
+            complete_slot(slots, idx, &act, radix, sched, allow_prefix_reuse, ring_cfg, clock);
         }
     }
     prof.mark_verify();
@@ -468,28 +476,16 @@ fn run_decode_chunk(
 pub(super) fn step_ready_decode_batch(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     kv_cfg: KvCacheConfig, step_prefill_chunk: usize, allow_prefix_reuse: bool,
-    allow_spec_lookup: bool, allow_piggyback: bool, mtp_draft_k: usize, mtp_draft_p_min: f32,
-    spec: &SpecCtx<'_>, radix: &mut RadixPrefixCache, sched: &SharedScheduler, clock: &mut u64,
-    slots: &mut [EngineSlot],
+    allow_spec_lookup: bool, allow_piggyback: bool, ring_cfg: RewindRingConfig, mtp_draft_k: usize,
+    mtp_draft_p_min: f32, spec: &SpecCtx<'_>, radix: &mut RadixPrefixCache, sched: &SharedScheduler,
+    clock: &mut u64, slots: &mut [EngineSlot],
 ) -> (Vec<usize>, bool) {
-    // 1. Cancellation pass across all active slots.
+    // 1. Cancellation pass across all active slots (unified SSE cancel cleanup).
     for slot in slots.iter_mut() {
         if slot.active.as_ref().is_some_and(|a| a.job.cancelled.load(Ordering::Relaxed))
             && let Some(act) = slot.active.take()
         {
-            eprintln!("[slot {}] req #{}: client disconnected, aborting slot", slot.id, act.job.req_id);
-            if let Err(e) = flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref()) {
-                eprintln!("[slot {}] req #{}: mtp flush on cancel failed: {e}", slot.id, act.job.req_id);
-                if let Some(ms) = slot.mtp_state.as_mut() {
-                    ms.clear();
-                }
-                slot.mtp_last_hc = None;
-            }
-            *clock += 1;
-            publish_completed_anchors(
-                slot, radix, act.job.prompt_tokens.len(), allow_prefix_reuse && act.job.cache_prompt, *clock,
-            );
-            sched.update_slot(slot.id, false, None, slot.cached_tokens.len(), 0);
+            cancel_active_slot(model, kv_cfg, allow_prefix_reuse, radix, sched, clock, slot, &act);
         }
     }
 
@@ -499,36 +495,36 @@ pub(super) fn step_ready_decode_batch(
     let mut cpu_pre = super::batch_sample::parallel_pre_sample(tok, vocab_trie, slots, &pre_sampled);
     let mut fallback_slots = Vec::new();
     let mut ready_decode: Vec<ReadySlot> = Vec::new();
-    for (idx, slot) in slots.iter_mut().enumerate() {
-        let Some(mut act) = slot.active.take() else { continue };
+    for idx in 0..slots.len() {
+        let Some(mut act) = slots[idx].active.take() else { continue };
         if act.prefill_pos < act.job.prompt_tokens.len() {
-            slot.active = Some(act);
+            slots[idx].active = Some(act);
             fallback_slots.push(idx);
             continue;
         }
         let pre_tok = match cpu_pre[idx].take() {
             Some(Ok(t)) => Some(t),
             Some(Err(e)) => {
-                fail_slot(model, kv_cfg, sched, slot, act.job.req_id, &act.job.tx, &e);
+                fail_slot(model, kv_cfg, sched, &mut slots[idx], act.job.req_id, &act.job.tx, &e);
                 continue;
             }
             None => pre_sampled[idx],
         };
-        let sampled = match sample_for_slot(tok, stop_ids, vocab_trie, slot, &mut act, pre_tok) {
+        let sampled = match sample_for_slot(tok, stop_ids, vocab_trie, &slots[idx], &mut act, pre_tok) {
             Ok(None) => {
-                complete_slot(slot, &act, radix, sched, allow_prefix_reuse, clock);
+                complete_slot(slots, idx, &act, radix, sched, allow_prefix_reuse, ring_cfg, clock);
                 continue;
             }
             Ok(Some(s)) => s,
             Err(e) => {
-                fail_slot(model, kv_cfg, sched, slot, act.job.req_id, &act.job.tx, &e);
+                fail_slot(model, kv_cfg, sched, &mut slots[idx], act.job.req_id, &act.job.tx, &e);
                 continue;
             }
         };
         // A chunked (window) cache takes at most `chunk` tokens per batched forward: the sampled
         // token plus at most `chunk - 1` forced ones.
         let rem_budget = act.job.max_new.saturating_sub(act.completion_tokens);
-        let max_run = slot.cache.config().chunk().map_or(rem_budget, |c| rem_budget.min(c.saturating_sub(1)));
+        let max_run = slots[idx].cache.config().chunk().map_or(rem_budget, |c| rem_budget.min(c.saturating_sub(1)));
         let forced_run = if max_run > 0
             && act.job.stop_strings.is_empty()
             && let (Some(gs), Some(trie)) = (act.grammar_session.as_ref(), vocab_trie)
@@ -536,7 +532,7 @@ pub(super) fn step_ready_decode_batch(
             match gs.peek_forced_run(trie, max_run) {
                 Ok(run) => run,
                 Err(e) => {
-                    fail_slot(model, kv_cfg, sched, slot, act.job.req_id, &act.job.tx, &e);
+                    fail_slot(model, kv_cfg, sched, &mut slots[idx], act.job.req_id, &act.job.tx, &e);
                     continue;
                 }
             }
@@ -548,13 +544,13 @@ pub(super) fn step_ready_decode_batch(
             || model.deepseek2.is_some()
             || model.glm5.is_some();
         let cache_ok = !special
-            || (slot.cache.config().window.is_none() && slot.cache.config().quant.is_none());
+            || (slots[idx].cache.config().window.is_none() && slots[idx].cache.config().quant.is_none());
         if !cache_ok {
             act.pending_token = Some(sampled);
-            slot.active = Some(act);
+            slots[idx].active = Some(act);
             fallback_slots.push(idx);
         } else {
-            slot.active = Some(act);
+            slots[idx].active = Some(act);
             ready_decode.push(ReadySlot { idx, sampled, forced_run });
         }
     }
@@ -591,7 +587,7 @@ pub(super) fn step_ready_decode_batch(
         prof.mark_sample();
         if let Err(e) = run_decode_chunk(
             model, tok, stop_ids, vocab_trie, mtp_head, allow_prefix_reuse, allow_spec_lookup,
-            0, mtp_draft_p_min, spec, radix, sched, clock, slots, first, Some(pb), &mut prof,
+            ring_cfg, 0, mtp_draft_p_min, spec, radix, sched, clock, slots, first, Some(pb), &mut prof,
         ) {
             for idx in first.iter().map(|i| i.idx).chain(std::iter::once(pb_idx)) {
                 let slot = &mut slots[idx];
@@ -610,7 +606,7 @@ pub(super) fn step_ready_decode_batch(
         prof.mark_sample();
         if let Err(e) = run_decode_chunk(
             model, tok, stop_ids, vocab_trie, mtp_head, allow_prefix_reuse, allow_spec_lookup,
-            chunk_mtp_k, mtp_draft_p_min, spec, radix, sched, clock, slots, chunk, None, &mut prof,
+            ring_cfg, chunk_mtp_k, mtp_draft_p_min, spec, radix, sched, clock, slots, chunk, None, &mut prof,
         ) {
             for item in chunk {
                 let slot = &mut slots[item.idx];

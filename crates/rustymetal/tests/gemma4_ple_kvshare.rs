@@ -394,6 +394,7 @@ fn gemma4_topology_and_lora_isolation() {
         kv_config: KvCacheConfig::default(), mtp_draft_k: None, mtp_draft_p_min: 0.0, mtp_min_accept: 0.12,
         jinja: false, chat_template: None, chat_template_kwargs: None, metrics: false, spec: SpecConfig::default(),
         persist: PersistConfig::default(), lora: vec![], lora_init_without_apply: false, max_queue_depth: 4, request_read_timeout: None,
+        rewind_slots: None, rewind_budget_mib: None,
     };
     assert_unsup(serve_with_listener(TcpListener::bind("127.0.0.1:0").unwrap(), &mg, &tok, sc, None).err(), "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet");
     let r15 = |tool: &str| format!("Gemma 4 PLE / shared-KV models are not yet supported by {tool} (deferred to Slice 2)");

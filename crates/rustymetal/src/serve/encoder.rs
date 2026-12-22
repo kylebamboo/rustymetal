@@ -84,6 +84,7 @@ pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
         (cfg.persist.slot_save_path.is_some(), "--slot-save-path"),
         (cfg.persist.cache_disk.is_some(), "--cache-disk"),
         (cfg.persist.context_shift, "--context-shift"),
+        (cfg.rewind_slots.is_some() || cfg.rewind_budget_mib.is_some(), "--rewind-*"),
         (kv.window.is_some() || kv.sinks != 0 || kv.quant.is_some() || kv.store_dtype.is_some(), "KV cache options (--kv-*)"),
     ] {
         if set {
@@ -545,4 +546,26 @@ fn format_f32_array(vec: &[f32]) -> String {
     }
     buf.push(']');
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_explicit_rewind_allows_default() {
+        assert!(refuse_decoder_options(&ServeConfig::default()).is_ok());
+        for bad_cfg in [
+            ServeConfig { rewind_slots: Some(4), ..ServeConfig::default() },
+            ServeConfig { rewind_slots: Some(0), ..ServeConfig::default() },
+            ServeConfig { rewind_budget_mib: Some(512), ..ServeConfig::default() },
+            ServeConfig { rewind_budget_mib: Some(0), ..ServeConfig::default() },
+        ] {
+            let err = refuse_decoder_options(&bad_cfg).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument(ref m) if m == "--rewind-* does not apply to a bidirectional encoder model"),
+                "{err:?}"
+            );
+        }
+    }
 }

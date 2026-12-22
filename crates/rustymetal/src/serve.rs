@@ -72,6 +72,17 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+/// Default turn-boundary rewind ring depth per slot (`--rewind-slots`).
+pub const DEFAULT_REWIND_SLOTS: usize = 4;
+/// Maximum allowed `--rewind-slots` value (`0..=16`).
+pub const MAX_REWIND_SLOTS: usize = 16;
+/// Default pageable host-RAM rewind ring budget in MiB (`--rewind-budget-mib`).
+pub const DEFAULT_REWIND_BUDGET_MIB: u64 = 512;
+/// `--low-mem` effective default `--rewind-slots` unless explicitly overridden.
+pub const LOW_MEM_REWIND_SLOTS: usize = 1;
+/// `--low-mem` effective default `--rewind-budget-mib` unless explicitly overridden.
+pub const LOW_MEM_REWIND_BUDGET_MIB: u64 = 128;
+
 /// Configuration for [`serve_with_listener`] / [`serve_blocking`].
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
@@ -117,6 +128,12 @@ pub struct ServeConfig {
     pub max_queue_depth: usize,
     /// Optional override for the whole-request HTTP read deadline (headers + body).
     pub request_read_timeout: Option<Duration>,
+    /// Explicit override for per-slot turn-end rewind ring depth (`--rewind-slots N`, `0..=16`;
+    /// `None` = effective default `4`, or `1` under `--low-mem`; `Some(0)` disables the ring).
+    pub rewind_slots: Option<usize>,
+    /// Explicit override for pageable host-RAM rewind ring budget in MiB (`--rewind-budget-mib MIB`;
+    /// `None` = effective default `512` MiB, or `128` MiB under `--low-mem`; `Some(0)` disables).
+    pub rewind_budget_mib: Option<u64>,
 }
 
 impl Default for ServeConfig {
@@ -147,11 +164,21 @@ impl Default for ServeConfig {
             lora_init_without_apply: false,
             max_queue_depth: 64,
             request_read_timeout: None,
+            rewind_slots: None,
+            rewind_budget_mib: None,
         }
     }
 }
 
 impl ServeConfig {
+    pub fn effective_rewind_slots(&self) -> usize {
+        self.rewind_slots.unwrap_or(DEFAULT_REWIND_SLOTS)
+    }
+
+    pub fn effective_rewind_budget_mib(&self) -> u64 {
+        self.rewind_budget_mib.unwrap_or(DEFAULT_REWIND_BUDGET_MIB)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.slots == 0 {
             return Err(Error::InvalidArgument("--slots must be >= 1".into()));
@@ -170,6 +197,9 @@ impl ServeConfig {
         }
         if !(0.0..=1.0).contains(&self.mtp_min_accept) {
             return Err(Error::InvalidArgument("--mtp-min-accept must be in [0, 1]".into()));
+        }
+        if self.rewind_slots.is_some_and(|n| n > MAX_REWIND_SLOTS) {
+            return Err(Error::InvalidArgument("--rewind-slots must be in 0..=16".into()));
         }
         self.spec.validate()
     }
@@ -291,6 +321,7 @@ pub fn serve_with_listener_spec(
         std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("--slot-save-path {}: {e}", dir.display())))?;
     }
     sched.set_persist(cfg.persist.clone());
+    sched.set_rewind_options(cfg.effective_rewind_slots(), cfg.effective_rewind_budget_mib());
     sched.set_max_queue_depth(cfg.max_queue_depth);
 
     let sizing = IngressSizing::for_single_model(cfg.slots, cfg.max_queue_depth);
@@ -413,8 +444,10 @@ fn handle_control_request(stream: &mut TcpStream, req: &HttpRequest, sched: &Arc
             for s in snaps {
                 let task = s.req_id.map_or_else(|| "null".into(), |id| id.to_string());
                 items.push(format!(
-                    "{{\"id\":{},\"is_processing\":{},\"id_task\":{task},\"n_ctx\":{},\"n_past\":{},\"n_decoded\":{}}}",
-                    s.id, s.is_processing, s.n_ctx, s.n_past, s.n_decoded
+                    "{{\"id\":{},\"is_processing\":{},\"id_task\":{task},\"n_ctx\":{},\"n_past\":{},\"n_decoded\":{},\"rewind_ring_entries\":{},\"rewind_ring_cap\":{},\"rewind_ring_bytes\":{},\"rewind_ring_hits\":{},\"rewind_anchor_tokens\":{}}}",
+                    s.id, s.is_processing, s.n_ctx, s.n_past, s.n_decoded,
+                    s.rewind_ring_entries, s.rewind_ring_cap, s.rewind_ring_bytes,
+                    s.rewind_ring_hits, s.rewind_anchor_tokens
                 ));
             }
             let body = format!("[{}]", items.join(","));

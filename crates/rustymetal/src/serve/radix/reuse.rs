@@ -1,14 +1,16 @@
 //! Slot prefix-anchor planning, O(1) prefix rewind, and longest-prefix slot selection for
 //! `rustymetal serve`.
 
+use super::cache::SharedMtpPrefix;
+use super::ring::RewindRingConfig;
 use super::{
     ActiveJob, AnchorKind, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, PrefixAnchor, RadixPrefixCache, ReusePlan,
     common_prefix_len,
 };
+use crate::kvcache::rewind::{RestoreRejectReason, restore_checkpoint_into_cache};
 use crate::kvcache::{KvCacheConfig, KvSharedPrefix};
 use crate::nn::LlamaModel;
-use super::cache::SharedMtpPrefix;
-use crate::serve::engine::GenerationJob;
+use crate::serve::engine::{GenerationJob, SharedScheduler};
 use crate::Result;
 
 /// Import a `RadixPrefixCache` CoW prefix (and optional MTP state/hidden anchor) into `slot`.
@@ -21,6 +23,7 @@ pub(in crate::serve) fn import_radix_hit_into_slot(
     rn: usize,
     shared_pfx: &KvSharedPrefix,
     shared_mtp: SharedMtpPrefix,
+    sched: Option<&SharedScheduler>,
 ) -> Result<usize> {
     slot.cache.import_shared_prefix(shared_pfx)?;
     slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
@@ -48,6 +51,7 @@ pub(in crate::serve) fn import_radix_hit_into_slot(
     });
     slot.body_anchor = None;
     slot.prompt_anchor = None;
+    slot.invalidate_rewind_ring(sched);
     Ok(rn)
 }
 
@@ -117,6 +121,7 @@ pub(in crate::serve) fn late_bind_radix_prefix(
     slot: &mut EngineSlot,
     act: &mut ActiveJob,
     allow_prefix_reuse: bool,
+    sched: Option<&SharedScheduler>,
 ) -> Option<usize> {
     let prompt_len = act.job.prompt_tokens.len();
     if act.prefill_pos != 0
@@ -131,7 +136,7 @@ pub(in crate::serve) fn late_bind_radix_prefix(
     if rn == 0 {
         return None;
     }
-    import_radix_hit_into_slot(slot, &act.job.prompt_tokens, rn, &shared_pfx, shared_mtp).ok()?;
+    import_radix_hit_into_slot(slot, &act.job.prompt_tokens, rn, &shared_pfx, shared_mtp, sched).ok()?;
     if let Err(e) = resume_mtp(model, slot) {
         eprintln!("[slot {}] req #{}: MTP resume failed: {e}", slot.id, act.job.req_id);
         if let Some(ms) = slot.mtp_state.as_mut() {
@@ -218,7 +223,7 @@ pub(in crate::serve) fn plan_slot_reuse(
             && job.prompt_tokens.starts_with(&a.tokens))
         .then_some(n)
     };
-    let best = [
+    let best_anchor = [
         slot.prompt_anchor
             .as_ref()
             .and_then(valid_anchor)
@@ -239,7 +244,27 @@ pub(in crate::serve) fn plan_slot_reuse(
     .into_iter()
     .flatten()
     .max_by_key(|&(n, _)| n);
-    match best {
+    let best_ring = slot.rewind_ring.best_match(
+        slot.id,
+        slot.cache_gen,
+        &slot.lora.key,
+        &slot.cached_tokens,
+        &job.prompt_tokens,
+        max_reuse,
+        slot.cache.len(),
+    );
+    let anchor_len = best_anchor.map_or(0, |(n, _)| n);
+    if let Some(cp) = best_ring
+        && cp.token_len >= anchor_len
+    {
+        let token_len = cp.token_len;
+        return ReusePlan::RestoreRing {
+            checkpoint: cp,
+            token_len,
+            cache_gen: slot.cache_gen,
+        };
+    }
+    match best_anchor {
         Some((n, kind)) => ReusePlan::RestoreAnchor(kind, n),
         None => ReusePlan::Fresh,
     }
@@ -248,9 +273,22 @@ pub(in crate::serve) fn plan_slot_reuse(
 pub(in crate::serve) fn apply_reuse_plan(
     model: &LlamaModel,
     kv_cfg: KvCacheConfig,
+    ring_cfg: RewindRingConfig,
+    sched: Option<&SharedScheduler>,
     slot: &mut EngineSlot,
     plan: ReusePlan,
 ) -> Result<usize> {
+    let reset_fresh = |slot: &mut EngineSlot| -> Result<()> {
+        slot.cache = model.new_cache_with(kv_cfg)?;
+        slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
+        if let Some(ms) = slot.mtp_state.as_mut() {
+            ms.clear();
+        }
+        slot.mtp_last_hc = None;
+        slot.cached_tokens.clear();
+        slot.invalidate_rewind_ring(sched);
+        Ok(())
+    };
     let reused = match plan {
         ReusePlan::Continue(n) => {
             if let Some(ms) = slot.mtp_state.as_mut() {
@@ -267,13 +305,7 @@ pub(in crate::serve) fn apply_reuse_plan(
                 slot.mtp_last_hc = None;
                 n
             } else {
-                slot.cache = model.new_cache_with(kv_cfg)?;
-                slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
-                if let Some(ms) = slot.mtp_state.as_mut() {
-                    ms.clear();
-                }
-                slot.mtp_last_hc = None;
-                slot.cached_tokens.clear();
+                reset_fresh(slot)?;
                 0
             }
         }
@@ -292,27 +324,79 @@ pub(in crate::serve) fn apply_reuse_plan(
                     ms.truncate(n.saturating_sub(1));
                 }
                 slot.mtp_last_hc = an.mtp_last_hc;
+                let freed = slot.rewind_ring.prune_after_rewind(&slot.cached_tokens, n);
+                if let Some(s) = sched {
+                    s.metrics.sub_rewind_bytes(freed as u64);
+                    s.update_slot_rewind(slot.id, slot.rewind_ring.status());
+                }
                 n
             } else {
-                slot.cache = model.new_cache_with(kv_cfg)?;
-                slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
-                if let Some(ms) = slot.mtp_state.as_mut() {
-                    ms.clear();
-                }
-                slot.mtp_last_hc = None;
-                slot.cached_tokens.clear();
+                reset_fresh(slot)?;
                 0
+            }
+        }
+        ReusePlan::RestoreRing {
+            checkpoint,
+            token_len,
+            cache_gen,
+        } => {
+            let restore_res = if slot.cache_gen != cache_gen
+                || slot.rewind_ring.bound_gen() != slot.cache_gen
+                || slot.lora.key != *slot.rewind_ring.bound_lora()
+            {
+                Err(RestoreRejectReason::StaleCacheGen)
+            } else if checkpoint.token_len != token_len
+                || !slot.cached_tokens.starts_with(&checkpoint.tokens)
+            {
+                Err(RestoreRejectReason::PrefixTokenMismatch)
+            } else {
+                restore_checkpoint_into_cache(
+                    &mut slot.cache,
+                    &checkpoint,
+                    ring_cfg.arch_fingerprint,
+                    ring_cfg.kv_quant_tag,
+                    model.device,
+                )
+            };
+            match restore_res {
+                Ok(restored_hc) => {
+                    slot.cached_tokens.truncate(token_len);
+                    if let Some(ms) = slot.mtp_state.as_mut() {
+                        ms.truncate(token_len.saturating_sub(1));
+                    }
+                    slot.mtp_last_hc = restored_hc;
+                    let freed = slot.rewind_ring.prune_after_rewind(&slot.cached_tokens, token_len);
+                    slot.rewind_ring.record_hit();
+                    if let Some(s) = sched {
+                        s.metrics.inc_rewind_hit();
+                        s.metrics.sub_rewind_bytes(freed as u64);
+                        s.update_slot_rewind(slot.id, slot.rewind_ring.status());
+                    }
+                    token_len
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "[slot {}] rewind ring: restore rejected ({}); falling back to fresh prefill",
+                        slot.id,
+                        reason.as_str()
+                    );
+                    reset_fresh(slot)?;
+                    if let Some(s) = sched {
+                        s.metrics.inc_rewind_miss();
+                    }
+                    0
+                }
             }
         }
         ReusePlan::Fresh => {
             if !slot.cached_tokens.is_empty() || !slot.cache.is_empty() {
-                slot.cache = model.new_cache_with(kv_cfg)?;
-                slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
-                if let Some(ms) = slot.mtp_state.as_mut() {
-                    ms.clear();
+                if slot.cache.has_recurrent_state()
+                    && ring_cfg.is_enabled()
+                    && let Some(s) = sched
+                {
+                    s.metrics.inc_rewind_miss();
                 }
-                slot.mtp_last_hc = None;
-                slot.cached_tokens.clear();
+                reset_fresh(slot)?;
             }
             0
         }
@@ -349,20 +433,28 @@ pub(in crate::serve) fn select_idle_slot(
                 let slot_n = plan_slot_reuse(s, job, true).tokens();
                 let eff_n = slot_n.max(radix_reuse);
                 let lcp = common_prefix_len(&s.cached_tokens, &job.prompt_tokens).min(max_reuse);
+                let protect_hot = (!s.rewind_ring.is_empty() || s.cached_tokens.len() >= 1024)
+                    && lcp.saturating_mul(2) < s.cached_tokens.len();
                 let tier = if eff_n > 0 {
                     (2u8, eff_n)
-                } else if lcp >= MIN_LEARNED_PREFIX_TOKENS {
+                } else if lcp >= MIN_LEARNED_PREFIX_TOKENS && !protect_hot {
                     (1u8, lcp)
                 } else {
                     return None;
                 };
-                // When multiple idle slots tie on effective reuse `eff_n`, prefer native in-place
-                // reuse (`slot_n >= radix_reuse`) first so the slot rewinds in O(1) without any
-                // cross-slot CoW buffer fork or evicting another idle slot's unrelated prompt,
-                // then break remaining ties by discarding the FEWEST cached tokens (`wasted`).
-                let native = u8::from(slot_n > 0 && slot_n >= radix_reuse);
+                // Prefer native in-place reuse only when the slot beats radix reuse, wastes 0
+                // tokens, or holds no rewind ring with <= 1024 wasted tokens (so short side-calls
+                // never evict a hot coding slot while another slot sits empty or cheaper).
+                let wasted_if_native = s.cached_tokens.len().saturating_sub(slot_n);
+                let native = u8::from(
+                    slot_n > 0
+                        && slot_n >= radix_reuse
+                        && (slot_n > radix_reuse
+                            || wasted_if_native == 0
+                            || (s.rewind_ring.is_empty() && wasted_if_native <= 1024)),
+                );
                 let wasted = if native != 0 {
-                    s.cached_tokens.len().saturating_sub(slot_n)
+                    wasted_if_native
                 } else {
                     s.cached_tokens.len()
                 };
@@ -387,6 +479,223 @@ pub(in crate::serve) fn select_idle_slot(
         .iter()
         .enumerate()
         .filter(|(_, s)| s.active.is_none())
-        .min_by_key(|(_, s)| (!s.cached_tokens.is_empty(), s.cached_tokens.len(), s.last_used))
+        .min_by_key(|(_, s)| (
+            !s.cached_tokens.is_empty(),
+            !s.rewind_ring.is_empty(),
+            s.cached_tokens.len(),
+            s.last_used,
+        ))
         .map(|(i, _)| i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kvcache::KvCache;
+    use crate::kvcache::rewind::{TurnCheckpoint, hash_tokens};
+    use crate::linear::LinearState;
+    use crate::serve::chat::ThoughtProtocol;
+    use crate::serve::radix::SlotRewindRing;
+    use crate::{Array, Device};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    fn dummy_job(prompt_tokens: Vec<u32>) -> GenerationJob {
+        let (tx, _rx) = mpsc::channel();
+        GenerationJob {
+            req_id: 1,
+            prompt_tokens,
+            system_prefix_len: 0,
+            history_calls: 0,
+            explicit_prefix_len: None,
+            cache_prompt: true,
+            stream: false,
+            protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
+            split_reasoning: false,
+            max_new: 8,
+            params: crate::random::SamplerChainParams::default(),
+            custom_dry_breakers: false,
+            seed: 0,
+            stop_strings: Vec::new(),
+            grammar: None,
+            tools: None,
+            ext: Default::default(),
+            lora: Default::default(),
+            media: Vec::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            tx,
+        }
+    }
+
+    fn slot_with_tokens(id: usize, tokens: Vec<u32>, with_ring: bool, last_used: u64) -> EngineSlot {
+        let mut cache = KvCache::new(1, KvCacheConfig::default());
+        cache.len = tokens.len();
+        let cfg = RewindRingConfig {
+            cap: 4,
+            max_host_bytes: 1 << 20,
+            arch_fingerprint: 0xAA,
+            kv_quant_tag: 0,
+        };
+        let mut slot = EngineSlot {
+            id,
+            cache,
+            mtp_state: None,
+            mtp_last_hc: None,
+            draft: None,
+            cached_tokens: tokens.clone(),
+            system_anchor: None,
+            shared_anchor: None,
+            body_anchor: None,
+            prompt_anchor: None,
+            last_used,
+            active: None,
+            shifted_keep: None,
+            lora: Default::default(),
+            cache_gen: 0,
+            rewind_ring: SlotRewindRing::new(id, cfg),
+        };
+        if with_ring && !tokens.is_empty() {
+            let conv = Array::from_slice(&[1.0f32, 2.0], &[1, 1, 2], Device::Cpu).unwrap();
+            let s = Array::from_slice(&[3.0f32, 4.0], &[1, 1, 1, 2], Device::Cpu).unwrap();
+            crate::eval(&[&conv, &s]).unwrap();
+            slot.cache.linear[0] = Some(LinearState { conv, s });
+            let pfx = &tokens[..tokens.len().min(64)];
+            let cp = Arc::new(TurnCheckpoint {
+                arch_fingerprint: 0xAA,
+                kv_quant_tag: 0,
+                layer_count: 1,
+                layer_mask: 1,
+                token_len: pfx.len(),
+                mm_pos: Default::default(),
+                prefix_hash: hash_tokens(pfx),
+                tokens: Arc::from(pfx),
+                host_bytes: 64,
+                linear: vec![None],
+                qwen4_ple_conv: vec![None],
+                qwen4_prev_tokens: Vec::new(),
+                inkling2_conv: vec![None],
+                mtp_last_hc: None,
+            });
+            let mut tmp = vec![slot];
+            let _ = crate::serve::radix::ring::insert_checkpoint_global(&mut tmp, 0, cp, true, 1, cfg.max_host_bytes, None);
+            return tmp.swap_remove(0);
+        }
+        slot
+    }
+
+    #[test]
+    fn side_call_preserves_hot_ring() {
+        // Bug 1: Slot 0 holds a 2048-token hot coding session with a 64-token pinned anchor;
+        // Slot 1 is empty. A side-call matches radix_reuse = 64 (same as Slot 0's anchor).
+        // Slot 1 (empty, wasted=0) MUST be chosen instead of evicting hot Slot 0!
+        let hot_toks: Vec<u32> = (1..=2048).collect();
+        let slots = vec![
+            slot_with_tokens(0, hot_toks.clone(), true, 10),
+            slot_with_tokens(1, Vec::new(), false, 1),
+        ];
+        let mut side_prompt: Vec<u32> = (1..=64).collect();
+        side_prompt.extend(9000..9032);
+        let side_job = dummy_job(side_prompt);
+        assert_eq!(select_idle_slot(&slots, &side_job, true, 64), Some(1));
+
+        // Bug 2: Even when radix_reuse == 0, a 24-token shared preamble (lcp=24 >= 16,
+        // lcp*2 = 48 < 2048) MUST NOT evict hot Slot 0 when Slot 1 is empty.
+        let mut short_lcp_prompt: Vec<u32> = (1..=24).collect();
+        short_lcp_prompt.extend(8000..8040);
+        let short_job = dummy_job(short_lcp_prompt);
+        assert_eq!(select_idle_slot(&slots, &short_job, true, 0), Some(1));
+
+        // Fallback ordering: when both slots are non-empty and unrelated, a non-ring slot
+        // evicts before a slot carrying a live rewind ring.
+        let slots_both_warm = vec![
+            slot_with_tokens(0, hot_toks, true, 1),
+            slot_with_tokens(1, (5000..7500).collect(), false, 99),
+        ];
+        let unrelated = dummy_job((30_000..30_050).collect());
+        assert_eq!(select_idle_slot(&slots_both_warm, &unrelated, true, 0), Some(1));
+    }
+
+    fn tiny_cpu_model() -> LlamaModel {
+        let cfg_json = r#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "intermediate_size": 32,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": true,
+            "rope_theta": 10000.0
+        }"#;
+        let cfg = crate::nn::Config::from_json(&crate::json::parse(cfg_json).unwrap()).unwrap();
+        let mut arrays = std::collections::HashMap::new();
+        let mut put = |name: &str, shape: &[usize], val: f32| {
+            let n: usize = shape.iter().product();
+            arrays.insert(name.to_string(), Array::from_slice(&vec![val; n], shape, Device::Cpu).unwrap());
+        };
+        put("model.embed_tokens.weight", &[32, 16], 0.01);
+        put("model.layers.0.input_layernorm.weight", &[16], 1.0);
+        put("model.layers.0.self_attn.q_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.self_attn.k_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.self_attn.v_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.self_attn.o_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.post_attention_layernorm.weight", &[16], 1.0);
+        put("model.layers.0.mlp.gate_proj.weight", &[32, 16], 0.01);
+        put("model.layers.0.mlp.up_proj.weight", &[32, 16], 0.01);
+        put("model.layers.0.mlp.down_proj.weight", &[16, 32], 0.01);
+        put("model.norm.weight", &[16], 1.0);
+        LlamaModel::from_weights(cfg, &crate::nn::Weights::from_arrays(arrays), Device::Cpu).unwrap()
+    }
+
+    #[test]
+    fn restore_err_fallback() {
+        let model = tiny_cpu_model();
+        let kv_cfg = KvCacheConfig::default();
+        let ring_cfg = RewindRingConfig {
+            cap: 4,
+            max_host_bytes: 1 << 20,
+            arch_fingerprint: 0xAA,
+            kv_quant_tag: 0,
+        };
+        let mut slot = slot_with_tokens(0, vec![1, 2, 3, 4, 5, 6], true, 1);
+        let bad_cp = Arc::new(TurnCheckpoint {
+            arch_fingerprint: 0xDEAD, // intentional mismatch -> atomic reject + fresh fallback
+            kv_quant_tag: 0,
+            layer_count: model.cache_layers(),
+            layer_mask: 1,
+            token_len: 4,
+            mm_pos: Default::default(),
+            prefix_hash: hash_tokens(&[1, 2, 3, 4]),
+            tokens: Arc::from(&[1u32, 2, 3, 4][..]),
+            host_bytes: 64,
+            linear: vec![None; model.cache_layers()],
+            qwen4_ple_conv: vec![None; model.cache_layers()],
+            qwen4_prev_tokens: Vec::new(),
+            inkling2_conv: vec![None; model.cache_layers()],
+            mtp_last_hc: None,
+        });
+        let prev_gen = slot.cache_gen;
+        let reused = apply_reuse_plan(
+            &model,
+            kv_cfg,
+            ring_cfg,
+            None,
+            &mut slot,
+            ReusePlan::RestoreRing {
+                checkpoint: bad_cp,
+                token_len: 4,
+                cache_gen: prev_gen,
+            },
+        )
+        .expect("restore rejection must fall back to fresh prefill without error");
+        assert_eq!(reused, 0);
+        assert_eq!(slot.cache_gen, prev_gen + 1);
+        assert!(slot.rewind_ring.is_empty());
+        assert!(slot.cached_tokens.is_empty());
+        assert_eq!(slot.cache.len(), 0);
+    }
 }

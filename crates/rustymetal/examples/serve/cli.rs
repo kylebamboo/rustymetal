@@ -47,6 +47,8 @@ adapter, attention & KV cache options:
   --kv-quant none|q8|q4            Group-64 affine KV quantisation (default: none)
   --kv-window N                    Sliding-window ring KV capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window)
+  --rewind-slots N                 Per-slot turn-end rewind ring depth 0..=16 (default: 4; --low-mem: 1; 0 = off)
+  --rewind-budget-mib MIB          Pageable host-RAM budget for rewind rings in MiB (default: 512; --low-mem: 128; 0 = off)
   --slot-save-path DIR             Enable POST /slots/{id}?action=save|restore|erase (files in DIR)
   --cache-disk DIR                 Persistent prompt cache across restarts (prefix KV files in DIR)
   --cache-disk-max-size BYTES      LRU bound of --cache-disk (K/M/G suffixes; default 0 = unbounded)

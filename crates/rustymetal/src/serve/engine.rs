@@ -85,6 +85,11 @@ pub struct SlotStatus {
     pub n_ctx: usize,
     pub n_past: usize,
     pub n_decoded: usize,
+    pub rewind_ring_entries: usize,
+    pub rewind_ring_cap: usize,
+    pub rewind_ring_bytes: usize,
+    pub rewind_ring_hits: u64,
+    pub rewind_anchor_tokens: usize,
 }
 
 struct AtomicSlotStatus {
@@ -94,6 +99,11 @@ struct AtomicSlotStatus {
     req_id: AtomicU64, // 0 => None
     n_past: AtomicUsize,
     n_decoded: AtomicUsize,
+    rewind_ring_entries: AtomicUsize,
+    rewind_ring_cap: AtomicUsize,
+    rewind_ring_bytes: AtomicUsize,
+    rewind_ring_hits: AtomicU64,
+    rewind_anchor_tokens: AtomicUsize,
 }
 
 impl AtomicSlotStatus {
@@ -105,6 +115,11 @@ impl AtomicSlotStatus {
             req_id: AtomicU64::new(0),
             n_past: AtomicUsize::new(0),
             n_decoded: AtomicUsize::new(0),
+            rewind_ring_entries: AtomicUsize::new(0),
+            rewind_ring_cap: AtomicUsize::new(0),
+            rewind_ring_bytes: AtomicUsize::new(0),
+            rewind_ring_hits: AtomicU64::new(0),
+            rewind_anchor_tokens: AtomicUsize::new(0),
         }
     }
 
@@ -113,6 +128,14 @@ impl AtomicSlotStatus {
         self.n_past.store(n_past, Ordering::Relaxed);
         self.n_decoded.store(n_decoded, Ordering::Relaxed);
         self.is_processing.store(is_processing, Ordering::Release);
+    }
+
+    fn store_rewind(&self, st: super::radix::SlotRewindStatus) {
+        self.rewind_ring_entries.store(st.entries, Ordering::Relaxed);
+        self.rewind_ring_cap.store(st.cap, Ordering::Relaxed);
+        self.rewind_ring_bytes.store(st.bytes, Ordering::Relaxed);
+        self.rewind_ring_hits.store(st.hits, Ordering::Relaxed);
+        self.rewind_anchor_tokens.store(st.anchor_tokens, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> SlotStatus {
@@ -125,6 +148,11 @@ impl AtomicSlotStatus {
             n_ctx: self.n_ctx,
             n_past: self.n_past.load(Ordering::Relaxed),
             n_decoded: self.n_decoded.load(Ordering::Relaxed),
+            rewind_ring_entries: self.rewind_ring_entries.load(Ordering::Relaxed),
+            rewind_ring_cap: self.rewind_ring_cap.load(Ordering::Relaxed),
+            rewind_ring_bytes: self.rewind_ring_bytes.load(Ordering::Relaxed),
+            rewind_ring_hits: self.rewind_ring_hits.load(Ordering::Relaxed),
+            rewind_anchor_tokens: self.rewind_anchor_tokens.load(Ordering::Relaxed),
         }
     }
 }
@@ -184,6 +212,8 @@ pub struct SharedScheduler {
     spec_counters: super::spec::SpecCounters,
     /// KV persistence / context-shift options (set once by `serve_with_listener`).
     persist: std::sync::OnceLock<super::slot_store::PersistConfig>,
+    /// Turn-boundary rewind ring sizing `(effective_slots, effective_budget_mib)`.
+    rewind_options: std::sync::OnceLock<(usize, u64)>,
     /// Runtime LoRA adapters (`--lora`), their global scales and resolved per-request sets.
     pub(crate) lora: super::lora_set::LoraBank,
     /// Image input (`--mmproj`): the model's media store, set once at load.
@@ -238,6 +268,7 @@ impl SharedScheduler {
             metrics: super::metrics::ServeMetrics::default(),
             spec_counters: super::spec::SpecCounters::default(),
             persist: std::sync::OnceLock::new(),
+            rewind_options: std::sync::OnceLock::new(),
             lora: super::lora_set::LoraBank::default(),
             vision: std::sync::OnceLock::new(),
         })
@@ -262,6 +293,19 @@ impl SharedScheduler {
     pub(crate) fn persist(&self) -> &super::slot_store::PersistConfig {
         static DEFAULT: std::sync::OnceLock<super::slot_store::PersistConfig> = std::sync::OnceLock::new();
         self.persist.get().unwrap_or_else(|| DEFAULT.get_or_init(super::slot_store::PersistConfig::default))
+    }
+
+    /// Install effective turn-rewind ring options `(slots, budget_mib)` (first call wins).
+    pub(crate) fn set_rewind_options(&self, slots: usize, budget_mib: u64) {
+        let _ = self.rewind_options.set((slots, budget_mib));
+    }
+
+    /// Effective `(slots, budget_mib)` for the turn-rewind ring (defaults when unset).
+    pub(crate) fn rewind_options(&self) -> (usize, u64) {
+        self.rewind_options
+            .get()
+            .copied()
+            .unwrap_or((super::DEFAULT_REWIND_SLOTS, super::DEFAULT_REWIND_BUDGET_MIB))
     }
 
     /// Configure a per-model bounded queue depth (`0` = unbounded).
@@ -458,6 +502,12 @@ impl SharedScheduler {
     pub(super) fn update_slot(&self, id: usize, is_processing: bool, req_id: Option<u64>, n_past: usize, n_decoded: usize) {
         if let Some(s) = self.slots.get(id) {
             s.store(is_processing, req_id, n_past, n_decoded);
+        }
+    }
+
+    pub(super) fn update_slot_rewind(&self, id: usize, st: super::radix::SlotRewindStatus) {
+        if let Some(s) = self.slots.get(id) {
+            s.store_rewind(st);
         }
     }
 }

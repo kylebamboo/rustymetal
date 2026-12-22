@@ -96,10 +96,12 @@ impl KvSharedPrefix {
     /// True when this prefix entry carries non-positional recurrent/convolutional state that can
     /// only be restored at its exact `snap.len` boundary (rather than sliced to an arbitrary LCP).
     pub(crate) fn has_recurrent_state(&self) -> bool {
-        self.snap.linear.iter().any(Option::is_some)
-            || self.snap.qwen4_ple_conv.iter().any(Option::is_some)
-            || !self.snap.qwen4_prev_tokens.is_empty()
-            || self.snap.inkling2_conv.iter().any(Option::is_some)
+        arrays_have_recurrent_state(
+            &self.snap.linear,
+            &self.snap.qwen4_ple_conv,
+            &self.snap.qwen4_prev_tokens,
+            &self.snap.inkling2_conv,
+        )
     }
 
     /// Return a pure-attention CoW prefix view truncated to `1 <= prefix_len <= self.snap.len`.
@@ -405,14 +407,16 @@ impl KvCache {
     /// True when any layer holds non-positional recurrent/convolutional state (`GatedDeltaNet`,
     /// Qwen4 PLE dilated conv / N-gram history, or Inkling 2 shortconv) that cannot be rewound
     /// arbitrarily without a [`KvPrefixSnapshot`].
-    pub(crate) fn has_recurrent_state(&self) -> bool {
-        self.linear.iter().any(Option::is_some)
-            || self.qwen4_ple_conv.iter().any(Option::is_some)
-            || !self.qwen4_prev_tokens.is_empty()
-            || self.inkling2_conv.iter().any(Option::is_some)
+    pub fn has_recurrent_state(&self) -> bool {
+        arrays_have_recurrent_state(
+            &self.linear,
+            &self.qwen4_ple_conv,
+            &self.qwen4_prev_tokens,
+            &self.inkling2_conv,
+        )
     }
 
-    fn verify_prefix_stores(&self, prefix_len: usize) -> Result<()> {
+    pub(super) fn verify_prefix_stores(&self, prefix_len: usize) -> Result<()> {
         if self.poisoned {
             return Err(Error::Unsupported("cannot rewind a poisoned KV cache".into()));
         }
@@ -478,6 +482,7 @@ impl KvCache {
         }
         self.spec_steps = None;
         self.capture_spec_steps = false;
+        self.qwen4_last_res_hc = None;
         self.len = prefix_len;
         self.mm_trim();
         Ok(())
@@ -608,6 +613,7 @@ impl KvCache {
         self.inkling2_conv = snap.inkling2_conv.clone();
         self.spec_steps = None;
         self.capture_spec_steps = false;
+        self.qwen4_last_res_hc = None;
         self.len = snap.len;
         self.mm_pos = snap.mm_pos.clone();
         self.mm_trim();
@@ -695,6 +701,19 @@ impl KvCache {
         self.mm_trim();
         Ok(())
     }
+}
+
+/// Canonical recurrent-state predicate shared by [`KvCache`] and [`KvSharedPrefix`].
+pub(crate) fn arrays_have_recurrent_state(
+    linear: &super::NewLinear,
+    qwen4_ple_conv: &[Option<Array>],
+    qwen4_prev_tokens: &[u32],
+    inkling2_conv: &[Option<Array>],
+) -> bool {
+    linear.iter().any(Option::is_some)
+        || qwen4_ple_conv.iter().any(Option::is_some)
+        || !qwen4_prev_tokens.is_empty()
+        || inkling2_conv.iter().any(Option::is_some)
 }
 
 /// The evaluated store a layer's (possibly pending) store `cur` was built on: `cur` itself

@@ -9,6 +9,7 @@
 //! - A shifted slot's later rows no longer equal a fresh prefill of its tokens, so it publishes
 //!   no prefix anchors and is cut back to `n_keep` rows before any later reuse or save.
 
+use super::engine::SharedScheduler;
 use super::radix::EngineSlot;
 use super::spec::MAX_SERVE_DRAFT;
 use super::slot_store::PersistConfig;
@@ -47,7 +48,9 @@ pub(crate) fn max_new_budget(requested: usize, prompt_len: usize, ctx_size: usiz
 }
 
 /// Shift every decoding slot about to outgrow `ctx_size`.
-pub(super) fn shift_full_slots(model: &LlamaModel, ctx_size: usize, cfg: &PersistConfig, slots: &mut [EngineSlot]) {
+pub(super) fn shift_full_slots(
+    model: &LlamaModel, ctx_size: usize, cfg: &PersistConfig, sched: Option<&SharedScheduler>, slots: &mut [EngineSlot],
+) {
     if !cfg.context_shift {
         return;
     }
@@ -71,6 +74,7 @@ pub(super) fn shift_full_slots(model: &LlamaModel, ctx_size: usize, cfg: &Persis
                 slot.shared_anchor = None;
                 slot.body_anchor = None;
                 slot.prompt_anchor = None;
+                slot.invalidate_rewind_ring(sched);
                 eprintln!("[slot {}] context shift: kept {n_keep}, discarded {n_discard} of {len} tokens", slot.id);
             }
             Err(e) => eprintln!("[slot {}] context shift failed: {e}", slot.id),
@@ -79,13 +83,14 @@ pub(super) fn shift_full_slots(model: &LlamaModel, ctx_size: usize, cfg: &Persis
 }
 
 /// Cut a shifted, idle slot back to the rows that still match a fresh prefill.
-pub(super) fn sanitize_slot(slot: &mut EngineSlot) {
+pub(super) fn sanitize_slot(slot: &mut EngineSlot, sched: Option<&SharedScheduler>) {
     let Some(k) = slot.shifted_keep.take() else { return };
     if slot.cache.truncate_stateless(k).is_ok() {
         slot.cached_tokens.truncate(k);
     } else {
         slot.cached_tokens.clear();
     }
+    slot.invalidate_rewind_ring(sched);
 }
 
 #[cfg(test)]

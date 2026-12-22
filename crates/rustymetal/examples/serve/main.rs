@@ -248,6 +248,24 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--keep" => cfg.persist.n_keep = val.parse().unwrap_or_else(|_| bad("an integer >= -1")),
                 "--kv-window" => cfg.kv_config.window = Some(val.parse().unwrap_or_else(|_| bad("a positive integer"))),
                 "--kv-sinks" => cfg.kv_config.sinks = val.parse().unwrap_or_else(|_| bad("a non-negative integer")),
+                "--rewind-slots" => {
+                    let n: usize = val.parse().unwrap_or_else(|_| {
+                        eprintln!("--rewind-slots: expected an integer in 0..=16, got \"{val}\"");
+                        usage()
+                    });
+                    if n > rustymetal::serve::MAX_REWIND_SLOTS {
+                        eprintln!("--rewind-slots: expected an integer in 0..=16, got \"{val}\"");
+                        usage()
+                    }
+                    cfg.rewind_slots = Some(n);
+                }
+                "--rewind-budget-mib" => {
+                    let mib: u64 = val.parse().unwrap_or_else(|_| {
+                        eprintln!("--rewind-budget-mib: expected a non-negative integer MiB (0 = off), got \"{val}\"");
+                        usage()
+                    });
+                    cfg.rewind_budget_mib = Some(mib);
+                }
                 "--kv-quant" => {
                     cfg.kv_config.quant = rustymetal::kvcache::parse_kv_quant(&val).unwrap_or_else(|e| {
                         eprintln!("{name}: {e}");
@@ -522,6 +540,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if low_mem {
         if !prefill_set {
             cfg.prefill_chunk = 512;
+        }
+        if cfg.rewind_slots.is_none() {
+            cfg.rewind_slots = Some(rustymetal::serve::LOW_MEM_REWIND_SLOTS);
+        }
+        if cfg.rewind_budget_mib.is_none() {
+            cfg.rewind_budget_mib = Some(rustymetal::serve::LOW_MEM_REWIND_BUDGET_MIB);
         }
         if attn.is_none() && model.low_mem_flash() {
             attn = Some(AttnImpl::Flash);

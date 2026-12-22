@@ -48,19 +48,27 @@ pub(super) enum AnchorKind {
     Prompt,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(super) enum ReusePlan {
     Fresh,
     Continue(usize),
     TruncateStateless(usize),
     RestoreAnchor(AnchorKind, usize),
+    RestoreRing {
+        checkpoint: std::sync::Arc<crate::kvcache::rewind::TurnCheckpoint>,
+        token_len: usize,
+        cache_gen: u64,
+    },
 }
 
 impl ReusePlan {
-    pub(super) fn tokens(self) -> usize {
+    pub(super) fn tokens(&self) -> usize {
         match self {
             ReusePlan::Fresh => 0,
-            ReusePlan::Continue(n) | ReusePlan::TruncateStateless(n) | ReusePlan::RestoreAnchor(_, n) => n,
+            ReusePlan::Continue(n)
+            | ReusePlan::TruncateStateless(n)
+            | ReusePlan::RestoreAnchor(_, n)
+            | ReusePlan::RestoreRing { token_len: n, .. } => *n,
         }
     }
 }
@@ -120,6 +128,22 @@ pub(super) struct EngineSlot {
     pub(super) shifted_keep: Option<usize>,
     /// Adapter set of the KV held by `cache` (and of the active job's forwards).
     pub(super) lora: super::lora_set::SlotLora,
+    /// Monotonic generation bumped whenever `cache` is reset, imported, shifted, or poisoned.
+    pub(super) cache_gen: u64,
+    /// Per-slot pageable host-memory turn-boundary rewind ring (0 wired Metal RAM for inactive entries).
+    pub(super) rewind_ring: ring::SlotRewindRing,
+}
+
+impl EngineSlot {
+    /// Bump `cache_gen` and drop every entry in this slot's rewind ring, syncing telemetry.
+    pub(in crate::serve) fn invalidate_rewind_ring(&mut self, sched: Option<&super::engine::SharedScheduler>) {
+        self.cache_gen = self.cache_gen.wrapping_add(1);
+        let freed = self.rewind_ring.clear();
+        if let Some(s) = sched {
+            s.metrics.sub_rewind_bytes(freed as u64);
+            s.update_slot_rewind(self.id, self.rewind_ring.status());
+        }
+    }
 }
 
 pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
@@ -128,9 +152,13 @@ pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 
 mod mtp_step;
 mod reuse;
+pub(in crate::serve) mod ring;
 pub(super) use reuse::{
     apply_reuse_plan, import_radix_hit_into_slot, late_bind_radix_prefix, peer_prefix_lcp,
     plan_slot_reuse, resume_mtp, select_idle_slot,
+};
+pub(in crate::serve) use ring::{
+    RewindRingConfig, SlotRewindRing, SlotRewindStatus, cancel_active_slot, capture_slot_checkpoint,
 };
 
 pub(super) fn next_prefill_end(
@@ -400,8 +428,11 @@ pub(super) fn step_slot(
     mtp_min_accept: f32,
     spec: &super::spec::SpecCtx<'_>,
     radix: &mut RadixPrefixCache,
+    ring_cfg: RewindRingConfig,
+    sched: &super::engine::SharedScheduler,
     clock: u64,
-    slot: &mut EngineSlot,
+    slots: &mut [EngineSlot],
+    slot_idx: usize,
     act: &mut ActiveJob,
 ) -> Result<bool> {
     let mtp_head = model
@@ -409,53 +440,70 @@ pub(super) fn step_slot(
         .filter(|_| mtp_draft_k > 0 && model.adapter.is_none());
     let prompt_len = act.job.prompt_tokens.len();
     if act.prefill_pos < prompt_len {
-        reuse::late_bind_radix_prefix(model, radix, clock, slot, act, allow_prefix_reuse);
-        let end = next_prefill_end(
-            act.prefill_pos,
-            prefill_chunk,
-            prompt_len,
-            &[
-                act.sys_anchor_at,
-                act.shared_anchor_at,
-                act.body_anchor_at,
-                act.prompt_anchor_at,
-            ],
-        );
-        let end = if model.whole_images_per_forward() { crate::vision::media::whole_image_end(&act.job.prompt_tokens, act.prefill_pos, end) } else { end };
-        let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
-        let logits = model.forward(chunk, &mut slot.cache, true)?;
-        let ch_hc = slot.cache.qwen4_last_res_hc.take();
-        let new_last_hc =
-            super::batch_prefill::advance_prefill_mtp(model, mtp_head, slot, act.prefill_pos, chunk, ch_hc)?;
-        {
-            let mut roots = slot.cache.arrays();
-            if let Some(ms) = slot.mtp_state.as_ref() {
-                roots.extend(ms.arrays());
+        let (outcome, pin_anchor) = {
+            let slot = &mut slots[slot_idx];
+            reuse::late_bind_radix_prefix(model, radix, clock, slot, act, allow_prefix_reuse, Some(sched));
+            let end = next_prefill_end(
+                act.prefill_pos,
+                prefill_chunk,
+                prompt_len,
+                &[
+                    act.sys_anchor_at,
+                    act.shared_anchor_at,
+                    act.body_anchor_at,
+                    act.prompt_anchor_at,
+                ],
+            );
+            let end = if model.whole_images_per_forward() { crate::vision::media::whole_image_end(&act.job.prompt_tokens, act.prefill_pos, end) } else { end };
+            let chunk = &act.job.prompt_tokens[act.prefill_pos..end];
+            let logits = model.forward(chunk, &mut slot.cache, true)?;
+            let ch_hc = slot.cache.qwen4_last_res_hc.take();
+            let new_last_hc =
+                super::batch_prefill::advance_prefill_mtp(model, mtp_head, slot, act.prefill_pos, chunk, ch_hc)?;
+            {
+                let mut roots = slot.cache.arrays();
+                if let Some(ms) = slot.mtp_state.as_ref() {
+                    roots.extend(ms.arrays());
+                }
+                if let Some(ref lhc) = new_last_hc {
+                    roots.push(lhc);
+                }
+                if end == prompt_len && act.job.max_new > 0 {
+                    roots.push(&logits);
+                }
+                crate::eval(&roots)?;
             }
-            if let Some(ref lhc) = new_last_hc {
-                roots.push(lhc);
-            }
-            if end == prompt_len && act.job.max_new > 0 {
-                roots.push(&logits);
-            }
-            crate::eval(&roots)?;
+            super::batch_prefill::finish_prefill_chunk(
+                slot,
+                act,
+                end,
+                logits,
+                new_last_hc,
+                allow_prefix_reuse,
+                radix,
+                clock,
+                None,
+            )?
+        };
+        if pin_anchor {
+            let _ = capture_slot_checkpoint(
+                slots,
+                slot_idx,
+                true,
+                allow_prefix_reuse,
+                act.job.cache_prompt,
+                ring_cfg,
+                clock,
+                Some(sched),
+            );
         }
-        match super::batch_prefill::finish_prefill_chunk(
-            slot,
-            act,
-            end,
-            logits,
-            new_last_hc,
-            allow_prefix_reuse,
-            radix,
-            clock,
-            None,
-        )? {
+        match outcome {
             super::batch_prefill::PrefillOutcome::Intermediate => return Ok(false),
             super::batch_prefill::PrefillOutcome::DoneMaxNewZero => return Ok(true),
             super::batch_prefill::PrefillOutcome::ReadyToDecode => {}
         }
     }
+    let slot = &mut slots[slot_idx];
 
     let sampled = if let Some(tok) = act.pending_token.take() {
         tok
