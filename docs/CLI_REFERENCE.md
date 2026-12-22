@@ -427,3 +427,56 @@ gram.solve_rhs_rows_in_place_t0(&mut rhs, d_model, 8)?; // rhs now holds Delta_W
 ```
 
 ---
+
+## 9. Host diagnostics, model management & persistent configuration (`doctor`, `models`, `config`)
+
+### 9.1 `rustymetal doctor`
+
+Zero-network host and local-model health check. Reads Apple Silicon hardware & Metal limits via `preflight::probe()`, Darwin swap usage & process physical footprint via `metal::host::{swap_usage, self_vm_footprint}`, and scans local GGUF / HF Safetensors checkpoints header-only (`Gguf::open_header_only`, zero weight page faults).
+
+```sh
+rustymetal doctor [--json] [--models-dir <DIR>]
+```
+
+| Flag | Default | Guidance |
+|---|---|---|
+| `--json` | Off | Emit structured JSON (`version`, `git_sha`, `host`, `models_dir`, `models`, `recommended_catalog_ids`). |
+| `--models-dir <DIR>` | Config / `RUSTYMETAL_MODELS_DIR` / `$HOME/models` | Override the directory scanned for local `.gguf` and Safetensors checkpoints. |
+
+- **Fit tiers:** Each discovered model is classified against the host's effective Metal wired ceiling (`iogpu.wired_limit_mb` when `> 0`, else `recommendedMaxWorkingSetSize`): `Fits` (`<= 80%`), `Tight` (`<= 100%`), `SSD Offload` (GGUF `> 100%` and `<= 2× RAM`), or `Too Large`.
+- **Wired-limit guidance:** When the effective wired ceiling is below `floor(RAM × 7/8)`, prints the exact `sudo sysctl iogpu.wired_limit_mb=<N>` command.
+- **Fallback behavior:** If the host swap or footprint probe returns `None`, emits `doctor: note: host swap/footprint probe unavailable; continuing` on `stderr` and exits `0`.
+
+### 9.2 `rustymetal models`
+
+Local model inventory, curated catalog presets, and zero-crate hardened HTTPS downloads.
+
+```sh
+rustymetal models list [--catalog] [--models-dir <DIR>] [--json]
+rustymetal models pull <id-or-url> [--dest <DIR>] [--sha256 <HEX>] [--dry-run] [--yes] [--json]
+rustymetal models use <model> [--models-dir <DIR>] [--json]
+rustymetal models info <model> [--models-dir <DIR>] [--json]
+rustymetal models rm <model> [--models-dir <DIR>] [--yes] [--json]
+```
+
+| Subcommand & Flags | Behavior & Safety Guarantees |
+|---|---|
+| `list [--catalog] [--models-dir <DIR>] [--json]` | Without `--catalog`: lists local `.gguf` (primary shard only, skipping `.part`) and HF Safetensors models header-only, marking `default_model` with `*`. With `--catalog`: lists curated Apple Silicon presets (`8-18` through `96-128+ GB`) and installation status. |
+| `pull <id-or-url> [--dest <DIR>] [--sha256 <HEX>] [--dry-run] [--yes] [--json]` | Downloads via absolute `/usr/bin/curl` with `-q` as arg 1, `--proto =https --proto-redir =https --tlsv1.2 --no-netrc --fail --silent --show-error --connect-timeout 15 --max-redirs 0` (never `--location` or `--location-trusted`). Resolves `<= 5` redirects manually in Rust, checking every hop host (no `@`, `\`, or IP literals) against `{huggingface.co, hf.co, cdn-lfs.huggingface.co, cdn-lfs-us-1.huggingface.co, cdn-lfs-eu-1.huggingface.co, cas-bridge.xethub.hf.co}`. `HF_TOKEN` is validated against control/quote chars, stripped from child env, and sent via `--config -` stdin **only** to `huggingface.co` / `hf.co`. Writes to `<file>.part` guarded by `symlink_metadata` + `O_NOFOLLOW`, streams full `.part` through `Sha256::update_file` (1 MiB chunks), unlinks `.part` on SHA-256 mismatch (exit `1`), and commits via `sync_all()` + atomic `rename`. `--dry-run` validates allowlist, token, and paths with zero network I/O. Safety refusals exit `2`. |
+| `use <model> [--models-dir <DIR>] [--json]` | Resolves a local model by path, filename, stem, or catalog ID and atomically saves `default_model` in `config.json`. |
+| `info <model> [--models-dir <DIR>] [--json]` | Prints header-only metadata (`format`, `arch`, `quant`, `size`, `shards`, `context`, `fit`) for a local model, or catalog preset metadata if not installed. |
+| `rm <model> [--models-dir <DIR>] [--yes] [--json]` | Refuses symlinks; requires `--yes` on non-TTY (exit `2`) or `[y/N]` confirmation on TTY; removes `.gguf` (including all split shards) or Safetensors directory. |
+
+### 9.3 `rustymetal config`
+
+Manages persistent CLI settings at `$XDG_CONFIG_HOME/rustymetal/config.json` (fallback `$HOME/.config/rustymetal/config.json`) using strict `schema_version: 1`.
+
+```sh
+rustymetal config [show [--json] | path | get <key> | set <key> <value> | unset <key>]
+```
+
+- **Precedence:** `CLI flags > RUSTYMETAL_* env > config.json > defaults` (`host = 127.0.0.1`, `port = 8080`, `models_dir = $HOME/models`).
+- **Allowed keys:** `schema_version` (`1`), `host`, `port` (`1..=65535`), `models_dir`, `default_model`, `api_key`. Unknown keys are rejected fail-closed (`config: unknown key "<k>" in <path>`, exit `1`).
+- **Security:** Directories are created `0700`, writes go through `.config.json.tmp.<pid>` with `0600` + `create_new` + `sync_all()` + atomic `rename`, and `api_key` is always masked (`***`) in text and `--json` output.
+
+---

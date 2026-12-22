@@ -68,6 +68,9 @@ subcommands:
   abliterate                     Contrastive refusal-direction probing & directional residual steering
   wsp                            Weight-space patching (auto-deloop, verify-quant)
   device-info   (device_info)    Print Metal GPU limits, working set, RAM, and buffer-pool cap
+  doctor                         Host hardware, Metal wired limit, swap & header-only local model check
+  models        (model)          List, pull (hardened HTTPS), inspect, select, and remove local models
+  config                         Inspect and update persistent CLI settings (~/.config/rustymetal/config.json)
   bench-decode  (bench_decode)   Single-token decode throughput, kernel profile & reference logits hash
   bench-prefill (bench_prefill)  Prompt prefill throughput across sequence lengths
   bench-long    (bench_long)     Long-context prefill + decode benchmark
@@ -102,6 +105,18 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         "abliterate" => abliterate::run_cli(rest),
         "wsp" => wsp::run_cli(rest),
         "device-info" | "device_info" | "info" => device_info::run_cli(rest),
+        "doctor" => {
+            cli::doctor::run_cli(rest);
+            Ok(())
+        }
+        "models" | "model" => {
+            cli::models::run_cli(rest);
+            Ok(())
+        }
+        "config" => {
+            cli::config::run_cli(rest);
+            Ok(())
+        }
         "bench-decode" | "bench_decode" => bench_decode::run_cli(rest),
         "bench-prefill" | "bench_prefill" => bench_prefill::run_cli(rest),
         "bench-long" | "bench_long" => bench_long::run_cli(rest),
