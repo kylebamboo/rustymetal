@@ -32,8 +32,11 @@ go to that model.
 no per-model form: `--draft-model` (use `draft_model` in a `--models-config` file), `--mmproj`
 (use `-m ALIAS=PATH,mmproj=PATH`), `--image-min-tokens` / `--image-max-tokens` (use the
 `--models-config` fields), `--alias`,
-`--control-vector*` (including `--control-vector-layer-range`), and the single-model sizing
-presets `--low-mem` and `--slots auto` (give `--slots N`, or per-model fields in a config file).
+`--control-vector*` (including `--control-vector-layer-range`), the single-model sizing
+presets `--low-mem` and `--slots auto` (give `--slots N`, or per-model fields in a config file),
+and the single-model SSD offload flags `--offload`, `--mem-budget-mib`, `--moe-cache-mib`,
+`--ple`/`--shard` and `--engram` (refused: `--offload (no --models-config equivalent)`).
+`--mem-budget-mib` also cannot be combined with `--memory-budget` (exit `2`).
 
 **With `--models-config FILE`:** the file defines everything; on the command line only `--host`,
 `--port`, `--api-key`, `--metrics`, `--memory-budget`, `--prefill-time-budget-ms` and the process-wide loading flags `--prefetch` and `--no-mmap` override it. Any other flag, and a model
