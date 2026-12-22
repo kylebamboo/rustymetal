@@ -263,22 +263,11 @@ fn save_patched_safetensors_refusal_matrix_and_zero_leak_invariant() {
     write_two_shard_fixture(&src);
 
     // 1. Bad `weight_map` shard names (`Format`).
-    for bad_name in [
-        "../evil.safetensors",
-        "sub/s.safetensors",
-        "a\\b.safetensors",
-        ".hidden.safetensors",
-    ] {
+    for bad_name in ["../evil.safetensors", "sub/s.safetensors", "a\\b.safetensors", ".hidden.safetensors"] {
         let bad_src = work.join(format!("bad-idx-{}", bad_name.replace(['/', '\\', '.'], "_")));
         std::fs::create_dir_all(&bad_src).unwrap();
-        std::fs::write(
-            bad_src.join("model.safetensors.index.json"),
-            format!(r#"{{"weight_map":{{"a":{bad_name:?}}}}}"#),
-        )
-        .unwrap();
-        let err =
-            save_patched_safetensors(&bad_src, work.join("unused_out"), &[], &PatchOpts::default())
-                .unwrap_err();
+        std::fs::write(bad_src.join("model.safetensors.index.json"), format!(r#"{{"weight_map":{{"a":{bad_name:?}}}}}"#)).unwrap();
+        let err = save_patched_safetensors(&bad_src, work.join("unused_out"), &[], &PatchOpts::default()).unwrap_err();
         match err {
             Error::Format(msg) => assert_eq!(msg, format!("weight_map file name {bad_name:?}")),
             other => panic!("expected Format for {bad_name:?}, got {other:?}"),
@@ -289,12 +278,7 @@ fn save_patched_safetensors_refusal_matrix_and_zero_leak_invariant() {
     let partial_out = work.join("partial_out");
     std::fs::create_dir_all(&partial_out).unwrap();
     let dummy = Array::from_slice(&[1.0_f32, 2.0], &[2], Device::Cpu).unwrap();
-    safetensors::save(
-        partial_out.join("model-00001-of-00002.safetensors"),
-        &[("a", &dummy)],
-        &[],
-    )
-    .unwrap();
+    safetensors::save(partial_out.join("model-00001-of-00002.safetensors"), &[("a", &dummy)], &[]).unwrap();
     let err = save_patched_safetensors(&src, &partial_out, &[], &PatchOpts::default()).unwrap_err();
     match err {
         Error::Unsupported(msg) => assert!(
@@ -309,10 +293,7 @@ fn save_patched_safetensors_refusal_matrix_and_zero_leak_invariant() {
     let missing_idx_err = save_patched_safetensors(
         &src,
         work.join("out_missing_idx"),
-        &[PatchTensor {
-            name: "no.such.tensor".into(),
-            source: PatchSource::Whole(dummy.clone()),
-        }],
+        &[PatchTensor { name: "no.such.tensor".into(), source: PatchSource::Whole(dummy.clone()) }],
         &PatchOpts::default(),
     )
     .unwrap_err();
@@ -393,11 +374,7 @@ fn save_patched_safetensors_refusal_matrix_and_zero_leak_invariant() {
     let pending = &mat + &mat;
     let non_float = Array::from_indices(&[1u32; 8], &[2, 4], Device::Cpu).unwrap();
     non_float.eval().unwrap();
-    for (label, bad_arr) in [
-        ("transposed", transposed),
-        ("pending", pending),
-        ("u32", non_float),
-    ] {
+    for (label, bad_arr) in [("transposed", transposed), ("pending", pending), ("u32", non_float)] {
         let err = save_patched_safetensors(
             &single_src,
             work.join(format!("out_bad_{label}")),
@@ -417,14 +394,10 @@ fn save_patched_safetensors_refusal_matrix_and_zero_leak_invariant() {
     // 7. Zero Metal buffer / live_bytes / `HOSTMEM_MAPPED_LIVE` leak across `save_patched_safetensors`
     //    (both default mmap mode and `--no-mmap`).
     let _ = rustymetal::context().unwrap();
-    let patch_head = Array::from_slice(
-        &vec![0.25_f32; g4st::V * g4st::D],
-        &[g4st::V, g4st::D],
-        Device::Cpu,
-    )
-    .unwrap()
-    .try_astype(Dtype::BF16)
-    .unwrap();
+    let patch_head = Array::from_slice(&vec![0.25_f32; g4st::V * g4st::D], &[g4st::V, g4st::D], Device::Cpu)
+        .unwrap()
+        .try_astype(Dtype::BF16)
+        .unwrap();
     patch_head.eval().unwrap();
 
     for (mi, mmap_on) in [true, false].into_iter().enumerate() {
@@ -445,10 +418,7 @@ fn save_patched_safetensors_refusal_matrix_and_zero_leak_invariant() {
         let rep = save_patched_safetensors(
             &src,
             &out_leak,
-            &[PatchTensor {
-                name: "lm_head.weight".into(),
-                source: PatchSource::Whole(patch_head.clone()),
-            }],
+            &[PatchTensor { name: "lm_head.weight".into(), source: PatchSource::Whole(patch_head.clone()) }],
             &PatchOpts::default(),
         )
         .unwrap();
@@ -462,4 +432,341 @@ fn save_patched_safetensors_refusal_matrix_and_zero_leak_invariant() {
             "mmap={mmap_on}: HOSTMEM_MAPPED_LIVE changed"
         );
     }
+}
+
+#[test]
+fn metadata_symlink_aliasing_edit1_back_to_base_is_refused_without_eloop() {
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let work = TmpPath::dir("patched-st-meta-eloop", "work");
+
+    // 1. Single-shard `base -> edit1 (shard rewritten, metadata symlinked) -> base`.
+    let base1 = work.join("base_single");
+    let edit1 = work.join("edit_single");
+    std::fs::create_dir_all(&base1).unwrap();
+    let cfg_bytes = br#"{"model_type":"qwen3","hidden_size":16}"#;
+    let proc_bytes = br#"{"image_size":224}"#;
+    std::fs::write(base1.join("config.json"), cfg_bytes).unwrap();
+    std::fs::write(base1.join("processor_config.json"), proc_bytes).unwrap();
+    let w0 = Array::from_slice(&[1.0_f32, 2.0, 3.0, 4.0], &[2, 2], Device::Cpu).unwrap();
+    w0.eval().unwrap();
+    safetensors::save(base1.join("model.safetensors"), &[("w", &w0)], &[]).unwrap();
+
+    let w1 = Array::from_slice(&[5.0_f32, 6.0, 7.0, 8.0], &[2, 2], Device::Cpu).unwrap();
+    w1.eval().unwrap();
+    save_patched_safetensors(
+        &base1,
+        &edit1,
+        &[PatchTensor { name: "w".into(), source: PatchSource::Whole(w1.clone()) }],
+        &PatchOpts::default(),
+    )
+    .unwrap();
+    assert!(
+        std::fs::symlink_metadata(edit1.join("model.safetensors")).unwrap().file_type().is_file(),
+        "edit1 shard must be a rewritten regular file"
+    );
+    assert!(
+        std::fs::symlink_metadata(edit1.join("config.json")).unwrap().file_type().is_symlink(),
+        "edit1 config.json must be a symlink to base1/config.json"
+    );
+
+    let cfg_md_before = std::fs::metadata(base1.join("config.json")).unwrap();
+    let proc_md_before = std::fs::metadata(base1.join("processor_config.json")).unwrap();
+    for copy_shards in [false, true] {
+        let err = save_patched_safetensors(
+            &edit1,
+            &base1,
+            &[PatchTensor { name: "w".into(), source: PatchSource::Whole(w0.clone()) }],
+            &PatchOpts { copy_shards },
+        )
+        .unwrap_err();
+        match err {
+            Error::InvalidArgument(msg) => assert_eq!(
+                msg,
+                format!(
+                    "refusing in-place checkpoint overwrite: out_dir ({}) resolves to src_dir ({})",
+                    base1.display(),
+                    edit1.display()
+                )
+            ),
+            other => panic!("copy_shards={copy_shards}: expected InvalidArgument, got {other:?}"),
+        }
+    }
+    let cfg_md_after = std::fs::metadata(base1.join("config.json")).unwrap();
+    let proc_md_after = std::fs::metadata(base1.join("processor_config.json")).unwrap();
+    assert!(std::fs::symlink_metadata(base1.join("config.json")).unwrap().file_type().is_file());
+    assert_eq!((cfg_md_after.dev(), cfg_md_after.ino()), (cfg_md_before.dev(), cfg_md_before.ino()));
+    assert_eq!((proc_md_after.dev(), proc_md_after.ino()), (proc_md_before.dev(), proc_md_before.ino()));
+    assert_eq!(std::fs::read(base1.join("config.json")).unwrap(), cfg_bytes);
+    assert_eq!(std::fs::read(base1.join("processor_config.json")).unwrap(), proc_bytes);
+    assert_eq!(std::fs::read(edit1.join("config.json")).unwrap(), cfg_bytes);
+
+    // 2. Indexed 2-shard `base2 -> edit2 (both shards rewritten, metadata symlinked) -> base2`.
+    let base2 = work.join("base_indexed");
+    let edit2 = work.join("edit_indexed");
+    write_two_shard_fixture(&base2);
+    let base2_cfg_before = std::fs::read(base2.join("config.json")).unwrap();
+    let base2_cfg_md = std::fs::metadata(base2.join("config.json")).unwrap();
+    let embed_name = format!("{}embed_tokens.weight", g4st::PREFIX);
+    let patch_v = Array::from_slice(&vec![0.125_f32; g4st::V * g4st::D], &[g4st::V, g4st::D], Device::Cpu)
+        .unwrap()
+        .try_astype(Dtype::BF16)
+        .unwrap();
+    patch_v.eval().unwrap();
+    save_patched_safetensors(
+        &base2,
+        &edit2,
+        &[
+            PatchTensor { name: embed_name.clone(), source: PatchSource::Whole(patch_v.clone()) },
+            PatchTensor { name: "lm_head.weight".into(), source: PatchSource::Whole(patch_v.clone()) },
+        ],
+        &PatchOpts::default(),
+    )
+    .unwrap();
+    assert!(std::fs::symlink_metadata(edit2.join("model-00001-of-00002.safetensors")).unwrap().file_type().is_file());
+    assert!(std::fs::symlink_metadata(edit2.join("model-00002-of-00002.safetensors")).unwrap().file_type().is_file());
+    assert!(std::fs::symlink_metadata(edit2.join("config.json")).unwrap().file_type().is_symlink());
+
+    let err2 = save_patched_safetensors(
+        &edit2,
+        &base2,
+        &[PatchTensor { name: "lm_head.weight".into(), source: PatchSource::Whole(patch_v) }],
+        &PatchOpts::default(),
+    )
+    .unwrap_err();
+    match err2 {
+        Error::InvalidArgument(msg) => assert_eq!(
+            msg,
+            format!(
+                "refusing in-place checkpoint overwrite: out_dir ({}) resolves to src_dir ({})",
+                base2.display(),
+                edit2.display()
+            )
+        ),
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+    let base2_cfg_md_after = std::fs::metadata(base2.join("config.json")).unwrap();
+    assert_eq!((base2_cfg_md_after.dev(), base2_cfg_md_after.ino()), (base2_cfg_md.dev(), base2_cfg_md.ino()));
+    assert_eq!(std::fs::read(base2.join("config.json")).unwrap(), base2_cfg_before);
+    assert_eq!(std::fs::read(edit2.join("config.json")).unwrap(), base2_cfg_before);
+}
+
+#[test]
+fn save_merged_checkpoint_empty_out_preflight_atomicity_and_phi3_or_moe_layouts() {
+    use rustymetal::lora::{LoraAdapter, LoraConfig, save_merged_checkpoint};
+    use rustymetal::nn::LlamaModel;
+
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let work = TmpPath::dir("patched-merge-atomicity-layouts", "work");
+    let toks = [1u32, 4, 7, 11];
+    let mk_arr = |sh: &[usize], seed: usize, dt: Dtype| -> Array {
+        let len: usize = sh.iter().product();
+        let vals: Vec<f32> = (0..len)
+            .map(|i| (((i + seed * 13) % 29) as f32 - 14.0) * 0.025)
+            .collect();
+        let a = Array::from_slice(&vals, sh, Device::Cpu).unwrap();
+        let out = if dt == Dtype::F32 { a } else { a.try_astype(dt).unwrap() };
+        out.eval().unwrap();
+        out
+    };
+    let make_nonzero_adapter = |m: &LlamaModel| -> LoraAdapter {
+        let mut ad = LoraAdapter::new(m, LoraConfig { r: 2, alpha: 4.0, ..LoraConfig::all_linear() }).unwrap();
+        let mut ps = ad.params();
+        for p in &mut ps {
+            *p = Array::from_slice(&vec![0.125_f32; p.size()], p.shape(), m.device).unwrap();
+        }
+        ad.set_params(ps).unwrap();
+        ad
+    };
+
+    // (2a) Failed `save_merged_checkpoint` into a fresh empty `out_dir` preserves `model.adapter`
+    //      and pre-call logit bits across missing tensor, dtype mismatch, and unreadable metadata.
+    let phi_src = work.join("phi3_src");
+    std::fs::create_dir_all(&phi_src).unwrap();
+    let (v, d, h, kv, hd, inter) = (32usize, 32usize, 4usize, 2usize, 8usize, 48usize);
+    let qkv_rows = h * hd + 2 * kv * hd;
+    let phi_cfg = format!(
+        r#"{{"architectures":["Phi3ForCausalLM"],"model_type":"phi3","hidden_size":{d},
+        "intermediate_size":{inter},"num_hidden_layers":1,"num_attention_heads":{h},
+        "num_key_value_heads":{kv},"vocab_size":{v},"rms_norm_eps":1e-5,"rope_theta":250000.0,
+        "max_position_embeddings":4096,"tie_word_embeddings":false,"hidden_act":"silu"}}"#
+    );
+    std::fs::write(phi_src.join("config.json"), &phi_cfg).unwrap();
+    let phi_tensors: Vec<(&str, Array)> = vec![
+        ("model.embed_tokens.weight", mk_arr(&[v, d], 1, Dtype::BF16)),
+        ("model.layers.0.input_layernorm.weight", mk_arr(&[d], 2, Dtype::BF16)),
+        ("model.layers.0.self_attn.qkv_proj.weight", mk_arr(&[qkv_rows, d], 3, Dtype::BF16)),
+        ("model.layers.0.self_attn.o_proj.weight", mk_arr(&[d, h * hd], 4, Dtype::BF16)),
+        ("model.layers.0.post_attention_layernorm.weight", mk_arr(&[d], 5, Dtype::BF16)),
+        ("model.layers.0.mlp.gate_up_proj.weight", mk_arr(&[2 * inter, d], 6, Dtype::BF16)),
+        ("model.layers.0.mlp.down_proj.weight", mk_arr(&[d, inter], 7, Dtype::BF16)),
+        ("model.norm.weight", mk_arr(&[d], 8, Dtype::BF16)),
+        ("lm_head.weight", mk_arr(&[v, d], 9, Dtype::BF16)),
+    ];
+    let phi_refs: Vec<(&str, &Array)> = phi_tensors.iter().map(|(n, a)| (*n, a)).collect();
+    safetensors::save(phi_src.join("model.safetensors"), &phi_refs, &[("format", "pt")]).unwrap();
+
+    let mut m_phi = LlamaModel::load(&phi_src, Device::Cpu).unwrap();
+    let ad_phi = make_nonzero_adapter(&m_phi);
+    m_phi.adapter = Some(ad_phi.clone());
+    let pre_phi_bits = m_phi.forward(&toks, &mut m_phi.new_cache(), false).unwrap().to_bits().unwrap();
+
+    // Case 2a-1: `bad_src` missing `o_proj.weight` with fresh non-existent `out_dir`.
+    let bad_missing = work.join("bad_missing_src");
+    std::fs::create_dir_all(&bad_missing).unwrap();
+    std::fs::write(bad_missing.join("config.json"), &phi_cfg).unwrap();
+    let missing_refs: Vec<(&str, &Array)> = phi_tensors
+        .iter()
+        .filter(|(n, _)| *n != "model.layers.0.self_attn.o_proj.weight")
+        .map(|(n, a)| (*n, a))
+        .collect();
+    safetensors::save(bad_missing.join("model.safetensors"), &missing_refs, &[]).unwrap();
+    let fresh_out_1 = work.join("fresh_empty_1");
+    assert!(save_merged_checkpoint(&mut m_phi, &ad_phi, &bad_missing, &fresh_out_1, None).is_err());
+    assert!(m_phi.adapter.is_some(), "missing-tensor preflight must preserve model.adapter");
+    assert_eq!(
+        m_phi.forward(&toks, &mut m_phi.new_cache(), false).unwrap().to_bits().unwrap(),
+        pre_phi_bits,
+        "missing-tensor preflight must not mutate model weights"
+    );
+    assert!(!fresh_out_1.exists());
+
+    // Case 2a-2: `bad_dt_src` has F32 `o_proj.weight` while `m_phi` is BF16, into empty existing `out_dir`.
+    let bad_dt_src = work.join("bad_dt_src");
+    std::fs::create_dir_all(&bad_dt_src).unwrap();
+    std::fs::write(bad_dt_src.join("config.json"), &phi_cfg).unwrap();
+    let f32_o = mk_arr(&[d, h * hd], 4, Dtype::F32);
+    let bad_dt_refs: Vec<(&str, &Array)> = phi_tensors
+        .iter()
+        .map(|(n, a)| if *n == "model.layers.0.self_attn.o_proj.weight" { (*n, &f32_o) } else { (*n, a) })
+        .collect();
+    safetensors::save(bad_dt_src.join("model.safetensors"), &bad_dt_refs, &[]).unwrap();
+    let fresh_out_2 = work.join("fresh_empty_2");
+    std::fs::create_dir_all(&fresh_out_2).unwrap();
+    assert!(save_merged_checkpoint(&mut m_phi, &ad_phi, &bad_dt_src, &fresh_out_2, None).is_err());
+    assert!(m_phi.adapter.is_some(), "dtype-mismatch preflight must preserve model.adapter");
+    assert_eq!(
+        m_phi.forward(&toks, &mut m_phi.new_cache(), false).unwrap().to_bits().unwrap(),
+        pre_phi_bits
+    );
+
+    // Case 2a-3: unreadable `tokenizer.json` in `src_dir` with fresh non-existent `out_dir`.
+    let bad_meta_src = work.join("bad_meta_src");
+    std::fs::create_dir_all(&bad_meta_src).unwrap();
+    std::fs::write(bad_meta_src.join("config.json"), &phi_cfg).unwrap();
+    safetensors::save(bad_meta_src.join("model.safetensors"), &phi_refs, &[]).unwrap();
+    let unr_tok = bad_meta_src.join("tokenizer.json");
+    std::fs::write(&unr_tok, b"{}").unwrap();
+    std::fs::set_permissions(&unr_tok, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let fresh_out_3 = work.join("fresh_empty_3");
+    let meta_res = save_merged_checkpoint(&mut m_phi, &ad_phi, &bad_meta_src, &fresh_out_3, None);
+    std::fs::set_permissions(&unr_tok, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(meta_res.is_err());
+    assert!(m_phi.adapter.is_some(), "unreadable metadata preflight must preserve model.adapter");
+    assert_eq!(
+        m_phi.forward(&toks, &mut m_phi.new_cache(), false).unwrap().to_bits().unwrap(),
+        pre_phi_bits
+    );
+    assert!(!fresh_out_3.exists());
+
+    // (2b-1) Phi-3 fused `self_attn.qkv_proj` + `mlp.gate_up_proj` `save_merged_checkpoint(..., None)` 0-ULP round-trip.
+    let phi_out = work.join("phi3_merged_out");
+    save_merged_checkpoint(&mut m_phi, &ad_phi, &phi_src, &phi_out, None).unwrap();
+    assert!(m_phi.adapter.is_none());
+    let st_phi_out = SafeTensors::open(phi_out.join("model.safetensors"), Device::Cpu).unwrap();
+    assert!(st_phi_out.get("model.layers.0.self_attn.qkv_proj.weight").is_ok());
+    assert!(st_phi_out.get("model.layers.0.mlp.gate_up_proj.weight").is_ok());
+    let merged_phi_bits = m_phi.forward(&toks, &mut m_phi.new_cache(), false).unwrap().to_bits().unwrap();
+    assert_ne!(merged_phi_bits, pre_phi_bits);
+    for dev in [Device::Gpu, Device::Cpu] {
+        let rel = LlamaModel::load(&phi_out, dev).unwrap();
+        assert_eq!(
+            rel.forward(&toks, &mut rel.new_cache(), false).unwrap().to_bits().unwrap(),
+            merged_phi_bits,
+            "Phi-3 reloaded {dev:?} logits != merged in-memory logits"
+        );
+    }
+
+    // (2b-2) Fused-v5 `qwen3_moe` (`mlp.experts.{gate_up_proj,down_proj}`) & Mixtral (`block_sparse_moe`)
+    //        `save_merged_checkpoint(..., None)` 0-ULP round-trip with expert LoRA adapters.
+    let v5_src = work.join("qwen_moe_v5_src");
+    std::fs::create_dir_all(&v5_src).unwrap();
+    std::fs::write(
+        v5_src.join("config.json"),
+        format!(
+            r#"{{"model_type":"qwen3_moe","hidden_size":{d},"num_hidden_layers":1,"num_attention_heads":{h},
+            "num_key_value_heads":{kv},"head_dim":{hd},"intermediate_size":{inter},"moe_intermediate_size":16,
+            "num_experts":2,"num_experts_per_tok":1,"vocab_size":{v},"rms_norm_eps":1e-6,
+            "rope_theta":1000000.0,"tie_word_embeddings":true}}"#
+        ),
+    )
+    .unwrap();
+    let v5_tensors: Vec<(&str, Array)> = vec![
+        ("model.embed_tokens.weight", mk_arr(&[v, d], 1, Dtype::BF16)),
+        ("model.layers.0.input_layernorm.weight", mk_arr(&[d], 2, Dtype::BF16)),
+        ("model.layers.0.self_attn.q_proj.weight", mk_arr(&[h * hd, d], 3, Dtype::BF16)),
+        ("model.layers.0.self_attn.k_proj.weight", mk_arr(&[kv * hd, d], 4, Dtype::BF16)),
+        ("model.layers.0.self_attn.v_proj.weight", mk_arr(&[kv * hd, d], 5, Dtype::BF16)),
+        ("model.layers.0.self_attn.o_proj.weight", mk_arr(&[d, h * hd], 6, Dtype::BF16)),
+        ("model.layers.0.self_attn.q_norm.weight", mk_arr(&[hd], 7, Dtype::BF16)),
+        ("model.layers.0.self_attn.k_norm.weight", mk_arr(&[hd], 8, Dtype::BF16)),
+        ("model.layers.0.post_attention_layernorm.weight", mk_arr(&[d], 9, Dtype::BF16)),
+        ("model.layers.0.mlp.gate.weight", mk_arr(&[2, d], 10, Dtype::BF16)),
+        ("model.layers.0.mlp.experts.gate_up_proj", mk_arr(&[2, 32, d], 11, Dtype::BF16)),
+        ("model.layers.0.mlp.experts.down_proj", mk_arr(&[2, d, 16], 12, Dtype::BF16)),
+        ("model.norm.weight", mk_arr(&[d], 13, Dtype::BF16)),
+    ];
+    let v5_refs: Vec<(&str, &Array)> = v5_tensors.iter().map(|(n, a)| (*n, a)).collect();
+    safetensors::save(v5_src.join("model.safetensors"), &v5_refs, &[]).unwrap();
+    let mut m_v5 = LlamaModel::load(&v5_src, Device::Cpu).unwrap();
+    let ad_v5 = make_nonzero_adapter(&m_v5);
+    let v5_out = work.join("qwen_moe_v5_out");
+    save_merged_checkpoint(&mut m_v5, &ad_v5, &v5_src, &v5_out, None).unwrap();
+    let rel_v5 = LlamaModel::load(&v5_out, Device::Cpu).unwrap();
+    assert_eq!(
+        rel_v5.forward(&toks, &mut rel_v5.new_cache(), false).unwrap().to_bits().unwrap(),
+        m_v5.forward(&toks, &mut m_v5.new_cache(), false).unwrap().to_bits().unwrap()
+    );
+
+    let mix_src = work.join("mixtral_src");
+    std::fs::create_dir_all(&mix_src).unwrap();
+    std::fs::write(
+        mix_src.join("config.json"),
+        format!(
+            r#"{{"architectures":["MixtralForCausalLM"],"model_type":"mixtral","hidden_size":{d},
+            "intermediate_size":16,"num_hidden_layers":1,"num_attention_heads":{h},"num_key_value_heads":{kv},
+            "num_local_experts":2,"num_experts_per_tok":1,"vocab_size":{v},"rms_norm_eps":1e-5,
+            "rope_theta":1000000.0,"tie_word_embeddings":true,"hidden_act":"silu"}}"#
+        ),
+    )
+    .unwrap();
+    let mix_tensors: Vec<(&str, Array)> = vec![
+        ("model.embed_tokens.weight", mk_arr(&[v, d], 1, Dtype::BF16)),
+        ("model.layers.0.input_layernorm.weight", mk_arr(&[d], 2, Dtype::BF16)),
+        ("model.layers.0.self_attn.q_proj.weight", mk_arr(&[h * hd, d], 3, Dtype::BF16)),
+        ("model.layers.0.self_attn.k_proj.weight", mk_arr(&[kv * hd, d], 4, Dtype::BF16)),
+        ("model.layers.0.self_attn.v_proj.weight", mk_arr(&[kv * hd, d], 5, Dtype::BF16)),
+        ("model.layers.0.self_attn.o_proj.weight", mk_arr(&[d, h * hd], 6, Dtype::BF16)),
+        ("model.layers.0.post_attention_layernorm.weight", mk_arr(&[d], 7, Dtype::BF16)),
+        ("model.layers.0.block_sparse_moe.gate.weight", mk_arr(&[2, d], 8, Dtype::BF16)),
+        ("model.layers.0.block_sparse_moe.experts.0.w1.weight", mk_arr(&[16, d], 9, Dtype::BF16)),
+        ("model.layers.0.block_sparse_moe.experts.0.w3.weight", mk_arr(&[16, d], 10, Dtype::BF16)),
+        ("model.layers.0.block_sparse_moe.experts.0.w2.weight", mk_arr(&[d, 16], 11, Dtype::BF16)),
+        ("model.layers.0.block_sparse_moe.experts.1.w1.weight", mk_arr(&[16, d], 12, Dtype::BF16)),
+        ("model.layers.0.block_sparse_moe.experts.1.w3.weight", mk_arr(&[16, d], 13, Dtype::BF16)),
+        ("model.layers.0.block_sparse_moe.experts.1.w2.weight", mk_arr(&[d, 16], 14, Dtype::BF16)),
+        ("model.norm.weight", mk_arr(&[d], 15, Dtype::BF16)),
+    ];
+    let mix_refs: Vec<(&str, &Array)> = mix_tensors.iter().map(|(n, a)| (*n, a)).collect();
+    safetensors::save(mix_src.join("model.safetensors"), &mix_refs, &[]).unwrap();
+    let mut m_mix = LlamaModel::load(&mix_src, Device::Cpu).unwrap();
+    let ad_mix = make_nonzero_adapter(&m_mix);
+    let mix_out = work.join("mixtral_out");
+    save_merged_checkpoint(&mut m_mix, &ad_mix, &mix_src, &mix_out, None).unwrap();
+    let st_mix_out = SafeTensors::open(mix_out.join("model.safetensors"), Device::Cpu).unwrap();
+    assert!(st_mix_out.get("model.layers.0.block_sparse_moe.experts.1.w2.weight").is_ok());
+    let rel_mix = LlamaModel::load(&mix_out, Device::Cpu).unwrap();
+    assert_eq!(
+        rel_mix.forward(&toks, &mut rel_mix.new_cache(), false).unwrap().to_bits().unwrap(),
+        m_mix.forward(&toks, &mut m_mix.new_cache(), false).unwrap().to_bits().unwrap()
+    );
 }

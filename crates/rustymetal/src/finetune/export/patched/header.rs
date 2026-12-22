@@ -1,8 +1,7 @@
 //! Safetensors shard header parser (`File::read_exact`, zero Metal mappings), source index
 //! discovery, and patch validation for [`super::save_patched_safetensors`].
 
-use super::super::writer::{DirState, INDEX_FILE, dir_state};
-use super::staging::check_patched_export_dirs;
+use super::super::writer::INDEX_FILE;
 use super::{PatchSource, PatchTensor};
 use crate::alloc::Storage;
 use crate::json::{self, Json};
@@ -221,10 +220,11 @@ pub(super) fn parse_shard_header(path: &Path) -> Result<ParsedShardHeader> {
     Ok(ParsedShardHeader { data_start, tensors, by_name, metadata })
 }
 
-pub(super) fn validate_patch(
+pub(super) fn validate_patch_inner(
     patch: &PatchTensor,
     src_info: &ShardTensorInfo,
-) -> Result<ValidatedPatch> {
+    require_ready_row_major: bool,
+) -> Result<Option<ValidatedPatch>> {
     let array = match &patch.source {
         PatchSource::Whole(a) | PatchSource::Slice { array: a, .. } => a,
     };
@@ -235,20 +235,25 @@ pub(super) fn validate_patch(
             array.dtype()
         )));
     }
-    let Some(storage) = array.storage() else {
-        return Err(Error::InvalidArgument(format!(
-            "save_patched_safetensors: modified tensor {:?} must be a materialized row-major float array (got pending unmaterialized array)",
-            patch.name
-        )));
+    let storage = if require_ready_row_major {
+        let Some(st) = array.storage() else {
+            return Err(Error::InvalidArgument(format!(
+                "save_patched_safetensors: modified tensor {:?} must be a materialized row-major float array (got pending unmaterialized array)",
+                patch.name
+            )));
+        };
+        if !array.is_row_major() {
+            return Err(Error::InvalidArgument(format!(
+                "save_patched_safetensors: modified tensor {:?} must be a materialized row-major float array (got non-row-major strides {:?} for shape {:?})",
+                patch.name,
+                array.strides(),
+                array.shape()
+            )));
+        }
+        Some(st)
+    } else {
+        None
     };
-    if !array.is_row_major() {
-        return Err(Error::InvalidArgument(format!(
-            "save_patched_safetensors: modified tensor {:?} must be a materialized row-major float array (got non-row-major strides {:?} for shape {:?})",
-            patch.name,
-            array.strides(),
-            array.shape()
-        )));
-    }
 
     let got_dt = dtype_st_name(array.dtype());
     let (got_shape, start_elem, elem_len) = match &patch.source {
@@ -331,16 +336,19 @@ pub(super) fn validate_patch(
             src_info.end - src_info.begin
         )));
     }
-    if start_byte
-        .checked_add(byte_len)
-        .is_none_or(|end| end > storage.buffer().len())
-    {
-        return Err(Error::InvalidArgument(format!(
-            "save_patched_safetensors: modified tensor {:?} storage range out of bounds",
-            patch.name
-        )));
+    if let Some(storage) = storage {
+        if start_byte
+            .checked_add(byte_len)
+            .is_none_or(|end| end > storage.buffer().len())
+        {
+            return Err(Error::InvalidArgument(format!(
+                "save_patched_safetensors: modified tensor {:?} storage range out of bounds",
+                patch.name
+            )));
+        }
+        return Ok(Some(ValidatedPatch { storage, start_byte, byte_len }));
     }
-    Ok(ValidatedPatch { storage, start_byte, byte_len })
+    Ok(None)
 }
 
 pub(super) fn discover_source(src_dir: &Path, patches: &[PatchTensor]) -> Result<SourcePlan> {
@@ -501,31 +509,27 @@ pub(super) fn discover_source(src_dir: &Path, patches: &[PatchTensor]) -> Result
     })
 }
 
-/// Ensure any existing `model*.safetensors` in `out_dir` contains only tensors present in `src_dir`
-/// (reading headers via `File::read_exact`, zero Metal mappings).
-pub(crate) fn ensure_no_unwritten_in_patched_out(
-    src_dir: &Path,
-    out_dir: &Path,
-) -> Result<()> {
-    let (_, _) = check_patched_export_dirs(src_dir, out_dir)?;
-    let out_state = dir_state(out_dir)?;
-    if out_state == DirState::Empty {
-        return Ok(());
+/// Read all tensor names present in `src_dir` (from `model.safetensors.index.json` or `.safetensors`
+/// headers via `File::read_exact`, allocating zero Metal buffers or file mappings).
+pub(crate) fn read_patched_source_tensor_names(src_dir: &Path) -> Result<HashSet<String>> {
+    if !src_dir.is_dir() {
+        return Err(Error::InvalidArgument(format!(
+            "{} is not a model directory",
+            src_dir.display()
+        )));
     }
     let plan = discover_source(src_dir, &[])?;
-    let src_names = if plan.all_tensor_names.is_empty() {
-        let mut names = HashSet::new();
-        for fname in &plan.shards {
-            let hdr = parse_shard_header(&src_dir.join(fname))?;
-            for t in hdr.tensors {
-                names.insert(t.name);
-            }
+    if !plan.all_tensor_names.is_empty() {
+        return Ok(plan.all_tensor_names);
+    }
+    let mut names = HashSet::new();
+    for fname in &plan.shards {
+        let hdr = parse_shard_header(&src_dir.join(fname))?;
+        for t in hdr.tensors {
+            names.insert(t.name);
         }
-        names
-    } else {
-        plan.all_tensor_names
-    };
-    check_out_dir_no_extra_tensors(out_dir, &src_names)
+    }
+    Ok(names)
 }
 
 pub(super) fn check_out_dir_no_extra_tensors(

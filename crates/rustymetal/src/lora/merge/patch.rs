@@ -8,7 +8,6 @@ use crate::moe::Experts;
 use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections, RmsNorm};
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 use std::collections::HashSet;
-use std::path::Path;
 
 pub(super) fn merge_weight(w: &Array, lora: Option<&LoraLayer>, target_dt: Option<Dtype>) -> Result<Option<Array>> {
     let dt_out = target_dt.unwrap_or(w.dtype());
@@ -314,42 +313,21 @@ pub(super) fn all_merge_slots_have_dtype(model: &LlamaModel, dt: Dtype) -> bool 
     true
 }
 
-fn has_packed_switch_mlp(src_dir: &Path) -> bool {
-    let idx = src_dir.join("model.safetensors.index.json");
-    if let Ok(raw) = std::fs::read(&idx)
-        && let Ok(doc) = crate::json::parse_bytes(&raw)
-        && let Some(wm) = doc.get("weight_map").and_then(crate::json::Json::as_object)
-    {
-        return wm.iter().any(|(k, _)| k.contains(".mlp.switch_mlp."));
-    }
-    let st = src_dir.join("model.safetensors");
-    if let Ok(mut f) = std::fs::File::open(&st) {
-        use std::io::Read;
-        let mut n8 = [0u8; 8];
-        if f.read_exact(&mut n8).is_ok() {
-            let n = usize::try_from(u64::from_le_bytes(n8)).unwrap_or(0);
-            if n > 0 && n <= crate::safetensors::MAX_HEADER_BYTES {
-                let mut head = vec![0u8; n];
-                if f.read_exact(&mut head).is_ok()
-                    && let Ok(s) = std::str::from_utf8(&head)
-                {
-                    return s.contains(".mlp.switch_mlp.");
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Collect modified [`PatchTensor`]s after a same-dtype [`LoraAdapter::merge_into`] on `model`.
-pub(super) fn collect_merged_patches(
+/// Plan modified [`PatchTensor`]s for a same-dtype [`LoraAdapter::merge_into`] against `src_names`
+/// (valid both before and after `merge_into` because same-dtype merge preserves every slot's dtype
+/// and shape).
+///
+/// Returns `Ok(None)` when `model.gemma4.is_none()` and an adapted MoE layer uses an on-disk
+/// layout without 1:1 patched writeback (e.g. fused-v5 `experts.gate_up_proj` when `Gate` or `Up`
+/// is adapted), signalling `save_merged_checkpoint_with_opts` to fall back to
+/// `save_checkpoint_merged`.
+pub(super) fn plan_merged_patches(
     model: &LlamaModel,
     adapter: &LoraAdapter,
-    src_dir: &Path,
-) -> Result<Vec<PatchTensor>> {
+    src_names: &HashSet<String>,
+) -> Result<Option<Vec<PatchTensor>>> {
     let p = &model.decoder_prefix;
     let peft_p = peft_prefix(model);
-    let packed_moe = has_packed_switch_mlp(src_dir);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut push = |name: String, source: PatchSource| {
@@ -369,7 +347,7 @@ pub(super) fn collect_merged_patches(
             return Ok(());
         }
         let Linear::Dense { w, bias } = lin else {
-            return Err(Error::Internal("expected dense Linear after merge_into".into()));
+            return Err(Error::Internal("expected dense Linear for LoRA merge".into()));
         };
         push(format!("{base_name}.weight"), PatchSource::Whole(w.clone()));
         if let Some(b) = bias
@@ -383,6 +361,7 @@ pub(super) fn collect_merged_patches(
                      lp: &str,
                      proj: &Projections,
                      mods: &[(Module, &str)],
+                     fused_sub: Option<&str>,
                      layer_idx: usize|
      -> Result<()> {
         match proj {
@@ -393,8 +372,26 @@ pub(super) fn collect_merged_patches(
             }
             Projections::Fused { layer, sizes } => {
                 let Linear::Dense { w, bias } = layer else {
-                    return Err(Error::Internal("expected dense Fused projection after merge_into".into()));
+                    return Err(Error::Internal(
+                        "expected dense Fused projection for LoRA merge".into(),
+                    ));
                 };
+                if let Some(fsub) = fused_sub {
+                    let fw = format!("{lp}.{fsub}.weight");
+                    if src_names.contains(&fw) {
+                        if mods.iter().any(|&(m, _)| adapter.get(layer_idx, m).is_some()) {
+                            push(fw, PatchSource::Whole(w.clone()));
+                            if let Some(b) = bias
+                                && mods
+                                    .iter()
+                                    .any(|&(m, _)| bias_modified(adapter.get(layer_idx, m)))
+                            {
+                                push(format!("{lp}.{fsub}.bias"), PatchSource::Whole(b.clone()));
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
                 let in_dim = w.shape().get(1).copied().unwrap_or(0);
                 let mut start_row = 0usize;
                 for (&rows, &(m, sub)) in sizes.iter().zip(mods) {
@@ -448,8 +445,13 @@ pub(super) fn collect_merged_patches(
                     (Module::V, "self_attn.v_proj"),
                 ];
                 let mods = if has_v { &mods_3[..] } else { &mods_3[..2] };
-                push_proj(&mut push, &lp, &a.qkv, mods, i)?;
-                push_lin(&mut push, &format!("{lp}.self_attn.o_proj"), &a.o, adapter.get(i, Module::O))?;
+                push_proj(&mut push, &lp, &a.qkv, mods, Some("self_attn.qkv_proj"), i)?;
+                push_lin(
+                    &mut push,
+                    &format!("{lp}.self_attn.o_proj"),
+                    &a.o,
+                    adapter.get(i, Module::O),
+                )?;
             }
             Mixer::Linear(la) => {
                 let mods = [
@@ -458,35 +460,107 @@ pub(super) fn collect_merged_patches(
                     (Module::InProjB, "linear_attn.in_proj_b"),
                     (Module::InProjA, "linear_attn.in_proj_a"),
                 ];
-                push_proj(&mut push, &lp, &la.proj, &mods, i)?;
-                push_lin(&mut push, &format!("{lp}.linear_attn.out_proj"), &la.out, adapter.get(i, Module::OutProj))?;
+                push_proj(&mut push, &lp, &la.proj, &mods, None, i)?;
+                push_lin(
+                    &mut push,
+                    &format!("{lp}.linear_attn.out_proj"),
+                    &la.out,
+                    adapter.get(i, Module::OutProj),
+                )?;
             }
         }
         match &b.mlp {
             FeedForward::Dense(mlp) => {
                 let gu_mods = [(Module::Gate, "mlp.gate_proj"), (Module::Up, "mlp.up_proj")];
-                push_proj(&mut push, &lp, &mlp.gate_up, &gu_mods, i)?;
-                push_lin(&mut push, &format!("{lp}.mlp.down_proj"), &mlp.down, adapter.get(i, Module::Down))?;
+                push_proj(&mut push, &lp, &mlp.gate_up, &gu_mods, Some("mlp.gate_up_proj"), i)?;
+                push_lin(
+                    &mut push,
+                    &format!("{lp}.mlp.down_proj"),
+                    &mlp.down,
+                    adapter.get(i, Module::Down),
+                )?;
             }
             FeedForward::Moe(moe) => {
-                for (m, en, ex) in [
-                    (Module::Gate, "gate_proj", &moe.gate),
-                    (Module::Up, "up_proj", &moe.up),
-                    (Module::Down, "down_proj", &moe.down),
+                let has_fused_v5_gu = [
+                    format!("{lp}.mlp.experts.gate_up_proj"),
+                    format!("{lp}.mlp.experts.gate_up_proj.weight"),
+                    format!("{lp}.block_sparse_moe.experts.gate_up_proj"),
+                    format!("{lp}.block_sparse_moe.experts.gate_up_proj.weight"),
+                ]
+                .iter()
+                .any(|k| src_names.contains(k));
+                if has_fused_v5_gu
+                    && (adapter.get(i, Module::Gate).is_some()
+                        || adapter.get(i, Module::Up).is_some())
+                    && model.gemma4.is_none()
+                {
+                    return Ok(None);
+                }
+                let has_mlp_sw = ["gate_proj", "up_proj", "down_proj"]
+                    .iter()
+                    .any(|en| src_names.contains(&format!("{lp}.mlp.switch_mlp.{en}.weight")));
+                let has_bsm_sw = ["gate_proj", "up_proj", "down_proj"].iter().any(|en| {
+                    src_names.contains(&format!("{lp}.block_sparse_moe.switch_mlp.{en}.weight"))
+                });
+                let has_bsm_router =
+                    src_names.contains(&format!("{lp}.block_sparse_moe.gate.weight"));
+
+                for (m, en, mix_en, ex) in [
+                    (Module::Gate, "gate_proj", "w1", &moe.gate),
+                    (Module::Up, "up_proj", "w3", &moe.up),
+                    (Module::Down, "down_proj", "w2", &moe.down),
                 ] {
                     if adapter.get(i, m).is_none() {
                         continue;
                     }
                     let Experts::Dense { w } = ex else {
-                        return Err(Error::Internal("expected dense Experts after merge_into".into()));
+                        return Err(Error::Internal(
+                            "expected dense Experts for LoRA merge".into(),
+                        ));
                     };
-                    if packed_moe {
+                    let (num_e, rows, cols) = (w.shape()[0], w.shape()[1], w.shape()[2]);
+                    if has_mlp_sw {
                         push(
                             format!("{lp}.mlp.switch_mlp.{en}.weight"),
                             PatchSource::Whole(w.clone()),
                         );
+                    } else if has_bsm_sw {
+                        push(
+                            format!("{lp}.block_sparse_moe.switch_mlp.{en}.weight"),
+                            PatchSource::Whole(w.clone()),
+                        );
+                    } else if m == Module::Down
+                        && let Some(found) = [
+                            format!("{lp}.mlp.experts.down_proj"),
+                            format!("{lp}.mlp.experts.down_proj.weight"),
+                            format!("{lp}.block_sparse_moe.experts.down_proj"),
+                            format!("{lp}.block_sparse_moe.experts.down_proj.weight"),
+                        ]
+                        .into_iter()
+                        .find(|c| src_names.contains(c))
+                    {
+                        push(found, PatchSource::Whole(w.clone()));
+                    } else if has_bsm_router {
+                        if model.gemma4.is_none()
+                            && !(0..num_e).all(|e| {
+                                src_names.contains(&format!(
+                                    "{lp}.block_sparse_moe.experts.{e}.{mix_en}.weight"
+                                ))
+                            })
+                        {
+                            return Ok(None);
+                        }
+                        for e in 0..num_e {
+                            push(
+                                format!("{lp}.block_sparse_moe.experts.{e}.{mix_en}.weight"),
+                                PatchSource::Slice {
+                                    array: w.clone(),
+                                    elem_offset: e * rows * cols,
+                                    len: rows * cols,
+                                },
+                            );
+                        }
                     } else {
-                        let (num_e, rows, cols) = (w.shape()[0], w.shape()[1], w.shape()[2]);
                         for e in 0..num_e {
                             push(
                                 format!("{lp}.mlp.experts.{e}.{en}.weight"),
@@ -504,7 +578,14 @@ pub(super) fn collect_merged_patches(
                         (Module::SharedGate, "mlp.shared_expert.gate_proj"),
                         (Module::SharedUp, "mlp.shared_expert.up_proj"),
                     ];
-                    push_proj(&mut push, &lp, &sh.mlp.gate_up, &sgu, i)?;
+                    push_proj(
+                        &mut push,
+                        &lp,
+                        &sh.mlp.gate_up,
+                        &sgu,
+                        Some("mlp.shared_expert.gate_up_proj"),
+                        i,
+                    )?;
                     push_lin(
                         &mut push,
                         &format!("{lp}.mlp.shared_expert.down_proj"),
@@ -533,25 +614,37 @@ pub(super) fn collect_merged_patches(
         };
         let w = match kind {
             SavedKind::InputNorm(i) => {
-                let n = &model.layers[i].input_norm;
+                let n = &model
+                    .layers
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidArgument(format!("layer {i} out of range")))?
+                    .input_norm;
                 n.zc_raw.as_ref().unwrap_or(&n.weight)
             }
             SavedKind::PostAttnNorm(i) => {
-                let n = &model.layers[i].post_attn_norm;
+                let n = &model
+                    .layers
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidArgument(format!("layer {i} out of range")))?
+                    .post_attn_norm;
                 n.zc_raw.as_ref().unwrap_or(&n.weight)
             }
             SavedKind::QNorm(i) => {
-                let n = model.layers[i]
-                    .attn()
+                let n = model
+                    .layers
+                    .get(i)
+                    .and_then(|b| b.attn())
                     .and_then(|a| a.q_norm.as_ref())
-                    .ok_or_else(|| Error::Internal("missing q_norm".into()))?;
+                    .ok_or_else(|| Error::Unsupported(format!("layer {i} has no q_norm")))?;
                 n.zc_raw.as_ref().unwrap_or(&n.weight)
             }
             SavedKind::KNorm(i) => {
-                let n = model.layers[i]
-                    .attn()
+                let n = model
+                    .layers
+                    .get(i)
+                    .and_then(|b| b.attn())
                     .and_then(|a| a.k_norm.as_ref())
-                    .ok_or_else(|| Error::Internal("missing k_norm".into()))?;
+                    .ok_or_else(|| Error::Unsupported(format!("layer {i} has no k_norm")))?;
                 n.zc_raw.as_ref().unwrap_or(&n.weight)
             }
             SavedKind::FinalNorm => model.norm.zc_raw.as_ref().unwrap_or(&model.norm.weight),
@@ -559,5 +652,5 @@ pub(super) fn collect_merged_patches(
         };
         push(name, PatchSource::Whole(w.clone()));
     }
-    Ok(out)
+    Ok(Some(out))
 }

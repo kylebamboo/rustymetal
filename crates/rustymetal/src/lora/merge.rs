@@ -15,8 +15,8 @@ use crate::nn::{FeedForward, LlamaModel, Mixer};
 use crate::{Array, Dtype, Error, Result};
 use inspect::check_all_dense_for_merge;
 use patch::{
-    BlockPatch, FfnPatch, MixerPatch, all_merge_slots_have_dtype, collect_merged_patches,
-    merge_weight, plan_linear, plan_norm, plan_projections,
+    BlockPatch, FfnPatch, MixerPatch, all_merge_slots_have_dtype, merge_weight, plan_linear,
+    plan_merged_patches, plan_norm, plan_projections,
 };
 use std::path::{Path, PathBuf};
 
@@ -41,6 +41,11 @@ impl LoraAdapter {
     /// that dtype atomically. Refuses quantised (MLX affine or GGUF) models fail-closed with
     /// [`Error::Unsupported`] without mutating `model`.
     pub fn merge_into(&self, model: &mut LlamaModel, target_dtype: Option<Dtype>) -> Result<()> {
+        self.check_no_competing_installed_saved(model)?;
+        self.merge_into_checked(model, target_dtype)
+    }
+
+    fn check_no_competing_installed_saved(&self, model: &LlamaModel) -> Result<()> {
         if let Some(att) = &model.adapter
             && att.id != self.id
         {
@@ -63,7 +68,50 @@ impl LoraAdapter {
                 }
             }
         }
-        self.merge_into_checked(model, target_dtype)
+        Ok(())
+    }
+
+    fn precheck_merge(&self, model: &LlamaModel, target_dtype: Option<Dtype>) -> Result<()> {
+        self.check_no_competing_installed_saved(model)?;
+        self.precheck_merge_checked(model, target_dtype)
+    }
+
+    fn precheck_merge_checked(&self, model: &LlamaModel, target_dtype: Option<Dtype>) -> Result<()> {
+        if let Some(dt) = target_dtype
+            && !dt.is_float()
+        {
+            return Err(Error::Unsupported(format!(
+                "LoRA merge_into target_dtype must be a float dtype (bf16, f16, or f32), got {dt:?}"
+            )));
+        }
+        model.check_adapters_supported()?;
+        if model.is_f32_residual() {
+            return Err(Error::Unsupported(
+                "LoRA merge is not supported on --f32-residual models (inference-only)".into(),
+            ));
+        }
+        check_all_dense_for_merge(model)?;
+        self.check_lora_layers(model)?;
+        for s in &self.saved {
+            let cur = s.kind.model_weight(model)?;
+            if cur.shape() != s.master.shape()
+                || !cur.dtype().is_float()
+                || cur.device() != model.device
+                || s.master.device() != model.device
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "saved module {} does not fit model",
+                    s.kind.path()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn saved_matches_model_dtypes(&self, model: &LlamaModel) -> bool {
+        self.saved
+            .iter()
+            .all(|s| s.kind.model_weight(model).is_ok_and(|w| w.dtype() == s.target_dtype))
     }
 
     /// Merge the currently attached `model.adapter` into `model` and clear `model.adapter = None`.
@@ -80,23 +128,7 @@ impl LoraAdapter {
     }
 
     fn merge_into_checked(&self, model: &mut LlamaModel, target_dtype: Option<Dtype>) -> Result<()> {
-        if let Some(dt) = target_dtype
-            && !dt.is_float()
-        {
-            return Err(Error::Unsupported(format!("LoRA merge_into target_dtype must be a float dtype (bf16, f16, or f32), got {dt:?}")));
-        }
-        model.check_adapters_supported()?;
-        if model.is_f32_residual() {
-            return Err(Error::Unsupported("LoRA merge is not supported on --f32-residual models (inference-only)".into()));
-        }
-        check_all_dense_for_merge(model)?;
-        self.check_lora_layers(model)?;
-        for s in &self.saved {
-            let cur = s.kind.model_weight(model)?;
-            if cur.shape() != s.master.shape() || !cur.dtype().is_float() || cur.device() != model.device || s.master.device() != model.device {
-                return Err(Error::InvalidArgument(format!("saved module {} does not fit model", s.kind.path())));
-            }
-        }
+        self.precheck_merge_checked(model, target_dtype)?;
 
         let embed_patch = plan_linear(&model.embed.0, None, target_dtype)?;
         let mut block_patches = Vec::with_capacity(model.layers.len());
@@ -373,17 +405,23 @@ pub fn save_merged_checkpoint_with_opts(
                 .into(),
         ));
     }
-    let same_dtype = target_dtype.is_none()
+    let same_dtype = (target_dtype.is_none() && adapter.saved_matches_model_dtypes(model))
         || (target_dtype == Some(base_dtype)
             && (model.gemma4.is_some() || all_merge_slots_have_dtype(model, base_dtype)));
     if same_dtype {
         crate::finetune::check_patched_merge_model(model)?;
-        crate::finetune::ensure_no_unwritten_in_patched_out(src_dir, out_dir)?;
-        adapter.merge_into(model, None)?;
-        let patches = collect_merged_patches(model, adapter, src_dir)?;
-        let (_, paths) =
-            crate::finetune::save_patched_safetensors_with_paths(src_dir, out_dir, &patches, opts)?;
-        return Ok(paths);
+        adapter.precheck_merge(model, None)?;
+        let src_names = crate::finetune::read_patched_source_tensor_names(src_dir)?;
+        if let Some(pre_patches) = plan_merged_patches(model, adapter, &src_names)? {
+            crate::finetune::precheck_patched_export(src_dir, out_dir, &pre_patches)?;
+            adapter.merge_into(model, None)?;
+            let patches = plan_merged_patches(model, adapter, &src_names)?.ok_or_else(|| {
+                Error::Internal("patched merge layout changed after merge_into".into())
+            })?;
+            let (_, paths) =
+                crate::finetune::save_patched_safetensors_with_paths(src_dir, out_dir, &patches, opts)?;
+            return Ok(paths);
+        }
     }
     crate::finetune::precheck_merged_export(model, Some(src_dir), out_dir)?;
     adapter.merge_into(model, target_dtype)?;

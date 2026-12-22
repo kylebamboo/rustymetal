@@ -10,7 +10,7 @@
 mod header;
 mod staging;
 
-pub(crate) use header::ensure_no_unwritten_in_patched_out;
+pub(crate) use header::read_patched_source_tensor_names;
 #[doc(hidden)]
 pub use staging::check_patched_export_dirs;
 #[cfg(test)]
@@ -21,8 +21,9 @@ use super::writer::{DirState, INDEX_FILE, dir_state};
 use crate::json;
 use crate::{Array, Error, Result};
 use header::{
-    ParsedShardHeader, ShardTensorInfo, ValidatedPatch, check_out_dir_no_extra_tensors,
-    discover_source, is_weight_file, parse_shard_header, validate_patch,
+    ParsedShardHeader, ShardTensorInfo, SourcePlan, ValidatedPatch,
+    check_out_dir_no_extra_tensors, discover_source, is_weight_file, parse_shard_header,
+    validate_patch_inner,
 };
 use staging::random_hex;
 #[cfg(not(test))]
@@ -289,26 +290,20 @@ where
     warnings
 }
 
-/// Export a standalone Hugging Face safetensors checkpoint directory to `out_dir` from `src_dir`,
-/// rewriting only shards touched by `patches` via an 8 MiB streaming buffer (`<= 32 MiB` host RAM,
-/// zero `Weights::open_dir`) and symlinking (or copying when `opts.copy_shards == true`) untouched
-/// shards.
-pub fn save_patched_safetensors(
-    src_dir: impl AsRef<Path>,
-    out_dir: impl AsRef<Path>,
-    patches: &[PatchTensor],
-    opts: &PatchOpts,
-) -> Result<PatchedReport> {
-    save_patched_safetensors_with_paths(src_dir.as_ref(), out_dir.as_ref(), patches, opts)
-        .map(|(rep, _)| rep)
+struct PreflightedExport {
+    out_state: DirState,
+    plan: SourcePlan,
+    per_shard_validated: HashMap<String, HashMap<String, ValidatedPatch>>,
+    canon_shards: HashMap<String, PathBuf>,
+    meta_sources: Vec<(&'static str, PathBuf)>,
 }
 
-pub(crate) fn save_patched_safetensors_with_paths(
+fn preflight_patched_inner(
     src_dir: &Path,
     out_dir: &Path,
     patches: &[PatchTensor],
-    opts: &PatchOpts,
-) -> Result<(PatchedReport, Vec<PathBuf>)> {
+    require_ready_row_major: bool,
+) -> Result<PreflightedExport> {
     let (_canon_src, canon_out) = check_patched_export_dirs(src_dir, out_dir)?;
     let out_state = dir_state(out_dir)?;
     let mut plan = discover_source(src_dir, patches)?;
@@ -326,7 +321,7 @@ pub(crate) fn save_patched_safetensors_with_paths(
         check_out_dir_no_extra_tensors(out_dir, &plan.all_tensor_names)?;
     }
 
-    // Map each patch to its owning source shard and validate dtype, shape, and storage upfront.
+    // Map each patch to its owning source shard and validate dtype, shape (and storage when ready).
     let tensor_to_src_shard: HashMap<&str, &str> = plan
         .weight_map
         .iter()
@@ -358,15 +353,17 @@ pub(crate) fn save_patched_safetensors_with_paths(
                 p.name, shard_path
             )));
         };
-        let vp = validate_patch(p, &hdr.tensors[tidx])?;
-        per_shard_validated
-            .entry(src_fname.to_string())
-            .or_default()
-            .insert(p.name.clone(), vp);
+        if let Some(vp) = validate_patch_inner(p, &hdr.tensors[tidx], require_ready_row_major)? {
+            per_shard_validated
+                .entry(src_fname.to_string())
+                .or_default()
+                .insert(p.name.clone(), vp);
+        }
     }
 
     // Canonicalize every source shard and metadata source before creating `out_dir`, ensuring no
-    // canonical target aliases or resides inside `canon_out`.
+    // canonical target aliases or resides inside `canon_out` (preventing metadata symlink ELOOP on
+    // `base -> edit1 -> base` as well as shard aliasing).
     let mut canon_shards = HashMap::with_capacity(plan.shards.len());
     for fname in &plan.shards {
         let sp = src_dir.join(fname);
@@ -381,16 +378,71 @@ pub(crate) fn save_patched_safetensors_with_paths(
         }
         canon_shards.insert(fname.clone(), cs);
     }
-    let mut meta_sources: Vec<(&str, PathBuf)> = Vec::new();
+    let mut meta_sources: Vec<(&'static str, PathBuf)> = Vec::new();
     for name in METADATA_FILES {
         let sp = src_dir.join(name);
         if sp.is_file() {
             let cs = std::fs::canonicalize(&sp)
                 .map_err(|e| Error::Io(format!("{}: {e}", sp.display())))?;
+            if cs == canon_out || cs.starts_with(&canon_out) {
+                return Err(Error::InvalidArgument(format!(
+                    "refusing in-place checkpoint overwrite: out_dir ({}) resolves to src_dir ({})",
+                    out_dir.display(),
+                    src_dir.display()
+                )));
+            }
             File::open(&cs).map_err(|e| Error::Io(format!("{}: {e}", sp.display())))?;
             meta_sources.push((name, cs));
         }
     }
+
+    Ok(PreflightedExport {
+        out_state,
+        plan,
+        per_shard_validated,
+        canon_shards,
+        meta_sources,
+    })
+}
+
+/// Non-mutating preflight for patched safetensors export (`save_merged_checkpoint` pre-merge
+/// validation): validates `src_dir` & `out_dir`, index/shard headers, metadata readability &
+/// symlink-aliasing against `out_dir`, and every planned patch tensor's existence, dtype, and shape.
+pub(crate) fn precheck_patched_export(
+    src_dir: &Path,
+    out_dir: &Path,
+    patches: &[PatchTensor],
+) -> Result<()> {
+    preflight_patched_inner(src_dir, out_dir, patches, false).map(|_| ())
+}
+
+/// Export a standalone Hugging Face safetensors checkpoint directory to `out_dir` from `src_dir`,
+/// rewriting only shards touched by `patches` via an 8 MiB streaming buffer (`<= 32 MiB` host RAM,
+/// zero `Weights::open_dir`) and symlinking (or copying when `opts.copy_shards == true`) untouched
+/// shards.
+pub fn save_patched_safetensors(
+    src_dir: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+    patches: &[PatchTensor],
+    opts: &PatchOpts,
+) -> Result<PatchedReport> {
+    save_patched_safetensors_with_paths(src_dir.as_ref(), out_dir.as_ref(), patches, opts)
+        .map(|(rep, _)| rep)
+}
+
+pub(crate) fn save_patched_safetensors_with_paths(
+    src_dir: &Path,
+    out_dir: &Path,
+    patches: &[PatchTensor],
+    opts: &PatchOpts,
+) -> Result<(PatchedReport, Vec<PathBuf>)> {
+    let PreflightedExport {
+        out_state,
+        plan,
+        per_shard_validated,
+        canon_shards,
+        meta_sources,
+    } = preflight_patched_inner(src_dir, out_dir, patches, true)?;
 
     std::fs::create_dir_all(out_dir)
         .map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;

@@ -10,7 +10,9 @@ mod tests;
 pub use patched::{PatchOpts, PatchSource, PatchTensor, PatchedReport, save_patched_safetensors};
 #[doc(hidden)]
 pub use patched::check_patched_export_dirs;
-pub(crate) use patched::{ensure_no_unwritten_in_patched_out, save_patched_safetensors_with_paths};
+pub(crate) use patched::{
+    precheck_patched_export, read_patched_source_tensor_names, save_patched_safetensors_with_paths,
+};
 
 use crate::nn::{LlamaModel, Weights};
 use crate::{Error, Result};
