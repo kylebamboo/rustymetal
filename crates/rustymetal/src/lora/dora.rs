@@ -3,7 +3,7 @@
 //! `||W + s * B @ A||_2` denominator evaluation (`DORA_NORM_CHUNK_ROWS = 256`, zero persistent
 //! dequant cache), bias-preserving 2-D and 3-D MoE forward application, and dense `merge_into`.
 
-use super::Module;
+use super::{LoraConfig, Module};
 use crate::moe::Experts;
 use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, Projections};
 use crate::{Array, BinaryOp, CompareOp, Dtype, Error, GgufFormat, GgufWeight, Result};
@@ -551,4 +551,64 @@ pub(crate) fn merge_dora_weight(
     let col_shape: Vec<usize> = m.shape().iter().copied().chain(std::iter::once(1)).collect();
     let factor = m.try_reshape(&col_shape)?.try_binary(&norm.try_reshape(&col_shape)?, BinaryOp::Div)?;
     v.try_binary(&factor, BinaryOp::Mul)?.try_astype(dt_out)?.try_contiguous()
+}
+
+/// Whether `(layer_idx, module)` is directly followed by an RMSNorm that absorbs uniform radial
+/// row-magnitude changes (`docs/FP_CONTRACT_DORA.md` §2.1):
+/// - `Q` / `K` when `self_attn.{q,k}_norm` is present (Qwen3/3.5, Gemma 4, Muse) or on Llama 4
+///   RoPE layers with `use_qk_norm`,
+/// - `V` on Gemma 4 (parameterless `v_proj` RMSNorm),
+/// - `O` / `Down` on Gemma 4 and Muse (`post_attn_norm` / `post_ffn_norm`).
+pub fn is_rmsnorm_followed(model: &LlamaModel, layer_idx: usize, module: Module) -> bool {
+    let l4_qk = || {
+        model.llama4.as_ref().is_some_and(|l4| {
+            l4.config.use_qk_norm
+                && (l4.config.no_rope_layer_step == 0
+                    || !(layer_idx + 1).is_multiple_of(l4.config.no_rope_layer_step))
+        })
+    };
+    match module {
+        Module::Q => {
+            model.layers.get(layer_idx).and_then(|b| b.attn()).is_some_and(|a| a.q_norm.is_some())
+                || l4_qk()
+        }
+        Module::K => {
+            model.layers.get(layer_idx).and_then(|b| b.attn()).is_some_and(|a| a.k_norm.is_some())
+                || l4_qk()
+        }
+        Module::V => model.gemma4.is_some(),
+        Module::O | Module::Down => model.gemma4.is_some() || model.muse.is_some(),
+        _ => false,
+    }
+}
+
+/// Deduplicated module names (in [`Module::ALL`] order) of targeted projections on `model` that
+/// are directly followed by an RMSNorm.
+pub fn dora_rmsnorm_followed_targets(model: &LlamaModel, config: &LoraConfig) -> Vec<&'static str> {
+    let c = &model.config;
+    let mut out = Vec::new();
+    for m in Module::ALL {
+        let hit = (0..c.num_layers)
+            .any(|i| config.targets_at(c, i, m) && m.exists(c, i) && is_rmsnorm_followed(model, i, m));
+        if hit && !out.contains(&m.name()) {
+            out.push(m.name());
+        }
+    }
+    out
+}
+
+/// Preflight warning when `config.use_dora` targets RMSNorm-followed projections without
+/// `config.dora_skip_normed`, or `None` when no warning applies.
+pub fn dora_normed_warning(model: &LlamaModel, config: &LoraConfig) -> Option<String> {
+    if !config.use_dora || config.dora_skip_normed {
+        return None;
+    }
+    let affected = dora_rmsnorm_followed_targets(model, config);
+    if affected.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "warning: --dora targets RMSNorm-followed projections ({}) whose radial scale is absorbed by the following RMSNorm; pass --dora-skip-normed to keep additive LoRA on those modules",
+        affected.join(", ")
+    ))
 }

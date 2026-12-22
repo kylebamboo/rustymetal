@@ -168,16 +168,18 @@ impl FullTrainer {
         check_memory_budget(&est, config.memory_budget_bytes)?;
         let slots = collect_slots(model, config.freeze_embed)?;
         let mut params = Vec::with_capacity(slots.len());
+        let mut wd_mults = Vec::with_capacity(slots.len());
         for slot in slots {
             let raw = slot.raw(model)?;
             let master = raw.try_astype(Dtype::F32)?.try_contiguous()?;
             let installed_leaves = slot.leaves(model)?;
+            wd_mults.push(slot.wd_mult(model)?);
             params.push(TrainedParam { slot, master, target_dtype: raw.dtype(), installed_raw: raw.clone(), installed_leaves });
         }
         let masters: Vec<&Array> = params.iter().map(|p| &p.master).collect();
         crate::eval(&masters)?;
         let master_owned: Vec<Array> = params.iter().map(|p| p.master.clone()).collect();
-        let opt = AdamW::new(&master_owned, config.lr, config.weight_decay)?;
+        let opt = AdamW::new(&master_owned, config.lr, config.weight_decay)?.with_wd_mults(wd_mults)?;
         Ok(FullTrainer { opt, params, accum: None, config })
     }
 

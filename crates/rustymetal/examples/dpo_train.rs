@@ -77,6 +77,7 @@ preflight (peak-memory check before training):
 
 adapter rank, DoRA, IA3, targets & export options:
   --dora                           Enable DoRA / QDoRA (PEFT use_dora = true, lora_magnitude_vector)
+  --dora-skip-normed               With --dora, keep additive LoRA on RMSNorm-followed projections (q/k_norm, Gemma 4 v/o/down, Muse o/down)
   --ia3                            Enable IA3 scaling vectors (PEFT IA3, ia3_l; refuses rank/alpha/rslora/dropout/seed/pattern/LoRA+ flags)
   --feedforward-modules LIST       IA3 input-scaled feedforward modules (needs --ia3; default: down_proj, or o_proj on MoE)
   --rank R                         LoRA rank >= 1 (default: 8; 16 recommended)
@@ -98,7 +99,7 @@ adapter rank, DoRA, IA3, targets & export options:
 
 fn usage() -> ! {
     eprintln!(
-        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [--raw] [--dora] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
+        "usage: dpo_train [--loss dpo|simpo|orpo] [--beta B] [--gamma G] [--lambda L] [--label-smoothing EPS] [--init-adapter DIR] [--cache-ref-logprobs FILE] [--rewrite-ref-logprobs] [--raw] [--dora] [--dora-skip-normed] [--loraplus-lr-ratio R] [--steps N] [--lr X] [--lr-schedule constant|cosine|linear] [--warmup-steps W] [--min-lr M] [--rank R] [--alpha A] [--rslora] [--dropout P] [--targets SPEC] [--layers SPEC] [--train-norms] [--train-lm-head] [--peft-experts] [--grad-checkpoint] [--checkpoint-every N] [--save-merged DIR] [--batch B] [--accum N] [--data prefs.jsonl] [--skip-preflight] [--preflight-only] [--trace-peak-mem] --out <dir> <model>"
     );
     std::process::exit(2)
 }
@@ -223,6 +224,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--cache-ref-logprobs" => cache_ref_logprobs = Some(val("a .safetensors file")),
             "--rewrite-ref-logprobs" => rewrite_ref_logprobs = true,
             "--dora" => cfg.use_dora = true,
+            "--dora-skip-normed" => cfg.dora_skip_normed = true,
             "--ia3" => use_ia3 = true,
             "--feedforward-modules" => {
                 ia3_ffn_spec = Some(val("comma-separated module names").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
@@ -303,6 +305,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     // before the --ia3 flag checks: the --init-adapter refusal is the more specific one
     if init_adapter.is_some()
         && (cfg.use_dora
+            || cfg.dora_skip_normed
             || use_ia3
             || ia3_ffn_spec.is_some()
             || cfg.use_rslora
@@ -323,6 +326,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         ));
     }
     rustymetal::lora::check_ia3_cli_flags(use_ia3, seen_flags.iter().map(String::as_str))?;
+    if cfg.dora_skip_normed && !cfg.use_dora {
+        return Err(Error::InvalidArgument("--dora-skip-normed requires --dora".into()));
+    }
     if merged_dtype.is_some() && save_merged.is_none() {
         return Err(Error::InvalidArgument("--merged-dtype requires --save-merged <dir>".into()));
     }

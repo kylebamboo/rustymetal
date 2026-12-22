@@ -103,7 +103,13 @@ pub fn estimate_memory_for(
             let (fin, fout) = m.dims_at(c, i);
             let mult = if m.is_moe_expert(c, i) { c.moe.as_ref().map_or(1, |mc| mc.num_experts) } else { 1 };
             let ab_elems = mult.saturating_mul(r).saturating_mul(fin.saturating_add(fout));
-            let dora_elems = if config.use_dora { mult.saturating_mul(fout) } else { 0 };
+            let dora_elems = if config.use_dora
+                && !(config.dora_skip_normed && crate::lora::dora::is_rmsnorm_followed(model, i, m))
+            {
+                mult.saturating_mul(fout)
+            } else {
+                0
+            };
             lora_elems = lora_elems.saturating_add(ab_elems).saturating_add(dora_elems);
         }
     }

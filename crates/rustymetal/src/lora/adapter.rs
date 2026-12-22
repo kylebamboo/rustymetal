@@ -6,7 +6,7 @@ mod layer;
 
 pub use layer::LoraLayer;
 pub(crate) use install::SuspendedRef;
-pub(crate) use layer::{adapt_all, adapt_gathered_all, DropoutCtx};
+pub(crate) use layer::{adapt_all, adapt_gathered_all, dropout_pass_guard, DropoutCtx};
 pub(super) use install::{attached_has_installed, is_installed};
 pub(super) use layer::DropoutSlot;
 
@@ -134,9 +134,23 @@ impl LoraAdapter {
         let all_eval: Vec<&Array> = layers.iter().flatten().flatten().flat_map(|l| [&l.a, &l.b]).chain(saved.iter().map(|s| &s.master)).collect();
         crate::eval(&all_eval)?;
         if config.use_dora {
+            if let Some(warn) = dora::dora_normed_warning(model, &config) {
+                eprintln!("{warn}");
+            } else if config.dora_skip_normed {
+                let skipped = dora::dora_rmsnorm_followed_targets(model, &config);
+                if !skipped.is_empty() {
+                    eprintln!(
+                        "info: --dora-skip-normed keeping additive LoRA (skipping DoRA magnitude vector) on RMSNorm-followed projections ({})",
+                        skipped.join(", ")
+                    );
+                }
+            }
             for (i, slots) in layers.iter_mut().enumerate() {
                 for m in Module::ALL {
                     if let Some(l) = &mut slots[m.index()] {
+                        if config.dora_skip_normed && dora::is_rmsnorm_followed(model, i, m) {
+                            continue;
+                        }
                         let (base, bias) = DoraBase::extract(model, i, m)?;
                         let (raw_m, norm) = dora::compute_dora_raw_and_denom(&base, &l.a, &l.b, l.scale)?;
                         l.dora = Some(DoraState { m: raw_m, norm, base, bias });
@@ -316,6 +330,68 @@ impl LoraAdapter {
         }
         mults.resize(mults.len() + self.saved.len(), 1.0);
         Ok(mults)
+    }
+
+    /// Per-parameter learning-rate multipliers for `model` matching [`LoraAdapter::params`] order,
+    /// composing LoRA+ (`loraplus_lr_ratio` on `lora_B`) with Inkling 2 Loop (`num_passes > 1`)
+    /// core-layer scaling `1.0 / (num_passes as f32)` on physical layers `core_start..core_end`
+    /// (`docs/FP_CONTRACT_DORA.md` §1).
+    pub fn param_lr_mults_for_model(&self, model: &LlamaModel, loraplus_lr_ratio: f32) -> Result<Vec<f32>> {
+        let mut mults = self.param_lr_mults(loraplus_lr_ratio)?;
+        let Some(lp) = model.inkling2.as_ref().and_then(|ink| ink.config.loop_cfg.as_ref()) else {
+            return Ok(mults);
+        };
+        if lp.num_passes <= 1 {
+            return Ok(mults);
+        }
+        let pass_scale = reference::ops::div(1.0, lp.num_passes as f32);
+        let core = lp.core_start..lp.core_end;
+        let mut idx = 0usize;
+        for (ip, slots) in self.layers.iter().enumerate() {
+            let in_core = core.contains(&ip);
+            for l in slots.iter().flatten() {
+                let count = if l.ia3.is_some() { 1 } else if l.dora.is_some() { 3 } else { 2 };
+                if in_core {
+                    for c in &mut mults[idx..idx + count] {
+                        *c = reference::ops::mul(*c, pass_scale);
+                    }
+                }
+                idx += count;
+            }
+        }
+        for (s, c) in self.saved.iter().zip(&mut mults[idx..]) {
+            let layer = match s.kind {
+                SavedKind::InputNorm(i) | SavedKind::PostAttnNorm(i) | SavedKind::QNorm(i) | SavedKind::KNorm(i) => Some(i),
+                SavedKind::FinalNorm | SavedKind::LmHead => None,
+            };
+            if layer.is_some_and(|ip| core.contains(&ip)) {
+                *c = reference::ops::mul(*c, pass_scale);
+            }
+        }
+        Ok(mults)
+    }
+
+    /// Per-parameter weight-decay multipliers matching [`LoraAdapter::params`] order
+    /// (`docs/FP_CONTRACT_DORA.md` §1): `1.0` on LoRA `lora_A` / `lora_B` and 2-D
+    /// `modules_to_save` (`lm_head`); `0.0` on DoRA `lora_magnitude_vector` (`m`), IA³ `ia3_l`,
+    /// and 1-D `modules_to_save` norms.
+    pub fn param_wd_mults(&self) -> Vec<f32> {
+        let mut mults = Vec::with_capacity(self.lora_param_count() + self.saved.len());
+        for l in self.layers.iter().flatten().flatten() {
+            if l.ia3.is_some() {
+                mults.push(0.0);
+            } else {
+                mults.push(1.0);
+                mults.push(1.0);
+                if l.dora.is_some() {
+                    mults.push(0.0);
+                }
+            }
+        }
+        for s in &self.saved {
+            mults.push(if s.kind.is_norm() { 0.0 } else { 1.0 });
+        }
+        mults
     }
 
     /// The corresponding `model` weight arrays for `modules_to_save` (in their storage dtype,

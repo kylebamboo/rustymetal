@@ -257,9 +257,18 @@ pub(super) fn append_src_passthrough(
     }
     let exported: HashSet<String> = tensors.iter().map(|t| t.name().to_string()).collect();
     let dec_layers = format!("{}layers.", model.decoder_prefix);
+    let dec_norm = format!("{}norm.weight", model.decoder_prefix);
+    let lm_head_w = format!("{}.weight", model.lm_head_prefix);
+    let tied_lm_head = model.lm_head.is_none();
     let mut extra_names: Vec<String> = src_w
         .names()
-        .filter(|n| !exported.contains(*n) && !n.starts_with(&dec_layers) && *n != format!("{}norm.weight", model.decoder_prefix) && *n != format!("{}.weight", model.lm_head_prefix))
+        .filter(|n| {
+            !exported.contains(*n)
+                && !n.starts_with(&dec_layers)
+                && *n != dec_norm
+                && *n != lm_head_w
+                && !(tied_lm_head && (*n == "lm_head.weight" || n.ends_with(".lm_head.weight")))
+        })
         .map(str::to_string)
         .collect();
     extra_names.sort();

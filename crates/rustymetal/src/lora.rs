@@ -50,7 +50,10 @@ mod train;
 pub use active::{ActiveAdapter, AdapterOverrideGuard, clear_adapter_override, override_adapter};
 pub use adapter::*;
 pub use config::*;
-pub use dora::{DORA_NORM_CHUNK_ROWS, DORA_NORM_CHUNK_ROWS_FORCE};
+pub use dora::{
+    DORA_NORM_CHUNK_ROWS, DORA_NORM_CHUNK_ROWS_FORCE, dora_normed_warning,
+    dora_rmsnorm_followed_targets, is_rmsnorm_followed,
+};
 pub(crate) use ffn::{feed_forward, feed_forward_add, feed_forward_probed, linear_adapted, linear_adapted_add};
 pub use ia3::{Ia3Config, check_ia3_cli_flags};
 pub(crate) use ia3::{scale_input, scale_input_gathered};

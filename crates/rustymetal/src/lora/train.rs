@@ -521,12 +521,13 @@ impl LoraTrainer {
     /// AdamW state for `model`'s adapter (including any `modules_to_save` f32 masters).
     pub fn new(model: &LlamaModel, lr: f32, weight_decay: f32) -> Result<LoraTrainer> {
         let t = trainable(model)?;
-        Ok(LoraTrainer {
-            opt: AdamW::new(&t.masters, lr, weight_decay)?,
-            loraplus_lr_ratio: 1.0,
-            accum: None,
-            dropout_step: 0,
-        })
+        let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
+        let mut opt = AdamW::new(&t.masters, lr, weight_decay)?.with_wd_mults(ad.param_wd_mults())?;
+        let lr_mults = ad.param_lr_mults_for_model(model, 1.0)?;
+        if lr_mults.iter().any(|&c| c != 1.0) {
+            opt.set_lr_mults(lr_mults)?;
+        }
+        Ok(LoraTrainer { opt, loraplus_lr_ratio: 1.0, accum: None, dropout_step: 0 })
     }
 
     /// Current LoRA+ `lora_B / lora_A` learning-rate ratio (`1.0` = standard uniform LR).
@@ -538,8 +539,8 @@ impl LoraTrainer {
     /// masters; `docs/FP_CONTRACT_DORA.md` §1).
     pub fn set_loraplus_lr_ratio(&mut self, model: &LlamaModel, ratio: f32) -> Result<()> {
         let ad = model.adapter.as_ref().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
-        let mults = ad.param_lr_mults(ratio)?;
-        if ratio == 1.0 {
+        let mults = ad.param_lr_mults_for_model(model, ratio)?;
+        if mults.iter().all(|&c| c == 1.0) {
             self.opt.clear_lr_mults();
         } else {
             self.opt.set_lr_mults(mults)?;

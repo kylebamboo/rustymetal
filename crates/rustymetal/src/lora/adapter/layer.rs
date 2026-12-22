@@ -22,6 +22,7 @@ struct ActiveDropout {
     adapter_id: u64,
     step: u32,
     micro_batch: u32,
+    pass: u32,
     params: Option<(f32, f32)>,
     seed: u64,
 }
@@ -39,6 +40,46 @@ pub(in crate::lora) struct DropoutSlot {
     pub(in crate::lora) adapter_id: u64,
     pub(in crate::lora) layer: u32,
     pub(in crate::lora) module: u32,
+}
+
+impl DropoutSlot {
+    /// Deterministic Philox key for `(seed, step, micro_batch, pass)`. When `pass == 0`
+    /// (unlooped models and pass 0 of looped models), omits the pass fold so keys stay 0-ULP
+    /// identical to the unlooped schedule (`docs/FP_CONTRACT_LORA_DROPOUT.md`).
+    pub(in crate::lora) fn key(self, seed: u64, step: u32, micro_batch: u32, pass: u32) -> Key {
+        let key0 = Key::new(seed ^ DROPOUT_SEED_MASK)
+            .fold_in(self.layer)
+            .fold_in(self.module)
+            .fold_in(step)
+            .fold_in(micro_batch);
+        if pass > 0 { key0.fold_in(pass) } else { key0 }
+    }
+}
+
+/// RAII guard overriding the logical loop `pass` index on the current thread's active dropout
+/// context (`0` = default / unlooped, `> 0` folded into the Philox key).
+pub(crate) struct DropoutPassGuard {
+    prev: Option<ActiveDropout>,
+}
+
+impl Drop for DropoutPassGuard {
+    fn drop(&mut self) {
+        ACTIVE_DROPOUT.with(|c| c.set(self.prev));
+    }
+}
+
+/// Set the logical loop `pass` index on the current thread's active dropout context until the
+/// returned guard drops. No-op when dropout is inactive.
+pub(crate) fn dropout_pass_guard(pass: u32) -> DropoutPassGuard {
+    let prev = ACTIVE_DROPOUT.with(|c| {
+        let old = c.get();
+        if let Some(mut act) = old {
+            act.pass = pass;
+            c.set(Some(act));
+        }
+        old
+    });
+    DropoutPassGuard { prev }
 }
 
 /// RAII guard activating deterministic LoRA dropout for one `(adapter_id, step, micro_batch)`
@@ -178,11 +219,7 @@ impl LoraLayer {
         let Some((p, inv_keep)) = act.params else {
             return Ok(x32);
         };
-        let key = Key::new(act.seed ^ DROPOUT_SEED_MASK)
-            .fold_in(slot.layer)
-            .fold_in(slot.module)
-            .fold_in(act.step)
-            .fold_in(act.micro_batch);
+        let key = slot.key(act.seed, act.step, act.micro_batch, act.pass);
         let dev = x32.device();
         let u = crate::random::uniform(key, x32.shape(), dev)?;
         let keep = u.try_compare(&Array::scalar(p, dev)?, CompareOp::Ge)?;
@@ -296,7 +333,7 @@ impl LoraAdapter {
     /// guard drops, reading `self.config.dropout` and `self.config.seed` live.
     pub(crate) fn dropout_guard(&self, step: u32, micro_batch: u32) -> Result<DropoutGuard> {
         let params = self.config.dropout_params()?;
-        let act = ActiveDropout { adapter_id: self.id, step, micro_batch, params, seed: self.config.seed };
+        let act = ActiveDropout { adapter_id: self.id, step, micro_batch, pass: 0, params, seed: self.config.seed };
         let prev = ACTIVE_DROPOUT.with(|c| c.replace(Some(act)));
         Ok(DropoutGuard { prev })
     }
@@ -306,6 +343,15 @@ impl LoraAdapter {
     #[doc(hidden)]
     pub fn with_active_dropout<T>(&self, step: u32, micro_batch: u32, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let _guard = self.dropout_guard(step, micro_batch)?;
+        f()
+    }
+
+    /// Run `f` with this adapter's training-time dropout active for `(step, micro_batch, pass)` on
+    /// this thread (test helper for verifying looped-pass Philox key independence).
+    #[doc(hidden)]
+    pub fn with_active_dropout_pass<T>(&self, step: u32, micro_batch: u32, pass: u32, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = self.dropout_guard(step, micro_batch)?;
+        let _pass = dropout_pass_guard(pass);
         f()
     }
 }

@@ -255,7 +255,10 @@ fn hybrid_full_finetune_gradients_match_cast_master_graph_and_fd() {
         let tr = FullTrainer::new(&m, FullTrainConfig::default()).unwrap();
         let masters = tr.params();
         let (l_hand, g_hand) = value_and_grad(|p| hand_hybrid_bf16_loss(dev, &TOKENS, &mask, p), &masters).unwrap();
-        let mut opt_h = rustymetal::optim::AdamW::new(&masters, 1e-2, 0.01).unwrap();
+        let mut opt_h = rustymetal::optim::AdamW::new(&masters, 1e-2, 0.01)
+            .unwrap()
+            .with_wd_mults(tr.opt.wd_mults().unwrap().to_vec())
+            .unwrap();
         let norm_h = rustymetal::optim::grad_norm(&g_hand).unwrap();
         let new_h = opt_h.step(&masters, &g_hand).unwrap();
 

@@ -48,6 +48,9 @@ impl LoraConfig {
             ("use_dora".into(), Json::Bool(self.use_dora)),
             ("use_rslora".into(), Json::Bool(self.use_rslora)),
         ];
+        if self.dora_skip_normed {
+            fields.push(("dora_skip_normed".into(), Json::Bool(true)));
+        }
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::from("{\n");
         for (i, (k, v)) in fields.iter().enumerate() {
@@ -85,8 +88,8 @@ impl LoraConfig {
             Some(b) => return Err(Error::Unsupported(format!("{CONFIG_FILE}: bias {b:?} (only \"none\")"))),
         }
         // fields that change nothing at inference, or are honoured below
-        const KNOWN: [&str; 27] = [
-            "peft_type", "bias", "r", "lora_alpha", "use_rslora", "use_dora", "target_modules", "rank_pattern", "alpha_pattern",
+        const KNOWN: [&str; 28] = [
+            "peft_type", "bias", "r", "lora_alpha", "use_rslora", "use_dora", "dora_skip_normed", "target_modules", "rank_pattern", "alpha_pattern",
             "base_model_name_or_path", "revision", "task_type", "inference_mode", "lora_dropout", "init_lora_weights",
             "auto_mapping", "layers_pattern", "megatron_core", "loftq_config", "eva_config", "corda_config",
             "runtime_config", "peft_version", "qalora_group_size", "exclude_modules", "layers_to_transform",
@@ -137,6 +140,10 @@ impl LoraConfig {
             None => false,
             Some(v) => v.as_bool().ok_or_else(|| fmt("use_dora must be a boolean".into()))?,
         };
+        let dora_skip_normed = match get("dora_skip_normed") {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| fmt("dora_skip_normed must be a boolean".into()))?,
+        };
         let dropout = match get("lora_dropout") {
             None => 0.0,
             Some(v) => v.as_f64().ok_or_else(|| fmt("lora_dropout must be a number".into()))?,
@@ -174,6 +181,7 @@ impl LoraConfig {
             target_modules,
             use_rslora,
             use_dora,
+            dora_skip_normed,
             dropout,
             rank_pattern,
             alpha_pattern,
