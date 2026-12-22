@@ -40,6 +40,11 @@ pub(crate) fn forward_batch_tokens_selected(
             caches.len()
         )));
     }
+    if b > 1 && g4.config.has_ple_or_kv_sharing() {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / KV-sharing model does not support batched decode (B > 1) in this build: use B = 1".into(),
+        ));
+    }
     if model.steer.is_some() {
         return Err(Error::Unsupported("residual steering on Gemma 4 batched decode is not supported".into()));
     }
@@ -64,10 +69,11 @@ pub(crate) fn forward_batch_tokens_selected(
                 "this KV cache was left inconsistent by a failed forward whose rollback also failed: start a new cache".into(),
             ));
         }
-        if ca.num_layers() != n {
+        if ca.num_layers() != model.cache_layers() {
             return Err(Error::InvalidArgument(format!(
-                "Gemma4 forward_batch_tokens: cache[{s}] has {} layers, model has {n}",
-                ca.num_layers()
+                "Gemma4 forward_batch_tokens: cache[{s}] has {} layers, model has {}",
+                ca.num_layers(),
+                model.cache_layers()
             )));
         }
         if (has_swa || any_large_hd) && (ca.config().window.is_some() || ca.config().quant.is_some()) {
@@ -326,7 +332,7 @@ pub(crate) fn forward_batch_tokens_selected(
     };
     let logits = model.logits_from_hidden(&head_in.try_reshape(&[logits_rows, c.hidden_size])?)?;
     for ((ca, kv), sl) in caches.iter_mut().zip(new_kv).zip(&slots) {
-        ca.commit(kv, vec![None; n], sl.m);
+        ca.commit(kv, vec![None; model.cache_layers()], sl.m);
     }
     Ok(logits)
 }

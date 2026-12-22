@@ -84,6 +84,11 @@ impl LoraAdapter {
                 "LoRA merge_into target_dtype must be a float dtype (bf16, f16, or f32), got {dt:?}"
             )));
         }
+        if target_dtype.is_some() && model.gemma4.as_ref().is_some_and(|g| g.ple.is_some()) {
+            return Err(Error::Unsupported(
+                "LoRA merge_into with target_dtype conversion is not supported on Gemma 4 PLE models (pass target_dtype = None)".into(),
+            ));
+        }
         model.check_adapters_supported()?;
         if model.is_f32_residual() {
             return Err(Error::Unsupported(
@@ -399,6 +404,12 @@ pub fn save_merged_checkpoint_with_opts(
         return Err(Error::Io(format!("{}: missing config.json", src_cfg.display())));
     }
     let base_dtype = model.activation_dtype();
+    if target_dtype.is_some() && model.gemma4.as_ref().is_some_and(|g| g.ple.is_some()) {
+        return Err(Error::Unsupported(
+            "LoRA merge_into with target_dtype conversion is not supported on Gemma 4 PLE models (pass target_dtype = None)"
+                .into(),
+        ));
+    }
     if model.gemma4.is_some() && target_dtype.is_some_and(|dt| dt != base_dtype) {
         return Err(Error::Unsupported(
             "lora_merge on a multimodal/Gemma 4 checkpoint preserves the base dtype; drop --dtype or pass the base dtype"

@@ -201,35 +201,43 @@ fn guidance_for(level: Level, need: &Need, facts: &Facts) -> String {
 /// above 90% of `recommendedMaxWorkingSetSize`, 80% of the wired limit, 90% of reclaimable
 /// memory, the wired limit together with peer GPU processes, or 85% of RAM; else Pass.
 pub fn assess(need: &Need, facts: &Facts) -> Report {
-    let n = need.total();
+    assess_with_host_only(need, 0, facts)
+}
+
+/// [`assess`] with additional host-only anonymous bytes (such as `--no-mmap` `Owned` PLE tables)
+/// charged strictly against host `physical_memory` and `reclaimable_bytes`, never against Metal's
+/// `effective_wired_limit` or `recommendedMaxWorkingSetSize`.
+pub fn assess_with_host_only(need: &Need, host_only_bytes: u64, facts: &Facts) -> Report {
+    let n_metal = need.total();
+    let n_host = n_metal.saturating_add(host_only_bytes);
     let wired = facts.effective_wired_limit();
     let mut refuse = Vec::new();
-    if let Some(l) = wired && n > l {
-        refuse.push(format!("peak {} GiB exceeds the effective Metal wired limit {} GiB", gib(n), gib(l)));
+    if let Some(l) = wired && n_metal > l {
+        refuse.push(format!("peak {} GiB exceeds the effective Metal wired limit {} GiB", gib(n_metal), gib(l)));
     }
-    if let Some(r) = facts.physical_memory && n > r {
-        refuse.push(format!("peak {} GiB exceeds physical RAM {} GiB", gib(n), gib(r)));
+    if let Some(r) = facts.physical_memory && n_host > r {
+        refuse.push(format!("peak {} GiB exceeds physical RAM {} GiB", gib(n_host), gib(r)));
     }
     let mut warn = Vec::new();
     let rec = facts.recommended_working_set;
-    if !facts.cpu && rec > 0 && gt_frac(n, rec, 9, 10) {
-        warn.push(format!("peak {} GiB is above 90% of recommendedMaxWorkingSetSize {} GiB", gib(n), gib(rec)));
+    if !facts.cpu && rec > 0 && gt_frac(n_metal, rec, 9, 10) {
+        warn.push(format!("peak {} GiB is above 90% of recommendedMaxWorkingSetSize {} GiB", gib(n_metal), gib(rec)));
     }
-    if let Some(l) = wired && gt_frac(n, l, 8, 10) {
-        warn.push(format!("peak {} GiB is above 80% of the effective wired limit {} GiB", gib(n), gib(l)));
+    if let Some(l) = wired && gt_frac(n_metal, l, 8, 10) {
+        warn.push(format!("peak {} GiB is above 80% of the effective wired limit {} GiB", gib(n_metal), gib(l)));
     }
-    if let Some(a) = facts.reclaimable_bytes && gt_frac(n, a, 9, 10) {
-        warn.push(format!("peak {} GiB is above 90% of reclaimable memory {} GiB", gib(n), gib(a)));
+    if let Some(a) = facts.reclaimable_bytes && gt_frac(n_host, a, 9, 10) {
+        warn.push(format!("peak {} GiB is above 90% of reclaimable memory {} GiB", gib(n_host), gib(a)));
     }
     let rss = facts.gpu_rss_bytes();
-    if let Some(l) = wired && rss > 0 && n.saturating_add(rss) > l {
+    if let Some(l) = wired && rss > 0 && n_metal.saturating_add(rss) > l {
         warn.push(format!(
             "peak {} GiB plus other GPU processes {} GiB exceeds the effective wired limit {} GiB",
-            gib(n), gib(rss), gib(l)
+            gib(n_metal), gib(rss), gib(l)
         ));
     }
-    if let Some(r) = facts.physical_memory && gt_frac(n, r, 17, 20) {
-        warn.push(format!("peak {} GiB is above 85% of physical RAM {} GiB", gib(n), gib(r)));
+    if let Some(r) = facts.physical_memory && gt_frac(n_host, r, 17, 20) {
+        warn.push(format!("peak {} GiB is above 85% of physical RAM {} GiB", gib(n_host), gib(r)));
     }
     let (level, reasons) = if !refuse.is_empty() {
         (Level::Refuse, refuse)
@@ -351,7 +359,19 @@ pub fn probe_cpu() -> Facts {
     }
 }
 
-fn safetensors_bytes(path: &Path) -> Option<u64> {
+fn is_skipped_multimodal_safetensor(name: &str) -> bool {
+    const PREFIXES: [&str; 5] = [
+        "audio_tower.",
+        "embed_audio.",
+        "vision_tower.",
+        "embed_vision.",
+        "multi_modal_projector.",
+    ];
+    let rel = name.strip_prefix("model.").unwrap_or(name);
+    PREFIXES.iter().any(|p| name.starts_with(p) || rel.starts_with(p))
+}
+
+fn safetensors_bytes_split(path: &Path) -> Option<(u64, u64)> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     let mut len_buf = [0u8; 8];
@@ -363,8 +383,7 @@ fn safetensors_bytes(path: &Path) -> Option<u64> {
     let mut buf = vec![0u8; header_len];
     f.read_exact(&mut buf).ok()?;
     let json = crate::json::parse_bytes(&buf).ok()?;
-    let mut total = 0u64;
-    let mut any = false;
+    let (mut metal, mut ple, mut any) = (0u64, 0u64, false);
     for (k, v) in json.as_object()? {
         if k == "__metadata__" {
             continue;
@@ -372,10 +391,18 @@ fn safetensors_bytes(path: &Path) -> Option<u64> {
         let offs = v.get("data_offsets")?.as_array()?;
         let begin = offs.first()?.as_u64()?;
         let end = offs.get(1)?.as_u64()?;
-        total = total.saturating_add(end.saturating_sub(begin));
+        let span = end.saturating_sub(begin);
         any = true;
+        if is_skipped_multimodal_safetensor(k) {
+            continue;
+        }
+        if crate::safetensors::is_host_only_ple_safetensor(k) {
+            ple = ple.saturating_add(span);
+        } else {
+            metal = metal.saturating_add(span);
+        }
     }
-    any.then_some(total)
+    any.then_some((metal, ple))
 }
 
 fn indexed_shards(dir: &Path) -> Option<Vec<String>> {
@@ -415,14 +442,19 @@ fn gguf_bytes(path: &Path, fallback_len: u64) -> u64 {
     if sum == 0 { fallback_len } else { sum }
 }
 
-/// Phase A weight bytes from headers/metadata only (no weight pages are faulted):
-/// - directory: unique shard names from `model.safetensors.index.json`, else sorted
-///   `*.safetensors`; each shard's summed `data_offsets` spans, falling back to its file size;
-/// - `.safetensors` file: its header spans, falling back to its file size;
-/// - `.gguf` file: its file size (single or the sum of its `-0000i-of-0000N.gguf` siblings).
-///
-/// A missing path is an `Error::Io` naming the path.
-pub fn estimate_weight_bytes(path: &Path) -> Result<u64> {
+fn gguf_ple_bytes(path: &Path) -> u64 {
+    crate::gguf::Gguf::open_header_only(path, crate::Device::Cpu)
+        .ok()
+        .and_then(|g| g.info("per_layer_token_embd.weight").map(|t| t.nbytes as u64))
+        .unwrap_or(0)
+}
+
+/// Phase A `(metal_weight_bytes, host_only_owned_ple_bytes)` from headers/metadata only:
+/// skipped multimodal towers (`audio_tower.*`, `embed_audio.*`, `vision_tower.*`,
+/// `embed_vision.*`, `multi_modal_projector.*`) are excluded in all modes; host-only PLE tables
+/// (`embed_tokens_per_layer.weight`, `per_layer_token_embd.weight`) are excluded from
+/// `metal_weight_bytes` and reported in `host_only_owned_ple_bytes` only when `!map_files`.
+pub fn estimate_weight_split(path: &Path, map_files: bool) -> Result<(u64, u64)> {
     let meta = std::fs::metadata(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     if meta.is_dir() {
         let shard_paths: Vec<std::path::PathBuf> = match indexed_shards(path) {
@@ -440,19 +472,37 @@ pub fn estimate_weight_bytes(path: &Path) -> Result<u64> {
         if shard_paths.is_empty() {
             return Err(Error::Io(format!("{}: no safetensors shards found", path.display())));
         }
-        let mut total = 0u64;
+        let (mut metal, mut ple) = (0u64, 0u64);
         for p in &shard_paths {
-            let bytes = safetensors_bytes(p).or_else(|| std::fs::metadata(p).ok().map(|m| m.len())).unwrap_or(0);
-            total = total.saturating_add(bytes);
+            let (m, pl) = safetensors_bytes_split(p)
+                .unwrap_or_else(|| (std::fs::metadata(p).map_or(0, |md| md.len()), 0));
+            metal = metal.saturating_add(m);
+            ple = ple.saturating_add(pl);
         }
-        Ok(total)
+        Ok((metal, if map_files { 0 } else { ple }))
     } else if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
-        Ok(gguf_bytes(path, meta.len()))
+        let total = gguf_bytes(path, meta.len());
+        let ple = gguf_ple_bytes(path).min(total);
+        Ok((total.saturating_sub(ple), if map_files { 0 } else { ple }))
     } else if path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
-        Ok(safetensors_bytes(path).unwrap_or(meta.len()))
+        let (m, pl) = safetensors_bytes_split(path).unwrap_or((meta.len(), 0));
+        Ok((m, if map_files { 0 } else { pl }))
     } else {
-        Ok(meta.len())
+        Ok((meta.len(), 0))
     }
+}
+
+/// Phase A resident weight bytes for `map_files`: subtracts skipped multimodal towers, and when
+/// `map_files == true` also subtracts host-`mmap`'d PLE tables (`0 B` Metal / anonymous RAM).
+pub fn estimate_weight_bytes_with(path: &Path, map_files: bool) -> Result<u64> {
+    let (metal, host_ple) = estimate_weight_split(path, map_files)?;
+    Ok(metal.saturating_add(host_ple))
+}
+
+/// Phase A weight bytes from headers/metadata only (no weight pages are faulted), honoring the
+/// current [`crate::filemap::map_weight_files`] policy.
+pub fn estimate_weight_bytes(path: &Path) -> Result<u64> {
+    estimate_weight_bytes_with(path, crate::filemap::map_weight_files())
 }
 
 /// Weight multiplier: `1` when weights are file-mapped on a 16 KiB-page host, else `2`

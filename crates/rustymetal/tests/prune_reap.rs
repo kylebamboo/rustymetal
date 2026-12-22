@@ -587,14 +587,16 @@ fn reap_collect_special_arches_gemma4_inkling2_loop_nemotron_latent_and_deepseek
             down_exps_scale: Some(Array::from_slice(&[-0.5, 1.25, -2.0, 0.75], &[e], dev).unwrap()),
             pre_ffw_norm_2: mk_norm(d, dev), post_ffw_norm_1: mk_norm(d, dev), post_ffw_norm_2: mk_norm(d, dev),
         };
+        let g4_cfg = Gemma4Config {
+            sliding_window: 0, is_swa: vec![false], head_dim_global: hd, head_dim_swa: hd, num_kv_heads_per_layer: vec![2],
+            rope_freq_base_global: 10000.0, rope_freq_base_swa: 10000.0, final_logit_softcapping: 0.0,
+            num_experts: e, num_experts_per_tok: k, expert_intermediate_size: im,
+            hidden_size_per_layer_input: 0, vocab_size_per_layer_input: 0, num_kv_shared_layers: 0, use_double_wide_mlp: false,
+        };
+        let topology = rustymetal::gemma4::resolve_gemma4_layer_topology(&g4_cfg, 1, im, &[]).unwrap();
         m.gemma4 = Some(Box::new(Gemma4Extra {
-            config: Gemma4Config {
-                sliding_window: 0, is_swa: vec![false], head_dim_global: hd, head_dim_swa: hd, num_kv_heads_per_layer: vec![2],
-                rope_freq_base_global: 10000.0, rope_freq_base_swa: 10000.0, final_logit_softcapping: 0.0,
-                num_experts: e, num_experts_per_tok: k, expert_intermediate_size: im,
-            },
-            rope_freqs_global: None,
-            layers: vec![Gemma4LayerExtra { head_dim: hd, num_kv_heads: 2, has_v_proj: false, post_attn_norm: mk_norm(d, dev), post_ffn_norm: mk_norm(d, dev), layer_output_scale: None, moe: Some(moe) }],
+            config: g4_cfg, topology, ple: None, rope_freqs_global: None,
+            layers: vec![Gemma4LayerExtra { head_dim: hd, num_kv_heads: 2, has_v_proj: false, mlp_intermediate: im, post_attn_norm: mk_norm(d, dev), post_ffn_norm: mk_norm(d, dev), layer_output_scale: None, moe: Some(moe), ple: None }],
         }));
         m
     };

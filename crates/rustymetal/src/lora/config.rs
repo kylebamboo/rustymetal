@@ -141,10 +141,38 @@ fn check_pattern_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Gemma 4's routed experts take no adapters and it has no `shared_expert` (its always-on branch is
-/// the dense `mlp.*`): name that instead of a generic "matches no projection" refusal.
+fn is_gemma4_ple_lora_target(raw: &str) -> bool {
+    let canon = canonical_path(raw);
+    let parts: Vec<&str> = canon.split('.').collect();
+    if parts.iter().any(|p| {
+        matches!(
+            *p,
+            "per_layer_model_projection"
+                | "per_layer_input_gate"
+                | "per_layer_projection"
+                | "embed_tokens_per_layer"
+                | "per_layer_projection_norm"
+                | "post_per_layer_input_norm"
+                | "per_layer_model_proj"
+                | "per_layer_token_embd"
+                | "per_layer_proj_norm"
+                | "inp_gate"
+        )
+    }) {
+        return true;
+    }
+    !parts.contains(&"router") && parts.last() == Some(&"proj")
+}
+
+/// Gemma 4's routed experts and PLE projections take no adapters and it has no `shared_expert`
+/// (its always-on branch is the dense `mlp.*`): name that instead of a generic "matches no projection" refusal.
 pub(crate) fn refuse_gemma4_expert_targets(model: &crate::nn::LlamaModel, targets: &Targets) -> Result<()> {
     let Targets::Modules(list) = targets else { return Ok(()) };
+    if let Some(t) = list.iter().find(|t| is_gemma4_ple_lora_target(t)) {
+        return Err(Error::Unsupported(format!(
+            "target module {t:?}: Gemma 4 per-layer embedding (PLE) projections do not support LoRA adapters"
+        )));
+    }
     if model.gemma4.is_none() {
         return Ok(());
     }
@@ -453,6 +481,11 @@ impl LoraConfig {
             if list.is_empty() {
                 return Err(Error::InvalidArgument("target_modules is empty".into()));
             }
+            if let Some(raw_t) = list.iter().find(|t| is_gemma4_ple_lora_target(t)) {
+                return Err(Error::Unsupported(format!(
+                    "target module {raw_t:?}: Gemma 4 per-layer embedding (PLE) projections do not support LoRA adapters"
+                )));
+            }
             let canon_list: Vec<String> = list.iter().map(|t| canonical_path(t)).collect();
             let mut per_expert_hits: std::collections::HashMap<(usize, Module), std::collections::HashSet<usize>> = std::collections::HashMap::new();
             for t in &canon_list {
@@ -504,9 +537,17 @@ impl LoraConfig {
                 if parts.contains(&"shared_expert") && c.moe.as_ref().and_then(|mc| mc.shared_intermediate_size).is_none() {
                     return Err(Error::Unsupported(format!("target module {t:?}: model has no MoE shared_expert")));
                 }
-                // a full path naming a projection its layer does not have (e.g. self_attn.q_proj of a linear-attention layer)
+                // a full path naming a projection its layer does not have (e.g. self_attn.q_proj of a linear-attention layer, or k_proj/v_proj of a shared-KV layer)
                 if let Some((i, m)) = (0..num_layers).flat_map(|i| Module::ALL.into_iter().map(move |m| (i, m))).find(|(i, m)| m.path_at(c, *i) == *t && !m.exists(c, *i)) {
-                    return Err(Error::Unsupported(format!("target module {t:?}: layer {i} has no {}.{} (a {} layer)", m.parent(), m.name(), if m.parent() == "linear_attn" { "full-attention" } else { "linear-attention" })));
+                    let is_lin_layer = crate::linear::layer_kind(c, i).is_ok_and(|k| k == crate::nn::LayerKind::Linear);
+                    let why = if m.parent() == "linear_attn" {
+                        "a full-attention layer"
+                    } else if is_lin_layer {
+                        "a linear-attention layer"
+                    } else {
+                        "omitted on this layer"
+                    };
+                    return Err(Error::Unsupported(format!("target module {t:?}: layer {i} has no {}.{} ({why})", m.parent(), m.name())));
                 }
                 let hit = (0..num_layers).any(|i| modules(i).any(|m| target_matches(t, &m.path_at(c, i))));
                 if !hit {

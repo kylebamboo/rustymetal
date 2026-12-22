@@ -171,7 +171,9 @@ impl LlamaModel {
         if t == 0 { return Err(inv("forward needs at least one token")); }
         self.check_tappable()?;
         let offset = match &cache {
-            Some(c) if c.num_layers() != self.layers.len() => return Err(inv(format!("cache has {} layers, model {}", c.num_layers(), self.layers.len()))),
+            Some(c) if c.num_layers() != self.cache_layers() => {
+                return Err(inv(format!("cache has {} layers, model {}", c.num_layers(), self.cache_layers())));
+            }
             Some(c) => c.len(),
             None => 0,
         };

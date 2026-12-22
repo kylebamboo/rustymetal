@@ -474,11 +474,16 @@ impl Gguf {
     }
 
     fn open_inner(path: &Path, device: Device, max: usize, header_only: bool) -> Result<Gguf> {
-        let (image0, mut header) = FileImage::open(path, max, header_only, |file, total| {
+        let parse_shard = |file: &[u8], total: usize| {
             let h = parse_with(file, total)?;
-            let spans = h.tensors.iter().map(|t| (t.offset, t.offset.saturating_add(t.nbytes))).collect();
-            Ok((h.data_start, h, spans))
-        })?;
+            let (mut spans, mut barriers) = (Vec::with_capacity(h.tensors.len()), Vec::new());
+            for t in &h.tensors {
+                let r = (t.offset, t.offset.saturating_add(t.nbytes));
+                if t.name == "per_layer_token_embd.weight" { barriers.push(r); } else { spans.push(r); }
+            }
+            Ok((h.data_start, h, spans, barriers))
+        };
+        let (image0, mut header) = FileImage::open_with_barriers(path, max, header_only, parse_shard)?;
         let split_no = header_usize(&header, "split.no")?;
         let split_count = header_usize(&header, "split.count")?;
         let split_total = header_usize(&header, "split.tensors.count")?;
@@ -505,11 +510,7 @@ impl Gguf {
                 if !sib_path.is_file() {
                     return Err(Error::Io(format!("missing GGUF split shard {} of {count}: {}", s + 1, sib_path.display())));
                 }
-                let (sib_img, sib_hdr) = FileImage::open(&sib_path, max, header_only, |file, total| {
-                    let h = parse_with(file, total)?;
-                    let spans = h.tensors.iter().map(|t| (t.offset, t.offset.saturating_add(t.nbytes))).collect();
-                    Ok((h.data_start, h, spans))
-                })?;
+                let (sib_img, sib_hdr) = FileImage::open_with_barriers(&sib_path, max, header_only, parse_shard)?;
                 let sib_no = header_usize(&sib_hdr, "split.no")?
                     .ok_or_else(|| Error::Format(format!("GGUF shard {} missing split.no metadata", sib_path.display())))?;
                 if sib_no != s {
@@ -589,7 +590,7 @@ impl Gguf {
         self.by_name.get(name).map(|&i| &self.header.tensors[i])
     }
 
-    fn lookup(&self, name: &str) -> Result<(&TensorInfo, &FileImage)> {
+    pub(super) fn lookup(&self, name: &str) -> Result<(&TensorInfo, &FileImage)> {
         let &i = self.by_name.get(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))?;
         Ok((&self.header.tensors[i], &self.images[self.tensor_shard[i]]))
     }

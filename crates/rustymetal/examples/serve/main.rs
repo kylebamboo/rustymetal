@@ -452,6 +452,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         let shutdown = Arc::new(AtomicBool::new(false));
         return rustymetal::serve::serve_encoder_with_listener(enc_model, tok, cfg, listener, shutdown);
     }
+    if low_mem {
+        rustymetal::alloc::set_max_cached_bytes(256 << 20);
+    }
     // MTP blocks are only loaded when MTP can run (`--mtp 0` / `--no-mtp` and `--draft-model` disable it).
     let skip_mtp = cfg.mtp_draft_k == Some(0) || draft_path.is_some();
     let (tok, mut model) = if path.extension().is_some_and(|e| e == "gguf") {
@@ -482,7 +485,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     cfg.persist.model_id = model_id;
     if low_mem {
-        rustymetal::alloc::set_max_cached_bytes(256 << 20);
         if !prefill_set {
             cfg.prefill_chunk = 512;
         }
@@ -542,6 +544,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         let auto = rustymetal::serve::auto_slots(&model, weight_bytes as u64, est.bytes as u64, cfg.mtp_draft_k);
         eprintln!("--slots auto -> {auto}");
         cfg.slots = auto.slots;
+    }
+    if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
+        ));
     }
     let other_slots_kv = est.bytes.saturating_mul(cfg.slots.saturating_sub(1));
     rustymetal::kvcache::check_memory(weight_bytes.saturating_add(other_slots_kv), &est)?;

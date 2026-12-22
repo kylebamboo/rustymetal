@@ -112,14 +112,21 @@ pub fn estimate_memory_for(
         saved_elems = saved_elems.saturating_add(k.model_weight(model)?.size());
     }
     let total = lora_elems.saturating_add(saved_elems);
-    let base_weight_bytes = model.base_weight_bytes() as u64;
+    let host_ple = model.host_only_ple_owned_bytes() as u64;
+    let base_weight_bytes = (model.base_weight_bytes() as u64).saturating_sub(host_ple);
     let n = total as u64;
     let s = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
     let tokens = s(shape.batch).saturating_mul(s(shape.seq_len));
     let layers_live = if checkpoint_every == 0 { c.num_layers } else { checkpoint_every.min(c.num_layers) };
+    let max_inter = c
+        .layer_attn
+        .as_ref()
+        .and_then(|v| v.iter().filter_map(|la| la.intermediate_size).max())
+        .unwrap_or(c.intermediate_size)
+        .max(c.intermediate_size);
     let per_layer = tokens
         .saturating_mul(4)
-        .saturating_mul(s(c.hidden_size).saturating_mul(32).saturating_add(s(c.intermediate_size).saturating_mul(12)));
+        .saturating_mul(s(c.hidden_size).saturating_mul(32).saturating_add(s(max_inter).saturating_mul(12)));
     let boundary = s(c.num_layers).saturating_mul(tokens).saturating_mul(s(c.hidden_size)).saturating_mul(4);
     let attn_mask = s(c.num_layers)
         .saturating_mul(s(shape.batch))
@@ -207,6 +214,9 @@ impl LlamaModel {
         let mut mlx_bits: Option<u32> = None;
         let mut dense_dt: Option<Dtype> = None;
         inspect_lin(&self.embed.0, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
+        if let Some(ple) = self.gemma4.as_ref().and_then(|g| g.ple.as_ref()) {
+            inspect_lin(&ple.model_projection, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
+        }
         for (i, b) in self.layers.iter().enumerate() {
             match &b.mixer {
                 Mixer::Attention(a) => {
@@ -253,6 +263,10 @@ impl LlamaModel {
             if let Some(g) = self.gemma4.as_ref().and_then(|g| g.layers.get(i)) {
                 if dense_dt.is_none() {
                     dense_dt = Some(g.post_attn_norm.weight.dtype());
+                }
+                if let Some(lple) = &g.ple {
+                    inspect_lin(&lple.input_gate, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
+                    inspect_lin(&lple.projection, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
                 }
                 if let Some(m) = &g.moe {
                     inspect_lin(&m.router, &mut has_gguf, &mut mlx_bits, &mut dense_dt);
@@ -322,6 +336,10 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
     if matches!(&model.embed.0, Linear::Dense { bias: Some(_), .. }) {
         return Err(Error::Unsupported("embedding bias is not supported".into()));
     }
+    if let Some(ple) = model.gemma4.as_ref().and_then(|g| g.ple.as_ref()) {
+        check_lin(&ple.model_projection, "per_layer_model_projection")?;
+        check_norm(&ple.projection_norm, "per_layer_projection_norm")?;
+    }
     for (i, b) in model.layers.iter().enumerate() {
         check_norm(&b.input_norm, &format!("layer {i} input_layernorm"))?;
         check_norm(&b.post_attn_norm, &format!("layer {i} post_attention_layernorm"))?;
@@ -388,6 +406,11 @@ pub(super) fn check_all_dense_for_merge(model: &LlamaModel) -> Result<()> {
                 return Err(Error::Unsupported(format!(
                     "LoRA merge_into requires float weights (layer {i} layer_output_scale is non-float)"
                 )));
+            }
+            if let Some(lple) = &g.ple {
+                check_lin(&lple.input_gate, &format!("layer {i} per_layer_input_gate"))?;
+                check_lin(&lple.projection, &format!("layer {i} per_layer_projection"))?;
+                check_norm(&lple.post_norm, &format!("layer {i} post_per_layer_input_norm"))?;
             }
             if let Some(m) = &g.moe {
                 check_lin(&m.router, &format!("layer {i} moe router"))?;

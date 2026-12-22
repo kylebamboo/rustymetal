@@ -36,8 +36,10 @@ pub(crate) fn cfg_err(m: impl std::fmt::Display) -> Error {
 pub struct LayerAttnLayout {
     pub head_dim: usize,
     pub num_kv_heads: usize,
+    pub has_k_proj: bool,
     pub has_v_proj: bool,
     pub has_attn_gate: bool,
+    pub intermediate_size: Option<usize>,
 }
 
 /// Decoder hyper-parameters (`config.json`, or its `text_config` for multimodal models).

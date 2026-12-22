@@ -13,6 +13,11 @@ use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, MatmulImpl, Resul
 /// Per-chunk statistics of a Gemma 4 model; `x` after the last layer is returned for
 /// `--process-output`.
 pub(super) fn chunk_stats(model: &LlamaModel, g4: &Gemma4Extra, tokens: &[u32], stats: &mut Vec<Stat>) -> Result<Array> {
+    if g4.config.has_ple_or_kv_sharing() {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / shared-KV models are not yet supported by imatrix (deferred to Slice 2)".into(),
+        ));
+    }
     let c = &model.config;
     let t = tokens.len();
     let rows = t as i64;

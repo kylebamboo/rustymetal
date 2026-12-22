@@ -25,6 +25,11 @@ struct Gemma4ProbeSetup {
 }
 
 fn prepare_gemma4_probe(model: &LlamaModel, g4: &Gemma4Extra, tokens: &[u32]) -> Result<Gemma4ProbeSetup> {
+    if g4.config.has_ple_or_kv_sharing() {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / shared-KV models are not yet supported by attention/MLP probes (deferred to Slice 2)".into(),
+        ));
+    }
     let n = model.layers.len();
     if g4.layers.len() != n || g4.config.is_swa.len() != n {
         return Err(Error::Internal("Gemma 4 extra layer count mismatch".into()));
@@ -91,6 +96,11 @@ pub(crate) fn probe_attention_weights(
     query_positions: &[usize],
     max_layers_per_pass: usize,
 ) -> Result<Vec<Option<AttentionWeightsTap>>> {
+    if g4.config.has_ple_or_kv_sharing() {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / shared-KV models are not yet supported by attention/MLP probes (deferred to Slice 2)".into(),
+        ));
+    }
     let n = model.layers.len();
     let c = &model.config;
     let dt_act = model.activation_dtype();

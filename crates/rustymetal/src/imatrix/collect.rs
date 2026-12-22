@@ -83,6 +83,11 @@ fn validate_model(model: &LlamaModel) -> Result<()> {
     if model.muse.is_some() {
         return Err(Error::Unsupported("imatrix: Muse-Glimmer GGUF models are not supported".into()));
     }
+    if model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / shared-KV models are not yet supported by imatrix (deferred to Slice 2)".into(),
+        ));
+    }
     if model.steer.is_some() {
         return Err(Error::Unsupported("imatrix: residual steering must be disabled during collection".into()));
     }

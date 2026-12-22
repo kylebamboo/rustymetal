@@ -570,9 +570,9 @@ fn gemma4_hf_loader_refuses_unsupported_configs_and_tensors() {
             label: "ple tensor",
             config: g4st::config_json(),
             tensors: with_extra(g4st::tensors(), full("embed_tokens_per_layer.weight"), &[4, g4st::D], Dtype::BF16),
-            unsupported: true,
+            unsupported: false,
             want: format!(
-                "Gemma 4 tensor {:?} is a per-layer token embedding (PLE) weight: the mobile variant is not supported",
+                "Gemma 4 PLE tensor {:?} present without hidden_size_per_layer_input > 0",
                 full("embed_tokens_per_layer.weight")
             ),
         },
@@ -580,22 +580,25 @@ fn gemma4_hf_loader_refuses_unsupported_configs_and_tensors() {
             label: "hidden_size_per_layer_input",
             config: g4st::config_with_text_field(r#""hidden_size_per_layer_input": 16"#),
             tensors: g4st::tensors(),
-            unsupported: true,
-            want: "Gemma 4 hidden_size_per_layer_input > 0 (per-layer token embedding mobile variant is not supported)".into(),
+            unsupported: false,
+            want: format!(
+                "Gemma 4 hidden_size_per_layer_input = 16 but tensor {:?} is missing",
+                full("embed_tokens_per_layer.weight")
+            ),
         },
         Case {
             label: "num_kv_shared_layers",
             config: g4st::config_with_text_field(r#""num_kv_shared_layers": 1"#),
             tensors: g4st::tensors(),
-            unsupported: true,
-            want: "Gemma 4 num_kv_shared_layers = 1 (KV-sharing mobile variant is not supported)".into(),
+            unsupported: false,
+            want: "Gemma 4 topology: shared layer 1 (global) has no non-shared donor in 0..1".into(),
         },
         Case {
             label: "use_double_wide_mlp",
             config: g4st::config_with_text_field(r#""use_double_wide_mlp": true"#),
             tensors: g4st::tensors(),
-            unsupported: true,
-            want: "Gemma 4 use_double_wide_mlp is not supported".into(),
+            unsupported: false,
+            want: "Gemma 4 use_double_wide_mlp = true requires num_kv_shared_layers > 0 and dense FFN".into(),
         },
         Case {
             label: "attention_bias",

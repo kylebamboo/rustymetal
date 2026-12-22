@@ -58,6 +58,7 @@ pub mod nemotron_h;
 pub mod nn;
 mod nn_config_checks;
 pub mod optim;
+pub mod ple;
 pub mod preflight;
 pub mod prune;
 pub use reference::cholesky as prune_ridge;

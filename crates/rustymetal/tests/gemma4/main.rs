@@ -475,16 +475,21 @@ fn gemma4_qlora_gpu_eq_cpu_chunked_loss_and_peft_roundtrip() {
 fn gemma4_fail_closed_and_residual_tapping() {
     let tmp = TmpPath::dir("rustymetal_gemma4", "fc");
 
-    for (tag, bad) in [
-        ("skv", SynthGemma4Opts { shared_kv_layers: 2, ..Default::default() }),
-        ("ple", SynthGemma4Opts { ple_dim: 64, ..Default::default() }),
-        ("fqkv", SynthGemma4Opts { fused_qkv: true, ..Default::default() }),
+    for (tag, bad, is_unsupported) in [
+        ("skv", SynthGemma4Opts { shared_kv_layers: 2, ..Default::default() }, false),
+        ("ple", SynthGemma4Opts { ple_dim: 64, ..Default::default() }, false),
+        ("fqkv", SynthGemma4Opts { fused_qkv: true, ..Default::default() }, true),
         // the model's own `ffn_down_exps.scale` would be applied on top of an NVFP4 weight scale of the same name
-        ("nvfp4down", SynthGemma4Opts { nvfp4_down_exps: true, ..Default::default() }),
+        ("nvfp4down", SynthGemma4Opts { nvfp4_down_exps: true, ..Default::default() }, true),
     ] {
         let p = tmp.join(format!("bad_{tag}.gguf"));
         write_synth_gemma4_gguf(&p, &bad);
-        assert!(matches!(Gguf::open(&p, Device::Cpu).unwrap().load_model(), Err(Error::Unsupported(_))), "{tag} did not fail closed");
+        let err = Gguf::open(&p, Device::Cpu).unwrap().load_model().err();
+        if is_unsupported {
+            assert!(matches!(err, Some(Error::Unsupported(_))), "{tag} expected Unsupported, got {err:?}");
+        } else {
+            assert!(matches!(err, Some(Error::Format(_))), "{tag} expected Format, got {err:?}");
+        }
     }
 
     let ok_path = tmp.join("ok.gguf");

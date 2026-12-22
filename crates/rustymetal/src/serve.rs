@@ -201,6 +201,11 @@ impl ShutdownHandle {
 /// Bind `cfg.host:cfg.port` and run the multi-slot server on the calling thread until shutdown.
 pub fn serve_blocking(model: &LlamaModel, tok: &Tokenizer, cfg: ServeConfig) -> Result<()> {
     cfg.validate()?;
+    if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
+        ));
+    }
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| Error::Io(format!("bind {bind_addr}: {e}")))?;
@@ -236,6 +241,11 @@ pub fn serve_with_listener_spec(
     on_ready: Option<mpsc::Sender<ShutdownHandle>>,
 ) -> Result<(ShutdownHandle, Result<()>)> {
     cfg.validate()?;
+    if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+        return Err(Error::Unsupported(
+            "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
+        ));
+    }
     if let Some(dm) = draft {
         check_draft_arch(model, dm, cfg.kv_config)?;
     }
