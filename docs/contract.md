@@ -31,13 +31,17 @@ The GPU (Metal) stream reproduces it exactly. So:
 
 - **`ExecMode::Exact` (T2)** is the default of the library (`LlamaModel`, `Gguf::load_model`,
   `BertModel`), of training and calibration (`lora-train`, `dpo-train`, `full-train`, `imatrix`),
-  of `steer` and `abliterate`, of autodiff and of the test suite. Autodiff and training refuse
-  `ExecMode::Fast`; `--cpu` always runs exact.
+  of `steer`, `abliterate`, `prune` and `wsp`, of autodiff and of the test suite. Autodiff and
+  training refuse `ExecMode::Fast`; `--cpu` always runs exact. `prune` and `wsp` never switch the
+  loaded model to Fast (`LlamaModel` starts on Exact; `prune reap-collect` / `width-ridge` document
+  Exact).
 - **`ExecMode::Fast`** is the default of the inference CLIs `generate`, `serve`, `eval-ppl`,
-  `long-context`, `bench-decode`, `bench-prefill` and `bench-long`: hardware `simdgroup_matrix`
-  dense / GGUF / MoE / flash-attention kernels whose accumulation order is undocumented, plus
-  split-K decode kernels (MLA, QSA, flash decode). Pass `--exact` or `--t2` for T2. Its quality is
-  measured, not pinned (Qwen3-8B Q4_K_M: `|ΔPPL| = 0.00034`, KLD `7.24e-7`, 100% top-1 vs `--exact`).
+  `long-context`, `bench`, `bench-decode`, `bench-prefill` and `bench-long`: hardware
+  `simdgroup_matrix` dense / GGUF / MoE / flash-attention kernels whose accumulation order is
+  undocumented, plus split-K decode kernels (MLA, QSA, flash decode, and the relative-sink pair
+  `rel_sink_attn_t1.metal` / `rel_sink_decode_row_t1.metal`). `bench --eval` (eval-v1) always runs
+  `ExecMode::Exact`. Pass `--exact` or `--t2` for T2 on the timing CLIs. Its quality is measured,
+  not pinned (Qwen3-8B Q4_K_M: `|ΔPPL| = 0.00034`, KLD `7.24e-7`, 100% top-1 vs `--exact`).
 
 ## How (T2)
 
@@ -92,7 +96,7 @@ f32 → f16 conversion, the owned `exp`/`log` on all f16/bf16 inputs) in about a
 `Error::Unsupported` naming any failed check. The exhaustive sweeps run with
 
 ```
-cargo run --release -p kernels --bin fpcheck -- --full   # [--out-dir DIR]
+cargo run --release -p rustymetal-kernels --bin fpcheck -- --full   # [--out-dir DIR]
 ```
 
 which writes `docs/fp-baselines/<gpu>__macos-<version>-<build>.txt` and exits non-zero if the

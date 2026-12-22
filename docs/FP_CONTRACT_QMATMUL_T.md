@@ -22,9 +22,10 @@ materialising dense `[N, K]` or `[E, N, K]` weight buffers:
      `acc_0 = +0.0f`, `acc_{n+1} = fma(R_f32(g[b, m, n]), w_dt(n, k), acc_n)`,
      `dx[b, m, k] = store_dt(acc_N)`.
 
-2. **`Prim::GgufMatmulT(fmt)`** (VJP of `y = gguf_matmul(x, w)` w.r.t. `x`, for all 17 supported
+2. **`Prim::GgufMatmulT(fmt)`** (VJP of `y = gguf_matmul(x, w)` w.r.t. `x`, for all 26 supported
    GGUF block formats: `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`,
-   `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`):
+   `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `MXFP4`, `NVFP4`,
+   `IQ1_S`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `Q1_0`, `Q2_0`, `PTQ1_0`):
    - Per weight element `(n, k)`, dequantise and **round to `dt`** (`Prim::GgufDequantize(fmt)`):
      `w_dt(n, k) = R_dt(dequant_f32(fmt, planes, K, n, k))`.
    - Per output element `(b, m, k)`, accumulate one ascending FMA chain over `n = 0..N` from `+0.0f`
@@ -57,7 +58,7 @@ SHA-256 is unchanged to the bit.
     and `RxMmBig` (`64 x 64` tiles, `PF = false`) when `M > QMM_T_SMALL_MAX_M` (same bits; locked by a
     unit test citing the M3 Ultra crossover measurement).
   - `GatherQMatmulT` / `GatherGgufMatmulT`: buckets routed rows deterministically via `moe_bucket` and
-    uses `RxMmSmall` when `T * slots <= E * GATHER_SMALL_ROWS_PER_EXPERT` (`48` rows/expert) and
+    uses `RxMmSmall` when `T * slots <= E * GATHER_SMALL_ROWS_PER_EXPERT` (`256` rows/expert) and
     `RxMmBig` above (same bits; matching forward `GatherQMatmul` / `GatherGgufMatmul`).
 
 ## Measured (not part of the contract; M3 Ultra)

@@ -41,7 +41,7 @@ final RMSNorm and the LM head. There is no embedding scale and no RoPE anywhere.
 - **MLA** is the `deepseek2` weight-absorbed latent attention (`attn_q` direct, no `q_lora`;
   `attn_kv_a_mqa`, `attn_kv_a_norm`, `attn_k_b` / `attn_v_b` or the older fused `attn_kv_b`) with **no
   rotary embedding**: the 64 "rope" dimensions of the query and of the shared key are used as they are
-  (`mla_use_nope`). The score scale is `1/sqrt(192)`. The cache is the single-head latent `[B, 1, T, 512 + 64]`.
+  (`Glm5Config::mla_nope`). The score scale is `1/sqrt(192)`. The cache is the single-head latent `[B, 1, T, 512 + 64]`.
 - **MoE** (blocks 1..26): `s = sigmoid(router(x))` (f32), the top 8 of `s + exp_probs_b` (one group),
   weights `s` at the selected ids divided by their sum (`+ 1e-20`) times 2.446, plus the shared expert
   (a SiLU MLP of width 1024, no gate). Block 0 is a dense SiLU MLP (9216). This is `route_v3` as for
@@ -65,7 +65,7 @@ also serves Kimi K2.
 layout, with the up-projection both split and fused) against a float64 PyTorch reference of the Hugging
 Face slow path: the residual stream after every block and the logits agree within 1e-4, GPU == CPU bit for
 bit, a cached prefill equals token-by-token decode. `contract.rs` pins the fail-closed loading rules,
-`template.rs` the chat template, `tokenizer.rs` (ignored, `RUSTYMETAL_KIMI_VOCAB`) the GGUF `kimi-k2` pre-tokenizer against llama.cpp's ids. `tests/tool_formats.rs` covers the tool family.
+`template.rs` the chat template, `tokenizer.rs` (ignored, `RUSTYMETAL_KIMI_VOCAB`) the GGUF `kimi-k2` pre-tokenizer against llama.cpp's ids. `tests/tool_formats/` covers the tool family.
 
 ## 4. Not supported
 

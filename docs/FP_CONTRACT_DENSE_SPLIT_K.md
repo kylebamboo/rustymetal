@@ -68,9 +68,10 @@ batch sizes, row counts `M`, strided/transposed layouts, and fusion boundaries:
   accepting elementwise prologues and epilogues with `(head_kind, in_dtype, out_dtype)` in the
   fusion cache key.
 - **Tiled dense (`M >= 5`, `seg_matmul` / `seg_matmul_small`):** Reuses `rx_mm_tiles<..., SEG = 256>`
-  (`RxMmSmall` `32x64` tiles with prefetch for plain `M <= 192`, `RxMmBig` `64x64` tiles for `M > 192`
-  and `HeadKind::SegMatmul` fused epilogues), folding `acc` into `tot` at every `256`-element `k`
-  boundary and at `K`.
+  (`RxMmSmall` `32x64` tiles with prefetch for plain `M <= 192` (`QMM_SMALL_MAX_M`), `RxMmSeg64`
+  `64x64` tiles on a `16x16` threadgroup (256 threads, 4x4 per thread) for `M > 192` and for
+  `HeadKind::SegMatmul` fused epilogues). `seg_matmul` does not use `RxMmBig`. The kernel folds
+  `acc` into `tot` at every `256`-element `k` boundary and at `K`.
 - **Gathered MoE (`gather_seg_matvec` for `T * kk <= 32`, `gather_seg_matmul` / `gather_seg_matmul_small`
   above):** Decode runs one `(t, slot)` row per threadgroup row via the segmented matvec body;
   prefill buckets rows by expert (`moe_bucket`) and runs `rx_mm_tiles<..., SEG = 256>`.

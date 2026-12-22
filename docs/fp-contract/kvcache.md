@@ -189,7 +189,7 @@ with forked sequences, 0-ULP vs single-sequence; no full-pool copy / bounded liv
 unit test `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings` (injected allocation fault mid-commit rolls back
 and preserves sibling blocks).
 
-**Evidence:** `rustymetal/tests/kvcache.rs`, `rustymetal/tests/kvcache_shrink.rs`, `rustymetal/tests/indexing.rs`, and the `reference::kvcache` tests: KV quantise GPU == CPU ==
+**Evidence:** `rustymetal/tests/kvcache/` (`main.rs`, `models.rs`), `rustymetal/tests/kvcache_shrink.rs`, `rustymetal/tests/indexing.rs`, and the `reference::kvcache` tests: KV quantise GPU == CPU ==
 `reference::quant::quantize` (all dtypes, groups 32/64, bits 4/8, ±0, subnormals, constant groups, non-finite
 poison); KV attention GPU == CPU == a hand-written reference over the visible set, in every mode and dtype,
 single and multi-row, with the ring wrapped many times; window cache == full cache + window mask (decode, S = 0);

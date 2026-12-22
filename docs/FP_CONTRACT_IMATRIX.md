@@ -22,8 +22,11 @@ GGUF or legacy `.dat` importance matrices consumed by `rustymetal quantize --ima
    - any attached `model.adapter` applied identically to `LlamaModel::hidden_states` (so an
      adapter-adapted model can be calibrated directly if desired),
    - Qwen4 multi-stream hyper-connection models (`model.qwen4.is_some()`) refused fail-closed with
-     `Error::Unsupported` naming Qwen4 multi-stream HC. Inkling 2 looped MoE and Muse-Glimmer GGUF
-     models are refused likewise.
+     `Error::Unsupported` naming Qwen4 multi-stream HC. Inkling 2 looped MoE, Muse-Glimmer GGUF,
+     and looped Nanbeige (`model.nanbeige.is_some()`, one weight set for several logical layers)
+     are refused likewise. Gemma 4 with PLE or shared KV
+     (`gemma4.config.has_ple_or_kv_sharing()`) is refused; dense and MoE Gemma 4 without that
+     flag are collected below.
    - Gemma 4 (`gemma4` GGUF) runs `imatrix::collect::gemma4`. It is `gemma4::forward_hidden_tapped`
      without a cache, with the statistics below recorded: sqrt(D) embedding scale, SWA and global
      `k_eq_v` layers, sandwich norms, the parallel dense GeGLU and routed MoE branches, and

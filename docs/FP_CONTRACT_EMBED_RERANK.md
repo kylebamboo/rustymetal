@@ -2,7 +2,7 @@
 
 This document pins the Tier T2 (`Device::Gpu == Device::Cpu`, 0-ULP) numerical definitions for causal decoder-based embedding readout (`Qwen3-Embedding-*` and compatible causal models) and causal binary-logit relevance reranking (`Qwen3-Reranker-*` and compatible causal models) exposed by `rustymetal::embed` and `rustymetal serve`.
 
-All operations compose existing contracted Tier T2 primitives (`LlamaModel::hidden_states`, `LlamaModel::norm_hidden_for_logits`, `LlamaModel::forward`, `Array::try_astype(Dtype::F32)`, fixed-tree reductions `try_sum_axes` / `try_mean`, `try_maximum`, `try_rsqrt`, and owned `exp_f32` via `linear::sigmoid_f32`). No new Metal kernels are introduced.
+All operations compose existing contracted Tier T2 primitives (`LlamaModel::hidden_states`, `LlamaModel::norm_hidden_for_logits`, `LlamaModel::forward`, `Array::try_astype(Dtype::F32)`, fixed-tree reductions `try_sum_axes` / `try_mean`, `try_sqrt`, `try_maximum`, `BinaryOp::Div`, and owned `exp_f32` via `linear::sigmoid_f32`). No new Metal kernels are introduced. `embed::l2_normalize_f32` is `x / max(sqrt(tree_sum(x^2)), 1e-12)` (`try_sqrt`, `try_maximum`, `Div`), not `try_rsqrt`.
 
 ---
 
@@ -25,7 +25,8 @@ Let `H_32 = f32(H)` (`Array::try_astype(Dtype::F32)`) of shape `[T, D]`:
 - **`EmbedPooling::Mean` (`pooling_type: "mean"`):**
   $$p = \operatorname{mean}_{\text{axis}=0}(H_{32}) \in \mathbb{R}^D$$
   `Array::try_mean(0)` reduces axis 0 (`T`) using the contracted fixed 256-thread tree over `t = 0 .. T - 1` divided once by `RNE_f32(T)` (`docs/FP_CONTRACT.md` §"Reductions").
-- **`EmbedPooling::None` (`pooling_type: "none"`):** refuses `/v1/embeddings` single-vector serialization unless requested via per-token API; HTTP `/v1/embeddings` supports `"last"` (default) and `"mean"`, failing closed (`400 invalid_request_error`) on unknown `pooling_type` values.
+
+`EmbedPooling` has only `Last` and `Mean`. HTTP `/v1/embeddings` accepts `"last"` (default, also `"eos"`) and `"mean"`, and fails closed on any other `pooling_type` (`EmbedPooling::parse` → `Error::InvalidArgument`).
 
 ---
 
@@ -52,11 +53,11 @@ Let `H_32 = f32(H)` (`Array::try_astype(Dtype::F32)`) of shape `[T, D]`:
 
 ---
 
-## 5. Causal Reranking (`rustymetal::embed::rerank`, `POST /v1/rerank`)
+## 5. Causal Reranking (`rustymetal::embed::rerank_documents`, `POST /v1/rerank`)
 
-Given a `query` string, `documents: [doc_0, ..., doc_{N-1}]`, optional `instruction` (defaulting to the official Qwen3-Reranker instruction `"Given a web search query, retrieve relevant passages that answer the query"`), and `(yes_id, no_id)` resolved from the loaded `Tokenizer` (`token_to_id("yes")` vs `token_to_id("no")`, falling back to `"Yes"` / `"No"` if lowercase is absent, and failing closed if neither pair exists or `yes_id == no_id`):
+Given a `query` string, `documents: [doc_0, ..., doc_{N-1}]`, optional `instruction` (defaulting to the official Qwen3-Reranker instruction `"Given a web search query, retrieve relevant passages that answer the query"`), and `(yes_id, no_id)` from `resolve_yes_no_tokens`: the first of `("yes","no")`, `("Yes","No")`, `(" yes"," no")`, `(" Yes"," No")` for which both `token_to_id` exist and differ; else single-token `encode("yes", false)` and `encode("no", false)` when each side is one token and the ids differ; else `Error::Unsupported` (no distinct single-token yes/no pair):
 
-1. **Prompt Construction (`Qwen3-Reranker` ChatML template when `<|im_start|>` is present, else raw `<Instruct>/<Query>/<Document>` fallback):**
+1. **Prompt Construction (`encode_rerank_prompts`):** ChatML when both `<|im_start|>` and `<|im_end|>` are in the vocabulary; otherwise the non-ChatML form below.
    - Shared prefix (encoded once per request and reused across all `N` documents via `KvCache` prefix snapshot / truncation!):
      ```text
      <|im_start|>system
@@ -75,7 +76,10 @@ Given a `query` string, `documents: [doc_0, ..., doc_{N-1}]`, optional `instruct
      </think>
 
      ```
-     (When `<think>` is absent in `Tokenizer`, `<|im_start|>assistant\n` is used without `<think>` tags.)
+     (The `<think>` block is used only when both `<think>` and `</think>` are in the vocabulary; otherwise the tail is `<|im_end|>\n<|im_start|>assistant\n`.)
+   - **Non-ChatML** (either ChatML marker absent): optional BOS (`Tokenizer::adds_bos`), then the prefix
+     `Judge whether the Document meets the requirements based on the Query and the Instruct provided. Answer only "yes" or "no".\n<Instruct>: {instruction}\n<Query>: {query}\n<Document>: `,
+     and the per-document tail `{doc_i}\nAnswer: `.
 2. **Binary Yes/No Relevance Score (`f32`, 0-ULP GPU == CPU):**
    - Evaluate the next-token logits `L` (`[1, V]`) at the final token of the formatted `(query, doc_i)` prompt, widened to `f32`:
      $$l_{\text{yes}} = \text{f32}(L[0, \text{yes\_id}]), \qquad l_{\text{no}} = \text{f32}(L[0, \text{no\_id}])$$

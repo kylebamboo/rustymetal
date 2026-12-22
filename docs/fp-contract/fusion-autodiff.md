@@ -4,7 +4,7 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 
 ## Fusion (`EvalOptions { fuse }`, on by default)
 - **Regions.** `eval` fuses connected elementwise regions (binary, unary, cast, copy, compare, where, SwiGLU,
-  RoPE (FP_CONTRACT_ROPE.md "Fusion") of one shape, joined by same-shape edges) into generated kernels.
+  RoPE ([FP_CONTRACT_ROPE.md](../FP_CONTRACT_ROPE.md)) of one shape, joined by same-shape edges) into generated kernels.
 - **Exact by construction.** Each member is computed as its own kernel would be: its operands are the
   stored bits of their producers (external loads, or a member's bits kept in a register), loaded with the
   producer's dtype, then one op and one store with the member's dtype. No reassociation, no
@@ -15,11 +15,11 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 - **Fusion never makes an eval fail.** A region whose kernel fails to compile or violates the dispatch
   contract (remembered, not retried), whose key collides, or whose members were evaluated concurrently
   runs per node instead. Pipelines are held from planning to dispatch (`clear_kernel_cache` is safe).
-- **Epilogues.** A region may contain one head: a matmul, a sum/mean/max row reduction or RMSNorm. The
+- **Epilogues.** A region may contain one head: a matmul (plain or opt-in `HeadKind::SegMatmul` / `SegMatvec1` / `SegMatvec4`), a sum/mean/max row reduction or RMSNorm. The
   head's kernel body runs unchanged (same accumulation order, same final rounding to its dtype). It hands
   each stored output, as bits at its row-major index, to an epilogue visitor that computes the elementwise
   members at that index exactly as above. The head's output is written only if needed outside the region.
-- **Prologues.** A sum, RMSNorm or matvec (M <= 4) head may compute its row input in-region (from its
+- **Prologues.** A sum, RMSNorm or matvec head (`HeadKind::Matvec1` / `Matvec4` / `SegMatvec1` / `SegMatvec4`, M <= 4) may compute its row input in-region (from its
   ancestors only): the shared body gets element i from generated code where it would load it (same tree or
   chain, same roundings). Each column group computes it (same bits); group 0 writes members.
 - **Alias views.** A view that addresses element i exactly where its source does (both row-major
@@ -35,7 +35,7 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 - **Evidence.** Fused == unfused bits (`eval_with` with fusion on vs off) on random graphs (broadcasting,
   casts, compares, where, strided copies, NaN/inf/subnormal/±0) in three dtypes. Every GPU == CPU test in
   the suite now runs fused. Mutants (no validity check, wrong load dtype, outputs not written) are caught.
-  Row heads, RoPE, matvec prologues: `tests/fusion_rows.rs`, `fusion_rope.rs`; mutants: MATMUL_TUNING.md.
+  Row heads, RoPE, matvec prologues: `tests/fusion_rows.rs`, `fusion_rope.rs`; mutants: [MATMUL_TUNING.md](../MATMUL_TUNING.md).
 
 ## Autodiff (`rustymetal::grad`)
 - **Gradients are graphs of contracted ops** (`vjp`, `value_and_grad`, `grad`), so they are bit-identical
@@ -71,7 +71,7 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 - **Stacked projections.** The x-gradient of a stacked layer (`Linear::fuse`, e.g. q/k/v) is one
   chain over all stacked outputs, `g_stack @ W_stack`, not the sum of per-part chains. So input
   gradients depend on whether a model's projections were stacked. That is decided at load time from
-  the weights' kinds and dtypes alone (dense and MLX-quantised stack; GGUF does not), identically on
+  the weights' kinds and dtypes alone (dense, MLX-quantised, and 2-D GGUF of one format, column count and device, with matching biases, all stack via `Linear::fuse`), identically on
   both streams, so T2 holds; but a stacked and an unstacked model differ by rounding.
 - **Gradient norm** (`optim::grad_norm(&[g_1, .., g_P])`): `s_p = tree-sum(f32(g_p) · f32(g_p))` over
   each tensor's elements in row-major order (one flattened row, the fixed tree), then

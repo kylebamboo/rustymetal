@@ -77,8 +77,8 @@ On a sparse MoE layer `i` (`config.moe.is_sparse(i)`), `Module::Gate`, `Module::
   `Llama 4`; `MoeConfig::shared_intermediate_size = Some(I_shared)`), the shared expert's three
   projections (`mlp.shared_expert.{gate,up,down}_proj`, with HF path aliases `.mlp.shared_experts.`
   and `.feed_forward.shared_expert.` canonicalised to `.mlp.shared_expert.`) occupy indices `12, 13, 14`
-  at the end of `Module::ALL` (preserving Philox initialisation and dropout keys `0..11` for all
-  existing modules). Each is adapted as a standard 2-D dense `LoraLayer` (`A: [r, in]`, `B: [out, r]`,
+  of `Module::ALL` (`COUNT = 16`; `Module::AttnGate` is index `15`). Philox initialisation and dropout
+  keys `0..11` stay on the modules that precede the shared expert. Each is adapted as a standard 2-D dense `LoraLayer` (`A: [r, in]`, `B: [out, r]`,
   `f32`, `LoraLayer::apply`, `adapt_all` sharing `f32(h)` across `SharedGate` and `SharedUp`) before
   any optional scalar `sigmoid(shared_expert_gate(h))` gating. Select via `--targets shared-expert`,
   `--targets attn+shared-expert`, `--targets all-linear`, or explicit module paths; refuses with

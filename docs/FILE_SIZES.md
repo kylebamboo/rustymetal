@@ -1,5 +1,7 @@
 # File sizes: measurements, caps and the split plan
 
+> **Archive.** Measurements below are the `01e227c` snapshot. Live caps and the empty `OVERSIZED` ratchet are `crates/policy/tests/size_caps.rs` as of main `0db5743a`.
+
 Goal: every file is small enough for an LLM agent (or a person) to read whole, or to read
 just the part it needs, without using up its context. This page measures the tree, sets the
 caps that `crates/policy/tests/size_caps.rs` (`files_stay_within_size_caps`) enforces, and gives
@@ -102,15 +104,18 @@ Reasons:
   lines is also where a Rust module in this codebase naturally holds one topic (the median
   source file here is about 190 lines; the well-factored ones, `alloc.rs`, `fuse.rs`, `kernels/src/lib.rs`,
   are 530–560).
-- **Hard cap 1000 lines / 45 KB**: twice the target, still one read (well under 2000 lines),
-  ~13k tokens. A cap that every current healthy file passes with margin, so it only fires on
-  files that genuinely need splitting. Both limits apply because line length varies: 1000
-  short lines can be 20 KB, 1000 long ones 60 KB.
-- **Tests get 1.2–1.3x**: a test file is read by test name, plus its helpers at the top; it is
-  rarely read whole. But helpers and the test that uses them should fit one read.
-- **Docs by bytes only**: prose lines vary from 10 to 300 characters, so line counts mean
-  little. Docs are read by section, but an agent told "read FP_CONTRACT.md" reads all of it:
-  94 KB is 23k tokens before any code.
+- **Hard caps (the policy test), per class**: source 750 lines / 36 KB, Metal 650 lines /
+  34 KB, tests 800 lines / 44 KB (`SOURCE_CAP`, `METAL_CAP`, `TEST_CAP` in
+  `crates/policy/tests/size_caps.rs`). Source is kept under the 800-line / 46 KB single-read
+  boundary. Both a line limit and a byte limit apply, because line length varies. A file over
+  its cap is split. Nothing is added to `OVERSIZED`.
+- **Tests are a wider class** (800 lines / 44 KB, not the source cap): a test file is read by
+  test name, plus its helpers at the top; it is rarely read whole. But helpers and the test
+  that uses them should fit one read.
+- **Docs are exempt**: Markdown (`.md`) has cap `None`. The 600-line / 25 KB figure in the
+  table is advice only, not a test. Prose lines vary from 10 to 300 characters, so line counts
+  mean little. Docs are read by section, but an agent told "read FP_CONTRACT.md" reads all of
+  it: at the `01e227c` snapshot that file was 94 KB, about 23k tokens, before any code.
 - **Unit tests count toward their source file.** Large `#[cfg(test)] mod tests` blocks move to
   a sibling `foo/tests.rs` (declared `#[cfg(test)] mod tests;`). The policy treats a file named
   `tests.rs` as test code throughout (`non_test_lines`), so the `reference::ops` rule does not
@@ -132,10 +137,9 @@ The ratchet list at introduction (9 files): `eval.rs` 2278 / 116170, `array.rs` 
 1069 / 47483, `tests/lora.rs` 1331 / 71885, `FP_CONTRACT.md` 1092 / 93924, `ROADMAP.md`
 853 / 64863, `QUANTIZE.md` 743 / 50896.
 
-**In-flight merges.** The agents now editing `eval.rs` and `array.rs` will grow them past
-their ceilings. Whoever merges such a branch raises that file's ceiling in `OVERSIZED` to the
-merged size in the merge commit (one line, visible in review), and the split below then
-removes the entry. Do not raise a ceiling for any other reason: split instead.
+**Growing a file.** `OVERSIZED` is empty (`&[]`). A new file must stay under its class cap.
+Never add a path to `OVERSIZED`: split it instead. The ratchet code is still there (a listed
+file may only shrink, and `RATCHET_SLACK` is 50 lines or 2048 bytes), but the list stays empty.
 
 ## Split plans, most valuable first
 
@@ -422,8 +426,9 @@ prefill (171–458) as `attention_prefill.metal`. Constraints:
   goes right after the file it depends on. The prefill uses the matmul core and
   `flash_attention.metal` uses `RxAttnParams` and `rx_round`, so the order is `matmul`,
   `attention`, `attention_prefill`, `flash_attention`.
-- Generated (fused) kernels compile only `GENERATED_DEPS` (`dtype`, `math`, `reduce`,
-  `matmul`, `elementwise`) with `RX_GENERATED` defined. Splitting one of those means adding
+- Generated (fused) kernels compile only `GENERATED_DEPS` (`dtype.metal`, `math.metal`,
+  `reduce.metal`, `norm.metal`, `matmul.metal`, `matvec.metal`, `elementwise.metal`;
+  `crates/kernels/src/lib.rs`) with `RX_GENERATED` defined. Splitting one of those means adding
   every piece to `GENERATED_DEPS`, in order, or fused kernels lose their templates; keep
   instantiations going through `RX_INSTANTIATE` (a no-op under `RX_GENERATED`, defined in
   `dtype.metal`, which must stay first).
@@ -460,14 +465,14 @@ The two examples are still pulled into the `rustymetal` binary by `#[path]` in `
 `metal/src/lib.rs` (12), `tokenizer/mod.rs` (13), `QUANTIZE.md` (15), `gguf.rs` (11).
 About 6 h; removes 5 of the 9 ratchet entries.
 
-**Status (2026-12):** all of these are done (`lora.rs` with LoRA on hybrids: `lora/config.rs`,
-`adapter.rs`, `train.rs`; `base_arrays` stayed with the adapter). The `OVERSIZED` list is now `eval.rs`, `array.rs`,
-`FP_CONTRACT.md` and `ROADMAP.md` (`kvcache.rs` left it with the KV agent's split).
+**Status (2026-12, sequencing):** the "now" list above is done (`lora.rs` with LoRA on hybrids:
+`lora/config.rs`, `adapter.rs`, `train.rs`; `base_arrays` stayed with the adapter).
 
-**After the in-flight agents merge** (f32-dequant/split-K, hybrid linear attention, KV cache):
-`eval.rs` (1), `array.rs` (3), `FP_CONTRACT.md` (2), `ROADMAP.md` (8), `nn.rs` / `moe.rs`
-(14), then `attention.metal` if needed. About 8 h. Do `eval.rs` with no other branch open on
-it, and re-derive its line ranges from the merged file (the numbers above are for `01e227c`).
+**Status (main `0db5743a`):** `OVERSIZED` is empty (`&[]` in `crates/policy/tests/size_caps.rs`;
+that file's comment says the ratchet was emptied after the monoliths were split). `eval.rs`,
+`array.rs`, `FP_CONTRACT.md`, `ROADMAP.md`, and `nn.rs` / `moe.rs` are not on the ratchet and
+are not waiting on an in-flight merge. New files stay under the live cap. Never add an entry
+to `OVERSIZED`. Line ranges in the plans above are the `01e227c` snapshot.
 
 ## Checklist for the restructuring agent
 
@@ -485,5 +490,6 @@ it, and re-derive its line ranges from the merged file (the numbers above are fo
 7. Docs: leave a heading with a link where a cited section moved; grep for the doc name and
    the section title (`grep -rn 'FP_CONTRACT.md "LoRA"'`) and update or keep each citation.
 8. `make check` after each file (clippy with every rule denied, the policy, the full suite);
-   for an MSL split also `cargo run --release -p kernels --bin fpcheck`.
+   for an MSL split also `cargo run --release -p rustymetal-kernels --bin fpcheck`
+   (package name in `crates/kernels/Cargo.toml`; `[lib] name = "kernels"` is the Rust library, not `-p`).
 9. Commit message: `Split <file> into <pieces> (moves only)`, listing the new files.
