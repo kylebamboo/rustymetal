@@ -5,6 +5,8 @@
 //! All T0 host `f64` primitives use plain IEEE-754 `+ - * /` and owned
 //! `reference::ops::sqrt_f64` / `reference::rope::{exp_f64, ln_f64}` (zero platform libm, zero FMA).
 
+mod detach;
+pub mod gguf_export;
 pub mod guards;
 pub mod locate;
 pub mod loop_detect;
@@ -15,6 +17,7 @@ pub mod report;
 pub mod session;
 pub mod verify_quant;
 
+pub use gguf_export::{CowGgufExportSummary, save_patched_gguf_cow};
 pub use guards::{
     DEFAULT_MAX_KL, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE,
     DEFAULT_MAX_ROUTER_D_JS_NATS, DEFAULT_MAX_ROUTER_TV, DEFAULT_MIN_ROUTER_JACCARD,
@@ -25,16 +28,20 @@ pub use guards::{
     ppl_from_mean_nll_t0,
 };
 pub use locate::{
-    ColumnScore, HeadScore, locate_attention_heads, locate_columns_differential_t0,
-    locate_down_proj_columns, locate_expert_columns_differential_t0, locate_moe_expert_columns,
-    unconditional_moe_mean_act_t0,
+    ColumnScore, HeadScore, MoePassSlotInput, PassSlotInput, locate_attention_heads,
+    locate_columns_differential_t0, locate_columns_multipass_t0, locate_down_proj_columns,
+    locate_down_proj_columns_looped, locate_expert_columns_differential_t0,
+    locate_moe_expert_columns, locate_moe_expert_columns_looped, unconditional_moe_mean_act_t0,
 };
 pub use loop_detect::{LoopConfig, LoopReport, detect_loop};
 pub use miner::{
     ContrastiveSpans, MineConfig, Rollout, RolloutQueries, TokenSpan, mine_contrastive_spans,
     span_text, span_tokens,
 };
-pub use mutate::check_wsp_supported;
+pub use mutate::{
+    check_wsp_supported, detach_mapped_float_wsp_targets, has_any_float_moe_target,
+    has_any_float_wsp_target,
+};
 pub use ops::{
     ColumnTarget, EditOp, ExpertTarget, TargetKey, dot_f64, norm_f64, normalize_f64,
 };

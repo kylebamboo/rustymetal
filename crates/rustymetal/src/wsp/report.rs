@@ -549,21 +549,33 @@ fn check_op_target_in_model(
             }
         }
         EditOp::ScaleAttentionHead { layer, .. } => {
-            let Some(blk) = model.layers.get(*layer) else {
-                return Err(not_found());
-            };
-            if !matches!(blk.mixer, Mixer::Attention(_)) {
-                return Err(not_found());
+            if let Some(ink) = &model.inkling2 {
+                if *layer >= ink.layers.len() {
+                    return Err(not_found());
+                }
+            } else {
+                let Some(blk) = model.layers.get(*layer) else {
+                    return Err(not_found());
+                };
+                if !matches!(blk.mixer, Mixer::Attention(_)) {
+                    return Err(not_found());
+                }
             }
         }
         EditOp::ProjectExpertColumns { layer, target, .. }
         | EditOp::ScaleExpertColumns { layer, target, .. } => match target {
             ExpertTarget::MoeDown => {
-                let Some(blk) = model.layers.get(*layer) else {
-                    return Err(not_found());
-                };
-                if !matches!(blk.mlp, FeedForward::Moe(_)) {
-                    return Err(not_found());
+                if let Some(ink) = &model.inkling2 {
+                    if *layer >= ink.layers.len() {
+                        return Err(not_found());
+                    }
+                } else {
+                    let Some(blk) = model.layers.get(*layer) else {
+                        return Err(not_found());
+                    };
+                    if !matches!(blk.mlp, FeedForward::Moe(_)) {
+                        return Err(not_found());
+                    }
                 }
             }
             ExpertTarget::Gemma4MoeDown => {
@@ -607,6 +619,9 @@ pub fn replay_edits_json(
     };
     for (idx, entry) in parsed_ops.iter().enumerate() {
         check_op_target_in_model(model, src_names.as_ref(), idx, entry)?;
+    }
+    if model.inkling2.is_some() {
+        let _ = super::mutate::detach_mapped_float_wsp_targets(model)?;
     }
     let mut session = WeightEditSession::new(model)?;
     session.snapshot();

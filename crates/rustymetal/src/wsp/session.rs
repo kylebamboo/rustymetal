@@ -85,9 +85,11 @@ impl WeightEditSession {
                 "collinearity_floor must be in (0, 1], got {collinearity_floor}"
             )));
         }
-        let moe_layout = if model.layers.iter().any(|b| {
-            matches!(&b.mlp, FeedForward::Moe(m) if matches!(&m.down, Experts::Dense { w } if !w.is_mapped_weight()))
-        }) {
+        let moe_layout = if model.inkling2.is_none()
+            && model.layers.iter().any(|b| {
+                matches!(&b.mlp, FeedForward::Moe(m) if matches!(&m.down, Experts::Dense { w } if !w.is_mapped_weight()))
+            })
+        {
             report::MoeTensorLayout::PerExpert
         } else {
             report::MoeTensorLayout::FusedV5
@@ -230,6 +232,14 @@ impl WeightEditSession {
                 if *head >= num_heads {
                     return Err(Error::InvalidArgument(format!(
                         "head {head} out of range for num_heads = {num_heads}"
+                    )));
+                }
+                if let Some(ink) = &model.inkling2
+                    && *layer >= ink.layers.len()
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "layer {layer} out of range for model with {} layers",
+                        ink.layers.len()
                     )));
                 }
                 let hd = match &model.gemma4 {

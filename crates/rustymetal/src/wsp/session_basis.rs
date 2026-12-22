@@ -15,6 +15,7 @@ pub(super) struct ModelFingerprint {
     pub(super) num_layers: usize,
     pub(super) hidden_size: usize,
     is_gemma4: bool,
+    is_inkling2: bool,
 }
 
 impl ModelFingerprint {
@@ -56,11 +57,32 @@ impl ModelFingerprint {
                 }
             }
         }
+        if let Some(ink) = &model.inkling2 {
+            for il in &ink.layers {
+                if let Linear::Dense { w, .. } = &il.o_proj {
+                    arrays.push(w);
+                }
+                if let Experts::Dense { w } = &il.moe.down {
+                    arrays.push(w);
+                }
+                for tap in &il.attn_post_conv.taps {
+                    arrays.push(tap);
+                }
+                for tap in &il.ffn_post_conv.taps {
+                    arrays.push(tap);
+                }
+            }
+        }
+        let num_layers = model
+            .inkling2
+            .as_ref()
+            .map_or(model.layers.len(), |ink| ink.layers.len());
         Self {
             node_ids: NodeIds::of(arrays),
-            num_layers: model.layers.len(),
+            num_layers,
             hidden_size: model.config.hidden_size,
             is_gemma4: model.gemma4.is_some(),
+            is_inkling2: model.inkling2.is_some(),
         }
     }
 
@@ -69,6 +91,7 @@ impl ModelFingerprint {
         self.num_layers == cur.num_layers
             && self.hidden_size == cur.hidden_size
             && self.is_gemma4 == cur.is_gemma4
+            && self.is_inkling2 == cur.is_inkling2
             && self.node_ids == cur.node_ids
     }
 }

@@ -179,7 +179,12 @@ impl LlamaModel {
         {
             h = h.try_astype(crate::Dtype::F32)?;
         }
-        let raw = self.head_linear().forward_with(&h, self.effective_matmul())?;
+        let mm = if crate::inkling2::wsp_probe::is_active() {
+            crate::MatmulImpl::Exact
+        } else {
+            self.effective_matmul()
+        };
+        let raw = self.head_linear().forward_with(&h, mm)?;
         self.head_post().apply(&raw)
     }
 

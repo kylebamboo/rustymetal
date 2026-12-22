@@ -117,7 +117,9 @@ fn wsp_cli_pre_load_refusals_and_help() {
         ("missing model", vec!["auto-deloop", "--prompts", p_str, "--budget", "10"]),
         ("missing prompts", vec!["auto-deloop", "--model", &fake_model, "--budget", "10"]),
         ("missing budget", vec!["auto-deloop", "--model", &fake_model, "--prompts", p_str]),
-        ("gguf refused", vec!["auto-deloop", "--model", "foo.gguf", "--prompts", p_str, "--budget", "10"]),
+        ("save-gguf needs gguf", vec!["auto-deloop", "--model", &fake_model, "--prompts", p_str, "--budget", "10", "--save-gguf", "out.gguf"]),
+        ("save-gguf mutex save-checkpoint", vec!["auto-deloop", "--model", "foo.gguf", "--prompts", p_str, "--budget", "10", "--save-gguf", "out.gguf", "--save-checkpoint", "ckpt"]),
+        ("save-gguf mutex copy-shards", vec!["auto-deloop", "--model", "foo.gguf", "--prompts", p_str, "--budget", "10", "--save-gguf", "out.gguf", "--copy-shards"]),
         ("empty prompts", vec!["auto-deloop", "--model", &fake_model, "--prompts", empty_str, "--budget", "10"]),
         ("verify-quant missing flags", vec!["verify-quant", "--edits", p_str]),
     ];

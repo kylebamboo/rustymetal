@@ -285,7 +285,9 @@ fn wsp_edit_cli_missing_flags_and_jsonl_refusals_verbatim() {
     let vp = valid_p.to_str().unwrap();
     for bad in [
         vec!["edit", "--bogus"],
-        vec!["edit", "--model", "foo.gguf", "--contrastive-spans", vp],
+        vec!["edit", "--model", fm, "--contrastive-spans", vp, "--save-gguf", "out.gguf"],
+        vec!["edit", "--model", "foo.gguf", "--contrastive-spans", vp, "--save-gguf", "out.gguf", "--save-checkpoint", "ckpt"],
+        vec!["edit", "--model", "foo.gguf", "--contrastive-spans", vp, "--save-gguf", "out.gguf", "--copy-shards"],
         vec!["edit", "--model", fm, "--contrastive-spans", vp, "--budget", "7"],
         vec!["edit", "--model", fm, "--contrastive-spans", vp, "--top-cols", "0"],
         vec!["edit", "--model", fm, "--contrastive-spans", vp, "--max-kl", "nan"],

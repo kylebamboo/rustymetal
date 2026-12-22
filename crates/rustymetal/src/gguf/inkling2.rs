@@ -427,8 +427,12 @@ impl Gguf {
             }
         }
 
-        // Fail closed on any unaccounted tensor (e.g. NVFP4 `.scale`, vision, or unknown variant).
+        // Fail closed on any unaccounted tensor (e.g. vision or unknown variant).
+        // Companion NVFP4 `.scale` tensors are folded into the NVFP4 weight's planes.
         for t in self.tensors() {
+            if self.is_nvfp4_scale_of(&t.name) {
+                continue;
+            }
             if !seen.contains(&t.name) {
                 return Err(Error::Unsupported(format!(
                     "GGUF tensor {:?} ({}) is not supported by the Inkling 2 decoder loader",
