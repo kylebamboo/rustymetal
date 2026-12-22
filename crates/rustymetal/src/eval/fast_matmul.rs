@@ -192,9 +192,10 @@ pub(crate) fn encode_gpu(
 
     let dp = T1DenseParams::from_matmul(&p);
 
-    // Narrow-N prefill GEMMs (Qwen4's `[512, 2048] @ [2048, 1 | 256]` router and shared-expert gate fill
-    // 8 to 64 of 80+ cores with 64x32 tiles) take the split-K kernel too, with at least two K splits.
-    let few_tiles = p.m > 32 && p.m <= 1024 && p.k >= 1024 && (p.n as usize).div_ceil(MatmulParams::T1_MM64_BN) * (p.m as usize).div_ceil(MatmulParams::TILE_M) * (p.batch as usize) < 64;
+    // Narrow-N prefill GEMMs with fewer than 128 64x32 tiles (< 16,384 threads; Qwen4's
+    // `[512, 2048] @ [2048, 1 | 256]` router and shared-expert gate fill only 8 to 64 128-thread
+    // tiles across 80+ cores) take the split-K kernel too, with at least two K splits.
+    let few_tiles = p.m > 32 && p.m <= 1024 && p.k >= 1024 && (p.n as usize).div_ceil(MatmulParams::T1_MM64_BN) * (p.m as usize).div_ceil(MatmulParams::TILE_M) * (p.batch as usize) < 128;
     if (p.m <= 32 || few_tiles) && p.k >= 512 {
         let m_tiles = (p.m as usize).div_ceil(16);
         let base_tgs = (p.n as usize).div_ceil(8) * m_tiles * (p.batch as usize);
