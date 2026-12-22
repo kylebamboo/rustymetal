@@ -79,11 +79,11 @@ pub(crate) const fn use_fast_gguf_bucketed(
 }
 
 /// Average rows per expert up to which the bucketed prefill schedule uses 32-row tiles
-/// (`RxMmSmall` / `t1_moe_gguf_mm32`, `8.25 KiB` SRAM = 3 TGs/CU) instead of 64-row ones
-/// (`RxMmBig` / `t1_moe_gguf_mm64`, `18.5 KiB` SRAM = 1 TG/CU). `256` keeps both 128-expert
-/// (`Gemma 4`, `128` avg rows/expert) and 64-expert (`GLM-4.7`, `128` avg rows/expert) `M = 2048`
-/// prefill chunks on the 3-TG/CU `32 x 64` tile while halving ragged tail-tile padding waste.
-/// Bit-identical either way.
+/// (`RxMmSmall` / `t1_moe_gguf_mm32`, `6.25 KiB` `8x8`-unioned T1 SRAM = 4 TGs/CU) instead of
+/// 64-row ones (`RxMmBig` / `t1_moe_gguf_mm64`, `16.5 KiB` T1 SRAM = 1 TG/CU; `t1_moe_dense_mm64`,
+/// `8.5 KiB` = 3 TGs/CU). `256` keeps both 128-expert (`Gemma 4`, `128` avg rows/expert) and
+/// 64-expert (`GLM-4.7`, `128` avg rows/expert) `M = 2048` prefill chunks on the `32 x 64` tile
+/// while halving ragged tail-tile padding waste. Bit-identical on T2 either way.
 pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 256;
 
 /// Buffer slots a single-projection gathered-matmul dispatch binds (x, idx, weight planes,

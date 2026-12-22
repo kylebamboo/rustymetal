@@ -37,7 +37,7 @@ fn dispatch_bucketed(
 
 /// Try to encode a bucketed T1 MoE matmul (`Prim::FastGatherMatmul` or `Prim::FastGatherGgufMatmul`)
 /// using coalesced bucketed QMV (`t1_moe_gguf_bucket_qmv_*`) or hardware `simdgroup_matrix`
-/// (`128` threads `64x32x32` `mm64` or `128` threads `32x64x32` `mm32`, `6.5 / 6.25 KiB` SRAM).
+/// (`256` threads `64x64` `mm64` or `128` threads `32x64` `mm32`, `8x8`-unioned SRAM).
 /// Returns `Ok(true)` if encoded, or `Ok(false)` to fall back to the T2 bucketed kernel.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_encode_bucketed(
@@ -59,12 +59,15 @@ pub(super) fn try_encode_bucketed(
     if p.k == 0 {
         return Ok(false);
     }
-    let (variant, mm_bn) = if small {
-        ("mm32", kernels::MatmulParams::SMALL_TILE_N)
+    let (variant, mm_bn, tg_threads) = if small {
+        ("mm32", kernels::MatmulParams::SMALL_TILE_N, 128usize)
     } else {
-        ("mm64", kernels::MatmulParams::T1_MM64_BN)
+        (
+            "mm64",
+            kernels::MatmulParams::T1_MM64_BN,
+            kernels::MatmulParams::T1_MM64_THREADS,
+        )
     };
-    let tg_threads = kernels::MatmulParams::T1_MM64_THREADS;
     match prim {
         Prim::FastGatherGgufMatmul(fmt) if supports_t1_fused_gguf(fmt) => {
             let rows = (p.t as usize) * (p.kk as usize);

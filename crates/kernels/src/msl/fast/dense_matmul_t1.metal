@@ -1,8 +1,9 @@
 // Tier T1 dense GEMM using Apple Silicon 8x8 hardware `simdgroup_matrix` units.
 // Supports arbitrary (batch, M, N, K) shapes, strided/transposed A & B views, and
 // f16 / bf16 / f32 inputs + mixed (f16,f16)->f32 / (bf16,bf16)->f32 outputs.
-// Contiguous `8x8` block-packed SRAM union (`6.0 KiB` for half / Apple9+ bfloat,
-// `12.0 KiB` for float / Apple7-8 bfloat on `mm64` `64x32x32 NSG=4` and `mm32` `32x64x32 NSG=4`).
+// Contiguous `8x8` block-packed SRAM union (`8.0 KiB` for half / Apple9+ bfloat and `16.0 KiB`
+// for float / Apple7-8 bfloat on `mm64` `64x64x32 NSG=8` -> 2-4 TGs/core; `6.0 / 12.0 KiB` on
+// `mm32` `32x64x32 NSG=4`).
 
 struct T1DenseParams {
     uint m, n, k, batch;
@@ -41,7 +42,7 @@ kernel void t1_dense_mm_impl(
         alignas(16) float Cs_sg[NSG][64];
     } smem;
 
-    // `mm64` (64x32x32, NSG=4): 4M x 1N (`SG_M_CNT=4, SG_N_CNT=1`, `TM=2, TN=4`);
+    // `mm64` (64x64x32, NSG=8): 4M x 2N (`SG_M_CNT=4, SG_N_CNT=2`, `TM=2, TN=4`);
     // `mm32` (32x64x32, NSG=4): 2M x 2N (`SG_M_CNT=2, SG_N_CNT=2`, `TM=2, TN=4`);
     // `mm16` (16x8x32, NSG=2):  2M x 1N (`SG_M_CNT=2, SG_N_CNT=1`, `TM=1, TN=1`).
     constexpr uint SG_N_CNT = (BN == 64u) ? 2u : 1u;
@@ -219,12 +220,12 @@ using T1Bf16Stage = bfloat;
 using T1Bf16Stage = float;
 #endif
 
-// Standard 64x32x32 tiles (`M >= 32`, 4 SGs / 128 threads -> 8 accumulators/SG, 6.0 / 12.0 KiB SRAM)
-RX_INSTANTIATE("t1_dense_mm64_f16",      t1_dense_mm_impl, half,   half,        half,   64, 32, 32, 4)
-RX_INSTANTIATE("t1_dense_mm64_f16_f32",  t1_dense_mm_impl, half,   half,        float,  64, 32, 32, 4)
-RX_INSTANTIATE("t1_dense_mm64_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, bfloat, 64, 32, 32, 4)
-RX_INSTANTIATE("t1_dense_mm64_bf16_f32", t1_dense_mm_impl, bfloat, T1Bf16Stage, float,  64, 32, 32, 4)
-RX_INSTANTIATE("t1_dense_mm64_f32",      t1_dense_mm_impl, float,  float,       float,  64, 32, 32, 4)
+// Standard 64x64x32 tiles (`M >= 32`, 8 SGs / 256 threads -> 8 accumulators/SG, 8.0 / 16.0 KiB SRAM -> 2-4 TGs/core)
+RX_INSTANTIATE("t1_dense_mm64_f16",      t1_dense_mm_impl, half,   half,        half,   64, 64, 32, 8)
+RX_INSTANTIATE("t1_dense_mm64_f16_f32",  t1_dense_mm_impl, half,   half,        float,  64, 64, 32, 8)
+RX_INSTANTIATE("t1_dense_mm64_bf16",     t1_dense_mm_impl, bfloat, T1Bf16Stage, bfloat, 64, 64, 32, 8)
+RX_INSTANTIATE("t1_dense_mm64_bf16_f32", t1_dense_mm_impl, bfloat, T1Bf16Stage, float,  64, 64, 32, 8)
+RX_INSTANTIATE("t1_dense_mm64_f32",      t1_dense_mm_impl, float,  float,       float,  64, 64, 32, 8)
 
 // Small-M 32x64x32 tiles (`17 <= M < 32`, 4 SGs / 128 threads -> 8 accumulators/SG, 6.0 / 12.0 KiB SRAM)
 RX_INSTANTIATE("t1_dense_mm32_f16",      t1_dense_mm_impl, half,   half,        half,   32, 64, 32, 4)

@@ -2,8 +2,9 @@
 // Consumes the existing deterministic `moe_bucket` tile list (`sc`) with zero extra sorting:
 //   - `t1_moe_gguf_mm{32,64}_<fmt>_<dt>`: fused GGUF expert dequant -> 8x8 half SRAM -> simdgroup_half8x8
 //   - `t1_moe_dense_mm{32,64}_<tag>`: dense expert weights -> 8x8 half SRAM -> simdgroup_half8x8
-// Geometry: `mm64` (`BM=64, BN=32, BK=32, NSG=4`, `6.5 KiB` SRAM incl. `row_base[64]`, 128 threads)
-// and `mm32` (`BM=32, BN=64, BK=32, NSG=4`, `6.25 KiB` SRAM incl. `row_base[32]`, 128 threads).
+// Geometry: `mm64` (`BM=64, BN=64, BK=64, NSG=8` GGUF `16.5 KiB` / `BM=64, BN=64, BK=32, NSG=8`
+// dense `8.5 KiB` SRAM incl. `row_base[64]`, 256 threads) and `mm32` (`BM=32, BN=64, BK=32, NSG=4`,
+// `6.25 KiB` SRAM incl. `row_base[32]`, 128 threads).
 
 struct T1MoeGatherParams {
     long x_ts, x_js, x_cs, x_off;
@@ -106,6 +107,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
     constexpr uint BK4 = BK >> 2;
     constexpr uint BK4_SHIFT = (BK == 64u) ? 4u : 3u;
     constexpr uint BK_SHIFT = (BK == 64u) ? 6u : 5u;
+    static_assert(BM <= NT && (1u << BK4_SHIFT) == BK4 && (1u << BK_SHIFT) == BK, "t1_moe_gguf_mm: BK/NT mismatch");
 
     uint e, len;
     device const uint* rows;
@@ -311,6 +313,7 @@ template <typename InT, typename OutT, uint BM, uint BN, uint BK, uint NSG>
     constexpr uint BK4 = BK >> 2;
     constexpr uint BK4_SHIFT = (BK == 64u) ? 4u : 3u;
     constexpr uint BK_SHIFT = (BK == 64u) ? 6u : 5u;
+    static_assert(BM <= NT && (1u << BK4_SHIFT) == BK4 && (1u << BK_SHIFT) == BK, "t1_moe_dense_mm: BK/NT mismatch");
 
     uint e, len;
     device const uint* rows;
@@ -441,7 +444,7 @@ template <typename InT, typename OutT, uint BM, uint BN, uint BK, uint NSG>
 
 #define RX_T1_MOE_GGUF_DT(NAME, F, T, DTAG)                                                        \
     template [[host_name("t1_moe_gguf_mm64_" #NAME "_" #DTAG)]]                                    \
-    [[kernel]] void t1_moe_gguf_mm<T, F, 64, 32, 32, 4>(                                           \
+    [[kernel]] void t1_moe_gguf_mm<T, F, 64, 64, 64, 8>(                                           \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1MoeGatherParams&, device const uint*, uint3, uint, uint, uint);                 \
     template [[host_name("t1_moe_gguf_mm32_" #NAME "_" #DTAG)]]                                    \
@@ -479,7 +482,7 @@ RX_T1_MOE_GGUF_INST(ptq1_0, T1GgufPTQ1_0)
 
 #define RX_T1_MOE_DENSE_INST(TAG, IN_T, OUT_T)                                                     \
     template [[host_name("t1_moe_dense_mm64_" #TAG)]]                                              \
-    [[kernel]] void t1_moe_dense_mm<IN_T, OUT_T, 64, 32, 32, 4>(                                   \
+    [[kernel]] void t1_moe_dense_mm<IN_T, OUT_T, 64, 64, 32, 8>(                                   \
         device const IN_T*, device const IN_T*, device OUT_T*,                                     \
         constant T1MoeGatherParams&, device const uint*, uint3, uint, uint, uint);                 \
     template [[host_name("t1_moe_dense_mm32_" #TAG)]]                                              \
