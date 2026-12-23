@@ -179,3 +179,185 @@ fn lora_train_cli_split_resume_equals_contiguous_and_sidecar_policy() {
     assert!(!split_out.join(OPTIMIZER_STATE_FILE).exists(), "stale optimizer_state.safetensors was not unlinked");
     assert!(!split_out.join(TRAINER_STATE_FILE).exists(), "stale trainer_state.json was not unlinked");
 }
+
+#[test]
+fn lora_train_cli_wsp_patch_resume_parity_refusals_and_init_adapter() {
+    use rustymetal::nn::LlamaModel;
+    use rustymetal::sha256::format_hex;
+    use rustymetal::wsp::ops::{ColumnTarget, EditOp};
+    use rustymetal::wsp::WeightEditSession;
+    use rustymetal::{Device, json};
+
+    let root = TmpPath::dir("lora-train-cli-wsp-resume", "root");
+    let model_dir = root.join("model");
+    write_tiny_model(&model_dir);
+
+    let data_path = root.join("train.jsonl");
+    std::fs::write(
+        &data_path,
+        "{\"prompt\":\"ab\",\"response\":\"cd\"}\n{\"prompt\":\"ef\",\"response\":\"gh\"}\n{\"prompt\":\"ij\",\"response\":\"kl\"}\n",
+    )
+    .unwrap();
+    let ms = model_dir.to_str().unwrap();
+    let ds = data_path.to_str().unwrap();
+
+    // Generate patch A (edits.json + reformatted copy at alternate path) and patch B (different scale).
+    let make_patch = |scale: f32, out_path: &std::path::Path| -> String {
+        let mut m = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+        let mut sess = WeightEditSession::new(&m).unwrap();
+        sess.apply(
+            &mut m,
+            &EditOp::ScaleColumns { layer: 0, target: ColumnTarget::DenseMlp, cols: vec![0, 1, 2, 3], scale },
+        )
+        .unwrap();
+        std::fs::write(out_path, sess.edits_json()).unwrap();
+        format_hex(&m.wsp_patch_digest().unwrap())
+    };
+    let patch_a = root.join("patch_a.json");
+    let patch_b = root.join("patch_b.json");
+    let d_a = make_patch(0.5, &patch_a);
+    let d_b = make_patch(0.25, &patch_b);
+    let patch_a_alt = root.join("alt_patch_a.json");
+    let compact_a = json::parse(&std::fs::read_to_string(&patch_a).unwrap()).unwrap().to_json();
+    std::fs::write(&patch_a_alt, format!("\n{compact_a}\n")).unwrap();
+
+    let pa = patch_a.to_str().unwrap();
+    let pa_alt = patch_a_alt.to_str().unwrap();
+    let pb = patch_b.to_str().unwrap();
+
+    // 1. Contiguous 1x4 with --wsp-patch A
+    let cont_out = root.join("cont_wsp_4");
+    let (ok, err) = run(&[
+        "lora-train", "--cpu", "--raw", "--wsp-patch", pa, "--steps", "4", "--lr", "2e-3",
+        "--lr-schedule", "cosine", "--warmup-steps", "1", "--min-lr", "2e-4", "--rank", "2",
+        "--alpha", "4", "--dropout", "0.1", "--seed", "42", "--batch", "2", "--accum", "1",
+        "--save-trainer-state", "--data", ds, "--out", cont_out.to_str().unwrap(), ms,
+    ]);
+    assert!(ok, "contiguous --wsp-patch 1x4 failed: {err}");
+
+    // 2. Split 2x2 slice 1 with --wsp-patch A
+    let split_out = root.join("split_wsp_2x2");
+    let split_s = split_out.to_str().unwrap();
+    let (ok, err) = run(&[
+        "lora-train", "--cpu", "--raw", "--wsp-patch", pa, "--steps", "4", "--max-steps-this-run", "2",
+        "--lr", "2e-3", "--lr-schedule", "cosine", "--warmup-steps", "1", "--min-lr", "2e-4",
+        "--rank", "2", "--alpha", "4", "--dropout", "0.1", "--seed", "42", "--batch", "2",
+        "--accum", "1", "--data", ds, "--out", split_s, ms,
+    ]);
+    assert!(ok, "split --wsp-patch slice 1 failed: {err}");
+
+    let snapshot_dir = |dir: &std::path::Path| -> Vec<(&'static str, Vec<u8>)> {
+        [WEIGHTS_FILE, CONFIG_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE]
+            .into_iter()
+            .map(|f| (f, std::fs::read(dir.join(f)).unwrap()))
+            .collect()
+    };
+    let snap_before = snapshot_dir(&split_out);
+
+    // 3. Refusal: resume patched checkpoint WITHOUT --wsp-patch (--resume == --out stays untouched)
+    let (code, _, err) = run_code(&[
+        "lora-train", "--cpu", "--resume", split_s, "--max-steps-this-run", "2",
+        "--data", ds, "--out", split_s, ms,
+    ]);
+    assert_eq!(code, Some(1), "expected exit 1 when omitting --wsp-patch: {err}");
+    assert!(
+        err.contains(&format!(
+            "lora resume: wsp_patch_digest mismatch (ckpt {}, cur none); pass the matching --wsp-patch or use --init-adapter",
+            &d_a[..16]
+        )),
+        "unexpected stderr: {err}"
+    );
+    assert_eq!(snapshot_dir(&split_out), snap_before, "checkpoint dir mutated on missing --wsp-patch refusal");
+
+    // 4. Refusal: resume patched checkpoint WITH wrong --wsp-patch B (--resume == --out stays untouched)
+    let (code, _, err) = run_code(&[
+        "lora-train", "--cpu", "--resume", split_s, "--wsp-patch", pb, "--max-steps-this-run", "2",
+        "--data", ds, "--out", split_s, ms,
+    ]);
+    assert_eq!(code, Some(1), "expected exit 1 on wrong --wsp-patch: {err}");
+    assert!(
+        err.contains(&format!(
+            "lora resume: wsp_patch_digest mismatch (ckpt {} != cur {}); pass the matching --wsp-patch or use --init-adapter",
+            &d_a[..16], &d_b[..16]
+        )),
+        "unexpected stderr: {err}"
+    );
+    assert_eq!(snapshot_dir(&split_out), snap_before, "checkpoint dir mutated on wrong --wsp-patch refusal");
+
+    // 5. Split 2x2 slice 2 with matching (reformatted, alternate-path) --wsp-patch A matches 1x4 byte-for-byte
+    let (ok, err) = run(&[
+        "lora-train", "--cpu", "--resume", split_s, "--wsp-patch", pa_alt,
+        "--max-steps-this-run", "2", "--data", ds, "--out", split_s, ms,
+    ]);
+    assert!(ok, "split --wsp-patch slice 2 failed: {err}");
+    for f in [WEIGHTS_FILE, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE] {
+        assert_eq!(
+            std::fs::read(cont_out.join(f)).unwrap(),
+            std::fs::read(split_out.join(f)).unwrap(),
+            "CLI --wsp-patch 2x2 {f} differed from 1x4 contiguous"
+        );
+    }
+
+    // 6. Modern unpatched (`null`) refuses `--wsp-patch`, then legacy v1 (missing key) warns on pristine & refuses patched
+    let legacy_out = root.join("legacy_unpatched");
+    let legacy_s = legacy_out.to_str().unwrap();
+    let (ok, err) = run(&[
+        "lora-train", "--cpu", "--raw", "--steps", "4", "--max-steps-this-run", "2",
+        "--rank", "2", "--alpha", "4", "--data", ds, "--out", legacy_s, ms,
+    ]);
+    assert!(ok, "unpatched slice 1 failed: {err}");
+    let unpatched_snap = snapshot_dir(&legacy_out);
+    let (code, _, err) = run_code(&[
+        "lora-train", "--cpu", "--resume", legacy_s, "--wsp-patch", pa,
+        "--max-steps-this-run", "2", "--data", ds, "--out", legacy_s, ms,
+    ]);
+    assert_eq!(code, Some(1), "expected exit 1 on unpatched + --wsp-patch: {err}");
+    assert!(
+        err.contains(&format!(
+            "lora resume: wsp_patch_digest mismatch (ckpt none, cur {}); omit --wsp-patch or use --init-adapter",
+            &d_a[..16]
+        )),
+        "unexpected stderr: {err}"
+    );
+    assert_eq!(snapshot_dir(&legacy_out), unpatched_snap, "unpatched dir mutated on --wsp-patch refusal");
+
+    let orig_ts = std::fs::read_to_string(legacy_out.join(TRAINER_STATE_FILE)).unwrap();
+    let legacy_ts = orig_ts
+        .replace("  \"version\": 1,\n  \"wsp_patch_digest\": null\n", "  \"version\": 1\n");
+    assert!(!legacy_ts.contains("wsp_patch_digest"));
+    std::fs::write(legacy_out.join(TRAINER_STATE_FILE), legacy_ts).unwrap();
+
+    // Legacy + patched model refused
+    let (code, _, err) = run_code(&[
+        "lora-train", "--cpu", "--resume", legacy_s, "--wsp-patch", pa,
+        "--max-steps-this-run", "2", "--data", ds, "--out", legacy_s, ms,
+    ]);
+    assert_eq!(code, Some(1), "expected exit 1 on legacy + --wsp-patch: {err}");
+    assert!(
+        err.contains("lora resume: legacy checkpoint has no wsp_patch_digest; use --init-adapter with --wsp-patch"),
+        "unexpected stderr: {err}"
+    );
+
+    // Legacy + pristine model succeeds and emits one-time stderr warning
+    let (ok, _, err) = run_full(&[
+        "lora-train", "--cpu", "--resume", legacy_s, "--max-steps-this-run", "2",
+        "--data", ds, "--out", legacy_s, ms,
+    ]);
+    assert!(ok, "legacy pristine resume failed: {err}");
+    assert_eq!(
+        err.matches("warning: lora resume: legacy checkpoint has no wsp_patch_digest; prior WSP overlay cannot be verified").count(),
+        1,
+        "expected exactly one legacy warning in stderr: {err}"
+    );
+
+    // 7. --init-adapter succeeds across patches (patch A checkpoint -> patch B warm-start) and unlinks stale sidecars
+    let (ok, err) = run(&[
+        "lora-train", "--cpu", "--raw", "--init-adapter", split_s, "--wsp-patch", pb,
+        "--steps", "1", "--data", ds, "--out", split_s, ms,
+    ]);
+    assert!(ok, "--init-adapter across patches failed: {err}");
+    assert!(split_out.join(WEIGHTS_FILE).is_file());
+    assert!(split_out.join(CONFIG_FILE).is_file());
+    assert!(!split_out.join(OPTIMIZER_STATE_FILE).exists());
+    assert!(!split_out.join(TRAINER_STATE_FILE).exists());
+}

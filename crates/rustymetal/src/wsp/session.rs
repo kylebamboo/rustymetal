@@ -425,10 +425,14 @@ impl WeightEditSession {
         }
         self.applied_ops.push(op.clone());
         model.wsp_mutated = true;
-        model.wsp_patch_digest = Some(report::canonical_patch_digest(
-            &self.applied_ops,
-            self.collinearity_floor,
-        ));
+        model.wsp_patch_digest = if self.model_was_mutated_at_start {
+            None
+        } else {
+            Some(report::canonical_patch_digest(
+                &self.applied_ops,
+                self.collinearity_floor,
+            ))
+        };
         Ok(())
     }
 
@@ -601,7 +605,11 @@ impl WeightEditSession {
         }
 
         // 2. Unwind full-width `RawSliceBits` and Copy-on-Read PLE overlays.
-        self.restore_rollback_slices(model, frame)?;
+        if let Err(e) = self.restore_rollback_slices(model, frame) {
+            model.wsp_mutated = true;
+            model.wsp_patch_digest = None;
+            return Err(e);
+        }
 
         // 3. Unwind `down_exps_scale` raw bits in strict reverse (LIFO) order.
         for (layer, per_e) in scalar_restore {
@@ -634,6 +642,9 @@ impl WeightEditSession {
         if self.applied_ops.is_empty() {
             model.wsp_mutated = self.model_was_mutated_at_start;
             model.wsp_patch_digest = self.initial_wsp_patch_digest;
+        } else if self.model_was_mutated_at_start {
+            model.wsp_mutated = true;
+            model.wsp_patch_digest = None;
         } else {
             model.wsp_patch_digest = Some(report::canonical_patch_digest(
                 &self.applied_ops,

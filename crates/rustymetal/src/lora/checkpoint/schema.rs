@@ -71,6 +71,7 @@ pub struct TrainerState {
     pub adapter_config_sha256: String,
     pub optimizer_state_sha256: String,
     pub base_model_sha256: String,
+    pub wsp_patch_digest: Option<String>,
     pub tokenizer_sha256: String,
     pub model_arch_fingerprint: String,
     pub peft_type: String,
@@ -91,6 +92,55 @@ pub struct TrainerState {
     pub lr_schedule: LrScheduleState,
     pub adamw: AdamWState,
     pub params: Vec<ParamManifestEntry>,
+}
+
+pub(super) fn short16(hex: &str) -> &str {
+    &hex[..hex.len().min(16)]
+}
+
+/// Resolve a model's WSP overlay provenance `(wsp_mutated, wsp_patch_digest)` into a canonical
+/// 64-lowercase-hex digest, failing closed with `refusal_msg` on unverified `(true, None)` state.
+pub(super) fn model_wsp_patch_digest(model: &LlamaModel, refusal_msg: &str) -> Result<Option<String>> {
+    match (model.wsp_mutated, model.wsp_patch_digest) {
+        (false, None) => Ok(None),
+        (_, Some(d)) => Ok(Some(crate::sha256::format_hex(&d))),
+        (true, None) => Err(Error::InvalidArgument(refusal_msg.into())),
+    }
+}
+
+/// Verify `model`'s live WSP provenance against `trainer_state.json`'s `wsp_patch_digest`.
+/// Returns `Ok(true)` when resuming a legacy v1 checkpoint (missing key) onto a pristine model
+/// so the caller emits the one-time legacy warning upon successful resume.
+pub(super) fn verify_resume_wsp_patch_digest(
+    model: &LlamaModel,
+    ckpt_digest: Option<&str>,
+    ckpt_field_present: bool,
+) -> Result<bool> {
+    let cur_digest = model_wsp_patch_digest(
+        model,
+        "lora resume: refusing to resume onto a WSP-mutated model without a canonical wsp_patch_digest",
+    )?;
+    match (ckpt_field_present, ckpt_digest, cur_digest.as_deref()) {
+        (false, None, None) => Ok(true),
+        (false, None, Some(_)) => Err(Error::InvalidArgument(
+            "lora resume: legacy checkpoint has no wsp_patch_digest; use --init-adapter with --wsp-patch".into(),
+        )),
+        (true, None, None) => Ok(false),
+        (true, None, Some(cur)) => Err(Error::InvalidArgument(format!(
+            "lora resume: wsp_patch_digest mismatch (ckpt none, cur {}); omit --wsp-patch or use --init-adapter",
+            short16(cur)
+        ))),
+        (_, Some(ckpt), None) => Err(Error::InvalidArgument(format!(
+            "lora resume: wsp_patch_digest mismatch (ckpt {}, cur none); pass the matching --wsp-patch or use --init-adapter",
+            short16(ckpt)
+        ))),
+        (_, Some(ckpt), Some(cur)) if ckpt != cur => Err(Error::InvalidArgument(format!(
+            "lora resume: wsp_patch_digest mismatch (ckpt {} != cur {}); pass the matching --wsp-patch or use --init-adapter",
+            short16(ckpt),
+            short16(cur)
+        ))),
+        (_, Some(_), Some(_)) => Ok(false),
+    }
 }
 
 pub(crate) fn dtype_str(dt: Dtype) -> &'static str {
@@ -128,6 +178,7 @@ pub(super) fn compute_checkpoint_id(
     lr_schedule: &LrScheduleState,
     adamw: &AdamWState,
     params: &[ParamManifestEntry],
+    wsp_patch_digest: Option<&str>,
 ) -> String {
     let mut h = Sha256::new();
     h.update_len_prefixed(b"rustymetal.lora-checkpoint-id.v1");
@@ -183,6 +234,10 @@ pub(super) fn compute_checkpoint_id(
         for &d in &p.shape {
             h.update_u64_le(d as u64);
         }
+    }
+    if let Some(hex) = wsp_patch_digest {
+        h.update_len_prefixed(b"wsp_patch_digest");
+        h.update_len_prefixed(hex.as_bytes());
     }
     h.finalize_hex()
 }
@@ -348,6 +403,7 @@ impl TrainerState {
             ("tokenizer_sha256".into(), s(&self.tokenizer_sha256)),
             ("uses_external_data".into(), Json::Bool(self.uses_external_data)),
             ("version".into(), u(TRAINER_STATE_VERSION)),
+            ("wsp_patch_digest".into(), self.wsp_patch_digest.as_deref().map_or(Json::Null, s)),
         ];
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::from("{\n");
@@ -362,8 +418,13 @@ impl TrainerState {
         out
     }
 
-    /// Strict RFC 8259 deserialization: rejects any missing or unknown key at any nesting level.
+    /// Strict RFC 8259 deserialization: rejects any missing required key or unknown key at any
+    /// nesting level while accepting legacy v1 manifests that omit `wsp_patch_digest`.
     pub fn from_json(j: &Json) -> Result<Self> {
+        Self::from_json_with_presence(j).map(|(state, _)| state)
+    }
+
+    pub(super) fn from_json_with_presence(j: &Json) -> Result<(Self, bool)> {
         const TOP_KEYS: &[&str] = &[
             "accum",
             "adapter_config_sha256",
@@ -394,6 +455,7 @@ impl TrainerState {
             "uses_external_data",
             "version",
         ];
+        const OPT_TOP_KEYS: &[&str] = &["wsp_patch_digest"];
         const LR_KEYS: &[&str] = &["kind", "max_lr_bits", "min_lr_bits", "total_steps", "warmup_steps"];
         const ADAMW_KEYS: &[&str] = &[
             "b1_bits",
@@ -406,10 +468,10 @@ impl TrainerState {
         ];
         const PARAM_KEYS: &[&str] = &["dtype", "name", "saved_storage_dtype", "shape"];
 
-        let check_obj = |val: &Json, known: &[&str], pfx: &str| -> Result<()> {
+        let check_obj = |val: &Json, known: &[&str], opt: &[&str], pfx: &str| -> Result<()> {
             let obj = val.as_object().ok_or_else(|| Error::Format("trainer_state.json: expected JSON object".into()))?;
             for (k, _) in obj {
-                if !known.contains(&k.as_str()) {
+                if !known.contains(&k.as_str()) && !opt.contains(&k.as_str()) {
                     let full = if pfx.is_empty() { k.clone() } else { format!("{pfx}.{k}") };
                     return Err(Error::Format(format!("trainer_state.json: unknown field '{full}'")));
                 }
@@ -455,7 +517,7 @@ impl TrainerState {
             Ok(s)
         };
 
-        check_obj(j, TOP_KEYS, "")?;
+        check_obj(j, TOP_KEYS, OPT_TOP_KEYS, "")?;
         let fmt = req_str(j, "format")?;
         if fmt != TRAINER_STATE_FORMAT {
             return Err(Error::Format(format!(
@@ -471,9 +533,23 @@ impl TrainerState {
         if !j.get("shuffle_state").is_some_and(Json::is_null) {
             return Err(Error::Format("trainer_state.json: non-null shuffle_state is not supported".into()));
         }
+        let (wsp_patch_digest, wsp_patch_digest_present) = match j.get("wsp_patch_digest") {
+            None => (None, false),
+            Some(Json::Null) => (None, true),
+            Some(Json::String(s))
+                if s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+            {
+                (Some(s.clone()), true)
+            }
+            Some(_) => {
+                return Err(Error::Format(
+                    "trainer_state.json: field 'wsp_patch_digest' must be null or 64 lowercase hex characters".into(),
+                ));
+            }
+        };
 
         let lr_j = j.get("lr_schedule").ok_or_else(|| Error::Format("trainer_state.json: missing field 'lr_schedule'".into()))?;
-        check_obj(lr_j, LR_KEYS, "lr_schedule")?;
+        check_obj(lr_j, LR_KEYS, &[], "lr_schedule")?;
         let kind: LrScheduleKind = req_str(lr_j, "kind")?.parse().map_err(|e| Error::Format(format!("trainer_state.json: {e}")))?;
         let lr_schedule = LrScheduleState {
             kind,
@@ -486,7 +562,7 @@ impl TrainerState {
         lr_schedule.to_schedule().map_err(|e| Error::Format(format!("trainer_state.json: invalid lr_schedule: {e}")))?;
 
         let adamw_j = j.get("adamw").ok_or_else(|| Error::Format("trainer_state.json: missing field 'adamw'".into()))?;
-        check_obj(adamw_j, ADAMW_KEYS, "adamw")?;
+        check_obj(adamw_j, ADAMW_KEYS, &[], "adamw")?;
         let parse_u32_arr = |val: &Json, key: &str| -> Result<Vec<u32>> {
             let arr = val
                 .get(key)
@@ -517,7 +593,7 @@ impl TrainerState {
         let mut params = Vec::with_capacity(params_j.len());
         for (idx, pj) in params_j.iter().enumerate() {
             let pfx = format!("params[{idx}]");
-            check_obj(pj, PARAM_KEYS, &pfx)?;
+            check_obj(pj, PARAM_KEYS, &[], &pfx)?;
             let shape_j = pj
                 .get("shape")
                 .and_then(Json::as_array)
@@ -556,32 +632,36 @@ impl TrainerState {
             )));
         }
 
-        Ok(TrainerState {
-            checkpoint_id: req_sha(j, "checkpoint_id")?,
-            adapter_model_sha256: req_sha(j, "adapter_model_sha256")?,
-            adapter_config_sha256: req_sha(j, "adapter_config_sha256")?,
-            optimizer_state_sha256: req_sha(j, "optimizer_state_sha256")?,
-            base_model_sha256: req_sha(j, "base_model_sha256")?,
-            tokenizer_sha256: req_sha(j, "tokenizer_sha256")?,
-            model_arch_fingerprint: req_str(j, "model_arch_fingerprint")?,
-            peft_type,
-            peft_experts: req_bool(j, "peft_experts")?,
-            seed: req_u64(j, "seed")?,
-            dropout_bits: req_u64(j, "dropout_bits")?,
-            completed_steps: req_u32(j, "completed_steps")?,
-            dropout_step: req_u32(j, "dropout_step")?,
-            next_example_idx: req_usize(j, "next_example_idx")?,
-            dataset_len,
-            epoch: req_usize(j, "epoch")?,
-            dataset_sha256: req_sha(j, "dataset_sha256")?,
-            uses_external_data: req_bool(j, "uses_external_data")?,
-            raw_mode: req_bool(j, "raw_mode")?,
-            no_append_eos: req_bool(j, "no_append_eos")?,
-            batch,
-            accum,
-            lr_schedule,
-            adamw,
-            params,
-        })
+        Ok((
+            TrainerState {
+                checkpoint_id: req_sha(j, "checkpoint_id")?,
+                adapter_model_sha256: req_sha(j, "adapter_model_sha256")?,
+                adapter_config_sha256: req_sha(j, "adapter_config_sha256")?,
+                optimizer_state_sha256: req_sha(j, "optimizer_state_sha256")?,
+                base_model_sha256: req_sha(j, "base_model_sha256")?,
+                wsp_patch_digest,
+                tokenizer_sha256: req_sha(j, "tokenizer_sha256")?,
+                model_arch_fingerprint: req_str(j, "model_arch_fingerprint")?,
+                peft_type,
+                peft_experts: req_bool(j, "peft_experts")?,
+                seed: req_u64(j, "seed")?,
+                dropout_bits: req_u64(j, "dropout_bits")?,
+                completed_steps: req_u32(j, "completed_steps")?,
+                dropout_step: req_u32(j, "dropout_step")?,
+                next_example_idx: req_usize(j, "next_example_idx")?,
+                dataset_len,
+                epoch: req_usize(j, "epoch")?,
+                dataset_sha256: req_sha(j, "dataset_sha256")?,
+                uses_external_data: req_bool(j, "uses_external_data")?,
+                raw_mode: req_bool(j, "raw_mode")?,
+                no_append_eos: req_bool(j, "no_append_eos")?,
+                batch,
+                accum,
+                lr_schedule,
+                adamw,
+                params,
+            },
+            wsp_patch_digest_present,
+        ))
     }
 }
