@@ -69,7 +69,7 @@ fn dtype_from_name(name: &str) -> Option<Dtype> {
     }
 }
 
-fn dtype_name(dt: Dtype) -> &'static str {
+pub(crate) fn dtype_name(dt: Dtype) -> &'static str {
     match dt {
         Dtype::F32 => "F32",
         Dtype::F16 => "F16",
@@ -215,7 +215,7 @@ impl SafeTensors {
     }
 }
 
-type Header = (usize, Vec<TensorInfo>, Vec<(String, String)>);
+pub(crate) type Header = (usize, Vec<TensorInfo>, Vec<(String, String)>);
 
 /// Parse only the safetensors header of `path` using plain [`std::fs::File`] I/O (zero `mmap`,
 /// zero `unsafe`). Returns `(data_start, tensors, metadata)`.
@@ -253,7 +253,7 @@ pub(crate) fn parse_header_from_file(path: &Path) -> Result<Header> {
 
 /// Parse and validate the header of a file image (or prefix of length `<= total`). Returns (data
 /// section start, tensors in file order, metadata).
-fn parse_header(file: &[u8], total: usize) -> std::result::Result<Header, String> {
+pub(crate) fn parse_header(file: &[u8], total: usize) -> std::result::Result<Header, String> {
     let n8: [u8; 8] = file.get(..8).and_then(|b| b.try_into().ok()).ok_or("file shorter than the 8-byte header length")?;
     let n = usize::try_from(u64::from_le_bytes(n8)).map_err(|_| "header length overflows")?;
     if n > MAX_HEADER_BYTES {

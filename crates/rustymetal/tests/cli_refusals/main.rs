@@ -5,23 +5,24 @@
 //! `serve --control-vector-layer-range` without a control vector. The model paths do not exist, so an accepted combination fails later with a
 //! different (load) error.
 
-#[path = "support/tmp_path.rs"]
+#[path = "../support/tmp_path.rs"]
 mod tmp_path;
+mod lora_resume;
 
 use std::path::Path;
 use std::process::Command;
-use tmp_path::TmpPath;
+pub(crate) use tmp_path::TmpPath;
 
-const MISSING: &str = "/nonexistent/rustymetal-cli-refusals/model.gguf";
+pub(crate) const MISSING: &str = "/nonexistent/rustymetal-cli-refusals/model.gguf";
 
 /// `(success, stderr)` of `rustymetal <args>`.
-fn run(args: &[&str]) -> (bool, String) {
+pub(crate) fn run(args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_rustymetal")).args(args).output().unwrap();
     (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
 /// `(success, stdout, stderr)` of `rustymetal <args>`.
-fn run_full(args: &[&str]) -> (bool, String, String) {
+pub(crate) fn run_full(args: &[&str]) -> (bool, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_rustymetal")).args(args).output().unwrap();
     (
         out.status.success(),
@@ -30,7 +31,7 @@ fn run_full(args: &[&str]) -> (bool, String, String) {
     )
 }
 
-fn assert_refused(args: &[&str], needle: &str) {
+pub(crate) fn assert_refused(args: &[&str], needle: &str) {
     let (ok, err) = run(args);
     assert!(!ok && err.contains(needle), "{args:?}: expected a refusal containing {needle:?}, got: {err}");
 }
@@ -157,7 +158,7 @@ fn dpo_train_refuses_ref_cache_flags_with_non_dpo_or_missing_cache_path() {
 }
 
 /// Tiny 1-layer Qwen3 BF16 safetensors checkpoint (vocab 64, hidden 32) + `tokenizer.json`.
-fn write_tiny_model(model_dir: &Path) {
+pub(crate) fn write_tiny_model(model_dir: &Path) {
     use reference::rng::Rng;
     use rustymetal::{Array, Device, Dtype, safetensors};
 
@@ -450,7 +451,7 @@ fn wsp_auto_deloop_and_verify_quant_refuse_invalid_flags_before_model_load() {
     assert_refused(&["wsp", "verify-quant", "--edits", ps], "--base-bf16 is required");
 }
 
-fn run_code(args: &[&str]) -> (Option<i32>, String, String) {
+pub(crate) fn run_code(args: &[&str]) -> (Option<i32>, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_rustymetal")).args(args).output().unwrap();
     (
         out.status.code(),

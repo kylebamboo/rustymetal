@@ -32,12 +32,17 @@
 pub const WEIGHTS_FILE: &str = "adapter_model.safetensors";
 /// PEFT's config file name inside an adapter directory.
 pub const CONFIG_FILE: &str = "adapter_config.json";
+/// Trainer sidecar holding AdamW `F32` first/second moments in canonical parameter order.
+pub const OPTIMIZER_STATE_FILE: &str = "optimizer_state.safetensors";
+/// Trainer sidecar holding strict RFC 8259 resume metadata & sibling SHA-256 digests.
+pub const TRAINER_STATE_FILE: &str = "trainer_state.json";
 /// Prefix of every tensor name: `PeftModel.base_model` (a `LoraModel`) `.model` (the
 /// Hugging Face model), as PEFT's `get_peft_model_state_dict` writes it.
 pub(crate) const PEFT_PREFIX: &str = "base_model.model.";
 
 mod active;
 mod adapter;
+pub mod checkpoint;
 mod config;
 mod dora;
 mod ffn;

@@ -474,8 +474,7 @@ impl LoraAdapter {
     }
 }
 
-pub(super) fn save_ia3(adapter: &LoraAdapter, ia3_cfg: &Ia3Config, dir: &Path, unstack_peft_experts: bool) -> Result<()> {
-    std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
+pub(super) fn ia3_tensors_and_config(adapter: &LoraAdapter, ia3_cfg: &Ia3Config, unstack_peft_experts: bool) -> Result<(Vec<(String, Array)>, String)> {
     let mut owned: Vec<(String, Array)> = Vec::new();
     let mut num_experts_seen = None;
     for (i, l) in adapter.layers.iter().enumerate() {
@@ -544,6 +543,12 @@ pub(super) fn save_ia3(adapter: &LoraAdapter, ia3_cfg: &Ia3Config, dir: &Path, u
         let eval_refs: Vec<&Array> = owned.iter().map(|(_, a)| a).collect();
         crate::eval(&eval_refs)?;
     }
+    Ok((owned, cfg_text))
+}
+
+pub(super) fn save_ia3(adapter: &LoraAdapter, ia3_cfg: &Ia3Config, dir: &Path, unstack_peft_experts: bool) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
+    let (owned, cfg_text) = ia3_tensors_and_config(adapter, ia3_cfg, unstack_peft_experts)?;
     let refs: Vec<(&str, &Array)> = owned.iter().map(|(n, a)| (n.as_str(), a)).collect();
     crate::safetensors::save(dir.join(WEIGHTS_FILE), &refs, &[("format", "pt")])?;
     super::io::write_atomic_text(&dir.join(CONFIG_FILE), &cfg_text)

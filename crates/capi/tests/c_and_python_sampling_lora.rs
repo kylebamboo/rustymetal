@@ -9,9 +9,15 @@ mod common;
 mod tmp_path;
 
 use common::{compile_c, find_or_build_cdylib, write_phi4_and_lora};
+use rustymetal::dpo::chat::ChatDelimiters;
+use rustymetal::dpo::ref_cache::model_and_tokenizer_sha256;
 use rustymetal::gguf::Gguf;
-use rustymetal::lora::{LoraAdapter, LoraConfig, LoraTrainer, Targets, completion_mask};
+use rustymetal::lora::checkpoint::{TrainerCheckpointMeta, dataset_sha256};
+use rustymetal::lora::{
+    LoraAdapter, LoraConfig, LoraTrainer, OPTIMIZER_STATE_FILE, TRAINER_STATE_FILE, Targets, completion_mask,
+};
 use rustymetal::nn::LlamaModel;
+use rustymetal::optim::{LrSchedule, LrScheduleKind};
 use rustymetal::random::{DryBreakers, Key, SamplerChainParams, SamplerState, dry_breakers_from_tokenizer};
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Device, ExecMode};
@@ -120,18 +126,39 @@ fn sampled_generation_lora_and_exec_mode_match_the_rust_api() {
     // The GGUF adapter saved as a PEFT directory (its target_modules name the adapted modules).
     LoraAdapter::load_gguf(&lora_path, &with_lora).unwrap().save_peft(&peft_dir).unwrap();
 
-    // A PEFT adapter with a trained `modules_to_save` final norm: installing it replaces the
-    // model's norm weight in place, so only a real detach (restore_into) gets the base logits back.
+    // A PEFT adapter with a trained `modules_to_save` final norm AND trainer resume sidecars
+    // (`optimizer_state.safetensors` + `trainer_state.json`): installing it via C11
+    // `rx_model_lora_load` must succeed (`RX_OK`, ignoring sidecars), and detaching it must
+    // restore the base logits bit for bit.
     let m2s_dir = work.join("peft-m2s");
     let mut tr_model = load(&model_path, Device::Cpu);
     let cfg = LoraConfig { r: 2, alpha: 4.0, target_modules: Targets::Modules(vec!["o_proj".into()]), modules_to_save: vec!["norm".into()], seed: 3, ..LoraConfig::default() };
-    tr_model.adapter = Some(LoraAdapter::new(&tr_model, cfg).unwrap());
+    LoraAdapter::new(&tr_model, cfg).unwrap().install_into(&mut tr_model).unwrap();
     let toks = [1u32, 4, 7, 2, 9, 11, 3, 5];
+    let mask = completion_mask(3, toks.len());
     let mut tr = LoraTrainer::new(&tr_model, 5e-2, 0.0).unwrap();
     for _ in 0..3 {
-        tr.step(&mut tr_model, &toks, &completion_mask(3, toks.len())).unwrap();
+        tr.step(&mut tr_model, &toks, &mask).unwrap();
     }
-    tr_model.adapter.as_ref().unwrap().save(&m2s_dir).unwrap();
+    let (bm_sha, tok_sha) = model_and_tokenizer_sha256(&model_path).unwrap();
+    let ds_sha = dataset_sha256(&[(toks.to_vec(), mask)], true, false, 0, ChatDelimiters::raw());
+    let meta = TrainerCheckpointMeta {
+        base_model_sha256: bm_sha,
+        tokenizer_sha256: tok_sha,
+        dataset_sha256: ds_sha,
+        uses_external_data: false,
+        raw_mode: true,
+        no_append_eos: false,
+        peft_experts: false,
+        batch: 1,
+        accum: 1,
+        next_example_idx: 3,
+        dataset_len: 1,
+        schedule: LrSchedule::new(LrScheduleKind::Constant, 5e-2, 0.0, 0, 5).unwrap(),
+    };
+    tr.save_checkpoint(&m2s_dir, &tr_model, &meta).unwrap();
+    assert!(m2s_dir.join(OPTIMIZER_STATE_FILE).is_file());
+    assert!(m2s_dir.join(TRAINER_STATE_FILE).is_file());
     LoraAdapter::load_gguf(&lora_path, &with_lora).unwrap().install_into(&mut with_lora).unwrap();
     let lora_greedy = with_lora.generate_greedy(&PROMPT, MAX_NEW, &[], |_| {}).unwrap();
     assert_ne!(lora_greedy, greedy, "the LoRA fixture should change greedy decoding");

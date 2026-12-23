@@ -35,11 +35,10 @@ impl LoraAdapter {
         self.save_with_layout(dir.as_ref(), true)
     }
 
-    fn save_with_layout(&self, dir: &Path, unstack_peft_experts: bool) -> Result<()> {
+    pub(super) fn peft_tensors_and_config(&self, unstack_peft_experts: bool) -> Result<(Vec<(String, Array)>, String)> {
         if let Some(ia3_cfg) = &self.ia3_cfg {
-            return super::ia3::save_ia3(self, ia3_cfg, dir, unstack_peft_experts);
+            return super::ia3::ia3_tensors_and_config(self, ia3_cfg, unstack_peft_experts);
         }
-        std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
         let mut owned: Vec<(String, Array)> = vec![];
         let mut num_experts_seen = None;
         for (i, l) in self.layers.iter().enumerate() {
@@ -89,6 +88,15 @@ impl LoraAdapter {
             let eval_refs: Vec<&Array> = owned.iter().map(|(_, a)| a).collect();
             crate::eval(&eval_refs)?;
         }
+        Ok((owned, cfg_text))
+    }
+
+    fn save_with_layout(&self, dir: &Path, unstack_peft_experts: bool) -> Result<()> {
+        if let Some(ia3_cfg) = &self.ia3_cfg {
+            return super::ia3::save_ia3(self, ia3_cfg, dir, unstack_peft_experts);
+        }
+        std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
+        let (owned, cfg_text) = self.peft_tensors_and_config(unstack_peft_experts)?;
         let refs: Vec<(&str, &Array)> = owned.iter().map(|(n, a)| (n.as_str(), a)).collect();
         crate::safetensors::save(dir.join(WEIGHTS_FILE), &refs, &[("format", "pt")])?;
         write_atomic_text(&dir.join(CONFIG_FILE), &cfg_text)
@@ -190,7 +198,7 @@ impl LoraAdapter {
         Self::load_inner(dir.as_ref(), model, true)?.install_into(model)
     }
 
-    fn load_inner(dir: &Path, model: &LlamaModel, allow_saved: bool) -> Result<LoraAdapter> {
+    pub(super) fn load_inner(dir: &Path, model: &LlamaModel, allow_saved: bool) -> Result<LoraAdapter> {
         model.check_adapters_supported()?;
         if model.is_f32_residual() {
             return Err(Error::Unsupported("LoRA adapters are not supported with --f32-residual".into()));
