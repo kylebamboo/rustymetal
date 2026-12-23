@@ -44,6 +44,17 @@ sliding-window semantics. StreamingLLM's variant, which re-positions the cached 
 (rotating at read time, so sinks sit at positions 0..S-1 and window keys right after), is a different model
 and is **not** implemented.
 
+**Persisted GLM-5 DSA indexer keys (`kpool == 1` vs `kpool > 1`).** For `kpool > 1` (GLM-5.3),
+`qwen4_idx_k` / `Glm5MtpState::idx_k` stores raw projected `F32` keys and `qwen4_idx_pool` /
+`idx_pool` stores the compressed, normalized, rotated pool keys. For `kpool == 1` (GLM-5.4),
+`qwen4_idx_k` / `Glm5MtpState::idx_k` stores capacity-doubled `[B, cap, D]` pre-normalized,
+pre-rotated `F32` keys (stationary RoPE scaling only; `Scaling::Dynamic` refused) and `idx_pool` is
+always `None`. Positive `Glm5MtpState::rewind_kv` retains `[B, cap, D]` capacity and uses
+`meta.lens[m]` as the exclusive visibility/append boundary. Serving/disk persistence versions this
+layout in `model_fingerprint` with `;glm5_idx_k=rot_v1` whenever any GLM-5 main or MTP indexer has
+`kpool == 1` (leaving `kpool > 1` fingerprints unchanged) and fails closed on hydrated `kpool == 1`
+caches containing `idx_pool`.
+
 **Visible set and logical order (window mode).** `V(p) = {j ≤ p : j < S} ∪ {j ≤ p : p - j < W}`. A position
 that is both a sink and in the window is counted once. So:
 - `|V(p)| ≤ S + W`; while `p < S + W`, `V(p) = {0 ..= p}`, exactly the full model's visible set;

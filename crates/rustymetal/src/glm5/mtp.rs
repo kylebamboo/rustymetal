@@ -229,11 +229,8 @@ impl CascadeKv for Glm5MtpState {
                 self.idx_pool[m] = None;
                 self.meta.lens[m] = 0;
             } else if target < self.meta.lens[m] {
-                if let Some(ref ik) = self.idx_k[m]
-                    && let Ok(sliced) = ik.try_slice(1, 0, target)
-                {
-                    self.idx_k[m] = Some(sliced);
-                }
+                // Retain the 3-D `[B, cap, D]` buffer capacity across positive rewinds;
+                // `self.meta.lens[m] = target` is the exclusive visibility/append boundary.
                 self.idx_pool[m] = None;
                 self.meta.lens[m] = target;
             }
@@ -381,6 +378,14 @@ impl Glm5MtpBlock {
             let topk_idx = match cached_idx {
                 Some(ti) => ti,
                 None => {
+                    if indexer.kpool == 1
+                        && state_slot.as_ref().is_some_and(|(st, idx)| st.idx_pool[*idx].is_some())
+                    {
+                        return Err(Error::Format(
+                            "legacy kpool=1 MTP indexer cache contains idx_pool (expected pre-rotated idx_k without idx_pool)"
+                                .into(),
+                        ));
+                    }
                     let prev_k = state_slot
                         .as_ref()
                         .and_then(|(st, idx)| st.idx_k[*idx].as_ref());
@@ -519,198 +524,5 @@ impl Glm5MtpHead {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::deepseek2::{DeepSeek2Config, MlaQueryProj};
-    use crate::glm5::model::{Glm5DsaIndexer, Glm5Extra, Glm5IdxNorm, Glm5Layer, Glm5LayerKind, Glm5Mixer};
-    use crate::kvcache::persist::{StateReader, StateWriter};
-    use crate::nn::{Config, Embedding, Mlp, Projections};
-    use crate::{Device, ExecMode};
-
-    fn det_arr(seed: u64, shape: &[usize], scale: f32, center: f32, dev: Device) -> Array {
-        let mut s = seed;
-        let n: usize = shape.iter().product();
-        let vals: Vec<f32> = (0..n)
-            .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                let u = ((s >> 40) as f32) / ((1u64 << 24) as f32);
-                center + (2.0 * u - 1.0) * scale
-            })
-            .collect();
-        Array::from_slice(&vals, shape, dev).unwrap()
-    }
-
-    fn tiny_glm54_model(dev: Device, share_for_mtp: bool) -> LlamaModel {
-        let (vocab, d, h, d_c, d_nope, d_r, d_v, q_rank, ff) = (32, 32, 2, 16, 8, 8, 8, 16, 48);
-        let (idx_h, idx_d, idx_rd, idx_topk) = (2, 16, 8, 3);
-        let lin = |seed, out, inp| Linear::Dense { w: det_arr(seed, &[out, inp], 0.2, 0.0, dev), bias: None };
-        let norm = |seed, dim| RmsNorm { weight: det_arr(seed, &[dim], 0.1, 1.0, dev), eps: 1e-5, zc_raw: None };
-        let mk_idx = |seed: u64| Glm5DsaIndexer {
-            q_proj: lin(seed, idx_h * idx_d, q_rank),
-            k_proj: lin(seed + 1, idx_d, d),
-            k_norm: Some(Glm5IdxNorm::Layer {
-                weight: det_arr(seed + 2, &[idx_d], 0.1, 1.0, dev),
-                bias: det_arr(seed + 3, &[idx_d], 0.1, 0.05, dev),
-                eps: 1e-6,
-            }),
-            head_weights: lin(seed + 4, idx_h, d),
-            num_heads: idx_h,
-            head_dim: idx_d,
-            topk: idx_topk,
-            kpool: 1,
-            always_select_tail: false,
-            q_from_q_lora: true,
-            weights_scale: 1.0 / 64.0,
-            rope_dim: idx_rd,
-            rope_traditional: true,
-            rope_at_tail: false,
-        };
-        let mk_dsa = |seed: u64, with_idx: bool, sg: Option<usize>| Glm5DsaBlock {
-            q_proj: MlaQueryProj::LowRank {
-                q_a: lin(seed, q_rank, d),
-                q_a_norm: norm(seed + 1, q_rank),
-                q_b: lin(seed + 2, h * (d_nope + d_r), q_rank),
-            },
-            kv_a: lin(seed + 3, d_c + d_r, d),
-            kv_a_norm: norm(seed + 4, d_c),
-            w_uk: det_arr(seed + 5, &[h, d_nope, d_c], 0.2, 0.0, dev),
-            w_uv: det_arr(seed + 6, &[h, d_c, d_v], 0.2, 0.0, dev),
-            o_proj: lin(seed + 7, d, h * d_v),
-            indexer: with_idx.then(|| mk_idx(seed + 8)),
-            share_group: sg,
-        };
-        let mk_ffn = |seed: u64| {
-            FeedForward::Dense(Mlp {
-                gate_up: Projections::new(vec![lin(seed, ff, d), lin(seed + 1, ff, d)]).unwrap(),
-                down: lin(seed + 2, d, ff),
-            })
-        };
-        let mla = DeepSeek2Config {
-            q_lora_rank: Some(q_rank), kv_lora_rank: d_c, qk_nope_head_dim: d_nope, qk_rope_head_dim: d_r,
-            v_head_dim: d_v, num_heads: h, attn_scale: (1.0f32 / ((d_nope + d_r) as f32).sqrt()),
-            rope_traditional: true, mistral4: false, exact_moe_down: false,
-        };
-        let g5_cfg = Glm5Config {
-            mla, layer_types: vec![Glm5LayerKind::Dsa], hc_mult: 1, mhc_sinkhorn_iters: 1,
-            index_num_heads: idx_h, index_head_dim: idx_d, index_rope_dim: idx_rd,
-            index_rope_traditional: true, index_rope_at_tail: false, index_k_norm_eps: 1e-6,
-            index_weights_scale: 1.0 / 64.0, index_topk: idx_topk, index_kpool: 1,
-            index_kpool_always_select_tail: false, index_share_for_mtp_iteration: share_for_mtp,
-            index_share_groups: vec![Some(0)], kda_num_k_heads: 1, kda_num_v_heads: 1,
-            kda_head_k_dim: 4, kda_head_v_dim: 4, kda_conv_kernel: 2, mla_nope: false,
-        };
-        let layer0 = Glm5Layer {
-            input_norm: norm(10, d), mixer: Glm5Mixer::Dsa(Box::new(mk_dsa(20, true, Some(0)))),
-            attn_mhc: None, post_attn_norm: norm(40, d), mlp: mk_ffn(50), ffn_mhc: None,
-        };
-        // MTP block deliberately has `share_group = None` to exercise Section 1.4 (`unwrap_or(0)`).
-        let mtp_blk = Glm5MtpBlock {
-            enorm: norm(60, d), hnorm: Glm5MtpHnorm::Single(norm(61, d)), eh_proj: lin(62, d, 2 * d),
-            input_norm: norm(63, d), dsa: mk_dsa(70, true, None), post_attn_norm: norm(90, d),
-            mlp: mk_ffn(100), head_norm: None, head_proj: None,
-        };
-        let cfg = Config {
-            vocab_size: vocab, hidden_size: d, num_layers: 1, num_heads: h, num_kv_heads: 1,
-            head_dim: d_nope + d_r, intermediate_size: ff, rms_norm_eps: 1e-5, rope_theta: 10000.0,
-            rope_scaling: crate::rope::Scaling::None, tie_word_embeddings: Some(false),
-            quantization: None, moe: None, hybrid: None, language_model_prefix: false,
-            layer_attn: None, attn_temp_scale: None, sliding_window: None,
-        };
-        LlamaModel {
-            config: cfg, embed: Embedding(lin(1, vocab, d), false), layers: vec![], norm: norm(2, d),
-            lm_head: Some(lin(3, vocab, d)), device: dev, adapter: None, attn_impl: crate::AttnImpl::Exact,
-            matmul_impl: crate::MatmulImpl::Exact, exec_mode: ExecMode::Exact, install_in_progress: false,
-            steer: None, decoder_prefix: "model.".into(), lm_head_prefix: "lm_head".into(),
-            qwen4: None, llama4: None, inkling2: None, muse: None, gemma4: None, deepseek2: None,
-            glm5: Some(Box::new(Glm5Extra { config: g5_cfg, layers: vec![layer0], mtp: Some(Box::new(Glm5MtpHead { blocks: vec![mtp_blk] })) })),
-            gpt_oss: None, nanbeige: None, nemotron_h: None, nemochonk: None, media: None,
-            sampling_arch: None, source_dir: None, max_position_embeddings: None, pooling_type: None,
-            w0_identity: None, wsp_mutated: false, wsp_patch_digest: None, wsp_edit_epoch: 0,
-            f32_residual: false, checkpoint_every: 0,
-        }
-    }
-
-    #[test]
-    fn mtp_index_share_none_group_hits_cache_and_persist_roundtrip_0ulp() {
-        for dev in [Device::Cpu, Device::Gpu] {
-            let model = tiny_glm54_model(dev, true);
-            let g5 = model.glm5.as_ref().unwrap();
-            let mtp = g5.mtp.as_ref().unwrap();
-            let prompt = [1u32, 3, 5, 7, 9, 11, 13];
-
-            // 1. Prefill + populate verified MTP positions (`populate_state_only` runs indexer).
-            let mut ca = model.new_cache();
-            ca.set_mtp_capture(true);
-            let _ = model.forward(&prompt[..5], &mut ca, false).unwrap();
-            let h_seq = ca.take_mtp_hidden().unwrap();
-            let mut st = mtp.new_state(KvCacheConfig::default());
-            mtp.populate_state_only(&model, &h_seq.try_slice(1, 0, 4).unwrap(), &prompt[1..5], &mut st).unwrap();
-            assert_eq!(st.len(), 4);
-            assert!(st.idx_k[0].is_some() && st.idx_pool[0].is_none());
-
-            // 2. Direct `forward_step` with `share_group = None` and `share_for_mtp = true`:
-            //    iter 0 populates `(gid=0, iter=0)` and writes `st.idx_k[0]`;
-            //    iter 1 hits `(gid=0, iter=0)` WITHOUT re-scoring (leaving `st.idx_k[0]` ptr unchanged),
-            //    whereas `share_for_mtp = false` re-runs the indexer and updates `st.idx_k[0]`.
-            let mut st_noshare = st.clone();
-            let mut sc = DsaIndexShareCache::with_mtp_sharing(true);
-            let mut sc_no = DsaIndexShareCache::with_mtp_sharing(false);
-            let h4 = h_seq.try_slice(1, 4, 5).unwrap();
-            let (h_d0, _) = mtp.blocks[0]
-                .forward_step(&model, &g5.config, &h4, &[prompt[5]], Some((&mut st, 0)), Some((&mut sc, 0)), true)
-                .unwrap();
-            let (h_d0_no, _) = mtp.blocks[0]
-                .forward_step(&model, &g5.config, &h4, &[prompt[5]], Some((&mut st_noshare, 0)), Some((&mut sc_no, 0)), true)
-                .unwrap();
-            assert!(sc.get_for_mtp(0, 0).is_some(), "iter 0 must insert into gid=0 even when share_group is None");
-            let idx_k_after_iter0 = st.idx_k[0].as_ref().unwrap().ptr_id();
-            let idx_k_no_after_iter0 = st_noshare.idx_k[0].as_ref().unwrap().ptr_id();
-            let _ = mtp.blocks[0]
-                .forward_step(&model, &g5.config, &h_d0, &[prompt[6]], Some((&mut st, 0)), Some((&mut sc, 1)), true)
-                .unwrap();
-            let _ = mtp.blocks[0]
-                .forward_step(&model, &g5.config, &h_d0_no, &[prompt[6]], Some((&mut st_noshare, 0)), Some((&mut sc_no, 1)), true)
-                .unwrap();
-            assert_eq!(
-                st.idx_k[0].as_ref().unwrap().ptr_id(),
-                idx_k_after_iter0,
-                "iter 1 with share_for_mtp=true must hit DsaIndexShareCache and skip re-running indexer"
-            );
-            assert_ne!(
-                st_noshare.idx_k[0].as_ref().unwrap().ptr_id(),
-                idx_k_no_after_iter0,
-                "iter 1 with share_for_mtp=false must re-run indexer and advance st.idx_k"
-            );
-
-            // 3. Persist round-trip (`write_state` -> `read_state`) on BOTH `KvCache` and
-            //    `Glm5MtpState` after `kpool == 1` append + rewind produces 0-ULP identical decode!
-            st.truncate(4);
-            let mut buf = Vec::new();
-            {
-                let mut sw = StateWriter::new(&mut buf);
-                ca.write_state(&mut sw).unwrap();
-                st.write_state(&mut sw).unwrap();
-            }
-            let mut ca_rt = model.new_cache();
-            let mut sr = StateReader::new(buf.as_slice());
-            ca_rt.read_state(&mut sr, dev).unwrap();
-            let mut st_rt = Glm5MtpState::read_state(KvCacheConfig::default(), &mut sr, dev).unwrap();
-
-            let want_kv = model.forward(&prompt[5..], &mut ca, false).unwrap().to_bits().unwrap();
-            let got_kv = model.forward(&prompt[5..], &mut ca_rt, false).unwrap().to_bits().unwrap();
-            assert_eq!(got_kv, want_kv, "{dev:?}: KvCache kpool==1 persist round-trip must match 0-ULP");
-
-            let (_, want_m) = mtp.blocks[0]
-                .forward_step(&model, &g5.config, &h4, &[prompt[5]], Some((&mut st, 0)), None, true)
-                .unwrap();
-            let (_, got_m) = mtp.blocks[0]
-                .forward_step(&model, &g5.config, &h4, &[prompt[5]], Some((&mut st_rt, 0)), None, true)
-                .unwrap();
-            assert_eq!(
-                got_m.unwrap().to_bits().unwrap(),
-                want_m.unwrap().to_bits().unwrap(),
-                "{dev:?}: Glm5MtpState kpool==1 persist round-trip must match 0-ULP"
-            );
-        }
-    }
-}
+#[path = "mtp_tests.rs"]
+mod tests;

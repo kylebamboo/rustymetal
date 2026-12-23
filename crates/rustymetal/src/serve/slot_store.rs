@@ -128,8 +128,13 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
         Some(d) => format!(";wsp={}", crate::sha256::format_hex(&d)),
         None => String::new(),
     };
+    let glm5_idx_extra = if model.glm5.as_deref().is_some_and(|g| g.has_kpool1_indexer()) {
+        ";glm5_idx_k=rot_v1"
+    } else {
+        ""
+    };
     Ok(format!(
-        "v{ver};arch={};layers={};cache_layers={};hidden={};heads={};kv_heads={};head_dim={};inter={};vocab={};rope_theta={};act={};kv_quant={}{};kv_store={};kv_window={:?}{}{};adapter={};steer={}{};id={}",
+        "v{ver};arch={};layers={};cache_layers={};hidden={};heads={};kv_heads={};head_dim={};inter={};vocab={};rope_theta={};act={};kv_quant={}{};kv_store={};kv_window={:?}{}{}{};adapter={};steer={}{};id={}",
         arch.join("+"),
         c.num_layers,
         model.cache_layers(),
@@ -155,6 +160,7 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
         // only when set, so the fingerprints of every other model are unchanged
         c.sliding_window.map_or_else(String::new, |w| format!(";swa={w}")),
         g4_extra,
+        glm5_idx_extra,
         adapter,
         steer,
         wsp_extra,
@@ -302,6 +308,12 @@ pub(crate) fn decode_state<R: Read>(
     let bytes = sr.finish()?;
     if !saw_kv || cache.len() != h.tokens.len() {
         return Err(Error::Format("KV state file has no KV section matching its tokens".into()));
+    }
+    if let Some(g5) = model.glm5.as_deref() {
+        g5.validate_hydrated_idx_cache(&cache)?;
+        if let Some((MtpState::Glm5(st), _)) = mtp.as_ref() {
+            g5.validate_hydrated_mtp_state(st)?;
+        }
     }
     Ok((SavedState { tokens: h.tokens, cache, mtp }, bytes))
 }

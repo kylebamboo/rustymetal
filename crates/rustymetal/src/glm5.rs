@@ -145,7 +145,7 @@ pub fn dsa_select_topk(
     }
 
     let k_eff = top_k.min(tk);
-    scores.try_top_k(k_eff)
+    scores.try_top_k_long(k_eff)
 }
 
 /// Sparse latent attention over top-k selected indices (`topk_idx: [B, T_q, K_sel]` `U32`)

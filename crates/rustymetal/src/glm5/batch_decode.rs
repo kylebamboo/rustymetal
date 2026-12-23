@@ -213,6 +213,11 @@ fn dsa_out(
         let o_lat = match (cached_idx, &dsa.indexer) {
             (Some(topk), _) => dsa_sparse_mla(&q_lat, &active, &topk, d_c, dc.attn_scale, sl.off, true)?,
             (None, Some(idx)) => {
+                if idx.kpool == 1 && caches[s].qwen4_idx_pool[layer].is_some() {
+                    return Err(Error::Format(format!(
+                        "legacy kpool=1 indexer cache at layer {layer} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
+                    )));
+                }
                 let full = projected
                     .as_ref()
                     .ok_or_else(|| Error::Internal("DSA indexer projection missing".into()))?;

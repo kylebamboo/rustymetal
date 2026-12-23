@@ -1,14 +1,17 @@
-//! On-device QSA top-k block selection, ascending block->key expansion, and causal tail append
-//! (`Prim::QsaSelect`, `docs/FP_CONTRACT_QWEN4.md` §3.4): Metal GPU dispatch (`qsa_attention.metal`)
-//! and 0-ULP CPU reference twin.
+//! On-device block / long-row top-k selection (`Prim::QsaSelect`, `qsa_select.metal`):
+//! Metal GPU dispatch, 0-ULP CPU reference twin, and architecture-neutral [`Array::try_top_k_long`].
 
 use crate::alloc::Storage;
-use crate::array::{Array, Prim};
+use crate::array::{Array, Prim, invalid};
 use crate::layout::span;
 use crate::{Dtype, Error, Result};
 use kernels::metal::MTLSize;
 use kernels::{QsaSelectParams, THREADGROUP};
 use std::sync::Arc;
+
+/// Maximum rows per `Prim::QsaSelect` tile when `n > crate::moe::MAX_EXPERTS`, keeping
+/// global 64-bit bitonic sort scratch bounded.
+const TOPK_LONG_ROW_TILE: usize = 64;
 
 fn u32_of(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::Unsupported(format!("{what} beyond 2^32-1")))
@@ -85,6 +88,52 @@ pub(crate) fn try_qsa_select(
         .try_slice(0, bt, out_len)?
         .try_reshape(&[b, tq, max_keys])?;
     Ok((key_idx, counts))
+}
+
+impl Array {
+    /// Architecture-neutral row-wise top-`k` over the last axis (`[..., n]`, float, `1 <= k <= n`)
+    /// supporting arbitrary long rows (`n > crate::moe::MAX_EXPERTS`).
+    ///
+    /// Preserves [`Array::try_top_k`] selection order bit-for-bit (`0-ULP` GPU == CPU): subnormals
+    /// flushed, `-0 == +0`, ties to lower index, `NaN` last, output indices in ascending order.
+    /// Delegates directly to [`Array::try_top_k`] when `n <= crate::moe::MAX_EXPERTS`.
+    pub(crate) fn try_top_k_long(&self, k: usize) -> Result<Array> {
+        self.require_float("top_k_long")?;
+        let nd = self.ndim();
+        let n = if nd == 0 { 0 } else { self.shape()[nd - 1] };
+        if nd == 0 || k == 0 || k > n || u32::try_from(k).is_err() || u32::try_from(n).is_err() {
+            return Err(invalid(format!(
+                "top_k_long: k = {k} over a last axis of {n} (need 1 <= k <= n)"
+            )));
+        }
+        if n <= crate::moe::MAX_EXPERTS {
+            return self.try_top_k(k);
+        }
+        let mut out_shape = self.shape().to_vec();
+        out_shape[nd - 1] = k;
+        let rows = self.size() / n;
+        if rows == 0 {
+            return Array::from_indices(&[], &out_shape, self.device());
+        }
+        let x32 = self.try_astype(Dtype::F32)?.try_contiguous()?.try_reshape(&[rows, 1, n])?;
+        // Setting `tq = 1, r = 1, offset = n - 1` makes `nv = n`, `kb = k`, and `tail_len = 0`
+        // for every row so `Prim::QsaSelect` selects exact top-k over `0..n` in ascending order.
+        if rows <= TOPK_LONG_ROW_TILE {
+            let (key_idx, _) = try_qsa_select(&x32, n - 1, n, 1, k, k)?;
+            return key_idx.try_reshape(&out_shape);
+        }
+        let mut tiles = Vec::with_capacity(rows.div_ceil(TOPK_LONG_ROW_TILE));
+        let mut start = 0usize;
+        while start < rows {
+            let end = (start + TOPK_LONG_ROW_TILE).min(rows);
+            let tile = x32.try_slice(0, start, end)?;
+            let (ki, _) = try_qsa_select(&tile, n - 1, n, 1, k, k)?;
+            tiles.push(ki);
+            start = end;
+        }
+        let refs: Vec<&Array> = tiles.iter().collect();
+        Array::try_concatenate(&refs, 0)?.try_reshape(&out_shape)
+    }
 }
 
 /// GPU Metal encoder for [`Prim::QsaSelect`].

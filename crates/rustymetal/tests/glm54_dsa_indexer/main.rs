@@ -10,7 +10,8 @@
 //! - MTP `index_share_for_mtp_iteration` engaging when `dsa.share_group == None`, plus
 //!   `Glm5MtpState::truncate` rewind and GGUF loader validation refusals.
 
-#[path = "support/tmp_path.rs"]
+mod fixes;
+#[path = "../support/tmp_path.rs"]
 mod tmp_path;
 
 use reference::norm::layer_norm_row;

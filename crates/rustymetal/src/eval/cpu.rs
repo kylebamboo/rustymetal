@@ -369,7 +369,7 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         | Prim::KvTq4AttentionPaged { .. }
         | Prim::FastTq4FlashDecode { .. }
         | Prim::FastTq4FlashDecodePaged { .. } => crate::kvcache::run_cpu_tq4(prim, node, inputs, ins)?,
-        Prim::QsaSelect(params) => crate::qwen4::run_qsa_select_cpu(&params, inputs, ins)?,
+        Prim::QsaSelect(params) => super::qsa_select::run_cpu(&params, inputs, ins)?,
         Prim::QsaAttention { scale_bits } | Prim::FastQsaAttention { scale_bits } => {
             crate::qwen4::run_qsa_cpu(scale_bits, node, inputs, ins)?
         }

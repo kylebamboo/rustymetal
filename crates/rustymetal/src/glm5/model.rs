@@ -185,7 +185,14 @@ impl Glm5IdxNorm {
     pub fn forward_f32(&self, x: &Array) -> Result<Array> {
         let x32 = x.try_astype(Dtype::F32)?;
         match self {
-            Glm5IdxNorm::Rms(rn) => x32.try_rms_norm(&rn.weight, rn.eps),
+            Glm5IdxNorm::Rms(rn) => {
+                let w = if rn.weight.dtype() != Dtype::F32 {
+                    rn.weight.try_astype(Dtype::F32)?
+                } else {
+                    rn.weight.clone()
+                };
+                x32.try_rms_norm(&w, rn.eps)
+            }
             Glm5IdxNorm::Layer { weight, bias, eps } => {
                 let w = weight.try_astype(Dtype::F32)?;
                 let b = bias.try_astype(Dtype::F32)?;
@@ -253,6 +260,77 @@ pub struct Glm5Extra {
     pub layers: Vec<Glm5Layer>,
     /// Optional `Glm5Next` Multi-Token Prediction head (`blk.{L..L+N}.nextn`).
     pub mtp: Option<Box<super::mtp::Glm5MtpHead>>,
+}
+
+impl Glm5Extra {
+    /// Whether any main or MTP DSA indexer layer uses `kpool == 1` (pre-normalized, pre-rotated
+    /// `idx_k` cache representation without `idx_pool`).
+    pub(crate) fn has_kpool1_indexer(&self) -> bool {
+        let main_k1 = self.layers.iter().any(|l| {
+            matches!(&l.mixer, Glm5Mixer::Dsa(d) if d.indexer.as_ref().is_some_and(|i| i.kpool == 1))
+        });
+        let mtp_k1 = self.mtp.as_deref().is_some_and(|h| {
+            h.blocks.iter().any(|b| b.dsa.indexer.as_ref().is_some_and(|i| i.kpool == 1))
+        });
+        main_k1 || mtp_k1
+    }
+
+    /// Reject legacy/incompatible hydrated `kpool == 1` indexer caches (which populated `idx_pool`
+    /// alongside raw `idx_k`, or have mismatched `idx_k` rank/dims).
+    pub(crate) fn validate_hydrated_idx_cache(&self, cache: &KvCache) -> Result<()> {
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let Glm5Mixer::Dsa(d) = &layer.mixer
+                && let Some(idx) = &d.indexer
+                && idx.kpool == 1
+            {
+                if cache.qwen4_idx_pool.get(i).and_then(Option::as_ref).is_some() {
+                    return Err(Error::Format(format!(
+                        "legacy kpool=1 indexer cache at layer {i} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
+                    )));
+                }
+                if let Some(ik) = cache.qwen4_idx_k.get(i).and_then(Option::as_ref)
+                    && (ik.ndim() != 3 || ik.shape()[1] < cache.len() || ik.shape()[2] != idx.head_dim)
+                {
+                    return Err(Error::Format(format!(
+                        "kpool=1 indexer cache at layer {i} has incompatible idx_k shape {:?} for len {} and head_dim {}",
+                        ik.shape(),
+                        cache.len(),
+                        idx.head_dim
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject legacy/incompatible hydrated `kpool == 1` MTP indexer states.
+    pub(crate) fn validate_hydrated_mtp_state(&self, st: &super::mtp::Glm5MtpState) -> Result<()> {
+        let Some(head) = self.mtp.as_deref() else {
+            return Ok(());
+        };
+        for (m, blk) in head.blocks.iter().enumerate() {
+            if let Some(idx) = &blk.dsa.indexer
+                && idx.kpool == 1
+            {
+                if st.idx_pool.get(m).and_then(Option::as_ref).is_some() {
+                    return Err(Error::Format(format!(
+                        "legacy kpool=1 MTP indexer cache at block {m} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
+                    )));
+                }
+                let mlen = st.meta.lens.get(m).copied().unwrap_or(0);
+                if let Some(ik) = st.idx_k.get(m).and_then(Option::as_ref)
+                    && (ik.ndim() != 3 || ik.shape()[1] < mlen || ik.shape()[2] != idx.head_dim)
+                {
+                    return Err(Error::Format(format!(
+                        "kpool=1 MTP indexer cache at block {m} has incompatible idx_k shape {:?} for len {mlen} and head_dim {}",
+                        ik.shape(),
+                        idx.head_dim
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Glm5KdaBlock {
@@ -432,6 +510,13 @@ pub(crate) fn forward_hidden(
                         dsa_sparse_mla(&q_lat, &kv_active, &topk_idx, d_c, dc.attn_scale, offset, true)?
                     }
                     (None, Some(idx)) => {
+                        if idx.kpool == 1
+                            && cache.as_deref().is_some_and(|ca| ca.qwen4_idx_pool[i].is_some())
+                        {
+                            return Err(Error::Format(format!(
+                                "legacy kpool=1 indexer cache at layer {i} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
+                            )));
+                        }
                         let prev_k = cache.as_deref().and_then(|ca| ca.qwen4_idx_k[i].as_ref());
                         let (ti, k_all, k_pool) = idx.select_with_resid(
                             &h_in,
