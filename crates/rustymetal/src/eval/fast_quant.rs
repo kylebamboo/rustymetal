@@ -133,8 +133,18 @@ fn q6k_schedule(_n: usize, _k: usize, act: bool) -> (usize, usize) {
 }
 
 /// Schedule of the `t1_gguf_q40_{qmv,act}` kernels (lane per 32-element block; see docs/QUANT_LAYOUT.md for the sweep).
-fn q40_schedule(_n: usize, _k: usize, act: bool) -> (usize, usize) {
-    if act { (2, 4) } else { (2, 2) }
+/// Measured on M3 Ultra (`v050-perf-moe-pp512-and-q40-nr4`, cold-ring interleaved A/B on Gemma 4
+/// `lm_head` `[262144, 2816]`): `(3, 4)` (12 cols/TG, 21,846 TGs vs 65,536 for `(2, 2)`) reaches
+/// 764 GB/s F32 (543.7 us vs 593.6 us, -8.4%) and 770 GB/s BF16 (539.4 us vs 547.1 us), beating
+/// `(2, 4)`, `(4, 2)`, and `(4, 4)` with 0-ULP bit-for-bit parity and 0 register spills.
+fn q40_schedule(n: usize, _k: usize, act: bool) -> (usize, usize) {
+    if act {
+        (2, 4)
+    } else if n >= 65536 {
+        (3, 4)
+    } else {
+        (2, 2)
+    }
 }
 
 /// Try to encode `Prim::FastGgufMatmul(fmt)` with a T1 QMV (`p.m < T1_GGUF_MIN_M`) or fused
@@ -438,6 +448,18 @@ mod tests {
     use crate::{Array, Device, Dtype, GgufWeight};
     use kernels::MatmulParams;
     use reference::gguf::GgufFormat;
+
+    #[test]
+    fn q40_schedule_locks_static_rules() {
+        assert_eq!(super::q40_schedule(2112, 2816, true), (2, 4));
+        assert_eq!(super::q40_schedule(65536, 2816, true), (2, 4));
+        assert_eq!(super::q40_schedule(2816, 2816, false), (2, 2));
+        assert_eq!(super::q40_schedule(65535, 2816, false), (2, 2));
+        assert_eq!(super::q40_schedule(65536, 2816, false), (3, 4));
+        assert_eq!(super::q40_schedule(151936, 4096, false), (3, 4));
+        assert_eq!(super::q40_schedule(202048, 6656, false), (3, 4));
+        assert_eq!(super::q40_schedule(262144, 2816, false), (3, 4));
+    }
 
     #[test]
     fn q4k_schedule_locks_static_rules() {

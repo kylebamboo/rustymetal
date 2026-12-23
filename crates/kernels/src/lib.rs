@@ -189,6 +189,7 @@ const FOLD_MUTANT_SOURCES: &[&str] = &[
     "elementwise.metal",
     "sort.metal",
     "moe.metal",
+    "moe_bucket.metal",
     "gguf_moe.metal",
 ];
 
@@ -624,8 +625,13 @@ mod tests {
         }
         for &(dom, k) in &[
             (Domain::FastGguf, "t1_gguf_qmv_m1_add_q8_0_f32"),
+            (Domain::FastGguf, "t1_gguf_q40_qmv_nr3_sg4_f32"),
+            (Domain::FastGguf, "t1_gguf_q40_qmv_add_nr3_sg4_f32"),
+            (Domain::FastGguf, "t1_gguf_q40_qmv_nr4_sg4_f32"),
             (Domain::FastAttn, "t1_mla_kv_prep_f32_f32"),
             (Domain::FastMoe, "t1_moe_combine_sigmoid_add_f32_f32"),
+            (Domain::FastMoe, "t1_moe_gguf_q40_qmv_nr4_sg2_f32"),
+            (Domain::MoeAndGgufMoe, "moe_bucket_sram"),
         ] {
             assert_eq!(Domain::for_kernel(k), dom, "domain routing for {k}");
             let _ = ctx1.pipeline(k).unwrap();

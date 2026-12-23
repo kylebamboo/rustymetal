@@ -208,7 +208,7 @@ pub(crate) fn encode_gpu(
             p.max_items = max_items as u32;
             let (sc, built) = match bucket {
                 MoeBucket::Build { sc, gx, .. } => {
-                    enc.set_pipeline(&*ctx.pipeline("moe_bucket")?);
+                    enc.set_pipeline(&*ctx.pipeline(super::moe_bucket_kernel(e))?);
                     enc.set_buffer(0, ins[1].buffer(), 0);
                     enc.set_buffer(1, sc.buffer(), 0);
                     enc.set_bytes(2, &p.to_bytes());
@@ -365,7 +365,7 @@ pub(crate) fn encode_gpu(
             p.max_items = max_items as u32;
             let (sc, ind_off, gx, built) = match bucket {
                 MoeBucket::Build { sc, ind_off, gx } => {
-                    enc.set_pipeline(&*ctx.pipeline("moe_bucket")?);
+                    enc.set_pipeline(&*ctx.pipeline(super::moe_bucket_kernel(e))?);
                     enc.set_buffer(0, ins[1].buffer(), 0);
                     enc.set_buffer(1, sc.buffer(), 0);
                     enc.set_bytes(2, &p.to_bytes());

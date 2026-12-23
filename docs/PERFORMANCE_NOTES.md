@@ -216,6 +216,11 @@ They run in single-slot and batched decode. No new tok/s is recorded for the 409
 `crates/rustymetal/tests/gemma4_fast_decode.rs` and `crates/rustymetal/tests/gemma4_fast_norms.rs`. In the Q6_K tile work, `T1DeqTile<T1GgufQ6K, 64u>` halves the
 per-super-block dequant bytes of the five `BK = 64` T1 tile callers (`t1_gguf_mm64`, `t1_gguf_mm16`, `t1_gguf_mm16_sk`, `t1_gguf_mm16_act`, `t1_moe_gguf_mm64`). The two `BK = 32` callers (`t1_gguf_mm32`, `t1_moe_gguf_mm32`) use `T1DeqTile<T1GgufQ6K, 32u>` (530 -> 210 B/SB, 0 global loads on the second
 half of a `BK = 64` tile, 0-ULP identical tiles), and `t1_gguf_q6k_*` decode reports `kernelRegisterSpill = 0` under `spillcheck`.
+In `v050-perf-moe-pp512-and-q40-nr4` (no new model tok/s recorded yet; pinned by `tests/fast_t1_moe_q40_and_bucket.rs` and `spillcheck --include-gemm`):
+`t1_moe_store_tile` (`msl/fast/moe_mm_t1.metal`) caches `row_id[BM]` inside the aliased epilogue union (`Cs_sg[NSG][256] + row_id[BM]`, zero SRAM increase: `mm64` GGUF `18,944 B` / dense `10,752 B`, `mm32` `7,936 B`) and drains each `8x32` row strip with coalesced `vec4` writes when `N % 4 == 0` (scalar fallback otherwise);
+`moe_bucket_sram` (`msl/moe_bucket.metal`) moves `cnt`/`hist` into threadgroup SRAM with parallel `rx_tg_excl_scan_u32` for `E <= 512` (exact device-memory `moe_bucket` fallback for `E > 512`, 0-ULP identical `sc`);
+`t1_moe_gguf_q40_qmv` adds `nr4_sg2` (`N >= 2048 && K <= 1024`, M3 Ultra cold-ring Gemma 4 `down_exps` `[128, 2816, 704]` F32 29.1 us / 306 GB/s vs 30.7 us / 291 GB/s for `nr2_sg4`, 0-ULP identical); and
+`t1_q40_row_dot` uses exact 0-ULP `fma(float4(as_type<uchar4>(q[w] & 0xf0f0f0f0u)), 0.0625f, -8.0f)` while `q40_schedule` selects `(3, 4)` (`t1_gguf_q40_qmv[_add]_nr3_sg4`) for `N >= 65536` (Gemma 4 `lm_head` `[262144, 2816]` F32 543.7 us / 764 GB/s vs 593.6 us / 700 GB/s for `(2, 2)`, BF16 539.4 us / 770 GB/s, 0-ULP identical).
 
 ## Qwen4 prefill (Qwen3.5-35B-A3B-style hybrid), December 2026
 

@@ -240,9 +240,14 @@ the Muse 1.5 shapes (`bench_muse_decode 150 muse q4_0`, cold ring, min GPU time,
 | down 6656x19968 | 505 | 640 |
 | lm_head 202048x6656 | 651 | 775 |
 
-(+13 to +27%; the earlier prototype measured 591 / 520 / 678 / 625 / 777.) Schedules 2x4, 3x2, 4x2 and 4x1 rows x simdgroups were
-within noise or slower. The Exact tier never runs the new kernels (`tests/fast_t1_gguf.rs` checks them against it for odd and even block
-counts, every activation dtype, batches, sliced rows and the fused activation).
+(+13 to +27%; the earlier prototype measured 591 / 520 / 678 / 625 / 777.) High-nibble unpacking uses exact 0-ULP
+`fma(float4(as_type<uchar4>(q[w] & 0xf0f0f0f0u)), 0.0625f, -8.0f)` (eliminating `>> 4` + separate `- 8.0f`). For large
+outputs (`N >= 65536`, e.g. Gemma 4 `lm_head` `262144x2816`), `q40_schedule` selects `(3, 4)` (`t1_gguf_q40_qmv[_add]_nr3_sg4_<dt>`,
+12 cols/TG, cutting TGs from 65,536 to 21,846: cold-ring M3 Ultra `[262144, 2816]` 543.7 us / 764 GB/s F32 vs 593.6 us /
+700 GB/s for `(2, 2)`, and 539.4 us / 770 GB/s BF16 vs 547.1 us / 759 GB/s; 0-ULP identical to `(2, 2)` and 0 register
+spills); smaller shapes stay on `(2, 2)` and fused gate/up on `(2, 4)`. The Exact tier never runs the new kernels
+(`tests/fast_t1_gguf.rs` and `tests/fast_t1_moe_q40_and_bucket.rs` check them against it for odd and even block counts,
+every activation dtype, batches, sliced rows, `qmv_add`, and the fused activation).
 
 ## NVFP4, Q1_0, Q2_0 and PTQ1_0 (planar, no interleaving yet)
 

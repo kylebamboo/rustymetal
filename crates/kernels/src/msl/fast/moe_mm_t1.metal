@@ -2,7 +2,7 @@
 // Consumes the existing deterministic `moe_bucket` tile list (`sc`) with zero extra sorting:
 //   - `t1_moe_gguf_mm{32,64}_<fmt>_<dt>`: fused GGUF expert dequant -> padded half SRAM -> simdgroup_half8x8
 //   - `t1_moe_dense_mm{32,64}_<tag>`: dense expert weights -> padded half SRAM -> simdgroup_half8x8
-// Geometry: flat bank-conflict-free `STRIDE = BK + 8u` unioned with `Cs_sg[NSG][64]` (+ `row_base[BM]`
+// Geometry: flat bank-conflict-free `STRIDE = BK + 8u` unioned with `Cs_sg[NSG][256] + row_id[BM]` (+ `row_base[BM]`
 // outside the union): `mm64` (`BM=64, BN=64, BK=64, NSG=8` GGUF `18,944 B` / `BM=64, BN=64, BK=32, NSG=8`
 // dense `10,752 B`, 256 threads) and `mm32` (`BM=32, BN=64, BK=32, NSG=4`, `7,936 B`, 128 threads).
 
@@ -55,30 +55,43 @@ static inline void t1_moe_fill_nan(
     }
 }
 
-template <typename OutT>
+// Drain one `8 x STRIP_N` staged row-strip (`Cs_sg[sg_id]`) to `Y` using SRAM-cached `row_id[BM]`
+// and coalesced `vec<OutT, 4>` writes whenever `n_total % 4 == 0` (scalar fallback otherwise).
+template <typename OutT, uint STRIP_N>
 static inline void t1_moe_store_tile(
-    simdgroup_float8x8 acc,
     device OutT* Y,
-    device const uint* rows,
+    threadgroup const uint* row_id,
     uint tile_r,
     uint tile_n,
     uint len,
     uint n_total,
-    threadgroup float* cs,
+    threadgroup const float* cs,
     uint lane
 ) {
-    simdgroup_store(acc, cs, 8);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    _Pragma("unroll") for (uint idx = lane; idx < 64u; idx += 32u) {
-        const uint lr = idx >> 3;
-        const uint lc = idx & 7u;
-        const uint r = tile_r + lr;
-        const uint gn = tile_n + lc;
-        if (r < len && gn < n_total) {
-            Y[ulong(rows[r]) * n_total + gn] = t1_from_f32<OutT>(cs[idx]);
+    constexpr uint STRIP_N4 = STRIP_N >> 2;
+    static_assert(STRIP_N == 32u && STRIP_N4 == 8u, "t1_moe_store_tile: expected 32 cols");
+    if ((n_total & 3u) == 0u) {
+        _Pragma("unroll") for (uint vidx = lane; vidx < 8u * STRIP_N4; vidx += 32u) {
+            const uint lr = vidx >> 3;
+            const uint lc = (vidx & 7u) << 2;
+            const uint r = tile_r + lr;
+            const uint gn = tile_n + lc;
+            if (r < len && gn < n_total) {
+                const float4 fv = *reinterpret_cast<threadgroup const float4*>(cs + lr * STRIP_N + lc);
+                *reinterpret_cast<device vec<OutT, 4>*>(Y + ulong(row_id[r]) * n_total + gn) = vec<OutT, 4>(fv);
+            }
+        }
+    } else {
+        for (uint idx = lane; idx < 8u * STRIP_N; idx += 32u) {
+            const uint lr = idx >> 5;
+            const uint lc = idx & 31u;
+            const uint r = tile_r + lr;
+            const uint gn = tile_n + lc;
+            if (r < len && gn < n_total) {
+                Y[ulong(row_id[r]) * n_total + gn] = t1_from_f32<OutT>(cs[idx]);
+            }
         }
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
@@ -196,7 +209,10 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
             alignas(16) half As[BM][STRIDE];
             alignas(16) half Bs[BN][STRIDE];
         } ab;
-        alignas(16) float Cs_sg[NSG][64];
+        struct {
+            alignas(16) float Cs_sg[NSG][8u * TN * 8u];
+            uint row_id[BM];
+        } epi;
     } smem;
     threadgroup long row_base[BM];
 
@@ -275,13 +291,23 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
         threadgroup_barrier(mem_flags::mem_threadgroup); // finish reading As & Bs before next K-tile or aliased Cs_sg
     }
 
-    _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
-        const uint tile_r = sg_m + i * 8u;
-        if (tile_r >= len) break;
-        _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-            const uint tile_n = n0 + sg_n + j * 8u;
-            if (tile_n >= P.n) break;
-            t1_moe_store_tile<T>(acc[i][j], Y, rows, tile_r, tile_n, len, P.n, &smem.Cs_sg[sg_id][0], lane);
+    if (tid < len) smem.epi.row_id[tid] = rows[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup); // epi.row_id ready
+
+    const uint tile_n = n0 + sg_n;
+    if (tile_n < P.n) {
+        _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
+            const uint tile_r = sg_m + i * 8u;
+            if (tile_r >= len) break;
+            _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
+                simdgroup_store(acc[i][j], &smem.epi.Cs_sg[sg_id][j * 8u], TN * 8u);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            t1_moe_store_tile<T, TN * 8u>(
+                Y, smem.epi.row_id, tile_r, tile_n, len, P.n, &smem.epi.Cs_sg[sg_id][0], lane);
+            if (i + 1u < TM) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 }
@@ -326,7 +352,10 @@ template <typename InT, typename OutT, uint BM, uint BN, uint BK, uint NSG>
             alignas(16) half As[BM][STRIDE];
             alignas(16) half Bs[BN][STRIDE];
         } ab;
-        alignas(16) float Cs_sg[NSG][64];
+        struct {
+            alignas(16) float Cs_sg[NSG][8u * TN * 8u];
+            uint row_id[BM];
+        } epi;
     } smem;
     threadgroup long row_base[BM];
 
@@ -427,13 +456,23 @@ template <typename InT, typename OutT, uint BM, uint BN, uint BK, uint NSG>
         threadgroup_barrier(mem_flags::mem_threadgroup); // finish reading As & Bs before next K-tile or aliased Cs_sg
     }
 
-    _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
-        const uint tile_r = sg_m + i * 8u;
-        if (tile_r >= len) break;
-        _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-            const uint tile_n = n0 + sg_n + j * 8u;
-            if (tile_n >= P.n) break;
-            t1_moe_store_tile<OutT>(acc[i][j], Y, rows, tile_r, tile_n, len, P.n, &smem.Cs_sg[sg_id][0], lane);
+    if (tid < len) smem.epi.row_id[tid] = rows[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup); // epi.row_id ready
+
+    const uint tile_n = n0 + sg_n;
+    if (tile_n < P.n) {
+        _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
+            const uint tile_r = sg_m + i * 8u;
+            if (tile_r >= len) break;
+            _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
+                simdgroup_store(acc[i][j], &smem.epi.Cs_sg[sg_id][j * 8u], TN * 8u);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            t1_moe_store_tile<OutT, TN * 8u>(
+                Y, smem.epi.row_id, tile_r, tile_n, len, P.n, &smem.epi.Cs_sg[sg_id][0], lane);
+            if (i + 1u < TM) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 }
