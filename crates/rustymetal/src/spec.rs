@@ -51,6 +51,7 @@ pub struct DraftModelProposer<'a> {
 
 impl<'a> DraftModelProposer<'a> {
     pub fn new(model: &'a LlamaModel, kv_cfg: KvCacheConfig) -> Result<Self> {
+        crate::kvcache::reject_tq4_draft_or_mtp(&kv_cfg)?;
         let cache = model.new_cache_with(kv_cfg)?;
         Ok(DraftModelProposer { model, cache, base_len: 0, last_drafted: 0 })
     }
@@ -398,6 +399,7 @@ pub fn generate_speculative_chain(
     mut on_token: impl FnMut(u32),
 ) -> Result<(Vec<u32>, SpecStats)> {
     params.validate().map_err(Error::InvalidArgument)?;
+    crate::kvcache::reject_tq4_draft_or_mtp(&draft_kv)?;
     let step_key = |s: usize| -> Result<Key> {
         let s = u32::try_from(s).map_err(|_| Error::Unsupported("more than 2^32 sampled tokens".into()))?;
         Ok(key.fold_in(s))

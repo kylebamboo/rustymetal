@@ -28,12 +28,13 @@
 //!   spaced calls (default 8) run with the per-kernel profile, which splits their GPU time into
 //!   attention and the rest (profiled calls run slower: one command buffer per dispatch).
 
-use rustymetal::kvcache::{KvCacheConfig, KvQuant, KvUse};
+use rustymetal::kvcache::{KvCacheConfig, KvUse};
 use rustymetal::nn::LlamaModel;
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{AttnImpl, Device, Error, Result, alloc};
 use std::time::Instant;
 
+#[derive(Copy, Clone)]
 struct Mode {
     kv: KvCacheConfig,
     attn: AttnImpl,
@@ -65,7 +66,8 @@ usage:
 flags:
   --attn exact|flash      Attention kernel (default: exact)
   --matmul exact|split-k  Dense matmul kernel (default: exact)
-  --quant q8|q4           Group-64 affine KV quantisation (default: none)
+  --quant none|q8|q4|tq4|tq-k8v4  KV quantisation (default: none; alias --kv-quant)
+  --[no-]kv-tq4-protect-boundaries  Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)
   --window N              Sliding-window ring KV capacity >= 1
   --sinks S               Pinned attention sink tokens >= 0 (requires --window)
   --chunk N               Prefill chunk size >= 1 (default: unchunked; 512 if windowed)
@@ -81,6 +83,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let mut mode = Mode { kv: KvCacheConfig::default(), attn: AttnImpl::Exact, matmul: rustymetal::MatmulImpl::Exact, exec_mode: rustymetal::ExecMode::Fast, yarn: None, f32_residual: false };
+    let mut tq4_protect_explicit = false;
     let (mut depth, mut save, mut no_cpu, mut yarn_orig, mut prompt_only) = (0.1f64, None::<String>, false, 32768u64, false);
     let mut pos = vec![];
     let mut it = args.iter();
@@ -91,13 +94,14 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--window" => mode.kv.window = Some(num(val())),
             "--sinks" => mode.kv.sinks = num(val()),
             "--chunk" => mode.kv.prefill_chunk = Some(num(val())),
-            "--quant" => {
-                mode.kv.quant = match val().as_str() {
-                    "q8" => Some(KvQuant::Q8),
-                    "q4" => Some(KvQuant::Q4),
-                    _ => usage(),
-                }
+            "--quant" | "--kv-quant" => {
+                let v = val();
+                mode.kv.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| {
+                    eprintln!("{a}: {e}");
+                    std::process::exit(2)
+                });
             }
+            flag if rustymetal::offload::cli::parse_kv_flag(flag, &mut mode.kv, &mut tq4_protect_explicit) => {}
             "--attn" => mode.attn = val().parse()?,
             "--matmul" => mode.matmul = val().parse()?,
             "--yarn" => mode.yarn = Some((val().parse().unwrap_or_else(|_| usage()), 0)),
@@ -111,6 +115,10 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             _ if a.starts_with("--") => usage(),
             _ => pos.push(a.clone()),
         }
+    }
+    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&mode.kv, tq4_protect_explicit) {
+        eprintln!("{msg}");
+        std::process::exit(2);
     }
     if let Some(y) = &mut mode.yarn {
         y.1 = yarn_orig;
@@ -247,17 +255,19 @@ fn measure(m: &LlamaModel, prompt: &[u32], steps: usize, stop: &[u32], mode: &Mo
 
 fn bench(path: &str, ctx: usize, steps: usize, mode: &Mode) -> Result<()> {
     let (_, m) = load(path, Device::Gpu, mode)?;
+    let mode = Mode { kv: rustymetal::kvcache::resolve_kv_config_with_notice(&m, mode.kv), ..*mode };
     let prompt: Vec<u32> = (0..ctx as u32).map(|i| 1000 + (i.wrapping_mul(7919)) % 50000).collect();
-    measure(&m, &prompt, steps.max(3), &[], mode)?;
+    measure(&m, &prompt, steps.max(3), &[], &mode)?;
     Ok(())
 }
 
 fn profile(path: &str, ctx: usize, chunk: usize, samples: usize, mode: &Mode) -> Result<()> {
     let (_, m) = load(path, Device::Gpu, mode)?;
+    let mode = Mode { kv: rustymetal::kvcache::resolve_kv_config_with_notice(&m, mode.kv), ..*mode };
     // the calls are `chunk` tokens each: estimate the cache as a chunked prefill
-    let chunked = Mode { kv: KvCacheConfig { prefill_chunk: Some(chunk.max(1)), ..mode.kv }, attn: mode.attn, matmul: mode.matmul, exec_mode: mode.exec_mode, yarn: mode.yarn, f32_residual: mode.f32_residual };
+    let chunked = Mode { kv: KvCacheConfig { prefill_chunk: Some(chunk.max(1)), ..mode.kv }, ..mode };
     check(&m, ctx, 0, &chunked)?;
-    warm_up(&m, mode)?;
+    warm_up(&m, &mode)?;
     let mut cache = m.new_cache_with(mode.kv)?;
     let prompt: Vec<u32> = (0..ctx as u32).map(|i| 1000 + (i.wrapping_mul(7919)) % 50000).collect();
     let chunk = chunk.max(1);
@@ -287,7 +297,7 @@ fn profile(path: &str, ctx: usize, chunk: usize, samples: usize, mode: &Mode) ->
         println!("{line}");
     }
     let secs = t0.elapsed().as_secs_f64();
-    println!("prefill {ctx} tokens in calls of {chunk} [{}]: {secs:.0} s ({:.0} tok/s, profiled calls included)", describe(mode), ctx as f64 / secs);
+    println!("prefill {ctx} tokens in calls of {chunk} [{}]: {secs:.0} s ({:.0} tok/s, profiled calls included)", describe(&mode), ctx as f64 / secs);
     Ok(())
 }
 
@@ -331,6 +341,7 @@ fn needle(path: &str, hay: &str, tokens: usize, depth: f64, save: Option<&str>, 
         return Ok(());
     }
     let (tok, m) = load(path, Device::Gpu, mode)?;
+    let mode = Mode { kv: rustymetal::kvcache::resolve_kv_config_with_notice(&m, mode.kv), ..*mode };
     let hay = std::fs::read_to_string(hay).map_err(|e| Error::Io(format!("{hay}: {e}")))?;
     let prompt = needle_prompt(&tok, &hay, tokens, depth)?;
     if let Some(f) = save {
@@ -340,13 +351,13 @@ fn needle(path: &str, hay: &str, tokens: usize, depth: f64, save: Option<&str>, 
     let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_to_id(s)).collect();
     let t = Instant::now();
     // 24 tokens at most: the prompt's next token and 23 decode steps
-    let out = measure(&m, &ids, 23, &stop, mode)?;
+    let out = measure(&m, &ids, 23, &stop, &mode)?;
     let answer = tok.decode(&out, true)?;
     let found = answer.contains("amber-falcon-7319");
     println!(
         "needle {} tokens (depth {depth}) [{}]: {:?} -> {} ({:.1} s)",
         ids.len(),
-        describe(mode),
+        describe(&mode),
         answer.trim(),
         if found { "FOUND" } else { "MISSED" },
         t.elapsed().as_secs_f64()
@@ -380,15 +391,16 @@ fn argmax(bits: &[u32]) -> u32 {
 
 fn exact(path: &str, text: &str, tokens: usize, steps: usize, cpu: bool, mode: &Mode) -> Result<()> {
     let (tok, gpu) = load(path, Device::Gpu, mode)?;
+    let mode = Mode { kv: rustymetal::kvcache::resolve_kv_config_with_notice(&gpu, mode.kv), ..*mode };
     let text = std::fs::read_to_string(text).map_err(|e| Error::Io(format!("{text}: {e}")))?;
     let ids = tok.encode_with(&text, false, false)?;
     let prompt = &ids[..tokens.min(ids.len())];
-    check(&gpu, prompt.len(), steps + 1, mode)?;
+    check(&gpu, prompt.len(), steps + 1, &mode)?;
     let t = Instant::now();
     let (g_rows, g_toks) = run(&gpu, mode.kv, prompt, steps)?;
     let gpu_s = t.elapsed().as_secs_f64();
     let hashes: Vec<String> = g_rows.iter().map(|r| format!("{:016x}", fnv(r))).collect();
-    println!("exact {} tokens + {steps} steps [{}]: GPU {gpu_s:.1} s, tokens {g_toks:?}, logits fnv {hashes:?}", prompt.len(), describe(mode));
+    println!("exact {} tokens + {steps} steps [{}]: GPU {gpu_s:.1} s, tokens {g_toks:?}, logits fnv {hashes:?}", prompt.len(), describe(&mode));
     // cached decode == fresh prefill (a new cache, the prompt plus the generated tokens at once)
     let mut fresh_ok = true;
     for k in 1..=steps {
@@ -402,7 +414,7 @@ fn exact(path: &str, text: &str, tokens: usize, steps: usize, cpu: bool, mode: &
     }
     drop(gpu);
     if cpu {
-        let (_, cpu_m) = load(path, Device::Cpu, mode)?;
+        let (_, cpu_m) = load(path, Device::Cpu, &mode)?;
         let t = Instant::now();
         let (c_rows, c_toks) = run(&cpu_m, mode.kv, prompt, steps)?;
         let same = c_rows == g_rows && c_toks == g_toks;

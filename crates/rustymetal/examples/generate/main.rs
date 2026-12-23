@@ -75,6 +75,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if parsed.low_mem {
         rustymetal::offload::cli::apply_low_mem_generate(&model, &mut parsed.kv, &mut parsed.attn);
     }
+    parsed.kv = rustymetal::kvcache::resolve_kv_config_with_notice(&model, parsed.kv);
     let resolved_attn = parsed.attn.unwrap_or(rustymetal::AttnImpl::Exact);
     model.attn_impl = resolved_attn;
     model.matmul_impl = parsed.matmul;
@@ -197,7 +198,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         dm.attn_impl = resolved_attn;
         dm.matmul_impl = parsed.matmul;
         dm.exec_mode = model.exec_mode;
-        rustymetal::serve::check_draft_arch(&model, &dm, parsed.kv)?;
+        rustymetal::serve::check_draft_arch(&model, &dm, parsed.kv.for_draft())?;
         Some(dm)
     } else {
         None
@@ -230,7 +231,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     };
     let (out, mtp_acc, mtp_prop, spec_label) = if let Some(ref dm) = draft_model {
         let (toks, stats) = rustymetal::spec::generate_speculative_chain(
-            &model, &mut cache, dm, parsed.kv, &ids, parsed.max_new, &stop,
+            &model, &mut cache, dm, parsed.kv.for_draft(), &ids, parsed.max_new, &stop,
             &parsed.params, &mut sampler_state, Key::new(parsed.seed), parsed.draft_k, &mut on_tok,
         )?;
         (toks, stats.total_accepted, stats.total_drafted, "Spec")
@@ -240,7 +241,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             model.mtp_head(),
         ) {
             (Some(k), Some(mtp)) => {
-                let mut mtp_state = mtp.new_state(parsed.kv);
+                let mut mtp_state = mtp.new_state(parsed.kv.for_draft())?;
                 let (toks, acc, prop) = mtp.generate_with_sampler_min_accept_in(
                     &model, &mut cache, &mut mtp_state, &ids, parsed.max_new, &stop,
                     &parsed.params, &mut sampler_state, Key::new(parsed.seed), k, parsed.mtp_min_accept, &mut on_tok,

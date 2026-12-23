@@ -67,11 +67,12 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
     }
 
     let mut base = ModelEntryConfig::from_serve("", None, ServeConfig::default());
+    let mut base_tq4_protect = false;
     if let Some(defs) = root.get("defaults").filter(|v| !v.is_null()) {
         if defs.get("mmproj").is_some_and(|v| !v.is_null()) {
             return Err(Error::InvalidArgument("\"mmproj\" is a per-model field: set it on each model, not under \"defaults\"".into()));
         }
-        apply_model_fields(&mut base, defs)?;
+        apply_model_fields(&mut base, defs, &mut base_tq4_protect)?;
     }
 
     let arr = root
@@ -86,7 +87,9 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
     let mut seen = std::collections::HashSet::new();
     for (idx, item) in arr.iter().enumerate() {
         let mut entry = base.clone();
-        apply_model_fields(&mut entry, item)?;
+        let mut tq4_protect_explicit = base_tq4_protect;
+        apply_model_fields(&mut entry, item, &mut tq4_protect_explicit)?;
+        crate::kvcache::validate_tq4_protect_flag(tq4_protect_explicit, entry.serve.kv_config.quant)?;
         let own_limits = ["image_min_tokens", "image_max_tokens"].iter().any(|k| item.get(k).is_some_and(|v| !v.is_null()));
         let path_str = opt_str(item, "path")?.ok_or_else(|| {
             Error::InvalidArgument(format!("models[{idx}] is missing required string \"path\""))
@@ -160,6 +163,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--image-max-tokens" => "image_max_tokens",
         "--kv-dtype" => "kv_dtype",
         "--kv-quant" => "kv_quant",
+        "--kv-tq4-protect-boundaries" | "--no-kv-tq4-protect-boundaries" => "kv_tq4_protect_boundaries",
         "--kv-window" => "kv_window",
         "--kv-sinks" => "kv_sinks",
         "--attn" => "attn",
@@ -238,7 +242,7 @@ fn default_alias_from_path(path: &Path) -> String {
     }
 }
 
-fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json) -> Result<()> {
+fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_explicit: &mut bool) -> Result<()> {
     if let Some(v) = opt_usize(obj, "slots")? {
         entry.serve.slots = v;
     }
@@ -331,6 +335,10 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json) -> Result<()> {
     }
     if let Some(v) = opt_str(obj, "kv_quant")? {
         entry.serve.kv_config.quant = crate::kvcache::parse_kv_quant(&v)?;
+    }
+    if let Some(v) = opt_bool(obj, "kv_tq4_protect_boundaries")? {
+        entry.serve.kv_config.tq4_protect_boundaries = v;
+        *tq4_protect_explicit = true;
     }
     if let Some(v) = opt_usize(obj, "kv_window")? {
         entry.serve.kv_config.window = Some(v);

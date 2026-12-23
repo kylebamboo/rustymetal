@@ -250,3 +250,136 @@ impl Drop for DiskPromptCache {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kvcache::{ERR_DRAFT_MTP_TQ4, KvQuant};
+    use crate::nn::{Config, Weights};
+    use crate::serve::slot_store::model_fingerprint;
+    use crate::serve::spec::SlotDraftState;
+    use crate::{Device, Dtype, Error};
+    use std::collections::HashMap;
+
+    fn tiny_gqa_model_64() -> LlamaModel {
+        let j = crate::json::parse(
+            r#"{
+                "architectures": ["Qwen3ForCausalLM"],
+                "model_type": "qwen3",
+                "hidden_size": 128,
+                "num_hidden_layers": 3,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "intermediate_size": 64,
+                "vocab_size": 32,
+                "rms_norm_eps": 1e-6,
+                "tie_word_embeddings": false,
+                "rope_theta": 10000.0
+            }"#,
+        )
+        .unwrap();
+        let cfg = Config::from_json(&j).unwrap();
+        let dev = Device::Cpu;
+        let mut arrays = HashMap::new();
+        let mut put = |name: &str, shape: &[usize], val: f32| {
+            let n: usize = shape.iter().product();
+            let a = Array::from_slice(&vec![val; n], shape, dev).unwrap().try_astype(Dtype::BF16).unwrap();
+            arrays.insert(name.to_string(), a);
+        };
+        put("model.embed_tokens.weight", &[32, 128], 0.02);
+        put("model.norm.weight", &[128], 1.0);
+        put("lm_head.weight", &[32, 128], 0.02);
+        for i in 0..3 {
+            let p = format!("model.layers.{i}");
+            put(&format!("{p}.input_layernorm.weight"), &[128], 1.0);
+            put(&format!("{p}.self_attn.q_proj.weight"), &[128, 128], 0.02);
+            put(&format!("{p}.self_attn.k_proj.weight"), &[128, 128], 0.02);
+            put(&format!("{p}.self_attn.v_proj.weight"), &[128, 128], 0.02);
+            put(&format!("{p}.self_attn.o_proj.weight"), &[128, 128], 0.02);
+            put(&format!("{p}.self_attn.q_norm.weight"), &[64], 1.0);
+            put(&format!("{p}.self_attn.k_norm.weight"), &[64], 1.0);
+            put(&format!("{p}.post_attention_layernorm.weight"), &[128], 1.0);
+            put(&format!("{p}.mlp.gate_proj.weight"), &[64, 128], 0.02);
+            put(&format!("{p}.mlp.up_proj.weight"), &[64, 128], 0.02);
+            put(&format!("{p}.mlp.down_proj.weight"), &[128, 64], 0.02);
+        }
+        LlamaModel::from_weights(cfg, &Weights::from_parts(arrays, HashMap::new()), dev).unwrap()
+    }
+
+    #[test]
+    fn tq4_and_legacy_fingerprints_disk_cache_and_internal_guards() {
+        let m = tiny_gqa_model_64();
+
+        // 1. Legacy fingerprints (none, q8, q4) stay byte-identical (v1, no tq4_protect/tq4_schema)
+        for (q, want_q) in [(None, "kv_quant=none;kv_store="), (Some(KvQuant::Q8), "kv_quant=q8g64;kv_store="), (Some(KvQuant::Q4), "kv_quant=q4g64;kv_store=")] {
+            let a = KvCacheConfig { quant: q, tq4_protect_boundaries: true, ..Default::default() };
+            let b = KvCacheConfig { quant: q, tq4_protect_boundaries: false, ..Default::default() };
+            let fa = model_fingerprint(&m, &a, "m1").unwrap();
+            let fb = model_fingerprint(&m, &b, "m1").unwrap();
+            assert_eq!(fa, fb, "legacy fingerprint must ignore tq4_protect_boundaries");
+            assert!(fa.starts_with("v1;"), "{fa}");
+            assert!(fa.contains(want_q), "{fa}");
+            assert!(!fa.contains("tq4_protect") && !fa.contains("tq4_schema"), "{fa}");
+        }
+
+        // 2. TQ4 / TqK8V4 append `;tq4_protect={0|1};tq4_schema=tq4_v1` and use v2
+        let tq4_p1 = KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() };
+        let tq4_p0 = KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: false, ..Default::default() };
+        let k8v4_p1 = KvCacheConfig { quant: Some(KvQuant::TqK8V4), tq4_protect_boundaries: true, ..Default::default() };
+        let fp_p1 = model_fingerprint(&m, &tq4_p1, "m1").unwrap();
+        let fp_p0 = model_fingerprint(&m, &tq4_p0, "m1").unwrap();
+        let fp_k8 = model_fingerprint(&m, &k8v4_p1, "m1").unwrap();
+        assert!(fp_p1.starts_with("v2;") && fp_p1.contains(";kv_quant=tq4;tq4_protect=1;tq4_schema=tq4_v1;"), "{fp_p1}");
+        assert!(fp_p0.starts_with("v2;") && fp_p0.contains(";kv_quant=tq4;tq4_protect=0;tq4_schema=tq4_v1;"), "{fp_p0}");
+        assert!(fp_k8.starts_with("v2;") && fp_k8.contains(";kv_quant=tq-k8v4;tq4_protect=1;tq4_schema=tq4_v1;"), "{fp_k8}");
+
+        // 3. Internal fail-closed guards: SlotDraftState::new & MtpState::read_state refuse TQ4/TqK8V4 verbatim
+        for cfg in [tq4_p1, k8v4_p1] {
+            let err = SlotDraftState::new(&m, cfg).err().unwrap();
+            assert!(matches!(err, Error::InvalidArgument(ref s) if s == ERR_DRAFT_MTP_TQ4), "{err:?}");
+            let mut sr = crate::kvcache::persist::StateReader::new(&[][..]);
+            let err = MtpState::read_state("mtp", cfg, &mut sr, Device::Cpu).err().unwrap();
+            assert!(matches!(err, Error::InvalidArgument(ref s) if s == ERR_DRAFT_MTP_TQ4), "{err:?}");
+        }
+        assert!(SlotDraftState::new(&m, tq4_p1.for_draft()).is_ok());
+
+        // 4. DiskPromptCache isolates legacy v1, TQ4 protect=1, and TQ4 protect=0 in the same dir
+        let dir = crate::tmp_path::TmpPath::dir("rustymetal_tq4_disk", "iso");
+        let legacy_cfg = KvCacheConfig::default();
+        let fp_legacy = model_fingerprint(&m, &legacy_cfg, "m1").unwrap();
+        let toks = vec![1u32, 2, 3, 4];
+
+        let mut c_leg = m.new_cache_with(legacy_cfg).unwrap();
+        let _ = m.forward(&toks, &mut c_leg, true).unwrap();
+        crate::eval(&c_leg.arrays()).unwrap();
+        let pfx_leg = c_leg.export_shared_prefix().unwrap();
+        {
+            let mut dc = DiskPromptCache::open(dir.as_ref(), 0, 2, fp_legacy.clone()).unwrap();
+            dc.drain_spills(&m, legacy_cfg, vec![(toks.clone(), pfx_leg, None)]);
+        }
+
+        let mut c_tq4 = m.new_cache_with(tq4_p1).unwrap();
+        let _ = m.forward(&toks, &mut c_tq4, true).unwrap();
+        crate::eval(&c_tq4.arrays()).unwrap();
+        let pfx_tq4 = c_tq4.export_shared_prefix().unwrap();
+        {
+            let mut dc = DiskPromptCache::open(dir.as_ref(), 0, 2, fp_p1.clone()).unwrap();
+            assert_eq!(dc.index.len(), 0, "legacy v1 file must not match TQ4 fingerprint");
+            dc.drain_spills(&m, tq4_p1, vec![(toks.clone(), pfx_tq4, None)]);
+        }
+
+        let mut dc_leg = DiskPromptCache::open(dir.as_ref(), 0, 2, fp_legacy).unwrap();
+        assert_eq!(dc_leg.index.len(), 1);
+        let mut dc_p1 = DiskPromptCache::open(dir.as_ref(), 0, 2, fp_p1).unwrap();
+        assert_eq!(dc_p1.index.len(), 1);
+        let dc_p0 = DiskPromptCache::open(dir.as_ref(), 0, 2, fp_p0).unwrap();
+        assert_eq!(dc_p0.index.len(), 0, "protect=0 must not match protect=1 or legacy");
+
+        // Promote both legacy v1 and TQ4 v2 entries cleanly from the shared directory
+        let mut r_leg = RadixPrefixCache::new(1);
+        assert_eq!(dc_leg.promote(&m, legacy_cfg, None, &mut r_leg, &[1, 2, 3, 4, 5], 4, 0, 1), Some(4));
+        let mut r_p1 = RadixPrefixCache::new(1);
+        assert_eq!(dc_p1.promote(&m, tq4_p1, None, &mut r_p1, &[1, 2, 3, 4, 5], 4, 0, 1), Some(4));
+    }
+}

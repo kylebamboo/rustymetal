@@ -381,13 +381,14 @@ pub fn format_props_json(sched: &SharedScheduler) -> String {
     };
     let source = sampling.source_label(startup_thinking_disabled);
     format!(
-        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"n_predict\":{},\"params\":{}}},\"total_slots\":{},\"model_alias\":{},\"exec_mode\":{},\"sampling_defaults\":{{\"arch\":{arch_json},\"arch_defaults_enabled\":{},\"source\":{},\"thinking\":{},\"non_thinking\":{}}}}}",
+        "{{\"default_generation_settings\":{{\"n_ctx\":{},\"n_predict\":{},\"params\":{}}},\"total_slots\":{},\"model_alias\":{},\"exec_mode\":{},\"kv_quant\":{},\"sampling_defaults\":{{\"arch\":{arch_json},\"arch_defaults_enabled\":{},\"source\":{},\"thinking\":{},\"non_thinking\":{}}}}}",
         sched.ctx_size,
         sched.default_max_tokens,
         format_params_json(&default_params),
         sched.num_slots,
         json_quote(&sched.alias),
         json_quote(mode),
+        json_quote(sched.kv_quant()),
         sampling.arch_defaults_enabled,
         json_quote(source),
         format_params_json(&thinking_params),

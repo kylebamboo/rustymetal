@@ -224,6 +224,8 @@ pub struct SharedScheduler {
     embeddings_only: AtomicBool,
     /// Default causal pooling mode (`--pooling` or GGUF `{arch}.pooling_type`).
     default_embed_pooling: std::sync::OnceLock<crate::embed::EmbedPooling>,
+    /// Resolved KV quantisation label reported by `GET /props` (`"none"`, `"q8"`, `"q4"`, `"tq4"`, `"tq-k8v4"`).
+    kv_quant: std::sync::OnceLock<String>,
 }
 
 /// What request threads need for image input: the store (decode, hash, token grid, handles),
@@ -280,6 +282,7 @@ impl SharedScheduler {
             sampling: std::sync::OnceLock::new(),
             embeddings_only: AtomicBool::new(false),
             default_embed_pooling: std::sync::OnceLock::new(),
+            kv_quant: std::sync::OnceLock::new(),
         })
     }
 
@@ -304,6 +307,16 @@ impl SharedScheduler {
             .get()
             .copied()
             .unwrap_or(crate::embed::EmbedPooling::Last)
+    }
+
+    /// Record the resolved KV quantisation mode for `GET /props` (first call wins).
+    pub(crate) fn set_kv_quant(&self, q: Option<crate::kvcache::KvQuant>) {
+        let _ = self.kv_quant.set(crate::kvcache::kv_quant_name(q));
+    }
+
+    /// Resolved KV quantisation mode string reported in `GET /props` (`"none"` when unset).
+    pub(crate) fn kv_quant(&self) -> &str {
+        self.kv_quant.get().map_or("none", String::as_str)
     }
 
     /// Enable image input (first call wins).

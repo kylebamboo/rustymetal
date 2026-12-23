@@ -250,7 +250,7 @@ fn qwen4_gdn_ple_qsa_mtp_0ulp_rewind_and_mutations() {
     // Fresh reference path: prefill `prefix`, then advance `branch_b` step by step (matching post-boundary segmentation).
     let mut fresh_c = model.new_cache_with(kv_cfg).unwrap();
     fresh_c.set_mtp_capture(true);
-    let mut fresh_mtp = mtp_head.new_state(kv_cfg);
+    let mut fresh_mtp = mtp_head.new_state(kv_cfg).unwrap();
     let _ = model.forward(&prefix, &mut fresh_c, true).unwrap();
     let hc_pfx = fresh_c.take_mtp_hidden().unwrap();
     let fresh_hc_pfx = mtp_head.advance_prefill_chunk(&model, None, &hc_pfx, &prefix, &mut fresh_mtp).unwrap();
@@ -271,7 +271,7 @@ fn qwen4_gdn_ple_qsa_mtp_0ulp_rewind_and_mutations() {
     // then restore host checkpoint + truncate MTP in place, and run `branch_b`.
     let mut rw_c = model.new_cache_with(kv_cfg).unwrap();
     rw_c.set_mtp_capture(true);
-    let mut rw_mtp = mtp_head.new_state(kv_cfg);
+    let mut rw_mtp = mtp_head.new_state(kv_cfg).unwrap();
     let _ = model.forward(&prefix, &mut rw_c, true).unwrap();
     let hc0 = rw_c.take_mtp_hidden().unwrap();
     let rw_hc_pfx = mtp_head.advance_prefill_chunk(&model, None, &hc0, &prefix, &mut rw_mtp).unwrap();
@@ -349,7 +349,7 @@ fn qwen4_gdn_ple_qsa_mtp_0ulp_rewind_and_mutations() {
     assert_ne!(m2_logits, fresh_logits, "mutation 2 (zeroed qwen4_ple_conv) must be caught");
 
     // Mutation 3: skipping `mtp_state.truncate` leaves wrong MTP state length vs lockstep!
-    let mut bad_mtp = mtp_head.new_state(kv_cfg);
+    let mut bad_mtp = mtp_head.new_state(kv_cfg).unwrap();
     let mut mc3 = model.new_cache_with(kv_cfg).unwrap();
     mc3.set_mtp_capture(true);
     let _ = model.forward(&prefix, &mut mc3, true).unwrap();

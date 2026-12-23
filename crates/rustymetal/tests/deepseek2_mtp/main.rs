@@ -52,7 +52,7 @@ fn deepseek2_mtp_lossless_and_gpu_cpu_bit_exact() -> Result<()> {
             for (dev_label, model) in [("CPU", &cpu_model), ("GPU", &gpu_model)] {
                 let mtp = model.mtp_head().unwrap();
                 let mut cache = model.new_cache_with(KvCacheConfig::default())?;
-                let mut mtp_state = mtp.new_state(KvCacheConfig::default());
+                let mut mtp_state = mtp.new_state(KvCacheConfig::default())?;
                 let mut sstate = SamplerState::new(&params, DryBreakers::default(), &prompt);
                 let (toks, _acc, prop) = mtp.generate_with_sampler_in(
                     model,
@@ -105,7 +105,7 @@ fn glm_mla_multi_block_mtp_lossless() -> Result<()> {
 
         for draft_k in [1usize, 2, 3] {
             let mut cache = model.new_cache_with(KvCacheConfig::default())?;
-            let mut mtp_state = mtp.new_state(KvCacheConfig::default());
+            let mut mtp_state = mtp.new_state(KvCacheConfig::default())?;
             let mut sstate = SamplerState::new(&params, DryBreakers::default(), &prompt);
             let (toks, _acc, prop) = mtp.generate_with_sampler_in(
                 &model,

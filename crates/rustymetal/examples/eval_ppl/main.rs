@@ -26,7 +26,10 @@
 //!                             run each chunk through a KV cache with this K/V store
 //!                             (docs/FP_CONTRACT_KV_DTYPE.md) instead of the cacheless forward
 //!                             (which attends over the unrounded f32 keys and values)
-//!   --kv-quant none|q8|q4     KV cache quantisation (docs/FP_CONTRACT.md "KV cache modes")
+//!   --kv-quant none|q8|q4|tq4|tq-k8v4
+//!                             KV cache quantisation (docs/FP_CONTRACT.md "KV cache modes")
+//!   --[no-]kv-tq4-protect-boundaries
+//!                             Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)
 //!   --kv-window N             KV sliding-window width (plus `--kv-sinks S` first positions)
 //!   --kv-sinks S              sink positions kept with `--kv-window` (default 0)
 //!   --prefill-chunk N         feed each chunk through the KV cache N tokens per step
@@ -56,7 +59,7 @@ use std::time::Instant;
 
 const USAGE: &str = "usage: eval_ppl (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu] \
 [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE] \
-[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap] \
+[--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--kv-window N [--kv-sinks S]] [--prefill-chunk N] [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap] \
 [--offload auto|none|engram|moe|layer] [--mem-budget-mib N] [--moe-cache-mib N] [--pin-moe-layers L0,L1] [--ple|--shard PATH] [--engram PATH]";
 
 #[derive(Default, Debug)]
@@ -74,6 +77,7 @@ pub struct Args {
     pub per_token: Option<String>,
     pub kv_dtype: Option<String>,
     pub kv_quant: Option<String>,
+    pub kv_tq4_protect_boundaries: Option<bool>,
     pub kv_window: Option<usize>,
     pub kv_sinks: Option<usize>,
     pub prefill_chunk: Option<usize>,
@@ -98,6 +102,7 @@ impl Args {
     pub fn kv_mode(&self) -> Result<Option<(rustymetal::AttnImpl, rustymetal::kvcache::KvCacheConfig)>> {
         if self.kv_dtype.is_none()
             && self.kv_quant.is_none()
+            && self.kv_tq4_protect_boundaries.is_none()
             && self.kv_window.is_none()
             && self.kv_sinks.is_none()
             && self.prefill_chunk.is_none()
@@ -109,19 +114,21 @@ impl Args {
             Some(s) => s.parse()?,
             None => rustymetal::AttnImpl::Exact,
         };
+        let quant = match self.kv_quant.as_deref() {
+            Some(q) => rustymetal::kvcache::parse_kv_quant(q)?,
+            None => None,
+        };
+        rustymetal::kvcache::validate_tq4_protect_flag(self.kv_tq4_protect_boundaries.is_some(), quant)?;
         let cfg = rustymetal::kvcache::KvCacheConfig {
             window: self.kv_window,
             sinks: self.kv_sinks.unwrap_or(0),
-            quant: match self.kv_quant.as_deref() {
-                Some(q) => rustymetal::kvcache::parse_kv_quant(q)?,
-                None => None,
-            },
+            quant,
             store_dtype: match self.kv_dtype.as_deref() {
                 Some(s) => rustymetal::kvcache::parse_kv_dtype(s)?,
                 None => None,
             },
             prefill_chunk: self.prefill_chunk,
-            ..Default::default()
+            tq4_protect_boundaries: self.kv_tq4_protect_boundaries.unwrap_or(true),
         };
         Ok(Some((attn, cfg)))
     }
@@ -154,6 +161,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
             "--per-token" => a.per_token = Some(val()?),
             "--kv-dtype" => a.kv_dtype = Some(val()?),
             "--kv-quant" => a.kv_quant = Some(val()?),
+            "--kv-tq4-protect-boundaries" => a.kv_tq4_protect_boundaries = Some(true),
+            "--no-kv-tq4-protect-boundaries" => a.kv_tq4_protect_boundaries = Some(false),
             "--kv-window" => a.kv_window = Some(num(val()?)?),
             "--kv-sinks" => a.kv_sinks = Some(num(val()?)?),
             "--prefill-chunk" => a.prefill_chunk = Some(num(val()?)?),
@@ -192,9 +201,12 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
     if let Some(k) = &a.kv_dtype {
         rustymetal::kvcache::parse_kv_dtype(k).map_err(|e| format!("--kv-dtype: {e}"))?;
     }
-    if let Some(q) = &a.kv_quant {
-        rustymetal::kvcache::parse_kv_quant(q).map_err(|e| format!("--kv-quant: {e}"))?;
-    }
+    let parsed_quant = match &a.kv_quant {
+        Some(q) => rustymetal::kvcache::parse_kv_quant(q).map_err(|e| format!("--kv-quant: {e}"))?,
+        None => None,
+    };
+    rustymetal::kvcache::validate_tq4_protect_flag(a.kv_tq4_protect_boundaries.is_some(), parsed_quant)
+        .map_err(|_| rustymetal::kvcache::ERR_TQ4_PROTECT_REQUIRES_TQ4.to_string())?;
     if let Some(s) = &a.attn {
         s.parse::<rustymetal::AttnImpl>().map_err(|e| format!("--attn: {e}"))?;
     }
@@ -205,6 +217,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> std::result::Result
         && let Some(flag) = [
             a.kv_dtype.is_some().then_some("--kv-dtype"),
             a.kv_quant.is_some().then_some("--kv-quant"),
+            a.kv_tq4_protect_boundaries.is_some().then_some("--kv-tq4-protect-boundaries"),
             a.kv_window.is_some().then_some("--kv-window"),
             a.kv_sinks.is_some().then_some("--kv-sinks"),
             a.prefill_chunk.is_some().then_some("--prefill-chunk"),
@@ -350,13 +363,9 @@ pub fn run(a: &Args, out: &mut impl Write) -> Result<()> {
         let kv = match a.kv_mode()? {
             Some((attn, cfg)) => {
                 model.attn_impl = attn;
+                let cfg = rustymetal::kvcache::resolve_kv_config_with_notice(&model, cfg);
                 if attn == rustymetal::AttnImpl::Flash {
-                    if cfg.window.is_some() && cfg.quant.is_some() {
-                        return Err(Error::Unsupported("flash attention does not combine a KV window with KV quantisation".into()));
-                    }
-                    if cfg.quant.is_some_and(|q| q.affine_params().is_none_or(|(bits, _)| bits != 8)) {
-                        return Err(Error::Unsupported("flash attention needs an 8-bit KV cache; 4-bit is an experiment".into()));
-                    }
+                    rustymetal::kvcache::check_flash_kv(cfg.window.is_some(), cfg.quant)?;
                 }
                 model.new_cache_with(cfg)?;
                 Some(cfg)

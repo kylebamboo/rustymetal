@@ -360,6 +360,7 @@ impl MtpState {
         r: &mut crate::kvcache::persist::StateReader<R>,
         device: crate::Device,
     ) -> Result<Self> {
+        crate::kvcache::reject_tq4_draft_or_mtp(&config)?;
         match section {
             "mtp" => Ok(Self::Qwen4(Qwen4MtpState::read_state(config, r, device)?)),
             "mtp_ds2" => Ok(Self::DeepSeek2(DeepSeek2MtpState::read_state(config, r, device)?)),
@@ -409,12 +410,13 @@ impl<'a> MtpHeadRef<'a> {
         }
     }
 
-    pub fn new_state(self, config: KvCacheConfig) -> MtpState {
-        match self {
+    pub fn new_state(self, config: KvCacheConfig) -> Result<MtpState> {
+        crate::kvcache::reject_tq4_draft_or_mtp(&config)?;
+        Ok(match self {
             Self::Qwen4(_) => MtpState::Qwen4(Qwen4MtpState::new(config)),
             Self::DeepSeek2(h) => MtpState::DeepSeek2(h.new_state(config)),
             Self::Glm5(h) => MtpState::Glm5(h.new_state(config)),
-        }
+        })
     }
 
     pub fn as_qwen4(self) -> Option<&'a Qwen4MtpHead> {

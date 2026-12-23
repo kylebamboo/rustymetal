@@ -47,8 +47,11 @@ pub mod pool;
 pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedKvPool, PagedSeq, PagedWriteTx, SeqBlocks};
 pub(crate) use ops::run_cpu;
 pub(crate) mod store;
-pub(crate) use store::{kernel_dt, operand_ok};
-pub use store::{parse_kv_dtype, parse_kv_quant};
+pub(crate) use store::{kernel_dt, operand_ok, reject_tq4_draft_or_mtp};
+pub use store::{
+    ERR_DRAFT_MTP_TQ4, ERR_TQ4_PROTECT_REQUIRES_TQ4, check_flash_kv, kv_quant_name, parse_kv_dtype,
+    parse_kv_quant, resolve_kv_config, resolve_kv_config_with_notice, validate_tq4_protect_flag,
+};
 pub(crate) mod tq4;
 pub use tq4::KvPlane;
 pub(crate) use tq4::{KvLayer, encode_gpu as encode_gpu_tq4, run_cpu as run_cpu_tq4};

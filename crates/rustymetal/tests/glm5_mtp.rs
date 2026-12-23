@@ -258,7 +258,7 @@ fn glm5_mtp_lossless_and_gpu_cpu_bit_exact() -> Result<()> {
             for (dev_label, model) in [("CPU", &cpu_model), ("GPU", &gpu_model)] {
                 let mtp = model.mtp_head().expect("Glm5Next MTP head should load");
                 let mut cache = model.new_cache_with(KvCacheConfig::default())?;
-                let mut mtp_state = mtp.new_state(KvCacheConfig::default());
+                let mut mtp_state = mtp.new_state(KvCacheConfig::default())?;
                 let mut sstate = SamplerState::new(&params, DryBreakers::default(), &prompt);
                 let (toks, _acc, prop) = mtp.generate_with_sampler_in(
                     model,
@@ -317,7 +317,7 @@ fn glm5_multi_block_mtp_lossless_with_index_share() -> Result<()> {
             for (dev_label, model) in [("CPU", &cpu_model), ("GPU", &gpu_model)] {
                 let mtp = model.mtp_head().expect("Glm5Next MTP head should load");
                 let mut cache = model.new_cache_with(KvCacheConfig::default())?;
-                let mut mtp_state = mtp.new_state(KvCacheConfig::default());
+                let mut mtp_state = mtp.new_state(KvCacheConfig::default())?;
                 let mut sstate = SamplerState::new(&params, DryBreakers::default(), &prompt);
                 let (toks, _acc, prop) = mtp.generate_with_sampler_in(
                     model, &mut cache, &mut mtp_state, &prompt, max_new, &[], &params, &mut sstate, Key::new(42), draft_k,

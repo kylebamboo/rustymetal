@@ -111,7 +111,7 @@ fn admit_onto_slot(
         && let Some(disk) = st.disk.as_mut()
     {
         let beat = plan_slot_reuse(&st.slots[slot_idx], &job, true).tokens().max(st.radix.best_prefix_len(&job.prompt_tokens, max_reuse, &job.lora));
-        let mtp_cfg = st.slots[slot_idx].mtp_state.is_some().then_some(ctx.kv_cfg);
+        let mtp_cfg = st.slots[slot_idx].mtp_state.is_some().then_some(ctx.kv_cfg.for_draft());
         disk.promote(ctx.model, ctx.kv_cfg, mtp_cfg, &mut st.radix, &job.prompt_tokens, max_reuse, beat, st.clock);
     }
     let peer_lcp = if reuse_ok && max_reuse > 0 {

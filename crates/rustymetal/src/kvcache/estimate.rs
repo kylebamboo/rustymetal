@@ -6,7 +6,7 @@
 //! and the multi-row attention temporaries of the layers alive before a flush releases them
 //! (`ceil(256 MiB / per layer) + 1` layers, at most every layer).
 
-use super::{KV_MIN_CAPACITY, KV_GROWTH_STEP, KvCacheConfig, block_rows};
+use super::{KV_MIN_CAPACITY, KV_GROWTH_STEP, KvCacheConfig, KvQuant, block_rows};
 use crate::{Device, Dtype, Error, Result};
 use kernels::metal::PAGE_SIZE;
 
@@ -129,22 +129,102 @@ pub fn estimate(m: &KvDims, prompt: usize, context: usize, cfg: &KvCacheConfig, 
     estimate_reserved(m, prompt, context, 0, cfg, usage)
 }
 
+/// Per-side `(qs_or_single_row_bytes, meta_row_bytes)` for one layer and side (`is_v`), where
+/// `meta_row_bytes == 0` means a single backing buffer and `meta_row_bytes > 0` means split-plane
+/// SoA `(qs: U32, meta: F16)` (`34 B / 64 dims` = `4.25 bpw`).
+fn side_plane_row_bytes(q: Option<KvQuant>, is_v: bool, head_dim: usize, cfg: &KvCacheConfig, dt: Dtype) -> (usize, usize) {
+    match q {
+        Some(KvQuant::Tq4) => ((head_dim / 8) * 4, (head_dim / 64) * 2),
+        Some(KvQuant::TqK8V4) if is_v => ((head_dim / 8) * 4, (head_dim / 64) * 2),
+        Some(KvQuant::TqK8V4) => (KvQuant::Q8.row_words(head_dim, dt) * 4, 0),
+        Some(other) => (other.row_words(head_dim, dt) * 4, 0),
+        None => (head_dim * cfg.store_dt(dt).size(), 0),
+    }
+}
+
+/// Page-rounded allocation bytes for one side (`K` or `V`) of layer `l` at `rows`.
+fn side_bucketed_bytes(m: &KvDims, cfg: &KvCacheConfig, l: usize, is_v: bool, rows: usize) -> usize {
+    if rows == 0 {
+        return 0;
+    }
+    let q = cfg.layer_quant(l, m.layers);
+    let (main_rb, meta_rb) = side_plane_row_bytes(q, is_v, m.head_dim, cfg, m.dt);
+    let main_b = crate::alloc::bucket(m.kv_heads.saturating_mul(rows).saturating_mul(main_rb));
+    if meta_rb == 0 {
+        main_b
+    } else {
+        let meta_b = crate::alloc::bucket(m.kv_heads.saturating_mul(rows).saturating_mul(meta_rb));
+        main_b.saturating_add(meta_b)
+    }
+}
+
+/// Total K + V page-rounded store bytes across all `m.layers` at `rows`.
+fn total_bucketed_bytes(m: &KvDims, cfg: &KvCacheConfig, rows: usize) -> usize {
+    if rows == 0 || m.layers == 0 {
+        return 0;
+    }
+    (0..m.layers).fold(0usize, |acc, l| {
+        acc.saturating_add(side_bucketed_bytes(m, cfg, l, false, rows))
+            .saturating_add(side_bucketed_bytes(m, cfg, l, true, rows))
+    })
+}
+
+/// Total K + V bytes per cached token across all `m.layers` (accounting for boundary-layer Q8
+/// protection and split-plane `f16 meta` on TQ4 / TqK8V4).
+fn total_bytes_per_token(m: &KvDims, cfg: &KvCacheConfig) -> usize {
+    (0..m.layers).fold(0usize, |acc, l| {
+        let q = cfg.layer_quant(l, m.layers);
+        let (k0, k1) = side_plane_row_bytes(q, false, m.head_dim, cfg, m.dt);
+        let (v0, v1) = side_plane_row_bytes(q, true, m.head_dim, cfg, m.dt);
+        acc.saturating_add(m.kv_heads.saturating_mul(k0 + k1 + v0 + v1))
+    })
+}
+
 /// [`estimate`] for a cache that [`KvCache::reserve`](crate::kvcache::KvCache::reserve)s `reserve` tokens before its
 /// first append (0: no hint): the stores are allocated for `max(first call, reserve)` tokens, so a reserve of
 /// `context` or more leaves no growth overlap, and `rows` / `bytes` follow `max(context, reserve)`. Only stores
 /// that are sized by `KvCache::rows_at` honour a hint (see `LlamaModel::kv_estimate_reserved`).
 pub fn estimate_reserved(m: &KvDims, prompt: usize, context: usize, reserve: usize, cfg: &KvCacheConfig, usage: KvUse) -> KvEstimate {
+    let is_tq4 = cfg.quant.is_some_and(|q| q.is_tq4());
     let per_row = cfg.row_bytes(m.head_dim, m.dt);
-    let bytes_per_token = 2 * m.layers * m.kv_heads * per_row;
+    let bytes_per_token = total_bytes_per_token(m, cfg);
     let rows = cfg.rows_at(context.max(reserve));
     let store = |r: usize| m.kv_heads.saturating_mul(r).saturating_mul(per_row);
-    // each K and V store is one buffer, rounded up to a page as allocated
-    let bytes = (2 * m.layers).saturating_mul(crate::alloc::bucket(store(rows)));
+    // each backing plane (K/V single store, or SoA `qs` + `meta` on TQ4) is page-rounded
+    let bytes = total_bucketed_bytes(m, cfg, rows);
     // the first call allocates rows_at(its tokens) (a chunked one: its first chunk) directly
     let first = cfg.chunk().map_or(prompt, |c| prompt.min(c)).clamp(1, context.max(1));
     let growth_bytes = if cfg.rows_at(first.max(reserve)) < rows {
-        let alive = EVAL_FLUSH_BYTES.div_ceil(store(rows).max(1)).min(2 * m.layers);
-        alive.saturating_mul(store(rows_before_growth(rows)))
+        let prev = rows_before_growth(rows);
+        if is_tq4 {
+            let mut sides = Vec::with_capacity(2 * m.layers);
+            for l in 0..m.layers {
+                let q = cfg.layer_quant(l, m.layers);
+                for is_v in [false, true] {
+                    let (a, b) = side_plane_row_bytes(q, is_v, m.head_dim, cfg, m.dt);
+                    let rb = a + b;
+                    sides.push((
+                        m.kv_heads.saturating_mul(rows).saturating_mul(rb),
+                        m.kv_heads.saturating_mul(prev).saturating_mul(rb),
+                    ));
+                }
+            }
+            let (mut lo, mut acc_new, mut acc_old, mut best) = (0usize, 0usize, 0usize, 0usize);
+            for &(nb, ob) in &sides {
+                acc_new = acc_new.saturating_add(nb);
+                acc_old = acc_old.saturating_add(ob);
+                best = best.max(acc_old);
+                while acc_new >= EVAL_FLUSH_BYTES && lo < sides.len() {
+                    acc_new = acc_new.saturating_sub(sides[lo].0);
+                    acc_old = acc_old.saturating_sub(sides[lo].1);
+                    lo += 1;
+                }
+            }
+            best
+        } else {
+            let alive = EVAL_FLUSH_BYTES.div_ceil(store(rows).max(1)).min(2 * m.layers);
+            alive.saturating_mul(store(prev))
+        }
     } else {
         0
     };
@@ -152,7 +232,7 @@ pub fn estimate_reserved(m: &KvDims, prompt: usize, context: usize, reserve: usi
     let checkpoint_bytes = match (cfg.window, usage) {
         // a later chunked call (more than `chunk` tokens) onto a cache holding the prompt
         (Some(_), KvUse::MultiTurn) if m.device == Device::Cpu => match context.checked_sub(c + 1) {
-            Some(start) if start >= prompt.max(1) => (2 * m.layers).saturating_mul(crate::alloc::bucket(store(cfg.rows_at(start.max(reserve))))),
+            Some(start) if start >= prompt.max(1) => total_bucketed_bytes(m, cfg, cfg.rows_at(start.max(reserve))),
             _ => 0,
         },
         (Some(w), KvUse::MultiTurn) => {
@@ -172,22 +252,39 @@ pub fn estimate_reserved(m: &KvDims, prompt: usize, context: usize, reserve: usi
     let call = if usage == KvUse::PromptThenDecode { c.min(prompt) } else { c.min(context) }.max(1);
     // flash where it runs (crate::flash::kv_supported): one node reading the stores
     let flash = m.attn == crate::AttnImpl::Flash && crate::flash::kv_supported(cfg.window.is_some(), cfg.quant).is_ok();
-    // a 16-bit store's conversion buffers in every mode, flash included
-    let per_layer = narrow(call).saturating_add(match (cfg.max_rows(), cfg.quant) {
-        (None, None) => 0, // attention reads the stores directly
-        _ if flash => 0,   // flash reads the stores (packed rows included) directly
-        (None, Some(_)) => dense(context),
-        (Some(mr), quant) => {
-            let keys = context.min(mr - 1);
-            // the packed gather (quantised), its dense copy, a scores and a probabilities block
-            let packed = if quant.is_some() { 2usize.saturating_mul(store(keys)) } else { 0 };
-            let (t, row) = (c.min(context).max(1), m.heads.saturating_mul(keys).saturating_mul(m.dt.size()));
-            let block = block_rows(row, t).saturating_mul(row);
-            dense(keys).saturating_add(packed).saturating_add(narrow(keys)).saturating_add(2usize.saturating_mul(block))
+    let transient_bytes = if is_tq4 {
+        // Fused TQ4 attention reads `(qs, meta)` directly (0 dense dequant transient); only
+        // boundary-protected Q8 layers dequantise under non-flash Exact attention.
+        if flash || cfg.max_rows().is_some() {
+            0
+        } else {
+            let n_prot = (0..m.layers).filter(|&l| cfg.layer_quant(l, m.layers) == Some(KvQuant::Q8)).count();
+            if n_prot == 0 {
+                0
+            } else {
+                let per = dense(context);
+                let alive = (EVAL_FLUSH_BYTES.div_ceil(per.max(1)) + 1).min(n_prot);
+                per.saturating_mul(alive)
+            }
         }
-    });
-    let layers = if per_layer == 0 { 0 } else { (EVAL_FLUSH_BYTES.div_ceil(per_layer) + 1).min(m.layers) };
-    let transient_bytes = per_layer.saturating_mul(layers);
+    } else {
+        // a 16-bit store's conversion buffers in every mode, flash included
+        let per_layer = narrow(call).saturating_add(match (cfg.max_rows(), cfg.quant) {
+            (None, None) => 0, // attention reads the stores directly
+            _ if flash => 0,   // flash reads the stores (packed rows included) directly
+            (None, Some(_)) => dense(context),
+            (Some(mr), quant) => {
+                let keys = context.min(mr - 1);
+                // the packed gather (quantised), its dense copy, a scores and a probabilities block
+                let packed = if quant.is_some() { 2usize.saturating_mul(store(keys)) } else { 0 };
+                let (t, row) = (c.min(context).max(1), m.heads.saturating_mul(keys).saturating_mul(m.dt.size()));
+                let block = block_rows(row, t).saturating_mul(row);
+                dense(keys).saturating_add(packed).saturating_add(narrow(keys)).saturating_add(2usize.saturating_mul(block))
+            }
+        });
+        let layers = if per_layer == 0 { 0 } else { (EVAL_FLUSH_BYTES.div_ceil(per_layer) + 1).min(m.layers) };
+        per_layer.saturating_mul(layers)
+    };
     let attention_scratch_bytes = if cfg.max_rows().is_some() && !flash {
         0 // exact window mode: the multi-row schedule's blocks are in transient_bytes
     } else {
@@ -339,15 +436,12 @@ pub fn shrink_estimate(
     target_rows: usize,
     cfg: &KvCacheConfig,
 ) -> ShrinkEstimate {
-    let per_row = cfg.row_bytes(m.head_dim, m.dt);
-    let store = |r: usize| m.kv_heads.saturating_mul(r).saturating_mul(per_row);
     let min_keep = match cfg.max_rows() {
         Some(mr) => len.min(mr),
         None => len,
     };
     let keep_rows = target_rows.max(min_keep).min(cap);
-    let store_before = if cap == 0 { 0 } else { crate::alloc::bucket(store(cap)) };
-    let bytes_before = (2 * m.layers).saturating_mul(store_before);
+    let bytes_before = total_bucketed_bytes(m, cfg, cap);
     if m.layers == 0 || keep_rows >= cap {
         return ShrinkEstimate {
             keep_rows: cap,
@@ -366,12 +460,15 @@ pub fn shrink_estimate(
             peak_bytes: bytes_before,
         };
     }
-    let store_after = crate::alloc::bucket(store(keep_rows));
-    let bytes_after = (2 * m.layers).saturating_mul(store_after);
+    let bytes_after = total_bucketed_bytes(m, cfg, keep_rows);
     let released_bytes = bytes_before.saturating_sub(bytes_after);
+    let max_layer_after = (0..m.layers)
+        .map(|l| side_bucketed_bytes(m, cfg, l, false, keep_rows).saturating_add(side_bucketed_bytes(m, cfg, l, true, keep_rows)))
+        .max()
+        .unwrap_or(0);
     let idx_bytes = crate::alloc::bucket(m.kv_heads.saturating_mul(keep_rows).saturating_mul(4));
     let peak_bytes = bytes_before
-        .saturating_add(2usize.saturating_mul(store_after))
+        .saturating_add(max_layer_after)
         .saturating_add(idx_bytes);
     ShrinkEstimate { keep_rows, bytes_before, bytes_after, released_bytes, peak_bytes }
 }
@@ -468,5 +565,108 @@ mod tests {
             }
         );
         assert_eq!(shrink_peak_bytes(&dims, 0, 256, 0, &cfg), expected_before);
+    }
+
+    #[test]
+    fn tq4_and_tq_k8v4_accounting_with_boundary_protection() {
+        let dims_8b = KvDims {
+            layers: 36,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            dt: Dtype::BF16,
+            device: Device::Gpu,
+            attn: crate::AttnImpl::Flash,
+        };
+        let bf16 = estimate(&dims_8b, 1024, 131_072, &KvCacheConfig::default(), KvUse::PromptThenDecode);
+        let q8 = estimate(
+            &dims_8b,
+            1024,
+            131_072,
+            &KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() },
+            KvUse::PromptThenDecode,
+        );
+        let tq4_unprot = estimate(
+            &dims_8b,
+            1024,
+            131_072,
+            &KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: false, ..Default::default() },
+            KvUse::PromptThenDecode,
+        );
+        let tq4_prot = estimate(
+            &dims_8b,
+            1024,
+            131_072,
+            &KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() },
+            KvUse::PromptThenDecode,
+        );
+        let k8v4_prot = estimate(
+            &dims_8b,
+            1024,
+            131_072,
+            &KvCacheConfig { quant: Some(KvQuant::TqK8V4), tq4_protect_boundaries: true, ..Default::default() },
+            KvUse::PromptThenDecode,
+        );
+
+        // Exact per-token bytes matching 34 B / 64 dims (4.25 bpw, 3.76x vs BF16) + 2L Q8 boundary protection
+        assert_eq!(bf16.bytes_per_token, 36 * 8 * 512); // 144.000 KiB/tok
+        assert_eq!(q8.bytes_per_token, 36 * 8 * 272); // 76.500 KiB/tok
+        assert_eq!(tq4_unprot.bytes_per_token, 36 * 8 * 136); // 38.250 KiB/tok (3.7647x vs BF16)
+        assert_eq!(tq4_prot.bytes_per_token, 2 * 8 * 272 + 34 * 8 * 136); // 40.375 KiB/tok
+        assert_eq!(k8v4_prot.bytes_per_token, 2 * 8 * 272 + 34 * 8 * 204); // 58.4375 KiB/tok
+        assert_eq!(tq4_unprot.transient_bytes, 0);
+        assert_eq!(tq4_prot.transient_bytes, 0);
+        assert_eq!(k8v4_prot.transient_bytes, 0);
+
+        // Split-plane SoA `bucket(qs) + bucket(meta)` per side on TQ4 vs single-plane Q8 on boundary layers
+        let rows = tq4_prot.rows;
+        let q8_side = crate::alloc::bucket(8 * rows * 136);
+        let tq4_side = crate::alloc::bucket(8 * rows * 64) + crate::alloc::bucket(8 * rows * 4);
+        assert_eq!(tq4_prot.bytes, 2 * 2 * q8_side + 34 * 2 * tq4_side);
+        assert_eq!(k8v4_prot.bytes, 2 * 2 * q8_side + 34 * (q8_side + tq4_side));
+        assert_eq!(tq4_unprot.bytes, 36 * 2 * tq4_side);
+
+        // 32B (64L): 62L TQ4 + 2L Q8 = 70.125 KiB/tok
+        let dims_32b = KvDims { layers: 64, ..dims_8b };
+        let tq4_32b = estimate(
+            &dims_32b,
+            1024,
+            131_072,
+            &KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() },
+            KvUse::PromptThenDecode,
+        );
+        assert_eq!(tq4_32b.bytes_per_token, 71_808); // 70.125 * 1024
+
+        // Non-flash Exact attention: fused TQ4 has 0 transient when unprotected, and only 2L Q8 when protected
+        let dims_exact = KvDims { attn: crate::AttnImpl::Exact, ..dims_8b };
+        let ex_unprot = estimate(
+            &dims_exact,
+            512,
+            4096,
+            &KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: false, ..Default::default() },
+            KvUse::PromptThenDecode,
+        );
+        let ex_prot = estimate(
+            &dims_exact,
+            512,
+            4096,
+            &KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() },
+            KvUse::PromptThenDecode,
+        );
+        assert_eq!(ex_unprot.transient_bytes, 0);
+        assert_eq!(ex_prot.transient_bytes, 2 * 2 * 8 * 4096 * 128 * 2);
+
+        // Edge cases: 0, 1, 2 layers with boundary protection
+        for (l, want_tok) in [(0usize, 0usize), (1, 8 * 272), (2, 2 * 8 * 272)] {
+            let d = KvDims { layers: l, ..dims_8b };
+            let e = estimate(
+                &d,
+                16,
+                256,
+                &KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() },
+                KvUse::PromptThenDecode,
+            );
+            assert_eq!(e.bytes_per_token, want_tok, "layers={l}");
+        }
     }
 }

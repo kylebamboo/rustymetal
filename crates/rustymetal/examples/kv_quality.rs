@@ -37,17 +37,25 @@ fn argmax(row: &[u32], dt: Dtype) -> usize {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || -> ! {
-        eprintln!("usage: kv_quality <model-dir> <text-file> [tokens] [--quant q8|q4] [--window N --sinks S] [--new N]");
+        eprintln!("usage: kv_quality <model-dir> <text-file> [tokens] [--quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--window N --sinks S] [--new N]");
         std::process::exit(2)
     };
     let mut mode = KvCacheConfig::default();
+    let mut tq4_protect_explicit = false;
     let mut new = 100usize;
     let mut pos = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage()).clone();
         match a.as_str() {
-            "--quant" => mode.quant = Some(if val() == "q4" { KvQuant::Q4 } else { KvQuant::Q8 }),
+            "--quant" | "--kv-quant" => {
+                let v = val();
+                mode.quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| {
+                    eprintln!("{a}: {e}");
+                    std::process::exit(2)
+                });
+            }
+            flag if rustymetal::offload::cli::parse_kv_flag(flag, &mut mode, &mut tq4_protect_explicit) => {}
             "--window" => mode.window = Some(val().parse().unwrap_or_else(|_| usage())),
             "--sinks" => mode.sinks = val().parse().unwrap_or_else(|_| usage()),
             "--new" => new = val().parse().unwrap_or_else(|_| usage()),
@@ -59,6 +67,10 @@ fn main() -> Result<()> {
             _ => pos.push(a.clone()),
         }
     }
+    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&mode, tq4_protect_explicit) {
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
     let (Some(dir), Some(text)) = (pos.first(), pos.get(1)) else { usage() };
     let n_tok: usize = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(4096);
     let chunk = 512;
@@ -67,6 +79,7 @@ fn main() -> Result<()> {
     let dir = std::path::Path::new(dir.as_str());
     let tok = Tokenizer::from_file(dir.join("tokenizer.json"))?;
     let m = LlamaModel::load(dir, Device::Gpu)?;
+    let mode = rustymetal::kvcache::resolve_kv_config_with_notice(&m, mode);
     // the logits' dtype: the activations', i.e. the embedding's (not the final norm weight's,
     // which is f32 on Qwen3.5); checked against the first logits below
     let dt = match m.embed.linear() {

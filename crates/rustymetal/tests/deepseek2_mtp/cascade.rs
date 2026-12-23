@@ -40,7 +40,7 @@ fn rows(h: &Array, a: usize, b: usize) -> Array {
 
 /// The verified positions `0..n - 1` populated in one call.
 fn one_shot(head: MtpHeadRef<'_>, model: &LlamaModel, h: &Array, toks: &[u32], n: usize) -> Result<MtpState> {
-    let mut st = head.new_state(KvCacheConfig::default());
+    let mut st = head.new_state(KvCacheConfig::default())?;
     head.advance_prefill_chunk(model, None, &rows(h, 0, n), &toks[..n], &mut st)?;
     Ok(st)
 }
@@ -51,7 +51,7 @@ fn cascade_tracks_one_shot(blocks: usize, dev: Device) -> Result<()> {
     let head = model.mtp_head().expect("MTP head");
     let h = hidden(14, dev);
     let toks: Vec<u32> = (0..15u32).map(|i| (i * 7 + 3) % 64).collect();
-    let mut st = head.new_state(KvCacheConfig::default());
+    let mut st = head.new_state(KvCacheConfig::default())?;
     let tag = format!("{blocks} blocks on {dev:?}");
 
     // Prefill in two chunks: positions 0..4, then 4.
@@ -113,7 +113,7 @@ fn p_min_stops_first_token(blocks: usize, dev: Device) -> Result<()> {
     let toks: Vec<u32> = (0..15u32).map(|i| (i * 7 + 3) % 64).collect();
     let tag = format!("{blocks} blocks on {dev:?}");
 
-    let mut st = head.new_state(KvCacheConfig::default());
+    let mut st = head.new_state(KvCacheConfig::default())?;
     let h4 = head.advance_prefill_chunk(&model, None, &rows(&h, 0, 5), &toks[0..5], &mut st)?;
     let h5 = head.advance_prefill_chunk(&model, Some(&h4), &rows(&h, 5, 6), &toks[5..6], &mut st)?;
     assert_same_state(&st, &one_shot(head, &model, &h, &toks, 6)?, &format!("{tag}, after prefill"));
@@ -123,7 +123,7 @@ fn p_min_stops_first_token(blocks: usize, dev: Device) -> Result<()> {
     assert_same_state(&st, &one_shot(head, &model, &h, &toks, 7)?, &format!("{tag}, p_min=1.0 first token"));
 
     // The same anchor without a cutoff still proposes a draft.
-    let mut st0 = head.new_state(KvCacheConfig::default());
+    let mut st0 = head.new_state(KvCacheConfig::default())?;
     let h4b = head.advance_prefill_chunk(&model, None, &rows(&h, 0, 5), &toks[0..5], &mut st0)?;
     let h5b = head.advance_prefill_chunk(&model, Some(&h4b), &rows(&h, 5, 6), &toks[5..6], &mut st0)?;
     let draft0 = head.propose_draft_with_grammar(&model, &h5b, toks[6], &mut st0, &[], 3, None, 0.0)?;

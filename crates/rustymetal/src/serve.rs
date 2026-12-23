@@ -305,8 +305,10 @@ pub fn serve_with_listener_spec(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));
     }
+    let mut kv_cfg = crate::kvcache::resolve_kv_config_with_notice(model, cfg.kv_config);
+    kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(cfg.prefill_chunk));
     if let Some(dm) = draft {
-        check_draft_arch(model, dm, cfg.kv_config)?;
+        check_draft_arch(model, dm, kv_cfg.for_draft())?;
     }
     let addr = listener.local_addr().map_err(|e| Error::Io(format!("local_addr: {e}")))?;
     let is_qwen4 = model.qwen4.is_some();
@@ -330,6 +332,7 @@ pub fn serve_with_listener_spec(
     );
     sched.set_embeddings_only(cfg.embeddings_only);
     sched.set_default_embed_pooling(resolve_causal_default_pooling(cfg.default_pooling, model.pooling_type)?);
+    sched.set_kv_quant(kv_cfg.quant);
     sched.metrics.set_enabled(cfg.metrics);
     media::attach_front(&sched, model, tok)?;
     if !cfg.lora.is_empty() {
@@ -344,7 +347,7 @@ pub fn serve_with_listener_spec(
     }
     let handle = ShutdownHandle { addr, sched: Arc::clone(&sched) };
     if cfg.persist.context_shift
-        && let Some(why) = crate::kvcache::context_shift_unsupported(model, &cfg.kv_config)
+        && let Some(why) = crate::kvcache::context_shift_unsupported(model, &kv_cfg)
     {
         return Err(Error::Unsupported(format!("--context-shift: {why}")));
     }
@@ -370,8 +373,6 @@ pub fn serve_with_listener_spec(
     };
     let ingress_handler = SingleModelIngress { sched: &sched, tok, read_timeout };
     let prefill_chunk = cfg.prefill_chunk;
-    let mut kv_cfg = cfg.kv_config;
-    kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
 
     let engine_res = std::thread::scope(|scope| {
         if let Some(watcher) = sched.watcher() {

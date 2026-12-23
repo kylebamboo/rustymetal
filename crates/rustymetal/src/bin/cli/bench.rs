@@ -45,7 +45,8 @@ options:
   --exact, --t2              Run timing phase in ExecMode::Exact (default: Fast; eval-v1 is ALWAYS Exact)
   --cpu                      Run on pure-Rust CPU reference stream (implies --exact)
   --attn exact|flash         Attention kernel for timing phase (default: exact)
-  --kv-quant none|q8|q4      KV cache quantisation for timing phase (default: none)
+  --kv-quant none|q8|q4|tq4|tq-k8v4  KV cache quantisation for timing phase (default: none)
+  --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)
   --kv-dtype default|bf16|f16|f32  KV cache dtype for timing phase
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (local only; never sent to leaderboard)
   --eval                     Run all 4 deterministic eval-v1 gates (code, math, niah, tool_call) in Exact
@@ -70,6 +71,8 @@ struct BenchArgs {
     attn: AttnImpl,
     kv_quant: Option<KvQuant>,
     kv_quant_label: String,
+    kv_tq4_protect: bool,
+    kv_tq4_protect_explicit: bool,
     kv_dtype: Option<rustymetal::Dtype>,
     offload: OffloadOptions,
     run_eval: bool,
@@ -86,7 +89,7 @@ impl Default for BenchArgs {
         Self {
             model: None, ctx_len: 8192, pp_tokens: 512, steps: 64,
             exec_label: "fast", exact: false, cpu: false, attn: AttnImpl::Exact,
-            kv_quant: None, kv_quant_label: "none".into(), kv_dtype: None,
+            kv_quant: None, kv_quant_label: "none".into(), kv_tq4_protect: true, kv_tq4_protect_explicit: false, kv_dtype: None,
             offload: OffloadOptions::default(), run_eval: false, share: false,
             dry_run: false, assume_yes: false, as_json: false, as_markdown: false,
             models_dir: None,
@@ -129,6 +132,8 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
             "--yes" if inline.is_none() => cfg.assume_yes = true,
             "--json" if inline.is_none() => cfg.as_json = true,
             "--markdown" if inline.is_none() => cfg.as_markdown = true,
+            "--kv-tq4-protect-boundaries" if inline.is_none() => { cfg.kv_tq4_protect = true; cfg.kv_tq4_protect_explicit = true; }
+            "--no-kv-tq4-protect-boundaries" if inline.is_none() => { cfg.kv_tq4_protect = false; cfg.kv_tq4_protect_explicit = true; }
             "-m" | "--model" => cfg.model = Some(next_val(inline)),
             "--ctx" | "--ctx-size" => {
                 cfg.ctx_len = next_val(inline).parse().ok().filter(|&n| n >= 64).unwrap_or_else(|| usage());
@@ -158,6 +163,9 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
             }
             _ => usage(),
         }
+    }
+    if rustymetal::kvcache::validate_tq4_protect_flag(cfg.kv_tq4_protect_explicit, cfg.kv_quant).is_err() {
+        fail_code(rustymetal::kvcache::ERR_TQ4_PROTECT_REQUIRES_TQ4, 2);
     }
     cfg
 }
@@ -498,7 +506,16 @@ pub fn run_cli(args: Vec<String>) {
     model.attn_impl = cfg.attn;
     model.exec_mode = if cfg.exact || cfg.cpu { ExecMode::Exact } else { ExecMode::Fast };
 
-    let kv_cfg = KvCacheConfig { store_dtype: cfg.kv_dtype, quant: cfg.kv_quant, ..Default::default() };
+    let kv_cfg = rustymetal::kvcache::resolve_kv_config_with_notice(
+        &model,
+        KvCacheConfig {
+            store_dtype: cfg.kv_dtype,
+            quant: cfg.kv_quant,
+            tq4_protect_boundaries: cfg.kv_tq4_protect,
+            ..Default::default()
+        },
+    );
+    let resolved_kv_label = rustymetal::kvcache::kv_quant_name(kv_cfg.quant);
     let (prefill_tps, decode_tps, decode_long_tps, hot_ttft_ms) =
         run_timing_phase(&model, kv_cfg, cfg.pp_tokens, cfg.steps, cfg.ctx_len)
             .unwrap_or_else(|e| fail_code(&e, 1));
@@ -525,7 +542,7 @@ pub fn run_cli(args: Vec<String>) {
         rustymetal_version: env!("CARGO_PKG_VERSION").into(),
         git_sha: env!("RUSTYMETAL_GIT_SHA").into(),
         exec_mode: cfg.exec_label.into(),
-        kv_quant: cfg.kv_quant_label.clone(),
+        kv_quant: resolved_kv_label,
         spec_mode: "none".into(),
     };
     let metrics = MetricsInfo {
