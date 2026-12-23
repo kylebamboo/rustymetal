@@ -413,7 +413,7 @@ impl LlamaModel {
                     }
                     let q_grp = Array::try_concatenate(&q_parts, 2)?;
                     let meta = Array::from_indices(&meta_u32, &[sum_m, 4], dev)?;
-                    let o_grp = Array::try_fast_radix_trunk_decode_batch(
+                    let o_grp = Array::try_fast_radix_trunk_decode_batch_owned(
                         &q_grp,
                         &meta,
                         &tv.k,
@@ -424,6 +424,7 @@ impl LlamaModel {
                         tv.trunk_len,
                         max_tail_vis,
                         true,
+                        tv.owner_id,
                     )?;
                     if chunk.len() == b && chunk.iter().enumerate().all(|(idx, &s)| idx == s) {
                         whole_out = Some(o_grp);

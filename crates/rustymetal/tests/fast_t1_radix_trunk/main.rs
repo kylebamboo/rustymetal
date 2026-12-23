@@ -16,9 +16,11 @@ use rustymetal::{Array, AttnImpl, AttnMask, Device, Dtype, ExecMode, radix_trunk
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+mod edge_cases;
 
-fn check_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &str) {
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn check_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: length mismatch");
     let mut worst = (0.0f32, 0usize, 0.0f32, 0.0f32);
     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
@@ -33,7 +35,7 @@ fn check_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &st
     let _ = worst;
 }
 
-fn synth_model(
+pub(crate) fn synth_model(
     layers: usize,
     head_dim: usize,
     h: usize,
@@ -88,7 +90,7 @@ fn synth_model(
     LlamaModel::from_weights(cfg, &Weights::from_arrays(w), dev).unwrap()
 }
 
-fn rand_arr(rng: &mut Rng, shape: &[usize], scale: f32, dt: Dtype) -> Array {
+pub(crate) fn rand_arr(rng: &mut Rng, shape: &[usize], scale: f32, dt: Dtype) -> Array {
     let v: Vec<f32> = (0..shape.iter().product()).map(|_| rng.uniform(-scale, scale)).collect();
     Array::from_slice(&v, shape, Device::Gpu).unwrap().try_astype(dt).unwrap()
 }
@@ -311,7 +313,7 @@ fn radix_trunk_production_gqa_mixed_batch_and_unequal_spec_spans() {
 }
 
 /// Independent hand-written base-`e` merge oracle using ONLY `reference::ops` + `reference::math`.
-fn reference_ops_merge_oracle(
+pub(crate) fn reference_ops_merge_oracle(
     q: &[f32],
     k_trunk: &[f32],
     v_trunk: &[f32],

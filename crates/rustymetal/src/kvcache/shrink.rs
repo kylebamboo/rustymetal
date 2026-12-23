@@ -115,6 +115,7 @@ impl KvCache {
         } else {
             rows.max(min_keep)
         };
+        self.invalidate_logical_views();
         let mut released: usize = 0;
         let mut cached_idx: Option<((usize, usize, usize, Device), BypassArray)> = None;
 

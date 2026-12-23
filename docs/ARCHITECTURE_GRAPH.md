@@ -55,18 +55,18 @@ flowchart TD
 
 | Rank | Shortcut | Layers | Paths | First Site |
 | ---: | :--- | :--- | ---: | :--- |
-| 1 | `serve` -> `lora` | `M7` -> `M5` | 731 | `crates/rustymetal/src/serve/engine/tick.rs:394` |
+| 1 | `serve` -> `lora` | `M7` -> `M5` | 731 | `crates/rustymetal/src/serve/engine/tick.rs:397` |
 | 2 | `lora` -> `nn` | `M5` -> `M3` | 539 | `crates/rustymetal/src/lora/active.rs:16` |
 | 3 | `nn` -> `linear` | `M3` -> `M1` | 222 | `crates/rustymetal/src/nn.rs:86` |
 | 4 | `nn` -> `moe` | `M3` -> `M1` | 222 | `crates/rustymetal/src/nn.rs:66` |
 | 5 | `lora` -> `mtp` | `M5` -> `M3` | 175 | `crates/rustymetal/src/lora/saved.rs:243` |
 | 6 | `serve` -> `qwen4` | `M7` -> `M4` | 167 | `crates/rustymetal/src/serve/batch_step/mtp_heads.rs:11` |
 | 7 | `wsp` -> `qwen4` | `M6` -> `M4` | 167 | `crates/rustymetal/src/wsp/path1.rs:12` |
-| 8 | `kvcache` -> `alloc` | `M2` -> `M0` | 155 | `crates/rustymetal/src/kvcache.rs:363` |
+| 8 | `kvcache` -> `alloc` | `M2` -> `M0` | 155 | `crates/rustymetal/src/kvcache.rs:536` |
 | 9 | `kvcache` -> `layout` | `M2` -> `M0` | 155 | `crates/rustymetal/src/kvcache/encode.rs:15` |
 | 10 | `inkling2` -> `kvcache` | `M4` -> `M2` | 150 | `crates/rustymetal/src/inkling2.rs:10` |
 | 11 | `nn` -> `array` | `M3` -> `M1` | 148 | `crates/rustymetal/src/nn.rs:200` |
-| 12 | `nn` -> `eval` | `M3` -> `M1` | 148 | `crates/rustymetal/src/nn/arch_dispatch.rs:332` |
+| 12 | `nn` -> `eval` | `M3` -> `M1` | 148 | `crates/rustymetal/src/nn/arch_dispatch.rs:353` |
 | 13 | `nn` -> `flash` | `M3` -> `M1` | 148 | `crates/rustymetal/src/nn/batch_decode.rs:29` |
 | 14 | `nn` -> `gguf_quant` | `M3` -> `M1` | 148 | `crates/rustymetal/src/nn/layers.rs:2` |
 | 15 | `qwen4` -> `kvcache` | `M4` -> `M2` | 135 | `crates/rustymetal/src/qwen4.rs:6` |
@@ -81,8 +81,8 @@ flowchart TD
 | `upward` | `checkpoint` -> `steer` | `crates/rustymetal/src/checkpoint.rs:214` |
 | `upward` | `deepseek2` -> `prune` | `crates/rustymetal/src/deepseek2.rs:299` |
 | `upward` | `deepseek2` -> `steer` | `crates/rustymetal/src/deepseek2.rs:130` |
-| `upward` | `eval` -> `glm5` | `crates/rustymetal/src/eval/cpu.rs:381` |
-| `upward` | `eval` -> `inkling2` | `crates/rustymetal/src/eval/cpu.rs:375` |
+| `upward` | `eval` -> `glm5` | `crates/rustymetal/src/eval/cpu.rs:384` |
+| `upward` | `eval` -> `inkling2` | `crates/rustymetal/src/eval/cpu.rs:378` |
 | `upward` | `eval` -> `kvcache` | `crates/rustymetal/src/eval/attention.rs:147` |
 | `upward` | `eval` -> `qwen4` | `crates/rustymetal/src/eval/cpu.rs:350` |
 | `upward` | `filemap` -> `array` | `crates/rustymetal/src/filemap.rs:9` |
@@ -109,13 +109,13 @@ flowchart TD
 | `upward` | `glm5` -> `prune` | `crates/rustymetal/src/glm5/model.rs:429` |
 | `upward` | `gpt_oss` -> `prune` | `crates/rustymetal/src/gpt_oss.rs:123` |
 | `upward` | `gpt_oss` -> `steer` | `crates/rustymetal/src/gpt_oss.rs:187` |
-| `upward` | `grad` -> `inkling2` | `crates/rustymetal/src/grad.rs:582` |
+| `upward` | `grad` -> `inkling2` | `crates/rustymetal/src/grad.rs:583` |
 | `upward` | `inkling2` -> `checkpoint` | `crates/rustymetal/src/inkling2.rs:294` |
 | `upward` | `inkling2` -> `lora` | `crates/rustymetal/src/inkling2.rs:165` |
 | `upward` | `inkling2` -> `preflight` | `crates/rustymetal/src/inkling2/safetensors.rs:364` |
 | `upward` | `inkling2` -> `prune` | `crates/rustymetal/src/inkling2.rs:233` |
 | `upward` | `inkling2` -> `wsp` | `crates/rustymetal/src/inkling2/wsp_probe.rs:18` |
-| `upward` | `kvcache` -> `nn` | `crates/rustymetal/src/kvcache/checkpoint.rs:477` |
+| `upward` | `kvcache` -> `nn` | `crates/rustymetal/src/kvcache/checkpoint.rs:502` |
 | `upward` | `linear` -> `deepseek2` | `crates/rustymetal/src/linear/hybrid.rs:92` |
 | `upward` | `linear` -> `gemma4` | `crates/rustymetal/src/linear/hybrid.rs:89` |
 | `upward` | `linear` -> `inkling2` | `crates/rustymetal/src/linear/hybrid.rs:86` |
@@ -154,19 +154,19 @@ flowchart TD
 | `upward` | `muse` -> `steer` | `crates/rustymetal/src/muse.rs:7` |
 | `upward` | `nemotron_h` -> `prune` | `crates/rustymetal/src/nemotron_h.rs:147` |
 | `upward` | `nn` -> `checkpoint` | `crates/rustymetal/src/nn/model.rs:534` |
-| `upward` | `nn` -> `deepseek2` | `crates/rustymetal/src/nn/arch_dispatch.rs:408` |
+| `upward` | `nn` -> `deepseek2` | `crates/rustymetal/src/nn/arch_dispatch.rs:429` |
 | `upward` | `nn` -> `finetune` | `crates/rustymetal/src/nn/model.rs:191` |
-| `upward` | `nn` -> `gemma4` | `crates/rustymetal/src/nn/arch_dispatch.rs:404` |
-| `upward` | `nn` -> `glm5` | `crates/rustymetal/src/nn/arch_dispatch.rs:429` |
-| `upward` | `nn` -> `gpt_oss` | `crates/rustymetal/src/nn/arch_dispatch.rs:419` |
-| `upward` | `nn` -> `inkling2` | `crates/rustymetal/src/nn/arch_dispatch.rs:287` |
-| `upward` | `nn` -> `llama4` | `crates/rustymetal/src/nn/arch_dispatch.rs:383` |
+| `upward` | `nn` -> `gemma4` | `crates/rustymetal/src/nn/arch_dispatch.rs:425` |
+| `upward` | `nn` -> `glm5` | `crates/rustymetal/src/nn/arch_dispatch.rs:450` |
+| `upward` | `nn` -> `gpt_oss` | `crates/rustymetal/src/nn/arch_dispatch.rs:440` |
+| `upward` | `nn` -> `inkling2` | `crates/rustymetal/src/nn/arch_dispatch.rs:308` |
+| `upward` | `nn` -> `llama4` | `crates/rustymetal/src/nn/arch_dispatch.rs:404` |
 | `upward` | `nn` -> `lora` | `crates/rustymetal/src/nn/batch_decode.rs:244` |
-| `upward` | `nn` -> `muse` | `crates/rustymetal/src/nn/arch_dispatch.rs:252` |
+| `upward` | `nn` -> `muse` | `crates/rustymetal/src/nn/arch_dispatch.rs:273` |
 | `upward` | `nn` -> `nanbeige` | `crates/rustymetal/src/nn/model.rs:62` |
 | `upward` | `nn` -> `nemochonk` | `crates/rustymetal/src/nn/arch_dispatch.rs:76` |
 | `upward` | `nn` -> `nemotron_h` | `crates/rustymetal/src/nn/arch_dispatch.rs:60` |
-| `upward` | `nn` -> `qwen4` | `crates/rustymetal/src/nn/arch_dispatch.rs:379` |
+| `upward` | `nn` -> `qwen4` | `crates/rustymetal/src/nn/arch_dispatch.rs:400` |
 | `upward` | `nn` -> `steer` | `crates/rustymetal/src/nn/model.rs:7` |
 | `upward` | `nn` -> `wsp` | `crates/rustymetal/src/nn/model.rs:84` |
 | `upward` | `offload` -> `nn` | `crates/rustymetal/src/offload/cli.rs:8` |

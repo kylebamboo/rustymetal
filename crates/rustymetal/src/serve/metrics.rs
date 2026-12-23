@@ -212,8 +212,9 @@ impl ServeMetrics {
         let ttft_count = ld(&self.ttft_count);
         let ttft_us_sum = ld(&self.ttft_us_sum);
         let ttft_last_us = ld(&self.ttft_last_us);
-        let rt = crate::eval::fast_radix_trunk::radix_trunk_stats();
-        let rt_res = crate::kvcache::radix_trunk_resident_bytes();
+        let owner_id = sched.radix_owner_id();
+        let rt = crate::eval::fast_radix_trunk::radix_trunk_stats_for_owner(owner_id);
+        let rt_res = crate::kvcache::radix_trunk_resident_bytes_for_owner(owner_id);
         ModelMetricsSnapshot {
             queue_depth: sched.total_queue_depth(),
             active_slots,
@@ -342,7 +343,7 @@ fn render(sched: &SharedScheduler) -> String {
          # HELP rustymetal:radix_trunk_queries_batched_total Total GQA query rows batched through Radix-Trunk MMA.\n\
          # TYPE rustymetal:radix_trunk_queries_batched_total counter\n\
          rustymetal:radix_trunk_queries_batched_total {}\n\
-         # HELP rustymetal:radix_trunk_kv_bytes_saved_total Cumulative avoided shared-trunk KV read bytes.\n\
+         # HELP rustymetal:radix_trunk_kv_bytes_saved_total Estimated avoided shared-trunk KV read bytes ((B - 1) * trunk_bytes).\n\
          # TYPE rustymetal:radix_trunk_kv_bytes_saved_total counter\n\
          rustymetal:radix_trunk_kv_bytes_saved_total {}\n\
          # HELP rustymetal:radix_trunk_resident_bytes Deduplicated resident bytes held by live shared KV trunks.\n\
@@ -436,7 +437,7 @@ fn render_router_metrics(
         ("model_decode_stalls_gt50ms_total", "counter", "Verified post-TTFT decode token intervals exceeding 50 ms."),
         ("model_radix_trunk_mma_dispatches_total", "counter", "Number of Radix-Trunk Split-K MMA dispatches."),
         ("model_radix_trunk_queries_batched_total", "counter", "Total GQA query rows batched through Radix-Trunk MMA."),
-        ("model_radix_trunk_kv_bytes_saved_total", "counter", "Cumulative avoided shared-trunk KV read bytes."),
+        ("model_radix_trunk_kv_bytes_saved_total", "counter", "Estimated avoided shared-trunk KV read bytes ((B - 1) * trunk_bytes)."),
         ("model_radix_trunk_resident_bytes", "gauge", "Deduplicated resident bytes held by live shared KV trunks."),
     ];
     let snaps: Vec<(String, ModelMetricsSnapshot, &'static str, bool, u64)> = models

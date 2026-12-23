@@ -89,6 +89,7 @@ impl KvCache {
         t: usize,
         spec_lin: Vec<NewLinear>,
     ) {
+        self.invalidate_logical_views();
         let base_len = self.len;
         self.layers = new;
         self.linear = linear;
@@ -137,6 +138,7 @@ impl KvCache {
                 }
             }
         }
+        self.invalidate_logical_views();
         self.layers = single_layers(new);
         self.linear = linear;
         self.qwen4_idx_k = idx_k;
@@ -170,6 +172,7 @@ impl KvCache {
     }
 
     pub(crate) fn commit_inkling2(&mut self, new: Vec<Option<(Array, Array)>>, conv: Vec<Option<Array>>, t: usize) {
+        self.invalidate_logical_views();
         self.layers = single_layers(new);
         self.inkling2_conv = conv;
         self.spec_steps = None;
@@ -197,6 +200,7 @@ impl KvCache {
     }
 
     pub(crate) fn restore_graph_undo(&mut self, undo: KvGraphUndo) {
+        self.invalidate_logical_views();
         self.layers = undo.layers;
         self.shared_trunk = undo.shared_trunk;
         self.trunk_len = undo.trunk_len;

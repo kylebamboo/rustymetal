@@ -463,6 +463,7 @@ pub(in crate::serve) fn cancel_active_slot(
     let cache_ok = !slot.cache.poisoned && crate::eval(&slot.cache.arrays()).is_ok();
     if !cache_ok {
         if let Ok(mut fresh) = model.new_cache_with(kv_cfg) {
+            fresh.set_radix_owner_id(sched.radix_owner_id());
             fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
             slot.cache = fresh;
         }

@@ -363,7 +363,10 @@ impl KvCache {
         config.validate(m.config.head_dim)?;
         config.check_activation(m.activation_dtype())?;
         let mut cache = KvCache::new(m.cache_layers(), config);
-        cache.allow_shared_trunk = m.supports_shared_kv_trunk();
+        cache.allow_shared_trunk = m.supports_shared_kv_trunk()
+            && config.window.is_none()
+            && config.quant.is_none()
+            && config.store_dt(m.activation_dtype()) == Dtype::F16;
         let mut attn_idx = m.layers.iter().enumerate().filter_map(|(i, l)| matches!(l.mixer, crate::nn::Mixer::Attention(_)).then_some(i));
         if let Some(first) = attn_idx.next() {
             let last = attn_idx.next_back().unwrap_or(first);

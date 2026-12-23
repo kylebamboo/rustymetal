@@ -165,8 +165,9 @@ impl LlamaModel {
 
     /// An empty cache in the default (full) mode.
     pub fn new_cache(&self) -> KvCache {
-        let mut cache = KvCache::new(self.cache_layers(), KvCacheConfig::default());
-        cache.allow_shared_trunk = self.supports_shared_kv_trunk();
+        let cfg = KvCacheConfig::default();
+        let mut cache = KvCache::new(self.cache_layers(), cfg);
+        cache.allow_shared_trunk = self.supports_shared_kv_trunk() && cfg.store_dt(self.activation_dtype()) == crate::Dtype::F16;
         cache
     }
 

@@ -27,6 +27,7 @@ struct T1RadixTrunkParams {
 };
 
 inline bool t1_rt_is_nan(float x) { return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u; }
+inline bool t1_rt_is_nonfinite(float x) { return (as_type<uint>(x) & 0x7f800000u) == 0x7f800000u; }
 inline bool t1_rt_is_pos_inf(float x) { return as_type<uint>(x) == 0x7f800000u; }
 inline bool t1_rt_is_neg_inf(float x) { return as_type<uint>(x) == 0xff800000u; }
 inline float t1_rt_qnan() { return as_type<float>(0x7fc00000u); }
@@ -138,9 +139,9 @@ template <typename QT, uint D, uint NSG_D>
         return;
     }
 
-    threadgroup QT Qs[BR][Q_STRIDE];
-    threadgroup half KVs[BC][72];
-    threadgroup float Ps[BR][BC + 8];
+    alignas(16) threadgroup QT Qs[BR][Q_STRIDE];
+    alignas(16) threadgroup half KVs[BC][72];
+    alignas(16) threadgroup float Ps[BR][BC + 8];
     threadgroup float xs[2][NSG_D][8];
     threadgroup uint xpoison[2][NSG_D][8];
 
@@ -418,7 +419,7 @@ template <typename QT, uint D>
         m_sg = new_m;
         _Pragma("unroll") for (uint e = 0; e < EPT; ++e) {
             const float vv = float(vb[row_off + e * 32u + lane]);
-            if (t1_rt_is_nan(vv)) {
+            if (t1_rt_is_nonfinite(vv) || t1_rt_is_nonfinite(o_reg[e])) {
                 o_reg[e] = t1_rt_qnan();
             } else {
                 o_reg[e] = has_valid ? fma(o_reg[e], alpha, p * vv) : (p * vv);
@@ -460,15 +461,20 @@ template <typename QT, uint D>
             const float ls = sl[s];
             if (t1_rt_is_neg_inf(ms) && ls == 0.0f) continue;
             const float os = so[s][col];
-            if (t1_rt_is_nan(os)) { col_p = true; break; }
+            if (t1_rt_is_nonfinite(os)) col_p = true;
             if (!hv) {
-                ma = ms; la = ls; oa = os; hv = true;
+                ma = ms;
+                la = ls;
+                oa = col_p ? 0.0f : os;
+                hv = true;
             } else {
                 const float mn = t1_rt_max(ma, ms);
                 const float a = (ma == mn) ? 1.0f : fast::exp(ma - mn);
                 const float b = (ms == mn) ? 1.0f : fast::exp(ms - mn);
                 la = fma(la, a, ls * b);
-                oa = fma(oa, a, os * b);
+                if (!col_p) {
+                    oa = fma(oa, a, os * b);
+                }
                 ma = mn;
             }
         }
@@ -519,7 +525,7 @@ template <typename QT>
             break;
         }
         const float os = p[2ul + col];
-        if (t1_rt_is_nan(os)) {
+        if (t1_rt_is_nonfinite(os)) {
             poison = true;
             break;
         }
@@ -539,9 +545,9 @@ template <typename QT>
     }
 
     float out_v = t1_rt_qnan();
-    if (!poison && has_valid && l_acc > 0.0f && !t1_rt_is_nan(l_acc) && !t1_rt_is_nan(o_acc)) {
+    if (!poison && has_valid && l_acc > 0.0f && !t1_rt_is_nonfinite(l_acc) && !t1_rt_is_nonfinite(o_acc)) {
         const float q = o_acc / l_acc;
-        if (!t1_rt_is_nan(q)) out_v = q;
+        if (!t1_rt_is_nonfinite(q)) out_v = q;
     }
     O[ulong(row) * P.d + col] = t1_store_exact<QT>(out_v);
 }
