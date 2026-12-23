@@ -133,8 +133,8 @@ flowchart TD
 | `upward` | `lora` -> `steer` | `crates/rustymetal/src/lora/ffn.rs:230` |
 | `upward` | `mamba2` -> `nn` | `crates/rustymetal/src/mamba2.rs:11` |
 | `upward` | `mla` -> `kvcache` | `crates/rustymetal/src/mla.rs:447` |
-| `upward` | `moe` -> `gemma4` | `crates/rustymetal/src/moe.rs:493` |
-| `upward` | `moe` -> `gpt_oss` | `crates/rustymetal/src/moe.rs:540` |
+| `upward` | `moe` -> `gemma4` | `crates/rustymetal/src/moe.rs:496` |
+| `upward` | `moe` -> `gpt_oss` | `crates/rustymetal/src/moe.rs:543` |
 | `upward` | `moe` -> `grad` | `crates/rustymetal/src/moe/vjp.rs:36` |
 | `upward` | `moe` -> `moe_store` | `crates/rustymetal/src/moe/layer.rs:68` |
 | `upward` | `moe` -> `nn` | `crates/rustymetal/src/moe/layer.rs:7` |

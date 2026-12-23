@@ -96,7 +96,7 @@ fn shared_moe_bucket_runs_once_per_layer() -> Result<()> {
 }
 
 /// Fused T1 `mm16_act` (`gate+up+SwiGLU`) + `mm16` (`down`) on the same `idx` (LFM2 `E=32, top_k=4`,
-/// `rows/E = 16 <= 64`) share one `bm = 16` `moe_bucket`: 1 `moe_bucket` + 1 `mm16_act` + 1 `mm16` = 3 dispatches.
+/// `rows/E = 16 <= 32`) share one `bm = 16` `moe_bucket`: 1 `moe_bucket` + 1 `mm16_act` + 1 `mm16` = 3 dispatches.
 #[test]
 fn shared_moe_bucket_mm16_act_and_down_runs_in_three_dispatches() -> Result<()> {
     let (e, d, im, t, sp) = (32usize, 128usize, 96usize, 128usize, 4usize);
@@ -118,20 +118,20 @@ fn shared_moe_bucket_mm16_act_and_down_runs_in_three_dispatches() -> Result<()> 
     Ok(())
 }
 
-/// Locks `t1_moe_gguf_mm16` (`bm == T1_MOE_MM16_BM == 16`, `rows <= E * 64`), `t1_moe_gguf_mm32`
-/// (`bm == SMALL_TILE_M == 32`, `E * 64 < rows <= E * 256`), and `t1_moe_gguf_mm64`
+/// Locks `t1_moe_gguf_mm16` (`bm == T1_MOE_MM16_BM == 16`, `rows <= E * 32`), `t1_moe_gguf_mm32`
+/// (`bm == SMALL_TILE_M == 32`, `E * 32 < rows <= E * 256`), and `t1_moe_gguf_mm64`
 /// (`bm == TILE_M == 64`, `rows > E * 256`) bucketed tile selection, plus `FastGatherGgufAct`
 /// (`bm == 16`, `gx = [ceil(N/8), ceil(K/8), ceil(N/32), ceil(K/64)]`, lifted above `E * 4`).
 #[test]
 fn t1_moe_gguf_mm_tile_selection_matches_rows_per_expert_threshold() -> Result<()> {
     let cases: &[(GgufFormat, usize, usize, usize, usize, usize)] = &[
-        // Ordinary K = 512, E = 2: rows=48 -> mm16 (<= E*64=128), rows=200 -> mm32 (<= E*256=512), rows=520 -> mm64
+        // Ordinary K = 512, E = 2: rows=48 -> mm16 (<= E*32=64), rows=200 -> mm32 (<= E*256=512), rows=520 -> mm64
         (GgufFormat::Q5K, 2, 71, 512, 48, MatmulParams::T1_MOE_MM16_BM),
         (GgufFormat::Q5K, 2, 71, 512, 200, MatmulParams::SMALL_TILE_M),
         (GgufFormat::Q5K, 2, 71, 512, 520, MatmulParams::TILE_M),
         (GgufFormat::NVFP4, 2, 71, 512, 520, MatmulParams::TILE_M),
         (GgufFormat::Q2_0, 2, 71, 512, 520, MatmulParams::TILE_M),
-        // Odd-K (K % 64 == 32), E = 3: rows=48 -> mm16 (<= E*64=192), rows=200 -> mm32 (<= E*256=768), rows=770 -> mm64
+        // Odd-K (K % 64 == 32), E = 3: rows=48 -> mm16 (<= E*32=96), rows=200 -> mm32 (<= E*256=768), rows=770 -> mm64
         (GgufFormat::Q8_0, 3, 35, 32, 48, MatmulParams::T1_MOE_MM16_BM),
         (GgufFormat::Q8_0, 3, 35, 32, 200, MatmulParams::SMALL_TILE_M),
         (GgufFormat::Q8_0, 3, 35, 32, 770, MatmulParams::TILE_M),
@@ -268,6 +268,312 @@ fn fast_gather_gguf_act_decode_carveout_and_cap_boundaries() -> Result<()> {
                         n.div_ceil(32) as u32,
                         k.div_ceil(64) as u32,
                     ]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Locks `GATHER_MM16_ROWS_PER_EXPERT == 32` at the `gpt-oss-20b-MXFP4` shape
+/// (`E=32, N=2880, K=2880`): `rows=1024` (`rows/E = 32`) -> `bm = 16`, while `rows=1025` and
+/// `rows=2048` (`pp512`, `rows/E = 64`) -> `bm = 32` (`t1_moe_gguf_mm32`, `gx = [360, 360, 45, 45]`).
+/// Also checks `E=2` `MXFP4` boundaries (`rows=48` `mm16`, `rows=65, 160` `mm32`, `rows=520` `mm64`).
+#[test]
+fn gpt_oss_mxfp4_tile_selection_locks_mm16_at_32_and_mm32_at_64_rows_per_expert() -> Result<()> {
+    let (e, n, k) = (32usize, 2880usize, 2880usize);
+    let qs = Array::scalar(0.0f32, Device::Cpu)?.try_broadcast_to(&[e, n, k / 8])?;
+    let mt = Array::scalar(0.0f32, Device::Cpu)?.try_broadcast_to(&[e, n, k / 32])?;
+    let prim = Prim::FastGatherGgufMatmul(GgufFormat::MXFP4);
+    for (t, slots, want_bm) in [
+        (256usize, 4usize, MatmulParams::T1_MOE_MM16_BM), // rows=1024 == E*32 -> mm16
+        (1025, 1, MatmulParams::SMALL_TILE_M),            // rows=1025 == E*32+1 -> mm32
+        (512, 4, MatmulParams::SMALL_TILE_M),             // rows=2048 == E*64 (gpt-oss pp512) -> mm32
+    ] {
+        let x = Array::scalar(0.0f32, Device::Cpu)?.try_broadcast_to(&[t, slots, k])?;
+        let idx = Array::from_indices(&[0u32], &[1, 1], Device::Cpu)?.try_broadcast_to(&[t, slots])?;
+        let inputs = vec![x, idx, qs.clone(), mt.clone()];
+        let node = Array::op(prim, Dtype::F16, vec![t, slots, n], Device::Cpu, inputs.clone())?;
+        let Some(spec) = bucket_spec(prim, &node, &inputs, true)? else {
+            return Err(Error::Internal("expected bucketed MXFP4 spec".into()));
+        };
+        assert_eq!(spec.bm, want_bm, "E={e} rows={}", t * slots);
+        assert_eq!(spec.gx, [360, 360, 45, 45], "gpt-oss N=2880 K=2880 gx");
+        let Some(no_sg) = bucket_spec(prim, &node, &inputs, false)? else {
+            return Err(Error::Internal("expected T2 fallback spec".into()));
+        };
+        assert_eq!(no_sg.bm, MatmulParams::SMALL_TILE_M, "no-simdgroup fallback must not emit bm=16");
+    }
+
+    // E=2 MXFP4 boundaries including rows=160 (`moe_mm32`)
+    let (e2, n2, k2) = (2usize, 71usize, 512usize);
+    let raw = vec![0u8; e2 * n2 * (k2 / GgufFormat::MXFP4.block_elems()) * GgufFormat::MXFP4.block_bytes()];
+    let w2 = GgufWeight::from_blocks(&raw, GgufFormat::MXFP4, &[e2, n2, k2], Device::Cpu)?;
+    for (rows, want_bm) in [
+        (48usize, MatmulParams::T1_MOE_MM16_BM),
+        (65, MatmulParams::SMALL_TILE_M),
+        (160, MatmulParams::SMALL_TILE_M),
+        (520, MatmulParams::TILE_M),
+    ] {
+        let x = Array::from_slice(&vec![0.0f32; rows * k2], &[rows, 1, k2], Device::Cpu)?;
+        let idx = Array::from_indices(&vec![0u32; rows], &[rows, 1], Device::Cpu)?;
+        let y = x.try_fast_gather_gguf_matmul(&idx, &w2)?;
+        let Some((p, ins)) = y.pending() else {
+            return Err(Error::Internal("pending FastGatherGgufMatmul".into()));
+        };
+        let Some(spec) = bucket_spec(p, &y, &ins, true)? else {
+            return Err(Error::Internal("expected bucketed spec".into()));
+        };
+        assert_eq!(spec.bm, want_bm, "MXFP4 E=2 rows={rows}");
+    }
+    Ok(())
+}
+
+fn synthetic_mxfp4_blocks(rng: &mut reference::rng::Rng, n_rows: usize, k: usize) -> Result<Vec<u8>> {
+    let w_f32: Vec<f32> = (0..n_rows * k).map(|_| rng.uniform(-0.7, 0.7)).collect();
+    let mut out = crate::gguf_quantize::encode(crate::gguf::GgmlType::MXFP4, &w_f32, k, 1, None)?;
+    let bsz = GgufFormat::MXFP4.block_bytes();
+    let n_blocks = out.len() / bsz;
+    for bi in 0..n_blocks {
+        let blk = &mut out[bi * bsz..(bi + 1) * bsz];
+        // Inject e=0 and e=1 subnormal-underflow scales and nibble 0x8 (+0.0h) alongside quantized blocks.
+        match bi % 37 {
+            0 => blk[0] = 0u8,
+            1 => blk[0] = 1u8,
+            _ => {}
+        }
+        if bi % 19 == 0 {
+            blk[1] = 0x80;
+        }
+    }
+    Ok(out)
+}
+
+fn assert_mxfp4_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+    for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!(g.is_finite(), "{label}[{i}]: non-finite got={g} (want={w})");
+        let diff = (g - w).abs();
+        assert!(
+            diff <= abs_tol + rel_tol * w.abs(),
+            "{label}[{i}]: got={g} want={w} diff={diff} (abs_tol={abs_tol} rel_tol={rel_tol})"
+        );
+    }
+}
+
+/// Verifies T1 `t1_moe_gguf_mm32_mxfp4_*` vs T2 `Exact` parity and repeat determinism at:
+/// 1. `rows/E = 64` (`E=32, T=512, slots=4 -> rows=2048`, `gpt-oss-20b-MXFP4` `pp512` ratio)
+///    across `K in {96, 128}` (`K % 64 == 32` odd tail + even `st.e1` cache) and `{F32, F16, BF16}`.
+/// 2. `E=2, rows=160` (`E*32 < 160 <= E*256`, `moe_mm32` coverage) across `K in {96, 512}`,
+///    `{F32, F16, BF16}`, plus T2 `Exact` GPU == CPU `0-ULP` check.
+#[test]
+fn t1_mxfp4_moe_mm32_parity_at_gpt_oss_ratio_and_e2_rows160() -> Result<()> {
+    let mut rng = reference::rng::Rng::new(0x0554_2048);
+    let configs: &[(usize, usize, usize, usize, usize, bool)] = &[
+        // (e, t, slots, n, k, check_t2_cpu)
+        (32, 512, 4, 71, 96, false),
+        (32, 512, 4, 71, 128, false),
+        (2, 160, 1, 71, 96, true),
+        (2, 160, 1, 71, 512, false),
+    ];
+    for &(e, t, slots, n, k, check_t2_cpu) in configs {
+        let rows = t * slots;
+        let raw = synthetic_mxfp4_blocks(&mut rng, e * n, k)?;
+        let w_gpu = GgufWeight::from_blocks(&raw, GgufFormat::MXFP4, &[e, n, k], Device::Gpu)?;
+        let xv: Vec<f32> = (0..rows * k).map(|_| rng.uniform(-0.35, 0.35)).collect();
+        let idx_v: Vec<u32> = (0..rows).map(|r| ((r * 7 + r / 5) % e) as u32).collect();
+        let idx_gpu = Array::from_indices(&idx_v, &[t, slots], Device::Gpu)?;
+        let x_f32 = Array::from_slice(&xv, &[t, slots, k], Device::Gpu)?;
+
+        for (dt, abs_tol, rel_tol) in [
+            (Dtype::F32, 1.5e-2f32, 5e-3f32),
+            (Dtype::F16, 1.5e-2f32, 5e-3f32),
+            (Dtype::BF16, 3.5e-2f32, 2.5e-2f32),
+        ] {
+            let x = x_f32.try_astype(dt)?;
+            let fast = x.try_fast_gather_gguf_matmul(&idx_gpu, &w_gpu)?;
+            if let Some((prim, ins)) = fast.pending() {
+                let Some(spec) = bucket_spec(prim, &fast, &ins, true)? else {
+                    return Err(Error::Internal("expected bucketed MXFP4 moe_mm32".into()));
+                };
+                assert_eq!(spec.bm, MatmulParams::SMALL_TILE_M, "E={e} rows={rows} K={k} must select mm32");
+            }
+            let fast2 = x.try_fast_gather_gguf_matmul(&idx_gpu, &w_gpu)?;
+            let exact = x.try_gather_gguf_matmul(&idx_gpu, &w_gpu)?;
+            assert_eq!(
+                fast.to_bits()?,
+                fast2.to_bits()?,
+                "T1 MXFP4 moe_mm32 repeat determinism E={e} rows={rows} K={k} {dt:?}"
+            );
+            let got = fast.try_astype(Dtype::F32)?.to_vec()?;
+            let want = exact.try_astype(Dtype::F32)?.to_vec()?;
+            assert_mxfp4_close(&got, &want, abs_tol, rel_tol, &format!("MXFP4 moe_mm32 E={e} rows={rows} K={k} {dt:?}"));
+
+            if check_t2_cpu && dt == Dtype::F32 {
+                let w_cpu = GgufWeight::from_blocks(&raw, GgufFormat::MXFP4, &[e, n, k], Device::Cpu)?;
+                let x_cpu = Array::from_slice(&xv, &[t, slots, k], Device::Cpu)?;
+                let idx_cpu = Array::from_indices(&idx_v, &[t, slots], Device::Cpu)?;
+                let exact_cpu = x_cpu.try_gather_gguf_matmul(&idx_cpu, &w_cpu)?;
+                assert_eq!(exact.to_bits()?, exact_cpu.to_bits()?, "T2 Exact MXFP4 GPU==CPU 0-ULP");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Exhaustive `256 x 16 = 4,096`-pair `(e, nib)` `0-ULP` staged-`half` bit-equality verification
+/// (host oracle + real Metal GPU `T1DeqTile<T1GgufMXFP4, 64u|32u>` under `CompileOptions::fast_t1()`)
+/// proving `half(T1_MXFP4[nib] * t1_mxfp4_scale_half(e))` matches `half((T1_MXFP4[nib] * b) * a)`
+/// bit-for-bit across all 256 exponents and all 16 E2M1 nibbles, explicitly pinning `0x0000`
+/// (`+0.0h` for nib `0x0`, `0x8`, and `e < 2, kv > 0`) and `0x8000` (`-0.0h` for `e < 2, kv < 0`).
+#[test]
+fn t1_mxfp4_staged_half_exhaustive_4096_pairs_zero_ulp() -> Result<()> {
+    const LUT: [f32; 16] = [
+        0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+        0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0,
+    ];
+    let mut host_bits = [[0u16; 16]; 256];
+    let (mut pos_zero_checked, mut neg_zero_checked) = (0usize, 0usize);
+    for e in 0u32..=255 {
+        let scale_half = if e < 2 { 0.0f32 } else { f32::from_bits((e - 1) << 23) };
+        let (a, b) = if e < 2 {
+            (f32::from_bits((e + 63) << 23), f32::from_bits(63 << 23))
+        } else {
+            (f32::from_bits((e - 1) << 23), 1.0f32)
+        };
+        for nib in 0usize..16 {
+            let kv = LUT[nib];
+            let new_h = reference::fp::f32_to_f16(kv * scale_half);
+            let old_h = reference::fp::f32_to_f16((kv * b) * a);
+            assert_eq!(new_h, old_h, "host e={e} nib={nib}: new=0x{new_h:04x} old=0x{old_h:04x}");
+            if nib == 0 || nib == 8 || (e < 2 && nib <= 7) {
+                assert_eq!(new_h, 0x0000u16, "e={e} nib={nib} must stage +0.0h (0x0000)");
+                pos_zero_checked += 1;
+            } else if e < 2 && nib >= 9 {
+                assert_eq!(new_h, 0x8000u16, "e={e} nib={nib} must stage -0.0h (0x8000)");
+                neg_zero_checked += 1;
+            }
+            host_bits[e as usize][nib] = new_h;
+        }
+    }
+    assert_eq!(pos_zero_checked, 256 * 2 + 2 * 7);
+    assert_eq!(neg_zero_checked, 2 * 7);
+
+    // GPU probe: run actual `T1DeqTile<T1GgufMXFP4, 64u|32u>` vs `T1GgufMXFP4::seg + deq_word_half4`
+    // across N=256 rows x K=96 (3 blocks of 32: blk0=e, blk1=e^1 [st.e1 cache], blk2=(e+1)&0xff [odd tail]).
+    let ctx = kernels::Context::new()?;
+    let mut src = String::new();
+    src.push_str(include_str!("../../../kernels/src/msl/fast/prelude_t1.metal"));
+    src.push('\n');
+    src.push_str(include_str!("../../../kernels/src/msl/fast/gguf_policies_t1.metal"));
+    src.push('\n');
+    src.push_str(include_str!("../../../kernels/src/msl/fast/gguf_fp4_t1.metal"));
+    src.push('\n');
+    src.push_str(include_str!("../../../kernels/src/msl/fast/gguf_deq_tile_t1.metal"));
+    src.push_str(
+        r#"
+template <uint BK>
+[[kernel]] void probe_mxfp4_exhaustive(
+    device const uint* QS [[buffer(0)]],
+    device const uint* MT [[buffer(1)]],
+    device ushort* out_tile [[buffer(2)]],
+    device ushort* out_table [[buffer(3)]],
+    constant uint& N [[buffer(4)]],
+    constant uint& K [[buffer(5)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint col = tg.x;
+    if (col >= N) return;
+    constexpr uint NT = BK / 16u;
+    threadgroup half bs_tile[BK];
+    threadgroup half bs_table[BK];
+    typename T1DeqTile<T1GgufMXFP4, BK>::State st;
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        if (tid < NT) {
+            T1DeqTile<T1GgufMXFP4, BK>::step(QS, MT, ulong(col), true, k0, tid, K, st, bs_tile);
+            const uint dst = tid << 4u;
+            const uint k_seg = k0 + dst;
+            if (k_seg < K) {
+                const T1GgufMXFP4::Meta seg_m = T1GgufMXFP4::seg(MT, ulong(col), k_seg, K);
+                const ulong wi = T1QL<T1GgufMXFP4>::at(ulong(col), k_seg, K);
+                uint ws[2];
+                t1_load_seg_words_shared<T1GgufMXFP4, 2u>(QS, wi, ws);
+                for (uint jj = 0u; jj < 2u; ++jj) {
+                    const T1GgufMXFP4::Meta mw = T1GgufMXFP4::word(seg_m, jj);
+                    T1GgufMXFP4::deq_word_half4(ws[jj], mw, bs_table + dst + jj * 8u);
+                }
+            } else {
+                t1_zero_half16(bs_table + dst);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < NT) {
+            const uint dst = tid << 4u;
+            const uint k_seg = k0 + dst;
+            if (k_seg < K) {
+                for (uint i = 0u; i < 16u; ++i) {
+                    const uint g = col * K + k_seg + i;
+                    out_tile[g] = as_type<ushort>(bs_tile[dst + i]);
+                    out_table[g] = as_type<ushort>(bs_table[dst + i]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+template [[host_name("probe_mxfp4_ex_bk64")]] [[kernel]] void probe_mxfp4_exhaustive<64u>(
+    device const uint*, device const uint*, device ushort*, device ushort*, constant uint&, constant uint&, uint3, uint);
+template [[host_name("probe_mxfp4_ex_bk32")]] [[kernel]] void probe_mxfp4_exhaustive<32u>(
+    device const uint*, device const uint*, device ushort*, device ushort*, constant uint&, constant uint&, uint3, uint);
+"#,
+    );
+    let lib = ctx.library_from(&src, &kernels::metal::CompileOptions::fast_t1()?)?;
+    let (n, k) = (256usize, 96usize);
+    let mut qs = vec![0u32; n * (k / 8)];
+    let mut mt = vec![0u16; n * (k / 32)];
+    for row in 0..n {
+        mt[row * 3] = row as u16;
+        mt[row * 3 + 1] = (row ^ 1) as u16;
+        mt[row * 3 + 2] = ((row + 1) & 0xff) as u16;
+        for w in 0..(k / 8) {
+            let mut word = 0u32;
+            for lane in 0..8usize {
+                let nib = ((w * 8 + lane) & 0xf) as u32;
+                word |= nib << (4 * lane);
+            }
+            qs[row * (k / 8) + w] = word;
+        }
+    }
+    let qs_buf = ctx.buffer(&qs)?;
+    let mt_buf = ctx.buffer(&mt)?;
+    for (kname, bk) in [("probe_mxfp4_ex_bk64", 64usize), ("probe_mxfp4_ex_bk32", 32usize)] {
+        let pso = ctx.device.new_compute_pipeline(&lib.function(kname)?)?;
+        let out_tile = ctx.empty::<u16>(n * k)?;
+        let out_table = ctx.empty::<u16>(n * k)?;
+        ctx.run(|enc| {
+            enc.set_pipeline(&pso);
+            enc.set_buffer(0, &qs_buf, 0);
+            enc.set_buffer(1, &mt_buf, 0);
+            enc.set_buffer(2, &out_tile, 0);
+            enc.set_buffer(3, &out_table, 0);
+            enc.set_value(4, n as u32);
+            enc.set_value(5, k as u32);
+            enc.dispatch_threadgroups(kernels::metal::MTLSize::x(n), kernels::metal::MTLSize::x(bk / 16));
+            Ok(())
+        })?;
+        let got_tile = out_tile.to_vec::<u16>(0, n * k)?;
+        let got_table = out_table.to_vec::<u16>(0, n * k)?;
+        assert_eq!(got_tile, got_table, "{kname}: GPU T1DeqTile must match two-factor T1GgufMXFP4 table 0-ULP");
+        for row in 0..n {
+            for col_k in 0..k {
+                let e = mt[row * 3 + col_k / 32] as usize;
+                let nib = col_k & 0xf;
+                let got = got_tile[row * k + col_k];
+                let want = host_bits[e][nib];
+                assert_eq!(
+                    got, want,
+                    "{kname} row={row} k={col_k} e={e} nib={nib}: got=0x{got:04x} want=0x{want:04x}"
                 );
             }
         }
