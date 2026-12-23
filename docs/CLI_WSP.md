@@ -167,28 +167,43 @@ owning shard's JSON header, zero `Weights::open_dir`, zero mmap).
 
 ## 4. CLI `rustymetal wsp verify-quant`
 
-Streaming Edit-Delta SNR (`SNR_delta`), delta-cosine, and optional imatrix activation-weighted pooled SNR verifier for post-edit GGUF exports (zero full-tensor or 1 GB 3D expert copy):
+Verify how much of an edit survives GGUF quantisation using Edit-Delta SNR, delta cosine, and optional activation-weighted pooled SNR. This example uses a safetensors base reference and a float GGUF edited reference.
 
 ```bash
 rustymetal wsp verify-quant \
-  (--base-bf16 <base-safetensors-dir> | --base-float-gguf <base-float.gguf>) \
-  (--edited-bf16 <edited-safetensors-dir> | --edited-float-gguf <edited-float.gguf>) \
-  --edits <edits.json> \
-  --base-gguf <base.gguf> \
-  --edited-gguf <edited.gguf> \
-  [--imatrix <path>] [--min-act-snr-db 18.0]
+  --base-bf16 base-safetensors \
+  --edited-float-gguf edited-float.gguf \
+  --edits edits.json \
+  --base-gguf base.gguf \
+  --edited-gguf edited.gguf \
+  --imatrix imatrix.gguf
 ```
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--base-bf16 <dir>` / `--base-float-gguf <file.gguf>` | one required | Base unquantised float reference: safetensors directory (`F32`/`F16`/`BF16`, including Inkling 2 `model.llm.layers.{L}.attn.wo_ud.weight` and `mlp.experts.w2_weight`) or float `.gguf` (`F32`/`F16`/`BF16` only; non-float tensor types refused). Mutually exclusive (`exit(2)`); passing a `.gguf` to `--base-bf16` is refused (`exit(2)`). |
-| `--edited-bf16 <dir>` / `--edited-float-gguf <file.gguf>` | one required | Edited unquantised float reference; same mutual-exclusion, `.gguf` refusal, and float-only GGUF rules as base. |
-| `--edits <edits.json>` | required | Session `edits.json` report carrying `targets` (or `session.targets`) with `gguf_tensor_name`, `layer`, optional `expert`, and `col_indices`. |
-| `--base-gguf <file>` / `--edited-gguf <file>` | required | Base and edited quantised `.gguf` files to compare column-by-column against the float references. |
-| `--imatrix <path>` | none | Optional GGUF or legacy `.dat` importance matrix (`Imatrix::open`) enabling T0 `f64` pooled activation-weighted Edit-Delta SNR (`act_edit_snr_db`, [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §12.5). Refuses missing entries, out-of-bounds `(expert, col)`, non-positive counts, negative/non-finite weights, all-zero edited-column weights, and non-finite SNR. |
-| `--min-act-snr-db <f64>` | `18.0` when `--imatrix` set | Finite `>= 0.0` threshold for `act_edit_snr_db` (`!(act_edit_snr_db < min_act_snr_db)`; exact `18.0` passes). Refused without `--imatrix` (`exit(2)`). |
+| `--base-bf16 <dir>` / `--base-float-gguf <file.gguf>` | one required | Base unquantised float reference: safetensors directory (`F32`/`F16`/`BF16`, including Inkling 2 `model.llm.layers.{L}.attn.wo_ud.weight` and `model.llm.layers.{L}.mlp.experts.w2_weight`) or single-file `.gguf` with `F32`/`F16`/`BF16` selected tensors. The flags are mutually exclusive. Passing both or giving `--base-bf16` a `.gguf` path exits with code 2. |
+| `--edited-bf16 <dir>` / `--edited-float-gguf <file.gguf>` | one required | Edited unquantised float reference; the same rules apply as for the base reference. |
+| `--edits <edits.json>` | required | Session `edits.json` report carrying `targets` (or `session.targets`) with `gguf_tensor_name`, `layer`, optional `expert`, and `col_indices`. Targets ending in `.scale` are skipped. |
+| `--base-gguf <file>` / `--edited-gguf <file>` | required | Single-file base and edited `.gguf` exports to compare against the float references. Selected tensors can be supported quantised types or `F32`/`F16`/`BF16` in a mixed export. |
+| `--imatrix <path>` | none | Optional GGUF or legacy `.dat` importance matrix for pooled activation-weighted Edit-Delta SNR (`act_edit_snr_db`). The contract requires matching entries and valid indices, finite positive counts, finite non-negative weights with at least one positive weight, finite signal and error powers on positive-weight columns, and a finite pooled SNR. See §12.5 for the malformed-input gaps. [WSP contract](FP_CONTRACT_WSP.md) |
+| `--min-act-snr-db <f64>` | `18.0` when `--imatrix` set | Finite `>= 0.0` threshold for `act_edit_snr_db` (`act_edit_snr_db >= min_act_snr_db`; equality passes this gate). Refused without `--imatrix` (`exit(2)`). |
 
-Reads only `unique_edited` columns from safetensors or float GGUFs and single quantised blocks from quantised GGUFs via unified 3D byte-stride offset `expert * nb[2] + row * nb[1] + blk_idx * nb[0]` using `reference::gguf::{repack, dequant_f32}` and T0 `f64` `10.0 * (ln_f64(ratio) / LN_10)` in ascending `(gguf_name, expert, col)` order. Prints JSON with `column_count`, `min_snr_delta_db`, `median_snr_delta_db` (target `>= 15 dB`), `p05_snr_delta_db` (`outlier_flagged` if `< 10 dB`), `min_delta_cosine`, `median_delta_cosine` (target `>= 0.97`), `outlier_flagged`, `act_edit_snr_db` (`null` without `--imatrix`), `min_act_snr_db` (`null` without `--imatrix`), and `passed`.
+The verifier streams one scalar per row of a selected float column or one block per row of a
+selected quantised column. It processes report entries in ascending `(gguf_name, expert, col)`
+order and counts duplicate entries separately. Use single-file GGUFs for both references and
+exports. A split input can silently read another tensor's bytes and report a false pass.
+See the [known verifier gaps](FP_CONTRACT_WSP.md#125-post-edit-quantisation-verification-float-gguf-references--activation-weighted-pooled-snr-wspverify_quant).
+
+The JSON report includes `column_count`, `min_snr_delta_db`, `median_snr_delta_db`,
+`p05_snr_delta_db`, `min_delta_cosine`, `median_delta_cosine`, `outlier_flagged`,
+`act_edit_snr_db`, `min_act_snr_db`, and `passed`. The unweighted gate requires
+`median_snr_delta_db >= 15.0`, `p05_snr_delta_db >= 10.0`, and `median_delta_cosine >= 0.97`.
+Both activation-weighted fields are `null` without `--imatrix`.
+A completed report with `"passed": false` still exits successfully.
+
+**Known implementation gap (`wsp-verify-quant-contract-fixes`).** A NaN p05 is reported as
+`null` and leaves `outlier_flagged` false because the comparison `p05_snr_delta_db < 10.0`
+is false on NaN. The current verifier can return `"passed": true` in this case.
 
 ## 5. C11 ABI & Python `WeightEditSession` (`crates/capi`)
 

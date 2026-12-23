@@ -91,12 +91,14 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).
 - **Fast dense GGUF `mm64` (`BK = 32`) and fused `mm64_act` prefill (`gguf_mm64_t1.metal`):**
-  Dense T1 GGUF `mm64` (`M >= 32`) runs `BM=64, BN=64, BK=32, NSG=4` (`128T`, `10,240 B` unioned
-  SRAM, 2 warp-local `16×32` epilogue passes), and fused `FastGgufAct` lifts the 32-row cap by
-  routing `M = 1..=4` to `qmv_act`, `M = 5..=31` to `t1_gguf_mm16_act`, and `M >= 32` to
-  `t1_gguf_mm64_act` (`BM=64, BN=32` gate+up, `BK=32, NSG=4`, `10,240 B` unioned SRAM, 2 warp-local
-  `8×32` passes, `M > 4` gated on `simdgroup_f16_f32`), applying fast SwiGLU/GeGLU to unrounded
-  `f32` gate × `f32` up sums before a single narrowing vec4/scalar store:
+  Eligible Fast dense GGUF matmuls with `M >= 32` use `mm64` when split-K is not selected.
+  The kernel runs `BM=64, BN=64, BK=32, NSG=4` with 128 threads, 10,240 B of unioned SRAM, and two
+  warp-local `16×32` epilogue passes. Eligible `FastGgufAct` dispatches route `M = 1..=4`
+  to `qmv_act`, `M = 5..=31` to `t1_gguf_mm16_act`, and `M >= 32` to `t1_gguf_mm64_act`.
+  Both tiled activation kernels require `simdgroup_f16_f32`. The fused `mm64_act` uses
+  `BM=64, BN=32` gate+up, `BK=32, NSG=4`, 10,240 B of unioned SRAM, and two warp-local
+  `8×32` passes. It applies fast SwiGLU/GeGLU to the unrounded `f32` gate sum and multiplies
+  by the unrounded `f32` up sum before a single narrowing store.
   [fp-contract/quant.md](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill).
 - **Fast MoE `mm16` / fused `mm16_act` prefill (`moe_mm16_t1.metal`):** Bucketed T1 GGUF MoE prefill
   (`use_fast_bucketed_moe` decode carve-out `rows >= 32 && (rows > 48 || rows * 4 >= E)`) stages activations
@@ -252,6 +254,9 @@ for dense and MoE matmul, including the Q5_K rounding order and FP4 zero codes.
 ### GGUF quantisation (encoder: `reference::gguf_quant`)
 
 Deterministic `reference::ops` block encoders (plain and `--imatrix`-weighted): [fp-contract/gguf-quantiser.md](fp-contract/gguf-quantiser.md), [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md), and [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md). Native importance-matrix collection (`rustymetal imatrix`): [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
+Post-edit quantisation verification streams float references and GGUF export columns and can gate
+T0 pooled activation-weighted Edit-Delta SNR at an inclusive 18 dB by default.
+[WSP verification contract](FP_CONTRACT_WSP.md#125-post-edit-quantisation-verification-float-gguf-references--activation-weighted-pooled-snr-wspverify_quant).
 
 ## Sign, selection and comparison ops
 

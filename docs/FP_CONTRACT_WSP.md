@@ -936,25 +936,52 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `--edited-float-gguf` accept only float GGUF reference tensors (`GgmlType::{F32, F16, BF16}`,
   verified via `info.ty.dtype().is_some()`), refusing quantised reference tensors fail-closed with
   `Error::Unsupported`. Each touched scalar element is streamed directly and widened to `f64` via
-  `f64::from(dt.load(raw))`.
+  `f64::from(dt.load(raw))`. The same scalar read applies to float tensors in the base and edited
+  exports. Quantised export tensors use one block per row at byte offset
+  `data_base + expert * nb[2] + row * nb[1] + blk_idx * nb[0]`, followed by
+  `reference::gguf::repack` and `dequant_f32`. Use single-file GGUFs for all four GGUF inputs.
+  **Known implementation gap (`wsp-verify-quant-contract-fixes`).** For a split input, the
+  scalar and block readers add a sibling tensor's shard-local offset to the primary file's
+  `data_start` and read from the primary file. The offset may land on valid bytes from another
+  tensor, producing plausible JSON and potentially a false pass.
 - **T0 `f64` activation-weighted pooled Edit-Delta SNR (`act_edit_snr_db`, `--imatrix` / `--min-act-snr-db`):**
   All arithmetic uses plain IEEE-754 `f64` (`+ - * /`, owned `reference::rope::ln_f64`, zero FMA)
   and **never** reuses `Imatrix::quant_weights()`'s `f32` `1.0` zero-count sentinel:
   1. Per-column weight `h` for edited `(gguf_name, expert = m, col = j)` with tensor input width `K`:
-     - GGUF imatrix (`counts[m] > 0`): `h = f64::from(in_sum2[m * K + j]) / (counts[m] as f64)`.
-     - Legacy `.dat` imatrix (`ncall > 0`): `h = f64::from(stored[m * K + j]) / (ncall as f64)`.
-     - Refuses missing entries, out-of-bounds `(expert, col)` or width mismatch, `count <= 0` /
-       `ncall <= 0`, and negative or non-finite `h` fail-closed (`Error::InvalidArgument`).
-  2. Accumulate across all edited columns in strictly ascending `(gguf_name, expert, col)` order,
-     using each column's existing T0 `f64` edit-delta powers `sig = true_delta_sq` and
-     `err = delta_err_sq`:
-     - If `h == 0.0`, add `+0.0` (drops the column cleanly).
-     - Otherwise `num += h * sig`, `den += h * err`, `weight_sum += h`.
-  3. Refuse `weight_sum == 0.0` (every edited column has `h == 0.0`).
-  4. `act_edit_snr_db = power_ratio_to_db_t0(num, den)` (`10.0 * (ln_f64(num / max(den, 1e-30)) / LN_10)`).
-     Refuse `!act_edit_snr_db.is_finite()` (`Error::InvalidArgument`).
-  5. **Gate & JSON:** Existing unweighted gates (`median_snr_delta_db >= 15.0`,
-     `p05_snr_delta_db >= 10.0`, `median_delta_cosine >= 0.97`) remain untouched. With `--imatrix`,
-     `passed = unweighted_passed && !(act_edit_snr_db < min_act_snr_db)` (`min_act_snr_db` defaults
-     to `18.0`; exact `18.0` passes). Without `--imatrix`, `act_edit_snr_db` and `min_act_snr_db`
-     serialize as `null` and the activation-weighted gate is disabled.
+     - The raw GGUF F32 count must be finite and its half-away-from-zero rounded integer must be
+       positive. Compute `h = f64::from(in_sum2[m * K + j]) / (counts[m] as f64)`.
+       **Known malformed-input gap (`wsp-verify-quant-contract-fixes`).** The loader applies
+       `v.round() as i64` before validation. A raw `+Inf` saturates to `i64::MAX` and passes
+       the verifier's decoded count check.
+     - The legacy `.dat` integer `ncall` must be positive. Compute
+       `h = f64::from(stored[m * K + j]) / (ncall as f64)`.
+     - `K` is the first dimension of the base export tensor. The GGUF imatrix width must equal
+       `K`. The legacy value count must be divisible by `K` and contain the requested element.
+       Missing entries, invalid widths or indices, decoded `count <= 0` / `ncall <= 0`, and negative
+       or non-finite selected weights return `Error::InvalidArgument`.
+  2. Process one work item per listed column, skipping `.scale` targets. The stable sort uses
+     `(gguf_name, expert.unwrap_or(0), col)` and preserves report order for ties. For each column,
+     in ascending row order, compute `dw = w_new - w_base`, `dq = q_new - q_base`, and
+     `de = dq - dw`. Build `sig` and `err` by adding `dw * dw` and `de * de` respectively.
+     - If `h == 0.0`, add `+0.0` to `num` and `den`. The column still counts in the unweighted report.
+     - For `h > 0.0`, require finite signal and error powers, then execute
+       `weight_sum += h`, `num += h * sig`, then `den += h * err`.
+  3. Refuse `weight_sum == 0.0` (every selected column has `h == 0.0`).
+  4. Require finite pooled `num` and `den` before applying the denominator floor.
+     Set `denom = den` if `den > 1e-30` and `denom = 1e-30` otherwise.
+     Compute `act_edit_snr_db = 10.0 * (ln_f64(num / denom) / LN_10)`.
+     A non-finite result returns `Error::InvalidArgument`.
+     **Known malformed-input gap (`wsp-verify-quant-contract-fixes`).** The accumulator accepts
+     non-finite powers on positive-weight columns and checks finiteness only after conversion to
+     dB. A NaN pooled error sum selects `1e-30` via the denominator conditional. A finite positive
+     signal sum can then yield a finite, inflated SNR.
+  5. **Gate and JSON.** Passing the unweighted gate requires `median_snr_delta_db >= 15.0 &&
+     p05_snr_delta_db >= 10.0 && median_delta_cosine >= 0.97`. The p05 uses linear interpolation
+     in `total_cmp` order. With `--imatrix`, `passed` also requires
+     `act_edit_snr_db >= min_act_snr_db`. The threshold defaults to `18.0` dB and equality passes
+     this check. Without `--imatrix`, the activation-weighted fields are `null` and only the
+     unweighted gate applies.
+     **Known implementation gap (`wsp-verify-quant-contract-fixes`).** Interpolation from a
+     negative-infinite SNR endpoint can produce NaN. The implementation checks
+     `!outlier_flagged`, where `outlier_flagged = p05_snr_delta_db < 10.0`. On NaN the flag
+     is false and p05 serializes as `null`, so the report can still show `passed: true`.
