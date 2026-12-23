@@ -260,41 +260,77 @@ fn t1_moe_q40_qmv_nr4_sg2_zero_ulp_vs_nr2_bias_qnan_and_fallbacks() {
     let _g = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rng = reference::rng::Rng::new(0x4042_2816);
 
-    // Exhaustive all-256-byte Q4_0 nibble verification: 256 bytes = 16 blocks of 32 weights,
-    // scale d = 1.0 (0x3c00), unit x = 1.0 -> exact integer dot product = sum(q_lo - 8 + q_hi - 8).
+    // Exhaustive all-256-byte Q4_0 nibble verification with independent per-byte GPU outputs:
+    // 256 rows of K = 32 (one 18-byte Q4_0 block per row, scale d = 1.0 = 0x3c00).
+    // In `reference::gguf::pack16_q4`, `q[0]` byte 0 packs `(qs[0] & 0x0f) | ((qs[1] & 0x0f) << 4)`
+    // (elements 0 and 1). Setting `qs[0] = (b & 0x0f) | 0x80`, `qs[1] = (b >> 4) | 0x80`, and
+    // `qs[2..16] = 0x88` places exact byte `b` (`0x00..=0xff`) in `q[0]` byte 0 while every other
+    // nibble in the block is `8` (`q - 8 == 0.0`).
     {
-        let mut raw = Vec::with_capacity(16 * 18);
-        for blk in 0..16u8 {
+        let mut raw = Vec::with_capacity(256 * 18);
+        for b in 0u8..=255 {
             raw.extend_from_slice(&0x3c00u16.to_le_bytes()); // f16 1.0
-            for j in 0..16u8 {
-                raw.push(blk * 16 + j);
-            }
+            raw.push((b & 0x0f) | 0x80); // elem 0 = lo nibble, elem 16 = 8 (zero)
+            raw.push((b >> 4) | 0x80); // elem 1 = hi nibble, elem 17 = 8 (zero)
+            raw.extend_from_slice(&[0x88u8; 14]); // elems 2..16, 18..32 = 8 (zero)
         }
-        // Build 1-row [1, 512] dense weight and [1, 1, 512] MoE weight; test every byte with distinct power-of-2 x.
-        let mut xv = vec![0.0f32; 512];
-        for (i, slot) in xv.iter_mut().enumerate() {
-            // Distinct exact dyadic values so any wrong nibble swap/shift changes the exact sum!
-            *slot = match i & 7 {
-                0 => 1.0,
-                1 => -0.5,
-                2 => 0.25,
-                3 => -0.125,
-                4 => 0.0625,
-                5 => -0.03125,
-                6 => 0.015625,
-                _ => -0.0078125,
-            };
+        // Confirm every repacked row `b` actually presents byte `b` in `q[0]` byte 0.
+        let repacked = reference::gguf::repack(GgufFormat::Q4_0, &raw, 256, 32).unwrap();
+        for b in 0..256usize {
+            assert_eq!(repacked.qs[b * 5 + 1] & 0xff, b as u32, "repacked row {b} q[0] byte 0");
         }
-        let w_dense = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[1, 512], Device::Gpu).unwrap();
-        let w_moe = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[1, 1, 512], Device::Gpu).unwrap();
-        let x1 = Array::from_slice(&xv, &[1, 512], Device::Gpu).unwrap();
-        let x3 = Array::from_slice(&xv, &[1, 1, 512], Device::Gpu).unwrap();
+        let w_dense = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[256, 32], Device::Gpu).unwrap();
+        let w_moe = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[1, 256, 32], Device::Gpu).unwrap();
         let idx = Array::from_indices(&[0u32], &[1, 1], Device::Gpu).unwrap();
-        let want = x1.try_gguf_matmul(&w_dense).unwrap().to_bits().unwrap();
-        let got_dense = x1.try_fast_gguf_matmul(&w_dense).unwrap().to_bits().unwrap();
-        let got_moe = x3.try_fast_gather_gguf_matmul(&idx, &w_moe).unwrap().to_bits().unwrap();
-        assert_eq!(got_dense, want, "exhaustive 256-byte dense t1_q40_row_dot fma must match exact 0-ULP");
-        assert_eq!(got_moe, want, "exhaustive 256-byte MoE t1_q40_row_dot fma must match exact 0-ULP");
+
+        // (a) Isolated high-nibble activation: x[1] = 1.0, all others 0.0.
+        // Row `b` isolates `fma(float(b & 0xf0), 0.0625f, -8.0f) == float((b >> 4) - 8)` across
+        // every low-nibble interference pattern `0..16`, with exact `+0.0f` (`0x0000_0000`) at `h = 8`.
+        let mut xv_hi = [0.0f32; 32];
+        xv_hi[1] = 1.0;
+        let x1_hi = Array::from_slice(&xv_hi, &[1, 32], Device::Gpu).unwrap();
+        let x3_hi = Array::from_slice(&xv_hi, &[1, 1, 32], Device::Gpu).unwrap();
+        let want_hi = x1_hi.try_gguf_matmul(&w_dense).unwrap().to_bits().unwrap();
+        let got_dense_hi = x1_hi.try_fast_gguf_matmul(&w_dense).unwrap().to_bits().unwrap();
+        let got_moe_hi = x3_hi.try_fast_gather_gguf_matmul(&idx, &w_moe).unwrap().to_bits().unwrap();
+        assert_eq!(want_hi.len(), 256);
+        assert_eq!(got_dense_hi.len(), 256);
+        assert_eq!(got_moe_hi.len(), 256);
+        let mut inverted_hi = Vec::with_capacity(256);
+        for b in 0..256usize {
+            let h = (b >> 4) as i32;
+            let expected_bits = ((h - 8) as f32).to_bits();
+            let inverted_bits = ((7 - h) as f32).to_bits();
+            inverted_hi.push(inverted_bits);
+            assert_eq!(want_hi[b], expected_bits, "T2 exact hi-nibble row 0x{b:02x}");
+            assert_eq!(got_dense_hi[b], expected_bits, "dense t1_q40_row_dot hi-nibble 0-ULP row 0x{b:02x}");
+            assert_eq!(got_moe_hi[b], expected_bits, "MoE t1_q40_row_dot hi-nibble 0-ULP row 0x{b:02x}");
+            assert_ne!(got_dense_hi[b], inverted_bits, "inverted 7-h mutant must diverge on row 0x{b:02x}");
+            assert_ne!(got_moe_hi[b], inverted_bits, "inverted 7-h mutant must diverge on row 0x{b:02x}");
+        }
+        assert_ne!(got_dense_hi, inverted_hi, "non-equivalent 7-h permutation must differ on dense");
+        assert_ne!(got_moe_hi, inverted_hi, "non-equivalent 7-h permutation must differ on MoE");
+
+        // (b) Injective combined `(lo, hi)` activation: `x[0] = 0.0625, x[1] = 1.0`, mapping all
+        // 256 bytes to 256 strictly distinct exact f32 bit patterns in both kernels.
+        let mut xv_both = [0.0f32; 32];
+        xv_both[0] = 0.0625;
+        xv_both[1] = 1.0;
+        let x1_both = Array::from_slice(&xv_both, &[1, 32], Device::Gpu).unwrap();
+        let x3_both = Array::from_slice(&xv_both, &[1, 1, 32], Device::Gpu).unwrap();
+        let want_both = x1_both.try_gguf_matmul(&w_dense).unwrap().to_bits().unwrap();
+        let got_dense_both = x1_both.try_fast_gguf_matmul(&w_dense).unwrap().to_bits().unwrap();
+        let got_moe_both = x3_both.try_fast_gather_gguf_matmul(&idx, &w_moe).unwrap().to_bits().unwrap();
+        for b in 0..256usize {
+            let expected = (((b >> 4) as i32 - 8) as f32 + ((b & 0x0f) as i32 - 8) as f32 * 0.0625).to_bits();
+            assert_eq!(want_both[b], expected, "T2 exact lo+hi row 0x{b:02x}");
+            assert_eq!(got_dense_both[b], expected, "dense t1_q40_row_dot lo+hi 0-ULP row 0x{b:02x}");
+            assert_eq!(got_moe_both[b], expected, "MoE t1_q40_row_dot lo+hi 0-ULP row 0x{b:02x}");
+        }
+        let mut unique = got_dense_both.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 256, "all 256 byte patterns must map to 256 distinct bit outputs");
     }
 
     // 0-ULP schedule invariance: nr2_sg2 (N=37) vs nr4_sg2 (N=2051 odd tail, K=704 <= 1024; and N=2816, K=704)
