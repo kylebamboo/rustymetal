@@ -150,7 +150,9 @@ fn cli_and_models_config_tq4_flags_and_refusals() {
             "defaults": { "kv_quant": "tq4", "kv_tq4_protect_boundaries": false },
             "models": [
                 { "alias": "a", "path": "/tmp/a.gguf" },
-                { "alias": "b", "path": "/tmp/b.gguf", "kv_quant": "tq-k8v4", "kv_tq4_protect_boundaries": true }
+                { "alias": "b", "path": "/tmp/b.gguf", "kv_quant": "tq-k8v4", "kv_tq4_protect_boundaries": true },
+                { "alias": "c", "path": "/tmp/c.gguf", "kv_quant": "q8" },
+                { "alias": "d", "path": "/tmp/d.gguf", "kv_quant": "none" }
             ]
         }"#,
     )
@@ -159,6 +161,34 @@ fn cli_and_models_config_tq4_flags_and_refusals() {
     assert!(!ok_json.models[0].serve.kv_config.tq4_protect_boundaries);
     assert_eq!(ok_json.models[1].serve.kv_config.quant, Some(KvQuant::TqK8V4));
     assert!(ok_json.models[1].serve.kv_config.tq4_protect_boundaries);
+    assert_eq!(ok_json.models[2].serve.kv_config.quant, Some(KvQuant::Q8));
+    assert!(ok_json.models[2].serve.kv_config.tq4_protect_boundaries, "non-TQ4 override resets inherited flag");
+    assert_eq!(ok_json.models[3].serve.kv_config.quant, None);
+    assert!(ok_json.models[3].serve.kv_config.tq4_protect_boundaries);
+
+    let bad_override = parse_router_config_json(
+        r#"{
+            "defaults": { "kv_quant": "tq4", "kv_tq4_protect_boundaries": false },
+            "models": [ { "alias": "a", "path": "/tmp/a.gguf", "kv_quant": "q8", "kv_tq4_protect_boundaries": false } ]
+        }"#,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(bad_override, Error::InvalidArgument(ref m) if m == ERR_TQ4_PROTECT_REQUIRES_TQ4),
+        "{bad_override:?}"
+    );
+
+    let bad_defaults = parse_router_config_json(
+        r#"{
+            "defaults": { "kv_tq4_protect_boundaries": false },
+            "models": [ { "alias": "a", "path": "/tmp/a.gguf", "kv_quant": "q8" } ]
+        }"#,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(bad_defaults, Error::InvalidArgument(ref m) if m == ERR_TQ4_PROTECT_REQUIRES_TQ4),
+        "{bad_defaults:?}"
+    );
 
     let bad_json = parse_router_config_json(
         r#"{ "models": [ { "alias": "a", "path": "/tmp/a.gguf", "kv_quant": "q8", "kv_tq4_protect_boundaries": true } ] }"#,

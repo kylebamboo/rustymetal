@@ -70,7 +70,6 @@ struct BenchArgs {
     cpu: bool,
     attn: AttnImpl,
     kv_quant: Option<KvQuant>,
-    kv_quant_label: String,
     kv_tq4_protect: bool,
     kv_tq4_protect_explicit: bool,
     kv_dtype: Option<rustymetal::Dtype>,
@@ -89,7 +88,7 @@ impl Default for BenchArgs {
         Self {
             model: None, ctx_len: 8192, pp_tokens: 512, steps: 64,
             exec_label: "fast", exact: false, cpu: false, attn: AttnImpl::Exact,
-            kv_quant: None, kv_quant_label: "none".into(), kv_tq4_protect: true, kv_tq4_protect_explicit: false, kv_dtype: None,
+            kv_quant: None, kv_tq4_protect: true, kv_tq4_protect_explicit: false, kv_dtype: None,
             offload: OffloadOptions::default(), run_eval: false, share: false,
             dry_run: false, assume_yes: false, as_json: false, as_markdown: false,
             models_dir: None,
@@ -148,7 +147,6 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
             "--kv-quant" => {
                 let v = next_val(inline);
                 cfg.kv_quant = rustymetal::kvcache::parse_kv_quant(&v).unwrap_or_else(|e| fail_code(&e.to_string(), 2));
-                cfg.kv_quant_label = v;
             }
             "--kv-dtype" => {
                 let v = next_val(inline);

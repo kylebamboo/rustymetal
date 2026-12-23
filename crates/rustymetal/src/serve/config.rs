@@ -87,9 +87,13 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
     let mut seen = std::collections::HashSet::new();
     for (idx, item) in arr.iter().enumerate() {
         let mut entry = base.clone();
-        let mut tq4_protect_explicit = base_tq4_protect;
-        apply_model_fields(&mut entry, item, &mut tq4_protect_explicit)?;
-        crate::kvcache::validate_tq4_protect_flag(tq4_protect_explicit, entry.serve.kv_config.quant)?;
+        let mut own_tq4_protect = false;
+        apply_model_fields(&mut entry, item, &mut own_tq4_protect)?;
+        if !entry.serve.kv_config.quant.is_some_and(|q| q.is_tq4()) {
+            let bad_default = base_tq4_protect && !base.serve.kv_config.quant.is_some_and(|q| q.is_tq4());
+            crate::kvcache::validate_tq4_protect_flag(own_tq4_protect || bad_default, entry.serve.kv_config.quant)?;
+            entry.serve.kv_config.tq4_protect_boundaries = true;
+        }
         let own_limits = ["image_min_tokens", "image_max_tokens"].iter().any(|k| item.get(k).is_some_and(|v| !v.is_null()));
         let path_str = opt_str(item, "path")?.ok_or_else(|| {
             Error::InvalidArgument(format!("models[{idx}] is missing required string \"path\""))
