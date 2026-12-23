@@ -8,7 +8,7 @@ models in one process: [SERVE_ROUTER.md](SERVE_ROUTER.md). KV persistence and co
 
 **`rustymetal serve`** (alias `server`; `examples/serve/main.rs`, `rustymetal::serve`) runs a zero-crate multi-slot OpenAI-, Anthropic-, Ollama-, & `llama-server`-compatible HTTP/SSE/NDJSON daemon sharing one `mmap`ed model in unified memory across `--slots N|auto` (`-np N`, default `2`; `auto` = min of RAM, split-K `32 / (1 + mtp_k)` and batch caps, logged at startup; up to `16` slots per batched decode pass with continuous piggyback prefill+decode) cooperative KV caches. A Gemma 4 PLE / KV-sharing model (`E4B` / `E2B`) requires `--slots 1` in this build (batched shared-KV decode is not supported yet; `--slots auto` resolves to 1, and an explicit `--slots > 1` is refused with `Error::Unsupported`). Features:
 
-- adaptive `--profile auto|interactive|batch` (default `auto`: architecture-aware MoE/dense floor, queue/saturation ramp, and startup memory-headroom cap) + `--coop-prefill-chunk N` override
+- [cooperative prefill profiles](#serving-profiles) via `--profile auto|interactive|code|desktop|team|batch` (default `auto`) and `--coop-prefill-chunk N`
 - default-on pure-Rust Jinja2 subset for `tokenizer.chat_template` rendering (`--jinja` / `--no-jinja`, `--chat-template`, `--chat-template-file`, `--chat-template-kwargs`). See [Chat template limits](#chat-template-limits).
 - cross-slot Copy-on-Write Radix KV prefix caching (`system` messages, `"cache_control": {"type": "ephemeral"}`, `"cache_prefix_tokens": N`, `"cache_prompt": true|false`, and automatic LCP + hybrid retry anchors)
 - per-slot turn-boundary rewind ring for full-mode recurrent/hybrid caches (`--rewind-slots N`, `--rewind-budget-mib MIB`; [below](#kv-persistence--context-management), contract [fp-contract/kvcache.md](fp-contract/kvcache.md))
@@ -26,6 +26,52 @@ Other flags: `--host` (default `127.0.0.1`), `-p, --port` (`8080`; `0` = ephemer
 ```sh
 rustymetal serve --host 127.0.0.1 --port 8090 --slots 4 --ctx-size 32768 --prefill-chunk 2048 --profile auto --alias my-model model.gguf
 ```
+
+## Serving profiles
+
+The scheduler uses `ceil = min(prefill_chunk, mem_ceiling)`. On GPU, startup headroom
+below 4 GiB caps the chunk at 512 tokens, below 8 GiB at 1024, and otherwise at 2048.
+CPU uses a ceiling of 2048. With active decode, the profile selects the following chunk size.
+
+| Profile | Cooperative prefill while decoding |
+|---|---|
+| `auto` (default) | Uses the interactive floor unless requests are queued, an active request is non-streaming, or all slots are occupied and at least one active prompt exceeds 2048 tokens. Those cases use `ceil`. |
+| `interactive` | Uses the model's floor capped at `ceil`. For MoE geometry `(E, k)`, the floor is `((32 * E) / max(k, 1)).next_power_of_two().clamp(512, 2048)`. A dense model uses 512. |
+| `batch` | Uses `ceil`. |
+| `code`, `team` | Use tile-slack sizing with `c = 2`. |
+| `desktop` | Uses tile-slack sizing with `c = 1` when any decoding request in the eligible batch is streaming, regardless of slot index. Otherwise uses `c = 2`. |
+
+Tile-slack sizing is `max(16, (64 * c).saturating_sub(decode_rows)).min(ceil)`.
+A piggyback batch takes at most one prefilling slot and counts the sampled token and any
+grammar-forced tokens for each included decode slot. The scheduler clamps the prefilling
+chunk to its KV cache chunk and stops at the next prompt boundary or anchor. It suppresses
+MTP, draft-model, and n-gram drafting for the piggyback batch. For standalone prefill during active decode,
+the policy counts one decode row per active slot that has finished prefill.
+
+With no active decode the policy uses `ceil`. Setting `--coop-prefill-chunk N` overrides
+the sizing policy with `min(prefill_chunk, max(1, N))` during decode and `prefill_chunk`
+otherwise, before any slot limit. Bidirectional encoders reject a non-`auto` profile or
+any cooperative chunk override. Decoder `GET /props` reports the configured `profile`.
+
+When a decoder engine starts with `code`, its RAM Radix cache can hold 32 entries with
+a byte budget of one quarter of estimated headroom, capped at 8 GiB and floored at 128 MiB.
+Below 8 GiB of headroom the ordinary Radix budget also caps the value before the floor
+is applied. Startup sets the process-wide grammar LRU capacity to 32 (initially 64) and
+attempts to prewarm the built-in `json_object` grammar. The drafting paths use their usual
+configuration for every profile.
+
+### Prefill and decode metrics
+
+With `--metrics`, `GET /metrics` exposes these `rustymetal:` counters.
+
+| Counter | Counts |
+|---|---|
+| `piggyback_steps_total` | Batched forward attempts that include a prefill chunk. |
+| `piggyback_prefill_tokens_total` | Prompt tokens submitted in those chunks. |
+| `piggyback_tile_capped_total` | Chunks shortened by tile-slack sizing after slot and prompt-boundary limits. |
+| `decode_stalls_gt30ms_total`, `decode_stalls_gt50ms_total` | Verified token intervals strictly above 30 ms or 50 ms, respectively. The first token initializes the timer and stop tokens do not contribute. An interval over 50 ms increments both counters. |
+
+The [router](SERVE_ROUTER.md) exports the corresponding per-model counters.
 
 ## Chat template limits
 

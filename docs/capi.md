@@ -205,10 +205,16 @@ is exposed for forward-only, gradient-free column/scalar edits: `rx_wsp_session_
 `rx_wsp_apply_{project_columns,scale_columns,scale_attention_head,project_expert_columns,scale_expert_columns}`,
 `rx_wsp_seed_protected_direction`, `rx_wsp_scale_expert_scalar`,
 `rx_wsp_generate_greedy`, `rx_wsp_export_edits_json`. No gradient, backward, VJP or optimizer symbol
-is exported. One active session per model (`RX_ERR_UNSUPPORTED` on a second session or a concurrent
-LoRA load/detach), pre-dispatch forward-budget enforcement (`RX_ERR_BUDGET_EXCEEDED`),
-KV-cache epoch invalidation on every apply/rollback/free, and poison-safe auto-rollback of open
-`rx_wsp_snapshot` frames on `rx_wsp_session_free` (edits applied outside a snapshot frame are retained).
+is exported. Each model supports one active session and returns `RX_ERR_UNSUPPORTED` for a
+second session or concurrent LoRA load/detach. Forward calls enforce the budget before dispatch
+(`RX_ERR_BUDGET_EXCEEDED`). `rx_wsp_session_free` attempts poison-safe rollback of open
+`rx_wsp_snapshot` frames and retains edits applied outside a snapshot.
+
+The model-slot KV-cache epoch advances after a successful apply, a successful rollback that
+pops a frame, and on session free. The Rust edit session can mark weight provenance as dirty
+on a possibly partial apply or rollback failure. The C ABI apply and rollback wrappers return
+that error before advancing the model-slot KV-cache epoch. `rx_model_forward` checks the
+model-slot epoch when validating a KV handle.
 
 `rx_wsp_seed_protected_direction(handle, layer, target_kind, dir_f64, dir_len)` seeds a layer-level
 protected FFN control direction (`dir_len == hidden_size`, finite non-zero `double`s; `target_kind`

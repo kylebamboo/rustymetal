@@ -58,6 +58,11 @@ Reasoning models emit free-form chain-of-thought tokens inside a model-specific 
      - Bounded inter-token JSON whitespace (`<= 4` consecutive whitespace bytes between structural tokens) prevents infinite whitespace degeneration.
      - **Fail-Closed Refusal:** A keyword in `UNSUPPORTED_KEYWORDS` (`grammar/json_schema.rs`) that is present and not JSON `null` is **refused upfront** with `Error::Unsupported` / HTTP `400 invalid_request_error` naming the keyword. The live set is `pattern`, `format`, `allOf`, `not`, `if`, `then`, `else`, `patternProperties`, `multipleOf`, `uniqueItems`, `minProperties`, `maxProperties`, `dependentRequired`, `dependentSchemas`, `contains`, `unevaluatedProperties`, `unevaluatedItems`. A JSON `null` value of one of those keywords is ignored. External or non-root `$ref` is a separate `Error::Unsupported`.
 
+The process-wide grammar LRU shares compiled grammars and their memoised DFA transitions.
+It starts at 64 entries. Starting a decoder engine using the `code` profile sets the shared
+capacity to 32, evicts excess LRU entries, and attempts to prewarm the built-in JSON object
+grammar. [Serving profiles](SERVE_REFERENCE.md#serving-profiles)
+
 ---
 
 ## 5. Forced-Token Batched Fast-Forward (`Rank 8`, 0-ULP Bit-Identical)

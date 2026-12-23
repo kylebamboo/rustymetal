@@ -36,6 +36,9 @@ other models/configurations in the same directory are ignored, never deleted. Pe
 finish on clean shutdown; a kill right after a request may lose its entry. Disabled where
 prefix reuse is (`--kv-window`, dynamic NTK RoPE).
 
+The `code` serving profile changes the RAM Radix cache limits. Disk retention is configured
+with the `--cache-disk*` flags. [Serving profiles](SERVE_REFERENCE.md#serving-profiles)
+
 ## File format and fingerprint
 
 Slot and disk prompt-cache writes stage the file beside its destination under a hidden name

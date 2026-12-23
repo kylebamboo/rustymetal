@@ -1,6 +1,6 @@
 # Weight-Space Patching (`rustymetal wsp` & `crates/capi` `WeightEditSession`)
 
-Forward-only weight-space localization and transactional surgical column/scalar editing with bit-identical LIFO rollback. Covariance-backed edits default to sparse low-rank updates. [Floating-point contract](FP_CONTRACT_WSP.md)
+Forward-only weight-space localization and transactional surgical column/scalar editing with LIFO rollback that restores raw bits on success. Covariance-backed edits default to sparse low-rank updates. [Floating-point contract](FP_CONTRACT_WSP.md)
 
 ## 1. CLI `rustymetal wsp auto-deloop`
 
@@ -199,7 +199,7 @@ The JSON report includes `column_count`, `min_snr_delta_db`, `median_snr_delta_d
 `act_edit_snr_db`, `min_act_snr_db`, and `passed`. The unweighted gate requires
 `median_snr_delta_db >= 15.0`, `p05_snr_delta_db >= 10.0`, and `median_delta_cosine >= 0.97`
 (with `outlier_flagged = !(p05_snr_delta_db >= 10.0)` so `< 10.0` or `NaN` `p05` values are
-flagged and never pass). Both activation-weighted fields are `null` without `--imatrix`.
+flagged and never pass). Non-finite summary statistics are serialized as `null`. Both activation-weighted fields are `null` without `--imatrix`.
 A completed report with `"passed": false` still exits successfully.
 
 ## 5. C11 ABI & Python `WeightEditSession` (`crates/capi`)

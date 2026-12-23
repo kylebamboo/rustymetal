@@ -38,6 +38,13 @@ rules are in [FP_CONTRACT.md](FP_CONTRACT.md) "Mixture of experts". A model with
 Machines with 32 GB or less won't hold this model. The buffer-pool cap (see
 [inference.md](inference.md)) does not thrash on MoE: timings are the same at 3, 4 and 16 GiB.
 
+## Fast GGUF prefill
+
+Eligible `SparseMoe` and Gemma 4 layers group routed rows by expert and keep them in
+that order through the fused gate/up activation and down projection. The combine
+uses the inverse permutation to accumulate each token's experts in route-slot
+order. [Eligibility and rounding](fp-contract/moe.md#fast-permuted-x_perm---a_perm---y_perm---inv_perm-combine-t1-only)
+
 ## GGUF files
 
 Code: `crates/rustymetal/src/gguf/moe.rs`. Sources: llama.cpp `src/llama-arch.cpp` (key names),

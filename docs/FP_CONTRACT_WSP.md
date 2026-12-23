@@ -425,7 +425,7 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
   - Filter `score > 0.0 && score.is_finite()`, sort descending by `b.score.total_cmp(&a.score)`
     with ascending `(layer, head)` tie-break, and truncate to `top_k`.
 
-### 8.4 `EditOp` Rounding, Special-Value Rules & Atomic Rollback (`wsp::ops`, `wsp::session`, `wsp::mutate`)
+### 8.4 `EditOp` Rounding, Special-Value Rules & Rollback (`wsp::ops`, `wsp::session`, `wsp::mutate`)
 
 - **Column, head, and scalar ops in this section use T2-consistent `f32` arithmetic.**
   - Stored column bits (`F32`, `F16`, `BF16`) widen via `Dtype::load` to `f32`, compute in fixed
@@ -496,14 +496,16 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
       - `top_k == 1` and any expert has `m > 0.0 && (m - 1.0_f32).abs() > 1e-7`; or
       - `per_expert.len() == num_e`, `first > 0.0`, `(first - 1.0_f32).abs() > 1e-7`, and all
         entries satisfy `(v - first).abs() <= 1e-6`. Earlier `apply` calls are not consulted.
-- **In-place `copy_into_b{16,32}` scatter & atomic `rollback()`:**
+- **In-place `copy_into_b{16,32}` scatter and rollback failure behavior**
   - Mutations stage only touched slices and dispatch `copy_into_b16` / `copy_into_b32` in one
     synchronous command buffer (`commit_and_wait`), preserving **0-ULP GPU == CPU** coherence on
     both `StorageKind::Owned` and `StorageKind::Mapped` (`MAP_PRIVATE`).
-  - `rollback()` pre-validates target resolution and whole-model `check_exclusivity` across **every**
-    distinct `TargetKey` in `saved_cols` and **every** distinct `layer` in `saved_scalars` *before*
-    writing any bytes or popping `self.frames`, then restores earliest pre-frame raw bits in LIFO
-    order with zero arithmetic / zero `R_dt`.
+  - `rollback()` prevalidates column, full-slice, PLE-overlay, and scalar restore targets
+    before writing. It restores saved pre-frame values using their raw bits and pops the
+    frame after all restores succeed. A restore-phase error can leave a partial unwind.
+    The session retains the frame, advances `wsp_edit_epoch`, and leaves the model marked
+    as mutated with no verified patch digest. The C ABI has a separate
+    [KV-cache epoch](capi.md#weight-edit-sessions-weighteditsession-rx_wsp_) for its model slot.
 
 ### 8.5 Nested Snapshots and `edits.json` Schema 2 (`wsp::session`, `wsp::report`)
 
@@ -795,13 +797,18 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `ops[]` once onto `W0` in memory via `copy_into_b{16,32}` (dirtying only `MAP_PRIVATE` COW pages;
   scoped detach on Inkling 2; zero shard clones; zero normal-forward overhead; installs no MGS
   basis; uses the saved `collinearity_floor` for `session.json` and the default for `edits.json`),
-  and records
-  `wsp_mutated = true` and `wsp_patch_digest = Some(canonical_patch_digest(ops, floor))` on
-  `LlamaModel` when `!ops.is_empty()` (`canonical_patch_digest` equals `canonical_ops_digest(ops)`
-  when `floor.to_bits() == DEFAULT_COLLINEARITY_FLOOR.to_bits()` and domain-separates
-  `(ops_digest, floor.to_bits())` otherwise). Any rollback failure during replay propagates an error
-  and leaves `model.wsp_mutated = true` with `model.wsp_patch_digest = None` (and bumps `ModelSlot`
-  `epoch`/`wsp_dirty` in C11).
+  and preserves model provenance on empty replay. A successful nonempty replay on a pristine
+  model records `wsp_mutated = true` and `wsp_patch_digest = Some(canonical_patch_digest(ops, floor))`.
+  A nonempty replay on a previously mutated model leaves `wsp_mutated = true` and clears the digest.
+  `canonical_patch_digest` equals `canonical_ops_digest(ops)` when
+  `floor.to_bits() == DEFAULT_COLLINEARITY_FLOOR.to_bits()` and domain-separates
+  `(ops_digest, floor.to_bits())` otherwise.
+- Successful applies and weight or op rollbacks advance `wsp_edit_epoch` using wrapping addition.
+  A possibly dirty write failure invalidates the digest and also advances the epoch. Recovery
+  restores the session's starting provenance only after unwinding all its edits, recovering any
+  failed write frame, and retaining exclusive edit lineage. An empty bookkeeping rollback leaves
+  provenance and epoch untouched. A replay rollback failure propagates an error and leaves the
+  model marked as mutated with no digest. [LoRA resume provenance](FP_CONTRACT_LORA_RESUME.md#3-streaming-writes-per-file-atomic-replacement--fail-closed-guards)
 - `serve` folds `;wsp=<64-hex>` into both `serve::slot_store::model_fingerprint` and
   `serve::loader::persist_for` (and single-model `model_id`) before warmup and
   `DiskPromptCache::open`, preventing stale unpatched `W0` `.rmxkv` cache hits.
@@ -942,14 +949,15 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `reference::gguf::repack` and `dequant_f32`. Both single-file and split GGUF inputs are
   supported for all four GGUF inputs: the scalar and block readers resolve each tensor's owning
   shard file and absolute byte offset (`shard_data_start + info.offset`) via
-  `Gguf::tensor_file_offset`.
+  `Gguf::tensor_file_offset`. Overflow in the sum returns `Error::Format`.
 - **T0 `f64` activation-weighted pooled Edit-Delta SNR (`act_edit_snr_db`, `--imatrix` / `--min-act-snr-db`):**
   All arithmetic uses plain IEEE-754 `f64` (`+ - * /`, owned `reference::rope::ln_f64`, zero FMA)
   and **never** reuses `Imatrix::quant_weights()`'s `f32` `1.0` zero-count sentinel:
   1. Per-column weight `h` for edited `(gguf_name, expert = m, col = j)` with tensor input width `K`:
-     - The raw GGUF F32 count must be finite (`Imatrix::from_gguf` rejects `+Inf`, `-Inf`, and
-       `NaN` before rounding/casting, reporting the offending tensor name and index) and its
-       half-away-from-zero rounded integer must be positive. Compute
+     - `Imatrix::from_gguf` rejects any non-finite raw F32 count with `Error::Format` before
+       conversion. For a selected matrix, the decoded integer count must be positive.
+       [GGUF count conversion](FP_CONTRACT_IMATRIX.md#4-gguf-tensor-naming--qwen35-value-head-tiling).
+       Compute
        `h = f64::from(in_sum2[m * K + j]) / (counts[m] as f64)`.
      - The legacy `.dat` integer `ncall` must be positive. Compute
        `h = f64::from(stored[m * K + j]) / (ncall as f64)`.
@@ -977,7 +985,8 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
      order, returning exact ranks (`lo == hi` or `frac == 0.0`) directly and handling infinite
      endpoints (`(-Inf, -Inf) -> -Inf`, `(-Inf, finite) -> -Inf`, `(+Inf, +Inf) -> +Inf`,
      `(finite, +Inf) -> +Inf`, `(-Inf, +Inf) -> NaN`) before finite interpolation
-     `a + frac * (b - a)`. With `--imatrix`, `passed` also requires
+     `a + frac * (b - a)`. Outside an exact rank, a NaN endpoint yields NaN. The JSON
+     summary serializes non-finite statistics as `null`. With `--imatrix`, `passed` also requires
      `act_edit_snr_db >= min_act_snr_db`. The threshold defaults to `18.0` dB and equality passes
      this check. Without `--imatrix`, the activation-weighted fields are `null` and only the
      unweighted gate applies.
