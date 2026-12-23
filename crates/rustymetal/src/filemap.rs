@@ -40,6 +40,31 @@ pub fn map_weight_files() -> bool {
     MAP_FILES.load(Ordering::Relaxed)
 }
 
+/// `path`'s identity for the fingerprint: canonical path, byte size and modification time of
+/// the file (or of every regular file directly inside a directory).
+pub fn file_identity(path: &Path) -> String {
+    let one = |p: &Path| -> String {
+        let md = std::fs::metadata(p);
+        let size = md.as_ref().map_or(0, std::fs::Metadata::len);
+        let mtime = md
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        format!("{}:{size}:{mtime}", p.file_name().and_then(|n| n.to_str()).unwrap_or(""))
+    };
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if canon.is_dir() {
+        let mut parts: Vec<String> = std::fs::read_dir(&canon)
+            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).map(|p| one(&p)).collect())
+            .unwrap_or_default();
+        parts.sort();
+        format!("{}[{}]", canon.display(), parts.join(","))
+    } else {
+        format!("{}[{}]", canon.display(), one(&canon))
+    }
+}
+
 /// Largest element index the kernels address (`uint`).
 const MAX_ELEMENT: usize = u32::MAX as usize;
 

@@ -1,7 +1,7 @@
 # Architecture ratchet (managed by `cargo run -p policy --bin arch_graph -- --write --bless-ratchet`).
-# Hard rules (crate spine C0..C3, lib.rs <= M1 facade, M8 bin isolation, 1:1 module registry) are never ratcheted.
-max_scc_size 58
-max_downward_dag_paths 9100
+# Hard rules (crate spine C0..C3, lib.rs <= M1 facade, M7/M8 isolation, 1:1 module registry) are never ratcheted.
+max_scc_size 54
+max_downward_dag_paths 10800
 allow upward alloc -> eval
 allow upward array -> kvcache
 allow upward bert -> embed
@@ -33,12 +33,10 @@ allow upward gguf -> nemochonk
 allow upward gguf -> nemotron_h
 allow upward gguf -> nn
 allow upward gguf -> qwen4
-allow upward gguf -> serve
 allow upward glm5 -> prune
 allow upward gpt_oss -> prune
 allow upward gpt_oss -> steer
 allow upward grad -> inkling2
-allow upward grammar -> serve
 allow upward inkling2 -> checkpoint
 allow upward inkling2 -> lora
 allow upward inkling2 -> preflight
@@ -62,7 +60,6 @@ allow upward lora -> prune
 allow upward lora -> steer
 allow upward mamba2 -> nn
 allow upward mla -> kvcache
-allow upward mmproj -> serve
 allow upward moe -> gemma4
 allow upward moe -> gpt_oss
 allow upward moe -> grad
@@ -97,7 +94,6 @@ allow upward nn -> nanbeige
 allow upward nn -> nemochonk
 allow upward nn -> nemotron_h
 allow upward nn -> qwen4
-allow upward nn -> serve
 allow upward nn -> steer
 allow upward nn -> wsp
 allow upward offload -> nn

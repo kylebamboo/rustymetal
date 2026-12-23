@@ -71,7 +71,7 @@ pub struct LlamaModel {
     pub media: Option<std::sync::Arc<crate::vision::media::MediaStore>>,
     /// Structural architecture tag captured at load from GGUF `general.architecture` or HF
     /// `model_type` / `text_config.model_type` (never inferred from alias substrings).
-    pub sampling_arch: Option<crate::serve::SamplingArch>,
+    pub sampling_arch: Option<crate::gguf::SamplingArch>,
     /// Source model directory when loaded from a Hugging Face safetensors directory (`None` for GGUF
     /// and in-memory models; used by `serve` to probe `generation_config.json`).
     pub(crate) source_dir: Option<std::path::PathBuf>,
@@ -154,7 +154,7 @@ impl LlamaModel {
         let root = json::parse_bytes(&text)?;
         let text_mt = root.get("text_config").and_then(|t| t.get("model_type")).and_then(json::Json::as_str);
         let model_type = root.get("model_type").and_then(json::Json::as_str);
-        let sampling_arch = crate::serve::SamplingArch::from_hf_config(&root);
+        let sampling_arch = crate::gguf::SamplingArch::from_hf_config(&root);
         let max_pos = root
             .get("text_config")
             .and_then(|t| t.get("max_position_embeddings"))

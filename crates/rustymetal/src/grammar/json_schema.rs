@@ -94,7 +94,7 @@ fn json_const_gbnf(v: &Json) -> Result<String> {
             Ok(escape_gbnf_literal(n.as_str()))
         }
         Json::String(s) => {
-            let quoted_json = crate::serve::chat::json_quote(s);
+            let quoted_json = crate::json::json_quote(s);
             Ok(escape_gbnf_literal(&quoted_json))
         }
         Json::Array(_) | Json::Object(_) => Err(Error::Unsupported(
@@ -454,7 +454,7 @@ impl<'a> SchemaCompiler<'a> {
         for (k, prop_schema) in entries {
             let val_rule = self.compile_schema(prop_schema, depth + 1)?;
             let kv_rule = self.next_rule_name("prop");
-            let key_lit = escape_gbnf_literal(&crate::serve::chat::json_quote(k));
+            let key_lit = escape_gbnf_literal(&crate::json::json_quote(k));
             self.add_rule(&kv_rule, &format!("{key_lit} ws \":\" ws {val_rule}"));
             prop_specs.push((kv_rule, req_set.contains(k)));
         }

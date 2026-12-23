@@ -83,7 +83,7 @@ fn arch_gate_catches_all_traps_and_hard_rules() {
         );
         let rep2 = analyze_in_memory(&ws);
         assert!(
-            rep2.hard_violations.iter().any(|v| v.contains("M8 bin isolation") && v.contains("nanbeige")),
+            rep2.hard_violations.iter().any(|v| v.contains("HTTP serving (M7) and CLI binaries (M8) may never be imported from lower layers") && v.contains("nanbeige")),
             "#[cfg(not(test))] item was wrongly stripped: {:?}",
             rep2.hard_violations
         );
@@ -137,8 +137,13 @@ fn arch_gate_catches_all_traps_and_hard_rules() {
         assert!(v2.iter().any(|m| m.contains("allow kernels_bypass nanbeige")), "expected unratcheted bypass: {v2:?}");
     }
 
-    // 5. `M8 bin` isolation hard-blocked (`serve -> bin`, resolved via `mod_layers.contains_key`).
+    // 5. `M7 serve` and `M8 bin` isolation hard-blocked from lower layers (`serve -> bin`,
+    //    `kvcache -> serve`), while downward `M8 bin -> M7 serve` remains permitted.
     {
+        assert!(
+            base_rep.module_edges.contains_key(&("bin".to_string(), "serve".to_string())),
+            "expected live workspace to have downward bin -> serve edge"
+        );
         let mut ws = base.clone();
         ws.rust_files.insert(
             "crates/rustymetal/src/serve/bad_bin.rs".to_string(),
@@ -146,9 +151,25 @@ fn arch_gate_catches_all_traps_and_hard_rules() {
         );
         let rep = analyze_in_memory(&ws);
         assert!(
-            rep.hard_violations.iter().any(|v| v.contains("M8 bin isolation") && v.contains("serve")),
+            rep.hard_violations.iter().any(|v| v.contains("HTTP serving (M7) and CLI binaries (M8) may never be imported from lower layers") && v.contains("serve") && v.contains("bin")),
             "serve -> bin was not hard-blocked: {:?}",
             rep.hard_violations
+        );
+
+        let mut ws_serve = base.clone();
+        ws_serve.rust_files.insert(
+            "crates/rustymetal/src/kvcache/bad_serve.rs".to_string(),
+            "use crate::serve::Server;\n".to_string(),
+        );
+        let rep_serve = analyze_in_memory(&ws_serve);
+        assert!(
+            rep_serve.hard_violations.iter().any(|v| v.contains("HTTP serving (M7) and CLI binaries (M8) may never be imported from lower layers") && v.contains("kvcache") && v.contains("serve")),
+            "M2 kvcache -> M7 serve was not hard-blocked: {:?}",
+            rep_serve.hard_violations
+        );
+        assert!(
+            !rep_serve.ratcheted.contains_key(&RatchetKey::Upward("kvcache".to_string(), "serve".to_string())),
+            "M2 kvcache -> M7 serve must be a hard violation, not merely a ratcheted bridge"
         );
     }
 

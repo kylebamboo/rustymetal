@@ -3,34 +3,11 @@
 
 use crate::json::Json;
 use crate::{Error, Result};
-use std::fmt::Write as _;
 
 pub use super::stream::{
     BRACKET_CLOSE, BRACKET_OPEN, StopMatcher, ThinkSplitter, TokenStepOut, TokenStreamDecoder, default_stop_token_ids,
 };
-
-/// RFC 8259 quoted JSON string literal.
-pub fn json_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
+pub use crate::json::json_quote;
 
 /// One normalized OpenAI chat message.
 #[derive(Clone, Debug)]
