@@ -379,3 +379,297 @@ fn fast_moe_perm_dispatch_count_is_five_fresh_and_four_with_reused_bucket() {
     crate::eval::fast_norm::force_no_fast_fusion(false);
     assert!(disabled, "force_no_fast_fusion(true) must disable FastMoePermGguf");
 }
+
+/// Encode one exact 32-element `Q8_0` block (IEEE FP16 scale `d` + 32 `i8` quants).
+fn q8_0_block(d_f32: f32, qs: [i8; 32]) -> [u8; 34] {
+    let mut out = [0u8; 34];
+    let d_bits = Dtype::F16.store(d_f32) as u16;
+    out[0..2].copy_from_slice(&d_bits.to_le_bytes());
+    for (i, &q) in qs.iter().enumerate() {
+        out[2 + i] = q as u8;
+    }
+    out
+}
+
+/// Directed `Q8_0` bit-exact (`to_bits()`) fixture locking `moe_perm_t1.metal:167-190`'s
+/// unrounded F32 gate/up -> activation -> multiply -> `half A_perm` single-store boundary
+/// across both short-bucket (`len < 4`) and MMA (`len >= 4`) down paths, for SwiGLU
+/// (`0x5231`, `0x5232`, `0x6442` vs early narrowing `0x5230`, `0x5233`, `0x6441`) and
+/// unsaturated nonlinear GeGLU (both round-down and round-up).
+#[test]
+fn fast_moe_perm_single_store_f32_act_to_half_aperm_bit_exact() {
+    let (e, t, top_k, d, im) = (3usize, 32usize, 1usize, 64usize, 32usize);
+    // e=0: len=2 (<4 register-dot), e=1: len=2 (<4 register-dot), e=2: len=28 (16+12 MMA).
+    let mut ids = vec![2u32; t];
+    ids[0] = 0;
+    ids[1] = 0;
+    ids[2] = 1;
+    ids[3] = 1;
+    let idx = Array::from_indices(&ids, &[t, top_k], Device::Gpu).unwrap();
+
+    // H[tok, 0] = 1.0 (BK=32 slice 0) and H[tok, 32] = 1.0 (BK=32 slice 1), rest 0.0.
+    let mut hv = vec![0.0f32; t * d];
+    for tok in 0..t {
+        hv[tok * d] = 1.0;
+        hv[tok * d + 32] = 1.0;
+    }
+    let h = Array::from_slice(&hv, &[t, d], Device::Gpu).unwrap().try_astype(Dtype::F16).unwrap();
+    let w_unit = Array::from_slice(&vec![1.0f32; t * top_k], &[t, top_k], Device::Gpu)
+        .unwrap()
+        .try_astype(Dtype::F16)
+        .unwrap();
+
+    let mut q1 = [0i8; 32];
+    q1[0] = 1;
+    let mut q3 = [0i8; 32];
+    q3[0] = 3;
+    let mut q33 = [0i8; 32];
+    q33[0] = 33;
+    let zero_blk = q8_0_block(0.0, [0i8; 32]);
+
+    // Build identical expert weights across all 3 experts (2 blocks per row for D=64):
+    //   col 0 (SwiGLU gate round-down): g = 33 + 2^-6,     u = 1.5         -> 0x5231 (early: 0x5230)
+    //   col 1 (SwiGLU gate round-up):   g = 33 + 3*2^-6,   u = 1.5         -> 0x5232 (early: 0x5233)
+    //   col 2 (SwiGLU up rounding):     g = 33,            u = 33 + 2^-6   -> 0x6442 (early: 0x6441)
+    //   col 3 (GeGLU unsat round-down): g = 2 + 2^-10,     u = 1.5
+    //   col 4 (GeGLU unsat round-up):   g = 2 + 3*2^-10,   u = 2.5
+    let mut g_raw = Vec::with_capacity(e * im * 2 * 34);
+    let mut u_raw = Vec::with_capacity(e * im * 2 * 34);
+    for _ex in 0..e {
+        for col in 0..im {
+            let (gb0, gb1, ub0, ub1) = match col {
+                0 => (q8_0_block(1.0, q33), q8_0_block(2.0f32.powi(-6), q1), q8_0_block(1.5, q1), zero_blk),
+                1 => (q8_0_block(1.0, q33), q8_0_block(2.0f32.powi(-6), q3), q8_0_block(1.5, q1), zero_blk),
+                2 => (q8_0_block(1.0, q33), zero_blk, q8_0_block(1.0, q33), q8_0_block(2.0f32.powi(-6), q1)),
+                3 => (q8_0_block(2.0, q1), q8_0_block(2.0f32.powi(-10), q1), q8_0_block(1.5, q1), zero_blk),
+                4 => (q8_0_block(2.0, q1), q8_0_block(2.0f32.powi(-10), q3), q8_0_block(2.5, q1), zero_blk),
+                _ => (zero_blk, zero_blk, zero_blk, zero_blk),
+            };
+            g_raw.extend_from_slice(&gb0);
+            g_raw.extend_from_slice(&gb1);
+            u_raw.extend_from_slice(&ub0);
+            u_raw.extend_from_slice(&ub1);
+        }
+    }
+    let wg = GgufWeight::from_blocks(&g_raw, GgufFormat::Q8_0, &[e, im, d], Device::Gpu).unwrap();
+    let wu = GgufWeight::from_blocks(&u_raw, GgufFormat::Q8_0, &[e, im, d], Device::Gpu).unwrap();
+
+    // Exact identity selector down projection: row `c` (c < I) selects `A_perm[c]` with weight 1.0.
+    let mut d_raw = Vec::with_capacity(e * d * 34);
+    for _ex in 0..e {
+        for row in 0..d {
+            let mut qr = [0i8; 32];
+            if row < im {
+                qr[row] = 1;
+            }
+            d_raw.extend_from_slice(&q8_0_block(1.0, qr));
+        }
+    }
+    let wd = GgufWeight::from_blocks(&d_raw, GgufFormat::Q8_0, &[e, d, im], Device::Gpu).unwrap();
+
+    // 1. SwiGLU single-store bit-exact verification across both len < 4 (tok 0..4) and MMA (tok 4..32)
+    let out_swi = try_fast_moe_perm_gguf_weighted(&h, &idx, &wg, &wu, &wd, &w_unit, None, None, None, false)
+        .unwrap()
+        .to_bits()
+        .unwrap();
+    for tok in 0..t {
+        let base = tok * d;
+        assert_eq!(out_swi[base], 0x5231, "tok={tok} SwiGLU gate round-down: early-narrowed would be 0x5230");
+        assert_eq!(out_swi[base + 1], 0x5232, "tok={tok} SwiGLU gate round-up: early-narrowed would be 0x5233");
+        assert_eq!(out_swi[base + 2], 0x6442, "tok={tok} SwiGLU up retention: early-narrowed would be 0x6441");
+    }
+
+    // 2. Unsaturated GeGLU single-store bit-exact verification across both len < 4 and MMA
+    let host_geglu_f16 = |g: f32, u: f32| -> u32 {
+        let inner = (0.797_884_6_f32 * (g + 0.044715f32 * g * g * g)).clamp(-15.0, 15.0);
+        let act = 0.5f32 * g * (1.0f32 + inner.tanh());
+        Dtype::F16.store(act * u)
+    };
+    let g3 = 2.0f32 + 2.0f32.powi(-10);
+    let g4 = 2.0f32 + 3.0f32 * 2.0f32.powi(-10);
+    let want_c3 = host_geglu_f16(g3, 1.5);
+    let early_c3 = host_geglu_f16(Dtype::F16.load(Dtype::F16.store(g3)), 1.5);
+    let want_c4 = host_geglu_f16(g4, 2.5);
+    let early_c4 = host_geglu_f16(Dtype::F16.load(Dtype::F16.store(g4)), 2.5);
+    assert_eq!(want_c3, 0x41de);
+    assert_eq!(want_c4, 0x44e5);
+    assert_ne!(want_c3, early_c3, "GeGLU col 3 fixture must distinguish F32 vs early F16 narrowing");
+    assert_ne!(want_c4, early_c4, "GeGLU col 4 fixture must distinguish F32 vs early F16 narrowing");
+
+    let out_geg = try_fast_moe_perm_gguf_weighted(&h, &idx, &wg, &wu, &wd, &w_unit, None, None, None, true)
+        .unwrap()
+        .to_bits()
+        .unwrap();
+    for tok in 0..t {
+        let base = tok * d;
+        assert_eq!(out_geg[base + 3], want_c3, "tok={tok} GeGLU unsat round-down (early={early_c3:#x})");
+        assert_eq!(out_geg[base + 4], want_c4, "tok={tok} GeGLU unsat round-up (early={early_c4:#x})");
+    }
+}
+
+/// Directed bit-exact (`to_bits()`) Lock 3b combine checks on BOTH vector (`vec4_ok == 1`) and
+/// scalar (`vec4_ok == 0`, offset-1 `sh = 0.0` slice) paths:
+/// 1. Gemma 4 F32 `w_route * down_exps_scale` fusion: `Y=1, w_route=0.75`, `scale=1+2^-11` (F16)
+///    / `1+2^-8` (BF16) -> exact `0x3a01` / `0x3f41` vs `0x3a00` / `0x3f40` if `scale * Y` narrows early.
+/// 2. Exact 3-slot non-associative cancellation & absorption pinning ascending `inv_perm` slot
+///    order (`j = 0..top_k-1`) vs bucket storage-order (`p` ascending) reduction.
+#[test]
+fn fast_moe_perm_combine_f32_scale_fusion_and_ascending_inv_perm_order_bit_exact() {
+    let mut q1 = [0i8; 32];
+    q1[0] = 1;
+    let mut q2 = [0i8; 32];
+    q2[0] = 2;
+    let mut qm1 = [0i8; 32];
+    qm1[0] = -1;
+    let zero_blk = q8_0_block(0.0, [0i8; 32]);
+
+    // --- Part A: Gemma 4 F32 `w_route * down_exps_scale` fusion (F16 -> 0x3a01, BF16 -> 0x3f41) ---
+    {
+        let (e, t, top_k, d, im) = (2usize, 32usize, 1usize, 32usize, 32usize);
+        // e=0: len=2 (<4 register-dot), e=1: len=30 (16+14 MMA).
+        let mut ids = vec![1u32; t];
+        ids[0] = 0;
+        ids[1] = 0;
+        let idx = Array::from_indices(&ids, &[t, top_k], Device::Gpu).unwrap();
+
+        let mut hv = vec![0.0f32; t * d];
+        for tok in 0..t {
+            hv[tok * d] = 1.0;
+        }
+        // gate col 0 = 32.0 (silu(32.0) == 32.0f exact), up col 0 = 2^-5 => A_perm[p, 0] == 1.0h exact.
+        // down rows 0..d select col 0 with weight 1.0 => Y_perm[p, 0..d] == 1.0 exact.
+        let (mut g_raw, mut u_raw, mut d_raw) = (Vec::new(), Vec::new(), Vec::new());
+        for _ex in 0..e {
+            for col in 0..im {
+                g_raw.extend_from_slice(&if col == 0 { q8_0_block(32.0, q1) } else { zero_blk });
+                u_raw.extend_from_slice(&if col == 0 { q8_0_block(2.0f32.powi(-5), q1) } else { zero_blk });
+            }
+            for _row in 0..d {
+                d_raw.extend_from_slice(&q8_0_block(1.0, q1));
+            }
+        }
+        let wg = GgufWeight::from_blocks(&g_raw, GgufFormat::Q8_0, &[e, im, d], Device::Gpu).unwrap();
+        let wu = GgufWeight::from_blocks(&u_raw, GgufFormat::Q8_0, &[e, im, d], Device::Gpu).unwrap();
+        let wd = GgufWeight::from_blocks(&d_raw, GgufFormat::Q8_0, &[e, d, im], Device::Gpu).unwrap();
+
+        for (dt, scale_val, want_bits, early_bits) in [
+            (Dtype::F16, 1.0f32 + 2.0f32.powi(-11), 0x3a01u32, 0x3a00u32),
+            (Dtype::BF16, 1.0f32 + 2.0f32.powi(-8), 0x3f41u32, 0x3f40u32),
+        ] {
+            let h = Array::from_slice(&hv, &[t, d], Device::Gpu).unwrap().try_astype(dt).unwrap();
+            let w_route = Array::from_slice(&vec![0.75f32; t * top_k], &[t, top_k], Device::Gpu)
+                .unwrap()
+                .try_astype(dt)
+                .unwrap();
+            let down_scale = Array::from_slice(&[scale_val; 2], &[e], Device::Gpu).unwrap();
+            // Offset-1 contiguous zero `sh` forces `vec4_ok == 0` scalar combine path (`+ 0.0` exact identity).
+            let mut sh_buf = vec![0.0f32; t * d + 2];
+            sh_buf[0] = f32::NAN;
+            sh_buf[t * d + 1] = f32::NAN;
+            let sh_unaligned = Array::from_slice(&sh_buf, &[t * d + 2], Device::Gpu)
+                .unwrap()
+                .try_astype(dt)
+                .unwrap()
+                .try_slice(0, 1, 1 + t * d)
+                .unwrap()
+                .try_reshape(&[t, d])
+                .unwrap();
+
+            for (path_tag, sh_opt) in [("vec4", None), ("scalar", Some(&sh_unaligned))] {
+                let bits = try_fast_moe_perm_gguf_weighted(
+                    &h, &idx, &wg, &wu, &wd, &w_route, Some(&down_scale), sh_opt, None, false,
+                )
+                .unwrap()
+                .to_bits()
+                .unwrap();
+                assert!(
+                    bits.iter().all(|&b| b == want_bits),
+                    "{dt:?} {path_tag}: expected {want_bits:#x} (early-rounded would be {early_bits:#x}), got first={:#x}",
+                    bits[0]
+                );
+            }
+        }
+    }
+
+    // --- Part B: 3-slot non-associative cancellation & absorption (ascending `inv_perm` slot order) ---
+    {
+        let (e, t, top_k, d, im) = (3usize, 16usize, 3usize, 32usize, 32usize);
+        // Distinct exact per-expert Y outputs: e=0 -> +2.0, e=1 -> -1.0, e=2 -> +1.0.
+        // `moe_bucket` places e=0 before e=1 before e=2 in `Y_perm` storage order.
+        let (mut g_raw, mut u_raw, mut d_raw) = (Vec::new(), Vec::new(), Vec::new());
+        for ex in 0..e {
+            for col in 0..im {
+                g_raw.extend_from_slice(&if col == 0 { q8_0_block(32.0, q1) } else { zero_blk });
+                u_raw.extend_from_slice(&if col == 0 { q8_0_block(2.0f32.powi(-5), q1) } else { zero_blk });
+            }
+            let d_blk = match ex {
+                0 => q8_0_block(1.0, q2),  // Y_0 = +2.0
+                1 => q8_0_block(1.0, qm1), // Y_1 = -1.0
+                _ => q8_0_block(1.0, q1),  // Y_2 = +1.0
+            };
+            for _row in 0..d {
+                d_raw.extend_from_slice(&d_blk);
+            }
+        }
+        let wg = GgufWeight::from_blocks(&g_raw, GgufFormat::Q8_0, &[e, im, d], Device::Gpu).unwrap();
+        let wu = GgufWeight::from_blocks(&u_raw, GgufFormat::Q8_0, &[e, im, d], Device::Gpu).unwrap();
+        let wd = GgufWeight::from_blocks(&d_raw, GgufFormat::Q8_0, &[e, d, im], Device::Gpu).unwrap();
+
+        let mut hv = vec![0.0f32; t * d];
+        for tok in 0..t {
+            hv[tok * d] = 1.0;
+        }
+        let h = Array::from_slice(&hv, &[t, d], Device::Gpu).unwrap();
+
+        let mut ids = vec![0u32; t * top_k];
+        let mut wv = vec![0.0f32; t * top_k];
+        for tok in 0..t {
+            let (row_idx, row_w): ([u32; 3], [f32; 3]) = match tok % 4 {
+                // Descending [2, 1, 0]: terms [+1.0, -1.0, +2^-25]
+                //   slot order:    (1.0 + -1.0) + 2^-25 = 2^-25 (0x3300_0000)
+                //   storage order: (2^-25 + -1.0) + 1.0 = 0.0   (0x0000_0000)
+                0 => ([2, 1, 0], [1.0, 1.0, 2.0f32.powi(-26)]),
+                // Ascending [0, 1, 2]: terms [+2^-25, -1.0, +1.0]
+                //   slot order:    (2^-25 + -1.0) + 1.0 = 0.0   (0x0000_0000)
+                1 => ([0, 1, 2], [2.0f32.powi(-26), 1.0, 1.0]),
+                // Descending [2, 1, 0]: terms [+1.0, +2^-24, +2^-24]
+                //   slot order:    (1.0 + 2^-24) + 2^-24 = 1.0          (0x3f80_0000)
+                //   storage order: (2^-24 + 2^-24) + 1.0 = 1.0 + 2^-23  (0x3f80_0001)
+                2 => ([2, 1, 0], [1.0, -2.0f32.powi(-24), 2.0f32.powi(-25)]),
+                // Ascending [0, 1, 2]: terms [+2^-24, +2^-24, +1.0]
+                //   slot order:    (2^-24 + 2^-24) + 1.0 = 1.0 + 2^-23  (0x3f80_0001)
+                _ => ([0, 1, 2], [2.0f32.powi(-25), -2.0f32.powi(-24), 1.0]),
+            };
+            ids[tok * 3..tok * 3 + 3].copy_from_slice(&row_idx);
+            wv[tok * 3..tok * 3 + 3].copy_from_slice(&row_w);
+        }
+        let idx = Array::from_indices(&ids, &[t, top_k], Device::Gpu).unwrap();
+        let w_route = Array::from_slice(&wv, &[t, top_k], Device::Gpu).unwrap();
+        let mut sh_buf = vec![0.0f32; t * d + 2];
+        sh_buf[0] = f32::NAN;
+        sh_buf[t * d + 1] = f32::NAN;
+        let sh_unaligned = Array::from_slice(&sh_buf, &[t * d + 2], Device::Gpu)
+            .unwrap()
+            .try_slice(0, 1, 1 + t * d)
+            .unwrap()
+            .try_reshape(&[t, d])
+            .unwrap();
+
+        let expected = [0x3300_0000u32, 0x0000_0000, 0x3f80_0000, 0x3f80_0001];
+        for (path_tag, sh_opt) in [("vec4", None), ("scalar", Some(&sh_unaligned))] {
+            let bits = try_fast_moe_perm_gguf_weighted(&h, &idx, &wg, &wu, &wd, &w_route, None, sh_opt, None, false)
+                .unwrap()
+                .to_bits()
+                .unwrap();
+            for tok in 0..t {
+                let want = expected[tok % 4];
+                assert!(
+                    bits[tok * d..(tok + 1) * d].iter().all(|&b| b == want),
+                    "{path_tag} tok={tok} (case {}): expected {want:#010x}, got {:#010x}",
+                    tok % 4,
+                    bits[tok * d]
+                );
+            }
+        }
+    }
+}
