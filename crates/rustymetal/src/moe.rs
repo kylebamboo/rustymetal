@@ -102,6 +102,22 @@ pub(crate) enum MoeBucket<'a> {
     Reuse { sc: &'a Storage, ind_off: usize, gx: [u32; 4] },
 }
 
+/// Maximum expert count for the threadgroup-SRAM `moe_bucket_sram` kernel
+/// (`RX_MOE_BUCKET_SRAM_MAX_E` in `moe_bucket.metal`). Above this count, dispatch falls back to
+/// the device-memory `moe_bucket` kernel with bit-identical scratch layout and outputs.
+pub(crate) const MOE_BUCKET_SRAM_MAX_E: usize = 512;
+
+/// Deterministic `moe_bucket` kernel selection: SRAM `cnt`/`hist` for `e <= 512`, exact device
+/// fallback for `e > 512`.
+#[inline]
+pub(crate) const fn moe_bucket_kernel(e: usize) -> &'static str {
+    if e <= MOE_BUCKET_SRAM_MAX_E {
+        "moe_bucket_sram"
+    } else {
+        "moe_bucket"
+    }
+}
+
 /// Serialize 4 indirect `grid.x` entries as Metal `uint4` (16 little-endian bytes).
 pub(super) fn gx_bytes(gx: [u32; 4]) -> [u8; 16] {
     let mut b = [0u8; 16];

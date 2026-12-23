@@ -29,7 +29,7 @@ static inline float t1_q40_row_dot(device const uint* row, uint b, const thread 
     float acc = 0.0f;
     _Pragma("unroll") for (uint w = 0; w < 4u; ++w) {
         const float4 lo = float4(as_type<uchar4>(q[w] & 0x0f0f0f0fu)) - 8.0f;
-        const float4 hi = float4(as_type<uchar4>((q[w] >> 4) & 0x0f0f0f0fu)) - 8.0f;
+        const float4 hi = fma(float4(as_type<uchar4>(q[w] & 0xf0f0f0f0u)), 0.0625f, -8.0f);
         acc += dot(xe[w][0], lo) + dot(xe[w][1], hi);
     }
     const float d = float(as_type<half2>(pair[0])[h]);
@@ -189,7 +189,10 @@ RX_T1_Q40_QMV_DT(2, 2)
 RX_T1_Q40_QMV_ADD_DT(2, 2)
 RX_T1_Q40_QMV_DT(2, 4)
 RX_T1_Q40_QMV_DT(3, 2)
+RX_T1_Q40_QMV_DT(3, 4)
+RX_T1_Q40_QMV_ADD_DT(3, 4)
 RX_T1_Q40_QMV_DT(4, 2)
+RX_T1_Q40_QMV_DT(4, 4)
 RX_T1_Q40_QMV_DT(4, 1)
 RX_T1_Q40_ACT_DT(2, 4)
 RX_T1_Q40_ACT_DT(2, 2)

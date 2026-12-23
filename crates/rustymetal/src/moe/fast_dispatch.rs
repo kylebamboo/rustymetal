@@ -209,11 +209,18 @@ pub(crate) fn is_moe_q4k_decode(x: &Array, w: &Array, u: Option<&Array>) -> bool
 }
 
 /// Deterministic schedule rule for `t1_moe_gguf_q40_qmv` (`msl/fast/moe_q40_t1.metal`):
-/// `NSG = 4` (128 threads, 8 cols/TG) for `n >= 2048` (e.g. Gemma 4 `down_exps` `N = 2816`)
-/// and `NSG = 2` (64 threads, 4 cols/TG) otherwise. Both compute identical per-SG `simd_sum`s.
+/// - `n >= 2048 && k <= 1024`: `NR = 4, NSG = 2` (64 threads, 8 cols/TG) to amortise `x` loads
+///   and `simd_sum` across 4 rows on short-K wide-N projections (e.g. Gemma 4 `down_exps`
+///   `N = 2816, K = 704`);
+/// - `n >= 2048 && k > 1024`: `NR = 2, NSG = 4` (128 threads, 8 cols/TG);
+/// - `n < 2048`: `NR = 2, NSG = 2` (64 threads, 4 cols/TG).
+///
+/// All three compute 0-ULP identical per-SG `simd_sum`s.
 #[inline]
-pub(crate) fn moe_q40_qmv_schedule(n: usize, dt: crate::Dtype) -> (String, usize, usize) {
-    if n >= 2048 {
+pub(crate) fn moe_q40_qmv_schedule(n: usize, k: usize, dt: crate::Dtype) -> (String, usize, usize) {
+    if n >= 2048 && k <= 1024 {
+        (format!("t1_moe_gguf_q40_qmv_nr4_sg2_{}", dt.name()), 8usize, 64usize)
+    } else if n >= 2048 {
         (format!("t1_moe_gguf_q40_qmv_nr2_sg4_{}", dt.name()), 8usize, 128usize)
     } else {
         (format!("t1_moe_gguf_q40_qmv_nr2_sg2_{}", dt.name()), 4usize, 64usize)
@@ -256,7 +263,7 @@ pub(super) fn try_encode_qmv(
     }
     let qs_off_bytes = inputs[2].offset() * inputs[2].dtype().size();
     let (kname, cols, tg_threads) = if use_moe_q40_il(fmt, p, k, rows) {
-        moe_q40_qmv_schedule(n, dt)
+        moe_q40_qmv_schedule(n, k, dt)
     } else if use_moe_q4k_il(fmt, p, k, rows, qs_off_bytes) {
         moe_q4k_qmv_schedule(n, dt)
     } else {
@@ -295,7 +302,7 @@ fn resolve_small_bucket<'a>(
     p.max_items = max_items as u32;
     let (sc, ind_off, gx, built) = match bucket {
         super::MoeBucket::Build { sc, ind_off, gx } => {
-            enc.set_pipeline(&*ctx.pipeline("moe_bucket")?);
+            enc.set_pipeline(&*ctx.pipeline(super::moe_bucket_kernel(e))?);
             enc.set_buffer(0, idx_buf.buffer(), 0);
             enc.set_buffer(1, sc.buffer(), 0);
             enc.set_bytes(2, &p.to_bytes());
@@ -499,7 +506,7 @@ pub(super) fn encode_qmv_bias(
     }
     let qs_off_bytes = inputs[2].offset() * inputs[2].dtype().size();
     let (kname, cols, tg_threads) = if use_moe_q40_il(fmt, p, k, rows) {
-        moe_q40_qmv_schedule(n, dt)
+        moe_q40_qmv_schedule(n, k, dt)
     } else if use_moe_q4k_il(fmt, p, k, rows, qs_off_bytes) {
         moe_q4k_qmv_schedule(n, dt)
     } else {
@@ -597,21 +604,32 @@ mod tests {
     }
 
     #[test]
-    fn moe_q40_qmv_schedule_selects_sg4_at_n_ge_2048() {
+    fn moe_q40_qmv_schedule_selects_nr4_sg2_for_short_k_and_nr2_sg4_for_deep_k() {
         for (dt, tag) in [(crate::Dtype::F32, "f32"), (crate::Dtype::F16, "f16"), (crate::Dtype::BF16, "bf16")] {
             assert_eq!(
-                super::moe_q40_qmv_schedule(2047, dt),
+                super::moe_q40_qmv_schedule(2047, 704, dt),
                 (format!("t1_moe_gguf_q40_qmv_nr2_sg2_{tag}"), 4, 64)
             );
             assert_eq!(
-                super::moe_q40_qmv_schedule(2048, dt),
+                super::moe_q40_qmv_schedule(2048, 1024, dt),
+                (format!("t1_moe_gguf_q40_qmv_nr4_sg2_{tag}"), 8, 64)
+            );
+            assert_eq!(
+                super::moe_q40_qmv_schedule(2816, 704, dt),
+                (format!("t1_moe_gguf_q40_qmv_nr4_sg2_{tag}"), 8, 64)
+            );
+            assert_eq!(
+                super::moe_q40_qmv_schedule(2048, 1056, dt),
                 (format!("t1_moe_gguf_q40_qmv_nr2_sg4_{tag}"), 8, 128)
             );
             assert_eq!(
-                super::moe_q40_qmv_schedule(2816, dt),
+                super::moe_q40_qmv_schedule(2816, 2816, dt),
                 (format!("t1_moe_gguf_q40_qmv_nr2_sg4_{tag}"), 8, 128)
             );
         }
+        assert_eq!(super::super::moe_bucket_kernel(0), "moe_bucket_sram");
+        assert_eq!(super::super::moe_bucket_kernel(512), "moe_bucket_sram");
+        assert_eq!(super::super::moe_bucket_kernel(513), "moe_bucket");
     }
 
     #[test]

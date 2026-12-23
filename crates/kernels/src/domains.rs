@@ -69,6 +69,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("random.metal", include_str!("msl/random.metal")),
     ("sort.metal", include_str!("msl/sort.metal")),
     ("moe.metal", include_str!("msl/moe.metal")),
+    ("moe_bucket.metal", include_str!("msl/moe_bucket.metal")),
     ("moe_grad.metal", include_str!("msl/moe_grad.metal")),
     ("gguf_moe.metal", include_str!("msl/gguf_moe.metal")),
     ("gguf_iq3.metal", include_str!("msl/gguf_iq3.metal")),
@@ -267,7 +268,7 @@ impl Domain {
                     "elementwise.metal",
                     "sort.metal",
                 ],
-                &["moe.metal", "moe_grad.metal", "gguf_moe.metal"],
+                &["moe.metal", "moe_bucket.metal", "moe_grad.metal", "gguf_moe.metal"],
             ),
             Domain::GgufIq => (
                 &[
