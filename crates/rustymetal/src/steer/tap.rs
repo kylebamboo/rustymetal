@@ -28,6 +28,7 @@ impl LlamaModel {
         if self.nemochonk.is_some() {
             return Err(Error::Unsupported("residual-stream tapping and steering are not supported on NemoChonk models".into()));
         }
+        let _supported = (&self.llama4, &self.muse, &self.gemma4, &self.gpt_oss);
         Ok(())
     }
 
