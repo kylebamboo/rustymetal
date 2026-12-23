@@ -77,10 +77,11 @@ template <typename QT, typename KVT, uint D, bool IS_Q8>
     const uint h = bh % P.h;
     const uint kv_h = h / (P.h / P.hkv);
 
-    const uint k_end = (P.causal != 0u) ? min(P.tk, P.offset + qi + 1u) : P.tk;
+    const ulong q_end = ulong(P.offset) + ulong(qi) + 1ul;
+    const uint k_end = (P.causal != 0u) ? uint(min(ulong(P.tk), q_end)) : P.tk;
     uint k_start = 0u;
-    if (P.causal != 0u && P.window > 0u && P.offset + qi + 1u > P.window) {
-        k_start = P.offset + qi + 1u - P.window;
+    if (P.causal != 0u && P.window > 0u && q_end > ulong(P.window)) {
+        k_start = uint(min(ulong(P.tk), q_end - ulong(P.window)));
     }
 
     const uint vis = (k_end > k_start) ? (k_end - k_start) : 0u;

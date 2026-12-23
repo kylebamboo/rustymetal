@@ -171,3 +171,74 @@ fn fast_mla_decode_matrix_kernel_handles_large_and_tiny_latents() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn fast_mla_decode_splitk_propagates_nan_and_preserves_causal_control() -> Result<()> {
+    const CANONICAL_F32_QNAN: u32 = 0x7fc0_0000;
+    let (b, h, tk, dv) = (1usize, 1usize, 128usize, 64usize);
+
+    // Cover both vectorized (`dk = 64`, multiple of 4) and scalar (`dk = 70`) Split-K loop bodies.
+    for (ci, dk) in [64usize, 70usize].into_iter().enumerate() {
+        let mut r = Rng::new(700 + ci as u64);
+        let qv: Vec<f32> = (0..b * h * dk).map(|_| r.uniform(-0.35, 0.35)).collect();
+        let kv_base: Vec<f32> = (0..b * tk * dk).map(|_| r.uniform(-0.35, 0.35)).collect();
+        let scale = 1.0 / (dk as f32).sqrt();
+        let q = Array::from_slice(&qv, &[b, h, 1, dk], Device::Gpu)?;
+
+        // 1. Poison split 0 (`kv_lat[0, 0, 0, 0] = NaN`) and split 1 (`kv_lat[0, 0, 64, 0] = NaN`):
+        //    every output element must be canonical F32 qNaN (matching T2 exact).
+        for poison_k in [0usize, 64usize] {
+            let mut kv = kv_base.clone();
+            kv[poison_k * dk] = f32::NAN;
+            let z = Array::from_slice(&kv, &[b, 1, tk, dk], Device::Gpu)?;
+            let fast_bits = q.try_fast_mla_attention(&z, dv, scale, tk - 1, true)?.to_bits()?;
+            let exact_bits = q.try_mla_attention(&z, dv, scale, tk - 1, true)?.to_bits()?;
+            assert_eq!(fast_bits.len(), dv, "dk={dk} poison_k={poison_k}: unexpected output length");
+            assert_eq!(exact_bits.len(), dv);
+            for (i, (&fb, &eb)) in fast_bits.iter().zip(&exact_bits).enumerate() {
+                assert_eq!(
+                    fb, CANONICAL_F32_QNAN,
+                    "dk={dk} poison_k={poison_k} out[{i}]: got {fb:#010x}, expected canonical qNaN {CANONICAL_F32_QNAN:#010x}"
+                );
+                assert_eq!(eb, CANONICAL_F32_QNAN, "dk={dk} poison_k={poison_k} exact[{i}] not canonical qNaN");
+            }
+        }
+
+        // 2. Finite control: NaN strictly beyond causal bound (`offset = 63`, `NaN` at `k = 64`)
+        //    must not poison the output and must match T2 within the F32/F32 split-K bound.
+        let mut kv_ctrl = kv_base;
+        kv_ctrl[64 * dk] = f32::NAN;
+        let z_ctrl = Array::from_slice(&kv_ctrl, &[b, 1, tk, dk], Device::Gpu)?;
+        let fast = q.try_fast_mla_attention(&z_ctrl, dv, scale, 63, true)?.to_vec()?;
+        let exact = q.try_mla_attention(&z_ctrl, dv, scale, 63, true)?.to_vec()?;
+        assert_eq!(fast.len(), dv);
+        let mut max_d = 0.0f32;
+        for (&a, &e) in fast.iter().zip(&exact) {
+            assert!(a.is_finite(), "dk={dk} causal control produced non-finite output {a}");
+            max_d = max_d.max((a - e).abs());
+        }
+        assert!(max_d <= 1e-4, "dk={dk} causal control fast vs exact max_d={max_d} > 1e-4");
+    }
+
+    // 3. Also verify canonical dtype qNaN bits for F16 (`0x7e00`) and BF16 (`0x7fc0`) via `t1_store_exact<QT>`.
+    for (dt, canon_nan) in [(Dtype::F16, 0x7e00u32), (Dtype::BF16, 0x7fc0u32)] {
+        let dk = 70usize;
+        let mut r = Rng::new(750 + canon_nan as u64);
+        let qv: Vec<f32> = (0..b * h * dk).map(|_| r.uniform(-0.35, 0.35)).collect();
+        let mut kv: Vec<f32> = (0..b * tk * dk).map(|_| r.uniform(-0.35, 0.35)).collect();
+        kv[0] = f32::NAN;
+        let scale = 1.0 / (dk as f32).sqrt();
+        let q = Array::from_slice(&qv, &[b, h, 1, dk], Device::Gpu)?.try_astype(dt)?;
+        let z = Array::from_slice(&kv, &[b, 1, tk, dk], Device::Gpu)?.try_astype(dt)?;
+        let fast_bits = q.try_fast_mla_attention(&z, dv, scale, tk - 1, true)?.to_bits()?;
+        let exact_bits = q.try_mla_attention(&z, dv, scale, tk - 1, true)?.to_bits()?;
+        assert_eq!(fast_bits.len(), dv);
+        assert_eq!(fast_bits, exact_bits, "{dt:?}: fast split-K NaN bits != T2 exact");
+        assert!(
+            fast_bits.iter().all(|&bits| bits == canon_nan),
+            "{dt:?}: expected canonical qNaN {canon_nan:#06x}, got {:?}",
+            &fast_bits[..fast_bits.len().min(4)]
+        );
+    }
+    Ok(())
+}

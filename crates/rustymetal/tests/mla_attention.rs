@@ -52,6 +52,81 @@ fn mla_attention_gpu_cpu_0ulp_all_dtypes() -> Result<()> {
 }
 
 #[test]
+fn mla_attention_nonzero_offset_batch_slices_match_materialized() -> Result<()> {
+    let cases = [
+        // (h, tq, tk, dk, dv, offset, causal, q_dt, kv_dt, fast_tol)
+        (4usize, 5usize, 11usize, 96usize, 64usize, 6usize, true, Dtype::F32, Dtype::F32, 1e-4f32),
+        (4, 1, 130, 96, 64, 129, true, Dtype::F32, Dtype::BF16, 1e-3),
+    ];
+
+    for (ci, &(h, tq, tk, dk, dv, offset, causal, q_dt, kv_dt, fast_tol)) in cases.iter().enumerate() {
+        let b = 2usize;
+        let q_stride = h * tq * dk;
+        let kv_stride = tk * dk;
+        let q_v = rand_vec(300 + ci as u64, b * q_stride, 0.4);
+        let kv_v = rand_vec(400 + ci as u64, b * kv_stride, 0.4);
+        let scale = 1.0 / (dk as f32).sqrt();
+
+        let q_cpu_full = Array::from_slice(&q_v, &[b, h, tq, dk], Device::Cpu)?.try_astype(q_dt)?;
+        let kv_cpu_full = Array::from_slice(&kv_v, &[b, 1, tk, dk], Device::Cpu)?.try_astype(kv_dt)?;
+        let q_cpu_slice = q_cpu_full.try_slice(0, 1, 2)?;
+        let kv_cpu_slice = kv_cpu_full.try_slice(0, 1, 2)?;
+        assert!(q_cpu_slice.offset() > 0, "expected non-zero offset on CPU Q batch slice");
+        assert!(kv_cpu_slice.offset() > 0, "expected non-zero offset on CPU kv_lat batch slice");
+
+        let q_cpu_mat = Array::from_slice(&q_v[q_stride..], &[1, h, tq, dk], Device::Cpu)?.try_astype(q_dt)?;
+        let kv_cpu_mat = Array::from_slice(&kv_v[kv_stride..], &[1, 1, tk, dk], Device::Cpu)?.try_astype(kv_dt)?;
+        assert_eq!(q_cpu_mat.offset(), 0);
+        assert_eq!(kv_cpu_mat.offset(), 0);
+
+        let q_gpu_full = Array::from_slice(&q_v, &[b, h, tq, dk], Device::Gpu)?.try_astype(q_dt)?;
+        let kv_gpu_full = Array::from_slice(&kv_v, &[b, 1, tk, dk], Device::Gpu)?.try_astype(kv_dt)?;
+        let q_gpu_slice = q_gpu_full.try_slice(0, 1, 2)?;
+        let kv_gpu_slice = kv_gpu_full.try_slice(0, 1, 2)?;
+        assert!(q_gpu_slice.offset() > 0, "expected non-zero offset on GPU Q batch slice");
+        assert!(kv_gpu_slice.offset() > 0, "expected non-zero offset on GPU kv_lat batch slice");
+
+        let q_gpu_mat = Array::from_slice(&q_v[q_stride..], &[1, h, tq, dk], Device::Gpu)?.try_astype(q_dt)?;
+        let kv_gpu_mat = Array::from_slice(&kv_v[kv_stride..], &[1, 1, tk, dk], Device::Gpu)?.try_astype(kv_dt)?;
+        assert_eq!(q_gpu_mat.offset(), 0);
+        assert_eq!(kv_gpu_mat.offset(), 0);
+
+        let ref_cpu_bits = q_cpu_mat.try_mla_attention(&kv_cpu_mat, dv, scale, offset, causal)?.to_bits()?;
+        let ref_gpu = q_gpu_mat.try_mla_attention(&kv_gpu_mat, dv, scale, offset, causal)?;
+        let ref_gpu_bits = ref_gpu.to_bits()?;
+        assert_eq!(ref_gpu_bits, ref_cpu_bits, "case {ci} materialized GPU != CPU");
+        let ref_f32 = ref_gpu.try_astype(Dtype::F32)?.to_vec()?;
+
+        for (label, qc, kvc, qg, kvg) in [
+            ("q_sliced", &q_cpu_slice, &kv_cpu_mat, &q_gpu_slice, &kv_gpu_mat),
+            ("kv_sliced", &q_cpu_mat, &kv_cpu_slice, &q_gpu_mat, &kv_gpu_slice),
+            ("both_sliced", &q_cpu_slice, &kv_cpu_slice, &q_gpu_slice, &kv_gpu_slice),
+        ] {
+            let out_cpu_bits = qc.try_mla_attention(kvc, dv, scale, offset, causal)?.to_bits()?;
+            let out_gpu_bits = qg.try_mla_attention(kvg, dv, scale, offset, causal)?.to_bits()?;
+            assert_eq!(out_cpu_bits, ref_cpu_bits, "case {ci} {label} CPU sliced != materialized");
+            assert_eq!(out_gpu_bits, out_cpu_bits, "case {ci} {label} GPU != CPU");
+
+            let fast = qg
+                .try_fast_mla_attention(kvg, dv, scale, offset, causal)?
+                .try_astype(Dtype::F32)?
+                .to_vec()?;
+            assert_eq!(fast.len(), ref_f32.len());
+            let mut max_diff = 0.0f32;
+            for (&a, &e) in fast.iter().zip(&ref_f32) {
+                assert!(a.is_finite(), "case {ci} {label} non-finite T1 output {a}");
+                max_diff = max_diff.max((a - e).abs());
+            }
+            assert!(
+                max_diff <= fast_tol,
+                "case {ci} {label} T1 sliced vs T2 materialized: max_diff={max_diff} > {fast_tol}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn mla_absorbed_matches_expanded_mha() -> Result<()> {
     let dev = Device::Gpu;
     let (h, t, dc, dr, dnope, dv) = (4usize, 12usize, 64usize, 32usize, 32usize, 32usize);

@@ -221,6 +221,7 @@ impl Array {
         if q.device() != crate::Device::Gpu || k_q8.device() != crate::Device::Gpu || v_q8.device() != crate::Device::Gpu {
             return Err(invalid("fast Q8 flash decode requires Device::Gpu inputs".into()));
         }
+        q.require_float("fast Q8 flash decode")?;
         let (qs, ks) = (q.shape(), k_q8.shape());
         if q.ndim() != 4 || k_q8.ndim() != 4 || v_q8.shape() != ks || k_q8.dtype() != Dtype::U32 || v_q8.dtype() != Dtype::U32 {
             return Err(invalid("fast Q8 flash decode expects 4-D Q and U32 Q8 K/V stores".into()));
@@ -237,6 +238,11 @@ impl Array {
             return Err(invalid("fast Q8 flash decode requires Tq <= 4".into()));
         }
         refuse_bidirectional_window("fast Q8 flash decode", mask)?;
+        if let AttnMask::Causal { offset, .. } = mask
+            && u64::from(offset) + tq as u64 > u64::from(u32::MAX)
+        {
+            return Err(invalid(format!("fast Q8 flash decode mask offset {offset} + Tq {tq} exceeds 2^32-1")));
+        }
         let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
         let (k, v) = match (hs(k_q8), hs(v_q8)) {
             (Some(a), Some(b)) if a == b && k_q8.strides() == v_q8.strides() => (k_q8.clone(), v_q8.clone()),

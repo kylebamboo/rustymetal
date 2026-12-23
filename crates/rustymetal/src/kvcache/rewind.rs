@@ -514,6 +514,7 @@ impl TurnRewindRing {
                 c.token_len > 0
                     && c.token_len <= max_reuse
                     && c.token_len <= cache_len
+                    && c.token_len <= prompt_tokens.len()
                     && c.tokens.len() == c.token_len
                     && hash_tokens(&prompt_tokens[..c.token_len]) == c.prefix_hash
                     && cached_tokens.starts_with(&c.tokens)
@@ -597,6 +598,26 @@ mod tests {
             let hit = ring.best_rewind_match(cached, &target_prompt, target_prompt.len() - 1, cached.len()).expect("ancestor must match");
             assert_eq!((hit.token_len, &*hit.tokens), (3, &[10, 20, 30][..]));
         }
+    }
+
+    #[test]
+    fn best_rewind_match_skips_candidates_longer_than_prompt_without_panic() {
+        let mut ring = TurnRewindRing::new(4, 1024);
+        let cached = [1u32, 2, 3, 4, 5, 6];
+        ring.insert(fake_cp(&[1, 2, 3, 4, 5], 16, None), false);
+
+        // Oversized candidate (`token_len == 5 > prompt_tokens.len() == 2`) with `max_reuse > prompt_tokens.len()`
+        // must be skipped silently without slicing OOB.
+        assert!(ring.best_rewind_match(&cached, &[1, 2], 10, 10).is_none());
+
+        // With both oversized (`token_len == 5`) and shorter matching (`token_len == 1`, `token_len == 2`)
+        // candidates present, select the longest valid checkpoint.
+        ring.insert(fake_cp(&[1], 16, None), false);
+        ring.insert(fake_cp(&[1, 2], 16, None), false);
+        let hit = ring
+            .best_rewind_match(&cached, &[1, 2], 10, 10)
+            .expect("longest valid candidate must match");
+        assert_eq!((hit.token_len, &*hit.tokens), (2, &[1, 2][..]));
     }
 
     #[test]
