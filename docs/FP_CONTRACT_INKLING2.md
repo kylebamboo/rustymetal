@@ -220,8 +220,10 @@ Total logical cache slots: `N_slot = N_phys + (num_passes - 1) * (core_end - cor
 ## 7. Weight-space patching
 
 Inkling 2 and `inkling2_loop` are accepted by `check_wsp_supported`. The 48-slot probe, static
-shortconv cotangent, pullback-space two-pass MGS, signed multi-pass locator, and single-file APFS
-CoW GGUF export are [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §9. CLI flags are [CLI_WSP.md](CLI_WSP.md).
+shortconv cotangent, pullback-space two-pass MGS, signed multi-record locator with optional
+five-bucket filtering, scoped float-target detachment, and single-file APFS CoW GGUF export are
+covered in [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §9. The CLI can edit float targets on supported
+mixed Hugging Face checkpoints and write `edits.json`. See [CLI_WSP.md](CLI_WSP.md) for export options.
 
 ---
 

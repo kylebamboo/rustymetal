@@ -1,7 +1,7 @@
 # Floating-Point & Persistence Contract: LoRA Exact Resume (`--resume` & `--init-adapter`)
 
 This document specifies the bit-exact continuation (`1 x N == K x (N / K)` at **0 ULP**) and
-crash-safe 4-file checkpoint persistence contract for `rustymetal::lora::checkpoint` and
+four-file checkpoint persistence and interrupted-write detection for `rustymetal::lora::checkpoint` and
 `rustymetal lora-train --resume` / `--init-adapter` / `--max-steps-this-run` /
 `--save-trainer-state` (`crates/rustymetal/src/lora/checkpoint/`, `src/optim.rs`,
 `examples/lora_train.rs`).
@@ -23,10 +23,14 @@ Inkling 2 Loop (`num_passes > 1` core-layer `1 / num_passes` scaling):
   `trainer_state.json`.
 - No bounded tolerance band is permitted: any ULP difference between split and contiguous runs is a bug.
 
+Use the same activation checkpoint interval across invocations. The CLI resolves
+`--checkpoint-every`, `--grad-checkpoint`, and `--low-mem` on each run and does not store the
+interval in `trainer_state.json`. A checkpoint created with external training data requires
+`--data` on resume. The CLI rejects resume when `completed_steps == lr_schedule.total_steps`.
+
 ## 2. State Crossing a Slice Boundary
 
-Every piece of numerical and scheduling state that affects subsequent steps is persisted and
-restored bit-exactly:
+The checkpoint persists the adapter, optimizer, and training-loop state bit-exactly.
 
 1. **PEFT adapter files (unchanged standard HF PEFT / Unsloth layout):**
    - `adapter_model.safetensors` (`F32` weights, metadata `format = "pt"`, 3-D `switch_mlp.*` or
@@ -66,7 +70,7 @@ restored bit-exactly:
      and bit-asserted on resume).
    - `params`: 1:1 manifest (`name`, `shape`, `dtype`, `saved_storage_dtype`) matching `LoraAdapter`.
 
-## 3. Streaming Zero-`unsafe` Atomic 4-File Commit & Fail-Closed Guards
+## 3. Streaming Writes, Per-File Atomic Replacement & Fail-Closed Guards
 
 - **Zero `unsafe`:** All filesystem checks use safe std/Unix APIs (`symlink_metadata`,
   `OpenOptionsExt::custom_flags(O_NOFOLLOW)`, `create_new`, `MetadataExt::{dev, ino}`, `sync_all`).
@@ -81,13 +85,16 @@ restored bit-exactly:
 - **Commit order (`--resume DIR == --out DIR` mmap-safe):** `sync_all()` all 4 staged files,
   verify `still_ours()` on all 4, then atomically rename in order
   `adapter_model.safetensors -> adapter_config.json -> optimizer_state.safetensors -> trainer_state.json`
-  (barrier) followed by `dir.sync_all()`. No `O_TRUNC` ever touches a live mmap view.
+  followed by `dir.sync_all()`. Replacing each file preserves existing mmap views of its previous
+  inode. An interruption or error between renames can leave files from different saves in the
+  directory. Resume verifies the three sibling digests against `trainer_state.json` and rejects
+  missing files or mismatched digests. Earlier renames remain in effect if a later rename fails.
 - **Pending accumulation:** Checkpointing refuses any pending `LoraTrainer::accumulate` micro-batches
   via `no_pending()?`.
 - **`--init-adapter DIR`:** Loads adapter weights only via `LoraAdapter::load_into` with fresh
   `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`, `next = 0`), ignores trainer sidecars, and
-  unlinks stale sidecars after committing new PEFT files when `--init-adapter DIR --out DIR` runs
-  without trainer-state saving.
+  unlinks stale sidecars from `--out` after committing the new PEFT files when trainer-state
+  saving is disabled. Sidecar cleanup refuses symlinks and non-regular files.
 
 ## 4. Test Obligations
 

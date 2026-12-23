@@ -162,7 +162,9 @@ stop_tokens=..., dry_tokenizer=tok, dry_sequence_breakers=[...])`.
 ### LoRA adapters
 
 `rx_model_lora_load(model, path)` attaches an adapter to the model handle. A directory is a PEFT
-adapter loaded with `LoraAdapter::load_into` (including `modules_to_save`). A file is a GGUF LoRA
+adapter loaded with `LoraAdapter::load_into` (including `modules_to_save`). The directory loader
+ignores `optimizer_state.safetensors` and `trainer_state.json` written by
+[`lora-train`](FP_CONTRACT_LORA_RESUME.md). A file is a GGUF LoRA
 loaded with `LoraAdapter::load_gguf` and `install_into`. Loading replaces any attached adapter, and
 on error the model is unchanged. `rx_model_lora_detach(model, &was_attached)` is
 `LoraAdapter::detach_from`: it restores the base weights, and later forwards are bit-for-bit the
