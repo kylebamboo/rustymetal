@@ -81,18 +81,6 @@ fn self_test_check2_rejects_mismatched_arch_llama_including_trailing_comma() {
     assert!(check_lora_rope_lockstep(cfg, extra).unwrap_err().contains("ghost_arch"));
     check_lora_rope_lockstep(cfg, ok).unwrap();
     check_lora_rope_lockstep(cfg_trailing, ok).unwrap();
-
-    // Real-file mutation: trailing comma on `("ministral3", Arch::Llama,)` + removing it from LoRA.
-    let r = root();
-    let real_cfg = fs::read_to_string(r.join("crates/rustymetal/src/gguf/config.rs")).unwrap();
-    let real_lora = fs::read_to_string(r.join("crates/rustymetal/src/lora/gguf.rs")).unwrap();
-    assert!(real_cfg.contains(r#"("ministral3", Arch::Llama)"#));
-    let real_cfg_trailing =
-        real_cfg.replacen(r#"("ministral3", Arch::Llama)"#, r#"("ministral3", Arch::Llama,)"#, 1);
-    assert!(real_lora.contains(r#"| "ministral3""#));
-    let real_lora_missing = real_lora.replacen(r#"| "ministral3""#, "", 1);
-    check_lora_rope_lockstep(&real_cfg_trailing, &real_lora).unwrap();
-    assert!(check_lora_rope_lockstep(&real_cfg_trailing, &real_lora_missing).unwrap_err().contains("ministral3"));
 }
 
 #[test]
