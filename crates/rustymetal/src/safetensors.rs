@@ -81,7 +81,7 @@ pub(crate) fn dtype_name(dt: Dtype) -> &'static str {
 /// Element size of every dtype the format defines.
 fn format_dtype_size(name: &str) -> Option<usize> {
     Some(match name {
-        "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" => 1,
+        "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" | "F8_E8M0" => 1,
         "I16" | "U16" | "F16" | "BF16" => 2,
         "I32" | "U32" | "F32" => 4,
         "I64" | "U64" | "F64" => 8,
@@ -365,6 +365,210 @@ pub fn save(path: impl AsRef<Path>, tensors: &[(&str, &Array)], metadata: &[(&st
         let _ = std::fs::remove_file(&tmp);
         io(e)
     })
+}
+
+/// 1 MiB streaming buffer size for unmapped safetensors rewrites.
+const STREAM_BUF_BYTES: usize = 1024 * 1024;
+
+static REWRITE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct TmpUnlinkGuard(Option<std::path::PathBuf>);
+impl Drop for TmpUnlinkGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Read one tensor's raw payload bytes directly from `path` using plain [`std::fs::File`] I/O
+/// (zero `mmap`, zero Metal buffer allocations, works for any safetensors dtype).
+pub fn read_tensor_bytes_unmapped(path: &Path, data_start: usize, info: &TensorInfo) -> Result<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let len = info.end.checked_sub(info.begin).ok_or_else(|| {
+        Error::Format(format!("{}: invalid data_offsets for {:?}", path.display(), info.name))
+    })?;
+    let file_off = data_start
+        .checked_add(info.begin)
+        .and_then(|v| u64::try_from(v).ok())
+        .ok_or_else(|| Error::Format(format!("{}: offset overflow for {:?}", path.display(), info.name)))?;
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    let mut f = std::fs::File::open(path).map_err(io)?;
+    f.seek(SeekFrom::Start(file_off)).map_err(io)?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).map_err(io)?;
+    Ok(buf)
+}
+
+/// Encode arbitrary raw-dtype tensors (`(name, dtype, shape, bytes)`) and `__metadata__` into
+/// an 8-byte-header-padded safetensors byte buffer (zero GPU context required).
+pub fn encode_raw_safetensors(
+    tensors: &[(&str, &str, &[usize], &[u8])],
+    metadata: &[(&str, &str)],
+) -> Result<Vec<u8>> {
+    let mut header = Vec::with_capacity(tensors.len() + usize::from(!metadata.is_empty()));
+    if !metadata.is_empty() {
+        let m = metadata.iter().map(|(k, v)| (k.to_string(), Json::String(v.to_string()))).collect();
+        header.push(("__metadata__".to_string(), Json::Object(m)));
+    }
+    let mut offset = 0usize;
+    for &(name, dtype, shape, bytes) in tensors {
+        if name == "__metadata__" {
+            return Err(Error::InvalidArgument("tensor name __metadata__ is reserved".into()));
+        }
+        let esize = format_dtype_size(dtype)
+            .ok_or_else(|| Error::InvalidArgument(format!("unknown safetensors dtype {dtype:?}")))?;
+        let expected = shape
+            .iter()
+            .try_fold(esize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::InvalidArgument(format!("{name}: shape size overflows usize")))?;
+        if expected != bytes.len() {
+            return Err(Error::InvalidArgument(format!(
+                "{name}: {dtype} {shape:?} expects {expected} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or_else(|| Error::InvalidArgument(format!("{name}: payload offset overflows usize")))?;
+        let entry = vec![
+            ("dtype".to_string(), Json::String(dtype.to_string())),
+            ("shape".to_string(), Json::Array(shape.iter().map(|&d| Json::from_u64(d as u64)).collect())),
+            ("data_offsets".to_string(), Json::Array(vec![Json::from_u64(offset as u64), Json::from_u64(end as u64)])),
+        ];
+        header.push((name.to_string(), Json::Object(entry)));
+        offset = end;
+    }
+    let mut h = Json::Object(header).to_json().into_bytes();
+    json::parse_bytes(&h).map_err(|e| Error::InvalidArgument(format!("tensor names: {e}")))?;
+    h.resize(h.len().div_ceil(8) * 8, b' ');
+    let mut out = Vec::with_capacity(8 + h.len() + offset);
+    out.extend_from_slice(&(h.len() as u64).to_le_bytes());
+    out.extend_from_slice(&h);
+    for &(_, _, _, bytes) in tensors {
+        out.extend_from_slice(bytes);
+    }
+    Ok(out)
+}
+
+/// Stream-rewrite safetensors file `src` to `dst`, replacing only the raw byte payloads listed in
+/// `replacements` while preserving every untouched tensor, raw dtype (`F8_E4M3`, `F8_E8M0`, `U8`,
+/// `BF16`, `I64`, ...), and `__metadata__` entry. Uses a `1 MiB` [`std::io::BufWriter`] and
+/// atomic `AtomicU64`-suffixed temporary rename (`O_NOFOLLOW | create_new`).
+pub fn rewrite_file_streaming(
+    src: &Path,
+    dst: &Path,
+    replacements: &HashMap<String, Vec<u8>>,
+) -> Result<u64> {
+    use std::io::{BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::Ordering;
+
+    let (data_start, tensors, metadata) = parse_header_from_file(src)?;
+    let by_name: HashMap<&str, &TensorInfo> = tensors.iter().map(|t| (t.name.as_str(), t)).collect();
+    for (name, rep) in replacements {
+        let info = by_name.get(name.as_str()).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "rewrite_file_streaming: replacement tensor {name:?} not found in {}",
+                src.display()
+            ))
+        })?;
+        let span = info.end - info.begin;
+        if rep.len() != span {
+            return Err(Error::InvalidArgument(format!(
+                "rewrite_file_streaming: replacement {name:?} len {} != source span {span}",
+                rep.len()
+            )));
+        }
+    }
+
+    let mut header = Vec::with_capacity(tensors.len() + usize::from(!metadata.is_empty()));
+    if !metadata.is_empty() {
+        let m = metadata.iter().map(|(k, v)| (k.clone(), Json::String(v.clone()))).collect();
+        header.push(("__metadata__".to_string(), Json::Object(m)));
+    }
+    let mut out_offset = 0u64;
+    for t in &tensors {
+        let nbytes = (t.end - t.begin) as u64;
+        let end = out_offset
+            .checked_add(nbytes)
+            .ok_or_else(|| Error::Format(format!("{}: data offset overflow at {:?}", src.display(), t.name)))?;
+        let entry = vec![
+            ("dtype".to_string(), Json::String(t.dtype.clone())),
+            ("shape".to_string(), Json::Array(t.shape.iter().map(|&d| Json::from_u64(d as u64)).collect())),
+            ("data_offsets".to_string(), Json::Array(vec![Json::from_u64(out_offset), Json::from_u64(end)])),
+        ];
+        header.push((t.name.clone(), Json::Object(entry)));
+        out_offset = end;
+    }
+    let mut hbytes = Json::Object(header).to_json().into_bytes();
+    json::parse_bytes(&hbytes).map_err(|e| Error::InvalidArgument(format!("tensor names: {e}")))?;
+    hbytes.resize(hbytes.len().div_ceil(8) * 8, b' ');
+
+    let dst_name = dst
+        .file_name()
+        .ok_or_else(|| Error::InvalidArgument(format!("{} is not a file path", dst.display())))?;
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::Io(format!("{}: {e}", parent.display())))?;
+    }
+
+    let pid = std::process::id();
+    let mut staged: Option<(std::path::PathBuf, std::fs::File)> = None;
+    for _ in 0..64 {
+        let seq = REWRITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(dst_name);
+        tmp_name.push(format!(".tmp-{pid}-{seq}"));
+        let tmp = dst.with_file_name(tmp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(kernels::metal::sys::O_NOFOLLOW)
+            .open(&tmp)
+        {
+            Ok(f) => {
+                staged = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::Io(format!("{}: {e}", tmp.display()))),
+        }
+    }
+    let (tmp_path, dst_file) = staged
+        .ok_or_else(|| Error::Io(format!("{}: no free temporary file name", parent.display())))?;
+    let mut guard = TmpUnlinkGuard(Some(tmp_path.clone()));
+
+    let io_src = |e: std::io::Error| Error::Io(format!("{}: {e}", src.display()));
+    let io_dst = |e: std::io::Error| Error::Io(format!("{}: {e}", tmp_path.display()));
+    let mut src_file = std::fs::File::open(src).map_err(io_src)?;
+    let mut writer = BufWriter::with_capacity(STREAM_BUF_BYTES, dst_file);
+    writer.write_all(&(hbytes.len() as u64).to_le_bytes()).map_err(io_dst)?;
+    writer.write_all(&hbytes).map_err(io_dst)?;
+
+    let mut chunk = vec![0u8; STREAM_BUF_BYTES];
+    for t in &tensors {
+        if let Some(rep) = replacements.get(&t.name) {
+            writer.write_all(rep).map_err(io_dst)?;
+        } else {
+            let file_off = (data_start + t.begin) as u64;
+            src_file.seek(SeekFrom::Start(file_off)).map_err(io_src)?;
+            let mut rem = t.end - t.begin;
+            while rem > 0 {
+                let take = rem.min(chunk.len());
+                src_file.read_exact(&mut chunk[..take]).map_err(io_src)?;
+                writer.write_all(&chunk[..take]).map_err(io_dst)?;
+                rem -= take;
+            }
+        }
+    }
+    writer.flush().map_err(io_dst)?;
+    writer.get_ref().sync_all().map_err(io_dst)?;
+    drop(writer);
+
+    std::fs::rename(&tmp_path, dst).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
+    guard.0 = None;
+    Ok(8u64 + (hbytes.len() as u64) + out_offset)
 }
 
 #[cfg(test)]

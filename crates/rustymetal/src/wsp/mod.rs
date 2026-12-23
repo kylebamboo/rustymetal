@@ -9,6 +9,7 @@ pub mod atomic_io;
 pub mod cov;
 pub mod cov_build;
 mod detach;
+pub mod edit_bundle;
 pub mod gguf_export;
 pub mod guards;
 pub mod identity;
@@ -34,6 +35,12 @@ pub mod verify_quant;
 pub use atomic_io::{
     MAX_WSP_JSON_BYTES, check_write_destination, read_bounded_file, read_bounded_utf8,
     write_atomic_file,
+};
+pub use edit_bundle::{
+    EditBundle, EditBundleEntry, EditBundlePatchReport, EditModule, EditRegionScale,
+    Mxfp8FeedbackAudit, Mxfp8FeedbackOpts, PatchEditBundleOpts, PatchedTensorReport,
+    format_patch_report_json, parse_edit_bundle_safetensors,
+    patch_safetensors_dir_from_edit_bundle, save_edit_bundle_safetensors,
 };
 pub use identity::{W0Identity, WSP_EXPORT_METADATA_KEY};
 pub use patch::{

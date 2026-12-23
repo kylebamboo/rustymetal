@@ -66,7 +66,7 @@ subcommands:
   long-context  (long_context)   32k-128k+ benchmark, needle-in-a-haystack, exactness & profiler harness
   steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
   abliterate                     Contrastive refusal-direction probing & directional residual steering
-  wsp                            Weight-space patching (auto-deloop, edit, apply-edits, verify-quant)
+  wsp                            Weight-space patching (auto-deloop, edit, apply-edit, apply-edits, verify-quant)
   device-info   (device_info)    Print Metal GPU limits, working set, RAM, and buffer-pool cap
   doctor                         Host hardware, Metal wired limit, swap & header-only local model check
   models        (model)          List, pull (hardened HTTPS), inspect, select, and remove local models

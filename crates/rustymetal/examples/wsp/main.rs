@@ -4,6 +4,7 @@
 //! - `rustymetal wsp apply-edits` — bit-exact `edits.json` (`schema_version: 2`) replay & streaming checkpoint export
 //! - `rustymetal wsp verify-quant` — streaming T0 `f64` Edit-Delta SNR & delta-cosine GGUF verifier
 
+mod apply_edit;
 mod apply_edits;
 mod auto_deloop;
 mod build_cov;
@@ -644,7 +645,7 @@ fn parse_apply_edits(args: &[String]) -> ApplyEditsArgs {
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     let Some(sub) = args.first() else {
-        die_usage("missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, apply-edits, or verify-quant)");
+        die_usage("missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, apply-edit, apply-edits, or verify-quant)");
     };
     match sub.as_str() {
         "-h" | "--help" => {
@@ -675,6 +676,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             let parsed = implant::parse(&args[1..]);
             edit_nullspace::map_path1_cli_err(implant::run(&parsed))
         }
+        "apply-edit" => apply_edit::run_cli(&args[1..]),
         "apply-edits" => {
             let parsed = parse_apply_edits(&args[1..]);
             apply_edits::run(&parsed)
