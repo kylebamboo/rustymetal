@@ -1,0 +1,18 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Consolidated allocator zero-leak, peak-memory, and timeline suite with shared TELEMETRY_LOCK.
+
+#[path = "../support/gguf_writer.rs"]
+pub(crate) mod gguf_writer;
+pub(crate) use gguf_writer::tmp_path;
+
+pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+mod bounded_memory;
+mod flush_pipeline;
+mod gemma4_zero_copy_memory;
+mod grad_checkpoint_memory;
+mod inkling2_grad_checkpoint_zero_leak;
+mod leaks;
+mod load_memory;
+mod timeline;
+mod tq4_kv_zero_leak;

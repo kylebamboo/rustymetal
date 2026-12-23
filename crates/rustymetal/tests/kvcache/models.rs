@@ -99,6 +99,7 @@ fn modes() -> Vec<(&'static str, KvCacheConfig)> {
 /// Every mode: GPU == CPU; the prompt in one call == in chunks of every size == token by token.
 #[test]
 fn every_mode_agrees_across_streams_and_chunkings() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     for quant_w in [false, true] {
         let dir = dense_model(10 + quant_w as u64, quant_w, &format!("modes{quant_w}"));
@@ -121,6 +122,7 @@ fn every_mode_agrees_across_streams_and_chunkings() {
 /// prefill rows alike; the quantised window likewise equals the quantised full cache.
 #[test]
 fn window_covering_the_sequence_equals_the_full_cache() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let dir = dense_model(12, false, "cover");
     let toks = tokens(300, 2);
@@ -145,6 +147,7 @@ fn window_covering_the_sequence_equals_the_full_cache() {
 /// hand-checked visible-set semantics at model level through the KV attention oracle tests).
 #[test]
 fn ring_wraps_many_times_with_identical_streams() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let dir = dense_model(13, true, "wrap");
     let (g, c) = (LlamaModel::load(&dir, Device::Gpu).unwrap(), LlamaModel::load(&dir, Device::Cpu).unwrap());
@@ -170,6 +173,7 @@ fn ring_wraps_many_times_with_identical_streams() {
 /// Qwen3-MoE agree on both streams and across chunkings.
 #[test]
 fn moe_models_run_in_every_mode() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let s = moe_synth::synth(moe_synth::Spec::qwen3(true), 14);
     let dir = moe_synth::write(&s, "kvmodes");
@@ -188,6 +192,7 @@ fn moe_models_run_in_every_mode() {
 /// nothing that stays alive (live buffers and bytes return to the same values every step).
 #[test]
 fn window_mode_memory_stays_bounded_over_10k_decode_steps() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let dir = dense_model(15, true, "bounded");
     let m = LlamaModel::load(&dir, Device::Gpu).unwrap();
@@ -219,6 +224,7 @@ fn window_mode_memory_stays_bounded_over_10k_decode_steps() {
 
 #[test]
 fn configs_estimates_and_bad_inputs() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let dir = dense_model(16, false, "cfg");
     let m = LlamaModel::load(&dir, Device::Gpu).unwrap();
@@ -273,6 +279,7 @@ fn configs_estimates_and_bad_inputs() {
 /// the reduction's range.
 #[test]
 fn rope_tables_are_accurate_and_split_invariant_at_long_positions() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let (dims, base) = (128usize, 5_000_000.0f64);
     let mut worst = 0u32;
@@ -338,6 +345,7 @@ fn visible_rows(cache: &rustymetal::nn::KvCache) -> Vec<u32> {
 /// rollback restores), and a retry gives the bits of a fresh run.
 #[test]
 fn failed_chunked_forward_leaves_the_cache_unchanged() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let dir = dense_model(17, false, "atomic");
     let g = LlamaModel::load(&dir, Device::Gpu).unwrap();
@@ -406,6 +414,7 @@ fn failed_chunked_forward_leaves_the_cache_unchanged() {
 /// row short is refused.
 #[test]
 fn kv_attention_refuses_a_ring_too_small_for_the_query_rows() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let mut r = Rng::new(9);
     for (s, w, ring) in [(0usize, 5usize, 8usize), (2, 5, 8), (3, 7, 7)] {
@@ -433,6 +442,7 @@ fn kv_attention_refuses_a_ring_too_small_for_the_query_rows() {
 /// streams, in every window mode.
 #[test]
 fn window_prefill_blocks_are_bit_identical_to_one_block() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let dir = dense_model(18, false, "blocks");
     let (g, c) = (LlamaModel::load(&dir, Device::Gpu).unwrap(), LlamaModel::load(&dir, Device::Cpu).unwrap());
@@ -462,6 +472,7 @@ fn window_prefill_blocks_are_bit_identical_to_one_block() {
 /// large-store case, where eval's batch flushes release old stores early).
 #[test]
 fn estimate_counts_the_growth_overlap_and_prefill_temporaries() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let m4 = KvDims { layers: 36, heads: 32, kv_heads: 8, head_dim: 128, dt: Dtype::BF16, device: Device::Gpu, attn: rustymetal::AttnImpl::Exact };
     let e = |cfg: &KvCacheConfig, n| rustymetal::kvcache::estimate(&m4, 1, n, cfg, KvUse::PromptThenDecode);
@@ -518,6 +529,7 @@ fn estimate_counts_the_growth_overlap_and_prefill_temporaries() {
 /// meant the activation dtype. Only `none`, `q8` and `q4` parse; dtype names get a clear error.
 #[test]
 fn kv_quant_names() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use rustymetal::kvcache::parse_kv_quant;
     assert_eq!(parse_kv_quant("none").unwrap(), None);
     assert_eq!(parse_kv_quant("q8").unwrap(), Some(KvQuant::Q8));

@@ -50,14 +50,16 @@ fn json_str_field(line: &str, key: &str) -> Option<String> {
 
 fn lpt_weight(name: &str) -> u32 {
     match name {
-        "lora" => 100,
-        "rustymetal" => 95,
-        "kernels" | "fp_probe" => 90,
-        "gguf_quant" | "fusion" | "kvcache" => 85,
-        "kv_dtype" | "linear_attention" | "c_and_python_abi" => 80,
-        "gguf_moe" | "dpo" | "finetune" | "qwen4" | "gemma4" | "inkling2" => 75,
-        "kv_memory" | "linear_memory" | "moe_train" | "steer" => 70,
-        "serve" | "serve_radix" | "serve_agentic" | "gguf" | "qmm_mutants" => 65,
+        "lora" | "serve_tools_and_spec" | "train_suite" => 100,
+        "rustymetal" | "serve" | "wsp_core" | "inkling2" => 95,
+        "kernels" | "fp_probe" | "alloc_counters" | "memory_budgets" | "kvcache" | "offload" => 90,
+        "gguf_quant" | "fast_t1_gguf" | "fast_t1_profiled" | "fast_t1_moe" | "abi" => 85,
+        "linear_attention" | "attention_fast" | "attention_cfg" | "gemma4" | "gemma4_fast" => 80,
+        "gguf_moe" | "inkling2_long_ctx" | "models_misc" | "lora_extra" | "lora_resume" => 75,
+        "cli_suite" | "tools_and_templates" | "multimodal" | "encoders_suite" | "prune" | "steer" => 70,
+        "gguf" | "gguf_mapped" | "hf_convert" | "quant_layouts" | "quantize_suite" => 65,
+        "deepseek2" | "glm5" | "kimi_linear" | "lfm2" | "moe_suite" | "nemochonk" | "nemotron_h" => 60,
+        "serve_router" | "wsp_inkling2" | "wsp_session_and_probes" | "qmm_mutants" => 55,
         _ => 10,
     }
 }

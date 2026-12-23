@@ -4,6 +4,7 @@
 //! cache/chunk/decode equivalence, non-equivalent mutation checks, `"inkling2"` GGUF tokenizer,
 //! and fail-closed loader/subsystem refusal tests (`docs/FP_CONTRACT_INKLING2.md`).
 
+
 #[path = "../support/tmp_path.rs"]
 mod tmp_path;
 use tmp_path::TmpPath;
@@ -309,3 +310,5 @@ mod adapters;
 mod grad_checkpoint;
 mod loop_and_refusals;
 mod primitives;
+
+mod hf_mixed;

@@ -5,7 +5,7 @@
 //! and CPU).
 
 #[path = "../support/gguf_writer.rs"]
-mod gguf_writer;
+pub(crate) mod gguf_writer;
 
 use gguf_writer::{Md, T, TmpPath, build, put_str, strs, tmp};
 use reference::dtype::Dtype;
@@ -18,3 +18,6 @@ use std::path::Path;
 mod header;
 mod models;
 mod quantised;
+
+mod gguf_tokenizer;
+mod tokenizer;

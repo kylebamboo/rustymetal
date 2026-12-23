@@ -5,6 +5,7 @@ use rustymetal::gguf::{GgmlType, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 pub fn gt_f32(name: &str, v: &[f32], shape: &[usize]) -> (TensorSpec, Vec<u8>) {
     assert_eq!(v.len(), shape.iter().product::<usize>(), "{name}");
@@ -29,51 +30,60 @@ pub fn write_gguf(path: &Path, md: &[(String, Value)], ts: &[(TensorSpec, Vec<u8
 }
 
 pub fn find_or_build_cdylib(manifest_dir: &Path) -> PathBuf {
-    let repo_root = manifest_dir.join("../..").canonicalize().unwrap();
-    let dylib_name = if cfg!(target_os = "macos") {
-        "librustymetal_capi.dylib"
-    } else if cfg!(target_os = "windows") {
-        "rustymetal_capi.dll"
-    } else {
-        "librustymetal_capi.so"
-    };
-    let is_release = !cfg!(debug_assertions);
-    let mut build_cmd = Command::new(env!("CARGO"));
-    build_cmd
-        .args(["build", "--manifest-path"])
-        .arg(repo_root.join("Cargo.toml"))
-        .args(["-p", "rustymetal-capi", "--lib"]);
-    if is_release {
-        build_cmd.arg("--release");
-    }
-    let status = build_cmd.status().unwrap();
-    assert!(status.success(), "cargo build -p rustymetal-capi --lib failed");
-    let profiles = if is_release {
-        ["release", "debug"]
-    } else {
-        ["debug", "release"]
-    };
-    // the target directory: CARGO_TARGET_DIR if set, else cargo's own answer, else `<repo>/target`
-    let mut targets = Vec::new();
-    if let Some(t) = std::env::var_os("CARGO_TARGET_DIR") {
-        targets.push(PathBuf::from(t));
-    }
-    if let Ok(out) = Command::new(env!("CARGO")).args(["metadata", "--format-version", "1", "--no-deps", "--manifest-path"]).arg(repo_root.join("Cargo.toml")).output() {
-        let json = String::from_utf8_lossy(&out.stdout);
-        if let Some(dir) = json.split("\"target_directory\":\"").nth(1).and_then(|r| r.split('"').next()) {
-            targets.push(PathBuf::from(dir));
-        }
-    }
-    targets.push(repo_root.join("target"));
-    for profile in profiles {
-        for t in &targets {
-            let p = t.join(profile).join(dylib_name);
-            if p.is_file() {
-                return p;
+    static CDYLIB_PATH: OnceLock<PathBuf> = OnceLock::new();
+    CDYLIB_PATH
+        .get_or_init(|| {
+            let repo_root = manifest_dir.join("../..").canonicalize().unwrap();
+            let dylib_name = if cfg!(target_os = "macos") {
+                "librustymetal_capi.dylib"
+            } else if cfg!(target_os = "windows") {
+                "rustymetal_capi.dll"
+            } else {
+                "librustymetal_capi.so"
+            };
+            let is_release = !cfg!(debug_assertions);
+            let mut build_cmd = Command::new(env!("CARGO"));
+            build_cmd
+                .args(["build", "--manifest-path"])
+                .arg(repo_root.join("Cargo.toml"))
+                .args(["-p", "rustymetal-capi", "--lib"]);
+            if is_release {
+                build_cmd.arg("--release");
             }
-        }
-    }
-    panic!("could not locate built {dylib_name}");
+            let status = build_cmd.status().unwrap();
+            assert!(status.success(), "cargo build -p rustymetal-capi --lib failed");
+            let profiles = if is_release {
+                ["release", "debug"]
+            } else {
+                ["debug", "release"]
+            };
+            // the target directory: CARGO_TARGET_DIR if set, else cargo's own answer, else `<repo>/target`
+            let mut targets = Vec::new();
+            if let Some(t) = std::env::var_os("CARGO_TARGET_DIR") {
+                targets.push(PathBuf::from(t));
+            }
+            if let Ok(out) = Command::new(env!("CARGO"))
+                .args(["metadata", "--format-version", "1", "--no-deps", "--manifest-path"])
+                .arg(repo_root.join("Cargo.toml"))
+                .output()
+            {
+                let json = String::from_utf8_lossy(&out.stdout);
+                if let Some(dir) = json.split("\"target_directory\":\"").nth(1).and_then(|r| r.split('"').next()) {
+                    targets.push(PathBuf::from(dir));
+                }
+            }
+            targets.push(repo_root.join("target"));
+            for profile in profiles {
+                for t in &targets {
+                    let p = t.join(profile).join(dylib_name);
+                    if p.is_file() {
+                        return p;
+                    }
+                }
+            }
+            panic!("could not locate built {dylib_name}");
+        })
+        .clone()
 }
 
 /// A Q8_0 GGUF tensor of row-major `shape` (last dim a multiple of 32).

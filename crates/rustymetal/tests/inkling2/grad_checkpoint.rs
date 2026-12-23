@@ -416,6 +416,16 @@ fn grad_checkpoint_t4_fallbacks_offload_and_memory_estimate() {
 #[ignore]
 fn grad_checkpoint_peak_mem() {
     let _serial = PEAK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("RUSTYMETAL_INKLING2_PEAK_ISOLATED").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("RUSTYMETAL_INKLING2_PEAK_ISOLATED", "1")
+            .args(["--exact", "grad_checkpoint::grad_checkpoint_peak_mem", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "stdout:\n{stdout}\nstderr:\n{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
     let tmp = TmpPath::dir("rustymetal_inkling2_ck", "t5_peak");
     let gguf_wide = tmp.join("wide_loop_bf16.gguf");
     write_synth_inkling_gguf(

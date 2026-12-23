@@ -116,7 +116,7 @@ fn quantised(name: &str, s: &Spec) -> bool {
 }
 
 #[path = "tmp_path.rs"]
-mod tmp_path;
+pub mod tmp_path;
 #[allow(unused_imports)]
 pub use tmp_path::{TmpDir, TmpPath};
 

@@ -1,0 +1,12 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Consolidated GGUF quantiser and imatrix collection suite.
+
+#[path = "../support/tmp_path.rs"]
+pub(crate) mod tmp_path;
+
+mod ext;
+mod gguf_quantize;
+mod hf_stream;
+mod imatrix_collect;
+mod overrides;
+mod q2_iq4;

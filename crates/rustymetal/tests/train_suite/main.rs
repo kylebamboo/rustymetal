@@ -1,0 +1,16 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Consolidated training, finetune, grad, chunked-loss, and DPO suite with shared TELEMETRY_LOCK.
+
+#[path = "../support/moe_synth.rs"]
+pub(crate) mod moe_synth;
+pub(crate) use moe_synth::tmp_path;
+
+pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+mod chunked_loss;
+mod dpo;
+mod finetune;
+mod finetune_hybrid;
+mod grad;
+mod moe_train;
+mod train;
