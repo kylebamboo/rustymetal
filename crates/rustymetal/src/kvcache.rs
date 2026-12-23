@@ -22,7 +22,7 @@
 
 #[cfg(test)]
 use crate::alloc::Storage;
-use crate::array::{Array, Prim};
+use crate::array::Array;
 use crate::{AttnMask, Dtype, Error, Result};
 pub use reference::kvcache::{Layout as KvLayout, Quant as KvQuant};
 
@@ -31,7 +31,9 @@ mod commit;
 mod encode;
 pub(crate) use encode::encode_gpu;
 pub use checkpoint::checkpoints_taken;
-pub(crate) use checkpoint::{KvPrefixSnapshot, KvSharedPrefix, KvSpecSteps};
+#[doc(hidden)]
+pub use checkpoint::KvSharedPrefix;
+pub(crate) use checkpoint::{KvPrefixSnapshot, KvSpecSteps};
 mod estimate;
 mod mm;
 mod ops;
@@ -40,8 +42,10 @@ mod pool_alloc;
 pub(crate) use paged_ops::{encode_gpu as encode_gpu_paged, run_cpu as run_cpu_paged};
 pub(crate) mod persist;
 pub mod rewind;
+pub(crate) mod shared_trunk;
 mod shift;
 mod shrink;
+pub(crate) use shared_trunk::{LayerTrunkView, MIN_RADIX_TRUNK_LEN, SharedKvTrunk, TrunkGroupKey, radix_trunk_resident_bytes};
 pub(crate) use shift::context_shift_unsupported;
 pub mod pool;
 pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedKvPool, PagedSeq, PagedWriteTx, SeqBlocks};
@@ -194,6 +198,9 @@ impl Default for KvCacheConfig {
 pub struct KvCache {
     config: KvCacheConfig,
     layers: Vec<Option<KvLayer>>,
+    shared_trunk: Option<std::sync::Arc<SharedKvTrunk>>,
+    trunk_len: usize,
+    pub(crate) allow_shared_trunk: bool,
     tq4_boundary: (usize, usize),
     /// Linear-attention layers' recurrent states (`crate::linear`; `None` for attention layers
     /// and before the first token). Constant size, whatever the mode or context.
@@ -236,6 +243,8 @@ pub(crate) type NewLinear = Vec<Option<crate::linear::LinearState>>;
 
 pub(crate) struct KvGraphUndo {
     layers: NewKv,
+    shared_trunk: Option<std::sync::Arc<SharedKvTrunk>>,
+    trunk_len: usize,
     linear: NewLinear,
     qwen4_idx_k: Vec<Option<Array>>,
     qwen4_idx_pool: Vec<Option<Array>>,
@@ -253,6 +262,9 @@ impl KvCache {
         KvCache {
             config,
             layers: (0..layers).map(|_| None).collect(),
+            shared_trunk: None,
+            trunk_len: 0,
+            allow_shared_trunk: true,
             tq4_boundary: (0, layers.saturating_sub(1)),
             linear: (0..layers).map(|_| None).collect(),
             qwen4_idx_k: (0..layers).map(|_| None).collect(),
@@ -344,27 +356,21 @@ impl KvCache {
 
     /// Rows of storage currently reserved per layer (largest layer capacity if a partial shrink failed).
     pub fn capacity(&self) -> usize {
-        self.layers.iter().flatten().map(|(k, _)| k.rows()).max()
-            .or_else(|| self.mla_kv.iter().flatten().map(|z| z.shape()[2]).max())
-            .unwrap_or(0)
+        let tail_cap = self.layers.iter().flatten().map(|(k, _)| k.rows()).max().unwrap_or(0);
+        if self.shared_trunk.is_some() {
+            return self.trunk_len.saturating_add(tail_cap);
+        }
+        if tail_cap > 0 {
+            tail_cap
+        } else {
+            self.mla_kv.iter().flatten().map(|z| z.shape()[2]).max().unwrap_or(0)
+        }
     }
 
-    /// Bytes of the buffers the cache holds: every layer's K and V stores and the linear layers'
-    /// states, each the page-rounded buffer it lives in (as [`crate::kvcache::estimate`] counts
-    /// them; a decode step's S is a view into that step's `[S | y]` buffer).
+    /// Bytes of the buffers the cache holds: every layer's K and V stores (including any shared
+    /// trunk, deduplicated by storage buffer) and the linear layers' states, each page-rounded.
     pub fn bytes(&self) -> usize {
-        // a pending view (a decode step's S) lives in its source's buffer
-        let buffer = |a: &Array| {
-            let mut a = a.clone();
-            loop {
-                match (a.storage(), a.pending()) {
-                    (Some(s), _) => return s.buffer().len(),
-                    (None, Some((Prim::View, ins))) => a = ins[0].clone(),
-                    _ => return crate::alloc::bucket(a.size().saturating_mul(a.dtype().size())),
-                }
-            }
-        };
-        self.arrays().into_iter().map(buffer).sum()
+        self.add_unique_bytes(&mut std::collections::HashSet::new())
     }
 
     /// Layer `i`'s recurrent state, if it is a linear-attention layer that has seen tokens.
@@ -440,14 +446,18 @@ impl KvCache {
     pub(crate) fn append_kv_raw(&self, i: usize, k: &Array, v: &Array) -> Result<(Array, Array)> {
         let cfg = &self.config;
         let lq = self.effective_layer_quant(i);
-        let (offset, t) = (self.len, k.shape()[2]);
+        let (offset, t) = (self.len.saturating_sub(self.trunk_len), k.shape()[2]);
         let (need, hkv) = (offset + t, k.shape()[1]);
         let layout = cfg.layout();
         let (kn, vn) = match lq {
             Some(qz) => (k.try_kv_quantize(qz)?, v.try_kv_quantize(qz)?),
             None => (self.store_rows(k)?, self.store_rows(v)?),
         };
-        let target = self.rows_at(need);
+        let target = if self.shared_trunk.is_some() {
+            cfg.rows_at(need.max(self.reserve.saturating_sub(self.trunk_len)))
+        } else {
+            self.rows_at(need)
+        };
         let fit = match cfg.max_rows() {
             Some(mr) => need.min(mr),
             None => need,
@@ -522,7 +532,7 @@ impl KvCache {
     pub(crate) fn attend_gated_decode(&self, i: usize, q: &Array, k: &Array, v: &Array, scale: f32, layer_window: u32, attn: crate::AttnImpl, gate: &Array) -> Result<Option<(Array, KvLayer)>> {
         let cfg = &self.config;
         let (offset, t, d) = (self.len, k.shape()[2], k.shape()[3]);
-        if t != 1 || q.shape()[0] != 1 || cfg.window.is_some() || cfg.quant.is_some() || self.poisoned || q.device() != crate::Device::Gpu || !matches!(d, 64 | 128 | 256 | 512) {
+        if self.shared_trunk.is_some() || t != 1 || q.shape()[0] != 1 || cfg.window.is_some() || cfg.quant.is_some() || self.poisoned || q.device() != crate::Device::Gpu || !matches!(d, 64 | 128 | 256 | 512) {
             return Ok(None);
         }
         Self::release_prefill_scratch(t);
@@ -584,6 +594,9 @@ impl KvCache {
         let (Some(kb), Some(vb)) = (kb.as_single(), vb.as_single()) else {
             return Err(Error::Internal("expected single KV planes".into()));
         };
+        if self.shared_trunk.is_some() {
+            return self.attend_over_shared_trunk(kv_source_layer as usize, q, kb, vb, t, scale, layer_window, attn, fast_attn);
+        }
         let (cfg, offset) = (&self.config, self.len);
         let lq = self.effective_layer_quant(kv_source_layer as usize);
         let (need, hkv, layout) = (offset + t, kb.shape()[1], cfg.layout());

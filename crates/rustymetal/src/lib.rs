@@ -87,6 +87,8 @@ pub mod wsp;
 mod tmp_path;
 
 pub use array::{Array, AttnMask, Device, Dtype, ExecMode, MatmulImpl, live_nodes};
+#[doc(hidden)]
+pub use eval::fast_radix_trunk::radix_trunk_stats_snapshot;
 pub use flash::AttnImpl;
 
 /// Test hook: make the Fast tier build its decode ops as on a device without the capabilities the fused norm pair and

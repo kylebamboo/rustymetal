@@ -13,14 +13,17 @@
 //! The linear-attention layers' states (constant size) are held whole.
 
 use super::commit::{Pre, PrePlane, evaluated_base, evaluated_plane_base};
+use super::shared_trunk::SharedKvTrunk;
 use super::{KvCache, KvLayer, KvPlane, row_runs};
 use crate::array::Array;
 use crate::{Device, Error, Result};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// What [`KvCache::rollback`] needs to undo a chunked forward.
 pub(crate) struct Checkpoint {
     len: usize,
+    shared_trunk: Option<Arc<SharedKvTrunk>>,
+    trunk_len: usize,
     /// Per layer: no stores at the checkpoint (a fresh cache); rollback empties it again.
     empty: Vec<bool>,
     /// Per layer: the K and V stores before the current chunk (evaluated).
@@ -53,9 +56,9 @@ pub(crate) struct Checkpoint {
 /// copying or holding strong references to the in-place `layers` / `qwen4_idx_*` KV buffers.
 #[derive(Clone)]
 pub(crate) struct KvPrefixSnapshot {
-    len: usize,
+    pub(super) len: usize,
     /// multi-axis RoPE positions of rows `0 .. len` (empty: text-only)
-    mm_pos: std::sync::Arc<Vec<[u32; 3]>>,
+    pub(super) mm_pos: std::sync::Arc<Vec<[u32; 3]>>,
     linear: super::NewLinear,
     qwen4_ple_conv: Vec<Option<Array>>,
     qwen4_prev_tokens: Vec<u32>,
@@ -80,18 +83,25 @@ pub(crate) struct KvSpecSteps {
 /// any KV bytes; the first subsequent `write_slice` automatically forks a private buffer when shared
 /// (`donatable(2, 2)` is false while >1 holder exists), and mutates in place once unshared.
 #[derive(Clone)]
-pub(crate) struct KvSharedPrefix {
-    layers: super::NewKv,
-    qwen4_idx_k: Vec<Option<Array>>,
-    qwen4_idx_pool: Vec<Option<Array>>,
-    mla_kv: Vec<Option<Array>>,
+#[doc(hidden)]
+pub struct KvSharedPrefix {
+    pub(super) layers: super::NewKv,
+    pub(super) qwen4_idx_k: Vec<Option<Array>>,
+    pub(super) qwen4_idx_pool: Vec<Option<Array>>,
+    pub(super) mla_kv: Vec<Option<Array>>,
     snap: KvPrefixSnapshot,
+    shared_trunk: Arc<OnceLock<Option<Arc<SharedKvTrunk>>>>,
 }
 
 impl KvSharedPrefix {
     pub(crate) fn snapshot(&self) -> &KvPrefixSnapshot {
         &self.snap
     }
+
+    pub(super) fn get_or_init_shared_trunk(&self) -> Option<Arc<SharedKvTrunk>> {
+        self.shared_trunk.get_or_init(|| SharedKvTrunk::try_build(&self.layers, self.snap.len)).clone()
+    }
+    pub(super) fn has_active_shared_trunk(&self) -> bool { self.shared_trunk.get().is_some_and(Option::is_some) }
 
     /// True when this prefix entry carries non-positional recurrent/convolutional state that can
     /// only be restored at its exact `snap.len` boundary (rather than sliced to an arbitrary LCP).
@@ -111,6 +121,7 @@ impl KvSharedPrefix {
         }
         let mut out = self.clone();
         out.snap.len = prefix_len;
+        out.shared_trunk = Arc::new(OnceLock::new());
         let rows = &out.snap.mm_pos[..out.snap.mm_pos.len().min(prefix_len)];
         out.snap.mm_pos = if rows.iter().enumerate().all(|(i, p)| *p == [i as u32; 3]) { Default::default() } else { std::sync::Arc::new(rows.to_vec()) };
         Some(out)
@@ -178,6 +189,8 @@ impl KvCache {
         let whole = self.layers.iter().map(|l| l.as_ref().filter(cpu).cloned()).collect();
         Ok(Checkpoint {
             len: self.len,
+            shared_trunk: self.shared_trunk.clone(),
+            trunk_len: self.trunk_len,
             empty: self.layers.iter().map(Option::is_none).collect(),
             pre: vec![None; n],
             saved: vec![vec![]; n],
@@ -251,6 +264,8 @@ impl KvCache {
     /// write-back fails, the cache refuses every later forward.
     pub(crate) fn rollback(&mut self, ck: Checkpoint) {
         self.len = ck.len;
+        self.shared_trunk = ck.shared_trunk;
+        self.trunk_len = ck.trunk_len;
         self.mm_trim();
         self.linear = ck.linear;
         self.qwen4_ple_conv = ck.qwen4_ple_conv;
@@ -343,7 +358,9 @@ impl KvCache {
     /// KV/MLA store buffer, so dropping `shared` from `RadixPrefixCache` lets subsequent
     /// `WriteSlice` ops donate buffers in-place (`0 B` CoW copy) without affecting any sibling slot.
     pub(crate) fn shares_stateless_kv_exclusively_with(&self, shared: &KvSharedPrefix) -> bool {
-        if self.has_recurrent_state()
+        if self.has_shared_trunk()
+            || shared.has_active_shared_trunk()
+            || self.has_recurrent_state()
             || shared.has_recurrent_state()
             || self.layers.len() != shared.layers.len()
             || self.mla_kv.len() != shared.mla_kv.len()
@@ -400,6 +417,9 @@ impl KvCache {
         if prefix_len > self.len {
             return Err(Error::InvalidArgument(format!("prefix rewind target {prefix_len} exceeds cache len {}", self.len)));
         }
+        if self.shared_trunk.is_some() {
+            return self.verify_shared_trunk_stores(prefix_len);
+        }
         for (k, v) in self.layers.iter().flatten() {
             k.verify_rows(prefix_len)?;
             v.verify_rows(prefix_len)?;
@@ -424,6 +444,7 @@ impl KvCache {
         if self.has_recurrent_state() {
             return Err(Error::Unsupported("forget_stateless requires a pure-attention cache without recurrent state".into()));
         }
+        self.clear_shared_trunk();
         self.layers.iter_mut().for_each(|l| *l = None);
         self.qwen4_idx_k.iter_mut().for_each(|l| *l = None);
         self.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
@@ -446,6 +467,7 @@ impl KvCache {
         }
         self.verify_prefix_stores(prefix_len)?;
         crate::eval(&self.arrays())?;
+        self.rewind_shared_trunk(prefix_len);
         if prefix_len == 0 {
             self.reserve = 0;
             self.layers.iter_mut().for_each(|l| *l = None);
@@ -588,6 +610,7 @@ impl KvCache {
         }
         self.verify_prefix_stores(snap.len)?;
         crate::eval(&self.arrays())?;
+        self.rewind_shared_trunk(snap.len);
         if snap.len == 0 {
             self.reserve = 0;
             self.layers.iter_mut().for_each(|l| *l = None);
@@ -611,12 +634,14 @@ impl KvCache {
     /// Export a shareable Copy-on-Write [`KvSharedPrefix`] at the current `self.len` boundary.
     pub(crate) fn export_shared_prefix(&self) -> Result<KvSharedPrefix> {
         let snap = self.snapshot_prefix()?;
+        let layers = self.export_shared_layers_at(snap.len)?;
         Ok(KvSharedPrefix {
-            layers: self.layers.clone(),
+            layers,
             qwen4_idx_k: self.qwen4_idx_k.clone(),
             qwen4_idx_pool: self.qwen4_idx_pool.clone(),
             mla_kv: self.mla_kv.clone(),
             snap,
+            shared_trunk: Arc::new(OnceLock::new()),
         })
     }
 
@@ -629,12 +654,14 @@ impl KvCache {
         }
         self.verify_prefix_stores(snap.len)?;
         crate::eval(&self.arrays())?;
+        let layers = self.export_shared_layers_at(snap.len)?;
         Ok(KvSharedPrefix {
-            layers: if snap.len == 0 { vec![None; n] } else { self.layers.clone() },
+            layers,
             qwen4_idx_k: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
             qwen4_idx_pool: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
             mla_kv: if snap.len == 0 { vec![None; n] } else { self.mla_kv.clone() },
             snap: snap.clone(),
+            shared_trunk: Arc::new(OnceLock::new()),
         })
     }
 
@@ -647,8 +674,9 @@ impl KvCache {
         self.verify_prefix_stores(prefix_len)?;
         crate::eval(&self.arrays())?;
         let n = self.layers.len();
+        let layers = self.export_shared_layers_at(prefix_len)?;
         Ok(KvSharedPrefix {
-            layers: if prefix_len == 0 { vec![None; n] } else { self.layers.clone() },
+            layers,
             qwen4_idx_k: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
             qwen4_idx_pool: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
             mla_kv: if prefix_len == 0 { vec![None; n] } else { self.mla_kv.clone() },
@@ -660,6 +688,7 @@ impl KvCache {
                 qwen4_prev_tokens: Vec::new(),
                 inkling2_conv: vec![None; n],
             },
+            shared_trunk: Arc::new(OnceLock::new()),
         })
     }
 
@@ -672,6 +701,10 @@ impl KvCache {
         if shared.layers.len() != n || shared.mla_kv.len() != n || shared.snap.linear.len() != n {
             return Err(Error::InvalidArgument("KvSharedPrefix layer count mismatch".into()));
         }
+        if self.try_adopt_shared_trunk(shared) {
+            return Ok(());
+        }
+        self.clear_shared_trunk();
         self.poisoned = false;
         self.reserve = 0;
         self.layers = shared.layers.clone();

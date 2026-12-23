@@ -105,8 +105,14 @@ impl KvCache {
         let c = &model.config;
         let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
         let tail = (n_keep + n_discard, len);
+        let mat_layers = if self.shared_trunk.is_some() {
+            Some(self.export_shared_layers_at(len)?)
+        } else {
+            None
+        };
+        let src_layers = mat_layers.as_deref().unwrap_or(&self.layers);
         let mut layers = Vec::with_capacity(self.layers.len());
-        for l in &self.layers {
+        for l in src_layers {
             layers.push(match l {
                 None => None,
                 Some((super::KvPlane::Single(k), super::KvPlane::Single(v))) => {
@@ -135,6 +141,7 @@ impl KvCache {
                 Some(_) => return Err(Error::Unsupported(super::tq4::ERR_SWA_WINDOW_SHIFT.into())),
             });
         }
+        self.clear_shared_trunk();
         self.layers = layers;
         if len == n_discard {
             self.reserve = 0;

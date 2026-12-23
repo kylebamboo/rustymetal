@@ -261,7 +261,7 @@ impl LlamaModel {
             let k_normed = norm_heads(yk, c.num_kv_heads, &a.k_norm)?;
             let v_heads = yv.try_reshape(&[1, m_tot, c.num_kv_heads, c.head_dim])?;
 
-            let mut slot_outs = Vec::with_capacity(b);
+            let mut slot_qkv = Vec::with_capacity(b);
             for (s, &(lo, hi, m)) in spans.iter().enumerate() {
                 let (cos_s, sin_s) = &rope_tables[s];
                 let q_s = q_normed
@@ -277,15 +277,12 @@ impl LlamaModel {
                     .try_transpose(&[0, 2, 1, 3])?
                     .try_rope(cos_s, sin_s, false)?;
                 let v_s = v_heads.try_slice(1, lo, hi)?.try_transpose(&[0, 2, 1, 3])?;
-                let (o_s, kv_s) = self.attend_swa(caches[s], i, &q_s, &k_s, &v_s, scale, fast)?;
-                new_kv[s].push(Some(kv_s));
-                slot_outs.push(
-                    o_s.try_transpose(&[0, 2, 1, 3])?
-                        .try_reshape(&[1, m, c.num_heads * c.head_dim])?,
-                );
+                slot_qkv.push((q_s, k_s, v_s, m));
             }
-            let o_refs: Vec<&Array> = slot_outs.iter().collect();
-            let o = Array::try_concatenate(&o_refs, 1)?;
+            let (o, layer_kvs) = self.attend_batch_layer_gqa(caches, i, &slot_qkv, scale, fast, dev)?;
+            for (dst, kv_s) in new_kv.iter_mut().zip(layer_kvs) {
+                dst.push(Some(kv_s));
+            }
             let o = match &gate {
                 Some(g) => o.try_binary(
                     &crate::linear::sigmoid_f32(&g.try_astype(crate::Dtype::F32)?)?.try_astype(o.dtype())?,
@@ -328,6 +325,146 @@ impl LlamaModel {
             ca.commit(kv, lin, m);
         }
         Ok(logits)
+    }
+
+    /// Attend one generic GQA layer across `B` decode slots upstream of KV append:
+    /// - Groups eligible full-history native-`F16` shared-trunk slots (`B >= 2`, `swa_window == 0`,
+    ///   `D in {64, 128, 256}`, `trunk_len >= 128`, `sum_s m_s * gqa_ratio >= 16`) by trunk
+    ///   identity and dispatches `Prim::FastRadixTrunkDecodeBatch` (`use_mma = true`), appending
+    ///   new tokens only into each slot's private tail.
+    /// - Routes remaining unshared or non-qualifying slots through `attend_swa` (which uses
+    ///   zero-copy 2-segment `T1` Split-K when a slot carries a `SharedKvTrunk`).
+    #[allow(clippy::too_many_arguments)]
+    fn attend_batch_layer_gqa(
+        &self,
+        caches: &[&mut KvCache],
+        layer: usize,
+        slot_qkv: &[(Array, Array, Array, usize)],
+        scale: f32,
+        fast: bool,
+        dev: crate::Device,
+    ) -> Result<(Array, Vec<crate::kvcache::KvLayer>)> {
+        use crate::eval::fast_attn_batch::MAX_FLASH_DECODE_BATCH;
+        use crate::kvcache::{KvPlane, LayerTrunkView, MIN_RADIX_TRUNK_LEN, TrunkGroupKey};
+        let c = &self.config;
+        let b = caches.len();
+        let gqa = c.num_heads / c.num_kv_heads;
+        let swa_w = self.swa_window()?;
+        let can_radix_mma = fast
+            && dev == crate::Device::Gpu
+            && b >= 2
+            && swa_w == 0
+            && matches!(c.head_dim, 64 | 128 | 256)
+            && matches!(slot_qkv[0].0.dtype(), crate::Dtype::F16 | crate::Dtype::F32);
+
+        let mut slot_outs: Vec<Option<Array>> = vec![None; b];
+        let mut slot_kvs: Vec<Option<crate::kvcache::KvLayer>> = vec![None; b];
+        let mut whole_out: Option<Array> = None;
+
+        if can_radix_mma {
+            let mut groups: Vec<(TrunkGroupKey, LayerTrunkView, Vec<usize>)> = Vec::new();
+            for (s, ca) in caches.iter().enumerate() {
+                if let Some(tv) = ca.shared_trunk_for_layer(layer)
+                    && tv.trunk_len >= MIN_RADIX_TRUNK_LEN
+                    && ca.len() >= tv.trunk_len
+                {
+                    if let Some((_, _, slots)) = groups.iter_mut().find(|(k, _, _)| *k == tv.key) {
+                        slots.push(s);
+                    } else {
+                        let key = tv.key;
+                        groups.push((key, tv, vec![s]));
+                    }
+                }
+            }
+
+            for (_, tv, slots) in groups {
+                for chunk in slots.chunks(MAX_FLASH_DECODE_BATCH) {
+                    let sum_m: usize = chunk.iter().map(|&s| slot_qkv[s].3).sum();
+                    if chunk.len() < 2 || sum_m.saturating_mul(gqa) < 16 {
+                        continue;
+                    }
+                    let mut q_parts = Vec::with_capacity(chunk.len());
+                    let mut tail_ks = Vec::with_capacity(chunk.len());
+                    let mut tail_vs = Vec::with_capacity(chunk.len());
+                    let mut meta_u32 = Vec::with_capacity(sum_m * 4);
+                    let mut max_tail_vis = 0u32;
+                    let trunk_u32 = u32::try_from(tv.trunk_len)
+                        .map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
+                    for (local_s, &s) in chunk.iter().enumerate() {
+                        let (q_s, k_s, v_s, m_s) = &slot_qkv[s];
+                        let (tail_k, tail_v) = caches[s].append_kv_raw(layer, k_s, v_s)?;
+                        slot_kvs[s] = Some((KvPlane::Single(tail_k.clone()), KvPlane::Single(tail_v.clone())));
+                        q_parts.push(q_s);
+                        tail_ks.push(tail_k);
+                        tail_vs.push(tail_v);
+                        let base_len = caches[s].len();
+                        for ti in 0..*m_s {
+                            let k_end = base_len + ti + 1;
+                            let tail_vis = k_end.saturating_sub(tv.trunk_len);
+                            max_tail_vis = max_tail_vis.max(tail_vis as u32);
+                            meta_u32.push(local_s as u32);
+                            meta_u32.push(0u32);
+                            meta_u32.push(
+                                u32::try_from(k_end)
+                                    .map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?,
+                            );
+                            meta_u32.push(trunk_u32);
+                        }
+                    }
+                    let q_grp = Array::try_concatenate(&q_parts, 2)?;
+                    let meta = Array::from_indices(&meta_u32, &[sum_m, 4], dev)?;
+                    let o_grp = Array::try_fast_radix_trunk_decode_batch(
+                        &q_grp,
+                        &meta,
+                        &tv.k,
+                        &tv.v,
+                        &tail_ks,
+                        &tail_vs,
+                        scale,
+                        tv.trunk_len,
+                        max_tail_vis,
+                        true,
+                    )?;
+                    if chunk.len() == b && chunk.iter().enumerate().all(|(idx, &s)| idx == s) {
+                        whole_out = Some(o_grp);
+                    } else {
+                        let mut cur = 0usize;
+                        for &s in chunk {
+                            let m_s = slot_qkv[s].3;
+                            slot_outs[s] = Some(o_grp.try_slice(1, cur, cur + m_s)?);
+                            cur += m_s;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(o_all) = whole_out {
+            let kvs = slot_kvs
+                .into_iter()
+                .map(|kv| kv.ok_or_else(|| Error::Internal("missing slot KV in radix-trunk group".into())))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok((o_all, kvs));
+        }
+
+        let mut outs = Vec::with_capacity(b);
+        let mut kvs = Vec::with_capacity(b);
+        for s in 0..b {
+            if let (Some(o_s), Some(kv_s)) = (slot_outs[s].take(), slot_kvs[s].take()) {
+                outs.push(o_s);
+                kvs.push(kv_s);
+            } else {
+                let (q_s, k_s, v_s, m_s) = &slot_qkv[s];
+                let (o_s, kv_s) = self.attend_swa(caches[s], layer, q_s, k_s, v_s, scale, fast)?;
+                outs.push(
+                    o_s.try_transpose(&[0, 2, 1, 3])?
+                        .try_reshape(&[1, *m_s, c.num_heads * c.head_dim])?,
+                );
+                kvs.push(kv_s);
+            }
+        }
+        let o_refs: Vec<&Array> = outs.iter().collect();
+        Ok((Array::try_concatenate(&o_refs, 1)?, kvs))
     }
 
     /// Like [`Self::forward_batch_tokens`], but when `all_rows_per_slot[s]` is `false` only emits

@@ -115,6 +115,9 @@ pub(crate) enum Prim {
     FastFlashAttention { scale_bits: u32, mask: AttnMask },
     /// Tier T1 pointer-array batched Split-K FlashDecoding across `B` slots (`[1, M_tot, H * D]`).
     FastFlashDecodeBatch { scale_bits: u32, num_slots: u16, max_vis: u32 },
+    /// Tier T1 Split-K Radix-Trunk MMA / 2-segment decode over a shared native-`F16` KV trunk
+    /// plus `B` per-slot private tails (`[1, M_tot, H * D]`, GPU-only).
+    FastRadixTrunkDecodeBatch { scale_bits: u32, num_slots: u16, trunk_len: u32, max_tail_vis: u32, use_mma: bool },
     /// g [T, s, N] @ gguf_dequantize(W[idx]) (`SEG = 0` VJP); inputs [g, idx, qs, meta].
     GatherGgufMatmulT(reference::gguf::GgufFormat),
     /// `swiglu(GatherGgufMatmul(gate), GatherGgufMatmul(up))`, decode rows only (`moe`);

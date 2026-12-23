@@ -140,3 +140,36 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   checks a negative NaN in the RoPE tail followed by finite keys in both paths, canonical F16 and
   BF16 output bits in both paths, and a finite control with the NaN beyond the causal bound.
 
+## Fast Split-K Radix-Trunk MMA (`radix_trunk_t1.metal`, T1 only)
+
+- **Scope (`Slice 3a`).** Applies only to `ExecMode::Fast` on GPU for full-history native-`F16` GQA
+  caches (`window == 0`, `k_start == 0 && k_end >= trunk_len`, `D in {64, 128, 256}`, `Q in {F16, F32}`,
+  `trunk_len >= 128`, `B >= 2` slots sharing one immutable `SharedKvTrunk` with `sum_s m_s * gqa_ratio >= 16`).
+  `ExecMode::Exact` (T2) never runs trunk/tail softmax merging: it raw-bit reassembles `[trunk, tail]`
+  in absolute key order and passes it to the unchanged `Exact` operator (`0-ULP` bit-exact at unaligned
+  seams such as `trunk_len = 513`). `B = 1` or `sum_s m_s * gqa_ratio < 16` routes to the zero-copy
+  2-segment `T1` Split-K fallback (`t1_attn_radix_trunk_seg` + `t1_attn_radix_trunk_merge`) with zero
+  trunk copying and `radix_trunk_mma_dispatches_total == 0`.
+- **Range preservation & staging.** `t1_attn_radix_trunk_mm` stages `Q` in its native dtype (`half` for
+  `f16`, `float` for `f32_kvf16` so `F32` queries are never narrowed to `half`), `K` and `V` in native
+  `half`, and probabilities `P` in `float` through bounds-checked threadgroup SRAM (zero-padding
+  `g >= G` and `k >= k_hi`; masking padded scores to `-inf`).
+- **Base-`e` partial ABI & raw-bit NaN merge.** Both `t1_attn_radix_trunk_mm` and `t1_attn_radix_trunk_seg`
+  always emit base-`e` unnormalized `f32 (m, l, O[0..D])` partials into `[rows, splits_total, D + 2]`
+  (never direct-writing normalized output even for 1 split). Every visible score is checked via raw-bit
+  NaN/pos-inf predicates (`(bits & 0x7fffffff) > 0x7f800000` / `bits == 0x7f800000`, never `isnan()` under
+  `math_mode(fast)`), writing row-wide `(qNaN, qNaN)` on poison and `(-inf, 0.0)` on explicit empty splits.
+  `t1_attn_radix_trunk_merge` folds splits `0 .. splits_total - 1` in deterministic ascending order:
+  1. Check poison (`m` or `l` NaN, `+inf` max, or `l < 0`) before checking empty state.
+  2. Skip explicit empty splits (`m == -inf && l == 0.0`) without reading `O`.
+  3. Check `O[d]` for raw-bit NaN before accumulating; update `m_new = (ms > m_acc) ? ms : m_acc`,
+     `alpha = (m_acc == m_new) ? 1.0 : fast::exp(m_acc - m_new)`,
+     `beta = (ms == m_new) ? 1.0 : fast::exp(ms - m_new)`,
+     `l_acc = fma(l_acc, alpha, ls * beta)`, `o_acc = fma(o_acc, alpha, os * beta)`.
+  4. Emit canonical `qNaN` (`0x7fc00000` / `0x7e00`) on poison, all-empty, `l_acc <= 0`, or non-finite
+     quotient; otherwise store `o_acc / l_acc` via one `t1_store_exact<QT>` conversion.
+- **Evidence.** [`fast_t1_radix_trunk.rs`](../../crates/rustymetal/tests/fast_t1_radix_trunk.rs)
+  (`check_close` `4e-3` abs/rel vs Exact & unshared T1 across `B in {2,4,8,16}`, `trunk_len in {128,513,2048}`,
+  `tail_len in {0,1,17,64}`, `D in {64,128,256}`, GQA `{1,4,8}`, `G = 17`, mixed batches, independent
+  `reference::ops` merge oracle, raw-bit `0x7fc00000` NaN propagation, invisible future poison immunity,
+  `Exact` `0-ULP` at seam `513`, and 8-slot dedup/zero-leak + split-KV lifecycle proofs).

@@ -34,6 +34,7 @@ mod argmax;
 mod argsort;
 mod attention;
 pub(crate) mod fast_attn_batch;
+pub(crate) mod fast_radix_trunk;
 mod cpu;
 #[cfg(test)]
 mod dispatch_tests;
