@@ -6,19 +6,27 @@ This companion contract specifies the exact floating-point, schedule, and tokeni
 KV-sharing Per-Layer Embedding (PLE) checkpoints such as `gemma-4-E4B-it` and `gemma-4-E2B-it`,
 plus community fine-tunes sharing the `gemma4` GGUF architecture, and Hugging Face `model_type =
 "gemma4"` / `"gemma4_text"` multi-shard dense BF16 safetensors checkpoints — §2.4) for inference and
-LoRA / QLoRA fine-tuning. All arithmetic inherits Tier-2 (`Device::Gpu == Device::Cpu`, 0-ULP) from
+LoRA / QLoRA fine-tuning. Exact mode inherits Tier-2 (`Device::Gpu == Device::Cpu`, 0-ULP) from
 [FP_CONTRACT.md](FP_CONTRACT.md) and the owned `tanh_f32` / `softcap_f32` transcendentals from
 [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md); no Metal math-library transcendentals are used.
-Gemma 4 has no shader file of its own, but it added code to shared ones: the T2 MoE decode node
-`Prim::GatherGgufGeglu` runs `rx_geglu_f32` (§1) inside the fused gate + up kernels of
-`gguf_moe.metal`, and the T1 (`ExecMode::Fast`) GGUF MoE tiles in `fast/gguf_mm_t1.metal` have a GeGLU
-epilogue. Under `ExecMode::Fast`, `fast/flash_attn_t1.metal` and `fast/flash_attn_wide_t1.metal` (prefill) and the split-K decode kernels
-also run the `d = 512` global layers (§2.3). Gemma 4 decode in the Fast tier also takes fused T1 kernels that are not
-0-ULP against the CPU definition below (Exact tier keeps every one of them off): `t1_moe_gguf_q40_{qmv,act}` for Q4_0
-MoE experts (`msl/fast/moe_q40_t1.metal`; one lane per 32-element block, `d * sum((q - 8) * x)` order with exact 0-ULP
-`fma(float4(as_type<uchar4>(q[w] & 0xf0f0f0f0u)), 0.0625f, -8.0f)` hi-nibble unpack; `t1_moe_gguf_q40_qmv` selects
-`NR = 4, NSG = 2` when `N >= 2048 && K <= 1024`, `NR = 2, NSG = 4` when `N >= 2048 && K > 1024`, and `NR = 2, NSG = 2`
-otherwise — all 0-ULP identical — while fused `t1_moe_gguf_q40_act` uses fixed `NR = 2, NSG = 4`), `Prim::FastMoeRouteSoftmax` (`msl/fast/moe_route_t1.metal`, 1 SG/row,
+The T2 MoE decode node `Prim::GatherGgufGeglu` runs `rx_geglu_f32` (§1) inside the fused gate + up
+kernels of `gguf_moe.metal`. The Fast bucketed GGUF MoE QMV activation kernel in
+`fast/moe_bucket_qmv_t1.metal` selects GeGLU with `aux == 1`. Under `ExecMode::Fast`,
+`fast/flash_attn_t1.metal` and `fast/flash_attn_wide_t1.metal` (prefill) and the split-K decode kernels
+also run the `d = 512` global layers (§2.3).
+
+The Fast `t1_moe_gguf_q40_{qmv,act}` kernels (`msl/fast/moe_q40_t1.metal`) use one lane per 32-element
+block and compute `d * sum((q - 8) * x)` per block. The high-nibble unpack
+`fma(float4(as_type<uchar4>(q[w] & 0xf0f0f0f0u)), 0.0625f, -8.0f)` exactly computes `q - 8`.
+Plain and expert-bias QMV use the same schedule rule. The pair `(NR, NSG)` is `(4, 2)` when
+`N >= 2048 && K <= 1024`, `(2, 4)` when `N >= 2048 && K > 1024`, and `(2, 2)` otherwise.
+Each schedule uses the same per-simdgroup sum, followed by the optional bias add in `f32`
+before output conversion. Fused `t1_moe_gguf_q40_act` uses fixed `(2, 4)`. The pair-interleaved
+path requires `rows < 32`, `K % 32 == 0`, `aux <= 1`, unit activation column stride, and an
+activation offset divisible by four elements. Token and slot strides must each be divisible
+by four elements when their respective axis has more than one entry.
+
+Other Gemma 4 Fast kernels include `Prim::FastMoeRouteSoftmax` (`msl/fast/moe_route_t1.metal`, 1 SG/row,
 `E <= 512, top_k <= 16`, `precise::exp`, `t1_route_desc_key`, ascending IDs, exact RNE store),
 `Prim::FastMoeCombineRmsNorm` (folds `down_exps_scale`, `combine` and `post_ffw_norm_2`; `e >= E` yields a canonical
 quiet NaN), `Prim::FastGemma4PostAttnNorms` (computes `u`, `h_mlp`, `h2` and the `f32` router input in one dispatch),

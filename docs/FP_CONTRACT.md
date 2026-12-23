@@ -146,12 +146,17 @@ owned: written in `reference/src/math.rs` and mirrored line for line in `kernels
 
 ## Conversions
 
+These conversion rules apply to T2.
+
 | Conversion | Rule |
 |---|---|
 | f16 → f32 | exact (hardware or reference) |
 | f32 → f16 | hardware `half()` is exact RNE including f16 subnormal outputs; allowed (`fp_probe::hardware_conversions_match_measured_models`) |
 | bf16 → f32 | bit shift |
-| f32 → bf16 | **bit manipulation only** (`rx_f32_to_bf16`): RNE on the bits, **keeping** subnormal bits exactly as the CPU does. Hardware `bfloat()` zeroes subnormal inputs first and is not used by kernels |
+| f32 → bf16 | **bit manipulation only** (`rx_f32_to_bf16`): RNE on the bits, **keeping** subnormal bits exactly as the CPU does. Hardware `bfloat()` zeroes subnormal inputs first |
+
+Fast MoE tiled matmul uses hardware conversion for BF16 output. See the
+[Fast tiled writeback](fp-contract/moe.md#fast-tiled-writeback) for the vector and scalar paths.
 
 ## Dtypes (f32, f16, bf16): "widen, compute, round"
 
@@ -247,7 +252,10 @@ Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `args
 
 ## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustymetal::moe`)
 
-`f32` router softmax, deterministic `top_k`, ascending-expert-id combine, shared-expert gating, and bucketed/fused MoE schedules: [fp-contract/moe.md](fp-contract/moe.md).
+`f32` router softmax, deterministic `top_k`, ascending-expert-id combine, shared-expert gating,
+and shared GPU bucketing (`moe_bucket_sram` through 512 experts, `moe_bucket` above) are defined in the
+[MoE contract](fp-contract/moe.md). The contract also covers Fast tiled writeback and links to the
+[Gemma 4 Fast Q4_0 expert decode schedules](FP_CONTRACT_GEMMA4.md).
 
 ## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustymetal::kvcache`)
 
@@ -307,8 +315,8 @@ Changes that deliberately alter output bits (each keeps `GPU == CPU` 0-ULP):
   measured property (`fpcheck`'s exhaustive and boundary sweeps), never an assumption, so every new chip
   or OS is re-checked.
 - **Conversion rounding.** Conversion rounding is the MSL 3.2 default (ties-to-even), measured. The
-  language version is pinned, and Metal 4's conversion-rounding controls are not used. Narrowing to bf16
-  is done by bit manipulation regardless, because the hardware conversion flushes subnormals.
+  language version is pinned, and Metal 4's conversion-rounding controls are not used. T2 narrowing to bf16
+  uses bit manipulation because the hardware conversion flushes subnormals.
 
 ## Not promised
 

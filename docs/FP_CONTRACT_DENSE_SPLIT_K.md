@@ -74,7 +74,8 @@ batch sizes, row counts `M`, strided/transposed layouts, and fusion boundaries:
   `acc` into `tot` at every `256`-element `k` boundary and at `K`.
 - **Gathered MoE (`gather_seg_matvec` for `T * kk <= 32`, `gather_seg_matmul` / `gather_seg_matmul_small`
   above):** Decode runs one `(t, slot)` row per threadgroup row via the segmented matvec body;
-  prefill buckets rows by expert (`moe_bucket`) and runs `rx_mm_tiles<..., SEG = 256>`.
+  prefill uses the [shared GPU expert bucketing](fp-contract/moe.md#gpu-bucketing)
+  and runs `rx_mm_tiles<..., SEG = 256>`.
 - **Kill matrix:** Both `DenseSeg` and `DenseSegMoe` participate in the 6-mutant fold kill matrix
   (`tests/qmm_mutants.rs`: `Reversed`, `Pairwise`, `Dropped`, `Swapped`, `Rounded`, `NoRestart`).
 

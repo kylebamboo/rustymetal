@@ -57,7 +57,7 @@ SHA-256 is unchanged to the bit.
   - `QMatmulT` / `GgufMatmulT`: uses `RxMmSmall` (`32 x 64` tiles, `PF = true`) when `M <= QMM_T_SMALL_MAX_M`,
     and `RxMmBig` (`64 x 64` tiles, `PF = false`) when `M > QMM_T_SMALL_MAX_M` (same bits; locked by a
     unit test citing the M3 Ultra crossover measurement).
-  - `GatherQMatmulT` / `GatherGgufMatmulT`: buckets routed rows deterministically via `moe_bucket` and
+  - `GatherQMatmulT` / `GatherGgufMatmulT`: uses [shared GPU expert bucketing](fp-contract/moe.md#gpu-bucketing) and
     uses `RxMmSmall` when `T * slots <= E * GATHER_SMALL_ROWS_PER_EXPERT` (`256` rows/expert) and
     `RxMmBig` above (same bits; matching forward `GatherQMatmul` / `GatherGgufMatmul`).
 
