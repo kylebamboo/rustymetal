@@ -83,17 +83,17 @@ def _merge_intervals(intervals):
 
 
 def _decode_interval(s):
-    if s["t_first_delta"] is not None:
-        hi = s["t_last_delta"] if (s["t_last_delta"] is not None and s["t_last_delta"] > s["t_first_delta"]) else s["t_end"]
-        return (s["t_first_delta"], hi)
-    return (s["t_start"], s["t_end"])
+    first, last = s.get("t_first_delta"), s.get("t_last_delta")
+    if s.get("visible_deltas", 0) >= 2 and first is not None and last is not None and last > first:
+        return (first, last)
+    return None
 
 
 def _compute_overlap_s(a_streams, b_streams):
     """Exact wall-clock intersection between per-stream decode intervals of A and active intervals of B."""
     if not a_streams or not b_streams:
         return 0.0
-    ua = _merge_intervals([_decode_interval(s) for s in a_streams])
+    ua = _merge_intervals([iv for s in a_streams if (iv := _decode_interval(s)) is not None])
     ub = _merge_intervals([(s["t_start"], s["t_end"]) for s in b_streams])
     total = 0.0
     for a_lo, a_hi in ua:
@@ -285,6 +285,18 @@ def run_best_of_n(port, opts, pid=None, engine="rustymetal"):
     }
 
 
+def _eval_fresh_slot_pool(slots):
+    if slots is None:
+        return None
+    return isinstance(slots, list) and len(slots) > 0 and all(isinstance(s, dict) and s.get("is_processing") is False for s in slots)
+
+
+def _eval_foreground_admitted(slots):
+    if slots is None:
+        return None
+    return isinstance(slots, list) and len(slots) > 0 and any(isinstance(s, dict) and s.get("is_processing") is True for s in slots)
+
+
 def run_desktop_coexist(port, opts, pid=None, engine="rustymetal"):
     """1 foreground interactive stream + 3 background waves fired strictly on foreground decode progress."""
     bg_text, bg_toks, cal = lib.calibrate_text(port, opts["bg_prompt_tokens"])
@@ -294,10 +306,7 @@ def run_desktop_coexist(port, opts, pid=None, engine="rustymetal"):
     bg_count = min(3, max(1, opts["slots"] - 1))
 
     # Fresh slot pool verification before admitting foreground stream.
-    slots_before = lib.fetch_json_opt(port, "/slots")
-    fresh_pool = (
-        isinstance(slots_before, list) and all(not s.get("is_processing") for s in slots_before)
-    ) if slots_before is not None else None
+    fresh_pool = _eval_fresh_slot_pool(lib.fetch_json_opt(port, "/slots"))
 
     m_before = lib.fetch_metrics(port)
     trigger_deltas = opts["wave_trigger_deltas"]
@@ -354,10 +363,7 @@ def run_desktop_coexist(port, opts, pid=None, engine="rustymetal"):
     bg_streams = bg_box["results"] or []
     m_after = lib.fetch_metrics(port)
     overlap_s = _compute_overlap_s([fg], bg_streams)
-    slots_mid = bg_box.get("slots_mid")
-    fg_admitted = (
-        isinstance(slots_mid, list) and any(s.get("is_processing") for s in slots_mid)
-    ) if slots_mid is not None else None
+    fg_admitted = _eval_foreground_admitted(bg_box.get("slots_mid"))
     return {
         "scenario": "desktop_coexist",
         "engine": engine,

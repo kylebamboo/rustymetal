@@ -682,15 +682,15 @@ class ServerProcess:
         self.log_path = os.path.join(workdir, f"{engine}-{port}.log")
 
     def __enter__(self):
-        self.log = open(self.log_path, "w")
         self._terminated = False
-        self.proc = subprocess.Popen(
-            self.cmd,
-            stdout=self.log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
         try:
+            self.log = open(self.log_path, "w")
+            self.proc = subprocess.Popen(
+                self.cmd,
+                stdout=self.log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
             wait_server_ready(self.port, self.proc, self.log_path, self.engine, self.ready_timeout_s)
         except BaseException:
             self.__exit__(None, None, None)
