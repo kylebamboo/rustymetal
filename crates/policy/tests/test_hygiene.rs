@@ -158,17 +158,13 @@ fn is_ident_byte(c: u8) -> bool {
 }
 
 fn contains_word_bytes(hay: &[u8], word: &[u8]) -> bool {
-    if word.is_empty() || hay.len() < word.len() {
-        return false;
-    }
+    if word.is_empty() || hay.len() < word.len() { return false; }
     let mut i = 0;
     while i + word.len() <= hay.len() {
         if &hay[i..i + word.len()] == word {
             let left_ok = i == 0 || !is_ident_byte(hay[i - 1]);
             let right_ok = i + word.len() == hay.len() || !is_ident_byte(hay[i + word.len()]);
-            if left_ok && right_ok {
-                return true;
-            }
+            if left_ok && right_ok { return true; }
         }
         i += 1;
     }
@@ -177,13 +173,8 @@ fn contains_word_bytes(hay: &[u8], word: &[u8]) -> bool {
 
 fn attr_is_test_scope(attr_bytes: &[u8]) -> bool {
     let compact: Vec<u8> = attr_bytes.iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
-    if compact == b"test" || compact.ends_with(b"::test") {
-        return true;
-    }
-    if compact.starts_with(b"cfg(") && compact.ends_with(b")") {
-        return contains_word_bytes(&compact[4..compact.len() - 1], b"test");
-    }
-    false
+    if compact == b"test" || compact.ends_with(b"::test") { return true; }
+    compact.starts_with(b"cfg(") && compact.ends_with(b")") && contains_word_bytes(&compact[4..compact.len() - 1], b"test")
 }
 
 fn mask_to_test_code_only(rel_path: &str, code_only: &str) -> String {
@@ -287,8 +278,10 @@ fn closure_uses_acc_minmax(step: &str) -> bool {
     let Some(bar1) = rest.find('|') else { return false };
     let params = &rest[..bar1];
     let body: String = rest[bar1 + 1..].chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let Some(acc) = params.split(',').next().map(str::trim) else { return false };
-    let acc = acc.trim_start_matches("mut ").trim();
+    let Some(first) = params.split(',').next().map(str::trim) else { return false };
+    let binding = first.split(':').next().unwrap_or(first).trim();
+    let acc = binding.strip_prefix("mut").filter(|s| s.starts_with(char::is_whitespace)).unwrap_or(binding).trim();
+    let acc = acc.trim_start_matches('&').trim();
     !acc.is_empty()
         && acc.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         && (body.contains(&format!("{acc}.max("))
@@ -381,6 +374,9 @@ fn slice_has_int_type_hint(s: &[u8]) -> bool {
 fn reduce_receiver_is_float(tb: &[u8], dot_reduce_at: usize, inside: &str) -> bool {
     if inside.contains(".abs(") || inside.contains("f32") || inside.contains("f64") {
         return true;
+    }
+    if slice_has_int_type_hint(inside.as_bytes()) {
+        return false;
     }
     let stmt_start = tb[..dot_reduce_at]
         .iter()
@@ -527,7 +523,7 @@ fn test_hygiene_violations(sources: &[(String, String)]) -> Vec<String> {
         let (with_strings, code_only) = strip_comments_and_literals(raw);
 
         for (ln, line) in with_strings.lines().enumerate() {
-            for prefix in ["/Users/", "/home/", "C:\\Users\\", "C:/Users/"] {
+            for prefix in ["/Users/", "/home/", r"C:\\Users\\", r"C:\Users\", "C:/Users/"] {
                 let mut pos = 0;
                 while let Some(off) = line[pos..].find(prefix) {
                     let hit = &line[pos + off..];
@@ -548,9 +544,7 @@ fn test_hygiene_violations(sources: &[(String, String)]) -> Vec<String> {
         }
 
         let test_code = mask_to_test_code_only(r, &code_only);
-        if test_code.bytes().all(|c| c.is_ascii_whitespace()) {
-            continue;
-        }
+        if test_code.bytes().all(|c| c.is_ascii_whitespace()) { continue; }
         let tb = test_code.as_bytes();
 
         for method in ["fold", "try_fold", "reduce"] {
@@ -562,16 +556,10 @@ fn test_hygiene_violations(sources: &[(String, String)]) -> Vec<String> {
                 let prev = tb[..at].iter().copied().rev().find(|c| !c.is_ascii_whitespace());
                 let word_ok = (at == 0 || !is_ident_byte(tb[at - 1]))
                     && (after == tb.len() || !is_ident_byte(tb[after]));
-                if prev != Some(b'.') || !word_ok {
-                    continue;
-                }
+                if prev != Some(b'.') || !word_ok { continue; }
                 let mut open_p = after;
-                while open_p < tb.len() && tb[open_p].is_ascii_whitespace() {
-                    open_p += 1;
-                }
-                if open_p >= tb.len() || tb[open_p] != b'(' {
-                    continue;
-                }
+                while open_p < tb.len() && tb[open_p].is_ascii_whitespace() { open_p += 1; }
+                if open_p >= tb.len() || tb[open_p] != b'(' { continue; }
                 let Some(close_p) = find_matching_delim(tb, open_p, b'(', b')') else { continue };
                 let inside = &test_code[open_p + 1..close_p];
                 let compact: String = inside.chars().filter(|c| !c.is_ascii_whitespace()).collect();
@@ -655,15 +643,24 @@ fn test_hygiene_violations(sources: &[(String, String)]) -> Vec<String> {
                 while cur < tb.len() && tb[cur].is_ascii_whitespace() {
                     cur += 1;
                 }
-                for kw in [b"pub ".as_slice(), b"async ".as_slice()] {
-                    if tb[cur..].starts_with(kw) {
-                        cur += kw.len();
-                        while cur < tb.len() && tb[cur].is_ascii_whitespace() {
-                            cur += 1;
-                        }
+                if tb[cur..].starts_with(b"pub")
+                    && cur + 3 < tb.len()
+                    && (tb[cur + 3].is_ascii_whitespace() || tb[cur + 3] == b'(')
+                {
+                    cur += 3;
+                    while cur < tb.len() && tb[cur].is_ascii_whitespace() { cur += 1; }
+                    if cur < tb.len() && tb[cur] == b'('
+                        && let Some(end_vis) = find_matching_delim(tb, cur, b'(', b')')
+                    {
+                        cur = end_vis + 1;
+                        while cur < tb.len() && tb[cur].is_ascii_whitespace() { cur += 1; }
                     }
                 }
-                if tb[cur..].starts_with(b"fn ") || tb[cur..].starts_with(b"fn\t") {
+                if tb[cur..].starts_with(b"async") && cur + 5 < tb.len() && tb[cur + 5].is_ascii_whitespace() {
+                    cur += 5;
+                    while cur < tb.len() && tb[cur].is_ascii_whitespace() { cur += 1; }
+                }
+                if tb[cur..].starts_with(b"fn") && cur + 2 < tb.len() && tb[cur + 2].is_ascii_whitespace() {
                     let fn_pos = cur;
                     while cur < tb.len() && tb[cur] != b'{' && tb[cur] != b';' {
                         cur += 1;
@@ -684,12 +681,17 @@ fn test_hygiene_violations(sources: &[(String, String)]) -> Vec<String> {
                                 if !wok || return_is_hw_cap_guarded(&outer, rat) {
                                     continue;
                                 }
-                                let tail = outer[rat + 6..].trim_start();
-                                let compact_tail: String = tail.chars().take(12).filter(|c| !c.is_ascii_whitespace()).collect();
-                                if tail.starts_with(';')
-                                    || tail.starts_with('}')
-                                    || compact_tail.starts_with("Ok(());")
-                                    || compact_tail.starts_with("Ok(())}")
+                                let compact_tail: String = outer[rat + 6..]
+                                    .chars()
+                                    .filter(|c| !c.is_ascii_whitespace())
+                                    .take(7)
+                                    .collect();
+                                if compact_tail.is_empty()
+                                    || compact_tail.starts_with(';')
+                                    || compact_tail.starts_with('}')
+                                    || compact_tail == "Ok(());"
+                                    || compact_tail == "Ok(())}"
+                                    || compact_tail == "Ok(())"
                                 {
                                     v.push(format!(
                                         "{r}:{}: non-#[ignore] #[test] executes early `return` (add #[ignore = \"...\"] and panic when invoked)",
@@ -731,6 +733,7 @@ fn test_hygiene_policy_catches_each_forbidden_form_and_allows_safe_idioms() {
         ("crates/rustymetal/tests/t.rs", "#[test] fn t() { let d = xs.iter().copied().reduce(f32::max); let _ = d; }"),
         ("crates/rustymetal/tests/t.rs", "#[test] fn t() { let xs: Vec<f32> = vec![1.0, 2.0]; let _ = xs.into_iter().reduce(|a, b| a.max(b)); }"),
         ("crates/rustymetal/tests/t.rs", "#[test] fn t() { let _ = [1.0f32, 2.0].into_iter().reduce(|a, b| a.max(b)); }"),
+        ("crates/rustymetal/tests/t.rs", "#[test] fn t() { let _ = [f32::NAN, 1.0].into_iter().reduce(|a: f32, b: f32| a.max(b)); }"),
         ("crates/reference/src/tq4.rs", "pub fn prod() {}\n#[cfg(test)]\nmod tests {\n #[test] fn u() { let _ = [1.0f32].into_iter().fold(0.0, f32::max); }\n}"),
         ("crates/reference/src/tq4.rs", "pub fn prod() {}\n#[cfg(all(test, target_os = \"macos\"))]\nmod tests {\n #[test] fn u() { let _ = [1.0f32].into_iter().fold(0.0, f32::max); }\n}"),
         ("crates/reference/src/tq4.rs", "pub fn prod() {}\n#[test] fn bare_inline() { let _ = [1.0f32].into_iter().fold(0.0, f32::max); }"),
@@ -747,7 +750,11 @@ fn test_hygiene_policy_catches_each_forbidden_form_and_allows_safe_idioms() {
         ("crates/rustymetal/tests/t.rs", "#[test] fn t() { if ctx.caps.simdgroup_bf16 { if !fixture.exists() { return; } } }"),
         ("crates/rustymetal/tests/t.rs", "#[test] fn t() { if miss_a || miss_b { return; } assert_eq!(1, 1); }"),
         ("crates/rustymetal/tests/t.rs", "#[test] fn t() -> Result<(), ()> { if miss { return Ok(()); } Ok(()) }"),
+        ("crates/rustymetal/tests/t.rs", "#[test] fn t() -> Result<(), ()> { if miss { return Ok(            ()); } Ok(()) }"),
+        ("crates/rustymetal/tests/t.rs", "#[test] pub(crate) fn t() { if !p.exists() { return; } assert_eq!(1, 1); }"),
         ("crates/rustymetal/tests/t.rs", "#[test] fn t() { let p = \"/Users/devbox/models/hf/m\"; let _ = p; }"),
+        ("crates/rustymetal/tests/t.rs", "#[test] fn t() { let p = \"C:\\\\Users\\\\devbox\\\\models\"; let _ = p; }"),
+        ("crates/rustymetal/tests/t.rs", "#[test] fn t() { let p = r\"C:\\Users\\devbox\\models\"; let _ = p; }"),
         ("crates/rustymetal/src/load.rs", "pub fn p() -> &'static str { \"/home/devbox/models/m.gguf\" }"),
     ];
     for (path, code) in forbidden {
@@ -762,7 +769,7 @@ fn test_hygiene_policy_catches_each_forbidden_form_and_allows_safe_idioms() {
     assert!(utf8_hits[0].starts_with("crates/rustymetal/src/u.rs:4:"), "wrong line: {:?}", utf8_hits[0]);
 
     let allowed: &[(&str, &str)] = &[
-        ("crates/rustymetal/tests/t.rs", "#[test] fn relu_and_int_fold() { let q = '\"'; let esc = '\\\"'; let _ = (q, esc); let r: Vec<f32> = [-1.0f32, 2.0].into_iter().map(|x| x.max(0.0)).collect(); let m = [1usize, 3].into_iter().fold(0usize, |a, b| a.max(b)); let m2 = [1usize, 3].into_iter().reduce(|a, b| a.max(b)); assert_eq!(r[0], 0.0); assert_eq!((m, m2), (3, Some(3))); }"),
+        ("crates/rustymetal/tests/t.rs", "#[test] fn relu_and_int_fold() { let q = '\"'; let esc = '\\\"'; let _ = (q, esc); let r: Vec<f32> = [-1.0f32, 2.0].into_iter().map(|x| x.max(0.0)).collect(); let m = [1usize, 3].into_iter().fold(0usize, |a, b| a.max(b)); let m2 = [1usize, 3].into_iter().reduce(|a, b| a.max(b)); let m3 = [1usize, 3].into_iter().reduce(|a: usize, b: usize| a.max(b)); assert_eq!(r[0], 0.0); assert_eq!((m, m2, m3), (3, Some(3), Some(3))); }"),
         ("crates/rustymetal/tests/t.rs", "#[test] fn safe_nan_guard_ok() { let (a, b, max_d) = (0.0f32, 0.0f32, 0.0f32); if !max_d.is_finite() || max_d > 1e-4 { panic!(\"bad\"); } if (max_d.is_nan()) || max_d > 1e-4 { panic!(\"bad\"); } if !(a - b).abs().is_finite() || (a - b).abs() > 1e-4 { panic!(\"bad\"); } }"),
         ("crates/rustymetal/tests/t.rs", "#[test] #[ignore = \"needs local weights\"] fn local_only() { if !p.exists() { return; } }"),
         ("crates/rustymetal/tests/t.rs", "#[test] fn closure_return_ok() { let cb = || { return; }; cb(); let cb2 = move |x: i32| { if x == 0 { return; } }; cb2(0); assert_eq!(2 + 2, 4); }"),

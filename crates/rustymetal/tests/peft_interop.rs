@@ -58,13 +58,16 @@ fn logits(model: &LlamaModel, toks: &[u32]) -> Vec<Vec<f32>> {
 fn gap(ours: &[Vec<f32>], reference: &[Vec<f32>]) -> f64 {
     assert_eq!(ours.len(), reference.len());
     let mut worst = 0.0f64;
-    for (a, b) in ours.iter().zip(reference) {
+    for (i, (a, b)) in ours.iter().zip(reference).enumerate() {
         assert_eq!(a.len(), b.len());
         let scale = reference::check::max_finite_f64(b.iter().map(|&y| f64::from(y).abs()));
+        assert!(scale > 0.0, "reference row {i} has non-positive scale {scale}");
         let a64: Vec<f64> = a.iter().map(|&x| f64::from(x)).collect();
         let b64: Vec<f64> = b.iter().map(|&y| f64::from(y)).collect();
         let d = reference::check::max_abs_diff_f64(&a64, &b64);
-        worst = worst.max(d / scale);
+        let ratio = d / scale;
+        assert!(ratio.is_finite(), "non-finite normalized gap at row {i}: d={d}, scale={scale}");
+        worst = worst.max(ratio);
     }
     worst
 }

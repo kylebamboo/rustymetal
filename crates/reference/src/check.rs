@@ -131,3 +131,162 @@ pub fn max_finite_f64<I: IntoIterator<Item = f64>>(iter: I) -> f64 {
     }
     max_v
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finite_and_empty_inputs_succeed() {
+        assert_eq!(max_abs_diff(&[], &[]), 0.0);
+        assert_eq!(max_abs_diff(&[1.0, -2.5, 3.0], &[1.25, -2.0, 3.0]), 0.5);
+        assert_max_diff_le(&[], &[], 0.0, "empty");
+        assert_max_diff_le(&[1.0, -2.5], &[1.25, -2.0], 0.5, "exact-tol");
+        assert_eq!(max_abs_diff_f64(&[], &[]), 0.0);
+        assert_eq!(max_abs_diff_f64(&[1.0, -2.5], &[1.25, -2.0]), 0.5);
+        assert_eq!(max_finite_f32(std::iter::empty()), 0.0);
+        assert_eq!(max_finite_f32([-3.0_f32, -1.0]), 0.0);
+        assert_eq!(max_finite_f32([-3.0_f32, 2.5, 1.0]), 2.5);
+        assert_eq!(max_finite_f64(std::iter::empty()), 0.0);
+        assert_eq!(max_finite_f64([-3.0_f64, -1.0]), 0.0);
+        assert_eq!(max_finite_f64([-3.0_f64, 2.5, 1.0]), 2.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn max_abs_diff_rejects_length_mismatch() {
+        let _ = max_abs_diff(&[1.0, 2.0], &[1.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn assert_max_diff_le_rejects_length_mismatch() {
+        assert_max_diff_le(&[1.0], &[1.0, 2.0], 1.0, "len");
+    }
+
+    #[test]
+    #[should_panic(expected = "length mismatch")]
+    fn max_abs_diff_f64_rejects_length_mismatch() {
+        let _ = max_abs_diff_f64(&[1.0, 2.0], &[1.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f32")]
+    fn max_abs_diff_rejects_nan_in_got() {
+        let _ = max_abs_diff(&[f32::NAN], &[0.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f32")]
+    fn max_abs_diff_rejects_nan_in_want() {
+        let _ = max_abs_diff(&[0.0], &[f32::NAN]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f32")]
+    fn assert_max_diff_le_rejects_nan_in_got() {
+        assert_max_diff_le(&[f32::NAN], &[0.0], 1.0, "got-nan");
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f32")]
+    fn assert_max_diff_le_rejects_nan_in_want() {
+        assert_max_diff_le(&[0.0], &[f32::NAN], 1.0, "want-nan");
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f64")]
+    fn max_abs_diff_f64_rejects_nan_in_got() {
+        let _ = max_abs_diff_f64(&[f64::NAN], &[0.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f64")]
+    fn max_abs_diff_f64_rejects_nan_in_want() {
+        let _ = max_abs_diff_f64(&[0.0], &[f64::NAN]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f32")]
+    fn max_abs_diff_rejects_infinity() {
+        let _ = max_abs_diff(&[f32::INFINITY], &[0.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f32")]
+    fn assert_max_diff_le_rejects_neg_infinity() {
+        assert_max_diff_le(&[0.0], &[f32::NEG_INFINITY], 1.0, "neg-inf");
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f64")]
+    fn max_abs_diff_f64_rejects_infinity() {
+        let _ = max_abs_diff_f64(&[0.0], &[f64::INFINITY]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f32")]
+    fn max_finite_f32_rejects_nan_and_inf() {
+        let _ = max_finite_f32([1.0_f32, f32::NAN]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f32")]
+    fn max_finite_f32_rejects_inf() {
+        let _ = max_finite_f32([1.0_f32, f32::INFINITY]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f64")]
+    fn max_finite_f64_rejects_nan() {
+        let _ = max_finite_f64([1.0_f64, f64::NAN]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite f64")]
+    fn max_finite_f64_rejects_neg_inf() {
+        let _ = max_finite_f64([1.0_f64, f64::NEG_INFINITY]);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn max_abs_diff_rejects_subtraction_overflow() {
+        let _ = max_abs_diff(&[f32::MAX], &[-f32::MAX]);
+    }
+
+    #[test]
+    #[should_panic(expected = "diff overflow")]
+    fn assert_max_diff_le_rejects_subtraction_overflow() {
+        assert_max_diff_le(&[f32::MAX], &[-f32::MAX], f32::MAX, "overflow");
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn max_abs_diff_f64_rejects_subtraction_overflow() {
+        let _ = max_abs_diff_f64(&[f64::MAX], &[-f64::MAX]);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_abs_diff=")]
+    fn assert_max_diff_le_rejects_over_tolerance() {
+        assert_max_diff_le(&[1.0, 2.0], &[1.0, 2.5], 0.25, "over-tol");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid tolerance")]
+    fn assert_max_diff_le_rejects_negative_tolerance() {
+        assert_max_diff_le(&[1.0], &[1.0], -1e-6, "neg-tol");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid tolerance")]
+    fn assert_max_diff_le_rejects_nan_tolerance() {
+        assert_max_diff_le(&[1.0], &[1.0], f32::NAN, "nan-tol");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid tolerance")]
+    fn assert_max_diff_le_rejects_inf_tolerance() {
+        assert_max_diff_le(&[1.0], &[1.0], f32::INFINITY, "inf-tol");
+    }
+}

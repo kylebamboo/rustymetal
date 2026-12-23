@@ -211,12 +211,12 @@ fn fast_mla_decode_splitk_propagates_nan_and_preserves_causal_control() -> Resul
         let fast = q.try_fast_mla_attention(&z_ctrl, dv, scale, 63, true)?.to_vec()?;
         let exact = q.try_mla_attention(&z_ctrl, dv, scale, 63, true)?.to_vec()?;
         assert_eq!(fast.len(), dv);
-        let mut max_d = 0.0f32;
-        for (&a, &e) in fast.iter().zip(&exact) {
-            assert!(a.is_finite(), "dk={dk} causal control produced non-finite output {a}");
-            max_d = max_d.max((a - e).abs());
-        }
-        assert!(max_d <= 1e-4, "dk={dk} causal control fast vs exact max_d={max_d} > 1e-4");
+        reference::check::assert_max_diff_le(
+            &fast,
+            &exact,
+            1e-4,
+            &format!("dk={dk} causal control fast vs exact"),
+        );
     }
 
     // 3. Also verify canonical dtype qNaN bits for F16 (`0x7e00`) and BF16 (`0x7fc0`) via `t1_store_exact<QT>`.

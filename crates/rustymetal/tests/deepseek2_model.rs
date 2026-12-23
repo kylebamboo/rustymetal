@@ -213,12 +213,13 @@ fn t1_fast_mla_matches_t2_exact_across_dims_and_dtypes() -> Result<()> {
 
         let fast = q.try_fast_mla_attention(&z, dv, scale, offset, causal)?.try_astype(rustymetal::Dtype::F32)?.to_vec()?;
         let exact = q.try_mla_attention(&z, dv, scale, offset, causal)?.try_astype(rustymetal::Dtype::F32)?.to_vec()?;
-        let mut max_d = 0.0f32;
-        for (&a, &b_v) in fast.iter().zip(exact.iter()) {
-            assert!(a.is_finite(), "T1 MLA produced non-finite value {a}");
-            max_d = max_d.max((a - b_v).abs());
-        }
-        assert!(max_d <= tol, "T1 MLA vs T2 ({q_dt:?}/{kv_dt:?} dk={dk} dv={dv} tq={tq} tk={tk}): max_d={max_d} > {tol}");
+        assert_eq!(fast.len(), b * h * tq * dv);
+        reference::check::assert_max_diff_le(
+            &fast,
+            &exact,
+            tol,
+            &format!("T1 MLA vs T2 ({q_dt:?}/{kv_dt:?} dk={dk} dv={dv} tq={tq} tk={tk})"),
+        );
     }
 
     // End-to-end DeepSeek-V3 ExecMode::Fast vs ExecMode::Exact logits parity
