@@ -105,3 +105,145 @@ fn t1_dense_autodiff_is_rejected_and_t2_remains_bit_exact() {
     let c_bits = a.on(Device::Cpu).try_matmul(&b.on(Device::Cpu)).unwrap().to_bits().unwrap();
     assert_eq!(g_bits, c_bits, "T2 matmul must remain 0-ULP bit-exact");
 }
+
+#[test]
+fn t1_dense_mv_nc_mixed_w16_0ulp_vs_f32_widened_and_nc64_vs_nc128() {
+    // Covers GLM-4.7-Flash MLA W_uk ([20,1,192]@[20,192,512], nc64), W_uv ([20,1,512]@[20,512,256], nc64),
+    // large-batch nc128 ([40,1,64]@[40,64,512]: 40*ceil(512/128)=160), and non-multiple-of-32 K + partial
+    // last 64-col TG ([4,1,37]@[4,37,132]).
+    let shapes = [
+        (20usize, 192usize, 512usize),
+        (20, 512, 256),
+        (40, 64, 512),
+        (4, 37, 132),
+    ];
+    for w_dt in [Dtype::F16, Dtype::BF16] {
+        for &(b, k, n) in &shapes {
+            let a_vals = deterministic_vals(b * k, (b * 101 + k * 7 + n) as u64, 0.5);
+            let w_vals = deterministic_vals(b * k * n, (b * 53 + k * 13 + n + 3) as u64, 0.25);
+
+            let a_gpu = Array::from_slice(&a_vals, &[b, 1, k], Device::Gpu).unwrap();
+            let w_16 = Array::from_slice(&w_vals, &[b, k, n], Device::Gpu)
+                .unwrap()
+                .try_astype(w_dt)
+                .unwrap();
+            let w_f32 = w_16.try_astype(Dtype::F32).unwrap();
+
+            let mixed1 = a_gpu.try_fast_matmul(&w_16).unwrap().to_bits().unwrap();
+            let mixed2 = a_gpu.try_fast_matmul(&w_16).unwrap().to_bits().unwrap();
+            let widened = a_gpu.try_fast_matmul(&w_f32).unwrap().to_bits().unwrap();
+            assert_eq!(mixed1, mixed2, "{w_dt:?} B={b} K={k} N={n}: non-deterministic GPU bits");
+            assert_eq!(
+                mixed1, widened,
+                "{w_dt:?} B={b} K={k} N={n}: t1_dense_mv_nc*_f32_w16 must be 0-ULP vs F32-widened"
+            );
+
+            // Also verify strided q_nope-style slice view (`a_bs = k + 64`, `a_off = 0`).
+            let padded_k = k + 64;
+            let mut pad_vals = vec![0.0f32; b * padded_k];
+            for bi in 0..b {
+                pad_vals[bi * padded_k..bi * padded_k + k].copy_from_slice(&a_vals[bi * k..(bi + 1) * k]);
+            }
+            let a_strided = Array::from_slice(&pad_vals, &[1, b, 1, padded_k], Device::Gpu)
+                .unwrap()
+                .try_slice(3, 0, k)
+                .unwrap();
+            let w_4d = w_16.try_reshape(&[1, b, k, n]).unwrap();
+            let strided_bits = a_strided.try_fast_matmul(&w_4d).unwrap().to_bits().unwrap();
+            assert_eq!(strided_bits, widened, "{w_dt:?} strided q_nope slice must match 0-ULP");
+        }
+
+        // Direct 0-ULP schedule invariance: `nc128` (batch=40, N=512 -> 160 TGs) first 20 batch rows
+        // vs `nc64` (batch=20, N=512 -> 80 < 160 -> nc64) on identical inputs.
+        let (k, n) = (64usize, 512usize);
+        let a40 = Array::from_slice(&deterministic_vals(40 * k, 901, 0.5), &[40, 1, k], Device::Gpu).unwrap();
+        let w40 = Array::from_slice(&deterministic_vals(40 * k * n, 902, 0.25), &[40, k, n], Device::Gpu)
+            .unwrap()
+            .try_astype(w_dt)
+            .unwrap();
+        let nc128_first20 = a40
+            .try_fast_matmul(&w40)
+            .unwrap()
+            .try_slice(0, 0, 20)
+            .unwrap()
+            .to_bits()
+            .unwrap();
+        let a20 = a40.try_slice(0, 0, 20).unwrap().try_contiguous().unwrap();
+        let w20 = w40.try_slice(0, 0, 20).unwrap().try_contiguous().unwrap();
+        let nc64_bits = a20.try_fast_matmul(&w20).unwrap().to_bits().unwrap();
+        assert_eq!(nc64_bits, nc128_first20, "{w_dt:?}: nc64 must be 0-ULP identical to nc128");
+    }
+}
+
+#[test]
+fn t1_dense_mv_mixed_w16_ineligible_falls_back_to_t2_exact_and_autodiff_refused() {
+    for w_dt in [Dtype::F16, Dtype::BF16] {
+        // 1. N % 4 != 0 -> exact T2 fallback (0-ULP GPU == exact T2 == CPU).
+        let a = Array::from_slice(&deterministic_vals(4 * 32, 11, 0.4), &[4, 1, 32], Device::Gpu).unwrap();
+        let w = Array::from_slice(&deterministic_vals(4 * 32 * 18, 12, 0.25), &[4, 32, 18], Device::Gpu)
+            .unwrap()
+            .try_astype(w_dt)
+            .unwrap();
+        let got = a.try_fast_matmul(&w).unwrap().to_bits().unwrap();
+        let want_t2 = a.try_matmul(&w.try_astype(Dtype::F32).unwrap()).unwrap().to_bits().unwrap();
+        let want_cpu = a.on(Device::Cpu).try_fast_matmul(&w.on(Device::Cpu)).unwrap().to_bits().unwrap();
+        assert_eq!(got, want_t2, "{w_dt:?} N=18 ineligible M=1 must fall back 0-ULP to T2 exact");
+        assert_eq!(got, want_cpu, "{w_dt:?} N=18 ineligible M=1 GPU != CPU");
+
+        // 2. K-contiguous B (transposed) -> exact T2 fallback (0-ULP).
+        let ak = Array::from_slice(&deterministic_vals(64, 21, 0.4), &[1, 64], Device::Gpu).unwrap();
+        let wk = Array::from_slice(&deterministic_vals(32 * 64, 22, 0.25), &[32, 64], Device::Gpu)
+            .unwrap()
+            .try_astype(w_dt)
+            .unwrap()
+            .try_t()
+            .unwrap();
+        let got_k = ak.try_fast_matmul(&wk).unwrap().to_bits().unwrap();
+        let want_k = ak.try_matmul(&wk.try_astype(Dtype::F32).unwrap()).unwrap().to_bits().unwrap();
+        assert_eq!(got_k, want_k, "{w_dt:?} K-contiguous mixed M=1 must fall back 0-ULP to T2 exact");
+
+        // 3. Unaligned offset (b_off = 2) -> exact T2 fallback (0-ULP).
+        let au = Array::from_slice(&deterministic_vals(32, 31, 0.4), &[1, 32], Device::Gpu).unwrap();
+        let wu = Array::from_slice(&deterministic_vals(32 * 20, 32, 0.25), &[32, 20], Device::Gpu)
+            .unwrap()
+            .try_astype(w_dt)
+            .unwrap()
+            .try_slice(1, 2, 18)
+            .unwrap();
+        let got_u = au.try_fast_matmul(&wu).unwrap().to_bits().unwrap();
+        let want_u = au.try_matmul(&wu.try_astype(Dtype::F32).unwrap()).unwrap().to_bits().unwrap();
+        assert_eq!(got_u, want_u, "{w_dt:?} unaligned offset mixed M=1 must fall back 0-ULP to T2 exact");
+
+        // 4. K == 0 -> exact T2 fallback (0-ULP zeros).
+        let az = Array::from_slice(&[], &[2, 1, 0], Device::Gpu).unwrap();
+        let wz = Array::from_slice(&[], &[2, 0, 16], Device::Gpu)
+            .unwrap()
+            .try_astype(w_dt)
+            .unwrap();
+        let got_z = az.try_fast_matmul(&wz).unwrap().to_bits().unwrap();
+        assert_eq!(got_z, vec![0u32; 32], "{w_dt:?} K=0 must produce exact +0.0");
+
+        // 5. M > 1 (prefill / batch decode / MTP verify): widens B to F32 scratch and matches F32-widened Fast 0-ULP.
+        for m in [4usize, 16, 36] {
+            let am = Array::from_slice(&deterministic_vals(2 * m * 64, 40 + m as u64, 0.25), &[2, m, 64], Device::Gpu).unwrap();
+            let wm = Array::from_slice(&deterministic_vals(2 * 64 * 64, 50 + m as u64, 0.25), &[2, 64, 64], Device::Gpu)
+                .unwrap()
+                .try_astype(w_dt)
+                .unwrap();
+            let got_m = am.try_fast_matmul(&wm).unwrap().to_bits().unwrap();
+            let want_m = am.try_fast_matmul(&wm.try_astype(Dtype::F32).unwrap()).unwrap().to_bits().unwrap();
+            assert_eq!(got_m, want_m, "{w_dt:?} M={m} mixed FastMatmul must match F32-widened Fast 0-ULP");
+        }
+
+        // 6. Autodiff through mixed FastMatmul is refused with exact pinned message.
+        let err = rustymetal::grad::value_and_grad(
+            |xs| xs[0].try_fast_matmul(&xs[1])?.try_sum(-1)?.try_sum(-1),
+            &[au.clone(), wu.clone()],
+        );
+        let msg = err.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(msg.contains("autodiff requires ExecMode::Exact (T2)"), "unexpected autodiff error: {msg:?}");
+
+        // 7. T2 `try_matmul` continues to reject mixed dtypes directly.
+        assert!(a.try_matmul(&w).is_err(), "{w_dt:?}: T2 try_matmul must still reject mixed dtypes");
+    }
+}

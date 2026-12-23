@@ -43,8 +43,20 @@ pub enum MatmulImpl {
 impl MatmulImpl {
     pub fn matmul(self, a: &Array, b: &Array) -> Result<Array> {
         match self {
-            MatmulImpl::Exact => a.try_matmul(b),
-            MatmulImpl::SplitK => a.try_seg_matmul(b),
+            MatmulImpl::Exact => {
+                if a.dtype() == Dtype::F32 && matches!(b.dtype(), Dtype::F16 | Dtype::BF16) {
+                    a.try_matmul(&b.try_astype(Dtype::F32)?)
+                } else {
+                    a.try_matmul(b)
+                }
+            }
+            MatmulImpl::SplitK => {
+                if a.dtype() == Dtype::F32 && matches!(b.dtype(), Dtype::F16 | Dtype::BF16) {
+                    a.try_seg_matmul(&b.try_astype(Dtype::F32)?)
+                } else {
+                    a.try_seg_matmul(b)
+                }
+            }
             MatmulImpl::Fast => a.try_fast_matmul(b),
         }
     }
@@ -564,7 +576,11 @@ impl Array {
 
     fn matmul_out(&self, other: &Array, out_dt: Dtype, prim: Prim) -> Result<Array> {
         self.require_float("matmul")?;
-        if self.dtype() != other.dtype() || self.device() != other.device() {
+        let mixed_fast_w16 = prim == Prim::FastMatmul
+            && self.dtype() == Dtype::F32
+            && matches!(other.dtype(), Dtype::F16 | Dtype::BF16)
+            && out_dt == Dtype::F32;
+        if (!mixed_fast_w16 && self.dtype() != other.dtype()) || self.device() != other.device() {
             return Err(invalid(format!(
                 "matmul inputs are {:?} on {:?} and {:?} on {:?}",
                 self.dtype(),

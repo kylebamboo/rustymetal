@@ -38,10 +38,13 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   (several with `half` operand tiles), plus split-K decode kernels (MLA, QSA, flash decode,
   `decode_pv_splitk_t1.metal`) and dual-path relative-position + zero-sink decode (`rel_sink_attn_t1.metal`:
   `Tq >= 16` tile prefill and head-grouped `Tq <= 4` decode; `rel_sink_decode_row_t1.metal`: row-granular
-  `Tq <= 4` decode; `D` in {64, 128, 256}), and a one-row decode matvec (`dense_mv_t1.metal`: f16 / bf16 / f32 operands, N-contiguous B
-  such as the absorbed MLA `W_uk` / `W_uv`, or narrow (N <= 640) K-contiguous B such as MoE routers; K is
-  reduced across simdgroups and lanes in a fixed but reordered split reduction, so results differ from Exact in
-  the last bits, instead of the sequential K chain). The same `dense_mv_t1.metal` file adds a multi-row, K-parallel
+  `Tq <= 4` decode; `D` in {64, 128, 256}), and a one-row decode matvec (`dense_mv_t1.metal`: f16 / bf16 / f32 operands plus
+  mixed `F32 × F16/BF16 -> F32` weights `t1_dense_mv_nc*_f32_w16` / `t1_dense_mv_nc*_f32_wbf16` that widen 16-bit weights
+  per-element to `f32` in registers for 0-ULP parity with F32-widened weights; N-contiguous B such as the absorbed MLA
+  `W_uk` / `W_uv` uses 128-col/TG `NSG=8` `t1_dense_mv_nc_*` or 64-col/TG `NSG=4` `t1_dense_mv_nc64_*` when
+  `ceil(N / 128) * batch < 160` (`MV_NC_64_MAX_TGS128`) with the same 8-way K split and fixed reduction order for 0-ULP
+  schedule invariance, or narrow (N <= 640) K-contiguous B such as MoE routers; K is reduced across simdgroups and lanes
+  in a fixed but reordered split reduction, so results differ from Exact in the last bits, instead of the sequential K chain). The same `dense_mv_t1.metal` file adds a multi-row, K-parallel
   dense GEMV for `M in 2..=8` (`t1_dense_mv_kc_m4_*` for `M in 2..=4`, `t1_dense_mv_kc_m8_*` for `M in 5..=8`): a
   K-contiguous B (`b_rs == 1`, `K % 8 == 0`, 4-aligned strides/offsets, same f16 / bf16 / f32 operand pairs and 5
   dtype tags), BN = 8 columns per threadgroup, 4 simdgroups x 32 lanes (128 threads), one weight `vec4` load shared

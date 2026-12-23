@@ -381,3 +381,182 @@ fn deepseek2_auto_select_with_a_given_bundle() -> Result<()> {
     assert_ne!(yg, base, "broadcast steering had no effect");
     Ok(())
 }
+
+fn encode_16bit_bytes(xs: &[f32], dt: rustymetal::Dtype) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 2);
+    for &x in xs {
+        let bits = dt.store(x) as u16;
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    out
+}
+
+fn build_synthetic_mla_16bit_wukv_gguf(w_ty: GgmlType, presplit_kvb: bool) -> Result<Vec<u8>> {
+    let w_dt = match w_ty {
+        GgmlType::F16 => rustymetal::Dtype::F16,
+        GgmlType::BF16 => rustymetal::Dtype::BF16,
+        _ => unreachable!(),
+    };
+    let mut r = Rng::new(if presplit_kvb { 177 } else { 188 });
+    let (vocab, d, h, d_c, d_nope, d_r, d_v) = (64usize, 64usize, 4usize, 32usize, 16usize, 16usize, 16usize);
+    let q_rank = 32usize;
+    let (ff_dense, e, k_used, ff_moe, ff_sh) = (96usize, 8usize, 2usize, 48usize, 48usize);
+    let n_layers = 2usize;
+
+    let md: Vec<(String, Value)> = vec![
+        ("general.architecture".into(), Value::String("deepseek2".into())),
+        ("deepseek2.block_count".into(), Value::U32(n_layers as u32)),
+        ("deepseek2.embedding_length".into(), Value::U32(d as u32)),
+        ("deepseek2.attention.head_count".into(), Value::U32(h as u32)),
+        ("deepseek2.attention.head_count_kv".into(), Value::U32(1)),
+        ("deepseek2.attention.key_length".into(), Value::U32((d_nope + d_r) as u32)),
+        ("deepseek2.attention.value_length".into(), Value::U32(d_v as u32)),
+        ("deepseek2.attention.kv_lora_rank".into(), Value::U32(d_c as u32)),
+        ("deepseek2.attention.q_lora_rank".into(), Value::U32(q_rank as u32)),
+        ("deepseek2.rope.dimension_count".into(), Value::U32(d_r as u32)),
+        ("deepseek2.rope.freq_base".into(), Value::F32(10000.0)),
+        ("deepseek2.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
+        ("deepseek2.feed_forward_length".into(), Value::U32(ff_dense as u32)),
+        ("deepseek2.expert_count".into(), Value::U32(e as u32)),
+        ("deepseek2.expert_used_count".into(), Value::U32(k_used as u32)),
+        ("deepseek2.expert_feed_forward_length".into(), Value::U32(ff_moe as u32)),
+        ("deepseek2.expert_shared_feed_forward_length".into(), Value::U32(ff_sh as u32)),
+        ("deepseek2.expert_weights_norm".into(), Value::Bool(true)),
+        ("deepseek2.expert_gating_func".into(), Value::U32(2)),
+        ("deepseek2.expert_weights_scale".into(), Value::F32(2.5)),
+        ("deepseek2.expert_group_count".into(), Value::U32(4)),
+        ("deepseek2.expert_group_used_count".into(), Value::U32(2)),
+    ];
+
+    let mut specs: Vec<TensorSpec> = Vec::new();
+    let mut blobs: Vec<Vec<u8>> = Vec::new();
+    let mut add = |name: String, shape: &[usize], scale: f32, center: f32, as_w16: bool| {
+        let data = rand_f32(&mut r, shape.iter().product(), scale, center);
+        let mut dims = shape.to_vec();
+        dims.reverse();
+        if as_w16 {
+            specs.push(TensorSpec { name, ty: w_ty, dims });
+            blobs.push(encode_16bit_bytes(&data, w_dt));
+        } else {
+            specs.push(TensorSpec { name, ty: GgmlType::F32, dims });
+            blobs.push(f32_bytes(&data));
+        }
+    };
+
+    // F32 token_embd -> `act == Dtype::F32` (same as quantized token_embd on GLM-4.7-Flash-UD-Q4_K_XL).
+    add("token_embd.weight".into(), &[vocab, d], 0.5, 0.0, false);
+    add("output_norm.weight".into(), &[d], 0.2, 1.0, false);
+    add("output.weight".into(), &[vocab, d], 1.0 / (d as f32).sqrt(), 0.0, false);
+
+    for i in 0..n_layers {
+        let p = format!("blk.{i}");
+        add(format!("{p}.attn_norm.weight"), &[d], 0.2, 1.0, false);
+        add(format!("{p}.attn_q_a.weight"), &[q_rank, d], 0.2, 0.0, false);
+        add(format!("{p}.attn_q_a_norm.weight"), &[q_rank], 0.2, 1.0, false);
+        add(format!("{p}.attn_q_b.weight"), &[h * (d_nope + d_r), q_rank], 0.2, 0.0, false);
+        add(format!("{p}.attn_kv_a_mqa.weight"), &[d_c + d_r, d], 0.2, 0.0, false);
+        add(format!("{p}.attn_kv_a_norm.weight"), &[d_c], 0.2, 1.0, false);
+        if presplit_kvb {
+            add(format!("{p}.attn_k_b.weight"), &[h, d_c, d_nope], 0.2, 0.0, true);
+            add(format!("{p}.attn_v_b.weight"), &[h, d_v, d_c], 0.2, 0.0, true);
+        } else {
+            add(format!("{p}.attn_kv_b.weight"), &[h * (d_nope + d_v), d_c], 0.2, 0.0, true);
+        }
+        add(format!("{p}.attn_output.weight"), &[d, h * d_v], 0.2, 0.0, false);
+        add(format!("{p}.ffn_norm.weight"), &[d], 0.2, 1.0, false);
+        if i == 0 {
+            add(format!("{p}.ffn_gate.weight"), &[ff_dense, d], 0.2, 0.0, false);
+            add(format!("{p}.ffn_up.weight"), &[ff_dense, d], 0.2, 0.0, false);
+            add(format!("{p}.ffn_down.weight"), &[d, ff_dense], 0.2, 0.0, false);
+        } else {
+            add(format!("{p}.ffn_gate_inp.weight"), &[e, d], 0.3, 0.0, false);
+            add(format!("{p}.exp_probs_b.bias"), &[e], 0.1, 0.0, false);
+            add(format!("{p}.ffn_gate_exps.weight"), &[e, ff_moe, d], 0.2, 0.0, false);
+            add(format!("{p}.ffn_up_exps.weight"), &[e, ff_moe, d], 0.2, 0.0, false);
+            add(format!("{p}.ffn_down_exps.weight"), &[e, d, ff_moe], 0.2, 0.0, false);
+            add(format!("{p}.ffn_gate_shexp.weight"), &[ff_sh, d], 0.2, 0.0, false);
+            add(format!("{p}.ffn_up_shexp.weight"), &[ff_sh, d], 0.2, 0.0, false);
+            add(format!("{p}.ffn_down_shexp.weight"), &[d, ff_sh], 0.2, 0.0, false);
+        }
+    }
+
+    let mut buf = Vec::new();
+    let mut w = GgufWriter::new(&mut buf, &md, specs)?;
+    for b in &blobs {
+        w.write_tensor(b)?;
+    }
+    w.finish()?;
+    Ok(buf)
+}
+
+#[test]
+fn deepseek2_gguf_native_16bit_wukv_retains_dtype_and_matches_f32_widened() -> Result<()> {
+    for (tag, w_ty, want_dt, presplit) in [
+        ("f16_presplit", GgmlType::F16, rustymetal::Dtype::F16, true),
+        ("bf16_presplit", GgmlType::BF16, rustymetal::Dtype::BF16, true),
+        ("f16_legacy_kvb", GgmlType::F16, rustymetal::Dtype::F16, false),
+    ] {
+        let bytes = build_synthetic_mla_16bit_wukv_gguf(w_ty, presplit)?;
+        let path = write_temp_gguf(&format!("deepseek_w16_{tag}"), &bytes)?;
+        let m_gpu = Gguf::open(&path, Device::Gpu)?.load_model()?;
+        let m_cpu = Gguf::open(&path, Device::Cpu)?.load_model()?;
+
+        // 1. Verify native 16-bit retention on load (halves VRAM vs F32 widening).
+        for (li, layer) in m_gpu.deepseek2.as_deref().unwrap().layers.iter().enumerate() {
+            assert_eq!(layer.w_uk.dtype(), want_dt, "{tag} layer {li} w_uk dtype");
+            assert_eq!(layer.w_uv.dtype(), want_dt, "{tag} layer {li} w_uv dtype");
+        }
+
+        // 2. Build identical F32-widened comparison model (both Exact and Fast).
+        let mut m_wide_exact = Gguf::open(&path, Device::Gpu)?.load_model()?;
+        let mut m_wide_fast = Gguf::open(&path, Device::Gpu)?.load_model()?;
+        let mut m_fast = Gguf::open(&path, Device::Gpu)?.load_model()?;
+        let _ = std::fs::remove_file(&path);
+
+        for m in [&mut m_wide_exact, &mut m_wide_fast] {
+            for layer in &mut m.deepseek2.as_deref_mut().unwrap().layers {
+                layer.w_uk = layer.w_uk.try_astype(rustymetal::Dtype::F32)?;
+                layer.w_uv = layer.w_uv.try_astype(rustymetal::Dtype::F32)?;
+                rustymetal::eval(&[&layer.w_uk, &layer.w_uv])?;
+            }
+        }
+        m_fast.exec_mode = rustymetal::ExecMode::Fast;
+        m_wide_fast.exec_mode = rustymetal::ExecMode::Fast;
+
+        let prompt = [3u32, 11, 27, 5, 42, 19, 8, 51];
+        // 3. ExecMode::Exact: 0-ULP GPU == CPU == F32-widened across prefill + decode.
+        let (mut cg, mut cc, mut cw) = (m_gpu.new_cache(), m_cpu.new_cache(), m_wide_exact.new_cache());
+        assert_eq!(
+            m_gpu.forward(&prompt, &mut cg, false)?.to_bits()?,
+            m_cpu.forward(&prompt, &mut cc, false)?.to_bits()?,
+            "{tag} T2 Exact prefill GPU != CPU"
+        );
+        assert_eq!(
+            m_gpu.forward(&[14], &mut cg, true)?.to_bits()?,
+            m_cpu.forward(&[14], &mut cc, true)?.to_bits()?,
+            "{tag} T2 Exact decode GPU != CPU"
+        );
+        let _ = m_wide_exact.forward(&prompt, &mut cw, false)?.to_bits()?;
+        let mut cg2 = m_gpu.new_cache();
+        let _ = m_gpu.forward(&prompt, &mut cg2, false)?.to_bits()?;
+        assert_eq!(
+            m_gpu.forward(&[14], &mut cg2, true)?.to_bits()?,
+            m_wide_exact.forward(&[14], &mut cw, true)?.to_bits()?,
+            "{tag} T2 Exact native-16-bit decode != F32-widened"
+        );
+
+        // 4. ExecMode::Fast: 0-ULP native-16-bit == F32-widened across prefill + T=1 decode.
+        let (mut cf, mut cwf) = (m_fast.new_cache(), m_wide_fast.new_cache());
+        assert_eq!(
+            m_fast.forward(&prompt, &mut cf, false)?.to_bits()?,
+            m_wide_fast.forward(&prompt, &mut cwf, false)?.to_bits()?,
+            "{tag} T1 Fast prefill native-16-bit != F32-widened"
+        );
+        assert_eq!(
+            m_fast.forward(&[14], &mut cf, true)?.to_bits()?,
+            m_wide_fast.forward(&[14], &mut cwf, true)?.to_bits()?,
+            "{tag} T1 Fast T=1 decode native-16-bit != F32-widened"
+        );
+    }
+    Ok(())
+}

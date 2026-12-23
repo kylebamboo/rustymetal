@@ -3,7 +3,10 @@
 //! kernel into large prefill chunks.
 
 use super::fast_attn::{T1_DECODE_SPLITK_MAX_TQ, T1_FLASH_MIN_TQ};
-use super::fast_matmul::{MV_MR_SPLITK_MAX_TGS, MV_MR_SPLITK_MIN_K, decode_matvec_mr};
+use super::fast_matmul::{
+    DecodeMvKind, MV_MR_SPLITK_MAX_TGS, MV_MR_SPLITK_MIN_K, MV_NC_64_MAX_TGS128, decode_matvec,
+    decode_matvec_mr,
+};
 use super::fast_quant::T1_GGUF_MIN_M;
 use super::params::{
     ATTN_DECODE_MAX_TQ, GDN_FUSED_MAX_T, T1_GEMM_MIN_M,
@@ -180,6 +183,111 @@ fn t1_dense_mv_kc_mr_dispatch_boundaries_locked() {
                 _ => p.b_off = delta,
             }
             assert_eq!(decode_matvec_mr(&p, Dtype::F32, Dtype::F32), None, "field={field} val={delta}");
+        }
+    }
+}
+
+fn nc_params(batch: u32, m: u32, n: u32, k: u32) -> MatmulParams {
+    MatmulParams {
+        m,
+        n,
+        k,
+        batch,
+        a_bs: i64::from(m) * i64::from(k),
+        a_rs: i64::from(k),
+        a_cs: 1,
+        a_off: 0,
+        b_bs: i64::from(k) * i64::from(n),
+        b_rs: i64::from(n),
+        b_cs: 1,
+        b_off: 0,
+    }
+}
+
+#[test]
+fn t1_dense_mv_nc_mixed_w16_and_nc64_dispatch_boundaries_locked() {
+    assert_eq!(MV_NC_64_MAX_TGS128, 160);
+
+    // GLM-4.7-Flash MLA W_uv (20*ceil(256/128)=40 < 160 -> 80 TGs) and W_uk (20*ceil(512/128)=80 < 160 -> 160 TGs).
+    let w_uv = nc_params(20, 1, 256, 512);
+    let w_uk = nc_params(20, 1, 512, 192);
+    for (a_dt, b_dt, out_dt, want_tag) in [
+        (Dtype::F32, Dtype::F32, Dtype::F32, "f32"),
+        (Dtype::F16, Dtype::F16, Dtype::F16, "f16"),
+        (Dtype::F16, Dtype::F16, Dtype::F32, "f16_f32"),
+        (Dtype::BF16, Dtype::BF16, Dtype::BF16, "bf16"),
+        (Dtype::BF16, Dtype::BF16, Dtype::F32, "bf16_f32"),
+        (Dtype::F32, Dtype::F16, Dtype::F32, "f32_w16"),
+        (Dtype::F32, Dtype::BF16, Dtype::F32, "f32_wbf16"),
+    ] {
+        assert_eq!(decode_matvec(&w_uv, a_dt, b_dt, out_dt), Some((DecodeMvKind::Nc64, want_tag)), "w_uv {a_dt:?}x{b_dt:?}->{out_dt:?}");
+        assert_eq!(decode_matvec(&w_uk, a_dt, b_dt, out_dt), Some((DecodeMvKind::Nc64, want_tag)), "w_uk {a_dt:?}x{b_dt:?}->{out_dt:?}");
+    }
+
+    // Exact boundary around `ceil(N / 128) * batch < 160`:
+    //   20 * ceil(896/128) = 140 -> Nc64; 20 * ceil(1020/128) = 160 -> Nc128; 20 * ceil(1024/128) = 160 -> Nc128
+    //   39 * ceil(512/128) = 156 -> Nc64; 40 * ceil(512/128) = 160 -> Nc128
+    //   1 * ceil(20352/128) = 159 -> Nc64; 1 * ceil(20480/128) = 160 -> Nc128
+    for (batch, n, want) in [
+        (20u32, 896u32, DecodeMvKind::Nc64),
+        (20, 1020, DecodeMvKind::Nc128),
+        (20, 1024, DecodeMvKind::Nc128),
+        (39, 512, DecodeMvKind::Nc64),
+        (40, 512, DecodeMvKind::Nc128),
+        (1, 20352, DecodeMvKind::Nc64),
+        (1, 20480, DecodeMvKind::Nc128),
+    ] {
+        let p = nc_params(batch, 1, n, 128);
+        assert_eq!(decode_matvec(&p, Dtype::F32, Dtype::F16, Dtype::F32), Some((want, "f32_w16")), "b={batch} n={n}");
+        assert_eq!(decode_matvec(&p, Dtype::F32, Dtype::BF16, Dtype::F32), Some((want, "f32_wbf16")), "b={batch} n={n}");
+        assert_eq!(decode_matvec(&p, Dtype::F32, Dtype::F32, Dtype::F32), Some((want, "f32")), "b={batch} n={n}");
+    }
+
+    // Disallowed dtype combinations -> None.
+    for (a_dt, b_dt, out_dt) in [
+        (Dtype::F16, Dtype::F32, Dtype::F32),
+        (Dtype::BF16, Dtype::F32, Dtype::F32),
+        (Dtype::F32, Dtype::F16, Dtype::F16),
+        (Dtype::F32, Dtype::BF16, Dtype::BF16),
+        (Dtype::F16, Dtype::BF16, Dtype::F32),
+        (Dtype::BF16, Dtype::F16, Dtype::F32),
+        (Dtype::F32, Dtype::U32, Dtype::F32),
+        (Dtype::U32, Dtype::U32, Dtype::U32),
+    ] {
+        assert_eq!(decode_matvec(&w_uk, a_dt, b_dt, out_dt), None, "{a_dt:?}x{b_dt:?}->{out_dt:?}");
+    }
+
+    // K-contiguous B: same-dtype eligible for Kc, mixed F32 x F16/BF16 must reject (None).
+    let kc = kc_params(1, 1, 64, 2048);
+    assert_eq!(decode_matvec(&kc, Dtype::F32, Dtype::F32, Dtype::F32), Some((DecodeMvKind::Kc, "f32")));
+    assert_eq!(decode_matvec(&kc, Dtype::F32, Dtype::F16, Dtype::F32), None);
+    assert_eq!(decode_matvec(&kc, Dtype::F32, Dtype::BF16, Dtype::F32), None);
+
+    // Non-1 M, zero dims, non-multiple-of-4 N, a_cs != 1, and unaligned/negative strides or offsets.
+    for m in [0u32, 2, 4, 8, 32] {
+        assert_eq!(decode_matvec(&nc_params(20, m, 512, 192), Dtype::F32, Dtype::F16, Dtype::F32), None, "m={m}");
+    }
+    assert_eq!(decode_matvec(&nc_params(20, 1, 0, 192), Dtype::F32, Dtype::F16, Dtype::F32), None);
+    assert_eq!(decode_matvec(&nc_params(20, 1, 512, 0), Dtype::F32, Dtype::F16, Dtype::F32), None);
+    assert_eq!(decode_matvec(&nc_params(0, 1, 512, 192), Dtype::F32, Dtype::F16, Dtype::F32), None);
+    for n in [1u32, 2, 3, 254, 510] {
+        assert_eq!(decode_matvec(&nc_params(20, 1, n, 192), Dtype::F32, Dtype::F16, Dtype::F32), None, "n={n}");
+    }
+    let mut bad = w_uk;
+    bad.a_cs = 2;
+    assert_eq!(decode_matvec(&bad, Dtype::F32, Dtype::F16, Dtype::F32), None);
+
+    for delta in [2i64, -4i64] {
+        for field in 0..5 {
+            let mut p = w_uk;
+            match field {
+                0 => p.a_bs = delta,
+                1 => p.a_off = delta,
+                2 => p.b_bs = delta,
+                3 => p.b_rs = delta,
+                _ => p.b_off = delta,
+            }
+            assert_eq!(decode_matvec(&p, Dtype::F32, Dtype::F16, Dtype::F32), None, "field={field} val={delta}");
         }
     }
 }
