@@ -118,6 +118,28 @@ impl DropoutCtx {
     pub(crate) fn is_none(self) -> bool {
         self.0.is_none()
     }
+
+    #[cfg(test)]
+    pub(crate) fn bits_eq(self, other: Self) -> bool {
+        match (self.0, other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.adapter_id == b.adapter_id
+                    && a.step == b.step
+                    && a.micro_batch == b.micro_batch
+                    && a.pass == b.pass
+                    && a.seed == b.seed
+                    && match (a.params, b.params) {
+                        (None, None) => true,
+                        (Some((a0, a1)), Some((b0, b1))) => {
+                            a0.to_bits() == b0.to_bits() && a1.to_bits() == b1.to_bits()
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
 }
 
 /// RAII guard returned by [`DropoutCtx::restore`].

@@ -78,6 +78,11 @@ pub(crate) fn is_tracing() -> bool {
     CUSTOM_STACK.with(|s| !s.borrow().is_empty())
 }
 
+#[cfg(test)]
+pub(crate) fn active_custom_vjp_count() -> usize {
+    CUSTOM_STACK.with(|s| s.borrow().last().map_or(0, HashMap::len))
+}
+
 /// Register a checkpointed custom reverse-mode VJP rule for `out` over `inputs` during the active
 /// `vjp` / `value_and_grad` trace (no-op during ordinary forward evaluation outside autodiff).
 pub(crate) fn register_custom_vjp(

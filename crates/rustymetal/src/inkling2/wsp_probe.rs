@@ -182,6 +182,39 @@ pub fn with_probe_guard_for_test<R>(
     Ok(f())
 }
 
+#[cfg(test)]
+pub(crate) fn with_test_probe_slots<R>(
+    model: &LlamaModel,
+    tokens: &[u32],
+    query_positions: &[usize],
+    target: WspProbeTarget,
+    f: impl FnOnce() -> Result<R>,
+) -> Result<(R, Vec<bool>)> {
+    let Some(ink) = &model.inkling2 else {
+        return Err(Error::Unsupported("inkling2 wsp probe requires an Inkling 2 model".into()));
+    };
+    let n_slots = ink.config.cache_slots();
+    let n_phys = ink.layers.len();
+    let (num_experts, top_k) = model.moe_geometry();
+    let select = QuerySelect::Contiguous { lo: 0, hi: query_positions.len().min(tokens.len()) };
+    let guard = ProbeStepGuard::install(ActiveProbe {
+        mode: ProbeMode::Full,
+        target,
+        seq_len: tokens.len(),
+        n_slots,
+        n_phys,
+        num_experts,
+        top_k,
+        query_positions: query_positions.to_vec(),
+        select,
+        current_slot: None,
+        slots: (0..n_slots).map(|_| SlotTaps::default()).collect(),
+    })?;
+    let out = f()?;
+    let st = guard.take_state()?;
+    Ok((out, st.slots.into_iter().map(|s| s.seen).collect()))
+}
+
 /// Panic-safe RAII guard for one Inkling 2 WSP probe forward step.
 pub(crate) struct ProbeStepGuard {
     armed: bool,

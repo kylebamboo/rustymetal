@@ -1,3 +1,6 @@
+#[path = "forward_t4_tests.rs"]
+mod t4_tests;
+
 use super::*;
 use crate::Device;
 use crate::inkling2::{Inkling2Controller, Inkling2LoopConfig, Inkling2Moe, ShortConvWeight};
@@ -306,9 +309,55 @@ fn forward_hidden_mutant(model: &LlamaModel, tokens: &[u32], mutant: Mutant) -> 
             };
 
             match mutant {
-                Mutant::ForceDropoutPassZero if pass > 0 => {
-                    let _zero_pg = crate::lora::dropout_pass_guard(0);
-                    cur = run_layer(model, ink, cfg, il, ip, &cur, &mut blocks, msgs_opt.as_ref(), ll_idx, &tau, &mut state, true)?;
+                Mutant::ForceDropoutPassZero if pass > 0 && !ip.is_multiple_of(cfg.attn_res_block_size) => {
+                    // Preserve the real `pass` during primal forward; force `pass = 0` ONLY
+                    // inside mutant replay after `DropoutCtx::restore()` so primal-loss bits
+                    // remain identical to `ck = 0` while gradients drift from mismatched masks.
+                    let layer = &ink.layers[ip];
+                    let ll = ll_idx.and_then(|idx| ink.loop_layers.get(idx));
+                    let ffn_inp = run_layer_attn(
+                        model, ink, cfg, layer, il, ip, b, t, d, dt, Some(&cur), None, None, &blocks, msgs_opt.as_ref(), ll, &tau, None,
+                    )?
+                    .ffn_inp;
+                    let mut ins = vec![cur.clone()];
+                    let blo = ins.len();
+                    ins.extend(blocks.iter().cloned());
+                    let bhi = ins.len();
+                    let midx = msgs_opt.as_ref().map(|m| { let i = ins.len(); ins.push(m.clone()); i });
+                    if let Some(ad) = model.adapter.as_ref() {
+                        ins.extend(ad.inkling2_sublayer_leaves(ip, false));
+                    }
+                    let tau_c = tau.clone();
+                    crate::checkpoint::register_inkling2_chunk(model, "attn", ip, ins, &ffn_inp, move |snap, p| {
+                        let _zero_pg = crate::lora::dropout_pass_guard(0);
+                        let ic = snap.inkling2.as_deref().ok_or_else(|| Error::Internal("lost".into()))?;
+                        let llc = ll_idx.and_then(|idx| ic.loop_layers.get(idx));
+                        Ok(run_layer_attn(
+                            snap, ic, &ic.config, &ic.layers[ip], il, ip, b, t, d, dt,
+                            Some(&p[0]), None, None, &p[blo..bhi], midx.map(|i| &p[i]), llc, &tau_c, None,
+                        )?.ffn_inp)
+                    })?;
+                    let (cur_next, _) = run_layer_ffn(
+                        model, ink, cfg, layer, il, ip, b, t, d, dt, &ffn_inp, &blocks, msgs_opt.as_ref(), ll, None,
+                    )?;
+                    let mut fins = vec![ffn_inp];
+                    let fblo = fins.len();
+                    fins.extend(blocks.iter().cloned());
+                    let fbhi = fins.len();
+                    let fmidx = msgs_opt.as_ref().map(|m| { let i = fins.len(); fins.push(m.clone()); i });
+                    if let Some(ad) = model.adapter.as_ref() {
+                        fins.extend(ad.inkling2_sublayer_leaves(ip, true));
+                    }
+                    crate::checkpoint::register_inkling2_chunk(model, "ffn", ip, fins, &cur_next, move |snap, p| {
+                        let _zero_pg = crate::lora::dropout_pass_guard(0);
+                        let ic = snap.inkling2.as_deref().ok_or_else(|| Error::Internal("lost".into()))?;
+                        let llc = ll_idx.and_then(|idx| ic.loop_layers.get(idx));
+                        Ok(run_layer_ffn(
+                            snap, ic, &ic.config, &ic.layers[ip], il, ip, b, t, d, dt,
+                            &p[0], &p[fblo..fbhi], fmidx.map(|i| &p[i]), llc, None,
+                        )?.0)
+                    })?;
+                    cur = cur_next;
                 }
                 Mutant::OmitCoreAttnLeaf if pass == 0 && ip == lp.core_start + 1 => {
                     let layer = &ink.layers[ip];
@@ -434,13 +483,13 @@ fn inkling2_grad_checkpoint_t3_non_equivalent_mutants_drift() -> Result<()> {
     let tokens = [1u32, 5, 9, 13, 17, 21];
     let primals = m.adapter.as_ref().ok_or_else(|| Error::Internal("adapter".into()))?.params();
 
-    let eval_grads = |model: &LlamaModel, mutant: Option<Mutant>| -> Result<Vec<u32>> {
+    let eval_loss_and_grads = |model: &LlamaModel, mutant: Option<Mutant>| -> Result<(Vec<u32>, Vec<u32>)> {
         let _dg = model
             .adapter
             .as_ref()
             .ok_or_else(|| Error::Internal("adapter".into()))?
             .dropout_guard(0, 0)?;
-        let (_, gs) = crate::grad::value_and_grad(
+        let (loss, gs) = crate::grad::value_and_grad(
             |_| {
                 let h = match mutant {
                     None => {
@@ -454,208 +503,26 @@ fn inkling2_grad_checkpoint_t3_non_equivalent_mutants_drift() -> Result<()> {
             },
             &primals,
         )?;
-        grad_bits(&gs)
+        Ok((loss.to_bits()?, grad_bits(&gs)?))
     };
 
     m.checkpoint_every = 0;
-    let g_ck0 = eval_grads(&m, None)?;
+    let (l_ck0, g_ck0) = eval_loss_and_grads(&m, None)?;
     m.checkpoint_every = 1;
-    let g_ck1 = eval_grads(&m, None)?;
-    assert_eq!(g_ck1, g_ck0, "baseline ck=1 must match ck=0 at 0-ULP");
+    let (l_ck1, g_ck1) = eval_loss_and_grads(&m, None)?;
+    assert_eq!(l_ck1, l_ck0, "baseline ck=1 loss must match ck=0 at 0-ULP");
+    assert_eq!(g_ck1, g_ck0, "baseline ck=1 grads must match ck=0 at 0-ULP");
 
     for (label, mutant) in [
-        ("force_dropout_pass_zero", Mutant::ForceDropoutPassZero),
+        ("force_dropout_pass_zero_replay_only", Mutant::ForceDropoutPassZero),
         ("omit_msgs_bank_inputs", Mutant::OmitMsgsBankInputs),
         ("omit_core_attn_leaf", Mutant::OmitCoreAttnLeaf),
         ("overwrite_core_leaf_last_pass_only", Mutant::OverwriteCoreLeafLastPassOnly),
         ("whole_run_layer_chunk", Mutant::WholeRunLayerChunk),
     ] {
-        let g_mut = eval_grads(&m, Some(mutant))?;
-        assert_ne!(g_mut, g_ck0, "T3 mutant `{label}` must produce measurable bit drift vs ck=0");
+        let (l_mut, g_mut) = eval_loss_and_grads(&m, Some(mutant))?;
+        assert_eq!(l_mut, l_ck0, "T3 mutant `{label}` must preserve identical primal-loss bits vs ck=0");
+        assert_ne!(g_mut, g_ck0, "T3 mutant `{label}` must produce measurable gradient bit drift vs ck=0");
     }
-    Ok(())
-}
-
-/// T4 (unit): Fail-closed safety guards (duplicate `ptr_id()`, out-of-bounds `ip`, lost
-/// `inkling2` extra on replay), mid-forward & mid-replay `Err` + `panic` unwind cleanup
-/// (`!grad::is_tracing()`, `DropoutCtx::snapshot().is_none()`), and `estimate_memory_for`
-/// on Inkling-2-Mini geometry at `T = 10,009` (`ck=0 > 40 GiB` -> `ck=1 < 12 GiB`).
-#[test]
-fn inkling2_grad_checkpoint_t4_safety_guards_unwind_and_mini_estimate() -> Result<()> {
-    let mut m = build_synth_loop_model(Device::Cpu, 8, 2, 6)?;
-    m.checkpoint_every = 1;
-    let x = Array::from_slice(&[1.0f32; 4], &[1, 4], Device::Cpu)?;
-    let y = x.try_binary(&x, BinaryOp::Add)?;
-
-    // 1. Duplicate `ptr_id()` guard hits exact pinned `Error::Internal`.
-    let err_dup = crate::checkpoint::register_inkling2_chunk(
-        &m,
-        "attn",
-        0,
-        vec![x.clone(), x.clone()],
-        &y,
-        |_, p| Ok(p[0].clone()),
-    )
-    .err()
-    .ok_or_else(|| Error::Internal("expected duplicate input error".into()))?;
-    match err_dup {
-        Error::Internal(msg) => assert_eq!(msg, "checkpoint: duplicate input node in Inkling 2 chunk (attn, ip=0)"),
-        other => panic!("expected pinned duplicate Internal error, got {other:?}"),
-    }
-
-    // 2. Out-of-bounds `ip` guard hits exact pinned `Error::Internal`.
-    let err_oob = crate::checkpoint::register_inkling2_chunk(
-        &m,
-        "ffn",
-        99,
-        vec![x.clone()],
-        &y,
-        |_, p| Ok(p[0].clone()),
-    )
-    .err()
-    .ok_or_else(|| Error::Internal("expected bounds error".into()))?;
-    match err_oob {
-        Error::Internal(msg) => assert_eq!(msg, "checkpoint: invalid Inkling 2 chunk layer ip=99 for 8 physical layers"),
-        other => panic!("expected pinned bounds Internal error, got {other:?}"),
-    }
-
-    // 3. Missing `inkling2` extra on replay hits exact pinned `Error::Internal`.
-    let mut m_no_ink = m.replay_snapshot()?;
-    m_no_ink.inkling2 = None;
-    let err_lost = crate::grad::value_and_grad(
-        |p| {
-            let out = p[0].try_binary(&p[0], BinaryOp::Add)?;
-            crate::checkpoint::register_inkling2_chunk(&m_no_ink, "attn", 0, vec![p[0].clone()], &out, |snap, _| {
-                let _ = snap
-                    .inkling2
-                    .as_deref()
-                    .ok_or_else(|| Error::Internal("checkpoint replay lost Inkling 2 extra".into()))?;
-                unreachable!()
-            })?;
-            out.try_sum(-1)?.try_sum(-1)
-        },
-        std::slice::from_ref(&x),
-    )
-    .err()
-    .ok_or_else(|| Error::Internal("expected lost extra error".into()))?;
-    match err_lost {
-        Error::Internal(msg) => assert_eq!(msg, "checkpoint replay lost Inkling 2 extra"),
-        other => panic!("expected pinned lost-extra Internal error, got {other:?}"),
-    }
-
-    // 4. Mid-replay `Err` unwind leaves `!grad::is_tracing()` and `DropoutCtx` cleared.
-    {
-        let _dg = m.adapter.as_ref().ok_or_else(|| Error::Internal("ad".into()))?.dropout_guard(0, 0)?;
-        let _pg = crate::lora::dropout_pass_guard(2);
-        let res = crate::grad::value_and_grad(
-            |p| {
-                let out = p[0].try_binary(&p[0], BinaryOp::Add)?;
-                crate::checkpoint::register_inkling2_chunk(&m, "attn", 0, vec![p[0].clone()], &out, |_, _| {
-                    Err(Error::Internal("injected mid-replay err".into()))
-                })?;
-                out.try_sum(-1)?.try_sum(-1)
-            },
-            std::slice::from_ref(&x),
-        );
-        assert!(res.is_err());
-        assert!(!crate::grad::is_tracing(), "mid-replay Err left grad::is_tracing() set");
-    }
-    assert!(DropoutCtx::snapshot().is_none(), "ACTIVE_DROPOUT leaked after mid-replay Err");
-
-    // 5. Mid-replay panic unwind leaves `!grad::is_tracing()` and `DropoutCtx` cleared.
-    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _dg = m.adapter.as_ref().map(|a| a.dropout_guard(0, 0));
-        let _pg = crate::lora::dropout_pass_guard(2);
-        let _ = crate::grad::value_and_grad(
-            |p| {
-                let out = p[0].try_binary(&p[0], BinaryOp::Add)?;
-                crate::checkpoint::register_inkling2_chunk(&m, "ffn", 1, vec![p[0].clone()], &out, |_, _| {
-                    panic!("injected mid-replay panic");
-                })?;
-                out.try_sum(-1)?.try_sum(-1)
-            },
-            std::slice::from_ref(&x),
-        );
-    }));
-    assert!(panicked.is_err());
-    assert!(!crate::grad::is_tracing(), "mid-replay panic left grad::is_tracing() set");
-    assert!(DropoutCtx::snapshot().is_none(), "ACTIVE_DROPOUT leaked after mid-replay panic");
-
-    // 6. `estimate_memory_for` at Inkling-2-Mini geometry (`T = 10,009`, 24L -> 48 slots,
-    //    `D=2304`, `H=24`, `H_kv=8`, `D_h=128`, `I=1152`, `ext=1024`, `blk=6`, BF16):
-    //    `ck=0` (`> 40 GiB`) -> `ck=1` (`< 12 GiB`) monotonically, and `ck=2 == ck=1`.
-    let mut mini = build_synth_loop_model(Device::Cpu, 1, 0, 0)?;
-    mini.adapter = None;
-    mini.embed = Embedding(
-        Linear::Dense {
-            w: Array::scalar(0.0, Device::Cpu)?.try_astype(Dtype::BF16)?.try_reshape(&[1, 1])?,
-            bias: None,
-        },
-        false,
-    );
-    mini.config.hidden_size = 2304;
-    mini.config.num_layers = 24;
-    mini.config.num_heads = 24;
-    mini.config.num_kv_heads = 8;
-    mini.config.head_dim = 128;
-    mini.config.intermediate_size = 1152;
-    mini.config.vocab_size = 201_024;
-    if let Some(mc) = &mut mini.config.moe {
-        mc.num_experts = 128;
-        mc.num_experts_per_tok = 8;
-        mc.moe_intermediate_size = 1152;
-    }
-    mini.config.layer_attn = Some(vec![
-        LayerAttnLayout {
-            head_dim: 128,
-            num_kv_heads: 8,
-            has_k_proj: true,
-            has_v_proj: true,
-            has_attn_gate: true,
-            intermediate_size: None,
-        };
-        24
-    ]);
-    let mut is_swa_mini = vec![true; 24];
-    for &g in &[5usize, 11, 17, 23] {
-        is_swa_mini[g] = false;
-    }
-    if let Some(ink_m) = mini.inkling2.as_deref_mut() {
-        ink_m.config.is_swa = is_swa_mini;
-        ink_m.config.sliding_window = 1024;
-        ink_m.config.relative_extent = 1024;
-        ink_m.config.attn_res_block_size = 6;
-        ink_m.config.loop_cfg = Some(Inkling2LoopConfig {
-            core_start: 6,
-            core_end: 18,
-            num_passes: 3,
-            gate_rank: 64,
-        });
-        assert_eq!(ink_m.config.cache_slots(), 48);
-    }
-    let shape_10k = TrainShape { seq_len: 10_009, batch: 1, is_dpo: false };
-    let lcfg = LoraConfig::default();
-    let est0 = estimate_memory_for(&mini, &lcfg, 0, shape_10k)?;
-    let est1 = estimate_memory_for(&mini, &lcfg, 1, shape_10k)?;
-    let est2 = estimate_memory_for(&mini, &lcfg, 2, shape_10k)?;
-    let gib = 1u64 << 30;
-    assert!(
-        est0.activation_bytes > 40 * gib,
-        "Inkling-2-Mini ck=0 activation_bytes ({:.2} GiB) must exceed 40 GiB at T=10,009",
-        est0.activation_bytes as f64 / gib as f64
-    );
-    assert!(
-        est1.activation_bytes < 12 * gib,
-        "Inkling-2-Mini ck=1 activation_bytes ({:.2} GiB) must be < 12 GiB at T=10,009",
-        est1.activation_bytes as f64 / gib as f64
-    );
-    assert_eq!(est2.activation_bytes, est1.activation_bytes, "ck>=1 clamps to sub-layer granularity");
-
-    // All-SWA model uses bounded `sliding_window + 256` VJP scratch instead of full `T`.
-    if let Some(ink_m) = mini.inkling2.as_deref_mut() {
-        ink_m.config.is_swa.fill(true);
-    }
-    let est1_swa = estimate_memory_for(&mini, &lcfg, 1, shape_10k)?;
-    assert!(est1_swa.activation_bytes < est1.activation_bytes, "all-SWA VJP scratch should be smaller than global");
     Ok(())
 }

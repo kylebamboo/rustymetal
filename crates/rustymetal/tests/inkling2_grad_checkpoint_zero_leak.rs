@@ -10,9 +10,12 @@ use tmp_path::TmpPath;
 use rustymetal::alloc::{cached_bytes, clear_cache, live_bytes, owned_bytes};
 use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+use rustymetal::inkling2::register_inkling2_chunk_for_test;
 use rustymetal::lora::{Batch, LoraAdapter, LoraConfig, LoraTrainer, batch_loss, completion_mask};
-use rustymetal::{Device, Error};
+use rustymetal::{BinaryOp, Device, Error};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn synth_vals(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
@@ -186,9 +189,18 @@ fn inkling2_grad_checkpoint_gpu_zero_leak_and_unwind() {
         let st = tr.step_batch(&mut m, &batch).unwrap();
         assert!(st.loss.is_finite());
 
-        // 2. Mid-forward `Err` unwind (padded token id >= vocab_size_unpadded).
-        let bad_batch = Batch::single(&[2u32, 11, 60, 7], &[false, false, true, true]).unwrap();
-        assert!(matches!(tr.step_batch(&mut m, &bad_batch), Err(Error::InvalidArgument(_))));
+        // 2. Genuine mid-forward `Err` unwind AFTER real GPU chunks are registered:
+        //    truncate `layers` to 3 (while `loop_cfg.core_end == 4`) so layers 0..3 register 6 GPU
+        //    checkpoint chunks in `CUSTOM_STACK`, then `ip = 3` hits the pinned bounds error.
+        let saved_tail = m.inkling2.as_mut().unwrap().layers.split_off(3);
+        let mid_err = tr.step_batch(&mut m, &batch).unwrap_err();
+        match mid_err {
+            Error::Internal(msg) => {
+                assert_eq!(msg, "checkpoint: invalid Inkling 2 chunk layer ip=3 for 3 physical layers");
+            }
+            other => panic!("expected mid-forward bounds Internal error, got {other:?}"),
+        }
+        m.inkling2.as_mut().unwrap().layers.extend(saved_tail);
 
         // 3. Mid-forward panic unwind inside `grad::value_and_grad` after building checkpointed graph.
         let primals = m.adapter.as_ref().unwrap().params();
@@ -203,7 +215,69 @@ fn inkling2_grad_checkpoint_gpu_zero_leak_and_unwind() {
         }));
         assert!(panicked.is_err());
 
-        // 4. Subsequent normal step still succeeds cleanly after Err + panic unwind.
+        // 4. Mid-replay `Err` unwind on GPU in BOTH traversal orders:
+        //    (a) `fault_out + l1`: all 26+ real GPU Inkling 2 chunks replay first into `grads`,
+        //        then `fault_out`'s replay allocates a GPU temp and returns `Err`.
+        //    (b) `l1 + fault_out`: `fault_out`'s replay returns `Err` while all 26+ real GPU
+        //        Inkling 2 chunks remain pending in `custom`.
+        for fault_after_real_replays in [true, false] {
+            let replayed = Arc::new(AtomicUsize::new(0));
+            let r_cnt = Arc::clone(&replayed);
+            let res = rustymetal::grad::value_and_grad(
+                |ps| {
+                    let l1 = batch_loss(&m, &batch)?;
+                    let fault_out = ps[0].try_binary(&ps[0], BinaryOp::Add)?.try_sum(-1)?.try_sum(-1)?;
+                    let rc = Arc::clone(&r_cnt);
+                    register_inkling2_chunk_for_test(&m, "attn", 0, vec![ps[0].clone()], &fault_out, move |_, p| {
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        let _gpu_tmp = p[0].try_binary(&p[0], BinaryOp::Mul)?;
+                        Err(Error::Internal("injected gpu replay err".into()))
+                    })?;
+                    if fault_after_real_replays {
+                        fault_out.try_binary(&l1, BinaryOp::Add)
+                    } else {
+                        l1.try_binary(&fault_out, BinaryOp::Add)
+                    }
+                },
+                &primals,
+            );
+            assert!(
+                matches!(&res, Err(Error::Internal(msg)) if msg == "injected gpu replay err"),
+                "expected injected GPU replay Err, got {res:?}"
+            );
+            assert_eq!(replayed.load(Ordering::SeqCst), 1, "GPU replay Err closure must execute");
+        }
+
+        // 5. Mid-replay `panic` unwind on GPU in BOTH traversal orders (after real GPU replays
+        //    and while real GPU chunks are pending in `custom`).
+        for fault_after_real_replays in [true, false] {
+            let replayed = Arc::new(AtomicUsize::new(0));
+            let r_cnt = Arc::clone(&replayed);
+            let panicked_replay = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = rustymetal::grad::value_and_grad(
+                    |ps| {
+                        let l1 = batch_loss(&m, &batch)?;
+                        let fault_out = ps[0].try_binary(&ps[0], BinaryOp::Add)?.try_sum(-1)?.try_sum(-1)?;
+                        let rc = Arc::clone(&r_cnt);
+                        register_inkling2_chunk_for_test(&m, "ffn", 1, vec![ps[0].clone()], &fault_out, move |_, p| {
+                            rc.fetch_add(1, Ordering::SeqCst);
+                            let _gpu_tmp = p[0].try_binary(&p[0], BinaryOp::Mul)?;
+                            panic!("injected gpu replay panic");
+                        })?;
+                        if fault_after_real_replays {
+                            fault_out.try_binary(&l1, BinaryOp::Add)
+                        } else {
+                            l1.try_binary(&fault_out, BinaryOp::Add)
+                        }
+                    },
+                    &primals,
+                );
+            }));
+            assert!(panicked_replay.is_err());
+            assert_eq!(replayed.load(Ordering::SeqCst), 1, "GPU replay panic closure must execute");
+        }
+
+        // 6. Subsequent normal step still succeeds cleanly after Err + panic unwinds.
         let st2 = tr.step_batch(&mut m, &batch).unwrap();
         assert!(st2.loss.is_finite());
     }

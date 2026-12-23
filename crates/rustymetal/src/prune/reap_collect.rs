@@ -735,3 +735,15 @@ pub fn collect_reap_path(
     write_atomic_bytes(output_path, &json_bytes, &canonical_inputs)?;
     Ok(artifact)
 }
+
+#[cfg(test)]
+pub(crate) fn with_test_session<R>(model: &LlamaModel, f: impl FnOnce() -> Result<R>) -> Result<(R, Vec<Option<ReapBlock>>)> {
+    let geom = inspect_loaded_model(model)?;
+    let blocks = geom.block_is_moe.iter().map(|&m| m.then(|| ReapBlock::new_zeroed(geom.expert_count))).collect();
+    let g = SessionGuard::install(ActiveSession {
+        expert_count: geom.expert_count, token_weight: TokenWeight::None, is_inkling2_loop: geom.is_inkling2_loop,
+        chunk_token_offset: 0, current_block: None, inkling2_pre_norm: None, qwen4_res_hc: None, glm5_streams: None,
+        blocks, scratch_w: Vec::new(), scratch_y: Vec::new(), scratch_scale: Vec::new(), scratch_aux: Vec::new(), scratch_u16: Vec::new(),
+    });
+    Ok((f()?, g.take_blocks()?))
+}
