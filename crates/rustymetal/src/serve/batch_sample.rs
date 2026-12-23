@@ -5,6 +5,7 @@
 //! on an already-evaluated `logits` row. Running them concurrently via [`std::thread::scope`]
 //! reduces `B = 4` CPU sampling/verification wall time by ~3–3.5× with bit-identical output.
 
+use super::metrics::ServeMetrics;
 use super::radix::{ActiveJob, EngineSlot, emit_verified_token, flush_pending_mtp, sample_one};
 use crate::grammar::VocabByteTrie;
 use crate::random::{Key, SamplingParams};
@@ -14,6 +15,7 @@ use crate::{Array, Device, Error, Result};
 pub(super) fn sample_for_slot(
     tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
     slot: &EngineSlot, act: &mut ActiveJob, pre_sampled: Option<u32>,
+    metrics: Option<&ServeMetrics>,
 ) -> Result<Option<u32>> {
     if let Some(t) = act.pending_token.take() {
         return Ok(Some(t));
@@ -30,7 +32,7 @@ pub(super) fn sample_for_slot(
         let g_arg = act.grammar_session.as_mut().zip(vocab_trie);
         sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx, &mut act.job.ext)?
     };
-    if emit_verified_token(tok, stop_ids, vocab_trie, act.job.prompt_tokens.len(), act, s)? {
+    if emit_verified_token(tok, stop_ids, vocab_trie, act.job.prompt_tokens.len(), act, s, metrics)? {
         flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
         return Ok(None);
     }
@@ -161,6 +163,7 @@ pub(super) struct MtpVerifyOutcome {
 }
 
 /// Verify `draft[0..draft_len]` for a single MTP slot against its pre-sliced `draft_rows`.
+#[allow(clippy::too_many_arguments)]
 fn verify_one_mtp_slot(
     tok: &Tokenizer,
     stop_ids: &[u32],
@@ -169,6 +172,7 @@ fn verify_one_mtp_slot(
     sampled_tok: u32,
     draft: &[u32],
     draft_rows: &[Array],
+    metrics: Option<&ServeMetrics>,
 ) -> Result<MtpVerifyOutcome> {
     slot.cached_tokens.push(sampled_tok);
     let mut step_accepted = 0usize;
@@ -188,7 +192,7 @@ fn verify_one_mtp_slot(
             row, &act_ref.job.params, &mut act_ref.sampler, g_step, act_ref.job.seed, act_ref.completion_tokens,
             &mut act_ref.job.ext,
         )?;
-        let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act_ref, v_tok)?;
+        let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act_ref, v_tok, metrics)?;
         if v_tok == d_tok {
             step_accepted += 1;
         }
@@ -222,13 +226,14 @@ pub(super) fn verify_mtp_slots(
     vocab_trie: Option<&VocabByteTrie>,
     slots: &mut [EngineSlot],
     items: &[(usize, u32, &[u32], Vec<Array>)],
+    metrics: Option<&ServeMetrics>,
 ) -> Vec<Result<MtpVerifyOutcome>> {
     if items.is_empty() {
         return Vec::new();
     }
     if items.len() == 1 {
         let (slot_idx, sampled_tok, draft, ref rows) = items[0];
-        return vec![verify_one_mtp_slot(tok, stop_ids, vocab_trie, &mut slots[slot_idx], sampled_tok, draft, rows)];
+        return vec![verify_one_mtp_slot(tok, stop_ids, vocab_trie, &mut slots[slot_idx], sampled_tok, draft, rows, metrics)];
     }
 
     let mut slot_refs: Vec<&mut EngineSlot> = Vec::with_capacity(items.len());
@@ -256,7 +261,7 @@ pub(super) fn verify_mtp_slots(
             slot_refs.into_iter().zip(items.iter()).zip(outcomes.iter_mut())
         {
             s.spawn(move || {
-                *out = Some(verify_one_mtp_slot(tok, stop_ids, vocab_trie, slot, sampled_tok, draft, rows));
+                *out = Some(verify_one_mtp_slot(tok, stop_ids, vocab_trie, slot, sampled_tok, draft, rows, metrics));
             });
         }
     });

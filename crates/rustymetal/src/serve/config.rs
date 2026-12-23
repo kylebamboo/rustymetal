@@ -1,6 +1,6 @@
 //! Zero-crate JSON configuration loader (`--models-config models.json`) for the multi-model router.
 
-use super::batch_prefill::ServeProfile;
+use super::profile::ServeProfile;
 use super::router::{ModelEntryConfig, RouterConfig};
 use super::{LoraSpec, ServeConfig};
 use crate::json::{self, Json};

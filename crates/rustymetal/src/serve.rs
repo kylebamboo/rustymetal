@@ -10,10 +10,11 @@
 
 pub mod anthropic;
 mod batch_prefill;
-pub use batch_prefill::ServeProfile;
 mod batch_profile;
 mod batch_sample;
 mod batch_step;
+pub mod profile;
+pub use profile::{CoopChunkPolicy, ServeProfile, ServeProfilePolicy};
 pub mod chat;
 pub mod config;
 pub use config::{
@@ -333,6 +334,7 @@ pub fn serve_with_listener_spec(
     sched.set_embeddings_only(cfg.embeddings_only);
     sched.set_default_embed_pooling(resolve_causal_default_pooling(cfg.default_pooling, model.pooling_type)?);
     sched.set_kv_quant(kv_cfg.quant);
+    sched.set_profile(cfg.profile);
     sched.metrics.set_enabled(cfg.metrics);
     media::attach_front(&sched, model, tok)?;
     if !cfg.lora.is_empty() {

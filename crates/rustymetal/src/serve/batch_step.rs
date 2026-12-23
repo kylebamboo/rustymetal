@@ -107,7 +107,7 @@ fn run_decode_chunk(
                         );
                     }
                     act.mtp_stats.forced_tokens += 1;
-                    if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok)? {
+                    if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok, Some(&sched.metrics))? {
                         finished = true;
                         break;
                     }
@@ -162,6 +162,9 @@ fn run_decode_chunk(
             prefill: None,
         });
     }
+    let (pb_tokens, pb_tile_capped) = piggyback
+        .as_ref()
+        .map_or((0usize, false), |pb| (pb.tokens.len(), pb.tile_capped));
     if let Some(pb) = piggyback {
         let base_len = slots[pb.idx].cache.len();
         plans.push(ChunkSlotPlan {
@@ -204,7 +207,8 @@ fn run_decode_chunk(
         }
     }
     // 2b. Draft-model / n-gram drafts for plain 1-token decode slots (`serve/spec.rs`).
-    if allow_spec_lookup && mtp_head.is_none() && spec.batched_enabled() {
+    // Suppressed on piggyback ticks so `active_decode_rows` stays exact for tile-slack sizing.
+    if pb_tokens == 0 && allow_spec_lookup && mtp_head.is_none() && spec.batched_enabled() {
         let pos: Vec<usize> = (0..plans.len())
             .filter(|&i| plans[i].prefill.is_none() && plans[i].tokens.len() == 1 && !plans[i].mtp_anchor_committed)
             .collect();
@@ -221,6 +225,9 @@ fn run_decode_chunk(
     }
     prof.mark_draft();
     sched.metrics.inc_decode();
+    if pb_tokens > 0 {
+        sched.metrics.record_piggyback(pb_tokens as u64, pb_tile_capped);
+    }
     // 3. Execute ONE ragged multi-token batched forward pass (`forward_batch_tokens_selected`) + ONE `eval`.
     let any_spec = plans.iter().any(|p| p.draft_len > 0);
     let plan_indices: Vec<usize> = plans.iter().map(|p| p.idx).collect();
@@ -298,7 +305,7 @@ fn run_decode_chunk(
         }
     }
     let mut mtp_outcomes: Vec<Option<Result<super::batch_sample::MtpVerifyOutcome>>> =
-        super::batch_sample::verify_mtp_slots(tok, stop_ids, vocab_trie, slots, &mtp_verify_items)
+        super::batch_sample::verify_mtp_slots(tok, stop_ids, vocab_trie, slots, &mtp_verify_items, Some(&sched.metrics))
             .into_iter()
             .map(Some)
             .collect();
@@ -465,7 +472,7 @@ fn run_decode_chunk(
         }
     }
     prof.mark_verify();
-    prof.finish(plans.len(), m_tot);
+    prof.finish(plans.len(), m_tot, pb_tokens);
     Ok(())
 }
 
@@ -475,10 +482,10 @@ fn run_decode_chunk(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn step_ready_decode_batch(
     model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32], vocab_trie: Option<&VocabByteTrie>,
-    kv_cfg: KvCacheConfig, step_prefill_chunk: usize, allow_prefix_reuse: bool,
-    allow_spec_lookup: bool, allow_piggyback: bool, ring_cfg: RewindRingConfig, mtp_draft_k: usize,
-    mtp_draft_p_min: f32, spec: &SpecCtx<'_>, radix: &mut RadixPrefixCache, sched: &SharedScheduler,
-    clock: &mut u64, slots: &mut [EngineSlot],
+    kv_cfg: KvCacheConfig, chunk_policy: super::profile::CoopChunkPolicy, pending_queue: usize,
+    allow_prefix_reuse: bool, allow_spec_lookup: bool, allow_piggyback: bool,
+    ring_cfg: RewindRingConfig, mtp_draft_k: usize, mtp_draft_p_min: f32, spec: &SpecCtx<'_>,
+    radix: &mut RadixPrefixCache, sched: &SharedScheduler, clock: &mut u64, slots: &mut [EngineSlot],
 ) -> (Vec<usize>, bool) {
     // 1. Cancellation pass across all active slots (unified SSE cancel cleanup).
     for slot in slots.iter_mut() {
@@ -510,7 +517,7 @@ pub(super) fn step_ready_decode_batch(
             }
             None => pre_sampled[idx],
         };
-        let sampled = match sample_for_slot(tok, stop_ids, vocab_trie, &slots[idx], &mut act, pre_tok) {
+        let sampled = match sample_for_slot(tok, stop_ids, vocab_trie, &slots[idx], &mut act, pre_tok, Some(&sched.metrics)) {
             Ok(None) => {
                 complete_slot(slots, idx, &act, radix, sched, allow_prefix_reuse, ring_cfg, clock);
                 continue;
@@ -558,8 +565,25 @@ pub(super) fn step_ready_decode_batch(
     // 3. Piggyback at most 1 prefill slot onto the decode batch (true continuous batching);
     //    single-slot or unsupported models fall back to `step_slot`.
     let piggyback = if allow_piggyback && !ready_decode.is_empty() && model.supports_batch_decode() {
+        let take = ready_decode.len().min(MAX_DECODE_BATCH - 1);
+        let active_decode_rows: usize = ready_decode[..take]
+            .iter()
+            .map(|r| 1 + r.forced_run.len())
+            .sum();
+        let any_active_stream_decode = ready_decode
+            .iter()
+            .any(|r| slots[r.idx].active.as_ref().is_some_and(|a| a.job.stream));
         super::batch_prefill::select_piggyback_prefill(
-            model, step_prefill_chunk, allow_prefix_reuse, radix, *clock, slots, &mut fallback_slots,
+            model,
+            chunk_policy,
+            pending_queue,
+            active_decode_rows,
+            any_active_stream_decode,
+            allow_prefix_reuse,
+            radix,
+            *clock,
+            slots,
+            &mut fallback_slots,
         )
     } else {
         None
@@ -585,8 +609,10 @@ pub(super) fn step_ready_decode_batch(
         let (first, rest) = decode_slice.split_at(take);
         decode_slice = rest;
         prof.mark_sample();
+        // Suppress speculative drafting (`allow_spec_lookup = false`, `mtp_draft_k = 0`) on
+        // piggyback ticks so `active_decode_rows` stays exact for Pillar 3 tile-slack sizing.
         if let Err(e) = run_decode_chunk(
-            model, tok, stop_ids, vocab_trie, mtp_head, allow_prefix_reuse, allow_spec_lookup,
+            model, tok, stop_ids, vocab_trie, mtp_head, allow_prefix_reuse, false,
             ring_cfg, 0, mtp_draft_p_min, spec, radix, sched, clock, slots, first, Some(pb), &mut prof,
         ) {
             for idx in first.iter().map(|i| i.idx).chain(std::iter::once(pb_idx)) {

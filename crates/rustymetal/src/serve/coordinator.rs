@@ -14,7 +14,7 @@
 //! Every per-model GPU step is wrapped in `catch_unwind` so a panic or fatal error isolates
 //! only that model (`ModelState::Unhealthy`) while all other models keep serving.
 
-use super::batch_prefill::CoopChunkPolicy;
+use super::profile::{CoopChunkPolicy, ServeProfilePolicy};
 use super::chat::default_stop_token_ids;
 use super::engine::SharedScheduler;
 use super::engine::tick::{
@@ -38,6 +38,7 @@ const IDLE_WAIT: Duration = Duration::from_millis(25);
 struct RuntimeStatic {
     kv_cfg: KvCacheConfig,
     chunk_policy: CoopChunkPolicy,
+    profile_policy: ServeProfilePolicy,
     stop_ids: Vec<u32>,
     default_breakers: DryBreakers,
     allow_prefix_reuse: bool,
@@ -70,7 +71,7 @@ impl ModelRuntime {
         } else {
             bundle.model.effective_mtp_draft_k(cfg.serve.mtp_draft_k)
         };
-        let chunk_policy = CoopChunkPolicy::for_model(
+        let (chunk_policy, profile_policy) = CoopChunkPolicy::for_model(
             &bundle.model,
             bundle.sched.num_slots,
             bundle.sched.ctx_size,
@@ -85,12 +86,7 @@ impl ModelRuntime {
             && !matches!(bundle.model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. });
         // Nemotron-H keeps no per-step recurrent snapshots: no rewinding speculative verify
         let allow_spec_lookup = allow_prefix_reuse && bundle.model.nemotron_h.is_none();
-        let is_recurrent_model = bundle.model.config.hybrid.is_some()
-            || bundle.model.qwen4.is_some()
-            || bundle.model.inkling2.is_some()
-            || bundle.model.glm5.is_some()
-            || bundle.model.nemotron_h.is_some()
-            || bundle.model.nemochonk.is_some();
+        let is_recurrent_model = profile_policy.is_recurrent_model;
         let (rw_slots, rw_mib) = bundle.sched.rewind_options();
         let rewind_ring = super::radix::RewindRingConfig::for_model(
             rw_slots, rw_mib, allow_prefix_reuse, &bundle.model, &kv_cfg,
@@ -98,6 +94,7 @@ impl ModelRuntime {
         let meta = RuntimeStatic {
             kv_cfg,
             chunk_policy,
+            profile_policy,
             stop_ids,
             default_breakers,
             allow_prefix_reuse,
@@ -137,6 +134,7 @@ fn build_ctx<'a>(
         sched,
         kv_cfg: meta.kv_cfg,
         chunk_policy: meta.chunk_policy,
+        profile_policy: meta.profile_policy,
         stop_ids: meta.stop_ids.clone(),
         default_breakers: meta.default_breakers.clone(),
         allow_prefix_reuse: meta.allow_prefix_reuse,

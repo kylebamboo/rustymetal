@@ -226,6 +226,8 @@ pub struct SharedScheduler {
     default_embed_pooling: std::sync::OnceLock<crate::embed::EmbedPooling>,
     /// Resolved KV quantisation label reported by `GET /props` (`"none"`, `"q8"`, `"q4"`, `"tq4"`, `"tq-k8v4"`).
     kv_quant: std::sync::OnceLock<String>,
+    /// Configured serving profile reported by `GET /props`.
+    profile: std::sync::OnceLock<super::profile::ServeProfile>,
 }
 
 /// What request threads need for image input: the store (decode, hash, token grid, handles),
@@ -283,6 +285,7 @@ impl SharedScheduler {
             embeddings_only: AtomicBool::new(false),
             default_embed_pooling: std::sync::OnceLock::new(),
             kv_quant: std::sync::OnceLock::new(),
+            profile: std::sync::OnceLock::new(),
         })
     }
 
@@ -317,6 +320,19 @@ impl SharedScheduler {
     /// Resolved KV quantisation mode string reported in `GET /props` (`"none"` when unset).
     pub(crate) fn kv_quant(&self) -> &str {
         self.kv_quant.get().map_or("none", String::as_str)
+    }
+
+    /// Record the configured serving profile for `GET /props` (first call wins).
+    pub(crate) fn set_profile(&self, p: super::profile::ServeProfile) {
+        let _ = self.profile.set(p);
+    }
+
+    /// Configured serving profile reported in `GET /props` (`ServeProfile::Auto` when unset).
+    pub(crate) fn profile(&self) -> super::profile::ServeProfile {
+        self.profile
+            .get()
+            .copied()
+            .unwrap_or(super::profile::ServeProfile::Auto)
     }
 
     /// Enable image input (first call wins).

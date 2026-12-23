@@ -556,6 +556,7 @@ pub(super) fn propose_prompt_lookup(
 pub(super) fn single_slot_step(
     spec: &SpecCtx<'_>, model: &LlamaModel, tok: &Tokenizer, stop_ids: &[u32],
     vocab_trie: Option<&VocabByteTrie>, is_moe: bool, slot: &mut EngineSlot, act: &mut ActiveJob, sampled: u32,
+    metrics: Option<&super::metrics::ServeMetrics>,
 ) -> Result<Option<bool>> {
     let (src, draft) = if let Some(dm) = spec.draft {
         let k = spec.k_max(slot, act, SpecSource::DraftModel);
@@ -597,7 +598,7 @@ pub(super) fn single_slot_step(
         let row = all_logits.try_slice(0, i, i + 1)?;
         let g_step = act.grammar_session.as_mut().zip(vocab_trie);
         let v_tok = sample_one(&row, &act.job.params, &mut act.sampler, g_step, act.job.seed, act.completion_tokens, &mut act.job.ext)?;
-        let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok)?;
+        let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok, metrics)?;
         if done || v_tok != d_tok {
             spec.record(act, src, draft.len(), i + usize::from(v_tok == d_tok));
             let keep = base_len + 1 + i;

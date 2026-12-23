@@ -7,7 +7,7 @@ use crate::grammar::VocabByteTrie;
 use crate::kvcache::{KvCache, KvCacheConfig};
 use crate::nn::LlamaModel;
 use crate::random::{DryBreakers, default_dry_breakers, dry_breakers_from_tokenizer};
-use crate::serve::batch_prefill::{CoopChunkPolicy, ServeProfile};
+use crate::serve::profile::{CoopChunkPolicy, ServeProfile, ServeProfilePolicy};
 use crate::serve::chat::default_stop_token_ids;
 use crate::serve::embed::{EmbedJob, RerankJob};
 use crate::serve::spec::{SlotDraftState, SpecConfig, SpecCtx};
@@ -27,6 +27,7 @@ pub(in crate::serve) struct EngineCtx<'a> {
     pub(in crate::serve) sched: &'a Arc<SharedScheduler>,
     pub(in crate::serve) kv_cfg: KvCacheConfig,
     pub(in crate::serve) chunk_policy: CoopChunkPolicy,
+    pub(in crate::serve) profile_policy: ServeProfilePolicy,
     pub(in crate::serve) stop_ids: Vec<u32>,
     pub(in crate::serve) default_breakers: DryBreakers,
     pub(in crate::serve) allow_prefix_reuse: bool,
@@ -111,7 +112,7 @@ impl<'a> EngineCtx<'a> {
         coop_prefill_chunk: Option<usize>, mtp_draft_k: usize, mtp_draft_p_min: f32, mtp_min_accept: f32,
     ) -> Result<Self> {
         let prefill_chunk = prefill_chunk.max(1);
-        let chunk_policy = CoopChunkPolicy::for_model(
+        let (chunk_policy, profile_policy) = CoopChunkPolicy::for_model(
             model, sched.num_slots, sched.ctx_size, kv_cfg, prefill_chunk, profile, coop_prefill_chunk,
         );
         eprintln!(
@@ -126,13 +127,7 @@ impl<'a> EngineCtx<'a> {
         let allow_prefix_reuse = kv_cfg.window.is_none()
             && !matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. });
         let allow_spec_lookup = allow_prefix_reuse && model.nemotron_h.is_none();
-        let is_recurrent_model =
-            model.config.hybrid.is_some()
-                || model.qwen4.is_some()
-                || model.inkling2.is_some()
-                || model.glm5.is_some()
-                || model.nemotron_h.is_some()
-                || model.nemochonk.is_some();
+        let is_recurrent_model = profile_policy.is_recurrent_model;
         let (rw_slots, rw_mib) = sched.rewind_options();
         let rewind_ring = RewindRingConfig::for_model(rw_slots, rw_mib, allow_prefix_reuse, model, &kv_cfg);
         Ok(EngineCtx {
@@ -141,6 +136,7 @@ impl<'a> EngineCtx<'a> {
             sched,
             kv_cfg,
             chunk_policy,
+            profile_policy,
             stop_ids,
             default_breakers,
             allow_prefix_reuse,
@@ -179,7 +175,17 @@ impl EngineState {
             .then(|| model.mtp_head())
             .flatten();
         let use_mtp = mtp_head.is_some();
-        let mut radix = RadixPrefixCache::new(ctx.sched.num_slots);
+        let mut radix = RadixPrefixCache::new_with_limits(
+            ctx.sched.num_slots,
+            ctx.profile_policy.radix_cap,
+            ctx.profile_policy.radix_max_bytes,
+        );
+        if let Some(dfa_cap) = ctx.profile_policy.grammar_dfa_lru_cap {
+            crate::grammar::set_grammar_cache_cap(dfa_cap);
+        }
+        if ctx.profile_policy.prewarm_json_object_grammar {
+            let _ = crate::grammar::cached_compile_json_object_grammar();
+        }
         let pc = ctx.sched.persist();
         let disk = match &pc.cache_disk {
             Some(dir) if ctx.allow_prefix_reuse => {
@@ -337,7 +343,8 @@ fn step_slots(ctx: &EngineCtx<'_>, st: &mut EngineState) {
         &ctx.stop_ids,
         st.vocab_trie.as_ref(),
         ctx.kv_cfg,
-        step_prefill_chunk,
+        ctx.chunk_policy,
+        ctx.sched.pending_len(),
         ctx.allow_prefix_reuse,
         ctx.allow_spec_lookup,
         true,
@@ -623,7 +630,8 @@ pub(in crate::serve) fn step_decode_pass(
         &ctx.stop_ids,
         st.vocab_trie.as_ref(),
         ctx.kv_cfg,
-        step_prefill_chunk,
+        ctx.chunk_policy,
+        ctx.sched.pending_len(),
         ctx.allow_prefix_reuse,
         ctx.allow_spec_lookup,
         allow_piggyback,

@@ -15,7 +15,7 @@ pub(crate) type SharedMtpPrefix = Option<(MtpState, Option<Array>)>;
 /// Maximum shareable CoW prefix checkpoints retained across slots (bounded memory; evicted by LRU).
 const MAX_RADIX_ENTRIES: usize = 16;
 
-fn default_radix_max_bytes() -> usize {
+pub(in crate::serve) fn default_radix_max_bytes() -> usize {
     const MIN_CAP: usize = 128 << 20;
     const MAX_CAP: usize = 8 << 30;
     const FALLBACK: usize = 1 << 30;
@@ -53,8 +53,20 @@ pub(crate) struct RadixPrefixCache {
 
 impl RadixPrefixCache {
     pub(crate) fn new(num_slots: usize) -> Self {
-        let cap = (num_slots.max(1).saturating_mul(6)).clamp(6, MAX_RADIX_ENTRIES);
-        let max_bytes = default_radix_max_bytes();
+        Self::new_with_limits(num_slots, None, None)
+    }
+
+    pub(crate) fn new_with_limits(
+        num_slots: usize,
+        cap_override: Option<usize>,
+        max_bytes_override: Option<usize>,
+    ) -> Self {
+        let cap = if num_slots == 0 {
+            0
+        } else {
+            cap_override.unwrap_or_else(|| (num_slots.max(1).saturating_mul(6)).clamp(6, MAX_RADIX_ENTRIES))
+        };
+        let max_bytes = max_bytes_override.unwrap_or_else(default_radix_max_bytes);
         Self {
             entries: Vec::new(),
             recent_prompts: std::collections::VecDeque::new(),
@@ -63,6 +75,16 @@ impl RadixPrefixCache {
             total_bytes: 0,
             spill: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::serve) fn cap(&self) -> usize {
+        self.cap
+    }
+
+    #[cfg(test)]
+    pub(in crate::serve) fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     /// Record published entries for the disk prompt cache from now on.
@@ -100,7 +122,8 @@ impl RadixPrefixCache {
         if tokens.is_empty() || self.recent_prompts.iter().any(|p| *p == tokens) {
             return;
         }
-        if self.recent_prompts.len() >= MAX_RADIX_ENTRIES {
+        let recent_cap = self.cap.max(MAX_RADIX_ENTRIES);
+        if self.recent_prompts.len() >= recent_cap {
             self.recent_prompts.pop_front();
         }
         self.recent_prompts.push_back(tokens);

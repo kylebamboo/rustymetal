@@ -8,14 +8,33 @@ use crate::Result;
 use crate::json::Json;
 use crate::sha256::sha256;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const GRAMMAR_CACHE_CAP: usize = 64;
+const DEFAULT_GRAMMAR_CACHE_CAP: usize = 64;
+static GRAMMAR_CACHE_CAP: AtomicUsize = AtomicUsize::new(DEFAULT_GRAMMAR_CACHE_CAP);
 type CacheQueue = VecDeque<([u8; 32], Grammar)>;
 
 fn grammar_cache() -> &'static Mutex<CacheQueue> {
     static CACHE: OnceLock<Mutex<CacheQueue>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(GRAMMAR_CACHE_CAP)))
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(DEFAULT_GRAMMAR_CACHE_CAP)))
+}
+
+/// Set the process-wide grammar DFA LRU cap (`1..=64`), evicting tail entries immediately if needed.
+pub(crate) fn set_grammar_cache_cap(cap: usize) {
+    let cap = cap.clamp(1, DEFAULT_GRAMMAR_CACHE_CAP);
+    GRAMMAR_CACHE_CAP.store(cap, Ordering::Relaxed);
+    if let Ok(mut guard) = grammar_cache().lock() {
+        while guard.len() > cap {
+            guard.pop_back();
+        }
+    }
+}
+
+/// Current process-wide grammar DFA LRU cap.
+#[allow(dead_code)]
+pub(crate) fn grammar_cache_cap() -> usize {
+    GRAMMAR_CACHE_CAP.load(Ordering::Relaxed)
 }
 
 pub(super) fn get_or_compile(key: [u8; 32], build: impl FnOnce() -> Result<Grammar>) -> Result<Grammar> {
@@ -36,7 +55,8 @@ pub(super) fn get_or_compile(key: [u8; 32], build: impl FnOnce() -> Result<Gramm
             guard.push_front(existing);
             return Ok(g);
         }
-        if guard.len() >= GRAMMAR_CACHE_CAP {
+        let cap = GRAMMAR_CACHE_CAP.load(Ordering::Relaxed).max(1);
+        while guard.len() >= cap {
             guard.pop_back();
         }
         guard.push_front((key, compiled.clone()));

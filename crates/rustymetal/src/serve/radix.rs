@@ -95,6 +95,7 @@ pub(super) struct ActiveJob {
     pub(super) started_at: Instant,
     pub(super) prefill_done_at: Option<Instant>,
     pub(super) first_token_at: Option<Instant>,
+    pub(super) last_token_at: Option<Instant>,
     pub(super) pld_miss: bool,
     pub(super) mtp_stats: MtpRequestStats,
     pub(super) spec_stats: super::spec::SpecRequestStats,
@@ -324,6 +325,7 @@ pub(super) fn emit_verified_token(
     prompt_len: usize,
     act: &mut ActiveJob,
     sampled: u32,
+    metrics: Option<&super::metrics::ServeMetrics>,
 ) -> Result<bool> {
     act.sampler.accept(sampled);
     let unseen = act.grammar_session.as_ref().is_some_and(|gs| !gs.is_active());
@@ -334,8 +336,17 @@ pub(super) fn emit_verified_token(
     let lps = act.job.ext.take_for_emit(sampled, out.stopped_by_token);
     if !out.stopped_by_token {
         act.completion_tokens += 1;
+        let now = Instant::now();
         if act.first_token_at.is_none() {
-            act.first_token_at = Some(Instant::now());
+            act.first_token_at = Some(now);
+            act.last_token_at = Some(now);
+        } else {
+            if let Some(prev) = act.last_token_at
+                && let Some(m) = metrics
+            {
+                m.record_decode_itl(now.saturating_duration_since(prev));
+            }
+            act.last_token_at = Some(now);
         }
     }
     if !out.content_delta.is_empty() {
@@ -521,7 +532,7 @@ pub(super) fn step_slot(
             _ => None,
         };
         let s = sample_one(&logits, &act.job.params, &mut act.sampler, g_arg, act.job.seed, step_idx, &mut act.job.ext)?;
-        if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, s)? {
+        if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, s, Some(&sched.metrics))? {
             flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
             return Ok(true);
         }
@@ -551,7 +562,7 @@ pub(super) fn step_slot(
                     );
                 }
                 act.mtp_stats.forced_tokens += 1;
-                if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok)? {
+                if emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, ftok, Some(&sched.metrics))? {
                     flush_pending_mtp(slot.mtp_state.as_ref(), slot.mtp_last_hc.as_ref())?;
                     return Ok(true);
                 }
@@ -597,7 +608,7 @@ pub(super) fn step_slot(
     // Lossless `0-ULP` MTP speculative verification (Qwen4, DeepSeek2 / GLM, GLM-5).
     if allow_spec_lookup
         && let Some(done) = mtp_step::mtp_verify_step(
-            model, tok, stop_ids, vocab_trie, mtp_draft_k, mtp_draft_p_min, mtp_min_accept, mtp_head, rem_budget, slot, act, sampled,
+            model, tok, stop_ids, vocab_trie, mtp_draft_k, mtp_draft_p_min, mtp_min_accept, mtp_head, rem_budget, slot, act, sampled, Some(&sched.metrics),
         )?
     {
         return Ok(done);
@@ -609,7 +620,7 @@ pub(super) fn step_slot(
         let is_moe = model.config.moe.is_some();
         let n0 = slot.cached_tokens.len();
         if let Some(done) =
-            super::spec::single_slot_step(spec, model, tok, stop_ids, vocab_trie, is_moe, slot, act, sampled)?
+            super::spec::single_slot_step(spec, model, tok, stop_ids, vocab_trie, is_moe, slot, act, sampled, Some(&sched.metrics))?
         {
             mtp_step::sync_mtp_after_spec(model, mtp_head, slot, n0)?;
             return Ok(done);
@@ -654,3 +665,4 @@ pub(super) fn step_slot(
 
 mod cache;
 pub(crate) use cache::RadixPrefixCache;
+pub(in crate::serve) use cache::default_radix_max_bytes;

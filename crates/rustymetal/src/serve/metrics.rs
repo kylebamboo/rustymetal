@@ -30,6 +30,11 @@ pub struct ServeMetrics {
     rewind_ring_misses: AtomicU64,
     rewind_ring_evictions: AtomicU64,
     rewind_ring_bytes: AtomicU64,
+    piggyback_steps: AtomicU64,
+    piggyback_prefill_tokens: AtomicU64,
+    piggyback_tile_capped: AtomicU64,
+    decode_stalls_gt30ms: AtomicU64,
+    decode_stalls_gt50ms: AtomicU64,
 }
 
 /// Point-in-time telemetry snapshot for one model (used by `GET /v1/models` and `GET /metrics`).
@@ -64,6 +69,11 @@ pub struct ModelMetricsSnapshot {
     pub rewind_ring_misses: u64,
     pub rewind_ring_evictions: u64,
     pub rewind_ring_bytes: u64,
+    pub piggyback_steps: u64,
+    pub piggyback_prefill_tokens: u64,
+    pub piggyback_tile_capped: u64,
+    pub decode_stalls_gt30ms: u64,
+    pub decode_stalls_gt50ms: u64,
 }
 
 impl ServeMetrics {
@@ -123,6 +133,25 @@ impl ServeMetrics {
             Ordering::Relaxed,
         ) {
             cur = next;
+        }
+    }
+
+    /// Record a piggybacked prefill step (`tokens` prompt tokens; `tile_capped` if tile-slack truncated it).
+    pub(super) fn record_piggyback(&self, tokens: u64, tile_capped: bool) {
+        self.piggyback_steps.fetch_add(1, Ordering::Relaxed);
+        self.piggyback_prefill_tokens.fetch_add(tokens, Ordering::Relaxed);
+        if tile_capped {
+            self.piggyback_tile_capped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Record inter-token latency for a verified token after the first token (`> 30 ms` / `> 50 ms`).
+    pub(super) fn record_decode_itl(&self, itl: std::time::Duration) {
+        if itl > std::time::Duration::from_millis(30) {
+            self.decode_stalls_gt30ms.fetch_add(1, Ordering::Relaxed);
+            if itl > std::time::Duration::from_millis(50) {
+                self.decode_stalls_gt50ms.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -209,6 +238,11 @@ impl ServeMetrics {
             rewind_ring_misses: ld(&self.rewind_ring_misses),
             rewind_ring_evictions: ld(&self.rewind_ring_evictions),
             rewind_ring_bytes: ld(&self.rewind_ring_bytes),
+            piggyback_steps: ld(&self.piggyback_steps),
+            piggyback_prefill_tokens: ld(&self.piggyback_prefill_tokens),
+            piggyback_tile_capped: ld(&self.piggyback_tile_capped),
+            decode_stalls_gt30ms: ld(&self.decode_stalls_gt30ms),
+            decode_stalls_gt50ms: ld(&self.decode_stalls_gt50ms),
         }
     }
 }
@@ -274,11 +308,31 @@ fn render(sched: &SharedScheduler) -> String {
          rustymetal:rewind_ring_evictions_total {}\n\
          # HELP rustymetal:rewind_ring_bytes Live pageable host bytes held by turn-boundary rewind rings.\n\
          # TYPE rustymetal:rewind_ring_bytes gauge\n\
-         rustymetal:rewind_ring_bytes {}",
+         rustymetal:rewind_ring_bytes {}\n\
+         # HELP rustymetal:piggyback_steps_total Number of batched decode steps carrying a piggybacked prefill chunk.\n\
+         # TYPE rustymetal:piggyback_steps_total counter\n\
+         rustymetal:piggyback_steps_total {}\n\
+         # HELP rustymetal:piggyback_prefill_tokens_total Total prompt tokens evaluated via piggybacked prefill chunks.\n\
+         # TYPE rustymetal:piggyback_prefill_tokens_total counter\n\
+         rustymetal:piggyback_prefill_tokens_total {}\n\
+         # HELP rustymetal:piggyback_tile_capped_total Piggybacked prefill chunks shortened by tile-slack capping.\n\
+         # TYPE rustymetal:piggyback_tile_capped_total counter\n\
+         rustymetal:piggyback_tile_capped_total {}\n\
+         # HELP rustymetal:decode_stalls_gt30ms_total Verified post-TTFT decode token intervals exceeding 30 ms.\n\
+         # TYPE rustymetal:decode_stalls_gt30ms_total counter\n\
+         rustymetal:decode_stalls_gt30ms_total {}\n\
+         # HELP rustymetal:decode_stalls_gt50ms_total Verified post-TTFT decode token intervals exceeding 50 ms.\n\
+         # TYPE rustymetal:decode_stalls_gt50ms_total counter\n\
+         rustymetal:decode_stalls_gt50ms_total {}",
         ld(&m.rewind_ring_hits),
         ld(&m.rewind_ring_misses),
         ld(&m.rewind_ring_evictions),
         ld(&m.rewind_ring_bytes),
+        ld(&m.piggyback_steps),
+        ld(&m.piggyback_prefill_tokens),
+        ld(&m.piggyback_tile_capped),
+        ld(&m.decode_stalls_gt30ms),
+        ld(&m.decode_stalls_gt50ms),
     );
     out
 }
@@ -328,7 +382,7 @@ fn render_router_metrics(
          # TYPE rustymetal:router_memory_budget_bytes gauge\n\
          rustymetal:router_memory_budget_bytes {memory_budget_bytes}"
     );
-    let defs: [(&str, &str, &str); 18] = [
+    let defs: [(&str, &str, &str); 23] = [
         ("model_queue_depth", "gauge", "Pending requests queued for this model."),
         ("model_active_slots", "gauge", "Active processing slots for this model."),
         ("model_ttft_seconds_sum", "counter", "Cumulative time to first token in seconds."),
@@ -347,6 +401,11 @@ fn render_router_metrics(
         ("model_rewind_ring_misses_total", "counter", "Turn-boundary rewind ring misses and rejected restore fallbacks."),
         ("model_rewind_ring_evictions_total", "counter", "Turn-boundary rewind ring evictions."),
         ("model_rewind_ring_bytes", "gauge", "Live pageable host bytes held by turn-boundary rewind rings."),
+        ("model_piggyback_steps_total", "counter", "Number of batched decode steps carrying a piggybacked prefill chunk."),
+        ("model_piggyback_prefill_tokens_total", "counter", "Total prompt tokens evaluated via piggybacked prefill chunks."),
+        ("model_piggyback_tile_capped_total", "counter", "Piggybacked prefill chunks shortened by tile-slack capping."),
+        ("model_decode_stalls_gt30ms_total", "counter", "Verified post-TTFT decode token intervals exceeding 30 ms."),
+        ("model_decode_stalls_gt50ms_total", "counter", "Verified post-TTFT decode token intervals exceeding 50 ms."),
     ];
     let snaps: Vec<(String, ModelMetricsSnapshot, &'static str, bool, u64)> = models
         .iter()
@@ -377,6 +436,11 @@ fn render_router_metrics(
                 "model_rewind_ring_misses_total" => s.rewind_ring_misses.to_string(),
                 "model_rewind_ring_evictions_total" => s.rewind_ring_evictions.to_string(),
                 "model_rewind_ring_bytes" => s.rewind_ring_bytes.to_string(),
+                "model_piggyback_steps_total" => s.piggyback_steps.to_string(),
+                "model_piggyback_prefill_tokens_total" => s.piggyback_prefill_tokens.to_string(),
+                "model_piggyback_tile_capped_total" => s.piggyback_tile_capped.to_string(),
+                "model_decode_stalls_gt30ms_total" => s.decode_stalls_gt30ms.to_string(),
+                "model_decode_stalls_gt50ms_total" => s.decode_stalls_gt50ms.to_string(),
                 _ => "0".into(),
             };
             if name == "model_healthy" {
@@ -506,5 +570,146 @@ mod tests {
         assert!(router_body.contains("rustymetal:model_mtp_avg_accept_len{model=\"alpha\"} 3\n"), "{router_body}");
         assert!(router_body.contains("rustymetal:model_mtp_avg_accept_len{model=\"beta\"} 1.5\n"), "{router_body}");
         assert!(router_body.contains("rustymetal:model_mtp_avg_accept_len{model=\"idle\"} 0\n"), "{router_body}");
+    }
+
+    #[test]
+    fn last_token_at_excludes_ttft_and_records_decode_stalls_and_piggyback_series() {
+        use crate::gguf::{ArrayValue, Header, Value};
+        use crate::serve::chat::{ThoughtProtocol, TokenStreamDecoder};
+        use crate::serve::engine::GenerationJob;
+        use crate::serve::radix::{ActiveJob, emit_verified_token};
+        use crate::serve::tools::{ToolFamily, ToolStreamParser};
+        use crate::tokenizer::Tokenizer;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        // Minimal 4-token byte tokenizer (tok 0 = "a", tok 1 = "b", tok 2 = "c", tok 3 = eos).
+        let h = Header {
+            version: 3,
+            alignment: 32,
+            metadata: vec![
+                ("tokenizer.ggml.model".into(), Value::String("gpt2".into())),
+                ("tokenizer.ggml.pre".into(), Value::String("qwen2".into())),
+                (
+                    "tokenizer.ggml.tokens".into(),
+                    Value::Array(ArrayValue::String(vec![
+                        "a".into(),
+                        "b".into(),
+                        "c".into(),
+                        "<|endoftext|>".into(),
+                    ])),
+                ),
+                ("tokenizer.ggml.token_type".into(), Value::Array(ArrayValue::I32(vec![1, 1, 1, 3]))),
+                ("tokenizer.ggml.merges".into(), Value::Array(ArrayValue::String(vec![]))),
+                ("tokenizer.ggml.eos_token_id".into(), Value::U32(3)),
+            ],
+            tensors: vec![],
+            data_start: 32,
+        };
+        let tok = Tokenizer::from_gguf_header(&h).unwrap();
+        let sched = test_scheduler("desk");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let long_ago = Instant::now().checked_sub(Duration::from_millis(200)).unwrap_or_else(Instant::now);
+        let mut act = ActiveJob {
+            job: GenerationJob {
+                req_id: 1,
+                prompt_tokens: vec![0, 1],
+                system_prefix_len: 0,
+                history_calls: 0,
+                explicit_prefix_len: None,
+                cache_prompt: false,
+                stream: true,
+                protocol: ThoughtProtocol::XmlThink { prefilled_open: false },
+                split_reasoning: false,
+                max_new: 8,
+                params: Default::default(),
+                custom_dry_breakers: false,
+                seed: 0,
+                stop_strings: Vec::new(),
+                grammar: None,
+                tools: None,
+                ext: Default::default(),
+                lora: Default::default(),
+                media: Vec::new(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                tx,
+            },
+            reused_tokens: 0,
+            prefill_pos: 2,
+            sys_anchor_at: None,
+            shared_anchor_at: None,
+            body_anchor_at: None,
+            prompt_anchor_at: None,
+            next_logits: None,
+            pending_token: None,
+            sampler: crate::random::SamplerState::new(&Default::default(), Default::default(), &[]),
+            completion_tokens: 0,
+            decoder: TokenStreamDecoder::new(ThoughtProtocol::XmlThink { prefilled_open: false }, false, Vec::new()),
+            emitted_answer: String::new(),
+            grammar_session: None,
+            tool_parser: ToolStreamParser::new(false, ToolFamily::QwenJson, Vec::new(), 1),
+            call_opener: None,
+            enqueued_at: long_ago,
+            started_at: long_ago,
+            prefill_done_at: Some(Instant::now()),
+            first_token_at: None,
+            last_token_at: None,
+            pld_miss: false,
+            mtp_stats: Default::default(),
+            spec_stats: Default::default(),
+        };
+
+        // 1. First verified token initializes last_token_at == first_token_at and MUST NOT count 200ms TTFT as a stall.
+        assert!(!emit_verified_token(&tok, &[3], None, 2, &mut act, 0, Some(&sched.metrics)).unwrap());
+        assert!(act.first_token_at.is_some());
+        assert_eq!(act.last_token_at, act.first_token_at);
+        let snap1 = sched.metrics.snapshot(&sched);
+        assert_eq!((snap1.decode_stalls_gt30ms, snap1.decode_stalls_gt50ms), (0, 0));
+
+        // 2. Fast second token (10ms) -> still 0 stalls.
+        act.last_token_at = Instant::now().checked_sub(Duration::from_millis(10));
+        assert!(!emit_verified_token(&tok, &[3], None, 2, &mut act, 1, Some(&sched.metrics)).unwrap());
+        let snap2 = sched.metrics.snapshot(&sched);
+        assert_eq!((snap2.decode_stalls_gt30ms, snap2.decode_stalls_gt50ms), (0, 0));
+
+        // 3. 35ms ITL -> gt30ms increments only.
+        act.last_token_at = Instant::now().checked_sub(Duration::from_millis(35));
+        assert!(!emit_verified_token(&tok, &[3], None, 2, &mut act, 2, Some(&sched.metrics)).unwrap());
+        let snap3 = sched.metrics.snapshot(&sched);
+        assert_eq!((snap3.decode_stalls_gt30ms, snap3.decode_stalls_gt50ms), (1, 0));
+
+        // 4. 55ms ITL -> both gt30ms and gt50ms increment.
+        act.last_token_at = Instant::now().checked_sub(Duration::from_millis(55));
+        assert!(!emit_verified_token(&tok, &[3], None, 2, &mut act, 0, Some(&sched.metrics)).unwrap());
+        let snap4 = sched.metrics.snapshot(&sched);
+        assert_eq!((snap4.decode_stalls_gt30ms, snap4.decode_stalls_gt50ms), (2, 1));
+
+        // 5. Piggyback counters + Prometheus single-model & router series.
+        sched.metrics.record_piggyback(48, true);
+        sched.metrics.record_piggyback(20, false);
+        let single = render(&sched);
+        for want in [
+            "rustymetal:piggyback_steps_total 2\n",
+            "rustymetal:piggyback_prefill_tokens_total 68\n",
+            "rustymetal:piggyback_tile_capped_total 1\n",
+            "rustymetal:decode_stalls_gt30ms_total 2\n",
+            "rustymetal:decode_stalls_gt50ms_total 1\n",
+        ] {
+            assert!(single.contains(want), "missing {want:?} in:\n{single}");
+        }
+        let router = render_router_metrics(
+            512,
+            4096,
+            &[("desk".into(), Some(sched.as_ref()), "ready", true, 512)],
+        );
+        for want in [
+            "rustymetal:model_piggyback_steps_total{model=\"desk\"} 2\n",
+            "rustymetal:model_piggyback_prefill_tokens_total{model=\"desk\"} 68\n",
+            "rustymetal:model_piggyback_tile_capped_total{model=\"desk\"} 1\n",
+            "rustymetal:model_decode_stalls_gt30ms_total{model=\"desk\"} 2\n",
+            "rustymetal:model_decode_stalls_gt50ms_total{model=\"desk\"} 1\n",
+        ] {
+            assert!(router.contains(want), "missing {want:?} in:\n{router}");
+        }
     }
 }

@@ -39,13 +39,14 @@ impl BatchStepClock {
     pub(super) fn mark_build(&mut self) { self.build_us += self.lap(); }
     pub(super) fn mark_eval(&mut self) { self.eval_us += self.lap(); }
     pub(super) fn mark_verify(&mut self) { self.verify_us += self.lap(); }
-    pub(super) fn finish(&mut self, b: usize, m_tot: usize) {
+    pub(super) fn finish(&mut self, b: usize, m_tot: usize, piggyback_toks: usize) {
         if !self.on {
             return;
         }
         static STEPS: AtomicU64 = AtomicU64::new(0);
         static SUM_B: AtomicU64 = AtomicU64::new(0);
         static SUM_M: AtomicU64 = AtomicU64::new(0);
+        static SUM_PB: AtomicU64 = AtomicU64::new(0);
         static SUM_TOT: AtomicU64 = AtomicU64::new(0);
         static SUM_SAMP: AtomicU64 = AtomicU64::new(0);
         static SUM_DRAFT: AtomicU64 = AtomicU64::new(0);
@@ -57,6 +58,7 @@ impl BatchStepClock {
         let n = STEPS.fetch_add(1, Relaxed) + 1;
         let sb = SUM_B.fetch_add(b as u64, Relaxed) + b as u64;
         let sm = SUM_M.fetch_add(m_tot as u64, Relaxed) + m_tot as u64;
+        let spb = SUM_PB.fetch_add(piggyback_toks as u64, Relaxed) + piggyback_toks as u64;
         let st = SUM_TOT.fetch_add(tot, Relaxed) + tot;
         let ss = SUM_SAMP.fetch_add(self.sample_us, Relaxed) + self.sample_us;
         let sd = SUM_DRAFT.fetch_add(self.draft_us, Relaxed) + self.draft_us;
@@ -73,7 +75,7 @@ impl BatchStepClock {
         if n.is_multiple_of(100) {
             let f = n as f64 * 1000.0;
             eprintln!(
-                "[batch_profile n={n} avg_B={:.2} avg_M={:.2}] step={:.2}ms | sample={:.2}ms draft={:.2}ms build={:.2}ms eval={:.2}ms verify={:.2}ms",
+                "[batch_profile n={n} avg_B={:.2} avg_M={:.2} piggyback_toks={spb}] step={:.2}ms | sample={:.2}ms draft={:.2}ms build={:.2}ms eval={:.2}ms verify={:.2}ms",
                 sb as f64 / n as f64, sm as f64 / n as f64,
                 st as f64 / f, ss as f64 / f, sd as f64 / f, sbl as f64 / f, se as f64 / f, sv as f64 / f
             );
