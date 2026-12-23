@@ -59,6 +59,10 @@ and reference math only through `ops`.
   Shader failures carry the Metal compiler log. Operator sugar (`&a + &b`) panics like std operators do;
   every op has a `try_*` form.
 - **Reference arithmetic goes only through `reference::ops`.** Kernels mirror the same op sequence.
+- **Floating-point test comparisons** can use `reference::check` for max-error assertions. The
+  comparison helpers check equal lengths, finite inputs and finite differences before taking a
+  maximum. The policy hygiene tests flag unchecked float maximum reductions, silent early
+  exits for missing test fixtures, and hard-coded home-directory paths in Rust source.
 - **Explicit graph and devices:** `eval()` is explicit and devices are explicit, with no hidden
   default-device state.
 - **Gates:**

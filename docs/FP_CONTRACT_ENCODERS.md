@@ -47,6 +47,13 @@ Part of [FP_CONTRACT.md](FP_CONTRACT.md) and extends [FP_CONTRACT_BERT.md](FP_CO
 - **SentencePiece Unigram (`tokenizer::unigram`):** Decodes HF `Precompiled` double-array trie `precompiled_charsmap`, applies `WhitespaceSplit` + `Metaspace` (spaces become `▁` first, then one `▁` is prepended only if the piece does not already start with one), and runs exact `f64` Viterbi DP (`UNK_PENALTY = 10.0`; the unknown candidate covers a character whenever no single-character piece does, even if longer pieces start there; consecutive `unk_id` fusion, optional `<0xXX>` byte fallback).
 - **GGUF `"t5"` vocabularies (`tokenizer::unigram_gguf`, T5 / XLM-R GGUFs):** the GGUF reference's UGM tokenizer: control / unknown / user-defined tokens split out first; each fragment normalised by the `tokenizer.ggml.precompiled_charsmap` with `add_space_prefix` (default off) and `remove_extra_whitespaces`; Viterbi over normal, user-defined (score `0`) and unused tokens with the unknown score `min(normal scores) - 10`. No BOS by default, EOS (`1`) appended unless `add_eos_token = false`.
 
+Both Unigram normalizers accept precompiled character-map matches only at UTF-8 character
+boundaries. A match must consume at least one byte. With no valid replacement, scanning advances
+by one UTF-8 scalar. The GGUF path tries nonempty user-defined tokens before the character map.
+GGUF `tokenizer.ggml.scores` defaults to zero when absent. When present, it must supply one finite
+`f32` per vocabulary entry, including entries ineligible for Viterbi. A non-finite score is a format
+error naming the index.
+
 ## 7. Encoder HTTP server bounds (`serve::encoder`)
 
 - HTTP workers are `4 * --slots`, clamped to `8..=ingress::MAX_GENERATION_WORKERS` (`512`). The dual-lane ingress queues at most `4 * workers` accepted TCP connections; overflow is `503` `server_busy` (`too many concurrent HTTP connections`). When the encoder work lane is full the request gets `429` (`encoder request queue is full`). One model thread runs every forward.

@@ -9,7 +9,7 @@ models in one process: [SERVE_ROUTER.md](SERVE_ROUTER.md). KV persistence and co
 **`rustymetal serve`** (alias `server`; `examples/serve/main.rs`, `rustymetal::serve`) runs a zero-crate multi-slot OpenAI-, Anthropic-, Ollama-, & `llama-server`-compatible HTTP/SSE/NDJSON daemon sharing one `mmap`ed model in unified memory across `--slots N|auto` (`-np N`, default `2`; `auto` = min of RAM, split-K `32 / (1 + mtp_k)` and batch caps, logged at startup; up to `16` slots per batched decode pass with continuous piggyback prefill+decode) cooperative KV caches. A Gemma 4 PLE / KV-sharing model (`E4B` / `E2B`) requires `--slots 1` in this build (batched shared-KV decode is not supported yet; `--slots auto` resolves to 1, and an explicit `--slots > 1` is refused with `Error::Unsupported`). Features:
 
 - adaptive `--profile auto|interactive|batch` (default `auto`: architecture-aware MoE/dense floor, queue/saturation ramp, and startup memory-headroom cap) + `--coop-prefill-chunk N` override
-- default-on pure-Rust Jinja2 `tokenizer.chat_template` rendering (`--jinja` / `--no-jinja`, `--chat-template`, `--chat-template-file`, `--chat-template-kwargs`)
+- default-on pure-Rust Jinja2 subset for `tokenizer.chat_template` rendering (`--jinja` / `--no-jinja`, `--chat-template`, `--chat-template-file`, `--chat-template-kwargs`). See [Chat template limits](#chat-template-limits).
 - cross-slot Copy-on-Write Radix KV prefix caching (`system` messages, `"cache_control": {"type": "ephemeral"}`, `"cache_prefix_tokens": N`, `"cache_prompt": true|false`, and automatic LCP + hybrid retry anchors)
 - per-slot turn-boundary rewind ring for full-mode recurrent/hybrid caches (`--rewind-slots N`, `--rewind-budget-mib MIB`; [below](#kv-persistence--context-management), contract [fp-contract/kvcache.md](fp-contract/kvcache.md))
 - lossless Prompt-Lookup (`M <= 4`) and NextN/MTP (Qwen4 `blk.40`, DeepSeek2 / GLM-4.7 / GLM-5 `nextn` modules; `K = 3`, `--mtp[=K]` / `--no-mtp`) speculative verification
@@ -26,6 +26,17 @@ Other flags: `--host` (default `127.0.0.1`), `-p, --port` (`8080`; `0` = ephemer
 ```sh
 rustymetal serve --host 127.0.0.1 --port 8090 --slots 4 --ctx-size 32768 --prefill-chunk 2048 --profile auto --alias my-model model.gguf
 ```
+
+## Chat template limits
+
+The parser limits template block and expression nesting to 64. Rendering enforces a 32 MiB
+output limit, a 5,000,000-step budget, a macro recursion limit of 64 and an expression evaluation
+depth limit of 256. The engine caps `range()` at 262,144 items and checks the same size bound for
+list concatenation, tuple concatenation and list repetition. The `indent` filter caps the width
+or prefix at 1,024 spaces or bytes respectively, and `tojson` caps indentation at 1,024 spaces.
+[Evaluator](../crates/rustymetal/src/tokenizer/jinja/eval.rs),
+[value limits](../crates/rustymetal/src/tokenizer/jinja/value.rs),
+[filters](../crates/rustymetal/src/tokenizer/jinja/builtins.rs)
 
 ## Image input (`--mmproj`)
 
