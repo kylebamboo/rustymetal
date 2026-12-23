@@ -90,6 +90,12 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).
+- **Fast MoE `mm16` / fused `mm16_act` prefill (`moe_mm16_t1.metal`):** Bucketed T1 GGUF MoE prefill
+  (`use_fast_bucketed_moe` decode carve-out `rows >= 32 && (rows > 48 || rows * 4 >= E)`) stages activations
+  and GGUF weights in `half`, accumulates `f32` across ascending `BK=32` slices, evaluates fast SwiGLU/GeGLU
+  on the unrounded `f32` gate × `f32` up sums before a single narrowing vec4/scalar store, keeps `len < 4`
+  register-dot on `mm16`, and writes canonical OOB qNaN before weight loads:
+  [fp-contract/moe.md](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only).
 - **Measured quality (`Qwen3-8B Q4_K_M`, 1,020 tokens):** `|ΔPPL| = 0.00034`, full-vocab mean
   `KLD = 7.24e-7`, `100.000%` top-1 token match vs `--exact`, with `1.36×–1.56×` GPU prefill speedup.
 

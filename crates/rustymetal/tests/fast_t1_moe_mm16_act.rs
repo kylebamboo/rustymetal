@@ -257,6 +257,14 @@ fn t1_moe_gguf_mm16_and_mm16_act_bucket_lengths_tails_and_oob_qnan() {
     let idx_s: Vec<u32> = (0..t_s * slots_s).map(|i| ((i * 3 + 1) % e_s) as u32).collect();
     let ix_s = Array::from_indices(&idx_s, &[t_s, slots_s], Device::Gpu).unwrap();
     assert_eq!(
+        x_nc.try_fast_gather_gguf_matmul(&ix_s, &views[0]).unwrap().to_bits().unwrap(),
+        x_nc.try_fast_gather_gguf_matmul(&ix_s, &wg_sep).unwrap().to_bits().unwrap(),
+        "split [E, 2I, K] view must be 0-ULP identical to separate weights on standalone mm16"
+    );
+    let got_mm_nc = x_nc.try_fast_gather_gguf_matmul(&ix_s, &wg_sep).unwrap().to_vec().unwrap();
+    let want_mm_nc = x_nc.try_gather_gguf_matmul(&ix_s, &wg_sep).unwrap().to_vec().unwrap();
+    check_close(&got_mm_nc, &want_mm_nc, 3e-2, 2e-2, "mm16 non-contiguous x_cs != 1");
+    assert_eq!(
         x_nc.try_fast_gather_gguf_swiglu(&ix_s, &views[0], &views[1]).unwrap().to_bits().unwrap(),
         x_nc.try_fast_gather_gguf_swiglu(&ix_s, &wg_sep, &wu_sep).unwrap().to_bits().unwrap(),
         "split [E, 2I, K] view must be 0-ULP identical to separate weights on mm16_act"
@@ -264,6 +272,115 @@ fn t1_moe_gguf_mm16_and_mm16_act_bucket_lengths_tails_and_oob_qnan() {
     let got_nc = x_nc.try_fast_gather_gguf_swiglu(&ix_s, &wg_sep, &wu_sep).unwrap().to_vec().unwrap();
     let want_nc = x_nc.try_gather_gguf_swiglu(&ix_s, &wg_sep, &wu_sep).unwrap().to_vec().unwrap();
     check_close(&got_nc, &want_nc, 5e-2, 2e-2, "mm16_act non-contiguous x_cs != 1");
+}
+
+/// Valid-expert special values on `t1_moe_gguf_mm16` (both `len < 4` register-dot and `len >= 4`
+/// MMA) and `t1_moe_gguf_mm16_act` (SwiGLU & GeGLU), across vec4 (`N=64`) and scalar (`N=37`)
+/// epilogues: signed zero `-0.0`, `f32` subnormals (`1e-40`), `f16`-range small values, `NaN`
+/// propagation (never silenced by SwiGLU `g < -80.0f`), and `±Inf` behavior.
+#[test]
+fn t1_moe_gguf_mm16_and_mm16_act_valid_expert_special_values() {
+    let mut r = Rng::new(0x3a16_0003);
+    // E = 4, rows = 64 (T=16, slots=4 -> rows/E = 16 -> mm16 & mm16_act):
+    // expert 0 has 2 rows (`len < 4` fast path in mm16), experts 1..3 have 20..22 rows (`len >= 4`).
+    let (e, t, slots, k) = (4usize, 16usize, 4usize, 64usize);
+    let mut ids = vec![1u32; t * slots];
+    ids[0] = 0; // len < 4 (row 0: -0.0)
+    ids[1] = 0; // len < 4 (row 1: NaN)
+    for (i, id) in ids.iter_mut().enumerate().skip(2) {
+        *id = (1 + (i % 3)) as u32;
+    }
+    let idx = Array::from_indices(&ids, &[t, slots], Device::Gpu).unwrap();
+
+    // Positive non-zero weights so every column contributes cleanly to dot products.
+    for n in [64usize, 37usize] {
+        let wg_vals: Vec<f32> = (0..e * n * k).map(|_| r.uniform(0.15, 0.4)).collect();
+        let wu_vals: Vec<f32> = (0..e * n * k).map(|_| r.uniform(0.15, 0.4)).collect();
+        let wg = GgufWeight::from_blocks(
+            &rustymetal::gguf_quantize::encode(GgmlType::Q4_0, &wg_vals, k, 1, None).unwrap(),
+            GgufFormat::Q4_0,
+            &[e, n, k],
+            Device::Gpu,
+        )
+        .unwrap();
+        let wu = GgufWeight::from_blocks(
+            &rustymetal::gguf_quantize::encode(GgmlType::Q4_0, &wu_vals, k, 1, None).unwrap(),
+            GgufFormat::Q4_0,
+            &[e, n, k],
+            Device::Gpu,
+        )
+        .unwrap();
+
+        let mut xv = vec![0.125f32; t * slots * k];
+        // Row 0 (e=0, len<4) & Row 2 (e=1, len>=4): signed zero `-0.0`
+        for &row in &[0usize, 2] {
+            xv[row * k..(row + 1) * k].fill(-0.0f32);
+        }
+        // Row 1 (e=0, len<4) & Row 3 (e=1, len>=4): NaN in col 0
+        xv[k] = f32::NAN;
+        xv[3 * k] = f32::NAN;
+        // Row 4 (e=2, len>=4): f32 subnormal `1e-40` (underflows to 0.0h on half staging)
+        xv[4 * k..5 * k].fill(1e-40f32);
+        // Row 5 (e=3, len>=4): small f16-representable normal `2^-14`
+        xv[5 * k..6 * k].fill(f32::from_bits(0x3880_0000));
+        // Row 6 (e=1, len>=4): +Inf in col 0 (with positive weights -> g = +Inf, u = +Inf)
+        xv[6 * k] = f32::INFINITY;
+        // Row 7 (e=2, len>=4): -Inf in col 0 (with positive weights -> g = -Inf, u = -Inf)
+        xv[7 * k] = f32::NEG_INFINITY;
+
+        let x = Array::from_slice(&xv, &[t, slots, k], Device::Gpu).unwrap();
+        let y_mm = x.try_fast_gather_gguf_matmul(&idx, &wg).unwrap().to_vec().unwrap();
+        let y_swi = x.try_fast_gather_gguf_swiglu(&idx, &wg, &wu).unwrap().to_vec().unwrap();
+        let y_geg = x
+            .try_gather_gguf_geglu(&idx, &wg, &wu, MatmulImpl::Fast)
+            .unwrap()
+            .to_vec()
+            .unwrap();
+
+        for &row in &[0usize, 2] {
+            assert!(
+                y_mm[row * n..(row + 1) * n].iter().all(|&v| v == 0.0),
+                "N={n} row={row} (-0.0): mm16 must be finite zero"
+            );
+            assert!(
+                y_swi[row * n..(row + 1) * n].iter().all(|&v| v == 0.0),
+                "N={n} row={row} (-0.0): mm16_act SwiGLU must be finite zero"
+            );
+            assert!(
+                y_geg[row * n..(row + 1) * n].iter().all(|&v| v == 0.0),
+                "N={n} row={row} (-0.0): mm16_act GeGLU must be finite zero"
+            );
+        }
+        for &row in &[1usize, 3] {
+            assert!(
+                y_mm[row * n..(row + 1) * n].iter().all(|v| v.is_nan()),
+                "N={n} row={row} (NaN): mm16 must propagate NaN"
+            );
+            assert!(
+                y_swi[row * n..(row + 1) * n].iter().all(|v| v.is_nan()),
+                "N={n} row={row} (NaN): mm16_act SwiGLU must propagate NaN (not silenced by g < -80)"
+            );
+            assert!(
+                y_geg[row * n..(row + 1) * n].iter().all(|v| v.is_nan()),
+                "N={n} row={row} (NaN): mm16_act GeGLU must propagate NaN"
+            );
+        }
+        // Row 4 (`1e-40` f32 subnormal -> 0.0h on half staging): finite 0.0 on len>=4 mm16 & mm16_act
+        assert!(y_mm[4 * n..5 * n].iter().all(|&v| v == 0.0), "N={n} subnormal mm16 len>=4");
+        assert!(y_swi[4 * n..5 * n].iter().all(|&v| v == 0.0), "N={n} subnormal mm16_act SwiGLU");
+        assert!(y_geg[4 * n..5 * n].iter().all(|&v| v == 0.0), "N={n} subnormal mm16_act GeGLU");
+        // Row 5 (`2^-14`): finite and matches T2 Exact
+        let want_mm = x.try_gather_gguf_matmul(&idx, &wg).unwrap().to_vec().unwrap();
+        check_close(&y_mm[5 * n..6 * n], &want_mm[5 * n..6 * n], 1e-4, 2e-2, &format!("N={n} 2^-14 mm16"));
+        // Row 6 (+Inf) & Row 7 (-Inf): non-finite on mm16, +Inf SwiGLU, and ±Inf GeGLU
+        assert!(y_mm[6 * n..7 * n].iter().all(|v| !v.is_finite()), "N={n} +Inf mm16");
+        assert!(y_mm[7 * n..8 * n].iter().all(|v| !v.is_finite()), "N={n} -Inf mm16");
+        assert!(y_swi[6 * n..7 * n].iter().all(|v| !v.is_finite()), "N={n} +Inf mm16_act SwiGLU");
+        assert!(y_geg[6 * n..7 * n].iter().all(|v| !v.is_finite()), "N={n} +Inf mm16_act GeGLU");
+        assert!(y_geg[7 * n..8 * n].iter().all(|v| !v.is_finite()), "N={n} -Inf mm16_act GeGLU");
+        // Row 7 (-Inf gate * -Inf up): SwiGLU guard maps g=-Inf to act=0.0, 0.0 * (-Inf) = NaN (non-finite)
+        assert!(y_swi[7 * n..8 * n].iter().all(|v| v.is_nan()), "N={n} -Inf mm16_act SwiGLU 0*(-Inf)=NaN");
+    }
 }
 
 #[test]
@@ -318,8 +435,11 @@ fn t1_moe_gguf_mm16_act_lfm2_gemma4_and_glm4_qwen3_architectures() {
         let wg = encode_weight(&mut r, GgufFormat::Q4_0, GgmlType::Q4_0, e, im, d, 0.3);
         let wu = encode_weight(&mut r, GgufFormat::Q4_0, GgmlType::Q4_0, e, im, d, 0.3);
         let wd = encode_weight(&mut r, GgufFormat::Q4_0, GgmlType::Q4_0, e, d, im, 0.3);
-        // Distinct non-unit per-expert scales (some negative/large) to verify `down_exps_scale` is preserved.
-        let scale_vals: Vec<f32> = (0..e).map(|i| 0.5 + 0.17 * (i as f32)).collect();
+        // Distinct non-unit per-expert scales (including negative and large values) to verify `down_exps_scale` is preserved.
+        let scale_vals: Vec<f32> = (0..e)
+            .map(|i| if i % 3 == 0 { -(0.4 + 0.25 * (i as f32)) } else { 0.5 + 0.23 * (i as f32) })
+            .collect();
+        assert!(scale_vals.iter().any(|&s| s < 0.0) && scale_vals.iter().any(|&s| s > 2.0));
         let xv: Vec<f32> = (0..t * d).map(|_| r.uniform(-0.35, 0.35)).collect();
         let lv: Vec<f32> = (0..t * e).map(|_| r.uniform(-2.0, 2.0)).collect();
         let logits = Array::from_slice(&lv, &[t, e], Device::Gpu).unwrap();

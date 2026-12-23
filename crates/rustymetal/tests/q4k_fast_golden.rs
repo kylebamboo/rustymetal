@@ -5,8 +5,9 @@
 //! to the file's own byte order (docs/QUANT_LAYOUT.md); the three `F32` dense hashes and the
 //! `rows2`/`rows12` unbucketed MoE decode hashes reflect the 8-lanes/SB localized per-`sb`
 //! regrouped decode kernels (`gguf_q4k_t1.metal`, `moe_q4k_t1.metal`; `docs/fp-contract/fast_q4k.md`);
-//! the three `rows40` prefill gather hashes reflect fused `t1_moe_gguf_mm16_act` (`moe_mm16_t1.metal`,
-//! `prefill-s3a-moe-mm16-act`).
+//! the three `rows40` prefill gather hashes reflect the combined `t1_moe_gguf_mm16` +
+//! `t1_moe_gguf_mm16_act` schedule (`moe_mm16_t1.metal`, `prefill-s3a-moe-mm16-act`; each `rows40`
+//! entry hashes both `try_fast_gather_gguf_matmul` and `try_fast_gather_gguf_swiglu`).
 
 use reference::dtype::Dtype;
 use reference::rng::Rng;
