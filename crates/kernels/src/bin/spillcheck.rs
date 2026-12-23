@@ -179,14 +179,15 @@ fn is_decode_kernel(name: &str) -> bool {
 }
 
 /// T1 tiled GEMM host-name filter enabled by `--include-gemm` (`dense_matmul_t1.metal`,
-/// `gguf_mm_t1.metal`, `moe_mm_t1.metal`, and `moe_mm16_t1.metal`).
+/// `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `moe_mm_t1.metal`, and `moe_mm16_t1.metal`).
 fn is_gemm_kernel(name: &str) -> bool {
-    const GEMM_PREFIXES: [&str; 15] = [
+    const GEMM_PREFIXES: [&str; 16] = [
         "t1_dense_mm64_",
         "t1_dense_mm32_",
         "t1_dense_mm16_",
         "t1_dense_sk_reduce_",
         "t1_gguf_mm64_",
+        "t1_gguf_mm64_act_",
         "t1_gguf_mm32_",
         "t1_gguf_mm16_",
         "t1_gguf_sk_reduce_",
@@ -227,7 +228,7 @@ fn gemm_kernel_names() -> Vec<String> {
     }
     for fmt in GGUF_FORMATS {
         for dt in DTYPES {
-            for kind in ["mm64", "mm32", "mm16", "mm16_sk", "mm16_act"] {
+            for kind in ["mm64", "mm64_act", "mm32", "mm16", "mm16_sk", "mm16_act"] {
                 names.push(format!("t1_gguf_{kind}_{fmt}_{dt}"));
             }
         }
@@ -404,7 +405,8 @@ mod tests {
         assert_eq!(count("t1_dense_mm32_"), 5);
         assert_eq!(count("t1_dense_mm16_"), 8); // 5 mm16 + 3 mm16_sk
         assert_eq!(count("t1_dense_sk_reduce_"), 3);
-        assert_eq!(count("t1_gguf_mm64_"), 66);
+        assert_eq!(count("t1_gguf_mm64_"), 132); // 66 mm64 + 66 mm64_act
+        assert_eq!(count("t1_gguf_mm64_act_"), 66);
         assert_eq!(count("t1_gguf_mm32_"), 66);
         assert_eq!(count("t1_gguf_mm16_"), 198); // 66 mm16 + 66 mm16_sk + 66 mm16_act
         assert_eq!(count("t1_gguf_sk_reduce_"), 3);
@@ -413,7 +415,7 @@ mod tests {
         assert_eq!(count("t1_moe_gguf_mm16_"), 132); // 66 mm16 + 66 mm16_act
         assert_eq!(count("t1_moe_dense_mm64_"), 5);
         assert_eq!(count("t1_moe_dense_mm32_"), 5);
-        assert_eq!(gemm.len(), 628);
+        assert_eq!(gemm.len(), 694);
     }
 
     #[test]

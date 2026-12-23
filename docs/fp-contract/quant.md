@@ -390,3 +390,54 @@ widths and compare every element of two Q5_K super-blocks. The spill regression 
 three dtypes). [Staging and spill tests](../../crates/kernels/tests/t1_deq_tiles_spill.rs),
 [dense tests](../../crates/rustymetal/tests/fast_t1_deq_tiles.rs)
 
+### T1 dense GGUF `mm64` and fused `mm64_act` prefill
+
+`gguf_mm64_t1.metal` implements two `ExecMode::Fast`-only (`T1`) `BM = 64, BK = 32, NSG = 4`
+(`128`-thread, `10,240 B` static threadgroup SRAM) dense GGUF prefill kernels across all 22
+T1-supported GGUF formats and `{F32, F16, BF16}`:
+
+- **Schedule & capability boundary (`eval/fast_quant.rs`, `nn/layers.rs`, `gguf_quant.rs`):**
+  - `Prim::FastGgufMatmul`: `M < 8` runs QMV; `M >= 8` requires `simdgroup_f16_f32` (falling back
+    to T2 without it) and dispatches `t1_gguf_mm16` (`8..=16`), `t1_gguf_mm32` (`17..=31`),
+    `t1_gguf_mm64` (`M >= 32`, `128` threads via `MatmulParams::T1_GGUF_MM64_THREADS`; shared
+    `MatmulParams::T1_MM64_THREADS = 256` remains unchanged for `t1_dense_mm64` and
+    `t1_moe_{gguf,dense}_mm64`), or split-K `t1_gguf_mm16_sk` on narrow-`N`/large-`K` shapes.
+  - `Prim::FastGgufAct`: lifts the prior 32-row cap with deterministic static routing
+    (`fast_gguf_act_schedule`): `rows in 1..=4` uses `qmv_act` (no `simdgroup_f16_f32` required;
+    `Projections::try_fast_gguf_act` restricts `2..=4` to L2-resident `N <= 2048`),
+    `rows in 5..=31` uses `t1_gguf_mm16_act`, and `rows >= 32` uses `t1_gguf_mm64_act`.
+    `rows > 4` is gated on `simdgroup_f16_f32` in `Projections::try_fast_gguf_act` (falls back
+    to unfused `gate_up` + `try_swiglu`/`geglu`), `Array::try_fast_gguf_act` (returns
+    `InvalidArgument`), and `encode_act_gpu` (returns `Error::Unsupported` rather than overflowing
+    Metal `grid.z <= 65535` in `qmv_act`).
+- **Rounding & activation boundary:**
+  - `t1_gguf_mm64` (`BM = 64, BN = 64, BK = 32, NSG = 4`, `2 × 2` SG layout, `TM = 4, TN = 4`):
+    stages activations (`As[64][40]`) and weights (`Bs[64][40]` via `T1DeqDispatch<F, 64, 32, 128, 40>`)
+    in `half` (zeroing OOB `M`/`K`/`N` entries), accumulates `simdgroup_half8x8` products into
+    `simdgroup_float8x8` (`f32`) across ascending `BK = 32` slices, drains via two warp-local
+    `16 × 32` passes through unioned `Cs_sg[4][16][36]` (`9,216 B <= 10,240 B`) separated by
+    `simdgroup_barrier(mem_flags::mem_threadgroup)`, and narrows once via `vec<T, 4>`
+    (guarded by `(n0 + BN <= p.n) && ((c_base & 3ul) == 0ul) && ((p.n & 3u) == 0u) && (row_base + 16u <= p.m)`)
+    or scalar `t1_from_f32<T>` (hardware conversion for `BF16`).
+  - `t1_gguf_mm64_act` (`BM = 64, BN = 32` gate+up, `BK = 32, NSG = 4`, `4 × 1` M-split):
+    stages activations (`As[64][40]`) and parallel gate/up weights (`Bs[0..32]` / `Bs[32..64]` via
+    `T1DeqTile<F, 32u>`) in `half`, accumulates unrounded `f32` `gate` and `up` sums across
+    ascending `BK = 32` slices into `acc_g[2][4]` and `acc_u[2][4]`, drains via two warp-local
+    `8 × 32` passes through unioned `c_sg.{g,u}[4][8][36]` (`9,216 B <= 10,240 B`) separated by
+    `simdgroup_barrier(mem_flags::mem_threadgroup)`, applies fast SwiGLU
+    (`p.batch == 0`: `(g < -80.0f) ? 0.0f : g / (1.0f + fast::exp(-g))`) or fast GeGLU
+    (`p.batch != 0`: `0.5f * g * (1.0f + fast::tanh(clamp(0.7978845608028654f * (g + 0.044715f * g^3), -15.0f, 15.0f)))`)
+    directly to the unrounded `f32` sums, multiplies by `u`, and narrows once via `vec<T, 4>`
+    (guarded by `(n0 + BN <= p.n) && ((p.n & 3u) == 0u) && (row_base + 8u <= p.m)`) or scalar
+    `t1_from_f32<T>`.
+- **Special values & bit assertions:** Signed-zero inputs yield finite zero; `f32` subnormal
+  inputs underflow to `0.0h` on `half` staging; `NaN` inputs propagate `NaN` (the `g < -80.0f`
+  SwiGLU predicate evaluates `false` on `NaN`, so `NaN` is never silenced); `±Inf` inputs
+  propagate non-finite values on both `mm64` and `mm64_act`; finite large-negative gate sums
+  (`g < -80.0f` with finite `up`) map to finite `0.0` on SwiGLU without `fast::exp(-g)` overflow.
+  Same-schedule `to_bits()` repeat determinism holds on identical hardware; cross-tier (`T1 Fast`
+  vs `T2 Exact`) checks are tolerance-bounded (`tests/fast_t1_gguf_mm64.rs`, `tests/fast_t1_gguf.rs`).
+  All 132 `t1_gguf_mm64[_act]_*` pipelines lock `static_threadgroup_memory_length == 10,240 B` and
+  `kernelRegisterSpill == 0` (`crates/kernels/tests/t1_mm64_6kib.rs`, `spillcheck --include-gemm`).
+
+

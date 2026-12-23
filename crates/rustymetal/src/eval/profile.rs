@@ -84,10 +84,20 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastGgufMatmul(reference::gguf::GgufFormat::Q5K) if q4k_decode(&inputs[0]) => "t1_gguf_q5k_qmv".into(),
         Prim::FastGgufMatmul(reference::gguf::GgufFormat::Q6K) if q4k_decode(&inputs[0]) => "t1_gguf_q6k_qmv".into(),
         Prim::FastGgufMatmul(_) => "t1_gguf_mm".into(),
-        Prim::FastGgufAct { fmt: reference::gguf::GgufFormat::Q4K, .. } if q4k_decode(&inputs[0]) => "t1_gguf_q4k_act".into(),
-        Prim::FastGgufAct { fmt: reference::gguf::GgufFormat::Q5K, .. } if q4k_decode(&inputs[0]) => "t1_gguf_q5k_act".into(),
-        Prim::FastGgufAct { fmt: reference::gguf::GgufFormat::Q6K, .. } if q4k_decode(&inputs[0]) => "t1_gguf_q6k_act".into(),
-        Prim::FastGgufAct { .. } => "t1_gguf_qmv_act".into(),
+        Prim::FastGgufAct { fmt, .. } => {
+            let x = &inputs[0];
+            let rows: usize = if x.ndim() >= 2 { x.shape()[..x.ndim() - 1].iter().product() } else { 0 };
+            match super::fast_quant::fast_gguf_act_schedule(rows, ctx.caps.simdgroup_f16_f32) {
+                Some(super::fast_quant::FastGgufActSchedule::Mm64) => "t1_gguf_mm64_act".into(),
+                Some(super::fast_quant::FastGgufActSchedule::Mm16) => "t1_gguf_mm16_act".into(),
+                Some(super::fast_quant::FastGgufActSchedule::Qmv) | None => match fmt {
+                    reference::gguf::GgufFormat::Q4K if q4k_decode(x) => "t1_gguf_q4k_act".into(),
+                    reference::gguf::GgufFormat::Q5K if q4k_decode(x) => "t1_gguf_q5k_act".into(),
+                    reference::gguf::GgufFormat::Q6K if q4k_decode(x) => "t1_gguf_q6k_act".into(),
+                    _ => "t1_gguf_qmv_act".into(),
+                },
+            }
+        }
         Prim::FastGgufMatmulAdd(_) => "t1_gguf_qmv_add".into(),
         Prim::FastGatherMatmul => "t1_moe_mm".into(),
         Prim::FastGatherGgufMatmul(reference::gguf::GgufFormat::Q4_0)
@@ -179,5 +189,24 @@ mod tests {
         assert!(!kernel_profile().is_empty());
         set_kernel_trace(false); // clears what was not drained
         assert!(kernel_trace().is_empty(), "toggling keeps the trace");
+    }
+
+    #[test]
+    fn fast_gguf_act_profile_labels_match_row_schedule() {
+        let ctx = crate::context().unwrap();
+        let prim_q4k = crate::array::Prim::FastGgufAct {
+            fmt: reference::gguf::GgufFormat::Q4K,
+            is_geglu: false,
+        };
+        let node = Array::from_slice(&[0.0f32; 4], &[1, 4], Device::Cpu).unwrap();
+        let mk_x = |m: usize| Array::from_slice(&vec![0.0f32; m * 256], &[m, 256], Device::Cpu).unwrap();
+        assert_eq!(super::prim_label(ctx, prim_q4k, &node, &[mk_x(1)]), "t1_gguf_q4k_act");
+        assert_eq!(super::prim_label(ctx, prim_q4k, &node, &[mk_x(4)]), "t1_gguf_qmv_act");
+        if ctx.caps.simdgroup_f16_f32 {
+            assert_eq!(super::prim_label(ctx, prim_q4k, &node, &[mk_x(5)]), "t1_gguf_mm16_act");
+            assert_eq!(super::prim_label(ctx, prim_q4k, &node, &[mk_x(31)]), "t1_gguf_mm16_act");
+            assert_eq!(super::prim_label(ctx, prim_q4k, &node, &[mk_x(32)]), "t1_gguf_mm64_act");
+            assert_eq!(super::prim_label(ctx, prim_q4k, &node, &[mk_x(512)]), "t1_gguf_mm64_act");
+        }
     }
 }

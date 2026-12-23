@@ -543,7 +543,8 @@ impl Array {
     }
 
     /// Tier T1 fused dense GGUF `[gate; up]` + SwiGLU (`is_geglu = false`) | GeGLU (`is_geglu = true`)
-    /// for small-batch GPU decode (`ExecMode::Fast`, `1..=16` token rows). `w` must have shape `[2 * N, K]`.
+    /// for GPU `ExecMode::Fast` (`rows in 1..=4` via `qmv_act`; `rows in 5..=31` via `t1_gguf_mm16_act`
+    /// and `rows >= 32` via `t1_gguf_mm64_act`, gated on `simdgroup_f16_f32`). `w` must have shape `[2 * N, K]`.
     pub fn try_fast_gguf_act(&self, w: &GgufWeight, is_geglu: bool) -> Result<Array> {
         self.require_float("fast_gguf_act")?;
         let nd = self.ndim();
@@ -555,12 +556,16 @@ impl Array {
         if w.shape.len() != 2
             || !two_n.is_multiple_of(2)
             || two_n == 0
-            || !(1..=crate::eval::params::T1_GGUF_ACT_MAX_ROWS).contains(&rows)
+            || rows == 0
+            || u32::try_from(rows).is_err()
+            || u32::try_from(two_n / 2).is_err()
+            || u32::try_from(k).is_err()
             || self.shape()[nd - 1] != k
             || self.device() != Device::Gpu
             || w.device() != Device::Gpu
             || !k.is_multiple_of(32)
             || !crate::eval::fast_quant::supports_t1_fused_gguf(w.format)
+            || !crate::eval::fast_quant::fast_gguf_act_rows_supported(rows)?
         {
             return Err(Error::InvalidArgument("fast_gguf_act shape/device/format unsupported".into()));
         }

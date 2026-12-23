@@ -279,7 +279,7 @@ pub(crate) fn try_encode_gpu(
     } else if !super::params::use_t1_gemm_mm64(p.m) {
         (32usize, 64usize, 128usize, "mm32")
     } else {
-        (MatmulParams::TILE_M, MatmulParams::T1_MM64_BN, MatmulParams::T1_MM64_THREADS, "mm64")
+        (MatmulParams::TILE_M, MatmulParams::T1_MM64_BN, MatmulParams::T1_GGUF_MM64_THREADS, "mm64")
     };
     let kname = format!("t1_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
     let pso = ctx.pipeline(&kname)?;
@@ -299,9 +299,49 @@ pub(crate) fn try_encode_gpu(
     Ok(1)
 }
 
+/// Deterministic schedule selector for `Prim::FastGgufAct` (`eval/fast_quant.rs`):
+/// - `rows == 0` -> `None`
+/// - `1..=4` -> `Qmv` (no `simdgroup_f16_f32` required; `grid.z = rows <= 4`)
+/// - `5..=31` with `simdgroup_f16_f32` -> `Mm16` (`BM=16, BN=16`, avoids 50-73% `BM=64` padding)
+/// - `>= 32` with `simdgroup_f16_f32` -> `Mm64` (`BM=64, BN=32`, `BK=32, NSG=4`, `10,240 B` SRAM)
+/// - `> 4` without `simdgroup_f16_f32` -> `None` (prevents Metal `grid.z <= 65535` overflow in `qmv_act`)
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FastGgufActSchedule {
+    Qmv,
+    Mm16,
+    Mm64,
+}
+
+#[inline]
+pub(crate) const fn fast_gguf_act_schedule(rows: usize, has_simdgroup_f16: bool) -> Option<FastGgufActSchedule> {
+    if rows == 0 {
+        None
+    } else if rows <= super::params::T1_GGUF_ACT_QMV_MAX_ROWS {
+        Some(FastGgufActSchedule::Qmv)
+    } else if !has_simdgroup_f16 {
+        None
+    } else if rows < super::params::T1_GGUF_ACT_MM64_MIN_ROWS {
+        Some(FastGgufActSchedule::Mm16)
+    } else {
+        Some(FastGgufActSchedule::Mm64)
+    }
+}
+
+/// Whether `Prim::FastGgufAct` is supported for `rows` on the current GPU context (`rows in 1..=4`
+/// always; `rows > 4` gated on `simdgroup_f16_f32` and `u32` range).
+pub(crate) fn fast_gguf_act_rows_supported(rows: usize) -> Result<bool> {
+    if rows == 0 || u32::try_from(rows).is_err() {
+        return Ok(false);
+    }
+    if rows <= super::params::T1_GGUF_ACT_QMV_MAX_ROWS {
+        return Ok(true);
+    }
+    Ok(crate::context()?.caps.simdgroup_f16_f32)
+}
+
 /// Encode `Prim::FastGgufAct { fmt, is_geglu }` (`[rows, K] @ [2*N, K]^T` + SwiGLU|GeGLU,
-/// `rows in 1..=T1_GGUF_ACT_MAX_ROWS`, contiguous row-major `x`) via `t1_gguf_qmv_act` (`rows <= 4`)
-/// or `simdgroup_matrix` `t1_gguf_mm16_act` (`rows in 5..=16`).
+/// contiguous row-major `x`) via `t1_gguf_qmv_act` (`1..=4`), `t1_gguf_mm16_act` (`5..=31`),
+/// or `t1_gguf_mm64_act` (`>= 32`), gating `rows > 4` on `simdgroup_f16_f32`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_act_gpu(
     ctx: &kernels::Context,
@@ -317,29 +357,42 @@ pub(crate) fn encode_act_gpu(
     let n = node.shape()[node.ndim() - 1];
     let k = x.shape()[x.ndim() - 1];
     let batch: usize = x.shape()[..x.ndim() - 1].iter().product();
-    if batch > 4 && ctx.caps.simdgroup_f16_f32 {
-        let gp = T1GgufParams {
-            m: batch as u32,
-            n: n as u32,
-            k: k as u32,
-            batch: u32::from(is_geglu),
-            a_bs: 0,
-            a_rs: k as i64,
-            a_cs: 1,
-            a_off: x.offset() as i64,
-        };
-        let kname = format!("t1_gguf_mm16_act_{}_{}", fmt.name(), node.dtype().name());
-        let pso = ctx.pipeline(&kname)?;
-        enc.set_pipeline(&pso);
-        enc.set_buffer(0, ins[0].buffer(), 0);
-        for j in 1..3 {
-            enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+    match fast_gguf_act_schedule(batch, ctx.caps.simdgroup_f16_f32) {
+        Some(sched @ (FastGgufActSchedule::Mm16 | FastGgufActSchedule::Mm64)) => {
+            let (variant, bm, bn, tg_threads) = if sched == FastGgufActSchedule::Mm64 {
+                ("mm64_act", MatmulParams::TILE_M, MatmulParams::T1_GGUF_MM64_ACT_BN, MatmulParams::T1_GGUF_MM64_THREADS)
+            } else {
+                ("mm16_act", 16usize, 16usize, 128usize)
+            };
+            let gp = T1GgufParams {
+                m: batch as u32,
+                n: n as u32,
+                k: k as u32,
+                batch: u32::from(is_geglu),
+                a_bs: 0,
+                a_rs: k as i64,
+                a_cs: 1,
+                a_off: x.offset() as i64,
+            };
+            let kname = format!("t1_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
+            let pso = ctx.pipeline(&kname)?;
+            enc.set_pipeline(&pso);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            for j in 1..3 {
+                enc.set_buffer(j, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+            }
+            enc.set_buffer(3, out.buffer(), 0);
+            enc.set_bytes(4, &gp.to_bytes());
+            let grid = MTLSize::new(n.div_ceil(bn), batch.div_ceil(bm), 1);
+            enc.dispatch_threadgroups(grid, MTLSize::x(tg_threads));
+            return Ok(1);
         }
-        enc.set_buffer(3, out.buffer(), 0);
-        enc.set_bytes(4, &gp.to_bytes());
-        let grid = MTLSize::new(n.div_ceil(16), batch.div_ceil(16), 1);
-        enc.dispatch_threadgroups(grid, MTLSize::x(128));
-        return Ok(1);
+        Some(FastGgufActSchedule::Qmv) => {}
+        None => {
+            return Err(kernels::metal::Error::Unsupported(
+                "FastGgufAct with rows > 4 requires simdgroup_f16_f32".into(),
+            ));
+        }
     }
     // `try_fast_gguf_act` guarantees `x` is row-major (`try_contiguous()`), so rows are spaced
     // by `k` elements regardless of size-1 dimension strides (e.g., transposed `[2, 1, K]`).

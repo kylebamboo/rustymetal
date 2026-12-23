@@ -132,9 +132,13 @@ impl MatmulParams {
     pub const SMALL_THREADS_X: usize = 16;
     pub const SMALL_THREADS_Y: usize = 8;
     /// Tier T1 `8x8`-unioned SRAM `mm64` geometry (`BM = 64, BN = 64, NSG = 8`, `256` threads)
-    /// shared across `dense_matmul_t1.metal`, `gguf_mm_t1.metal`, and `moe_mm_t1.metal`.
+    /// shared across `dense_matmul_t1.metal` and `moe_mm_t1.metal`.
     pub const T1_MM64_BN: usize = 64;
     pub const T1_MM64_THREADS: usize = 256;
+    /// Tier T1 dense GGUF `mm64` (`BM = 64, BN = 64, BK = 32, NSG = 4`, `128` threads, `10,240 B`
+    /// unioned SRAM = 3 TGs/CU) and fused gate+up `mm64_act` (`BM = 64, BN = 32, BK = 32, NSG = 4`).
+    pub const T1_GGUF_MM64_THREADS: usize = 128;
+    pub const T1_GGUF_MM64_ACT_BN: usize = 32;
     /// Tier T1 `16x64` (`mm16`) and fused `16x32` gate+up (`mm16_act`) MoE GGUF tiles
     /// (`BM = 16, BK = 32, NSG = 4`, `128` threads, `6,528 B` unioned SRAM = 4 TGs/CU).
     pub const T1_MOE_MM16_BM: usize = 16;
