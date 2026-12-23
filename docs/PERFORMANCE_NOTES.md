@@ -206,6 +206,8 @@ Three `ExecMode::Fast` Gemma 4 decode kernels landed and are not yet measured on
   and emits `(u, h_mlp, h2, F32 r_in)` with `inv_sqrt_d * router_scale` on the fly, replacing the earlier
   `muse::norm_pair` call for MoE layers (dense Gemma 4 layers keep the pair).
 
+Sprint C2 (`500db715`, `ExecMode::Fast` only; Exact tier unchanged) wires `Prim::FastAddRmsNorm` (`t1_attn_add_rms_norm_*`, no new MSL) into the dense and DeepSeek2 residual norms, and adds `Prim::FastGgufMatmulAdd` (`M == 1` QMV plus an immutable residual, strict 0-ULP versus unfused Fast), `Prim::FastMlaKvPrep` (`t1_mla_kv_prep_*`), and `Prim::FastMoeCombineSigmoid` with `has_sh` / `has_res` (`t1_moe_combine_sigmoid_add_*`). This note records no new tok/s. Numerics: [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
+
 Sprint C1 (`193c795c`) adds, still with no model tok/s recorded: `t1_moe_gguf_q40_qmv` selects `NSG = 4` (128 threads) when `N >= 2048` and `NSG = 2` otherwise (`moe_q40_qmv_schedule`); `Prim::FastMoeRouteSoftmax` (`E <= 512`, `1 <= top_k <= 16`, `precise::exp`); `Prim::FastGemma4PostFfnNorms` (closing MoE FFN norm chain, `ple` off); Split-K FlashDecoding writes `O` directly when `!gated && splits == 1`, and `flash_decode_splits` uses a 16-key floor when `D == 512 && rows <= 16` (64 otherwise). Exact tier stays off these kernels. Dispatch and ULP pins are `tests/gemma4_fast_decode_s2.rs`. Numerics of the fused norms are in [MUSE_DECODE_FUSION.md](MUSE_DECODE_FUSION.md).
 
 Both fused norms need a 1024-thread group pipeline, GPU, `D <= 4096` and at most `FAST_NORM_PAIR_MAX_ROWS` (16) rows;

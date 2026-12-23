@@ -6,30 +6,31 @@ Forward-only weight-space localization and transactional surgical column/scalar 
 
 ```bash
 rustymetal wsp auto-deloop \
-  --model <dense-safetensors-dir> \
+  --model <dir|file.gguf> \
   --prompts <prompts.txt> \
   --budget <10|25|50> \
   [--top-cols 64] [--max-kl 0.08] [--edit-kind project|scale] \
   [--target dense|attention|moe|auto] [--layer-chunk 2] \
   [--corpus <corpus.txt>] [--max-new-tokens 128] [--seed 0] [--out <dir>] \
-  [--save-checkpoint <dir>] [--copy-shards] [--cpu]
+  [--save-checkpoint <dir>] [--save-gguf <file.gguf>] [--copy-shards] [--cpu]
 ```
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--model <dir>` | required | Dense `F32`/`F16`/`BF16` safetensors directory (supports Dense, `FeedForward::Moe`, Gemma 4 Dense + Parallel MoE); refuses `.gguf`, quantised weights, attached LoRA, and unsupported archs. Gemma 4 PLE / shared-KV models (`E4B` / `E2B`) are refused by `wsp` in this build (`Error::Unsupported`, deferred to Slice 2; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5 R15). |
+| `--model <dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory (Dense, `FeedForward::Moe`, Gemma 4 Dense + Parallel MoE) or a single-file mixed-float `.gguf` (`is_gguf_path`: extension `gguf`, ASCII case-insensitive). Safetensors with `quantization` or `quantization_config` (including under `text_config`) are refused: `WSP requires dense float F32/F16/BF16 safetensors; quantized checkpoints are not supported`. Attached LoRA / IA³, a residual-steer hook, `--f32-residual`, and `check_wsp_supported` architectures (Nemotron-H, DeepSeek2, GLM-5, Nanbeige, Qwen4, Muse, gpt-oss, Llama 4, NemoChonk) are refused (`WSP weight editing is not supported on {arch} models`, or the matching adapter / steer / f32-residual string). Gemma 4 PLE / shared-KV models (`E4B` / `E2B`) stay refused (`Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)`; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5 R15). A GGUF with no float `F32`/`F16`/`BF16` target and no offloaded MoE is refused: `WSP requires at least one float F32/F16/BF16 target tensor; all-quantized GGUF models are not supported`. Inkling 2 calls `detach_mapped_float_wsp_targets` before the session. |
 | `--prompts <file>` | required | One prompt per non-empty line; empty file refused pre-load. |
 | `--budget <10\|25\|50>` | required | Hard forward-pass budget (`10`, `25`, or `50` only); any other value refused pre-load (`exit(2)`). |
-| `--top-cols <n>` | `64` | Top strictly-positive (`score > 0.0`) differential columns per candidate (`>= 1`). |
-| `--max-kl <f>` | `0.08` | T0 `f64` KL guard ceiling `KL(base \|\| edited) <= max_kl` (finite `>= 0.0`). |
+| `--top-cols <n>` | `64` (`24` on Inkling 2 attention) | Top strictly-positive (`score > 0.0`) differential columns per candidate (`>= 1`). Omitted on Inkling 2 `--target attention`, and on `--target auto` that falls through to float `o_proj`, uses `24` (`INKLING2_ATTN_DEFAULT_TOP_COLS`). An explicit `n` always wins. |
+| `--max-kl <f>` | `0.08` | T0 `f64` KL guard ceiling `KL(base \|\| edited) <= max_kl` (finite `>= 0.0`). The help text notes that 3–5+ chained edits on looped Inkling 2 `o_proj` should use `--max-kl <= 0.012`. That note is not a second validator. |
 | `--edit-kind <k>` | `project` | `project` (alpha sweep `[0.7, 1.0, 1.3, 1.6, 2.0]` on Gemma 4, `[1.0, 2.0, 4.0, 6.0]` on pre-norm) or `scale`. |
-| `--target <t>` | `auto` | `dense`, `attention`, `moe` (refused on dense-only models), or `auto`. |
+| `--target <t>` | `auto` | `dense`, `attention`, `moe`, or `auto`. On Inkling 2, `dense` is `Error::InvalidArgument("--target dense refused: Inkling 2 has no FeedForward::Dense layers")`. `moe` with no float `down_proj` is `Error::Unsupported("--target moe refused: model has no float MoE down_proj targets (use --target attention or --target auto)")`. On Inkling 2, `auto` with a float MoE down projection stays `moe` at 64 columns; `auto` with only quantised MoE prints `warning: wsp: --target auto skipping quantized MoE layers; targeting float attention o_proj` and uses attention at 24 columns. Other models use the same `moe` / quantised-MoE strings, but the attention fallback keeps 64 columns. `moe` with no MoE layers is `Error::InvalidArgument("--target moe refused: model has no MoE layers")`. `auto` with no MoE uses `dense` at 64 columns. |
 | `--layer-chunk <n>` | `2` | Layers tapped per probe pass (`1..=num_layers`) for 96 GB residency discipline. |
 | `--corpus <file>` | none | Optional text corpus for T0 PPL guard (`rel_change <= 0.01`); reported `"skipped"` when absent. |
 | `--max-new-tokens <n>` | `128` | Greedy rollout length per prompt (`>= 1`). |
 | `--cpu` | off | Run on the CPU reference stream instead of the Metal GPU. |
 | `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed echo; writes `<out>/edits.json` (`schema_version: 2`; no weight tensors). |
 | `--save-checkpoint <dir>` | none | After the run, export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, `<= 32 MiB` streaming writer scratch buffers plus resident pages of the patched tensors). Preflight refuses in-place/aliasing `out_dir` before the run. |
+| `--save-gguf <file>` | none | After an accepted edit of a `.gguf` `--model`, export an APFS CoW float-patched single-file GGUF (`save_patched_gguf_cow`; [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §9.5). `exit(2)` if combined with `--save-checkpoint` or `--copy-shards` (`--save-gguf cannot be combined with --save-checkpoint or --copy-shards`) or if `--model` is not `.gguf` (`--save-gguf requires a .gguf --model input`). Multi-shard inputs fail at export: `save_patched_gguf_cow: multi-shard split GGUF ({n} shards) is not supported (deferred)`. |
 | `--copy-shards` | off | Stream-copy untouched shards into `--save-checkpoint` instead of symlinking them. |
 
 `edits.json` is `schema_version: 2`: an ordered `ops[]` log (each entry carries `op_kind`,
@@ -46,27 +47,28 @@ transactional `WeightEditSession` sweep under T0 guards → `edits.json` (`schem
 optional streaming `--save-checkpoint`:
 
 ```bash
-rustymetal wsp edit --model <dense-safetensors-dir> --contrastive-spans <spans.jsonl> \
+rustymetal wsp edit --model <dir|file.gguf> --contrastive-spans <spans.jsonl> \
   [--protect-spans <spans.jsonl>] [--budget <10|25|50>] [--top-cols 64] [--max-kl 0.08] \
   [--edit-kind project|scale] [--target dense|attention|moe|auto] [--layer-chunk 2] \
   [--corpus <corpus.txt>] [--seed 0] [--out <dir>] \
-  [--save-checkpoint <dir>] [--copy-shards] [--cpu]
+  [--save-checkpoint <dir>] [--save-gguf <file.gguf>] [--copy-shards] [--cpu]
 ```
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--model <dir>` | required | Dense `F32`/`F16`/`BF16` safetensors directory; `.gguf` refused pre-load (`exit(2)`), quantised configs refused. |
+| `--model <dir\|file.gguf>` | required | Same inputs and refusals as `auto-deloop` (dense float safetensors directory or single-file mixed-float `.gguf`). |
 | `--contrastive-spans <jsonl>` | required | Labeled token-ID spans JSONL (see below); parsed and validated before any model load (`exit(2)` on malformed JSON, bad token type, bad span bounds, or empty file). |
 | `--protect-spans <jsonl>` | none | Optional token-ID spans JSONL whose mined residual direction is seeded as a layer-level protected FFN basis via `WeightEditSession::seed_protected_ffn_direction` before locating; candidate directions are orthogonalized against it. |
 | `--budget <10\|25\|50>` | `25` | Hard forward-pass budget (`10`, `25`, or `50` only). |
-| `--top-cols <n>` | `64` | Top columns per layer/target to edit (`>= 1`). |
-| `--max-kl <f>` | `0.08` | T0 `f64` KL guard ceiling `KL(base \|\| edited) <= max_kl` (finite `>= 0.0`). |
+| `--top-cols <n>` | `64` (`24` on Inkling 2 attention) | Same default rule as `auto-deloop`. |
+| `--max-kl <f>` | `0.08` | T0 `f64` KL guard ceiling `KL(base \|\| edited) <= max_kl` (finite `>= 0.0`). Same Inkling 2 `o_proj` guidance as `auto-deloop` (not a hard cap). |
 | `--edit-kind <k>` | `project` | `project` or `scale` column ops. |
-| `--target <t>` | `auto` | `dense`, `attention`, `moe` (refused on models with no MoE layers), or `auto`. |
+| `--target <t>` | `auto` | Same resolution and refusal strings as `auto-deloop`. |
 | `--layer-chunk <n>` | `2` | Layers tapped per probe pass (`1..=num_layers`; out-of-range refused after load). |
 | `--corpus <file>` | none | Optional text corpus for T0 PPL guard (`rel_change <= 0.01`); reported `"skipped"` when absent. |
 | `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed recorded in `edits.json`; writes `<out>/edits.json` (`schema_version: 2`). |
 | `--save-checkpoint <dir>` | none | Export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, streaming); prints `<edits.json path>` then `checkpoint: <dir>`. |
+| `--save-gguf <file>` | none | Same mutual exclusion and `.gguf` `--model` requirement as `auto-deloop`. |
 | `--copy-shards` | off | Stream-copy untouched shards into `--save-checkpoint` instead of symlinking them. |
 | `--cpu` | off | Run on the CPU reference stream instead of the Metal GPU. |
 
@@ -86,25 +88,28 @@ turns records into bounded `ContrastiveSpans` with the same 256K-safe query samp
 
 ## 3. CLI `rustymetal wsp apply-edits`
 
-Replay a `schema_version: 2` `edits.json` onto a dense checkpoint and export a patched standalone
-safetensors directory (bit-exact `f32::from_bits` operands, streaming writer):
+Replay a `schema_version: 2` `edits.json` onto a dense checkpoint or a single-file mixed-float
+`.gguf` and export either a patched safetensors directory or an APFS CoW `.gguf` (bit-exact
+`f32::from_bits` operands). The branch follows `--model`, not `--out`: a `.gguf` model calls
+`save_patched_gguf_cow`; a directory calls `save_patched_safetensors`.
 
 ```bash
-rustymetal wsp apply-edits --model <src-dir> --edits <edits.json> --out <dir> [--copy-shards] [--low-mem] [--cpu]
+rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json> --out <dir|file.gguf> [--copy-shards] [--low-mem] [--cpu]
 ```
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--model <src-dir>` | required | Dense `F32`/`F16`/`BF16` safetensors checkpoint directory (quantised configs / non-dense-float weights refused). |
+| `--model <src-dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory, or a single-file mixed-float `.gguf` (same `load_wsp_model` refusals as `auto-deloop`). |
 | `--edits <edits.json>` | required | Replayable `schema_version: 2` edits file; parsed and validated before any model load. |
-| `--out <dir>` | required | Patched safetensors checkpoint directory (`check_patched_export_dirs` preflight; in-place / source-aliasing `out_dir` refused). |
+| `--out <dir\|file.gguf>` | required | Safetensors `--model`: patched directory (`check_patched_export_dirs` preflight; in-place / source-aliasing `out_dir` refused). `.gguf` `--model`: CoW output path (`save_patched_gguf_cow`; parent directory must exist; multi-shard base refused). `--copy-shards` applies only to the safetensors path. |
 | `--copy-shards` | off | Copy untouched shards instead of symlinking them (same as `--save-checkpoint --copy-shards`). |
 | `--low-mem` | off | Cap the Metal buffer pool at 256 MiB and flush before streaming export. |
 | `--cpu` | off | Run on the CPU reference stream instead of Metal GPU. |
 
 The ordered `ops[]` are replayed through a fresh `WeightEditSession` with snapshot/rollback on any
-failing op; the patched tensors are then collected (`collect_patched_tensors`) and streamed out by
-`save_patched_safetensors` (APFS CoW: each touched shard is `fclonefileat(..., CLONE_NOFOLLOW_ANY)`
+failing op. A `.gguf` `--model` then calls `save_patched_gguf_cow` and prints the output path.
+A safetensors `--model` collects the patched tensors (`collect_patched_tensors`) and streams them
+with `save_patched_safetensors` (APFS CoW: each touched shard is `fclonefileat(..., CLONE_NOFOLLOW_ANY)`
 cloned and only the modified tensor spans are written in 8 MiB `write_all_at` chunks + `sync_all()`;
 on `EPERM | EACCES | EXDEV | EINVAL | ENOTSUP | ENOSYS` it silently falls back to the `<= 32 MiB`
 streaming rewrite — 8 MiB chunk buffer + 1 MiB `BufWriter` — so either path carries resident pages of
@@ -143,4 +148,4 @@ Reads only `unique_edited` columns from safetensors and single quantised blocks 
 - **`rx_wsp_seed_protected_direction(handle, layer, target_kind, dir_f64, dir_len)`:** seeds a layer-level protected FFN control direction (`dir_f64` of length `hidden_size`, finite non-zero `double`s; `target_kind` must be `RX_WSP_TARGET_DENSE_MLP` = 1, anything else refused `RX_ERR_INVALID_ARGUMENT`) via two-pass Modified Gram-Schmidt. Consumes 0 forward budget and does not bump the KV-cache epoch; inside an open `rx_wsp_snapshot` frame `rx_wsp_rollback` and `rx_wsp_session_free` unwind seeded directions in strict LIFO order (`rx_wsp_commit` merges into the parent frame or retains at session level).
 - **`rx_wsp_scale_expert_scalar(handle, layer, expert, scale)`:** multiplies one Gemma 4 `router.per_expert_scale[expert]` entry in-place (`scale == 1.0f` is a raw-bit no-op; uniform scaling across all experts is refused), recording pre-op raw `u32` bits in any open snapshot frame for bit-exact LIFO rollback and bumping the model KV-cache epoch (0 forward budget consumed).
 - **Safety invariants:** 1 active session per model (`RX_ERR_UNSUPPORTED` on second session or concurrent LoRA load/detach), strict lock hierarchy (`wsp_sessions -> WspSessionSlot -> ModelSlot::lock`), pre-dispatch forward budget enforcement (`rx_wsp_generate_greedy` costs 1 forward; `rx_wsp_locate_moe_expert_columns` costs 2 forwards), KV-cache epoch invalidation on every apply/rollback/free, and poison-safe auto-rollback of open `rx_wsp_snapshot` frames on `rx_wsp_session_free` (edits applied without an active `rx_wsp_snapshot` frame are retained).
-- **Python (`crates/capi/python/rustymetal`):** `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json() -> dict`, `seed_protected_direction(layer, target, dir_f64)`, and `scale_expert_scalar(layer, expert, scale)`; `WspSession` is an alias for `WeightEditSession`.
+- **Python (`crates/capi/python/rustymetal`):** `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json() -> dict`, `seed_protected_direction(layer, target, dir_f64)`, and `scale_expert_scalar(layer, expert, scale)`; `WspSession` is an alias for `WeightEditSession`. `rx_wsp_session_new` runs `check_wsp_supported` and, when `model.inkling2` is set, `detach_mapped_float_wsp_targets` before `WeightEditSession::new` (`capi` `create_session_for_model`).

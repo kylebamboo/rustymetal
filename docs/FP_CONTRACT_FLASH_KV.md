@@ -15,6 +15,7 @@ Status:
 | flash + 8-bit quantised full cache | **implemented** (stage 2) | [Flash + quantised](#flash--quantised-cache) |
 | flash + window + quantised | written up only; refused | [The triple](#the-triple-flash--window--quantised) |
 | flash + 4-bit quantised (any window) | refused (4-bit is an experiment) | none |
+| flash + `Tq4` / `TqK8V4` | refused in Slice 1 | `Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1")` (`flash.rs`). Stage-1 kernels are [FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md); they are not this flash path. |
 
 `KvCache::attend` refuses a combination that is not implemented with `Error::Unsupported`. Implementing a
 stage lifts the refusal for that combination only.
