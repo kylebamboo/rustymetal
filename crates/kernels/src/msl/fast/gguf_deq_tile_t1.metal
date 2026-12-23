@@ -86,7 +86,8 @@ static inline uint t1_unpack_q5k_hi4_bytes(uint h4) {
     return ((h4 & 0xfu) * 0x02040810u) & 0x10101010u;
 }
 
-// Register-only 0-ULP decode matching `T1_MXFP4` = 2 * E2M1 (`[0, 1, 2, 3, 4, 6, 8, 12]`).
+// Register-only 0-ULP decode matching `T1_MXFP4` = 2 * E2M1 (`[0, 1, 2, 3, 4, 6, 8, 12]`,
+// with nibble `0x8` decoding to `+0.0f` bit-for-bit, matching `T1_MXFP4[8] == +0.0f`).
 // CRITICAL: DO NOT multiply by 0.5f! MXFP4 already folds 0.5 into 2^(e-128), and NVFP4 bakes it into MT.
 static inline float4 t1_decode_mxfp4_x4(uint x) {
     float4 out;
@@ -94,7 +95,8 @@ static inline float4 t1_decode_mxfp4_x4(uint x) {
         const uint nib  = (x >> (i << 2u)) & 0xfu;
         const uint mag2 = (0xC8643210u >> ((nib & 7u) << 2u)) & 0xfu;
         const float u = float(mag2);
-        out[i] = as_type<float>(as_type<uint>(u) | ((nib & 8u) << 28u));
+        const uint sign = (mag2 != 0u) ? ((nib & 8u) << 28u) : 0u;
+        out[i] = as_type<float>(as_type<uint>(u) | sign);
     }
     return out;
 }
@@ -386,9 +388,6 @@ struct T1DeqTile<T1GgufQ6K, 32u> {
     }
 };
 
-// Cooperative 16-elements/thread dispatch into flat bank-conflict-free `Bs[BN][STRIDE]`
-// (`mm64` 256T `64x64`, `mm32` 128T `64x32`, `mm16` 128T `32x64`: `BN * BK == NT * 16`,
-// 100% active threads on every GGUF format).
 template <uint BK>
 struct T1DeqTile<T1GgufQ5K, BK> {
     typedef T1GgufQ4K::SB State;
