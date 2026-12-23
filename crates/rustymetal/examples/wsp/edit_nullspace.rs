@@ -513,74 +513,79 @@ pub fn run_kv_axioms_edit(
         };
 
         session.snapshot();
-        let apply_res: Result<()> = (|| {
+        let step_res: Result<bool> = (|| {
             session.apply(model, &op)?;
             session.push_committed_keys(key, k1_vecs)?;
-            Ok(())
-        })();
-        if let Err(e) = apply_res {
-            let _ = session.rollback(model);
-            return Err(e);
-        }
 
-        let mut ok = true;
-        let mut worst_kl = 0.0_f64;
-        for (prompt_tokens, key_pos, base_logits, base_seq_nlls) in &kl_baselines {
-            let (edit_logits, edit_seq_nlls) = eval_kl_and_nlls(model, prompt_tokens, *key_pos)?;
-            let kl_rep = check_kl_guard_t0(base_logits, &edit_logits, max_kl)?;
-            if kl_rep.kl > worst_kl {
-                worst_kl = kl_rep.kl;
-            }
-            let nll_ok = if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
-                let mid = base_seq_nlls.len() / 2;
-                let nd = base_nll_drift_from_slices_t0(
-                    &base_seq_nlls[..mid],
-                    &base_seq_nlls[mid..],
-                    &edit_seq_nlls[..mid],
-                    &edit_seq_nlls[mid..],
-                    max_nll_drift,
-                )?;
-                outcome.last_nll_drift = Some(nd.dd_nll);
-                nd.passed
-            } else {
-                true
-            };
-            if !kl_rep.passed || !nll_ok {
-                ok = false;
-                break;
-            }
-        }
-        outcome.last_kl = worst_kl;
-
-        if ok && let (Some(c), Some(bnll)) = (corpus_ids, base_ppl_nll) {
-            let enll = eval_mean_nll(model, c)?;
-            let pr = check_ppl_guard_t0(bnll, enll, DEFAULT_MAX_PPL_REL_CHANGE)?;
-            outcome.last_ppl_rel = Some(pr.rel_change);
-            ok = pr.passed;
-        }
-        if ok && !group_router_baselines.is_empty() {
-            let mut router_all_ok = true;
-            for (prompt_tokens, key_pos, base_r) in &group_router_baselines {
-                let new_taps =
-                    model.mlp_activations_at(prompt_tokens, &[layer], Some(&[*key_pos]), 1)?;
-                if let Some(new_r) = extract_router_sparse(&new_taps[0])? {
-                    let rs = moe_router_drift_t0(base_r, &new_r)?;
-                    let rp = rs.passes(&RouterDriftConfig::default())?;
-                    if !rp {
-                        router_all_ok = false;
-                        break;
-                    }
+            let mut ok = true;
+            let mut worst_kl = 0.0_f64;
+            for (prompt_tokens, key_pos, base_logits, base_seq_nlls) in &kl_baselines {
+                let (edit_logits, edit_seq_nlls) = eval_kl_and_nlls(model, prompt_tokens, *key_pos)?;
+                let kl_rep = check_kl_guard_t0(base_logits, &edit_logits, max_kl)?;
+                if kl_rep.kl > worst_kl {
+                    worst_kl = kl_rep.kl;
+                }
+                let nll_ok =
+                    if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
+                        let mid = base_seq_nlls.len() / 2;
+                        let nd = base_nll_drift_from_slices_t0(
+                            &base_seq_nlls[..mid],
+                            &base_seq_nlls[mid..],
+                            &edit_seq_nlls[..mid],
+                            &edit_seq_nlls[mid..],
+                            max_nll_drift,
+                        )?;
+                        outcome.last_nll_drift = Some(nd.dd_nll);
+                        nd.passed
+                    } else {
+                        true
+                    };
+                if !kl_rep.passed || !nll_ok {
+                    ok = false;
+                    break;
                 }
             }
-            outcome.last_router_passed = Some(router_all_ok);
-            ok = router_all_ok;
-        }
-        if ok {
-            let _ = session.commit();
-            outcome.accepted_any = true;
-        } else {
-            let _ = session.rollback(model)?;
-            rustymetal::alloc::clear_cache();
+            outcome.last_kl = worst_kl;
+
+            if ok && let (Some(c), Some(bnll)) = (corpus_ids, base_ppl_nll) {
+                let enll = eval_mean_nll(model, c)?;
+                let pr = check_ppl_guard_t0(bnll, enll, DEFAULT_MAX_PPL_REL_CHANGE)?;
+                outcome.last_ppl_rel = Some(pr.rel_change);
+                ok = pr.passed;
+            }
+            if ok && !group_router_baselines.is_empty() {
+                let mut router_all_ok = true;
+                for (prompt_tokens, key_pos, base_r) in &group_router_baselines {
+                    let new_taps =
+                        model.mlp_activations_at(prompt_tokens, &[layer], Some(&[*key_pos]), 1)?;
+                    if let Some(new_r) = extract_router_sparse(&new_taps[0])? {
+                        let rs = moe_router_drift_t0(base_r, &new_r)?;
+                        let rp = rs.passes(&RouterDriftConfig::default())?;
+                        if !rp {
+                            router_all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                outcome.last_router_passed = Some(router_all_ok);
+                ok = router_all_ok;
+            }
+            Ok(ok)
+        })();
+        match step_res {
+            Ok(true) => {
+                let _ = session.commit();
+                outcome.accepted_any = true;
+            }
+            Ok(false) => {
+                let _ = session.rollback(model)?;
+                rustymetal::alloc::clear_cache();
+            }
+            Err(e) => {
+                let _ = session.rollback(model);
+                rustymetal::alloc::clear_cache();
+                return Err(e);
+            }
         }
     }
     let _ = DEFAULT_MAX_NLL_DRIFT;
@@ -592,7 +597,7 @@ usage:
   rustymetal wsp auto-deloop --model <dir|file.gguf> --prompts <file> --budget <10|25|50> [options]
   rustymetal wsp edit --model <dir|file.gguf> (--contrastive-spans <jsonl> | --kv-axioms <jsonl> --load-cov <cov>) [options]
   rustymetal wsp build-cov --model <dir> --corpus <txt> --save-cov <path.cov> [--target dense|moe|auto] [--layers <spec>] [--layer-chunk <n>] [--ctx 512] [--max-tokens <n>] [--cpu]
-  rustymetal wsp unlearn --model <dir|.gguf> --forget-spans <jsonl> --retain-spans <jsonl> --load-cov <path.cov> [--cov-corpus-sha256 <64-hex>] [--session-state <p>] [--span-only] [--layer-range <a..b>] [--top-experts <n>] [--audit-layers [<spec>]] [--ple-damp <f>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
+  rustymetal wsp unlearn --model <dir|.gguf> --forget-spans <jsonl> --retain-spans <jsonl> --load-cov <path.cov> (--cov-corpus-sha256 <64-hex> | --retain-corpus <txt> [--cov-ctx 512] [--cov-max-tokens <n>]) [--session-state <p>] [--span-only] [--layer-range <a..b>] [--top-experts <n>] [--audit-layers [<spec>]] [--ple-damp <f>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
   rustymetal wsp probe-depth --model <dir|.gguf> --spans <jsonl> [--layers <spec>] [--wsp-patch <p>] [--igd-warn 0.5] [--out <p>] [--cpu]
   rustymetal wsp implant --model <dir|.gguf> --axioms <jsonl> --load-cov <path.cov> [--session-state <p>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
   rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json> --out <dir|file.gguf> [options]

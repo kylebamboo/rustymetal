@@ -93,10 +93,12 @@ impl From<PleStoreError> for Error {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_step_array(
     cache: &mut PleRowCache2Q,
     fresh: &BTreeMap<RowKey, RowWords>,
-    overlay: &BTreeMap<RowKey, f32>,
+    saved_hits: &BTreeMap<RowKey, RowWords>,
+    submitted_damps: &BTreeMap<RowKey, Option<f32>>,
     plan: &[(u16, Option<u64>, usize)],
     plan_elems: usize,
     shape: &[usize],
@@ -117,13 +119,19 @@ pub(crate) fn assemble_step_array(
                     .ok_or_else(|| Error::Internal("offload: ple_store F32 segment out of bounds".into()))?;
                 if let Some(r_idx) = opt_row {
                     let rk = RowKey { table_id: tid, row_idx: r_idx };
-                    if overlay.get(&rk).copied() == Some(0.0) {
+                    if submitted_damps.get(&rk).copied().flatten() == Some(0.0) {
                         // Canonical `+0.0` across all dtypes without touching cached/raw words.
                         off += seg_cols;
                         continue;
                     }
-                    let rw = if cache.contains_key(&rk) { cache.get(rk) } else { fresh.get(&rk) }
-                        .ok_or_else(|| Error::Internal("offload: missing decoded F32 PLE row".into()))?;
+                    let rw = if let Some(hit) = saved_hits.get(&rk) {
+                        Some(hit)
+                    } else if cache.contains_key(&rk) {
+                        cache.get(rk)
+                    } else {
+                        fresh.get(&rk)
+                    }
+                    .ok_or_else(|| Error::Internal("offload: missing decoded F32 PLE row".into()))?;
                     let RowWords::B32(words) = rw else { return Err(Error::Internal("offload: mismatched cache dtype".into())); };
                     if words.len() != seg_cols {
                         return Err(Error::Internal(format!("offload: cached F32 row width {} != {seg_cols}", words.len())));
@@ -143,12 +151,18 @@ pub(crate) fn assemble_step_array(
                     .ok_or_else(|| Error::Internal("offload: ple_store 16-bit segment out of bounds".into()))?;
                 if let Some(r_idx) = opt_row {
                     let rk = RowKey { table_id: tid, row_idx: r_idx };
-                    if overlay.get(&rk).copied() == Some(0.0) {
+                    if submitted_damps.get(&rk).copied().flatten() == Some(0.0) {
                         off += seg_cols;
                         continue;
                     }
-                    let rw = if cache.contains_key(&rk) { cache.get(rk) } else { fresh.get(&rk) }
-                        .ok_or_else(|| Error::Internal("offload: missing decoded 16-bit PLE row".into()))?;
+                    let rw = if let Some(hit) = saved_hits.get(&rk) {
+                        Some(hit)
+                    } else if cache.contains_key(&rk) {
+                        cache.get(rk)
+                    } else {
+                        fresh.get(&rk)
+                    }
+                    .ok_or_else(|| Error::Internal("offload: missing decoded 16-bit PLE row".into()))?;
                     let RowWords::B16(words) = rw else { return Err(Error::Internal("offload: mismatched cache dtype".into())); };
                     if words.len() != seg_cols {
                         return Err(Error::Internal(format!("offload: cached 16-bit row width {} != {seg_cols}", words.len())));
@@ -171,8 +185,11 @@ pub struct StreamedPleStore {
     pool: PlePrefetchPool,
     cache: PleRowCache2Q,
     overlay: BTreeMap<RowKey, f32>,
+    overlay_version: u64,
     cap_bytes: usize,
     pending_shape: Option<[usize; 3]>,
+    pending_overlay_version: u64,
+    pending_saved_hits: BTreeMap<RowKey, RowWords>,
 }
 
 impl StreamedPleStore {
@@ -183,7 +200,17 @@ impl StreamedPleStore {
             let pread = PreadFile::open(&desc.shard_path, total_table_bytes, system_free_ram_bytes)?;
             tables.insert(tid, TableBinding { desc, blob: Arc::new(pread) });
         }
-        Ok(Self { tables, pool: PlePrefetchPool::new()?, cache: PleRowCache2Q::new(cap_bytes, dt)?, overlay: BTreeMap::new(), cap_bytes, pending_shape: None })
+        Ok(Self {
+            tables,
+            pool: PlePrefetchPool::new()?,
+            cache: PleRowCache2Q::new(cap_bytes, dt)?,
+            overlay: BTreeMap::new(),
+            overlay_version: 0,
+            cap_bytes,
+            pending_shape: None,
+            pending_overlay_version: 0,
+            pending_saved_hits: BTreeMap::new(),
+        })
     }
 
     pub fn has_pending(&self) -> bool { self.pending_shape.is_some() }
@@ -201,16 +228,36 @@ impl StreamedPleStore {
         let is_dense = offload_format_is_dense_float(tb.desc.format);
         let name = offload_format_ggml_name(tb.desc.format);
         let undo = apply_overlay_entries(&mut self.overlay, table_id, tb.desc.rows, rows, scale, is_dense, &name)?;
-        for &(rk, _) in &undo {
-            self.cache.invalidate(rk);
+        if !undo.is_empty() {
+            let has_pending = self.pending_shape.is_some();
+            for &(rk, _) in &undo {
+                if has_pending
+                    && !self.pending_saved_hits.contains_key(&rk)
+                    && let Some(rw) = self.cache.peek(&rk)
+                {
+                    self.pending_saved_hits.insert(rk, rw.clone());
+                }
+                self.cache.invalidate(rk);
+            }
+            self.overlay_version = self.overlay_version.wrapping_add(1);
         }
         Ok(undo)
     }
 
     pub fn restore_overlay(&mut self, prev: &[(RowKey, Option<f32>)]) {
         restore_overlay_entries(&mut self.overlay, prev);
-        for &(rk, _) in prev {
-            self.cache.invalidate(rk);
+        if !prev.is_empty() {
+            let has_pending = self.pending_shape.is_some();
+            for &(rk, _) in prev {
+                if has_pending
+                    && !self.pending_saved_hits.contains_key(&rk)
+                    && let Some(rw) = self.cache.peek(&rk)
+                {
+                    self.pending_saved_hits.insert(rk, rw.clone());
+                }
+                self.cache.invalidate(rk);
+            }
+            self.overlay_version = self.overlay_version.wrapping_add(1);
         }
     }
 
@@ -229,16 +276,28 @@ impl StreamedPleStore {
         }
         self.pool.submit_step_with_overlay(&self.tables, &self.cache, &self.overlay, requests, tokens_len, out_cols)?;
         self.pending_shape = Some([b, t, out_cols]);
+        self.pending_overlay_version = self.overlay_version;
+        self.pending_saved_hits.clear();
         Ok(())
     }
 
     pub fn finish_step(&mut self, dev: Device) -> Result<Array> {
         let shape = self.pending_shape.take().ok_or_else(|| Error::InvalidArgument("offload: finish_step without pending_shape".into()))?;
-        Ok(self.pool.finish_step_with_overlay(&mut self.cache, &self.overlay, &shape, dev)?)
+        let saved_hits = core::mem::take(&mut self.pending_saved_hits);
+        let allow_cache_insert = self.pending_overlay_version == self.overlay_version;
+        Ok(self.pool.finish_step_with_overlay_snapshot(
+            &mut self.cache,
+            &self.overlay,
+            &saved_hits,
+            allow_cache_insert,
+            &shape,
+            dev,
+        )?)
     }
 
     pub fn cancel_and_drain(&mut self) {
         self.pending_shape = None;
+        self.pending_saved_hits.clear();
         self.pool.cancel_and_drain();
     }
 }

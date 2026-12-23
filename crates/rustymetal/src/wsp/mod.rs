@@ -94,7 +94,8 @@ pub use mutate::{
     MAX_CONTIGUOUS_STAGE_BYTES, MAX_UNDO_SLICE_BYTES, check_write_slice_offset,
     check_wsp_supported, detach_mapped_float_wsp_targets, detach_mapped_float_wsp_targets_for,
     has_any_float_moe_target, has_any_float_wsp_target, maybe_cap_wsp_metal_pool,
-    metal_wired_headroom_bytes, set_write_slice_test_hook_for_test,
+    metal_wired_headroom_bytes, set_write_slice_post_submit_fail_for_test,
+    set_write_slice_test_hook_for_test,
 };
 pub use nullspace::{
     DEFAULT_NULL_LAMBDA, DEFAULT_PREV_LAMBDA, DEFAULT_RIDGE_LAMBDA, KvAxiomRecord, LowRankFactors,

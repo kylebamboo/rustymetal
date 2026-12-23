@@ -468,6 +468,7 @@ fn cli_end_to_end_build_cov_edit_unlearn_implant_probe_depth() {
             "--forget-spans", spans_path.to_str().unwrap(),
             "--retain-spans", spans_path.to_str().unwrap(),
             "--load-cov", cov_path.to_str().unwrap(),
+            "--retain-corpus", corpus_path.to_str().unwrap(),
             "--no-span-only", "--cpu",
         ])
         .output()
@@ -486,7 +487,7 @@ fn cli_end_to_end_build_cov_edit_unlearn_implant_probe_depth() {
     assert_eq!(bad_imp.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_imp.stderr).contains("wsp-implant: requires --load-cov <path.cov>"));
 
-    // 5. `wsp unlearn` with `--audit-layers` + `--session-state`.
+    // 5. `wsp unlearn` with `--audit-layers` + `--session-state` + `--retain-corpus`.
     let out_un = work.join("out_unlearn");
     let u = Command::new(bin())
         .args([
@@ -494,6 +495,7 @@ fn cli_end_to_end_build_cov_edit_unlearn_implant_probe_depth() {
             "--forget-spans", spans_path.to_str().unwrap(),
             "--retain-spans", spans_path.to_str().unwrap(),
             "--load-cov", cov_path.to_str().unwrap(),
+            "--retain-corpus", corpus_path.to_str().unwrap(),
             "--session-state", state_path.to_str().unwrap(),
             "--layer-range", "0..2", "--target", "dense", "--top-cols", "4",
             "--max-kl", "10.0", "--audit-layers", "0,1",
@@ -596,6 +598,7 @@ fn cli_end_to_end_build_cov_edit_unlearn_implant_probe_depth() {
             "--forget-spans", spans_path.to_str().unwrap(),
             "--retain-spans", spans_path.to_str().unwrap(),
             "--load-cov", cov_path.to_str().unwrap(),
+            "--retain-corpus", corpus_path.to_str().unwrap(),
             "--layer-range", "0..9", "--cpu",
         ])
         .output()
@@ -631,6 +634,7 @@ fn cli_end_to_end_build_cov_edit_unlearn_implant_probe_depth() {
             "--forget-spans", spans_path.to_str().unwrap(),
             "--retain-spans", spans_path.to_str().unwrap(),
             "--load-cov", moe_cov.to_str().unwrap(),
+            "--retain-corpus", corpus_path.to_str().unwrap(),
             "--session-state", moe_state.to_str().unwrap(),
             "--layer-range", "0..2", "--targets", "routed-experts",
             "--top-experts", "2", "--top-cols", "4", "--max-kl", "10.0",
