@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Tier T1 `t1_gguf_mm64` (`BK=32`, `Cs_sg[8][64]`, `10,240 B` SRAM), `T1DeqTile<T1GgufQ4K, 32u|64u>`
+//! Tier T1 `t1_gguf_mm64` (`BK=64`, `Cs_sg[8][64]`, `18,432 B` SRAM), `T1DeqTile<T1GgufQ4K, 32u|64u>`
 //! (single-read lo+hi nibbles + exact-f32 `d*sc`/`dmin*m` FMA with single `half4` narrowing), and
 //! vectorized `T1GgufQ4_0::deq_word_half4` parity, tail, and extreme scale/min edge-case tests vs T2 Exact.
 
@@ -57,7 +57,7 @@ fn make_q4k_block(d_bits: u16, dmin_bits: u16, sc: [u8; 8], mn: [u8; 8], qs: [u8
     blk
 }
 
-/// Prefill `M = 512` (`t1_gguf_mm64` `BK=32` + `Cs_sg[8][64]`) parity and `0-ULP` repeat determinism
+/// Prefill `M = 512` (`t1_gguf_mm64` `BK=64` + `Cs_sg[8][64]`) parity and `0-ULP` repeat determinism
 /// across `Q4_K`, `Q4_0`, `Q6_K`, `Q8_0` in `F32`, `F16`, `BF16` vs T2 Exact (`docs/fp-contract/quant.md`).
 #[test]
 fn t1_gguf_mm64_m512_parity_and_determinism_q4k_q40_q6k_q80() {
@@ -113,7 +113,7 @@ fn t1_gguf_mm64_m512_parity_and_determinism_q4k_q40_q6k_q80() {
     }
 }
 
-/// `t1_gguf_mm64` (`BK=32`, 256-thread `EPT=8`) edge shapes: non-multiple `M`/`N`,
+/// `t1_gguf_mm64` (`BK=64`, `Cs_sg[8][64]`) edge shapes: non-multiple `M`/`N`,
 /// misaligned `c_off`, non-contiguous `a_cs != 1`, `NaN`-poisoned guard bands, batched 3D `[2, 65, K]`,
 /// and `T2` Exact `0-ULP` GPU==CPU preservation.
 #[test]
@@ -208,16 +208,16 @@ fn t1_gguf_mm64_tails_batched_strided_and_nan_guards() {
     }
 }
 
-/// Adversarial `Q4_K` scale/min edge cases verifying `t1_q4k_half_safe(d1, m1)` across BOTH
-/// `T1DeqTile<T1GgufQ4K, 32u>` (`mm64`, `mm32`) and `T1DeqTile<T1GgufQ4K, 64u>` (`mm16`,
-/// `mm16_sk`, `mm16_act`, and `t1_moe_gguf_mm64`):
-/// - FP16 overflow cancellation (`d1 = 80000 > 65504, m1 = 80000 > 65504, q = 1 -> w = 0`, would NaN without guard)
-/// - FP16 overflow with `q = 0` (`d1 = 80000, m1 = 0, q = 0 -> w = 0`, would `0 * inf = NaN` without guard)
+/// Adversarial `Q4_K` scale/min edge cases verifying exact-f32 `d*sc`/`dmin*m` FMA with single
+/// `half4` narrowing (`t1_q4k_store_half4`) across BOTH `T1DeqTile<T1GgufQ4K, 64u>` (`mm64`,
+/// `mm16`, `mm16_sk`, `mm16_act`, and `t1_moe_gguf_mm64`) and `T1DeqTile<T1GgufQ4K, 32u>` (`mm32`):
+/// - FP16 overflow cancellation (`d1 = 80000 > 65504, m1 = 80000 > 65504, q = 1 -> w = 0`, would NaN if pre-narrowed to FP16)
+/// - FP16 overflow with `q = 0` (`d1 = 80000, m1 = 0, q = 0 -> w = 0`, would `0 * inf = NaN` if pre-narrowed to FP16)
 /// - Intermediate-product overflow boundary (`d1 = 5000 > 2048, m1 = 50000 > 32768, q = 10 -> w = 0`)
 /// - FP16 subnormal `d1` clipping (`d = 2^-16, sc = 1, q = 15 -> w = 15 * 2^-16`, normal FP16, must NOT flush to 0)
 /// - FP16 subnormal `m1` (`d = 2^-14, sc = 2, dmin = 2^-18, m = 1`)
-/// - Zero / `-0.0` `d`/`dmin` and `sc = 0`/`m = 0` (fast path `bd == 0 || bm == 0`)
-/// - Safe upper boundary (`d1 = 2048, m1 = 32256, q = 15 -> w = -1536`, stays finite on fast path)
+/// - Zero / `-0.0` `d`/`dmin` and `sc = 0`/`m = 0` (exact 0.0, no signed-zero/NaN issues)
+/// - Large finite boundary (`d1 = 2048, m1 = 32256, q = 15 -> w = -1536`, stays finite)
 #[test]
 fn t1_gguf_q4k_extreme_scale_min_overflow_and_subnormal_guard() {
     // 8 distinct adversarial block archetypes placed across rows (each with distinct lo/hi sub-blocks j=0..7).
@@ -250,7 +250,7 @@ fn t1_gguf_q4k_extreme_scale_min_overflow_and_subnormal_guard() {
         make_q4k_block(0x0010, 0x0040, [3, 5, 7, 9, 11, 13, 15, 17], [1; 8], qs_ramp),
         // 5: normal d1 = 2^-14 * 2, subnormal m1 = 2^-18 * 1 (<2^-14), ramp q
         make_q4k_block(0x0400, 0x0040, [2; 8], [1; 8], qs_ramp),
-        // 6: zero / -0.0 d & dmin + mixed zero sc/m (exercises bd==0 / bm==0 fast path)
+        // 6: zero / -0.0 d & dmin + mixed zero sc/m (exact 0.0 weights)
         make_q4k_block(0x8000, 0x8000, [0, 12, 0, 34, 0, 56, 0, 63], [10, 0, 20, 0, 30, 0, 40, 0], qs_ramp),
         // 7: safe upper boundary d1 = 64 * 32 = 2048, m1 = 512 * 63 = 32256, q = 15 -> w = -1536
         make_q4k_block(0x5400, 0x6000, [32; 8], [63; 8], qs_q15),
@@ -288,7 +288,7 @@ fn t1_gguf_q4k_extreme_scale_min_overflow_and_subnormal_guard() {
     // - M = 8  -> t1_gguf_mm16_sk (`K=1024`, `BK=64`)
     // - M = 17 -> t1_gguf_mm16_sk (`base_tgs = 2 * 2 = 4 < 128`, `BK=64`)
     // - M = 32 -> t1_gguf_mm16_sk (`BK=64`)
-    // - M = 64 -> t1_gguf_mm64 (`BK=32`, `few_tiles = false` since `K < 4096`)
+    // - M = 64 -> t1_gguf_mm64 (`BK=64`, `few_tiles = false` since `K < 4096`)
     for m in [8usize, 17, 32, 64] {
         let x = Array::from_slice(&x_base[..m * k], &[m, k], Device::Gpu).unwrap();
         let fast = x.try_fast_gguf_matmul(&wg).unwrap().to_vec().unwrap();
@@ -315,7 +315,7 @@ fn t1_gguf_q4k_extreme_scale_min_overflow_and_subnormal_guard() {
     }
 
     // Also test K = 256 (disables mm16_sk so M=8 hits `t1_gguf_mm16` BK=64, M=17 hits `t1_gguf_mm32` BK=32,
-    // M=32 and M=64 hit `t1_gguf_mm64` BK=32, and M=8 `try_fast_gguf_act` hits `t1_gguf_mm16_act` BK=64!).
+    // M=32 and M=64 hit `t1_gguf_mm64` BK=64, and M=8 `try_fast_gguf_act` hits `t1_gguf_mm16_act` BK=64!).
     let k256 = 256usize;
     let mut raw256 = Vec::with_capacity(n * 144);
     for row in 0..n {
@@ -359,7 +359,7 @@ fn t1_gguf_q4k_extreme_scale_min_overflow_and_subnormal_guard() {
     .unwrap();
     check_close(&got_act, &want_act, 1e-3, 2e-3, "Q4K extreme guard mm16_act M=8 K=256");
 
-    // MoE `t1_moe_gguf_mm64` (BK=64, `rows=520 > E*256=512`) + `t1_moe_gguf_mm32` (BK=32, `rows=40`):
+    // MoE `t1_moe_gguf_mm64` (BK=64, `rows=520 > E*256=512`):
     let mut moe_raw = Vec::with_capacity(2 * n * 144);
     moe_raw.extend_from_slice(&raw256);
     moe_raw.extend_from_slice(&raw256);
@@ -375,7 +375,7 @@ fn t1_gguf_q4k_extreme_scale_min_overflow_and_subnormal_guard() {
 
 /// Vectorized `T1GgufQ4_0::deq_word_half4` nibble-order lock (distinct weights at every position
 /// `e = 0..31` catching any even/odd lane swap) + FP16 subnormal scale `d = 2^-15, 2^-16` check
-/// across `mm64` (`M=32, 64`), `mm32` (`M=17`), `mm16` (`M=8`), and `mm16_sk` (`M=16, K=1024`).
+/// across `mm64` (`M=32, 64`), `mm32` (`M=17`), and `mm16` (`M=8`).
 #[test]
 fn t1_gguf_q4_0_vectorized_nibble_order_and_subnormal_scale() {
     let (n, k) = (64usize, 256usize);
