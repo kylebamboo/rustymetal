@@ -13,19 +13,19 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub(super) struct ShardTensorInfo {
-    pub(super) name: String,
-    pub(super) dtype: String,
-    pub(super) shape: Vec<usize>,
-    pub(super) begin: usize,
-    pub(super) end: usize,
+pub(crate) struct ShardTensorInfo {
+    pub(crate) name: String,
+    pub(crate) dtype: String,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) begin: usize,
+    pub(crate) end: usize,
 }
 
-pub(super) struct ParsedShardHeader {
+pub(crate) struct ParsedShardHeader {
     pub(super) data_start: usize,
-    pub(super) tensors: Vec<ShardTensorInfo>,
+    pub(crate) tensors: Vec<ShardTensorInfo>,
     pub(super) by_name: HashMap<String, usize>,
-    pub(super) metadata: Vec<(String, String)>,
+    pub(crate) metadata: Vec<(String, String)>,
 }
 
 pub(super) struct ValidatedPatch {
@@ -64,11 +64,11 @@ fn format_dtype_size(name: &str) -> Option<usize> {
     })
 }
 
-pub(super) fn is_weight_file(name: &str) -> bool {
+pub(crate) fn is_weight_file(name: &str) -> bool {
     name.starts_with("model") && name.ends_with(".safetensors")
 }
 
-fn bad_weight_map_shard_name(name: &str) -> bool {
+pub(crate) fn bad_weight_map_shard_name(name: &str) -> bool {
     name.is_empty()
         || name.contains('/')
         || name.contains('\\')
@@ -181,11 +181,15 @@ fn check_src_not_quantised(src_dir: &Path) -> Result<()> {
 
 /// Read and strictly validate ONLY the JSON header of a `.safetensors` file (`<= 100 MiB`),
 /// allocating zero Metal buffers or `FileImage` mappings (`--no-mmap` safe).
-pub(super) fn parse_shard_header(path: &Path) -> Result<ParsedShardHeader> {
+pub(crate) fn parse_shard_header(path: &Path) -> Result<ParsedShardHeader> {
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
     let fmt = |m: String| Error::Format(format!("{}: {m}", path.display()));
     let mut file = File::open(path).map_err(io)?;
-    let file_len_u64 = file.metadata().map_err(io)?.len();
+    let md = file.metadata().map_err(io)?;
+    if !md.is_file() {
+        return Err(Error::InvalidArgument(format!("{}: expected a regular file", path.display())));
+    }
+    let file_len_u64 = md.len();
     let file_len = usize::try_from(file_len_u64)
         .map_err(|_| fmt("file larger than address space".into()))?;
     if file_len < 8 {

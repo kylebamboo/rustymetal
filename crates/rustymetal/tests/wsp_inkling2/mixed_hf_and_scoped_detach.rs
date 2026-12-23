@@ -631,10 +631,27 @@ fn mixed_hf_inkling2_load_replay_and_save_checkpoint_refusal() {
         "expected Inkling 2 HF tensor name, got {st_name:?}"
     );
 
-    // 3. `replay_edits_json` with `src_dir = Some(&mixed_dir)` succeeds (read-only header scan decoupled!).
+    // 3. `replay_edits_json`, `W0Identity`, `save_state`/`load_state`, and `--wsp-patch` all work
+    //    on mixed HF Inkling 2 (0-ULP parity; read-only header scan decoupled!).
     let mut loaded_mixed = LlamaModel::load(&mixed_dir, Device::Cpu).unwrap();
+    assert!(loaded_mixed.w0_identity().is_some(), "mixed HF Inkling 2 must carry W0Identity");
     let replayed_sess = replay_edits_json(&mut loaded_mixed, Some(&mixed_dir), &edits_text).unwrap();
     assert_eq!(replayed_sess.edit_count(), ops.len());
+    let mixed_state = dir.join("mixed_ink2.session.json");
+    replayed_sess.save_state(&loaded_mixed, &mixed_state).unwrap();
+    let replayed_logits = loaded_mixed.forward(&[1, 2, 3], &mut loaded_mixed.new_cache(), true).unwrap().to_bits().unwrap();
+
+    let mut reloaded_mixed = LlamaModel::load(&mixed_dir, Device::Cpu).unwrap();
+    let resumed_mixed = WeightEditSession::load_state(&mut reloaded_mixed, &mixed_state).unwrap();
+    assert_eq!(resumed_mixed.edit_count(), ops.len());
+    let resumed_logits = reloaded_mixed.forward(&[1, 2, 3], &mut reloaded_mixed.new_cache(), true).unwrap().to_bits().unwrap();
+    assert_eq!(replayed_logits, resumed_logits, "mixed HF Inkling 2 load_state must match 0-ULP");
+
+    let mut patched_mixed = LlamaModel::load(&mixed_dir, Device::Cpu).unwrap();
+    let pat_rep = rustymetal::wsp::apply_wsp_patch_file(&mut patched_mixed, &mixed_dir, &mixed_state).unwrap();
+    assert_eq!(pat_rep.ops_applied, ops.len());
+    let patched_logits = patched_mixed.forward(&[1, 2, 3], &mut patched_mixed.new_cache(), true).unwrap().to_bits().unwrap();
+    assert_eq!(replayed_logits, patched_logits, "mixed HF Inkling 2 --wsp-patch must match 0-ULP");
 
     // 4. `--save-checkpoint` on mixed HF `wsp edit` fails closed (exit 2) with exact pinned string.
     let bad_ckpt = dir.join("bad_ckpt");

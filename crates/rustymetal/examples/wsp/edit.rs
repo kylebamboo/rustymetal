@@ -156,6 +156,31 @@ pub fn run(args: &EditArgs) -> Result<()> {
         validate_token_vocab(prot, v_eff)?;
     }
 
+    let mut active_inputs: Vec<&std::path::Path> = vec![args.contrastive_spans.as_path()];
+    if let Some(p) = &args.protect_spans {
+        active_inputs.push(p.as_path());
+    }
+    if let Some(p) = &args.corpus {
+        active_inputs.push(p.as_path());
+    }
+    if let Some(sp) = args.session_state.as_deref() {
+        rustymetal::wsp::check_write_destination(sp, &active_inputs)?;
+        if model.w0_identity().is_none() {
+            return Err(Error::Unsupported(rustymetal::wsp::MISSING_W0_IDENTITY_ERR.into()));
+        }
+    }
+
+    let mut session = if let Some(patch_path) = args.wsp_patch.as_deref() {
+        let _ = rustymetal::wsp::apply_wsp_patch_file(&mut model, &args.model, patch_path)?;
+        WeightEditSession::new(&model)?
+    } else if let Some(sp) = args.session_state.as_deref()
+        && sp.exists()
+    {
+        WeightEditSession::load_state(&mut model, sp)?
+    } else {
+        WeightEditSession::new(&model)?
+    };
+
     let corpus_ids: Option<Vec<u32>> = match (&args.corpus, &tok_opt) {
         (Some(p), Some(tok)) => {
             let txt = std::fs::read_to_string(p)
@@ -175,8 +200,6 @@ pub fn run(args: &EditArgs) -> Result<()> {
         Some(c) if budget.take(1) => Some(eval_mean_nll(&model, c)?),
         _ => None,
     };
-
-    let mut session = WeightEditSession::new(&model)?;
     let mut protected_seeded = 0usize;
     let mut protect_records_used = 0usize;
     let mut contrastive_records_used = 0usize;
@@ -675,6 +698,12 @@ pub fn run(args: &EditArgs) -> Result<()> {
     let out_path = args.out_dir.join("edits.json");
     std::fs::write(&out_path, out_doc.to_json())
         .map_err(|e| Error::Io(format!("{}: {e}", out_path.display())))?;
+    if let Some(sp) = args.session_state.as_deref()
+        && accepted_any
+        && session.open_snapshots() == 0
+    {
+        session.save_state_with_active_inputs(&model, sp, &active_inputs)?;
+    }
     export_edited_outputs(
         &model,
         &session,

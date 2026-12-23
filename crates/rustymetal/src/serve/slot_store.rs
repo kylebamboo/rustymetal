@@ -146,8 +146,12 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
     } else {
         String::new()
     };
+    let wsp_extra = match model.wsp_patch_digest {
+        Some(d) => format!(";wsp={}", crate::sha256::format_hex(&d)),
+        None => String::new(),
+    };
     Ok(format!(
-        "v{ver};arch={};layers={};cache_layers={};hidden={};heads={};kv_heads={};head_dim={};inter={};vocab={};rope_theta={};act={};kv_quant={}{};kv_store={};kv_window={:?}{}{};adapter={};steer={};id={}",
+        "v{ver};arch={};layers={};cache_layers={};hidden={};heads={};kv_heads={};head_dim={};inter={};vocab={};rope_theta={};act={};kv_quant={}{};kv_store={};kv_window={:?}{}{};adapter={};steer={}{};id={}",
         arch.join("+"),
         c.num_layers,
         model.cache_layers(),
@@ -175,6 +179,7 @@ pub(crate) fn model_fingerprint(model: &LlamaModel, kv: &KvCacheConfig, model_id
         g4_extra,
         adapter,
         steer,
+        wsp_extra,
         model_id
     ))
 }
@@ -190,6 +195,11 @@ fn fingerprint_diff(want: &str, got: &str) -> String {
         let mine = w.iter().find(|(k2, _)| k2 == k).map_or("<absent>", |(_, v2)| v2.as_str());
         if mine != v {
             diffs.push(format!("{k}: file {v:?} vs server {mine:?}"));
+        }
+    }
+    for (k, v) in &w {
+        if !g.iter().any(|(k2, _)| k2 == k) {
+            diffs.push(format!("{k}: file \"<absent>\" vs server {v:?}"));
         }
     }
     if diffs.is_empty() { "format differs".into() } else { diffs.join("; ") }

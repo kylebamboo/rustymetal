@@ -58,6 +58,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut offload_flag_seen: Option<String> = None;
     let mut only_pos = false;
     let mut draft_path: Option<String> = None;
+    let mut wsp_patch: Option<String> = None;
     let mut mmproj: Vec<std::path::PathBuf> = Vec::new();
     let mut allow_mmproj_mismatch = false;
     let mut tq4_protect_explicit = false;
@@ -257,6 +258,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     let (p, sc) = val.rsplit_once(':').unwrap_or_else(|| bad("FILE:SCALE"));
                     cvecs.push((p.into(), sc.parse().unwrap_or_else(|_| bad("FILE:SCALE with a numeric scale"))));
                 }
+                "--wsp-patch" => wsp_patch = Some(val),
                 "--attn" => attn = Some(val.parse().unwrap_or_else(|_| bad("exact or flash"))),
                 "--matmul" => matmul = val.parse().unwrap_or_else(|_| bad("exact or split-k")),
                 "--mtp" => cfg.mtp_draft_k = Some(val.parse().unwrap_or_else(|_| bad("0, 1, 2, or 3"))),
@@ -375,6 +377,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             (img_min.is_some() || img_max.is_some(), "--image-min-tokens / --image-max-tokens", "set them per model in a --models-config file"),
             (alias_opt.is_some(), "--alias", "name each model with -m ALIAS=PATH"),
             (!cvecs.is_empty() || cvec_range.is_some(), "--control-vector*", "control vectors need a single model"),
+            (wsp_patch.is_some(), "--wsp-patch", "set \"wsp_patch\" per model in a --models-config file"),
             (low_mem, "--low-mem", "set prefill_chunk / attn / kv_quant per model in a --models-config file"),
             (slots_auto, "--slots auto", "give --slots N, or per-model \"slots\" in a --models-config file"),
             (
@@ -430,6 +433,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
 
     let Some(model_str) = model_opt else { usage() };
+    let path = Path::new(&model_str);
+    if wsp_patch.is_some()
+        && let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_model_path(path)
+    {
+        eprintln!("error: {msg}");
+        std::process::exit(2);
+    }
     if prefill_time_budget_ms.is_some() {
         return Err(Error::InvalidArgument(
             "--prefill-time-budget-ms requires multi-model router mode (-m ALIAS=PATH, multiple -m, or --models-config)".into(),
@@ -450,12 +460,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         .map_err(|e| Error::Io(format!("cannot bind {bind_addr}: {e}")))?;
     let loading = LoadingResponder::spawn(&listener)?;
 
-    let path = Path::new(&model_str);
     cfg.alias = alias_opt.unwrap_or_else(|| default_alias(path));
     let device = if cpu { Device::Cpu } else { Device::Gpu };
 
     let t0 = Instant::now();
     if rustymetal::encoder::is_encoder_path(path) {
+        if wsp_patch.is_some() {
+            eprintln!("error: {}", rustymetal::wsp::WSP_PATCH_UNSUPPORTED_MODEL_ERR);
+            std::process::exit(2);
+        }
         return run_encoder_serve(
             path,
             device,
@@ -499,6 +512,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
+    if let Some(ref wp) = wsp_patch {
+        rustymetal::wsp::apply_wsp_patch_file(&mut model, path, Path::new(wp))?;
+    }
     // Persisted KV (slot files, disk prompt cache) is only valid for the same weights: fold every
     // loaded adapter (and its startup scale) into the model identity. The per-request adapter set
     // is handled by the server (only base-set KV is persisted).
@@ -507,6 +523,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         model_id.push_str(&format!("+lora:{}@{}", rustymetal::serve::slot_store::file_identity(Path::new(&l.path)), l.scale));
     }
     rustymetal::mmproj::fold_mmproj_identities(&mut model_id, &mmproj);
+    if let Some(d) = model.wsp_patch_digest() {
+        model_id.push_str(&format!(";wsp={}", rustymetal::sha256::format_hex(&d)));
+    }
     if cfg.lora.len() == 1 && !cfg.lora_init_without_apply && cfg.lora[0].scale == 1.0 && has_modules_to_save(&cfg.lora[0].path) {
         // modules_to_save replaces base weights: only attachable globally (no per-request selection).
         eprintln!("{}: adapter has modules_to_save: attached globally (per-request \"lora\" unavailable)", cfg.lora[0].path);

@@ -22,7 +22,9 @@
 mod generate;
 mod models;
 mod wsp;
+mod wsp_state;
 mod wsp_util;
+pub use wsp_state::{rx_wsp_session_load_state, rx_wsp_session_save_state};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -130,6 +132,7 @@ pub(crate) struct ModelSlot {
     pub(crate) lock: RwLock<rustymetal::nn::LlamaModel>,
     pub(crate) epoch: AtomicU64,
     pub(crate) active_wsp_session: AtomicU64,
+    pub(crate) wsp_dirty: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn wsp_sessions() -> &'static Registry<Arc<Mutex<wsp::WspSessionSlot>>> {

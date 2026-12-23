@@ -42,6 +42,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         || parsed.fuse_adapter.is_some()
         || parsed.draft_model_path.is_some();
     let dir = std::path::Path::new(parsed.dir.as_str());
+    if parsed.wsp_patch.is_some()
+        && let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_model_path(dir)
+    {
+        eprintln!("error: {msg}");
+        std::process::exit(2);
+    }
 
     let t0 = Instant::now();
     if parsed.low_mem {
@@ -66,6 +72,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
         (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
     };
+    if let Some(wp) = &parsed.wsp_patch {
+        rustymetal::wsp::apply_wsp_patch_file(&mut model, dir, std::path::Path::new(wp))?;
+    }
     if let Some(a) = &parsed.adapter {
         rustymetal::lora::LoraAdapter::load_into(a, &mut model)?;
     }

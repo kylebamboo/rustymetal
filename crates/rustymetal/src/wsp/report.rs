@@ -73,7 +73,7 @@ fn bits_array(vals: &[f32]) -> Json {
     Json::Array(vals.iter().map(|&x| Json::from_u64(u64::from(x.to_bits()))).collect())
 }
 
-fn serialize_replay_op(
+pub(crate) fn serialize_replay_op(
     applied: &super::session::AppliedEdit,
     op: &EditOp,
     prefix: &str,
@@ -288,22 +288,136 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
     let ops_arr = ops_val
         .as_array()
         .ok_or_else(|| Error::InvalidArgument("edits.json: ops must be an array".into()))?;
+    parse_ops_array(ops_arr, "edits.json")
+}
 
+/// Deterministic SHA-256 digest of a canonical ordered `EditOp` slice (`"rustymetal-wsp-ops-v1\0"`).
+pub fn canonical_ops_digest(ops: &[EditOp]) -> [u8; 32] {
+    let mut h = crate::sha256::Sha256::new();
+    h.update(b"rustymetal-wsp-ops-v1\0");
+    h.update_u64_le(ops.len() as u64);
+    let feed_cols = |h: &mut crate::sha256::Sha256, cols: &[usize]| {
+        h.update_u64_le(cols.len() as u64);
+        for &c in cols {
+            h.update_u64_le(c as u64);
+        }
+    };
+    let feed_f32s = |h: &mut crate::sha256::Sha256, vals: &[f32]| {
+        h.update_u64_le(vals.len() as u64);
+        for &v in vals {
+            h.update_u32_le(v.to_bits());
+        }
+    };
+    let feed_col_target = |h: &mut crate::sha256::Sha256, t: ColumnTarget| {
+        let code: u8 = match t {
+            ColumnTarget::AttnOut => 0,
+            ColumnTarget::DenseMlp => 1,
+            ColumnTarget::SharedExpert => 2,
+        };
+        h.update(&[code]);
+    };
+    let feed_exp_target = |h: &mut crate::sha256::Sha256, t: ExpertTarget| {
+        let code: u8 = match t {
+            ExpertTarget::MoeDown => 0,
+            ExpertTarget::Gemma4MoeDown => 1,
+        };
+        h.update(&[code]);
+    };
+    for op in ops {
+        match op {
+            EditOp::ProjectColumns { layer, target, cols, dir_f32, alpha, norm_preserving } => {
+                h.update(&[1]);
+                h.update_u64_le(*layer as u64);
+                feed_col_target(&mut h, *target);
+                feed_cols(&mut h, cols);
+                feed_f32s(&mut h, dir_f32);
+                h.update_u32_le(alpha.to_bits());
+                h.update(&[u8::from(*norm_preserving)]);
+            }
+            EditOp::ScaleColumns { layer, target, cols, scale } => {
+                h.update(&[2]);
+                h.update_u64_le(*layer as u64);
+                feed_col_target(&mut h, *target);
+                feed_cols(&mut h, cols);
+                h.update_u32_le(scale.to_bits());
+            }
+            EditOp::ScaleAttentionHead { layer, head, scale } => {
+                h.update(&[3]);
+                h.update_u64_le(*layer as u64);
+                h.update_u64_le(*head as u64);
+                h.update_u32_le(scale.to_bits());
+            }
+            EditOp::AddRank1 { layer, target, cols, u_f32, v_f32, alpha } => {
+                h.update(&[4]);
+                h.update_u64_le(*layer as u64);
+                feed_col_target(&mut h, *target);
+                feed_cols(&mut h, cols);
+                feed_f32s(&mut h, u_f32);
+                feed_f32s(&mut h, v_f32);
+                h.update_u32_le(alpha.to_bits());
+            }
+            EditOp::ProjectExpertColumns {
+                layer,
+                target,
+                expert,
+                cols,
+                dir_f32,
+                alpha,
+                norm_preserving,
+            } => {
+                h.update(&[5]);
+                h.update_u64_le(*layer as u64);
+                feed_exp_target(&mut h, *target);
+                h.update_u64_le(*expert as u64);
+                feed_cols(&mut h, cols);
+                feed_f32s(&mut h, dir_f32);
+                h.update_u32_le(alpha.to_bits());
+                h.update(&[u8::from(*norm_preserving)]);
+            }
+            EditOp::ScaleExpertColumns { layer, target, expert, cols, scale } => {
+                h.update(&[6]);
+                h.update_u64_le(*layer as u64);
+                feed_exp_target(&mut h, *target);
+                h.update_u64_le(*expert as u64);
+                feed_cols(&mut h, cols);
+                h.update_u32_le(scale.to_bits());
+            }
+            EditOp::ScaleExpertScalar { layer, expert, scale } => {
+                h.update(&[7]);
+                h.update_u64_le(*layer as u64);
+                h.update_u64_le(*expert as u64);
+                h.update_u32_le(scale.to_bits());
+            }
+            EditOp::ScaleExpertScalarsBatch { layer, multipliers } => {
+                h.update(&[8]);
+                h.update_u64_le(*layer as u64);
+                h.update_u64_le(multipliers.len() as u64);
+                for &(e, m) in multipliers {
+                    h.update_u64_le(e as u64);
+                    h.update_u32_le(m.to_bits());
+                }
+            }
+        }
+    }
+    h.finalize()
+}
+
+pub(crate) fn parse_ops_array(ops_arr: &[Json], label: &str) -> Result<Vec<ParsedReplayOp>> {
     let mut out = Vec::with_capacity(ops_arr.len());
     for (i, item) in ops_arr.iter().enumerate() {
         if item.as_object().is_none() {
             return Err(Error::InvalidArgument(format!(
-                "edits.json ops[{i}]: entry must be an object"
+                "{label} ops[{i}]: entry must be an object"
             )));
         }
         let req = |field: &str| -> Result<&Json> {
             item.get(field).filter(|v| !v.is_null()).ok_or_else(|| {
-                Error::InvalidArgument(format!("edits.json ops[{i}]: missing field {field}"))
+                Error::InvalidArgument(format!("{label} ops[{i}]: missing field {field}"))
             })
         };
         let op_kind = req("op_kind")?
             .as_str()
-            .ok_or_else(|| Error::InvalidArgument(format!("edits.json ops[{i}]: op_kind must be a string")))?;
+            .ok_or_else(|| Error::InvalidArgument(format!("{label} ops[{i}]: op_kind must be a string")))?;
         if !matches!(
             op_kind,
             "project_columns"
@@ -316,7 +430,7 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
                 | "scale_expert_scalars_batch"
         ) {
             return Err(Error::InvalidArgument(format!(
-                "edits.json ops[{i}]: unknown op_kind {op_kind:?}"
+                "{label} ops[{i}]: unknown op_kind {op_kind:?}"
             )));
         }
 
@@ -326,7 +440,7 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
                 .and_then(|u| usize::try_from(u).ok())
                 .ok_or_else(|| {
                     Error::InvalidArgument(format!(
-                        "edits.json ops[{i}]: field {field} must be a non-negative integer"
+                        "{label} ops[{i}]: field {field} must be a non-negative integer"
                     ))
                 })
         };
@@ -336,21 +450,21 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
                 .and_then(|u| u32::try_from(u).ok())
                 .ok_or_else(|| {
                     Error::InvalidArgument(format!(
-                        "edits.json ops[{i}]: field {field} must be a u32 bit pattern"
+                        "{label} ops[{i}]: field {field} must be a u32 bit pattern"
                     ))
                 })?;
             Ok(f32::from_bits(bits))
         };
         let req_bool = |field: &str| -> Result<bool> {
             req(field)?.as_bool().ok_or_else(|| {
-                Error::InvalidArgument(format!("edits.json ops[{i}]: field {field} must be a boolean"))
+                Error::InvalidArgument(format!("{label} ops[{i}]: field {field} must be a boolean"))
             })
         };
         let req_usize_vec = |field: &str| -> Result<Vec<usize>> {
             req(field)?
                 .as_array()
                 .ok_or_else(|| {
-                    Error::InvalidArgument(format!("edits.json ops[{i}]: field {field} must be an array"))
+                    Error::InvalidArgument(format!("{label} ops[{i}]: field {field} must be an array"))
                 })?
                 .iter()
                 .map(|v| {
@@ -358,7 +472,7 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
                         .and_then(|u| usize::try_from(u).ok())
                         .ok_or_else(|| {
                             Error::InvalidArgument(format!(
-                                "edits.json ops[{i}]: field {field} entries must be non-negative integers"
+                                "{label} ops[{i}]: field {field} entries must be non-negative integers"
                             ))
                         })
                 })
@@ -368,7 +482,7 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
             req(field)?
                 .as_array()
                 .ok_or_else(|| {
-                    Error::InvalidArgument(format!("edits.json ops[{i}]: field {field} must be an array"))
+                    Error::InvalidArgument(format!("{label} ops[{i}]: field {field} must be an array"))
                 })?
                 .iter()
                 .map(|v| {
@@ -377,7 +491,7 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
                         .map(f32::from_bits)
                         .ok_or_else(|| {
                             Error::InvalidArgument(format!(
-                                "edits.json ops[{i}]: field {field} entries must be u32 bit patterns"
+                                "{label} ops[{i}]: field {field} entries must be u32 bit patterns"
                             ))
                         })
                 })
@@ -385,27 +499,27 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
         };
         let req_col_target = || -> Result<ColumnTarget> {
             let tk = req("target_kind")?.as_str().ok_or_else(|| {
-                Error::InvalidArgument(format!("edits.json ops[{i}]: field target_kind must be a string"))
+                Error::InvalidArgument(format!("{label} ops[{i}]: field target_kind must be a string"))
             })?;
             match tk {
                 "attn_out" => Ok(ColumnTarget::AttnOut),
                 "dense_mlp" => Ok(ColumnTarget::DenseMlp),
                 "shared_expert" => Ok(ColumnTarget::SharedExpert),
                 other => Err(Error::InvalidArgument(format!(
-                    "edits.json ops[{i}]: target {} not found in model",
+                    "{label} ops[{i}]: target {} not found in model",
                     item_target_label(item, other)
                 ))),
             }
         };
         let req_exp_target = || -> Result<ExpertTarget> {
             let tk = req("target_kind")?.as_str().ok_or_else(|| {
-                Error::InvalidArgument(format!("edits.json ops[{i}]: field target_kind must be a string"))
+                Error::InvalidArgument(format!("{label} ops[{i}]: field target_kind must be a string"))
             })?;
             match tk {
                 "moe_down" => Ok(ExpertTarget::MoeDown),
                 "moe_down_parallel" => Ok(ExpertTarget::Gemma4MoeDown),
                 other => Err(Error::InvalidArgument(format!(
-                    "edits.json ops[{i}]: target {} not found in model",
+                    "{label} ops[{i}]: target {} not found in model",
                     item_target_label(item, other)
                 ))),
             }
@@ -471,14 +585,14 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
             "scale_expert_scalars_batch" => {
                 let mult_arr = req("multipliers")?.as_array().ok_or_else(|| {
                     Error::InvalidArgument(format!(
-                        "edits.json ops[{i}]: field multipliers must be an array"
+                        "{label} ops[{i}]: field multipliers must be an array"
                     ))
                 })?;
                 let mut multipliers = Vec::with_capacity(mult_arr.len());
                 for pair in mult_arr {
                     let Some([e_val, s_val]) = pair.as_array() else {
                         return Err(Error::InvalidArgument(format!(
-                            "edits.json ops[{i}]: multipliers entries must be [expert, scale_bits]"
+                            "{label} ops[{i}]: multipliers entries must be [expert, scale_bits]"
                         )));
                     };
                     let e = e_val
@@ -486,7 +600,7 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
                         .and_then(|u| usize::try_from(u).ok())
                         .ok_or_else(|| {
                             Error::InvalidArgument(format!(
-                                "edits.json ops[{i}]: multiplier expert must be an integer"
+                                "{label} ops[{i}]: multiplier expert must be an integer"
                             ))
                         })?;
                     let sb = s_val
@@ -494,7 +608,7 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
                         .and_then(|u| u32::try_from(u).ok())
                         .ok_or_else(|| {
                             Error::InvalidArgument(format!(
-                                "edits.json ops[{i}]: multiplier scale_bits must be a u32"
+                                "{label} ops[{i}]: multiplier scale_bits must be a u32"
                             ))
                         })?;
                     multipliers.push((e, f32::from_bits(sb)));

@@ -13,7 +13,10 @@
 mod header;
 mod staging;
 
-pub(crate) use header::{read_patched_source_tensor_dtype, read_patched_source_tensor_names};
+pub(crate) use header::{
+    bad_weight_map_shard_name, parse_shard_header, read_patched_source_tensor_dtype,
+    read_patched_source_tensor_names,
+};
 #[doc(hidden)]
 pub use header::{MIXED_HF_SAVE_CHECKPOINT_ERR, is_inkling2_hf_config, is_quantized_or_mixed_hf_dir};
 #[doc(hidden)]
@@ -30,8 +33,7 @@ use crate::json;
 use crate::{Array, Error, Result};
 use header::{
     ParsedShardHeader, ShardTensorInfo, SourcePlan, ValidatedPatch,
-    check_out_dir_no_extra_tensors, discover_source, is_weight_file, parse_shard_header,
-    validate_patch_inner,
+    check_out_dir_no_extra_tensors, discover_source, is_weight_file, validate_patch_inner,
 };
 #[cfg(not(test))]
 use staging::{CowStageOutcome, StagedGuard, open_staged_file, stage_cow_clone_with, stage_symlink_with};
@@ -218,11 +220,20 @@ fn stream_touched_shard(
     src_path: &Path,
     hdr: &ParsedShardHeader,
     validated: &HashMap<String, ValidatedPatch>,
+    extra_metadata: &[(&str, &str)],
     dst_file: File,
     tmp_path: &Path,
     buf: &mut [u8],
 ) -> Result<u64> {
-    let (hbytes, data_bytes) = build_shard_header_bytes(&hdr.tensors, &hdr.metadata)?;
+    let mut merged_meta = hdr.metadata.clone();
+    for &(k, v) in extra_metadata {
+        if let Some((_, existing)) = merged_meta.iter_mut().find(|(ek, _)| ek == k) {
+            *existing = v.to_string();
+        } else {
+            merged_meta.push((k.to_string(), v.to_string()));
+        }
+    }
+    let (hbytes, data_bytes) = build_shard_header_bytes(&hdr.tensors, &merged_meta)?;
     let io_src = |e: std::io::Error| Error::Io(format!("{}: {e}", src_path.display()));
     let io_dst = |e: std::io::Error| Error::Io(format!("{}: {e}", tmp_path.display()));
     let mut src_file = File::open(src_path).map_err(io_src)?;
@@ -261,18 +272,23 @@ fn stream_touched_shard(
 #[allow(clippy::too_many_arguments)]
 fn cow_patch_touched_shard<C, W>(
     out_dir: &Path, dst_fname: &str, rand: &str, canon_src_shard: &Path, hdr: &ParsedShardHeader,
-    validated: &HashMap<String, ValidatedPatch>, guard: &mut StagedGuard, buf: &mut [u8],
-    clone_fn: &mut C, write_at_fn: &mut W,
+    validated: &HashMap<String, ValidatedPatch>, extra_metadata: &[(&str, &str)],
+    guard: &mut StagedGuard, buf: &mut [u8], clone_fn: &mut C, write_at_fn: &mut W,
 ) -> Result<(PathBuf, u64)>
 where
     C: FnMut(&File, &File, &CStr) -> std::io::Result<()>,
     W: FnMut(&File, &[u8], u64) -> std::io::Result<()>,
 {
+    if !extra_metadata.is_empty() {
+        let (tmp, file) = open_staged_file(out_dir, dst_fname, rand, guard)?;
+        let nb = stream_touched_shard(canon_src_shard, hdr, validated, extra_metadata, file, &tmp, buf)?;
+        return Ok((tmp, nb));
+    }
     let src_len = std::fs::metadata(canon_src_shard).map_err(|e| Error::Io(format!("{}: {e}", canon_src_shard.display())))?.len();
     let tmp = match stage_cow_clone_with(out_dir, dst_fname, rand, canon_src_shard, guard, clone_fn)? {
         CowStageOutcome::FallbackToStream => {
             let (tmp, file) = open_staged_file(out_dir, dst_fname, rand, guard)?;
-            let nb = stream_touched_shard(canon_src_shard, hdr, validated, file, &tmp, buf)?;
+            let nb = stream_touched_shard(canon_src_shard, hdr, validated, extra_metadata, file, &tmp, buf)?;
             return Ok((tmp, nb));
         }
         CowStageOutcome::Cloned(tmp) => tmp,
@@ -499,19 +515,23 @@ pub fn save_patched_safetensors(
         .map(|(rep, _)| rep)
 }
 
+/// Like [`save_patched_safetensors`], stamping `extra_metadata` into modified shard `__metadata__`.
+pub fn save_patched_safetensors_with_metadata(
+    src_dir: impl AsRef<Path>, out_dir: impl AsRef<Path>, patches: &[PatchTensor], opts: &PatchOpts,
+    extra_metadata: &[(&str, &str)],
+) -> Result<PatchedReport> {
+    save_patched_safetensors_inner(
+        src_dir.as_ref(), out_dir.as_ref(), patches, opts, extra_metadata,
+        kernels::metal::sys::clone_file_exclusive, |file, slice, off| file.write_all_at(slice, off),
+    ).map(|(rep, _)| rep)
+}
+
 pub(crate) fn save_patched_safetensors_with_paths(
-    src_dir: &Path,
-    out_dir: &Path,
-    patches: &[PatchTensor],
-    opts: &PatchOpts,
+    src_dir: &Path, out_dir: &Path, patches: &[PatchTensor], opts: &PatchOpts,
 ) -> Result<(PatchedReport, Vec<PathBuf>)> {
     save_patched_safetensors_inner(
-        src_dir,
-        out_dir,
-        patches,
-        opts,
-        kernels::metal::sys::clone_file_exclusive,
-        |file, slice, off| file.write_all_at(slice, off),
+        src_dir, out_dir, patches, opts, &[],
+        kernels::metal::sys::clone_file_exclusive, |file, slice, off| file.write_all_at(slice, off),
     )
 }
 
@@ -528,7 +548,7 @@ where
     C: FnMut(&File, &File, &CStr) -> std::io::Result<()>,
     W: FnMut(&File, &[u8], u64) -> std::io::Result<()>,
 {
-    save_patched_safetensors_inner(src_dir, out_dir, patches, opts, clone_fn, write_at_fn)
+    save_patched_safetensors_inner(src_dir, out_dir, patches, opts, &[], clone_fn, write_at_fn)
         .map(|(rep, _)| rep)
 }
 
@@ -537,6 +557,7 @@ fn save_patched_safetensors_inner<C, W>(
     out_dir: &Path,
     patches: &[PatchTensor],
     opts: &PatchOpts,
+    extra_metadata: &[(&str, &str)],
     mut clone_fn: C,
     mut write_at_fn: W,
 ) -> Result<(PatchedReport, Vec<PathBuf>)>
@@ -586,6 +607,7 @@ where
                 canon_src_shard,
                 hdr,
                 validated,
+                extra_metadata,
                 &mut guard,
                 &mut byte_buf,
                 &mut clone_fn,

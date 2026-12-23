@@ -79,6 +79,13 @@ pub struct LlamaModel {
     pub max_position_embeddings: Option<usize>,
     /// Optional GGUF `{arch}.pooling_type` (`0` = None, `1` = Mean, `2` = Cls, `3` = Last).
     pub pooling_type: Option<u32>,
+    /// Deterministic header-only identity for safetensors base checkpoints (`None` for GGUF,
+    /// non-Inkling-2 quantized checkpoints, and synthetic in-memory models).
+    pub(crate) w0_identity: Option<crate::wsp::W0Identity>,
+    /// `true` once any in-place WSP weight edit or `--wsp-patch` has mutated this model.
+    pub(crate) wsp_mutated: bool,
+    /// Canonical SHA-256 digest of applied WSP `ops[]` (folded into `serve` KV-cache fingerprints).
+    pub(crate) wsp_patch_digest: Option<[u8; 32]>,
 }
 
 /// The weights [`LlamaModel::from_weights`] builds from: borrowed (kept whole) or owned
@@ -104,6 +111,22 @@ impl WeightSrc<'_> {
 }
 
 impl LlamaModel {
+    /// Deterministic header-only identity for safetensors base checkpoints (`None` for GGUF,
+    /// non-Inkling-2 quantized checkpoints, and synthetic in-memory models).
+    pub fn w0_identity(&self) -> Option<&crate::wsp::W0Identity> {
+        self.w0_identity.as_ref()
+    }
+
+    /// Returns `true` if any in-place WSP edit or `--wsp-patch` has mutated this model.
+    pub fn wsp_mutated(&self) -> bool {
+        self.wsp_mutated
+    }
+
+    /// Canonical SHA-256 digest of applied WSP `ops[]`, if any.
+    pub fn wsp_patch_digest(&self) -> Option<[u8; 32]> {
+        self.wsp_patch_digest
+    }
+
     /// Effective matmul schedule: `MatmulImpl::Fast` when `self.exec_mode == ExecMode::Fast`,
     /// otherwise `self.matmul_impl`.
     pub fn effective_matmul(&self) -> crate::MatmulImpl {
@@ -162,6 +185,17 @@ impl LlamaModel {
         m.sampling_arch = sampling_arch;
         m.source_dir = Some(dir.to_path_buf());
         m.max_position_embeddings = max_pos;
+        let is_ink_hf =
+            crate::finetune::export::is_inkling2_hf_config(&root) && m.inkling2.is_some();
+        if is_ink_hf
+            || (!crate::finetune::export::is_quantized_or_mixed_hf_dir(dir)
+                && m.config.quantization.is_none())
+        {
+            m.w0_identity = match borrowed {
+                None => Some(crate::wsp::W0Identity::from_safetensors_dir(dir, &m)?),
+                Some(_) => crate::wsp::W0Identity::from_safetensors_dir(dir, &m).ok(),
+            };
+        }
         Ok(m)
     }
 
@@ -313,6 +347,9 @@ impl LlamaModel {
             source_dir: None,
             max_position_embeddings: None,
             pooling_type: None,
+            w0_identity: None,
+            wsp_mutated: false,
+            wsp_patch_digest: None,
             f32_residual: false,
             checkpoint_every: 0,
         })

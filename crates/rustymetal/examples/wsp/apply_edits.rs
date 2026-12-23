@@ -7,7 +7,7 @@
 use super::ApplyEditsArgs;
 use super::common::{is_gguf_path, load_wsp_model};
 use rustymetal::finetune::export::check_patched_export_dirs;
-use rustymetal::finetune::{PatchOpts, save_patched_safetensors};
+use rustymetal::finetune::{PatchOpts, save_patched_safetensors_with_metadata};
 use rustymetal::wsp::report::{
     collect_patched_tensors, parse_edits_json_v2, replay_edits_json,
 };
@@ -47,11 +47,18 @@ pub fn run(args: &ApplyEditsArgs) -> Result<()> {
         rustymetal::alloc::clear_cache();
     }
     let patches = collect_patched_tensors(&model, &args.model, &session)?;
-    save_patched_safetensors(
+    let digest_hex = rustymetal::sha256::format_hex(&session.ops_digest());
+    let extra: Vec<(&str, &str)> = if session.edit_count() > 0 {
+        vec![(rustymetal::wsp::WSP_EXPORT_METADATA_KEY, digest_hex.as_str())]
+    } else {
+        Vec::new()
+    };
+    save_patched_safetensors_with_metadata(
         &args.model,
         &args.out,
         &patches,
         &PatchOpts { copy_shards: args.copy_shards },
+        &extra,
     )?;
     println!("{}", args.out.display());
     Ok(())

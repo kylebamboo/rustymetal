@@ -457,6 +457,22 @@ rx_status_t rx_wsp_scale_expert_scalar(
     size_t expert,
     float scale
 );
+/* Atomically persist WSP session state (header-only W0 identity, collinearity floor, MGS bases,
+ * and ordered ops[]) to `path` as `session.json` (`schema_version: 1`). Fails closed if any
+ * snapshot frame is open, the model lacks a safetensors W0 identity, or `path` is unsafe. */
+rx_status_t rx_wsp_session_save_state(
+    rx_wsp_session_handle session,
+    const char *path
+);
+/* Load `session.json` (`schema_version: 1`) from `path`, verify W0 identity and orthonormal bases,
+ * replay ops[] atomically (0-ULP rollback on error), and open a new WSP session handle. Bumps the
+ * model KV-cache epoch when `!ops.is_empty()` and refuses already-edited models. */
+rx_status_t rx_wsp_session_load_state(
+    rx_model_handle model,
+    uint64_t max_forwards,
+    const char *path,
+    rx_wsp_session_handle *out_session
+);
 
 #ifdef __cplusplus
 }

@@ -138,15 +138,11 @@ fn check_op_target_in_model(
     Ok(())
 }
 
-/// Replay ordered `ops[]` from an `edits.json` (`schema_version: 2`) onto `model` using a fresh
-/// [`WeightEditSession`], pre-validating all targets upfront, performing scoped detach on touched
-/// Inkling 2 layers/targets, and rolling back atomically on error.
-pub fn replay_edits_json(
+pub(crate) fn prevalidate_and_detach_ops(
     model: &mut LlamaModel,
     src_dir: Option<&Path>,
-    edits_json_text: &str,
-) -> Result<WeightEditSession> {
-    let parsed_ops = parse_edits_json_v2(edits_json_text)?;
+    parsed_ops: &[ParsedReplayOp],
+) -> Result<()> {
     let src_names = match src_dir {
         Some(d) => Some(crate::finetune::export::read_patched_source_tensor_names(d)?),
         None => None,
@@ -159,7 +155,7 @@ pub fn replay_edits_json(
         let mut touched_layers: BTreeSet<usize> = BTreeSet::new();
         let mut need_attn = false;
         let mut need_moe = false;
-        for entry in &parsed_ops {
+        for entry in parsed_ops {
             match &entry.op {
                 EditOp::ProjectColumns { layer, target, .. }
                 | EditOp::ScaleColumns { layer, target, .. }
@@ -193,9 +189,18 @@ pub fn replay_edits_json(
             )?;
         }
     }
+    Ok(())
+}
+
+pub(crate) fn replay_parsed_ops(
+    model: &mut LlamaModel,
+    src_dir: Option<&Path>,
+    parsed_ops: &[ParsedReplayOp],
+) -> Result<WeightEditSession> {
+    prevalidate_and_detach_ops(model, src_dir, parsed_ops)?;
     let mut session = WeightEditSession::new(model)?;
     session.snapshot();
-    for entry in &parsed_ops {
+    for entry in parsed_ops {
         if let Err(e) = session.apply(model, &entry.op) {
             let _ = session.rollback(model);
             return Err(e);
@@ -203,6 +208,18 @@ pub fn replay_edits_json(
     }
     let _ = session.commit();
     Ok(session)
+}
+
+/// Replay ordered `ops[]` from an `edits.json` (`schema_version: 2`) onto `model` using a fresh
+/// [`WeightEditSession`], pre-validating all targets upfront, performing scoped detach on touched
+/// Inkling 2 layers/targets, and rolling back atomically on error.
+pub fn replay_edits_json(
+    model: &mut LlamaModel,
+    src_dir: Option<&Path>,
+    edits_json_text: &str,
+) -> Result<WeightEditSession> {
+    let parsed_ops = parse_edits_json_v2(edits_json_text)?;
+    replay_parsed_ops(model, src_dir, &parsed_ops)
 }
 
 /// Collect deduplicated [`PatchTensor`]s for all applied edits in `session` against `model` and

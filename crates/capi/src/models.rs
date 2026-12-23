@@ -23,6 +23,7 @@ pub(crate) fn new_model_slot(m: LlamaModel) -> Arc<ModelSlot> {
         lock: RwLock::new(m),
         epoch: AtomicU64::new(0),
         active_wsp_session: AtomicU64::new(0),
+        wsp_dirty: std::sync::atomic::AtomicBool::new(false),
     })
 }
 

@@ -11,6 +11,8 @@ pub struct ModelEntryConfig {
     /// Model directory or `.gguf` path (`None` only for pre-loaded in-memory Rust API models).
     pub path: Option<PathBuf>,
     pub draft_path: Option<PathBuf>,
+    /// Optional WSP `edits.json` / `session.json` overlay applied in-memory at load (`--wsp-patch`).
+    pub wsp_patch: Option<PathBuf>,
     /// Multimodal projector GGUF path(s) (`--mmproj`, repeatable for vision + audio).
     pub mmproj: Vec<PathBuf>,
     /// Override non-structural `--mmproj` metadata `(family, tier, task)` tag mismatches.
@@ -46,6 +48,7 @@ impl ModelEntryConfig {
             alias,
             path,
             draft_path: None,
+            wsp_patch: None,
             mmproj: Vec::new(),
             allow_mmproj_mismatch: false,
             image_tokens: (None, None),

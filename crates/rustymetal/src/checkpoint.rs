@@ -102,6 +102,9 @@ impl LlamaModel {
             source_dir: self.source_dir.clone(),
             max_position_embeddings: self.max_position_embeddings,
             pooling_type: self.pooling_type,
+            w0_identity: self.w0_identity.clone(),
+            wsp_mutated: self.wsp_mutated,
+            wsp_patch_digest: self.wsp_patch_digest,
             // Replays are forward-only and never traced; keep the flag off defensively.
             checkpoint_every: 0,
         })

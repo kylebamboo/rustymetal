@@ -240,6 +240,7 @@ pub(crate) fn apply_op_locked(
         return Err(FfiError::InvalidArg("model epoch changed outside WSP session".into()));
     }
     slot.session.apply(&mut model, op)?;
+    slot.model_slot.wsp_dirty.store(true, Ordering::SeqCst);
     slot.expected_epoch = slot.model_slot.epoch.fetch_add(1, Ordering::SeqCst) + 1;
     Ok(())
 }
