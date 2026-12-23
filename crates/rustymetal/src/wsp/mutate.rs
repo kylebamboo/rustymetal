@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 pub(crate) use super::detach::{count_model_params, has_any_offloaded_moe};
 pub use super::detach::{
-    detach_mapped_float_wsp_targets, has_any_float_moe_target, has_any_float_wsp_target,
+    detach_mapped_float_wsp_targets, detach_mapped_float_wsp_targets_for,
+    has_any_float_moe_target, has_any_float_wsp_target, maybe_cap_wsp_metal_pool,
+    metal_wired_headroom_bytes,
 };
 
 /// Stored raw bit pattern of one matrix column (`rows` elements), used for zero-arithmetic

@@ -105,6 +105,25 @@ enum DetachSlot {
 /// Must be called **before** [`super::WeightEditSession::new`] so `ModelFingerprint` captures
 /// the detached `NodeId`s. On error, `model` is left completely untouched.
 pub fn detach_mapped_float_wsp_targets(model: &mut LlamaModel) -> Result<usize> {
+    detach_mapped_float_wsp_targets_for(model, None, true, true)
+}
+
+/// Scoped variant of [`detach_mapped_float_wsp_targets`]: detaches only float WSP targets on
+/// layers in `layers` (all layers when `None`) for attention (`attn == true`) and/or MoE/FFN
+/// (`moe == true`), leaving untouched layers and targets zero-copy `mmap`-ed.
+///
+/// Must be called **before** [`super::WeightEditSession::new`] so `ModelFingerprint` captures
+/// the detached `NodeId`s. On error, `model` is left completely untouched.
+pub fn detach_mapped_float_wsp_targets_for(
+    model: &mut LlamaModel,
+    layers: Option<&[usize]>,
+    attn: bool,
+    moe: bool,
+) -> Result<usize> {
+    if !attn && !moe {
+        return Ok(0);
+    }
+    let layer_ok = |l: usize| layers.is_none_or(|ls| ls.contains(&l));
     let mut staged: Vec<(DetachSlot, Array)> = Vec::new();
     let mut consider = |slot: DetachSlot, w: &Array| -> Result<()> {
         if !w.dtype().is_float() {
@@ -127,45 +146,63 @@ pub fn detach_mapped_float_wsp_targets(model: &mut LlamaModel) -> Result<usize> 
 
     if let Some(ink) = &model.inkling2 {
         for (ip, layer) in ink.layers.iter().enumerate() {
-            if let Linear::Dense { w, .. } = &layer.o_proj {
+            if !layer_ok(ip) {
+                continue;
+            }
+            if attn
+                && let Linear::Dense { w, .. } = &layer.o_proj
+            {
                 consider(DetachSlot::InkOProj(ip), w)?;
             }
-            if let Experts::Dense { w } = &layer.moe.down {
+            if moe
+                && let Experts::Dense { w } = &layer.moe.down
+            {
                 consider(DetachSlot::InkMoeDown(ip), w)?;
             }
         }
     }
     for (i, blk) in model.layers.iter().enumerate() {
-        if let Mixer::Attention(a) = &blk.mixer
+        if !layer_ok(i) {
+            continue;
+        }
+        if attn
+            && let Mixer::Attention(a) = &blk.mixer
             && let Linear::Dense { w, .. } = &a.o
         {
             consider(DetachSlot::StdOProj(i), w)?;
         }
-        match &blk.mlp {
-            FeedForward::Dense(mlp) => {
-                if let Linear::Dense { w, .. } = &mlp.down {
-                    consider(DetachSlot::StdDenseDown(i), w)?;
+        if moe {
+            match &blk.mlp {
+                FeedForward::Dense(mlp) => {
+                    if let Linear::Dense { w, .. } = &mlp.down {
+                        consider(DetachSlot::StdDenseDown(i), w)?;
+                    }
                 }
-            }
-            FeedForward::Moe(moe) => {
-                if let Experts::Dense { w } = &moe.down {
-                    consider(DetachSlot::StdMoeDown(i), w)?;
-                }
-                if let Some(sh) = &moe.shared
-                    && let Linear::Dense { w, .. } = &sh.mlp.down
-                {
-                    consider(DetachSlot::StdSharedDown(i), w)?;
+                FeedForward::Moe(m) => {
+                    if let Experts::Dense { w } = &m.down {
+                        consider(DetachSlot::StdMoeDown(i), w)?;
+                    }
+                    if let Some(sh) = &m.shared
+                        && let Linear::Dense { w, .. } = &sh.mlp.down
+                    {
+                        consider(DetachSlot::StdSharedDown(i), w)?;
+                    }
                 }
             }
         }
     }
-    if let Some(g4) = &model.gemma4 {
+    if moe
+        && let Some(g4) = &model.gemma4
+    {
         for (i, gl) in g4.layers.iter().enumerate() {
-            if let Some(moe) = &gl.moe {
-                if let Experts::Dense { w } = &moe.down_exps {
+            if !layer_ok(i) {
+                continue;
+            }
+            if let Some(m) = &gl.moe {
+                if let Experts::Dense { w } = &m.down_exps {
                     consider(DetachSlot::G4MoeDown(i), w)?;
                 }
-                if let Some(s) = &moe.down_exps_scale {
+                if let Some(s) = &m.down_exps_scale {
                     consider(DetachSlot::G4MoeScale(i), s)?;
                 }
             }
@@ -430,6 +467,39 @@ pub(crate) fn count_model_params(model: &LlamaModel) -> u64 {
         }
     }
     total.saturating_add(logical_quant)
+}
+
+/// Remaining Metal wired headroom (`effective_wired_limit().saturating_sub(max(currentAllocatedSize, live_bytes))`),
+/// or `None` when no Metal device or wired ceiling is available.
+pub fn metal_wired_headroom_bytes() -> Option<u64> {
+    let facts = crate::preflight::probe();
+    let limit = facts.effective_wired_limit()?;
+    let metal_alloc = kernels::metal::Device::system_default()
+        .ok()
+        .map_or(0, |d| d.current_allocated_size());
+    let live = crate::alloc::live_bytes().max(0) as u64;
+    Some(limit.saturating_sub(metal_alloc.max(live)))
+}
+
+/// Auto-cap the idle Metal buffer pool at `512 MiB` when wired headroom is `< 20 GiB` (and the
+/// current cap exceeds `512 MiB`). Returns the pinned stderr warning when capped, or `None`.
+pub fn maybe_cap_wsp_metal_pool(headroom_bytes: Option<u64>, device: crate::Device) -> Option<String> {
+    const GIB: u64 = 1 << 30;
+    const CAP_512_MIB: usize = 512 << 20;
+    const HEADROOM_20_GIB: u64 = 20 << 30;
+    if device != crate::Device::Gpu {
+        return None;
+    }
+    let headroom = headroom_bytes?;
+    if headroom < HEADROOM_20_GIB && crate::alloc::max_cached_bytes() > CAP_512_MIB {
+        crate::alloc::set_max_cached_bytes(CAP_512_MIB);
+        let headroom_gib = headroom as f64 / (GIB as f64);
+        Some(format!(
+            "warning: wsp: capping idle Metal buffer pool at 512 MiB ({headroom_gib:.1} GiB wired headroom); pass --low-mem for 256 MiB"
+        ))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

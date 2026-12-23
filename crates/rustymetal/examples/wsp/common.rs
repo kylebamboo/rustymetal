@@ -1,14 +1,16 @@
 //! Shared loader, vocab/layer helpers, T0 KL/NLL evaluation, and output export for `rustymetal wsp`.
 
 use super::TargetKind;
-use rustymetal::finetune::{PatchOpts, save_patched_safetensors};
+use rustymetal::finetune::export::{is_inkling2_hf_config, save_patched_safetensors};
+use rustymetal::finetune::PatchOpts;
 use rustymetal::gguf::Gguf;
 use rustymetal::json::{self, Json};
+use rustymetal::moe::Experts;
 use rustymetal::nn::{FeedForward, LlamaModel};
 use rustymetal::steer::{MlpActivationKind, MlpActivationTap};
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::wsp::{
-    WeightEditSession, check_wsp_supported, detach_mapped_float_wsp_targets,
+    WeightEditSession, check_wsp_supported, detach_mapped_float_wsp_targets_for,
     has_any_float_moe_target, save_patched_gguf_cow,
 };
 use rustymetal::{Array, Device, Dtype, Error, Result};
@@ -56,6 +58,9 @@ pub fn check_config_not_quantized(model_dir: &Path) -> Result<()> {
     let raw = std::fs::read(&cfg_path)
         .map_err(|e| Error::Io(format!("{}: {e}", cfg_path.display())))?;
     let root = json::parse_bytes(&raw)?;
+    if is_inkling2_hf_config(&root) {
+        return Ok(());
+    }
     let has_q = |j: &Json| {
         j.get("quantization").is_some_and(|v| !v.is_null())
             || j.get("quantization_config").is_some_and(|v| !v.is_null())
@@ -69,39 +74,91 @@ pub fn check_config_not_quantized(model_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Load a safetensors directory or `.gguf` model for WSP, validate `check_wsp_supported`, and
-/// detach mapped float targets when `model.inkling2.is_some()`.
+/// Load a safetensors directory or `.gguf` model for WSP and validate `check_wsp_supported`.
+/// Does NOT eagerly detach Inkling 2 float weights — callers run [`scoped_detach_for_target`]
+/// (or `replay_edits_json`) once target layers/families are known. Auto-caps the idle Metal
+/// buffer pool at `512 MiB` when wired headroom is `< 20 GiB`.
 pub fn load_wsp_model(
     path: &Path,
     device: Device,
     need_tokenizer: bool,
 ) -> Result<(LlamaModel, Option<Tokenizer>)> {
-    if is_gguf_path(path) {
+    let (model, tok) = if is_gguf_path(path) {
         let gguf = Gguf::open(path, device)?;
         let tok = if need_tokenizer { Some(Tokenizer::from_gguf(&gguf)?) } else { None };
-        let mut model = gguf.load_model()?;
+        let model = gguf.load_model()?;
         drop(gguf);
         check_wsp_supported(&model)?;
-        if model.inkling2.is_some() {
-            let _ = detach_mapped_float_wsp_targets(&mut model)?;
-        }
-        return Ok((model, tok));
-    }
-    if !path.is_dir() {
-        return Err(Error::InvalidArgument(format!("{} is not a model directory", path.display())));
-    }
-    check_config_not_quantized(path)?;
-    let tok = if need_tokenizer {
-        Some(Tokenizer::from_file(path.join("tokenizer.json"))?)
+        (model, tok)
     } else {
-        None
+        if !path.is_dir() {
+            return Err(Error::InvalidArgument(format!("{} is not a model directory", path.display())));
+        }
+        check_config_not_quantized(path)?;
+        let tok = if need_tokenizer {
+            Some(Tokenizer::from_file(path.join("tokenizer.json"))?)
+        } else {
+            None
+        };
+        let model = LlamaModel::load(path, device)?;
+        check_wsp_supported(&model)?;
+        (model, tok)
     };
-    let mut model = LlamaModel::load(path, device)?;
-    check_wsp_supported(&model)?;
-    if model.inkling2.is_some() {
-        let _ = detach_mapped_float_wsp_targets(&mut model)?;
+    if let Some(warn) = rustymetal::wsp::maybe_cap_wsp_metal_pool(
+        rustymetal::wsp::metal_wired_headroom_bytes(),
+        device,
+    ) {
+        eprintln!("{warn}");
     }
     Ok((model, tok))
+}
+
+/// Detach ONLY the targeted Inkling 2 float tensor (`o_proj` or `moe.down`) on `target_layer`,
+/// keeping untouched layers and targets zero-copy file-mapped.
+pub fn scoped_detach_for_target(
+    model: &mut LlamaModel,
+    target_layer: usize,
+    eff_target: TargetKind,
+) -> Result<usize> {
+    if model.inkling2.is_none() {
+        return Ok(0);
+    }
+    let attn = eff_target == TargetKind::Attention;
+    let moe = eff_target == TargetKind::Moe;
+    detach_mapped_float_wsp_targets_for(model, Some(&[target_layer]), attn, moe)
+}
+
+/// Resolve and validate an explicit `--layer <L>` (or default via [`select_target_layer`]).
+pub fn resolve_target_layer(
+    model: &LlamaModel,
+    requested_layer: Option<usize>,
+    eff_target: TargetKind,
+) -> Result<usize> {
+    let Some(layer) = requested_layer else {
+        return Ok(select_target_layer(model, eff_target));
+    };
+    let num_layers = physical_num_layers(model);
+    if layer >= num_layers {
+        return Err(Error::InvalidArgument(format!(
+            "--layer {layer} out of range (model has {num_layers} physical layers)"
+        )));
+    }
+    if eff_target == TargetKind::Moe {
+        let is_float_exp = |e: &Experts| matches!(e, Experts::Dense { w } if w.dtype().is_float());
+        let layer_is_float_moe = if let Some(ink) = &model.inkling2 {
+            is_float_exp(&ink.layers[layer].moe.down)
+        } else if let Some(g4) = &model.gemma4 {
+            g4.layers[layer].moe.as_ref().is_some_and(|m| is_float_exp(&m.down_exps))
+        } else {
+            matches!(&model.layers[layer].mlp, FeedForward::Moe(m) if is_float_exp(&m.down))
+        };
+        if !layer_is_float_moe {
+            return Err(Error::Unsupported(format!(
+                "--layer {layer} has quantized or offloaded MoE down_proj (not float Experts::Dense)"
+            )));
+        }
+    }
+    Ok(layer)
 }
 
 pub fn physical_num_layers(model: &LlamaModel) -> usize {

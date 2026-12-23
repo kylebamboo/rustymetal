@@ -9,7 +9,10 @@ mod tests;
 
 pub use patched::{PatchOpts, PatchSource, PatchTensor, PatchedReport, save_patched_safetensors};
 #[doc(hidden)]
-pub use patched::{check_patched_export_dirs, save_patched_safetensors_with_io};
+pub use patched::{
+    MIXED_HF_SAVE_CHECKPOINT_ERR, check_patched_export_dirs, is_inkling2_hf_config,
+    is_quantized_or_mixed_hf_dir, save_patched_safetensors_with_io,
+};
 pub(crate) use patched::{
     precheck_patched_export, read_patched_source_tensor_dtype, read_patched_source_tensor_names,
     save_patched_safetensors_with_paths,

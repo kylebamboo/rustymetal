@@ -7,10 +7,12 @@
 use super::common::{
     Budget, bounded_positions, effective_vocab_size, eval_kl_and_nlls, eval_mean_nll,
     export_edited_outputs, extract_router_sparse, is_gguf_path, load_wsp_model, mean_vec_f64,
-    physical_num_layers, resolve_target_and_top_cols, select_target_layer,
+    physical_num_layers, resolve_target_and_top_cols, resolve_target_layer,
+    scoped_detach_for_target,
 };
 use super::inkling2_driver::{
-    build_inkling2_candidates, seed_inkling2_protect, sweep_inkling2_candidates,
+    INKLING2_PROJECT_ALPHAS, INKLING2_SCALE_GRID, build_inkling2_candidates_multirecord,
+    seed_inkling2_protect_multirecord, sweep_inkling2_candidates,
 };
 use super::{EditArgs, EditKind, TargetKind};
 use rustymetal::finetune::export::check_patched_export_dirs;
@@ -19,10 +21,12 @@ use rustymetal::nn::{FeedForward, LlamaModel, Mixer};
 use rustymetal::steer::MlpActivationKind;
 use rustymetal::wsp::miner::{LabeledContrastiveSpan, mine_labeled_contrastive_spans};
 use rustymetal::wsp::{
-    ColumnTarget, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE, EditOp, ExpertTarget,
-    MineConfig, RouterDriftConfig, TensorTarget, WeightEditSession, base_nll_drift_from_slices_t0,
-    check_kl_guard_t0, check_ppl_guard_t0, locate_attention_heads_differential,
-    locate_down_proj_columns, locate_moe_expert_columns, moe_router_drift_t0,
+    CANONICAL_DOMAIN_BUCKETS, ColumnTarget, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE,
+    DEFAULT_MIN_DOMAIN_CONSISTENCY, EditOp, ExpertTarget, MineConfig, RouterDriftConfig,
+    TensorTarget, WeightEditSession, base_nll_drift_from_slices_t0, check_kl_guard_t0,
+    check_ppl_guard_t0, locate_attention_heads_differential, locate_down_proj_columns,
+    locate_moe_expert_columns, moe_router_drift_t0, select_round_robin_bucket_indices,
+    validate_domain_buckets,
 };
 use rustymetal::{Dtype, Error, Result};
 
@@ -32,11 +36,20 @@ const SCALE_GRID: &[f32] = &[0.5, 0.75, 0.25, 0.0];
 
 fn validate_token_vocab(records: &[LabeledContrastiveSpan], vocab_size: usize) -> Result<()> {
     for rec in records {
-        for &tok in &rec.prompt_tokens {
+        for &tok in rec.neg_tokens() {
             if (tok as usize) >= vocab_size {
                 return Err(Error::InvalidArgument(format!(
                     "token id {tok} out of range for vocab_size {vocab_size}"
                 )));
+            }
+        }
+        if let Some(pos_toks) = &rec.pos_tokens {
+            for &tok in pos_toks {
+                if (tok as usize) >= vocab_size {
+                    return Err(Error::InvalidArgument(format!(
+                        "token id {tok} out of range for vocab_size {vocab_size}"
+                    )));
+                }
             }
         }
     }
@@ -44,56 +57,72 @@ fn validate_token_vocab(records: &[LabeledContrastiveSpan], vocab_size: usize) -
 }
 
 /// Mine `mean(h_neg) - mean(h_pos)` at `target_layer` across up to `max_records` labeled records.
+/// Returns `(Option<direction>, records_used)`.
 fn mine_residual_direction_t0(
     model: &LlamaModel,
     records: &[LabeledContrastiveSpan],
     target_layer: usize,
     budget: &mut Budget,
     max_records: usize,
-) -> Result<Option<Vec<f64>>> {
+) -> Result<(Option<Vec<f64>>, usize)> {
     let mined = mine_labeled_contrastive_spans(records, &MineConfig::default())?;
     let d = model.config.hidden_size;
     let mut sum_neg = vec![0.0_f64; d];
     let mut sum_pos = vec![0.0_f64; d];
     let (mut n_neg, mut n_pos) = (0usize, 0usize);
+    let mut used = 0usize;
 
     for rq in mined.queries.iter().take(max_records.max(1)) {
-        if !budget.take(1) {
+        let rec = &records[rq.rollout_idx];
+        let cost = if rec.is_paired() { 2 } else { 1 };
+        if !budget.take(cost) {
             break;
         }
-        let rec = &records[rq.rollout_idx];
-        let hid = model.hidden_states_at(&rec.prompt_tokens, &[target_layer])?;
-        let vals = hid[0].try_astype(Dtype::F32)?.to_vec()?;
+        let hid_neg = model.hidden_states_at(rec.neg_tokens(), &[target_layer])?;
+        let neg_vals = hid_neg[0].try_astype(Dtype::F32)?.to_vec()?;
         for p in bounded_positions(rec.neg_span.0, rec.neg_span.1) {
-            let row = &vals[p * d..(p + 1) * d];
+            let row = &neg_vals[p * d..(p + 1) * d];
             for (dst, &v) in sum_neg.iter_mut().zip(row) {
                 *dst += f64::from(v);
             }
             n_neg += 1;
         }
+        let pos_vals = if rec.is_paired() {
+            let hid_pos = model.hidden_states_at(rec.pos_tokens(), &[target_layer])?;
+            hid_pos[0].try_astype(Dtype::F32)?.to_vec()?
+        } else {
+            neg_vals
+        };
         for p in bounded_positions(rec.pos_span.0, rec.pos_span.1) {
-            let row = &vals[p * d..(p + 1) * d];
+            let row = &pos_vals[p * d..(p + 1) * d];
             for (dst, &v) in sum_pos.iter_mut().zip(row) {
                 *dst += f64::from(v);
             }
             n_pos += 1;
         }
+        used += 1;
     }
     if n_neg == 0 || n_pos == 0 {
-        return Ok(None);
+        return Ok((None, used));
     }
     let inv_neg = 1.0_f64 / (n_neg as f64);
     let inv_pos = 1.0_f64 / (n_pos as f64);
-    Ok(Some(
-        sum_neg
-            .iter()
-            .zip(&sum_pos)
-            .map(|(&n, &p)| n * inv_neg - p * inv_pos)
-            .collect(),
+    Ok((
+        Some(
+            sum_neg
+                .iter()
+                .zip(&sum_pos)
+                .map(|(&n, &p)| n * inv_neg - p * inv_pos)
+                .collect(),
+        ),
+        used,
     ))
 }
 
 pub fn run(args: &EditArgs) -> Result<()> {
+    if args.low_mem {
+        rustymetal::alloc::set_max_cached_bytes(256 << 20);
+    }
     if let Some(ckpt_dir) = &args.save_checkpoint {
         if is_gguf_path(&args.model) {
             return Err(Error::InvalidArgument(
@@ -113,6 +142,8 @@ pub fn run(args: &EditArgs) -> Result<()> {
     }
     let (eff_target, eff_top_cols) =
         resolve_target_and_top_cols(&model, args.target, args.top_cols)?;
+    let target_layer = resolve_target_layer(&model, args.layer, eff_target)?;
+    let _ = scoped_detach_for_target(&mut model, target_layer, eff_target)?;
 
     let v_eff = effective_vocab_size(&model);
     validate_token_vocab(&args.contrastive_records, v_eff)?;
@@ -131,11 +162,9 @@ pub fn run(args: &EditArgs) -> Result<()> {
     };
 
     let mut budget = Budget::new(args.budget);
-    let target_layer = select_target_layer(&model, eff_target);
-
     let ref_rec = &args.contrastive_records[0];
-    let kl_anchor = ref_rec.pos_span.0.min(ref_rec.neg_span.0);
-    let (base_logits, base_seq_nlls) = eval_kl_and_nlls(&model, &ref_rec.prompt_tokens, kl_anchor)?;
+    let kl_anchor = ref_rec.kl_anchor();
+    let (base_logits, base_seq_nlls) = eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
     let _ = budget.take(1);
     let base_ppl_nll = match &corpus_ids {
         Some(c) if budget.take(1) => Some(eval_mean_nll(&model, c)?),
@@ -144,56 +173,114 @@ pub fn run(args: &EditArgs) -> Result<()> {
 
     let mut session = WeightEditSession::new(&model)?;
     let mut protected_seeded = 0usize;
+    let mut protect_records_used = 0usize;
+    let mut contrastive_records_used = 0usize;
     let mut last_kl = 0.0_f64;
     let mut last_ppl_rel: Option<f64> = None;
     let mut last_nll_drift: Option<f64> = None;
     let mut last_router_passed: Option<bool> = None;
     let mut accepted_any = false;
 
+    let eff_min_domain_consistency = if args.has_domain_buckets {
+        Some(args.min_domain_consistency.unwrap_or(DEFAULT_MIN_DOMAIN_CONSISTENCY))
+    } else {
+        None
+    };
+
     if model.inkling2.is_some() {
+        let alphas_len = match args.edit_kind {
+            EditKind::Project => INKLING2_PROJECT_ALPHAS.len(),
+            EditKind::Scale => INKLING2_SCALE_GRID.len(),
+        };
+        let has_corpus = usize::from(corpus_ids.is_some());
+        let is_paired = usize::from(ref_rec.is_paired());
+        let res_raw = alphas_len * (1 + is_paired + has_corpus);
+        let protect_total = args.protect_records.as_ref().map_or(0, Vec::len);
+        let contrastive_total = args.contrastive_records.len();
+
         if let Some(prot_recs) = &args.protect_records
-            && let Some(pr0) = prot_recs.first()
+            && !prot_recs.is_empty()
         {
-            let neg_p = bounded_positions(pr0.neg_span.0, pr0.neg_span.1);
-            let pos_p = bounded_positions(pr0.pos_span.0, pr0.pos_span.1);
-            protected_seeded += seed_inkling2_protect(
-                &model,
-                &mut session,
-                &pr0.prompt_tokens,
-                &neg_p,
-                &pos_p,
-                target_layer,
-                eff_target,
-                &mut budget,
-            )?;
+            let rem = budget.remaining();
+            let res = res_raw.min(rem.saturating_sub(2));
+            let avail = rem.saturating_sub(res);
+            let max_prot = if avail >= 4 {
+                (avail / 4).max(1).min(prot_recs.len()).min((avail - 2) / 2)
+            } else {
+                0
+            };
+            if max_prot > 0 {
+                let (seeded, p_used) = seed_inkling2_protect_multirecord(
+                    &model,
+                    &mut session,
+                    prot_recs,
+                    max_prot,
+                    target_layer,
+                    eff_target,
+                    &mut budget,
+                )?;
+                protected_seeded += seeded;
+                protect_records_used = p_used;
+            }
         }
-        let neg_pos = bounded_positions(ref_rec.neg_span.0, ref_rec.neg_span.1);
-        let pos_pos = bounded_positions(ref_rec.pos_span.0, ref_rec.pos_span.1);
-        if let Some((base_accum, candidates)) = build_inkling2_candidates(
+
+        let rem = budget.remaining();
+        let res = res_raw.min(rem.saturating_sub(2));
+        let avail = rem.saturating_sub(res);
+        let max_contrast = (avail / 2).min(contrastive_total);
+
+        let selected_indices: Vec<usize> = if max_contrast < contrastive_total {
+            let base_fwds = 1 + has_corpus;
+            let needed = base_fwds
+                + res_raw
+                + (2 * protect_total + 2 * contrastive_total).max(4 * protect_total);
+            eprintln!(
+                "warning: wsp edit: --budget {} capped contrastive probing to {max_contrast}/{contrastive_total} records (pass --budget >= {needed} for full sweep)",
+                budget.max
+            );
+            if args.has_domain_buckets {
+                let bucket_refs: Vec<Option<&str>> = args
+                    .contrastive_records
+                    .iter()
+                    .map(|r| r.domain_bucket.as_deref())
+                    .collect();
+                let indices = select_round_robin_bucket_indices(&bucket_refs, max_contrast)?;
+                let sel_buckets: Vec<Option<&str>> =
+                    indices.iter().map(|&i| bucket_refs[i]).collect();
+                let _ = validate_domain_buckets(&sel_buckets)?;
+                indices
+            } else {
+                (0..max_contrast).collect()
+            }
+        } else {
+            (0..contrastive_total).collect()
+        };
+
+        if let Some(build) = build_inkling2_candidates_multirecord(
             &model,
             &session,
-            &ref_rec.prompt_tokens,
-            &neg_pos,
-            &ref_rec.prompt_tokens,
-            &pos_pos,
+            &args.contrastive_records,
+            &selected_indices,
+            args.has_domain_buckets,
+            eff_min_domain_consistency,
             target_layer,
             eff_target,
             args.edit_kind,
             eff_top_cols,
             &mut budget,
         )? {
+            contrastive_records_used = build.records_used;
             let outcome = sweep_inkling2_candidates(
                 &mut model,
                 &mut session,
                 target_layer,
-                candidates,
-                &ref_rec.prompt_tokens,
+                build.candidates,
+                ref_rec.pos_tokens(),
                 kl_anchor,
                 &base_logits,
                 &base_seq_nlls,
-                &ref_rec.prompt_tokens,
-                &neg_pos,
-                &base_accum,
+                &build.router_anchors,
+                build.probe_target,
                 corpus_ids.as_deref(),
                 base_ppl_nll,
                 args.max_kl,
@@ -210,9 +297,10 @@ pub fn run(args: &EditArgs) -> Result<()> {
         // 1. Optional `--protect-spans`: mine protected direction and seed layer-level FFN basis BEFORE locating.
         if let Some(prot_recs) = &args.protect_records {
             let max_prot = (budget.remaining().saturating_sub(4) / 2).max(1);
-            if let Some(d_prot) =
-                mine_residual_direction_t0(&model, prot_recs, target_layer, &mut budget, max_prot)?
-            {
+            let (d_opt, p_used) =
+                mine_residual_direction_t0(&model, prot_recs, target_layer, &mut budget, max_prot)?;
+            protect_records_used = p_used;
+            if let Some(d_prot) = d_opt {
                 session.seed_protected_ffn_direction(target_layer, &d_prot)?;
                 protected_seeded += 1;
             }
@@ -220,24 +308,27 @@ pub fn run(args: &EditArgs) -> Result<()> {
 
         // 2. Mine contrastive residual direction & activation taps on primary span within budget.
         let max_contrast = budget.remaining().saturating_sub(3).max(1);
-        if let Some(d_raw) = mine_residual_direction_t0(
+        let (d_raw_opt, c_used) = mine_residual_direction_t0(
             &model,
             &args.contrastive_records,
             target_layer,
             &mut budget,
             max_contrast,
-        )? && budget.take(2)
+        )?;
+        contrastive_records_used = c_used;
+        if let Some(d_raw) = d_raw_opt
+            && budget.take(2)
         {
             let neg_pos = bounded_positions(ref_rec.neg_span.0, ref_rec.neg_span.1);
             let pos_pos = bounded_positions(ref_rec.pos_span.0, ref_rec.pos_span.1);
             let neg_taps = model.mlp_activations_at(
-                &ref_rec.prompt_tokens,
+                ref_rec.neg_tokens(),
                 &[target_layer],
                 Some(&neg_pos),
                 args.layer_chunk,
             )?;
             let pos_taps = model.mlp_activations_at(
-                &ref_rec.prompt_tokens,
+                ref_rec.pos_tokens(),
                 &[target_layer],
                 Some(&pos_pos),
                 args.layer_chunk,
@@ -378,13 +469,13 @@ pub fn run(args: &EditArgs) -> Result<()> {
                 && budget.take(2)
             {
                 let neg_at = model.attention_o_inputs_at(
-                    &ref_rec.prompt_tokens,
+                    ref_rec.neg_tokens(),
                     &[target_layer],
                     Some(&neg_pos),
                     args.layer_chunk,
                 )?;
                 let pos_at = model.attention_o_inputs_at(
-                    &ref_rec.prompt_tokens,
+                    ref_rec.pos_tokens(),
                     &[target_layer],
                     Some(&pos_pos),
                     args.layer_chunk,
@@ -418,7 +509,7 @@ pub fn run(args: &EditArgs) -> Result<()> {
                     continue;
                 }
                 let (edit_logits, edit_seq_nlls) =
-                    eval_kl_and_nlls(&model, &ref_rec.prompt_tokens, kl_anchor)?;
+                    eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
                 let kl_rep = check_kl_guard_t0(&base_logits, &edit_logits, args.max_kl)?;
                 last_kl = kl_rep.kl;
                 let nll_drift_ok =
@@ -438,12 +529,14 @@ pub fn run(args: &EditArgs) -> Result<()> {
                     };
                 if !kl_rep.passed || !nll_drift_ok {
                     session.rollback(&mut model)?;
+                    rustymetal::alloc::clear_cache();
                     continue;
                 }
 
                 if let (Some(c), Some(bnll)) = (&corpus_ids, base_ppl_nll) {
                     if !budget.take(1) {
                         session.rollback(&mut model)?;
+                        rustymetal::alloc::clear_cache();
                         break;
                     }
                     let enll = eval_mean_nll(&model, c)?;
@@ -451,6 +544,7 @@ pub fn run(args: &EditArgs) -> Result<()> {
                     last_ppl_rel = Some(pr.rel_change);
                     if !pr.passed {
                         session.rollback(&mut model)?;
+                        rustymetal::alloc::clear_cache();
                         continue;
                     }
                 }
@@ -458,10 +552,11 @@ pub fn run(args: &EditArgs) -> Result<()> {
                 if let Some(ref base_r) = base_router_seq {
                     if !budget.take(1) {
                         session.rollback(&mut model)?;
+                        rustymetal::alloc::clear_cache();
                         break;
                     }
                     let new_taps = model.mlp_activations_at(
-                        &ref_rec.prompt_tokens,
+                        ref_rec.neg_tokens(),
                         &[target_layer],
                         Some(&neg_pos),
                         args.layer_chunk,
@@ -472,6 +567,7 @@ pub fn run(args: &EditArgs) -> Result<()> {
                         last_router_passed = Some(ok);
                         if !ok {
                             session.rollback(&mut model)?;
+                            rustymetal::alloc::clear_cache();
                             continue;
                         }
                     }
@@ -494,6 +590,16 @@ pub fn run(args: &EditArgs) -> Result<()> {
         session_doc.get("targets").cloned().unwrap_or_else(|| Json::Array(Vec::new()));
     let top_applied =
         session_doc.get("applied").cloned().unwrap_or_else(|| Json::Array(Vec::new()));
+    let domain_buckets_json = if args.has_domain_buckets {
+        Json::Array(
+            CANONICAL_DOMAIN_BUCKETS
+                .iter()
+                .map(|&b| Json::String(b.into()))
+                .collect(),
+        )
+    } else {
+        Json::Array(Vec::new())
+    };
     let out_doc = Json::Object(vec![
         ("schema_version".into(), Json::from_u64(2)),
         ("model".into(), Json::String(args.model.display().to_string())),
@@ -506,6 +612,27 @@ pub fn run(args: &EditArgs) -> Result<()> {
             args.protect_spans
                 .as_ref()
                 .map_or(Json::Null, |p| Json::String(p.display().to_string())),
+        ),
+        ("target_layer".into(), Json::from_u64(target_layer as u64)),
+        (
+            "contrastive_records_used".into(),
+            Json::from_u64(contrastive_records_used as u64),
+        ),
+        (
+            "contrastive_records_total".into(),
+            Json::from_u64(args.contrastive_records.len() as u64),
+        ),
+        ("protect_records_used".into(), Json::from_u64(protect_records_used as u64)),
+        (
+            "protect_records_total".into(),
+            Json::from_u64(args.protect_records.as_ref().map_or(0, Vec::len) as u64),
+        ),
+        ("domain_buckets_evaluated".into(), domain_buckets_json),
+        (
+            "min_domain_consistency".into(),
+            eff_min_domain_consistency
+                .and_then(Json::from_f64)
+                .unwrap_or(Json::Null),
         ),
         ("protected_directions_seeded".into(), Json::from_u64(protected_seeded as u64)),
         ("seed".into(), Json::from_u64(args.seed)),

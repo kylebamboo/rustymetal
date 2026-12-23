@@ -1,0 +1,313 @@
+//! Bit-exact `edits.json` (`schema_version: 2`) replay with scoped detach and patched safetensors
+//! tensor collection for [`super::WeightEditSession`].
+
+use super::ops::{
+    ColumnTarget, EditOp, ExpertTarget, TargetKey, resolve_column_target, resolve_target_slice,
+};
+use super::report::{MoeTensorLayout, ParsedReplayOp, parse_edits_json_v2};
+use super::session::WeightEditSession;
+use crate::finetune::{PatchSource, PatchTensor};
+use crate::nn::{FeedForward, LlamaModel, Mixer};
+use crate::{Array, Dtype, Error, Result};
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
+
+fn moe_down_candidates(prefix: &str, layer: usize, expert: usize) -> ([String; 7], [String; 4]) {
+    let lp = format!("{prefix}layers.{layer}");
+    let whole = [
+        format!("{lp}.mlp.experts.down_proj"),
+        format!("{lp}.mlp.experts.down_proj.weight"),
+        format!("{lp}.mlp.experts.w2_weight"),
+        format!("{lp}.mlp.switch_mlp.down_proj.weight"),
+        format!("{lp}.block_sparse_moe.switch_mlp.down_proj.weight"),
+        format!("{lp}.experts.down_proj"),
+        format!("{lp}.experts.down_proj.weight"),
+    ];
+    let slice = [
+        format!("{lp}.mlp.experts.{expert}.down_proj.weight"),
+        format!("{lp}.block_sparse_moe.experts.{expert}.down_proj.weight"),
+        format!("{lp}.block_sparse_moe.experts.{expert}.w2.weight"),
+        format!("{lp}.experts.{expert}.down_proj.weight"),
+    ];
+    (whole, slice)
+}
+
+fn check_op_target_in_model(
+    model: &LlamaModel,
+    src_names: Option<&HashSet<String>>,
+    idx: usize,
+    entry: &ParsedReplayOp,
+) -> Result<()> {
+    let not_found = || {
+        Error::InvalidArgument(format!(
+            "edits.json ops[{idx}]: target {} not found in model",
+            entry.target_label
+        ))
+    };
+    if let (Some(names), Some(st_name)) = (src_names, entry.safetensors_tensor_name.as_deref()) {
+        let st_ok = if names.contains(st_name) {
+            true
+        } else {
+            match &entry.op {
+                EditOp::ProjectExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. }
+                | EditOp::ScaleExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. } => {
+                    let (w, s) = moe_down_candidates(&model.decoder_prefix, *layer, *expert);
+                    w.iter().chain(s.iter()).any(|c| c == st_name)
+                        && w.iter().chain(s.iter()).any(|c| names.contains(c))
+                }
+                EditOp::ProjectExpertColumns { layer, target: ExpertTarget::Gemma4MoeDown, .. }
+                | EditOp::ScaleExpertColumns { layer, target: ExpertTarget::Gemma4MoeDown, .. } => {
+                    let lp = format!("{}layers.{layer}", model.decoder_prefix);
+                    let (a, b) = (
+                        format!("{lp}.experts.down_proj"),
+                        format!("{lp}.experts.down_proj.weight"),
+                    );
+                    (st_name == a || st_name == b) && (names.contains(&a) || names.contains(&b))
+                }
+                _ => false,
+            }
+        };
+        if !st_ok {
+            return Err(Error::InvalidArgument(format!(
+                "edits.json ops[{idx}]: target {st_name} not found in model"
+            )));
+        }
+    }
+    match &entry.op {
+        EditOp::ProjectColumns { layer, target, .. }
+        | EditOp::ScaleColumns { layer, target, .. }
+        | EditOp::AddRank1 { layer, target, .. } => {
+            if resolve_column_target(model, *layer, *target).is_err() {
+                return Err(not_found());
+            }
+        }
+        EditOp::ScaleAttentionHead { layer, .. } => {
+            if let Some(ink) = &model.inkling2 {
+                if *layer >= ink.layers.len() {
+                    return Err(not_found());
+                }
+            } else {
+                let Some(blk) = model.layers.get(*layer) else {
+                    return Err(not_found());
+                };
+                if !matches!(blk.mixer, Mixer::Attention(_)) {
+                    return Err(not_found());
+                }
+            }
+        }
+        EditOp::ProjectExpertColumns { layer, target, .. }
+        | EditOp::ScaleExpertColumns { layer, target, .. } => match target {
+            ExpertTarget::MoeDown => {
+                if let Some(ink) = &model.inkling2 {
+                    if *layer >= ink.layers.len() {
+                        return Err(not_found());
+                    }
+                } else {
+                    let Some(blk) = model.layers.get(*layer) else {
+                        return Err(not_found());
+                    };
+                    if !matches!(blk.mlp, FeedForward::Moe(_)) {
+                        return Err(not_found());
+                    }
+                }
+            }
+            ExpertTarget::Gemma4MoeDown => {
+                let ok = model
+                    .gemma4
+                    .as_ref()
+                    .and_then(|g4| g4.layers.get(*layer))
+                    .is_some_and(|gl| gl.moe.is_some());
+                if !ok {
+                    return Err(not_found());
+                }
+            }
+        },
+        EditOp::ScaleExpertScalar { layer, .. }
+        | EditOp::ScaleExpertScalarsBatch { layer, .. } => {
+            let ok = model
+                .gemma4
+                .as_ref()
+                .and_then(|g4| g4.layers.get(*layer))
+                .and_then(|gl| gl.moe.as_ref())
+                .is_some_and(|m| m.down_exps_scale.is_some());
+            if !ok {
+                return Err(not_found());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replay ordered `ops[]` from an `edits.json` (`schema_version: 2`) onto `model` using a fresh
+/// [`WeightEditSession`], pre-validating all targets upfront, performing scoped detach on touched
+/// Inkling 2 layers/targets, and rolling back atomically on error.
+pub fn replay_edits_json(
+    model: &mut LlamaModel,
+    src_dir: Option<&Path>,
+    edits_json_text: &str,
+) -> Result<WeightEditSession> {
+    let parsed_ops = parse_edits_json_v2(edits_json_text)?;
+    let src_names = match src_dir {
+        Some(d) => Some(crate::finetune::export::read_patched_source_tensor_names(d)?),
+        None => None,
+    };
+    for (idx, entry) in parsed_ops.iter().enumerate() {
+        check_op_target_in_model(model, src_names.as_ref(), idx, entry)?;
+    }
+    super::mutate::check_wsp_supported(model)?;
+    if model.inkling2.is_some() {
+        let mut touched_layers: BTreeSet<usize> = BTreeSet::new();
+        let mut need_attn = false;
+        let mut need_moe = false;
+        for entry in &parsed_ops {
+            match &entry.op {
+                EditOp::ProjectColumns { layer, target, .. }
+                | EditOp::ScaleColumns { layer, target, .. }
+                | EditOp::AddRank1 { layer, target, .. } => {
+                    touched_layers.insert(*layer);
+                    match target {
+                        ColumnTarget::AttnOut => need_attn = true,
+                        ColumnTarget::DenseMlp | ColumnTarget::SharedExpert => need_moe = true,
+                    }
+                }
+                EditOp::ScaleAttentionHead { layer, .. } => {
+                    touched_layers.insert(*layer);
+                    need_attn = true;
+                }
+                EditOp::ProjectExpertColumns { layer, .. }
+                | EditOp::ScaleExpertColumns { layer, .. }
+                | EditOp::ScaleExpertScalar { layer, .. }
+                | EditOp::ScaleExpertScalarsBatch { layer, .. } => {
+                    touched_layers.insert(*layer);
+                    need_moe = true;
+                }
+            }
+        }
+        if !touched_layers.is_empty() {
+            let layers_vec: Vec<usize> = touched_layers.into_iter().collect();
+            let _ = super::mutate::detach_mapped_float_wsp_targets_for(
+                model,
+                Some(&layers_vec),
+                need_attn,
+                need_moe,
+            )?;
+        }
+    }
+    let mut session = WeightEditSession::new(model)?;
+    session.snapshot();
+    for entry in &parsed_ops {
+        if let Err(e) = session.apply(model, &entry.op) {
+            let _ = session.rollback(model);
+            return Err(e);
+        }
+    }
+    let _ = session.commit();
+    Ok(session)
+}
+
+/// Collect deduplicated [`PatchTensor`]s for all applied edits in `session` against `model` and
+/// `src_dir` (resolving 3-D fused `Whole` vs 2-D per-expert `Slice` MoE layouts and narrowing
+/// Gemma 4 `F32` `down_exps_scale` back to on-disk `BF16`/`F16` `router.per_expert_scale` from
+/// `src_dir` headers without calling `Weights::open_dir`).
+pub fn collect_patched_tensors(
+    model: &LlamaModel,
+    src_dir: &Path,
+    session: &WeightEditSession,
+) -> Result<Vec<PatchTensor>> {
+    let src_names = crate::finetune::export::read_patched_source_tensor_names(src_dir)?;
+    let p = &model.decoder_prefix;
+    let is_inkling2 = session.is_inkling2();
+    let mut seen_names = HashSet::new();
+    let mut patches = Vec::new();
+
+    for edit in session.applied_edits() {
+        let key = edit.target;
+        let (w, expert_base, rows, in_f) = resolve_target_slice(model, key)?;
+        let lp = format!("{p}layers.{}", key.layer());
+        let (name, source) = match key {
+            TargetKey::AttnOut(_) | TargetKey::DenseMlp(_) | TargetKey::SharedExpert(_) => (
+                key.hf_tensor_name_for(p, session.moe_layout, is_inkling2),
+                PatchSource::Whole(w.clone()),
+            ),
+            TargetKey::Gemma4DownExpsScale(_) => {
+                let name = key.hf_tensor_name_for(p, session.moe_layout, is_inkling2);
+                if !seen_names.insert(name.clone()) {
+                    continue;
+                }
+                let src_dt =
+                    crate::finetune::export::read_patched_source_tensor_dtype(src_dir, &name)?;
+                let source = match (w.dtype(), src_dt.as_deref()) {
+                    (Dtype::F32, Some("BF16")) => {
+                        let bits: Vec<u16> = w
+                            .to_vec()?
+                            .into_iter()
+                            .map(reference::fp::f32_to_bf16)
+                            .collect();
+                        PatchSource::Whole(Array::from_bits16(
+                            &bits,
+                            w.shape(),
+                            Dtype::BF16,
+                            w.device(),
+                        )?)
+                    }
+                    (Dtype::F32, Some("F16")) => {
+                        let bits: Vec<u16> = w
+                            .to_vec()?
+                            .into_iter()
+                            .map(reference::fp::f32_to_f16)
+                            .collect();
+                        PatchSource::Whole(Array::from_bits16(
+                            &bits,
+                            w.shape(),
+                            Dtype::F16,
+                            w.device(),
+                        )?)
+                    }
+                    _ => PatchSource::Whole(w.clone()),
+                };
+                patches.push(PatchTensor { name, source });
+                continue;
+            }
+            TargetKey::Gemma4MoeDown(_, _) => {
+                let primary = format!("{lp}.experts.down_proj");
+                let alt = format!("{lp}.experts.down_proj.weight");
+                let chosen = if src_names.contains(&primary) || !src_names.contains(&alt) {
+                    primary
+                } else {
+                    alt
+                };
+                (chosen, PatchSource::Whole(w.clone()))
+            }
+            TargetKey::MoeDown(l, e) => {
+                let (whole_cands, slice_cands) = moe_down_candidates(p, l, e);
+                if let Some(found) = whole_cands.iter().find(|c| src_names.contains(*c)) {
+                    (found.clone(), PatchSource::Whole(w.clone()))
+                } else if let Some(found) = slice_cands.iter().find(|c| src_names.contains(*c)) {
+                    (
+                        found.clone(),
+                        PatchSource::Slice {
+                            array: w.clone(),
+                            elem_offset: expert_base,
+                            len: rows * in_f,
+                        },
+                    )
+                } else {
+                    let fallback = key.hf_tensor_name_for(p, session.moe_layout, is_inkling2);
+                    let src = match session.moe_layout {
+                        MoeTensorLayout::FusedV5 => PatchSource::Whole(w.clone()),
+                        MoeTensorLayout::PerExpert => PatchSource::Slice {
+                            array: w.clone(),
+                            elem_offset: expert_base,
+                            len: rows * in_f,
+                        },
+                    };
+                    (fallback, src)
+                }
+            }
+        };
+        if seen_names.insert(name.clone()) {
+            patches.push(PatchTensor { name, source });
+        }
+    }
+    Ok(patches)
+}

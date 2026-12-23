@@ -10,11 +10,13 @@ pub mod gguf_export;
 pub mod guards;
 pub mod locate;
 mod locate_ext;
+mod locate_multi;
 pub mod loop_detect;
 pub mod miner;
 pub mod mutate;
 pub mod ops;
 pub mod report;
+mod report_replay;
 pub mod session;
 pub mod verify_quant;
 
@@ -38,14 +40,20 @@ pub use locate_ext::{
     locate_attention_heads_differential, locate_attention_heads_differential_t0,
     mean_attention_o_input_t0, mean_shared_expert_act_t0,
 };
+pub use locate_multi::{
+    CANONICAL_DOMAIN_BUCKETS, DEFAULT_MIN_DOMAIN_CONSISTENCY, DownProjScoringCache,
+    MultiRecordColumnScorer, canonical_domain_bucket_index, score_columns_multipass_raw_t0,
+    score_moe_record_looped_t0, select_round_robin_bucket_indices, validate_domain_buckets,
+};
 pub use loop_detect::{LoopConfig, LoopReport, detect_loop};
 pub use miner::{
     ContrastiveSpans, MineConfig, Rollout, RolloutQueries, TokenSpan, mine_contrastive_spans,
     span_text, span_tokens,
 };
 pub use mutate::{
-    check_wsp_supported, detach_mapped_float_wsp_targets, has_any_float_moe_target,
-    has_any_float_wsp_target,
+    check_wsp_supported, detach_mapped_float_wsp_targets, detach_mapped_float_wsp_targets_for,
+    has_any_float_moe_target, has_any_float_wsp_target, maybe_cap_wsp_metal_pool,
+    metal_wired_headroom_bytes,
 };
 pub use ops::{
     ColumnTarget, EditOp, ExpertTarget, NORM_PRESERVE_MAX_RATIO, TargetKey, dot_f64, norm_f64,

@@ -15,6 +15,8 @@ mod staging;
 
 pub(crate) use header::{read_patched_source_tensor_dtype, read_patched_source_tensor_names};
 #[doc(hidden)]
+pub use header::{MIXED_HF_SAVE_CHECKPOINT_ERR, is_inkling2_hf_config, is_quantized_or_mixed_hf_dir};
+#[doc(hidden)]
 pub use staging::check_patched_export_dirs;
 #[cfg(test)]
 pub(super) use staging::{
