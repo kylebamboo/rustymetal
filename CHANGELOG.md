@@ -8,6 +8,8 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 ### Added
 
 - WSP AlphaEdit and covariance caches. `wsp build-cov` produces a reusable `.cov` file for `edit --load-cov`, `unlearn`, and `implant`. `wsp probe-depth` reports per-layer log-probability differences. Low-rank edits use `edits.json` v3, and `apply-edits` accepts v2 and v3. [WSP CLI](docs/CLI_WSP.md#6-covariance-backed-edits-and-probes)
+- `wsp verify-quant` accepts float GGUF references and Inkling 2 safetensors key aliases. Supply `--imatrix` to report pooled activation-weighted Edit-Delta SNR in dB and apply an inclusive `--min-act-snr-db` threshold (default 18 dB). [WSP CLI](docs/CLI_WSP.md#4-cli-rustymetal-wsp-verify-quant)
+- Fast dense GGUF prefill fuses SwiGLU or GeGLU at 32 or more rows on supported Metal devices. The fused kernel applies the activation to f32 gate and up sums before narrowing the final result. [GGUF contract](docs/fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill)
 - Fast GGUF MoE prefill adds 16-row bucketed matmul and fused gate/up activation on supported Metal devices. [MoE contract](docs/fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only)
 - CPU-only builds on glibc Linux x86_64 and aarch64 for scanner checks. [Developer setup](docs/developing.md)
 - Architecture dependency checks and a generated graph. [Architecture graph](docs/ARCHITECTURE_GRAPH.md)
@@ -35,6 +37,8 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Fast dense GGUF `mm64` uses a 32-wide K tile, 128 threads, and 10 KiB of static threadgroup memory. [GGUF contract](docs/fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill)
+- Architecture policy makes imports from lower layers into HTTP serving (M7) and CLI binaries (M8) hard violations. [Developer rules](docs/developing.md#engineering-rules)
 - Fast split-K MLA decode accumulates NaN flags without a per-key branch in both the vector and scalar paths (`63a82d7a`). Regression cases cover RoPE-tail NaNs followed by finite keys and canonical F16 and BF16 output NaNs in both paths. [MLA attention contract](docs/fp-contract/attention.md#multi-head-latent-attention-mla)
 - Fast GGUF matmul specializes half-tile staging for Q5_K, Q8_0, Q4_0, MXFP4 and NVFP4 and vectorizes low-bit unpacking. FP4 zero-code bits and the Q5_K staging order are covered by regression tests. [Tile contract](docs/fp-contract/quant.md#t1-gguf-tile-staging)
 - Fast matmul profiles label eligible single-row matvecs `t1_dense_mv_nc` or `t1_dense_mv_kc`. [Performance notes](docs/PERFORMANCE_NOTES.md)

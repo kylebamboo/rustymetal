@@ -75,7 +75,10 @@ and reference math only through `ops`.
   default-device state.
 - **Architecture dependencies** are checked by `cargo test -p policy`. Run `make arch-graph`
   to regenerate the [architecture graph](ARCHITECTURE_GRAPH.md) and `make arch-graph-check`
-  to verify its freshness and reject stale ratchet entries.
+  to verify its freshness and reject stale ratchet entries. Imports from lower layers into
+  HTTP serving (M7) or CLI binaries (M8) are hard violations. The M7 re-exports point to
+  `gguf::SamplingArch`, `filemap::file_identity`, and `json::json_quote`, where lower-layer
+  callers can access those shared helpers.
 - **Gates:**
   - bit-exact tests for every kernel, with a mutation check showing each test catches a non-equivalent
     change (for the quantised matmul family's merge step, a kill matrix: [MUTATION.md](MUTATION.md));

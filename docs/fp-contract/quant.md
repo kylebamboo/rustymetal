@@ -397,19 +397,27 @@ three dtypes). [Staging and spill tests](../../crates/kernels/tests/t1_deq_tiles
 T1-supported GGUF formats and `{F32, F16, BF16}`:
 
 - **Schedule & capability boundary (`eval/fast_quant.rs`, `nn/layers.rs`, `gguf_quant.rs`):**
-  - `Prim::FastGgufMatmul`: `M < 8` runs QMV; `M >= 8` requires `simdgroup_f16_f32` (falling back
-    to T2 without it) and dispatches `t1_gguf_mm16` (`8..=16`), `t1_gguf_mm32` (`17..=31`),
+  - `Prim::FastGgufMatmul`: `1 <= M < 8` runs QMV when `K % 32 == 0`; `M >= 8` requires
+    `simdgroup_f16_f32` (falling back to T2 without it) and dispatches `t1_gguf_mm16` (`8..=16`), `t1_gguf_mm32` (`17..=31`),
     `t1_gguf_mm64` (`M >= 32`, `128` threads via `MatmulParams::T1_GGUF_MM64_THREADS`; shared
     `MatmulParams::T1_MM64_THREADS = 256` remains unchanged for `t1_dense_mm64` and
-    `t1_moe_{gguf,dense}_mm64`), or split-K `t1_gguf_mm16_sk` on narrow-`N`/large-`K` shapes.
+    `t1_moe_{gguf,dense}_mm64`), or split-K `t1_gguf_mm16_sk` followed by `t1_gguf_sk_reduce` when the split-K
+    heuristic takes precedence. This requires `K % 256 == 0` and either `M <= 32` with
+    `K >= 1024` and fewer than 128 `16 × 32` tiles across the batch, or
+    `32 < M <= 1024` with `K >= 4096` and fewer than 64 `64 × 64` tiles. The output must
+    fit a nonzero `u32` element count, with room for at least two splits under the shape
+    and 4 MiB scratch limits.
   - `Prim::FastGgufAct`: lifts the prior 32-row cap with deterministic static routing
-    (`fast_gguf_act_schedule`): `rows in 1..=4` uses `qmv_act` (no `simdgroup_f16_f32` required;
-    `Projections::try_fast_gguf_act` restricts `2..=4` to L2-resident `N <= 2048`),
-    `rows in 5..=31` uses `t1_gguf_mm16_act`, and `rows >= 32` uses `t1_gguf_mm64_act`.
-    `rows > 4` is gated on `simdgroup_f16_f32` in `Projections::try_fast_gguf_act` (falls back
-    to unfused `gate_up` + `try_swiglu`/`geglu`), `Array::try_fast_gguf_act` (returns
-    `InvalidArgument`), and `encode_act_gpu` (returns `Error::Unsupported` rather than overflowing
-    Metal `grid.z <= 65535` in `qmv_act`).
+    (`fast_gguf_act_schedule`). The direct API requires float GPU activations of rank at least 2,
+    matching GPU GGUF weights of shape `[2*N, K]` with `N > 0`, a supported format, and
+    `K % 32 == 0`. The collapsed row count, `N`, and `K` must fit `u32` and the
+    row count must be nonzero. The projection path also requires a bias-free fused GGUF
+    projection with equal gate and up widths. For 1–4 rows the schedule uses `qmv_act` without
+    requiring `simdgroup_f16_f32`. The projection path restricts 2–4 rows to `N <= 2048`.
+    Rows 5–31 use `t1_gguf_mm16_act` and rows 32 and above use `t1_gguf_mm64_act`. Both tiled
+    schedules require `simdgroup_f16_f32`. Without that capability, projection fusion declines
+    the case, the direct array API returns `InvalidArgument`, and the encoder returns the
+    Metal `Error::Unsupported`.
 - **Rounding & activation boundary:**
   - `t1_gguf_mm64` (`BM = 64, BN = 64, BK = 32, NSG = 4`, `2 × 2` SG layout, `TM = 4, TN = 4`):
     stages activations (`As[64][40]`) and weights (`Bs[64][40]` via `T1DeqDispatch<F, 64, 32, 128, 40>`)
@@ -428,17 +436,16 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
     (`p.batch == 0`: scalar `(g < -80.0f) ? 0.0f : g / (1.0f + fast::exp(-g))`; vector
     `select(gv / (1.0f + fast::exp(-gv)), float4(0.0f), gv < -80.0f)`, which selects `0.0f`
     before multiplying by `u` and may evaluate `fast::exp(-gv)` in the masked lane) or fast GeGLU
-    (`p.batch != 0`: `0.5f * g * (1.0f + fast::tanh(clamp(0.7978845608028654f * (g + 0.044715f * g^3), -15.0f, 15.0f)))`)
-    directly to the unrounded `f32` sums, multiplies by `u`, and narrows once via `vec<T, 4>`
+    (`p.batch != 0`: `0.5f * g * (1.0f + fast::tanh(clamp(0.7978845608028654f * (g + 0.044715f * g * g * g), -15.0f, 15.0f)))`)
+    to the unrounded `f32` gate sum, multiplies by the unrounded `u`, and narrows once via `vec<T, 4>`
     (guarded by `(n0 + BN <= p.n) && ((p.n & 3u) == 0u) && (row_base + 8u <= p.m)`) or scalar
     `t1_from_f32<T>`.
-- **Special values & bit assertions:** Signed-zero inputs yield finite zero; `f32` subnormal
-  inputs underflow to `0.0h` on `half` staging; `NaN` inputs propagate `NaN` (the `g < -80.0f`
-  SwiGLU predicate evaluates `false` on `NaN`, so `NaN` is never silenced); `±Inf` inputs
-  propagate non-finite values on both `mm64` and `mm64_act`; finite large-negative gate sums
-  (`g < -80.0f` with finite `up`) select `0.0f` before multiplying by `up` to map to finite zero on
-  SwiGLU (while `g == -80.0f` takes the unmasked `g / (1.0f + fast::exp(-g))` branch, and `g < -80.0f`
-  with non-finite `up` propagates `0.0f * ±Inf = NaN`).
+- **Special values and bit assertions.** The Q8_0 special-value regression checks zero, F32
+  subnormal, NaN, and infinity activation rows against finite weights. F32 subnormals round to
+  zero on half staging. In the SwiGLU epilogue the predicate is false for a NaN gate. Any gate
+  sum below `-80.0f`, including negative infinity, selects `0.0f` before multiplication by
+  `up`. The output is zero for finite `up` and NaN for infinite or NaN `up`.
+  A gate sum of exactly `-80.0f` uses the exponential path.
   Same-schedule `to_bits()` repeat determinism holds on identical hardware; directed `Q8_0`
   bit-exact (`to_bits()`) regressions lock single-store `f32` retention across both vec4 (`N=64`)
   and scalar (`N=37`) epilogues for SwiGLU and GeGLU in `F16` and `BF16`; cross-tier (`T1 Fast`

@@ -54,8 +54,9 @@ stays structurally unchanged and every T2 hash in `tests/quant_layout.rs` stays 
 kernel (`msl/fast/gguf_q6k_t1.metal`) uses a quarter-per-lane, zero-shuffle `packed_ushort4` schedule over the 105-`ushort`
 super-block (eliminating `t1_q6k_hi_nibbles` and `simd_shuffle`).
 The T1 tile callers use `T1DeqTile<F, BK>` in `gguf_deq_tile_t1.metal`. The `BK = 64` callers
-are `t1_gguf_mm64`, `t1_gguf_mm16`, `t1_gguf_mm16_act`, `t1_gguf_mm16_sk` and
-`t1_moe_gguf_mm64`. The `BK = 32` callers are `t1_gguf_mm32` and `t1_moe_gguf_mm32`.
+are `t1_gguf_mm16`, `t1_gguf_mm16_act`, `t1_gguf_mm16_sk`, and `t1_moe_gguf_mm64`.
+The `BK = 32` callers are `t1_gguf_mm32`, `t1_moe_gguf_mm32`, and the dense
+`t1_gguf_mm64` and `t1_gguf_mm64_act` kernels.
 In both widths Q6_K reads the 210-byte super-block once. It reuses quant words and scales at
 `(k0 & 127) == 64` for `BK = 64`, and at `(k0 & 127) ∈ {64, 96}` for `BK = 32`.
 
