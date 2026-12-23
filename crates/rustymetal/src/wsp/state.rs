@@ -5,7 +5,7 @@ use super::atomic_io::{MAX_WSP_JSON_BYTES, read_bounded_utf8, write_atomic_file}
 use super::identity::W0Identity;
 use super::ops::{dot_f64, norm_f64};
 use super::report::{
-    ParsedReplayOp, canonical_ops_digest, parse_ops_array, serialize_replay_op,
+    ParsedReplayOp, canonical_patch_digest, parse_ops_array, serialize_replay_op,
 };
 use super::report_replay::prevalidate_and_detach_ops;
 use super::session::{TensorTarget, WeightEditSession};
@@ -368,6 +368,30 @@ pub(crate) fn serialize_session_state_json(
         .as_ref()
         .ok_or_else(|| Error::Unsupported(MISSING_W0_IDENTITY_ERR.into()))?;
 
+    let max_vecs = model.config.hidden_size.min(MAX_BASIS_VECTORS_PER_TARGET);
+    for (&layer, vecs) in session.protected_ffn_basis_map() {
+        if vecs.len() > max_vecs {
+            return Err(Error::InvalidArgument(format!(
+                "session.json: protected_ffn_basis at layer {layer} has {} vectors, exceeding maximum {max_vecs}",
+                vecs.len()
+            )));
+        }
+    }
+    for (&(layer, target), vecs) in session.committed_basis_map() {
+        if vecs.len() > max_vecs {
+            return Err(Error::InvalidArgument(format!(
+                "session.json: committed_basis at layer {layer} {target:?} has {} vectors, exceeding maximum {max_vecs}",
+                vecs.len()
+            )));
+        }
+    }
+    if session.applied_ops.len() > MAX_SESSION_OPS {
+        return Err(Error::InvalidArgument(format!(
+            "session.json: ops count {} exceeds maximum {MAX_SESSION_OPS}",
+            session.applied_ops.len()
+        )));
+    }
+
     let prot_fields: Vec<(String, Json)> = session
         .protected_ffn_basis_map()
         .iter()
@@ -432,14 +456,30 @@ pub(crate) fn serialize_session_state_json(
     Ok(root.to_json())
 }
 
+fn save_session_state_with_limit(
+    session: &WeightEditSession,
+    model: &LlamaModel,
+    path: &Path,
+    active_inputs: &[&Path],
+    max_json_bytes: u64,
+) -> Result<()> {
+    let text = serialize_session_state_json(session, model)?;
+    if (text.len() as u64) > max_json_bytes {
+        return Err(Error::InvalidArgument(format!(
+            "WSP file {} exceeds maximum allowed size ({max_json_bytes} bytes)",
+            path.display()
+        )));
+    }
+    write_atomic_file(path, "session", text.as_bytes(), active_inputs)
+}
+
 pub(crate) fn save_session_state(
     session: &WeightEditSession,
     model: &LlamaModel,
     path: &Path,
     active_inputs: &[&Path],
 ) -> Result<()> {
-    let text = serialize_session_state_json(session, model)?;
-    write_atomic_file(path, "session", text.as_bytes(), active_inputs)
+    save_session_state_with_limit(session, model, path, active_inputs, MAX_WSP_JSON_BYTES)
 }
 
 pub(crate) fn check_w0_identity_match(
@@ -496,10 +536,20 @@ pub(crate) fn load_parsed_session_state(
     session.snapshot();
     for entry in &parsed.ops {
         if let Err(e) = session.apply(model, &entry.op) {
-            let _ = session.rollback(model);
-            model.wsp_mutated = false;
-            model.wsp_patch_digest = None;
-            return Err(e);
+            return match session.rollback(model) {
+                Ok(_) => {
+                    model.wsp_mutated = false;
+                    model.wsp_patch_digest = None;
+                    Err(e)
+                }
+                Err(rb_err) => {
+                    model.wsp_mutated = true;
+                    model.wsp_patch_digest = None;
+                    Err(Error::Internal(format!(
+                        "WSP session replay failed ({e}); rollback also failed ({rb_err}); model weights may be partially mutated"
+                    )))
+                }
+            };
         }
     }
     let _ = session.commit();
@@ -509,7 +559,10 @@ pub(crate) fn load_parsed_session_state(
 
     if !session.applied_ops.is_empty() {
         model.wsp_mutated = true;
-        model.wsp_patch_digest = Some(canonical_ops_digest(&session.applied_ops));
+        model.wsp_patch_digest = Some(canonical_patch_digest(
+            &session.applied_ops,
+            session.collinearity_floor(),
+        ));
     }
     Ok(session)
 }
@@ -545,5 +598,119 @@ impl WeightEditSession {
         parsed: ParsedSessionState,
     ) -> Result<Self> {
         load_parsed_session_state(model, parsed)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::wsp::ops::{ColumnTarget, EditOp};
+    use crate::{Array, Device, Dtype, safetensors};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!(
+            "rustymetal-wsp-state-ut-{}-{}-{n}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_tiny_dense(dir: &Path) {
+        let (v, d, h, hkv, hd, f) = (8usize, 8usize, 2usize, 1usize, 4usize, 12usize);
+        let cfg = format!(
+            r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":1,"num_attention_heads":{h},
+            "num_key_value_heads":{hkv},"head_dim":{hd},"intermediate_size":{f},"vocab_size":{v},
+            "rms_norm_eps":1e-06,"rope_theta":1000000.0,"tie_word_embeddings":true}}"#
+        );
+        std::fs::write(dir.join("config.json"), cfg).unwrap();
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut arrs: Vec<(String, Array)> = Vec::new();
+        let mut add = |name: &str, shape: &[usize], center: f32| {
+            let n: usize = shape.iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    center + (((s >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 0.2
+                })
+                .collect();
+            arrs.push((
+                name.to_string(),
+                Array::from_slice(&vals, shape, Device::Cpu).unwrap().astype(Dtype::BF16),
+            ));
+        };
+        add("model.embed_tokens.weight", &[v, d], 0.0);
+        add("model.layers.0.self_attn.q_proj.weight", &[h * hd, d], 0.0);
+        add("model.layers.0.self_attn.k_proj.weight", &[hkv * hd, d], 0.0);
+        add("model.layers.0.self_attn.v_proj.weight", &[hkv * hd, d], 0.0);
+        add("model.layers.0.self_attn.o_proj.weight", &[d, h * hd], 0.0);
+        add("model.layers.0.self_attn.q_norm.weight", &[hd], 1.0);
+        add("model.layers.0.self_attn.k_norm.weight", &[hd], 1.0);
+        add("model.layers.0.mlp.gate_proj.weight", &[f, d], 0.0);
+        add("model.layers.0.mlp.up_proj.weight", &[f, d], 0.0);
+        add("model.layers.0.mlp.down_proj.weight", &[d, f], 0.0);
+        add("model.layers.0.input_layernorm.weight", &[d], 1.0);
+        add("model.layers.0.post_attention_layernorm.weight", &[d], 1.0);
+        add("model.norm.weight", &[d], 1.0);
+        let refs: Vec<(&str, &Array)> = arrs.iter().map(|(n, a)| (n.as_str(), a)).collect();
+        safetensors::save(dir.join("model.safetensors"), &refs, &[("format", "pt")]).unwrap();
+    }
+
+    #[test]
+    fn save_state_enforces_reader_caps_and_preserves_existing_file() {
+        let dir = temp_dir("caps");
+        let model_dir = dir.join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        write_tiny_dense(&model_dir);
+        let model = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+
+        let state_path = dir.join("session.json");
+        let sentinel = b"{\"sentinel\":\"preserve-me\"}";
+        std::fs::write(&state_path, sentinel).unwrap();
+
+        // 1. Exceeding per-target basis vector cap (`min(hidden_size=8, 1024) = 8`).
+        let mut sess = WeightEditSession::new(&model).unwrap();
+        let mut prot = BTreeMap::new();
+        prot.insert(0usize, vec![vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; 9]);
+        sess.install_restored_bases(prot, BTreeMap::new());
+        let err = sess.save_state(&model, &state_path).unwrap_err().to_string();
+        assert!(err.contains("exceeding maximum 8"), "unexpected basis cap error: {err}");
+        assert_eq!(std::fs::read(&state_path).unwrap(), sentinel);
+
+        // 2. Exceeding `MAX_SESSION_OPS` (`65_536`).
+        let mut sess_ops = WeightEditSession::new(&model).unwrap();
+        let dummy_op = EditOp::ScaleColumns {
+            layer: 0,
+            target: ColumnTarget::DenseMlp,
+            cols: vec![0],
+            scale: 1.0,
+        };
+        sess_ops.applied_ops = vec![dummy_op; MAX_SESSION_OPS + 1];
+        let err = sess_ops.save_state(&model, &state_path).unwrap_err().to_string();
+        assert!(
+            err.contains("exceeds maximum 65536"),
+            "unexpected ops cap error: {err}"
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), sentinel);
+
+        // 3. Exceeding serialized JSON byte cap (`MAX_WSP_JSON_BYTES` path via `save_session_state_with_limit`).
+        let sess_ok = WeightEditSession::new(&model).unwrap();
+        let err = save_session_state_with_limit(&sess_ok, &model, &state_path, &[], 32)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exceeds maximum allowed size (32 bytes)"),
+            "unexpected size cap error: {err}"
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), sentinel);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

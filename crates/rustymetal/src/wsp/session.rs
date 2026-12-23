@@ -81,6 +81,7 @@ pub struct WeightEditSession {
     /// Inkling 2 (`1 + tap_last`). `None` on identity linear-residual models.
     pullback_gains: Option<Vec<LayerPullbackGains>>,
     model_was_mutated_at_start: bool,
+    initial_wsp_patch_digest: Option<[u8; 32]>,
 }
 
 impl WeightEditSession {
@@ -182,6 +183,7 @@ impl WeightEditSession {
             committed_basis: BTreeMap::new(),
             pullback_gains,
             model_was_mutated_at_start: model.wsp_mutated,
+            initial_wsp_patch_digest: model.wsp_patch_digest,
         })
     }
 
@@ -451,7 +453,10 @@ impl WeightEditSession {
         }
         self.applied_ops.push(op.clone());
         model.wsp_mutated = true;
-        model.wsp_patch_digest = Some(report::canonical_ops_digest(&self.applied_ops));
+        model.wsp_patch_digest = Some(report::canonical_patch_digest(
+            &self.applied_ops,
+            self.collinearity_floor,
+        ));
         Ok(())
     }
 
@@ -642,11 +647,14 @@ impl WeightEditSession {
         for (key, col, _) in frame.unique_edited_added {
             self.unique_edited.remove(&(key, col));
         }
-        if self.applied_ops.is_empty() && !self.model_was_mutated_at_start {
-            model.wsp_mutated = false;
-            model.wsp_patch_digest = None;
-        } else if !self.applied_ops.is_empty() {
-            model.wsp_patch_digest = Some(report::canonical_ops_digest(&self.applied_ops));
+        if self.applied_ops.is_empty() {
+            model.wsp_mutated = self.model_was_mutated_at_start;
+            model.wsp_patch_digest = self.initial_wsp_patch_digest;
+        } else {
+            model.wsp_patch_digest = Some(report::canonical_patch_digest(
+                &self.applied_ops,
+                self.collinearity_floor,
+            ));
         }
         Ok(true)
     }
@@ -696,9 +704,10 @@ impl WeightEditSession {
         report::edits_json(self)
     }
 
-    /// Canonical SHA-256 digest of the session's ordered `applied_ops`.
+    /// Canonical SHA-256 digest of the session's ordered `applied_ops` and effective
+    /// `collinearity_floor`.
     pub fn ops_digest(&self) -> [u8; 32] {
-        report::canonical_ops_digest(&self.applied_ops)
+        report::canonical_patch_digest(&self.applied_ops, self.collinearity_floor)
     }
 
     pub(crate) fn collinearity_floor(&self) -> f64 {

@@ -326,6 +326,9 @@ pub(crate) fn load_model_bundle(
     let path = cfg.path.as_deref().ok_or_else(|| {
         Error::InvalidArgument(format!("model {:?} has no path configured", cfg.alias))
     })?;
+    if cfg.wsp_patch.is_some() {
+        crate::wsp::check_wsp_patch_model_path(path)?;
+    }
     // MTP blocks are only loaded when MTP can run (not with `--mtp 0` or a draft model).
     let skip_mtp = cfg.serve.mtp_draft_k == Some(0) || cfg.draft_path.is_some();
     let (tok, mut model) = load_one(path, cfg.device, cfg.f32_residual, skip_mtp)?;

@@ -88,7 +88,19 @@ pub unsafe extern "C" fn rx_wsp_session_load_state(
             ))));
         }
         check_wsp_supported(&guard)?;
-        let session = WeightEditSession::load_parsed_state(&mut guard, parsed)?;
+        if guard.inkling2.is_some() {
+            let _ = rustymetal::wsp::detach_mapped_float_wsp_targets(&mut guard)?;
+        }
+        let session = match WeightEditSession::load_parsed_state(&mut guard, parsed) {
+            Ok(s) => s,
+            Err(e) => {
+                if guard.wsp_mutated() {
+                    model_slot.wsp_dirty.store(true, Ordering::SeqCst);
+                    model_slot.epoch.fetch_add(1, Ordering::SeqCst);
+                }
+                return Err(e.into());
+            }
+        };
         let replayed_any = session.edit_count() > 0;
         let expected_epoch = if replayed_any {
             model_slot.wsp_dirty.store(true, Ordering::SeqCst);

@@ -33,7 +33,7 @@ pub use patch::{
     WSP_PATCH_SAVE_MERGED_ERR, WSP_PATCH_SESSION_MUTEX_ERR, WSP_PATCH_UNSUPPORTED_MODEL_ERR,
     WspPatchReport, apply_wsp_patch_file, apply_wsp_patch_str, check_wsp_patch_model_path,
 };
-pub use report::canonical_ops_digest;
+pub use report::{canonical_ops_digest, canonical_patch_digest};
 pub use state::{
     DIRTY_MODEL_LOAD_ERR, MISSING_W0_IDENTITY_ERR, ParsedSessionState, SESSION_JSON_FORMAT,
     SESSION_SCHEMA_VERSION,

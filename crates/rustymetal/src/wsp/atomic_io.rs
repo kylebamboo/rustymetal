@@ -91,9 +91,29 @@ fn resolve_for_alias_check(path: &Path) -> Option<PathBuf> {
     if let Ok(c) = std::fs::canonicalize(path) {
         return Some(c);
     }
-    let fname = path.file_name()?;
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    std::fs::canonicalize(parent).ok().map(|cp| cp.join(fname))
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            let mut out = c;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return Some(out);
+        }
+        let fname = cur.file_name()?;
+        tail.push(fname.to_os_string());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => {
+                let mut out = std::fs::canonicalize(".").ok()?;
+                for seg in tail.into_iter().rev() {
+                    out.push(seg);
+                }
+                return Some(out);
+            }
+        }
+    }
 }
 
 fn paths_alias(dst: &Path, input: &Path) -> bool {
@@ -232,6 +252,7 @@ pub fn write_atomic_file(
         && cur_md.file_type().is_file()
         && (cur_md.dev(), cur_md.ino()) == expected_id;
     if !still_ours {
+        guard.disarm();
         return Err(Error::Io(format!(
             "{}: staged temporary file changed before rename",
             tmp_path.display()

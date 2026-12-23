@@ -156,11 +156,19 @@ pub fn run(args: &EditArgs) -> Result<()> {
         validate_token_vocab(prot, v_eff)?;
     }
 
-    let mut active_inputs: Vec<&std::path::Path> = vec![args.contrastive_spans.as_path()];
+    let out_path = args.out_dir.join("edits.json");
+    let mut active_inputs: Vec<&std::path::Path> =
+        vec![args.contrastive_spans.as_path(), out_path.as_path()];
     if let Some(p) = &args.protect_spans {
         active_inputs.push(p.as_path());
     }
     if let Some(p) = &args.corpus {
+        active_inputs.push(p.as_path());
+    }
+    if let Some(p) = &args.save_checkpoint {
+        active_inputs.push(p.as_path());
+    }
+    if let Some(p) = &args.save_gguf {
         active_inputs.push(p.as_path());
     }
     if let Some(sp) = args.session_state.as_deref() {
@@ -695,15 +703,8 @@ pub fn run(args: &EditArgs) -> Result<()> {
         ("ops".into(), top_ops),
         ("session".into(), session_doc),
     ]);
-    let out_path = args.out_dir.join("edits.json");
     std::fs::write(&out_path, out_doc.to_json())
         .map_err(|e| Error::Io(format!("{}: {e}", out_path.display())))?;
-    if let Some(sp) = args.session_state.as_deref()
-        && accepted_any
-        && session.open_snapshots() == 0
-    {
-        session.save_state_with_active_inputs(&model, sp, &active_inputs)?;
-    }
     export_edited_outputs(
         &model,
         &session,
@@ -713,5 +714,12 @@ pub fn run(args: &EditArgs) -> Result<()> {
         args.save_gguf.as_deref(),
         args.copy_shards,
         accepted_any,
-    )
+    )?;
+    if let Some(sp) = args.session_state.as_deref()
+        && accepted_any
+        && session.open_snapshots() == 0
+    {
+        session.save_state_with_active_inputs(&model, sp, &active_inputs)?;
+    }
+    Ok(())
 }

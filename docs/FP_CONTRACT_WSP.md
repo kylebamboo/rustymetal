@@ -763,20 +763,20 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
     then installs exact `f64::from_bits` basis maps in `BTreeMap` order without re-running MGS.
   - Multi-round sessions split across `--session-state` are **0-ULP** (`to_bits()`) identical to
     contiguous in-process multi-round sessions.
-- **Atomic writes (`wsp/atomic_io.rs`):** Refuses symlink/non-regular targets and active-input-file
-  aliases; stages `.rxwsp-<tag>-<rand16>-<pid>-<seq>.tmp` with `O_NOFOLLOW | create_new` (`0o600`),
-  RAII unlink guard, `flush()`, `sync_all()`, `(dev, ino)` `still_ours` verification, `rename()`,
-  and parent directory `fsync` (with non-fatal stderr warning on `EPERM | EACCES | EINVAL | ENOTSUP`).
-  Persists only after guard accept and `open_snapshots() == 0`; guard reject or error leaves prior
-  `session.json` bytes untouched.
+- **Atomic writes (`wsp/atomic_io.rs`):** Enforces symmetric reader caps (`<= min(hidden_size, 1024)` basis vectors per target, `<= 65,536` ops, `<= 256 MiB` JSON) before staging; refuses symlink/non-regular targets and active-input/output-file aliases (`<out>/edits.json`, `--save-checkpoint`, `--save-gguf`); stages `.rxwsp-<tag>-<rand16>-<pid>-<seq>.tmp` with `O_NOFOLLOW | create_new` (`0o600`), RAII unlink guard (disarmed on `!still_ours`), `flush()`, `sync_all()`, `(dev, ino)` `still_ours` verification, `rename()`, and parent directory `fsync` (with non-fatal stderr warning on `EPERM | EACCES | EINVAL | ENOTSUP`). Persists only after guard accept, successful checkpoint/GGUF export, and `open_snapshots() == 0`; guard reject or error leaves prior `session.json` bytes untouched.
 
 ### 11.3 `--wsp-patch` In-Memory Overlay & KV-Cache Fingerprint (`wsp::patch`, `serve::slot_store`)
 
 - Auto-detects `edits.json` (`schema_version: 2`) vs `session.json` (`schema_version: 1`), replays
   `ops[]` once onto `W0` in memory via `copy_into_b{16,32}` (dirtying only `MAP_PRIVATE` COW pages;
   scoped detach on Inkling 2; zero shard clones; zero normal-forward overhead; installs no MGS
-  basis), and records `wsp_mutated = true` and `wsp_patch_digest = Some(sha256(canonical_ops))` on
-  `LlamaModel` when `!ops.is_empty()`.
+  basis; preserves `session.json`'s saved `collinearity_floor` during replay), and records
+  `wsp_mutated = true` and `wsp_patch_digest = Some(canonical_patch_digest(ops, floor))` on
+  `LlamaModel` when `!ops.is_empty()` (`canonical_patch_digest` equals `canonical_ops_digest(ops)`
+  when `floor.to_bits() == DEFAULT_COLLINEARITY_FLOOR.to_bits()` and domain-separates
+  `(ops_digest, floor.to_bits())` otherwise). Any rollback failure during replay propagates an error
+  and leaves `model.wsp_mutated = true` with `model.wsp_patch_digest = None` (and bumps `ModelSlot`
+  `epoch`/`wsp_dirty` in C11).
 - `serve` folds `;wsp=<64-hex>` into both `serve::slot_store::model_fingerprint` and
   `serve::loader::persist_for` (and single-model `model_id`) before warmup and
   `DiskPromptCache::open`, preventing stale unpatched `W0` `.rmxkv` cache hits.

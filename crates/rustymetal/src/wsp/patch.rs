@@ -4,7 +4,7 @@
 use super::atomic_io::{MAX_WSP_JSON_BYTES, read_bounded_file, read_bounded_utf8};
 use super::identity::MAX_W0_CONFIG_BYTES;
 use super::report::{
-    ParsedReplayOp, canonical_ops_digest, parse_edits_json_v2,
+    ParsedReplayOp, canonical_patch_digest, parse_edits_json_v2,
 };
 use super::report_replay::replay_parsed_ops;
 use super::state::{ParsedSessionState, SESSION_JSON_FORMAT, check_w0_identity_match};
@@ -91,27 +91,39 @@ pub fn apply_wsp_patch_str(
     text: &str,
 ) -> Result<WspPatchReport> {
     let root = json::parse(text)?;
-    let (parsed_ops, from_session_state): (Vec<ParsedReplayOp>, bool) = if is_session_json(&root) {
+    let (parsed_ops, collinearity_floor, from_session_state): (
+        Vec<ParsedReplayOp>,
+        Option<f64>,
+        bool,
+    ) = if is_session_json(&root) {
         let state = ParsedSessionState::parse_json(&root)?;
         check_w0_identity_match(model, &state.w0_identity)?;
-        (state.ops, true)
+        (state.ops, Some(state.collinearity_floor), true)
     } else {
-        (parse_edits_json_v2(text)?, false)
+        (parse_edits_json_v2(text)?, None, false)
     };
 
     let prev_mutated = model.wsp_mutated;
     let prev_digest = model.wsp_patch_digest;
-    let session = match replay_parsed_ops(model, src_dir, &parsed_ops) {
+    let session = match replay_parsed_ops(model, src_dir, &parsed_ops, collinearity_floor) {
         Ok(s) => s,
         Err(e) => {
-            model.wsp_mutated = prev_mutated;
-            model.wsp_patch_digest = prev_digest;
+            // Preserve dirty/poisoned state if rollback failed inside `replay_parsed_ops`;
+            // otherwise rollback already restored the prior state.
+            if !model.wsp_mutated {
+                model.wsp_mutated = prev_mutated;
+                model.wsp_patch_digest = prev_digest;
+            } else if prev_mutated && model.wsp_patch_digest == prev_digest {
+                // Clean rollback onto an already-patched model preserved `prev_digest`.
+            } else {
+                model.wsp_patch_digest = None;
+            }
             return Err(e);
         }
     };
     let ops_applied = session.applied_ops.len();
     let digest = if ops_applied > 0 {
-        let d = canonical_ops_digest(&session.applied_ops);
+        let d = canonical_patch_digest(&session.applied_ops, session.collinearity_floor());
         model.wsp_mutated = true;
         model.wsp_patch_digest = Some(d);
         Some(d)
