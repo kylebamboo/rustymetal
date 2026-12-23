@@ -91,10 +91,13 @@ prefix-reuse planning and idle-slot selection only ever consider `cached_tokens[
 `radix/reuse.rs`; an empty reusable prefix is a `Fresh` plan), a failed request clears `shifted_keep` (`fail_slot`),
 and a context shift with an empty tail (`n_keep + n_discard == len`) truncates without re-rotating kept keys
 (`kvcache/shift.rs`).
-Supported: stateless standard-RoPE models (no / linear / Llama-3 / YaRN scaling) with an
-unquantised full cache. Refused at startup: hybrid/recurrent, Qwen4, Llama 4, Inkling 2,
-Muse, Gemma 4, DeepSeek2/GLM (MLA), gpt-oss (sliding-window layers), Mistral / Mixtral with an active `sliding_window`, per-layer
-attention layouts, attention temperature scaling, dynamic NTK, `--kv-window`, `--kv-quant`.
+Context shift requires a full unquantised cache and standard RoPE (no, linear, Llama-3 or YaRN
+scaling). Startup refuses hybrid/recurrent models, Qwen4, Llama 4, Inkling 2, Muse, Gemma 4,
+DeepSeek2, GLM-5, Nemotron-H / LFM2, NemoChonk and gpt-oss. The same check rejects per-layer
+attention layouts, a model-level sliding window, position-dependent attention temperature, dynamic
+NTK, `--kv-window` and quantised caches. Looped Nanbeige is subject to the general model and cache
+checks. Shifting a live cache also requires a consistent pure-attention cache without image positions.
+[Context-shift implementation](../crates/rustymetal/src/kvcache/shift.rs)
 
 ## Separate K / V cache types (`-ctk` / `-ctv`): not implemented
 

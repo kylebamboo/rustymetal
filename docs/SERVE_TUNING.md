@@ -29,23 +29,24 @@ Measured on Apple M3 Ultra (`rustymetal serve --slots 2 --ctx-size 32768`, ~13.5
 
 ## Multi-connection profile benchmarks (`scripts/bench_serve_profiles.py`)
 
-`scripts/bench_serve_profiles.py` (with shared helpers in `scripts/serve_bench_lib.py` and offline stdlib tests in `scripts/test_bench_serve_profiles.py`) measures multi-connection serving profiles under four reproducible scenarios and writes `schema: "rustymetal-serve-profiles-v1"` JSON:
+`scripts/bench_serve_profiles.py` measures multi-connection serving profiles and writes JSON with schema `rustymetal-serve-profiles-v1`. Each scenario repeat starts a fresh server for the selected engine. The harness tears down the server process group after each repeat.
 
 | Scenario | Concurrency & Shape | Primary Signals |
 |---|---|---|
-| `coding_swarm` | 4 streams sharing a calibrated prefix; wave 2 fires on wave-1 decode progress | SSE-delta TTFT/ITL p95, overlap, shared prompt-token reuse, `piggyback_*`, Slice 3 `radix_trunk_mma_*` |
-| `best_of_n` | 8 concurrent streams over a 100% shared trunk with fixed distinct seeds & `temperature > 0` | Aggregate `usage.completion_tokens` tok/s, shared prompt-token reuse, Slice 3 `radix_trunk_mma_*` |
-| `desktop_coexist` | Fresh slot pool: 1 foreground `stream: true` decode + 3 background prefill waves fired on foreground decode progress | Foreground SSE-delta ITL p50/p95/p99/max & stalls `> 30 ms` / `> 50 ms`, `piggyback_tile_capped_total` |
-| `batch_etl` | 8 concurrent workers sharing a rubric prefix + unique documents | Aggregate `usage.completion_tokens` tok/s, TTFT p95, sampled process RSS |
+| `coding_swarm` | Two initial streams share a calibrated prefix. Decode progress on the first stream triggers two more requests. | SSE-delta TTFT/ITL p95, overlap, shared prompt-token reuse, `piggyback_*`, `radix_trunk_mma_*` |
+| `best_of_n` | `--best-of-n` streams (default 8, capped by `--slots`) share the entire prompt and use fixed distinct seeds and a positive `--best-of-n-temp`. | Aggregate output tok/s, shared prompt-token reuse, `radix_trunk_mma_*` |
+| `desktop_coexist` | One foreground stream starts on a fresh slot pool. Its decode progress triggers a single wave of up to three concurrent background requests. | Foreground SSE-delta ITL p50/p95/p99/max and stalls `> 30 ms` / `> 50 ms`, `piggyback_tile_capped_total` |
+| `batch_etl` | `--etl-workers` concurrent streams (default 8, capped by `--slots`) share a rubric prefix and use distinct record labels. | Aggregate output tok/s, TTFT p95, sampled process RSS |
 
-**Methodology & telemetry rules:**
-
-- **Separate revision vs. profile comparisons:** Run one pinned harness checkout (`harness_sha`) against independently commit-stamped server binaries (`--server-bin PATH --server-sha SHA`). Compare server revisions using a common profile (`--profile auto`); compare profiles (`desktop` vs `interactive`/`batch`) on the same server revision.
-- **Guards (exit `2`):** Refuses dirty git trees (`--allow-dirty`), busy machines / active `rustymetal` or `llama-server` processes (`--skip-idle-check`), unknown `--scenarios`, missing `llama-server` under `--compare-llama-server`, and unverified binary stamps.
-- **Measurement contract:** Client TTFT/ITL use `time.monotonic()` on visible non-empty SSE deltas; aggregate tok/s uses `usage.completion_tokens`; OpenAI `cached_tokens` is labeled `prompt_token_reuse_tokens` (distinct from Radix-only counters); `/metrics` reports before/after counter deltas with `null` (never `0`) when unavailable (including all `rustymetal:*` series under `--compare-llama-server`); sampled process RSS is kept separate from KV byte gauges. Pass `--require-radix-trunk-mma` on Slice 3 runs to fail closed if `radix_trunk_mma_dispatches_total == 0`.
+- Keep `harness_sha` and the profile fixed when comparing server revisions. Use `--server-bin PATH --server-sha SHA` with a matching `PATH.commit` or `<target>/rustymetal-commit` stamp. An explicit binary defaults to the harness SHA when `--server-sha` is omitted. Omit `--server-bin` to use the harness checkout's commit-specific build directory. Compare profiles on the same server revision.
+- Setup refusals such as dirty Git trees, busy machines, invalid options, a missing model or llama-server binary, and unverified server stamps exit `2`. `--allow-dirty` and `--skip-idle-check` override the corresponding environment guards. Dirty local builds are rebuilt and stamped with a `-dirty` suffix.
+- The two wave scenarios default to `--wave-trigger-deltas 4`. They require overlap between a leading stream's first-to-last visible decode interval (at least two deltas) and the later requests' active intervals. `best_of_n` and `batch_etl` require simultaneous activity by at least two streams.
+- For `desktop_coexist`, rustymetal must return a nonempty `/slots` list with every slot explicitly idle before the foreground request and at least one slot explicitly processing after the trigger, before background requests start. For llama-server, unavailable `/slots` evidence is accepted and a negative check invalidates the run. `coding_swarm` and `best_of_n` require positive prompt-token reuse unless `--no-warmup` is set. Use `--require-radix-trunk-mma` with a server build that exports `radix_trunk_mma_dispatches_total`. It requires a positive delta on those two rustymetal scenarios and invalidates them if the counter is missing.
+- Client TTFT and ITL use `time.monotonic()` on visible, nonempty SSE deltas. Aggregate output tok/s uses measured wall time and requires a positive `usage.completion_tokens` count from every stream. OpenAI `cached_tokens` appears as `prompt_token_reuse_tokens`. `/metrics` yields before/after counter deltas and post-run gauges. Unavailable series are `null`, including rustymetal series in the llama-server results. Process RSS is sampled independently of server KV metrics.
+- Scenario validity failures write JSON with reasons and exit `1`. A/B ratios are populated only when both engines pass scenario validation and both metrics are finite and positive.
 
 ```sh
-# Profile A/B on Qwen3-8B (locked GPU)
+# Measure the desktop profile on Qwen3-8B
 python3 scripts/bench_serve_profiles.py --model qwen3-8b --profile desktop \
   --scenarios desktop_coexist,coding_swarm --out desktop.json
 

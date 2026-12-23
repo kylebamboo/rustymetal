@@ -297,7 +297,7 @@ and shared GPU bucketing (`moe_bucket_sram` through 512 experts, `moe_bucket` ab
 ## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustymetal::kvcache`)
 
 Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, Block-H64 Stage-1 TurboQuant ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md)), atomic chunked prefill, turn-boundary rewind matching, bit-preserving `KvCache::shrink_to_fit` / `shrink_to`, and speculative state capture with last-row logit selection: [fp-contract/kvcache.md](fp-contract/kvcache.md).
-Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint).
+Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
 
 ## Linear attention (gated delta rule)
 
@@ -383,6 +383,9 @@ Changes that deliberately alter output bits (each keeps `GPU == CPU` 0-ULP):
   in [`vjp_edges_and_mutants.rs`](../crates/rustymetal/tests/inkling2_long_ctx/vjp_edges_and_mutants.rs).
   [`vjp_parity.rs`](../crates/rustymetal/tests/inkling2_long_ctx/vjp_parity.rs) checks the
   300-row ragged tail for bit parity and requires finite gradients with 200 keys.
+- [`gauge_lint`](../crates/policy/tests/gauge_lint/main.rs) checks specialized architecture dispositions,
+  GGUF LoRA RoPE mapping, host `exp` and `ln` calls in WSP and abliteration, WSP example tap sites,
+  and the relative floor and cap in norm-preserving rescaling. [Developer checks](developing.md#engineering-rules)
 
 ## Running
 
