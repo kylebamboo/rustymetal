@@ -165,12 +165,7 @@ pub(crate) fn check_finite_f64(xs: &[f64], name: &str) -> std::result::Result<()
     Ok(())
 }
 
-pub(crate) fn check_out_ptr<T>(ptr: *mut T, name: &str) -> std::result::Result<(), FfiError> {
-    if ptr.is_null() || !ptr.is_aligned() {
-        return Err(FfiError::InvalidArg(format!("{name} output pointer is null or unaligned")));
-    }
-    Ok(())
-}
+pub(crate) use super::check_out_ptr;
 
 pub(crate) fn check_out_buf<T>(
     ptr: *mut T,

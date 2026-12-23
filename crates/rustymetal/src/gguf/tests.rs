@@ -96,3 +96,31 @@ fn prefetch_shard_ranges_excludes_all_ple_tensors() {
     // A view whose data section is empty hints nothing even without a PLE tensor.
     assert_eq!(prefetch_shard_ranges(map_len, map_len, &[]), Vec::<(usize, usize)>::new());
 }
+
+#[test]
+fn mapped_weight_and_gguf_weight_reject_overflowing_shapes() -> Result<()> {
+    use crate::gguf_write::{GgufWriter, TensorSpec};
+    let tmp = crate::tmp_path::TmpPath::dir("rmx_gguf_shape_overflow", "test");
+    let path = tmp.join("overflow.gguf");
+    let specs = vec![
+        TensorSpec { name: "q4k.weight".into(), ty: GgmlType::Q4_K, dims: vec![256, 1] },
+        TensorSpec { name: "nv.weight".into(), ty: GgmlType::NVFP4, dims: vec![64, 1] },
+    ];
+    let file = std::fs::File::create(&path).map_err(|e| Error::Io(e.to_string()))?;
+    let mut w = GgufWriter::new(file, &[], specs)?;
+    w.write_tensor(&[0u8; 144])?;
+    w.write_tensor(&[0u8; 36])?;
+    w.finish()?;
+
+    let g = Gguf::open(&path, Device::Cpu)?;
+    let bad_shape = [1usize << 40, 1usize << 40, 0];
+    match g.mapped_weight("q4k.weight", 0, 144, crate::GgufFormat::Q4K, &bad_shape) {
+        Err(Error::Format(m)) => assert!(m.contains("overflow"), "mapped_weight: {m}"),
+        other => panic!("expected Error::Format overflow from mapped_weight, got {:?}", other.err()),
+    }
+    match g.gguf_weight("nv.weight", crate::GgufFormat::NVFP4, &bad_shape) {
+        Err(Error::Format(m)) => assert!(m.contains("overflow"), "gguf_weight: {m}"),
+        other => panic!("expected Error::Format overflow from gguf_weight, got {:?}", other.err()),
+    }
+    Ok(())
+}

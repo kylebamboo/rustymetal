@@ -245,3 +245,140 @@ fn sampler_params_struct_is_versioned_and_validated() {
         );
     }
 }
+
+#[test]
+fn unaligned_out_ptrs_reject_without_leaking_handles_or_mutating_caller_buffers() {
+    use super::generate::*;
+    // 1. `rx_sampler_params_default` with `struct_size > v1` must reject an unaligned `out`
+    //    pointer before zero-filling caller memory.
+    let mut sampler_sentinel = [0xAAu8; 224];
+    // SAFETY: Passing intentionally misaligned pointer inside valid stack buffer.
+    unsafe {
+        let unaligned_params = sampler_sentinel.as_mut_ptr().add(1).cast::<RxSamplerParams>();
+        assert_eq!(rx_sampler_params_default(unaligned_params, 200), RX_ERR_INVALID_ARGUMENT);
+        assert!(last_err_str().contains("unaligned"), "{}", last_err_str());
+        assert_eq!(
+            rx_sampler_params_default(unaligned_params, RX_SAMPLER_PARAMS_V1_SIZE),
+            RX_ERR_INVALID_ARGUMENT
+        );
+    }
+    assert!(
+        sampler_sentinel.iter().all(|&b| b == 0xAA),
+        "rx_sampler_params_default modified caller buffer on unaligned out pointer"
+    );
+
+    // 2. Array constructors & ops must reject unaligned `out_handle` without inserting into `arrays()`.
+    let unique_shape = [1usize, 3, 5, 7];
+    let f32_vals = [0.25f32; 105];
+    let u32_vals = [1u32; 105];
+    let mut handle_sentinel = [0xCCu8; 24];
+    assert_eq!(arrays().count_where(|a| a.shape() == unique_shape), 0);
+    // SAFETY: Valid input slices; intentionally unaligned `out_handle` inside stack buffer.
+    unsafe {
+        let bad_out = handle_sentinel.as_mut_ptr().add(1).cast::<u64>();
+        assert_eq!(
+            rx_array_from_f32(f32_vals.as_ptr(), f32_vals.len(), unique_shape.as_ptr(), 4, 1, bad_out),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert!(last_err_str().contains("unaligned"), "{}", last_err_str());
+        assert_eq!(
+            rx_array_from_u32(u32_vals.as_ptr(), u32_vals.len(), unique_shape.as_ptr(), 4, 1, bad_out),
+            RX_ERR_INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(arrays().count_where(|a| a.shape() == unique_shape), 0, "leaked array handle");
+    assert!(handle_sentinel.iter().all(|&b| b == 0xCC), "handle sentinel modified");
+
+    // Exercise array-to-array constructors with a valid source handle of distinctive shape `[2, 7]`.
+    let op_shape = [2usize, 7];
+    let op_vals = [0.5f32; 14];
+    let w_shape = [7usize];
+    let w_vals = [1.0f32; 7];
+    let bt_shape = [7usize, 2];
+    let (mut src, mut bt, mut w) = (0u64, 0u64, 0u64);
+    // SAFETY: Valid slices and aligned output pointers.
+    unsafe {
+        assert_eq!(rx_array_from_f32(op_vals.as_ptr(), 14, op_shape.as_ptr(), 2, 1, &mut src), RX_OK);
+        assert_eq!(rx_array_from_f32(op_vals.as_ptr(), 14, bt_shape.as_ptr(), 2, 1, &mut bt), RX_OK);
+        assert_eq!(rx_array_from_f32(w_vals.as_ptr(), 7, w_shape.as_ptr(), 1, 1, &mut w), RX_OK);
+    }
+    let before_op = arrays().count_where(|a| a.shape() == op_shape);
+    let before_mm = arrays().count_where(|a| a.shape() == [2, 2]);
+    // SAFETY: Valid input handles; intentionally unaligned `out_handle`.
+    unsafe {
+        let bad_out = handle_sentinel.as_mut_ptr().add(1).cast::<u64>();
+        assert_eq!(rx_array_astype(src, 1, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_array_to_device(src, 1, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_array_add(src, src, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_array_mul(src, src, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_array_matmul(src, bt, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_array_softmax(src, -1, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_array_rms_norm(src, w, 1e-5, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_array_layer_norm(src, w, w, 1e-5, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_array_swiglu(src, src, bad_out), RX_ERR_INVALID_ARGUMENT);
+    }
+    assert_eq!(arrays().count_where(|a| a.shape() == op_shape), before_op, "array op leaked handle");
+    assert_eq!(arrays().count_where(|a| a.shape() == [2, 2]), before_mm, "matmul leaked handle");
+    assert!(handle_sentinel.iter().all(|&b| b == 0xCC), "handle sentinel modified");
+    for h in [src, bt, w] {
+        assert_eq!(rx_array_free(h), RX_OK);
+    }
+
+    // 3. Tokenizer constructor & encode/decode reject unaligned `out_handle` / `out_len` / `out_ids`.
+    let tok_json = r###"{
+        "added_tokens": [{"id": 0, "content": "[UNK]", "special": true}],
+        "model": {
+            "type": "WordPiece",
+            "unk_token": "[UNK]",
+            "continuing_subword_prefix": "##",
+            "vocab": {
+                "[UNK]": 0, "a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6, "g": 7, "h": 8,
+                "i": 9, "j": 10, "k": 11, "l": 12, "m": 13, "n": 14, "o": 15, "p": 16
+            }
+        }
+    }"###;
+    assert_eq!(tokenizers().count_where(|t| t.vocab_size() == 17), 0);
+    // SAFETY: Valid JSON; intentionally unaligned `out_handle`.
+    unsafe {
+        let bad_out = handle_sentinel.as_mut_ptr().add(1).cast::<u64>();
+        assert_eq!(
+            rx_tokenizer_from_json(tok_json.as_ptr().cast::<c_char>(), tok_json.len(), bad_out),
+            RX_ERR_INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(tokenizers().count_where(|t| t.vocab_size() == 17), 0, "leaked tokenizer handle");
+    assert!(handle_sentinel.iter().all(|&b| b == 0xCC), "handle sentinel modified");
+
+    let mut th = 0u64;
+    assert_eq!(
+        // SAFETY: Valid JSON and aligned output handle.
+        unsafe { rx_tokenizer_from_json(tok_json.as_ptr().cast::<c_char>(), tok_json.len(), &mut th) },
+        RX_OK
+    );
+    let mut len_sentinel = [0xEEu8; 24];
+    let mut ids_sentinel = [0xDDu8; 24];
+    let mut out_len = 0x55usize;
+    let sample = "a";
+    let ids = [1u32];
+    // SAFETY: Valid tokenizer handle; intentionally unaligned `out_len` and `out_ids`.
+    unsafe {
+        let bad_len = len_sentinel.as_mut_ptr().add(1).cast::<usize>();
+        let bad_ids = ids_sentinel.as_mut_ptr().add(1).cast::<u32>();
+        assert_eq!(
+            rx_tokenizer_encode(th, sample.as_ptr().cast::<c_char>(), 1, false, std::ptr::null_mut(), 0, bad_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rx_tokenizer_encode(th, sample.as_ptr().cast::<c_char>(), 1, false, bad_ids, 4, &mut out_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rx_tokenizer_decode(th, ids.as_ptr(), 1, false, std::ptr::null_mut(), 0, bad_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(out_len, 0x55, "rx_tokenizer_encode mutated out_len before rejecting unaligned out_ids");
+    assert!(len_sentinel.iter().all(|&b| b == 0xEE));
+    assert!(ids_sentinel.iter().all(|&b| b == 0xDD));
+    assert_eq!(rx_tokenizer_free(th), RX_OK);
+}

@@ -200,6 +200,9 @@ pub(super) fn parse_with(file: &[u8], total_len: usize) -> std::result::Result<H
         if !dims[0].is_multiple_of(ty.block_size()) {
             return Err(format!("{what}: row length {} is not a multiple of the {} block size {}", dims[0], ty.name(), ty.block_size()));
         }
+        dims.iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d.max(1)))
+            .ok_or_else(|| format!("{what}: size overflows"))?;
         let nbytes = dims[1..]
             .iter()
             .try_fold((dims[0] / ty.block_size()).checked_mul(ty.type_size()), |acc, &d| acc.and_then(|a| a.checked_mul(d)).map(Some))

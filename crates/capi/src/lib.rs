@@ -106,6 +106,12 @@ impl<T> Registry<T> {
             .remove(&id)
             .ok_or_else(|| FfiError::InvalidHandle(format!("unknown or already-freed handle {id}")))
     }
+
+    #[cfg(test)]
+    pub(crate) fn count_where(&self, pred: impl Fn(&T) -> bool) -> usize {
+        let guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().filter(|v| pred(v)).count()
+    }
 }
 
 pub(crate) fn arrays() -> &'static Registry<Array> {
@@ -304,13 +310,18 @@ pub(crate) unsafe fn write_slice<T: Copy>(ptr: *mut T, src: &[T], name: &str) ->
     Ok(())
 }
 
-pub(crate) unsafe fn write_out<T>(ptr: *mut T, val: T, name: &str) -> std::result::Result<(), FfiError> {
+pub(crate) fn check_out_ptr<T>(ptr: *mut T, name: &str) -> std::result::Result<(), FfiError> {
     if ptr.is_null() {
         return Err(FfiError::InvalidArg(format!("{name} output pointer is null")));
     }
     if !ptr.is_aligned() {
         return Err(FfiError::InvalidArg(format!("{name} output pointer is unaligned")));
     }
+    Ok(())
+}
+
+pub(crate) unsafe fn write_out<T>(ptr: *mut T, val: T, name: &str) -> std::result::Result<(), FfiError> {
+    check_out_ptr(ptr, name)?;
     // SAFETY: Non-null, aligned output pointer provided by C caller for writing a single `T`.
     unsafe { ptr.write(val) };
     Ok(())
@@ -378,16 +389,14 @@ pub unsafe extern "C" fn rx_array_from_f32(
     out_handle: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let dev = parse_device(device)?;
         // SAFETY: Forwarded FFI slice arguments checked for null when non-empty.
         let dims = unsafe { read_slice(shape, ndim, "shape")? };
         // SAFETY: Forwarded FFI data slice checked for null when `data_len > 0`.
         let vals = unsafe { read_slice(data, data_len, "data")? };
         let arr = Array::from_slice(vals, dims, dev)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, arrays().insert(arr), "out_handle") }
     })
 }
@@ -402,16 +411,14 @@ pub unsafe extern "C" fn rx_array_from_u32(
     out_handle: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let dev = parse_device(device)?;
         // SAFETY: Forwarded FFI slice arguments checked for null when non-empty.
         let dims = unsafe { read_slice(shape, ndim, "shape")? };
         // SAFETY: Forwarded FFI data slice checked for null when `data_len > 0`.
         let vals = unsafe { read_slice(data, data_len, "data")? };
         let arr = Array::from_indices(vals, dims, dev)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, arrays().insert(arr), "out_handle") }
     })
 }
@@ -477,12 +484,10 @@ pub unsafe extern "C" fn rx_array_shape(handle: u64, out_dims: *mut usize, capac
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_array_astype(handle: u64, dtype: i32, out_handle: *mut u64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let arr = arrays().get_cloned(handle)?;
         let y = arr.try_astype(parse_dtype(dtype)?)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, arrays().insert(y), "out_handle") }
     })
 }
@@ -490,12 +495,10 @@ pub unsafe extern "C" fn rx_array_astype(handle: u64, dtype: i32, out_handle: *m
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_array_to_device(handle: u64, device: i32, out_handle: *mut u64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let arr = arrays().get_cloned(handle)?;
         let y = arr.on(parse_device(device)?);
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, arrays().insert(y), "out_handle") }
     })
 }
@@ -537,12 +540,10 @@ pub extern "C" fn rx_array_free(handle: u64) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_array_add(a: u64, b: u64, out_handle: *mut u64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let (xa, xb) = (arrays().get_cloned(a)?, arrays().get_cloned(b)?);
         let y = xa.try_binary(&xb, BinaryOp::Add)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, arrays().insert(y), "out_handle") }
     })
 }
@@ -550,12 +551,10 @@ pub unsafe extern "C" fn rx_array_add(a: u64, b: u64, out_handle: *mut u64) -> i
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_array_mul(a: u64, b: u64, out_handle: *mut u64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let (xa, xb) = (arrays().get_cloned(a)?, arrays().get_cloned(b)?);
         let y = xa.try_binary(&xb, BinaryOp::Mul)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, arrays().insert(y), "out_handle") }
     })
 }
@@ -563,12 +562,10 @@ pub unsafe extern "C" fn rx_array_mul(a: u64, b: u64, out_handle: *mut u64) -> i
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_array_matmul(a: u64, b: u64, out_handle: *mut u64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let (xa, xb) = (arrays().get_cloned(a)?, arrays().get_cloned(b)?);
         let y = xa.try_matmul(&xb)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, arrays().insert(y), "out_handle") }
     })
 }
@@ -576,12 +573,10 @@ pub unsafe extern "C" fn rx_array_matmul(a: u64, b: u64, out_handle: *mut u64) -
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_array_softmax(x: u64, axis: isize, out_handle: *mut u64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let arr = arrays().get_cloned(x)?;
         let y = arr.try_softmax(axis)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, arrays().insert(y), "out_handle") }
     })
 }
@@ -589,12 +584,10 @@ pub unsafe extern "C" fn rx_array_softmax(x: u64, axis: isize, out_handle: *mut 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_array_rms_norm(x: u64, weight: u64, eps: f32, out_handle: *mut u64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let (xa, wa) = (arrays().get_cloned(x)?, arrays().get_cloned(weight)?);
         let y = xa.try_rms_norm(&wa, eps)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, arrays().insert(y), "out_handle") }
     })
 }
@@ -608,12 +601,10 @@ pub unsafe extern "C" fn rx_array_layer_norm(
     out_handle: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let (xa, wa, ba) = (arrays().get_cloned(x)?, arrays().get_cloned(weight)?, arrays().get_cloned(bias)?);
         let y = xa.try_layer_norm(&wa, &ba, eps)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, arrays().insert(y), "out_handle") }
     })
 }
@@ -621,12 +612,10 @@ pub unsafe extern "C" fn rx_array_layer_norm(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_array_swiglu(gate: u64, up: u64, out_handle: *mut u64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let (ga, ua) = (arrays().get_cloned(gate)?, arrays().get_cloned(up)?);
         let y = Array::try_swiglu(&ga, &ua)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, arrays().insert(y), "out_handle") }
     })
 }

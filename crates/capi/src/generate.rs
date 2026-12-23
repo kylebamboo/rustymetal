@@ -3,7 +3,7 @@
 //! `ExecMode` switch of a `LlamaModel` handle.
 
 use super::models::{with_model, with_model_mut, with_model_mut_recover};
-use super::{FfiError, ffi_guard, llama_models, read_cstr, read_slice, tokenizers, write_out, write_slice};
+use super::{FfiError, check_out_ptr, ffi_guard, llama_models, read_cstr, read_slice, tokenizers, write_out, write_slice};
 use rustymetal::ExecMode;
 use rustymetal::lora::LoraAdapter;
 use rustymetal::random::{DryBreakers, Key, SamplerChainParams, SamplerState, default_dry_breakers, dry_breakers_from_tokenizer};
@@ -187,6 +187,7 @@ unsafe fn read_params(ptr: *const RxSamplerParams) -> std::result::Result<RxSamp
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_sampler_params_default(out: *mut RxSamplerParams, struct_size: usize) -> i32 {
     ffi_guard(|| {
+        check_out_ptr(out, "out")?;
         let ours = std::mem::size_of::<RxSamplerParams>();
         if struct_size < RX_SAMPLER_PARAMS_V1_SIZE {
             return Err(FfiError::InvalidArg(format!("struct_size {struct_size} < {RX_SAMPLER_PARAMS_V1_SIZE}")));
@@ -196,10 +197,10 @@ pub unsafe extern "C" fn rx_sampler_params_default(out: *mut RxSamplerParams, st
         }
         let size32 = u32::try_from(struct_size).map_err(|_| FfiError::InvalidArg(format!("struct_size {struct_size} too large")))?;
         if struct_size > ours {
-            // SAFETY: `write_slice` checks `out` for null and byte bounds; the caller owns `struct_size` bytes.
+            // SAFETY: `out` checked non-null and aligned above; `write_slice` checks byte bounds.
             unsafe { write_slice(out.cast::<u8>(), &vec![0u8; struct_size], "out")? };
         }
-        // SAFETY: `write_out` checks `out` for null and alignment.
+        // SAFETY: `out` checked non-null and aligned above.
         unsafe { write_out(out, RxSamplerParams::defaults(size32), "out") }
     })
 }
@@ -217,8 +218,9 @@ pub unsafe extern "C" fn rx_model_generate(
     out_len: *mut usize,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() {
-            return Err(FfiError::InvalidArg("out_len is null".into()));
+        check_out_ptr(out_len, "out_len")?;
+        if !out_tokens.is_null() && !out_tokens.is_aligned() {
+            return Err(FfiError::InvalidArg("out_tokens pointer is unaligned".into()));
         }
         // SAFETY: `read_params` checks `params` for null, alignment and `struct_size`.
         let raw = unsafe { read_params(params)? };

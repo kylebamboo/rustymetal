@@ -546,7 +546,11 @@ impl Gguf {
         }
         let raw = img.slice(begin, end)?;
         let w = if format == crate::GgufFormat::NVFP4 {
-            let scales = self.tensor_scale(name, shape[..shape.len() - 1].iter().product(), shape[0])?;
+            let rows = shape[..shape.len().saturating_sub(1)]
+                .iter()
+                .try_fold(1usize, |a, &d| a.checked_mul(d))
+                .ok_or_else(|| Error::Format(format!("GGUF tensor {name:?}: shape {shape:?} row count overflows")))?;
+            let scales = self.tensor_scale(name, rows, shape.first().copied().unwrap_or(0))?;
             crate::GgufWeight::from_blocks_scaled(raw, format, shape, self.device, &scales)?
         } else {
             crate::GgufWeight::from_blocks(raw, format, shape, self.device)?
@@ -565,7 +569,10 @@ impl Gguf {
         }
         let (_, img) = self.lookup(name)?;
         let k = shape.last().copied().unwrap_or(0);
-        let n: usize = shape[..shape.len().saturating_sub(1)].iter().product();
+        let n = shape[..shape.len().saturating_sub(1)]
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))
+            .ok_or_else(|| Error::Format(format!("GGUF tensor {name:?}: shape {shape:?} row count overflows")))?;
         let q_shape = [n, format.qs_per_row(k)];
         if format.raw_len(n, k).map_err(|m| Error::Format(format!("GGUF tensor {name:?}: {m}")))? != end - begin {
             return Ok(None); // the caller's own length check reports it
