@@ -23,10 +23,16 @@ Inkling 2 Loop (`num_passes > 1` core-layer `1 / num_passes` scaling):
   `trainer_state.json`.
 - No bounded tolerance band is permitted: any ULP difference between split and contiguous runs is a bug.
 
-When the first run uses `lora-train --wsp-patch FILE`, exact continuation requires passing
-the same effective overlay on resume. The CLI applies the overlay in memory and computes
-the saved and expected base and tokenizer digests from the checkpoint path. Those checks
-can pass if the overlay is changed or omitted.
+When a run uses `lora-train --wsp-patch FILE` (or an in-memory clean-base `WeightEditSession`),
+the checkpoint persists `wsp_patch_digest` (the canonical 64-lowercase-hex SHA-256 of the ordered
+`ops[]` and effective `collinearity_floor`, bound into `checkpoint_id`) and enforces exact overlay
+identity on `--resume`: omitting, adding, or changing the effective overlay fails closed with
+`Error::InvalidArgument`. A model in unverified `(wsp_mutated = true, wsp_patch_digest = None)`
+state (failed rollback, stacked edits/sessions onto an already-mutated model, or untracked
+in-memory WSP mutation) fails closed on both save and resume. Legacy `version: 1` checkpoints that
+omit the `wsp_patch_digest` key resume onto a pristine unpatched base with a one-time stderr
+warning and refuse resume onto a WSP-patched model. Use `--init-adapter` to warm-start weights
+across different WSP overlays.
 
 Use the same activation checkpoint interval across invocations. The CLI resolves
 `--checkpoint-every`, `--grad-checkpoint`, and `--low-mem` on each run and does not store the
@@ -54,13 +60,21 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
    - Loaded as owned `F32` `Array`s via `Array::from_slice` directly from an `O_NOFOLLOW`-opened
      descriptor (preserving `-0.0`, zero mmap views, zero 2x GPU allocation), refusing any
      non-finite `m` or non-finite / `< 0.0` `v`.
-3. **`trainer_state.json` (sidecar, strict RFC 8259 JSON, unknown/missing keys refused):**
+3. **`trainer_state.json` (sidecar, strict RFC 8259 JSON, unknown/missing required keys refused):**
    - `format = "rustymetal.lora-trainer-state"`, `version = 1`, `checkpoint_id`, and the three
      sibling SHA-256 digests (`adapter_model_sha256`, `adapter_config_sha256`,
      `optimizer_state_sha256`).
    - `base_model_sha256` & `tokenizer_sha256` (streaming `dpo::ref_cache::model_and_tokenizer_sha256`)
      plus `model_arch_fingerprint` (capturing geometry, weight kind, MoE/hybrid/family, and
      `inkling2_loop` pass schedule).
+   - `wsp_patch_digest`: always serialized (`null` for an unpatched base `W0`, or a 64-lowercase-hex
+     canonical WSP patch digest for a clean-base replay/session), sorted alphabetically after
+     `version`. Optional on deserialization only for legacy `version: 1` manifests; any other type
+     or non-64-lowercase-hex string fails with `Error::Format`. When `None`, `checkpoint_id` hashes
+     the exact legacy v1 preimage (zero extra bytes); when `Some(hex)`, `checkpoint_id` appends
+     domain-separated `update_len_prefixed(b"wsp_patch_digest")` + `update_len_prefixed(hex.as_bytes())`
+     so deleting, null-downgrading, injecting, or substituting `wsp_patch_digest` fails
+     `checkpoint_id` verification.
    - `peft_type`, `peft_experts`, `seed` (explicitly restoring `adapter.config.seed`, which PEFT
      `adapter_config.json` omits), and `dropout_bits` (`f64::to_bits()`).
    - `completed_steps == dropout_step == AdamW::steps() <= lr_schedule.total_steps`.
@@ -96,6 +110,19 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   missing files or mismatched digests. Earlier renames remain in effect if a later rename fails.
 - **Pending accumulation:** Checkpointing refuses any pending `LoraTrainer::accumulate` micro-batches
   via `no_pending()?`.
+- **WSP provenance guard (`(wsp_mutated, wsp_patch_digest)`):**
+  - Save checks `(wsp_mutated, wsp_patch_digest)` immediately after `ad.check_model(model)?` and
+    strictly before touching the output directory: `(true, None)` fails closed with
+    `Error::InvalidArgument`, leaving `--out` untouched with zero `.partial` files.
+  - Resume checks `(wsp_mutated, wsp_patch_digest)` immediately after `base_model_sha256` and
+    strictly before loading adapter/optimizer tensors or mutating `model`: `(true, None)` takes
+    precedence and fails closed; legacy v1 missing-key resumes onto pristine `None` with one stderr
+    warning and refuses patched `Some(cur)`; modern `null` vs `Some(cur)`, `Some(ckpt)` vs `None`,
+    and `Some(ckpt)` vs `Some(cur)` (`ckpt != cur`) all fail closed with `Error::InvalidArgument`.
+  - Stacked edits (`WeightEditSession` or `apply_wsp_patch_str` applying ops onto a model with
+    `wsp_mutated == true`) clear `model.wsp_patch_digest = None` rather than stamping a partial
+    digest that omits prior mutations; rolling back all ops in a stacked session restores the
+    prior `(model_was_mutated_at_start, initial_wsp_patch_digest)`.
 - **`--init-adapter DIR`:** Loads adapter weights only via `LoraAdapter::load_into` with fresh
   `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`, `next = 0`), ignores trainer sidecars, and
   unlinks stale sidecars from `--out` after committing the new PEFT files when trainer-state
@@ -114,7 +141,14 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
   - T4: quantised MLX 4-bit and GGUF `Q8_0` base split == contiguous (including DoRA).
   - T5: 7 non-equivalent mutants (`seed = 0`, `t = 0`, local schedule, `next = 0`, zero `m`/`v`,
     dropped `lr_mults`/`wd_mults`, reordered `accum`) + full tamper/security/fail-closed matrix.
+  - T6 (`wsp_patch.rs`): patched `1x4 == 2x2` 0-ULP parity (`edits.json` and `session.json`,
+    reformatted JSON at another path, byte-identical `save -> load -> save`), full `wsp_patch_digest`
+    refusal & provenance matrix (patched->unpatched, unpatched->patched, patch-A->patch-B incl.
+    `collinearity_floor` difference, legacy v1 missing-key pristine vs patched, `(true, None)`
+    failed rollback & stacked session/replay on save and resume), tamper tests (delete key, set
+    `null`, inject hex, substitute hex -> `checkpoint_id mismatch`), and malformed JSON values.
 - `crates/rustymetal/tests/cli_refusals/` (`lora_resume.rs`): pre-load CLI flag refusals +
-  end-to-end `lora-train` `2x2` vs `1x4` CLI parity & sidecar lifecycle.
-- `crates/capi/tests/c_and_python_sampling_lora.rs` (T6): C11 `rx_model_lora_load == RX_OK` on an
+  end-to-end `lora-train` `2x2` vs `1x4` CLI parity, `--wsp-patch` split/resume/refusal/warm-start
+  lifecycle, and sidecar lifecycle.
+- `crates/capi/tests/c_and_python_sampling_lora.rs` (T7): C11 `rx_model_lora_load == RX_OK` on an
   adapter directory containing `optimizer_state.safetensors` and `trainer_state.json`.

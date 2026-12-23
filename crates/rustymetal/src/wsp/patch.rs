@@ -123,11 +123,19 @@ pub fn apply_wsp_patch_str(
     };
     let ops_applied = session.applied_ops.len();
     let digest = if ops_applied > 0 {
-        let d = canonical_patch_digest(&session.applied_ops, session.collinearity_floor());
-        model.wsp_mutated = true;
-        model.wsp_patch_digest = Some(d);
-        Some(d)
+        if prev_mutated {
+            model.wsp_mutated = true;
+            model.wsp_patch_digest = None;
+            None
+        } else {
+            let d = canonical_patch_digest(&session.applied_ops, session.collinearity_floor());
+            model.wsp_mutated = true;
+            model.wsp_patch_digest = Some(d);
+            Some(d)
+        }
     } else {
+        model.wsp_mutated = prev_mutated;
+        model.wsp_patch_digest = prev_digest;
         None
     };
     Ok(WspPatchReport {

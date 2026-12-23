@@ -22,7 +22,7 @@ use fs::{
     StagedGuard, commit_staged_files, ensure_safe_existing_dir, ensure_safe_output_dir, hash_safe_regular_file,
     read_capped_regular_file,
 };
-use schema::{compute_checkpoint_id, dtype_str};
+use schema::{compute_checkpoint_id, dtype_str, model_wsp_patch_digest, short16, verify_resume_wsp_patch_digest};
 use std::path::Path;
 
 /// Metadata supplied when saving a full 4-file LoRA trainer checkpoint.
@@ -113,10 +113,6 @@ pub struct LoadedTrainerCheckpoint {
     pub state: TrainerState,
 }
 
-fn short16(hex: &str) -> &str {
-    &hex[..hex.len().min(16)]
-}
-
 fn torn_err(dir: &Path, file: &str, expected: &str, actual: &str) -> Error {
     Error::Format(format!(
         "lora checkpoint: torn at '{}': '{file}' sha256 mismatch ({}!={})",
@@ -162,12 +158,16 @@ fn check_required_files(dir: &Path) -> Result<()> {
 /// Safely inspect `dir/trainer_state.json` (checking directory safety, presence of all 4 files,
 /// 16 MiB cap, strict RFC 8259 schema, and step bounds) before loading tensors or tokenizing data.
 pub fn peek_trainer_state(dir: &Path, allow_completed: bool) -> Result<TrainerState> {
+    peek_trainer_state_with_presence(dir, allow_completed).map(|(state, _)| state)
+}
+
+fn peek_trainer_state_with_presence(dir: &Path, allow_completed: bool) -> Result<(TrainerState, bool)> {
     ensure_safe_existing_dir(dir)?;
     check_required_files(dir)?;
     let state_path = dir.join(TRAINER_STATE_FILE);
     let bytes = read_capped_regular_file(&state_path, MAX_JSON_BYTES)?;
     let parsed = json::parse_bytes(&bytes)?;
-    let state = TrainerState::from_json(&parsed)?;
+    let (state, wsp_patch_digest_present) = TrainerState::from_json_with_presence(&parsed)?;
     let step_done = state.completed_steps as usize;
     let total_steps = state.lr_schedule.total_steps;
     if step_done > total_steps {
@@ -183,7 +183,7 @@ pub fn peek_trainer_state(dir: &Path, allow_completed: bool) -> Result<TrainerSt
             dir.display()
         )));
     }
-    Ok(state)
+    Ok((state, wsp_patch_digest_present))
 }
 
 /// Save a PEFT-compatible 4-file atomic trainer checkpoint (`adapter_model.safetensors`,
@@ -229,6 +229,10 @@ where
         .as_ref()
         .ok_or_else(|| Error::InvalidArgument("the model has no adapter to checkpoint".into()))?;
     ad.check_model(model)?;
+    let wsp_patch_digest = model_wsp_patch_digest(
+        model,
+        "lora checkpoint: refusing to save from a WSP-mutated model without a canonical wsp_patch_digest",
+    )?;
     if meta.batch == 0 || meta.accum == 0 || meta.dataset_len == 0 {
         return Err(Error::InvalidArgument("lora checkpoint: batch, accum, and dataset_len must be >= 1".into()));
     }
@@ -322,6 +326,7 @@ where
         &lr_sched_state,
         &adamw_state,
         &manifest,
+        wsp_patch_digest.as_deref(),
     );
 
     // Stage 3: optimizer_state.safetensors
@@ -354,6 +359,7 @@ where
         adapter_config_sha256,
         optimizer_state_sha256,
         base_model_sha256: meta.base_model_sha256.clone(),
+        wsp_patch_digest,
         tokenizer_sha256: meta.tokenizer_sha256.clone(),
         model_arch_fingerprint: arch_fp,
         peft_type,
@@ -401,9 +407,9 @@ pub fn load_trainer_checkpoint(
     model: &mut LlamaModel,
     expect: &ResumeExpectations,
 ) -> Result<LoadedTrainerCheckpoint> {
-    let state = peek_trainer_state(dir, expect.allow_completed)?;
+    let (state, wsp_patch_digest_present) = peek_trainer_state_with_presence(dir, expect.allow_completed)?;
 
-    // 1. Validate base model, tokenizer, architecture, dataset, and cursor invariants.
+    // 1. Validate base model, WSP overlay provenance, tokenizer, architecture, dataset, and cursor invariants.
     if state.base_model_sha256 != expect.base_model_sha256 {
         return Err(Error::InvalidArgument(format!(
             "lora resume: base model mismatch ({}!={}); use --init-adapter",
@@ -411,6 +417,8 @@ pub fn load_trainer_checkpoint(
             short16(&expect.base_model_sha256)
         )));
     }
+    let warn_legacy_wsp =
+        verify_resume_wsp_patch_digest(model, state.wsp_patch_digest.as_deref(), wsp_patch_digest_present)?;
     if state.tokenizer_sha256 != expect.tokenizer_sha256 {
         return Err(drift_err("tokenizer_sha256", short16(&state.tokenizer_sha256), short16(&expect.tokenizer_sha256)));
     }
@@ -618,6 +626,7 @@ pub fn load_trainer_checkpoint(
         &state.lr_schedule,
         &state.adamw,
         &state.params,
+        state.wsp_patch_digest.as_deref(),
     );
     if expected_ckpt_id != state.checkpoint_id {
         return Err(Error::Format(format!(
@@ -655,6 +664,11 @@ pub fn load_trainer_checkpoint(
     // 7. All checks passed: install adapter into `model` (sets `modules_to_save` cleanly and keeps
     //    `s.original` pristine for `--save-merged`).
     adapter.install_into(model)?;
+    if warn_legacy_wsp {
+        eprintln!(
+            "warning: lora resume: legacy checkpoint has no wsp_patch_digest; prior WSP overlay cannot be verified"
+        );
+    }
 
     let completed_steps = state.completed_steps as usize;
     let next_example_idx = state.next_example_idx;
