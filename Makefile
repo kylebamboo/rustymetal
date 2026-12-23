@@ -4,7 +4,7 @@
 CLIPPY_DENY := -D warnings -D clippy::undocumented_unsafe_blocks -D clippy::unwrap_used -D clippy::expect_used
 ASAN_DIR    := target/asan
 
-.PHONY: check lint test mutants test-debug test-debug-full fpcheck fpcheck-full exhaustive test-real asan leaks hooks all
+.PHONY: check lint arch-graph arch-graph-check test mutants test-debug test-debug-full fpcheck fpcheck-full exhaustive test-real asan leaks hooks all
 
 ## check: lint + full release test suite + targeted debug/overflow check (~3 min; what pre-commit runs)
 check: lint test test-debug
@@ -14,6 +14,14 @@ lint:
 	cargo clippy --workspace --all-targets --all-features -- $(CLIPPY_DENY)
 	cargo test -q -p policy
 	cargo run -q -p policy --bin gpu_cache
+
+## arch-graph: regenerate docs/ARCHITECTURE_GRAPH.md from the live workspace architecture graph
+arch-graph:
+	cargo run -q -p policy --bin arch_graph -- --write
+
+## arch-graph-check: verify strict architecture ratchet (incl. stale entries) and docs/ARCHITECTURE_GRAPH.md freshness
+arch-graph-check:
+	cargo run -q -p policy --bin arch_graph -- --check --strict
 
 ## test: all tests incl. bit-exact GPU-vs-reference across parallel workers (needs Apple silicon)
 test:
