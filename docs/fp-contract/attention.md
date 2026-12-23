@@ -119,13 +119,24 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
 - **Exact CPU views.** `run_mla_cpu` reads the half-open element range `[offset, offset + size)`
   independently for contiguous Q and latent KV, then widens both inputs for `reference::mla::mla_attention`.
   This also covers contiguous batch slices with nonzero storage offsets.
-- **Fast scalar split-K.** `t1_attn_mla_splitk` checks for NaN by f32 bits in both its vector and
-  scalar paths. A NaN in a participating score or accumulator marks the whole split partial
-  `[m, l, o[Dv]]` with quiet NaNs, including its max and normalizer. Keys outside the causal
-  visibility range are excluded from the split.
+- **Fast split-K partials (`t1_attn_mla_splitk`).** Both the vector and scalar paths start each lane's
+  `nan_max` at zero. For each visible key they take the unsigned maximum of `nan_max` and the
+  sign-cleared f32 bits (`bits & 0x7fffffff`) of the lane-local dot before `simd_sum`, the scaled
+  score, and the updated softmax normalizer. After the loop, `nan_max > 0x7f800000` detects a NaN
+  even if later keys were finite. A NaN in the RoPE tail can enter through the dot because it uses
+  all `Dk` columns. The value accumulator uses the first `Dv` columns. In causal mode each query
+  reads keys up to the exclusive bound `min(Tk, offset + query_index + 1)`.
+- **Fast split-K simdgroup merge.** The lane check also covers the final local max, normalizer,
+  and in-range output accumulators. A simdgroup with any flagged lane writes quiet NaNs for its
+  max, normalizer, and output. The merge checks max and normalizer inputs and results for NaNs,
+  and checks each merged output accumulator after folding the four simdgroup contributions with
+  `fma`. A detected NaN marks the entire split partial `[m, l, o[Dv]]` with quiet NaNs.
 - **Fast split-K reducer.** `t1_attn_mla_reduce` checks every split's max and normalizer for NaN
   before applying the `l > 0` filter. A NaN in either field makes every output dimension in the
   row a canonical quiet NaN. Otherwise an invalid normalization (`l_tot <= 0` or NaN), a NaN in
   the combined output accumulator, or a NaN quotient emits a canonical quiet NaN for the affected
   element through `t1_store_exact` (`F32 0x7fc00000`, `F16 0x7e00`, `BF16 0x7fc0`).
+- **Regression coverage.** [`mla_decode_splitk.rs`](../../crates/rustymetal/tests/mla_decode_splitk.rs)
+  checks a negative NaN in the RoPE tail followed by finite keys in both paths, canonical F16 and
+  BF16 output bits in both paths, and a finite control with the NaN beyond the causal bound.
 

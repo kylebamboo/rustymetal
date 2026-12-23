@@ -35,6 +35,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Fast split-K MLA decode accumulates NaN flags without a per-key branch in both the vector and scalar paths (`63a82d7a`). Regression cases cover RoPE-tail NaNs followed by finite keys and canonical F16 and BF16 output NaNs in both paths. [MLA attention contract](docs/fp-contract/attention.md#multi-head-latent-attention-mla)
 - Fast GGUF matmul specializes half-tile staging for Q5_K, Q8_0, Q4_0, MXFP4 and NVFP4 and vectorizes low-bit unpacking. FP4 zero-code bits and the Q5_K staging order are covered by regression tests. [Tile contract](docs/fp-contract/quant.md#t1-gguf-tile-staging)
 - Fast matmul profiles label eligible single-row matvecs `t1_dense_mv_nc` or `t1_dense_mv_kc`. [Performance notes](docs/PERFORMANCE_NOTES.md)
 - Reject overflowing GGUF tensor shapes and invalid KV restore shapes. Concurrent KV saves use separate temporary files. Check typed C ABI outputs for alignment and reject non-finite GGUF Unigram scores. The Jinja2 chat-template engine enforces parsing and rendering bounds. [KV persistence](docs/SERVE_PERSISTENCE.md), [C ABI](docs/capi.md), [Chat templates](docs/SERVE_REFERENCE.md#chat-template-limits)

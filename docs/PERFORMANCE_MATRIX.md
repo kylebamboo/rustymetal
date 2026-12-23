@@ -383,8 +383,9 @@ scores (a partial `[8 keys x 8 heads]` tile per slice, summed across simdgroups 
 on 32-key blocks with a diagonal-matrix rescale of the accumulators only when a running maximum moved; the partials have
 the scalar kernel's layout and use the shared `t1_attn_mla_reduce`. Scope: `tq == 1`, f16 latent, or bf16 latent on Apple9+ (f16 / bf16 / f32
 queries), `dk` and `dv` multiples of 64 with `dk <= 576` (GLM-4.7-Flash, Mistral Small 4, DeepSeek-V2/V3/R1 and Kimi
-shapes), chosen at encode time from the shape and `GpuCaps::simdgroup_f16_f32` (Apple7+); everything else, including
-`tq` 2-16 and an f32 latent, keeps the scalar split-K kernel. Q is float, the staged latent keeps its type (never narrowed to half), scores and the output
+shapes), chosen at encode time from the shape and `GpuCaps::simdgroup_f16_f32` (Apple7+). Fast MLA decode with an f32 latent
+and Fast MLA queries with `2 <= tq < 16` use `t1_attn_mla_splitk`. From `tq == 16`, eligible shapes use Q-tiled MLA prefill
+([contract](FP_CONTRACT.md)). Q is float, the staged latent keeps its type (never narrowed to half), scores and the output
 accumulate in float. The split scratch is capped at 32 MiB like the scalar path (batches and head groups are dispatched in chunks), and
 the pipeline's thread count and threadgroup memory (31.4 KB at `dk = 576`) are checked before encoding, falling back to the scalar kernel.
 `RUSTYMETAL_MLA_SCALAR=1` forces the scalar kernel for A/B runs (a debugging switch, read once).
