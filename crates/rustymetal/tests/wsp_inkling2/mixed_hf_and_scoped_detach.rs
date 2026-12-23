@@ -13,7 +13,8 @@ use rustymetal::finetune::PatchOpts;
 use rustymetal::finetune::export::{MIXED_HF_SAVE_CHECKPOINT_ERR, save_patched_safetensors};
 use rustymetal::gguf::{GgmlType, Gguf};
 use rustymetal::inkling2::{
-    WspProbeTarget, probe_inkling2_accum_only, probe_inkling2_router_only, probe_inkling2_step,
+    WspProbeTarget, probe_inkling2_accum_only, probe_inkling2_accum_only_with_router,
+    probe_inkling2_router_only, probe_inkling2_step,
 };
 use rustymetal::json::{self, Json};
 use rustymetal::moe::Experts;
@@ -297,6 +298,12 @@ fn probe_inkling2_accum_only_0ulp_parity_and_zero_leak() {
         let mg = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
         let mc = Gguf::open(&path, Device::Cpu).unwrap().load_model().unwrap();
 
+        let router_bits = |rows: &[Vec<(u16, f32)>]| -> Vec<Vec<(u16, u32)>> {
+            rows.iter()
+                .map(|r| r.iter().map(|&(i, w)| (i, w.to_bits())).collect())
+                .collect()
+        };
+
         for qpos in [&[1usize, 2, 3][..], &[0usize, 2, 5][..]] {
             for (target, include_moe) in [
                 (WspProbeTarget::Attention, false),
@@ -325,6 +332,20 @@ fn probe_inkling2_accum_only_0ulp_parity_and_zero_leak() {
                         ref_slot.contrast_mean.iter().map(|x| x.to_bits()).collect();
                     assert_eq!(g_bits, c_bits, "accum_only contrast_mean GPU != CPU");
                     assert_eq!(g_bits, r_bits, "accum_only contrast_mean != probe_inkling2_step");
+
+                    let gr = router_bits(&sg.router_sparse);
+                    let cr = router_bits(&sc.router_sparse);
+                    let rr = router_bits(&ref_slot.router_sparse);
+                    assert_eq!(
+                        gr, cr,
+                        "accum_only router_sparse slot {} GPU != CPU",
+                        sg.slot_il
+                    );
+                    assert_eq!(
+                        gr, rr,
+                        "accum_only router_sparse slot {} != probe_inkling2_step",
+                        sg.slot_il
+                    );
 
                     if target == WspProbeTarget::Attention {
                         let go: Vec<u64> =
@@ -361,6 +382,70 @@ fn probe_inkling2_accum_only_0ulp_parity_and_zero_leak() {
                         );
                     }
                 }
+
+                // `probe_inkling2_accum_only_with_router` must match CPU and `probe_inkling2_step`
+                // 0-ULP on every tapped slot's `router_sparse` and all-slot routers.
+                let (wr_g, wr_routers_g) = probe_inkling2_accum_only_with_router(
+                    &mg,
+                    &toks,
+                    qpos,
+                    target,
+                    target_layer,
+                    include_moe,
+                )
+                .unwrap();
+                let (wr_c, wr_routers_c) = probe_inkling2_accum_only_with_router(
+                    &mc,
+                    &toks,
+                    qpos,
+                    target,
+                    target_layer,
+                    include_moe,
+                )
+                .unwrap();
+                assert_eq!(wr_g.slots.len(), 3);
+                assert_eq!(wr_g.slots.len(), wr_c.slots.len());
+                for (sg, sc) in wr_g.slots.iter().zip(&wr_c.slots) {
+                    assert_eq!(sg.phys_layer, target_layer);
+                    assert_eq!(sg.slot_il, sc.slot_il);
+                    let ref_slot = &full_g.accum.slots[sg.slot_il];
+                    let g_bits: Vec<u64> = sg.contrast_mean.iter().map(|x| x.to_bits()).collect();
+                    let c_bits: Vec<u64> = sc.contrast_mean.iter().map(|x| x.to_bits()).collect();
+                    let r_bits: Vec<u64> =
+                        ref_slot.contrast_mean.iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(g_bits, c_bits, "accum_only_with_router contrast_mean GPU != CPU");
+                    assert_eq!(
+                        g_bits, r_bits,
+                        "accum_only_with_router contrast_mean != probe_inkling2_step"
+                    );
+                    let gr = router_bits(&sg.router_sparse);
+                    let cr = router_bits(&sc.router_sparse);
+                    let rr = router_bits(&ref_slot.router_sparse);
+                    assert_eq!(
+                        gr, cr,
+                        "accum_only_with_router slot {} router_sparse GPU != CPU",
+                        sg.slot_il
+                    );
+                    assert_eq!(
+                        gr, rr,
+                        "accum_only_with_router slot {} router_sparse != probe_inkling2_step",
+                        sg.slot_il
+                    );
+                }
+                assert_eq!(wr_routers_g.len(), full_g.accum.n_slots);
+                assert_eq!(wr_routers_c.len(), full_g.accum.n_slots);
+                for il in 0..full_g.accum.n_slots {
+                    assert_eq!(
+                        router_bits(&wr_routers_g[il]),
+                        router_bits(&wr_routers_c[il]),
+                        "accum_only_with_router all-slot router {il} GPU != CPU"
+                    );
+                    assert_eq!(
+                        router_bits(&wr_routers_g[il]),
+                        router_bits(&full_g.accum.slots[il].router_sparse),
+                        "accum_only_with_router all-slot router {il} != probe_inkling2_step"
+                    );
+                }
             }
 
             // Router-only probe must match `probe_inkling2_step` 0-ULP across all virtual slots.
@@ -369,13 +454,11 @@ fn probe_inkling2_accum_only_0ulp_parity_and_zero_leak() {
             let r_only_c = probe_inkling2_router_only(&mc, &toks, qpos).unwrap();
             assert_eq!(r_only_g.len(), full_r.accum.n_slots);
             for il in 0..r_only_g.len() {
-                let to_bits = |rows: &[Vec<(u16, f32)>]| -> Vec<Vec<(u16, u32)>> {
-                    rows.iter()
-                        .map(|r| r.iter().map(|&(i, w)| (i, w.to_bits())).collect())
-                        .collect()
-                };
-                assert_eq!(to_bits(&r_only_g[il]), to_bits(&r_only_c[il]));
-                assert_eq!(to_bits(&r_only_g[il]), to_bits(&full_r.accum.slots[il].router_sparse));
+                assert_eq!(router_bits(&r_only_g[il]), router_bits(&r_only_c[il]));
+                assert_eq!(
+                    router_bits(&r_only_g[il]),
+                    router_bits(&full_r.accum.slots[il].router_sparse)
+                );
             }
         }
     }
