@@ -4,8 +4,7 @@
 
 use super::fast_attn::{T1_DECODE_SPLITK_MAX_TQ, T1_FLASH_MIN_TQ};
 use super::fast_matmul::{
-    DecodeMvKind, MV_MR_SPLITK_MAX_TGS, MV_MR_SPLITK_MIN_K, MV_NC_64_MAX_TGS128, decode_matvec,
-    decode_matvec_mr,
+    DecodeMvKind, MV_MR_SPLITK_MAX_TGS, MV_MR_SPLITK_MIN_K, decode_matvec, decode_matvec_mr,
 };
 use super::fast_quant::T1_GGUF_MIN_M;
 use super::params::{
@@ -205,10 +204,9 @@ fn nc_params(batch: u32, m: u32, n: u32, k: u32) -> MatmulParams {
 }
 
 #[test]
-fn t1_dense_mv_nc_mixed_w16_and_nc64_dispatch_boundaries_locked() {
-    assert_eq!(MV_NC_64_MAX_TGS128, 160);
-
-    // GLM-4.7-Flash MLA W_uv (20*ceil(256/128)=40 < 160 -> 80 TGs) and W_uk (20*ceil(512/128)=80 < 160 -> 160 TGs).
+fn t1_dense_mv_nc_mixed_w16_dispatch_boundaries_locked() {
+    // All N-contiguous M==1 shapes — including GLM-4.7-Flash MLA W_uv/W_uk and mixed F32xF16/BF16 —
+    // dispatch on 128-col/TG `t1_dense_mv_nc_*`.
     let w_uv = nc_params(20, 1, 256, 512);
     let w_uk = nc_params(20, 1, 512, 192);
     for (a_dt, b_dt, out_dt, want_tag) in [
@@ -220,28 +218,23 @@ fn t1_dense_mv_nc_mixed_w16_and_nc64_dispatch_boundaries_locked() {
         (Dtype::F32, Dtype::F16, Dtype::F32, "f32_w16"),
         (Dtype::F32, Dtype::BF16, Dtype::F32, "f32_wbf16"),
     ] {
-        assert_eq!(decode_matvec(&w_uv, a_dt, b_dt, out_dt), Some((DecodeMvKind::Nc64, want_tag)), "w_uv {a_dt:?}x{b_dt:?}->{out_dt:?}");
-        assert_eq!(decode_matvec(&w_uk, a_dt, b_dt, out_dt), Some((DecodeMvKind::Nc64, want_tag)), "w_uk {a_dt:?}x{b_dt:?}->{out_dt:?}");
+        assert_eq!(decode_matvec(&w_uv, a_dt, b_dt, out_dt), Some((DecodeMvKind::Nc, want_tag)), "w_uv {a_dt:?}x{b_dt:?}->{out_dt:?}");
+        assert_eq!(decode_matvec(&w_uk, a_dt, b_dt, out_dt), Some((DecodeMvKind::Nc, want_tag)), "w_uk {a_dt:?}x{b_dt:?}->{out_dt:?}");
     }
 
-    // Exact boundary around `ceil(N / 128) * batch < 160`:
-    //   20 * ceil(896/128) = 140 -> Nc64; 20 * ceil(1020/128) = 160 -> Nc128; 20 * ceil(1024/128) = 160 -> Nc128
-    //   39 * ceil(512/128) = 156 -> Nc64; 40 * ceil(512/128) = 160 -> Nc128
-    //   1 * ceil(20352/128) = 159 -> Nc64; 1 * ceil(20480/128) = 160 -> Nc128
-    for (batch, n, want) in [
-        (20u32, 896u32, DecodeMvKind::Nc64),
-        (20, 1020, DecodeMvKind::Nc128),
-        (20, 1024, DecodeMvKind::Nc128),
-        (39, 512, DecodeMvKind::Nc64),
-        (40, 512, DecodeMvKind::Nc128),
-        (1, 20352, DecodeMvKind::Nc64),
-        (1, 20480, DecodeMvKind::Nc128),
-    ] {
-        let p = nc_params(batch, 1, n, 128);
-        assert_eq!(decode_matvec(&p, Dtype::F32, Dtype::F16, Dtype::F32), Some((want, "f32_w16")), "b={batch} n={n}");
-        assert_eq!(decode_matvec(&p, Dtype::F32, Dtype::BF16, Dtype::F32), Some((want, "f32_wbf16")), "b={batch} n={n}");
-        assert_eq!(decode_matvec(&p, Dtype::F32, Dtype::F32, Dtype::F32), Some((want, "f32")), "b={batch} n={n}");
-    }
+    // Tail-K (K=37) + partial last 128-col TG (N=132) with 4-aligned a_bs:
+    //   - batch=1 (`a_bs=0`) enters `Nc`
+    //   - batch=4 with padded `a_bs=40` enters `Nc` (whereas unpadded `a_bs=37` is rejected -> T2)
+    let mut tail_b1 = nc_params(1, 1, 132, 37);
+    tail_b1.a_bs = 0;
+    assert_eq!(decode_matvec(&tail_b1, Dtype::F32, Dtype::F16, Dtype::F32), Some((DecodeMvKind::Nc, "f32_w16")));
+    assert_eq!(decode_matvec(&tail_b1, Dtype::F32, Dtype::BF16, Dtype::F32), Some((DecodeMvKind::Nc, "f32_wbf16")));
+
+    let mut tail_b4 = nc_params(4, 1, 132, 37);
+    assert_eq!(decode_matvec(&tail_b4, Dtype::F32, Dtype::F16, Dtype::F32), None); // a_bs=37 unaligned
+    tail_b4.a_bs = 40;
+    assert_eq!(decode_matvec(&tail_b4, Dtype::F32, Dtype::F16, Dtype::F32), Some((DecodeMvKind::Nc, "f32_w16")));
+    assert_eq!(decode_matvec(&tail_b4, Dtype::F32, Dtype::BF16, Dtype::F32), Some((DecodeMvKind::Nc, "f32_wbf16")));
 
     // Disallowed dtype combinations -> None.
     for (a_dt, b_dt, out_dt) in [

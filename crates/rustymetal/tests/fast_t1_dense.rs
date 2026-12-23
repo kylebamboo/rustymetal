@@ -107,15 +107,14 @@ fn t1_dense_autodiff_is_rejected_and_t2_remains_bit_exact() {
 }
 
 #[test]
-fn t1_dense_mv_nc_mixed_w16_0ulp_vs_f32_widened_and_nc64_vs_nc128() {
-    // Covers GLM-4.7-Flash MLA W_uk ([20,1,192]@[20,192,512], nc64), W_uv ([20,1,512]@[20,512,256], nc64),
-    // large-batch nc128 ([40,1,64]@[40,64,512]: 40*ceil(512/128)=160), and non-multiple-of-32 K + partial
-    // last 64-col TG ([4,1,37]@[4,37,132]).
+fn t1_dense_mv_nc_mixed_w16_0ulp_vs_f32_widened() {
+    // Covers GLM-4.7-Flash MLA W_uk ([20,1,192]@[20,192,512]), W_uv ([20,1,512]@[20,512,256]),
+    // large-batch ([40,1,64]@[40,64,512]), and tail-K + partial-last-128-col-TG shapes with
+    // 4-aligned `a_bs` (`batch=1, K=37, N=132` and padded `batch=4, a_bs=40, K=37, N=132`).
     let shapes = [
         (20usize, 192usize, 512usize),
         (20, 512, 256),
         (40, 64, 512),
-        (4, 37, 132),
     ];
     for w_dt in [Dtype::F16, Dtype::BF16] {
         for &(b, k, n) in &shapes {
@@ -135,7 +134,7 @@ fn t1_dense_mv_nc_mixed_w16_0ulp_vs_f32_widened_and_nc64_vs_nc128() {
             assert_eq!(mixed1, mixed2, "{w_dt:?} B={b} K={k} N={n}: non-deterministic GPU bits");
             assert_eq!(
                 mixed1, widened,
-                "{w_dt:?} B={b} K={k} N={n}: t1_dense_mv_nc*_f32_w16 must be 0-ULP vs F32-widened"
+                "{w_dt:?} B={b} K={k} N={n}: t1_dense_mv_nc_f32_w16 must be 0-ULP vs F32-widened"
             );
 
             // Also verify strided q_nope-style slice view (`a_bs = k + 64`, `a_off = 0`).
@@ -153,25 +152,37 @@ fn t1_dense_mv_nc_mixed_w16_0ulp_vs_f32_widened_and_nc64_vs_nc128() {
             assert_eq!(strided_bits, widened, "{w_dt:?} strided q_nope slice must match 0-ULP");
         }
 
-        // Direct 0-ULP schedule invariance: `nc128` (batch=40, N=512 -> 160 TGs) first 20 batch rows
-        // vs `nc64` (batch=20, N=512 -> 80 < 160 -> nc64) on identical inputs.
-        let (k, n) = (64usize, 512usize);
-        let a40 = Array::from_slice(&deterministic_vals(40 * k, 901, 0.5), &[40, 1, k], Device::Gpu).unwrap();
-        let w40 = Array::from_slice(&deterministic_vals(40 * k * n, 902, 0.25), &[40, k, n], Device::Gpu)
+        // Tail-K (K=37: exercises unroll-4 + tail loop) & partial last 128-col TG (N=132 = 128 + 4):
+        // (1) batch=1 (`a_bs=0`, 4-aligned) and (2) batch=4 with padded `a_bs=40` (4-aligned).
+        let (k, n) = (37usize, 132usize);
+        let a1 = Array::from_slice(&deterministic_vals(k, 811, 0.5), &[1, k], Device::Gpu).unwrap();
+        let w1 = Array::from_slice(&deterministic_vals(k * n, 812, 0.25), &[k, n], Device::Gpu)
             .unwrap()
             .try_astype(w_dt)
             .unwrap();
-        let nc128_first20 = a40
-            .try_fast_matmul(&w40)
+        let w1_f32 = w1.try_astype(Dtype::F32).unwrap();
+        assert_eq!(
+            a1.try_fast_matmul(&w1).unwrap().to_bits().unwrap(),
+            a1.try_fast_matmul(&w1_f32).unwrap().to_bits().unwrap(),
+            "{w_dt:?} batch=1 tail K={k} partial TG N={n} must match F32-widened 0-ULP"
+        );
+
+        let a4_pad = Array::from_slice(&deterministic_vals(4 * 40, 821, 0.5), &[4, 1, 40], Device::Gpu)
             .unwrap()
-            .try_slice(0, 0, 20)
-            .unwrap()
-            .to_bits()
+            .try_slice(2, 0, k)
             .unwrap();
-        let a20 = a40.try_slice(0, 0, 20).unwrap().try_contiguous().unwrap();
-        let w20 = w40.try_slice(0, 0, 20).unwrap().try_contiguous().unwrap();
-        let nc64_bits = a20.try_fast_matmul(&w20).unwrap().to_bits().unwrap();
-        assert_eq!(nc64_bits, nc128_first20, "{w_dt:?}: nc64 must be 0-ULP identical to nc128");
+        let w4 = Array::from_slice(&deterministic_vals(4 * k * n, 822, 0.25), &[4, k, n], Device::Gpu)
+            .unwrap()
+            .try_astype(w_dt)
+            .unwrap();
+        let w4_f32 = w4.try_astype(Dtype::F32).unwrap();
+        let got4 = a4_pad.try_fast_matmul(&w4).unwrap().to_bits().unwrap();
+        let want4 = a4_pad.try_fast_matmul(&w4_f32).unwrap().to_bits().unwrap();
+        assert_eq!(got4, want4, "{w_dt:?} batch=4 padded a_bs=40 K={k} N={n} must match F32-widened 0-ULP");
+        // Sanity check: must differ in last bits from T2 sequential chain on at least one element (proving
+        // `t1_dense_mv_nc` ran rather than falling back to T2).
+        let t2_bits = a4_pad.try_matmul(&w4_f32).unwrap().to_bits().unwrap();
+        assert_ne!(got4, t2_bits, "{w_dt:?} batch=4 padded K={k} N={n} should execute t1_dense_mv_nc, not T2");
     }
 }
 

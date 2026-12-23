@@ -90,11 +90,11 @@ fn main() {
         println!("{name} {dt:?}: exact {te:7.1} us, fast {tf:7.1} us ({:5.0} GB/s), max diff {d:.2e}", gb / (tf * 1e-6));
     }
 
-    // Mixed F32 activation x native 16-bit W_uk/W_uv (`t1_dense_mv_nc64_f32_w{16,bf16}`):
-    // verifies half-DRAM-read speedup and strict 0-ULP parity vs F32-widened `t1_dense_mv_nc64_f32`.
+    // Mixed F32 activation x native 16-bit W_uk/W_uv (`t1_dense_mv_nc_f32_w{16,bf16}`):
+    // verifies half-DRAM-read speedup and strict 0-ULP parity vs F32-widened `t1_dense_mv_nc_f32`.
     let mixed_cases: &[(&str, Vec<usize>, Vec<usize>)] = &[
-        ("W_uk  nc64 [20,1,192] @ [20,192,512]", vec![20, 1, 192], vec![20, 192, 512]),
-        ("W_uv  nc64 [20,1,512] @ [20,512,256]", vec![20, 1, 512], vec![20, 512, 256]),
+        ("W_uk  nc  [20,1,192] @ [20,192,512]", vec![20, 1, 192], vec![20, 192, 512]),
+        ("W_uv  nc  [20,1,512] @ [20,512,256]", vec![20, 1, 512], vec![20, 512, 256]),
     ];
     for &(name, ref xs, ref ws) in mixed_cases {
         for w_dt in [Dtype::F16, Dtype::BF16] {

@@ -191,7 +191,7 @@ impl Gguf {
             }
             let a = self.array(name)?;
             // Retain native 16-bit MLA W_uk/W_uv (`attn_k_b`/`attn_v_b`/`attn_kv_b`) when activations are F32:
-            // halves VRAM & decode DRAM read (`863 -> 431 MB/tok` on GLM-4.7-Flash) while `t1_dense_mv_nc*_f32_w{16,bf16}`
+            // halves VRAM & decode DRAM read (`863 -> 431 MB/tok` on GLM-4.7-Flash) while `t1_dense_mv_nc_f32_w{16,bf16}`
             // widens per-element to `f32` in registers (0-ULP vs F32-widened weights).
             let keep_native_16 = act == Dtype::F32 && matches!(a.dtype(), Dtype::F16 | Dtype::BF16);
             let a = if a.dtype() != act && !keep_native_16 { a.try_astype(act)? } else { a };
