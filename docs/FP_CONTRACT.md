@@ -63,12 +63,12 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   scores are summed across simdgroups in a fixed order and keys are consumed in 32-key blocks, so its bits differ
   from the scalar split-K kernel and from Exact (deterministic: fixed order, no atomics). Tolerance tests against the
   Exact tier: `tests/mla_decode_splitk.rs`. It needs a f16 / bf16 latent, `dk` and `dv` multiples of 64 with `dk <= 576`, a latent element offset `kv_off % 8 == 0`, and at least 4096 visible keys (the default of `MIN_KEYS`), so a decode changes
-  kernel (and last bits) when the visible keys reach 4096, and a `tq` of 2 to 16 (speculative / MTP verify, short chunks)
-  always runs the scalar split-K kernel: a verify row is therefore not bit-equal to the same token decoded alone, which is
-  already true of every Fast kernel (the matmul tile shapes differ with `tq`). Speculative acceptance compares the target's
-  verify logits with the draft (`spec.rs`, `serve`), never against a separate decode, and the logprob paths read the
-  logits of the pass that produced the token, so nothing assumes verify == decode. `RUSTYMETAL_MLA_SCALAR=1` (debugging /
-  A-B switch) forces the scalar kernel; `RUSTYMETAL_MLA_MM_MIN_KEYS` lowers the 4096-key floor. Both knobs are read once per process.
+  kernel (and last bits) when the visible keys reach 4096. Fast MLA queries with `2 <= tq < 16` use `t1_attn_mla_splitk`.
+  Starting at `tq == 16`, the Q-tiled MLA prefill path takes precedence when `dk <= 576` and the GPU supports
+  `simdgroup_f16_f32`. A verify row can differ in the last bits from the same token decoded alone.
+  Speculative acceptance compares the target's verify logits with the draft (`spec.rs`, `serve`). The logprob
+  paths read the logits of the pass that produced the token. `RUSTYMETAL_MLA_SCALAR=1` forces split-K for Fast MLA decode.
+  `RUSTYMETAL_MLA_MM_MIN_KEYS` overrides the 4096-key floor with a minimum of 1. Both knobs are read once per process.
   The flash decode applies from the first key: until December 2026 a Fast-mode decode of up to 4 rows over
   fewer than 256 keys ran the T2 flash decode, so every Fast-mode model with head dim 64, 128, 256 or 512
   changed bits (not tier) for contexts under 256 tokens; Exact and `--cpu` did not.
@@ -217,7 +217,7 @@ Exact widening on load, `f32` accumulation, and RNE rounding at unfused tensor b
 
 Exact GQA scaled dot-product attention, causal skip, and bounded decode scratch ([FP_CONTRACT_ATTENTION_SCRATCH.md](FP_CONTRACT_ATTENTION_SCRATCH.md)): [fp-contract/attention.md](fp-contract/attention.md).
 
-Exact CPU latent KV views and Fast scalar split-K NaN propagation are covered under
+Exact CPU latent KV views and Fast split-K NaN propagation through the vector and scalar loops and shared reducer are covered under
 [Multi-head latent attention (MLA)](fp-contract/attention.md#multi-head-latent-attention-mla).
 
 ## Flash attention (opt-in; `reference::flash_attention` ↔ `flash_attention.metal`)
