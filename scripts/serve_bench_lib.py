@@ -16,14 +16,15 @@ import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 SCHEMA = "rustymetal-serve-profiles-v1"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS_HOME = os.path.expanduser("~/models")
 KNOWN_MODELS = {
-    "qwen3-8b": "Qwen3-8B-Q6_K.gguf",
-    "gemma4-26b": "gemma-4-26B-A4B-it-Q4_0.gguf",
+    "qwen3-8b": "Qwen3-8B-GGUF/Qwen3-8B-Q6_K.gguf",
+    "gemma4-26b": "Gemma-4-GGUF/gemma-4-26B-A4B-it-Q4_0.gguf",
     "qwen4": "qwen4/UD-Q6_K_XL/Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00001-of-00002.gguf",
 }
 SCENARIOS = ("coding_swarm", "best_of_n", "desktop_coexist", "batch_etl")
@@ -157,8 +158,10 @@ def commit_matches(recorded, expected):
     recorded, expected = recorded.strip().lower(), expected.strip().lower()
     if not recorded or not expected:
         return False
+    if recorded.endswith("-dirty") and not expected.endswith("-dirty"):
+        return False
     return recorded == expected or (len(recorded) >= 7 and expected.startswith(recorded)) or (
-        len(expected) >= 7 and recorded.startswith(expected) and not recorded.endswith("-dirty")
+        len(expected) >= 7 and recorded.startswith(expected)
     )
 
 
@@ -177,22 +180,19 @@ def binary_commit(binary):
 
 
 def verify_binary(binary, expected_sha, label="HEAD"):
-    """Verify `binary` exists, is executable, and matches `expected_sha` via stamp or path."""
+    """Verify `binary` exists, is executable, and has an explicit commit stamp matching `expected_sha`."""
     if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
         refuse(f"rustymetal binary is missing or not executable: {binary}")
     recorded = binary_commit(binary)
-    if recorded is not None:
-        if not commit_matches(recorded, expected_sha):
-            shown = f"{recorded[:12]}-dirty" if recorded.endswith("-dirty") else recorded[:12]
-            refuse(f"refusing to benchmark unverified rustymetal binary {binary}: stamp {shown} != {label} {expected_sha[:12]}")
-        return recorded
-    tagged_re = rf"(?<![0-9a-f]){re.escape(expected_sha[:7].lower())}[0-9a-f]*(?!-dirty)(?![0-9a-f])"
-    if re.search(tagged_re, os.path.abspath(binary).lower()):
-        return expected_sha
-    refuse(
-        f"refusing to benchmark unverified rustymetal binary {binary}: no commit stamp matching {label} {expected_sha[:12]} "
-        f"(pass --server-bin from a commit-tagged build, or omit --server-bin to build into target/{TARGET_SUBDIR}/<commit>)"
-    )
+    if recorded is None:
+        refuse(
+            f"refusing to benchmark unverified rustymetal binary {binary}: no commit stamp matching {label} {expected_sha[:12]} "
+            f"(write {binary}.commit or <target>/{STAMP_NAME}, or omit --server-bin to build into target/{TARGET_SUBDIR}/<commit>)"
+        )
+    if not commit_matches(recorded, expected_sha):
+        shown = f"{recorded[:12]}-dirty" if recorded.endswith("-dirty") else recorded[:12]
+        refuse(f"refusing to benchmark unverified rustymetal binary {binary}: stamp {shown} != {label} {expected_sha[:12]}")
+    return recorded
 
 
 def ensure_server_binary(root, harness_sha, server_bin=None, server_sha=None, dirty=()):
@@ -331,8 +331,13 @@ def parse_prometheus_text(text):
     return out
 
 
-def metrics_delta(before, after):
-    """Compute counter deltas and post-run gauges; emit `None` (never `0`) when missing."""
+def metrics_delta(before, after, engine="rustymetal"):
+    """Compute counter deltas and post-run gauges; emit `None` (never `0`) when missing or non-rustymetal."""
+    if engine != "rustymetal":
+        return {
+            "counters": {k: None for k, _ in RUSTYMETAL_COUNTERS},
+            "gauges": {k: None for k, _ in RUSTYMETAL_GAUGES},
+        }
     counters = {}
     for key, prom_name in RUSTYMETAL_COUNTERS:
         if before is not None and after is not None and prom_name in before and prom_name in after:
@@ -357,6 +362,50 @@ def sample_process_rss_bytes(pid):
         return None
     txt = r.stdout.strip()
     return int(txt) * 1024 if txt.isdigit() else None
+
+
+class RssSampler:
+    """Sample process RSS at start, periodically during a workload, and at end."""
+
+    def __init__(self, pid, interval_s=0.25):
+        self.pid = pid
+        self.interval_s = interval_s
+        self._stop = threading.Event()
+        self._thread = None
+        self.samples = []
+        self.start = None
+        self.end = None
+
+    def _record(self):
+        val = sample_process_rss_bytes(self.pid)
+        if val is not None:
+            self.samples.append(val)
+        return val
+
+    def _loop(self):
+        while not self._stop.wait(self.interval_s):
+            self._record()
+
+    def __enter__(self):
+        if self.pid:
+            self.start = self._record()
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, *_):
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join(timeout=2.0)
+            self.end = self._record()
+
+    def summary(self):
+        return {
+            "start": self.start,
+            "end": self.end,
+            "sampled_peak": max(self.samples) if self.samples else None,
+            "samples": len(self.samples),
+        }
 
 
 def parity_ratio(candidate_val, baseline_val):
@@ -419,19 +468,29 @@ def calibrate_text(port, target_tokens, unit=PROMPT_UNIT):
         # Fallback when server lacks `/tokenize` (e.g., older llama-server configs).
         approx_unit_toks = max(1, len(unit.split()))
         reps = max(1, (target_tokens + approx_unit_toks - 1) // approx_unit_toks)
-        text = unit * reps
-        return text, target_tokens, False
+        return unit * reps, target_tokens, False
     lo, hi = 1, max(1, (target_tokens + one - 1) // one)
-    while (tokenize_count(port, unit * hi) or 0) < target_tokens:
+    while True:
+        cnt = tokenize_count(port, unit * hi)
+        if cnt is None or cnt <= 0:
+            raise RuntimeError(f"/tokenize failed during prompt calibration at {hi} repetitions")
+        if cnt >= target_tokens:
+            break
         lo, hi = hi, hi * 2
     while lo < hi:
         mid = (lo + hi) // 2
-        if (tokenize_count(port, unit * mid) or 0) >= target_tokens:
+        cnt = tokenize_count(port, unit * mid)
+        if cnt is None or cnt <= 0:
+            raise RuntimeError(f"/tokenize failed during prompt calibration at {mid} repetitions")
+        if cnt >= target_tokens:
             hi = mid
         else:
             lo = mid + 1
     text = unit * lo
-    return text, tokenize_count(port, text), True
+    final_cnt = tokenize_count(port, text)
+    if final_cnt is None or final_cnt <= 0:
+        raise RuntimeError("/tokenize failed on final calibrated prompt")
+    return text, final_cnt, True
 
 
 def _extract_visible_delta(obj):
@@ -508,7 +567,9 @@ def stream_completion(port, body, timeout=600, endpoint="/v1/completions", on_vi
     comp_toks = usage.get("completion_tokens")
     if not saw_done:
         raise RuntimeError(f"{endpoint} stream truncated before [DONE]")
-    if not arrivals and not (isinstance(comp_toks, int) and comp_toks > 0):
+    if isinstance(comp_toks, bool) or (comp_toks is not None and (not isinstance(comp_toks, int) or comp_toks <= 0)):
+        raise RuntimeError(f"{endpoint} stream emitted 0 tokens (usage.completion_tokens={comp_toks!r})")
+    if not arrivals and comp_toks is None:
         raise RuntimeError(f"{endpoint} stream emitted 0 tokens")
 
     details = usage.get("prompt_tokens_details") or {}
@@ -548,18 +609,42 @@ def read_tail(path, lines=40):
         return "(no server log)"
 
 
-def kill_process_group(proc, timeout_s=15.0):
-    """Terminate a spawned server process group: SIGTERM -> timeout -> SIGKILL."""
-    if proc is None or proc.poll() is not None:
-        return
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGTERM)
+def _pgroup_alive(pgid):
     try:
-        proc.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def kill_process_group(proc, timeout_s=15.0, poll_interval_s=0.05):
+    """Terminate a spawned server process group (leader + descendants): SIGTERM -> poll pgid -> SIGKILL."""
+    if proc is None:
+        return
+    pgid = proc.pid
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        if proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=min(poll_interval_s, remaining))
+        if proc.poll() is not None and not _pgroup_alive(pgid):
+            return
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(min(poll_interval_s, max(0.0, deadline - time.monotonic())))
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5.0)
+    kill_deadline = time.monotonic() + 2.0
+    while _pgroup_alive(pgid) and time.monotonic() < kill_deadline:
+        time.sleep(min(poll_interval_s, 0.05))
 
 
 def wait_server_ready(port, proc, log_path, engine, timeout_s=1800):
@@ -593,10 +678,12 @@ class ServerProcess:
         self.ready_timeout_s = ready_timeout_s
         self.proc = None
         self.log = None
+        self._terminated = False
         self.log_path = os.path.join(workdir, f"{engine}-{port}.log")
 
     def __enter__(self):
         self.log = open(self.log_path, "w")
+        self._terminated = False
         self.proc = subprocess.Popen(
             self.cmd,
             stdout=self.log,
@@ -612,7 +699,9 @@ class ServerProcess:
 
     def __exit__(self, *_):
         try:
-            kill_process_group(self.proc)
+            if self.proc is not None and not self._terminated:
+                self._terminated = True
+                kill_process_group(self.proc)
         finally:
             if self.log is not None:
                 self.log.close()

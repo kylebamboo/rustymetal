@@ -93,7 +93,13 @@ class TestGuardsAndCliRefusals(unittest.TestCase):
         self.assertIn("refusing to benchmark on a busy machine", err)
         self.assertTrue(lib.require_idle(skip=True)["skipped"])
 
-        # 3. Bad --scenarios exits 2 with exact pinned stderr string.
+        # 3. Bad --profile & bad --scenarios exit 2 with exact pinned stderr strings.
+        code, err = run_refused(self, bp.parse_args, ["--profile", "turbo"])
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            err.strip(),
+            "unknown --profile 'turbo' (expected auto, interactive, code, desktop, team, or batch)",
+        )
         code, err = run_refused(self, bp.parse_args, ["--scenarios", "coding_swarm,bogus"])
         self.assertEqual(code, 2)
         self.assertEqual(
@@ -101,17 +107,31 @@ class TestGuardsAndCliRefusals(unittest.TestCase):
             "unknown scenario 'bogus' (expected coding_swarm, best_of_n, desktop_coexist, batch_etl)",
         )
 
+        # 3b. KNOWN_MODELS include the *-GGUF/ subdirectories on disk.
+        self.assertTrue(lib.resolve_model_path("qwen3-8b").endswith("Qwen3-8B-GGUF/Qwen3-8B-Q6_K.gguf"))
+        self.assertTrue(lib.resolve_model_path("gemma4-26b").endswith("Gemma-4-GGUF/gemma-4-26B-A4B-it-Q4_0.gguf"))
+
         # 4. Missing llama-server exits 2 with exact pinned stderr string.
         missing = "/nonexistent/dir/llama-server"
         code, err = run_refused(self, lib.verify_llama_server, missing)
         self.assertEqual(code, 2)
         self.assertEqual(err.strip(), f"llama-server binary not found: {missing}")
 
-        # 5. Independent --server-bin / --server-sha commit-stamp verification vs harness_sha.
+        # 5. Independent --server-bin / --server-sha commit-stamp verification (explicit stamp required).
         with tempfile.TemporaryDirectory() as tmp:
             srv_bin = make_executable(os.path.join(tmp, "release", "rustymetal"))
             # Unstamped binary refused exit 2.
             code, err = run_refused(self, lib.ensure_server_binary, tmp, HARNESS_SHA, srv_bin, SERVER_SHA)
+            self.assertEqual(code, 2)
+            self.assertIn("no commit stamp matching server-sha", err)
+            # Path-only exact-SHA executable (no commit stamp file) MUST be refused exit 2.
+            path_only_bin = make_executable(os.path.join(tmp, SERVER_SHA, "release", "rustymetal"))
+            code, err = run_refused(self, lib.ensure_server_binary, tmp, HARNESS_SHA, path_only_bin, SERVER_SHA)
+            self.assertEqual(code, 2)
+            self.assertIn("no commit stamp matching server-sha", err)
+            # Divergent 7-char prefix path executable (no commit stamp file) MUST be refused exit 2.
+            div_bin = make_executable(os.path.join(tmp, SERVER_SHA[:7] + "ffffffff", "release", "rustymetal"))
+            code, err = run_refused(self, lib.ensure_server_binary, tmp, HARNESS_SHA, div_bin, SERVER_SHA)
             self.assertEqual(code, 2)
             self.assertIn("no commit stamp matching server-sha", err)
             # Wrong stamp refused exit 2.
@@ -120,7 +140,7 @@ class TestGuardsAndCliRefusals(unittest.TestCase):
             code, err = run_refused(self, lib.ensure_server_binary, tmp, HARNESS_SHA, srv_bin, SERVER_SHA)
             self.assertEqual(code, 2)
             self.assertIn("!= server-sha", err)
-            # Matching --server-sha accepted even when != harness_sha!
+            # Matching --server-sha stamp accepted even when != harness_sha!
             with open(srv_bin + ".commit", "w") as f:
                 f.write(SERVER_SHA + "\n")
             info = lib.ensure_server_binary(tmp, HARNESS_SHA, srv_bin, SERVER_SHA)
@@ -169,10 +189,60 @@ class TestTelemetryAndMath(unittest.TestCase):
         self.assertEqual(delta["gauges"]["kv_cache_tokens"], 512.0)
         self.assertIsNone(delta["gauges"]["radix_trunk_resident_bytes"])
 
+        # Non-rustymetal engine forces rustymetal:* series to None even if baseline exposes matching names.
+        llama_forced = lib.metrics_delta(
+            lib.parse_prometheus_text(before_txt),
+            lib.parse_prometheus_text(after_txt),
+            engine="llama-server",
+        )
+        self.assertTrue(all(v is None for v in llama_forced["counters"].values()))
+        self.assertTrue(all(v is None for v in llama_forced["gauges"].values()))
+
+        # RssSampler samples start/end and tracks sampled_peak & sample count.
+        with lib.RssSampler(os.getpid(), interval_s=0.05) as rss:
+            time.sleep(0.06)
+        rs = rss.summary()
+        self.assertIsNotNone(rs["sampled_peak"])
+        self.assertGreaterEqual(rs["samples"], 2)
+
         # Parity ratios emit None when either side is None or <= 0.
         self.assertAlmostEqual(lib.parity_ratio(100.0, 50.0), 2.0)
         self.assertIsNone(lib.parity_ratio(None, 50.0))
         self.assertIsNone(lib.parity_ratio(100.0, 0.0))
+
+        # Per-stream interval overlap rejects envelope false positives ([1,2]+[5,6] vs [3,4] == 0.0).
+        a_gap = [
+            {"t_start": 0.9, "t_first_delta": 1.0, "t_last_delta": 2.0, "t_end": 2.0},
+            {"t_start": 4.9, "t_first_delta": 5.0, "t_last_delta": 6.0, "t_end": 6.0},
+        ]
+        self.assertEqual(bp._compute_overlap_s(a_gap, [{"t_start": 3.0, "t_end": 4.0}]), 0.0)
+        self.assertAlmostEqual(bp._compute_overlap_s(a_gap, [{"t_start": 1.5, "t_end": 3.5}]), 0.5)
+        self.assertEqual(bp._compute_concurrent_overlap_s([{"t_start": 0.0, "t_end": 1.0}, {"t_start": 2.0, "t_end": 3.0}]), 0.0)
+        self.assertAlmostEqual(bp._compute_concurrent_overlap_s([{"t_start": 0.0, "t_end": 3.0}, {"t_start": 1.0, "t_end": 2.0}]), 1.0)
+
+        # Missing usage.completion_tokens must yield None tok/s (never visible_deltas fallback) & None A/B ratio.
+        no_usage_stream = {
+            "sse_delta_ttft_ms": 10.0, "sse_delta_itl_ms": [5.0], "visible_deltas": 2,
+            "completion_tokens": None, "prompt_token_reuse_tokens": None, "finish_reason": "stop",
+        }
+        agg_no_usage = bp._aggregate_streams([no_usage_stream], 1.0)
+        self.assertEqual(agg_no_usage["output_tokens_source"], "unavailable")
+        self.assertIsNone(agg_no_usage["total_output_tokens"])
+        self.assertIsNone(agg_no_usage["aggregate_decode_tok_s"])
+        self.assertEqual(agg_no_usage["total_visible_deltas"], 2)
+        c_no_usage = bp.compute_comparison(
+            [{"scenario": "batch_etl", "validity": {"ok": True}, "median_aggregate_decode_tok_s": None,
+              "median_sse_delta_ttft_p95_ms": 10.0, "median_sse_delta_itl_p95_ms": 5.0}],
+            [{"scenario": "batch_etl", "validity": {"ok": True}, "median_aggregate_decode_tok_s": 50.0,
+              "median_sse_delta_ttft_p95_ms": 10.0, "median_sse_delta_itl_p95_ms": 5.0}],
+        )
+        self.assertIsNone(c_no_usage["parity_ratios"][0]["aggregate_decode_tok_s_ratio"])
+
+        # calibrate_text fails closed if /tokenize returns None after succeeding on unit.
+        calls = iter([10, None])
+        with mock.patch.object(lib, "tokenize_count", side_effect=lambda _p, _t: next(calls)):
+            with self.assertRaises(RuntimeError):
+                lib.calibrate_text(12345, 100)
 
 
 class TestMockSseScenariosAndFailClosed(unittest.TestCase):
@@ -322,9 +392,45 @@ class TestMockSseScenariosAndFailClosed(unittest.TestCase):
             self.assertTrue(all(v is None for v in llama_delta["gauges"].values()))
             comp = bp.compute_comparison(rmx_sum, rmx_sum)
             self.assertEqual(len(comp["parity_ratios"]), 2)
+            self.assertTrue(comp["parity_ratios"][0]["comparable"])
             self.assertAlmostEqual(comp["parity_ratios"][0]["aggregate_decode_tok_s_ratio"], 1.0)
             self.assertAlmostEqual(comp["parity_ratios"][0]["fg_sse_delta_itl_p95_ms_ratio"], 1.0)
             self.assertNotIn("fg_sse_delta_itl_p95_ms_ratio", comp["parity_ratios"][1])
+
+            # Invalid baseline suppresses ALL numeric parity ratios & surfaces in collect_invalid_scenarios.
+            bad_ls = [
+                {"scenario": "desktop_coexist", "validity": {"ok": False, "reasons": ["no overlap"]},
+                 "median_aggregate_decode_tok_s": 50.0, "median_sse_delta_ttft_p95_ms": 20.0,
+                 "median_sse_delta_itl_p95_ms": 10.0, "median_fg_sse_delta_itl_p95_ms": 10.0},
+            ]
+            comp_bad = bp.compute_comparison(rmx_sum[:1], bad_ls)
+            e0 = comp_bad["parity_ratios"][0]
+            self.assertFalse(e0["comparable"])
+            self.assertTrue(e0["rustymetal_valid"])
+            self.assertFalse(e0["llama_server_valid"])
+            self.assertIsNone(e0["aggregate_decode_tok_s_ratio"])
+            self.assertIsNone(e0["sse_delta_ttft_p95_ms_ratio"])
+            self.assertIsNone(e0["sse_delta_itl_p95_ms_ratio"])
+            self.assertIsNone(e0["fg_sse_delta_itl_p95_ms_ratio"])
+            self.assertEqual(bp.collect_invalid_scenarios(rmx_sum[:1], {"scenarios": bad_ls}), ["llama-server:desktop_coexist"])
+
+            # desktop_coexist on rustymetal MUST fail validity when /slots probes are None.
+            doc_no_slots = dict(doc_desk, fresh_slot_pool=None, foreground_admitted_verified=None)
+            ok_ns, reasons_ns = bp.check_scenario_validity(doc_no_slots, engine="rustymetal")
+            self.assertFalse(ok_ns)
+            self.assertTrue(any("/slots" in r for r in reasons_ns))
+
+            # Early EOS before wave_trigger_deltas MUST NOT mark triggered_by_decode or launch bg wave.
+            early_opts = dict(opts, fg_decode_tokens=2, decode_tokens=2, wave_trigger_deltas=10)
+            state["fg_deltas_when_bg_arrived"] = None
+            doc_early = bp.run_desktop_coexist(srv.port, early_opts)
+            self.assertFalse(doc_early["bg_triggered_by_decode"])
+            self.assertIsNone(state["fg_deltas_when_bg_arrived"])
+            self.assertEqual(doc_early["background"]["streams"], 0)
+            self.assertFalse(bp.check_scenario_validity(doc_early)[0])
+            doc_early_cs = bp.run_coding_swarm(srv.port, early_opts)
+            self.assertFalse(doc_early_cs["wave2_triggered_by_decode"])
+            self.assertFalse(bp.check_scenario_validity(doc_early_cs)[0])
 
     def test_failed_zero_token_and_truncated_streams_fail_closed(self):
         class BadHandler(http.server.BaseHTTPRequestHandler):
@@ -345,6 +451,12 @@ class TestMockSseScenariosAndFailClosed(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(b'data: {"choices":[{"text":"","finish_reason":"stop"}],"usage":{"completion_tokens":0}}\n\n')
                     self.wfile.write(b"data: [DONE]\n\n")
+                elif mode == "zero_tok_with_text":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(b'data: {"choices":[{"text":"hello","finish_reason":"stop"}],"usage":{"completion_tokens":0}}\n\n')
+                    self.wfile.write(b"data: [DONE]\n\n")
                 elif mode == "truncated":
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -356,6 +468,7 @@ class TestMockSseScenariosAndFailClosed(unittest.TestCase):
             for mode, expect in [
                 ("http500", "failed (500)"),
                 ("zero_tok", "0 tokens"),
+                ("zero_tok_with_text", "0 tokens"),
                 ("truncated", "truncated"),
             ]:
                 with self.assertRaises(RuntimeError) as cm:
@@ -374,15 +487,33 @@ class TestMockSseScenariosAndFailClosed(unittest.TestCase):
             self.assertIsNotNone(srv.proc)
             self.assertIsNotNone(srv.proc.poll(), "child process must be terminated on __enter__ failure")
 
-        # Also verify SIGTERM -> timeout -> SIGKILL fallback path.
-        fake_proc = mock.MagicMock()
-        fake_proc.pid = 424242
-        fake_proc.poll.return_value = None
-        fake_proc.wait.side_effect = [subprocess.TimeoutExpired("cmd", 0.01), 0]
-        sigs = []
-        with mock.patch.object(lib.os, "killpg", side_effect=lambda pid, sig: sigs.append((pid, sig))):
-            lib.kill_process_group(fake_proc, timeout_s=0.01)
-        self.assertEqual(sigs, [(424242, signal.SIGTERM), (424242, signal.SIGKILL)])
+            # Leader exits while a descendant ignores SIGTERM (SIG_IGN installed before writing pid_file);
+            # kill_process_group MUST poll pgid and escalate to SIGKILL to terminate the survivor.
+            pid_file = os.path.join(tmp, "grandchild.pid")
+            child_code = (
+                "import os, signal, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"open({pid_file!r} + '.tmp', 'w').write(str(os.getpid())); "
+                f"os.replace({pid_file!r} + '.tmp', {pid_file!r}); "
+                "time.sleep(60)"
+            )
+            leader_code = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child_code!r}])"
+            leader = subprocess.Popen([sys.executable, "-c", leader_code], start_new_session=True)
+            leader.wait(timeout=5)
+            deadline = time.monotonic() + 5.0
+            while not os.path.exists(pid_file) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(pid_file), "descendant did not signal SIG_IGN readiness")
+            with open(pid_file) as f:
+                child_pid = int(f.read().strip())
+            try:
+                os.kill(child_pid, 0)  # confirm descendant is alive after leader exited
+                lib.kill_process_group(leader, timeout_s=0.15, poll_interval_s=0.02)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(child_pid, signal.SIGKILL)
 
 
 if __name__ == "__main__":
