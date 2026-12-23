@@ -474,6 +474,14 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   is a JSON bool, not a bit. Root siblings of the two arrays are `edit_count`,
   `unique_weights_edited`, `total_model_params`, `weights_edited_pct` (`Json::from_f64`),
   `per_layer_counts`, and `targets`.
+- **`total_model_params`** (`wsp::detach::count_model_params`): float tensors once per `Node` id,
+  plus the logical `shape` product of each `Linear::Gguf` / `Quantized` and
+  `Experts::Gguf` / `Quantized` / `Offloaded` weight. Packed GGUF and quant planes are skipped
+  in the float sum. Split-expert GGUF views from `try_split_expert_rows` share the packed `qs`
+  plane (`distinct_planes()[0]`) and are counted separately: `GgufWeight::logical_ptr_id` is the
+  `qs3` view node when a row view exists, otherwise `qs` (`gguf_quant.rs`). A zero id is not
+  counted. Inkling 2 `w_kc`
+  transpose caches are skipped. `weights_edited_pct` is `0` when `total_model_params == 0`.
 
 ## 9. Inkling 2 / Inkling 2 Loop WSP Probes, Pullback, Multi-Pass Locator & CoW GGUF Export
 

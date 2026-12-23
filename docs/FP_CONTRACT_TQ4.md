@@ -58,8 +58,12 @@ z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
 z ^ (z >> 31)
 ```
 
-- **Host validation (pre-pack):** Reject `kv_source_layer > u32::MAX`, `kv_head >= 65536`, `blk64 >= 32768`, `is_v > 1`, or `h % hkv != 0` with:
-  `"tq4: seed field out of range: layer={layer} head={head} blk64={blk64}"`
+- **Host validation (`seed_key`, pre-pack):** Reject `kv_source_layer > u32::MAX`, `kv_head >= 65536`, `blk64 >= 32768`, or `is_v > 1` with
+  `"tq4: seed field out of range: layer={layer} head={head} blk64={blk64}"` (the rejected `blk64` is the argument).
+- **Head shape (`check_heads`):** Reject `h == 0`, `hkv == 0`, or `h % hkv != 0` with the same prefix and `blk64=0` hardcoded:
+  `"tq4: seed field out of range: layer={layer} head={head} blk64=0"`.
+- **Head dim (`check_head_dim`):** `D` outside `{64, 128, 256, 512}` is
+  `"kv_tq4: head_dim {d} is not supported in Slice 1 (expected 64, 128, 256, or 512)"`.
 - **Sign application:** Dim `i` (`0..64`) flips `f32` bit 31 (`bits ^ 0x8000_0000`) iff `(mask >> i) & 1 == 1` (pure bit op, no flush).
 - **Golden masks:**
   - `(0, 0, 0, 0) -> 0xe220a8397b1dcdaf`
@@ -117,4 +121,6 @@ Given rotated 64-dim block `rx`:
 - `meta`: `Dtype::F16`, `[1, Hkv, rows, D/64]` (contiguous) or `[num_blocks, Hkv, 256, D/64]`.
 - Cost: `34 B / 64 dims` (`4.25 bpw`, `3.76x` vs `BF16`).
 - **T2 Exact (`reference::tq4` <-> `msl/kv_tq4.metal`):** strict **0-ULP** (`to_bits()`) on `qs`, `f16 meta`, decoded 64-dim blocks, and full attention output across `D in {64, 128, 256, 512}`, including `NaN`, `±Inf`, `±0.0`, `1e-35`, and `65520.0`.
-- **T1 Fast (`msl/fast/flash_decode_tq4_t1.metal`):** outside T2; chip/OS-deterministic.
+- **T2 paged scores (`kv_tq4_scores_impl`):** the kernel returns without writing when `P.d > 512` or (`PAGED` and `P.block_size == 0`). A visible paged lane whose block index is `>= max_blocks`, or whose block-table entry is `>= num_blocks`, stores `T::store(-INFINITY)` in that score and returns. It does not leave the lane untouched.
+- **T1 Fast (`msl/fast/flash_decode_tq4_t1.metal`, `Domain::FastTq4`):** outside T2; chip/OS-deterministic. Paged launches with `block_size == 0` return before the key loop. Online softmax uses a `has_key` latch (the first key initialises `m`, including a score of `0`), not `l > 0`. NaN meta (`f16` payload, `t1_is_nan_f16`) and NaN scores (`t1_is_nan_f32`, not Metal `isnan`) poison the split; poisoned partials and the reduced output store canonical `f32` NaN `0x7fc00000` before the dtype store.
+- **Slice-1 public refusals (these kernels are not the affine KV prims):** `Prim::KvQuantize`, `Prim::KvDequantize`, and `Prim::KvAttention` (including `AttnImpl::Flash`) return `Error::Unsupported` with `"kv_quantize: {quant:?} requires TQ4 SoA ops"`, `"kv_dequantize: {quant:?} requires TQ4 SoA ops"`, or `"kv_attention: {quant:?} requires TQ4 SoA ops"` for `KvQuant::Tq4` and `KvQuant::TqK8V4` (`kvcache/ops.rs`). `flash::kv_supported` and flash encode return `Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1")` (`flash.rs`). `--kv-quant` does not accept `tq4`.

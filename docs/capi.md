@@ -215,6 +215,7 @@ Python: `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwa
 `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`,
 `edits_json() -> dict`, `seed_protected_direction(layer, target, dir_f64)` and
 `scale_expert_scalar(layer, expert, scale)`; `WspSession` aliases `WeightEditSession`.
+`rx_wsp_session_new` calls `check_wsp_supported` and, when the model is Inkling 2, `detach_mapped_float_wsp_targets` before `WeightEditSession::new`.
 Full flag/ABI notes: [CLI_WSP.md](CLI_WSP.md).
 
 ### Execution mode

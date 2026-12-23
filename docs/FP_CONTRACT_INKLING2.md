@@ -213,3 +213,9 @@ Total logical cache slots: `N_slot = N_phys + (num_passes - 1) * (core_end - cor
    - If `final_logit_softcapping != 0.0`: `capped = softcap_f32(raw_logits, final_logit_softcapping)`,
      else `raw_logits`.
    - Slice unpadded vocabulary: `logits = capped[:, 0..vocab_size_unpadded]`.
+
+## 7. Weight-space patching
+
+Inkling 2 and `inkling2_loop` are accepted by `check_wsp_supported`. The 48-slot probe, static
+shortconv cotangent, pullback-space two-pass MGS, signed multi-pass locator, and single-file APFS
+CoW GGUF export are [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §9. CLI flags are [CLI_WSP.md](CLI_WSP.md).

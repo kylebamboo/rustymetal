@@ -28,6 +28,12 @@ dtype of unquantised rows is dt, except under f32 dt, where it is **bf16 by defa
 [FP_CONTRACT_KV_DTYPE.md](../FP_CONTRACT_KV_DTYPE.md): rounded on write, widened exactly on read; an
 explicit 16-bit store never with quantisation).
 
+Block-H64 Stage-1 TurboQuant (`KvQuant::Tq4`, `KvQuant::TqK8V4`) is not this affine packed-row mode.
+`Prim::KvQuantize`, `Prim::KvDequantize`, and `Prim::KvAttention` refuse both with
+`Error::Unsupported` (`"... requires TQ4 SoA ops"`), and flash over them is refused
+(`"flash attention over TQ4 KV cache is not wired in Slice 1"`). The reference, T2, and T1
+kernels are [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md).
+
 **Positions and RoPE.** A key is rotated once, at write, with its own absolute position, and is never
 re-rotated: a key keeps its original RoPE position however far the window has moved. This is the classic
 sliding-window semantics. StreamingLLM's variant, which re-positions the cached keys relative to the window
