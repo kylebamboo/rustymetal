@@ -55,8 +55,9 @@ kernel (`msl/fast/gguf_q6k_t1.metal`) uses a quarter-per-lane, zero-shuffle `pac
 super-block (eliminating `t1_q6k_hi_nibbles` and `simd_shuffle`).
 The T1 tile callers use `T1DeqTile<F, BK>` in `gguf_deq_tile_t1.metal`. The `BK = 64` callers
 are `t1_gguf_mm16`, `t1_gguf_mm16_act`, `t1_gguf_mm16_sk`, and `t1_moe_gguf_mm64`.
-The `BK = 32` callers are `t1_gguf_mm32`, `t1_moe_gguf_mm32`, and the dense
-`t1_gguf_mm64` and `t1_gguf_mm64_act` kernels.
+The `BK = 32` callers include `t1_gguf_mm32`, `t1_moe_gguf_mm32`, dense
+`t1_gguf_mm64` and `t1_gguf_mm64_act`, and the standalone and permuted MoE `mm16`
+and `mm16_act` kernels.
 In both widths Q6_K reads the 210-byte super-block once. It reuses quant words and scales at
 `(k0 & 127) == 64` for `BK = 64`, and at `(k0 & 127) ∈ {64, 96}` for `BK = 32`.
 

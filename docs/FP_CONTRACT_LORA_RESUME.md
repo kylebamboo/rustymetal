@@ -127,7 +127,10 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     retained uninterrupted edit lineage (`wsp_edit_epoch` unchanged by other sessions/replays) and
     every dirty-write or partially-unwound frame has been cleanly recovered. Bookkeeping-only
     no-op rollbacks (zero weight/overlay restorations and zero truncated `applied_ops`) leave
-    `wsp_edit_epoch` and model provenance untouched.
+    `wsp_edit_epoch` and model provenance untouched. The epoch advances using wrapping addition.
+    If an apply can have written weights and fails outside a snapshot, the session loses edit
+    lineage. With a snapshot, the session records the earliest failed frame depth to recover
+    when a weight or op rollback crosses that depth.
 - **`--init-adapter DIR`:** Loads adapter weights only via `LoraAdapter::load_into` with fresh
   `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`, `next = 0`), ignores trainer sidecars, and
   unlinks stale sidecars from `--out` after committing the new PEFT files when trainer-state

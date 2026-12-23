@@ -113,7 +113,8 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   weighted combine (`t1_moe_combine_perm[_sigmoid]`, fusing `w_route * down_exps_scale` on Gemma 4 and
   optional `+ sh + res`). All paths write canonical OOB qNaN (`e >= P.e`) before weight loads and keep
   standalone `FastGatherGgufAct`/`Matmul` ops unpermuted.
-  [fp-contract/moe.md](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only).
+  [Standalone MoE kernels](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only).
+  [Permuted MoE contract](fp-contract/moe.md#fast-permuted-x_perm---a_perm---y_perm---inv_perm-combine-t1-only).
 - **Measured quality (`Qwen3-8B Q4_K_M`, 1,020 tokens):** `|ΔPPL| = 0.00034`, full-vocab mean
   `KLD = 7.24e-7`, `100.000%` top-1 token match vs `--exact`, with `1.36×–1.56×` GPU prefill speedup.
 
@@ -261,7 +262,8 @@ for dense and MoE matmul, including the Q5_K rounding order and FP4 zero codes.
 ### GGUF quantisation (encoder: `reference::gguf_quant`)
 
 Deterministic `reference::ops` block encoders (plain and `--imatrix`-weighted): [fp-contract/gguf-quantiser.md](fp-contract/gguf-quantiser.md), [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md), and [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md). Native importance-matrix collection (`rustymetal imatrix`): [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
-Post-edit quantisation verification streams float references and GGUF export columns and can gate
+Post-edit quantisation verification streams columns from safetensors references and single-file
+or split GGUF references and exports. It fails the p05 gate on NaN and can additionally gate
 T0 pooled activation-weighted Edit-Delta SNR at an inclusive 18 dB by default.
 [WSP verification contract](FP_CONTRACT_WSP.md#125-post-edit-quantisation-verification-float-gguf-references--activation-weighted-pooled-snr-wspverify_quant).
 
@@ -279,11 +281,11 @@ Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains,
 
 ## LoRA (`rustymetal::lora`)
 
-Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, and gradient accumulation: [fp-contract/lora.md](fp-contract/lora.md). DoRA / LoRA+ / IA³, PEFT refusals, and AdamW finite-value checks: [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md). LoRA dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md). `modules_to_save`: [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md). MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md). Dense merge and export: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md). Preference optimisation (DPO, SimPO, ORPO): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md). Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md). Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md). Per-`N`-layer activation checkpointing (`--checkpoint-every`), sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md). Exact 0-ULP split-vs-contiguous `--resume`, PEFT warm-start via `--init-adapter`, and streaming checkpoint writes with per-file atomic replacement: [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md).
+Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, right-padded `batched == single` loss, and gradient accumulation: [fp-contract/lora.md](fp-contract/lora.md). DoRA / LoRA+ / IA³, PEFT refusals, and AdamW finite-value checks: [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md). LoRA dropout: [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md). `modules_to_save`: [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md). MoE expert LoRA: [FP_CONTRACT_MOE_LORA.md](FP_CONTRACT_MOE_LORA.md). Dense merge and export: [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md). Preference optimisation (DPO, SimPO, ORPO): [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md). Full dense fine-tuning: [FP_CONTRACT_FULL_FINETUNE.md](FP_CONTRACT_FULL_FINETUNE.md). Host `f64` learning-rate schedules (`constant` / `cosine` / `linear`): [FP_CONTRACT_LR_SCHEDULE.md](FP_CONTRACT_LR_SCHEDULE.md). The checkpointed 128-row chunked cross-entropy shared by all trainers: [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md). Per-`N`-layer activation checkpointing (`--checkpoint-every`), sequential DPO pair backward, and the gradient-accumulation `4x1` vs `1x4` contract: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md). Exact 0-ULP split-vs-contiguous `--resume` with WSP patch provenance checks, PEFT warm-start via `--init-adapter`, and streaming checkpoint writes with per-file atomic replacement: [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md).
 
 ## Sampling (`reference::random`, `reference::sort` ↔ `random.metal`, `sort.metal`; `rustymetal::random`)
 
-Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `argsort`, `cumsum`, `top_k`/`top_p` nucleus filtering, the extended `llama.cpp`-order stateful sampler chain (penalties, DRY, Mirostat v2, `top_n_sigma`, `typical_p`, `min_p`, XTC), and sign-preserving byte-level Grammar PDA logit masking + Rank 8 forced-token batched fast-forward (`response_format`, JSON Schema, GBNF `grammar`): [fp-contract/sampling.md](fp-contract/sampling.md), [FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md), and [FP_CONTRACT_GRAMMAR_MASK.md](FP_CONTRACT_GRAMMAR_MASK.md). `rustymetal bench --eval` gate determinism and `rustymetal-lb-v1` canonical hashing: [FP_CONTRACT_EVAL.md](FP_CONTRACT_EVAL.md).
+Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `argsort`, `cumsum`, `top_k`/`top_p` nucleus filtering, the extended `llama.cpp`-order stateful sampler chain (penalties, DRY, Mirostat v2, `top_n_sigma`, `typical_p`, `min_p`, XTC), and sign-preserving byte-level Grammar PDA logit masking + Rank 8 forced-token batched fast-forward (`response_format`, JSON Schema, GBNF `grammar`): [fp-contract/sampling.md](fp-contract/sampling.md), [FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md), and [FP_CONTRACT_GRAMMAR_MASK.md](FP_CONTRACT_GRAMMAR_MASK.md), including the process-wide grammar cache policy. `rustymetal bench --eval` gate determinism and `rustymetal-lb-v1` canonical hashing: [FP_CONTRACT_EVAL.md](FP_CONTRACT_EVAL.md).
 
 ## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustymetal::moe`)
 

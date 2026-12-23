@@ -72,7 +72,7 @@ every entry first) and `models` (required, non-empty).
 |---|---|---|
 | `path` | *(required)* | `.gguf` (first shard of a split file) or safetensors directory |
 | `alias` | file stem | Name used in `"model"` and `?model=` |
-| `slots`, `ctx_size`, `prefill_chunk`, `coop_prefill_chunk`, `max_tokens`, `profile` | as `serve` (`2`, `32768`, `2048`, none, `512`, `auto`) | Same as the CLI flags (`slots` is an integer; `auto` is not accepted) |
+| `slots`, `ctx_size`, `prefill_chunk`, `coop_prefill_chunk`, `max_tokens`, `profile` | as `serve` (`2`, `32768`, `2048`, none, `512`, `auto`) | Same as the CLI flags. `slots` requires an integer. See [serving profiles](SERVE_REFERENCE.md#serving-profiles) for accepted `profile` values and the process-wide grammar cache effect of `code`. |
 | `max_queue_depth` | `64` | Queued requests (generation + embed + rerank) before `429`; `0` = unbounded |
 | `weight` | `1` | Deficit weighted round-robin share (values below 1 become 1) |
 | `pinned` | `false` | Never evicted |
@@ -119,7 +119,8 @@ the other models keep serving. `POST /models/load` on an unhealthy model reloads
 
 Each coordinator cycle runs a decode pass and then a prefill pass, each choosing among models by
 deficit weighted round-robin on `weight`. In the prefill pass the chosen model runs at most one
-embedding job, one rerank job and one prefill chunk. Each model's queue holds at most
+embedding job, one rerank job and one prefill chunk. The decode pass can also piggyback
+one prefill chunk when exactly one model has decode work. Each model's queue holds at most
 `max_queue_depth` jobs (CLI `-m` models: 64); a full queue answers `429` (`rate_limit_error`, "model
 request queue is full") for that model only, with `Retry-After: 1` (OpenAI-, Anthropic- and
 Ollama-format errors alike). Too many open connections get
@@ -163,8 +164,10 @@ Resolution: the exact alias; with no model given, `default_model`, else the only
   `prompt_tokens_seconds`, `predicted_tokens_seconds`, `prompt_tokens_total`,
   `tokens_predicted_total`, `memory_bytes`, `healthy` (also labelled `state`),
   `requests_rejected_429_total`, `failures_total`, `mtp_avg_accept_len`,
-  `model_rewind_ring_hits_total`, `model_rewind_ring_misses_total`,
-  `model_rewind_ring_evictions_total`, and `model_rewind_ring_bytes`. With exactly one configured model, loaded,
+  `rewind_ring_hits_total`, `rewind_ring_misses_total`, `rewind_ring_evictions_total`,
+  `rewind_ring_bytes`, `piggyback_steps_total`, `piggyback_prefill_tokens_total`,
+  `piggyback_tile_capped_total`, `decode_stalls_gt30ms_total`, and `decode_stalls_gt50ms_total`.
+  See [counter definitions](SERVE_REFERENCE.md#prefill-and-decode-metrics). With exactly one configured model, loaded,
   the single-model unlabelled `rustymetal:` / `llamacpp:` series come first.
 
 ## Persisted KV per model

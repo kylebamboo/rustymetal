@@ -117,6 +117,13 @@ including looped passes on chunk 0), or count overflow fails closed leaving `sel
 
 ## 4. GGUF Tensor Naming & Qwen3.5 Value-Head Tiling
 
+The GGUF reader requires F32 sums and counts with one count per matrix. It rejects a
+non-finite raw count with `Error::Format` naming the entry and count index. Finite
+counts are rounded halfway away from zero and converted to `i64` with Rust's saturating
+float-to-integer cast. `Imatrix::quant_weights()` uses `1.0` for a GGUF matrix with a
+non-positive count. The [WSP verifier](FP_CONTRACT_WSP.md#125-post-edit-quantisation-verification-float-gguf-references--activation-weighted-pooled-snr-wspverify_quant)
+requires a positive count for each selected matrix.
+
 Entries are keyed by canonical llama.cpp GGUF weight names so `Imatrix::quant_weights()` matches
 `quantize_gguf` (whether the imatrix was collected from an HF safetensors directory or a GGUF file):
 

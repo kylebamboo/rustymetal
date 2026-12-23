@@ -7,6 +7,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Serving profiles `code`, `desktop`, and `team` cap cooperative prefill by decode-tile slack. `--metrics` reports piggybacked prefill and verified-token stalls. [Serving profiles](docs/SERVE_REFERENCE.md#serving-profiles)
+- Fast GGUF MoE prefill can keep expert rows in bucket order through activation and projection, then combine them in route-slot order. [Permuted MoE contract](docs/fp-contract/moe.md#fast-permuted-x_perm---a_perm---y_perm---inv_perm-combine-t1-only)
+- LoRA trainer checkpoints record the WSP patch digest and verify it before resume. [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md)
 - WSP AlphaEdit and covariance caches. `wsp build-cov` produces a reusable `.cov` file for `edit --load-cov`, `unlearn`, and `implant`. `wsp probe-depth` reports per-layer log-probability differences. Low-rank edits use `edits.json` v3, and `apply-edits` accepts v2 and v3. [WSP CLI](docs/CLI_WSP.md#6-covariance-backed-edits-and-probes)
 - `wsp verify-quant` accepts float GGUF references and Inkling 2 safetensors key aliases. Supply `--imatrix` to report pooled activation-weighted Edit-Delta SNR in dB and apply an inclusive `--min-act-snr-db` threshold (default 18 dB). [WSP CLI](docs/CLI_WSP.md#4-cli-rustymetal-wsp-verify-quant)
 - Fast dense GGUF prefill fuses SwiGLU or GeGLU at 32 or more rows on supported Metal devices. The fused kernel applies the activation to f32 gate and up sums before narrowing the final result. [GGUF contract](docs/fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill)
@@ -37,6 +40,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- `wsp verify-quant` reads selected tensors from their owning GGUF shards, flags NaN p05 as a failed gate, and rejects non-finite pooled powers with imatrix weighting. The GGUF imatrix reader rejects non-finite counts before integer conversion. [WSP CLI](docs/CLI_WSP.md#4-cli-rustymetal-wsp-verify-quant)
 - Fast dense GGUF `mm64` uses a 32-wide K tile, 128 threads, and 10 KiB of static threadgroup memory. [GGUF contract](docs/fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill)
 - Architecture policy makes imports from lower layers into HTTP serving (M7) and CLI binaries (M8) hard violations. [Developer rules](docs/developing.md#engineering-rules)
 - Fast split-K MLA decode accumulates NaN flags without a per-key branch in both the vector and scalar paths (`63a82d7a`). Regression cases cover RoPE-tail NaNs followed by finite keys and canonical F16 and BF16 output NaNs in both paths. [MLA attention contract](docs/fp-contract/attention.md#multi-head-latent-attention-mla)

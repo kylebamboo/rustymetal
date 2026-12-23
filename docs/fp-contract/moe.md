@@ -206,14 +206,18 @@ leaving `ExecMode::Exact` (`T2`), `moe_bucket` / `moe_bucket_sram` scratch layou
   `Gemma4MoeBranch` (`run_gemma4_moe_mode` / `run_gemma4_moe_and_post_ffn_norms`) when all of:
   `mm == Fast && mm_down == Fast`, `Device::Gpu`, `fast_fusion_enabled()`, `simdgroup_f16_f32`,
   `!reap_collect::is_active()`, `!sigmoid_pre_input`, all three projections are `Experts::Gguf`
-  with T1-supported formats (`gate`/`up` matching via `fusable_experts`, `D % 32 == 0`,
-  `I > 0 && I % 16 == 0`), `M >= 16` (`FAST_MOE_PERM_MIN_TOKENS = 16`),
+  with T1-supported formats (`gate` and `up` must match in format, shape and expert stride,
+  `D > 0 && D % 32 == 0`, `I > 0 && I % 16 == 0`), `M >= 16` (`FAST_MOE_PERM_MIN_TOKENS = 16`),
   `use_fast_bucketed_moe(rows, E)`, `rows > E * 4`, and
   `ceil(rows / 16) + E + 1 <= 65535`. Mistral Small 4 (`mm_down == Exact`), REAP collection,
   Llama 4 (`sigmoid_pre_input`), decode/small-batch (`M < 16` or `rows <= E * 4`), CPU execution
   (`Error::Unsupported("FastMoePermGguf is GPU-only (ExecMode::Fast)")`), and autodiff
   (`Error::Unsupported("autodiff requires ExecMode::Exact (T2)")`) never enter or are refused
-  fail-closed.
+  fail-closed. The GPU dimensions and expert-stride spans must fit the dispatch index
+  bounds, and scratch buffer size multiplication must fit `usize`. The weighted combine
+  takes route weights in the activation dtype and optional GPU F32 down scales of shape
+  `[E]`. The sigmoid combine additionally requires `1 <= top_k <= 16`, `E <= 512`, and
+  logits in F32 or the activation dtype.
 - **T2 scratch safety:** Uses the unmodified `bm = 16` `moe_bucket` / `moe_bucket_sram` scratch
   (`cnt = order + R`, preserving T2 `gather_matmul_dw`). `t1_moe_perm_gather_<dt>` gathers
   `H [T, D]` once into bucket-contiguous `half` `X_perm [R, D]` and writes `inv_perm[order[p]] = p`
@@ -221,13 +225,14 @@ leaving `ExecMode::Exact` (`T2`), `moe_bucket` / `moe_bucket_sram` scratch layou
 - **Contiguous GEMM & coalesced combine boundary:**
   - `t1_moe_gguf_mm16_act_perm_<fmt>` (`BM = 16, BN = 32, BK = 32, NSG = 4`, `6,400 B` static SRAM
     = 4 TGs/CU) reads contiguous `half4` rows from `X_perm[start..start+len, :]`, applies the same
-    unrounded `f32` SwiGLU (`aux == 0`) or GeGLU (`aux != 0`) as `t1_moe_gguf_mm16_act`, and stores
-    contiguous `half4` (or scalar `half` when `I % 4 != 0`) into `A_perm [R, I]`.
+    SwiGLU (`aux == 0`) or GeGLU (`aux != 0`) as `t1_moe_gguf_mm16_act` to the unrounded
+    `f32` gate sum, multiplies by the unrounded `f32` up sum, and narrows once to `half` in
+    `A_perm [R, I]`. Eligible layer calls use the contiguous `half4` store.
   - `t1_moe_gguf_mm16_perm_<fmt>_<dt>` (`BM = 16, BN = 64, BK = 32, NSG = 4`, `6,400 B` static SRAM
     = 4 TGs/CU) reads contiguous `half4` rows from `A_perm[start..start+len, :]` on both the
     `len < 4` zero-barrier register-dot path and the `4 <= len <= 16` MMA path, and writes
-    contiguous `vec<T, 4>` (`D % 4 == 0`) or scalar `t1_from_f32<T>` into `Y_perm [R, D]`
-    (reusing `X_perm`'s transient buffer after the encoder's buffer barrier).
+    `T` into `Y_perm [R, D]`, reusing `X_perm`'s transient buffer after the encoder's buffer
+    barrier. Eligible layer calls use the contiguous `vec<T, 4>` store.
   - `t1_moe_combine_perm_<dt>` (weighted + optional Gemma 4 `down_exps_scale` + optional `+ sh` /
     `+ res`) and `t1_moe_combine_perm_sigmoid_<lt>_<dt>` (v3 sigmoid weights-in-registers +
     optional `+ sh` / `+ res`) gather `p = inv_perm[row * top_k + j]` in ascending slot order

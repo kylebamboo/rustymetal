@@ -26,6 +26,14 @@ path requires `rows < 32`, `K % 32 == 0`, `aux <= 1`, unit activation column str
 activation offset divisible by four elements. Token and slot strides must each be divisible
 by four elements when their respective axis has more than one entry.
 
+Eligible Fast GGUF MoE prefill uses `Prim::FastMoePermGguf` in the single-slot and
+batched model paths. It stages the routed inputs in bucket order, applies GeGLU to the
+F32 gate sum, multiplies by the F32 up sum and stores the activation once in half.
+The weighted combine multiplies the route weight by `down_exps_scale[e]` in F32 before
+its FMA and passes the combined result to `post_ffw_norm_2`. The permuted path uses
+the usual post-FFN norms on the resulting branch output.
+[Permuted MoE contract](fp-contract/moe.md#fast-permuted-x_perm---a_perm---y_perm---inv_perm-combine-t1-only)
+
 Other Gemma 4 Fast kernels include `Prim::FastMoeRouteSoftmax` (`msl/fast/moe_route_t1.metal`, 1 SG/row,
 `E <= 512, top_k <= 16`, `precise::exp`, `t1_route_desc_key`, ascending IDs, exact RNE store),
 `Prim::FastMoeCombineRmsNorm` (folds `down_exps_scale`, `combine` and `post_ffw_norm_2`; `e >= E` yields a canonical

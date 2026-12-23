@@ -252,6 +252,14 @@ the Fast tiled kernels as well as the decode schedules.
   cold-ring F32 time was 543.7 µs (764 GB/s) versus 593.6 µs (700 GB/s) for `(2, 2)`, with identical
   output bits. BF16 time was 539.4 µs (770 GB/s). [Q4_0 layout and unpacking](QUANT_LAYOUT.md)
 
+## Permuted Fast GGUF MoE prefill
+
+`Prim::FastMoePermGguf` shows up as `t1_moe_perm_gguf` in kernel profiles. The activation
+and down-projection tiles each use 6,400 B of static threadgroup memory with `BM = 16`,
+`BK = 32`, and 128 threads. They consume contiguous bucket rows, and the down
+projection reuses the gather buffer after a barrier. `spillcheck --include-gemm` includes
+the permuted kernel family. [Dispatch and rounding](fp-contract/moe.md#fast-permuted-x_perm---a_perm---y_perm---inv_perm-combine-t1-only)
+
 ## Qwen4 prefill (Qwen3.5-35B-A3B-style hybrid), December 2026
 
 The matrix's Qwen4 prefill cell (703 tok/s at 512, ratio 0.43) was not a kernel problem on its first run: that
