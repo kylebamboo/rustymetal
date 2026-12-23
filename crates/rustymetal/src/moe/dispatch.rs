@@ -354,10 +354,9 @@ pub(crate) fn encode_gpu(
                 return Ok(1);
             }
             // bucket the rows by expert (deterministic counting sort), then one tile per
-            // (expert, up to TILE_M rows) and TILE_N columns
-            // few rows per expert (prefill of a many-expert layer: T * k / E): 32-row tiles
-            let small = rows <= e * GATHER_SMALL_ROWS_PER_EXPERT;
-            let bm = if small { MatmulParams::SMALL_TILE_M } else { MatmulParams::TILE_M };
+            // (expert, up to bm rows) and TILE_N columns
+            let bm = super::moe_bucket_tile_m(prim, rows, e, k, ctx.caps.simdgroup_f16_f32);
+            let small = bm != MatmulParams::TILE_M;
             let max_items = rows.div_ceil(bm) + e + 1;
             if max_items > 65535 {
                 return Err(Error::Unsupported(format!("gather_matmul over {rows} rows and {e} experts: too many tiles")));
@@ -378,9 +377,12 @@ pub(crate) fn encode_gpu(
                 MoeBucket::None => return Err(Error::Internal("bucketed gather_matmul without moe_bucket scratch".into())),
             };
             if super::fast_dispatch::try_encode_bucketed(
-                ctx, enc, prim, node, inputs, ins, out, sc, ind_off, gx, &mut p, n, max_items, small,
+                ctx, enc, prim, node, inputs, ins, out, sc, ind_off, gx, &mut p, n, max_items, bm,
             )? {
                 return Ok(built + 1);
+            }
+            if bm == MatmulParams::T1_MOE_MM16_BM {
+                return Err(Error::Internal("T2 MoE fallback received bm=16 bucket".into()));
             }
             match prim {
                 Prim::GatherQMatmul { group, bits } => {

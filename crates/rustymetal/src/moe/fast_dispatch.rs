@@ -38,7 +38,7 @@ fn dispatch_bucketed(
 
 /// Try to encode a bucketed T1 MoE matmul (`Prim::FastGatherMatmul` or `Prim::FastGatherGgufMatmul`)
 /// using coalesced bucketed QMV (`t1_moe_gguf_bucket_qmv_*`) or hardware `simdgroup_matrix`
-/// (`256` threads `64x64` `mm64` or `128` threads `32x64` `mm32`, `8x8`-unioned SRAM).
+/// (`128T` `16x64` `mm16`, `128T` `32x64` `mm32`, or `256T` `64x64` `mm64`).
 /// Returns `Ok(true)` if encoded, or `Ok(false)` to fall back to the T2 bucketed kernel.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_encode_bucketed(
@@ -55,20 +55,11 @@ pub(super) fn try_encode_bucketed(
     p: &mut GatherParams,
     n: usize,
     max_items: usize,
-    small: bool,
+    bm: usize,
 ) -> Result<bool> {
     if p.k == 0 {
         return Ok(false);
     }
-    let (variant, mm_bn, tg_threads) = if small {
-        ("mm32", kernels::MatmulParams::SMALL_TILE_N, 128usize)
-    } else {
-        (
-            "mm64",
-            kernels::MatmulParams::T1_MM64_BN,
-            kernels::MatmulParams::T1_MM64_THREADS,
-        )
-    };
     match prim {
         Prim::FastGatherGgufMatmul(fmt) if supports_t1_fused_gguf(fmt) => {
             let rows = (p.t as usize) * (p.kk as usize);
@@ -91,6 +82,11 @@ pub(super) fn try_encode_bucketed(
             if !ctx.caps.simdgroup_f16_f32 {
                 return Ok(false);
             }
+            let (variant, mm_bn, tg_threads) = match bm {
+                MatmulParams::T1_MOE_MM16_BM => ("mm16", MatmulParams::T1_MOE_MM16_BN, 128usize),
+                MatmulParams::SMALL_TILE_M => ("mm32", MatmulParams::SMALL_TILE_N, 128usize),
+                _ => ("mm64", MatmulParams::T1_MM64_BN, MatmulParams::T1_MM64_THREADS),
+            };
             let kname = format!("t1_moe_gguf_{variant}_{}_{}", fmt.name(), node.dtype().name());
             enc.set_pipeline(&*ctx.pipeline(&kname)?);
             enc.set_buffer(0, ins[0].buffer(), 0);
@@ -104,6 +100,11 @@ pub(super) fn try_encode_bucketed(
             Ok(true)
         }
         Prim::FastGatherMatmul if ctx.caps.simdgroup_f16_f32 => {
+            let (variant, mm_bn, tg_threads) = if bm != MatmulParams::TILE_M {
+                ("mm32", MatmulParams::SMALL_TILE_N, 128usize)
+            } else {
+                ("mm64", MatmulParams::T1_MM64_BN, MatmulParams::T1_MM64_THREADS)
+            };
             let w = &inputs[2];
             let ws = w.strides();
             (p.w_es, p.w_ns, p.w_ks, p.w_off) = (ws[0] as i64, ws[1] as i64, ws[2] as i64, w.offset() as i64);
@@ -284,9 +285,9 @@ pub(super) fn try_encode_qmv(
     Ok(true)
 }
 
-/// Resolve or build the `SMALL_TILE_M` `moe_bucket` scratch for bucketed QMV kernels.
+/// Resolve or build the `bm`-row `moe_bucket` scratch for bucketed T1 kernels.
 #[allow(clippy::too_many_arguments)]
-fn resolve_small_bucket<'a>(
+fn resolve_bucket<'a>(
     ctx: &kernels::Context,
     enc: &crate::eval::NodeEncoder<'_>,
     idx_buf: &Storage,
@@ -294,9 +295,9 @@ fn resolve_small_bucket<'a>(
     p: &mut GatherParams,
     rows: usize,
     e: usize,
+    bm: usize,
     what: &str,
 ) -> Result<(&'a Storage, usize, [u32; 4], usize, usize)> {
-    let bm = MatmulParams::SMALL_TILE_M;
     let max_items = rows.div_ceil(bm) + e + 1;
     if max_items > 65535 {
         return Err(Error::Unsupported(format!("{what} over {rows} rows and {e} experts: too many tiles")));
@@ -321,8 +322,9 @@ fn resolve_small_bucket<'a>(
     Ok((sc, ind_off, gx, max_items, built))
 }
 
-/// Encode `Prim::FastGatherGgufAct { fmt, is_geglu }` using either indirect-dispatched bucketed
-/// `t1_moe_gguf_bucket_qmv_act` (`rows >= 32`) or unbucketed `t1_moe_gguf_qmv_act` (`rows < 32`).
+/// Encode `Prim::FastGatherGgufAct { fmt, is_geglu }` using indirect-dispatched `t1_moe_gguf_mm16_act`
+/// (`rows > E * 4 && simdgroup_f16_f32`), `t1_moe_gguf_bucket_qmv_act` (bucketed sparse), or
+/// unbucketed `t1_moe_gguf_qmv_act` (`rows < 32`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_encode_act(
     ctx: &kernels::Context,
@@ -340,13 +342,45 @@ pub(super) fn try_encode_act(
     e: usize,
     rows: usize,
 ) -> Result<Option<usize>> {
-    if !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
+    if k == 0 || !supports_t1_fused_gguf(fmt) || !k.is_multiple_of(32) {
         return Ok(None);
     }
     p.aux = u32::from(is_geglu);
     if super::use_fast_bucketed_moe(rows, e) {
-        let (sc, ind_off, gx, max_items, built) =
-            resolve_small_bucket(ctx, enc, &ins[1], bucket, p, rows, e, "gather_gguf_act")?;
+        let (sc, ind_off, gx, max_items, built) = resolve_bucket(
+            ctx,
+            enc,
+            &ins[1],
+            bucket,
+            p,
+            rows,
+            e,
+            MatmulParams::T1_MOE_MM16_BM,
+            "gather_gguf_act",
+        )?;
+        if rows > e.saturating_mul(super::FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT)
+            && ctx.caps.simdgroup_f16_f32
+        {
+            let kname = format!("t1_moe_gguf_mm16_act_{}_{}", fmt.name(), dt.name());
+            enc.set_pipeline(&*ctx.pipeline(&kname)?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            for (slot, j) in [(1, 2), (2, 3), (3, 4), (4, 5)] {
+                enc.set_buffer(slot, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+            }
+            enc.set_buffer(5, out.buffer(), 0);
+            enc.set_bytes(6, &p.to_bytes());
+            enc.set_buffer(7, sc.buffer(), 0);
+            dispatch_bucketed(
+                enc,
+                sc,
+                ind_off,
+                gx,
+                n.div_ceil(MatmulParams::T1_MOE_MM16_ACT_BN),
+                max_items,
+                128,
+            );
+            return Ok(Some(built + 1));
+        }
         let kname = format!("t1_moe_gguf_bucket_qmv_act_{}_{}", fmt.name(), dt.name());
         enc.set_pipeline(&*ctx.pipeline(&kname)?);
         enc.set_buffer(0, ins[0].buffer(), 0);
@@ -436,8 +470,17 @@ pub(super) fn encode_oai(
     let gb_off = inputs[6].offset() * inputs[6].dtype().size();
     let ub_off = inputs[7].offset() * inputs[7].dtype().size();
     if super::use_fast_bucketed_moe(rows, e) {
-        let (sc, ind_off, gx, max_items, built) =
-            resolve_small_bucket(ctx, enc, &ins[1], bucket, p, rows, e, "gather_gguf_swiglu_oai")?;
+        let (sc, ind_off, gx, max_items, built) = resolve_bucket(
+            ctx,
+            enc,
+            &ins[1],
+            bucket,
+            p,
+            rows,
+            e,
+            MatmulParams::SMALL_TILE_M,
+            "gather_gguf_swiglu_oai",
+        )?;
         let kname = format!("t1_moe_gguf_bucket_qmv_act_{}_{}", fmt.name(), dt.name());
         enc.set_pipeline(&*ctx.pipeline(&kname)?);
         enc.set_buffer(0, ins[0].buffer(), 0);
@@ -491,8 +534,17 @@ pub(super) fn encode_qmv_bias(
     p.aux = 1;
     let b_off = inputs[4].offset() * inputs[4].dtype().size();
     if super::use_fast_bucketed_moe(rows, e) {
-        let (sc, ind_off, gx, max_items, built) =
-            resolve_small_bucket(ctx, enc, &ins[1], bucket, p, rows, e, "gather_gguf_matmul_bias")?;
+        let (sc, ind_off, gx, max_items, built) = resolve_bucket(
+            ctx,
+            enc,
+            &ins[1],
+            bucket,
+            p,
+            rows,
+            e,
+            MatmulParams::SMALL_TILE_M,
+            "gather_gguf_matmul_bias",
+        )?;
         let kname = format!("t1_moe_gguf_bucket_qmv_{}_{}", fmt.name(), dt.name());
         enc.set_pipeline(&*ctx.pipeline(&kname)?);
         enc.set_buffer(0, ins[0].buffer(), 0);

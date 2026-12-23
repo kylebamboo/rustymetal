@@ -95,21 +95,47 @@ fn shared_moe_bucket_runs_once_per_layer() -> Result<()> {
     Ok(())
 }
 
-/// Locks `t1_moe_gguf_mm32` (`bm == SMALL_TILE_M == 32`, `rows <= E * 256`) vs `t1_moe_gguf_mm64`
-/// (`bm == TILE_M == 64`, `rows > E * 256`) bucketed tile selection for the ordinary (`K = 512`)
-/// and odd-`K` (`K in {32, 96, 160, 224}`) shapes exercised in `tests/fast_t1_deq_tiles.rs`.
+/// Fused T1 `mm16_act` (`gate+up+SwiGLU`) + `mm16` (`down`) on the same `idx` (LFM2 `E=32, top_k=4`,
+/// `rows/E = 16 <= 64`) share one `bm = 16` `moe_bucket`: 1 `moe_bucket` + 1 `mm16_act` + 1 `mm16` = 3 dispatches.
+#[test]
+fn shared_moe_bucket_mm16_act_and_down_runs_in_three_dispatches() -> Result<()> {
+    let (e, d, im, t, sp) = (32usize, 128usize, 96usize, 128usize, 4usize);
+    let xp = Array::from_slice(&vec![0.25f32; t * sp * d], &[t, sp, d], Device::Gpu)?;
+    let idx: Vec<u32> = (0..t * sp).map(|i| ((i * 7 + 1) % e) as u32).collect();
+    let ixp = Array::from_indices(&idx, &[t, sp], Device::Gpu)?;
+    let mk = |n: usize, k: usize| -> Result<GgufWeight> {
+        let raw = vec![0u8; e * n * (k / GgufFormat::Q4_0.block_elems()) * GgufFormat::Q4_0.block_bytes()];
+        GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[e, n, k], Device::Gpu)
+    };
+    let (wg, wu, wd) = (mk(im, d)?, mk(im, d)?, mk(d, im)?);
+    crate::eval(&[&xp, &ixp])?;
+    let act = xp.try_fast_gather_gguf_swiglu(&ixp, &wg, &wu)?;
+    let y = act.try_fast_gather_gguf_matmul(&ixp, &wd)?;
+    let d0 = crate::eval::LOCAL_COUNTS.with(|c| c.get().0);
+    crate::eval_with(&[&y], crate::EvalOptions { fuse: false })?;
+    let used = crate::eval::LOCAL_COUNTS.with(|c| c.get().0) - d0;
+    assert_eq!(used, 3, "mm16_act + mm16 down on one idx must share 1 moe_bucket (got {used})");
+    Ok(())
+}
+
+/// Locks `t1_moe_gguf_mm16` (`bm == T1_MOE_MM16_BM == 16`, `rows <= E * 64`), `t1_moe_gguf_mm32`
+/// (`bm == SMALL_TILE_M == 32`, `E * 64 < rows <= E * 256`), and `t1_moe_gguf_mm64`
+/// (`bm == TILE_M == 64`, `rows > E * 256`) bucketed tile selection, plus `FastGatherGgufAct`
+/// (`bm == 16`, `gx = [ceil(N/8), ceil(K/8), ceil(N/32), ceil(K/64)]`, lifted above `E * 4`).
 #[test]
 fn t1_moe_gguf_mm_tile_selection_matches_rows_per_expert_threshold() -> Result<()> {
     let cases: &[(GgufFormat, usize, usize, usize, usize, usize)] = &[
-        // Ordinary K = 512, E = 2: rows=48 -> mm32 (bm=32), rows=520 > 512 -> mm64 (bm=64)
-        (GgufFormat::Q5K, 2, 71, 512, 48, MatmulParams::SMALL_TILE_M),
+        // Ordinary K = 512, E = 2: rows=48 -> mm16 (<= E*64=128), rows=200 -> mm32 (<= E*256=512), rows=520 -> mm64
+        (GgufFormat::Q5K, 2, 71, 512, 48, MatmulParams::T1_MOE_MM16_BM),
+        (GgufFormat::Q5K, 2, 71, 512, 200, MatmulParams::SMALL_TILE_M),
         (GgufFormat::Q5K, 2, 71, 512, 520, MatmulParams::TILE_M),
         (GgufFormat::NVFP4, 2, 71, 512, 520, MatmulParams::TILE_M),
         (GgufFormat::Q2_0, 2, 71, 512, 520, MatmulParams::TILE_M),
-        // Odd-K (K % 64 == 32), E = 3: rows=48 -> mm32 (bm=32), rows=770 > 768 -> mm64 (bm=64)
-        (GgufFormat::Q8_0, 3, 35, 32, 48, MatmulParams::SMALL_TILE_M),
+        // Odd-K (K % 64 == 32), E = 3: rows=48 -> mm16 (<= E*64=192), rows=200 -> mm32 (<= E*256=768), rows=770 -> mm64
+        (GgufFormat::Q8_0, 3, 35, 32, 48, MatmulParams::T1_MOE_MM16_BM),
+        (GgufFormat::Q8_0, 3, 35, 32, 200, MatmulParams::SMALL_TILE_M),
         (GgufFormat::Q8_0, 3, 35, 32, 770, MatmulParams::TILE_M),
-        (GgufFormat::Q4_0, 3, 35, 96, 48, MatmulParams::SMALL_TILE_M),
+        (GgufFormat::Q4_0, 3, 35, 96, 48, MatmulParams::T1_MOE_MM16_BM),
         (GgufFormat::Q4_0, 3, 35, 96, 770, MatmulParams::TILE_M),
         (GgufFormat::MXFP4, 3, 35, 160, 770, MatmulParams::TILE_M),
         (GgufFormat::MXFP4, 3, 35, 224, 770, MatmulParams::TILE_M),
@@ -129,7 +155,46 @@ fn t1_moe_gguf_mm_tile_selection_matches_rows_per_expert_threshold() -> Result<(
         assert_eq!(spec.bm, want_bm, "fmt={fmt:?} E={e} N={n} K={k} rows={rows}");
         assert!(
             rows > e * FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT,
-            "must select mm32/mm64, not bucket_qmv"
+            "must select mm16/mm32/mm64, not bucket_qmv"
+        );
+        // Without simdgroup_f16_f32 and rows > E*4, FastGatherGgufMatmul falls back to T2 (bm=32|64, never 16).
+        let Some(no_sg) = bucket_spec(prim, &y, &inputs, false)? else {
+            return Err(Error::Internal("expected T2 fallback bucket spec".into()));
+        };
+        let want_t2 = if rows <= e * GATHER_SMALL_ROWS_PER_EXPERT {
+            MatmulParams::SMALL_TILE_M
+        } else {
+            MatmulParams::TILE_M
+        };
+        assert_eq!(no_sg.bm, want_t2, "no-simdgroup fallback must not emit bm=16");
+    }
+
+    // Lock FastGatherGgufAct (SwiGLU & GeGLU): lifted above E*4, bm == 16, gx == [ceil(N/8), ceil(K/8), ceil(N/32), ceil(K/64)].
+    let (e, n, k, rows) = (32usize, 1792usize, 2048usize, 2048usize); // LFM2-8B-A1B pp512 (rows/E = 64)
+    let x = Array::from_slice(&vec![0.0f32; rows * k], &[512, 4, k], Device::Cpu)?;
+    let idx = Array::from_indices(&vec![0u32; rows], &[512, 4], Device::Cpu)?;
+    let raw = vec![0u8; e * n * (k / GgufFormat::Q4_0.block_elems()) * GgufFormat::Q4_0.block_bytes()];
+    let wg = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[e, n, k], Device::Cpu)?;
+    for (is_geglu, act) in [
+        (false, x.try_fast_gather_gguf_swiglu(&idx, &wg, &wg)?),
+        (true, x.try_gather_gguf_geglu(&idx, &wg, &wg, crate::MatmulImpl::Fast)?),
+    ] {
+        let Some((prim, inputs)) = act.pending() else {
+            return Err(Error::Internal("expected pending FastGatherGgufAct".into()));
+        };
+        assert_eq!(prim, Prim::FastGatherGgufAct { fmt: GgufFormat::Q4_0, is_geglu });
+        let Some(spec) = bucket_spec(prim, &act, &inputs, true)? else {
+            return Err(Error::Internal("expected bucketed FastGatherGgufAct".into()));
+        };
+        assert_eq!(spec.bm, MatmulParams::T1_MOE_MM16_BM);
+        assert_eq!(
+            spec.gx,
+            [
+                n.div_ceil(8) as u32,
+                k.div_ceil(8) as u32,
+                n.div_ceil(32) as u32,
+                k.div_ceil(64) as u32,
+            ]
         );
     }
     Ok(())
