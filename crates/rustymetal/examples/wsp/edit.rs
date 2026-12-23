@@ -173,6 +173,12 @@ pub fn run(args: &EditArgs) -> Result<()> {
     }
     if let Some(sp) = args.session_state.as_deref() {
         rustymetal::wsp::check_write_destination(sp, &active_inputs)?;
+        if std::fs::symlink_metadata(&out_path).is_ok_and(|md| md.file_type().is_symlink()) {
+            return Err(Error::InvalidArgument(format!(
+                "refusing to write WSP state/cov to symlink or non-regular path: {}",
+                out_path.display()
+            )));
+        }
         if model.w0_identity().is_none() {
             return Err(Error::Unsupported(rustymetal::wsp::MISSING_W0_IDENTITY_ERR.into()));
         }

@@ -518,6 +518,12 @@ fn parse_edit(args: &[String]) -> EditArgs {
                 other => die_usage(&other.to_string()),
             }
         }
+        if std::fs::symlink_metadata(&out_edits).is_ok_and(|md| md.file_type().is_symlink()) {
+            die_usage(&format!(
+                "refusing to write WSP state/cov to symlink or non-regular path: {}",
+                out_edits.display()
+            ));
+        }
     }
     if wsp_patch.is_some()
         && let Err(e) = check_wsp_patch_model_path(&model)
