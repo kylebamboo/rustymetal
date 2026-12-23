@@ -38,8 +38,11 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
                 reference::ops::mul(self.lr, mults[k])
             };
      ```
-   - If any `lr_k` overflows `f32` (`!lr_k.is_finite()`), `AdamW::step` fails closed with
-     `Error::InvalidArgument` **before** incrementing `self.t` or mutating `m, v`.
+   - Both when `lr_mults` is `None` and when it is `Some`, `AdamW::step` refuses
+     `!self.lr.is_finite()` (`Error::InvalidArgument`) before any product, and when `lr_mults` is
+     `Some` also refuses any `f32` overflow (`!lr_k.is_finite()`) after each product — both
+     **before** incrementing `self.t` or mutating `m, v`. (`AdamW::new` does not check finiteness
+     at construction; refusal happens in `AdamW::step`.)
    - `lr_k` is uploaded as `Array::scalar(lr_k, p.device())` in `p_new = sub(p32, mul(upd, lr_k))`.
      At `ratio == 1.0_f32`, zero graph nodes or scalar bits change, preserving **0-ULP bit-identity**
      with plain `AdamW`.
@@ -64,12 +67,13 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
                 reference::ops::mul(self.weight_decay, mults[k])
             };
      ```
-     When `wd_mults` is `Some`, this fold refuses `!self.weight_decay.is_finite()` before any
-     product and refuses `!wd_k.is_finite()` after each product (`Error::InvalidArgument`), both
-     before `self.t` increments or `m` / `v` change. When `wd_mults` is `None`, every `wd_k` is
-     `self.weight_decay` and this fold does not add a finite check (`AdamW::new` does not either).
-     `FullTrainer`, `LoraTrainer`, and `DpoTrainer` always install `wd_mults`, so their steps take
-     the checked path.
+     Both when `wd_mults` is `None` and when it is `Some`, `AdamW::step` refuses
+     `!self.weight_decay.is_finite()` before any product, and when `wd_mults` is `Some` also
+     refuses `!wd_k.is_finite()` after each product (`Error::InvalidArgument`), both **before**
+     `self.t` increments or `m` / `v` change. (`AdamW::new` does not check finiteness at
+     construction; refusal happens in `AdamW::step`.) `FullTrainer`, `LoraTrainer`, and
+     `DpoTrainer` always install `wd_mults` and may leave `lr_mults` as `None` or `Some`; every
+     path enforces finite `lr` and `weight_decay` before mutating optimizer state.
    - When `wd_k == 0.0_f32` and `grad == 0.0_f32`, parameter `k` receives exact `0.0` decay and stays
      **0-ULP bit-exact** across optimizer steps.
    - Default trainer wiring:
