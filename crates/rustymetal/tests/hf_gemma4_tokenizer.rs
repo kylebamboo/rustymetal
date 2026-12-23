@@ -595,7 +595,10 @@ fn hf_gemma4_from_file_loads_chat_meta_and_post_processor() {
 
 #[test]
 fn hf_gemma4_disk_smoke_if_present() {
-    let path = Path::new("/Users/kylebamboo/models/hf/gemma-4-26B-A4B-it/tokenizer.json");
+    let Ok(raw) = std::env::var("RUSTYMETAL_GEMMA4_TOKENIZER") else {
+        return;
+    };
+    let path = Path::new(&raw);
     if !path.exists() {
         return;
     }

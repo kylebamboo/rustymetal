@@ -320,9 +320,30 @@ fn non_tty_without_yes_refuses_and_share_allowlist_enforced() {
     assert_eq!(args[0], "-q");
     assert!(args.contains(&"POST".to_string()));
     assert!(args.contains(&DEFAULT_SHARE_URL.to_string()));
+    assert!(args.windows(2).any(|w| w == ["--max-filesize", "65536"]));
+    assert!(args.windows(2).any(|w| w[0] == "--user-agent" && w[1].starts_with("rustymetal/")));
 
     let bad = bench_share::build_share_curl_args("https://evil.example/api/v1/leaderboard");
     assert!(matches!(bad, Err(ShareError::Usage(_))));
+
+    // Firewall / proxy / TLS / HTTP error guidance messages
+    let dns = bench_share::classify_curl_share_error(Some(6), "curl: (6) Could not resolve host");
+    assert!(dns.contains("firewall") && dns.contains("--dry-run"), "{dns}");
+    let blocked = bench_share::classify_curl_share_error(Some(7), "curl: (7) Failed to connect");
+    assert!(blocked.contains("Little Snitch") && blocked.contains("unaffected"), "{blocked}");
+    let timeout = bench_share::classify_curl_share_error(Some(28), "curl: (28) Operation timed out");
+    assert!(timeout.contains("timed out") && timeout.contains("firewall"), "{timeout}");
+    let tls = bench_share::classify_curl_share_error(Some(60), "curl: (60) SSL certificate problem");
+    assert!(tls.contains("TLS verification") && tls.contains("will not bypass"), "{tls}");
+
+    assert!(bench_share::format_share_http_error(403, "Forbidden").contains("403"));
+    assert!(bench_share::format_share_http_error(429, "rate_limited").contains("rate limit"));
+    assert!(bench_share::format_share_http_error(503, "unavailable").contains("temporarily unavailable"));
+
+    // Leading-dash model_name refused client-side (parity with server)
+    let mut dash_sub = make_valid_submission();
+    dash_sub.model.model_name = "-bad-model".into();
+    assert!(bench_share::check_submission_pii(&dash_sub).is_err());
 }
 
 // ---------------------------------------------------------------------------------------

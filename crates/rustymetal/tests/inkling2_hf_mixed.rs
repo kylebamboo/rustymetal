@@ -708,10 +708,15 @@ fn inkling2_hf_detaches_mapped_windows_and_releases_quant_pages() {
 #[test]
 #[ignore = "requires local HF Inkling-2-Mini checkpoint (RUSTYMETAL_INKLING2_HF_DIR)"]
 fn real_inkling2_hf_tokenizer_and_ple_only_smoke() {
-    let dir = PathBuf::from(
-        std::env::var("RUSTYMETAL_INKLING2_HF_DIR")
-            .unwrap_or_else(|_| "/Users/kylebamboo/models/hf/Inkling-2-Mini".into()),
-    );
+    let dir = match std::env::var("RUSTYMETAL_INKLING2_HF_DIR") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => {
+            let Ok(home) = std::env::var("HOME") else {
+                return;
+            };
+            PathBuf::from(home).join("models/hf/Inkling-2-Mini")
+        }
+    };
     assert!(dir.is_dir(), "missing {}", dir.display());
     let hash = rustymetal::hf_to_gguf::dir_pre_tokenizer_hash(&dir).unwrap();
     assert_eq!(hash.len(), 64);
