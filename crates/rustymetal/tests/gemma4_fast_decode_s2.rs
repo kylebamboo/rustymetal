@@ -111,7 +111,7 @@ fn write_gemma4_2layer_s2_gguf(path: &Path) {
         ("general.architecture".into(), Value::String(arch.into())),
         ("general.name".into(), Value::String("synth-gemma4-s2-2l".into())),
         (k("block_count"), Value::U32(2)),
-        (k("context_length"), Value::U32(256)),
+        (k("context_length"), Value::U32(1024)),
         (k("embedding_length"), Value::U32(d as u32)),
         (k("feed_forward_length"), Value::U32(im as u32)),
         (k("attention.head_count"), Value::U32(h as u32)),
@@ -303,7 +303,7 @@ fn fast_gemma4_post_ffn_norms_parity_modes_determinism_and_fallbacks() {
             let w2 = arr(&mk_pos(d, d, 307, 1.5, 2.0).into_iter().map(|v| v + 0.8).collect::<Vec<_>>(), &[d], wdt);
             let wn = arr(&mk_pos(d, d, 313, 1.2, 2.0).into_iter().map(|v| v + 0.9).collect::<Vec<_>>(), &[d], wdt);
 
-            for rows in [1usize, 5, 16] {
+            for rows in [1usize, 5, 16, 512] {
                 let yd1 = arr(&mk_pos(rows * d, d, 11 + rows as u64, 5.0, 10.0), &[rows, d], dt);
                 let y2 = arr(&mk_pos(rows * d, d, 29 + rows as u64, 4.0, 8.0), &[rows, d], dt);
                 let u = arr(&mk_pos(rows * d, d, 47 + rows as u64, 150.0, 6.0), &[rows, d], dt);
@@ -350,7 +350,7 @@ fn fast_gemma4_post_ffn_norms_parity_modes_determinism_and_fallbacks() {
         }
     }
 
-    // Silent fallbacks: rows > 16, d > 4096, Device::Cpu, force_no_fast_fusion(true)
+    // Silent fallbacks: rows > FAST_GEMMA4_NORM_MAX_ROWS (4096), d > 4096, Device::Cpu, force_no_fast_fusion(true)
     let check_unfused = |rows: usize, dim: usize, dev: Device| {
         let yd1 = Array::from_slice(&vec![1.0f32; rows * dim], &[rows, dim], dev).unwrap();
         let y2 = Array::from_slice(&vec![0.5f32; rows * dim], &[rows, dim], dev).unwrap();
@@ -363,7 +363,7 @@ fn fast_gemma4_post_ffn_norms_parity_modes_determinism_and_fallbacks() {
         assert!(z.to_vec().unwrap().iter().all(|v| v.is_finite()));
         assert!(h.unwrap().to_vec().unwrap().iter().all(|v| v.is_finite()));
     };
-    check_unfused(17, 64, Device::Gpu);
+    check_unfused(4097, 64, Device::Gpu);
     check_unfused(1, 4128, Device::Gpu);
     check_unfused(1, 64, Device::Cpu);
     rustymetal::force_no_fast_fusion(true);
@@ -403,28 +403,30 @@ fn fast_moe_route_softmax_parity_ties_nan_determinism_and_fallbacks() {
     let exact_cpu_bits = m_exact_cpu.forward(&[4, 9, 15], &mut cc, true).unwrap().to_bits().unwrap();
     assert_eq!(exact_gpu_bits, exact_cpu_bits, "T2 Exact GPU != CPU");
 
-    // (b) ExecMode::Fast across rows = 1, 3, 16 (fused) and 17 (norm fusions bypassed)
+    // (b) ExecMode::Fast across rows = 1 (tg64), 3, 16, 17, and 512 (pp512):
+    // all <= FAST_GEMMA4_NORM_MAX_ROWS (4096) fuse `FastGemma4PostAttnNorms` and fused combine+post-FFN
+    // `FastGemma4PostFfnNorms` (0 standalone `FastMoeCombineRmsNorm`).
     let mut m_fast = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
     m_fast.exec_mode = ExecMode::Fast;
-    let toks: Vec<u32> = (0..20u32).map(|i| 4 + (i * 5) % 50).collect();
+    let toks: Vec<u32> = (0..512u32).map(|i| 4 + (i * 5) % 50).collect();
 
-    for rows in [1usize, 3, 16, 17] {
+    for rows in [1usize, 3, 16, 17, 512] {
         let mut cache = m_fast.new_cache();
         let logits = m_fast.forward(&toks[..rows], &mut cache, true).unwrap();
-        let want_norm = if rows <= 16 { 2 } else { 0 };
-        assert_eq!(stat_count(&[&logits], "FastGemma4PostAttnNorms"), want_norm, "rows={rows}");
-        assert_eq!(stat_count(&[&logits], "FastGemma4PostFfnNorms"), want_norm, "rows={rows}");
-        assert_eq!(stat_count(&[&logits], "FastMoeCombineRmsNorm"), want_norm, "rows={rows}");
+        assert_eq!(stat_count(&[&logits], "FastGemma4PostAttnNorms"), 2, "rows={rows}");
+        assert_eq!(stat_count(&[&logits], "FastGemma4PostFfnNorms"), 2, "rows={rows}");
+        assert_eq!(stat_count(&[&logits], "FastMoeCombineRmsNorm"), 0, "rows={rows}: combine absorbed");
         assert_eq!(stat_count(&[&logits], "FastMoeRouteSoftmax"), 2, "rows={rows} E=16<=512 fuses route");
-        // Verify cross-layer input_norm chaining when rows <= 16: layer 0 has 1 input_norm (RmsNorm)
-        // and layer 1's input_norm is absorbed by layer 0's FastGemma4PostFfnNorms!
+        // Cross-layer input_norm chaining: layer 1's input_norm is absorbed by layer 0's FastGemma4PostFfnNorms.
 
         set_kernel_profile(true);
         let _ = kernel_profile();
         let fast_vals = logits.to_vec().unwrap();
         let prof = kernel_profile();
         set_kernel_profile(false);
-        assert_eq!(prof_count(&prof, "t1_gemma4_post_ffn_norms"), want_norm, "rows={rows}");
+        assert_eq!(prof_count(&prof, "t1_gemma4_post_attn_norms"), 2, "rows={rows}");
+        assert_eq!(prof_count(&prof, "t1_gemma4_post_ffn_norms"), 2, "rows={rows}");
+        assert_eq!(prof_count(&prof, "t1_moe_combine_rms_norm"), 0, "rows={rows}");
         assert_eq!(prof_count(&prof, "t1_moe_route_softmax"), 2, "rows={rows}");
 
         // Repeat to_bits() determinism on a fresh cache
@@ -469,7 +471,7 @@ fn fast_moe_route_softmax_parity_ties_nan_determinism_and_fallbacks() {
     assert_eq!(stat_count(&[&b_logits], "FastGemma4PostAttnNorms"), 2);
     assert_eq!(stat_count(&[&b_logits], "FastGemma4PostFfnNorms"), 2);
     assert_eq!(stat_count(&[&b_logits], "FastMoeRouteSoftmax"), 2);
-    assert_eq!(stat_count(&[&b_logits], "FastMoeCombineRmsNorm"), 2);
+    assert_eq!(stat_count(&[&b_logits], "FastMoeCombineRmsNorm"), 0);
     assert_eq!(stat_count(&[&b_logits], "FastFlashDecodeBatch"), 2);
     let _ = b_logits.to_vec().unwrap();
 

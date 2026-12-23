@@ -20,8 +20,11 @@ when `N >= 2048` and `NR = 2, NSG = 2` otherwise), `Prim::FastMoeRouteSoftmax` (
 `E <= 512, top_k <= 16`, `precise::exp`, `t1_route_desc_key`, ascending IDs, exact RNE store),
 `Prim::FastMoeCombineRmsNorm` (folds `down_exps_scale`, `combine` and `post_ffw_norm_2`; `e >= E` yields a canonical
 quiet NaN), `Prim::FastGemma4PostAttnNorms` (computes `u`, `h_mlp`, `h2` and the `f32` router input in one dispatch),
-`Prim::FastGemma4PostFfnNorms` (fuses `post_ffw_norm_1`, `add(y2)`, `post_ffn_norm`, `add(u)`, optional `layer_output_scale`,
-and optional next-layer `input_norm` with exact `T`-rounding at every boundary), and direct-write (`splits == 1`) +
+`Prim::FastGemma4PostFfnNorms` (fuses `post_ffw_norm_1`, optional fused MoE `down_exps_scale` + `combine` + `post_ffw_norm_2`
+with `f32` accumulation and `e >= E` canonical quiet NaN propagation, `add(y2)`, `post_ffn_norm`, `add(u)`, optional
+`layer_output_scale`, and optional next-layer `input_norm` with exact `T`-rounding at every boundary; all three Gemma 4
+fused norm ops apply up to `FAST_GEMMA4_NORM_MAX_ROWS = 4096` rows, covering both `tg64` decode and `pp512` prefill
+chunks while keeping `FAST_NORM_PAIR_MAX_ROWS = 16` unchanged for other architectures), and direct-write (`splits == 1`) +
 16-key split floor (`D == 512 && rows <= 16`) on Split-K FlashDecoding;
 the numerics of these fusions are in [MUSE_DECODE_FUSION.md](MUSE_DECODE_FUSION.md) and are not a T2 guarantee.
 

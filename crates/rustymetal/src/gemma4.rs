@@ -8,8 +8,8 @@ mod probes;
 pub(crate) mod safetensors;
 pub(crate) use batch_decode::forward_batch_tokens_selected;
 pub(crate) use batch_decode::{
-    finish_gemma4_moe_down, post_attn_norms, post_ffn_norms, run_gemma4_moe, run_gemma4_moe_mode,
-    run_gemma4_moe_pre_down,
+    finish_gemma4_moe_down, post_attn_norms, run_gemma4_moe, run_gemma4_moe_and_post_ffn_norms,
+    run_gemma4_moe_mode, run_gemma4_moe_pre_down,
 };
 pub(crate) use probes::{probe_attention_o_inputs, probe_attention_weights, probe_mlp_activations};
 
@@ -654,12 +654,11 @@ fn gemma4_layer(
     let z = match (&gl.moe, &gl.ple) {
         (Some(moe), None) => {
             let _reap_blk = crate::prune::reap_collect::enter_block(i);
-            let y2 = run_gemma4_moe_mode(
-                moe, &u, b * t, c.hidden_size, c.rms_norm_eps, g4.config.num_experts_per_tok,
-                &env.unit_d_f32, &env.inv_sqrt_d, mm, moe_norms, fast,
-            )?;
             let next_norm = (fast && i + 1 < chain_end && model.steer.is_none()).then(|| &model.layers[i + 1].input_norm);
-            let (z, h_nxt) = post_ffn_norms(fast, gl, moe, &yd_mlp, &y2, &u, next_norm)?;
+            let (z, h_nxt) = run_gemma4_moe_and_post_ffn_norms(
+                fast, gl, moe, &yd_mlp, &u, b * t, c.hidden_size, c.rms_norm_eps,
+                g4.config.num_experts_per_tok, &env.unit_d_f32, &env.inv_sqrt_d, mm, moe_norms, next_norm,
+            )?;
             *next_h = h_nxt;
             z
         }

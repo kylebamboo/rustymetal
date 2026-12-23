@@ -253,7 +253,8 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
     let exact_bits_cpu = m_exact_cpu.forward(&[4, 7, 11], &mut cc, true).unwrap().to_bits().unwrap();
     assert_eq!(exact_bits_gpu, exact_bits_cpu, "T2 Exact GPU != CPU");
 
-    // 2. ExecMode::Fast across rows = 1..=16 and bypass at rows = 17.
+    // 2. ExecMode::Fast across rows = 1..=17 (all <= FAST_GEMMA4_NORM_MAX_ROWS = 4096):
+    // `FastGemma4PostAttnNorms` and fused combine+post-FFN `FastGemma4PostFfnNorms` fire on every row count.
     let mut m_fast = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
     m_fast.exec_mode = ExecMode::Fast;
     let toks: Vec<u32> = (0..20u32).map(|i| 4 + (i * 3) % 50).collect();
@@ -261,16 +262,20 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
     for rows in 1..=17usize {
         let mut cache = m_fast.new_cache();
         let logits = m_fast.forward(&toks[..rows], &mut cache, true).unwrap();
-        let want_norm = usize::from(rows <= 16);
         assert_eq!(
             stat_count(&[&logits], "FastGemma4PostAttnNorms"),
-            want_norm,
+            1,
             "rows={rows}: FastGemma4PostAttnNorms graph count"
         );
         assert_eq!(
+            stat_count(&[&logits], "FastGemma4PostFfnNorms"),
+            1,
+            "rows={rows}: FastGemma4PostFfnNorms (fused combine+post_ffn) graph count"
+        );
+        assert_eq!(
             stat_count(&[&logits], "FastMoeCombineRmsNorm"),
-            want_norm,
-            "rows={rows}: FastMoeCombineRmsNorm graph count"
+            0,
+            "rows={rows}: FastMoeCombineRmsNorm absorbed into FastGemma4PostFfnNorms"
         );
 
         set_kernel_profile(true);
@@ -279,8 +284,9 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
         let prof = kernel_profile();
         set_kernel_profile(false);
 
-        assert_eq!(prof_count(&prof, "t1_gemma4_post_attn_norms"), want_norm, "rows={rows}");
-        assert_eq!(prof_count(&prof, "t1_moe_combine_rms_norm"), want_norm, "rows={rows}");
+        assert_eq!(prof_count(&prof, "t1_gemma4_post_attn_norms"), 1, "rows={rows}");
+        assert_eq!(prof_count(&prof, "t1_gemma4_post_ffn_norms"), 1, "rows={rows}");
+        assert_eq!(prof_count(&prof, "t1_moe_combine_rms_norm"), 0, "rows={rows}");
         // `rows * top_k < 32` (`rows in 1..=3` for `top_k = 8`) runs unbucketed `t1_moe_gguf_q40_{act,qmv}`.
         let want_q40 = usize::from(rows * 8 < 32);
         assert_eq!(prof_count(&prof, "t1_moe_gguf_q40_act"), want_q40, "rows={rows}: q40_act");
@@ -300,7 +306,7 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
     }
 
     // 3. Batched decode (`gemma4/batch_decode.rs`, B = 3 slots -> m_tot = 3, expert_rows = 24 < 32):
-    // all 3 Slice 1 kernel families fire in `forward_batch_decode`.
+    // fused norms + Q4_0 MoE fire in `forward_batch_decode`.
     let mut b_caches: Vec<_> = (0..3).map(|_| m_fast.new_cache()).collect();
     for (s, ca) in b_caches.iter_mut().enumerate() {
         let _ = m_fast.forward(&toks[s..s + 2], ca, true).unwrap().to_vec().unwrap();
@@ -308,14 +314,16 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
     let mut b_refs: Vec<_> = b_caches.iter_mut().collect();
     let b_logits = m_fast.forward_batch_decode(&[9, 14, 19], &mut b_refs).unwrap();
     assert_eq!(stat_count(&[&b_logits], "FastGemma4PostAttnNorms"), 1, "batched FastGemma4PostAttnNorms");
-    assert_eq!(stat_count(&[&b_logits], "FastMoeCombineRmsNorm"), 1, "batched FastMoeCombineRmsNorm");
+    assert_eq!(stat_count(&[&b_logits], "FastGemma4PostFfnNorms"), 1, "batched FastGemma4PostFfnNorms");
+    assert_eq!(stat_count(&[&b_logits], "FastMoeCombineRmsNorm"), 0, "batched combine absorbed");
     set_kernel_profile(true);
     let _ = kernel_profile();
     let _ = b_logits.to_vec().unwrap();
     let b_prof = kernel_profile();
     set_kernel_profile(false);
     assert_eq!(prof_count(&b_prof, "t1_gemma4_post_attn_norms"), 1);
-    assert_eq!(prof_count(&b_prof, "t1_moe_combine_rms_norm"), 1);
+    assert_eq!(prof_count(&b_prof, "t1_gemma4_post_ffn_norms"), 1);
+    assert_eq!(prof_count(&b_prof, "t1_moe_combine_rms_norm"), 0);
     assert_eq!(prof_count(&b_prof, "t1_moe_gguf_q40_act"), 1);
     assert_eq!(prof_count(&b_prof, "t1_moe_gguf_q40_qmv"), 1);
 
@@ -329,7 +337,8 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
     let eps_logits = m_fast.forward(&[7], &mut c_eps, true).unwrap();
     assert_eq!(stat_count(&[&eps_logits], "FastGemma4PostAttnNorms"), 0, "eps mismatch must bypass");
     assert_eq!(stat_count(&[&eps_logits], "FastNormAddNorm"), 0, "eps mismatch falls back to exact unfused");
-    assert_eq!(stat_count(&[&eps_logits], "FastMoeCombineRmsNorm"), 1, "combine norm still eligible");
+    assert_eq!(stat_count(&[&eps_logits], "FastGemma4PostFfnNorms"), 1, "fused combine+post_ffn still eligible");
+    assert_eq!(stat_count(&[&eps_logits], "FastMoeCombineRmsNorm"), 0, "combine absorbed into post_ffn");
     let _ = eps_logits.to_vec().unwrap();
 }
 
@@ -599,7 +608,7 @@ fn fast_moe_combine_rms_norm_and_post_attn_norms_within_3_ulp_nan_and_fallbacks(
             let w3 = arr(&mk_outlier(d, d, 43, 1.4, 2.0).into_iter().map(|v| v + 0.8).collect::<Vec<_>>(), &[d], wdt);
             let wn = arr(&mk_outlier(d, d, 53, 1.7, 2.5).into_iter().map(|v| v + 1.2).collect::<Vec<_>>(), &[d], wdt);
 
-            for rows in [1usize, 5, 16] {
+            for rows in [1usize, 5, 16, 512] {
                 // 1. `FastGemma4PostAttnNorms` <= 3 ULP (BF16/F16) / <= 16 ULP (F32)
                 let yo = arr(&mk_outlier(rows * d, d, 11 + rows as u64, 6.0, 12.0), &[rows, d], dt);
                 let x = arr(&mk_outlier(rows * d, d, 23 + rows as u64, 300.0, 9.0), &[rows, d], dt);
@@ -726,7 +735,8 @@ fn fast_moe_combine_rms_norm_and_post_attn_norms_within_3_ulp_nan_and_fallbacks(
         assert!(bits[128..].iter().all(|&b| b != qnan_bits), "{dt:?} row 1 must stay finite");
     }
 
-    // 4. Silent deterministic fallbacks (`rows > 16`, `d > 4096`, `top_k > 16`, `Device::Cpu`, `force_no_fast_fusion`).
+    // 4. Silent deterministic fallbacks (`rows > FAST_GEMMA4_NORM_MAX_ROWS` (4096), `d > 4096`, `top_k > 16`,
+    // `Device::Cpu`, `force_no_fast_fusion`).
     let check_unfused_combine = |rows: usize, tk: usize, dim: usize, dev: Device| {
         let d_exp = Array::from_slice(&vec![1.25f32; rows * tk * dim], &[rows, tk, dim], dev).unwrap();
         let w_route = Array::from_slice(&vec![1.0 / tk as f32; rows * tk], &[rows, tk], dev).unwrap();
@@ -738,12 +748,12 @@ fn fast_moe_combine_rms_norm_and_post_attn_norms_within_3_ulp_nan_and_fallbacks(
         let vals = y.to_vec().unwrap();
         assert!(vals.iter().all(|v| (v - 1.5).abs() < 1e-4));
     };
-    check_unfused_combine(17, 4, 64, Device::Gpu);
+    check_unfused_combine(4097, 4, 64, Device::Gpu);
     check_unfused_combine(1, 17, 64, Device::Gpu);
     check_unfused_combine(1, 4, 4128, Device::Gpu);
     check_unfused_combine(1, 4, 64, Device::Cpu);
 
-    for (rows, dim, dev) in [(17usize, 64usize, Device::Gpu), (1, 4128, Device::Gpu), (1, 64, Device::Cpu)] {
+    for (rows, dim, dev) in [(4097usize, 64usize, Device::Gpu), (1, 4128, Device::Gpu), (1, 64, Device::Cpu)] {
         let yo = Array::from_slice(&vec![1.0f32; rows * dim], &[rows, dim], dev).unwrap();
         let x = Array::from_slice(&vec![2.0f32; rows * dim], &[rows, dim], dev).unwrap();
         let w = Array::from_slice(&vec![1.0f32; dim], &[dim], dev).unwrap();
