@@ -36,19 +36,29 @@ import serve_bench_lib as lib  # noqa: E402
 
 
 def _aggregate_streams(streams, wall_s):
-    """Aggregate SSE-delta TTFT/ITL/stalls and `usage.completion_tokens` tok/s across streams."""
+    """Aggregate SSE-delta TTFT/ITL/stalls and authoritative `usage.completion_tokens` tok/s."""
     ttfts = [s["sse_delta_ttft_ms"] for s in streams]
     itls = [d for s in streams for d in s["sse_delta_itl_ms"]]
-    comp_counts = [s["completion_tokens"] for s in streams if isinstance(s["completion_tokens"], int)]
-    used_usage = len(comp_counts) == len(streams) and len(streams) > 0
-    total_output_tokens = sum(comp_counts) if used_usage else sum(s["visible_deltas"] for s in streams)
-    reuse_vals = [s["prompt_token_reuse_tokens"] for s in streams if isinstance(s["prompt_token_reuse_tokens"], int)]
+    comp_counts = [
+        s["completion_tokens"]
+        for s in streams
+        if isinstance(s["completion_tokens"], int) and not isinstance(s["completion_tokens"], bool) and s["completion_tokens"] > 0
+    ]
+    has_usage = len(comp_counts) == len(streams) and len(streams) > 0
+    total_output_tokens = sum(comp_counts) if has_usage else None
+    agg_tok_s = (total_output_tokens / max(1e-9, wall_s)) if has_usage else None
+    reuse_vals = [
+        s["prompt_token_reuse_tokens"]
+        for s in streams
+        if isinstance(s["prompt_token_reuse_tokens"], int) and not isinstance(s["prompt_token_reuse_tokens"], bool)
+    ]
     return {
         "streams": len(streams),
         "wall_s": wall_s,
-        "output_tokens_source": "usage.completion_tokens" if used_usage else "visible_deltas_fallback",
+        "output_tokens_source": "usage.completion_tokens" if has_usage else "unavailable",
         "total_output_tokens": total_output_tokens,
-        "aggregate_decode_tok_s": total_output_tokens / max(1e-9, wall_s),
+        "total_visible_deltas": sum(s["visible_deltas"] for s in streams),
+        "aggregate_decode_tok_s": agg_tok_s,
         "sse_delta_ttft": lib.summarize_ms(ttfts),
         "sse_delta_itl": lib.summarize_ms(itls),
         "stalls": lib.stalls_summary_from_itl(itls),
@@ -57,15 +67,62 @@ def _aggregate_streams(streams, wall_s):
     }
 
 
+def _merge_intervals(intervals):
+    """Merge overlapping `(lo, hi)` intervals into disjoint sorted spans."""
+    valid = sorted((lo, hi) for lo, hi in intervals if hi > lo)
+    if not valid:
+        return []
+    merged = [valid[0]]
+    for lo, hi in valid[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _decode_interval(s):
+    if s["t_first_delta"] is not None:
+        hi = s["t_last_delta"] if (s["t_last_delta"] is not None and s["t_last_delta"] > s["t_first_delta"]) else s["t_end"]
+        return (s["t_first_delta"], hi)
+    return (s["t_start"], s["t_end"])
+
+
 def _compute_overlap_s(a_streams, b_streams):
-    """Total wall overlap in seconds between intervals of group A and group B."""
+    """Exact wall-clock intersection between per-stream decode intervals of A and active intervals of B."""
     if not a_streams or not b_streams:
         return 0.0
-    a_start = min(s["t_first_delta"] if s["t_first_delta"] is not None else s["t_start"] for s in a_streams)
-    a_end = max(s["t_last_delta"] if s["t_last_delta"] is not None else s["t_end"] for s in a_streams)
-    b_start = min(s["t_start"] for s in b_streams)
-    b_end = max(s["t_end"] for s in b_streams)
-    return max(0.0, min(a_end, b_end) - max(a_start, b_start))
+    ua = _merge_intervals([_decode_interval(s) for s in a_streams])
+    ub = _merge_intervals([(s["t_start"], s["t_end"]) for s in b_streams])
+    total = 0.0
+    for a_lo, a_hi in ua:
+        for b_lo, b_hi in ub:
+            if b_hi > a_lo and a_hi > b_lo:
+                total += min(a_hi, b_hi) - max(a_lo, b_lo)
+    return total
+
+
+def _compute_concurrent_overlap_s(streams):
+    """Exact wall-clock duration where >= 2 distinct streams are simultaneously active."""
+    events = []
+    for s in streams:
+        lo, hi = s["t_start"], s["t_end"]
+        if hi > lo:
+            events.append((lo, 1))
+            events.append((hi, -1))
+    if len(events) < 4:
+        return 0.0
+    events.sort(key=lambda e: (e[0], e[1]))
+    active = 0
+    prev_t = events[0][0]
+    total = 0.0
+    for t, delta in events:
+        if active >= 2 and t > prev_t:
+            total += t - prev_t
+        active += delta
+        prev_t = t
+    return total
 
 
 def _run_concurrent(port, specs, timeout):
@@ -107,8 +164,8 @@ def _base_req(prompt, max_tokens, temperature=0.0, seed=None, cache_prompt=True)
     return body
 
 
-def run_coding_swarm(port, opts, pid=None):
-    """4 streams sharing a common prefix; wave 2 launches on wave-1 decode progress."""
+def run_coding_swarm(port, opts, pid=None, engine="rustymetal"):
+    """4 streams sharing a common prefix; wave 2 launches strictly on wave-1 decode progress."""
     prefix_text, prefix_toks, cal = lib.calibrate_text(port, opts["prefix_tokens"])
     suffix_text, suffix_toks, _ = lib.calibrate_text(port, max(32, opts["prefix_tokens"] // 16))
     decode_tokens = opts["decode_tokens"]
@@ -117,18 +174,28 @@ def run_coding_swarm(port, opts, pid=None):
         lib.stream_completion(port, _base_req(prefix_text, 1, 0.0, seed=1, cache_prompt=True), timeout=opts["timeout"])
 
     m_before = lib.fetch_metrics(port)
-    rss_start = lib.sample_process_rss_bytes(pid)
     trigger_deltas = opts["wave_trigger_deltas"]
-    wave2_go = threading.Event()
-    wave2_box = {"results": None, "error": None}
+    cond = threading.Condition()
+    gate = {"progress_triggered": False, "leader_done": False}
+    wave2_box = {"results": [], "error": None, "triggered_by_decode": False}
 
     def on_w1_delta(count, _ts):
-        if count >= trigger_deltas and not wave2_go.is_set():
-            wave2_go.set()
+        if count >= trigger_deltas:
+            with cond:
+                if not gate["progress_triggered"] and not gate["leader_done"]:
+                    gate["progress_triggered"] = True
+                    cond.notify_all()
 
     def wave2_runner():
-        fired = wave2_go.wait(timeout=min(30.0, opts["timeout"]))
-        wave2_box["triggered_by_decode"] = fired
+        with cond:
+            cond.wait_for(
+                lambda: gate["progress_triggered"] or gate["leader_done"],
+                timeout=min(30.0, opts["timeout"]),
+            )
+            triggered = gate["progress_triggered"]
+        wave2_box["triggered_by_decode"] = triggered
+        if not triggered:
+            return
         specs = [
             (_base_req(f"{prefix_text}\n// tool output {i}\n{suffix_text}", decode_tokens, 0.0, seed=200 + i), None)
             for i in range(2)
@@ -138,43 +205,48 @@ def run_coding_swarm(port, opts, pid=None):
         except BaseException as exc:
             wave2_box["error"] = exc
 
-    t0 = time.monotonic()
-    w2_thread = threading.Thread(target=wave2_runner, daemon=True)
-    w2_thread.start()
-    w1_specs = [
-        (_base_req(f"{prefix_text}\n// agent {i}\n{suffix_text[:120]}", decode_tokens, 0.0, seed=100 + i), on_w1_delta if i == 0 else None)
-        for i in range(2)
-    ]
-    w1 = _run_concurrent(port, w1_specs, opts["timeout"])
-    wave2_go.set()
-    w2_thread.join()
-    wall_s = time.monotonic() - t0
+    with lib.RssSampler(pid) as rss:
+        t0 = time.monotonic()
+        w2_thread = threading.Thread(target=wave2_runner, daemon=True)
+        w2_thread.start()
+        w1_specs = [
+            (_base_req(f"{prefix_text}\n// agent {i}\n{suffix_text[:120]}", decode_tokens, 0.0, seed=100 + i), on_w1_delta if i == 0 else None)
+            for i in range(2)
+        ]
+        try:
+            w1 = _run_concurrent(port, w1_specs, opts["timeout"])
+        finally:
+            with cond:
+                gate["leader_done"] = True
+                cond.notify_all()
+            w2_thread.join()
+        wall_s = time.monotonic() - t0
     if wave2_box["error"] is not None:
         raise wave2_box["error"]
     w2 = wave2_box["results"] or []
     all_streams = w1 + w2
     m_after = lib.fetch_metrics(port)
-    rss_end = lib.sample_process_rss_bytes(pid)
     overlap_s = _compute_overlap_s(w1, w2)
     agg = _aggregate_streams(all_streams, wall_s)
     reuse = agg["prompt_token_reuse_tokens"]
     return {
         "scenario": "coding_swarm",
+        "engine": engine,
         "warmup_policy": warmup_policy,
         "calibrated_common_prefix_tokens": prefix_toks,
         "calibrated_suffix_tokens": suffix_toks,
         "tokenized_calibration": cal,
-        "wave2_triggered_by_decode": bool(wave2_box.get("triggered_by_decode")),
+        "wave2_triggered_by_decode": bool(wave2_box["triggered_by_decode"]),
         "overlap_s": overlap_s,
         "overlap_verified": overlap_s > 0.0,
         "shared_prefix_reuse_verified": (reuse is not None and reuse > 0) if not opts["no_warmup"] else None,
         "summary": agg,
-        "server_metrics_delta": lib.metrics_delta(m_before, m_after),
-        "sampled_process_rss_bytes": {"start": rss_start, "end": rss_end, "peak": max([x for x in (rss_start, rss_end) if x is not None], default=None)},
+        "server_metrics_delta": lib.metrics_delta(m_before, m_after, engine=engine),
+        "sampled_process_rss_bytes": rss.summary(),
     }
 
 
-def run_best_of_n(port, opts, pid=None):
+def run_best_of_n(port, opts, pid=None, engine="rustymetal"):
     """N concurrent streams over 100% shared trunk with fixed distinct seeds and temperature > 0."""
     n = min(opts["best_of_n"], max(2, opts["slots"]))
     trunk_text, trunk_toks, cal = lib.calibrate_text(port, opts["prefix_tokens"])
@@ -186,18 +258,18 @@ def run_best_of_n(port, opts, pid=None):
         lib.stream_completion(port, _base_req(trunk_text, 1, 0.0, seed=1, cache_prompt=True), timeout=opts["timeout"])
 
     m_before = lib.fetch_metrics(port)
-    rss_start = lib.sample_process_rss_bytes(pid)
-    t0 = time.monotonic()
-    specs = [(_base_req(trunk_text, decode_tokens, temp, seed=sd, cache_prompt=True), None) for sd in seeds]
-    streams = _run_concurrent(port, specs, opts["timeout"])
-    wall_s = time.monotonic() - t0
+    with lib.RssSampler(pid) as rss:
+        t0 = time.monotonic()
+        specs = [(_base_req(trunk_text, decode_tokens, temp, seed=sd, cache_prompt=True), None) for sd in seeds]
+        streams = _run_concurrent(port, specs, opts["timeout"])
+        wall_s = time.monotonic() - t0
     m_after = lib.fetch_metrics(port)
-    rss_end = lib.sample_process_rss_bytes(pid)
-    overlap_s = _compute_overlap_s(streams[:1], streams[1:]) if len(streams) >= 2 else 0.0
+    overlap_s = _compute_concurrent_overlap_s(streams)
     agg = _aggregate_streams(streams, wall_s)
     reuse = agg["prompt_token_reuse_tokens"]
     return {
         "scenario": "best_of_n",
+        "engine": engine,
         "n_streams": n,
         "seeds": seeds,
         "temperature": temp,
@@ -208,13 +280,13 @@ def run_best_of_n(port, opts, pid=None):
         "overlap_verified": overlap_s > 0.0,
         "shared_prefix_reuse_verified": (reuse is not None and reuse > 0) if not opts["no_warmup"] else None,
         "summary": agg,
-        "server_metrics_delta": lib.metrics_delta(m_before, m_after),
-        "sampled_process_rss_bytes": {"start": rss_start, "end": rss_end, "peak": max([x for x in (rss_start, rss_end) if x is not None], default=None)},
+        "server_metrics_delta": lib.metrics_delta(m_before, m_after, engine=engine),
+        "sampled_process_rss_bytes": rss.summary(),
     }
 
 
-def run_desktop_coexist(port, opts, pid=None):
-    """1 foreground interactive stream + 3 background waves fired on foreground decode progress."""
+def run_desktop_coexist(port, opts, pid=None, engine="rustymetal"):
+    """1 foreground interactive stream + 3 background waves fired strictly on foreground decode progress."""
     bg_text, bg_toks, cal = lib.calibrate_text(port, opts["bg_prompt_tokens"])
     fg_prompt = "Write a concise step-by-step explanation of how unified memory works on Apple Silicon.\n\n"
     fg_toks = lib.tokenize_count(port, fg_prompt) or len(fg_prompt.split())
@@ -228,18 +300,28 @@ def run_desktop_coexist(port, opts, pid=None):
     ) if slots_before is not None else None
 
     m_before = lib.fetch_metrics(port)
-    rss_start = lib.sample_process_rss_bytes(pid)
     trigger_deltas = opts["wave_trigger_deltas"]
-    bg_go = threading.Event()
-    bg_box = {"results": None, "error": None, "slots_mid": None}
+    cond = threading.Condition()
+    gate = {"progress_triggered": False, "leader_done": False}
+    bg_box = {"results": [], "error": None, "slots_mid": None, "triggered_by_decode": False}
 
     def on_fg_delta(count, _ts):
-        if count >= trigger_deltas and not bg_go.is_set():
-            bg_go.set()
+        if count >= trigger_deltas:
+            with cond:
+                if not gate["progress_triggered"] and not gate["leader_done"]:
+                    gate["progress_triggered"] = True
+                    cond.notify_all()
 
     def bg_runner():
-        fired = bg_go.wait(timeout=min(30.0, opts["timeout"]))
-        bg_box["triggered_by_decode"] = fired
+        with cond:
+            cond.wait_for(
+                lambda: gate["progress_triggered"] or gate["leader_done"],
+                timeout=min(30.0, opts["timeout"]),
+            )
+            triggered = gate["progress_triggered"]
+        bg_box["triggered_by_decode"] = triggered
+        if not triggered:
+            return
         bg_box["slots_mid"] = lib.fetch_json_opt(port, "/slots")
         specs = [
             (_base_req(f"[doc {i}]\n{bg_text}", 16, 0.0, seed=300 + i, cache_prompt=False), None)
@@ -250,23 +332,27 @@ def run_desktop_coexist(port, opts, pid=None):
         except BaseException as exc:
             bg_box["error"] = exc
 
-    t0 = time.monotonic()
-    bg_thread = threading.Thread(target=bg_runner, daemon=True)
-    bg_thread.start()
-    fg = lib.stream_completion(
-        port,
-        _base_req(fg_prompt, fg_decode, 0.0, seed=42, cache_prompt=False),
-        timeout=opts["timeout"],
-        on_visible_delta=on_fg_delta,
-    )
-    bg_go.set()
-    bg_thread.join()
-    wall_s = time.monotonic() - t0
+    with lib.RssSampler(pid) as rss:
+        t0 = time.monotonic()
+        bg_thread = threading.Thread(target=bg_runner, daemon=True)
+        bg_thread.start()
+        try:
+            fg = lib.stream_completion(
+                port,
+                _base_req(fg_prompt, fg_decode, 0.0, seed=42, cache_prompt=False),
+                timeout=opts["timeout"],
+                on_visible_delta=on_fg_delta,
+            )
+        finally:
+            with cond:
+                gate["leader_done"] = True
+                cond.notify_all()
+            bg_thread.join()
+        wall_s = time.monotonic() - t0
     if bg_box["error"] is not None:
         raise bg_box["error"]
     bg_streams = bg_box["results"] or []
     m_after = lib.fetch_metrics(port)
-    rss_end = lib.sample_process_rss_bytes(pid)
     overlap_s = _compute_overlap_s([fg], bg_streams)
     slots_mid = bg_box.get("slots_mid")
     fg_admitted = (
@@ -274,24 +360,25 @@ def run_desktop_coexist(port, opts, pid=None):
     ) if slots_mid is not None else None
     return {
         "scenario": "desktop_coexist",
+        "engine": engine,
         "warmup_policy": "fresh_slot_pool",
         "fresh_slot_pool": fresh_pool,
         "foreground_admitted_verified": fg_admitted,
         "calibrated_fg_prompt_tokens": fg_toks,
         "calibrated_bg_prompt_tokens": bg_toks,
         "tokenized_calibration": cal,
-        "bg_triggered_by_decode": bool(bg_box.get("triggered_by_decode")),
+        "bg_triggered_by_decode": bool(bg_box["triggered_by_decode"]),
         "overlap_s": overlap_s,
         "overlap_verified": overlap_s > 0.0,
         "foreground": _aggregate_streams([fg], fg["wall_s"]),
         "background": _aggregate_streams(bg_streams, wall_s),
         "summary": _aggregate_streams([fg] + bg_streams, wall_s),
-        "server_metrics_delta": lib.metrics_delta(m_before, m_after),
-        "sampled_process_rss_bytes": {"start": rss_start, "end": rss_end, "peak": max([x for x in (rss_start, rss_end) if x is not None], default=None)},
+        "server_metrics_delta": lib.metrics_delta(m_before, m_after, engine=engine),
+        "sampled_process_rss_bytes": rss.summary(),
     }
 
 
-def run_batch_etl(port, opts, pid=None):
+def run_batch_etl(port, opts, pid=None, engine="rustymetal"):
     """8 async workers sharing a rubric prefix + unique documents."""
     n = min(opts["etl_workers"], max(2, opts["slots"]))
     rubric_text, rubric_toks, cal = lib.calibrate_text(port, max(128, opts["prefix_tokens"] // 4))
@@ -302,20 +389,20 @@ def run_batch_etl(port, opts, pid=None):
         lib.stream_completion(port, _base_req(rubric_text, 1, 0.0, seed=1, cache_prompt=True), timeout=opts["timeout"])
 
     m_before = lib.fetch_metrics(port)
-    rss_start = lib.sample_process_rss_bytes(pid)
-    t0 = time.monotonic()
-    specs = [
-        (_base_req(f"{rubric_text}\n--- record {i} ---\n{doc_text}", decode_tokens, 0.0, seed=500 + i), None)
-        for i in range(n)
-    ]
-    streams = _run_concurrent(port, specs, opts["timeout"])
-    wall_s = time.monotonic() - t0
+    with lib.RssSampler(pid) as rss:
+        t0 = time.monotonic()
+        specs = [
+            (_base_req(f"{rubric_text}\n--- record {i} ---\n{doc_text}", decode_tokens, 0.0, seed=500 + i), None)
+            for i in range(n)
+        ]
+        streams = _run_concurrent(port, specs, opts["timeout"])
+        wall_s = time.monotonic() - t0
     m_after = lib.fetch_metrics(port)
-    rss_end = lib.sample_process_rss_bytes(pid)
-    overlap_s = _compute_overlap_s(streams[:1], streams[1:]) if len(streams) >= 2 else 0.0
+    overlap_s = _compute_concurrent_overlap_s(streams)
     agg = _aggregate_streams(streams, wall_s)
     return {
         "scenario": "batch_etl",
+        "engine": engine,
         "n_workers": n,
         "warmup_policy": warmup_policy,
         "calibrated_common_prefix_tokens": rubric_toks,
@@ -324,8 +411,8 @@ def run_batch_etl(port, opts, pid=None):
         "overlap_s": overlap_s,
         "overlap_verified": overlap_s > 0.0,
         "summary": agg,
-        "server_metrics_delta": lib.metrics_delta(m_before, m_after),
-        "sampled_process_rss_bytes": {"start": rss_start, "end": rss_end, "peak": max([x for x in (rss_start, rss_end) if x is not None], default=None)},
+        "server_metrics_delta": lib.metrics_delta(m_before, m_after, engine=engine),
+        "sampled_process_rss_bytes": rss.summary(),
     }
 
 
@@ -337,10 +424,11 @@ SCENARIO_RUNNERS = {
 }
 
 
-def check_scenario_validity(run_doc, require_radix_trunk_mma=False):
+def check_scenario_validity(run_doc, require_radix_trunk_mma=False, engine=None):
     """Evaluate validity gates for one scenario run; return `(ok, reasons)`."""
     reasons = []
     scen = run_doc.get("scenario")
+    eff_engine = engine if engine is not None else run_doc.get("engine", "rustymetal")
     if not run_doc.get("overlap_verified"):
         reasons.append("no verified temporal overlap between concurrent waves")
     if scen == "coding_swarm" and not run_doc.get("wave2_triggered_by_decode"):
@@ -348,10 +436,18 @@ def check_scenario_validity(run_doc, require_radix_trunk_mma=False):
     if scen == "desktop_coexist":
         if not run_doc.get("bg_triggered_by_decode"):
             reasons.append("background wave was not triggered by foreground decode progress")
-        if run_doc.get("fresh_slot_pool") is False:
-            reasons.append("desktop_coexist did not start with a fresh idle slot pool")
-        if run_doc.get("foreground_admitted_verified") is False:
-            reasons.append("foreground stream was not observed active on /slots")
+        fresh = run_doc.get("fresh_slot_pool")
+        admitted = run_doc.get("foreground_admitted_verified")
+        if eff_engine == "rustymetal":
+            if fresh is not True:
+                reasons.append(f"desktop_coexist requires positive fresh /slots evidence (got {fresh!r})")
+            if admitted is not True:
+                reasons.append(f"desktop_coexist requires positive foreground /slots admission evidence (got {admitted!r})")
+        else:
+            if fresh is False:
+                reasons.append("desktop_coexist did not start with a fresh idle slot pool")
+            if admitted is False:
+                reasons.append("foreground stream was not observed active on /slots")
     if scen == "best_of_n":
         seeds = run_doc.get("seeds") or []
         if len(seeds) < 2 or len(set(seeds)) != len(seeds):
@@ -368,19 +464,21 @@ def check_scenario_validity(run_doc, require_radix_trunk_mma=False):
     return (len(reasons) == 0), reasons
 
 
-def summarize_scenario(name, runs, require_radix_trunk_mma=False):
+def summarize_scenario(name, runs, require_radix_trunk_mma=False, engine=None):
     """Aggregate repeated runs of one scenario."""
     all_reasons = []
     for idx, r in enumerate(runs):
-        ok, rs = check_scenario_validity(r, require_radix_trunk_mma=require_radix_trunk_mma)
+        ok, rs = check_scenario_validity(r, require_radix_trunk_mma=require_radix_trunk_mma, engine=engine)
         r["validity"] = {"ok": ok, "reasons": rs}
         if not ok:
             all_reasons.extend(f"run[{idx}]: {m}" for m in rs)
+    tok_s_vals = [r["summary"]["aggregate_decode_tok_s"] for r in runs]
+    med_tok_s = lib.median_or_none(tok_s_vals) if (runs and all(v is not None for v in tok_s_vals)) else None
     out = {
         "scenario": name,
         "repeats": len(runs),
         "validity": {"ok": len(all_reasons) == 0, "reasons": all_reasons},
-        "median_aggregate_decode_tok_s": lib.median_or_none([r["summary"]["aggregate_decode_tok_s"] for r in runs]),
+        "median_aggregate_decode_tok_s": med_tok_s,
         "median_sse_delta_ttft_p95_ms": lib.median_or_none([r["summary"]["sse_delta_ttft"]["p95_ms"] for r in runs]),
         "median_sse_delta_itl_p95_ms": lib.median_or_none([r["summary"]["sse_delta_itl"]["p95_ms"] for r in runs]),
         "runs": runs,
@@ -399,31 +497,42 @@ def summarize_scenario(name, runs, require_radix_trunk_mma=False):
 
 
 def compute_comparison(rmx_scenarios, llama_scenarios):
-    """Emit parity ratios only for comparable non-null positive scenario metrics."""
+    """Emit parity ratios only when both sides are valid and have comparable positive metrics."""
     by_name = {s["scenario"]: s for s in llama_scenarios}
     ratios = []
     for rs in rmx_scenarios:
         ls = by_name.get(rs["scenario"])
         if ls is None:
             continue
+        rmx_ok = bool((rs.get("validity") or {}).get("ok"))
+        llama_ok = bool((ls.get("validity") or {}).get("ok"))
+        comparable = rmx_ok and llama_ok
+        ratio_for = lambda k: lib.parity_ratio(rs.get(k), ls.get(k)) if comparable else None
         entry = {
             "scenario": rs["scenario"],
-            "aggregate_decode_tok_s_ratio": lib.parity_ratio(
-                rs.get("median_aggregate_decode_tok_s"), ls.get("median_aggregate_decode_tok_s")
-            ),
-            "sse_delta_ttft_p95_ms_ratio": lib.parity_ratio(
-                rs.get("median_sse_delta_ttft_p95_ms"), ls.get("median_sse_delta_ttft_p95_ms")
-            ),
-            "sse_delta_itl_p95_ms_ratio": lib.parity_ratio(
-                rs.get("median_sse_delta_itl_p95_ms"), ls.get("median_sse_delta_itl_p95_ms")
-            ),
+            "comparable": comparable,
+            "rustymetal_valid": rmx_ok,
+            "llama_server_valid": llama_ok,
+            "aggregate_decode_tok_s_ratio": ratio_for("median_aggregate_decode_tok_s"),
+            "sse_delta_ttft_p95_ms_ratio": ratio_for("median_sse_delta_ttft_p95_ms"),
+            "sse_delta_itl_p95_ms_ratio": ratio_for("median_sse_delta_itl_p95_ms"),
         }
         if rs["scenario"] == "desktop_coexist":
-            entry["fg_sse_delta_itl_p95_ms_ratio"] = lib.parity_ratio(
-                rs.get("median_fg_sse_delta_itl_p95_ms"), ls.get("median_fg_sse_delta_itl_p95_ms")
-            )
+            entry["fg_sse_delta_itl_p95_ms_ratio"] = ratio_for("median_fg_sse_delta_itl_p95_ms")
         ratios.append(entry)
     return {"parity_ratios": ratios}
+
+
+def collect_invalid_scenarios(rmx_scenarios, llama_doc=None):
+    """Collect invalid scenario labels across candidate (`rustymetal`) and baseline (`llama-server`)."""
+    failed = [f"rustymetal:{s['scenario']}" for s in rmx_scenarios if not (s.get("validity") or {}).get("ok")]
+    if llama_doc is not None:
+        failed.extend(
+            f"llama-server:{s['scenario']}"
+            for s in llama_doc.get("scenarios", [])
+            if not (s.get("validity") or {}).get("ok")
+        )
+    return failed
 
 
 def run_engine_suite(engine, cmd_fn, opts, tmpdir, require_radix_trunk_mma=False):
@@ -440,8 +549,8 @@ def run_engine_suite(engine, cmd_fn, opts, tmpdir, require_radix_trunk_mma=False
                 if props_seen is None:
                     props_seen = lib.fetch_json_opt(port, "/props")
                 pid = srv.proc.pid if srv.proc is not None else None
-                runs.append(runner(port, opts, pid=pid))
-        results.append(summarize_scenario(name, runs, require_radix_trunk_mma=require_radix_trunk_mma))
+                runs.append(runner(port, opts, pid=pid, engine=engine))
+        results.append(summarize_scenario(name, runs, require_radix_trunk_mma=require_radix_trunk_mma, engine=engine))
     return results, props_seen
 
 
@@ -605,7 +714,7 @@ def main(argv=None):
     with open(opts["out"], "w") as f:
         json.dump(doc, f, indent=1)
     print(f"wrote {opts['out']}", flush=True)
-    failed = [s["scenario"] for s in rmx_scens if not s["validity"]["ok"]]
+    failed = collect_invalid_scenarios(rmx_scens, llama_doc)
     if failed:
         sys.exit(f"scenario validity check failed: {', '.join(failed)}")
 
