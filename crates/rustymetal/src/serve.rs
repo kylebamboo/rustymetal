@@ -253,7 +253,8 @@ impl ShutdownHandle {
 /// Bind `cfg.host:cfg.port` and run the multi-slot server on the calling thread until shutdown.
 pub fn serve_blocking(model: &LlamaModel, tok: &Tokenizer, cfg: ServeConfig) -> Result<()> {
     cfg.validate()?;
-    if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+    let effective_slots = if cfg.embeddings_only { 0 } else { cfg.slots };
+    if effective_slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
         return Err(Error::Unsupported(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));
@@ -293,7 +294,13 @@ pub fn serve_with_listener_spec(
     on_ready: Option<mpsc::Sender<ShutdownHandle>>,
 ) -> Result<(ShutdownHandle, Result<()>)> {
     cfg.validate()?;
-    if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+    if cfg.embeddings_only && draft.is_some() {
+        return Err(Error::InvalidArgument(
+            "--embeddings cannot be combined with --draft-model".into(),
+        ));
+    }
+    let effective_slots = if cfg.embeddings_only { 0 } else { cfg.slots };
+    if effective_slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
         return Err(Error::Unsupported(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));
@@ -310,7 +317,6 @@ pub fn serve_with_listener_spec(
         cfg.chat_template.as_deref(),
         cfg.chat_template_kwargs.as_deref(),
     )?);
-    let effective_slots = if cfg.embeddings_only { 0 } else { cfg.slots };
     let sched = SharedScheduler::new(
         cfg.alias.clone(),
         cfg.ctx_size,

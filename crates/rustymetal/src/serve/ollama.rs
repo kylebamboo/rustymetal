@@ -13,7 +13,7 @@ use super::tools::{
     ParsedToolCall, ToolChoice, ToolFamily, compile_tool_grammar_with, parse_parallel_tool_calls,
     parse_tools_and_choice,
 };
-use crate::embed::{EmbedOptions, EmbedPooling};
+use crate::embed::EmbedOptions;
 use crate::grammar::{
     GrammarActivation, cached_compile_json_object_grammar, cached_compile_json_schema,
 };
@@ -700,7 +700,7 @@ pub fn handle_embed(
             req_id,
             inputs: encoded,
             opts: EmbedOptions {
-                pooling: EmbedPooling::Last,
+                pooling: sched.default_embed_pooling(),
                 dimensions,
                 normalize: true,
             },
