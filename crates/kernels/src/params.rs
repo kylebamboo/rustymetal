@@ -135,6 +135,11 @@ impl MatmulParams {
     /// shared across `dense_matmul_t1.metal`, `gguf_mm_t1.metal`, and `moe_mm_t1.metal`.
     pub const T1_MM64_BN: usize = 64;
     pub const T1_MM64_THREADS: usize = 256;
+    /// Tier T1 `16x64` (`mm16`) and fused `16x32` gate+up (`mm16_act`) MoE GGUF tiles
+    /// (`BM = 16, BK = 32, NSG = 4`, `128` threads, `6,528 B` unioned SRAM = 4 TGs/CU).
+    pub const T1_MOE_MM16_BM: usize = 16;
+    pub const T1_MOE_MM16_BN: usize = 64;
+    pub const T1_MOE_MM16_ACT_BN: usize = 32;
     /// The dense matrix-vector schedule (`RxMv` in matvec.metal): each threadgroup of
     /// MV_THREADS threads (MV_COLS consumers, then the producers) covers MV_COLS output
     /// columns and every row (M <= MV_MAX_M).

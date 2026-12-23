@@ -80,13 +80,30 @@ pub(crate) const fn use_fast_gguf_bucketed(
                 && rows <= e.saturating_mul(FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT)))
 }
 
-/// Average rows per expert up to which the bucketed prefill schedule uses 32-row tiles
-/// (`RxMmSmall` / `t1_moe_gguf_mm32`, `7,936 B` flat-padded unioned T1 SRAM = 4 TGs/CU) instead of
-/// 64-row ones (`RxMmBig` / `t1_moe_gguf_mm64`, `18,944 B` T1 SRAM = 1 TG/CU; `t1_moe_dense_mm64`,
-/// `10,752 B` = 3 TGs/CU). `256` keeps both 128-expert (`Gemma 4`, `128` avg rows/expert) and
-/// 64-expert (`GLM-4.7`, `128` avg rows/expert) `M = 2048` prefill chunks on the `32 x 64` tile
-/// while halving ragged tail-tile padding waste. Bit-identical on T2 either way.
+/// Average rows per expert up to which bucketed T1 GGUF MoE (`Prim::FastGatherGgufMatmul`) uses
+/// 16-row tiles (`t1_moe_gguf_mm16`, `6,528 B` SRAM = 4 TGs/CU) matching `FastGatherGgufAct`,
+/// sharing one `moe_bucket` across `pp512` MoE models (`16..=64` avg rows/expert).
+pub(crate) const GATHER_MM16_ROWS_PER_EXPERT: usize = 64;
+
+/// Average rows per expert up to which bucketed prefill uses 32-row tiles (`mm32`) over 64-row (`mm64`).
 pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 256;
+
+/// Bucket tile height `BM` (`16`, `32`, or `64`) shared by [`bucket_spec`], `dispatch`, and `fast_dispatch`.
+#[inline]
+pub(crate) const fn moe_bucket_tile_m(prim: Prim, rows: usize, e: usize, k: usize, has_simdgroup_f16: bool) -> usize {
+    match prim {
+        Prim::FastGatherGgufAct { .. } => MatmulParams::T1_MOE_MM16_BM,
+        Prim::FastGatherGgufSwiGluOai { .. } | Prim::FastGatherGgufMatmulBias(_) => MatmulParams::SMALL_TILE_M,
+        Prim::FastGatherGgufMatmul(fmt)
+            if use_fast_gguf_bucketed(fmt, rows, e, k, has_simdgroup_f16)
+                && rows <= e.saturating_mul(GATHER_MM16_ROWS_PER_EXPERT) =>
+        {
+            MatmulParams::T1_MOE_MM16_BM
+        }
+        _ if rows <= e.saturating_mul(GATHER_SMALL_ROWS_PER_EXPERT) => MatmulParams::SMALL_TILE_M,
+        _ => MatmulParams::TILE_M,
+    }
+}
 
 /// Buffer slots a single-projection gathered-matmul dispatch binds (x, idx, weight planes,
 /// output, params, bucket scratch): a constant, whatever the number of experts (fused
@@ -178,6 +195,7 @@ pub(crate) fn bucket_spec(
         | Prim::FastGatherGgufSwiGluOai { fmt, .. }
         | Prim::FastGatherGgufMatmulBias(fmt) => {
             fast_bucket
+                && k > 0
                 && k.is_multiple_of(32)
                 && crate::eval::fast_quant::supports_t1_fused_gguf(fmt)
         }
@@ -217,26 +235,24 @@ pub(crate) fn bucket_spec(
     {
         return Ok(None);
     }
-    let is_fast_act = matches!(
-        prim,
-        Prim::FastGatherGgufAct { .. }
-            | Prim::FastGatherGgufSwiGluOai { .. }
-            | Prim::FastGatherGgufMatmulBias(_)
-    );
-    let small = is_fast_act || rows <= e * GATHER_SMALL_ROWS_PER_EXPERT;
-    let bm = if small { MatmulParams::SMALL_TILE_M } else { MatmulParams::TILE_M };
+    let bm = moe_bucket_tile_m(prim, rows, e, k, has_simdgroup_f16);
     let max_items = rows.div_ceil(bm) + e + 1;
     if max_items > 65535 {
         return Err(Error::Unsupported(format!("gather_matmul over {rows} rows and {e} experts: too many tiles")));
     }
     let base_words = 1 + 3 * max_items + rows + (e + 1) * (1 + THREADGROUP / 32);
     let n = if matches!(prim, Prim::GatherMatmulDw { .. }) { 0 } else { node.shape()[2] };
-    let mm_bn = if small { MatmulParams::SMALL_TILE_N } else { MatmulParams::T1_MM64_BN };
+    let (bn_n, bn_k) = if matches!(prim, Prim::FastGatherGgufAct { .. }) {
+        (MatmulParams::T1_MOE_MM16_ACT_BN, MatmulParams::T1_MOE_MM16_BN)
+    } else {
+        let mm_bn = if bm == MatmulParams::TILE_M { MatmulParams::T1_MM64_BN } else { MatmulParams::SMALL_TILE_N };
+        (mm_bn, mm_bn)
+    };
     let gx = [
         u32::try_from(n.div_ceil(8)).unwrap_or(0),
         u32::try_from(k.div_ceil(8)).unwrap_or(0),
-        u32::try_from(n.div_ceil(mm_bn)).unwrap_or(0),
-        u32::try_from(k.div_ceil(mm_bn)).unwrap_or(0),
+        u32::try_from(n.div_ceil(bn_n)).unwrap_or(0),
+        u32::try_from(k.div_ceil(bn_k)).unwrap_or(0),
     ];
     Ok(Some(MoeBucketSpec {
         rows,
@@ -406,20 +422,12 @@ impl Array {
 
     /// Tier T1 fast `swiglu(gather_gguf(gate), gather_gguf(up))`: sparse decode uses direct
     /// `t1_moe_gguf_qmv_act`, `rows <= E*4` uses `t1_moe_gguf_bucket_qmv_act`, and prefill
-    /// (`rows > E*4`) uses SG-split `t1_moe_gguf_mm32_act` (sharing `moe_bucket` with `down`).
+    /// (`rows > E*4`) uses `t1_moe_gguf_mm16_act` (`1x4` along `N`, sharing `bm = 16` `moe_bucket`).
     pub fn try_fast_gather_gguf_swiglu(&self, idx: &Array, gate: &GgufWeight, up: &GgufWeight) -> Result<Array> {
         let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
         let (ui, _) = self.gguf_gather_inputs(idx, up)?;
-        let rows = shape[0] * shape[1];
-        let e = gate.shape()[0];
-        let k = self.shape()[2];
         let fused_t1 = crate::eval::fast_quant::supports_t1_fused_gguf(gate.format());
-        let max_rows = if fused_t1 {
-            if k.is_multiple_of(32) { e.saturating_mul(4) } else { 0 }
-        } else {
-            GATHER_QMV_MAX_ROWS
-        };
-        if !fusable_experts(gate, up) || rows > max_rows {
+        if !can_fuse_gguf_act(fused_t1, shape[0] * shape[1], gate.shape()[0], self.shape()[2], gate, up) {
             return Array::try_swiglu(
                 &self.try_fast_gather_gguf_matmul(idx, gate)?,
                 &self.try_fast_gather_gguf_matmul(idx, up)?,
@@ -463,15 +471,7 @@ impl Array {
         let (ui, _) = self.gguf_gather_inputs(idx, up)?;
         let use_fast = mm == crate::MatmulImpl::Fast
             && crate::eval::fast_quant::supports_t1_fused_gguf(gate.format());
-        let rows = shape[0] * shape[1];
-        let e = gate.shape()[0];
-        let k = self.shape()[2];
-        let max_qmv = if use_fast {
-            if k.is_multiple_of(32) { e.saturating_mul(4) } else { 0 }
-        } else {
-            GATHER_QMV_MAX_ROWS
-        };
-        if !fusable_experts(gate, up) || rows > max_qmv {
+        if !can_fuse_gguf_act(use_fast, shape[0] * shape[1], gate.shape()[0], self.shape()[2], gate, up) {
             let g = if mm == crate::MatmulImpl::Fast {
                 self.try_fast_gather_gguf_matmul(idx, gate)?
             } else {
@@ -598,6 +598,18 @@ impl Array {
 /// experts in the stored planes), so a split view of a fused stack and a contiguous weight do not pair.
 fn fusable_experts(gate: &GgufWeight, up: &GgufWeight) -> bool {
     gate.format() == up.format() && gate.shape() == up.shape() && gate.expert_stride_rows() == up.expert_stride_rows()
+}
+
+fn can_fuse_gguf_act(fast: bool, rows: usize, e: usize, k: usize, gate: &GgufWeight, up: &GgufWeight) -> bool {
+    fusable_experts(gate, up)
+        && if fast {
+            k > 0
+                && k.is_multiple_of(32)
+                && (!use_fast_bucketed_moe(rows, e)
+                    || rows.div_ceil(MatmulParams::T1_MOE_MM16_BM).saturating_add(e) < 65535)
+        } else {
+            rows <= GATHER_QMV_MAX_ROWS
+        }
 }
 
 /// (E, N, K) of MLX-format packed experts, validated.

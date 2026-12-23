@@ -567,7 +567,12 @@ mod tests {
                 assert!(crate::moe::bucket_spec(p, &out_mtp, &ins_mtp, cap).unwrap().is_none());
                 let (out_b, ins_b) = mk_inputs(32, 8, 32, 64);
                 let spec = crate::moe::bucket_spec(p, &out_b, &ins_b, cap).unwrap().unwrap();
-                assert_eq!(spec.bm, MatmulParams::SMALL_TILE_M);
+                let want_bm = if matches!(p, Prim::FastGatherGgufAct { .. }) {
+                    MatmulParams::T1_MOE_MM16_BM
+                } else {
+                    MatmulParams::SMALL_TILE_M
+                };
+                assert_eq!(spec.bm, want_bm);
             }
         }
         // Unsupported format falls back without bucket scratch for QMV-only prims.
@@ -595,8 +600,8 @@ mod tests {
             assert!(crate::moe::bucket_spec(gg, &out2, &ins2, cap).unwrap().is_none());
             let (out3, ins3) = mk_inputs(32, 8, 96, 160);
             let spec = crate::moe::bucket_spec(gg, &out3, &ins3, cap).unwrap().unwrap();
-            assert_eq!(spec.bm, MatmulParams::SMALL_TILE_M);
-            assert_eq!(spec.gx, [12, 20, 2, 3]); // small (mm32, BN=64): [96/8, 160/8, ceil(96/64), ceil(160/64)]
+            assert_eq!(spec.bm, MatmulParams::T1_MOE_MM16_BM);
+            assert_eq!(spec.gx, [12, 20, 2, 3]); // mm16 (BN=64): [96/8, 160/8, ceil(96/64), ceil(160/64)]
             assert!(crate::moe::use_fast_gguf_bucketed(GgufFormat::Q4_0, 32, 8, 160, cap));
             let (out5, ins5) = mk_inputs(64, 4, 96, 160);
             assert!(crate::moe::bucket_spec(gg, &out5, &ins5, cap).unwrap().is_some());
