@@ -314,3 +314,11 @@ inside `grad::rule()`) and gated on `active` (`inputs[0..4]`: inactive inputs re
   - `Prim::GatherLast` VJP (other callers, `grad.rs`): `active`-gated on `inputs[0]`, empty-safe, and
     refuses `[g.size(), n]` scratch exceeding `GATHER_LAST_VJP_MAX_BYTES` (`512 MiB`) or `2^32 - 1`
     elements with `Error::Unsupported`.
+
+The multi-tile regression in
+[`vjp_parity.rs`](../crates/rustymetal/tests/inkling2_long_ctx/vjp_parity.rs) checks all four
+cotangents for finite values and bit equality across the chunked GPU, chunked CPU, and unfused GPU
+paths for `F32` and `BF16` activations. The `tq = 300` cases use tiles of `128 + 128 + 44` rows.
+The two global cases require a nonzero `d_rel_table` entry in each tile. In the SWA case with
+`tq = 300`, `tk = 200`, `offset = 0`, and `window = 29`, rows `229..300` have every key masked
+and must produce exact `+0.0` for both `dQ` and `d_rel_table`, even with nonzero upstream cotangents.

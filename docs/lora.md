@@ -124,6 +124,24 @@ are refused (`Unsupported`), so `--train-norms` fails on those models. On a Gemm
 `v_proj` do not exist (`q_proj` / `o_proj` and the dense MLP still take adapters)
 ([FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5).
 
+## Resume a training run
+
+Set the full schedule with `--steps` on the first invocation. Use `--max-steps-this-run`
+to stop after a slice and save the adapter and trainer state. To resume a run created with
+`--data`, pass the training data again. Keep the same base model and activation
+checkpoint interval.
+
+```bash
+rustymetal lora-train --steps 100 --max-steps-this-run 40 --lr-schedule cosine \
+  --data train.jsonl --out adapter model.gguf
+rustymetal lora-train --resume adapter --data train.jsonl --out adapter model.gguf
+```
+
+The second invocation continues at step 40 of the original 100-step schedule. To train
+from an existing adapter with a fresh optimizer and schedule, use `--init-adapter DIR`.
+See the [LoRA resume contract](FP_CONTRACT_LORA_RESUME.md) for the files and checks
+used during resume.
+
 ## Batches and gradient accumulation
 
 ```rust

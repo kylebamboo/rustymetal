@@ -584,7 +584,10 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   and decouples read-only header scanning (`read_patched_source_tensor_names`) so `replay_edits_json`
   and `TargetKey::hf_tensor_name_for(..., is_inkling2 = true)` (`{lp}.attn.wo_ud.weight`,
   `{lp}.mlp.experts.w2_weight`) work on mixed HF directories, while `save_patched_safetensors` /
-  `--save-checkpoint` / dir-out `apply-edits` fail closed on quantized/mixed HF directories. Pure
+  `--save-checkpoint` / dir-out `apply-edits` refuse a source with `hf_quant_config.json`, a
+  non-null `quantization` or `quantization_config` setting in the root or `text_config`, or
+  recognized Inkling 2 shard headers containing a `U8` or `F8_E4M3` tensor outside the
+  `model.visual.` and `mtp.` prefixes. Pure
   BF16 HF Inkling 2 directories retain `--save-checkpoint`.
 
 ### 9.2 Static ShortConv Cotangent Pullback (`effective_dir_f64`)
@@ -636,6 +639,10 @@ JSON integers; `applied[]` is a summary and is not the replay source.
     the mean test AND `(yes_count as f64) >= R_f64(min_c * 5.0_f64)` (default `min_c = 0.80`,
     where `0.80_f64 * 5.0_f64 == 4.0_f64` so 4-of-5 passes and 3-of-5 fails; `min_c == 0.0`
     disables only the fraction threshold while still validating all 5 buckets).
+  - If the CLI budget limits probing, it selects records round-robin in canonical bucket order,
+    taking records in file order within each bucket. It then sorts selected record indices
+    ascending before scoring to preserve the file's accumulation order. If the selection
+    cannot represent all five buckets, validation fails.
   - **Rank-1 edit direction:** Input-order mean of per-record slot-mean residual contrasts
     (single trailing `*(1.0 / N)`), projected once via `project_candidate` on the winning commit
     target (`EditOp` pulls through `effective_dir_f64` once). Protected direction seeding uses
@@ -660,7 +667,8 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   capturing only unbiased 48-slot `(idx as u16, w_raw)` for paired `ref_rec` worst-slot router
   drift checks (**0-ULP** vs `probe_inkling2_step`). Router anchor retention is capped to `<= 8`
   anchors (`<= 1.2 MiB`), `alloc::clear_cache()` runs every 16 records plus phase switches and
-  rollbacks, and idle Metal pool auto-caps at `512 MiB` when wired headroom `< 20 GiB`.
+  rollbacks. The shared WSP CLI loader lowers the idle Metal pool cap to `512 MiB` on GPU when
+  known wired headroom is below `20 GiB` and the existing cap exceeds `512 MiB`.
 - Lazy-slices `query_positions` inside tap hooks (indexed by logical slot `il`, never `.push()`)
   and evaluates `logits` (for `probe_inkling2_step`) plus active slot taps in ONE batched
   `crate::eval(&roots)`:
