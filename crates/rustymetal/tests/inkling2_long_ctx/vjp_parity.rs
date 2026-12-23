@@ -159,9 +159,22 @@ fn rel_sink_attention_vjp_t1405_global_overflow_regression() -> Result<()> {
     Ok(())
 }
 
-/// T2 (multi-tile 0-ULP equivalence): `tq in {128, 129, 260, 300}` across SWA, global, `tk != tq`
-/// (including empty trailing tiles), GQA (`h=4, hkv=2`) & MHA (`gq=1`), F32 & BF16, and `cap > tk`
-/// head-strided KV stores: chunked GPU == unfused GPU == chunked CPU (`to_bits()`).
+fn bits_are_finite(bits: &[u32], dt: Dtype) -> bool {
+    match dt {
+        Dtype::F32 => bits.iter().all(|&b| f32::from_bits(b).is_finite()),
+        Dtype::BF16 => bits.iter().all(|&b| f32::from_bits(b << 16).is_finite()),
+        Dtype::F16 => bits.iter().all(|&b| (b & 0x7c00) != 0x7c00),
+        _ => true,
+    }
+}
+
+/// T2 (multi-tile 0-ULP equivalence & ragged tail NaN lock): `tq in {128, 129, 260, 300}`
+/// (explicitly exercising `T = 300 -> 128 + 128 + 44` ragged tail tile) across SWA, global,
+/// `tk != tq` (including `tq=300, tk=200` with non-zero tail cotangents on out-of-bounds /
+/// fully-masked tail queries, plus empty trailing tiles), GQA (`h=4, hkv=2`) & MHA (`gq=1`),
+/// F32 & BF16, and `cap > tk` head-strided KV stores: asserts finite outputs (zero `0 * -inf`
+/// NaN leaks) and 0-ULP cross-tile `d_rel_table` / `dQ` / `dK` / `dV` bit equality
+/// (`chunked GPU == unfused GPU == chunked CPU`).
 #[test]
 fn rel_sink_attention_vjp_multitile_zero_ulp_equivalence() -> Result<()> {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -180,14 +193,19 @@ fn rel_sink_attention_vjp_multitile_zero_ulp_equivalence() -> Result<()> {
         strided_kv: bool,
     }
     let cases = [
-        // (a) SWA across 256-lane boundary, tq=128 (single tile) & tq=129 (2 tiles) & tq=300 (3 tiles)
+        // (a) SWA across 256-lane boundary, tq=128 (single tile), tq=129 (2 tiles), tq=300 (128+128+44)
         Case { name: "swa_128_gqa", b: 1, h: 4, hkv: 2, tq: 128, tk: 300, cap: 337, d: 16, offset: 294, window: 29, extent: 29, strided_kv: true },
         Case { name: "swa_129_gqa", b: 1, h: 4, hkv: 2, tq: 129, tk: 300, cap: 337, d: 16, offset: 294, window: 29, extent: 29, strided_kv: false },
         Case { name: "swa_300_mha", b: 1, h: 2, hkv: 2, tq: 300, tk: 300, cap: 320, d: 16, offset: 294, window: 29, extent: 29, strided_kv: true },
-        // (b) Global with offset > 0 and clamped bucket active
+        // (b) Global with offset > 0 and clamped bucket active, including T=300 -> 128+128+44 ragged tail
         Case { name: "global_129_gqa", b: 1, h: 4, hkv: 2, tq: 129, tk: 179, cap: 200, d: 16, offset: 50, window: 0, extent: 64, strided_kv: true },
         Case { name: "global_260_gqa", b: 1, h: 4, hkv: 2, tq: 260, tk: 310, cap: 340, d: 16, offset: 50, window: 0, extent: 64, strided_kv: false },
-        // (c) tk != tq both ways, including empty trailing tiles (tile 1 & 2 have w0=256 >= tk=100)
+        Case { name: "global_300_gqa", b: 1, h: 4, hkv: 2, tq: 300, tk: 300, cap: 320, d: 16, offset: 50, window: 0, extent: 64, strided_kv: true },
+        // (c) tk != tq both ways: explicit tq=300, tk=200 (128+128+44) with non-zero tail cotangents
+        //     where SWA tail queries q>=229 (tile 1 tail + entire ragged tile 2) are fully `-inf`
+        //     masked inside non-empty `sub_tk=200` tiles (zero `0 * -inf` NaN leak), plus empty tiles.
+        Case { name: "swa_300_200_ragged_tail_masked", b: 1, h: 4, hkv: 2, tq: 300, tk: 200, cap: 224, d: 16, offset: 0, window: 29, extent: 29, strided_kv: true },
+        Case { name: "global_300_200_ragged_tail", b: 1, h: 4, hkv: 2, tq: 300, tk: 200, cap: 224, d: 16, offset: 0, window: 0, extent: 64, strided_kv: false },
         Case { name: "swa_empty_trailing_tiles", b: 1, h: 4, hkv: 2, tq: 300, tk: 100, cap: 128, d: 16, offset: 200, window: 29, extent: 29, strided_kv: true },
         Case { name: "global_tk_lt_tq", b: 2, h: 2, hkv: 2, tq: 260, tk: 10, cap: 20, d: 16, offset: 0, window: 0, extent: 8, strided_kv: false },
         Case { name: "global_tk_gt_tq", b: 1, h: 4, hkv: 2, tq: 129, tk: 300, cap: 320, d: 16, offset: 0, window: 0, extent: 64, strided_kv: false },
@@ -199,7 +217,22 @@ fn rel_sink_attention_vjp_multitile_zero_ulp_equivalence() -> Result<()> {
         let k_raw = synth_vals(c.b * c.hkv * c.cap * c.d, seed + 2, 0.7);
         let v_raw = synth_vals(c.b * c.hkv * c.cap * c.d, seed + 3, 0.7);
         let rt_raw = synth_vals(c.b * c.h * c.tq * (c.extent + 1), seed + 4, 0.6);
-        let cot_raw = synth_vals(c.b * c.h * c.tq * c.d, seed + 5, 0.5);
+        let mut cot_raw = synth_vals(c.b * c.h * c.tq * c.d, seed + 5, 0.5);
+        // Guarantee strictly non-zero tail cotangents on out-of-bounds / ragged tail queries.
+        if c.tq > c.tk {
+            for bi in 0..c.b {
+                for hi in 0..c.h {
+                    for qi in c.tk..c.tq {
+                        let row = ((bi * c.h + hi) * c.tq + qi) * c.d;
+                        for dd in 0..c.d {
+                            if cot_raw[row + dd].abs() < 1e-2 {
+                                cot_raw[row + dd] = 0.25;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         for dt in [Dtype::F32, Dtype::BF16] {
             let g_chunked = run_rel_sink_vjp_bits(
@@ -215,6 +248,12 @@ fn rel_sink_attention_vjp_multitile_zero_ulp_equivalence() -> Result<()> {
                 c.extent, c.strided_kv, &q_raw, &k_raw, &v_raw, &rt_raw, &cot_raw,
             )?;
             for idx in 0..4 {
+                let out_dt = if idx == 3 { Dtype::F32 } else { dt };
+                assert!(
+                    bits_are_finite(&g_chunked[idx], out_dt),
+                    "T2 {} ({dt:?}) grad[{idx}] contains non-finite value (NaN/Inf)",
+                    c.name
+                );
                 assert_eq!(
                     g_chunked[idx], g_unfused[idx],
                     "T2 {} ({dt:?}) grad[{idx}] chunked GPU != unfused GPU",
@@ -225,6 +264,43 @@ fn rel_sink_attention_vjp_multitile_zero_ulp_equivalence() -> Result<()> {
                     "T2 {} ({dt:?}) grad[{idx}] chunked GPU != chunked CPU",
                     c.name
                 );
+            }
+            // Lock non-vacuous cross-tile `d_rel_table` across all 3 tiles (128 + 128 + 44)
+            // for global T=300 cases (both unique and clamped bucket `extent`).
+            if c.name == "global_300_gqa" || c.name == "global_300_200_ragged_tail" {
+                let rt_w = c.extent + 1;
+                for (tile_idx, range) in [(0usize, 0usize..128usize), (1, 128..256), (2, 256..300)] {
+                    let any_nz = range.clone().any(|qi| {
+                        let base = qi * rt_w;
+                        g_chunked[3][base..base + rt_w].iter().any(|&b| b != 0)
+                    });
+                    assert!(
+                        any_nz,
+                        "T2 {} ({dt:?}) d_rel_table tile {tile_idx} ({range:?}) unexpectedly all zeros",
+                        c.name
+                    );
+                }
+            }
+            // For `swa_300_200_ragged_tail_masked`, tail queries q in 229..300 have every key
+            // masked (`-inf`) inside non-empty `sub_tk=200` tiles: assert exact `+0.0` (zero NaN).
+            if c.name == "swa_300_200_ragged_tail_masked" {
+                let rt_w = c.extent + 1;
+                for hi in 0..c.h {
+                    for qi in 229..c.tq {
+                        let q_base = (hi * c.tq + qi) * c.d;
+                        assert!(
+                            g_chunked[0][q_base..q_base + c.d].iter().all(|&b| b == 0),
+                            "T2 {} ({dt:?}) masked tail dQ h={hi} q={qi} not +0.0",
+                            c.name
+                        );
+                        let rt_base = (hi * c.tq + qi) * rt_w;
+                        assert!(
+                            g_chunked[3][rt_base..rt_base + rt_w].iter().all(|&b| b == 0),
+                            "T2 {} ({dt:?}) masked tail d_rel_table h={hi} q={qi} not +0.0",
+                            c.name
+                        );
+                    }
+                }
             }
             // Verify padded `[tk..cap)` tail in dK/dV is exact `+0.0`.
             if c.cap > c.tk {
