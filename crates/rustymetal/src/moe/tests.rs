@@ -94,3 +94,43 @@ fn shared_moe_bucket_runs_once_per_layer() -> Result<()> {
     assert_eq!(used, 5, "3 prefill GatherQMatmuls on one idx must share 1 moe_bucket (got {used})");
     Ok(())
 }
+
+/// Locks `t1_moe_gguf_mm32` (`bm == SMALL_TILE_M == 32`, `rows <= E * 256`) vs `t1_moe_gguf_mm64`
+/// (`bm == TILE_M == 64`, `rows > E * 256`) bucketed tile selection for the ordinary (`K = 512`)
+/// and odd-`K` (`K in {32, 96, 160, 224}`) shapes exercised in `tests/fast_t1_deq_tiles.rs`.
+#[test]
+fn t1_moe_gguf_mm_tile_selection_matches_rows_per_expert_threshold() -> Result<()> {
+    let cases: &[(GgufFormat, usize, usize, usize, usize, usize)] = &[
+        // Ordinary K = 512, E = 2: rows=48 -> mm32 (bm=32), rows=520 > 512 -> mm64 (bm=64)
+        (GgufFormat::Q5K, 2, 71, 512, 48, MatmulParams::SMALL_TILE_M),
+        (GgufFormat::Q5K, 2, 71, 512, 520, MatmulParams::TILE_M),
+        (GgufFormat::NVFP4, 2, 71, 512, 520, MatmulParams::TILE_M),
+        (GgufFormat::Q2_0, 2, 71, 512, 520, MatmulParams::TILE_M),
+        // Odd-K (K % 64 == 32), E = 3: rows=48 -> mm32 (bm=32), rows=770 > 768 -> mm64 (bm=64)
+        (GgufFormat::Q8_0, 3, 35, 32, 48, MatmulParams::SMALL_TILE_M),
+        (GgufFormat::Q8_0, 3, 35, 32, 770, MatmulParams::TILE_M),
+        (GgufFormat::Q4_0, 3, 35, 96, 48, MatmulParams::SMALL_TILE_M),
+        (GgufFormat::Q4_0, 3, 35, 96, 770, MatmulParams::TILE_M),
+        (GgufFormat::MXFP4, 3, 35, 160, 770, MatmulParams::TILE_M),
+        (GgufFormat::MXFP4, 3, 35, 224, 770, MatmulParams::TILE_M),
+    ];
+    for &(fmt, e, n, k, rows, want_bm) in cases {
+        let x = Array::from_slice(&vec![0.0f32; rows * k], &[rows, 1, k], Device::Cpu)?;
+        let idx = Array::from_indices(&vec![0u32; rows], &[rows, 1], Device::Cpu)?;
+        let raw = vec![0u8; e * n * (k / fmt.block_elems()) * fmt.block_bytes()];
+        let w = GgufWeight::from_blocks(&raw, fmt, &[e, n, k], Device::Cpu)?;
+        let y = x.try_fast_gather_gguf_matmul(&idx, &w)?;
+        let Some((prim, inputs)) = y.pending() else {
+            return Err(Error::Internal("pending FastGatherGgufMatmul node".into()));
+        };
+        let Some(spec) = bucket_spec(prim, &y, &inputs, true)? else {
+            return Err(Error::Internal("expected bucketed MoE schedule".into()));
+        };
+        assert_eq!(spec.bm, want_bm, "fmt={fmt:?} E={e} N={n} K={k} rows={rows}");
+        assert!(
+            rows > e * FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT,
+            "must select mm32/mm64, not bucket_qmv"
+        );
+    }
+    Ok(())
+}

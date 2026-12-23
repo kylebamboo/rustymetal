@@ -131,7 +131,7 @@ fn t1_deq_tiles_bk64_and_bk32_dense_and_moe_all_specialized_formats() {
     ];
 
     let (n, k) = (71usize, 512usize); // odd N, 2x 256-elem super-blocks
-    let xv: Vec<f32> = (0..80 * k).map(|_| rng.uniform(-0.6, 0.6)).collect();
+    let xv: Vec<f32> = (0..520 * k).map(|_| rng.uniform(-0.6, 0.6)).collect();
 
     for (fmt, ty) in formats {
         let raw = synthetic_blocks(fmt, ty, &mut rng, n, k);
@@ -209,11 +209,11 @@ fn t1_deq_tiles_bk64_and_bk32_dense_and_moe_all_specialized_formats() {
         let want_sk = x_sk.try_gguf_matmul(&w_sk).unwrap().to_vec().unwrap();
         check_close(&got_sk, &want_sk, 2e-2, 5e-3, &format!("mm16_sk {fmt:?} M=8 N=37 K={k_sk}"));
 
-        // MoE `moe_mm32` (BK=32: E=2, rows=48 <= 32*E) and `moe_mm64` (BK=64: E=2, rows=80 > 32*E)
+        // MoE `moe_mm32` (BK=32: E=2, rows=48 <= E*256) and `moe_mm64` (BK=64: E=2, rows=520 > E*256=512)
         let e = 2usize;
         let raw_moe = synthetic_blocks(fmt, ty, &mut rng, e * n, k);
         let w_moe = GgufWeight::from_blocks(&raw_moe, fmt, &[e, n, k], Device::Gpu).unwrap();
-        for (rows, label) in [(48usize, "moe_mm32"), (80, "moe_mm64")] {
+        for (rows, label) in [(48usize, "moe_mm32"), (520, "moe_mm64")] {
             let xm = Array::from_slice(&xv[..rows * k], &[rows, 1, k], Device::Gpu).unwrap();
             let idx_v: Vec<u32> = (0..rows).map(|r| (r % e) as u32).collect();
             let idx = Array::from_indices(&idx_v, &[rows, 1], Device::Gpu).unwrap();
@@ -266,18 +266,18 @@ fn t1_deq_tiles_odd_k_mod64_eq_32_tail_guards_q80_q40_mxfp4() {
                     );
                 }
             }
-            // MoE odd-K (`moe_mm32` BK=32 & `moe_mm64` BK=64) with odd E*N = 3*35
+            // MoE odd-K (`moe_mm32` BK=32 rows=48 <= E*256 & `moe_mm64` BK=64 rows=770 > E*256=768) with odd E*N = 3*35
             let (e, n_m) = (3usize, 35usize);
             let raw_m = synthetic_blocks(fmt, ty, &mut rng, e * n_m, k);
             let w_m = GgufWeight::from_blocks(&raw_m, fmt, &[e, n_m, k], Device::Gpu).unwrap();
-            for rows in [48usize, 112] {
+            for (rows, label) in [(48usize, "moe_mm32"), (770, "moe_mm64")] {
                 let xv: Vec<f32> = (0..rows * k).map(|_| rng.uniform(-0.7, 0.7)).collect();
                 let xm = Array::from_slice(&xv, &[rows, 1, k], Device::Gpu).unwrap();
                 let idx_v: Vec<u32> = (0..rows).map(|r| (r % e) as u32).collect();
                 let idx = Array::from_indices(&idx_v, &[rows, 1], Device::Gpu).unwrap();
                 let got = xm.try_fast_gather_gguf_matmul(&idx, &w_m).unwrap().to_vec().unwrap();
                 let want = xm.try_gather_gguf_matmul(&idx, &w_m).unwrap().to_vec().unwrap();
-                check_close(&got, &want, 1.5e-2, 5e-3, &format!("odd-K MoE {fmt:?} rows={rows} K={k}"));
+                check_close(&got, &want, 1.5e-2, 5e-3, &format!("odd-K {label} {fmt:?} rows={rows} K={k}"));
             }
         }
     }
@@ -391,46 +391,49 @@ fn t1_deq_tiles_mxfp4_nvfp4_exact_zero_ulp_all_16_nibbles_and_subnormal_e_lt_2()
         eye[i * k + i] = 1.0;
     }
     let x_mm64 = Array::from_slice(&eye, &[k, k], Device::Gpu).unwrap();
-    let y_mx_64 = x_mm64.try_fast_gguf_matmul(&w_mx).unwrap().to_vec().unwrap();
+    let y_mx_64 = x_mm64.try_fast_gguf_matmul(&w_mx).unwrap().to_bits().unwrap();
     let mut saw_nonzero_e127 = false;
+    let mut saw_zero = false;
     for m_idx in 0..k {
         for col in 0..n {
             let want = f16_to_f32(f32_to_f16(exact_mx[col * k + m_idx]));
-            let got = y_mx_64[m_idx * n + col];
+            let got_bits = y_mx_64[m_idx * n + col];
             if want == 0.0 {
-                assert!(got == 0.0 && got.is_finite(), "MXFP4 BK=64 zero mismatch at ({col},{m_idx}): {got}");
+                assert_eq!(
+                    got_bits,
+                    0.0f32.to_bits(),
+                    "MXFP4 BK=64 zero bits mismatch at ({col},{m_idx}): got=0x{got_bits:08x}"
+                );
+                saw_zero = true;
             } else {
                 // Non-zero values must match 0-ULP (rules out any erroneous extra * 0.5f!)
                 assert_eq!(
-                    got.to_bits(),
+                    got_bits,
                     want.to_bits(),
-                    "MXFP4 BK=64 0-ULP mismatch at ({col},{m_idx}): got={got} want={want}"
+                    "MXFP4 BK=64 0-ULP mismatch at ({col},{m_idx}): got=0x{got_bits:08x} want=0x{:08x}",
+                    want.to_bits()
                 );
-                assert_ne!(got, want * 0.5, "MXFP4 must not apply extra 0.5f");
+                assert_ne!(f32::from_bits(got_bits), want * 0.5, "MXFP4 must not apply extra 0.5f");
                 saw_nonzero_e127 = true;
             }
         }
     }
-    assert!(saw_nonzero_e127);
+    assert!(saw_nonzero_e127 && saw_zero);
 
     for chunk in 0..4usize {
         let m0 = chunk * 24;
         let x_mm32 = Array::from_slice(&eye[m0 * k..(m0 + 24) * k], &[24, k], Device::Gpu).unwrap();
-        let y_mx_32 = x_mm32.try_fast_gguf_matmul(&w_mx).unwrap().to_vec().unwrap();
+        let y_mx_32 = x_mm32.try_fast_gguf_matmul(&w_mx).unwrap().to_bits().unwrap();
         for r in 0..24 {
             let m_idx = m0 + r;
             for col in 0..n {
                 let want = f16_to_f32(f32_to_f16(exact_mx[col * k + m_idx]));
-                let got = y_mx_32[r * n + col];
-                if want == 0.0 {
-                    assert!(got == 0.0 && got.is_finite(), "MXFP4 BK=32 zero mismatch at ({col},{m_idx}): {got}");
-                } else {
-                    assert_eq!(
-                        got.to_bits(),
-                        want.to_bits(),
-                        "MXFP4 BK=32 0-ULP mismatch at ({col},{m_idx}): got={got} want={want}"
-                    );
-                }
+                let got_bits = y_mx_32[r * n + col];
+                let want_bits = if want == 0.0 { 0.0f32.to_bits() } else { want.to_bits() };
+                assert_eq!(
+                    got_bits, want_bits,
+                    "MXFP4 BK=32 0-ULP mismatch at ({col},{m_idx}): got=0x{got_bits:08x} want=0x{want_bits:08x}"
+                );
             }
         }
     }
@@ -456,28 +459,38 @@ fn t1_deq_tiles_mxfp4_nvfp4_exact_zero_ulp_all_16_nibbles_and_subnormal_e_lt_2()
     for i in 0..k_nv {
         eye_nv[i * k_nv + i] = 1.0;
     }
-    // M = 64 (`mm64`, BK=64) and M = 24 (`mm32`, BK=32)
+    // M = 64 (`mm64`, BK=64) and M = 24 slices (`mm32`, BK=32) covering all 64 indices including `k0 = 32` (`32..56`, `40..64`)
     let x_nv_64 = Array::from_slice(&eye_nv, &[k_nv, k_nv], Device::Gpu).unwrap();
-    let y_nv_64 = x_nv_64.try_fast_gguf_matmul(&w_nv).unwrap().to_vec().unwrap();
-    let x_nv_32 = Array::from_slice(&eye_nv[..24 * k_nv], &[24, k_nv], Device::Gpu).unwrap();
-    let y_nv_32 = x_nv_32.try_fast_gguf_matmul(&w_nv).unwrap().to_vec().unwrap();
+    let y_nv_64 = x_nv_64.try_fast_gguf_matmul(&w_nv).unwrap().to_bits().unwrap();
     for m_idx in 0..k_nv {
         for col in 0..n_nv {
             let want = f16_to_f32(f32_to_f16(exact_nv[col * k_nv + m_idx]));
-            let got64 = y_nv_64[m_idx * n_nv + col];
+            let got_bits = y_nv_64[m_idx * n_nv + col];
             if want == 0.0 {
-                assert!(got64 == 0.0 && got64.is_finite());
+                assert_eq!(
+                    got_bits,
+                    0.0f32.to_bits(),
+                    "NVFP4 BK=64 zero bits mismatch ({col},{m_idx}): got=0x{got_bits:08x}"
+                );
             } else {
-                assert_eq!(got64.to_bits(), want.to_bits(), "NVFP4 BK=64 0-ULP ({col},{m_idx})");
-                assert_ne!(got64, want * 0.5, "NVFP4 must not apply extra 0.5f");
+                assert_eq!(got_bits, want.to_bits(), "NVFP4 BK=64 0-ULP ({col},{m_idx})");
+                assert_ne!(f32::from_bits(got_bits), want * 0.5, "NVFP4 must not apply extra 0.5f");
             }
-            if m_idx < 24 {
-                let got32 = y_nv_32[m_idx * n_nv + col];
-                if want == 0.0 {
-                    assert!(got32 == 0.0 && got32.is_finite());
-                } else {
-                    assert_eq!(got32.to_bits(), want.to_bits(), "NVFP4 BK=32 0-ULP ({col},{m_idx})");
-                }
+        }
+    }
+    for m0 in [0usize, 24, 32, 40] {
+        let x_nv_32 = Array::from_slice(&eye_nv[m0 * k_nv..(m0 + 24) * k_nv], &[24, k_nv], Device::Gpu).unwrap();
+        let y_nv_32 = x_nv_32.try_fast_gguf_matmul(&w_nv).unwrap().to_bits().unwrap();
+        for r in 0..24 {
+            let m_idx = m0 + r;
+            for col in 0..n_nv {
+                let want = f16_to_f32(f32_to_f16(exact_nv[col * k_nv + m_idx]));
+                let want_bits = if want == 0.0 { 0.0f32.to_bits() } else { want.to_bits() };
+                assert_eq!(
+                    y_nv_32[r * n_nv + col],
+                    want_bits,
+                    "NVFP4 BK=32 0-ULP ({col},{m_idx}) m0={m0}"
+                );
             }
         }
     }
@@ -553,53 +566,57 @@ fn t1_deq_tiles_q5k_extreme_subnormal_overflow_and_lowbit_swar_exact() {
     let w_q5 = GgufWeight::from_blocks(&raw_q5, GgufFormat::Q5K, &[n_q5, k_q5], Device::Gpu).unwrap();
     let exact_q5 = w_q5.try_dequantize(Dtype::F32).unwrap().to_vec().unwrap();
 
-    // Probe elements across BOTH super-blocks (indices 0..64 from SB0 and 256..320 from SB1)
-    // using M = 64 (`mm64`, BK=64) and M = 24 (`mm32`, BK=32).
-    let probe_k: Vec<usize> = (0..32).chain(256..288).collect();
-    let mut x_probe = vec![0.0f32; probe_k.len() * k_q5];
-    for (r, &ki) in probe_k.iter().enumerate() {
-        x_probe[r * k_q5 + ki] = 1.0;
+    // Probe ALL 512 elements across all 8 sub-blocks `j = 0..8` of BOTH super-blocks (`sb = 0, 1`)
+    // using M = 512 (`mm64`, BK=64) and M = 24 slices (`mm32`, BK=32) to verify cached-`SB` reuse
+    // (`(k0 & 255u) != 0u`), `k_seg & 16u`, and `sc_hi`/`mn_hi` (`j = 4..7`) at 0-ULP.
+    let mut eye_q5 = vec![0.0f32; k_q5 * k_q5];
+    for ki in 0..k_q5 {
+        eye_q5[ki * k_q5 + ki] = 1.0;
     }
-    let y_q5_64 = Array::from_slice(&x_probe, &[64, k_q5], Device::Gpu)
+    let y_q5_64 = Array::from_slice(&eye_q5, &[k_q5, k_q5], Device::Gpu)
         .unwrap()
         .try_fast_gguf_matmul(&w_q5)
         .unwrap()
         .to_bits()
         .unwrap();
-    let y_q5_32 = Array::from_slice(&x_probe[..24 * k_q5], &[24, k_q5], Device::Gpu)
-        .unwrap()
-        .try_fast_gguf_matmul(&w_q5)
-        .unwrap()
-        .to_bits()
-        .unwrap();
-    let y_q5_32_sb1 = Array::from_slice(&x_probe[32 * k_q5..56 * k_q5], &[24, k_q5], Device::Gpu)
-        .unwrap()
-        .try_fast_gguf_matmul(&w_q5)
-        .unwrap()
-        .to_bits()
-        .unwrap();
-    for (r, &ki) in probe_k.iter().enumerate() {
+    for ki in 0..k_q5 {
         for col in 0..n_q5 {
-            let want_bits = f16_to_f32(f32_to_f16(exact_q5[col * k_q5 + ki])).to_bits();
+            let h = f16_to_f32(f32_to_f16(exact_q5[col * k_q5 + ki]));
+            let want_bits = if h == 0.0 { 0.0f32.to_bits() } else { h.to_bits() };
             assert_eq!(
-                y_q5_64[r * n_q5 + col],
+                y_q5_64[ki * n_q5 + col],
                 want_bits,
-                "Q5_K BK=64 0-ULP mismatch row={col} k={ki}"
+                "Q5_K BK=64 0-ULP mismatch row={col} k={ki} (sb={} j={})",
+                ki / 256,
+                (ki % 256) / 32
             );
-            if r < 24 {
+        }
+    }
+    // Cover every single element `0..512` via `M = 24` (`mm32`, BK=32) chunks.
+    let mut m0 = 0usize;
+    while m0 < k_q5 {
+        let start = m0.min(k_q5 - 24);
+        let y_q5_32 = Array::from_slice(&eye_q5[start * k_q5..(start + 24) * k_q5], &[24, k_q5], Device::Gpu)
+            .unwrap()
+            .try_fast_gguf_matmul(&w_q5)
+            .unwrap()
+            .to_bits()
+            .unwrap();
+        for r in 0..24 {
+            let ki = start + r;
+            for col in 0..n_q5 {
+                let h = f16_to_f32(f32_to_f16(exact_q5[col * k_q5 + ki]));
+                let want_bits = if h == 0.0 { 0.0f32.to_bits() } else { h.to_bits() };
                 assert_eq!(
                     y_q5_32[r * n_q5 + col],
                     want_bits,
-                    "Q5_K BK=32 SB0 0-ULP mismatch row={col} k={ki}"
-                );
-            } else if (32..56).contains(&r) {
-                assert_eq!(
-                    y_q5_32_sb1[(r - 32) * n_q5 + col],
-                    want_bits,
-                    "Q5_K BK=32 SB1 0-ULP mismatch row={col} k={ki}"
+                    "Q5_K BK=32 0-ULP mismatch row={col} k={ki} (sb={} j={})",
+                    ki / 256,
+                    (ki % 256) / 32
                 );
             }
         }
+        m0 += 24;
     }
 
     // --- Vectorized SWAR `T1GgufLowBit::deq_word_half4` (`Q2_0`, all 4 codes in all 16 lanes + subnormal `d`) ---
@@ -625,19 +642,97 @@ fn t1_deq_tiles_q5k_extreme_subnormal_overflow_and_lowbit_swar_exact() {
         .unwrap()
         .to_bits()
         .unwrap();
-    let y_q2_32 = Array::from_slice(&eye_lb[..24 * k_lb], &[24, k_lb], Device::Gpu)
-        .unwrap()
-        .try_fast_gguf_matmul(&w_q2)
-        .unwrap()
-        .to_bits()
-        .unwrap();
     for m_idx in 0..k_lb {
         for col in 0..n_lb {
             let h = f16_to_f32(f32_to_f16(exact_q2[col * k_lb + m_idx]));
             let want_bits = if h == 0.0 { 0.0f32.to_bits() } else { h.to_bits() };
             assert_eq!(y_q2_64[m_idx * n_lb + col], want_bits, "Q2_0 SWAR BK=64 0-ULP ({col},{m_idx})");
-            if m_idx < 24 {
-                assert_eq!(y_q2_32[m_idx * n_lb + col], want_bits, "Q2_0 SWAR BK=32 0-ULP ({col},{m_idx})");
+        }
+    }
+    for m0 in [0usize, 24, 32, 40] {
+        let y_q2_32 = Array::from_slice(&eye_lb[m0 * k_lb..(m0 + 24) * k_lb], &[24, k_lb], Device::Gpu)
+            .unwrap()
+            .try_fast_gguf_matmul(&w_q2)
+            .unwrap()
+            .to_bits()
+            .unwrap();
+        for r in 0..24 {
+            let m_idx = m0 + r;
+            for col in 0..n_lb {
+                let h = f16_to_f32(f32_to_f16(exact_q2[col * k_lb + m_idx]));
+                let want_bits = if h == 0.0 { 0.0f32.to_bits() } else { h.to_bits() };
+                assert_eq!(
+                    y_q2_32[r * n_lb + col],
+                    want_bits,
+                    "Q2_0 SWAR BK=32 0-ULP ({col},{m_idx}) m0={m0}"
+                );
+            }
+        }
+    }
+}
+
+/// Compact odd-`K = 96` (`K % 64 == 32`) `0-ULP` identity probe for `T1DeqTile<T1GgufQ4_0, 64u|32u>`,
+/// covering all 16 nibble codes, subnormal/normal `f16` scales, `BK=32` `st.d1` caching (`pair + 5ul`),
+/// and the trailing 32-element block (`k_seg < K` guard on `BK=64`).
+#[test]
+fn t1_deq_tiles_q40_odd_k96_exact_zero_ulp() {
+    let scales: [u16; 8] = [0x0001, 0x0200, 0x03ff, 0x0400, 0x3400, 0x3c00, 0xb800, 0x4300];
+    let (n, k) = (16usize, 96usize);
+    let mut raw = Vec::with_capacity(n * 3 * 18);
+    for row in 0..n {
+        for blk in 0..3usize {
+            let d_bits = scales[(row + blk) % scales.len()];
+            raw.extend_from_slice(&d_bits.to_le_bytes());
+            for j in 0..16u8 {
+                let lo = (j + row as u8 + blk as u8 * 3) & 0xf;
+                let hi = (15u8.wrapping_sub(j) + row as u8 * 3 + blk as u8) & 0xf;
+                raw.push(lo | (hi << 4));
+            }
+        }
+    }
+    let wg = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[n, k], Device::Gpu).unwrap();
+    let w_exact = wg.try_dequantize(Dtype::F32).unwrap().to_vec().unwrap();
+
+    let mut eye = vec![0.0f32; k * k];
+    for i in 0..k {
+        eye[i * k + i] = 1.0;
+    }
+    let want_mma_bits = |v: f32| -> u32 {
+        let h = f16_to_f32(f32_to_f16(v));
+        if h == 0.0 { 0.0f32.to_bits() } else { h.to_bits() }
+    };
+
+    let y_64 = Array::from_slice(&eye, &[k, k], Device::Gpu)
+        .unwrap()
+        .try_fast_gguf_matmul(&wg)
+        .unwrap()
+        .to_bits()
+        .unwrap();
+    for m_idx in 0..k {
+        for col in 0..n {
+            assert_eq!(
+                y_64[m_idx * n + col],
+                want_mma_bits(w_exact[col * k + m_idx]),
+                "Q4_0 odd-K=96 BK=64 0-ULP ({col},{m_idx})"
+            );
+        }
+    }
+    for chunk in 0..4usize {
+        let m0 = chunk * 24;
+        let y_32 = Array::from_slice(&eye[m0 * k..(m0 + 24) * k], &[24, k], Device::Gpu)
+            .unwrap()
+            .try_fast_gguf_matmul(&wg)
+            .unwrap()
+            .to_bits()
+            .unwrap();
+        for r in 0..24 {
+            let m_idx = m0 + r;
+            for col in 0..n {
+                assert_eq!(
+                    y_32[r * n + col],
+                    want_mma_bits(w_exact[col * k + m_idx]),
+                    "Q4_0 odd-K=96 BK=32 0-ULP ({col},{m_idx})"
+                );
             }
         }
     }
