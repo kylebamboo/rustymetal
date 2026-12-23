@@ -2,7 +2,7 @@
 
 Extracted from [ROADMAP.md](ROADMAP.md) per [FILE_SIZES.md](FILE_SIZES.md) so benchmark logs and A/B kernel measurements live in one dedicated single-read reference.
 
-The rustymetal vs llama.cpp matrix (prefill 512/4096, decode at 64/8k/32k on every local model, MLA decode profile) is in [PERFORMANCE_MATRIX.md](PERFORMANCE_MATRIX.md).
+The rustymetal vs llama.cpp matrix (prefill 512/4096, decode at 64/8k/32k on every local model, MLA decode profile) is in [PERFORMANCE_MATRIX.md](PERFORMANCE_MATRIX.md). Multi-connection serving profile benchmarks (`scripts/bench_serve_profiles.py`) and `--profile` tuning live in [SERVE_TUNING.md](SERVE_TUNING.md#multi-connection-profile-benchmarks-scriptsbench_serve_profilespy).
 
 ---
 

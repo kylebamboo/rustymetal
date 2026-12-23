@@ -26,3 +26,33 @@ Measured on Apple M3 Ultra (`rustymetal serve --slots 2 --ctx-size 32768`, ~13.5
    - Use `auto` for the geometry-based floor and the queue-dependent ramp. Use `interactive` to pin the floor or `batch` to pin the headroom-capped ceiling.
    - Use `desktop` for the smaller prefill chunk alongside streaming decode or `team` for the two-tile policy. `code` uses the same two-tile policy as `team` and adjusts the prefix and grammar caches.
    - Use `--coop-prefill-chunk N` to pin the chunk cap during decode. With `--metrics`, track piggybacked prompt tokens and verified-token stalls. [Profile sizing and counter definitions](SERVE_REFERENCE.md#serving-profiles)
+
+## Multi-connection profile benchmarks (`scripts/bench_serve_profiles.py`)
+
+`scripts/bench_serve_profiles.py` (with shared helpers in `scripts/serve_bench_lib.py` and offline stdlib tests in `scripts/test_bench_serve_profiles.py`) measures multi-connection serving profiles under four reproducible scenarios and writes `schema: "rustymetal-serve-profiles-v1"` JSON:
+
+| Scenario | Concurrency & Shape | Primary Signals |
+|---|---|---|
+| `coding_swarm` | 4 streams sharing a calibrated prefix; wave 2 fires on wave-1 decode progress | SSE-delta TTFT/ITL p95, overlap, shared prompt-token reuse, `piggyback_*`, Slice 3 `radix_trunk_mma_*` |
+| `best_of_n` | 8 concurrent streams over a 100% shared trunk with fixed distinct seeds & `temperature > 0` | Aggregate `usage.completion_tokens` tok/s, shared prompt-token reuse, Slice 3 `radix_trunk_mma_*` |
+| `desktop_coexist` | Fresh slot pool: 1 foreground `stream: true` decode + 3 background prefill waves fired on foreground decode progress | Foreground SSE-delta ITL p50/p95/p99/max & stalls `> 30 ms` / `> 50 ms`, `piggyback_tile_capped_total` |
+| `batch_etl` | 8 concurrent workers sharing a rubric prefix + unique documents | Aggregate `usage.completion_tokens` tok/s, TTFT p95, sampled process RSS |
+
+**Methodology & telemetry rules:**
+
+- **Separate revision vs. profile comparisons:** Run one pinned harness checkout (`harness_sha`) against independently commit-stamped server binaries (`--server-bin PATH --server-sha SHA`). Compare server revisions using a common profile (`--profile auto`); compare profiles (`desktop` vs `interactive`/`batch`) on the same server revision.
+- **Guards (exit `2`):** Refuses dirty git trees (`--allow-dirty`), busy machines / active `rustymetal` or `llama-server` processes (`--skip-idle-check`), unknown `--scenarios`, missing `llama-server` under `--compare-llama-server`, and unverified binary stamps.
+- **Measurement contract:** Client TTFT/ITL use `time.monotonic()` on visible non-empty SSE deltas; aggregate tok/s uses `usage.completion_tokens`; OpenAI `cached_tokens` is labeled `prompt_token_reuse_tokens` (distinct from Radix-only counters); `/metrics` reports before/after counter deltas with `null` (never `0`) when unavailable (including all `rustymetal:*` series under `--compare-llama-server`); sampled process RSS is kept separate from KV byte gauges. Pass `--require-radix-trunk-mma` on Slice 3 runs to fail closed if `radix_trunk_mma_dispatches_total == 0`.
+
+```sh
+# Profile A/B on Qwen3-8B (locked GPU)
+python3 scripts/bench_serve_profiles.py --model qwen3-8b --profile desktop \
+  --scenarios desktop_coexist,coding_swarm --out desktop.json
+
+# Optional llama-server A/B using the identical SSE client contract
+python3 scripts/bench_serve_profiles.py --model qwen3-8b --profile code \
+  --scenarios coding_swarm,best_of_n --compare-llama-server --out code-vs-llama.json
+
+# Offline stdlib test suite (0 GPU)
+python3 -m unittest scripts/test_bench_serve_profiles.py
+```
