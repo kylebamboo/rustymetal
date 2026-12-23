@@ -196,6 +196,92 @@ fn t1_flash_decode_dense_and_q8_kv_match_exact() {
     }
 }
 
+#[test]
+fn t1_flash_decode_q8_rejects_non_float_q_and_causal_u32_overflow() {
+    use rustymetal::Error;
+    use rustymetal::kvcache::KvQuant;
+
+    let (b, h, hkv, tk, d) = (1usize, 4usize, 1usize, 16usize, 64usize);
+    let scale = (d as f32).recip().sqrt();
+    let k_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.053 + 0.1).cos() * 0.5).collect();
+    let v_vals: Vec<f32> = (0..b * hkv * tk * d).map(|i| ((i as f32) * 0.071 - 0.1).sin() * 0.5).collect();
+    let k_q8 = Array::from_slice(&k_vals, &[b, hkv, tk, d], Device::Gpu)
+        .unwrap()
+        .try_kv_quantize(KvQuant::Q8)
+        .unwrap();
+    let v_q8 = Array::from_slice(&v_vals, &[b, hkv, tk, d], Device::Gpu)
+        .unwrap()
+        .try_kv_quantize(KvQuant::Q8)
+        .unwrap();
+
+    // 1. Non-float Q (Dtype::U32) fails upfront with Error::Unsupported before row_words.
+    let q_u32 = Array::from_indices(&vec![0u32; b * h * d], &[b, h, 1, d], Device::Gpu).unwrap();
+    let err = Array::try_fast_flash_attention_q8(&q_u32, &k_q8, &v_q8, scale, AttnMask::None).unwrap_err();
+    match err {
+        Error::Unsupported(msg) => {
+            assert!(
+                msg.contains("fast Q8 flash decode on a U32 array"),
+                "unexpected U32 error message: {msg}"
+            );
+        }
+        other => panic!("expected Error::Unsupported for U32 Q, got {other:?}"),
+    }
+
+    // 2. Causal u32 overflow: offset = u32::MAX (tq = 1) and offset = u32::MAX - 1 (tq = 2).
+    let q1_vals: Vec<f32> = (0..b * h * d).map(|i| ((i as f32) * 0.037).sin() * 0.5).collect();
+    let q1 = Array::from_slice(&q1_vals, &[b, h, 1, d], Device::Gpu).unwrap();
+    let err_max = Array::try_fast_flash_attention_q8(
+        &q1,
+        &k_q8,
+        &v_q8,
+        scale,
+        AttnMask::Causal { offset: u32::MAX, window: 0 },
+    )
+    .unwrap_err();
+    match err_max {
+        Error::InvalidArgument(msg) => {
+            assert!(msg.contains("exceeds 2^32-1"), "unexpected overflow error (tq=1): {msg}");
+        }
+        other => panic!("expected Error::InvalidArgument for offset=u32::MAX, got {other:?}"),
+    }
+
+    let q2_vals: Vec<f32> = (0..b * h * 2 * d).map(|i| ((i as f32) * 0.041).cos() * 0.5).collect();
+    let q2 = Array::from_slice(&q2_vals, &[b, h, 2, d], Device::Gpu).unwrap();
+    let err_tq2 = Array::try_fast_flash_attention_q8(
+        &q2,
+        &k_q8,
+        &v_q8,
+        scale,
+        AttnMask::Causal { offset: u32::MAX - 1, window: 0 },
+    )
+    .unwrap_err();
+    match err_tq2 {
+        Error::InvalidArgument(msg) => {
+            assert!(msg.contains("exceeds 2^32-1"), "unexpected overflow error (tq=2): {msg}");
+        }
+        other => panic!("expected Error::InvalidArgument for offset=u32::MAX-1, tq=2, got {other:?}"),
+    }
+
+    // 3. Legal boundary: offset + tq == u32::MAX succeeds with finite output matching AttnMask::None.
+    let boundary = Array::try_fast_flash_attention_q8(
+        &q1,
+        &k_q8,
+        &v_q8,
+        scale,
+        AttnMask::Causal { offset: u32::MAX - 1, window: 0 },
+    )
+    .unwrap()
+    .to_vec()
+    .unwrap();
+    let unmasked = Array::try_fast_flash_attention_q8(&q1, &k_q8, &v_q8, scale, AttnMask::None)
+        .unwrap()
+        .to_vec()
+        .unwrap();
+    assert_eq!(boundary.len(), b * h * d);
+    assert!(boundary.iter().all(|v| v.is_finite()), "boundary offset=u32::MAX-1 produced non-finite output");
+    check_close(&boundary, &unmasked, 1e-6, 1e-6, "T1 Q8 FlashDecode offset=u32::MAX-1");
+}
+
 /// Sparse-batch bucketed T1 MoE GGUF QMV (`rows = 128` across `E = 64` experts, `33 <= 128 <= E*4`):
 /// verifies `t1_moe_gguf_bucket_qmv_act` (SwiGLU + GeGLU) and `t1_moe_gguf_bucket_qmv` (`down`)
 /// match T2 Exact across `Q6_K`, `Q4_K`, `Q8_0`, and produce `NaN` on out-of-bounds expert indices.

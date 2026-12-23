@@ -19,6 +19,10 @@ struct T1MlaParams {
     ulong kv_off;
 };
 
+static inline bool t1_mla_is_nan(float x) {
+    return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+
 template <typename QT, typename KVT>
 [[kernel]] void t1_attn_mla_splitk(
     device const QT*      Q        [[buffer(0)]],
@@ -35,6 +39,7 @@ template <typename QT, typename KVT>
     constexpr uint MAX_EPT = MAX_DV / 32u; // 16
     constexpr float LOG2E = 1.4426950408889634f;
     constexpr float NEG_LARGE = -3.402823466e+38f;
+    const float qnan = as_type<float>(0x7fc00000u);
 
     const uint sp = tg.x;
     const uint row = tg.y;
@@ -91,6 +96,7 @@ template <typename QT, typename KVT>
         const uint i2 = lane + 64u;
         const uint i3 = lane + 96u;
         const uint ir = dv4 + lane;
+        bool sg_nan = false;
         for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
             device const vec<KVT, 4>* kv4 =
                 reinterpret_cast<device const vec<KVT, 4>*>(KV_lat + kv_base + ulong(kp) * P.dk);
@@ -126,24 +132,34 @@ template <typename QT, typename KVT>
             const float p = fast::exp2((score - new_m) * LOG2E);
             l_sg = l_sg * a + p;
             m_sg = new_m;
+            if (t1_mla_is_nan(d) || t1_mla_is_nan(score) || t1_mla_is_nan(l_sg)) {
+                sg_nan = true;
+            }
             const float4 pv = float4(p);
             o4[0] = fma(pv, cv0, o4[0] * a);
             o4[1] = fma(pv, cv1, o4[1] * a);
             o4[2] = fma(pv, cv2, o4[2] * a);
             o4[3] = fma(pv, cv3, o4[3] * a);
         }
+        bool lane_nan = sg_nan || t1_mla_is_nan(m_sg) || t1_mla_is_nan(l_sg);
+        if (full_dv || i0 < dv4) lane_nan = lane_nan || t1_mla_is_nan(o4[0].x) || t1_mla_is_nan(o4[0].y) || t1_mla_is_nan(o4[0].z) || t1_mla_is_nan(o4[0].w);
+        if (full_dv || i1 < dv4) lane_nan = lane_nan || t1_mla_is_nan(o4[1].x) || t1_mla_is_nan(o4[1].y) || t1_mla_is_nan(o4[1].z) || t1_mla_is_nan(o4[1].w);
+        if (full_dv || i2 < dv4) lane_nan = lane_nan || t1_mla_is_nan(o4[2].x) || t1_mla_is_nan(o4[2].y) || t1_mla_is_nan(o4[2].z) || t1_mla_is_nan(o4[2].w);
+        if (full_dv || i3 < dv4) lane_nan = lane_nan || t1_mla_is_nan(o4[3].x) || t1_mla_is_nan(o4[3].y) || t1_mla_is_nan(o4[3].z) || t1_mla_is_nan(o4[3].w);
+        const bool any_nan = simd_any(lane_nan);
         if (lane == 0u) {
-            M_s[sg_id] = m_sg;
-            L_s[sg_id] = l_sg;
+            M_s[sg_id] = any_nan ? qnan : m_sg;
+            L_s[sg_id] = any_nan ? qnan : l_sg;
         }
         threadgroup float4* os4 = reinterpret_cast<threadgroup float4*>(O_s[sg_id]);
         _Pragma("unroll") for (uint i = 0; i < 4u; ++i) {
             const uint idx = lane + i * 32u;
-            if (idx < dv4) os4[idx] = o4[i];
+            if (idx < dv4) os4[idx] = any_nan ? float4(qnan) : o4[i];
         }
     } else {
         float o_sg[MAX_EPT];
         _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) o_sg[i] = 0.0f;
+        bool sg_nan = false;
         for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
             device const KVT* k_ptr = KV_lat + kv_base + ulong(kp) * P.dk;
             float dot_v = 0.0f;
@@ -156,6 +172,9 @@ template <typename QT, typename KVT>
             const float p = fast::exp2((score - new_m) * LOG2E);
             l_sg = l_sg * a + p;
             m_sg = new_m;
+            if (t1_mla_is_nan(dot_v) || t1_mla_is_nan(score) || t1_mla_is_nan(l_sg)) {
+                sg_nan = true;
+            }
 
             // Accumulate P @ C_kv only for dd < dv (skipping the Dk - Dv RoPE tail).
             _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
@@ -165,41 +184,82 @@ template <typename QT, typename KVT>
                 }
             }
         }
+        bool lane_nan = sg_nan || t1_mla_is_nan(m_sg) || t1_mla_is_nan(l_sg);
+        _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
+            const uint dd = lane + i * 32u;
+            if (dd < P.dv && t1_mla_is_nan(o_sg[i])) {
+                lane_nan = true;
+            }
+        }
+        const bool any_nan = simd_any(lane_nan);
         if (lane == 0u) {
-            M_s[sg_id] = m_sg;
-            L_s[sg_id] = l_sg;
+            M_s[sg_id] = any_nan ? qnan : m_sg;
+            L_s[sg_id] = any_nan ? qnan : l_sg;
         }
         _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
             const uint dd = lane + i * 32u;
-            if (dd < P.dv) O_s[sg_id][dd] = o_sg[i];
+            if (dd < P.dv) O_s[sg_id][dd] = any_nan ? qnan : o_sg[i];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg_id == 0u) {
+        bool split_nan = false;
         float m_tot = NEG_LARGE;
         _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
-            if (L_s[s] > 0.0f) m_tot = max(m_tot, M_s[s]);
+            const float ms = M_s[s];
+            const float ls = L_s[s];
+            if (t1_mla_is_nan(ms) || t1_mla_is_nan(ls)) {
+                split_nan = true;
+            } else if (ls > 0.0f) {
+                m_tot = max(m_tot, ms);
+            }
         }
         float w_s[4];
         float l_tot = 0.0f;
         _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
-            w_s[s] = (L_s[s] > 0.0f) ? fast::exp2((M_s[s] - m_tot) * LOG2E) : 0.0f;
-            l_tot += L_s[s] * w_s[s];
+            const float ls = L_s[s];
+            w_s[s] = (!split_nan && ls > 0.0f) ? fast::exp2((M_s[s] - m_tot) * LOG2E) : 0.0f;
+            l_tot += ls * w_s[s];
         }
-        if (lane == 0u) {
+        if (t1_mla_is_nan(m_tot) || t1_mla_is_nan(l_tot)) {
+            split_nan = true;
+        }
+        bool lane_o_nan = false;
+        if (!split_nan) {
+            _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
+                const uint dd = lane + i * 32u;
+                if (dd < P.dv) {
+                    float acc = 0.0f;
+                    _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
+                        const float os = O_s[s][dd];
+                        if (L_s[s] > 0.0f && t1_mla_is_nan(os)) {
+                            lane_o_nan = true;
+                        }
+                        acc = fma(w_s[s], os, acc);
+                    }
+                    if (t1_mla_is_nan(acc)) {
+                        lane_o_nan = true;
+                    }
+                    p_out[2u + dd] = acc;
+                }
+            }
+        }
+        split_nan = split_nan || simd_any(lane_o_nan);
+        if (split_nan) {
+            if (lane == 0u) {
+                p_out[0] = qnan;
+                p_out[1] = qnan;
+            }
+            _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
+                const uint dd = lane + i * 32u;
+                if (dd < P.dv) {
+                    p_out[2u + dd] = qnan;
+                }
+            }
+        } else if (lane == 0u) {
             p_out[0] = m_tot;
             p_out[1] = l_tot;
-        }
-        _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
-            const uint dd = lane + i * 32u;
-            if (dd < P.dv) {
-                float acc = 0.0f;
-                _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
-                    acc = fma(w_s[s], O_s[s][dd], acc);
-                }
-                p_out[2u + dd] = acc;
-            }
         }
     }
 }
@@ -218,6 +278,7 @@ template <typename QT>
     constexpr float LOG2E = 1.4426950408889634f;
     constexpr float NEG_LARGE = -3.402823466e+38f;
     constexpr uint NSG = 8u;
+    const float qnan = as_type<float>(0x7fc00000u);
 
     const uint d_idx = tg.x * 32u + lane;
     const uint row = tg.y;
@@ -228,38 +289,57 @@ template <typename QT>
     const ulong base = ulong(row) * P.splits * part_stride;
 
     float mx = NEG_LARGE;
+    bool lane_nan = false;
     for (uint s = lane; s < P.splits; s += 32u) {
-        if (partials[base + ulong(s) * part_stride + 1ul] > 0.0f) {
-            mx = max(mx, partials[base + ulong(s) * part_stride]);
+        const ulong po = base + ulong(s) * part_stride;
+        const float ms = partials[po];
+        const float ls = partials[po + 1ul];
+        if (t1_mla_is_nan(ms) || t1_mla_is_nan(ls)) {
+            lane_nan = true;
+        } else if (ls > 0.0f) {
+            mx = max(mx, ms);
         }
     }
+    const bool row_nan = simd_any(lane_nan);
     const float m_tot = simd_max(mx);
     float l_acc = 0.0f;
     float o_acc = 0.0f;
     const bool in_range = d_idx < P.dv;
-    for (uint s = sg_id; s < P.splits; s += NSG) {
-        const ulong po = base + ulong(s) * part_stride;
-        const float ls = partials[po + 1ul];
-        if (ls > 0.0f) {
-            const float w = fast::exp2((partials[po] - m_tot) * LOG2E);
-            l_acc += ls * w;
-            if (in_range) o_acc = fma(w, partials[po + 2ul + d_idx], o_acc);
+    if (!row_nan) {
+        for (uint s = sg_id; s < P.splits; s += NSG) {
+            const ulong po = base + ulong(s) * part_stride;
+            const float ls = partials[po + 1ul];
+            if (ls > 0.0f) {
+                const float w = fast::exp2((partials[po] - m_tot) * LOG2E);
+                l_acc += ls * w;
+                if (in_range) o_acc = fma(w, partials[po + 2ul + d_idx], o_acc);
+            }
         }
     }
     threadgroup float L_r[NSG];
     threadgroup float O_r[NSG][32];
-    if (lane == 0u) L_r[sg_id] = l_acc;
-    O_r[sg_id][lane] = o_acc;
+    if (lane == 0u) L_r[sg_id] = row_nan ? qnan : l_acc;
+    O_r[sg_id][lane] = row_nan ? qnan : o_acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg_id == 0u && in_range) {
-        float l_tot = 0.0f;
-        float o_tot = 0.0f;
-        _Pragma("unroll") for (uint i = 0; i < NSG; ++i) {
-            l_tot += L_r[i];
-            o_tot += O_r[i][lane];
+        if (row_nan) {
+            O[ulong(row) * P.dv + d_idx] = t1_store_exact<QT>(qnan);
+        } else {
+            float l_tot = 0.0f;
+            float o_tot = 0.0f;
+            _Pragma("unroll") for (uint i = 0; i < NSG; ++i) {
+                l_tot += L_r[i];
+                o_tot += O_r[i][lane];
+            }
+            if (t1_mla_is_nan(l_tot) || t1_mla_is_nan(o_tot) || !(l_tot > 0.0f)) {
+                O[ulong(row) * P.dv + d_idx] = t1_store_exact<QT>(qnan);
+            } else {
+                const float out_v = o_tot / l_tot;
+                O[ulong(row) * P.dv + d_idx] = t1_mla_is_nan(out_v)
+                    ? t1_store_exact<QT>(qnan)
+                    : t1_from_f32<QT>(out_v);
+            }
         }
-        const float out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : as_type<float>(0x7fc00000u);
-        O[ulong(row) * P.dv + d_idx] = t1_from_f32<QT>(out_v);
     }
 }
 

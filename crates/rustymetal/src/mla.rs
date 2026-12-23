@@ -414,8 +414,8 @@ pub(crate) fn run_mla_cpu(
     };
     let q_dt = inputs[0].dtype();
     let kv_dt = inputs[1].dtype();
-    let q_bits = ins[0].read_bits_range(q_dt, inputs[0].offset(), inputs[0].size())?;
-    let kv_bits = ins[1].read_bits_range(kv_dt, inputs[1].offset(), inputs[1].size())?;
+    let q_bits = ins[0].read_bits_range(q_dt, inputs[0].offset(), inputs[0].offset() + inputs[0].size())?;
+    let kv_bits = ins[1].read_bits_range(kv_dt, inputs[1].offset(), inputs[1].offset() + inputs[1].size())?;
     let q_f32: Vec<f32> = q_bits.iter().map(|&w| q_dt.load(w)).collect();
     let kv_f32: Vec<f32> = kv_bits.iter().map(|&w| kv_dt.load(w)).collect();
     let out_f32 = reference::mla::mla_attention(
