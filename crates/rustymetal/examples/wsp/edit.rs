@@ -133,6 +133,11 @@ pub fn run(args: &EditArgs) -> Result<()> {
     }
 
     let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, args.corpus.is_some())?;
+    if model.inkling2.is_none() && args.has_domain_buckets {
+        return Err(Error::Unsupported(
+            "wsp edit: domain_bucket / --min-domain-consistency filtering is currently supported only on Inkling 2 models".into(),
+        ));
+    }
     let num_layers = physical_num_layers(&model);
     if args.layer_chunk == 0 || args.layer_chunk > num_layers {
         return Err(Error::InvalidArgument(format!(

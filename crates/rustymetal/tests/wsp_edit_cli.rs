@@ -486,3 +486,53 @@ fn wsp_edit_contrastive_and_protect_spans_end_to_end_replay_0_ulp() {
         g4_m_rep.forward(&probe_toks, &mut g4_m_rep.new_cache(), false).unwrap().to_bits().unwrap()
     );
 }
+
+#[test]
+fn wsp_edit_refuses_domain_buckets_on_non_inkling2() {
+    let work = TmpPath::dir("wsp-edit-non-ink2-buckets", "work");
+    let dense_dir = work.join("dense_model");
+    write_nonloop_dense_bf16(&dense_dir);
+
+    let buckets_jsonl = work.join("five_buckets.jsonl");
+    std::fs::write(
+        &buckets_jsonl,
+        "{\"prompt_tokens\":[1,3,5,7],\"neg_span\":[2,4],\"pos_span\":[0,2],\"domain_bucket\":\"cli_devops\"}\n\
+         {\"prompt_tokens\":[2,4,6,8],\"neg_span\":[2,4],\"pos_span\":[0,2],\"domain_bucket\":\"code_refactoring\"}\n\
+         {\"prompt_tokens\":[3,5,7,9],\"neg_span\":[2,4],\"pos_span\":[0,2],\"domain_bucket\":\"multi_agent_coordination\"}\n\
+         {\"prompt_tokens\":[4,6,8,10],\"neg_span\":[2,4],\"pos_span\":[0,2],\"domain_bucket\":\"osworld_gui\"}\n\
+         {\"prompt_tokens\":[5,7,9,11],\"neg_span\":[2,4],\"pos_span\":[0,2],\"domain_bucket\":\"sql_api_data\"}\n",
+    )
+    .unwrap();
+
+    let want = "wsp edit: domain_bucket / --min-domain-consistency filtering is currently supported only on Inkling 2 models";
+
+    // Both implicit `domain_bucket` and explicit `--min-domain-consistency` must fail closed before forwards.
+    for (tag, extra) in [("implicit", &[][..]), ("explicit_min_c", &["--min-domain-consistency", "0.80"][..])] {
+        let out_dir = work.join(format!("out_{tag}"));
+        let mut args = vec![
+            "edit",
+            "--model",
+            dense_dir.to_str().unwrap(),
+            "--contrastive-spans",
+            buckets_jsonl.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--cpu",
+        ];
+        args.extend_from_slice(extra);
+        let out = run_wsp(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{tag}: expected exit 1, got {:?}, stderr={:?}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(want), "{tag}: stderr missing pinned refusal:\nwant: {want:?}\ngot: {stderr:?}");
+        assert!(
+            !out_dir.join("edits.json").exists(),
+            "{tag}: fail-closed refusal must not write edits.json"
+        );
+    }
+}
