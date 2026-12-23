@@ -210,15 +210,30 @@ class TestTelemetryAndMath(unittest.TestCase):
         self.assertIsNone(lib.parity_ratio(None, 50.0))
         self.assertIsNone(lib.parity_ratio(100.0, 0.0))
 
-        # Per-stream interval overlap rejects envelope false positives ([1,2]+[5,6] vs [3,4] == 0.0).
+        # Per-stream interval overlap rejects envelope false positives ([1,2]+[5,6] vs [3,4] == 0.0)
+        # AND rejects single-delta / zero-delta decode-tail fabrication.
         a_gap = [
-            {"t_start": 0.9, "t_first_delta": 1.0, "t_last_delta": 2.0, "t_end": 2.0},
-            {"t_start": 4.9, "t_first_delta": 5.0, "t_last_delta": 6.0, "t_end": 6.0},
+            {"t_start": 0.9, "t_first_delta": 1.0, "t_last_delta": 2.0, "t_end": 2.0, "visible_deltas": 2},
+            {"t_start": 4.9, "t_first_delta": 5.0, "t_last_delta": 6.0, "t_end": 6.0, "visible_deltas": 2},
         ]
         self.assertEqual(bp._compute_overlap_s(a_gap, [{"t_start": 3.0, "t_end": 4.0}]), 0.0)
         self.assertAlmostEqual(bp._compute_overlap_s(a_gap, [{"t_start": 1.5, "t_end": 3.5}]), 0.5)
+        single_delta = [{"t_start": 0.0, "t_first_delta": 2.0, "t_last_delta": 2.0, "t_end": 5.0, "visible_deltas": 1}]
+        zero_delta = [{"t_start": 0.0, "t_first_delta": None, "t_last_delta": None, "t_end": 5.0, "visible_deltas": 0}]
+        self.assertEqual(bp._compute_overlap_s(single_delta, [{"t_start": 3.0, "t_end": 4.0}]), 0.0)
+        self.assertEqual(bp._compute_overlap_s(zero_delta, [{"t_start": 3.0, "t_end": 4.0}]), 0.0)
         self.assertEqual(bp._compute_concurrent_overlap_s([{"t_start": 0.0, "t_end": 1.0}, {"t_start": 2.0, "t_end": 3.0}]), 0.0)
         self.assertAlmostEqual(bp._compute_concurrent_overlap_s([{"t_start": 0.0, "t_end": 3.0}, {"t_start": 1.0, "t_end": 2.0}]), 1.0)
+
+        # /slots freshness & admission reject empty [], missing is_processing, and non-bool values.
+        self.assertFalse(bp._eval_fresh_slot_pool([]))
+        self.assertFalse(bp._eval_fresh_slot_pool([{"id": 0}]))
+        self.assertFalse(bp._eval_fresh_slot_pool([{"id": 0, "is_processing": 0}]))
+        self.assertTrue(bp._eval_fresh_slot_pool([{"id": 0, "is_processing": False}]))
+        self.assertFalse(bp._eval_foreground_admitted([]))
+        self.assertFalse(bp._eval_foreground_admitted([{"id": 0}]))
+        self.assertFalse(bp._eval_foreground_admitted([{"id": 0, "is_processing": 1}]))
+        self.assertTrue(bp._eval_foreground_admitted([{"id": 0, "is_processing": True}]))
 
         # Missing usage.completion_tokens must yield None tok/s (never visible_deltas fallback) & None A/B ratio.
         no_usage_stream = {
@@ -414,11 +429,16 @@ class TestMockSseScenariosAndFailClosed(unittest.TestCase):
             self.assertIsNone(e0["fg_sse_delta_itl_p95_ms_ratio"])
             self.assertEqual(bp.collect_invalid_scenarios(rmx_sum[:1], {"scenarios": bad_ls}), ["llama-server:desktop_coexist"])
 
-            # desktop_coexist on rustymetal MUST fail validity when /slots probes are None.
-            doc_no_slots = dict(doc_desk, fresh_slot_pool=None, foreground_admitted_verified=None)
-            ok_ns, reasons_ns = bp.check_scenario_validity(doc_no_slots, engine="rustymetal")
-            self.assertFalse(ok_ns)
-            self.assertTrue(any("/slots" in r for r in reasons_ns))
+            # desktop_coexist on rustymetal MUST fail validity when /slots probes are None, empty [], or missing field.
+            for bad_fresh, bad_mid in [
+                (None, None),
+                (bp._eval_fresh_slot_pool([]), bp._eval_foreground_admitted([{"id": 0, "is_processing": True}])),
+                (bp._eval_fresh_slot_pool([{"id": 0}]), bp._eval_foreground_admitted([{"id": 0}])),
+            ]:
+                doc_bad_slots = dict(doc_desk, fresh_slot_pool=bad_fresh, foreground_admitted_verified=bad_mid)
+                ok_ns, reasons_ns = bp.check_scenario_validity(doc_bad_slots, engine="rustymetal")
+                self.assertFalse(ok_ns)
+                self.assertTrue(any("/slots" in r for r in reasons_ns))
 
             # Early EOS before wave_trigger_deltas MUST NOT mark triggered_by_decode or launch bg wave.
             early_opts = dict(opts, fg_decode_tokens=2, decode_tokens=2, wave_trigger_deltas=10)
@@ -486,6 +506,13 @@ class TestMockSseScenariosAndFailClosed(unittest.TestCase):
                         pass
             self.assertIsNotNone(srv.proc)
             self.assertIsNotNone(srv.proc.poll(), "child process must be terminated on __enter__ failure")
+
+            # Popen OSError in ServerProcess.__enter__ deterministically closes self.log fd.
+            bad_srv = lib.ServerProcess(["/nonexistent/binary/rmx"], lib.free_port(), tmp, engine="mock")
+            with self.assertRaises(OSError):
+                with bad_srv:
+                    pass
+            self.assertIsNone(bad_srv.log)
 
             # Leader exits while a descendant ignores SIGTERM (SIG_IGN installed before writing pid_file);
             # kill_process_group MUST poll pgid and escalate to SIGKILL to terminate the survivor.
