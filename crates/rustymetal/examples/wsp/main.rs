@@ -667,7 +667,7 @@ fn parse_verify_quant(args: &[String]) -> VerifyQuantArgs {
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     let Some(sub) = args.first() else {
-        die_usage("missing wsp subcommand (expected auto-deloop, verify-quant, edit, or apply-edits)");
+        die_usage("missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, apply-edits, or verify-quant)");
     };
     match sub.as_str() {
         "-h" | "--help" => {

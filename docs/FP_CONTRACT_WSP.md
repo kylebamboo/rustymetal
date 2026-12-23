@@ -841,13 +841,19 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
      order, when `λ_prev > 0.0`): `C₀[a, b] += λ_prev * (k[C[a]] * k[C[b]])` (`a >= b`).
   3. Add **absolute** `λ₂ > 0.0` (finite) to diagonal `0..|C|` (never `apply_relative_damping_t0`).
   4. Factor `C₀ = L Lᵀ` (`0-ULP` across threads and `R_BLK ∈ 1..=32`).
-- **Regime-1 (`Δ_des[:, C] = U_raw V_{raw,C}ᵀ`, `1 <= r <= 32`):** Solve `C₀ Y_C = V_{raw,C}`;
-  emit factors `(U = U_raw, V = λ₂ Y_C)`.
+- **Regime-1 (`Δ_des[:, C] = U_raw V_{raw,C}ᵀ`, `1 <= r <= 32`):** When targeting a matrix behind
+  post-norms / layer gains / shortconv (e.g., Gemma 4, Inkling 2), project `d_raw` via session MGS
+  (`project_candidate`) and apply the target pullback (`effective_dir_f64`) exactly once to obtain
+  `u_eff` before forming `U_raw = u_eff` and `V_{raw,C} = -α (u_effᵀ W[:, C])ᵀ`. Solve
+  `C₀ Y_C = V_{raw,C}`; emit factors `(U = U_raw, V = λ₂ Y_C)`.
 - **Regime-2 Woodbury (`W' K₁ ≈ V_*`, `1 <= r <= 32`, pre-down & pre-`down_exps_scale`, never
   `effective_dir_f64`):** Residual `R[m, a] = V_*[m, a] - Σ_{j=0..d_ff-1} f64::from(W[m, j]) * K₁[j, a]`;
   solve `C₀ Y_C = K_{1,C}`; form `S[a, b] = δ_{ab} + Σ_{p=0..|C|-1} K_{1,C}[p, a] * Y_C[p, b]`
-  (ascending `p`); factor `S`; solve `S M = I_r`; emit `(U = R M, V = Y_C)`. Matches the scalar
-  normal equation on `C` to `0-ULP` on identical inputs. `ΔW K₀ = 0` is NOT a `0-ULP` contract;
+  (ascending `p`); factor `S`; solve `S M = I_r`; emit `(U = R M, V = Y_C)`. Matches a
+  same-schedule scalar IEEE-754 `f64` Woodbury reference on `C` to `0-ULP` (bit-identical `U` and
+  `V`) on identical inputs, and matches the separate direct normal equation `ΔW_{:,C} (C₀_{C,C} +
+  K_{1,C} K_{1,C}ᵀ) = R K_{1,C}ᵀ` within `<= 1e-12` in `f64` (the two schedules are algebraically
+  equal but not generally bit-identical in IEEE-754 `f64`). `ΔW K₀ = 0` is NOT a `0-ULP` contract;
   T0 acceptance guards remain the accept test.
 - On guard accept, Regime-2 `K₁` vectors (`f64::to_bits` 16-char lowercase hex, `<= 4096` per target,
   finite, `norm > 0`) are appended to `session.json` `committed_keys` and unwound LIFO on rollback.

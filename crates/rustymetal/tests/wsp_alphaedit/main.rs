@@ -20,6 +20,7 @@ pub mod tiny_qwen4;
 pub mod tmp_path;
 
 mod cov_build;
+mod fix_packet_regressions;
 mod path1_addendum;
 mod solver_and_ops;
 

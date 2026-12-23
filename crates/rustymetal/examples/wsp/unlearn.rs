@@ -16,8 +16,8 @@ use rustymetal::wsp::miner::LabeledContrastiveSpan;
 use rustymetal::wsp::{
     ColumnTarget, CovCacheReader, DEFAULT_IGD_WARN_THRESHOLD, DEFAULT_MAX_NLL_DRIFT,
     DEFAULT_NULL_LAMBDA, DEFAULT_PREV_LAMBDA, DEFAULT_RIDGE_LAMBDA, EditOp, ExpertTarget,
-    MISSING_W0_IDENTITY_ERR, NullSpaceHyperparams, RouterDriftConfig, WeightEditSession,
-    base_nll_drift_from_slices_t0, check_kl_guard_t0, check_write_destination,
+    MISSING_W0_IDENTITY_ERR, NullSpaceHyperparams, RouterDriftConfig, TensorTarget,
+    WeightEditSession, base_nll_drift_from_slices_t0, check_kl_guard_t0, check_write_destination,
     default_unlearn_layer_range, locate_down_proj_columns, locate_moe_expert_columns,
     moe_router_drift_t0, parse_unlearn_layer_range, probe_depth_t0, resolve_ple_table,
     score_expert_specificity_t0, select_uncollided_ple_rows_t0,
@@ -32,6 +32,7 @@ pub struct UnlearnArgs {
     pub retain_spans: PathBuf,
     pub retain_records: Vec<LabeledContrastiveSpan>,
     pub load_cov: PathBuf,
+    pub cov_corpus_sha256: Option<String>,
     pub session_state: Option<PathBuf>,
     pub layer_range: Option<String>,
     pub top_experts: usize,
@@ -55,6 +56,7 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
     let mut forget_spans: Option<PathBuf> = None;
     let mut retain_spans: Option<PathBuf> = None;
     let mut load_cov: Option<PathBuf> = None;
+    let mut cov_corpus_sha256: Option<String> = None;
     let mut session_state: Option<PathBuf> = None;
     let mut layer_range: Option<String> = None;
     let mut top_experts: usize = 8;
@@ -89,10 +91,19 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
                 model = Some(PathBuf::from(v));
             }
             "--ple" | "--offload" => {
-                if i >= args.len() {
-                    die_usage(&format!("{arg} requires a value"));
-                }
+                die_usage(&format!(
+                    "{arg} is not supported yet; Slice 3 (wsp-qwen4-and-expert-lora) is required"
+                ));
+            }
+            "--cov-corpus-sha256" => {
+                let v = args
+                    .get(i)
+                    .unwrap_or_else(|| die_usage("--cov-corpus-sha256 requires a value"));
                 i += 1;
+                if v.len() != 64 || !v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    die_usage("--cov-corpus-sha256 must be a 64-char lowercase hex SHA-256");
+                }
+                cov_corpus_sha256 = Some(v.clone());
             }
             "--forget-spans" => {
                 let v = args.get(i).unwrap_or_else(|| die_usage("--forget-spans requires a value"));
@@ -242,6 +253,12 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
         if let Err(e) = check_write_destination(sp, &guards) {
             die_usage(&e.to_string());
         }
+        if std::fs::symlink_metadata(&out_edits).is_ok_and(|md| md.file_type().is_symlink()) {
+            die_usage(&format!(
+                "refusing to write WSP state/cov to symlink or non-regular path: {}",
+                out_edits.display()
+            ));
+        }
     }
     UnlearnArgs {
         model,
@@ -250,6 +267,7 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
         retain_spans,
         retain_records,
         load_cov,
+        cov_corpus_sha256,
         session_state,
         layer_range,
         top_experts,
@@ -288,8 +306,19 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
         .w0_sha256
         .clone();
     cov.verify_w0_sha256(&w0_sha)?;
+    if let Some(expected_corpus) = args.cov_corpus_sha256.as_deref() {
+        cov.verify_corpus_sha256(expected_corpus)?;
+    }
 
     let out_path = args.out_dir.join("edits.json");
+    if args.session_state.is_some()
+        && std::fs::symlink_metadata(&out_path).is_ok_and(|md| md.file_type().is_symlink())
+    {
+        return Err(Error::InvalidArgument(format!(
+            "refusing to write WSP state/cov to symlink or non-regular path: {}",
+            out_path.display()
+        )));
+    }
     let active_inputs = [
         args.forget_spans.as_path(),
         args.retain_spans.as_path(),
@@ -333,7 +362,7 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
     let mut last_kl = 0.0_f64;
 
     for &layer in &layers {
-        if !budget.take(2) {
+        if !budget.take(4) {
             break;
         }
         let h_f = model.hidden_states_at_exact(f_rec.neg_tokens(), &[layer])?[0]
@@ -353,22 +382,31 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
                 d_raw[c] -= f64::from(h_r[p * d_model + c]) / (r_pos.len() as f64);
             }
         }
-        let Ok(d_unit) = rustymetal::wsp::normalize_f64(&d_raw) else {
+        if rustymetal::wsp::normalize_f64(&d_raw).is_err() {
             continue;
-        };
+        }
         let f_taps = model.mlp_activations_at(f_rec.neg_tokens(), &[layer], Some(&f_pos), 1)?;
         let r_taps = model.mlp_activations_at(r_rec.pos_tokens(), &[layer], Some(&r_pos), 1)?;
         let base_r = extract_router_sparse(&r_taps[0])?;
 
-        let mut layer_ops: Vec<EditOp> = Vec::new();
+        let mut layer_ops: Vec<(TensorTarget, Vec<f64>, EditOp)> = Vec::new();
         if eff_target == TargetKind::Moe {
+            let exp_target = if model.gemma4.is_some() {
+                ExpertTarget::Gemma4MoeDown
+            } else {
+                ExpertTarget::MoeDown
+            };
             let ranked = specificity_map.get(&layer).map_or(&[][..], Vec::as_slice);
             for sp in ranked.iter().take(args.top_experts) {
+                let ttarget = TensorTarget::ExpertDown(sp.expert);
+                let Ok(d_res_unit) = session.project_candidate(layer, ttarget, &d_raw) else {
+                    continue;
+                };
                 let scored = locate_moe_expert_columns(
                     &model,
                     layer,
-                    ExpertTarget::MoeDown,
-                    &d_unit,
+                    exp_target,
+                    &d_res_unit,
                     &f_taps[0],
                     &r_taps[0],
                     args.top_cols,
@@ -378,65 +416,74 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
                     .filter(|c| c.expert == Some(sp.expert))
                     .map(|c| c.col)
                     .collect();
-                let cols = if cols.is_empty() { vec![0] } else { cols };
-                if let Ok(op) = build_regime1_low_rank_op(
+                if cols.is_empty() {
+                    continue;
+                }
+                let op = build_regime1_low_rank_op(
                     &model,
                     &session,
                     &cov,
                     layer,
                     TargetKind::Moe,
                     Some(sp.expert),
-                    &d_unit,
+                    &d_raw,
                     &cols,
                     1.0,
                     &args.hp,
                     args.dense_nullspace,
-                ) {
-                    layer_ops.push(op);
-                }
+                )?;
+                layer_ops.push((ttarget, d_res_unit, op));
             }
         } else {
-            let (fm, rm) = match (&f_taps[0].kind, &r_taps[0].kind) {
-                (MlpActivationKind::Dense { act: a }, MlpActivationKind::Dense { act: b }) => {
-                    (Some(mean_vec_f64(a)?), Some(mean_vec_f64(b)?))
-                }
-                _ => (None, None),
-            };
-            let scored = locate_down_proj_columns(
-                &model,
-                layer,
-                ColumnTarget::DenseMlp,
-                &d_unit,
-                fm.as_deref(),
-                rm.as_deref(),
-                args.top_cols,
-            )?;
-            let cols: Vec<usize> = scored.into_iter().map(|c| c.col).collect();
-            if !cols.is_empty()
-                && let Ok(op) = build_regime1_low_rank_op(
+            let ttarget = TensorTarget::SharedDown;
+            if let Ok(d_res_unit) = session.project_candidate(layer, ttarget, &d_raw) {
+                let (fm, rm) = match (&f_taps[0].kind, &r_taps[0].kind) {
+                    (MlpActivationKind::Dense { act: a }, MlpActivationKind::Dense { act: b })
+                    | (
+                        MlpActivationKind::Gemma4Parallel { dense_act: a, .. },
+                        MlpActivationKind::Gemma4Parallel { dense_act: b, .. },
+                    ) => (Some(mean_vec_f64(a)?), Some(mean_vec_f64(b)?)),
+                    _ => (None, None),
+                };
+                let scored = locate_down_proj_columns(
                     &model,
-                    &session,
-                    &cov,
                     layer,
-                    TargetKind::Dense,
-                    None,
-                    &d_unit,
-                    &cols,
-                    1.0,
-                    &args.hp,
-                    args.dense_nullspace,
-                )
-            {
-                layer_ops.push(op);
+                    ColumnTarget::DenseMlp,
+                    &d_res_unit,
+                    fm.as_deref(),
+                    rm.as_deref(),
+                    args.top_cols,
+                )?;
+                let cols: Vec<usize> = scored.into_iter().map(|c| c.col).collect();
+                if !cols.is_empty() {
+                    let op = build_regime1_low_rank_op(
+                        &model,
+                        &session,
+                        &cov,
+                        layer,
+                        TargetKind::Dense,
+                        None,
+                        &d_raw,
+                        &cols,
+                        1.0,
+                        &args.hp,
+                        args.dense_nullspace,
+                    )?;
+                    layer_ops.push((ttarget, d_res_unit, op));
+                }
             }
         }
 
-        for op in layer_ops {
-            if !budget.take(1) {
+        let guard_cost = 1 + usize::from(base_r.is_some());
+        for (ttarget, d_res_unit, op) in layer_ops {
+            if !budget.take(guard_cost) {
                 break;
             }
             session.snapshot();
-            session.apply(&mut model, &op)?;
+            if let Err(e) = session.apply(&mut model, &op) {
+                let _ = session.rollback(&mut model);
+                return Err(e);
+            }
             let (el, enlls) = eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
             let kl_rep = check_kl_guard_t0(&base_logits, &el, args.max_kl)?;
             last_kl = kl_rep.kl;
@@ -459,6 +506,7 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
                 }
             }
             if ok {
+                let _ = session.commit_direction(layer, ttarget, &d_res_unit);
                 let _ = session.commit();
                 accepted_any = true;
             } else {
@@ -472,11 +520,14 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
     let mut ple_rows_damped: usize = 0;
     if let Some(damp) = args.ple_damp {
         let tbl = resolve_ple_table(&model, 0)?;
+        rustymetal::ple_store::validate_ple_damp(damp, tbl.is_dense_float(), &tbl.format_ggml_name())?;
+        let Some(cfg) = model.qwen4.as_ref().and_then(|q4| q4.config.ple.as_ref()) else {
+            return Err(Error::Unsupported(
+                "wsp-ple: --ple-damp collision-guarded N-gram damping is currently supported only on Qwen4 PLE tables".into(),
+            ));
+        };
         let sha = tbl.shard_header_sha256().unwrap_or_default().to_string();
-        if damp < 1.0
-            && let Some(q4) = &model.qwen4
-            && let Some(cfg) = &q4.config.ple
-        {
+        if damp < 1.0 {
             let (rows, total_f) = select_uncollided_ple_rows_t0(
                 cfg,
                 tbl.rows(),
@@ -487,7 +538,7 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
                 eprintln!(
                     "warning: wsp unlearn --ple-damp skipped (all {total_f} forget PLE rows collide with retain corpus)"
                 );
-            } else {
+            } else if budget.take(1) {
                 session.snapshot();
                 let op = EditOp::DampPleRows {
                     table_id: 0,
@@ -495,10 +546,33 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
                     scale_f32_bits: damp.to_bits(),
                     ple_shard_sha256: sha,
                 };
-                session.apply(&mut model, &op)?;
-                let _ = session.commit();
-                ple_rows_damped = rows.len();
-                accepted_any = true;
+                if let Err(e) = session.apply(&mut model, &op) {
+                    let _ = session.rollback(&mut model);
+                    return Err(e);
+                }
+                let (el, enlls) = eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
+                let kl_rep = check_kl_guard_t0(&base_logits, &el, args.max_kl)?;
+                last_kl = kl_rep.kl;
+                let mut ok = kl_rep.passed;
+                if ok && base_seq_nlls.len() >= 2 && enlls.len() == base_seq_nlls.len() {
+                    let mid = base_seq_nlls.len() / 2;
+                    let nd = base_nll_drift_from_slices_t0(
+                        &base_seq_nlls[..mid],
+                        &base_seq_nlls[mid..],
+                        &enlls[..mid],
+                        &enlls[mid..],
+                        DEFAULT_MAX_NLL_DRIFT,
+                    )?;
+                    ok = nd.passed;
+                }
+                if ok {
+                    let _ = session.commit();
+                    ple_rows_damped = rows.len();
+                    accepted_any = true;
+                } else {
+                    let _ = session.rollback(&mut model)?;
+                    rustymetal::alloc::clear_cache();
+                }
             }
         }
     }
@@ -525,6 +599,7 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
         .unwrap_or(2);
     let out_doc = Json::Object(vec![
         ("schema_version".into(), Json::from_u64(schema_ver)),
+        ("cov_corpus_sha256".into(), Json::String(cov.header().corpus_sha256.clone())),
         ("accepted".into(), Json::Bool(accepted_any)),
         ("last_kl".into(), Json::from_f64(last_kl).unwrap_or(Json::Null)),
         ("ple_rows_damped".into(), Json::from_u64(ple_rows_damped as u64)),

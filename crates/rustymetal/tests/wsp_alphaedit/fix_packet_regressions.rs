@@ -1,0 +1,461 @@
+use crate::tmp_path::TmpPath;
+use crate::{bin, write_dense_bf16, write_moe_bf16};
+use rustymetal::gguf::{GgmlType, Gguf, Value};
+use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+use rustymetal::json::{self, Json};
+use rustymetal::nn::LlamaModel;
+use rustymetal::ple::PleTable;
+use rustymetal::ple_store::{PleTensorDescriptor, descriptor_from_gguf};
+use rustymetal::qwen4::PleConfig;
+use rustymetal::steer::MlpActivationKind;
+use rustymetal::wsp::{EditOp, WeightEditSession, decode_f64_hex};
+use rustymetal::{Device, Dtype};
+use std::process::Command;
+
+#[test]
+fn ple_streamed_vs_hostmap_cross_dtype_single_rdt_fractional_parity() {
+    // Regression for Fix Packet #6: F32 source 1.0029296875 * damp 0.75 -> BF16 must be 0x3f41
+    // (single-R_dt), NOT 0x3f40 (double-rounded BF16 intermediate), matching HostMap bit-for-bit
+    // on both cold miss and 2Q cache hit, and rolling back 0-ULP.
+    let work = TmpPath::dir("wsp-ple-rdt", "work");
+    let f32_path = work.join("ple_f32.gguf");
+    let rows = 12usize;
+    let cols = 32usize;
+    let probe_val: f32 = f32::from_bits(0x3f80_6000); // exact 1.0029296875; BF16(probe_val)=0x3f80, BF16(probe_val*0.75)=0x3f41
+    let mut raw = Vec::with_capacity(rows * cols * 4);
+    for r in 0..rows {
+        for c in 0..cols {
+            let v = if c == 0 { probe_val } else { probe_val + (r as f32) * 0.001 + (c as f32) * 0.0003 };
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let md = vec![("general.architecture".into(), Value::String("qwen4exp".into()))];
+    let specs = vec![TensorSpec {
+        name: "per_layer_token_embd.weight".into(),
+        ty: GgmlType::F32,
+        dims: vec![cols, rows],
+    }];
+    let f = std::fs::File::create(&f32_path).unwrap();
+    let mut w = GgufWriter::new(f, &md, specs).unwrap();
+    w.write_tensor(&raw).unwrap();
+    w.finish().unwrap();
+
+    let cfg = PleConfig {
+        layer: 0,
+        ngram_size: 2,
+        heads_per_ngram: 1,
+        head_dim: cols,
+        conv_kernel: 2,
+        eos_token_id: 0,
+        layer_multipliers: vec![3, 5],
+        head_offsets: vec![0],
+        head_vocab_sizes: vec![rows as u64],
+    };
+    let gg = Gguf::open(&f32_path, Device::Cpu).unwrap();
+    let desc: PleTensorDescriptor =
+        descriptor_from_gguf(&gg, 0, "per_layer_token_embd.weight", "per_layer_token_embd.scale")
+            .unwrap();
+    let data_off = desc.data_offset as usize;
+
+    let tbl_stream =
+        PleTable::from_streamed_descriptor(desc, 1 << 20, Dtype::BF16, 16 << 30).unwrap();
+    let tbl_host =
+        PleTable::from_mapped_file(&f32_path, data_off, rows, cols, GgmlType::F32, None).unwrap();
+
+    let toks = vec![1u32, 2, 3, 4];
+    let all_rows: Vec<u64> = (0..rows as u64).collect();
+
+    for dst_dt in [Dtype::BF16, Dtype::F16] {
+        let base_host = tbl_host.gather(&[], &toks, 1, &cfg, dst_dt, Device::Cpu).unwrap().to_bits().unwrap();
+        let base_stream = tbl_stream.gather(&[], &toks, 1, &cfg, dst_dt, Device::Cpu).unwrap().to_bits().unwrap();
+        assert_eq!(base_stream, base_host, "baseline HostMap == Streamed ({dst_dt:?})");
+
+        let undo_h = tbl_host.apply_row_damping(0, &all_rows, 0.75).unwrap();
+        let undo_s = tbl_stream.apply_row_damping(0, &all_rows, 0.75).unwrap();
+
+        let damped_host = tbl_host.gather(&[], &toks, 1, &cfg, dst_dt, Device::Cpu).unwrap().to_bits().unwrap();
+        let damped_stream_miss = tbl_stream.gather(&[], &toks, 1, &cfg, dst_dt, Device::Cpu).unwrap().to_bits().unwrap();
+        let damped_stream_hit = tbl_stream.gather(&[], &toks, 1, &cfg, dst_dt, Device::Cpu).unwrap().to_bits().unwrap();
+        assert_eq!(damped_stream_miss, damped_host, "cold-miss single-R_dt parity ({dst_dt:?})");
+        assert_eq!(damped_stream_hit, damped_host, "2Q-hit single-R_dt parity ({dst_dt:?})");
+        if dst_dt == Dtype::BF16 {
+            // Token 0 col 0 is `probe_val * 0.75` -> must be exact BF16 0x3f41 (NOT 0x3f40).
+            assert_eq!(damped_stream_miss[0], 0x3f41u32, "expected single-R_dt BF16 0x3f41");
+        }
+
+        tbl_host.restore_row_overlay(&undo_h);
+        tbl_stream.restore_row_overlay(&undo_s);
+        let rest_stream = tbl_stream.gather(&[], &toks, 1, &cfg, dst_dt, Device::Cpu).unwrap().to_bits().unwrap();
+        assert_eq!(rest_stream, base_host, "rollback restores exact baseline ({dst_dt:?})");
+    }
+}
+
+#[test]
+fn apply_damp_ple_rows_fails_closed_when_shard_sha_is_none() {
+    // Regression for Fix Packet #5: non-empty ple_shard_sha256 with loaded shard_header_sha256 == None
+    // must fail closed with `got none`.
+    let work = TmpPath::dir("wsp-ple-none-sha", "work");
+    let q4_path = work.join("tiny_q4.gguf");
+    crate::tiny_qwen4::write(&q4_path, &[]).unwrap();
+    let mut q4_model = Gguf::open(&q4_path, Device::Cpu).unwrap().load_model().unwrap();
+    // Replace PLE table with an in-memory dense table that has shard_header_sha256 == None,
+    // and attach it to a supported dense model via Gemma 4? Wait: Qwen4 is refused by WeightEditSession::new,
+    // so test via Gemma 4 PLE? Instead verify resolve_ple_table + Gemma 4 / test directly:
+    // Actually `tiny_qwen4` has `q4.ple_table`; verify `shard_header_sha256()` is None on `PleTable::from_f32`.
+    let rows = q4_model.qwen4.as_ref().unwrap().ple_table.as_ref().unwrap().rows();
+    let cols = q4_model.qwen4.as_ref().unwrap().ple_table.as_ref().unwrap().cols();
+    let mem_tbl = PleTable::from_f32(vec![1.0_f32; rows * cols], rows, cols).unwrap();
+    assert_eq!(mem_tbl.shard_header_sha256(), None);
+
+    // Build a dense Gemma 4 checkpoint (without PLE in config, so WeightEditSession::new succeeds)
+    // and attach the in-memory PleTable (`shard_header_sha256 == None`) to exercise `apply_damp_ple_rows`.
+    let g4_dir = work.join("gemma4");
+    crate::gemma4_safetensors::write_checkpoint(&g4_dir);
+    let mut g4_model = LlamaModel::load(&g4_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut g4_model).unwrap();
+    let mut sess = WeightEditSession::new(&g4_model).unwrap();
+    let fake_sha = "cd".repeat(32);
+    // Attach synthetic in-memory PLE table onto g4_model.gemma4.ple.
+    g4_model.gemma4.as_mut().unwrap().ple = Some(rustymetal::gemma4::Gemma4Ple {
+        dim: 1,
+        table: mem_tbl,
+        model_projection: rustymetal::nn::Linear::Dense {
+            w: rustymetal::Array::from_slice(&[0.0_f32, 0.0], &[1, 2], Device::Cpu).unwrap(),
+            bias: None,
+        },
+        projection_norm: rustymetal::nn::RmsNorm::new(
+            rustymetal::Array::from_slice(&[1.0_f32], &[1], Device::Cpu).unwrap(),
+            1e-6,
+        ),
+        s_p: 1.0,
+        s_ctx: 1.0,
+        s_comb: 1.0,
+    });
+    let err = crate::err_msg(
+        sess.apply(
+            &mut g4_model,
+            &EditOp::DampPleRows {
+                table_id: 0,
+                rows: vec![0],
+                scale_f32_bits: 0.0_f32.to_bits(),
+                ple_shard_sha256: fake_sha.clone(),
+            },
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(err, format!("WSP PLE shard identity mismatch (expected {fake_sha}, got none)"));
+    let _ = &mut q4_model;
+}
+
+#[test]
+fn cli_fix_packet_refusals_kv_axioms_unlearn_implant_and_slice3_flags() {
+    let work = TmpPath::dir("wsp-cli-fp", "work");
+    let moe_dir = work.join("moe");
+    write_moe_bf16(&moe_dir, 2, 16, 12, 4, 2, 0x1357_2468_9abc_def0);
+    let corpus_path = work.join("corpus.txt");
+    std::fs::write(&corpus_path, "abcdefghijklmnopabcdefgh").unwrap();
+    let cov_path = work.join("moe.cov");
+    let cov_l0_only = work.join("moe_l0.cov");
+
+    // Build full 2-layer MoE .cov and capture corpus_sha256.
+    let bc = Command::new(bin())
+        .args([
+            "wsp", "build-cov", "--model", moe_dir.to_str().unwrap(),
+            "--corpus", corpus_path.to_str().unwrap(),
+            "--save-cov", cov_path.to_str().unwrap(),
+            "--target", "moe", "--layers", "0,1", "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(bc.status.success(), "build-cov failed: {}", String::from_utf8_lossy(&bc.stderr));
+    let cov_reader = rustymetal::wsp::CovCacheReader::open(&cov_path).unwrap();
+    let good_corpus_sha = cov_reader.header().corpus_sha256.clone();
+
+    // Build layer-0-only .cov for missing-entry unlearn refusal test.
+    let bc0 = Command::new(bin())
+        .args([
+            "wsp", "build-cov", "--model", moe_dir.to_str().unwrap(),
+            "--corpus", corpus_path.to_str().unwrap(),
+            "--save-cov", cov_l0_only.to_str().unwrap(),
+            "--target", "moe", "--layers", "0", "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(bc0.status.success());
+
+    let spans_path = work.join("spans.jsonl");
+    std::fs::write(
+        &spans_path,
+        "{\"prompt_tokens\":[1,2,3,4,5,6,7,8],\"neg_span\":[2,5],\"pos_span\":[5,8]}\n",
+    )
+    .unwrap();
+
+    // 1. Item 10: missing wsp subcommand lists all subcommands.
+    let no_sub = Command::new(bin()).args(["wsp"]).output().unwrap();
+    assert_eq!(no_sub.status.code(), Some(2));
+    let ns_err = String::from_utf8_lossy(&no_sub.stderr);
+    for kw in ["build-cov", "unlearn", "probe-depth", "implant"] {
+        assert!(ns_err.contains(kw), "missing {kw} in {ns_err}");
+    }
+
+    // 2. Item 5: --ple and --offload explicitly refused with exit 2 noting Slice 3.
+    for sub in ["probe-depth", "unlearn", "implant"] {
+        for flag in ["--ple", "--offload"] {
+            let out = Command::new(bin()).args(["wsp", sub, flag, "x"]).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{sub} {flag} must exit 2");
+            let s = String::from_utf8_lossy(&out.stderr);
+            assert!(s.contains("wsp-qwen4-and-expert-lora"), "{sub} {flag} stderr={s}");
+        }
+    }
+
+    // 3. Item 4: unlearn propagates missing .cov entry and corrupted .cov payload (non-zero exit!).
+    let un_missing = Command::new(bin())
+        .args([
+            "wsp", "unlearn", "--model", moe_dir.to_str().unwrap(),
+            "--forget-spans", spans_path.to_str().unwrap(),
+            "--retain-spans", spans_path.to_str().unwrap(),
+            "--load-cov", cov_l0_only.to_str().unwrap(),
+            "--layer-range", "1..2", "--target", "moe", "--top-experts", "4", "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(!un_missing.status.success(), "missing .cov layer entry must fail");
+    assert!(String::from_utf8_lossy(&un_missing.stderr).contains("key mismatch"));
+
+    let bad_cov = work.join("corrupt.cov");
+    let mut bad_bytes = std::fs::read(&cov_path).unwrap();
+    let last = bad_bytes.len() - 1;
+    bad_bytes[last] ^= 0xff;
+    std::fs::write(&bad_cov, &bad_bytes).unwrap();
+    let un_corrupt = Command::new(bin())
+        .args([
+            "wsp", "unlearn", "--model", moe_dir.to_str().unwrap(),
+            "--forget-spans", spans_path.to_str().unwrap(),
+            "--retain-spans", spans_path.to_str().unwrap(),
+            "--load-cov", bad_cov.to_str().unwrap(),
+            "--layer-range", "0..2", "--target", "moe", "--top-experts", "4", "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(!un_corrupt.status.success(), "corrupted .cov must fail");
+    assert!(String::from_utf8_lossy(&un_corrupt.stderr).contains("integrity check failed"));
+
+    // 4. Item 4: unlearn --cov-corpus-sha256 provenance verification (match passes, wrong fails).
+    let wrong_sha = "00".repeat(32);
+    let un_bad_sha = Command::new(bin())
+        .args([
+            "wsp", "unlearn", "--model", moe_dir.to_str().unwrap(),
+            "--forget-spans", spans_path.to_str().unwrap(),
+            "--retain-spans", spans_path.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(),
+            "--cov-corpus-sha256", &wrong_sha,
+            "--layer-range", "0..1", "--target", "moe", "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(!un_bad_sha.status.success(), "mismatched --cov-corpus-sha256 must fail");
+    assert!(String::from_utf8_lossy(&un_bad_sha.stderr).contains("key mismatch"));
+
+    let un_ok_out = work.join("un_ok_sha");
+    let un_ok_sha = Command::new(bin())
+        .args([
+            "wsp", "unlearn", "--model", moe_dir.to_str().unwrap(),
+            "--forget-spans", spans_path.to_str().unwrap(),
+            "--retain-spans", spans_path.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(),
+            "--cov-corpus-sha256", &good_corpus_sha,
+            "--layer-range", "0..1", "--target", "moe", "--max-kl", "10.0",
+            "--out", un_ok_out.to_str().unwrap(), "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(un_ok_sha.status.success(), "matching --cov-corpus-sha256 failed: {}", String::from_utf8_lossy(&un_ok_sha.stderr));
+
+    // 5. Item 2a & 2b: `wsp edit --kv-axioms` refuses OOB layer (no panic) and inactive MoE expert!
+    let moe_model = LlamaModel::load(&moe_dir, Device::Cpu).unwrap();
+    let p0 = vec![1u32, 2, 3, 4, 5, 6];
+    let p1 = vec![7u32, 8, 9, 10, 11, 12];
+    let tap0 = moe_model.mlp_activations_at(&p0, &[0], Some(&[3]), 1).unwrap();
+    let tap1 = moe_model.mlp_activations_at(&p1, &[1], Some(&[4]), 1).unwrap();
+    let (active_l0, act_l0_f32, d_ff_exp) = match &tap0[0].kind {
+        MlpActivationKind::Moe { idx, expert_act, .. } => {
+            (idx.to_bits().unwrap(), expert_act.try_astype(Dtype::F32).unwrap().to_vec().unwrap(), expert_act.shape()[2])
+        }
+        _ => unreachable!(),
+    };
+    let inactive_e = (0u32..4).find(|e| !active_l0.contains(e)).unwrap();
+    let vd_hex: Vec<String> = (0..16).map(|i| format!("\"{:016x}\"", ((i as f64) * 0.01).to_bits())).collect();
+    let vd_str = vd_hex.join(",");
+
+    let oob_ax = work.join("oob_layer.jsonl");
+    std::fs::write(
+        &oob_ax,
+        format!("{{\"prompt_tokens\":[1,2,3,4,5,6],\"key_pos\":3,\"target_prompt_tokens\":[1,2,3,4,5,6],\"target_pos\":3,\"layer\":99,\"expert\":0,\"v_delta_f64_bits_hex\":[{vd_str}]}}\n"),
+    )
+    .unwrap();
+    let oob_res = Command::new(bin())
+        .args([
+            "wsp", "edit", "--model", moe_dir.to_str().unwrap(),
+            "--kv-axioms", oob_ax.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(), "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(!oob_res.status.success(), "OOB layer must fail cleanly without panic");
+    assert!(String::from_utf8_lossy(&oob_res.stderr).contains("out of range"));
+
+    let inact_ax = work.join("inactive_exp.jsonl");
+    std::fs::write(
+        &inact_ax,
+        format!("{{\"prompt_tokens\":[1,2,3,4,5,6],\"key_pos\":3,\"target_prompt_tokens\":[1,2,3,4,5,6],\"target_pos\":3,\"layer\":0,\"expert\":{inactive_e},\"v_delta_f64_bits_hex\":[{vd_str}]}}\n"),
+    )
+    .unwrap();
+    let inact_res = Command::new(bin())
+        .args([
+            "wsp", "edit", "--model", moe_dir.to_str().unwrap(),
+            "--kv-axioms", inact_ax.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(), "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(!inact_res.status.success(), "inactive explicit expert must be refused");
+    assert!(
+        String::from_utf8_lossy(&inact_res.stderr)
+            .contains(&format!("expert {inactive_e} was not routed at layer 0 pos 3"))
+    );
+
+    // 6. Items 2c & 3: 2-record / 2-layer MoE distinct-route implant + exact K1 verification +
+    //    rejection preserving prior session/bits + budget-exhaustion no-op + symlink refusal.
+    let two_rec_ax = work.join("two_rec.jsonl");
+    std::fs::write(
+        &two_rec_ax,
+        format!(
+            "{{\"prompt_tokens\":[1,2,3,4,5,6],\"key_pos\":3,\"target_prompt_tokens\":[1,2,3,4,5,6],\"target_pos\":3,\"layer\":0,\"v_delta_f64_bits_hex\":[{vd_str}]}}\n\
+             {{\"prompt_tokens\":[7,8,9,10,11,12],\"key_pos\":4,\"target_prompt_tokens\":[7,8,9,10,11,12],\"target_pos\":4,\"layer\":1,\"v_delta_f64_bits_hex\":[{vd_str}]}}\n"
+        ),
+    )
+    .unwrap();
+    let state_path = work.join("moe_state.json");
+    let out_acc = work.join("imp_2rec_acc");
+    let imp_acc = Command::new(bin())
+        .args([
+            "wsp", "implant", "--model", moe_dir.to_str().unwrap(),
+            "--axioms", two_rec_ax.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(),
+            "--session-state", state_path.to_str().unwrap(),
+            "--top-cols", "4", "--max-kl", "10.0", "--budget", "30",
+            "--out", out_acc.to_str().unwrap(), "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(imp_acc.status.success(), "2-rec implant failed: {}", String::from_utf8_lossy(&imp_acc.stderr));
+    let acc_doc = json::parse(&std::fs::read_to_string(out_acc.join("edits.json")).unwrap()).unwrap();
+    assert_eq!(acc_doc.get("accepted").and_then(Json::as_bool), Some(true));
+
+    // Verify stored K1 in session.json matches edited expert's exact pre-down activation (0-ULP)!
+    let state_bytes_before = std::fs::read(&state_path).unwrap();
+    let state_doc = json::parse(std::str::from_utf8(&state_bytes_before).unwrap()).unwrap();
+    let ck_arr = state_doc.get("committed_keys").and_then(Json::as_array).unwrap();
+    // Check slot 1's active expert at layer 0 (not slot 0!) matches act_l0_f32[1*d_ff_exp..2*d_ff_exp].
+    let exp_slot1 = active_l0[1] as usize;
+    let entry = ck_arr
+        .iter()
+        .find(|e| {
+            e.get("layer").and_then(Json::as_u64) == Some(0)
+                && e.get("target_kind").and_then(Json::as_str) == Some("moe_down")
+                && e.get("expert").and_then(Json::as_u64) == Some(exp_slot1 as u64)
+        })
+        .expect("expected committed_keys entry for slot 1 expert");
+    let saved_k1_hex =
+        entry.get("keys_f64_bits_hex").and_then(Json::as_array).unwrap()[0].as_array().unwrap();
+    let saved_k1: Vec<f64> = saved_k1_hex.iter().map(|v| decode_f64_hex(v).unwrap()).collect();
+    let expected_k1: Vec<f64> =
+        act_l0_f32[d_ff_exp..2 * d_ff_exp].iter().map(|&v| f64::from(v)).collect();
+    for (j, (&g, &w)) in saved_k1.iter().zip(&expected_k1).enumerate() {
+        assert_eq!(g.to_bits(), w.to_bits(), "K1[{j}] must match slot 1's actual pre-down activation 0-ULP");
+    }
+    let _ = tap1;
+
+    // Rejection test (max_kl = 0.0 on large delta): prior session.json preserved byte-for-byte & accepted == false!
+    let big_vd_hex: Vec<String> = (0..16).map(|i| format!("\"{:016x}\"", (2.5 + (i as f64) * 0.1).to_bits())).collect();
+    let big_ax = work.join("big_ax.jsonl");
+    std::fs::write(
+        &big_ax,
+        format!("{{\"prompt_tokens\":[1,2,3,4,5,6],\"key_pos\":3,\"target_prompt_tokens\":[1,2,3,4,5,6],\"target_pos\":3,\"layer\":0,\"v_delta_f64_bits_hex\":[{}]}}\n", big_vd_hex.join(",")),
+    )
+    .unwrap();
+    let out_rej = work.join("imp_rej");
+    let imp_rej = Command::new(bin())
+        .args([
+            "wsp", "implant", "--model", moe_dir.to_str().unwrap(),
+            "--axioms", big_ax.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(),
+            "--session-state", state_path.to_str().unwrap(),
+            "--top-cols", "4", "--max-kl", "0.0", "--budget", "30",
+            "--out", out_rej.to_str().unwrap(), "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(imp_rej.status.success(), "rejected implant failed: {}", String::from_utf8_lossy(&imp_rej.stderr));
+    let rej_doc = json::parse(&std::fs::read_to_string(out_rej.join("edits.json")).unwrap()).unwrap();
+    assert_eq!(rej_doc.get("accepted").and_then(Json::as_bool), Some(false));
+    assert_eq!(
+        std::fs::read(&state_path).unwrap(),
+        state_bytes_before,
+        "rejected implant MUST leave prior session.json byte-identical"
+    );
+    let acc_ops = acc_doc.get("ops").and_then(Json::as_array).unwrap().len();
+    let rej_ops = rej_doc.get("ops").and_then(Json::as_array).unwrap().len();
+    assert_eq!(rej_ops, acc_ops, "rejected implant MUST NOT append spurious ops");
+
+    // Budget exhaustion test (--budget 1): zero mutation, accepted == false.
+    let out_bud = work.join("imp_bud");
+    let imp_bud = Command::new(bin())
+        .args([
+            "wsp", "implant", "--model", moe_dir.to_str().unwrap(),
+            "--axioms", two_rec_ax.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(),
+            "--top-cols", "4", "--max-kl", "10.0", "--budget", "1",
+            "--out", out_bud.to_str().unwrap(), "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(imp_bud.status.success());
+    let bud_doc = json::parse(&std::fs::read_to_string(out_bud.join("edits.json")).unwrap()).unwrap();
+    assert_eq!(bud_doc.get("accepted").and_then(Json::as_bool), Some(false));
+    assert!(bud_doc.get("ops").and_then(Json::as_array).unwrap().is_empty());
+
+    // Item 10: symlink `<out>/edits.json` refused when `--session-state` is active.
+    let sym_dir = work.join("sym_out");
+    std::fs::create_dir_all(&sym_dir).unwrap();
+    let victim = work.join("victim.json");
+    std::fs::write(&victim, "{}").unwrap();
+    std::os::unix::fs::symlink(&victim, sym_dir.join("edits.json")).unwrap();
+    let sym_imp = Command::new(bin())
+        .args([
+            "wsp", "implant", "--model", moe_dir.to_str().unwrap(),
+            "--axioms", two_rec_ax.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(),
+            "--session-state", state_path.to_str().unwrap(),
+            "--out", sym_dir.to_str().unwrap(), "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(sym_imp.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&sym_imp.stderr).contains("refusing to write WSP state/cov to symlink"));
+
+    let sym_un = Command::new(bin())
+        .args([
+            "wsp", "unlearn", "--model", moe_dir.to_str().unwrap(),
+            "--forget-spans", spans_path.to_str().unwrap(),
+            "--retain-spans", spans_path.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(),
+            "--session-state", state_path.to_str().unwrap(),
+            "--out", sym_dir.to_str().unwrap(), "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(sym_un.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&sym_un.stderr).contains("refusing to write WSP state/cov to symlink"));
+    let _ = write_dense_bf16;
+}

@@ -12,9 +12,10 @@ use rustymetal::wsp::miner::{LabeledContrastiveSpan, mine_labeled_contrastive_sp
 use rustymetal::wsp::{
     ColumnTarget, CovCacheReader, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE, EditOp,
     ExpertTarget, KvAxiomRecord, MAX_LOW_RANK, MineConfig, NullSpaceHyperparams,
-    RouterDriftConfig, TargetKey, WeightEditSession, base_nll_drift_from_slices_t0,
+    RouterDriftConfig, TargetKey, TensorTarget, WeightEditSession, base_nll_drift_from_slices_t0,
     check_kl_guard_t0, check_predown_axiom_supported, check_ppl_guard_t0, moe_router_drift_t0,
-    prepare_and_factor_c0_t0, solve_regime1_t0, solve_regime2_woodbury_t0,
+    prepare_and_factor_c0_t0, regime1_pullback_dir_t0, solve_regime1_t0,
+    solve_regime2_woodbury_t0,
 };
 use rustymetal::{Dtype, Error, Result};
 use std::collections::BTreeMap;
@@ -130,7 +131,29 @@ fn read_weight_f32_expert(
     model: &LlamaModel,
     layer: usize,
     expert: usize,
-) -> Result<(Vec<f32>, usize, usize, ExpertTarget)> {
+) -> Result<(Vec<f32>, usize, usize, ExpertTarget, &'static str)> {
+    if let Some(g4) = &model.gemma4 {
+        let gl = g4.layers.get(layer).ok_or_else(|| {
+            Error::InvalidArgument(format!("layer {layer} out of range ({})", g4.layers.len()))
+        })?;
+        let Some(moe) = &gl.moe else {
+            return Err(Error::InvalidArgument(format!("Gemma 4 layer {layer} has no MoE branch")));
+        };
+        let Experts::Dense { w } = &moe.down_exps else {
+            return Err(Error::Unsupported(format!(
+                "Gemma 4 layer {layer} down_exps is not Experts::Dense"
+            )));
+        };
+        let &[num_e, rows, cols] = w.shape() else {
+            return Err(Error::Internal("expected 3-D expert down weight".into()));
+        };
+        if expert >= num_e {
+            return Err(Error::InvalidArgument(format!("expert {expert} out of range ({num_e})")));
+        }
+        let slice = w.try_slice(0, expert, expert + 1)?.try_reshape(&[rows, cols])?;
+        let vals = slice.try_astype(Dtype::F32)?.to_vec()?;
+        return Ok((vals, rows, cols, ExpertTarget::Gemma4MoeDown, "moe_down_parallel"));
+    }
     let FeedForward::Moe(moe) = &model.layers[layer].mlp else {
         return Err(Error::InvalidArgument(format!("layer {layer} is not FeedForward::Moe")));
     };
@@ -145,11 +168,12 @@ fn read_weight_f32_expert(
     }
     let slice = w.try_slice(0, expert, expert + 1)?.try_reshape(&[rows, cols])?;
     let vals = slice.try_astype(Dtype::F32)?.to_vec()?;
-    Ok((vals, rows, cols, ExpertTarget::MoeDown))
+    Ok((vals, rows, cols, ExpertTarget::MoeDown, "moe_down"))
 }
 
 /// Build a Regime-1 column-sparse (default) or full-width (`dense_nullspace == true`) `AddLowRank`
-/// / `AddExpertLowRank` candidate op for `Δ_des[:, C] = -alpha * u_raw * (u_raw^T W[:, C])`.
+/// / `AddExpertLowRank` candidate op for `Δ_des[:, C] = -alpha * u_eff * (u_eff^T W[:, C])`,
+/// applying the target's session MGS and linear pullback (`effective_dir_f64`) **exactly once**.
 #[allow(clippy::too_many_arguments)]
 pub fn build_regime1_low_rank_op(
     model: &LlamaModel,
@@ -158,7 +182,7 @@ pub fn build_regime1_low_rank_op(
     layer: usize,
     eff_target: TargetKind,
     expert: Option<usize>,
-    d_unit: &[f64],
+    d_raw: &[f64],
     located_cols: &[usize],
     alpha: f32,
     hp: &NullSpaceHyperparams,
@@ -170,16 +194,21 @@ pub fn build_regime1_low_rank_op(
         .w0_sha256
         .as_str();
     cov.verify_w0_sha256(w0_sha)?;
-    let (w_f32, rows, d_ff, key, tk_name, exp_target_opt) = match (eff_target, expert) {
+    let (w_f32, rows, d_ff, key, ttarget, tk_name, exp_target_opt) = match (eff_target, expert) {
         (TargetKind::Moe, Some(e)) => {
-            let (wf, r, c, et) = read_weight_f32_expert(model, layer, e)?;
-            (wf, r, c, TargetKey::MoeDown(layer, e), "moe_down", Some((et, e)))
+            let (wf, r, c, et, tk) = read_weight_f32_expert(model, layer, e)?;
+            let key = match et {
+                ExpertTarget::Gemma4MoeDown => TargetKey::Gemma4MoeDown(layer, e),
+                ExpertTarget::MoeDown => TargetKey::MoeDown(layer, e),
+            };
+            (wf, r, c, key, TensorTarget::ExpertDown(e), tk, Some((et, e)))
         }
         _ => {
             let (wf, r, c) = read_weight_f32_dense(model, layer)?;
-            (wf, r, c, TargetKey::DenseMlp(layer), "dense_mlp", None)
+            (wf, r, c, TargetKey::DenseMlp(layer), TensorTarget::SharedDown, "dense_mlp", None)
         }
     };
+    let (_, u_eff) = regime1_pullback_dir_t0(model, session, layer, ttarget, d_raw)?;
     let cols_opt: Option<Vec<u32>> = if dense_nullspace {
         None
     } else {
@@ -208,11 +237,11 @@ pub fn build_regime1_low_rank_op(
         let j = cols_opt.as_ref().map_or(p, |cs| cs[p] as usize);
         let mut dot = 0.0_f64;
         for m in 0..rows {
-            dot += d_unit[m] * f64::from(w_f32[m * d_ff + j]);
+            dot += u_eff[m] * f64::from(w_f32[m * d_ff + j]);
         }
         v_raw_c[p] = -f64::from(alpha) * dot;
     }
-    let factors = solve_regime1_t0(&c0, d_unit, &v_raw_c, rows, 1, hp.lambda2, 1)?;
+    let factors = solve_regime1_t0(&c0, &u_eff, &v_raw_c, rows, 1, hp.lambda2, 1)?;
     match exp_target_opt {
         Some((et, e)) => Ok(EditOp::AddExpertLowRank {
             layer,
@@ -282,10 +311,41 @@ pub fn run_kv_axioms_edit(
         .as_str();
     cov.verify_w0_sha256(w0_sha)?;
 
-    let ref_ax = &axioms[0];
-    let (base_logits, base_seq_nlls) =
-        eval_kl_and_nlls(model, &ref_ax.prompt_tokens, ref_ax.key_pos)?;
-    let _ = budget.take(1);
+    // Upfront bounds check on every axiom's layer before any forward pass or mutation.
+    for ax in axioms {
+        if ax.layer >= model.layers.len() {
+            return Err(Error::InvalidArgument(format!(
+                "wsp-nullspace: layer {} out of range for model with {} layers",
+                ax.layer,
+                model.layers.len()
+            )));
+        }
+    }
+
+    let mut outcome = NullSpaceOutcome {
+        accepted_any: false,
+        last_kl: 0.0,
+        last_ppl_rel: None,
+        last_nll_drift: None,
+        last_router_passed: None,
+    };
+
+    // Pin KL/NLL guard baselines across EVERY distinct `(prompt_tokens, key_pos)` in `axioms`.
+    type KlBaseline = (Vec<u32>, usize, Vec<f32>, Vec<f64>);
+    let mut kl_baselines: Vec<KlBaseline> = Vec::new();
+    for ax in axioms {
+        if kl_baselines
+            .iter()
+            .any(|(toks, pos, _, _)| *pos == ax.key_pos && toks == &ax.prompt_tokens)
+        {
+            continue;
+        }
+        if !budget.take(1) {
+            return Ok(outcome);
+        }
+        let (bl, bn) = eval_kl_and_nlls(model, &ax.prompt_tokens, ax.key_pos)?;
+        kl_baselines.push((ax.prompt_tokens.clone(), ax.key_pos, bl, bn));
+    }
     let base_ppl_nll = match corpus_ids {
         Some(c) if budget.take(1) => Some(eval_mean_nll(model, c)?),
         _ => None,
@@ -296,14 +356,6 @@ pub fn run_kv_axioms_edit(
     for ax in axioms {
         groups.entry((ax.layer, ax.expert)).or_default().push(ax);
     }
-
-    let mut outcome = NullSpaceOutcome {
-        accepted_any: false,
-        last_kl: 0.0,
-        last_ppl_rel: None,
-        last_nll_drift: None,
-        last_router_passed: None,
-    };
 
     for ((layer, exp_opt), recs) in groups {
         let rank = recs.len();
@@ -318,8 +370,8 @@ pub fn run_kv_axioms_edit(
             let e = exp_opt.ok_or_else(|| {
                 Error::InvalidArgument(format!("layer {layer} is MoE; axiom requires expert field"))
             })?;
-            let (wf, r, c, et) = read_weight_f32_expert(model, layer, e)?;
-            (wf, r, c, TargetKey::MoeDown(layer, e), "moe_down", Some((et, e)))
+            let (wf, r, c, et, tk) = read_weight_f32_expert(model, layer, e)?;
+            (wf, r, c, TargetKey::MoeDown(layer, e), tk, Some((et, e)))
         } else {
             let (wf, r, c) = read_weight_f32_dense(model, layer)?;
             (wf, r, c, TargetKey::DenseMlp(layer), "dense_mlp", None)
@@ -328,23 +380,39 @@ pub fn run_kv_axioms_edit(
         let mut k1_mat = vec![0.0_f64; d_ff * rank];
         let mut k1_vecs: Vec<Vec<f64>> = Vec::with_capacity(rank);
         let mut v_delta_mat = vec![0.0_f64; rows * rank];
-        let mut base_router_seq: Option<SparseRouterSeq> = None;
+        let mut group_router_baselines: Vec<(Vec<u32>, usize, SparseRouterSeq)> = Vec::new();
+        let mut budget_ok = true;
 
         for (a, ax) in recs.iter().enumerate() {
+            let step_cost = 1 + if ax.v_delta_f64.is_none() { 2 } else { 0 };
+            if !budget.take(step_cost) {
+                budget_ok = false;
+                break;
+            }
             let taps = model.mlp_activations_at(&ax.prompt_tokens, &[layer], Some(&[ax.key_pos]), 1)?;
-            let _ = budget.take(1);
-            if base_router_seq.is_none() {
-                base_router_seq = extract_router_sparse(&taps[0])?;
+            if let Some(r_seq) = extract_router_sparse(&taps[0])?
+                && !group_router_baselines
+                    .iter()
+                    .any(|(toks, pos, _)| *pos == ax.key_pos && toks == &ax.prompt_tokens)
+            {
+                group_router_baselines.push((ax.prompt_tokens.clone(), ax.key_pos, r_seq));
             }
             let k_vec: Vec<f64> = match &taps[0].kind {
                 MlpActivationKind::Dense { act } => {
                     act.try_astype(Dtype::F32)?.to_vec()?.into_iter().map(f64::from).collect()
                 }
                 MlpActivationKind::Moe { idx, expert_act, .. } => {
-                    let want_e = exp_opt.unwrap_or(0) as u32;
+                    let want_e = exp_opt.ok_or_else(|| {
+                        Error::InvalidArgument(format!("layer {layer} is MoE; axiom requires expert field"))
+                    })? as u32;
                     let idx_u32 = idx.to_bits()?;
                     let act_f32 = expert_act.try_astype(Dtype::F32)?.to_vec()?;
-                    let slot = idx_u32.iter().position(|&id| id == want_e).unwrap_or(0);
+                    let slot = idx_u32.iter().position(|&id| id == want_e).ok_or_else(|| {
+                        Error::InvalidArgument(format!(
+                            "wsp-nullspace: expert {want_e} was not routed at layer {layer} pos {}",
+                            ax.key_pos
+                        ))
+                    })?;
                     act_f32[slot * d_ff..(slot + 1) * d_ff]
                         .iter()
                         .map(|&v| f64::from(v))
@@ -373,13 +441,12 @@ pub fn run_kv_axioms_edit(
                 }
                 vd.clone()
             } else {
-                let h_cur = model.hidden_states_at(&ax.prompt_tokens, &[layer])?[0]
+                let h_cur = model.hidden_states_at_exact(&ax.prompt_tokens, &[layer])?[0]
                     .try_astype(Dtype::F32)?
                     .to_vec()?;
-                let h_tgt = model.hidden_states_at(&ax.target_prompt_tokens, &[layer])?[0]
+                let h_tgt = model.hidden_states_at_exact(&ax.target_prompt_tokens, &[layer])?[0]
                     .try_astype(Dtype::F32)?
                     .to_vec()?;
-                let _ = budget.take(2);
                 let c_row = &h_cur[ax.key_pos * d_model..(ax.key_pos + 1) * d_model];
                 let t_row = &h_tgt[ax.target_pos * d_model..(ax.target_pos + 1) * d_model];
                 t_row.iter().zip(c_row).map(|(&t, &c)| f64::from(t) - f64::from(c)).collect()
@@ -387,6 +454,17 @@ pub fn run_kv_axioms_edit(
             for m in 0..rows {
                 v_delta_mat[m * rank + a] = delta_vec[m];
             }
+        }
+        if !budget_ok {
+            break;
+        }
+
+        // Reserve post-edit guard forward budget BEFORE mutating model weights.
+        let guard_cost = kl_baselines.len()
+            + usize::from(base_ppl_nll.is_some())
+            + group_router_baselines.len();
+        if !budget.take(guard_cost) {
+            break;
         }
 
         let cols_opt = if dense_nullspace {
@@ -435,46 +513,67 @@ pub fn run_kv_axioms_edit(
         };
 
         session.snapshot();
-        session.apply(model, &op)?;
-        session.push_committed_keys(key, k1_vecs)?;
+        let apply_res: Result<()> = (|| {
+            session.apply(model, &op)?;
+            session.push_committed_keys(key, k1_vecs)?;
+            Ok(())
+        })();
+        if let Err(e) = apply_res {
+            let _ = session.rollback(model);
+            return Err(e);
+        }
 
-        let (edit_logits, edit_seq_nlls) =
-            eval_kl_and_nlls(model, &ref_ax.prompt_tokens, ref_ax.key_pos)?;
-        let _ = budget.take(1);
-        let kl_rep = check_kl_guard_t0(&base_logits, &edit_logits, max_kl)?;
-        outcome.last_kl = kl_rep.kl;
-        let nll_ok = if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
-            let mid = base_seq_nlls.len() / 2;
-            let nd = base_nll_drift_from_slices_t0(
-                &base_seq_nlls[..mid],
-                &base_seq_nlls[mid..],
-                &edit_seq_nlls[..mid],
-                &edit_seq_nlls[mid..],
-                max_nll_drift,
-            )?;
-            outcome.last_nll_drift = Some(nd.dd_nll);
-            nd.passed
-        } else {
-            true
-        };
-        let mut ok = kl_rep.passed && nll_ok;
+        let mut ok = true;
+        let mut worst_kl = 0.0_f64;
+        for (prompt_tokens, key_pos, base_logits, base_seq_nlls) in &kl_baselines {
+            let (edit_logits, edit_seq_nlls) = eval_kl_and_nlls(model, prompt_tokens, *key_pos)?;
+            let kl_rep = check_kl_guard_t0(base_logits, &edit_logits, max_kl)?;
+            if kl_rep.kl > worst_kl {
+                worst_kl = kl_rep.kl;
+            }
+            let nll_ok = if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
+                let mid = base_seq_nlls.len() / 2;
+                let nd = base_nll_drift_from_slices_t0(
+                    &base_seq_nlls[..mid],
+                    &base_seq_nlls[mid..],
+                    &edit_seq_nlls[..mid],
+                    &edit_seq_nlls[mid..],
+                    max_nll_drift,
+                )?;
+                outcome.last_nll_drift = Some(nd.dd_nll);
+                nd.passed
+            } else {
+                true
+            };
+            if !kl_rep.passed || !nll_ok {
+                ok = false;
+                break;
+            }
+        }
+        outcome.last_kl = worst_kl;
+
         if ok && let (Some(c), Some(bnll)) = (corpus_ids, base_ppl_nll) {
             let enll = eval_mean_nll(model, c)?;
-            let _ = budget.take(1);
             let pr = check_ppl_guard_t0(bnll, enll, DEFAULT_MAX_PPL_REL_CHANGE)?;
             outcome.last_ppl_rel = Some(pr.rel_change);
             ok = pr.passed;
         }
-        if ok && let Some(ref base_r) = base_router_seq {
-            let new_taps =
-                model.mlp_activations_at(&ref_ax.prompt_tokens, &[layer], Some(&[ref_ax.key_pos]), 1)?;
-            let _ = budget.take(1);
-            if let Some(new_r) = extract_router_sparse(&new_taps[0])? {
-                let rs = moe_router_drift_t0(base_r, &new_r)?;
-                let rp = rs.passes(&RouterDriftConfig::default())?;
-                outcome.last_router_passed = Some(rp);
-                ok = rp;
+        if ok && !group_router_baselines.is_empty() {
+            let mut router_all_ok = true;
+            for (prompt_tokens, key_pos, base_r) in &group_router_baselines {
+                let new_taps =
+                    model.mlp_activations_at(prompt_tokens, &[layer], Some(&[*key_pos]), 1)?;
+                if let Some(new_r) = extract_router_sparse(&new_taps[0])? {
+                    let rs = moe_router_drift_t0(base_r, &new_r)?;
+                    let rp = rs.passes(&RouterDriftConfig::default())?;
+                    if !rp {
+                        router_all_ok = false;
+                        break;
+                    }
+                }
             }
+            outcome.last_router_passed = Some(router_all_ok);
+            ok = router_all_ok;
         }
         if ok {
             let _ = session.commit();
@@ -493,7 +592,7 @@ usage:
   rustymetal wsp auto-deloop --model <dir|file.gguf> --prompts <file> --budget <10|25|50> [options]
   rustymetal wsp edit --model <dir|file.gguf> (--contrastive-spans <jsonl> | --kv-axioms <jsonl> --load-cov <cov>) [options]
   rustymetal wsp build-cov --model <dir> --corpus <txt> --save-cov <path.cov> [--target dense|moe|auto] [--layers <spec>] [--layer-chunk <n>] [--ctx 512] [--max-tokens <n>] [--cpu]
-  rustymetal wsp unlearn --model <dir|.gguf> --forget-spans <jsonl> --retain-spans <jsonl> --load-cov <path.cov> [--session-state <p>] [--span-only] [--layer-range <a..b>] [--top-experts <n>] [--audit-layers [<spec>]] [--ple-damp <f>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
+  rustymetal wsp unlearn --model <dir|.gguf> --forget-spans <jsonl> --retain-spans <jsonl> --load-cov <path.cov> [--cov-corpus-sha256 <64-hex>] [--session-state <p>] [--span-only] [--layer-range <a..b>] [--top-experts <n>] [--audit-layers [<spec>]] [--ple-damp <f>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
   rustymetal wsp probe-depth --model <dir|.gguf> --spans <jsonl> [--layers <spec>] [--wsp-patch <p>] [--igd-warn 0.5] [--out <p>] [--cpu]
   rustymetal wsp implant --model <dir|.gguf> --axioms <jsonl> --load-cov <path.cov> [--session-state <p>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
   rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json> --out <dir|file.gguf> [options]

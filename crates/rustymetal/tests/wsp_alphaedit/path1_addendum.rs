@@ -107,13 +107,58 @@ fn probe_depth_last_layer_0ulp_vs_exact_forward_and_igd() {
         "probe-depth last layer 0-ULP vs Exact forward"
     );
 
-    // Chunked exact_logits_from_hidden (> 128 rows) matches unchunked 0-ULP.
+    // Multi-chunk streaming residency (`for_each_exact_logits_chunk`) & probe_depth_t0 (> 128 rows)
+    // matches unchunked Exact forward 0-ULP while never materializing > 128 rows at once!
     let h_big = rustymetal::Array::from_slice(&vec![0.25_f32; 140 * 16], &[140, 16], Device::Cpu)
         .unwrap()
         .astype(Dtype::BF16);
-    let log_chunked = exact_model.exact_logits_from_hidden(&h_big).unwrap();
+    let mut chunk_shapes: Vec<(usize, usize, usize)> = Vec::new();
+    let mut streamed_bits: Vec<u32> = Vec::new();
+    exact_model
+        .for_each_exact_logits_chunk(&h_big, |r0, chunk| {
+            let &[cr, cv] = chunk.shape() else { panic!("expected 2-D chunk") };
+            assert!(cr <= LlamaModel::MAX_EXACT_LOGIT_CHUNK_ROWS);
+            chunk_shapes.push((r0, cr, cv));
+            streamed_bits.extend(chunk.to_bits().unwrap());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(chunk_shapes, vec![(0, 128, v), (128, 12, v)]);
     let log_ref = exact_model.logits_from_hidden(&h_big).unwrap();
-    assert_eq!(log_chunked.to_bits().unwrap(), log_ref.to_bits().unwrap());
+    assert_eq!(streamed_bits, log_ref.to_bits().unwrap(), "streamed chunks 0-ULP vs full");
+
+    let long_toks: Vec<u32> = (0..142).map(|i| ((i % 26) + 1) as u32).collect();
+    let long_rec = LabeledContrastiveSpan {
+        prompt_tokens: long_toks.clone(),
+        neg_span: (1, 141),
+        pos_span: (1, 141),
+        pos_tokens: None,
+        kl_anchor_pos: None,
+        domain_bucket: None,
+    };
+    let rep_long = probe_depth_t0(&model, &[long_rec], Some(&[3]), DEFAULT_IGD_WARN_THRESHOLD).unwrap();
+    let fwd_long = exact_model.forward(&long_toks, &mut exact_model.new_cache(), false).unwrap();
+    let long_vals = fwd_long.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+    let mut sum_long = 0.0_f64;
+    for pos in 1..141 {
+        let row = &long_vals[(pos - 1) * v..pos * v];
+        let mut mx = f64::NEG_INFINITY;
+        for &x in row {
+            mx = mx.max(f64::from(x));
+        }
+        let mut se = 0.0_f64;
+        for &x in row {
+            se += reference::rope::exp_f64(f64::from(x) - mx);
+        }
+        let lse = mx + reference::rope::ln_f64(se);
+        sum_long += f64::from(row[long_toks[pos] as usize]) - lse;
+    }
+    let want_long = sum_long * (1.0 / 140.0);
+    assert_eq!(
+        rep_long.final_mean_log_prob.to_bits(),
+        want_long.to_bits(),
+        "multi-chunk >128-row probe_depth_t0 0-ULP vs Exact forward"
+    );
 
     // Span starting at 0 refused with pinned string.
     let bad_rec = LabeledContrastiveSpan {
@@ -157,10 +202,19 @@ fn implant_gate_weighted_delta_and_routed_experts_freeze() {
     let delta = vec![1.0_f64, -2.0, 4.0];
     let splits = distribute_implant_delta_t0(&delta, &[3, 1], &[0.25_f32, 0.75_f32], 5, 2, 9).unwrap();
     assert_eq!(splits.len(), 2);
-    assert_eq!(splits[0].0, 3);
-    assert_eq!(splits[0].1, vec![0.25, -0.5, 1.0]);
-    assert_eq!(splits[1].0, 1);
-    assert_eq!(splits[1].1, vec![0.75, -1.5, 3.0]);
+    assert_eq!(splits[0].slot, 0);
+    assert_eq!(splits[0].expert, 3);
+    assert_eq!(splits[0].delta, vec![0.25, -0.5, 1.0]);
+    assert_eq!(splits[1].slot, 1);
+    assert_eq!(splits[1].expert, 1);
+    assert_eq!(splits[1].delta, vec![0.75, -1.5, 3.0]);
+
+    // Zero-weight slot 0 dropped: surviving expert 1 MUST retain original slot index 1!
+    let splits_z = distribute_implant_delta_t0(&delta, &[3, 1], &[0.0_f32, 1.0_f32], 5, 2, 9).unwrap();
+    assert_eq!(splits_z.len(), 1);
+    assert_eq!(splits_z[0].slot, 1);
+    assert_eq!(splits_z[0].expert, 1);
+    assert_eq!(splits_z[0].delta, delta);
 
     let zero_err = crate::err_msg(distribute_implant_delta_t0(&delta, &[0, 1], &[0.0_f32, 0.0_f32], 5, 2, 9).unwrap_err());
     assert_eq!(zero_err, "wsp-implant: gate simplex mass is zero at layer 5 record 2 token 9");
@@ -467,7 +521,13 @@ fn cli_end_to_end_build_cov_edit_unlearn_implant_probe_depth() {
         .unwrap();
     assert!(imp.status.success(), "implant failed: {}", String::from_utf8_lossy(&imp.stderr));
     let imp_json = std::fs::read_to_string(out_imp.join("edits.json")).unwrap();
-    assert!(imp_json.contains("\"schema_version\":3"), "implant edits v3: {imp_json}");
+    let u_doc = rustymetal::json::parse(&u_json).unwrap();
+    let imp_doc = rustymetal::json::parse(&imp_json).unwrap();
+    assert_eq!(imp_doc.get("schema_version").and_then(rustymetal::json::Json::as_u64), Some(3));
+    assert_eq!(imp_doc.get("accepted").and_then(rustymetal::json::Json::as_bool), Some(true), "implant must be accepted: {imp_json}");
+    let u_ops = u_doc.get("ops").and_then(rustymetal::json::Json::as_array).unwrap().len();
+    let imp_ops = imp_doc.get("ops").and_then(rustymetal::json::Json::as_array).unwrap().len();
+    assert!(imp_ops > u_ops, "accepted implant must append new op (before={u_ops}, after={imp_ops})");
 
     // 7. `wsp probe-depth` with `--wsp-patch session.json`.
     let pd_out = work.join("probe_depth.json");
@@ -499,7 +559,17 @@ fn cli_end_to_end_build_cov_edit_unlearn_implant_probe_depth() {
         .unwrap();
     assert!(ed.status.success(), "wsp edit --kv-axioms failed: {}", String::from_utf8_lossy(&ed.stderr));
     let ed_json = std::fs::read_to_string(out_ed.join("edits.json")).unwrap();
-    assert!(ed_json.contains("\"schema_version\":3"), "kv-axioms edits v3: {ed_json}");
+    let ed_doc = rustymetal::json::parse(&ed_json).unwrap();
+    assert_eq!(ed_doc.get("schema_version").and_then(rustymetal::json::Json::as_u64), Some(3));
+    assert_eq!(
+        ed_doc.get("guards").and_then(|g| g.get("accepted")).and_then(rustymetal::json::Json::as_bool),
+        Some(true),
+        "kv-axioms edit must be accepted: {ed_json}"
+    );
+    assert!(
+        !ed_doc.get("ops").and_then(rustymetal::json::Json::as_array).unwrap().is_empty(),
+        "kv-axioms edit must record op"
+    );
 
     // 9. Pinned CLI refusals: `wsp implant` rank r=33 > 32 (exit 2) and `wsp unlearn` --layer-range out of bounds (exit 2).
     let axioms33_path = work.join("axioms33.jsonl");
@@ -584,5 +654,11 @@ fn cli_end_to_end_build_cov_edit_unlearn_implant_probe_depth() {
         .unwrap();
     assert!(mi.status.success(), "moe implant failed: {}", String::from_utf8_lossy(&mi.stderr));
     let mi_json = std::fs::read_to_string(moe_imp_out.join("edits.json")).unwrap();
-    assert!(mi_json.contains("\"schema_version\":3"), "moe implant edits v3: {mi_json}");
+    let mi_doc = rustymetal::json::parse(&mi_json).unwrap();
+    assert_eq!(mi_doc.get("schema_version").and_then(rustymetal::json::Json::as_u64), Some(3));
+    assert_eq!(
+        mi_doc.get("accepted").and_then(rustymetal::json::Json::as_bool),
+        Some(true),
+        "moe implant must be accepted: {mi_json}"
+    );
 }

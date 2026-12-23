@@ -58,7 +58,7 @@ impl RandomAccessBlob for PreadFile {
 #[derive(Clone)]
 pub struct TableBinding { pub desc: PleTensorDescriptor, pub blob: Arc<dyn RandomAccessBlob> }
 #[derive(Clone)]
-struct MissJob { key: RowKey, blob: Arc<dyn RandomAccessBlob>, byte_offset: u64, row_bytes: usize, cols: usize, format: crate::offload::OffloadWeightFormat, scale: Option<f32>, dt: Dtype }
+struct MissJob { key: RowKey, blob: Arc<dyn RandomAccessBlob>, byte_offset: u64, row_bytes: usize, cols: usize, format: crate::offload::OffloadWeightFormat, scale: Option<f32>, overlay_damp: Option<f32>, dt: Dtype }
 struct PoolShared { shutdown: bool, alive_workers: usize, in_progress: usize, worker_panicked: bool, jobs: Vec<MissJob>, next_job: usize, results: Vec<Option<Result<(RowKey, RowWords)>>> }
 struct InflightStep { batch_id: u64, plan: Vec<(u16, Option<u64>, usize)>, plan_elems: usize }
 
@@ -111,7 +111,18 @@ impl PlePrefetchPool {
                     raw.resize(job.row_bytes, 0); f32_buf.resize(job.cols, 0.0);
                     let res = job.blob.read_exact_at(job.byte_offset, &mut raw)
                         .and_then(|()| job.format.decode_row_f32(&mut f32_buf, &raw, job.scale))
-                        .and_then(|()| RowWords::from_f32_slice(&f32_buf, job.dt))
+                        .and_then(|()| {
+                            if let Some(sc) = job.overlay_damp {
+                                if sc == 0.0 {
+                                    f32_buf.fill(0.0_f32);
+                                } else {
+                                    for v in &mut f32_buf {
+                                        *v = reference::ops::mul(*v, sc);
+                                    }
+                                }
+                            }
+                            RowWords::from_f32_slice(&f32_buf, job.dt)
+                        })
                         .map(|rw| (job.key, rw));
                     let mut st = sh.0.lock().unwrap_or_else(PoisonError::into_inner);
                     if idx < st.results.len() { st.results[idx] = Some(res); }
@@ -125,6 +136,11 @@ impl PlePrefetchPool {
     }
 
     pub fn submit_step(&mut self, tables: &BTreeMap<u16, TableBinding>, cache: &PleRowCache2Q, requests: &[(u16, Option<u64>)], tokens_len: usize, total_out_cols: usize) -> core::result::Result<u64, PleStoreError> {
+        self.submit_step_with_overlay(tables, cache, &BTreeMap::new(), requests, tokens_len, total_out_cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_step_with_overlay(&mut self, tables: &BTreeMap<u16, TableBinding>, cache: &PleRowCache2Q, overlay: &BTreeMap<RowKey, f32>, requests: &[(u16, Option<u64>)], tokens_len: usize, total_out_cols: usize) -> core::result::Result<u64, PleStoreError> {
         if let Some(inf) = &self.inflight { return Err(PleStoreError::BatchAlreadyInFlight { batch_id: inf.batch_id }); }
         if tokens_len == 0 || requests.is_empty() || !requests.len().is_multiple_of(tokens_len) {
             return Err(PleStoreError::DimensionOverflow { table_id: 0, row: 0, col_cursor: requests.len(), seg_cols: tokens_len, total_out_cols });
@@ -141,8 +157,9 @@ impl PlePrefetchPool {
                     if r_idx >= tb.desc.rows as u64 { return Err(PleStoreError::RowOutOfRange { row: r_idx, rows: tb.desc.rows }); }
                     let byte_offset = r_idx.checked_mul(tb.desc.row_bytes as u64).and_then(|o| tb.desc.data_offset.checked_add(o)).ok_or(PleStoreError::DimensionOverflow { table_id: tid, row: r_idx, col_cursor, seg_cols, total_out_cols })?;
                     let rk = RowKey { table_id: tid, row_idx: r_idx };
-                    if !cache.contains_key(&rk) {
-                        misses.entry(rk).or_insert_with(|| MissJob { key: rk, blob: Arc::clone(&tb.blob), byte_offset, row_bytes: tb.desc.row_bytes, cols: seg_cols, format: tb.desc.format, scale: tb.desc.scale, dt: cache.dtype() });
+                    let damp = overlay.get(&rk).copied();
+                    if damp != Some(0.0) && !cache.contains_key(&rk) {
+                        misses.entry(rk).or_insert_with(|| MissJob { key: rk, blob: Arc::clone(&tb.blob), byte_offset, row_bytes: tb.desc.row_bytes, cols: seg_cols, format: tb.desc.format, scale: tb.desc.scale, overlay_damp: damp, dt: cache.dtype() });
                     }
                 }
                 plan.push((tid, opt_row, seg_cols)); col_cursor = next_col;
