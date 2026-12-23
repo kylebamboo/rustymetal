@@ -106,7 +106,7 @@ flowchart TD
 | `upward` | `gguf` -> `nemotron_h` | `crates/rustymetal/src/gguf/config.rs:198` |
 | `upward` | `gguf` -> `nn` | `crates/rustymetal/src/gguf/config.rs:4` |
 | `upward` | `gguf` -> `qwen4` | `crates/rustymetal/src/gguf/config.rs:181` |
-| `upward` | `glm5` -> `prune` | `crates/rustymetal/src/glm5/model.rs:627` |
+| `upward` | `glm5` -> `prune` | `crates/rustymetal/src/glm5/model.rs:662` |
 | `upward` | `gpt_oss` -> `prune` | `crates/rustymetal/src/gpt_oss.rs:123` |
 | `upward` | `gpt_oss` -> `steer` | `crates/rustymetal/src/gpt_oss.rs:187` |
 | `upward` | `grad` -> `inkling2` | `crates/rustymetal/src/grad.rs:583` |

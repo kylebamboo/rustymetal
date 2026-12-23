@@ -542,6 +542,34 @@ fn kpool1_fingerprint_versioned_legacy_refused_and_kpool4_unchanged() {
             ));
         }
 
+        // Malformed latent stores (rank-0 scalar, short time extent, wrong latent width) must
+        // return `Error::Format` rather than panicking on `shape[0]` in both main and MTP restore.
+        let bad_mlas = [
+            Array::scalar(0.0f32, dev).unwrap(),
+            det_arr(779, &[1, 1, 2, 24], 0.1, 0.0, dev),
+            det_arr(780, &[1, 1, 64, 8], 0.1, 0.0, dev),
+        ];
+        for bad_mla in &bad_mlas {
+            let mut ca_bad_mla = decode_state(cur_bytes.as_slice(), &fp_k1, &m_k1, kv_cfg, None).unwrap().0.cache;
+            ca_bad_mla.mla_kv[0] = Some(bad_mla.clone());
+            let mut b_kv = Vec::new();
+            encode_state(&mut b_kv, "slot", &fp_k1, &prompt, &ca_bad_mla, None).unwrap();
+            assert!(matches!(
+                decode_state(b_kv.as_slice(), &fp_k1, &m_k1, kv_cfg, None).err().unwrap(),
+                Error::Format(_)
+            ));
+
+            let mut st_bad_mla = st.clone();
+            st_bad_mla.mla_kv[0] = Some(bad_mla.clone());
+            let ms_bad_mla = MtpState::Glm5(st_bad_mla);
+            let mut b_mtp = Vec::new();
+            encode_state(&mut b_mtp, "slot", &fp_k1, &prompt, &ca_clean, Some((&ms_bad_mla, Some(&h_last)))).unwrap();
+            assert!(matches!(
+                decode_state(b_mtp.as_slice(), &fp_k1, &m_k1, kv_cfg, Some(kv_cfg)).err().unwrap(),
+                Error::Format(_)
+            ));
+        }
+
         // Legal empty MTP block (`mlen == 0`, `mla_kv == None`, `idx_k == None`) hydrates cleanly.
         let ms_empty = MtpState::Glm5(mtp.new_state(kv_cfg));
         let mut b_empty = Vec::new();

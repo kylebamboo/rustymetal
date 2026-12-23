@@ -275,6 +275,33 @@ impl Glm5Extra {
         main_k1 || mtp_k1
     }
 
+    /// Validate a hydrated MLA latent cache array `[B >= 1, 1, cap >= len, kv_lora_rank + qk_rope_head_dim]`
+    /// before indexing its dimensions, returning `Ok(Some(B))` when present or `Ok(None)` when absent.
+    fn validate_hydrated_mla_store(
+        &self,
+        mla: Option<&Array>,
+        len: usize,
+        where_label: &str,
+    ) -> Result<Option<usize>> {
+        let Some(a) = mla else {
+            return Ok(None);
+        };
+        let latent_dim = self.config.mla.kv_lora_rank + self.config.mla.qk_rope_head_dim;
+        let &[b, heads, cap, dim] = a.shape() else {
+            return Err(Error::Format(format!(
+                "{where_label} has malformed MLA latent shape {:?} (expected 4-D [B, 1, cap >= {len}, {latent_dim}])",
+                a.shape()
+            )));
+        };
+        if b == 0 || heads != 1 || cap < len || dim != latent_dim {
+            return Err(Error::Format(format!(
+                "{where_label} has incompatible MLA latent shape {:?} (expected [B >= 1, 1, cap >= {len}, {latent_dim}])",
+                a.shape()
+            )));
+        }
+        Ok(Some(b))
+    }
+
     /// Reject legacy/incompatible hydrated `kpool == 1` indexer caches (which populated `idx_pool`
     /// alongside raw `idx_k`, omitted `idx_k` on a populated producer, or have wrong dtype/batch/dims).
     pub(crate) fn validate_hydrated_idx_cache(&self, cache: &KvCache) -> Result<()> {
@@ -299,7 +326,11 @@ impl Glm5Extra {
                             "legacy kpool=1 indexer cache at layer {i} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
                         )));
                     }
-                    let mla_batch = cache.mla_kv.get(i).and_then(Option::as_ref).map(|a| a.shape()[0]);
+                    let mla_batch = self.validate_hydrated_mla_store(
+                        cache.mla_kv.get(i).and_then(Option::as_ref),
+                        cache.len(),
+                        &format!("kpool=1 indexer cache at layer {i}"),
+                    )?;
                     let ik_opt = cache.qwen4_idx_k.get(i).and_then(Option::as_ref);
                     if !cache.is_empty() && is_producer && mla_batch.is_some() && ik_opt.is_none() {
                         return Err(Error::Format(format!(
@@ -352,7 +383,11 @@ impl Glm5Extra {
                     )));
                 }
                 let mlen = st.meta.lens.get(m).copied().unwrap_or(0);
-                let mla_batch = st.mla_kv.get(m).and_then(Option::as_ref).map(|a| a.shape()[0]);
+                let mla_batch = self.validate_hydrated_mla_store(
+                    st.mla_kv.get(m).and_then(Option::as_ref),
+                    mlen,
+                    &format!("kpool=1 MTP indexer cache at block {m}"),
+                )?;
                 let ik_opt = st.idx_k.get(m).and_then(Option::as_ref);
                 if mlen > 0 && mla_batch.is_some() && ik_opt.is_none() {
                     return Err(Error::Format(format!(
