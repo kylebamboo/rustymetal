@@ -196,14 +196,24 @@ pub(crate) fn replay_parsed_ops(
     model: &mut LlamaModel,
     src_dir: Option<&Path>,
     parsed_ops: &[ParsedReplayOp],
+    collinearity_floor: Option<f64>,
 ) -> Result<WeightEditSession> {
     prevalidate_and_detach_ops(model, src_dir, parsed_ops)?;
-    let mut session = WeightEditSession::new(model)?;
+    let floor = collinearity_floor.unwrap_or(super::session::DEFAULT_COLLINEARITY_FLOOR);
+    let mut session = WeightEditSession::with_collinearity_floor(model, floor)?;
     session.snapshot();
     for entry in parsed_ops {
         if let Err(e) = session.apply(model, &entry.op) {
-            let _ = session.rollback(model);
-            return Err(e);
+            return match session.rollback(model) {
+                Ok(_) => Err(e),
+                Err(rb_err) => {
+                    model.wsp_mutated = true;
+                    model.wsp_patch_digest = None;
+                    Err(Error::Internal(format!(
+                        "WSP replay failed ({e}); rollback also failed ({rb_err}); model weights may be partially mutated"
+                    )))
+                }
+            };
         }
     }
     let _ = session.commit();
@@ -219,7 +229,7 @@ pub fn replay_edits_json(
     edits_json_text: &str,
 ) -> Result<WeightEditSession> {
     let parsed_ops = parse_edits_json_v2(edits_json_text)?;
-    replay_parsed_ops(model, src_dir, &parsed_ops)
+    replay_parsed_ops(model, src_dir, &parsed_ops, None)
 }
 
 /// Collect deduplicated [`PatchTensor`]s for all applied edits in `session` against `model` and

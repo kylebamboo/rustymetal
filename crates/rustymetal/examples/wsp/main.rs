@@ -491,6 +491,34 @@ fn parse_edit(args: &[String]) -> EditArgs {
     if session_state.is_some() && wsp_patch.is_some() {
         die_usage(WSP_PATCH_SESSION_MUTEX_ERR);
     }
+    if wsp_patch.is_some() && (save_checkpoint.is_some() || save_gguf.is_some()) {
+        die_usage(
+            "--wsp-patch cannot be combined with --save-checkpoint or --save-gguf; use --session-state for cumulative export",
+        );
+    }
+    if let Some(sp) = session_state.as_deref() {
+        let out_edits = out_dir.join("edits.json");
+        let mut alias_guards: Vec<&std::path::Path> =
+            vec![contrastive_spans.as_path(), out_edits.as_path()];
+        if let Some(p) = protect_spans.as_deref() {
+            alias_guards.push(p);
+        }
+        if let Some(p) = corpus.as_deref() {
+            alias_guards.push(p);
+        }
+        if let Some(p) = save_checkpoint.as_deref() {
+            alias_guards.push(p);
+        }
+        if let Some(p) = save_gguf.as_deref() {
+            alias_guards.push(p);
+        }
+        if let Err(e) = rustymetal::wsp::check_write_destination(sp, &alias_guards) {
+            match e {
+                Error::InvalidArgument(msg) => die_usage(&msg),
+                other => die_usage(&other.to_string()),
+            }
+        }
+    }
     if wsp_patch.is_some()
         && let Err(e) = check_wsp_patch_model_path(&model)
     {

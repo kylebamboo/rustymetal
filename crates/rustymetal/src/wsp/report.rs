@@ -402,6 +402,26 @@ pub fn canonical_ops_digest(ops: &[EditOp]) -> [u8; 32] {
     h.finalize()
 }
 
+/// Deterministic SHA-256 digest of a canonical ordered `EditOp` slice together with its effective
+/// `collinearity_floor`.
+///
+/// Matches [`canonical_ops_digest`] byte-for-byte when
+/// `collinearity_floor.to_bits() == DEFAULT_COLLINEARITY_FLOOR.to_bits()`, and domain-separates
+/// `(ops_digest, collinearity_floor.to_bits())` (`"rustymetal-wsp-patch-v1\0"`) otherwise so
+/// serving KV-cache fingerprints distinguish non-default floors that can alter norm-preserving
+/// projection weight bits.
+pub fn canonical_patch_digest(ops: &[EditOp], collinearity_floor: f64) -> [u8; 32] {
+    let ops_digest = canonical_ops_digest(ops);
+    if collinearity_floor.to_bits() == super::session::DEFAULT_COLLINEARITY_FLOOR.to_bits() {
+        return ops_digest;
+    }
+    let mut h = crate::sha256::Sha256::new();
+    h.update(b"rustymetal-wsp-patch-v1\0");
+    h.update(&ops_digest);
+    h.update_u64_le(collinearity_floor.to_bits());
+    h.finalize()
+}
+
 pub(crate) fn parse_ops_array(ops_arr: &[Json], label: &str) -> Result<Vec<ParsedReplayOp>> {
     let mut out = Vec::with_capacity(ops_arr.len());
     for (i, item) in ops_arr.iter().enumerate() {

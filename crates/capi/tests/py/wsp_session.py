@@ -234,6 +234,28 @@ def main() -> None:
     assert forward_bits(m3, prompt) == m1_base
     m3.close()
 
+    # Inkling 2 resume via rx_wsp_session_load_state must detach all float WSP targets so editing a
+    # layer/target untouched in round 1 succeeds without mapped-file exclusivity refusal.
+    if len(sys.argv) >= 5:
+        ink2_dir = Path(sys.argv[4])
+        ink_state = state_dir / "py_ink2_session.json"
+        ink_prompt = [1, 2, 3]
+        ink1 = rx.LlamaModel.load_safetensors(ink2_dir, rx.Device.GPU)
+        with rx.WeightEditSession(ink1, max_forwards=4) as is1:
+            is1.apply_scale_columns(0, rx.WspTarget.ATTN_OUT, [0, 1], 0.5)
+            ink1_r1 = forward_bits(ink1, ink_prompt)
+            is1.save_state(ink_state)
+        ink1.close()
+
+        ink2 = rx.LlamaModel.load_safetensors(ink2_dir, rx.Device.GPU)
+        with rx.WeightEditSession.load_state(ink2, ink_state, max_forwards=4) as is2:
+            assert forward_bits(ink2, ink_prompt) == ink1_r1
+            # Layer 1 was untouched in round 1; must be detached and editable after load_state!
+            is2.apply_scale_columns(1, rx.WspTarget.ATTN_OUT, [0, 1], 0.25)
+            ink2_r2 = forward_bits(ink2, ink_prompt)
+            assert ink2_r2 != ink1_r1
+        ink2.close()
+
 
 if __name__ == "__main__":
     main()
