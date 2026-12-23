@@ -324,9 +324,12 @@ save_merged_checkpoint(&mut model, &adapter, base_dir, "merged-model", Some(Dtyp
   TrainShape { seq_len, batch, is_dpo })`; the CLIs pass the resolved `checkpoint_every` from
   `--checkpoint-every` / `--grad-checkpoint` / `--low-mem`, default `0`): resident base
   weights × multiplier, trainable state (`master_and_optim_bytes` 12 B/elem + `grad_and_accum_bytes`
-  8 B/elem, i.e. `20 × trainable_params`), backward-aware activations (`layers_live` layers with
-  `layers_live = checkpoint_every.min(num_layers)`, or all layers when `checkpoint_every = 0`)
-  doubled for DPO, chunked logits (`LOSS_CHUNK_ROWS 128 × vocab × 20` bytes), and the pool cap.
+  8 B/elem, i.e. `20 × trainable_params`), backward-aware activations doubled for DPO, chunked logits
+  (`LOSS_CHUNK_ROWS 128 × vocab × 20` bytes), and the pool cap. The generic activation estimate uses
+  `checkpoint_every.min(num_layers)` live layers, or all layers when `checkpoint_every = 0`.
+  Inkling 2 and Inkling 2 Loop use logical slots and account for live activations, relative tables,
+  slot boundaries, depth blocks, loop messages, and rel-sink backward scratch. All positive intervals
+  use the same sub-layer estimate. [Inkling 2 activation estimate](FP_CONTRACT_GRAD_CHECKPOINT.md#12-inkling-2-phase-b-activation-estimate)
   `lora::estimate_memory(&model, &cfg, checkpoint_every)` is the same estimate with
   `TrainShape::default()` (`seq_len 4096`, `batch 1`, `is_dpo false`).
 - **Verdicts** (`preflight::assess`): **Refuse** (exit 1, `Error::Unsupported`) when the peak

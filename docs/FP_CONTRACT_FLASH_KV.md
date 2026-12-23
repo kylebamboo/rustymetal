@@ -70,6 +70,19 @@ Notation as in the two sections above: a forward call appends T tokens at positi
 query row i has position `p = offset + i`; `V(p) = {j ≤ p : j < S} ∪ {j ≤ p : p − j < W}` is the window
 mode's visible set; R = store then load in the activation dtype; B = 32 (block), SEG = 128 (segment).
 
+## Fast split-K FlashDecoding bounds
+
+For the floating-point and packed-Q8 paths in `flash_decode_t1.metal`, a causal query row `i`
+computes `q_end = offset + i + 1` in unsigned 64-bit arithmetic. It reads keys in `[k_start, k_end)`,
+where `k_end = min(Tk, q_end)`. With `window > 0`, `k_start = min(Tk, max(0, q_end - window))`;
+otherwise `k_start = 0`. Unmasked rows use `[0, Tk)`. A window past the end of the cache has no
+visible keys and produces a NaN row.
+
+`Array::try_fast_flash_attention_q8` requires a floating-point GPU query and packed `U32` GPU K/V.
+After shape and packed-row checks it refuses `Tq > 4`, bidirectional windows, and causal masks with
+`offset + Tq > 2^32 - 1`. A non-floating query gives `Error::Unsupported`. The causal overflow
+check gives `Error::InvalidArgument` before kernel dispatch.
+
 ## Flash + window (and sinks)
 
 ### Definition

@@ -156,9 +156,9 @@ and optional `dynamic` (`[B, T, H_kv, K_conv]` in `f32`, present on global-layer
        block residual stream without adding `inp_sa`).
      - Else (`ip % B_res != 0`): `ffn_inp = inp_sa + attn_out`.
    - After MoE FFN (`ffn_out`): `cur_next = ffn_inp + ffn_out` on every layer.
-3. **Training activation checkpointing:** sub-layer Attn / FFN checkpointing (with `nb` computed
-   outside Attn on block boundaries so every `blocks[k]` has `<= 1` consumer per chunk) is pinned
-   in [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md) §1.1.
+3. **Training activation checkpointing.** Sub-layer Attn / FFN checkpointing computes `nb` outside
+   Attn on block boundaries so every `blocks[k]` has at most one consumer per chunk. An active WSP
+   probe or REAP collector bypasses checkpointing. [Gradient checkpointing contract](FP_CONTRACT_GRAD_CHECKPOINT.md#11-inkling-2--inkling-2-loop-sub-layer--msgs-checkpointing)
 
 ---
 
@@ -219,9 +219,9 @@ Total logical cache slots: `N_slot = N_phys + (num_passes - 1) * (core_end - cor
    - If `final_logit_softcapping != 0.0`: `capped = softcap_f32(raw_logits, final_logit_softcapping)`,
      else `raw_logits`.
    - Slice unpadded vocabulary: `logits = capped[:, 0..vocab_size_unpadded]`.
-6. **Training activation checkpointing:** phase/pass-isolated sub-layer and pass `> 0` 0-leaf
-   `msgs` checkpointing (`checkpoint_every >= 1` clamped to sub-layer granularity, 0-ULP) is pinned
-   in [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md) §1.1.
+6. **Training activation checkpointing.** A positive `checkpoint_every` uses phase- and pass-isolated
+   sub-layer chunks and zero-leaf `msgs` chunks on passes `> 0`. The Phase B estimate includes the extra
+   logical slots and message activations from core replays. [Gradient checkpointing contract](FP_CONTRACT_GRAD_CHECKPOINT.md)
 
 ## 7. Weight-space patching
 

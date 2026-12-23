@@ -7,7 +7,7 @@ Companion to [FP_CONTRACT.md](FP_CONTRACT.md) ("Autodiff", "LoRA"),
 This file pins five reverse-mode schedules that bound training peak memory without adding any new
 elementwise arithmetic:
 
-1. Per-`N`-layer activation checkpointing (`LlamaModel::checkpoint_every`).
+1. Activation checkpointing (`LlamaModel::checkpoint_every`), with layer groups or Inkling 2 sub-layers.
 2. Query-row chunked exact `Prim::Attention` VJP (`ATTN_BWD_CHUNK_ROWS = 256`).
 3. Explicit `geglu` custom VJP (`gemma4::geglu`).
 4. Sequential DPO pair backward (`dpo::loss::pair_nll_sums`).
@@ -16,7 +16,7 @@ elementwise arithmetic:
 It also records the pinned numerical expectation for gradient accumulation (`4x1` vs `1x4`,
 Addendum #6).
 
-## 1. Per-`N`-Layer Activation Checkpointing
+## 1. Activation Checkpointing
 
 `LlamaModel::checkpoint_every` (`0` = disabled) is read by the four training decoder loops:
 Gemma 4 (`gemma4.rs`), Muse-Glimmer (`muse.rs`), Inkling 2 / Inkling 2 Loop (`inkling2/forward.rs::forward_hidden`),
@@ -33,8 +33,8 @@ and the generic `LlamaModel::hidden` path (`nn/model.rs`). It is active only whe
   neither `wsp_probe` nor `reap_collect` is active (`!probe_exact && !reap_collect::is_active()`);
   for the generic loop: no `nanbeige` loop and `n == self.layers.len()`.
 
-When active, the decoder layers `0..n` (or `0..=stop_at` for a tapped forward) are processed in
-contiguous groups `[lo, hi)` with `hi = min(lo + N, n)`:
+Gemma 4, Muse-Glimmer, and the generic decoder process active checkpointing in contiguous groups
+`[lo, hi)` with `hi = min(lo + N, n)`. Inkling 2 uses the sub-layer schedule in §1.1.
 
 1. **Forward chunk.** A chunk helper (`gemma4_layer`, `muse_layer`, `generic_layer`) runs the
    unchanged layer graph for `i in lo..hi` on the chunk input residual `x_in`, producing `x_out`.
@@ -61,7 +61,8 @@ contiguous groups `[lo, hi)` with `hi = min(lo + N, n)`:
 **Precondition — `ExecMode::Exact`.** Reverse-mode autodiff only runs under `ExecMode::Exact`:
 every fast-domain prim returns `Error::Unsupported("autodiff requires ExecMode::Exact (T2)")`
 (`grad.rs`), so the checkpointed graph never mixes with fast-domain fusions. `replay_snapshot`
-also clears `checkpoint_every` to `0` defensively (replays are forward-only, never traced).
+clears `checkpoint_every` to `0` so the inner `grad::vjp` can trace the replay without recursively
+registering checkpoint chunks.
 
 **Root order (deepest-layer-first).** `eval::order::depth_first` pops `roots[0]` first, so the
 trainers pass gradient and parameter-update roots to `crate::eval` in **reverse** order —
@@ -72,7 +73,7 @@ and `next.grads.iter().rev()` in `LoraTrainer::{update, accumulate}` and
 activations freed before the next layer's replay begins, instead of DFS visiting layer `0` first
 and keeping all `L` layers' replayed inputs and cotangents live simultaneously.
 
-**0-ULP invariant.** `checkpoint_every = 1` and `2` produce bit-identical loss and gradients to
+**0-ULP invariant for layer groups.** `checkpoint_every = 1` and `2` produce bit-identical loss and gradients to
 `checkpoint_every = 0` (GPU and CPU, `dropout = 0.0` and `dropout > 0.0`). Because the chunk replay
 builds the exact same op graph with the same `Prim::Random` keys (the Philox context is restored
 around graph construction, so every dropout mask is drawn from the same `(seed, layer, module, step,
@@ -136,7 +137,9 @@ breaking 0-ULP associativity by 1–2 ULP against the flat `((g_later + g_ffn) +
    - Layer index bounds fail closed with
      `Error::Internal("checkpoint: invalid Inkling 2 chunk layer ip={ip} for {n} physical layers")`,
      and a missing `inkling2` extra on replay fails with
-     `Error::Internal("checkpoint replay lost Inkling 2 extra")`.
+     `Error::Internal("checkpoint replay lost Inkling 2 extra")`. The `attn_res` replay also
+     requires `attn_res_query` and returns `Error::Internal("checkpoint replay lost attn_res_query")`
+     if it is missing.
    - Offloaded MoE experts (`Experts::Offloaded`) are refused in `replay_snapshot()` with
      `Error::Unsupported("checkpoint: activation checkpointing is not supported with offloaded MoE experts")`.
    - Inner `grad::vjp` receives **all** boundary + leaf primals so inner DFS stops strictly at the
@@ -146,6 +149,27 @@ breaking 0-ULP associativity by 1–2 ULP against the flat `((g_later + g_ffn) +
    (`to_bits()`, `-0.0 -> +0.0` allowed) for loss, every adapter gradient, `grad_norm`, and updated
    parameters on GPU and CPU (`dropout in {0.0, 0.1}`, `F32`/`BF16`, `step_batch` and
    `accumulate`/`apply`).
+
+### 1.2 Inkling 2 Phase B Activation Estimate
+
+`lora::estimate_memory_for` uses the logical slot count `S = ink.config.cache_slots()`, including
+extra core passes. Let `M = batch * seq_len`, `A = activation_dtype.size().max(1)` in bytes,
+`D = hidden_size`, `I` be the greater of the model's intermediate size and the largest per-layer
+override, and `H = num_heads`. The activation estimate sums these byte terms with saturating
+arithmetic and doubles the total for DPO:
+
+| Term | Bytes |
+|---|---|
+| Live sub-layer activations | `S * M * A * (32 * D + 12 * I)` with checkpointing off, `M * A * max(32 * D, 12 * I)` for any positive interval |
+| Relative table | `L * M * H * (E + 1) * 4`, with `L = S` when off and `L = 1` when on, and `E` the largest layer extent (`sliding_window` for SWA, `relative_extent` otherwise, and `relative_extent` for an empty layer list) |
+| Slot boundaries | `2 * S * M * D * A` |
+| Normalized depth blocks | `n_blocks * M * D * 4` |
+| Loop messages | `(num_passes - 1) * (core_end - core_start) * 4 * M * D * A` for a loop, zero otherwise |
+| Rel-sink VJP scratch | `batch * 128 * max_sub_tk * H * 16`, where `max_sub_tk = min(seq_len, sliding_window + 256)` when all layers are SWA with a positive window, and `seq_len` otherwise |
+
+The block count uses indices divisible by `max(1, attn_res_block_size)` up to
+`max(is_swa.len(), num_layers)` (exclusive). It counts prelude and coda boundaries once, counts
+core boundaries once per pass, and adds one normalized bank output per extra pass.
 
 ## 2. Query-Row Chunked `Prim::Attention` VJP
 
