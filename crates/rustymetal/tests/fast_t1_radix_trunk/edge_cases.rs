@@ -434,12 +434,25 @@ fn radix_trunk_public_stores_and_planes_logical_contract_and_cross_dtype_guard()
     assert_logical_eq(&slot, &ref_c, 140, "after import");
 
     // 2. After append (len == 145 = 140 trunk + 5 tail).
+    //    Also verify `add_unique_bytes` accounts for lazily materialized `logical_views` buffers
+    //    (without forcing initialization beforehand) and drops them on invalidation (Should-fix #3).
     model.forward(&tail5, &mut ref_c, true).unwrap().eval().unwrap();
     model.forward(&tail5, &mut slot, true).unwrap().eval().unwrap();
+    let bytes_before_views = slot.bytes();
     assert_logical_eq(&slot, &ref_c, 145, "after append");
+    let bytes_after_views = slot.bytes();
+    assert!(
+        bytes_after_views > bytes_before_views,
+        "add_unique_bytes must include materialized logical_views ({bytes_after_views} > {bytes_before_views})"
+    );
 
     // 3. Rewind within tail (142 > trunk_len), to exact seam (140), inside trunk (80), and to 0.
     slot.truncate_stateless(142).unwrap();
+    assert_eq!(
+        slot.bytes(),
+        bytes_before_views,
+        "truncate_stateless must invalidate logical_views and drop their accounted bytes"
+    );
     assert_logical_eq(&slot, &ref_c, 142, "rewind within tail (142)");
 
     slot.truncate_stateless(140).unwrap();
@@ -467,4 +480,177 @@ fn radix_trunk_public_stores_and_planes_logical_contract_and_cross_dtype_guard()
         .unwrap();
     c_explicit_bf16.import_shared_prefix_for_test(&pfx).unwrap();
     assert_eq!(c_explicit_bf16.shared_trunk_len(), 0, "explicit BF16 cache must not adopt F16 trunk");
+}
+
+#[test]
+fn radix_trunk_neg_inf_score_visible_v_poison_parity_mma_and_seg() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev = Device::Gpu;
+    let (d, h, hkv, trunk_len) = (64usize, 8usize, 1usize, 128usize);
+    let scale = (d as f32).recip().sqrt();
+
+    // F32 query with huge magnitude (`1e35`) so keys with `K[0] = -1000` produce `dot * scale = -INFINITY`
+    // while keys with `K = 0` produce finite score `0.0` (exact mixed finite / `-Inf`-score tile).
+    let mut q_vals = vec![0.0f32; h * 2 * d];
+    for idx in 0..(h * 2) {
+        q_vals[idx * d] = 1.0e35f32;
+    }
+    let q_f32 = Array::from_slice(&q_vals, &[1, h, 2, d], dev).unwrap();
+    let mk_f16 = |vals: &[f32], rows: usize| {
+        Array::from_slice(vals, &[1, hkv, rows, d], dev)
+            .unwrap()
+            .try_astype(Dtype::F16)
+            .unwrap()
+    };
+
+    // Trunk (128 visible + 4 invisible future rows): row 1 has K[0] = -1000 (-Inf score), all others K = 0 (score 0).
+    let mut tk_v = vec![0.0f32; hkv * (trunk_len + 4) * d];
+    tk_v[d] = -1000.0f32; // visible row 1 -> score = -INFINITY
+    tk_v[trunk_len * d] = -1000.0f32; // invisible row 128 -> score = -INFINITY
+    let mut tv_clean = vec![0.0f32; hkv * (trunk_len + 4) * d];
+    for r in 0..trunk_len {
+        for c in 0..d {
+            tv_clean[r * d + c] = 0.25 + (c as f32) * 0.01;
+        }
+    }
+    // Tail (1 visible + 2 invisible future rows): clean control has K = 0, V = 0.25 + c*0.01.
+    let sk_clean_v = vec![0.0f32; hkv * 3 * d];
+    let mut sv_clean_v = vec![0.0f32; hkv * 3 * d];
+    for (c, v) in sv_clean_v.iter_mut().enumerate().take(d) {
+        *v = 0.25 + (c as f32) * 0.01;
+    }
+    let meta = Array::from_indices(
+        &[
+            0u32,
+            0,
+            (trunk_len + 1) as u32,
+            trunk_len as u32,
+            1,
+            0,
+            (trunk_len + 1) as u32,
+            trunk_len as u32,
+        ],
+        &[2, 4],
+        dev,
+    )
+    .unwrap();
+
+    let tk = mk_f16(&tk_v, trunk_len + 4);
+    let tv_ok = mk_f16(&tv_clean, trunk_len + 4);
+    let sk_ok = mk_f16(&sk_clean_v, 3);
+    let sv_ok = mk_f16(&sv_clean_v, 3);
+
+    // 1. Mixed finite / -Inf-score key inside trunk (same split): V[1, 0] = NaN and V[1, 5] = +Inf
+    //    must propagate canonical qNaN (`0x7fc00000`) on BOTH MMA and 2-segment fallback paths while
+    //    keeping all sibling columns finite and accurate.
+    let mut tv_bad = tv_clean.clone();
+    tv_bad[d] = f32::NAN; // visible -Inf-score row 1, col 0
+    tv_bad[d + 5] = f32::INFINITY; // visible -Inf-score row 1, col 5
+    let tv_bad_arr = mk_f16(&tv_bad, trunk_len + 4);
+    for use_mma in [true, false] {
+        let ctrl = Array::try_fast_radix_trunk_decode_batch(
+            &q_f32, &meta, &tk, &tv_ok, &[sk_ok.clone(), sk_ok.clone()], &[sv_ok.clone(), sv_ok.clone()],
+            scale, trunk_len, 1, use_mma,
+        )
+        .unwrap()
+        .to_vec()
+        .unwrap();
+        let out = Array::try_fast_radix_trunk_decode_batch(
+            &q_f32, &meta, &tk, &tv_bad_arr, &[sk_ok.clone(), sk_ok.clone()], &[sv_ok.clone(), sv_ok.clone()],
+            scale, trunk_len, 1, use_mma,
+        )
+        .unwrap();
+        let bits = out.to_bits().unwrap();
+        let vals = out.to_vec().unwrap();
+        for head in 0..h {
+            for col in 0..d {
+                let idx = head * d + col;
+                if col == 0 || col == 5 {
+                    assert_eq!(
+                        bits[idx], 0x7fc0_0000,
+                        "same-split -Inf-score V poison use_mma={use_mma} head={head} col={col}: got {:#x}",
+                        bits[idx]
+                    );
+                } else {
+                    assert!(
+                        vals[idx].is_finite() && (vals[idx] - ctrl[idx]).abs() <= 1e-3,
+                        "same-split -Inf-score sibling use_mma={use_mma} head={head} col={col}: got={} ctrl={}",
+                        vals[idx], ctrl[idx]
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Cross-split all-`-Inf`-score tail split (`tail_len = 1`, sole visible tail key has score = -Inf
+    //    and V[0, 0] = NaN, V[0, 3] = -Inf) while trunk has finite scores: BOTH MMA+tail and 2-segment
+    //    fallback must propagate canonical qNaN on cols 0 & 3 while preserving finite sibling columns.
+    let mut sk_neg_v = vec![0.0f32; hkv * 3 * d];
+    sk_neg_v[0] = -1000.0f32; // sole visible tail key scores -INFINITY
+    sk_neg_v[d] = -1000.0f32; // invisible future tail key scores -INFINITY
+    let sk_neg = mk_f16(&sk_neg_v, 3);
+    let mut sv_neg_bad = sv_clean_v.clone();
+    sv_neg_bad[0] = f32::NAN;
+    sv_neg_bad[3] = f32::NEG_INFINITY;
+    let sv_neg_bad_arr = mk_f16(&sv_neg_bad, 3);
+    for use_mma in [true, false] {
+        let ctrl = Array::try_fast_radix_trunk_decode_batch(
+            &q_f32, &meta, &tk, &tv_ok, &[sk_neg.clone(), sk_neg.clone()], &[sv_ok.clone(), sv_ok.clone()],
+            scale, trunk_len, 1, use_mma,
+        )
+        .unwrap()
+        .to_vec()
+        .unwrap();
+        let out = Array::try_fast_radix_trunk_decode_batch(
+            &q_f32, &meta, &tk, &tv_ok, &[sk_neg.clone(), sk_neg.clone()], &[sv_neg_bad_arr.clone(), sv_ok.clone()],
+            scale, trunk_len, 1, use_mma,
+        )
+        .unwrap();
+        let bits = out.to_bits().unwrap();
+        let vals = out.to_vec().unwrap();
+        for head in 0..h {
+            for col in 0..d {
+                let idx = head * d + col;
+                if col == 0 || col == 3 {
+                    assert_eq!(
+                        bits[idx], 0x7fc0_0000,
+                        "cross-split -Inf-score tail V poison use_mma={use_mma} head={head} col={col}: got {:#x}",
+                        bits[idx]
+                    );
+                } else {
+                    assert!(
+                        vals[idx].is_finite() && (vals[idx] - ctrl[idx]).abs() <= 1e-3,
+                        "cross-split -Inf-score sibling use_mma={use_mma} head={head} col={col}: got={} ctrl={}",
+                        vals[idx], ctrl[idx]
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Causally invisible -Inf-score poison control (trunk row `trunk_len` and tail row 1 >= k_end)
+    //    must stay 0-ULP identical to clean control on both MMA and 2-segment paths.
+    let mut tv_inv = tv_clean.clone();
+    tv_inv[trunk_len * d] = f32::NAN;
+    let mut sv_inv = sv_clean_v.clone();
+    sv_inv[d] = f32::NAN;
+    let tv_inv_arr = mk_f16(&tv_inv, trunk_len + 4);
+    let sv_inv_arr = mk_f16(&sv_inv, 3);
+    for use_mma in [true, false] {
+        let clean_bits = Array::try_fast_radix_trunk_decode_batch(
+            &q_f32, &meta, &tk, &tv_ok, &[sk_neg.clone(), sk_neg.clone()], &[sv_ok.clone(), sv_ok.clone()],
+            scale, trunk_len, 1, use_mma,
+        )
+        .unwrap()
+        .to_bits()
+        .unwrap();
+        let inv_bits = Array::try_fast_radix_trunk_decode_batch(
+            &q_f32, &meta, &tk, &tv_inv_arr, &[sk_neg.clone(), sk_neg.clone()], &[sv_inv_arr.clone(), sv_inv_arr.clone()],
+            scale, trunk_len, 1, use_mma,
+        )
+        .unwrap()
+        .to_bits()
+        .unwrap();
+        assert_eq!(inv_bits, clean_bits, "invisible -Inf-score poison must be 0-ULP immune (use_mma={use_mma})");
+    }
 }

@@ -291,7 +291,9 @@ pub(in crate::serve) fn apply_reuse_plan(
     plan: ReusePlan,
 ) -> Result<usize> {
     let reset_fresh = |slot: &mut EngineSlot| -> Result<()> {
+        let owner = sched.map(|s| s.radix_owner_id()).unwrap_or_else(|| slot.cache.radix_owner_id());
         slot.cache = model.new_cache_with(kv_cfg)?;
+        slot.cache.set_radix_owner_id(owner);
         slot.cache.qwen4_capture_res_hc = slot.mtp_state.is_some();
         if let Some(ms) = slot.mtp_state.as_mut() {
             ms.clear();

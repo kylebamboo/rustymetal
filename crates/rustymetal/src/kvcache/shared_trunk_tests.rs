@@ -52,9 +52,11 @@ fn tiny_f16_gqa_model(layers: usize, head_dim: usize, h: usize, hkv: usize, dev:
 
 #[test]
 fn shared_trunk_release_exclusive_skip_and_alloc_fault_rollback() {
+    let _serial = fault::GPU_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let dev = Device::Gpu;
     let mut model = tiny_f16_gqa_model(2, 64, 4, 2, dev);
     model.exec_mode = ExecMode::Exact;
+    let chunk_cfg = crate::kvcache::KvCacheConfig { prefill_chunk: Some(2), ..Default::default() };
     let prefix: Vec<u32> = (0..140u32).map(|i| (i * 7 + 3) % 60).collect();
 
     let mut base = model.new_cache();
@@ -81,8 +83,8 @@ fn shared_trunk_release_exclusive_skip_and_alloc_fault_rollback() {
     model.forward(&prefix, &mut ref_cache, true).unwrap().eval().unwrap();
     let want_bits = model.forward(&next_toks, &mut ref_cache, true).unwrap().to_bits().unwrap();
 
-    // 2. Inject alloc::fault during forward on shared-trunk slot -> rollback must restore
-    //    (shared_trunk, trunk_len, len) cleanly so subsequent Exact forward is 0-ULP!
+    // 2. Inject alloc::fault during chunked forward on freshly imported shared-trunk slot ->
+    //    rollback must restore (shared_trunk, trunk_len, len) cleanly so subsequent Exact forward is 0-ULP!
     struct ClearFault;
     impl Drop for ClearFault {
         fn drop(&mut self) {
@@ -91,15 +93,12 @@ fn shared_trunk_release_exclusive_skip_and_alloc_fault_rollback() {
     }
     let mut hit_err = false;
     for n in 1..=80usize {
-        let mut probe = model.new_cache();
+        let mut probe = model.new_cache_with(chunk_cfg).unwrap();
         probe.import_shared_prefix(&shared).unwrap();
         let res = {
             let _g = ClearFault;
             fault::fail_after(n);
-            model.forward(&next_toks, &mut probe, true).and_then(|a| {
-                a.eval()?;
-                Ok(a)
-            })
+            model.forward(&next_toks, &mut probe, true)
         };
         if res.is_err() {
             hit_err = true;
@@ -113,40 +112,63 @@ fn shared_trunk_release_exclusive_skip_and_alloc_fault_rollback() {
     }
     assert!(hit_err, "alloc::fault must trigger at least one rollback on shared-trunk forward");
 
-    // 2b. Mid-update alloc::fault on an ALREADY-POPULATED private tail (prefix + 3 tail tokens ->
-    //     fault on the next 3 tokens -> rollback preserves trunk + existing 3 tail tokens and yields
-    //     0-ULP Exact logits on retry). Also verify `deep_clone_for_tests` preserves `[trunk, tail]`.
-    let tail2_toks = [31u32, 37, 43];
+    // 2b. Mid-update chunked alloc::fault sweep on an ALREADY-POPULATED private tail (prefix + 3
+    //     tail tokens, then 5 tokens in chunks of 2 -> faults across chunk 1 / chunk 2 / chunk 3
+    //     after layer-0 allocations/in-place tail mutations roll back cleanly with 0-ULP tail bits
+    //     and 0-ULP Exact retry logits).
+    let pre_len = prefix.len() + next_toks.len();
+    let want_pre_kv: Vec<(Vec<u32>, Vec<u32>)> = (0..2)
+        .map(|l| {
+            let (k, v) = ref_cache.stores(l).unwrap();
+            (
+                k.try_slice(2, 0, pre_len).unwrap().to_bits().unwrap(),
+                v.try_slice(2, 0, pre_len).unwrap().to_bits().unwrap(),
+            )
+        })
+        .collect();
+    let tail2_toks = [31u32, 37, 43, 47, 53];
     let want_tail2_bits = model.forward(&tail2_toks, &mut ref_cache, true).unwrap().to_bits().unwrap();
-    let mut hit_tail_err = false;
-    for n in 1..=80usize {
-        let mut probe = model.new_cache();
+    // Measure total allocation count of the 3-chunk forward to sweep across early/mid/late chunks.
+    let allocs = {
+        let mut measure = model.new_cache_with(chunk_cfg).unwrap();
+        measure.import_shared_prefix(&shared).unwrap();
+        model.forward(&next_toks, &mut measure, true).unwrap().eval().unwrap();
+        let n0 = fault::count();
+        let y = model.forward(&tail2_toks, &mut measure, true).unwrap();
+        assert_eq!(y.to_bits().unwrap(), want_tail2_bits);
+        fault::count() - n0
+    };
+    assert!(allocs >= 6, "expected multi-chunk forward to allocate >= 6 buffers, got {allocs}");
+    let step = (allocs / 8).max(1);
+    let mut tail_fault_hits = 0usize;
+    for n in (1..allocs).step_by(step) {
+        let mut probe = model.new_cache_with(chunk_cfg).unwrap();
         probe.import_shared_prefix(&shared).unwrap();
         model.forward(&next_toks, &mut probe, true).unwrap().eval().unwrap();
-        assert_eq!(probe.len(), prefix.len() + next_toks.len());
+        assert_eq!(probe.len(), pre_len);
         let res = {
             let _g = ClearFault;
             fault::fail_after(n);
-            model.forward(&tail2_toks, &mut probe, true).and_then(|a| {
-                a.eval()?;
-                Ok(a)
-            })
+            model.forward(&tail2_toks, &mut probe, true)
         };
         if res.is_err() {
-            hit_tail_err = true;
+            tail_fault_hits += 1;
             assert!(probe.has_shared_trunk(), "tail fault #{n}: rollback must preserve shared_trunk");
             assert_eq!(probe.shared_trunk_len(), prefix.len(), "tail fault #{n}: rollback must preserve trunk_len");
-            assert_eq!(
-                probe.len(),
-                prefix.len() + next_toks.len(),
-                "tail fault #{n}: rollback must restore pre-step len"
-            );
+            assert_eq!(probe.len(), pre_len, "tail fault #{n}: rollback must restore pre-step len");
+            for (l, (want_k, want_v)) in want_pre_kv.iter().enumerate() {
+                let (pk, pv) = probe.stores(l).unwrap();
+                assert_eq!(pk.to_bits().unwrap(), *want_k, "tail fault #{n} layer {l}: K tail bits altered");
+                assert_eq!(pv.to_bits().unwrap(), *want_v, "tail fault #{n} layer {l}: V tail bits altered");
+            }
             let after_bits = model.forward(&tail2_toks, &mut probe, true).unwrap().to_bits().unwrap();
             assert_eq!(after_bits, want_tail2_bits, "tail fault #{n}: post-rollback Exact forward must be 0-ULP");
-            break;
         }
     }
-    assert!(hit_tail_err, "alloc::fault must trigger rollback on populated private tail");
+    assert!(
+        tail_fault_hits >= 4,
+        "expected >=4 mid-update alloc::fault rollbacks across chunk boundaries (got {tail_fault_hits}, allocs={allocs})"
+    );
 
     // 3. Sibling appends leave trunk bits 100% immutable, `deep_clone_for_tests` preserves `[trunk, tail]`,
     //    and unique bytes stay deduplicated.

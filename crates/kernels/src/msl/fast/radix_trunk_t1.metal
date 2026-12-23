@@ -30,6 +30,9 @@ inline bool t1_rt_is_nan(float x) { return (as_type<uint>(x) & 0x7fffffffu) > 0x
 inline bool t1_rt_is_nonfinite(float x) { return (as_type<uint>(x) & 0x7f800000u) == 0x7f800000u; }
 inline bool t1_rt_is_pos_inf(float x) { return as_type<uint>(x) == 0x7f800000u; }
 inline bool t1_rt_is_neg_inf(float x) { return as_type<uint>(x) == 0xff800000u; }
+inline bool t1_rt_is_pos_zero(float x) { return as_type<uint>(x) == 0u; }
+inline bool t1_rt_is_neg_zero(float x) { return as_type<uint>(x) == 0x80000000u; }
+inline float t1_rt_neg_zero() { return as_type<float>(0x80000000u); }
 inline float t1_rt_qnan() { return as_type<float>(0x7fc00000u); }
 inline float t1_rt_max(float a, float b) { return (a > b) ? a : b; }
 
@@ -302,8 +305,10 @@ template <typename QT, uint D, uint NSG_D>
             dst[0] = t1_rt_qnan();
             dst[1] = t1_rt_qnan();
         } else if (!has_valid) {
+            // Non-empty split (`k_lo < k_hi`) where all visible keys scored -Inf: mark l = -0.0
+            // so merge inspects initialized O[col] for visible 0*NaN / 0*Inf poison.
             dst[0] = -INFINITY;
-            dst[1] = 0.0f;
+            dst[1] = t1_rt_neg_zero();
         } else {
             dst[0] = m_row;
             dst[1] = l_row;
@@ -410,7 +415,18 @@ template <typename QT, uint D>
             poison = true;
             continue;
         }
-        if (poison || t1_rt_is_neg_inf(sc)) continue;
+        if (poison) continue;
+        if (t1_rt_is_neg_inf(sc)) {
+            // Visible key with -Inf score still has weight 0 * V in MMA: check V non-finiteness
+            // so visible V NaN / +/-Inf propagates identically on segment and MMA paths.
+            _Pragma("unroll") for (uint e = 0; e < EPT; ++e) {
+                const float vv = float(vb[row_off + e * 32u + lane]);
+                if (t1_rt_is_nonfinite(vv)) {
+                    o_reg[e] = t1_rt_qnan();
+                }
+            }
+            continue;
+        }
 
         const float new_m = has_valid ? t1_rt_max(m_sg, sc) : sc;
         const float alpha = (!has_valid || m_sg == new_m) ? 1.0f : fast::exp(m_sg - new_m);
@@ -457,11 +473,11 @@ template <typename QT, uint D>
         float la = 0.0f;
         float oa = 0.0f;
         _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
+            const float os = so[s][col];
+            if (t1_rt_is_nonfinite(os)) col_p = true;
             const float ms = sm[s];
             const float ls = sl[s];
             if (t1_rt_is_neg_inf(ms) && ls == 0.0f) continue;
-            const float os = so[s][col];
-            if (t1_rt_is_nonfinite(os)) col_p = true;
             if (!hv) {
                 ma = ms;
                 la = ls;
@@ -480,7 +496,7 @@ template <typename QT, uint D>
         }
         if (col == 0u) {
             dst[0] = hv ? ma : -INFINITY;
-            dst[1] = hv ? la : 0.0f;
+            dst[1] = hv ? la : t1_rt_neg_zero();
         }
         dst[2ul + col] = col_p ? t1_rt_qnan() : oa;
     }
@@ -519,7 +535,14 @@ template <typename QT>
             poison = true;
             break;
         }
-        if (t1_rt_is_neg_inf(ms) && ls == 0.0f) continue;
+        if (t1_rt_is_neg_inf(ms) && t1_rt_is_pos_zero(ls)) continue;
+        if (t1_rt_is_neg_inf(ms) && t1_rt_is_neg_zero(ls)) {
+            if (t1_rt_is_nonfinite(p[2ul + col])) {
+                poison = true;
+                break;
+            }
+            continue;
+        }
         if (t1_rt_is_pos_inf(ms) || ls < 0.0f) {
             poison = true;
             break;

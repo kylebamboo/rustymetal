@@ -160,12 +160,16 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   always emit base-`e` unnormalized `f32 (m, l, O[0..D])` partials into `[rows, splits_total, D + 2]`
   (never direct-writing normalized output even for 1 split). Every visible score is checked via raw-bit
   NaN/pos-inf predicates (`(bits & 0x7fffffff) > 0x7f800000` / `bits == 0x7f800000`, never `isnan()` under
-  `math_mode(fast)`), writing row-wide `(qNaN, qNaN)` on poison and `(-inf, 0.0)` on explicit empty splits;
-  non-finite `V` entries (`(bits & 0x7f800000) == 0x7f800000`) poison only their own output column without
-  altering split-wide `(m, l)` or finite sibling columns.
+  `math_mode(fast)`), writing row-wide `(qNaN, qNaN)` on poison, `(-inf, +0.0)` on truly empty splits
+  (`k_lo >= k_hi`), and `(-inf, -0.0)` on non-empty splits whose visible keys all scored `-inf` (so
+  merge still checks initialized `O[d]` for visible `0 * NaN` / `0 * Inf` poison). Non-finite visible `V`
+  entries (`(bits & 0x7f800000) == 0x7f800000`, including on visible `-inf`-score keys) poison only their
+  own output column without altering split-wide `(m, l)` or finite sibling columns.
   `t1_attn_radix_trunk_merge` folds splits `0 .. splits_total - 1` in deterministic ascending order:
   1. Check poison (`m` or `l` NaN, `+inf` max, or `l < 0`) before checking empty state.
-  2. Skip explicit empty splits (`m == -inf && l == 0.0`) without reading `O`.
+  2. Skip truly empty splits (`m == -inf && bits(l) == 0x00000000`) without reading `O`; for non-empty
+     all-`-inf`-score splits (`m == -inf && bits(l) == 0x80000000`), check `O[d]` for raw-bit
+     non-finiteness before skipping.
   3. Check `O[d]` for raw-bit non-finiteness (`(bits & 0x7f800000) == 0x7f800000`) before accumulating;
      update `m_new = (ms > m_acc) ? ms : m_acc`,
      `alpha = (m_acc == m_new) ? 1.0 : fast::exp(m_acc - m_new)`,

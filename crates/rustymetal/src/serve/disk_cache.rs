@@ -132,7 +132,7 @@ impl DiskPromptCache {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::serve) fn promote(
         &mut self, model: &LlamaModel, kv_cfg: KvCacheConfig, mtp_cfg: Option<KvCacheConfig>, radix: &mut RadixPrefixCache,
-        prompt: &[u32], max_reuse: usize, beat: usize, clock: u64,
+        prompt: &[u32], max_reuse: usize, beat: usize, clock: u64, owner_id: u64,
     ) -> Option<usize> {
         self.reap_failed();
         let (i, m) = self.best(prompt, max_reuse)?;
@@ -144,7 +144,10 @@ impl DiskPromptCache {
         let loaded = std::fs::File::open(&path)
             .map_err(|e| crate::Error::Io(e.to_string()))
             .and_then(|f| decode_state(std::io::BufReader::with_capacity(1 << 20, f), &self.fingerprint, model, kv_cfg, mtp_cfg))
-            .and_then(|(st, _)| Ok((st.cache.export_shared_prefix()?, st.tokens, st.mtp)));
+            .and_then(|(mut st, _)| {
+                st.cache.set_radix_owner_id(owner_id);
+                Ok((st.cache.export_shared_prefix()?, st.tokens, st.mtp))
+            });
         match loaded {
             Ok((shared, tokens, mtp)) => {
                 let now = SystemTime::now();
@@ -189,6 +192,7 @@ impl DiskPromptCache {
         let stateless = !prefix.has_recurrent_state();
         let kind = if stateless { KIND_STATELESS } else { KIND_EXACT };
         let mut scratch = model.new_cache_with(kv_cfg)?;
+        scratch.allow_shared_trunk = false;
         scratch.import_shared_prefix(prefix)?;
         let (bytes, _) = encode_state(Vec::new(), kind, &self.fingerprint, &tokens, &scratch, mtp.as_ref().map(|(ms, hc)| (ms, hc.as_ref())))?;
         drop(scratch);
@@ -378,9 +382,9 @@ mod tests {
 
         // Promote both legacy v1 and TQ4 v2 entries cleanly from the shared directory
         let mut r_leg = RadixPrefixCache::new(1);
-        assert_eq!(dc_leg.promote(&m, legacy_cfg, None, &mut r_leg, &[1, 2, 3, 4, 5], 4, 0, 1), Some(4));
+        assert_eq!(dc_leg.promote(&m, legacy_cfg, None, &mut r_leg, &[1, 2, 3, 4, 5], 4, 0, 1, 0), Some(4));
         let mut r_p1 = RadixPrefixCache::new(1);
-        assert_eq!(dc_p1.promote(&m, tq4_p1, None, &mut r_p1, &[1, 2, 3, 4, 5], 4, 0, 1), Some(4));
+        assert_eq!(dc_p1.promote(&m, tq4_p1, None, &mut r_p1, &[1, 2, 3, 4, 5], 4, 0, 1, 0), Some(4));
     }
 
     #[test]
