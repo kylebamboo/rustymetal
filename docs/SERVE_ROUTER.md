@@ -20,7 +20,7 @@ rustymetal serve --models-config models.json --port 8090
 The router runs when `-m` / `--model` is given as `ALIAS=PATH`, or more than once (a positional
 model path counts as one more). Without `ALIAS=`, the alias is the file stem with any
 `-00001-of-0000N` suffix removed. Duplicate aliases are refused. A single `-m ALIAS=PATH` runs the
-router in single-model compatibility mode (`-m ALIAS=PATH,mmproj=PATH` gives that model image input): requests without `"model"`, or naming an unknown model,
+router in single-model compatibility mode (`-m ALIAS=PATH,mmproj=PATH` or a repeated `,mmproj=PATH` gives that model its projectors): requests without `"model"`, or naming an unknown model,
 go to that model.
 
 **With several `-m`:** every model gets a copy of the shared flags (`--slots N`, `--ctx-size`,
@@ -30,7 +30,7 @@ go to that model.
 `--f32-residual`, `--exact`, `--cpu`). `--slot-save-path DIR` and `--cache-disk DIR` become
 `DIR/<alias>` per model. Refused at startup (also with a single `-m ALIAS=PATH`), because they have
 no per-model form: `--draft-model` (use `draft_model` in a `--models-config` file), `--mmproj`
-(use `-m ALIAS=PATH,mmproj=PATH`), `--image-min-tokens` / `--image-max-tokens` (use the
+(use `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`), `--image-min-tokens` / `--image-max-tokens` (use the
 `--models-config` fields), `--alias`,
 `--control-vector*` (including `--control-vector-layer-range`), the single-model sizing
 presets `--low-mem` and `--slots auto` (give `--slots N`, or per-model fields in a config file),
@@ -83,7 +83,7 @@ every entry first) and `models` (required, non-empty).
 | `exact`, `cpu` | `false`, `false` | `exact: true` selects `ExecMode::Exact`; `cpu: true` runs on the CPU reference (implies exact) |
 | `mtp_draft_k`, `mtp_draft_p_min`, `mtp_min_accept`, `draft_model` | `3`, `0.0`, `0.12`, none | MTP depth; MTP draft top-1 probability cutoff in `[0, 1]` (`0.0` = off, `--mtp-p-min`; not read by the batched `B >= 2` Qwen4 path); single-slot adaptive backoff acceptance threshold in `[0, 1]` (`0.12`, `--mtp-min-accept`); same-vocab draft model path |
 | `rewind_slots`, `rewind_budget_mib` | `4`, `512` | Per-slot turn-end rewind ring depth (`0..=16`; `0` disables) and pageable host-RAM budget in MiB (`0` disables). Single-model `--low-mem` uses `1` and `128` instead; the router refuses `--low-mem`. Snapshots are only for full-mode recurrent/hybrid caches ([SERVE_REFERENCE.md](SERVE_REFERENCE.md#kv-persistence--context-management)) |
-| `mmproj`, `image_min_tokens`, `image_max_tokens` | none | Vision projector GGUF for this model (image input; [VISION.md](VISION.md)) and its per-image token budget; the limits need `mmproj` when set on the model itself (limits under `defaults` are ignored by models without one); `mmproj` is refused under `defaults`. A model with a projector is accounted for all shards of the projector file plus the projector-row budget (256 MiB: the most the media store keeps idle for reuse, counted in full; rows held by in-flight requests may briefly exceed it). The budget caps idle cached rows only. It was 128 MiB before, so each vision model's charge is 128 MiB higher than in earlier builds, both in the pre-load estimate and after loading; a missing projector file is an error, not a zero |
+| `mmproj`, `allow_mmproj_mismatch`, `image_min_tokens`, `image_max_tokens`, `embeddings`, `pooling` | none | `mmproj` is a string or an array of strings (vision and/or audio projector GGUFs; [VISION.md](VISION.md), [SERVE_REFERENCE.md](SERVE_REFERENCE.md#image-input---mmproj)). Only the vision file is attached. `allow_mmproj_mismatch` overrides a non-structural task/name-tag mismatch. Image-token limits need `mmproj` on that model (limits under `defaults` are ignored by models without one); `mmproj` is refused under `defaults` (`"mmproj" is a per-model field`). A missing projector file is an error. The charge is every projector file's bytes plus `vision::DEFAULT_MEDIA_BUDGET` (256 MiB) times the modality count (`clip.has_vision_encoder` + `clip.has_audio_encoder` per file, at least 1 when any file is set). `embeddings: true` is embeddings-only (0 KV bytes in the estimate, slots 0) and cannot be combined with `draft_model` (`models[{idx}]: "embeddings" cannot be combined with "draft_model"`). `pooling` is `auto` (omit / null), `mean`, `cls`, `last`, or `none`; causal models accept only `last` and `mean`. |
 | `arch_sampling_defaults` | `true` | When `false`, skip HF `generation_config.json` and the architecture preset (`L3` and `L4`). CLI `--no-arch-sampling-defaults` |
 | `sampling_defaults` | none | Server sampling object (`L2`): `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, and also `frequency_penalty`, `repeat_penalty`, `repeat_last_n` (no CLI flag for those three). Unknown keys fail closed. Precedence, presets, and `GET /props`: [SERVE_REFERENCE.md](SERVE_REFERENCE.md#sampling-defaults) |
 | `lora` | none | Adapter paths, or `{"path", "scale"}` objects, loaded with ids `0, 1, ..` |

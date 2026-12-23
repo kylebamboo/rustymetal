@@ -15,7 +15,7 @@
   [QUANT_LAYOUT.md](QUANT_LAYOUT.md)). `F8_E4M3` (GGML type id 43) is a PLE / Engram lookup dtype, not one of those matmul types. A file with any other type (Q8_1, Q8_K, integer types) is
   refused at load with an error naming the tensor and its type.
 - **Architectures:** Llama, Llama 4 (`llama4` Scout / Maverick GGUF; see [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md)), Mistral, Mixtral (`MixtralForCausalLM` safetensors & `llama` MoE GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Phi-4 (`Phi3ForCausalLM` safetensors & `phi3` GGUF; [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md)), Gemma 4 (`gemma4` GGUF & multi-shard BF16 HF `model_type = "gemma4"` / `"gemma4_text"` safetensors, incl. KV-sharing PLE `E4B` / `E2B` — Per-Layer Embeddings, donor-only KV sharing, `B = 1` / `--slots 1` in this build; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md)), Muse-Glimmer (`muse-glimmer` GGUF; [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)), Inkling 2 (`inkling2` / `inkling2_loop` GGUF, and HF safetensors `model_type` `inkling2` / `inkling2_loop` / `inkling2_text` / `inkling2_loop_text` including mixed `NVFP4`/`MXFP8` experts; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md) §8), Qwen2/2.5, DeepSeek-R1-Distill-Qwen (7B/14B), Qwen3, plus Qwen3-MoE and Qwen2-MoE (see [moe.md](moe.md)), the
-  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), `gpt-oss`, DeepSeek2 (`deepseek2`, and the same loader for `kimi_k2`, `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`), `glm5next` / `glm5-next`, `kimi-linear`, `nemotron_h` / `nemotron_h_moe`, `nanbeige`, `minicpm5_moe`, `lfm2` / `lfm2moe`, and bidirectional encoders via `rustymetal::bert::BertModel` (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2` GGUF; [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); see below).
+  Qwen3.5 hybrid decoders (`Qwen3_5ForConditionalGeneration` safetensors, plus `qwen35` and `qwen35moe` GGUF; see below), Qwen4-35B-A3B (`qwen4exp` GGUF; see [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md)), `gpt-oss`, DeepSeek2 (`deepseek2`, and the same loader for `kimi_k2`, `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`), `glm5next` / `glm5-next`, `kimi-linear`, `nemotron_h` / `nemotron_h_moe`, `nanbeige`, `minicpm5_moe`, `lfm2` / `lfm2moe`, and bidirectional encoders via `rustymetal::bert::BertModel` (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2`, `eurobert` GGUF; `hf-to-gguf` still refuses `eurobert`; [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md), [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md); see below).
 - `Device::Gpu` and `Device::Cpu` give identical logits bit for bit. The CPU stream is the exact
   reference and is much slower; use the GPU for real work.
 
@@ -226,12 +226,16 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   references to `k_pool` / `v_pool` are live. Attention reads through the block table with
   `pool.try_attention_layer(layer, &seq, &q, scale, offset, AttnImpl::Exact)` (or
   `try_attention_layer_batch` over ragged sequences); it is exact only (`AttnImpl::Exact`, no silent
-  fallback to `gather_layer`) and 0-ULP `GPU == CPU == contiguous try_kv_attention` across dtypes, permuted
-  block IDs, CoW forks and ragged batched decode (`B >= 1`). Eligibility is fail-closed:
-  `PagedKvPool::check_eligible` / `check_cache_eligible` / `for_model` refuse with `Error::Unsupported`
-  anything but full-mode non-quantised KV (sliding window, per-layer attention, gpt-oss, Gemma 4, Muse,
-  DeepSeek2, Nanbeige, chunked Llama 4, populated `mla_kv`, recurrent-state models, quantised or windowed
-  caches). Contract: [fp-contract/kvcache.md](fp-contract/kvcache.md).
+  fallback to `gather_layer`) and, in full unquantised mode, 0-ULP `GPU == CPU == contiguous try_kv_attention` across dtypes, permuted
+  block IDs, CoW forks and ragged batched decode (`B >= 1`). Full-mode `Tq4` / `TqK8V4` is also eligible
+  (`reference::tq4::check_head_dim`); paged TQ4 attention is not claimed 0-ULP against contiguous attention.
+  `gather_layer` dequantises a Q8 `U32` plane and inverse-rotates a TQ4 plane, 0-ULP against that
+  decode-then-unrotate definition, not against the pre-quant activation. Windowed TQ4 returns
+  `kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1`.
+  Affine quantisation, a window, sinks, recurrent state, and the same non-full models (sliding window,
+  per-layer attention, gpt-oss, Gemma 4, Muse, DeepSeek2, Nanbeige, chunked Llama 4, populated `mla_kv`)
+  stay refused (`"paged_kv: only full-mode non-quantised KV is supported"`, or the recurrent-state string).
+  Contract: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 
 ```rust
 use rustymetal::kvcache::{AttnImpl, PagedKvPool, KvCacheConfig};
