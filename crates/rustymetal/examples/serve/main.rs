@@ -185,7 +185,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     prefill_set = true;
                 }
                 "--profile" => {
-                    cfg.profile = ServeProfile::parse(&val).unwrap_or_else(|_| bad("auto, interactive, or batch"));
+                    cfg.profile = ServeProfile::parse(&val).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        usage()
+                    });
                 }
                 "--coop-prefill-chunk" => {
                     cfg.coop_prefill_chunk = Some(val.parse().unwrap_or_else(|_| bad("a positive integer")));

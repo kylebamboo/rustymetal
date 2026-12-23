@@ -5,6 +5,7 @@
 //! each), so all decoding slots ride for free on the prefill chunk's single model-weight read.
 
 use super::engine::{JobEvent, SharedScheduler, pick_next_prefill_slot};
+use super::profile::CoopChunkPolicy;
 use super::radix::{
     ActiveJob, EngineSlot, MIN_LEARNED_PREFIX_TOKENS, PrefixAnchor, RadixPrefixCache,
     RewindRingConfig, capture_slot_checkpoint, late_bind_radix_prefix, next_prefill_end,
@@ -13,157 +14,9 @@ use super::radix::{
 use crate::kvcache::KvCacheConfig;
 use crate::nn::LlamaModel;
 use crate::mtp::{MtpHeadRef, MtpState};
-use crate::{Array, Device, Error, Result};
+use crate::{Array, Error, Result};
 use std::sync::mpsc;
 use std::time::Instant;
-
-/// Adaptive serving throughput vs. latency profile (`--profile auto|interactive|batch`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum ServeProfile {
-    /// Switch automatically between the architecture-aware interactive floor and full batch
-    /// prefill based on pending queue depth, slot saturation, and streaming mode.
-    #[default]
-    Auto,
-    /// Pin cooperative prefill to the architecture-aware floor (`512` dense, `512..=2048` MoE)
-    /// for smooth interactive SSE inter-token latency.
-    Interactive,
-    /// Pin cooperative prefill to the full chunk size (up to `2048`, capped by memory headroom)
-    /// for maximum batch throughput (`filings/hr`).
-    Batch,
-}
-
-impl ServeProfile {
-    pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "auto" => Ok(ServeProfile::Auto),
-            "interactive" => Ok(ServeProfile::Interactive),
-            "batch" => Ok(ServeProfile::Batch),
-            other => Err(Error::InvalidArgument(format!(
-                "unknown --profile {other:?} (expected auto, interactive, or batch)"
-            ))),
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            ServeProfile::Auto => "auto",
-            ServeProfile::Interactive => "interactive",
-            ServeProfile::Batch => "batch",
-        }
-    }
-}
-
-/// Startup-resolved cooperative prefill chunk sizing policy.
-#[derive(Copy, Clone, Debug)]
-pub(super) struct CoopChunkPolicy {
-    pub(super) profile: ServeProfile,
-    pub(super) explicit_override: Option<usize>,
-    pub(super) prefill_chunk: usize,
-    pub(super) arch_floor: usize,
-    pub(super) mem_ceiling: usize,
-}
-
-/// Minimum GPU-efficient prefill chunk from model MoE geometry (`(1, 1)` for dense -> `512`;
-/// `(E, k)` for any MoE -> `((32 * E) / k).next_power_of_two().clamp(512, 2048)`).
-pub(super) fn arch_prefill_floor(model: &LlamaModel) -> usize {
-    let (e, k) = model.moe_geometry();
-    ((32 * e) / k.max(1)).next_power_of_two().clamp(512, 2048)
-}
-
-/// Cap prefill chunk on memory-tight systems (`< 4 GiB => 512`, `< 8 GiB => 1024`, else `2048`).
-pub(super) fn memory_headroom_ceiling(available_bytes: u64, used_bytes: u64) -> usize {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    let headroom = available_bytes.saturating_sub(used_bytes);
-    if headroom < 4 * GIB {
-        512
-    } else if headroom < 8 * GIB {
-        1024
-    } else {
-        2048
-    }
-}
-
-fn estimate_slot_kv_bytes(model: &LlamaModel, ctx_size: usize, kv_cfg: KvCacheConfig) -> u64 {
-    model
-        .kv_estimate(ctx_size, ctx_size, &kv_cfg, crate::kvcache::KvUse::PromptThenDecode)
-        .bytes as u64
-}
-
-impl CoopChunkPolicy {
-    pub(super) fn for_model(
-        model: &LlamaModel,
-        slots: usize,
-        ctx_size: usize,
-        kv_cfg: KvCacheConfig,
-        prefill_chunk: usize,
-        profile: ServeProfile,
-        explicit_override: Option<usize>,
-    ) -> Self {
-        let arch_floor = arch_prefill_floor(model);
-        let mem_ceiling = if model.device == Device::Gpu {
-            let avail = crate::device_info().map_or(u64::MAX, |i| i.recommended_working_set);
-            // every owned buffer of the process (other models, draft / projector weights, caches, scratch) plus the
-            // quantised weights every loaded model views in place from a mapped file (`mapped_view_bytes`), or this
-            // model's own mapped bytes if more (float tensors too): `live_bytes` would count each mapped file whole,
-            // next to the tensors copied out of it
-            let mapped = (crate::alloc::mapped_view_bytes().max(0) as u64).max(model.weight_bytes_split().1 as u64);
-            let weights = (crate::alloc::owned_bytes().max(0) as u64).saturating_add(mapped);
-            let kv_all = estimate_slot_kv_bytes(model, ctx_size, kv_cfg).saturating_mul(slots as u64);
-            memory_headroom_ceiling(avail, weights.saturating_add(kv_all))
-        } else {
-            2048
-        };
-        CoopChunkPolicy {
-            profile,
-            explicit_override: explicit_override.map(|n| n.max(1)),
-            prefill_chunk: prefill_chunk.max(1),
-            arch_floor,
-            mem_ceiling,
-        }
-    }
-
-    pub(super) fn chunk_for_tick(
-        self,
-        has_active_decode: bool,
-        pending_queue: usize,
-        active_slots: usize,
-        total_slots: usize,
-        any_non_stream: bool,
-        any_long_prompt: bool,
-    ) -> usize {
-        if let Some(pinned) = self.explicit_override {
-            return if has_active_decode { self.prefill_chunk.min(pinned) } else { self.prefill_chunk };
-        }
-        let ceil = self.prefill_chunk.min(self.mem_ceiling);
-        if !has_active_decode {
-            return ceil;
-        }
-        let floor = self.arch_floor.min(ceil);
-        match self.profile {
-            ServeProfile::Interactive => floor,
-            ServeProfile::Batch => ceil,
-            ServeProfile::Auto => {
-                let batch_pressure = pending_queue > 0
-                    || any_non_stream
-                    || (total_slots > 0 && active_slots >= total_slots && any_long_prompt);
-                if batch_pressure { ceil } else { floor }
-            }
-        }
-    }
-
-    pub(super) fn chunk_for_slots(self, slots: &[EngineSlot], pending_queue: usize) -> usize {
-        let (mut active, mut decoding, mut non_stream, mut long_prompt) = (0usize, false, false, false);
-        for s in slots {
-            if let Some(a) = s.active.as_ref() {
-                active += 1;
-                decoding |= a.prefill_pos >= a.job.prompt_tokens.len();
-                non_stream |= !a.job.stream;
-                long_prompt |= a.job.prompt_tokens.len() > 2048;
-            }
-        }
-        self.chunk_for_tick(decoding, pending_queue, active, slots.len(), non_stream, long_prompt)
-    }
-}
 
 /// Prefill chunk selected to piggyback onto a batched decode forward pass.
 pub(super) struct PiggybackPrefill {
@@ -171,6 +24,7 @@ pub(super) struct PiggybackPrefill {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) tokens: Vec<u32>,
+    pub(super) tile_capped: bool,
 }
 
 /// Outcome of committing one evaluated prefill chunk on a slot.
@@ -186,9 +40,13 @@ pub(super) enum PrefillOutcome {
 
 /// Select at most one eligible prefilling slot from `fallback_slots` (shortest remaining prompt
 /// first) to piggyback onto the active decode batch, removing it from `fallback_slots`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn select_piggyback_prefill(
     model: &LlamaModel,
-    step_prefill_chunk: usize,
+    chunk_policy: CoopChunkPolicy,
+    pending_queue: usize,
+    active_decode_rows: usize,
+    any_active_stream_decode: bool,
     allow_prefix_reuse: bool,
     radix: &mut RadixPrefixCache,
     clock: u64,
@@ -201,8 +59,21 @@ pub(super) fn select_piggyback_prefill(
         let rem = act.job.prompt_tokens.len().saturating_sub(act.prefill_pos);
         Some((idx, rem, act.started_at, slot.id))
     }))?;
+    let total_slots = slots.len();
+    let (mut active_slots, mut any_non_stream, mut any_long_prompt) = (0usize, false, false);
+    for s in slots.iter() {
+        if let Some(a) = s.active.as_ref() {
+            active_slots += 1;
+            any_non_stream |= !a.job.stream;
+            any_long_prompt |= a.job.prompt_tokens.len() > 2048;
+        }
+    }
     let slot = &mut slots[chosen];
-    let cache_ok = (model.qwen4.is_none() && model.gemma4.is_none())
+    let special = model.qwen4.is_some()
+        || model.gemma4.is_some()
+        || model.deepseek2.is_some()
+        || model.glm5.is_some();
+    let cache_ok = !special
         || (slot.cache.config().window.is_none() && slot.cache.config().quant.is_none());
     if !cache_ok {
         return None;
@@ -216,18 +87,29 @@ pub(super) fn select_piggyback_prefill(
         return None;
     }
     // `forward` splits calls longer than the cache's chunk; the batched forward does not
-    let step_prefill_chunk = slot.cache.config().chunk().map_or(step_prefill_chunk, |c| step_prefill_chunk.min(c.max(1)));
-    let end = next_prefill_end(
-        start,
-        step_prefill_chunk,
-        prompt_len,
-        &[
-            act.sys_anchor_at,
-            act.shared_anchor_at,
-            act.body_anchor_at,
-            act.prompt_anchor_at,
-        ],
+    let slot_chunk = slot.cache.config().chunk().map(|c| c.max(1));
+    let step_prefill_chunk = chunk_policy.chunk_for_tick(
+        true,
+        pending_queue,
+        active_slots,
+        total_slots,
+        any_non_stream,
+        any_long_prompt,
+        active_decode_rows,
+        any_active_stream_decode,
+        slot_chunk,
     );
+    let anchors = [
+        act.sys_anchor_at,
+        act.shared_anchor_at,
+        act.body_anchor_at,
+        act.prompt_anchor_at,
+    ];
+    let end = next_prefill_end(start, step_prefill_chunk, prompt_len, &anchors);
+    let ceil = chunk_policy.prefill_chunk.min(chunk_policy.mem_ceiling);
+    let uncapped_chunk = slot_chunk.map_or(ceil, |c| ceil.min(c));
+    let uncapped_end = next_prefill_end(start, uncapped_chunk, prompt_len, &anchors);
+    let tile_capped = chunk_policy.uses_tile_slack(true) && end < uncapped_end;
     // a non-causal image block runs in the single-slot path, whole
     if end <= start || (model.whole_images_per_forward() && act.job.prompt_tokens[start..].iter().any(|&t| crate::vision::media::is_media(t))) {
         slot.active = Some(act);
@@ -236,7 +118,7 @@ pub(super) fn select_piggyback_prefill(
     let tokens = act.job.prompt_tokens[start..end].to_vec();
     slot.active = Some(act);
     fallback_slots.retain(|&i| i != chosen);
-    Some(PiggybackPrefill { idx: chosen, start, end, tokens })
+    Some(PiggybackPrefill { idx: chosen, start, end, tokens, tile_capped })
 }
 
 /// Advance Qwen4 `blk.N` MTP state lazily for an evaluated/pending prefill chunk `chunk` starting
@@ -441,45 +323,6 @@ pub(super) fn fail_slot(
 
 #[cfg(test)]
 mod tests {
-    use super::{CoopChunkPolicy, ServeProfile, memory_headroom_ceiling};
-
-    #[test]
-    fn memory_headroom_caps_tight_systems() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        assert_eq!(memory_headroom_ceiling(32 * GIB, 29 * GIB), 512);
-        assert_eq!(memory_headroom_ceiling(32 * GIB, 26 * GIB), 1024);
-        assert_eq!(memory_headroom_ceiling(96 * GIB, 40 * GIB), 2048);
-    }
-
-    #[test]
-    fn auto_profile_switches_between_interactive_floor_and_batch_ceiling() {
-        let p = CoopChunkPolicy {
-            profile: ServeProfile::Auto,
-            explicit_override: None,
-            prefill_chunk: 2048,
-            arch_floor: 1024,
-            mem_ceiling: 2048,
-        };
-        // Interactive streaming with spare slots -> architecture floor (1024 for 256E MoE).
-        assert_eq!(p.chunk_for_tick(true, 0, 2, 4, false, true), 1024);
-        // Queued requests -> ramp to batch ceiling (2048).
-        assert_eq!(p.chunk_for_tick(true, 1, 2, 4, false, false), 2048);
-        // All slots saturated with long prompts -> ramp to batch ceiling (2048).
-        assert_eq!(p.chunk_for_tick(true, 0, 4, 4, false, true), 2048);
-        // Non-streaming request -> ramp to batch ceiling (2048).
-        assert_eq!(p.chunk_for_tick(true, 0, 2, 4, true, false), 2048);
-        // Explicit override pins deterministically regardless of profile/pressure.
-        let pinned = CoopChunkPolicy { explicit_override: Some(768), ..p };
-        assert_eq!(pinned.chunk_for_tick(true, 5, 4, 4, true, true), 768);
-        assert_eq!(pinned.chunk_for_tick(false, 5, 4, 4, true, true), 2048);
-        // Interactive profile always pins floor while decoding.
-        let inter = CoopChunkPolicy { profile: ServeProfile::Interactive, ..p };
-        assert_eq!(inter.chunk_for_tick(true, 5, 4, 4, true, true), 1024);
-        // Batch profile always pins ceiling (respecting mem_ceiling).
-        let tight = CoopChunkPolicy { profile: ServeProfile::Batch, mem_ceiling: 1024, ..p };
-        assert_eq!(tight.chunk_for_tick(true, 0, 1, 4, false, false), 1024);
-    }
-
     #[test]
     fn fail_slot_clears_shifted_keep() {
         use super::fail_slot;

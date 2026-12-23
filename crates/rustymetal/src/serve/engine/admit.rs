@@ -183,6 +183,7 @@ fn admit_onto_slot(
         started_at: Instant::now(),
         prefill_done_at: None,
         first_token_at: None,
+        last_token_at: None,
         pld_miss: false,
         mtp_stats: crate::qwen4::MtpRequestStats::default(),
         spec_stats: crate::serve::spec::SpecRequestStats::default(),

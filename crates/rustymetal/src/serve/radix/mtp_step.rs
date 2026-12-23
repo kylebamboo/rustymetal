@@ -25,6 +25,7 @@ pub(in crate::serve) fn mtp_verify_step(
     slot: &mut EngineSlot,
     act: &mut ActiveJob,
     sampled: u32,
+    metrics: Option<&crate::serve::metrics::ServeMetrics>,
 ) -> Result<Option<bool>> {
     let prompt_len = act.job.prompt_tokens.len();
     let (Some(mtp), Some(ms), Some(prev_hc)) = (mtp_head, slot.mtp_state.as_mut(), slot.mtp_last_hc.clone()) else {
@@ -87,7 +88,7 @@ pub(in crate::serve) fn mtp_verify_step(
         let row = all_logits.try_slice(0, i, i + 1)?;
         let g_step = act.grammar_session.as_mut().zip(vocab_trie);
         let v_tok = sample_one(&row, &act.job.params, &mut act.sampler, g_step, act.job.seed, act.completion_tokens, &mut act.job.ext)?;
-        let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok)?;
+        let done = emit_verified_token(tok, stop_ids, vocab_trie, prompt_len, act, v_tok, metrics)?;
         if v_tok == d_tok {
             step_accepted += 1;
         }

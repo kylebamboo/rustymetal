@@ -688,7 +688,7 @@ mod tests {
             emitted_answer: String::new(), grammar_session: None,
             tool_parser: crate::serve::tools::ToolStreamParser::new(false, crate::serve::tools::ToolFamily::QwenJson, Vec::new(), 1),
             call_opener: None, enqueued_at: std::time::Instant::now(), started_at: std::time::Instant::now(),
-            prefill_done_at: None, first_token_at: None, pld_miss: false,
+            prefill_done_at: None, first_token_at: None, last_token_at: None, pld_miss: false,
             mtp_stats: Default::default(), spec_stats: Default::default(),
         };
         let mut radix = RadixPrefixCache::new(1);

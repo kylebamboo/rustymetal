@@ -19,7 +19,8 @@ server & slot options:
                                    auto = min of RAM, split-K (32 / (1 + mtp_k)) and batch caps)
   -c, --ctx-size N                 Max context tokens (prompt + completion) per slot (default: 32768)
   --prefill-chunk N                Prompt tokens processed per cooperative slot tick (default: 2048)
-  --profile auto|interactive|batch Cooperative prefill sizing profile (default: auto)
+  --profile auto|interactive|code|desktop|team|batch
+                                   Cooperative prefill sizing profile (default: auto)
   --coop-prefill-chunk N           Pin cooperative prefill chunk cap while sibling slots decode (overrides --profile)
   --prefill-time-budget-ms MS      Per-chunk prefill time budget while a sibling router model decodes (opt-in; default off)
   --max-tokens N                   Default max_tokens when omitted in request JSON (default: 512)

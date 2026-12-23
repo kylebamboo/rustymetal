@@ -21,6 +21,7 @@ pub use cache::{
     cached_compile_gbnf, cached_compile_json_object_grammar, cached_compile_json_schema,
     cached_wrap_schema_in_tags,
 };
+pub(crate) use cache::set_grammar_cache_cap;
 pub use draft_probe::{DraftMaskPlan, GrammarDraftProbe};
 pub use gbnf::compile_gbnf;
 use keep_mask::*;
