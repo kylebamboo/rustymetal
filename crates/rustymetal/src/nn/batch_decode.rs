@@ -96,7 +96,7 @@ impl LlamaModel {
         if b == 1 {
             let last_only = all_rows_per_slot.is_some_and(|f| !f[0]);
             return if capture_spec_steps {
-                caches[0].forward_speculative(self, slot_tokens[0])
+                caches[0].forward_speculative_with_last_only(self, slot_tokens[0], last_only)
             } else {
                 self.forward(slot_tokens[0], caches[0], last_only)
             };
@@ -141,10 +141,11 @@ impl LlamaModel {
             let undos: Vec<_> = caches.iter().map(|ca| ca.graph_undo()).collect();
             let mut rows = Vec::with_capacity(b);
             for (s, &toks) in slot_tokens.iter().enumerate() {
+                let last_only = all_rows_per_slot.is_some_and(|f| !f[s]);
                 let res = if capture_spec_steps {
-                    caches[s].forward_speculative(self, toks)
+                    caches[s].forward_speculative_with_last_only(self, toks, last_only)
                 } else {
-                    self.forward(toks, caches[s], false)
+                    self.forward(toks, caches[s], last_only)
                 };
                 match res {
                     Ok(r) => rows.push(r),
@@ -330,8 +331,8 @@ impl LlamaModel {
     }
 
     /// Like [`Self::forward_batch_tokens`], but when `all_rows_per_slot[s]` is `false` only emits
-    /// the last token's logits row for slot `s` (skipping unused `head_hc` + `lm_head` work on
-    /// grammar forced-run tokens in Qwen4).
+    /// the last token's logits row for slot `s`, slicing hidden rows before final norm + `lm_head`
+    /// across all architectures and `B == 1` speculative capture.
     pub fn forward_batch_tokens_selected(
         &self,
         slot_tokens: &[&[u32]],
@@ -347,37 +348,182 @@ impl LlamaModel {
                 all_rows_per_slot.len()
             )));
         }
-        // Standard GQA, Qwen4, Gemma4, DeepSeek2, and Glm5Next slice hidden rows before
-        // `lm_head` inside `forward_batch_tokens_inner`. `B == 1` with speculative capture
-        // takes `forward_speculative`, which returns every row, so the post-slice below
-        // keeps the last row when `all_rows_per_slot` is false. Other fallbacks return
-        // `M_tot` rows and use that same post-slice.
-        let has_native_slice = !(b == 1 && capture_spec_steps)
-            && ((b == 1)
-                || (self.steer.is_none()
-                    && ((self.qwen4.is_some() && self.attn_impl != crate::AttnImpl::Flash)
-                        || self.gemma4.is_some()
-                        || self.deepseek2.is_some()
-                        || self.glm5.is_some()))
-                || self.generic_gqa_batch());
-        let all = self.forward_batch_tokens_inner(slot_tokens, caches, capture_spec_steps, Some(all_rows_per_slot))?;
-        if has_native_slice
-            || all_rows_per_slot.iter().zip(slot_tokens).all(|(&keep_all, toks)| keep_all || toks.len() == 1)
-        {
-            return Ok(all);
-        }
-        let mut rows = Vec::with_capacity(b);
-        let mut cur = 0usize;
-        for (&keep_all, toks) in all_rows_per_slot.iter().zip(slot_tokens) {
-            let m = toks.len();
-            if keep_all || m == 1 {
-                rows.push(all.try_slice(0, cur, cur + m)?);
-            } else {
-                rows.push(all.try_slice(0, cur + m - 1, cur + m)?);
+        // Every path in `forward_batch_tokens_inner` (B == 1 including `capture_spec_steps`,
+        // native Qwen4/Gemma4/DeepSeek2/Glm5Next/GQA batches, and the per-slot fallback)
+        // slices hidden rows before final norm + `lm_head` when `all_rows_per_slot` is `Some`.
+        self.forward_batch_tokens_inner(slot_tokens, caches, capture_spec_steps, Some(all_rows_per_slot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kvcache::KvCacheConfig;
+    use crate::nn::{Config, Weights};
+    use crate::steer::{PositionTarget, ResidualSteer};
+    use crate::Device;
+    use std::collections::{HashMap, HashSet};
+
+    fn tiny_test_model(dev: Device) -> Result<LlamaModel> {
+        let (d, h, hkv, hd, f, vocab, layers) = (16usize, 2usize, 2usize, 8usize, 32usize, 96usize, 1usize);
+        let cfg = format!(
+            r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":{layers},"num_attention_heads":{h},"num_key_value_heads":{hkv},"head_dim":{hd},"intermediate_size":{f},"vocab_size":{vocab},"rms_norm_eps":1e-06,"rope_theta":10000.0,"tie_word_embeddings":false}}"#
+        );
+        let config = Config::from_json(&crate::json::parse(&cfg)?)?;
+        let mut seed = 0x5052_4546_494c_4c30u64;
+        let mut next = || -> f32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed as f32 / u64::MAX as f32) * 2.0 - 1.0) * 0.25
+        };
+        let mut wts = HashMap::new();
+        let mut add = |name: String, shape: &[usize], center: f32| -> Result<()> {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n).map(|_| center + next()).collect();
+            wts.insert(name, Array::from_slice(&v, shape, dev)?);
+            Ok(())
+        };
+        add("model.embed_tokens.weight".into(), &[vocab, d], 0.0)?;
+        for i in 0..layers {
+            let p = format!("model.layers.{i}");
+            for (n, o, k) in [
+                ("q_proj", h * hd, d),
+                ("k_proj", hkv * hd, d),
+                ("v_proj", hkv * hd, d),
+                ("o_proj", d, h * hd),
+            ] {
+                add(format!("{p}.self_attn.{n}.weight"), &[o, k], 0.0)?;
             }
-            cur += m;
+            add(format!("{p}.self_attn.q_norm.weight"), &[hd], 1.0)?;
+            add(format!("{p}.self_attn.k_norm.weight"), &[hd], 1.0)?;
+            add(format!("{p}.mlp.gate_proj.weight"), &[f, d], 0.0)?;
+            add(format!("{p}.mlp.up_proj.weight"), &[f, d], 0.0)?;
+            add(format!("{p}.mlp.down_proj.weight"), &[d, f], 0.0)?;
+            add(format!("{p}.input_layernorm.weight"), &[d], 1.0)?;
+            add(format!("{p}.post_attention_layernorm.weight"), &[d], 1.0)?;
         }
-        let refs: Vec<&Array> = rows.iter().collect();
-        Array::try_concatenate(&refs, 0)
+        add("model.norm.weight".into(), &[d], 1.0)?;
+        add("lm_head.weight".into(), &[vocab, d], 0.0)?;
+        LlamaModel::from_weights(config, &Weights::from_arrays(wts), dev)
+    }
+
+    fn graph_has_shape(root: &Array, target: &[usize]) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![root.clone()];
+        while let Some(a) = stack.pop() {
+            if !seen.insert(a.ptr_id() as usize) {
+                continue;
+            }
+            if a.shape() == target {
+                return true;
+            }
+            if let Some((_, inputs)) = a.pending() {
+                stack.extend(inputs);
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn batch_decode_last_slice_skips_full_vocab_graph_and_preserves_errors() -> Result<()> {
+        let vocab = 96usize;
+        let model = tiny_test_model(Device::Cpu)?;
+
+        // 1. B == 1 with capture_spec_steps = true: last_only = true must never materialize [5, vocab].
+        let toks5: &[u32] = &[1, 2, 3, 4, 5];
+        let mut c_sel = model.new_cache();
+        let mut c_full = model.new_cache();
+        let sel = model.forward_batch_tokens_selected(&[toks5], &mut [&mut c_sel], true, &[false])?;
+        assert_eq!(sel.shape(), &[1, vocab]);
+        assert!(
+            !graph_has_shape(&sel, &[toks5.len(), vocab]),
+            "B==1 capture_spec_steps=true all_rows=[false] must slice before lm_head"
+        );
+        let full = model.forward_batch_tokens(&[toks5], &mut [&mut c_full], true)?;
+        assert!(
+            graph_has_shape(&full, &[toks5.len(), vocab]),
+            "control: full forward must materialize [5, vocab]"
+        );
+        assert_eq!(sel.to_bits()?, full.try_slice(0, 4, 5)?.to_bits()?);
+
+        // B == 1 capture_spec_steps = true with all_rows = [true] keeps all rows untouched.
+        let mut c_all = model.new_cache();
+        let all = model.forward_batch_tokens_selected(&[toks5], &mut [&mut c_all], true, &[true])?;
+        assert_eq!(all.shape(), &[5, vocab]);
+        assert_eq!(all.to_bits()?, full.to_bits()?);
+
+        // 2. B == 2 on !generic_gqa_batch() (steered model) across capture_spec_steps in {false, true}
+        //    and all_rows in {[false, false], [true, false], [false, true], [true, true]}.
+        let mut steered = tiny_test_model(Device::Cpu)?;
+        let dir = Array::from_slice(&[0.25f32; 16], &[16], Device::Cpu)?;
+        steered.steer = Some(ResidualSteer::add_direction(0, PositionTarget::All, dir, 0.5)?);
+        assert!(!steered.generic_gqa_batch());
+        let toks3: &[u32] = &[6, 7, 8];
+        for capture in [false, true] {
+            let mut cf0 = steered.new_cache();
+            let mut cf1 = steered.new_cache();
+            let full2 = steered.forward_batch_tokens(&[toks5, toks3], &mut [&mut cf0, &mut cf1], capture)?;
+            let full2_bits = full2.to_bits()?;
+            let row4 = full2.try_slice(0, 4, 5)?.to_bits()?;
+            let row7 = full2.try_slice(0, 7, 8)?.to_bits()?;
+            let slot0_all = full2.try_slice(0, 0, 5)?.to_bits()?;
+            let slot1_all = full2.try_slice(0, 5, 8)?.to_bits()?;
+
+            // [false, false]: neither [5, vocab] nor [3, vocab] materialized.
+            let mut c0 = steered.new_cache();
+            let mut c1 = steered.new_cache();
+            let out_ff = steered.forward_batch_tokens_selected(&[toks5, toks3], &mut [&mut c0, &mut c1], capture, &[false, false])?;
+            assert_eq!(out_ff.shape(), &[2, vocab]);
+            assert!(!graph_has_shape(&out_ff, &[5, vocab]));
+            assert!(!graph_has_shape(&out_ff, &[3, vocab]));
+            let mut want_ff = row4.clone();
+            want_ff.extend_from_slice(&row7);
+            assert_eq!(out_ff.to_bits()?, want_ff);
+
+            // [true, false]: slot 0 keeps all 5 rows, slot 1 skips [3, vocab].
+            let mut c0 = steered.new_cache();
+            let mut c1 = steered.new_cache();
+            let out_tf = steered.forward_batch_tokens_selected(&[toks5, toks3], &mut [&mut c0, &mut c1], capture, &[true, false])?;
+            assert_eq!(out_tf.shape(), &[6, vocab]);
+            assert!(!graph_has_shape(&out_tf, &[3, vocab]));
+            let mut want_tf = slot0_all.clone();
+            want_tf.extend_from_slice(&row7);
+            assert_eq!(out_tf.to_bits()?, want_tf);
+
+            // [false, true]: slot 0 skips [5, vocab], slot 1 keeps all 3 rows.
+            let mut c0 = steered.new_cache();
+            let mut c1 = steered.new_cache();
+            let out_ft = steered.forward_batch_tokens_selected(&[toks5, toks3], &mut [&mut c0, &mut c1], capture, &[false, true])?;
+            assert_eq!(out_ft.shape(), &[4, vocab]);
+            assert!(!graph_has_shape(&out_ft, &[5, vocab]));
+            let mut want_ft = row4.clone();
+            want_ft.extend_from_slice(&slot1_all);
+            assert_eq!(out_ft.to_bits()?, want_ft);
+
+            // [true, true]: exact full output.
+            let mut c0 = steered.new_cache();
+            let mut c1 = steered.new_cache();
+            let out_tt = steered.forward_batch_tokens_selected(&[toks5, toks3], &mut [&mut c0, &mut c1], capture, &[true, true])?;
+            assert_eq!(out_tt.shape(), &[8, vocab]);
+            assert_eq!(out_tt.to_bits()?, full2_bits);
+        }
+
+        // 3. Pinned verbatim error strings preserved.
+        let mut c0 = model.new_cache();
+        let err_len = match model.forward_batch_tokens_selected(&[toks5], &mut [&mut c0], true, &[false, true]) {
+            Err(Error::InvalidArgument(msg)) => msg,
+            other => return Err(Error::Internal(format!("expected InvalidArgument, got {other:?}"))),
+        };
+        assert_eq!(err_len, "forward_batch_tokens_selected: mismatched lengths (1, 1, 2)");
+
+        let mut c_chunk = KvCache::for_model(&model, KvCacheConfig { prefill_chunk: Some(2), ..Default::default() })?;
+        let err_chunk = match model.forward_batch_tokens_selected(&[toks5], &mut [&mut c_chunk], true, &[false]) {
+            Err(Error::InvalidArgument(msg)) => msg,
+            other => return Err(Error::Internal(format!("expected InvalidArgument, got {other:?}"))),
+        };
+        assert_eq!(err_chunk, "forward_speculative batch (5) exceeds prefill chunk (2)");
+
+        Ok(())
     }
 }
