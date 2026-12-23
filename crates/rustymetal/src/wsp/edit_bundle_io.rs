@@ -1,7 +1,6 @@
 //! Path canonicalization, APFS CoW staging (`clone_file_exclusive`), index discovery, and native
 //! float byte patching helpers for [`super::patch_safetensors_dir_from_edit_bundle`].
 
-use super::EditModule;
 use crate::json::{self, Json};
 use crate::safetensors::parse_header_from_file;
 use crate::{Dtype, Error, Result};
@@ -12,6 +11,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{CString, OsString};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -187,7 +187,7 @@ fn validate_shard_rel_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn read_config_num_layers(src_dir: &Path) -> Option<usize> {
+pub(in crate::wsp::edit_bundle) fn read_config_num_layers(src_dir: &Path) -> Option<usize> {
     let p = src_dir.join("config.json");
     let raw = std::fs::read_to_string(&p).ok()?;
     let j = json::parse(&raw).ok()?;
@@ -199,7 +199,17 @@ pub(super) fn read_config_num_layers(src_dir: &Path) -> Option<usize> {
     usize::try_from(n).ok()
 }
 
-pub(super) fn discover_shards_and_map(src_dir: &Path) -> Result<(Vec<String>, HashMap<String, String>)> {
+pub(in crate::wsp::edit_bundle) fn detect_loop_layers_from_config(src_dir: &Path) -> Option<Range<usize>> {
+    let raw = std::fs::read_to_string(src_dir.join("config.json")).ok()?;
+    let j = json::parse(&raw).ok()?;
+    let root = j.get("text_config").unwrap_or(&j);
+    let start = root.get("loop_start_layer").and_then(Json::as_u64)?;
+    let end = root.get("loop_end_layer").and_then(Json::as_u64)?;
+    let (s, e) = (usize::try_from(start).ok()?, usize::try_from(end).ok()?);
+    (s <= e).then_some(s..e)
+}
+
+pub(in crate::wsp::edit_bundle) fn discover_shards_and_map(src_dir: &Path) -> Result<(Vec<String>, HashMap<String, String>)> {
     let idx_path = src_dir.join(INDEX_FILE);
     if idx_path.is_file() {
         let raw = std::fs::read_to_string(&idx_path)
@@ -240,24 +250,51 @@ pub(super) fn discover_shards_and_map(src_dir: &Path) -> Result<(Vec<String>, Ha
     )))
 }
 
-pub(super) fn candidate_weight_names(layer: usize, module: EditModule) -> Vec<String> {
-    let mut names = vec![
-        format!("model.language_model.layers.{layer}.{}.weight", module.hf_name()),
-        format!("model.layers.{layer}.{}.weight", module.hf_name()),
-    ];
-    if module == EditModule::SharedExpert {
-        names.push(format!("model.language_model.layers.{layer}.mlp.shared_expert.down_proj.weight"));
-        names.push(format!("model.layers.{layer}.mlp.shared_expert.down_proj.weight"));
+fn stream_copy_staged(
+    canon_src_file: &Path,
+    tmp_path: &Path,
+    guard: &mut StagedGuard,
+    copy_buf: &mut [u8],
+) -> Result<PathBuf> {
+    let dst_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(tmp_path)
+        .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
+    guard.push(tmp_path.to_path_buf());
+    let mut reader = File::open(canon_src_file)
+        .map_err(|ioe| Error::Io(format!("{}: {ioe}", canon_src_file.display())))?;
+    let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, dst_file);
+    loop {
+        let n = reader
+            .read(copy_buf)
+            .map_err(|ioe| Error::Io(format!("{}: {ioe}", canon_src_file.display())))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&copy_buf[..n])
+            .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
     }
-    names
+    writer
+        .flush()
+        .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
+    Ok(tmp_path.to_path_buf())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stage_cow_or_copy(
     canon_src_file: &Path,
     canon_out_dir: &Path,
     dst_dir_fd: &File,
     rand: &str,
     writable: bool,
+    force_copy: bool,
     guard: &mut StagedGuard,
     copy_buf: &mut [u8],
 ) -> Result<PathBuf> {
@@ -276,9 +313,16 @@ pub(super) fn stage_cow_or_copy(
     for _ in 0..64 {
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let fname = format!(".rxwsp-eb-{rand}-{pid}-{seq}.tmp");
+        let tmp_path = canon_out_dir.join(&fname);
+        if force_copy {
+            match stream_copy_staged(canon_src_file, &tmp_path, guard, copy_buf) {
+                Ok(p) => return Ok(p),
+                Err(Error::Io(msg)) if msg.contains("File exists") => continue,
+                Err(e) => return Err(e),
+            }
+        }
         let c_fname = CString::new(fname.as_bytes())
             .map_err(|e| Error::InvalidArgument(format!("invalid tmp name: {e}")))?;
-        let tmp_path = canon_out_dir.join(&fname);
         match clone_file_exclusive(&src_file, dst_dir_fd, &c_fname) {
             Ok(()) => {
                 guard.push(tmp_path.clone());
@@ -306,35 +350,7 @@ pub(super) fn stage_cow_or_copy(
                     Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)
                 ) =>
             {
-                let dst_file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .custom_flags(O_NOFOLLOW)
-                    .open(&tmp_path)
-                    .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
-                guard.push(tmp_path.clone());
-                let mut reader = File::open(canon_src_file)
-                    .map_err(|ioe| Error::Io(format!("{}: {ioe}", canon_src_file.display())))?;
-                let mut writer = BufWriter::with_capacity(STREAM_CHUNK_BYTES, dst_file);
-                loop {
-                    let n = reader
-                        .read(copy_buf)
-                        .map_err(|ioe| Error::Io(format!("{}: {ioe}", canon_src_file.display())))?;
-                    if n == 0 {
-                        break;
-                    }
-                    writer
-                        .write_all(&copy_buf[..n])
-                        .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
-                }
-                writer
-                    .flush()
-                    .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
-                writer
-                    .get_ref()
-                    .sync_all()
-                    .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
-                return Ok(tmp_path);
+                return stream_copy_staged(canon_src_file, &tmp_path, guard, copy_buf);
             }
             Err(e) => return Err(Error::Io(format!("{}: {e}", tmp_path.display()))),
         }

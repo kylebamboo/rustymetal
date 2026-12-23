@@ -603,7 +603,8 @@ usage:
   rustymetal wsp unlearn --model <dir|.gguf> --forget-spans <jsonl> --retain-spans <jsonl> --load-cov <path.cov> (--cov-corpus-sha256 <64-hex> | --retain-corpus <txt> [--cov-ctx 512] [--cov-max-tokens <n>]) [--session-state <p>] [--span-only] [--layer-range <a..b>] [--top-experts <n>] [--audit-layers [<spec>]] [--ple-damp <f>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
   rustymetal wsp probe-depth --model <dir|.gguf> --spans <jsonl> [--layers <spec>] [--wsp-patch <p>] [--igd-warn 0.5] [--out <p>] [--cpu]
   rustymetal wsp implant --model <dir|.gguf> --axioms <jsonl> --load-cov <path.cov> [--session-state <p>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
-  rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json> --out <dir|file.gguf> [options]
+  rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json|session_state.json|edit.safetensors> --out <dir|file.gguf> [options]
+  rustymetal wsp export --edits <edits.json|session_state.json|edit.safetensors> --model <src-dir|file.gguf> --format <peft|gguf-lora|edit-safetensors> --out <dir|file> [options]
   rustymetal wsp verify-quant (--base-bf16 <dir> | --base-float-gguf <file.gguf>) (--edited-bf16 <dir> | --edited-float-gguf <file.gguf>) --edits <edits.json> --base-gguf <file> --edited-gguf <file> [--imatrix <path>] [--min-act-snr-db 18.0]
 
 auto-deloop options:
@@ -655,12 +656,30 @@ edit options:
   --cpu                             Run on CPU reference stream instead of Metal GPU
 
 apply-edits options:
-  --model <src-dir|file.gguf>  Source safetensors checkpoint directory or mixed-float .gguf file (required)
-  --edits <edits.json>         Replayable schema_version 2/3 edits.json file (required)
+  --model <src-dir|file.gguf>  Source safetensors checkpoint directory or .gguf file (required)
+  --edits <path>               edits.json v2/v3, session_state.json v1, or edit.safetensors (required)
   --out <dir|file.gguf>        Output patched safetensors directory or CoW .gguf file (required)
-  --copy-shards                Copy untouched shards instead of symlinking them
+  --scale <f>                  Default / prelude gain multiplier for edit.safetensors (default: 1.0)
+  --loop-scale <f>             Looped-core region gain multiplier (default: --scale)
+  --coda-scale <f>             Post-loop coda region gain multiplier (default: --scale)
+  --mtp-scale <f>              MTP block gain multiplier (default: --scale)
+  --loop-layers <START..END>   Explicit looped layer range (auto-detected from config.json if omitted)
+  --feedback-rounds <1..=16>   MXFP8/FP8 frozen-scale feedback rounds (default: 4)
+  --max-scale-bump <u8>        Max UE8M0 +1 scale bumps per block (default: 1)
+  --no-mtp                     Skip MTP layers (>= num_hidden_layers)
+  --copy-shards                Copy untouched shards instead of symlinking/CoW-cloning them
+  --dirty-shards-only          Write only modified shards + patch_manifest.json overlay (HF dir only)
   --low-mem                    Cap Metal buffer pool at 256 MiB and flush before streaming export
   --cpu                        Run on CPU reference stream instead of Metal GPU
+
+export options (header-only, zero GPU):
+  --edits <path>               edits.json v2/v3, session_state.json v1, or edit.safetensors (required)
+  --model <src-dir|file.gguf>  Base safetensors directory or .gguf file for headers/shapes (required)
+  --format <fmt>               Output format: peft | gguf-lora | edit-safetensors (required)
+  --out <dir|file>             Output directory (peft) or file (gguf-lora / edit-safetensors) (required)
+  --dtype <f32|bf16>           Export tensor dtype (default: f32)
+  --scale / --loop-scale / --coda-scale / --mtp-scale / --loop-layers  Region scaling
+  --include-mtp                Include MTP layers (>= num_hidden_layers) in exported adapter
 
 verify-quant options:
   --base-bf16 <dir>               Base BF16/F16/F32 safetensors checkpoint directory (mutually exclusive with --base-float-gguf)

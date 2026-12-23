@@ -4,13 +4,13 @@
 //! - `rustymetal wsp apply-edits` — bit-exact `edits.json` (`schema_version: 2`) replay & streaming checkpoint export
 //! - `rustymetal wsp verify-quant` — streaming T0 `f64` Edit-Delta SNR & delta-cosine GGUF verifier
 
-mod apply_edit;
 mod apply_edits;
 mod auto_deloop;
 mod build_cov;
 mod common;
 mod edit;
 mod edit_nullspace;
+mod export;
 mod implant;
 mod inkling2_driver;
 mod probe_depth;
@@ -91,15 +91,6 @@ pub struct EditArgs {
     pub session_state: Option<PathBuf>,
     pub wsp_patch: Option<PathBuf>,
     pub save_gguf: Option<PathBuf>,
-    pub copy_shards: bool,
-    pub low_mem: bool,
-    pub device: Device,
-}
-
-pub struct ApplyEditsArgs {
-    pub model: PathBuf,
-    pub edits: PathBuf,
-    pub out: PathBuf,
     pub copy_shards: bool,
     pub low_mem: bool,
     pub device: Device,
@@ -610,42 +601,9 @@ fn parse_edit(args: &[String]) -> EditArgs {
     }
 }
 
-fn parse_apply_edits(args: &[String]) -> ApplyEditsArgs {
-    let mut model: Option<PathBuf> = None;
-    let mut edits: Option<PathBuf> = None;
-    let mut out: Option<PathBuf> = None;
-    let mut copy_shards = false;
-    let mut low_mem = false;
-    let mut device = Device::Gpu;
-
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                println!("{HELP}");
-                std::process::exit(0);
-            }
-            "--model" => model = Some(PathBuf::from(next_val(&mut it, "--model"))),
-            "--edits" => edits = Some(PathBuf::from(next_val(&mut it, "--edits"))),
-            "--out" => out = Some(PathBuf::from(next_val(&mut it, "--out"))),
-            "--copy-shards" => copy_shards = true,
-            "--low-mem" => low_mem = true,
-            "--cpu" => device = Device::Cpu,
-            other => die_usage(&format!("unknown option {other:?}")),
-        }
-    }
-    let (Some(model), Some(edits), Some(out)) = (model, edits, out) else {
-        die_usage("apply-edits requires --model, --edits, and --out");
-    };
-    if !is_gguf_path(&model) && is_quantized_or_mixed_hf_dir(&model) {
-        die_usage(MIXED_HF_SAVE_CHECKPOINT_ERR);
-    }
-    ApplyEditsArgs { model, edits, out, copy_shards, low_mem, device }
-}
-
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     let Some(sub) = args.first() else {
-        die_usage("missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, apply-edit, apply-edits, or verify-quant)");
+        die_usage("missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, apply-edits, export, or verify-quant)");
     };
     match sub.as_str() {
         "-h" | "--help" => {
@@ -676,10 +634,13 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             let parsed = implant::parse(&args[1..]);
             edit_nullspace::map_path1_cli_err(implant::run(&parsed))
         }
-        "apply-edit" => apply_edit::run_cli(&args[1..]),
         "apply-edits" => {
-            let parsed = parse_apply_edits(&args[1..]);
+            let parsed = apply_edits::parse(&args[1..]);
             apply_edits::run(&parsed)
+        }
+        "export" => {
+            let parsed = export::parse(&args[1..]);
+            export::run(&parsed)
         }
         "verify-quant" => {
             let parsed = verify_quant::parse(&args[1..]);

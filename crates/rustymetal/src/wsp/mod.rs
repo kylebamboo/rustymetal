@@ -37,15 +37,19 @@ pub use atomic_io::{
     write_atomic_file,
 };
 pub use edit_bundle::{
-    EditBundle, EditBundleEntry, EditBundlePatchReport, EditModule, EditRegionScale,
-    Mxfp8FeedbackAudit, Mxfp8FeedbackOpts, PatchEditBundleOpts, PatchedTensorReport,
+    EditBundle, EditBundleEntry, EditBundlePatchReport, EditModule, EditRegionScale, ExportDtype,
+    ExportEditsOpts, ExportFormat, ExportSummary, Mxfp8FeedbackAudit, Mxfp8FeedbackOpts,
+    PatchEditBundleOpts, PatchedTensorReport, SafeTargetClass, check_safe_edit_target,
+    classify_edit_target, export_edits_to_adapter, format_patch_manifest_json,
     format_patch_report_json, parse_edit_bundle_safetensors,
     patch_safetensors_dir_from_edit_bundle, save_edit_bundle_safetensors,
+    save_edit_bundle_safetensors_with_dtype,
 };
 pub use identity::{W0Identity, WSP_EXPORT_METADATA_KEY};
 pub use patch::{
     WSP_PATCH_SAVE_MERGED_ERR, WSP_PATCH_SESSION_MUTEX_ERR, WSP_PATCH_UNSUPPORTED_MODEL_ERR,
-    WspPatchReport, apply_wsp_patch_file, apply_wsp_patch_str, check_wsp_patch_model_path,
+    WspPatchReport, apply_wsp_patch_file, apply_wsp_patch_file_with_scale, apply_wsp_patch_str,
+    check_wsp_patch_model_path,
 };
 pub use report::{canonical_ops_digest, canonical_patch_digest};
 pub use state::{
