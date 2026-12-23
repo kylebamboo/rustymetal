@@ -21,10 +21,7 @@ use std::time::{Duration, Instant};
 pub const EXPECTED_PROC_NAME: &str = "rustymetal";
 const DEFAULT_STOP_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_LOG_LINES: usize = 50;
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(not(target_os = "macos"))]
-const O_NOFOLLOW: i32 = 0;
+use kernels::metal::sys::O_NOFOLLOW;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

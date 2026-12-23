@@ -11,11 +11,13 @@ mod common;
 mod tmp_path;
 
 use common::{compile_c, find_or_build_cdylib};
+#[cfg(target_os = "macos")]
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
 use tmp_path::TmpPath;
 
+#[cfg(target_os = "macos")]
 fn parse_header_rx_symbols(header_src: &str) -> BTreeSet<String> {
     let bytes = header_src.as_bytes();
     let mut clean = Vec::with_capacity(bytes.len());

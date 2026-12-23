@@ -31,19 +31,44 @@
 // Every unsafe block carries a SAFETY comment (enforced by clippy::undocumented_unsafe_blocks).
 #![allow(unsafe_code)]
 
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64"))
+)))]
+compile_error!("the Linux CPU stub requires glibc on x86_64 or aarch64");
+
+#[cfg(target_os = "macos")]
 mod block;
+#[cfg(target_os = "macos")]
 mod clonefile;
+#[cfg(target_os = "macos")]
 mod file_nocache;
+#[cfg(target_os = "macos")]
 pub mod host;
+#[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[path = "host_linux.rs"]
+pub mod host;
+#[cfg(target_os = "macos")]
 mod objc;
+mod posix_consts;
+#[cfg(target_os = "macos")]
+pub mod sys;
+#[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[path = "sys_linux.rs"]
 pub mod sys;
 
+#[cfg(target_os = "macos")]
 pub use file_nocache::set_file_nocache;
+#[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub use sys::set_file_nocache;
 
+#[cfg(target_os = "macos")]
 use objc::{Id, id};
 
+#[cfg(target_os = "macos")]
 pub use objc::autoreleasepool as autorelease_pool;
 
+#[cfg(target_os = "macos")]
 #[link(name = "Metal", kind = "framework")]
 unsafe extern "C" {
     fn MTLCreateSystemDefaultDevice() -> id;
@@ -140,6 +165,7 @@ pub type Result<T> = core::result::Result<T, Error>;
 ///
 /// # Safety
 /// `p` must be nil or a valid object whose +1 reference is transferred to us.
+#[cfg(target_os = "macos")]
 unsafe fn owned(p: id, what: &'static str) -> Result<Id> {
     // SAFETY: forwarded caller contract.
     unsafe { Id::from_owned(p) }.ok_or(Error::ObjectCreation(what))
@@ -163,8 +189,99 @@ macro_rules! pod {
 pod!(u8, u16, u32, u64, i8, i16, i32, i64, f32, f64, usize, isize);
 
 // ---------------------------------------------------------------------------------------
+// Shared platform-neutral Metal value types
+
+/// `MTLGPUFamily` constants queried via `[MTLDevice supportsFamily:]`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(isize)]
+pub enum GpuFamily {
+    /// Apple7 (M1): 8x8 `half`/`float` `simdgroup_matrix`.
+    Apple7 = 1007,
+    /// Apple8 (M2): 8x8 `half`/`float` `simdgroup_matrix`.
+    Apple8 = 1008,
+    /// Apple9 (M3/M4): native 8x8 `bfloat` `simdgroup_matrix` + dynamic caching.
+    Apple9 = 1009,
+    /// Apple10 (M5+): next-generation matrix / tensor units.
+    Apple10 = 1010,
+    /// Metal 3 feature set.
+    Metal3 = 5001,
+    /// Metal 4 feature set (future tensor ops).
+    Metal4 = 5002,
+}
+
+/// MTLSize.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MTLSize {
+    pub width: usize,
+    pub height: usize,
+    pub depth: usize,
+}
+
+impl MTLSize {
+    pub const fn new(width: usize, height: usize, depth: usize) -> Self {
+        Self { width, height, depth }
+    }
+    pub const fn x(width: usize) -> Self {
+        Self { width, height: 1, depth: 1 }
+    }
+}
+
+/// MTLResourceOptions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ResourceOptions(pub(crate) usize);
+
+impl ResourceOptions {
+    /// Shared storage, default CPU cache mode, default (tracked) hazard tracking.
+    pub const SHARED: ResourceOptions = ResourceOptions(0);
+}
+
+/// MTLLanguageVersion.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LanguageVersion(pub(crate) usize);
+
+impl LanguageVersion {
+    pub const V3_2: LanguageVersion = LanguageVersion((3 << 16) + 2);
+}
+
+/// MTLMathMode.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(isize)]
+pub enum MathMode {
+    Safe = 0,
+    Relaxed = 1,
+    Fast = 2,
+}
+
+/// How a compiled compute kernel uses its register file, decoded from the private
+/// `MTLComputePipelineReflectionInternal` `usageFlags` bitfield.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpillFlags {
+    /// `usageFlags` bit 0 (`kernelRegisterSpill`).
+    pub register_spill: bool,
+    /// `usageFlags` bit 4 (`kernelThreadInvariantRegisterSpill`).
+    pub thread_invariant_register_spill: bool,
+}
+
+impl SpillFlags {
+    /// `kernelRegisterSpill` mask (bit 0).
+    pub const REGISTER_SPILL_MASK: u64 = 1;
+    /// `kernelThreadInvariantRegisterSpill` mask (bit 4).
+    pub const THREAD_INVARIANT_REGISTER_SPILL_MASK: u64 = 1 << 4;
+
+    /// Decode the raw `usageFlags` bitfield (`{?=b1b1b1b1b1b1b1b57}`, low bit first).
+    pub fn from_usage_flags(usage_flags: u64) -> Self {
+        Self {
+            register_spill: usage_flags & Self::REGISTER_SPILL_MASK != 0,
+            thread_invariant_register_spill: usage_flags & Self::THREAD_INVARIANT_REGISTER_SPILL_MASK != 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Handles
 
+#[cfg(target_os = "macos")]
 macro_rules! handle {
     ($(#[$m:meta])* $name:ident) => {
         $(#[$m])*
@@ -178,20 +295,28 @@ macro_rules! handle {
     };
 }
 
+#[cfg(target_os = "macos")]
 handle!(/// `id<MTLDevice>`
     Device);
+#[cfg(target_os = "macos")]
 handle!(/// `id<MTLCommandQueue>`
     CommandQueue);
+#[cfg(target_os = "macos")]
 handle!(/// `id<MTLBuffer>` (shared storage unless created otherwise).
     Buffer);
+#[cfg(target_os = "macos")]
 handle!(/// `id<MTLLibrary>`
     Library);
+#[cfg(target_os = "macos")]
 handle!(/// `id<MTLFunction>`
     Function);
+#[cfg(target_os = "macos")]
 handle!(/// `id<MTLComputePipelineState>`
     ComputePipeline);
+#[cfg(target_os = "macos")]
 handle!(/// `id<MTLBinaryArchive>`
     BinaryArchive);
+#[cfg(target_os = "macos")]
 handle!(/// `id<MTLCommandBuffer>`. Not `Send`/`Sync` (Metal: not thread-safe).
     CommandBuffer);
 /// `id<MTLComputeCommandEncoder>`. Not `Send`/`Sync` (Metal: not thread-safe).
@@ -199,55 +324,72 @@ handle!(/// `id<MTLCommandBuffer>`. Not `Send`/`Sync` (Metal: not thread-safe).
 /// RAII: Metal aborts the process (`failed assertion 'Command encoder released without
 /// endEncoding'`) if an encoder is released while still open, so `Drop` ends it if the
 /// owner did not. `end_encoding` is idempotent.
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 pub struct ComputeEncoder {
     id: Id,
     ended: core::cell::Cell<bool>,
 }
 
+#[cfg(target_os = "macos")]
 impl ComputeEncoder {
     pub(crate) fn as_ptr(&self) -> id {
         self.id.as_ptr()
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for ComputeEncoder {
     fn drop(&mut self) {
         self.end_encoding();
     }
 }
+#[cfg(target_os = "macos")]
 handle!(/// `MTLCompileOptions`
     CompileOptions);
 
 // SAFETY: see the crate-level thread-safety audit. Each of these Metal object types is
 // documented as usable from multiple threads; the wrappers expose no interior raw state.
+#[cfg(target_os = "macos")]
 unsafe impl Send for Device {}
 // SAFETY: see crate-level audit (MTLDevice is thread-safe).
+#[cfg(target_os = "macos")]
 unsafe impl Sync for Device {}
 // SAFETY: see crate-level audit (MTLCommandQueue is thread-safe).
+#[cfg(target_os = "macos")]
 unsafe impl Send for CommandQueue {}
 // SAFETY: see crate-level audit (MTLCommandQueue is thread-safe).
+#[cfg(target_os = "macos")]
 unsafe impl Sync for CommandQueue {}
 // SAFETY: see crate-level audit (MTLLibrary is immutable after creation).
+#[cfg(target_os = "macos")]
 unsafe impl Send for Library {}
 // SAFETY: see crate-level audit (MTLLibrary is immutable after creation).
+#[cfg(target_os = "macos")]
 unsafe impl Sync for Library {}
 // SAFETY: see crate-level audit (MTLFunction is immutable after creation).
+#[cfg(target_os = "macos")]
 unsafe impl Send for Function {}
 // SAFETY: see crate-level audit (MTLFunction is immutable after creation).
+#[cfg(target_os = "macos")]
 unsafe impl Sync for Function {}
 // SAFETY: see crate-level audit (pipeline states are immutable after creation).
+#[cfg(target_os = "macos")]
 unsafe impl Send for ComputePipeline {}
 // SAFETY: see crate-level audit (pipeline states are immutable after creation).
+#[cfg(target_os = "macos")]
 unsafe impl Sync for ComputePipeline {}
 // SAFETY: (Send audit) moving exclusive ownership of an MTLBinaryArchive across threads is safe;
 // concurrent access is NOT `Sync` and is serialized by `PipelineArchive`'s `Mutex`.
+#[cfg(target_os = "macos")]
 unsafe impl Send for BinaryArchive {}
 // SAFETY: see crate-level audit. The MTLBuffer object is thread-safe; its contents are only
 // written through `&mut Buffer` (no Rust-vs-Rust races) and only ever copied through raw
 // pointers as Pod bytes, so concurrent GPU access yields unspecified values, not UB.
+#[cfg(target_os = "macos")]
 unsafe impl Send for Buffer {}
 // SAFETY: as above.
+#[cfg(target_os = "macos")]
 unsafe impl Sync for Buffer {}
 // SAFETY: (Send audit) HostMem uniquely owns its allocation (no aliases exist), so moving
 // it to another thread transfers exclusive ownership.
@@ -259,13 +401,20 @@ unsafe impl Send for ReadOnlyMap {}
 unsafe impl Sync for ReadOnlyMap {}
 
 mod buffer;
+#[cfg(target_os = "macos")]
 mod command;
+#[cfg(target_os = "macos")]
 mod compile;
+#[cfg(target_os = "macos")]
 mod device;
+#[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod linux_stub;
 
 pub use buffer::{HOSTMEM_LIVE, HOSTMEM_MAPPED_LIVE, HostMem, ReadOnlyMap};
-pub use compile::{LanguageVersion, MathMode, SpillFlags};
-pub use device::{GpuFamily, MTLSize, PipelineArchive, ResourceOptions};
+#[cfg(target_os = "macos")]
+pub use device::PipelineArchive;
+#[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub use linux_stub::*;
 
 /// The tests' temp-file guard (shared with the other crates' tests).
 #[cfg(test)]
@@ -280,6 +429,7 @@ mod tests {
     /// Tests that create HostMem (and so move the global HOSTMEM_LIVE) take this lock.
     static HOSTMEM_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn file_mapping_and_reading() {
         let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -307,6 +457,7 @@ mod tests {
 
     /// A page-aligned file window is that range's own bytes, and only a page-aligned offset
     /// inside the file's last page is accepted. Metal can wrap the window (no-copy).
+    #[cfg(target_os = "macos")]
     #[test]
     fn map_file_range_is_a_page_aligned_window() {
         let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -333,6 +484,7 @@ mod tests {
     /// freed large blocks dirty (about 0.8 GB of a GGUF load's freed weight buffers stayed in
     /// the footprint, owned by no live allocation). It must be anonymous memory that malloc
     /// does not own, so freeing it (directly or through Metal's deallocator) unmaps it.
+    #[cfg(target_os = "macos")]
     #[test]
     fn zeroed_host_memory_is_not_malloc_owned() {
         let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -394,6 +546,7 @@ mod tests {
 
     /// Permanent regression guard: dropping an open encoder must not abort the process
     /// (Metal asserts in -[_MTLCommandEncoder dealloc] without endEncoding).
+    #[cfg(target_os = "macos")]
     #[test]
     fn dropping_an_open_encoder_is_safe_and_end_is_idempotent() {
         let dev = Device::system_default().unwrap();
@@ -409,5 +562,83 @@ mod tests {
         enc.end_encoding(); // no-op
         drop(enc);
         cb.commit_and_wait().unwrap();
+    }
+
+    #[test]
+    fn hostmem_read_file_preserves_exact_bytes_and_shift_padding() {
+        let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let p = crate::tmp_path::TmpPath::new("rustymetal-metal", "readfile.bin");
+        let data: Vec<u8> = (0..PAGE_SIZE + 17).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        let mut f = std::fs::File::open(&p).unwrap();
+        let live = HOSTMEM_LIVE.load(Ordering::SeqCst);
+        let (r, len) = HostMem::read_file(&mut f, 5).unwrap();
+        assert_eq!(len, data.len());
+        assert_eq!(&r.as_slice::<u8>()[..5], &[0, 0, 0, 0, 0]);
+        assert_eq!(&r.as_slice::<u8>()[5..5 + len], &data[..]);
+        drop(r);
+        assert_eq!(HOSTMEM_LIVE.load(Ordering::SeqCst), live);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_cpu_stub_device_buffer_and_no_device_contract() {
+        let _serial = HOSTMEM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = Device::system_default().unwrap();
+        assert_eq!(dev.name(), "cpu-stub");
+        assert_eq!(dev.max_buffer_length(), 1usize << 32);
+        assert!(!dev.supports_family(GpuFamily::Apple7));
+        assert!(dev.new_binary_archive(None).is_none());
+        assert!(PipelineArchive::open(&dev, std::path::PathBuf::from("/tmp/none.metallib")).is_none());
+
+        let mut buf = dev.new_buffer_with_data(&[1u32, 2, 3, 4], ResourceOptions::SHARED).unwrap();
+        assert_eq!(buf.gpu_address(), 0);
+        assert_eq!(buf.to_vec::<u32>(0, 4).unwrap(), vec![1, 2, 3, 4]);
+        buf.write(1, &[99u32]).unwrap();
+        assert_eq!(buf.to_vec::<u32>(0, 4).unwrap(), vec![1, 99, 3, 4]);
+        assert!(matches!(buf.to_vec::<u32>(0, 5), Err(Error::OutOfBounds { .. })));
+
+        let live = HOSTMEM_LIVE.load(Ordering::SeqCst);
+        let hm = HostMem::zeroed(PAGE_SIZE).unwrap();
+        let ncb = dev.new_buffer_no_copy(hm).unwrap();
+        assert_eq!(ncb.len(), PAGE_SIZE);
+        drop(ncb);
+        assert_eq!(HOSTMEM_LIVE.load(Ordering::SeqCst), live);
+
+        let q = dev.new_command_queue().unwrap();
+        let cb_err = q.command_buffer().unwrap_err();
+        assert_eq!(cb_err, Error::NoDevice);
+        assert_eq!(cb_err.to_string(), "no Metal device available");
+
+        let lib = dev.new_library_with_source("", &CompileOptions::bit_exact().unwrap()).unwrap();
+        let fn_err = lib.function("k").unwrap_err();
+        assert_eq!(fn_err, Error::NoDevice);
+        assert_eq!(fn_err.to_string(), "no Metal device available");
+    }
+
+    #[test]
+    fn spill_flags_decode_bit_0_and_bit_4() {
+        let none = SpillFlags::from_usage_flags(0);
+        assert!(!none.register_spill && !none.thread_invariant_register_spill);
+        let rs = SpillFlags::from_usage_flags(1);
+        assert!(rs.register_spill && !rs.thread_invariant_register_spill);
+        let tis = SpillFlags::from_usage_flags(1 << 4);
+        assert!(!tis.register_spill && tis.thread_invariant_register_spill);
+        let both = SpillFlags::from_usage_flags(1 | (1 << 4));
+        assert!(both.register_spill && both.thread_invariant_register_spill);
+    }
+
+    #[test]
+    fn spill_flags_ignore_non_spill_bits() {
+        for bit in [1u32, 2, 3, 5, 6, 7, 8, 16, 32, 63] {
+            let f = SpillFlags::from_usage_flags(1u64 << bit);
+            assert!(!f.register_spill, "bit {bit} must not set register_spill");
+            assert!(
+                !f.thread_invariant_register_spill,
+                "bit {bit} must not set thread_invariant_register_spill"
+            );
+        }
+        let all = SpillFlags::from_usage_flags(u64::MAX);
+        assert!(all.register_spill && all.thread_invariant_register_spill);
     }
 }

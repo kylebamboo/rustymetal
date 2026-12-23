@@ -17,8 +17,7 @@ pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 /// Streaming `BufWriter` buffer size (`<= 8 MiB`, eliminating 2x host-RAM spikes).
 const STREAM_BUF_BYTES: usize = 4 * 1024 * 1024;
 
-/// `<fcntl.h>` `O_NOFOLLOW` on macOS (`0x0100`).
-const O_NOFOLLOW: i32 = 0x0100;
+use kernels::metal::sys::{ERRNO_ELOOP, O_NOFOLLOW};
 
 static STAGED_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -82,8 +81,8 @@ pub(super) fn open_safe_regular_file(path: &Path) -> Result<File> {
         return Err(unsafe_file(path));
     }
     let file = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path).map_err(|e| {
-        if e.raw_os_error() == Some(62) {
-            // macOS ELOOP from O_NOFOLLOW race
+        if e.raw_os_error() == Some(ERRNO_ELOOP) {
+            // ELOOP from O_NOFOLLOW race
             unsafe_file(path)
         } else {
             io_err(path, e)

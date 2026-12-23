@@ -10,8 +10,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `<fcntl.h>` `O_NOFOLLOW` on macOS.
-pub(super) const O_NOFOLLOW: i32 = 0x0100;
+pub(super) use kernels::metal::sys::O_NOFOLLOW;
+use kernels::metal::sys::{ERRNO_ENOSYS, ERRNO_ENOTSUP};
 /// Maximum symlink hops resolved when canonicalizing `out_dir`.
 const MAX_LINKS: usize = 32;
 
@@ -159,7 +159,12 @@ where
                 return Ok(CowStageOutcome::Cloned(tmp));
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) if matches!(e.raw_os_error(), Some(1 | 13 | 18 | 22 | 45 | 78)) => {
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)
+                ) =>
+            {
                 return Ok(CowStageOutcome::FallbackToStream);
             }
             Err(e) => return Err(Error::Io(format!("{}: {e}", tmp.display()))),

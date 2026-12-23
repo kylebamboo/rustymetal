@@ -2,27 +2,9 @@
 //! `ResourceOptions`.
 
 use core::ffi::c_void;
-use crate::{BinaryArchive, Buffer, CommandQueue, CompileOptions, ComputePipeline, Device, Error, Function, HostMem, Library, MTLCreateSystemDefaultDevice, Pod, Result, autorelease_pool, block, objc, owned};
+use crate::{BinaryArchive, Buffer, CommandQueue, CompileOptions, ComputePipeline, Device, Error, Function, GpuFamily, HostMem, Library, MTLCreateSystemDefaultDevice, MTLSize, Pod, ResourceOptions, Result, autorelease_pool, block, objc, owned};
 use crate::buffer::MemKind;
 use crate::objc::{Id, NSInteger, NSUInteger, NIL, id, msg, nserror_description};
-
-/// `MTLGPUFamily` constants queried via `[MTLDevice supportsFamily:]`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(isize)]
-pub enum GpuFamily {
-    /// Apple7 (M1): 8x8 `half`/`float` `simdgroup_matrix`.
-    Apple7 = 1007,
-    /// Apple8 (M2): 8x8 `half`/`float` `simdgroup_matrix`.
-    Apple8 = 1008,
-    /// Apple9 (M3/M4): native 8x8 `bfloat` `simdgroup_matrix` + dynamic caching.
-    Apple9 = 1009,
-    /// Apple10 (M5+): next-generation matrix / tensor units.
-    Apple10 = 1010,
-    /// Metal 3 feature set.
-    Metal3 = 5001,
-    /// Metal 4 feature set (future tensor ops).
-    Metal4 = 5002,
-}
 
 impl Device {
     pub fn system_default() -> Result<Device> {
@@ -479,33 +461,6 @@ impl BinaryArchive {
             false
         }
     }
-}
-
-/// MTLSize.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct MTLSize {
-    pub width: usize,
-    pub height: usize,
-    pub depth: usize,
-}
-
-impl MTLSize {
-    pub const fn new(width: usize, height: usize, depth: usize) -> Self {
-        Self { width, height, depth }
-    }
-    pub const fn x(width: usize) -> Self {
-        Self { width, height: 1, depth: 1 }
-    }
-}
-
-/// MTLResourceOptions.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ResourceOptions(usize);
-
-impl ResourceOptions {
-    /// Shared storage, default CPU cache mode, default (tracked) hazard tracking.
-    pub const SHARED: ResourceOptions = ResourceOptions(0);
 }
 
 fn max_concurrent_compiles() -> usize {

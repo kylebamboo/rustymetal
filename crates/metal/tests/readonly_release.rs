@@ -8,6 +8,7 @@ mod tmp_path;
 use metal::{HostMem, PAGE_SIZE, ReadOnlyMap, sys};
 use tmp_path::TmpPath;
 
+#[cfg(target_os = "macos")]
 #[test]
 fn release_drops_resident_pages_and_keeps_every_byte() {
     let len = 128 << 20;
@@ -40,4 +41,24 @@ fn release_drops_resident_pages_and_keeps_every_byte() {
     ro.release(0, 0);
     ro.release(len + PAGE_SIZE, 10);
     assert_eq!(ro.released_bytes(), len - PAGE_SIZE - 7);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn non_macos_file_map_respects_page_size_and_read_file_returns_exact_bytes() {
+    let data: Vec<u8> = (0..PAGE_SIZE + 37).map(|i: usize| (i.wrapping_mul(131) & 0xff) as u8).collect();
+    let p = TmpPath::new("rustymetal-ro-linux", "data.bin");
+    std::fs::write(&p, &data).unwrap();
+    let mut f = std::fs::File::open(&p).unwrap();
+
+    if sys::vm_page_size() != Some(PAGE_SIZE) {
+        assert!(matches!(ReadOnlyMap::map_file(&f), Err(metal::Error::Unsupported(_))));
+        assert!(matches!(HostMem::map_file(&f), Err(metal::Error::Unsupported(_))));
+    } else {
+        let ro = ReadOnlyMap::map_file(&f).unwrap();
+        assert_eq!(ro.as_bytes(), &data[..]);
+    }
+    let (mem, len) = HostMem::read_file(&mut f, 0).unwrap();
+    assert_eq!(len, data.len());
+    assert_eq!(&mem.as_slice::<u8>()[..len], &data[..]);
 }

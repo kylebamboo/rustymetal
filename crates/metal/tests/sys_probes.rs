@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
 //! OS & Metal probe sanity checks: `sys::sysctl_u64`, `sys::vm_statistics`, `sys::peer_memory_hogs`
 //! (never panics, excludes self, deterministic order) and `Device::current_allocated_size`.

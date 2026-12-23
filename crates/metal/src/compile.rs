@@ -1,25 +1,8 @@
 //! Shader compilation: `LanguageVersion`, `MathMode`, and the `CompileOptions`, `Library`,
 //! `Function` and `ComputePipeline` methods.
 
-use crate::{CompileOptions, ComputePipeline, Device, Error, Function, Library, Result, autorelease_pool, objc, owned};
+use crate::{CompileOptions, ComputePipeline, Device, Error, Function, LanguageVersion, Library, MathMode, Result, SpillFlags, autorelease_pool, objc, owned};
 use crate::objc::{Id, NSInteger, NSUInteger, NIL, id, msg, nserror_description};
-
-/// MTLLanguageVersion.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct LanguageVersion(usize);
-
-impl LanguageVersion {
-    pub const V3_2: LanguageVersion = LanguageVersion((3 << 16) + 2);
-}
-
-/// MTLMathMode.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(isize)]
-pub enum MathMode {
-    Safe = 0,
-    Relaxed = 1,
-    Fast = 2,
-}
 
 impl CompileOptions {
     /// The project-wide FP contract (docs/FP_CONTRACT.md): safe math mode, precise
@@ -109,31 +92,6 @@ impl ComputePipeline {
     }
 }
 
-/// How a compiled compute kernel uses its register file, decoded from the private
-/// `MTLComputePipelineReflectionInternal` `usageFlags` bitfield.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct SpillFlags {
-    /// `usageFlags` bit 0 (`kernelRegisterSpill`).
-    pub register_spill: bool,
-    /// `usageFlags` bit 4 (`kernelThreadInvariantRegisterSpill`).
-    pub thread_invariant_register_spill: bool,
-}
-
-impl SpillFlags {
-    /// `kernelRegisterSpill` mask (bit 0).
-    pub const REGISTER_SPILL_MASK: u64 = 1;
-    /// `kernelThreadInvariantRegisterSpill` mask (bit 4).
-    pub const THREAD_INVARIANT_REGISTER_SPILL_MASK: u64 = 1 << 4;
-
-    /// Decode the raw `usageFlags` bitfield (`{?=b1b1b1b1b1b1b1b57}`, low bit first).
-    pub fn from_usage_flags(usage_flags: u64) -> Self {
-        Self {
-            register_spill: usage_flags & Self::REGISTER_SPILL_MASK != 0,
-            thread_invariant_register_spill: usage_flags & Self::THREAD_INVARIANT_REGISTER_SPILL_MASK != 0,
-        }
-    }
-}
-
 /// `MTLPipelineOptionBindingInfo` (`MTLPipelineOptionArgumentInfo` alias), `1 << 0`
 /// (`MTLDevice.h`): asks Metal for argument binding info in the reflection object.
 /// Empirically required — passing `0` (no options) yields a nil `reflection` out-pointer.
@@ -194,34 +152,5 @@ impl Device {
             }
         }
         Err(Error::ObjectCreation("MTLComputePipelineState"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::SpillFlags;
-
-    #[test]
-    fn spill_flags_decode_bit_0_and_bit_4() {
-        let none = SpillFlags::from_usage_flags(0);
-        assert!(!none.register_spill && !none.thread_invariant_register_spill);
-        let rs = SpillFlags::from_usage_flags(1);
-        assert!(rs.register_spill && !rs.thread_invariant_register_spill);
-        let tis = SpillFlags::from_usage_flags(1 << 4);
-        assert!(!tis.register_spill && tis.thread_invariant_register_spill);
-        let both = SpillFlags::from_usage_flags(1 | (1 << 4));
-        assert!(both.register_spill && both.thread_invariant_register_spill);
-    }
-
-    #[test]
-    fn spill_flags_ignore_non_spill_bits() {
-        // Bits 1..3 (barrier / atomics) and 5..7 (other atomics) and 8..63 are not spills.
-        for bit in [1u32, 2, 3, 5, 6, 7, 8, 16, 32, 63] {
-            let f = SpillFlags::from_usage_flags(1u64 << bit);
-            assert!(!f.register_spill, "bit {bit} must not set register_spill");
-            assert!(!f.thread_invariant_register_spill, "bit {bit} must not set thread_invariant_register_spill");
-        }
-        let all = SpillFlags::from_usage_flags(u64::MAX);
-        assert!(all.register_spill && all.thread_invariant_register_spill);
     }
 }

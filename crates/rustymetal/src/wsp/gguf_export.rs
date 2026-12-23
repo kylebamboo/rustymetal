@@ -24,8 +24,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `<fcntl.h>` `O_NOFOLLOW` on macOS.
-const O_NOFOLLOW: i32 = 0x0100;
+use kernels::metal::sys::{ERRNO_ENOSYS, ERRNO_ENOTSUP, O_NOFOLLOW};
 /// Maximum symlink hops resolved when canonicalizing `out_gguf`.
 const MAX_LINKS: usize = 32;
 /// Streaming copy & `write_all_at` chunk size (`8 MiB`).
@@ -193,7 +192,10 @@ struct PatchSpan {
 }
 
 fn is_cow_fallback_errno(err: &std::io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(1 | 13 | 18 | 22 | 45 | 78))
+    matches!(
+        err.raw_os_error(),
+        Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)
+    )
 }
 
 fn stream_copy_8mib(src_path: &Path, dst: &mut File, dst_path: &Path, buf: &mut [u8]) -> Result<()> {

@@ -12,8 +12,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `<fcntl.h>` `O_NOFOLLOW` on macOS.
-const O_NOFOLLOW: i32 = 0x0100;
+use kernels::metal::sys::{ERRNO_ENOTSUP, O_NOFOLLOW};
 
 /// Maximum byte size allowed for `session.json` and `--wsp-patch` files (`256 MiB`).
 pub const MAX_WSP_JSON_BYTES: u64 = 256 * 1024 * 1024;
@@ -232,7 +231,7 @@ where
     match sync_fn(parent) {
         Ok(()) => Ok(None),
         Err(os_err)
-            if matches!(os_err.raw_os_error(), Some(1 | 13 | 22 | 45))
+            if matches!(os_err.raw_os_error(), Some(1 | 13 | 22) | Some(ERRNO_ENOTSUP))
                 || matches!(
                     os_err.kind(),
                     ErrorKind::PermissionDenied | ErrorKind::InvalidInput | ErrorKind::Unsupported

@@ -116,8 +116,7 @@ pub(crate) fn leftover_partials(target: &Path) -> Vec<PathBuf> {
     v
 }
 
-// <fcntl.h> (macOS)
-const O_NOFOLLOW: i32 = 0x0100;
+use kernels::metal::sys::O_NOFOLLOW;
 
 /// Make the first SIGINT / SIGTERM request a stop that [`check_interrupt`] reports (a second one
 /// ends the process). Only command-line tools install it; library callers are unaffected.

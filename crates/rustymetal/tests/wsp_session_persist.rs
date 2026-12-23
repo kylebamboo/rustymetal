@@ -527,7 +527,7 @@ fn session_state_validation_and_atomic_io_all_pinned_strings() {
         write_atomic_file(&inp_file, "session", b"{}", &[inp_file.as_path()]).unwrap_err().to_string(),
         format!("invalid argument: refusing to overwrite active input file: {}", inp_file.display())
     );
-    for errno in [1, 13, 22, 45] {
+    for errno in [1, 13, 22, kernels::metal::sys::ERRNO_ENOTSUP] {
         let os_err = std::io::Error::from_raw_os_error(errno);
         let warn = sync_parent_dir_with(&work, |_| Err(std::io::Error::from_raw_os_error(errno)))
             .unwrap()
