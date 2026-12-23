@@ -425,7 +425,9 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
     ascending `BK = 32` slices into `acc_g[2][4]` and `acc_u[2][4]`, drains via two warp-local
     `8 × 32` passes through unioned `c_sg.{g,u}[4][8][36]` (`9,216 B <= 10,240 B`) separated by
     `simdgroup_barrier(mem_flags::mem_threadgroup)`, applies fast SwiGLU
-    (`p.batch == 0`: `(g < -80.0f) ? 0.0f : g / (1.0f + fast::exp(-g))`) or fast GeGLU
+    (`p.batch == 0`: scalar `(g < -80.0f) ? 0.0f : g / (1.0f + fast::exp(-g))`; vector
+    `select(gv / (1.0f + fast::exp(-gv)), float4(0.0f), gv < -80.0f)`, which selects `0.0f`
+    before multiplying by `u` and may evaluate `fast::exp(-gv)` in the masked lane) or fast GeGLU
     (`p.batch != 0`: `0.5f * g * (1.0f + fast::tanh(clamp(0.7978845608028654f * (g + 0.044715f * g^3), -15.0f, 15.0f)))`)
     directly to the unrounded `f32` sums, multiplies by `u`, and narrows once via `vec<T, 4>`
     (guarded by `(n0 + BN <= p.n) && ((p.n & 3u) == 0u) && (row_base + 8u <= p.m)`) or scalar
@@ -434,10 +436,13 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
   inputs underflow to `0.0h` on `half` staging; `NaN` inputs propagate `NaN` (the `g < -80.0f`
   SwiGLU predicate evaluates `false` on `NaN`, so `NaN` is never silenced); `±Inf` inputs
   propagate non-finite values on both `mm64` and `mm64_act`; finite large-negative gate sums
-  (`g < -80.0f` with finite `up`) map to finite `0.0` on SwiGLU without `fast::exp(-g)` overflow.
-  Same-schedule `to_bits()` repeat determinism holds on identical hardware; cross-tier (`T1 Fast`
-  vs `T2 Exact`) checks are tolerance-bounded (`tests/fast_t1_gguf_mm64.rs`, `tests/fast_t1_gguf.rs`).
+  (`g < -80.0f` with finite `up`) select `0.0f` before multiplying by `up` to map to finite zero on
+  SwiGLU (while `g == -80.0f` takes the unmasked `g / (1.0f + fast::exp(-g))` branch, and `g < -80.0f`
+  with non-finite `up` propagates `0.0f * ±Inf = NaN`).
+  Same-schedule `to_bits()` repeat determinism holds on identical hardware; directed `Q8_0`
+  bit-exact (`to_bits()`) regressions lock single-store `f32` retention across both vec4 (`N=64`)
+  and scalar (`N=37`) epilogues for SwiGLU and GeGLU in `F16` and `BF16`; cross-tier (`T1 Fast`
+  vs `T2 Exact`) checks are tolerance-bounded (`tests/fast_t1_gguf_mm64.rs`,
+  `tests/fast_t1_gguf_mm64_act.rs`, `tests/fast_t1_gguf.rs`).
   All 132 `t1_gguf_mm64[_act]_*` pipelines lock `static_threadgroup_memory_length == 10,240 B` and
   `kernelRegisterSpill == 0` (`crates/kernels/tests/t1_mm64_6kib.rs`, `spillcheck --include-gemm`).
-
-
