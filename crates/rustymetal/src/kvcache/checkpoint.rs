@@ -477,6 +477,18 @@ impl KvCache {
         model: &crate::nn::LlamaModel,
         tokens: &[u32],
     ) -> Result<Array> {
+        self.forward_speculative_with_last_only(model, tokens, false)
+    }
+
+    /// Like [`Self::forward_speculative`], forwarding `last_only` to [`crate::nn::LlamaModel::forward`]
+    /// so recurrent / PLE `spec_steps` are captured pre-`lm_head` while final norm + `lm_head` run
+    /// only on `[1, hidden]` when `last_only` is true.
+    pub(crate) fn forward_speculative_with_last_only(
+        &mut self,
+        model: &crate::nn::LlamaModel,
+        tokens: &[u32],
+        last_only: bool,
+    ) -> Result<Array> {
         self.spec_steps = None;
         if model.nemotron_h.is_some() {
             return Err(Error::Unsupported(format!("speculative verification is not supported on {} models (no per-step recurrent state snapshots)", model.nh_label())));
@@ -494,7 +506,7 @@ impl KvCache {
                 || model.qwen4.is_some()
                 || model.glm5.is_some()
                 || model.nemochonk.is_some());
-        let res = model.forward(tokens, self, false);
+        let res = model.forward(tokens, self, last_only);
         self.capture_spec_steps = false;
         res
     }

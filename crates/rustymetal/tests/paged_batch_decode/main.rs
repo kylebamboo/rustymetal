@@ -6,6 +6,7 @@
 mod tmp_path;
 use tmp_path::TmpPath;
 
+mod last_slice;
 mod paged_kv_core;
 
 use reference::rng::Rng;
