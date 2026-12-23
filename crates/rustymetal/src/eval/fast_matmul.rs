@@ -76,20 +76,12 @@ fn mv_bytes(p: &MatmulParams) -> [u8; 64] {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeMvKind {
     /// 128-col/TG (`NSG = 8`, 256 threads), N-contiguous B (`t1_dense_mv_nc_*`).
-    Nc128,
-    /// 64-col/TG (`NSG = 4`, 128 threads), N-contiguous B (`t1_dense_mv_nc64_*`), 0-ULP identical 8-way K split.
-    Nc64,
+    Nc,
     /// 4-col/TG (`NSG = 4`, 128 threads), K-contiguous B (`t1_dense_mv_kc_*`).
     Kc,
 }
 
-/// Minimum 128-col threadgroups (`ceil(N / 128) * batch`) for `t1_dense_mv_nc` (`NSG = 8`, 256 threads).
-/// Below this floor, dispatch 64-col/TG `t1_dense_mv_nc64` (`NSG = 4`, 128 threads, 0-ULP identical 8-way
-/// K split) to double GPU occupancy on wide chips (M3 Ultra 80 cores, GLM-4.7-Flash MLA `H = 20`:
-/// `W_uv` `N = 256` goes 40 -> 80 TGs, `W_uk` `N = 512` goes 80 -> 160 TGs).
-pub(crate) const MV_NC_64_MAX_TGS128: usize = 160;
-
-/// Which decode matvec a node runs, if any: `Nc128` / `Nc64` (N-contiguous B, `t1_dense_mv_nc*`) or
+/// Which decode matvec a node runs, if any: `Nc` (N-contiguous B, `t1_dense_mv_nc_*`) or
 /// `Kc` (K-contiguous B with at most [`MV_KC_MAX_N`] columns, `t1_dense_mv_kc_*`); `M == 1`,
 /// f16 / bf16 / f32 operands (plus mixed `F32 x F16/BF16 -> F32` for N-contiguous B) and
 /// vector-aligned strides. Anything else keeps the exact-chain matvec (or widens mixed weights).
@@ -126,9 +118,7 @@ pub(crate) fn decode_matvec(
         return None;
     }
     if p.b_cs == 1 && p.b_rs != 1 && p.n.is_multiple_of(4) && aligned4(p.b_rs) {
-        let tgs128 = (p.n as usize).div_ceil(128).saturating_mul(p.batch as usize);
-        let kind = if tgs128 < MV_NC_64_MAX_TGS128 { DecodeMvKind::Nc64 } else { DecodeMvKind::Nc128 };
-        Some((kind, tag))
+        Some((DecodeMvKind::Nc, tag))
     } else if !mixed_w16 && p.b_rs == 1 && p.b_cs != 1 && p.n <= MV_KC_MAX_N && p.k.is_multiple_of(8) && aligned4(p.b_cs) {
         Some((DecodeMvKind::Kc, tag))
     } else {
@@ -137,7 +127,7 @@ pub(crate) fn decode_matvec(
 }
 
 /// Widen a 16-bit weight view `B` to contiguous `F32` scratch when a mixed `F32 x F16/BF16`
-/// `Prim::FastMatmul` is ineligible for `t1_dense_mv_nc*` (e.g. `M > 1` prefill, odd `N`,
+/// `Prim::FastMatmul` is ineligible for `t1_dense_mv_nc` (e.g. `M > 1` prefill, odd `N`,
 /// K-contiguous `B`, or unaligned offsets/strides).
 fn widen_b_to_f32(
     ctx: &kernels::Context,
@@ -267,8 +257,7 @@ pub(crate) fn encode_gpu(
     let out_dt = node.dtype();
     if let Some((kind, mv_tag)) = decode_matvec(&p, a_dt, b_dt, out_dt) {
         let prefix = match kind {
-            DecodeMvKind::Nc128 => "t1_dense_mv_nc",
-            DecodeMvKind::Nc64 => "t1_dense_mv_nc64",
+            DecodeMvKind::Nc => "t1_dense_mv_nc",
             DecodeMvKind::Kc => "t1_dense_mv_kc",
         };
         let pso = ctx.pipeline(&format!("{prefix}_{mv_tag}"))?;
@@ -279,11 +268,8 @@ pub(crate) fn encode_gpu(
         enc.set_bytes(3, &mv_bytes(&p));
         let batch = p.batch as usize;
         match kind {
-            DecodeMvKind::Nc128 => {
+            DecodeMvKind::Nc => {
                 enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(128), batch, 1), MTLSize::x(256));
-            }
-            DecodeMvKind::Nc64 => {
-                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(64), batch, 1), MTLSize::x(128));
             }
             DecodeMvKind::Kc => {
                 enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(4), batch, 1), MTLSize::x(128));

@@ -250,10 +250,9 @@ fn gemm_kernel_names() -> Vec<String> {
 /// Every host name instantiated for the memo §4 decode families, in source order.
 fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    // dense_mv_t1.metal: t1_dense_mv_{nc,nc64}_{7 tags} + t1_dense_mv_kc_{5 tags}
+    // dense_mv_t1.metal: t1_dense_mv_nc_{7 tags} + t1_dense_mv_kc_{5 tags}
     for dt in DENSE_MV_NC_DTAGS {
         names.push(format!("t1_dense_mv_nc_{dt}"));
-        names.push(format!("t1_dense_mv_nc64_{dt}"));
     }
     for dt in DENSE_MV_DTAGS {
         names.push(format!("t1_dense_mv_kc_{dt}"));
@@ -419,8 +418,6 @@ mod tests {
             "t1_dense_mv_nc_f32",
             "t1_dense_mv_nc_f32_w16",
             "t1_dense_mv_nc_f32_wbf16",
-            "t1_dense_mv_nc64_f32_w16",
-            "t1_dense_mv_nc64_f32_wbf16",
             "t1_dense_mv_kc_bf16_f32",
             "t1_gguf_qmv_m1_q8_0_bf16",
             "t1_gguf_qmv_m1_add_q8_0_bf16",
@@ -525,7 +522,7 @@ mod tests {
             assert_ne!(domain_group(name), "other", "{name} has no T1 fast domain");
         }
         let count = |p: &str| names.iter().filter(|n| n.starts_with(p)).count();
-        assert_eq!(count("t1_dense_mv_"), 19);
+        assert_eq!(count("t1_dense_mv_"), 12);
         assert_eq!(count("t1_gguf_qmv_m1_"), 132);
         assert_eq!(count("t1_gguf_qmv_act_"), 66);
         assert_eq!(count("t1_gguf_q4k_"), 27);
@@ -550,10 +547,10 @@ mod tests {
         assert_eq!(count("t1_moe_route_v3_topk_"), 3);
         assert_eq!(count("t1_moe_route_softmax_"), 5);
         assert_eq!(count("t1_moe_combine_sigmoid_"), 10);
-        assert_eq!(names.len(), 723);
+        assert_eq!(names.len(), 716);
 
         let no_bf16 = decode_kernel_names(false);
-        assert_eq!(no_bf16.len(), 721);
+        assert_eq!(no_bf16.len(), 714);
         assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));
