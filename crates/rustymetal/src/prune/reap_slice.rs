@@ -62,7 +62,7 @@ fn is_gguf_unnormalized_softmax(g: &Gguf, arch: &str) -> Result<bool> {
     { return Ok(false); }
     let norm = match g.get(&k("expert_weights_norm")) {
         Some(v) => v.as_bool().ok_or_else(|| Error::Format(format!("reap-slice: {} must be a bool", k("expert_weights_norm"))))?,
-        None => matches!(arch, "llama" | "qwen3moe" | "qwen35moe" | "qwen4exp" | "inkling2" | "inkling2_loop" | "kimi-linear" | "minicpm5_moe" | "gemma4" | "mistral4"),
+        None => matches!(arch, "llama" | "qwen3moe" | "qwen35moe" | "qwen4exp" | "inkling2" | "inkling2_loop" | "kimi-linear" | "minicpm5_moe" | "gemma4"),
     };
     Ok(!norm)
 }

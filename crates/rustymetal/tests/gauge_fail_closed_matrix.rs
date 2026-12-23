@@ -378,6 +378,18 @@ fn g4_g13_reap_slice_unnormalized_softmax_and_hf_router_biases() {
     let stderr = String::from_utf8_lossy(&cli.stderr);
     assert!(stderr.contains("WARNING") && stderr.contains("--allow-unnormalized-softmax"), "{stderr}");
 
+    // GGUF `mistral4` with absent `mistral4.expert_weights_norm` defaults to unnormalized softmax (`Arch::DeepSeek2`)
+    let gguf_m4 = work.join("mistral4-unnorm.gguf");
+    write_gguf(
+        &gguf_m4,
+        &[("general.architecture", Value::String("mistral4".into())), ("mistral4.block_count", Value::U32(1)), ("mistral4.expert_count", Value::U32(4)), ("mistral4.expert_used_count", Value::U32(2))],
+        &[("blk.0.ffn_gate_inp.weight", GgmlType::F32, &[8, 4], &f32b(&[1.0; 32])), ("blk.0.ffn_down_exps.weight", GgmlType::F32, &[4, 8, 4], &f32b(&[1.0; 128]))],
+    );
+    let gguf_m4_out = work.join("mistral4-unnorm-out.gguf");
+    assert_eq!(reap_slice_path(&gguf_m4, &reap_p, &gguf_m4_out, &opts_no).unwrap_err(), want_refusal);
+    assert!(!gguf_m4_out.exists());
+    reap_slice_path(&gguf_m4, &reap_p, &gguf_m4_out, &ReapSliceOptions { allow_unnormalized_softmax: true, ..opts_no.clone() }).unwrap();
+
     // HF unnormalized softmax (absent `norm_topk_prob` on `qwen3_moe` defaults to false) refused without opt-in
     let hf_unnorm = work.join("hf-unnorm");
     std::fs::create_dir_all(&hf_unnorm).unwrap();
