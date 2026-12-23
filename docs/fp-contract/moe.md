@@ -233,11 +233,20 @@ leaving `ExecMode::Exact` (`T2`), `moe_bucket` / `moe_bucket_sram` scratch layou
     optional `+ sh` / `+ res`) gather `p = inv_perm[row * top_k + j]` in ascending slot order
     `j = 0..top_k - 1`, multiply `w_j` (or `w_j * down_exps_scale[e]` in `f32`) with `Y_perm[p, :]`
     via `fma` in `f32`, and store via `t1_store_exact<T>` (exact RNE + canonical qNaN; coalesced
-    `vec<T, 4>` when `D % 4 == 0` and optional `sh`/`res` offsets are 4-aligned).
+    `vec<T, 4>` when `D % 4 == 0` and optional `sh`/`res` offsets are 4-aligned). On
+    `t1_moe_combine_perm_sigmoid`, each sigmoid route weight (after optional fixed-tree
+    renormalization and `* scale`) is rounded once via `t1_store_exact<T>` before the FMA
+    accumulation loop, matching `t1_moe_combine_sigmoid`. On both vector and scalar paths, optional
+    shared-expert and residual additions execute with intermediate `T` rounding in source order:
+    `v = R_T(acc)`, then `v = R_T(f32(v) + f32(sh))` when `has_sh`, then `v = R_T(f32(v) + f32(res))`
+    when `has_res`.
 - **Special values, OOB qNaN, & determinism:** Every OOB expert (`e >= P.e`) fills canonical qNaN
   in `A_perm` (`0x7e00`) and `Y_perm` (`0x7fc00000` / `0x7e00` / `0x7fc0`) before any weight load,
   and both combine kernels check `idx[row, j] >= E` (or NaN logit in sigmoid combine) and emit
-  canonical qNaN across the affected token row. Same-schedule repeat calls are `0-ULP` bit-exact;
-  cross-tier (`T1` permuted vs `T2 Exact` and vs unfused `T1`) parity is verified in
-  `tests/fast_t1_moe_perm_combine.rs`, and all 99 new kernels are audited for `0` register spills
-  in `spillcheck --include-gemm`.
+  canonical qNaN across the affected token row. Same-schedule repeat calls, `forward_traced_with`
+  vs `forward_with`, and split `[E, 2I, D]` vs separate expert weights are `0-ULP` bit-exact;
+  cross-tier (`T1` permuted vs `T2 Exact`) parity and isolation are verified in
+  `tests/fast_t1_moe_perm_combine.rs`, directed bit-exact checks for the single-store `f32 -> half`
+  `A_perm` activation boundary, F32 `w_route * down_exps_scale` combine fusion, and ascending
+  `inv_perm` slot accumulation live in `src/moe/fast_perm/tests.rs`, and all 99 new kernels are
+  audited for `0` register spills in `spillcheck --include-gemm`.
