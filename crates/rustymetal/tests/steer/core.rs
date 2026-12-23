@@ -14,50 +14,71 @@ fn validator_rejections_and_ortho_tol_boundary() {
     let eye4 = ProcrustesMap::identity(4, dev).unwrap().r().unwrap().clone();
     let z4 = Array::from_slice(&[0.0f32; 4], &[4], dev).unwrap();
 
+    let assert_inv = |res: rustymetal::Result<ProcrustesMap>, needle: &str, ctx: &str| {
+        let err = match res {
+            Ok(_) => panic!("{ctx}: expected Err(InvalidArgument({needle:?})), got Ok"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, Error::InvalidArgument(ref m) if m.contains(needle)),
+            "{ctx}: expected InvalidArgument containing {needle:?}, got {err:?}"
+        );
+    };
+    let assert_fmt = |res: rustymetal::Result<ProcrustesMap>, needle: &str, ctx: &str| {
+        let err = match res {
+            Ok(_) => panic!("{ctx}: expected Err(Format({needle:?})), got Ok"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, Error::Format(ref m) if m.contains(needle)),
+            "{ctx}: expected Format containing {needle:?}, got {err:?}"
+        );
+    };
+
     // Bad scale: NaN, Inf, -Inf, 0.0, negative, AND positive subnormal (flushes to 0 under FTZ)
     for bad_s in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0, f32::from_bits(1), f32::from_bits(0x007f_ffff)] {
-        assert!(ProcrustesMap::from_dense(eye4.clone(), None, None, bad_s).is_err(), "scale {bad_s:e}");
+        assert_inv(ProcrustesMap::from_dense(eye4.clone(), None, None, bad_s), "scale", &format!("scale {bad_s:e}"));
     }
     assert!(ProcrustesMap::from_dense(eye4.clone(), None, None, f32::MIN_POSITIVE).is_ok());
 
     // Wrong dtype (BF16 / F16 / U32)
-    assert!(ProcrustesMap::from_dense(eye4.astype(Dtype::BF16), None, None, 1.0).is_err());
-    assert!(ProcrustesMap::from_dense(eye4.astype(Dtype::F16), None, None, 1.0).is_err());
-    assert!(ProcrustesMap::from_dense(Array::from_indices(&[1, 0, 0, 1], &[2, 2], dev).unwrap(), None, None, 1.0).is_err());
-    assert!(ProcrustesMap::from_dense(eye4.clone(), Some(z4.astype(Dtype::BF16)), Some(z4.clone()), 1.0).is_err());
+    assert_inv(ProcrustesMap::from_dense(eye4.astype(Dtype::BF16), None, None, 1.0), "2-D F32", "BF16 R");
+    assert_inv(ProcrustesMap::from_dense(eye4.astype(Dtype::F16), None, None, 1.0), "2-D F32", "F16 R");
+    assert_inv(ProcrustesMap::from_dense(Array::from_indices(&[1, 0, 0, 1], &[2, 2], dev).unwrap(), None, None, 1.0), "2-D F32", "U32 R");
+    assert_inv(ProcrustesMap::from_dense(eye4.clone(), Some(z4.astype(Dtype::BF16)), Some(z4.clone()), 1.0), "mu_x must be F32", "BF16 mu_x");
 
     // Bad shapes & partial centering
-    assert!(ProcrustesMap::from_dense(z4.clone(), None, None, 1.0).is_err());
-    assert!(ProcrustesMap::from_dense(eye4.reshape(&[1, 4, 4]), None, None, 1.0).is_err());
-    assert!(ProcrustesMap::from_dense(eye4.clone(), Some(z4.clone()), None, 1.0).is_err());
-    assert!(ProcrustesMap::from_dense(eye4.clone(), None, Some(z4.clone()), 1.0).is_err());
-    assert!(ProcrustesMap::from_dense(eye4.clone(), Some(Array::from_slice(&[0.0; 3], &[3], dev).unwrap()), Some(z4.clone()), 1.0).is_err());
+    assert_inv(ProcrustesMap::from_dense(z4.clone(), None, None, 1.0), "2-D F32", "1D R");
+    assert_inv(ProcrustesMap::from_dense(eye4.reshape(&[1, 4, 4]), None, None, 1.0), "2-D F32", "3D R");
+    assert_inv(ProcrustesMap::from_dense(eye4.clone(), Some(z4.clone()), None, 1.0), "both be Some or both None", "mu_x only");
+    assert_inv(ProcrustesMap::from_dense(eye4.clone(), None, Some(z4.clone()), 1.0), "both be Some or both None", "mu_y only");
+    assert_inv(ProcrustesMap::from_dense(eye4.clone(), Some(Array::from_slice(&[0.0; 3], &[3], dev).unwrap()), Some(z4.clone()), 1.0), "mu_x must be F32", "mu_x wrong len");
 
     // Non-finite weights and means
     let mut nan_r = vec![0.0f32; 16];
     for i in 0..4 { nan_r[i * 4 + i] = 1.0; }
     nan_r[0] = f32::NAN;
-    assert!(ProcrustesMap::from_dense(Array::from_slice(&nan_r, &[4, 4], dev).unwrap(), None, None, 1.0).is_err());
+    assert_inv(ProcrustesMap::from_dense(Array::from_slice(&nan_r, &[4, 4], dev).unwrap(), None, None, 1.0), "non-finite", "NaN R");
     nan_r[0] = f32::INFINITY;
-    assert!(ProcrustesMap::from_dense(Array::from_slice(&nan_r, &[4, 4], dev).unwrap(), None, None, 1.0).is_err());
-    assert!(ProcrustesMap::from_dense(eye4.clone(), Some(Array::from_slice(&[0.0, f32::NAN, 0.0, 0.0], &[4], dev).unwrap()), Some(z4.clone()), 1.0).is_err());
+    assert_inv(ProcrustesMap::from_dense(Array::from_slice(&nan_r, &[4, 4], dev).unwrap(), None, None, 1.0), "non-finite", "Inf R");
+    assert_inv(ProcrustesMap::from_dense(eye4.clone(), Some(Array::from_slice(&[0.0, f32::NAN, 0.0, 0.0], &[4], dev).unwrap()), Some(z4.clone()), 1.0), "non-finite", "NaN mu_x");
 
     // Non-orthogonal dense: square, tall [6, 3], AND wide [3, 6]
-    assert!(ProcrustesMap::from_dense(Array::from_slice(&[1.0, 0.2, 0.0, 1.0], &[2, 2], dev).unwrap(), None, None, 1.0).is_err());
+    assert_inv(ProcrustesMap::from_dense(Array::from_slice(&[1.0, 0.2, 0.0, 1.0], &[2, 2], dev).unwrap(), None, None, 1.0), "orthogonality residual", "non-ortho square");
     let mut tall = random_orthogonal(6, 3, 11).unwrap();
     tall[0] += 0.15;
-    assert!(ProcrustesMap::from_dense(f64_to_arr(&tall, &[6, 3], dev), None, None, 1.0).is_err(), "non-ortho tall");
+    assert_inv(ProcrustesMap::from_dense(f64_to_arr(&tall, &[6, 3], dev), None, None, 1.0), "orthogonality residual", "non-ortho tall");
     let mut wide = random_orthogonal(3, 6, 12).unwrap();
     wide[0] += 0.15;
-    assert!(ProcrustesMap::from_dense(f64_to_arr(&wide, &[3, 6], dev), None, None, 1.0).is_err(), "non-ortho wide");
+    assert_inv(ProcrustesMap::from_dense(f64_to_arr(&wide, &[3, 6], dev), None, None, 1.0), "orthogonality residual", "non-ortho wide");
 
     // Non-orthogonal factored U/V, rank mismatch, rank > min(d_in, d_out), device mismatch
     let u_ok = f64_to_arr(&random_orthogonal(6, 3, 1).unwrap(), &[6, 3], dev);
     let v_ok = f64_to_arr(&random_orthogonal(5, 3, 2).unwrap(), &[5, 3], dev);
     assert!(ProcrustesMap::from_factored(u_ok.clone(), v_ok.clone(), None, None, 1.0).is_ok());
-    assert!(ProcrustesMap::from_factored(Array::from_slice(&[0.5f32; 18], &[6, 3], dev).unwrap(), v_ok.clone(), None, None, 1.0).is_err());
-    assert!(ProcrustesMap::from_factored(u_ok.clone(), Array::from_slice(&[0.5f32; 15], &[5, 3], dev).unwrap(), None, None, 1.0).is_err());
-    assert!(ProcrustesMap::from_factored(u_ok.clone(), f64_to_arr(&random_orthogonal(5, 2, 3).unwrap(), &[5, 2], dev), None, None, 1.0).is_err());
+    assert_inv(ProcrustesMap::from_factored(Array::from_slice(&[0.5f32; 18], &[6, 3], dev).unwrap(), v_ok.clone(), None, None, 1.0), "U^T U orthogonality", "non-ortho U");
+    assert_inv(ProcrustesMap::from_factored(u_ok.clone(), Array::from_slice(&[0.5f32; 15], &[5, 3], dev).unwrap(), None, None, 1.0), "V^T V orthogonality", "non-ortho V");
+    assert_inv(ProcrustesMap::from_factored(u_ok.clone(), f64_to_arr(&random_orthogonal(5, 2, 3).unwrap(), &[5, 2], dev), None, None, 1.0), "invalid factored shapes", "rank mismatch");
     // rank > min(d_in, d_out): u [3, 4], v [5, 4] — verify the rank guard itself fires (not a downstream zero-matrix ortho error)
     let Err(rank_err) = ProcrustesMap::from_factored(
         Array::from_slice(&[0.0f32; 12], &[3, 4], dev).unwrap(),
@@ -69,11 +90,11 @@ fn validator_rejections_and_ortho_tol_boundary() {
         panic!("expected rank > min(d_in, d_out) to fail");
     };
     assert!(
-        rank_err.to_string().contains("invalid factored shapes") && !rank_err.to_string().contains("orthogonality"),
-        "expected upfront factored-shape/rank guard error, got: {rank_err}"
+        matches!(rank_err, Error::InvalidArgument(ref m) if m.contains("invalid factored shapes") && !m.contains("orthogonality")),
+        "expected upfront factored-shape/rank guard InvalidArgument, got: {rank_err:?}"
     );
-    assert!(ProcrustesMap::from_factored(u_ok, f64_to_arr(&random_orthogonal(5, 3, 2).unwrap(), &[5, 3], Device::Gpu), None, None, 1.0).is_err());
-    assert!(ProcrustesMap::identity(0, dev).is_err());
+    assert_inv(ProcrustesMap::from_factored(u_ok, f64_to_arr(&random_orthogonal(5, 3, 2).unwrap(), &[5, 3], Device::Gpu), None, None, 1.0), "on one device", "device mismatch");
+    assert_inv(ProcrustesMap::identity(0, dev), "identity dimension must be > 0", "identity(0)");
 
     // from_fit rejects mismatched fit.rank / fit.config.centered
     let xa = Array::from_slice(&rand_f32(10 * 4, 15, 1.0), &[10, 4], dev).unwrap();
@@ -81,10 +102,10 @@ fn validator_rejections_and_ortho_tol_boundary() {
     let (_, fit_ok) = ProcrustesMap::fit_arrays(&xa, &ya, &ProcrustesConfig::default()).unwrap();
     let mut bad_rank = fit_ok.clone();
     bad_rank.rank = 2;
-    assert!(ProcrustesMap::from_fit(&bad_rank, dev).is_err());
+    assert_inv(ProcrustesMap::from_fit(&bad_rank, dev), "dense mismatch rank", "bad_rank");
     let mut bad_cen = fit_ok;
     bad_cen.config.centered = false;
-    assert!(ProcrustesMap::from_fit(&bad_cen, dev).is_err());
+    assert_inv(ProcrustesMap::from_fit(&bad_cen, dev), "centered disagrees with mu_x", "bad_cen");
 
     // ortho_tol_f32(k) boundary (k = 8 serial, k = 256 parallel >= 128)
     for k in [8usize, 256usize] {
@@ -97,7 +118,7 @@ fn validator_rejections_and_ortho_tol_boundary() {
             Array::from_slice(&m, &[k, k], dev).unwrap()
         };
         assert!(ProcrustesMap::from_dense(make_diag(0.80), None, None, 1.0).is_ok(), "k={k} below tol");
-        assert!(ProcrustesMap::from_dense(make_diag(1.20), None, None, 1.0).is_err(), "k={k} above tol");
+        assert_inv(ProcrustesMap::from_dense(make_diag(1.20), None, None, 1.0), "orthogonality residual", &format!("k={k} above tol"));
     }
 
     // Loader rejects corrupted / tampered safetensors: bad ortho, bad version, bad d_in,
@@ -105,26 +126,26 @@ fn validator_rejections_and_ortho_tol_boundary() {
     let p_bad = tmp_path("bad-load");
     let bad_arr = Array::from_slice(&[2.0f32, 0.0, 0.0, 1.0], &[2, 2], dev).unwrap();
     safetensors::save(&p_bad, &[("r", &bad_arr)], &[("format_version", "1"), ("repr", "dense")]).unwrap();
-    assert!(ProcrustesMap::load(&p_bad, dev).is_err());
+    assert_inv(ProcrustesMap::load(&p_bad, dev), "orthogonality residual", "load bad ortho");
     safetensors::save(&p_bad, &[("r", &eye4)], &[("format_version", "99"), ("repr", "dense")]).unwrap();
-    assert!(ProcrustesMap::load(&p_bad, dev).is_err());
+    assert_fmt(ProcrustesMap::load(&p_bad, dev), "unsupported ProcrustesMap format_version", "load bad version");
     safetensors::save(&p_bad, &[("r", &eye4)], &[("format_version", "1"), ("repr", "dense"), ("d_in", "99")]).unwrap();
-    assert!(ProcrustesMap::load(&p_bad, dev).is_err());
+    assert_fmt(ProcrustesMap::load(&p_bad, dev), "metadata d_in=99 != tensor 4", "load bad d_in");
     // Extra stray tensor rejected
     safetensors::save(&p_bad, &[("r", &eye4), ("stray", &z4)], &[("format_version", "1"), ("repr", "dense")]).unwrap();
-    assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "extra stray tensor must fail");
+    assert_fmt(ProcrustesMap::load(&p_bad, dev), "unexpected extra tensor \"stray\"", "extra stray tensor");
     // Subnormal scale rejected
     safetensors::save(&p_bad, &[("r", &eye4)], &[("format_version", "1"), ("repr", "dense"), ("scale", "1e-42")]).unwrap();
-    assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "subnormal scale must fail");
+    assert_inv(ProcrustesMap::load(&p_bad, dev), "scale must be finite and >= f32::MIN_POSITIVE", "subnormal scale");
     // Partial audit metadata (any audit key without full set) rejected
     safetensors::save(&p_bad, &[("r", &eye4)], &[("format_version", "1"), ("repr", "dense"), ("tol", "1e-14")]).unwrap();
-    assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "partial audit (tol only) must fail");
+    assert_fmt(ProcrustesMap::load(&p_bad, dev), "metadata missing", "partial audit (tol only)");
     safetensors::save(&p_bad, &[("r", &eye4)], &[("format_version", "1"), ("repr", "dense"), ("sweeps", "1")]).unwrap();
-    assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "partial audit (sweeps only) must fail");
+    assert_fmt(ProcrustesMap::load(&p_bad, dev), "metadata missing", "partial audit (sweeps only)");
     safetensors::save(&p_bad, &[("r", &eye4)], &[("format_version", "1"), ("repr", "dense"), ("rank_cap", "none")]).unwrap();
-    assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "partial audit (rank_cap only) must fail");
+    assert_fmt(ProcrustesMap::load(&p_bad, dev), "metadata missing", "partial audit (rank_cap only)");
     safetensors::save(&p_bad, &[("r", &eye4)], &[("format_version", "1"), ("repr", "dense"), ("max_sweeps", "none")]).unwrap();
-    assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "partial audit (max_sweeps only) must fail");
+    assert_fmt(ProcrustesMap::load(&p_bad, dev), "metadata missing", "partial audit (max_sweeps only)");
     // Invalid audit values rejected; +inf fit_rel_err accepted
     fn base_meta<'a>(k_override: &str, v_override: &'a str) -> Vec<(&'static str, &'a str)> {
         let mut m = vec![
@@ -137,13 +158,23 @@ fn validator_rejections_and_ortho_tol_boundary() {
         for (k, v) in &mut m { if *k == k_override { *v = v_override; } }
         m
     }
-    for (k, v) in [
-        ("scale_mode", "custom"), ("tol", "0"), ("tol", "inf"), ("rank_tol", "1.0"), ("rank_tol", "0.0"),
-        ("ortho_err_u", "-1e-6"), ("ortho_err_v", "inf"), ("fit_rel_err", "NaN"), ("fit_rel_err", "-0.1"),
-        ("rank_cap", "0"), ("max_sweeps", "0"), ("rank_cap", "bad"), ("max_sweeps", "-1"),
+    for (k, v, needle) in [
+        ("scale_mode", "custom", "invalid scale_mode"),
+        ("tol", "0", "invalid audit params"),
+        ("tol", "inf", "invalid audit params"),
+        ("rank_tol", "1.0", "invalid audit params"),
+        ("rank_tol", "0.0", "invalid audit params"),
+        ("ortho_err_u", "-1e-6", "invalid audit errs"),
+        ("ortho_err_v", "inf", "invalid audit errs"),
+        ("fit_rel_err", "NaN", "invalid audit errs"),
+        ("fit_rel_err", "-0.1", "invalid audit errs"),
+        ("rank_cap", "0", "invalid positive usize"),
+        ("max_sweeps", "0", "invalid positive usize"),
+        ("rank_cap", "bad", "invalid positive usize"),
+        ("max_sweeps", "-1", "invalid positive usize"),
     ] {
         safetensors::save(&p_bad, &[("r", &eye4)], &base_meta(k, v)).unwrap();
-        assert!(ProcrustesMap::load(&p_bad, dev).is_err(), "bad audit {k}={v} must fail");
+        assert_fmt(ProcrustesMap::load(&p_bad, dev), needle, &format!("bad audit {k}={v}"));
     }
     safetensors::save(&p_bad, &[("r", &eye4)], &base_meta("fit_rel_err", "inf")).unwrap();
     let inf_ok = ProcrustesMap::load(&p_bad, dev).unwrap();
@@ -321,7 +352,7 @@ fn t2_gpu_equals_cpu_apply_and_residual_steer() {
         let donor_mapped = id_g.apply(&tg).unwrap();
         let s1 = ResidualSteer::new(0, PositionTarget::Absolute(3), SteerOp::BlendTarget { target: donor_mapped, alpha: 1.0 }).unwrap();
         let out1 = s1.apply_to_block(0, &xg, 0).unwrap().try_slice(1, 3, 4).unwrap().try_reshape(&[d]).unwrap();
-        let max_err = out1.to_vec().unwrap().iter().zip(tg.to_vec().unwrap()).map(|(&a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_err = reference::check::max_abs_diff(&out1.to_vec().unwrap(), &tg.to_vec().unwrap());
         assert!(max_err <= 1e-3, "identity alpha=1.0 dt={dt:?} max_err={max_err}");
     }
 }
@@ -343,7 +374,7 @@ fn full_rank_factored_equals_dense() {
         // Verify U V^T == R
         let uvt = mf.u().unwrap().try_matmul(&mf.v().unwrap().try_transpose(&[1, 0]).unwrap()).unwrap().to_vec().unwrap();
         let r = md.r().unwrap().to_vec().unwrap();
-        let max_r_diff = uvt.iter().zip(&r).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_r_diff = reference::check::max_abs_diff(&uvt, &r);
         assert!(max_r_diff < 1e-5, "U V^T vs R diff={max_r_diff}");
     }
     let (md_g, _) = ProcrustesMap::fit_arrays(&Array::from_slice(&xv, &[n, d], Device::Gpu).unwrap(), &Array::from_slice(&yv, &[n, d], Device::Gpu).unwrap(), &cfg_d).unwrap();
@@ -359,7 +390,7 @@ fn full_rank_factored_equals_dense() {
         assert_eq!(yd_g.to_bits().unwrap(), md_c.apply(&qc).unwrap().to_bits().unwrap());
         assert_eq!(yf_g.to_bits().unwrap(), mf_c.apply(&qc).unwrap().to_bits().unwrap());
         let tol = match dt { Dtype::F32 => 1e-5, Dtype::F16 => 5e-3, _ => 5e-2 };
-        let diff = yd_g.to_vec().unwrap().iter().zip(yf_g.to_vec().unwrap()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let diff = reference::check::max_abs_diff(&yd_g.to_vec().unwrap(), &yf_g.to_vec().unwrap());
         assert!(diff < tol, "full-rank factored vs dense dt={dt:?} diff={diff}");
     }
 }

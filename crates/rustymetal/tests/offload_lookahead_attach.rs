@@ -223,29 +223,28 @@ fn lazy_bf16_to_f32_router_attaches_and_rx_moe_lookahead_zero_opts_out() {
         let y_off = m_off.forward(&[5], &mut m_off.new_cache(), true).unwrap();
         let y_res = m_res.forward(&[5], &mut m_res.new_cache(), true).unwrap();
         assert_eq!(y_off.to_bits().unwrap(), y_res.to_bits().unwrap());
-        return;
+    } else {
+        assert!(h0.store.lookahead_stats().is_some(), "lazy BF16->F32 router weight must be evaluated and attached");
+        let y_off = m_off.forward(&[5], &mut m_off.new_cache(), true).unwrap();
+        let y_res = m_res.forward(&[5], &mut m_res.new_cache(), true).unwrap();
+        assert_eq!(y_off.to_bits().unwrap(), y_res.to_bits().unwrap(), "lazy-router lookahead 0-ULP mismatch");
+        let st = h0.store.lookahead_stats().unwrap();
+        assert_eq!(st.predictions_dispatched, 2, "layer 0 must predict 2 candidates for layer 1: {st:?}");
+        assert_eq!(st.staged_hits + st.staged_misses, 2, "layer 1 must evaluate all dispatched predictions: {st:?}");
+
+        // Verify RX_MOE_LOOKAHEAD=0 opt-out in an isolated child process (zero unsafe set_var).
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lazy_bf16_to_f32_router_attaches_and_rx_moe_lookahead_zero_opts_out"])
+            .env("RX_MOE_LOOKAHEAD", "0")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "RX_MOE_LOOKAHEAD=0 child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
-
-    assert!(h0.store.lookahead_stats().is_some(), "lazy BF16->F32 router weight must be evaluated and attached");
-    let y_off = m_off.forward(&[5], &mut m_off.new_cache(), true).unwrap();
-    let y_res = m_res.forward(&[5], &mut m_res.new_cache(), true).unwrap();
-    assert_eq!(y_off.to_bits().unwrap(), y_res.to_bits().unwrap(), "lazy-router lookahead 0-ULP mismatch");
-    let st = h0.store.lookahead_stats().unwrap();
-    assert_eq!(st.predictions_dispatched, 2, "layer 0 must predict 2 candidates for layer 1: {st:?}");
-    assert_eq!(st.staged_hits + st.staged_misses, 2, "layer 1 must evaluate all dispatched predictions: {st:?}");
-
-    // Verify RX_MOE_LOOKAHEAD=0 opt-out in an isolated child process (zero unsafe set_var).
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "lazy_bf16_to_f32_router_attaches_and_rx_moe_lookahead_zero_opts_out"])
-        .env("RX_MOE_LOOKAHEAD", "0")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "RX_MOE_LOOKAHEAD=0 child failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 #[test]

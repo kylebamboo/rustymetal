@@ -40,13 +40,13 @@ fn check(kind: &str) {
             step.extend(m.forward(&[t], &mut c2, false).unwrap().to_vec().unwrap());
         }
         let all = all.to_vec().unwrap();
-        let worst = all.iter().zip(&step).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let worst = reference::check::max_abs_diff(&all, &step);
         assert!(worst < 2e-4, "{dev:?}: cached prefill vs decode differ by {worst}");
         got.push(all);
     }
     assert_eq!(got[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), got[1].iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "GPU != CPU");
-    let worst = got[0].iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-    let scale = want.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let worst = reference::check::max_abs_diff(&got[0], &want);
+    let scale = reference::check::max_finite_f32(want.iter().map(|x| x.abs()));
     let (wi, _) = got[0].iter().zip(&want).enumerate().map(|(i, (a, b))| (i, (a - b).abs())).fold((0, 0f32), |m, x| if x.1 > m.1 { x } else { m });
     eprintln!("worst at row {} col {}: {} vs {}", wi / v, wi % v, got[0][wi], want[wi]);
     eprintln!("{kind}: {} rows x {v}: max |rustymetal - torch f64| = {worst:e} (logit scale {scale})", toks.len());
@@ -81,7 +81,7 @@ fn tiny_blocks_against_torch_reference() {
             m.nemotron_h.as_mut().unwrap().layers.truncate(n);
             let h = m.hidden_states(&toks).unwrap().to_vec().unwrap();
             let w = &want[(n - 1) * t * d..n * t * d];
-            let worst = h.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let worst = reference::check::max_abs_diff(&h, w);
             assert!(worst < 1e-4, "{kind} after block {n}: max |diff| = {worst:e}");
         }
     }

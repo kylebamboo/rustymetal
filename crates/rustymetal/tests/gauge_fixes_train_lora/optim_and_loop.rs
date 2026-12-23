@@ -96,11 +96,10 @@ fn g9_adamw_wd_mults_zero_grad_0ulp_invariance_and_trainer_wiring() {
                 assert_eq!(m, 1.0, "{label}: unexpected wd_mult {m} at param[{k}]");
                 let v0 = p0.to_vec().unwrap();
                 let v5 = p5.to_vec().unwrap();
-                let max_err = v0
-                    .iter()
-                    .zip(&v5)
-                    .map(|(&a, &b)| (b - a * decay5).abs())
-                    .fold(0.0f32, f32::max);
+                assert_eq!(v0.len(), v5.len());
+                let max_err = reference::check::max_finite_f32(
+                    v0.iter().zip(&v5).map(|(&a, &b)| (b - a * decay5).abs()),
+                );
                 assert!(max_err < 1e-5, "{label}: param[{k}] decay mismatch: max_err={max_err}");
             }
         }

@@ -120,6 +120,7 @@ fn templates_without_tools_get_a_polyfilled_declaration_and_history() {
 }
 
 #[test]
+#[ignore = "requires local models"]
 fn real_models_detect_their_native_family_and_render_tool_requests() {
     let ggufs: &[(&str, bool, ToolFamily)] = &[
         ("Gemma-4-GGUF/gemma-4-26B-A4B-it-Q4_0.gguf", false, ToolFamily::Gemma4),
@@ -146,6 +147,7 @@ fn real_models_detect_their_native_family_and_render_tool_requests() {
     if let Some(ds) = common::local_model("DeepSeek-R1-Distill-Qwen-7B/tokenizer.json") {
         toks.push((ds.display().to_string(), Tokenizer::from_file(&ds).unwrap(), false, ToolFamily::DeepSeek));
     }
+    assert!(!toks.is_empty(), "no local model fixtures found under RUSTYMETAL_MODELS_DIR / ~/models");
     for (path, tok, q4, want) in &toks {
         assert_eq!(ToolFamily::detect(tok, *q4), *want, "{path}");
         let cfg = ChatRenderConfig::build(tok, *q4, true, None, None).unwrap();

@@ -688,55 +688,55 @@ fn reap_slice_peak_mem_tracer_zero_metal_rss_hostmem_and_interrupt_atomicity() {
             .output()
             .unwrap();
         assert!(out.status.success(), "stdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        return;
+    } else {
+        let _guard = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cap = rustymetal::alloc::max_cached_bytes();
+        rustymetal::alloc::set_max_cached_bytes(0);
+
+        let root = TmpPath::dir("prune-reap-mem", "root");
+        let exp_blob = vec![0x5au8; 4 << 20];
+        let gguf_in = root.join("large-moe.gguf");
+        write_gguf(
+            &gguf_in,
+            &[
+                ("general.architecture", Value::String("qwen3moe".into())),
+                ("general.alignment", Value::U32(16384)),
+                ("qwen3moe.block_count", Value::U32(1)),
+                ("qwen3moe.expert_count", Value::U32(4)),
+                ("qwen3moe.expert_used_count", Value::U32(2)),
+            ],
+            &[
+                ("blk.0.ffn_gate_inp.weight", GgmlType::F32, &[256, 4], &[0x11; 4096]),
+                ("blk.0.ffn_gate_exps.weight", GgmlType::F32, &[1024, 256, 4], &exp_blob),
+                ("blk.0.ffn_up_exps.weight", GgmlType::F32, &[1024, 256, 4], &exp_blob),
+                ("blk.0.ffn_down_exps.weight", GgmlType::F32, &[256, 1024, 4], &exp_blob),
+            ],
+        );
+        let reap_p = root.join("large.reap.json");
+        std::fs::write(&reap_p, base_reap("qwen3moe", 1, 4, 2, vec![Some(ReapBlock { token_passes: 16, fire: vec![4; 4], wsum: vec![1.0, 9.0, 2.0, 8.0] })]).to_json_bytes().unwrap()).unwrap();
+
+        let (live_before, mapped_before) = (HOSTMEM_LIVE.load(SeqCst), HOSTMEM_MAPPED_LIVE.load(SeqCst));
+        let rss_before = kernels::metal::sys::resident_size().unwrap_or(0);
+        let metal_base = kernels::metal::Device::system_default().map_or(0, |d| d.current_allocated_size());
+        let tracer = PeakMemTracer::start();
+
+        let rep = reap_slice_path(&gguf_in, &reap_p, &root.join("large-sliced.gguf"), &slice_opts(2, Some(2))).unwrap();
+
+        let trace = tracer.finish();
+        let rss_delta = kernels::metal::sys::resident_size().unwrap_or(0).saturating_sub(rss_before);
+        assert_eq!(trace.peak_metal_alloc_bytes.saturating_sub(metal_base), 0, "{trace:?}");
+        assert_eq!((rustymetal::alloc::peak_bytes(), rustymetal::alloc::live_bytes()), (0, 0));
+        assert!((rep.released_bytes as f64) >= 0.95 * (rep.streamed_bytes as f64));
+        assert!(rss_delta <= 64 * (1 << 20), "RSS delta {rss_delta}");
+        assert_eq!((HOSTMEM_LIVE.load(SeqCst), HOSTMEM_MAPPED_LIVE.load(SeqCst)), (live_before, mapped_before));
+
+        let existing = root.join("existing-target.gguf");
+        std::fs::write(&existing, b"keep-existing-gguf-bytes").unwrap();
+        let int_opts = ReapSliceOptions { keep_experts: 2, criterion: ReapCriterion::ReapMean, top_k: Some(2), allow_unnormalized_softmax: false, on_tensor: Some(TensorHook(Arc::new(|idx| if idx == 2 { request_interrupt(); }))) };
+        assert_eq!(reap_slice_path(&gguf_in, &reap_p, &existing, &int_opts).unwrap_err(), Error::Interrupted);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing-gguf-bytes");
+        let files: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(!files.iter().any(|f| f.ends_with(".partial")), "leftover .partial: {files:?}");
+        rustymetal::alloc::set_max_cached_bytes(prev_cap);
     }
-    let _guard = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev_cap = rustymetal::alloc::max_cached_bytes();
-    rustymetal::alloc::set_max_cached_bytes(0);
-
-    let root = TmpPath::dir("prune-reap-mem", "root");
-    let exp_blob = vec![0x5au8; 4 << 20];
-    let gguf_in = root.join("large-moe.gguf");
-    write_gguf(
-        &gguf_in,
-        &[
-            ("general.architecture", Value::String("qwen3moe".into())),
-            ("general.alignment", Value::U32(16384)),
-            ("qwen3moe.block_count", Value::U32(1)),
-            ("qwen3moe.expert_count", Value::U32(4)),
-            ("qwen3moe.expert_used_count", Value::U32(2)),
-        ],
-        &[
-            ("blk.0.ffn_gate_inp.weight", GgmlType::F32, &[256, 4], &[0x11; 4096]),
-            ("blk.0.ffn_gate_exps.weight", GgmlType::F32, &[1024, 256, 4], &exp_blob),
-            ("blk.0.ffn_up_exps.weight", GgmlType::F32, &[1024, 256, 4], &exp_blob),
-            ("blk.0.ffn_down_exps.weight", GgmlType::F32, &[256, 1024, 4], &exp_blob),
-        ],
-    );
-    let reap_p = root.join("large.reap.json");
-    std::fs::write(&reap_p, base_reap("qwen3moe", 1, 4, 2, vec![Some(ReapBlock { token_passes: 16, fire: vec![4; 4], wsum: vec![1.0, 9.0, 2.0, 8.0] })]).to_json_bytes().unwrap()).unwrap();
-
-    let (live_before, mapped_before) = (HOSTMEM_LIVE.load(SeqCst), HOSTMEM_MAPPED_LIVE.load(SeqCst));
-    let rss_before = kernels::metal::sys::resident_size().unwrap_or(0);
-    let metal_base = kernels::metal::Device::system_default().map_or(0, |d| d.current_allocated_size());
-    let tracer = PeakMemTracer::start();
-
-    let rep = reap_slice_path(&gguf_in, &reap_p, &root.join("large-sliced.gguf"), &slice_opts(2, Some(2))).unwrap();
-
-    let trace = tracer.finish();
-    let rss_delta = kernels::metal::sys::resident_size().unwrap_or(0).saturating_sub(rss_before);
-    assert_eq!(trace.peak_metal_alloc_bytes.saturating_sub(metal_base), 0, "{trace:?}");
-    assert_eq!((rustymetal::alloc::peak_bytes(), rustymetal::alloc::live_bytes()), (0, 0));
-    assert!((rep.released_bytes as f64) >= 0.95 * (rep.streamed_bytes as f64));
-    assert!(rss_delta <= 64 * (1 << 20), "RSS delta {rss_delta}");
-    assert_eq!((HOSTMEM_LIVE.load(SeqCst), HOSTMEM_MAPPED_LIVE.load(SeqCst)), (live_before, mapped_before));
-
-    let existing = root.join("existing-target.gguf");
-    std::fs::write(&existing, b"keep-existing-gguf-bytes").unwrap();
-    let int_opts = ReapSliceOptions { keep_experts: 2, criterion: ReapCriterion::ReapMean, top_k: Some(2), allow_unnormalized_softmax: false, on_tensor: Some(TensorHook(Arc::new(|idx| if idx == 2 { request_interrupt(); }))) };
-    assert_eq!(reap_slice_path(&gguf_in, &reap_p, &existing, &int_opts).unwrap_err(), Error::Interrupted);
-    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing-gguf-bytes");
-    let files: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert!(!files.iter().any(|f| f.ends_with(".partial")), "leftover .partial: {files:?}");
-    rustymetal::alloc::set_max_cached_bytes(prev_cap);
 }

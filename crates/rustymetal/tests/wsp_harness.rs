@@ -467,14 +467,17 @@ fn test_6_edit_delta_snr_and_gguf_3d_row_block_strides() {
     .unwrap();
     assert!(audit_q8_col37.edit_delta_snr_db < 10.0, "got {}", audit_q8_col37.edit_delta_snr_db);
 
-    // Summary over 19 clean columns + 1 outlier column catches p05 < 10 dB while median >= 15 dB!
-    let mut mixed = vec![audit_q8_col5; 19];
+    // Summary over 18 clean columns + 2 outlier columns catches p05 < 10 dB (linear-interpolated
+    // Type-7 p05 at n=20 samples pos=0.95 between sorted[0] and sorted[1]) while median >= 15 dB!
+    let mut mixed = vec![audit_q8_col5; 18];
+    mixed.push(audit_q8_col37);
     mixed.push(audit_q8_col37);
     let summary = summarize_column_audits_t0(&mixed).unwrap();
     assert_eq!(summary.column_count, 20);
     assert!(summary.median_snr_delta_db >= 15.0);
     assert!(summary.min_snr_delta_db < 10.0);
-    assert!(summary.p05_snr_delta_db < 10.0 || summary.min_snr_delta_db < 10.0);
+    assert!(summary.p05_snr_delta_db < 10.0, "got p05={}", summary.p05_snr_delta_db);
+    assert!(summary.outlier_flagged, "expected outlier_flagged when p05 < 10 dB");
 
     // 2. Q4_0: whole-column SNR looks > 20 dB, but edit-delta SNR exposes destruction (< 6 dB).
     let nb4 = gguf_row_strides(GgufFormat::Q4_0, d_ff, d_model).unwrap();

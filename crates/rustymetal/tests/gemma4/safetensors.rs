@@ -77,8 +77,10 @@ fn row_gap(a: &[f32], b: &[f32], cols: usize) -> f64 {
     assert_eq!(a.len(), b.len());
     let mut worst = 0.0f64;
     for (ra, rb) in a.chunks(cols).zip(b.chunks(cols)) {
-        let scale = rb.iter().fold(0.0f64, |m, &y| m.max(f64::from(y).abs())).max(1e-12);
-        let d = ra.iter().zip(rb).fold(0.0f64, |m, (&x, &y)| m.max((f64::from(x) - f64::from(y)).abs()));
+        let scale = reference::check::max_finite_f64(rb.iter().map(|&y| f64::from(y).abs())).max(1e-12);
+        let ra64: Vec<f64> = ra.iter().map(|&x| f64::from(x)).collect();
+        let rb64: Vec<f64> = rb.iter().map(|&y| f64::from(y)).collect();
+        let d = reference::check::max_abs_diff_f64(&ra64, &rb64);
         worst = worst.max(d / scale);
     }
     worst

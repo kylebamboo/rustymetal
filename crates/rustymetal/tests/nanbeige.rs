@@ -41,15 +41,15 @@ fn check(model: &str, reference: &str) {
         let all = m.forward(&toks, &mut kv(), false).unwrap().to_vec().unwrap();
         let mut c = kv();
         let step: Vec<f32> = toks.iter().flat_map(|&t| m.forward(&[t], &mut c, false).unwrap().to_vec().unwrap()).collect();
-        let worst = all.iter().zip(&step).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let worst = reference::check::max_abs_diff(&all, &step);
         assert!(worst < 2e-4, "{model} {dev:?}: cached prefill vs decode differ by {worst}");
         got.push(all);
     }
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(&got[0]), bits(&got[1]), "{model}: GPU != CPU");
     assert_eq!(got[0].len(), shape[0] * shape[1]);
-    let worst = got[0].iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-    let scale = want.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let worst = reference::check::max_abs_diff(&got[0], &want);
+    let scale = reference::check::max_finite_f32(want.iter().map(|x| x.abs()));
     eprintln!("{model}: max |rustymetal - torch f64| = {worst:e} (logit scale {scale})");
     assert!(worst < 1e-4 * scale.max(1.0), "{model}: logits differ from the f64 reference by {worst}");
 }

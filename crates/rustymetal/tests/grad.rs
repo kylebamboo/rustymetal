@@ -324,7 +324,7 @@ fn rand_vec(r: &mut Rng, n: usize, lo: f32, hi: f32) -> Vec<f32> {
 }
 
 fn max_abs(v: &[f32]) -> f32 {
-    v.iter().fold(0.0f32, |m, &x| m.max(x.abs()))
+    reference::check::max_finite_f32(v.iter().map(|&x| x.abs()))
 }
 
 /// Chunked `Prim::Attention` VJP vs the unchunked graph (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §2):
@@ -371,7 +371,7 @@ fn attention_vjp_chunked_matches_unfused_causal_and_swa() {
                 for (p, lbl) in [(1, "dK"), (2, "dV")] {
                     let (ca, ua) = (cg[p].to_vec().unwrap(), ug[p].to_vec().unwrap());
                     let scale_abs = max_abs(&ca).max(max_abs(&ua));
-                    let diff = ca.iter().zip(&ua).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+                    let diff = reference::check::max_abs_diff(&ca, &ua);
                     let band = 8.0 * eps * scale_abs;
                     assert!(diff <= band, "{name} {dev:?}: {lbl} max |chunked - unfused| = {diff} exceeds 8*eps({dt:?})*scale = {band}");
                 }

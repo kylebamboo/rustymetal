@@ -320,8 +320,8 @@ fn overflow_case(tag: &str, sc: Scales) -> Result<()> {
     assert!(exact.iter().all(|x| x.is_finite()), "{tag}: Exact is not finite");
     let fixed = run(true, true)?;
     assert!(fixed.iter().all(|x| x.is_finite()), "{tag}: Fast with the exact down projections is not finite");
-    let d = fixed.iter().zip(&exact).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    let m = exact.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    let d = reference::check::max_abs_diff(&fixed, &exact);
+    let m = reference::check::max_finite_f32(exact.iter().map(|x| x.abs()));
     assert!(d <= 2e-2 * m.max(1.0), "{tag}: Fast vs Exact: {d} (max {m})");
     let broken = run(true, false)?;
     assert!(broken.iter().any(|x| !x.is_finite()), "{tag}: expected the half-staged down projection to overflow");

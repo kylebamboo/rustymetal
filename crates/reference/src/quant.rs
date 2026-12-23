@@ -147,8 +147,13 @@ mod tests {
                         for kk in 0..k {
                             let gi = row * (k / group) + kk / group;
                             let g = &w[row * k + kk / group * group..][..group];
-                            let lo = g.iter().fold(f32::INFINITY, |a, &v| a.min(v)) as f64;
-                            let hi = g.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v)) as f64;
+                            let (mut lo_f, mut hi_f) = (f32::INFINITY, f32::NEG_INFINITY);
+                            for &v in g {
+                                assert!(v.is_finite(), "non-finite input {v}");
+                                if v < lo_f { lo_f = v; }
+                                if v > hi_f { hi_f = v; }
+                            }
+                            let (lo, hi) = (lo_f as f64, hi_f as f64);
                             let (st, bt) = (dt.load(s[gi]) as f64, dt.load(b[gi]) as f64);
                             let d = dequant_at(&spec, &p, &s, &b, row, kk) as f64;
                             let bound = 0.5 * st + levels * ((hi - lo) / levels - st).abs() + (lo - bt).abs() + d.abs() * rel_out;

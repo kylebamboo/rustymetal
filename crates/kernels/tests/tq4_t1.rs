@@ -214,18 +214,12 @@ fn tq4_t1_flash_decode_matches_t2_and_is_deterministic() {
                     let got1 = run_once();
                     let got2 = run_once();
                     assert_eq!(got1, got2, "{label} dt={dt:?} d={d} splits={splits} must be deterministic");
-                    let max_err = got1
-                        .iter()
-                        .zip(want.iter())
-                        .map(|(&gb, &wf)| {
-                            let gf = dt.load(gb);
-                            assert!(gf.is_finite(), "{label} dt={dt:?} d={d} splits={splits}: non-finite output");
-                            (gf - wf).abs()
-                        })
-                        .fold(0.0f32, f32::max);
-                    assert!(
-                        max_err <= tol,
-                        "{label} dt={dt:?} d={d} splits={splits}: max_err={max_err} > tol={tol}"
+                    let got_f32: Vec<f32> = got1.iter().map(|&gb| dt.load(gb)).collect();
+                    reference::check::assert_max_diff_le(
+                        &got_f32,
+                        want,
+                        tol,
+                        &format!("{label} dt={dt:?} d={d} splits={splits}"),
                     );
                 }
             }

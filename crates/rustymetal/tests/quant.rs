@@ -117,7 +117,7 @@ fn batched_qmatmul_and_quantisation_quality() {
     // 4-bit, group 64 on U(-1, 1): reconstruction error within half a step (+ bf16 rounding)
     let deq = Array::dequantize(&wq, &sc, &bi, 64, 4).to_vec().unwrap();
     let wb = wa.to_vec().unwrap();
-    let worst = deq.iter().zip(&wb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let worst = reference::check::max_abs_diff(&deq, &wb);
     assert!(worst < 2.0 / 15.0 * 0.5 * 1.05, "worst reconstruction error {worst}");
 }
 

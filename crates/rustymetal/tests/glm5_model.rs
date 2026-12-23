@@ -200,11 +200,11 @@ fn glm5next_gguf_hybrid_3to1_kda_dsa_mhc_end_to_end() -> Result<()> {
     let mut cache = m_gpu.new_cache();
     let p5 = m_gpu.forward(&tokens[..5], &mut cache, true)?;
     let full_p4 = full_gpu.try_slice(0, 4, 5)?.to_vec()?;
-    let max_p4 = full_p4.iter().zip(p5.to_vec()?).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_p4 = reference::check::max_abs_diff(&full_p4, &p5.to_vec()?);
     assert!(max_p4 < 1e-4, "Glm5Next prefill token 4 (nv < b_sel) max diff {max_p4}");
     let d5 = m_gpu.forward(&tokens[5..6], &mut cache, true)?;
     let full_p5 = full_gpu.try_slice(0, 5, 6)?.to_vec()?;
-    let max_p5 = full_p5.iter().zip(d5.to_vec()?).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_p5 = reference::check::max_abs_diff(&full_p5, &d5.to_vec()?);
     assert!(max_p5 < 1e-4, "Glm5Next decode token 5 (nv=1 < b_sel=2) vs full forward max diff {max_p5}");
     let _d6 = m_gpu.forward(&tokens[6..7], &mut cache, true)?;
     let _d7 = m_gpu.forward(&tokens[7..8], &mut cache, true)?;
@@ -212,7 +212,7 @@ fn glm5next_gguf_hybrid_3to1_kda_dsa_mhc_end_to_end() -> Result<()> {
     assert_eq!(cache.len(), 9);
     let full_last = full_gpu.try_slice(0, 8, 9)?.to_vec()?;
     let inc_last = d8.to_vec()?;
-    let max_inc = full_last.iter().zip(&inc_last).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_inc = reference::check::max_abs_diff(&full_last, &inc_last);
     assert!(max_inc < 1e-4, "Glm5Next incremental decode vs full forward max diff {max_inc}");
 
     // 3. Atomic chunked prefill (chunk=3) matches unchunked full forward
@@ -221,22 +221,14 @@ fn glm5next_gguf_hybrid_3to1_kda_dsa_mhc_end_to_end() -> Result<()> {
         ..Default::default()
     })?;
     let chunked = m_gpu.forward(&tokens, &mut chunk_cache, true)?;
-    let max_chunk = full_last
-        .iter()
-        .zip(chunked.to_vec()?)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_chunk = reference::check::max_abs_diff(&full_last, &chunked.to_vec()?);
     assert!(max_chunk < 1e-4, "Glm5Next chunked prefill max diff {max_chunk}");
 
     // 4. ExecMode::Fast (fused T1 mHC Sinkhorn-Knopp + T1 KDA vec4 + T1 matmuls) parity vs Exact
     let mut m_fast = Gguf::open(&path, Device::Gpu)?.load_model()?;
     m_fast.exec_mode = ExecMode::Fast;
     let fast_out = m_fast.forward(&tokens, &mut m_fast.new_cache(), true)?;
-    let max_fast = full_last
-        .iter()
-        .zip(fast_out.to_vec()?)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_fast = reference::check::max_abs_diff(&full_last, &fast_out.to_vec()?);
     assert!(max_fast < 1e-3, "Glm5Next ExecMode::Fast vs Exact max diff {max_fast}");
     let _ = std::fs::remove_file(&path);
 

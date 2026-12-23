@@ -376,12 +376,9 @@ fn flash_is_close_to_default_attention() {
         let scale = 1.0 / (cs.d as f32).sqrt();
         let f = Array::flash_attention(&q, &k, &v, scale, cs.mask).astype(Dtype::F32).to_vec().unwrap();
         let e = Array::attention(&q, &k, &v, scale, cs.mask).astype(Dtype::F32).to_vec().unwrap();
-        let (mut worst, mut diff) = (0.0f32, 0usize);
-        let norm = e.iter().fold(0.0f32, |a, x| a.max(x.abs()));
-        for (a, b) in f.iter().zip(&e) {
-            worst = worst.max((a - b).abs() / norm);
-            diff += usize::from(a.to_bits() != b.to_bits());
-        }
+        let norm = reference::check::max_finite_f32(e.iter().map(|x| x.abs()));
+        let worst = reference::check::max_abs_diff(&f, &e) / norm;
+        let diff = f.iter().zip(&e).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         eprintln!("flash vs exact {dt:?} tk {}: max |diff| / max|exact| = {worst:.3e}, {diff} of {} elements differ", cs.tk, f.len());
         assert!(worst <= tol, "{dt:?}: {worst}");
     }
@@ -458,8 +455,10 @@ fn model_in_flash_mode() {
     let em = tiny_model(Device::Gpu, AttnImpl::Exact);
     let exact = em.forward(&toks, &mut em.new_cache(), false).unwrap().to_bits().unwrap();
     assert_ne!(exact, full[0], "flash is a different definition");
-    let worst = exact.iter().zip(&full[0]).map(|(&a, &b)| (Dtype::BF16.load(a) - Dtype::BF16.load(b)).abs()).fold(0.0f32, f32::max);
-    let top = exact.iter().map(|&a| Dtype::BF16.load(a).abs()).fold(0.0f32, f32::max);
+    let exact_f: Vec<f32> = exact.iter().map(|&a| Dtype::BF16.load(a)).collect();
+    let flash_f: Vec<f32> = full[0].iter().map(|&b| Dtype::BF16.load(b)).collect();
+    let worst = reference::check::max_abs_diff(&exact_f, &flash_f);
+    let top = reference::check::max_finite_f32(exact_f.iter().map(|x| x.abs()));
     eprintln!("tiny model, flash vs exact bf16 logits: max |diff| = {worst} (max |logit| {top})");
     assert!(worst <= 0.02 * top, "flash vs exact logits differ by {worst}");
     // "exact" / "flash" parse; anything else is an error

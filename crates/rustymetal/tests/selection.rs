@@ -234,7 +234,11 @@ fn logsumexp_and_log_softmax() {
         assert!(v[4].is_nan(), "NaN");
         for (r, row) in rows.iter().enumerate().filter(|&(r, _)| [0, 1, 5].contains(&r)) {
             let lr: Vec<f64> = row.iter().map(|&e| f64::from(dt.load(dt.store(e)))).collect();
-            let m = lr.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut m = f64::NEG_INFINITY;
+            for &v in &lr {
+                assert!(v.is_finite(), "non-finite log_softmax input {v}");
+                if v > m { m = v; }
+            }
             let want = m + lr.iter().map(|e| (e - m).exp()).sum::<f64>().ln();
             assert!((f64::from(v[r]) - want).abs() <= want.abs() * if dt == Dtype::F32 { 1e-6 } else { 1e-2 }, "{dt:?} row {r}: {} vs {want}", v[r]);
         }
@@ -335,7 +339,11 @@ fn cross_entropy_is_mean_nll() {
     let want: f64 = (0..n)
         .map(|i| {
             let row = &logits[i * v..(i + 1) * v];
-            let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let mut m = f64::NEG_INFINITY;
+            for &x in row {
+                assert!(x.is_finite(), "non-finite cross_entropy logit {x}");
+                if f64::from(x) > m { m = f64::from(x); }
+            }
             let lse = m + row.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
             lse - row[t[i] as usize] as f64
         })

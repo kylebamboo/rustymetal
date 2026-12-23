@@ -160,14 +160,14 @@ fn b1_qwen4_speculative_last_slice_and_truncate_0ulp_and_fast() -> Result<()> {
     let base_len = cf_sel.len();
     let lf_full = m_fast.forward_batch_tokens(&[step1], &mut [&mut cf_full], true)?.try_slice(0, step1.len() - 1, step1.len())?.to_vec()?;
     let lf_sel = m_fast.forward_batch_tokens_selected(&[step1], &mut [&mut cf_sel], true, &[false])?.to_vec()?;
-    let max_d1 = lf_full.iter().zip(&lf_sel).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_d1 = reference::check::max_abs_diff(&lf_full, &lf_sel);
     assert!(max_d1 < 1e-2, "Qwen4 B==1 Fast spec last_only max_d={max_d1}");
 
     cf_full.truncate_speculative(base_len + 2)?;
     cf_sel.truncate_speculative(base_len + 2)?;
     let nf_full = m_fast.forward_batch_tokens(&[step2], &mut [&mut cf_full], true)?.try_slice(0, step2.len() - 1, step2.len())?.to_vec()?;
     let nf_sel = m_fast.forward_batch_tokens_selected(&[step2], &mut [&mut cf_sel], true, &[false])?.to_vec()?;
-    let max_d2 = nf_full.iter().zip(&nf_sel).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_d2 = reference::check::max_abs_diff(&nf_full, &nf_sel);
     assert!(max_d2 < 1e-2, "Qwen4 B==1 Fast post-truncate max_d={max_d2}");
     Ok(())
 }
@@ -254,7 +254,7 @@ fn b_gt_1_steered_gqa_fallback_last_slice_0ulp_and_fast() -> Result<()> {
         let full = m_fast.forward_batch_tokens(&spans2, &mut rf, false)?;
         let want = slice_expected(&full, &spans2, &flags)?.to_vec()?;
         let got = m_fast.forward_batch_tokens_selected(&spans2, &mut rs, false, &flags)?.to_vec()?;
-        let max_d = want.iter().zip(&got).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_d = reference::check::max_abs_diff(&want, &got);
         assert!(max_d < 1e-2, "steered Fast flags={flags:?} max_d={max_d}");
     }
     Ok(())
@@ -333,7 +333,7 @@ fn b_gt_1_lfm2_fallback_last_slice_0ulp_fast_and_spec_refusal() -> Result<()> {
         let full = m_fast.forward_batch_tokens(&spans, &mut rf, false)?;
         let want = slice_expected(&full, &spans, &flags)?.to_vec()?;
         let got = m_fast.forward_batch_tokens_selected(&spans, &mut rs, false, &flags)?.to_vec()?;
-        let max_d = want.iter().zip(&got).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_d = reference::check::max_abs_diff(&want, &got);
         assert!(max_d < 1e-2, "LFM2 Fast flags={flags:?} max_d={max_d}");
     }
     Ok(())

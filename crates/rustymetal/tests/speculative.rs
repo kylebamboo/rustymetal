@@ -100,7 +100,11 @@ fn verify_draft_logits_greedy_and_rejection() -> Result<()> {
 
     // Non-greedy identical distribution -> 100% accept
     let softmax = |xs: &[f32]| -> Vec<f32> {
-        let m = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut m = f32::NEG_INFINITY;
+        for &x in xs {
+            assert!(x.is_finite(), "non-finite logit {x}");
+            if x > m { m = x; }
+        }
         let ex: Vec<f32> = xs.iter().map(|&x| (x - m).exp()).collect();
         let s: f32 = ex.iter().sum();
         ex.into_iter().map(|e| e / s).collect()

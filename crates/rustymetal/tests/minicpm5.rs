@@ -37,15 +37,15 @@ fn tiny_model_matches_torch_reference() {
         let all = m.forward(&toks, &mut kv(), false).unwrap().to_vec().unwrap();
         let mut c = kv();
         let step: Vec<f32> = toks.iter().flat_map(|&t| m.forward(&[t], &mut c, false).unwrap().to_vec().unwrap()).collect();
-        let worst = all.iter().zip(&step).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let worst = reference::check::max_abs_diff(&all, &step);
         assert!(worst < 2e-4, "{dev:?}: cached prefill vs decode differ by {worst}");
         assert!(m.adapter_unsupported_arch().is_some_and(|a| a.contains("MiniCPM5")));
         got.push(all);
     }
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(&got[0]), bits(&got[1]), "GPU != CPU");
-    let worst = got[0].iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-    let scale = want.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let worst = reference::check::max_abs_diff(&got[0], &want);
+    let scale = reference::check::max_finite_f32(want.iter().map(|x| x.abs()));
     eprintln!("max |rustymetal - torch f64| = {worst:e} (logit scale {scale})");
     assert!(worst < 1e-4 * scale.max(1.0), "logits differ from the f64 reference by {worst}");
 }
@@ -139,8 +139,8 @@ fn f16_file_keeps_the_routing_bias_f32() {
         let rustymetal::nn::FeedForward::Moe(moe) = &m.layers[1].mlp else { panic!("block 1 is sparse") };
         assert_eq!(moe.exp_probs_b.as_ref().unwrap().dtype(), Dtype::F32);
         let got = m.forward(&toks, &mut m.new_cache(), false).unwrap().to_vec().unwrap();
-        let scale = want.iter().fold(0f32, |a, x| a.max(x.abs()));
-        let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let scale = reference::check::max_finite_f32(want.iter().map(|x| x.abs()));
+        let worst = reference::check::max_abs_diff(&got, &want);
         assert!(worst < 3e-2 * scale, "{dev:?}: f16 logits differ from the reference by {worst} (scale {scale})");
     }
 }

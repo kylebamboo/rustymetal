@@ -306,8 +306,8 @@ fn t1_flash_prefill_asym_dk192_dv128_and_wide_d256_d512_match_cpu() -> Result<()
             let oc = Array::try_fast_flash_attention(&qc, &kc, &vc, scale, mask)?.try_astype(Dtype::F32)?.to_vec()?;
 
             assert_eq!(og.len(), oc.len());
-            let max_err = og.iter().zip(&oc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(max_err.is_finite() && max_err < tol, "asym DK=192 DV=128 w={window} {dt:?}: max_err={max_err} >= {tol}");
+            let max_err = reference::check::max_abs_diff(&og, &oc);
+            assert!(max_err < tol, "asym DK=192 DV=128 w={window} {dt:?}: max_err={max_err} >= {tol}");
         }
     }
 
@@ -331,8 +331,8 @@ fn t1_flash_prefill_asym_dk192_dv128_and_wide_d256_d512_match_cpu() -> Result<()
             let vc = Array::from_slice(&vv, &[b, hkv, tk, d], Device::Cpu)?.try_astype(dt)?;
             let oc = Array::try_fast_flash_attention(&qc, &kc, &vc, scale, mask)?.try_astype(Dtype::F32)?.to_vec()?;
 
-            let max_err = og.iter().zip(&oc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(max_err.is_finite() && max_err < tol, "wide D={d} w={window} {dt:?}: max_err={max_err} >= {tol}");
+            let max_err = reference::check::max_abs_diff(&og, &oc);
+            assert!(max_err < tol, "wide D={d} w={window} {dt:?}: max_err={max_err} >= {tol}");
         }
     }
     Ok(())

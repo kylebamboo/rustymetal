@@ -281,7 +281,12 @@ fn weighted_round_trip_is_nearest_grid_point() {
             let wv = dequant_f32(fmt, &p, x.len(), 0, i) as f64;
             let blk = &raw[(i / 256) * fmt.block_bytes()..][..fmt.block_bytes()];
             let (step, a) = grid(fmt, blk, (i % 256) / sub);
-            let best = (0..=qmax).map(|qq| (xv as f64 - (a + step * qq as f64)).abs()).fold(f64::INFINITY, f64::min);
+            let mut best = f64::INFINITY;
+            for qq in 0..=qmax {
+                let d = (xv as f64 - (a + step * qq as f64)).abs();
+                assert!(d.is_finite(), "{fmt:?} element {i}: non-finite grid distance");
+                if d < best { best = d; }
+            }
             let e = (xv as f64 - wv).abs();
             assert!(e <= best + step.abs() * 1e-6 + 1e-30, "{fmt:?} element {i}: |{xv} - {wv}| = {e}, nearest {best}");
             // the weighted error the imatrix path minimises
@@ -330,7 +335,7 @@ fn q8_0_round_trip_bound() {
     let w = dequant(GgufFormat::Q8_0, &q(GgufFormat::Q8_0, &x), x.len());
     let mut worst = 0.0f64;
     for (b, (xb, wb)) in x.chunks(32).zip(w.chunks(32)).enumerate() {
-        let amax = xb.iter().fold(0.0f32, |a, v| a.max(v.abs())) as f64;
+        let amax = crate::check::max_finite_f32(xb.iter().map(|v| v.abs())) as f64;
         let d = amax / 127.0;
         let d16 = f16_to_f32(f32_to_f16(div(amax as f32, 127.0))) as f64;
         let bound = 0.5 * d + 127.0 * (d - d16).abs();
@@ -362,7 +367,12 @@ fn k_quant_round_trip_is_nearest_grid_point() {
             // the grid from two decoded points of the same sub-block: grid(q) = a + step*q
             let blk = &raw[(i / 256) * fmt.block_bytes()..][..fmt.block_bytes()];
             let (step, a) = grid(fmt, blk, (i % 256) / sub);
-            let best = (0..=qmax).map(|qq| (xv as f64 - (a + step * qq as f64)).abs()).fold(f64::INFINITY, f64::min);
+            let mut best = f64::INFINITY;
+            for qq in 0..=qmax {
+                let d = (xv as f64 - (a + step * qq as f64)).abs();
+                assert!(d.is_finite(), "{fmt:?} element {i}: non-finite grid distance");
+                if d < best { best = d; }
+            }
             let e = (xv as f64 - w).abs();
             assert!(e <= best + step.abs() * 1e-6 + 1e-30, "{fmt:?} element {i}: |{xv} - {w}| = {e}, nearest {best}");
             rel = (rel.0 + e * e, rel.1 + (xv as f64).powi(2));
@@ -432,7 +442,12 @@ fn mxfp4_round_trip() {
     for (k, &x) in row.iter().enumerate() {
         let w = dequant_f32(fmt, &p, row.len(), 0, k);
         let d = f32::from_bits(crate::gguf::e8m0_to_f32_half_bits(raw[17 * (k / 32)])) as f64;
-        let best = KVALUES_MXFP4.iter().map(|&q| (q as f64 * d - x as f64).abs()).fold(f64::INFINITY, f64::min);
+        let mut best = f64::INFINITY;
+        for &q in &KVALUES_MXFP4 {
+            let dist = (q as f64 * d - x as f64).abs();
+            assert!(dist.is_finite(), "k {k}: non-finite grid distance");
+            if dist < best { best = dist; }
+        }
         assert_eq!((w as f64 - x as f64).abs(), best, "k {k}");
         num += (w as f64 - x as f64).powi(2);
         den += (x as f64).powi(2);

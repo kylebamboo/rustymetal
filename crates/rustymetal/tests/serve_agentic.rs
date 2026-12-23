@@ -17,7 +17,7 @@ use rustymetal::json::{self, Json};
 use rustymetal::kvcache::KvCacheConfig;
 use rustymetal::serve::{ServeConfig, ShutdownHandle, serve_with_listener};
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Array, Device, Dtype};
+use rustymetal::{Array, Device, Dtype, Error};
 use std::net::TcpListener;
 use std::sync::mpsc;
 
@@ -42,16 +42,17 @@ fn grammar_pda_sign_preserving_mask_fail_closed_and_forced_fast_forward() {
     let trie = VocabByteTrie::build(&tok, &stop_ids, V).unwrap();
 
     // 1. Fail-closed refusal on unsupported JSON Schema keywords
-    for bad_kw in [
-        r#"{"type":"string","pattern":"^[a-z]+$"}"#,
-        r#"{"type":"number","multipleOf":5}"#,
-        r#"{"allOf":[{"type":"object"}]}"#,
-        r#"{"$ref":"https://example.com/schema.json"}"#,
+    for (bad_kw, expected_sub) in [
+        (r#"{"type":"string","pattern":"^[a-z]+$"}"#, "\"pattern\""),
+        (r#"{"type":"number","multipleOf":5}"#, "\"multipleOf\""),
+        (r#"{"allOf":[{"type":"object"}]}"#, "\"allOf\""),
+        (r#"{"$ref":"https://example.com/schema.json"}"#, "$ref"),
     ] {
         let j = json::parse(bad_kw).unwrap();
+        let err = compile_json_schema(&j).unwrap_err();
         assert!(
-            compile_json_schema(&j).is_err(),
-            "expected fail-closed error for {bad_kw}"
+            matches!(err, Error::Unsupported(ref m) if m.contains(expected_sub)),
+            "expected Unsupported naming {expected_sub} for {bad_kw}, got {err:?}"
         );
     }
 
@@ -132,16 +133,36 @@ fn grammar_pda_sign_preserving_mask_fail_closed_and_forced_fast_forward() {
 
     // 5. DoS & fail-closed grammar hardening checks
     let deep_parens = format!("root ::= {}\"a\"{}", "(".repeat(80), ")".repeat(80));
-    assert!(compile_gbnf(&deep_parens).is_err());
-    assert!(compile_gbnf(r#"root ::= ((((("a"{64}){64}){64}){64}){64})"#).is_err());
-    assert!(compile_gbnf("root ::= [^é]").is_err());
+    let err = compile_gbnf(&deep_parens).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m.contains("max depth 64")),
+        "expected InvalidArgument for deep parens, got {err:?}"
+    );
+    let err = compile_gbnf(r#"root ::= ((((("a"{64}){64}){64}){64}){64})"#).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m.contains("exceeds 65536 instructions")),
+        "expected InvalidArgument for PDA op blowup, got {err:?}"
+    );
+    let err = compile_gbnf("root ::= [^é]").unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m.contains("negated non-ASCII")),
+        "expected InvalidArgument for negated non-ASCII char class, got {err:?}"
+    );
     let open_tuple = json::parse(r#"{"type":"array","prefixItems":[{"type":"number"}]}"#).unwrap();
-    assert!(compile_json_schema(&open_tuple).is_err());
+    let err = compile_json_schema(&open_tuple).unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported(ref m) if m.contains("prefixItems")),
+        "expected Unsupported for open-ended prefixItems, got {err:?}"
+    );
     let missing_req = json::parse(
         r#"{"type":"object","required":["id"],"additionalProperties":true}"#,
     )
     .unwrap();
-    assert!(compile_json_schema(&missing_req).is_err());
+    let err = compile_json_schema(&missing_req).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m.contains("required property \"id\"")),
+        "expected InvalidArgument for missing required property, got {err:?}"
+    );
 }
 
 #[test]

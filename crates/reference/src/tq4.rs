@@ -460,7 +460,7 @@ mod tests {
         }
         let y = h64_forward(&x, mask);
         let back = h64_inverse(&y, mask);
-        let max_err = x.iter().zip(back.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_err = crate::check::max_abs_diff(&x, &back);
         assert!(max_err < 1e-5, "max_err={max_err}");
     }
 }

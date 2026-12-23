@@ -34,16 +34,15 @@ fn run(c: &Case, seed: u64) -> Result<()> {
     let z = Array::from_slice(&kv, &[c.b, 1, c.tk, c.dk], Device::Gpu)?.try_astype(c.kv_dt)?;
     let fast = q.try_fast_mla_attention(&z, c.dv, scale, c.offset, c.causal)?.try_astype(Dtype::F32)?.to_vec()?;
     let exact = q.try_mla_attention(&z, c.dv, scale, c.offset, c.causal)?.try_astype(Dtype::F32)?.to_vec()?;
-    assert_eq!(fast.len(), exact.len());
-    let mut max_d = 0.0f32;
-    for (&a, &e) in fast.iter().zip(exact.iter()) {
-        assert!(a.is_finite(), "non-finite fast output {a}");
-        max_d = max_d.max((a - e).abs());
-    }
-    assert!(
-        max_d <= c.tol * (c.kv_amp / KV).max(1.0),
-        "fast vs exact b={} h={} tk={} dk={} dv={} offset={} causal={} {:?}/{:?}: max_d={max_d} > {}",
-        c.b, c.h, c.tk, c.dk, c.dv, c.offset, c.causal, c.q_dt, c.kv_dt, c.tol
+    assert_eq!(fast.len(), c.b * c.h * c.dv);
+    reference::check::assert_max_diff_le(
+        &fast,
+        &exact,
+        c.tol * (c.kv_amp / KV).max(1.0),
+        &format!(
+            "fast vs exact b={} h={} tk={} dk={} dv={} offset={} causal={} {:?}/{:?}",
+            c.b, c.h, c.tk, c.dk, c.dv, c.offset, c.causal, c.q_dt, c.kv_dt
+        ),
     );
     Ok(())
 }

@@ -102,10 +102,8 @@ fn t1_moe_q4k_qmv_act_parity_bias_qnan_split_views_and_fallbacks() {
                 assert_eq!(prof_count(&prof, "t1_moe_gguf_q4k_qmv"), 1, "expected q4k_qmv ({n},{k}) {dt:?}");
                 assert_eq!(got_bits, x_in.try_fast_gather_gguf_matmul(&idx, &gw).unwrap().to_bits().unwrap());
                 let got = got_arr.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-                let scale = want.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-3);
-                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                    assert!((a - b).abs() <= tol_qmv * scale, "qmv ({n},{k}) {dt:?} [{i}]: {a} vs {b}");
-                }
+                let scale = reference::check::max_finite_f32(want.iter().map(|v| v.abs())).max(1e-3);
+                reference::check::assert_max_diff_le(&got, &want, tol_qmv * scale, &format!("qmv ({n},{k}) {dt:?}"));
             }
 
             for is_geglu in [false, true] {
@@ -133,10 +131,8 @@ fn t1_moe_q4k_qmv_act_parity_bias_qnan_split_views_and_fallbacks() {
                 let prof = kernel_profile();
                 set_kernel_profile(false);
                 assert_eq!(prof_count(&prof, "t1_moe_gguf_q4k_act"), 1, "expected q4k_act geglu={is_geglu}");
-                let scale = want.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-3);
-                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                    assert!((a - b).abs() <= tol_act * scale, "act geglu={is_geglu} ({n},{k}) {dt:?} [{i}]: {a} vs {b}");
-                }
+                let scale = reference::check::max_finite_f32(want.iter().map(|v| v.abs())).max(1e-3);
+                reference::check::assert_max_diff_le(&got, &want, tol_act * scale, &format!("act geglu={is_geglu} ({n},{k}) {dt:?}"));
             }
         }
     }

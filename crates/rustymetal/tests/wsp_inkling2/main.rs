@@ -52,7 +52,7 @@ pub(crate) fn encode_tensor_bytes(vals: &[f32], ty: GgmlType) -> Vec<u8> {
         GgmlType::Q8_0 => {
             let mut out = Vec::with_capacity((vals.len() / 32) * 34);
             for block in vals.as_chunks::<32>().0 {
-                let amax = block.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                let amax = reference::check::max_finite_f32(block.iter().map(|&v| v.abs()));
                 let d = amax / 127.0;
                 let id = if d != 0.0 { 1.0 / d } else { 0.0 };
                 let d_f16 = reference::dtype::Dtype::F16.store(d) as u16;

@@ -538,24 +538,17 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
     // Multi-op `replay_edits_json` atomicity: `ops[0]` is a valid destructive `scale = 0.0`, while
     // `ops[1]` fails either target precheck (`layer: 99`) or mid-apply column bounds (`cols: [9999]`).
     let mut m_atom = LlamaModel::load(&clean_src, Device::Cpu).unwrap();
-    let atom_before = m_atom
-        .logits_from_hidden(&m_atom.hidden_states(&g4st::TOKENS).unwrap())
-        .unwrap()
-        .to_bits()
-        .unwrap();
-    for bad_second_op in [
-        r#"{"op_kind":"scale_columns","layer":99,"target_kind":"dense_mlp","gguf_tensor_name":"blk.99.ffn_down.weight","cols":[0],"scale_bits":0}"#,
-        r#"{"op_kind":"scale_columns","layer":0,"target_kind":"dense_mlp","gguf_tensor_name":"blk.0.ffn_down.weight","cols":[9999],"scale_bits":0}"#,
+    let atom_before = m_atom.logits_from_hidden(&m_atom.hidden_states(&g4st::TOKENS).unwrap()).unwrap().to_bits().unwrap();
+    for (bad_second_op, expected_sub) in [
+        (r#"{"op_kind":"scale_columns","layer":99,"target_kind":"dense_mlp","gguf_tensor_name":"blk.99.ffn_down.weight","cols":[0],"scale_bits":0}"#, "target blk.99.ffn_down.weight not found in model"),
+        (r#"{"op_kind":"scale_columns","layer":0,"target_kind":"dense_mlp","gguf_tensor_name":"blk.0.ffn_down.weight","cols":[9999],"scale_bits":0}"#, "column 9999 out of range"),
     ] {
         let two_op_json = format!(
             r#"{{"schema_version":2,"ops":[{{"op_kind":"scale_columns","layer":0,"target_kind":"dense_mlp","gguf_tensor_name":"blk.0.ffn_down.weight","cols":[0,1,2],"scale_bits":0}},{bad_second_op}]}}"#
         );
-        assert!(replay_edits_json(&mut m_atom, Some(&clean_src), &two_op_json).is_err());
-        let atom_after = m_atom
-            .logits_from_hidden(&m_atom.hidden_states(&g4st::TOKENS).unwrap())
-            .unwrap()
-            .to_bits()
-            .unwrap();
+        let Err(err) = replay_edits_json(&mut m_atom, Some(&clean_src), &two_op_json) else { panic!("expected InvalidArgument containing {expected_sub:?}, got Ok") };
+        assert!(matches!(err, Error::InvalidArgument(ref m) if m.contains(expected_sub)), "expected InvalidArgument containing {expected_sub:?}, got {err:?}");
+        let atom_after = m_atom.logits_from_hidden(&m_atom.hidden_states(&g4st::TOKENS).unwrap()).unwrap().to_bits().unwrap();
         assert_eq!(atom_after, atom_before, "failed multi-op replay_edits_json mutated model");
     }
 }

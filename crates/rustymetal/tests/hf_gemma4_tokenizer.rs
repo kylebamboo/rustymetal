@@ -6,7 +6,6 @@ use rustymetal::Error;
 use rustymetal::dpo::chat::{ChatDelimiters, parse_lora_jsonl};
 use rustymetal::json::{self, Json};
 use rustymetal::tokenizer::Tokenizer;
-use std::path::Path;
 
 fn build_synthetic_gemma4_json(
     pre_tokenizer_json: &str,
@@ -594,12 +593,13 @@ fn hf_gemma4_from_file_loads_chat_meta_and_post_processor() {
 }
 
 #[test]
+#[ignore = "requires local HF model dir"]
 fn hf_gemma4_disk_smoke_if_present() {
-    let path = Path::new("/Users/kylebamboo/models/hf/gemma-4-26B-A4B-it/tokenizer.json");
-    if !path.exists() {
-        return;
-    }
-    let tok = Tokenizer::from_file(path).unwrap();
+    let base = std::env::var("RMX_HF_MODELS_DIR")
+        .expect("RMX_HF_MODELS_DIR must be set to run this ignored test");
+    let path = std::path::PathBuf::from(base).join("gemma-4-26B-A4B-it/tokenizer.json");
+    assert!(path.exists(), "missing local HF Gemma 4 tokenizer fixture at {}", path.display());
+    let tok = Tokenizer::from_file(&path).unwrap();
     assert_eq!(tok.vocab_size(), 262_144);
     assert_eq!(tok.chat_meta().bos_token.as_deref(), Some("<bos>"));
     assert_eq!(tok.chat_meta().eos_token.as_deref(), Some("<eos>"));

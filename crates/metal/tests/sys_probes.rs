@@ -54,9 +54,10 @@ fn peer_memory_hogs_excludes_self_and_is_sorted() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn device_current_allocated_size_grows_with_a_live_buffer() {
-    let Ok(dev) = Device::system_default() else { return };
+    let dev = Device::system_default().expect("macOS host must expose a Metal device");
     let before = dev.current_allocated_size();
     let buf = dev.new_buffer(16 << 20, ResourceOptions::SHARED).unwrap();
     let during = dev.current_allocated_size();

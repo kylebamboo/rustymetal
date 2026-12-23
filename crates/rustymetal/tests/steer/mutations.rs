@@ -174,7 +174,11 @@ fn load_model_and_tok(path: &str, dev: Device) -> (Tokenizer, LlamaModel) {
 }
 
 fn log_probs_f64(lg: &[f32]) -> Vec<f64> {
-    let mx = lg.iter().copied().fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
+    let mut mx = f64::NEG_INFINITY;
+    for &b in lg {
+        assert!(b.is_finite(), "non-finite logit {b}");
+        if f64::from(b) > mx { mx = f64::from(b); }
+    }
     let lse = mx + lg.iter().map(|&x| (f64::from(x) - mx).exp()).sum::<f64>().ln();
     lg.iter().map(|&x| f64::from(x) - lse).collect()
 }

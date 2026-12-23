@@ -30,7 +30,7 @@ fn write_gguf(path: &Path, md: Vec<(&str, Value)>, t: &Tensors, names: &[(String
 fn max_diff(a: &EncoderModel, b: &EncoderModel, toks: &[u32]) -> f32 {
     let (x, y) = (a.forward(toks).unwrap().to_vec().unwrap(), b.forward(toks).unwrap().to_vec().unwrap());
     assert_eq!(x.len(), y.len());
-    x.iter().zip(&y).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max)
+    reference::check::max_abs_diff(&x, &y)
 }
 
 /// `attn_rel_b` is `{n_head, n_buckets}` in GGUF = HF `[buckets, heads]`; with heads == buckets

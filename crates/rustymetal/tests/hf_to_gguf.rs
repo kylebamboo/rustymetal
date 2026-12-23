@@ -417,8 +417,8 @@ fn llama31_gguf_loads_with_rope_freqs() {
         let hf = run(&d);
         d.config.rope_scaling = rustymetal::rope::Scaling::FreqDivisors { divisors: divisors.clone() };
         assert!(same_bits(&run(&d), &lg), "{dev:?}: GGUF logits differ from the directory's with the same divisors");
-        let maxa = hf.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
-        let maxd = hf.iter().zip(&lg).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        let maxa = reference::check::max_finite_f32(hf.iter().map(|x| x.abs()));
+        let maxd = reference::check::max_abs_diff(&hf, &lg);
         assert!(maxd <= 1e-4 * maxa, "{dev:?}: max |diff| {maxd} vs llama3 scaling (max |logit| {maxa})");
         gguf_logits.push(lg);
     }

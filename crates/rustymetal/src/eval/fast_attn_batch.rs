@@ -196,10 +196,8 @@ mod tests {
             .unwrap();
             let got0 = b1.try_slice(1, 0, 1).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
             let ref0 = s0.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-            let scale = ref0.iter().fold(0.0f32, |a, x| a.max(x.abs())).max(1e-3);
-            for (i, (a, b)) in got0.iter().zip(&ref0).enumerate() {
-                assert!((a - b).abs() <= 2e-2 * scale, "batch vs single d=512 tk={tk} [{i}]: {a} vs {b}");
-            }
+            let scale = reference::check::max_finite_f32(ref0.iter().map(|x| x.abs())).max(1e-3);
+            reference::check::assert_max_diff_le(&got0, &ref0, 2e-2 * scale, &format!("batch vs single d=512 tk={tk}"));
         }
 
         // Empty visible range (`k_start == k_end`) under `splits == 1` direct-write emits canonical qNaN

@@ -394,6 +394,7 @@ fn serve_default_on_jinja_pre_deserializes_tool_arguments_and_supports_opt_out()
 }
 
 #[test]
+#[ignore = "requires local models"]
 fn real_local_gguf_chat_templates_render_and_tokenize_cleanly_when_present() {
     let candidates: &[(&str, bool)] = &[
         (
@@ -461,10 +462,12 @@ fn real_local_gguf_chat_templates_render_and_tokenize_cleanly_when_present() {
     let raw_msgs = parse_messages(&req).unwrap();
     let (tool_defs, tool_choice) = parse_tools_and_choice(&req).unwrap();
 
+    let mut checked = 0usize;
     for &(path_str, is_qwen4) in candidates {
         let Some(p) = common::local_model(path_str) else {
             continue;
         };
+        checked += 1;
         let g = Gguf::open(&p, Device::Cpu).unwrap();
         let tok = Tokenizer::from_gguf(&g).unwrap();
         assert!(tok.chat_template().is_some(), "missing chat_template in {path_str}");
@@ -560,6 +563,7 @@ fn real_local_gguf_chat_templates_render_and_tokenize_cleanly_when_present() {
         let Some(p) = common::local_model(hf_tok) else {
             continue;
         };
+        checked += 1;
         let tok = Tokenizer::from_file(&p).unwrap();
         assert!(tok.chat_template().is_some(), "missing HF chat_template in {hf_tok}");
         let cfg = ChatRenderConfig::build(&tok, false, true, None, None).unwrap();
@@ -569,6 +573,7 @@ fn real_local_gguf_chat_templates_render_and_tokenize_cleanly_when_present() {
             .unwrap();
         assert!(enc.tokens.len() > 20);
     }
+    assert!(checked > 0, "no local model fixtures found under RUSTYMETAL_MODELS_DIR / ~/models");
 }
 
 #[test]

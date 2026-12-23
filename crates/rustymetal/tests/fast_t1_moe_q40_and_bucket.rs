@@ -456,10 +456,8 @@ fn t1_gguf_q40_large_n_schedule_zero_ulp_vs_nr2_sg2_and_qmv_add() {
         // Non-cancellation parity vs T2 Exact on prefix with +-1000.0 activation outliers
         let exact_s = x.try_gguf_matmul(&w_small).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
         let got_s = y_s.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-        let scale = exact_s.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1.0);
-        for (i, (&a, &b)) in got_s.iter().zip(&exact_s).enumerate() {
-            assert!((a - b).abs() <= tol * scale, "massive-act {dt:?}[{i}]: {a} vs {b} (scale {scale})");
-        }
+        let scale = reference::check::max_finite_f32(exact_s.iter().map(|v| v.abs())).max(1.0);
+        reference::check::assert_max_diff_le(&got_s, &exact_s, tol * scale, &format!("massive-act {dt:?} (scale {scale})"));
     }
 
     // Direct 0-ULP verification of `(4, 4)` variant vs `(2, 2)` on odd tail N = 37, K = 96.

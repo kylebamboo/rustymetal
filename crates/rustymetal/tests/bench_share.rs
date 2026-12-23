@@ -305,6 +305,29 @@ fn pii_self_check_blocks_paths_domains_and_ips() {
             "vector={bad:?}"
         );
     }
+
+    // Verify every scanned string field across the submission (all 15 top-level fields + eval.gates[0].*)
+    type FieldSetter = fn(&mut LbSubmission, &str);
+    let field_setters: [(&str, FieldSetter); 18] = [
+        ("schema_version", |s, v| s.schema_version = v.into()), ("provenance_tier", |s, v| s.provenance_tier = v.into()),
+        ("hardware.chip", |s, v| s.hardware.chip = v.into()), ("hardware.model_id", |s, v| s.hardware.model_id = v.into()),
+        ("hardware.macos_version", |s, v| s.hardware.macos_version = v.into()),
+        ("engine.rustymetal_version", |s, v| s.engine.rustymetal_version = v.into()),
+        ("engine.git_sha", |s, v| s.engine.git_sha = v.into()), ("engine.exec_mode", |s, v| s.engine.exec_mode = v.into()),
+        ("engine.kv_quant", |s, v| s.engine.kv_quant = v.into()), ("engine.spec_mode", |s, v| s.engine.spec_mode = v.into()),
+        ("model.model_name", |s, v| s.model.model_name = v.into()), ("model.model_family", |s, v| s.model.model_family = v.into()),
+        ("model.quant", |s, v| s.model.quant = v.into()), ("model.format", |s, v| s.model.format = v.into()),
+        ("eval.suite_version", |s, v| s.eval_suite_version = v.into()),
+        ("eval.gates[0].gate_id", |s, v| s.eval_gates[0].gate_id = v.into()),
+        ("eval.gates[0].suite_version", |s, v| s.eval_gates[0].suite_version = v.into()),
+        ("eval.gates[0].output_sha256", |s, v| s.eval_gates[0].output_sha256 = v.into()),
+    ];
+    for (field, set_field) in field_setters {
+        let mut sub = make_valid_submission();
+        set_field(&mut sub, "/Users/alice/leak");
+        let err = bench_share::check_submission_pii(&sub).unwrap_err();
+        assert_eq!(err, format!("bench: refused to share: PII rule \"path_or_user_char\" matched field \"{field}\""), "field={field}");
+    }
 }
 
 #[test]
@@ -321,8 +344,13 @@ fn non_tty_without_yes_refuses_and_share_allowlist_enforced() {
     assert!(args.contains(&"POST".to_string()));
     assert!(args.contains(&DEFAULT_SHARE_URL.to_string()));
 
-    let bad = bench_share::build_share_curl_args("https://evil.example/api/v1/leaderboard");
-    assert!(matches!(bad, Err(ShareError::Usage(_))));
+    for bad_url in [
+        "https://evil.example/api/v1/leaderboard", "http://rustymetal.org/api/v1/leaderboard",
+        "https://rustymetal.org@evil.example/api/v1/leaderboard", "https://rustymetal.org.evil.example/api/v1/leaderboard",
+    ] {
+        let bad = bench_share::build_share_curl_args(bad_url);
+        assert!(matches!(bad, Err(ShareError::Usage(_))), "expected ShareError::Usage refusal for {bad_url:?}, got {bad:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------

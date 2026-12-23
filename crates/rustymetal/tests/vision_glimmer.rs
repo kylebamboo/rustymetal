@@ -53,7 +53,7 @@ fn q80t(name: &str, dims: &[usize], v: &[f32]) -> T {
     let mut data = Vec::new();
     let mut vals = Vec::new();
     for b in v.chunks(32) {
-        let d = b.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
+        let d = reference::check::max_finite_f32(b.iter().map(|x| x.abs())) / 127.0;
         let dbits = RDtype::F16.store(d) as u16;
         let dq = RDtype::F16.load(dbits as u32);
         data.extend_from_slice(&dbits.to_le_bytes());
@@ -288,7 +288,11 @@ fn naive(w: &W, d: &Dims, planar: &[f32], iw: usize, ih: usize, m: Mutation) -> 
             for t in 0..n {
                 let vis: Vec<usize> = (0..n).filter(|&s| global || window(s) == window(t)).collect();
                 let sc: Vec<f64> = vis.iter().map(|&s| (0..hd).map(|i| qh[t][i] * kh[s][i]).sum::<f64>() / (hd as f64).sqrt()).collect();
-                let mx = sc.iter().fold(f64::MIN, |a, &b| a.max(b));
+                let mut mx = f64::NEG_INFINITY;
+                for &v in &sc {
+                    assert!(v.is_finite(), "non-finite attention score {v}");
+                    if v > mx { mx = v; }
+                }
                 let ex: Vec<f64> = sc.iter().map(|s| (s - mx).exp()).collect();
                 let z: f64 = ex.iter().sum();
                 for (o, &s) in vis.iter().enumerate() {

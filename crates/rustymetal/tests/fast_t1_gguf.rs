@@ -276,7 +276,10 @@ fn il_decode_kernels(fmt: GgufFormat) {
         let xv: Vec<f32> = (0..2 * k).map(|_| r.uniform(-1.0, 1.0)).collect();
         let wd = w.try_dequantize(Dtype::F32).unwrap().to_vec().unwrap();
         // the largest sum |w||x| over the gate and up rows: the scale of the matvec rounding error
-        let mag = wd.chunks(k).map(|row| row.iter().zip(&xv).map(|(a, b)| (a * b).abs()).sum::<f32>()).fold(1e-3f32, f32::max);
+        let mag = reference::check::max_finite_f32(
+            wd.chunks(k).map(|row| row.iter().zip(&xv).map(|(a, b)| (a * b).abs()).sum::<f32>()),
+        )
+        .max(1e-3);
         // the fused kernel on an odd-row slice of [gate; up] (shape [2 * (n - 1), k], gate = rows 1..n)
         let sl = w.try_slice_rows(1, 2 * n - 1).unwrap();
         let x = Array::from_slice(&xv[..k], &[1, k], Device::Gpu).unwrap();
@@ -284,8 +287,8 @@ fn il_decode_kernels(fmt: GgufFormat) {
         let m = n - 1;
         let want = Array::try_swiglu(&gu.try_slice(-1, 0, m).unwrap(), &gu.try_slice(-1, m, 2 * m).unwrap()).unwrap().to_vec().unwrap();
         let got = x.try_fast_gguf_act(&sl, false).unwrap().to_vec().unwrap();
-        let scale = want.iter().fold(1e-3f32, |a, v| a.max(v.abs()));
-        assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() <= 1e-4 * scale), "{fmt:?} sliced act n {n} k {k}");
+        let scale = reference::check::max_finite_f32(want.iter().map(|v| v.abs())).max(1e-3);
+        reference::check::assert_max_diff_le(&got, &want, 1e-4 * scale, &format!("{fmt:?} sliced act n {n} k {k}"));
         for dt in [Dtype::F32, Dtype::BF16] {
             for (rows, geglu) in [(1usize, false), (1, true), (2, false)] {
                 let x = Array::from_slice(&xv[..rows * k], &[rows, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
@@ -293,11 +296,14 @@ fn il_decode_kernels(fmt: GgufFormat) {
                 let (g, u) = (gu.try_slice(-1, 0, n).unwrap(), gu.try_slice(-1, n, 2 * n).unwrap());
                 let want = if geglu { rustymetal::gemma4::geglu(&g, &u).unwrap() } else { Array::try_swiglu(&g, &u).unwrap() }.to_vec().unwrap();
                 let got = x.try_fast_gguf_act(&w, geglu).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-                let scale = want.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(mag * mag * 1e-3).max(1e-3);
+                let scale = reference::check::max_finite_f32(want.iter().map(|v| v.abs())).max(mag * mag * 1e-3).max(1e-3);
                 let tol = if dt == Dtype::F32 { 1e-4 } else { 3e-2 };
-                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                    assert!((a - b).abs() <= tol * scale, "{fmt:?} act n {n} k {k} {dt:?} rows {rows} geglu {geglu} [{i}]: {a} vs {b}");
-                }
+                reference::check::assert_max_diff_le(
+                    &got,
+                    &want,
+                    tol * scale,
+                    &format!("{fmt:?} act n {n} k {k} {dt:?} rows {rows} geglu {geglu}"),
+                );
             }
         }
     }
@@ -447,7 +453,7 @@ fn t1_k_quants_decode_do_not_cancel_on_a_massive_activation() {
             .to_vec()
             .unwrap();
         let got_act = x2.try_fast_gguf_act(&w, false).unwrap().to_vec().unwrap();
-        let act_scale = want_act.iter().fold(1e-3f32, |a, v| a.max(v.abs()));
+        let act_scale = reference::check::max_finite_f32(want_act.iter().map(|v| v.abs())).max(1e-3);
         for (i, (g, w_)) in got_act.iter().zip(&want_act).enumerate() {
             let lim = if fmt == GgufFormat::Q4K {
                 let mg_g = q4k_row_mg_sum(&raw[i * row_bytes..(i + 1) * row_bytes], &xv);

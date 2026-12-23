@@ -78,7 +78,10 @@ fn t1_flash_attention_simdgroup_matrix_matches_exact_across_dims_masks_and_gqa()
         },
         &[q, k, v],
     );
-    assert!(err.is_err(), "FastFlashAttention must reject autodiff");
+    assert!(
+        matches!(err, Err(rustymetal::Error::Unsupported(ref m)) if m.contains("ExecMode::Exact")),
+        "FastFlashAttention must reject autodiff with Unsupported, got {err:?}"
+    );
 }
 
 #[test]
@@ -232,7 +235,10 @@ fn t1_qsa_attention_simdgroup_matrix_matches_exact() {
         },
         &[q, k, v],
     );
-    assert!(err.is_err(), "FastQsaAttention must reject autodiff");
+    assert!(
+        matches!(err, Err(rustymetal::Error::Unsupported(ref m)) if m.contains("ExecMode::Exact")),
+        "FastQsaAttention must reject autodiff with Unsupported, got {err:?}"
+    );
 }
 
 #[test]
@@ -298,7 +304,10 @@ fn t1_rel_sink_attention_simdgroup_matrix_matches_exact() {
         },
         &[q, k, v],
     );
-    assert!(err.is_err(), "FastRelSinkAttention must reject autodiff");
+    assert!(
+        matches!(err, Err(rustymetal::Error::Unsupported(ref m)) if m.contains("ExecMode::Exact")),
+        "FastRelSinkAttention must reject autodiff with Unsupported, got {err:?}"
+    );
 }
 
 /// `Array::try_fast_flash_decode_gated`: the attention gate `R(R(o) * R(sigmoid(g)))` of one query row, folded into the decode
@@ -350,7 +359,11 @@ fn t1_gated_decode_attention_folds_the_gate_and_every_fallback_applies_it() {
     let q = Array::from_slice(&[0.5f32; 64], &[1, 1, 1, 64], Device::Gpu).unwrap();
     let kv = Array::from_slice(&[0.5f32; 64], &[1, 1, 1, 64], Device::Gpu).unwrap();
     let bad_gate = Array::from_slice(&[0.0f32; 32], &[1, 1, 32], Device::Gpu).unwrap();
-    assert!(Array::try_fast_flash_decode_gated(&q, &kv, &kv, &bad_gate, 0.125, AttnMask::None).is_err(), "gate shape");
+    let gate_err = Array::try_fast_flash_decode_gated(&q, &kv, &kv, &bad_gate, 0.125, AttnMask::None);
+    assert!(
+        matches!(gate_err, Err(rustymetal::Error::InvalidArgument(ref m)) if m.contains("gated decode attention")),
+        "expected InvalidArgument for mismatched gate shape, got {gate_err:?}"
+    );
 }
 
 /// Q / K / V views the vec4 tile loads cannot address take the scalar staging path of the prefill kernels

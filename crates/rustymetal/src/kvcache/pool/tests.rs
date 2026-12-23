@@ -221,7 +221,7 @@ fn paged_tq4_gather_layer_unrotated_and_dtype_guards() -> Result<()> {
             // Confirm gathered values are close to original unrotated K/V (not rotated space).
             let gk1_f = gk1.try_astype(Dtype::F32)?.to_vec()?;
             let k_f = k.try_astype(Dtype::F32)?.to_vec()?;
-            let max_diff = gk1_f.iter().zip(&k_f).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_diff = reference::check::max_abs_diff(&gk1_f, &k_f);
             assert!(max_diff < 0.25, "Tq4 gather_layer K not unrotated: max_diff={max_diff}");
         } else {
             assert_eq!(gk1.to_bits()?, want_k0.to_bits()?, "TqK8V4 interior gather K mismatch");

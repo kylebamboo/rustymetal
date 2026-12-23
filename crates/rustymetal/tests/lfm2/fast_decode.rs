@@ -74,7 +74,11 @@ fn cache_roots<'a>(
 
 fn kl_divergence_logits(p_logits: &[f32], q_logits: &[f32]) -> f64 {
     let log_probs = |v: &[f32]| -> Vec<f64> {
-        let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let mut m = f64::NEG_INFINITY;
+        for &x in v {
+            assert!(x.is_finite(), "non-finite logit {x}");
+            if f64::from(x) > m { m = f64::from(x); }
+        }
         let z: f64 = v.iter().map(|&x| ((x as f64) - m).exp()).sum();
         let lse = m + z.ln();
         v.iter().map(|&x| (x as f64) - lse).collect()

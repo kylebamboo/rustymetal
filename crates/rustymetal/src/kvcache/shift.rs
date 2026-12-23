@@ -166,7 +166,7 @@ mod tests {
                 let (c2, s2) = crate::rope::scaled_tables(p1, n, dims, 10000.0, &scaling, 0, dev).unwrap();
                 let want = k.try_rope(&c2, &s2, false).unwrap();
                 let (a, b) = (shifted.to_vec().unwrap(), want.to_vec().unwrap());
-                let err = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                let err = reference::check::max_abs_diff(&a, &b);
                 assert!(err < 2e-5, "dims {dims} p0 {p0} delta {delta}: max |err| {err}");
                 // the pass-through features beyond `dims` are untouched
                 for (i, (x, y)) in a.iter().zip(&b).enumerate() {

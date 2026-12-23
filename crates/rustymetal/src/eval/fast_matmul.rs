@@ -237,6 +237,20 @@ pub(crate) fn decode_matvec_mr(p: &MatmulParams, in_dt: crate::Dtype, out_dt: cr
     Some(if p.m <= 4 { "m4" } else { "m8" })
 }
 
+/// Profile label for `Prim::FastMatmul`: distinguishes `t1_dense_mv_nc` / `t1_dense_mv_kc`
+/// single-row decode matvecs from tiled `t1_dense_mm` (and T2 fallback).
+pub(crate) fn label(inputs: &[Array], out_dt: crate::Dtype) -> &'static str {
+    if let Ok(p) = matmul_params(&inputs[0], &inputs[1])
+        && let Some((kind, _)) = decode_matvec(&p, inputs[0].dtype(), inputs[1].dtype(), out_dt)
+    {
+        return match kind {
+            DecodeMvKind::Nc => "t1_dense_mv_nc",
+            DecodeMvKind::Kc => "t1_dense_mv_kc",
+        };
+    }
+    "t1_dense_mm"
+}
+
 /// Encode `Prim::FastMatmul` on GPU: uses `t1_dense_mv_*` for `M == 1` decode, `t1_dense_mv_kc_{m4,m8}_*`
 /// for K-contiguous `M in 2..=8` (yielding to Split-K on ultra-narrow `N` + large `K`), and
 /// `t1_dense_mm{64,32,16}_*` (`simdgroup_matrix` 8x8) when hardware supports `Apple7+` and `M >= 8`,
