@@ -40,11 +40,10 @@ pub fn parse(args: &[String]) -> ProbeDepthArgs {
                 std::process::exit(0);
             }
             "--model" => model = Some(PathBuf::from(next_val(&mut it, "--model"))),
-            "--ple" => {
-                let _ = next_val(&mut it, "--ple");
-            }
-            "--offload" => {
-                let _ = next_val(&mut it, "--offload");
+            "--ple" | "--offload" => {
+                die_usage(&format!(
+                    "{arg} is not supported yet; Slice 3 (wsp-qwen4-and-expert-lora) is required"
+                ));
             }
             "--spans" => spans = Some(PathBuf::from(next_val(&mut it, "--spans"))),
             "--layers" => {

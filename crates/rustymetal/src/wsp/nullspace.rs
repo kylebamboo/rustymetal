@@ -3,6 +3,8 @@
 //! (`docs/FP_CONTRACT_WSP.md` §12.2).
 
 use super::low_rank::{MAX_LOW_RANK, decode_f64_hex_array};
+use super::ops::{PullbackKind, effective_dir_f64};
+use super::session::{TensorTarget, WeightEditSession};
 use crate::json::{self, Json};
 use crate::nn::LlamaModel;
 use crate::{Error, Result};
@@ -68,6 +70,36 @@ pub fn check_predown_axiom_supported(model: &LlamaModel) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Project residual-space `d_raw` through `session`'s two-pass MGS (`project_candidate`) for
+/// `(layer, target)` and apply the target's linear pullback (`effective_dir_f64`) **exactly once**.
+///
+/// Returns `(d_res_unit, u_eff)` where `d_res_unit` lives in residual coordinates (for column
+/// localization and `session.commit_direction`) and `u_eff` lives in pre-post-norm weight-output
+/// coordinates (for forming Regime-1 `AddLowRank` / `AddExpertLowRank` factors `U = u_eff`,
+/// `V_{raw,C} = -α (u_effᵀ W[:, C])ᵀ`).
+pub fn regime1_pullback_dir_t0(
+    model: &LlamaModel,
+    session: &WeightEditSession,
+    layer: usize,
+    target: TensorTarget,
+    d_raw: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let d_res_unit = session.project_candidate(layer, target, d_raw)?;
+    let pb = match target {
+        TensorTarget::AttnOut => PullbackKind::AttnOut,
+        TensorTarget::SharedDown => PullbackKind::DenseMlp,
+        TensorTarget::ExpertDown(_) => {
+            if model.gemma4.is_some() {
+                PullbackKind::Gemma4MoeDown
+            } else {
+                PullbackKind::StandardMoeDown
+            }
+        }
+    };
+    let u_eff = effective_dir_f64(model, layer, pb, &d_res_unit)?;
+    Ok((d_res_unit, u_eff))
 }
 
 fn map_chol_err(err: CholeskyError) -> Error {

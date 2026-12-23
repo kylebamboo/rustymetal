@@ -156,6 +156,19 @@ fn moe_gram_t0_determinism_sigmoid_pre_input_and_zero_fire() {
         }
     }
     assert_ne!(tile_bits(&g_sig[0]), tile_bits(&g_std[0]));
+
+    // Case C: non-finite activation MUST abort even when router weight is 0.0.
+    let mut g_nf = vec![PackedTileCholesky::new_zeroed(d_ff_exp)];
+    let mut act_nf = vec![0.5_f32; d_ff_exp];
+    act_nf[2] = f32::NAN;
+    let nf_err = crate::err_msg(
+        accumulate_moe_gram_t0(&mut g_nf, &[0], &[0.0_f32], &act_nf, 1, 1, d_ff_exp, false, 3)
+            .unwrap_err(),
+    );
+    assert_eq!(
+        nf_err,
+        "wsp build-cov: non-finite value (NaN) in moe_expert_act at layer 3 target moe_down; aborting without writing cache"
+    );
 }
 
 #[test]

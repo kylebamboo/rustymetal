@@ -185,12 +185,13 @@ pub fn run(args: &BuildCovArgs) -> Result<()> {
         &cfg,
     )?;
     println!(
-        "{} (entries={}, tokens={}, layer_chunk={}, strip_rows={})",
+        "{} (entries={}, tokens={}, layer_chunk={}, strip_rows={}, corpus_sha256={})",
         args.save_cov.display(),
         rep.header.entries.len(),
         rep.header.token_count,
         rep.effective_layer_chunk,
-        rep.strip_rows
+        rep.strip_rows,
+        rep.header.corpus_sha256
     );
     Ok(())
 }

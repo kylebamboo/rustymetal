@@ -293,11 +293,17 @@ impl LlamaModel {
         self.head_post().apply(&raw)
     }
 
-    /// Exact-tier final norm and output projection of hidden rows `[N, hidden]` -> `[N, vocab]`,
-    /// always using `MatmulImpl::Exact` regardless of `self.exec_mode` and chunked at `<= 128`
-    /// rows so large `[T, V]` logit buffers never spike RAM (`docs/FP_CONTRACT_WSP.md` §12.4).
-    pub fn exact_logits_from_hidden(&self, x: &Array) -> Result<Array> {
-        const MAX_LOGIT_CHUNK_ROWS: usize = 128;
+    /// Maximum rows materialized in one `[chunk, vocab]` Exact logit-lens chunk (`<= 128`).
+    pub const MAX_EXACT_LOGIT_CHUNK_ROWS: usize = 128;
+
+    /// Project hidden rows `[N, hidden]` -> `[chunk, vocab]` in `<= 128`-row Exact-tier chunks,
+    /// passing each evaluated chunk `(row_start, chunk_logits)` to `f` and dropping it before
+    /// projecting the next so peak logit memory stays `O(128 * vocab)` rather than `O(N * vocab)`
+    /// (`docs/FP_CONTRACT_WSP.md` §12.4).
+    pub fn for_each_exact_logits_chunk<F>(&self, x: &Array, mut f: F) -> Result<()>
+    where
+        F: FnMut(usize, Array) -> Result<()>,
+    {
         let &[n_rows, _] = x.shape() else {
             return Err(Error::InvalidArgument(format!(
                 "exact_logits_from_hidden expects [N, hidden], got {:?}",
@@ -314,18 +320,45 @@ impl LlamaModel {
             let raw = self.head_linear().forward_with(&h, crate::MatmulImpl::Exact)?;
             self.head_post().apply(&raw)
         };
-        if n_rows <= MAX_LOGIT_CHUNK_ROWS {
-            return eval_chunk(x);
-        }
-        let mut parts = Vec::with_capacity(n_rows.div_ceil(MAX_LOGIT_CHUNK_ROWS));
         let mut r0 = 0usize;
         while r0 < n_rows {
-            let r1 = (r0 + MAX_LOGIT_CHUNK_ROWS).min(n_rows);
-            let sub = x.try_slice(0, r0, r1)?.try_contiguous()?;
+            let r1 = (r0 + Self::MAX_EXACT_LOGIT_CHUNK_ROWS).min(n_rows);
+            let sub = if r0 == 0 && r1 == n_rows {
+                x.clone()
+            } else {
+                x.try_slice(0, r0, r1)?.try_contiguous()?
+            };
             let out = eval_chunk(&sub)?;
             crate::eval(&[&out])?;
-            parts.push(out);
+            f(r0, out)?;
             r0 = r1;
+        }
+        Ok(())
+    }
+
+    /// Exact-tier final norm and output projection of hidden rows `[N, hidden]` -> `[N, vocab]`,
+    /// always using `MatmulImpl::Exact` regardless of `self.exec_mode` and chunked at `<= 128`
+    /// rows (`docs/FP_CONTRACT_WSP.md` §12.4). Prefer [`Self::for_each_exact_logits_chunk`] when
+    /// streaming per-row reductions so `[N, vocab]` is never retained simultaneously.
+    pub fn exact_logits_from_hidden(&self, x: &Array) -> Result<Array> {
+        let &[n_rows, _] = x.shape() else {
+            return Err(Error::InvalidArgument(format!(
+                "exact_logits_from_hidden expects [N, hidden], got {:?}",
+                x.shape()
+            )));
+        };
+        if n_rows == 0 {
+            return Err(Error::InvalidArgument(
+                "exact_logits_from_hidden requires at least one row".into(),
+            ));
+        }
+        let mut parts = Vec::with_capacity(n_rows.div_ceil(Self::MAX_EXACT_LOGIT_CHUNK_ROWS));
+        self.for_each_exact_logits_chunk(x, |_, out| {
+            parts.push(out);
+            Ok(())
+        })?;
+        if parts.len() == 1 {
+            return Ok(parts.remove(0));
         }
         let refs: Vec<&Array> = parts.iter().collect();
         Array::try_concatenate(&refs, 0)

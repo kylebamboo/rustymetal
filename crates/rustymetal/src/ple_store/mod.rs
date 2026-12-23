@@ -117,8 +117,7 @@ pub(crate) fn assemble_step_array(
                     .ok_or_else(|| Error::Internal("offload: ple_store F32 segment out of bounds".into()))?;
                 if let Some(r_idx) = opt_row {
                     let rk = RowKey { table_id: tid, row_idx: r_idx };
-                    let damp = overlay.get(&rk).copied();
-                    if damp == Some(0.0) {
+                    if overlay.get(&rk).copied() == Some(0.0) {
                         // Canonical `+0.0` across all dtypes without touching cached/raw words.
                         off += seg_cols;
                         continue;
@@ -129,32 +128,22 @@ pub(crate) fn assemble_step_array(
                     if words.len() != seg_cols {
                         return Err(Error::Internal(format!("offload: cached F32 row width {} != {seg_cols}", words.len())));
                     }
-                    if let Some(sc) = damp {
-                        for (dst, &w) in dst_seg.iter_mut().zip(words.iter()) {
-                            *dst = reference::fp::canon(reference::ops::mul(f32::from_bits(w), sc));
-                        }
-                    } else {
-                        for (dst, &w) in dst_seg.iter_mut().zip(words.iter()) { *dst = f32::from_bits(w); }
-                    }
+                    // Fractional overlay scaling was applied on decoded unrounded `f32` in the
+                    // prefetch worker prior to the single `RowWords::from_f32_slice` store.
+                    for (dst, &w) in dst_seg.iter_mut().zip(words.iter()) { *dst = f32::from_bits(w); }
                 }
                 off += seg_cols;
             }
             Array::from_slice(&out, shape, dev)
         }
         dt @ (Dtype::F16 | Dtype::BF16) => {
-            let rdt = if dt == Dtype::F16 {
-                reference::dtype::Dtype::F16
-            } else {
-                reference::dtype::Dtype::BF16
-            };
             let (mut out, mut off) = (vec![0u16; total_elems], 0usize);
             for &(tid, opt_row, seg_cols) in plan {
                 let dst_seg = out.get_mut(off..off.saturating_add(seg_cols))
                     .ok_or_else(|| Error::Internal("offload: ple_store 16-bit segment out of bounds".into()))?;
                 if let Some(r_idx) = opt_row {
                     let rk = RowKey { table_id: tid, row_idx: r_idx };
-                    let damp = overlay.get(&rk).copied();
-                    if damp == Some(0.0) {
+                    if overlay.get(&rk).copied() == Some(0.0) {
                         off += seg_cols;
                         continue;
                     }
@@ -164,13 +153,9 @@ pub(crate) fn assemble_step_array(
                     if words.len() != seg_cols {
                         return Err(Error::Internal(format!("offload: cached 16-bit row width {} != {seg_cols}", words.len())));
                     }
-                    if let Some(sc) = damp {
-                        for (dst, &w) in dst_seg.iter_mut().zip(words.iter()) {
-                            *dst = rdt.store(reference::ops::mul(rdt.load(u32::from(w)), sc)) as u16;
-                        }
-                    } else {
-                        dst_seg.copy_from_slice(words);
-                    }
+                    // Fractional overlay scaling was applied on decoded unrounded `f32` in the
+                    // prefetch worker prior to the single destination-dtype `R_dt` store.
+                    dst_seg.copy_from_slice(words);
                 }
                 off += seg_cols;
             }
@@ -242,7 +227,7 @@ impl StreamedPleStore {
         if self.cache.dtype() != dt {
             self.cache = PleRowCache2Q::new(self.cap_bytes, dt)?;
         }
-        self.pool.submit_step(&self.tables, &self.cache, requests, tokens_len, out_cols)?;
+        self.pool.submit_step_with_overlay(&self.tables, &self.cache, &self.overlay, requests, tokens_len, out_cols)?;
         self.pending_shape = Some([b, t, out_cols]);
         Ok(())
     }

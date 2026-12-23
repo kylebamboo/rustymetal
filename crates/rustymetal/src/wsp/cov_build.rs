@@ -261,10 +261,6 @@ pub fn accumulate_moe_gram_t0(
                     "moe_down",
                 ));
             }
-            let r_eff = if sigmoid_pre_input { 1.0_f64 } else { f64::from(w_raw) };
-            if r_eff <= 0.0 {
-                continue;
-            }
             let act_row = &expert_act_f32[flat * d_ff_exp..(flat + 1) * d_ff_exp];
             if let Some(&bad) = act_row.iter().find(|v| !v.is_finite()) {
                 return Err(non_finite_cov_err(
@@ -273,6 +269,10 @@ pub fn accumulate_moe_gram_t0(
                     layer,
                     "moe_down",
                 ));
+            }
+            let r_eff = if sigmoid_pre_input { 1.0_f64 } else { f64::from(w_raw) };
+            if r_eff <= 0.0 {
+                continue;
             }
             let nt = gram.num_tile_blocks();
             for bj in 0..nt {

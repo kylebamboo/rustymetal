@@ -325,62 +325,82 @@ pub fn check_write_slice_offset(base_off: u64, total: u64) -> Result<()> {
     }
 }
 
-/// Coalesced chunked 1-D in-place write-back of one contiguous `[rows, in_features]` slice via
-/// `copy_into_b{16,32}` (`<= 16 MiB` staging per chunk, `commit_and_wait` per chunk).
-pub(crate) fn write_slice_inplace(
+use std::cell::Cell;
+
+thread_local! {
+    static WRITE_SLICE_TEST_CHUNK_ELEMS: Cell<Option<usize>> = const { Cell::new(None) };
+    static WRITE_SLICE_TEST_FAIL_CHUNK: Cell<Option<usize>> = const { Cell::new(None) };
+    static WRITE_SLICE_TEST_FAIL_RESTORE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Thread-local fault-injection test hook for `write_slice_inplace` multi-chunk error recovery.
+#[doc(hidden)]
+pub fn set_write_slice_test_hook_for_test(
+    chunk_elems: Option<usize>,
+    fail_chunk_idx: Option<usize>,
+    fail_restore: bool,
+) {
+    WRITE_SLICE_TEST_CHUNK_ELEMS.with(|c| c.set(chunk_elems));
+    WRITE_SLICE_TEST_FAIL_CHUNK.with(|c| c.set(fail_chunk_idx));
+    WRITE_SLICE_TEST_FAIL_RESTORE.with(|c| c.set(fail_restore));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_slice_range_inplace(
     w: &Array,
     storage: &Storage,
-    expert_base: usize,
-    rows: usize,
-    in_features: usize,
+    base_off: usize,
     bits: &RawSliceBits,
-) -> Result<()> {
-    let total = rows
-        .checked_mul(in_features)
-        .ok_or_else(|| Error::InvalidArgument("slice write element count overflow".into()))?;
-    if total == 0 {
-        return Ok(());
-    }
-    if u32::try_from(total).is_err() {
-        return Err(Error::Unsupported(
-            "write_slice_inplace: slice element count beyond u32::MAX".into(),
-        ));
-    }
-    if bits.elem_len() != total {
-        return Err(Error::Internal(format!(
-            "write_slice_inplace: bits len {} != rows * in_features ({total})",
-            bits.elem_len()
-        )));
-    }
+    elem_len: usize,
+    is_restore: bool,
+) -> std::result::Result<(), (Error, usize)> {
     let dt = w.dtype();
-    let base_off = w
-        .offset()
-        .checked_add(expert_base)
-        .ok_or_else(|| Error::Unsupported("write_slice_inplace: element offset beyond i64::MAX".into()))?;
-    check_write_slice_offset(base_off as u64, total as u64)?;
-
-    let ctx = crate::context()?;
+    let ctx = crate::context().map_err(|e| (e, 0))?;
     let kname = if dt.size() == 4 { "copy_into_b32" } else { "copy_into_b16" };
-    let pso = ctx.pipeline(kname)?;
-    let chunk_elems = (MAX_CONTIGUOUS_STAGE_BYTES / dt.size()).max(1);
+    let pso = ctx.pipeline(kname).map_err(|e| (e, 0))?;
+    let default_chunk = (MAX_CONTIGUOUS_STAGE_BYTES / dt.size()).max(1);
+    let chunk_elems = WRITE_SLICE_TEST_CHUNK_ELEMS
+        .with(Cell::get)
+        .map_or(default_chunk, |n| n.max(1));
 
     let mut pos = 0usize;
-    while pos < total {
-        let len = (total - pos).min(chunk_elems);
-        let mut staging = Storage::alloc(len * dt.size())?;
+    let mut chunk_idx = 0usize;
+    while pos < elem_len {
+        if is_restore && WRITE_SLICE_TEST_FAIL_RESTORE.with(|c| c.replace(false)) {
+            return Err((
+                Error::Internal("write_slice_inplace: injected restore failure".into()),
+                pos,
+            ));
+        }
+        if !is_restore
+            && WRITE_SLICE_TEST_FAIL_CHUNK.with(|c| c.get() == Some(chunk_idx))
+        {
+            WRITE_SLICE_TEST_FAIL_CHUNK.with(|c| c.set(None));
+            return Err((
+                Error::Internal(format!(
+                    "write_slice_inplace: injected failure on chunk {chunk_idx}"
+                )),
+                pos,
+            ));
+        }
+        let len = (elem_len - pos).min(chunk_elems);
+        let mut staging = Storage::alloc(len * dt.size()).map_err(|e| (e, pos))?;
         match (dt.size(), bits) {
-            (4, RawSliceBits::U32(v)) => staging.write(0, &v[pos..pos + len])?,
-            (2, RawSliceBits::U16(v)) => staging.write(0, &v[pos..pos + len])?,
+            (4, RawSliceBits::U32(v)) => staging.write(0, &v[pos..pos + len]).map_err(|e| (e, pos))?,
+            (2, RawSliceBits::U16(v)) => staging.write(0, &v[pos..pos + len]).map_err(|e| (e, pos))?,
             _ => {
-                return Err(Error::Internal(
-                    "write_slice_inplace: dtype/RawSliceBits width mismatch".into(),
+                return Err((
+                    Error::Internal("write_slice_inplace: dtype/RawSliceBits width mismatch".into()),
+                    pos,
                 ));
             }
         }
-        let len_u32 = u32::try_from(len)
-            .map_err(|_| Error::Unsupported("write_slice_inplace: chunk len beyond u32::MAX".into()))?;
-        let b_off = i64::try_from(base_off + pos)
-            .map_err(|_| Error::Unsupported("write_slice_inplace: element offset beyond i64::MAX".into()))?;
+        let len_u32 = u32::try_from(len).map_err(|_| {
+            (Error::Unsupported("write_slice_inplace: chunk len beyond u32::MAX".into()), pos)
+        })?;
+        let b_off = i64::try_from(base_off + pos).map_err(|_| {
+            (Error::Unsupported("write_slice_inplace: element offset beyond i64::MAX".into()), pos)
+        })?;
         autorelease_pool(|| {
             let cb = ctx.queue.command_buffer()?;
             let enc = cb.compute_encoder()?;
@@ -406,10 +426,84 @@ pub(crate) fn write_slice_inplace(
             enc.dispatch_threads(MTLSize::x(len), MTLSize::x(THREADGROUP));
             enc.end_encoding();
             cb.commit_and_wait()
-        })?;
+        })
+        .map_err(|e| (e, pos))?;
         pos += len;
+        chunk_idx += 1;
     }
     Ok(())
+}
+
+/// Coalesced chunked 1-D in-place write-back of one contiguous `[rows, in_features]` slice via
+/// `copy_into_b{16,32}` (`<= 16 MiB` staging per chunk, `commit_and_wait` per chunk).
+///
+/// When `restore_on_err` is `Some(orig)` and a mid-chunk error occurs after `written > 0` elements
+/// have already been written, attempts to restore `0..written` from `orig`. Returns
+/// `Err((write_err, restored_cleanly))` so callers can preserve their staged rollback entry whenever
+/// immediate restoration fails.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_slice_inplace_checked(
+    w: &Array,
+    storage: &Storage,
+    expert_base: usize,
+    rows: usize,
+    in_features: usize,
+    bits: &RawSliceBits,
+    restore_on_err: Option<&RawSliceBits>,
+) -> std::result::Result<(), (Error, bool)> {
+    let total = rows
+        .checked_mul(in_features)
+        .ok_or_else(|| (Error::InvalidArgument("slice write element count overflow".into()), true))?;
+    if total == 0 {
+        return Ok(());
+    }
+    if u32::try_from(total).is_err() {
+        return Err((
+            Error::Unsupported("write_slice_inplace: slice element count beyond u32::MAX".into()),
+            true,
+        ));
+    }
+    if bits.elem_len() != total {
+        return Err((
+            Error::Internal(format!(
+                "write_slice_inplace: bits len {} != rows * in_features ({total})",
+                bits.elem_len()
+            )),
+            true,
+        ));
+    }
+    let base_off = w.offset().checked_add(expert_base).ok_or_else(|| {
+        (Error::Unsupported("write_slice_inplace: element offset beyond i64::MAX".into()), true)
+    })?;
+    check_write_slice_offset(base_off as u64, total as u64).map_err(|e| (e, true))?;
+
+    match write_slice_range_inplace(w, storage, base_off, bits, total, false) {
+        Ok(()) => Ok(()),
+        Err((err, 0)) => Err((err, true)),
+        Err((err, written)) => {
+            if let Some(orig) = restore_on_err {
+                let restored =
+                    write_slice_range_inplace(w, storage, base_off, orig, written, true).is_ok();
+                Err((err, restored))
+            } else {
+                Err((err, false))
+            }
+        }
+    }
+}
+
+/// Coalesced chunked 1-D in-place write-back of one contiguous `[rows, in_features]` slice via
+/// `copy_into_b{16,32}` (`<= 16 MiB` staging per chunk, `commit_and_wait` per chunk).
+pub(crate) fn write_slice_inplace(
+    w: &Array,
+    storage: &Storage,
+    expert_base: usize,
+    rows: usize,
+    in_features: usize,
+    bits: &RawSliceBits,
+) -> Result<()> {
+    write_slice_inplace_checked(w, storage, expert_base, rows, in_features, bits, None)
+        .map_err(|(e, _)| e)
 }
 
 /// Stage `cols` into one tiny temporary [`Storage`] and scatter-write every column in-place into

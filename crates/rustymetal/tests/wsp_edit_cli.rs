@@ -184,7 +184,7 @@ fn wsp_edit_cli_missing_flags_and_jsonl_refusals_verbatim() {
     let s_no_sub = String::from_utf8_lossy(&no_sub.stderr);
     assert!(
         s_no_sub.starts_with(
-            "error: missing wsp subcommand (expected auto-deloop, verify-quant, edit, or apply-edits)\n"
+            "error: missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, apply-edits, or verify-quant)\n"
         ),
         "unexpected stderr: {s_no_sub:?}"
     );

@@ -94,18 +94,20 @@ pub use mutate::{
     MAX_CONTIGUOUS_STAGE_BYTES, MAX_UNDO_SLICE_BYTES, check_write_slice_offset,
     check_wsp_supported, detach_mapped_float_wsp_targets, detach_mapped_float_wsp_targets_for,
     has_any_float_moe_target, has_any_float_wsp_target, maybe_cap_wsp_metal_pool,
-    metal_wired_headroom_bytes,
+    metal_wired_headroom_bytes, set_write_slice_test_hook_for_test,
 };
 pub use nullspace::{
     DEFAULT_NULL_LAMBDA, DEFAULT_PREV_LAMBDA, DEFAULT_RIDGE_LAMBDA, KvAxiomRecord, LowRankFactors,
     NullSpaceHyperparams, check_predown_axiom_supported, extract_principal_submatrix_t0,
-    parse_kv_axioms_jsonl, prepare_and_factor_c0_t0, solve_regime1_t0, solve_regime2_woodbury_t0,
+    parse_kv_axioms_jsonl, prepare_and_factor_c0_t0, regime1_pullback_dir_t0, solve_regime1_t0,
+    solve_regime2_woodbury_t0,
 };
 pub use path1::{
-    DEFAULT_IGD_WARN_THRESHOLD, ExpertSpecificity, PROBE_DEPTH_JSON_FORMAT, ProbeDepthLayerEntry,
-    ProbeDepthReport, SPECIFICITY_EPS, compute_expert_specificity_t0, default_probe_depth_layers,
-    default_unlearn_layer_range, distribute_implant_delta_t0, parse_unlearn_layer_range,
-    probe_depth_t0, score_expert_specificity_t0, select_uncollided_ple_rows_t0,
+    DEFAULT_IGD_WARN_THRESHOLD, ExpertSpecificity, ImplantDeltaSplit, PROBE_DEPTH_JSON_FORMAT,
+    ProbeDepthLayerEntry, ProbeDepthReport, SPECIFICITY_EPS, compute_expert_specificity_t0,
+    default_probe_depth_layers, default_unlearn_layer_range, distribute_implant_delta_t0,
+    parse_unlearn_layer_range, probe_depth_t0, score_expert_specificity_t0,
+    select_uncollided_ple_rows_t0,
 };
 pub use ops::{
     ColumnTarget, EditOp, ExpertTarget, NORM_PRESERVE_MAX_RATIO, TargetKey, dot_f64, norm_f64,

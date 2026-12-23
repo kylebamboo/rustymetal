@@ -8,7 +8,7 @@ use super::super::low_rank::{
 };
 use super::super::mutate::{
     RawColumnBits, RawSliceBits, check_exclusivity, read_column_raw, read_slice_raw,
-    write_slice_inplace,
+    write_slice_inplace, write_slice_inplace_checked,
 };
 use super::super::ops::{
     ColumnTarget, EditOp, ExpertTarget, TargetKey, norm_f64, resolve_column_target,
@@ -220,16 +220,40 @@ impl WeightEditSession {
             }
         }
 
-        let mut orig_slice = read_slice_raw(w, &storage, expert_base, rows, in_features)?;
+        let orig_slice = read_slice_raw(w, &storage, expert_base, rows, in_features)?;
         let new_slice = compute_low_rank_slice(dt, &orig_slice, rows, in_features, u_f64, v_f64, rank)?;
-        write_slice_inplace(w, &storage, expert_base, rows, in_features, &new_slice)?;
 
-        if let Some(frame) = self.frames.last_mut()
+        // Stage the undo entry BEFORE mutating the first chunk so partial mid-chunk errors
+        // always have a valid pre-frame backup if immediate restoration fails.
+        let inserted_undo = if let Some(frame) = self.frames.last_mut()
             && !frame.saved_slices.contains_key(&key)
         {
-            patch_saved_cols_into_slice(&mut orig_slice, &frame.saved_cols, key, rows, in_features);
+            let mut backup = orig_slice.clone();
+            patch_saved_cols_into_slice(&mut backup, &frame.saved_cols, key, rows, in_features);
             frame.saved_slice_dims.insert(key, (rows, in_features));
-            frame.saved_slices.insert(key, orig_slice);
+            frame.saved_slices.insert(key, backup);
+            true
+        } else {
+            false
+        };
+
+        if let Err((err, restored_cleanly)) = write_slice_inplace_checked(
+            w,
+            &storage,
+            expert_base,
+            rows,
+            in_features,
+            &new_slice,
+            Some(&orig_slice),
+        ) {
+            if restored_cleanly
+                && inserted_undo
+                && let Some(frame) = self.frames.last_mut()
+            {
+                frame.saved_slices.remove(&key);
+                frame.saved_slice_dims.remove(&key);
+            }
+            return Err(err);
         }
         for col in 0..in_features {
             self.record_unique(key, col, rows as u64);
@@ -307,13 +331,20 @@ impl WeightEditSession {
         ple_shard_sha256: &str,
     ) -> Result<()> {
         let tbl = resolve_ple_table(model, table_id)?;
-        if !ple_shard_sha256.is_empty()
-            && let Some(loaded_sha) = tbl.shard_header_sha256()
-            && loaded_sha != ple_shard_sha256
-        {
-            return Err(Error::InvalidArgument(format!(
-                "WSP PLE shard identity mismatch (expected {ple_shard_sha256}, got {loaded_sha})"
-            )));
+        if !ple_shard_sha256.is_empty() {
+            match tbl.shard_header_sha256() {
+                Some(loaded_sha) if loaded_sha == ple_shard_sha256 => {}
+                Some(loaded_sha) => {
+                    return Err(Error::InvalidArgument(format!(
+                        "WSP PLE shard identity mismatch (expected {ple_shard_sha256}, got {loaded_sha})"
+                    )));
+                }
+                None => {
+                    return Err(Error::InvalidArgument(format!(
+                        "WSP PLE shard identity mismatch (expected {ple_shard_sha256}, got none)"
+                    )));
+                }
+            }
         }
         let scale = f32::from_bits(scale_f32_bits);
         let undo = tbl.apply_row_damping(table_id, rows, scale)?;

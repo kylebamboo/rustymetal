@@ -387,33 +387,41 @@ pub fn probe_depth_t0(
         let hiddens = model.hidden_states_at_exact(toks, &tap_layers)?;
         for (&l, h_arr) in tap_layers.iter().zip(hiddens.iter()) {
             let h_span = h_arr.try_slice(0, pred_start, pred_end)?.try_contiguous()?;
-            let logits = model.exact_logits_from_hidden(&h_span)?;
-            let &[rows, vocab] = logits.shape() else {
-                return Err(Error::Internal("wsp-probe: expected 2-D logits".into()));
-            };
-            if rows != span_len {
-                return Err(Error::Internal("wsp-probe: logit rows != span_len".into()));
-            }
-            let vals = logits.try_astype(Dtype::F32)?.to_vec()?;
             let acc = sums
                 .get_mut(&l)
                 .ok_or_else(|| Error::Internal("wsp-probe: missing layer sum".into()))?;
-            for qi in 0..span_len {
-                let target_pos = s0 + qi;
-                let row = &vals[qi * vocab..(qi + 1) * vocab];
-                if row.iter().any(|v| !v.is_finite()) {
-                    return Err(Error::Format(format!(
-                        "wsp-probe: non-finite logit at layer {l} position {target_pos}"
-                    )));
+            let mut seen_rows = 0usize;
+            model.for_each_exact_logits_chunk(&h_span, |row_start, chunk_logits| {
+                let &[c_rows, vocab] = chunk_logits.shape() else {
+                    return Err(Error::Internal("wsp-probe: expected 2-D logits".into()));
+                };
+                if row_start != seen_rows || row_start + c_rows > span_len {
+                    return Err(Error::Internal("wsp-probe: logit chunk bounds mismatch".into()));
                 }
-                let tgt = toks[target_pos] as usize;
-                if tgt >= vocab {
-                    return Err(Error::InvalidArgument(format!(
-                        "wsp-probe: target token {tgt} out of vocab {vocab}"
-                    )));
+                let vals = chunk_logits.try_astype(Dtype::F32)?.to_vec()?;
+                for local_i in 0..c_rows {
+                    let qi = row_start + local_i;
+                    let target_pos = s0 + qi;
+                    let row = &vals[local_i * vocab..(local_i + 1) * vocab];
+                    if row.iter().any(|v| !v.is_finite()) {
+                        return Err(Error::Format(format!(
+                            "wsp-probe: non-finite logit at layer {l} position {target_pos}"
+                        )));
+                    }
+                    let tgt = toks[target_pos] as usize;
+                    if tgt >= vocab {
+                        return Err(Error::InvalidArgument(format!(
+                            "wsp-probe: target token {tgt} out of vocab {vocab}"
+                        )));
+                    }
+                    let lsm = log_softmax_t0(row);
+                    *acc += lsm[tgt];
                 }
-                let lsm = log_softmax_t0(row);
-                *acc += lsm[tgt];
+                seen_rows += c_rows;
+                Ok(())
+            })?;
+            if seen_rows != span_len {
+                return Err(Error::Internal("wsp-probe: logit rows != span_len".into()));
             }
         }
         total_tokens += span_len;
@@ -443,9 +451,20 @@ pub fn probe_depth_t0(
     })
 }
 
+/// One active expert's gate-weighted residual perturbation paired with its original routing `slot`
+/// index into `expert_act[0, slot, :]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImplantDeltaSplit {
+    pub slot: usize,
+    pub expert: usize,
+    pub delta: Vec<f64>,
+}
+
 /// Split target residual perturbation `delta` (`[D]`) across active routed experts by frozen
 /// router weights in T0 `f64`: `s = Σ f64(g_e)` ascending slots (`s == 0` errors with pinned
-/// string), `δ_e = δ * (f64(g_e) / s)`. `shared_expert` receives zero.
+/// string), `δ_e = δ * (f64(g_e) / s)`. Preserves each active expert's original routing `slot`
+/// index through zero-share filtering so callers always pair an expert with its own pre-down
+/// activation. `shared_expert` receives zero.
 pub fn distribute_implant_delta_t0(
     delta: &[f64],
     router_idx: &[u32],
@@ -453,7 +472,7 @@ pub fn distribute_implant_delta_t0(
     layer: usize,
     rec_idx: usize,
     tok_pos: usize,
-) -> Result<Vec<(usize, Vec<f64>)>> {
+) -> Result<Vec<ImplantDeltaSplit>> {
     if router_idx.len() != router_weights.len() || router_idx.is_empty() {
         return Err(Error::InvalidArgument(
             "wsp-implant: empty or mismatched router slice".into(),
@@ -474,11 +493,11 @@ pub fn distribute_implant_delta_t0(
         )));
     }
     let mut out = Vec::with_capacity(router_idx.len());
-    for (&e_u32, &w) in router_idx.iter().zip(router_weights.iter()) {
+    for (slot, (&e_u32, &w)) in router_idx.iter().zip(router_weights.iter()).enumerate() {
         let share = f64::from(w) / s;
         if share > 0.0 {
             let d_e: Vec<f64> = delta.iter().map(|&d| d * share).collect();
-            out.push((e_u32 as usize, d_e));
+            out.push(ImplantDeltaSplit { slot, expert: e_u32 as usize, delta: d_e });
         }
     }
     Ok(out)

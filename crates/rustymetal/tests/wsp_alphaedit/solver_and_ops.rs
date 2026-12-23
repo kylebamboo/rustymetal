@@ -4,9 +4,10 @@ use reference::cholesky::{NB, PackedTileCholesky};
 use rustymetal::nn::{FeedForward, Linear, LlamaModel};
 use rustymetal::wsp::report::{parse_edits_json_v2, replay_edits_json};
 use rustymetal::wsp::{
-    ColumnTarget, EditOp, ExpertTarget, NullSpaceHyperparams, TargetKey, WeightEditSession,
-    check_predown_axiom_supported, check_write_slice_offset, extract_principal_submatrix_t0,
-    prepare_and_factor_c0_t0, solve_regime1_t0, solve_regime2_woodbury_t0,
+    ColumnTarget, EditOp, ExpertTarget, NullSpaceHyperparams, TargetKey, TensorTarget,
+    WeightEditSession, check_predown_axiom_supported, check_write_slice_offset,
+    extract_principal_submatrix_t0, prepare_and_factor_c0_t0, regime1_pullback_dir_t0,
+    set_write_slice_test_hook_for_test, solve_regime1_t0, solve_regime2_woodbury_t0,
 };
 use rustymetal::{Device, Dtype};
 
@@ -77,6 +78,73 @@ fn scalar_solve_normal_eq(a_lower: &[f64], rhs: &[f64], n: usize, m_rows: usize)
         }
     }
     x
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scalar_solve_woodbury_same_schedule(
+    a_lower: &[f64],
+    w_f32: &[f32],
+    k1: &[f64],
+    v_star: &[f64],
+    cols_c: &[u32],
+    rows: usize,
+    d_ff: usize,
+    rank: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    let nc = cols_c.len();
+    let mut residual = vec![0.0_f64; rows * rank];
+    for m in 0..rows {
+        for a in 0..rank {
+            let mut wk = 0.0_f64;
+            for j in 0..d_ff {
+                wk += f64::from(w_f32[m * d_ff + j]) * k1[j * rank + a];
+            }
+            residual[m * rank + a] = v_star[m * rank + a] - wk;
+        }
+    }
+    let mut k1_c = vec![0.0_f64; nc * rank];
+    let mut rhs_k = vec![0.0_f64; rank * nc];
+    for p in 0..nc {
+        let j = cols_c[p] as usize;
+        for a in 0..rank {
+            let kv = k1[j * rank + a];
+            k1_c[p * rank + a] = kv;
+            rhs_k[a * nc + p] = kv;
+        }
+    }
+    let y_rows = scalar_solve_normal_eq(a_lower, &rhs_k, nc, rank);
+    let mut s_lower = vec![0.0_f64; rank * rank];
+    for a in 0..rank {
+        for b in 0..=a {
+            let mut s = if a == b { 1.0_f64 } else { 0.0_f64 };
+            for p in 0..nc {
+                s += k1_c[p * rank + a] * y_rows[b * nc + p];
+            }
+            s_lower[a * rank + b] = s;
+        }
+    }
+    let mut eye = vec![0.0_f64; rank * rank];
+    for a in 0..rank {
+        eye[a * rank + a] = 1.0_f64;
+    }
+    let m_mat = scalar_solve_normal_eq(&s_lower, &eye, rank, rank);
+    let mut u_out = vec![0.0_f64; rows * rank];
+    for m in 0..rows {
+        for b in 0..rank {
+            let mut acc = 0.0_f64;
+            for a in 0..rank {
+                acc += residual[m * rank + a] * m_mat[a * rank + b];
+            }
+            u_out[m * rank + b] = acc;
+        }
+    }
+    let mut v_out = vec![0.0_f64; nc * rank];
+    for p in 0..nc {
+        for a in 0..rank {
+            v_out[p * rank + a] = y_rows[a * nc + p];
+        }
+    }
+    (u_out, v_out)
 }
 
 #[test]
@@ -154,7 +222,21 @@ fn column_sparse_principal_submatrix_and_woodbury_0ulp_proof() {
     )
     .unwrap();
 
-    // Verify ΔW_{:,C} satisfies normal equation on C within tight f64 precision (exact Woodbury identity).
+    // 3a. Same-schedule scalar IEEE-754 f64 Woodbury vs PackedTileCholesky Woodbury: 0-ULP!
+    let (u_ref, v_ref) = scalar_solve_woodbury_same_schedule(
+        &a_ref, &w_f32, &k1, &v_star, &cols_c, d_model, d_ff, rank,
+    );
+    assert_eq!(r2.u_f64.len(), u_ref.len());
+    for (i, (&got, &want)) in r2.u_f64.iter().zip(&u_ref).enumerate() {
+        assert_eq!(got.to_bits(), want.to_bits(), "same-schedule Woodbury U[{i}] 0-ULP");
+    }
+    assert_eq!(r2.v_f64.len(), v_ref.len());
+    for (i, (&got, &want)) in r2.v_f64.iter().zip(&v_ref).enumerate() {
+        assert_eq!(got.to_bits(), want.to_bits(), "same-schedule Woodbury V[{i}] 0-ULP");
+    }
+
+    // 3b. Separate algebraic identity check vs direct normal equation on C (bounded <= 1e-12 in f64;
+    //     the two operation schedules are not generally bit-identical in IEEE-754 f64).
     let mut lhs_mat = a_ref.clone();
     for i in 0..nc {
         for j in 0..=i {
@@ -188,10 +270,16 @@ fn column_sparse_principal_submatrix_and_woodbury_0ulp_proof() {
             for a in 0..rank {
                 dw_wb += r2.u_f64[m * rank + a] * r2.v_f64[p * rank + a];
             }
-            max_err = max_err.max((dw_wb - dw_direct[m * nc + p]).abs());
+            let d_ref = dw_direct[m * nc + p];
+            assert!(dw_wb.is_finite() && d_ref.is_finite(), "non-finite Woodbury/direct value");
+            let diff = (dw_wb - d_ref).abs();
+            assert!(diff.is_finite());
+            if diff > max_err {
+                max_err = diff;
+            }
         }
     }
-    assert!(max_err < 1e-12, "Woodbury vs direct normal eq max_err={max_err:e}");
+    assert!(max_err <= 1e-12, "Woodbury vs direct normal eq max_err={max_err:e}");
 
     // 4. Apply column-sparse `AddLowRank`: verify j ∉ C stays 0-ULP bit-identical,
     //    `weights_edited_pct == rows * |C| * 100 / total`, and `undo_slice_bytes == 0`.
@@ -432,4 +520,195 @@ fn multi_round_k1_session_persistence_and_pinned_errors() {
             .expect("expected PLE identity mismatch"),
     );
     assert_eq!(ple_mis, format!("WSP PLE shard identity mismatch (expected {fake_ple_sha}, got none)"));
+}
+
+#[test]
+fn write_slice_mid_chunk_error_restores_weights_and_preserves_rollback_on_restore_fail() {
+    let work = TmpPath::dir("wsp-chunk-err", "work");
+    let model_dir = work.join("moe");
+    write_moe_bf16(&model_dir, 1, 16, 12, 2, 1, 0x7171_8282);
+    let mut model = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    let orig_bits = moe_down_bits(&model, 0);
+
+    let (rows, cols, rank) = (16usize, 12usize, 2usize);
+    let u_f64: Vec<f64> = (0..rows * rank).map(|i| ((i as f64) * 0.13).sin() * 0.25).collect();
+    let v_f64: Vec<f64> = (0..cols * rank).map(|i| ((i as f64) * 0.27).cos() * 0.25).collect();
+    let op = EditOp::AddExpertLowRank {
+        layer: 0,
+        target: ExpertTarget::MoeDown,
+        expert: 0,
+        cols: None,
+        rank,
+        u_f64,
+        v_f64,
+    };
+
+    // Case A: chunk 0 (64 elems) commits, chunk 1 fails, immediate restore succeeds ->
+    // weights bit-exact original, zero ops logged, staged undo cleaned up.
+    let mut sess = WeightEditSession::new(&model).unwrap();
+    sess.snapshot();
+    set_write_slice_test_hook_for_test(Some(64), Some(1), false);
+    let err_a = sess.apply(&mut model, &op).unwrap_err();
+    set_write_slice_test_hook_for_test(None, None, false);
+    assert!(crate::err_msg(err_a).contains("injected failure on chunk 1"));
+    assert_eq!(moe_down_bits(&model, 0), orig_bits, "chunk 0 restored 0-ULP on chunk 1 failure");
+    assert_eq!(sess.edit_count(), 0, "failed op must not be logged");
+    assert_eq!(sess.undo_slice_bytes(), 0, "clean restore releases staged undo");
+    sess.rollback(&mut model).unwrap();
+
+    // Case B: chunk 0 commits, chunk 1 fails, AND immediate restore ALSO fails ->
+    // staged rollback entry is PRESERVED so explicit session.rollback() recovers 0-ULP!
+    sess.snapshot();
+    set_write_slice_test_hook_for_test(Some(64), Some(1), true);
+    let err_b = sess.apply(&mut model, &op).unwrap_err();
+    set_write_slice_test_hook_for_test(None, None, false);
+    assert!(crate::err_msg(err_b).contains("injected failure on chunk 1"));
+    assert_eq!(sess.edit_count(), 0, "failed op must not be logged");
+    assert!(sess.undo_slice_bytes() >= rows * cols * 2, "rollback entry MUST be preserved");
+    assert_ne!(moe_down_bits(&model, 0), orig_bits, "chunk 0 was mutated before restore failed");
+    sess.rollback(&mut model).unwrap();
+    assert_eq!(moe_down_bits(&model, 0), orig_bits, "session.rollback recovers 0-ULP original");
+}
+
+#[test]
+fn regime1_pullback_mgs_protects_direction_on_nonuniform_gemma4_gains() {
+    let work = TmpPath::dir("wsp-g4-pullback", "work");
+    let g4_dir = work.join("gemma4");
+    crate::gemma4_safetensors::write_checkpoint(&g4_dir);
+    let mut model = LlamaModel::load(&g4_dir, Device::Cpu).unwrap();
+
+    // Inject strongly nonuniform post_ffn_norm gains (including signed and zero-gain channels)
+    // and a negative layer_output_scale on layer 0 before constructing the WeightEditSession.
+    let d_model = model.config.hidden_size;
+    let zero_ch = 3usize;
+    let mut g_post_ffn = vec![1.0_f32; d_model];
+    for (i, g) in g_post_ffn.iter_mut().enumerate() {
+        *g = if i == zero_ch {
+            0.0_f32
+        } else if i % 3 == 0 {
+            3.0_f32
+        } else if i % 3 == 1 {
+            -2.0_f32
+        } else {
+            0.5_f32
+        };
+    }
+    let layer_scale = -1.5_f32;
+    {
+        let g4 = model.gemma4.as_mut().unwrap();
+        let gl = &mut g4.layers[0];
+        gl.post_ffn_norm.weight =
+            rustymetal::Array::from_slice(&g_post_ffn, &[d_model], Device::Cpu)
+                .unwrap()
+                .astype(gl.post_ffn_norm.weight.dtype());
+        gl.layer_output_scale = Some(
+            rustymetal::Array::from_slice(&[layer_scale], &[1], Device::Cpu).unwrap(),
+        );
+    }
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
+
+    // Compute exact effective diagonal pullback gain P = diag(g_ffn * g1 * layer_scale).
+    let g1_vals = model
+        .gemma4
+        .as_ref()
+        .unwrap()
+        .layers[0]
+        .moe
+        .as_ref()
+        .unwrap()
+        .post_ffw_norm_1
+        .weight
+        .try_astype(Dtype::F32)
+        .unwrap()
+        .to_vec()
+        .unwrap();
+    let p_gain: Vec<f64> = g_post_ffn
+        .iter()
+        .zip(&g1_vals)
+        .map(|(&a, &b)| (f64::from(a) * f64::from(b)) * f64::from(layer_scale))
+        .collect();
+    assert_eq!(p_gain[zero_ch], 0.0_f64);
+
+    let mut sess = WeightEditSession::new(&model).unwrap();
+    // Seed a protected residual-space direction d_prot with energy across both high- and low-gain channels.
+    let d_prot: Vec<f64> = (0..d_model).map(|i| if i % 2 == 0 { 1.0 } else { -0.75 }).collect();
+    sess.seed_protected_ffn_direction(0, &d_prot).unwrap();
+
+    // Candidate residual direction with nonzero overlap before MGS and distinct channel weights.
+    let d_raw: Vec<f64> = (0..d_model).map(|i| ((i as f64) * 0.43 + 0.2).cos()).collect();
+    let (d_res_unit, u_eff) =
+        regime1_pullback_dir_t0(&model, &sess, 0, TensorTarget::SharedDown, &d_raw).unwrap();
+    assert_eq!(u_eff[zero_ch], 0.0_f64, "zero-gain channel must stay strictly 0.0 after pullback");
+
+    // Verify finite-difference directional slope along d_prot through linearized P = diag(p_gain):
+    //   slope(u) = (d_prot^T (P * ((W + eps * u v^T) k - W k))) / eps = (d_prot^T (P * u)) * (v^T k).
+    let w_f32 = match &model.layers[0].mlp {
+        FeedForward::Dense(mlp) => match &mlp.down {
+            Linear::Dense { w, .. } => w.try_astype(Dtype::F32).unwrap().to_vec().unwrap(),
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    };
+    let d_ff = w_f32.len() / d_model;
+    let cols_c: Vec<u32> = vec![0, 1, 2, 3];
+    let gram = make_spd_gram(d_ff, 0x5555);
+    let hp = NullSpaceHyperparams { lambda_null: 1.0, lambda2: 0.05, lambda_prev: 0.0 };
+    let c0 = prepare_and_factor_c0_t0(&gram, Some(&cols_c), &[], &hp, 1).unwrap();
+    let mut v_raw_c = vec![0.0_f64; cols_c.len()];
+    for (p, &c) in cols_c.iter().enumerate() {
+        let mut dot = 0.0_f64;
+        for m in 0..d_model {
+            dot += u_eff[m] * f64::from(w_f32[m * d_ff + c as usize]);
+        }
+        v_raw_c[p] = -dot;
+    }
+    let factors = solve_regime1_t0(&c0, &u_eff, &v_raw_c, d_model, 1, hp.lambda2, 1).unwrap();
+
+    // Probe activation k with nonzero projection coefficient v^T k.
+    let k_probe: Vec<f64> = (0..d_ff).map(|j| ((j as f64) * 0.19 + 0.5).sin()).collect();
+    let mut vk = 0.0_f64;
+    for (p, &c) in cols_c.iter().enumerate() {
+        vk += factors.v_f64[p] * k_probe[c as usize];
+    }
+    assert!(vk.abs() > 1e-4, "probe must have non-trivial projection coefficient (got {vk:e})");
+
+    // Finite-difference directional slope along d_prot with eps = 1e-3:
+    let eps = 1e-3_f64;
+    let residual_proj = |u_vec: &[f64], step: f64| -> f64 {
+        let mut s = 0.0_f64;
+        for m in 0..d_model {
+            let mut z_m = 0.0_f64;
+            for j in 0..d_ff {
+                z_m += f64::from(w_f32[m * d_ff + j]) * k_probe[j];
+            }
+            z_m += step * u_vec[m] * vk;
+            s += d_prot[m] * (p_gain[m] * z_m);
+        }
+        s
+    };
+    let exact_slope_pulled: f64 = d_prot
+        .iter()
+        .zip(&p_gain)
+        .zip(&factors.u_f64)
+        .map(|((&dp, &pg), &u)| dp * (pg * u) * vk)
+        .sum();
+    let fd_slope_pulled =
+        (residual_proj(&factors.u_f64, eps) - residual_proj(&factors.u_f64, -eps)) / (2.0 * eps);
+    let fd_slope_unpulled =
+        (residual_proj(&d_res_unit, eps) - residual_proj(&d_res_unit, -eps)) / (2.0 * eps);
+    assert!(
+        (exact_slope_pulled / vk).abs() < 1e-14,
+        "pulled-back Regime-1 exact protected slope must be ~0 (got={:e})",
+        exact_slope_pulled / vk
+    );
+    assert!(
+        (fd_slope_pulled / vk).abs() < 1e-7,
+        "pulled-back Regime-1 central finite-difference protected slope must be ~0 (fd_slope/vk={:e})",
+        fd_slope_pulled / vk
+    );
+    assert!(
+        (fd_slope_unpulled / vk).abs() > 0.05,
+        "unpulled residual direction should violate protected slope on nonuniform gains (got fd_slope/vk={:e})",
+        fd_slope_unpulled / vk
+    );
 }
