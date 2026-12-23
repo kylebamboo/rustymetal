@@ -19,7 +19,7 @@ use rustymetal::finetune::export::save_patched_safetensors_with_io;
 use rustymetal::finetune::{PatchOpts, PatchSource, PatchTensor, save_patched_safetensors};
 use rustymetal::safetensors::SafeTensors;
 use rustymetal::{Array, Device, Dtype, Error, alloc, json, safetensors, set_map_weight_files};
-use std::fs::{File, Permissions};
+use std::fs::Permissions;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -213,9 +213,16 @@ fn cow_fallback_on_injected_exdev_is_bit_identical() {
     let cow_st1 = SafeTensors::open(cow_out.join("model-00001-of-00002.safetensors"), Device::Cpu).unwrap();
     let cow_st2 = SafeTensors::open(cow_out.join("model-00002-of-00002.safetensors"), Device::Cpu).unwrap();
 
-    // All 6 permitted non-CoW errnos (EPERM=1, EACCES=13, EXDEV=18, EINVAL=22, ENOTSUP=45, ENOSYS=78)
+    // All 6 permitted non-CoW errnos (EPERM=1, EACCES=13, EXDEV=18, EINVAL=22, ENOTSUP, ENOSYS)
     // fall back silently to `open_staged_file` + `stream_touched_shard` with 0-ULP identical tensors.
-    for errno in [18, 45, 78, 1, 13, 22] {
+    for errno in [
+        18,
+        kernels::metal::sys::ERRNO_ENOTSUP,
+        kernels::metal::sys::ERRNO_ENOSYS,
+        1,
+        13,
+        22,
+    ] {
         let fb_out = work.join(format!("fb_{errno}"));
         let rep_fb = save_patched_safetensors_with_io(
             &src,
@@ -326,6 +333,7 @@ fn cow_write_error_cleans_staged_tmp_without_fallback() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn clone_file_exclusive_refuses_existing_symlink_and_never_clobbers_target() {
     let work = TmpPath::dir("patched-st-cow-symlink", "work");
@@ -339,8 +347,8 @@ fn clone_file_exclusive_refuses_existing_symlink_and_never_clobbers_target() {
     std::os::unix::fs::symlink(&victim_path, out_dir.join(".rxst-live-link.tmp")).unwrap();
     std::os::unix::fs::symlink(work.join("nonexistent"), out_dir.join(".rxst-dangling.tmp")).unwrap();
 
-    let src_f = File::open(&src_path).unwrap();
-    let dir_f = File::open(&out_dir).unwrap();
+    let src_f = std::fs::File::open(&src_path).unwrap();
+    let dir_f = std::fs::File::open(&out_dir).unwrap();
     for cname in [c".rxst-live-link.tmp", c".rxst-dangling.tmp"] {
         let err = clone_file_exclusive(&src_f, &dir_f, cname).unwrap_err();
         assert_eq!(

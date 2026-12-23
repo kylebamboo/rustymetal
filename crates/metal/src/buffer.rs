@@ -1,11 +1,16 @@
 //! `impl Buffer` (bounds-checked Pod copies) and `HostMem`, the page-aligned host memory
 //! behind zero-copy buffers.
 
+#[cfg(target_os = "macos")]
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
-use crate::{Buffer, Error, Pod, Result, PAGE_SIZE, sys};
+#[cfg(target_os = "macos")]
+use crate::Buffer;
+use crate::{Error, Pod, Result, PAGE_SIZE, sys};
+#[cfg(target_os = "macos")]
 use crate::objc::{NSUInteger, msg};
 
+#[cfg(target_os = "macos")]
 impl Buffer {
     fn contents(&self) -> *mut u8 {
         // SAFETY: live MTLBuffer; `contents` returns the CPU address of shared storage
@@ -94,7 +99,9 @@ pub static HOSTMEM_MAPPED_LIVE: AtomicIsize = AtomicIsize::new(0);
 /// zero-initialised anonymous memory or a private (copy-on-write) file mapping.
 /// Invariant: `ptr` is PAGE_SIZE-aligned, `len` is a non-zero multiple of PAGE_SIZE, every
 /// byte is initialised, and the memory is uniquely owned (released per `kind`).
+#[derive(Debug)]
 pub struct HostMem {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) ptr: *mut u8,
     pub(super) len: usize,
     pub(super) kind: MemKind,

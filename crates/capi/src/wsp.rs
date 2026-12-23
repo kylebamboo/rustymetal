@@ -668,13 +668,14 @@ mod slice_b_tests {
         let raw_s = [(-0.0_f32).to_bits(), 0x0000_0001_u32, 1.25_f32.to_bits(), (-0.75_f32).to_bits()];
         write_g4_1l(&g4_dir, 4, false, &raw_s);
         write_g4_1l(&g4_1e_dir, 1, true, &[1.0_f32.to_bits()]);
-        let mut rust_m = rustymetal::nn::LlamaModel::load(&g4_dir, Device::Gpu).unwrap();
+        let (rust_dev, c_dev) = if cfg!(target_os = "macos") { (Device::Gpu, 0) } else { (Device::Cpu, 1) };
+        let mut rust_m = rustymetal::nn::LlamaModel::load(&g4_dir, rust_dev).unwrap();
         let mut rust_s = rustymetal::wsp::WeightEditSession::new(&rust_m).unwrap();
         let c_p = CString::new(g4_dir.to_str().unwrap()).unwrap();
         let (mut m, mut sess, mut cache) = (0u64, 0u64, 0u64);
         // SAFETY: Valid C string and aligned stack output pointers.
         unsafe {
-            assert_eq!(rx_model_load_safetensors(c_p.as_ptr(), 0, &mut m), RX_OK);
+            assert_eq!(rx_model_load_safetensors(c_p.as_ptr(), c_dev, &mut m), RX_OK);
             assert_eq!((rx_cache_new(m, &mut cache), rx_wsp_session_new(m, 3, &mut sess)), (RX_OK, RX_OK));
         }
         let d1: [f64; 16] = std::array::from_fn(|i| (i as f64 + 1.0) * 0.13);
@@ -724,7 +725,7 @@ mod slice_b_tests {
         let c_1e = CString::new(g4_1e_dir.to_str().unwrap()).unwrap();
         let (mut m1, mut s1) = (0u64, 0u64);
         // SAFETY: Valid C string and output pointers.
-        unsafe { assert_eq!((rx_model_load_safetensors(c_1e.as_ptr(), 0, &mut m1), rx_wsp_session_new(m1, 2, &mut s1)), (RX_OK, RX_OK)); }
+        unsafe { assert_eq!((rx_model_load_safetensors(c_1e.as_ptr(), c_dev, &mut m1), rx_wsp_session_new(m1, 2, &mut s1)), (RX_OK, RX_OK)); }
         assert_eq!(rx_wsp_scale_expert_scalar(0, 0, 0, 0.5), RX_ERR_INVALID_HANDLE);
         assert_eq!(rx_wsp_scale_expert_scalar(s1, 0, 0, 0.5), RX_ERR_INVALID_ARGUMENT);
         assert_eq!(last_err(), "invalid argument: uniform scaling across all E experts cancels in Gemma 4 post_ffw_norm_2");

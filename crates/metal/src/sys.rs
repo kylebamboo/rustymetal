@@ -4,6 +4,7 @@
 use crate::{Error, Result};
 pub use crate::clonefile::clone_file_exclusive;
 pub use crate::file_nocache::set_file_nocache;
+pub use crate::posix_consts::*;
 use core::ffi::{CStr, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, RawFd};
 

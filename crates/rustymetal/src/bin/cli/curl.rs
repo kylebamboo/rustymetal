@@ -22,10 +22,10 @@ use std::process::{Command, Stdio};
 pub const CURL_BIN: &str = "/usr/bin/curl";
 pub const MAX_REDIRECT_HOPS: usize = 5;
 
-/// Darwin `O_NOFOLLOW` (`<sys/fcntl.h>`).
-pub const O_NOFOLLOW: i32 = 0x0100;
-/// Darwin `ELOOP` returned when `O_NOFOLLOW` encounters a symlink.
-const ELOOP_ERRNO: i32 = 62;
+/// OS/arch `O_NOFOLLOW` (`<fcntl.h>`).
+pub const O_NOFOLLOW: i32 = kernels::metal::sys::O_NOFOLLOW;
+/// OS `ELOOP` returned when `O_NOFOLLOW` encounters a symlink.
+const ELOOP_ERRNO: i32 = kernels::metal::sys::ERRNO_ELOOP;
 
 pub const DOWNLOAD_ALLOWLIST: &[&str] = &[
     "huggingface.co",

@@ -15,10 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MANIFEST_SCHEMA_VERSION: u64 = 1;
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(not(target_os = "macos"))]
-const O_NOFOLLOW: i32 = 0;
+use kernels::metal::sys::O_NOFOLLOW;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

@@ -91,6 +91,11 @@ fn forward_bits(model: u64, toks: &[u32]) -> Vec<u32> {
     }
 }
 
+#[cfg(target_os = "macos")]
+const TEST_C_DEV: i32 = 0;
+#[cfg(not(target_os = "macos"))]
+const TEST_C_DEV: i32 = 1;
+
 #[test]
 fn wsp_capi_handles_pointers_exclusivity_budget_epoch_and_auto_rollback() {
     let dir = make_tmp_dir("soundness");
@@ -99,7 +104,7 @@ fn wsp_capi_handles_pointers_exclusivity_budget_epoch_and_auto_rollback() {
     let mut model = 0u64;
     // SAFETY: `c_dir` is a valid NUL-terminated UTF-8 path and `model` is a valid output pointer.
     unsafe {
-        assert_eq!(rx_model_load_safetensors(c_dir.as_ptr(), 0, &mut model), RX_OK);
+        assert_eq!(rx_model_load_safetensors(c_dir.as_ptr(), TEST_C_DEV, &mut model), RX_OK);
     }
 
     // 1. Null / invalid handle / bad max_forwards / bad opts validation.
@@ -278,7 +283,7 @@ fn wsp_capi_clean_free_epoch_bump_closed_slot_race_and_unaligned_opts_out() {
     let mut model = 0u64;
     // SAFETY: `c_dir` is a valid C string and `model` is an aligned stack output pointer.
     unsafe {
-        assert_eq!(rx_model_load_safetensors(c_dir.as_ptr(), 0, &mut model), RX_OK);
+        assert_eq!(rx_model_load_safetensors(c_dir.as_ptr(), TEST_C_DEV, &mut model), RX_OK);
     }
 
     // 1. Unaligned `out` with `struct_size > V1_SIZE` must NOT write zero-fill bytes before failing.
@@ -343,7 +348,7 @@ fn wsp_capi_poison_recovery_and_active_session_guard_unwind() {
     let mut model = 0u64;
     // SAFETY: `c_dir` is a valid C string and `model` is an aligned stack output pointer.
     unsafe {
-        assert_eq!(rx_model_load_safetensors(c_dir.as_ptr(), 0, &mut model), RX_OK);
+        assert_eq!(rx_model_load_safetensors(c_dir.as_ptr(), TEST_C_DEV, &mut model), RX_OK);
     }
     let model_slot = llama_models().get_cloned(model).ok().unwrap();
 
