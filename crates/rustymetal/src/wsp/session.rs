@@ -9,7 +9,7 @@ mod session_low_rank;
 use super::mutate::{
     MAX_UNDO_SLICE_BYTES, RawColumnBits, RawSliceBits, check_exclusivity, check_wsp_supported,
     count_model_params, read_column_raw, read_scalar_f32_bits, write_columns_inplace,
-    write_scalars_f32_inplace,
+    write_columns_inplace_checked, write_scalars_f32_inplace, write_scalars_f32_inplace_checked,
 };
 use super::ops::{
     ColumnTarget, EditOp, ExpertTarget, TargetKey, compute_projected_col, compute_rank1_col,
@@ -98,6 +98,7 @@ pub struct WeightEditSession {
     expected_epoch: u64,
     lineage_owned: bool,
     rollback_failed_depth: Option<usize>,
+    pub(super) apply_dirty_write: bool,
 }
 
 impl WeightEditSession {
@@ -145,6 +146,7 @@ impl WeightEditSession {
             expected_epoch: model.wsp_edit_epoch,
             lineage_owned: true,
             rollback_failed_depth: None,
+            apply_dirty_write: false,
         })
     }
 
@@ -201,6 +203,18 @@ impl WeightEditSession {
         self.expected_epoch = model.wsp_edit_epoch;
     }
 
+    fn record_dirty_write(&mut self, model: &mut LlamaModel) {
+        self.advance_wsp_epoch(model);
+        model.wsp_mutated = true;
+        model.wsp_patch_digest = None;
+        if self.frames.is_empty() {
+            self.lineage_owned = false;
+        } else {
+            let d = self.frames.len();
+            self.rollback_failed_depth = Some(self.rollback_failed_depth.map_or(d, |p| p.min(d)));
+        }
+    }
+
     fn record_unique(&mut self, key: TargetKey, col: usize, elems: u64) {
         if let std::collections::btree_map::Entry::Vacant(e) = self.unique_edited.entry((key, col)) {
             e.insert(elems);
@@ -248,7 +262,9 @@ impl WeightEditSession {
     pub fn apply(&mut self, model: &mut LlamaModel, op: &EditOp) -> Result<()> {
         self.verify_model(model)?;
         self.check_routed_experts_allowed(op)?;
-        match op {
+        self.apply_dirty_write = false;
+        let res: Result<()> = (|| {
+            match op {
             EditOp::ProjectColumns { layer, target, cols, dir_f32, alpha, norm_preserving } => {
                 if !alpha.is_finite() {
                     return Err(Error::InvalidArgument(format!("alpha must be finite, got {alpha}")));
@@ -440,6 +456,15 @@ impl WeightEditSession {
             EditOp::DampPleRows { table_id, rows, scale_f32_bits, ple_shard_sha256 } => {
                 self.apply_damp_ple_rows(model, *table_id, rows, *scale_f32_bits, ple_shard_sha256)?;
             }
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            if self.apply_dirty_write {
+                self.apply_dirty_write = false;
+                self.record_dirty_write(model);
+            }
+            return Err(e);
         }
         self.advance_wsp_epoch(model);
         self.applied_ops.push(op.clone());
@@ -527,10 +552,15 @@ impl WeightEditSession {
             final_writes.insert(e, next_bits);
         }
         let writes: Vec<(usize, u32)> = final_writes.into_iter().collect();
-        write_scalars_f32_inplace(scale_arr, &storage, &writes)?;
-
-        if let Some(frame) = self.frames.last_mut() {
+        let write_res = write_scalars_f32_inplace_checked(scale_arr, &storage, &writes);
+        if (write_res.is_ok() || matches!(&write_res, Err((_, true))))
+            && let Some(frame) = self.frames.last_mut()
+        {
             frame.saved_scalars.extend(saved_seq);
+        }
+        if let Err((e, submitted)) = write_res {
+            self.apply_dirty_write = submitted;
+            return Err(e);
         }
         let key = TargetKey::Gemma4DownExpsScale(layer);
         let mut cols = Vec::with_capacity(writes.len());
@@ -559,8 +589,9 @@ impl WeightEditSession {
         orig_cols: Vec<(usize, RawColumnBits)>,
         new_cols: Vec<(usize, RawColumnBits)>,
     ) -> Result<()> {
-        write_columns_inplace(w, storage, expert_base, rows, in_features, &new_cols)?;
-        if let Some(frame) = self.frames.last_mut()
+        let write_res = write_columns_inplace_checked(w, storage, expert_base, rows, in_features, &new_cols);
+        if (write_res.is_ok() || matches!(&write_res, Err((_, true))))
+            && let Some(frame) = self.frames.last_mut()
             && !frame.saved_slices.contains_key(&key)
         {
             for (col, orig) in orig_cols {
@@ -568,6 +599,10 @@ impl WeightEditSession {
                     frame.saved_cols.push((key, col, orig));
                 }
             }
+        }
+        if let Err((e, submitted)) = write_res {
+            self.apply_dirty_write = submitted;
+            return Err(e);
         }
         for &(col, _) in &new_cols {
             self.record_unique(key, col, rows as u64);
@@ -631,16 +666,17 @@ impl WeightEditSession {
             Ok(())
         })();
         if let Err(e) = unwind_res {
-            self.advance_wsp_epoch(model);
-            model.wsp_mutated = true;
-            model.wsp_patch_digest = None;
-            let d = self.frames.len();
-            self.rollback_failed_depth = Some(self.rollback_failed_depth.map_or(d, |p| p.min(d)));
+            self.record_dirty_write(model);
             return Err(e);
         }
 
         // 4. All restores succeeded: pop frame and unwind protected/committed directions, keys & logs.
         let Some(frame) = self.frames.pop() else { return Ok(false); };
+        let did_weight_or_op_unwind = !frame.saved_cols.is_empty()
+            || !frame.saved_slices.is_empty()
+            || !frame.saved_scalars.is_empty()
+            || !frame.saved_ple_overlays.is_empty()
+            || frame.applied_len_before < self.applied_ops.len();
         for layer in frame.protected_dirs_pushed.into_iter().rev() {
             if let Some(v) = self.protected_ffn_basis.get_mut(&layer) { v.pop(); }
         }
@@ -653,21 +689,23 @@ impl WeightEditSession {
         for (key, col, _) in frame.unique_edited_added {
             self.unique_edited.remove(&(key, col));
         }
-        self.advance_wsp_epoch(model);
-        if self.lineage_owned && self.rollback_failed_depth.is_some_and(|d| self.frames.len() < d) {
-            self.rollback_failed_depth = None;
-        }
-        if !self.lineage_owned || self.rollback_failed_depth.is_some() {
-            model.wsp_mutated = true;
-            model.wsp_patch_digest = None;
-        } else if self.applied_ops.is_empty() {
-            model.wsp_mutated = self.model_was_mutated_at_start;
-            model.wsp_patch_digest = self.initial_wsp_patch_digest;
-        } else if self.model_was_mutated_at_start {
-            model.wsp_mutated = true;
-            model.wsp_patch_digest = None;
-        } else {
-            model.wsp_patch_digest = Some(report::canonical_patch_digest(&self.applied_ops, self.collinearity_floor));
+        if did_weight_or_op_unwind {
+            self.advance_wsp_epoch(model);
+            if self.lineage_owned && self.rollback_failed_depth.is_some_and(|d| self.frames.len() < d) {
+                self.rollback_failed_depth = None;
+            }
+            if !self.lineage_owned || self.rollback_failed_depth.is_some() {
+                model.wsp_mutated = true;
+                model.wsp_patch_digest = None;
+            } else if self.applied_ops.is_empty() {
+                model.wsp_mutated = self.model_was_mutated_at_start;
+                model.wsp_patch_digest = self.initial_wsp_patch_digest;
+            } else if self.model_was_mutated_at_start {
+                model.wsp_mutated = true;
+                model.wsp_patch_digest = None;
+            } else {
+                model.wsp_patch_digest = Some(report::canonical_patch_digest(&self.applied_ops, self.collinearity_floor));
+            }
         }
         Ok(true)
     }
@@ -677,49 +715,22 @@ impl WeightEditSession {
     pub fn open_snapshots(&self) -> usize { self.frames.len() }
     pub fn unique_weights_edited(&self) -> u64 { self.unique_edited.values().copied().sum() }
     pub fn total_model_params(&self) -> u64 { self.total_model_params }
-
     pub fn weights_edited_pct(&self) -> f64 {
-        if self.total_model_params == 0 {
-            0.0
-        } else {
-            (self.unique_weights_edited() as f64) * 100.0 / (self.total_model_params as f64)
-        }
+        if self.total_model_params == 0 { 0.0 } else { (self.unique_weights_edited() as f64) * 100.0 / (self.total_model_params as f64) }
     }
-
-    pub(crate) fn is_inkling2(&self) -> bool {
-        self.fingerprint.is_inkling2
-    }
-
+    pub(crate) fn is_inkling2(&self) -> bool { self.fingerprint.is_inkling2 }
     pub(crate) fn has_committed_basis(&self, layer: usize, target: TensorTarget) -> bool {
-        self.committed_basis
-            .get(&(layer, target))
-            .is_some_and(|v| !v.is_empty())
+        self.committed_basis.get(&(layer, target)).is_some_and(|v| !v.is_empty())
     }
-
     /// Deterministic JSON report of applied edits, per-layer counts, deduplicated
     /// `unique_weights_edited`, `total_model_params`, `weights_edited_pct`, and canonical GGUF
     /// tensor names + column indices for downstream `verify-quant`.
-    pub fn edits_json(&self) -> String {
-        report::edits_json(self)
-    }
-
-    /// Canonical SHA-256 digest of the session's ordered `applied_ops` and effective
-    /// `collinearity_floor`.
-    pub fn ops_digest(&self) -> [u8; 32] {
-        report::canonical_patch_digest(&self.applied_ops, self.collinearity_floor)
-    }
-
-    pub(crate) fn collinearity_floor(&self) -> f64 {
-        self.collinearity_floor
-    }
-
-    pub(crate) fn protected_ffn_basis_map(&self) -> &BTreeMap<usize, Vec<Vec<f64>>> {
-        &self.protected_ffn_basis
-    }
-
-    pub(crate) fn committed_basis_map(&self) -> &BTreeMap<(usize, TensorTarget), Vec<Vec<f64>>> {
-        &self.committed_basis
-    }
+    pub fn edits_json(&self) -> String { report::edits_json(self) }
+    /// Canonical SHA-256 digest of the session's ordered `applied_ops` and effective `collinearity_floor`.
+    pub fn ops_digest(&self) -> [u8; 32] { report::canonical_patch_digest(&self.applied_ops, self.collinearity_floor) }
+    pub(crate) fn collinearity_floor(&self) -> f64 { self.collinearity_floor }
+    pub(crate) fn protected_ffn_basis_map(&self) -> &BTreeMap<usize, Vec<Vec<f64>>> { &self.protected_ffn_basis }
+    pub(crate) fn committed_basis_map(&self) -> &BTreeMap<(usize, TensorTarget), Vec<Vec<f64>>> { &self.committed_basis }
 
     pub(crate) fn install_restored_bases(
         &mut self,

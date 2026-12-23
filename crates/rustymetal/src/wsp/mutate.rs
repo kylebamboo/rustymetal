@@ -538,14 +538,16 @@ pub(crate) fn write_slice_inplace(
 
 /// Stage `cols` into one tiny temporary [`Storage`] and scatter-write every column in-place into
 /// `storage` via `copy_into_b{16,32}` inside a single Metal command buffer (`commit_and_wait`).
-pub(crate) fn write_columns_inplace(
+/// Write raw column bits in-place, returning `Err((err, submitted))` where `submitted` is `true`
+/// iff the Metal command buffer was submitted via `commit_and_wait` (uncertain GPU state).
+pub(crate) fn write_columns_inplace_checked(
     w: &Array,
     storage: &Storage,
     expert_base: usize,
     rows: usize,
     in_features: usize,
     cols: &[(usize, RawColumnBits)],
-) -> Result<()> {
+) -> std::result::Result<(), (Error, bool)> {
     if cols.is_empty() || rows == 0 {
         return Ok(());
     }
@@ -553,55 +555,55 @@ pub(crate) fn write_columns_inplace(
     let total_elems = cols
         .len()
         .checked_mul(rows)
-        .ok_or_else(|| Error::InvalidArgument("column write element count overflow".into()))?;
-    let mut staging = Storage::alloc(total_elems * dt.size())?;
+        .ok_or_else(|| (Error::InvalidArgument("column write element count overflow".into()), false))?;
+    let mut staging = Storage::alloc(total_elems * dt.size()).map_err(|e| (e, false))?;
     match dt.size() {
         4 => {
             let mut flat = Vec::with_capacity(total_elems);
             for (_, col_bits) in cols {
                 let RawColumnBits::U32(v) = col_bits else {
-                    return Err(Error::Internal("expected U32 bits for 32-bit weight".into()));
+                    return Err((Error::Internal("expected U32 bits for 32-bit weight".into()), false));
                 };
                 if v.len() != rows {
-                    return Err(Error::Internal(format!(
-                        "column length {} != rows {rows}",
-                        v.len()
-                    )));
+                    return Err((
+                        Error::Internal(format!("column length {} != rows {rows}", v.len())),
+                        false,
+                    ));
                 }
                 flat.extend_from_slice(v);
             }
-            staging.write(0, &flat)?;
+            staging.write(0, &flat).map_err(|e| (e, false))?;
         }
         _ => {
             let mut flat = Vec::with_capacity(total_elems);
             for (_, col_bits) in cols {
                 let RawColumnBits::U16(v) = col_bits else {
-                    return Err(Error::Internal("expected U16 bits for 16-bit weight".into()));
+                    return Err((Error::Internal("expected U16 bits for 16-bit weight".into()), false));
                 };
                 if v.len() != rows {
-                    return Err(Error::Internal(format!(
-                        "column length {} != rows {rows}",
-                        v.len()
-                    )));
+                    return Err((
+                        Error::Internal(format!("column length {} != rows {rows}", v.len())),
+                        false,
+                    ));
                 }
                 flat.extend_from_slice(v);
             }
-            staging.write(0, &flat)?;
+            staging.write(0, &flat).map_err(|e| (e, false))?;
         }
     }
 
-    let ctx = crate::context()?;
+    let ctx = crate::context().map_err(|e| (e, false))?;
     let kname = if dt.size() == 4 { "copy_into_b32" } else { "copy_into_b16" };
-    let pso = ctx.pipeline(kname)?;
+    let pso = ctx.pipeline(kname).map_err(|e| (e, false))?;
     let rows_u32 = u32::try_from(rows)
-        .map_err(|_| Error::Unsupported("column height beyond u32::MAX".into()))?;
+        .map_err(|_| (Error::Unsupported("column height beyond u32::MAX".into()), false))?;
     let row_stride = i64::try_from(in_features)
-        .map_err(|_| Error::Unsupported("row stride beyond i64::MAX".into()))?;
+        .map_err(|_| (Error::Unsupported("row stride beyond i64::MAX".into()), false))?;
     let base_off = w.offset() + expert_base;
 
     autorelease_pool(|| {
-        let cb = ctx.queue.command_buffer()?;
-        let enc = cb.compute_encoder()?;
+        let cb = ctx.queue.command_buffer().map_err(|e| (e, false))?;
+        let enc = cb.compute_encoder().map_err(|e| (e, false))?;
         enc.set_pipeline(&pso);
         enc.set_buffer(0, staging.buffer(), 0);
         enc.set_buffer(1, storage.buffer(), 0);
@@ -625,37 +627,51 @@ pub(crate) fn write_columns_inplace(
             enc.dispatch_threads(MTLSize::x(rows), MTLSize::x(THREADGROUP));
         }
         enc.end_encoding();
-        cb.commit_and_wait()
+        cb.commit_and_wait().map_err(|e| (e, true))
     })
 }
 
-/// Write raw `u32` bits of one or more `F32` scalar elements in-place into a 1-D `F32` tensor
-/// (`down_exps_scale`) via `copy_into_b32` in one command buffer (`commit_and_wait`).
-pub(crate) fn write_scalars_f32_inplace(
+pub(crate) fn write_columns_inplace(
+    w: &Array,
+    storage: &Storage,
+    expert_base: usize,
+    rows: usize,
+    in_features: usize,
+    cols: &[(usize, RawColumnBits)],
+) -> Result<()> {
+    write_columns_inplace_checked(w, storage, expert_base, rows, in_features, cols).map_err(|(e, _)| e)
+}
+
+/// Write raw `u32` bits of one or more `F32` scalar elements in-place, returning
+/// `Err((err, submitted))` where `submitted` is `true` iff `commit_and_wait` was called.
+pub(crate) fn write_scalars_f32_inplace_checked(
     w: &Array,
     storage: &Storage,
     entries: &[(usize, u32)],
-) -> Result<()> {
+) -> std::result::Result<(), (Error, bool)> {
     if entries.is_empty() {
         return Ok(());
     }
     if w.dtype() != Dtype::F32 {
-        return Err(Error::Unsupported(format!(
-            "write_scalars_f32_inplace requires F32 tensor, got {:?}",
-            w.dtype()
-        )));
+        return Err((
+            Error::Unsupported(format!(
+                "write_scalars_f32_inplace requires F32 tensor, got {:?}",
+                w.dtype()
+            )),
+            false,
+        ));
     }
-    let mut staging = Storage::alloc(entries.len() * 4)?;
+    let mut staging = Storage::alloc(entries.len() * 4).map_err(|e| (e, false))?;
     let flat: Vec<u32> = entries.iter().map(|&(_, b)| b).collect();
-    staging.write(0, &flat)?;
+    staging.write(0, &flat).map_err(|e| (e, false))?;
 
-    let ctx = crate::context()?;
-    let pso = ctx.pipeline("copy_into_b32")?;
+    let ctx = crate::context().map_err(|e| (e, false))?;
+    let pso = ctx.pipeline("copy_into_b32").map_err(|e| (e, false))?;
     let base_off = w.offset();
 
     autorelease_pool(|| {
-        let cb = ctx.queue.command_buffer()?;
-        let enc = cb.compute_encoder()?;
+        let cb = ctx.queue.command_buffer().map_err(|e| (e, false))?;
+        let enc = cb.compute_encoder().map_err(|e| (e, false))?;
         enc.set_pipeline(&pso);
         enc.set_buffer(0, staging.buffer(), 0);
         enc.set_buffer(1, storage.buffer(), 0);
@@ -678,6 +694,16 @@ pub(crate) fn write_scalars_f32_inplace(
             enc.dispatch_threads(MTLSize::x(1), MTLSize::x(1));
         }
         enc.end_encoding();
-        cb.commit_and_wait()
+        cb.commit_and_wait().map_err(|e| (e, true))
     })
+}
+
+/// Write raw `u32` bits of one or more `F32` scalar elements in-place into a 1-D `F32` tensor
+/// (`down_exps_scale`) via `copy_into_b32` in one command buffer (`commit_and_wait`).
+pub(crate) fn write_scalars_f32_inplace(
+    w: &Array,
+    storage: &Storage,
+    entries: &[(usize, u32)],
+) -> Result<()> {
+    write_scalars_f32_inplace_checked(w, storage, entries).map_err(|(e, _)| e)
 }
