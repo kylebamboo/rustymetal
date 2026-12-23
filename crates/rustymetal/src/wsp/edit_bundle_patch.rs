@@ -2,13 +2,15 @@
 //! report formatter for `edit.safetensors` bundles (`< 500 MiB` peak RAM, zero GPU init).
 
 use super::io::{
-    STREAM_CHUNK_BYTES, StagedGuard, candidate_weight_names, check_distinct_dirs,
-    discover_shards_and_map, patch_native_float_bytes, random_hex_16, read_config_num_layers,
-    stage_cow_or_copy, write_bytes_at_chunked,
+    STREAM_CHUNK_BYTES, StagedGuard, check_distinct_dirs, discover_shards_and_map,
+    patch_native_float_bytes, random_hex_16, read_config_num_layers, stage_cow_or_copy,
+    write_bytes_at_chunked,
 };
+use super::targets::candidate_weight_names;
 use super::{EditBundle, EditBundleEntry, EditRegionScale};
 use crate::json;
 use crate::safetensors::{TensorInfo, parse_header_from_file, read_tensor_bytes_unmapped};
+use crate::sha256::Sha256;
 use crate::{Dtype, Error, Result};
 use kernels::metal::sys::O_NOFOLLOW;
 use reference::fp::{bf16_to_f32, f32_to_bf16};
@@ -27,6 +29,11 @@ pub struct PatchEditBundleOpts {
     pub mxfp8_opts: Mxfp8FeedbackOpts,
     /// When `true` (default), patch MTP layers (`layer >= num_hidden_layers`) if present in bundle.
     pub include_mtp: bool,
+    /// When `true`, stream-copy shards instead of APFS CoW cloning.
+    pub copy_shards: bool,
+    /// When `true`, skip untouched shards and aux files, writing only modified shards plus
+    /// `patch_manifest.json` (`3-60 GB` overlay instead of full repo).
+    pub dirty_shards_only: bool,
 }
 
 impl Default for PatchEditBundleOpts {
@@ -35,6 +42,8 @@ impl Default for PatchEditBundleOpts {
             region_scale: EditRegionScale::default(),
             mxfp8_opts: Mxfp8FeedbackOpts::default(),
             include_mtp: true,
+            copy_shards: false,
+            dirty_shards_only: false,
         }
     }
 }
@@ -44,6 +53,8 @@ impl Default for PatchEditBundleOpts {
 pub struct PatchedTensorReport {
     pub bundle_key: String,
     pub hf_tensor_name: String,
+    pub weight_shard: String,
+    pub scale_shard: Option<String>,
     pub format: String,
     pub gain_applied: f64,
     pub audit: Mxfp8FeedbackAudit,
@@ -52,8 +63,12 @@ pub struct PatchedTensorReport {
 /// Summary returned by [`patch_safetensors_dir_from_edit_bundle`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditBundlePatchReport {
+    pub wsp_patch_digest: String,
+    pub dirty_shards_only: bool,
     pub shards_patched: usize,
     pub shards_cloned: usize,
+    pub dirty_shards: Vec<String>,
+    pub untouched_shards: Vec<String>,
     pub tensors: Vec<PatchedTensorReport>,
 }
 
@@ -296,14 +311,20 @@ pub fn patch_safetensors_dir_from_edit_bundle(
 
     let mut staged_shards: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut shards_cloned = 0usize;
+    let mut untouched_shards: Vec<String> = Vec::new();
     for (shard, canon_src_shard) in &canon_shards {
         let is_touched = touched_shards.contains(shard);
+        if !is_touched && opts.dirty_shards_only {
+            untouched_shards.push(shard.clone());
+            continue;
+        }
         let tmp = stage_cow_or_copy(
             canon_src_shard,
             &canon_out_dir,
             &dst_dir_fd,
             &rand,
             is_touched,
+            opts.copy_shards,
             &mut guard,
             &mut copy_buf,
         )?;
@@ -312,6 +333,11 @@ pub fn patch_safetensors_dir_from_edit_bundle(
         }
         staged_shards.insert(shard.clone(), tmp);
     }
+
+    let mut digest_hasher = Sha256::new();
+    digest_hasher.update(b"rustymetal-wsp-edit-bundle-patch-v1\0");
+    digest_hasher.update_u64_le(opts.mxfp8_opts.rounds as u64);
+    digest_hasher.update(&[opts.mxfp8_opts.max_scale_bump]);
 
     let mut reports = Vec::with_capacity(plans.len());
     for plan in &plans {
@@ -322,6 +348,18 @@ pub fn patch_safetensors_dir_from_edit_bundle(
                 plan.entry.bundle_key()
             )));
         }
+        digest_hasher.update_len_prefixed(plan.entry.bundle_key().as_bytes());
+        digest_hasher.update_len_prefixed(plan.hf_weight_name.as_bytes());
+        digest_hasher.update_u64_le(plan.gain.to_bits());
+        digest_hasher.update_u64_le(plan.entry.rank as u64);
+        digest_hasher.update_u64_le(plan.entry.out_features as u64);
+        digest_hasher.update_u64_le(plan.entry.in_features as u64);
+        for &v in &p_scaled {
+            digest_hasher.update_u64_le(v.to_bits());
+        }
+        for &v in &plan.entry.q_f64 {
+            digest_hasher.update_u64_le(v.to_bits());
+        }
 
         let w_staged_path = &staged_shards[&plan.weight_shard];
         let mut w_bytes = read_tensor_bytes_unmapped(
@@ -329,7 +367,7 @@ pub fn patch_safetensors_dir_from_edit_bundle(
             plan.weight_data_start,
             &plan.weight_info,
         )?;
-        let (fmt_label, audit) = match &plan.format {
+        let (fmt_label, scale_shard_opt, audit) = match &plan.format {
             SpineFormatPlan::Mxfp8 { scale_shard, scale_data_start, scale_info } => {
                 let s_staged_path = &staged_shards[scale_shard];
                 let mut s_bytes =
@@ -369,7 +407,7 @@ pub fn patch_safetensors_dir_from_edit_bundle(
                     (*scale_data_start + scale_info.begin) as u64,
                     &s_bytes,
                 )?;
-                ("MXFP8", audit)
+                ("MXFP8", Some(scale_shard.clone()), audit)
             }
             SpineFormatPlan::Fp8BlockScale {
                 scale_shard,
@@ -445,7 +483,7 @@ pub fn patch_safetensors_dir_from_edit_bundle(
                     (*scale_data_start + scale_info.begin) as u64,
                     &s_raw,
                 )?;
-                ("FP8_F32SCALE", audit)
+                ("FP8_F32SCALE", Some(scale_shard.clone()), audit)
             }
             SpineFormatPlan::NativeFloat(dt) => {
                 let audit = patch_native_float_bytes(
@@ -474,13 +512,15 @@ pub fn patch_safetensors_dir_from_edit_bundle(
                     Dtype::F32 => "F32",
                     Dtype::U32 => "U32",
                 };
-                (label, audit)
+                (label, None, audit)
             }
         };
 
         reports.push(PatchedTensorReport {
             bundle_key: plan.entry.bundle_key(),
             hf_tensor_name: plan.hf_weight_name.clone(),
+            weight_shard: plan.weight_shard.clone(),
+            scale_shard: scale_shard_opt,
             format: fmt_label.to_string(),
             gain_applied: plan.gain,
             audit,
@@ -497,18 +537,22 @@ pub fn patch_safetensors_dir_from_edit_bundle(
         f.sync_all().map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
     }
 
-    let mut staged_aux: Vec<(String, PathBuf)> = Vec::with_capacity(aux_files.len());
-    for (fname, canon_src_aux) in &aux_files {
-        let tmp = stage_cow_or_copy(
-            canon_src_aux,
-            &canon_out_dir,
-            &dst_dir_fd,
-            &rand,
-            false,
-            &mut guard,
-            &mut copy_buf,
-        )?;
-        staged_aux.push((fname.clone(), tmp));
+    let mut staged_aux: Vec<(String, PathBuf)> = Vec::new();
+    if !opts.dirty_shards_only {
+        staged_aux.reserve(aux_files.len());
+        for (fname, canon_src_aux) in &aux_files {
+            let tmp = stage_cow_or_copy(
+                canon_src_aux,
+                &canon_out_dir,
+                &dst_dir_fd,
+                &rand,
+                false,
+                opts.copy_shards,
+                &mut guard,
+                &mut copy_buf,
+            )?;
+            staged_aux.push((fname.clone(), tmp));
+        }
     }
 
     for (shard, tmp) in &staged_shards {
@@ -522,9 +566,16 @@ pub fn patch_safetensors_dir_from_edit_bundle(
         guard.disarm(tmp);
     }
 
+    let wsp_patch_digest = digest_hasher.finalize_hex();
+    let dirty_shards: Vec<String> = touched_shards.into_iter().collect();
+
     Ok(EditBundlePatchReport {
-        shards_patched: touched_shards.len(),
+        wsp_patch_digest,
+        dirty_shards_only: opts.dirty_shards_only,
+        shards_patched: dirty_shards.len(),
         shards_cloned,
+        dirty_shards,
+        untouched_shards,
         tensors: reports,
     })
 }
@@ -533,22 +584,24 @@ fn json_num(v: f64) -> String {
     if v.is_finite() { format!("{v:.9}") } else { "null".to_string() }
 }
 
-/// Format `wsp_patch_report.json` with per-tensor `Mxfp8FeedbackAudit` metrics.
+/// Format `wsp_patch_report.json` with `wsp_patch_digest` and per-tensor `Mxfp8FeedbackAudit`.
 pub fn format_patch_report_json(
     model_dir: &Path,
     edit_path: &Path,
     out_dir: &Path,
     report: &EditBundlePatchReport,
 ) -> String {
-    let mut out = String::from("{\n  \"schema_version\": 1,\n  \"model_dir\": ");
+    let mut out = String::from("{\n  \"schema_version\": 1,\n  \"wsp_patch_digest\": ");
+    json::write_string(&report.wsp_patch_digest, &mut out);
+    out.push_str(",\n  \"model_dir\": ");
     json::write_string(&model_dir.to_string_lossy(), &mut out);
     out.push_str(",\n  \"edit_bundle\": ");
     json::write_string(&edit_path.to_string_lossy(), &mut out);
     out.push_str(",\n  \"out_dir\": ");
     json::write_string(&out_dir.to_string_lossy(), &mut out);
     out.push_str(&format!(
-        ",\n  \"shards_patched\": {},\n  \"shards_cloned\": {},\n  \"tensors\": [\n",
-        report.shards_patched, report.shards_cloned
+        ",\n  \"dirty_shards_only\": {},\n  \"shards_patched\": {},\n  \"shards_cloned\": {},\n  \"tensors\": [\n",
+        report.dirty_shards_only, report.shards_patched, report.shards_cloned
     ));
     for (idx, t) in report.tensors.iter().enumerate() {
         out.push_str("    {\n      \"bundle_key\": ");
@@ -570,6 +623,59 @@ pub fn format_patch_report_json(
             json_num(t.audit.orth_noise_rel_rms),
         ));
         if idx + 1 < report.tensors.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+/// Format `patch_manifest.json` for `--dirty-shards-only` overlays.
+pub fn format_patch_manifest_json(
+    model_dir: &Path,
+    edit_path: &Path,
+    report: &EditBundlePatchReport,
+) -> String {
+    let mut out = String::from(
+        "{\n  \"schema_version\": 1,\n  \"format\": \"rustymetal.wsp.dirty_shard_overlay/1\",\n  \"wsp_patch_digest\": ",
+    );
+    json::write_string(&report.wsp_patch_digest, &mut out);
+    out.push_str(",\n  \"base_model_dir\": ");
+    json::write_string(&model_dir.to_string_lossy(), &mut out);
+    out.push_str(",\n  \"edit_bundle\": ");
+    json::write_string(&edit_path.to_string_lossy(), &mut out);
+    out.push_str(",\n  \"dirty_shards\": [");
+    for (i, s) in report.dirty_shards.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        json::write_string(s, &mut out);
+    }
+    out.push_str("],\n  \"untouched_shards\": [");
+    for (i, s) in report.untouched_shards.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        json::write_string(s, &mut out);
+    }
+    out.push_str("],\n  \"patched_tensors\": [\n");
+    for (i, t) in report.tensors.iter().enumerate() {
+        out.push_str("    {\"bundle_key\": ");
+        json::write_string(&t.bundle_key, &mut out);
+        out.push_str(", \"hf_tensor_name\": ");
+        json::write_string(&t.hf_tensor_name, &mut out);
+        out.push_str(", \"weight_shard\": ");
+        json::write_string(&t.weight_shard, &mut out);
+        out.push_str(", \"scale_shard\": ");
+        match &t.scale_shard {
+            Some(s) => json::write_string(s, &mut out),
+            None => out.push_str("null"),
+        }
+        out.push_str(", \"format\": ");
+        json::write_string(&t.format, &mut out);
+        out.push_str(&format!(", \"gain_applied\": {}}}", json_num(t.gain_applied)));
+        if i + 1 < report.tensors.len() {
             out.push(',');
         }
         out.push('\n');

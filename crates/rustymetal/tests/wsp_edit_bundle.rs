@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
 //! Verification tests for `edit.safetensors` bundle interchange, `EditRegionScale`, safetensors
 //! `"F8_E8M0"` + streaming rewrite, offline APFS CoW shard patching (incl. HF `snapshots/<rev>/`
-//! symlinks & cross-shard scales), `rustymetal wsp apply-edit` CLI, and transactional
+//! symlinks & cross-shard scales), `rustymetal wsp apply-edits` CLI, and transactional
 //! `WeightEditSession::apply_edit_bundle` + `evaluate_guards` + 0-ULP `rollback()`.
 
 use reference::dtype::Dtype;
@@ -378,6 +378,8 @@ fn offline_cow_patcher_bf16_mxfp8_cross_shard_hf_symlinks_and_cli() {
         },
         mxfp8_opts: Mxfp8FeedbackOpts::default(),
         include_mtp: true,
+        copy_shards: false,
+        dirty_shards_only: false,
     };
     assert!(patch_safetensors_dir_from_edit_bundle(&snap, &bundle, &snap, &opts).is_err());
 
@@ -460,28 +462,28 @@ fn offline_cow_patcher_bf16_mxfp8_cross_shard_hf_symlinks_and_cli() {
     assert_eq!(std::fs::read(blobs.join("blob_s2")).unwrap(), s2_data);
     assert_eq!(std::fs::read(blobs.join("blob_s3")).unwrap(), s3_data);
 
-    // End-to-end CLI invocation: `rustymetal wsp apply-edit ...` writes wsp_patch_report.json.
+    // End-to-end CLI invocation: `rustymetal wsp apply-edits ...` writes wsp_patch_report.json.
     let cli_out = tmp.0.join("cli_out");
     let bin = env!("CARGO_BIN_EXE_rustymetal");
     let status = Command::new(bin)
         .args([
             "wsp",
-            "apply-edit",
+            "apply-edits",
             "--model",
             snap.to_str().unwrap(),
-            "--edit",
+            "--edits",
             edit_path.to_str().unwrap(),
             "--out",
             cli_out.to_str().unwrap(),
-            "--prelude-gain",
+            "--scale",
             "1.0",
-            "--loop-gain",
+            "--loop-scale",
             "1.25",
-            "--coda-gain",
+            "--coda-scale",
             "1.5",
-            "--mtp-gain",
+            "--mtp-scale",
             "1.5",
-            "--rounds",
+            "--feedback-rounds",
             "4",
         ])
         .output()
@@ -494,6 +496,13 @@ fn offline_cow_patcher_bf16_mxfp8_cross_shard_hf_symlinks_and_cli() {
     );
     let report_raw = std::fs::read_to_string(cli_out.join("wsp_patch_report.json")).unwrap();
     let report_json = json::parse(&report_raw).unwrap();
+    assert_eq!(
+        report_json
+            .get("wsp_patch_digest")
+            .and_then(json::Json::as_str)
+            .map(str::len),
+        Some(64)
+    );
     assert_eq!(report_json.get("shards_patched").and_then(json::Json::as_u64), Some(2));
     assert_eq!(report_json.get("shards_cloned").and_then(json::Json::as_u64), Some(1));
     let tensors_arr = report_json.get("tensors").and_then(json::Json::as_array).unwrap();
@@ -505,12 +514,17 @@ fn offline_cow_patcher_bf16_mxfp8_cross_shard_hf_symlinks_and_cli() {
         assert!(t.get("orth_noise_rel_rms").and_then(json::Json::as_f64).is_some());
     }
 
-    // CLI bad flag exits 2.
+    // CLI bad flag exits 2 (and old singular `apply-edit` is removed).
     let bad_cli = Command::new(bin)
-        .args(["wsp", "apply-edit", "--rounds", "0"])
+        .args(["wsp", "apply-edits", "--feedback-rounds", "0"])
         .output()
         .unwrap();
     assert_eq!(bad_cli.status.code(), Some(2));
+    let old_singular = Command::new(bin)
+        .args(["wsp", "apply-edit", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(old_singular.status.code(), Some(2));
 
     // Confirm read_tensor_bytes_unmapped helper reads exact range on disk.
     let info = st2.info("model.language_model.layers.78.mlp.down_proj.weight").unwrap();

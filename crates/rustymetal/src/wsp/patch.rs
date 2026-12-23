@@ -1,12 +1,19 @@
-//! Read-only in-memory `--wsp-patch <edits.json|session.json>` overlay loader
-//! (`docs/FP_CONTRACT_WSP.md` §11.3).
+//! Read-only in-memory `--wsp-patch <edits.json|session.json|edit.safetensors>` overlay loader
+//! (`docs/FP_CONTRACT_WSP.md` §11.3, §12.6).
+//!
+//! Runtime hot-load alignment: always extend existing `--wsp-patch` (with follow-up serve flags
+//! `--wsp-scale` / `--wsp-loop-scale` / `--wsp-coda-scale`) rather than adding a competing
+//! `--lowrank-edit` flag.
 
 use super::atomic_io::{MAX_WSP_JSON_BYTES, read_bounded_file, read_bounded_utf8};
+use super::edit_bundle::{EditRegionScale, parse_edit_bundle_safetensors};
 use super::identity::MAX_W0_CONFIG_BYTES;
+use super::mutate::detach_mapped_float_wsp_targets;
 use super::report::{
     ParsedReplayOp, canonical_patch_digest, parse_edits_json_v2,
 };
 use super::report_replay::replay_parsed_ops;
+use super::session::WeightEditSession;
 use super::state::{ParsedSessionState, SESSION_JSON_FORMAT, check_w0_identity_match};
 use crate::finetune::export::{is_inkling2_hf_config, is_quantized_or_mixed_hf_dir};
 use crate::json::{self, Json};
@@ -67,18 +74,85 @@ fn is_session_json(root: &Json) -> bool {
         && root.get("schema_version").and_then(Json::as_u64).is_some()
 }
 
-/// Auto-detect `session.json` (`schema_version: 1`) vs `edits.json` (`schema_version: 2`) at
-/// `patch_path`, validate against `model` (and `model_path` headers), replay `ops[]` onto `model`
-/// once in memory (installing no MGS basis, atomic rollback on error), and record
-/// `model.wsp_mutated` + `model.wsp_patch_digest`.
+fn is_safetensors_ext(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+}
+
+/// Auto-detect `edit.safetensors`, `session.json` (`schema_version: 1`), or `edits.json`
+/// (`schema_version: 2/3`) at `patch_path`, validate against `model` (and `model_path` headers),
+/// apply onto `model` once in memory (installing no MGS basis, atomic rollback on error), and
+/// record `model.wsp_mutated` + `model.wsp_patch_digest`.
 pub fn apply_wsp_patch_file(
     model: &mut LlamaModel,
     model_path: &Path,
     patch_path: &Path,
 ) -> Result<WspPatchReport> {
+    apply_wsp_patch_file_with_scale(
+        model,
+        model_path,
+        patch_path,
+        &EditRegionScale::default(),
+        false,
+    )
+}
+
+/// Like [`apply_wsp_patch_file`], with explicit [`EditRegionScale`] and `include_mtp` for
+/// `.safetensors` low-rank edit bundles (extending `--wsp-patch` without adding `--lowrank-edit`).
+pub fn apply_wsp_patch_file_with_scale(
+    model: &mut LlamaModel,
+    model_path: &Path,
+    patch_path: &Path,
+    region_scale: &EditRegionScale,
+    include_mtp: bool,
+) -> Result<WspPatchReport> {
     check_wsp_patch_model_path(model_path)?;
     if model.inkling2.is_none() && model.config.quantization.is_some() {
         return Err(Error::Unsupported(WSP_PATCH_UNSUPPORTED_MODEL_ERR.into()));
+    }
+    if is_safetensors_ext(patch_path) {
+        let bundle = parse_edit_bundle_safetensors(patch_path)?;
+        if model.inkling2.is_some() {
+            detach_mapped_float_wsp_targets(model)?;
+        }
+        let prev_mutated = model.wsp_mutated;
+        let prev_digest = model.wsp_patch_digest;
+        let mut session = WeightEditSession::new(model)?;
+        let ops_applied = match session.apply_edit_bundle(model, &bundle, region_scale, include_mtp) {
+            Ok(n) => n,
+            Err(e) => {
+                if !model.wsp_mutated {
+                    model.wsp_mutated = prev_mutated;
+                    model.wsp_patch_digest = prev_digest;
+                } else if prev_mutated && model.wsp_patch_digest == prev_digest {
+                    // Clean rollback onto an already-patched model preserved `prev_digest`.
+                } else {
+                    model.wsp_patch_digest = None;
+                }
+                return Err(e);
+            }
+        };
+        let digest = if ops_applied > 0 {
+            if prev_mutated {
+                model.wsp_mutated = true;
+                model.wsp_patch_digest = None;
+                None
+            } else {
+                let d = canonical_patch_digest(&session.applied_ops, session.collinearity_floor());
+                model.wsp_mutated = true;
+                model.wsp_patch_digest = Some(d);
+                Some(d)
+            }
+        } else {
+            model.wsp_mutated = prev_mutated;
+            model.wsp_patch_digest = prev_digest;
+            None
+        };
+        return Ok(WspPatchReport {
+            ops_applied,
+            digest,
+            from_session_state: false,
+        });
     }
     let text = read_bounded_utf8(patch_path, MAX_WSP_JSON_BYTES)?;
     apply_wsp_patch_str(model, Some(model_path), &text)
