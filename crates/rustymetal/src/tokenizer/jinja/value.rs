@@ -7,6 +7,15 @@ use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
+/// Maximum rendered template / string output size in bytes (32 MiB).
+pub(super) const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum length of a generated range or repeated/concatenated sequence.
+pub(super) const MAX_RANGE_LEN: usize = 262_144;
+/// Maximum recursion depth for parsing, rendering, and JSON serialization.
+pub(super) const MAX_NESTING_DEPTH: usize = 64;
+/// Maximum indentation width or printf precision/width.
+pub(super) const MAX_INDENT: usize = 1024;
+
 /// Mutable namespace created by `namespace(k=v, ...)` (`{% set ns.k = ... %}`).
 pub type SharedNamespace = Rc<RefCell<Vec<(String, Value)>>>;
 
@@ -122,101 +131,45 @@ impl Value {
         }
     }
 
+    /// Fallible render for `{{ expr }}` and `~` string concatenation (`Undefined` renders as `""`),
+    /// enforcing nesting depth, cycle detection, and output byte limits.
+    pub fn try_render(&self) -> Result<String> {
+        let mut out = String::new();
+        let mut visiting = Vec::new();
+        write_render_val(self, &mut out, 0, &mut visiting)?;
+        Ok(out)
+    }
+
+    /// Fallible Python-style `repr` used inside container stringification and `%r`.
+    pub fn try_repr(&self) -> Result<String> {
+        let mut out = String::new();
+        let mut visiting = Vec::new();
+        write_repr_val(self, &mut out, 0, &mut visiting)?;
+        Ok(out)
+    }
+
     /// Render for `{{ expr }}` and `~` string concatenation (`Undefined` renders as `""`).
     pub fn render(&self) -> String {
-        match self {
-            Value::Undefined => String::new(),
-            Value::None => "None".into(),
-            Value::Bool(true) => "True".into(),
-            Value::Bool(false) => "False".into(),
-            Value::Int(i) => i.to_string(),
-            Value::Float(f) => format_python_float(*f),
-            Value::Str(s) => s.clone(),
-            Value::List(items) => format_seq(items, '[', ']', false),
-            Value::Tuple(items) => format_seq(items, '(', ')', items.len() == 1),
-            Value::Map(entries) => format_map(entries),
-            Value::Namespace(ns) => {
-                let b = ns.borrow();
-                let mut s = String::from("namespace(");
-                for (i, (k, v)) in b.iter().enumerate() {
-                    if i > 0 {
-                        s.push_str(", ");
-                    }
-                    s.push_str(k);
-                    s.push('=');
-                    s.push_str(&v.repr());
-                }
-                s.push(')');
-                s
-            }
-            Value::Builtin(_) => "<built-in function>".into(),
-        }
+        self.try_render()
+            .unwrap_or_else(|_| "<max depth exceeded>".into())
     }
 
     /// Python-style `repr` used inside container stringification and `%r`.
     pub fn repr(&self) -> String {
-        match self {
-            Value::Str(s) => python_quote_str(s),
-            other => other.render(),
-        }
+        self.try_repr()
+            .unwrap_or_else(|_| "<max depth exceeded>".into())
     }
 
     /// Value equality following Python/Jinja2 rules (`bool` is distinct from non-0/1 ints in
     /// templates; `1 == 1.0`; `True == 1` is avoided where `is boolean` / `== true` is used,
     /// except `Int`/`Float` cross-compare cleanly; `Map` compares key/value sets).
     pub fn equals(&self, other: &Value) -> bool {
-        match (self, other) {
-            (Value::Undefined, Value::Undefined) | (Value::None, Value::None) => true,
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::Int(a), Value::Int(b)) => a == b,
-            (Value::Float(a), Value::Float(b)) => a == b,
-            (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => (*a as f64) == *b,
-            (Value::Str(a), Value::Str(b)) => a == b,
-            (Value::List(a), Value::List(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.equals(y))
-            }
-            (Value::Map(a), Value::Map(b)) => {
-                a.len() == b.len()
-                    && a.iter().all(|(k, va)| {
-                        b.iter()
-                            .find(|(kb, _)| kb == k)
-                            .is_some_and(|(_, vb)| va.equals(vb))
-                    })
-            }
-            _ => false,
-        }
+        equals_depth(self, other, 0)
     }
 
     /// Ordering for `<`, `<=`, `>`, `>=` and `sort`.
     pub fn compare(&self, other: &Value) -> Result<Ordering> {
-        match (self, other) {
-            (Value::Int(a), Value::Int(b)) => Ok(a.cmp(b)),
-            (Value::Float(a), Value::Float(b)) => a
-                .partial_cmp(b)
-                .ok_or_else(|| Error::InvalidArgument("chat_template: NaN comparison".into())),
-            (Value::Int(a), Value::Float(b)) => (*a as f64)
-                .partial_cmp(b)
-                .ok_or_else(|| Error::InvalidArgument("chat_template: NaN comparison".into())),
-            (Value::Float(a), Value::Int(b)) => a
-                .partial_cmp(&(*b as f64))
-                .ok_or_else(|| Error::InvalidArgument("chat_template: NaN comparison".into())),
-            (Value::Str(a), Value::Str(b)) => Ok(a.cmp(b)),
-            (Value::Bool(a), Value::Bool(b)) => Ok(a.cmp(b)),
-            (Value::List(a), Value::List(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
-                for (x, y) in a.iter().zip(b) {
-                    let c = x.compare(y)?;
-                    if c != Ordering::Equal {
-                        return Ok(c);
-                    }
-                }
-                Ok(a.len().cmp(&b.len()))
-            }
-            _ => Err(Error::InvalidArgument(format!(
-                "chat_template: cannot order {} and {}",
-                self.type_name(),
-                other.type_name()
-            ))),
-        }
+        compare_depth(self, other, 0)
     }
 
     /// Check `needle in self`.
@@ -364,12 +317,21 @@ impl Value {
         separators: Option<(&str, &str)>,
         sort_keys: bool,
     ) -> Result<String> {
+        if let Some(ind) = indent
+            && ind > MAX_INDENT
+        {
+            return Err(Error::InvalidArgument(format!(
+                "chat_template: tojson indent exceeds {MAX_INDENT} limit"
+            )));
+        }
         let (item_sep, key_sep) = separators.unwrap_or(match indent {
             Some(_) => (",", ": "),
             Option::None => (", ", ": "),
         });
+        let fmt = JsonFmt { indent, item_sep, key_sep, sort_keys };
         let mut out = String::new();
-        write_json_val(self, &mut out, indent, 0, item_sep, key_sep, sort_keys)?;
+        let mut visiting = Vec::new();
+        write_json_val(self, &mut out, &fmt, 0, &mut visiting)?;
         Ok(out)
     }
 }
@@ -460,150 +422,298 @@ fn python_quote_str(s: &str) -> String {
     out
 }
 
-fn format_seq(items: &[Value], open: char, close: char, trailing_comma: bool) -> String {
-    let mut out = String::new();
-    out.push(open);
+fn push_bounded(out: &mut String, s: &str) -> Result<()> {
+    if out.len().saturating_add(s.len()) > MAX_OUTPUT_BYTES {
+        return Err(Error::InvalidArgument(
+            "chat_template: rendered output exceeded 32 MiB limit".into(),
+        ));
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+fn push_spaces(out: &mut String, count: usize) -> Result<()> {
+    if out.len().saturating_add(count) > MAX_OUTPUT_BYTES {
+        return Err(Error::InvalidArgument(
+            "chat_template: rendered output exceeded 32 MiB limit".into(),
+        ));
+    }
+    out.reserve(count);
+    for _ in 0..count {
+        out.push(' ');
+    }
+    Ok(())
+}
+
+fn equals_depth(lhs: &Value, rhs: &Value, depth: usize) -> bool {
+    if depth > MAX_NESTING_DEPTH {
+        return false;
+    }
+    match (lhs, rhs) {
+        (Value::Undefined, Value::Undefined) | (Value::None, Value::None) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Int(a), Value::Int(b)) => a == b,
+        (Value::Float(a), Value::Float(b)) => a == b,
+        (Value::Int(a), Value::Float(b)) | (Value::Float(b), Value::Int(a)) => (*a as f64) == *b,
+        (Value::Str(a), Value::Str(b)) => a == b,
+        (Value::List(a), Value::List(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| equals_depth(x, y, depth + 1))
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(k, va)| {
+                    b.iter()
+                        .find(|(kb, _)| kb == k)
+                        .is_some_and(|(_, vb)| equals_depth(va, vb, depth + 1))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn compare_depth(lhs: &Value, rhs: &Value, depth: usize) -> Result<Ordering> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(Error::InvalidArgument(
+            "chat_template: maximum nesting depth exceeded".into(),
+        ));
+    }
+    match (lhs, rhs) {
+        (Value::Int(a), Value::Int(b)) => Ok(a.cmp(b)),
+        (Value::Float(a), Value::Float(b)) => a
+            .partial_cmp(b)
+            .ok_or_else(|| Error::InvalidArgument("chat_template: NaN comparison".into())),
+        (Value::Int(a), Value::Float(b)) => (*a as f64)
+            .partial_cmp(b)
+            .ok_or_else(|| Error::InvalidArgument("chat_template: NaN comparison".into())),
+        (Value::Float(a), Value::Int(b)) => a
+            .partial_cmp(&(*b as f64))
+            .ok_or_else(|| Error::InvalidArgument("chat_template: NaN comparison".into())),
+        (Value::Str(a), Value::Str(b)) => Ok(a.cmp(b)),
+        (Value::Bool(a), Value::Bool(b)) => Ok(a.cmp(b)),
+        (Value::List(a), Value::List(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
+            for (x, y) in a.iter().zip(b) {
+                let c = compare_depth(x, y, depth + 1)?;
+                if c != Ordering::Equal {
+                    return Ok(c);
+                }
+            }
+            Ok(a.len().cmp(&b.len()))
+        }
+        _ => Err(Error::InvalidArgument(format!(
+            "chat_template: cannot order {} and {}",
+            lhs.type_name(),
+            rhs.type_name()
+        ))),
+    }
+}
+
+fn write_render_val(
+    val: &Value,
+    out: &mut String,
+    depth: usize,
+    visiting: &mut Vec<usize>,
+) -> Result<()> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(Error::InvalidArgument(
+            "chat_template: maximum nesting depth exceeded".into(),
+        ));
+    }
+    match val {
+        Value::Undefined => Ok(()),
+        Value::None => push_bounded(out, "None"),
+        Value::Bool(true) => push_bounded(out, "True"),
+        Value::Bool(false) => push_bounded(out, "False"),
+        Value::Int(i) => push_bounded(out, &i.to_string()),
+        Value::Float(f) => push_bounded(out, &format_python_float(*f)),
+        Value::Str(s) => push_bounded(out, s),
+        Value::List(items) => write_seq(items, ("[", "]", false), out, depth, visiting),
+        Value::Tuple(items) => write_seq(items, ("(", ")", items.len() == 1), out, depth, visiting),
+        Value::Map(entries) => write_map(entries, out, depth, visiting),
+        Value::Namespace(ns) => {
+            let ptr = Rc::as_ptr(ns) as usize;
+            if visiting.contains(&ptr) {
+                return Err(Error::InvalidArgument(
+                    "chat_template: circular namespace reference".into(),
+                ));
+            }
+            visiting.push(ptr);
+            let res = (|| -> Result<()> {
+                let b = ns.borrow();
+                push_bounded(out, "namespace(")?;
+                for (i, (k, v)) in b.iter().enumerate() {
+                    if i > 0 {
+                        push_bounded(out, ", ")?;
+                    }
+                    push_bounded(out, k)?;
+                    push_bounded(out, "=")?;
+                    write_repr_val(v, out, depth + 1, visiting)?;
+                }
+                push_bounded(out, ")")
+            })();
+            visiting.pop();
+            res
+        }
+        Value::Builtin(_) => push_bounded(out, "<built-in function>"),
+    }
+}
+
+fn write_repr_val(val: &Value, out: &mut String, depth: usize, visiting: &mut Vec<usize>) -> Result<()> {
+    match val {
+        Value::Str(s) => push_bounded(out, &python_quote_str(s)),
+        other => write_render_val(other, out, depth, visiting),
+    }
+}
+
+fn write_seq(
+    items: &[Value],
+    bounds: (&str, &str, bool),
+    out: &mut String,
+    depth: usize,
+    visiting: &mut Vec<usize>,
+) -> Result<()> {
+    push_bounded(out, bounds.0)?;
     for (i, v) in items.iter().enumerate() {
         if i > 0 {
-            out.push_str(", ");
+            push_bounded(out, ", ")?;
         }
-        out.push_str(&v.repr());
+        write_repr_val(v, out, depth + 1, visiting)?;
     }
-    if trailing_comma {
-        out.push(',');
+    if bounds.2 {
+        push_bounded(out, ",")?;
     }
-    out.push(close);
-    out
+    push_bounded(out, bounds.1)
 }
 
-fn format_map(entries: &[(String, Value)]) -> String {
-    let mut out = String::from("{");
+fn write_map(entries: &[(String, Value)], out: &mut String, depth: usize, visiting: &mut Vec<usize>) -> Result<()> {
+    push_bounded(out, "{")?;
     for (i, (k, v)) in entries.iter().enumerate() {
         if i > 0 {
-            out.push_str(", ");
+            push_bounded(out, ", ")?;
         }
-        out.push_str(&python_quote_str(k));
-        out.push_str(": ");
-        out.push_str(&v.repr());
+        push_bounded(out, &python_quote_str(k))?;
+        push_bounded(out, ": ")?;
+        write_repr_val(v, out, depth + 1, visiting)?;
     }
-    out.push('}');
-    out
+    push_bounded(out, "}")
 }
 
-fn write_json_str(s: &str, out: &mut String) {
-    out.push('"');
+fn write_json_str(s: &str, out: &mut String) -> Result<()> {
+    push_bounded(out, "\"")?;
     for ch in s.chars() {
         match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
+            '"' => push_bounded(out, "\\\"")?,
+            '\\' => push_bounded(out, "\\\\")?,
+            '\n' => push_bounded(out, "\\n")?,
+            '\r' => push_bounded(out, "\\r")?,
+            '\t' => push_bounded(out, "\\t")?,
+            '\u{08}' => push_bounded(out, "\\b")?,
+            '\u{0c}' => push_bounded(out, "\\f")?,
             c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                let mut esc = String::with_capacity(6);
+                let _ = write!(esc, "\\u{:04x}", c as u32);
+                push_bounded(out, &esc)?;
             }
-            c => out.push(c),
+            c => {
+                let mut buf = [0u8; 4];
+                push_bounded(out, c.encode_utf8(&mut buf))?;
+            }
         }
     }
-    out.push('"');
+    push_bounded(out, "\"")
+}
+
+struct JsonFmt<'a> {
+    indent: Option<usize>,
+    item_sep: &'a str,
+    key_sep: &'a str,
+    sort_keys: bool,
+}
+
+fn push_json_nl(out: &mut String, indent: Option<usize>, depth: usize) -> Result<()> {
+    if let Some(ind) = indent {
+        push_bounded(out, "\n")?;
+        push_spaces(out, depth.saturating_mul(ind))?;
+    }
+    Ok(())
+}
+
+fn write_json_map(
+    entries: &[(String, Value)],
+    out: &mut String,
+    fmt: &JsonFmt<'_>,
+    depth: usize,
+    visiting: &mut Vec<usize>,
+) -> Result<()> {
+    if entries.is_empty() {
+        return push_bounded(out, "{}");
+    }
+    let mut refs: Vec<&(String, Value)> = entries.iter().collect();
+    if fmt.sort_keys {
+        refs.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    push_bounded(out, "{")?;
+    for (i, (k, v)) in refs.into_iter().enumerate() {
+        if i > 0 {
+            push_bounded(out, fmt.item_sep)?;
+        }
+        push_json_nl(out, fmt.indent, depth + 1)?;
+        write_json_str(k, out)?;
+        push_bounded(out, fmt.key_sep)?;
+        write_json_val(v, out, fmt, depth + 1, visiting)?;
+    }
+    push_json_nl(out, fmt.indent, depth)?;
+    push_bounded(out, "}")
 }
 
 fn write_json_val(
     val: &Value,
     out: &mut String,
-    indent: Option<usize>,
+    fmt: &JsonFmt<'_>,
     depth: usize,
-    item_sep: &str,
-    key_sep: &str,
-    sort_keys: bool,
+    visiting: &mut Vec<usize>,
 ) -> Result<()> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(Error::InvalidArgument(
+            "chat_template: maximum nesting depth exceeded".into(),
+        ));
+    }
     match val {
-        Value::Undefined | Value::None => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Int(i) => {
-            let _ = write!(out, "{i}");
-        }
+        Value::Undefined | Value::None => push_bounded(out, "null")?,
+        Value::Bool(true) => push_bounded(out, "true")?,
+        Value::Bool(false) => push_bounded(out, "false")?,
+        Value::Int(i) => push_bounded(out, &i.to_string())?,
         Value::Float(f) => {
             if !f.is_finite() {
-                return Err(Error::InvalidArgument(
-                    "chat_template: non-finite float in tojson".into(),
-                ));
+                return Err(Error::InvalidArgument("chat_template: non-finite float in tojson".into()));
             }
-            out.push_str(&format_python_float(*f));
+            push_bounded(out, &format_python_float(*f))?;
         }
-        Value::Str(s) => write_json_str(s, out),
+        Value::Str(s) => write_json_str(s, out)?,
         Value::List(items) | Value::Tuple(items) => {
             if items.is_empty() {
-                out.push_str("[]");
-                return Ok(());
+                return push_bounded(out, "[]");
             }
-            out.push('[');
+            push_bounded(out, "[")?;
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(item_sep);
+                    push_bounded(out, fmt.item_sep)?;
                 }
-                if let Some(ind) = indent {
-                    out.push('\n');
-                    for _ in 0..(depth + 1) * ind {
-                        out.push(' ');
-                    }
-                }
-                write_json_val(item, out, indent, depth + 1, item_sep, key_sep, sort_keys)?;
+                push_json_nl(out, fmt.indent, depth + 1)?;
+                write_json_val(item, out, fmt, depth + 1, visiting)?;
             }
-            if let Some(ind) = indent {
-                out.push('\n');
-                for _ in 0..depth * ind {
-                    out.push(' ');
-                }
-            }
-            out.push(']');
+            push_json_nl(out, fmt.indent, depth)?;
+            push_bounded(out, "]")?;
         }
-        Value::Map(entries) => {
-            if entries.is_empty() {
-                out.push_str("{}");
-                return Ok(());
-            }
-            let mut refs: Vec<&(String, Value)> = entries.iter().collect();
-            if sort_keys {
-                refs.sort_by(|a, b| a.0.cmp(&b.0));
-            }
-            out.push('{');
-            for (i, (k, v)) in refs.into_iter().enumerate() {
-                if i > 0 {
-                    out.push_str(item_sep);
-                }
-                if let Some(ind) = indent {
-                    out.push('\n');
-                    for _ in 0..(depth + 1) * ind {
-                        out.push(' ');
-                    }
-                }
-                write_json_str(k, out);
-                out.push_str(key_sep);
-                write_json_val(v, out, indent, depth + 1, item_sep, key_sep, sort_keys)?;
-            }
-            if let Some(ind) = indent {
-                out.push('\n');
-                for _ in 0..depth * ind {
-                    out.push(' ');
-                }
-            }
-            out.push('}');
-        }
+        Value::Map(entries) => write_json_map(entries, out, fmt, depth, visiting)?,
         Value::Namespace(ns) => {
-            let borrowed = ns.borrow().clone();
-            write_json_val(
-                &Value::Map(borrowed),
-                out,
-                indent,
-                depth,
-                item_sep,
-                key_sep,
-                sort_keys,
-            )?;
+            let ptr = Rc::as_ptr(ns) as usize;
+            if visiting.contains(&ptr) {
+                return Err(Error::InvalidArgument("chat_template: circular namespace reference".into()));
+            }
+            visiting.push(ptr);
+            let res = write_json_map(&ns.borrow(), out, fmt, depth, visiting);
+            visiting.pop();
+            res?;
         }
         Value::Builtin(_) => {
             return Err(Error::InvalidArgument(

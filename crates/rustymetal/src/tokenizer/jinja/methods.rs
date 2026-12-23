@@ -2,17 +2,35 @@
 //! `raise_exception`, `strftime_now`, `dict`) for Jinja2 chat templates.
 
 use super::builtins::{EvalArgs, capitalize_str, title_str};
-use super::value::{BuiltinFn, Value};
+use super::value::{BuiltinFn, MAX_OUTPUT_BYTES, MAX_RANGE_LEN, Value};
 use crate::{Error, Result};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_RANGE_LEN: usize = 262_144;
-
 fn merr(msg: impl Into<String>) -> Error {
     Error::InvalidArgument(format!("chat_template: {}", msg.into()))
+}
+
+pub(super) fn bounded_replace(s: &str, old: &str, new: &str, count: Option<i64>) -> Result<String> {
+    let limit = count.filter(|&c| c >= 0).map(|c| c as usize);
+    if new.len() > old.len() {
+        let raw_matches = if old.is_empty() {
+            s.chars().count().saturating_add(1)
+        } else {
+            s.matches(old).count()
+        };
+        let matches = limit.map_or(raw_matches, |c| raw_matches.min(c));
+        let added = matches.saturating_mul(new.len() - old.len());
+        if s.len().saturating_add(added) > MAX_OUTPUT_BYTES {
+            return Err(merr("string replace exceeds 32 MiB limit"));
+        }
+    }
+    Ok(match limit {
+        Some(c) => s.replacen(old, new, c),
+        None => s.replace(old, new),
+    })
 }
 
 /// Evaluate a dot-method call `target.method(args)` on strings, mappings, and sequences.
@@ -130,10 +148,7 @@ fn call_str_method(s: &str, method: &str, args: &EvalArgs) -> Result<Value> {
                 .get(1)
                 .and_then(Value::as_str)
                 .ok_or_else(|| merr("str.replace() requires string 'new'"))?;
-            let out = match args.pos.get(2).and_then(Value::as_i64) {
-                Some(c) if c >= 0 => s.replacen(old, new, c as usize),
-                _ => s.replace(old, new),
-            };
+            let out = bounded_replace(s, old, new, args.pos.get(2).and_then(Value::as_i64))?;
             Ok(Value::Str(out))
         }
         "split" => str_split(s, args, false),
@@ -206,10 +221,15 @@ fn call_str_method(s: &str, method: &str, args: &EvalArgs) -> Result<Value> {
             let items = seq.iter_items()?;
             let mut out = String::new();
             for (i, item) in items.into_iter().enumerate() {
+                let piece = item.try_render()?;
+                let add = if i > 0 { s.len().saturating_add(piece.len()) } else { piece.len() };
+                if out.len().saturating_add(add) > MAX_OUTPUT_BYTES {
+                    return Err(merr("str.join() output exceeds 32 MiB limit"));
+                }
                 if i > 0 {
                     out.push_str(s);
                 }
-                out.push_str(&item.render());
+                out.push_str(&piece);
             }
             Ok(Value::Str(out))
         }
@@ -370,7 +390,11 @@ fn str_brace_format(s: &str, args: &EvalArgs) -> Result<Value> {
                 args.get_kw(key)
                     .ok_or_else(|| merr(format!("str.format() missing keyword '{key}'")))?
             };
-            out.push_str(&val.render());
+            let rendered = val.try_render()?;
+            if out.len().saturating_add(rendered.len()) > MAX_OUTPUT_BYTES {
+                return Err(merr("str.format() output exceeds 32 MiB limit"));
+            }
+            out.push_str(&rendered);
         } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
             out.push('}');
             i += 2;
@@ -455,10 +479,10 @@ pub fn call_builtin(func: &BuiltinFn, args: &EvalArgs) -> Result<Value> {
             Ok(Value::Map(entries))
         }
         BuiltinFn::RaiseException => {
-            let msg = args
-                .pos
-                .first()
-                .map_or_else(|| "template exception".into(), Value::render);
+            let msg = match args.pos.first() {
+                Some(v) => v.try_render()?,
+                None => "template exception".into(),
+            };
             Err(merr(msg))
         }
         BuiltinFn::StrftimeNow(fixed_secs) => {
@@ -524,6 +548,11 @@ fn format_utc_timestamp(unix_secs: i64, fmt: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 1 < bytes.len() {
             let code = bytes[i + 1];
+            if code >= 0x80 {
+                out.push('%');
+                i += 1;
+                continue;
+            }
             i += 2;
             match code {
                 b'%' => out.push('%'),

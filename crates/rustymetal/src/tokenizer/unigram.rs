@@ -48,15 +48,16 @@ impl PrecompiledMap {
     }
 
     /// SentencePiece Darts double-array trie `commonPrefixSearch` returning the longest
-    /// replacement `(input_byte_len, replacement_str)` at `input.as_bytes()`, if any.
-    pub(super) fn longest_match(&self, input: &[u8]) -> Option<(usize, &str)> {
-        if self.trie.is_empty() || input.is_empty() {
+    /// char-boundary replacement `(input_byte_len, replacement_str)` at `input`, if any.
+    pub(super) fn longest_match(&self, input: &str) -> Option<(usize, &str)> {
+        let bytes = input.as_bytes();
+        if self.trie.is_empty() || bytes.is_empty() {
             return None;
         }
         let mut unit = self.trie[0];
         let mut node_pos: usize = 0;
         let mut best: Option<(usize, usize)> = None;
-        for (i, &b) in input.iter().enumerate() {
+        for (i, &b) in bytes.iter().enumerate() {
             let offset = Self::offset(unit);
             node_pos ^= offset ^ (b as usize);
             if node_pos >= self.trie.len() {
@@ -66,7 +67,7 @@ impl PrecompiledMap {
             if Self::label(unit) != (b as u32) {
                 break;
             }
-            if Self::has_leaf(unit) {
+            if Self::has_leaf(unit) && input.is_char_boundary(i + 1) {
                 let leaf_pos = node_pos ^ Self::offset(unit);
                 if leaf_pos < self.trie.len() {
                     let val = Self::value(self.trie[leaf_pos]) as usize;
@@ -104,12 +105,14 @@ impl PrecompiledMap {
         unit & ((1u32 << 31) - 1)
     }
 
-    fn normalize(&self, text: &str) -> String {
+    pub(super) fn normalize(&self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
-        let bytes = text.as_bytes();
         let mut i = 0;
-        while i < bytes.len() {
-            if let Some((len, repl)) = self.longest_match(&bytes[i..]) {
+        while i < text.len() {
+            if let Some((len, repl)) = self.longest_match(&text[i..])
+                && len > 0
+                && text.is_char_boundary(i + len)
+            {
                 out.push_str(repl);
                 i += len;
             } else if let Some(c) = text[i..].chars().next() {
@@ -187,6 +190,9 @@ impl Unigram {
             let score = score_j
                 .as_f64()
                 .ok_or_else(|| fmt_err(format!("Unigram vocab[{idx}] score must be numeric")))?;
+            if !score.is_finite() {
+                return Err(fmt_err(format!("Unigram vocab[{idx}] score must be finite, got {score}")));
+            }
             let id = idx as u32;
             id_to_token[idx] = Some(tok.clone());
             vocab.entry(tok.clone()).or_insert(id);

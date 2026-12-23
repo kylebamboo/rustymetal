@@ -5,14 +5,14 @@ use super::ast::{
 };
 use super::builtins::{EvalArgs, apply_filter, apply_test};
 use super::methods::{call_builtin, call_method};
-use super::value::{BuiltinFn, Value};
+use super::value::{BuiltinFn, MAX_OUTPUT_BYTES, MAX_RANGE_LEN, Value};
 use crate::{Error, Result};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MACRO_DEPTH: usize = 64;
 const MAX_EVAL_STEPS: usize = 5_000_000;
+const MAX_EVAL_EXPR_DEPTH: usize = 256;
 
 fn rerr(msg: impl Into<String>) -> Error {
     Error::InvalidArgument(format!("chat_template: {}", msg.into()))
@@ -34,6 +34,7 @@ pub struct Evaluator {
     macros: HashMap<String, MacroDef>,
     frames: Vec<Frame>,
     steps: usize,
+    expr_depth: usize,
 }
 
 impl Evaluator {
@@ -67,11 +68,16 @@ impl Evaluator {
             macros,
             frames: vec![Frame { scopes: vec![context] }],
             steps: 0,
+            expr_depth: 0,
         }
     }
 
     fn tick(&mut self) -> Result<()> {
-        self.steps += 1;
+        self.charge_steps(1)
+    }
+
+    fn charge_steps(&mut self, n: usize) -> Result<()> {
+        self.steps = self.steps.saturating_add(n);
         if self.steps > MAX_EVAL_STEPS {
             return Err(rerr("template evaluation exceeded step limit"));
         }
@@ -168,7 +174,7 @@ impl Evaluator {
                 Stmt::Output(expr) => {
                     let v = self.eval_expr(expr)?;
                     if !v.is_undefined() {
-                        Self::push_out(out, &v.render())?;
+                        Self::push_out(out, &v.try_render()?)?;
                     }
                 }
                 Stmt::If { branches, else_body } => {
@@ -358,6 +364,16 @@ impl Evaluator {
 
     fn eval_expr(&mut self, expr: &Expr) -> Result<Value> {
         self.tick()?;
+        if self.expr_depth >= MAX_EVAL_EXPR_DEPTH {
+            return Err(rerr("expression evaluation exceeded maximum nesting depth"));
+        }
+        self.expr_depth += 1;
+        let res = self.eval_expr_inner(expr);
+        self.expr_depth -= 1;
+        res
+    }
+
+    fn eval_expr_inner(&mut self, expr: &Expr) -> Result<Value> {
         match expr {
             Expr::None => Ok(Value::None),
             Expr::Bool(b) => Ok(Value::Bool(*b)),
@@ -382,7 +398,7 @@ impl Evaluator {
             Expr::Map(pairs) => {
                 let mut entries = Vec::with_capacity(pairs.len());
                 for (kexpr, vexpr) in pairs {
-                    let k = self.eval_expr(kexpr)?.render();
+                    let k = self.eval_expr(kexpr)?.try_render()?;
                     let v = self.eval_expr(vexpr)?;
                     if let Some((_, slot)) = entries.iter_mut().find(|(ek, _)| ek == &k) {
                         *slot = v;
@@ -418,7 +434,7 @@ impl Evaluator {
             Expr::Binary(op, lhs, rhs) => {
                 let l = self.eval_expr(lhs)?;
                 let r = self.eval_expr(rhs)?;
-                eval_binop(*op, l, r)
+                self.eval_binop(*op, l, r)
             }
             Expr::Ternary {
                 cond,
@@ -534,6 +550,9 @@ fn build_loop_map(idx: usize, total: usize, prev: Value, next: Value) -> Value {
 }
 
 fn py_divmod(a: i64, b: i64) -> (i64, i64) {
+    if a == i64::MIN && b == -1 {
+        return (i64::MAX, 0);
+    }
     let q = a / b;
     let r = a % b;
     if (r != 0) && ((r < 0) != (b < 0)) {
@@ -543,121 +562,163 @@ fn py_divmod(a: i64, b: i64) -> (i64, i64) {
     }
 }
 
-fn eval_binop(op: BinOp, l: Value, r: Value) -> Result<Value> {
-    match op {
-        BinOp::Concat => Ok(Value::Str(format!("{}{}", l.render(), r.render()))),
-        BinOp::Eq => Ok(Value::Bool(l.equals(&r))),
-        BinOp::Ne => Ok(Value::Bool(!l.equals(&r))),
-        BinOp::Lt => Ok(Value::Bool(l.compare(&r)? == Ordering::Less)),
-        BinOp::Le => Ok(Value::Bool(l.compare(&r)? != Ordering::Greater)),
-        BinOp::Gt => Ok(Value::Bool(l.compare(&r)? == Ordering::Greater)),
-        BinOp::Ge => Ok(Value::Bool(l.compare(&r)? != Ordering::Less)),
-        BinOp::In => Ok(Value::Bool(r.contains(&l)?)),
-        BinOp::NotIn => Ok(Value::Bool(!r.contains(&l)?)),
-        BinOp::Add => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_add(b))),
-            (Value::Str(a), Value::Str(b)) => Ok(Value::Str(a + &b)),
-            (Value::List(mut a), Value::List(b)) => {
-                a.extend(b);
-                Ok(Value::List(a))
-            }
-            (Value::Tuple(mut a), Value::Tuple(b)) => {
-                a.extend(b);
-                Ok(Value::Tuple(a))
-            }
-            (a, b) => match (a.as_f64(), b.as_f64()) {
-                (Some(fa), Some(fb)) => Ok(Value::Float(fa + fb)),
-                _ => Err(rerr(format!(
-                    "unsupported operand types for +: '{}' and '{}'",
-                    a.type_name(),
-                    b.type_name()
-                ))),
-            },
-        },
-        BinOp::Sub => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_sub(b))),
-            (a, b) => match (a.as_f64(), b.as_f64()) {
-                (Some(fa), Some(fb)) => Ok(Value::Float(fa - fb)),
-                _ => Err(rerr(format!(
-                    "unsupported operand types for -: '{}' and '{}'",
-                    a.type_name(),
-                    b.type_name()
-                ))),
-            },
-        },
-        BinOp::Mul => match (l, r) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_mul(b))),
-            (Value::Str(s), Value::Int(n)) | (Value::Int(n), Value::Str(s)) => {
-                let cnt = n.max(0) as usize;
-                if s.len().saturating_mul(cnt) > MAX_OUTPUT_BYTES {
-                    return Err(rerr("string multiplication exceeds 32 MiB limit"));
+impl Evaluator {
+    fn eval_binop(&mut self, op: BinOp, l: Value, r: Value) -> Result<Value> {
+        match op {
+            BinOp::Concat => {
+                let ls = l.try_render()?;
+                let rs = r.try_render()?;
+                if ls.len().saturating_add(rs.len()) > MAX_OUTPUT_BYTES {
+                    return Err(rerr("string concatenation exceeds 32 MiB limit"));
                 }
-                Ok(Value::Str(s.repeat(cnt)))
+                let mut out = String::with_capacity(ls.len() + rs.len());
+                out.push_str(&ls);
+                out.push_str(&rs);
+                Ok(Value::Str(out))
             }
-            (Value::List(v), Value::Int(n)) | (Value::Int(n), Value::List(v)) => {
-                let cnt = n.max(0) as usize;
-                let mut out = Vec::with_capacity(v.len().saturating_mul(cnt).min(262_144));
-                for _ in 0..cnt {
-                    out.extend(v.iter().cloned());
+            BinOp::Eq => Ok(Value::Bool(l.equals(&r))),
+            BinOp::Ne => Ok(Value::Bool(!l.equals(&r))),
+            BinOp::Lt => Ok(Value::Bool(l.compare(&r)? == Ordering::Less)),
+            BinOp::Le => Ok(Value::Bool(l.compare(&r)? != Ordering::Greater)),
+            BinOp::Gt => Ok(Value::Bool(l.compare(&r)? == Ordering::Greater)),
+            BinOp::Ge => Ok(Value::Bool(l.compare(&r)? != Ordering::Less)),
+            BinOp::In => Ok(Value::Bool(r.contains(&l)?)),
+            BinOp::NotIn => Ok(Value::Bool(!r.contains(&l)?)),
+            BinOp::Add => match (l, r) {
+                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_add(b))),
+                (Value::Str(mut a), Value::Str(b)) => {
+                    if a.len().saturating_add(b.len()) > MAX_OUTPUT_BYTES {
+                        return Err(rerr("string concatenation exceeds 32 MiB limit"));
+                    }
+                    a.push_str(&b);
+                    Ok(Value::Str(a))
                 }
-                Ok(Value::List(out))
-            }
-            (a, b) => match (a.as_f64(), b.as_f64()) {
-                (Some(fa), Some(fb)) => Ok(Value::Float(fa * fb)),
-                _ => Err(rerr(format!(
-                    "unsupported operand types for *: '{}' and '{}'",
-                    a.type_name(),
-                    b.type_name()
-                ))),
-            },
-        },
-        BinOp::Div => match (l.as_f64(), r.as_f64()) {
-            (Some(_), Some(0.0)) => Err(rerr("division by zero")),
-            (Some(fa), Some(fb)) => Ok(Value::Float(fa / fb)),
-            _ => Err(rerr("unsupported operand types for /")),
-        },
-        BinOp::FloorDiv => match (&l, &r) {
-            (Value::Int(a), Value::Int(b)) => {
-                if *b == 0 {
-                    return Err(rerr("integer division by zero"));
+                (Value::List(mut a), Value::List(b)) => {
+                    if a.len().saturating_add(b.len()) > MAX_RANGE_LEN {
+                        return Err(rerr("list concatenation exceeds maximum length limit"));
+                    }
+                    self.charge_steps(b.len())?;
+                    a.extend(b);
+                    Ok(Value::List(a))
                 }
-                Ok(Value::Int(py_divmod(*a, *b).0))
-            }
-            _ => match (l.as_f64(), r.as_f64()) {
-                (Some(_), Some(0.0)) => Err(rerr("floor division by zero")),
-                (Some(fa), Some(fb)) => Ok(Value::Float((fa / fb).floor())),
-                _ => Err(rerr("unsupported operand types for //")),
-            },
-        },
-        BinOp::Mod => match (&l, &r) {
-            (Value::Str(fmt), rhs) => {
-                let args = match rhs {
-                    Value::Tuple(v) => v.clone(),
-                    other => vec![other.clone()],
-                };
-                apply_filter("format", Value::Str(fmt.clone()), &EvalArgs { pos: args, kwargs: Vec::new() })
-            }
-            (Value::Int(a), Value::Int(b)) => {
-                if *b == 0 {
-                    return Err(rerr("modulo by zero"));
+                (Value::Tuple(mut a), Value::Tuple(b)) => {
+                    if a.len().saturating_add(b.len()) > MAX_RANGE_LEN {
+                        return Err(rerr("tuple concatenation exceeds maximum length limit"));
+                    }
+                    self.charge_steps(b.len())?;
+                    a.extend(b);
+                    Ok(Value::Tuple(a))
                 }
-                Ok(Value::Int(py_divmod(*a, *b).1))
-            }
-            _ => match (l.as_f64(), r.as_f64()) {
-                (Some(_), Some(0.0)) => Err(rerr("modulo by zero")),
-                (Some(fa), Some(fb)) => Ok(Value::Float(fa.rem_euclid(fb))),
-                _ => Err(rerr("unsupported operand types for %")),
+                (a, b) => match (a.as_f64(), b.as_f64()) {
+                    (Some(fa), Some(fb)) => Ok(Value::Float(fa + fb)),
+                    _ => Err(rerr(format!(
+                        "unsupported operand types for +: '{}' and '{}'",
+                        a.type_name(),
+                        b.type_name()
+                    ))),
+                },
             },
-        },
-        BinOp::Pow => match (&l, &r) {
-            (Value::Int(a), Value::Int(b)) if *b >= 0 && *b <= 62 => {
-                Ok(Value::Int(a.saturating_pow(*b as u32)))
-            }
-            _ => match (l.as_f64(), r.as_f64()) {
-                (Some(fa), Some(fb)) => Ok(Value::Float(fa.powf(fb))),
-                _ => Err(rerr("unsupported operand types for **")),
+            BinOp::Sub => match (l, r) {
+                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_sub(b))),
+                (a, b) => match (a.as_f64(), b.as_f64()) {
+                    (Some(fa), Some(fb)) => Ok(Value::Float(fa - fb)),
+                    _ => Err(rerr(format!(
+                        "unsupported operand types for -: '{}' and '{}'",
+                        a.type_name(),
+                        b.type_name()
+                    ))),
+                },
             },
-        },
-        BinOp::And | BinOp::Or => Err(rerr("internal logical op")),
+            BinOp::Mul => match (l, r) {
+                (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.saturating_mul(b))),
+                (Value::Str(s), Value::Int(n)) | (Value::Int(n), Value::Str(s)) => {
+                    let cnt = usize::try_from(n).unwrap_or(0);
+                    if s.is_empty() || cnt == 0 {
+                        return Ok(Value::Str(String::new()));
+                    }
+                    if s.len().checked_mul(cnt).is_none_or(|len| len > MAX_OUTPUT_BYTES) {
+                        return Err(rerr("string multiplication exceeds 32 MiB limit"));
+                    }
+                    Ok(Value::Str(s.repeat(cnt)))
+                }
+                (Value::List(v), Value::Int(n)) | (Value::Int(n), Value::List(v)) => {
+                    let cnt = usize::try_from(n).unwrap_or(0);
+                    if v.is_empty() || cnt == 0 {
+                        return Ok(Value::List(Vec::new()));
+                    }
+                    let total = v
+                        .len()
+                        .checked_mul(cnt)
+                        .filter(|&len| len <= MAX_RANGE_LEN)
+                        .ok_or_else(|| rerr("list multiplication exceeds maximum length limit"))?;
+                    self.charge_steps(total)?;
+                    let mut out = Vec::with_capacity(total);
+                    for _ in 0..cnt {
+                        out.extend(v.iter().cloned());
+                    }
+                    Ok(Value::List(out))
+                }
+                (a, b) => match (a.as_f64(), b.as_f64()) {
+                    (Some(fa), Some(fb)) => Ok(Value::Float(fa * fb)),
+                    _ => Err(rerr(format!(
+                        "unsupported operand types for *: '{}' and '{}'",
+                        a.type_name(),
+                        b.type_name()
+                    ))),
+                },
+            },
+            BinOp::Div => match (l.as_f64(), r.as_f64()) {
+                (Some(_), Some(0.0)) => Err(rerr("division by zero")),
+                (Some(fa), Some(fb)) => Ok(Value::Float(fa / fb)),
+                _ => Err(rerr("unsupported operand types for /")),
+            },
+            BinOp::FloorDiv => match (&l, &r) {
+                (Value::Int(a), Value::Int(b)) => {
+                    if *b == 0 {
+                        return Err(rerr("integer division by zero"));
+                    }
+                    Ok(Value::Int(py_divmod(*a, *b).0))
+                }
+                _ => match (l.as_f64(), r.as_f64()) {
+                    (Some(_), Some(0.0)) => Err(rerr("floor division by zero")),
+                    (Some(fa), Some(fb)) => Ok(Value::Float((fa / fb).floor())),
+                    _ => Err(rerr("unsupported operand types for //")),
+                },
+            },
+            BinOp::Mod => match (&l, &r) {
+                (Value::Str(fmt), rhs) => {
+                    let args = match rhs {
+                        Value::Tuple(v) => v.clone(),
+                        other => vec![other.clone()],
+                    };
+                    apply_filter(
+                        "format",
+                        Value::Str(fmt.clone()),
+                        &EvalArgs { pos: args, kwargs: Vec::new() },
+                    )
+                }
+                (Value::Int(a), Value::Int(b)) => {
+                    if *b == 0 {
+                        return Err(rerr("modulo by zero"));
+                    }
+                    Ok(Value::Int(py_divmod(*a, *b).1))
+                }
+                _ => match (l.as_f64(), r.as_f64()) {
+                    (Some(_), Some(0.0)) => Err(rerr("modulo by zero")),
+                    (Some(fa), Some(fb)) => Ok(Value::Float(fa.rem_euclid(fb))),
+                    _ => Err(rerr("unsupported operand types for %")),
+                },
+            },
+            BinOp::Pow => match (&l, &r) {
+                (Value::Int(a), Value::Int(b)) if *b >= 0 && *b <= 62 => {
+                    Ok(Value::Int(a.saturating_pow(*b as u32)))
+                }
+                _ => match (l.as_f64(), r.as_f64()) {
+                    (Some(fa), Some(fb)) => Ok(Value::Float(fa.powf(fb))),
+                    _ => Err(rerr("unsupported operand types for **")),
+                },
+            },
+            BinOp::And | BinOp::Or => Err(rerr("internal logical op")),
+        }
     }
 }
