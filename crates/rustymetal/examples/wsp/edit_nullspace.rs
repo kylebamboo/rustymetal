@@ -1,0 +1,580 @@
+//! Null-space (`--load-cov`) Regime-1 and Regime-2 (`--kv-axioms`) edit drivers for `wsp edit`.
+
+use super::common::{
+    Budget, bounded_positions, eval_kl_and_nlls, eval_mean_nll, extract_router_sparse,
+    SparseRouterSeq,
+};
+use super::TargetKind;
+use rustymetal::moe::Experts;
+use rustymetal::nn::{FeedForward, Linear, LlamaModel};
+use rustymetal::steer::MlpActivationKind;
+use rustymetal::wsp::miner::{LabeledContrastiveSpan, mine_labeled_contrastive_spans};
+use rustymetal::wsp::{
+    ColumnTarget, CovCacheReader, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE, EditOp,
+    ExpertTarget, KvAxiomRecord, MAX_LOW_RANK, MineConfig, NullSpaceHyperparams,
+    RouterDriftConfig, TargetKey, WeightEditSession, base_nll_drift_from_slices_t0,
+    check_kl_guard_t0, check_predown_axiom_supported, check_ppl_guard_t0, moe_router_drift_t0,
+    prepare_and_factor_c0_t0, solve_regime1_t0, solve_regime2_woodbury_t0,
+};
+use rustymetal::{Dtype, Error, Result};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub fn validate_token_vocab(records: &[LabeledContrastiveSpan], vocab_size: usize) -> Result<()> {
+    for rec in records {
+        for &tok in rec.neg_tokens() {
+            if (tok as usize) >= vocab_size {
+                return Err(Error::InvalidArgument(format!(
+                    "token id {tok} out of range for vocab_size {vocab_size}"
+                )));
+            }
+        }
+        if let Some(pos_toks) = &rec.pos_tokens {
+            for &tok in pos_toks {
+                if (tok as usize) >= vocab_size {
+                    return Err(Error::InvalidArgument(format!(
+                        "token id {tok} out of range for vocab_size {vocab_size}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Mine `mean(h_neg) - mean(h_pos)` at `target_layer` across up to `max_records` labeled records.
+pub fn mine_residual_direction_t0(
+    model: &LlamaModel,
+    records: &[LabeledContrastiveSpan],
+    target_layer: usize,
+    budget: &mut Budget,
+    max_records: usize,
+) -> Result<(Option<Vec<f64>>, usize)> {
+    let mined = mine_labeled_contrastive_spans(records, &MineConfig::default())?;
+    let d = model.config.hidden_size;
+    let mut sum_neg = vec![0.0_f64; d];
+    let mut sum_pos = vec![0.0_f64; d];
+    let (mut n_neg, mut n_pos) = (0usize, 0usize);
+    let mut used = 0usize;
+
+    for rq in mined.queries.iter().take(max_records.max(1)) {
+        let rec = &records[rq.rollout_idx];
+        let cost = if rec.is_paired() { 2 } else { 1 };
+        if !budget.take(cost) {
+            break;
+        }
+        let hid_neg = model.hidden_states_at(rec.neg_tokens(), &[target_layer])?;
+        let neg_vals = hid_neg[0].try_astype(Dtype::F32)?.to_vec()?;
+        for p in bounded_positions(rec.neg_span.0, rec.neg_span.1) {
+            let row = &neg_vals[p * d..(p + 1) * d];
+            for (dst, &v) in sum_neg.iter_mut().zip(row) {
+                *dst += f64::from(v);
+            }
+            n_neg += 1;
+        }
+        let pos_vals = if rec.is_paired() {
+            let hid_pos = model.hidden_states_at(rec.pos_tokens(), &[target_layer])?;
+            hid_pos[0].try_astype(Dtype::F32)?.to_vec()?
+        } else {
+            neg_vals
+        };
+        for p in bounded_positions(rec.pos_span.0, rec.pos_span.1) {
+            let row = &pos_vals[p * d..(p + 1) * d];
+            for (dst, &v) in sum_pos.iter_mut().zip(row) {
+                *dst += f64::from(v);
+            }
+            n_pos += 1;
+        }
+        used += 1;
+    }
+    if n_neg == 0 || n_pos == 0 {
+        return Ok((None, used));
+    }
+    let inv_neg = 1.0_f64 / (n_neg as f64);
+    let inv_pos = 1.0_f64 / (n_pos as f64);
+    Ok((
+        Some(
+            sum_neg
+                .iter()
+                .zip(&sum_pos)
+                .map(|(&n, &p)| n * inv_neg - p * inv_pos)
+                .collect(),
+        ),
+        used,
+    ))
+}
+
+pub struct NullSpaceOutcome {
+    pub accepted_any: bool,
+    pub last_kl: f64,
+    pub last_ppl_rel: Option<f64>,
+    pub last_nll_drift: Option<f64>,
+    pub last_router_passed: Option<bool>,
+}
+
+fn read_weight_f32_dense(model: &LlamaModel, layer: usize) -> Result<(Vec<f32>, usize, usize)> {
+    let FeedForward::Dense(mlp) = &model.layers[layer].mlp else {
+        return Err(Error::InvalidArgument(format!("layer {layer} is not FeedForward::Dense")));
+    };
+    let Linear::Dense { w, .. } = &mlp.down else {
+        return Err(Error::Unsupported(format!("layer {layer} down_proj is not Linear::Dense")));
+    };
+    let &[rows, cols] = w.shape() else {
+        return Err(Error::Internal("expected 2-D down_proj weight".into()));
+    };
+    let vals = w.try_astype(Dtype::F32)?.to_vec()?;
+    Ok((vals, rows, cols))
+}
+
+fn read_weight_f32_expert(
+    model: &LlamaModel,
+    layer: usize,
+    expert: usize,
+) -> Result<(Vec<f32>, usize, usize, ExpertTarget)> {
+    let FeedForward::Moe(moe) = &model.layers[layer].mlp else {
+        return Err(Error::InvalidArgument(format!("layer {layer} is not FeedForward::Moe")));
+    };
+    let Experts::Dense { w } = &moe.down else {
+        return Err(Error::Unsupported(format!("layer {layer} MoE down is not Experts::Dense")));
+    };
+    let &[num_e, rows, cols] = w.shape() else {
+        return Err(Error::Internal("expected 3-D expert down weight".into()));
+    };
+    if expert >= num_e {
+        return Err(Error::InvalidArgument(format!("expert {expert} out of range ({num_e})")));
+    }
+    let slice = w.try_slice(0, expert, expert + 1)?.try_reshape(&[rows, cols])?;
+    let vals = slice.try_astype(Dtype::F32)?.to_vec()?;
+    Ok((vals, rows, cols, ExpertTarget::MoeDown))
+}
+
+/// Build a Regime-1 column-sparse (default) or full-width (`dense_nullspace == true`) `AddLowRank`
+/// / `AddExpertLowRank` candidate op for `Δ_des[:, C] = -alpha * u_raw * (u_raw^T W[:, C])`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_regime1_low_rank_op(
+    model: &LlamaModel,
+    session: &WeightEditSession,
+    cov: &CovCacheReader,
+    layer: usize,
+    eff_target: TargetKind,
+    expert: Option<usize>,
+    d_unit: &[f64],
+    located_cols: &[usize],
+    alpha: f32,
+    hp: &NullSpaceHyperparams,
+    dense_nullspace: bool,
+) -> Result<EditOp> {
+    let w0_sha = model
+        .w0_identity()
+        .ok_or_else(|| Error::Unsupported(rustymetal::wsp::MISSING_W0_IDENTITY_ERR.into()))?
+        .w0_sha256
+        .as_str();
+    cov.verify_w0_sha256(w0_sha)?;
+    let (w_f32, rows, d_ff, key, tk_name, exp_target_opt) = match (eff_target, expert) {
+        (TargetKind::Moe, Some(e)) => {
+            let (wf, r, c, et) = read_weight_f32_expert(model, layer, e)?;
+            (wf, r, c, TargetKey::MoeDown(layer, e), "moe_down", Some((et, e)))
+        }
+        _ => {
+            let (wf, r, c) = read_weight_f32_dense(model, layer)?;
+            (wf, r, c, TargetKey::DenseMlp(layer), "dense_mlp", None)
+        }
+    };
+    let cols_opt: Option<Vec<u32>> = if dense_nullspace {
+        None
+    } else {
+        let mut sorted: Vec<u32> = located_cols
+            .iter()
+            .filter_map(|&c| u32::try_from(c).ok())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.is_empty() {
+            return Err(Error::InvalidArgument("wsp-nullspace: empty column set".into()));
+        }
+        Some(sorted)
+    };
+    let gram = cov.load_entry(layer, tk_name, exp_target_opt.map(|(_, e)| e), d_ff)?;
+    let c0 = prepare_and_factor_c0_t0(
+        &gram,
+        cols_opt.as_deref(),
+        session.committed_keys(key),
+        hp,
+        1,
+    )?;
+    let nc = c0.dim();
+    let mut v_raw_c = vec![0.0_f64; nc];
+    for p in 0..nc {
+        let j = cols_opt.as_ref().map_or(p, |cs| cs[p] as usize);
+        let mut dot = 0.0_f64;
+        for m in 0..rows {
+            dot += d_unit[m] * f64::from(w_f32[m * d_ff + j]);
+        }
+        v_raw_c[p] = -f64::from(alpha) * dot;
+    }
+    let factors = solve_regime1_t0(&c0, d_unit, &v_raw_c, rows, 1, hp.lambda2, 1)?;
+    match exp_target_opt {
+        Some((et, e)) => Ok(EditOp::AddExpertLowRank {
+            layer,
+            target: et,
+            expert: e,
+            cols: cols_opt,
+            rank: factors.rank,
+            u_f64: factors.u_f64,
+            v_f64: factors.v_f64,
+        }),
+        None => Ok(EditOp::AddLowRank {
+            layer,
+            target: ColumnTarget::DenseMlp,
+            cols: cols_opt,
+            rank: factors.rank,
+            u_f64: factors.u_f64,
+            v_f64: factors.v_f64,
+        }),
+    }
+}
+
+/// Select top-`top_cols` columns by summed `|K1[j, :]|` energy in ascending `u32` order.
+pub fn select_top_key_cols(k1: &[f64], d_ff: usize, rank: usize, top_cols: usize) -> Vec<u32> {
+    let mut scored: Vec<(usize, f64)> = (0..d_ff)
+        .map(|j| {
+            let mut e = 0.0_f64;
+            for a in 0..rank {
+                e += k1[j * rank + a].abs();
+            }
+            (j, e)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let take = top_cols.min(d_ff).max(1);
+    let mut cols: Vec<u32> = scored
+        .into_iter()
+        .take(take)
+        .map(|(j, _)| j as u32)
+        .collect();
+    cols.sort_unstable();
+    cols
+}
+
+/// Run Regime-2 `--kv-axioms` closed-form Woodbury editing on `model` inside `session` with
+/// T0 KL / NLL drift / PPL / router guards and LIFO rollback (including `committed_keys`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_kv_axioms_edit(
+    model: &mut LlamaModel,
+    session: &mut WeightEditSession,
+    cov_path: &Path,
+    axioms: &[KvAxiomRecord],
+    hp: &NullSpaceHyperparams,
+    dense_nullspace: bool,
+    top_cols: usize,
+    max_kl: f64,
+    max_nll_drift: f64,
+    corpus_ids: Option<&[u32]>,
+    budget: &mut Budget,
+) -> Result<NullSpaceOutcome> {
+    check_predown_axiom_supported(model)?;
+    hp.validate()?;
+    let cov = CovCacheReader::open(cov_path)?;
+    let w0_sha = model
+        .w0_identity()
+        .ok_or_else(|| Error::Unsupported(rustymetal::wsp::MISSING_W0_IDENTITY_ERR.into()))?
+        .w0_sha256
+        .as_str();
+    cov.verify_w0_sha256(w0_sha)?;
+
+    let ref_ax = &axioms[0];
+    let (base_logits, base_seq_nlls) =
+        eval_kl_and_nlls(model, &ref_ax.prompt_tokens, ref_ax.key_pos)?;
+    let _ = budget.take(1);
+    let base_ppl_nll = match corpus_ids {
+        Some(c) if budget.take(1) => Some(eval_mean_nll(model, c)?),
+        _ => None,
+    };
+
+    // Group axioms by (layer, expert).
+    let mut groups: BTreeMap<(usize, Option<usize>), Vec<&KvAxiomRecord>> = BTreeMap::new();
+    for ax in axioms {
+        groups.entry((ax.layer, ax.expert)).or_default().push(ax);
+    }
+
+    let mut outcome = NullSpaceOutcome {
+        accepted_any: false,
+        last_kl: 0.0,
+        last_ppl_rel: None,
+        last_nll_drift: None,
+        last_router_passed: None,
+    };
+
+    for ((layer, exp_opt), recs) in groups {
+        let rank = recs.len();
+        if rank == 0 || rank > MAX_LOW_RANK {
+            return Err(Error::InvalidArgument(format!(
+                "wsp-nullspace: rank r={rank} must be in 1..={MAX_LOW_RANK}"
+            )));
+        }
+        let d_model = model.config.hidden_size;
+        let is_moe = matches!(model.layers[layer].mlp, FeedForward::Moe(_));
+        let (w_f32, rows, d_ff, key, tk_name, exp_target) = if is_moe {
+            let e = exp_opt.ok_or_else(|| {
+                Error::InvalidArgument(format!("layer {layer} is MoE; axiom requires expert field"))
+            })?;
+            let (wf, r, c, et) = read_weight_f32_expert(model, layer, e)?;
+            (wf, r, c, TargetKey::MoeDown(layer, e), "moe_down", Some((et, e)))
+        } else {
+            let (wf, r, c) = read_weight_f32_dense(model, layer)?;
+            (wf, r, c, TargetKey::DenseMlp(layer), "dense_mlp", None)
+        };
+
+        let mut k1_mat = vec![0.0_f64; d_ff * rank];
+        let mut k1_vecs: Vec<Vec<f64>> = Vec::with_capacity(rank);
+        let mut v_delta_mat = vec![0.0_f64; rows * rank];
+        let mut base_router_seq: Option<SparseRouterSeq> = None;
+
+        for (a, ax) in recs.iter().enumerate() {
+            let taps = model.mlp_activations_at(&ax.prompt_tokens, &[layer], Some(&[ax.key_pos]), 1)?;
+            let _ = budget.take(1);
+            if base_router_seq.is_none() {
+                base_router_seq = extract_router_sparse(&taps[0])?;
+            }
+            let k_vec: Vec<f64> = match &taps[0].kind {
+                MlpActivationKind::Dense { act } => {
+                    act.try_astype(Dtype::F32)?.to_vec()?.into_iter().map(f64::from).collect()
+                }
+                MlpActivationKind::Moe { idx, expert_act, .. } => {
+                    let want_e = exp_opt.unwrap_or(0) as u32;
+                    let idx_u32 = idx.to_bits()?;
+                    let act_f32 = expert_act.try_astype(Dtype::F32)?.to_vec()?;
+                    let slot = idx_u32.iter().position(|&id| id == want_e).unwrap_or(0);
+                    act_f32[slot * d_ff..(slot + 1) * d_ff]
+                        .iter()
+                        .map(|&v| f64::from(v))
+                        .collect()
+                }
+                MlpActivationKind::Gemma4Parallel { .. } => {
+                    return Err(Error::Unsupported(
+                        "wsp-nullspace: axiom is pre-down output; post-norm and down_exps_scale targets are refused".into(),
+                    ));
+                }
+            };
+            if k_vec.len() != d_ff {
+                return Err(Error::Internal("axiom key vector width mismatch".into()));
+            }
+            for j in 0..d_ff {
+                k1_mat[j * rank + a] = k_vec[j];
+            }
+            k1_vecs.push(k_vec);
+
+            let delta_vec: Vec<f64> = if let Some(vd) = &ax.v_delta_f64 {
+                if vd.len() != d_model {
+                    return Err(Error::InvalidArgument(format!(
+                        "axiom v_delta_f64_bits_hex len {} != hidden_size {d_model}",
+                        vd.len()
+                    )));
+                }
+                vd.clone()
+            } else {
+                let h_cur = model.hidden_states_at(&ax.prompt_tokens, &[layer])?[0]
+                    .try_astype(Dtype::F32)?
+                    .to_vec()?;
+                let h_tgt = model.hidden_states_at(&ax.target_prompt_tokens, &[layer])?[0]
+                    .try_astype(Dtype::F32)?
+                    .to_vec()?;
+                let _ = budget.take(2);
+                let c_row = &h_cur[ax.key_pos * d_model..(ax.key_pos + 1) * d_model];
+                let t_row = &h_tgt[ax.target_pos * d_model..(ax.target_pos + 1) * d_model];
+                t_row.iter().zip(c_row).map(|(&t, &c)| f64::from(t) - f64::from(c)).collect()
+            };
+            for m in 0..rows {
+                v_delta_mat[m * rank + a] = delta_vec[m];
+            }
+        }
+
+        let cols_opt = if dense_nullspace {
+            None
+        } else {
+            Some(select_top_key_cols(&k1_mat, d_ff, rank, top_cols))
+        };
+        let gram = cov.load_entry(layer, tk_name, exp_target.map(|(_, e)| e), d_ff)?;
+        let c0 = prepare_and_factor_c0_t0(
+            &gram,
+            cols_opt.as_deref(),
+            session.committed_keys(key),
+            hp,
+            1,
+        )?;
+        let _ = w_f32;
+        let factors = solve_regime2_woodbury_t0(
+            &c0,
+            None,
+            &k1_mat,
+            &v_delta_mat,
+            cols_opt.as_deref(),
+            rows,
+            d_ff,
+            rank,
+            1,
+        )?;
+        let op = match exp_target {
+            Some((et, e)) => EditOp::AddExpertLowRank {
+                layer,
+                target: et,
+                expert: e,
+                cols: cols_opt,
+                rank: factors.rank,
+                u_f64: factors.u_f64,
+                v_f64: factors.v_f64,
+            },
+            None => EditOp::AddLowRank {
+                layer,
+                target: ColumnTarget::DenseMlp,
+                cols: cols_opt,
+                rank: factors.rank,
+                u_f64: factors.u_f64,
+                v_f64: factors.v_f64,
+            },
+        };
+
+        session.snapshot();
+        session.apply(model, &op)?;
+        session.push_committed_keys(key, k1_vecs)?;
+
+        let (edit_logits, edit_seq_nlls) =
+            eval_kl_and_nlls(model, &ref_ax.prompt_tokens, ref_ax.key_pos)?;
+        let _ = budget.take(1);
+        let kl_rep = check_kl_guard_t0(&base_logits, &edit_logits, max_kl)?;
+        outcome.last_kl = kl_rep.kl;
+        let nll_ok = if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
+            let mid = base_seq_nlls.len() / 2;
+            let nd = base_nll_drift_from_slices_t0(
+                &base_seq_nlls[..mid],
+                &base_seq_nlls[mid..],
+                &edit_seq_nlls[..mid],
+                &edit_seq_nlls[mid..],
+                max_nll_drift,
+            )?;
+            outcome.last_nll_drift = Some(nd.dd_nll);
+            nd.passed
+        } else {
+            true
+        };
+        let mut ok = kl_rep.passed && nll_ok;
+        if ok && let (Some(c), Some(bnll)) = (corpus_ids, base_ppl_nll) {
+            let enll = eval_mean_nll(model, c)?;
+            let _ = budget.take(1);
+            let pr = check_ppl_guard_t0(bnll, enll, DEFAULT_MAX_PPL_REL_CHANGE)?;
+            outcome.last_ppl_rel = Some(pr.rel_change);
+            ok = pr.passed;
+        }
+        if ok && let Some(ref base_r) = base_router_seq {
+            let new_taps =
+                model.mlp_activations_at(&ref_ax.prompt_tokens, &[layer], Some(&[ref_ax.key_pos]), 1)?;
+            let _ = budget.take(1);
+            if let Some(new_r) = extract_router_sparse(&new_taps[0])? {
+                let rs = moe_router_drift_t0(base_r, &new_r)?;
+                let rp = rs.passes(&RouterDriftConfig::default())?;
+                outcome.last_router_passed = Some(rp);
+                ok = rp;
+            }
+        }
+        if ok {
+            let _ = session.commit();
+            outcome.accepted_any = true;
+        } else {
+            let _ = session.rollback(model)?;
+            rustymetal::alloc::clear_cache();
+        }
+    }
+    let _ = DEFAULT_MAX_NLL_DRIFT;
+    Ok(outcome)
+}
+
+pub const HELP: &str = "\
+usage:
+  rustymetal wsp auto-deloop --model <dir|file.gguf> --prompts <file> --budget <10|25|50> [options]
+  rustymetal wsp edit --model <dir|file.gguf> (--contrastive-spans <jsonl> | --kv-axioms <jsonl> --load-cov <cov>) [options]
+  rustymetal wsp build-cov --model <dir> --corpus <txt> --save-cov <path.cov> [--target dense|moe|auto] [--layers <spec>] [--layer-chunk <n>] [--ctx 512] [--max-tokens <n>] [--cpu]
+  rustymetal wsp unlearn --model <dir|.gguf> --forget-spans <jsonl> --retain-spans <jsonl> --load-cov <path.cov> [--session-state <p>] [--span-only] [--layer-range <a..b>] [--top-experts <n>] [--audit-layers [<spec>]] [--ple-damp <f>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
+  rustymetal wsp probe-depth --model <dir|.gguf> --spans <jsonl> [--layers <spec>] [--wsp-patch <p>] [--igd-warn 0.5] [--out <p>] [--cpu]
+  rustymetal wsp implant --model <dir|.gguf> --axioms <jsonl> --load-cov <path.cov> [--session-state <p>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
+  rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json> --out <dir|file.gguf> [options]
+  rustymetal wsp verify-quant --base-bf16 <dir> --edited-bf16 <dir> --edits <edits.json> --base-gguf <file> --edited-gguf <file>
+
+auto-deloop options:
+  --model <dir|file.gguf>  Float safetensors directory or mixed-float .gguf file (required)
+  --prompts <file>         One prompt per non-empty line (required; empty refused)
+  --budget <10|25|50>      Hard forward-pass budget: 10, 25, or 50 (required)
+  --top-cols <n>           Top columns per layer/target to edit (default: 24 on Inkling 2 --target attention, 64 otherwise; >= 1)
+  --max-kl <f>             Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0; note: 3-5+ chained edits on looped Inkling 2 o_proj should use --max-kl <= 0.012)
+  --edit-kind <k>          Edit operation: project | scale (default: project)
+  --target <t>             Target family: dense | attention | moe | auto (default: auto)
+  --layer-chunk <n>        Layers tapped per probe pass (default: 2, 1..=num_layers)
+  --corpus <file>          Optional text corpus for T0 PPL guard (<= 1% rel change)
+  --max-new-tokens <n>     Max greedy rollout tokens per prompt (default: 128)
+  --seed <u64>             Deterministic seed recorded in edits.json (default: 0)
+  --out <dir>              Output directory for edits.json (default: .)
+  --save-checkpoint <dir>  Export patched safetensors checkpoint directory
+  --save-gguf <file>       Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)
+  --copy-shards            Copy untouched shards instead of symlinking them
+  --low-mem                Cap Metal buffer pool at 256 MiB
+  --cpu                    Run on CPU reference stream instead of Metal GPU
+
+edit options:
+  --model <dir|file.gguf>           Float safetensors directory or mixed-float .gguf file (required)
+  --contrastive-spans <jsonl>       Token-ID contrastive spans JSONL (legacy or paired; mutually exclusive with --kv-axioms)
+  --kv-axioms <jsonl>               Regime-2 associative KV axioms JSONL (requires --load-cov)
+  --load-cov <path.cov>             RMXWCOV v1 covariance cache for AlphaEdit null-space projection
+  --null-lambda <f>                 Null-space weight lambda_null >= 0 (default: 1.0)
+  --ridge-lambda <f>                Absolute ridge lambda2 > 0 (default: 1e-2)
+  --prev-lambda <f>                 Prior-round K1 folding weight lambda_prev >= 0 (default: 1.0)
+  --dense-nullspace                 Opt-in full-width cols:None AddLowRank (default: column-sparse C)
+  --protect-spans <jsonl>           Optional token-ID spans JSONL to seed protected FFN direction
+  --layer <n>                       Optional physical target layer (default: auto-selected)
+  --min-domain-consistency <f>      Min fraction of 5 canonical buckets voting positive in [0.0, 1.0] (default: 0.80 when domain_bucket set)
+  --budget <10..=2000>              Hard forward-pass budget in 10..=2000 (default: 25)
+  --top-cols <n>                    Top columns per layer/target to edit (default: 24 on Inkling 2 --target attention, 64 otherwise; >= 1)
+  --max-kl <f>                      Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0; note: 3-5+ chained edits on looped Inkling 2 o_proj should use --max-kl <= 0.012)
+  --edit-kind <k>                   Edit operation: project | scale (default: project)
+  --target <t>                      Target family: dense | attention | moe | auto (default: auto)
+  --layer-chunk <n>                 Layers tapped per probe pass (default: 2, 1..=num_layers)
+  --corpus <file>                   Optional text corpus for T0 PPL guard (<= 1% rel change)
+  --seed <u64>                      Deterministic seed recorded in edits.json (default: 0)
+  --out <dir>                       Output directory for edits.json (default: .)
+  --save-checkpoint <dir>           Export patched safetensors checkpoint directory
+  --session-state <file>            Resume/persist session.json v1 atomically on accept (mutually exclusive with --wsp-patch)
+  --wsp-patch <file>                Apply read-only edits.json v2/v3 or session.json v1 overlay onto W0 (mutually exclusive with --session-state)
+  --save-gguf <file>                Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)
+  --copy-shards                     Copy untouched shards instead of symlinking them
+  --low-mem                         Cap Metal buffer pool at 256 MiB
+  --cpu                             Run on CPU reference stream instead of Metal GPU
+
+apply-edits options:
+  --model <src-dir|file.gguf>  Source safetensors checkpoint directory or mixed-float .gguf file (required)
+  --edits <edits.json>         Replayable schema_version 2/3 edits.json file (required)
+  --out <dir|file.gguf>        Output patched safetensors directory or CoW .gguf file (required)
+  --copy-shards                Copy untouched shards instead of symlinking them
+  --low-mem                    Cap Metal buffer pool at 256 MiB and flush before streaming export
+  --cpu                        Run on CPU reference stream instead of Metal GPU
+
+verify-quant options:
+  --base-bf16 <dir>        Base BF16/F16/F32 safetensors checkpoint directory (required)
+  --edited-bf16 <dir>      Edited BF16/F16/F32 safetensors checkpoint directory (required)
+  --edits <edits.json>     Session edits.json report with targets + col_indices (required)
+  --base-gguf <file>       Base quantised .gguf file (required)
+  --edited-gguf <file>     Edited quantised .gguf file (required)";
+
+/// Map Path 1 CLI argument/unsupported refusals (`wsp-unlearn:`, `wsp-implant:`, `wsp-probe:`,
+/// `wsp-ple:`) to exit code 2 while preserving exit code 1 for `Format` / `Internal` / `Io`.
+pub fn map_path1_cli_err(res: Result<()>) -> Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(Error::InvalidArgument(msg) | Error::Unsupported(msg))
+            if msg.starts_with("wsp-unlearn:")
+                || msg.starts_with("wsp-implant:")
+                || msg.starts_with("wsp-probe:")
+                || msg.starts_with("wsp-ple:") =>
+        {
+            super::die_usage(&msg)
+        }
+        Err(e) => Err(e),
+    }
+}

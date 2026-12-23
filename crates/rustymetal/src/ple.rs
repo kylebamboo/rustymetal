@@ -9,10 +9,13 @@
 
 #![deny(unsafe_code)]
 
+#[path = "ple_overlay.rs"]
+mod ple_overlay;
+
 use crate::filemap::{FileImage, PleSource};
 use crate::gguf::GgmlType;
 use crate::offload::OffloadWeightFormat;
-use crate::ple_store::{PleTensorDescriptor, StreamedPleStore};
+use crate::ple_store::{PleTensorDescriptor, RowKey, StreamedPleStore, hash_ple_shard_header};
 use crate::{Array, Device, Dtype, Error, Result};
 use kernels::metal::ReadOnlyMap;
 use std::collections::BTreeMap;
@@ -97,6 +100,8 @@ pub struct PleTable {
     backing: PleBacking,
     rows: usize,
     cols: usize,
+    overlay: Arc<Mutex<BTreeMap<RowKey, f32>>>,
+    shard_header_sha256: Option<String>,
 }
 
 /// Verbatim stderr warning emitted when `mmap` was requested (`map_weight_files() == true`) but
@@ -231,12 +236,15 @@ impl PleTable {
             PleSource::Owned(b) => (PleBytes::Owned(b), 0),
         };
         let is_owned = matches!(data, PleBytes::Owned(_));
+        let shard_header_sha256 = hash_ple_shard_header(path, begin as u64).ok();
         let warm_done = Arc::new(AtomicBool::new(is_owned || !allow_warmup));
         maybe_spawn_warmup(&data, stored_offset, table_bytes, &warm_done, allow_warmup);
         Ok(PleTable {
             backing: PleBacking::HostMap { data, offset: stored_offset, fmt, scale, warm_done },
             rows,
             cols,
+            overlay: Arc::new(Mutex::new(BTreeMap::new())),
+            shard_header_sha256,
         })
     }
 
@@ -280,6 +288,7 @@ impl PleTable {
         system_free_ram_bytes: u64,
     ) -> Result<PleTable> {
         let (rows, cols) = (desc.rows, desc.cols);
+        let shard_header_sha256 = hash_ple_shard_header(&desc.shard_path, desc.data_offset).ok();
         let mut descs = BTreeMap::new();
         descs.insert(desc.table_id, desc);
         let store = StreamedPleStore::open(descs, cache_cap_bytes, dt, system_free_ram_bytes)?;
@@ -287,6 +296,8 @@ impl PleTable {
             backing: PleBacking::Streamed(Arc::new(Mutex::new(store))),
             rows,
             cols,
+            overlay: Arc::new(Mutex::new(BTreeMap::new())),
+            shard_header_sha256,
         })
     }
 
@@ -366,12 +377,15 @@ impl PleTable {
             (PleBytes::Owned(read_table_bytes(path, &mut file, offset, table_bytes)?), 0)
         };
         let is_owned = matches!(data, PleBytes::Owned(_));
+        let shard_header_sha256 = hash_ple_shard_header(path, offset as u64).ok();
         let warm_done = Arc::new(AtomicBool::new(is_owned || !allow_warmup));
         maybe_spawn_warmup(&data, stored_offset, table_bytes, &warm_done, allow_warmup);
         Ok(PleTable {
             backing: PleBacking::HostMap { data, offset: stored_offset, fmt, scale, warm_done },
             rows,
             cols,
+            overlay: Arc::new(Mutex::new(BTreeMap::new())),
+            shard_header_sha256,
         })
     }
 
@@ -383,7 +397,13 @@ impl PleTable {
                 data.len()
             )));
         }
-        Ok(PleTable { backing: PleBacking::Dense(Arc::<[f32]>::from(data)), rows, cols })
+        Ok(PleTable {
+            backing: PleBacking::Dense(Arc::<[f32]>::from(data)),
+            rows,
+            cols,
+            overlay: Arc::new(Mutex::new(BTreeMap::new())),
+            shard_header_sha256: None,
+        })
     }
 
     pub fn rows(&self) -> usize {
@@ -538,6 +558,7 @@ impl PleTable {
                 }
             }
         }
+        self.apply_host_overlay_to_tokens(tokens, &mut vals);
         upload_ple_f32(vals, &[total, cols], dt, dev)?.try_reshape(&[b, t, num_layers, d_ple])
     }
 
@@ -674,6 +695,7 @@ impl PleTable {
                 }
             }
         }
+        self.apply_host_overlay_to_rows(&row_ids, &mut vals);
         upload_ple_f32(vals, &[b, t, cfg.n_heads() * cols], dt, dev)
     }
 }

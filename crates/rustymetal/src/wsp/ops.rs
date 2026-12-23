@@ -40,6 +40,7 @@ pub enum TargetKey {
     MoeDown(usize, usize),
     Gemma4MoeDown(usize, usize),
     Gemma4DownExpsScale(usize),
+    PleTable(u16),
 }
 
 impl TargetKey {
@@ -51,6 +52,7 @@ impl TargetKey {
             | TargetKey::MoeDown(l, _)
             | TargetKey::Gemma4MoeDown(l, _)
             | TargetKey::Gemma4DownExpsScale(l) => l,
+            TargetKey::PleTable(_) => 0,
         }
     }
 
@@ -69,6 +71,7 @@ impl TargetKey {
             TargetKey::MoeDown(_, _) => "moe_down",
             TargetKey::Gemma4MoeDown(_, _) => "moe_down_parallel",
             TargetKey::Gemma4DownExpsScale(_) => "down_exps_scale",
+            TargetKey::PleTable(_) => "ple_table",
         }
     }
 
@@ -82,6 +85,8 @@ impl TargetKey {
                 format!("blk.{l}.ffn_down_exps.weight")
             }
             TargetKey::Gemma4DownExpsScale(l) => format!("blk.{l}.ffn_down_exps.scale"),
+            TargetKey::PleTable(0) => "per_layer_token_embd.weight".to_string(),
+            TargetKey::PleTable(id) => format!("blk.{id}.per_layer_token_embd.weight"),
         }
     }
 }
@@ -152,6 +157,35 @@ pub enum EditOp {
     ScaleExpertScalarsBatch {
         layer: usize,
         multipliers: Vec<(usize, f32)>,
+    },
+    /// Low-rank update `W[:, C] += U V^T` on a 2-D dense weight matrix (`1 <= rank <= 32`,
+    /// single-`R_dt` host write-back). `cols: Some(C)` updates only sorted unique columns `C`
+    /// leaving `j ∉ C` 0-ULP bit-identical; `cols: None` is opt-in full-width (`--dense-nullspace`).
+    AddLowRank {
+        layer: usize,
+        target: ColumnTarget,
+        cols: Option<Vec<u32>>,
+        rank: usize,
+        u_f64: Vec<f64>,
+        v_f64: Vec<f64>,
+    },
+    /// Low-rank update `W[e, :, C] += U V^T` on one expert slice of a 3-D `Experts::Dense` stack
+    /// (`1 <= rank <= 32`, single-`R_dt` host write-back).
+    AddExpertLowRank {
+        layer: usize,
+        target: ExpertTarget,
+        expert: usize,
+        cols: Option<Vec<u32>>,
+        rank: usize,
+        u_f64: Vec<f64>,
+        v_f64: Vec<f64>,
+    },
+    /// Non-destructive Copy-on-Read host overlay damping of sorted unique PLE rows (`edits.json` v3).
+    DampPleRows {
+        table_id: u16,
+        rows: Vec<u64>,
+        scale_f32_bits: u32,
+        ple_shard_sha256: String,
     },
 }
 
@@ -556,6 +590,9 @@ pub(crate) fn resolve_target_slice(
             let (w, n, _) = resolve_gemma4_down_exps_scale(model, l)?;
             Ok((w, 0, 1, n))
         }
+        TargetKey::PleTable(id) => Err(Error::Internal(format!(
+            "resolve_target_slice called on host-only PleTable({id})"
+        ))),
     }
 }
 

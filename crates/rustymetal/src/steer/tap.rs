@@ -76,7 +76,25 @@ impl LlamaModel {
             mask[l] = true;
             stop_at = stop_at.max(l);
         }
-        let (_, cap) = self.hidden_tapped(tokens, None, None, stop_at, &mask, false)?;
+        let (_, cap) = self.hidden_tapped(tokens, None, None, stop_at, &mask, false, false)?;
+        layers.iter().map(|&l| cap[l].clone().ok_or_else(|| Error::Internal(format!("missing tapped layer {l}")))).collect()
+    }
+
+    /// Cacheless Exact-tier post-block activation collection at `layers` (`[T, hidden]`),
+    /// forcing `MatmulImpl::Exact` regardless of `self.exec_mode` (used by `wsp probe-depth`).
+    pub fn hidden_states_at_exact(&self, tokens: &[u32], layers: &[usize]) -> Result<Vec<Array>> {
+        self.check_tappable()?;
+        if tokens.is_empty() { return Err(inv("hidden_states_at_exact needs at least one token")); }
+        if layers.is_empty() { return Ok(vec![]); }
+        let n = self.layers.len();
+        let mut mask = vec![false; n];
+        let mut stop_at = 0usize;
+        for &l in layers {
+            if l >= n { return Err(inv(format!("layer {l} out of range for model with {n} layers"))); }
+            mask[l] = true;
+            stop_at = stop_at.max(l);
+        }
+        let (_, cap) = self.hidden_tapped(tokens, None, None, stop_at, &mask, false, true)?;
         layers.iter().map(|&l| cap[l].clone().ok_or_else(|| Error::Internal(format!("missing tapped layer {l}")))).collect()
     }
 
@@ -96,7 +114,7 @@ impl LlamaModel {
             mask[l] = true;
             stop_at = stop_at.max(l);
         }
-        let (_, cap) = self.hidden_tapped(tokens, None, None, stop_at, &mask, true)?;
+        let (_, cap) = self.hidden_tapped(tokens, None, None, stop_at, &mask, true, true)?;
         layers.iter().map(|&l| cap[l].clone().ok_or_else(|| Error::Internal(format!("missing tapped layer {l}")))).collect()
     }
 
@@ -130,7 +148,7 @@ impl LlamaModel {
                         l_rows.push(y);
                         t_rows.push(tp);
                     } else {
-                        self.hidden_tapped(part, Some(cache), Some(end), self.layers.len() - 1, &vec![false; self.layers.len()], false)?;
+                        self.hidden_tapped(part, Some(cache), Some(end), self.layers.len() - 1, &vec![false; self.layers.len()], false, false)?;
                         crate::eval(&cache.arrays())?;
                     }
                 }
@@ -147,7 +165,7 @@ impl LlamaModel {
         let run = |cache: &mut KvCache| -> Result<(Array, Array)> {
             let mut mask = vec![false; self.layers.len()];
             mask[tap_layer] = true;
-            let (x, mut cap) = self.hidden_tapped(tokens, Some(cache), call.rope_len(), self.layers.len() - 1, &mask, false)?;
+            let (x, mut cap) = self.hidden_tapped(tokens, Some(cache), call.rope_len(), self.layers.len() - 1, &mask, false, false)?;
             let tap = cap[tap_layer].take().ok_or_else(|| Error::Internal("missing tapped residual".into()))?;
             let (xh, th) = if last_only { (x.try_slice(0, t - 1, t)?, tap.try_slice(0, t - 1, t)?) } else { (x, tap) };
             Ok((self.logits_from_hidden(&xh)?, th))
@@ -171,7 +189,8 @@ impl LlamaModel {
         out
     }
 
-    fn hidden_tapped(&self, tokens: &[u32], cache: Option<&mut KvCache>, rope_len: Option<u64>, stop_at: usize, tap_mask: &[bool], pre_mlp: bool) -> Result<(Array, Vec<Option<Array>>)> {
+    #[allow(clippy::too_many_arguments)]
+    fn hidden_tapped(&self, tokens: &[u32], cache: Option<&mut KvCache>, rope_len: Option<u64>, stop_at: usize, tap_mask: &[bool], pre_mlp: bool, force_exact: bool) -> Result<(Array, Vec<Option<Array>>)> {
         let (c, t) = (&self.config, tokens.len());
         if t == 0 { return Err(inv("forward needs at least one token")); }
         self.check_tappable()?;
@@ -217,7 +236,7 @@ impl LlamaModel {
         let mut captured: Vec<Option<Array>> = vec![None; self.layers.len()];
         check(&self.steer, self.layers.len(), 1)?;
         let add = |a: &Array, b: &Array| a.try_binary(b, BinaryOp::Add);
-        let mm = if pre_mlp { crate::MatmulImpl::Exact } else { self.effective_matmul() };
+        let mm = if pre_mlp || force_exact { crate::MatmulImpl::Exact } else { self.effective_matmul() };
         for (i, layer) in self.layers.iter().enumerate().take(stop_at + 1) {
             let lora = |m: crate::lora::Module| self.adapter.as_ref().and_then(|ad| ad.get(i, m));
             use crate::lora::Module as M;
@@ -232,7 +251,7 @@ impl LlamaModel {
                     let hm = layer.post_attn_norm.forward(&x)?;
                     if pre_mlp && tap_mask[i] { captured[i] = Some(hm.try_reshape(&[t, c.hidden_size])?); }
                     if pre_mlp && i == stop_at { break; }
-                    let yd = if pre_mlp {
+                    let yd = if pre_mlp || force_exact {
                         crate::lora::feed_forward_probed(self, i, layer, &hm, false, false, None)?
                             .0
                             .ok_or_else(|| Error::Internal("missing FFN output".into()))?
@@ -270,7 +289,7 @@ impl LlamaModel {
                     let hm = layer.post_attn_norm.forward(&x)?;
                     if pre_mlp && tap_mask[i] { captured[i] = Some(hm.try_reshape(&[t, c.hidden_size])?); }
                     if pre_mlp && i == stop_at { break; }
-                    let yd = if pre_mlp {
+                    let yd = if pre_mlp || force_exact {
                         crate::lora::feed_forward_probed(self, i, layer, &hm, false, false, None)?
                             .0
                             .ok_or_else(|| Error::Internal("missing FFN output".into()))?

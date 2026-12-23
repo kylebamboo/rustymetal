@@ -90,6 +90,20 @@ impl PleRowCache2Q {
     pub const fn misses(&self) -> u64 { self.misses }
     pub fn contains_key(&self, key: &RowKey) -> bool { self.entries.contains_key(key) }
 
+    /// Evict `key` from the 2Q cache if present, updating `bytes_used` and `protected_bytes`.
+    pub fn invalidate(&mut self, key: RowKey) -> bool {
+        let Some(removed) = self.entries.remove(&key) else {
+            return false;
+        };
+        self.order.remove(&(removed.tier, removed.tick, key));
+        let blen = removed.row.byte_len();
+        self.bytes_used = self.bytes_used.saturating_sub(blen);
+        if removed.tier == Tier::Protected {
+            self.protected_bytes = self.protected_bytes.saturating_sub(blen);
+        }
+        true
+    }
+
     fn next_tick(&mut self) -> u64 {
         if self.tick == u64::MAX {
             let ordered: Vec<(Tier, u64, RowKey)> = self.order.keys().copied().collect();

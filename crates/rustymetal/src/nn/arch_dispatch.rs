@@ -293,6 +293,44 @@ impl LlamaModel {
         self.head_post().apply(&raw)
     }
 
+    /// Exact-tier final norm and output projection of hidden rows `[N, hidden]` -> `[N, vocab]`,
+    /// always using `MatmulImpl::Exact` regardless of `self.exec_mode` and chunked at `<= 128`
+    /// rows so large `[T, V]` logit buffers never spike RAM (`docs/FP_CONTRACT_WSP.md` §12.4).
+    pub fn exact_logits_from_hidden(&self, x: &Array) -> Result<Array> {
+        const MAX_LOGIT_CHUNK_ROWS: usize = 128;
+        let &[n_rows, _] = x.shape() else {
+            return Err(Error::InvalidArgument(format!(
+                "exact_logits_from_hidden expects [N, hidden], got {:?}",
+                x.shape()
+            )));
+        };
+        let eval_chunk = |chunk: &Array| -> Result<Array> {
+            let mut h = self.norm_hidden_for_logits(chunk)?;
+            if self.nemochonk.as_ref().is_some_and(|nc| nc.config.unemb_logits_in_fp32)
+                && h.dtype() != crate::Dtype::F32
+            {
+                h = h.try_astype(crate::Dtype::F32)?;
+            }
+            let raw = self.head_linear().forward_with(&h, crate::MatmulImpl::Exact)?;
+            self.head_post().apply(&raw)
+        };
+        if n_rows <= MAX_LOGIT_CHUNK_ROWS {
+            return eval_chunk(x);
+        }
+        let mut parts = Vec::with_capacity(n_rows.div_ceil(MAX_LOGIT_CHUNK_ROWS));
+        let mut r0 = 0usize;
+        while r0 < n_rows {
+            let r1 = (r0 + MAX_LOGIT_CHUNK_ROWS).min(n_rows);
+            let sub = x.try_slice(0, r0, r1)?.try_contiguous()?;
+            let out = eval_chunk(&sub)?;
+            crate::eval(&[&out])?;
+            parts.push(out);
+            r0 = r1;
+        }
+        let refs: Vec<&Array> = parts.iter().collect();
+        Array::try_concatenate(&refs, 0)
+    }
+
     /// Dispatch specialized architecture stacks (`qwen4`, `llama4`, `inkling2`, `muse`, `gemma4`,
     /// `deepseek2`, `nemotron_h`, `gpt_oss`, `glm5`), returning `Ok(None)` without consuming
     /// `cache` when the model uses the generic `self.layers` stack.

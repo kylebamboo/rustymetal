@@ -3,23 +3,26 @@
 
 #[path = "session_basis.rs"]
 mod session_basis;
+#[path = "session_low_rank.rs"]
+mod session_low_rank;
 
 use super::mutate::{
-    RawColumnBits, check_exclusivity, check_wsp_supported, count_model_params, read_column_raw,
-    read_scalar_f32_bits, write_columns_inplace, write_scalars_f32_inplace,
+    MAX_UNDO_SLICE_BYTES, RawColumnBits, RawSliceBits, check_exclusivity, check_wsp_supported,
+    count_model_params, read_column_raw, read_scalar_f32_bits, write_columns_inplace,
+    write_scalars_f32_inplace,
 };
 use super::ops::{
     ColumnTarget, EditOp, ExpertTarget, TargetKey, compute_projected_col, compute_rank1_col,
-    compute_scaled_col, effective_dir_f64, read_gemma4_layer_output_scale_f64,
-    resolve_column_target, resolve_expert_target, resolve_gemma4_down_exps_scale,
-    resolve_target_slice, validate_cols,
+    compute_scaled_col, effective_dir_f64, resolve_column_target, resolve_expert_target,
+    resolve_gemma4_down_exps_scale, resolve_target_slice, validate_cols,
 };
 use super::report;
 use crate::moe::Experts;
 use crate::nn::{FeedForward, LlamaModel};
 use crate::{Error, Result};
 use reference::ops::mul;
-use session_basis::ModelFingerprint;
+use session_basis::{ModelFingerprint, build_pullback_gains};
+use session_low_rank::SavedPleOverlay;
 use std::collections::{BTreeMap, HashSet};
 
 /// Default collinearity floor (`||d_perp||_2 / ||d_raw||_2 >= 0.15`) preventing near-collinear
@@ -46,10 +49,16 @@ pub struct AppliedEdit {
 struct SnapshotFrame {
     saved_cols: Vec<(TargetKey, usize, RawColumnBits)>,
     saved_col_keys: HashSet<(TargetKey, usize)>,
+    /// Contiguous pre-frame slice snapshots for opt-in full-width `--dense-nullspace` `AddLowRank`.
+    saved_slices: BTreeMap<TargetKey, RawSliceBits>,
+    saved_slice_dims: BTreeMap<TargetKey, (usize, usize)>,
     /// Strict LIFO stack of `(layer, expert, orig_bits)` for `down_exps_scale` edits.
     saved_scalars: Vec<(usize, usize, u32)>,
+    /// Strict LIFO stack of previous Copy-on-Read PLE overlay entries for `DampPleRows`.
+    saved_ple_overlays: Vec<SavedPleOverlay>,
     protected_dirs_pushed: Vec<usize>,
     committed_dirs_pushed: Vec<(usize, TensorTarget)>,
+    committed_keys_pushed: Vec<(TargetKey, usize)>,
     applied_len_before: usize,
     unique_edited_added: Vec<(TargetKey, usize, u64)>,
 }
@@ -76,10 +85,14 @@ pub struct WeightEditSession {
     pub(crate) total_model_params: u64,
     protected_ffn_basis: BTreeMap<usize, Vec<Vec<f64>>>,
     committed_basis: BTreeMap<(usize, TensorTarget), Vec<Vec<f64>>>,
+    /// Guard-accepted Regime-2 `K₁` key vectors folded into subsequent null-space rounds.
+    committed_keys: BTreeMap<TargetKey, Vec<Vec<f64>>>,
     /// Cached immutable per-layer diagonal pullback gains `(attn, dense_mlp, expert_down)` for
     /// pullback-space `g^2`-weighted MGS on Gemma 4 (`post_norm * layer_output_scale`) and
     /// Inkling 2 (`1 + tap_last`). `None` on identity linear-residual models.
     pullback_gains: Option<Vec<LayerPullbackGains>>,
+    routed_experts_only: bool,
+    undo_slice_cap_bytes: usize,
     model_was_mutated_at_start: bool,
     initial_wsp_patch_digest: Option<[u8; 32]>,
 }
@@ -107,68 +120,7 @@ impl WeightEditSession {
         } else {
             report::MoeTensorLayout::FusedV5
         };
-        let pullback_gains = if let Some(ink) = &model.inkling2 {
-            let d_model = model.config.hidden_size;
-            let read_gain = |taps: &[crate::Array]| -> Result<Option<Vec<f64>>> {
-                let Some(last) = taps.last() else {
-                    return Ok(None);
-                };
-                let vals = last.try_astype(crate::Dtype::F32)?.to_vec()?;
-                if vals.len() != d_model {
-                    return Ok(None);
-                }
-                Ok(Some(vals.into_iter().map(|t| 1.0_f64 + f64::from(t)).collect()))
-            };
-            let mut per_layer = Vec::with_capacity(ink.layers.len());
-            for il in &ink.layers {
-                let ffn = read_gain(&il.ffn_post_conv.taps)?;
-                per_layer.push(LayerPullbackGains {
-                    attn: read_gain(&il.attn_post_conv.taps)?,
-                    dense_mlp: ffn.clone(),
-                    expert_down: ffn,
-                });
-            }
-            Some(per_layer)
-        } else if let Some(g4) = &model.gemma4 {
-            let d_model = model.config.hidden_size;
-            let read_w = |a: &crate::Array| -> Result<Vec<f64>> {
-                let vals = a.try_astype(crate::Dtype::F32)?.to_vec()?;
-                if vals.len() != d_model {
-                    return Err(Error::Internal(format!(
-                        "Gemma 4 post-norm weight len {} != hidden_size {d_model}",
-                        vals.len()
-                    )));
-                }
-                Ok(vals.into_iter().map(f64::from).collect())
-            };
-            let mut per_layer = Vec::with_capacity(g4.layers.len());
-            for (l_idx, gl) in g4.layers.iter().enumerate() {
-                let s_l = read_gemma4_layer_output_scale_f64(gl, l_idx)?;
-                let g_attn: Vec<f64> =
-                    read_w(&gl.post_attn_norm.weight)?.into_iter().map(|g| g * s_l).collect();
-                let g_ffn = read_w(&gl.post_ffn_norm.weight)?;
-                let (dense_mlp, expert_down) = match &gl.moe {
-                    None => (Some(g_ffn.into_iter().map(|g| g * s_l).collect()), None),
-                    Some(moe) => {
-                        let g1 = read_w(&moe.post_ffw_norm_1.weight)?;
-                        let g2 = read_w(&moe.post_ffw_norm_2.weight)?;
-                        let dm: Vec<f64> =
-                            g_ffn.iter().zip(&g1).map(|(&a, &b)| (a * b) * s_l).collect();
-                        let ed: Vec<f64> =
-                            g_ffn.iter().zip(&g2).map(|(&a, &b)| (a * b) * s_l).collect();
-                        (Some(dm), Some(ed))
-                    }
-                };
-                per_layer.push(LayerPullbackGains {
-                    attn: Some(g_attn),
-                    dense_mlp,
-                    expert_down,
-                });
-            }
-            Some(per_layer)
-        } else {
-            None
-        };
+        let pullback_gains = build_pullback_gains(model)?;
         Ok(Self {
             fingerprint: ModelFingerprint::of(model),
             collinearity_floor,
@@ -181,7 +133,10 @@ impl WeightEditSession {
             total_model_params: count_model_params(model),
             protected_ffn_basis: BTreeMap::new(),
             committed_basis: BTreeMap::new(),
+            committed_keys: BTreeMap::new(),
             pullback_gains,
+            routed_experts_only: false,
+            undo_slice_cap_bytes: MAX_UNDO_SLICE_BYTES,
             model_was_mutated_at_start: model.wsp_mutated,
             initial_wsp_patch_digest: model.wsp_patch_digest,
         })
@@ -193,9 +148,13 @@ impl WeightEditSession {
         self.frames.push(SnapshotFrame {
             saved_cols: Vec::new(),
             saved_col_keys: HashSet::new(),
+            saved_slices: BTreeMap::new(),
+            saved_slice_dims: BTreeMap::new(),
             saved_scalars: Vec::new(),
+            saved_ple_overlays: Vec::new(),
             protected_dirs_pushed: Vec::new(),
             committed_dirs_pushed: Vec::new(),
+            committed_keys_pushed: Vec::new(),
             applied_len_before: self.applied.len(),
             unique_edited_added: Vec::new(),
         });
@@ -210,15 +169,16 @@ impl WeightEditSession {
             return false;
         };
         if let Some(parent) = self.frames.last_mut() {
-            for (key, col, orig) in top.saved_cols {
-                if parent.saved_col_keys.insert((key, col)) {
-                    parent.saved_cols.push((key, col, orig));
+            for (key, col, orig) in &top.saved_cols {
+                if !parent.saved_slices.contains_key(key) && parent.saved_col_keys.insert((*key, *col)) {
+                    parent.saved_cols.push((*key, *col, orig.clone()));
                 }
             }
-            parent.saved_scalars.extend(top.saved_scalars);
-            parent.protected_dirs_pushed.extend(top.protected_dirs_pushed);
-            parent.committed_dirs_pushed.extend(top.committed_dirs_pushed);
-            parent.unique_edited_added.extend(top.unique_edited_added);
+            parent.saved_scalars.extend(top.saved_scalars.iter().copied());
+            parent.protected_dirs_pushed.extend(top.protected_dirs_pushed.iter().copied());
+            parent.committed_dirs_pushed.extend(top.committed_dirs_pushed.iter().copied());
+            parent.unique_edited_added.extend(top.unique_edited_added.iter().copied());
+            Self::merge_frame_extensions(parent, top);
         }
         true
     }
@@ -269,6 +229,7 @@ impl WeightEditSession {
     /// Apply one surgical [`EditOp`] in-place on `model` after full validation and exclusivity proof.
     pub fn apply(&mut self, model: &mut LlamaModel, op: &EditOp) -> Result<()> {
         self.verify_model(model)?;
+        self.check_routed_experts_allowed(op)?;
         match op {
             EditOp::ProjectColumns { layer, target, cols, dir_f32, alpha, norm_preserving } => {
                 if !alpha.is_finite() {
@@ -450,6 +411,17 @@ impl WeightEditSession {
             EditOp::ScaleExpertScalarsBatch { layer, multipliers } => {
                 self.apply_expert_scalars(model, *layer, multipliers, "scale_expert_scalars_batch")?;
             }
+            EditOp::AddLowRank { layer, target, cols, rank, u_f64, v_f64 } => {
+                self.apply_add_low_rank(model, *layer, *target, cols.as_deref(), *rank, u_f64, v_f64)?;
+            }
+            EditOp::AddExpertLowRank { layer, target, expert, cols, rank, u_f64, v_f64 } => {
+                self.apply_add_expert_low_rank(
+                    model, *layer, *target, *expert, cols.as_deref(), *rank, u_f64, v_f64,
+                )?;
+            }
+            EditOp::DampPleRows { table_id, rows, scale_f32_bits, ple_shard_sha256 } => {
+                self.apply_damp_ple_rows(model, *table_id, rows, *scale_f32_bits, ple_shard_sha256)?;
+            }
         }
         self.applied_ops.push(op.clone());
         model.wsp_mutated = true;
@@ -567,7 +539,9 @@ impl WeightEditSession {
         new_cols: Vec<(usize, RawColumnBits)>,
     ) -> Result<()> {
         write_columns_inplace(w, storage, expert_base, rows, in_features, &new_cols)?;
-        if let Some(frame) = self.frames.last_mut() {
+        if let Some(frame) = self.frames.last_mut()
+            && !frame.saved_slices.contains_key(&key)
+        {
             for (col, orig) in orig_cols {
                 if frame.saved_col_keys.insert((key, col)) {
                     frame.saved_cols.push((key, col, orig));
@@ -600,19 +574,25 @@ impl WeightEditSession {
             scalar_restore.entry(layer).or_default().insert(expert, orig_bits);
         }
 
-        // Pre-validate every distinct column target and scalar layer before mutating or popping.
+        // Pre-validate every distinct column target, slice, PLE table, and scalar layer before mutating.
         for &key in grouped.keys() {
+            if frame.saved_slices.contains_key(&key) || matches!(key, TargetKey::PleTable(_)) {
+                continue;
+            }
             let (w, _, _, _) = resolve_target_slice(model, key)?;
             let _ = check_exclusivity(model, w)?;
         }
+        self.prevalidate_rollback_slices(model, frame)?;
         for &layer in scalar_restore.keys() {
             let (scale_arr, _, _) = resolve_gemma4_down_exps_scale(model, layer)?;
             let _ = check_exclusivity(model, scale_arr)?;
         }
 
-        // 1. Unwind saved columns in strict reverse (LIFO) order.
+        // 1. Unwind saved columns in strict reverse (LIFO) order (skipping keys superseded by full slices).
         for (key, cols) in &grouped {
-            if matches!(key, TargetKey::Gemma4DownExpsScale(_)) {
+            if matches!(key, TargetKey::Gemma4DownExpsScale(_) | TargetKey::PleTable(_))
+                || frame.saved_slices.contains_key(key)
+            {
                 continue;
             }
             let (w, expert_base, rows, in_f) = resolve_target_slice(model, *key)?;
@@ -620,7 +600,10 @@ impl WeightEditSession {
             write_columns_inplace(w, &storage, expert_base, rows, in_f, cols)?;
         }
 
-        // 2. Unwind `down_exps_scale` raw bits in strict reverse (LIFO) order.
+        // 2. Unwind full-width `RawSliceBits` and Copy-on-Read PLE overlays.
+        self.restore_rollback_slices(model, frame)?;
+
+        // 3. Unwind `down_exps_scale` raw bits in strict reverse (LIFO) order.
         for (layer, per_e) in scalar_restore {
             let (scale_arr, _, _) = resolve_gemma4_down_exps_scale(model, layer)?;
             let storage = check_exclusivity(model, scale_arr)?;
@@ -628,7 +611,7 @@ impl WeightEditSession {
             write_scalars_f32_inplace(scale_arr, &storage, &entries)?;
         }
 
-        // 3. All restores succeeded: pop frame and unwind protected/committed directions & logs.
+        // 4. All restores succeeded: pop frame and unwind protected/committed directions, keys & logs.
         let Some(frame) = self.frames.pop() else {
             return Ok(false);
         };
@@ -642,6 +625,7 @@ impl WeightEditSession {
                 v.pop();
             }
         }
+        self.unwind_committed_keys(frame.committed_keys_pushed);
         self.applied.truncate(frame.applied_len_before);
         self.applied_ops.truncate(frame.applied_len_before);
         for (key, col, _) in frame.unique_edited_added {

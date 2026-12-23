@@ -3,14 +3,20 @@
 
 use super::atomic_io::{MAX_WSP_JSON_BYTES, read_bounded_utf8, write_atomic_file};
 use super::identity::W0Identity;
-use super::ops::{dot_f64, norm_f64};
+use super::low_rank::{decode_f64_hex, encode_f64_hex, ple_identity_of_model};
+use super::ops::{TargetKey, dot_f64, norm_f64};
 use super::report::{
     ParsedReplayOp, canonical_patch_digest, parse_ops_array, serialize_replay_op,
 };
 use super::report_replay::prevalidate_and_detach_ops;
 use super::session::{TensorTarget, WeightEditSession};
+use super::state_ext::{
+    check_ple_identity_match, parse_committed_keys_json, serialize_committed_keys_json,
+    validate_committed_keys_against_model,
+};
 use crate::json::{self, Json};
 use crate::nn::{FeedForward, LlamaModel};
+use crate::ple_store::PleIdentity;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -33,24 +39,12 @@ pub const DIRTY_MODEL_LOAD_ERR: &str =
 #[derive(Clone, Debug)]
 pub struct ParsedSessionState {
     pub w0_identity: W0Identity,
+    pub ple_identity: Option<PleIdentity>,
     pub collinearity_floor: f64,
     pub protected_ffn_basis: BTreeMap<usize, Vec<Vec<f64>>>,
     pub committed_basis: BTreeMap<(usize, TensorTarget), Vec<Vec<f64>>>,
+    pub committed_keys: BTreeMap<TargetKey, Vec<Vec<f64>>>,
     pub ops: Vec<ParsedReplayOp>,
-}
-
-fn encode_f64_hex(v: f64) -> Json {
-    Json::String(format!("{:016x}", v.to_bits()))
-}
-
-fn decode_f64_hex_raw(v: &Json) -> Option<f64> {
-    let s = v.as_str()?;
-    if s.len() != 16 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    let bits = u64::from_str_radix(s, 16).ok()?;
-    let val = f64::from_bits(bits);
-    val.is_finite().then_some(val)
 }
 
 fn bad_basis_hex(field: &str) -> Error {
@@ -66,7 +60,7 @@ fn parse_basis_vec(arr: &Json, expected_len: usize, field: &str) -> Result<Vec<f
     }
     let mut out = Vec::with_capacity(expected_len);
     for e in elems {
-        let v = decode_f64_hex_raw(e).ok_or_else(|| bad_basis_hex(field))?;
+        let v = decode_f64_hex(e).ok_or_else(|| bad_basis_hex(field))?;
         out.push(v);
     }
     Ok(out)
@@ -183,7 +177,7 @@ impl ParsedSessionState {
                     .into(),
             )
         })?;
-        let collinearity_floor = decode_f64_hex_raw(floor_val)
+        let collinearity_floor = decode_f64_hex(floor_val)
             .filter(|&f| f > 0.0 && f <= 1.0)
             .ok_or_else(|| {
                 Error::Format(
@@ -318,17 +312,16 @@ impl ParsedSessionState {
             }
         }
 
+        let ple_identity = match root.get("ple_identity") {
+            None | Some(Json::Null) => None,
+            Some(pv) => Some(PleIdentity::from_json(pv)?),
+        };
+
         // `committed_keys` absent defaults to `[]`; non-array or malformed fails closed.
-        if let Some(ck) = root.get("committed_keys") {
-            let ck_arr = ck.as_array().ok_or_else(|| {
-                Error::Format("session.json: committed_keys must be an array".into())
-            })?;
-            if !ck_arr.is_empty() {
-                return Err(Error::Format(
-                    "session.json: non-empty committed_keys is not supported in Slice 1".into(),
-                ));
-            }
-        }
+        let committed_keys = match root.get("committed_keys") {
+            None => BTreeMap::new(),
+            Some(ck) => parse_committed_keys_json(ck, w0_identity.num_layers)?,
+        };
 
         let ops_arr = root
             .get("ops")
@@ -340,13 +333,15 @@ impl ParsedSessionState {
                 ops_arr.len()
             )));
         }
-        let ops = parse_ops_array(ops_arr, "session.json")?;
+        let ops = parse_ops_array(ops_arr, "session.json", true)?;
 
         Ok(Self {
             w0_identity,
+            ple_identity,
             collinearity_floor,
             protected_ffn_basis,
             committed_basis,
+            committed_keys,
             ops,
         })
     }
@@ -440,17 +435,20 @@ pub(crate) fn serialize_session_state_json(
         })
         .collect();
 
+    let committed_keys_json = serialize_committed_keys_json(session.committed_keys_map())?;
+    let ple_id_json = ple_identity_of_model(model).map_or(Json::Null, |p| p.to_json());
     let root = Json::Object(vec![
         ("format".into(), Json::String(SESSION_JSON_FORMAT.into())),
         ("schema_version".into(), Json::from_u64(SESSION_SCHEMA_VERSION)),
         ("w0_identity".into(), w0_id.to_json()),
+        ("ple_identity".into(), ple_id_json),
         (
             "collinearity_floor_f64_bits_hex".into(),
             encode_f64_hex(session.collinearity_floor()),
         ),
         ("protected_ffn_basis".into(), Json::Object(prot_fields)),
         ("committed_basis".into(), Json::Array(comm_items)),
-        ("committed_keys".into(), Json::Array(Vec::new())),
+        ("committed_keys".into(), committed_keys_json),
         ("ops".into(), Json::Array(ops_json)),
     ]);
     Ok(root.to_json())
@@ -507,7 +505,9 @@ pub(crate) fn load_parsed_session_state(
         return Err(Error::InvalidArgument(DIRTY_MODEL_LOAD_ERR.into()));
     }
     check_w0_identity_match(model, &parsed.w0_identity)?;
+    check_ple_identity_match(model, parsed.ple_identity.as_ref())?;
     super::mutate::check_wsp_supported(model)?;
+    validate_committed_keys_against_model(model, &parsed.committed_keys)?;
 
     let src_dir = model.source_dir.clone();
     prevalidate_and_detach_ops(model, src_dir.as_deref(), &parsed.ops)?;
@@ -554,8 +554,9 @@ pub(crate) fn load_parsed_session_state(
     }
     let _ = session.commit();
 
-    // Install exact `f64::from_bits` basis maps in `BTreeMap` order without re-running MGS.
+    // Install exact `f64::from_bits` basis maps and committed keys without re-running MGS.
     session.install_restored_bases(parsed.protected_ffn_basis, parsed.committed_basis);
+    session.install_restored_committed_keys(parsed.committed_keys);
 
     if !session.applied_ops.is_empty() {
         model.wsp_mutated = true;

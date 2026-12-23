@@ -3,6 +3,7 @@
 //! [`super::WeightEditSession`].
 
 use super::ops::{ColumnTarget, EditOp, ExpertTarget, TargetKey};
+use super::report_v3::{hash_v3_op, parse_v3_op, push_v3_op_fields};
 use super::session::WeightEditSession;
 use crate::json::{self, Json};
 use crate::{Error, Result};
@@ -61,6 +62,8 @@ impl TargetKey {
                 }
             }
             TargetKey::Gemma4DownExpsScale(_) => format!("{lp}.router.per_expert_scale"),
+            TargetKey::PleTable(0) => "per_layer_token_embd.weight".to_string(),
+            TargetKey::PleTable(id) => format!("blk.{id}.per_layer_token_embd.weight"),
         }
     }
 }
@@ -139,6 +142,9 @@ pub(crate) fn serialize_replay_op(
                 .collect();
             fields.push(("multipliers".into(), Json::Array(mults)));
         }
+        other => {
+            let _ = push_v3_op_fields(&mut fields, other);
+        }
     }
     Json::Object(fields)
 }
@@ -210,8 +216,16 @@ pub(crate) fn edits_json(session: &WeightEditSession) -> String {
             .collect(),
     );
 
+    let has_v3_ops = session.applied_ops.iter().any(|op| {
+        matches!(
+            op,
+            EditOp::AddLowRank { .. } | EditOp::AddExpertLowRank { .. } | EditOp::DampPleRows { .. }
+        )
+    });
+    let schema_ver: u64 = if has_v3_ops { 3 } else { 2 };
+
     let root = Json::Object(vec![
-        ("schema_version".into(), Json::from_u64(2)),
+        ("schema_version".into(), Json::from_u64(schema_ver)),
         ("edit_count".into(), Json::from_u64(session.applied.len() as u64)),
         (
             "unique_weights_edited".into(),
@@ -246,13 +260,13 @@ fn item_target_label(item: &Json, fallback: &str) -> String {
         .to_string()
 }
 
-/// Parse and validate an `edits.json` (`schema_version: 2`) text into ordered [`ParsedReplayOp`]s.
+/// Parse and validate an `edits.json` (`schema_version: 2` or `3`) text into ordered [`ParsedReplayOp`]s.
 pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
     let root = json::parse(text)?;
     let ver = root
         .get("schema_version")
         .or_else(|| root.get("session").and_then(|s| s.get("schema_version")));
-    match ver.and_then(Json::as_u64) {
+    let allow_v3 = match ver.and_then(Json::as_u64) {
         Some(1) => {
             return Err(Error::Unsupported(
                 "edits.json schema_version 1 has no ordered ops log; re-export with schema_version 2"
@@ -268,10 +282,11 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
                     .into(),
             ));
         }
-        Some(2) => {}
+        Some(2) => false,
+        Some(3) => true,
         Some(other) => {
             return Err(Error::Unsupported(format!(
-                "edits.json schema_version {other} is not supported; expected schema_version 2"
+                "edits.json schema_version {other} is not supported; expected schema_version 2 or 3"
             )));
         }
         None => {
@@ -279,7 +294,7 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
                 "edits.json: missing field schema_version".into(),
             ));
         }
-    }
+    };
 
     let ops_val = root
         .get("ops")
@@ -288,7 +303,7 @@ pub fn parse_edits_json_v2(text: &str) -> Result<Vec<ParsedReplayOp>> {
     let ops_arr = ops_val
         .as_array()
         .ok_or_else(|| Error::InvalidArgument("edits.json: ops must be an array".into()))?;
-    parse_ops_array(ops_arr, "edits.json")
+    parse_ops_array(ops_arr, "edits.json", allow_v3)
 }
 
 /// Deterministic SHA-256 digest of a canonical ordered `EditOp` slice (`"rustymetal-wsp-ops-v1\0"`).
@@ -397,6 +412,9 @@ pub fn canonical_ops_digest(ops: &[EditOp]) -> [u8; 32] {
                     h.update_u32_le(m.to_bits());
                 }
             }
+            other => {
+                let _ = hash_v3_op(&mut h, other);
+            }
         }
     }
     h.finalize()
@@ -422,7 +440,11 @@ pub fn canonical_patch_digest(ops: &[EditOp], collinearity_floor: f64) -> [u8; 3
     h.finalize()
 }
 
-pub(crate) fn parse_ops_array(ops_arr: &[Json], label: &str) -> Result<Vec<ParsedReplayOp>> {
+pub(crate) fn parse_ops_array(
+    ops_arr: &[Json],
+    label: &str,
+    allow_v3: bool,
+) -> Result<Vec<ParsedReplayOp>> {
     let mut out = Vec::with_capacity(ops_arr.len());
     for (i, item) in ops_arr.iter().enumerate() {
         if item.as_object().is_none() {
@@ -438,6 +460,18 @@ pub(crate) fn parse_ops_array(ops_arr: &[Json], label: &str) -> Result<Vec<Parse
         let op_kind = req("op_kind")?
             .as_str()
             .ok_or_else(|| Error::InvalidArgument(format!("{label} ops[{i}]: op_kind must be a string")))?;
+        if !allow_v3 {
+            if matches!(op_kind, "add_low_rank" | "add_expert_low_rank") {
+                return Err(Error::Unsupported(format!(
+                    "{label} ops[{i}]: add_low_rank requires schema_version 3"
+                )));
+            }
+            if op_kind == "damp_ple_rows" {
+                return Err(Error::Unsupported(format!(
+                    "{label} ops[{i}]: damp_ple_rows requires schema_version 3"
+                )));
+            }
+        }
         if !matches!(
             op_kind,
             "project_columns"
@@ -448,6 +482,9 @@ pub(crate) fn parse_ops_array(ops_arr: &[Json], label: &str) -> Result<Vec<Parse
                 | "scale_expert_columns"
                 | "scale_expert_scalar"
                 | "scale_expert_scalars_batch"
+                | "add_low_rank"
+                | "add_expert_low_rank"
+                | "damp_ple_rows"
         ) {
             return Err(Error::InvalidArgument(format!(
                 "{label} ops[{i}]: unknown op_kind {op_kind:?}"
@@ -635,6 +672,15 @@ pub(crate) fn parse_ops_array(ops_arr: &[Json], label: &str) -> Result<Vec<Parse
                 }
                 EditOp::ScaleExpertScalarsBatch { layer, multipliers }
             }
+            "add_low_rank" | "add_expert_low_rank" | "damp_ple_rows" => parse_v3_op(
+                op_kind,
+                item,
+                layer,
+                label,
+                i,
+                &req_col_target,
+                &req_exp_target,
+            )?,
             _ => unreachable!(),
         };
         out.push(ParsedReplayOp { op, safetensors_tensor_name: st_name, target_label });

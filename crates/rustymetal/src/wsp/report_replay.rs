@@ -50,13 +50,15 @@ fn check_op_target_in_model(
         } else {
             match &entry.op {
                 EditOp::ProjectExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. }
-                | EditOp::ScaleExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. } => {
+                | EditOp::ScaleExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. }
+                | EditOp::AddExpertLowRank { layer, target: ExpertTarget::MoeDown, expert, .. } => {
                     let (w, s) = moe_down_candidates(&model.decoder_prefix, *layer, *expert);
                     w.iter().chain(s.iter()).any(|c| c == st_name)
                         && w.iter().chain(s.iter()).any(|c| names.contains(c))
                 }
                 EditOp::ProjectExpertColumns { layer, target: ExpertTarget::Gemma4MoeDown, .. }
-                | EditOp::ScaleExpertColumns { layer, target: ExpertTarget::Gemma4MoeDown, .. } => {
+                | EditOp::ScaleExpertColumns { layer, target: ExpertTarget::Gemma4MoeDown, .. }
+                | EditOp::AddExpertLowRank { layer, target: ExpertTarget::Gemma4MoeDown, .. } => {
                     let lp = format!("{}layers.{layer}", model.decoder_prefix);
                     let (a, b) = (
                         format!("{lp}.experts.down_proj"),
@@ -64,6 +66,7 @@ fn check_op_target_in_model(
                     );
                     (st_name == a || st_name == b) && (names.contains(&a) || names.contains(&b))
                 }
+                EditOp::DampPleRows { .. } => true,
                 _ => false,
             }
         };
@@ -76,7 +79,8 @@ fn check_op_target_in_model(
     match &entry.op {
         EditOp::ProjectColumns { layer, target, .. }
         | EditOp::ScaleColumns { layer, target, .. }
-        | EditOp::AddRank1 { layer, target, .. } => {
+        | EditOp::AddRank1 { layer, target, .. }
+        | EditOp::AddLowRank { layer, target, .. } => {
             if resolve_column_target(model, *layer, *target).is_err() {
                 return Err(not_found());
             }
@@ -96,7 +100,8 @@ fn check_op_target_in_model(
             }
         }
         EditOp::ProjectExpertColumns { layer, target, .. }
-        | EditOp::ScaleExpertColumns { layer, target, .. } => match target {
+        | EditOp::ScaleExpertColumns { layer, target, .. }
+        | EditOp::AddExpertLowRank { layer, target, .. } => match target {
             ExpertTarget::MoeDown => {
                 if let Some(ink) = &model.inkling2 {
                     if *layer >= ink.layers.len() {
@@ -134,6 +139,9 @@ fn check_op_target_in_model(
                 return Err(not_found());
             }
         }
+        EditOp::DampPleRows { table_id, .. } => {
+            let _ = super::low_rank::resolve_ple_table(model, *table_id)?;
+        }
     }
     Ok(())
 }
@@ -159,7 +167,8 @@ pub(crate) fn prevalidate_and_detach_ops(
             match &entry.op {
                 EditOp::ProjectColumns { layer, target, .. }
                 | EditOp::ScaleColumns { layer, target, .. }
-                | EditOp::AddRank1 { layer, target, .. } => {
+                | EditOp::AddRank1 { layer, target, .. }
+                | EditOp::AddLowRank { layer, target, .. } => {
                     touched_layers.insert(*layer);
                     match target {
                         ColumnTarget::AttnOut => need_attn = true,
@@ -173,10 +182,12 @@ pub(crate) fn prevalidate_and_detach_ops(
                 EditOp::ProjectExpertColumns { layer, .. }
                 | EditOp::ScaleExpertColumns { layer, .. }
                 | EditOp::ScaleExpertScalar { layer, .. }
-                | EditOp::ScaleExpertScalarsBatch { layer, .. } => {
+                | EditOp::ScaleExpertScalarsBatch { layer, .. }
+                | EditOp::AddExpertLowRank { layer, .. } => {
                     touched_layers.insert(*layer);
                     need_moe = true;
                 }
+                EditOp::DampPleRows { .. } => {}
             }
         }
         if !touched_layers.is_empty() {
@@ -249,6 +260,9 @@ pub fn collect_patched_tensors(
 
     for edit in session.applied_edits() {
         let key = edit.target;
+        if matches!(key, TargetKey::PleTable(_)) {
+            continue;
+        }
         let (w, expert_base, rows, in_f) = resolve_target_slice(model, key)?;
         let lp = format!("{p}layers.{}", key.layer());
         let (name, source) = match key {
@@ -331,6 +345,7 @@ pub fn collect_patched_tensors(
                     (fallback, src)
                 }
             }
+            TargetKey::PleTable(_) => continue,
         };
         if seen_names.insert(name.clone()) {
             patches.push(PatchTensor { name, source });
