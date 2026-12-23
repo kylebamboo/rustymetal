@@ -92,21 +92,20 @@ pub fn resolve_kv_config(
     model: &crate::nn::LlamaModel,
     cfg: KvCacheConfig,
 ) -> (KvCacheConfig, Option<String>) {
-    if (model.deepseek2.is_some() || model.glm5.is_some())
-        && let Some(q) = cfg.quant
-        && q.is_tq4()
-    {
-        let mode = match q {
-            KvQuant::Tq4 => "tq4",
-            KvQuant::TqK8V4 => "tq-k8v4",
-            _ => unreachable!(),
+    if model.deepseek2.is_some() || model.glm5.is_some() {
+        let mode = match cfg.quant {
+            Some(KvQuant::Tq4) => Some("tq4"),
+            Some(KvQuant::TqK8V4) => Some("tq-k8v4"),
+            _ => None,
         };
-        let resolved = KvCacheConfig { quant: None, ..cfg };
-        let store_dt = resolved.store_dt(model.activation_dtype()).name();
-        let notice = format!(
-            "preflight: note: --kv-quant {mode} bypassed on compressed MLA latent cache (keeping {store_dt} c_kv + k_rope)"
-        );
-        return (resolved, Some(notice));
+        if let Some(mode) = mode {
+            let resolved = KvCacheConfig { quant: None, ..cfg };
+            let store_dt = resolved.store_dt(model.activation_dtype()).name();
+            let notice = format!(
+                "preflight: note: --kv-quant {mode} bypassed on compressed MLA latent cache (keeping {store_dt} c_kv + k_rope)"
+            );
+            return (resolved, Some(notice));
+        }
     }
     (cfg, None)
 }
