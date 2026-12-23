@@ -205,3 +205,92 @@ fn lora_load_names_the_expected_path_kinds() {
     assert_eq!(lora_load(h, &lora), RX_OK, "a GGUF LoRA file still loads");
     assert_eq!(rx_model_free(h), RX_OK);
 }
+
+#[test]
+fn unaligned_out_ptrs_on_model_cache_and_loaders_do_not_leak_or_mutate() {
+    let tmp = tmp_path::TmpPath::dir("capi-unaligned-model", "d");
+    let (h, _) = load(&tmp);
+    let model_path = CString::new(tmp.join("m.gguf").to_str().unwrap()).unwrap();
+    let missing_path = CString::new(tmp.join("does-not-exist.gguf").to_str().unwrap()).unwrap();
+    let mut handle_sentinel = [0xBBu8; 24];
+    let mut len_sentinel = [0xDDu8; 24];
+    let mut tok_sentinel = [0xEEu8; 24];
+
+    // Loader entry points must reject unaligned `out_handle` upfront (before opening/loading files).
+    // SAFETY: Valid C strings; intentionally unaligned `out_handle` inside stack buffer.
+    unsafe {
+        let bad_out = handle_sentinel.as_mut_ptr().add(1).cast::<u64>();
+        assert_eq!(rx_model_load_gguf(model_path.as_ptr(), 1, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert!(last_err_str().contains("unaligned"), "{}", last_err_str());
+        assert_eq!(rx_model_load_safetensors(missing_path.as_ptr(), 1, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_bert_load_gguf(missing_path.as_ptr(), 1, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_bert_load_safetensors(missing_path.as_ptr(), 1, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_tokenizer_from_file(missing_path.as_ptr(), bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_tokenizer_from_gguf(missing_path.as_ptr(), bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_bert_forward(0, [1u32].as_ptr(), 1, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert_eq!(rx_bert_embed(0, [1u32].as_ptr(), 1, 0, 0, false, bad_out), RX_ERR_INVALID_ARGUMENT);
+    }
+
+    // `rx_cache_new` must reject unaligned `out_handle` with zero leaked `kv_caches()` entries.
+    assert_eq!(kv_caches().count_where(|c| c.model == h), 0);
+    // SAFETY: Live model handle `h`; intentionally unaligned `out_handle`.
+    unsafe {
+        let bad_out = handle_sentinel.as_mut_ptr().add(1).cast::<u64>();
+        assert_eq!(rx_cache_new(h, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert!(last_err_str().contains("unaligned"), "{}", last_err_str());
+    }
+    assert_eq!(kv_caches().count_where(|c| c.model == h), 0, "rx_cache_new leaked KvCache handle");
+
+    // `rx_model_forward` must reject unaligned `out_logits` without mutating cache or leaking logits array.
+    let mut c = 0u64;
+    // SAFETY: Live model handle and aligned output pointer.
+    assert_eq!(unsafe { rx_cache_new(h, &mut c) }, RX_OK);
+    let prompt5 = [1u32, 2, 3, 4, 5];
+    assert_eq!(arrays().count_where(|a| a.shape() == [5, 16]), 0);
+    // SAFETY: Live handles and valid prompt; intentionally unaligned `out_logits`.
+    unsafe {
+        let bad_out = handle_sentinel.as_mut_ptr().add(1).cast::<u64>();
+        assert_eq!(rx_model_forward(h, c, prompt5.as_ptr(), 5, false, bad_out), RX_ERR_INVALID_ARGUMENT);
+        assert!(last_err_str().contains("unaligned"), "{}", last_err_str());
+    }
+    let mut clen = usize::MAX;
+    // SAFETY: Valid cache handle and aligned output pointer.
+    assert_eq!(unsafe { rx_cache_len(c, &mut clen) }, RX_OK);
+    assert_eq!(clen, 0, "rx_model_forward mutated KvCache on unaligned out_logits");
+    assert_eq!(arrays().count_where(|a| a.shape() == [5, 16]), 0, "rx_model_forward leaked logits handle");
+
+    // `rx_model_generate_greedy` and `rx_model_generate` reject unaligned `out_len` and `out_tokens` upfront.
+    let mut pbuf = [0u64; 18];
+    let p = pbuf.as_mut_ptr().cast::<RxSamplerParams>();
+    let mut out_len = 0x77usize;
+    // SAFETY: Valid aligned params struct; intentionally unaligned `out_len` / `out_tokens`.
+    unsafe {
+        assert_eq!(rx_sampler_params_default(p, RX_SAMPLER_PARAMS_V1_SIZE), RX_OK);
+        (*p).max_new_tokens = 2;
+        let bad_len = len_sentinel.as_mut_ptr().add(1).cast::<usize>();
+        let bad_toks = tok_sentinel.as_mut_ptr().add(1).cast::<u32>();
+        assert_eq!(
+            rx_model_generate_greedy(h, [1u32].as_ptr(), 1, 2, std::ptr::null(), 0, std::ptr::null_mut(), 2, bad_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rx_model_generate_greedy(h, [1u32].as_ptr(), 1, 2, std::ptr::null(), 0, bad_toks, 2, &mut out_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rx_model_generate(h, [1u32].as_ptr(), 1, p, std::ptr::null_mut(), 0, bad_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rx_model_generate(h, [1u32].as_ptr(), 1, p, bad_toks, 2, &mut out_len),
+            RX_ERR_INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(out_len, 0x77, "generate mutated out_len before rejecting unaligned out_tokens");
+    assert!(handle_sentinel.iter().all(|&b| b == 0xBB));
+    assert!(len_sentinel.iter().all(|&b| b == 0xDD));
+    assert!(tok_sentinel.iter().all(|&b| b == 0xEE));
+
+    assert_eq!(rx_cache_free(c), RX_OK);
+    assert_eq!(rx_model_free(h), RX_OK);
+}

@@ -1,8 +1,8 @@
 //! C ABI entry points for `Tokenizer`, `LlamaModel` (+ `KvCache`), and `BertModel`.
 
 use super::{
-    CacheSlot, FfiError, ModelSlot, arrays, bert_models, ffi_guard, kv_caches, llama_models, parse_device, read_cstr,
-    read_slice, tokenizers, write_out, write_slice,
+    CacheSlot, FfiError, ModelSlot, arrays, bert_models, check_out_ptr, ffi_guard, kv_caches, llama_models,
+    parse_device, read_cstr, read_slice, tokenizers, write_out, write_slice,
 };
 use rustymetal::bert::{BertModel, Pooling};
 use rustymetal::gguf::Gguf;
@@ -101,13 +101,11 @@ fn parse_pooling(code: i32) -> std::result::Result<Option<Pooling>, FfiError> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_tokenizer_from_file(path: *const c_char, out_handle: *mut u64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         // SAFETY: `read_cstr` validates `path` for non-null and UTF-8.
         let p = unsafe { read_cstr(path, "path")? };
         let tok = Tokenizer::from_file(p)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, tokenizers().insert(Arc::new(tok)), "out_handle") }
     })
 }
@@ -119,14 +117,12 @@ pub unsafe extern "C" fn rx_tokenizer_from_json(
     out_handle: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         // SAFETY: `read_slice` validates `json_utf8` for non-null when `json_len > 0`.
         let bytes = unsafe { read_slice(json_utf8.cast::<u8>(), json_len, "json_utf8")? };
         let j = json::parse_bytes(bytes).map_err(rustymetal::Error::from)?;
         let tok = Tokenizer::from_json(&j)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, tokenizers().insert(Arc::new(tok)), "out_handle") }
     })
 }
@@ -134,14 +130,12 @@ pub unsafe extern "C" fn rx_tokenizer_from_json(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_tokenizer_from_gguf(path: *const c_char, out_handle: *mut u64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         // SAFETY: `read_cstr` validates `path` for non-null and UTF-8.
         let p = unsafe { read_cstr(path, "path")? };
         let g = Gguf::open(p, Device::Cpu)?;
         let tok = Tokenizer::from_gguf(&g)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, tokenizers().insert(Arc::new(tok)), "out_handle") }
     })
 }
@@ -166,8 +160,9 @@ pub unsafe extern "C" fn rx_tokenizer_encode(
     out_len: *mut usize,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() {
-            return Err(FfiError::InvalidArg("out_len is null".into()));
+        check_out_ptr(out_len, "out_len")?;
+        if !out_ids.is_null() && !out_ids.is_aligned() {
+            return Err(FfiError::InvalidArg("out_ids pointer is unaligned".into()));
         }
         let tok = tokenizers().get_cloned(handle)?;
         // SAFETY: `read_slice` validates `text_utf8` for non-null when `text_len > 0`.
@@ -202,9 +197,7 @@ pub unsafe extern "C" fn rx_tokenizer_decode(
     out_len: *mut usize,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() {
-            return Err(FfiError::InvalidArg("out_len is null".into()));
-        }
+        check_out_ptr(out_len, "out_len")?;
         let tok = tokenizers().get_cloned(handle)?;
         // SAFETY: `read_slice` validates `ids` for non-null when `ids_len > 0`.
         let id_slice = unsafe { read_slice(ids, ids_len, "ids")? };
@@ -247,14 +240,12 @@ pub unsafe extern "C" fn rx_model_load_safetensors(
     out_handle: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let dev = parse_device(device)?;
         // SAFETY: `read_cstr` validates `dir_path` for non-null and UTF-8.
         let dir = unsafe { read_cstr(dir_path, "dir_path")? };
         let m = LlamaModel::load(dir, dev)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe {
             write_out(
                 out_handle,
@@ -272,15 +263,13 @@ pub unsafe extern "C" fn rx_model_load_gguf(
     out_handle: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let dev = parse_device(device)?;
         // SAFETY: `read_cstr` validates `gguf_path` for non-null and UTF-8.
         let path = unsafe { read_cstr(gguf_path, "gguf_path")? };
         let g = Gguf::open(path, dev)?;
         let m = g.load_model()?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe {
             write_out(
                 out_handle,
@@ -312,9 +301,7 @@ pub unsafe extern "C" fn rx_model_hidden_size(handle: u64, out_hidden_size: *mut
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rx_cache_new(model: u64, out_handle: *mut u64) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let slot = llama_models().get_cloned(model)?;
         let guard = slot.lock.read().map_err(|_| FfiError::Internal(POISONED.into()))?;
         // The epoch is read under the read lock, so no update can interleave with the new cache.
@@ -322,7 +309,7 @@ pub unsafe extern "C" fn rx_cache_new(model: u64, out_handle: *mut u64) -> i32 {
         let cache = Mutex::new(guard.new_cache());
         drop(guard);
         let entry = Arc::new(CacheSlot { cache, model, epoch });
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, kv_caches().insert(entry), "out_handle") }
     })
 }
@@ -355,9 +342,7 @@ pub unsafe extern "C" fn rx_model_forward(
     out_logits: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_logits.is_null() {
-            return Err(FfiError::InvalidArg("out_logits is null".into()));
-        }
+        check_out_ptr(out_logits, "out_logits")?;
         let c = kv_caches().get_cloned(cache)?;
         // SAFETY: `read_slice` validates `tokens` for non-null when `tokens_len > 0`.
         let toks = unsafe { read_slice(tokens, tokens_len, "tokens")? };
@@ -394,8 +379,9 @@ pub unsafe extern "C" fn rx_model_generate_greedy(
     out_len: *mut usize,
 ) -> i32 {
     ffi_guard(|| {
-        if out_len.is_null() {
-            return Err(FfiError::InvalidArg("out_len is null".into()));
+        check_out_ptr(out_len, "out_len")?;
+        if !out_tokens.is_null() && !out_tokens.is_aligned() {
+            return Err(FfiError::InvalidArg("out_tokens pointer is unaligned".into()));
         }
         if capacity < max_new_tokens {
             return Err(FfiError::InvalidArg(format!(
@@ -431,14 +417,12 @@ pub unsafe extern "C" fn rx_bert_load_safetensors(
     out_handle: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let dev = parse_device(device)?;
         // SAFETY: `read_cstr` validates `dir_path` for non-null and UTF-8.
         let dir = unsafe { read_cstr(dir_path, "dir_path")? };
         let m = BertModel::load(dir, dev)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, bert_models().insert(Arc::new(m)), "out_handle") }
     })
 }
@@ -450,15 +434,13 @@ pub unsafe extern "C" fn rx_bert_load_gguf(
     out_handle: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_handle.is_null() {
-            return Err(FfiError::InvalidArg("out_handle is null".into()));
-        }
+        check_out_ptr(out_handle, "out_handle")?;
         let dev: Device = parse_device(device)?;
         // SAFETY: `read_cstr` validates `gguf_path` for non-null and UTF-8.
         let path = unsafe { read_cstr(gguf_path, "gguf_path")? };
         let g = Gguf::open(path, dev)?;
         let m = BertModel::from_gguf(&g)?;
-        // SAFETY: `out_handle` verified non-null above.
+        // SAFETY: `out_handle` verified non-null and aligned above.
         unsafe { write_out(out_handle, bert_models().insert(Arc::new(m)), "out_handle") }
     })
 }
@@ -480,14 +462,12 @@ pub unsafe extern "C" fn rx_bert_forward(
     out_hidden: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_hidden.is_null() {
-            return Err(FfiError::InvalidArg("out_hidden is null".into()));
-        }
+        check_out_ptr(out_hidden, "out_hidden")?;
         let m = bert_models().get_cloned(handle)?;
         // SAFETY: `read_slice` validates `tokens` for non-null when `tokens_len > 0`.
         let toks = unsafe { read_slice(tokens, tokens_len, "tokens")? };
         let h = m.forward(toks)?;
-        // SAFETY: `out_hidden` verified non-null above.
+        // SAFETY: `out_hidden` verified non-null and aligned above.
         unsafe { write_out(out_hidden, arrays().insert(h), "out_hidden") }
     })
 }
@@ -503,16 +483,14 @@ pub unsafe extern "C" fn rx_bert_embed(
     out_embedding: *mut u64,
 ) -> i32 {
     ffi_guard(|| {
-        if out_embedding.is_null() {
-            return Err(FfiError::InvalidArg("out_embedding is null".into()));
-        }
+        check_out_ptr(out_embedding, "out_embedding")?;
         let m = bert_models().get_cloned(handle)?;
         let pool = parse_pooling(pooling)?;
         // SAFETY: `read_slice` validates `tokens` for non-null when `tokens_len > 0`.
         let toks = unsafe { read_slice(tokens, tokens_len, "tokens")? };
         let dim = (truncate_dim > 0).then_some(truncate_dim);
         let emb = m.embed_truncated(toks, pool, dim, normalize)?;
-        // SAFETY: `out_embedding` verified non-null above.
+        // SAFETY: `out_embedding` verified non-null and aligned above.
         unsafe { write_out(out_embedding, arrays().insert(emb), "out_embedding") }
     })
 }

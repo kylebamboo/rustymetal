@@ -228,3 +228,31 @@ fn malformed_file_on_disk_is_an_error() {
     std::fs::write(&p, []).unwrap();
     assert!(Gguf::open(&p, Device::Gpu).is_err());
 }
+
+#[test]
+fn crafted_zero_dims0_overflow_returns_format_error() {
+    let t = |name: &str, ty, dims: Vec<u64>| T { name: name.into(), ty, dims, data: Vec::new() };
+    for (ty, dims) in [
+        (GgmlType::F32, vec![0, 1u64 << 40, 1u64 << 40]),
+        (GgmlType::Q8_0, vec![0, 1u64 << 40, 1u64 << 40]),
+        (GgmlType::NVFP4, vec![0, 1u64 << 40, 1u64 << 40]),
+        (GgmlType::F32, vec![1u64 << 40, 0, 1u64 << 40]),
+    ] {
+        let bytes = build(&[], &[t("w", ty, dims.clone())], 32);
+        match gguf::parse_header(&bytes) {
+            Err(Error::Format(m)) => {
+                assert!(m.to_ascii_lowercase().contains("overflow"), "{ty:?} {dims:?}: {m}");
+            }
+            other => panic!("expected Error::Format overflow for {ty:?} {dims:?}, got {other:?}"),
+        }
+    }
+    let bytes = build(&[], &[t("w", GgmlType::Q8_0, vec![0, 1u64 << 40, 1u64 << 40])], 32);
+    let p = tmp("zero-dims0-overflow.gguf");
+    std::fs::write(&p, &bytes).unwrap();
+    match Gguf::open(&p, Device::Cpu) {
+        Err(Error::Format(m)) => {
+            assert!(m.to_ascii_lowercase().contains("overflow"), "Gguf::open: {m}");
+        }
+        other => panic!("expected Error::Format overflow from Gguf::open, got {:?}", other.err()),
+    }
+}

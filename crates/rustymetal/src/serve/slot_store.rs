@@ -27,6 +27,7 @@ use crate::{Error, Result};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 const MAGIC: &[u8; 8] = b"RMXKVST\0";
@@ -330,13 +331,18 @@ pub(crate) fn decode_state<R: Read>(
 
 /// Write `bytes`-producing `f` to `path` atomically (a hidden temporary file, then rename).
 pub(crate) fn write_atomic(path: &Path, f: impl FnOnce(BufWriter<std::fs::File>) -> Result<u64>) -> Result<u64> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     let file = std::fs::File::create(&tmp).map_err(|e| Error::Io(format!("create {}: {e}", tmp.display())))?;
     match f(BufWriter::with_capacity(1 << 20, file)) {
         Ok(n) => {
-            std::fs::rename(&tmp, path).map_err(|e| Error::Io(format!("rename {}: {e}", path.display())))?;
+            if let Err(e) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::Io(format!("rename {}: {e}", path.display())));
+            }
             Ok(n)
         }
         Err(e) => {
@@ -637,5 +643,52 @@ mod tests {
             Err(Error::Internal(msg)) => assert_eq!(msg, "Gemma 4 donor KV slot 1 missing at cache len 6"),
             other => panic!("expected R13 Internal error, got {:?}", other.err()),
         }
+    }
+
+    #[test]
+    fn write_atomic_concurrent_same_target_succeeds_without_tmp_leftovers() -> Result<()> {
+        let dir = crate::tmp_path::TmpPath::dir("rmx_write_atomic_race", "same_target");
+        let target = dir.join("prompt-key.rmxkv");
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 16;
+        const PAYLOAD_LEN: usize = 16 * 1024;
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let b = Arc::clone(&barrier);
+            let p = target.clone();
+            handles.push(std::thread::spawn(move || -> Result<()> {
+                for r in 0..ROUNDS {
+                    let tag = ((tid * ROUNDS + r) as u8).wrapping_add(1);
+                    let payload = vec![tag; PAYLOAD_LEN];
+                    b.wait();
+                    let written = write_atomic(&p, |mut w| {
+                        w.write_all(&payload).map_err(|e| Error::Io(e.to_string()))?;
+                        w.flush().map_err(|e| Error::Io(e.to_string()))?;
+                        Ok(payload.len() as u64)
+                    })?;
+                    assert_eq!(written, PAYLOAD_LEN as u64);
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join().map_err(|_| Error::Internal("write_atomic test thread panicked".into()))??;
+        }
+        let final_bytes = std::fs::read(&target).map_err(|e| Error::Io(e.to_string()))?;
+        assert_eq!(final_bytes.len(), PAYLOAD_LEN);
+        let first = final_bytes[0];
+        assert_ne!(first, 0);
+        assert!(
+            final_bytes.iter().all(|&b| b == first),
+            "final file was torn across concurrent writers"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&*dir)
+            .map_err(|e| Error::Io(e.to_string()))?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover .tmp files: {leftovers:?}");
+        Ok(())
     }
 }

@@ -286,6 +286,7 @@ impl<R: Read> StateReader<R> {
                 self.max_array_bytes
             )));
         }
+        crate::layout::validate_shape(&shape)?;
         if let Some(len) = expected_trim_len {
             let valid_trim = if axis == NO_TRIM {
                 kept == 0
@@ -328,9 +329,11 @@ impl<R: Read> StateReader<R> {
             return Err(Error::Format(format!("KV state: trimmed payload {nbytes} bytes does not match {shape:?} @ {kept}")));
         }
         let mut host = vec![0u8; full_bytes];
-        for o in 0..outer {
-            let base = o * full_row;
-            self.fill(&mut host[base..base + saved_row])?;
+        if saved_row > 0 {
+            for o in 0..outer {
+                let base = o * full_row;
+                self.fill(&mut host[base..base + saved_row])?;
+            }
         }
         let mut s = Storage::alloc(full_bytes.max(es))?;
         s.write(0, &host)?;
@@ -551,5 +554,55 @@ impl KvCache {
         };
         crate::eval(&out.arrays())?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn crafted_kv_array_stream(shape: &[u64], axis: u8, kept: u64, nbytes: u64) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.push(1u8); // present
+        buf.push(0u8); // Dtype::F32
+        buf.push(shape.len() as u8);
+        for &d in shape {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.push(axis);
+        buf.extend_from_slice(&kept.to_le_bytes());
+        buf.extend_from_slice(&nbytes.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn kv_array_rejects_huge_zero_sized_shape_without_hanging() -> Result<()> {
+        let payload = crafted_kv_array_stream(&[1_000_000_000_000, 1, 0], 1, 0, 0);
+        let mut reader = StateReader::new(payload.as_slice());
+        let start = Instant::now();
+        let res = reader.kv_array(Device::Cpu, None);
+        let elapsed = start.elapsed();
+        match res {
+            Err(Error::InvalidArgument(msg)) => {
+                assert!(msg.contains("exceeds 2^32-1"), "unexpected error: {msg}");
+            }
+            other => panic!("expected InvalidArgument shape rejection, got {other:?}"),
+        }
+        assert!(elapsed < Duration::from_millis(50), "kv_array took {elapsed:?}");
+
+        // Valid zero-sized trimmed array short-circuits `saved_row == 0` without looping `outer` times.
+        // Warm up the allocator once so the timing check measures `kv_array` rather than cold device init.
+        let _ = Storage::alloc(4)?;
+        let valid_empty = crafted_kv_array_stream(&[100_000_000, 1, 0], 1, 0, 0);
+        let mut reader = StateReader::new(valid_empty.as_slice());
+        let start = Instant::now();
+        let Some(arr) = reader.kv_array(Device::Cpu, None)? else {
+            panic!("expected Some(Array) for present zero-sized trimmed tensor");
+        };
+        let elapsed = start.elapsed();
+        assert_eq!(arr.shape(), &[100_000_000, 1, 0]);
+        assert!(elapsed < Duration::from_millis(50), "saved_row == 0 took {elapsed:?}");
+        Ok(())
     }
 }
