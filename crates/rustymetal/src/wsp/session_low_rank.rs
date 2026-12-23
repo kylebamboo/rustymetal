@@ -246,12 +246,15 @@ impl WeightEditSession {
             &new_slice,
             Some(&orig_slice),
         ) {
-            if restored_cleanly
-                && inserted_undo
-                && let Some(frame) = self.frames.last_mut()
-            {
-                frame.saved_slices.remove(&key);
-                frame.saved_slice_dims.remove(&key);
+            if restored_cleanly {
+                if inserted_undo
+                    && let Some(frame) = self.frames.last_mut()
+                {
+                    frame.saved_slices.remove(&key);
+                    frame.saved_slice_dims.remove(&key);
+                }
+            } else {
+                self.apply_dirty_write = true;
             }
             return Err(err);
         }

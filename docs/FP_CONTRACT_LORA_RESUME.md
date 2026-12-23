@@ -119,10 +119,15 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     precedence and fails closed; legacy v1 missing-key resumes onto pristine `None` with one stderr
     warning and refuses patched `Some(cur)`; modern `null` vs `Some(cur)`, `Some(ckpt)` vs `None`,
     and `Some(ckpt)` vs `Some(cur)` (`ckpt != cur`) all fail closed with `Error::InvalidArgument`.
-  - Stacked edits (`WeightEditSession` or `apply_wsp_patch_str` applying ops onto a model with
-    `wsp_mutated == true`) clear `model.wsp_patch_digest = None` rather than stamping a partial
-    digest that omits prior mutations; rolling back all ops in a stacked session restores the
-    prior `(model_was_mutated_at_start, initial_wsp_patch_digest)`.
+  - Stacked or overlapping edits (`WeightEditSession` or `apply_wsp_patch_str` mutating a model
+    with `wsp_mutated == true` or an intervening `wsp_edit_epoch` change) and possibly-mutating
+    `apply`/`rollback` write failures clear `model.wsp_patch_digest = None` rather than stamping a
+    partial digest that omits prior or dirty mutations; rolling back all ops in a session restores
+    the prior `(model_was_mutated_at_start, initial_wsp_patch_digest)` only when the session has
+    retained uninterrupted edit lineage (`wsp_edit_epoch` unchanged by other sessions/replays) and
+    every dirty-write or partially-unwound frame has been cleanly recovered. Bookkeeping-only
+    no-op rollbacks (zero weight/overlay restorations and zero truncated `applied_ops`) leave
+    `wsp_edit_epoch` and model provenance untouched.
 - **`--init-adapter DIR`:** Loads adapter weights only via `LoraAdapter::load_into` with fresh
   `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`, `next = 0`), ignores trainer sidecars, and
   unlinks stale sidecars from `--out` after committing the new PEFT files when trainer-state
