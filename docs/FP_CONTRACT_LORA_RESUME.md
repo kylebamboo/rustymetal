@@ -23,6 +23,11 @@ Inkling 2 Loop (`num_passes > 1` core-layer `1 / num_passes` scaling):
   `trainer_state.json`.
 - No bounded tolerance band is permitted: any ULP difference between split and contiguous runs is a bug.
 
+When the first run uses `lora-train --wsp-patch FILE`, exact continuation requires passing
+the same effective overlay on resume. The CLI applies the overlay in memory and computes
+the saved and expected base and tokenizer digests from the checkpoint path. Those checks
+can pass if the overlay is changed or omitted.
+
 Use the same activation checkpoint interval across invocations. The CLI resolves
 `--checkpoint-every`, `--grad-checkpoint`, and `--low-mem` on each run and does not store the
 interval in `trainer_state.json`. A checkpoint created with external training data requires

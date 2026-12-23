@@ -734,15 +734,16 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   1. Domain separator `"rustymetal-w0-id-v1\0"`
   2. Structural tuple `(num_layers, hidden_size, vocab_size, is_gemma4, decoder_prefix)`
   3. Bounded `config.json` bytes (`<= 16 MiB`, symlinks allowed on read with `is_file()`)
-  4. Sorted `(tensor_name, dtype, shape, byte_len, shard_name)` from `model.safetensors.index.json`
-     (`<= 64 MiB`, `bad_weight_map_shard_name` enforced) and shard headers (`<= 100 MiB` via
-     `File::read_exact`, zero mmap)
-  5. Per-shard canonical sorted `(__metadata__ entries, shard_file_len)`.
-- **Export collision guard:** WSP safetensors checkpoint exports (`wsp edit --save-checkpoint`,
-  `wsp auto-deloop --save-checkpoint`, `wsp apply-edits`) stamp
-  `__metadata__["rustymetal.wsp_patch_sha256"] = "<64-hex>"` (the canonical SHA-256 digest of the
-  applied `ops[]` log) into modified shard headers so an exported patched checkpoint never collides
-  with `W0`'s `w0_sha256`.
+  4. Tensor entries `(tensor_name, dtype, shape, byte_len, shard_name)` from shard headers
+     (`<= 100 MiB`, read with `File::read_exact`), sorted by tensor name and shard name. Shard
+     discovery uses the bounded index (`<= 64 MiB`, with `bad_weight_map_shard_name`) when present.
+  5. Per-shard `(shard_name, shard_file_len, sorted __metadata__ entries)` in shard-name order.
+   The identity covers these inputs and skips tensor payload bytes.
+- WSP safetensors checkpoint exports (`wsp edit --save-checkpoint`,
+  `wsp auto-deloop --save-checkpoint`, `wsp apply-edits`) with a nonempty edit log stamp
+  `__metadata__["rustymetal.wsp_patch_sha256"]` into modified shard headers. The value is
+  the hex encoding of `canonical_patch_digest(ops, collinearity_floor)` (§11.3). The identity
+  includes this metadata when the exported checkpoint is loaded.
 
 ### 11.2 `session.json` (`schema_version: 1`) 0-ULP Bit Semantics & Atomic I/O (`wsp::state`, `wsp::atomic_io`)
 
@@ -759,18 +760,40 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
     `|dot(v_i, v_j)| > 1e-9` under the model's exact MGS inner product: Euclidean for
     `protected_ffn_basis` and linear-residual `committed_basis`, `g^2`-weighted pullback inner
     product for Gemma 4 / Inkling 2 `committed_basis`).
-  - Replays `ops[]` inside a `snapshot()` frame (0-ULP LIFO rollback to `W0` on any replay error),
-    then installs exact `f64::from_bits` basis maps in `BTreeMap` order without re-running MGS.
+  - Validates that committed basis components are zero in pullback coordinates with zero gain.
+  - Replays `ops[]` inside a `snapshot()` frame, then installs exact `f64::from_bits` basis maps
+    in `BTreeMap` order without re-running MGS. If replay fails, a successful rollback restores
+    the weight bits to `W0`. If rollback also fails, the loader returns an internal error,
+    marks the model dirty, and clears the overlay digest. The weights may be partially mutated.
   - Multi-round sessions split across `--session-state` are **0-ULP** (`to_bits()`) identical to
     contiguous in-process multi-round sessions.
-- **Atomic writes (`wsp/atomic_io.rs`):** Enforces symmetric reader caps (`<= min(hidden_size, 1024)` basis vectors per target, `<= 65,536` ops, `<= 256 MiB` JSON) before staging; refuses symlink/non-regular targets and active-input/output-file aliases (`<out>/edits.json`, `--save-checkpoint`, `--save-gguf`); stages `.rxwsp-<tag>-<rand16>-<pid>-<seq>.tmp` with `O_NOFOLLOW | create_new` (`0o600`), RAII unlink guard (disarmed on `!still_ours`), `flush()`, `sync_all()`, `(dev, ino)` `still_ours` verification, `rename()`, and parent directory `fsync` (with non-fatal stderr warning on `EPERM | EACCES | EINVAL | ENOTSUP`). Persists only after guard accept, successful checkpoint/GGUF export, and `open_snapshots() == 0`; guard reject or error leaves prior `session.json` bytes untouched.
+- The state writer enforces the reader caps before staging (`min(hidden_size, 1024)` basis vectors
+  per target, 65,536 ops, and 256 MiB of JSON). It refuses symlink and non-regular destinations.
+  With `wsp edit --session-state`, the state path must also differ from the contrastive and
+  protected span files, corpus, `<out>/edits.json`, and requested checkpoint or GGUF export paths.
+  Alias detection compares paths, existing device/inode pairs, and resolved paths, including
+  symlink targets that do not exist yet. The CLI also refuses a symlink at `<out>/edits.json`
+  when `--session-state` is set.
+- The writer stages `.rxwsp-<tag>-<rand16>-<pid>-<seq>.tmp` with `O_NOFOLLOW | create_new` and
+  mode `0o600`. It flushes and syncs the file, rechecks the destination and staged inode, and
+  atomically renames it. The cleanup guard is disarmed if the staged path no longer names that
+  inode and after a successful rename. Parent directory sync follows the rename. Permission,
+  invalid-input, and unsupported-sync errors produce a warning and return success. Other
+  directory-sync errors return an I/O error after the destination has been replaced.
+- `wsp edit` writes the report and completes any requested export before saving state, which
+  requires an accepted edit and zero open snapshots. Guard rejection or an export failure
+  leaves prior session-state bytes intact. The C11 save requires zero open snapshots and
+  an available `W0Identity`. The C11 load checks identity and WSP support and detaches mapped
+  float targets on Inkling 2 before state replay. A nonempty replay or a failed rollback marks
+  the C11 slot dirty and advances its KV-cache epoch.
 
 ### 11.3 `--wsp-patch` In-Memory Overlay & KV-Cache Fingerprint (`wsp::patch`, `serve::slot_store`)
 
 - Auto-detects `edits.json` (`schema_version: 2`) vs `session.json` (`schema_version: 1`), replays
   `ops[]` once onto `W0` in memory via `copy_into_b{16,32}` (dirtying only `MAP_PRIVATE` COW pages;
   scoped detach on Inkling 2; zero shard clones; zero normal-forward overhead; installs no MGS
-  basis; preserves `session.json`'s saved `collinearity_floor` during replay), and records
+  basis; uses the saved `collinearity_floor` for `session.json` and the default for `edits.json`),
+  and records
   `wsp_mutated = true` and `wsp_patch_digest = Some(canonical_patch_digest(ops, floor))` on
   `LlamaModel` when `!ops.is_empty()` (`canonical_patch_digest` equals `canonical_ops_digest(ops)`
   when `floor.to_bits() == DEFAULT_COLLINEARITY_FLOOR.to_bits()` and domain-separates

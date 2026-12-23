@@ -74,8 +74,13 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
      construction; refusal happens in `AdamW::step`.) `FullTrainer`, `LoraTrainer`, and
      `DpoTrainer` always install `wd_mults` and may leave `lr_mults` as `None` or `Some`; every
      path enforces finite `lr` and `weight_decay` before mutating optimizer state.
-   - When `wd_k == 0.0_f32` and `grad == 0.0_f32`, parameter `k` receives exact `0.0` decay and stays
-     **0-ULP bit-exact** across optimizer steps.
+   - With the default betas and epsilon (`0.9`, `0.999`, `1e-8`), moments initialized to
+     `+0.0`, repeated `+0.0` gradients, effective decay `+0.0`, and a finite positive
+     effective learning rate, normal `f32` working values and `+0.0` retain their parameter
+     bits across steps (**0-ULP**) when the dtype round-trip preserves those bits.
+   - AdamW still updates the moments when effective decay is zero. A nonzero prior first
+     moment can move a parameter even when its current gradient and effective decay are
+     both zero.
    - Default trainer wiring:
      - `FullTrainer`: `0.0` on non-`zc_raw` 1-D norm weights, linear biases, `LinDtBias`, `LinALog`,
        and `LinNorm`; `1.0` on 2-D weights (including `LinConvW`) and Qwen3.5 zero-centred `zc_raw`

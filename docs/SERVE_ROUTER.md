@@ -28,9 +28,9 @@ go to that model.
 `--reasoning-format`, `--no-arch-sampling-defaults`, `--temp`/`--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`/`--pres-penalty`, `--kv-*`, `--mtp`, `--mtp-p-min`, `--mtp-min-accept`, `--rewind-slots`, `--rewind-budget-mib`, `--spec-ngram*`, `--draft-max/-min/-p-min`, `--lora*`,
 `--slot-save-path`, `--cache-disk*`, `--context-shift`, `--keep`, `--attn`, `--matmul`,
 `--f32-residual`, `--exact`, `--cpu`). `--slot-save-path DIR` and `--cache-disk DIR` become
-`DIR/<alias>` per model. Refused at startup (also with a single `-m ALIAS=PATH`), because they have
-no per-model form: `--draft-model` (use `draft_model` in a `--models-config` file), `--mmproj`
-(use `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`), `--image-min-tokens` / `--image-max-tokens` (use the
+`DIR/<alias>` per model. `--draft-model` and `--wsp-patch` are refused at startup (also with a single
+`-m ALIAS=PATH`). Set `draft_model` and `wsp_patch` in `--models-config`. Other refused flags include `--mmproj` (use `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`),
+`--image-min-tokens` / `--image-max-tokens` (use the
 `--models-config` fields), `--alias`,
 `--control-vector*` (including `--control-vector-layer-range`), the single-model sizing
 presets `--low-mem` and `--slots auto` (give `--slots N`, or per-model fields in a config file),
@@ -86,6 +86,7 @@ every entry first) and `models` (required, non-empty).
 | `mmproj`, `allow_mmproj_mismatch`, `image_min_tokens`, `image_max_tokens`, `embeddings`, `pooling` | none | `mmproj` is a string or an array of strings (vision and/or audio projector GGUFs; [VISION.md](VISION.md), [SERVE_REFERENCE.md](SERVE_REFERENCE.md#image-input---mmproj)). Only the vision file is attached. `allow_mmproj_mismatch` overrides a non-structural task/name-tag mismatch. Image-token limits need `mmproj` on that model (limits under `defaults` are ignored by models without one); `mmproj` is refused under `defaults` (`"mmproj" is a per-model field`). A missing projector file is an error. The charge is every projector file's bytes plus `vision::DEFAULT_MEDIA_BUDGET` (256 MiB) times the modality count (`clip.has_vision_encoder` + `clip.has_audio_encoder` per file, at least 1 when any file is set). `embeddings: true` is embeddings-only (0 KV bytes in the estimate, slots 0) and cannot be combined with `draft_model` (`models[{idx}]: "embeddings" cannot be combined with "draft_model"`). `pooling` is `auto` (omit / null), `mean`, `cls`, `last`, or `none`; causal models accept only `last` and `mean`. |
 | `arch_sampling_defaults` | `true` | When `false`, skip HF `generation_config.json` and the architecture preset (`L3` and `L4`). CLI `--no-arch-sampling-defaults` |
 | `sampling_defaults` | none | Server sampling object (`L2`): `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, and also `frequency_penalty`, `repeat_penalty`, `repeat_last_n` (no CLI flag for those three). Unknown keys fail closed. Precedence, presets, and `GET /props`: [SERVE_REFERENCE.md](SERVE_REFERENCE.md#sampling-defaults) |
+| `wsp_patch` | none | Path to a WSP `edits.json` v2 or `session.json` v1 overlay, applied in memory at model load for supported safetensors checkpoints ([WSP CLI](CLI_WSP.md)) |
 | `lora` | none | Adapter paths, or `{"path", "scale"}` objects, loaded with ids `0, 1, ..` |
 
 Not settable in the file: KV persistence (`--slot-save-path`, `--cache-disk*`, `--context-shift`,

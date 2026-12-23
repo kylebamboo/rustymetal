@@ -59,6 +59,12 @@ its scale; the multi-model router sets it the same way per model). Any differenc
 restore (400, naming the differing fields). Files written before the steering digest was added
 no longer match (cache misses).
 
+When a WSP overlay replays at least one operation, its digest is included as
+`wsp=<64-hex>` in the fingerprint and in the model identity. The digest includes the effective
+`collinearity_floor` when it differs from the default. Saved slots and disk prompt caches are
+matched against this identity, so unpatched and differently patched models have separate cache
+entries. [WSP contract](FP_CONTRACT_WSP.md)
+
 ## Context shift (`--context-shift`, `--keep N`; default off)
 
 When a decoding slot reaches `--ctx-size`, the tokens after the first `N` (`--keep`, default 0,
