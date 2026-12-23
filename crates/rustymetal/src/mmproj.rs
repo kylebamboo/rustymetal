@@ -424,7 +424,7 @@ pub fn classify_and_validate(
 pub fn fold_mmproj_identities(model_id: &mut String, mmproj: &[PathBuf]) {
     let mut ids: Vec<String> = mmproj
         .iter()
-        .map(|p| crate::serve::slot_store::file_identity(p))
+        .map(|p| crate::filemap::file_identity(p))
         .collect();
     ids.sort();
     for id in ids {

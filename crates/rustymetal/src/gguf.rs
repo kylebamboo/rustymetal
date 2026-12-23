@@ -55,12 +55,14 @@ mod parse;
 mod prefetch;
 mod qwen4;
 mod repack;
+mod sampling_arch;
 mod scale;
 mod split;
 mod tensor_load;
 
 pub use config::{Arch, GgufLoadOptions, ModelConfig, RopeScaling};
 pub use model::{hf_name, hf_name_for, unpermute_rows};
+pub use sampling_arch::SamplingArch;
 use parse::parse;
 
 /// Deepest nesting of array values accepted (an array of arrays is depth 2).

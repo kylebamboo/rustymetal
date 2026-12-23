@@ -450,6 +450,29 @@ pub fn write_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// RFC 8259 quoted JSON string literal.
+pub fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -520,5 +543,13 @@ mod tests {
         let v = ok(src);
         assert_eq!(ok(&v.to_json()), v);
         assert_eq!(v.to_json(), r#"{"k\"ey":["\u0001\u001f",-0.5e-3,true,null,{"x":"é\\\n"}],"n":12345678901234567890123}"#);
+    }
+
+    #[test]
+    fn json_quote_preserves_bf_and_control_escapes() {
+        let s = "a\"\\\n\r\t\u{08}\u{0c}\u{01}";
+        let q = json_quote(s);
+        assert_eq!(q, r#""a\"\\\n\r\t\b\f\u0001""#);
+        assert_eq!(ok(&q), Json::String(s.into()));
     }
 }

@@ -1,8 +1,8 @@
 //! Architecture layer, choke-point, SCC, and downward-DAG path-budget gate (`std` only).
 //!
 //! Enforces zero-exception crate spine (`C0..C3`), 1:1 `MODULE_LAYERS` registration against
-//! `crates/rustymetal/src/lib.rs`, `lib.rs` root facade firewall (`<= M1`), `M8 bin` isolation,
-//! and a shrinking ratchet over legacy intra-`rustymetal` bridges, Tarjan SCC size, and
+//! `crates/rustymetal/src/lib.rs`, `lib.rs` root facade firewall (`<= M1`), `M7 serve` / `M8 bin`
+//! isolation, and a shrinking ratchet over legacy intra-`rustymetal` bridges, Tarjan SCC size, and
 //! strictly-downward DAG root-to-sink path count.
 
 pub mod scan;
@@ -236,9 +236,9 @@ pub fn analyze_in_memory(ws: &InMemoryWorkspace) -> ArchReport {
             module_edges.entry((from_mod.to_string(), to_mod.to_string())).or_insert_with(|| site.clone());
 
             let Some(&to_layer) = mod_layers.get(to_mod) else { continue };
-            if to_layer.id >= 8 {
+            if from_layer.id < to_layer.id && to_layer.id >= 7 {
                 hard_violations.push(format!(
-                    "M8 bin isolation ({}:{}): `{from_mod}` ({}) must not import `{to_mod}` ({})",
+                    "M7/M8 isolation ({}:{}): `{from_mod}` ({}) must not import `{to_mod}` ({}): HTTP serving (M7) and CLI binaries (M8) may never be imported from lower layers",
                     site.file, site.line, from_layer.code, to_layer.code
                 ));
             } else if from_layer.id < to_layer.id {
@@ -497,7 +497,7 @@ pub fn downward_path_cap(paths: u128, slack_pct: usize) -> u128 {
 pub fn format_ratchet(rep: &ArchReport, slack_pct: usize) -> String {
     let mut out = String::new();
     out.push_str("# Architecture ratchet (managed by `cargo run -p policy --bin arch_graph -- --write --bless-ratchet`).\n");
-    out.push_str("# Hard rules (crate spine C0..C3, lib.rs <= M1 facade, M8 bin isolation, 1:1 module registry) are never ratcheted.\n");
+    out.push_str("# Hard rules (crate spine C0..C3, lib.rs <= M1 facade, M7/M8 isolation, 1:1 module registry) are never ratcheted.\n");
     let _ = writeln!(out, "max_scc_size {}", rep.max_scc_size);
     let _ = writeln!(out, "max_downward_dag_paths {}", downward_path_cap(rep.downward_dag_paths, slack_pct));
     for key in rep.ratcheted.keys() {

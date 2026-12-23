@@ -94,19 +94,19 @@ impl LlamaModel {
         crate::offload::effective_mtp_draft_k(explicit_cli, head.default_k(), rung, offloaded)
     }
 
-    /// Effective structural [`crate::serve::SamplingArch`] for serve sampling presets.
-    pub fn effective_sampling_arch(&self) -> Option<crate::serve::SamplingArch> {
+    /// Effective structural [`crate::gguf::SamplingArch`] for serve sampling presets.
+    pub fn effective_sampling_arch(&self) -> Option<crate::gguf::SamplingArch> {
         if let Some(a) = self.sampling_arch {
             return Some(a);
         }
         if self.qwen4.is_some() {
-            return Some(crate::serve::SamplingArch::Qwen4Exp);
+            return Some(crate::gguf::SamplingArch::Qwen4Exp);
         }
         if self.gemma4.is_some() {
-            return Some(crate::serve::SamplingArch::Gemma4);
+            return Some(crate::gguf::SamplingArch::Gemma4);
         }
         if self.nemochonk.is_some() {
-            return Some(crate::serve::SamplingArch::NemoChonk);
+            return Some(crate::gguf::SamplingArch::NemoChonk);
         }
         None
     }
