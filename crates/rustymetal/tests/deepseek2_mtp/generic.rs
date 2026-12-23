@@ -36,7 +36,7 @@ fn generic_mtp_loop_falls_back_where_mtp_state_cannot_follow() -> Result<()> {
     let want = plain(&m, kv, &ctx, &prompt, 10, &params);
     let mut cache = m.new_cache_with(kv)?;
     m.forward(&ctx, &mut cache, true)?;
-    let mut ms = head.new_state(kv);
+    let mut ms = head.new_state(kv)?;
     let mut st = SamplerState::new(&params, DryBreakers::default(), &prompt);
     let (toks, _, prop) =
         head.generate_with_sampler_in(&m, &mut cache, &mut ms, &prompt, 10, &[], &params, &mut st, Key::new(5), 3, &mut |_| {})?;
@@ -44,7 +44,7 @@ fn generic_mtp_loop_falls_back_where_mtp_state_cannot_follow() -> Result<()> {
     assert_eq!(toks, want);
     let bad = SamplerChainParams { repeat_penalty: 0.0, ..Default::default() };
     let mut cache = m.new_cache_with(KvCacheConfig::default())?;
-    let mut ms = head.new_state(KvCacheConfig::default());
+    let mut ms = head.new_state(KvCacheConfig::default())?;
     let mut st = SamplerState::new(&params, DryBreakers::default(), &prompt);
     let res = head.generate_with_sampler_in(&m, &mut cache, &mut ms, &prompt, 4, &[], &bad, &mut st, Key::new(5), 3, &mut |_| {});
     assert!(res.is_err(), "invalid sampler parameters must be refused");
@@ -84,7 +84,7 @@ fn deepseek2_multi_block_mtp_lossless_greedy_and_sampled() -> Result<()> {
                 let want = plain(&m, KvCacheConfig::default(), &[], &prompt, 24, &params);
                 for k in 1..=3 {
                     let mut cache = m.new_cache_with(KvCacheConfig::default())?;
-                    let mut ms = head.new_state(KvCacheConfig::default());
+                    let mut ms = head.new_state(KvCacheConfig::default())?;
                     let mut st = SamplerState::new(&params, DryBreakers::default(), &prompt);
                     let (toks, _, prop) = head.generate_with_sampler_in(
                         &m, &mut cache, &mut ms, &prompt, 24, &[], &params, &mut st, Key::new(5), k, &mut |_| {},

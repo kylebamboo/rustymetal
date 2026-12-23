@@ -200,9 +200,9 @@ impl EngineState {
                 Ok(EngineSlot {
                     id,
                     cache,
-                    mtp_state: mtp_head.map(|h| h.new_state(kv_cfg)),
+                    mtp_state: mtp_head.map(|h| h.new_state(kv_cfg.for_draft())).transpose()?,
                     mtp_last_hc: None,
-                    draft: ctx.spec.draft.map(|dm| SlotDraftState::new(dm, kv_cfg)).transpose()?,
+                    draft: ctx.spec.draft.map(|dm| SlotDraftState::new(dm, kv_cfg.for_draft())).transpose()?,
                     cached_tokens: Vec::new(),
                     system_anchor: None,
                     shared_anchor: None,

@@ -60,6 +60,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut draft_path: Option<String> = None;
     let mut mmproj: Vec<std::path::PathBuf> = Vec::new();
     let mut allow_mmproj_mismatch = false;
+    let mut tq4_protect_explicit = false;
     let (mut img_min, mut img_max): (Option<usize>, Option<usize>) = (None, None);
     // Flag names as given (without `=value`), so router modes can refuse what they do not apply.
     let mut seen_flags: Vec<String> = Vec::new();
@@ -126,6 +127,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg.embeddings_only = true;
         } else if a == "--allow-mmproj-mismatch" {
             allow_mmproj_mismatch = true;
+        } else if rustymetal::offload::cli::parse_kv_flag(&a, &mut cfg.kv_config, &mut tq4_protect_explicit) {
         } else {
             let (name, inline) = match a.split_once('=') {
                 Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -357,6 +359,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         return serve_router_blocking(loaded.router, loaded.models);
     }
 
+    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&cfg.kv_config, tq4_protect_explicit) {
+        eprintln!("{msg}");
+        usage();
+    }
+
     if !multi_models.is_empty() {
         if let Some(m) = model_opt.take() {
             multi_models.push(m);
@@ -539,6 +546,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         }
     }
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
+    cfg.kv_config = rustymetal::kvcache::resolve_kv_config_with_notice(&model, cfg.kv_config);
     model.attn_impl = attn.unwrap_or(AttnImpl::Exact);
     model.matmul_impl = matmul;
     model.exec_mode = if cpu || exact_t2 {
@@ -672,9 +680,10 @@ fn load_draft(
     dm.attn_impl = target.attn_impl;
     dm.matmul_impl = target.matmul_impl;
     dm.exec_mode = target.exec_mode;
-    rustymetal::serve::check_draft_model(target, tok, &dm, Some(&dtok), cfg.kv_config)?;
+    let draft_kv = cfg.kv_config.for_draft();
+    rustymetal::serve::check_draft_model(target, tok, &dm, Some(&dtok), draft_kv)?;
     if device == Device::Gpu
-        && let Ok(mut c) = dm.new_cache_with(cfg.kv_config)
+        && let Ok(mut c) = dm.new_cache_with(draft_kv)
         && let Ok(l) = dm.forward(&[0u32; 8], &mut c, true)
     {
         let _ = l.eval();

@@ -351,6 +351,7 @@ pub(super) struct SlotDraftState {
 
 impl SlotDraftState {
     pub(super) fn new(draft: &LlamaModel, kv_cfg: KvCacheConfig) -> Result<Self> {
+        crate::kvcache::reject_tq4_draft_or_mtp(&kv_cfg)?;
         Ok(SlotDraftState { cache: draft.new_cache_with(kv_cfg)?, tokens: Vec::new(), kv_cfg, strike: None, failed_req: None })
     }
 
@@ -444,6 +445,7 @@ impl SpecCtx<'_> {
 /// Startup check that `draft` can speculate for `target`: attention-only (rewindable) KV on both,
 /// no `--kv-window`, no dynamic RoPE, and a draft cache that builds under `kv_cfg`.
 pub fn check_draft_arch(target: &LlamaModel, draft: &LlamaModel, kv_cfg: KvCacheConfig) -> Result<()> {
+    crate::kvcache::reject_tq4_draft_or_mtp(&kv_cfg)?;
     let unsupported = |m: String| Err(Error::Unsupported(m));
     let recurrent = |m: &LlamaModel| {
         m.config.hybrid.is_some()

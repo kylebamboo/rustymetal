@@ -34,7 +34,16 @@ pub(crate) fn estimate_model_bytes(cfg: &ModelEntryConfig) -> Result<u64> {
     let kv_bytes = if cfg.serve.embeddings_only || crate::encoder::is_encoder_path(path) {
         0
     } else {
-        estimate_path_kv_bytes(path, cfg.serve.ctx_size, cfg.serve.slots, &cfg.serve.kv_config)
+        let mut total = estimate_path_kv_bytes(path, cfg.serve.ctx_size, cfg.serve.slots, &cfg.serve.kv_config);
+        if let Some(draft) = cfg.draft_path.as_deref() {
+            total = total.saturating_add(estimate_path_kv_bytes(
+                draft,
+                cfg.serve.ctx_size,
+                cfg.serve.slots,
+                &cfg.serve.kv_config.for_draft(),
+            ));
+        }
+        total
     };
     Ok(weight_bytes.saturating_add(kv_bytes))
 }
@@ -130,12 +139,37 @@ fn gemma4_safetensors_kv_elems_per_token(root: &crate::json::Json) -> Option<u64
     Some(elems)
 }
 
+/// Exact per-token K + V byte estimate for a uniform GQA layer stack (accounting for `34 B / 64 dims`
+/// TQ4 planes, asymmetric `TqK8V4`, and boundary-layer Q8 protection).
+fn uniform_gqa_kv_bytes_per_token(layers: usize, kv_heads: usize, head_dim: usize, kv_cfg: &KvCacheConfig) -> u64 {
+    let dt = crate::Dtype::BF16;
+    let mut total = 0u64;
+    for l in 0..layers {
+        let lcfg = KvCacheConfig { quant: kv_cfg.layer_quant(l, layers), ..*kv_cfg };
+        let (kb, vb) = lcfg.kv_row_bytes(head_dim, dt);
+        total = total.saturating_add((kv_heads as u64).saturating_mul((kb + vb) as u64));
+    }
+    total
+}
+
+/// Convert total K + V elements/token (`elems`) into bytes/token for `kv_cfg`, respecting MLA
+/// auto-bypass of TQ4/TqK8V4 (keeping `store_dt`) and `34 B / 64 dims` (`4.25 bpw`) TQ4 storage.
+pub(crate) fn kv_bytes_per_token_for_elems(elems: u64, is_mla: bool, kv_cfg: &KvCacheConfig) -> u64 {
+    if is_mla {
+        let elem_bytes: u64 = if kv_cfg.store_dtype == Some(crate::Dtype::F32) { 4 } else { 2 };
+        return elems.saturating_mul(elem_bytes);
+    }
+    match (kv_cfg.quant, kv_cfg.store_dtype) {
+        (Some(crate::kvcache::KvQuant::Tq4), _) => elems.saturating_mul(34) / 64,
+        (Some(crate::kvcache::KvQuant::TqK8V4), _) => elems.saturating_mul(51) / 64,
+        (Some(crate::kvcache::KvQuant::Affine { bits: 4, .. }), _) => elems.saturating_mul(36) / 64,
+        (Some(_), _) => elems,
+        (None, Some(crate::Dtype::F32)) => elems.saturating_mul(4),
+        (None, _) => elems.saturating_mul(2),
+    }
+}
+
 fn estimate_path_kv_bytes(path: &Path, ctx_size: usize, slots: usize, kv_cfg: &KvCacheConfig) -> u64 {
-    let elem_bytes: u64 = match (kv_cfg.quant, kv_cfg.store_dtype) {
-        (Some(_), _) => 1,
-        (None, Some(crate::Dtype::F32)) => 4,
-        (None, _) => 2,
-    };
     let eff_ctx = kv_cfg
         .window
         .map_or(ctx_size, |w| w.saturating_add(kv_cfg.sinks).min(ctx_size)) as u64;
@@ -145,28 +179,50 @@ fn estimate_path_kv_bytes(path: &Path, ctx_size: usize, slots: usize, kv_cfg: &K
         && let Ok(j) = crate::json::parse_bytes(&bytes)
     {
         if let Some(elems) = gemma4_safetensors_kv_elems_per_token(&j) {
-            return elems.saturating_mul(elem_bytes).saturating_mul(eff_ctx).saturating_mul(slots as u64);
+            let per_tok = kv_bytes_per_token_for_elems(elems, false, kv_cfg);
+            return per_tok.saturating_mul(eff_ctx).saturating_mul(slots as u64);
         }
+        let is_mla = j.get("kv_lora_rank").and_then(crate::json::Json::as_u64).is_some();
         if let Ok(c) = Config::from_json(&j) {
-            let per_tok = (c.num_layers as u64)
-                .saturating_mul(c.num_kv_heads as u64)
-                .saturating_mul(c.head_dim as u64)
-                .saturating_mul(2)
-                .saturating_mul(elem_bytes);
+            let per_tok = if is_mla {
+                let rank = j.get("kv_lora_rank").and_then(crate::json::Json::as_u64).unwrap_or(512);
+                let rope = j.get("qk_rope_head_dim").and_then(crate::json::Json::as_u64).unwrap_or(64);
+                kv_bytes_per_token_for_elems((c.num_layers as u64).saturating_mul(rank + rope), true, kv_cfg)
+            } else {
+                uniform_gqa_kv_bytes_per_token(c.num_layers, c.num_kv_heads, c.head_dim, kv_cfg)
+            };
             return per_tok.saturating_mul(eff_ctx).saturating_mul(slots as u64);
         }
     }
     // GGUF: the KV geometry from the header (the file is mapped, never read into memory). The
     // fixed fallback only applies when the header lacks it.
-    let per_tok = gguf_kv_elems_per_token(path).map_or(32 * 1024 * (elem_bytes / 2).max(1), |e| e.saturating_mul(elem_bytes));
+    let per_tok = match gguf_kv_geometry(path) {
+        Some(GgufKvGeom { is_mla: false, uniform_gqa: Some((layers, kv_heads, head_dim)), .. }) => {
+            uniform_gqa_kv_bytes_per_token(layers, kv_heads, head_dim, kv_cfg)
+        }
+        Some(g) => kv_bytes_per_token_for_elems(g.elems, g.is_mla, kv_cfg),
+        None => kv_bytes_per_token_for_elems(16 * 1024, false, kv_cfg),
+    };
     per_tok.saturating_mul(eff_ctx).saturating_mul(slots as u64)
+}
+
+struct GgufKvGeom {
+    elems: u64,
+    is_mla: bool,
+    uniform_gqa: Option<(usize, usize, usize)>,
 }
 
 /// K plus V elements one token adds to the cache, summed over layers, from a GGUF header:
 /// MLA models (`attention.kv_lora_rank`) cache `kv_lora_rank + rope dims` per layer; others
 /// `kv_heads * (key_length + value_length)` per layer, with per-layer `head_count_kv` arrays
 /// summed. `None` when the header lacks the geometry.
+#[cfg_attr(not(test), allow(dead_code))]
 fn gguf_kv_elems_per_token(path: &Path) -> Option<u64> {
+    gguf_kv_geometry(path).map(|g| g.elems)
+}
+
+/// KV geometry from a GGUF header without mapping weights.
+fn gguf_kv_geometry(path: &Path) -> Option<GgufKvGeom> {
     let g = crate::gguf::Gguf::open_header_only(path, crate::Device::Cpu).ok()?;
     let arch = g.get("general.architecture")?.as_str()?.to_string();
     let get = |k: &str| g.get(&format!("{arch}.{k}"));
@@ -181,7 +237,11 @@ fn gguf_kv_elems_per_token(path: &Path) -> Option<u64> {
             Some(per_layer) => per_layer.iter().filter(|&&n| n > 0).count() as u64,
             None => layers,
         };
-        return Some(cached.saturating_mul(rank.saturating_add(rope)));
+        return Some(GgufKvGeom {
+            elems: cached.saturating_mul(rank.saturating_add(rope)),
+            is_mla: true,
+            uniform_gqa: None,
+        });
     }
     let heads = int("attention.head_count")?;
     let key_len = int("attention.key_length").or_else(|| int("embedding_length").map(|d| d / heads.max(1)))?;
@@ -210,17 +270,28 @@ fn gguf_kv_elems_per_token(path: &Path) -> Option<u64> {
             let kv_dim = if is_swa[i] { key_swa.saturating_add(val_swa) } else { key_len.saturating_add(value_len) };
             elems = elems.saturating_add(hkvs[i].saturating_mul(kv_dim));
         }
-        return Some(elems);
+        return Some(GgufKvGeom { elems, is_mla: false, uniform_gqa: None });
     }
-    let kv_heads_total = match get("attention.head_count_kv") {
-        None => heads.saturating_mul(layers),
+    let (kv_heads_total, uniform_hkv) = match get("attention.head_count_kv") {
+        None => (heads.saturating_mul(layers), Some(heads)),
         Some(v) => match (v.as_u64(), v.as_array()) {
-            (Some(n), _) => n.saturating_mul(layers),
-            (None, Some(a)) => array_sum(a)?,
+            (Some(n), _) => (n.saturating_mul(layers), Some(n)),
+            (None, Some(a)) => (array_sum(a)?, None),
             (None, None) => return None,
         },
     };
-    Some(kv_heads_total.saturating_mul(key_len.saturating_add(value_len)))
+    let uniform = if key_len == value_len {
+        uniform_hkv.and_then(|hkv| {
+            Some((usize::try_from(layers).ok()?, usize::try_from(hkv).ok()?, usize::try_from(key_len).ok()?))
+        })
+    } else {
+        None
+    };
+    Some(GgufKvGeom {
+        elems: kv_heads_total.saturating_mul(key_len.saturating_add(value_len)),
+        is_mla: false,
+        uniform_gqa: uniform,
+    })
 }
 
 /// Sum of an integer GGUF array (negative entries count as 0).
@@ -276,7 +347,7 @@ pub(crate) fn load_model_bundle(
             dm.attn_impl = cfg.attn_impl;
             dm.matmul_impl = cfg.matmul_impl;
             dm.exec_mode = cfg.exec_mode;
-            super::spec::check_draft_model(&model, &tok, &dm, Some(&dtok), cfg.serve.kv_config)?;
+            super::spec::check_draft_model(&model, &tok, &dm, Some(&dtok), cfg.serve.kv_config.for_draft())?;
             Some(dm)
         }
         None => None,
@@ -346,11 +417,12 @@ pub(crate) fn build_loaded_bundle(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));
     }
+    let resolved_kv = crate::kvcache::resolve_kv_config_with_notice(&model, cfg.serve.kv_config);
     if let Some(dm) = draft.as_ref() {
-        check_draft_arch(&model, dm, cfg.serve.kv_config)?;
+        check_draft_arch(&model, dm, resolved_kv.for_draft())?;
     }
     if cfg.serve.persist.context_shift
-        && let Some(why) = crate::kvcache::context_shift_unsupported(&model, &cfg.serve.kv_config)
+        && let Some(why) = crate::kvcache::context_shift_unsupported(&model, &resolved_kv)
     {
         return Err(Error::Unsupported(format!("--context-shift: {why}")));
     }
@@ -379,6 +451,7 @@ pub(crate) fn build_loaded_bundle(
     );
     sched.set_embeddings_only(cfg.serve.embeddings_only);
     sched.set_default_embed_pooling(super::resolve_causal_default_pooling(cfg.serve.default_pooling, model.pooling_type)?);
+    sched.set_kv_quant(resolved_kv.quant);
     sched.metrics.set_enabled(metrics_enabled);
     sched.set_max_queue_depth(cfg.max_queue_depth);
     sched.set_wake_hook(wake_hook);
@@ -428,11 +501,20 @@ pub(crate) fn build_loaded_bundle(
             .kv_estimate(
                 cfg.serve.ctx_size,
                 cfg.serve.ctx_size,
-                &cfg.serve.kv_config,
+                &resolved_kv,
                 KvUse::MultiTurn,
             )
             .bytes as u64;
-        kv_per_slot.saturating_mul(cfg.serve.slots as u64)
+        let draft_kv_per_slot = draft.as_ref().map_or(0, |dm| {
+            dm.kv_estimate(
+                cfg.serve.ctx_size,
+                cfg.serve.ctx_size,
+                &resolved_kv.for_draft(),
+                KvUse::MultiTurn,
+            )
+            .bytes as u64
+        });
+        kv_per_slot.saturating_add(draft_kv_per_slot).saturating_mul(cfg.serve.slots as u64)
     };
     let computed_bytes = weight_bytes.saturating_add(kv_total);
     let memory_bytes = cfg.estimated_bytes_override.unwrap_or(computed_bytes);
@@ -442,6 +524,7 @@ pub(crate) fn build_loaded_bundle(
         draft,
         tok: Arc::new(tok),
         sched,
+        kv_config: resolved_kv,
         memory_bytes,
         norm_fixes: Vec::new(),
     })
@@ -485,5 +568,25 @@ mod tests {
         let m = crate::gguf::Gguf::open(&path, crate::Device::Cpu).and_then(|g| g.load_model()).unwrap_or_else(|e| panic!("{e}"));
         let est = m.kv_estimate(8, 64, &KvCacheConfig::default(), crate::kvcache::KvUse::PromptThenDecode);
         assert_eq!(est.bytes_per_token, 6 * 2 * 32 * 2);
+    }
+
+    #[test]
+    fn tq4_path_kv_accounting_and_mla_bypass() {
+        use crate::kvcache::KvQuant;
+        // 8B (36L, Hkv=8, D=128): TQ4 unprotected = 39,168 B/tok, protected = 41,344 B/tok, TqK8V4 protected = 59,840 B/tok
+        let tq4_unprot = KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: false, ..Default::default() };
+        let tq4_prot = KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() };
+        let k8v4_prot = KvCacheConfig { quant: Some(KvQuant::TqK8V4), tq4_protect_boundaries: true, ..Default::default() };
+        assert_eq!(uniform_gqa_kv_bytes_per_token(36, 8, 128, &tq4_unprot), 39_168);
+        assert_eq!(uniform_gqa_kv_bytes_per_token(36, 8, 128, &tq4_prot), 41_344);
+        assert_eq!(uniform_gqa_kv_bytes_per_token(36, 8, 128, &k8v4_prot), 59_840);
+        // Element-only fallback avoids 1.88x Q8 overcharge (`34/64` B/elem on TQ4, `51/64` on TqK8V4)
+        let elems = 36u64 * 8 * 128 * 2;
+        assert_eq!(kv_bytes_per_token_for_elems(elems, false, &tq4_unprot), 39_168);
+        assert_eq!(kv_bytes_per_token_for_elems(elems, false, &k8v4_prot), 58_752);
+        // MLA bypass: TQ4/TqK8V4 keeps store_dt (2 B/elem default BF16, 4 B/elem explicit F32)
+        assert_eq!(kv_bytes_per_token_for_elems(576, true, &tq4_prot), 576 * 2);
+        let mla_f32 = KvCacheConfig { quant: Some(KvQuant::Tq4), store_dtype: Some(crate::Dtype::F32), ..Default::default() };
+        assert_eq!(kv_bytes_per_token_for_elems(576, true, &mla_f32), 576 * 4);
     }
 }

@@ -158,6 +158,7 @@ pub(super) struct LoadedBundle {
     pub(super) draft: Option<LlamaModel>,
     pub(super) tok: Arc<Tokenizer>,
     pub(super) sched: Arc<SharedScheduler>,
+    pub(super) kv_config: crate::kvcache::KvCacheConfig,
     pub(super) memory_bytes: u64,
     pub(super) norm_fixes: Vec<(usize, crate::Array)>,
 }

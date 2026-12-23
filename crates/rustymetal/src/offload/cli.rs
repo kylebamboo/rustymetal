@@ -9,6 +9,44 @@ use crate::nn::{KvCache, LlamaModel};
 use crate::{AttnImpl, Result};
 use std::path::PathBuf;
 
+/// Shared help lines for `--kv-*` cache quantisation & TQ4 boundary-protection flags.
+pub const KV_HELP_FLAGS: &str = "\
+  --kv-quant none|q8|q4|tq4|tq-k8v4  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
+  --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)";
+
+/// Parse a boolean KV CLI flag (`--kv-tq4-protect-boundaries` / `--no-kv-tq4-protect-boundaries`).
+/// Returns `true` when consumed and records `tq4_protect_explicit = true` for post-parse validation.
+pub fn parse_kv_flag(
+    flag: &str,
+    kv: &mut KvCacheConfig,
+    tq4_protect_explicit: &mut bool,
+) -> bool {
+    match flag {
+        "--kv-tq4-protect-boundaries" => {
+            kv.tq4_protect_boundaries = true;
+            *tq4_protect_explicit = true;
+            true
+        }
+        "--no-kv-tq4-protect-boundaries" => {
+            kv.tq4_protect_boundaries = false;
+            *tq4_protect_explicit = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Validate CLI `--kv-*` flag combinations before opening any model file (exit 2 on `Err`).
+pub fn validate_kv_cli_flags(
+    kv: &KvCacheConfig,
+    tq4_protect_explicit: bool,
+) -> core::result::Result<(), &'static str> {
+    if tq4_protect_explicit && !kv.quant.is_some_and(|q| q.is_tq4()) {
+        return Err(crate::kvcache::ERR_TQ4_PROTECT_REQUIRES_TQ4);
+    }
+    Ok(())
+}
+
 /// Shared help lines for SSD offload and external PLE/Engram shard flags.
 pub const HELP_FLAGS: &str = "\
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (default: auto)

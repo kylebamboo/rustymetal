@@ -53,7 +53,8 @@ adapter, attention & long-context KV options:
   --attn exact|flash               Attention kernel (default: exact; use flash above ~4k-8k tokens)
   --matmul exact|split-k           Dense matmul kernel (default: exact; split-k uses 256-elem segments)
   --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
-  --kv-quant none|q8|q4            Group-64 affine KV quantisation (default: none; q8 pairs with flash)
+  --kv-quant none|q8|q4|tq4|tq-k8v4  KV quantisation (default: none; q8/tq4/tq-k8v4 pair with flash)
+  --[no-]kv-tq4-protect-boundaries   Keep first & last full-attention layers in Q8 under tq4/tq-k8v4 (default: on)
   --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
   --prefill-chunk N                Split prompt prefill into N-token chunks (default: unchunked; 512 if windowed)
@@ -118,7 +119,7 @@ pub struct GenerateArgs {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--fuse-adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]\nRun `rustymetal generate --help` for full option details."
+        "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--fuse-adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]\nRun `rustymetal generate --help` for full option details."
     );
     std::process::exit(2)
 }
@@ -131,6 +132,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
     let mut adapter: Option<String> = None;
     let mut fuse_adapter: Option<String> = None;
     let mut kv = KvCacheConfig::default();
+    let mut tq4_protect_explicit = false;
     let mut attn: Option<rustymetal::AttnImpl> = None;
     let mut matmul = rustymetal::MatmulImpl::Exact;
     let mut mtp_draft_k: Option<usize> = None;
@@ -178,6 +180,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
             use_jinja = false;
         } else if a == "--no-dry-breakers" {
             custom_breakers = Some(Vec::new());
+        } else if rustymetal::offload::cli::parse_kv_flag(&a, &mut kv, &mut tq4_protect_explicit) {
         } else {
             // valued flags: `--name value` or `--name=value`
             let (name, inline) = match a.split_once('=') {
@@ -299,6 +302,10 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
     let cpu = flags.iter().any(|a| a == "--cpu");
     let no_mmap = flags.iter().any(|a| a == "--no-mmap");
     if let Err(msg) = rustymetal::offload::cli::validate_cli_combinations(&offload, no_mmap, cpu) {
+        eprintln!("{msg}");
+        usage();
+    }
+    if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&kv, tq4_protect_explicit) {
         eprintln!("{msg}");
         usage();
     }

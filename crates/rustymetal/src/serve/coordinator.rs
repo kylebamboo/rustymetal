@@ -62,7 +62,7 @@ struct ModelRuntime {
 
 impl ModelRuntime {
     fn from_bundle(bundle: LoadedBundle, cfg: &super::router::ModelEntryConfig) -> Result<Self> {
-        let mut kv_cfg = cfg.serve.kv_config;
+        let mut kv_cfg = bundle.kv_config;
         let prefill_chunk = cfg.serve.prefill_chunk.max(1);
         kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
         let mtp_draft_k = if bundle.draft.is_some() {

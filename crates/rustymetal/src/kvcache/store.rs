@@ -27,19 +27,105 @@ pub fn parse_kv_dtype(s: &str) -> Result<Option<Dtype>> {
 /// (docs/FP_CONTRACT_KV_DTYPE.md: half the f32 cache's bytes; `Some(F32)` opts out).
 pub const DEFAULT_F32_STORE: Dtype = Dtype::BF16;
 
-/// Parse a KV quantisation as the `generate` CLI takes it (`--kv-quant`): `none` (unquantised:
-/// rows in the store dtype, [`KvCacheConfig::store_dt`]), `q8`, or `q4` (an experiment). Dtype
-/// names are refused here: the store dtype is `--kv-dtype` ([`parse_kv_dtype`]: bf16, f16, f32).
+/// Pinned refusal string when `--kv-tq4-protect-boundaries` is passed without `--kv-quant tq4|tq-k8v4`
+/// (`approved-spec.md` §3).
+pub const ERR_TQ4_PROTECT_REQUIRES_TQ4: &str =
+    "--kv-tq4-protect-boundaries requires --kv-quant tq4 or tq-k8v4";
+
+/// Pinned refusal string when a draft-model or MTP cache receives `Tq4` / `TqK8V4`
+/// (`approved-spec.md` §3).
+pub const ERR_DRAFT_MTP_TQ4: &str =
+    "kv_quant tq4: draft-model and MTP KV caches must remain unquantised (BF16/F16)";
+
+/// Parse a KV quantisation as the CLI takes it (`--kv-quant`): `none` (unquantised: rows in the
+/// store dtype, [`KvCacheConfig::store_dt`]), `q8`, `q4` (an experiment), `tq4`, or `tq-k8v4`.
+/// Dtype names are refused here: the store dtype is `--kv-dtype` ([`parse_kv_dtype`]: bf16, f16, f32).
 pub fn parse_kv_quant(s: &str) -> Result<Option<KvQuant>> {
     match s {
         "none" => Ok(None),
         "q8" => Ok(Some(KvQuant::Q8)),
         "q4" => Ok(Some(KvQuant::Q4)),
+        "tq4" => Ok(Some(KvQuant::Tq4)),
+        "tq-k8v4" => Ok(Some(KvQuant::TqK8V4)),
         "bf16" | "f16" | "fp16" | "half" | "f32" | "fp32" | "float" => Err(invalid(format!(
-            "KV storage {s:?}: not a quantisation; use \"none\" (unquantised; or q8, or the q4 experiment), and choose the store dtype with --kv-dtype (bf16, the default under f32 activations; f16; f32, the activation dtype of f32-activation models)"
+            "KV storage {s:?}: not a quantisation; use \"none\" (unquantised; or q8, q4, tq4, tq-k8v4), and choose the store dtype with --kv-dtype (bf16, the default under f32 activations; f16; f32, the activation dtype of f32-activation models)"
         ))),
-        _ => Err(invalid(format!("KV storage {s:?}: expected none or q8 (or the q4 experiment)"))),
+        _ => Err(invalid(format!("KV storage {s:?}: expected none, q8, q4, tq4 or tq-k8v4"))),
     }
+}
+
+/// Canonical CLI/API name for an optional [`KvQuant`].
+pub fn kv_quant_name(q: Option<KvQuant>) -> String {
+    match q {
+        None => "none".into(),
+        Some(KvQuant::Q8) => "q8".into(),
+        Some(KvQuant::Q4) => "q4".into(),
+        Some(KvQuant::Affine { bits, group }) => format!("q{bits}g{group}"),
+        Some(KvQuant::Tq4) => "tq4".into(),
+        Some(KvQuant::TqK8V4) => "tq-k8v4".into(),
+    }
+}
+
+/// Refuse explicit `--[no-]kv-tq4-protect-boundaries` / `"kv_tq4_protect_boundaries"` unless
+/// `--kv-quant` is `tq4` or `tq-k8v4`.
+pub fn validate_tq4_protect_flag(explicit: bool, quant: Option<KvQuant>) -> Result<()> {
+    if explicit && !quant.is_some_and(|q| q.is_tq4()) {
+        return Err(invalid(ERR_TQ4_PROTECT_REQUIRES_TQ4.into()));
+    }
+    Ok(())
+}
+
+/// Fail-closed guard for draft-model and MTP cache constructors on `Tq4`/`TqK8V4`.
+pub(crate) fn reject_tq4_draft_or_mtp(cfg: &KvCacheConfig) -> Result<()> {
+    if cfg.quant.is_some_and(|q| q.is_tq4()) {
+        return Err(invalid(ERR_DRAFT_MTP_TQ4.into()));
+    }
+    Ok(())
+}
+
+/// Resolve `cfg` against `model` before `new_cache_with`, `kv_estimate`, or `model_fingerprint`.
+///
+/// On compressed MLA latent models (`DeepSeek2`, `GLM-5`), `Tq4` and `TqK8V4` are auto-bypassed
+/// (`quant = None`, keeping `store_dt` and avoiding the `store_dt(F32)` widening trap) and the
+/// pinned `stderr` notice is returned.
+pub fn resolve_kv_config(
+    model: &crate::nn::LlamaModel,
+    cfg: KvCacheConfig,
+) -> (KvCacheConfig, Option<String>) {
+    if (model.deepseek2.is_some() || model.glm5.is_some())
+        && let Some(q) = cfg.quant
+        && q.is_tq4()
+    {
+        let mode = match q {
+            KvQuant::Tq4 => "tq4",
+            KvQuant::TqK8V4 => "tq-k8v4",
+            _ => unreachable!(),
+        };
+        let resolved = KvCacheConfig { quant: None, ..cfg };
+        let store_dt = resolved.store_dt(model.activation_dtype()).name();
+        let notice = format!(
+            "preflight: note: --kv-quant {mode} bypassed on compressed MLA latent cache (keeping {store_dt} c_kv + k_rope)"
+        );
+        return (resolved, Some(notice));
+    }
+    (cfg, None)
+}
+
+/// [`resolve_kv_config`] that prints the MLA bypass notice once to `stderr` when triggered.
+pub fn resolve_kv_config_with_notice(
+    model: &crate::nn::LlamaModel,
+    cfg: KvCacheConfig,
+) -> KvCacheConfig {
+    let (resolved, notice) = resolve_kv_config(model, cfg);
+    if let Some(msg) = notice {
+        eprintln!("{msg}");
+    }
+    resolved
+}
+
+/// Check whether `(windowed, quant)` is supported by `AttnImpl::Flash`.
+pub fn check_flash_kv(windowed: bool, quant: Option<KvQuant>) -> Result<()> {
+    crate::flash::kv_supported(windowed, quant)
 }
 
 /// Whether attention with `dt` activations reads K and V stored in `kv`: the activation dtype
@@ -267,6 +353,11 @@ impl KvCache {
                 "NemoChonk Sparse-MQA + DSA does not support --kv-window or --kv-quant cache overrides".into(),
             ));
         }
+        if (m.deepseek2.is_some() || m.glm5.is_some()) && (config.window.is_some() || config.quant.is_some()) {
+            return Err(crate::Error::Unsupported(
+                "mla_append: sliding-window and quantized MLA latent caches are not yet supported".into(),
+            ));
+        }
         if let Some(why) = m.swa_cache_unsupported(&config) {
             return Err(crate::Error::Unsupported(why));
         }
@@ -344,5 +435,60 @@ mod tests {
         let u = KvCacheConfig { store_dtype: Some(Dtype::U32), ..Default::default() };
         assert!(u.validate(128).is_err());
         KvCacheConfig::default().validate(128).unwrap();
+    }
+
+    #[test]
+    fn parse_tq4_and_refusals() {
+        assert_eq!(parse_kv_quant("none").unwrap(), None);
+        assert_eq!(parse_kv_quant("q8").unwrap(), Some(KvQuant::Q8));
+        assert_eq!(parse_kv_quant("q4").unwrap(), Some(KvQuant::Q4));
+        assert_eq!(parse_kv_quant("tq4").unwrap(), Some(KvQuant::Tq4));
+        assert_eq!(parse_kv_quant("tq-k8v4").unwrap(), Some(KvQuant::TqK8V4));
+
+        // Pinned §3 bad-quant string
+        let bad = parse_kv_quant("q6").unwrap_err();
+        assert!(
+            matches!(&bad, Error::InvalidArgument(m) if m == "KV storage \"q6\": expected none, q8, q4, tq4 or tq-k8v4"),
+            "{bad:?}"
+        );
+
+        // Pinned §3 --kv-tq4-protect-boundaries without TQ4
+        for q in [None, Some(KvQuant::Q8), Some(KvQuant::Q4)] {
+            validate_tq4_protect_flag(false, q).unwrap();
+            let err = validate_tq4_protect_flag(true, q).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidArgument(m) if m == ERR_TQ4_PROTECT_REQUIRES_TQ4),
+                "{q:?}: {err:?}"
+            );
+        }
+        for q in [Some(KvQuant::Tq4), Some(KvQuant::TqK8V4)] {
+            validate_tq4_protect_flag(false, q).unwrap();
+            validate_tq4_protect_flag(true, q).unwrap();
+        }
+
+        // store_dtype exclusion on Tq4 and TqK8V4 (verbatim kvcache/store.rs message)
+        for q in [KvQuant::Tq4, KvQuant::TqK8V4] {
+            for dt in [Dtype::BF16, Dtype::F16] {
+                let cfg = KvCacheConfig { store_dtype: Some(dt), quant: Some(q), ..Default::default() };
+                cfg.validate(128).unwrap();
+                let err = cfg.check_activation(Dtype::F32).unwrap_err().to_string();
+                assert!(err.contains("mutually exclusive"), "{err}");
+                cfg.check_activation(dt).unwrap();
+            }
+            // for_draft strips TQ4 and avoids store_dt(F32) widening trap
+            let tq_cfg = KvCacheConfig { quant: Some(q), tq4_protect_boundaries: true, ..Default::default() };
+            let draft_cfg = tq_cfg.for_draft();
+            assert_eq!(draft_cfg.quant, None);
+            assert!(!draft_cfg.tq4_protect_boundaries);
+            assert_eq!(draft_cfg.store_dt(Dtype::F32), Dtype::BF16);
+            assert!(matches!(
+                reject_tq4_draft_or_mtp(&tq_cfg),
+                Err(Error::InvalidArgument(ref m)) if m == ERR_DRAFT_MTP_TQ4
+            ));
+            reject_tq4_draft_or_mtp(&draft_cfg).unwrap();
+        }
+        // for_draft preserves non-TQ4 modes
+        let q8_cfg = KvCacheConfig { quant: Some(KvQuant::Q8), ..Default::default() };
+        assert_eq!(q8_cfg.for_draft().quant, Some(KvQuant::Q8));
     }
 }

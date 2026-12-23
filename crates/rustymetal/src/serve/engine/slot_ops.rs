@@ -57,7 +57,7 @@ fn run_one(ctx: &EngineCtx<'_>, st: &mut EngineState, op: &SlotOp) -> SlotOpRepl
         }
         SlotOpKind::Restore { path, filename } => {
             let f = std::fs::File::open(path).map_err(|e| (404, format!("open {filename:?}: {e}")))?;
-            let mtp_cfg = slot.mtp_state.is_some().then_some(ctx.kv_cfg);
+            let mtp_cfg = slot.mtp_state.is_some().then_some(ctx.kv_cfg.for_draft());
             let (state, n) = decode_state(std::io::BufReader::with_capacity(1 << 20, f), &fp, ctx.model, ctx.kv_cfg, mtp_cfg)
                 .map_err(|e| internal(&e))?;
             let n_tok = state.tokens.len();
