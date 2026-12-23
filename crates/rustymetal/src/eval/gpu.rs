@@ -543,11 +543,11 @@ pub(super) fn encode_gpu(
         Prim::FastGemma4PostAttnNorms { eps1_bits, eps2_bits } => {
             dispatches = super::fast_norm::encode_gemma4_post_attn_norms_gpu(ctx, enc, (eps1_bits, eps2_bits), node, inputs, ins, out)?;
         }
-        Prim::FastGemma4PostFfnNorms { eps1_bits, eps2_bits, eps3_bits, has_scale, has_next } => {
+        Prim::FastGemma4PostFfnNorms { eps1_bits, eps2_bits, eps3_bits, eps_y2_bits, has_scale, has_next, has_combine } => {
             dispatches = super::fast_norm::encode_gemma4_post_ffn_norms_gpu(
                 ctx,
                 enc,
-                (eps1_bits, eps2_bits, eps3_bits, has_scale, has_next),
+                (eps1_bits, eps2_bits, eps3_bits, eps_y2_bits, has_scale, has_next, has_combine),
                 node,
                 inputs,
                 ins,

@@ -4,9 +4,11 @@ use rustymetal::gguf::Gguf;
 use rustymetal::{Device, ExecMode};
 
 /// The Fast tier fuses each dense Gemma 4 layer's `u = x + post_attn_norm(yo)` and `post_attn_norm(u)` into
-/// one `FastNormAddNorm` dispatch for decode rows, and upgrades MoE Gemma 4 layers to `FastGemma4PostAttnNorms`
-/// (`(u, h_mlp, h2, r_in)`) plus `FastMoeCombineRmsNorm` (one node of each per layer, 3 here); the Exact tier and
-/// a prefill of more than 16 rows keep the separate ops, and the fused logits stay within round-off of Exact.
+/// one `FastNormAddNorm` dispatch for decode rows (`<= FAST_NORM_PAIR_MAX_ROWS = 16`), and upgrades MoE
+/// Gemma 4 layers to `FastGemma4PostAttnNorms` (`(u, h_mlp, h2, r_in)`) plus fused combine+post-FFN
+/// `FastGemma4PostFfnNorms` (one node of each per layer, 3 here, up to `FAST_GEMMA4_NORM_MAX_ROWS = 4096`
+/// so both decode and `pp512` prefill fuse while `FastMoeCombineRmsNorm` is absorbed into `FastGemma4PostFfnNorms`);
+/// the Exact tier keeps the separate ops, and the fused logits stay within round-off of Exact.
 #[test]
 fn gemma4_fast_decode_fuses_the_attention_norm_pair_within_roundoff_of_exact() {
     let tmp = TmpPath::dir("rustymetal_gemma4", "fusion");
@@ -17,8 +19,8 @@ fn gemma4_fast_decode_fuses_the_attention_norm_pair_within_roundoff_of_exact() {
     for has_moe in [false, true] {
         let path = tmp.join(if has_moe { "gemma4_moe.gguf" } else { "gemma4_dense.gguf" });
         write_synth_gemma4_gguf(&path, &SynthGemma4Opts { has_moe, ..SynthGemma4Opts::default() });
-        for (what, prefill, want) in [("decode", 3usize, 3usize), ("long prefill", 20, 0)] {
-            let run = |mode: ExecMode| -> (Vec<f32>, (usize, usize, usize)) {
+        for (what, prefill, want_dense, want_moe) in [("decode", 3usize, 3usize, 3usize), ("long prefill", 20, 0, 3)] {
+            let run = |mode: ExecMode| -> (Vec<f32>, (usize, usize, usize, usize)) {
                 let mut m = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
                 m.exec_mode = mode;
                 let mut cache = m.new_cache();
@@ -28,22 +30,23 @@ fn gemma4_fast_decode_fuses_the_attention_norm_pair_within_roundoff_of_exact() {
                         stat(a, "FastNormAddNorm"),
                         stat(a, "FastGemma4PostAttnNorms"),
                         stat(a, "FastMoeCombineRmsNorm"),
+                        stat(a, "FastGemma4PostFfnNorms"),
                     )
                 };
                 let (mut c, mut out) = (counts(&pre), pre.to_vec().unwrap());
                 for &t in &tokens[prefill..prefill + 3] {
                     let step = m.forward(&[t], &mut cache, true).unwrap();
-                    if want > 0 {
+                    if want_dense > 0 {
                         let sc = counts(&step);
-                        c = (c.0.max(sc.0), c.1.max(sc.1), c.2.max(sc.2));
+                        c = (c.0.max(sc.0), c.1.max(sc.1), c.2.max(sc.2), c.3.max(sc.3));
                     }
                     out.extend(step.to_vec().unwrap());
                 }
                 (out, c)
             };
             let ((fast, nf), (exact, ne)) = (run(ExecMode::Fast), run(ExecMode::Exact));
-            assert_eq!(ne, (0, 0, 0), "has_moe={has_moe} {what}: the exact tier fuses nothing");
-            let expected = if has_moe { (0, want, want) } else { (want, 0, 0) };
+            assert_eq!(ne, (0, 0, 0, 0), "has_moe={has_moe} {what}: the exact tier fuses nothing");
+            let expected = if has_moe { (0, want_moe, 0, want_moe) } else { (want_dense, 0, 0, 0) };
             assert_eq!(nf, expected, "has_moe={has_moe} {what}: fused norm ops in the Fast graph");
             let scale = exact.iter().fold(0.0f32, |a, v| a.max(v.abs()));
             for (i, (a, b)) in fast.iter().zip(&exact).enumerate() {

@@ -25,6 +25,22 @@ static inline float t1_norm_tg_sum(float v, threadgroup float* partial, uint lan
     return w;
 }
 
+static inline float2 t1_norm_tg_sum2(float a, float b, threadgroup float* partial, uint lane, uint sg) {
+    a = simd_sum(a);
+    b = simd_sum(b);
+    if (lane == 0u) {
+        partial[sg] = a;
+        partial[sg + (T1_NORM_TG / 32u)] = b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float wa = lane < (T1_NORM_TG / 32u) ? partial[lane] : 0.0f;
+    float wb = lane < (T1_NORM_TG / 32u) ? partial[lane + (T1_NORM_TG / 32u)] : 0.0f;
+    wa = simd_sum(wa);
+    wb = simd_sum(wb);
+    threadgroup_barrier(mem_flags::mem_threadgroup); // `partial` is reused by the next reduction
+    return float2(wa, wb);
+}
+
 template <typename T, typename WT>
 [[kernel, max_total_threads_per_threadgroup(T1_NORM_TG)]] void t1_attn_norm_add_norm(
     device const T*           YO [[buffer(0)]],
@@ -71,7 +87,7 @@ struct T1MoeCombineNormParams {
 };
 
 // Tier T1 fused MoE per-expert down-scale + route-weighted combine + post-FFN RMSNorm (`ExecMode::Fast`,
-// `rows <= 16, top_k <= 16, D <= 4096`): one 1024-thread threadgroup per row, 0 intermediate memory writes.
+// `rows <= 4096, top_k <= 16, D <= 4096`): one 1024-thread threadgroup per row, 0 intermediate memory writes.
 // Out-of-range expert index `e >= num_experts` when `has_scale != 0` emits canonical quiet NaN (`0x7fc00000u`).
 template <typename T, typename WT>
 [[kernel, max_total_threads_per_threadgroup(T1_NORM_TG)]] void t1_moe_combine_rms_norm(
@@ -264,10 +280,17 @@ struct T1Gemma4PostFfnParams {
     float eps3;
     uint has_scale;
     uint has_next;
-    uint _pad;
+    uint has_combine;
+    uint top_k;
+    uint num_experts;
+    uint has_down_scale;
+    float eps_y2;
 };
 
-// Tier T1 fused Gemma 4 closing MoE FFN norm chain (`ExecMode::Fast`, `rows <= 16, D <= 4096`):
+// Tier T1 fused Gemma 4 closing MoE FFN norm chain (`ExecMode::Fast`, `rows <= 4096, D <= 4096`):
+//   when `has_combine != 0` (`top_k <= 16`, `Y2` holds `d_exp [rows, top_k, n]`):
+//     comb  = R(sum_k (w_route[row, k] * (has_down_scale ? down_scale[idx[row, k]] : 1)) * d_exp[row, k, :])
+//     y2    = R((comb * r_m) * w_norm2)       (`post_ffw_norm_2`, `eps_y2`; `e >= num_experts` -> qNaN)
 //   y1    = R((yd1 * r1) * w1)              (`post_ffw_norm_1`, `eps1`)
 //   y12   = R(y1 + y2)
 //   y_ffn = R((y12 * r2) * w2)              (`post_ffn_norm`, `eps2`)
@@ -278,38 +301,112 @@ struct T1Gemma4PostFfnParams {
 // Output: `[rows, n]` (`x`) when `!has_next`, or packed `[2, rows, n]` (`x`, then `h_nxt`) when `has_next`.
 template <typename T, typename WT>
 [[kernel, max_total_threads_per_threadgroup(T1_NORM_TG)]] void t1_gemma4_post_ffn_norms(
-    device const T*                  YD1    [[buffer(0)]],
-    device const WT*                 W1     [[buffer(1)]],
-    device const T*                  Y2     [[buffer(2)]],
-    device const WT*                 W2     [[buffer(3)]],
-    device const T*                  U      [[buffer(4)]],
-    device const float*              SCALE  [[buffer(5)]],
-    device const WT*                 W_NEXT [[buffer(6)]],
-    device T*                        OUT    [[buffer(7)]],
-    constant T1Gemma4PostFfnParams&  p      [[buffer(8)]],
+    device const T*                  YD1        [[buffer(0)]],
+    device const WT*                 W1         [[buffer(1)]],
+    device const T*                  Y2         [[buffer(2)]],
+    device const WT*                 W2         [[buffer(3)]],
+    device const T*                  U          [[buffer(4)]],
+    device const float*              SCALE      [[buffer(5)]],
+    device const WT*                 W_NEXT     [[buffer(6)]],
+    device const T*                  W_ROUTE    [[buffer(7)]],
+    device const uint*               IDX        [[buffer(8)]],
+    device const WT*                 W_NORM2    [[buffer(9)]],
+    device const float*              DOWN_SCALE [[buffer(10)]],
+    device T*                        OUT        [[buffer(11)]],
+    constant T1Gemma4PostFfnParams&  p          [[buffer(12)]],
     uint row  [[threadgroup_position_in_grid]],
     uint t    [[thread_position_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float partial[T1_NORM_TG / 32u];
+    threadgroup float partial[2u * (T1_NORM_TG / 32u)];
     const ulong base = ulong(row) * ulong(p.n);
     const uint i0 = t;
     const uint i1 = t + T1_NORM_TG;
     const uint i2 = t + 2u * T1_NORM_TG;
     const uint i3 = t + 3u * T1_NORM_TG;
 
+    float m0 = 0.0f;
+    float m1 = 0.0f;
+    float m2 = 0.0f;
+    float m3 = 0.0f;
+    if (p.has_combine != 0u) {
+        const ulong k_base = ulong(row) * ulong(p.top_k);
+        bool bad_e = false;
+        for (uint k = 0; k < p.top_k; ++k) {
+            float wk = t1_to_f32(W_ROUTE[k_base + k]);
+            if (p.has_down_scale != 0u) {
+                const uint e = IDX[k_base + k];
+                if (e >= p.num_experts) {
+                    bad_e = true;
+                } else {
+                    wk *= DOWN_SCALE[e];
+                }
+            }
+            const ulong d_base = (k_base + ulong(k)) * ulong(p.n);
+            if (i0 < p.n) m0 += wk * t1_to_f32(Y2[d_base + i0]);
+            if (i1 < p.n) m1 += wk * t1_to_f32(Y2[d_base + i1]);
+            if (i2 < p.n) m2 += wk * t1_to_f32(Y2[d_base + i2]);
+            if (i3 < p.n) m3 += wk * t1_to_f32(Y2[d_base + i3]);
+        }
+        if (bad_e) {
+            const T qnan = t1_norm_store_exact<T>(as_type<float>(0x7fc00000u));
+            if (i0 < p.n) OUT[base + i0] = qnan;
+            if (i1 < p.n) OUT[base + i1] = qnan;
+            if (i2 < p.n) OUT[base + i2] = qnan;
+            if (i3 < p.n) OUT[base + i3] = qnan;
+            if (p.has_next != 0u) {
+                const ulong h_base = ulong(p.rows) * ulong(p.n) + base;
+                if (i0 < p.n) OUT[h_base + i0] = qnan;
+                if (i1 < p.n) OUT[h_base + i1] = qnan;
+                if (i2 < p.n) OUT[h_base + i2] = qnan;
+                if (i3 < p.n) OUT[h_base + i3] = qnan;
+            }
+            return;
+        }
+        m0 = (i0 < p.n) ? t1_to_f32(t1_norm_store_exact<T>(m0)) : 0.0f;
+        m1 = (i1 < p.n) ? t1_to_f32(t1_norm_store_exact<T>(m1)) : 0.0f;
+        m2 = (i2 < p.n) ? t1_to_f32(t1_norm_store_exact<T>(m2)) : 0.0f;
+        m3 = (i3 < p.n) ? t1_to_f32(t1_norm_store_exact<T>(m3)) : 0.0f;
+    }
+
     float v0 = (i0 < p.n) ? t1_to_f32(YD1[base + i0]) : 0.0f;
     float v1 = (i1 < p.n) ? t1_to_f32(YD1[base + i1]) : 0.0f;
     float v2 = (i2 < p.n) ? t1_to_f32(YD1[base + i2]) : 0.0f;
     float v3 = (i3 < p.n) ? t1_to_f32(YD1[base + i3]) : 0.0f;
     const float sq1 = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
-    const float r1 = rsqrt(t1_norm_tg_sum(sq1, partial, lane, sg) / float(p.n) + p.eps1);
-
-    if (i0 < p.n) v0 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v0 * r1) * t1_to_f32(W1[i0]))) + t1_to_f32(Y2[base + i0])));
-    if (i1 < p.n) v1 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v1 * r1) * t1_to_f32(W1[i1]))) + t1_to_f32(Y2[base + i1])));
-    if (i2 < p.n) v2 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v2 * r1) * t1_to_f32(W1[i2]))) + t1_to_f32(Y2[base + i2])));
-    if (i3 < p.n) v3 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v3 * r1) * t1_to_f32(W1[i3]))) + t1_to_f32(Y2[base + i3])));
+    if (p.has_combine != 0u) {
+        const float sq_m = m0 * m0 + m1 * m1 + m2 * m2 + m3 * m3;
+        const float2 sums = t1_norm_tg_sum2(sq1, sq_m, partial, lane, sg);
+        const float r1 = rsqrt(sums.x / float(p.n) + p.eps1);
+        const float r_m = rsqrt(sums.y / float(p.n) + p.eps_y2);
+        if (i0 < p.n) {
+            const float y1 = t1_to_f32(t1_norm_store_exact<T>((v0 * r1) * t1_to_f32(W1[i0])));
+            const float y2 = t1_to_f32(t1_norm_store_exact<T>((m0 * r_m) * t1_to_f32(W_NORM2[i0])));
+            v0 = t1_to_f32(t1_norm_store_exact<T>(y1 + y2));
+        }
+        if (i1 < p.n) {
+            const float y1 = t1_to_f32(t1_norm_store_exact<T>((v1 * r1) * t1_to_f32(W1[i1])));
+            const float y2 = t1_to_f32(t1_norm_store_exact<T>((m1 * r_m) * t1_to_f32(W_NORM2[i1])));
+            v1 = t1_to_f32(t1_norm_store_exact<T>(y1 + y2));
+        }
+        if (i2 < p.n) {
+            const float y1 = t1_to_f32(t1_norm_store_exact<T>((v2 * r1) * t1_to_f32(W1[i2])));
+            const float y2 = t1_to_f32(t1_norm_store_exact<T>((m2 * r_m) * t1_to_f32(W_NORM2[i2])));
+            v2 = t1_to_f32(t1_norm_store_exact<T>(y1 + y2));
+        }
+        if (i3 < p.n) {
+            const float y1 = t1_to_f32(t1_norm_store_exact<T>((v3 * r1) * t1_to_f32(W1[i3])));
+            const float y2 = t1_to_f32(t1_norm_store_exact<T>((m3 * r_m) * t1_to_f32(W_NORM2[i3])));
+            v3 = t1_to_f32(t1_norm_store_exact<T>(y1 + y2));
+        }
+    } else {
+        const float r1 = rsqrt(t1_norm_tg_sum(sq1, partial, lane, sg) / float(p.n) + p.eps1);
+        if (i0 < p.n) v0 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v0 * r1) * t1_to_f32(W1[i0]))) + t1_to_f32(Y2[base + i0])));
+        if (i1 < p.n) v1 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v1 * r1) * t1_to_f32(W1[i1]))) + t1_to_f32(Y2[base + i1])));
+        if (i2 < p.n) v2 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v2 * r1) * t1_to_f32(W1[i2]))) + t1_to_f32(Y2[base + i2])));
+        if (i3 < p.n) v3 = t1_to_f32(t1_norm_store_exact<T>(t1_to_f32(t1_norm_store_exact<T>((v3 * r1) * t1_to_f32(W1[i3]))) + t1_to_f32(Y2[base + i3])));
+    }
     const float sq2 = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
     const float r2 = rsqrt(t1_norm_tg_sum(sq2, partial, lane, sg) / float(p.n) + p.eps2);
 
@@ -449,7 +546,8 @@ template <typename T, typename WT>
     template [[host_name("t1_gemma4_post_ffn_norms_" #DTAG "_" #WTAG)]]                            \
     [[kernel]] void t1_gemma4_post_ffn_norms<DTYPE, WTYPE>(                                        \
         device const DTYPE*, device const WTYPE*, device const DTYPE*, device const WTYPE*,        \
-        device const DTYPE*, device const float*, device const WTYPE*, device DTYPE*,              \
+        device const DTYPE*, device const float*, device const WTYPE*, device const DTYPE*,        \
+        device const uint*, device const WTYPE*, device const float*, device DTYPE*,               \
         constant T1Gemma4PostFfnParams&, uint, uint, uint, uint);                                  \
     template [[host_name("t1_mla_kv_prep_" #DTAG "_" #WTAG)]]                                      \
     [[kernel]] void t1_mla_kv_prep<DTYPE, WTYPE>(                                                  \

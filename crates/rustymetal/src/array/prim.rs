@@ -228,10 +228,19 @@ pub(crate) enum Prim {
     /// inputs `[yo, w_post_attn, x, w_ffn, w_pre_ffw2, router_scale]`, packed output
     /// `[r_in (F32) | u | h_mlp | h2]` (`msl/fast/norm_t1.metal`).
     FastGemma4PostAttnNorms { eps1_bits: u32, eps2_bits: u32 },
-    /// Tier T1 fused Gemma 4 closing MoE FFN norm chain (`ExecMode::Fast`, `rows <= 16, D <= 4096`):
-    /// inputs `[yd1, w1, y2, w2, u]` (+ optional `scale F32 [1]`, + optional `w_next [D]`),
+    /// Tier T1 fused Gemma 4 closing MoE FFN norm chain (`ExecMode::Fast`, `rows <= 4096, D <= 4096`):
+    /// inputs `[yd1, w1, y2_or_dexp, w2, u]` (plus optional `scale F32 [1]`, optional `w_next [D]`,
+    /// and when `has_combine`, `[w_route, idx, w_norm2]` plus optional `down_scale F32 [E]`),
     /// output `[rows, D]` (`!has_next`) or `[2, rows, D]` (`has_next`) (`msl/fast/norm_t1.metal`).
-    FastGemma4PostFfnNorms { eps1_bits: u32, eps2_bits: u32, eps3_bits: u32, has_scale: bool, has_next: bool },
+    FastGemma4PostFfnNorms {
+        eps1_bits: u32,
+        eps2_bits: u32,
+        eps3_bits: u32,
+        eps_y2_bits: u32,
+        has_scale: bool,
+        has_next: bool,
+        has_combine: bool,
+    },
     /// Tier T1 split-K decode attention of one query row with the pre-`o_proj` gate folded into the reduce
     /// (`ExecMode::Fast`): inputs `[q, k, v, gate [B, 1, H * D]]` as `FastFlashAttention` plus the gate; output
     /// `[B, 1, H * D]` = `R(R(o) * R(sigmoid(gate)))`. Built only by `Array::try_fast_flash_decode_gated`.

@@ -216,7 +216,7 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::FastAddRmsNorm { .. } => [43, 0],
         Prim::FastMoeRouteV3TopK { .. } => [44, 0],
         Prim::FastMoeCombineSigmoid { has_sh, has_res, .. } => [45, (u8::from(has_sh) << 1) | u8::from(has_res)],
-        Prim::FastGemma4PostFfnNorms { .. } => [46, 0],
+        Prim::FastGemma4PostFfnNorms { has_combine, .. } => [46, u8::from(has_combine)],
         Prim::FastMoeRouteSoftmax { .. } => [47, 0],
         Prim::FastGgufMatmulAdd(fmt) => [48, fmt as u8],
         Prim::FastMlaKvPrep { .. } => [49, 0],

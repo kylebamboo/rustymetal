@@ -7,6 +7,12 @@ use kernels::metal::{Error, Result};
 /// Most rows (`B * T`) a fused norm pair takes; more rows (prefill) keep the separate ops.
 pub(crate) const FAST_NORM_PAIR_MAX_ROWS: usize = 16;
 
+/// Most rows (`B * T`) the Gemma 4 fused norm kernels take (`try_fast_gemma4_post_attn_norms`,
+/// `try_fast_moe_combine_rms_norm`, `try_fast_gemma4_post_ffn_norms`, and
+/// `try_fast_gemma4_combine_post_ffn_norms`): covers decode (`T = 1`) and `pp512` prefill chunks
+/// up to 4096 rows without changing `FAST_NORM_PAIR_MAX_ROWS` (16) for other architectures.
+pub(crate) const FAST_GEMMA4_NORM_MAX_ROWS: usize = 4096;
+
 /// Top-level execution precision tier (`--exact` / `--t2` vs default fast production inference).
 ///
 /// - [`ExecMode::Fast`] (Tier T1): uses Apple Silicon hardware matrix units (`simdgroup_matrix`
@@ -320,9 +326,9 @@ impl Array {
         crate::moe::fast_dispatch::try_fast_moe_combine_sigmoid_add(self, logits, idx, sh, res, norm, scale)
     }
 
-    /// Tier T1 fused MoE per-expert down-scale + route-weighted combine + post-FFN RMSNorm for decode rows
+    /// Tier T1 fused MoE per-expert down-scale + route-weighted combine + post-FFN RMSNorm
     /// (`ExecMode::Fast`, `msl/fast/norm_t1.metal` `t1_moe_combine_rms_norm`): `self` is `d_exp [rows, top_k, d]`;
-    /// returns `[rows, d]` for `rows <= FAST_NORM_PAIR_MAX_ROWS` (16), `top_k <= 16`, `d <= 4096` on a 1024-thread
+    /// returns `[rows, d]` for `rows <= FAST_GEMMA4_NORM_MAX_ROWS` (4096), `top_k <= 16`, `d <= 4096` on a 1024-thread
     /// GPU pipeline, or composes the exact unfused ops otherwise.
     pub fn try_fast_moe_combine_rms_norm(
         &self,
@@ -365,7 +371,7 @@ impl Array {
             )));
         }
         if self.device() != crate::Device::Gpu
-            || rows > FAST_NORM_PAIR_MAX_ROWS
+            || rows > FAST_GEMMA4_NORM_MAX_ROWS
             || top_k > 16
             || d > 4096
             || !crate::eval::fast_norm::fast_fusion_caps().1
@@ -402,8 +408,8 @@ impl Array {
     }
 
     /// Tier T1 fused Gemma 4 post-attention residual norm + 3 shared-`u` pre-norms (`h_mlp`, `h2`, `r_in`)
-    /// for decode rows (`ExecMode::Fast`, `msl/fast/norm_t1.metal` `t1_gemma4_post_attn_norms`): `self` is
-    /// `yo [.., d]`; returns `(u, h_mlp, h2, r_in)` for `rows <= FAST_NORM_PAIR_MAX_ROWS` (16), `d <= 4096`
+    /// (`ExecMode::Fast`, `msl/fast/norm_t1.metal` `t1_gemma4_post_attn_norms`): `self` is
+    /// `yo [.., d]`; returns `(u, h_mlp, h2, r_in)` for `rows <= FAST_GEMMA4_NORM_MAX_ROWS` (4096), `d <= 4096`
     /// on a 1024-thread GPU pipeline, or composes the exact unfused ops otherwise.
     #[allow(clippy::too_many_arguments)]
     pub fn try_fast_gemma4_post_attn_norms(
@@ -447,7 +453,7 @@ impl Array {
             )));
         }
         if self.device() != crate::Device::Gpu
-            || rows > FAST_NORM_PAIR_MAX_ROWS
+            || rows > FAST_GEMMA4_NORM_MAX_ROWS
             || d > 4096
             || !crate::eval::fast_norm::fast_fusion_caps().1
         {
