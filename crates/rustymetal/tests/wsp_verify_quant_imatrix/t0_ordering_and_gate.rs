@@ -217,14 +217,16 @@ fn verify_quant_cli_t0_nonassociative_ordering_and_default_18db_gate() {
     //
     // In true ascending `(gguf_name, expert, col)` order:
     //   - `blk.0.ffn_down.weight` col 1:       h = 1.0,   sig = 1.0, err = 2^-7
-    //   - `blk.0.ffn_down.weight` cols 2..=33: h = 2^-53, sig = 1.0, err = 2^-5 (32 cols)
+    //   - `blk.0.ffn_down.weight` cols 2..=17: h = 2^-53, sig = 1.0, err = 2^-5 (16 cols)
+    //   - `blk.0.ffn_down.weight` cols 18..=33: h = 2^-52, sig = 1.0, err = 2^-5 (16 cols)
     //   - `blk.1.ffn_down_exps.weight` exp 0 col 1:      h = 1.0,   sig = 1.0, err = 2^-7
     //   - `blk.1.ffn_down_exps.weight` exps 1..=16 col 1: h = 2^-52, sig = 1.0, err = 2^-5 (16 exps)
     //
-    // Ascending `num = 2.0` exactly (every tiny term is <= 0.5 ULP of the running sum),
-    // while `den = 2^-6 + 64 * 2^-58` is order-invariant. Dropping ANY sort key (whole sort,
-    // tensor name, expert, or column) increases `num` by >= 8 ULPs and changes `act_edit_snr_db`
-    // bit-patterns strictly!
+    // In production ascending order, cols `18..=33` (`2^-52`) contribute after the first `1.0`
+    // (`num = 2.0 + 8 * 2^-51`), whereas dropping the leading `gguf_name` key sorts stably by
+    // `(expert, col)` putting both `1.0` terms first so `cols 18..=33` absorb into `2.0`
+    // (`num = 2.0`). Dropping `expert`, dropping `col`, or skipping the sort all produce distinct
+    // `act_edit_snr_db` bits as well!
     // -------------------------------------------------------------------------
     let w0_base = vec![0.0_f32; d_model * d_ff];
     let mut w0_new = vec![0.0_f32; d_model * d_ff];
@@ -293,7 +295,8 @@ fn verify_quant_cli_t0_nonassociative_ordering_and_default_18db_gate() {
     let w_2m52_f32 = f32::from_bits((127 - 52) << 23); // 2^-52
     let mut sum2_b0 = vec![0.0_f32; d_ff];
     sum2_b0[1] = 1.0;
-    sum2_b0[2..=33].fill(w_2m53_f32);
+    sum2_b0[2..=17].fill(w_2m53_f32);
+    sum2_b0[18..=33].fill(w_2m52_f32);
     let mut sum2_b1 = vec![0.0_f32; n_exp * d_ff];
     sum2_b1[1] = 1.0;
     for e in 1..n_exp {
@@ -348,50 +351,72 @@ fn verify_quant_cli_t0_nonassociative_ordering_and_default_18db_gate() {
     assert_eq!(doc_ord.get("passed"), Some(&Json::Bool(true)));
     assert_eq!(doc_ord.get("min_act_snr_db").and_then(Json::as_f64), Some(18.0));
 
-    let a0 = (1.0_f64, 1.0_f64, 2.0_f64.powi(-7));
-    let a_tiny = vec![(f64::from(w_2m53_f32), 1.0_f64, 2.0_f64.powi(-5)); 32];
-    let b0 = (1.0_f64, 1.0_f64, 2.0_f64.powi(-7));
-    let b_tiny = vec![(f64::from(w_2m52_f32), 1.0_f64, 2.0_f64.powi(-5)); 16];
+    // Build the exact JSON-order key/term list and derive production + reduced-comparator orders
+    // via Rust's actual stable `sort_by` (matching `examples/wsp/verify_quant.rs:231-235`).
+    type KeyTerm = (&'static str, usize, usize, (f64, f64, f64));
+    type KeyCmp = fn(&KeyTerm, &KeyTerm) -> std::cmp::Ordering;
+    let err_lg = 2.0_f64.powi(-7);
+    let err_sm = 2.0_f64.powi(-5);
+    let mut json_items: Vec<KeyTerm> = Vec::with_capacity(50);
+    for e in (0..n_exp).rev() {
+        let term = if e == 0 {
+            (1.0_f64, 1.0_f64, err_lg)
+        } else {
+            (f64::from(w_2m52_f32), 1.0_f64, err_sm)
+        };
+        json_items.push(("blk.1.ffn_down_exps.weight", e, 1, term));
+    }
+    for col in (1..=33).rev() {
+        let term = if col == 1 {
+            (1.0_f64, 1.0_f64, err_lg)
+        } else if col <= 17 {
+            (f64::from(w_2m53_f32), 1.0_f64, err_sm)
+        } else {
+            (f64::from(w_2m52_f32), 1.0_f64, err_sm)
+        };
+        json_items.push(("blk.0.ffn_down.weight", 0, col, term));
+    }
 
-    let mut seq_asc = vec![a0];
-    seq_asc.extend_from_slice(&a_tiny);
-    seq_asc.push(b0);
-    seq_asc.extend_from_slice(&b_tiny);
+    let eval_with = |mut items: Vec<KeyTerm>, cmp: Option<KeyCmp>| {
+        if let Some(f) = cmp {
+            items.sort_by(f);
+        }
+        let terms: Vec<(f64, f64, f64)> = items.into_iter().map(|x| x.3).collect();
+        independent_pooled_snr_t0(&terms)
+    };
 
-    let mut seq_json = b_tiny.clone();
-    seq_json.push(b0);
-    seq_json.extend_from_slice(&a_tiny);
-    seq_json.push(a0);
-
-    let mut seq_no_name = vec![b0];
-    seq_no_name.extend_from_slice(&b_tiny);
-    seq_no_name.push(a0);
-    seq_no_name.extend_from_slice(&a_tiny);
-
-    let mut seq_no_exp = vec![a0];
-    seq_no_exp.extend_from_slice(&a_tiny);
-    seq_no_exp.extend_from_slice(&b_tiny);
-    seq_no_exp.push(b0);
-
-    let mut seq_no_col = a_tiny.clone();
-    seq_no_col.push(a0);
-    seq_no_col.push(b0);
-    seq_no_col.extend_from_slice(&b_tiny);
-
-    let want_asc_snr = independent_pooled_snr_t0(&seq_asc);
+    let want_asc_snr = eval_with(
+        json_items.clone(),
+        Some(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))),
+    );
     let got_ord_snr = doc_ord.get("act_edit_snr_db").and_then(Json::as_f64).unwrap();
+    assert_eq!(want_asc_snr.to_bits(), 0x4035_1275_202e_6d5b);
     assert_eq!(
         got_ord_snr.to_bits(),
         want_asc_snr.to_bits(),
         "CLI pooled SNR must match independent ascending T0 f64 oracle bit-exact"
     );
-    for (label, bad_seq) in [
-        ("unsorted_json", seq_json),
-        ("missing_tensor_name_sort", seq_no_name),
-        ("missing_expert_sort", seq_no_exp),
-        ("missing_col_sort", seq_no_col),
+
+    let snr_raw_json = eval_with(json_items.clone(), None);
+    let snr_no_name = eval_with(
+        json_items.clone(),
+        Some(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2))),
+    );
+    let snr_no_exp = eval_with(
+        json_items.clone(),
+        Some(|a, b| a.0.cmp(b.0).then_with(|| a.2.cmp(&b.2))),
+    );
+    let snr_no_col = eval_with(
+        json_items,
+        Some(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1))),
+    );
+    for (label, bad_snr, want_bad_bits) in [
+        ("unsorted_json", snr_raw_json, 0x4035_1275_202e_6d5c_u64),
+        ("name_omitted_(expert,col)", snr_no_name, 0x4035_1275_202e_6d58_u64),
+        ("expert_omitted_(name,col)", snr_no_exp, 0x4035_1275_202e_6d5c_u64),
+        ("col_omitted_(name,expert)", snr_no_col, 0x4035_1275_202e_6d5c_u64),
     ] {
-        let bad_snr = independent_pooled_snr_t0(&bad_seq);
+        assert_eq!(bad_snr.to_bits(), want_bad_bits, "{label}: unexpected oracle bits");
         assert_ne!(
             want_asc_snr.to_bits(),
             bad_snr.to_bits(),
