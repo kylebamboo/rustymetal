@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// Maximum head dimension `D` accepted by `rel_sink_scores`'s `qs[8][256]` threadgroup cache.
 pub const REL_SINK_ATTN_MAX_D: usize = 256;
 /// Query-row tile size for [`unfused_rel_sink_attention`] (reverse-mode VJP graph).
-const VJP_Q_TILE: usize = 128;
+pub(super) const VJP_Q_TILE: usize = 128;
 /// Threads per 32-lane single-simdgroup `rel_sink_pv` threadgroup (`RX_SIMD`).
 const REL_PV_SIMD: usize = 32;
 /// Minimum total threadgroups targeted by `rel_sink_scores` (`M3 Ultra` 80-core occupancy).
@@ -454,7 +454,7 @@ pub(crate) fn run_cpu(
 /// training memory and compute stay `O(Tq * W_swa)` on SWA layers while preserving exact 256-lane
 /// zero-sink softmax tree lanes (`0-ULP`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn unfused_rel_sink_attention(
+pub fn unfused_rel_sink_attention(
     q: &Array,
     k_store: &Array,
     v_store: &Array,

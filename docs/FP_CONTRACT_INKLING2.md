@@ -104,7 +104,10 @@ activation dtype (`f32` for quantised-embedding GGUF files or `--f32-residual`; 
        finite non-overflowing evicted K/V), round each visible probability `p_l = R_dt(exp(s_l - m) / sum)`
        to `dt`, and accumulate `dot_chain(l = 0..n_vis-1, p_l, V[b_s, h_kv, w_0 + l, dd])` stored once in
        `dt` (`0.0` when `n_vis == 0`). Reverse-mode autodiff (`grad.rs`) differentiates through the
-       256-aligned SWA-windowed defining graph `unfused_rel_sink_attention`.
+       256-aligned SWA-windowed defining graph `unfused_rel_sink_attention` one 128-row query tile
+       at a time via `rel_sink_attention_vjp` ([FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md) §7);
+       all four cotangents (`dQ`, `dK`, `dV`, `d_rel_table`) are 0-ULP bit-identical (`to_bits()`)
+       to `vjp(unfused_rel_sink_attention)` on GPU and CPU.
    - Output gate and post-attention shortconv:
      - `gated = attn_ctx * R_dt(sigmoid_f32(f32(linear(attn_gate, inp_q))))`.
      - `attn_out = convolve(linear(attn_output, gated), attn_post_conv, None)`.

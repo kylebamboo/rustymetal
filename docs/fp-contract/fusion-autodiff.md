@@ -49,7 +49,12 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
   in reverse topological order of the forward graph (a deterministic DFS from the outputs), then in input
   order. The same program gives the same gradient bits on every run and on either stream.
 - **Rules:**
-  - fused attention is differentiated through its defining graph;
+  - fused attention is differentiated through its defining graph (`Prim::Attention` via 256-row chunks,
+    `Prim::RelSinkAttention` via 128-row tiles at 0-ULP vs `vjp(unfused_rel_sink_attention)`:
+    [FP_CONTRACT_GRAD_CHECKPOINT.md](../FP_CONTRACT_GRAD_CHECKPOINT.md) §2 & §7);
+  - `Prim::GatherLast` VJP is `active`-gated on its data input, handles empty tensors without
+    scattering, and fails closed (`Error::Unsupported`) when the `[g.size(), n]` scatter scratch
+    would exceed `512 MiB` or `2^32 - 1` elements;
   - SwiGLU has an explicit derivative in f32, rounded once to each input's dtype: with `x = f32(gate)`,
     `e = exp(x · -1)`, `d = 1 + e`, `s = 1 / d`: `d_up = g · (x / d)` and
     `d_gate = ((g · f32(up)) · s) · (1 + x · (1 − s))`. It is finite for every finite x. Differentiating
