@@ -929,3 +929,32 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   For offloaded rows, a submitted step retains the submitted damping factors and saves cache hits
   before overlay changes invalidate them. Finishing the step uses those values. It skips
   inserting the step’s fetched rows if the overlay version changed since submission.
+
+### 12.5 Post-Edit Quantisation Verification: Float GGUF References & Activation-Weighted Pooled SNR (`wsp::verify_quant`)
+
+- **Float GGUF reference columns (`read_float_gguf_column_streaming`):** `--base-float-gguf` and
+  `--edited-float-gguf` accept only float GGUF reference tensors (`GgmlType::{F32, F16, BF16}`,
+  verified via `info.ty.dtype().is_some()`), refusing quantised reference tensors fail-closed with
+  `Error::Unsupported`. Each touched scalar element is streamed directly and widened to `f64` via
+  `f64::from(dt.load(raw))`.
+- **T0 `f64` activation-weighted pooled Edit-Delta SNR (`act_edit_snr_db`, `--imatrix` / `--min-act-snr-db`):**
+  All arithmetic uses plain IEEE-754 `f64` (`+ - * /`, owned `reference::rope::ln_f64`, zero FMA)
+  and **never** reuses `Imatrix::quant_weights()`'s `f32` `1.0` zero-count sentinel:
+  1. Per-column weight `h` for edited `(gguf_name, expert = m, col = j)` with tensor input width `K`:
+     - GGUF imatrix (`counts[m] > 0`): `h = f64::from(in_sum2[m * K + j]) / (counts[m] as f64)`.
+     - Legacy `.dat` imatrix (`ncall > 0`): `h = f64::from(stored[m * K + j]) / (ncall as f64)`.
+     - Refuses missing entries, out-of-bounds `(expert, col)` or width mismatch, `count <= 0` /
+       `ncall <= 0`, and negative or non-finite `h` fail-closed (`Error::InvalidArgument`).
+  2. Accumulate across all edited columns in strictly ascending `(gguf_name, expert, col)` order,
+     using each column's existing T0 `f64` edit-delta powers `sig = true_delta_sq` and
+     `err = delta_err_sq`:
+     - If `h == 0.0`, add `+0.0` (drops the column cleanly).
+     - Otherwise `num += h * sig`, `den += h * err`, `weight_sum += h`.
+  3. Refuse `weight_sum == 0.0` (every edited column has `h == 0.0`).
+  4. `act_edit_snr_db = power_ratio_to_db_t0(num, den)` (`10.0 * (ln_f64(num / max(den, 1e-30)) / LN_10)`).
+     Refuse `!act_edit_snr_db.is_finite()` (`Error::InvalidArgument`).
+  5. **Gate & JSON:** Existing unweighted gates (`median_snr_delta_db >= 15.0`,
+     `p05_snr_delta_db >= 10.0`, `median_delta_cosine >= 0.97`) remain untouched. With `--imatrix`,
+     `passed = unweighted_passed && !(act_edit_snr_db < min_act_snr_db)` (`min_act_snr_db` defaults
+     to `18.0`; exact `18.0` passes). Without `--imatrix`, `act_edit_snr_db` and `min_act_snr_db`
+     serialize as `null` and the activation-weighted gate is disabled.

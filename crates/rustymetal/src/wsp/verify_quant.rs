@@ -74,6 +74,138 @@ pub struct ColumnQuantAudit {
     pub delta_cosine: f64,
 }
 
+/// Per-column quantisation-survival audit together with raw T0 `f64` edit-delta signal and error
+/// powers (`true_delta_sq = ||dw||_2^2`, `delta_err_sq = ||dq - dw||_2^2`) for pooled
+/// activation-weighted SNR (`act_edit_snr_db`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColumnQuantPowerAudit {
+    pub audit: ColumnQuantAudit,
+    pub true_delta_sq: f64,
+    pub delta_err_sq: f64,
+}
+
+/// Default minimum activation-weighted pooled Edit-Delta SNR (dB) when `--imatrix` is supplied.
+pub const DEFAULT_MIN_ACT_SNR_DB: f64 = 18.0;
+
+/// Compute T0 `f64` per-column imatrix importance weight `h = in_sum2[m * K + col] / count`
+/// (GGUF) or `stored[m * K + col] / ncall` (legacy `.dat`), strictly without `quant_weights`'s
+/// `f32` `1.0` zero-count sentinel (`docs/FP_CONTRACT_WSP.md` §12.5).
+pub fn imatrix_column_weight_t0(
+    is_gguf: bool,
+    in_sum2: &[f32],
+    counts: &[i64],
+    name: &str,
+    expert: usize,
+    col: usize,
+    expected_cols: usize,
+) -> Result<f64> {
+    let oob = || {
+        Error::InvalidArgument(format!(
+            "verify-quant: imatrix entry {name} (expert={expert}, col={col}) out of bounds"
+        ))
+    };
+    let non_pos = |c: i64| {
+        Error::InvalidArgument(format!(
+            "verify-quant: imatrix entry {name} matrix {expert} has non-positive count {c}"
+        ))
+    };
+    let bad_w = || {
+        Error::InvalidArgument(format!(
+            "verify-quant: imatrix entry {name} matrix {expert} col {col} has invalid weight"
+        ))
+    };
+    let (raw, count) = if is_gguf {
+        let n_mat = counts.len();
+        if n_mat == 0 || expected_cols == 0 || !in_sum2.len().is_multiple_of(n_mat) {
+            return Err(oob());
+        }
+        let k_im = in_sum2.len() / n_mat;
+        if k_im != expected_cols || expert >= n_mat || col >= k_im {
+            return Err(oob());
+        }
+        let c = counts[expert];
+        if c <= 0 {
+            return Err(non_pos(c));
+        }
+        (f64::from(in_sum2[expert * k_im + col]), c)
+    } else {
+        if counts.is_empty()
+            || expected_cols == 0
+            || col >= expected_cols
+            || !in_sum2.len().is_multiple_of(expected_cols)
+        {
+            return Err(oob());
+        }
+        let Some(idx) = expert
+            .checked_mul(expected_cols)
+            .and_then(|base| base.checked_add(col))
+            .filter(|&i| i < in_sum2.len())
+        else {
+            return Err(oob());
+        };
+        let ncall = counts[0];
+        if ncall <= 0 {
+            return Err(non_pos(ncall));
+        }
+        (f64::from(in_sum2[idx]), ncall)
+    };
+    let h = raw / (count as f64);
+    if !h.is_finite() || h < 0.0 {
+        return Err(bad_w());
+    }
+    Ok(if h == 0.0 { 0.0 } else { h })
+}
+
+/// T0 `f64` streaming accumulator for pooled activation-weighted Edit-Delta SNR (`act_edit_snr_db`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ActEditSnrAccum {
+    num: f64,
+    den: f64,
+    weight_sum: f64,
+}
+
+impl ActEditSnrAccum {
+    pub const fn new() -> Self {
+        Self { num: 0.0, den: 0.0, weight_sum: 0.0 }
+    }
+
+    /// Accumulate one edited column in ascending `(gguf_name, expert, col)` order.
+    /// `h == 0.0` adds `+0.0` (drops the column cleanly).
+    pub fn push(&mut self, h: f64, true_delta_sq: f64, delta_err_sq: f64) -> Result<()> {
+        if !h.is_finite() || h < 0.0 {
+            return Err(Error::InvalidArgument(
+                "verify-quant: activation-weighted SNR received invalid weight".into(),
+            ));
+        }
+        if h == 0.0 {
+            self.num += 0.0;
+            self.den += 0.0;
+            return Ok(());
+        }
+        self.weight_sum += h;
+        self.num += h * true_delta_sq;
+        self.den += h * delta_err_sq;
+        Ok(())
+    }
+
+    /// Finalize pooled `act_edit_snr_db = power_ratio_to_db_t0(num, den)`.
+    pub fn finish_t0(&self) -> Result<f64> {
+        if self.weight_sum == 0.0 {
+            return Err(Error::InvalidArgument(
+                "verify-quant: activation-weighted SNR has zero weight on every edited column"
+                    .into(),
+            ));
+        }
+        let snr = power_ratio_to_db_t0(self.num, self.den);
+        if !snr.is_finite() {
+            return Err(Error::InvalidArgument(
+                "verify-quant: non-finite activation-weighted SNR".into(),
+            ));
+        }
+        Ok(snr)
+    }
+}
+
 /// Aggregate summary over one or more edited columns (sorted ascending via `total_cmp`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuantAuditSummary {
@@ -86,14 +218,15 @@ pub struct QuantAuditSummary {
     pub outlier_flagged: bool,
 }
 
-/// Compute T0 `f64` whole-column SNR, Edit-Delta SNR (`SNR_delta`), and delta cosine retention
-/// between BF16 reference columns `(w_base, w_new)` and quantised columns `(q_base, q_new)`.
-pub fn verify_column_edit_snr_t0(
+/// Compute T0 `f64` whole-column SNR, Edit-Delta SNR (`SNR_delta`), delta cosine retention, and
+/// raw edit-delta signal/error powers between reference columns `(w_base, w_new)` and quantised
+/// columns `(q_base, q_new)`.
+pub fn verify_column_edit_snr_with_power_t0(
     w_base_col: &[f64],
     w_new_col: &[f64],
     q_base_col: &[f64],
     q_new_col: &[f64],
-) -> Result<ColumnQuantAudit> {
+) -> Result<ColumnQuantPowerAudit> {
     let n = w_base_col.len();
     if n == 0 || w_new_col.len() != n || q_base_col.len() != n || q_new_col.len() != n {
         return Err(Error::InvalidArgument(format!(
@@ -128,11 +261,27 @@ pub fn verify_column_edit_snr_t0(
     let edit_delta_snr_db = power_ratio_to_db_t0(true_delta_sq, delta_err_sq);
     let prod = sqrt_f64(true_delta_sq) * sqrt_f64(q_delta_sq);
     let denom = if prod > 1e-30 { prod } else { 1e-30 };
-    Ok(ColumnQuantAudit {
-        whole_col_snr_db,
-        edit_delta_snr_db,
-        delta_cosine: delta_dot / denom,
+    Ok(ColumnQuantPowerAudit {
+        audit: ColumnQuantAudit {
+            whole_col_snr_db,
+            edit_delta_snr_db,
+            delta_cosine: delta_dot / denom,
+        },
+        true_delta_sq,
+        delta_err_sq,
     })
+}
+
+/// Compute T0 `f64` whole-column SNR, Edit-Delta SNR (`SNR_delta`), and delta cosine retention
+/// between BF16 reference columns `(w_base, w_new)` and quantised columns `(q_base, q_new)`.
+pub fn verify_column_edit_snr_t0(
+    w_base_col: &[f64],
+    w_new_col: &[f64],
+    q_base_col: &[f64],
+    q_new_col: &[f64],
+) -> Result<ColumnQuantAudit> {
+    verify_column_edit_snr_with_power_t0(w_base_col, w_new_col, q_base_col, q_new_col)
+        .map(|p| p.audit)
 }
 
 fn sorted_median(sorted: &[f64]) -> f64 {
@@ -274,6 +423,30 @@ pub fn dequantize_gguf_column_3d_t0(
         out.push(f64::from(val));
     }
     Ok(out)
+}
+
+/// Stream-read a single column `(expert, col)` from a **float-only** (`F32`/`F16`/`BF16`)
+/// reference `.gguf` file on disk, refusing quantised tensor types fail-closed.
+pub fn read_float_gguf_column_streaming(
+    gguf_path: &Path,
+    gguf: &Gguf,
+    tensor_name: &str,
+    expert: usize,
+    col: usize,
+) -> Result<Vec<f64>> {
+    let info = gguf.info(tensor_name).ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "tensor {tensor_name:?} not found in {}",
+            gguf_path.display()
+        ))
+    })?;
+    if info.ty.dtype().is_none() {
+        return Err(Error::Unsupported(format!(
+            "verify-quant: float reference GGUF tensor {tensor_name:?} has non-float type {:?}",
+            info.ty
+        )));
+    }
+    read_gguf_column_streaming(gguf_path, gguf, tensor_name, expert, col)
 }
 
 /// Stream-read a single column `(expert, col)` directly from a `.gguf` file on disk without
