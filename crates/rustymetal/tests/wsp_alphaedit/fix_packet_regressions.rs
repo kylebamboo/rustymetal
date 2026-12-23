@@ -3,13 +3,20 @@ use crate::{bin, write_dense_bf16, write_moe_bf16};
 use rustymetal::gguf::{GgmlType, Gguf, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::json::{self, Json};
-use rustymetal::nn::LlamaModel;
+use rustymetal::moe::Experts;
+use rustymetal::nn::{FeedForward, LlamaModel};
 use rustymetal::ple::PleTable;
-use rustymetal::ple_store::{PleTensorDescriptor, descriptor_from_gguf};
+use rustymetal::ple_store::{
+    PleTensorDescriptor, RowKey, StreamedPleStore, descriptor_from_gguf,
+};
 use rustymetal::qwen4::PleConfig;
 use rustymetal::steer::MlpActivationKind;
-use rustymetal::wsp::{EditOp, WeightEditSession, decode_f64_hex};
+use rustymetal::wsp::{
+    EditOp, ExpertTarget, WeightEditSession, decode_f64_hex,
+    set_write_slice_post_submit_fail_for_test,
+};
 use rustymetal::{Device, Dtype};
+use std::collections::BTreeMap;
 use std::process::Command;
 
 #[test]
@@ -215,6 +222,7 @@ fn cli_fix_packet_refusals_kv_axioms_unlearn_implant_and_slice3_flags() {
             "--forget-spans", spans_path.to_str().unwrap(),
             "--retain-spans", spans_path.to_str().unwrap(),
             "--load-cov", cov_l0_only.to_str().unwrap(),
+            "--retain-corpus", corpus_path.to_str().unwrap(),
             "--layer-range", "1..2", "--target", "moe", "--top-experts", "4", "--cpu",
         ])
         .output()
@@ -233,6 +241,7 @@ fn cli_fix_packet_refusals_kv_axioms_unlearn_implant_and_slice3_flags() {
             "--forget-spans", spans_path.to_str().unwrap(),
             "--retain-spans", spans_path.to_str().unwrap(),
             "--load-cov", bad_cov.to_str().unwrap(),
+            "--retain-corpus", corpus_path.to_str().unwrap(),
             "--layer-range", "0..2", "--target", "moe", "--top-experts", "4", "--cpu",
         ])
         .output()
@@ -240,7 +249,55 @@ fn cli_fix_packet_refusals_kv_axioms_unlearn_implant_and_slice3_flags() {
     assert!(!un_corrupt.status.success(), "corrupted .cov must fail");
     assert!(String::from_utf8_lossy(&un_corrupt.stderr).contains("integrity check failed"));
 
-    // 4. Item 4: unlearn --cov-corpus-sha256 provenance verification (match passes, wrong fails).
+    // 4. Item 4 & Round-2 Item 3: default unlearn path enforces retain-corpus provenance:
+    //    (a) omitting both --cov-corpus-sha256 and --retain-corpus is refused (exit 2);
+    //    (b) valid same-W0 .cov built from a DIFFERENT (forget) corpus is rejected under --retain-corpus;
+    //    (c) mismatched --cov-corpus-sha256 is rejected; matching --retain-corpus and --cov-corpus-sha256 succeed.
+    let un_no_prov = Command::new(bin())
+        .args([
+            "wsp", "unlearn", "--model", moe_dir.to_str().unwrap(),
+            "--forget-spans", spans_path.to_str().unwrap(),
+            "--retain-spans", spans_path.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(),
+            "--layer-range", "0..1", "--target", "moe", "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(un_no_prov.status.code(), Some(2), "default unlearn without provenance must exit 2");
+    assert!(
+        String::from_utf8_lossy(&un_no_prov.stderr).contains("retain-corpus provenance is required")
+    );
+
+    let other_corpus_path = work.join("forget_corpus.txt");
+    std::fs::write(&other_corpus_path, "zyxwvutsrqponmlkzyxwvuts").unwrap();
+    let other_cov_path = work.join("forget_same_w0.cov");
+    let bc_other = Command::new(bin())
+        .args([
+            "wsp", "build-cov", "--model", moe_dir.to_str().unwrap(),
+            "--corpus", other_corpus_path.to_str().unwrap(),
+            "--save-cov", other_cov_path.to_str().unwrap(),
+            "--target", "moe", "--layers", "0,1", "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(bc_other.status.success());
+    let un_wrong_corpus = Command::new(bin())
+        .args([
+            "wsp", "unlearn", "--model", moe_dir.to_str().unwrap(),
+            "--forget-spans", spans_path.to_str().unwrap(),
+            "--retain-spans", spans_path.to_str().unwrap(),
+            "--load-cov", other_cov_path.to_str().unwrap(),
+            "--retain-corpus", corpus_path.to_str().unwrap(),
+            "--layer-range", "0..1", "--target", "moe", "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !un_wrong_corpus.status.success(),
+        "valid same-W0 .cov keyed to a different corpus must be rejected"
+    );
+    assert!(String::from_utf8_lossy(&un_wrong_corpus.stderr).contains("key mismatch"));
+
     let wrong_sha = "00".repeat(32);
     let un_bad_sha = Command::new(bin())
         .args([
@@ -264,12 +321,13 @@ fn cli_fix_packet_refusals_kv_axioms_unlearn_implant_and_slice3_flags() {
             "--retain-spans", spans_path.to_str().unwrap(),
             "--load-cov", cov_path.to_str().unwrap(),
             "--cov-corpus-sha256", &good_corpus_sha,
+            "--retain-corpus", corpus_path.to_str().unwrap(),
             "--layer-range", "0..1", "--target", "moe", "--max-kl", "10.0",
             "--out", un_ok_out.to_str().unwrap(), "--cpu",
         ])
         .output()
         .unwrap();
-    assert!(un_ok_sha.status.success(), "matching --cov-corpus-sha256 failed: {}", String::from_utf8_lossy(&un_ok_sha.stderr));
+    assert!(un_ok_sha.status.success(), "matching --cov-corpus-sha256 + --retain-corpus failed: {}", String::from_utf8_lossy(&un_ok_sha.stderr));
 
     // 5. Item 2a & 2b: `wsp edit --kv-axioms` refuses OOB layer (no panic) and inactive MoE expert!
     let moe_model = LlamaModel::load(&moe_dir, Device::Cpu).unwrap();
@@ -450,6 +508,7 @@ fn cli_fix_packet_refusals_kv_axioms_unlearn_implant_and_slice3_flags() {
             "--forget-spans", spans_path.to_str().unwrap(),
             "--retain-spans", spans_path.to_str().unwrap(),
             "--load-cov", cov_path.to_str().unwrap(),
+            "--retain-corpus", corpus_path.to_str().unwrap(),
             "--session-state", state_path.to_str().unwrap(),
             "--out", sym_dir.to_str().unwrap(), "--cpu",
         ])
@@ -458,4 +517,163 @@ fn cli_fix_packet_refusals_kv_axioms_unlearn_implant_and_slice3_flags() {
     assert_eq!(sym_un.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&sym_un.stderr).contains("refusing to write WSP state/cov to symlink"));
     let _ = write_dense_bf16;
+}
+
+#[test]
+fn ple_streamed_pending_step_overlay_change_excludes_stale_cache() {
+    // Regression for Fix Packet round 2 #1: submit -> apply_overlay / restore_overlay -> finish -> next gather.
+    // Verifies BF16 single-R_dt values (undamped 0x3f80 vs damp=0.75 -> 0x3f41) and zero stale 2Q poisoning.
+    let work = TmpPath::dir("wsp-ple-pending", "work");
+    let f32_path = work.join("ple_f32.gguf");
+    let rows = 8usize;
+    let cols = 32usize;
+    let probe_val: f32 = f32::from_bits(0x3f80_6000); // 1.0029296875 -> BF16 0x3f80; *0.75 -> BF16 0x3f41
+    let mut raw = Vec::with_capacity(rows * cols * 4);
+    for _ in 0..rows {
+        for _ in 0..cols {
+            raw.extend_from_slice(&probe_val.to_le_bytes());
+        }
+    }
+    let md = vec![("general.architecture".into(), Value::String("qwen4exp".into()))];
+    let specs = vec![TensorSpec {
+        name: "per_layer_token_embd.weight".into(),
+        ty: GgmlType::F32,
+        dims: vec![cols, rows],
+    }];
+    let f = std::fs::File::create(&f32_path).unwrap();
+    let mut w = GgufWriter::new(f, &md, specs).unwrap();
+    w.write_tensor(&raw).unwrap();
+    w.finish().unwrap();
+
+    let gg = Gguf::open(&f32_path, Device::Cpu).unwrap();
+    let desc =
+        descriptor_from_gguf(&gg, 0, "per_layer_token_embd.weight", "per_layer_token_embd.scale")
+            .unwrap();
+    let mut descs = BTreeMap::new();
+    descs.insert(0u16, desc);
+    let mut store = StreamedPleStore::open(descs, 1 << 20, Dtype::BF16, 16 << 30).unwrap();
+
+    let rk0 = RowKey { table_id: 0, row_idx: 0 };
+    let rk1 = RowKey { table_id: 0, row_idx: 1 };
+
+    // Case A: cold miss (undamped) -> apply_overlay(0.75) while pending -> finish -> next gather.
+    store.submit_step(&[(0, Some(0))], 1, 1, cols, Dtype::BF16).unwrap();
+    let undo0 = store.apply_overlay(0, &[0], 0.75).unwrap();
+    let step1 = store.finish_step(Device::Cpu).unwrap().to_bits().unwrap();
+    assert_eq!(step1[0], 0x3f80u32, "in-flight step returns consistent submitted undamped snapshot");
+    assert!(!store.cache_contains(&rk0), "stale undamped completion must NOT enter 2Q cache");
+
+    store.submit_step(&[(0, Some(0))], 1, 1, cols, Dtype::BF16).unwrap();
+    let step2 = store.finish_step(Device::Cpu).unwrap().to_bits().unwrap();
+    assert_eq!(step2[0], 0x3f41u32, "next gather after apply_overlay must observe BF16 0x3f41");
+    assert!(store.cache_contains(&rk0), "fresh damped row enters 2Q cache");
+
+    // Case B: cache hit (damped 0x3f41) -> restore_overlay while pending -> finish -> next gather.
+    store.submit_step(&[(0, Some(0))], 1, 1, cols, Dtype::BF16).unwrap();
+    store.restore_overlay(&undo0);
+    let step3 = store.finish_step(Device::Cpu).unwrap().to_bits().unwrap();
+    assert_eq!(step3[0], 0x3f41u32, "in-flight cache-hit step returns consistent submitted snapshot");
+    assert!(!store.cache_contains(&rk0), "invalidated row remains absent from 2Q cache");
+
+    store.submit_step(&[(0, Some(0))], 1, 1, cols, Dtype::BF16).unwrap();
+    let step4 = store.finish_step(Device::Cpu).unwrap().to_bits().unwrap();
+    assert_eq!(step4[0], 0x3f80u32, "next gather after restore_overlay must observe BF16 0x3f80");
+    assert!(store.cache_contains(&rk0));
+
+    // Case C: cold miss (damped 0.75) -> restore_overlay while pending -> finish -> next gather.
+    let undo1 = store.apply_overlay(0, &[1], 0.75).unwrap();
+    store.submit_step(&[(0, Some(1))], 1, 1, cols, Dtype::BF16).unwrap();
+    store.restore_overlay(&undo1);
+    let r1_first = store.finish_step(Device::Cpu).unwrap().to_bits().unwrap();
+    assert_eq!(r1_first[0], 0x3f41u32, "in-flight cold damped miss returns submitted snapshot");
+    assert!(!store.cache_contains(&rk1), "stale damped completion must NOT poison 2Q cache");
+
+    store.submit_step(&[(0, Some(1))], 1, 1, cols, Dtype::BF16).unwrap();
+    let r1_next = store.finish_step(Device::Cpu).unwrap().to_bits().unwrap();
+    assert_eq!(r1_next[0], 0x3f80u32, "next gather after restore_overlay must observe undamped 0x3f80");
+    assert!(store.cache_contains(&rk1));
+}
+
+#[test]
+fn write_slice_post_submit_error_restores_active_chunk_0_and_later_chunk() {
+    // Regression for Fix Packet round 2 #2: post-submit device errors on chunk 0 and chunk 1
+    // (after the active chunk was already written to Metal) must restore 0..pos+chunk_len,
+    // retain staged undo when restoration fails, and leave edit log empty.
+    let work = TmpPath::dir("wsp-post-submit-err", "work");
+    let model_dir = work.join("moe");
+    write_moe_bf16(&model_dir, 1, 16, 12, 2, 1, 0x3141_5926);
+    let mut model = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    let read_bits = |m: &LlamaModel| -> Vec<u32> {
+        match &m.layers[0].mlp {
+            FeedForward::Moe(moe) => match &moe.down {
+                Experts::Dense { w } => w.to_bits().unwrap(),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        }
+    };
+    let orig_bits = read_bits(&model);
+    let (rows, cols, rank) = (16usize, 12usize, 2usize);
+    let u_f64: Vec<f64> = (0..rows * rank).map(|i| ((i as f64) * 0.17 + 0.4).sin() * 0.5).collect();
+    let v_f64: Vec<f64> = (0..cols * rank).map(|i| ((i as f64) * 0.23 + 0.2).cos() * 0.5).collect();
+    let op = EditOp::AddExpertLowRank {
+        layer: 0,
+        target: ExpertTarget::MoeDown,
+        expert: 0,
+        cols: None,
+        rank,
+        u_f64,
+        v_f64,
+    };
+
+    let mut sess = WeightEditSession::new(&model).unwrap();
+    for fail_chunk in [0usize, 1usize] {
+        // Subcase 1: post-submit failure on `fail_chunk`, immediate restore succeeds.
+        sess.snapshot();
+        set_write_slice_post_submit_fail_for_test(Some(64), Some(fail_chunk), false);
+        let err = sess.apply(&mut model, &op).unwrap_err();
+        set_write_slice_post_submit_fail_for_test(None, None, false);
+        assert!(
+            crate::err_msg(err).contains(&format!("injected post-submit failure on chunk {fail_chunk}"))
+        );
+        assert_eq!(
+            read_bits(&model),
+            orig_bits,
+            "active chunk {fail_chunk} must be restored 0-ULP after post-submit error"
+        );
+        assert_eq!(sess.edit_count(), 0, "failed op must not enter edit log");
+        assert!(sess.edits_json().contains("\"ops\":[]"));
+        assert_eq!(sess.undo_slice_bytes(), 0, "clean restore releases staged undo");
+        sess.rollback(&mut model).unwrap();
+
+        // Subcase 2: post-submit failure on `fail_chunk`, immediate restore FAILS ->
+        // active chunk IS dirty, staged undo MUST be retained, and rollback recovers 0-ULP.
+        sess.snapshot();
+        set_write_slice_post_submit_fail_for_test(Some(64), Some(fail_chunk), true);
+        let err2 = sess.apply(&mut model, &op).unwrap_err();
+        set_write_slice_post_submit_fail_for_test(None, None, false);
+        assert!(
+            crate::err_msg(err2).contains(&format!("injected post-submit failure on chunk {fail_chunk}"))
+        );
+        let dirty_bits = read_bits(&model);
+        let chunk_lo = fail_chunk * 64;
+        let chunk_hi = chunk_lo + 64;
+        assert_ne!(
+            dirty_bits[chunk_lo..chunk_hi],
+            orig_bits[chunk_lo..chunk_hi],
+            "active chunk {fail_chunk} must actually have been written before post-submit error"
+        );
+        assert_eq!(sess.edit_count(), 0, "failed op must not enter edit log");
+        assert!(sess.edits_json().contains("\"ops\":[]"));
+        assert!(
+            sess.undo_slice_bytes() >= rows * cols * 2,
+            "staged undo MUST be preserved when restore fails on chunk {fail_chunk}"
+        );
+        sess.rollback(&mut model).unwrap();
+        assert_eq!(
+            read_bits(&model),
+            orig_bits,
+            "session.rollback recovers 0-ULP original after chunk {fail_chunk} post-submit error"
+        );
+    }
 }

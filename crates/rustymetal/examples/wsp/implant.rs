@@ -378,7 +378,7 @@ pub fn run(args: &ImplantArgs) -> Result<()> {
     let guard_cost = kl_baselines.len() + router_baselines.len();
     if budget_ok && !buckets.is_empty() && budget.take(guard_cost) {
         session.snapshot();
-        let apply_res: Result<()> = (|| {
+        let apply_res: Result<(bool, f64)> = (|| {
             for ((layer, exp_opt), items) in buckets {
                 let rank = items.len();
                 let d_ff = items[0].0.len();
@@ -444,62 +444,70 @@ pub fn run(args: &ImplantArgs) -> Result<()> {
                 session.apply(&mut model, &op)?;
                 session.push_committed_keys(key, k1_vecs)?;
             }
-            Ok(())
-        })();
-        if let Err(e) = apply_res {
-            let _ = session.rollback(&mut model);
-            return Err(e);
-        }
 
-        // Evaluate T0 guards across EVERY record anchor and pinned `(prompt, key_pos, layer)` router baseline.
-        let mut ok = true;
-        let mut worst_kl = 0.0_f64;
-        for (prompt_tokens, key_pos, base_logits, base_seq_nlls) in &kl_baselines {
-            let (edit_logits, edit_seq_nlls) = eval_kl_and_nlls(&model, prompt_tokens, *key_pos)?;
-            let kl_rep = check_kl_guard_t0(base_logits, &edit_logits, args.max_kl)?;
-            if kl_rep.kl > worst_kl {
-                worst_kl = kl_rep.kl;
-            }
-            let nll_ok = if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
-                let mid = base_seq_nlls.len() / 2;
-                let nd = base_nll_drift_from_slices_t0(
-                    &base_seq_nlls[..mid],
-                    &base_seq_nlls[mid..],
-                    &edit_seq_nlls[..mid],
-                    &edit_seq_nlls[mid..],
-                    args.max_nll_drift,
-                )?;
-                nd.passed
-            } else {
-                true
-            };
-            if !kl_rep.passed || !nll_ok {
-                ok = false;
-                break;
-            }
-        }
-        last_kl = worst_kl;
-
-        if ok {
-            for (prompt_tokens, key_pos, layer, base_r) in &router_baselines {
-                if !matches!(model.layers[*layer].mlp, FeedForward::Moe(_)) {
-                    continue;
+            // Evaluate T0 guards across EVERY record anchor and pinned `(prompt, key_pos, layer)`
+            // router baseline inside the same rollback-on-error boundary.
+            let mut ok = true;
+            let mut worst_kl = 0.0_f64;
+            for (prompt_tokens, key_pos, base_logits, base_seq_nlls) in &kl_baselines {
+                let (edit_logits, edit_seq_nlls) = eval_kl_and_nlls(&model, prompt_tokens, *key_pos)?;
+                let kl_rep = check_kl_guard_t0(base_logits, &edit_logits, args.max_kl)?;
+                if kl_rep.kl > worst_kl {
+                    worst_kl = kl_rep.kl;
                 }
-                let nt = model.mlp_activations_at(prompt_tokens, &[*layer], Some(&[*key_pos]), 1)?;
-                if let Some(nr) = extract_router_sparse(&nt[0])?
-                    && !moe_router_drift_t0(base_r, &nr)?.passes(&RouterDriftConfig::default())?
-                {
+                let nll_ok =
+                    if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
+                        let mid = base_seq_nlls.len() / 2;
+                        let nd = base_nll_drift_from_slices_t0(
+                            &base_seq_nlls[..mid],
+                            &base_seq_nlls[mid..],
+                            &edit_seq_nlls[..mid],
+                            &edit_seq_nlls[mid..],
+                            args.max_nll_drift,
+                        )?;
+                        nd.passed
+                    } else {
+                        true
+                    };
+                if !kl_rep.passed || !nll_ok {
                     ok = false;
                     break;
                 }
             }
-        }
-        if ok {
-            let _ = session.commit();
-            accepted_any = true;
-        } else {
-            let _ = session.rollback(&mut model)?;
-            rustymetal::alloc::clear_cache();
+
+            if ok {
+                for (prompt_tokens, key_pos, layer, base_r) in &router_baselines {
+                    if !matches!(model.layers[*layer].mlp, FeedForward::Moe(_)) {
+                        continue;
+                    }
+                    let nt =
+                        model.mlp_activations_at(prompt_tokens, &[*layer], Some(&[*key_pos]), 1)?;
+                    if let Some(nr) = extract_router_sparse(&nt[0])?
+                        && !moe_router_drift_t0(base_r, &nr)?.passes(&RouterDriftConfig::default())?
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            Ok((ok, worst_kl))
+        })();
+        match apply_res {
+            Ok((true, worst_kl)) => {
+                last_kl = worst_kl;
+                let _ = session.commit();
+                accepted_any = true;
+            }
+            Ok((false, worst_kl)) => {
+                last_kl = worst_kl;
+                let _ = session.rollback(&mut model)?;
+                rustymetal::alloc::clear_cache();
+            }
+            Err(e) => {
+                let _ = session.rollback(&mut model);
+                rustymetal::alloc::clear_cache();
+                return Err(e);
+            }
         }
     }
 

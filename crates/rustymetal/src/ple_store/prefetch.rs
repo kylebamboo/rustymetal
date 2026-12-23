@@ -60,7 +60,7 @@ pub struct TableBinding { pub desc: PleTensorDescriptor, pub blob: Arc<dyn Rando
 #[derive(Clone)]
 struct MissJob { key: RowKey, blob: Arc<dyn RandomAccessBlob>, byte_offset: u64, row_bytes: usize, cols: usize, format: crate::offload::OffloadWeightFormat, scale: Option<f32>, overlay_damp: Option<f32>, dt: Dtype }
 struct PoolShared { shutdown: bool, alive_workers: usize, in_progress: usize, worker_panicked: bool, jobs: Vec<MissJob>, next_job: usize, results: Vec<Option<Result<(RowKey, RowWords)>>> }
-struct InflightStep { batch_id: u64, plan: Vec<(u16, Option<u64>, usize)>, plan_elems: usize }
+struct InflightStep { batch_id: u64, plan: Vec<(u16, Option<u64>, usize)>, plan_elems: usize, submitted_damps: BTreeMap<RowKey, Option<f32>> }
 
 struct WorkerExitGuard<'a>(&'a (Mutex<PoolShared>, Condvar, Condvar));
 impl Drop for WorkerExitGuard<'_> {
@@ -146,7 +146,7 @@ impl PlePrefetchPool {
             return Err(PleStoreError::DimensionOverflow { table_id: 0, row: 0, col_cursor: requests.len(), seg_cols: tokens_len, total_out_cols });
         }
         let plan_elems = tokens_len.checked_mul(total_out_cols).ok_or(PleStoreError::DimensionOverflow { table_id: 0, row: 0, col_cursor: tokens_len, seg_cols: total_out_cols, total_out_cols })?;
-        let (mut plan, mut misses) = (Vec::with_capacity(requests.len()), BTreeMap::<RowKey, MissJob>::new());
+        let (mut plan, mut misses, mut submitted_damps) = (Vec::with_capacity(requests.len()), BTreeMap::<RowKey, MissJob>::new(), BTreeMap::<RowKey, Option<f32>>::new());
         for tok_reqs in requests.chunks_exact(requests.len() / tokens_len) {
             let mut col_cursor = 0usize;
             for &(tid, opt_row) in tok_reqs {
@@ -158,6 +158,7 @@ impl PlePrefetchPool {
                     let byte_offset = r_idx.checked_mul(tb.desc.row_bytes as u64).and_then(|o| tb.desc.data_offset.checked_add(o)).ok_or(PleStoreError::DimensionOverflow { table_id: tid, row: r_idx, col_cursor, seg_cols, total_out_cols })?;
                     let rk = RowKey { table_id: tid, row_idx: r_idx };
                     let damp = overlay.get(&rk).copied();
+                    submitted_damps.entry(rk).or_insert(damp);
                     if damp != Some(0.0) && !cache.contains_key(&rk) {
                         misses.entry(rk).or_insert_with(|| MissJob { key: rk, blob: Arc::clone(&tb.blob), byte_offset, row_bytes: tb.desc.row_bytes, cols: seg_cols, format: tb.desc.format, scale: tb.desc.scale, overlay_damp: damp, dt: cache.dtype() });
                     }
@@ -173,7 +174,7 @@ impl PlePrefetchPool {
         let n = jobs.len(); st.jobs = jobs; st.next_job = 0; st.results = vec![None; n];
         if n > 0 { self.shared.1.notify_all(); }
         drop(st);
-        self.inflight = Some(InflightStep { batch_id, plan, plan_elems });
+        self.inflight = Some(InflightStep { batch_id, plan, plan_elems, submitted_damps });
         Ok(batch_id)
     }
 
@@ -197,6 +198,19 @@ impl PlePrefetchPool {
         shape: &[usize],
         dev: Device,
     ) -> core::result::Result<Array, PleStoreError> {
+        self.finish_step_with_overlay_snapshot(cache, overlay, &BTreeMap::new(), true, shape, dev)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_step_with_overlay_snapshot(
+        &mut self,
+        cache: &mut PleRowCache2Q,
+        overlay: &BTreeMap<RowKey, f32>,
+        saved_hits: &BTreeMap<RowKey, RowWords>,
+        allow_cache_insert: bool,
+        shape: &[usize],
+        dev: Device,
+    ) -> core::result::Result<Array, PleStoreError> {
         let step = self.inflight.take().ok_or_else(|| PleStoreError::Backend(Error::InvalidArgument("offload: finish_step without active batch".into())))?;
         let mut st = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         while st.in_progress > 0 || (!st.worker_panicked && st.alive_workers > 0 && st.next_job < st.jobs.len()) {
@@ -211,8 +225,24 @@ impl PlePrefetchPool {
             let (rk, rw) = item.ok_or(PleStoreError::WorkerPanicked)?.map_err(PleStoreError::Backend)?;
             fresh.insert(rk, rw);
         }
-        let arr = super::assemble_step_array(cache, &fresh, overlay, &step.plan, step.plan_elems, shape, dev).map_err(PleStoreError::Backend)?;
-        cache.insert_sorted_misses(fresh);
+        let arr = super::assemble_step_array(
+            cache,
+            &fresh,
+            saved_hits,
+            &step.submitted_damps,
+            &step.plan,
+            step.plan_elems,
+            shape,
+            dev,
+        )
+        .map_err(PleStoreError::Backend)?;
+        if allow_cache_insert {
+            let valid_misses = fresh.into_iter().filter(|(rk, _)| {
+                overlay.get(rk).copied().map(f32::to_bits)
+                    == step.submitted_damps.get(rk).copied().flatten().map(f32::to_bits)
+            });
+            cache.insert_sorted_misses(valid_misses);
+        }
         Ok(arr)
     }
 }

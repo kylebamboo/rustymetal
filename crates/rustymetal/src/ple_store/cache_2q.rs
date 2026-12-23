@@ -89,6 +89,7 @@ impl PleRowCache2Q {
     pub const fn hits(&self) -> u64 { self.hits }
     pub const fn misses(&self) -> u64 { self.misses }
     pub fn contains_key(&self, key: &RowKey) -> bool { self.entries.contains_key(key) }
+    pub fn peek(&self, key: &RowKey) -> Option<&RowWords> { self.entries.get(key).map(|e| &e.row) }
 
     /// Evict `key` from the 2Q cache if present, updating `bytes_used` and `protected_bytes`.
     pub fn invalidate(&mut self, key: RowKey) -> bool {

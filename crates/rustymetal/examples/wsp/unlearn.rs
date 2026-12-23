@@ -14,13 +14,13 @@ use rustymetal::nn::FeedForward;
 use rustymetal::steer::MlpActivationKind;
 use rustymetal::wsp::miner::LabeledContrastiveSpan;
 use rustymetal::wsp::{
-    ColumnTarget, CovCacheReader, DEFAULT_IGD_WARN_THRESHOLD, DEFAULT_MAX_NLL_DRIFT,
-    DEFAULT_NULL_LAMBDA, DEFAULT_PREV_LAMBDA, DEFAULT_RIDGE_LAMBDA, EditOp, ExpertTarget,
-    MISSING_W0_IDENTITY_ERR, NullSpaceHyperparams, RouterDriftConfig, TensorTarget,
+    COV_MICROBATCH_TOKENS, ColumnTarget, CovCacheReader, DEFAULT_IGD_WARN_THRESHOLD,
+    DEFAULT_MAX_NLL_DRIFT, DEFAULT_NULL_LAMBDA, DEFAULT_PREV_LAMBDA, DEFAULT_RIDGE_LAMBDA, EditOp,
+    ExpertTarget, MISSING_W0_IDENTITY_ERR, NullSpaceHyperparams, RouterDriftConfig, TensorTarget,
     WeightEditSession, base_nll_drift_from_slices_t0, check_kl_guard_t0, check_write_destination,
-    default_unlearn_layer_range, locate_down_proj_columns, locate_moe_expert_columns,
-    moe_router_drift_t0, parse_unlearn_layer_range, probe_depth_t0, resolve_ple_table,
-    score_expert_specificity_t0, select_uncollided_ple_rows_t0,
+    cov_corpus_sha256, default_unlearn_layer_range, locate_down_proj_columns,
+    locate_moe_expert_columns, moe_router_drift_t0, parse_unlearn_layer_range, probe_depth_t0,
+    resolve_ple_table, score_expert_specificity_t0, select_uncollided_ple_rows_t0,
 };
 use rustymetal::{Dtype, Error, Result};
 use std::path::PathBuf;
@@ -33,6 +33,9 @@ pub struct UnlearnArgs {
     pub retain_records: Vec<LabeledContrastiveSpan>,
     pub load_cov: PathBuf,
     pub cov_corpus_sha256: Option<String>,
+    pub retain_corpus: Option<PathBuf>,
+    pub cov_ctx: usize,
+    pub cov_max_tokens: Option<usize>,
     pub session_state: Option<PathBuf>,
     pub layer_range: Option<String>,
     pub top_experts: usize,
@@ -57,6 +60,9 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
     let mut retain_spans: Option<PathBuf> = None;
     let mut load_cov: Option<PathBuf> = None;
     let mut cov_corpus_sha256: Option<String> = None;
+    let mut retain_corpus: Option<PathBuf> = None;
+    let mut cov_ctx: usize = COV_MICROBATCH_TOKENS;
+    let mut cov_max_tokens: Option<usize> = None;
     let mut session_state: Option<PathBuf> = None;
     let mut layer_range: Option<String> = None;
     let mut top_experts: usize = 8;
@@ -104,6 +110,33 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
                     die_usage("--cov-corpus-sha256 must be a 64-char lowercase hex SHA-256");
                 }
                 cov_corpus_sha256 = Some(v.clone());
+            }
+            "--retain-corpus" => {
+                let v = args
+                    .get(i)
+                    .unwrap_or_else(|| die_usage("--retain-corpus requires a value"));
+                i += 1;
+                retain_corpus = Some(PathBuf::from(v));
+            }
+            "--cov-ctx" => {
+                let v = args.get(i).unwrap_or_else(|| die_usage("--cov-ctx requires a value"));
+                i += 1;
+                cov_ctx = v.parse().unwrap_or_else(|_| die_usage("--cov-ctx must be >= 1"));
+                if cov_ctx == 0 {
+                    die_usage("--cov-ctx must be >= 1");
+                }
+            }
+            "--cov-max-tokens" => {
+                let v = args
+                    .get(i)
+                    .unwrap_or_else(|| die_usage("--cov-max-tokens requires a value"));
+                i += 1;
+                let n: usize =
+                    v.parse().unwrap_or_else(|_| die_usage("--cov-max-tokens must be >= 1"));
+                if n == 0 {
+                    die_usage("--cov-max-tokens must be >= 1");
+                }
+                cov_max_tokens = Some(n);
             }
             "--forget-spans" => {
                 let v = args.get(i).unwrap_or_else(|| die_usage("--forget-spans requires a value"));
@@ -240,16 +273,24 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
     else {
         die_usage("unlearn requires --model, --forget-spans, --retain-spans, and --load-cov");
     };
+    if cov_corpus_sha256.is_none() && retain_corpus.is_none() {
+        die_usage(
+            "wsp-unlearn: retain-corpus provenance is required; pass --cov-corpus-sha256 <64-hex> or --retain-corpus <txt>",
+        );
+    }
     let forget_records = load_spans_or_die("--forget-spans", &forget_spans);
     let retain_records = load_spans_or_die("--retain-spans", &retain_spans);
     if let Some(sp) = session_state.as_deref() {
         let out_edits = out_dir.join("edits.json");
-        let guards = [
+        let mut guards = vec![
             forget_spans.as_path(),
             retain_spans.as_path(),
             load_cov.as_path(),
             out_edits.as_path(),
         ];
+        if let Some(rc) = retain_corpus.as_deref() {
+            guards.push(rc);
+        }
         if let Err(e) = check_write_destination(sp, &guards) {
             die_usage(&e.to_string());
         }
@@ -268,6 +309,9 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
         retain_records,
         load_cov,
         cov_corpus_sha256,
+        retain_corpus,
+        cov_ctx,
+        cov_max_tokens,
         session_state,
         layer_range,
         top_experts,
@@ -286,7 +330,7 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
 }
 
 pub fn run(args: &UnlearnArgs) -> Result<()> {
-    let (mut model, _) = load_wsp_model(&args.model, args.device, false)?;
+    let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, args.retain_corpus.is_some())?;
     let num_layers = model.layers.len();
     let (l_start, l_end) = match &args.layer_range {
         Some(spec) => parse_unlearn_layer_range(spec, num_layers)?,
@@ -306,8 +350,33 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
         .w0_sha256
         .clone();
     cov.verify_w0_sha256(&w0_sha)?;
+    if args.cov_corpus_sha256.is_none() && args.retain_corpus.is_none() {
+        return Err(Error::InvalidArgument(
+            "wsp-unlearn: retain-corpus provenance is required; pass --cov-corpus-sha256 <64-hex> or --retain-corpus <txt>"
+                .into(),
+        ));
+    }
     if let Some(expected_corpus) = args.cov_corpus_sha256.as_deref() {
         cov.verify_corpus_sha256(expected_corpus)?;
+    }
+    if let Some(corpus_path) = args.retain_corpus.as_deref() {
+        let tok = tok_opt
+            .as_ref()
+            .ok_or_else(|| Error::InvalidArgument("tokenizer unavailable".into()))?;
+        let corpus_text = std::fs::read_to_string(corpus_path)
+            .map_err(|e| Error::Io(format!("{}: {e}", corpus_path.display())))?;
+        let tokens = tok.encode(&corpus_text, false)?;
+        if tokens.is_empty() {
+            return Err(Error::InvalidArgument(
+                "wsp-unlearn: --retain-corpus produced 0 tokens".into(),
+            ));
+        }
+        let eff_tokens: &[u32] = match args.cov_max_tokens {
+            Some(m) if m > 0 => &tokens[..tokens.len().min(m)],
+            _ => &tokens,
+        };
+        let derived_sha = cov_corpus_sha256(eff_tokens, args.cov_ctx, args.cov_max_tokens);
+        cov.verify_corpus_sha256(&derived_sha)?;
     }
 
     let out_path = args.out_dir.join("edits.json");
@@ -319,12 +388,15 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
             out_path.display()
         )));
     }
-    let active_inputs = [
+    let mut active_inputs = vec![
         args.forget_spans.as_path(),
         args.retain_spans.as_path(),
         args.load_cov.as_path(),
         out_path.as_path(),
     ];
+    if let Some(rc) = args.retain_corpus.as_deref() {
+        active_inputs.push(rc);
+    }
     let mut session = if let Some(sp) = args.session_state.as_deref()
         && sp.exists()
     {
@@ -480,38 +552,48 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
                 break;
             }
             session.snapshot();
-            if let Err(e) = session.apply(&mut model, &op) {
-                let _ = session.rollback(&mut model);
-                return Err(e);
-            }
-            let (el, enlls) = eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
-            let kl_rep = check_kl_guard_t0(&base_logits, &el, args.max_kl)?;
-            last_kl = kl_rep.kl;
-            let mut ok = kl_rep.passed;
-            if ok && base_seq_nlls.len() >= 2 && enlls.len() == base_seq_nlls.len() {
-                let mid = base_seq_nlls.len() / 2;
-                let nd = base_nll_drift_from_slices_t0(
-                    &base_seq_nlls[..mid],
-                    &base_seq_nlls[mid..],
-                    &enlls[..mid],
-                    &enlls[mid..],
-                    DEFAULT_MAX_NLL_DRIFT,
-                )?;
-                ok = nd.passed;
-            }
-            if ok && let Some(ref br) = base_r {
-                let nt = model.mlp_activations_at(r_rec.pos_tokens(), &[layer], Some(&r_pos), 1)?;
-                if let Some(nr) = extract_router_sparse(&nt[0])? {
-                    ok = moe_router_drift_t0(br, &nr)?.passes(&RouterDriftConfig::default())?;
+            let step_res: Result<(bool, f64)> = (|| {
+                session.apply(&mut model, &op)?;
+                let (el, enlls) = eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
+                let kl_rep = check_kl_guard_t0(&base_logits, &el, args.max_kl)?;
+                let mut ok = kl_rep.passed;
+                if ok && base_seq_nlls.len() >= 2 && enlls.len() == base_seq_nlls.len() {
+                    let mid = base_seq_nlls.len() / 2;
+                    let nd = base_nll_drift_from_slices_t0(
+                        &base_seq_nlls[..mid],
+                        &base_seq_nlls[mid..],
+                        &enlls[..mid],
+                        &enlls[mid..],
+                        DEFAULT_MAX_NLL_DRIFT,
+                    )?;
+                    ok = nd.passed;
                 }
-            }
-            if ok {
-                let _ = session.commit_direction(layer, ttarget, &d_res_unit);
-                let _ = session.commit();
-                accepted_any = true;
-            } else {
-                let _ = session.rollback(&mut model)?;
-                rustymetal::alloc::clear_cache();
+                if ok && let Some(ref br) = base_r {
+                    let nt =
+                        model.mlp_activations_at(r_rec.pos_tokens(), &[layer], Some(&r_pos), 1)?;
+                    if let Some(nr) = extract_router_sparse(&nt[0])? {
+                        ok = moe_router_drift_t0(br, &nr)?.passes(&RouterDriftConfig::default())?;
+                    }
+                }
+                Ok((ok, kl_rep.kl))
+            })();
+            match step_res {
+                Ok((true, kl)) => {
+                    last_kl = kl;
+                    let _ = session.commit_direction(layer, ttarget, &d_res_unit);
+                    let _ = session.commit();
+                    accepted_any = true;
+                }
+                Ok((false, kl)) => {
+                    last_kl = kl;
+                    let _ = session.rollback(&mut model)?;
+                    rustymetal::alloc::clear_cache();
+                }
+                Err(e) => {
+                    let _ = session.rollback(&mut model);
+                    rustymetal::alloc::clear_cache();
+                    return Err(e);
+                }
             }
         }
     }
@@ -546,32 +628,41 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
                     scale_f32_bits: damp.to_bits(),
                     ple_shard_sha256: sha,
                 };
-                if let Err(e) = session.apply(&mut model, &op) {
-                    let _ = session.rollback(&mut model);
-                    return Err(e);
-                }
-                let (el, enlls) = eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
-                let kl_rep = check_kl_guard_t0(&base_logits, &el, args.max_kl)?;
-                last_kl = kl_rep.kl;
-                let mut ok = kl_rep.passed;
-                if ok && base_seq_nlls.len() >= 2 && enlls.len() == base_seq_nlls.len() {
-                    let mid = base_seq_nlls.len() / 2;
-                    let nd = base_nll_drift_from_slices_t0(
-                        &base_seq_nlls[..mid],
-                        &base_seq_nlls[mid..],
-                        &enlls[..mid],
-                        &enlls[mid..],
-                        DEFAULT_MAX_NLL_DRIFT,
-                    )?;
-                    ok = nd.passed;
-                }
-                if ok {
-                    let _ = session.commit();
-                    ple_rows_damped = rows.len();
-                    accepted_any = true;
-                } else {
-                    let _ = session.rollback(&mut model)?;
-                    rustymetal::alloc::clear_cache();
+                let ple_res: Result<(bool, f64)> = (|| {
+                    session.apply(&mut model, &op)?;
+                    let (el, enlls) = eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
+                    let kl_rep = check_kl_guard_t0(&base_logits, &el, args.max_kl)?;
+                    let mut ok = kl_rep.passed;
+                    if ok && base_seq_nlls.len() >= 2 && enlls.len() == base_seq_nlls.len() {
+                        let mid = base_seq_nlls.len() / 2;
+                        let nd = base_nll_drift_from_slices_t0(
+                            &base_seq_nlls[..mid],
+                            &base_seq_nlls[mid..],
+                            &enlls[..mid],
+                            &enlls[mid..],
+                            DEFAULT_MAX_NLL_DRIFT,
+                        )?;
+                        ok = nd.passed;
+                    }
+                    Ok((ok, kl_rep.kl))
+                })();
+                match ple_res {
+                    Ok((true, kl)) => {
+                        last_kl = kl;
+                        let _ = session.commit();
+                        ple_rows_damped = rows.len();
+                        accepted_any = true;
+                    }
+                    Ok((false, kl)) => {
+                        last_kl = kl;
+                        let _ = session.rollback(&mut model)?;
+                        rustymetal::alloc::clear_cache();
+                    }
+                    Err(e) => {
+                        let _ = session.rollback(&mut model);
+                        rustymetal::alloc::clear_cache();
+                        return Err(e);
+                    }
                 }
             }
         }

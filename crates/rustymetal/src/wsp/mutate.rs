@@ -330,6 +330,7 @@ use std::cell::Cell;
 thread_local! {
     static WRITE_SLICE_TEST_CHUNK_ELEMS: Cell<Option<usize>> = const { Cell::new(None) };
     static WRITE_SLICE_TEST_FAIL_CHUNK: Cell<Option<usize>> = const { Cell::new(None) };
+    static WRITE_SLICE_TEST_FAIL_AFTER_SUBMIT_CHUNK: Cell<Option<usize>> = const { Cell::new(None) };
     static WRITE_SLICE_TEST_FAIL_RESTORE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -342,6 +343,21 @@ pub fn set_write_slice_test_hook_for_test(
 ) {
     WRITE_SLICE_TEST_CHUNK_ELEMS.with(|c| c.set(chunk_elems));
     WRITE_SLICE_TEST_FAIL_CHUNK.with(|c| c.set(fail_chunk_idx));
+    WRITE_SLICE_TEST_FAIL_AFTER_SUBMIT_CHUNK.with(|c| c.set(None));
+    WRITE_SLICE_TEST_FAIL_RESTORE.with(|c| c.set(fail_restore));
+}
+
+/// Thread-local fault-injection test hook that injects a post-`commit_and_wait` device error on
+/// chunk `fail_after_submit_chunk_idx` (after the chunk's bytes have been written to the buffer).
+#[doc(hidden)]
+pub fn set_write_slice_post_submit_fail_for_test(
+    chunk_elems: Option<usize>,
+    fail_after_submit_chunk_idx: Option<usize>,
+    fail_restore: bool,
+) {
+    WRITE_SLICE_TEST_CHUNK_ELEMS.with(|c| c.set(chunk_elems));
+    WRITE_SLICE_TEST_FAIL_CHUNK.with(|c| c.set(None));
+    WRITE_SLICE_TEST_FAIL_AFTER_SUBMIT_CHUNK.with(|c| c.set(fail_after_submit_chunk_idx));
     WRITE_SLICE_TEST_FAIL_RESTORE.with(|c| c.set(fail_restore));
 }
 
@@ -401,6 +417,8 @@ fn write_slice_range_inplace(
         let b_off = i64::try_from(base_off + pos).map_err(|_| {
             (Error::Unsupported("write_slice_inplace: element offset beyond i64::MAX".into()), pos)
         })?;
+        let submit_end = pos + len;
+        let mut committed = false;
         autorelease_pool(|| {
             let cb = ctx.queue.command_buffer()?;
             let enc = cb.compute_encoder()?;
@@ -425,10 +443,21 @@ fn write_slice_range_inplace(
             enc.set_bytes(2, &layout.to_bytes());
             enc.dispatch_threads(MTLSize::x(len), MTLSize::x(THREADGROUP));
             enc.end_encoding();
-            cb.commit_and_wait()
+            committed = true;
+            let res = cb.commit_and_wait();
+            if !is_restore
+                && WRITE_SLICE_TEST_FAIL_AFTER_SUBMIT_CHUNK.with(|c| c.get() == Some(chunk_idx))
+            {
+                WRITE_SLICE_TEST_FAIL_AFTER_SUBMIT_CHUNK.with(|c| c.set(None));
+                res?;
+                return Err(Error::Internal(format!(
+                    "write_slice_inplace: injected post-submit failure on chunk {chunk_idx}"
+                )));
+            }
+            res
         })
-        .map_err(|e| (e, pos))?;
-        pos += len;
+        .map_err(|e| (e, if committed { submit_end } else { pos }))?;
+        pos = submit_end;
         chunk_idx += 1;
     }
     Ok(())
@@ -480,10 +509,11 @@ pub(crate) fn write_slice_inplace_checked(
     match write_slice_range_inplace(w, storage, base_off, bits, total, false) {
         Ok(()) => Ok(()),
         Err((err, 0)) => Err((err, true)),
-        Err((err, written)) => {
+        Err((err, modified_end)) => {
             if let Some(orig) = restore_on_err {
                 let restored =
-                    write_slice_range_inplace(w, storage, base_off, orig, written, true).is_ok();
+                    write_slice_range_inplace(w, storage, base_off, orig, modified_end, true)
+                        .is_ok();
                 Err((err, restored))
             } else {
                 Err((err, false))
