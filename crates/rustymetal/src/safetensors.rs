@@ -568,6 +568,20 @@ pub fn rewrite_file_streaming(
 
     std::fs::rename(&tmp_path, dst).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
     guard.0 = None;
+    match std::fs::File::open(parent).and_then(|f| f.sync_all()) {
+        Ok(()) => {}
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(1 | 13 | 22) | Some(kernels::metal::sys::ERRNO_ENOTSUP)
+            ) || matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::Unsupported
+            ) => {}
+        Err(e) => return Err(Error::Io(format!("{}: {e}", parent.display()))),
+    }
     Ok(8u64 + (hbytes.len() as u64) + out_offset)
 }
 

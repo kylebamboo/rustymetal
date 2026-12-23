@@ -6,7 +6,8 @@ use reference::fp::{CANONICAL_NAN_F32, bf16_to_f32, f32_to_bf16};
 use reference::mxfp8::{
     E4M3FN_MAX_FINITE, Mxfp8FeedbackOpts, apply_mxfp8_low_rank_feedback_t0, decode_e4m3fn,
     decode_mxfp8_block32, decode_ue8m0, encode_e4m3fn_rne, encode_e4m3fn_rne_saturating,
-    normalize_factor_to_dim_by_r, patch_bf16_in_place, patch_fp8_f32scale_in_place,
+    normalize_factor_to_dim_by_r, patch_bf16_in_place, patch_fp8_bf16scale_in_place,
+    patch_fp8_f32scale_in_place,
 };
 use reference::rng::Rng;
 
@@ -325,18 +326,23 @@ fn fp8_f32scale_block_m_gt_1_bumped_tile_reencodes_zero_edit_row_without_snowbal
             w_bytes[i * n + j] = encode_e4m3fn_rne_saturating(val / 0.01_f32).unwrap();
         }
     }
-    // Place an explicit value near +4.16 (0x7d = 416 * 0.01) on row 0 col 0 (tile (0, 0)),
-    // and deterministic non-zero values on zero-edit row 1 in tile (0, 0) and tile (0, 1).
+    // Place explicit values near +4.16 (0x7d = 416 * 0.01) on row 0 col 0 and row 2 col 0
+    // (both inside tile (0, 0)), and deterministic non-zero values on zero-edit row 1.
     w_bytes[0] = 0x7d; // 416 * 0.01 = 4.16
+    w_bytes[2 * n] = 0x7d; // 416 * 0.01 = 4.16
     let row1_orig_tile0: Vec<f64> = (0..128)
         .map(|j| f64::from(decode_e4m3fn(w_bytes[n + j])) * 0.01_f64)
         .collect();
     let row1_orig_tile1_bytes = w_bytes[n + 128..n + 256].to_vec();
 
-    // Only row 0 has a non-zero edit (pushing col 0 from 4.16 to 4.16 + 2.5 = 6.66 > 4.48,
-    // bumping tile (0, 0) scale from 0.01 -> ~0.0149). Row 1 has p[1] == 0.0!
+    // Two nonzero rows inside tile (0, 0):
+    // - row 0 pushes 4.16 + 2.5 = 6.66 (needs scale >= 6.66 / 448 = 0.014866)
+    // - row 2 pushes 4.16 + 3.5 = 7.66 (needs scale >= 7.66 / 448 = 0.017098)
+    // Row 1 has p[1] == 0.0! If row 2 erroneously decoded using row 0's bumped scale instead of
+    // orig_scales[0], it would see 416 * 0.01487 + 3.5 = 9.69 and snowball to cap 0.02!
     let mut p = vec![0.0_f64; m * r];
     p[0] = 2.5;
+    p[2] = 3.5;
     let mut q = vec![0.0_f64; n * r];
     q[0] = 1.0;
 
@@ -355,10 +361,15 @@ fn fp8_f32scale_block_m_gt_1_bumped_tile_reencodes_zero_edit_row_without_snowbal
     )
     .unwrap();
 
-    // Guard 1 & 2: exact bumped tile count (1 of 4), no snowballing across rows in tile (0, 0).
+    // Guard 1 & 2: exact bumped tile count (1 of 4), final scale matches row 2 peak without snowballing.
+    let expected_min_scale = (7.66_f64 / 448.0_f64) as f32;
     assert_eq!(audit.total_blocks, 4);
     assert_eq!(audit.blocks_bumped, 1, "expected exactly 1 bumped tile, got {}", audit.blocks_bumped);
-    assert!(scales[0] > orig_scales[0] && scales[0] < orig_scales[0] * 1.7);
+    assert!(
+        scales[0] >= expected_min_scale && scales[0] < 0.0175_f32,
+        "expected tile (0,0) scale near {expected_min_scale} (not snowballed to 0.02), got {}",
+        scales[0]
+    );
     assert_eq!(scales[1..4], orig_scales[1..4]);
 
     // Guard 3: zero-edit row 1 in bumped tile (0, 0) MUST be re-encoded against scales[0]
@@ -416,4 +427,62 @@ fn bf16_1round_exact_single_rdt_and_2round_feedback() {
         audit2.target_gain_min,
         audit2.target_gain_max
     );
+}
+
+#[test]
+fn fp8_bf16scale_prequantizes_scale_before_feedback_and_audit() {
+    // Witness: 1-element edit pushing max E4M3FN (+448.0 * s0) slightly above the ceiling by less
+    // than half a BF16 ULP of scale. Fitting an F32 scale and post-rounding to BF16 would drop
+    // the bump and reload gain ~0 while reporting gain ~1. Pre-freezing the BF16 scale guarantees
+    // reloaded bytes and reported audit agree to <= 1e-12.
+    let (m, n, bm, bn, r) = (4usize, 4usize, 4usize, 4usize, 1usize);
+    let s0_bf16 = f32_to_bf16(1.0_f32); // 0x3f80 = 1.0, next BF16 is 0x3f81 = 1.0078125
+    let s0 = f64::from(bf16_to_f32(s0_bf16));
+    let mut w_bytes = vec![0x00u8; m * n];
+    w_bytes[0] = 0x7e; // +448.0 * 1.0 = 448.0
+    let w_orig: Vec<f64> = w_bytes.iter().map(|&b| f64::from(decode_e4m3fn(b)) * s0).collect();
+
+    // Push element (0, 0) from 448.0 to 449.0 (needs scale 449/448 = 1.00223 < midpoint 1.00390625
+    // of BF16 1.0 and 1.0078125).
+    let mut p = vec![0.0_f64; m * r];
+    p[0] = 1.0;
+    let mut q = vec![0.0_f64; n * r];
+    q[0] = 1.0;
+
+    let mut scales_bf16 = vec![s0_bf16];
+    let audit = patch_fp8_bf16scale_in_place(
+        &mut w_bytes,
+        &mut scales_bf16,
+        m,
+        n,
+        bm,
+        bn,
+        &p,
+        &q,
+        r,
+        Mxfp8FeedbackOpts { rounds: 4, max_scale_bump: 1 },
+    )
+    .unwrap();
+
+    assert_eq!(audit.blocks_bumped, 1);
+    assert_eq!(scales_bf16[0], s0_bf16 + 1, "scale must bump to exact next BF16 step 1.0078125");
+
+    let s1 = f64::from(bf16_to_f32(scales_bf16[0]));
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    for i in 0..m {
+        for j in 0..n {
+            let tgt = p[i] * q[j];
+            let got = f64::from(decode_e4m3fn(w_bytes[i * n + j])) * s1 - w_orig[i * n + j];
+            num += got * tgt;
+            den += tgt * tgt;
+        }
+    }
+    let reloaded_gain = num / den;
+    assert!(
+        (reloaded_gain - audit.gain_ratio).abs() <= 1e-12,
+        "reloaded gain {reloaded_gain} != reported audit.gain_ratio {}",
+        audit.gain_ratio
+    );
+    assert!(reloaded_gain > 0.0, "reloaded BF16 sidecar edit must not vanish");
 }

@@ -8,7 +8,7 @@
 #[path = "mxfp8_formats.rs"]
 mod formats;
 
-pub use formats::{patch_bf16_in_place, patch_fp8_f32scale_in_place};
+pub use formats::{patch_bf16_in_place, patch_fp8_bf16scale_in_place, patch_fp8_f32scale_in_place};
 
 use crate::fp::f8_e4m3_to_f32;
 use crate::ops::sqrt_f64;

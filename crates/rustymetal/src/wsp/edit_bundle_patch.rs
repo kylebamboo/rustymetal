@@ -3,19 +3,20 @@
 
 use super::io::{
     STREAM_CHUNK_BYTES, StagedGuard, check_distinct_dirs, discover_shards_and_map,
-    patch_native_float_bytes, random_hex_16, read_config_num_layers, stage_cow_or_copy,
-    write_bytes_at_chunked,
+    patch_native_float_bytes, random_hex_16, read_config_num_layers,
+    read_config_weight_block_size, stage_cow_or_copy, write_bytes_at_chunked,
 };
 use super::targets::candidate_weight_names;
 use super::{EditBundle, EditBundleEntry, EditRegionScale};
 use crate::json;
 use crate::safetensors::{TensorInfo, parse_header_from_file, read_tensor_bytes_unmapped};
 use crate::sha256::Sha256;
+use crate::wsp::atomic_io::sync_parent_dir_with;
 use crate::{Dtype, Error, Result};
 use kernels::metal::sys::O_NOFOLLOW;
-use reference::fp::{bf16_to_f32, f32_to_bf16};
 use reference::mxfp8::{
-    Mxfp8FeedbackAudit, Mxfp8FeedbackOpts, patch_fp8_f32scale_in_place, patch_mxfp8_in_place,
+    Mxfp8FeedbackAudit, Mxfp8FeedbackOpts, patch_fp8_bf16scale_in_place,
+    patch_fp8_f32scale_in_place, patch_mxfp8_in_place,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
@@ -114,6 +115,7 @@ pub fn patch_safetensors_dir_from_edit_bundle(
     let (_canon_src, resolved_out) = check_distinct_dirs(src_dir, out_dir)?;
     let (shards, weight_map) = discover_shards_and_map(src_dir)?;
     let num_hidden_layers = read_config_num_layers(src_dir);
+    let config_weight_block_size = read_config_weight_block_size(src_dir)?;
 
     let mut shard_headers: HashMap<String, (usize, HashMap<String, TensorInfo>)> = HashMap::new();
     let load_shard_hdr =
@@ -212,16 +214,30 @@ pub fn patch_safetensors_dir_from_edit_bundle(
                                 )));
                             }
                         };
-                        let block_m = entry.out_features.div_ceil(grid_m);
-                        let block_n = entry.in_features.div_ceil(grid_n);
-                        if entry.out_features.div_ceil(block_m) != grid_m
-                            || entry.in_features.div_ceil(block_n) != grid_n
-                        {
+                        let (block_m, block_n) = if let Some((bm, bn)) = config_weight_block_size {
+                            let exp_gm = entry.out_features.div_ceil(bm);
+                            let exp_gn = entry.in_features.div_ceil(bn);
+                            if (grid_m, grid_n) != (exp_gm, exp_gn) {
+                                return Err(Error::InvalidArgument(format!(
+                                    "FP8 scale {scale_name:?} grid [{grid_m}, {grid_n}] does not match config weight_block_size [{bm}, {bn}] for weight [{}, {}] (expected [{exp_gm}, {exp_gn}])",
+                                    entry.out_features, entry.in_features
+                                )));
+                            }
+                            (bm, bn)
+                        } else if grid_m == entry.out_features && grid_n == 1 {
+                            (1, entry.in_features)
+                        } else if grid_m == 1 && grid_n == entry.in_features {
+                            (entry.out_features, 1)
+                        } else if grid_m == 1 && grid_n == 1 {
+                            (entry.out_features, entry.in_features)
+                        } else if grid_m == entry.out_features && grid_n == entry.in_features {
+                            (1, 1)
+                        } else {
                             return Err(Error::InvalidArgument(format!(
-                                "FP8 scale {scale_name:?} grid [{grid_m}, {grid_n}] incompatible with weight [{}, {}]",
+                                "FP8 block scale {scale_name:?} grid [{grid_m}, {grid_n}] for weight [{}, {}] requires explicit quantization_config.weight_block_size in config.json",
                                 entry.out_features, entry.in_features
                             )));
-                        }
+                        };
                         SpineFormatPlan::Fp8BlockScale {
                             scale_shard,
                             scale_data_start: s_ds,
@@ -419,48 +435,65 @@ pub fn patch_safetensors_dir_from_edit_bundle(
                 let s_staged_path = &staged_shards[scale_shard];
                 let mut s_raw =
                     read_tensor_bytes_unmapped(s_staged_path, *scale_data_start, scale_info)?;
-                let mut scales_f32: Vec<f32> = if scale_info.dtype == "F32" {
-                    s_raw
+                let (fmt_name, audit) = if scale_info.dtype == "F32" {
+                    let mut scales_f32: Vec<f32> = s_raw
                         .as_chunks::<4>()
                         .0
                         .iter()
                         .map(|&c| f32::from_le_bytes(c))
-                        .collect()
-                } else {
-                    s_raw
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
-                        .collect()
-                };
-                let audit = patch_fp8_f32scale_in_place(
-                    &mut w_bytes,
-                    &mut scales_f32,
-                    plan.entry.out_features,
-                    plan.entry.in_features,
-                    *block_m,
-                    *block_n,
-                    &p_scaled,
-                    &plan.entry.q_f64,
-                    plan.entry.rank,
-                    opts.mxfp8_opts,
-                )
-                .map_err(|e| {
-                    Error::InvalidArgument(format!(
-                        "FP8 block-scale patch failed for {}: {e}",
-                        plan.hf_weight_name
-                    ))
-                })?;
-                if scale_info.dtype == "F32" {
+                        .collect();
+                    let audit = patch_fp8_f32scale_in_place(
+                        &mut w_bytes,
+                        &mut scales_f32,
+                        plan.entry.out_features,
+                        plan.entry.in_features,
+                        *block_m,
+                        *block_n,
+                        &p_scaled,
+                        &plan.entry.q_f64,
+                        plan.entry.rank,
+                        opts.mxfp8_opts,
+                    )
+                    .map_err(|e| {
+                        Error::InvalidArgument(format!(
+                            "FP8 block-scale patch failed for {}: {e}",
+                            plan.hf_weight_name
+                        ))
+                    })?;
                     for (dst, &s) in s_raw.as_chunks_mut::<4>().0.iter_mut().zip(&scales_f32) {
                         *dst = s.to_le_bytes();
                     }
+                    ("FP8_F32SCALE", audit)
                 } else {
-                    for (dst, &s) in s_raw.as_chunks_mut::<2>().0.iter_mut().zip(&scales_f32) {
-                        *dst = f32_to_bf16(s).to_le_bytes();
+                    let mut scales_bf16: Vec<u16> = s_raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&c| u16::from_le_bytes(c))
+                        .collect();
+                    let audit = patch_fp8_bf16scale_in_place(
+                        &mut w_bytes,
+                        &mut scales_bf16,
+                        plan.entry.out_features,
+                        plan.entry.in_features,
+                        *block_m,
+                        *block_n,
+                        &p_scaled,
+                        &plan.entry.q_f64,
+                        plan.entry.rank,
+                        opts.mxfp8_opts,
+                    )
+                    .map_err(|e| {
+                        Error::InvalidArgument(format!(
+                            "FP8 block-scale patch failed for {}: {e}",
+                            plan.hf_weight_name
+                        ))
+                    })?;
+                    for (dst, &s) in s_raw.as_chunks_mut::<2>().0.iter_mut().zip(&scales_bf16) {
+                        *dst = s.to_le_bytes();
                     }
-                }
+                    ("FP8_BF16SCALE", audit)
+                };
                 let w_file = OpenOptions::new()
                     .write(true)
                     .custom_flags(O_NOFOLLOW)
@@ -483,7 +516,7 @@ pub fn patch_safetensors_dir_from_edit_bundle(
                     (*scale_data_start + scale_info.begin) as u64,
                     &s_raw,
                 )?;
-                ("FP8_F32SCALE", Some(scale_shard.clone()), audit)
+                (fmt_name, Some(scale_shard.clone()), audit)
             }
             SpineFormatPlan::NativeFloat(dt) => {
                 let audit = patch_native_float_bytes(
@@ -565,6 +598,7 @@ pub fn patch_safetensors_dir_from_edit_bundle(
         std::fs::rename(tmp, &dst).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
         guard.disarm(tmp);
     }
+    let _ = sync_parent_dir_with(&canon_out_dir, |dir| File::open(dir).and_then(|f| f.sync_all()))?;
 
     let wsp_patch_digest = digest_hasher.finalize_hex();
     let dirty_shards: Vec<String> = touched_shards.into_iter().collect();

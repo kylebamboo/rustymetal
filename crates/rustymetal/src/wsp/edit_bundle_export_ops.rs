@@ -1,6 +1,7 @@
 //! Header-only base-model metadata inspection (`config.json` / shard headers / `Gguf::open_external_header`)
 //! and exact low-rank factor extraction from `edits.json` / `session_state.json` ops (zero GPU).
 
+use super::pullback::effective_dir_f64_header_only;
 use super::super::io::{
     detect_loop_layers_from_config, discover_shards_and_map, read_config_num_layers,
 };
@@ -11,7 +12,7 @@ use super::super::{EditBundleEntry, EditRegionScale};
 use crate::gguf::{Gguf, Value};
 use crate::json::{self, Json};
 use crate::safetensors::parse_header_from_file;
-use crate::wsp::ops::{EditOp, NORM_PRESERVE_MAX_RATIO, dot_f64, norm_f64, normalize_f64};
+use crate::wsp::ops::{EditOp, NORM_PRESERVE_MAX_RATIO, dot_f64, norm_f64};
 use crate::wsp::report::ParsedReplayOp;
 use crate::wsp::session::DEFAULT_COLLINEARITY_FLOOR;
 use crate::wsp::verify_quant::{read_gguf_column_streaming, read_safetensors_column_streaming};
@@ -53,6 +54,8 @@ fn map_model_type_to_gguf_arch(model_type: &str) -> String {
         "glm4" | "glm4_moe" | "glm5" | "glm_loop" => "glm4",
         "deepseek_v2" | "deepseek_v3" => "deepseek2",
         "gemma4" | "gemma4_text" => "gemma4",
+        "inkling2" | "inkling2_text" => "inkling2",
+        "inkling2_loop" | "inkling2_loop_text" => "inkling2_loop",
         "llama" => "llama",
         other => other,
     }
@@ -104,6 +107,8 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
     let loop_layers = detect_loop_layers_from_config(model_path);
     let decoder_prefix = if weight_map.keys().any(|k| k.starts_with("model.language_model.layers.")) {
         "model.language_model.".to_string()
+    } else if weight_map.keys().any(|k| k.starts_with("model.llm.layers.")) {
+        "model.llm.".to_string()
     } else {
         "model.".to_string()
     };
@@ -262,10 +267,18 @@ fn append_factor_pair(
     add_rank: usize,
     add_p: &[f64],
     add_q: &[f64],
-) {
+) -> Result<()> {
     let old_r = *acc_rank;
-    let new_r = old_r + add_rank;
-    let mut next_p = vec![0.0_f64; out_f * new_r];
+    let new_r = old_r
+        .checked_add(add_rank)
+        .ok_or_else(|| Error::InvalidArgument("wsp export: combined rank overflow".into()))?;
+    let p_len = out_f
+        .checked_mul(new_r)
+        .ok_or_else(|| Error::InvalidArgument("wsp export: P buffer size overflow".into()))?;
+    let q_len = in_f
+        .checked_mul(new_r)
+        .ok_or_else(|| Error::InvalidArgument("wsp export: Q buffer size overflow".into()))?;
+    let mut next_p = vec![0.0_f64; p_len];
     for row in 0..out_f {
         for a in 0..old_r {
             next_p[row * new_r + a] = acc_p[row * old_r + a];
@@ -274,7 +287,7 @@ fn append_factor_pair(
             next_p[row * new_r + old_r + a] = add_p[row * add_rank + a];
         }
     }
-    let mut next_q = vec![0.0_f64; in_f * new_r];
+    let mut next_q = vec![0.0_f64; q_len];
     for row in 0..in_f {
         for a in 0..old_r {
             next_q[row * new_r + a] = acc_q[row * old_r + a];
@@ -286,6 +299,117 @@ fn append_factor_pair(
     *acc_rank = new_r;
     *acc_p = next_p;
     *acc_q = next_q;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_and_expand_add_low_rank(
+    layer: usize,
+    module: EditModule,
+    out_f: usize,
+    in_f: usize,
+    cols: &Option<Vec<u32>>,
+    r: usize,
+    u_f64: &[f64],
+    v_f64: &[f64],
+) -> Result<Vec<f64>> {
+    if r == 0 || out_f.checked_mul(r) != Some(u_f64.len()) {
+        return Err(Error::InvalidArgument(format!(
+            "wsp export: layer{layer}.{} AddLowRank U shape mismatch",
+            module.hf_name()
+        )));
+    }
+    match cols {
+        None => {
+            if in_f.checked_mul(r) != Some(v_f64.len()) {
+                return Err(Error::InvalidArgument(format!(
+                    "wsp export: layer{layer}.{} AddLowRank V shape mismatch",
+                    module.hf_name()
+                )));
+            }
+            Ok(v_f64.to_vec())
+        }
+        Some(cs) => {
+            if cs.len().checked_mul(r) != Some(v_f64.len()) {
+                return Err(Error::InvalidArgument(format!(
+                    "wsp export: layer{layer}.{} AddLowRank sparse V shape mismatch",
+                    module.hf_name()
+                )));
+            }
+            let q_len = in_f
+                .checked_mul(r)
+                .ok_or_else(|| Error::InvalidArgument("wsp export: Q buffer size overflow".into()))?;
+            let mut q = vec![0.0_f64; q_len];
+            for (j, &c_u32) in cs.iter().enumerate() {
+                let c = c_u32 as usize;
+                if c >= in_f {
+                    return Err(Error::InvalidArgument(format!(
+                        "wsp export: column {c} out of bounds for in_features {in_f}"
+                    )));
+                }
+                for a in 0..r {
+                    q[c * r + a] = v_f64[j * r + a];
+                }
+            }
+            Ok(q)
+        }
+    }
+}
+
+fn collect_col_op_touched_cols(
+    target_ops: &[&EditOp],
+    in_f: usize,
+    head_dim: Option<usize>,
+) -> Result<(BTreeSet<usize>, usize, Option<usize>)> {
+    let mut touched = BTreeSet::new();
+    let mut col_op_count = 0usize;
+    let mut first_col_op_idx = None;
+    for (idx, &op) in target_ops.iter().enumerate() {
+        match op {
+            EditOp::ProjectColumns { cols, .. } | EditOp::ScaleColumns { cols, .. } => {
+                col_op_count += 1;
+                if first_col_op_idx.is_none() {
+                    first_col_op_idx = Some(idx);
+                }
+                for &c in cols {
+                    if c >= in_f {
+                        return Err(Error::InvalidArgument(format!(
+                            "wsp export: column {c} out of bounds for in_features {in_f}"
+                        )));
+                    }
+                    touched.insert(c);
+                }
+            }
+            EditOp::ScaleAttentionHead { head, .. } => {
+                col_op_count += 1;
+                if first_col_op_idx.is_none() {
+                    first_col_op_idx = Some(idx);
+                }
+                let hd = head_dim.ok_or_else(|| {
+                    Error::InvalidArgument(
+                        "wsp export: ScaleAttentionHead requires head_dim in base model config/header".into(),
+                    )
+                })?;
+                let start = head
+                    .checked_mul(hd)
+                    .ok_or_else(|| Error::InvalidArgument("wsp export: ScaleAttentionHead offset overflow".into()))?;
+                let end = head
+                    .checked_add(1)
+                    .and_then(|h1| h1.checked_mul(hd))
+                    .ok_or_else(|| Error::InvalidArgument("wsp export: ScaleAttentionHead end overflow".into()))?;
+                if end > in_f {
+                    return Err(Error::InvalidArgument(format!(
+                        "wsp export: ScaleAttentionHead head {head} exceeds in_features {in_f}"
+                    )));
+                }
+                for c in start..end {
+                    touched.insert(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((touched, col_op_count, first_col_op_idx))
 }
 
 pub(super) fn ops_to_scaled_entries(
@@ -339,55 +463,67 @@ pub(super) fn ops_to_scaled_entries(
             continue;
         }
         let (tensor_name, out_f, in_f) = headers.resolve_shape_and_name(layer, module)?;
+        let (touched, col_op_count, first_col_op_idx) =
+            collect_col_op_touched_cols(&target_ops, in_f, headers.head_dim())?;
         let mut rank = 0usize;
         let mut p_acc = Vec::new();
         let mut q_acc = Vec::new();
-        let mut col_ops: Vec<&EditOp> = Vec::new();
 
+        // Rank-1 fast path ONLY when a single non-norm-preserving ProjectColumns has no preceding
+        // ops and no duplicate columns (so it operates strictly on base W_0).
+        let rank1_proj_fast = col_op_count == 1
+            && first_col_op_idx == Some(0)
+            && matches!(
+                target_ops[0],
+                EditOp::ProjectColumns { cols, norm_preserving: false, .. }
+                    if cols.len() == touched.len()
+            );
+
+        // When general column ops are present, fold all ops touching `touched` into `cur_cols`
+        // in exact source order, and emit additive ops ONLY on columns outside `touched`.
+        let use_col_replay = !touched.is_empty() && !rank1_proj_fast;
+        let touched_cols: Vec<usize> = if use_col_replay {
+            touched.iter().copied().collect()
+        } else {
+            Vec::new()
+        };
+        let mut orig_cols: HashMap<usize, Vec<f64>> = HashMap::with_capacity(touched_cols.len());
+        let mut cur_cols: HashMap<usize, Vec<f64>> = HashMap::with_capacity(touched_cols.len());
+        for &c in &touched_cols {
+            let col_vals = headers.read_column(&tensor_name, c)?;
+            orig_cols.insert(c, col_vals.clone());
+            cur_cols.insert(c, col_vals);
+        }
+
+        let hd = headers.head_dim().unwrap_or(0);
         for &op in &target_ops {
             match op {
                 EditOp::AddLowRank { cols, rank: r, u_f64, v_f64, .. } => {
                     let r = *r;
-                    if r == 0 || u_f64.len() != out_f * r {
-                        return Err(Error::InvalidArgument(format!(
-                            "wsp export: layer{layer}.{} AddLowRank U shape mismatch",
-                            module.hf_name()
-                        )));
-                    }
-                    let p_scaled: Vec<f64> = u_f64.iter().map(|&x| x * gain).collect();
-                    let q_full = match cols {
-                        None => {
-                            if v_f64.len() != in_f * r {
-                                return Err(Error::InvalidArgument(format!(
-                                    "wsp export: layer{layer}.{} AddLowRank V shape mismatch",
-                                    module.hf_name()
-                                )));
-                            }
-                            v_f64.clone()
-                        }
-                        Some(cs) => {
-                            if v_f64.len() != cs.len() * r {
-                                return Err(Error::InvalidArgument(format!(
-                                    "wsp export: layer{layer}.{} AddLowRank sparse V shape mismatch",
-                                    module.hf_name()
-                                )));
-                            }
-                            let mut q = vec![0.0_f64; in_f * r];
-                            for (j, &c_u32) in cs.iter().enumerate() {
-                                let c = c_u32 as usize;
-                                if c >= in_f {
-                                    return Err(Error::InvalidArgument(format!(
-                                        "wsp export: column {c} out of bounds for in_features {in_f}"
-                                    )));
-                                }
+                    let mut q_full = validate_and_expand_add_low_rank(
+                        layer, module, out_f, in_f, cols, r, u_f64, v_f64,
+                    )?;
+                    for &c in &touched_cols {
+                        let q_slice = &q_full[c * r..(c + 1) * r];
+                        if q_slice.iter().any(|&x| x != 0.0)
+                            && let Some(col_vec) = cur_cols.get_mut(&c)
+                        {
+                            for (row, dst) in col_vec.iter_mut().enumerate() {
+                                let mut delta = 0.0_f64;
                                 for a in 0..r {
-                                    q[c * r + a] = v_f64[j * r + a];
+                                    delta += u_f64[row * r + a] * q_slice[a];
                                 }
+                                *dst += delta;
                             }
-                            q
                         }
-                    };
-                    append_factor_pair(out_f, in_f, &mut rank, &mut p_acc, &mut q_acc, r, &p_scaled, &q_full);
+                        q_full[c * r..(c + 1) * r].fill(0.0);
+                    }
+                    if !use_col_replay || q_full.iter().any(|&x| x != 0.0) {
+                        let p_scaled: Vec<f64> = u_f64.iter().map(|&x| x * gain).collect();
+                        append_factor_pair(
+                            out_f, in_f, &mut rank, &mut p_acc, &mut q_acc, r, &p_scaled, &q_full,
+                        )?;
+                    }
                 }
                 EditOp::AddRank1 { cols, u_f32, v_f32, alpha, .. } => {
                     let alpha = *alpha;
@@ -400,106 +536,93 @@ pub(super) fn ops_to_scaled_entries(
                             module.hf_name()
                         )));
                     }
-                    let p_col: Vec<f64> = u_f32.iter().map(|&u| gain * f64::from(alpha) * f64::from(u)).collect();
                     let mut q_col = vec![0.0_f64; in_f];
+                    let a_f64 = f64::from(alpha);
                     for (&c, &v) in cols.iter().zip(v_f32.iter()) {
                         if c >= in_f {
                             return Err(Error::InvalidArgument(format!(
                                 "wsp export: column {c} out of bounds for in_features {in_f}"
                             )));
                         }
-                        q_col[c] += f64::from(v);
+                        let vf = f64::from(v);
+                        if let Some(col_vec) = cur_cols.get_mut(&c) {
+                            let av = a_f64 * vf;
+                            for (dst, &u) in col_vec.iter_mut().zip(u_f32.iter()) {
+                                *dst += av * f64::from(u);
+                            }
+                        } else {
+                            q_col[c] += vf;
+                        }
                     }
-                    append_factor_pair(out_f, in_f, &mut rank, &mut p_acc, &mut q_acc, 1, &p_col, &q_col);
+                    if !use_col_replay || q_col.iter().any(|&x| x != 0.0) {
+                        let p_col: Vec<f64> =
+                            u_f32.iter().map(|&u| gain * a_f64 * f64::from(u)).collect();
+                        append_factor_pair(
+                            out_f, in_f, &mut rank, &mut p_acc, &mut q_acc, 1, &p_col, &q_col,
+                        )?;
+                    }
                 }
-                EditOp::ProjectColumns { .. }
-                | EditOp::ScaleColumns { .. }
-                | EditOp::ScaleAttentionHead { .. } => col_ops.push(op),
+                EditOp::ProjectColumns { cols, dir_f32, alpha, .. } => {
+                    if dir_f32.len() != out_f {
+                        return Err(Error::InvalidArgument(format!(
+                            "wsp export: ProjectColumns dir_f32 len {} != out_features {out_f}",
+                            dir_f32.len()
+                        )));
+                    }
+                    if *alpha == 0.0 || cols.is_empty() {
+                        continue;
+                    }
+                    let d_f64: Vec<f64> = dir_f32.iter().map(|&x| f64::from(x)).collect();
+                    let d_unit = effective_dir_f64_header_only(headers, layer, module, &d_f64)?;
+                    if rank1_proj_fast {
+                        let p_col: Vec<f64> =
+                            d_unit.iter().map(|&u| -gain * f64::from(*alpha) * u).collect();
+                        let mut q_col = vec![0.0_f64; in_f];
+                        for &c in cols {
+                            let w_col = headers.read_column(&tensor_name, c)?;
+                            q_col[c] += dot_f64(&d_unit, &w_col);
+                        }
+                        append_factor_pair(
+                            out_f, in_f, &mut rank, &mut p_acc, &mut q_acc, 1, &p_col, &q_col,
+                        )?;
+                    } else {
+                        apply_col_op_host(op, &mut cur_cols, hd, Some(&d_unit))?;
+                    }
+                }
+                EditOp::ScaleColumns { .. } | EditOp::ScaleAttentionHead { .. } => {
+                    apply_col_op_host(op, &mut cur_cols, hd, None)?;
+                }
                 _ => unreachable!(),
             }
         }
 
-        if col_ops.len() == 1
-            && let EditOp::ProjectColumns { cols, dir_f32, alpha, norm_preserving: false, .. } = col_ops[0]
-        {
-            if *alpha != 0.0 && !cols.is_empty() {
-                if dir_f32.len() != out_f {
-                    return Err(Error::InvalidArgument(format!(
-                        "wsp export: ProjectColumns dir_f32 len {} != out_features {out_f}",
-                        dir_f32.len()
-                    )));
-                }
-                let d_f64: Vec<f64> = dir_f32.iter().map(|&x| f64::from(x)).collect();
-                let d_unit = normalize_f64(&d_f64)?;
-                let p_col: Vec<f64> = d_unit.iter().map(|&u| -gain * f64::from(*alpha) * u).collect();
-                let mut q_col = vec![0.0_f64; in_f];
-                for &c in cols {
-                    if c >= in_f {
-                        return Err(Error::InvalidArgument(format!(
-                            "wsp export: column {c} out of bounds for in_features {in_f}"
-                        )));
+        if use_col_replay {
+            let changed_cols: Vec<usize> = touched_cols
+                .into_iter()
+                .filter(|c| orig_cols[c] != cur_cols[c])
+                .collect();
+            let r_cols = changed_cols.len();
+            if r_cols > 0 {
+                let p_len = out_f
+                    .checked_mul(r_cols)
+                    .ok_or_else(|| Error::InvalidArgument("wsp export: P column buffer overflow".into()))?;
+                let q_len = in_f
+                    .checked_mul(r_cols)
+                    .ok_or_else(|| Error::InvalidArgument("wsp export: Q column buffer overflow".into()))?;
+                let mut p_cols = vec![0.0_f64; p_len];
+                let mut q_cols = vec![0.0_f64; q_len];
+                for (j, &c) in changed_cols.iter().enumerate() {
+                    let o = &orig_cols[&c];
+                    let n = &cur_cols[&c];
+                    for row in 0..out_f {
+                        p_cols[row * r_cols + j] = gain * (n[row] - o[row]);
                     }
-                    let w_col = headers.read_column(&tensor_name, c)?;
-                    q_col[c] += dot_f64(&d_unit, &w_col);
+                    q_cols[c * r_cols + j] = 1.0_f64;
                 }
-                append_factor_pair(out_f, in_f, &mut rank, &mut p_acc, &mut q_acc, 1, &p_col, &q_col);
+                append_factor_pair(
+                    out_f, in_f, &mut rank, &mut p_acc, &mut q_acc, r_cols, &p_cols, &q_cols,
+                )?;
             }
-        } else if !col_ops.is_empty() {
-            let mut touched: BTreeSet<usize> = BTreeSet::new();
-            for &op in &col_ops {
-                match op {
-                    EditOp::ProjectColumns { cols, .. } | EditOp::ScaleColumns { cols, .. } => {
-                        for &c in cols {
-                            if c >= in_f {
-                                return Err(Error::InvalidArgument(format!(
-                                    "wsp export: column {c} out of bounds for in_features {in_f}"
-                                )));
-                            }
-                            touched.insert(c);
-                        }
-                    }
-                    EditOp::ScaleAttentionHead { head, .. } => {
-                        let hd = headers.head_dim().ok_or_else(|| {
-                            Error::InvalidArgument(
-                                "wsp export: ScaleAttentionHead requires head_dim in base model config/header".into(),
-                            )
-                        })?;
-                        let end = (head + 1) * hd;
-                        if end > in_f {
-                            return Err(Error::InvalidArgument(format!(
-                                "wsp export: ScaleAttentionHead head {head} exceeds in_features {in_f}"
-                            )));
-                        }
-                        for c in (head * hd)..end {
-                            touched.insert(c);
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            let touched_cols: Vec<usize> = touched.into_iter().collect();
-            let mut orig_cols: HashMap<usize, Vec<f64>> = HashMap::with_capacity(touched_cols.len());
-            let mut cur_cols: HashMap<usize, Vec<f64>> = HashMap::with_capacity(touched_cols.len());
-            for &c in &touched_cols {
-                let col_vals = headers.read_column(&tensor_name, c)?;
-                orig_cols.insert(c, col_vals.clone());
-                cur_cols.insert(c, col_vals);
-            }
-            for &op in &col_ops {
-                apply_col_op_host(op, &mut cur_cols, headers.head_dim().unwrap_or(0))?;
-            }
-            let r_cols = touched_cols.len();
-            let mut p_cols = vec![0.0_f64; out_f * r_cols];
-            let mut q_cols = vec![0.0_f64; in_f * r_cols];
-            for (j, &c) in touched_cols.iter().enumerate() {
-                let o = &orig_cols[&c];
-                let n = &cur_cols[&c];
-                for row in 0..out_f {
-                    p_cols[row * r_cols + j] = gain * (n[row] - o[row]);
-                }
-                q_cols[c * r_cols + j] = 1.0_f64;
-            }
-            append_factor_pair(out_f, in_f, &mut rank, &mut p_acc, &mut q_acc, r_cols, &p_cols, &q_cols);
         }
 
         if rank > 0 {
@@ -522,6 +645,7 @@ fn apply_col_op_host(
     op: &EditOp,
     cur_cols: &mut HashMap<usize, Vec<f64>>,
     head_dim: usize,
+    pulled_dir: Option<&[f64]>,
 ) -> Result<()> {
     match op {
         EditOp::ScaleColumns { cols, scale, .. } => {
@@ -539,7 +663,14 @@ fn apply_col_op_host(
         EditOp::ScaleAttentionHead { head, scale, .. } => {
             let s = f64::from(*scale);
             if s != 1.0 {
-                for c in (head * head_dim)..((head + 1) * head_dim) {
+                let start = head
+                    .checked_mul(head_dim)
+                    .ok_or_else(|| Error::InvalidArgument("wsp export: ScaleAttentionHead offset overflow".into()))?;
+                let end = head
+                    .checked_add(1)
+                    .and_then(|h1| h1.checked_mul(head_dim))
+                    .ok_or_else(|| Error::InvalidArgument("wsp export: ScaleAttentionHead end overflow".into()))?;
+                for c in start..end {
                     if let Some(v) = cur_cols.get_mut(&c) {
                         for x in v.iter_mut() {
                             *x *= s;
@@ -548,16 +679,17 @@ fn apply_col_op_host(
                 }
             }
         }
-        EditOp::ProjectColumns { cols, dir_f32, alpha, norm_preserving, .. } => {
+        EditOp::ProjectColumns { cols, alpha, norm_preserving, .. } => {
             let a = f64::from(*alpha);
             if a != 0.0 {
-                let d_f64: Vec<f64> = dir_f32.iter().map(|&x| f64::from(x)).collect();
-                let d_unit = normalize_f64(&d_f64)?;
+                let d_unit = pulled_dir.ok_or_else(|| {
+                    Error::Internal("wsp export: missing pulled-back direction for ProjectColumns".into())
+                })?;
                 for &c in cols {
                     if let Some(v) = cur_cols.get_mut(&c) {
                         let old_norm = if *norm_preserving { norm_f64(v) } else { 0.0 };
-                        let proj = a * dot_f64(&d_unit, v);
-                        for (x, &u) in v.iter_mut().zip(&d_unit) {
+                        let proj = a * dot_f64(d_unit, v);
+                        for (x, &u) in v.iter_mut().zip(d_unit) {
                             *x -= proj * u;
                         }
                         if *norm_preserving {

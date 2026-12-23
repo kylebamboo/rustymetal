@@ -131,8 +131,8 @@ fn edit_bundle_safetensors_roundtrip_region_scaling_and_refusals() {
         (
             "rank_over_max",
             vec![
-                ("layer0.self_attn.o_proj.P", "F32", vec![4, MAX_LOW_RANK + 1], f32_bytes(&vec![0.1; 4 * (MAX_LOW_RANK + 1)])),
-                ("layer0.self_attn.o_proj.Q", "F32", vec![4, MAX_LOW_RANK + 1], f32_bytes(&vec![0.1; 4 * (MAX_LOW_RANK + 1)])),
+                ("layer0.self_attn.o_proj.P", "F32", vec![64, MAX_LOW_RANK + 1], f32_bytes(&vec![0.1; 64 * (MAX_LOW_RANK + 1)])),
+                ("layer0.self_attn.o_proj.Q", "F32", vec![64, MAX_LOW_RANK + 1], f32_bytes(&vec![0.1; 64 * (MAX_LOW_RANK + 1)])),
             ],
         ),
         (
@@ -189,6 +189,45 @@ fn edit_bundle_safetensors_roundtrip_region_scaling_and_refusals() {
     assert_eq!(tp.entries.len(), 1);
     assert_eq!((tp.entries[0].out_features, tp.entries[0].in_features, tp.entries[0].rank), (3, 4, 2));
     assert_eq!(tp.entries[0].p_f64, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+
+    let (sq_p_vals, sq_q_vals): (Vec<f32>, Vec<f32>) = (
+        (0..4 * 64).map(|k| (k as f32) * 0.25).collect(),
+        (0..4 * 64).map(|k| -1.0 + (k as f32) * 0.125).collect(),
+    );
+    let sq_path = tmp.0.join("square-transposed-4x64.safetensors");
+    std::fs::write(&sq_path, encode_raw_safetensors(&[
+        ("layer1.self_attn.o_proj.P", "F32", &[4, 64], &f32_bytes(&sq_p_vals)),
+        ("layer1.self_attn.o_proj.Q", "F32", &[4, 64], &f32_bytes(&sq_q_vals)),
+    ], &[]).unwrap()).unwrap();
+    let sq = parse_edit_bundle_safetensors(&sq_path).unwrap();
+    assert_eq!((sq.entries[0].out_features, sq.entries[0].in_features, sq.entries[0].rank), (64, 64, 4));
+    for d in 0..64 {
+        for r in 0..4 {
+            assert_eq!(sq.entries[0].p_f64[d * 4 + r], f64::from(sq_p_vals[r * 64 + d]));
+            assert_eq!(sq.entries[0].q_f64[d * 4 + r], f64::from(sq_q_vals[r * 64 + d]));
+        }
+    }
+    let tiny_sq_path = tmp.0.join("square-transposed-2x16.safetensors");
+    std::fs::write(&tiny_sq_path, encode_raw_safetensors(&[
+        ("layer2.self_attn.o_proj.P", "F32", &[2, 16], &f32_bytes(&[0.5; 32])),
+        ("layer2.self_attn.o_proj.Q", "F32", &[2, 16], &f32_bytes(&[0.25; 32])),
+    ], &[]).unwrap()).unwrap();
+    let tsq = parse_edit_bundle_safetensors(&tiny_sq_path).unwrap();
+    assert_eq!((tsq.entries[0].out_features, tsq.entries[0].in_features, tsq.entries[0].rank), (16, 16, 2));
+    // Ambiguous equal-axis [4, 4] refuses without factor_layout; explicit metadata resolves.
+    let amb_vals: Vec<f32> = (0..16).map(|k| k as f32).collect();
+    let amb_path = tmp.0.join("ambiguous-4x4.safetensors");
+    std::fs::write(&amb_path, encode_raw_safetensors(&[
+        ("layer0.self_attn.o_proj.P", "F32", &[4, 4], &f32_bytes(&amb_vals)),
+        ("layer0.self_attn.o_proj.Q", "F32", &[4, 4], &f32_bytes(&amb_vals)),
+    ], &[]).unwrap()).unwrap();
+    assert!(parse_edit_bundle_safetensors(&amb_path).is_err());
+    let amb_rbyd = tmp.0.join("explicit-4x4-rbyd.safetensors");
+    std::fs::write(&amb_rbyd, encode_raw_safetensors(&[
+        ("layer0.self_attn.o_proj.P", "F32", &[4, 4], &f32_bytes(&amb_vals)),
+        ("layer0.self_attn.o_proj.Q", "F32", &[4, 4], &f32_bytes(&amb_vals)),
+    ], &[("factor_layout", "r_by_dim")]).unwrap()).unwrap();
+    assert_eq!(parse_edit_bundle_safetensors(&amb_rbyd).unwrap().entries[0].p_f64[1], 4.0);
 }
 
 #[test]

@@ -11,6 +11,11 @@
 //! 4. Runtime `--wsp-patch` alignment with `.safetensors` edit bundles (`apply_wsp_patch_file`).
 //! 5. Unified `rustymetal wsp apply-edits` with `session_state.json` v1 and `edit.safetensors`.
 
+#[path = "support/gemma4_safetensors.rs"]
+mod g4st;
+#[path = "wsp_export_and_guards/round1_fixes.rs"]
+mod round1_fixes;
+
 use reference::dtype::Dtype;
 use reference::fp::f32_to_bf16;
 use reference::rng::Rng;

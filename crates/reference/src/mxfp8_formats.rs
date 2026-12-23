@@ -32,6 +32,38 @@ fn bumped_f32_scale(orig_scale: f32, max_abs: f64, max_scale_bump: u8) -> Result
     Ok(cand)
 }
 
+fn bumped_bf16_scale(orig_scale: f32, max_abs: f64, max_scale_bump: u8) -> Result<f32, &'static str> {
+    let s0 = f64::from(orig_scale);
+    if max_scale_bump == 0 || max_abs <= f64::from(E4M3FN_MAX_FINITE) * s0 {
+        return Ok(orig_scale);
+    }
+    let cap_mult = if max_scale_bump >= 63 { f64::INFINITY } else { (1u64 << max_scale_bump) as f64 };
+    let cap = s0 * cap_mult;
+    let needed = (max_abs / f64::from(E4M3FN_MAX_FINITE)).min(cap);
+    let needed_f32 = needed as f32;
+    if !needed_f32.is_finite() || needed_f32 <= 0.0 {
+        return Err("FP8 BF16 scale overflow during tile bump");
+    }
+    let mut bf = f32_to_bf16(needed_f32);
+    let mut cand = bf16_to_f32(bf);
+    if !cand.is_finite() || cand <= 0.0 {
+        return Err("FP8 BF16 scale overflow during tile bump");
+    }
+    if cand < orig_scale {
+        bf = f32_to_bf16(orig_scale);
+        cand = bf16_to_f32(bf);
+    }
+    if f64::from(cand) < needed {
+        let next_bf = bf.saturating_add(1);
+        let next = bf16_to_f32(next_bf);
+        if !next.is_finite() {
+            return Err("FP8 BF16 scale overflow during tile bump");
+        }
+        cand = next;
+    }
+    Ok(cand)
+}
+
 /// Apply T0 row-by-row frozen-scale subspace error feedback to `F8_E4M3` weights with `F32`
 /// per-row or 2-D `[block_m, block_n]` block scales (e.g., `[128, 128]` tiles).
 ///
@@ -53,6 +85,60 @@ pub fn patch_fp8_f32scale_in_place(
     q_in: &[f64],
     r: usize,
     opts: Mxfp8FeedbackOpts,
+) -> Result<Mxfp8FeedbackAudit, &'static str> {
+    patch_fp8_blockscale_inner(w_bytes, scales, m, n, block_m, block_n, p_in, q_in, r, opts, false)
+}
+
+/// Like [`patch_fp8_f32scale_in_place`], for `BF16` sidecar block scales (`u16` little-endian
+/// BF16 bits). Selects the final finite `BF16`-representable tile scale BEFORE freezing each tile
+/// and uses its widened `f32` value for every encode, zero-edit row re-encode, and audit metric
+/// so on-disk BF16 storage never diverges from the reported gain or `blocks_bumped`.
+#[allow(clippy::too_many_arguments)]
+pub fn patch_fp8_bf16scale_in_place(
+    w_bytes: &mut [u8],
+    scales_bf16: &mut [u16],
+    m: usize,
+    n: usize,
+    block_m: usize,
+    block_n: usize,
+    p_in: &[f64],
+    q_in: &[f64],
+    r: usize,
+    opts: Mxfp8FeedbackOpts,
+) -> Result<Mxfp8FeedbackAudit, &'static str> {
+    let mut scales_f32: Vec<f32> = scales_bf16.iter().map(|&b| bf16_to_f32(b)).collect();
+    let audit = patch_fp8_blockscale_inner(
+        w_bytes,
+        &mut scales_f32,
+        m,
+        n,
+        block_m,
+        block_n,
+        p_in,
+        q_in,
+        r,
+        opts,
+        true,
+    )?;
+    for (dst, &s) in scales_bf16.iter_mut().zip(&scales_f32) {
+        *dst = f32_to_bf16(s);
+    }
+    Ok(audit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_fp8_blockscale_inner(
+    w_bytes: &mut [u8],
+    scales: &mut [f32],
+    m: usize,
+    n: usize,
+    block_m: usize,
+    block_n: usize,
+    p_in: &[f64],
+    q_in: &[f64],
+    r: usize,
+    opts: Mxfp8FeedbackOpts,
+    bf16_scales: bool,
 ) -> Result<Mxfp8FeedbackAudit, &'static str> {
     validate_common_inputs(m, n, p_in, q_in, r, opts.rounds)?;
     if block_m == 0 || block_n == 0 {
@@ -109,7 +195,11 @@ pub fn patch_fp8_f32scale_in_place(
                 }
             }
             if tile_max_abs > f64::from(E4M3FN_MAX_FINITE) * f64::from(new_scales[tile_idx]) {
-                let bumped = bumped_f32_scale(orig_scales[tile_idx], tile_max_abs, opts.max_scale_bump)?;
+                let bumped = if bf16_scales {
+                    bumped_bf16_scale(orig_scales[tile_idx], tile_max_abs, opts.max_scale_bump)?
+                } else {
+                    bumped_f32_scale(orig_scales[tile_idx], tile_max_abs, opts.max_scale_bump)?
+                };
                 if bumped > new_scales[tile_idx] {
                     new_scales[tile_idx] = bumped;
                 }

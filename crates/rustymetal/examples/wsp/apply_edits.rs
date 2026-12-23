@@ -21,7 +21,7 @@ use rustymetal::wsp::report::{
 };
 use rustymetal::wsp::{
     EditRegionScale, MAX_WSP_JSON_BYTES, Mxfp8FeedbackOpts, ParsedSessionState,
-    PatchEditBundleOpts, SESSION_JSON_FORMAT, WeightEditSession, apply_wsp_patch_str,
+    PatchEditBundleOpts, SESSION_JSON_FORMAT, WeightEditSession,
     detach_mapped_float_wsp_targets, format_patch_manifest_json, format_patch_report_json,
     parse_edit_bundle_safetensors, patch_safetensors_dir_from_edit_bundle, read_bounded_utf8,
     save_patched_gguf_cow, write_atomic_file,
@@ -100,12 +100,15 @@ pub fn parse(args: &[String]) -> ApplyEditsArgs {
     let mut edits: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
     let mut scale = 1.0_f64;
+    let mut scale_set = false;
     let mut loop_scale: Option<f64> = None;
     let mut coda_scale: Option<f64> = None;
     let mut mtp_scale: Option<f64> = None;
     let mut loop_layers: Option<Range<usize>> = None;
     let mut feedback_rounds = 4usize;
+    let mut feedback_rounds_set = false;
     let mut max_scale_bump = 1u8;
+    let mut max_scale_bump_set = false;
     let mut include_mtp = true;
     let mut copy_shards = false;
     let mut dirty_shards_only = false;
@@ -127,6 +130,7 @@ pub fn parse(args: &[String]) -> ApplyEditsArgs {
             out = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--scale=") {
             scale = parse_finite_f64("--scale", v).unwrap_or_else(|e| die_usage(&e));
+            scale_set = true;
         } else if let Some(v) = arg.strip_prefix("--loop-scale=") {
             loop_scale = Some(parse_finite_f64("--loop-scale", v).unwrap_or_else(|e| die_usage(&e)));
         } else if let Some(v) = arg.strip_prefix("--coda-scale=") {
@@ -139,10 +143,12 @@ pub fn parse(args: &[String]) -> ApplyEditsArgs {
             feedback_rounds = v
                 .parse()
                 .unwrap_or_else(|_| die_usage(&format!("--feedback-rounds must be 1..=16, got {v:?}")));
+            feedback_rounds_set = true;
         } else if let Some(v) = arg.strip_prefix("--max-scale-bump=") {
             max_scale_bump = v
                 .parse()
                 .unwrap_or_else(|_| die_usage(&format!("--max-scale-bump must be u8, got {v:?}")));
+            max_scale_bump_set = true;
         } else {
             match arg.as_str() {
                 "-h" | "--help" => {
@@ -155,6 +161,7 @@ pub fn parse(args: &[String]) -> ApplyEditsArgs {
                 "--scale" => {
                     let v = take(&mut it, "--scale");
                     scale = parse_finite_f64("--scale", &v).unwrap_or_else(|e| die_usage(&e));
+                    scale_set = true;
                 }
                 "--loop-scale" => {
                     let v = take(&mut it, "--loop-scale");
@@ -177,12 +184,14 @@ pub fn parse(args: &[String]) -> ApplyEditsArgs {
                     feedback_rounds = v.parse().unwrap_or_else(|_| {
                         die_usage(&format!("--feedback-rounds must be 1..=16, got {v:?}"))
                     });
+                    feedback_rounds_set = true;
                 }
                 "--max-scale-bump" => {
                     let v = take(&mut it, "--max-scale-bump");
                     max_scale_bump = v.parse().unwrap_or_else(|_| {
                         die_usage(&format!("--max-scale-bump must be u8, got {v:?}"))
                     });
+                    max_scale_bump_set = true;
                 }
                 "--no-mtp" => include_mtp = false,
                 "--copy-shards" => copy_shards = true,
@@ -202,6 +211,27 @@ pub fn parse(args: &[String]) -> ApplyEditsArgs {
     };
     if dirty_shards_only && is_gguf_path(&model) {
         die_usage("--dirty-shards-only requires a safetensors directory --model (not .gguf)");
+    }
+    if !is_safetensors_path(&edits) {
+        if dirty_shards_only {
+            die_usage("--dirty-shards-only requires a .safetensors --edits bundle");
+        }
+        if scale_set
+            || loop_scale.is_some()
+            || coda_scale.is_some()
+            || mtp_scale.is_some()
+            || loop_layers.is_some()
+        {
+            die_usage(
+                "--scale/--loop-scale/--coda-scale/--mtp-scale/--loop-layers require a .safetensors --edits bundle",
+            );
+        }
+        if !include_mtp {
+            die_usage("--no-mtp requires a .safetensors --edits bundle");
+        }
+        if feedback_rounds_set || max_scale_bump_set {
+            die_usage("--feedback-rounds/--max-scale-bump require a .safetensors --edits bundle");
+        }
     }
     // Preserve fail-closed mixed-HF refusal for JSON replay; `.safetensors` edit bundles support
     // quantized/mixed HF dirs (MXFP8, FP8+F32Scale, BF16 spine) natively with zero GPU init.
@@ -255,13 +285,14 @@ fn run_edit_bundle_safetensors_dir(args: &ApplyEditsArgs) -> Result<()> {
         dirty_shards_only: args.dirty_shards_only,
     };
     let report = patch_safetensors_dir_from_edit_bundle(&args.model, &bundle, &args.out, &opts)?;
+    let active = [args.edits.as_path()];
     let report_path = args.out.join("wsp_patch_report.json");
     let report_json = format_patch_report_json(&args.model, &args.edits, &args.out, &report);
-    write_atomic_file(&report_path, "patch-report", report_json.as_bytes(), &[])?;
+    write_atomic_file(&report_path, "patch-report", report_json.as_bytes(), &active)?;
     if args.dirty_shards_only {
         let manifest_path = args.out.join("patch_manifest.json");
         let manifest_json = format_patch_manifest_json(&args.model, &args.edits, &report);
-        write_atomic_file(&manifest_path, "patch-manifest", manifest_json.as_bytes(), &[])?;
+        write_atomic_file(&manifest_path, "patch-manifest", manifest_json.as_bytes(), &active)?;
     }
     println!("{}", args.out.display());
     Ok(())
@@ -296,6 +327,11 @@ pub fn run(args: &ApplyEditsArgs) -> Result<()> {
     let root = json::parse(&edits_text)?;
     let is_session = is_session_json(&root);
     if is_session {
+        if is_gguf_path(&args.model) {
+            return Err(Error::Unsupported(
+                "apply-edits: session_state.json replay onto .gguf requires edits.json or edit.safetensors".into(),
+            ));
+        }
         let _ = ParsedSessionState::from_file(&args.edits)?;
     } else {
         let _ = parse_edits_json_v2(&edits_text)?;
@@ -303,14 +339,7 @@ pub fn run(args: &ApplyEditsArgs) -> Result<()> {
 
     if is_gguf_path(&args.model) {
         let (mut model, _) = load_wsp_model(&args.model, args.device, false)?;
-        let session = if is_session {
-            let _ = apply_wsp_patch_str(&mut model, None, &edits_text)?;
-            return Err(Error::Unsupported(
-                "apply-edits: session_state.json replay onto .gguf requires edits.json or edit.safetensors".into(),
-            ));
-        } else {
-            replay_edits_json(&mut model, None, &edits_text)?
-        };
+        let session = replay_edits_json(&mut model, None, &edits_text)?;
         if args.low_mem {
             rustymetal::alloc::clear_cache();
         }

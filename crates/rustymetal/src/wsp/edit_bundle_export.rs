@@ -6,17 +6,21 @@
 
 #[path = "edit_bundle_export_ops.rs"]
 mod ops_extract;
+#[path = "edit_bundle_export_pullback.rs"]
+mod pullback;
 
-use super::io::check_distinct_dirs;
+use super::io::{check_distinct_dirs, resolve_path_no_create};
 use super::{
     EditBundleEntry, EditRegionScale, ExportDtype, parse_edit_bundle_safetensors,
-    save_edit_bundle_safetensors_with_dtype,
+    save_edit_bundle_safetensors_with_dtype_and_inputs,
 };
 use crate::gguf::{GgmlType, Value};
 use crate::gguf_write::{GgufWriter, TensorSpec};
 use crate::json::{self, Json};
 use crate::safetensors::encode_raw_safetensors;
-use crate::wsp::atomic_io::{MAX_WSP_JSON_BYTES, read_bounded_utf8, write_atomic_file};
+use crate::wsp::atomic_io::{
+    MAX_WSP_JSON_BYTES, check_write_destination, read_bounded_utf8, write_atomic_file,
+};
 use crate::wsp::report::{ParsedReplayOp, parse_edits_json_v2};
 use crate::wsp::state::{ParsedSessionState, SESSION_JSON_FORMAT};
 use crate::{Error, Result};
@@ -124,6 +128,7 @@ fn write_peft_export(
     dtype: ExportDtype,
     decoder_prefix: &str,
     shared_plural: bool,
+    active_inputs: &[&Path],
 ) -> Result<()> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
@@ -165,7 +170,12 @@ fn write_peft_export(
         .map(|(n, s, b)| (n.as_str(), st_dt, s.as_slice(), b.as_slice()))
         .collect();
     let st_bytes = encode_raw_safetensors(&refs, &[("format", "pt")])?;
-    write_atomic_file(&out_dir.join("adapter_model.safetensors"), "peft-st", &st_bytes, &[])?;
+    write_atomic_file(
+        &out_dir.join("adapter_model.safetensors"),
+        "peft-st",
+        &st_bytes,
+        active_inputs,
+    )?;
 
     let str_ = |s: &str| Json::String(s.to_string());
     let mut fields: Vec<(String, Json)> = vec![
@@ -215,7 +225,12 @@ fn write_peft_export(
         cfg.push_str(if i + 1 < fields.len() { ",\n" } else { "\n" });
     }
     cfg.push_str("}\n");
-    write_atomic_file(&out_dir.join("adapter_config.json"), "peft-cfg", cfg.as_bytes(), &[])
+    write_atomic_file(
+        &out_dir.join("adapter_config.json"),
+        "peft-cfg",
+        cfg.as_bytes(),
+        active_inputs,
+    )
 }
 
 fn write_gguf_lora_export(
@@ -223,6 +238,7 @@ fn write_gguf_lora_export(
     entries: &[EditBundleEntry],
     dtype: ExportDtype,
     gguf_arch: &str,
+    active_inputs: &[&Path],
 ) -> Result<()> {
     let max_r = entries.iter().map(|e| e.rank).max().unwrap_or(1);
     let alpha_f64 = max_r as f64;
@@ -270,7 +286,53 @@ fn write_gguf_lora_export(
         w.write_tensor(p)?;
     }
     let buf = w.finish()?;
-    write_atomic_file(out_file, "gguf-lora", &buf, &[])
+    write_atomic_file(out_file, "gguf-lora", &buf, active_inputs)
+}
+
+fn check_export_destination(
+    model_path: &Path,
+    edits_path: &Path,
+    out_path: &Path,
+    format: ExportFormat,
+) -> Result<()> {
+    let resolved_out = resolve_path_no_create(out_path)?;
+    if model_path.is_dir() {
+        let canon_model = std::fs::canonicalize(model_path)
+            .map_err(|e| Error::Io(format!("{}: {e}", model_path.display())))?;
+        if resolved_out == canon_model || resolved_out.starts_with(&canon_model) {
+            return Err(Error::InvalidArgument(format!(
+                "refusing in-place checkpoint overwrite: out ({}) resolves inside --model ({})",
+                out_path.display(),
+                model_path.display()
+            )));
+        }
+    }
+    match format {
+        ExportFormat::Peft => {
+            if model_path.is_dir() {
+                let _ = check_distinct_dirs(model_path, out_path)?;
+            }
+            match std::fs::symlink_metadata(out_path) {
+                Ok(md) => {
+                    if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                        return Err(Error::InvalidArgument(format!(
+                            "refusing to write PEFT export to symlink or non-directory path: {}",
+                            out_path.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::Io(format!("{}: {e}", out_path.display()))),
+            }
+            let active = [model_path, edits_path];
+            check_write_destination(&out_path.join("adapter_model.safetensors"), &active)?;
+            check_write_destination(&out_path.join("adapter_config.json"), &active)?;
+        }
+        ExportFormat::GgufLora | ExportFormat::EditSafetensors => {
+            check_write_destination(out_path, &[model_path, edits_path])?;
+        }
+    }
+    Ok(())
 }
 
 /// Header-only, zero-GPU portable adapter export (`peft`, `gguf-lora`, or `edit-safetensors`) from
@@ -282,9 +344,7 @@ pub fn export_edits_to_adapter(
     opts: &ExportEditsOpts,
 ) -> Result<ExportSummary> {
     opts.region_scale.validate()?;
-    if model_path.is_dir() && opts.format == ExportFormat::Peft {
-        let _ = check_distinct_dirs(model_path, out_path)?;
-    }
+    check_export_destination(model_path, edits_path, out_path, opts.format)?;
     let mut headers = open_base_headers(model_path)?;
     let mut eff_scale = opts.region_scale.clone();
     if eff_scale.loop_layers.is_none() {
@@ -329,6 +389,7 @@ pub fn export_edits_to_adapter(
         ));
     }
 
+    let active_inputs = [model_path, edits_path];
     match opts.format {
         ExportFormat::Peft => write_peft_export(
             out_path,
@@ -336,15 +397,21 @@ pub fn export_edits_to_adapter(
             opts.dtype,
             headers.decoder_prefix(),
             headers.shared_plural(),
+            &[edits_path],
         )?,
-        ExportFormat::GgufLora => {
-            write_gguf_lora_export(out_path, &entries, opts.dtype, headers.gguf_arch())?
-        }
-        ExportFormat::EditSafetensors => save_edit_bundle_safetensors_with_dtype(
+        ExportFormat::GgufLora => write_gguf_lora_export(
+            out_path,
+            &entries,
+            opts.dtype,
+            headers.gguf_arch(),
+            &active_inputs,
+        )?,
+        ExportFormat::EditSafetensors => save_edit_bundle_safetensors_with_dtype_and_inputs(
             out_path,
             &entries,
             opts.dtype,
             &[("source", "rustymetal-wsp-export")],
+            &active_inputs,
         )?,
     }
 
