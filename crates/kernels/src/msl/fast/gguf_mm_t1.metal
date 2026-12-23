@@ -1,7 +1,7 @@
 // Tier T1 fused GGUF simdgroup_matrix GEMM (`ExecMode::Fast`).
 // Computes `C [batch, M, N] = A [batch, M, K] @ dequant(W [N, K])^T` in one pass with zero
 // intermediate global-memory dequantization buffer:
-//   - `mm64`: 256 threads (8 simdgroups, 4x2 layout), BM = 64, BN = 64, BK = 32 (`10,240 B` SRAM -> 3 TGs/CU)
+//   - `mm64`: 256 threads (8 simdgroups, 4x2 layout), BM = 64, BN = 64, BK = 64 (`18,432 B` SRAM)
 //   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32 (`7,680 B` SRAM)
 //   - `mm16`: 128 threads (4 simdgroups, 2x2 layout), BM = 16, BN = 32, BK = 64 (`6,912 B` SRAM)
 //   - Flat bank-conflict-free padded SRAM (`As[BM][BK+8]`, `Bs[BN][BK+8]`) unioned with
@@ -464,7 +464,7 @@ template [[host_name("t1_gguf_sk_reduce_bf16")]]
 
 #define RX_T1_GGUF_DT(NAME, F, T, DTAG)                                                            \
     template [[host_name("t1_gguf_mm64_" #NAME "_" #DTAG)]]                                        \
-    [[kernel]] void t1_gguf_mm<T, F, 64, 64, 32, 8>(                                               \
+    [[kernel]] void t1_gguf_mm<T, F, 64, 64, 64, 8>(                                               \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);                                          \
     template [[host_name("t1_gguf_mm32_" #NAME "_" #DTAG)]]                                        \

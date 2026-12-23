@@ -25,6 +25,8 @@ const SHAPES: &[(&str, GgufFormat, usize, usize)] = &[
     ("qwen3-8b o Q4_K", GgufFormat::Q4K, 4096, 4096),
     ("qwen3-8b gate+up Q8_0", GgufFormat::Q8_0, 24576, 4096),
     ("qwen3-8b gate+up Q5_0", GgufFormat::Q5_0, 24576, 4096),
+    ("qwen3-8b gate+up Q4_0", GgufFormat::Q4_0, 24576, 4096),
+    ("qwen3-8b o Q4_0", GgufFormat::Q4_0, 4096, 4096),
 ];
 
 /// (label, N, K): dense F32 weights of the same model (`x @ w`, `w [K, N]`).
