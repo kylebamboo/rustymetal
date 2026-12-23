@@ -236,6 +236,14 @@ pub fn apply_indexer_rope_4d(
             "apply_indexer_rope_4d: invalid rope_dim={rope_dim} for head_dim={d} (must be even and in 1..={d})"
         )));
     }
+    let want_half = rope_dim / 2;
+    if cos.ndim() != 2 || sin.ndim() != 2 || cos.shape()[1] != want_half || sin.shape()[1] != want_half {
+        return Err(Error::InvalidArgument(format!(
+            "apply_indexer_rope_4d: cos {:?} and sin {:?} must be 2-D with width rope_dim/2={want_half} (for rope_dim={rope_dim})",
+            cos.shape(),
+            sin.shape()
+        )));
+    }
     if rope_dim == d {
         return x.try_rope(cos, sin, traditional);
     }
@@ -375,6 +383,12 @@ pub(crate) fn indexer_select_projected(
     let t_kv = offset + tq;
 
     if idx.kpool == 1 {
+        if matches!(rope_scaling, crate::rope::Scaling::Dynamic { .. }) {
+            return Err(Error::Unsupported(
+                "Glm5DsaIndexer: kpool=1 pre-rotated key cache does not support length-dependent Scaling::Dynamic"
+                    .into(),
+            ));
+        }
         // O(T_q) incremental cache: normalize & rotate only `proj.k_new` (even when `t_kv <= topk`
         // so full history is populated before crossing `topk`), append to 3-D capacity-doubled
         // `[B, cap, D]` buffer in `qwen4_idx_k` / `st.idx_k`, leave `idx_pool = None`.
@@ -434,8 +448,13 @@ pub(crate) fn indexer_select_projected(
             index_kpool_compress(&k_all, idx.kpool, None, rope_ref)?
         }
         (Some(Glm5IdxNorm::Rms(rn)), true) => {
+            let w = if rn.weight.dtype() != Dtype::F32 {
+                rn.weight.try_astype(Dtype::F32)?
+            } else {
+                rn.weight.clone()
+            };
             let rope_ref = pool_rope.as_ref().map(|(c, s)| (c, s, idx.rope_traditional));
-            index_kpool_compress(&k_all, idx.kpool, Some((&rn.weight, rn.eps)), rope_ref)?
+            index_kpool_compress(&k_all, idx.kpool, Some((&w, rn.eps)), rope_ref)?
         }
         _ => match index_kpool_compress(&k_all, idx.kpool, None, None)? {
             Some(pooled) => {

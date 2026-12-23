@@ -528,7 +528,7 @@ pub(super) fn encode_gpu(
             dispatches = crate::kvcache::encode_gpu_tq4((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }
         Prim::QsaSelect(params) => {
-            dispatches = crate::qwen4::encode_qsa_select_gpu((ctx, enc), &params, inputs, ins, out, scratch)?;
+            dispatches = super::qsa_select::encode_gpu((ctx, enc), &params, inputs, ins, out, scratch)?;
         }
         Prim::QsaAttention { scale_bits } => {
             dispatches = crate::qwen4::encode_qsa_gpu((ctx, enc), scale_bits, node, inputs, ins, out, scratch)?;

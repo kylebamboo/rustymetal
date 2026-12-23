@@ -51,6 +51,7 @@ mod order;
 pub(crate) mod params;
 mod plan;
 pub(crate) mod profile;
+pub(crate) mod qsa_select;
 pub(crate) mod quant;
 #[cfg(test)]
 mod quant_tests;

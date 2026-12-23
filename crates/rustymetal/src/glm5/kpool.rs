@@ -60,6 +60,61 @@ pub fn index_kpool_compress(
     }
 }
 
+/// Score one query tile `[B, H_idx, sub_q, D_idx]` against transposed pool keys
+/// `[B, H_idx, D_idx, n_pool]` and select top-`b_sel` pool indices (`[B, sub_q, b_sel]` `U32`),
+/// masking any causal future/incomplete pool `>= nv` to sentinel `n_pool`.
+#[allow(clippy::too_many_arguments)]
+fn score_and_select_pools(
+    q32: &Array,
+    k32_t: &Array,
+    hw: &Array,
+    b: usize,
+    sub_q: usize,
+    n_pool: usize,
+    kpool: usize,
+    b_sel: usize,
+    offset: usize,
+    causal: bool,
+) -> Result<Array> {
+    let dev = q32.device();
+    let raw = q32.try_matmul(k32_t)?; // [B, H_idx, sub_q, n_pool]
+    let zero = Array::from_slice(&[0.0f32], &[1], dev)?;
+    let pos = raw.try_compare(&zero, CompareOp::Gt)?;
+    let relu = Array::try_where(&pos, &raw, &zero.try_broadcast_to(raw.shape())?)?;
+    let mut scores = relu.try_binary(hw, BinaryOp::Mul)?.try_sum_axes(&[1], false)?; // [B, sub_q, n_pool]
+
+    // Strict causal pool mask: query at p = offset + i only scores complete pools
+    // whose last token (blk + 1) * kpool - 1 <= p, i.e., blk < (p + 1) / kpool.
+    if causal {
+        let nv_vec: Vec<f32> = (0..sub_q).map(|i| ((offset + i + 1) / kpool) as f32).collect();
+        let blk_vec: Vec<f32> = (0..n_pool).map(|j| j as f32).collect();
+        let nv_a = Array::from_slice(&nv_vec, &[1, sub_q, 1], dev)?;
+        let blk_a = Array::from_slice(&blk_vec, &[1, 1, n_pool], dev)?;
+        let future = blk_a.try_compare(&nv_a, CompareOp::Ge)?.try_broadcast_to(&[b, sub_q, n_pool])?;
+        let neg_inf = Array::from_slice(&[f32::NEG_INFINITY], &[1], dev)?.try_broadcast_to(&[b, sub_q, n_pool])?;
+        scores = Array::try_where(&future, &neg_inf, &scores)?;
+    }
+
+    let mut pool_idx = scores.try_top_k_long(b_sel)?; // [B, sub_q, b_sel] U32
+
+    // When causal, queries with fewer than `b_sel` complete pools (nv < b_sel) would otherwise
+    // pick `-inf` future/incomplete pools via tie-break, duplicating tail tokens or leaking
+    // incomplete-pool tokens. Replace any selected pool `>= nv` with sentinel row `n_pool`.
+    if causal {
+        let nv_vec: Vec<f32> = (0..sub_q).map(|i| ((offset + i + 1) / kpool) as f32).collect();
+        let nv_a = Array::from_slice(&nv_vec, &[1, sub_q, 1], dev)?;
+        let ppos_v: Vec<f32> = (0..n_pool).map(|j| j as f32).collect();
+        let ppos_tbl = Array::from_slice(&ppos_v, &[n_pool, 1], dev)?;
+        let pf = ppos_tbl
+            .try_take_rows(&pool_idx.try_reshape(&[b * sub_q * b_sel])?)?
+            .try_reshape(&[b, sub_q, b_sel])?;
+        let valid_p = pf.try_compare(&nv_a, CompareOp::Lt)?;
+        let sent_p = Array::from_indices(&[n_pool as u32], &[1, 1, 1], dev)?.try_broadcast_to(&[b, sub_q, b_sel])?;
+        pool_idx = Array::try_where(&valid_p, &pool_idx, &sent_p)?;
+    }
+    Ok(pool_idx)
+}
+
 /// Lightning Indexer top-k selection over `kpool`-compressed pool keys (`0-ULP` GPU == CPU).
 ///
 /// - `q_idx`: `[B, H_idx, T_q, D_idx]`
@@ -130,45 +185,44 @@ pub fn dsa_select_topk_kpool(
 
     // Score queries against compressed pools: sum_h(ReLU(q @ k_pool^T) * head_weights).
     let q32 = q_idx.try_astype(Dtype::F32)?;
-    let k32 = kp.try_astype(Dtype::F32)?.try_broadcast_to(&[b, h_idx, n_pool, d_idx])?;
-    let raw = q32.try_matmul(&k32.try_transpose(&[0, 1, 3, 2])?)?; // [B, H_idx, Tq, n_pool]
-    let zero = Array::from_slice(&[0.0f32], &[1], dev)?;
-    let pos = raw.try_compare(&zero, CompareOp::Gt)?;
-    let relu = Array::try_where(&pos, &raw, &zero.try_broadcast_to(raw.shape())?)?;
+    let k32_t = kp
+        .try_astype(Dtype::F32)?
+        .try_broadcast_to(&[b, h_idx, n_pool, d_idx])?
+        .try_transpose(&[0, 1, 3, 2])?; // [B, H_idx, D_idx, n_pool]
     let hw = head_weights.try_astype(Dtype::F32)?;
-    let mut scores = relu.try_binary(&hw, BinaryOp::Mul)?.try_sum_axes(&[1], false)?; // [B, Tq, n_pool]
-
-    // Strict causal pool mask: query at p = offset + i only scores complete pools
-    // whose last token (blk + 1) * kpool - 1 <= p, i.e., blk < (p + 1) / kpool.
-    if causal {
-        let nv_vec: Vec<f32> = (0..tq).map(|i| ((offset + i + 1) / kpool) as f32).collect();
-        let blk_vec: Vec<f32> = (0..n_pool).map(|j| j as f32).collect();
-        let nv_a = Array::from_slice(&nv_vec, &[1, tq, 1], dev)?;
-        let blk_a = Array::from_slice(&blk_vec, &[1, 1, n_pool], dev)?;
-        let future = blk_a.try_compare(&nv_a, CompareOp::Ge)?.try_broadcast_to(&[b, tq, n_pool])?;
-        let neg_inf = Array::from_slice(&[f32::NEG_INFINITY], &[1], dev)?.try_broadcast_to(&[b, tq, n_pool])?;
-        scores = Array::try_where(&future, &neg_inf, &scores)?;
-    }
-
     let b_top = (top_k / kpool).max(1);
     let b_sel = b_top.min(n_pool);
-    let mut pool_idx = scores.try_top_k(b_sel)?; // [B, Tq, b_sel] U32
 
-    // When causal, queries with fewer than `b_sel` complete pools (nv < b_sel) would otherwise
-    // pick `-inf` future/incomplete pools via tie-break, duplicating tail tokens or leaking
-    // incomplete-pool tokens. Replace any selected pool `>= nv` with sentinel row `n_pool`.
-    if causal {
-        let nv_vec: Vec<f32> = (0..tq).map(|i| ((offset + i + 1) / kpool) as f32).collect();
-        let nv_a = Array::from_slice(&nv_vec, &[1, tq, 1], dev)?;
-        let ppos_v: Vec<f32> = (0..n_pool).map(|j| j as f32).collect();
-        let ppos_tbl = Array::from_slice(&ppos_v, &[n_pool, 1], dev)?;
-        let pf = ppos_tbl
-            .try_take_rows(&pool_idx.try_reshape(&[b * tq * b_sel])?)?
-            .try_reshape(&[b, tq, b_sel])?;
-        let valid_p = pf.try_compare(&nv_a, CompareOp::Lt)?;
-        let sent_p = Array::from_indices(&[n_pool as u32], &[1, 1, 1], dev)?.try_broadcast_to(&[b, tq, b_sel])?;
-        pool_idx = Array::try_where(&valid_p, &pool_idx, &sent_p)?;
-    }
+    // Tile query rows at <= 64 when `n_pool > MAX_EXPERTS` so both `[B, H_idx, sub_q, n_pool]`
+    // scores and bitonic top-k sort scratch stay bounded during long-context prefill.
+    const LONG_Q_TILE: usize = 64;
+    let pool_idx = if n_pool > crate::moe::MAX_EXPERTS && tq > LONG_Q_TILE {
+        let mut tiles = Vec::with_capacity(tq.div_ceil(LONG_Q_TILE));
+        let mut start = 0usize;
+        while start < tq {
+            let end = (start + LONG_Q_TILE).min(tq);
+            let sub = end - start;
+            let qs = q32.try_slice(2, start, end)?;
+            let hws = hw.try_slice(2, start, end)?;
+            tiles.push(score_and_select_pools(
+                &qs,
+                &k32_t,
+                &hws,
+                b,
+                sub,
+                n_pool,
+                kpool,
+                b_sel,
+                offset + start,
+                causal,
+            )?);
+            start = end;
+        }
+        let refs: Vec<&Array> = tiles.iter().collect();
+        Array::try_concatenate(&refs, 1)?
+    } else {
+        score_and_select_pools(&q32, &k32_t, &hw, b, tq, n_pool, kpool, b_sel, offset, causal)?
+    };
 
     // Expand pool_idx -> token indices [B, Tq, b_sel * kpool] via a U32 gather table.
     // Row `n_pool` maps invalid/masked pools to the `t_kv` sentinel.
