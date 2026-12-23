@@ -1,22 +1,36 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Locks flat bank-conflict-free (`STRIDE = BK + 8u`) unioned static threadgroup SRAM byte
-//! budgets across `mm64` (`64x64 NSG=8`, `256T`; `t1_gguf_mm64` stays at `BK=64` with `18,432 B`
-//! SRAM and coalesced `Cs` epilogue), `mm32` (`8,192 B` SRAM), and `mm16` (`6,912 B` SRAM),
-//! plus `kernelRegisterSpill == 0`.
+//! budgets across `t1_gguf_mm64` / `t1_gguf_mm64_act` (`BK=32, NSG=4, 128T`, `10,240 B` SRAM =
+//! 3 TGs/core, unioned with warp-local `9,216 B` 2-pass epilogue), `t1_dense_mm64` /
+//! `t1_moe_*_mm64` (`NSG=8, 256T`), `mm32` (`8,192 B` SRAM), and `mm16` (`6,912 B` SRAM),
+//! plus `kernelRegisterSpill == 0` across all 132 `t1_gguf_mm64[_act]_*` pipelines.
 
 use kernels::{Context, MatmulParams};
+
+const GGUF_FORMATS: [&str; 22] = [
+    "q8_0", "q4_k", "q6_k", "q4_0", "q4_1", "q5_0", "q5_1", "q2_k", "q3_k", "q5_k", "iq4_nl", "iq4_xs",
+    "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "mxfp4", "nvfp4", "q1_0", "q2_0", "ptq1_0",
+];
+const DTYPES: [&str; 3] = ["f32", "f16", "bf16"];
 
 #[test]
 fn t1_mm64_6kib_static_threadgroup_memory_and_zero_register_spill() {
     assert_eq!(MatmulParams::T1_MM64_BN, 64);
     assert_eq!(MatmulParams::T1_MM64_THREADS, 256);
+    assert_eq!(MatmulParams::T1_GGUF_MM64_THREADS, 128);
+    assert_eq!(MatmulParams::T1_GGUF_MM64_ACT_BN, 32);
     let ctx = Context::new().unwrap();
     for (name, exact_bytes) in [
-        ("t1_gguf_mm64_q4_k_f16", 18432usize),
-        ("t1_gguf_mm64_q4_0_f16", 18432),
-        ("t1_gguf_mm64_q6_k_f16", 18432),
-        ("t1_gguf_mm64_q8_0_f16", 18432),
-        ("t1_gguf_mm64_q2_k_f16", 18432),
+        ("t1_gguf_mm64_q4_k_f16", 10240usize),
+        ("t1_gguf_mm64_q4_0_f16", 10240),
+        ("t1_gguf_mm64_q6_k_f16", 10240),
+        ("t1_gguf_mm64_q8_0_f16", 10240),
+        ("t1_gguf_mm64_q2_k_f16", 10240),
+        ("t1_gguf_mm64_act_q4_k_f16", 10240),
+        ("t1_gguf_mm64_act_q4_0_f16", 10240),
+        ("t1_gguf_mm64_act_q6_k_f16", 10240),
+        ("t1_gguf_mm64_act_q8_0_f16", 10240),
+        ("t1_gguf_mm64_act_q2_k_f16", 10240),
         ("t1_dense_mm64_f16", 9728),
         ("t1_dense_mm64_f32", 19456),
         ("t1_moe_gguf_mm64_q6_k_f16", 18944),
@@ -39,4 +53,25 @@ fn t1_mm64_6kib_static_threadgroup_memory_and_zero_register_spill() {
         let flags = ctx.device.compute_pipeline_spill_flags(&lib.function(name).unwrap()).unwrap();
         assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
     }
+}
+
+#[test]
+fn t1_gguf_mm64_and_mm64_act_all_132_pipelines_zero_spill_and_10kib_sram() {
+    let ctx = Context::new().unwrap();
+    let lib = ctx.compile_domain_for("t1_gguf_mm64_q4_k_f16").unwrap();
+    let mut checked = 0usize;
+    for kind in ["t1_gguf_mm64", "t1_gguf_mm64_act"] {
+        for fmt in GGUF_FORMATS {
+            for dt in DTYPES {
+                let name = format!("{kind}_{fmt}_{dt}");
+                let func = lib.function(&name).unwrap();
+                let pso = ctx.device.new_compute_pipeline(&func).unwrap();
+                assert_eq!(pso.static_threadgroup_memory_length(), 10240, "{name} SRAM bytes");
+                let flags = ctx.device.compute_pipeline_spill_flags(&func).unwrap();
+                assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 132);
 }

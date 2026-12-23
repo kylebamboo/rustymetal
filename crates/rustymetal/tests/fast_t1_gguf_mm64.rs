@@ -1,10 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Tier T1 `t1_gguf_mm64` (`BK=64`, coalesced `Cs[64][64]`, `18,432 B` SRAM), `T1DeqTile<T1GgufQ4K, 32u|64u>`
-//! (single-read lo+hi nibbles + exact-f32 `d*sc`/`dmin*m` FMA with single `half4` narrowing), and
-//! vectorized `T1GgufQ4_0::deq_word_half4` parity, tail, and extreme scale/min edge-case tests vs T2 Exact.
+//! Tier T1 `t1_gguf_mm64` (`BM=64, BN=64, BK=32, NSG=4`, `10,240 B` SRAM, 2-pass `Cs_sg[4][16][36]`),
+//! fused `t1_gguf_mm64_act` (`BM=64, BN=32` gate+up, `BK=32, NSG=4`, `10,240 B` SRAM, 2-pass
+//! `c_sg.{g,u}[4][8][36]`), `T1DeqTile<T1GgufQ4K, 32u|64u>` (exact-f32 `d*sc`/`dmin*m` FMA with
+//! single `half4` narrowing), and vectorized `T1GgufQ4_0` parity, tail, special-value, and MLP fusion tests.
 
 use rustymetal::gguf::GgmlType;
-use rustymetal::{Array, Device, Dtype, GgufFormat, GgufWeight};
+use rustymetal::nn::{Linear, Mlp, Projections};
+use rustymetal::{Array, Device, Dtype, GgufFormat, GgufWeight, MatmulImpl};
 
 fn check_close(got: &[f32], want: &[f32], abs_tol: f32, rel_tol: f32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}: length mismatch");
@@ -57,8 +59,8 @@ fn make_q4k_block(d_bits: u16, dmin_bits: u16, sc: [u8; 8], mn: [u8; 8], qs: [u8
     blk
 }
 
-/// Prefill `M = 512` (`t1_gguf_mm64` `BK=64` + coalesced `Cs[64][64]`) parity and `0-ULP` repeat determinism
-/// across `Q4_K`, `Q4_0`, `Q6_K`, `Q8_0` in `F32`, `F16`, `BF16` vs T2 Exact (`docs/fp-contract/quant.md`).
+/// Prefill `M = 512` (`t1_gguf_mm64` `BK=32, NSG=4` + 2-pass `Cs_sg[4][16][36]`) parity and `0-ULP`
+/// repeat determinism across `Q4_K`, `Q4_0`, `Q6_K`, `Q8_0` in `F32`, `F16`, `BF16` vs T2 Exact.
 #[test]
 fn t1_gguf_mm64_m512_parity_and_determinism_q4k_q40_q6k_q80() {
     let mut r = reference::rng::Rng::new(0x5120_6432);
@@ -113,7 +115,7 @@ fn t1_gguf_mm64_m512_parity_and_determinism_q4k_q40_q6k_q80() {
     }
 }
 
-/// `t1_gguf_mm64` (`BK=64`, coalesced `Cs[64][64]`) edge shapes: non-multiple `M`/`N`,
+/// `t1_gguf_mm64` (`BK=32, NSG=4`, 2-pass `Cs_sg[4][16][36]`) edge shapes: non-multiple `M`/`N`,
 /// misaligned `c_off`, non-contiguous `a_cs != 1`, `NaN`-poisoned guard bands, batched 3D `[2, 65, K]`,
 /// and `T2` Exact `0-ULP` GPU==CPU preservation.
 #[test]
@@ -344,20 +346,23 @@ fn t1_gguf_q4k_extreme_scale_min_overflow_and_subnormal_guard() {
         check_close(&fast, &exact, 1e-3, 2e-3, &format!("Q4K extreme guard K=256 M={m}"));
     }
 
-    // Fused `t1_gguf_mm16_act` (M=8, BK=64): keep row 7 out of exp/sigmoid saturation by scaling x by 1e-3.
-    let x_act_v: Vec<f32> = (0..8 * k256).map(|_| 1e-3f32).collect();
-    let x_act = Array::from_slice(&x_act_v, &[8, k256], Device::Gpu).unwrap();
-    let got_act = x_act.try_fast_gguf_act(&wg256, false).unwrap().to_vec().unwrap();
-    let gu = x_act.try_gguf_matmul(&wg256).unwrap();
-    let half_n = n / 2;
-    let want_act = Array::try_swiglu(
-        &gu.try_slice(-1, 0, half_n).unwrap(),
-        &gu.try_slice(-1, half_n, n).unwrap(),
-    )
-    .unwrap()
-    .to_vec()
-    .unwrap();
-    check_close(&got_act, &want_act, 1e-3, 2e-3, "Q4K extreme guard mm16_act M=8 K=256");
+    // Fused `t1_gguf_mm16_act` (M=8, BK=64) and `t1_gguf_mm64_act` (M=64, BK=32): keep row 7 out of
+    // exp/sigmoid saturation by scaling x by 1e-3.
+    for m_act in [8usize, 64] {
+        let x_act_v: Vec<f32> = (0..m_act * k256).map(|_| 1e-3f32).collect();
+        let x_act = Array::from_slice(&x_act_v, &[m_act, k256], Device::Gpu).unwrap();
+        let got_act = x_act.try_fast_gguf_act(&wg256, false).unwrap().to_vec().unwrap();
+        let gu = x_act.try_gguf_matmul(&wg256).unwrap();
+        let half_n = n / 2;
+        let want_act = Array::try_swiglu(
+            &gu.try_slice(-1, 0, half_n).unwrap(),
+            &gu.try_slice(-1, half_n, n).unwrap(),
+        )
+        .unwrap()
+        .to_vec()
+        .unwrap();
+        check_close(&got_act, &want_act, 1e-3, 2e-3, &format!("Q4K extreme guard act M={m_act} K=256"));
+    }
 
     // MoE `t1_moe_gguf_mm64` (BK=64, `rows=520 > E*256=512`):
     let mut moe_raw = Vec::with_capacity(2 * n * 144);
@@ -432,5 +437,344 @@ fn t1_gguf_q4_0_vectorized_nibble_order_and_subnormal_scale() {
             }
         }
         check_close(&fast, &exact, 1e-2, 5e-3, &format!("Q4_0 vectorized M={mm} K={k}"));
+    }
+}
+
+fn raw_blocks_any(fmt: GgufFormat, ty: GgmlType, w_f32: &[f32], n: usize, k: usize) -> Vec<u8> {
+    if let Ok(raw) = rustymetal::gguf_quantize::encode(ty, w_f32, k, 1, None) {
+        return raw;
+    }
+    let n_blocks = n * (k / fmt.block_elems());
+    let bsz = fmt.block_bytes();
+    let mut out = vec![0u8; n_blocks * bsz];
+    for bi in 0..n_blocks {
+        let blk = &mut out[bi * bsz..(bi + 1) * bsz];
+        if matches!(
+            fmt,
+            GgufFormat::IQ2XXS | GgufFormat::IQ2XS | GgufFormat::IQ2S | GgufFormat::IQ3XXS | GgufFormat::IQ3S
+        ) {
+            blk[0] = 0x00;
+            blk[1] = 0x20; // 2^-7
+        } else {
+            blk[0] = 0x00;
+            blk[1] = 0x30; // 0.125
+        }
+        if bsz >= 4 {
+            blk[2] = 0x00;
+            blk[3] = 0x2c; // 0.0625
+        }
+        for (j, byte) in blk.iter_mut().enumerate().skip(4) {
+            *byte = ((bi * 37 + j * 13 + 7) & 0xff) as u8;
+        }
+        if matches!(fmt, GgufFormat::Q3K | GgufFormat::Q6K) {
+            blk[bsz - 2] = 0x00;
+            blk[bsz - 1] = 0x2c;
+        }
+    }
+    out
+}
+
+fn exact_act(x: &Array, wg: &GgufWeight, n: usize, is_geglu: bool) -> Vec<f32> {
+    let gu = x.try_gguf_matmul(wg).unwrap().try_astype(Dtype::F32).unwrap();
+    let g = gu.try_slice(-1, 0, n).unwrap();
+    let u = gu.try_slice(-1, n, 2 * n).unwrap();
+    let y = if is_geglu {
+        rustymetal::gemma4::geglu(&g, &u).unwrap()
+    } else {
+        Array::try_swiglu(&g, &u).unwrap()
+    };
+    y.to_vec().unwrap()
+}
+
+/// Fused `t1_gguf_mm64_act` (`BM=64, BN=32`, `BK=32, NSG=4`, `10,240 B` SRAM) across all 22 T1
+/// GGUF formats, `F32`/`F16`/`BF16`, SwiGLU & GeGLU, aligned (`N=64` vec4) & unaligned (`N=37`
+/// scalar) epilogues, all Lock 2 tail shapes `M in {4, 5, 16, 17, 31, 32, 63, 64, 65, 512}`,
+/// `NaN`-poisoned guard bands, `0-ULP` repeat determinism, and error/autodiff refusals.
+#[test]
+fn t1_gguf_mm64_act_all_22_formats_tails_and_determinism() {
+    let all_22 = [
+        (GgufFormat::Q8_0, GgmlType::Q8_0),
+        (GgufFormat::Q4K, GgmlType::Q4_K),
+        (GgufFormat::Q6K, GgmlType::Q6_K),
+        (GgufFormat::Q4_0, GgmlType::Q4_0),
+        (GgufFormat::Q4_1, GgmlType::Q4_1),
+        (GgufFormat::Q5_0, GgmlType::Q5_0),
+        (GgufFormat::Q5_1, GgmlType::Q5_1),
+        (GgufFormat::Q2K, GgmlType::Q2_K),
+        (GgufFormat::Q3K, GgmlType::Q3_K),
+        (GgufFormat::Q5K, GgmlType::Q5_K),
+        (GgufFormat::IQ4NL, GgmlType::IQ4_NL),
+        (GgufFormat::IQ4XS, GgmlType::IQ4_XS),
+        (GgufFormat::IQ2XXS, GgmlType::IQ2_XXS),
+        (GgufFormat::IQ2XS, GgmlType::IQ2_XS),
+        (GgufFormat::IQ2S, GgmlType::IQ2_S),
+        (GgufFormat::IQ3XXS, GgmlType::IQ3_XXS),
+        (GgufFormat::IQ3S, GgmlType::IQ3_S),
+        (GgufFormat::MXFP4, GgmlType::MXFP4),
+        (GgufFormat::NVFP4, GgmlType::NVFP4),
+        (GgufFormat::Q1_0, GgmlType::Q1_0),
+        (GgufFormat::Q2_0, GgmlType::Q2_0),
+        (GgufFormat::PTQ1_0, GgmlType::PTQ1_0),
+    ];
+
+    let mut r = reference::rng::Rng::new(0x64ac_7022);
+    let k = 256usize;
+    let w_base: Vec<f32> = (0..128 * k).map(|_| r.uniform(-0.35, 0.35)).collect();
+    let x_base: Vec<f32> = (0..512 * k).map(|_| r.uniform(-0.35, 0.35)).collect();
+
+    // 1. All 22 formats on `t1_gguf_mm64_act` across aligned vec4 (`N=64, M=32`) and unaligned
+    //    scalar (`N=37, M=65`) epilogues, both SwiGLU and GeGLU, all 3 dtypes.
+    for (fmt, ty) in all_22 {
+        for &(m, n) in &[(32usize, 64usize), (65, 37)] {
+            let raw = raw_blocks_any(fmt, ty, &w_base[..2 * n * k], 2 * n, k);
+            let wg = GgufWeight::from_blocks(&raw, fmt, &[2 * n, k], Device::Gpu).unwrap();
+            for (dt, abs_tol, rel_tol) in [
+                (Dtype::F32, 2e-2f32, 1.5e-2f32),
+                (Dtype::F16, 2.5e-2, 1.5e-2),
+                (Dtype::BF16, 6e-2, 4e-2),
+            ] {
+                let x = Array::from_slice(&x_base[..m * k], &[m, k], Device::Gpu)
+                    .unwrap()
+                    .try_astype(dt)
+                    .unwrap();
+                for is_geglu in [false, true] {
+                    let y1 = x.try_fast_gguf_act(&wg, is_geglu).unwrap();
+                    let y2 = x.try_fast_gguf_act(&wg, is_geglu).unwrap();
+                    assert_eq!(
+                        y1.to_bits().unwrap(),
+                        y2.to_bits().unwrap(),
+                        "mm64_act det {fmt:?} {dt:?} M={m} N={n} geglu={is_geglu}"
+                    );
+                    let got = y1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                    let want = exact_act(&x, &wg, n, is_geglu);
+                    check_close(
+                        &got,
+                        &want,
+                        abs_tol,
+                        rel_tol,
+                        &format!("mm64_act {fmt:?} {dt:?} M={m} N={n} geglu={is_geglu}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Full Lock 2 row-count sweep (`M = 4, 5, 16, 17, 31, 32, 63, 64, 65, 512`) across key
+    //    formats (including odd `K=96` on Q4_0/Q8_0/MXFP4) and NaN-poisoned misaligned `A` views.
+    for (fmt, ty, k_case) in [
+        (GgufFormat::Q8_0, GgmlType::Q8_0, 96usize),
+        (GgufFormat::Q4K, GgmlType::Q4_K, 256),
+        (GgufFormat::Q6K, GgmlType::Q6_K, 256),
+        (GgufFormat::Q4_0, GgmlType::Q4_0, 96),
+        (GgufFormat::Q5K, GgmlType::Q5_K, 256),
+        (GgufFormat::MXFP4, GgmlType::MXFP4, 96),
+        (GgufFormat::NVFP4, GgmlType::NVFP4, 256),
+    ] {
+        for n in [64usize, 37] {
+            let raw = raw_blocks_any(fmt, ty, &w_base[..2 * n * k_case], 2 * n, k_case);
+            let wg = GgufWeight::from_blocks(&raw, fmt, &[2 * n, k_case], Device::Gpu).unwrap();
+            for &m in &[4usize, 5, 16, 17, 31, 32, 63, 64, 65, 512] {
+                let x = Array::from_slice(&x_base[..m * k_case], &[m, k_case], Device::Gpu)
+                    .unwrap()
+                    .try_astype(Dtype::F16)
+                    .unwrap();
+                for is_geglu in [false, true] {
+                    let got = x
+                        .try_fast_gguf_act(&wg, is_geglu)
+                        .unwrap()
+                        .try_astype(Dtype::F32)
+                        .unwrap()
+                        .to_vec()
+                        .unwrap();
+                    let want = exact_act(&x, &wg, n, is_geglu);
+                    check_close(
+                        &got,
+                        &want,
+                        2.5e-2,
+                        1.5e-2,
+                        &format!("sweep {fmt:?} F16 M={m} N={n} K={k_case} geglu={is_geglu}"),
+                    );
+                }
+            }
+            // Contiguous misaligned-offset `A` (`a_off == 1`, scalar `As` path in `mm64_act`) and
+            // NaN-poisoned guard band (`M = 65`).
+            let mut flat = vec![f32::NAN; 1 + 65 * k_case + 3];
+            flat[1..1 + 65 * k_case].copy_from_slice(&x_base[..65 * k_case]);
+            let x_mis = Array::from_slice(&flat, &[flat.len()], Device::Gpu)
+                .unwrap()
+                .try_astype(Dtype::F16)
+                .unwrap()
+                .try_slice(0, 1, 1 + 65 * k_case)
+                .unwrap()
+                .try_reshape(&[65, k_case])
+                .unwrap();
+            assert_eq!(x_mis.offset(), 1, "must exercise scalar As path with a_off % 4 != 0");
+            let got_mis = x_mis
+                .try_fast_gguf_act(&wg, false)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            let want_mis = exact_act(&x_mis, &wg, n, false);
+            check_close(&got_mis, &want_mis, 2.5e-2, 1.5e-2, &format!("misaligned a_off=1 {fmt:?} N={n}"));
+            let x_p = nan_poisoned_2d(&x_base[..65 * k_case], 65, k_case, 1, 1, Dtype::F16);
+            let got = x_p
+                .try_fast_gguf_act(&wg, false)
+                .unwrap()
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            let want = exact_act(&x_p, &wg, n, false);
+            check_close(&got, &want, 2.5e-2, 1.5e-2, &format!("poison {fmt:?} N={n}"));
+        }
+    }
+
+    // 3. Verbatim error paths & autodiff refusal on lifted `try_fast_gguf_act`.
+    const WANT_ERR: &str = "fast_gguf_act shape/device/format unsupported";
+    let raw_q8 = raw_blocks_any(GgufFormat::Q8_0, GgmlType::Q8_0, &w_base[..64 * 64], 64, 64);
+    let wg_q8 = GgufWeight::from_blocks(&raw_q8, GgufFormat::Q8_0, &[64, 64], Device::Gpu).unwrap();
+    let wc_q8 = GgufWeight::from_blocks(&raw_q8, GgufFormat::Q8_0, &[64, 64], Device::Cpu).unwrap();
+    let raw_odd = raw_blocks_any(GgufFormat::Q8_0, GgmlType::Q8_0, &w_base[..33 * 64], 33, 64);
+    let wg_odd = GgufWeight::from_blocks(&raw_odd, GgufFormat::Q8_0, &[33, 64], Device::Gpu).unwrap();
+    let raw_tq = vec![0u8; 16 * GgufFormat::TQ2_0.block_bytes()];
+    let wg_tq = GgufWeight::from_blocks(&raw_tq, GgufFormat::TQ2_0, &[16, 256], Device::Gpu).unwrap();
+
+    let x_cpu = Array::from_slice(&vec![0.1f32; 64 * 64], &[64, 64], Device::Cpu).unwrap();
+    let x_gpu = Array::from_slice(&vec![0.1f32; 64 * 64], &[64, 64], Device::Gpu).unwrap();
+    let x_zero = Array::from_slice(&[], &[0, 64], Device::Gpu).unwrap();
+    let x_256 = Array::from_slice(&vec![0.1f32; 64 * 256], &[64, 256], Device::Gpu).unwrap();
+    for err in [
+        x_cpu.try_fast_gguf_act(&wc_q8, false).unwrap_err(),
+        x_gpu.try_fast_gguf_act(&wc_q8, false).unwrap_err(),
+        x_gpu.try_fast_gguf_act(&wg_odd, false).unwrap_err(),
+        x_zero.try_fast_gguf_act(&wg_q8, false).unwrap_err(),
+        x_256.try_fast_gguf_act(&wg_tq, false).unwrap_err(),
+    ] {
+        match err {
+            rustymetal::Error::InvalidArgument(msg) => assert_eq!(msg, WANT_ERR),
+            other => panic!("expected InvalidArgument({WANT_ERR:?}), got {other:?}"),
+        }
+    }
+    let err_ad = rustymetal::grad::value_and_grad(
+        |xs| xs[0].try_fast_gguf_act(&wg_q8, false)?.try_sum_axes(&[0, 1], false),
+        std::slice::from_ref(&x_gpu),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err_ad, rustymetal::Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"),
+        "unexpected autodiff error: {err_ad:?}"
+    );
+}
+
+/// Special-value boundary checks (`-0.0`, `1e-40` subnormal, `NaN`, `+Inf`, `-Inf`) on both
+/// `t1_gguf_mm64` and `t1_gguf_mm64_act` (vec4 `N=64` and scalar `N=37`, SwiGLU & GeGLU), plus
+/// real `nn::Mlp` prefill fusion verification and T2 `0-ULP` preservation.
+#[test]
+fn t1_gguf_mm64_and_mm64_act_special_values_and_mlp_fusion() {
+    let k = 64usize;
+    let m = 64usize;
+    for n in [64usize, 37] {
+        // Positive constant weight (+1.0 everywhere) so sign of gate/up sums matches `x`.
+        let w_pos = vec![1.0f32; 2 * n * k];
+        let raw_gu = rustymetal::gguf_quantize::encode(GgmlType::Q8_0, &w_pos, k, 1, None).unwrap();
+        let wg_gu = GgufWeight::from_blocks(&raw_gu, GgufFormat::Q8_0, &[2 * n, k], Device::Gpu).unwrap();
+        let raw_m = rustymetal::gguf_quantize::encode(GgmlType::Q8_0, &w_pos[..n * k], k, 1, None).unwrap();
+        let wg_m = GgufWeight::from_blocks(&raw_m, GgufFormat::Q8_0, &[n, k], Device::Gpu).unwrap();
+
+        // Rows 0..6 carry distinct special inputs across all K columns:
+        //   row 0: -0.0, row 1: 1e-40 (f32 subnormal -> 0.0h), row 2: NaN, row 3: +Inf,
+        //   row 4: -Inf, row 5: -2.0 (finite g = -128 < -80 -> SwiGLU clamps to 0.0 without exp overflow).
+        // Remaining rows: finite 0.125.
+        let mut xv = vec![0.125f32; m * k];
+        xv[0..k].fill(-0.0f32);
+        xv[k..2 * k].fill(1e-40f32);
+        xv[2 * k..3 * k].fill(f32::NAN);
+        xv[3 * k..4 * k].fill(f32::INFINITY);
+        xv[4 * k..5 * k].fill(f32::NEG_INFINITY);
+        xv[5 * k..6 * k].fill(-2.0f32);
+        let x = Array::from_slice(&xv, &[m, k], Device::Gpu).unwrap();
+
+        let ym = x.try_fast_gguf_matmul(&wg_m).unwrap().to_vec().unwrap();
+        for c in 0..n {
+            assert_eq!(ym[c], 0.0, "mm64 N={n} -0.0 row col {c}");
+            assert_eq!(ym[n + c], 0.0, "mm64 N={n} subnormal row col {c}");
+            assert!(ym[2 * n + c].is_nan(), "mm64 N={n} NaN row col {c}");
+            assert!(!ym[3 * n + c].is_finite(), "mm64 N={n} +Inf row col {c}");
+            assert!(!ym[4 * n + c].is_finite(), "mm64 N={n} -Inf row col {c}");
+            assert!(ym[6 * n + c].is_finite() && ym[6 * n + c] > 0.0, "mm64 N={n} finite row col {c}");
+        }
+
+        for is_geglu in [false, true] {
+            let ya = x.try_fast_gguf_act(&wg_gu, is_geglu).unwrap().to_vec().unwrap();
+            for c in 0..n {
+                assert_eq!(ya[c], 0.0, "mm64_act N={n} geglu={is_geglu} -0.0 col {c}");
+                assert_eq!(ya[n + c], 0.0, "mm64_act N={n} geglu={is_geglu} subnormal col {c}");
+                assert!(
+                    ya[2 * n + c].is_nan(),
+                    "mm64_act N={n} geglu={is_geglu} NaN must propagate (never silenced by g < -80), got {}",
+                    ya[2 * n + c]
+                );
+                assert!(!ya[3 * n + c].is_finite(), "mm64_act N={n} geglu={is_geglu} +Inf col {c}");
+                assert!(!ya[4 * n + c].is_finite(), "mm64_act N={n} geglu={is_geglu} -Inf col {c}");
+                if !is_geglu {
+                    assert_eq!(ya[5 * n + c], 0.0, "mm64_act N={n} SwiGLU g=-128 < -80 must yield 0.0 col {c}");
+                } else {
+                    assert!(ya[5 * n + c].is_finite(), "mm64_act N={n} GeGLU g=-128 must stay finite col {c}");
+                }
+                assert!(ya[6 * n + c].is_finite(), "mm64_act N={n} geglu={is_geglu} finite row col {c}");
+            }
+        }
+    }
+
+    // Real `nn::Mlp` prefill fusion (`M = 1, 16, 32, 64`) + T2 Exact `0-ULP` GPU==CPU.
+    let mut r = reference::rng::Rng::new(0x0000_64f1);
+    let (d_model, d_ff) = (256usize, 256usize);
+    let w_gu_f: Vec<f32> = (0..2 * d_ff * d_model).map(|_| r.uniform(-0.2, 0.2)).collect();
+    let w_dn_f: Vec<f32> = (0..d_model * d_ff).map(|_| r.uniform(-0.2, 0.2)).collect();
+    let raw_gu = rustymetal::gguf_quantize::encode(GgmlType::Q4_K, &w_gu_f, d_model, 1, None).unwrap();
+    let raw_dn = rustymetal::gguf_quantize::encode(GgmlType::Q4_K, &w_dn_f, d_ff, 1, None).unwrap();
+    let w_gu_g = GgufWeight::from_blocks(&raw_gu, GgufFormat::Q4K, &[2 * d_ff, d_model], Device::Gpu).unwrap();
+    let w_dn_g = GgufWeight::from_blocks(&raw_dn, GgufFormat::Q4K, &[d_model, d_ff], Device::Gpu).unwrap();
+    let w_gu_c = GgufWeight::from_blocks(&raw_gu, GgufFormat::Q4K, &[2 * d_ff, d_model], Device::Cpu).unwrap();
+    let w_dn_c = GgufWeight::from_blocks(&raw_dn, GgufFormat::Q4K, &[d_model, d_ff], Device::Cpu).unwrap();
+
+    let mlp_g = Mlp {
+        gate_up: Projections::Fused {
+            layer: Linear::Gguf { w: w_gu_g, bias: None },
+            sizes: vec![d_ff, d_ff],
+        },
+        down: Linear::Gguf { w: w_dn_g, bias: None },
+    };
+    let mlp_c = Mlp {
+        gate_up: Projections::Fused {
+            layer: Linear::Gguf { w: w_gu_c, bias: None },
+            sizes: vec![d_ff, d_ff],
+        },
+        down: Linear::Gguf { w: w_dn_c, bias: None },
+    };
+
+    for m_rows in [1usize, 16, 32, 64] {
+        let xv: Vec<f32> = (0..m_rows * d_model).map(|_| r.uniform(-0.25, 0.25)).collect();
+        let xg = Array::from_slice(&xv, &[1, m_rows, d_model], Device::Gpu).unwrap();
+        let xc = Array::from_slice(&xv, &[1, m_rows, d_model], Device::Cpu).unwrap();
+
+        let y_fast = mlp_g.forward_with(&xg, MatmulImpl::Fast).unwrap();
+        let fast_v = y_fast.to_vec().unwrap();
+        let y_exact_g = mlp_g.forward(&xg).unwrap();
+        let y_exact_c = mlp_c.forward(&xc).unwrap();
+        assert_eq!(
+            y_exact_g.to_bits().unwrap(),
+            y_exact_c.to_bits().unwrap(),
+            "M={m_rows}: Exact MLP must remain 0-ULP GPU==CPU"
+        );
+        check_close(
+            &fast_v,
+            &y_exact_c.to_vec().unwrap(),
+            2e-2,
+            1.5e-2,
+            &format!("Mlp Fast vs Exact M={m_rows}"),
+        );
     }
 }

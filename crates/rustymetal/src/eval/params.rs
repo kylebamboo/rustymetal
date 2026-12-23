@@ -27,8 +27,14 @@ pub(crate) const T1_GEMM_MM64_MIN_M: u32 = 32;
 /// prefill chunks from re-reading `conv_w` `T` times across half-occupied threadgroups (`-13%` regression).
 pub(crate) const GDN_FUSED_MAX_T: usize = 8;
 
-/// Maximum rows for fused T1 `FastGgufAct` (`t1_gguf_qmv_act` for `1..=4`, `t1_gguf_mm16_act` for `5..=32`).
-pub(crate) const T1_GGUF_ACT_MAX_ROWS: usize = 32;
+/// Maximum rows for fused T1 `FastGgufAct` on `qmv_act` (`1..=4`, without requiring
+/// `simdgroup_f16_f32`). Above this, `FastGgufAct` requires `simdgroup_f16_f32`
+/// (`t1_gguf_mm16_act` for `5..=31`, `t1_gguf_mm64_act` for `>= 32`).
+pub(crate) const T1_GGUF_ACT_QMV_MAX_ROWS: usize = 4;
+
+/// Minimum rows for fused T1 `t1_gguf_mm64_act` (`BM = 64, BN = 32` gate+up, `BK = 32, NSG = 4`).
+/// Rows `5..=31` stay on `t1_gguf_mm16_act` to avoid 50-73% `BM = 64` padding on `17..=31`.
+pub(crate) const T1_GGUF_ACT_MM64_MIN_ROWS: usize = 32;
 
 /// Keys from which attention with more than ATTN_DECODE_MAX_TQ query rows uses the chunked
 /// three-stage prefill schedule (tiled matmuls for scores and P @ V) instead of one

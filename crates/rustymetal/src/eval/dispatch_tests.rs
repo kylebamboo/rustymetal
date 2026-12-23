@@ -6,11 +6,11 @@ use super::fast_attn::{T1_DECODE_SPLITK_MAX_TQ, T1_FLASH_MIN_TQ};
 use super::fast_matmul::{
     DecodeMvKind, MV_MR_SPLITK_MAX_TGS, MV_MR_SPLITK_MIN_K, decode_matvec, decode_matvec_mr,
 };
-use super::fast_quant::T1_GGUF_MIN_M;
+use super::fast_quant::{FastGgufActSchedule, T1_GGUF_MIN_M, fast_gguf_act_schedule};
 use super::params::{
     ATTN_DECODE_MAX_TQ, GDN_FUSED_MAX_T, T1_GEMM_MIN_M,
-    T1_GEMM_MM64_MIN_M, T1_GGUF_ACT_MAX_ROWS, use_gdn_fused_decode, use_t1_flash_decode,
-    use_t1_flash_prefill, use_t1_gemm, use_t1_gemm_mm64, use_t1_mla_prefill,
+    T1_GEMM_MM64_MIN_M, T1_GGUF_ACT_MM64_MIN_ROWS, T1_GGUF_ACT_QMV_MAX_ROWS, use_gdn_fused_decode,
+    use_t1_flash_decode, use_t1_flash_prefill, use_t1_gemm, use_t1_gemm_mm64, use_t1_mla_prefill,
 };
 use crate::Dtype;
 use kernels::MatmulParams;
@@ -59,7 +59,37 @@ fn t1_gemm_and_act_thresholds_locked() {
     assert_eq!(T1_GEMM_MIN_M, 8);
     assert_eq!(T1_GGUF_MIN_M, T1_GEMM_MIN_M);
     assert_eq!(T1_GEMM_MM64_MIN_M, 32);
-    assert_eq!(T1_GGUF_ACT_MAX_ROWS, 32);
+    assert_eq!(T1_GGUF_ACT_QMV_MAX_ROWS, 4);
+    assert_eq!(T1_GGUF_ACT_MM64_MIN_ROWS, 32);
+    assert_eq!(MatmulParams::T1_MM64_THREADS, 256);
+    assert_eq!(MatmulParams::T1_GGUF_MM64_THREADS, 128);
+    assert_eq!(MatmulParams::T1_GGUF_MM64_ACT_BN, 32);
+
+    // `FastGgufAct` deterministic routing across all 4 regimes + `!simdgroup_f16_f32` guard.
+    assert_eq!(fast_gguf_act_schedule(0, true), None);
+    assert_eq!(fast_gguf_act_schedule(0, false), None);
+    for rows in 1usize..=4 {
+        assert_eq!(fast_gguf_act_schedule(rows, true), Some(FastGgufActSchedule::Qmv), "rows={rows}");
+        assert_eq!(fast_gguf_act_schedule(rows, false), Some(FastGgufActSchedule::Qmv), "rows={rows} no-cap");
+    }
+    for rows in [5usize, 16, 17, 31] {
+        assert_eq!(fast_gguf_act_schedule(rows, true), Some(FastGgufActSchedule::Mm16), "rows={rows}");
+        assert_eq!(fast_gguf_act_schedule(rows, false), None, "rows={rows} must reject without simdgroup_f16_f32");
+    }
+    for rows in [32usize, 33, 63, 64, 65, 512, 70_000] {
+        assert_eq!(fast_gguf_act_schedule(rows, true), Some(FastGgufActSchedule::Mm64), "rows={rows}");
+        assert_eq!(fast_gguf_act_schedule(rows, false), None, "rows={rows} must reject without simdgroup_f16_f32");
+    }
+    assert!(!super::fast_quant::fast_gguf_act_rows_supported(0).unwrap());
+    assert!(super::fast_quant::fast_gguf_act_rows_supported(1).unwrap());
+    assert!(super::fast_quant::fast_gguf_act_rows_supported(4).unwrap());
+    assert!(!super::fast_quant::fast_gguf_act_rows_supported(usize::MAX).unwrap());
+    if let Ok(ctx) = crate::context() {
+        assert_eq!(
+            super::fast_quant::fast_gguf_act_rows_supported(32).unwrap(),
+            ctx.caps.simdgroup_f16_f32
+        );
+    }
 
     for m in [1u32, 4, 7] {
         assert!(!use_t1_gemm(m));

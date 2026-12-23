@@ -84,12 +84,20 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   strict 0-ULP vs unfused `FastMoeCombineSigmoid` + `Add`): [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
-  `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_q4k_t1.metal`,
+  `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
   `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_q4k_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
   `flash_decode_t1.metal`, `flash_decode_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).
+- **Fast dense GGUF `mm64` (`BK = 32`) and fused `mm64_act` prefill (`gguf_mm64_t1.metal`):**
+  Dense T1 GGUF `mm64` (`M >= 32`) runs `BM=64, BN=64, BK=32, NSG=4` (`128T`, `10,240 B` unioned
+  SRAM, 2 warp-local `16×32` epilogue passes), and fused `FastGgufAct` lifts the 32-row cap by
+  routing `M = 1..=4` to `qmv_act`, `M = 5..=31` to `t1_gguf_mm16_act`, and `M >= 32` to
+  `t1_gguf_mm64_act` (`BM=64, BN=32` gate+up, `BK=32, NSG=4`, `10,240 B` unioned SRAM, 2 warp-local
+  `8×32` passes, `M > 4` gated on `simdgroup_f16_f32`), applying fast SwiGLU/GeGLU to unrounded
+  `f32` gate × `f32` up sums before a single narrowing vec4/scalar store:
+  [fp-contract/quant.md](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill).
 - **Fast MoE `mm16` / fused `mm16_act` prefill (`moe_mm16_t1.metal`):** Bucketed T1 GGUF MoE prefill
   (`use_fast_bucketed_moe` decode carve-out `rows >= 32 && (rows > 48 || rows * 4 >= E)`) stages activations
   and GGUF weights in `half` and accumulates `f32` across ascending `BK=32` slices. The fused kernel

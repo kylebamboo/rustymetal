@@ -1,7 +1,7 @@
 // Tier T1 fused GGUF simdgroup_matrix GEMM (`ExecMode::Fast`).
 // Computes `C [batch, M, N] = A [batch, M, K] @ dequant(W [N, K])^T` in one pass with zero
 // intermediate global-memory dequantization buffer:
-//   - `mm64`: 256 threads (8 simdgroups, 4x2 layout), BM = 64, BN = 64, BK = 64 (`18,432 B` SRAM)
+//   - `mm64` / `mm64_act`: see `gguf_mm64_t1.metal` (128T, `BK = 32`, `10,240 B` SRAM)
 //   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32 (`8,192 B` SRAM)
 //   - `mm16`: 128 threads (4 simdgroups, 2x2 layout), BM = 16, BN = 32, BK = 64 (`6,912 B` SRAM)
 //   - Flat bank-conflict-free padded SRAM (`As[BM][BK+8]`, `Bs[BN][BK+8]`) unioned with
@@ -170,18 +170,17 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
         threadgroup_barrier(mem_flags::mem_threadgroup); // As & Bs ready
 
         // BK / 8 K-steps of 8 each using hardware 8x8 half->float matrix multiply-accumulate
+        // Stream `mb` one `j` at a time to reduce peak VGPR pressure across all formats.
         _Pragma("unroll") for (uint ks = 0; ks < BK; ks += 8) {
             simdgroup_half8x8 ma[TM];
-            simdgroup_half8x8 mb[TN];
             _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
                 simdgroup_load(ma[i], &smem.ab.As[sg_m + i * 8][ks], STRIDE);
             }
             _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-                simdgroup_load(mb[j], &smem.ab.Bs[sg_n + j * 8][ks], STRIDE, ulong2(0, 0), true);
-            }
-            _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
-                _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-                    simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
+                simdgroup_half8x8 mb;
+                simdgroup_load(mb, &smem.ab.Bs[sg_n + j * 8][ks], STRIDE, ulong2(0, 0), true);
+                _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
+                    simdgroup_multiply_accumulate(acc[i][j], ma[i], mb, acc[i][j]);
                 }
             }
         }
@@ -483,10 +482,6 @@ template [[host_name("t1_gguf_sk_reduce_bf16")]]
 [[kernel]] void t1_gguf_sk_reduce<bfloat>(device const float*, device bfloat*, constant uint&, constant uint&, uint);
 
 #define RX_T1_GGUF_DT(NAME, F, T, DTAG)                                                            \
-    template [[host_name("t1_gguf_mm64_" #NAME "_" #DTAG)]]                                        \
-    [[kernel]] void t1_gguf_mm<T, F, 64, 64, 64, 8>(                                               \
-        device const T*, device const uint*, device const uint*, device T*,                        \
-        constant T1GgufParams&, uint3, uint, uint, uint);                                          \
     template [[host_name("t1_gguf_mm32_" #NAME "_" #DTAG)]]                                        \
     [[kernel]] void t1_gguf_mm<T, F, 32, 64, 32, 4>(                                               \
         device const T*, device const uint*, device const uint*, device T*,                        \
