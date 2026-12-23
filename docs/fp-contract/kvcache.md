@@ -239,3 +239,12 @@ persistent OOM too) keeps the length and visible rows; a retry equals a fresh ru
 multi-row call refused; measured growth/rollback-copy peaks == the estimate; bounded live buffers over 10k+ decode steps; single-sequence ring no-hole property and shrink 0-ULP identity (`GPU == CPU == unshrunk`) across full, Q8, window/sinks, hybrid linear-attention, and rollback modes, with `POOL` bypass, peak-estimate bound, MLA fail-closed refusal, and 1000-step in-place write preservation (`rustymetal/tests/kvcache_shrink.rs`, `kvcache::shrink` unit tests); `take_rows` raw `U32`/`BF16` bit-pattern preservation including sNaN/qNaN payloads, `±0`, and subnormals (`rustymetal/tests/indexing.rs`); the
 mutation checks listed there.
 
+
+## Logit selection during speculative capture
+
+`LlamaModel::forward_batch_tokens_selected` emits every logit row for slots with
+`all_rows_per_slot[s] = true` and the last row for slots with it set to `false`, in slot order.
+The single-slot speculative path and per-slot fallback pass that selection to
+`KvCache::forward_speculative_with_last_only`. This still captures applicable recurrent and
+PLE step states for the full token span. The public `KvCache::forward_speculative` requests
+all rows.

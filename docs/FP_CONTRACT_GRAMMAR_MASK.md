@@ -67,3 +67,8 @@ Whenever the grammar PDA is `Active` at decode position $p$ and `allowed_tokens`
 1. For finite model logits (`logits[t_0]` finite), every valid sampler (`temperature == 0` greedy or `temperature > 0` stochastic with `min_keep <= 1` over 1 finite logit and $V - 1$ `-inf` logits) deterministically selects $t_0$ with probability $1$, regardless of the model's logit values at position $p$ (when `params.mirostat == 2`, $\mu$ updates from the target token's surprise $-\log_2 p(t_0) = 0$ after masking, i.e., $\mu \leftarrow \mu - \eta (0 - \tau) = \mu + \eta \tau$, also independent of finite unmasked logits).
 2. Advancing the PDA on $t_0$ may yield another singleton $A_1 = \{t_1\}$, forming a deterministic forced chain $[t_0, t_1, \dots, t_{k-1}]$ of length $1 \le k \le K_{\text{ff}}$ (capped at $K_{\text{ff}} = 32$ and remaining `max_new` / stop-string bounds).
 3. Evaluating `[sampled_prev, t_0, ..., t_{k-1}]` in **one** batched `model.forward(&batch_tokens, &mut cache, true)` call (while recording `sampler.accept(t_j)` and streaming each token through `TokenStreamDecoder`) updates the KV / recurrent states and produces the post-$t_{k-1}$ logits with **0-ULP identical bits** to $k$ sequential single-token `model.forward` calls (guaranteed by causal masking + Tier T2 `M`-invariant single-chain `matmul` / `seg_dot` / `GatedDeltaRule` / `QsaAttention` definitions).
+
+4. The server's ragged batch path uses `forward_batch_tokens_selected`. A slot flagged for
+   last-row output forwards its full span through the decoder and passes only the last hidden
+   row to the final norm and `lm_head` on supported paths. The single-slot speculative path
+   and per-slot fallback pass the same `last_only` selection through to `LlamaModel::forward`.

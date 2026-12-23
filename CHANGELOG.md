@@ -8,6 +8,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 ### Added
 
 - Inkling 2 and Inkling 2 Loop activation checkpointing (`eeef909f`, `98192c07`). Any positive `--checkpoint-every` uses sub-layer replay, including loop messages on later passes. Phase B training preflight estimates activation memory from logical slots, relative tables, depth blocks, loop messages, and rel-sink backward scratch. [Gradient checkpointing contract](docs/FP_CONTRACT_GRAD_CHECKPOINT.md)
+- WSP session persistence and overlays (`f14b9e08`, `92c0a3d8`, `c4f39f47`). `wsp edit --session-state` and C11/Python save and load preserve ordered edits, MGS bases, and the collinearity floor in `session.json` v1. `--wsp-patch` replays edits from `edits.json` v2 or `session.json` v1 in memory, including on serve with patch-aware KV cache fingerprints. [WSP CLI](docs/CLI_WSP.md)
 - Exact LoRA resume (`8080f1e7`). Use `lora-train --max-steps-this-run K` to split a fixed `--steps N` schedule and `--resume DIR` to restore optimizer moments, step, seed, and data cursor. `--init-adapter DIR` loads PEFT weights and starts a fresh optimizer. [LoRA resume contract](docs/FP_CONTRACT_LORA_RESUME.md)
 - Inkling 2 WSP (`8dfc4aa9`, `8e0455ff`). `wsp edit` supports multi-record T0 scoring, optional five-bucket domain filtering, physical layer selection, and a forward budget of `10..=2000`. Inkling 2 edits detach only the targeted weight family and layer. WSP can edit float targets in mixed HF checkpoints and write `edits.json`. [WSP CLI](docs/CLI_WSP.md)
 - Query-tiled Exact rel-sink attention backward (`4efced76`, `f1eb3696`). The VJP uses 128-row query tiles, including a ragged final tile, and retains 0-ULP parity in the F32 and BF16 regression cases. `GatherLast` backward refuses scatter scratch above 512 MiB or `2^32 - 1` elements. [Gradient checkpointing contract](docs/FP_CONTRACT_GRAD_CHECKPOINT.md)
@@ -29,6 +30,8 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Last-row batch decode (`1cf45781`). Single-slot speculative capture and per-slot fallback apply last-row selection before final norm and `lm_head` while retaining applicable speculative state capture for the full span. [KV cache contract](docs/fp-contract/kvcache.md)
+- AdamW rejects non-finite base learning rates and weight decays before advancing the step or updating moments, including when per-parameter multipliers are absent (`b3612e05`). [AdamW contract](docs/FP_CONTRACT_DORA.md)
 - MoE and Q4_0 kernels (`25db3751`, `a0fb809f`). GPU expert bucketing uses threadgroup SRAM
   through 512 experts and device memory above that. Fast MoE tiled matmul writes four columns
   at a time when `N % 4 == 0`. Fast Q4_0 expert QMV adds `nr4_sg2` for `N >= 2048 && K <= 1024`,

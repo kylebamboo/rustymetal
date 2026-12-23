@@ -120,7 +120,7 @@ Everything is in `crates/capi/include/rustymetal.h`, mirrored one to one by `cra
 | `LlamaModel` | `rx_model_load_safetensors(dir)` / `rx_model_load_gguf(path)`, `rx_model_vocab_size`, `rx_model_hidden_size`, `rx_model_forward`, `rx_model_generate_greedy`, `rx_sampler_params_default` + `rx_model_generate`, `rx_model_lora_load` / `_lora_detach` / `_has_lora`, `rx_model_set_exec_mode` / `rx_model_exec_mode`, `rx_model_free` | `LlamaModel.load_safetensors` / `.load_gguf`, `.forward`, `.generate_greedy`, `.generate` (`SamplerParams`), `.load_lora` / `.detach_lora` / `.has_lora`, `.exec_mode` (`ExecMode`), `.new_cache` |
 | `KvCache` | `rx_cache_new(model)`, `rx_cache_len` (tokens cached), `rx_cache_free` | `KvCache` (`len(cache)`, `.close()`) |
 | `BertModel` | `rx_bert_load_safetensors` / `_load_gguf`, `rx_bert_embedding_dim`, `rx_bert_forward`, `rx_bert_embed` (pooling, Matryoshka `truncate_dim`, `normalize`), `rx_bert_free` | `BertModel` |
-| `WeightEditSession` | `rx_wsp_session_new` / `_free`, `rx_wsp_forwards_remaining`, `rx_wsp_snapshot` / `_rollback` / `_commit`, `rx_wsp_locate_{down_proj_columns,attention_heads,moe_expert_columns}`, `rx_wsp_apply_{project_columns,scale_columns,scale_attention_head,project_expert_columns,scale_expert_columns}`, `rx_wsp_seed_protected_direction`, `rx_wsp_scale_expert_scalar`, `rx_wsp_generate_greedy`, `rx_wsp_export_edits_json`, `rx_wsp_edit_opts_default` | `WeightEditSession` (`forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json()`, `seed_protected_direction()`, `scale_expert_scalar()`); locate/apply targets are `WspTarget` and `WspExpertTarget` |
+| `WeightEditSession` | `rx_wsp_session_{new,free,save_state,load_state}`, `rx_wsp_forwards_remaining`, `rx_wsp_snapshot` / `_rollback` / `_commit`, `rx_wsp_locate_{down_proj_columns,attention_heads,moe_expert_columns}`, `rx_wsp_apply_{project_columns,scale_columns,scale_attention_head,project_expert_columns,scale_expert_columns}`, `rx_wsp_seed_protected_direction`, `rx_wsp_scale_expert_scalar`, `rx_wsp_generate_greedy`, `rx_wsp_export_edits_json`, `rx_wsp_edit_opts_default` | `WeightEditSession` (`forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json()`, `save_state()`, `load_state()`, `seed_protected_direction()`, `scale_expert_scalar()`); locate/apply targets are `WspTarget` and `WspExpertTarget` |
 | version and last error | `rx_abi_version` (`RX_CAPI_ABI_VERSION = 1`), `rx_version`, `rx_last_error`, `rx_last_error_copy`, `rx_clear_error` | `rustymetal.abi_version()`, `rustymetal.version()`; `RustyMetalError` reads `rx_last_error` |
 
 Incremental decoding goes through a cache: create one with `rx_cache_new(model, &cache)` (Python
@@ -213,6 +213,12 @@ budget, does not bump the KV-cache epoch, and inside an open snapshot frame `rx_
 layer, expert, scale)` multiplies one Gemma 4 `router.per_expert_scale[expert]` entry in-place
 (`scale == 1.0f` is a raw-bit no-op, uniform scaling across experts is refused), records pre-op raw
 `u32` bits in any open snapshot frame and bumps the KV-cache epoch (0 forward budget consumed).
+To persist a session, call `rx_wsp_session_save_state(session, path)` with zero open snapshots.
+To restore it, call `rx_wsp_session_load_state(model, max_forwards, path, &session)` with a
+freshly loaded model matching the saved `W0Identity` and `max_forwards >= 1`. Load restores the
+ordered edits and saved basis vectors and starts a new forward budget. The Python methods are
+`session.save_state(path)` and `rx.WeightEditSession.load_state(model, path, max_forwards=25)`.
+
 Python: `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwards_remaining`,
 `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`,
 `edits_json() -> dict`, `seed_protected_direction(layer, target, dir_f64)` and
