@@ -79,8 +79,8 @@ flowchart TD
 | `upward` | `array` -> `kvcache` | `crates/rustymetal/src/array/layers.rs:686` |
 | `upward` | `bert` -> `embed` | `crates/rustymetal/src/bert.rs:361` |
 | `upward` | `checkpoint` -> `steer` | `crates/rustymetal/src/checkpoint.rs:214` |
-| `upward` | `deepseek2` -> `prune` | `crates/rustymetal/src/deepseek2.rs:299` |
-| `upward` | `deepseek2` -> `steer` | `crates/rustymetal/src/deepseek2.rs:130` |
+| `upward` | `deepseek2` -> `prune` | `crates/rustymetal/src/deepseek2.rs:310` |
+| `upward` | `deepseek2` -> `steer` | `crates/rustymetal/src/deepseek2.rs:141` |
 | `upward` | `eval` -> `glm5` | `crates/rustymetal/src/eval/cpu.rs:384` |
 | `upward` | `eval` -> `inkling2` | `crates/rustymetal/src/eval/cpu.rs:378` |
 | `upward` | `eval` -> `kvcache` | `crates/rustymetal/src/eval/attention.rs:147` |
@@ -106,7 +106,7 @@ flowchart TD
 | `upward` | `gguf` -> `nemotron_h` | `crates/rustymetal/src/gguf/config.rs:198` |
 | `upward` | `gguf` -> `nn` | `crates/rustymetal/src/gguf/config.rs:4` |
 | `upward` | `gguf` -> `qwen4` | `crates/rustymetal/src/gguf/config.rs:181` |
-| `upward` | `glm5` -> `prune` | `crates/rustymetal/src/glm5/model.rs:429` |
+| `upward` | `glm5` -> `prune` | `crates/rustymetal/src/glm5/model.rs:487` |
 | `upward` | `gpt_oss` -> `prune` | `crates/rustymetal/src/gpt_oss.rs:123` |
 | `upward` | `gpt_oss` -> `steer` | `crates/rustymetal/src/gpt_oss.rs:187` |
 | `upward` | `grad` -> `inkling2` | `crates/rustymetal/src/grad.rs:583` |
@@ -187,7 +187,7 @@ flowchart TD
 | `peer` | `abliterate` -> `steer` | `crates/rustymetal/src/abliterate.rs:47` |
 | `peer` | `bert` -> `gemma4` | `crates/rustymetal/src/bert/ops.rs:112` |
 | `peer` | `bert` -> `inkling2` | `crates/rustymetal/src/bert/head.rs:69` |
-| `peer` | `deepseek2` -> `qwen4` | `crates/rustymetal/src/deepseek2.rs:120` |
+| `peer` | `deepseek2` -> `qwen4` | `crates/rustymetal/src/deepseek2.rs:131` |
 | `peer` | `gemma4` -> `bert` | `crates/rustymetal/src/gemma4.rs:735` |
 | `peer` | `gemma4` -> `inkling2` | `crates/rustymetal/src/gemma4.rs:16` |
 | `peer` | `gemma4` -> `llama4` | `crates/rustymetal/src/gemma4.rs:18` |

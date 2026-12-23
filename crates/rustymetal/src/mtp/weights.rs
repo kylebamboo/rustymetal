@@ -80,7 +80,12 @@ fn dsa(b: &Glm5DsaBlock, v: &mut Vec<Array>) {
         lin(&ix.q_proj, v);
         lin(&ix.k_proj, v);
         if let Some(n) = &ix.k_norm {
-            norm(n, v);
+            match n {
+                crate::glm5::Glm5IdxNorm::Rms(rn) => norm(rn, v),
+                crate::glm5::Glm5IdxNorm::Layer { weight, bias, .. } => {
+                    v.extend([weight.clone(), bias.clone()]);
+                }
+            }
         }
         lin(&ix.head_weights, v);
     }

@@ -64,11 +64,22 @@ pub enum MlaQueryProj {
 
 impl MlaQueryProj {
     pub(crate) fn forward_with(&self, x: &Array, mm: crate::MatmulImpl) -> Result<Array> {
+        self.forward_with_resid(x, mm).map(|(q, _)| q)
+    }
+
+    /// Project hidden `x` to MLA query `q_raw`, also returning the normalized low-rank
+    /// intermediate `cq = q_a_norm(q_a(x))` for `LowRank` projections (`None` for `Direct`).
+    pub fn forward_with_resid(
+        &self,
+        x: &Array,
+        mm: crate::MatmulImpl,
+    ) -> Result<(Array, Option<Array>)> {
         match self {
-            MlaQueryProj::Direct(q) => q.forward_with(x, mm),
+            MlaQueryProj::Direct(q) => Ok((q.forward_with(x, mm)?, None)),
             MlaQueryProj::LowRank { q_a, q_a_norm, q_b } => {
                 let cq = q_a_norm.forward(&q_a.forward_with(x, mm)?)?;
-                q_b.forward_with(&cq, mm)
+                let q_raw = q_b.forward_with(&cq, mm)?;
+                Ok((q_raw, Some(cq)))
             }
         }
     }

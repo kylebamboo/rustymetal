@@ -405,7 +405,8 @@ fn deepseek2_and_glm5_moe_offload_info_gates_auto_mtp() {
     m_g5.glm5 = Some(Box::new(Glm5Extra {
         config: Glm5Config {
             mla: ds_cfg, layer_types: vec![Glm5LayerKind::Dsa], hc_mult: 1, mhc_sinkhorn_iters: 1,
-            index_num_heads: 0, index_head_dim: 0, index_topk: 0, index_kpool: 1, index_kpool_always_select_tail: false,
+            index_num_heads: 0, index_head_dim: 0, index_rope_dim: 0, index_rope_traditional: false,
+            index_rope_at_tail: false, index_k_norm_eps: 1e-6, index_weights_scale: 1.0, index_topk: 0, index_kpool: 1, index_kpool_always_select_tail: false,
             index_share_for_mtp_iteration: false, index_share_groups: vec![None],
             kda_num_k_heads: 1, kda_num_v_heads: 1, kda_head_k_dim: 4, kda_head_v_dim: 4, kda_conv_kernel: 2, mla_nope: false,
         },

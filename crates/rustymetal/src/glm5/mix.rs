@@ -5,7 +5,7 @@
 //! callers run this sequence, so a batched `[1, M_tot, …]` projection is the same ops as `B`
 //! single-slot projections.
 
-use super::model::{Glm5DsaIndexer, Glm5KdaBlock};
+use super::model::{Glm5DsaIndexer, Glm5IdxNorm, Glm5KdaBlock};
 use crate::glm5::{dsa_select_topk_kpool, index_kpool_compress, kda_recurrence_mode};
 use crate::linear::LinearState;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
@@ -212,27 +212,131 @@ pub(crate) fn kda_forward_with_spec(
     Ok((out, st, spec))
 }
 
+/// Apply full or partial RoPE to a 4-D indexer tensor `[B, H, T, D]` (`0-ULP` GPU == CPU).
+///
+/// - `rope_dim == D`: `x.try_rope(cos, sin, traditional)` directly (`0-ULP` identical to full RoPE).
+/// - `rope_dim < D && !rope_at_tail`: rotate leading `[0..rope_dim]`, leave `[rope_dim..D]` unrotated.
+/// - `rope_dim < D && rope_at_tail`: leave `[0..D - rope_dim]` unrotated, rotate `[D - rope_dim..D]`.
+pub fn apply_indexer_rope_4d(
+    x: &Array,
+    cos: &Array,
+    sin: &Array,
+    rope_dim: usize,
+    traditional: bool,
+    rope_at_tail: bool,
+) -> Result<Array> {
+    let &[_b, _h, _t, d] = x.shape() else {
+        return Err(Error::InvalidArgument(format!(
+            "apply_indexer_rope_4d: expected 4-D [B, H, T, D], got {:?}",
+            x.shape()
+        )));
+    };
+    if rope_dim == 0 || rope_dim > d || !rope_dim.is_multiple_of(2) {
+        return Err(Error::InvalidArgument(format!(
+            "apply_indexer_rope_4d: invalid rope_dim={rope_dim} for head_dim={d} (must be even and in 1..={d})"
+        )));
+    }
+    if rope_dim == d {
+        return x.try_rope(cos, sin, traditional);
+    }
+    if rope_at_tail {
+        let split = d - rope_dim;
+        let nope = x.try_slice(3, 0, split)?;
+        let pe = x.try_slice(3, split, d)?.try_rope(cos, sin, traditional)?;
+        Array::try_concatenate(&[&nope, &pe], 3)
+    } else {
+        let pe = x.try_slice(3, 0, rope_dim)?.try_rope(cos, sin, traditional)?;
+        let nope = x.try_slice(3, rope_dim, d)?;
+        Array::try_concatenate(&[&pe, &nope], 3)
+    }
+}
+
+/// Append `[B, T_q, D]` keys at axis-1 `offset` into a capacity-doubled `[B, cap, D]` buffer
+/// (`cap = (offset + T_q).next_power_of_two().max(64)`). Matches `append_kv_4d` semantics so
+/// `KvCache` rollback/truncate/persist and `Glm5MtpState::rewind_kv` work on axis 1 directly.
+fn append_idx_3d(buf: Option<&Array>, new_rows: &Array, offset: usize, target: usize) -> Result<Array> {
+    let &[b_sz, t, d] = new_rows.shape() else {
+        return Err(Error::Internal("append_idx_3d: new_rows not 3-D".into()));
+    };
+    if offset > 0 {
+        let Some(b) = buf else {
+            return Err(Error::InvalidArgument(format!(
+                "append_idx_3d: offset {offset} > 0 requires previous indexer key cache"
+            )));
+        };
+        if b.shape().len() != 3 || b.shape()[0] != b_sz || b.shape()[2] != d || b.shape()[1] < offset {
+            return Err(Error::InvalidArgument(format!(
+                "append_idx_3d: previous indexer key cache {:?} incompatible with offset {offset} and new_rows {:?}",
+                b.shape(),
+                new_rows.shape()
+            )));
+        }
+    }
+    let dt = new_rows.dtype();
+    let dev = new_rows.device();
+    let need = offset + t;
+    match buf {
+        Some(b)
+            if b.shape().len() == 3
+                && b.shape()[0] == b_sz
+                && b.shape()[2] == d
+                && b.shape()[1] >= target
+                && (b.shape()[1] == target || !b.is_shared_storage()) =>
+        {
+            Array::try_write_slice(b, new_rows, 1, offset)
+        }
+        _ => {
+            let zero = Array::scalar(0.0, dev)?.try_astype(dt)?;
+            let old = buf.map_or(0, |b| offset.min(b.shape()[1]));
+            let mut parts = Vec::with_capacity(3);
+            if let Some(b) = buf.filter(|_| old > 0) {
+                parts.push(b.try_slice(1, 0, old)?);
+            }
+            parts.push(new_rows.clone());
+            if target > need {
+                parts.push(zero.try_broadcast_to(&[b_sz, target - need, d])?);
+            }
+            let refs: Vec<&Array> = parts.iter().collect();
+            Array::try_concatenate(&refs, 1)
+        }
+    }
+}
+
 pub(crate) fn indexer_project(
     idx: &Glm5DsaIndexer,
     h_in: &Array,
+    q_resid: Option<&Array>,
     mm: crate::MatmulImpl,
 ) -> Result<IndexerProjected> {
     let &[b, tq, _c] = h_in.shape() else {
         return Err(Error::Internal("Glm5DsaIndexer: h_in not 3-D".into()));
     };
+    let q_in = if idx.q_from_q_lora {
+        q_resid.ok_or_else(|| {
+            Error::InvalidArgument(
+                "Glm5DsaIndexer: q_from_q_lora=true requires LowRank MlaQueryProj q_resid".into(),
+            )
+        })?
+    } else {
+        h_in
+    };
     let q_pre = idx
         .q_proj
-        .forward_with(h_in, mm)?
+        .forward_with(q_in, mm)?
         .try_reshape(&[b, tq, idx.num_heads, idx.head_dim])?
         .try_transpose(&[0, 2, 1, 3])?
         .try_astype(Dtype::F32)?;
     let k_new = idx.k_proj.forward_with(h_in, mm)?.try_astype(Dtype::F32)?;
-    let hw = idx
+    let mut hw = idx
         .head_weights
         .forward_with(h_in, mm)?
         .try_astype(Dtype::F32)?
         .try_reshape(&[b, tq, idx.num_heads, 1])?
         .try_transpose(&[0, 2, 1, 3])?;
+    if idx.weights_scale != 1.0 {
+        let sc = Array::scalar(idx.weights_scale, h_in.device())?;
+        hw = hw.try_binary(&sc, BinaryOp::Mul)?;
+    }
     Ok(IndexerProjected { q_pre, k_new, hw })
 }
 
@@ -245,25 +349,76 @@ pub(crate) fn indexer_select_projected(
     rope_scaling: &crate::rope::Scaling,
     rope_end: u64,
 ) -> Result<(Array, Array, Option<Array>)> {
-    let &[_b, _h, tq, _d] = proj.q_pre.shape() else {
+    let &[b, _h, tq, d] = proj.q_pre.shape() else {
         return Err(Error::Internal("Glm5DsaIndexer: q_pre not 4-D".into()));
     };
+    if idx.kpool == 0 {
+        return Err(Error::InvalidArgument("Glm5DsaIndexer: kpool must be >= 1".into()));
+    }
+    if idx.rope_dim == 0 || idx.rope_dim > d || !idx.rope_dim.is_multiple_of(2) {
+        return Err(Error::InvalidArgument(format!(
+            "Glm5DsaIndexer: invalid rope_dim={} for head_dim={d} (must be even and in 1..={d})",
+            idx.rope_dim
+        )));
+    }
     let dev = proj.q_pre.device();
     let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("DSA offset beyond 2^32".into()))?;
-    let (cos_q, sin_q) = crate::rope::scaled_tables(off32, tq, idx.head_dim, rope_theta, rope_scaling, rope_end, dev)?;
-    let q_idx = proj.q_pre.try_rope(&cos_q, &sin_q, false)?;
+    let (cos_q, sin_q) = crate::rope::scaled_tables(off32, tq, idx.rope_dim, rope_theta, rope_scaling, rope_end, dev)?;
+    let q_idx = apply_indexer_rope_4d(
+        &proj.q_pre,
+        &cos_q,
+        &sin_q,
+        idx.rope_dim,
+        idx.rope_traditional,
+        idx.rope_at_tail,
+    )?;
+    let t_kv = offset + tq;
+
+    if idx.kpool == 1 {
+        // O(T_q) incremental cache: normalize & rotate only `proj.k_new` (even when `t_kv <= topk`
+        // so full history is populated before crossing `topk`), append to 3-D capacity-doubled
+        // `[B, cap, D]` buffer in `qwen4_idx_k` / `st.idx_k`, leave `idx_pool = None`.
+        let k_normed = match &idx.k_norm {
+            Some(norm) => norm.forward_f32(&proj.k_new)?,
+            None => proj.k_new.clone(),
+        };
+        let k_rot_3d = apply_indexer_rope_4d(
+            &k_normed.try_reshape(&[b, 1, tq, d])?,
+            &cos_q,
+            &sin_q,
+            idx.rope_dim,
+            idx.rope_traditional,
+            idx.rope_at_tail,
+        )?
+        .try_reshape(&[b, tq, d])?;
+        let cap = t_kv.next_power_of_two().max(64);
+        let k_store = append_idx_3d(prev_k, &k_rot_3d, offset, cap)?;
+        let k_view = k_store.try_slice(1, 0, t_kv)?.try_reshape(&[b, 1, t_kv, d])?;
+        let topk_idx = dsa_select_topk_kpool(
+            &q_idx,
+            Some(&k_view),
+            &proj.hw,
+            t_kv,
+            1,
+            idx.topk,
+            idx.always_select_tail,
+            offset,
+            true,
+        )?;
+        return Ok((topk_idx, k_store, None));
+    }
+
     let k_all = match prev_k {
         Some(prev) => Array::try_concatenate(&[&prev.try_slice(1, 0, offset)?, &proj.k_new], 1)?,
         None => proj.k_new.clone(),
     };
-    let t_kv = offset + tq;
     let n_pool = t_kv / idx.kpool;
     let pool_rope = if n_pool > 0 {
         let (cp, sp) = crate::rope::scaled_strided_tables(
             0,
             n_pool,
             idx.kpool,
-            idx.head_dim,
+            idx.rope_dim,
             rope_theta,
             rope_scaling,
             rope_end,
@@ -273,9 +428,36 @@ pub(crate) fn indexer_select_projected(
     } else {
         None
     };
-    let k_norm_ref = idx.k_norm.as_ref().map(|rn| (&rn.weight, rn.eps));
-    let rope_ref = pool_rope.as_ref().map(|(c, s)| (c, s, false));
-    let k_pool = index_kpool_compress(&k_all, idx.kpool, k_norm_ref, rope_ref)?;
+    let k_pool = match (&idx.k_norm, idx.rope_dim == d && !idx.rope_at_tail) {
+        (None, true) => {
+            let rope_ref = pool_rope.as_ref().map(|(c, s)| (c, s, idx.rope_traditional));
+            index_kpool_compress(&k_all, idx.kpool, None, rope_ref)?
+        }
+        (Some(Glm5IdxNorm::Rms(rn)), true) => {
+            let rope_ref = pool_rope.as_ref().map(|(c, s)| (c, s, idx.rope_traditional));
+            index_kpool_compress(&k_all, idx.kpool, Some((&rn.weight, rn.eps)), rope_ref)?
+        }
+        _ => match index_kpool_compress(&k_all, idx.kpool, None, None)? {
+            Some(pooled) => {
+                let normed = match &idx.k_norm {
+                    Some(norm) => norm.forward_f32(&pooled.try_reshape(&[b, n_pool, d])?)?.try_reshape(&[b, 1, n_pool, d])?,
+                    None => pooled,
+                };
+                match &pool_rope {
+                    Some((cp, sp)) => Some(apply_indexer_rope_4d(
+                        &normed,
+                        cp,
+                        sp,
+                        idx.rope_dim,
+                        idx.rope_traditional,
+                        idx.rope_at_tail,
+                    )?),
+                    None => Some(normed),
+                }
+            }
+            None => None,
+        },
+    };
     let topk_idx = dsa_select_topk_kpool(
         &q_idx,
         k_pool.as_ref(),
@@ -294,6 +476,7 @@ pub(crate) fn indexer_select_projected(
 pub(crate) fn indexer_select(
     idx: &Glm5DsaIndexer,
     h_in: &Array,
+    q_resid: Option<&Array>,
     prev_k: Option<&Array>,
     offset: usize,
     rope_theta: f64,
@@ -301,6 +484,6 @@ pub(crate) fn indexer_select(
     rope_end: u64,
     mm: crate::MatmulImpl,
 ) -> Result<(Array, Array, Option<Array>)> {
-    let proj = indexer_project(idx, h_in, mm)?;
+    let proj = indexer_project(idx, h_in, q_resid, mm)?;
     indexer_select_projected(idx, &proj, prev_k, offset, rope_theta, rope_scaling, rope_end)
 }
