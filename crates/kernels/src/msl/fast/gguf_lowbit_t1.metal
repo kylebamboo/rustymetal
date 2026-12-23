@@ -17,7 +17,17 @@ struct T1GgufLowBit {
     static inline float deq(uint w, uint e, Meta m) {
         return float(int((w >> (2u * e)) & 3u) - 1) * m.a;
     }
-    T1_GG_DEQ_HALF4_DEFAULT
+    static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
+        const half ha = half(m.a);
+        const half4 c0 = (half4(as_type<uchar4>(w & 0x03030303u)) - 1.0h) * ha;
+        const half4 c1 = (half4(as_type<uchar4>((w >> 2u) & 0x03030303u)) - 1.0h) * ha;
+        const half4 c2 = (half4(as_type<uchar4>((w >> 4u) & 0x03030303u)) - 1.0h) * ha;
+        const half4 c3 = (half4(as_type<uchar4>((w >> 6u) & 0x03030303u)) - 1.0h) * ha;
+        *(threadgroup half4*)(dst)       = half4(c0.x, c1.x, c2.x, c3.x);
+        *(threadgroup half4*)(dst + 4u)  = half4(c0.y, c1.y, c2.y, c3.y);
+        *(threadgroup half4*)(dst + 8u)  = half4(c0.z, c1.z, c2.z, c3.z);
+        *(threadgroup half4*)(dst + 12u) = half4(c0.w, c1.w, c2.w, c3.w);
+    }
 };
 
 typedef T1GgufLowBit<128, 1> T1GgufQ1_0;

@@ -17,6 +17,15 @@
 //     `moe_mm64`), zero global loads on `(k0 & 127) == 64`.
 //   - `T1DeqTile<T1GgufQ6K, 32u>`: 1.0x `210 B/SB` bandwidth over `BK=32` (`mm32`, `moe_mm32`),
 //     zero global loads on `(k0 & 127) in {64, 96}`.
+//   - `T1DeqTile<T1GgufQ5K, 64u|32u>`: cached 16 B super-block header (`44ul` stride) + SWAR
+//     nibble/hi-bit unpack + exact-f32 `d*sc`/`dmin*m` FMA with single `half4` narrowing.
+//   - `T1DeqTile<T1GgufQ8_0, 64u|32u>`: native `half4(char4) * ha` (0-ULP exact); `BK=32`
+//     caches `d1` via `packed_ushort2` (0 `MT` reads on odd `k0`).
+//   - `T1DeqTile<T1GgufQ4_0, 64u|32u>`: SWAR nibble unpack + single `t1_q40_pair`; `BK=32`
+//     caches `d1` (0 header loads on odd `k0`); `k_seg < K` odd-32 tail guard.
+//   - `T1DeqTile<T1GgufMXFP4, 64u|32u>`: `ushort*` `MT` (`BK=32` caches `e1` via `packed_ushort2`),
+//     register-only `t1_decode_mxfp4_x4`, exact `e < 2u` two-factor split (no extra `0.5f`).
+//   - `T1DeqTile<T1GgufNVFP4, 64u|32u>`: stateless `f32` `MT` + `t1_decode_mxfp4_x4` (no extra `0.5f`).
 
 #ifndef RX_T1_GGUF_DEQ_TILE_H
 #define RX_T1_GGUF_DEQ_TILE_H
@@ -49,6 +58,77 @@ template <uint SH>
 static inline void t1_q4k_store_half4(uint q, float d1, float m1, threadgroup half* dst) {
     const uint q4 = (q >> SH) & 0x0f0f0f0fu;
     *(threadgroup half4*)(dst) = half4(fma(float4(as_type<uchar4>(q4)), d1, -m1));
+}
+
+// Unpack a 16-byte Q4_K / Q5_K super-block header at `hdr` (`d|dmin` + 12-byte packed 6-bit scales/mins).
+// Factored out so `T1GgufQ5K` indexes at `44ul` stride without touching `T1GgufQ4K::load_sb` (`36ul`).
+static inline T1GgufQ4K::SB t1_q4k_unpack_sb(device const uint* hdr) {
+    const packed_uint4 v = *reinterpret_cast<device const packed_uint4*>(hdr);
+    const half2 dd = as_type<half2>(v.x);
+    const uint s0 = v.y, s1 = v.z, s2 = v.w;
+    const uint sc_lo = s0 & 0x3f3f3f3fu;
+    const uint mn_lo = s1 & 0x3f3f3f3fu;
+    const uint sc_hi = (s2 & 0x0f0f0f0fu) | ((s0 & 0xc0c0c0c0u) >> 2u);
+    const uint mn_hi = ((s2 >> 4u) & 0x0f0f0f0fu) | ((s1 & 0xc0c0c0c0u) >> 2u);
+    return T1GgufQ4K::SB{dd, sc_lo, sc_hi, mn_lo, mn_hi};
+}
+
+// Expand 4 contiguous element-order nibbles in bits 0..15 of `x` -> 4 bytes (`uchar4` in `0..15`).
+// MUST mask `x & 0xffffu` first so upper 16 bits of full 32-bit `qs` words never corrupt n2/n3.
+static inline uint t1_unpack_nib4_bytes(uint x) {
+    const uint lo = x & 0xffffu;
+    const uint t = (lo | (lo << 8u)) & 0x00ff00ffu;
+    return (t | (t << 4u)) & 0x0f0f0f0fu;
+}
+
+// Expand 4 contiguous Q5_K high bits in bits 0..3 of `h4` -> bit 4 (`0x10`) of each byte (carry-free).
+static inline uint t1_unpack_q5k_hi4_bytes(uint h4) {
+    return ((h4 & 0xfu) * 0x02040810u) & 0x10101010u;
+}
+
+// Register-only 0-ULP decode matching `T1_MXFP4` = 2 * E2M1 (`[0, 1, 2, 3, 4, 6, 8, 12]`).
+// CRITICAL: DO NOT multiply by 0.5f! MXFP4 already folds 0.5 into 2^(e-128), and NVFP4 bakes it into MT.
+static inline float4 t1_decode_mxfp4_x4(uint x) {
+    float4 out;
+    _Pragma("unroll") for (uint i = 0u; i < 4u; ++i) {
+        const uint nib  = (x >> (i << 2u)) & 0xfu;
+        const uint mag2 = (0xC8643210u >> ((nib & 7u) << 2u)) & 0xfu;
+        const float u = float(mag2);
+        out[i] = as_type<float>(as_type<uint>(u) | ((nib & 8u) << 28u));
+    }
+    return out;
+}
+
+static inline void t1_q5k_store_half4(uint nib4, uint hi4, float d1, float m1, threadgroup half* dst) {
+    const uint q = t1_unpack_nib4_bytes(nib4) | t1_unpack_q5k_hi4_bytes(hi4);
+    *(threadgroup half4*)(dst) = half4(fma(float4(as_type<uchar4>(q)), float4(d1), float4(-m1)));
+}
+
+static inline void t1_q80_store_half16(uint4 q, half ha, threadgroup half* dst) {
+    *(threadgroup half4*)(dst)       = half4(as_type<char4>(q.x)) * ha;
+    *(threadgroup half4*)(dst + 4u)  = half4(as_type<char4>(q.y)) * ha;
+    *(threadgroup half4*)(dst + 8u)  = half4(as_type<char4>(q.z)) * ha;
+    *(threadgroup half4*)(dst + 12u) = half4(as_type<char4>(q.w)) * ha;
+}
+
+static inline void t1_q40_store_half8(uint w, half ha, threadgroup half* dst) {
+    *(threadgroup half4*)(dst)      = (half4(as_type<uchar4>(t1_unpack_nib4_bytes(w))) - 8.0h) * ha;
+    *(threadgroup half4*)(dst + 4u) = (half4(as_type<uchar4>(t1_unpack_nib4_bytes(w >> 16u))) - 8.0h) * ha;
+}
+
+static inline void t1_mxfp4_scale_ab(uint e, thread float& a, thread float& b) {
+    if (e < 2u) {
+        a = as_type<float>((e + 63u) << 23u);
+        b = as_type<float>(63u << 23u);
+    } else {
+        a = as_type<float>((e - 1u) << 23u);
+        b = 1.0f;
+    }
+}
+
+static inline void t1_mxfp4_store_half8(uint w, float a, float b, threadgroup half* dst) {
+    *(threadgroup half4*)(dst)      = half4((t1_decode_mxfp4_x4(w) * b) * a);
+    *(threadgroup half4*)(dst + 4u) = half4((t1_decode_mxfp4_x4(w >> 16u) * b) * a);
 }
 
 template <typename F, uint BK>
@@ -302,6 +382,212 @@ struct T1DeqTile<T1GgufQ6K, 32u> {
             }
         } else {
             t1_zero_half16(dst);
+        }
+    }
+};
+
+// Cooperative 16-elements/thread dispatch into flat bank-conflict-free `Bs[BN][STRIDE]`
+// (`mm64` 256T `64x64`, `mm32` 128T `64x32`, `mm16` 128T `32x64`: `BN * BK == NT * 16`,
+// 100% active threads on every GGUF format).
+template <uint BK>
+struct T1DeqTile<T1GgufQ5K, BK> {
+    typedef T1GgufQ4K::SB State;
+    static inline void step(
+        device const uint* QS, device const uint* MT, ulong col, bool col_ok,
+        uint k0, uint b_sh, uint K, thread State& sb, threadgroup half* bs_row
+    ) {
+        const uint dst = b_sh << 4u, k_seg = k0 + dst;
+        if (col_ok && k_seg < K) {
+            const ulong sb_base = (col * ulong(K >> 8) + ulong(k0 >> 8)) * 44ul;
+            if ((k0 & 255u) == 0u) sb = t1_q4k_unpack_sb(MT + sb_base);
+            const uint j = (k_seg & 255u) >> 5u;
+            float d1, m1;
+            t1_q4k_subblock_dm(sb, j, d1, m1);
+            const uint qh16 = (MT[sb_base + 4ul + j] >> (k_seg & 16u)) & 0xffffu;
+            const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
+                QS + sb_base + 12ul + ulong((k_seg & 255u) >> 3u));
+            t1_q5k_store_half4(pv.x,        qh16,        d1, m1, bs_row + dst);
+            t1_q5k_store_half4(pv.x >> 16u, qh16 >> 4u,  d1, m1, bs_row + dst + 4u);
+            t1_q5k_store_half4(pv.y,        qh16 >> 8u,  d1, m1, bs_row + dst + 8u);
+            t1_q5k_store_half4(pv.y >> 16u, qh16 >> 12u, d1, m1, bs_row + dst + 12u);
+        } else {
+            t1_zero_half16(bs_row + dst);
+        }
+    }
+};
+
+template <>
+struct T1DeqTile<T1GgufQ8_0, 64u> {
+    struct State {};
+    static inline void step(
+        device const uint* QS, device const uint* MT, ulong col, bool col_ok,
+        uint k0, uint b_sh, uint K, thread State&, threadgroup half* bs_row
+    ) {
+        const uint dst = b_sh << 4u, k_seg = k0 + dst;
+        if (col_ok && k_seg < K) {
+            const half ha = as_type<half>(((device const ushort*)MT)[col * ulong(K >> 5) + ulong(k_seg >> 5)]);
+            const packed_uint4 pv = *reinterpret_cast<device const packed_uint4*>(
+                QS + col * ulong(K >> 2) + ulong(k_seg >> 2));
+            t1_q80_store_half16(uint4(pv.x, pv.y, pv.z, pv.w), ha, bs_row + dst);
+        } else {
+            t1_zero_half16(bs_row + dst);
+        }
+    }
+};
+
+template <>
+struct T1DeqTile<T1GgufQ8_0, 32u> {
+    struct State { half d1; };
+    static inline void step(
+        device const uint* QS, device const uint* MT, ulong col, bool col_ok,
+        uint k0, uint b_sh, uint K, thread State& st, threadgroup half* bs_row
+    ) {
+        const uint dst = b_sh << 4u, k_seg = k0 + dst;
+        if (col_ok && k_seg < K) {
+            half ha;
+            if ((k0 & 32u) == 0u) {
+                device const ushort* mp = (device const ushort*)MT + col * ulong(K >> 5) + ulong(k0 >> 5);
+                if (k0 + 64u <= K) {
+                    const packed_ushort2 dd = *reinterpret_cast<device const packed_ushort2*>(mp);
+                    ha = as_type<half>(dd.x); st.d1 = as_type<half>(dd.y);
+                } else {
+                    ha = as_type<half>(mp[0]);
+                }
+            } else {
+                ha = st.d1;
+            }
+            const packed_uint4 pv = *reinterpret_cast<device const packed_uint4*>(
+                QS + col * ulong(K >> 2) + ulong(k_seg >> 2));
+            t1_q80_store_half16(uint4(pv.x, pv.y, pv.z, pv.w), ha, bs_row + dst);
+        } else {
+            t1_zero_half16(bs_row + dst);
+        }
+    }
+};
+
+template <>
+struct T1DeqTile<T1GgufQ4_0, 64u> {
+    struct State {};
+    static inline void step(
+        device const uint* QS, device const uint*, ulong col, bool col_ok,
+        uint k0, uint b_sh, uint K, thread State&, threadgroup half* bs_row
+    ) {
+        const uint dst = b_sh << 4u, k_seg = k0 + dst;
+        if (col_ok && k_seg < K) {
+            const ulong pair = t1_q40_pair(col, k0, K);
+            const uint blk_hi = b_sh >> 1u;
+            const half2 dd = as_type<half2>(QS[pair]);
+            const half ha = blk_hi ? dd.y : dd.x;
+            const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
+                QS + pair + 1ul + ulong(blk_hi << 2u) + ulong((b_sh & 1u) << 1u));
+            t1_q40_store_half8(pv.x, ha, bs_row + dst);
+            t1_q40_store_half8(pv.y, ha, bs_row + dst + 8u);
+        } else {
+            t1_zero_half16(bs_row + dst);
+        }
+    }
+};
+
+template <>
+struct T1DeqTile<T1GgufQ4_0, 32u> {
+    struct State { half d1; };
+    static inline void step(
+        device const uint* QS, device const uint*, ulong col, bool col_ok,
+        uint k0, uint b_sh, uint K, thread State& st, threadgroup half* bs_row
+    ) {
+        const uint dst = b_sh << 4u, k_seg = k0 + dst;
+        if (col_ok && k_seg < K) {
+            const ulong pair = t1_q40_pair(col, k0, K);
+            half ha;
+            ulong q_off;
+            if ((k0 & 32u) == 0u) {
+                const half2 dd = as_type<half2>(QS[pair]);
+                ha = dd.x; st.d1 = dd.y;
+                q_off = pair + 1ul + ulong(b_sh << 1u);
+            } else {
+                ha = st.d1;
+                q_off = pair + 5ul + ulong(b_sh << 1u);
+            }
+            const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(QS + q_off);
+            t1_q40_store_half8(pv.x, ha, bs_row + dst);
+            t1_q40_store_half8(pv.y, ha, bs_row + dst + 8u);
+        } else {
+            t1_zero_half16(bs_row + dst);
+        }
+    }
+};
+
+template <>
+struct T1DeqTile<T1GgufMXFP4, 64u> {
+    struct State {};
+    static inline void step(
+        device const uint* QS, device const uint* MT, ulong col, bool col_ok,
+        uint k0, uint b_sh, uint K, thread State&, threadgroup half* bs_row
+    ) {
+        const uint dst = b_sh << 4u, k_seg = k0 + dst;
+        if (col_ok && k_seg < K) {
+            const uint e = uint(((device const ushort*)MT)[col * ulong(K >> 5) + ulong(k_seg >> 5)]) & 0xffu;
+            float a, b; t1_mxfp4_scale_ab(e, a, b);
+            const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
+                QS + col * ulong(K >> 3) + ulong(k_seg >> 3));
+            t1_mxfp4_store_half8(pv.x, a, b, bs_row + dst);
+            t1_mxfp4_store_half8(pv.y, a, b, bs_row + dst + 8u);
+        } else {
+            t1_zero_half16(bs_row + dst);
+        }
+    }
+};
+
+template <>
+struct T1DeqTile<T1GgufMXFP4, 32u> {
+    struct State { uchar e1; };
+    static inline void step(
+        device const uint* QS, device const uint* MT, ulong col, bool col_ok,
+        uint k0, uint b_sh, uint K, thread State& st, threadgroup half* bs_row
+    ) {
+        const uint dst = b_sh << 4u, k_seg = k0 + dst;
+        if (col_ok && k_seg < K) {
+            uint e;
+            if ((k0 & 32u) == 0u) {
+                device const ushort* mp = (device const ushort*)MT + col * ulong(K >> 5) + ulong(k0 >> 5);
+                if (k0 + 64u <= K) {
+                    const packed_ushort2 ee = *reinterpret_cast<device const packed_ushort2*>(mp);
+                    e = uint(ee.x) & 0xffu; st.e1 = uchar(ee.y & 0xffu);
+                } else {
+                    e = uint(mp[0]) & 0xffu;
+                }
+            } else {
+                e = uint(st.e1);
+            }
+            float a, b; t1_mxfp4_scale_ab(e, a, b);
+            const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
+                QS + col * ulong(K >> 3) + ulong(k_seg >> 3));
+            t1_mxfp4_store_half8(pv.x, a, b, bs_row + dst);
+            t1_mxfp4_store_half8(pv.y, a, b, bs_row + dst + 8u);
+        } else {
+            t1_zero_half16(bs_row + dst);
+        }
+    }
+};
+
+template <uint BK>
+struct T1DeqTile<T1GgufNVFP4, BK> {
+    struct State {};
+    static inline void step(
+        device const uint* QS, device const uint* MT, ulong col, bool col_ok,
+        uint k0, uint b_sh, uint K, thread State&, threadgroup half* bs_row
+    ) {
+        const uint dst = b_sh << 4u, k_seg = k0 + dst;
+        if (col_ok && k_seg < K) {
+            const float s = as_type<float>(MT[col * ulong(K >> 4) + ulong(k_seg >> 4)]);
+            const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
+                QS + col * ulong(K >> 3) + ulong(k_seg >> 3));
+            *(threadgroup half4*)(bs_row + dst)       = half4(t1_decode_mxfp4_x4(pv.x) * s);
+            *(threadgroup half4*)(bs_row + dst + 4u)  = half4(t1_decode_mxfp4_x4(pv.x >> 16u) * s);
+            *(threadgroup half4*)(bs_row + dst + 8u)  = half4(t1_decode_mxfp4_x4(pv.y) * s);
+            *(threadgroup half4*)(bs_row + dst + 12u) = half4(t1_decode_mxfp4_x4(pv.y >> 16u) * s);
+        } else {
+            t1_zero_half16(bs_row + dst);
         }
     }
 };
