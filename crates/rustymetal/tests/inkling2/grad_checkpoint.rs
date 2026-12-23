@@ -1,5 +1,6 @@
 use super::*;
 use rustymetal::alloc;
+use rustymetal::inkling2::wsp_probe::with_probe_guard_for_test;
 use rustymetal::inkling2::{WspProbeTarget, probe_inkling2_step};
 use rustymetal::lora::{
     Batch, Ia3Config, LoraAdapter, LoraConfig, LoraTrainer, TrainShape, batch_loss,
@@ -333,6 +334,23 @@ fn grad_checkpoint_t4_fallbacks_offload_and_memory_estimate() {
                 sl1.moe_uncond_mean.as_ref().map(|rows| rows.iter().map(|r| f64_bits(r)).collect::<Vec<_>>()),
                 sl0.moe_uncond_mean.as_ref().map(|rows| rows.iter().map(|r| f64_bits(r)).collect::<Vec<_>>()),
             );
+        }
+        // Also exercise `wsp_probe` active under traced GPU `value_and_grad` with `ck=1` eligible.
+        // (`batch_loss` feeds `tokens[..T-1]` for next-token prediction, so `seq_len == T - 1`.)
+        let p0 = m0.adapter.as_ref().unwrap().params();
+        let p1 = m1.adapter.as_ref().unwrap().params();
+        let inp_tokens = &tokens[..tokens.len() - 1];
+        let (wl0, wg0) = with_probe_guard_for_test(&m0, inp_tokens, &[2, 4], target, || {
+            rustymetal::grad::value_and_grad(|_| batch_loss(&m0, &batch), &p0).unwrap()
+        })
+        .unwrap();
+        let (wl1, wg1) = with_probe_guard_for_test(&m1, inp_tokens, &[2, 4], target, || {
+            rustymetal::grad::value_and_grad(|_| batch_loss(&m1, &batch), &p1).unwrap()
+        })
+        .unwrap();
+        assert_eq!(wl1.to_bits().unwrap(), wl0.to_bits().unwrap(), "T4 traced wsp_probe {target:?} loss ck=1 != ck=0");
+        for (i, (g1, g0)) in wg1.iter().zip(&wg0).enumerate() {
+            assert_eq!(g1.to_bits().unwrap(), g0.to_bits().unwrap(), "T4 traced wsp_probe {target:?} grad {i} ck=1 != ck=0");
         }
     }
 

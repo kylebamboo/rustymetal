@@ -96,14 +96,28 @@ breaking 0-ULP associativity by 1–2 ULP against the flat `((g_later + g_ffn) +
    `prelude`, `prelude_blocks`, `bank`, and `bank_out_normed` reuse the exact same `Array` handles
    (never recomputed).
 2. **Block boundary `nb` outside Attn:** when `ip.is_multiple_of(cfg.attn_res_block_size)`,
-   `nb = norm_depth_block(&cur, &ink.unit_d)` is computed once outside the Attn chunk, passed as
-   `pre_cur_normed` into `run_layer_attn` when `layer.attn_res_query.is_some()` (replacing the
-   internal `norm_depth_block`; `cur` is then unused inside Attn and omitted from its inputs), and
-   pushed onto `blocks` after Attn (before FFN). Every chunk is strictly single-output and every
-   `blocks[k]` has `<= 1` consumer per chunk.
+   `nb = norm_depth_block(&cur, &ink.unit_d)` is computed once outside the Attn chunk and pushed
+   onto `blocks` after Attn (before FFN). When `layer.attn_res_query.is_some()`, `nb` replaces the
+   internal `norm_depth_block` (`cur` is then unused inside Attn and omitted from its inputs) via
+   one of two paths:
+   - **Direct path (`messages.is_none()`, i.e. prelude, pass `0`, or coda):** `nb` is passed
+     directly as `pre_cur_normed` into `run_layer_attn` alongside `blocks_before`.
+   - **`pre_mixed` path (`messages.is_some()`, i.e. pass `> 0` core block boundaries):** `nb` is
+     consumed together with `blocks_before` by the 0-leaf `"attn_res"` chunk to produce
+     `pre_mixed`, which is passed into `run_layer_attn` (so `pre_cur_normed` and `blocks_before`
+     are omitted from the Attn chunk's inputs).
+   Every chunk is strictly single-output and every `blocks[k]` has `<= 1` consumer per chunk.
 3. **Chunk kinds (all unique `ptr_id()` inputs):**
    - **Attn chunk (`run_layer_attn -> ffn_inp`):** inputs `[cur (when !is_block_boundary || attn_res_query.is_none()), pre_cur_normed (when is_block_boundary && attn_res_query.is_some() && pre_mixed.is_none()), pre_mixed (if Some), blocks_before (only when attn_res_query.is_some() && pre_mixed.is_none()), msgs (if Some), attn_leaves(ip)...]`.
-   - **Pass `> 0` block-boundary `attn_res` chunk (0-leaf):** when `messages.is_some()` at a block boundary (`ip == core_start` on `pass > 0`, where `cur`/`blocks` were reset to `prelude`/`prelude_blocks`), `pre_mixed = depth_mix_normed(blocks, &nb, dt, q_res, mm)` does not depend on `messages`, so in unchunked DFS it finishes before previous passes. Wrapping `pre_mixed` in its own 0-leaf `"attn_res"` chunk with inputs `[blocks..., nb]` and passing `pre_mixed` into the Attn chunk before `msgs` preserves the exact 0-ULP reverse-DFS consumer order on multi-block `prelude_blocks`.
+   - **Pass `> 0` block-boundary `attn_res` chunk (0-leaf):** registered at every `pass > 0`
+     (`messages.is_some()`) block boundary with `layer.attn_res_query.is_some()` (for example,
+     `ip == core_start` on `pass > 0`, where `cur`/`blocks` were reset to `prelude`/`prelude_blocks`,
+     as well as any subsequent intra-core block boundary such as `ip = 6` in a `core = 4..8`,
+     `res_blk = 2` layout). Because `pre_mixed = depth_mix_normed(blocks, &nb, dt, q_res, mm)`
+     does not depend on `messages`, in unchunked DFS it finishes before previous passes; wrapping
+     `pre_mixed` in its own 0-leaf `"attn_res"` chunk with inputs `[blocks..., nb]` and passing
+     `pre_mixed` into the Attn chunk before `msgs` preserves the exact 0-ULP reverse-DFS consumer
+     order on multi-block `prelude_blocks` and intra-core blocks.
    - **FFN chunk (`run_layer_ffn -> cur_next`):** inputs `[ffn_inp, blocks_after..., msgs (if Some), ffn_leaves(ip)...]`.
    - **Pass `> 0` `msgs` chunk (0-leaf):** wraps `depth_mix_normed(bank, bank_out_normed, *bank_dt, &ll.msg_query, top_mm)` with inputs `[bank..., bank_out_normed]` and output `msgs`. Attn consumes slices `0..3` and FFN slice `3` (disjoint `WriteSlice` cotangents, bit-identical up to `-0.0 -> +0.0` normalization).
 4. **Sub-layer leaves & outer `modules_to_save`:** `LoraAdapter::inkling2_sublayer_leaves(ip, is_ffn)`
@@ -301,8 +315,8 @@ count. `4x1` here is four `accumulate` calls of one sequence (or one micro-batch
   `--low-mem` default. Resolution order: `explicit(N)` if seen, else `1` if
   `--grad-checkpoint || --low-mem`, else `0`.
 - On Inkling 2 / Inkling 2 Loop, any `checkpoint_every >= 1` is silently clamped to sub-layer
-  granularity (Attn, FFN, and pass `> 0` `msgs` chunks; `0` = disabled) to preserve the 0-ULP
-  invariant (§1.1).
+  granularity (Attn, FFN, and pass `> 0` `attn_res` / `msgs` chunks; `0` = disabled) to preserve
+  the 0-ULP invariant (§1.1).
 
 ## 7. Query-Row Chunked `Prim::RelSinkAttention` VJP
 

@@ -277,6 +277,23 @@ pub struct Inkling2Extra {
     pub loop_layers: Vec<Inkling2LoopLayer>,
 }
 
+/// Test-only hook exposing [`crate::checkpoint::register_inkling2_chunk`] to process-isolated
+/// integration tests for GPU replay `Err`/panic unwind and zero-leak verification.
+#[doc(hidden)]
+pub fn register_inkling2_chunk_for_test<F>(
+    model: &crate::nn::LlamaModel,
+    kind: &'static str,
+    ip: usize,
+    inputs: Vec<Array>,
+    x_out: &Array,
+    replay: F,
+) -> Result<()>
+where
+    F: Fn(&crate::nn::LlamaModel, &[Array]) -> Result<Array> + 'static,
+{
+    crate::checkpoint::register_inkling2_chunk(model, kind, ip, inputs, x_out, replay)
+}
+
 /// Owned `tanh(x)` on an `f32` [`Array`] (`docs/FP_CONTRACT_INKLING2.md` §1).
 pub fn tanh_f32(x: &Array) -> Result<Array> {
     let dev = x.device();
