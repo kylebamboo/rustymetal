@@ -4,6 +4,8 @@ This document pins the numerical semantics for host-side audio preprocessing (Ti
 
 No new Metal shaders and no new `Prim` ops are introduced in Slices 1–3: every GPU graph composes existing contracted Tier T2 primitives.
 
+`serve` and `generate` classify a repeatable `--mmproj` and call `vision::attach` only for the vision projector. A `qwen2.5o` audio header is dimension-checked (`audio projection_dim == hidden_size`) and counted in the media byte budget. `log_mel_spectrogram` is this host library (`tests/audio_mel.rs`); serve and generate do not call it, and chat audio input is not wired.
+
 ---
 
 ## 1. Contract Tiers
@@ -68,8 +70,9 @@ No new Metal shaders and no new `Prim` ops are introduced in Slices 1–3: every
    - Post-splice `1 <= expanded_seq_len <= max_position_embeddings` is checked unconditionally before RoPE or attention allocation (failing closed with `multimodal sequence length {expanded} exceeds max_position_embeddings {max_pos}`).
    - Causal `LlamaModel::hidden_from_embeds` runs with `cache: None` (zero KV cache allocation, zero `lm_head` evaluation).
 3. **Post-Splice Pooling, Dense Head, Matryoshka & L2 Norm:**
-   - `Pooling::Last` selects index `expanded_seq_len - 1` (per-row post-splice length in batches).
-   - `Pooling::Mean` computes fixed-tree `try_mean` over post-splice rows.
+   - `Pooling::Last` selects index `expanded_seq_len - 1` (per-row `len - 1` in a ragged batch). Causal `embed_inputs_embeds` passes the original token length `t` into the readout: splicing replaces interior rows and does not change length (`embed.rs`).
+   - Single-sequence encoder `Pooling::Mean` is `try_mean_axes(&[0], false)` (`bert/ops.rs` `pool_and_project`). Causal `Pooling::Mean` is `try_mean(0)` on the post-norm `F32` rows (`embed.rs` `readout_causal_embedding`).
+   - Ragged-batch encoder `Pooling::Mean` (`pool_and_project_batch`) is a different reduction: cast to `F32`, multiply by a `{1, 0}` validity mask, `try_sum_axes` on axis 1, multiply by the host `f32` reciprocal `1/len`, then cast back to the activation dtype. It is not `ReduceOp::Mean` / `try_mean`. `Pooling::None` clones `[T, D]` for one sequence; the batch path rejects it with `"batched pooling requires Cls, Mean, or Last"`.
    - Optional SentenceTransformers `Dense` head -> Matryoshka slice `0..dimensions` -> shared `embed::l2_normalize_f32` (`eps = 1e-12`, `FP_CONTRACT_EMBED_RERANK.md` §3).
 
 ---

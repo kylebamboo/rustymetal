@@ -35,7 +35,7 @@ bench_matrix, 192 steps, 3 runs each, fusion off / on): 98.3 -> 100.2 tok/s at 6
 80.4 -> 81.5 at 32k; paired `bench_decode` runs: GPU 9.19 -> 9.00 ms at 64 and 10.1 -> 9.7 ms at 8k, 0 to 2 % per token, within the run-to-run noise of this shared machine.
 The kernel against the separate ops on Gemma-shaped rows: within 3 ulp (bf16, f16), 8 ulp (f32), pinned by `tests/gemma4/fusion.rs`; `decode_logits` with `DL_NOFUSE=1` (`force_no_fast_fusion`) reproduces the unfused run. Numerics: 300 teacher-forced decode steps (`decode_logits`) are as far from the unfused Fast tier (top-1 284/300, mean KL
 4.4e-2) as the Exact tier is from it (281/300, 5.5e-2), and closer to the Exact tier (286/300, 2.4e-2); teacher-forced Gemma 4 decode on
-generic text is that sensitive to any last-place change. Prefill chunks of more than 16 rows are untouched (a tail chunk or a short prompt of at most 16 rows does take the fused kernel), and the 512-token chunks of `eval_ppl` are more than 16 rows, so that perplexity is unchanged.
+generic text is that sensitive to any last-place change. That 16-row cap is `FastNormAddNorm` / `muse::norm_pair`, which dense Gemma 4 still uses. Prefill chunks of more than 16 rows on that pair are untouched, so a dense Gemma 4 `eval_ppl` chunk of 512 tokens does not take `FastNormAddNorm`. MoE `FastGemma4PostAttnNorms`, `FastGemma4PostFfnNorms`, and the fused combine below run through 4096 rows, so a 512-token MoE Gemma 4 prefill chunk does take those kernels. No new tok/s for that path is recorded here.
 
 ### Gemma 4: fused MoE norm ops (`FastMoeCombineRmsNorm`, `FastGemma4PostAttnNorms`, `FastGemma4PostFfnNorms`)
 
@@ -68,12 +68,16 @@ prefill chunks while leaving global `FAST_NORM_PAIR_MAX_ROWS = 16` untouched for
   emitting packed `[idx (U32) | w (dt)]`.
 
 All four run in single-slot and batched Gemma 4 forward (`gemma4.rs`, `gemma4/batch_decode.rs`), and are bypassed under
-`ExecMode::Exact`, row/size caps, `force_no_fast_fusion`, or eps mismatches. Dispatch lock, `0-ULP` bit-identity of
-the fused combine+post-FFN dispatch against the two-dispatch Fast pair, `<= 3` ULP parity (`<= 6` ULP for the
-combined chain with folded `f32` `down_scale`) on `BF16`/`F16` outlier rows at both `rows = 1` and `rows = 512`,
-massive-activation non-cancellation, `e >= E` NaN propagation and silent fallbacks are pinned by
-`crates/rustymetal/tests/gemma4_fast_decode.rs`, `crates/rustymetal/tests/gemma4_fast_decode_s2.rs`, and
-`crates/rustymetal/tests/gemma4_fast_norms.rs`.
+`ExecMode::Exact`, row/size caps, `force_no_fast_fusion`, or eps mismatches. Dispatch lock and `0-ULP` bit-identity of
+the fused combine+post-FFN dispatch against the two-dispatch Fast pair (`try_fast_moe_combine_rms_norm` then
+`try_fast_gemma4_post_ffn_norms`) are pinned by `crates/rustymetal/tests/gemma4_fast_norms.rs`, together with
+parity versus the unfused T2 Exact chain: `BF16`/`F16` at most 3 ULP, or 6 ULP when `has_ds` folds
+`down_exps_scale`; `F32` at most 16 ULP, or 32 ULP when `has_ds` (`F32` with `f32` weights is skipped).
+Rows are 1, 16, and 512. At 512 rows only the corners `(has_ds, has_scale, has_next) = (true, true, true)` and
+`(false, false, false)` run; the other corners run at 1 and 16 rows. A 17-row `FastNormAddNorm` /
+`FastAddRmsNorm` does not fuse. Massive-activation non-cancellation, `e >= E` NaN propagation and silent
+fallbacks above 4096 rows, `top_k > 16`, `D > 4096`, CPU, or `force_no_fast_fusion` are also pinned there and in
+`crates/rustymetal/tests/gemma4_fast_decode.rs` and `crates/rustymetal/tests/gemma4_fast_decode_s2.rs`.
 
 ## Attention gate fold
 

@@ -38,10 +38,16 @@ prefix reuse is (`--kv-window`, dynamic NTK RoPE).
 
 ## File format and fingerprint
 
-`"RMXKVST\0"`, `u32` version (1), kind (`slot`, `prompt`, `prompt-exact`), fingerprint, token
+`"RMXKVST\0"`, `u32` version, kind (`slot`, `prompt`, `prompt-exact`), fingerprint, token
 ids, tagged sections (`kv`, and `mtp` / `mtp_ds2` / `mtp_glm5` for the Qwen4 / DeepSeek2-GLM /
 GLM-5 MTP state; a reader refuses unknown tags), trailing 64-bit checksum
-(corrupt or truncated files are refused). The fingerprint covers the architecture family, layer
+(corrupt or truncated files are refused). The writer stores version `1` unless the cache quant is
+`Tq4` or `TqK8V4`, in which case it stores version `2` (`state_version_for`). The reader accepts
+`1..=2`; any other version is `"KV state file version {v}, this build reads versions 1..=2"`. A file
+whose version is not the one this cache mode would write is `"KV state file version {v} does not match cache mode (expected version {expected})"`.
+Non-TQ4 fingerprints still start `v1;`, so existing disk caches keep matching. A TQ4 fingerprint starts
+`v2;` and appends `;tq4_protect={0|1};tq4_schema=tq4_v1`. `--kv-quant` does not accept `tq4`, so a serve
+flag does not write version 2 today ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md) §6). The fingerprint covers the architecture family, layer
 count, hidden / head / KV-head / head dims, FFN size, vocab, RoPE theta, activation dtype, KV
 quantisation, KV store dtype, KV window, the model's own sliding window (Mistral / Mixtral v0.1, when
 set), the LoRA adapter config, a digest of the residual

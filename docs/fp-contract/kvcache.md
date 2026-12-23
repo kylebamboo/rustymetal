@@ -29,10 +29,14 @@ dtype of unquantised rows is dt, except under f32 dt, where it is **bf16 by defa
 explicit 16-bit store never with quantisation).
 
 Block-H64 Stage-1 TurboQuant (`KvQuant::Tq4`, `KvQuant::TqK8V4`) is not this affine packed-row mode.
-`Prim::KvQuantize`, `Prim::KvDequantize`, and `Prim::KvAttention` refuse both with
-`Error::Unsupported` (`"... requires TQ4 SoA ops"`), and flash over them is refused
-(`"flash attention over TQ4 KV cache is not wired in Slice 1"`). The reference, T2, and T1
-kernels are [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md).
+`Prim::KvQuantize`, `Prim::KvDequantize`, and the affine `Prim::KvAttention` refuse both with
+`Error::Unsupported` (`"... requires TQ4 SoA ops"`). `flash::kv_supported` accepts a full-cache
+`Tq4` / `TqK8V4` and refuses a windowed one with `ERR_SWA_WINDOW_SHIFT`
+(`"kv_tq4: sliding-window (--kv-window), per-layer SWA, and --context-shift are not supported in Slice 1"`).
+The affine flash encoder in `flash.rs` `encode_with` still returns
+`Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1")`. The working full-cache
+flash schedule is `T2FlashPrefillDecoded` in [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §5 (its own T2
+definition, not 0-ULP equal to `T2Exact`). `--kv-quant` does not accept `tq4`.
 
 **Positions and RoPE.** A key is rotated once, at write, with its own absolute position, and is never
 re-rotated: a key keeps its original RoPE position however far the window has moved. This is the classic
@@ -183,9 +187,26 @@ position-slot softmax reduction tree, and sequential `fma` P·V chain as contigu
 (`KvLayout::FULL`), inheriting its exact score/softmax/P·V formulas and `NaN`/`±Inf`/`±0`/subnormal special-value
 rules: **0-ULP (`to_bits()`) GPU == CPU == contiguous `try_kv_attention`** across dtypes (`f32`, `f16`, `bf16`, and
 16-bit KV stores under `f32` queries), permuted block IDs, CoW forks, and ragged batched decode (`B >= 1`).
+That attention claim is full unquantised mode. Full-mode `Tq4` / `TqK8V4` is eligible for the pool
+(`check_eligible` / `check_cache_eligible` / `for_model`, head dim via `reference::tq4::check_head_dim`);
+this file does not claim paged TQ4 attention is 0-ULP against contiguous `try_kv_attention`.
 
-**Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window, quantised,
-hybrid/recurrent, or Fast-tier paged KV caches.
+`gather_layer` returns `[1, Hkv, seq.len, D]` in `self.dtype`. A `U32` Q8 plane is `try_kv_dequantize`.
+A `Tq4` plane is `try_kv_tq4_decode` then `try_kv_tq4_rotate(..., inverse = true)`.
+`paged_tq4_gather_layer_unrotated_and_dtype_guards` (`kvcache/pool/tests.rs`) locks 0-ULP `to_bits` against
+that decode-then-inverse-rotate definition (boundary layer 0 is Q8 when `tq4_protect_boundaries`). A
+`max_diff < 0.25` check against the pre-quant tensor is only a smoke check that the result is in unrotated
+space: it is not a numerical bound and not 0-ULP versus the pre-quant activation.
+
+Eligibility (`pool.rs`): a recurrent model returns `"paged_kv: model has recurrent state; paged KV is not supported"`.
+Windowed `Tq4` / `TqK8V4` returns `ERR_SWA_WINDOW_SHIFT`. Affine quantisation, a window, sinks, and a non-full
+model (sliding window, per-layer attention, gpt-oss, Gemma 4, Muse, DeepSeek2, Nanbeige, chunked Llama 4,
+populated `mla_kv`) still return `"paged_kv: only full-mode non-quantised KV is supported"`. `serve` does not
+call the pool.
+
+**Not promised.** Closeness of any opt-in mode to the full model; re-positioned (StreamingLLM) keys; window,
+affine-quantised, hybrid/recurrent, or Fast-tier paged KV; 0-ULP of paged `Tq4` / `TqK8V4` attention against
+contiguous attention; 0-ULP of `gather_layer` against the pre-quant activation.
 
 **Evidence (paged pool):** `rustymetal/tests/paged_batch_decode/paged_kv_core.rs` (0-ULP GPU == CPU == contiguous
 `try_kv_attention` with permuted block IDs, CoW forks, NaN tail rows, and non-contiguous index views; ragged batched decode

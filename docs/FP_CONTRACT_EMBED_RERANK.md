@@ -19,14 +19,14 @@ Given a single non-empty token sequence `tokens` of length `T >= 1` (`1 <= T <= 
 
 Let `H_32 = f32(H)` (`Array::try_astype(Dtype::F32)`) of shape `[T, D]`:
 
-- **`EmbedPooling::Last` (default — `Qwen3-Embedding` EOS / last-token causal readout):**
+- **`EmbedPooling::Last` (`Qwen3-Embedding` EOS / last-token causal readout; the server default when GGUF `pooling_type` is absent or `3`):**
   $$p = H_{32}[T - 1, :] \in \mathbb{R}^D$$
   (In practice, `norm_hidden_for_logits` is applied only to `H_raw[T - 1 .. T, :]` because `RmsNorm` is row-independent, producing identical bits while skipping `T - 1` norm rows.)
 - **`EmbedPooling::Mean` (`pooling_type: "mean"`):**
   $$p = \operatorname{mean}_{\text{axis}=0}(H_{32}) \in \mathbb{R}^D$$
   `Array::try_mean(0)` reduces axis 0 (`T`) using the contracted fixed 256-thread tree over `t = 0 .. T - 1` divided once by `RNE_f32(T)` (`docs/FP_CONTRACT.md` §"Reductions").
 
-`EmbedPooling` has only `Last` and `Mean`. HTTP `/v1/embeddings` accepts `"last"` (default, also `"eos"`) and `"mean"`, and fails closed on any other `pooling_type` (`EmbedPooling::parse` → `Error::InvalidArgument`).
+`EmbedPooling` has only `Last` and `Mean`. An omitted HTTP `pooling_type` / `pooling` uses the server default (`sched.default_embed_pooling()`), including Ollama `POST /api/embed` and `POST /api/embeddings`. That default is `resolve_causal_default_pooling`: `--pooling last|mean` wins; `auto` (the CLI default) and an omitted value read GGUF `pooling_type` `1` as `Mean` and `3` or absent as `Last`. Causal `cls` / `none` fail at startup with `"unsupported pooling {other:?} for causal model (expected \"last\" or \"mean\")"`. Any other GGUF `pooling_type` is `"causal model pooling_type = {other} is not supported (expected 1=mean or 3=last)"`. A request still overrides the default: `"last"` (also `"eos"`) and `"mean"`; any other string fails closed (`EmbedPooling::parse` → `Error::InvalidArgument`). An embedding whose token count exceeds `ctx_size` is HTTP 400 `"context_length_exceeded"` (`"embedding input ({n} tokens) exceeds server ctx_size ({ctx_size})"`). A scheduler error whose message contains `"exceeds max_position_embeddings"` is the same 400 type. `--embeddings` forces 0 slots and answers chat, completions, messages, and rerank with `"server started with --embeddings (use POST /v1/embeddings)"`. Combining it with a draft model is `"--draft-model cannot be combined with --embeddings"` on the CLI and `"--embeddings cannot be combined with --draft-model"` in the loader; the router JSON is `"models[{idx}]: \"embeddings\" cannot be combined with \"draft_model\""`.
 
 ---
 
