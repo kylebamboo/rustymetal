@@ -168,17 +168,17 @@ pub fn refusal_token_log_mass(logits: &[f32], token_ids: &[u32]) -> Result<f64> 
         return Err(inv("refusal_token_log_mass requires finite logits"));
     }
     let max_v = logits.iter().copied().map(f64::from).fold(f64::NEG_INFINITY, f64::max);
-    let sum_exp: f64 = logits.iter().map(|&x| (f64::from(x) - max_v).exp()).sum();
-    let lse = max_v + sum_exp.ln();
+    let sum_exp: f64 = logits.iter().map(|&x| reference::rope::exp_f64(f64::from(x) - max_v)).sum();
+    let lse = max_v + reference::rope::ln_f64(sum_exp);
     let mut seen = HashSet::new();
     let mut mass = 0.0_f64;
     for &id in token_ids {
         let idx = id as usize;
         if idx < logits.len() && seen.insert(idx) {
-            mass += (f64::from(logits[idx]) - lse).exp();
+            mass += reference::rope::exp_f64(f64::from(logits[idx]) - lse);
         }
     }
-    Ok(if mass > 0.0 { mass.ln() } else { f64::NEG_INFINITY })
+    Ok(if mass > 0.0 { reference::rope::ln_f64(mass) } else { f64::NEG_INFINITY })
 }
 
 /// Evaluate chunked perplexity on `corpus_tokens` (exact `exp(mean_nll)` in host `f64`).
@@ -210,8 +210,8 @@ pub fn eval_chunked_ppl(model: &LlamaModel, corpus_tokens: &[u32], chunk_size: u
                 return Err(inv(format!("target token {target} >= vocab_size {vocab}")));
             }
             let max_v = row.iter().copied().map(f64::from).fold(f64::NEG_INFINITY, f64::max);
-            let sum_exp: f64 = row.iter().map(|&x| (f64::from(x) - max_v).exp()).sum();
-            let lse = max_v + sum_exp.ln();
+            let sum_exp: f64 = row.iter().map(|&x| reference::rope::exp_f64(f64::from(x) - max_v)).sum();
+            let lse = max_v + reference::rope::ln_f64(sum_exp);
             total_nll += lse - f64::from(row[target]);
             total_pred += 1;
         }
@@ -223,7 +223,7 @@ pub fn eval_chunked_ppl(model: &LlamaModel, corpus_tokens: &[u32], chunk_size: u
     Ok(PplSummary {
         tokens: total_pred,
         mean_nll,
-        ppl: mean_nll.exp(),
+        ppl: reference::rope::exp_f64(mean_nll),
         small_corpus_warning: total_pred < SMALL_PPL_CORPUS_TOKENS,
     })
 }

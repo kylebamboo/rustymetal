@@ -109,24 +109,35 @@ impl KvCache {
             layers.push(match l {
                 None => None,
                 Some((super::KvPlane::Single(k), super::KvPlane::Single(v))) => {
-                    let kt = rerotate_keys(&k.try_slice(2, tail.0, tail.1)?, rotary, c.rope_theta, &c.rope_scaling, n_discard)?;
-                    let vt = v.try_slice(2, tail.0, tail.1)?;
-                    let join = |store: &Array, t: Array| -> Result<Array> {
+                    if tail.0 == tail.1 {
                         if n_keep == 0 {
-                            return t.try_contiguous();
+                            None
+                        } else {
+                            Some((
+                                super::KvPlane::Single(k.try_slice(2, 0, n_keep)?.try_contiguous()?),
+                                super::KvPlane::Single(v.try_slice(2, 0, n_keep)?.try_contiguous()?),
+                            ))
                         }
-                        let head = store.try_slice(2, 0, n_keep)?;
-                        if tail.0 == tail.1 {
-                            return head.try_contiguous();
-                        }
-                        Array::try_concatenate(&[&head, &t], 2)
-                    };
-                    Some((super::KvPlane::Single(join(k, kt)?), super::KvPlane::Single(join(v, vt)?)))
+                    } else {
+                        let kt = rerotate_keys(&k.try_slice(2, tail.0, tail.1)?, rotary, c.rope_theta, &c.rope_scaling, n_discard)?;
+                        let vt = v.try_slice(2, tail.0, tail.1)?;
+                        let join = |store: &Array, t: Array| -> Result<Array> {
+                            if n_keep == 0 {
+                                return t.try_contiguous();
+                            }
+                            let head = store.try_slice(2, 0, n_keep)?;
+                            Array::try_concatenate(&[&head, &t], 2)
+                        };
+                        Some((super::KvPlane::Single(join(k, kt)?), super::KvPlane::Single(join(v, vt)?)))
+                    }
                 }
                 Some(_) => return Err(Error::Unsupported(super::tq4::ERR_SWA_WINDOW_SHIFT.into())),
             });
         }
         self.layers = layers;
+        if len == n_discard {
+            self.reserve = 0;
+        }
         self.spec_steps = None;
         self.capture_spec_steps = false;
         self.len = len - n_discard;
@@ -165,5 +176,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shift_context_empty_tail_skips_rerotate_for_keep_gt_zero_and_zero() {
+        let cfg_json = r#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "intermediate_size": 32,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": true,
+            "rope_theta": 10000.0
+        }"#;
+        let cfg = crate::nn::Config::from_json(&crate::json::parse(cfg_json).unwrap()).unwrap();
+        let mut arrays = std::collections::HashMap::new();
+        let mut put = |name: &str, shape: &[usize], val: f32| {
+            let n: usize = shape.iter().product();
+            arrays.insert(name.to_string(), Array::from_slice(&vec![val; n], shape, Device::Cpu).unwrap());
+        };
+        put("model.embed_tokens.weight", &[32, 16], 0.01);
+        put("model.layers.0.input_layernorm.weight", &[16], 1.0);
+        put("model.layers.0.self_attn.q_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.self_attn.k_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.self_attn.v_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.self_attn.o_proj.weight", &[16, 16], 0.01);
+        put("model.layers.0.post_attention_layernorm.weight", &[16], 1.0);
+        put("model.layers.0.mlp.gate_proj.weight", &[32, 16], 0.01);
+        put("model.layers.0.mlp.up_proj.weight", &[32, 16], 0.01);
+        put("model.layers.0.mlp.down_proj.weight", &[16, 32], 0.01);
+        put("model.norm.weight", &[16], 1.0);
+        let model = LlamaModel::from_weights(cfg, &crate::nn::Weights::from_arrays(arrays), Device::Cpu).unwrap();
+
+        // Case 1: n_keep > 0 and n_keep + n_discard == len (tail.0 == tail.1)
+        let mut cache = model.new_cache();
+        let _ = model.forward(&[1, 2, 3, 4, 5, 6], &mut cache, true).unwrap();
+        assert_eq!(cache.len(), 6);
+        let k_before = match &cache.layers[0] {
+            Some((crate::kvcache::KvPlane::Single(k), _)) => k.try_slice(2, 0, 2).unwrap().try_contiguous().unwrap().to_bits().unwrap(),
+            _ => panic!("expected Single KV plane"),
+        };
+        cache.shift_context(&model, 2, 4).unwrap();
+        assert_eq!(cache.len(), 2);
+        let k_after = match &cache.layers[0] {
+            Some((crate::kvcache::KvPlane::Single(k), _)) => {
+                assert_eq!(k.shape()[2], 2);
+                k.to_bits().unwrap()
+            }
+            _ => panic!("expected Single KV plane"),
+        };
+        assert_eq!(k_before, k_after, "kept head keys must remain bit-exact when tail is empty");
+        // Verify subsequent decode still succeeds cleanly
+        let _ = model.forward(&[7], &mut cache, true).unwrap();
+        assert_eq!(cache.len(), 3);
+
+        // Case 2: n_keep == 0 and n_discard == len (tail.0 == tail.1, full clear)
+        cache.shift_context(&model, 0, 3).unwrap();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.layers[0].is_none());
+        let _ = model.forward(&[8, 9], &mut cache, true).unwrap();
+        assert_eq!(cache.len(), 2);
     }
 }

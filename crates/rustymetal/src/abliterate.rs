@@ -522,15 +522,15 @@ pub fn kl_divergence_logits(p_logits: &[f32], q_logits: &[f32]) -> Result<f64> {
     }
     let log_softmax = |xs: &[f32]| -> Vec<f64> {
         let max_v = xs.iter().copied().map(f64::from).fold(f64::NEG_INFINITY, f64::max);
-        let sum_exp: f64 = xs.iter().map(|&x| (f64::from(x) - max_v).exp()).sum();
-        let lse = max_v + sum_exp.ln();
+        let sum_exp: f64 = xs.iter().map(|&x| reference::rope::exp_f64(f64::from(x) - max_v)).sum();
+        let lse = max_v + reference::rope::ln_f64(sum_exp);
         xs.iter().map(|&x| f64::from(x) - lse).collect()
     };
     let lp = log_softmax(p_logits);
     let lq = log_softmax(q_logits);
     let mut kl = 0.0_f64;
     for i in 0..lp.len() {
-        let p = lp[i].exp();
+        let p = reference::rope::exp_f64(lp[i]);
         if p > 0.0 {
             kl += p * (lp[i] - lq[i]);
         }

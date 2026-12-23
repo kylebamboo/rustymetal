@@ -16,7 +16,7 @@ use std::path::PathBuf;
 const SUB_USAGE: &str = "usage: prune strip-vision|reap-collect|reap-slice|width-ridge";
 const STRIP_USAGE: &str = "usage: prune strip-vision --input <hf-dir> --output <out-dir>";
 const REAP_COLLECT_USAGE: &str = "usage: prune reap-collect --model <gguf|hf-dir> --calib <file.txt> --output <reap.json> [--ctx N] [--max-tokens N] [--token-weight none|post-norm]";
-const REAP_SLICE_USAGE: &str = "usage: prune reap-slice --input <gguf|hf-dir> --reap <reap.json> --output <out.gguf|dir> --keep-experts N [--criterion reap-mean|reap-mass] [--top-k K]";
+const REAP_SLICE_USAGE: &str = "usage: prune reap-slice --input <gguf|hf-dir> --reap <reap.json> --output <out.gguf|dir> --keep-experts N [--criterion reap-mean|reap-mass] [--top-k K] [--allow-unnormalized-softmax]";
 const WIDTH_RIDGE_USAGE: &str = "usage: prune width-ridge --input <gguf|hf-dir> --output <out> --calib <file.txt> (--keep-d-ff N | --prune-ratio F) [--lambda0 F] [--token-weight none|post-norm] [--low-mem] [--threads N] [--trace-peak-mem] [--dry-run]";
 
 const HELP: &str = "\
@@ -64,16 +64,17 @@ const REAP_SLICE_HELP: &str = "\
 rustymetal prune reap-slice — Zero-dequant raw-byte MoE expert slicer for GGUF & HF Safetensors
 
 usage:
-  rustymetal prune reap-slice --input <gguf|hf-dir> --reap <reap.json> --output <out.gguf|dir> --keep-experts N [--criterion reap-mean|reap-mass] [--top-k K]
+  rustymetal prune reap-slice --input <gguf|hf-dir> --reap <reap.json> --output <out.gguf|dir> --keep-experts N [--criterion reap-mean|reap-mass] [--top-k K] [--allow-unnormalized-softmax]
 
 options:
-  --input <gguf|hf-dir>    Input MoE GGUF file or Hugging Face safetensors directory (required)
-  --reap <reap.json>       rustymetal.reap/1 JSON calibration file from reap-collect (required)
-  --output <out.gguf|dir>  Output .gguf file or new HF directory (required; atomic commit)
-  --keep-experts <N>       Routed experts kept per MoE block (required; multiple of n_group)
-  --criterion <CRIT>       Scoring rule: reap-mean | reap-mass (default: reap-mean)
-  --top-k <K>              Override expert_used_count / num_experts_per_tok (default: model top_k)
-  -h, --help               Print this help and exit";
+  --input <gguf|hf-dir>         Input MoE GGUF file or Hugging Face safetensors directory (required)
+  --reap <reap.json>            rustymetal.reap/1 JSON calibration file from reap-collect (required)
+  --output <out.gguf|dir>       Output .gguf file or new HF directory (required; atomic commit)
+  --keep-experts <N>            Routed experts kept per MoE block (required; multiple of n_group)
+  --criterion <CRIT>            Scoring rule: reap-mean | reap-mass (default: reap-mean)
+  --top-k <K>                   Override expert_used_count / num_experts_per_tok (default: model top_k)
+  --allow-unnormalized-softmax  Allow slicing unnormalized softmax routers (norm_topk_prob == false) with warning
+  -h, --help                    Print this help and exit";
 
 const WIDTH_RIDGE_HELP: &str = "\
 rustymetal prune width-ridge — Dense MLP intermediate-width Delta-Ridge pruner
@@ -248,9 +249,14 @@ fn run_reap_slice(args: &[String]) {
     let mut keep_experts: Option<usize> = None;
     let mut criterion = ReapCriterion::ReapMean;
     let mut top_k: Option<usize> = None;
+    let mut allow_unnormalized_softmax = false;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
+        if arg == "--allow-unnormalized-softmax" {
+            allow_unnormalized_softmax = true;
+            continue;
+        }
         let (flag, val) = match arg.split_once('=') {
             Some((f, v)) => (f, v),
             None => (arg.as_str(), it.next().map(String::as_str).unwrap_or_else(|| usage())),
@@ -284,6 +290,7 @@ fn run_reap_slice(args: &[String]) {
         keep_experts,
         criterion,
         top_k,
+        allow_unnormalized_softmax,
         on_tensor: None,
     };
     let report = reap_slice_path(&input, &reap, &output, &opts).unwrap_or_else(|e| fail_err(e));

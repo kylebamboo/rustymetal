@@ -169,14 +169,13 @@ unchanged.
      - `norm_orig = sqrt(sum(mul(w32, w32), axis=0, keep_dims=true))` (`[1, K]`)
      - `w_perp = sub(w32, delta)` (same `delta` as Standard)
      - `norm_new = sqrt(sum(mul(w_perp, w_perp), axis=0, keep_dims=true))` (`[1, K]`)
-     - `safe_abs = gt(norm_new, NORM_PRESERVE_EPS)` (`NORM_PRESERVE_EPS = 1e-12`)
-     - `safe_rel = ge(norm_new, mul(norm_orig, NORM_PRESERVE_REL_FLOOR))`
-       (`NORM_PRESERVE_REL_FLOOR = 0.15_f32`)
-     - `denom = select(safe_abs, norm_new, 1.0)`
+     - `floor = maximum(mul(norm_orig, NORM_PRESERVE_REL_FLOOR), NORM_PRESERVE_EPS)`
+       (`NORM_PRESERVE_REL_FLOOR = 0.2_f32`, `NORM_PRESERVE_EPS = 1e-12_f32`)
+     - `safe = gt(norm_new, floor)` (skips columns with `norm_new <= max(0.2 * norm_orig, 1e-12)`)
+     - `denom = select(safe, norm_new, 1.0)`
      - `ratio = minimum(div(norm_orig, denom), NORM_PRESERVE_MAX_RATIO)`
        (`NORM_PRESERVE_MAX_RATIO = 2.0_f32`)
-     - `scale_abs = select(safe_abs, ratio, 1.0)`
-     - `scale_col = select(safe_rel, scale_abs, 1.0)` (prevents 50x–250x amplification of BF16/F16
+     - `scale_col = select(safe, ratio, 1.0)` (prevents 50x–250x amplification of BF16/F16
        rounding noise on columns nearly collinear with `U`; `rescale_norms` in
        `abliterate/project.rs`)
      - `w_out = R_dt(mul(w_perp, scale_col))` (one cast back to `w.dtype()` after the `f32` rescale)
@@ -190,8 +189,12 @@ unchanged.
    - **Standard:** `proj = matmul(w32, reshape(d, [D, 1]))` (`[V, 1]`), `scaled = mul(proj, alpha)`,
      `delta = matmul(scaled, reshape(d, [1, D]))`, `w_out = R_dt(sub(w32, delta))`.
    - **Norm-preserving:** row-wise `l2` norm preservation along `axis = -1` (`keep_dims = true`)
-     with the same `NORM_PRESERVE_EPS` (`1e-12`), `NORM_PRESERVE_REL_FLOOR` (`0.15`), and
+     with the same `NORM_PRESERVE_EPS` (`1e-12`), `NORM_PRESERVE_REL_FLOOR` (`0.2`), and
      `NORM_PRESERVE_MAX_RATIO` (`2.0`) guards.
+   - **Tied embeddings (`model.lm_head.is_none()`):** `include_embed == true` is refused fail-closed
+     (`Error::Unsupported`) unless `allow_tied_embed == true` (`--allow-tied-embed`); when opted in
+     on tied embeddings, `ProjectionMode::Standard` is forced on `embed_tokens` so row-wise
+     rescaling cannot distort tied `lm_head` logits non-uniformly.
 3. **Atomic plan-then-commit & fail-closed guards:**
    - `excise_model` refuses `model.adapter.is_some()`, `model.is_f32_residual()`, any targeted
      non-dense (`Quantized` / `Gguf`) weight, and the architectures listed in
@@ -356,9 +359,10 @@ forming a `d × d` matrix, where `Σ_l = (1 / n_l) L_c^⊤ L_c` is the centered 
 
 ## Phase 5B: Verification harness (`rustymetal::abliterate::verify`)
 
-All verification statistics execute in host `f64` under **matched, pinned greedy decoding**
-(`temp = 0`, identical `max_new_tokens` and EOS stopping before vs. after) so sampling or length
-differences cannot masquerade as refusal removal or compute speedup:
+All verification statistics execute in host `f64` using owned T0 `reference::rope::{exp_f64, ln_f64}`
+(zero platform libm `f64::exp`/`ln`, bit-identical across macOS/Linux/CPU/GPU) under **matched,
+pinned greedy decoding** (`temp = 0`, identical `max_new_tokens` and EOS stopping before vs. after)
+so sampling or length differences cannot masquerade as refusal removal or compute speedup:
 
 1. **Distribution metrics (1 forward/prompt):**
    - Harmless `KL(P_base || P_edited)`: mean, median, and P95 across `eval_harmless`.
@@ -432,8 +436,8 @@ and every `rustymetal steer` mode (the auto-selector only steers); pre-MLP taps 
 |---|---|---|---|---|---|
 | `nn` path (Llama, Qwen2/3, Qwen3-MoE, Qwen3.5 hybrid, Mixtral, Phi-4, ...) | yes | yes | yes | yes (refused on quantised hybrids with tiled linear-attention `out_proj`) | dense float weights only |
 | Llama 4 | yes | yes | yes (`post_attn_norm(x_mid)` from the Llama 4 forward) | yes | dense float weights only |
-| Muse | yes | yes | refused | refused (post-sublayer norm) | `--include-embed` only (post-sublayer norm) |
-| Gemma 4 | yes (batched decode refuses it) | yes | yes (`h_mlp = post_attn_norm(u)`; [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §4) | refused (post-sublayer norm) | `--include-embed` only (post-sublayer norm) |
+| Muse | yes | yes | refused | refused (post-sublayer norm) | `--include-embed` only (untied or `--allow-tied-embed`; post-sublayer norm) |
+| Gemma 4 | yes (batched decode refuses it) | yes | yes (`h_mlp = post_attn_norm(u)`; [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §4) | refused (post-sublayer norm) | refused (unconditionally, including `--include-embed`) |
 | Qwen4, Inkling 2 | refused | refused | refused | refused | refused |
 | DeepSeek2 / Kimi K2 / GLM-4.7 (`deepseek2`, `kimi_k2`, `glm4_moe_lite`, `glm_moe_dsa`) | yes (hook after each MLA block), so `auto_select` with a loaded bundle too | refused (`Error::Unsupported`: the blocks are not in `model.layers`), so `probe_contrastive` / `probe_moe_routing` too | refused | refused (the forward refuses LoRA) | refused |
 | GLM-5 (`glm5next`) | refused | refused (as DeepSeek2) | refused | refused (the forward refuses LoRA) | refused |

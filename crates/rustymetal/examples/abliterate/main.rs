@@ -175,8 +175,8 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             let out_dir = args.out_dir.as_deref().ok_or_else(|| inv("missing --out DIR"))?;
             let cfg = ExciseConfig {
                 target: SteerLayers::Best, mode: args.proj_mode, alpha: args.alpha, include_attn_out: true,
-                include_mlp_down: true, include_embed: args.include_embed, project_bias: args.project_bias,
-                moe_experts: args.moe_experts.clone(),
+                include_mlp_down: true, include_embed: args.include_embed, allow_tied_embed: args.allow_tied_embed,
+                project_bias: args.project_bias, moe_experts: args.moe_experts.clone(),
             };
             check_excise_export_supported(&model, &cfg, args.model.is_dir().then_some(args.model.as_path()), out_dir)?
         }
@@ -312,8 +312,8 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let out_dir = args.out_dir.as_deref().ok_or_else(|| inv("missing --out DIR"))?;
         let ecfg = ExciseConfig {
             target: steer_layers, mode: args.proj_mode, alpha, include_attn_out: true,
-            include_mlp_down: true, include_embed: args.include_embed, project_bias: args.project_bias,
-            moe_experts: args.moe_experts.clone(),
+            include_mlp_down: true, include_embed: args.include_embed, allow_tied_embed: args.allow_tied_embed,
+            project_bias: args.project_bias, moe_experts: args.moe_experts.clone(),
         };
         let routing_deltas = if !matches!(args.moe_experts, ExpertSelection::None | ExpertSelection::All | ExpertSelection::Explicit(_))
             && let (Some(hp), Some(lp)) = (args.harmful.as_deref(), args.harmless.as_deref())

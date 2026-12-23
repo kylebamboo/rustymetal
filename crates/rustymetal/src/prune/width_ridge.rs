@@ -304,8 +304,9 @@ pub fn map_cholesky_factorize_err(err: CholeskyError, layer: usize) -> Error {
 }
 
 /// Pass-1 T0 host `f64` diagonal saliency (`E_k = energy_sum[k] / N_valid`,
-/// `w2_k = sum_m (W_down[m, k] as f64)^2`, `score_k = E_k * w2_k`), returning
+/// `w2_k = sum_m (g_m * W_down[m, k] as f64)^2`, `score_k = E_k * w2_k`), returning
 /// `(keep_s_ascending, pruned_p_ascending, scores)` (`E3.11` on any non-finite value).
+/// When `post_norm_gain` is `None`, `g_m = 1.0`.
 #[allow(clippy::too_many_arguments)]
 pub fn select_saliency_columns_t0(
     energy_sum: &[f64],
@@ -316,9 +317,11 @@ pub fn select_saliency_columns_t0(
     keep_dim: usize,
     layer: usize,
     tensor_name: &str,
+    post_norm_gain: Option<&[f64]>,
 ) -> Result<(Vec<usize>, Vec<usize>, Vec<f64>)> {
     if energy_sum.len() != d_ff
         || d_model.checked_mul(d_ff) != Some(w_down_f32.len())
+        || post_norm_gain.is_some_and(|g| g.len() != d_model)
         || n_valid == 0
         || keep_dim == 0
         || keep_dim > d_ff
@@ -329,13 +332,33 @@ pub fn select_saliency_columns_t0(
     }
     let mut w2 = vec![0.0_f64; d_ff];
     for m in 0..d_model {
+        let g_m = match post_norm_gain {
+            Some(g) => {
+                let gm = g[m];
+                if !gm.is_finite() {
+                    return Err(non_finite_err(gm, "post_norm_gain", layer, tensor_name));
+                }
+                Some(gm)
+            }
+            None => None,
+        };
         let row = &w_down_f32[m * d_ff..(m + 1) * d_ff];
         for k in 0..d_ff {
             let wf = f64::from(row[k]);
             if !wf.is_finite() {
                 return Err(non_finite_err(wf, "down_weight", layer, tensor_name));
             }
-            let next = w2[k] + wf * wf;
+            let gw = match g_m {
+                Some(gm) => {
+                    let prod = gm * wf;
+                    if !prod.is_finite() {
+                        return Err(non_finite_err(prod, "down_weight_norm", layer, tensor_name));
+                    }
+                    prod
+                }
+                None => wf,
+            };
+            let next = w2[k] + gw * gw;
             if !next.is_finite() {
                 return Err(non_finite_err(next, "down_weight_norm", layer, tensor_name));
             }

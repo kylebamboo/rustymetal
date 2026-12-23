@@ -429,6 +429,7 @@ pub(super) fn fail_slot(
     }
     slot.mtp_last_hc = None;
     slot.cached_tokens.clear();
+    slot.shifted_keep = None;
     slot.system_anchor = None;
     slot.shared_anchor = None;
     slot.body_anchor = None;
@@ -477,5 +478,81 @@ mod tests {
         // Batch profile always pins ceiling (respecting mem_ceiling).
         let tight = CoopChunkPolicy { profile: ServeProfile::Batch, mem_ceiling: 1024, ..p };
         assert_eq!(tight.chunk_for_tick(true, 0, 1, 4, false, false), 1024);
+    }
+
+    #[test]
+    fn fail_slot_clears_shifted_keep() {
+        use super::fail_slot;
+        use crate::kvcache::{KvCache, KvCacheConfig};
+        use crate::nn::LlamaModel;
+        use crate::serve::engine::SharedScheduler;
+        use crate::serve::radix::{EngineSlot, RewindRingConfig, SlotRewindRing};
+        use crate::{Array, Device, Error};
+        use std::sync::Arc;
+
+        let cfg_json = r#"{
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "intermediate_size": 32,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": true,
+            "rope_theta": 10000.0
+        }"#;
+        let mcfg = crate::nn::Config::from_json(&crate::json::parse(cfg_json).unwrap()).unwrap();
+        let mut arrays = std::collections::HashMap::new();
+        for (name, shape, val) in [
+            ("model.embed_tokens.weight", &[32usize, 16][..], 0.01f32),
+            ("model.layers.0.input_layernorm.weight", &[16], 1.0),
+            ("model.layers.0.self_attn.q_proj.weight", &[16, 16], 0.01),
+            ("model.layers.0.self_attn.k_proj.weight", &[16, 16], 0.01),
+            ("model.layers.0.self_attn.v_proj.weight", &[16, 16], 0.01),
+            ("model.layers.0.self_attn.o_proj.weight", &[16, 16], 0.01),
+            ("model.layers.0.post_attention_layernorm.weight", &[16], 1.0),
+            ("model.layers.0.mlp.gate_proj.weight", &[32, 16], 0.01),
+            ("model.layers.0.mlp.up_proj.weight", &[32, 16], 0.01),
+            ("model.layers.0.mlp.down_proj.weight", &[16, 32], 0.01),
+            ("model.norm.weight", &[16], 1.0),
+        ] {
+            let n: usize = shape.iter().product();
+            arrays.insert(name.to_string(), Array::from_slice(&vec![val; n], shape, Device::Cpu).unwrap());
+        }
+        let model = LlamaModel::from_weights(mcfg, &crate::nn::Weights::from_arrays(arrays), Device::Cpu).unwrap();
+        let sched = SharedScheduler::new(
+            "t".into(), 64, 1, 8, false, None, false, crate::ExecMode::Exact,
+            Arc::new(crate::serve::chat::ChatRenderConfig {
+                use_jinja: false, default_template: None, tool_use_template: None,
+                default_kwargs: Vec::new(), is_qwen4: false, default_tools_aware: false,
+                default_reads_effort: false, default_small4_effort: false, default_v15_effort: false,
+                default_harmony: false, default_nemotron: false,
+            }),
+        );
+        let mut slot = EngineSlot {
+            id: 0,
+            cache: KvCache::new(1, KvCacheConfig::default()),
+            mtp_state: None,
+            mtp_last_hc: None,
+            draft: None,
+            cached_tokens: vec![1, 2, 3, 4],
+            system_anchor: None,
+            shared_anchor: None,
+            body_anchor: None,
+            prompt_anchor: None,
+            last_used: 0,
+            active: None,
+            shifted_keep: Some(2),
+            lora: Default::default(),
+            cache_gen: 0,
+            rewind_ring: SlotRewindRing::new(0, RewindRingConfig::default()),
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        fail_slot(&model, KvCacheConfig::default(), &sched, &mut slot, 42, &tx, &Error::Internal("boom".into()));
+        assert_eq!(slot.shifted_keep, None);
+        assert!(slot.cached_tokens.is_empty());
     }
 }
