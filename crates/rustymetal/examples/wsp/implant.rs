@@ -504,8 +504,11 @@ pub fn run(args: &ImplantArgs) -> Result<()> {
                 rustymetal::alloc::clear_cache();
             }
             Err(e) => {
-                let _ = session.rollback(&mut model);
+                let rb = session.rollback(&mut model);
                 rustymetal::alloc::clear_cache();
+                if let Err(rb_err) = rb {
+                    return Err(Error::Internal(format!("{e}; rollback also failed: {rb_err}")));
+                }
                 return Err(e);
             }
         }

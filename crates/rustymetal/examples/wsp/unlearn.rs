@@ -21,6 +21,7 @@ use rustymetal::wsp::{
     cov_corpus_sha256, default_unlearn_layer_range, locate_down_proj_columns,
     locate_moe_expert_columns, moe_router_drift_t0, parse_unlearn_layer_range, probe_depth_t0,
     resolve_ple_table, score_expert_specificity_t0, select_uncollided_ple_rows_t0,
+    write_atomic_file,
 };
 use rustymetal::{Dtype, Error, Result};
 use std::path::PathBuf;
@@ -280,25 +281,29 @@ pub fn parse(args: &[String]) -> UnlearnArgs {
     }
     let forget_records = load_spans_or_die("--forget-spans", &forget_spans);
     let retain_records = load_spans_or_die("--retain-spans", &retain_spans);
+    let out_edits = out_dir.join("edits.json");
+    let mut report_inputs = vec![forget_spans.as_path(), retain_spans.as_path(), load_cov.as_path()];
+    if let Some(rc) = retain_corpus.as_deref() {
+        report_inputs.push(rc);
+    }
     if let Some(sp) = session_state.as_deref() {
-        let out_edits = out_dir.join("edits.json");
-        let mut guards = vec![
+        report_inputs.push(sp);
+    }
+    if let Err(e) = check_write_destination(&out_edits, &report_inputs) {
+        die_usage(&e.to_string());
+    }
+    if let Some(sp) = session_state.as_deref() {
+        let mut state_guards = vec![
             forget_spans.as_path(),
             retain_spans.as_path(),
             load_cov.as_path(),
             out_edits.as_path(),
         ];
         if let Some(rc) = retain_corpus.as_deref() {
-            guards.push(rc);
+            state_guards.push(rc);
         }
-        if let Err(e) = check_write_destination(sp, &guards) {
+        if let Err(e) = check_write_destination(sp, &state_guards) {
             die_usage(&e.to_string());
-        }
-        if std::fs::symlink_metadata(&out_edits).is_ok_and(|md| md.file_type().is_symlink()) {
-            die_usage(&format!(
-                "refusing to write WSP state/cov to symlink or non-regular path: {}",
-                out_edits.display()
-            ));
         }
     }
     UnlearnArgs {
@@ -380,14 +385,18 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
     }
 
     let out_path = args.out_dir.join("edits.json");
-    if args.session_state.is_some()
-        && std::fs::symlink_metadata(&out_path).is_ok_and(|md| md.file_type().is_symlink())
-    {
-        return Err(Error::InvalidArgument(format!(
-            "refusing to write WSP state/cov to symlink or non-regular path: {}",
-            out_path.display()
-        )));
+    let mut report_inputs = vec![
+        args.forget_spans.as_path(),
+        args.retain_spans.as_path(),
+        args.load_cov.as_path(),
+    ];
+    if let Some(rc) = args.retain_corpus.as_deref() {
+        report_inputs.push(rc);
     }
+    if let Some(sp) = args.session_state.as_deref() {
+        report_inputs.push(sp);
+    }
+    check_write_destination(&out_path, &report_inputs)?;
     let mut active_inputs = vec![
         args.forget_spans.as_path(),
         args.retain_spans.as_path(),
@@ -590,8 +599,11 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
                     rustymetal::alloc::clear_cache();
                 }
                 Err(e) => {
-                    let _ = session.rollback(&mut model);
+                    let rb = session.rollback(&mut model);
                     rustymetal::alloc::clear_cache();
+                    if let Err(rb_err) = rb {
+                        return Err(Error::Internal(format!("{e}; rollback also failed: {rb_err}")));
+                    }
                     return Err(e);
                 }
             }
@@ -659,8 +671,13 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
                         rustymetal::alloc::clear_cache();
                     }
                     Err(e) => {
-                        let _ = session.rollback(&mut model);
+                        let rb = session.rollback(&mut model);
                         rustymetal::alloc::clear_cache();
+                        if let Err(rb_err) = rb {
+                            return Err(Error::Internal(format!(
+                                "{e}; rollback also failed: {rb_err}"
+                            )));
+                        }
                         return Err(e);
                     }
                 }
@@ -704,8 +721,7 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
         ),
         ("session".into(), session_doc),
     ]);
-    std::fs::write(&out_path, out_doc.to_json())
-        .map_err(|e| Error::Io(format!("{}: {e}", out_path.display())))?;
+    write_atomic_file(&out_path, "edits", out_doc.to_json().as_bytes(), &report_inputs)?;
     if let Some(sp) = args.session_state.as_deref()
         && accepted_any
         && session.open_snapshots() == 0
