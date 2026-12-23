@@ -227,6 +227,7 @@ pub(crate) fn prim_code(p: Prim) -> [u8; 2] {
         Prim::KvTq4AttentionPaged { .. } => [54, 0],
         Prim::FastTq4FlashDecode { .. } => [55, 0],
         Prim::FastTq4FlashDecodePaged { .. } => [56, 0],
+        Prim::FastMoePermGguf { is_geglu, sigmoid_combine, .. } => [57, (u8::from(is_geglu) << 1) | u8::from(sigmoid_combine)],
         _ => [0xfe, 0],
     }
 }

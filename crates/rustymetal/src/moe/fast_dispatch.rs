@@ -20,7 +20,7 @@ pub(super) use super::fast_route::{can_fast_route_v3_sigmoid, lazy_v3_weights};
 /// Dispatch a bucketed T1 MoE kernel using GPU indirect args `{want_gx, n_active_items, 1}` when
 /// `want_gx` matches one of the 4 slots written by `moe_bucket` (zero empty TGs, zero CPU sync),
 /// falling back to a host-sized `max_items` grid otherwise.
-fn dispatch_bucketed(
+pub(super) fn dispatch_bucketed(
     enc: &crate::eval::NodeEncoder<'_>,
     sc: &Storage,
     ind_off: usize,
@@ -287,7 +287,7 @@ pub(super) fn try_encode_qmv(
 
 /// Resolve or build the `bm`-row `moe_bucket` scratch for bucketed T1 kernels.
 #[allow(clippy::too_many_arguments)]
-fn resolve_bucket<'a>(
+pub(super) fn resolve_bucket<'a>(
     ctx: &kernels::Context,
     enc: &crate::eval::NodeEncoder<'_>,
     idx_buf: &Storage,

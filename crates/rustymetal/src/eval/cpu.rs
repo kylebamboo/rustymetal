@@ -416,6 +416,9 @@ pub(super) fn run_cpu(prim: Prim, node: &Array, inputs: &[Array], ins: &[Arc<Sto
         Prim::FastMoeCombineSigmoid { .. } => {
             return Err(Error::Unsupported("FastMoeCombineSigmoid is GPU-only (ExecMode::Fast)".into()));
         }
+        Prim::FastMoePermGguf { .. } => {
+            return Err(Error::Unsupported("FastMoePermGguf is GPU-only (ExecMode::Fast)".into()));
+        }
         Prim::FastGgufMatmulAdd(_) => {
             return Err(Error::Unsupported("FastGgufMatmulAdd is GPU-only (ExecMode::Fast)".into()));
         }

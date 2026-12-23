@@ -590,6 +590,19 @@ pub(super) fn encode_gpu(
                 dispatches = crate::moe::fast_dispatch::encode_combine_sigmoid_gpu(ctx, enc, (norm, scale_bits), node, inputs, ins, out)?;
             }
         }
+        Prim::FastMoePermGguf { .. } => {
+            dispatches = crate::moe::fast_perm::encode_gpu(
+                ctx,
+                enc,
+                prim,
+                node,
+                inputs,
+                ins,
+                out,
+                moe_bucket,
+                scratch,
+            )?;
+        }
         Prim::MlaAttention { dv, scale_bits, offset, causal } => {
             dispatches = crate::mla::encode_mla_gpu((ctx, enc), (dv, scale_bits, offset, causal), node, inputs, ins, out, scratch)?;
         }

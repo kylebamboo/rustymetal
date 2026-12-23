@@ -31,7 +31,7 @@ fn gather_params(x: &Array, idx: &Array, e: usize, n: usize, k: usize) -> Result
 
 /// Rows between consecutive experts in the stored planes of `w` (`[E, N, qs_per_row]`, possibly a strided view of a
 /// larger stack): the GGUF gathered kernels offset expert `e` by `e * rows` (`w_es`; N for a contiguous weight).
-fn gguf_expert_rows(w: &Array) -> Result<i64> {
+pub(super) fn gguf_expert_rows(w: &Array) -> Result<i64> {
     // from the expert stride and the quant row width, never from the row stride (a size-1 dimension's stride is arbitrary)
     let (st, qrow) = (w.strides()[0], w.shape()[2] as isize);
     if st <= 0 || qrow == 0 || st % qrow != 0 {

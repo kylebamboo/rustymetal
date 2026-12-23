@@ -355,6 +355,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastMoeRouteV3TopK { .. }
         | Prim::FastMoeRouteSoftmax { .. }
         | Prim::FastMoeCombineSigmoid { .. }
+        | Prim::FastMoePermGguf { .. }
         | Prim::FastMoeCombineRmsNorm { .. }
         | Prim::FastGemma4PostAttnNorms { .. }
         | Prim::FastGemma4PostFfnNorms { .. }

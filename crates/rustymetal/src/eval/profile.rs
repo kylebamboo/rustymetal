@@ -142,6 +142,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
         Prim::FastMoeCombineSigmoid { has_sh, has_res, .. } => {
             if has_sh || has_res { "t1_moe_combine_sigmoid_add" } else { "t1_moe_combine_sigmoid" }.into()
         }
+        Prim::FastMoePermGguf { .. } => "t1_moe_perm_gguf".into(),
         Prim::FastMoeCombineRmsNorm { .. } => "t1_moe_combine_rms_norm".into(),
         Prim::FastGemma4PostAttnNorms { .. } => "t1_gemma4_post_attn_norms".into(),
         Prim::FastGemma4PostFfnNorms { .. } => "t1_gemma4_post_ffn_norms".into(),
