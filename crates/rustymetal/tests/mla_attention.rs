@@ -111,15 +111,12 @@ fn mla_attention_nonzero_offset_batch_slices_match_materialized() -> Result<()> 
                 .try_fast_mla_attention(kvg, dv, scale, offset, causal)?
                 .try_astype(Dtype::F32)?
                 .to_vec()?;
-            assert_eq!(fast.len(), ref_f32.len());
-            let mut max_diff = 0.0f32;
-            for (&a, &e) in fast.iter().zip(&ref_f32) {
-                assert!(a.is_finite(), "case {ci} {label} non-finite T1 output {a}");
-                max_diff = max_diff.max((a - e).abs());
-            }
-            assert!(
-                max_diff <= fast_tol,
-                "case {ci} {label} T1 sliced vs T2 materialized: max_diff={max_diff} > {fast_tol}"
+            assert!(!fast.is_empty(), "case {ci} {label}: empty T1 output");
+            reference::check::assert_max_diff_le(
+                &fast,
+                &ref_f32,
+                fast_tol,
+                &format!("case {ci} {label} T1 sliced vs T2 materialized"),
             );
         }
     }
@@ -170,10 +167,8 @@ fn mla_absorbed_matches_expanded_mha() -> Result<()> {
     let probs = Array::from_slice(&s_vec, &[1, h, t, t], dev)?.try_softmax(-1)?;
     let o_expanded = probs.try_matmul(&v_exp)?.to_vec()?;
 
-    let mut max_diff = 0.0f32;
-    for (&a, &b) in o_absorbed.iter().zip(o_expanded.iter()) {
-        max_diff = max_diff.max((a - b).abs());
-    }
+    assert_eq!(o_absorbed.len(), h * t * dv);
+    let max_diff = reference::check::max_abs_diff(&o_absorbed, &o_expanded);
     assert!(max_diff < 1e-4, "absorbed MLA vs expanded MHA max_diff={max_diff}");
     Ok(())
 }

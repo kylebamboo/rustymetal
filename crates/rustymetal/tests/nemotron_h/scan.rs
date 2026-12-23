@@ -101,6 +101,7 @@ fn reference_is_the_mamba2_recurrence() {
     let d = ScanDims { b: 1, t: 6, g: 2, h: 4, n: 40, p: 3 };
     let i = inputs(d, 55);
     let (rs, ry) = mamba2_scan(&d, &i.x, &i.dt, &i.da, &i.b, &i.c, &i.s);
+    assert_eq!(ry.len(), d.t * d.h * d.p);
     let mut st: Vec<f64> = i.s.iter().map(|&v| v as f64).collect();
     let mut worst = 0f64;
     for t in 0..d.t {
@@ -116,12 +117,18 @@ fn reference_is_the_mamba2_recurrence() {
                     st[row + n] = st[row + n] * dav + bn * xv * dtv;
                     y += st[row + n] * cn;
                 }
-                worst = worst.max((y - ry[(t * d.h + h) * d.p + p] as f64).abs());
+                let got_y = ry[(t * d.h + h) * d.p + p] as f64;
+                let err = (y - got_y).abs();
+                assert!(
+                    y.is_finite() && got_y.is_finite() && err.is_finite(),
+                    "non-finite y at t={t} h={h} p={p}: ref={y}, got={got_y}"
+                );
+                worst = worst.max(err);
             }
         }
     }
     assert!(worst < 1e-4, "y differs from the f64 recurrence by {worst}");
-    for (a, b) in st.iter().zip(&rs) {
-        assert!((a - *b as f64).abs() < 1e-4);
-    }
+    let rs64: Vec<f64> = rs.iter().map(|&b| b as f64).collect();
+    let st_err = reference::check::max_abs_diff_f64(&rs64, &st);
+    assert!(st_err < 1e-4, "final state differs from the f64 recurrence by {st_err}");
 }

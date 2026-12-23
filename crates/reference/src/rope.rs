@@ -333,20 +333,37 @@ mod tests {
         let mut worst: f64 = 0.0;
         for i in 0..20_000 {
             let x = -690.0 + i as f64 * 0.0691;
-            worst = worst.max(rel(exp_f64(x), x.exp()));
+            let (got, want) = (exp_f64(x), x.exp());
+            let err = rel(got, want);
+            assert!(
+                got.is_finite() && want.is_finite() && err.is_finite(),
+                "exp non-finite at x={x}: got={got}, want={want}, err={err}"
+            );
+            worst = worst.max(err);
         }
         assert!(worst < 1e-14, "exp rel err {worst:e}");
         let mut worst: f64 = 0.0;
         for i in 1..20_000 {
             let x = (i as f64 * 0.37).powi(3) * 1e-6 + 1e-300 * i as f64;
-            worst = worst.max((ln_f64(x) - x.ln()).abs() / x.ln().abs().max(1.0));
+            let (got, want) = (ln_f64(x), x.ln());
+            let err = (got - want).abs() / want.abs().max(1.0);
+            assert!(
+                got.is_finite() && want.is_finite() && err.is_finite(),
+                "ln non-finite at x={x}: got={got}, want={want}, err={err}"
+            );
+            worst = worst.max(err);
         }
         assert!(worst < 1e-14, "ln err {worst:e}");
         let mut worst: f64 = 0.0;
         for i in 0..200_000 {
             let x = (i as f64 - 100_000.0) * 7.919; // up to ~8e5 rad
             let (s, c) = sin_cos_f64(x);
-            worst = worst.max((s - x.sin()).abs()).max((c - x.cos()).abs());
+            let (es, ec) = ((s - x.sin()).abs(), (c - x.cos()).abs());
+            assert!(
+                s.is_finite() && c.is_finite() && es.is_finite() && ec.is_finite(),
+                "sin_cos non-finite at x={x}: s={s}, c={c}"
+            );
+            worst = worst.max(es).max(ec);
         }
         assert!(worst < 1e-12, "sin/cos abs err {worst:e}");
     }

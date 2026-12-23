@@ -48,12 +48,13 @@ fn tiny_mistral4_logits_match_transformers_and_gpu_equals_cpu() -> Result<()> {
         let got = m.forward(&ids, &mut c, false)?;
         let v = got.to_vec()?;
         assert_eq!(v.len(), want.len());
-        let (mut max_d, mut max_ref) = (0.0f32, 0.0f32);
-        for (a, b) in v.iter().zip(&want) {
-            max_d = max_d.max((a - b).abs());
-            max_ref = max_ref.max(b.abs());
-        }
-        assert!(max_d <= 2e-4 * max_ref.max(1.0), "{dev:?}: max |diff| {max_d} (max |logit| {max_ref})");
+        let max_ref = reference::check::max_finite_f32(want.iter().map(|b| b.abs()));
+        reference::check::assert_max_diff_le(
+            &v,
+            &want,
+            2e-4 * max_ref.max(1.0),
+            &format!("{dev:?}: max |diff| (max |logit| {max_ref})"),
+        );
         for (p, row) in v.chunks(300).zip(want.chunks(300)).enumerate() {
             let top = |r: &[f32]| r.iter().enumerate().fold((0, f32::MIN), |m, (i, &x)| if x > m.1 { (i, x) } else { m }).0;
             assert_eq!(top(row.0), top(row.1), "{dev:?}: top-1 at position {p}");
