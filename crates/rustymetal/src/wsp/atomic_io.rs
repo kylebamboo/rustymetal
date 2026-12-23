@@ -88,32 +88,94 @@ pub fn read_bounded_utf8(path: &Path, limit: u64) -> Result<String> {
 }
 
 fn resolve_for_alias_check(path: &Path) -> Option<PathBuf> {
-    if let Ok(c) = std::fs::canonicalize(path) {
-        return Some(c);
+    use std::collections::VecDeque;
+    use std::path::Component;
+
+    enum Step {
+        Cur,
+        Parent,
+        Seg(std::ffi::OsString),
     }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(c) = std::fs::canonicalize(cur) {
-            let mut out = c;
-            for seg in tail.into_iter().rev() {
-                out.push(seg);
-            }
-            return Some(out);
+
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut queue = VecDeque::new();
+    for c in abs.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => {}
+            Component::CurDir => queue.push_back(Step::Cur),
+            Component::ParentDir => queue.push_back(Step::Parent),
+            Component::Normal(s) => queue.push_back(Step::Seg(s.to_os_string())),
         }
-        let fname = cur.file_name()?;
-        tail.push(fname.to_os_string());
-        match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() => cur = p,
-            _ => {
-                let mut out = std::fs::canonicalize(".").ok()?;
-                for seg in tail.into_iter().rev() {
-                    out.push(seg);
+    }
+    let mut cur = PathBuf::from("/");
+    let mut on_disk = true;
+    let mut hops = 0usize;
+    while let Some(step) = queue.pop_front() {
+        match step {
+            Step::Cur => {}
+            Step::Parent => {
+                if on_disk {
+                    cur = std::fs::canonicalize(&cur).unwrap_or(cur);
+                    cur.pop();
+                } else {
+                    cur.pop();
+                    if std::fs::symlink_metadata(&cur).is_ok()
+                        && let Ok(c) = std::fs::canonicalize(&cur)
+                    {
+                        cur = c;
+                        on_disk = true;
+                    }
                 }
-                return Some(out);
+            }
+            Step::Seg(seg) => {
+                let next = cur.join(&seg);
+                if !on_disk {
+                    cur = next;
+                    continue;
+                }
+                match std::fs::symlink_metadata(&next) {
+                    Ok(md) if md.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return None;
+                        }
+                        let target = std::fs::read_link(&next).ok()?;
+                        let mut front = Vec::new();
+                        for c in target.components() {
+                            match c {
+                                Component::Prefix(_) | Component::RootDir => {
+                                    cur = PathBuf::from("/");
+                                    on_disk = true;
+                                }
+                                Component::CurDir => front.push(Step::Cur),
+                                Component::ParentDir => front.push(Step::Parent),
+                                Component::Normal(s) => {
+                                    front.push(Step::Seg(s.to_os_string()));
+                                }
+                            }
+                        }
+                        for s in front.into_iter().rev() {
+                            queue.push_front(s);
+                        }
+                    }
+                    Ok(_) => {
+                        cur = std::fs::canonicalize(&next).unwrap_or(next);
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        cur = next;
+                        on_disk = false;
+                    }
+                    Err(_) => return None,
+                }
             }
         }
     }
+    Some(cur)
 }
 
 fn paths_alias(dst: &Path, input: &Path) -> bool {

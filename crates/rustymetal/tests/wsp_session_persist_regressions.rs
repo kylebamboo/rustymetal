@@ -341,10 +341,43 @@ fn wsp_edit_refuses_session_state_edits_json_alias_and_preserves_state_on_export
     );
     assert_eq!(std::fs::read(&state_hlink).unwrap(), prior_hlink);
 
-    // 2. Post-guard-accept export failure (`--save-checkpoint <model_dir>` aliases source model):
-    //    `export_edited_outputs` fails BEFORE `save_state`, preserving prior `session.json` bytes!
+    // 1c. Dangling symlink `<out>/edits.json -> <absent_session_state>`: must fail closed at exit 2
+    //     and leave `<absent_session_state>` absent (even on guard reject).
+    let out_dangling = work.join("out_dangling");
+    std::fs::create_dir_all(&out_dangling).unwrap();
+    let absent_state = work.join("absent_session_state.json");
+    assert!(!absent_state.exists());
+    std::os::unix::fs::symlink(&absent_state, out_dangling.join("edits.json")).unwrap();
+    let res_dangling = Command::new(bin())
+        .args([
+            "wsp", "edit", "--cpu",
+            "--model", model_dir.to_str().unwrap(),
+            "--contrastive-spans", spans_path.to_str().unwrap(),
+            "--max-kl", "0.0",
+            "--out", out_dangling.to_str().unwrap(),
+            "--session-state", absent_state.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res_dangling.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&res_dangling.stderr)
+            .contains("refusing to overwrite active input file:"),
+        "stderr: {}",
+        String::from_utf8_lossy(&res_dangling.stderr)
+    );
+    assert!(
+        !absent_state.exists(),
+        "dangling symlink <out>/edits.json must not create absent --session-state target"
+    );
+
+    // 2. Post-guard-accept export failure (`--save-checkpoint <regular_file>` passes preflight,
+    //    writes `<out>/edits.json` with `guards.accepted == true`, then fails inside
+    //    `export_edited_outputs` BEFORE `save_state`, preserving prior `session.json` bytes).
     let out_exp_fail = work.join("out_exp_fail");
     std::fs::create_dir_all(&out_exp_fail).unwrap();
+    let not_a_dir_ckpt = work.join("not_a_dir_ckpt");
+    std::fs::write(&not_a_dir_ckpt, b"regular file blocking checkpoint dir creation").unwrap();
     let state_exp = work.join("state_export_fail.json");
     s0.save_state(&m0, &state_exp).unwrap();
     let prior_exp = std::fs::read(&state_exp).unwrap();
@@ -356,18 +389,33 @@ fn wsp_edit_refuses_session_state_edits_json_alias_and_preserves_state_on_export
             "--max-kl", "10.0",
             "--out", out_exp_fail.to_str().unwrap(),
             "--session-state", state_exp.to_str().unwrap(),
-            "--save-checkpoint", model_dir.to_str().unwrap(),
+            "--save-checkpoint", not_a_dir_ckpt.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(
         !res_exp.status.success(),
-        "expected export failure when --save-checkpoint aliases --model"
+        "expected export failure when --save-checkpoint is an existing regular file"
+    );
+    let exp_stderr = String::from_utf8_lossy(&res_exp.stderr);
+    assert!(
+        exp_stderr.contains("not_a_dir_ckpt"),
+        "stderr should report checkpoint export failure on not_a_dir_ckpt: {exp_stderr}"
+    );
+    let edits_doc = rustymetal::json::parse(
+        &std::fs::read_to_string(out_exp_fail.join("edits.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        edits_doc.get("guards").and_then(|g| g.get("accepted")).and_then(|v| v.as_bool()),
+        Some(true),
+        "test must exercise post-guard-accept export failure, got edits.json: {}",
+        edits_doc.to_json()
     );
     assert_eq!(
         std::fs::read(&state_exp).unwrap(),
         prior_exp,
-        "failed checkpoint export must never overwrite prior session.json"
+        "failed checkpoint export after guard accept must never overwrite prior session.json"
     );
 }
 
