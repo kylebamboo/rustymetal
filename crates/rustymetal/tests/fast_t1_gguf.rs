@@ -495,8 +495,8 @@ fn t1_new_formats_decode_does_not_cancel_on_a_massive_activation() {
 
 /// Regrouped 8-lanes/SB Q4_K (`docs/fp-contract/fast_q4k.md`): DC-offset activations (`x_k = 1000 + δ`)
 /// satisfy `|Δ_row| <= 8 * 2^-23 * ΣM_g` in F32 (and standard F16/BF16 bounds), and `to_bits()`
-/// is 0-ULP invariant across `(NR, NSG)` schedules (`(2,2)`, `(6,2)`, `(3,4)`, `(6,1)`), `batch = 1` vs `3`,
-/// odd-row `try_slice_rows`, and dense vs MoE (`t1_gguf_q4k_*` == `t1_moe_gguf_q4k_*`).
+/// is 0-ULP invariant across `(NR, NSG)` schedules (`(2,2)`, `(4,2)`, `(6,2)`, `(6,1)`), `batch = 1` vs `3`,
+/// odd-row `try_slice_rows`, fused `qmv_add` vs unfused, and dense vs MoE (`t1_gguf_q4k_*` == `t1_moe_gguf_q4k_*`).
 #[test]
 #[allow(clippy::unwrap_used)]
 fn t1_q4k_dc_offset_and_zero_ulp_schedule_batch_slice_dense_moe_invariance() {
@@ -517,8 +517,8 @@ fn t1_q4k_dc_offset_and_zero_ulp_schedule_batch_slice_dense_moe_invariance() {
         assert!((g - w_).abs() <= lim, "DC-offset row {i}: {g} vs {w_} diff={} lim={lim}", (g - w_).abs());
     }
 
-    // (2) 0-ULP `to_bits()` schedule invariance across `(2,2)` (n=64), `(6,2)` (n=4096), `(3,4)` (n=65536),
-    // and `(6,1)` (n=4096, k=16384 vs n=64, k=16384).
+    // (2) 0-ULP `to_bits()` schedule invariance across `(2,2)` (n=64), `(4,2)` (n=4096), `(6,2)` (n=6144 & n=65536),
+    // and `(6,1)` (n=4096, k=16384 vs n=64, k=16384), plus fused `qmv_add` vs unfused `qmv + res`.
     let tile_raw = |src: &[u8], target_n: usize, r_bytes: usize| -> Vec<u8> {
         let mut out = Vec::with_capacity(target_n * r_bytes);
         while out.len() < target_n * r_bytes {
@@ -527,7 +527,8 @@ fn t1_q4k_dc_offset_and_zero_ulp_schedule_batch_slice_dense_moe_invariance() {
         }
         out
     };
-    let w_mid = GgufWeight::from_blocks(&tile_raw(&raw, 4096, row_bytes), GgufFormat::Q4K, &[4096, k], Device::Gpu).unwrap();
+    let w_4k = GgufWeight::from_blocks(&tile_raw(&raw, 4096, row_bytes), GgufFormat::Q4K, &[4096, k], Device::Gpu).unwrap();
+    let w_6k = GgufWeight::from_blocks(&tile_raw(&raw, 6144, row_bytes), GgufFormat::Q4K, &[6144, k], Device::Gpu).unwrap();
     let w_wide = GgufWeight::from_blocks(&tile_raw(&raw, 65536, row_bytes), GgufFormat::Q4K, &[65536, k], Device::Gpu).unwrap();
     let k16 = 16384usize;
     let raw_16k = random_il(GgufFormat::Q4K, &mut r, n * (k16 / 256));
@@ -535,13 +536,22 @@ fn t1_q4k_dc_offset_and_zero_ulp_schedule_batch_slice_dense_moe_invariance() {
     let w_16k_n4096 = GgufWeight::from_blocks(&tile_raw(&raw_16k, 4096, (k16 / 256) * 144), GgufFormat::Q4K, &[4096, k16], Device::Gpu).unwrap();
     let xv_16k: Vec<f32> = (0..k16).map(|_| r.uniform(-1.0, 1.0)).collect();
     let xv3: Vec<f32> = (0..3 * k).map(|_| r.uniform(-1.5, 1.5)).collect();
+    let rv_6k: Vec<f32> = (0..6144).map(|_| r.uniform(-1.0, 1.0)).collect();
     for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
         let x1 = Array::from_slice(&xv3[..k], &[1, 1, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
         let b22 = x1.try_fast_gguf_matmul(&w).unwrap().to_bits().unwrap();
-        let b62 = x1.try_fast_gguf_matmul(&w_mid).unwrap().to_bits().unwrap();
-        let b34 = x1.try_fast_gguf_matmul(&w_wide).unwrap().to_bits().unwrap();
-        assert_eq!(b22, b62[..n], "{dt:?}: schedule (2,2) vs (6,2) must be 0-ULP identical");
-        assert_eq!(b22, b34[..n], "{dt:?}: schedule (2,2) vs (3,4) must be 0-ULP identical");
+        let b42 = x1.try_fast_gguf_matmul(&w_4k).unwrap().to_bits().unwrap();
+        let b62 = x1.try_fast_gguf_matmul(&w_6k).unwrap().to_bits().unwrap();
+        let bwide = x1.try_fast_gguf_matmul(&w_wide).unwrap().to_bits().unwrap();
+        assert_eq!(b22, b42[..n], "{dt:?}: schedule (2,2) vs (4,2) must be 0-ULP identical");
+        assert_eq!(b22, b62[..n], "{dt:?}: schedule (2,2) vs (6,2) [n=6144] must be 0-ULP identical");
+        assert_eq!(b22, bwide[..n], "{dt:?}: schedule (2,2) vs (6,2) [n=65536] must be 0-ULP identical");
+        for (label, ww, wn) in [("(2,2)", &w, n), ("(4,2)", &w_4k, 4096), ("(6,2)", &w_6k, 6144)] {
+            let res = Array::from_slice(&rv_6k[..wn], &[1, 1, wn], Device::Gpu).unwrap().try_astype(dt).unwrap();
+            let fused = x1.try_fast_gguf_matmul_add(ww, &res).unwrap().to_bits().unwrap();
+            let unfused = x1.try_fast_gguf_matmul(ww).unwrap().try_binary(&res, rustymetal::BinaryOp::Add).unwrap().to_bits().unwrap();
+            assert_eq!(fused, unfused, "{dt:?}: qmv_add schedule {label} must be 0-ULP identical to unfused");
+        }
         let x16 = Array::from_slice(&xv_16k, &[1, 1, k16], Device::Gpu).unwrap().try_astype(dt).unwrap();
         let b16_22 = x16.try_fast_gguf_matmul(&w_16k_n64).unwrap().to_bits().unwrap();
         let b16_61 = x16.try_fast_gguf_matmul(&w_16k_n4096).unwrap().to_bits().unwrap();

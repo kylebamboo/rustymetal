@@ -159,7 +159,7 @@ pub(crate) fn is_moe_q40_decode(x: &Array, w: &Array) -> bool {
 }
 
 /// Static eligibility predicate for the 8-lanes-per-super-block Q4_K MoE decode kernels
-/// (`t1_moe_gguf_q4k_{qmv,act}_nr2_sg{2,4}_<dt>`, `msl/fast/moe_q4k_t1.metal`):
+/// (`t1_moe_gguf_q4k_qmv_nr{2,4}_sg2_<dt>`, `t1_moe_gguf_q4k_act_nr4_sg2_<dt>`, `msl/fast/moe_q4k_t1.metal`):
 /// `fmt == Q4K`, unbucketed (`rows < 32` and `!use_fast_bucketed_moe`), `K % 256 == 0`,
 /// non-OAI (`aux <= 1`), 16-byte-aligned contiguous activation rows (`vec<T, 4>` loads),
 /// and 16-byte-aligned `QS` byte offsets (`uint4` loads; super-block size is 144 B, `144 % 16 == 0`).
@@ -220,6 +220,20 @@ pub(crate) fn moe_q40_qmv_schedule(n: usize, dt: crate::Dtype) -> (String, usize
     }
 }
 
+/// Deterministic schedule rule for `t1_moe_gguf_q4k_qmv` (`msl/fast/moe_q4k_t1.metal`):
+/// `NR = 4, NSG = 2` (64 threads, 8 cols/TG) for `n >= 2048` (e.g. GLM-4.7-Flash `down_exps`
+/// `N = 2048`) to amortise `x[8]` loads/sums across 4 rows, and `NR = 2, NSG = 2` (64 threads,
+/// 4 cols/TG) for narrower outputs. Measured on M3 Ultra (`v050-perf-q4k-and-moe-q56k`); both
+/// compute 0-ULP identical per-SG `simd_sum`s.
+#[inline]
+pub(crate) fn moe_q4k_qmv_schedule(n: usize, dt: crate::Dtype) -> (String, usize, usize) {
+    if n >= 2048 {
+        (format!("t1_moe_gguf_q4k_qmv_nr4_sg2_{}", dt.name()), 8usize, 64usize)
+    } else {
+        (format!("t1_moe_gguf_q4k_qmv_nr2_sg2_{}", dt.name()), 4usize, 64usize)
+    }
+}
+
 /// Encode `Prim::FastGatherGgufMatmul(fmt)` decode rows (`rows < FAST_GATHER_BUCKET_MIN_ROWS`)
 /// with `t1_moe_gguf_q40_qmv` (interleaved Q4_0), `t1_moe_gguf_q4k_qmv` (coalesced Q4_K), or
 /// generic `t1_moe_gguf_qmv` (`0` SRAM, `0` TG barriers).
@@ -244,7 +258,7 @@ pub(super) fn try_encode_qmv(
     let (kname, cols, tg_threads) = if use_moe_q40_il(fmt, p, k, rows) {
         moe_q40_qmv_schedule(n, dt)
     } else if use_moe_q4k_il(fmt, p, k, rows, qs_off_bytes) {
-        (format!("t1_moe_gguf_q4k_qmv_nr2_sg2_{}", dt.name()), 4usize, 64usize)
+        moe_q4k_qmv_schedule(n, dt)
     } else {
         (format!("t1_moe_gguf_qmv_{}_{}", fmt.name(), dt.name()), 8usize, 128usize)
     };
@@ -354,7 +368,10 @@ pub(super) fn try_encode_act(
         return Ok(Some(1));
     }
     if use_moe_q4k_il(fmt, p, k, rows, g_off_bytes | u_off_bytes) {
-        let kname = format!("t1_moe_gguf_q4k_act_nr2_sg4_{}", dt.name());
+        // Measured on M3 Ultra (`v050-perf-q4k-and-moe-q56k`, GLM-4.7-Flash N=1536 K=2048 topk=4):
+        // `(4, 2)` (64 threads, 8 cols/TG) reuses `x[8]` across 8 gate+up rows with 0 register spills
+        // (+52.4% over `(2, 4)`, 429 vs 281 GB/s med).
+        let kname = format!("t1_moe_gguf_q4k_act_nr4_sg2_{}", dt.name());
         enc.set_pipeline(&*ctx.pipeline(&kname)?);
         enc.set_buffer(0, ins[0].buffer(), 0);
         for (slot, j) in [(1, 2), (2, 3), (3, 4), (4, 5)] {
@@ -363,7 +380,7 @@ pub(super) fn try_encode_act(
         enc.set_buffer(5, out.buffer(), 0);
         enc.set_bytes(6, &p.to_bytes());
         enc.set_buffer(7, ins[1].buffer(), 0);
-        enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(8), rows, 1), MTLSize::x(128));
+        enc.dispatch_threadgroups(MTLSize::new(n.div_ceil(8), rows, 1), MTLSize::x(64));
         return Ok(Some(1));
     }
     let kname = format!("t1_moe_gguf_qmv_act_{}_{}", fmt.name(), dt.name());
@@ -484,7 +501,7 @@ pub(super) fn encode_qmv_bias(
     let (kname, cols, tg_threads) = if use_moe_q40_il(fmt, p, k, rows) {
         moe_q40_qmv_schedule(n, dt)
     } else if use_moe_q4k_il(fmt, p, k, rows, qs_off_bytes) {
-        (format!("t1_moe_gguf_q4k_qmv_nr2_sg2_{}", dt.name()), 4usize, 64usize)
+        moe_q4k_qmv_schedule(n, dt)
     } else {
         (format!("t1_moe_gguf_qmv_{}_{}", fmt.name(), dt.name()), 8usize, 128usize)
     };
@@ -593,6 +610,24 @@ mod tests {
             assert_eq!(
                 super::moe_q40_qmv_schedule(2816, dt),
                 (format!("t1_moe_gguf_q40_qmv_nr2_sg4_{tag}"), 8, 128)
+            );
+        }
+    }
+
+    #[test]
+    fn moe_q4k_qmv_schedule_selects_nr4_sg2_at_n_ge_2048() {
+        for (dt, tag) in [(crate::Dtype::F32, "f32"), (crate::Dtype::F16, "f16"), (crate::Dtype::BF16, "bf16")] {
+            assert_eq!(
+                super::moe_q4k_qmv_schedule(2047, dt),
+                (format!("t1_moe_gguf_q4k_qmv_nr2_sg2_{tag}"), 4, 64)
+            );
+            assert_eq!(
+                super::moe_q4k_qmv_schedule(2048, dt),
+                (format!("t1_moe_gguf_q4k_qmv_nr4_sg2_{tag}"), 8, 64)
+            );
+            assert_eq!(
+                super::moe_q4k_qmv_schedule(4096, dt),
+                (format!("t1_moe_gguf_q4k_qmv_nr4_sg2_{tag}"), 8, 64)
             );
         }
     }

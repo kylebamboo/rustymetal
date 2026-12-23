@@ -96,19 +96,24 @@ fn il_x_ok(gp: &T1GgufParams) -> bool {
 }
 
 /// Rows per simdgroup and simdgroups per threadgroup of the `t1_gguf_q4k_{qmv,act}` kernels for an
-/// `n x k` weight (`act`: the fused gate/up kernel). Measured on an M3 Ultra over the Muse Glimmer 1.5 and
-/// Qwen3-8B decode shapes: more rows per lane amortise the activation loads and sums, which the plain
-/// matvec is bound by (its ALU, not the memory system, is the limit), until registers spill; the fused
-/// kernel already shares them between gate and up; narrow outputs keep enough threadgroups for 80 cores.
+/// `n x k` weight (`act`: the fused gate/up kernel). Measured on an M3 Ultra (80 GPU cores, paired
+/// cold-ring A/B in `v050-perf-q4k-and-moe-q56k` over Qwen3-8B and Muse Glimmer 1.5 decode shapes):
+/// - `act`: `(4, 2)` reuses `x[8]` across 8 gate+up rows with 0 spills (+36.2% over `(2, 2)` on
+///   Qwen3-8B `[24576, 4096]`, 583 vs 428 GB/s med).
+/// - `n < 4096`: `(2, 2)` keeps enough threadgroups for narrow outputs.
+/// - `k >= 16384`: `(6, 1)` for deep-K projections (e.g. Muse `down 6656x19968`).
+/// - `4096 <= n < 6144`: `(4, 2)` avoids `(6, 2)`'s 342-TG wave-quantization cliff on 80 cores
+///   (+20.1% on Qwen3-8B `down [4096, 12288]`, +11.9% on `o [4096, 4096]`).
+/// - `n >= 6144`: `(6, 2)` maximizes `x[8]` reuse (`qkv 6144x4096`, `lm_head 151936x4096` at 717 GB/s).
 fn q4k_schedule(n: usize, k: usize, act: bool) -> (usize, usize) {
     if act {
-        (2, 2)
-    } else if n >= 65536 {
-        (3, 4)
+        (4, 2)
     } else if n < 4096 {
         (2, 2)
     } else if k >= 16384 {
         (6, 1)
+    } else if n < 6144 {
+        (4, 2)
     } else {
         (6, 2)
     }
@@ -433,6 +438,21 @@ mod tests {
     use crate::{Array, Device, Dtype, GgufWeight};
     use kernels::MatmulParams;
     use reference::gguf::GgufFormat;
+
+    #[test]
+    fn q4k_schedule_locks_static_rules() {
+        assert_eq!(super::q4k_schedule(12288, 4096, true), (4, 2));
+        assert_eq!(super::q4k_schedule(1536, 2048, true), (4, 2));
+        assert_eq!(super::q4k_schedule(2048, 4096, false), (2, 2));
+        assert_eq!(super::q4k_schedule(4095, 4096, false), (2, 2));
+        assert_eq!(super::q4k_schedule(4096, 4096, false), (4, 2));
+        assert_eq!(super::q4k_schedule(4096, 12288, false), (4, 2));
+        assert_eq!(super::q4k_schedule(6143, 4096, false), (4, 2));
+        assert_eq!(super::q4k_schedule(6144, 4096, false), (6, 2));
+        assert_eq!(super::q4k_schedule(151936, 4096, false), (6, 2));
+        assert_eq!(super::q4k_schedule(4096, 16384, false), (6, 1));
+        assert_eq!(super::q4k_schedule(6656, 19968, false), (6, 1));
+    }
 
     #[test]
     fn fast_gguf_matmul_add_refuses_cpu_invalid_builder_and_autodiff_with_verbatim_strings() {

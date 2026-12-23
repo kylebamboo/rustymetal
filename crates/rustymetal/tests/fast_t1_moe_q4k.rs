@@ -6,6 +6,9 @@
 
 use rustymetal::alloc::{kernel_profile, set_kernel_profile};
 use rustymetal::{Array, Device, Dtype, GgufFormat, GgufWeight, MatmulImpl};
+use std::sync::Mutex;
+
+static PROFILE_LOCK: Mutex<()> = Mutex::new(());
 
 fn random_q4k(r: &mut reference::rng::Rng, n_blocks: usize) -> Vec<u8> {
     let mut raw = Vec::with_capacity(n_blocks * 144);
@@ -66,6 +69,7 @@ fn q4k_row_mg_sum(row_raw: &[u8], x: &[f32]) -> f32 {
 
 #[test]
 fn t1_moe_q4k_qmv_act_parity_bias_qnan_split_views_and_fallbacks() {
+    let _g = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rng = reference::rng::Rng::new(0x6404_040b);
 
     // (a) Parity vs T2 Exact across F32/F16/BF16, odd N, broadcast x_js=0, multi-token, SwiGLU & GeGLU.
@@ -229,4 +233,59 @@ fn t1_moe_q4k_qmv_act_parity_bias_qnan_split_views_and_fallbacks() {
     set_kernel_profile(false);
     assert_eq!(prof_count(&prof_other, "t1_moe_gguf_q4k_qmv"), 0, "bucketed must not use q4k_qmv");
     assert_eq!(prof_count(&prof_other, "t1_moe_gguf_q4k_act"), 0, "OAI/bucketed must not use q4k_act");
+}
+
+/// 0-ULP schedule invariance for `t1_moe_gguf_q4k_qmv` between `nr2_sg2` (`N < 2048`) and
+/// `nr4_sg2` (`N >= 2048`, including odd `N = 2051` partial tail, expert bias, and `e >= P.e` qNaN).
+#[test]
+fn t1_moe_q4k_qmv_nr4_sg2_schedule_zero_ulp_invariance_and_qnan() {
+    let _g = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rng = reference::rng::Rng::new(0x6404_2048);
+    let (e, n_small, n_large, k) = (3usize, 37usize, 2051usize, 512usize);
+    let nsb = k / 256;
+    let row_bytes = nsb * 144;
+    let raw_small = random_q4k(&mut rng, e * n_small * nsb);
+    let mut raw_large = random_q4k(&mut rng, e * n_large * nsb);
+    for exp in 0..e {
+        let src = &raw_small[exp * n_small * row_bytes..(exp + 1) * n_small * row_bytes];
+        let dst = &mut raw_large[exp * n_large * row_bytes..exp * n_large * row_bytes + n_small * row_bytes];
+        dst.copy_from_slice(src);
+    }
+    let w_small = GgufWeight::from_blocks(&raw_small, GgufFormat::Q4K, &[e, n_small, k], Device::Gpu).unwrap();
+    let w_large = GgufWeight::from_blocks(&raw_large, GgufFormat::Q4K, &[e, n_large, k], Device::Gpu).unwrap();
+
+    let xv: Vec<f32> = (0..2 * k).map(|_| rng.uniform(-1.5, 1.5)).collect();
+    let ok_idx = Array::from_indices(&[2u32, 0], &[1, 2], Device::Gpu).unwrap();
+    let bad_idx = Array::from_indices(&[1u32, e as u32], &[1, 2], Device::Gpu).unwrap();
+    let bv_small: Vec<f32> = (0..e * n_small).map(|_| rng.uniform(-0.3, 0.3)).collect();
+    let mut bv_large = vec![0.0f32; e * n_large];
+    for exp in 0..e {
+        bv_large[exp * n_large..exp * n_large + n_small].copy_from_slice(&bv_small[exp * n_small..(exp + 1) * n_small]);
+    }
+    let bias_small = Array::from_slice(&bv_small, &[e, n_small], Device::Gpu).unwrap();
+    let bias_large = Array::from_slice(&bv_large, &[e, n_large], Device::Gpu).unwrap();
+
+    for (dt, qnan_bits) in [(Dtype::F32, 0x7fc0_0000u32), (Dtype::F16, 0x7e00), (Dtype::BF16, 0x7fc0)] {
+        let x = Array::from_slice(&xv, &[1, 2, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+        let y_s = x.try_fast_gather_gguf_matmul(&ok_idx, &w_small).unwrap().to_bits().unwrap();
+        let y_l = x.try_fast_gather_gguf_matmul(&ok_idx, &w_large).unwrap().to_bits().unwrap();
+        let yb_s = x.try_fast_gather_gguf_matmul_bias(&ok_idx, &w_small, &bias_small).unwrap().to_bits().unwrap();
+        let yb_l = x.try_fast_gather_gguf_matmul_bias(&ok_idx, &w_large, &bias_large).unwrap().to_bits().unwrap();
+        for slot in 0..2 {
+            assert_eq!(
+                y_s[slot * n_small..(slot + 1) * n_small],
+                y_l[slot * n_large..slot * n_large + n_small],
+                "{dt:?} slot {slot}: nr2_sg2 vs nr4_sg2 must be 0-ULP identical"
+            );
+            assert_eq!(
+                yb_s[slot * n_small..(slot + 1) * n_small],
+                yb_l[slot * n_large..slot * n_large + n_small],
+                "{dt:?} slot {slot}: bias nr2_sg2 vs nr4_sg2 must be 0-ULP identical"
+            );
+        }
+        // `e >= P.e` canonical qNaN on odd-N `nr4_sg2` tail.
+        let y_bad = x.try_fast_gather_gguf_matmul(&bad_idx, &w_large).unwrap().to_bits().unwrap();
+        assert!(y_bad[..n_large].iter().all(|&b| b != qnan_bits), "{dt:?} nr4_sg2 row 0 must be finite");
+        assert!(y_bad[n_large..].iter().all(|&b| b == qnan_bits), "{dt:?} nr4_sg2 row 1 must be canonical qNaN");
+    }
 }

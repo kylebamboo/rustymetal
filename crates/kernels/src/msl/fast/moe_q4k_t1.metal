@@ -1,10 +1,11 @@
 // Tier T1 8-lanes-per-super-block Q4_K MoE GGUF QMV (`ExecMode::Fast`, unbucketed decode
 // `rows < 32`, `K % 256 == 0`, 16-byte-aligned contiguous activation rows, 16-byte-aligned QS,
 // `aux` in `{0, 1}`):
-//   - `t1_moe_gguf_q4k_qmv_nr2_sg2_<dt>`: gathered Q4_K expert matvec (`NR = 2, NSG = 2`, 64 threads,
-//     4 columns/TG; optional expert bias when `P.aux == 1`).
-//   - `t1_moe_gguf_q4k_act_nr2_sg4_<dt>`: fused `gate + up + SwiGLU (P.aux == 0) | GeGLU (P.aux == 1)`
-//     (`NR = 2, NSG = 4`, 128 threads, 8 columns/TG).
+//   - `t1_moe_gguf_q4k_qmv_nr{2,4}_sg2_<dt>`: gathered Q4_K expert matvec (`NR = 2, NSG = 2`,
+//     64 threads, 4 columns/TG for `N < 2048`; `NR = 4, NSG = 2`, 64 threads, 8 columns/TG for
+//     `N >= 2048`; optional expert bias when `P.aux == 1`).
+//   - `t1_moe_gguf_q4k_act_nr4_sg2_<dt>`: fused `gate + up + SwiGLU (P.aux == 0) | GeGLU (P.aux == 1)`
+//     (`NR = 4, NSG = 2`, 64 threads, 8 columns/TG).
 // Mirrors the pinned numerical sequence of `gguf_q4k_t1.metal` (`docs/fp-contract/fast_q4k.md`) for
 // 0-ULP dense-vs-MoE invariance on matching rows.
 
@@ -45,23 +46,25 @@ static inline float t1_q4k_row_dot(
     const uint4 q = *reinterpret_cast<device const uint4*>(blk + 4u + c * 8u + h * 4u);
     const uint4 hdr = *reinterpret_cast<device const uint4*>(blk);
     const half2 dd = as_type<half2>(hdr.x);
-    const uint s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
-    const uint sc_w = (c >= 2u) ? ((s2 & 0x0f0f0f0fu) | ((s0 & 0xc0c0c0c0u) >> 2u)) : (s0 & 0x3f3f3f3fu);
-    const uint mn_w = (c >= 2u) ? (((s2 >> 4u) & 0x0f0f0f0fu) | ((s1 & 0xc0c0c0c0u) >> 2u)) : (s1 & 0x3f3f3f3fu);
+    const uint s_base = (h != 0u) ? hdr.z : hdr.y;
+    const uint s2 = (h != 0u) ? (hdr.w >> 4u) : hdr.w;
+    const uint w = (c >= 2u) ? ((s2 & 0x0f0f0f0fu) | ((s_base & 0xc0c0c0c0u) >> 2u)) : (s_base & 0x3f3f3f3fu);
     const uint sc_sh = (c & 1u) << 4;
-    const float2 sc = float2(as_type<uchar2>(ushort(sc_w >> sc_sh)));
-    const float2 mn = float2(as_type<uchar2>(ushort(mn_w >> sc_sh)));
+    const float2 mine = float2(as_type<uchar2>(ushort(w >> sc_sh)));
+    const float2 other = simd_shuffle_xor(mine, 1u);
+    const float2 sc = (h == 0u) ? mine : other;
+    const float2 mn = (h == 0u) ? other : mine;
     const float dot_lo = (dot(x[0], float4(as_type<uchar4>(q.x & 0x0f0f0f0fu)))
                         + dot(x[1], float4(as_type<uchar4>(q.y & 0x0f0f0f0fu))))
                        + (dot(x[2], float4(as_type<uchar4>(q.z & 0x0f0f0f0fu)))
                         + dot(x[3], float4(as_type<uchar4>(q.w & 0x0f0f0f0fu))));
-    const float dot_hi = (dot(x[4], float4(as_type<uchar4>((q.x >> 4u) & 0x0f0f0f0fu)))
-                        + dot(x[5], float4(as_type<uchar4>((q.y >> 4u) & 0x0f0f0f0fu))))
-                       + (dot(x[6], float4(as_type<uchar4>((q.z >> 4u) & 0x0f0f0f0fu)))
-                        + dot(x[7], float4(as_type<uchar4>((q.w >> 4u) & 0x0f0f0f0fu))));
+    const float dot_hi = (dot(x[4], float4(as_type<uchar4>(q.x & 0xf0f0f0f0u)))
+                        + dot(x[5], float4(as_type<uchar4>(q.y & 0xf0f0f0f0u))))
+                       + (dot(x[6], float4(as_type<uchar4>(q.z & 0xf0f0f0f0u)))
+                        + dot(x[7], float4(as_type<uchar4>(q.w & 0xf0f0f0f0u))));
     const float d = float(dd.x);
     const float dmin = float(dd.y);
-    return d * (sc.x * dot_lo + sc.y * dot_hi)
+    return d * (sc.x * dot_lo + (sc.y * 0.0625f) * dot_hi)
          - dmin * (mn.x * x_sum_lo + mn.y * x_sum_hi);
 }
 
@@ -261,6 +264,10 @@ RX_T1_MOE_Q4K_QMV_INST(2, 2, f32, float)
 RX_T1_MOE_Q4K_QMV_INST(2, 2, f16, half)
 RX_T1_MOE_Q4K_QMV_INST(2, 2, bf16, bfloat)
 
-RX_T1_MOE_Q4K_ACT_INST(2, 4, f32, float)
-RX_T1_MOE_Q4K_ACT_INST(2, 4, f16, half)
-RX_T1_MOE_Q4K_ACT_INST(2, 4, bf16, bfloat)
+RX_T1_MOE_Q4K_QMV_INST(4, 2, f32, float)
+RX_T1_MOE_Q4K_QMV_INST(4, 2, f16, half)
+RX_T1_MOE_Q4K_QMV_INST(4, 2, bf16, bfloat)
+
+RX_T1_MOE_Q4K_ACT_INST(4, 2, f32, float)
+RX_T1_MOE_Q4K_ACT_INST(4, 2, f16, half)
+RX_T1_MOE_Q4K_ACT_INST(4, 2, bf16, bfloat)
