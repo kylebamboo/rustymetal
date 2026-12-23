@@ -360,6 +360,9 @@ impl Gguf {
             source_dir: None,
             max_position_embeddings: None,
             pooling_type: None,
+            w0_identity: None,
+            wsp_mutated: false,
+            wsp_patch_digest: None,
             checkpoint_every: 0,
         };
         Ok(model)

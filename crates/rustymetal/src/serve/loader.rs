@@ -329,6 +329,9 @@ pub(crate) fn load_model_bundle(
     // MTP blocks are only loaded when MTP can run (not with `--mtp 0` or a draft model).
     let skip_mtp = cfg.serve.mtp_draft_k == Some(0) || cfg.draft_path.is_some();
     let (tok, mut model) = load_one(path, cfg.device, cfg.f32_residual, skip_mtp)?;
+    if let Some(wp) = cfg.wsp_patch.as_deref() {
+        crate::wsp::apply_wsp_patch_file(&mut model, path, wp)?;
+    }
     model.attn_impl = cfg.attn_impl;
     model.matmul_impl = cfg.matmul_impl;
     model.exec_mode = cfg.exec_mode;
@@ -376,7 +379,7 @@ fn load_one(path: &Path, device: crate::Device, f32_residual: bool, skip_mtp: bo
 /// The entry's persistence config with `model_id` filled in when unset: persisted KV (slot files,
 /// the disk prompt cache) is only valid for the same weights, so the identity covers the model
 /// file and every startup adapter (with its scale); an in-memory model is identified by alias.
-fn persist_for(cfg: &ModelEntryConfig) -> super::PersistConfig {
+fn persist_for(cfg: &ModelEntryConfig, wsp_patch_digest: Option<[u8; 32]>) -> super::PersistConfig {
     let mut persist = cfg.serve.persist.clone();
     if persist.model_id.is_empty() {
         persist.model_id = match cfg.path.as_deref() {
@@ -390,6 +393,12 @@ fn persist_for(cfg: &ModelEntryConfig) -> super::PersistConfig {
             }
             None => format!("in-memory:{}", cfg.alias),
         };
+    }
+    if let Some(d) = wsp_patch_digest {
+        let tag = format!(";wsp={}", crate::sha256::format_hex(&d));
+        if !persist.model_id.contains(&tag) {
+            persist.model_id.push_str(&tag);
+        }
     }
     persist
 }
@@ -455,7 +464,7 @@ pub(crate) fn build_loaded_bundle(
     sched.metrics.set_enabled(metrics_enabled);
     sched.set_max_queue_depth(cfg.max_queue_depth);
     sched.set_wake_hook(wake_hook);
-    sched.set_persist(persist_for(cfg));
+    sched.set_persist(persist_for(cfg, model.wsp_patch_digest));
     sched.set_rewind_options(cfg.serve.effective_rewind_slots(), cfg.serve.effective_rewind_budget_mib());
     let model_dir = model
         .source_dir

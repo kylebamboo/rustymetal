@@ -50,6 +50,7 @@ adapter, attention & long-context KV options:
   --adapter DIR                    Attach a PEFT / Unsloth / rustymetal LoRA adapter directory
   --fuse-adapter DIR               Load a PEFT / Unsloth / rustymetal LoRA adapter and merge it into the dense float weights at load
                                    (each weight keeps its dtype; refuses quantised bases; not with --adapter or --mtp K > 0)
+  --wsp-patch PATH                 Apply a WSP edits.json (v2) or session.json (v1) overlay onto dense safetensors W0 at load
   --attn exact|flash               Attention kernel (default: exact; use flash above ~4k-8k tokens)
   --matmul exact|split-k           Dense matmul kernel (default: exact; split-k uses 256-elem segments)
   --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
@@ -94,6 +95,7 @@ pub struct GenerateArgs {
     pub seed: u64,
     pub adapter: Option<String>,
     pub fuse_adapter: Option<String>,
+    pub wsp_patch: Option<String>,
     pub kv: KvCacheConfig,
     pub attn: Option<rustymetal::AttnImpl>,
     pub matmul: rustymetal::MatmulImpl,
@@ -131,6 +133,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
     let mut seed = 0u64;
     let mut adapter: Option<String> = None;
     let mut fuse_adapter: Option<String> = None;
+    let mut wsp_patch: Option<String> = None;
     let mut kv = KvCacheConfig::default();
     let mut tq4_protect_explicit = false;
     let mut attn: Option<rustymetal::AttnImpl> = None;
@@ -219,6 +222,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
                 "--seed" => seed = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--adapter" => adapter = Some(value),
                 "--fuse-adapter" => fuse_adapter = Some(value),
+                "--wsp-patch" => wsp_patch = Some(value),
                 "--kv-window" => kv.window = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
                 "--kv-sinks" => kv.sinks = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
                 "--prefill-chunk" => kv.prefill_chunk = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
@@ -326,6 +330,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
         seed,
         adapter,
         fuse_adapter,
+        wsp_patch,
         kv,
         attn,
         matmul,

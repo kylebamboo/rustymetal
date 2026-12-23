@@ -14,7 +14,9 @@ mod verify_quant;
 use common::is_gguf_path;
 use rustymetal::finetune::export::{MIXED_HF_SAVE_CHECKPOINT_ERR, is_quantized_or_mixed_hf_dir};
 use rustymetal::wsp::miner::{LabeledContrastiveSpan, parse_contrastive_spans_jsonl};
-use rustymetal::wsp::validate_domain_buckets;
+use rustymetal::wsp::{
+    WSP_PATCH_SESSION_MUTEX_ERR, check_wsp_patch_model_path, validate_domain_buckets,
+};
 use rustymetal::{Device, Error, Result};
 use std::path::PathBuf;
 
@@ -60,6 +62,8 @@ edit options:
   --seed <u64>                      Deterministic seed recorded in edits.json (default: 0)
   --out <dir>                       Output directory for edits.json (default: .)
   --save-checkpoint <dir>           Export patched safetensors checkpoint directory
+  --session-state <file>            Resume/persist session.json v1 atomically on accept (mutually exclusive with --wsp-patch)
+  --wsp-patch <file>                Apply read-only edits.json v2 or session.json v1 overlay onto W0 (mutually exclusive with --session-state)
   --save-gguf <file>                Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)
   --copy-shards                     Copy untouched shards instead of symlinking them
   --low-mem                         Cap Metal buffer pool at 256 MiB
@@ -133,6 +137,8 @@ pub struct EditArgs {
     pub seed: u64,
     pub out_dir: PathBuf,
     pub save_checkpoint: Option<PathBuf>,
+    pub session_state: Option<PathBuf>,
+    pub wsp_patch: Option<PathBuf>,
     pub save_gguf: Option<PathBuf>,
     pub copy_shards: bool,
     pub low_mem: bool,
@@ -348,6 +354,8 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let mut seed: u64 = 0;
     let mut out_dir = PathBuf::from(".");
     let mut save_checkpoint: Option<PathBuf> = None;
+    let mut session_state: Option<PathBuf> = None;
+    let mut wsp_patch: Option<PathBuf> = None;
     let mut save_gguf: Option<PathBuf> = None;
     let mut copy_shards = false;
     let mut low_mem = false;
@@ -461,6 +469,12 @@ fn parse_edit(args: &[String]) -> EditArgs {
             "--save-checkpoint" => {
                 save_checkpoint = Some(PathBuf::from(next_val(&mut it, "--save-checkpoint")));
             }
+            "--session-state" => {
+                session_state = Some(PathBuf::from(next_val(&mut it, "--session-state")));
+            }
+            "--wsp-patch" => {
+                wsp_patch = Some(PathBuf::from(next_val(&mut it, "--wsp-patch")));
+            }
             "--save-gguf" => {
                 save_gguf = Some(PathBuf::from(next_val(&mut it, "--save-gguf")));
             }
@@ -474,6 +488,17 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let (Some(model), Some(contrastive_spans)) = (model, contrastive_spans) else {
         die_usage("edit requires --model and --contrastive-spans");
     };
+    if session_state.is_some() && wsp_patch.is_some() {
+        die_usage(WSP_PATCH_SESSION_MUTEX_ERR);
+    }
+    if wsp_patch.is_some()
+        && let Err(e) = check_wsp_patch_model_path(&model)
+    {
+        match e {
+            Error::Unsupported(msg) => die_usage(&msg),
+            other => die_usage(&other.to_string()),
+        }
+    }
     if save_gguf.is_some() && (save_checkpoint.is_some() || copy_shards) {
         die_usage("--save-gguf cannot be combined with --save-checkpoint or --copy-shards");
     }
@@ -519,6 +544,8 @@ fn parse_edit(args: &[String]) -> EditArgs {
         seed,
         out_dir,
         save_checkpoint,
+        session_state,
+        wsp_patch,
         save_gguf,
         copy_shards,
         low_mem,

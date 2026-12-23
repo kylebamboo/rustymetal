@@ -13,7 +13,8 @@ mod slots;
 
 pub use export::{
     DEFAULT_SHARD_BYTES, PatchOpts, PatchSource, PatchTensor, PatchedReport, save_checkpoint,
-    save_patched_safetensors, save_safetensors, save_safetensors_sharded,
+    save_patched_safetensors, save_patched_safetensors_with_metadata, save_safetensors,
+    save_safetensors_sharded,
 };
 pub(crate) use export::{
     precheck_merged_export, precheck_patched_export, read_patched_source_tensor_names,

@@ -80,6 +80,7 @@ pub struct WeightEditSession {
     /// pullback-space `g^2`-weighted MGS on Gemma 4 (`post_norm * layer_output_scale`) and
     /// Inkling 2 (`1 + tap_last`). `None` on identity linear-residual models.
     pullback_gains: Option<Vec<LayerPullbackGains>>,
+    model_was_mutated_at_start: bool,
 }
 
 impl WeightEditSession {
@@ -180,6 +181,7 @@ impl WeightEditSession {
             protected_ffn_basis: BTreeMap::new(),
             committed_basis: BTreeMap::new(),
             pullback_gains,
+            model_was_mutated_at_start: model.wsp_mutated,
         })
     }
 
@@ -448,6 +450,8 @@ impl WeightEditSession {
             }
         }
         self.applied_ops.push(op.clone());
+        model.wsp_mutated = true;
+        model.wsp_patch_digest = Some(report::canonical_ops_digest(&self.applied_ops));
         Ok(())
     }
 
@@ -638,6 +642,12 @@ impl WeightEditSession {
         for (key, col, _) in frame.unique_edited_added {
             self.unique_edited.remove(&(key, col));
         }
+        if self.applied_ops.is_empty() && !self.model_was_mutated_at_start {
+            model.wsp_mutated = false;
+            model.wsp_patch_digest = None;
+        } else if !self.applied_ops.is_empty() {
+            model.wsp_patch_digest = Some(report::canonical_ops_digest(&self.applied_ops));
+        }
         Ok(true)
     }
 
@@ -684,5 +694,31 @@ impl WeightEditSession {
     /// tensor names + column indices for downstream `verify-quant`.
     pub fn edits_json(&self) -> String {
         report::edits_json(self)
+    }
+
+    /// Canonical SHA-256 digest of the session's ordered `applied_ops`.
+    pub fn ops_digest(&self) -> [u8; 32] {
+        report::canonical_ops_digest(&self.applied_ops)
+    }
+
+    pub(crate) fn collinearity_floor(&self) -> f64 {
+        self.collinearity_floor
+    }
+
+    pub(crate) fn protected_ffn_basis_map(&self) -> &BTreeMap<usize, Vec<Vec<f64>>> {
+        &self.protected_ffn_basis
+    }
+
+    pub(crate) fn committed_basis_map(&self) -> &BTreeMap<(usize, TensorTarget), Vec<Vec<f64>>> {
+        &self.committed_basis
+    }
+
+    pub(crate) fn install_restored_bases(
+        &mut self,
+        protected: BTreeMap<usize, Vec<Vec<f64>>>,
+        committed: BTreeMap<(usize, TensorTarget), Vec<Vec<f64>>>,
+    ) {
+        self.protected_ffn_basis = protected;
+        self.committed_basis = committed;
     }
 }

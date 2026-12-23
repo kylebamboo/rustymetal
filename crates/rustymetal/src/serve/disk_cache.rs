@@ -382,4 +382,31 @@ mod tests {
         let mut r_p1 = RadixPrefixCache::new(1);
         assert_eq!(dc_p1.promote(&m, tq4_p1, None, &mut r_p1, &[1, 2, 3, 4, 5], 4, 0, 1), Some(4));
     }
+
+    #[test]
+    fn model_fingerprint_and_disk_cache_reject_wsp_patch_mismatch() {
+        let mut m = tiny_gqa_model_64();
+        let kv = KvCacheConfig::default();
+        let fp_base = model_fingerprint(&m, &kv, "m1").unwrap();
+        assert!(!fp_base.contains(";wsp="));
+        m.wsp_patch_digest = Some([0xabu8; 32]);
+        let fp_patched = model_fingerprint(&m, &kv, "m1").unwrap();
+        assert!(fp_patched.contains(&format!(";wsp={}", "ab".repeat(32))));
+        assert_ne!(fp_base, fp_patched);
+
+        let dir = crate::tmp_path::TmpPath::dir("rustymetal_wsp_disk", "iso");
+        let toks = vec![1u32, 2, 3, 4];
+        let mut c = m.new_cache_with(kv).unwrap();
+        let _ = m.forward(&toks, &mut c, true).unwrap();
+        crate::eval(&c.arrays()).unwrap();
+        let pfx = c.export_shared_prefix().unwrap();
+        {
+            let mut dc_base = DiskPromptCache::open(dir.as_ref(), 0, 2, fp_base.clone()).unwrap();
+            dc_base.drain_spills(&m, kv, vec![(toks.clone(), pfx, None)]);
+        }
+        let dc_base = DiskPromptCache::open(dir.as_ref(), 0, 2, fp_base).unwrap();
+        assert_eq!(dc_base.index.len(), 1);
+        let dc_patched = DiskPromptCache::open(dir.as_ref(), 0, 2, fp_patched).unwrap();
+        assert_eq!(dc_patched.index.len(), 0, "patched model must ignore unpatched W0 .rmxkv");
+    }
 }

@@ -187,6 +187,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--min-p" => "sampling_defaults.min_p",
         "--presence-penalty" | "--pres-penalty" => "sampling_defaults.presence_penalty",
         "--lora" | "--adapter" | "--lora-scaled" => "lora",
+        "--wsp-patch" => "wsp_patch",
         _ => return None,
     })
 }
@@ -288,6 +289,9 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_str(obj, "draft_model")? {
         entry.draft_path = Some(PathBuf::from(v));
+    }
+    if let Some(v) = opt_str(obj, "wsp_patch")? {
+        entry.wsp_patch = Some(PathBuf::from(v));
     }
     if let Some(mm) = obj.get("mmproj").filter(|v| !v.is_null()) {
         if let Some(s) = mm.as_str() {

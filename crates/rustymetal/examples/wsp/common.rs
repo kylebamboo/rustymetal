@@ -1,7 +1,9 @@
 //! Shared loader, vocab/layer helpers, T0 KL/NLL evaluation, and output export for `rustymetal wsp`.
 
 use super::TargetKind;
-use rustymetal::finetune::export::{is_inkling2_hf_config, save_patched_safetensors};
+use rustymetal::finetune::export::{
+    is_inkling2_hf_config, save_patched_safetensors_with_metadata,
+};
 use rustymetal::finetune::PatchOpts;
 use rustymetal::gguf::Gguf;
 use rustymetal::json::{self, Json};
@@ -410,11 +412,18 @@ pub fn export_edited_outputs(
     if let Some(ckpt_dir) = save_checkpoint {
         let patches =
             rustymetal::wsp::report::collect_patched_tensors(model, base_model, session)?;
-        save_patched_safetensors(
+        let digest_hex = rustymetal::sha256::format_hex(&session.ops_digest());
+        let extra: Vec<(&str, &str)> = if session.edit_count() > 0 {
+            vec![(rustymetal::wsp::WSP_EXPORT_METADATA_KEY, digest_hex.as_str())]
+        } else {
+            Vec::new()
+        };
+        save_patched_safetensors_with_metadata(
             base_model,
             ckpt_dir,
             &patches,
             &PatchOpts { copy_shards },
+            &extra,
         )?;
         println!("checkpoint: {}", ckpt_dir.display());
     }

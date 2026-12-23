@@ -1,4 +1,6 @@
+import json
 import math
+from pathlib import Path
 import sys
 import rustymetal as rx
 
@@ -18,6 +20,7 @@ def forward_bits(model: rx.LlamaModel, toks: list[int]) -> list[int]:
 def main() -> None:
     dense_dir = sys.argv[1]
     g4_dir = sys.argv[2]
+    state_dir = Path(sys.argv[3])
     prompt = [1, 4, 7]
 
     assert rx.WspSession is rx.WeightEditSession
@@ -161,6 +164,75 @@ def main() -> None:
 
     assert forward_bits(g4, prompt) == g4_base
     g4.close()
+
+    # 3. Slice 1 Python save_state / WeightEditSession.load_state round-trip & refusals.
+    py_state = state_dir / "py_session.json"
+    m1 = rx.LlamaModel.load_safetensors(dense_dir, rx.Device.GPU)
+    m1_base = forward_bits(m1, prompt)
+    with rx.WeightEditSession(m1, max_forwards=4) as s1:
+        d_res = [1.0 if i % 2 == 0 else -0.5 for i in range(m1.hidden_size)]
+        s1.snapshot()
+        s1.seed_protected_direction(0, rx.WspTarget.DENSE_MLP, d_res)
+        s1.apply_project_columns(0, rx.WspTarget.DENSE_MLP, [0, 3], d_res, alpha=1.0)
+        try:
+            s1.save_state(py_state)
+            raise AssertionError("expected save_state refusal while snapshot open")
+        except rx.RustyMetalError as exc:
+            assert exc.status == 1 and "uncommitted snapshot" in exc.message
+        s1.commit()
+        m1_edited = forward_bits(m1, prompt)
+        assert m1_edited != m1_base
+        s1.save_state(py_state)
+    m1.close()
+
+    m2 = rx.LlamaModel.load_safetensors(dense_dir, rx.Device.GPU)
+    stale = m2.new_cache()
+    with rx.WeightEditSession.load_state(m2, py_state, max_forwards=4) as s2:
+        assert s2.forwards_remaining == 4
+        try:
+            m2.forward(prompt, stale, last_only=True)
+            raise AssertionError("expected stale KV cache after load_state")
+        except rx.RustyMetalError as exc:
+            assert exc.status == 1 and "stale KV cache" in exc.message
+        stale.close()
+        assert forward_bits(m2, prompt) == m1_edited
+        try:
+            s2.seed_protected_direction(0, rx.WspTarget.DENSE_MLP, d_res)
+            raise AssertionError("expected collinearity refusal on restored protected basis")
+        except rx.RustyMetalError as exc:
+            assert exc.status == 1 and "collinear with protected basis" in exc.message
+
+    # Double load onto dirty model refused.
+    try:
+        rx.WeightEditSession.load_state(m2, py_state, max_forwards=4)
+        raise AssertionError("expected dirty model refusal on second load_state")
+    except rx.RustyMetalError as exc:
+        assert exc.status == 1 and "already-edited model" in exc.message
+    m2.close()
+
+    # Mid-replay failure rolls back 0-ULP.
+    bad_doc = json.loads(py_state.read_text(encoding="utf-8"))
+    bad_doc["ops"].append(
+        {
+            "op_kind": "scale_columns",
+            "layer": 0,
+            "target_kind": "dense_mlp",
+            "safetensors_tensor_name": "model.layers.0.mlp.down_proj.weight",
+            "gguf_tensor_name": "blk.0.ffn_down.weight",
+            "cols": [9999],
+            "scale_bits": 1056964608,
+        }
+    )
+    bad_state = state_dir / "py_bad_replay.json"
+    bad_state.write_text(json.dumps(bad_doc), encoding="utf-8")
+    m3 = rx.LlamaModel.load_safetensors(dense_dir, rx.Device.GPU)
+    try:
+        rx.WeightEditSession.load_state(m3, bad_state, max_forwards=4)
+        raise AssertionError("expected mid-replay error")
+    except rx.RustyMetalError as exc:
+        assert exc.status == 1
+    assert forward_bits(m3, prompt) == m1_base
+    m3.close()
 
 
 if __name__ == "__main__":

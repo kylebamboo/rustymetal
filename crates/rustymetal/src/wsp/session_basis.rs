@@ -193,7 +193,7 @@ impl WeightEditSession {
         Ok(())
     }
 
-    fn pullback_gain(&self, layer: usize, target: TensorTarget) -> Option<&[f64]> {
+    pub(crate) fn pullback_gain(&self, layer: usize, target: TensorTarget) -> Option<&[f64]> {
         let gains = self.pullback_gains.as_ref()?.get(layer)?;
         match target {
             TensorTarget::AttnOut => gains.attn.as_deref(),

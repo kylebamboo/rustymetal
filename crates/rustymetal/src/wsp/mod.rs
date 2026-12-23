@@ -5,9 +5,11 @@
 //! All T0 host `f64` primitives use plain IEEE-754 `+ - * /` and owned
 //! `reference::ops::sqrt_f64` / `reference::rope::{exp_f64, ln_f64}` (zero platform libm, zero FMA).
 
+pub mod atomic_io;
 mod detach;
 pub mod gguf_export;
 pub mod guards;
+pub mod identity;
 pub mod locate;
 mod locate_ext;
 mod locate_multi;
@@ -15,10 +17,27 @@ pub mod loop_detect;
 pub mod miner;
 pub mod mutate;
 pub mod ops;
+pub mod patch;
 pub mod report;
 mod report_replay;
 pub mod session;
+pub mod state;
 pub mod verify_quant;
+
+pub use atomic_io::{
+    MAX_WSP_JSON_BYTES, check_write_destination, read_bounded_file, read_bounded_utf8,
+    write_atomic_file,
+};
+pub use identity::{W0Identity, WSP_EXPORT_METADATA_KEY};
+pub use patch::{
+    WSP_PATCH_SAVE_MERGED_ERR, WSP_PATCH_SESSION_MUTEX_ERR, WSP_PATCH_UNSUPPORTED_MODEL_ERR,
+    WspPatchReport, apply_wsp_patch_file, apply_wsp_patch_str, check_wsp_patch_model_path,
+};
+pub use report::canonical_ops_digest;
+pub use state::{
+    DIRTY_MODEL_LOAD_ERR, MISSING_W0_IDENTITY_ERR, ParsedSessionState, SESSION_JSON_FORMAT,
+    SESSION_SCHEMA_VERSION,
+};
 
 pub use gguf_export::{CowGgufExportSummary, save_patched_gguf_cow};
 pub use guards::{

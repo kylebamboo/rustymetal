@@ -95,6 +95,8 @@ fn c11_and_python_wsp_session_abi_and_zero_grad_exports() {
     let syms = String::from_utf8_lossy(&nm.stdout);
     let mut saw_seed = false;
     let mut saw_scale_scalar = false;
+    let mut saw_save_state = false;
+    let mut saw_load_state = false;
     for line in syms.lines() {
         if let Some(sym) = line.split_whitespace().last() {
             let trimmed = sym.trim_start_matches('_');
@@ -102,6 +104,10 @@ fn c11_and_python_wsp_session_abi_and_zero_grad_exports() {
                 saw_seed = true;
             } else if trimmed == "rx_wsp_scale_expert_scalar" {
                 saw_scale_scalar = true;
+            } else if trimmed == "rx_wsp_session_save_state" {
+                saw_save_state = true;
+            } else if trimmed == "rx_wsp_session_load_state" {
+                saw_load_state = true;
             }
             if trimmed.starts_with("rx_") {
                 for banned in ["grad", "backward", "vjp", "optim", "adam"] {
@@ -115,11 +121,20 @@ fn c11_and_python_wsp_session_abi_and_zero_grad_exports() {
     }
     assert!(saw_seed, "missing exported symbol rx_wsp_seed_protected_direction");
     assert!(saw_scale_scalar, "missing exported symbol rx_wsp_scale_expert_scalar");
+    assert!(saw_save_state, "missing exported symbol rx_wsp_session_save_state");
+    assert!(saw_load_state, "missing exported symbol rx_wsp_session_load_state");
 
     // 2. Compile and run strict C11 (-Wall -Wextra -Werror) consumer on Dense + BF16 Gemma 4.
+    let state_dir = work.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
     let c_src = manifest_dir.join("tests/c/wsp_session.c");
     let c_bin = compile_c(&manifest_dir, dylib_dir, &c_src, &work.join("wsp_session"));
-    let c_run = Command::new(&c_bin).arg(&model_dir).arg(&g4_dir).output().unwrap();
+    let c_run = Command::new(&c_bin)
+        .arg(&model_dir)
+        .arg(&g4_dir)
+        .arg(&state_dir)
+        .output()
+        .unwrap();
     assert!(
         c_run.status.success(),
         "C11 wsp_session failed:\nstdout:\n{}\nstderr:\n{}",
@@ -133,6 +148,7 @@ fn c11_and_python_wsp_session_abi_and_zero_grad_exports() {
         .arg(manifest_dir.join("tests/py/wsp_session.py"))
         .arg(&model_dir)
         .arg(&g4_dir)
+        .arg(&state_dir)
         .env("PYTHONPATH", manifest_dir.join("python"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("RUSTYMETAL_CAPI_LIB", &dylib)

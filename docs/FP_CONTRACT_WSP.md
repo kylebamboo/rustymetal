@@ -721,3 +721,62 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
 6. **Fail-Closed Gates in `check_wsp_supported` & `resolve_column_target`:** Explicitly refuses
    `SparseMoe.sigmoid_pre_input == true`, non-zero `Linear::Dense.bias`, `AddRank1` on non-identity
    pullback models, and un-audited weight-aliased/shared-KV/PLE architectures.
+
+## 11. Session Persistence (`session.json` v1), Deterministic `W0Identity` & `--wsp-patch`
+
+### 11.1 Header-Only `W0Identity` (`wsp::identity`, `nn::LlamaModel`, `finetune::export::patched`)
+
+- `LlamaModel::load` populates `w0_identity: Option<W0Identity>` for dense `F32`/`F16`/`BF16`
+  safetensors directories and Inkling 2 HF safetensors directories (`is_inkling2_hf_config` +
+  `model.inkling2.is_some()`), leaving `None` for synthetic/in-memory and GGUF models. Process-local
+  `NodeIds` remain in `ModelFingerprint` for in-process safety.
+- `W0Identity` computes a path-independent, zero-mmap SHA-256 over:
+  1. Domain separator `"rustymetal-w0-id-v1\0"`
+  2. Structural tuple `(num_layers, hidden_size, vocab_size, is_gemma4, decoder_prefix)`
+  3. Bounded `config.json` bytes (`<= 16 MiB`, symlinks allowed on read with `is_file()`)
+  4. Sorted `(tensor_name, dtype, shape, byte_len, shard_name)` from `model.safetensors.index.json`
+     (`<= 64 MiB`, `bad_weight_map_shard_name` enforced) and shard headers (`<= 100 MiB` via
+     `File::read_exact`, zero mmap)
+  5. Per-shard canonical sorted `(__metadata__ entries, shard_file_len)`.
+- **Export collision guard:** WSP safetensors checkpoint exports (`wsp edit --save-checkpoint`,
+  `wsp auto-deloop --save-checkpoint`, `wsp apply-edits`) stamp
+  `__metadata__["rustymetal.wsp_patch_sha256"] = "<64-hex>"` (the canonical SHA-256 digest of the
+  applied `ops[]` log) into modified shard headers so an exported patched checkpoint never collides
+  with `W0`'s `w0_sha256`.
+
+### 11.2 `session.json` (`schema_version: 1`) 0-ULP Bit Semantics & Atomic I/O (`wsp::state`, `wsp::atomic_io`)
+
+- Every `f64` value (`collinearity_floor_f64_bits_hex`, `protected_ffn_basis`, `committed_basis`)
+  is encoded as a 16-character lowercase hex string (`{:016x}`) of `f64::to_bits()`, preserving
+  `-0.0` and subnormals **0-ULP** without decimal rounding or JSON integer precision loss.
+- `ops[]` uses the existing `edits.json` `schema_version: 2` exact `f32::to_bits()` (`u32`) format.
+- **Load validation (zero re-MGS):**
+  - Verifies `is_file()` + bounded `take(256 MiB + 1)`, `schema_version == 1`, exact `W0Identity`
+    match (zero math on mismatch), finite `collinearity_floor` in `(0.0, 1.0]`, and `committed_keys`
+    absent (`[]`) or valid array.
+  - Rejects non-16-hex, uppercase hex, non-finite bits, dimension mismatches, basis counts
+    `> min(hidden_size, 1024)`, and non-orthonormal vectors (`|norm - 1.0| > 1e-9` or
+    `|dot(v_i, v_j)| > 1e-9` under the model's exact MGS inner product: Euclidean for
+    `protected_ffn_basis` and linear-residual `committed_basis`, `g^2`-weighted pullback inner
+    product for Gemma 4 / Inkling 2 `committed_basis`).
+  - Replays `ops[]` inside a `snapshot()` frame (0-ULP LIFO rollback to `W0` on any replay error),
+    then installs exact `f64::from_bits` basis maps in `BTreeMap` order without re-running MGS.
+  - Multi-round sessions split across `--session-state` are **0-ULP** (`to_bits()`) identical to
+    contiguous in-process multi-round sessions.
+- **Atomic writes (`wsp/atomic_io.rs`):** Refuses symlink/non-regular targets and active-input-file
+  aliases; stages `.rxwsp-<tag>-<rand16>-<pid>-<seq>.tmp` with `O_NOFOLLOW | create_new` (`0o600`),
+  RAII unlink guard, `flush()`, `sync_all()`, `(dev, ino)` `still_ours` verification, `rename()`,
+  and parent directory `fsync` (with non-fatal stderr warning on `EPERM | EACCES | EINVAL | ENOTSUP`).
+  Persists only after guard accept and `open_snapshots() == 0`; guard reject or error leaves prior
+  `session.json` bytes untouched.
+
+### 11.3 `--wsp-patch` In-Memory Overlay & KV-Cache Fingerprint (`wsp::patch`, `serve::slot_store`)
+
+- Auto-detects `edits.json` (`schema_version: 2`) vs `session.json` (`schema_version: 1`), replays
+  `ops[]` once onto `W0` in memory via `copy_into_b{16,32}` (dirtying only `MAP_PRIVATE` COW pages;
+  scoped detach on Inkling 2; zero shard clones; zero normal-forward overhead; installs no MGS
+  basis), and records `wsp_mutated = true` and `wsp_patch_digest = Some(sha256(canonical_ops))` on
+  `LlamaModel` when `!ops.is_empty()`.
+- `serve` folds `;wsp=<64-hex>` into both `serve::slot_store::model_fingerprint` and
+  `serve::loader::persist_for` (and single-model `model_id`) before warmup and
+  `DiskPromptCache::open`, preventing stale unpatched `W0` `.rmxkv` cache hits.

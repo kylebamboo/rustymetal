@@ -163,6 +163,7 @@ adapter rank, targets & PEFT options:
 standalone merge & export (dense bf16/f16/f32 base directories only):
   --save-merged DIR                Merge W + (B @ A) * scale after training and export standalone HF checkpoint
   --merged-dtype bf16|f16|f32      Convert dense decoder weights during --save-merged (default: keep base dtype)
+  --wsp-patch FILE                 Apply a WSP edits.json (v2) or session.json (v1) overlay onto dense safetensors W0 before LoRA (refuses --save-merged)
   -h, --help                       Print this help and exit
 
 examples:
@@ -253,6 +254,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut linear_attn, mut targets_spec, mut layers_spec) = (false, None::<String>, None::<String>);
     let (mut train_norms, mut train_lm_head, mut extra_saved) = (false, false, Vec::<String>::new());
     let (mut peft_experts, mut save_merged, mut merged_dtype) = (false, None::<String>, None);
+    let mut wsp_patch: Option<String> = None;
     let (mut use_ia3, mut ia3_ffn_spec, mut low_mem) = (false, None::<Vec<String>>, false);
     let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
     let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
@@ -308,6 +310,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--peft-experts" => peft_experts = true,
             "--save-merged" => save_merged = Some(val("a directory")),
             "--merged-dtype" => merged_dtype = Some(parse_merge_dtype(&val("bf16, f16, or f32"))?),
+            "--wsp-patch" => wsp_patch = Some(val("a WSP edits.json or session.json path")),
             "--steps" => steps_opt = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--lr" => lr_opt = Some(num(val("a number")) as f32),
             "--lr-schedule" => sched_kind_opt = Some(val("constant, cosine, or linear").parse()?),
@@ -402,7 +405,17 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     }
     cfg.base_model_name_or_path = Some(model_path.clone());
     let device = if cpu { Device::Cpu } else { Device::Gpu };
+    if wsp_patch.is_some() && save_merged.is_some() {
+        eprintln!("error: {}", rustymetal::wsp::WSP_PATCH_SAVE_MERGED_ERR);
+        std::process::exit(2);
+    }
     let path = Path::new(&model_path);
+    if wsp_patch.is_some()
+        && let Err(Error::Unsupported(msg)) = rustymetal::wsp::check_wsp_patch_model_path(path)
+    {
+        eprintln!("error: {msg}");
+        std::process::exit(2);
+    }
     let facts = if cpu { rustymetal::preflight::probe_cpu() } else { rustymetal::preflight::probe() };
     let need_a = rustymetal::preflight::Need {
         base_weight_bytes: rustymetal::preflight::estimate_weight_bytes(path)?
@@ -423,6 +436,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     } else {
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
+    if let Some(ref wp) = wsp_patch {
+        rustymetal::wsp::apply_wsp_patch_file(&mut model, path, Path::new(wp))?;
+    }
     if save_merged.is_some() {
         if !path.is_dir() {
             return Err(Error::Unsupported("--save-merged requires a dense safetensors model directory (not a .gguf file)".into()));

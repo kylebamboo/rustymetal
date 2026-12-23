@@ -47,6 +47,7 @@ adapter, attention & KV cache options:
   --control-vector FILE            Add a llama.cpp GGUF control vector (repeatable)
   --control-vector-scaled FILE:S   Add a control vector scaled by S
   --control-vector-layer-range A B Apply control vectors to layers A..=B only (needs --control-vector*)
+  --wsp-patch FILE                 Apply a WSP edits.json (v2) or session.json (v1) overlay onto dense safetensors W0 at load
   --attn exact|flash               Attention kernel (default: exact; use flash for long context)
   --matmul exact|split-k           Dense matmul schedule (default: exact)
   --kv-dtype default|bf16|f16|f32  KV cache store dtype (default: bf16 on f32/GGUF models)

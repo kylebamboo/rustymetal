@@ -303,10 +303,15 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
     let live_patches = collect_patched_tensors(&m_live, &clean_src, &s_live).unwrap();
     let touched_names: std::collections::HashSet<&str> =
         live_patches.iter().map(|p| p.name.as_str()).collect();
+    let want_patch_digest = rustymetal::sha256::format_hex(&s_live.ops_digest());
     for shard in ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"] {
         let st_base = SafeTensors::open(clean_src.join(shard), Device::Cpu).unwrap();
         let st_rep = SafeTensors::open(replay_out.join(shard), Device::Cpu).unwrap();
-        assert_eq!(st_base.metadata(), st_rep.metadata());
+        let mut want_meta = st_base.metadata().to_vec();
+        if st_base.names().any(|n| touched_names.contains(n)) {
+            want_meta.push((rustymetal::wsp::WSP_EXPORT_METADATA_KEY.into(), want_patch_digest.clone()));
+        }
+        assert_eq!(st_rep.metadata(), want_meta.as_slice());
         let base_names: Vec<&str> = st_base.names().collect();
         let rep_names: Vec<&str> = st_rep.names().collect();
         assert_eq!(base_names, rep_names, "shard {shard} tensor order changed");
@@ -557,7 +562,7 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
 
 #[test]
 fn gemma4_scalar_export_narrows_bf16_and_f16_gpu_cpu_no_mmap_0_ulp() {
-    use rustymetal::finetune::{PatchOpts, save_patched_safetensors};
+    use rustymetal::finetune::PatchOpts;
     let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let work = TmpPath::dir("wsp-bf16-f16-scalar-export", "work");
@@ -632,9 +637,11 @@ fn gemma4_scalar_export_narrows_bf16_and_f16_gpu_cpu_no_mmap_0_ulp() {
             assert_eq!(g4_l0_scale(&m_rep).to_bits().unwrap(), post_f32_bits);
 
             let out_dir = work.join(format!("{tag}_{mode_name}"));
-            let rep =
-                save_patched_safetensors(&src_dir, &out_dir, &patches, &PatchOpts::default())
-                    .unwrap();
+            let dh = rustymetal::sha256::format_hex(&s_rep.ops_digest());
+            let rep = rustymetal::finetune::save_patched_safetensors_with_metadata(
+                &src_dir, &out_dir, &patches, &PatchOpts::default(),
+                &[(rustymetal::wsp::WSP_EXPORT_METADATA_KEY, dh.as_str())],
+            ).unwrap();
             if indexed {
                 assert_eq!((rep.shards_rewritten, rep.shards_linked), (1, 1));
                 let s2 = out_dir.join("model-00002-of-00002.safetensors");

@@ -12,6 +12,7 @@ from ctypes import (
     POINTER,
     byref,
     c_char,
+    c_char_p,
     c_double,
     c_float,
     c_int32,
@@ -22,6 +23,7 @@ from ctypes import (
 )
 from enum import IntEnum
 import json
+import os
 from typing import Any, Callable, Sequence
 
 
@@ -78,6 +80,8 @@ def configure_wsp_signatures(lib: ctypes.CDLL) -> None:
         ("rx_wsp_edit_opts_default", [c_void_p, c_size_t], c_int32),
         ("rx_wsp_session_new", [c_uint64, c_uint64, u64_p], c_int32),
         ("rx_wsp_session_free", [c_uint64], c_int32),
+        ("rx_wsp_session_save_state", [c_uint64, c_char_p], c_int32),
+        ("rx_wsp_session_load_state", [c_uint64, c_uint64, c_char_p, u64_p], c_int32),
         ("rx_wsp_forwards_remaining", [c_uint64, u64_p], c_int32),
         ("rx_wsp_snapshot", [c_uint64], c_int32),
         ("rx_wsp_rollback", [c_uint64], c_int32),
@@ -503,6 +507,35 @@ class WeightEditSession:
         self._check(
             self._lib_fn().rx_wsp_scale_expert_scalar(self._handle, lyr, exp, float(scale))
         )
+
+    def save_state(self, path: str | os.PathLike[str]) -> None:
+        raw_path = os.fsencode(path)
+        self._check(self._lib_fn().rx_wsp_session_save_state(self._handle, raw_path))
+
+    @classmethod
+    def load_state(
+        cls,
+        model: Any,
+        path: str | os.PathLike[str],
+        max_forwards: int = 25,
+        *,
+        _lib_fn: Callable[[], ctypes.CDLL] | None = None,
+        _check_fn: Callable[[int], None] | None = None,
+    ) -> WeightEditSession:
+        if _lib_fn is None or _check_fn is None:
+            from . import _check, _lib
+
+            _lib_fn = _lib
+            _check_fn = _check
+        mf = _nonneg(max_forwards, "max_forwards")
+        raw_path = os.fsencode(path)
+        out = c_uint64(0)
+        _check_fn(_lib_fn().rx_wsp_session_load_state(model._handle, mf, raw_path, byref(out)))
+        inst = cls.__new__(cls)
+        inst._lib_fn = _lib_fn
+        inst._check = _check_fn
+        inst._handle = int(out.value)
+        return inst
 
 
 WspSession = WeightEditSession

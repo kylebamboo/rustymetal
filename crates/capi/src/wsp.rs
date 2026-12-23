@@ -123,6 +123,7 @@ pub extern "C" fn rx_wsp_session_free(handle: u64) -> i32 {
                 }
             }
         }
+        model_slot.wsp_dirty.store(model.wsp_mutated(), Ordering::SeqCst);
         model_slot.epoch.fetch_add(1, Ordering::SeqCst);
         drop(model);
         if was_poisoned && rolled_any && rb_err.is_none() {
@@ -186,6 +187,7 @@ pub extern "C" fn rx_wsp_rollback(handle: u64) -> i32 {
             ));
         }
         if rolled {
+            model_slot.wsp_dirty.store(model.wsp_mutated(), Ordering::SeqCst);
             let next_epoch = model_slot.epoch.fetch_add(1, Ordering::SeqCst) + 1;
             slot.expected_epoch = next_epoch;
         }
