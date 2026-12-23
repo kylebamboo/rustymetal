@@ -6,8 +6,8 @@ use super::tensor_load::TensorLoader;
 use super::{ArrayValue, Gguf, Value};
 use crate::deepseek2::MlaQueryProj;
 use crate::glm5::model::{
-    Glm5Config, Glm5DsaBlock, Glm5DsaIndexer, Glm5Extra, Glm5KdaBlock, Glm5Layer, Glm5LayerKind,
-    Glm5MhcWeights, Glm5Mixer, KdaQkv,
+    Glm5Config, Glm5DsaBlock, Glm5DsaIndexer, Glm5Extra, Glm5IdxNorm, Glm5KdaBlock, Glm5Layer,
+    Glm5LayerKind, Glm5MhcWeights, Glm5Mixer, KdaQkv,
 };
 use crate::glm5::{
     GLM5_DEFAULT_INDEX_KPOOL, Glm5MtpBlock, Glm5MtpHead, Glm5MtpHnorm, MHC_DEFAULT_SINKHORN_ITERS,
@@ -55,6 +55,7 @@ fn is_known_glm5_tensor(gguf: &str, layers: usize, mtp_layers: usize) -> bool {
             | "indexer_q.weight"
             | "indexer_k.weight"
             | "indexer_k_norm.weight"
+            | "indexer_k_norm.bias"
             | "indexer_weights.weight"
             | "kda_qkv.weight"
             | "ssm_in.weight"
@@ -100,6 +101,22 @@ impl Gguf {
         }
     }
 
+    fn f32_key(&self, key: &str) -> Result<Option<f32>> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(v) => {
+                let Some(f) = v.as_f64() else {
+                    return Err(md_err(format!("{key} must be a float, got {}", v.type_name())));
+                };
+                let f = f as f32;
+                if !f.is_finite() {
+                    return Err(md_err(format!("{key} must be finite, got {f}")));
+                }
+                Ok(Some(f))
+            }
+        }
+    }
+
     fn parse_glm5_layer_types(&self, name: &str, num_layers: usize) -> Result<Vec<Glm5LayerKind>> {
         let key = format!("{name}.layer_types");
         if let Some(v) = self.get(&key) {
@@ -137,22 +154,53 @@ impl Gguf {
 
     fn parse_glm5_share_groups(&self, name: &str, num_layers: usize) -> Result<Vec<Option<usize>>> {
         let key = format!("{name}.attention.index_share_groups");
-        let Some(v) = self.get(&key) else {
+        if let Some(v) = self.get(&key) {
+            let Some(arr) = v.as_array() else {
+                return Err(md_err(format!("{key} must be an array")));
+            };
+            let groups: Vec<Option<usize>> = match arr {
+                ArrayValue::I32(is) => is.iter().map(|&g| usize::try_from(g).ok()).collect(),
+                ArrayValue::U32(us) => us.iter().map(|&g| (g != u32::MAX).then_some(g as usize)).collect(),
+                _ => return Err(md_err(format!("{key} must be an i32 or u32 array"))),
+            };
+            if groups.len() != num_layers {
+                return Err(md_err(format!("{key} length {} != block_count {num_layers}", groups.len())));
+            }
+            return Ok(groups);
+        }
+        let types_key = format!("{name}.attention.indexer_types");
+        let alt_key = format!("{name}.indexer_types");
+        let Some((src_key, v)) = self.get(&types_key).map(|v| (types_key, v)).or_else(|| self.get(&alt_key).map(|v| (alt_key, v))) else {
             return Ok(vec![None; num_layers]);
         };
-        let Some(arr) = v.as_array() else {
-            return Err(md_err(format!("{key} must be an array")));
+        let Some(ArrayValue::String(ss)) = v.as_array() else {
+            return Err(md_err(format!("{src_key} must be a string array")));
         };
-        let groups: Vec<Option<usize>> = match arr {
-            ArrayValue::I32(is) => is.iter().map(|&g| usize::try_from(g).ok()).collect(),
-            ArrayValue::U32(us) => us.iter().map(|&g| (g != u32::MAX).then_some(g as usize)).collect(),
-            _ => return Err(md_err(format!("{key} must be an i32 or u32 array"))),
-        };
-        if groups.len() != num_layers {
-            return Err(md_err(format!(
-                "{key} length {} != block_count {num_layers}",
-                groups.len()
-            )));
+        if ss.len() != num_layers {
+            return Err(md_err(format!("{src_key} length {} != block_count {num_layers}", ss.len())));
+        }
+        let mut groups = Vec::with_capacity(num_layers);
+        let mut next_gid = 0usize;
+        let mut cur_gid: Option<usize> = None;
+        for (i, s) in ss.iter().enumerate() {
+            match s.as_str() {
+                "full" => {
+                    let gid = next_gid;
+                    next_gid += 1;
+                    cur_gid = Some(gid);
+                    groups.push(Some(gid));
+                }
+                "shared" => {
+                    let Some(gid) = cur_gid else {
+                        return Err(Error::InvalidArgument(format!(
+                            "{src_key}[{i}]: \"shared\" layer before any \"full\" producer"
+                        )));
+                    };
+                    groups.push(Some(gid));
+                }
+                "none" | "" | "dense" => groups.push(None),
+                other => return Err(md_err(format!("unknown glm5 indexer_type {other:?}"))),
+            }
         }
         Ok(groups)
     }
@@ -184,6 +232,28 @@ impl Gguf {
             .usize_key(&k("attention.index_head_dim"))?
             .or(self.usize_key(&k("index_head_dim"))?)
             .unwrap_or(64);
+        let index_rope_dim = self
+            .usize_key(&k("attention.index_rope_dim"))?
+            .or(self.usize_key(&k("index_rope_dim"))?)
+            .unwrap_or(index_head_dim);
+        let index_rope_traditional = self
+            .bool_key(&k("attention.index_rope_traditional"))?
+            .or(self.bool_key(&k("attention.indexer_rope_interleave"))?)
+            .or(self.bool_key(&k("index_rope_traditional"))?)
+            .or(self.bool_key(&k("indexer_rope_interleave"))?)
+            .unwrap_or(false);
+        let index_rope_at_tail = self
+            .bool_key(&k("attention.index_rope_at_tail"))?
+            .or(self.bool_key(&k("index_rope_at_tail"))?)
+            .unwrap_or(false);
+        let index_k_norm_eps = self
+            .f32_key(&k("attention.index_k_norm_eps"))?
+            .or(self.f32_key(&k("index_k_norm_eps"))?)
+            .unwrap_or(1e-6);
+        let index_weights_scale = self
+            .f32_key(&k("attention.index_weights_scale"))?
+            .or(self.f32_key(&k("index_weights_scale"))?)
+            .unwrap_or(1.0);
         let index_topk = self
             .usize_key(&k("attention.index_topk"))?
             .or(self.usize_key(&k("index_topk"))?)
@@ -241,6 +311,16 @@ impl Gguf {
                 "invalid DSA indexer dims head_dim={index_head_dim}, topk={index_topk}"
             )));
         }
+        if index_num_heads > 0
+            && (index_rope_dim == 0 || index_rope_dim > index_head_dim || !index_rope_dim.is_multiple_of(2))
+        {
+            return Err(Error::InvalidArgument(format!(
+                "invalid DSA indexer rope_dim={index_rope_dim} for head_dim={index_head_dim}"
+            )));
+        }
+        if index_k_norm_eps <= 0.0 {
+            return Err(md_err(format!("attention.index_k_norm_eps must be > 0, got {index_k_norm_eps}")));
+        }
 
         Ok(Glm5Config {
             mla,
@@ -249,6 +329,11 @@ impl Gguf {
             mhc_sinkhorn_iters,
             index_num_heads,
             index_head_dim,
+            index_rope_dim,
+            index_rope_traditional,
+            index_rope_at_tail,
+            index_k_norm_eps,
+            index_weights_scale,
             index_topk,
             index_kpool,
             index_kpool_always_select_tail,
@@ -261,6 +346,118 @@ impl Gguf {
             kda_conv_kernel,
             mla_nope: false,
         })
+    }
+
+    fn load_glm5_dsa_block(
+        &self,
+        tl: &TensorLoader<'_>,
+        p: &str,
+        hidden_size: usize,
+        g5_cfg: &Glm5Config,
+        share_group: Option<usize>,
+    ) -> Result<Glm5DsaBlock> {
+        let dc = &g5_cfg.mla;
+        let q_proj = if dc.q_lora_rank.is_some() {
+            MlaQueryProj::LowRank {
+                q_a: tl.linear(&format!("{p}.attn_q_a.weight"))?,
+                q_a_norm: tl.norm(&format!("{p}.attn_q_a_norm.weight"))?,
+                q_b: tl.linear(&format!("{p}.attn_q_b.weight"))?,
+            }
+        } else {
+            MlaQueryProj::Direct(tl.linear(&format!("{p}.attn_q.weight"))?)
+        };
+        let kv_a = tl.linear(&format!("{p}.attn_kv_a_mqa.weight"))?;
+        let kv_a_norm = tl.norm(&format!("{p}.attn_kv_a_norm.weight"))?;
+        let (h, d_c, d_nope, d_v) = (dc.num_heads, dc.kv_lora_rank, dc.qk_nope_head_dim, dc.v_head_dim);
+        let (w_uk, w_uv) = if self.info(&format!("{p}.attn_k_b.weight")).is_some() {
+            let kb = tl.dense_3d(&format!("{p}.attn_k_b.weight"))?;
+            let vb = tl.dense_3d(&format!("{p}.attn_v_b.weight"))?;
+            if kb.shape() != [h, d_c, d_nope] {
+                return Err(Error::InvalidArgument(format!(
+                    "{p}.attn_k_b.weight shape {:?}, expected [{h}, {d_c}, {d_nope}]",
+                    kb.shape()
+                )));
+            }
+            if vb.shape() != [h, d_v, d_c] {
+                return Err(Error::InvalidArgument(format!(
+                    "{p}.attn_v_b.weight shape {:?}, expected [{h}, {d_v}, {d_c}]",
+                    vb.shape()
+                )));
+            }
+            let uk = kb.try_transpose(&[0, 2, 1])?.try_contiguous()?;
+            let uv = vb.try_transpose(&[0, 2, 1])?.try_contiguous()?;
+            crate::eval(&[&uk, &uv])?;
+            (uk, uv)
+        } else {
+            let kvb_raw = tl.dense_3d(&format!("{p}.attn_kv_b.weight"))?;
+            if kvb_raw.shape() != [h * (d_nope + d_v), d_c] {
+                return Err(Error::InvalidArgument(format!(
+                    "{p}.attn_kv_b.weight shape {:?}, expected [{}, {d_c}]",
+                    kvb_raw.shape(),
+                    h * (d_nope + d_v)
+                )));
+            }
+            let kvb = kvb_raw.try_reshape(&[h, d_nope + d_v, d_c])?;
+            let uk = kvb.try_slice(1, 0, d_nope)?.try_contiguous()?;
+            let uv = kvb.try_slice(1, d_nope, d_nope + d_v)?.try_transpose(&[0, 2, 1])?.try_contiguous()?;
+            crate::eval(&[&uk, &uv])?;
+            (uk, uv)
+        };
+        let o_proj = tl.linear(&format!("{p}.attn_output.weight"))?;
+        let indexer = if g5_cfg.index_num_heads > 0 && self.info(&format!("{p}.indexer_q.weight")).is_some() {
+            let iq = tl.linear(&format!("{p}.indexer_q.weight"))?;
+            let q_in = iq.in_features();
+            let q_from_q_lora = if let Some(qr) = dc.q_lora_rank
+                && q_in == qr
+                && qr != hidden_size
+            {
+                true
+            } else if q_in == hidden_size {
+                false
+            } else {
+                return Err(Error::InvalidArgument(format!(
+                    "{p}.indexer_q.weight in_features={q_in} matches neither hidden_size={hidden_size} nor q_lora_rank={:?}",
+                    dc.q_lora_rank
+                )));
+            };
+            let has_kn_w = self.info(&format!("{p}.indexer_k_norm.weight")).is_some();
+            let has_kn_b = self.info(&format!("{p}.indexer_k_norm.bias")).is_some();
+            if has_kn_b && !has_kn_w {
+                return Err(Error::InvalidArgument(format!(
+                    "{p}.indexer_k_norm.bias present without {p}.indexer_k_norm.weight"
+                )));
+            }
+            let k_norm = if has_kn_w && has_kn_b {
+                Some(Glm5IdxNorm::Layer {
+                    weight: tl.f32(&format!("{p}.indexer_k_norm.weight"))?,
+                    bias: tl.f32(&format!("{p}.indexer_k_norm.bias"))?,
+                    eps: g5_cfg.index_k_norm_eps,
+                })
+            } else if has_kn_w {
+                Some(Glm5IdxNorm::Rms(tl.norm(&format!("{p}.indexer_k_norm.weight"))?))
+            } else {
+                None
+            };
+            Some(Glm5DsaIndexer {
+                q_proj: iq,
+                k_proj: tl.linear(&format!("{p}.indexer_k.weight"))?,
+                k_norm,
+                head_weights: tl.linear(&format!("{p}.indexer_weights.weight"))?,
+                num_heads: g5_cfg.index_num_heads,
+                head_dim: g5_cfg.index_head_dim,
+                topk: g5_cfg.index_topk,
+                kpool: g5_cfg.index_kpool,
+                always_select_tail: g5_cfg.index_kpool_always_select_tail,
+                q_from_q_lora,
+                weights_scale: g5_cfg.index_weights_scale,
+                rope_dim: g5_cfg.index_rope_dim,
+                rope_traditional: g5_cfg.index_rope_traditional,
+                rope_at_tail: g5_cfg.index_rope_at_tail,
+            })
+        } else {
+            None
+        };
+        Ok(Glm5DsaBlock { q_proj, kv_a, kv_a_norm, w_uk, w_uv, o_proj, indexer, share_group })
     }
 
     pub(super) fn load_glm5_model(
@@ -293,7 +490,6 @@ impl Gguf {
         };
         let load_norm = |name: &str| tl.norm(name);
         let load_f32 = |name: &str| tl.f32(name);
-        let load_dense_3d = |name: &str| tl.dense_3d(name);
         let load_experts = |name: &str| tl.experts(name);
         let load_mhc = |prefix: &str| -> Result<Option<Glm5MhcWeights>> {
             if g5_cfg.hc_mult <= 1 {
@@ -313,11 +509,52 @@ impl Gguf {
             }))
         };
 
+        let load_ffn = |p: &str, moe_cfg: Option<&crate::moe::MoeConfig>| -> Result<FeedForward> {
+            if let Some(moe_cfg) = moe_cfg {
+                let router = load_linear(&format!("{p}.ffn_gate_inp.weight"))?;
+                let gate = load_experts(&format!("{p}.ffn_gate_exps.weight"))?;
+                let up = load_experts(&format!("{p}.ffn_up_exps.weight"))?;
+                let down = load_experts(&format!("{p}.ffn_down_exps.weight"))?;
+                let exp_probs_b = if self.info(&format!("{p}.exp_probs_b.bias")).is_some() {
+                    Some(load_f32(&format!("{p}.exp_probs_b.bias"))?)
+                } else {
+                    None
+                };
+                let shared = if self.info(&format!("{p}.ffn_gate_shexp.weight")).is_some() {
+                    let sg = load_linear(&format!("{p}.ffn_gate_shexp.weight"))?;
+                    let su = load_linear(&format!("{p}.ffn_up_shexp.weight"))?;
+                    let sd = load_linear(&format!("{p}.ffn_down_shexp.weight"))?;
+                    Some(SharedExpert {
+                        mlp: Mlp { gate_up: Projections::new(vec![sg, su])?, down: sd },
+                        gate: None,
+                    })
+                } else {
+                    None
+                };
+                Ok(FeedForward::Moe(Box::new(SparseMoe {
+                    router,
+                    gate,
+                    up,
+                    down,
+                    top_k: moe_cfg.num_experts_per_tok,
+                    norm_topk_prob: moe_cfg.norm_topk_prob,
+                    sigmoid_pre_input: moe_cfg.sigmoid_pre_input,
+                    v3_routing: moe_cfg.v3_routing.clone(),
+                    exp_probs_b,
+                    shared,
+                })))
+            } else {
+                let g = load_linear(&format!("{p}.ffn_gate.weight"))?;
+                let u = load_linear(&format!("{p}.ffn_up.weight"))?;
+                let d = load_linear(&format!("{p}.ffn_down.weight"))?;
+                Ok(FeedForward::Dense(Mlp { gate_up: Projections::new(vec![g, u])?, down: d }))
+            }
+        };
+
         let embed = Embedding(load_linear("token_embd.weight")?, opts.f32_residual);
         let norm = load_norm("output_norm.weight")?;
         let head = if self.info("output.weight").is_some() { Some(load_linear("output.weight")?) } else { None };
 
-        let dc = &g5_cfg.mla;
         let mut layers = Vec::with_capacity(c.num_layers);
         for i in 0..c.num_layers {
             let p = format!("blk.{i}");
@@ -375,130 +612,16 @@ impl Gguf {
                         conv_kernel: g5_cfg.kda_conv_kernel,
                     }))
                 }
-                Glm5LayerKind::Dsa => {
-                    let q_proj = if dc.q_lora_rank.is_some() {
-                        MlaQueryProj::LowRank {
-                            q_a: load_linear(&format!("{p}.attn_q_a.weight"))?,
-                            q_a_norm: load_norm(&format!("{p}.attn_q_a_norm.weight"))?,
-                            q_b: load_linear(&format!("{p}.attn_q_b.weight"))?,
-                        }
-                    } else {
-                        MlaQueryProj::Direct(load_linear(&format!("{p}.attn_q.weight"))?)
-                    };
-                    let kv_a = load_linear(&format!("{p}.attn_kv_a_mqa.weight"))?;
-                    let kv_a_norm = load_norm(&format!("{p}.attn_kv_a_norm.weight"))?;
-                    let (h, d_c, d_nope, d_v) = (dc.num_heads, dc.kv_lora_rank, dc.qk_nope_head_dim, dc.v_head_dim);
-                    let (w_uk, w_uv) = if self.info(&format!("{p}.attn_k_b.weight")).is_some() {
-                        // Pre-split 3D GGUF: attn_k_b is [H, d_c, d_nope] -> transpose to [H, d_nope, d_c];
-                        // attn_v_b is [H, d_v, d_c] -> transpose to [H, d_c, d_v].
-                        let kb = load_dense_3d(&format!("{p}.attn_k_b.weight"))?;
-                        let vb = load_dense_3d(&format!("{p}.attn_v_b.weight"))?;
-                        if kb.shape() != [h, d_c, d_nope] {
-                            return Err(Error::InvalidArgument(format!(
-                                "{p}.attn_k_b.weight shape {:?}, expected [{h}, {d_c}, {d_nope}]",
-                                kb.shape()
-                            )));
-                        }
-                        if vb.shape() != [h, d_v, d_c] {
-                            return Err(Error::InvalidArgument(format!(
-                                "{p}.attn_v_b.weight shape {:?}, expected [{h}, {d_v}, {d_c}]",
-                                vb.shape()
-                            )));
-                        }
-                        let uk = kb.try_transpose(&[0, 2, 1])?.try_contiguous()?;
-                        let uv = vb.try_transpose(&[0, 2, 1])?.try_contiguous()?;
-                        crate::eval(&[&uk, &uv])?;
-                        (uk, uv)
-                    } else {
-                        let kvb_raw = load_dense_3d(&format!("{p}.attn_kv_b.weight"))?;
-                        if kvb_raw.shape() != [h * (d_nope + d_v), d_c] {
-                            return Err(Error::InvalidArgument(format!(
-                                "{p}.attn_kv_b.weight shape {:?}, expected [{}, {d_c}]",
-                                kvb_raw.shape(),
-                                h * (d_nope + d_v)
-                            )));
-                        }
-                        let kvb = kvb_raw.try_reshape(&[h, d_nope + d_v, d_c])?;
-                        let uk = kvb.try_slice(1, 0, d_nope)?.try_contiguous()?;
-                        let uv = kvb.try_slice(1, d_nope, d_nope + d_v)?.try_transpose(&[0, 2, 1])?.try_contiguous()?;
-                        crate::eval(&[&uk, &uv])?;
-                        (uk, uv)
-                    };
-                    let o_proj = load_linear(&format!("{p}.attn_output.weight"))?;
-                    let indexer = if g5_cfg.index_num_heads > 0 && self.info(&format!("{p}.indexer_q.weight")).is_some() {
-                        let k_norm = if self.info(&format!("{p}.indexer_k_norm.weight")).is_some() {
-                            Some(load_norm(&format!("{p}.indexer_k_norm.weight"))?)
-                        } else {
-                            None
-                        };
-                        Some(Glm5DsaIndexer {
-                            q_proj: load_linear(&format!("{p}.indexer_q.weight"))?,
-                            k_proj: load_linear(&format!("{p}.indexer_k.weight"))?,
-                            k_norm,
-                            head_weights: load_linear(&format!("{p}.indexer_weights.weight"))?,
-                            num_heads: g5_cfg.index_num_heads,
-                            head_dim: g5_cfg.index_head_dim,
-                            topk: g5_cfg.index_topk,
-                            kpool: g5_cfg.index_kpool,
-                            always_select_tail: g5_cfg.index_kpool_always_select_tail,
-                        })
-                    } else {
-                        None
-                    };
-                    Glm5Mixer::Dsa(Box::new(Glm5DsaBlock {
-                        q_proj,
-                        kv_a,
-                        kv_a_norm,
-                        w_uk,
-                        w_uv,
-                        o_proj,
-                        indexer,
-                        share_group: g5_cfg.index_share_groups[i],
-                    }))
-                }
+                Glm5LayerKind::Dsa => Glm5Mixer::Dsa(Box::new(self.load_glm5_dsa_block(
+                    &tl,
+                    &p,
+                    c.hidden_size,
+                    &g5_cfg,
+                    g5_cfg.index_share_groups[i],
+                )?)),
             };
 
-            let mlp = if let Some(moe_cfg) = &c.moe
-                && moe_cfg.is_sparse(i)
-            {
-                let router = load_linear(&format!("{p}.ffn_gate_inp.weight"))?;
-                let gate = load_experts(&format!("{p}.ffn_gate_exps.weight"))?;
-                let up = load_experts(&format!("{p}.ffn_up_exps.weight"))?;
-                let down = load_experts(&format!("{p}.ffn_down_exps.weight"))?;
-                let exp_probs_b = if self.info(&format!("{p}.exp_probs_b.bias")).is_some() {
-                    Some(load_f32(&format!("{p}.exp_probs_b.bias"))?)
-                } else {
-                    None
-                };
-                let shared = if self.info(&format!("{p}.ffn_gate_shexp.weight")).is_some() {
-                    let sg = load_linear(&format!("{p}.ffn_gate_shexp.weight"))?;
-                    let su = load_linear(&format!("{p}.ffn_up_shexp.weight"))?;
-                    let sd = load_linear(&format!("{p}.ffn_down_shexp.weight"))?;
-                    Some(SharedExpert {
-                        mlp: Mlp { gate_up: Projections::new(vec![sg, su])?, down: sd },
-                        gate: None,
-                    })
-                } else {
-                    None
-                };
-                FeedForward::Moe(Box::new(SparseMoe {
-                    router,
-                    gate,
-                    up,
-                    down,
-                    top_k: moe_cfg.num_experts_per_tok,
-                    norm_topk_prob: moe_cfg.norm_topk_prob,
-                    sigmoid_pre_input: moe_cfg.sigmoid_pre_input,
-                    v3_routing: moe_cfg.v3_routing.clone(),
-                    exp_probs_b,
-                    shared,
-                }))
-            } else {
-                let g = load_linear(&format!("{p}.ffn_gate.weight"))?;
-                let u = load_linear(&format!("{p}.ffn_up.weight"))?;
-                let d = load_linear(&format!("{p}.ffn_down.weight"))?;
-                FeedForward::Dense(Mlp { gate_up: Projections::new(vec![g, u])?, down: d })
-            };
+            let mlp = load_ffn(&p, c.moe.as_ref().filter(|m| m.is_sparse(i)))?;
 
             layers.push(Glm5Layer { input_norm, mixer, attn_mhc, post_attn_norm, mlp, ffn_mhc });
         }
@@ -530,105 +653,10 @@ impl Gguf {
             let input_norm = load_norm(&format!("{p}.attn_norm.weight"))?;
             let post_attn_norm = load_norm(&format!("{p}.ffn_norm.weight"))?;
 
-            let q_proj = if dc.q_lora_rank.is_some() {
-                MlaQueryProj::LowRank {
-                    q_a: load_linear(&format!("{p}.attn_q_a.weight"))?,
-                    q_a_norm: load_norm(&format!("{p}.attn_q_a_norm.weight"))?,
-                    q_b: load_linear(&format!("{p}.attn_q_b.weight"))?,
-                }
-            } else {
-                MlaQueryProj::Direct(load_linear(&format!("{p}.attn_q.weight"))?)
-            };
-            let kv_a = load_linear(&format!("{p}.attn_kv_a_mqa.weight"))?;
-            let kv_a_norm = load_norm(&format!("{p}.attn_kv_a_norm.weight"))?;
-            let (h, d_c, d_nope, d_v) = (dc.num_heads, dc.kv_lora_rank, dc.qk_nope_head_dim, dc.v_head_dim);
-            let (w_uk, w_uv) = if self.info(&format!("{p}.attn_k_b.weight")).is_some() {
-                let kb = load_dense_3d(&format!("{p}.attn_k_b.weight"))?;
-                let vb = load_dense_3d(&format!("{p}.attn_v_b.weight"))?;
-                let uk = kb.try_transpose(&[0, 2, 1])?.try_contiguous()?;
-                let uv = vb.try_transpose(&[0, 2, 1])?.try_contiguous()?;
-                crate::eval(&[&uk, &uv])?;
-                (uk, uv)
-            } else {
-                let kvb_raw = load_dense_3d(&format!("{p}.attn_kv_b.weight"))?;
-                let kvb = kvb_raw.try_reshape(&[h, d_nope + d_v, d_c])?;
-                let uk = kvb.try_slice(1, 0, d_nope)?.try_contiguous()?;
-                let uv = kvb.try_slice(1, d_nope, d_nope + d_v)?.try_transpose(&[0, 2, 1])?.try_contiguous()?;
-                crate::eval(&[&uk, &uv])?;
-                (uk, uv)
-            };
-            let o_proj = load_linear(&format!("{p}.attn_output.weight"))?;
-            let indexer = if g5_cfg.index_num_heads > 0 && self.info(&format!("{p}.indexer_q.weight")).is_some() {
-                let k_norm = if self.info(&format!("{p}.indexer_k_norm.weight")).is_some() {
-                    Some(load_norm(&format!("{p}.indexer_k_norm.weight"))?)
-                } else {
-                    None
-                };
-                Some(Glm5DsaIndexer {
-                    q_proj: load_linear(&format!("{p}.indexer_q.weight"))?,
-                    k_proj: load_linear(&format!("{p}.indexer_k.weight"))?,
-                    k_norm,
-                    head_weights: load_linear(&format!("{p}.indexer_weights.weight"))?,
-                    num_heads: g5_cfg.index_num_heads,
-                    head_dim: g5_cfg.index_head_dim,
-                    topk: g5_cfg.index_topk,
-                    kpool: g5_cfg.index_kpool,
-                    always_select_tail: g5_cfg.index_kpool_always_select_tail,
-                })
-            } else {
-                None
-            };
-            let dsa = Glm5DsaBlock {
-                q_proj,
-                kv_a,
-                kv_a_norm,
-                w_uk,
-                w_uv,
-                o_proj,
-                indexer,
-                share_group: Some(0),
-            };
-            let mlp = if self.info(&format!("{p}.ffn_gate_inp.weight")).is_some()
-                && let Some(moe_cfg) = &c.moe
-            {
-                let router = load_linear(&format!("{p}.ffn_gate_inp.weight"))?;
-                let gate = load_experts(&format!("{p}.ffn_gate_exps.weight"))?;
-                let up = load_experts(&format!("{p}.ffn_up_exps.weight"))?;
-                let down = load_experts(&format!("{p}.ffn_down_exps.weight"))?;
-                let exp_probs_b = if self.info(&format!("{p}.exp_probs_b.bias")).is_some() {
-                    Some(load_f32(&format!("{p}.exp_probs_b.bias"))?)
-                } else {
-                    None
-                };
-                let shared = if self.info(&format!("{p}.ffn_gate_shexp.weight")).is_some() {
-                    let sg = load_linear(&format!("{p}.ffn_gate_shexp.weight"))?;
-                    let su = load_linear(&format!("{p}.ffn_up_shexp.weight"))?;
-                    let sd = load_linear(&format!("{p}.ffn_down_shexp.weight"))?;
-                    Some(SharedExpert {
-                        mlp: Mlp { gate_up: Projections::new(vec![sg, su])?, down: sd },
-                        gate: None,
-                    })
-                } else {
-                    None
-                };
-                FeedForward::Moe(Box::new(SparseMoe {
-                    router,
-                    gate,
-                    up,
-                    down,
-                    top_k: moe_cfg.num_experts_per_tok,
-                    norm_topk_prob: moe_cfg.norm_topk_prob,
-                    sigmoid_pre_input: moe_cfg.sigmoid_pre_input,
-                    v3_routing: moe_cfg.v3_routing.clone(),
-                    exp_probs_b,
-                    shared,
-                }))
-            } else {
-                let g = load_linear(&format!("{p}.ffn_gate.weight"))?;
-                let u = load_linear(&format!("{p}.ffn_up.weight"))?;
-                let d = load_linear(&format!("{p}.ffn_down.weight"))?;
-                FeedForward::Dense(Mlp { gate_up: Projections::new(vec![g, u])?, down: d })
-            };
+            let mut dsa = self.load_glm5_dsa_block(&tl, &p, c.hidden_size, &g5_cfg, None)?;
+            dsa.share_group = dsa.indexer.is_some().then_some(0);
+            let mtp_moe = self.info(&format!("{p}.ffn_gate_inp.weight")).is_some().then_some(()).and(c.moe.as_ref());
+            let mlp = load_ffn(&p, mtp_moe)?;
             let head_norm = if self.info(&format!("{p}.nextn.shared_head_norm.weight")).is_some() {
                 Some(load_norm(&format!("{p}.nextn.shared_head_norm.weight"))?)
             } else if self.info(&format!("{p}.nextn.shared_head.norm.weight")).is_some() {

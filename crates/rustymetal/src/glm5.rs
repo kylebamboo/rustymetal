@@ -21,7 +21,8 @@ pub use kpool::{
 pub use mhc_t1::{
     T1_MHC_MAX_STREAMS, kda_recurrence_mode, mhc_pre_mix_mode, mhc_sinkhorn_post_mix_mode,
 };
-pub use model::{Glm5Config, Glm5Extra, Glm5LayerKind};
+pub use mix::apply_indexer_rope_4d;
+pub use model::{Glm5Config, Glm5Extra, Glm5IdxNorm, Glm5LayerKind};
 pub use mtp::{GLM5_MTP_DEFAULT_K, Glm5MtpBlock, Glm5MtpHead, Glm5MtpHnorm, Glm5MtpState};
 pub use crate::mhc::{
     MHC_DEFAULT_EPS, MHC_DEFAULT_SINKHORN_ITERS, mhc_post_mix, mhc_pre_mix, sinkhorn_knopp,

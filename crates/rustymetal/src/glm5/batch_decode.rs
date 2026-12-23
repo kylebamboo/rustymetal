@@ -175,9 +175,8 @@ fn dsa_out(
     let h = dc.num_heads;
     let (d_nope, d_r, d_c, d_v) = (dc.qk_nope_head_dim, dc.qk_rope_head_dim, dc.kv_lora_rank, dc.v_head_dim);
     let m_tot = spans.last().map_or(0, |s| s.hi);
-    let q_raw = dsa
-        .q_proj
-        .forward_with(h_in, mm)?
+    let (q_proj_out, q_resid) = dsa.q_proj.forward_with_resid(h_in, mm)?;
+    let q_raw = q_proj_out
         .try_reshape(&[1, m_tot, h, d_nope + d_r])?
         .try_transpose(&[0, 2, 1, 3])?;
     let q_nope = q_raw.try_slice(3, 0, d_nope)?;
@@ -186,9 +185,10 @@ fn dsa_out(
     let kv_raw = dsa.kv_a.forward_with(h_in, mm)?;
     let c_kv = dsa.kv_a_norm.forward(&kv_raw.try_slice(2, 0, d_c)?)?.try_reshape(&[1, 1, m_tot, d_c])?;
     let k_pe = kv_raw.try_slice(2, d_c, d_c + d_r)?.try_reshape(&[1, 1, m_tot, d_r])?;
+    let all_cached = dsa.share_group.is_some_and(|gid| share.iter().all(|sc| sc.get(gid).is_some()));
     let projected = match &dsa.indexer {
-        Some(idx) => Some(mix::indexer_project(idx, h_in, mm)?),
-        None => None,
+        Some(idx) if !all_cached => Some(mix::indexer_project(idx, h_in, q_resid.as_ref(), mm)?),
+        _ => None,
     };
 
     let mut o_parts = Vec::with_capacity(spans.len());
@@ -209,30 +209,38 @@ fn dsa_out(
         let z_new = Array::try_concatenate(&[&c_kv.try_slice(2, sl.lo, sl.hi)?, &k_pe_s], 3)?;
         let (active, store) = caches[s].mla_append(layer, &z_new)?;
         mla[s] = Some(store);
-        let o_lat = if let Some(idx) = &dsa.indexer {
-            let full = projected.as_ref().ok_or_else(|| Error::Internal("DSA indexer projection missing".into()))?;
-            let cached = dsa.share_group.and_then(|gid| share[s].get(gid).cloned());
-            let topk = match cached {
-                Some(ti) => ti,
-                None => {
-                    let prev_k = caches[s].qwen4_idx_k[layer].clone();
-                    let part = slice_proj(full, sl.lo, sl.hi)?;
-                    let (ti, k_all, k_pool) = mix::indexer_select_projected(
-                        idx, &part, prev_k.as_ref(), sl.off, c.rope_theta, &c.rope_scaling, sl.end,
-                    )?;
-                    idx_k[s] = Some(k_all);
-                    idx_pool[s] = k_pool;
-                    if let Some(gid) = dsa.share_group {
-                        share[s].insert(gid, ti.clone());
-                    }
-                    ti
+        let cached_idx = dsa.share_group.and_then(|gid| share[s].get(gid).cloned());
+        let o_lat = match (cached_idx, &dsa.indexer) {
+            (Some(topk), _) => dsa_sparse_mla(&q_lat, &active, &topk, d_c, dc.attn_scale, sl.off, true)?,
+            (None, Some(idx)) => {
+                let full = projected
+                    .as_ref()
+                    .ok_or_else(|| Error::Internal("DSA indexer projection missing".into()))?;
+                let prev_k = caches[s].qwen4_idx_k[layer].as_ref();
+                let part = slice_proj(full, sl.lo, sl.hi)?;
+                let (ti, k_all, k_pool) = mix::indexer_select_projected(
+                    idx,
+                    &part,
+                    prev_k,
+                    sl.off,
+                    c.rope_theta,
+                    &c.rope_scaling,
+                    sl.end,
+                )?;
+                idx_k[s] = Some(k_all);
+                idx_pool[s] = k_pool;
+                if let Some(gid) = dsa.share_group {
+                    share[s].insert(gid, ti.clone());
                 }
-            };
-            dsa_sparse_mla(&q_lat, &active, &topk, d_c, dc.attn_scale, sl.off, true)?
-        } else if fast {
-            q_lat.try_fast_mla_attention(&active, d_c, dc.attn_scale, sl.off, true)?
-        } else {
-            q_lat.try_mla_attention(&active, d_c, dc.attn_scale, sl.off, true)?
+                dsa_sparse_mla(&q_lat, &active, &ti, d_c, dc.attn_scale, sl.off, true)?
+            }
+            (None, None) if dsa.share_group.is_some() => {
+                return Err(Error::InvalidArgument(
+                    "DSA shared layer executed before its share_group producer populated indices".into(),
+                ));
+            }
+            (None, None) if fast => q_lat.try_fast_mla_attention(&active, d_c, dc.attn_scale, sl.off, true)?,
+            (None, None) => q_lat.try_mla_attention(&active, d_c, dc.attn_scale, sl.off, true)?,
         };
         o_parts.push(o_lat);
     }

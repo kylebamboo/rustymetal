@@ -35,6 +35,16 @@ pub struct Glm5Config {
     pub index_num_heads: usize,
     /// DSA Lightning Indexer head dimension.
     pub index_head_dim: usize,
+    /// DSA Lightning Indexer rotary dimension (`0 < index_rope_dim <= index_head_dim`, even).
+    pub index_rope_dim: usize,
+    /// Interleaved (`true`, GLM-5.4) vs NeoX split-half (`false`, GLM-5.3) indexer RoPE.
+    pub index_rope_traditional: bool,
+    /// Rotate trailing `[head_dim - rope_dim..head_dim]` when `true`, else leading `[0..rope_dim]`.
+    pub index_rope_at_tail: bool,
+    /// Epsilon for biased `LayerNorm` on `indexer_k_norm` (default `1e-6`).
+    pub index_k_norm_eps: f32,
+    /// Multiplicative scale applied to indexer `head_weights` in `F32` (default `1.0`).
+    pub index_weights_scale: f32,
     /// DSA sparse attention top-k token budget.
     pub index_topk: usize,
     /// DSA KPool compression factor (default `4`).
@@ -163,17 +173,50 @@ pub struct Glm5KdaBlock {
     pub conv_kernel: usize,
 }
 
-/// Lightning Indexer module attached to a DSA layer (`index_kpool=4`).
+/// Normalization applied to DSA indexer keys (`k_norm`): RMSNorm (`GLM-5.3`) or biased
+/// LayerNorm (`GLM-5.4` / `glm_moe_dsa`).
+pub enum Glm5IdxNorm {
+    Rms(RmsNorm),
+    Layer { weight: Array, bias: Array, eps: f32 },
+}
+
+impl Glm5IdxNorm {
+    /// Apply indexer key normalization in `F32` (`0-ULP` GPU == CPU).
+    pub fn forward_f32(&self, x: &Array) -> Result<Array> {
+        let x32 = x.try_astype(Dtype::F32)?;
+        match self {
+            Glm5IdxNorm::Rms(rn) => x32.try_rms_norm(&rn.weight, rn.eps),
+            Glm5IdxNorm::Layer { weight, bias, eps } => {
+                let w = weight.try_astype(Dtype::F32)?;
+                let b = bias.try_astype(Dtype::F32)?;
+                x32.try_layer_norm(&w, &b, *eps)
+            }
+        }
+    }
+}
+
+/// Lightning Indexer module attached to a DSA layer (`index_kpool=4` or `1`).
 pub struct Glm5DsaIndexer {
     pub q_proj: Linear,
     pub k_proj: Linear,
-    pub k_norm: Option<RmsNorm>,
+    pub k_norm: Option<Glm5IdxNorm>,
     pub head_weights: Linear,
     pub num_heads: usize,
     pub head_dim: usize,
     pub topk: usize,
     pub kpool: usize,
     pub always_select_tail: bool,
+    /// When `true`, `q_proj` consumes the normalized query-LoRA intermediate `q_resid`
+    /// (`[B, T, q_lora_rank]`) instead of `h_in` (`[B, T, hidden_size]`).
+    pub q_from_q_lora: bool,
+    /// Multiplicative scale applied to `head_weights` in `F32` (default `1.0`).
+    pub weights_scale: f32,
+    /// Rotary channel count (`0 < rope_dim <= head_dim`, even; defaults to `head_dim`).
+    pub rope_dim: usize,
+    /// Interleaved (`true`) vs NeoX split-half (`false`) RoPE.
+    pub rope_traditional: bool,
+    /// Rotate trailing `[head_dim - rope_dim..head_dim]` if `true`, else leading `[0..rope_dim]`.
+    pub rope_at_tail: bool,
 }
 
 /// One Dynamic Sparse MLA (DSA) attention sublayer.
@@ -231,6 +274,7 @@ impl Glm5DsaIndexer {
     pub(super) fn select_for_mtp(
         &self,
         h_in: &Array,
+        q_resid: Option<&Array>,
         prev_k: Option<&Array>,
         offset: usize,
         rope_theta: f64,
@@ -238,13 +282,14 @@ impl Glm5DsaIndexer {
         rope_end: u64,
         mm: crate::MatmulImpl,
     ) -> Result<(Array, Array, Option<Array>)> {
-        self.select(h_in, prev_k, offset, rope_theta, rope_scaling, rope_end, mm)
+        self.select_with_resid(h_in, q_resid, prev_k, offset, rope_theta, rope_scaling, rope_end, mm)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn select(
+    pub fn select_with_resid(
         &self,
         h_in: &Array,
+        q_resid: Option<&Array>,
         prev_k: Option<&Array>,
         offset: usize,
         rope_theta: f64,
@@ -252,7 +297,7 @@ impl Glm5DsaIndexer {
         rope_end: u64,
         mm: crate::MatmulImpl,
     ) -> Result<(Array, Array, Option<Array>)> {
-        super::mix::indexer_select(self, h_in, prev_k, offset, rope_theta, rope_scaling, rope_end, mm)
+        super::mix::indexer_select(self, h_in, q_resid, prev_k, offset, rope_theta, rope_scaling, rope_end, mm)
     }
 }
 
@@ -356,9 +401,8 @@ pub(crate) fn forward_hidden(
             Glm5Mixer::Dsa(dsa) => {
                 let h = dc.num_heads;
                 let (d_nope, d_r, d_c, d_v) = (dc.qk_nope_head_dim, dc.qk_rope_head_dim, dc.kv_lora_rank, dc.v_head_dim);
-                let q_raw = dsa
-                    .q_proj
-                    .forward_with(&h_in, mm)?
+                let (q_proj_out, q_resid) = dsa.q_proj.forward_with_resid(&h_in, mm)?;
+                let q_raw = q_proj_out
                     .try_reshape(&[b, t, h, d_nope + d_r])?
                     .try_transpose(&[0, 2, 1, 3])?;
                 let q_nope = q_raw.try_slice(3, 0, d_nope)?;
@@ -382,26 +426,40 @@ pub(crate) fn forward_hidden(
                     None => z_new,
                 };
 
-                let o_lat = if let Some(idx) = &dsa.indexer {
-                    let cached_idx = dsa.share_group.and_then(|gid| share_cache.get(gid).cloned());
-                    let topk_idx = match cached_idx {
-                        Some(ti) => ti,
-                        None => {
-                            let prev_k = cache.as_deref().and_then(|ca| ca.qwen4_idx_k[i].as_ref());
-                            let (ti, k_all, k_pool) = idx.select(&h_in, prev_k, offset, c.rope_theta, &c.rope_scaling, end, mm)?;
-                            new_idx_k[i] = Some(k_all);
-                            new_idx_pool[i] = k_pool;
-                            if let Some(gid) = dsa.share_group {
-                                share_cache.insert(gid, ti.clone());
-                            }
-                            ti
+                let cached_idx = dsa.share_group.and_then(|gid| share_cache.get(gid).cloned());
+                let o_lat = match (cached_idx, &dsa.indexer) {
+                    (Some(topk_idx), _) => {
+                        dsa_sparse_mla(&q_lat, &kv_active, &topk_idx, d_c, dc.attn_scale, offset, true)?
+                    }
+                    (None, Some(idx)) => {
+                        let prev_k = cache.as_deref().and_then(|ca| ca.qwen4_idx_k[i].as_ref());
+                        let (ti, k_all, k_pool) = idx.select_with_resid(
+                            &h_in,
+                            q_resid.as_ref(),
+                            prev_k,
+                            offset,
+                            c.rope_theta,
+                            &c.rope_scaling,
+                            end,
+                            mm,
+                        )?;
+                        new_idx_k[i] = Some(k_all);
+                        new_idx_pool[i] = k_pool;
+                        if let Some(gid) = dsa.share_group {
+                            share_cache.insert(gid, ti.clone());
                         }
-                    };
-                    dsa_sparse_mla(&q_lat, &kv_active, &topk_idx, d_c, dc.attn_scale, offset, true)?
-                } else if fast {
-                    q_lat.try_fast_mla_attention(&kv_active, d_c, dc.attn_scale, offset, true)?
-                } else {
-                    q_lat.try_mla_attention(&kv_active, d_c, dc.attn_scale, offset, true)?
+                        dsa_sparse_mla(&q_lat, &kv_active, &ti, d_c, dc.attn_scale, offset, true)?
+                    }
+                    (None, None) if dsa.share_group.is_some() => {
+                        return Err(Error::InvalidArgument(
+                            "DSA shared layer executed before its share_group producer populated indices"
+                                .into(),
+                        ));
+                    }
+                    (None, None) if fast => {
+                        q_lat.try_fast_mla_attention(&kv_active, d_c, dc.attn_scale, offset, true)?
+                    }
+                    (None, None) => q_lat.try_mla_attention(&kv_active, d_c, dc.attn_scale, offset, true)?,
                 };
                 let o_h = mm.matmul(&o_lat, &dsa.w_uv.try_reshape(&[1, h, d_c, d_v])?)?;
                 let o_flat = o_h.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, h * d_v])?;
