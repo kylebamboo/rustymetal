@@ -119,6 +119,11 @@ pub fn serve_encoder_with_limits(
     limits: EncoderLimits,
 ) -> Result<()> {
     refuse_decoder_options(&cfg)?;
+    if cfg.default_pooling == Some(Pooling::None) {
+        return Err(Error::InvalidArgument(
+            "pooling_type \"none\" is not supported on /v1/embeddings".into(),
+        ));
+    }
     if limits.http_workers == 0 || limits.max_inputs == 0 || limits.max_total_tokens == 0 {
         return Err(Error::InvalidArgument("encoder server limits must be >= 1".into()));
     }
@@ -530,7 +535,7 @@ fn handle_ollama_embed(
     check_request_size(&inputs, ctx)?;
     let (tx, rx) = mpsc::channel();
     job_tx
-        .send(EncoderWork::Embed(EncoderJob { inputs, pooling: None, dimensions: None, normalize: None, tx }))
+        .send(EncoderWork::Embed(EncoderJob { inputs, pooling: ctx.default_pooling, dimensions: None, normalize: None, tx }))
         .map_err(|_| (503, "server_error", "encoder worker unavailable".into()))?;
     let vectors = match rx.recv() {
         Ok(Ok(v)) => v,

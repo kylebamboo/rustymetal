@@ -111,6 +111,11 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         } else {
             crate::mmproj::validate_image_token_limits(entry.image_tokens.0, entry.image_tokens.1)?;
         }
+        if entry.serve.embeddings_only && entry.draft_path.is_some() {
+            return Err(Error::InvalidArgument(format!(
+                "models[{idx}]: \"embeddings\" cannot be combined with \"draft_model\""
+            )));
+        }
         entry.serve.validate()?;
         models.push(entry);
     }

@@ -247,6 +247,11 @@ pub(crate) fn load_model_bundle(
     metrics_enabled: bool,
     wake_hook: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<LoadedBundle> {
+    if cfg.serve.embeddings_only && cfg.draft_path.is_some() {
+        return Err(Error::InvalidArgument(
+            "--embeddings cannot be combined with --draft-model".into(),
+        ));
+    }
     let path = cfg.path.as_deref().ok_or_else(|| {
         Error::InvalidArgument(format!("model {:?} has no path configured", cfg.alias))
     })?;
@@ -330,7 +335,13 @@ pub(crate) fn build_loaded_bundle(
     wake_hook: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<LoadedBundle> {
     cfg.serve.validate()?;
-    if cfg.serve.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+    if cfg.serve.embeddings_only && (cfg.draft_path.is_some() || draft.is_some()) {
+        return Err(Error::InvalidArgument(
+            "--embeddings cannot be combined with --draft-model".into(),
+        ));
+    }
+    let effective_slots = if cfg.serve.embeddings_only { 0 } else { cfg.serve.slots };
+    if effective_slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
         return Err(Error::Unsupported(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));
@@ -355,7 +366,6 @@ pub(crate) fn build_loaded_bundle(
         cfg.serve.chat_template.as_deref(),
         cfg.serve.chat_template_kwargs.as_deref(),
     )?);
-    let effective_slots = if cfg.serve.embeddings_only { 0 } else { cfg.serve.slots };
     let sched = SharedScheduler::new(
         cfg.alias.clone(),
         cfg.serve.ctx_size,

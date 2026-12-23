@@ -201,7 +201,15 @@ pub fn handle_embeddings(
     let vectors = match rx.recv() {
         Ok(Ok(v)) => v,
         Ok(Err((code, msg))) => {
-            let kind = if code == 400 { "invalid_request_error" } else { "server_error" };
+            let kind = if code == 400 {
+                if msg.contains("exceeds max_position_embeddings") {
+                    "context_length_exceeded"
+                } else {
+                    "invalid_request_error"
+                }
+            } else {
+                "server_error"
+            };
             return Err((code, kind, msg));
         }
         Err(_) => return Err((500, "server_error", "scheduler channel closed unexpectedly".into())),

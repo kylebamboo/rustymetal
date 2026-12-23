@@ -15,15 +15,20 @@ use rustymetal::embed::{
     DelimiterIds, EmbedOptions, EmbedPooling, MediaSpan, embed_inputs_embeds, embed_tokens,
     validate_placeholder_count,
 };
+use rustymetal::encoder::EncoderModel;
 use rustymetal::mmproj::Modality;
 use rustymetal::nn::{Config, LlamaModel, Weights};
-use rustymetal::serve::{ServeConfig, serve_with_listener};
+use rustymetal::serve::{
+    ServeConfig, parse_router_config_json, serve_encoder_with_listener, serve_with_listener,
+    serve_with_listener_spec,
+};
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Array, Device, Dtype};
+use rustymetal::{Array, Device, Dtype, Error};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 fn det_vec(n: usize, seed: f32, scale: f32) -> Vec<f32> {
     (0..n).map(|k| (((k as f32) * 0.137 + seed).sin()) * scale).collect()
@@ -328,5 +333,155 @@ fn causal_serve_embeddings_only_zero_kv_and_refuses_generation_routes() {
     }
 
     sh.shutdown();
+    handle.join().unwrap();
+}
+
+fn build_tiny_wordpiece_tokenizer() -> Tokenizer {
+    let tok_json = r###"{
+      "version": "1.0",
+      "normalizer": { "type": "BertNormalizer", "clean_text": true, "handle_chinese_chars": true, "strip_accents": true, "lowercase": true },
+      "pre_tokenizer": { "type": "BertPreTokenizer" },
+      "post_processor": {
+        "type": "BertProcessing",
+        "sep": ["[SEP]", 2],
+        "cls": ["[CLS]", 1]
+      },
+      "decoder": { "type": "WordPiece", "prefix": "##", "cleanup": true },
+      "model": {
+        "type": "WordPiece",
+        "unk_token": "[UNK]",
+        "continuing_subword_prefix": "##",
+        "max_input_chars_per_word": 100,
+        "vocab": { "[PAD]": 0, "[CLS]": 1, "[SEP]": 2, "[UNK]": 3, "hello": 4, "world": 5, "rust": 6 }
+      }
+    }"###;
+    Tokenizer::from_json(&rustymetal::json::parse_bytes(tok_json.as_bytes()).unwrap()).unwrap()
+}
+
+fn parse_first_ollama_embedding(body: &str) -> Vec<f32> {
+    let root = rustymetal::json::parse_bytes(body.as_bytes()).unwrap();
+    root.get("embeddings")
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap() as f32)
+        .collect()
+}
+
+#[test]
+fn causal_serve_context_length_exceeded_ollama_pooling_and_draft_refusal() {
+    let tok = build_tiny_wordpiece_tokenizer();
+    let mut model = build_tiny_causal(Device::Cpu, Some(8));
+    // GGUF pooling_type = 1 (Mean) with default_pooling = None tests GGUF propagation to /api/embed.
+    model.pooling_type = Some(1);
+    let ids = tok.encode("hello world rust", true).unwrap();
+    let want_mean = embed_tokens(&model, &ids, EmbedOptions { pooling: EmbedPooling::Mean, dimensions: None, normalize: true }).unwrap();
+    let want_last = embed_tokens(&model, &ids, EmbedOptions { pooling: EmbedPooling::Last, dimensions: None, normalize: true }).unwrap();
+    assert_ne!(bits(&want_mean), bits(&want_last));
+
+    // Item 4: router config & serve_with_listener_spec refuse embeddings_only + draft_model
+    let bad_router = r#"{ "models": [ { "alias": "e", "path": "/tmp/m.gguf", "embeddings": true, "draft_model": "/tmp/d.gguf" } ] }"#;
+    let err = parse_router_config_json(bad_router).unwrap_err().to_string();
+    assert!(err.contains("\"embeddings\" cannot be combined with \"draft_model\""), "{err}");
+
+    let draft = build_tiny_causal(Device::Cpu, Some(8));
+    let draft_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let draft_cfg = ServeConfig { embeddings_only: true, ..ServeConfig::default() };
+    let err = serve_with_listener_spec(draft_listener, &model, Some(&draft), &tok, draft_cfg, None)
+        .err()
+        .expect("draft + embeddings_only must fail")
+        .to_string();
+    assert!(err.contains("--embeddings cannot be combined with --draft-model"), "{err}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let cfg = ServeConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        slots: 2,
+        ctx_size: 128,
+        alias: "omni-causal".into(),
+        embeddings_only: true,
+        default_pooling: None,
+        ..ServeConfig::default()
+    };
+    let handle = std::thread::spawn(move || {
+        let _ = serve_with_listener(listener, &model, &tok, cfg, Some(tx)).unwrap();
+    });
+    let sh = rx.recv().unwrap();
+    let addr = sh.local_addr();
+
+    // Item 3: input within ctx_size (128) but > max_position_embeddings (8) returns HTTP 400 "context_length_exceeded"
+    let (code, body) = http_req(addr, "POST", "/v1/embeddings", r#"{"input":[1,2,3,4,5,6,1,2,3,4]}"#);
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("\"type\":\"context_length_exceeded\""), "{body}");
+    assert!(body.contains("multimodal sequence length 10 exceeds max_position_embeddings 8"), "{body}");
+
+    // Item 2: causal POST /api/embed honors sched.default_embed_pooling() (Mean from GGUF pooling_type=1)
+    let (code, body) = http_req(addr, "POST", "/api/embed", r#"{"input":"hello world rust"}"#);
+    assert_eq!(code, 200, "{body}");
+    let got = parse_first_ollama_embedding(&body);
+    assert_eq!(bits(&got), bits(&want_mean));
+
+    sh.shutdown();
+    handle.join().unwrap();
+}
+
+#[test]
+fn encoder_serve_refuses_pooling_none_and_honors_default_pooling_on_ollama_embed() {
+    let tok = build_tiny_wordpiece_tokenizer();
+
+    // Item 1: startup refuses default_pooling == Some(Pooling::None) verbatim
+    let enc_refuse = EncoderModel::Bert(build_tiny_eurobert(Device::Cpu, 16, false));
+    let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bad_cfg = ServeConfig {
+        default_pooling: Some(Pooling::None),
+        ..ServeConfig::default()
+    };
+    let err = serve_encoder_with_listener(
+        enc_refuse,
+        build_tiny_wordpiece_tokenizer(),
+        bad_cfg,
+        bad_listener,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m == "pooling_type \"none\" is not supported on /v1/embeddings"),
+        "{err:?}"
+    );
+
+    // Item 2: encoder POST /api/embed honors cfg.default_pooling (Mean overrides model default Last)
+    let bert_ref = build_tiny_eurobert(Device::Cpu, 16, false);
+    let ids = tok.encode("hello world rust", true).unwrap();
+    let want_mean = bert_ref.embed_truncated(&ids, Some(Pooling::Mean), None, true).unwrap().to_vec().unwrap();
+    let want_last = bert_ref.embed_truncated(&ids, Some(Pooling::Last), None, true).unwrap().to_vec().unwrap();
+    assert_ne!(bits(&want_mean), bits(&want_last));
+
+    let enc = EncoderModel::Bert(build_tiny_eurobert(Device::Cpu, 16, false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sd = Arc::clone(&shutdown);
+    let cfg = ServeConfig {
+        alias: "eurobert-test".into(),
+        default_pooling: Some(Pooling::Mean),
+        ..ServeConfig::default()
+    };
+    let handle = std::thread::spawn(move || {
+        serve_encoder_with_listener(enc, tok, cfg, listener, sd).unwrap();
+    });
+
+    assert_eq!(http_req(addr, "GET", "/health", "").0, 200);
+    let (code, body) = http_req(addr, "POST", "/api/embed", r#"{"input":"hello world rust"}"#);
+    assert_eq!(code, 200, "{body}");
+    let got = parse_first_ollama_embedding(&body);
+    assert_eq!(bits(&got), bits(&want_mean));
+
+    shutdown.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
     handle.join().unwrap();
 }
