@@ -86,19 +86,4 @@ pub fn render_template(template_src: &str, context: HashMap<String, Value>) -> R
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fixed_now_unix_secs_renders_deterministic_utc_date() {
-        let tmpl = match ChatTemplate::parse("{{ strftime_now('%Y-%m-%d') }}|{{ strftime_now('%Y-%m-%dT%H:%M:%SZ') }}") {
-            Ok(t) => t.with_fixed_now_unix_secs(1_767_225_600),
-            Err(e) => panic!("parse failed: {e}"),
-        };
-        let rendered = match tmpl.render(HashMap::new()) {
-            Ok(s) => s,
-            Err(e) => panic!("render failed: {e}"),
-        };
-        assert_eq!(rendered, "2026-01-01|2026-01-01T00:00:00Z");
-    }
-}
+mod tests;

@@ -1,6 +1,7 @@
 //! Built-in Jinja2 filters and `is` tests used by GGUF `tokenizer.chat_template` programs.
 
-use super::value::Value;
+use super::methods::bounded_replace;
+use super::value::{MAX_INDENT, MAX_OUTPUT_BYTES, Value};
 use crate::{Error, Result};
 use std::cmp::Ordering;
 
@@ -101,7 +102,7 @@ pub fn apply_test(name: &str, val: &Value, args: &EvalArgs) -> Result<bool> {
             let n = val
                 .as_i64()
                 .ok_or_else(|| ferr("'divisibleby' target must be an integer"))?;
-            Ok(n % d == 0)
+            Ok(d == -1 || n.checked_rem(d) == Some(0))
         }
         "lower" => Ok(val.as_str().is_some_and(|s| {
             s.chars().any(char::is_alphabetic)
@@ -163,9 +164,9 @@ pub fn apply_filter(name: &str, val: Value, args: &EvalArgs) -> Result<Value> {
             }
         }
         "safe" => Ok(val),
-        "string" => Ok(Value::Str(val.render())),
+        "string" => Ok(Value::Str(val.try_render()?)),
         "escape" | "e" => {
-            let s = val.render();
+            let s = val.try_render()?;
             let mut out = String::with_capacity(s.len());
             for c in s.chars() {
                 match c {
@@ -180,7 +181,7 @@ pub fn apply_filter(name: &str, val: Value, args: &EvalArgs) -> Result<Value> {
             Ok(Value::Str(out))
         }
         "trim" | "strip" => {
-            let s = val.render();
+            let s = val.try_render()?;
             let trimmed = match args.get(0, "chars").and_then(Value::as_str) {
                 Some(cs) => s.trim_matches(|c: char| cs.contains(c)),
                 None => s.trim(),
@@ -188,7 +189,7 @@ pub fn apply_filter(name: &str, val: Value, args: &EvalArgs) -> Result<Value> {
             Ok(Value::Str(trimmed.to_string()))
         }
         "lstrip" => {
-            let s = val.render();
+            let s = val.try_render()?;
             let trimmed = match args.get(0, "chars").and_then(Value::as_str) {
                 Some(cs) => s.trim_start_matches(|c: char| cs.contains(c)),
                 None => s.trim_start(),
@@ -196,48 +197,60 @@ pub fn apply_filter(name: &str, val: Value, args: &EvalArgs) -> Result<Value> {
             Ok(Value::Str(trimmed.to_string()))
         }
         "rstrip" => {
-            let s = val.render();
+            let s = val.try_render()?;
             let trimmed = match args.get(0, "chars").and_then(Value::as_str) {
                 Some(cs) => s.trim_end_matches(|c: char| cs.contains(c)),
                 None => s.trim_end(),
             };
             Ok(Value::Str(trimmed.to_string()))
         }
-        "lower" => Ok(Value::Str(val.render().to_lowercase())),
-        "upper" => Ok(Value::Str(val.render().to_uppercase())),
-        "capitalize" => Ok(Value::Str(capitalize_str(&val.render()))),
-        "title" => Ok(Value::Str(title_str(&val.render()))),
+        "lower" => Ok(Value::Str(val.try_render()?.to_lowercase())),
+        "upper" => Ok(Value::Str(val.try_render()?.to_uppercase())),
+        "capitalize" => Ok(Value::Str(capitalize_str(&val.try_render()?))),
+        "title" => Ok(Value::Str(title_str(&val.try_render()?))),
         "replace" => {
-            let s = val.render();
+            let s = val.try_render()?;
             let old = args
                 .get(0, "old")
-                .map(Value::render)
-                .ok_or_else(|| ferr("replace filter requires 'old' argument"))?;
+                .ok_or_else(|| ferr("replace filter requires 'old' argument"))?
+                .try_render()?;
             let new = args
                 .get(1, "new")
-                .map(Value::render)
-                .ok_or_else(|| ferr("replace filter requires 'new' argument"))?;
-            let out = match args.get(2, "count").and_then(Value::as_i64) {
-                Some(c) if c >= 0 => s.replacen(&old, &new, c as usize),
-                _ => s.replace(&old, &new),
-            };
+                .ok_or_else(|| ferr("replace filter requires 'new' argument"))?
+                .try_render()?;
+            let out = bounded_replace(&s, &old, &new, args.get(2, "count").and_then(Value::as_i64))?;
             Ok(Value::Str(out))
         }
         "indent" => {
-            let s = val.render();
+            let s = val.try_render()?;
             let pad = match args.get(0, "width") {
-                Some(Value::Str(prefix)) => prefix.clone(),
-                Some(v) => " ".repeat(v.as_i64().unwrap_or(4).max(0) as usize),
+                Some(Value::Str(prefix)) => {
+                    if prefix.len() > MAX_INDENT {
+                        return Err(ferr(format!("indent prefix exceeds {MAX_INDENT} limit")));
+                    }
+                    prefix.clone()
+                }
+                Some(v) => {
+                    let n = v.as_i64().unwrap_or(4);
+                    if n > MAX_INDENT as i64 {
+                        return Err(ferr(format!("indent width exceeds {MAX_INDENT} limit")));
+                    }
+                    " ".repeat(n.max(0) as usize)
+                }
                 None => "    ".into(),
             };
             let first = args.bool_opt(1, "first", false);
             let blank = args.bool_opt(2, "blank", false);
-            let mut out = String::with_capacity(s.len() + 16);
+            let mut out = String::with_capacity(s.len().min(MAX_OUTPUT_BYTES));
             for (idx, line) in s.split('\n').enumerate() {
+                let do_indent = (idx > 0 || first) && (!line.is_empty() || blank);
+                let add = usize::from(idx > 0) + if do_indent { pad.len() } else { 0 } + line.len();
+                if out.len().saturating_add(add) > MAX_OUTPUT_BYTES {
+                    return Err(ferr("indent output exceeds 32 MiB limit"));
+                }
                 if idx > 0 {
                     out.push('\n');
                 }
-                let do_indent = (idx > 0 || first) && (!line.is_empty() || blank);
                 if do_indent {
                     out.push_str(&pad);
                 }
@@ -246,18 +259,24 @@ pub fn apply_filter(name: &str, val: Value, args: &EvalArgs) -> Result<Value> {
             Ok(Value::Str(out))
         }
         "format" => {
-            let fmt = val.render();
+            let fmt = val.try_render()?;
             Ok(Value::Str(printf_format(&fmt, &args.pos)?))
         }
         "tojson" => {
             let indent = match args.get(0, "indent") {
                 None | Some(Value::None | Value::Undefined) => None,
-                Some(v) => v.as_i64().map(|n| n.max(0) as usize),
+                Some(v) => match v.as_i64() {
+                    Some(n) if n > MAX_INDENT as i64 => {
+                        return Err(ferr(format!("tojson indent exceeds {MAX_INDENT} limit")));
+                    }
+                    Some(n) => Some(n.max(0) as usize),
+                    None => None,
+                },
             };
             let seps_owned: Option<(String, String)> = match args.get_kw("separators") {
                 None | Some(Value::None | Value::Undefined) => None,
                 Some(Value::List(v) | Value::Tuple(v)) if v.len() == 2 => {
-                    Some((v[0].render(), v[1].render()))
+                    Some((v[0].try_render()?, v[1].try_render()?))
                 }
                 Some(_) => {
                     return Err(ferr("tojson separators must be a 2-tuple (item_sep, key_sep)"));
@@ -286,19 +305,27 @@ pub fn apply_filter(name: &str, val: Value, args: &EvalArgs) -> Result<Value> {
             Ok(items.into_iter().next_back().unwrap_or(Value::Undefined))
         }
         "join" => {
-            let sep = args.get(0, "d").map_or_else(String::new, Value::render);
+            let sep = match args.get(0, "d") {
+                Some(v) => v.try_render()?,
+                None => String::new(),
+            };
             let attr = args.get(1, "attribute").and_then(Value::as_str);
             let items = val.iter_items()?;
             let mut out = String::new();
             for (i, item) in items.into_iter().enumerate() {
-                if i > 0 {
-                    out.push_str(&sep);
-                }
                 let piece = match attr {
                     Some(a) => extract_attr_path(&item, a),
                     None => item,
-                };
-                out.push_str(&piece.render());
+                }
+                .try_render()?;
+                let add = if i > 0 { sep.len().saturating_add(piece.len()) } else { piece.len() };
+                if out.len().saturating_add(add) > MAX_OUTPUT_BYTES {
+                    return Err(ferr("join output exceeds 32 MiB limit"));
+                }
+                if i > 0 {
+                    out.push_str(&sep);
+                }
+                out.push_str(&piece);
             }
             Ok(Value::Str(out))
         }
@@ -615,10 +642,21 @@ fn conv_int(val: &Value, base: i64) -> Option<i64> {
             } else {
                 (base as u32, rest)
             };
-            let v = i64::from_str_radix(digits, radix)
-                .ok()
-                .or_else(|| if radix == 10 { t.parse::<f64>().ok().map(|f| f as i64) } else { None })?;
-            Some(if neg { -v } else { v })
+            if digits.is_empty() || digits.starts_with(['+', '-']) {
+                return None;
+            }
+            if let Ok(u) = u64::from_str_radix(digits, radix) {
+                return Some(if neg {
+                    if u > i64::MAX as u64 { i64::MIN } else { -(u as i64) }
+                } else {
+                    i64::try_from(u).unwrap_or(i64::MAX)
+                });
+            }
+            if radix == 10 {
+                let f = t.parse::<f64>().ok().filter(|f| f.is_finite())?;
+                return Some(f as i64);
+            }
+            None
         }
         _ => None,
     }
@@ -660,7 +698,17 @@ fn printf_format(fmt: &str, args: &[Value]) -> Result<String> {
             while i < n && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            prec = fmt[s0..i].parse().ok();
+            let p = if s0 == i {
+                0usize
+            } else {
+                fmt[s0..i]
+                    .parse::<usize>()
+                    .map_err(|_| ferr(format!("format precision exceeds {MAX_INDENT} limit")))?
+            };
+            if p > MAX_INDENT {
+                return Err(ferr(format!("format precision exceeds {MAX_INDENT} limit")));
+            }
+            prec = Some(p);
         }
         let Some(&spec) = bytes.get(i) else {
             return Err(ferr("incomplete '%' format specifier"));
@@ -670,22 +718,26 @@ fn printf_format(fmt: &str, args: &[Value]) -> Result<String> {
             return Err(ferr("not enough arguments for format string"));
         };
         arg_idx += 1;
-        match spec {
-            b's' => out.push_str(&v.render()),
-            b'r' => out.push_str(&v.repr()),
+        let piece = match spec {
+            b's' => v.try_render()?,
+            b'r' => v.try_repr()?,
             b'd' | b'i' => {
                 let iv = conv_int(v, 10).ok_or_else(|| ferr("%d format requires a number"))?;
-                out.push_str(&iv.to_string());
+                iv.to_string()
             }
             b'f' => {
                 let fv = conv_float(v).ok_or_else(|| ferr("%f format requires a number"))?;
                 let p = prec.unwrap_or(6);
-                out.push_str(&format!("{fv:.p$}"));
+                format!("{fv:.p$}")
             }
             other => {
                 return Err(ferr(format!("unsupported format specifier '%{}'", other as char)));
             }
+        };
+        if out.len().saturating_add(piece.len()) > MAX_OUTPUT_BYTES {
+            return Err(ferr("format output exceeds 32 MiB limit"));
         }
+        out.push_str(&piece);
     }
     Ok(out)
 }

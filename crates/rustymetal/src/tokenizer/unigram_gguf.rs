@@ -31,16 +31,29 @@ pub(super) struct GgufNorm {
 }
 
 impl GgufNorm {
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        charsmap: Option<PrecompiledMap>,
+        user_defined: Vec<String>,
+        add_space_prefix: bool,
+        merge_spaces: bool,
+    ) -> Self {
+        Self { charsmap, user_defined, add_space_prefix, merge_spaces }
+    }
+
     pub(super) fn add_space_prefix(&self) -> bool {
         self.add_space_prefix
     }
 
     /// One normalised prefix of `s`: (replacement text, input bytes consumed).
     fn prefix<'a>(&'a self, s: &'a str) -> (&'a str, usize) {
-        if let Some(u) = self.user_defined.iter().find(|u| s.starts_with(u.as_str())) {
+        if let Some(u) = self.user_defined.iter().find(|u| !u.is_empty() && s.starts_with(u.as_str())) {
             return (&s[..u.len()], u.len());
         }
-        if let Some((len, rep)) = self.charsmap.as_ref().and_then(|m| m.longest_match(s.as_bytes())) {
+        if let Some((len, rep)) = self.charsmap.as_ref().and_then(|m| m.longest_match(s))
+            && len > 0
+            && s.is_char_boundary(len)
+        {
             return (rep, len);
         }
         let n = s.chars().next().map_or(1, char::len_utf8);
@@ -74,7 +87,12 @@ impl GgufNorm {
                     }
                 }
             }
-            i += used.max(1);
+            let adv = if used > 0 && text.is_char_boundary(i + used) {
+                used
+            } else {
+                text[i..].chars().next().map_or(text.len() - i, char::len_utf8)
+            };
+            i += adv;
         }
         out
     }
@@ -126,6 +144,9 @@ pub(super) fn from_gguf_header(h: &Header) -> Result<Option<Tokenizer>> {
         None => vec![0.0; n],
         Some(v) => v.as_array().and_then(ArrayValue::as_f32s).filter(|s| s.len() == n).ok_or_else(|| ferr("tokenizer.ggml.scores must be an f32 per token"))?.to_vec(),
     };
+    if let Some((idx, &bad)) = scores.iter().enumerate().find(|(_, s)| !s.is_finite()) {
+        return Err(ferr(format!("tokenizer.ggml.scores[{idx}] is non-finite ({bad})")));
+    }
     let charsmap = match get("tokenizer.ggml.precompiled_charsmap") {
         None => None,
         Some(v) => {
@@ -244,4 +265,165 @@ pub(super) fn from_gguf_header(h: &Header) -> Result<Option<Tokenizer>> {
         unigram: Some(unigram),
         chat_meta: super::gguf::extract_gguf_chat_meta(h, tokens),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Error;
+    use crate::json;
+
+    /// Build a SentencePiece Darts double-array trie blob matching the single byte `[0xC3]` -> `""`.
+    /// On `"é"` (`[0xC3, 0xA9]`), byte offset 1 is mid-codepoint.
+    fn mid_utf8_single_byte_trie() -> PrecompiledMap {
+        let mut trie = vec![0u32; 196];
+        // Root node 0 has offset 0, so byte 0xC3 transitions to node_pos = 0 ^ 0 ^ 0xC3 = 195.
+        // Node 195 carries label 0xC3, has_leaf = 1, offset = 1 -> leaf_pos = 195 ^ 1 = 194 (value 0).
+        trie[195] = (1u32 << 10) | (1u32 << 8) | 0xC3;
+        trie[194] = 0;
+
+        let trie_bytes = (trie.len() * 4) as u32;
+        let mut raw = Vec::with_capacity(4 + trie.len() * 4 + 1);
+        raw.extend_from_slice(&trie_bytes.to_le_bytes());
+        for u in trie {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        raw.push(0); // NUL-terminated empty replacement at offset 0
+
+        match PrecompiledMap::from_bytes(&raw) {
+            Ok(m) => m,
+            Err(e) => panic!("failed to build synthetic PrecompiledMap: {e}"),
+        }
+    }
+
+    /// Build a trie matching BOTH valid `[0xC3, 0xA9]` -> `"e"` AND mid-codepoint
+    /// `[0xC3, 0xA9, 0xC3]` -> `"X"`.
+    fn valid_plus_mid_utf8_trie() -> PrecompiledMap {
+        let mut trie = vec![0u32; 256];
+        trie[195] = (1u32 << 10) | 0xC3;
+        trie[107] = (2u32 << 10) | (1u32 << 8) | 0xA9;
+        trie[105] = 0;
+        trie[170] = (1u32 << 10) | (1u32 << 8) | 0xC3;
+        trie[171] = 2;
+
+        let trie_bytes = (trie.len() * 4) as u32;
+        let mut raw = Vec::with_capacity(4 + trie.len() * 4 + 4);
+        raw.extend_from_slice(&trie_bytes.to_le_bytes());
+        for u in trie {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        raw.extend_from_slice(b"e\0X\0");
+
+        match PrecompiledMap::from_bytes(&raw) {
+            Ok(m) => m,
+            Err(e) => panic!("failed to build synthetic PrecompiledMap: {e}"),
+        }
+    }
+
+    #[test]
+    fn precompiled_and_gguf_norm_reject_mid_utf8_trie_matches_without_panic() {
+        let map = mid_utf8_single_byte_trie();
+        assert_eq!(map.normalize("é"), "é");
+        assert_eq!(map.normalize("café!"), "café!");
+
+        let gguf_norm = GgufNorm::new_for_test(Some(map), Vec::new(), true, true);
+        assert_eq!(gguf_norm.normalize("é"), "▁é");
+        assert_eq!(gguf_norm.normalize("café ok"), "▁café▁ok");
+
+        let mixed = valid_plus_mid_utf8_trie();
+        assert_eq!(mixed.normalize("éé"), "ee");
+        let gguf_mixed = GgufNorm::new_for_test(Some(mixed), Vec::new(), false, false);
+        assert_eq!(gguf_mixed.normalize("éé"), "ee");
+    }
+
+    fn synthetic_t5_header(scores: Vec<f32>) -> Header {
+        Header {
+            version: 3,
+            alignment: 32,
+            data_start: 0,
+            metadata: vec![
+                ("tokenizer.ggml.model".into(), Value::String("t5".into())),
+                (
+                    "tokenizer.ggml.tokens".into(),
+                    Value::Array(ArrayValue::String(vec![
+                        "<pad>".into(),
+                        "</s>".into(),
+                        "<unk>".into(),
+                        "▁hello".into(),
+                        "▁world".into(),
+                    ])),
+                ),
+                (
+                    "tokenizer.ggml.token_type".into(),
+                    Value::Array(ArrayValue::I32(vec![3, 3, 2, 1, 1])),
+                ),
+                (
+                    "tokenizer.ggml.scores".into(),
+                    Value::Array(ArrayValue::F32(scores)),
+                ),
+                ("tokenizer.ggml.add_space_prefix".into(), Value::Bool(true)),
+            ],
+            tensors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn gguf_t5_unigram_rejects_non_finite_scores_with_format_error() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let h = synthetic_t5_header(vec![0.0, 0.0, 0.0, bad, -1.0]);
+            match from_gguf_header(&h) {
+                Err(Error::Format(msg)) => {
+                    assert!(
+                        msg.contains("non-finite"),
+                        "expected non-finite diagnostic for {bad}, got {msg:?}"
+                    );
+                }
+                other => {
+                    panic!("expected Err(Error::Format) for score {bad}, got {:?}", other.err());
+                }
+            }
+        }
+
+        // Control: finite scores load and segment cleanly (not collapsed to [unk_id]).
+        let ok_h = synthetic_t5_header(vec![0.0, 0.0, 0.0, -1.0, -2.0]);
+        let tok = match from_gguf_header(&ok_h) {
+            Ok(Some(t)) => t,
+            Ok(None) => panic!("expected Some(Tokenizer) for t5 header"),
+            Err(e) => panic!("expected finite t5 header to load, got {e}"),
+        };
+        let ids = match tok.encode("hello world", true) {
+            Ok(v) => v,
+            Err(e) => panic!("encode failed: {e}"),
+        };
+        assert_eq!(ids, vec![3, 4, 1]);
+    }
+
+    #[test]
+    fn hf_unigram_rejects_non_finite_score_with_format_error() {
+        let raw = r#"{
+            "model": {
+                "type": "Unigram",
+                "unk_id": 0,
+                "vocab": [["<unk>", 0.0], ["a", 1e400]]
+            }
+        }"#;
+        let parsed = match json::parse(raw) {
+            Ok(v) => v,
+            Err(e) => panic!("json parse failed: {e}"),
+        };
+        assert!(matches!(Unigram::from_hf_json(&parsed), Err(Error::Format(_))));
+
+        let ok_raw = r#"{
+            "model": {
+                "type": "Unigram",
+                "unk_id": 0,
+                "vocab": [["<unk>", 0.0], ["▁hi", -1.0]]
+            }
+        }"#;
+        let ok_parsed = match json::parse(ok_raw) {
+            Ok(v) => v,
+            Err(e) => panic!("json parse failed: {e}"),
+        };
+        assert!(matches!(Unigram::from_hf_json(&ok_parsed), Ok(Some(_))));
+    }
 }

@@ -3,16 +3,30 @@
 use super::ast::{BinOp, CallArgs, Expr, UnaryOp};
 use super::lexer::Tok;
 use super::parser::perr;
+use super::value::MAX_NESTING_DEPTH;
 use crate::Result;
 
 pub(super) struct ExprParser<'a> {
     toks: &'a [Tok],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> ExprParser<'a> {
     pub fn new(toks: &'a [Tok]) -> Self {
-        Self { toks, pos: 0 }
+        Self { toks, pos: 0, depth: 0 }
+    }
+
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return Err(perr(format!(
+                "expression nesting exceeds maximum depth ({MAX_NESTING_DEPTH})"
+            )));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     pub fn peek(&self) -> Option<&'a Tok> {
@@ -100,7 +114,7 @@ impl<'a> ExprParser<'a> {
         if allow_cond && self.eat_kw("if") {
             let cond = self.parse_or()?;
             let else_expr = if self.eat_kw("else") {
-                Some(Box::new(self.parse_expr(true)?))
+                Some(Box::new(self.nested(|p| p.parse_expr(true))?))
             } else {
                 None
             };
@@ -137,7 +151,7 @@ impl<'a> ExprParser<'a> {
     /// Level 8: `not` (looser than `is` and `in`, so `not x is defined` == `not (x is defined)`).
     fn parse_not(&mut self) -> Result<Expr> {
         if self.eat_kw("not") {
-            let inner = self.parse_not()?;
+            let inner = self.nested(Self::parse_not)?;
             Ok(Expr::Unary(UnaryOp::Not, Box::new(inner)))
         } else {
             self.parse_compare()
@@ -281,7 +295,7 @@ impl<'a> ExprParser<'a> {
     fn parse_pow(&mut self) -> Result<Expr> {
         let base = self.parse_unary(true)?;
         if self.eat(&Tok::StarStar) {
-            let exp = self.parse_pow()?;
+            let exp = self.nested(Self::parse_pow)?;
             Ok(Expr::Binary(BinOp::Pow, Box::new(base), Box::new(exp)))
         } else {
             Ok(base)
@@ -291,9 +305,9 @@ impl<'a> ExprParser<'a> {
     /// Levels 3 & 2: Unary `+` / `-` and filter chain `| name[(args)]`.
     fn parse_unary(&mut self, with_filter: bool) -> Result<Expr> {
         let mut expr = if self.eat(&Tok::Minus) {
-            Expr::Unary(UnaryOp::Neg, Box::new(self.parse_unary(false)?))
+            Expr::Unary(UnaryOp::Neg, Box::new(self.nested(|p| p.parse_unary(false))?))
         } else if self.eat(&Tok::Plus) {
-            Expr::Unary(UnaryOp::Pos, Box::new(self.parse_unary(false)?))
+            Expr::Unary(UnaryOp::Pos, Box::new(self.nested(|p| p.parse_unary(false))?))
         } else {
             let primary = self.parse_primary()?;
             self.parse_postfix(primary)?
@@ -366,77 +380,81 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse_subscript(&mut self, target: Expr) -> Result<Expr> {
-        let mut is_slice = false;
-        let start = if self.eat(&Tok::Colon) {
-            is_slice = true;
-            None
-        } else {
-            let e = self.parse_expr(true)?;
-            if self.eat(&Tok::Colon) {
+        self.nested(|p| {
+            let mut is_slice = false;
+            let start = if p.eat(&Tok::Colon) {
                 is_slice = true;
-            }
-            Some(e)
-        };
-
-        if !is_slice {
-            self.expect(&Tok::RBracket)?;
-            let idx = start.ok_or_else(|| perr("empty subscript '[]'"))?;
-            return Ok(Expr::Index(Box::new(target), Box::new(idx)));
-        }
-
-        let stop = if self.peek() == Some(&Tok::Colon) || self.peek() == Some(&Tok::RBracket) {
-            None
-        } else {
-            Some(Box::new(self.parse_expr(true)?))
-        };
-        let step = if self.eat(&Tok::Colon) {
-            if self.peek() == Some(&Tok::RBracket) {
                 None
             } else {
-                Some(Box::new(self.parse_expr(true)?))
+                let e = p.parse_expr(true)?;
+                if p.eat(&Tok::Colon) {
+                    is_slice = true;
+                }
+                Some(e)
+            };
+
+            if !is_slice {
+                p.expect(&Tok::RBracket)?;
+                let idx = start.ok_or_else(|| perr("empty subscript '[]'"))?;
+                return Ok(Expr::Index(Box::new(target), Box::new(idx)));
             }
-        } else {
-            None
-        };
-        self.expect(&Tok::RBracket)?;
-        Ok(Expr::Slice {
-            target: Box::new(target),
-            start: start.map(Box::new),
-            stop,
-            step,
+
+            let stop = if p.peek() == Some(&Tok::Colon) || p.peek() == Some(&Tok::RBracket) {
+                None
+            } else {
+                Some(Box::new(p.parse_expr(true)?))
+            };
+            let step = if p.eat(&Tok::Colon) {
+                if p.peek() == Some(&Tok::RBracket) {
+                    None
+                } else {
+                    Some(Box::new(p.parse_expr(true)?))
+                }
+            } else {
+                None
+            };
+            p.expect(&Tok::RBracket)?;
+            Ok(Expr::Slice {
+                target: Box::new(target),
+                start: start.map(Box::new),
+                stop,
+                step,
+            })
         })
     }
 
     pub fn parse_call_args(&mut self) -> Result<CallArgs> {
-        self.expect(&Tok::LParen)?;
-        let mut args = CallArgs::default();
-        if self.eat(&Tok::RParen) {
-            return Ok(args);
-        }
-        loop {
-            if let Some(Tok::Ident(k)) = self.peek()
-                && self.peek_n(1) == Some(&Tok::Assign)
-            {
-                let key = k.clone();
-                self.pos += 2;
-                let val = self.parse_expr(true)?;
-                args.kwargs.push((key, val));
-            } else {
-                if !args.kwargs.is_empty() {
-                    return Err(perr("positional argument follows keyword argument"));
-                }
-                args.pos.push(self.parse_expr(true)?);
+        self.nested(|p| {
+            p.expect(&Tok::LParen)?;
+            let mut args = CallArgs::default();
+            if p.eat(&Tok::RParen) {
+                return Ok(args);
             }
-            if self.eat(&Tok::Comma) {
-                if self.eat(&Tok::RParen) {
+            loop {
+                if let Some(Tok::Ident(k)) = p.peek()
+                    && p.peek_n(1) == Some(&Tok::Assign)
+                {
+                    let key = k.clone();
+                    p.pos += 2;
+                    let val = p.parse_expr(true)?;
+                    args.kwargs.push((key, val));
+                } else {
+                    if !args.kwargs.is_empty() {
+                        return Err(perr("positional argument follows keyword argument"));
+                    }
+                    args.pos.push(p.parse_expr(true)?);
+                }
+                if p.eat(&Tok::Comma) {
+                    if p.eat(&Tok::RParen) {
+                        break;
+                    }
+                } else {
+                    p.expect(&Tok::RParen)?;
                     break;
                 }
-            } else {
-                self.expect(&Tok::RParen)?;
-                break;
             }
-        }
-        Ok(args)
+            Ok(args)
+        })
     }
 
     /// Level 1: Literals, identifiers, `(expr)` / `(a, b)`, `[...]`, `{k: v, ...}`.
@@ -467,72 +485,72 @@ impl<'a> ExprParser<'a> {
                     _ => Ok(Expr::Ident(id)),
                 }
             }
-            Some(Tok::LParen) => {
-                self.pos += 1;
-                if self.eat(&Tok::RParen) {
+            Some(Tok::LParen) => self.nested(|p| {
+                p.pos += 1;
+                if p.eat(&Tok::RParen) {
                     return Ok(Expr::Tuple(Vec::new()));
                 }
-                let first = self.parse_expr(true)?;
-                if self.eat(&Tok::Comma) {
+                let first = p.parse_expr(true)?;
+                if p.eat(&Tok::Comma) {
                     let mut items = vec![first];
-                    if !self.eat(&Tok::RParen) {
+                    if !p.eat(&Tok::RParen) {
                         loop {
-                            items.push(self.parse_expr(true)?);
-                            if self.eat(&Tok::Comma) {
-                                if self.eat(&Tok::RParen) {
+                            items.push(p.parse_expr(true)?);
+                            if p.eat(&Tok::Comma) {
+                                if p.eat(&Tok::RParen) {
                                     break;
                                 }
                             } else {
-                                self.expect(&Tok::RParen)?;
+                                p.expect(&Tok::RParen)?;
                                 break;
                             }
                         }
                     }
                     Ok(Expr::Tuple(items))
                 } else {
-                    self.expect(&Tok::RParen)?;
+                    p.expect(&Tok::RParen)?;
                     Ok(first)
                 }
-            }
-            Some(Tok::LBracket) => {
-                self.pos += 1;
+            }),
+            Some(Tok::LBracket) => self.nested(|p| {
+                p.pos += 1;
                 let mut items = Vec::new();
-                if !self.eat(&Tok::RBracket) {
+                if !p.eat(&Tok::RBracket) {
                     loop {
-                        items.push(self.parse_expr(true)?);
-                        if self.eat(&Tok::Comma) {
-                            if self.eat(&Tok::RBracket) {
+                        items.push(p.parse_expr(true)?);
+                        if p.eat(&Tok::Comma) {
+                            if p.eat(&Tok::RBracket) {
                                 break;
                             }
                         } else {
-                            self.expect(&Tok::RBracket)?;
+                            p.expect(&Tok::RBracket)?;
                             break;
                         }
                     }
                 }
                 Ok(Expr::List(items))
-            }
-            Some(Tok::LBrace) => {
-                self.pos += 1;
+            }),
+            Some(Tok::LBrace) => self.nested(|p| {
+                p.pos += 1;
                 let mut pairs = Vec::new();
-                if !self.eat(&Tok::RBrace) {
+                if !p.eat(&Tok::RBrace) {
                     loop {
-                        let k = self.parse_expr(true)?;
-                        self.expect(&Tok::Colon)?;
-                        let v = self.parse_expr(true)?;
+                        let k = p.parse_expr(true)?;
+                        p.expect(&Tok::Colon)?;
+                        let v = p.parse_expr(true)?;
                         pairs.push((k, v));
-                        if self.eat(&Tok::Comma) {
-                            if self.eat(&Tok::RBrace) {
+                        if p.eat(&Tok::Comma) {
+                            if p.eat(&Tok::RBrace) {
                                 break;
                             }
                         } else {
-                            self.expect(&Tok::RBrace)?;
+                            p.expect(&Tok::RBrace)?;
                             break;
                         }
                     }
                 }
                 Ok(Expr::Map(pairs))
-            }
+            }),
             other => Err(perr(format!("expected expression, got {other:?}"))),
         }
     }

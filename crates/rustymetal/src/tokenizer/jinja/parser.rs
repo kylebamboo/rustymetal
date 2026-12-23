@@ -3,6 +3,7 @@
 use super::ast::{AssignTarget, CallArgs, MacroDef, MacroParam, Stmt};
 use super::expr_parser::ExprParser;
 use super::lexer::{Piece, Tok};
+use super::value::MAX_NESTING_DEPTH;
 use crate::{Error, Result};
 
 pub(super) fn perr(msg: impl Into<String>) -> Error {
@@ -12,7 +13,7 @@ pub(super) fn perr(msg: impl Into<String>) -> Error {
 /// Parse lexed [`Piece`]s into a top-level statement block.
 pub fn parse_pieces(pieces: &[Piece]) -> Result<Vec<Stmt>> {
     let mut p = BlockParser { pieces, pos: 0 };
-    let (stmts, stop) = p.parse_until(&[])?;
+    let (stmts, stop) = p.parse_until(&[], 0)?;
     if let Some(kw) = stop {
         return Err(perr(format!("unexpected '{{% {kw} %}}' at top level")));
     }
@@ -25,7 +26,16 @@ struct BlockParser<'a> {
 }
 
 impl<'a> BlockParser<'a> {
-    fn parse_until(&mut self, end_keywords: &[&str]) -> Result<(Vec<Stmt>, Option<String>)> {
+    fn parse_until(
+        &mut self,
+        end_keywords: &[&str],
+        depth: usize,
+    ) -> Result<(Vec<Stmt>, Option<String>)> {
+        if depth > MAX_NESTING_DEPTH {
+            return Err(perr(format!(
+                "template block nesting exceeds maximum depth ({MAX_NESTING_DEPTH})"
+            )));
+        }
         let mut out = Vec::new();
         while self.pos < self.pieces.len() {
             match &self.pieces[self.pos] {
@@ -51,15 +61,15 @@ impl<'a> BlockParser<'a> {
                     }
                     self.pos += 1;
                     match kw.as_str() {
-                        "if" => out.push(self.parse_if(&toks[1..])?),
-                        "for" => out.push(self.parse_for(&toks[1..])?),
-                        "set" => out.push(self.parse_set(&toks[1..])?),
-                        "macro" => out.push(Stmt::Macro(self.parse_macro(&toks[1..])?)),
+                        "if" => out.push(self.parse_if(&toks[1..], depth + 1)?),
+                        "for" => out.push(self.parse_for(&toks[1..], depth + 1)?),
+                        "set" => out.push(self.parse_set(&toks[1..], depth + 1)?),
+                        "macro" => out.push(Stmt::Macro(self.parse_macro(&toks[1..], depth + 1)?)),
                         "generation" => {
                             if toks.len() > 1 {
                                 return Err(perr("{% generation %} takes no arguments"));
                             }
-                            let (body, end) = self.parse_until(&["endgeneration"])?;
+                            let (body, end) = self.parse_until(&["endgeneration"], depth + 1)?;
                             if end.as_deref() != Some("endgeneration") {
                                 return Err(perr(
                                     "unclosed {% generation %} (expected {% endgeneration %})",
@@ -115,7 +125,7 @@ impl<'a> BlockParser<'a> {
         Ok(())
     }
 
-    fn parse_if(&mut self, cond_toks: &[Tok]) -> Result<Stmt> {
+    fn parse_if(&mut self, cond_toks: &[Tok], depth: usize) -> Result<Stmt> {
         let mut ep = ExprParser::new(cond_toks);
         let first_cond = ep.parse_expr(true)?;
         ep.expect_end()?;
@@ -123,7 +133,7 @@ impl<'a> BlockParser<'a> {
         let mut branches = Vec::new();
         let mut cur_cond = first_cond;
         loop {
-            let (body, stop) = self.parse_until(&["elif", "else", "endif"])?;
+            let (body, stop) = self.parse_until(&["elif", "else", "endif"], depth)?;
             branches.push((cur_cond, body));
             match stop.as_deref() {
                 Some("elif") => {
@@ -137,7 +147,7 @@ impl<'a> BlockParser<'a> {
                 }
                 Some("else") => {
                     self.consume_simple_end("else")?;
-                    let (else_body, end_if) = self.parse_until(&["endif"])?;
+                    let (else_body, end_if) = self.parse_until(&["endif"], depth)?;
                     if end_if.as_deref() != Some("endif") {
                         return Err(perr("expected {% endif %}"));
                     }
@@ -153,7 +163,7 @@ impl<'a> BlockParser<'a> {
         }
     }
 
-    fn parse_for(&mut self, head_toks: &[Tok]) -> Result<Stmt> {
+    fn parse_for(&mut self, head_toks: &[Tok], depth: usize) -> Result<Stmt> {
         let mut ep = ExprParser::new(head_toks);
         let first_name = ep.expect_ident()?;
         let target = if ep.eat(&Tok::Comma) {
@@ -179,11 +189,11 @@ impl<'a> BlockParser<'a> {
         };
         ep.expect_end()?;
 
-        let (body, stop) = self.parse_until(&["else", "endfor"])?;
+        let (body, stop) = self.parse_until(&["else", "endfor"], depth)?;
         let else_body = match stop.as_deref() {
             Some("else") => {
                 self.consume_simple_end("else")?;
-                let (eb, end) = self.parse_until(&["endfor"])?;
+                let (eb, end) = self.parse_until(&["endfor"], depth)?;
                 if end.as_deref() != Some("endfor") {
                     return Err(perr("expected {% endfor %}"));
                 }
@@ -199,7 +209,7 @@ impl<'a> BlockParser<'a> {
         Ok(Stmt::For { target, iter, filter, body, else_body })
     }
 
-    fn parse_set(&mut self, toks: &[Tok]) -> Result<Stmt> {
+    fn parse_set(&mut self, toks: &[Tok], depth: usize) -> Result<Stmt> {
         let mut ep = ExprParser::new(toks);
         let first = ep.expect_ident()?;
 
@@ -252,7 +262,7 @@ impl<'a> BlockParser<'a> {
             filters.push((fname, args));
         }
         ep.expect_end()?;
-        let (body, end) = self.parse_until(&["endset"])?;
+        let (body, end) = self.parse_until(&["endset"], depth)?;
         if end.as_deref() != Some("endset") {
             return Err(perr("unclosed block {% set %} (expected {% endset %})"));
         }
@@ -260,7 +270,7 @@ impl<'a> BlockParser<'a> {
         Ok(Stmt::SetBlock { name: first, filters, body })
     }
 
-    fn parse_macro(&mut self, toks: &[Tok]) -> Result<MacroDef> {
+    fn parse_macro(&mut self, toks: &[Tok], depth: usize) -> Result<MacroDef> {
         let mut ep = ExprParser::new(toks);
         let name = ep.expect_ident()?;
         if !ep.eat(&Tok::LParen) {
@@ -287,7 +297,7 @@ impl<'a> BlockParser<'a> {
             }
         }
         ep.expect_end()?;
-        let (body, end) = self.parse_until(&["endmacro"])?;
+        let (body, end) = self.parse_until(&["endmacro"], depth)?;
         if end.as_deref() != Some("endmacro") {
             return Err(perr("unclosed {% macro %} (expected {% endmacro %})"));
         }

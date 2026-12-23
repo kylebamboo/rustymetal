@@ -157,12 +157,13 @@ fn apply_strip_left(raw_buf: &mut String, source: &str, tag_start: usize, mode: 
         }
         StripLeft::LstripBlock => {
             let prefix = &source.as_bytes()[..tag_start];
-            let line_start = prefix
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |idx| idx + 1);
-            let indent = &prefix[line_start..tag_start];
-            if !indent.is_empty() && indent.iter().all(|&b| b == b' ' || b == b'\t') {
+            let mut i = tag_start;
+            while i > 0 && matches!(prefix[i - 1], b' ' | b'\t') {
+                i -= 1;
+            }
+            let at_line_start = i == 0 || prefix[i - 1] == b'\n';
+            let indent = &prefix[i..tag_start];
+            if at_line_start && !indent.is_empty() {
                 let drop_n = indent.len().min(raw_buf.len());
                 let tail = &raw_buf.as_bytes()[raw_buf.len() - drop_n..];
                 if tail == indent {
