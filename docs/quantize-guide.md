@@ -40,7 +40,7 @@ CLI_QUANTIZE §1.2.
 
 Norms and other 1-D tensors are copied. A matrix whose rows are not a multiple of 256 falls back
 as llama.cpp does (Q4_K to Q5_0, Q6_K to Q8_0, else F16). The mixes (`q4_k_m` and the other
-K-quant mixes) know 19 architectures (`K_MIX_ARCHS` in `gguf_quantize/plan.rs`, including `nemochonk`; CLI_QUANTIZE §1.2); the uniform types work for any architecture.
+K-quant mixes) know 21 architectures (`K_MIX_ARCHS` in `gguf_quantize/plan.rs`, including `nemochonk`, `inkling2`, `inkling2_loop`; CLI_QUANTIZE §1.2); the uniform types work for any architecture.
 
 ## From a Hugging Face directory
 

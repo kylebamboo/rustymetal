@@ -10,14 +10,18 @@ use tmp_path::TmpPath;
 
 use rustymetal::finetune::{FullTrainConfig, FullTrainer};
 use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, GgufLoadOptions, Header, Value};
+use rustymetal::gguf_quantize::{
+    PlanOverrides, QuantImatrix, QuantType, QuantizeOptions, plan_overridden, quantize_gguf,
+};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
-use rustymetal::imatrix::{CollectOptions, ImatrixCollector};
+use rustymetal::imatrix::{CollectOptions, Imatrix, ImatrixCollector, collect_imatrix};
 use rustymetal::inkling2::{
     Inkling2Controller, ShortConvWeight, depth_mix, l2_clip_f32, loop_control, shortconv, situ_f32,
     softcap_f32, tanh_f32,
 };
 use rustymetal::kvcache::{KvCacheConfig, KvQuant, KvUse};
 use rustymetal::lora::{LoraAdapter, LoraConfig};
+use rustymetal::offload::{OffloadMode, OffloadOptions};
 use rustymetal::nn::{Linear, Projections};
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{Array, Device, Dtype, Error, MatmulImpl};
@@ -57,6 +61,10 @@ struct SynthInklingOpts {
     vocab_unpadded_override: Option<u32>,
     /// Optional override for `(d, h, hkv, hd)` (default `(32, 4, 2, 8)`).
     dims_override: Option<(usize, usize, usize, usize)>,
+    /// Optional override for `expert_feed_forward_length` (default `32`).
+    im_override: Option<usize>,
+    /// Optional `(layer_idx, attn_norm_const, attn_proj_scale)` for overflow atomicity tests.
+    attn_norm_override: Option<(usize, f32, f32)>,
 }
 
 impl Default for SynthInklingOpts {
@@ -75,6 +83,8 @@ impl Default for SynthInklingOpts {
             extra_tensor: None,
             vocab_unpadded_override: None,
             dims_override: None,
+            im_override: None,
+            attn_norm_override: None,
         }
     }
 }
@@ -113,7 +123,7 @@ fn write_synth_inkling_gguf(path: &Path, o: &SynthInklingOpts) {
     let (d, h, hkv, hd) = o.dims_override.unwrap_or((32, 4, 2, 8));
     let (d_rel, rel_ext, swa_w) = (4usize, 8usize, 4usize);
     let (n_layers, res_blk, k_conv) = (6usize, 2usize, 4usize);
-    let (n_exp, top_k, im) = (4usize, 2usize, 32usize);
+    let (n_exp, top_k, im) = (4usize, 2usize, o.im_override.unwrap_or(32usize));
     let (v_pad, v_unpad_real) = (64usize, 50usize);
     let v_unpad_meta = o.vocab_unpadded_override.unwrap_or(v_unpad_real as u32);
     let is_swa = vec![true, false, true, false, true, false];
@@ -200,7 +210,13 @@ fn write_synth_inkling_gguf(path: &Path, o: &SynthInklingOpts) {
         seed += 1;
         let n_el: usize = dims.iter().product();
         let vals = if name.ends_with("norm.weight") {
-            synth_vals(n_el, seed, 0.2).into_iter().map(|v| 1.0 + v).collect()
+            if let Some((li, norm_c, _)) = o.attn_norm_override
+                && name == format!("blk.{li}.attn_norm.weight")
+            {
+                vec![norm_c; n_el]
+            } else {
+                synth_vals(n_el, seed, 0.2).into_iter().map(|v| 1.0 + v).collect()
+            }
         } else if scale == 0.0 {
             vec![0.0f32; n_el]
         } else {
@@ -219,13 +235,14 @@ fn write_synth_inkling_gguf(path: &Path, o: &SynthInklingOpts) {
     for (i, &swa) in is_swa.iter().enumerate() {
         let p = |s: &str| format!("blk.{i}.{s}");
         let ext = if swa { swa_w } else { rel_ext };
-        add(p("attn_q.weight"), w_ty, vec![d, h * hd], 0.4);
-        add(p("attn_k.weight"), w_ty, vec![d, hkv * hd], 0.4);
-        add(p("attn_v.weight"), w_ty, vec![d, hkv * hd], 0.4);
+        let proj_mul = o.attn_norm_override.filter(|&(li, _, _)| li == i).map_or(1.0, |(_, _, s)| s);
+        add(p("attn_q.weight"), w_ty, vec![d, h * hd], 0.4 * proj_mul);
+        add(p("attn_k.weight"), w_ty, vec![d, hkv * hd], 0.4 * proj_mul);
+        add(p("attn_v.weight"), w_ty, vec![d, hkv * hd], 0.4 * proj_mul);
         add(p("attn_output.weight"), f_ty, vec![h * hd, d], 0.4);
-        add(p("attn_gate.weight"), w_ty, vec![d, h * hd], 0.5);
-        add(p("attn_rel.weight"), w_ty, vec![d, h * d_rel], 0.5);
-        add(p("attn_sink_proj.weight"), w_ty, vec![d, h], 0.7 * o.sink_scale);
+        add(p("attn_gate.weight"), w_ty, vec![d, h * hd], 0.5 * proj_mul);
+        add(p("attn_rel.weight"), w_ty, vec![d, h * d_rel], 0.5 * proj_mul);
+        add(p("attn_sink_proj.weight"), w_ty, vec![d, h], 0.7 * o.sink_scale * proj_mul);
         add(p("attn_q_clip.weight"), GgmlType::F32, vec![hd, h], 1.2);
         add(p("attn_rel_clip.weight"), GgmlType::F32, vec![d_rel, h], 1.2);
         add(p("attn_rel_bias.weight"), GgmlType::F32, vec![d_rel, ext], 0.9 * o.rel_bias_scale);
