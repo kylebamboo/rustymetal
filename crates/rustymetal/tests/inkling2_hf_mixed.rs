@@ -16,6 +16,11 @@ use rustymetal::moe::Experts;
 use rustymetal::nn::{Linear, LlamaModel, Weights};
 use rustymetal::{Array, Device, Dtype, Error, ExecMode, GgufFormat, GgufWeight};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Serializes tests that open mapped weight files so global `alloc::mapped_bytes()` assertions
+/// never observe transient mapped windows held by a sibling test thread.
+static MAPPED_LOCK: Mutex<()> = Mutex::new(());
 
 fn make_tmp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -358,6 +363,7 @@ fn ref_mxfp8_f32(q: u8, e: u8) -> f32 {
 
 #[test]
 fn inkling2_hf_mixed_nvfp4_mxfp8_loop_0ulp_gpu_eq_cpu() {
+    let _guard = MAPPED_LOCK.lock().unwrap();
     let fx = build_mixed_fixture("mixed-loop", true, true);
     let m_cpu = LlamaModel::load(&fx.dir, Device::Cpu).unwrap();
     let mut m_gpu = LlamaModel::load(&fx.dir, Device::Gpu).unwrap();
@@ -455,6 +461,7 @@ fn inkling2_hf_mixed_nvfp4_mxfp8_loop_0ulp_gpu_eq_cpu() {
 
 #[test]
 fn inkling2_hf_to_gguf_streaming_bf16_roundtrip_and_ple_only_refusal() {
+    let _guard = MAPPED_LOCK.lock().unwrap();
     let fx = build_mixed_fixture("hf-to-gguf", true, true);
     let out_gguf = fx.dir.join("out.gguf");
 
@@ -503,6 +510,7 @@ fn inkling2_hf_to_gguf_streaming_bf16_roundtrip_and_ple_only_refusal() {
 
 #[test]
 fn inkling2_hf_pinned_errors_and_security_guards() {
+    let _guard = MAPPED_LOCK.lock().unwrap();
     // #25: weight_map .. path traversal in nn/weights.rs
     let d25 = make_tmp_dir("err25");
     std::fs::write(d25.join("model.safetensors.index.json"), r#"{"weight_map":{"a":"../evil.safetensors"}}"#).unwrap();
@@ -644,6 +652,57 @@ fn nvfp4_from_planes_and_daz_safe_mxfp8_edge_cases() {
     assert!(v_e0 > 0.0 && v_e0.is_normal());
     assert_eq!(v_e0.to_bits(), (7.0_f32 * f32::from_bits(6 << 23)).to_bits()); // 7 * 2^-121
     assert_ne!(f32_to_bf16(v_e0), 0);
+}
+
+#[test]
+fn inkling2_hf_detaches_mapped_windows_and_releases_quant_pages() {
+    let _guard = MAPPED_LOCK.lock().unwrap();
+    let fx = build_mixed_fixture("detach-mapped", true, true);
+    assert_eq!(rustymetal::alloc::mapped_bytes(), 0, "baseline mapped_bytes must be 0");
+
+    // 1. Standard LlamaModel::load drops Weights after detaching floats -> 0 pinned mapped bytes.
+    let m_gpu = LlamaModel::load(&fx.dir, Device::Gpu).unwrap();
+    assert_eq!(m_gpu.weight_bytes_split().1, 0, "no model weight may retain mapped window storage");
+    assert_eq!(
+        rustymetal::alloc::mapped_bytes(),
+        0,
+        "LlamaModel::load must not pin raw FileImage mapped windows after dropping Weights"
+    );
+    drop(m_gpu);
+
+    // 2. Direct Weights::open_dir + load_with_weights proves raw quant pages are released via madvise.
+    let w = Weights::open_dir(&fx.dir, Device::Gpu).unwrap();
+    let m_direct = LlamaModel::load_with_weights(&fx.dir, &w, Device::Gpu).unwrap();
+    let released = w.released_bytes();
+    assert!(released > 0, "expected w.released_bytes() > 0 after repacking NVFP4/MXFP8, got 0");
+    drop(w);
+    assert_eq!(m_direct.weight_bytes_split().1, 0);
+    assert_eq!(
+        rustymetal::alloc::mapped_bytes(),
+        0,
+        "dropping Weights after load_with_weights must leave 0 mapped_bytes"
+    );
+    drop(m_direct);
+
+    // 3. Should-fix #2: checked config overflow on untrusted loop_config.num_passes
+    let fx_ovf = build_mixed_fixture("cfg-ovf", false, false);
+    let c_ovf = std::fs::read_to_string(fx_ovf.dir.join("config.json"))
+        .unwrap()
+        .replace("\"num_passes\": 2", "\"num_passes\": 18446744073709551615");
+    std::fs::write(fx_ovf.dir.join("config.json"), c_ovf).unwrap();
+    assert!(matches!(LlamaModel::load(&fx_ovf.dir, Device::Cpu), Err(Error::Format(_))));
+
+    // 4. Should-fix #4: hf-to-gguf refuses overwriting config.json / hf_quant_config.json
+    let mut opts = ConvertOptions::new(GgmlType::BF16);
+    opts.text_only = true;
+    assert!(matches!(
+        convert_hf_dir(&fx.dir, &fx.dir.join("config.json"), &opts),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        convert_hf_dir(&fx.dir, &fx.dir.join("hf_quant_config.json"), &opts),
+        Err(Error::InvalidArgument(_))
+    ));
 }
 
 #[test]

@@ -65,7 +65,9 @@ pub(super) fn convert_dir(dir: &Path, output: &Path, opts: &ConvertOptions) -> R
     }
     let out = crate::gguf_write::ReplacingFile::create(output)?;
     let paths: Vec<PathBuf> = shard_paths(dir)?;
-    if paths.iter().any(|p| std::fs::canonicalize(p).is_ok_and(|c| c == out.target())) {
+    let mut inputs = super::input_files(dir)?;
+    inputs.push(dir.join("hf_quant_config.json"));
+    if inputs.iter().any(|p| std::fs::canonicalize(p).is_ok_and(|c| c == out.target())) {
         return Err(Error::InvalidArgument(format!("output {} is one of the input files", output.display())));
     }
     let raw_cfg = read_json(&dir.join("config.json"))?;
@@ -160,12 +162,31 @@ fn plan_tensors(
         seen.insert(name.to_string());
         Ok(e)
     };
-    let check_float = |e: &ShardEntry, name: &str, want: &[usize]| -> Result<()> {
+    let check_float_dtype = |e: &ShardEntry, name: &str| -> Result<()> {
         if !matches!(e.dtype.as_str(), "BF16" | "F16" | "F32") {
             return Err(Error::Format(format!("inkling2 hf: {name:?} expected float dtype, got {}", e.dtype)));
         }
+        Ok(())
+    };
+    let check_float = |e: &ShardEntry, name: &str, want: &[usize]| -> Result<()> {
+        check_float_dtype(e, name)?;
         if e.shape != want {
             return Err(Error::Format(format!("inkling2 hf: {name:?} has shape {:?}, expected {want:?}", e.shape)));
+        }
+        Ok(())
+    };
+    let check_query = |e: &ShardEntry, name: &str, q_cnt: usize| -> Result<()> {
+        check_float_dtype(e, name)?;
+        let ok = (q_cnt == 1 && (e.shape == [d] || e.shape == [1, d])) || e.shape == [q_cnt, d];
+        if !ok {
+            return Err(Error::Format(format!("inkling2 hf: query {name:?} has shape {:?}, expected [{q_cnt}, {d}]", e.shape)));
+        }
+        Ok(())
+    };
+    let check_sconv = |e: &ShardEntry, name: &str, ch: usize| -> Result<()> {
+        check_float_dtype(e, name)?;
+        if !(e.shape == [ch, 1, k_conv] || e.shape == [ch, k_conv]) {
+            return Err(Error::Format(format!("inkling2 hf: shortconv {name:?} has shape {:?}, expected [{ch}, 1, {k_conv}] or [{ch}, {k_conv}]", e.shape)));
         }
         Ok(())
     };
@@ -187,9 +208,7 @@ fn plan_tensors(
 
     let oq_name = format!("{prefix}attn_res.output_query");
     let e_oq = need(&index, &mut seen, &oq_name)?;
-    if !(e_oq.shape == [d] || e_oq.shape == [1, d]) {
-        return Err(Error::Format(format!("inkling2 hf: {oq_name:?} has shape {:?}, expected [{d}]", e_oq.shape)));
-    }
+    check_query(&e_oq, &oq_name, 1)?;
     push(oq_name, "output_res_query.weight".into(), vec![d], e_oq.dtype.clone(), GgmlType::F32, InkSource::Direct(e_oq));
 
     let unembed_name = format!("{prefix}unembed.weight");
@@ -242,9 +261,7 @@ fn plan_tensors(
             for (hf_s, gg_s) in [("attn.k_sconv.weight", "attn_k_conv.weight"), ("attn.v_sconv.weight", "attn_v_conv.weight")] {
                 let cn = format!("{lp}.{hf_s}");
                 let e_c = need(&index, &mut seen, &cn)?;
-                if !(e_c.shape == [kv_dim, 1, k_conv] || e_c.shape == [kv_dim, k_conv]) {
-                    return Err(Error::Format(format!("inkling2 hf: {cn:?} shape {:?}", e_c.shape)));
-                }
+                check_sconv(&e_c, &cn, kv_dim)?;
                 push(cn, gp(gg_s), vec![k_conv, kv_dim], e_c.dtype.clone(), GgmlType::F32, InkSource::Direct(e_c));
             }
         } else {
@@ -282,9 +299,7 @@ fn plan_tensors(
         for (hf_s, gg_s) in [("attn_sconv.weight", "attn_post_conv.weight"), ("mlp_sconv.weight", "ffn_post_conv.weight")] {
             let cn = format!("{lp}.{hf_s}");
             let e_c = need(&index, &mut seen, &cn)?;
-            if !(e_c.shape == [d, 1, k_conv] || e_c.shape == [d, k_conv]) {
-                return Err(Error::Format(format!("inkling2 hf: {cn:?} shape {:?}", e_c.shape)));
-            }
+            check_sconv(&e_c, &cn, d)?;
             push(cn, gp(gg_s), vec![k_conv, d], e_c.dtype.clone(), GgmlType::F32, InkSource::Direct(e_c));
         }
 
@@ -292,11 +307,13 @@ fn plan_tensors(
             let q_cnt = if is_swa { 1 } else { 3 };
             let aq_n = format!("{prefix}attn_res.attn_queries.{}", i - 1);
             let e_aq = need(&index, &mut seen, &aq_n)?;
+            check_query(&e_aq, &aq_n, q_cnt)?;
             let dims = if q_cnt == 1 { vec![d] } else { vec![d, q_cnt] };
             push(aq_n, gp("attn_res_query.weight"), dims, e_aq.dtype.clone(), GgmlType::F32, InkSource::Direct(e_aq));
         }
         let mq_n = format!("{prefix}attn_res.mlp_queries.{i}");
         let e_mq = need(&index, &mut seen, &mq_n)?;
+        check_query(&e_mq, &mq_n, 1)?;
         push(mq_n, gp("ffn_res_query.weight"), vec![d], e_mq.dtype.clone(), GgmlType::F32, InkSource::Direct(e_mq));
 
         let fn_n = format!("{lp}.mlp_norm.weight");

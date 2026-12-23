@@ -178,9 +178,16 @@ pub(crate) fn parse_inkling2_hf_config(root: &Json) -> Result<(Config, Inkling2C
         return Err(cfg_err("inkling2: invalid MoE expert parameters"));
     }
 
-    let n_channels = (2usize)
-        .checked_mul(num_kv_heads * head_dim)
-        .and_then(|a| a.checked_add(2 * hidden_size))
+    let q_dim = num_heads.checked_mul(head_dim).ok_or_else(|| cfg_err("inkling2: q_dim overflow"))?;
+    let kv_dim = num_kv_heads.checked_mul(head_dim).ok_or_else(|| cfg_err("inkling2: kv_dim overflow"))?;
+    let _rel_dim = num_heads.checked_mul(relative_length).ok_or_else(|| cfg_err("inkling2: rel_dim overflow"))?;
+    let _two_im = moe_intermediate_size.checked_mul(2).ok_or_else(|| cfg_err("inkling2: 2*im overflow"))?;
+    let two_d = hidden_size.checked_mul(2).ok_or_else(|| cfg_err("inkling2: 2*hidden_size overflow"))?;
+    let _k_conv_hkv = shortconv_l_cache.checked_mul(num_kv_heads).ok_or_else(|| cfg_err("inkling2: k_conv*hkv overflow"))?;
+    let _ = q_dim;
+    let n_channels = kv_dim
+        .checked_mul(2)
+        .and_then(|a| a.checked_add(two_d))
         .ok_or_else(|| cfg_err("inkling2: sconv channel overflow"))?;
     if n_channels
         .checked_mul(shortconv_l_cache - 1)
@@ -217,7 +224,10 @@ pub(crate) fn parse_inkling2_hf_config(root: &Json) -> Result<(Config, Inkling2C
                 "inkling2: invalid loop core [{core_start}, {core_end}) with block size {attn_res_block_size}, {num_passes} passes or gate rank {gate_rank}"
             )));
         }
-        let n_slot = num_layers + (num_passes - 1) * (core_end - core_start);
+        let n_slot = (num_passes - 1)
+            .checked_mul(core_end - core_start)
+            .and_then(|x| num_layers.checked_add(x))
+            .ok_or_else(|| cfg_err("inkling2: cache_slots overflow"))?;
         if n_slot > MAX_LOOP_CACHE_SLOTS {
             return Err(Error::Unsupported(format!(
                 "inkling2: {n_slot} cache slots exceed maximum {MAX_LOOP_CACHE_SLOTS}"
@@ -332,6 +342,14 @@ pub(crate) fn load_with_options(
     if visual_count > 0 {
         eprintln!("inkling2 hf: note: skipping {visual_count} model.visual.* vision tower tensors");
     }
+    let has_quant = quant_map.values().any(|&s| matches!(s, HfQuantSpec::Nvfp4 | HfQuantSpec::Mxfp8))
+        || w.names().any(|n| {
+            !n.starts_with("model.visual.")
+                && !n.starts_with("mtp.")
+                && w.file_entry(n).is_some_and(|e| matches!(e.dtype.as_str(), "U8" | "F8_E4M3"))
+        });
+    let has_skipped = visual_count > 0 || w.names().any(|n| n.starts_with("mtp."));
+    let detach_floats = has_quant || has_skipped;
 
     let embed_name = w
         .names()
@@ -350,17 +368,24 @@ pub(crate) fn load_with_options(
     let mut seen: HashSet<String> = HashSet::with_capacity(w.names().count());
     let moe_cfg = config.moe.as_ref().ok_or_else(|| Error::Internal("missing MoE config".into()))?;
     let (d, h, hkv, hd) = (config.hidden_size, config.num_heads, config.num_kv_heads, config.head_dim);
-    let (q_dim, kv_dim, rel_dim, k_conv) = (h * hd, hkv * hd, h * ic.relative_length, ic.shortconv_l_cache);
+    let q_dim = h.checked_mul(hd).ok_or_else(|| cfg_err("inkling2: q_dim overflow"))?;
+    let kv_dim = hkv.checked_mul(hd).ok_or_else(|| cfg_err("inkling2: kv_dim overflow"))?;
+    let rel_dim = h.checked_mul(ic.relative_length).ok_or_else(|| cfg_err("inkling2: rel_dim overflow"))?;
+    let k_conv = ic.shortconv_l_cache;
+    let k_conv_hkv = k_conv.checked_mul(hkv).ok_or_else(|| cfg_err("inkling2: k_conv*hkv overflow"))?;
     let (n_exp, im) = (moe_cfg.num_experts, moe_cfg.moe_intermediate_size);
+    let two_im = im.checked_mul(2).ok_or_else(|| cfg_err("inkling2: 2*im overflow"))?;
+    let two_d = d.checked_mul(2).ok_or_else(|| cfg_err("inkling2: 2*d overflow"))?;
 
-    let embed_arr = load_float_array(w, &mut seen, &embed_name, &[config.vocab_size, d])?;
-    let act = embed_arr.dtype();
-    let tok_norm = load_norm(w, &mut seen, &format!("{prefix}embed_norm.weight"), d, config.rms_norm_eps)?;
-    let output_norm = load_norm(w, &mut seen, &format!("{prefix}norm.weight"), d, config.rms_norm_eps)?;
-    let output_res_query = load_query(w, &mut seen, &format!("{prefix}attn_res.output_query"), 1, d)?;
+    let embed_raw = load_float_array(w, &mut seen, &embed_name, &[config.vocab_size, d])?;
+    let act = embed_raw.dtype();
+    let embed_arr = detach_array(embed_raw, detach_floats)?;
+    let tok_norm = load_norm(w, &mut seen, &format!("{prefix}embed_norm.weight"), d, config.rms_norm_eps, detach_floats)?;
+    let output_norm = load_norm(w, &mut seen, &format!("{prefix}norm.weight"), d, config.rms_norm_eps, detach_floats)?;
+    let output_res_query = load_query(w, &mut seen, &format!("{prefix}attn_res.output_query"), 1, d, detach_floats)?;
     let unembed_name = format!("{prefix}unembed.weight");
     let lm_head = if w.contains(&unembed_name) {
-        Some(load_linear(w, &mut seen, &unembed_name, config.vocab_size, d, act, false)?)
+        Some(load_linear(w, &mut seen, &unembed_name, config.vocab_size, d, act, false, detach_floats)?)
     } else {
         None
     };
@@ -371,16 +396,16 @@ pub(crate) fn load_with_options(
         let is_swa = ic.is_swa[i];
         let e_layer = if is_swa { ic.sliding_window } else { ic.relative_extent };
 
-        let wq = load_linear(w, &mut seen, &format!("{lp}.attn.wq_du.weight"), q_dim, d, act, false)?;
-        let wk = load_linear(w, &mut seen, &format!("{lp}.attn.wk_dv.weight"), kv_dim, d, act, false)?;
-        let wv = load_linear(w, &mut seen, &format!("{lp}.attn.wv_dv.weight"), kv_dim, d, act, false)?;
-        let wo = load_linear(w, &mut seen, &format!("{lp}.attn.wo_ud.weight"), d, q_dim, act, false)?;
-        let wgate = load_linear(w, &mut seen, &format!("{lp}.attn.gate_attn.weight"), q_dim, d, act, false)?;
-        let wrel = load_linear(w, &mut seen, &format!("{lp}.attn.wr_du.weight"), rel_dim, d, act, false)?;
-        let wsink = load_linear(w, &mut seen, &format!("{lp}.attn.attn_sink_proj.weight"), h, d, act, false)?;
+        let wq = load_linear(w, &mut seen, &format!("{lp}.attn.wq_du.weight"), q_dim, d, act, false, detach_floats)?;
+        let wk = load_linear(w, &mut seen, &format!("{lp}.attn.wk_dv.weight"), kv_dim, d, act, false, detach_floats)?;
+        let wv = load_linear(w, &mut seen, &format!("{lp}.attn.wv_dv.weight"), kv_dim, d, act, false, detach_floats)?;
+        let wo = load_linear(w, &mut seen, &format!("{lp}.attn.wo_ud.weight"), d, q_dim, act, false, detach_floats)?;
+        let wgate = load_linear(w, &mut seen, &format!("{lp}.attn.gate_attn.weight"), q_dim, d, act, false, detach_floats)?;
+        let wrel = load_linear(w, &mut seen, &format!("{lp}.attn.wr_du.weight"), rel_dim, d, act, false, detach_floats)?;
+        let wsink = load_linear(w, &mut seen, &format!("{lp}.attn.attn_sink_proj.weight"), h, d, act, false, detach_floats)?;
 
-        let q_clip = load_float_array(w, &mut seen, &format!("{lp}.attn.q_l2_clip.scale"), &[h, hd])?.try_astype(Dtype::F32)?;
-        let rel_clip = load_float_array(w, &mut seen, &format!("{lp}.attn.rel_l2_clip.scale"), &[h, ic.relative_length])?.try_astype(Dtype::F32)?;
+        let q_clip = detach_array(load_float_array(w, &mut seen, &format!("{lp}.attn.q_l2_clip.scale"), &[h, hd])?.try_astype(Dtype::F32)?, detach_floats)?;
+        let rel_clip = detach_array(load_float_array(w, &mut seen, &format!("{lp}.attn.rel_l2_clip.scale"), &[h, ic.relative_length])?.try_astype(Dtype::F32)?, detach_floats)?;
         let rel_raw = load_float_array(w, &mut seen, &format!("{lp}.attn.rel_logits_proj.proj"), &[ic.relative_length, e_layer])?
             .try_astype(Dtype::F32)?
             .try_transpose(&[1, 0])?;
@@ -388,42 +413,42 @@ pub(crate) fn load_with_options(
         let rel_bias_padded = Array::try_concatenate(&[&rel_raw, &zero_row], 0)?.try_contiguous()?;
 
         let (kind, k_conv_w, v_conv_w) = if is_swa {
-            let norm = load_norm(w, &mut seen, &format!("{lp}.attn_norm.weight"), d, config.rms_norm_eps)?;
-            let kc = load_sconv_direct(w, &mut seen, &format!("{lp}.attn.k_sconv.weight"), kv_dim, k_conv)?;
-            let vc = load_sconv_direct(w, &mut seen, &format!("{lp}.attn.v_sconv.weight"), kv_dim, k_conv)?;
+            let norm = load_norm(w, &mut seen, &format!("{lp}.attn_norm.weight"), d, config.rms_norm_eps, detach_floats)?;
+            let kc = load_sconv_direct(w, &mut seen, &format!("{lp}.attn.k_sconv.weight"), kv_dim, k_conv, detach_floats)?;
+            let vc = load_sconv_direct(w, &mut seen, &format!("{lp}.attn.v_sconv.weight"), kv_dim, k_conv, detach_floats)?;
             (Inkling2AttnKind::Swa { norm }, kc, vc)
         } else {
-            let q_norm = load_norm(w, &mut seen, &format!("{lp}.q_input_norm.weight"), d, config.rms_norm_eps)?;
-            let k_norm = load_norm(w, &mut seen, &format!("{lp}.k_input_norm.weight"), d, config.rms_norm_eps)?;
-            let v_norm = load_norm(w, &mut seen, &format!("{lp}.v_input_norm.weight"), d, config.rms_norm_eps)?;
-            let k_conv_proj = load_linear(w, &mut seen, &format!("{lp}.attn.k_sconv.weight_proj"), k_conv * hkv, d, act, false)?;
-            let v_conv_proj = load_linear(w, &mut seen, &format!("{lp}.attn.v_sconv.weight_proj"), k_conv * hkv, d, act, false)?;
+            let q_norm = load_norm(w, &mut seen, &format!("{lp}.q_input_norm.weight"), d, config.rms_norm_eps, detach_floats)?;
+            let k_norm = load_norm(w, &mut seen, &format!("{lp}.k_input_norm.weight"), d, config.rms_norm_eps, detach_floats)?;
+            let v_norm = load_norm(w, &mut seen, &format!("{lp}.v_input_norm.weight"), d, config.rms_norm_eps, detach_floats)?;
+            let k_conv_proj = load_linear(w, &mut seen, &format!("{lp}.attn.k_sconv.weight_proj"), k_conv_hkv, d, act, false, detach_floats)?;
+            let v_conv_proj = load_linear(w, &mut seen, &format!("{lp}.attn.v_sconv.weight_proj"), k_conv_hkv, d, act, false, detach_floats)?;
             let kc = load_sconv_static_rev(w, &mut seen, &format!("{lp}.attn.k_sconv.static_w"), kv_dim, k_conv, device)?;
             let vc = load_sconv_static_rev(w, &mut seen, &format!("{lp}.attn.v_sconv.static_w"), kv_dim, k_conv, device)?;
             (Inkling2AttnKind::Global { q_norm, k_norm, v_norm, k_conv_proj, v_conv_proj }, kc, vc)
         };
-        let attn_post_conv = load_sconv_direct(w, &mut seen, &format!("{lp}.attn_sconv.weight"), d, k_conv)?;
-        let ffn_post_conv = load_sconv_direct(w, &mut seen, &format!("{lp}.mlp_sconv.weight"), d, k_conv)?;
+        let attn_post_conv = load_sconv_direct(w, &mut seen, &format!("{lp}.attn_sconv.weight"), d, k_conv, detach_floats)?;
+        let ffn_post_conv = load_sconv_direct(w, &mut seen, &format!("{lp}.mlp_sconv.weight"), d, k_conv, detach_floats)?;
 
         let attn_res_query = if i > 0 {
             let q_cnt = if is_swa { 1 } else { 3 };
-            Some(load_query(w, &mut seen, &format!("{prefix}attn_res.attn_queries.{}", i - 1), q_cnt, d)?)
+            Some(load_query(w, &mut seen, &format!("{prefix}attn_res.attn_queries.{}", i - 1), q_cnt, d, detach_floats)?)
         } else {
             None
         };
-        let ffn_res_query = load_query(w, &mut seen, &format!("{prefix}attn_res.mlp_queries.{i}"), 1, d)?;
-        let ffn_norm = load_norm(w, &mut seen, &format!("{lp}.mlp_norm.weight"), d, config.rms_norm_eps)?;
-        let router = load_linear(w, &mut seen, &format!("{lp}.mlp.gate.weight"), n_exp, d, act, true)?;
+        let ffn_res_query = load_query(w, &mut seen, &format!("{prefix}attn_res.mlp_queries.{i}"), 1, d, detach_floats)?;
+        let ffn_norm = load_norm(w, &mut seen, &format!("{lp}.mlp_norm.weight"), d, config.rms_norm_eps, detach_floats)?;
+        let router = load_linear(w, &mut seen, &format!("{lp}.mlp.gate.weight"), n_exp, d, act, true, detach_floats)?;
         let bias_name = format!("{lp}.mlp.gate.bias");
         let exp_probs_b = if w.contains(&bias_name) {
-            Some(load_float_array(w, &mut seen, &bias_name, &[n_exp])?.try_astype(Dtype::F32)?)
+            Some(detach_array(load_float_array(w, &mut seen, &bias_name, &[n_exp])?.try_astype(Dtype::F32)?, detach_floats)?)
         } else {
             None
         };
 
-        let gate_up = load_hf_experts(w, &mut seen, &format!("{lp}.mlp.experts.w13_weight"), n_exp, 2 * im, d, true, false, &quant_map, act, device)?;
+        let gate_up = load_hf_experts(w, &mut seen, &format!("{lp}.mlp.experts.w13_weight"), n_exp, two_im, d, true, false, &quant_map, act, detach_floats, device)?;
         let upcast_down = opts.upcast_down_layers.contains(&i);
-        let down = load_hf_experts(w, &mut seen, &format!("{lp}.mlp.experts.w2_weight"), n_exp, d, im, false, upcast_down, &quant_map, act, device)?;
+        let down = load_hf_experts(w, &mut seen, &format!("{lp}.mlp.experts.w2_weight"), n_exp, d, im, false, upcast_down, &quant_map, act, detach_floats, device)?;
 
         phys_layers.push(Inkling2Layer {
             kind,
@@ -471,9 +496,9 @@ pub(crate) fn load_with_options(
             let mut ctrls_vec = Vec::with_capacity(4);
             for hnm in ["attn", "k", "v", "mlp"] {
                 let cp = format!("{prefix}layers.{ip}.controllers.{hnm}");
-                let down = load_linear(w, &mut seen, &format!("{cp}.down_weight"), lc.gate_rank, 2 * d, act, false)?;
-                let gain = load_linear(w, &mut seen, &format!("{cp}.gain_weight"), d, lc.gate_rank, act, false)?;
-                let forget = load_linear(w, &mut seen, &format!("{cp}.forget_weight"), d, lc.gate_rank, act, false)?;
+                let down = load_linear(w, &mut seen, &format!("{cp}.down_weight"), lc.gate_rank, two_d, act, false, detach_floats)?;
+                let gain = load_linear(w, &mut seen, &format!("{cp}.gain_weight"), d, lc.gate_rank, act, false, detach_floats)?;
+                let forget = load_linear(w, &mut seen, &format!("{cp}.forget_weight"), d, lc.gate_rank, act, false, detach_floats)?;
                 ctrls_vec.push(Inkling2Controller { down, gain_forget: Projections::new(vec![gain, forget])? });
             }
             let [cq, ck, cv, cf] = ctrls_vec.try_into().map_err(|_| Error::Internal("4 loop controllers".into()))?;
@@ -542,6 +567,20 @@ pub(crate) fn load_with_options(
     Ok(model)
 }
 
+/// Mirror `gguf/inkling2.rs:217-228`: copy file-mapped float views into owned pooled storage so
+/// dropping `Weights` releases the raw mapped Metal windows (containing NVFP4/MXFP8/visual bytes).
+pub(super) fn detach_array(a: Array, detach: bool) -> Result<Array> {
+    if !detach {
+        return Ok(a);
+    }
+    let mut root = a.clone();
+    while let Some((crate::array::Prim::View, mut ins)) = root.pending() {
+        let Some(src) = ins.pop() else { break };
+        root = src;
+    }
+    if root.storage().is_some() { a.try_copy() } else { Ok(a) }
+}
+
 pub(super) fn load_float_array(w: &Weights, seen: &mut HashSet<String>, name: &str, want: &[usize]) -> Result<Array> {
     let a = w.get(name)?;
     if !a.dtype().is_float() {
@@ -554,11 +593,12 @@ pub(super) fn load_float_array(w: &Weights, seen: &mut HashSet<String>, name: &s
     Ok(a)
 }
 
-fn load_norm(w: &Weights, seen: &mut HashSet<String>, name: &str, d: usize, eps: f32) -> Result<RmsNorm> {
-    Ok(RmsNorm { weight: load_float_array(w, seen, name, &[d])?.try_astype(Dtype::F32)?, eps, zc_raw: None })
+fn load_norm(w: &Weights, seen: &mut HashSet<String>, name: &str, d: usize, eps: f32, detach: bool) -> Result<RmsNorm> {
+    let weight = detach_array(load_float_array(w, seen, name, &[d])?.try_astype(Dtype::F32)?, detach)?;
+    Ok(RmsNorm { weight, eps, zc_raw: None })
 }
 
-fn load_query(w: &Weights, seen: &mut HashSet<String>, name: &str, q_cnt: usize, d: usize) -> Result<Array> {
+fn load_query(w: &Weights, seen: &mut HashSet<String>, name: &str, q_cnt: usize, d: usize, detach: bool) -> Result<Array> {
     let a = w.get(name)?;
     if !a.dtype().is_float() {
         return Err(Error::Format(format!("inkling2 hf: query {name:?} expected float, got {:?}", a.dtype())));
@@ -568,20 +608,21 @@ fn load_query(w: &Weights, seen: &mut HashSet<String>, name: &str, q_cnt: usize,
         return Err(Error::Format(format!("inkling2 hf: query {name:?} has shape {:?}, expected [{q_cnt}, {d}]", a.shape())));
     }
     seen.insert(name.to_string());
-    a.try_astype(Dtype::F32)?.try_reshape(&[q_cnt, d])?.try_contiguous()
+    detach_array(a.try_astype(Dtype::F32)?.try_reshape(&[q_cnt, d])?.try_contiguous()?, detach)
 }
 
-fn load_linear(w: &Weights, seen: &mut HashSet<String>, name: &str, out_f: usize, in_f: usize, act: Dtype, keep_f32: bool) -> Result<Linear> {
+#[allow(clippy::too_many_arguments)]
+fn load_linear(w: &Weights, seen: &mut HashSet<String>, name: &str, out_f: usize, in_f: usize, act: Dtype, keep_f32: bool, detach: bool) -> Result<Linear> {
     let mut a = load_float_array(w, seen, name, &[out_f, in_f])?;
     if keep_f32 {
         a = a.try_astype(Dtype::F32)?;
     } else if a.dtype() != act {
         a = a.try_astype(act)?;
     }
-    Ok(Linear::Dense { w: a, bias: None })
+    Ok(Linear::Dense { w: detach_array(a, detach)?, bias: None })
 }
 
-fn load_sconv_direct(w: &Weights, seen: &mut HashSet<String>, name: &str, ch: usize, k_conv: usize) -> Result<ShortConvWeight> {
+fn load_sconv_direct(w: &Weights, seen: &mut HashSet<String>, name: &str, ch: usize, k_conv: usize, detach: bool) -> Result<ShortConvWeight> {
     let a = w.get(name)?;
     if !a.dtype().is_float() {
         return Err(Error::Format(format!("inkling2 hf: shortconv {name:?} expected float, got {:?}", a.dtype())));
@@ -597,7 +638,12 @@ fn load_sconv_direct(w: &Weights, seen: &mut HashSet<String>, name: &str, ch: us
         )));
     };
     seen.insert(name.to_string());
-    ShortConvWeight::from_weight(&flat.try_astype(Dtype::F32)?)
+    let mut sw = ShortConvWeight::from_weight(&flat.try_astype(Dtype::F32)?)?;
+    for tap in &mut sw.taps {
+        *tap = detach_array(tap.clone(), detach)?;
+    }
+    sw.w_kc = detach_array(sw.w_kc, detach)?;
+    Ok(sw)
 }
 
 /// Global-layer `static_w` has HF shape `[K, C]` in newest-to-oldest order: transpose and reverse K.

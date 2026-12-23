@@ -257,6 +257,7 @@ pub(super) fn load_hf_experts(
     upcast_bf16: bool,
     quant_map: &HashMap<String, HfQuantSpec>,
     act: Dtype,
+    detach: bool,
     device: Device,
 ) -> Result<Experts> {
     let info = w
@@ -278,7 +279,7 @@ pub(super) fn load_hf_experts(
     match spec {
         HfQuantSpec::Nvfp4 => load_nvfp4_experts(w, seen, name, e, n, k, is_w13, upcast_bf16, device),
         HfQuantSpec::Mxfp8 => load_mxfp8_experts(w, seen, name, e, n, k, is_w13, device),
-        HfQuantSpec::Float => load_float_experts(w, seen, name, e, n, k, is_w13, act),
+        HfQuantSpec::Float => load_float_experts(w, seen, name, e, n, k, is_w13, act, detach),
     }
 }
 
@@ -292,6 +293,7 @@ fn load_float_experts(
     k: usize,
     is_w13: bool,
     act: Dtype,
+    detach: bool,
 ) -> Result<Experts> {
     let mut a = super::load_float_array(w, seen, name, &[e, n, k])?;
     if a.dtype() != act {
@@ -304,7 +306,7 @@ fn load_float_experts(
         let up = pair.try_slice(2, 1, 2)?.try_reshape(&[e, im, k])?;
         a = Array::try_concatenate(&[&gate, &up], 1)?.try_contiguous()?;
     }
-    Ok(Experts::Dense { w: a })
+    Ok(Experts::Dense { w: super::detach_array(a, detach)? })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -376,7 +378,9 @@ fn load_nvfp4_experts(
     let sc_raw = w.raw_file_slice(&scale_name)?;
     let result = if upcast_bf16 {
         let n_elems = e.checked_mul(n).and_then(|x| x.checked_mul(k)).ok_or_else(|| Error::Format("NVFP4 upcast overflow".into()))?;
-        let mut mem = HostMem::zeroed(n_elems * 2)?;
+        let n_bytes = n_elems.checked_mul(2).ok_or_else(|| Error::Format("NVFP4 upcast byte overflow".into()))?;
+        crate::alloc::check_buffer_bytes(crate::alloc::bucket(n_bytes))?;
+        let mut mem = HostMem::zeroed(n_bytes)?;
         fill_nvfp4_bf16(w_raw, sc_raw, &s_outer, &scale_name, e, n, k, is_w13, &mut mem.as_mut_slice::<u16>()[..n_elems])?;
         let arr = Array::from_storage(Arc::new(Storage::from_host_mem(mem)?), Dtype::BF16, &[e, n, k], 0, device)?;
         Ok(Experts::Dense { w: arr })
