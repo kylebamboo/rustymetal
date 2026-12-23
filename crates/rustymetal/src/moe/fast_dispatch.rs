@@ -123,7 +123,7 @@ pub(super) fn try_encode_bucketed(
 }
 
 /// Static eligibility predicate for the pair-interleaved Q4_0 MoE decode kernels
-/// (`t1_moe_gguf_q40_{qmv,act}_nr2_sg{2,4}_<dt>`, `msl/fast/moe_q40_t1.metal`):
+/// (`t1_moe_gguf_q40_qmv_nr{2,4}_sg{2,4}_<dt>`, `t1_moe_gguf_q40_act_nr2_sg4_<dt>`, `msl/fast/moe_q40_t1.metal`):
 /// `fmt == Q4_0`, unbucketed `rows < 32`, `K % 32 == 0`, non-OAI (`aux <= 1`), and 16-byte-aligned
 /// contiguous activation rows (`vec<T, 4>` loads). Falls back deterministically to generic
 /// `t1_moe_gguf_qmv[_act]` otherwise.
@@ -211,8 +211,10 @@ pub(crate) fn is_moe_q4k_decode(x: &Array, w: &Array, u: Option<&Array>) -> bool
 /// Deterministic schedule rule for `t1_moe_gguf_q40_qmv` (`msl/fast/moe_q40_t1.metal`):
 /// - `n >= 2048 && k <= 1024`: `NR = 4, NSG = 2` (64 threads, 8 cols/TG) to amortise `x` loads
 ///   and `simd_sum` across 4 rows on short-K wide-N projections (e.g. Gemma 4 `down_exps`
-///   `N = 2816, K = 704`);
-/// - `n >= 2048 && k > 1024`: `NR = 2, NSG = 4` (128 threads, 8 cols/TG);
+///   `[128, 2816, 704]`, `kk = 8`, F32 cold-ring M3 Ultra `bench_muse_decode`: `29.1 us min /
+///   30.2 us med` = 306 / 296 GB/s vs `nr2_sg4` `30.7 us / 32.1 us` = 291 / 278 GB/s, -5.9%);
+/// - `n >= 2048 && k > 1024`: `NR = 2, NSG = 4` (128 threads, 8 cols/TG; deep-K `[32, 2816, 2048]`
+///   F32 cold-ring M3 Ultra: `40.0 us` vs `nr4_sg2` `41.1 us`);
 /// - `n < 2048`: `NR = 2, NSG = 2` (64 threads, 4 cols/TG).
 ///
 /// All three compute 0-ULP identical per-SG `simd_sum`s.

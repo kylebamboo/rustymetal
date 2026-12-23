@@ -16,9 +16,9 @@ epilogue. Under `ExecMode::Fast`, `fast/flash_attn_t1.metal` and `fast/flash_att
 also run the `d = 512` global layers (§2.3). Gemma 4 decode in the Fast tier also takes fused T1 kernels that are not
 0-ULP against the CPU definition below (Exact tier keeps every one of them off): `t1_moe_gguf_q40_{qmv,act}` for Q4_0
 MoE experts (`msl/fast/moe_q40_t1.metal`; one lane per 32-element block, `d * sum((q - 8) * x)` order with exact 0-ULP
-`fma(float4(as_type<uchar4>(q[w] & 0xf0f0f0f0u)), 0.0625f, -8.0f)` hi-nibble unpack; `NR = 4, NSG = 2` when
-`N >= 2048 && K <= 1024`, `NR = 2, NSG = 4` when `N >= 2048 && K > 1024`, and `NR = 2, NSG = 2` otherwise — all 0-ULP
-identical), `Prim::FastMoeRouteSoftmax` (`msl/fast/moe_route_t1.metal`, 1 SG/row,
+`fma(float4(as_type<uchar4>(q[w] & 0xf0f0f0f0u)), 0.0625f, -8.0f)` hi-nibble unpack; `t1_moe_gguf_q40_qmv` selects
+`NR = 4, NSG = 2` when `N >= 2048 && K <= 1024`, `NR = 2, NSG = 4` when `N >= 2048 && K > 1024`, and `NR = 2, NSG = 2`
+otherwise — all 0-ULP identical — while fused `t1_moe_gguf_q40_act` uses fixed `NR = 2, NSG = 4`), `Prim::FastMoeRouteSoftmax` (`msl/fast/moe_route_t1.metal`, 1 SG/row,
 `E <= 512, top_k <= 16`, `precise::exp`, `t1_route_desc_key`, ascending IDs, exact RNE store),
 `Prim::FastMoeCombineRmsNorm` (folds `down_exps_scale`, `combine` and `post_ffw_norm_2`; `e >= E` yields a canonical
 quiet NaN), `Prim::FastGemma4PostAttnNorms` (computes `u`, `h_mlp`, `h2` and the `f32` router input in one dispatch),

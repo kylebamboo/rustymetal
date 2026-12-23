@@ -4,7 +4,8 @@
 //   - Lane `l` of a simdgroup owns blocks `l`, `l + 32`, ...: per row one 16-byte quant load and the pair's `d`
 //     word (a row's lanes read contiguous 18-byte-per-block runs).
 //   - A block computes `d * sum((q - 8) * x)`; the nibbles of a word are converted four at a time
-//     (`w & 0x0f0f0f0f` holds the even elements, `(w >> 4) & 0x0f0f0f0f` the odd ones) and offset by 8 before
+//     (`w & 0x0f0f0f0f` holds the even elements, offset by `-8.0f`; `fma(float4(as_type<uchar4>(w & 0xf0f0f0f0u)),
+//     0.0625f, -8.0f)` unpacks and offsets the odd elements in one exact 0-ULP FMA) before
 //     the product: the regrouped `sum(q * x) - 8 * sum(x)` cancels badly on the massive activations of some
 //     tokens (Muse 1.5 Q4_0 decode: mean KL 7.7e-4 against the exact tier, 3e-5 for this form).
 //   - NR rows per simdgroup reuse the activation registers; NSG simdgroups per threadgroup.
