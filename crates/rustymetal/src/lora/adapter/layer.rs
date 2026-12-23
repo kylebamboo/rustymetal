@@ -113,6 +113,11 @@ impl DropoutCtx {
     pub(crate) fn restore(self) -> DropoutRestore {
         DropoutRestore { prev: ACTIVE_DROPOUT.with(|c| c.replace(self.0)) }
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_none(self) -> bool {
+        self.0.is_none()
+    }
 }
 
 /// RAII guard returned by [`DropoutCtx::restore`].

@@ -240,7 +240,7 @@ Connected elementwise region codegen, epilogues/prologues, alias views, and plan
 
 ## Autodiff (`rustymetal::grad`)
 
-Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains, explicit `SwiGlu` and `exp` VJPs, and `grad_norm`: [fp-contract/fusion-autodiff.md](fp-contract/fusion-autodiff.md). Activation checkpointing, the query-row chunked attention and `RelSinkAttention` VJPs, and the explicit GeGLU VJP: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md).
+Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains, explicit `SwiGlu` and `exp` VJPs, and `grad_norm`: [fp-contract/fusion-autodiff.md](fp-contract/fusion-autodiff.md). Activation checkpointing (including Inkling 2 sub-layer and `msgs` checkpointing), the query-row chunked attention and `RelSinkAttention` VJPs, and the explicit GeGLU VJP: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md).
 
 ## LoRA (`rustymetal::lora`)
 

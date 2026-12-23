@@ -88,6 +88,7 @@ impl Inkling2Config {
 }
 
 /// Input RMSNorms + optional dynamic conv projections of one physical Inkling 2 layer.
+#[derive(Clone)]
 pub enum Inkling2AttnKind {
     /// Sliding-window (`is_swa = true`) layer: shared `attn_norm`.
     Swa { norm: RmsNorm },
@@ -102,6 +103,7 @@ pub enum Inkling2AttnKind {
 }
 
 /// One of the 4 rank-`R` cross-pass loop controllers (`Q`, `K`, `V`, `FFN`) on a looped layer.
+#[derive(Clone)]
 pub struct Inkling2Controller {
     pub down: Linear,
     /// `gain` (`[D, R]`) and `forget` (`[D, R]`), fused when possible.
@@ -109,12 +111,14 @@ pub struct Inkling2Controller {
 }
 
 /// Cross-pass message query (`[4, D]`) and 4 controllers (`[Q, K, V, FFN]`) of a core layer.
+#[derive(Clone)]
 pub struct Inkling2LoopLayer {
     pub msg_query: Array,
     pub ctrls: [Inkling2Controller; 4],
 }
 
 /// Pre-widened `f32` taps of a `[C, K_conv]` causal shortconv weight.
+#[derive(Clone)]
 pub struct ShortConvWeight {
     pub taps: Vec<Array>,
     /// Pre-transposed `[K, C]` `f32` weight for fused T1 `FastShortConv`.
@@ -137,6 +141,7 @@ impl ShortConvWeight {
 }
 
 /// Biased sigmoid top-`k` scaled MoE with merged `gate_up` experts and `SiTU` activation (`§5`).
+#[derive(Clone)]
 pub struct Inkling2Moe {
     pub router: Linear,
     pub exp_probs_b: Option<Array>,
@@ -233,6 +238,7 @@ impl Inkling2Moe {
 }
 
 /// One physical layer (`0..N_phys`) of an Inkling 2 decoder.
+#[derive(Clone)]
 pub struct Inkling2Layer {
     pub kind: Inkling2AttnKind,
     /// `[attn_q, attn_rel, attn_sink_proj, attn_gate]` sharing `inp_q`, fused when quant types match.
@@ -257,6 +263,7 @@ pub struct Inkling2Layer {
 }
 
 /// Loaded Inkling 2 / Inkling 2 Loop subsystem attached to [`crate::nn::LlamaModel`].
+#[derive(Clone)]
 pub struct Inkling2Extra {
     pub config: Inkling2Config,
     pub tok_norm: RmsNorm,
