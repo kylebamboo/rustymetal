@@ -35,7 +35,7 @@ const TANH_P2: f32 = -5.373_971_6e-2;
 const TANH_P3: f32 = 2.063_909e-2;
 const TANH_P4: f32 = -5.704_988_7e-3;
 pub(crate) const MIX_RMS_EPS: f32 = 1e-6;
-const ROUTER_NORM_EPS: f32 = 1e-20;
+pub(crate) const ROUTER_NORM_EPS: f32 = 1e-20;
 
 /// Fixed-pass looped core schedule (`inkling2_loop.loop.*`, `docs/FP_CONTRACT_INKLING2.md` §6).
 #[derive(Clone, Debug, PartialEq, Eq)]

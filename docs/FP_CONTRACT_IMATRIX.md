@@ -22,11 +22,10 @@ GGUF or legacy `.dat` importance matrices consumed by `rustymetal quantize --ima
    - any attached `model.adapter` applied identically to `LlamaModel::hidden_states` (so an
      adapter-adapted model can be calibrated directly if desired),
    - Qwen4 multi-stream hyper-connection models (`model.qwen4.is_some()`) refused fail-closed with
-     `Error::Unsupported` naming Qwen4 multi-stream HC. Inkling 2 looped MoE, Muse-Glimmer GGUF,
-     and looped Nanbeige (`model.nanbeige.is_some()`, one weight set for several logical layers)
-     are refused likewise. Gemma 4 with PLE or shared KV
-     (`gemma4.config.has_ple_or_kv_sharing()`) is refused; dense and MoE Gemma 4 without that
-     flag are collected below.
+     `Error::Unsupported` naming Qwen4 multi-stream HC. Muse-Glimmer GGUF and looped Nanbeige
+     (`model.nanbeige.is_some()`, one weight set for several logical layers) are refused likewise.
+     Gemma 4 with PLE or shared KV (`gemma4.config.has_ple_or_kv_sharing()`) is refused; dense and
+     MoE Gemma 4 without that flag are collected below.
    - gpt-oss (`"imatrix: gpt-oss models are not yet supported"`), DeepSeek2 (`"imatrix: DeepSeek2
      models are not yet supported"`), GLM-5 (`"imatrix: GLM-5 models are not yet supported"`),
      Nemotron-H (`"imatrix: Nemotron-H models are not yet supported"`), and NemoChonk
@@ -34,6 +33,14 @@ GGUF or legacy `.dat` importance matrices consumed by `rustymetal quantize --ima
      chunk (`validate_model`, `imatrix/collect.rs`).
    - Sparse MoE routing for v3 / `exp_probs_b` models (`moe.v3_routing.is_active() ||
      moe.exp_probs_b.is_some()`) uses `moe::route_v3` rather than `moe::route`.
+   - Inkling 2 (`inkling2` and `inkling2_loop`) runs `imatrix::collect::inkling2`: uncached
+     `B = 1`, `offset = 0`, `MatmulImpl::Exact`, `try_rel_sink_attention`, `shortconv_mode(..., false)`,
+     and zero probe/REAP TLS across all virtual loop slots onto the physical `blk.{ip}.*` GGUF keys,
+     preserving `model.adapter` (`M::{Q,K,V,O,AttnGate,Gate,Up,Down}` indexed by `ip`, `scale_input*`,
+     `dropout_pass_guard`). Token IDs `>= vocab_size_unpadded` are refused upfront with
+     `InvalidArgument("token id {bad} >= unpadded vocabulary size {vocab_size_unpadded}")`;
+     `Experts::Offloaded(_)` is refused with
+     `Unsupported("imatrix: offloaded Inkling 2 MoE experts are not supported")`.
    - Gemma 4 (`gemma4` GGUF) runs `imatrix::collect::gemma4`. It is `gemma4::forward_hidden_tapped`
      without a cache, with the statistics below recorded: sqrt(D) embedding scale, SWA and global
      `k_eq_v` layers, sandwich norms, the parallel dense GeGLU and routed MoE branches, and
@@ -95,8 +102,16 @@ For each chunk $k \in \{0, \dots, C - 1\}$ of $T = \text{chunk\_size}$ tokens:
 
 Because every device op (`Cast`, `Binary(Mul)`, `Reduce(Sum)`, `ScatterAddRows`, and the forward
 primitives) is T2 `GPU == CPU` 0-ULP bit-exact and cross-chunk addition runs on the host via
-`reference::ops::add` in deterministic chunk order, the resulting `Imatrix` (and its serialized GGUF
+`reference::ops::add` in deterministic slot and chunk order, the resulting `Imatrix` (and its serialized GGUF
 or legacy `.dat` bytes) is **0-ULP byte-for-byte identical between `--cpu` and Metal GPU**.
+
+**Intra-chunk atomicity:** Before mutating `self.entries`, `collect_chunk` folds every staged update
+in slot order into a local `BTreeMap` seeded from `self.entries` via `reference::ops::add` with
+`is_finite()` and `i64::checked_add`. Any non-finite activation squared sum
+(`Unsupported("imatrix: non-finite activation squared sum in {name:?}")`), cumulative intra-chunk
+or cross-chunk `f32` overflow (`Unsupported("imatrix: accumulated sum2 overflowed f32 in {name:?}")`,
+including looped passes on chunk 0), or count overflow fails closed leaving `self.entries` and
+`chunk_count` untouched.
 
 ---
 
@@ -143,6 +158,27 @@ Entries are keyed by canonical llama.cpp GGUF weight names so `Imatrix::quant_we
     different rounding through 30 quantised layers. Expert routing is identical for layers 0-8;
     over all layers 77 of 30,720 token-expert assignments (0.25%) differ, near-ties flipped by that
     drift. Expert entries with few tokens therefore differ by more.
+- **Inkling 2 / Inkling 2 Loop (`blk.{ip}.*`, 48 virtual slots -> 24 physical keys on Inkling-2-Mini):**
+  - SWA with `messages.is_none()` (prelude, pass 0, coda): single `col_sum2(inputs[0])` ->
+    `attn_q.weight`, `attn_k.weight`, `attn_v.weight`, `attn_gate.weight`, `attn_rel.weight`,
+    `attn_sink_proj.weight`.
+  - SWA with `messages.is_some()` (core `pass > 0`, where `ctrls[0..3]` diverge `inputs[0..3]`):
+    three distinct `col_sum2` reductions — `inputs[0]` -> `attn_{q,gate,rel,sink_proj}.weight`,
+    `inputs[1]` -> `attn_k.weight`, `inputs[2]` -> `attn_v.weight`.
+  - Global (`!is_swa`): `inputs[0]` -> `attn_{q,gate,rel,sink_proj}.weight`, `inputs[1]` ->
+    `attn_{k,k_conv_proj}.weight`, `inputs[2]` -> `attn_{v,v_conv_proj}.weight`.
+  - Attention output: `scale_input(&gated_attn, lora(M::O))` (`[T, H * D_h]`) -> `attn_output.weight`.
+  - MoE (`n_mat = E`): F32 router `ffn_gate_inp.weight` is omitted; `expert_sum2(&hb, &idx_flat, E)` ->
+    fused `ffn_gate_up_exps.weight` only (no split keys); `expert_sum2(&act_in, &idx_flat, E)` ->
+    `ffn_down_exps.weight`.
+  - Loop controllers (`pass > 0`, core layers, `nm in {q, k, v, ffn}`): `gate_in` (`[T, 2D]`) ->
+    `loop_{nm}_ctrl_down.weight`; `h_r` (`[T, R]`) -> `loop_{nm}_ctrl_{gain,forget}.weight`.
+  - Counts for `C` chunks of `T` tokens and `P` loop passes: prelude/coda `C * T` (MoE total
+    `C * T * top_k`), core attention/MoE `P * C * T` (`P * C * T * top_k`), controllers
+    `(P - 1) * C * T`.
+  - `--process-output`: coda `depth_mix_normed(..., output_res_query, Exact)` (`[T, D]`) ->
+    `norm_hidden_for_logits` -> `col_sum2` -> `output.weight` (or tied `token_embd.weight`);
+    `vocab_size_unpadded` slices `ne1`, not `ne0 = D`.
 - **Known difference from `llama-imatrix` (all architectures).** `llama-imatrix` overwrites the
   first token of **every** chunk with BOS when the vocabulary adds one. We prepend BOS once to
   the token stream, so chunks after the first see their real first token.

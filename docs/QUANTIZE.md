@@ -275,7 +275,7 @@ function; their rules are in [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QU
 - **K-quant mixes on other architectures.** The mixes (`q2_k`, `q2_k_s`, `q3_k_*`, `q4_k_s`/`m`,
   `q5_k_s`/`m`, `iq4_nl`, `iq4_xs`) are implemented for `llama`, `llama4`, `qwen2`, `qwen3`,
   `qwen2moe`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen4exp`, `gemma4`, `phi3`, `deepseek2`, `kimi_k2`,
-  `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`, `gpt-oss`, `mistral3` and `nemochonk`, and refused for any other
+  `mistral4`, `glm4_moe_lite`, `glm_moe_dsa`, `gpt-oss`, `mistral3`, `nemochonk`, `inkling2` and `inkling2_loop`, and refused for any other
   `general.architecture` (e.g. falcon). The pure types, `q6_k`, `q8_0`, the legacy types and
   `mxfp4_moe` work for any architecture.
 - `--include-weights` / `--exclude-weights`.
@@ -386,7 +386,7 @@ Q5_K and "Weights from an imatrix".
 `rustymetal imatrix` (`examples/imatrix.rs`, `rustymetal::imatrix::collect_imatrix`; flags in
 [CLI_QUANTIZE.md](CLI_QUANTIZE.md) §1.1, contract in [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md))
 collects the imatrix natively from an HF directory or a GGUF, GPU and CPU bit-identical, with 3-D
-per-expert entries on MoE layers; it collects dense and MoE Gemma 4, and refuses Qwen4, looped Nanbeige, Inkling 2, Muse-Glimmer, Gemma 4 with PLE or shared KV, and residual steering left on.
+per-expert entries on MoE layers; it collects dense and MoE Gemma 4 and Inkling 2 (`inkling2` / `inkling2_loop`, resident experts), and refuses Qwen4, looped Nanbeige, Muse-Glimmer, Gemma 4 with PLE or shared KV, offloaded Inkling 2 experts, and residual steering left on.
 `Imatrix::to_gguf_bytes` writes the GGUF format, which llama-quantize also reads (the 80-layer
 tests in [QUANTIZE_MEASUREMENTS.md](QUANTIZE_MEASUREMENTS.md) feed the same rustymetal-written
 imatrix to both quantisers), and `to_legacy_bytes` the `.dat` one. It follows `llama-imatrix`'s

@@ -88,7 +88,31 @@ fn is_unquantized_hc_param(name: &str) -> bool {
             || name.ends_with("_mix.weight"))
 }
 
-/// GGUF reference `tensor_allows_quantization` for dense, hybrid (Qwen3.5), MoE, and mHC/Engram models.
+fn is_unquantized_inkling2_param(name: &str) -> bool {
+    name.ends_with("res_query.weight")
+        || name.contains("loop_msg_query.weight")
+        || name.contains("attn_q_clip.weight")
+        || name.contains("attn_rel_clip.weight")
+        || name.contains("attn_rel_bias.weight")
+        || name.contains("attn_k_conv.weight")
+        || name.contains("attn_v_conv.weight")
+        || name.contains("attn_post_conv.weight")
+        || name.contains("ffn_post_conv.weight")
+        || (["loop_q_ctrl_", "loop_k_ctrl_", "loop_v_ctrl_", "loop_ffn_ctrl_"]
+            .iter()
+            .any(|p| name.contains(p))
+            && ["down.weight", "gain.weight", "forget.weight"]
+                .iter()
+                .any(|s| name.ends_with(s)))
+}
+
+fn is_inkling2_q8_promoted(name: &str) -> bool {
+    name.contains("attn_sink_proj.weight")
+        || name.contains("attn_k_conv_proj.weight")
+        || name.contains("attn_v_conv_proj.weight")
+}
+
+/// GGUF reference `tensor_allows_quantization` for dense, hybrid (Qwen3.5), MoE, mHC/Engram, and Inkling 2 models.
 fn allows_quantization(t: &TensorInfo, leave_output: bool) -> bool {
     let n = &t.name;
     n_dims(&t.dims) >= 2
@@ -111,6 +135,7 @@ fn allows_quantization(t: &TensorInfo, leave_output: bool) -> bool {
         && !n.contains("indexer.attn_k.weight")
         && !n.contains("indexer.proj.weight")
         && !is_unquantized_hc_param(n)
+        && !is_unquantized_inkling2_param(n)
 }
 
 /// GGUF reference `use_more_bits`.
@@ -171,9 +196,9 @@ pub fn plan_with(g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatrix: bo
 /// The architectures whose K-quant mixes are implemented: the GGUF reference's rules depend on the
 /// architecture only through `LLM_ARCH_FALCON` and the `LLM_TYPE_70B` size class (80-layer
 /// `llama` with GQA and `qwen2`), so every listed one runs the same rules.
-const K_MIX_ARCHS: [&str; 19] = [
+const K_MIX_ARCHS: [&str; 21] = [
     "llama", "llama4", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "qwen35", "qwen35moe", "gemma4", "phi3", "deepseek2", "kimi_k2",
-    "mistral4", "glm4_moe_lite", "glm_moe_dsa", "gpt-oss", "mistral3", "qwen4exp", "nemochonk",
+    "mistral4", "glm4_moe_lite", "glm_moe_dsa", "gpt-oss", "mistral3", "qwen4exp", "nemochonk", "inkling2", "inkling2_loop",
 ];
 
 /// First entry of a per-layer metadata value (an integer or an integer array, as Gemma 4's
@@ -263,6 +288,8 @@ pub fn plan_overridden(g: &(impl QuantSource + ?Sized), qt: QuantType, has_imatr
                 }
             } else if qt == QuantType::MXFP4MoE {
                 ty = if t.dims.get(2).is_some_and(|&e| e > 1) { GgmlType::MXFP4 } else { GgmlType::Q8_0 };
+            } else if qt.is_k_mix() && is_inkling2_q8_promoted(&t.name) {
+                ty = GgmlType::Q8_0;
             } else if n_expert == 8 && matches!(c, Category::AttnK | Category::AttnV) && qt != QuantType::Q8_0 {
                 if c == Category::AttnV {
                     i_attn_v += 1;

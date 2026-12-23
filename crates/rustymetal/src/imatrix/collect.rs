@@ -16,6 +16,7 @@ use reference::ops::add;
 use std::collections::BTreeMap;
 
 mod gemma4;
+mod inkling2;
 
 /// Options for [`collect_imatrix`] and [`ImatrixCollector`].
 #[derive(Clone, Debug)]
@@ -77,8 +78,8 @@ fn validate_model(model: &LlamaModel) -> Result<()> {
     if model.nanbeige.is_some() {
         return Err(Error::Unsupported("imatrix: looped Nanbeige models are not supported (one weight set serves several logical layers)".into()));
     }
-    if model.inkling2.is_some() {
-        return Err(Error::Unsupported("imatrix: Inkling 2 looped MoE models are not supported".into()));
+    if let Some(ink) = &model.inkling2 {
+        inkling2::check_supported(ink)?;
     }
     if model.muse.is_some() {
         return Err(Error::Unsupported("imatrix: Muse-Glimmer GGUF models are not supported".into()));
@@ -159,7 +160,10 @@ impl ImatrixCollector {
         }
         crate::eval(&roots)?;
 
-        let mut staged: Vec<(Vec<String>, Vec<f32>, Vec<i64>)> = Vec::with_capacity(stats.len());
+        // Fold all staged updates in slot order into a local `BTreeMap` seeded from `self.entries`
+        // so intra-chunk cumulative f32 overflows (e.g. looped passes on chunk 0 or later) and i64
+        // count overflows fail closed before `self.entries` is mutated.
+        let mut next_entries: BTreeMap<String, ImatrixEntry> = BTreeMap::new();
         for st in stats {
             let (names, vals, c_add) = match st {
                 Stat::Dense { names, s2, rows } => (names, s2.to_vec()?, vec![rows]),
@@ -169,7 +173,12 @@ impl ImatrixCollector {
                     let mut c_add = vec![0i64; num_experts];
                     for id in ids {
                         if let Some(slot) = c_add.get_mut(id as usize) {
-                            *slot += 1;
+                            *slot = slot.checked_add(1).ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "imatrix: accumulated count overflowed i64 in {:?}",
+                                    names.first().map_or("", String::as_str)
+                                ))
+                            })?;
                         }
                     }
                     (names, vals, c_add)
@@ -181,39 +190,49 @@ impl ImatrixCollector {
                     names.first().map_or("", String::as_str)
                 )));
             }
-            for name in &names {
-                if let Some(e) = self.entries.get(name) {
-                    if e.in_sum2.len() != vals.len() || e.counts.len() != c_add.len() {
-                        return Err(Error::InvalidArgument(format!(
-                            "imatrix: entry {name:?} shape changed across chunks ([{}, {}] vs [{}, {}])",
-                            e.in_sum2.len(),
-                            e.counts.len(),
-                            vals.len(),
-                            c_add.len()
+            for name in names {
+                let e = match next_entries.entry(name.clone()) {
+                    std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        let base = match self.entries.get(&name) {
+                            Some(prev) => prev.clone(),
+                            None => ImatrixEntry {
+                                in_sum2: vec![0.0; vals.len()],
+                                counts: vec![0; c_add.len()],
+                                in_sum: None,
+                            },
+                        };
+                        v.insert(base)
+                    }
+                };
+                if e.in_sum2.len() != vals.len() || e.counts.len() != c_add.len() {
+                    return Err(Error::InvalidArgument(format!(
+                        "imatrix: entry {name:?} shape changed across chunks ([{}, {}] vs [{}, {}])",
+                        e.in_sum2.len(),
+                        e.counts.len(),
+                        vals.len(),
+                        c_add.len()
+                    )));
+                }
+                for (dst, &v) in e.in_sum2.iter_mut().zip(&vals) {
+                    let sum = add(*dst, v);
+                    if !sum.is_finite() {
+                        return Err(Error::Unsupported(format!(
+                            "imatrix: accumulated sum2 overflowed f32 in {name:?}"
                         )));
                     }
-                    if e.in_sum2.iter().zip(&vals).any(|(&dst, &v)| !add(dst, v).is_finite()) {
-                        return Err(Error::Unsupported(format!("imatrix: accumulated sum2 overflowed f32 in {name:?}")));
-                    }
-                }
-            }
-            staged.push((names, vals, c_add));
-        }
-
-        for (names, vals, c_add) in staged {
-            for name in names {
-                let e = self.entries.entry(name).or_insert_with(|| ImatrixEntry {
-                    in_sum2: vec![0.0; vals.len()],
-                    counts: vec![0; c_add.len()],
-                    in_sum: None,
-                });
-                for (dst, &v) in e.in_sum2.iter_mut().zip(&vals) {
-                    *dst = add(*dst, v);
+                    *dst = sum;
                 }
                 for (dst, &c) in e.counts.iter_mut().zip(&c_add) {
-                    *dst += c;
+                    *dst = dst.checked_add(c).ok_or_else(|| {
+                        Error::Unsupported(format!("imatrix: accumulated count overflowed i64 in {name:?}"))
+                    })?;
                 }
             }
+        }
+
+        for (name, entry) in next_entries {
+            self.entries.insert(name, entry);
         }
         self.chunk_count = next_count;
         Ok(())
@@ -268,6 +287,15 @@ fn build_chunk_stats(model: &LlamaModel, tokens: &[u32], process_output: bool) -
     if let Some(g4) = &model.gemma4 {
         let mut stats = Vec::with_capacity(model.layers.len() * 6 + 1);
         let x = gemma4::chunk_stats(model, g4, tokens, &mut stats)?;
+        if process_output {
+            let out_name = if model.lm_head.is_some() { "output.weight" } else { "token_embd.weight" };
+            stats.push(Stat::Dense { names: vec![out_name.into()], s2: col_sum2(&model.norm_hidden_for_logits(&x)?)?, rows });
+        }
+        return Ok(stats);
+    }
+    if let Some(ink) = &model.inkling2 {
+        let mut stats = Vec::with_capacity(ink.config.cache_slots() * 8 + 1);
+        let x = inkling2::chunk_stats(model, ink, tokens, &mut stats)?;
         if process_output {
             let out_name = if model.lm_head.is_some() { "output.weight" } else { "token_embd.weight" };
             stats.push(Stat::Dense { names: vec![out_name.into()], s2: col_sum2(&model.norm_hidden_for_logits(&x)?)?, rows });
