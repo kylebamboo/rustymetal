@@ -19,8 +19,12 @@ struct T1MlaParams {
     ulong kv_off;
 };
 
+static inline uint t1_mla_abs_bits(float x) {
+    return as_type<uint>(x) & 0x7fffffffu;
+}
+
 static inline bool t1_mla_is_nan(float x) {
-    return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u;
+    return t1_mla_abs_bits(x) > 0x7f800000u;
 }
 
 template <typename QT, typename KVT>
@@ -96,7 +100,7 @@ template <typename QT, typename KVT>
         const uint i2 = lane + 64u;
         const uint i3 = lane + 96u;
         const uint ir = dv4 + lane;
-        bool sg_nan = false;
+        uint nan_max = 0u;
         for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
             device const vec<KVT, 4>* kv4 =
                 reinterpret_cast<device const vec<KVT, 4>*>(KV_lat + kv_base + ulong(kp) * P.dk);
@@ -126,22 +130,23 @@ template <typename QT, typename KVT>
                     d += dot(qs4[idx], float4(kv4[idx]));
                 }
             }
+            // Fold `d` before `simd_sum(d)` so `d`'s live range ends before softmax.
+            nan_max = max(nan_max, t1_mla_abs_bits(d));
             const float score = simd_sum(d) * P.scale;
+            nan_max = max(nan_max, t1_mla_abs_bits(score));
             const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
             const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
             const float p = fast::exp2((score - new_m) * LOG2E);
             l_sg = l_sg * a + p;
             m_sg = new_m;
-            if (t1_mla_is_nan(d) || t1_mla_is_nan(score) || t1_mla_is_nan(l_sg)) {
-                sg_nan = true;
-            }
+            nan_max = max(nan_max, t1_mla_abs_bits(l_sg));
             const float4 pv = float4(p);
             o4[0] = fma(pv, cv0, o4[0] * a);
             o4[1] = fma(pv, cv1, o4[1] * a);
             o4[2] = fma(pv, cv2, o4[2] * a);
             o4[3] = fma(pv, cv3, o4[3] * a);
         }
-        bool lane_nan = sg_nan || t1_mla_is_nan(m_sg) || t1_mla_is_nan(l_sg);
+        bool lane_nan = (nan_max > 0x7f800000u) || t1_mla_is_nan(m_sg) || t1_mla_is_nan(l_sg);
         if (full_dv || i0 < dv4) lane_nan = lane_nan || t1_mla_is_nan(o4[0].x) || t1_mla_is_nan(o4[0].y) || t1_mla_is_nan(o4[0].z) || t1_mla_is_nan(o4[0].w);
         if (full_dv || i1 < dv4) lane_nan = lane_nan || t1_mla_is_nan(o4[1].x) || t1_mla_is_nan(o4[1].y) || t1_mla_is_nan(o4[1].z) || t1_mla_is_nan(o4[1].w);
         if (full_dv || i2 < dv4) lane_nan = lane_nan || t1_mla_is_nan(o4[2].x) || t1_mla_is_nan(o4[2].y) || t1_mla_is_nan(o4[2].z) || t1_mla_is_nan(o4[2].w);
@@ -159,22 +164,23 @@ template <typename QT, typename KVT>
     } else {
         float o_sg[MAX_EPT];
         _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) o_sg[i] = 0.0f;
-        bool sg_nan = false;
+        uint nan_max = 0u;
         for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
             device const KVT* k_ptr = KV_lat + kv_base + ulong(kp) * P.dk;
             float dot_v = 0.0f;
             for (uint dd = lane; dd < P.dk; dd += 32u) {
                 dot_v = fma(Qs[dd], t1_to_f32(k_ptr[dd]), dot_v);
             }
+            // Fold `dot_v` before `simd_sum(dot_v)` so `dot_v`'s live range ends before softmax.
+            nan_max = max(nan_max, t1_mla_abs_bits(dot_v));
             const float score = simd_sum(dot_v) * P.scale;
+            nan_max = max(nan_max, t1_mla_abs_bits(score));
             const float new_m = (l_sg > 0.0f) ? max(m_sg, score) : score;
             const float a = (l_sg > 0.0f) ? fast::exp2((m_sg - new_m) * LOG2E) : 0.0f;
             const float p = fast::exp2((score - new_m) * LOG2E);
             l_sg = l_sg * a + p;
             m_sg = new_m;
-            if (t1_mla_is_nan(dot_v) || t1_mla_is_nan(score) || t1_mla_is_nan(l_sg)) {
-                sg_nan = true;
-            }
+            nan_max = max(nan_max, t1_mla_abs_bits(l_sg));
 
             // Accumulate P @ C_kv only for dd < dv (skipping the Dk - Dv RoPE tail).
             _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
@@ -184,7 +190,7 @@ template <typename QT, typename KVT>
                 }
             }
         }
-        bool lane_nan = sg_nan || t1_mla_is_nan(m_sg) || t1_mla_is_nan(l_sg);
+        bool lane_nan = (nan_max > 0x7f800000u) || t1_mla_is_nan(m_sg) || t1_mla_is_nan(l_sg);
         _Pragma("unroll") for (uint i = 0; i < MAX_EPT; ++i) {
             const uint dd = lane + i * 32u;
             if (dd < P.dv && t1_mla_is_nan(o_sg[i])) {
@@ -232,11 +238,7 @@ template <typename QT, typename KVT>
                 if (dd < P.dv) {
                     float acc = 0.0f;
                     _Pragma("unroll") for (uint s = 0; s < 4u; ++s) {
-                        const float os = O_s[s][dd];
-                        if (L_s[s] > 0.0f && t1_mla_is_nan(os)) {
-                            lane_o_nan = true;
-                        }
-                        acc = fma(w_s[s], os, acc);
+                        acc = fma(w_s[s], O_s[s][dd], acc);
                     }
                     if (t1_mla_is_nan(acc)) {
                         lane_o_nan = true;
