@@ -371,12 +371,22 @@ fn slice_has_int_type_hint(s: &[u8]) -> bool {
     })
 }
 
+fn closure_params_have_int_type(step: &str) -> bool {
+    let t = step.trim();
+    let Some(bar0) = t.find('|') else { return false };
+    let rest = &t[bar0 + 1..];
+    let Some(bar1) = rest.find('|') else { return false };
+    rest[..bar1]
+        .split(',')
+        .any(|p| p.split_once(':').is_some_and(|(_, ty)| slice_has_int_type_hint(ty.as_bytes())))
+}
+
 fn reduce_receiver_is_float(tb: &[u8], dot_reduce_at: usize, inside: &str) -> bool {
+    if closure_params_have_int_type(inside) {
+        return false;
+    }
     if inside.contains(".abs(") || inside.contains("f32") || inside.contains("f64") {
         return true;
-    }
-    if slice_has_int_type_hint(inside.as_bytes()) {
-        return false;
     }
     let stmt_start = tb[..dot_reduce_at]
         .iter()
@@ -734,6 +744,7 @@ fn test_hygiene_policy_catches_each_forbidden_form_and_allows_safe_idioms() {
         ("crates/rustymetal/tests/t.rs", "#[test] fn t() { let xs: Vec<f32> = vec![1.0, 2.0]; let _ = xs.into_iter().reduce(|a, b| a.max(b)); }"),
         ("crates/rustymetal/tests/t.rs", "#[test] fn t() { let _ = [1.0f32, 2.0].into_iter().reduce(|a, b| a.max(b)); }"),
         ("crates/rustymetal/tests/t.rs", "#[test] fn t() { let _ = [f32::NAN, 1.0].into_iter().reduce(|a: f32, b: f32| a.max(b)); }"),
+        ("crates/rustymetal/tests/t.rs", "#[test] fn t() { let _ = [1.0f32, f32::NAN].into_iter().reduce(|a, b| a.max(b.powi(2i32))); }"),
         ("crates/reference/src/tq4.rs", "pub fn prod() {}\n#[cfg(test)]\nmod tests {\n #[test] fn u() { let _ = [1.0f32].into_iter().fold(0.0, f32::max); }\n}"),
         ("crates/reference/src/tq4.rs", "pub fn prod() {}\n#[cfg(all(test, target_os = \"macos\"))]\nmod tests {\n #[test] fn u() { let _ = [1.0f32].into_iter().fold(0.0, f32::max); }\n}"),
         ("crates/reference/src/tq4.rs", "pub fn prod() {}\n#[test] fn bare_inline() { let _ = [1.0f32].into_iter().fold(0.0, f32::max); }"),
