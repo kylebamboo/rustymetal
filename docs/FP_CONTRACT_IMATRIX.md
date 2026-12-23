@@ -27,6 +27,13 @@ GGUF or legacy `.dat` importance matrices consumed by `rustymetal quantize --ima
      are refused likewise. Gemma 4 with PLE or shared KV
      (`gemma4.config.has_ple_or_kv_sharing()`) is refused; dense and MoE Gemma 4 without that
      flag are collected below.
+   - gpt-oss (`"imatrix: gpt-oss models are not yet supported"`), DeepSeek2 (`"imatrix: DeepSeek2
+     models are not yet supported"`), GLM-5 (`"imatrix: GLM-5 models are not yet supported"`),
+     Nemotron-H (`"imatrix: Nemotron-H models are not yet supported"`), and NemoChonk
+     (`"imatrix: NemoChonk models are not yet supported"`) are refused fail-closed before any
+     chunk (`validate_model`, `imatrix/collect.rs`).
+   - Sparse MoE routing for v3 / `exp_probs_b` models (`moe.v3_routing.is_active() ||
+     moe.exp_probs_b.is_some()`) uses `moe::route_v3` rather than `moe::route`.
    - Gemma 4 (`gemma4` GGUF) runs `imatrix::collect::gemma4`. It is `gemma4::forward_hidden_tapped`
      without a cache, with the statistics below recorded: sqrt(D) embedding scale, SWA and global
      `k_eq_v` layers, sandwich norms, the parallel dense GeGLU and routed MoE branches, and
