@@ -233,11 +233,7 @@ fn g5_gguf_lora_rope_unpermutation_parity_llama_mistral3_ministral3() {
     .unwrap();
     let merged_gguf_model = Gguf::open(&merged_gguf, Device::Cpu).unwrap().load_model().unwrap();
     let merged_gguf_logits = merged_gguf_model.forward(&seq, &mut merged_gguf_model.new_cache(), false).unwrap().to_vec().unwrap();
-    let hf_gguf_diff = merged_logits
-        .iter()
-        .zip(&merged_gguf_logits)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let hf_gguf_diff = reference::check::max_abs_diff(&merged_logits, &merged_gguf_logits);
     assert!(hf_gguf_diff < 1e-5, "merged hf-to-gguf diff {hf_gguf_diff} >= 1e-5");
 
     let mods = [
@@ -285,11 +281,7 @@ fn g5_gguf_lora_rope_unpermutation_parity_llama_mistral3_ministral3() {
         let g_lora = LoraAdapter::load_gguf(&lora_gguf_path, &g_model).unwrap();
         g_model.adapter = Some(g_lora);
         let got_logits = g_model.forward(&seq, &mut g_model.new_cache(), false).unwrap().to_vec().unwrap();
-        let max_diff = merged_logits
-            .iter()
-            .zip(&got_logits)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let max_diff = reference::check::max_abs_diff(&merged_logits, &got_logits);
         assert!(
             max_diff < 1e-5,
             "G5 {arch}: GGUF LoRA vs merged logits max abs diff = {max_diff} (expected < 1e-5)"
@@ -317,11 +309,7 @@ fn g5_gguf_lora_rope_unpermutation_parity_llama_mistral3_ministral3() {
         bw.finish().unwrap();
         g_model.adapter = Some(LoraAdapter::load_gguf(&unperm_path, &g_model).unwrap());
         let bad_logits = g_model.forward(&seq, &mut g_model.new_cache(), false).unwrap().to_vec().unwrap();
-        let bad_diff = merged_logits
-            .iter()
-            .zip(&bad_logits)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let bad_diff = reference::check::max_abs_diff(&merged_logits, &bad_logits);
         assert!(bad_diff > 1e-3, "G5 {arch}: test is vacuous (unpermuted control diff = {bad_diff})");
     }
 }

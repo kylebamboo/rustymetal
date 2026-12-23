@@ -188,7 +188,11 @@ fn reference_logits(s: &Synth, tokens: &[u32], cos: &[f32], sin: &[f32], m: Muta
                     .map(|j| (0..HD).map(|e| qs[pos][hh * HD + e] * ks[j][kh * HD + e]).sum::<f64>() / (HD as f64).sqrt())
                     .collect();
                 let sink = if m.no_sinks { f64::NEG_INFINITY } else { g(&p("attn_sinks.weight"))[hh] as f64 };
-                let mx = sc.iter().copied().fold(sink, f64::max);
+                let mut mx = sink;
+                for &v in &sc {
+                    assert!(v.is_finite(), "non-finite attention score {v}");
+                    if v > mx { mx = v; }
+                }
                 let den = (sink - mx).exp() + sc.iter().map(|v| (v - mx).exp()).sum::<f64>();
                 for (jj, j) in (lo..=pos).enumerate() {
                     let pr = (sc[jj] - mx).exp() / den;
@@ -205,7 +209,12 @@ fn reference_logits(s: &Synth, tokens: &[u32], cos: &[f32], sin: &[f32], m: Muta
             order.sort_by(|&a, &b| lg[b].partial_cmp(&lg[a]).unwrap().then(a.cmp(&b)));
             let sel = &order[..K];
             let pool: Vec<usize> = if m.softmax_all { (0..E).collect() } else { sel.to_vec() };
-            let mx = pool.iter().map(|&e| lg[e]).fold(f64::NEG_INFINITY, f64::max);
+            let mut mx = f64::NEG_INFINITY;
+            for &e in &pool {
+                let v = lg[e];
+                assert!(v.is_finite(), "non-finite router logit {v}");
+                if v > mx { mx = v; }
+            }
             let den: f64 = pool.iter().map(|&e| (lg[e] - mx).exp()).sum();
             let mut y = vec![0f64; D];
             for &e in sel {
@@ -228,8 +237,9 @@ fn reference_logits(s: &Synth, tokens: &[u32], cos: &[f32], sin: &[f32], m: Muta
 }
 
 fn max_rel_err(got: &[f32], want: &[f64]) -> f64 {
-    let scale = want.iter().fold(0f64, |m, v| m.max(v.abs()));
-    got.iter().zip(want).fold(0f64, |m, (&a, &b)| m.max((a as f64 - b).abs() / scale))
+    let scale = reference::check::max_finite_f64(want.iter().map(|v| v.abs()));
+    let got64: Vec<f64> = got.iter().map(|&a| f64::from(a)).collect();
+    reference::check::max_abs_diff_f64(&got64, want) / scale
 }
 
 #[test]

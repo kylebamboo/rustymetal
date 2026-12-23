@@ -116,6 +116,6 @@ fn shared_expert_lora_training_peft_aliases_and_merge_bit_exact() {
     let m_exported = LlamaModel::load(&merged_dir, Device::Gpu).unwrap();
     assert_eq!(logits(&m_exported), merged_bits, "exported merged HF checkpoint != in-place merge_into");
     let merged_f32 = m_gpu.forward(&SEQ, &mut m_gpu.new_cache(), false).unwrap().to_vec().unwrap();
-    let max_diff = adapted_f32.iter().zip(&merged_f32).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_diff = reference::check::max_abs_diff(&adapted_f32, &merged_f32);
     assert!(max_diff < 1e-4, "merged vs unmerged f32 max diff {max_diff} >= 1e-4");
 }

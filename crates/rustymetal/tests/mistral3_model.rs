@@ -164,12 +164,7 @@ fn mistral3_12to1_gqa_yarn64_and_tekken_end_to_end() -> Result<()> {
     let mut c_fast = m_fast.new_cache();
     let _ = m_fast.forward(&prompt, &mut c_fast, true)?;
     let d_fast = m_fast.forward(&[42], &mut c_fast, true)?;
-    let max_diff = d_gpu
-        .to_vec()?
-        .iter()
-        .zip(d_fast.to_vec()?)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_diff = reference::check::max_abs_diff(&d_gpu.to_vec()?, &d_fast.to_vec()?);
     assert!(max_diff < 1e-3, "Mistral3 ExecMode::Fast vs Exact max diff {max_diff}");
     Ok(())
 }

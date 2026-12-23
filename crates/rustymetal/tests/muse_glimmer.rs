@@ -54,7 +54,7 @@ fn encode_tensor_bytes(vals: &[f32], ty: GgmlType) -> Vec<u8> {
         GgmlType::Q8_0 => {
             let mut out = Vec::with_capacity((vals.len() / 32) * 34);
             for block in vals.as_chunks::<32>().0 {
-                let amax = block.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                let amax = reference::check::max_finite_f32(block.iter().map(|&v| v.abs()));
                 let d = amax / 127.0;
                 let id = if d != 0.0 { 1.0 / d } else { 0.0 };
                 let d_f16 = reference::dtype::Dtype::F16.store(d) as u16;
@@ -659,10 +659,8 @@ fn muse_glimmer_fast_decode_chains_norm_pairs_within_roundoff_of_exact() {
         rustymetal::steer::ResidualSteer::add_direction(1, rustymetal::steer::PositionTarget::All, dir, 0.5).unwrap()
     };
     let close = |f: &[f32], e: &[f32], what: &str| {
-        let scale = e.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-        for (i, (a, b)) in f.iter().zip(e).enumerate() {
-            assert!((a - b).abs() <= 0.02 * scale, "{what} logit {i}: fast {a} vs exact {b} (scale {scale})");
-        }
+        let scale = reference::check::max_finite_f32(e.iter().map(|v| v.abs()));
+        reference::check::assert_max_diff_le(f, e, 0.02 * scale, &format!("{what} (scale {scale})"));
     };
     for (what, with_steer, rows_prefill, want_fused) in [("decode", false, 3usize, 7usize), ("steer", true, 3, 4), ("long prefill", false, 20, 0)] {
         let run = |mode: rustymetal::ExecMode| -> (Vec<f32>, usize) {
@@ -725,11 +723,9 @@ fn muse_glimmer_fast_decode_folds_the_attention_gate() {
         (out, folded)
     };
     let ((fast, nf), (exact, ne)) = (run(rustymetal::ExecMode::Fast), run(rustymetal::ExecMode::Exact));
-    let scale = exact.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    let scale = reference::check::max_finite_f32(exact.iter().map(|v| v.abs()));
     assert_eq!((nf, ne), (4, 0), "gated decode nodes per step (Fast, Exact)");
-    for (i, (f, e)) in fast.iter().zip(&exact).enumerate() {
-        assert!((f - e).abs() <= 0.05 * scale, "logit {i}: fast {f} vs exact {e} (scale {scale})");
-    }
+    reference::check::assert_max_diff_le(&fast, &exact, 0.05 * scale, &format!("gated decode (scale {scale})"));
 }
 
 /// Activation checkpointing (`checkpoint_every` = 1 and 2 vs 0) is 0-ULP bit-identical in loss

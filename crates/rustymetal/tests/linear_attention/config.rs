@@ -34,9 +34,10 @@ pub(crate) fn mlx_converted_layout_loads() {
         m.forward(&toks, &mut m.new_cache(), false).unwrap().to_vec().unwrap()
     };
     let (hf, mlx) = (logits(&dir), logits(&out));
+    assert_eq!(hf.len(), mlx.len());
     for (r, (a, b)) in hf.chunks(V).zip(mlx.chunks(V)).enumerate() {
-        let max = a.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-        let gap = a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+        let max = reference::check::max_finite_f32(a.iter().map(|x| x.abs()));
+        let gap = reference::check::max_abs_diff(a, b);
         assert!(gap <= 0.1 * max, "row {r}: gap {gap} vs row max {max}");
     }
 }

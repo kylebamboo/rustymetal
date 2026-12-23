@@ -28,9 +28,13 @@ fn fused_norm_add_norm_matches_the_separate_ops() {
                 let h_ref = norm(&s_ref, &w2, e2);
                 for (got, want, what) in [(s, s_ref, "sum"), (h, h_ref, "norm")] {
                     let (g, w) = (got.try_astype(Dtype::F32).unwrap().to_vec().unwrap(), want.try_astype(Dtype::F32).unwrap().to_vec().unwrap());
-                    let scale = w.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+                    assert_eq!(g.len(), w.len());
+                    let scale = reference::check::max_finite_f32(w.iter().map(|v| v.abs()));
                     let exact = g.iter().zip(&w).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
-                    assert!(g.iter().zip(&w).all(|(a, b)| (a - b).abs() <= rel * (b.abs() + 0.05 * scale)), "{what} n {n} rows {rows} {dt:?} w {wdt:?}");
+                    assert!(
+                        g.iter().zip(&w).all(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() <= rel * (b.abs() + 0.05 * scale)),
+                        "{what} n {n} rows {rows} {dt:?} w {wdt:?}"
+                    );
                     // f32: the T1 contract fuses multiply-adds, so low bits differ; narrower dtypes round them away
                     assert!(dt == Dtype::F32 || exact * 10 >= g.len() * 9, "{what} n {n} rows {rows} {dt:?}: only {exact}/{} bit-equal", g.len());
                 }
@@ -48,8 +52,15 @@ fn fused_norm_add_norm_refuses_unfusable_inputs() {
     assert!(yb.try_fast_norm_add_norm(&z(8, Dtype::F16, Device::Gpu), &yb, &z(8, Dtype::F16, Device::Gpu), 1e-5, 1e-5).is_err(), "weight dtype of another half type");
     assert!(yb.try_fast_norm_add_norm(&z(8, Dtype::F32, Device::Gpu), &yb, &z(8, Dtype::BF16, Device::Gpu), 1e-5, 1e-5).is_err(), "mixed weight dtypes");
     assert!(yo.try_fast_norm_add_norm(&z(4, Dtype::F32, Device::Gpu), &yo, &z(8, Dtype::F32, Device::Gpu), 1e-5, 1e-5).is_err(), "weight length");
-    // not on the GPU: the separate ops, so the CPU stream still works
-    let c = |len: usize| z(len, Dtype::F32, Device::Cpu);
-    let (s, h) = c(8).try_fast_norm_add_norm(&c(8), &c(8), &c(8), 1e-5, 1e-5).unwrap();
-    assert!(s.to_vec().unwrap().iter().all(|v| v.is_finite()) && h.to_vec().unwrap().iter().all(|v| v.is_finite()));
+    // not on the GPU: the separate ops, so the CPU stream still works with distinct signed inputs (0-ULP)
+    let mk_cpu = |vals: &[f32]| Array::from_slice(vals, &[vals.len()], Device::Cpu).unwrap();
+    let yo_c = mk_cpu(&[-1.5, 0.25, 2.0, -0.75, 1.25, -2.5, 0.5, 3.0]);
+    let w1_c = mk_cpu(&[0.8, 1.2, 0.5, 1.5, 0.9, 1.1, 0.7, 1.3]);
+    let x_c = mk_cpu(&[0.4, -1.1, 0.9, 2.2, -0.6, 0.3, -1.8, 0.7]);
+    let w2_c = mk_cpu(&[1.1, 0.6, 1.4, 0.8, 1.2, 0.9, 1.3, 0.7]);
+    let (s, h) = yo_c.try_fast_norm_add_norm(&w1_c, &x_c, &w2_c, 1e-5, 1e-4).unwrap();
+    let s_ref = x_c.try_binary(&yo_c.try_rms_norm(&w1_c, 1e-5).unwrap(), BinaryOp::Add).unwrap();
+    let h_ref = s_ref.try_rms_norm(&w2_c, 1e-4).unwrap();
+    assert_eq!(s.to_bits().unwrap(), s_ref.to_bits().unwrap(), "CPU fallback sum != separate ops");
+    assert_eq!(h.to_bits().unwrap(), h_ref.to_bits().unwrap(), "CPU fallback norm != separate ops");
 }

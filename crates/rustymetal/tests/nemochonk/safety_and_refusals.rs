@@ -208,17 +208,29 @@ fn nemochonk_7_fail_closed_sites_and_memory_accounting() {
     ));
 
     // Site 2: PagedKvPool refused.
-    assert!(PagedKvPool::check_eligible(&model, &KvCacheConfig::default()).is_err());
+    let pool_err = PagedKvPool::check_eligible(&model, &KvCacheConfig::default()).unwrap_err();
+    assert!(
+        matches!(pool_err, rustymetal::Error::Unsupported(ref m) if m.contains("paged_kv: model has recurrent state")),
+        "expected Unsupported paged_kv recurrent-state refusal, got {pool_err:?}"
+    );
 
     // Site 3 & 4 & 6: forward populates recurrent linear state -> has_recurrent_state() true,
     // and stateless checkpoint slicing/forgetting cannot bypass recurrent state.
     let mut cache = model.new_cache();
     let _ = model.forward(&[1, 2, 3, 4], &mut cache, true).unwrap();
     assert!(cache.has_recurrent_state());
-    assert!(cache.truncate_stateless(2).is_err());
+    let trunc_err = cache.truncate_stateless(2).unwrap_err();
+    assert!(
+        matches!(trunc_err, rustymetal::Error::Unsupported(ref m) if m.contains("truncate_stateless requires a pure-attention cache without recurrent state")),
+        "expected Unsupported truncate_stateless refusal, got {trunc_err:?}"
+    );
 
     // Site 5: check_draft_arch refuses NemoChonk as target or draft.
-    assert!(rustymetal::serve::check_draft_arch(&model, &model, KvCacheConfig::default()).is_err());
+    let draft_err = rustymetal::serve::check_draft_arch(&model, &model, KvCacheConfig::default()).unwrap_err();
+    assert!(
+        matches!(draft_err, rustymetal::Error::Unsupported(ref m) if m.contains("--draft-model needs an attention-only target")),
+        "expected Unsupported check_draft_arch refusal, got {draft_err:?}"
+    );
 
     // Site 7: Pixtral mmproj refused with verbatim Slice 1 error string.
     let mm_path = build_tiny_pixtral_mmproj(spec.d);

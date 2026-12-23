@@ -83,7 +83,7 @@ fn gemma4_moe_ragged_batch_decode_and_multi_token_0ulp_and_fast_parity() {
     let mut ce_refs: Vec<_> = ce.iter_mut().collect();
     let lf = m_fast.forward_batch_tokens(&step_ragged, &mut cf_refs, false).unwrap().to_vec().unwrap();
     let le = m_exact.forward_batch_tokens(&step_ragged, &mut ce_refs, false).unwrap().to_vec().unwrap();
-    let max_d = lf.iter().zip(&le).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_d = reference::check::max_abs_diff(&lf, &le);
     assert!(max_d < 1e-1, "Gemma4 Fast vs Exact B=4 ragged max_d={max_d}");
 }
 

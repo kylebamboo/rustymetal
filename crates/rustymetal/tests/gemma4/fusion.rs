@@ -48,13 +48,13 @@ fn gemma4_fast_decode_fuses_the_attention_norm_pair_within_roundoff_of_exact() {
             assert_eq!(ne, (0, 0, 0, 0), "has_moe={has_moe} {what}: the exact tier fuses nothing");
             let expected = if has_moe { (0, want_moe, 0, want_moe) } else { (want_dense, 0, 0, 0) };
             assert_eq!(nf, expected, "has_moe={has_moe} {what}: fused norm ops in the Fast graph");
-            let scale = exact.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-            for (i, (a, b)) in fast.iter().zip(&exact).enumerate() {
-                assert!(
-                    (a - b).abs() <= 0.02 * scale,
-                    "has_moe={has_moe} {what} logit {i}: fast {a} vs exact {b} (scale {scale})"
-                );
-            }
+            let scale = reference::check::max_finite_f32(exact.iter().map(|v| v.abs()));
+            reference::check::assert_max_diff_le(
+                &fast,
+                &exact,
+                0.02 * scale,
+                &format!("has_moe={has_moe} {what} (scale {scale})"),
+            );
         }
     }
 }

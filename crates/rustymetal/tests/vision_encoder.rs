@@ -52,7 +52,7 @@ fn q80t(name: &str, dims: &[usize], v: &[f32]) -> T {
     let mut data = Vec::new();
     let mut vals = Vec::new();
     for b in v.chunks(32) {
-        let amax = b.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let amax = reference::check::max_finite_f32(b.iter().map(|x| x.abs()));
         let d = amax / 127.0;
         let dbits = RDtype::F16.store(d) as u16;
         let dq = RDtype::F16.load(dbits as u32);
@@ -332,7 +332,11 @@ fn naive_qwen(w: &W, d: &Dims, planar: &[f32], iw: usize, ih: usize) -> Vec<f64>
             for (i, row) in att.iter_mut().enumerate() {
                 let q = get(i, 0);
                 let s: Vec<f64> = (0..n).map(|j| q.iter().zip(get(j, 1)).map(|(a, b)| a * b).sum::<f64>() / (hd as f64).sqrt()).collect();
-                let m = s.iter().cloned().fold(f64::MIN, f64::max);
+                let mut m = f64::NEG_INFINITY;
+                for &v in &s {
+                    assert!(v.is_finite(), "non-finite attention score {v}");
+                    if v > m { m = v; }
+                }
                 let z: f64 = s.iter().map(|v| (v - m).exp()).sum();
                 for (j, sj) in s.iter().enumerate() {
                     let pj = (sj - m).exp() / z;

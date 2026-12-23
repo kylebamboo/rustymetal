@@ -49,10 +49,15 @@ fn concurrent_streamed_ple_table_submit_finish_and_gather_across_dtypes() {
     let dir = TmpPath::dir("rustymetal-ple-conc", "race");
     let (rows, cols) = (32usize, 32usize);
     let mut raw = Vec::with_capacity(rows * 34);
+    // Varied signed, non-unit F16 scales (+0.5, -1.5, +2.5, -0.25, +1.75, -3.25) and signed i8 quants
+    // so scale-application or sign-extension bugs cannot hide behind scale == 1.0 or positive-only bytes.
+    let f16_scales: [u16; 6] = [0x3800, 0xbe00, 0x4100, 0xb400, 0x3f00, 0xc280];
     for r in 0..rows {
-        raw.extend_from_slice(&0x3c00u16.to_le_bytes()); // f16 1.0
+        let scale_bits = f16_scales[r % f16_scales.len()];
+        raw.extend_from_slice(&scale_bits.to_le_bytes());
         for c in 0..32 {
-            raw.push(((r * 11 + c * 5) % 127) as u8);
+            let q: i8 = (((r * 29 + c * 17) % 255) as i16 - 127) as i8;
+            raw.push(q as u8);
         }
     }
     let p = dir.join("ple_q8.gguf");

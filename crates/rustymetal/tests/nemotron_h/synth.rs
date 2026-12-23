@@ -223,7 +223,11 @@ fn reference_logits(s: &Synth, tokens: &[u32]) -> Vec<f64> {
                         for hh in 0..NH {
                             let kvh = hh / (NH / NKV);
                             let sc: Vec<f64> = (0..=pos).map(|j| (0..HD).map(|e| q[pos][hh * HD + e] * kk[j][kvh * HD + e]).sum::<f64>() / (HD as f64).sqrt()).collect();
-                            let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                            let mut m = f64::NEG_INFINITY;
+                            for &v in &sc {
+                                assert!(v.is_finite(), "non-finite attention score {v}");
+                                if v > m { m = v; }
+                            }
                             let ex: Vec<f64> = sc.iter().map(|v| (v - m).exp()).collect();
                             let z: f64 = ex.iter().sum();
                             for e in 0..HD {
@@ -286,7 +290,8 @@ fn synthetic_file_matches_f64_oracle_and_is_schedule_independent() {
         let m = Gguf::open(path, dev).unwrap().load_model().unwrap();
         assert_eq!(m.nemotron_h.as_ref().unwrap().layers.len(), PATTERN.len());
         let one = m.forward(&toks, &mut f32_cache(&m, None), false).unwrap().to_vec().unwrap();
-        let worst = one.iter().zip(&want).map(|(a, b)| (*a as f64 - b).abs()).fold(0f64, f64::max);
+        let one64: Vec<f64> = one.iter().map(|&a| f64::from(a)).collect();
+        let worst = reference::check::max_abs_diff_f64(&one64, &want);
         assert!(worst < 5e-4, "{dev:?}: logits differ from the f64 oracle by {worst}");
         let chunked = m.forward(&toks, &mut f32_cache(&m, Some(4)), false).unwrap().to_vec().unwrap();
         let mut c = f32_cache(&m, None);

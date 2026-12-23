@@ -259,7 +259,7 @@ fn mistral_swa_exact_path_matches_reference_and_every_cache_schedule() {
 
         // 4. --kv-window W (no sinks) hides exactly the keys the model's window hides
         let ring = decode_all(m, &TOKENS, f32_kv(None, Some(W)));
-        let diff = ring.iter().zip(lr.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let diff = reference::check::max_abs_diff(&ring, lr);
         assert!(diff < 1e-4, "--kv-window {W} vs the model's window: max diff {diff}");
     }
 
@@ -278,7 +278,7 @@ fn mistral_swa_exact_path_matches_reference_and_every_cache_schedule() {
         };
         let (yg, yc) = (run(&g2), run(&c2));
         assert_eq!(bits(&yg), bits(&yc), "{attn:?} GPU != CPU");
-        let diff = yg.iter().zip(&lg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let diff = reference::check::max_abs_diff(&yg, &lg);
         assert!(diff < 5e-2, "{attn:?} bf16 KV vs exact F32 max diff {diff}");
     }
 
@@ -356,7 +356,7 @@ fn mistral_swa_receptive_field_on_exact_flash_and_fast_paths() {
         };
         if prefill < t {
             let (a, b) = (run(&fast), run(&exact));
-            let diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            let diff = reference::check::max_abs_diff(&a, &b);
             assert!(diff < 1e-2, "Fast vs Exact windowed max diff {diff}");
         }
         let _ = std::fs::remove_dir_all(&dir);

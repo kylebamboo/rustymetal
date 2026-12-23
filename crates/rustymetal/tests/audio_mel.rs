@@ -75,8 +75,12 @@ fn impulse_square_and_sine_produce_exact_repeatable_t0_bits() {
     assert_eq!(m_sq.n_frames, 5);
     assert!(m_sq.data.iter().all(|x| x.is_finite()));
     // Dynamic range clamp enforces min >= (M - 8 + 4) / 4 = max - 2.0.
-    let sq_max = m_sq.data.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let sq_min = m_sq.data.iter().copied().fold(f32::INFINITY, f32::min);
+    let (mut sq_max, mut sq_min) = (f32::NEG_INFINITY, f32::INFINITY);
+    for &x in &m_sq.data {
+        assert!(x.is_finite(), "non-finite mel spectrogram value {x}");
+        if x > sq_max { sq_max = x; }
+        if x < sq_min { sq_min = x; }
+    }
     assert!(
         (sq_max - sq_min) <= 2.0 + 1e-6,
         "dynamic range clamp violated: max={sq_max}, min={sq_min}"

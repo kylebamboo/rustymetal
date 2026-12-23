@@ -490,12 +490,9 @@ fn tq4_kvcache_and_paged_parity_t2_and_t1() -> Result<()> {
             let (_, dec_t1_a) = run_cache(Device::Gpu, true)?;
             let (_, dec_t1_b) = run_cache(Device::Gpu, true)?;
             assert_eq!(dec_t1_a, dec_t1_b, "d={d} {qmode:?} T1 decode non-deterministic");
-            let max_err = dec_t1_a
-                .iter()
-                .zip(&dec_gpu)
-                .map(|(&a, &b)| (Dtype::BF16.load(a) - Dtype::BF16.load(b)).abs())
-                .fold(0.0f32, f32::max);
-            assert!(max_err <= 3e-2, "d={d} {qmode:?} T1 vs T2 max_err={max_err}");
+            let dec_t1_f: Vec<f32> = dec_t1_a.iter().map(|&a| Dtype::BF16.load(a)).collect();
+            let dec_gpu_f: Vec<f32> = dec_gpu.iter().map(|&b| Dtype::BF16.load(b)).collect();
+            reference::check::assert_max_diff_le(&dec_t1_f, &dec_gpu_f, 3e-2, &format!("d={d} {qmode:?} T1 vs T2"));
 
             // PagedKvPool exact == contiguous KvCache 0-ULP (GPU + CPU) + T1 paged deterministic.
             if d == 64 || d == 512 {

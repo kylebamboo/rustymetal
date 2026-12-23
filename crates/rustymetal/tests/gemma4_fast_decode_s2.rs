@@ -74,7 +74,7 @@ fn encode_q40_bytes(vals: &[f32]) -> Vec<u8> {
     assert_eq!(vals.len() % 32, 0);
     let mut out = Vec::with_capacity((vals.len() / 32) * 18);
     for blk in vals.as_chunks::<32>().0 {
-        let amax = blk.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let amax = reference::check::max_finite_f32(blk.iter().map(|&v| v.abs()));
         let d = amax / 7.0;
         let id = if d != 0.0 { 1.0 / d } else { 0.0 };
         let d_f16 = reference::dtype::Dtype::F16.store(d) as u16;
@@ -246,10 +246,8 @@ fn t1_moe_q40_qmv_sg4_parity_bias_nan_and_determinism() {
             assert_eq!(b1, y2.to_bits().unwrap(), "sg4 repeat to_bits() determinism ({n},{k}) {dt:?}");
 
             let got = y1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-            let scale = want.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-3);
-            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                assert!((a - b).abs() <= tol * scale, "sg4 ({n},{k}) {dt:?} [{i}]: {a} vs {b}");
-            }
+            let scale = reference::check::max_finite_f32(want.iter().map(|v| v.abs())).max(1e-3);
+            reference::check::assert_max_diff_le(&got, &want, tol * scale, &format!("sg4 ({n},{k}) {dt:?}"));
 
             if n == 2048 {
                 let bad_idx = Array::from_indices(&[0u32, e as u32, 1, 2], &[1, 4], Device::Gpu).unwrap();
@@ -438,10 +436,8 @@ fn fast_moe_route_softmax_parity_ties_nan_determinism_and_fallbacks() {
 
         let mut ce = m_exact_gpu.new_cache();
         let exact_vals = m_exact_gpu.forward(&toks[..rows], &mut ce, true).unwrap().to_vec().unwrap();
-        let scale = exact_vals.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-3);
-        for (i, (a, b)) in fast_vals.iter().zip(&exact_vals).enumerate() {
-            assert!((a - b).abs() <= 0.02 * scale, "rows={rows} logit[{i}]: {a} vs {b} (scale {scale})");
-        }
+        let scale = reference::check::max_finite_f32(exact_vals.iter().map(|v| v.abs())).max(1e-3);
+        reference::check::assert_max_diff_le(&fast_vals, &exact_vals, 0.02 * scale, &format!("rows={rows} (scale {scale})"));
     }
 
     // (c) Multi-step decode crossing D = 512 splits == 1 (tk < 32) and splits > 1 (tk >= 32)
@@ -454,10 +450,8 @@ fn fast_moe_route_softmax_parity_ties_nan_determinism_and_fallbacks() {
         let tok = 5 + (step * 3) % 50;
         let lf = m_fast.forward(&[tok], &mut c_fast, true).unwrap().to_vec().unwrap();
         let le = m_exact_gpu.forward(&[tok], &mut c_exact, true).unwrap().to_vec().unwrap();
-        let scale = le.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-3);
-        for (i, (a, b)) in lf.iter().zip(&le).enumerate() {
-            assert!((a - b).abs() <= 0.03 * scale, "step={step} logit[{i}]: {a} vs {b} (scale {scale})");
-        }
+        let scale = reference::check::max_finite_f32(le.iter().map(|v| v.abs())).max(1e-3);
+        reference::check::assert_max_diff_le(&lf, &le, 0.03 * scale, &format!("step={step} (scale {scale})"));
     }
 
     // (d) Batched decode (B = 2) exercises all Sprint C1 fusions including `FastGemma4PostFfnNorms`,
@@ -473,7 +467,16 @@ fn fast_moe_route_softmax_parity_ties_nan_determinism_and_fallbacks() {
     assert_eq!(stat_count(&[&b_logits], "FastMoeRouteSoftmax"), 2);
     assert_eq!(stat_count(&[&b_logits], "FastMoeCombineRmsNorm"), 0);
     assert_eq!(stat_count(&[&b_logits], "FastFlashDecodeBatch"), 2);
-    let _ = b_logits.to_vec().unwrap();
+    let b_vals = b_logits.to_vec().unwrap();
+    assert_eq!(b_vals.len(), 2 * m_exact_gpu.config.vocab_size);
+    let mut be_caches: Vec<_> = (0..2).map(|_| m_exact_gpu.new_cache()).collect();
+    for (s, ca) in be_caches.iter_mut().enumerate() {
+        let _ = m_exact_gpu.forward(&toks[s..s + 4], ca, true).unwrap().to_vec().unwrap();
+    }
+    let mut be_refs: Vec<_> = be_caches.iter_mut().collect();
+    let b_exact = m_exact_gpu.forward_batch_decode(&[10, 18], &mut be_refs).unwrap().to_vec().unwrap();
+    let b_scale = reference::check::max_finite_f32(b_exact.iter().map(|v| v.abs())).max(1e-3);
+    reference::check::assert_max_diff_le(&b_vals, &b_exact, 0.03 * b_scale, "Gemma4 S2 B=2 batched fast vs exact");
 
     // (e) `force_no_fast_fusion(true)` silently bypasses all Sprint C1 fusions.
     rustymetal::force_no_fast_fusion(true);
@@ -482,8 +485,12 @@ fn fast_moe_route_softmax_parity_ties_nan_determinism_and_fallbacks() {
     for p in ["FastGemma4PostAttnNorms", "FastGemma4PostFfnNorms", "FastMoeRouteSoftmax", "FastMoeCombineRmsNorm"] {
         assert_eq!(stat_count(&[&nf_logits], p), 0, "force_no_fast_fusion must bypass {p}");
     }
-    let _ = nf_logits.to_vec().unwrap();
+    let nf_vals = nf_logits.to_vec().unwrap();
     rustymetal::force_no_fast_fusion(false);
+    assert_eq!(nf_vals.len(), m_exact_gpu.config.vocab_size);
+    let nf_exact = m_exact_gpu.forward(&[7], &mut m_exact_gpu.new_cache(), true).unwrap().to_vec().unwrap();
+    let nf_scale = reference::check::max_finite_f32(nf_exact.iter().map(|v| v.abs())).max(1e-3);
+    reference::check::assert_max_diff_le(&nf_vals, &nf_exact, 0.02 * nf_scale, "Gemma4 S2 force_no_fast_fusion vs exact");
     let _ = rng.uniform(0.0, 1.0);
 }
 
@@ -517,10 +524,8 @@ fn d512_flash_decode_direct_write_and_16_key_split_floor_parity_and_determinism(
                     .to_vec()
                     .unwrap();
                 let got = f1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-                let scale = want.iter().fold(0.0f32, |a, x| a.max(x.abs())).max(1e-3);
-                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                    assert!((a - b).abs() <= tol * scale, "d={d} tk={tk} {dt:?} [{i}]: {a} vs {b} (scale {scale})");
-                }
+                let scale = reference::check::max_finite_f32(want.iter().map(|x| x.abs())).max(1e-3);
+                reference::check::assert_max_diff_le(&got, &want, tol * scale, &format!("d={d} tk={tk} {dt:?} (scale {scale})"));
             }
         }
     }

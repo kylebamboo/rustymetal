@@ -187,7 +187,11 @@ pub fn attention(q: &M, k: &M, v: &M, heads: usize, hd: usize, scale: f64, bias:
             let s: Vec<f64> = (0..t)
                 .map(|j| (0..hd).map(|e| q.at(i, h * hd + e) * k.at(j, h * hd + e)).sum::<f64>() * scale + bias(h, i, j))
                 .collect();
-            let m = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut m = f64::NEG_INFINITY;
+            for &v in &s {
+                assert!(!v.is_nan(), "NaN attention score");
+                if v > m { m = v; }
+            }
             let p: Vec<f64> = s.iter().map(|x| (x - m).exp()).collect();
             let z: f64 = p.iter().sum();
             for e in 0..hd {

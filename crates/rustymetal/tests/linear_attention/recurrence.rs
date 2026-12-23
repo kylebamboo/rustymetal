@@ -361,10 +361,13 @@ pub(crate) fn gdr_long_decode_drift_vs_f64() {
         }
         if [1, 100, 250, 500].contains(&step_no) {
             let rel = |a: &[f32], b: &[f64]| {
-                let max_ref = b.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                assert_eq!(a.len(), b.len());
+                let max_ref = reference::check::max_finite_f64(b.iter().map(|v| v.abs()));
                 let mean_ref = b.iter().map(|v| v.abs()).sum::<f64>() / b.len() as f64;
-                let errs: Vec<f64> = a.iter().zip(b).map(|(&x, &y)| (x as f64 - y).abs()).collect();
-                (errs.iter().fold(0.0f64, |m, &e| m.max(e)) / max_ref, errs.iter().sum::<f64>() / errs.len() as f64 / mean_ref)
+                let a64: Vec<f64> = a.iter().map(|&x| f64::from(x)).collect();
+                let max_err = reference::check::max_abs_diff_f64(&a64, b);
+                let mean_err = a64.iter().zip(b).map(|(&x, &y)| (x - y).abs()).sum::<f64>() / a64.len() as f64;
+                (max_err / max_ref, mean_err / mean_ref)
             };
             let (sm, sa) = rel(&s1g.to_vec().unwrap(), &s64);
             let (ym, ya) = rel(&yg.to_vec().unwrap(), &y64);

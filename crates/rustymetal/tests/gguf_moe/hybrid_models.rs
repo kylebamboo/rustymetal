@@ -244,8 +244,8 @@ fn q8_tracks(stacked: bool) {
     }
     assert_eq!(out[0], out[1], "GPU != CPU");
     let q: Vec<f32> = out[0].iter().map(|&b| Dtype::BF16.load(b)).collect();
-    let err = q.iter().zip(&st).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    let scale = st.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+    let err = reference::check::max_abs_diff(&q, &st);
+    let scale = reference::check::max_finite_f32(st.iter().map(|x| x.abs()));
     assert!(err < 0.05 * scale, "Q8_0 logits off by {err} (max |logit| {scale})");
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_file(&path).ok();

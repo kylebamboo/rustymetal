@@ -29,8 +29,8 @@ fn check(mmproj: &str, reference: &str, theta: f64) -> Result<()> {
         assert_eq!(e.n_tokens(), 17);
         assert_eq!(vm.config.tokens_for(40, 24), 17);
         let got = e.embeds.to_vec()?;
-        let d = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        let m = want.iter().fold(0.0f32, |m, b| m.max(b.abs()));
+        let d = reference::check::max_abs_diff(&got, &want);
+        let m = reference::check::max_finite_f32(want.iter().map(|b| b.abs()));
         assert!(d <= 1e-4 * m.max(1.0), "{dev:?}: max |diff| {d} (max |row value| {m})");
         bits.push(got.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
     }

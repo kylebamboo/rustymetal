@@ -290,11 +290,18 @@ fn mutation_checks_all_detected() {
     let mutant_bf = x32.try_binary(&proj_bf, BinaryOp::Sub).unwrap().astype(Dtype::BF16).to_bits().unwrap();
     assert_ne!(exact, mutant_bf, "premature bf16 rounding mutant must be detected");
 
-    // Mutant 2: flipping sign of ProjectOut (add instead of sub) destroys orthogonality
+    // Mutant 2: production `project_out` achieves orthogonality, whereas flipping sign (`Add` instead of `Sub`) destroys it
     let x_f32 = Array::from_slice(&x_vals, &[1, 3, D], Device::Gpu).unwrap();
+    let projected = project_out(&x_f32, &d, 1.0).unwrap().to_vec().unwrap();
+    assert_eq!(projected.len(), 3 * D);
+    for row in 0..3 {
+        let proj_dot: f64 = (0..D).map(|j| f64::from(projected[row * D + j]) * f64::from(d_vals[j])).sum();
+        assert!(proj_dot.abs() < 1e-5, "production project_out row {row} not orthogonal (dot={proj_dot})");
+    }
     let dot = x_f32.try_matmul(&d.try_reshape(&[D, 1]).unwrap()).unwrap();
     let proj = dot.try_binary(&d, BinaryOp::Mul).unwrap();
     let flipped = x_f32.try_binary(&proj, BinaryOp::Add).unwrap().to_vec().unwrap();
+    assert_ne!(projected, flipped, "sign-flip mutant must differ from production project_out");
     let residual_dot: f64 = (0..D).map(|j| f64::from(flipped[j]) * f64::from(d_vals[j])).sum();
     assert!(residual_dot.abs() > 1e-2, "sign-flip mutant must fail orthogonality (got {residual_dot})");
 
@@ -316,5 +323,8 @@ fn mutation_checks_all_detected() {
     .unwrap();
     let load_res = DirectionBundle::load(&path);
     let _ = std::fs::remove_file(&path);
-    assert!(load_res.is_err(), "bundle with unexpected extra tensor must be rejected");
+    assert!(
+        matches!(load_res, Err(Error::Format(ref m)) if m.contains("unexpected extra tensor \"extra\"")),
+        "bundle with unexpected extra tensor must fail with Format error naming \"extra\", got: {load_res:?}"
+    );
 }

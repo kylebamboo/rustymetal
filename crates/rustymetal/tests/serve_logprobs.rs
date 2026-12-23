@@ -190,7 +190,11 @@ fn oracle(model: &LlamaModel, prompt: &[u32], generated: &[u32], bias: &[(u32, f
         for &(id, b) in bias {
             row[id as usize] += f64::from(b);
         }
-        let max = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut max = f64::NEG_INFINITY;
+        for &v in &row {
+            assert!(v.is_finite(), "non-finite logit {v}");
+            if v > max { max = v; }
+        }
         let lse = max + row.iter().map(|v| (v - max).exp()).sum::<f64>().ln();
         out.push(row.iter().map(|v| v - lse).collect());
         logits = model.forward(&[g], &mut cache, true).unwrap();
@@ -211,7 +215,11 @@ fn check_llama_probs(model: &LlamaModel, tok: &Tokenizer, prompt: &str, resp: &j
     for ((p, &id), lsm) in probs.iter().zip(&ids).zip(&refs) {
         let lp = num(p, "logprob");
         assert!((lp - lsm[id as usize]).abs() < TOL, "logprob {lp} vs oracle {}", lsm[id as usize]);
-        let best = lsm.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut best = f64::NEG_INFINITY;
+        for &v in lsm {
+            assert!(v.is_finite(), "non-finite logprob {v}");
+            if v > best { best = v; }
+        }
         assert!(lsm[id as usize] >= best - TOL, "greedy token {id} is not the argmax");
         let tops = p.get("top_logprobs").unwrap().as_array().unwrap();
         assert_eq!(tops.len(), n);

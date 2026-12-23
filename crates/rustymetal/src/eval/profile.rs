@@ -79,7 +79,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
             if is_qmm_t_small(g.shape()[g.ndim() - 2]) { "qmatmul_t(small)".into() } else { "qmatmul_t".into() }
         }
         Prim::Matmul => super::matmul::label(ctx, inputs, node.dtype()),
-        Prim::FastMatmul => "t1_dense_mm".into(),
+        Prim::FastMatmul => super::fast_matmul::label(inputs, node.dtype()).into(),
         Prim::FastGgufMatmul(reference::gguf::GgufFormat::Q4K) if q4k_decode(&inputs[0]) => "t1_gguf_q4k_qmv".into(),
         Prim::FastGgufMatmul(reference::gguf::GgufFormat::Q5K) if q4k_decode(&inputs[0]) => "t1_gguf_q5k_qmv".into(),
         Prim::FastGgufMatmul(reference::gguf::GgufFormat::Q6K) if q4k_decode(&inputs[0]) => "t1_gguf_q6k_qmv".into(),

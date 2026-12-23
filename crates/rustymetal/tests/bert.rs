@@ -485,7 +485,7 @@ fn bert_safetensors_gguf_pooling_and_padded_batches_are_bit_exact() {
         for (bi, s) in [s1, s2, s3].into_iter().enumerate() {
             let single = me_g.embed(s, Some(mode), true).unwrap().to_vec().unwrap();
             let row = &rows[bi * OUT_D..(bi + 1) * OUT_D];
-            let max_diff = row.iter().zip(&single).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_diff = reference::check::max_abs_diff(row, &single);
             assert!(max_diff < 1e-6, "padded batch row {bi} ({mode:?}) drifted by {max_diff}");
         }
     }

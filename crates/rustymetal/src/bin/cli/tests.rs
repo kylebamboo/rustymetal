@@ -39,7 +39,7 @@ fn config_precedence_cli_over_env_over_file_over_defaults() {
     let defaults = config::resolve_with(
         None,
         &config::EnvOverrides {
-            home: Some("/Users/demo".into()),
+            home: Some("/mock-home/demo".into()),
             ..config::EnvOverrides::default()
         },
         &config::CliOverrides::default(),
@@ -47,7 +47,7 @@ fn config_precedence_cli_over_env_over_file_over_defaults() {
     .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(defaults.host, "127.0.0.1");
     assert_eq!(defaults.port, 8080);
-    assert_eq!(defaults.models_dir, PathBuf::from("/Users/demo/models"));
+    assert_eq!(defaults.models_dir, PathBuf::from("/mock-home/demo/models"));
     assert_eq!(defaults.default_model, None);
     assert_eq!(defaults.api_key, None);
 
@@ -76,7 +76,7 @@ fn config_precedence_cli_over_env_over_file_over_defaults() {
         models_dir: Some("/data/env-models".into()),
         default_model: Some("env-model.gguf".into()),
         api_key: Some("env-secret".into()),
-        home: Some("/Users/demo".into()),
+        home: Some("/mock-home/demo".into()),
     };
     let from_env = config::resolve_with(Some(&file), &env, &config::CliOverrides::default())
         .unwrap_or_else(|e| panic!("{e}"));
@@ -162,12 +162,12 @@ fn config_atomic_write_0600_and_api_key_masking() {
     assert_eq!(parsed.get("api_key_set").and_then(Json::as_bool), Some(true));
 
     assert_eq!(
-        config::config_path_from(Some(Path::new("/xdg")), Some(Path::new("/home/u"))),
+        config::config_path_from(Some(Path::new("/xdg")), Some(Path::new("/mock-home/u"))),
         PathBuf::from("/xdg/rustymetal/config.json")
     );
     assert_eq!(
-        config::config_path_from(None, Some(Path::new("/home/u"))),
-        PathBuf::from("/home/u/.config/rustymetal/config.json")
+        config::config_path_from(None, Some(Path::new("/mock-home/u"))),
+        PathBuf::from("/mock-home/u/.config/rustymetal/config.json")
     );
 }
 

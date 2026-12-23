@@ -98,7 +98,10 @@ fn t1_dense_autodiff_is_rejected_and_t2_remains_bit_exact() {
     let b = Array::from_slice(&deterministic_vals(32 * 16, 2, 0.2), &[32, 16], Device::Gpu).unwrap();
     // FastMatmul must refuse autodiff
     let err = rustymetal::grad::value_and_grad(|xs| xs[0].try_fast_matmul(&xs[1])?.try_sum(-1)?.try_sum(-1), &[a.clone(), b.clone()]);
-    assert!(err.is_err(), "autodiff must refuse Prim::FastMatmul");
+    assert!(
+        matches!(err, Err(rustymetal::Error::Unsupported(ref m)) if m.contains("ExecMode::Exact")),
+        "autodiff must refuse Prim::FastMatmul with Unsupported, got {err:?}"
+    );
 
     // T2 Exact matmul remains 0-ULP GPU == CPU
     let g_bits = a.try_matmul(&b).unwrap().to_bits().unwrap();

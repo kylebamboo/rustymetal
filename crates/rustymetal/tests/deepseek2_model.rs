@@ -234,7 +234,7 @@ fn t1_fast_mla_matches_t2_exact_across_dims_and_dtypes() -> Result<()> {
     let mut ce = m_exact.new_cache();
     let lf = m_fast.forward(&prompt, &mut cf, true)?.to_vec()?;
     let le = m_exact.forward(&prompt, &mut ce, true)?.to_vec()?;
-    let max_d = lf.iter().zip(le.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_d = reference::check::max_abs_diff(&lf, &le);
     assert!(max_d < 1e-2, "DeepSeek-V3 Fast vs Exact logits max_d={max_d}");
     Ok(())
 }

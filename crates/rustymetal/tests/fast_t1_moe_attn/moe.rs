@@ -103,7 +103,10 @@ fn t1_moe_dense_simdgroup_matrix_matches_t2_exact_and_refuses_autodiff() {
         |xs| xs[0].try_fast_gather_matmul(&idx, &xs[1])?.try_sum(-1)?.try_sum(-1)?.try_sum(-1),
         &[x, w],
     );
-    assert!(err.is_err(), "FastGatherMatmul must reject autodiff");
+    assert!(
+        matches!(err, Err(rustymetal::Error::Unsupported(ref m)) if m.contains("ExecMode::Exact")),
+        "FastGatherMatmul must reject autodiff with Unsupported, got {err:?}"
+    );
 }
 
 /// Q4_K, Q5_K, Q6_K and Q4_0 experts (the latter also with an odd block count per row) with random blocks over several super-blocks per row (K = 768: the interleaved
@@ -312,18 +315,20 @@ fn t1_moe_gguf_gpt_oss_swiglu_oai_and_bias_match_t2_exact() {
     let x = Array::from_slice(&vec![0.5f32; t * slots * 64], &[t, slots, 64], Device::Gpu).unwrap();
     let idx = Array::from_indices(&[0u32, 1], &[t, slots], Device::Gpu).unwrap();
     let b = Array::from_slice(&vec![0.1f32; e * 64], &[e, 64], Device::Gpu).unwrap();
-    assert!(
-        rustymetal::grad::value_and_grad(
-            |xs| xs[0].try_fast_gather_gguf_swiglu_oai(&idx, &wg, &wg, &b, &b, SWIGLU_OAI_ALPHA, SWIGLU_OAI_LIMIT)?.try_sum(-1)?.try_sum(-1)?.try_sum(-1),
-            std::slice::from_ref(&x),
-        ).is_err(),
-        "FastGatherGgufSwiGluOai must reject autodiff"
+    let swiglu_err = rustymetal::grad::value_and_grad(
+        |xs| xs[0].try_fast_gather_gguf_swiglu_oai(&idx, &wg, &wg, &b, &b, SWIGLU_OAI_ALPHA, SWIGLU_OAI_LIMIT)?.try_sum(-1)?.try_sum(-1)?.try_sum(-1),
+        std::slice::from_ref(&x),
     );
     assert!(
-        rustymetal::grad::value_and_grad(
-            |xs| xs[0].try_fast_gather_gguf_matmul_bias(&idx, &wg, &b)?.try_sum(-1)?.try_sum(-1)?.try_sum(-1),
-            &[x],
-        ).is_err(),
-        "FastGatherGgufMatmulBias must reject autodiff"
+        matches!(swiglu_err, Err(rustymetal::Error::Unsupported(ref m)) if m.contains("ExecMode::Exact")),
+        "FastGatherGgufSwiGluOai must reject autodiff with Unsupported, got {swiglu_err:?}"
+    );
+    let bias_err = rustymetal::grad::value_and_grad(
+        |xs| xs[0].try_fast_gather_gguf_matmul_bias(&idx, &wg, &b)?.try_sum(-1)?.try_sum(-1)?.try_sum(-1),
+        &[x],
+    );
+    assert!(
+        matches!(bias_err, Err(rustymetal::Error::Unsupported(ref m)) if m.contains("ExecMode::Exact")),
+        "FastGatherGgufMatmulBias must reject autodiff with Unsupported, got {bias_err:?}"
     );
 }

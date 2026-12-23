@@ -213,7 +213,7 @@ fn ragged_batch_decode_matches_single_sequence_0ulp_and_fast_parity() -> Result<
     let mut ce_refs: Vec<_> = ce.iter_mut().collect();
     let lf = m_fast.forward_batch_decode(&step1, &mut cf_refs)?.to_vec()?;
     let le = m_exact.forward_batch_decode(&step1, &mut ce_refs)?.to_vec()?;
-    let max_d = lf.iter().zip(le.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_d = reference::check::max_abs_diff(&lf, &le);
     assert!(max_d < 1e-3, "Fast vs Exact B=4 ragged decode max_d={max_d}");
     Ok(())
 }
@@ -287,7 +287,7 @@ fn qwen4_hybrid_ragged_batch_decode_0ulp_and_fast_parity() -> Result<()> {
         let mut ce_refs: Vec<_> = ce.iter_mut().collect();
         let lf = m_fast.forward_batch_decode(&steps[0], &mut cf_refs)?.to_vec()?;
         let le = m_exact.forward_batch_decode(&steps[0], &mut ce_refs)?.to_vec()?;
-        let max_d = lf.iter().zip(le.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_d = reference::check::max_abs_diff(&lf, &le);
         assert!(max_d < 1e-2, "Qwen4 Fast vs Exact B=3 ragged decode max_d={max_d}");
         Ok(())
     })();
@@ -387,7 +387,7 @@ fn qwen4_ragged_multi_token_spec_and_truncate_0ulp() -> Result<()> {
         let mut ce_refs: Vec<_> = ce.iter_mut().collect();
         let lf = m_fast.forward_batch_tokens(&step1, &mut cf_refs, true)?.to_vec()?;
         let le = m_exact.forward_batch_tokens(&step1, &mut ce_refs, true)?.to_vec()?;
-        let max_d = lf.iter().zip(le.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_d = reference::check::max_abs_diff(&lf, &le);
         assert!(max_d < 1e-2, "Qwen4 Fast vs Exact ragged [1,4,2,3] max_d={max_d}");
         Ok(())
     })();

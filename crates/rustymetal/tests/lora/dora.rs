@@ -371,7 +371,7 @@ fn dora_peft_save_load_merge_and_moe_3d_roundtrip() {
         LoraAdapter::merge_attached(&mut m_reload, None).unwrap();
         assert!(m_reload.adapter.is_none());
         let merged_vals = m_reload.forward(&TOKENS, &mut base_cache(&m_reload), false).unwrap().astype(Dtype::F32).to_vec().unwrap();
-        let max_diff = unmerged_vals.iter().zip(&merged_vals).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_diff = reference::check::max_abs_diff(&unmerged_vals, &merged_vals);
         assert!(max_diff <= tol, "{tag}: DoRA merge_into max_diff {max_diff} > {tol}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&alias_dir);
@@ -418,7 +418,7 @@ fn dora_peft_save_load_merge_and_moe_3d_roundtrip() {
     LoraAdapter::merge_attached(&mut m_from_2d, None).unwrap();
     let merged_moe_vals = m_from_2d.forward(&TOKENS, &mut base_cache(&m_from_2d), false).unwrap().to_vec().unwrap();
     let unmerged_moe_vals = trained_moe_arr.to_vec().unwrap();
-    let moe_diff = unmerged_moe_vals.iter().zip(&merged_moe_vals).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let moe_diff = reference::check::max_abs_diff(&unmerged_moe_vals, &merged_moe_vals);
     assert!(moe_diff < 1e-5, "3-D MoE DoRA merge_into max_diff {moe_diff}");
     let _ = std::fs::remove_dir_all(&dir_3d);
     let _ = std::fs::remove_dir_all(&dir_2d);

@@ -66,7 +66,7 @@ fn mtp_reads_the_post_norm_hidden_state() -> Result<()> {
     let head = m.lm_head.as_ref().expect("synthetic model has an output head");
     let re = head.forward_with(&h.try_reshape(&[prompt.len(), 64])?, m.effective_matmul())?;
     let (a, b) = (logits.try_astype(Dtype::F32)?.to_vec()?, re.try_astype(Dtype::F32)?.to_vec()?);
-    let max_diff = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    let max_diff = reference::check::max_abs_diff(&a, &b);
     assert!(max_diff < 1e-4, "LM head of the captured hidden differs from the logits by {max_diff}");
     Ok(())
 }

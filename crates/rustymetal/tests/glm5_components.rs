@@ -312,7 +312,7 @@ fn t1_mhc_fused_sinkhorn_post_and_pre_mix_parity() -> Result<()> {
 
         let pre_t2 = mhc_pre_mix_mode(&x, &hp, false)?.try_astype(Dtype::F32)?.to_vec()?;
         let pre_t1 = mhc_pre_mix_mode(&x, &hp, true)?.try_astype(Dtype::F32)?.to_vec()?;
-        let max_pre = pre_t2.iter().zip(&pre_t1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_pre = reference::check::max_abs_diff(&pre_t2, &pre_t1);
         assert!(max_pre <= tol, "T1 mhc_pre_mix {dt:?} max diff {max_pre} > {tol}");
 
         let post_t2 = mhc_sinkhorn_post_mix_mode(&x, &sub, &m, &hpost, MHC_DEFAULT_SINKHORN_ITERS, false)?
@@ -321,7 +321,7 @@ fn t1_mhc_fused_sinkhorn_post_and_pre_mix_parity() -> Result<()> {
         let post_t1 = mhc_sinkhorn_post_mix_mode(&x, &sub, &m, &hpost, MHC_DEFAULT_SINKHORN_ITERS, true)?
             .try_astype(Dtype::F32)?
             .to_vec()?;
-        let max_post = post_t2.iter().zip(&post_t1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_post = reference::check::max_abs_diff(&post_t2, &post_t1);
         assert!(max_post <= tol, "T1 mhc_sinkhorn_post {dt:?} max diff {max_post} > {tol}");
     }
     Ok(())
@@ -343,8 +343,8 @@ fn t1_kda_vec4_and_scalar_parity() -> Result<()> {
 
         let (s_t2, y_t2) = kda_recurrence_mode(&q, &k, &v, &a, &bt, &s, false)?;
         let (s_t1, y_t1) = kda_recurrence_mode(&q, &k, &v, &a, &bt, &s, true)?;
-        let max_s = s_t2.to_vec()?.iter().zip(s_t1.to_vec()?).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-        let max_y = y_t2.to_vec()?.iter().zip(y_t1.to_vec()?).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        let max_s = reference::check::max_abs_diff(&s_t2.to_vec()?, &s_t1.to_vec()?);
+        let max_y = reference::check::max_abs_diff(&y_t2.to_vec()?, &y_t1.to_vec()?);
         assert!(max_s < 1e-4, "T1 KDA dk={dk} state max diff {max_s}");
         assert!(max_y < 1e-4, "T1 KDA dk={dk} output max diff {max_y}");
     }

@@ -75,7 +75,7 @@ fn tiny_mistral4_decode_after_prefill_matches_one_shot() -> Result<()> {
     for (i, &t) in ids[37..].iter().enumerate() {
         let l = m.forward(&[t], &mut c, true)?.to_vec()?;
         let w = &want[(37 + i) * 300..(38 + i) * 300];
-        let d = l.iter().zip(w).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let d = reference::check::max_abs_diff(&l, w);
         assert!(d < 1e-3, "decode position {}: {d}", 37 + i);
         last = l;
     }

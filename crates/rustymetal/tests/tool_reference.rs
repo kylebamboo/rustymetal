@@ -91,11 +91,16 @@ fn xml_call_templates_select_the_xml_family() {
     let qwen35 = "{%- if tools %}<tool_call>\\n<function=example_function_name>\\n<parameter=example_parameter_1>{% endif %}";
     assert!(template_uses_xml_calls(qwen35));
     assert!(!template_uses_xml_calls("<tool_call>\\n{\"name\": <function-name>}"));
+}
+
+#[test]
+#[ignore = "requires local models"]
+fn xml_call_qwen35_local_model_selects_xml_family() {
     // Qwen3.5 ships `<|im_start|>` and a `<tool_call>` token but writes XML calls.
-    if let Some(dir) = common::local_model("Qwen3.5-0.8B/tokenizer.json") {
-        let tok = Tokenizer::from_file(&dir).unwrap();
-        assert_eq!(ToolFamily::detect(&tok, false), ToolFamily::Qwen4Xml);
-    }
+    let dir = common::local_model("Qwen3.5-0.8B/tokenizer.json")
+        .expect("local Qwen3.5-0.8B/tokenizer.json required");
+    let tok = Tokenizer::from_file(&dir).unwrap();
+    assert_eq!(ToolFamily::detect(&tok, false), ToolFamily::Qwen4Xml);
 }
 
 #[test]

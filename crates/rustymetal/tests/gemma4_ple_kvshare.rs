@@ -42,7 +42,7 @@ fn encode_ple_ggml_bytes(vals: &[f32], ty: GgmlType, seed: u64) -> Vec<u8> {
         GgmlType::Q8_0 => {
             let mut out = Vec::with_capacity((vals.len() / 32) * 34);
             for blk in vals.as_chunks::<32>().0 {
-                let d = blk.iter().fold(0.0f32, |a, &v| a.max(v.abs())) / 127.0;
+                let d = reference::check::max_finite_f32(blk.iter().map(|&v| v.abs())) / 127.0;
                 let id = if d != 0.0 { 1.0 / d } else { 0.0 };
                 out.extend_from_slice(&f16b(d));
                 for &v in blk { out.push(((v * id).round().clamp(-127.0, 127.0) as i8) as u8); }

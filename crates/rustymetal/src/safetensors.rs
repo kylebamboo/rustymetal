@@ -392,27 +392,30 @@ mod tests {
         let (start, t, m) = parse_header(&ok, ok.len()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((start, t.len(), m), (ok.len() - 16, 2, vec![("format".to_string(), "pt".to_string())]));
         let bad = [
-            r#"{"a":{"dtype":"F32","shape":[3],"data_offsets":[0,8]}}"#,  // size mismatch
-            r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[8,16]}}"#, // past the data
-            r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[8,0]}}"#,
-            r#"{"a":{"dtype":"Q4","shape":[2],"data_offsets":[0,8]}}"#,
-            r#"{"a":{"dtype":"F32","shape":[2.0],"data_offsets":[0,8]}}"#,
-            r#"{"a":{"dtype":"F32","shape":[-2],"data_offsets":[0,8]}}"#,
-            r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8],"x":1}}"#,
-            r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0]}}"#,
-            r#"{"a":{"dtype":"F16","shape":[2],"data_offsets":[0,4]},"b":{"dtype":"F16","shape":[2],"data_offsets":[2,6]}}"#, // overlap
-            r#"{"__metadata__":{"k":1}}"#,
-            r#"[]"#,
-            r#"{"a":{"dtype":"F32","shape":[18446744073709551615,2],"data_offsets":[0,8]}}"#,
+            (r#"{"a":{"dtype":"F32","shape":[3],"data_offsets":[0,8]}}"#, "data_offsets span 8"),
+            (r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[8,16]}}"#, "outside the data section of 8 bytes"),
+            (r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[8,0]}}"#, "outside the data section of 8 bytes"),
+            (r#"{"a":{"dtype":"Q4","shape":[2],"data_offsets":[0,8]}}"#, "unknown dtype \"Q4\""),
+            (r#"{"a":{"dtype":"F32","shape":[2.0],"data_offsets":[0,8]}}"#, "shape entries must be non-negative integers"),
+            (r#"{"a":{"dtype":"F32","shape":[-2],"data_offsets":[0,8]}}"#, "shape entries must be non-negative integers"),
+            (r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8],"x":1}}"#, "unknown field \"x\""),
+            (r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0]}}"#, "data_offsets must have two entries"),
+            (r#"{"a":{"dtype":"F16","shape":[2],"data_offsets":[0,4]},"b":{"dtype":"F16","shape":[2],"data_offsets":[2,6]}}"#, "overlap"),
+            (r#"{"__metadata__":{"k":1}}"#, "__metadata__.k is not a string"),
+            (r#"[]"#, "header does not start with `{`"),
+            (r#"{"a":{"dtype":"F32","shape":[18446744073709551615,2],"data_offsets":[0,8]}}"#, "size overflows"),
         ];
-        for h in bad {
+        for (h, want_err) in bad {
             let f = file(h, &[0; 8]);
-            assert!(parse_header(&f, f.len()).is_err(), "accepted {h}");
+            let err = parse_header(&f, f.len()).expect_err(&format!("accepted {h}"));
+            assert!(err.contains(want_err), "header {h}: got {err:?}, expected substring {want_err:?}");
         }
         let mut long = file("{}", &[]);
         long[..8].copy_from_slice(&1000u64.to_le_bytes());
-        assert!(parse_header(&long, long.len()).is_err(), "header past EOF");
-        assert!(parse_header(&[1, 2, 3], 3).is_err());
+        let err_long = parse_header(&long, long.len()).expect_err("header past EOF");
+        assert!(err_long.contains("header extends past the end of the file"), "got {err_long:?}");
+        let err_short = parse_header(&[1, 2, 3], 3).expect_err("short file");
+        assert!(err_short.contains("file shorter than the 8-byte header length"), "got {err_short:?}");
         // trailing spaces (padding) in the header are fine
         let padded = file("{}      ", &[]);
         assert!(parse_header(&padded, padded.len()).is_ok());

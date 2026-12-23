@@ -136,11 +136,8 @@ fn inkling2_fast_decode_uses_rel_sink_decode_and_matches_exact() {
         let le = me.forward(step, &mut ce, false).unwrap().to_vec().unwrap();
         let lf = mf.forward(step, &mut cf, false).unwrap().to_vec().unwrap();
         assert_eq!(le.len(), lf.len());
-        let scale = le.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
-        let max_err = le
-            .iter()
-            .zip(&lf)
-            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs() / scale));
+        let scale = reference::check::max_finite_f32(le.iter().map(|&v| v.abs())).max(1.0);
+        let max_err = reference::check::max_abs_diff(&le, &lf) / scale;
         assert!(max_err < 1e-3, "Inkling 2 Fast decode (identical prefill) t={} max_rel_err={max_err}", step.len());
     }
 
@@ -152,11 +149,8 @@ fn inkling2_fast_decode_uses_rel_sink_decode_and_matches_exact() {
     for step in [&[7u32][..], &[4, 21], &[2, 11, 24, 38]] {
         let le = me.forward(step, &mut ce2, false).unwrap().to_vec().unwrap();
         let lf = mf.forward(step, &mut cf2, false).unwrap().to_vec().unwrap();
-        let scale = le.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
-        let max_err = le
-            .iter()
-            .zip(&lf)
-            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs() / scale));
+        let scale = reference::check::max_finite_f32(le.iter().map(|&v| v.abs())).max(1.0);
+        let max_err = reference::check::max_abs_diff(&le, &lf) / scale;
         assert!(max_err < 5e-2, "Inkling 2 Fast prefill+decode t={} max_rel_err={max_err}", step.len());
     }
 }

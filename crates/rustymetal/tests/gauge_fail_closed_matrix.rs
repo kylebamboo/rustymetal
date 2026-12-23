@@ -338,7 +338,7 @@ fn g14_width_ridge_down_bias_eliminates_pruned_dc_mean_shift() {
         mean.iter_mut().for_each(|v| *v /= valid_ids.len() as f64);
         mean
     };
-    let max_dc_err = eval_mlp_mean(&m_orig).iter().zip(eval_mlp_mean(&m_new)).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+    let max_dc_err = reference::check::max_abs_diff_f64(&eval_mlp_mean(&m_orig), &eval_mlp_mean(&m_new));
     assert!(max_dc_err < 1e-5, "G14 down_bias must eliminate DC mean shift (max err = {max_dc_err:e})");
     assert_ne!(g_orig.raw_bytes("blk.0.ffn_down.bias").unwrap(), g_new.raw_bytes("blk.0.ffn_down.bias").unwrap());
 }
@@ -563,7 +563,11 @@ fn g18_abliterate_kl_and_verify_match_t0_reference_rope_bit_exact() {
     let p_logits = [-2.3_f32, 0.7, 3.1, -0.4, 1.9, -4.5, 0.0, 2.2];
     let q_logits = [-1.8_f32, 1.2, 2.5, -0.9, 2.1, -3.9, 0.3, 1.7];
     let log_softmax_t0 = |xs: &[f32]| -> Vec<f64> {
-        let max_v = xs.iter().copied().map(f64::from).fold(f64::NEG_INFINITY, f64::max);
+        let mut max_v = f64::NEG_INFINITY;
+        for &x in xs {
+            assert!(x.is_finite(), "non-finite logit {x}");
+            if f64::from(x) > max_v { max_v = f64::from(x); }
+        }
         let lse = max_v + ln_f64(xs.iter().map(|&x| exp_f64(f64::from(x) - max_v)).sum());
         xs.iter().map(|&x| f64::from(x) - lse).collect()
     };
@@ -575,7 +579,11 @@ fn g18_abliterate_kl_and_verify_match_t0_reference_rope_bit_exact() {
     }
     assert_eq!(kl_divergence_logits(&p_logits, &q_logits).unwrap().to_bits(), kl_ref.max(0.0).to_bits());
 
-    let max_v = p_logits.iter().copied().map(f64::from).fold(f64::NEG_INFINITY, f64::max);
+    let mut max_v = f64::NEG_INFINITY;
+    for &x in &p_logits {
+        assert!(x.is_finite(), "non-finite logit {x}");
+        if f64::from(x) > max_v { max_v = f64::from(x); }
+    }
     let lse = max_v + ln_f64(p_logits.iter().map(|&x| exp_f64(f64::from(x) - max_v)).sum());
     let mass = exp_f64(f64::from(p_logits[1]) - lse) + exp_f64(f64::from(p_logits[3]) - lse) + exp_f64(f64::from(p_logits[7]) - lse);
     assert_eq!(refusal_token_log_mass(&p_logits, &[1, 3, 7]).unwrap().to_bits(), ln_f64(mass).to_bits());

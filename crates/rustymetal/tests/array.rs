@@ -145,7 +145,19 @@ fn chained_graph_with_exp_and_shared_subexpressions() {
         &e / &e.sum(-1).reshape(&[64, 1]) // softmax-shaped graph (not the fused softmax op)
     });
     assert_eq!(got.len(), 64 * 128);
-    assert!(got.iter().all(|v| v.is_finite()));
+    let mut want = Vec::with_capacity(64 * 128);
+    for row in 0..64 {
+        let h_row: Vec<f64> = (0..128).map(|c| f64::from(x[row * 128 + c]) * f64::from(w[c])).collect();
+        let h_sum: f64 = h_row.iter().sum();
+        let e_row: Vec<f64> = h_row.iter().map(|&v| (v - h_sum).exp()).collect();
+        let e_sum: f64 = e_row.iter().sum();
+        for &ev in &e_row {
+            want.push((ev / e_sum) as f32);
+        }
+        let got_row_sum: f32 = got[row * 128..(row + 1) * 128].iter().sum();
+        assert!((got_row_sum - 1.0).abs() <= 1e-5, "row {row} sum {got_row_sum} != 1.0");
+    }
+    reference::check::assert_max_diff_le(&got, &want, 1e-5, "chained_graph_with_exp");
 }
 
 #[test]

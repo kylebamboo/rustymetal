@@ -608,110 +608,110 @@ fn streaming_writer_peak_mem_tracer_page_release_hostmem_and_interrupt_atomicity
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        return;
-    }
-    let _guard = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev_cap = rustymetal::alloc::max_cached_bytes();
-    rustymetal::alloc::set_max_cached_bytes(0);
-    assert_eq!(rustymetal::alloc::cached_bytes(), 0);
+    } else {
+        let _guard = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_cap = rustymetal::alloc::max_cached_bytes();
+        rustymetal::alloc::set_max_cached_bytes(0);
+        assert_eq!(rustymetal::alloc::cached_bytes(), 0);
 
-    let root = TmpPath::dir("prune-stream-mem", "root");
-    let in_dir = root.join("large-mm");
-    std::fs::create_dir_all(&in_dir).unwrap();
-    std::fs::write(
-        in_dir.join("config.json"),
-        r#"{"architectures":["Qwen3_5ForConditionalGeneration"],"tie_word_embeddings":true,"text_config":{"model_type":"qwen3_5_text","vocab_size":256}}"#,
-    )
-    .unwrap();
+        let root = TmpPath::dir("prune-stream-mem", "root");
+        let in_dir = root.join("large-mm");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        std::fs::write(
+            in_dir.join("config.json"),
+            r#"{"architectures":["Qwen3_5ForConditionalGeneration"],"tie_word_embeddings":true,"text_config":{"model_type":"qwen3_5_text","vocab_size":256}}"#,
+        )
+        .unwrap();
 
-    // Build a 16 MiB shard (16 x 1 MiB kept tensors + 2 MiB vision tower) using raw bytes (zero Metal).
-    let one_mib = 1usize << 20;
-    let (payload, vis_payload) = (vec![0x5au8; one_mib], vec![0xa5u8; 2 * one_mib]);
-    let mut names: Vec<String> = vec!["vision_tower.blocks.0.weight".into()];
-    names.extend((0..16).map(|i| format!("model.language_model.layers.{i}.mlp.up_proj.weight")));
-    let mut entries: Vec<(&str, &str, &[usize], &[u8])> = vec![(&names[0], "BF16", &[1024, 1024], &vis_payload)];
-    entries.extend(names[1..].iter().map(|n| (n.as_str(), "BF16", &[512usize, 1024][..], payload.as_slice())));
-    write_raw_st(&in_dir.join("model.safetensors"), &[("format", "pt")], &entries);
+        // Build a 16 MiB shard (16 x 1 MiB kept tensors + 2 MiB vision tower) using raw bytes (zero Metal).
+        let one_mib = 1usize << 20;
+        let (payload, vis_payload) = (vec![0x5au8; one_mib], vec![0xa5u8; 2 * one_mib]);
+        let mut names: Vec<String> = vec!["vision_tower.blocks.0.weight".into()];
+        names.extend((0..16).map(|i| format!("model.language_model.layers.{i}.mlp.up_proj.weight")));
+        let mut entries: Vec<(&str, &str, &[usize], &[u8])> = vec![(&names[0], "BF16", &[1024, 1024], &vis_payload)];
+        entries.extend(names[1..].iter().map(|n| (n.as_str(), "BF16", &[512usize, 1024][..], payload.as_slice())));
+        write_raw_st(&in_dir.join("model.safetensors"), &[("format", "pt")], &entries);
 
-    let (live_before, mapped_before) = (HOSTMEM_LIVE.load(SeqCst), HOSTMEM_MAPPED_LIVE.load(SeqCst));
-    let rss_before = kernels::metal::sys::resident_size().unwrap_or(0);
-    // `MTLCreateSystemDefaultDevice()` inside `PeakMemTracer` reserves ~80 KiB of internal driver
-    // metadata on macOS 27.3 before any buffer exists; capture that idle baseline so the delta
-    // measures any Metal allocation during `strip_vision_dir` itself (must be 0, alongside
-    // `rustymetal::alloc::peak_bytes() == 0`).
-    let metal_baseline =
-        kernels::metal::Device::system_default().map_or(0, |d| d.current_allocated_size());
-    let tracer = PeakMemTracer::start();
+        let (live_before, mapped_before) = (HOSTMEM_LIVE.load(SeqCst), HOSTMEM_MAPPED_LIVE.load(SeqCst));
+        let rss_before = kernels::metal::sys::resident_size().unwrap_or(0);
+        // `MTLCreateSystemDefaultDevice()` inside `PeakMemTracer` reserves ~80 KiB of internal driver
+        // metadata on macOS 27.3 before any buffer exists; capture that idle baseline so the delta
+        // measures any Metal allocation during `strip_vision_dir` itself (must be 0, alongside
+        // `rustymetal::alloc::peak_bytes() == 0`).
+        let metal_baseline =
+            kernels::metal::Device::system_default().map_or(0, |d| d.current_allocated_size());
+        let tracer = PeakMemTracer::start();
 
-    let out_dir = root.join("large-stripped");
-    let report = strip_vision_dir(&in_dir, &out_dir, &StripVisionOptions::default()).unwrap();
+        let out_dir = root.join("large-stripped");
+        let report = strip_vision_dir(&in_dir, &out_dir, &StripVisionOptions::default()).unwrap();
 
-    let trace = tracer.finish();
-    let rss_delta = kernels::metal::sys::resident_size().unwrap_or(0).saturating_sub(rss_before);
-    let metal_delta = trace.peak_metal_alloc_bytes.saturating_sub(metal_baseline);
+        let trace = tracer.finish();
+        let rss_delta = kernels::metal::sys::resident_size().unwrap_or(0).saturating_sub(rss_before);
+        let metal_delta = trace.peak_metal_alloc_bytes.saturating_sub(metal_baseline);
 
-    assert_eq!(metal_delta, 0, "streaming strip-vision allocated Metal memory above idle device baseline {metal_baseline}: {trace:?}");
-    assert_eq!(rustymetal::alloc::peak_bytes(), 0, "rustymetal::alloc allocated Storage buffers");
-    assert_eq!(rustymetal::alloc::live_bytes(), 0, "rustymetal::alloc leaked live Storage bytes");
-    assert_eq!(report.streamed_bytes, (16 * one_mib) as u64);
-    assert!(
-        (report.released_bytes as f64) >= 0.95 * (report.streamed_bytes as f64),
-        "released {} < 0.95 * streamed {}",
-        report.released_bytes,
-        report.streamed_bytes
-    );
-    assert!(rss_delta <= 64 * (1 << 20), "RSS delta {rss_delta} bytes exceeded 64 MiB ceiling");
-    assert_eq!(HOSTMEM_LIVE.load(SeqCst), live_before, "HOSTMEM_LIVE leaked");
-    assert_eq!(HOSTMEM_MAPPED_LIVE.load(SeqCst), mapped_before, "HOSTMEM_MAPPED_LIVE leaked");
+        assert_eq!(metal_delta, 0, "streaming strip-vision allocated Metal memory above idle device baseline {metal_baseline}: {trace:?}");
+        assert_eq!(rustymetal::alloc::peak_bytes(), 0, "rustymetal::alloc allocated Storage buffers");
+        assert_eq!(rustymetal::alloc::live_bytes(), 0, "rustymetal::alloc leaked live Storage bytes");
+        assert_eq!(report.streamed_bytes, (16 * one_mib) as u64);
+        assert!(
+            (report.released_bytes as f64) >= 0.95 * (report.streamed_bytes as f64),
+            "released {} < 0.95 * streamed {}",
+            report.released_bytes,
+            report.streamed_bytes
+        );
+        assert!(rss_delta <= 64 * (1 << 20), "RSS delta {rss_delta} bytes exceeded 64 MiB ceiling");
+        assert_eq!(HOSTMEM_LIVE.load(SeqCst), live_before, "HOSTMEM_LIVE leaked");
+        assert_eq!(HOSTMEM_MAPPED_LIVE.load(SeqCst), mapped_before, "HOSTMEM_MAPPED_LIVE leaked");
 
-    // Interrupt atomicity A: mid-stream request_interrupt() on strip_vision_dir drops .partial
-    // and removes the uncommitted output directory; subsequent run succeeds.
-    let int_out = root.join("interrupted-dir");
-    let hook_opts = StripVisionOptions {
-        on_tensor: Some(TensorHook(Arc::new(|idx| {
-            if idx == 3 {
+        // Interrupt atomicity A: mid-stream request_interrupt() on strip_vision_dir drops .partial
+        // and removes the uncommitted output directory; subsequent run succeeds.
+        let int_out = root.join("interrupted-dir");
+        let hook_opts = StripVisionOptions {
+            on_tensor: Some(TensorHook(Arc::new(|idx| {
+                if idx == 3 {
+                    request_interrupt();
+                }
+            }))),
+        };
+        assert_eq!(strip_vision_dir(&in_dir, &int_out, &hook_opts).unwrap_err(), Error::Interrupted);
+        assert!(!int_out.exists(), "interrupted strip_vision_dir left partial output dir");
+        let root_entries: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(!root_entries.iter().any(|n| n.ends_with(".partial")), "leftover .partial: {root_entries:?}");
+        let retry_out = root.join("retry-clean");
+        strip_vision_dir(&in_dir, &retry_out, &StripVisionOptions::default()).unwrap();
+        assert!(retry_out.join("model.safetensors").is_file());
+
+        // Interrupt atomicity B: mid-stream request_interrupt() on write_safetensors_shard over an
+        // existing target file preserves the target byte-for-byte and leaves zero .partial files.
+        let target_dir = root.join("shard-atomic");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target_shard = target_dir.join("model.safetensors");
+        std::fs::write(&target_shard, b"precious-existing-bytes").unwrap();
+
+        let reader = StreamReader::open(in_dir.join("model.safetensors")).unwrap();
+        let stream_entries: Vec<StreamTensorEntry<'_>> = reader.tensors()[1..5]
+            .iter()
+            .map(|t| StreamTensorEntry {
+                out_name: unwrap_language_model(&t.name),
+                dtype: t.dtype.clone(),
+                shape: t.shape.clone(),
+                reader: &reader,
+                src_begin: t.begin,
+                src_end: t.end,
+            })
+            .collect();
+        let stop_hook = TensorHook(Arc::new(|idx| {
+            if idx == 2 {
                 request_interrupt();
             }
-        }))),
-    };
-    assert_eq!(strip_vision_dir(&in_dir, &int_out, &hook_opts).unwrap_err(), Error::Interrupted);
-    assert!(!int_out.exists(), "interrupted strip_vision_dir left partial output dir");
-    let root_entries: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert!(!root_entries.iter().any(|n| n.ends_with(".partial")), "leftover .partial: {root_entries:?}");
-    let retry_out = root.join("retry-clean");
-    strip_vision_dir(&in_dir, &retry_out, &StripVisionOptions::default()).unwrap();
-    assert!(retry_out.join("model.safetensors").is_file());
+        }));
+        let mut cursor = 0usize;
+        let err = write_safetensors_shard(&target_shard, reader.metadata(), &stream_entries, &[], Some(&stop_hook), &mut cursor).unwrap_err();
+        assert_eq!(err, Error::Interrupted);
+        assert_eq!(std::fs::read(&target_shard).unwrap(), b"precious-existing-bytes");
+        let dir_files: Vec<String> = std::fs::read_dir(&target_dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(dir_files, ["model.safetensors"], "leftover .partial file: {dir_files:?}");
 
-    // Interrupt atomicity B: mid-stream request_interrupt() on write_safetensors_shard over an
-    // existing target file preserves the target byte-for-byte and leaves zero .partial files.
-    let target_dir = root.join("shard-atomic");
-    std::fs::create_dir_all(&target_dir).unwrap();
-    let target_shard = target_dir.join("model.safetensors");
-    std::fs::write(&target_shard, b"precious-existing-bytes").unwrap();
-
-    let reader = StreamReader::open(in_dir.join("model.safetensors")).unwrap();
-    let stream_entries: Vec<StreamTensorEntry<'_>> = reader.tensors()[1..5]
-        .iter()
-        .map(|t| StreamTensorEntry {
-            out_name: unwrap_language_model(&t.name),
-            dtype: t.dtype.clone(),
-            shape: t.shape.clone(),
-            reader: &reader,
-            src_begin: t.begin,
-            src_end: t.end,
-        })
-        .collect();
-    let stop_hook = TensorHook(Arc::new(|idx| {
-        if idx == 2 {
-            request_interrupt();
-        }
-    }));
-    let mut cursor = 0usize;
-    let err = write_safetensors_shard(&target_shard, reader.metadata(), &stream_entries, &[], Some(&stop_hook), &mut cursor).unwrap_err();
-    assert_eq!(err, Error::Interrupted);
-    assert_eq!(std::fs::read(&target_shard).unwrap(), b"precious-existing-bytes");
-    let dir_files: Vec<String> = std::fs::read_dir(&target_dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert_eq!(dir_files, ["model.safetensors"], "leftover .partial file: {dir_files:?}");
-
-    rustymetal::alloc::set_max_cached_bytes(prev_cap);
+        rustymetal::alloc::set_max_cached_bytes(prev_cap);
+    }
 }

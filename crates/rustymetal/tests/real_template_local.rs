@@ -69,8 +69,10 @@ fn check(tag: &str, tok: &Tokenizer, goldens: &Json) -> usize {
 }
 
 #[test]
+#[ignore = "requires local models"]
 fn real_muse15_template_matches_python_jinja2() {
-    let Some((tok, goldens)) = load("muse15", "Muse-Glimmer-1.5-30B-GGUF", "-Q4_K.gguf") else { return };
+    let (tok, goldens) = load("muse15", "Muse-Glimmer-1.5-30B-GGUF", "-Q4_K.gguf")
+        .expect("local Muse-Glimmer-1.5-30B-GGUF model and goldens required");
     let n = check("muse15", &tok, &goldens);
     // the serve-side detections key on the real template's source
     let cfg = ChatRenderConfig::build(&tok, false, true, None, None).unwrap();
@@ -79,8 +81,10 @@ fn real_muse15_template_matches_python_jinja2() {
 }
 
 #[test]
+#[ignore = "requires local models"]
 fn real_mistral_small4_template_matches_python_jinja2() {
-    let Some((tok, goldens)) = load("small4", "Mistral-Small-4-GGUF", "-00001-of-00002.gguf") else { return };
+    let (tok, goldens) = load("small4", "Mistral-Small-4-GGUF", "-00001-of-00002.gguf")
+        .expect("local Mistral-Small-4-GGUF model and goldens required");
     let n = check("small4", &tok, &goldens);
     let cfg = ChatRenderConfig::build(&tok, false, true, None, None).unwrap();
     assert!(cfg.default_small4_effort && !cfg.default_reads_effort);
@@ -89,8 +93,10 @@ fn real_mistral_small4_template_matches_python_jinja2() {
 }
 
 #[test]
+#[ignore = "requires local models"]
 fn real_nemotron_template_matches_python_jinja2() {
-    let Some((tok, goldens)) = load("nemotron", "Nemotron-3-Nano-GGUF", "-Q4_K_M.gguf") else { return };
+    let (tok, goldens) = load("nemotron", "Nemotron-3-Nano-GGUF", "-Q4_K_M.gguf")
+        .expect("local Nemotron-3-Nano-GGUF model and goldens required");
     let n = check("nemotron", &tok, &goldens);
     let src = tok.chat_template().unwrap();
     assert!(src.contains("truncate_history_thinking") && src.contains("enable_thinking"));
@@ -98,8 +104,10 @@ fn real_nemotron_template_matches_python_jinja2() {
 }
 
 #[test]
+#[ignore = "requires local models"]
 fn real_nanbeige_template_matches_python_jinja2() {
-    let Some((tok, goldens)) = load("nanbeige", "Nanbeige4.3-3B-GGUF", "-Q4_K_M.gguf") else { return };
+    let (tok, goldens) = load("nanbeige", "Nanbeige4.3-3B-GGUF", "-Q4_K_M.gguf")
+        .expect("local Nanbeige4.3-3B-GGUF model and goldens required");
     let n = check("nanbeige", &tok, &goldens);
     let src = tok.chat_template().unwrap();
     assert!(src.contains("tool_call_format") && src.contains("enable_thinking"));
@@ -107,16 +115,20 @@ fn real_nanbeige_template_matches_python_jinja2() {
 }
 
 #[test]
+#[ignore = "requires local models"]
 fn real_minicpm5_template_matches_python_jinja2() {
-    let Some((tok, goldens)) = load("minicpm5", "MiniCPM5-15B-A2.5B-GGUF", "-Q4_K_M.gguf") else { return };
+    let (tok, goldens) = load("minicpm5", "MiniCPM5-15B-A2.5B-GGUF", "-Q4_K_M.gguf")
+        .expect("local MiniCPM5-15B-A2.5B-GGUF model and goldens required");
     let n = check("minicpm5", &tok, &goldens);
     assert!(rustymetal::serve::tools::ToolFamily::detect(&tok, false) == rustymetal::serve::tools::ToolFamily::MiniCpm);
     eprintln!("minicpm5: {n} cases identical to jinja2");
 }
 
 #[test]
+#[ignore = "requires local models"]
 fn real_lfm2_template_matches_python_jinja2() {
-    let Some((tok, goldens)) = load("lfm2", "LFM2-8B-A1B-GGUF", "-Q4_K_M.gguf") else { return };
+    let (tok, goldens) = load("lfm2", "LFM2-8B-A1B-GGUF", "-Q4_K_M.gguf")
+        .expect("local LFM2-8B-A1B-GGUF model and goldens required");
     let n = check("lfm2", &tok, &goldens);
     let src = tok.chat_template().unwrap();
     assert!(src.contains("tool_list_start") && src.contains("tool_response_start"));

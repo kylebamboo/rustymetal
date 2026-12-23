@@ -73,7 +73,7 @@ fn encode_q40_bytes(vals: &[f32]) -> Vec<u8> {
     assert_eq!(vals.len() % 32, 0);
     let mut out = Vec::with_capacity((vals.len() / 32) * 18);
     for blk in vals.as_chunks::<32>().0 {
-        let amax = blk.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let amax = reference::check::max_finite_f32(blk.iter().map(|&v| v.abs()));
         let d = amax / 7.0;
         let id = if d != 0.0 { 1.0 / d } else { 0.0 };
         let d_f16 = reference::dtype::Dtype::F16.store(d) as u16;
@@ -91,7 +91,7 @@ fn encode_q80_bytes(vals: &[f32]) -> Vec<u8> {
     assert_eq!(vals.len() % 32, 0);
     let mut out = Vec::with_capacity((vals.len() / 32) * 34);
     for blk in vals.as_chunks::<32>().0 {
-        let amax = blk.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let amax = reference::check::max_finite_f32(blk.iter().map(|&v| v.abs()));
         let d = amax / 127.0;
         let id = if d != 0.0 { 1.0 / d } else { 0.0 };
         let d_f16 = reference::dtype::Dtype::F16.store(d) as u16;
@@ -295,13 +295,8 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
         if rows == 1 || rows == 16 || rows == 17 {
             let mut ce = m_exact_gpu.new_cache();
             let exact_vals = m_exact_gpu.forward(&toks[..rows], &mut ce, true).unwrap().to_vec().unwrap();
-            let scale = exact_vals.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-3);
-            for (i, (a, b)) in fast_vals.iter().zip(&exact_vals).enumerate() {
-                assert!(
-                    (a - b).abs() <= 0.02 * scale,
-                    "rows={rows} logit[{i}]: fast {a} vs exact {b} (scale {scale})"
-                );
-            }
+            let scale = reference::check::max_finite_f32(exact_vals.iter().map(|v| v.abs())).max(1e-3);
+            reference::check::assert_max_diff_le(&fast_vals, &exact_vals, 0.02 * scale, &format!("rows={rows} (scale {scale})"));
         }
     }
 
@@ -318,9 +313,18 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
     assert_eq!(stat_count(&[&b_logits], "FastMoeCombineRmsNorm"), 0, "batched combine absorbed");
     set_kernel_profile(true);
     let _ = kernel_profile();
-    let _ = b_logits.to_vec().unwrap();
+    let b_vals = b_logits.to_vec().unwrap();
     let b_prof = kernel_profile();
     set_kernel_profile(false);
+    assert_eq!(b_vals.len(), 3 * m_exact_gpu.config.vocab_size);
+    let mut be_caches: Vec<_> = (0..3).map(|_| m_exact_gpu.new_cache()).collect();
+    for (s, ca) in be_caches.iter_mut().enumerate() {
+        let _ = m_exact_gpu.forward(&toks[s..s + 2], ca, true).unwrap().to_vec().unwrap();
+    }
+    let mut be_refs: Vec<_> = be_caches.iter_mut().collect();
+    let b_exact = m_exact_gpu.forward_batch_decode(&[9, 14, 19], &mut be_refs).unwrap().to_vec().unwrap();
+    let b_scale = reference::check::max_finite_f32(b_exact.iter().map(|v| v.abs())).max(1e-3);
+    reference::check::assert_max_diff_le(&b_vals, &b_exact, 0.03 * b_scale, "Gemma4 B=3 batched fast vs exact");
     assert_eq!(prof_count(&b_prof, "t1_gemma4_post_attn_norms"), 1);
     assert_eq!(prof_count(&b_prof, "t1_gemma4_post_ffn_norms"), 1);
     assert_eq!(prof_count(&b_prof, "t1_moe_combine_rms_norm"), 0);
@@ -339,7 +343,9 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
     assert_eq!(stat_count(&[&eps_logits], "FastNormAddNorm"), 0, "eps mismatch falls back to exact unfused");
     assert_eq!(stat_count(&[&eps_logits], "FastGemma4PostFfnNorms"), 1, "fused combine+post_ffn still eligible");
     assert_eq!(stat_count(&[&eps_logits], "FastMoeCombineRmsNorm"), 0, "combine absorbed into post_ffn");
-    let _ = eps_logits.to_vec().unwrap();
+    let eps_vals = eps_logits.to_vec().unwrap();
+    assert_eq!(eps_vals.len(), m_exact_gpu.config.vocab_size);
+    assert!(eps_vals.iter().all(|v| v.is_finite()), "eps mismatch fallback produced non-finite logits");
 }
 
 /// Approved Spec §4.2: `t1_moe_gguf_q40_{qmv,act}` parity vs T2 Exact across `F32`/`F16`/`BF16`,
@@ -378,10 +384,8 @@ fn t1_moe_q40_qmv_and_act_parity_bias_nan_and_fallbacks() {
                 let prof = kernel_profile();
                 set_kernel_profile(false);
                 assert_eq!(prof_count(&prof, "t1_moe_gguf_q40_qmv"), 1, "expected q40_qmv for ({n},{k}) {dt:?}");
-                let scale = want.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-3);
-                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                    assert!((a - b).abs() <= tol_qmv * scale, "qmv ({n},{k}) {dt:?} [{i}]: {a} vs {b}");
-                }
+                let scale = reference::check::max_finite_f32(want.iter().map(|v| v.abs())).max(1e-3);
+                reference::check::assert_max_diff_le(&got, &want, tol_qmv * scale, &format!("qmv ({n},{k}) {dt:?}"));
             }
 
             // (b) `t1_moe_gguf_q40_act` for SwiGLU (`aux = 0`) and GeGLU (`aux = 1`)
@@ -410,13 +414,13 @@ fn t1_moe_q40_qmv_and_act_parity_bias_nan_and_fallbacks() {
                 let prof = kernel_profile();
                 set_kernel_profile(false);
                 assert_eq!(prof_count(&prof, "t1_moe_gguf_q40_act"), 1, "expected q40_act geglu={is_geglu}");
-                let scale = want.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-3);
-                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                    assert!(
-                        (a - b).abs() <= tol_act * scale,
-                        "act geglu={is_geglu} ({n},{k}) {dt:?} [{i}]: {a} vs {b} (scale {scale})"
-                    );
-                }
+                let scale = reference::check::max_finite_f32(want.iter().map(|v| v.abs())).max(1e-3);
+                reference::check::assert_max_diff_le(
+                    &got,
+                    &want,
+                    tol_act * scale,
+                    &format!("act geglu={is_geglu} ({n},{k}) {dt:?} (scale {scale})"),
+                );
             }
         }
     }
@@ -540,13 +544,8 @@ fn t1_moe_q40_decode_does_not_cancel_on_a_massive_activation() {
             }
         }
         let want_act = x.try_gather_gguf_geglu(&idx, &gw, &uw, MatmulImpl::Exact).unwrap().to_vec().unwrap();
-        let act_scale = want_act.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-3);
-        for (i, (a, b)) in got_act.iter().zip(&want_act).enumerate() {
-            assert!(
-                (a - b).abs() <= 5e-4 * act_scale,
-                "k={k} act[{i}]: got {a} vs exact {b} (scale {act_scale})"
-            );
-        }
+        let act_scale = reference::check::max_finite_f32(want_act.iter().map(|v| v.abs())).max(1e-3);
+        reference::check::assert_max_diff_le(&got_act, &want_act, 5e-4 * act_scale, &format!("k={k} act (scale {act_scale})"));
     }
 }
 

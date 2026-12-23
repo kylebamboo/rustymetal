@@ -210,8 +210,9 @@ fn agrees_with_hugging_face() {
         let ours = reference::rope::inv_freq(dims, rope_base(t), &sc, seq_len);
         let (h64, h32) = (nums(case.get("inv_freq_f64").unwrap()), nums(case.get("inv_freq_f32").unwrap()));
         assert_eq!(ours.len(), h64.len(), "{name}");
-        let e64 = ours.iter().zip(&h64).map(|(&a, &b)| rel(a, b)).fold(0.0, f64::max);
-        let e32 = ours.iter().zip(&h32).map(|(&a, &b)| rel(a, b)).fold(0.0, f64::max);
+        assert_eq!(ours.len(), h32.len(), "{name}");
+        let e64 = reference::check::max_finite_f64(ours.iter().zip(&h64).map(|(&a, &b)| rel(a, b)));
+        let e32 = reference::check::max_finite_f64(ours.iter().zip(&h32).map(|(&a, &b)| rel(a, b)));
         let att = rel(sc.attention_factor(), case.get("attention_factor").unwrap().as_f64().unwrap());
         assert!(e64 < 1e-14, "{name}: formula rel err {e64:e}");
         assert!(e32 < 1e-6, "{name}: vs HF f32 rel err {e32:e}");

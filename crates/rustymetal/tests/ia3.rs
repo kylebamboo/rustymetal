@@ -73,7 +73,7 @@ fn build_twin_model(mode: StorageMode, biased_down: bool, dev: Device) -> LlamaM
     let encode_q8_from_f32 = |vals: &[f32], rows: usize, cols: usize| -> Vec<u8> {
         let mut out = Vec::with_capacity(rows * (cols / 32) * 34);
         for blk in vals.as_chunks::<32>().0 {
-            let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let amax = reference::check::max_finite_f32(blk.iter().map(|v| v.abs()));
             let d = if amax == 0.0 { 0.0 } else { amax / 127.0 };
             let d16 = Dtype::F16.store(d) as u16;
             let d_f32 = Dtype::F16.load(u32::from(d16));
@@ -277,7 +277,7 @@ fn ia3_unit_init_identity_training_save_load_and_merge() {
     // Dense `merge_into`: verifies `k_proj`/`v_proj` biases WERE scaled by `ia3_l` while `down_proj` bias WAS NOT!
     LoraAdapter::merge_attached(&mut m_reload, None).unwrap();
     let merged_vals = m_reload.forward(&toks, &mut m_reload.new_cache_with(f32_kv).unwrap(), false).unwrap().to_vec().unwrap();
-    let max_diff = unmerged_vals.iter().zip(&merged_vals).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_diff = reference::check::max_abs_diff(&unmerged_vals, &merged_vals);
     assert!(max_diff < 1e-5, "IA3 dense merge_into max_diff {max_diff} (bias handling mismatch!)");
 
     // 2. 3-D MoE IA³ (`k_proj, v_proj, switch_mlp.down_proj`) + `--peft-experts` 2-D unstacking + dense 3-D `merge_into`.
@@ -303,7 +303,7 @@ fn ia3_unit_init_identity_training_save_load_and_merge() {
     );
     LoraAdapter::merge_attached(&mut moe_reload, None).unwrap();
     let moe_merged = moe_reload.forward(&toks, &mut moe_reload.new_cache_with(f32_kv).unwrap(), false).unwrap().to_vec().unwrap();
-    let moe_diff = moe_unmerged.to_vec().unwrap().iter().zip(&moe_merged).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let moe_diff = reference::check::max_abs_diff(&moe_unmerged.to_vec().unwrap(), &moe_merged);
     assert!(moe_diff < 1e-5, "3-D MoE IA3 merge_into max_diff {moe_diff}");
 
     let _ = std::fs::remove_dir_all(&dir);

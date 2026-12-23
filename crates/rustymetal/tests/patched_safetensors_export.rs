@@ -621,7 +621,11 @@ fn save_merged_checkpoint_empty_out_preflight_atomicity_and_phi3_or_moe_layouts(
         .collect();
     safetensors::save(bad_missing.join("model.safetensors"), &missing_refs, &[]).unwrap();
     let fresh_out_1 = work.join("fresh_empty_1");
-    assert!(save_merged_checkpoint(&mut m_phi, &ad_phi, &bad_missing, &fresh_out_1, None).is_err());
+    let missing_err = save_merged_checkpoint(&mut m_phi, &ad_phi, &bad_missing, &fresh_out_1, None).unwrap_err();
+    assert!(
+        matches!(missing_err, Error::InvalidArgument(ref m) if m.contains("o_proj.weight") && m.contains("not present in source shard")),
+        "expected InvalidArgument for missing o_proj.weight, got {missing_err:?}"
+    );
     assert!(m_phi.adapter.is_some(), "missing-tensor preflight must preserve model.adapter");
     assert_eq!(
         m_phi.forward(&toks, &mut m_phi.new_cache(), false).unwrap().to_bits().unwrap(),
@@ -642,7 +646,11 @@ fn save_merged_checkpoint_empty_out_preflight_atomicity_and_phi3_or_moe_layouts(
     safetensors::save(bad_dt_src.join("model.safetensors"), &bad_dt_refs, &[]).unwrap();
     let fresh_out_2 = work.join("fresh_empty_2");
     std::fs::create_dir_all(&fresh_out_2).unwrap();
-    assert!(save_merged_checkpoint(&mut m_phi, &ad_phi, &bad_dt_src, &fresh_out_2, None).is_err());
+    let dt_err = save_merged_checkpoint(&mut m_phi, &ad_phi, &bad_dt_src, &fresh_out_2, None).unwrap_err();
+    assert!(
+        matches!(dt_err, Error::InvalidArgument(ref m) if m.contains("o_proj.weight") && m.contains("identical dtype and shape")),
+        "expected InvalidArgument for o_proj.weight dtype mismatch, got {dt_err:?}"
+    );
     assert!(m_phi.adapter.is_some(), "dtype-mismatch preflight must preserve model.adapter");
     assert_eq!(
         m_phi.forward(&toks, &mut m_phi.new_cache(), false).unwrap().to_bits().unwrap(),
@@ -660,7 +668,11 @@ fn save_merged_checkpoint_empty_out_preflight_atomicity_and_phi3_or_moe_layouts(
     let fresh_out_3 = work.join("fresh_empty_3");
     let meta_res = save_merged_checkpoint(&mut m_phi, &ad_phi, &bad_meta_src, &fresh_out_3, None);
     std::fs::set_permissions(&unr_tok, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(meta_res.is_err());
+    let meta_err = meta_res.unwrap_err();
+    assert!(
+        matches!(meta_err, Error::Io(ref m) if m.contains("tokenizer.json")),
+        "expected Io error for unreadable tokenizer.json, got {meta_err:?}"
+    );
     assert!(m_phi.adapter.is_some(), "unreadable metadata preflight must preserve model.adapter");
     assert_eq!(
         m_phi.forward(&toks, &mut m_phi.new_cache(), false).unwrap().to_bits().unwrap(),
