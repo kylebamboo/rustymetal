@@ -1,11 +1,11 @@
 // Tier T1 fused GGUF simdgroup_matrix GEMM (`ExecMode::Fast`).
 // Computes `C [batch, M, N] = A [batch, M, K] @ dequant(W [N, K])^T` in one pass with zero
 // intermediate global-memory dequantization buffer:
-//   - `mm64`: 256 threads (8 simdgroups, 4x2 layout), BM = 64, BN = 64, BK = 64 (`18,432 B` SRAM)
-//   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32 (`8,192 B` SRAM)
+//   - `mm64`: 256 threads (8 simdgroups, 4x2 layout), BM = 64, BN = 64, BK = 32 (`10,240 B` SRAM -> 3 TGs/CU)
+//   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32 (`7,680 B` SRAM)
 //   - `mm16`: 128 threads (4 simdgroups, 2x2 layout), BM = 16, BN = 32, BK = 64 (`6,912 B` SRAM)
 //   - Flat bank-conflict-free padded SRAM (`As[BM][BK+8]`, `Bs[BN][BK+8]`) unioned with
-//     `Cs[BM][BN]` + single-barrier coalesced `vec<T, 4>` epilogue
+//     per-SG `Cs_sg[NSG][64]` (direct `simdgroup_store` on interior `f32` tiles, zero epilogue TG barrier)
 //   - `simdgroup_half8x8` x `simdgroup_half8x8` -> `simdgroup_float8x8` accumulators
 //   - Hardware transpose on `Bs` via `simdgroup_load(..., STRIDE, ulong2(0, 0), true)`.
 
@@ -111,7 +111,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
             alignas(16) half As[BM][STRIDE];
             alignas(16) half Bs[BN][STRIDE];
         } ab;
-        alignas(16) float Cs[BM][BN];
+        alignas(16) float Cs_sg[NSG][64];
     } smem;
 
     const uint sg_m = ((SG_N == 2u) ? (sg_id >> 1) : sg_id) * (TM * 8u);
@@ -186,37 +186,17 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
             }
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup); // finish reading As & Bs before next K-tile or aliased Cs
+        threadgroup_barrier(mem_flags::mem_threadgroup); // finish reading As & Bs before next K-tile or aliased Cs_sg
     }
 
-    // Single-barrier coalesced vec4 epilogue via aliased smem.Cs[BM][BN]
+    // Per-SG epilogue via aliased `smem.Cs_sg[sg_id]` (direct `simdgroup_store` on interior `f32` tiles)
     _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
+        const uint tile_m = m0 + sg_m + i * 8u;
+        if (tile_m >= p.m) break;
         _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-            simdgroup_store(acc[i][j], &smem.Cs[sg_m + i * 8][sg_n + j * 8], BN);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup); // Cs visible to all threads
-    if (full_m && (n0 + BN <= p.n) && ((c_base & 3ul) == 0ul) && ((p.n & 3u) == 0u)) {
-        constexpr uint BN4 = BN >> 2;
-        constexpr uint BN4_SHIFT = (BN == 64u) ? 4u : 3u;
-        static_assert((1u << BN4_SHIFT) == BN4, "t1_gguf_mm: BN4 shift mismatch");
-        _Pragma("unroll") for (uint vidx = tid; vidx < BM * BN4; vidx += NT) {
-            const uint r = vidx >> BN4_SHIFT;
-            const uint c = (vidx & (BN4 - 1u)) << 2;
-            const float4 fv = *(threadgroup const float4*)(&smem.Cs[r][c]);
-            *(device vec<T, 4>*)(C + c_base + ulong(m0 + r) * p.n + n0 + c) = vec<T, 4>(fv);
-        }
-    } else {
-        constexpr uint BN_SHIFT = (BN == 64u) ? 6u : 5u;
-        static_assert((1u << BN_SHIFT) == BN, "t1_gguf_mm: BN shift mismatch");
-        _Pragma("unroll") for (uint idx = tid; idx < BM * BN; idx += NT) {
-            const uint r = idx >> BN_SHIFT;
-            const uint c = idx & (BN - 1u);
-            const uint gm = m0 + r;
-            const uint gn = n0 + c;
-            if (gm < p.m && gn < p.n) {
-                C[c_base + ulong(gm) * p.n + gn] = t1_from_f32<T>(smem.Cs[r][c]);
-            }
+            const uint tile_n = n0 + sg_n + j * 8u;
+            if (tile_n >= p.n) break;
+            t1_gguf_store_tile<T>(acc[i][j], C, c_base, tile_m, tile_n, p.m, p.n, &smem.Cs_sg[sg_id][0], lane);
         }
     }
 }
@@ -484,7 +464,7 @@ template [[host_name("t1_gguf_sk_reduce_bf16")]]
 
 #define RX_T1_GGUF_DT(NAME, F, T, DTAG)                                                            \
     template [[host_name("t1_gguf_mm64_" #NAME "_" #DTAG)]]                                        \
-    [[kernel]] void t1_gguf_mm<T, F, 64, 64, 64, 8>(                                               \
+    [[kernel]] void t1_gguf_mm<T, F, 64, 64, 32, 8>(                                               \
         device const T*, device const uint*, device const uint*, device T*,                        \
         constant T1GgufParams&, uint3, uint, uint, uint);                                          \
     template [[host_name("t1_gguf_mm32_" #NAME "_" #DTAG)]]                                        \

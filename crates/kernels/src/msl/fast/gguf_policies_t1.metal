@@ -333,10 +333,10 @@ struct T1GgufQ4_0 {
     }
     static inline void deq_word_half4(uint w, Meta m, threadgroup half* dst) {
         const half ha = half(m.a);
-        const half4 lo = half4(half(w & 0xfu), half((w >> 4u) & 0xfu), half((w >> 8u) & 0xfu), half((w >> 12u) & 0xfu));
-        const half4 hi = half4(half((w >> 16u) & 0xfu), half((w >> 20u) & 0xfu), half((w >> 24u) & 0xfu), half((w >> 28u) & 0xfu));
-        *(threadgroup half4*)(dst)      = (lo - 8.0h) * ha;
-        *(threadgroup half4*)(dst + 4u) = (hi - 8.0h) * ha;
+        const half4 even = (half4(as_type<uchar4>(w & 0x0f0f0f0fu)) - 8.0h) * ha;
+        const half4 odd  = (half4(as_type<uchar4>((w >> 4u) & 0x0f0f0f0fu)) - 8.0h) * ha;
+        *(threadgroup half4*)(dst)      = half4(even.x, odd.x, even.y, odd.y);
+        *(threadgroup half4*)(dst + 4u) = half4(even.z, odd.z, even.w, odd.w);
     }
 };
 
