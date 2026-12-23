@@ -516,6 +516,45 @@ fn cli_fix_packet_refusals_kv_axioms_unlearn_implant_and_slice3_flags() {
         .unwrap();
     assert_eq!(sym_un.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&sym_un.stderr).contains("refusing to write WSP state/cov to symlink"));
+
+    // Round-3 Item 1: `--retain-corpus` aliasing `<out>/edits.json` (direct path AND hardlink,
+    // even without `--session-state`) must be refused before editing and preserve exact bytes.
+    let alias_dir = work.join("alias_out");
+    std::fs::create_dir_all(&alias_dir).unwrap();
+    let alias_edits = alias_dir.join("edits.json");
+    let orig_corpus_bytes = std::fs::read(&corpus_path).unwrap();
+    std::fs::write(&alias_edits, &orig_corpus_bytes).unwrap();
+    let un_direct_alias = Command::new(bin())
+        .args([
+            "wsp", "unlearn", "--model", moe_dir.to_str().unwrap(),
+            "--forget-spans", spans_path.to_str().unwrap(),
+            "--retain-spans", spans_path.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(),
+            "--retain-corpus", alias_edits.to_str().unwrap(),
+            "--out", alias_dir.to_str().unwrap(), "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(un_direct_alias.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&un_direct_alias.stderr).contains("refusing to overwrite active input file"));
+    assert_eq!(std::fs::read(&alias_edits).unwrap(), orig_corpus_bytes, "direct alias corpus preserved byte-for-byte");
+
+    let hl_corpus = work.join("corpus_hardlink.txt");
+    std::fs::hard_link(&alias_edits, &hl_corpus).unwrap();
+    let un_hl_alias = Command::new(bin())
+        .args([
+            "wsp", "unlearn", "--model", moe_dir.to_str().unwrap(),
+            "--forget-spans", spans_path.to_str().unwrap(),
+            "--retain-spans", spans_path.to_str().unwrap(),
+            "--load-cov", cov_path.to_str().unwrap(),
+            "--retain-corpus", hl_corpus.to_str().unwrap(),
+            "--out", alias_dir.to_str().unwrap(), "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(un_hl_alias.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&un_hl_alias.stderr).contains("refusing to overwrite active input file"));
+    assert_eq!(std::fs::read(&hl_corpus).unwrap(), orig_corpus_bytes, "hardlink alias corpus preserved byte-for-byte");
     let _ = write_dense_bf16;
 }
 
