@@ -182,6 +182,8 @@ impl KvCache {
     pub(crate) fn graph_undo(&self) -> KvGraphUndo {
         KvGraphUndo {
             layers: self.layers.clone(),
+            shared_trunk: self.shared_trunk.clone(),
+            trunk_len: self.trunk_len,
             linear: self.linear.clone(),
             qwen4_idx_k: self.qwen4_idx_k.clone(),
             qwen4_idx_pool: self.qwen4_idx_pool.clone(),
@@ -196,6 +198,8 @@ impl KvCache {
 
     pub(crate) fn restore_graph_undo(&mut self, undo: KvGraphUndo) {
         self.layers = undo.layers;
+        self.shared_trunk = undo.shared_trunk;
+        self.trunk_len = undo.trunk_len;
         self.linear = undo.linear;
         self.qwen4_idx_k = undo.qwen4_idx_k;
         self.qwen4_idx_pool = undo.qwen4_idx_pool;

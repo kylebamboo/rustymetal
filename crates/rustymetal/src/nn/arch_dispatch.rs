@@ -145,9 +145,29 @@ impl LlamaModel {
         self.media.is_some()
     }
 
+    /// True when this model uses standard uniform GQA `LlamaModel::layers` eligible for zero-copy
+    /// `SharedKvTrunk` / Slice 3a Radix-Trunk MMA (excludes `qwen4`/`llama4`/`inkling2`/`nemochonk`/
+    /// `gpt_oss`/MLA/Gemma4/hybrid-recurrent caches).
+    pub(crate) fn supports_shared_kv_trunk(&self) -> bool {
+        self.qwen4.is_none()
+            && self.llama4.is_none()
+            && self.inkling2.is_none()
+            && self.muse.is_none()
+            && self.nemochonk.is_none()
+            && self.gpt_oss.is_none()
+            && self.deepseek2.is_none()
+            && self.glm5.is_none()
+            && self.gemma4.is_none()
+            && self.nemotron_h.is_none()
+            && self.nanbeige.is_none()
+            && self.layers.iter().all(|l| matches!(l.mixer, super::Mixer::Attention(_)))
+    }
+
     /// An empty cache in the default (full) mode.
     pub fn new_cache(&self) -> KvCache {
-        KvCache::new(self.cache_layers(), KvCacheConfig::default())
+        let mut cache = KvCache::new(self.cache_layers(), KvCacheConfig::default());
+        cache.allow_shared_trunk = self.supports_shared_kv_trunk();
+        cache
     }
 
     /// An empty cache in mode `config` (docs/FP_CONTRACT.md "KV cache modes": every mode other

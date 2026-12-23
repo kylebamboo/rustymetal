@@ -507,6 +507,11 @@ pub(super) fn encode_gpu(
                 ctx, enc, scale_bits, num_slots, max_vis, node, inputs, ins, out, scratch,
             )?;
         }
+        Prim::FastRadixTrunkDecodeBatch { scale_bits, num_slots, trunk_len, max_tail_vis, use_mma } => {
+            dispatches = super::fast_radix_trunk::encode_radix_trunk_decode_batch_gpu(
+                ctx, enc, scale_bits, num_slots, trunk_len, max_tail_vis, use_mma, node, inputs, ins, out, scratch,
+            )?;
+        }
         Prim::KvQuantize(_) | Prim::KvDequantize(_) | Prim::KvAttention { .. } | Prim::KvSoftmaxDots { .. } | Prim::KvPvFix { .. } => {
             dispatches = crate::kvcache::encode_gpu((ctx, enc), prim, node, inputs, ins, out, scratch)?;
         }

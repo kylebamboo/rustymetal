@@ -396,6 +396,23 @@ impl KvCache {
         let pos = Some((2usize, len));
         if self.config.quant.is_some_and(|q| q.is_tq4()) {
             super::tq4::persist::write_layers_v2(w, &self.layers, len)?;
+        } else if self.shared_trunk.is_some() {
+            for (i, l) in self.layers.iter().enumerate() {
+                let (tk, tv) = match l {
+                    Some((KvPlane::Single(k), KvPlane::Single(v))) => (Some(k), Some(v)),
+                    None => (None, None),
+                    Some(_) => return Err(Error::Internal("legacy v1 write_state encountered TQ4 plane".into())),
+                };
+                match self.materialize_layer_kv(i, tk, tv, len)? {
+                    Some((k, v)) => {
+                        crate::eval(&[&k, &v])?;
+                        w.u8(1)?;
+                        w.array(Some(&k), pos)?;
+                        w.array(Some(&v), pos)?;
+                    }
+                    None => w.u8(0)?,
+                }
+            }
         } else {
             for l in &self.layers {
                 match (len, l) {
@@ -494,6 +511,7 @@ impl KvCache {
         let prev = r.u32s()?;
         let ink = read_opts(r, n, device, "shortconv")?;
         let mla = read_opts(r, n, device, "MLA")?;
+        self.clear_shared_trunk();
         self.layers = layers;
         self.linear = linear;
         self.qwen4_idx_k = idx_k;
@@ -535,6 +553,9 @@ impl KvCache {
         let out = KvCache {
             config: self.config,
             layers,
+            shared_trunk: None,
+            trunk_len: 0,
+            allow_shared_trunk: self.allow_shared_trunk,
             tq4_boundary: self.tq4_boundary,
             linear,
             qwen4_idx_k: self.qwen4_idx_k.iter().map(cp_opt).collect::<Result<_>>()?,

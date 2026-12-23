@@ -155,7 +155,7 @@ impl RadixPrefixCache {
         exact_tokens: &[u32],
         cache: &crate::nn::KvCache,
     ) -> bool {
-        if exact_tokens.is_empty() || cache.has_recurrent_state() {
+        if exact_tokens.is_empty() || cache.has_recurrent_state() || cache.has_shared_trunk() {
             return false;
         }
         let Some(idx) = self.entries.iter().position(|e| {

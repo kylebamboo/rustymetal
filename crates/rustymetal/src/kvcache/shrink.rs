@@ -102,11 +102,19 @@ impl KvCache {
                 "KV shrink: MLA latent KV cache (mla_kv) is not shrunk; shrink applies only to standard K/V stores in KvCache::layers".into(),
             ));
         }
-        let min_keep = match self.config.max_rows() {
-            Some(max_r) => self.len.min(max_r),
-            None => self.len,
+        let min_keep = if self.shared_trunk.is_some() {
+            self.len.saturating_sub(self.trunk_len)
+        } else {
+            match self.config.max_rows() {
+                Some(max_r) => self.len.min(max_r),
+                None => self.len,
+            }
         };
-        let want = rows.max(min_keep);
+        let want = if self.shared_trunk.is_some() {
+            rows.saturating_sub(self.trunk_len).max(min_keep)
+        } else {
+            rows.max(min_keep)
+        };
         let mut released: usize = 0;
         let mut cached_idx: Option<((usize, usize, usize, Device), BypassArray)> = None;
 
@@ -191,7 +199,12 @@ impl KvCache {
         }
 
         drop(cached_idx);
-        if self.reserve > 0 && self.config.rows_at(self.reserve) > want {
+        let reserve_rows = if self.shared_trunk.is_some() {
+            self.config.rows_at(self.reserve.saturating_sub(self.trunk_len))
+        } else {
+            self.config.rows_at(self.reserve)
+        };
+        if self.reserve > 0 && reserve_rows > want {
             self.reserve = 0;
         }
         Ok(released)

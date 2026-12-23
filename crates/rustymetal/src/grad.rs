@@ -346,6 +346,7 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
         | Prim::FastGatherGgufMatmulBias(_)
         | Prim::FastFlashAttention { .. }
         | Prim::FastFlashDecodeBatch { .. }
+        | Prim::FastRadixTrunkDecodeBatch { .. }
         | Prim::FastQsaAttention { .. }
         | Prim::FastRelSinkAttention { .. }
         | Prim::FastShortConv { .. }

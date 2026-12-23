@@ -373,6 +373,7 @@ pub fn restore_checkpoint_into_cache(
     let new_ink: Vec<Option<Array>> = cp.inkling2_conv.iter().map(|o| o.as_ref().map(|b| b.restore(device).map_err(map_err)).transpose()).collect::<std::result::Result<_, _>>()?;
     let new_mtp_hc = cp.mtp_last_hc.as_ref().map(|b| b.restore(device).map_err(map_err)).transpose()?;
 
+    cache.rewind_shared_trunk(cp.token_len);
     if cp.token_len == 0 {
         cache.reserve = 0;
         cache.layers.iter_mut().for_each(|l| *l = None);
