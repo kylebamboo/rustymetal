@@ -150,8 +150,16 @@ impl Imatrix {
                 return Err(fmt_err(format!("mismatched sums and counts for {name:?}")));
             }
             let in_sum = p.in_sum.filter(|s| s.ty == GgmlType::F32).map(f32s);
-            // std::lround: half away from zero, as f32::round
-            let counts = f32s(c).iter().map(|&v| v.round() as i64).collect();
+            // std::lround: half away from zero, as f32::round. Reject non-finite raw counts
+            // before conversion (otherwise `+Inf as i64` saturates to `i64::MAX`).
+            let raw_counts = f32s(c);
+            let mut counts = Vec::with_capacity(raw_counts.len());
+            for (idx, &v) in raw_counts.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(fmt_err(format!("non-finite count {v} for {name:?} at index {idx}")));
+                }
+                counts.push(v.round() as i64);
+            }
             entries.insert(name.to_string(), ImatrixEntry { in_sum2: f32s(s2), counts, in_sum });
         }
         Ok(Imatrix { format: ImatrixFormat::Gguf, entries, datasets, chunk_count, chunk_size })
