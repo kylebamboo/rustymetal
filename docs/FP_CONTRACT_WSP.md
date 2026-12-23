@@ -427,7 +427,7 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
 
 ### 8.4 `EditOp` Rounding, Special-Value Rules & Atomic Rollback (`wsp::ops`, `wsp::session`, `wsp::mutate`)
 
-- **Widen, T2-consistent `f32` compute, single `Dtype::store`:**
+- **Column, head, and scalar ops in this section use T2-consistent `f32` arithmetic.**
   - Stored column bits (`F32`, `F16`, `BF16`) widen via `Dtype::load` to `f32`, compute in fixed
     ascending row order `0..rows` exclusively through `reference::ops::{add, sub, mul, div, sqrt}`
     (Apple GPU DAZ/FTZ: subnormal inputs flush to signed zero; pre-rounding tininess `< 2^-126`
@@ -438,7 +438,7 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
     (`ScaleColumns`, `ScaleAttentionHead`, `ScaleExpertColumns`, `ScaleExpertScalar`, and per-entry
     `m == 1.0` in `ScaleExpertScalarsBatch`), and `rollback()` copy raw stored bits without
     arithmetic or `Dtype::store`, preserving `-0.0`, subnormals, and custom NaN payloads verbatim.
-  - Any non-noop edit runs through `reference::ops` (and `Dtype::store` for columns), so subnormal
+  - The active edits described here run through `reference::ops` (and `Dtype::store` for columns), so subnormal
     inputs flush under DAZ/FTZ and NaNs canonicalize.
 - **Per-op arithmetic & special cases:**
   - **`ProjectColumns` / `ProjectExpertColumns` (`alpha != 0.0`):**
@@ -690,8 +690,8 @@ JSON integers; `applied[]` is a summary and is not the replay source.
 - `#![forbid(unsafe_code)]`, single-file GGUF only. Clones `base_gguf` via
   `kernels::metal::sys::clone_file_exclusive` (`CLONE_NOFOLLOW_ANY`) into a staged `.partial` file
   in `out_gguf`'s parent directory (falling back to an `8 MiB` `create_new | O_NOFOLLOW` streaming
-  copy with a stderr warning ONLY on `errno 1|13|18|22|45|78`), patches only touched float tensor
-  byte spans (`F32`/`F16`/`BF16`, `w.dtype() == src_dt`) via `FileExt::write_all_at`, `sync_all()`,
+  copy with a stderr warning on `EPERM`, `EACCES`, `EXDEV`, `EINVAL`, `ENOTSUP`, or `ENOSYS`).
+  It patches only touched float tensor byte spans (`F32`/`F16`/`BF16`, `w.dtype() == src_dt`) via `FileExt::write_all_at`, `sync_all()`,
   verifies `still_ours()`, and commits via atomic `fs::rename`. Reloaded weights and Exact forward
   logits match the edited in-memory model **0-ULP** (`to_bits()`).
 
@@ -750,7 +750,8 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
 - Every `f64` value (`collinearity_floor_f64_bits_hex`, `protected_ffn_basis`, `committed_basis`)
   is encoded as a 16-character lowercase hex string (`{:016x}`) of `f64::to_bits()`, preserving
   `-0.0` and subnormals **0-ULP** without decimal rounding or JSON integer precision loss.
-- `ops[]` uses the existing `edits.json` `schema_version: 2` exact `f32::to_bits()` (`u32`) format.
+- `ops[]` retains exact `f32::to_bits()` (`u32`) for the original edit types and accepts the v3
+  low-rank and PLE operation fields described in §12.3. The session schema remains v1.
 - **Load validation (zero re-MGS):**
   - Verifies `is_file()` + bounded `take(256 MiB + 1)`, `schema_version == 1`, exact `W0Identity`
     match (zero math on mismatch), finite `collinearity_floor` in `(0.0, 1.0]`, and `committed_keys`
@@ -770,7 +771,8 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
 - The state writer enforces the reader caps before staging (`min(hidden_size, 1024)` basis vectors
   per target, 65,536 ops, and 256 MiB of JSON). It refuses symlink and non-regular destinations.
   With `wsp edit --session-state`, the state path must also differ from the contrastive and
-  protected span files, corpus, `<out>/edits.json`, and requested checkpoint or GGUF export paths.
+  protected span files, axiom file, covariance cache, corpus, `<out>/edits.json`, and requested
+  checkpoint or GGUF export paths.
   Alias detection compares paths, existing device/inode pairs, and resolved paths, including
   symlink targets that do not exist yet. The CLI also refuses a symlink at `<out>/edits.json`
   when `--session-state` is set.
@@ -789,7 +791,7 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
 
 ### 11.3 `--wsp-patch` In-Memory Overlay & KV-Cache Fingerprint (`wsp::patch`, `serve::slot_store`)
 
-- Auto-detects `edits.json` (`schema_version: 2`) vs `session.json` (`schema_version: 1`), replays
+- Auto-detects `edits.json` (schema v2/v3) and `session.json` (`schema_version: 1`), replays
   `ops[]` once onto `W0` in memory via `copy_into_b{16,32}` (dirtying only `MAP_PRIVATE` COW pages;
   scoped detach on Inkling 2; zero shard clones; zero normal-forward overhead; installs no MGS
   basis; uses the saved `collinearity_floor` for `session.json` and the default for `edits.json`),
@@ -808,8 +810,8 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
 
 ### 12.1 Covariance Accumulation & `.cov` Binary Cache (`RMXWCOV\0` v1) (`wsp::cov`, `wsp::cov_build`)
 
-- **Dense `down_proj` (`wsp-cov-dense-mm32-v1`):** Streams unpadded `MICROBATCH_TOKENS = 512` token
-  chunks through `mlp_activations_at` (`ExecMode::Exact`, `0-ULP GPU == CPU`), transposes
+- **Dense `down_proj` (`wsp-cov-dense-mm32-v1`):** Streams unpadded token chunks of
+  at most `clamp(ctx, 1, 512)` rows through `mlp_activations_at` (`ExecMode::Exact`, `0-ULP GPU == CPU`), transposes
   `z_t = act.try_t()?.try_contiguous()?`, and runs strip-triangular T2 `try_matmul_f32` over
   `strip_rows ∈ {1024, 512, 256, 128, 64}` (`0-ULP` invariant across strip heights), widening each
   lower-triangular strip entry via `f64::from` into `PackedTileCholesky` (`NB = 64`).
@@ -817,8 +819,10 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   token then routing-slot `0..K` order (never `sqrt(r)` pre-scaled into `try_matmul_f32`):
   `r_eff = 1.0` when `moe.sigmoid_pre_input == true` (never double-weights), else
   `f64::from(router_weight)`. When `r_eff > 0.0`, accumulates `G[i, j] += r_eff * (f64::from(ki) *
-  f64::from(kj))` (`i >= j`). Zero-fire experts remain `+0.0` (factoring cleanly with `λ₂ I`).
-- **Non-finite abort:** Any non-finite value aborts immediately without writing or renaming `.cov`.
+  f64::from(kj))` (`i >= j`). Finite nonpositive effective weights are skipped. Zero-fire experts
+  remain `+0.0` (factoring cleanly with `λ₂ I`).
+- **Non-finite abort:** A non-finite accumulation input or result aborts the build before
+  publishing the final cache. The writer can stage entries before a later layer fails.
 - **Binary format (`RMXWCOV\0` v1, little-endian):**
   `magic[8] = "RMXWCOV\0"` | `ver: u32 = 1` | `hdr_len: u64 (<= 16 MiB)` | `hdr_sha256: [u8; 32]` |
   `hdr_json` (`format: "rustymetal.wsp.cov/1"`, `w0_sha256`, `corpus_sha256`, `microbatch_tokens: 512`,
@@ -826,8 +830,10 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `f64` tiles (`32,768 B` per tile). Reader loads TOC only and streams one target entry at a time,
   verifying `hdr_sha256`, `w0_sha256`, `dim == model_dim && dim <= 65536`, `byte_len == num_tiles *
   32768`, `entry_sha256`, finite lower-tri values, `diag >= 0.0`, and upper/padding bits `== 0u64`.
-- **Adaptive `--layer-chunk`:** Defaults to `1` when per-layer packed Gram `>= 512 MiB`, else `2`.
-  Hard refuses `--layer-chunk > 4` for `d_ff >= 14336` and `--layer-chunk > 1` for `d_ff >= 28672`.
+- **Adaptive `--layer-chunk`:** Defaults to `1` when per-layer packed Gram `>= 512 MiB` or
+  the maximum target width is at least `28672`, otherwise `2`, capped at the model layer count.
+  An explicit chunk must be in `1..=num_layers`. The builder refuses `--layer-chunk > 4` for
+  `d_ff >= 14336` and `--layer-chunk > 1` for `d_ff >= 28672`.
 
 ### 12.2 T0 `f64` Column-Sparse Null-Space Solver & Multi-Round `K₁` Folding (`wsp::nullspace`)
 
@@ -855,47 +861,71 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   K_{1,C} K_{1,C}ᵀ) = R K_{1,C}ᵀ` within `<= 1e-12` in `f64` (the two schedules are algebraically
   equal but not generally bit-identical in IEEE-754 `f64`). `ΔW K₀ = 0` is NOT a `0-ULP` contract;
   T0 acceptance guards remain the accept test.
-- On guard accept, Regime-2 `K₁` vectors (`f64::to_bits` 16-char lowercase hex, `<= 4096` per target,
-  finite, `norm > 0`) are appended to `session.json` `committed_keys` and unwound LIFO on rollback.
+- The associative drivers append Regime-2 `K₁` vectors after applying the edit inside a
+  snapshot, then evaluate the guards. Acceptance commits the keys with the edit. Rollback
+  unwinds both in LIFO order. The vectors are finite with `norm > 0`, capped at 4096 per
+  target, and serialized as 16-character lowercase `f64::to_bits` hex in `committed_keys`.
 
 ### 12.3 `EditOp::AddLowRank` / `AddExpertLowRank`, `edits.json` v3 & Coalesced Write-Back
 
 - `EditOp::AddLowRank` (2-D dense) and `EditOp::AddExpertLowRank` (3-D MoE) store `cols: Option<Vec<u32>>`,
   `rank ∈ 1..=32`, and exact `f64` factor bits (`u_f64_bits_hex`, `v_f64_bits_hex`).
-- Single-`R_dt` host write-back: `ΔW[m, p] = Σ_{a=0..r-1} U[m, a] * V[p, a]` in `f64`, then one
-  `(f64::from(w) + ΔW) as f32` -> one `Dtype::store` (`<= 0.5 ULP_dt`). Non-finite intermediate or
-  reloaded value aborts before any weight mutation.
+- Host write-back accumulates `ΔW[m, p] = Σ_{a=0..r-1} U[m, a] * V[p, a]` in ascending rank
+  order in `f64`, adds the widened original weight in `f64`, casts the sum to `f32`, and passes
+  it once to `Dtype::store`. The `f32` cast can round before the destination store for `F16`
+  and `BF16`. A non-finite delta, sum, cast, or reloaded stored value aborts before weight mutation.
 - Default `cols: Some(C)` uses per-column `saved_cols` snapshots (`O(rows * |C|)` RAM) and
   `write_columns_inplace`, leaving `j ∉ C` `0-ULP` bit-identical. Opt-in `cols: None` snapshots via
   `RawSliceBits` (capped at `8 GiB` uncommitted across open frames) and writes via chunked 1-D
-  `write_slice_inplace` (`MAX_CONTIGUOUS_STAGE_BYTES = 16 MiB`, `copy_into_b{16,32}`).
+  `write_slice_inplace_checked` (`MAX_CONTIGUOUS_STAGE_BYTES = 16 MiB`, `copy_into_b{16,32}`).
+  If a copy fails after submission, immediate restoration includes the submitted chunk. If
+  restoration fails, an existing snapshot retains the undo slice for outer rollback. The
+  associative edit and unlearn drivers propagate rollback errors alongside the original error.
 - `edits.json` emits `schema_version: 3` iff any `AddLowRank`, `AddExpertLowRank`, or `DampPleRows`
   op is present (else `schema_version: 2`). Replay accepts `2 | 3` (`0-ULP` vs live write-back) and
-  refuses low-rank / PLE ops in `schema_version: 2`.
+  refuses low-rank / PLE ops in `schema_version: 2`. `DampPleRows` stores `table_id` (`u16`),
+  `rows` (`u64[]`), `scale_f32_bits` (`u32`), and `ple_shard_sha256` (string).
 
 ### 12.4 Path 1 Addendum — `unlearn`, `probe-depth`, `implant` & Copy-on-Read `PLE` Overlay
 
-- **Span-only specificity (`wsp unlearn`):** `--span-only` required; runs full `prompt_tokens`
-  prefix (cacheless `ExecMode::Exact`, `b = 1`) and sums stored `dt` router weights strictly over
-  `neg_span` (forget) / `pos_span` (retain) in ascending token then slot `0..K` order (`acc += f64::from(w)`,
+- **Span-only specificity (`wsp unlearn`):** Always enabled. The parser rejects explicit disabling.
+  Probes run the full forget-side `neg_tokens()` and retain-side `pos_tokens()` sequences
+  (cacheless `ExecMode::Exact`, `b = 1`) and sum stored `dt` router weights strictly over
+  `neg_span` (forget) and `pos_span` (retain) in ascending token then slot `0..K` order (`acc += f64::from(w)`,
   missed experts stay `+0.0`, `mean = acc * (1.0 / N)` once). `ε = 0x1p-20`; `ratio = mean_f / (mean_r + ε)`;
   selects iff `ratio > 1.0 && ratio.is_finite()`, sorted `total_cmp` desc then `expert_id` asc.
-  Default depth window: `start = (L * 2) / 5`, `end = (L * 3 + 3) / 4`.
+  Default depth window is `start = floor(2L / 5)`, `end = ceil(3L / 4)`.
+- **Unlearn provenance and output.** The cache must match the base identity and the expected
+  corpus digest from `--cov-corpus-sha256`, tokenized `--retain-corpus`, or both when supplied.
+  The text path uses the effective token prefix and the configured context and token cap.
+  The report destination is preflighted and checked again by the atomic writer against
+  the span inputs, covariance cache, optional retain text, and optional state path.
 - **Mid-layer logit-lens / `IGD` (`wsp probe-depth`):** Single-stream gathers span predecessor rows
-  from cacheless `ExecMode::Exact` hidden taps -> `norm_hidden_for_logits` -> `exact_logits_from_hidden`
-  (chunked `<= 128` rows; Qwen4 never calls `hidden_states_at`). Next-token `log_softmax_t0` (refusing
-  span starting at `0`), `IGD = mean_mid - mean_final` in T0 `f64` (published with `igd_f64_bits_hex`).
+  from cacheless `hidden_states_at_exact` taps for the negative sequence.
+  `for_each_exact_logits_chunk` normalizes and projects at most 128 rows per chunk. It scores
+  next-token `log_softmax_t0` in natural-log units and refuses negative spans starting at `0`.
+  `IGD = mean_mid - mean_final` in T0 `f64` (published with `igd_f64_bits_hex`). The flag
+  is set for finite `IGD >= --igd-warn`. The probe rejects Qwen4 before hidden-state tapping.
   Last layer matches cacheless `Exact` `forward` `0-ULP`. Default mid window: `L / 2 .. (7 * L + 9) / 10`.
 - **Closed-form associative writes (`wsp implant`):** Splits target residual perturbation `δ[j] =
   f64::from(h_target[j]) - f64::from(h_ffn[j])` across active routed experts by frozen router gates
-  in T0 `f64` (`s = Σ f64::from(g_e)`, refusing `s == 0`, `δ_e = δ * (g_e / s)`, `shared_expert` zero),
+  in T0 `f64` (`s = Σ f64::from(g_e)`, refusing negative or non-finite gates and nonpositive or
+  non-finite mass, `δ_e = δ * (g_e / s)`). Only positive shares produce a write, using each
+  expert’s original routing slot to select its activation. The shared expert receives no write. It
   solves Regime-2 Woodbury (`1 <= r <= 32`) sharing `--session-state` and `.cov` with `wsp unlearn`,
   and gates via T0 KL / NLL drift / router drift with LIFO rollback.
 - **Copy-on-Read `PLE` overlay (`EditOp::DampPleRows`):** Never writes `--ple` shards on disk.
-  Collision-filters forget-span N-gram rows (`PleAddressResolver`, `b = 1`, heads `n = 2` and `n = 3`
-  when `ngram_size >= 3`, §4.1 EOS cut) against all retain-corpus rows. Applies via bounded host
-  `BTreeMap<(u16, u64), f32>` (`<= 65,536` rows) inside `PleTable` under `PleStepTicket`'s `Mutex` +
-  `PleRowCache2Q::invalidate((table_id, row))` on both `apply` and LIFO `rollback` (`0-ULP` rollback).
+  The Qwen4 row selector hashes forget-side negative-span positions with `PleAddressResolver`
+  (`b = 1`, heads `n = 2` and `n = 3` when `ngram_size >= 3`). It excludes rows hit anywhere
+  in the retain span records’ positive token sequences for those heads. `--retain-corpus` text
+  verifies covariance provenance. The current CLI loader refuses Qwen4 before damping,
+  and the `unlearn` parser refuses `--ple` and `--offload`. The overlay uses a bounded host
+  `BTreeMap<(u16, u64), f32>` (`<= 65,536` rows). For an offloaded table, apply and LIFO
+  rollback hold the `PleStepTicket` mutex and invalidate affected entries in `PleRowCache2Q`.
   `--ple-damp 0.0` zeroes all PLE dtypes (including `Q8_0` and `F8_E4M3`) to canonical `+0.0`;
   fractional `(0.0, 1.0)` is dense float (`BF16`/`F16`/`F32`) only (single `R_dt` scale, refusing
   quantised PLE); `1.0` is a no-op. `session.json` records optional `ple_identity`.
+
+  For offloaded rows, a submitted step retains the submitted damping factors and saves cache hits
+  before overlay changes invalidate them. Finishing the step uses those values. It skips
+  inserting the step’s fetched rows if the overlay version changed since submission.

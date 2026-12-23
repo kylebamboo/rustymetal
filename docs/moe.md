@@ -107,6 +107,10 @@ up run as one node, `gather_gguf_qmatvec_swiglu` (both experts' rows over one st
 the stored values), and the routing after the router as two (`RouteTopK`, `RouteWeights`): 19 dispatches
 per MoE layer and token instead of 24, same bits (FP_CONTRACT.md "Mixture of experts", fused nodes).
 
+In Fast mode, eligible GGUF expert gathers use the bucketed `mm16`, `mm32`, and `mm64`
+schedules. Fused `mm16_act` activates the unrounded gate sum, multiplies by the unrounded up
+sum, and narrows the product once. Small batches can use unbucketed QMV. [Fast MoE prefill dispatch](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only)
+
 ### Routing: llama.cpp against the pinned definition
 
 llama.cpp's `build_moe_ffn` for `qwen3moe` computes the same function up to rounding and order; our

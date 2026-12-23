@@ -41,6 +41,14 @@ let gpu = y.to_vec()?;                                            // eval on the
 // the same graph built on Device::Cpu gives identical bits
 ```
 
+## Linux CPU builds
+
+On glibc Linux x86_64 and aarch64, `crates/metal` supplies host buffers and platform I/O for
+`Device::Cpu`. The virtual device reports `cpu-stub`. Command-buffer creation, shader function
+lookup, and compute-pipeline creation return `Error::NoDevice`. The
+[scanner Dockerfile](../.oss-scanner/Dockerfile) checks glibc layouts and constants, builds the
+workspace, and runs the policy, reference, Metal wrapper and C ABI CPU checks.
+
 ## Engineering rules
 
 These are enforced mechanically, not just by convention: `[workspace.lints]` in `Cargo.toml`
@@ -65,6 +73,9 @@ and reference math only through `ops`.
   exits for missing test fixtures, and hard-coded home-directory paths in Rust source.
 - **Explicit graph and devices:** `eval()` is explicit and devices are explicit, with no hidden
   default-device state.
+- **Architecture dependencies** are checked by `cargo test -p policy`. Run `make arch-graph`
+  to regenerate the [architecture graph](ARCHITECTURE_GRAPH.md) and `make arch-graph-check`
+  to verify its freshness and reject stale ratchet entries.
 - **Gates:**
   - bit-exact tests for every kernel, with a mutation check showing each test catches a non-equivalent
     change (for the quantised matmul family's merge step, a kill matrix: [MUTATION.md](MUTATION.md));

@@ -92,9 +92,10 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).
 - **Fast MoE `mm16` / fused `mm16_act` prefill (`moe_mm16_t1.metal`):** Bucketed T1 GGUF MoE prefill
   (`use_fast_bucketed_moe` decode carve-out `rows >= 32 && (rows > 48 || rows * 4 >= E)`) stages activations
-  and GGUF weights in `half`, accumulates `f32` across ascending `BK=32` slices, evaluates fast SwiGLU/GeGLU
-  on the unrounded `f32` gate × `f32` up sums before a single narrowing vec4/scalar store, keeps `len < 4`
-  register-dot on `mm16`, and writes canonical OOB qNaN before weight loads:
+  and GGUF weights in `half` and accumulates `f32` across ascending `BK=32` slices. The fused kernel
+  activates the unrounded `f32` gate sum and multiplies it by the unrounded `f32` up sum before one
+  vec4/scalar store. The standalone kernel keeps the `len < 4`
+  register-dot path. Both kernels write canonical OOB qNaN before weight loads.
   [fp-contract/moe.md](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only).
 - **Measured quality (`Qwen3-8B Q4_K_M`, 1,020 tokens):** `|ΔPPL| = 0.00034`, full-vocab mean
   `KLD = 7.24e-7`, `100.000%` top-1 token match vs `--exact`, with `1.36×–1.56×` GPU prefill speedup.
@@ -301,7 +302,7 @@ T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
 
-Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md). Weight-space patching (WSP) Exact-tier attention/MLP/pre-MLP probes (`attention_weights_at`, `attention_o_inputs_at`, `mlp_activations_at`, Gemma 4 `pre_mlp_states_at`, 256-aligned SWA slicing, streaming `max_layers_per_pass`), pullback-space MGS, T0 host `f64` acceptance guards (`rustymetal::wsp::guards`), Inkling 2 multi-record T0 scoring with five-bucket filtering, `session.json` v1 persistence, and in-memory overlays with KV-cache fingerprinting: [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md). Structural model pruning (`prune strip-vision` raw-byte multimodal stripping, `prune reap-collect` Exact-tier MoE tapping + T0 host `f64` `rustymetal.reap/1` accumulation, and `prune reap-slice` zero-dequant GGUF/Safetensors expert slicing): [FP_CONTRACT_PRUNE.md](FP_CONTRACT_PRUNE.md).
+Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md). Weight-space patching (WSP) Exact-tier attention/MLP/pre-MLP probes (`attention_weights_at`, `attention_o_inputs_at`, `mlp_activations_at`, Gemma 4 `pre_mlp_states_at`, 256-aligned SWA slicing, streaming `max_layers_per_pass`), pullback-space MGS, T0 host `f64` acceptance guards (`rustymetal::wsp::guards`), Inkling 2 multi-record T0 scoring with five-bucket filtering, `session.json` v1 persistence, and in-memory overlays with KV-cache fingerprinting, T0 AlphaEdit solves over cached covariance, v3 low-rank report operands, and PLE overlay cache semantics: [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md). Structural model pruning (`prune strip-vision` raw-byte multimodal stripping, `prune reap-collect` Exact-tier MoE tapping + T0 host `f64` `rustymetal.reap/1` accumulation, and `prune reap-slice` zero-dequant GGUF/Safetensors expert slicing): [FP_CONTRACT_PRUNE.md](FP_CONTRACT_PRUNE.md).
 
 ## Intentional bit-changing spec updates
 

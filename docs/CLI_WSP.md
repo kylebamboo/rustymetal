@@ -1,6 +1,6 @@
 # Weight-Space Patching (`rustymetal wsp` & `crates/capi` `WeightEditSession`)
 
-Forward-only weight-space localization and transactional surgical column/scalar editing (`docs/FP_CONTRACT_WSP.md`) with zero gradients, zero full-tensor copies, and bit-identical LIFO rollback.
+Forward-only weight-space localization and transactional surgical column/scalar editing with bit-identical LIFO rollback. Covariance-backed edits default to sparse low-rank updates. [Floating-point contract](FP_CONTRACT_WSP.md)
 
 ## 1. CLI `rustymetal wsp auto-deloop`
 
@@ -44,7 +44,7 @@ by `rustymetal wsp apply-edits`. `schema_version: 1` has no ordered ops log and 
 
 General non-loop contrastive-span editing: mine labeled token-ID spans → optional protected FFN
 direction seed → chunked probes → MGS basis projection → T0 `f64` differential locate →
-transactional `WeightEditSession` sweep under T0 guards → `edits.json` (`schema_version: 2`) and
+transactional `WeightEditSession` sweep under T0 guards → `edits.json` and
 optional streaming `--save-checkpoint`:
 
 ```bash
@@ -56,6 +56,9 @@ rustymetal wsp edit --model <dir|file.gguf> --contrastive-spans <spans.jsonl> \
   [--corpus <corpus.txt>] [--seed 0] [--out <dir>] \
   [--save-checkpoint <dir>] [--save-gguf <file.gguf>] [--copy-shards] [--low-mem] [--cpu]
 ```
+
+See [covariance-backed edits](#6-covariance-backed-edits-and-probes) for `--load-cov` and the
+alternative `--kv-axioms` input.
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
@@ -71,17 +74,18 @@ rustymetal wsp edit --model <dir|file.gguf> --contrastive-spans <spans.jsonl> \
 | `--target <t>` | `auto` | Same resolution and refusal strings as `auto-deloop`. |
 | `--layer-chunk <n>` | `2` | Layers tapped per probe pass (`1..=num_layers`; out-of-range refused after load). |
 | `--corpus <file>` | none | Optional text corpus for T0 PPL guard (`rel_change <= 0.01`); reported `"skipped"` when absent. |
-| `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed recorded in `edits.json`; writes `<out>/edits.json` (`schema_version: 2`). |
+| `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed recorded in `edits.json`; writes `<out>/edits.json` (v3 when the ordered log contains a low-rank or PLE overlay op, v2 otherwise). |
 | `--save-checkpoint <dir>` | none | Export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, streaming, stamping `__metadata__["rustymetal.wsp_patch_sha256"]` on modified shards for nonempty edit logs); prints `<edits.json path>` then `checkpoint: <dir>`. Refused fail-closed (`exit(2)`) on quantized/mixed HF checkpoints. |
 | `--session-state <path>` | none | Persistent `session.json` (`schema_version: 1`) carrying header-only `W0Identity`, 16-char hex `f64` MGS bases and `collinearity_floor`, and ordered `ops[]`. Resumes if present (verifying `W0Identity`, replaying `ops[]`, restoring bases 0-ULP without re-MGS); writes state atomically after guard acceptance and successful report and checkpoint/GGUF output, with zero open snapshots. Guard rejection or export failure leaves the prior state file intact. Mutually exclusive with `--wsp-patch` (`--wsp-patch cannot combine with --session-state`, `exit(2)`). Requires a dense float or Inkling 2 HF safetensors `--model` directory. |
-| `--wsp-patch <path>` | none | Read-only in-memory WSP overlay (`edits.json` v2 or `session.json` v1) replayed onto `W0` after `LlamaModel::load` (zero shard clones; installs no MGS basis; replays `session.json` with its saved `collinearity_floor`). Mutually exclusive with `--session-state` (`exit(2)`) and cannot be combined with `--save-checkpoint` or `--save-gguf` (`--wsp-patch cannot be combined with --save-checkpoint or --save-gguf; use --session-state for cumulative export`, `exit(2)`). Requires dense float `F32`/`F16`/`BF16` safetensors or Inkling 2 HF safetensors (`--wsp-patch requires dense float F32/F16/BF16 safetensors (GGUF/quantized unsupported)`, `exit(2)`). Also supported on `rustymetal generate`, `rustymetal serve` (plus `"wsp_patch"` in `--models-config`, folding `;wsp=<64-hex>` into KV-cache fingerprints pre-`DiskPromptCache::open`), and `rustymetal lora-train` (refusing `--save-merged` with `--wsp-patch cannot be combined with --save-merged yet; export patched base via rustymetal wsp apply-edits first`, `exit(2)`). |
+| `--wsp-patch <path>` | none | Read-only in-memory WSP overlay (`edits.json` v2/v3 or `session.json` v1) replayed onto `W0` after `LlamaModel::load` (zero shard clones; installs no MGS basis; replays `session.json` with its saved `collinearity_floor`). Mutually exclusive with `--session-state` (`exit(2)`) and cannot be combined with `--save-checkpoint` or `--save-gguf` (`--wsp-patch cannot be combined with --save-checkpoint or --save-gguf; use --session-state for cumulative export`, `exit(2)`). Requires dense float `F32`/`F16`/`BF16` safetensors or Inkling 2 HF safetensors (`--wsp-patch requires dense float F32/F16/BF16 safetensors (GGUF/quantized unsupported)`, `exit(2)`). Also supported on `rustymetal generate`, `rustymetal serve` (plus `"wsp_patch"` in `--models-config`, folding `;wsp=<64-hex>` into KV-cache fingerprints pre-`DiskPromptCache::open`), and `rustymetal lora-train` (refusing `--save-merged` with `--wsp-patch cannot be combined with --save-merged yet; export patched base via rustymetal wsp apply-edits first`, `exit(2)`). |
 | `--save-gguf <file>` | none | Same mutual exclusion and `.gguf` `--model` requirement as `auto-deloop`. |
 | `--copy-shards` | off | Stream-copy untouched shards into `--save-checkpoint` instead of symlinking them. |
 | `--low-mem` | off | Cap the idle Metal buffer pool at `256 MiB` before model load. |
 | `--cpu` | off | Run on the CPU reference stream instead of the Metal GPU. |
 
 With `--session-state`, the state destination must be a regular file or a new path. It must
-differ from the contrastive and protected span files, corpus, `<out>/edits.json`, and requested
+differ from the contrastive and protected span files, axiom file, covariance cache, corpus,
+`<out>/edits.json`, and requested
 checkpoint or GGUF export paths. Hard links and symlinks resolving to the state path count as
 aliases, including when the symlink target is missing. A symlink at `<out>/edits.json` is refused.
 The CLI reports these refusals before loading the model. See [§11.2 of the WSP contract](FP_CONTRACT_WSP.md)
@@ -109,7 +113,7 @@ The spans JSONL takes one JSON object per non-empty line and uses one schema per
 - **Canonical domain buckets (UTF-8 order):** `cli_devops`, `code_refactoring`, `multi_agent_coordination`, `osworld_gui`, `sql_api_data`. Either every contrastive record sets a valid canonical `domain_bucket` (with all 5 buckets non-empty) or none sets it. Multi-record 5-bucket filtering (`domain_bucket` / `--min-domain-consistency`) is currently supported only on Inkling 2 models and fails closed on non-Inkling-2 models (`wsp edit: domain_bucket / --min-domain-consistency filtering is currently supported only on Inkling 2 models`).
 The parser (`wsp::miner::parse_contrastive_spans_jsonl`) names the flag, path, and 1-based line in every refusal. `wsp::miner::mine_labeled_contrastive_spans` validates both `neg_tokens` and `pos_tokens` bounds and turns records into bounded `ContrastiveSpans` with the same 256K-safe query sampler as the loop miner (`MineConfig` defaults apply; empty input is refused with `EMPTY_CONTRAST_CLASS_ERR`).
 
-`edits.json` for `wsp edit` is `schema_version: 2` and adds `contrastive_spans`, `protect_spans`
+`edits.json` for `wsp edit` includes `contrastive_spans`, `protect_spans`
 (or `null`), `target_layer`, `contrastive_records_used`, `contrastive_records_total`,
 `protect_records_used`, `protect_records_total`, `domain_buckets_evaluated`,
 `min_domain_consistency`, `protected_directions_seeded`, `budget`, `forwards_used`, `top_cols`,
@@ -120,9 +124,10 @@ The parser (`wsp::miner::parse_contrastive_spans_jsonl`) names the flag, path, a
 
 ## 3. CLI `rustymetal wsp apply-edits`
 
-Replay a `schema_version: 2` `edits.json` onto a dense checkpoint or a single-file mixed-float
-`.gguf` and export either a patched safetensors directory or an APFS CoW `.gguf` (bit-exact
-`f32::from_bits` operands). The branch follows `--model`, not `--out`: a `.gguf` model calls
+Replay `edits.json` schema v2 or v3 onto a supported checkpoint and export a patched
+safetensors directory or APFS CoW `.gguf`. Schema v2 operands keep exact `f32` bits, and v3
+adds low-rank `f64` factors. PLE overlays are in-memory edits and are omitted from checkpoint
+weight exports. The branch follows `--model`, not `--out`: a `.gguf` model calls
 `save_patched_gguf_cow`; a directory calls `save_patched_safetensors`.
 
 ```bash
@@ -132,7 +137,7 @@ rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json> --ou
 | Flag | Default | Validation / Behavior |
 |---|---|---|
 | `--model <src-dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory, or a single-file mixed-float `.gguf` (same `load_wsp_model` refusals as `auto-deloop`). Dir-out `apply-edits` on quantized/mixed HF checkpoints is refused fail-closed (`exit(2)`) with the `--save-checkpoint` refusal string (`replay_edits_json` itself supports read-only mixed HF header scanning). |
-| `--edits <edits.json>` | required | Replayable `schema_version: 2` edits file; parsed and validated before any model load. |
+| `--edits <edits.json>` | required | Replayable `schema_version: 2` or `3` edits file. The CLI parses and validates it before model load. |
 | `--out <dir\|file.gguf>` | required | Safetensors `--model`: patched directory (`check_patched_export_dirs` preflight; in-place / source-aliasing `out_dir` refused). `.gguf` `--model`: CoW output path (`save_patched_gguf_cow`; parent directory must exist; multi-shard base refused). `--copy-shards` applies only to the safetensors path. |
 | `--copy-shards` | off | Copy untouched shards instead of symlinking them (same as `--save-checkpoint --copy-shards`). |
 | `--low-mem` | off | Cap the Metal buffer pool at 256 MiB and flush before streaming export. |
@@ -184,3 +189,91 @@ Reads only `unique_edited` columns from safetensors and single quantised blocks 
 - **`rx_wsp_scale_expert_scalar(handle, layer, expert, scale)`:** multiplies one Gemma 4 `router.per_expert_scale[expert]` entry in-place (`scale == 1.0f` is a raw-bit no-op; uniform scaling across all experts is refused), recording pre-op raw `u32` bits in any open snapshot frame for bit-exact LIFO rollback and bumping the model KV-cache epoch (0 forward budget consumed).
 - **Safety invariants:** 1 active session per model (`RX_ERR_UNSUPPORTED` on second session or concurrent LoRA load/detach), strict lock hierarchy (`wsp_sessions -> WspSessionSlot -> ModelSlot::lock`), pre-dispatch forward budget enforcement (`rx_wsp_generate_greedy` costs 1 forward; `rx_wsp_locate_moe_expert_columns` costs 2 forwards), KV-cache epoch invalidation on every apply/rollback/free/non-empty `load_state`, and poison-safe auto-rollback of open `rx_wsp_snapshot` frames on `rx_wsp_session_free` (edits applied without an active `rx_wsp_snapshot` frame are retained).
 - **Python (`crates/capi/python/rustymetal`):** `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json() -> dict`, `seed_protected_direction(layer, target, dir_f64)`, `scale_expert_scalar(layer, expert, scale)`, `save_state(path)`, and `@classmethod WeightEditSession.load_state(model, path, max_forwards=25)`; `WspSession` is an alias for `WeightEditSession`. `rx_wsp_session_new` and `rx_wsp_session_load_state` run `check_wsp_supported` and, when `model.inkling2` is set, `detach_mapped_float_wsp_targets` before constructing or restoring the session, respectively.
+
+## 6. Covariance-backed edits and probes
+
+### Build a covariance cache
+
+```bash
+rustymetal wsp build-cov --model DIR --corpus TEXT --save-cov CACHE.cov \
+  [--target dense|moe|auto] [--layers SPEC] [--layer-chunk N] \
+  [--ctx 512] [--max-tokens N] [--cpu]
+```
+
+The default target is `auto` and the default layer selection covers all layers. Layer specs
+accept comma-separated layer numbers, half-open `a..b` ranges, and inclusive `a-b` ranges. The cache binds
+to the base model identity and records the corpus digest. The command prints the digest as
+`corpus_sha256` along with the effective layer chunk and token count. `--ctx`, `--max-tokens`,
+and `--layer-chunk` require positive integers. See the [covariance contract](FP_CONTRACT_WSP.md)
+for adaptive layer chunk limits and on-disk metadata.
+
+### Edit with a covariance cache
+
+For contrastive edits, add `--load-cov CACHE.cov` to `wsp edit --contrastive-spans FILE`
+to use the covariance with `--edit-kind project` on selected dense or MoE down-projection columns.
+For associative writes use `wsp edit --model DIR --kv-axioms FILE --load-cov CACHE.cov`.
+Each input mode takes its own JSONL file. `--kv-axioms` and `--contrastive-spans` are mutually
+exclusive.
+
+Covariance-backed solvers take `--null-lambda` (default `1.0`, finite and nonnegative),
+`--ridge-lambda` (default `0.01`, finite and positive), and `--prev-lambda` (default `1.0`,
+finite and nonnegative). `--dense-nullspace` opts into a full-width write. The default
+uses the selected columns.
+
+### Unlearn from labeled spans
+
+```bash
+rustymetal wsp unlearn --model DIR --forget-spans FILE --retain-spans FILE \
+  --load-cov CACHE.cov --cov-corpus-sha256 HEX [--session-state FILE] [--out DIR] [--cpu]
+```
+
+You can supply `--retain-corpus TEXT` to derive the digest instead. Reuse the `build-cov`
+settings as `--cov-ctx` (default `512`) and optional `--cov-max-tokens`. When both provenance
+inputs are supplied, both must match the cache. The forget and retain inputs use the
+[labeled-span formats in §2](#2-cli-rustymetal-wsp-edit).
+
+Specificity is always span-only. The parser accepts `--span-only` and `--span-only=true`
+and rejects the disabling forms. `--layer-range a..b` is half-open. Defaults are
+`--top-experts 8`, `--top-cols 64`, `--targets auto`, `--budget 25`, `--max-kl 0.08`,
+and `--out .`. `--target` aliases `--targets`, which accepts `routed-experts`, `moe`,
+`dense`, or `auto`. `--audit-layers [SPEC]` adds a depth audit for the forget spans, using
+the default probe window when SPEC is omitted.
+
+The command atomically writes `<out>/edits.json`. The report destination must be a regular
+file or a new path and must differ from the span files, cache, optional retain text and
+session-state file, including hard-link aliases. Symlink destinations are refused.
+Session state is saved after the report when an edit passes the guards.
+
+### Probe depth
+
+```bash
+rustymetal wsp probe-depth --model DIR --spans FILE \
+  [--layers SPEC] [--wsp-patch FILE] [--igd-warn 0.5] [--out FILE] [--cpu]
+```
+
+The probe scores next-token log probabilities over the negative span in each record and
+reports the mean difference from the final layer. A negative span needs a predecessor
+token. `--igd-warn` is a finite threshold in natural-log units. Output uses
+`rustymetal.wsp.probe_depth/1` JSON and goes to stdout when `--out` is omitted.
+
+### Implant associative writes
+
+```bash
+rustymetal wsp implant --model DIR --axioms FILE --load-cov CACHE.cov \
+  [--session-state FILE] [--out DIR] [--cpu]
+```
+
+`--axioms` and `edit --kv-axioms` share a JSONL format. Each object has nonempty `u32` arrays
+`prompt_tokens` and `target_prompt_tokens`, in-bounds `key_pos` and `target_pos` indices,
+and a physical `layer` index. Optional fields are `expert` (an integer or null) and
+`v_delta_f64_bits_hex` (an array of exact `f64` hex strings, with one element per hidden
+dimension when provided). The associative paths refuse Gemma 4 and Inkling 2.
+
+`implant` defaults to `--budget 25`, `--top-cols 64`, `--max-kl 0.08`, `--max-nll-drift 0.35`,
+and `--out .`. It writes `<out>/edits.json` and saves the optional session state after
+accepting edits. See the [WSP contract](FP_CONTRACT_WSP.md)
+for the Woodbury solve and routing guards.
+
+These commands share the WSP model loader. The `unlearn`, `probe-depth`, and `implant`
+parsers refuse `--ple` and `--offload`. Although `unlearn` parses `--ple-damp`, its damping
+path requires a Qwen4 PLE table and the shared loader currently refuses Qwen4.

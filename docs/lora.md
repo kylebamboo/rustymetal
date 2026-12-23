@@ -70,7 +70,7 @@ without it),
 `--train-lm-head`, `--modules-to-save LIST` (train decoder RMSNorms and/or untied dense `lm_head`
 full-rank with f32 master weights, [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_MODULES_TO_SAVE.md)),
 `--peft-experts` (write 2-D `mlp.experts.{0..E}.*` keys on MoE expert adapters),
-`--wsp-patch FILE` (apply a WSP `edits.json` v2 or `session.json` v1 overlay before LoRA on a
+`--wsp-patch FILE` (apply a WSP `edits.json` v2/v3 or `session.json` v1 overlay before LoRA on a
 supported safetensors base. Repeat the same overlay on resume. Refused with `--save-merged`.
 See [WSP CLI](CLI_WSP.md) and the [resume contract](FP_CONTRACT_LORA_RESUME.md)),
 `--save-merged DIR` and `--merged-dtype bf16|f16|f32` (merge and export a standalone Hugging Face
