@@ -50,7 +50,9 @@ pub(crate) const GATHER_QMV_MAX_ROWS: usize = 32;
 pub(crate) const FAST_GATHER_BUCKET_MIN_ROWS: usize = 32;
 
 /// Whether bucketed T1 MoE (`moe_bucket` + indirect dispatch) is worthwhile over direct
-/// per-row `(tok, topk_slot)` QMV dispatch.
+/// per-row `(tok, topk_slot)` QMV dispatch. Approved decode carve-out (`docs/fp-contract/moe.md`):
+/// batches with `rows < 32` (including `E * 4 < rows < 32`, e.g. `E = 2, rows = 16`) or sparse
+/// MTP (`rows <= 48 && rows * 4 < E`) stay on direct unbucketed QMV (`bucket_spec == None`).
 #[inline]
 pub(crate) const fn use_fast_bucketed_moe(rows: usize, e: usize) -> bool {
     rows >= FAST_GATHER_BUCKET_MIN_ROWS && (rows > 48 || rows.saturating_mul(4) >= e)
@@ -420,9 +422,11 @@ impl Array {
         Array::op(Prim::FastGatherGgufMatmul(w.format()), self.dtype(), shape, self.device(), ins)
     }
 
-    /// Tier T1 fast `swiglu(gather_gguf(gate), gather_gguf(up))`: sparse decode uses direct
-    /// `t1_moe_gguf_qmv_act`, `rows <= E*4` uses `t1_moe_gguf_bucket_qmv_act`, and prefill
-    /// (`rows > E*4`) uses `t1_moe_gguf_mm16_act` (`1x4` along `N`, sharing `bm = 16` `moe_bucket`).
+    /// Tier T1 fast `swiglu(gather_gguf(gate), gather_gguf(up))`: under the approved
+    /// `use_fast_bucketed_moe` decode carve-out (`rows < 32` or sparse MTP) uses direct
+    /// `t1_moe_gguf_qmv_act`; bucketed `rows <= E*4` (or `!simdgroup_f16_f32`) uses
+    /// `t1_moe_gguf_bucket_qmv_act`; bucketed `rows > E*4 && simdgroup_f16_f32` uses
+    /// `t1_moe_gguf_mm16_act` (`1x4` along `N`, sharing `bm = 16` `moe_bucket`).
     pub fn try_fast_gather_gguf_swiglu(&self, idx: &Array, gate: &GgufWeight, up: &GgufWeight) -> Result<Array> {
         let (gi, shape) = self.gguf_gather_inputs(idx, gate)?;
         let (ui, _) = self.gguf_gather_inputs(idx, up)?;

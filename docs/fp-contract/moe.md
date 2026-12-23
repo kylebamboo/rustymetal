@@ -138,3 +138,59 @@ output uses hardware conversion on both paths. Out-of-range expert IDs take the 
 quiet-NaN fill before the tile epilogue. GGUF items with `len < 4` use the separate K-streaming
 path.
 
+### Fast `mm16` and fused `mm16_act` prefill (T1-only)
+
+`moe_mm16_t1.metal` adds two `ExecMode::Fast`-only (`T1`) bucketed GGUF MoE prefill kernels
+(`BM = 16, BK = 32, NSG = 4`, `1 × 4` along `N`, `6,528 B` unioned static threadgroup memory =
+4 TGs/CU); `ExecMode::Exact` (`T2`) schedules and `0-ULP` semantics remain unchanged.
+
+- **Approved decode carve-out & schedule selection:** `use_fast_bucketed_moe(rows, E)`
+  (`rows >= 32 && (rows > 48 || rows * 4 >= E)`) intentionally keeps small decode and sparse MTP
+  batches (`rows < 32`, including `E * 4 < rows < 32` such as `E = 2, rows = 16`, and sparse
+  `rows <= 48 && rows * 4 < E`) on direct unbucketed QMV (`t1_moe_gguf_{q40,q4k,qmv}[_act]`) with
+  `bucket_spec == None`, avoiding bucket-sort and indirect-dispatch overhead. Under
+  `use_fast_bucketed_moe` (with `k > 0 && k % 32 == 0` and a T1-supported GGUF format):
+  - `Prim::FastGatherGgufAct` emits `bm = 16` (`gx = [ceil(N/8), ceil(K/8), ceil(N/32), ceil(K/64)]`)
+    and dispatches `t1_moe_gguf_mm16_act` iff `rows > E * 4 && simdgroup_f16_f32`, else
+    `t1_moe_gguf_bucket_qmv_act` (`rows <= E * 4` or `!simdgroup_f16_f32`).
+  - `Prim::FastGatherGgufMatmul` emits `bm = 16` for `rows <= E * 64` (sharing one `bm = 16`
+    `moe_bucket` with `FastGatherGgufAct`; dispatching `t1_moe_gguf_bucket_qmv` when
+    `rows <= E * 4 && k % 32 == 0`, else `t1_moe_gguf_mm16` under `simdgroup_f16_f32`), `bm = 32`
+    (`t1_moe_gguf_mm32`) for `E * 64 < rows <= E * 256`, and `bm = 64` (`t1_moe_gguf_mm64`) for
+    `rows > E * 256`. Without `simdgroup_f16_f32` and `rows > E * 4`, it falls back to T2
+    (`bm = 32 | 64`, never `16`).
+- **Rounding & activation boundary:**
+  - `t1_moe_gguf_mm16` (`BN = 64`): short buckets `len < 4` take the zero-barrier K-streaming
+    register-dot fast path (`f32` activation × `f32` dequantised weight across 16-element segments,
+    `simd_sum`, single `t1_from_f32<T>` store). Buckets `4 <= len <= 16` stage activations
+    (`As[16][40]`) and GGUF weights (`Bs[64][40]` via `T1DeqDispatch<F, 64, 32, 128, 40>`) in `half`,
+    accumulate `simdgroup_half8x8` products in `simdgroup_float8x8` (`f32`) across ascending
+    `BK = 32` slices, stage the `16 × 64` `f32` sums in `Cs[16][68]`, and narrow once on the
+    `vec<T, 4>` (`N % 4 == 0`) or scalar `t1_from_f32<T>` store (hardware conversion for `BF16`).
+  - `t1_moe_gguf_mm16_act` (`BN = 32` gate+up): executes the `BM = 16` MMA loop for all
+    `1 <= len <= 16`, staging activations in `half` (`As[16][40]`) and gate/up weights in `half`
+    (`Bs[0..32]` / `Bs[32..64]` via `T1DeqTile<F, 32u>`), accumulating unrounded `f32` `gate` and
+    `up` sums across ascending `BK = 32` slices into `Cs_g[16][36]` and `Cs_u[16][36]`. Unlike the
+    prior unfused prefill path (which narrowed `gate` and `up` to `T` before a separate T2
+    activation dispatch), `mm16_act` applies fast SwiGLU
+    (`aux == 0`: `(g < -80.0f) ? 0.0f : g / (1.0f + fast::exp(-g))`) or fast GeGLU
+    (`aux != 0`: `0.5f * g * (1.0f + fast::tanh(clamp(0.7978845608028654f * (g + 0.044715f * g^3), -15.0f, 15.0f)))`)
+    directly to the unrounded `f32` `gate` sum, multiplies by the unrounded `f32` `up` sum, and
+    narrows once on the `vec<T, 4>` (`N % 4 == 0`) or scalar `t1_from_f32<T>` store.
+  - Gemma 4 `down_exps_scale` continues to be applied in `f32` after the gathered `down` projection
+    (`gemma4/batch_decode.rs`), preserving its existing rounding boundary.
+- **Special values & canonical OOB qNaN:** Out-of-range expert IDs (`e >= P.e`) execute
+  `t1_moe_fill_nan` before any expert weight load, writing canonical quiet NaN (`0x7fc00000` F32,
+  `0x7e00` F16, `0x7fc0` BF16). On valid experts (`e < P.e`): signed-zero inputs produce finite
+  zero; `f32` subnormal inputs underflow to `0.0h` when staged into `half` (yielding finite `0.0`
+  on `mm16` `len >= 4` and `mm16_act`, while `mm16` `len < 4` stays in `f32`); `NaN` inputs
+  propagate `NaN` across both kernels (the `g < -80.0f` SwiGLU guard evaluates `false` on `NaN`,
+  so `NaN` is never silenced); `±Inf` inputs propagate non-finite values on `mm16` and on `mm16_act`
+  except that an `-Inf` SwiGLU gate with finite `up` maps through `g < -80.0f` to `0.0`.
+- **Scope of same-schedule bit assertions:** Bit-exact (`to_bits()`) checks for `mm16` / `mm16_act`
+  apply strictly within the same T1 schedule on the same GPU (repeat determinism, split `[E, 2I, K]`
+  view vs separate weights, and fixed-hardware golden hashes in `tests/q4k_fast_golden.rs`, where
+  each `rows40` hash covers the combined `mm16 + mm16_act` schedule). Cross-tier checks (`T1 Fast`
+  vs `T2 Exact`) are tolerance-bounded (`tests/fast_t1_moe_mm16_act.rs`).
+
+

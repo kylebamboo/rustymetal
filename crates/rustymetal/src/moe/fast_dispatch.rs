@@ -322,9 +322,31 @@ fn resolve_bucket<'a>(
     Ok((sc, ind_off, gx, max_items, built))
 }
 
-/// Encode `Prim::FastGatherGgufAct { fmt, is_geglu }` using indirect-dispatched `t1_moe_gguf_mm16_act`
-/// (`rows > E * 4 && simdgroup_f16_f32`), `t1_moe_gguf_bucket_qmv_act` (bucketed sparse), or
-/// unbucketed `t1_moe_gguf_qmv_act` (`rows < 32`).
+/// Deterministic schedule selector for `Prim::FastGatherGgufAct` (`docs/fp-contract/moe.md`).
+/// Carves out `!use_fast_bucketed_moe(rows, e)` (`rows < 32`, including `E * 4 < rows < 32`, or
+/// sparse MTP `rows <= 48 && rows * 4 < E`) to direct unbucketed QMV; bucketed runs dispatch
+/// `t1_moe_gguf_mm16_act` iff `rows > E * 4 && has_simdgroup_f16`, else `t1_moe_gguf_bucket_qmv_act`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FastActSchedule {
+    DirectQmv,
+    BucketQmv,
+    Mm16Act,
+}
+
+#[inline]
+pub(crate) const fn fast_act_schedule(rows: usize, e: usize, has_simdgroup_f16: bool) -> FastActSchedule {
+    if !super::use_fast_bucketed_moe(rows, e) {
+        FastActSchedule::DirectQmv
+    } else if rows > e.saturating_mul(super::FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT) && has_simdgroup_f16 {
+        FastActSchedule::Mm16Act
+    } else {
+        FastActSchedule::BucketQmv
+    }
+}
+
+/// Encode `Prim::FastGatherGgufAct { fmt, is_geglu }` per [`fast_act_schedule`]:
+/// `Mm16Act` (`t1_moe_gguf_mm16_act`), `BucketQmv` (`t1_moe_gguf_bucket_qmv_act`), or
+/// `DirectQmv` (unbucketed `t1_moe_gguf_{q40,q4k,qmv}_act`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_encode_act(
     ctx: &kernels::Context,
@@ -346,21 +368,19 @@ pub(super) fn try_encode_act(
         return Ok(None);
     }
     p.aux = u32::from(is_geglu);
-    if super::use_fast_bucketed_moe(rows, e) {
-        let (sc, ind_off, gx, max_items, built) = resolve_bucket(
-            ctx,
-            enc,
-            &ins[1],
-            bucket,
-            p,
-            rows,
-            e,
-            MatmulParams::T1_MOE_MM16_BM,
-            "gather_gguf_act",
-        )?;
-        if rows > e.saturating_mul(super::FAST_GATHER_BUCKET_QMV_MAX_PER_EXPERT)
-            && ctx.caps.simdgroup_f16_f32
-        {
+    match fast_act_schedule(rows, e, ctx.caps.simdgroup_f16_f32) {
+        FastActSchedule::Mm16Act => {
+            let (sc, ind_off, gx, max_items, built) = resolve_bucket(
+                ctx,
+                enc,
+                &ins[1],
+                bucket,
+                p,
+                rows,
+                e,
+                MatmulParams::T1_MOE_MM16_BM,
+                "gather_gguf_act",
+            )?;
             let kname = format!("t1_moe_gguf_mm16_act_{}_{}", fmt.name(), dt.name());
             enc.set_pipeline(&*ctx.pipeline(&kname)?);
             enc.set_buffer(0, ins[0].buffer(), 0);
@@ -381,19 +401,33 @@ pub(super) fn try_encode_act(
             );
             return Ok(Some(built + 1));
         }
-        let kname = format!("t1_moe_gguf_bucket_qmv_act_{}_{}", fmt.name(), dt.name());
-        enc.set_pipeline(&*ctx.pipeline(&kname)?);
-        enc.set_buffer(0, ins[0].buffer(), 0);
-        for (slot, j) in [(1, 2), (2, 3), (3, 4), (4, 5)] {
-            enc.set_buffer(slot, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+        FastActSchedule::BucketQmv => {
+            let (sc, ind_off, gx, max_items, built) = resolve_bucket(
+                ctx,
+                enc,
+                &ins[1],
+                bucket,
+                p,
+                rows,
+                e,
+                MatmulParams::T1_MOE_MM16_BM,
+                "gather_gguf_act",
+            )?;
+            let kname = format!("t1_moe_gguf_bucket_qmv_act_{}_{}", fmt.name(), dt.name());
+            enc.set_pipeline(&*ctx.pipeline(&kname)?);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            for (slot, j) in [(1, 2), (2, 3), (3, 4), (4, 5)] {
+                enc.set_buffer(slot, ins[j].buffer(), inputs[j].offset() * inputs[j].dtype().size());
+            }
+            enc.set_buffer(5, out.buffer(), 0);
+            enc.set_bytes(6, &p.to_bytes());
+            enc.set_buffer(7, sc.buffer(), 0);
+            enc.set_buffer(8, ins[0].buffer(), 0);
+            enc.set_buffer(9, ins[0].buffer(), 0);
+            dispatch_bucketed(enc, sc, ind_off, gx, n.div_ceil(8), max_items, 128);
+            return Ok(Some(built + 1));
         }
-        enc.set_buffer(5, out.buffer(), 0);
-        enc.set_bytes(6, &p.to_bytes());
-        enc.set_buffer(7, sc.buffer(), 0);
-        enc.set_buffer(8, ins[0].buffer(), 0);
-        enc.set_buffer(9, ins[0].buffer(), 0);
-        dispatch_bucketed(enc, sc, ind_off, gx, n.div_ceil(8), max_items, 128);
-        return Ok(Some(built + 1));
+        FastActSchedule::DirectQmv => {}
     }
     let g_off_bytes = inputs[2].offset() * inputs[2].dtype().size();
     let u_off_bytes = inputs[4].offset() * inputs[4].dtype().size();

@@ -199,3 +199,78 @@ fn t1_moe_gguf_mm_tile_selection_matches_rows_per_expert_threshold() -> Result<(
     }
     Ok(())
 }
+
+/// Locks the approved `use_fast_bucketed_moe` (`rows >= 32`) decode carve-out and all four
+/// `FastGatherGgufAct` dispatch regimes (`docs/fp-contract/moe.md`):
+/// (a) bucketed `rows <= E * 4` -> `BucketQmv`,
+/// (b) `E * 4 < rows < 32` (and `rows <= E * 4 < 32` / sparse MTP) -> `DirectQmv` (`bucket_spec == None`),
+/// (c) bucketed `rows >= 32 && rows > E * 4 && simdgroup_f16_f32` -> `Mm16Act`,
+/// (d) `!simdgroup_f16_f32` no-cap fallback -> `BucketQmv` (never `Mm16Act`).
+#[test]
+fn fast_gather_gguf_act_decode_carveout_and_cap_boundaries() -> Result<()> {
+    use super::fast_dispatch::{FastActSchedule, fast_act_schedule};
+
+    let (n, k) = (64usize, 96usize);
+    let cases: &[(usize, usize, bool, FastActSchedule, bool)] = &[
+        // (e, rows, has_simdgroup_f16, want_sched, want_bucket)
+        // (a) rows <= E * 4 with rows >= 32 -> BucketQmv (independent of cap)
+        (8, 32, true, FastActSchedule::BucketQmv, true),
+        (8, 32, false, FastActSchedule::BucketQmv, true),
+        (16, 64, true, FastActSchedule::BucketQmv, true),
+        // (b) Approved decode carve-out: E * 4 < rows < 32 stays DirectQmv with bucket_spec == None
+        (2, 8, true, FastActSchedule::DirectQmv, false),   // rows == E * 4 < 32
+        (2, 9, true, FastActSchedule::DirectQmv, false),   // E * 4 + 1 < 32
+        (2, 16, true, FastActSchedule::DirectQmv, false),  // E = 2, rows = 16 > E * 4, < 32
+        (2, 16, false, FastActSchedule::DirectQmv, false), // no-cap control
+        (2, 31, true, FastActSchedule::DirectQmv, false),  // boundary just below 32
+        (256, 32, true, FastActSchedule::DirectQmv, false), // sparse MTP: rows <= 48 && rows * 4 < E
+        // (c) rows >= 32 && rows > E * 4 with simdgroup_f16_f32 -> Mm16Act
+        (2, 32, true, FastActSchedule::Mm16Act, true),
+        (8, 33, true, FastActSchedule::Mm16Act, true),     // E * 4 + 1 >= 32
+        (32, 256, true, FastActSchedule::Mm16Act, true),
+        // (d) !simdgroup_f16_f32 no-cap fallback on bucketed rows > E * 4 -> BucketQmv
+        (2, 32, false, FastActSchedule::BucketQmv, true),
+        (8, 33, false, FastActSchedule::BucketQmv, true),
+        (32, 256, false, FastActSchedule::BucketQmv, true),
+    ];
+
+    for &(e, rows, cap, want_sched, want_bucket) in cases {
+        assert_eq!(
+            fast_act_schedule(rows, e, cap),
+            want_sched,
+            "E={e} rows={rows} cap={cap}"
+        );
+        let x = Array::from_slice(&vec![0.0f32; rows * k], &[rows, 1, k], Device::Cpu)?;
+        let idx = Array::from_indices(&vec![0u32; rows], &[rows, 1], Device::Cpu)?;
+        let raw = vec![0u8; e * n * (k / GgufFormat::Q4_0.block_elems()) * GgufFormat::Q4_0.block_bytes()];
+        let w = GgufWeight::from_blocks(&raw, GgufFormat::Q4_0, &[e, n, k], Device::Cpu)?;
+        for (is_geglu, act) in [
+            (false, x.try_fast_gather_gguf_swiglu(&idx, &w, &w)?),
+            (true, x.try_gather_gguf_geglu(&idx, &w, &w, crate::MatmulImpl::Fast)?),
+        ] {
+            let Some((prim, inputs)) = act.pending() else {
+                return Err(Error::Internal("expected pending FastGatherGgufAct".into()));
+            };
+            assert_eq!(prim, Prim::FastGatherGgufAct { fmt: GgufFormat::Q4_0, is_geglu });
+            let spec = bucket_spec(prim, &act, &inputs, cap)?;
+            assert_eq!(
+                spec.is_some(),
+                want_bucket,
+                "E={e} rows={rows} cap={cap} geglu={is_geglu}"
+            );
+            if let Some(s) = spec {
+                assert_eq!(s.bm, MatmulParams::T1_MOE_MM16_BM);
+                assert_eq!(
+                    s.gx,
+                    [
+                        n.div_ceil(8) as u32,
+                        k.div_ceil(8) as u32,
+                        n.div_ceil(32) as u32,
+                        k.div_ceil(64) as u32,
+                    ]
+                );
+            }
+        }
+    }
+    Ok(())
+}
