@@ -60,7 +60,7 @@ pub(super) fn random_hex_16() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn resolve_path_no_create(path: &Path) -> Result<PathBuf> {
+pub(in crate::wsp::edit_bundle) fn resolve_path_no_create(path: &Path) -> Result<PathBuf> {
     enum Step {
         Cur,
         Parent,
@@ -199,6 +199,63 @@ pub(in crate::wsp::edit_bundle) fn read_config_num_layers(src_dir: &Path) -> Opt
     usize::try_from(n).ok()
 }
 
+pub(in crate::wsp::edit_bundle) fn read_config_weight_block_size(
+    src_dir: &Path,
+) -> Result<Option<(usize, usize)>> {
+    let p = src_dir.join("config.json");
+    let raw = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(format!("{}: {e}", p.display()))),
+    };
+    let j = json::parse(&raw).map_err(|e| Error::Format(format!("{}: {e}", p.display())))?;
+    let qcfg = j
+        .get("text_config")
+        .and_then(|tc| tc.get("quantization_config").or_else(|| tc.get("quantization")))
+        .or_else(|| j.get("quantization_config"))
+        .or_else(|| j.get("quantization"));
+    let Some(wbs) = qcfg.and_then(|q| q.get("weight_block_size")) else {
+        return Ok(None);
+    };
+    if wbs.is_null() {
+        return Ok(None);
+    }
+    let arr = wbs.as_array().ok_or_else(|| {
+        Error::Format(format!(
+            "{}: quantization_config.weight_block_size must be a 2-element positive integer array",
+            p.display()
+        ))
+    })?;
+    if arr.len() != 2 {
+        return Err(Error::Format(format!(
+            "{}: quantization_config.weight_block_size must have 2 elements, got {}",
+            p.display(),
+            arr.len()
+        )));
+    }
+    let bm = arr[0]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            Error::Format(format!(
+                "{}: quantization_config.weight_block_size[0] must be a positive integer",
+                p.display()
+            ))
+        })?;
+    let bn = arr[1]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            Error::Format(format!(
+                "{}: quantization_config.weight_block_size[1] must be a positive integer",
+                p.display()
+            ))
+        })?;
+    Ok(Some((bm, bn)))
+}
+
 pub(in crate::wsp::edit_bundle) fn detect_loop_layers_from_config(src_dir: &Path) -> Option<Range<usize>> {
     let raw = std::fs::read_to_string(src_dir.join("config.json")).ok()?;
     let j = json::parse(&raw).ok()?;
@@ -255,13 +312,17 @@ fn stream_copy_staged(
     tmp_path: &Path,
     guard: &mut StagedGuard,
     copy_buf: &mut [u8],
-) -> Result<PathBuf> {
-    let dst_file = OpenOptions::new()
+) -> Result<Option<PathBuf>> {
+    let dst_file = match OpenOptions::new()
         .write(true)
         .create_new(true)
         .custom_flags(O_NOFOLLOW)
         .open(tmp_path)
-        .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
+    {
+        Ok(f) => f,
+        Err(ioe) if ioe.kind() == ErrorKind::AlreadyExists => return Ok(None),
+        Err(ioe) => return Err(Error::Io(format!("{}: {ioe}", tmp_path.display()))),
+    };
     guard.push(tmp_path.to_path_buf());
     let mut reader = File::open(canon_src_file)
         .map_err(|ioe| Error::Io(format!("{}: {ioe}", canon_src_file.display())))?;
@@ -284,7 +345,7 @@ fn stream_copy_staged(
         .get_ref()
         .sync_all()
         .map_err(|ioe| Error::Io(format!("{}: {ioe}", tmp_path.display())))?;
-    Ok(tmp_path.to_path_buf())
+    Ok(Some(tmp_path.to_path_buf()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -315,11 +376,10 @@ pub(super) fn stage_cow_or_copy(
         let fname = format!(".rxwsp-eb-{rand}-{pid}-{seq}.tmp");
         let tmp_path = canon_out_dir.join(&fname);
         if force_copy {
-            match stream_copy_staged(canon_src_file, &tmp_path, guard, copy_buf) {
-                Ok(p) => return Ok(p),
-                Err(Error::Io(msg)) if msg.contains("File exists") => continue,
-                Err(e) => return Err(e),
+            if let Some(p) = stream_copy_staged(canon_src_file, &tmp_path, guard, copy_buf)? {
+                return Ok(p);
             }
+            continue;
         }
         let c_fname = CString::new(fname.as_bytes())
             .map_err(|e| Error::InvalidArgument(format!("invalid tmp name: {e}")))?;
@@ -350,7 +410,10 @@ pub(super) fn stage_cow_or_copy(
                     Some(1 | 13 | 18 | 22) | Some(ERRNO_ENOTSUP) | Some(ERRNO_ENOSYS)
                 ) =>
             {
-                return stream_copy_staged(canon_src_file, &tmp_path, guard, copy_buf);
+                if let Some(p) = stream_copy_staged(canon_src_file, &tmp_path, guard, copy_buf)? {
+                    return Ok(p);
+                }
+                continue;
             }
             Err(e) => return Err(Error::Io(format!("{}: {e}", tmp_path.display()))),
         }

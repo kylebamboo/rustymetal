@@ -34,7 +34,6 @@ use crate::safetensors::{
 };
 use crate::{Error, Result};
 use reference::fp::{bf16_to_f32, f32_to_bf16};
-use reference::mxfp8::normalize_factor_to_dim_by_r;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
@@ -240,9 +239,42 @@ fn decode_factor_f64(key: &str, dtype: &str, raw: &[u8]) -> Result<Vec<f64>> {
     }
 }
 
+fn transpose_r_by_dim(vals: &[f64], rank: usize, dim: usize) -> Vec<f64> {
+    let mut out = vec![0.0_f64; dim * rank];
+    for a in 0..rank {
+        let src_row = &vals[a * dim..(a + 1) * dim];
+        for d in 0..dim {
+            out[d * rank + a] = src_row[d];
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FactorLayoutHint {
+    DimByR,
+    RByDim,
+}
+
+fn parse_factor_layout_hint(metadata: &[(String, String)]) -> Result<Option<FactorLayoutHint>> {
+    for (k, v) in metadata {
+        if k == "factor_layout" {
+            return match v.as_str() {
+                "dim_by_r" => Ok(Some(FactorLayoutHint::DimByR)),
+                "r_by_dim" => Ok(Some(FactorLayoutHint::RByDim)),
+                other => Err(Error::Format(format!(
+                    "edit bundle: invalid __metadata__.factor_layout {other:?} (expected \"dim_by_r\" or \"r_by_dim\")"
+                ))),
+            };
+        }
+    }
+    Ok(None)
+}
+
 /// Parse and strictly validate an `edit.safetensors` bundle using unmapped file I/O (zero GPU init).
 pub fn parse_edit_bundle_safetensors(path: &Path) -> Result<EditBundle> {
     let (data_start, tensors, metadata) = parse_header_from_file(path)?;
+    let layout_hint = parse_factor_layout_hint(&metadata)?;
     type RawFactor = (Vec<usize>, Vec<f64>);
     let mut pairs: BTreeMap<(usize, EditModule), (Option<RawFactor>, Option<RawFactor>)> =
         BTreeMap::new();
@@ -284,35 +316,80 @@ pub fn parse_edit_bundle_safetensors(path: &Path) -> Result<EditBundle> {
             Error::Format(format!("edit bundle: unpaired {prefix}.P missing matching {prefix}.Q"))
         })?;
 
-        let (out_features, in_features, rank, p_f64, q_f64) = if p_shape[1] == q_shape[1] {
-            let r = p_shape[1];
-            if r == 0 || r > MAX_LOW_RANK {
-                return Err(Error::Format(format!(
-                    "edit bundle: {prefix} rank {r} must be in 1..={MAX_LOW_RANK}"
-                )));
+        let axis1_match = p_shape[1] == q_shape[1];
+        let axis0_match = p_shape[0] == q_shape[0];
+        let axis1_valid = axis1_match && (1..=MAX_LOW_RANK).contains(&p_shape[1]);
+        let axis0_valid = axis0_match && (1..=MAX_LOW_RANK).contains(&p_shape[0]);
+
+        let use_transposed = match layout_hint {
+            Some(FactorLayoutHint::DimByR) => {
+                if !axis1_match {
+                    return Err(Error::Format(format!(
+                        "edit bundle: {prefix} P shape {p_shape:?} and Q shape {q_shape:?} do not share rank under factor_layout=\"dim_by_r\""
+                    )));
+                }
+                if !axis1_valid {
+                    return Err(Error::Format(format!(
+                        "edit bundle: {prefix} rank {} must be in 1..={MAX_LOW_RANK}",
+                        p_shape[1]
+                    )));
+                }
+                false
             }
-            (p_shape[0], q_shape[0], r, p_raw, q_raw)
-        } else if p_shape[0] == q_shape[0] {
-            let r = p_shape[0];
-            if r == 0 || r > MAX_LOW_RANK {
-                return Err(Error::Format(format!(
-                    "edit bundle: {prefix} rank {r} must be in 1..={MAX_LOW_RANK}"
-                )));
+            Some(FactorLayoutHint::RByDim) => {
+                if !axis0_match {
+                    return Err(Error::Format(format!(
+                        "edit bundle: {prefix} P shape {p_shape:?} and Q shape {q_shape:?} do not share rank under factor_layout=\"r_by_dim\""
+                    )));
+                }
+                if !axis0_valid {
+                    return Err(Error::Format(format!(
+                        "edit bundle: {prefix} rank {} must be in 1..={MAX_LOW_RANK}",
+                        p_shape[0]
+                    )));
+                }
+                true
             }
-            let (p_norm, rp) = normalize_factor_to_dim_by_r(&p_raw, &p_shape, p_shape[1])
-                .map_err(|e| Error::Format(format!("edit bundle: {prefix}.P: {e}")))?;
-            let (q_norm, rq) = normalize_factor_to_dim_by_r(&q_raw, &q_shape, q_shape[1])
-                .map_err(|e| Error::Format(format!("edit bundle: {prefix}.Q: {e}")))?;
-            if rp != rq {
-                return Err(Error::Format(format!(
-                    "edit bundle: {prefix} P/Q rank mismatch ({rp} vs {rq})"
-                )));
-            }
-            (p_shape[1], q_shape[1], r, p_norm, q_norm)
+            None => match (axis1_valid, axis0_valid) {
+                (true, false) => false,
+                (false, true) => true,
+                (true, true) => {
+                    if p_shape[0] > p_shape[1] {
+                        false
+                    } else if p_shape[0] < p_shape[1] {
+                        true
+                    } else {
+                        return Err(Error::Format(format!(
+                            "edit bundle: {prefix} ambiguous square factor shape {p_shape:?} with dim <= {MAX_LOW_RANK}; set __metadata__.factor_layout to \"dim_by_r\" or \"r_by_dim\""
+                        )));
+                    }
+                }
+                (false, false) => {
+                    if axis1_match || axis0_match {
+                        let bad_r = match (axis1_match, axis0_match) {
+                            (true, true) => p_shape[1].min(p_shape[0]),
+                            (true, false) => p_shape[1],
+                            (false, true) => p_shape[0],
+                            (false, false) => unreachable!(),
+                        };
+                        return Err(Error::Format(format!(
+                            "edit bundle: {prefix} rank {bad_r} must be in 1..={MAX_LOW_RANK}"
+                        )));
+                    }
+                    return Err(Error::Format(format!(
+                        "edit bundle: {prefix} P shape {p_shape:?} and Q shape {q_shape:?} do not share rank"
+                    )));
+                }
+            },
+        };
+
+        let (out_features, in_features, rank, p_f64, q_f64) = if !use_transposed {
+            (p_shape[0], q_shape[0], p_shape[1], p_raw, q_raw)
         } else {
-            return Err(Error::Format(format!(
-                "edit bundle: {prefix} P shape {p_shape:?} and Q shape {q_shape:?} do not share rank"
-            )));
+            let r = p_shape[0];
+            let p_norm = transpose_r_by_dim(&p_raw, r, p_shape[1]);
+            let q_norm = transpose_r_by_dim(&q_raw, r, q_shape[1]);
+            (p_shape[1], q_shape[1], r, p_norm, q_norm)
         };
 
         entries.push(EditBundleEntry {
@@ -346,6 +423,16 @@ pub fn save_edit_bundle_safetensors_with_dtype(
     entries: &[EditBundleEntry],
     dtype: ExportDtype,
     metadata: &[(&str, &str)],
+) -> Result<()> {
+    save_edit_bundle_safetensors_with_dtype_and_inputs(path, entries, dtype, metadata, &[])
+}
+
+pub(in crate::wsp::edit_bundle) fn save_edit_bundle_safetensors_with_dtype_and_inputs(
+    path: &Path,
+    entries: &[EditBundleEntry],
+    dtype: ExportDtype,
+    metadata: &[(&str, &str)],
+    active_inputs: &[&Path],
 ) -> Result<()> {
     if entries.is_empty() {
         return Err(Error::InvalidArgument("save_edit_bundle_safetensors: entries must be non-empty".into()));
@@ -421,7 +508,7 @@ pub fn save_edit_bundle_safetensors_with_dtype(
         .map(|(name, shape, bytes)| (name.as_str(), st_dtype, shape.as_slice(), bytes.as_slice()))
         .collect();
     let encoded = encode_raw_safetensors(&refs, metadata)?;
-    write_atomic_file(path, "edit-bundle", &encoded, &[])
+    write_atomic_file(path, "edit-bundle", &encoded, active_inputs)
 }
 
 impl WeightEditSession {
@@ -445,7 +532,10 @@ impl WeightEditSession {
                 "apply_edit_bundle: edit bundle contains no entries".into(),
             ));
         }
-        let num_layers = model.layers.len();
+        let num_layers = model
+            .inkling2
+            .as_ref()
+            .map_or(model.layers.len(), |ink| ink.layers.len());
         self.snapshot();
         let mut applied = 0usize;
         let res: Result<()> = (|| {
@@ -494,8 +584,17 @@ impl WeightEditSession {
             Ok(())
         })();
         if let Err(e) = res {
-            let _ = self.rollback(model);
-            return Err(e);
+            return match self.rollback(model) {
+                Ok(_) => Err(e),
+                Err(rb_err) => {
+                    model.wsp_mutated = true;
+                    model.wsp_patch_digest = None;
+                    model.wsp_edit_epoch = model.wsp_edit_epoch.wrapping_add(1);
+                    Err(Error::Internal(format!(
+                        "apply_edit_bundle failed ({e}); rollback also failed ({rb_err}); model weights may be partially mutated"
+                    )))
+                }
+            };
         }
         self.commit();
         Ok(applied)

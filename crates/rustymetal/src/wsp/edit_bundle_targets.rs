@@ -264,6 +264,7 @@ pub fn check_safe_edit_target(name: &str, allow_unsafe_override: bool) -> Result
 pub(in crate::wsp::edit_bundle) fn candidate_weight_names(layer: usize, module: EditModule) -> Vec<String> {
     let prefixes = [
         format!("model.language_model.layers.{layer}"),
+        format!("model.llm.layers.{layer}"),
         format!("model.layers.{layer}"),
     ];
     let suffixes: &[&str] = match module {

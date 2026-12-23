@@ -77,7 +77,7 @@ alternative `--kv-axioms` input.
 | `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed recorded in `edits.json`; writes `<out>/edits.json` (v3 when the ordered log contains a low-rank or PLE overlay op, v2 otherwise). |
 | `--save-checkpoint <dir>` | none | Export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, streaming, stamping `__metadata__["rustymetal.wsp_patch_sha256"]` on modified shards for nonempty edit logs); prints `<edits.json path>` then `checkpoint: <dir>`. Refused fail-closed (`exit(2)`) on quantized/mixed HF checkpoints. |
 | `--session-state <path>` | none | Persistent `session.json` (`schema_version: 1`) carrying header-only `W0Identity`, 16-char hex `f64` MGS bases and `collinearity_floor`, and ordered `ops[]`. Resumes if present (verifying `W0Identity`, replaying `ops[]`, restoring bases 0-ULP without re-MGS); writes state atomically after guard acceptance and successful report and checkpoint/GGUF output, with zero open snapshots. Guard rejection or export failure leaves the prior state file intact. Mutually exclusive with `--wsp-patch` (`--wsp-patch cannot combine with --session-state`, `exit(2)`). Requires a dense float or Inkling 2 HF safetensors `--model` directory. |
-| `--wsp-patch <path>` | none | Read-only in-memory WSP overlay (`edits.json` v2/v3 or `session.json` v1) replayed onto `W0` after `LlamaModel::load` (zero shard clones; installs no MGS basis; replays `session.json` with its saved `collinearity_floor`). Mutually exclusive with `--session-state` (`exit(2)`) and cannot be combined with `--save-checkpoint` or `--save-gguf` (`--wsp-patch cannot be combined with --save-checkpoint or --save-gguf; use --session-state for cumulative export`, `exit(2)`). Requires dense float `F32`/`F16`/`BF16` safetensors or Inkling 2 HF safetensors (`--wsp-patch requires dense float F32/F16/BF16 safetensors (GGUF/quantized unsupported)`, `exit(2)`). Also supported on `rustymetal generate`, `rustymetal serve` (plus `"wsp_patch"` in `--models-config`, folding `;wsp=<64-hex>` into KV-cache fingerprints pre-`DiskPromptCache::open`), and `rustymetal lora-train` (refusing `--save-merged` with `--wsp-patch cannot be combined with --save-merged yet; export patched base via rustymetal wsp apply-edits first`, `exit(2)`). |
+| `--wsp-patch <path>` | none | Read-only in-memory WSP overlay (`edits.json` v2/v3, `session.json` v1, or `edit.safetensors` low-rank spine bundle) replayed onto `W0` after `LlamaModel::load` (zero shard clones; installs no MGS basis; replays `session.json` with its saved `collinearity_floor`). Mutually exclusive with `--session-state` (`exit(2)`) and cannot be combined with `--save-checkpoint` or `--save-gguf` (`--wsp-patch cannot be combined with --save-checkpoint or --save-gguf; use --session-state for cumulative export`, `exit(2)`). Requires dense float `F32`/`F16`/`BF16` safetensors or Inkling 2 HF safetensors (`--wsp-patch requires dense float F32/F16/BF16 safetensors (GGUF/quantized unsupported)`, `exit(2)`). Also supported on `rustymetal generate`, `rustymetal serve` (plus `"wsp_patch"` in `--models-config`, folding `;wsp=<64-hex>` into KV-cache fingerprints pre-`DiskPromptCache::open`), and `rustymetal lora-train` (refusing `--save-merged` with `--wsp-patch cannot be combined with --save-merged yet; export patched base via rustymetal wsp apply-edits first`, `exit(2)`). |
 | `--save-gguf <file>` | none | Same mutual exclusion and `.gguf` `--model` requirement as `auto-deloop`. |
 | `--copy-shards` | off | Stream-copy untouched shards into `--save-checkpoint` instead of symlinking them. |
 | `--low-mem` | off | Cap the idle Metal buffer pool at `256 MiB` before model load. |
@@ -122,26 +122,68 @@ The parser (`wsp::miner::parse_contrastive_spans_jsonl`) names the flag, path, a
 `{lp}.mlp.experts.w2_weight` for Inkling 2 via `TargetKey::hf_tensor_name_for`) and the nested
 `session` report — so `rustymetal wsp apply-edits` replays it bit-exactly.
 
-## 3. CLI `rustymetal wsp apply-edits`
+## 3. CLI `rustymetal wsp apply-edits` & `rustymetal wsp export`
 
-Replay `edits.json` schema v2 or v3 onto a supported checkpoint and export a patched
-safetensors directory or APFS CoW `.gguf`. Schema v2 operands keep exact `f32` bits, and v3
-adds low-rank `f64` factors. PLE overlays are in-memory edits and are omitted from checkpoint
-weight exports. The branch follows `--model`, not `--out`: a `.gguf` model calls
-`save_patched_gguf_cow`; a directory calls `save_patched_safetensors`.
+### `rustymetal wsp apply-edits`
+
+Unified checkpoint patcher auto-detecting `--model` (HF safetensors directory vs `.gguf`) and
+`--edits` (`edits.json` v2/v3, `session_state.json` v1, or `edit.safetensors` low-rank bundle):
+
+- **`edit.safetensors` onto an HF safetensors directory (zero GPU init):** Streams one modified
+  spine tensor at a time across `MXFP8` (`F8_E4M3` + `F8_E8M0`/`U8`), `FP8 + F32/BF16` block
+  scales (requiring explicit `quantization_config.weight_block_size` for 2-D tile grids), and
+  native `BF16`/`F16`/`F32` spines via APFS CoW `clone_file_exclusive` (or `--copy-shards`),
+  writing `wsp_patch_report.json` (`wsp_patch_digest` + per-tensor `Mxfp8FeedbackAudit`) and
+  `patch_manifest.json` when `--dirty-shards-only` is set.
+- **`edits.json` (v2/v3) or `session_state.json` (v1):** Replays ordered `ops[]` deterministically
+  onto dense/mixed-float checkpoints (`save_patched_safetensors_with_metadata` or
+  `save_patched_gguf_cow`). `session_state.json` onto `.gguf` fails closed before model load, and
+  bundle-only flags (`--dirty-shards-only`, `--scale`, `--loop-scale`, `--coda-scale`,
+  `--mtp-scale`, `--loop-layers`, `--no-mtp`, `--feedback-rounds`, `--max-scale-bump`) exit `2`
+  on JSON `--edits`.
 
 ```bash
-rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json> --out <dir|file.gguf> [--copy-shards] [--low-mem] [--cpu]
+rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json|session_state.json|edit.safetensors> \
+  --out <dir|file.gguf> [--scale <f>] [--loop-scale <f>] [--coda-scale <f>] [--mtp-scale <f>] \
+  [--loop-layers <START..END>] [--feedback-rounds <1..=16>] [--max-scale-bump <u8>] \
+  [--no-mtp] [--dirty-shards-only] [--copy-shards] [--low-mem] [--cpu]
 ```
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--model <src-dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory, or a single-file mixed-float `.gguf` (same `load_wsp_model` refusals as `auto-deloop`). Dir-out `apply-edits` on quantized/mixed HF checkpoints is refused fail-closed (`exit(2)`) with the `--save-checkpoint` refusal string (`replay_edits_json` itself supports read-only mixed HF header scanning). |
-| `--edits <edits.json>` | required | Replayable `schema_version: 2` or `3` edits file. The CLI parses and validates it before model load. |
-| `--out <dir\|file.gguf>` | required | Safetensors `--model`: patched directory (`check_patched_export_dirs` preflight; in-place / source-aliasing `out_dir` refused). `.gguf` `--model`: CoW output path (`save_patched_gguf_cow`; parent directory must exist; multi-shard base refused). `--copy-shards` applies only to the safetensors path. |
-| `--copy-shards` | off | Copy untouched shards instead of symlinking them (same as `--save-checkpoint --copy-shards`). |
-| `--low-mem` | off | Cap the Metal buffer pool at 256 MiB and flush before streaming export. |
-| `--cpu` | off | Run on the CPU reference stream instead of Metal GPU. |
+| `--model <src-dir\|file.gguf>` | required | For `edit.safetensors`: any HF safetensors directory (including quantized `MXFP8` / `FP8` / mixed checkpoints, zero GPU init) or `.gguf`. For JSON `--edits`: dense `F32`/`F16`/`BF16` safetensors directory or single-file mixed-float `.gguf` (quantized/mixed HF dirs fail closed `exit(2)` with the `--save-checkpoint` refusal). |
+| `--edits <path>` | required | `edits.json` (`schema_version: 2` or `3`), `session_state.json` (`schema_version: 1`, safetensors `--model` only), or `edit.safetensors` (`layer<N>.<module>.{P,Q}`, safe-target allowlisted). Validated before model load. |
+| `--out <dir\|file.gguf>` | required | Safetensors `--model`: patched directory (in-place / source-aliasing `out_dir` refused). `.gguf` `--model`: CoW output path (`save_patched_gguf_cow`). |
+| `--scale` / `--loop-scale` / `--coda-scale` / `--mtp-scale` / `--loop-layers` | `1.0` / auto | Bundle-only loop-aware region gain schedule (`exit(2)` on JSON `--edits`). |
+| `--feedback-rounds` / `--max-scale-bump` | `4` / `1` | Bundle-only T0 frozen-scale feedback rounds (`1..=16`) and max scale bump (`u8`; `exit(2)` on JSON `--edits`). |
+| `--no-mtp` | off | Bundle-only: skip MTP layers (`layer >= num_hidden_layers`; `exit(2)` on JSON `--edits`). |
+| `--dirty-shards-only` | off | Bundle-only on safetensors `--model`: write only modified shards + `wsp_patch_report.json` + `patch_manifest.json` (`exit(2)` on `.gguf` or JSON `--edits`). |
+| `--copy-shards` | off | Stream-copy untouched shards instead of APFS CoW cloning / symlinking them. |
+| `--low-mem` | off | Cap the Metal buffer pool at 256 MiB and flush before streaming export (ignored on zero-GPU bundle path). |
+| `--cpu` | off | Run on the CPU reference stream instead of Metal GPU (ignored on zero-GPU bundle path). |
+
+### `rustymetal wsp export`
+
+Header-only, zero-GPU portable adapter exporter converting `edits.json` (v2/v3),
+`session_state.json` (v1), or `edit.safetensors` against a base HF safetensors directory or `.gguf`
+file into `peft` (`adapter_model.safetensors` + `adapter_config.json`), `gguf-lora`
+(`llama.cpp`-compatible LoRA `.gguf`), or `edit-safetensors` (`layer<N>.<module>.{P,Q}`):
+
+```bash
+rustymetal wsp export --edits <edits.json|session_state.json|edit.safetensors> \
+  --model <src-dir|file.gguf> --format <peft|gguf-lora|edit-safetensors> --out <dir|file> \
+  [--dtype <f32|bf16>] [--scale <f>] [--loop-scale <f>] [--coda-scale <f>] \
+  [--mtp-scale <f>] [--loop-layers <START..END>] [--include-mtp]
+```
+
+| Flag | Default | Validation / Behavior |
+|---|---|---|
+| `--edits <path>` | required | `edits.json` (v2/v3), `session_state.json` (v1), or `edit.safetensors`. Enforces the default safe-target allowlist, exact source-order op composition on shared columns, and weight-space pullback (`effective_dir_f64`) for `ProjectColumns` on Gemma 4 and Inkling 2 (failing closed on unrecognized pullback tensors). |
+| `--model <src-dir\|file.gguf>` | required | Base HF safetensors directory or `.gguf` inspected header-only (streaming column reads only for column ops; zero GPU init). |
+| `--format <fmt>` | required | `peft` (output directory), `gguf-lora` (output `.gguf` file), or `edit-safetensors` (output `.safetensors` file). Refuses in-place overwrite of `--model`, `--edits`, or paths inside a `--model` directory. |
+| `--dtype <f32\|bf16>` | `f32` | Exported adapter tensor dtype (`exit(2)` on unsupported dtypes). |
+| `--scale` / `--loop-scale` / `--coda-scale` / `--mtp-scale` / `--loop-layers` | `1.0` / auto | Loop-aware region gain schedule applied before export. |
+| `--include-mtp` | off | Include MTP layers (`layer >= num_hidden_layers`) when present. |
 
 The ordered `ops[]` are replayed through a fresh `WeightEditSession` with snapshot/rollback on any
 failing op. `add_rank1` is `Error::Unsupported` on Gemma 4
