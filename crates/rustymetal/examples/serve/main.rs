@@ -5,21 +5,20 @@
 //! cache slots on `http://<host>:<port>`.
 
 mod cli;
+mod encoder;
 
 use cli::{HELP, default_alias, has_modules_to_save, parse_bytes};
+use encoder::{EncoderFlags, LoadingResponder, run_encoder_serve};
 use rustymetal::nn::LlamaModel;
-use rustymetal::serve::http::{read_request, write_error};
 use rustymetal::serve::{
     LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile, load_router_config_file,
     serve_router_blocking, serve_with_listener_spec,
 };
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{AttnImpl, Device, Error, MatmulImpl, Result};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[allow(dead_code)]
 fn main() -> Result<()> {
@@ -59,7 +58,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut offload_flag_seen: Option<String> = None;
     let mut only_pos = false;
     let mut draft_path: Option<String> = None;
-    let mut mmproj: Option<String> = None;
+    let mut mmproj: Vec<std::path::PathBuf> = Vec::new();
+    let mut allow_mmproj_mismatch = false;
     let (mut img_min, mut img_max): (Option<usize>, Option<usize>) = (None, None);
     // Flag names as given (without `=value`), so router modes can refuse what they do not apply.
     let mut seen_flags: Vec<String> = Vec::new();
@@ -122,6 +122,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg.jinja = false;
         } else if a == "--no-arch-sampling-defaults" {
             cfg.arch_sampling_defaults = false;
+        } else if a == "--embeddings" || a == "--embedding" {
+            cfg.embeddings_only = true;
+        } else if a == "--allow-mmproj-mismatch" {
+            allow_mmproj_mismatch = true;
         } else {
             let (name, inline) = match a.split_once('=') {
                 Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -203,7 +207,14 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                         .unwrap_or_else(|what| bad(what));
                 }
                 "-md" | "--model-draft" | "--draft-model" => draft_path = Some(val),
-                "-mm" | "--mmproj" => mmproj = Some(val),
+                "-mm" | "--mmproj" => mmproj.push(val.into()),
+                "--pooling" => {
+                    if val.eq_ignore_ascii_case("auto") {
+                        cfg.default_pooling = None;
+                    } else {
+                        cfg.default_pooling = Some(rustymetal::bert::Pooling::parse(&val).unwrap_or_else(|_| bad("auto, mean, cls, last, or none")));
+                    }
+                }
                 "--image-min-tokens" => img_min = Some(val.parse().unwrap_or_else(|_| bad("a positive integer"))),
                 "--image-max-tokens" => img_max = Some(val.parse().unwrap_or_else(|_| bad("a positive integer"))),
                 "--draft-max" | "--draft" | "--draft-n" | "--spec-draft-n-max" => {
@@ -353,7 +364,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         // Single-model flags have no per-model form here: refuse them rather than ignore them.
         for (set, flag, hint) in [
             (draft_path.is_some(), "--draft-model", "set \"draft_model\" per model in a --models-config file"),
-            (mmproj.is_some(), "--mmproj", "name a projector per model: -m ALIAS=PATH,mmproj=PATH"),
+            (!mmproj.is_empty(), "--mmproj", "name a projector per model: -m ALIAS=PATH,mmproj=PATH"),
             (img_min.is_some() || img_max.is_some(), "--image-min-tokens / --image-max-tokens", "set them per model in a --models-config file"),
             (alias_opt.is_some(), "--alias", "name each model with -m ALIAS=PATH"),
             (!cvecs.is_empty() || cvec_range.is_some(), "--control-vector*", "control vectors need a single model"),
@@ -400,7 +411,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             e.attn_impl = attn_impl;
             e.matmul_impl = matmul;
             e.f32_residual = f32_residual;
-            e.mmproj = model_mmproj.map(Into::into);
+            e.mmproj = model_mmproj.into_iter().map(Into::into).collect();
+            e.allow_mmproj_mismatch = allow_mmproj_mismatch;
             entries.push(e);
         }
         if entries.len() == 1 {
@@ -429,24 +441,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| Error::Io(format!("cannot bind {bind_addr}: {e}")))?;
-    let local_addr = listener.local_addr().map_err(|e| Error::Io(format!("local_addr: {e}")))?;
-    let loading_done = Arc::new(AtomicBool::new(false));
-    let loading_handle = listener.try_clone().ok().map(|clone_listener| {
-        let done = Arc::clone(&loading_done);
-        std::thread::spawn(move || {
-            for incoming in clone_listener.incoming() {
-                if done.load(Ordering::Acquire) {
-                    break;
-                }
-                if let Ok(mut stream) = incoming {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-                    let _ = read_request(&stream);
-                    let _ = write_error(&mut stream, 503, "unavailable_error", "Loading model");
-                }
-            }
-        })
-    });
+    let loading = LoadingResponder::spawn(&listener)?;
 
     let path = Path::new(&model_str);
     cfg.alias = alias_opt.unwrap_or_else(|| default_alias(path));
@@ -454,57 +449,24 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
 
     let t0 = Instant::now();
     if rustymetal::encoder::is_encoder_path(path) {
-        // decoder-only flags: refuse rather than ignore them
-        for (set, flag) in [
-            (draft_path.is_some(), "--draft-model"),
-            (mmproj.is_some(), "--mmproj"),
-            (!cvecs.is_empty(), "--control-vector"),
-            (f32_residual, "--f32-residual"),
-            (attn == Some(AttnImpl::Flash), "--attn flash"),
-            (offload_flag_seen.is_some(), offload_flag_seen.as_deref().unwrap_or("--offload")),
-        ] {
-            if set {
-                return Err(Error::InvalidArgument(format!("{flag} does not apply to a bidirectional encoder model")));
-            }
-        }
-        rustymetal::serve::refuse_decoder_options(&cfg)?;
-        let (mut enc_model, tok) = rustymetal::encoder::EncoderModel::load_with_tokenizer(path, device)?;
-        enc_model.set_exec_mode(if cpu || exact_t2 {
-            rustymetal::ExecMode::Exact
-        } else {
-            rustymetal::ExecMode::Fast
-        });
-        eprintln!(
-            "loaded encoder {} in {:.2?} (arch={}, {:?}, dim={}, max_seq={})",
-            path.display(),
-            t0.elapsed(),
-            enc_model.arch_name(),
+        return run_encoder_serve(
+            path,
             device,
-            enc_model.embedding_dim(),
-            enc_model.max_seq_len(),
+            cpu,
+            exact_t2,
+            cfg,
+            EncoderFlags {
+                has_draft: draft_path.is_some(),
+                has_mmproj: !mmproj.is_empty(),
+                has_cvecs: !cvecs.is_empty(),
+                f32_residual,
+                attn,
+                offload_flag: offload_flag_seen.as_deref(),
+            },
+            listener,
+            loading,
+            t0,
         );
-        loading_done.store(true, Ordering::Release);
-        let wake_addr = if local_addr.ip().is_unspecified() {
-            let lo = match local_addr.ip() {
-                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-            };
-            SocketAddr::new(lo, local_addr.port())
-        } else {
-            local_addr
-        };
-        let _ = TcpStream::connect(wake_addr);
-        if let Some(h) = loading_handle {
-            let _ = h.join();
-        }
-        eprintln!(
-            "rustymetal serve (encoder) listening on http://{local_addr} (alias={:?}, dim={}, max_seq={})",
-            cfg.alias,
-            enc_model.embedding_dim(),
-            enc_model.max_seq_len(),
-        );
-        let shutdown = Arc::new(AtomicBool::new(false));
-        return rustymetal::serve::serve_encoder_with_listener(enc_model, tok, cfg, listener, shutdown);
     }
     if low_mem {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
@@ -537,6 +499,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     for l in &cfg.lora {
         model_id.push_str(&format!("+lora:{}@{}", rustymetal::serve::slot_store::file_identity(Path::new(&l.path)), l.scale));
     }
+    rustymetal::mmproj::fold_mmproj_identities(&mut model_id, &mmproj);
     if cfg.lora.len() == 1 && !cfg.lora_init_without_apply && cfg.lora[0].scale == 1.0 && has_modules_to_save(&cfg.lora[0].path) {
         // modules_to_save replaces base weights: only attachable globally (no per-request selection).
         eprintln!("{}: adapter has modules_to_save: attached globally (per-request \"lora\" unavailable)", cfg.lora[0].path);
@@ -584,86 +547,108 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         rustymetal::ExecMode::Fast
     };
 
-    if let Some(mm) = &mmproj {
-        let tm = Instant::now();
-        let exec = model.exec_mode;
-        let store = rustymetal::vision::attach(&mut model, &tok, Path::new(mm), exec, (img_min, img_max))?;
-        if let Some(vc) = store.config() {
-            eprintln!("loaded vision projector {mm} ({:?}, {} layers) in {:.2?}", vc.kind, vc.n_layer, tm.elapsed());
+    let mut mmproj_weight_bytes: u64 = 0;
+    let mut mmproj_modalities: usize = 0;
+    if !mmproj.is_empty() {
+        rustymetal::mmproj::validate_image_token_limits(img_min, img_max)?;
+        let meta = rustymetal::mmproj::read_model_metadata(path, model.config.hidden_size);
+        let classified = rustymetal::mmproj::classify_and_validate(&mmproj, &meta, allow_mmproj_mismatch)?;
+        mmproj_modalities = classified.modality_count();
+        for p in &mmproj {
+            mmproj_weight_bytes = mmproj_weight_bytes.saturating_add(
+                rustymetal::preflight::estimate_weight_bytes_with(p, rustymetal::map_weight_files())?,
+            );
+        }
+        if let Some(vis) = classified.vision {
+            let tm = Instant::now();
+            let exec = model.exec_mode;
+            let store = rustymetal::vision::attach(&mut model, &tok, &vis.path, exec, (img_min, img_max))?;
+            if let Some(vc) = store.config() {
+                eprintln!("loaded vision projector {} ({:?}, {} layers) in {:.2?}", vis.path.display(), vc.kind, vc.n_layer, tm.elapsed());
+            }
         }
     } else if img_min.is_some() || img_max.is_some() {
         return Err(Error::InvalidArgument("--image-min-tokens / --image-max-tokens need --mmproj".into()));
     }
 
-    // Validate KV cache configuration and multi-slot working-set memory upfront.
-    let _ = model.new_cache_with(cfg.kv_config)?;
-    let draft = match &draft_path {
-        Some(dp) => Some(load_draft(Path::new(dp), &model, &tok, device, f32_residual, &cfg)?),
-        None => None,
-    };
-    let weight_bytes = model.weight_bytes() + draft.as_ref().map_or(0, LlamaModel::weight_bytes);
-    let weight_gib = weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let est = model.kv_estimate(
-        cfg.prefill_chunk.min(cfg.ctx_size),
-        cfg.ctx_size,
-        &cfg.kv_config,
-        rustymetal::kvcache::KvUse::MultiTurn,
-    );
-    if slots_auto {
-        let auto = rustymetal::serve::auto_slots(&model, weight_bytes as u64, est.bytes as u64, cfg.mtp_draft_k);
-        eprintln!("--slots auto -> {auto}");
-        cfg.slots = auto.slots;
-    }
-    if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
-        return Err(Error::Unsupported(
-            "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
-        ));
-    }
-    let other_slots_kv = est.bytes.saturating_mul(cfg.slots.saturating_sub(1));
-    rustymetal::kvcache::check_memory(weight_bytes.saturating_add(other_slots_kv), &est)?;
-    eprintln!(
-        "loaded {} in {:.2?} ({} layers, {:?}, weights {:.2} GiB, per-slot KV @ {} ctx = {:.2} GiB x {} slots)",
-        path.display(),
-        t0.elapsed(),
-        model.config.num_layers,
-        device,
-        weight_gib,
-        cfg.ctx_size,
-        est.bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        cfg.slots
-    );
-
-    // Startup PSO & fusion warmup (`T = 16` prefill + `T = 1` decode on a throwaway cache)
-    // so the first client request avoids Metal pipeline JIT compilation stalls.
-    if device == Device::Gpu
-        && let Ok(mut warm_cache) = model.new_cache_with(cfg.kv_config)
-    {
-        let warm_tok = 0u32;
-        let warm_prompt = vec![warm_tok; 16.min(cfg.ctx_size.saturating_sub(1)).max(1)];
-        let tw = Instant::now();
-        if let Ok(logits) = model.forward(&warm_prompt, &mut warm_cache, false) {
-            let _ = logits.eval();
-            if let Ok(dec) = model.forward(&[warm_tok], &mut warm_cache, false) {
-                let _ = dec.eval();
-            }
+    let draft = if cfg.embeddings_only {
+        if draft_path.is_some() {
+            return Err(Error::InvalidArgument("--draft-model cannot be combined with --embeddings".into()));
         }
-        eprintln!("warmed up GPU pipelines in {:.2?}", tw.elapsed());
+        None
+    } else {
+        let _ = model.new_cache_with(cfg.kv_config)?;
+        match &draft_path {
+            Some(dp) => Some(load_draft(Path::new(dp), &model, &tok, device, f32_residual, &cfg)?),
+            None => None,
+        }
+    };
+    let media_budget = (rustymetal::vision::DEFAULT_MEDIA_BUDGET as u64).saturating_mul(mmproj_modalities as u64);
+    let weight_bytes = (model.weight_bytes() + draft.as_ref().map_or(0, LlamaModel::weight_bytes))
+        .saturating_add(mmproj_weight_bytes as usize)
+        .saturating_add(media_budget as usize);
+    let weight_gib = weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if cfg.embeddings_only {
+        cfg.slots = 0;
+        eprintln!(
+            "loaded {} in {:.2?} ({} layers, {:?}, weights {:.2} GiB, kv 0.0 GiB (embeddings-only))",
+            path.display(),
+            t0.elapsed(),
+            model.config.num_layers,
+            device,
+            weight_gib,
+        );
+    } else {
+        let est = model.kv_estimate(
+            cfg.prefill_chunk.min(cfg.ctx_size),
+            cfg.ctx_size,
+            &cfg.kv_config,
+            rustymetal::kvcache::KvUse::MultiTurn,
+        );
+        if slots_auto {
+            let auto = rustymetal::serve::auto_slots(&model, weight_bytes as u64, est.bytes as u64, cfg.mtp_draft_k);
+            eprintln!("--slots auto -> {auto}");
+            cfg.slots = auto.slots;
+        }
+        if cfg.slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+            return Err(Error::Unsupported(
+                "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
+            ));
+        }
+        let other_slots_kv = est.bytes.saturating_mul(cfg.slots.saturating_sub(1));
+        rustymetal::kvcache::check_memory(weight_bytes.saturating_add(other_slots_kv), &est)?;
+        eprintln!(
+            "loaded {} in {:.2?} ({} layers, {:?}, weights {:.2} GiB, per-slot KV @ {} ctx = {:.2} GiB x {} slots)",
+            path.display(),
+            t0.elapsed(),
+            model.config.num_layers,
+            device,
+            weight_gib,
+            cfg.ctx_size,
+            est.bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            cfg.slots
+        );
+
+        // Startup PSO & fusion warmup (`T = 16` prefill + `T = 1` decode on a throwaway cache)
+        // so the first client request avoids Metal pipeline JIT compilation stalls.
+        if device == Device::Gpu
+            && let Ok(mut warm_cache) = model.new_cache_with(cfg.kv_config)
+        {
+            let warm_tok = 0u32;
+            let warm_prompt = vec![warm_tok; 16.min(cfg.ctx_size.saturating_sub(1)).max(1)];
+            let tw = Instant::now();
+            if let Ok(logits) = model.forward(&warm_prompt, &mut warm_cache, false) {
+                let _ = logits.eval();
+                if let Ok(dec) = model.forward(&[warm_tok], &mut warm_cache, false) {
+                    let _ = dec.eval();
+                }
+            }
+            eprintln!("warmed up GPU pipelines in {:.2?}", tw.elapsed());
+        }
     }
 
-    loading_done.store(true, Ordering::Release);
-    let wake_addr = if local_addr.ip().is_unspecified() {
-        let lo = match local_addr.ip() {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        };
-        SocketAddr::new(lo, local_addr.port())
-    } else {
-        local_addr
-    };
-    let _ = TcpStream::connect(wake_addr);
-    if let Some(h) = loading_handle {
-        let _ = h.join();
-    }
+    let local_addr = loading.local_addr();
+    loading.stop();
     eprintln!(
         "rustymetal serve listening on http://{local_addr} (alias={:?}, slots={}, ctx_size={}, prefill_chunk={})",
         cfg.alias, cfg.slots, cfg.ctx_size, cfg.prefill_chunk

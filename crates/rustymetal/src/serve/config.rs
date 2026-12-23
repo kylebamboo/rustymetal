@@ -102,12 +102,14 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         entry.alias = alias.clone();
         entry.serve.alias = alias;
         entry.path = Some(p);
-        if entry.mmproj.is_none() {
+        if entry.mmproj.is_empty() {
             if own_limits {
                 return Err(Error::InvalidArgument(format!("models[{idx}]: image_min_tokens / image_max_tokens need \"mmproj\"")));
             }
             // limits inherited from "defaults" only apply to models that have a projector
             entry.image_tokens = (None, None);
+        } else {
+            crate::mmproj::validate_image_token_limits(entry.image_tokens.0, entry.image_tokens.1)?;
         }
         entry.serve.validate()?;
         models.push(entry);
@@ -146,6 +148,9 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--reasoning-format" => "reasoning_format",
         "-md" | "--model-draft" | "--draft-model" => "draft_model",
         "-mm" | "--mmproj" => "mmproj",
+        "--allow-mmproj-mismatch" => "allow_mmproj_mismatch",
+        "--embeddings" | "--embedding" => "embeddings",
+        "--pooling" => "pooling",
         "--image-min-tokens" => "image_min_tokens",
         "--image-max-tokens" => "image_max_tokens",
         "--kv-dtype" => "kv_dtype",
@@ -200,13 +205,15 @@ pub fn check_models_config_cli_flags<'a>(flags: impl IntoIterator<Item = &'a str
     )))
 }
 
-/// A `-m` model spec: `[ALIAS=]PATH[,mmproj=PATH]` as `(alias, path, mmproj)`. The `,mmproj=`
-/// suffix gives the model image input (a vision projector GGUF).
-pub fn parse_model_spec(spec: &str) -> (Option<String>, String, Option<String>) {
-    let (rest, mmproj) = match spec.split_once(",mmproj=") {
-        Some((r, m)) => (r, Some(m.to_string()).filter(|m| !m.is_empty())),
-        None => (spec, None),
-    };
+/// A `-m` model spec: `[ALIAS=]PATH[,mmproj=PATH[,mmproj=PATH...]]` as `(alias, path, mmproj)`.
+/// Repeated `,mmproj=` suffixes attach vision and/or audio projector GGUFs.
+pub fn parse_model_spec(spec: &str) -> (Option<String>, String, Vec<String>) {
+    let mut parts = spec.split(",mmproj=");
+    let rest = parts.next().unwrap_or(spec);
+    let mmproj: Vec<String> = parts
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .collect();
     match rest.split_once('=') {
         Some((a, p)) if !a.is_empty() && !p.is_empty() => (Some(a.to_string()), p.to_string(), mmproj),
         _ => (None, rest.to_string(), mmproj),
@@ -269,8 +276,34 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json) -> Result<()> {
     if let Some(v) = opt_str(obj, "draft_model")? {
         entry.draft_path = Some(PathBuf::from(v));
     }
-    if let Some(v) = opt_str(obj, "mmproj")? {
-        entry.mmproj = Some(PathBuf::from(v));
+    if let Some(mm) = obj.get("mmproj").filter(|v| !v.is_null()) {
+        if let Some(s) = mm.as_str() {
+            entry.mmproj = vec![PathBuf::from(s)];
+        } else if let Some(arr) = mm.as_array() {
+            let mut list = Vec::with_capacity(arr.len());
+            for (i, elem) in arr.iter().enumerate() {
+                let s = elem.as_str().ok_or_else(|| {
+                    Error::InvalidArgument(format!("\"mmproj\"[{i}] must be a string"))
+                })?;
+                list.push(PathBuf::from(s));
+            }
+            entry.mmproj = list;
+        } else {
+            return Err(Error::InvalidArgument("\"mmproj\" must be a string or array of strings".into()));
+        }
+    }
+    if let Some(v) = opt_bool(obj, "allow_mmproj_mismatch")? {
+        entry.allow_mmproj_mismatch = v;
+    }
+    if let Some(v) = opt_bool(obj, "embeddings")? {
+        entry.serve.embeddings_only = v;
+    }
+    if let Some(v) = opt_str(obj, "pooling")? {
+        entry.serve.default_pooling = if v.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(crate::bert::Pooling::parse(&v)?)
+        };
     }
     if let Some(v) = opt_usize(obj, "image_min_tokens")? {
         entry.image_tokens.0 = Some(v);
@@ -444,11 +477,15 @@ mod tests {
     #[test]
     fn model_specs_take_an_alias_and_an_mmproj() {
         let spec = |s: &str| parse_model_spec(s);
-        assert_eq!(spec("a.gguf"), (None, "a.gguf".into(), None));
-        assert_eq!(spec("vl=/m/a.gguf"), (Some("vl".into()), "/m/a.gguf".into(), None));
-        assert_eq!(spec("vl=/m/a.gguf,mmproj=/m/p.gguf"), (Some("vl".into()), "/m/a.gguf".into(), Some("/m/p.gguf".into())));
-        assert_eq!(spec("/m/a.gguf,mmproj=/m/p.gguf"), (None, "/m/a.gguf".into(), Some("/m/p.gguf".into())));
-        assert_eq!(spec("vl=/m/a.gguf,mmproj="), (Some("vl".into()), "/m/a.gguf".into(), None), "an empty suffix is dropped");
+        assert_eq!(spec("a.gguf"), (None, "a.gguf".into(), vec![]));
+        assert_eq!(spec("vl=/m/a.gguf"), (Some("vl".into()), "/m/a.gguf".into(), vec![]));
+        assert_eq!(spec("vl=/m/a.gguf,mmproj=/m/p.gguf"), (Some("vl".into()), "/m/a.gguf".into(), vec!["/m/p.gguf".into()]));
+        assert_eq!(
+            spec("omni=/m/a.gguf,mmproj=/m/vis.gguf,mmproj=/m/aud.gguf"),
+            (Some("omni".into()), "/m/a.gguf".into(), vec!["/m/vis.gguf".into(), "/m/aud.gguf".into()])
+        );
+        assert_eq!(spec("/m/a.gguf,mmproj=/m/p.gguf"), (None, "/m/a.gguf".into(), vec!["/m/p.gguf".into()]));
+        assert_eq!(spec("vl=/m/a.gguf,mmproj="), (Some("vl".into()), "/m/a.gguf".into(), vec![]), "an empty suffix is dropped");
     }
 
     #[test]
@@ -472,9 +509,16 @@ mod tests {
                              { "alias": "txt", "path": "/m/b.gguf" } ] }"#,
         )
         .unwrap();
-        assert_eq!(cfg.models[0].mmproj.as_deref(), Some(Path::new("/m/p.gguf")));
+        assert_eq!(cfg.models[0].mmproj, vec![PathBuf::from("/m/p.gguf")]);
         assert_eq!(cfg.models[0].image_tokens, (Some(8), Some(64)));
-        assert!(cfg.models[1].mmproj.is_none() && cfg.models[1].image_tokens == (None, None));
+        assert!(cfg.models[1].mmproj.is_empty() && cfg.models[1].image_tokens == (None, None));
+        let dual = parse_router_config_json(
+            r#"{ "models": [ { "alias": "omni", "path": "/m/a.gguf", "mmproj": ["/m/vis.gguf", "/m/aud.gguf"], "embeddings": true, "pooling": "last" } ] }"#,
+        )
+        .unwrap();
+        assert_eq!(dual.models[0].mmproj, vec![PathBuf::from("/m/vis.gguf"), PathBuf::from("/m/aud.gguf")]);
+        assert!(dual.models[0].serve.embeddings_only);
+        assert_eq!(dual.models[0].serve.default_pooling, Some(crate::bert::Pooling::Last));
         let err = check_models_config_cli_flags(["--mmproj", "--image-max-tokens"]).unwrap_err().to_string();
         assert!(err.contains("--mmproj (set \"mmproj\""), "{err}");
     }

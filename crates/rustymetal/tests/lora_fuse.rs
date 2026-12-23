@@ -5,7 +5,7 @@
 //! dtype unchanged; the CLI refuses `--fuse-adapter` beside `--adapter` or `--mtp`, and a
 //! quantised base is refused up front by `merge_attached`'s dense-float check.
 
-#[path = "../examples/generate.rs"]
+#[path = "../examples/generate/main.rs"]
 #[allow(dead_code)]
 mod generate;
 

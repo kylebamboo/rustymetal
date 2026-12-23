@@ -1,4 +1,4 @@
-//! GGUF loader for [`BertModel`] (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2`).
+//! GGUF loader for [`BertModel`] (`bert`, `roberta` / `xlm-roberta`, `nomic-bert`, `jina-bert-v2`, `eurobert`).
 
 use super::{BertArch, BertConfig, BertModel, GeluKind, Pooling};
 use crate::gguf::{Gguf, SUPPORTED_QUANT, Value};
@@ -11,8 +11,13 @@ fn md_err(m: impl std::fmt::Display) -> Error {
 }
 
 impl BertModel {
-    /// Load a `bert`, `roberta`, `xlm-roberta`, `nomic-bert`, or `jina-bert-v2` encoder from GGUF.
+    /// Load a `bert`, `roberta`, `xlm-roberta`, `nomic-bert`, `jina-bert-v2`, or `eurobert` encoder from GGUF.
     pub fn from_gguf(g: &Gguf) -> Result<BertModel> {
+        if g.get("prism.hadamard.version").is_some() {
+            return Err(Error::Unsupported(
+                "GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented".into(),
+            ));
+        }
         let arch_name = g
             .get("general.architecture")
             .and_then(Value::as_str)
@@ -22,6 +27,7 @@ impl BertModel {
             "roberta" | "xlm-roberta" => BertArch::Roberta,
             "nomic-bert" => BertArch::NomicBert,
             "jina-bert-v2" => BertArch::JinaBertV2,
+            "eurobert" => BertArch::EuroBert,
             other => {
                 return Err(Error::Unsupported(format!(
                     "BertModel::from_gguf does not support architecture {other:?}"
@@ -57,11 +63,19 @@ impl BertModel {
         let head_dim = usize_k("attention.key_length")?.unwrap_or(hidden_size / num_heads);
         let intermediate_size = need_k("feed_forward_length")?;
         let max_position_embeddings = need_k("context_length")?;
-        let eps_key = format!("{arch_name}.attention.layer_norm_epsilon");
-        let layer_norm_eps = g
-            .get(&eps_key)
-            .and_then(Value::as_f64)
-            .ok_or_else(|| md_err(format!("missing {eps_key}")))? as f32;
+        let layer_norm_eps = if arch == BertArch::EuroBert {
+            let rms_key = format!("{arch_name}.attention.layer_norm_rms_epsilon");
+            let ln_key = format!("{arch_name}.attention.layer_norm_epsilon");
+            g.get(&rms_key)
+                .or_else(|| g.get(&ln_key))
+                .and_then(Value::as_f64)
+                .ok_or_else(|| md_err(format!("missing {rms_key}")))? as f32
+        } else {
+            let eps_key = format!("{arch_name}.attention.layer_norm_epsilon");
+            g.get(&eps_key)
+                .and_then(Value::as_f64)
+                .ok_or_else(|| md_err(format!("missing {eps_key}")))? as f32
+        };
         if g.get(&format!("{arch_name}.attention.causal")).and_then(Value::as_bool) == Some(true) {
             return Err(Error::Unsupported(format!("{arch_name}.attention.causal = true")));
         }
@@ -101,15 +115,16 @@ impl BertModel {
             },
         };
 
-        let (rotary_dim, rope_theta) = if arch == BertArch::NomicBert {
+        let (rotary_dim, rope_theta) = if matches!(arch, BertArch::NomicBert | BertArch::EuroBert) {
             let rd = usize_k("rope.dimension_count")?.unwrap_or(head_dim);
             if rd == 0 || !rd.is_multiple_of(2) || rd > head_dim {
                 return Err(md_err(format!("invalid rope.dimension_count {rd} for head_dim {head_dim}")));
             }
+            let default_theta = if arch == BertArch::EuroBert { 250_000.0 } else { 10_000.0 };
             let theta = g
                 .get(&format!("{arch_name}.rope.freq_base"))
                 .and_then(Value::as_f64)
-                .unwrap_or(10_000.0);
+                .unwrap_or(default_theta);
             if let Some(st) = g.get(&format!("{arch_name}.rope.scaling.type")).and_then(Value::as_str)
                 && st != "none"
             {
@@ -194,8 +209,8 @@ impl BertModel {
             pad_token_id,
             pos_id_offset,
             layer_norm_eps,
-            pre_norm: false,
-            gelu: GeluKind::Tanh,
+            pre_norm: arch == BertArch::EuroBert,
+            gelu: if arch == BertArch::EuroBert { GeluKind::Erf } else { GeluKind::Tanh },
             rotary_dim,
             rope_theta,
             local_rope_theta: None,
@@ -229,7 +244,13 @@ fn gguf_bert_hf_name(arch: BertArch, gguf: &str, layers: usize, split_gate: bool
             };
             return Some(format!("{stem}.{suffix}"));
         }
-        "token_embd" => return Some(format!("embeddings.word_embeddings.{suffix}")),
+        "token_embd" => {
+            return Some(match arch {
+                BertArch::EuroBert => format!("embed_tokens.{suffix}"),
+                _ => format!("embeddings.word_embeddings.{suffix}"),
+            });
+        }
+        "output_norm" if arch == BertArch::EuroBert => return Some(format!("norm.{suffix}")),
         "position_embd" if matches!(arch, BertArch::Bert | BertArch::Roberta) => {
             return Some(format!("embeddings.position_embeddings.{suffix}"));
         }
@@ -293,6 +314,21 @@ fn gguf_bert_hf_name(arch: BertArch, gguf: &str, layers: usize, split_gate: bool
                 _ => return None,
             };
             Some(format!("encoder.layer.{i}.{m}.{suffix}"))
+        }
+        BertArch::EuroBert => {
+            let m = match part {
+                "attn_norm" => "input_layernorm",
+                "ffn_norm" => "post_attention_layernorm",
+                "attn_q" => "self_attn.q_proj",
+                "attn_k" => "self_attn.k_proj",
+                "attn_v" => "self_attn.v_proj",
+                "attn_output" => "self_attn.o_proj",
+                "ffn_gate" => "mlp.gate_proj",
+                "ffn_up" => "mlp.up_proj",
+                "ffn_down" => "mlp.down_proj",
+                _ => return None,
+            };
+            Some(format!("layers.{i}.{m}.{suffix}"))
         }
         _ => None,
     }

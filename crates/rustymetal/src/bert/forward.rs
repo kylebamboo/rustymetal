@@ -14,12 +14,35 @@ impl BertModel {
     ) -> Result<Array> {
         let c = &self.config;
         let t = tokens.len() / b;
-        if self.position_embeddings.is_some() && t + c.pos_id_offset > c.max_position_embeddings {
+        // Enforce max_position_embeddings unconditionally for learned-pos and bounded-RoPE
+        // encoders (including EuroBert, ModernBert, NeoBert, JinaBertV2). NomicBert extrapolates
+        // past GGUF `nomic-bert.context_length` (`max_trained_positions`) on text-only forwards
+        // (locked by `tests/bert.rs::nomic_bert_safetensors_gguf_and_iq3_are_bit_exact`);
+        // multimodal `encode_inputs_embeds` enforces `max_position_embeddings` unconditionally.
+        if (self.position_embeddings.is_some() || c.arch != BertArch::NomicBert)
+            && c.max_position_embeddings > 0
+            && t + c.pos_id_offset > c.max_position_embeddings
+        {
             return Err(Error::InvalidArgument(format!(
                 "sequence length {t} (+ offset {}) exceeds max_position_embeddings {}",
                 c.pos_id_offset, c.max_position_embeddings
             )));
         }
+        let x = self.word_embeddings.forward(tokens, self.device)?.try_reshape(&[b, t, c.hidden_size])?;
+        self.encode_from_word_embeds(x, b, t, token_type_ids, key_mask)
+    }
+
+    /// Run position/token-type/embed-norm + encoder stack from pre-spliced word embeddings
+    /// `[b, t, hidden_size]` using 1D sequential RoPE `0..t`.
+    pub(super) fn encode_from_word_embeds(
+        &self,
+        mut x: Array,
+        b: usize,
+        t: usize,
+        token_type_ids: Option<&[u32]>,
+        key_mask: Option<&Array>,
+    ) -> Result<Array> {
+        let c = &self.config;
         let dev = self.device;
         let add = |a: &Array, rhs: &Array| -> Result<Array> {
             if rhs.dtype() != a.dtype() {
@@ -29,7 +52,6 @@ impl BertModel {
             }
         };
 
-        let mut x = self.word_embeddings.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
         if let Some(pos_w) = &self.position_embeddings {
             let start = c.pos_id_offset;
             let pos = pos_w.try_slice(0, start, start + t)?.try_reshape(&[1, t, c.hidden_size])?;

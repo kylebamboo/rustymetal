@@ -30,8 +30,12 @@ pub(crate) fn estimate_model_bytes(cfg: &ModelEntryConfig) -> Result<u64> {
     if let Some(draft) = cfg.draft_path.as_deref() {
         weight_bytes = weight_bytes.saturating_add(estimate_path_weight_bytes(draft)?);
     }
-    weight_bytes = weight_bytes.saturating_add(vision_bytes(cfg.mmproj.is_some(), cfg.mmproj.as_deref())?);
-    let kv_bytes = estimate_path_kv_bytes(path, cfg.serve.ctx_size, cfg.serve.slots, &cfg.serve.kv_config);
+    weight_bytes = weight_bytes.saturating_add(mmproj_bytes_budget(!cfg.mmproj.is_empty(), &cfg.mmproj)?);
+    let kv_bytes = if cfg.serve.embeddings_only || crate::encoder::is_encoder_path(path) {
+        0
+    } else {
+        estimate_path_kv_bytes(path, cfg.serve.ctx_size, cfg.serve.slots, &cfg.serve.kv_config)
+    };
     Ok(weight_bytes.saturating_add(kv_bytes))
 }
 
@@ -56,19 +60,40 @@ fn estimate_path_weight_bytes(path: &Path) -> Result<u64> {
     Err(Error::Io(format!("model path does not exist: {}", path.display())))
 }
 
-/// Size of `cfg.mmproj` (all shards; 0 without one); a missing file is an error.
+/// Sum of byte sizes of all `cfg.mmproj` files (all shards; 0 when empty); a missing file is an error.
 pub(crate) fn mmproj_file_bytes(cfg: &ModelEntryConfig) -> Result<u64> {
-    cfg.mmproj.as_deref().map_or(Ok(0), estimate_path_weight_bytes)
+    let mut total = 0u64;
+    for p in &cfg.mmproj {
+        total = total.saturating_add(estimate_path_weight_bytes(p)?);
+    }
+    Ok(total)
 }
 
-/// Bytes a vision projector adds: all shards of its file plus the media store budget (the projector
-/// rows the store may keep, counted in full); 0 for a model without image input.
-fn vision_bytes(has_media: bool, mmproj: Option<&Path>) -> Result<u64> {
+/// Count active modalities across `mmproj` files (defaults to `1` per file if header unreadable).
+fn mmproj_modality_count(mmproj: &[std::path::PathBuf]) -> usize {
+    mmproj
+        .iter()
+        .map(|p| {
+            crate::mmproj::inspect_header(p)
+                .map(|info| usize::from(info.has_vision) + usize::from(info.has_audio))
+                .unwrap_or(1)
+        })
+        .sum::<usize>()
+        .max(usize::from(!mmproj.is_empty()))
+}
+
+/// Bytes attached `--mmproj` projectors add: all shards of every file plus `DEFAULT_MEDIA_BUDGET`
+/// (`256 MiB`) per modality; `0` for a model without media input.
+fn mmproj_bytes_budget(has_media: bool, mmproj: &[std::path::PathBuf]) -> Result<u64> {
     if !has_media {
         return Ok(0);
     }
-    let file = mmproj.map_or(Ok(0), estimate_path_weight_bytes)?;
-    Ok(file.saturating_add(crate::vision::DEFAULT_MEDIA_BUDGET as u64))
+    let mut file = 0u64;
+    for p in mmproj {
+        file = file.saturating_add(estimate_path_weight_bytes(p)?);
+    }
+    let modalities = mmproj_modality_count(mmproj).max(1) as u64;
+    Ok(file.saturating_add((crate::vision::DEFAULT_MEDIA_BUDGET as u64).saturating_mul(modalities)))
 }
 
 fn gemma4_safetensors_kv_elems_per_token(root: &crate::json::Json) -> Option<u64> {
@@ -232,8 +257,13 @@ pub(crate) fn load_model_bundle(
     model.matmul_impl = cfg.matmul_impl;
     model.exec_mode = cfg.exec_mode;
     let mmproj_bytes = mmproj_file_bytes(cfg)?;
-    if let Some(mm) = cfg.mmproj.as_deref() {
-        crate::vision::attach(&mut model, &tok, mm, cfg.exec_mode, cfg.image_tokens)?;
+    if !cfg.mmproj.is_empty() {
+        crate::mmproj::validate_image_token_limits(cfg.image_tokens.0, cfg.image_tokens.1)?;
+        let meta = crate::mmproj::read_model_metadata(path, model.config.hidden_size);
+        let classified = crate::mmproj::classify_and_validate(&cfg.mmproj, &meta, cfg.allow_mmproj_mismatch)?;
+        if let Some(vis) = classified.vision {
+            crate::vision::attach(&mut model, &tok, &vis.path, cfg.exec_mode, cfg.image_tokens)?;
+        }
     }
     let draft = match cfg.draft_path.as_deref() {
         Some(dp) => {
@@ -279,6 +309,7 @@ fn persist_for(cfg: &ModelEntryConfig) -> super::PersistConfig {
                 for l in &cfg.serve.lora {
                     id.push_str(&format!("+lora:{}@{}", super::slot_store::file_identity(Path::new(&l.path)), l.scale));
                 }
+                crate::mmproj::fold_mmproj_identities(&mut id, &cfg.mmproj);
                 id
             }
             None => format!("in-memory:{}", cfg.alias),
@@ -324,10 +355,11 @@ pub(crate) fn build_loaded_bundle(
         cfg.serve.chat_template.as_deref(),
         cfg.serve.chat_template_kwargs.as_deref(),
     )?);
+    let effective_slots = if cfg.serve.embeddings_only { 0 } else { cfg.serve.slots };
     let sched = SharedScheduler::new(
         cfg.alias.clone(),
         cfg.serve.ctx_size,
-        cfg.serve.slots,
+        effective_slots,
         cfg.serve.default_max_tokens,
         cfg.serve.reasoning_split,
         api_key,
@@ -335,6 +367,8 @@ pub(crate) fn build_loaded_bundle(
         model.exec_mode,
         chat_render,
     );
+    sched.set_embeddings_only(cfg.serve.embeddings_only);
+    sched.set_default_embed_pooling(super::resolve_causal_default_pooling(cfg.serve.default_pooling, model.pooling_type)?);
     sched.metrics.set_enabled(metrics_enabled);
     sched.set_max_queue_depth(cfg.max_queue_depth);
     sched.set_wake_hook(wake_hook);
@@ -364,20 +398,33 @@ pub(crate) fn build_loaded_bundle(
             load_bank_entries(&model, &cfg.serve.lora, cfg.serve.lora_init_without_apply)?;
         sched.lora.install(entries, scales)?;
     }
-    // a vision projector adds its file(s) (`mmproj_bytes`, sized once by the caller) and room for the
-    // projector rows of recent images (the media store budget, counted in full). `media` is set
-    // exactly when a projector was attached (`load_model_bundle` attaches whenever `mmproj` is set).
-    let vision_bytes = if model.media.is_some() { mmproj_bytes.saturating_add(crate::vision::DEFAULT_MEDIA_BUDGET as u64) } else { 0 };
+    let media_modalities = if !cfg.mmproj.is_empty() {
+        mmproj_modality_count(&cfg.mmproj) as u64
+    } else if model.media.is_some() {
+        1
+    } else {
+        0
+    };
+    let vision_bytes = if media_modalities > 0 {
+        mmproj_bytes.saturating_add((crate::vision::DEFAULT_MEDIA_BUDGET as u64).saturating_mul(media_modalities))
+    } else {
+        0
+    };
     let weight_bytes = ((model.weight_bytes() + draft.as_ref().map_or(0, LlamaModel::weight_bytes)) as u64).saturating_add(vision_bytes);
-    let kv_per_slot = model
-        .kv_estimate(
-            cfg.serve.ctx_size,
-            cfg.serve.ctx_size,
-            &cfg.serve.kv_config,
-            KvUse::MultiTurn,
-        )
-        .bytes as u64;
-    let computed_bytes = weight_bytes.saturating_add(kv_per_slot.saturating_mul(cfg.serve.slots as u64));
+    let kv_total = if cfg.serve.embeddings_only {
+        0
+    } else {
+        let kv_per_slot = model
+            .kv_estimate(
+                cfg.serve.ctx_size,
+                cfg.serve.ctx_size,
+                &cfg.serve.kv_config,
+                KvUse::MultiTurn,
+            )
+            .bytes as u64;
+        kv_per_slot.saturating_mul(cfg.serve.slots as u64)
+    };
+    let computed_bytes = weight_bytes.saturating_add(kv_total);
     let memory_bytes = cfg.estimated_bytes_override.unwrap_or(computed_bytes);
 
     Ok(LoadedBundle {
@@ -404,10 +451,10 @@ mod tests {
         std::fs::write(shard(1, 2), vec![0u8; 1000]).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(shard(2, 2), vec![0u8; 500]).unwrap_or_else(|e| panic!("{e}"));
         let budget = crate::vision::DEFAULT_MEDIA_BUDGET as u64;
-        assert_eq!(vision_bytes(true, Some(&shard(1, 2))).ok(), Some(1500 + budget));
-        assert_eq!(vision_bytes(true, None).ok(), Some(budget));
-        assert_eq!(vision_bytes(false, Some(&shard(1, 2))).ok(), Some(0));
-        assert!(vision_bytes(true, Some(&dir.join("absent.gguf"))).is_err());
+        assert_eq!(mmproj_bytes_budget(true, &[shard(1, 2)]).ok(), Some(1500 + budget));
+        assert_eq!(mmproj_bytes_budget(true, &[]).ok(), Some(budget));
+        assert_eq!(mmproj_bytes_budget(false, &[shard(1, 2)]).ok(), Some(0));
+        assert!(mmproj_bytes_budget(true, &[dir.join("absent.gguf")]).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

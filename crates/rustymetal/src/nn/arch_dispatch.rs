@@ -6,6 +6,111 @@ use super::{FeedForward, KvCache, KvCacheConfig, Linear, LlamaModel};
 use crate::{Array, Error, Result};
 
 impl LlamaModel {
+    /// Active MoE offload rung and offloaded physical layer count (derived directly from live
+    /// [`crate::moe::Experts::Offloaded`] handles).
+    pub fn moe_offload_info(&self) -> (crate::offload::OffloadRung, usize) {
+        let from_ex = |ex: &crate::moe::Experts| match ex {
+            crate::moe::Experts::Offloaded(h) => Some((h.store.rung(), h.store.offloaded_layer_count())),
+            _ => None,
+        };
+        for b in &self.layers {
+            if let FeedForward::Moe(m) = &b.mlp
+                && let Some(info) = from_ex(&m.down)
+            {
+                return info;
+            }
+        }
+        if let Some(g4) = &self.gemma4 {
+            for l in &g4.layers {
+                if let Some(m) = &l.moe
+                    && let Some(info) = from_ex(&m.down_exps)
+                {
+                    return info;
+                }
+            }
+        }
+        if let Some(ik) = &self.inkling2 {
+            for l in &ik.layers {
+                if let Some(info) = from_ex(&l.moe.down) {
+                    return info;
+                }
+            }
+        }
+        if let Some(ds) = &self.deepseek2 {
+            for b in &ds.layers {
+                if let FeedForward::Moe(m) = &b.mlp
+                    && let Some(info) = from_ex(&m.down)
+                {
+                    return info;
+                }
+            }
+        }
+        if let Some(g5) = &self.glm5 {
+            for l in &g5.layers {
+                if let FeedForward::Moe(m) = &l.mlp
+                    && let Some(info) = from_ex(&m.down)
+                {
+                    return info;
+                }
+            }
+        }
+        if let Some(nh) = &self.nemotron_h {
+            for b in &nh.layers {
+                match &b.mixer {
+                    crate::nemotron_h::NhMixer::Moe(m) => {
+                        if let Some(info) = from_ex(&m.down) {
+                            return info;
+                        }
+                    }
+                    crate::nemotron_h::NhMixer::Ffn(FeedForward::Moe(m)) => {
+                        if let Some(info) = from_ex(&m.down) {
+                            return info;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(nc) = &self.nemochonk {
+            for b in &nc.layers {
+                if let Some(crate::nemochonk::NemoChonkFfn::Moe { moe, .. }) = &b.ffn
+                    && let Some(info) = from_ex(&moe.down)
+                {
+                    return info;
+                }
+            }
+        }
+        (crate::offload::OffloadRung::AllResident, 0)
+    }
+
+    /// Resolve effective MTP draft depth (`draft_num_predict`): defaults to `0` on Rung 2/3 when
+    /// `offloaded_moe_layers > 0`, while preserving model default on Rung 0/1 and honoring any
+    /// explicit CLI override (`--mtp` / `--no-mtp`).
+    pub fn effective_mtp_draft_k(&self, explicit_cli: Option<usize>) -> usize {
+        let Some(head) = self.mtp_head() else {
+            return 0;
+        };
+        let (rung, offloaded) = self.moe_offload_info();
+        crate::offload::effective_mtp_draft_k(explicit_cli, head.default_k(), rung, offloaded)
+    }
+
+    /// Effective structural [`crate::serve::SamplingArch`] for serve sampling presets.
+    pub fn effective_sampling_arch(&self) -> Option<crate::serve::SamplingArch> {
+        if let Some(a) = self.sampling_arch {
+            return Some(a);
+        }
+        if self.qwen4.is_some() {
+            return Some(crate::serve::SamplingArch::Qwen4Exp);
+        }
+        if self.gemma4.is_some() {
+            return Some(crate::serve::SamplingArch::Gemma4);
+        }
+        if self.nemochonk.is_some() {
+            return Some(crate::serve::SamplingArch::NemoChonk);
+        }
+        None
+    }
+
     /// Whether this model was loaded in opt-in `--f32-residual` inference mode.
     pub fn is_f32_residual(&self) -> bool {
         self.f32_residual
@@ -254,5 +359,59 @@ impl LlamaModel {
                 .map(Some);
         }
         Ok(None)
+    }
+
+    /// Uncached causal hidden states `[T, hidden]` (before final norm) computed directly from
+    /// pre-spliced `inputs_embeds` (`[T, hidden]`) using 1D sequential RoPE `0..T` and zero KV cache.
+    ///
+    /// Bit-identical (`0-ULP`) to [`LlamaModel::hidden_states`] when `embeds` equals the model's
+    /// token embedding lookup. Enforces `1 <= T <= max_position_embeddings` (when set) before
+    /// RoPE or attention allocation.
+    pub fn hidden_from_embeds(&self, embeds: &Array) -> Result<Array> {
+        let c = &self.config;
+        if embeds.ndim() != 2 || embeds.shape()[1] != c.hidden_size {
+            return Err(Error::InvalidArgument(format!(
+                "hidden_from_embeds expects [T, {}], got {:?}",
+                c.hidden_size,
+                embeds.shape()
+            )));
+        }
+        let t = embeds.shape()[0];
+        if t == 0 {
+            return Err(Error::InvalidArgument(
+                "hidden_from_embeds needs at least one token".into(),
+            ));
+        }
+        if let Some(max_pos) = self.max_position_embeddings
+            && t > max_pos
+        {
+            return Err(Error::InvalidArgument(format!(
+                "multimodal sequence length {t} exceeds max_position_embeddings {max_pos}"
+            )));
+        }
+        if self.qwen4.is_some()
+            || self.llama4.is_some()
+            || self.inkling2.is_some()
+            || self.muse.is_some()
+            || self.gemma4.is_some()
+            || self.deepseek2.is_some()
+            || self.glm5.is_some()
+            || self.gpt_oss.is_some()
+            || self.nemotron_h.is_some()
+            || self.nemochonk.is_some()
+        {
+            return Err(Error::Unsupported(
+                "hidden_from_embeds is only supported on standard Llama/Qwen decoder stacks in Slice 1".into(),
+            ));
+        }
+        self.check_active_adapter()?;
+        let dt = self.activation_dtype();
+        let x = if embeds.dtype() == dt {
+            embeds.clone()
+        } else {
+            embeds.try_astype(dt)?
+        }
+        .try_reshape(&[1, t, c.hidden_size])?;
+        self.hidden_after_embed(x, 1, t, None, None)
     }
 }

@@ -1,0 +1,344 @@
+//! CLI flag parsing and help text for `rustymetal generate`.
+
+use rustymetal::kvcache::KvCacheConfig;
+use rustymetal::random::SamplerChainParams;
+use rustymetal::{Error, Result};
+
+pub const HELP: &str = "\
+rustymetal generate — chat and raw text generation (safetensors dir or .gguf, GPU == CPU bit-exact)
+
+usage:
+  rustymetal generate [OPTIONS] [--] <model-dir-or.gguf> <prompt> [max-tokens=64]
+
+sampling & prompt options:
+  --temperature, --temp T          Sampling temperature >= 0 (default: 0.0 = greedy argmax)
+  --top-k K                        Keep top K logits when temperature > 0 (default: 0 = disabled)
+  --top-p P                        Nucleus cumulative probability in [0, 1] (default: 1.0 = disabled)
+  --min-p P                        Minimum probability relative to top choice in [0, 1] (default: 0.0 = disabled)
+  --top-n-sigma N                  Drop logits more than N std devs below max (default: -1.0 = disabled)
+  --typical, --typical-p P         Locally typical sampling mass in (0, 1] (default: 1.0 = disabled)
+  --xtc-probability P              XTC coin-flip probability in [0, 1] (default: 0.0 = disabled)
+  --xtc-threshold T                XTC probability threshold in [0, 1]; > 0.5 disables XTC (default: 0.1)
+  --repeat-penalty P               Multiplicative repetition penalty > 0 (default: 1.0 = disabled)
+  --repeat-last-n N                History window for penalties (-1 = full, 0 = off; default: 64)
+  --frequency-penalty, --freq-penalty P  Additive per-occurrence penalty (default: 0.0)
+  --presence-penalty, --pres-penalty P   Additive flat presence penalty (default: 0.0)
+  --dry-multiplier M               DRY n-gram repetition penalty multiplier >= 0 (default: 0.0 = disabled)
+  --dry-base B                     DRY exponential base >= 1.0 (default: 1.75)
+  --dry-allowed-length N           Unpenalized n-gram repeat length (default: 2)
+  --dry-penalty-last-n N           History window for DRY (-1 = full, 0 = off; default: -1)
+  --dry-sequence-breaker STR       Add DRY sequence breaker (repeatable; --no-dry-breakers clears defaults)
+  --mirostat 0|2                   Mirostat mode: 0 = off, 2 = Mirostat v2 (default: 0; v1 is unsupported)
+  --mirostat-ent, --mirostat-tau T Mirostat v2 target surprise tau > 0 (default: 5.0)
+  --mirostat-lr, --mirostat-eta E  Mirostat v2 learning rate eta >= 0 (default: 0.1)
+  --seed N                         Philox-4x32-10 PRNG seed for reproducible sampling (default: 0)
+  --jinja / --no-jinja             Render GGUF/HF Jinja2 chat_template (default: --jinja on)
+  --chat-template NAME_OR_JINJA    Override chat template (preset name or inline Jinja2 string)
+  --chat-template-file PATH        Load override Jinja2 chat template from file
+  --chat-template-kwargs JSON      Extra JSON object kwargs passed to Jinja2 chat template
+  --system PROMPT                  Optional system message prepended in chat mode
+  -mm, --mmproj PATH               Multimodal projector GGUF (repeatable for vision + audio projectors)
+  --image-min-tokens N             Minimum merged vision tokens per image (default: projector default)
+  --image-max-tokens N             Maximum merged vision tokens per image (default: projector default, cap 8192)
+  --allow-mmproj-mismatch          Override non-structural --mmproj task/name-tag mismatch warning
+  --image FILE                     Image for the prompt (repeatable; JPEG/PNG/GIF/BMP/WebP; needs --mmproj):
+                                   each image goes before the prompt text, as the reference CLI does
+  --raw                            Skip automatic chat template wrapping
+  --add-special                    Prepend configured BOS/special tokens (requires --raw)
+
+adapter, attention & long-context KV options:
+  --adapter DIR                    Attach a PEFT / Unsloth / rustymetal LoRA adapter directory
+  --fuse-adapter DIR               Load a PEFT / Unsloth / rustymetal LoRA adapter and merge it into the dense float weights at load
+                                   (each weight keeps its dtype; refuses quantised bases; not with --adapter or --mtp K > 0)
+  --attn exact|flash               Attention kernel (default: exact; use flash above ~4k-8k tokens)
+  --matmul exact|split-k           Dense matmul kernel (default: exact; split-k uses 256-elem segments)
+  --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
+  --kv-quant none|q8|q4            Group-64 affine KV quantisation (default: none; q8 pairs with flash)
+  --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
+  --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
+  --prefill-chunk N                Split prompt prefill into N-token chunks (default: unchunked; 512 if windowed)
+  --mtp[=K], --mtp K               MTP lossless speculative decoding (Qwen4, DeepSeek2 / GLM, GLM-5; K=1..3;
+                                   0 disables; the DeepSeek2 / GLM / GLM-5 head is loaded only with K > 0;
+                                   K > 0 is refused with --adapter, --fuse-adapter, or --draft-model)
+  --mtp-min-accept P               Rolling EMA acceptance threshold below which adaptive MTP backs off
+                                   to periodic one-token re-probing (range [0, 1], default: 0.12)
+  --draft-model PATH               Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
+                                   (full sampler chain; same tokens as without it for a given --seed)
+  --draft-k K                      Max draft tokens per speculative step (1..=7, default: 4)
+  --offload auto|none|engram|moe|layer  NVMe SSD offload mode (default: auto)
+  --mem-budget-mib N               Override working-set memory budget in MiB (> 0)
+  --moe-cache-mib N                MoE hot-expert slot cache size in MiB (0..=65536; 0 = auto)
+  --pin-moe-layers L0,L1,...       Pin physical MoE layer IDs resident in RAM (repeatable)
+  --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
+  --engram PATH                    External GGUF shard supplying Engram lookup tables (repeatable)
+  --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
+  --f32-residual                   F32 residual stream on F16/BF16 GGUF files (zero-copy 16-bit weights)
+  --prefetch                       Read the GGUF weight files into the page cache in the background before use
+                                   (sequential readahead; a cold first token otherwise pages weights in on demand)
+  --no-mmap                        Read weight files into memory instead of mapping them (the file's size in
+                                   anonymous memory, nothing read from the file after loading): for a network or
+                                   removable volume, where a vanishing mapped file raises SIGBUS
+  --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
+  --cpu                            Run on pure-Rust CPU reference stream (implies --exact)
+  -h, --help                       Print this help and exit
+
+examples:
+  rustymetal generate model.gguf \"What is the capital of France?\" 256
+  rustymetal generate --adapter ./my-adapter --temp 0.7 --top-p 0.9 --seed 42 model.gguf \"Hello!\" 256
+  rustymetal generate --attn flash --kv-quant q8 --prefill-chunk 2048 model.gguf \"$(cat doc.txt)\" 256";
+
+pub struct GenerateArgs {
+    pub flags: Vec<String>,
+    pub params: SamplerChainParams,
+    pub seed: u64,
+    pub adapter: Option<String>,
+    pub fuse_adapter: Option<String>,
+    pub kv: KvCacheConfig,
+    pub attn: Option<rustymetal::AttnImpl>,
+    pub matmul: rustymetal::MatmulImpl,
+    pub mtp_draft_k: Option<usize>,
+    pub mtp_min_accept: f32,
+    pub draft_model_path: Option<String>,
+    pub draft_k: usize,
+    pub use_jinja: bool,
+    pub chat_template: Option<String>,
+    pub chat_template_kwargs: Option<String>,
+    pub system_prompt: Option<String>,
+    pub mmproj: Vec<String>,
+    pub img_min: Option<usize>,
+    pub img_max: Option<usize>,
+    pub allow_mmproj_mismatch: bool,
+    pub images: Vec<String>,
+    pub offload: rustymetal::offload::OffloadOptions,
+    pub low_mem: bool,
+    pub dir: String,
+    pub prompt: String,
+    pub max_new: usize,
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--fuse-adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]\nRun `rustymetal generate --help` for full option details."
+    );
+    std::process::exit(2)
+}
+
+pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
+    let (mut flags, mut pos) = (vec![], vec![]);
+    let mut params = SamplerChainParams::default();
+    let mut custom_breakers: Option<Vec<String>> = None;
+    let mut seed = 0u64;
+    let mut adapter: Option<String> = None;
+    let mut fuse_adapter: Option<String> = None;
+    let mut kv = KvCacheConfig::default();
+    let mut attn: Option<rustymetal::AttnImpl> = None;
+    let mut matmul = rustymetal::MatmulImpl::Exact;
+    let mut mtp_draft_k: Option<usize> = None;
+    let mut mtp_min_accept: f32 = rustymetal::mtp::DEFAULT_MTP_MIN_ACCEPT;
+    let mut draft_model_path: Option<String> = None;
+    let mut draft_k: usize = 4;
+    let mut use_jinja = true;
+    let mut chat_template: Option<String> = None;
+    let mut chat_template_kwargs: Option<String> = None;
+    let mut system_prompt: Option<String> = None;
+    let mut mmproj: Vec<String> = Vec::new();
+    let mut img_min: Option<usize> = None;
+    let mut img_max: Option<usize> = None;
+    let mut allow_mmproj_mismatch = false;
+    let mut images: Vec<String> = Vec::new();
+    let mut offload = rustymetal::offload::OffloadOptions::default();
+    let mut low_mem = false;
+    let mut only_pos = false;
+    let mut args = raw_args.into_iter().peekable();
+    while let Some(a) = args.next() {
+        if !only_pos && (a == "-h" || a == "--help") {
+            println!("{HELP}");
+            return Ok(None);
+        } else if only_pos || (!a.starts_with("--") && a != "-mm") {
+            pos.push(a);
+        } else if a == "--" {
+            only_pos = true;
+        } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" || a == "--exact" || a == "--t2" || a == "--prefetch" || a == "--no-mmap" {
+            flags.push(a);
+        } else if a == "--low-mem" {
+            low_mem = true;
+        } else if a == "--allow-mmproj-mismatch" {
+            allow_mmproj_mismatch = true;
+        } else if a == "--mtp" {
+            // `--mtp K` (a single digit 0..=3 as the next argument) or bare `--mtp` (default depth)
+            mtp_draft_k = Some(match args.next_if(|v| matches!(v.as_str(), "0" | "1" | "2" | "3")) {
+                Some(k) => k.parse().unwrap_or(rustymetal::qwen4::QWEN4_MTP_DEFAULT_K),
+                None => rustymetal::qwen4::QWEN4_MTP_DEFAULT_K,
+            });
+        } else if a == "--no-mtp" {
+            mtp_draft_k = Some(0);
+        } else if a == "--jinja" {
+            use_jinja = true;
+        } else if a == "--no-jinja" {
+            use_jinja = false;
+        } else if a == "--no-dry-breakers" {
+            custom_breakers = Some(Vec::new());
+        } else {
+            // valued flags: `--name value` or `--name=value`
+            let (name, inline) = match a.split_once('=') {
+                Some((n, v)) => (n.to_string(), Some(v.to_string())),
+                None => (a.clone(), None),
+            };
+            let Some(value) = inline.or_else(|| args.next()) else {
+                eprintln!("{name} needs a value");
+                usage()
+            };
+            let bad = |what: &str| -> ! {
+                eprintln!("{name}: expected {what}, got {value:?}");
+                usage()
+            };
+            match name.as_str() {
+                "--temperature" | "--temp" => params.temperature = value.parse().unwrap_or_else(|_| bad("a number")),
+                "--top-k" => params.top_k = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
+                "--top-p" => params.top_p = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
+                "--min-p" => params.min_p = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
+                "--top-n-sigma" => params.top_n_sigma = value.parse().unwrap_or_else(|_| bad("a number")),
+                "--typical" | "--typical-p" => params.typical_p = value.parse().unwrap_or_else(|_| bad("a number in (0, 1]")),
+                "--xtc-probability" => params.xtc_probability = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
+                "--xtc-threshold" => params.xtc_threshold = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
+                "--repeat-penalty" => params.repeat_penalty = value.parse().unwrap_or_else(|_| bad("a positive number")),
+                "--repeat-last-n" => params.repeat_last_n = value.parse().unwrap_or_else(|_| bad("a 32-bit integer")),
+                "--frequency-penalty" | "--freq-penalty" => params.frequency_penalty = value.parse().unwrap_or_else(|_| bad("a number")),
+                "--presence-penalty" | "--pres-penalty" => params.presence_penalty = value.parse().unwrap_or_else(|_| bad("a number")),
+                "--dry-multiplier" => params.dry_multiplier = value.parse().unwrap_or_else(|_| bad("a non-negative number")),
+                "--dry-base" => params.dry_base = value.parse().unwrap_or_else(|_| bad("a number >= 1.0")),
+                "--dry-allowed-length" => params.dry_allowed_length = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
+                "--dry-penalty-last-n" => params.dry_penalty_last_n = value.parse().unwrap_or_else(|_| bad("a 32-bit integer")),
+                "--dry-sequence-breaker" => custom_breakers.get_or_insert_with(Vec::new).push(value),
+                "--mirostat" => params.mirostat = value.parse().unwrap_or_else(|_| bad("0 or 2")),
+                "--mirostat-ent" | "--mirostat-tau" => params.mirostat_tau = value.parse().unwrap_or_else(|_| bad("a positive number")),
+                "--mirostat-lr" | "--mirostat-eta" => params.mirostat_eta = value.parse().unwrap_or_else(|_| bad("a non-negative number")),
+                "--seed" => seed = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
+                "--adapter" => adapter = Some(value),
+                "--fuse-adapter" => fuse_adapter = Some(value),
+                "--kv-window" => kv.window = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
+                "--kv-sinks" => kv.sinks = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
+                "--prefill-chunk" => kv.prefill_chunk = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
+                "--kv-quant" => {
+                    kv.quant = rustymetal::kvcache::parse_kv_quant(&value).unwrap_or_else(|e| {
+                        eprintln!("{name}: {e}");
+                        usage()
+                    })
+                }
+                "--kv-dtype" => {
+                    kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&value).unwrap_or_else(|e| {
+                        eprintln!("{name}: {e}");
+                        usage()
+                    })
+                }
+                "--attn" => attn = Some(value.parse().unwrap_or_else(|_| bad("exact or flash"))),
+                "--matmul" => matmul = value.parse().unwrap_or_else(|_| bad("exact or split-k")),
+                "--mtp" => mtp_draft_k = Some(value.parse().ok().filter(|k| *k <= 3).unwrap_or_else(|| bad("0, 1, 2, or 3"))),
+                "--mtp-min-accept" => {
+                    mtp_min_accept = value.parse().unwrap_or_else(|_| bad("a probability in [0, 1]"));
+                    if !(0.0..=1.0).contains(&mtp_min_accept) {
+                        bad("a probability in [0, 1]");
+                    }
+                }
+                "--draft-model" => draft_model_path = Some(value),
+                "--draft-k" => {
+                    draft_k = value.parse().unwrap_or_else(|_| bad("an integer in 1..=7"));
+                    if !(1..=rustymetal::spec::MAX_SPEC_DRAFT_K).contains(&draft_k) {
+                        bad("an integer in 1..=7");
+                    }
+                }
+                "--chat-template" => chat_template = Some(value),
+                "--chat-template-file" => {
+                    let s = std::fs::read_to_string(&value).map_err(|e| {
+                        Error::Io(format!("read --chat-template-file {value}: {e}"))
+                    })?;
+                    chat_template = Some(s);
+                }
+                "--chat-template-kwargs" => chat_template_kwargs = Some(value),
+                "--system" => system_prompt = Some(value),
+                "-mm" | "--mmproj" => mmproj.push(value),
+                "--image-min-tokens" => img_min = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
+                "--image-max-tokens" => img_max = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
+                "--image" => images.push(value),
+                _ if rustymetal::offload::cli::is_offload_flag(name.as_str()) => {
+                    rustymetal::offload::cli::parse_offload_flag(name.as_str(), &value, &mut offload)
+                        .unwrap_or_else(|what| bad(what));
+                }
+                _ => {
+                    eprintln!("unknown flag {name}");
+                    usage();
+                }
+            }
+        }
+    }
+    if let Some(cb) = custom_breakers {
+        params.dry_sequence_breakers = cb;
+    }
+    if let Err(e) = params.validate() {
+        eprintln!("{e}");
+        usage();
+    }
+    if fuse_adapter.is_some() && adapter.is_some() {
+        eprintln!("--fuse-adapter cannot be combined with --adapter (fuse merges one adapter into the weights at load); drop one of them");
+        usage();
+    }
+    if mtp_draft_k.is_some_and(|k| k > 0) {
+        if adapter.is_some() {
+            eprintln!("--mtp cannot be combined with --adapter (MTP decoding does not run with a LoRA adapter); drop one of them");
+            usage();
+        }
+        if fuse_adapter.is_some() {
+            eprintln!("--mtp cannot be combined with --fuse-adapter (MTP decoding does not run with a LoRA adapter); drop one of them");
+            usage();
+        }
+        if draft_model_path.is_some() {
+            eprintln!("--mtp cannot be combined with --draft-model (choose one speculative decoder)");
+            usage();
+        }
+    }
+    let cpu = flags.iter().any(|a| a == "--cpu");
+    let no_mmap = flags.iter().any(|a| a == "--no-mmap");
+    if let Err(msg) = rustymetal::offload::cli::validate_cli_combinations(&offload, no_mmap, cpu) {
+        eprintln!("{msg}");
+        usage();
+    }
+    let (Some(dir), Some(prompt)) = (pos.first().cloned(), pos.get(1).cloned()) else { usage() };
+    let max_new: usize = match pos.get(2) {
+        None => 64,
+        Some(s) => s.parse().unwrap_or_else(|_| {
+            eprintln!("max-tokens must be a non-negative integer, got {s:?}");
+            usage()
+        }),
+    };
+    if pos.len() > 3 {
+        usage();
+    }
+    Ok(Some(GenerateArgs {
+        flags,
+        params,
+        seed,
+        adapter,
+        fuse_adapter,
+        kv,
+        attn,
+        matmul,
+        mtp_draft_k,
+        mtp_min_accept,
+        draft_model_path,
+        draft_k,
+        use_jinja,
+        chat_template,
+        chat_template_kwargs,
+        system_prompt,
+        mmproj,
+        img_min,
+        img_max,
+        allow_mmproj_mismatch,
+        images,
+        offload,
+        low_mem,
+        dir,
+        prompt,
+        max_new,
+    }))
+}

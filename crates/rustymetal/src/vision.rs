@@ -271,6 +271,11 @@ impl VisionModel {
     }
 
     fn read_config(g: &Gguf) -> Result<VisionConfig> {
+        if g.get("prism.hadamard.version").is_some() {
+            return Err(Error::Unsupported(
+                "GGUF file with Hadamard-folded weights (prism.hadamard.*): the input rotation is not implemented".into(),
+            ));
+        }
         let arch = g.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
         if arch != "clip" {
             return Err(Error::Format(format!("mmproj: general.architecture is {arch:?}, expected \"clip\"")));
@@ -350,20 +355,32 @@ impl VisionModel {
     /// Override the token budget per image (`--image-min-tokens` / `--image-max-tokens`).
     /// Refused for `muse-glimmer-1.5`, whose sizing rule has no minimum.
     pub fn set_token_limits(&mut self, min_tokens: Option<usize>, max_tokens: Option<usize>) -> Result<()> {
+        crate::mmproj::validate_image_token_limits(min_tokens, max_tokens)?;
         let c = &mut self.config;
         if c.kind == ProjectorKind::MuseGlimmer15 && min_tokens.is_some_and(|n| n > 1) {
             return Err(Error::Unsupported(
                 "--image-min-tokens is not supported by the muse-glimmer-1.5 projector (its sizing rule has no minimum; use --image-max-tokens)".into(),
             ));
         }
-        let area = c.patch_size * c.patch_size * c.n_merge * c.n_merge;
-        if let Some(n) = max_tokens.filter(|&n| n > 0) {
-            c.size.max_pixels = n * area;
+        let area = c
+            .patch_size
+            .checked_mul(c.patch_size)
+            .and_then(|v| v.checked_mul(c.n_merge))
+            .and_then(|v| v.checked_mul(c.n_merge))
+            .ok_or_else(|| Error::Format("mmproj: patch area overflow".into()))?;
+        if let Some(n) = max_tokens {
+            c.size.max_pixels = n.checked_mul(area).ok_or_else(|| Error::InvalidArgument("--image-max-tokens pixel overflow".into()))?;
         }
-        if let Some(n) = min_tokens.filter(|&n| n > 0) {
-            c.size.min_pixels = n * area;
+        if let Some(n) = min_tokens {
+            c.size.min_pixels = n.checked_mul(area).ok_or_else(|| Error::InvalidArgument("--image-min-tokens pixel overflow".into()))?;
         }
-        c.size.min_pixels = c.size.min_pixels.min(c.size.max_pixels);
+        if c.size.min_pixels > c.size.max_pixels {
+            if min_tokens.is_some() && max_tokens.is_none() {
+                c.size.max_pixels = c.size.min_pixels;
+            } else {
+                c.size.min_pixels = c.size.max_pixels;
+            }
+        }
         Ok(())
     }
 

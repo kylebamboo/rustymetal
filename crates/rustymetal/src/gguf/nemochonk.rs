@@ -320,6 +320,7 @@ impl Gguf {
             arch,
             config,
             context_length: self.usize_key(&k("context_length"))?.map(|x| x as u64),
+            pooling_type: self.pooling_type_key(name)?,
             rope_scaling: RopeScaling::default(),
             mtp_layers,
             qwen4: None,
@@ -583,6 +584,8 @@ impl Gguf {
             media: None,
             sampling_arch: None,
             source_dir: None,
+            max_position_embeddings: None,
+            pooling_type: None,
             checkpoint_every: 0,
         })
     }

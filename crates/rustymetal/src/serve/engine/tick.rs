@@ -44,7 +44,7 @@ pub(in crate::serve) struct EngineState {
     pub(in crate::serve) radix: RadixPrefixCache,
     pub(in crate::serve) clock: u64,
     pub(in crate::serve) slots: Vec<EngineSlot>,
-    pub(in crate::serve) rerank_cache: KvCache,
+    pub(in crate::serve) rerank_cache: Option<KvCache>,
     pub(in crate::serve) vocab_trie: Option<VocabByteTrie>,
     /// `--cache-disk` persistent prompt cache.
     pub(in crate::serve) disk: Option<crate::serve::disk_cache::DiskPromptCache>,
@@ -89,11 +89,13 @@ pub fn run_engine_loop(
         super::slot_ops::run_slot_ops(&ctx, &mut st, work.slot_ops);
         admit_jobs(&ctx, &mut st, work.admit);
         run_embed_jobs(ctx.model, work.embed);
-        run_rerank_jobs(ctx.model, ctx.tok, &mut st.rerank_cache, work.rerank);
-        crate::serve::ctx_shift::shift_full_slots(
-            ctx.model, ctx.sched.ctx_size, ctx.sched.persist(), Some(ctx.sched), &mut st.slots,
-        );
-        step_slots(&ctx, &mut st);
+        run_rerank_jobs(ctx.model, ctx.tok, st.rerank_cache.as_mut(), work.rerank);
+        if !st.slots.is_empty() {
+            crate::serve::ctx_shift::shift_full_slots(
+                ctx.model, ctx.sched.ctx_size, ctx.sched.persist(), Some(ctx.sched), &mut st.slots,
+            );
+            step_slots(&ctx, &mut st);
+        }
         if let Some(disk) = st.disk.as_mut() {
             disk.drain_spills(ctx.model, ctx.kv_cfg, st.radix.take_spills());
         }
@@ -162,6 +164,16 @@ impl<'a> EngineCtx<'a> {
 impl EngineState {
     /// Startup: allocate every slot's KV cache (+ Qwen4 MTP state), the rerank cache and the vocab trie.
     pub(in crate::serve) fn new(ctx: &EngineCtx<'_>) -> Result<Self> {
+        if ctx.sched.embeddings_only() {
+            return Ok(EngineState {
+                radix: RadixPrefixCache::new(0),
+                clock: 0,
+                slots: Vec::new(),
+                rerank_cache: None,
+                vocab_trie: None,
+                disk: None,
+            });
+        }
         let (model, kv_cfg) = (ctx.model, ctx.kv_cfg);
         let mtp_head = (ctx.allow_spec_lookup && ctx.mtp_draft_k > 0 && model.adapter.is_none())
             .then(|| model.mtp_head())
@@ -208,7 +220,7 @@ impl EngineState {
         for s in &slots {
             ctx.sched.update_slot_rewind(s.id, s.rewind_ring.status());
         }
-        let rerank_cache = model.new_cache_with(kv_cfg)?;
+        let rerank_cache = Some(model.new_cache_with(kv_cfg)?);
         let vocab_trie = VocabByteTrie::build(ctx.tok, &ctx.stop_ids, model.config.vocab_size).ok();
         Ok(EngineState { radix, clock: 0, slots, rerank_cache, vocab_trie, disk })
     }
@@ -287,7 +299,13 @@ fn run_embed_jobs(model: &LlamaModel, embed_jobs: Vec<EmbedJob>) {
 }
 
 /// Phase 4: score each popped rerank job on the dedicated rerank cache and reply.
-fn run_rerank_jobs(model: &LlamaModel, tok: &Tokenizer, rerank_cache: &mut KvCache, rerank_jobs: Vec<RerankJob>) {
+fn run_rerank_jobs(model: &LlamaModel, tok: &Tokenizer, rerank_cache: Option<&mut KvCache>, rerank_jobs: Vec<RerankJob>) {
+    let Some(rerank_cache) = rerank_cache else {
+        for rj in rerank_jobs {
+            let _ = rj.tx.send(Err((400, "server started with --embeddings (use POST /v1/embeddings)".into())));
+        }
+        return;
+    };
     for rj in rerank_jobs {
         let res = crate::embed::rerank_documents(
             model,
@@ -658,7 +676,7 @@ pub(in crate::serve) fn run_aux_jobs(
         run_embed_jobs(ctx.model, embed);
     }
     if !rerank.is_empty() {
-        run_rerank_jobs(ctx.model, ctx.tok, &mut st.rerank_cache, rerank);
+        run_rerank_jobs(ctx.model, ctx.tok, st.rerank_cache.as_mut(), rerank);
     }
 }
 

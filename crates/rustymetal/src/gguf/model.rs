@@ -123,6 +123,8 @@ impl Gguf {
         if !rs_check.is_identity() {
             return Err(Error::Unsupported(format!("GGUF RoPE scaling {:?}", mc.rope_scaling)));
         }
+        let max_pos = mc.context_length.and_then(|v| usize::try_from(v).ok()).filter(|&v| v > 0);
+        let pooling_type = mc.pooling_type;
         let mut model = if mc.arch.is_inkling2() {
             self.load_inkling2_model(&mc, opts, moe_store.as_ref())?
         } else if mc.arch == Arch::Gemma4 {
@@ -148,6 +150,8 @@ impl Gguf {
             .get("general.architecture")
             .and_then(super::Value::as_str)
             .and_then(crate::serve::SamplingArch::from_arch_tag);
+        model.max_position_embeddings = max_pos;
+        model.pooling_type = pooling_type;
         if let Some(store) = &moe_store {
             crate::moe_store::attach_model_lookahead(store, &model);
         }

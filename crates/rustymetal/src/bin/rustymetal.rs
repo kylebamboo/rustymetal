@@ -23,7 +23,7 @@ mod embed;
 mod eval_ppl;
 #[path = "../../examples/full_train.rs"]
 mod full_train;
-#[path = "../../examples/generate.rs"]
+#[path = "../../examples/generate/main.rs"]
 mod generate;
 #[path = "../../examples/imatrix.rs"]
 mod imatrix;

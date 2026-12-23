@@ -67,11 +67,13 @@ adapter, attention & KV cache options:
                                    (default: 0.0, off; 0.35 is a starting value; single-slot path)
   --mtp-min-accept P               Rolling EMA acceptance threshold below which single-slot MTP backs off
                                    to periodic one-token re-probing (range [0, 1], default: 0.12)
-  --mmproj PATH                    Vision projector GGUF (qwen3vl_merger for Qwen4, gemma4v for Gemma 4,
-                                   muse-glimmer-1.5 for Muse Glimmer 1.5, pixtral for Mistral Small 4):
-                                   image input via OpenAI image_url data: URIs (docs/VISION.md);
-                                   with several models: -m ALIAS=PATH,mmproj=PATH
-  --image-min-tokens N / --image-max-tokens N  Token budget per image (default: the projector's)
+  -mm, --mmproj PATH               Multimodal projector GGUF (repeatable for vision + audio;
+                                   with several models: -m ALIAS=PATH,mmproj=PATH,mmproj=PATH)
+  --allow-mmproj-mismatch          Override non-structural --mmproj task/name-tag mismatch warning
+  --embeddings, --embedding        Embeddings-only mode (0 KV slots, 0 rerank cache, skips warmup;
+                                   refuses chat/completions/messages/rerank with HTTP 400)
+  --pooling auto|mean|cls|last|none Default pooling mode for /v1/embeddings (default: auto)
+  --image-min-tokens N / --image-max-tokens N  Token budget per image (default: the projector's; cap 8192)
   -md, --draft-model PATH          Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
                                    (lossless; disables --mtp; refused for hybrid/recurrent targets)
   --draft-max N                    Max draft tokens per verify step (1..=16, default: 4; alias --spec-draft-n-max)
