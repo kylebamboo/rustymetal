@@ -381,7 +381,7 @@ with 16-byte lane loads, restages it (as half for an f16 latent, bfloat for a bf
 scores (a partial `[8 keys x 8 heads]` tile per slice, summed across simdgroups in threadgroup memory) and as V for
 `P V` (simdgroup `s < dv / 64` owns columns `64 s .. 64 s + 63`, 8 `float` accumulator tiles). The softmax runs per head
 on 32-key blocks with a diagonal-matrix rescale of the accumulators only when a running maximum moved; the partials have
-the scalar kernel's layout, so `t1_attn_mla_reduce` is unchanged. Scope: `tq == 1`, f16 latent, or bf16 latent on Apple9+ (f16 / bf16 / f32
+the scalar kernel's layout and use the shared `t1_attn_mla_reduce`. Scope: `tq == 1`, f16 latent, or bf16 latent on Apple9+ (f16 / bf16 / f32
 queries), `dk` and `dv` multiples of 64 with `dk <= 576` (GLM-4.7-Flash, Mistral Small 4, DeepSeek-V2/V3/R1 and Kimi
 shapes), chosen at encode time from the shape and `GpuCaps::simdgroup_f16_f32` (Apple7+); everything else, including
 `tq` 2-16 and an f32 latent, keeps the scalar split-K kernel. Q is float, the staged latent keeps its type (never narrowed to half), scores and the output

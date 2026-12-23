@@ -172,6 +172,10 @@ inactive entries, `#![forbid(unsafe_code)]`, zero in-place `MTLBuffer` mutation)
   `inkling2_conv`, `mm_pos`, and optional `mtp_last_hc` (`<= 32 KiB`). Zero KV (`layers`, `qwen4_idx_*`, `mla_kv`)
   or `MtpState` KV handles are held; in-slot rewind reuses intact KV rows `0..token_len` in place (preserving
   `donatable(2, 2)` and avoiding CoW) and truncates `MtpState` in place to `token_len.saturating_sub(1)`.
+- **Checkpoint selection.** `TurnRewindRing::best_rewind_match` considers the pinned anchor and recent
+  turns. It checks `0 < token_len <= min(max_reuse, cache_len, prompt_tokens.len())` and
+  `tokens.len() == token_len` before hashing the prompt prefix. Among hash matches it picks the
+  longest checkpoint whose tokens are an exact prefix of both the cached tokens and the prompt.
 - **Capture & restore:** capture runs `try_contiguous` + `crate::eval` + `st.buffer().to_vec::<u8>` into
   `Box<[u8]>`; restore validates `(slot_id, cache_gen, lora, arch_fingerprint, kv_quant_tag, layer_count,
   layer_mask, tensor (dtype, shape, bytes), token_len <= cache.len())` atomically before any mutation, allocates

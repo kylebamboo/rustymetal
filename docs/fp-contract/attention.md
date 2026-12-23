@@ -1,4 +1,4 @@
-# FP Contract: Exact & Flash Attention
+# FP Contract: Exact, Flash & MLA Attention
 
 Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 
@@ -113,4 +113,19 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   the block's chain instead of before it, block size 16 or 64, segment size 256, the final division dropped)
   are each detected. Flash vs default attention is checked for closeness
   only.
+
+## Multi-head latent attention (MLA)
+
+- **Exact CPU views.** `run_mla_cpu` reads the half-open element range `[offset, offset + size)`
+  independently for contiguous Q and latent KV, then widens both inputs for `reference::mla::mla_attention`.
+  This also covers contiguous batch slices with nonzero storage offsets.
+- **Fast scalar split-K.** `t1_attn_mla_splitk` checks for NaN by f32 bits in both its vector and
+  scalar paths. A NaN in a participating score or accumulator marks the whole split partial
+  `[m, l, o[Dv]]` with quiet NaNs, including its max and normalizer. Keys outside the causal
+  visibility range are excluded from the split.
+- **Fast split-K reducer.** `t1_attn_mla_reduce` checks every split's max and normalizer for NaN
+  before applying the `l > 0` filter. A NaN in either field makes every output dimension in the
+  row a canonical quiet NaN. Otherwise an invalid normalization (`l_tot <= 0` or NaN), a NaN in
+  the combined output accumulator, or a NaN quotient emits a canonical quiet NaN for the affected
+  element through `t1_store_exact` (`F32 0x7fc00000`, `F16 0x7e00`, `BF16 0x7fc0`).
 

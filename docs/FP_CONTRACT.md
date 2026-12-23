@@ -210,9 +210,14 @@ Exact widening on load, `f32` accumulation, and RNE rounding at unfused tensor b
 
 Exact GQA scaled dot-product attention, causal skip, and bounded decode scratch ([FP_CONTRACT_ATTENTION_SCRATCH.md](FP_CONTRACT_ATTENTION_SCRATCH.md)): [fp-contract/attention.md](fp-contract/attention.md).
 
+Exact CPU latent KV views and Fast scalar split-K NaN propagation are covered under
+[Multi-head latent attention (MLA)](fp-contract/attention.md#multi-head-latent-attention-mla).
+
 ## Flash attention (opt-in; `reference::flash_attention` ↔ `flash_attention.metal`)
 
 Online softmax over 32-key blocks and 128-key segments (`AttnImpl::Flash`; window/quantised KV combinations in [FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md)): [fp-contract/attention.md](fp-contract/attention.md).
+
+[Fast split-K FlashDecoding bounds](FP_CONTRACT_FLASH_KV.md#fast-split-k-flashdecoding-bounds) covers causal window arithmetic and packed Q8 input validation.
 
 ## Quantised matmul family: f32 weights in the chain, pinned K segments
 
@@ -259,7 +264,7 @@ and shared GPU bucketing (`moe_bucket_sram` through 512 experts, `moe_bucket` ab
 
 ## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustymetal::kvcache`)
 
-Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, Block-H64 Stage-1 TurboQuant ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md)), atomic chunked prefill, and bit-preserving `KvCache::shrink_to_fit` / `shrink_to`: [fp-contract/kvcache.md](fp-contract/kvcache.md).
+Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, Block-H64 Stage-1 TurboQuant ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md)), atomic chunked prefill, turn-boundary rewind matching, and bit-preserving `KvCache::shrink_to_fit` / `shrink_to`: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 
 ## Linear attention (gated delta rule)
 
