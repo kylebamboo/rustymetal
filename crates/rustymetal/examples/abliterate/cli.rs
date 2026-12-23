@@ -65,6 +65,7 @@ pub struct Args {
     pub proj_mode: ProjectionMode,
     pub moe_experts: ExpertSelection,
     pub include_embed: bool,
+    pub allow_tied_embed: bool,
     pub project_bias: bool,
     pub dev: Device,
     pub attn: AttnImpl,
@@ -120,6 +121,7 @@ Extraction, steering & weight edit:
   --norm-preserving | --standard       Weight projection formula for excise (default --norm-preserving)
   --moe-experts none|all|top-k:K|thresh:T  MoE routed expert surgery policy (default: none)
   --include-embed                      Also right-project embed_tokens in --mode excise
+  --allow-tied-embed                   Allow --include-embed on tied embeddings (forces --standard on embed_tokens)
   --no-project-bias                    Leave linear biases untouched in --mode excise
   --max-new-tokens N                   Matched greedy preview tokens per eval prompt (default 24)
 
@@ -178,6 +180,7 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<A
     let mut proj_mode = ProjectionMode::NormPreserving;
     let mut moe_experts = ExpertSelection::None;
     let mut include_embed = false;
+    let mut allow_tied_embed = false;
     let mut project_bias = true;
     let mut max_layers_per_pass = DEFAULT_MAX_LAYERS_PER_PASS;
     let mut max_new_tokens = 24usize;
@@ -313,6 +316,7 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<A
                 };
             }
             "--include-embed" => include_embed = true,
+            "--allow-tied-embed" => allow_tied_embed = true,
             "--no-project-bias" => project_bias = false,
             "--cpu" => dev = Device::Cpu,
             "--attn" => match need(&mut it, "--attn")?.as_str() {
@@ -351,7 +355,7 @@ pub fn parse_args(mut it: impl Iterator<Item = String>) -> std::result::Result<A
         auto_alphas, allow_overlap, refusal_phrases, ppl_corpus, report_json, layers, target,
         op, alpha, method, ridge, trim_frac, rank, biproject, harmless_biproject_rank, add_special,
         max_layers_per_pass, max_new_tokens, save_dirs, load_dirs, out_dir, proj_mode, moe_experts,
-        include_embed, project_bias, dev, attn, verify_cpu,
+        include_embed, allow_tied_embed, project_bias, dev, attn, verify_cpu,
     })
 }
 

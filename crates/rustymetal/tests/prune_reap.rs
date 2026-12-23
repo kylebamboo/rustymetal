@@ -1,9 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
-//! Slice 2 (`prune-reap`) contract suite (`docs/FP_CONTRACT_PRUNE.md`): T0 `f64` hex goldens &
-//! left-association/order proofs, DeepSeek2-V3 14,848-pair 0-ULP JSON round-trip (`< 1 MiB`),
-//! `E2.1–E2.17` + `W2.1` + SIGBUS refusals, `CPU == GPU` 0-ULP `reap-collect` across `qwen3_moe`,
-//! `gemma4`, `inkling2_loop`, `nemotron_h` Latent-MoE, and `deepseek2` MTP, raw-byte GGUF/HF
-//! `reap-slice` (`16 KiB` alignment, `n_group > 1`, `ModuleList` renumber), and `PeakMemTracer`.
+//! Slice 2 (`prune-reap`) contract suite (`docs/FP_CONTRACT_PRUNE.md`).
 
 #[path = "support/tmp_path.rs"]
 mod tmp_path;
@@ -55,7 +51,7 @@ fn f32b(vals: &[f32]) -> Vec<u8> {
 }
 
 fn slice_opts(keep_experts: usize, top_k: Option<usize>) -> ReapSliceOptions {
-    ReapSliceOptions { keep_experts, criterion: ReapCriterion::ReapMean, top_k, on_tensor: None }
+    ReapSliceOptions { keep_experts, criterion: ReapCriterion::ReapMean, top_k, allow_unnormalized_softmax: false, on_tensor: None }
 }
 
 fn write_gguf(path: &Path, meta: &[(&str, Value)], tensors: &[(&str, GgmlType, &[usize], &[u8])]) {
@@ -379,7 +375,7 @@ fn reap_collect_cpu_gpu_zero_ulp_bos_filter_unpadded_tail_e2_17_and_hf_slice() {
     let sliced_hf = work.join("qwen3-moe-sliced");
     let bin = env!("CARGO_BIN_EXE_rustymetal");
     let cli = Command::new(bin)
-        .args(["prune", "reap-slice", "--input", hf_dir.to_str().unwrap(), "--reap", reap_json.to_str().unwrap(), "--output", sliced_hf.to_str().unwrap(), "--keep-experts", "2", "--top-k", "1"])
+        .args(["prune", "reap-slice", "--input", hf_dir.to_str().unwrap(), "--reap", reap_json.to_str().unwrap(), "--output", sliced_hf.to_str().unwrap(), "--keep-experts", "2", "--top-k", "1", "--allow-unnormalized-softmax"])
         .output()
         .unwrap();
     assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
@@ -397,7 +393,7 @@ fn reap_collect_cpu_gpu_zero_ulp_bos_filter_unpadded_tail_e2_17_and_hf_slice() {
     let v5_dir = work.join("qwen3-moe-v5");
     build_tiny_qwen3_moe_hf(&v5_dir, 4, 2, true, false);
     let v5_out = work.join("qwen3-moe-v5-sliced");
-    let rep = reap_slice_path(&v5_dir, &reap_json, &v5_out, &slice_opts(2, Some(2))).unwrap();
+    let rep = reap_slice_path(&v5_dir, &reap_json, &v5_out, &ReapSliceOptions { allow_unnormalized_softmax: true, ..slice_opts(2, Some(2)) }).unwrap();
     assert_eq!((rep.kept_experts, rep.sliced_tensors, rep.dropped_tensors), (2, 3, 0));
     assert_eq!(LlamaModel::load(&v5_out, Device::Cpu).unwrap().moe_geometry(), (2, 2));
 }
@@ -467,6 +463,8 @@ fn reap_slice_gguf_gemma4_inkling2_nemotron_gpt_oss_mtp_16k_align_and_e2_10_to_e
             ("deepseek2.expert_used_count", Value::Array(ArrayValue::U32(vec![0, 2, 2]))),
             ("deepseek2.expert_group_count", Value::U32(2)),
             ("deepseek2.expert_group_used_count", Value::U32(1)),
+            ("deepseek2.expert_gating_func", Value::U32(2)),
+            ("deepseek2.expert_weights_norm", Value::Bool(true)),
         ],
         &[
             ("blk.0.ffn_up.weight", GgmlType::F32, &[4, 2], &[0x11; 32]),
@@ -735,12 +733,7 @@ fn reap_slice_peak_mem_tracer_zero_metal_rss_hostmem_and_interrupt_atomicity() {
 
     let existing = root.join("existing-target.gguf");
     std::fs::write(&existing, b"keep-existing-gguf-bytes").unwrap();
-    let int_opts = ReapSliceOptions {
-        keep_experts: 2,
-        criterion: ReapCriterion::ReapMean,
-        top_k: Some(2),
-        on_tensor: Some(TensorHook(Arc::new(|idx| if idx == 2 { request_interrupt(); }))),
-    };
+    let int_opts = ReapSliceOptions { keep_experts: 2, criterion: ReapCriterion::ReapMean, top_k: Some(2), allow_unnormalized_softmax: false, on_tensor: Some(TensorHook(Arc::new(|idx| if idx == 2 { request_interrupt(); }))) };
     assert_eq!(reap_slice_path(&gguf_in, &reap_p, &existing, &int_opts).unwrap_err(), Error::Interrupted);
     assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing-gguf-bytes");
     let files: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();

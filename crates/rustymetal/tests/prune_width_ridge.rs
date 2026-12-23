@@ -330,7 +330,7 @@ fn t2_gram_and_rhs_dot_chain_parity_microbatch_unpadded_and_strip_sizes() {
 #[test]
 fn pass1_saliency_tie_break_ascending_order_and_unexcited_column_preservation() {
     let energy = [4.0_f64, 9.0, 9.0, 0.0, 16.0, 9.0];
-    let (keep_s, pruned_p, _) = select_saliency_columns_t0(&energy, &[1.0_f32; 6], 1, 6, 1, 3, 0, "down").unwrap();
+    let (keep_s, pruned_p, _) = select_saliency_columns_t0(&energy, &[1.0_f32; 6], 1, 6, 1, 3, 0, "down", None).unwrap();
     assert_eq!((keep_s, pruned_p), (vec![1, 2, 4], vec![0, 3, 5]));
 
     let (n_s, n_p, d_model, b) = (4usize, 2usize, 2usize, 8usize);

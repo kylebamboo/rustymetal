@@ -29,6 +29,7 @@ pub(super) struct PrunedLayerPayload {
     pub old_d_ff: usize,
     pub new_d_ff: usize,
     pub down_bytes: Vec<u8>,
+    pub down_bias_bytes: Option<Vec<u8>>,
 }
 
 pub(super) struct WriterStats {
@@ -79,6 +80,7 @@ enum GgufWidthAction {
     CopyVerbatim,
     SliceRows { layer: usize, fused_two: bool, row_bytes: usize },
     WriteDown { layer: usize },
+    WriteDownBias { layer: usize },
 }
 
 pub(super) struct GgufPlan {
@@ -108,7 +110,8 @@ impl GgufActiveWriter {
             let ready = match &self.plan.actions[self.cursor] {
                 GgufWidthAction::CopyVerbatim => true,
                 GgufWidthAction::SliceRows { layer, .. }
-                | GgufWidthAction::WriteDown { layer } => self.pending_payloads.contains_key(layer),
+                | GgufWidthAction::WriteDown { layer }
+                | GgufWidthAction::WriteDownBias { layer } => self.pending_payloads.contains_key(layer),
             };
             if !ready {
                 break;
@@ -156,6 +159,18 @@ impl GgufActiveWriter {
                     })?;
                     self.writer.write_tensor(&p.down_bytes)?;
                     self.streamed_bytes += p.down_bytes.len() as u64;
+                    self.sliced_tensors += 1;
+                    finished_layer = Some(*layer);
+                }
+                GgufWidthAction::WriteDownBias { layer } => {
+                    let p = self.pending_payloads.get(layer).ok_or_else(|| {
+                        Error::Internal(format!("width-ridge: missing payload for layer {layer}"))
+                    })?;
+                    let bias_bytes = p.down_bias_bytes.as_deref().ok_or_else(|| {
+                        Error::Internal(format!("width-ridge: missing down_bias payload for layer {layer}"))
+                    })?;
+                    self.writer.write_tensor(bias_bytes)?;
+                    self.streamed_bytes += bias_bytes.len() as u64;
                     self.sliced_tensors += 1;
                     finished_layer = Some(*layer);
                 }
@@ -347,6 +362,15 @@ impl PreparedWriter {
                                 });
                                 GgufWidthAction::WriteDown { layer: b }
                             }
+                            "ffn_down.bias" => {
+                                *layer_tensor_needs.entry(b).or_insert(0) += 1;
+                                out_specs.push(TensorSpec {
+                                    name: t.name.clone(),
+                                    ty: t.ty,
+                                    dims: t.dims.clone(),
+                                });
+                                GgufWidthAction::WriteDownBias { layer: b }
+                            }
                             _ => {
                                 out_specs.push(TensorSpec {
                                     name: t.name.clone(),
@@ -429,6 +453,7 @@ impl PreparedWriter {
                                     | "mlp.gate_proj.bias"
                                     | "mlp.up_proj.bias"
                                     | "mlp.gate_up_proj.bias"
+                                    | "mlp.down_proj.bias"
                             )
                         {
                             needed.insert(b);
@@ -660,6 +685,19 @@ impl CheckpointWriter {
                                 source: StreamPayloadSource::OwnedBytes(&p.down_bytes),
                             });
                             continue;
+                        }
+                        "mlp.down_proj.bias" => {
+                            if let Some(ref bias_bytes) = p.down_bias_bytes {
+                                st.sliced_tensors += 1;
+                                reader.release(t.begin, t.end);
+                                entries.push(StreamMixedEntry {
+                                    out_name: t.name.clone(),
+                                    dtype: t.dtype.clone(),
+                                    shape: t.shape.clone(),
+                                    source: StreamPayloadSource::OwnedBytes(bias_bytes),
+                                });
+                                continue;
+                            }
                         }
                         _ => {}
                     }

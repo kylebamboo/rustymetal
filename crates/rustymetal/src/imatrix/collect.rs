@@ -9,7 +9,7 @@
 use super::{Imatrix, ImatrixEntry, ImatrixFormat};
 use crate::linear::{GatedDeltaNet, conv_of_rows, l2_normalize_f32, sigmoid_f32, silu_f32, softplus_f32};
 use crate::llama4::{nope_temp_scale, scaled_tables_with_freqs};
-use crate::moe::{Experts, SparseMoe, combine, route, sigmoid};
+use crate::moe::{Experts, SparseMoe, combine, route, route_v3, sigmoid};
 use crate::nn::{FeedForward, LlamaModel, Mixer, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, MatmulImpl, Result};
 use reference::ops::add;
@@ -87,6 +87,21 @@ fn validate_model(model: &LlamaModel) -> Result<()> {
         return Err(Error::Unsupported(
             "Gemma 4 PLE / shared-KV models are not yet supported by imatrix (deferred to Slice 2)".into(),
         ));
+    }
+    if model.gpt_oss.is_some() {
+        return Err(Error::Unsupported("imatrix: gpt-oss models are not yet supported".into()));
+    }
+    if model.deepseek2.is_some() {
+        return Err(Error::Unsupported("imatrix: DeepSeek2 models are not yet supported".into()));
+    }
+    if model.glm5.is_some() {
+        return Err(Error::Unsupported("imatrix: GLM-5 models are not yet supported".into()));
+    }
+    if model.nemotron_h.is_some() {
+        return Err(Error::Unsupported("imatrix: Nemotron-H models are not yet supported".into()));
+    }
+    if model.nemochonk.is_some() {
+        return Err(Error::Unsupported("imatrix: NemoChonk models are not yet supported".into()));
     }
     if model.steer.is_some() {
         return Err(Error::Unsupported("imatrix: residual steering must be disabled during collection".into()));
@@ -544,6 +559,10 @@ fn moe_forward_tapped(
         let idx = l32.try_top_k(moe.top_k)?;
         let w = sigmoid(&l32.try_gather_last(&idx)?, dt)?;
         let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?.try_binary(&w.try_reshape(&[t, moe.top_k, 1])?, BinaryOp::Mul)?;
+        (idx, w, hb)
+    } else if moe.v3_routing.is_active() || moe.exp_probs_b.is_some() {
+        let (idx, w) = route_v3(&logits, moe.top_k, moe.norm_topk_prob, &moe.v3_routing, moe.exp_probs_b.as_ref(), dt)?;
+        let hb = h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, moe.top_k, d])?;
         (idx, w, hb)
     } else {
         let (idx, w) = route(&logits, moe.top_k, moe.norm_topk_prob, dt)?;

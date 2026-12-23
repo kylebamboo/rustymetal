@@ -189,25 +189,36 @@ pub(in crate::serve) fn peer_prefix_lcp(
     if best >= MIN_LEARNED_PREFIX_TOKENS { best } else { 0 }
 }
 
+fn reusable_cached_tokens(slot: &EngineSlot) -> &[u32] {
+    let n = slot.shifted_keep.map_or(slot.cached_tokens.len(), |k| k.min(slot.cached_tokens.len()));
+    &slot.cached_tokens[..n]
+}
+
 pub(in crate::serve) fn plan_slot_reuse(
     slot: &EngineSlot,
     job: &GenerationJob,
     allow_prefix_reuse: bool,
 ) -> ReusePlan {
+    let cached = reusable_cached_tokens(slot);
     if !allow_prefix_reuse
         || !job.cache_prompt
         || job.prompt_tokens.len() <= 1
-        || slot.cached_tokens.is_empty()
+        || cached.is_empty()
         || slot.lora.key != job.lora
     {
         return ReusePlan::Fresh;
     }
     let max_reuse = job.prompt_tokens.len() - 1;
-    if slot.cached_tokens.len() <= max_reuse && job.prompt_tokens.starts_with(&slot.cached_tokens) {
-        return ReusePlan::Continue(slot.cached_tokens.len());
+    if cached.len() <= max_reuse && job.prompt_tokens.starts_with(cached) {
+        if cached.len() == slot.cached_tokens.len() {
+            return ReusePlan::Continue(cached.len());
+        }
+        if !slot.cache.has_recurrent_state() {
+            return ReusePlan::TruncateStateless(cached.len());
+        }
     }
     if !slot.cache.has_recurrent_state() {
-        let lcp = common_prefix_len(&slot.cached_tokens, &job.prompt_tokens).min(max_reuse);
+        let lcp = common_prefix_len(cached, &job.prompt_tokens).min(max_reuse);
         return if lcp > 0 {
             ReusePlan::TruncateStateless(lcp)
         } else {
@@ -219,7 +230,8 @@ pub(in crate::serve) fn plan_slot_reuse(
         (n > 0
             && n <= max_reuse
             && n <= slot.cache.len()
-            && slot.cached_tokens.starts_with(&a.tokens)
+            && n <= cached.len()
+            && cached.starts_with(&a.tokens)
             && job.prompt_tokens.starts_with(&a.tokens))
         .then_some(n)
     };
@@ -248,10 +260,10 @@ pub(in crate::serve) fn plan_slot_reuse(
         slot.id,
         slot.cache_gen,
         &slot.lora.key,
-        &slot.cached_tokens,
+        cached,
         &job.prompt_tokens,
         max_reuse,
-        slot.cache.len(),
+        slot.cache.len().min(cached.len()),
     );
     let anchor_len = best_anchor.map_or(0, |(n, _)| n);
     if let Some(cp) = best_ring
@@ -430,11 +442,13 @@ pub(in crate::serve) fn select_idle_slot(
             .enumerate()
             .filter(|(_, s)| s.active.is_none())
             .filter_map(|(i, s)| {
+                let cached = reusable_cached_tokens(s);
+                let cached_len = cached.len();
                 let slot_n = plan_slot_reuse(s, job, true).tokens();
                 let eff_n = slot_n.max(radix_reuse);
-                let lcp = common_prefix_len(&s.cached_tokens, &job.prompt_tokens).min(max_reuse);
-                let protect_hot = (!s.rewind_ring.is_empty() || s.cached_tokens.len() >= 1024)
-                    && lcp.saturating_mul(2) < s.cached_tokens.len();
+                let lcp = common_prefix_len(cached, &job.prompt_tokens).min(max_reuse);
+                let protect_hot = (!s.rewind_ring.is_empty() || cached_len >= 1024)
+                    && lcp.saturating_mul(2) < cached_len;
                 let tier = if eff_n > 0 {
                     (2u8, eff_n)
                 } else if lcp >= MIN_LEARNED_PREFIX_TOKENS && !protect_hot {
@@ -445,7 +459,7 @@ pub(in crate::serve) fn select_idle_slot(
                 // Prefer native in-place reuse only when the slot beats radix reuse, wastes 0
                 // tokens, or holds no rewind ring with <= 1024 wasted tokens (so short side-calls
                 // never evict a hot coding slot while another slot sits empty or cheaper).
-                let wasted_if_native = s.cached_tokens.len().saturating_sub(slot_n);
+                let wasted_if_native = cached_len.saturating_sub(slot_n);
                 let native = u8::from(
                     slot_n > 0
                         && slot_n >= radix_reuse
@@ -456,7 +470,7 @@ pub(in crate::serve) fn select_idle_slot(
                 let wasted = if native != 0 {
                     wasted_if_native
                 } else {
-                    s.cached_tokens.len()
+                    cached_len
                 };
                 Some((
                     i,
@@ -479,12 +493,15 @@ pub(in crate::serve) fn select_idle_slot(
         .iter()
         .enumerate()
         .filter(|(_, s)| s.active.is_none())
-        .min_by_key(|(_, s)| (
-            !s.cached_tokens.is_empty(),
-            !s.rewind_ring.is_empty(),
-            s.cached_tokens.len(),
-            s.last_used,
-        ))
+        .min_by_key(|(_, s)| {
+            let cached_len = reusable_cached_tokens(s).len();
+            (
+                cached_len > 0,
+                !s.rewind_ring.is_empty(),
+                cached_len,
+                s.last_used,
+            )
+        })
         .map(|(i, _)| i)
 }
 
@@ -697,5 +714,30 @@ mod tests {
         assert!(slot.rewind_ring.is_empty());
         assert!(slot.cached_tokens.is_empty());
         assert_eq!(slot.cache.len(), 0);
+    }
+
+    #[test]
+    fn shifted_slot_caps_plan_and_idle_selection_to_shifted_keep() {
+        // Slot 0 holds 32 cached tokens, but was context-shifted with shifted_keep = Some(4):
+        // positions 4..32 no longer match a fresh prefill and MUST NOT be counted as reusable.
+        // Slot 1 holds 12 unshifted cached tokens matching the prompt.
+        let prompt: Vec<u32> = (1..=40).collect();
+        let job = dummy_job(prompt);
+
+        let mut shifted = slot_with_tokens(0, (1..=32).collect(), false, 10);
+        shifted.shifted_keep = Some(4);
+        assert!(matches!(plan_slot_reuse(&shifted, &job, true), ReusePlan::TruncateStateless(4)));
+
+        let unshifted = slot_with_tokens(1, (1..=12).collect(), false, 5);
+        assert!(matches!(plan_slot_reuse(&unshifted, &job, true), ReusePlan::Continue(12)));
+
+        // Slot 1 (12 reusable tokens) must beat shifted Slot 0 (only 4 reusable tokens, not 32).
+        let slots = vec![shifted, unshifted];
+        assert_eq!(select_idle_slot(&slots, &job, true, 0), Some(1));
+
+        // shifted_keep == Some(0) exposes 0 reusable tokens -> ReusePlan::Fresh.
+        let mut shifted_zero = slot_with_tokens(0, (1..=32).collect(), false, 10);
+        shifted_zero.shifted_keep = Some(0);
+        assert!(matches!(plan_slot_reuse(&shifted_zero, &job, true), ReusePlan::Fresh));
     }
 }

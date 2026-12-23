@@ -68,6 +68,7 @@ fn phase2_excise_model_export_and_rank1_lora_equivalence() {
     let mut mc = build_dense(Device::Cpu, Dtype::BF16);
     let mut ecfg = ExciseConfig::dense_default(LAYERS);
     ecfg.include_embed = true;
+    ecfg.allow_tied_embed = true;
     let rep_g = excise_model(&mut mg, &bundle, &ecfg).unwrap();
     let rep_c = excise_model(&mut mc, &bundle, &ecfg).unwrap();
     assert_eq!(rep_g, rep_c);
@@ -93,6 +94,7 @@ fn phase2_excise_model_export_and_rank1_lora_equivalence() {
         include_attn_out: true,
         include_mlp_down: true,
         include_embed: false,
+        allow_tied_embed: false,
         project_bias: false,
         moe_experts: ExpertSelection::None,
     };
@@ -304,6 +306,7 @@ fn phase2_gguf_q8_and_moe_shared_expert_rank1_lora_and_empty_excise_guard() {
         include_attn_out: false,
         include_mlp_down: false,
         include_embed: false,
+        allow_tied_embed: false,
         project_bias: true,
         moe_experts: ExpertSelection::None,
     };
@@ -523,6 +526,7 @@ fn phase5a_trimmed_multibiproject_and_rank_k_subspace_steer_excise_lora() {
         include_attn_out: true,
         include_mlp_down: true,
         include_embed: false,
+        allow_tied_embed: false,
         project_bias: false,
         moe_experts: ExpertSelection::None,
     };

@@ -183,6 +183,7 @@ pub(super) fn build_pruned_mlp(
     mlp: &Mlp,
     keep_s_u32: &[u32],
     down_new_arr: Array,
+    down_bias_override: Option<Array>,
     dev: Device,
 ) -> Result<Mlp> {
     let idx = Array::from_indices(keep_s_u32, &[keep_s_u32.len()], dev)?;
@@ -214,7 +215,8 @@ pub(super) fn build_pruned_mlp(
             return Err(Error::Unsupported("width-ridge: grouped quantised gate_up".into()));
         }
     };
-    let (_, down_bias) = dense_linear_array(&mlp.down, 0, "down")?;
+    let (_, orig_down_bias) = dense_linear_array(&mlp.down, 0, "down")?;
+    let down_bias = down_bias_override.or(orig_down_bias);
     Ok(Mlp { gate_up, down: Linear::Dense { w: down_new_arr, bias: down_bias } })
 }
 
@@ -224,7 +226,7 @@ pub(super) fn eval_dense_z_and_weighted(
     nh_up_down: Option<(&Linear, &Linear)>,
     h_mlp_2d: &Array,
     token_weight: TokenWeight,
-) -> Result<(Array, Option<Array>)> {
+) -> Result<(Array, Option<Array>, Option<Array>)> {
     let mm = MatmulImpl::Exact;
     let (z_act, down_lin) = match act_kind {
         ActKind::Swiglu => {
@@ -251,7 +253,7 @@ pub(super) fn eval_dense_z_and_weighted(
     };
     let z_f32 = z_act.try_astype(Dtype::F32)?;
     if token_weight == TokenWeight::None {
-        return Ok((z_f32, None));
+        return Ok((z_f32, None, None));
     }
     let dev = z_f32.device();
     let y_t = down_lin.forward_with(&z_act, mm)?.try_astype(Dtype::F32)?;
@@ -259,7 +261,7 @@ pub(super) fn eval_dense_z_and_weighted(
     let denom = rms.try_binary(&Array::scalar(1e-6_f32, dev)?, BinaryOp::Add)?;
     let scale = Array::scalar(1.0_f32, dev)?.try_binary(&denom, BinaryOp::Div)?;
     let z_w = z_f32.try_binary(&scale, BinaryOp::Mul)?;
-    Ok((z_w, Some(y_t)))
+    Ok((z_w, Some(y_t), Some(scale)))
 }
 
 pub(super) fn generic_mixer_u(model: &LlamaModel, layer_idx: usize, x: &Array) -> Result<Array> {

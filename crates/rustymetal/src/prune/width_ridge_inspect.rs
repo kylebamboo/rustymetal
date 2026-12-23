@@ -20,6 +20,8 @@ pub(super) const CONFIG_FILE: &str = "config.json";
 pub(super) struct DenseLayerFileInfo {
     pub down_dtype: Dtype,
     pub down_tensor_name: String,
+    pub down_bias_dtype: Option<Dtype>,
+    pub down_bias_tensor_name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +100,24 @@ fn inspect_gguf_dense_mlp(input: &Path) -> Result<CheckpointSpec> {
         .and_then(Value::as_str)
         .ok_or_else(|| Error::Format("width-ridge: GGUF missing general.architecture".into()))?
         .to_string();
+    if arch == "nemochonk" {
+        return Err(Error::Unsupported("width-ridge: NemoChonk models are not supported".into()));
+    }
+    if arch == "gemma4"
+        && (g
+            .get(&format!("{arch}.embedding_length_per_layer_input"))
+            .and_then(gguf_usize_or_first)
+            .unwrap_or(0)
+            > 0
+            || g.get(&format!("{arch}.attention.shared_kv_layers"))
+                .and_then(gguf_usize_or_first)
+                .unwrap_or(0)
+                > 0)
+    {
+        return Err(Error::Unsupported(
+            "width-ridge: Gemma 4 PLE / shared-KV models are not supported".into(),
+        ));
+    }
     let ff_key = format!("{arch}.feed_forward_length");
     if matches!(g.get(&ff_key), Some(Value::Array(_)))
         && !matches!(arch.as_str(), "nemotron_h" | "nemotron_h_moe")
@@ -123,6 +143,7 @@ fn inspect_gguf_dense_mlp(input: &Path) -> Result<CheckpointSpec> {
         })?;
 
     let mut down_by_layer: BTreeMap<usize, (&TensorInfo, Dtype)> = BTreeMap::new();
+    let mut down_bias_by_layer: BTreeMap<usize, (&TensorInfo, Dtype)> = BTreeMap::new();
     let mut up_by_layer: BTreeMap<usize, &TensorInfo> = BTreeMap::new();
     let mut gate_by_layer: BTreeMap<usize, &TensorInfo> = BTreeMap::new();
 
@@ -168,6 +189,12 @@ fn inspect_gguf_dense_mlp(input: &Path) -> Result<CheckpointSpec> {
                     }
                     gate_by_layer.insert(b, t);
                 }
+                "ffn_down.bias" => {
+                    if t.dims.len() != 1 {
+                        return Err(Error::Format(format!("{}: expected 1-D tensor", t.name)));
+                    }
+                    down_bias_by_layer.insert(b, (t, dt));
+                }
                 _ => {}
             }
         }
@@ -209,11 +236,25 @@ fn inspect_gguf_dense_mlp(input: &Path) -> Result<CheckpointSpec> {
         } else {
             uniform_d_ff = Some(d_ff);
         }
+        let (down_bias_dtype, down_bias_tensor_name) = match down_bias_by_layer.get(&b) {
+            Some(&(bt, bdt)) => {
+                if bt.dims != [d_model] {
+                    return Err(Error::Format(format!(
+                        "width-ridge: blk.{b} ffn_down.bias dims {:?} mismatch d_model {d_model}",
+                        bt.dims
+                    )));
+                }
+                (Some(bdt), Some(bt.name.clone()))
+            }
+            None => (None, None),
+        };
         dense_layers.insert(
             b,
             DenseLayerFileInfo {
                 down_dtype: down_dt,
                 down_tensor_name: down_t.name.clone(),
+                down_bias_dtype,
+                down_bias_tensor_name,
             },
         );
     }
@@ -237,6 +278,19 @@ fn inspect_hf_dense_mlp(input: &Path) -> Result<CheckpointSpec> {
         .or_else(|| root_cfg.get("model_type"))
         .and_then(Json::as_str)
         .unwrap_or("hf");
+    if matches!(arch, "nemochonk" | "nemotron_shortcut")
+        || matches!(root_cfg.get("model_type").and_then(Json::as_str), Some("nemochonk" | "nemotron_shortcut"))
+    {
+        return Err(Error::Unsupported("width-ridge: NemoChonk models are not supported".into()));
+    }
+    if matches!(arch, "gemma4" | "gemma4_text")
+        && (tc.get("hidden_size_per_layer_input").and_then(Json::as_u64).unwrap_or(0) > 0
+            || tc.get("num_kv_shared_layers").and_then(Json::as_u64).unwrap_or(0) > 0)
+    {
+        return Err(Error::Unsupported(
+            "width-ridge: Gemma 4 PLE / shared-KV models are not supported".into(),
+        ));
+    }
     if tc.get("intermediate_size").is_some_and(|v| v.as_array().is_some()) {
         return Err(Error::Unsupported(format!(
             "width-ridge: {arch}.feed_forward_length is an array (per-layer values are not supported)"
@@ -267,6 +321,7 @@ fn inspect_hf_dense_mlp(input: &Path) -> Result<CheckpointSpec> {
         .unwrap_or_else(|| String::from("model."));
 
     let mut down_by_layer: BTreeMap<usize, (String, Dtype, Vec<usize>)> = BTreeMap::new();
+    let mut down_bias_by_layer: BTreeMap<usize, (String, Dtype, Vec<usize>)> = BTreeMap::new();
     let mut up_shapes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut gate_shapes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut fused_shapes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -325,6 +380,12 @@ fn inspect_hf_dense_mlp(input: &Path) -> Result<CheckpointSpec> {
                     "mlp.gate_up_proj.weight" => {
                         fused_shapes.insert(b, t.shape.clone());
                     }
+                    "mlp.down_proj.bias" => {
+                        if t.shape.len() != 1 {
+                            return Err(Error::Format(format!("{}: expected 1-D tensor", t.name)));
+                        }
+                        down_bias_by_layer.insert(b, (t.name.clone(), dt, t.shape.clone()));
+                    }
                     _ => {}
                 }
             }
@@ -368,11 +429,24 @@ fn inspect_hf_dense_mlp(input: &Path) -> Result<CheckpointSpec> {
         } else {
             uniform_d_ff = Some(d_ff);
         }
+        let (down_bias_dtype, down_bias_tensor_name) = match down_bias_by_layer.get(&b) {
+            Some((bname, bdt, bsh)) => {
+                if bsh.as_slice() != [d_model] {
+                    return Err(Error::Format(format!(
+                        "width-ridge: layer {b} mlp.down_proj.bias shape {bsh:?} mismatch d_model {d_model}"
+                    )));
+                }
+                (Some(*bdt), Some(bname.clone()))
+            }
+            None => (None, None),
+        };
         dense_layers.insert(
             b,
             DenseLayerFileInfo {
                 down_dtype: *dt,
                 down_tensor_name: tname.clone(),
+                down_bias_dtype,
+                down_bias_tensor_name,
             },
         );
     }

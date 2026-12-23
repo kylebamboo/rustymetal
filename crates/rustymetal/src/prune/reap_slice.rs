@@ -44,7 +44,38 @@ pub struct ReapSliceOptions {
     pub keep_experts: usize,
     pub criterion: ReapCriterion,
     pub top_k: Option<usize>,
+    pub allow_unnormalized_softmax: bool,
     pub on_tensor: Option<TensorHook>,
+}
+
+fn check_unnormalized_softmax(unnorm: bool, allow: bool) -> Result<()> {
+    if !unnorm { return Ok(()); }
+    if !allow { return Err(Error::Unsupported("reap-slice: unnormalized softmax router (norm_topk_prob == false) would inflate surviving expert weights after pruning; pass --allow-unnormalized-softmax to override".into())); }
+    eprintln!("reap-slice: WARNING: slicing unnormalized softmax router (norm_topk_prob == false) under --allow-unnormalized-softmax; surviving expert weights will be inflated after pruning");
+    Ok(())
+}
+
+fn is_gguf_unnormalized_softmax(g: &Gguf, arch: &str) -> Result<bool> {
+    let k = |s: &str| format!("{arch}.{s}");
+    if matches!(g.get(&k("expert_gating_func")).and_then(gguf_usize_or_first), Some(2 | 3))
+        || (g.get(&k("expert_gating_func")).is_none() && matches!(arch, "llama4" | "gpt-oss" | "gpt_oss" | "minicpm5_moe" | "minicpm5moe" | "nemotron_h" | "nemotron_h_moe" | "lfm2moe" | "nemochonk" | "inkling2" | "inkling2_loop" | "kimi-linear"))
+    { return Ok(false); }
+    let norm = match g.get(&k("expert_weights_norm")) {
+        Some(v) => v.as_bool().ok_or_else(|| Error::Format(format!("reap-slice: {} must be a bool", k("expert_weights_norm"))))?,
+        None => matches!(arch, "llama" | "qwen3moe" | "qwen35moe" | "qwen4exp" | "inkling2" | "inkling2_loop" | "kimi-linear" | "minicpm5_moe" | "gemma4" | "mistral4"),
+    };
+    Ok(!norm)
+}
+
+fn is_hf_unnormalized_softmax(tc: &Json, mt: &str) -> Result<bool> {
+    if tc.get("scoring_func").and_then(Json::as_str) == Some("sigmoid") || tc.get("moe_router_activation_func").and_then(Json::as_str) == Some("sigmoid") || mt.starts_with("llama4")
+        || matches!(mt, "gpt_oss" | "gpt-oss" | "nemotron_h" | "nemotron_h_moe" | "lfm2_moe" | "lfm2moe" | "nemochonk" | "nemotron_shortcut" | "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text" | "kimi_linear" | "kimi-linear" | "minicpm5_moe")
+    { return Ok(false); }
+    let norm = match tc.get("norm_topk_prob").filter(|v| !v.is_null()) {
+        Some(v) => v.as_bool().ok_or_else(|| Error::Format("reap-slice: config.json norm_topk_prob must be a boolean".into()))?,
+        None => mt.starts_with("qwen3_vl_moe") || mt.starts_with("qwen3_5_moe") || matches!(mt, "mixtral" | "gemma4" | "gemma4_text" | "qwen4" | "qwen4exp"),
+    };
+    Ok(!norm)
 }
 
 /// Summary returned by [`reap_slice_path`].
@@ -258,6 +289,7 @@ fn slice_gguf_file(
     }
 
     let (arch, spec) = discover_gguf_spec(&g)?;
+    check_unnormalized_softmax(is_gguf_unnormalized_softmax(&g, &arch)?, opts.allow_unnormalized_softmax)?;
     let plan = reap.select_experts(&spec, opts.keep_experts, opts.top_k, opts.criterion)?;
 
     let mut actions = Vec::with_capacity(g.tensors().len());
@@ -477,11 +509,15 @@ fn classify_hf_tensor(
     );
     let is_1d = matches!(
         tail,
-        "mlp.gate.bias" | "mlp.gate.e_score_correction_bias" | "mlp.exp_probs_b.bias" | "router.per_expert_scale"
+        "mlp.gate.bias" | "mlp.gate.e_score_correction_bias" | "mlp.exp_probs_b" | "mlp.exp_probs_b.bias"
+            | "exp_probs_b" | "exp_probs_b.bias" | "router.per_expert_scale" | "router_biases"
+            | "router_biases.bias" | "mlp.router_biases" | "mlp.router_biases.bias"
+            | "feed_forward.router_biases" | "feed_forward.router_biases.bias"
     );
     let mentions_moe = is_3d || is_2d || is_1d
         || tail.contains("experts.") || tail.contains("switch_mlp.") || tail.starts_with("router.")
-        || tail.starts_with("mlp.gate.") || tail.starts_with("block_sparse_moe.gate.");
+        || tail.starts_with("mlp.gate.") || tail.starts_with("block_sparse_moe.gate.")
+        || tail.contains("router_bias") || tail.contains("exp_probs_b");
     if !mentions_moe {
         return keep_same();
     }
@@ -602,6 +638,7 @@ fn slice_hf_dir(
         is_inkling2_loop: mt == "inkling2_loop",
         is_nemotron_h_latent: false,
     };
+    check_unnormalized_softmax(is_hf_unnormalized_softmax(tc, mt)?, opts.allow_unnormalized_softmax)?;
     let plan = reap.select_experts(&spec, opts.keep_experts, opts.top_k, opts.criterion)?;
 
     let mut shard_plans = Vec::with_capacity(shard_names.len());

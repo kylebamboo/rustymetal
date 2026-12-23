@@ -13,7 +13,7 @@ use crate::moe::{SparseMoe, V3RoutingConfig, route, route_v3};
 use crate::nemotron_h::{NhKind, NhMixer, NhMoe};
 use crate::nn::{FeedForward, LlamaModel};
 use crate::tokenizer::Tokenizer;
-use crate::{Array, BinaryOp, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
+use crate::{Array, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
@@ -358,9 +358,7 @@ pub(crate) fn tap_sparse_moe(
     moe: &SparseMoe, logits: &Array, idx: &Array, w_fwd: &Array, y: &Array, out: &Array, dt: Dtype,
 ) -> Result<()> {
     let w_reap = if moe.sigmoid_pre_input {
-        let w32 = w_fwd.try_astype(Dtype::F32)?;
-        let denom = w32.try_sum_axes(&[-1], true)?.try_binary(&Array::scalar(1e-20_f32, w32.device())?, BinaryOp::Add)?;
-        w32.try_binary(&denom, BinaryOp::Div)?.try_astype(dt)?
+        Array::scalar(1.0, w_fwd.device())?.try_broadcast_to(w_fwd.shape())?.try_astype(dt)?
     } else if moe.norm_topk_prob {
         w_fwd.clone()
     } else if moe.v3_routing.is_active() || moe.exp_probs_b.is_some() {

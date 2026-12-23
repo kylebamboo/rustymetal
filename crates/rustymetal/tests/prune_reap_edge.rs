@@ -43,6 +43,7 @@ fn slice_opts(keep_experts: usize, top_k: Option<usize>) -> ReapSliceOptions {
         keep_experts,
         criterion: ReapCriterion::ReapMean,
         top_k,
+        allow_unnormalized_softmax: false,
         on_tensor: None,
     }
 }
@@ -420,7 +421,7 @@ fn hf_trailing_moe_and_router_companion_fail_closed_e2_10_and_mixtral_topk_confi
         vec![Some(ReapBlock { token_passes: 4, fire: vec![1; 4], wsum: vec![7.0, 1.0, 8.0, 2.0] })],
     );
     std::fs::write(&reap_p, reap.to_json_bytes().unwrap()).unwrap();
-    let cfg_1l = r#"{"model_type":"qwen3_moe","num_hidden_layers":1,"num_experts":4,"num_experts_per_tok":2}"#;
+    let cfg_1l = r#"{"model_type":"qwen3_moe","num_hidden_layers":1,"num_experts":4,"num_experts_per_tok":2,"norm_topk_prob":true}"#;
 
     // (4a) Trailing `b >= num_hidden_layers` MoE tensors fail closed with verbatim E2.10 (both router/fused and ModuleList).
     for (tag, extra_name, extra_shape, extra_bytes) in [

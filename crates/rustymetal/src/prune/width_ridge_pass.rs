@@ -47,6 +47,16 @@ pub(super) fn run_width_ridge_layers(
     opts: &WidthRidgeOptions,
     writer: &mut CheckpointWriter,
 ) -> Result<()> {
+    if model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+        return Err(Error::Unsupported(
+            "width-ridge: Gemma 4 PLE / shared-KV models are not supported".into(),
+        ));
+    }
+    if model.nemochonk.is_some() {
+        return Err(Error::Unsupported(
+            "width-ridge: NemoChonk models are not supported".into(),
+        ));
+    }
     if model.nanbeige.is_some()
         || model.inkling2.is_some()
         || model.qwen4.is_some()
@@ -164,6 +174,7 @@ pub(super) fn run_width_ridge_layers(
                     strip_rows,
                     dev,
                     opts,
+                    None,
                     &mut scratch_f32,
                     &mut scratch_aux,
                     &mut scratch_u16,
@@ -305,6 +316,7 @@ pub(super) fn run_width_ridge_layers(
                     strip_rows,
                     dev,
                     opts,
+                    None,
                     &mut scratch_f32,
                     &mut scratch_aux,
                     &mut scratch_u16,
@@ -442,6 +454,36 @@ pub(super) fn run_width_ridge_layers(
             }
         }
 
+        let post_norm_gain: Option<Vec<f64>> = if let Some(g4) = &model.gemma4 {
+            let gl = &g4.layers[i];
+            gl.post_ffn_norm.weight.read_f32_with_scratch(&mut scratch_f32, &mut scratch_u16)?;
+            let mut g: Vec<f64> = scratch_f32.iter().map(|&v| f64::from(v)).collect();
+            if let Some(moe) = &gl.moe {
+                moe.post_ffw_norm_1
+                    .weight
+                    .read_f32_with_scratch(&mut scratch_aux, &mut scratch_u16)?;
+                if scratch_aux.len() != g.len() {
+                    return Err(Error::Internal(format!(
+                        "width-ridge: Gemma 4 post_ffw_norm_1 length {} != post_ffn_norm length {} at layer {i}",
+                        scratch_aux.len(),
+                        g.len()
+                    )));
+                }
+                for (gm, &g1) in g.iter_mut().zip(scratch_aux.iter()) {
+                    *gm *= f64::from(g1);
+                }
+            }
+            Some(g)
+        } else if let Some(mu) = &model.muse {
+            mu.layers[i]
+                .post_ffn_norm
+                .weight
+                .read_f32_with_scratch(&mut scratch_f32, &mut scratch_u16)?;
+            Some(scratch_f32.iter().map(|&v| f64::from(v)).collect())
+        } else {
+            None
+        };
+
         let act_kind = if is_gemma4 { ActKind::Geglu } else { ActKind::Swiglu };
         let (payload, pruned_mlp) = {
             let FeedForward::Dense(ref mlp) = model.layers[i].mlp else {
@@ -460,6 +502,7 @@ pub(super) fn run_width_ridge_layers(
                 strip_rows,
                 dev,
                 opts,
+                post_norm_gain.as_deref(),
                 &mut scratch_f32,
                 &mut scratch_aux,
                 &mut scratch_u16,

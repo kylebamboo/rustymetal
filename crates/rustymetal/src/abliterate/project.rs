@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 /// Minimum column/row norm threshold below which norm-preserving rescaling is skipped
 /// to prevent division by zero or amplification of numerical noise.
 pub const NORM_PRESERVE_EPS: f32 = 1e-12;
-/// Minimum relative post-projection norm (`norm_new >= 0.15 * norm_orig`) required for
+/// Minimum relative post-projection norm (`norm_new > max(0.2 * norm_orig, 1e-12)`) required for
 /// norm-preserving rescaling, preventing 50x–250x amplification of BF16/F16 rounding noise
 /// on columns nearly collinear with the projected direction (`docs/FP_CONTRACT_ABLITERATE.md`).
-pub const NORM_PRESERVE_REL_FLOOR: f32 = 0.15;
+pub const NORM_PRESERVE_REL_FLOOR: f32 = 0.2;
 /// Maximum norm-preserving rescaling multiplier (`norm_orig / norm_new`).
 pub const NORM_PRESERVE_MAX_RATIO: f32 = 2.0;
 
@@ -47,8 +47,12 @@ pub struct ExciseConfig {
     /// Project MLP `down_proj` (and MoE `shared_expert.down_proj` when present).
     pub include_mlp_down: bool,
     /// Also right-project `embed_tokens` using the best direction in the bundle.
-    /// Note: on `tie_word_embeddings` models (`lm_head == None`), this also updates the tied output head.
+    /// Note: on `tie_word_embeddings` models (`lm_head == None`), this also updates the tied output head
+    /// and is refused unless [`Self::allow_tied_embed`] is true (which forces `ProjectionMode::Standard`).
     pub include_embed: bool,
+    /// Explicit opt-in allowing [`Self::include_embed`] on models with tied embeddings (`lm_head == None`);
+    /// forces `ProjectionMode::Standard` on `embed_tokens`.
+    pub allow_tied_embed: bool,
     /// Also project biases on targeted `Linear` layers when present.
     pub project_bias: bool,
     /// Selective projection policy for packed MoE `experts.down_proj` (`[E, D, I]`).
@@ -66,6 +70,7 @@ impl ExciseConfig {
             include_attn_out: true,
             include_mlp_down: true,
             include_embed: false,
+            allow_tied_embed: false,
             project_bias: true,
             moe_experts: ExpertSelection::None,
         }
@@ -203,13 +208,11 @@ fn rescale_norms(w_orig: &Array, w_perp: &Array, axis: isize) -> Result<Array> {
     let rel_floor = Array::scalar(NORM_PRESERVE_REL_FLOOR, dev)?;
     let max_ratio = Array::scalar(NORM_PRESERVE_MAX_RATIO, dev)?;
     let one = Array::scalar(1.0, dev)?;
-    let min_rel = norm_orig.try_binary(&rel_floor, BinaryOp::Mul)?;
-    let safe_abs = norm_new.try_compare(&eps, CompareOp::Gt)?;
-    let safe_rel = norm_new.try_compare(&min_rel, CompareOp::Ge)?;
-    let denom = Array::try_where(&safe_abs, &norm_new, &one)?;
+    let floor = norm_orig.try_binary(&rel_floor, BinaryOp::Mul)?.try_maximum(&eps)?;
+    let safe = norm_new.try_compare(&floor, CompareOp::Gt)?;
+    let denom = Array::try_where(&safe, &norm_new, &one)?;
     let ratio = norm_orig.try_binary(&denom, BinaryOp::Div)?.try_minimum(&max_ratio)?;
-    let scale_abs = Array::try_where(&safe_abs, &ratio, &one)?;
-    let scale = Array::try_where(&safe_rel, &scale_abs, &one)?;
+    let scale = Array::try_where(&safe, &ratio, &one)?;
     w_perp.try_binary(&scale, BinaryOp::Mul)
 }
 
@@ -348,10 +351,20 @@ pub fn check_excise_supported(model: &LlamaModel, cfg: &ExciseConfig) -> Result<
             "excise_model is not supported on NemoChonk models (wide residual; decoder blocks are not in `model.layers`)".into(),
         ));
     }
-    // the embedding write does not pass through a post-sublayer norm, so embed-only edits stay valid
-    if (model.gemma4.is_some() || model.muse.is_some()) && (cfg.include_attn_out || cfg.include_mlp_down || has_moe_sel) {
+    if model.gemma4.is_some() {
         return Err(Error::Unsupported(
-            "excise_model attention / MLP / MoE edits are not supported on Gemma 4 or Muse models (the post-sublayer norm gain breaks direct residual-write projection)".into(),
+            "excise_model is not supported on Gemma 4 models".into(),
+        ));
+    }
+    // the embedding write does not pass through a post-sublayer norm, so Muse embed-only edits stay valid
+    if model.muse.is_some() && (cfg.include_attn_out || cfg.include_mlp_down || has_moe_sel) {
+        return Err(Error::Unsupported(
+            "excise_model attention / MLP / MoE edits are not supported on Muse models (the post-sublayer norm gain breaks direct residual-write projection)".into(),
+        ));
+    }
+    if cfg.include_embed && model.lm_head.is_none() && !cfg.allow_tied_embed {
+        return Err(Error::Unsupported(
+            "excise_model --include-embed on tied embeddings would also mutate lm_head; pass --allow-tied-embed to opt in (forces standard projection mode on embed_tokens)".into(),
         ));
     }
     Ok(())
@@ -395,7 +408,12 @@ pub fn excise_model_with_routing(
         let Linear::Dense { w, .. } = &model.embed.0 else {
             return Err(Error::Unsupported("excise_model --include-embed requires dense embed_tokens".into()));
         };
-        Some(project_weight_right(w, &arr, cfg.alpha, cfg.mode)?)
+        let embed_mode = if model.lm_head.is_none() {
+            ProjectionMode::Standard
+        } else {
+            cfg.mode
+        };
+        Some(project_weight_right(w, &arr, cfg.alpha, embed_mode)?)
     } else {
         None
     };
