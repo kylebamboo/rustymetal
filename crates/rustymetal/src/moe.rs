@@ -84,9 +84,12 @@ pub(crate) const fn use_fast_gguf_bucketed(
 }
 
 /// Average rows per expert up to which bucketed T1 GGUF MoE (`Prim::FastGatherGgufMatmul`) uses
-/// 16-row tiles (`t1_moe_gguf_mm16`, `6,528 B` SRAM = 4 TGs/CU) matching `FastGatherGgufAct`,
-/// sharing one `moe_bucket` across `pp512` MoE models (`16..=64` avg rows/expert).
-pub(crate) const GATHER_MM16_ROWS_PER_EXPERT: usize = 64;
+/// 16-row tiles (`t1_moe_gguf_mm16`, `6,528 B` SRAM = 4 TGs/CU) matching `FastGatherGgufAct`
+/// (`<= 32` avg rows/expert); above `E * 32`, unfused `FastGatherGgufMatmul` switches to 32-row
+/// tiles (`t1_moe_gguf_mm32`) so `rows/E == 64` (e.g. `gpt-oss-20b-MXFP4` `pp512`, `E=32, R=2048`)
+/// avoids `mm16`'s 2x K-loop weight-dequant overhead (measured on M3 Ultra by `rmx-profiler`:
+/// `mm32` vs `mm16` saved `18.72 ms` across 72 MXFP4 expert GEMMs, `+6.07%` `pp512` tok/s).
+pub(crate) const GATHER_MM16_ROWS_PER_EXPERT: usize = 32;
 
 /// Average rows per expert up to which bucketed prefill uses 32-row tiles (`mm32`) over 64-row (`mm64`).
 pub(crate) const GATHER_SMALL_ROWS_PER_EXPERT: usize = 256;

@@ -24,7 +24,8 @@
 //   - `T1DeqTile<T1GgufQ4_0, 64u|32u>`: SWAR nibble unpack + single `t1_q40_pair`; `BK=32`
 //     caches `d1` (0 header loads on odd `k0`); `k_seg < K` odd-32 tail guard.
 //   - `T1DeqTile<T1GgufMXFP4, 64u|32u>`: `ushort*` `MT` (`BK=32` caches `e1` via `packed_ushort2`),
-//     register-only `t1_decode_mxfp4_x4`, exact `e < 2u` two-factor split (no extra `0.5f`).
+//     `T1_MXFP4[16]` LUT `t1_decode_mxfp4_x4`, single-scale `t1_mxfp4_scale_half` (0-ULP `half`
+//     parity with two-factor `e < 2u` split, no extra `0.5f`).
 //   - `T1DeqTile<T1GgufNVFP4, 64u|32u>`: stateless `f32` `MT` + `t1_decode_mxfp4_x4` (no extra `0.5f`).
 
 #ifndef RX_T1_GGUF_DEQ_TILE_H
@@ -86,19 +87,16 @@ static inline uint t1_unpack_q5k_hi4_bytes(uint h4) {
     return ((h4 & 0xfu) * 0x02040810u) & 0x10101010u;
 }
 
-// Register-only 0-ULP decode matching `T1_MXFP4` = 2 * E2M1 (`[0, 1, 2, 3, 4, 6, 8, 12]`,
-// with nibble `0x8` decoding to `+0.0f` bit-for-bit, matching `T1_MXFP4[8] == +0.0f`).
+// LUT 0-ULP decode via `T1_MXFP4[16]` = 2 * E2M1 (`[0, 1, 2, 3, 4, 6, 8, 12]`,
+// with `T1_MXFP4[8] == +0.0f` holding bit-exact `+0.0h` for nibble `0x8` with zero compare+select).
 // CRITICAL: DO NOT multiply by 0.5f! MXFP4 already folds 0.5 into 2^(e-128), and NVFP4 bakes it into MT.
 static inline float4 t1_decode_mxfp4_x4(uint x) {
-    float4 out;
-    _Pragma("unroll") for (uint i = 0u; i < 4u; ++i) {
-        const uint nib  = (x >> (i << 2u)) & 0xfu;
-        const uint mag2 = (0xC8643210u >> ((nib & 7u) << 2u)) & 0xfu;
-        const float u = float(mag2);
-        const uint sign = (mag2 != 0u) ? ((nib & 8u) << 28u) : 0u;
-        out[i] = as_type<float>(as_type<uint>(u) | sign);
-    }
-    return out;
+    return float4(
+        T1_MXFP4[x & 0xfu],
+        T1_MXFP4[(x >> 4u) & 0xfu],
+        T1_MXFP4[(x >> 8u) & 0xfu],
+        T1_MXFP4[(x >> 12u) & 0xfu]
+    );
 }
 
 static inline void t1_q5k_store_half4(uint nib4, uint hi4, float d1, float m1, threadgroup half* dst) {
@@ -118,19 +116,16 @@ static inline void t1_q40_store_half8(uint w, half ha, threadgroup half* dst) {
     *(threadgroup half4*)(dst + 4u) = (half4(as_type<uchar4>(t1_unpack_nib4_bytes(w >> 16u))) - 8.0h) * ha;
 }
 
-static inline void t1_mxfp4_scale_ab(uint e, thread float& a, thread float& b) {
-    if (e < 2u) {
-        a = as_type<float>((e + 63u) << 23u);
-        b = as_type<float>(63u << 23u);
-    } else {
-        a = as_type<float>((e - 1u) << 23u);
-        b = 1.0f;
-    }
+// Single-scale factor for `half` staging: for `e < 2`, `|T1_MXFP4[nib]| * 2^(e - 128) <= 12 * 2^-127`,
+// which underflows identically to `±0.0h` (`0x0000` for `kv >= 0`, `0x8000` for `kv < 0`), matching
+// `half((T1_MXFP4[nib] * b) * a)` bit-for-bit across all 256 x 16 = 4,096 `(e, nib)` pairs.
+static inline float t1_mxfp4_scale_half(uint e) {
+    return (e < 2u) ? 0.0f : as_type<float>((e - 1u) << 23u);
 }
 
-static inline void t1_mxfp4_store_half8(uint w, float a, float b, threadgroup half* dst) {
-    *(threadgroup half4*)(dst)      = half4((t1_decode_mxfp4_x4(w) * b) * a);
-    *(threadgroup half4*)(dst + 4u) = half4((t1_decode_mxfp4_x4(w >> 16u) * b) * a);
+static inline void t1_mxfp4_store_half8(uint w, float a, threadgroup half* dst) {
+    *(threadgroup half4*)(dst)      = half4(t1_decode_mxfp4_x4(w) * a);
+    *(threadgroup half4*)(dst + 4u) = half4(t1_decode_mxfp4_x4(w >> 16u) * a);
 }
 
 template <typename F, uint BK>
@@ -526,11 +521,11 @@ struct T1DeqTile<T1GgufMXFP4, 64u> {
         const uint dst = b_sh << 4u, k_seg = k0 + dst;
         if (col_ok && k_seg < K) {
             const uint e = uint(((device const ushort*)MT)[col * ulong(K >> 5) + ulong(k_seg >> 5)]) & 0xffu;
-            float a, b; t1_mxfp4_scale_ab(e, a, b);
+            const float a = t1_mxfp4_scale_half(e);
             const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
                 QS + col * ulong(K >> 3) + ulong(k_seg >> 3));
-            t1_mxfp4_store_half8(pv.x, a, b, bs_row + dst);
-            t1_mxfp4_store_half8(pv.y, a, b, bs_row + dst + 8u);
+            t1_mxfp4_store_half8(pv.x, a, bs_row + dst);
+            t1_mxfp4_store_half8(pv.y, a, bs_row + dst + 8u);
         } else {
             t1_zero_half16(bs_row + dst);
         }
@@ -558,11 +553,11 @@ struct T1DeqTile<T1GgufMXFP4, 32u> {
             } else {
                 e = uint(st.e1);
             }
-            float a, b; t1_mxfp4_scale_ab(e, a, b);
+            const float a = t1_mxfp4_scale_half(e);
             const packed_uint2 pv = *reinterpret_cast<device const packed_uint2*>(
                 QS + col * ulong(K >> 3) + ulong(k_seg >> 3));
-            t1_mxfp4_store_half8(pv.x, a, b, bs_row + dst);
-            t1_mxfp4_store_half8(pv.y, a, b, bs_row + dst + 8u);
+            t1_mxfp4_store_half8(pv.x, a, bs_row + dst);
+            t1_mxfp4_store_half8(pv.y, a, bs_row + dst + 8u);
         } else {
             t1_zero_half16(bs_row + dst);
         }
