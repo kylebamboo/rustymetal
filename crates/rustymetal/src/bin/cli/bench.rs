@@ -461,7 +461,7 @@ fn handle_share(
     if status == 200 || status == 201 {
         println!("bench: shared (HTTP {status}): {body}");
     } else {
-        fail_code(&format!("bench: leaderboard rejected submission (HTTP {status}): {body}"), 1);
+        fail_code(&bench_share::format_share_http_error(status, &body), 1);
     }
 }
 
@@ -553,7 +553,7 @@ pub fn run_cli(args: Vec<String>) {
         kv_quant: &eng.kv_quant, spec_mode: &eng.spec_mode, ssd_overflow,
     }).unwrap_or_else(|e| fail_code(&e, 1));
 
-    if cfg.share {
+    if cfg.share && cfg.dry_run {
         handle_share(&cfg, &hw, &eng, &model_info, &metrics, eval_summary.as_ref());
         return;
     }
@@ -568,6 +568,10 @@ pub fn run_cli(args: Vec<String>) {
     } else {
         print!("{}", scorecard::render_terminal(&card, &model_info.model_name, !no_color && is_tty, no_color || !is_tty));
         print!("{}", render_telemetry_text(&hw, &eng, &model_info, &metrics, eval_summary.as_ref()));
+    }
+
+    if cfg.share {
+        handle_share(&cfg, &hw, &eng, &model_info, &metrics, eval_summary.as_ref());
     }
 }
 

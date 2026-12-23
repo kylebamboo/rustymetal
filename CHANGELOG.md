@@ -5,6 +5,8 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 ### Added
 
 - Gemma 4 fused norms (`78d458df`, `ExecMode::Fast` only): `FastMoeCombineRmsNorm`, `FastGemma4PostAttnNorms`, and `FastGemma4PostFfnNorms` run up to `FAST_GEMMA4_NORM_MAX_ROWS = 4096` rows (decode and `pp512`). `FAST_NORM_PAIR_MAX_ROWS` stays 16 for `FastNormAddNorm` / `FastAddRmsNorm`. `has_combine` folds MoE `down_exps_scale`, the `f32` combine, and `post_ffw_norm_2` into post-FFN when `top_k <= 16`. Fused combine+post-FFN is 0-ULP versus the two-dispatch Fast pair. Versus T2 Exact: `BF16`/`F16` at most 3 ULP, or 6 with folded `down_scale`; `F32` at most 16 ULP, or 32 with `has_ds` (`tests/gemma4_fast_norms.rs`). Exact tier unchanged. No new tok/s ([FP_CONTRACT_GEMMA4.md](docs/FP_CONTRACT_GEMMA4.md), [MUSE_DECODE_FUSION.md](docs/MUSE_DECODE_FUSION.md)).

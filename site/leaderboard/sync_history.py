@@ -173,7 +173,7 @@ def project_history_row(raw_row: dict[str, Any], ci_host: dict[str, Any]) -> dic
             "gpu_cores": ci_host["gpu_cores"],
         },
         "engine": {
-            "rustymetal_version": str(ci_host.get("rustymetal_version", "0.4.0")),
+            "rustymetal_version": str(ci_host.get("rustymetal_version", "0.5.0")),
             "git_sha": commit_sha,
             "exec_mode": str(ci_host.get("exec_mode", "fast")),
             "kv_quant": str(ci_host.get("kv_quant", "auto")),
