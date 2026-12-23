@@ -303,6 +303,7 @@ pub(super) fn fail_slot(
     eprintln!("[slot {}] req #{req_id}: error: {err}", slot.id);
     let _ = tx.send(JobEvent::Error { code: 500, message: err.to_string() });
     if let Ok(mut fresh) = model.new_cache_with(kv_cfg) {
+        fresh.set_radix_owner_id(sched.radix_owner_id());
         fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
         slot.cache = fresh;
     }

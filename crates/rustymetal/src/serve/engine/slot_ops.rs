@@ -82,6 +82,9 @@ fn reset_slot(
     mut fresh: crate::kvcache::KvCache,
     sched: Option<&super::SharedScheduler>,
 ) {
+    if let Some(s) = sched {
+        fresh.set_radix_owner_id(s.radix_owner_id());
+    }
     fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
     slot.cache = fresh;
     if let Some(ms) = slot.mtp_state.as_mut() {

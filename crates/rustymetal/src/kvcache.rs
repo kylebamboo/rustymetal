@@ -45,7 +45,10 @@ pub mod rewind;
 pub(crate) mod shared_trunk;
 mod shift;
 mod shrink;
-pub(crate) use shared_trunk::{LayerTrunkView, MIN_RADIX_TRUNK_LEN, SharedKvTrunk, TrunkGroupKey, radix_trunk_resident_bytes};
+pub(crate) use shared_trunk::{
+    LayerTrunkView, MIN_RADIX_TRUNK_LEN, SharedKvTrunk, TrunkGroupKey, next_radix_trunk_owner_id,
+    radix_trunk_resident_bytes, radix_trunk_resident_bytes_for_owner,
+};
 pub(crate) use shift::context_shift_unsupported;
 pub mod pool;
 pub use pool::{BlockAllocator, KV_BLOCK_SIZE, PagedKvPool, PagedSeq, PagedWriteTx, SeqBlocks};
@@ -200,6 +203,8 @@ pub struct KvCache {
     layers: Vec<Option<KvLayer>>,
     shared_trunk: Option<std::sync::Arc<SharedKvTrunk>>,
     trunk_len: usize,
+    radix_owner_id: u64,
+    logical_views: std::sync::OnceLock<Vec<std::sync::OnceLock<Option<KvLayer>>>>,
     pub(crate) allow_shared_trunk: bool,
     tq4_boundary: (usize, usize),
     /// Linear-attention layers' recurrent states (`crate::linear`; `None` for attention layers
@@ -264,6 +269,8 @@ impl KvCache {
             layers: (0..layers).map(|_| None).collect(),
             shared_trunk: None,
             trunk_len: 0,
+            radix_owner_id: 0,
+            logical_views: std::sync::OnceLock::new(),
             allow_shared_trunk: true,
             tq4_boundary: (0, layers.saturating_sub(1)),
             linear: (0..layers).map(|_| None).collect(),
@@ -404,13 +411,18 @@ impl KvCache {
     }
 
     /// Layer `layer`'s raw single-plane K and V stores (`None` before first forward or for split TQ4).
+    /// When a `SharedKvTrunk` is active, returns the logical full `[trunk, tail]` view covering `0..len`.
     pub fn stores(&self, layer: usize) -> Option<(&Array, &Array)> {
-        let (k, v) = self.layers.get(layer)?.as_ref()?;
+        let (k, v) = self.planes(layer)?;
         Some((k.as_single()?, v.as_single()?))
     }
 
     /// Layer `layer`'s `(K, V)` planes (`Single` or split `Tq4 { qs, meta }`), or `None` if empty.
+    /// When a `SharedKvTrunk` is active, returns the logical full `[trunk, tail]` view covering `0..len`.
     pub fn planes(&self, layer: usize) -> Option<(&KvPlane, &KvPlane)> {
+        if self.shared_trunk.is_some() {
+            return self.logical_shared_planes(layer);
+        }
         self.layers.get(layer)?.as_ref().map(|(k, v)| (k, v))
     }
 

@@ -202,6 +202,7 @@ impl EngineState {
         let slots: Vec<EngineSlot> = (0..ctx.sched.num_slots)
             .map(|id| {
                 let mut cache = model.new_cache_with(kv_cfg)?;
+                cache.set_radix_owner_id(ctx.sched.radix_owner_id());
                 cache.set_mtp_capture(use_mtp);
                 Ok(EngineSlot {
                     id,
@@ -226,7 +227,9 @@ impl EngineState {
         for s in &slots {
             ctx.sched.update_slot_rewind(s.id, s.rewind_ring.status());
         }
-        let rerank_cache = Some(model.new_cache_with(kv_cfg)?);
+        let mut rerank_cache = model.new_cache_with(kv_cfg)?;
+        rerank_cache.set_radix_owner_id(ctx.sched.radix_owner_id());
+        let rerank_cache = Some(rerank_cache);
         let vocab_trie = VocabByteTrie::build(ctx.tok, &ctx.stop_ids, model.config.vocab_size).ok();
         Ok(EngineState { radix, clock: 0, slots, rerank_cache, vocab_trie, disk })
     }
@@ -502,6 +505,7 @@ fn reset_slot_after_error(ctx: &EngineCtx<'_>, slot: &mut EngineSlot, act: &Acti
     eprintln!("[slot {}] req #{}: error: {e}", slot.id, act.job.req_id);
     let _ = act.job.tx.send(JobEvent::Error { code: 500, message: e.to_string() });
     if let Ok(mut fresh) = ctx.model.new_cache_with(ctx.kv_cfg) {
+        fresh.set_radix_owner_id(ctx.sched.radix_owner_id());
         fresh.qwen4_capture_res_hc = slot.mtp_state.is_some();
         slot.cache = fresh;
     }

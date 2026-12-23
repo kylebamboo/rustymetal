@@ -229,11 +229,134 @@ fn last_token_at_excludes_ttft_and_records_decode_stalls_and_piggyback_series() 
         "rustymetal:model_piggyback_tile_capped_total{model=\"desk\"} 1\n",
         "rustymetal:model_decode_stalls_gt30ms_total{model=\"desk\"} 2\n",
         "rustymetal:model_decode_stalls_gt50ms_total{model=\"desk\"} 1\n",
-        "rustymetal:model_radix_trunk_mma_dispatches_total{model=\"desk\"} ",
-        "rustymetal:model_radix_trunk_queries_batched_total{model=\"desk\"} ",
-        "rustymetal:model_radix_trunk_kv_bytes_saved_total{model=\"desk\"} ",
-        "rustymetal:model_radix_trunk_resident_bytes{model=\"desk\"} ",
+        "rustymetal:model_radix_trunk_mma_dispatches_total{model=\"desk\"} 0\n",
+        "rustymetal:model_radix_trunk_queries_batched_total{model=\"desk\"} 0\n",
+        "rustymetal:model_radix_trunk_kv_bytes_saved_total{model=\"desk\"} 0\n",
+        "rustymetal:model_radix_trunk_resident_bytes{model=\"desk\"} 0\n",
     ] {
         assert!(router.contains(want), "missing {want:?} in:\n{router}");
     }
+}
+
+#[test]
+fn two_loaded_models_scope_radix_trunk_metrics_per_owner() {
+    use crate::nn::{Config, LlamaModel, Weights};
+    use crate::{Array, Device, Dtype, ExecMode};
+    use reference::rng::Rng;
+    use std::collections::HashMap;
+
+    let dev = Device::Gpu;
+    let (v, layers, head_dim, h, hkv) = (64usize, 2usize, 64usize, 8usize, 2usize);
+    let (d, f) = (h * head_dim, h * head_dim);
+    let mut r = Rng::new(0x005c_0fed);
+    let mut w = HashMap::new();
+    let mut add = |name: String, shape: &[usize], scale: f32, center: f32| {
+        let vals: Vec<f32> = (0..shape.iter().product()).map(|_| center + r.uniform(-scale, scale)).collect();
+        let arr = Array::from_slice(&vals, shape, dev).unwrap().try_astype(Dtype::F16).unwrap();
+        arr.eval().unwrap();
+        w.insert(name, arr);
+    };
+    add("model.embed_tokens.weight".into(), &[v, d], 0.2, 0.0);
+    add("model.norm.weight".into(), &[d], 0.0, 1.0);
+    for i in 0..layers {
+        add(format!("model.layers.{i}.input_layernorm.weight"), &[d], 0.0, 1.0);
+        add(format!("model.layers.{i}.post_attention_layernorm.weight"), &[d], 0.0, 1.0);
+        add(format!("model.layers.{i}.self_attn.q_proj.weight"), &[h * head_dim, d], 0.1, 0.0);
+        add(format!("model.layers.{i}.self_attn.k_proj.weight"), &[hkv * head_dim, d], 0.1, 0.0);
+        add(format!("model.layers.{i}.self_attn.v_proj.weight"), &[hkv * head_dim, d], 0.1, 0.0);
+        add(format!("model.layers.{i}.self_attn.o_proj.weight"), &[d, h * head_dim], 0.1, 0.0);
+        add(format!("model.layers.{i}.mlp.gate_proj.weight"), &[f, d], 0.1, 0.0);
+        add(format!("model.layers.{i}.mlp.up_proj.weight"), &[f, d], 0.1, 0.0);
+        add(format!("model.layers.{i}.mlp.down_proj.weight"), &[d, f], 0.1, 0.0);
+    }
+    let cfg = Config {
+        vocab_size: v,
+        hidden_size: d,
+        num_layers: layers,
+        num_heads: h,
+        num_kv_heads: hkv,
+        head_dim,
+        intermediate_size: f,
+        rms_norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        rope_scaling: Default::default(),
+        tie_word_embeddings: Some(true),
+        quantization: None,
+        sliding_window: None,
+        hybrid: None,
+        moe: None,
+        language_model_prefix: false,
+        layer_attn: None,
+        attn_temp_scale: None,
+    };
+    let mut model = LlamaModel::from_weights(cfg, &Weights::from_arrays(w), dev).unwrap();
+    model.exec_mode = ExecMode::Fast;
+
+    let s_alpha = test_scheduler("alpha");
+    let s_beta = test_scheduler("beta");
+    assert_ne!(s_alpha.radix_owner_id(), s_beta.radix_owner_id());
+
+    let prefix: Vec<u32> = (0..130u32).map(|i| (i * 5 + 1) % 60).collect();
+    {
+        let mut base = model.new_cache();
+        base.set_radix_owner_id(s_alpha.radix_owner_id());
+        model.forward(&prefix, &mut base, true).unwrap().eval().unwrap();
+        let pfx = base.export_shared_prefix().unwrap();
+        drop(base);
+
+        let mut slots: Vec<crate::kvcache::KvCache> = (0..4)
+            .map(|_| {
+                let mut c = model.new_cache();
+                c.set_radix_owner_id(s_alpha.radix_owner_id());
+                c.import_shared_prefix(&pfx).unwrap();
+                c
+            })
+            .collect();
+        let mut refs: Vec<&mut crate::kvcache::KvCache> = slots.iter_mut().collect();
+        model.forward_batch_tokens(&[&[1], &[2], &[3], &[4]], &mut refs, false).unwrap().eval().unwrap();
+
+        let snap_a = s_alpha.metrics.snapshot(&s_alpha);
+        let snap_b = s_beta.metrics.snapshot(&s_beta);
+        assert_eq!(snap_a.radix_trunk_mma_dispatches, 2, "alpha must record 2 MMA dispatches");
+        assert_eq!(snap_a.radix_trunk_queries_batched, 32, "alpha must record 4*4*2=32 queries batched");
+        assert!(snap_a.radix_trunk_kv_bytes_saved > 0, "alpha must record saved bytes estimate");
+        assert!(snap_a.radix_trunk_resident_bytes > 0, "alpha must record live trunk resident bytes");
+        assert_eq!(
+            (
+                snap_b.radix_trunk_mma_dispatches,
+                snap_b.radix_trunk_queries_batched,
+                snap_b.radix_trunk_kv_bytes_saved,
+                snap_b.radix_trunk_resident_bytes,
+            ),
+            (0, 0, 0, 0),
+            "idle beta alias must receive zero radix-trunk dispatches and zero resident bytes"
+        );
+
+        let router = render_router_metrics(
+            1024,
+            4096,
+            &[
+                ("alpha".into(), Some(s_alpha.as_ref()), "ready", true, 512),
+                ("beta".into(), Some(s_beta.as_ref()), "ready", true, 512),
+            ],
+        );
+        for want in [
+            "rustymetal:model_radix_trunk_mma_dispatches_total{model=\"alpha\"} 2\n",
+            "rustymetal:model_radix_trunk_mma_dispatches_total{model=\"beta\"} 0\n",
+            "rustymetal:model_radix_trunk_queries_batched_total{model=\"alpha\"} 32\n",
+            "rustymetal:model_radix_trunk_queries_batched_total{model=\"beta\"} 0\n",
+            "rustymetal:model_radix_trunk_kv_bytes_saved_total{model=\"beta\"} 0\n",
+            "rustymetal:model_radix_trunk_resident_bytes{model=\"beta\"} 0\n",
+        ] {
+            assert!(router.contains(want), "missing {want:?} in:\n{router}");
+        }
+    }
+
+    // After alpha's slots and prefix are dropped, resident bytes drop back to 0 while monotonic
+    // dispatch counter stays at 2 for alpha and 0 for beta.
+    let snap_a_after = s_alpha.metrics.snapshot(&s_alpha);
+    let snap_b_after = s_beta.metrics.snapshot(&s_beta);
+    assert_eq!(snap_a_after.radix_trunk_resident_bytes, 0);
+    assert_eq!(snap_a_after.radix_trunk_mma_dispatches, 2);
+    assert_eq!(snap_b_after.radix_trunk_resident_bytes, 0);
 }

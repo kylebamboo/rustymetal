@@ -10,14 +10,28 @@ use crate::array::Array;
 use crate::layout::kv_head_stride;
 use crate::{Dtype, Error, Result};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Minimum shared prefix length (tokens) eligible for zero-copy `SharedKvTrunk` / Radix-Trunk MMA.
 pub(crate) const MIN_RADIX_TRUNK_LEN: usize = 128;
 
+/// Maximum query rows per slot routed to the zero-copy 2-segment `T1` Split-K fallback
+/// (`use_mma = false`) when a `SharedKvTrunk` is active (covers single-slot and low-`G`
+/// speculative verification spans up to 32 rows without full trunk concatenation, while
+/// keeping longer prefill chunks on tiled T1 flash prefill).
+pub(crate) const RADIX_TRUNK_SEG_FALLBACK_MAX_TQ: usize = 32;
+
 /// Global registry of live `SharedKvTrunk` instances (weak refs only; pruned on push and scrape)
 /// for deduplicated `rustymetal:radix_trunk_resident_bytes` Prometheus reporting.
 static LIVE_TRUNKS: Mutex<Vec<Weak<SharedKvTrunk>>> = Mutex::new(Vec::new());
+static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate an opaque non-zero owner ID (`SharedScheduler` / model instance) for per-model
+/// `rustymetal:model_radix_trunk_*` metrics without introducing `eval/kvcache -> serve` coupling.
+pub(crate) fn next_radix_trunk_owner_id() -> u64 {
+    NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Identity key for grouping batch-decode slots that share the exact same evaluated trunk planes
 /// and logical extent on a given attention layer.
@@ -30,6 +44,7 @@ pub(crate) struct TrunkGroupKey {
     pub(crate) kv_hs: usize,
     pub(crate) kv_dtype: Dtype,
     pub(crate) trunk_len: usize,
+    pub(crate) owner_id: u64,
 }
 
 /// Per-layer immutable view of a slot's shared KV trunk, passed as explicit `Prim` graph inputs.
@@ -38,6 +53,7 @@ pub(crate) struct LayerTrunkView {
     pub(crate) k: Array,
     pub(crate) v: Array,
     pub(crate) trunk_len: usize,
+    pub(crate) owner_id: u64,
     pub(crate) key: TrunkGroupKey,
 }
 
@@ -47,12 +63,13 @@ pub(crate) struct LayerTrunkView {
 pub(crate) struct SharedKvTrunk {
     layers: Vec<Option<(Array, Array)>>,
     trunk_len: usize,
+    owner_id: u64,
 }
 
 impl SharedKvTrunk {
     /// Build a `SharedKvTrunk` when `layers` and `trunk_len` satisfy the Slice 3a native-`F16`
     /// full-history evaluated GQA eligibility lock. Returns `None` silently when ineligible.
-    pub(crate) fn try_build(layers: &[Option<KvLayer>], trunk_len: usize) -> Option<Arc<Self>> {
+    pub(crate) fn try_build(layers: &[Option<KvLayer>], trunk_len: usize, owner_id: u64) -> Option<Arc<Self>> {
         if trunk_len < MIN_RADIX_TRUNK_LEN || layers.is_empty() {
             return None;
         }
@@ -91,7 +108,7 @@ impl SharedKvTrunk {
         if !any {
             return None;
         }
-        let arc = Arc::new(Self { layers: out, trunk_len });
+        let arc = Arc::new(Self { layers: out, trunk_len, owner_id });
         let mut guard = LIVE_TRUNKS.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|w| w.strong_count() > 0);
         guard.push(Arc::downgrade(&arc));
@@ -106,7 +123,7 @@ impl SharedKvTrunk {
         self.layers.get(i)?.as_ref().map(|(k, v)| (k, v))
     }
 
-    pub(crate) fn layer_view(&self, i: usize, logical_trunk_len: usize) -> Option<LayerTrunkView> {
+    pub(crate) fn layer_view(&self, i: usize, logical_trunk_len: usize, fallback_owner: u64) -> Option<LayerTrunkView> {
         if logical_trunk_len == 0 || logical_trunk_len > self.trunk_len {
             return None;
         }
@@ -117,6 +134,7 @@ impl SharedKvTrunk {
         if kv_head_stride(v.shape(), v.strides()) != Some(kv_hs) {
             return None;
         }
+        let owner_id = if self.owner_id != 0 { self.owner_id } else { fallback_owner };
         let key = TrunkGroupKey {
             k_storage_ptr: Arc::as_ptr(&ks) as usize,
             k_offset: k.offset(),
@@ -125,8 +143,9 @@ impl SharedKvTrunk {
             kv_hs,
             kv_dtype: k.dtype(),
             trunk_len: logical_trunk_len,
+            owner_id,
         };
-        Some(LayerTrunkView { k: k.clone(), v: v.clone(), trunk_len: logical_trunk_len, key })
+        Some(LayerTrunkView { k: k.clone(), v: v.clone(), trunk_len: logical_trunk_len, owner_id, key })
     }
 
     pub(crate) fn to_kv_layers(&self) -> NewKv {
@@ -170,6 +189,27 @@ pub(crate) fn radix_trunk_resident_bytes() -> u64 {
     total as u64
 }
 
+/// Deduplicated resident bytes across live `SharedKvTrunk` buffers owned by `owner_id`
+/// (`rustymetal:model_radix_trunk_resident_bytes` Prometheus gauge).
+pub(crate) fn radix_trunk_resident_bytes_for_owner(owner_id: u64) -> u64 {
+    if owner_id == 0 {
+        return 0;
+    }
+    let mut guard = LIVE_TRUNKS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = HashSet::new();
+    let mut total = 0usize;
+    guard.retain(|w| match w.upgrade() {
+        Some(tr) => {
+            if tr.owner_id == owner_id {
+                total = total.saturating_add(tr.add_unique_bytes(&mut seen));
+            }
+            true
+        }
+        None => false,
+    });
+    total as u64
+}
+
 fn add_array_unique_bytes(a: &Array, seen: &mut HashSet<usize>) -> usize {
     let mut cur = a.clone();
     loop {
@@ -199,6 +239,39 @@ impl KvCache {
         self.trunk_len
     }
 
+    /// Attach an opaque model/scheduler owner ID for per-model radix-trunk metrics scoping.
+    pub(crate) fn set_radix_owner_id(&mut self, owner_id: u64) {
+        self.radix_owner_id = owner_id;
+    }
+
+    /// Drop any lazily materialized logical `[trunk, tail]` views cached for public `stores()`/`planes()`.
+    pub(crate) fn invalidate_logical_views(&mut self) {
+        let _ = self.logical_views.take();
+    }
+
+    /// Lazily materialize and cache the full logical `[trunk, tail]` planes (`0..self.len`) for
+    /// public `KvCache::planes` / `KvCache::stores` when a `SharedKvTrunk` is active.
+    pub(super) fn logical_shared_planes(&self, layer: usize) -> Option<(&KvPlane, &KvPlane)> {
+        if self.len == 0 || layer >= self.layers.len() {
+            return None;
+        }
+        let slots = self
+            .logical_views
+            .get_or_init(|| (0..self.layers.len()).map(|_| std::sync::OnceLock::new()).collect());
+        let cell = slots.get(layer)?;
+        cell.get_or_init(|| {
+            let (tk, tv) = match self.layers[layer].as_ref() {
+                Some((KvPlane::Single(k), KvPlane::Single(v))) => (Some(k), Some(v)),
+                None => (None, None),
+                Some(_) => return None,
+            };
+            let (k, v) = self.materialize_layer_kv(layer, tk, tv, self.len).ok()??;
+            Some((KvPlane::Single(k), KvPlane::Single(v)))
+        })
+        .as_ref()
+        .map(|(k, v)| (k, v))
+    }
+
     /// Per-layer immutable trunk view when `self` carries an eligible full-history native-`F16`
     /// shared trunk for layer `layer`.
     pub(crate) fn shared_trunk_for_layer(&self, layer: usize) -> Option<LayerTrunkView> {
@@ -210,10 +283,11 @@ impl KvCache {
             return None;
         }
         let tr = self.shared_trunk.as_ref()?;
-        tr.layer_view(layer, self.trunk_len)
+        tr.layer_view(layer, self.trunk_len, self.radix_owner_id)
     }
 
     pub(crate) fn clear_shared_trunk(&mut self) {
+        self.invalidate_logical_views();
         self.shared_trunk = None;
         self.trunk_len = 0;
     }
@@ -222,6 +296,7 @@ impl KvCache {
     /// For `prefix_len == 0`, drops the trunk and clears tails. For `1 <= prefix_len <= trunk_len`,
     /// clamps logical `trunk_len = prefix_len` and clears private tails without mutating the `Arc`.
     pub(crate) fn rewind_shared_trunk(&mut self, prefix_len: usize) {
+        self.invalidate_logical_views();
         if self.shared_trunk.is_none() {
             return;
         }
@@ -344,6 +419,7 @@ impl KvCache {
         if !self.allow_shared_trunk
             || self.config.window.is_some()
             || self.config.quant.is_some()
+            || self.config.store_dtype.is_some_and(|d| d != Dtype::F16)
             || shared.has_recurrent_state()
             || shared.mla_kv.iter().any(Option::is_some)
             || shared.qwen4_idx_k.iter().any(Option::is_some)
@@ -352,10 +428,11 @@ impl KvCache {
         {
             return false;
         }
-        let Some(trunk) = shared.get_or_init_shared_trunk() else {
+        let Some(trunk) = shared.get_or_init_shared_trunk(self.radix_owner_id) else {
             return false;
         };
         let n = self.layers.len();
+        self.invalidate_logical_views();
         self.poisoned = false;
         self.reserve = 0;
         self.shared_trunk = Some(trunk);
@@ -392,11 +469,11 @@ impl KvCache {
     }
 
     /// Single-slot attention when `self.shared_trunk` is active:
-    /// - `ExecMode::Fast` GPU decode (`t <= T1_DECODE_SPLITK_MAX_TQ`, `D in {64, 128, 256}`, `F16`
-    ///   trunk): runs zero-copy 2-segment `T1` Split-K (`use_mma = false`, zero `O(N)` concat cliff
-    ///   and zero MMA dispatch-counter increment).
-    /// - `ExecMode::Exact`, CPU, or prefill (`t > 4`): raw-bit concatenates `[trunk, tail]` in
-    ///   absolute key order and delegates to the exact operator (`0-ULP` at unaligned seams).
+    /// - `ExecMode::Fast` GPU decode / speculative verification (`t <= RADIX_TRUNK_SEG_FALLBACK_MAX_TQ`,
+    ///   `D in {64, 128, 256}`, `F16` trunk): runs zero-copy 2-segment `T1` Split-K (`use_mma = false`,
+    ///   zero `O(N)` concat cliff and zero MMA dispatch-counter increment).
+    /// - `ExecMode::Exact`, CPU, or longer prefill (`t > 32`): raw-bit concatenates `[trunk, tail]` in
+    ///   absolute key order and delegates to the matching operator (`0-ULP` on Exact).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attend_over_shared_trunk(
         &self,
@@ -417,7 +494,7 @@ impl KvCache {
         if let Some(tv) = self.shared_trunk_for_layer(layer)
             && fast_attn
             && q.device() == crate::Device::Gpu
-            && t <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ
+            && t <= RADIX_TRUNK_SEG_FALLBACK_MAX_TQ
             && matches!(d, 64 | 128 | 256)
             && tv.k.dtype() == Dtype::F16
             && matches!(q.dtype(), Dtype::F16 | Dtype::F32)
@@ -435,7 +512,7 @@ impl KvCache {
                 meta_u32.push(u32::try_from(tv.trunk_len).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?);
             }
             let meta = Array::from_indices(&meta_u32, &[t, 4], crate::Device::Gpu)?;
-            let out = Array::try_fast_radix_trunk_decode_batch(
+            let out = Array::try_fast_radix_trunk_decode_batch_owned(
                 q,
                 &meta,
                 &tv.k,
@@ -446,6 +523,7 @@ impl KvCache {
                 tv.trunk_len,
                 max_tail_vis,
                 false,
+                tv.owner_id,
             )?;
             return out.try_reshape(&[1, t, h, d])?.try_transpose(&[0, 2, 1, 3]);
         }

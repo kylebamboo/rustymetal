@@ -113,10 +113,51 @@ fn shared_trunk_release_exclusive_skip_and_alloc_fault_rollback() {
     }
     assert!(hit_err, "alloc::fault must trigger at least one rollback on shared-trunk forward");
 
-    // 3. Sibling appends leave trunk bits 100% immutable and unique bytes deduplicated.
+    // 2b. Mid-update alloc::fault on an ALREADY-POPULATED private tail (prefix + 3 tail tokens ->
+    //     fault on the next 3 tokens -> rollback preserves trunk + existing 3 tail tokens and yields
+    //     0-ULP Exact logits on retry). Also verify `deep_clone_for_tests` preserves `[trunk, tail]`.
+    let tail2_toks = [31u32, 37, 43];
+    let want_tail2_bits = model.forward(&tail2_toks, &mut ref_cache, true).unwrap().to_bits().unwrap();
+    let mut hit_tail_err = false;
+    for n in 1..=80usize {
+        let mut probe = model.new_cache();
+        probe.import_shared_prefix(&shared).unwrap();
+        model.forward(&next_toks, &mut probe, true).unwrap().eval().unwrap();
+        assert_eq!(probe.len(), prefix.len() + next_toks.len());
+        let res = {
+            let _g = ClearFault;
+            fault::fail_after(n);
+            model.forward(&tail2_toks, &mut probe, true).and_then(|a| {
+                a.eval()?;
+                Ok(a)
+            })
+        };
+        if res.is_err() {
+            hit_tail_err = true;
+            assert!(probe.has_shared_trunk(), "tail fault #{n}: rollback must preserve shared_trunk");
+            assert_eq!(probe.shared_trunk_len(), prefix.len(), "tail fault #{n}: rollback must preserve trunk_len");
+            assert_eq!(
+                probe.len(),
+                prefix.len() + next_toks.len(),
+                "tail fault #{n}: rollback must restore pre-step len"
+            );
+            let after_bits = model.forward(&tail2_toks, &mut probe, true).unwrap().to_bits().unwrap();
+            assert_eq!(after_bits, want_tail2_bits, "tail fault #{n}: post-rollback Exact forward must be 0-ULP");
+            break;
+        }
+    }
+    assert!(hit_tail_err, "alloc::fault must trigger rollback on populated private tail");
+
+    // 3. Sibling appends leave trunk bits 100% immutable, `deep_clone_for_tests` preserves `[trunk, tail]`,
+    //    and unique bytes stay deduplicated.
     let got_bits = model.forward(&next_toks, &mut slot, true).unwrap().to_bits().unwrap();
     assert_eq!(got_bits, want_bits);
     assert_eq!(slot.shared_trunk_layer_bits_for_test(0).unwrap().unwrap(), trunk_bits_before);
+    let mut cloned = slot.deep_clone_for_tests().unwrap();
+    assert_eq!(cloned.len(), slot.len());
+    let cloned_tail2_bits = model.forward(&tail2_toks, &mut cloned, true).unwrap().to_bits().unwrap();
+    assert_eq!(cloned_tail2_bits, want_tail2_bits, "deep_clone_for_tests must preserve [trunk, tail]");
+    drop(cloned);
     let mut seen = HashSet::new();
     let u1 = slot.add_unique_bytes(&mut seen);
     assert!(u1 > 0);

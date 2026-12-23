@@ -90,6 +90,7 @@ pub struct KvSharedPrefix {
     pub(super) qwen4_idx_pool: Vec<Option<Array>>,
     pub(super) mla_kv: Vec<Option<Array>>,
     snap: KvPrefixSnapshot,
+    owner_id: u64,
     shared_trunk: Arc<OnceLock<Option<Arc<SharedKvTrunk>>>>,
 }
 
@@ -98,8 +99,9 @@ impl KvSharedPrefix {
         &self.snap
     }
 
-    pub(super) fn get_or_init_shared_trunk(&self) -> Option<Arc<SharedKvTrunk>> {
-        self.shared_trunk.get_or_init(|| SharedKvTrunk::try_build(&self.layers, self.snap.len)).clone()
+    pub(super) fn get_or_init_shared_trunk(&self, fallback_owner: u64) -> Option<Arc<SharedKvTrunk>> {
+        let oid = if self.owner_id != 0 { self.owner_id } else { fallback_owner };
+        self.shared_trunk.get_or_init(|| SharedKvTrunk::try_build(&self.layers, self.snap.len, oid)).clone()
     }
     pub(super) fn has_active_shared_trunk(&self) -> bool { self.shared_trunk.get().is_some_and(Option::is_some) }
 
@@ -263,6 +265,7 @@ impl KvCache {
     /// reads those rows before they are rewritten. If no evaluated store can be found or a
     /// write-back fails, the cache refuses every later forward.
     pub(crate) fn rollback(&mut self, ck: Checkpoint) {
+        self.invalidate_logical_views();
         self.len = ck.len;
         self.shared_trunk = ck.shared_trunk;
         self.trunk_len = ck.trunk_len;
@@ -641,6 +644,7 @@ impl KvCache {
             qwen4_idx_pool: self.qwen4_idx_pool.clone(),
             mla_kv: self.mla_kv.clone(),
             snap,
+            owner_id: self.radix_owner_id,
             shared_trunk: Arc::new(OnceLock::new()),
         })
     }
@@ -661,6 +665,7 @@ impl KvCache {
             qwen4_idx_pool: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
             mla_kv: if snap.len == 0 { vec![None; n] } else { self.mla_kv.clone() },
             snap: snap.clone(),
+            owner_id: self.radix_owner_id,
             shared_trunk: Arc::new(OnceLock::new()),
         })
     }
@@ -688,6 +693,7 @@ impl KvCache {
                 qwen4_prev_tokens: Vec::new(),
                 inkling2_conv: vec![None; n],
             },
+            owner_id: self.radix_owner_id,
             shared_trunk: Arc::new(OnceLock::new()),
         })
     }

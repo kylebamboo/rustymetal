@@ -13,14 +13,21 @@ use crate::kvcache::MIN_RADIX_TRUNK_LEN;
 use crate::layout::kv_head_stride;
 use crate::{Dtype, Error, Result};
 use kernels::metal::MTLSize;
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const ERR_INVALID_INPUTS: &str = "FastRadixTrunkDecodeBatch invalid slot/trunk inputs";
 
 static RADIX_TRUNK_MMA_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static RADIX_TRUNK_QUERIES_BATCHED: AtomicU64 = AtomicU64::new(0);
 static RADIX_TRUNK_KV_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
+static RADIX_TRUNK_SEG_FALLBACK_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static OWNER_STATS: OnceLock<Mutex<HashMap<u64, RadixTrunkStats>>> = OnceLock::new();
+
+fn owner_stats_map() -> &'static Mutex<HashMap<u64, RadixTrunkStats>> {
+    OWNER_STATS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Crate-internal counters exported to `serve/metrics.rs` without importing `serve`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -38,11 +45,33 @@ pub(crate) fn radix_trunk_stats() -> RadixTrunkStats {
     }
 }
 
+pub(crate) fn radix_trunk_stats_for_owner(owner_id: u64) -> RadixTrunkStats {
+    if owner_id == 0 {
+        return RadixTrunkStats::default();
+    }
+    let guard = owner_stats_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(&owner_id).copied().unwrap_or_default()
+}
+
+pub(crate) fn drop_radix_trunk_owner_stats(owner_id: u64) {
+    if owner_id == 0 {
+        return;
+    }
+    let mut guard = owner_stats_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(&owner_id);
+}
+
 /// Snapshot `(mma_dispatches, queries_batched, kv_bytes_saved, resident_bytes)` for tests/telemetry.
 #[doc(hidden)]
 pub fn radix_trunk_stats_snapshot() -> (u64, u64, u64, u64) {
     let s = radix_trunk_stats();
     (s.mma_dispatches, s.queries_batched, s.kv_bytes_saved, crate::kvcache::radix_trunk_resident_bytes())
+}
+
+/// Process-wide count of zero-copy 2-segment Split-K fallback (`use_mma == false`) dispatches.
+#[doc(hidden)]
+pub fn radix_trunk_seg_fallback_dispatches() -> u64 {
+    RADIX_TRUNK_SEG_FALLBACK_DISPATCHES.load(Ordering::Relaxed)
 }
 
 fn bounds_err(msg: impl Into<String>) -> Error {
@@ -71,6 +100,25 @@ impl Array {
         max_tail_vis: u32,
         use_mma: bool,
     ) -> Result<Array> {
+        Self::try_fast_radix_trunk_decode_batch_owned(
+            q, meta, trunk_k, trunk_v, tail_ks, tail_vs, scale, trunk_len, max_tail_vis, use_mma, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_fast_radix_trunk_decode_batch_owned(
+        q: &Array,
+        meta: &Array,
+        trunk_k: &Array,
+        trunk_v: &Array,
+        tail_ks: &[Array],
+        tail_vs: &[Array],
+        scale: f32,
+        trunk_len: usize,
+        max_tail_vis: u32,
+        use_mma: bool,
+        owner_id: u64,
+    ) -> Result<Array> {
         let b = tail_ks.len();
         if b == 0 || b > MAX_FLASH_DECODE_BATCH || tail_vs.len() != b {
             return Err(Error::InvalidArgument(ERR_INVALID_INPUTS.into()));
@@ -91,6 +139,8 @@ impl Array {
             || meta.dtype() != Dtype::U32
             || meta.shape() != [m_tot, 4]
             || meta.device() != dev
+            || !meta.is_evaluated()
+            || !meta.is_row_major()
         {
             return Err(Error::InvalidArgument(ERR_INVALID_INPUTS.into()));
         }
@@ -118,7 +168,8 @@ impl Array {
             u32::try_from(trunk_len).map_err(|_| Error::InvalidArgument(ERR_INVALID_INPUTS.into()))?;
         let mut inputs = Vec::with_capacity(4 + 2 * b);
         inputs.push(q.try_contiguous()?);
-        inputs.push(meta.try_contiguous()?);
+        // Bind the exact already-evaluated, row-major `meta` snapshot validated on host during encode.
+        inputs.push(meta.clone());
         inputs.push(trunk_k.clone());
         inputs.push(trunk_v.clone());
         for (tk, tv) in tail_ks.iter().zip(tail_vs) {
@@ -147,6 +198,7 @@ impl Array {
                 trunk_len: trunk_len_u32,
                 max_tail_vis,
                 use_mma,
+                owner_id,
             },
             q.dtype(),
             vec![1, m_tot, h * d],
@@ -218,6 +270,11 @@ fn build_tail_kv_tables(
     Ok((k_ptrs, v_ptrs, kv_hs_bytes))
 }
 
+/// Static deterministic Split-K count along `trunk_len` for `t1_attn_radix_trunk_mm`
+/// (`docs/developing.md` static rule, zero runtime autotuning):
+/// targets `>= 64` threadgroups across `hkv * g_tiles` (clamped to `[1, 16]`), enforces a floor
+/// of `2` splits once `trunk_len >= 512` to keep multi-GPU-core occupancy high on long trunks,
+/// and caps at `ceil(trunk_len / 32).clamp(1, 32)` so every split spans at least one `BC = 32` tile.
 fn trunk_mma_splits(trunk_len: usize, hkv: usize, g_tiles: usize) -> usize {
     let max_splits = trunk_len.div_ceil(32).clamp(1, 32);
     let base_tgs = hkv.saturating_mul(g_tiles).max(1);
@@ -228,15 +285,15 @@ fn trunk_mma_splits(trunk_len: usize, hkv: usize, g_tiles: usize) -> usize {
 
 #[allow(clippy::too_many_arguments)]
 fn pack_params(
-    h: usize,
-    hkv: usize,
-    m_tot: usize,
-    d: usize,
+    h: u32,
+    hkv: u32,
+    m_tot: u32,
+    d: u32,
     trunk_len: u32,
-    trunk_splits: usize,
-    splits_total: usize,
-    seg_splits: usize,
-    split_base: usize,
+    trunk_splits: u32,
+    splits_total: u32,
+    seg_splits: u32,
+    split_base: u32,
     seg_mode: u32,
     vec4: bool,
     num_slots: u16,
@@ -247,15 +304,15 @@ fn pack_params(
     trunk_v_off: u64,
 ) -> [u8; 88] {
     let mut fp = [0u8; 88];
-    fp[0..4].copy_from_slice(&(h as u32).to_ne_bytes());
-    fp[4..8].copy_from_slice(&(hkv as u32).to_ne_bytes());
-    fp[8..12].copy_from_slice(&(m_tot as u32).to_ne_bytes());
-    fp[12..16].copy_from_slice(&(d as u32).to_ne_bytes());
+    fp[0..4].copy_from_slice(&h.to_ne_bytes());
+    fp[4..8].copy_from_slice(&hkv.to_ne_bytes());
+    fp[8..12].copy_from_slice(&m_tot.to_ne_bytes());
+    fp[12..16].copy_from_slice(&d.to_ne_bytes());
     fp[16..20].copy_from_slice(&trunk_len.to_ne_bytes());
-    fp[20..24].copy_from_slice(&(trunk_splits as u32).to_ne_bytes());
-    fp[24..28].copy_from_slice(&(splits_total as u32).to_ne_bytes());
-    fp[28..32].copy_from_slice(&(seg_splits as u32).to_ne_bytes());
-    fp[32..36].copy_from_slice(&(split_base as u32).to_ne_bytes());
+    fp[20..24].copy_from_slice(&trunk_splits.to_ne_bytes());
+    fp[24..28].copy_from_slice(&splits_total.to_ne_bytes());
+    fp[28..32].copy_from_slice(&seg_splits.to_ne_bytes());
+    fp[32..36].copy_from_slice(&split_base.to_ne_bytes());
     fp[36..40].copy_from_slice(&seg_mode.to_ne_bytes());
     fp[40..44].copy_from_slice(&u32::from(vec4).to_ne_bytes());
     fp[44..48].copy_from_slice(&u32::from(num_slots).to_ne_bytes());
@@ -282,6 +339,7 @@ pub(crate) fn encode_radix_trunk_decode_batch_gpu(
     trunk_len: u32,
     max_tail_vis: u32,
     use_mma: bool,
+    owner_id: u64,
     node: &Array,
     inputs: &[Array],
     ins: &[Arc<Storage>],
@@ -348,6 +406,9 @@ pub(crate) fn encode_radix_trunk_decode_batch_gpu(
         .ok_or_else(|| bounds_err("trunk V gpuAddress overflow"))?;
 
     // Host-validate every query row in `meta [M_tot, 4]`: `(s_idx, k_start, k_end, t_len)`.
+    if !meta.is_evaluated() || !meta.is_row_major() {
+        return Err(bounds_err("meta must be evaluated and row-major"));
+    }
     let meta_lo = meta.offset();
     let meta_hi = meta_lo.checked_add(m_tot.checked_mul(4).ok_or_else(|| bounds_err("meta len overflow"))?)
         .ok_or_else(|| bounds_err("meta range overflow"))?;
@@ -388,6 +449,11 @@ pub(crate) fn encode_radix_trunk_decode_batch_gpu(
     )?;
 
     let rows = m_tot.checked_mul(h).ok_or_else(|| bounds_err("rows overflow"))?;
+    let _ = u32::try_from(rows).map_err(|_| bounds_err("rows exceeds u32::MAX"))?;
+    let h_u32 = u32::try_from(h).map_err(|_| bounds_err("h exceeds u32::MAX"))?;
+    let hkv_u32 = u32::try_from(hkv).map_err(|_| bounds_err("hkv exceeds u32::MAX"))?;
+    let m_tot_u32 = u32::try_from(m_tot).map_err(|_| bounds_err("m_tot exceeds u32::MAX"))?;
+    let d_u32 = u32::try_from(d).map_err(|_| bounds_err("d exceeds u32::MAX"))?;
     let eff_tail_vis = actual_max_tail_vis.max(max_tail_vis);
     let g_tiles = g_total.div_ceil(16);
     let trunk_splits = if trunk_len_us == 0 {
@@ -406,6 +472,8 @@ pub(crate) fn encode_radix_trunk_decode_batch_gpu(
         .checked_add(tail_splits)
         .ok_or_else(|| bounds_err("splits_total overflow"))?
         .max(1);
+    let trunk_splits_u32 = u32::try_from(trunk_splits).map_err(|_| bounds_err("trunk_splits exceeds u32::MAX"))?;
+    let splits_total_u32 = u32::try_from(splits_total).map_err(|_| bounds_err("splits_total exceeds u32::MAX"))?;
 
     let part_stride = d.checked_add(2).ok_or_else(|| bounds_err("part_stride overflow"))?;
     let scratch_bytes = rows
@@ -429,8 +497,8 @@ pub(crate) fn encode_radix_trunk_decode_batch_gpu(
     let mut dispatches = 0usize;
     if trunk_splits > 0 {
         let fp = pack_params(
-            h, hkv, m_tot, d, trunk_len, trunk_splits, splits_total, trunk_splits, 0, 0, vec4, num_slots,
-            scale_bits, q.offset() as u64, trunk_kv_hs as u64, trunk_k.offset() as u64, trunk_v.offset() as u64,
+            h_u32, hkv_u32, m_tot_u32, d_u32, trunk_len, trunk_splits_u32, splits_total_u32, trunk_splits_u32, 0, 0,
+            vec4, num_slots, scale_bits, q.offset() as u64, trunk_kv_hs as u64, trunk_k.offset() as u64, trunk_v.offset() as u64,
         );
         if use_mma {
             let mm_pso = ctx.pipeline(&format!("t1_attn_radix_trunk_mm_d{d}_{dt}"))?;
@@ -460,9 +528,11 @@ pub(crate) fn encode_radix_trunk_decode_batch_gpu(
 
     if tail_splits > 0 || (trunk_splits == 0 && tail_splits == 0) {
         let seg_splits = tail_splits.max(1);
+        let seg_splits_u32 = u32::try_from(seg_splits).map_err(|_| bounds_err("seg_splits exceeds u32::MAX"))?;
         let fp = pack_params(
-            h, hkv, m_tot, d, trunk_len, trunk_splits, splits_total, seg_splits, trunk_splits, 1, vec4, num_slots,
-            scale_bits, q.offset() as u64, trunk_kv_hs as u64, trunk_k.offset() as u64, trunk_v.offset() as u64,
+            h_u32, hkv_u32, m_tot_u32, d_u32, trunk_len, trunk_splits_u32, splits_total_u32, seg_splits_u32,
+            trunk_splits_u32, 1, vec4, num_slots, scale_bits, q.offset() as u64, trunk_kv_hs as u64,
+            trunk_k.offset() as u64, trunk_v.offset() as u64,
         );
         let seg_pso = ctx.pipeline(&format!("t1_attn_radix_trunk_seg_d{d}_{dt}"))?;
         enc.set_pipeline(&seg_pso);
@@ -480,7 +550,7 @@ pub(crate) fn encode_radix_trunk_decode_batch_gpu(
     }
 
     let fp_merge = pack_params(
-        h, hkv, m_tot, d, trunk_len, trunk_splits, splits_total, 0, 0, 0, vec4, num_slots,
+        h_u32, hkv_u32, m_tot_u32, d_u32, trunk_len, trunk_splits_u32, splits_total_u32, 0, 0, 0, vec4, num_slots,
         scale_bits, q.offset() as u64, trunk_kv_hs as u64, trunk_k.offset() as u64, trunk_v.offset() as u64,
     );
     let merge_pso = ctx.pipeline(&format!("t1_attn_radix_trunk_merge_{q_dt}"))?;
@@ -494,18 +564,49 @@ pub(crate) fn encode_radix_trunk_decode_batch_gpu(
     scratch.push(partials);
 
     if use_mma {
-        RADIX_TRUNK_MMA_DISPATCHES.fetch_add(1, Ordering::Relaxed);
-        RADIX_TRUNK_QUERIES_BATCHED.fetch_add(g_total as u64, Ordering::Relaxed);
+        // `(B - 1) * trunk_bytes` estimate of shared-trunk KV read bytes avoided by batching `B` slots.
         let kv_bytes_per_slot = 2u64
             .saturating_mul(hkv as u64)
             .saturating_mul(trunk_len as u64)
             .saturating_mul(d as u64)
             .saturating_mul(2u64);
-        RADIX_TRUNK_KV_BYTES_SAVED.fetch_add(
-            kv_bytes_per_slot.saturating_mul((b as u64).saturating_sub(1)),
-            Ordering::Relaxed,
-        );
+        let saved_est = kv_bytes_per_slot.saturating_mul((b as u64).saturating_sub(1));
+        let q_batched = g_total as u64;
+        RADIX_TRUNK_MMA_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        RADIX_TRUNK_QUERIES_BATCHED.fetch_add(q_batched, Ordering::Relaxed);
+        RADIX_TRUNK_KV_BYTES_SAVED.fetch_add(saved_est, Ordering::Relaxed);
+        if owner_id != 0 {
+            let mut guard = owner_stats_map().lock().unwrap_or_else(|e| e.into_inner());
+            let st = guard.entry(owner_id).or_default();
+            st.mma_dispatches = st.mma_dispatches.saturating_add(1);
+            st.queries_batched = st.queries_batched.saturating_add(q_batched);
+            st.kv_bytes_saved = st.kv_bytes_saved.saturating_add(saved_est);
+        }
+    } else {
+        RADIX_TRUNK_SEG_FALLBACK_DISPATCHES.fetch_add(1, Ordering::Relaxed);
     }
 
     Ok(dispatches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trunk_mma_splits;
+
+    #[test]
+    fn trunk_mma_splits_static_rule_locked() {
+        // Short trunks (128 tokens = 4 tiles of BC=32): capped at max_splits=4.
+        assert_eq!(trunk_mma_splits(128, 2, 1), 4);
+        assert_eq!(trunk_mma_splits(128, 8, 4), 2);
+        assert_eq!(trunk_mma_splits(128, 8, 8), 1);
+        // Medium trunks (512 tokens = 16 tiles): floor=2 even when base_tgs >= 64.
+        assert_eq!(trunk_mma_splits(512, 8, 1), 8);
+        assert_eq!(trunk_mma_splits(512, 8, 2), 4);
+        assert_eq!(trunk_mma_splits(512, 8, 8), 2);
+        // Long trunks (2048..8192 tokens): target clamped to <= 16, floor=2.
+        assert_eq!(trunk_mma_splits(2048, 2, 1), 16);
+        assert_eq!(trunk_mma_splits(2048, 8, 2), 4);
+        assert_eq!(trunk_mma_splits(8192, 8, 4), 2);
+        assert_eq!(trunk_mma_splits(8192, 8, 16), 2);
+    }
 }

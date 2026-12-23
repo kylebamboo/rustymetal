@@ -228,6 +228,8 @@ pub struct SharedScheduler {
     kv_quant: std::sync::OnceLock<String>,
     /// Configured serving profile reported by `GET /props`.
     profile: std::sync::OnceLock<super::profile::ServeProfile>,
+    /// Opaque owner ID scoping `rustymetal:model_radix_trunk_*` metrics to this model instance.
+    radix_owner_id: u64,
 }
 
 /// What request threads need for image input: the store (decode, hash, token grid, handles),
@@ -286,7 +288,13 @@ impl SharedScheduler {
             default_embed_pooling: std::sync::OnceLock::new(),
             kv_quant: std::sync::OnceLock::new(),
             profile: std::sync::OnceLock::new(),
+            radix_owner_id: crate::kvcache::next_radix_trunk_owner_id(),
         })
+    }
+
+    /// Opaque owner ID scoping `rustymetal:model_radix_trunk_*` telemetry to this scheduler.
+    pub(crate) fn radix_owner_id(&self) -> u64 {
+        self.radix_owner_id
     }
 
     /// Enable or disable causal zero-KV embeddings-only mode.
@@ -581,6 +589,12 @@ impl SharedScheduler {
         if let Some(s) = self.slots.get(id) {
             s.store_rewind(st);
         }
+    }
+}
+
+impl Drop for SharedScheduler {
+    fn drop(&mut self) {
+        crate::eval::fast_radix_trunk::drop_radix_trunk_owner_stats(self.radix_owner_id);
     }
 }
 

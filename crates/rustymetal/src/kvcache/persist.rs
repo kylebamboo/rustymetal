@@ -534,8 +534,13 @@ impl KvCache {
     #[cfg(test)]
     pub(crate) fn deep_clone_for_tests(&self) -> Result<KvCache> {
         let cp_opt = |x: &Option<Array>| -> Result<Option<Array>> { x.as_ref().map(Array::try_copy).transpose() };
-        let layers = self
-            .layers
+        let mat = if self.shared_trunk.is_some() {
+            Some(self.export_shared_layers_at(self.len)?)
+        } else {
+            None
+        };
+        let src_layers = mat.as_deref().unwrap_or(&self.layers);
+        let layers = src_layers
             .iter()
             .map(|l| match l {
                 Some((k, v)) => Ok(Some((k.try_copy_plane()?, v.try_copy_plane()?))),
@@ -555,6 +560,8 @@ impl KvCache {
             layers,
             shared_trunk: None,
             trunk_len: 0,
+            radix_owner_id: self.radix_owner_id,
+            logical_views: std::sync::OnceLock::new(),
             allow_shared_trunk: self.allow_shared_trunk,
             tq4_boundary: self.tq4_boundary,
             linear,
