@@ -45,9 +45,8 @@ static inline void t1_q4k_load_x(
 // One row's localized per-super-block contribution for the lane's 16-byte chunk half (`c = j >> 1`,
 // `h = j & 1`): 16-byte `uint4` quant and header loads (max offset 143 < 144 bytes), 2-lane
 // `simd_shuffle_xor(1)` scale/min header share (`h == 0` unpacks `sc`, `h == 1` unpacks `mn`; both
-// lanes always share identical `sb` and `c` inside the loop), high-nibble `0xf0f0f0f0u` + exact
-// `sc.y * 0.0625f` scaling (0-ULP identical to `(q >> 4) & 0x0f0f0f0fu`), and pairwise 16-element
-// regrouped `f32` dots.
+// lanes always share identical `sb` and `c` inside the loop), pinned `(q >> 4u) & 0x0f0f0f0fu`
+// high-nibble unpack, and pairwise 16-element regrouped `f32` dots.
 static inline float t1_q4k_row_dot(
     device const uint* blk,
     uint j,
@@ -72,13 +71,13 @@ static inline float t1_q4k_row_dot(
                         + dot(x[1], float4(as_type<uchar4>(q.y & 0x0f0f0f0fu))))
                        + (dot(x[2], float4(as_type<uchar4>(q.z & 0x0f0f0f0fu)))
                         + dot(x[3], float4(as_type<uchar4>(q.w & 0x0f0f0f0fu))));
-    const float dot_hi = (dot(x[4], float4(as_type<uchar4>(q.x & 0xf0f0f0f0u)))
-                        + dot(x[5], float4(as_type<uchar4>(q.y & 0xf0f0f0f0u))))
-                       + (dot(x[6], float4(as_type<uchar4>(q.z & 0xf0f0f0f0u)))
-                        + dot(x[7], float4(as_type<uchar4>(q.w & 0xf0f0f0f0u))));
+    const float dot_hi = (dot(x[4], float4(as_type<uchar4>((q.x >> 4u) & 0x0f0f0f0fu)))
+                        + dot(x[5], float4(as_type<uchar4>((q.y >> 4u) & 0x0f0f0f0fu))))
+                       + (dot(x[6], float4(as_type<uchar4>((q.z >> 4u) & 0x0f0f0f0fu)))
+                        + dot(x[7], float4(as_type<uchar4>((q.w >> 4u) & 0x0f0f0f0fu))));
     const float d = float(dd.x);
     const float dmin = float(dd.y);
-    return d * (sc.x * dot_lo + (sc.y * 0.0625f) * dot_hi)
+    return d * (sc.x * dot_lo + sc.y * dot_hi)
          - dmin * (mn.x * x_sum_lo + mn.y * x_sum_hi);
 }
 

@@ -58,13 +58,13 @@ static inline float t1_q4k_row_dot(
                         + dot(x[1], float4(as_type<uchar4>(q.y & 0x0f0f0f0fu))))
                        + (dot(x[2], float4(as_type<uchar4>(q.z & 0x0f0f0f0fu)))
                         + dot(x[3], float4(as_type<uchar4>(q.w & 0x0f0f0f0fu))));
-    const float dot_hi = (dot(x[4], float4(as_type<uchar4>(q.x & 0xf0f0f0f0u)))
-                        + dot(x[5], float4(as_type<uchar4>(q.y & 0xf0f0f0f0u))))
-                       + (dot(x[6], float4(as_type<uchar4>(q.z & 0xf0f0f0f0u)))
-                        + dot(x[7], float4(as_type<uchar4>(q.w & 0xf0f0f0f0u))));
+    const float dot_hi = (dot(x[4], float4(as_type<uchar4>((q.x >> 4u) & 0x0f0f0f0fu)))
+                        + dot(x[5], float4(as_type<uchar4>((q.y >> 4u) & 0x0f0f0f0fu))))
+                       + (dot(x[6], float4(as_type<uchar4>((q.z >> 4u) & 0x0f0f0f0fu)))
+                        + dot(x[7], float4(as_type<uchar4>((q.w >> 4u) & 0x0f0f0f0fu))));
     const float d = float(dd.x);
     const float dmin = float(dd.y);
-    return d * (sc.x * dot_lo + (sc.y * 0.0625f) * dot_hi)
+    return d * (sc.x * dot_lo + sc.y * dot_hi)
          - dmin * (mn.x * x_sum_lo + mn.y * x_sum_hi);
 }
 

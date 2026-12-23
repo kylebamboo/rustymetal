@@ -225,7 +225,8 @@ fn t1_interleaved_decode_kernels_match_t2_exact_on_every_schedule() {
 fn il_decode_kernels(fmt: GgufFormat) {
     let mut r = reference::rng::Rng::new(0x51c4);
     let unit = if fmt == GgufFormat::Q4_0 { 32 } else { 256 }; // block elements (Q4_0: odd block counts too)
-    // (n, k): 2x2 (narrow), 6x2, 6x1 (k >= 16384), 3x4 (n >= 65536); odd n leaves partial threadgroups
+    // (n, k): narrow (2x2), mid (4x2 for Q4_K, 6x2 for Q5_K/Q6_K/Q4_0), deep-K (6x1 at k >= 16384),
+    // and wide (6x2 for Q4_K, 3x4 for Q5_K/Q6_K/Q4_0 at n >= 65536); odd n leaves partial threadgroups
     let shapes: &[(usize, usize)] = if unit == 32 {
         &[(5, 96), (1, 32), (4101, 224), (4100, 16384), (65537, 64), (37, 352)]
     } else {
@@ -556,6 +557,10 @@ fn t1_q4k_dc_offset_and_zero_ulp_schedule_batch_slice_dense_moe_invariance() {
         let b16_22 = x16.try_fast_gguf_matmul(&w_16k_n64).unwrap().to_bits().unwrap();
         let b16_61 = x16.try_fast_gguf_matmul(&w_16k_n4096).unwrap().to_bits().unwrap();
         assert_eq!(b16_22, b16_61[..n], "{dt:?}: schedule (2,2) vs (6,1) must be 0-ULP identical");
+        let res16 = Array::from_slice(&rv_6k[..4096], &[1, 1, 4096], Device::Gpu).unwrap().try_astype(dt).unwrap();
+        let fused16 = x16.try_fast_gguf_matmul_add(&w_16k_n4096, &res16).unwrap().to_bits().unwrap();
+        let unfused16 = x16.try_fast_gguf_matmul(&w_16k_n4096).unwrap().try_binary(&res16, rustymetal::BinaryOp::Add).unwrap().to_bits().unwrap();
+        assert_eq!(fused16, unfused16, "{dt:?}: qmv_add schedule (6,1) must be 0-ULP identical to unfused");
 
         // (3) 0-ULP batch=1 vs batch=3 invariance (non-contiguous batch stride keeps p.m=1, p.batch=3
         // on `t1_gguf_q4k_qmv`, and `[3, k]` exercises batch=3 on `t1_gguf_q4k_act`).
@@ -619,5 +624,122 @@ fn t1_q4k_dc_offset_and_zero_ulp_schedule_batch_slice_dense_moe_invariance() {
             .to_bits()
             .unwrap();
         assert_eq!(dense_geglu, moe_geglu, "{dt:?}: dense GeGLU act vs MoE GeGLU act must be 0-ULP identical");
+    }
+}
+
+/// Regression test for the high-magnitude high-nibble overflow cliff (`docs/fp-contract/fast_q4k.md`):
+/// unpacking high nibbles as `q & 0xf0f0f0f0u` + `(sc.y * 0.0625f)` would multiply `q_hi = 15` by 16
+/// (`240`) inside `dot_hi`, overflowing to `+Inf` on same-sign `x = 1e36` and `NaN` on mixed-sign
+/// `±3.7e35` in F32/BF16 while T2 Exact stays finite. The pinned `(q >> 4u) & 0x0f0f0f0fu` + `sc.y * dot_hi`
+/// keeps both dense (`t1_gguf_q4k_qmv`) and MoE (`t1_moe_gguf_q4k_qmv`) finite and within
+/// `|Δ_row| <= 8 * 2^-23 * ΣM_g` against T2 Exact.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn t1_q4k_high_magnitude_overflow_cliff_matches_t2_exact() {
+    let (n, k) = (8usize, 256usize);
+    let mut blk = [0u8; 144];
+    blk[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1.0
+    blk[2..4].copy_from_slice(&0x0000u16.to_le_bytes()); // dmin = 0.0
+    blk[4..8].copy_from_slice(&[1, 1, 1, 1]); // sc[0..4] = 1
+    blk[8..12].copy_from_slice(&[0, 0, 0, 0]); // mn[0..4] = 0
+    blk[12..16].copy_from_slice(&[1, 1, 1, 1]); // sc[4..8] = 1, mn[4..8] = 0
+    blk[16..144].fill(0xf0); // q_lo = 0, q_hi = 15
+    let mut raw = Vec::with_capacity(n * 144);
+    for _ in 0..n {
+        raw.extend_from_slice(&blk);
+    }
+    let w = GgufWeight::from_blocks(&raw, GgufFormat::Q4K, &[n, k], Device::Gpu).unwrap();
+    let wd = w.try_dequantize(Dtype::F32).unwrap().to_vec().unwrap();
+    for c in 0..4 {
+        for b in 0..32 {
+            assert_eq!(wd[c * 64 + b], 0.0, "low nibble must dequantize to 0.0");
+            assert_eq!(wd[c * 64 + 32 + b], 15.0, "high nibble must dequantize to 15.0");
+        }
+    }
+
+    // Build MoE weight `[2, n, k]` with expert 1 identical to `w` to verify `moe_q4k_t1.metal` too.
+    let mut moe_raw = vec![0u8; 2 * raw.len()];
+    moe_raw[raw.len()..].copy_from_slice(&raw);
+    let w_moe = GgufWeight::from_blocks(&moe_raw, GgufFormat::Q4K, &[2, n, k], Device::Gpu).unwrap();
+    let idx = Array::from_indices(&[1u32], &[1, 1], Device::Gpu).unwrap();
+
+    // Case 1: same-sign `x = 1e36` across 16 high-nibble elements of chunk 0 half 0 (`16 * 15 * 1e36 = 2.40e38`).
+    let mut xv_same = vec![0.0f32; k];
+    xv_same[32..48].fill(1.0e36);
+
+    // Case 2: cross-lane mixed-sign cancellation `±3.7e35` (chunk 0 half 0 = +3.7e35, half 1 = -3.7e35).
+    // Under buggy `0xf0f0f0f0u`, lane 0 overflows to `+Inf` and lane 1 to `-Inf`, so `simd_sum` produces `NaN`.
+    let mut xv_cancel_cross = vec![0.0f32; k];
+    xv_cancel_cross[32..48].fill(3.7e35);
+    xv_cancel_cross[48..64].fill(-3.7e35);
+
+    // Case 3: intra-lane asymmetric mixed-sign `±3.7e35` / `-3.6e35` (nonzero net dot; still triggers
+    // intra-lane `+Inf + (-Inf) = NaN` inside `dot_hi` under `0xf0f0f0f0u`).
+    let mut xv_asym = vec![0.0f32; k];
+    xv_asym[32..40].fill(3.7e35);
+    xv_asym[40..44].fill(-3.7e35);
+    xv_asym[44..48].fill(-3.6e35);
+
+    for (case_name, xv) in [
+        ("same_sign_1e36", &xv_same),
+        ("mixed_sign_cross_lane_3.7e35", &xv_cancel_cross),
+        ("mixed_sign_asym_3.7e35", &xv_asym),
+    ] {
+        for dt in [Dtype::F32, Dtype::BF16] {
+            let x = Array::from_slice(xv, &[1, 1, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+            let x_eff = x.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let want = x.try_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let got_dense_arr = x.try_fast_gguf_matmul(&w).unwrap();
+            let got_moe_arr = x.try_fast_gather_gguf_matmul(&idx, &w_moe).unwrap();
+            assert_eq!(
+                got_dense_arr.to_bits().unwrap(),
+                got_moe_arr.to_bits().unwrap(),
+                "{case_name} {dt:?}: dense and MoE must be 0-ULP identical"
+            );
+            let got = got_dense_arr.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let mg = q4k_row_mg_sum(&blk, &x_eff);
+            let lim = 8.0 * 2.0f32.powi(-23) * mg;
+            for (row, (&g, &w_)) in got.iter().zip(&want).enumerate() {
+                assert!(w_.is_finite(), "{case_name} {dt:?} row {row}: T2 Exact want must be finite, got {w_}");
+                assert!(g.is_finite(), "{case_name} {dt:?} row {row}: T1 Fast got must be finite (no Inf/NaN), got {g}");
+                assert!(
+                    (g - w_).abs() <= lim,
+                    "{case_name} {dt:?} row {row}: got={g:e} want={w_:e} diff={:e} lim={lim:e} (mg={mg:e})",
+                    (g - w_).abs(),
+                );
+            }
+        }
+    }
+
+    // Case 4: intra-lane exact symmetric cancellation `±3.7e35` within a single lane's `dot_hi`
+    // (`+3.7e35` on 8 elems, `-3.7e35` on 8 elems). Under buggy `0xf0f0f0f0u`, `dot_hi` evaluates
+    // `(+Inf + +Inf) + (-Inf + -Inf) = NaN`; with pinned `(q >> 4u) & 0x0f0f0f0fu`, pairwise reduction
+    // cancels to exact `0.0` (while T2's sequential sum has <= 1 ULP of `sum |w_k * x_k|`).
+    let mut xv_cancel_intra = vec![0.0f32; k];
+    xv_cancel_intra[32..40].fill(3.7e35);
+    xv_cancel_intra[40..48].fill(-3.7e35);
+    for dt in [Dtype::F32, Dtype::BF16] {
+        let x = Array::from_slice(&xv_cancel_intra, &[1, 1, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+        let x_eff = x.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+        let want = x.try_gguf_matmul(&w).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+        let got_dense_arr = x.try_fast_gguf_matmul(&w).unwrap();
+        let got_moe_arr = x.try_fast_gather_gguf_matmul(&idx, &w_moe).unwrap();
+        assert_eq!(
+            got_dense_arr.to_bits().unwrap(),
+            got_moe_arr.to_bits().unwrap(),
+            "mixed_sign_intra_lane_3.7e35 {dt:?}: dense and MoE must be 0-ULP identical"
+        );
+        let got = got_dense_arr.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+        let sum_abs_wx: f32 = (0..k).map(|c| (wd[c] * x_eff[c]).abs()).sum();
+        let lim = 8.0 * 2.0f32.powi(-23) * sum_abs_wx;
+        for (row, (&g, &w_)) in got.iter().zip(&want).enumerate() {
+            assert!(w_.is_finite(), "mixed_sign_intra_lane_3.7e35 {dt:?} row {row}: T2 want must be finite, got {w_}");
+            assert!(g == 0.0, "mixed_sign_intra_lane_3.7e35 {dt:?} row {row}: expected exact 0.0, got {g:e}");
+            assert!(
+                (g - w_).abs() <= lim,
+                "mixed_sign_intra_lane_3.7e35 {dt:?} row {row}: got={g:e} want={w_:e} diff={:e} lim={lim:e}",
+                (g - w_).abs(),
+            );
+        }
     }
 }
