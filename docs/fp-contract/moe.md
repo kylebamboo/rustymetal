@@ -122,6 +122,14 @@ uses it as working storage and the SRAM kernel keeps its histograms in threadgro
 
 ### Fast tiled writeback
 
+For bucketed Fast GGUF matmul that reaches the tiled path, `rows = T * top_k` selects
+`t1_moe_gguf_mm32` when `rows <= E * 256` and `t1_moe_gguf_mm64` above that. The bucketed
+QMV path is preferred when `rows <= E * 4` and `K` is a multiple of 32. The tile-selection test
+covers both ordinary and odd multiples of 32 for `K`.
+[Dispatch](../../crates/rustymetal/src/moe/dispatch.rs),
+[Fast selection](../../crates/rustymetal/src/moe/fast_dispatch.rs),
+[tests](../../crates/rustymetal/src/moe/tests.rs)
+
 The dense and GGUF Fast `mm32` and `mm64` tile kernels cache row IDs in threadgroup memory
 alongside the staged accumulators. `t1_moe_store_tile` writes each `8 × 32` strip to its original
 routed rows. When `N % 4 == 0`, it converts four `f32` accumulators with `vec<OutT, 4>` and stores

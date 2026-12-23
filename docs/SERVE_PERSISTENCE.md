@@ -38,6 +38,11 @@ prefix reuse is (`--kv-window`, dynamic NTK RoPE).
 
 ## File format and fingerprint
 
+Slot and disk prompt-cache writes stage the file beside its destination under a hidden name
+with the process ID and a per-process sequence number. Each write has its own temporary
+file, and the last successful rename wins when writers target the same destination. If writing
+or renaming fails, the writer attempts to remove its temporary file.
+
 `"RMXKVST\0"`, `u32` version, kind (`slot`, `prompt`, `prompt-exact`), fingerprint, token
 ids, tagged sections (`kv`, and `mtp` / `mtp_ds2` / `mtp_glm5` for the Qwen4 / DeepSeek2-GLM /
 GLM-5 MTP state; a reader refuses unknown tags), trailing 64-bit checksum
@@ -64,6 +69,10 @@ When a WSP overlay replays at least one operation, its digest is included as
 `collinearity_floor` when it differs from the default. Saved slots and disk prompt caches are
 matched against this identity, so unpatched and differently patched models have separate cache
 entries. [WSP contract](FP_CONTRACT_WSP.md)
+
+The KV array reader validates each shape before allocating storage and checks its stride span
+against `2^32 - 1`, counting zero-sized dimensions as one for that check. Valid trimmed tensors
+with zero bytes per saved row restore without per-row reads. [KV state reader](../crates/rustymetal/src/kvcache/persist.rs)
 
 ## Context shift (`--context-shift`, `--keep N`; default off)
 

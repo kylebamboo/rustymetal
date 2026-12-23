@@ -231,6 +231,9 @@ MLX-compatible 4/8-bit affine group quantisation, `dequantize`, and host `quanti
 
 Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llama.cpp` agreement bounds across `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `Q1_0`, `Q2_0` and `PTQ1_0`: [fp-contract/quant.md](fp-contract/quant.md). Opt-in `--f32-residual` keeps float GGUF projections in their file dtype and runs an F32 residual (`try_matmul_f32` / `try_gather_matmul_f32`, no intermediate rounding back to the weight dtype): [FP_CONTRACT_GGUF_F32_RESIDUAL.md](FP_CONTRACT_GGUF_F32_RESIDUAL.md).
 
+The [T1 GGUF tile contract](fp-contract/quant.md#t1-gguf-tile-staging) pins half-operand staging
+for dense and MoE matmul, including the Q5_K rounding order and FP4 zero codes.
+
 ### GGUF quantisation (encoder: `reference::gguf_quant`)
 
 Deterministic `reference::ops` block encoders (plain and `--imatrix`-weighted): [fp-contract/gguf-quantiser.md](fp-contract/gguf-quantiser.md), [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QUANT_EXT.md), and [FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md](FP_CONTRACT_GGUF_QUANT_IQ4_Q2.md). Native importance-matrix collection (`rustymetal imatrix`): [FP_CONTRACT_IMATRIX.md](FP_CONTRACT_IMATRIX.md).
@@ -259,12 +262,13 @@ Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `args
 
 `f32` router softmax, deterministic `top_k`, ascending-expert-id combine, shared-expert gating,
 and shared GPU bucketing (`moe_bucket_sram` through 512 experts, `moe_bucket` above) are defined in the
-[MoE contract](fp-contract/moe.md). The contract also covers Fast tiled writeback and links to the
+[MoE contract](fp-contract/moe.md). The contract also covers Fast tile selection and writeback and links to the
 [Gemma 4 Fast Q4_0 expert decode schedules](FP_CONTRACT_GEMMA4.md).
 
 ## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustymetal::kvcache`)
 
 Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, Block-H64 Stage-1 TurboQuant ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md)), atomic chunked prefill, turn-boundary rewind matching, bit-preserving `KvCache::shrink_to_fit` / `shrink_to`, and speculative state capture with last-row logit selection: [fp-contract/kvcache.md](fp-contract/kvcache.md).
+Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint).
 
 ## Linear attention (gated delta rule)
 
@@ -285,7 +289,7 @@ and Phi-4 (`phi3`, fused `qkv_proj`/`gate_up_proj` and fail-closed LongRoPE chec
 [FP_CONTRACT_MIXTRAL_PHI4.md](FP_CONTRACT_MIXTRAL_PHI4.md). Kimi-Linear (`kimi-linear`) KDA + NoPE MLA, no RoPE, sigmoid-routed MoE: [FP_CONTRACT_KIMI_LINEAR.md](FP_CONTRACT_KIMI_LINEAR.md). LFM2 (`lfm2` / `lfm2moe`) gated short convolutions and GQA on the Nemotron-H block stack: [FP_CONTRACT_LFM2.md](FP_CONTRACT_LFM2.md). MiniCPM5 (`minicpm5_moe`) gated attention and sigmoid MoE: [FP_CONTRACT_MINICPM5.md](FP_CONTRACT_MINICPM5.md). Nanbeige (`nanbeige`) looped Llama (physical blocks run `num_loops` times, one KV slot per logical layer): [FP_CONTRACT_NANBEIGE.md](FP_CONTRACT_NANBEIGE.md). Nemotron-H (`nemotron_h` / `nemotron_h_moe`) Mamba2 hybrid with squared-ReLU MLP: [FP_CONTRACT_NEMOTRON_H.md](FP_CONTRACT_NEMOTRON_H.md). NemoChonk (`nemochonk`, Mistral 5 Nano & Flash) 3-stream wide residual, GDP-3, shortcut latent MoE and NoPE DSA (T2 only in Slice 1): [FP_CONTRACT_NEMOCHONK.md](FP_CONTRACT_NEMOCHONK.md). BERT & `nomic-bert` bidirectional encoders, owned
 `erf_f32`/`gelu_erf_f32` (and `tanh` GELU for GGUF `bert`), pooling/Matryoshka/L2-norm, and HF/GGUF WordPiece tokenizers:
 [FP_CONTRACT_BERT.md](FP_CONTRACT_BERT.md); RoBERTa, ModernBERT, Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma and
-T5 encoders, bidirectional sliding-window attention, and Unigram tokenizers: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
+T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8 boundaries and score validation: [FP_CONTRACT_ENCODERS.md](FP_CONTRACT_ENCODERS.md). Causal `Qwen3-Embedding` (`Last`/`Mean` pooling, Matryoshka truncation, L2 norm, `base64` wire encoding) and `Qwen3-Reranker` (`yes`/`no` log-softmax scoring with shared-prefix KV reuse):
 [FP_CONTRACT_EMBED_RERANK.md](FP_CONTRACT_EMBED_RERANK.md). Host T0 16 kHz log-mel, multimodal `inputs_embeds` splicing, and zero-KV readout: [FP_CONTRACT_AUDIO_MULTIMODAL.md](FP_CONTRACT_AUDIO_MULTIMODAL.md). NVMe SSD offload (`--offload`, `--ple`/`--shard`/`--engram`, `--moe-cache-mib`, `--pin-moe-layers`; PLE/Engram streaming, Rung 2/3 MoE slot pool, and Slice 3 speculative router lookahead):
 [FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) (§6 MoE placement, §7 lookahead). The numerical statements live in that file.
 

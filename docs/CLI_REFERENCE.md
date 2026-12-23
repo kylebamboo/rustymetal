@@ -63,6 +63,9 @@ rustymetal generate [FLAGS] [--] <model-dir-or.gguf> <prompt> [max-tokens]
 | `RX_STATS=1` *(env)* | Unset | Any value | `model.kv_estimate` + `fusion_cache_stats()` | Prints KV & scratch memory estimates (`bytes/tok`, `peak_bytes`), Metal fusion cache hit rates, and the allocator's owned (and peak), mapped-weight-file and idle pooled bytes. On a GGUF model it also prints the offload plan line `offload: plan {Rung} budget_mib {b} resident_moe_layers {r}/{m} moe_cache_mib {c} engram_cache_mib {e}` (`offload::OffloadReport::format_stats_line`). If Rung 2 lookahead dispatched any prediction, runtime drop also prints `offload: lookahead dispatched {d} hits {h} misses {m} hidden_cold_misses {c} abandoned {a}`. |
 | `RX_MOE_LOOKAHEAD=0` *(env)* | Unset (lookahead on) | `0` disables | `moe_store::attach_model_lookahead` | Skips attaching speculative cross-layer MoE router lookahead. Any other value, including unset, leaves the default: Rung 2 `HybridMoePool` decode (`T ∈ 1..=4`) with at least one offloaded layer. No effect on Rung 0/1/3. Contract: [FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) §7. |
 
+Model chat templates use the same [Jinja2 subset and limits](SERVE_REFERENCE.md#chat-template-limits)
+as the server.
+
 #### Inference CLI examples
 
 ```sh

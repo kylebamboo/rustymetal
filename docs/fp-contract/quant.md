@@ -4,7 +4,7 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 
 ## Quantised matmul family: f32 weights in the chain, pinned K segments
 
-**A documented definition change (v2).** It applies to every matmul over quantised weights:
+**A documented definition change (v2).** It applies to every T2 matmul over quantised weights:
 `quantized_matmul` (MLX affine; `qmatvec`, `qmatvec_mr2`, `qmatmul`), `gguf_matmul` (every GGUF format; `gguf_qmatvec`, `gguf_qmatvec_n8`,
 `gguf_qmatvec_mr2`, `gguf_qmatvec_mr4`, `gguf_qmatmul`), `gather_qmatmul` (quantised MoE experts; `gather_qmatvec`, `gather_qmatmul`) and
 `gather_gguf_matmul` (GGUF MoE experts; `gather_gguf_qmatvec`, `gather_gguf_qmatmul`, and the decode gate + up `gather_gguf_qmatvec_swiglu`), in every schedule (`rx_qmv_row` and narrow-`N` `rx_qmv_row_n8` single-row matrix-vector, `rx_qmv_mr` multi-row matrix-vector, and `rx_mm_tiles` prefill tiles alike). Outputs differ from earlier versions: for
@@ -221,8 +221,10 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
     (llama.cpp: `db = d * (1 + 2 * sc)`, `db * grid[j] * (signs & mask ? -1.f : 1.f)`).
   - IQ4_NL: `w = R(mul(d, i→f32(kvalues_iq4nl[n])))`. IQ4_XS: `dl = mul(d, i→f32(ls - 32))`,
     `w = R(mul(dl, i→f32(kvalues_iq4nl[n])))` (llama.cpp: `dl * kvalues_iq4nl[qs[j] & 0xf]`).
-  - NVFP4: `w = R(mul(i→f32(kvalues_mxfp4[n]), scale))`, exact up to the product with the tensor scale (llama.cpp:
-    `v * ue4m3(d)`, then the matmul result times the tensor scale). Q1_0, Q2_0, PTQ1_0: as TQ2_0 (`w = +-d` for Q1_0).
+  - NVFP4: `w = R(mul(i→f32(kvalues_mxfp4[n]), scale))`. The stored `scale` is the f32 product
+    `mul(ue4m3_to_f32(d), tensor_scale)`. Both f32 products can round with a tensor scale
+    (llama.cpp applies its tensor scale to the matmul result). Q1_0, Q2_0, PTQ1_0: as TQ2_0
+    (`w = +-d` for Q1_0).
   - TQ1_0, TQ2_0: `w = R(mul(i→f32(c - 1), d))`. IQ1_S, IQ1_M: `w = R(mul(mul(d, u→f32(2s + 1)), add(g, ±0.125)))`
     (llama.cpp: `dl * (grid[j] + delta)`); all exact. Pinned to ggml 1.3.0's `dequantize_row_*` (FNV of the bits, also for NVFP4, Q1_0, Q2_0 and PTQ1_0).
   - MXFP4: `w = R(mul(2^(e - 128), i→f32(kvalues_mxfp4[n])))` (llama.cpp: `x0*d`). The product is exact
@@ -362,4 +364,29 @@ dequantises through `ggml.c`'s `type_traits[t].to_float`, which is exactly these
   Q5_1 `q·d - m` (kernel), `(q + m)·d` (reference); IQ4_NL table entry -128 (kernel), `kvalues[15 - q]`
   (reference); IQ4_XS `scales_h` shift (kernel), `ls - 31` (reference). Equivalent forms pass, as the
   exact products predict: Q3_K `d·((s-32)·q)`, Q2_K `fma(dl, q, -ml)`, Q4_1 `fma(q, d, m)`.
+
+### T1 GGUF tile staging
+
+Dense and MoE T1 tiled GGUF matmuls stage 16 weight elements per thread in the threadgroup
+`half` tile. The steps below apply to the `BK = 64` and `BK = 32` paths.
+[Tile implementation](../../crates/kernels/src/msl/fast/gguf_deq_tile_t1.metal)
+
+| Format | Staging |
+|---|---|
+| Q5_K | Cache the 16-byte header once per 256 weights (44-word stride). Reassemble the low nibble and fifth bit of each quant, compute `d1 = f32(d) * sc` and `m1 = f32(dmin) * m`, then narrow `fma(f32(q), d1, -m1)` to half once. For finite header scales, both scale products are exact in f32. |
+| Q8_0 | Convert signed byte quants to half and multiply by the half block scale. The 32-wide tile caches the second scale when there are two blocks and loads one scale for a trailing single block. |
+| Q4_0 | Unpack unsigned nibbles, subtract 8 in half and multiply by the half block scale. The 32-wide tile caches the second scale from the paired header. Segments beyond a trailing 32-weight block are zero-filled. |
+| MXFP4 | Decode the nibble to twice E2M1, yielding positive f32 zero for both `0x0` and `0x8`. For exponent byte `e < 2`, multiply by `2^-64` and then `2^(e - 64)` before narrowing to half. For `e >= 2`, use the f32 scale `2^(e - 128)`. The 32-wide tile caches the second exponent when there are two blocks. |
+| NVFP4 | Use the same nibble decoder. Multiply by the stored f32 scale per 16 weights, then narrow once to half. The stored scale already includes the factor of one half from the UE4M3 decode. |
+
+The generic `T1GgufLowBit::deq_word_half4` used for Q1_0, Q2_0 and PTQ1_0 extracts four codes
+with a single shift and mask, converts them to half, subtracts one and multiplies by the half scale.
+[Low-bit implementation](../../crates/kernels/src/msl/fast/gguf_lowbit_t1.metal)
+
+The raw staging test compares the FP4 half bits to the original table path and pins codes `0x0`
+and `0x8` to `0x0000` for its test scales. The dense identity-matmul tests include both tile
+widths and compare every element of two Q5_K super-blocks. The spill regression requires
+`kernelRegisterSpill = 0` for 168 pipelines (five dense and two MoE variants, eight formats,
+three dtypes). [Staging and spill tests](../../crates/kernels/tests/t1_deq_tiles_spill.rs),
+[dense tests](../../crates/rustymetal/tests/fast_t1_deq_tiles.rs)
 

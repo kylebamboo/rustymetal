@@ -228,6 +228,9 @@ with forked sequences, 0-ULP vs single-sequence; no full-pool copy / bounded liv
 unit test `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings` (injected allocation fault mid-commit rolls back
 and preserves sibling blocks).
 
+Slot and prompt-cache restore use the same stride-span limit as live arrays, including for
+zero-length trimmed payloads. See [KV persistence](../SERVE_PERSISTENCE.md#file-format-and-fingerprint).
+
 **Evidence:** `rustymetal/tests/kvcache/` (`main.rs`, `models.rs`), `rustymetal/tests/kvcache_shrink.rs`, `rustymetal/tests/indexing.rs`, and the `reference::kvcache` tests: KV quantise GPU == CPU ==
 `reference::quant::quantize` (all dtypes, groups 32/64, bits 4/8, ±0, subnormals, constant groups, non-finite
 poison); KV attention GPU == CPU == a hand-written reference over the visible set, in every mode and dtype,

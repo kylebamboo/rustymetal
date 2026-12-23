@@ -1,5 +1,11 @@
 # Performance notes (December 2026)
 
+Profiles of `Prim::FastMatmul` now label eligible single-row decode matvecs `t1_dense_mv_nc`
+for N-contiguous weights and `t1_dense_mv_kc` for K-contiguous weights. Other shapes keep the
+`t1_dense_mm` label, including multi-row matvecs and T2 fallbacks. Older profiles grouped all
+of these under `t1_dense_mm`. [Profiler dispatch](../crates/rustymetal/src/eval/profile.rs),
+[label selection](../crates/rustymetal/src/eval/fast_matmul.rs)
+
 Short measurement notes split out of [PERFORMANCE.md](PERFORMANCE.md) to keep it under the doc size cap.
 
 ## Fast flash prefill, D = 64 / 128 (December 2026)

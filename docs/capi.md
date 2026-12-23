@@ -40,7 +40,12 @@ directory, then `target/{release,debug}` and `deps` when the package path has a 
 
 1. **Generation-safe opaque handles (`uint64_t`):** Rust objects (`Array`, `Tokenizer`, `LlamaModel`, `KvCache`, `BertModel`) never cross the FFI boundary as raw pointers. They reside in process-wide `Mutex<HashMap<u64, _>>` registries keyed by monotonically increasing non-zero `u64` IDs (`1, 2, ...`). Passing `0`, a forged ID, or an already-freed handle returns `RX_ERR_INVALID_HANDLE` (`6`) deterministically instead of causing use-after-free UB.
 2. **No unwinding across `extern "C"`:** Every exported entry point wraps its body in `std::panic::catch_unwind` and returns an `rx_status` code (`RX_OK = 0`, `RX_ERR_INVALID_ARGUMENT = 1`, `RX_ERR_FORMAT = 2`, `RX_ERR_IO = 3`, `RX_ERR_UNSUPPORTED = 4`, `RX_ERR_INTERNAL = 5`, `RX_ERR_INVALID_HANDLE = 6`, `RX_ERR_BUDGET_EXCEEDED = 7`, raised by the weight-edit session when its forward budget is spent).
-3. **Null checks & thread-local diagnostics:** Every pointer argument is validated before slice construction. On any non-zero status, `rx_last_error()` returns a thread-local NUL-terminated UTF-8 message valid until the next `rx_*` call on the same thread.
+3. **Pointer checks and diagnostics.** Required typed output pointers must be non-null and aligned
+   for their C type. Invalid pointers of either kind return `RX_ERR_INVALID_ARGUMENT`. A size
+   query may pass a null buffer where the function documents it, with a valid length output
+   pointer. Callers must supply live memory with the declared capacity. On a non-zero status,
+   `rx_last_error()` returns a thread-local NUL-terminated UTF-8 message valid until the next
+   `rx_*` call on the same thread.
 
 ## C11 quick start
 
