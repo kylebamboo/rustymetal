@@ -76,20 +76,105 @@ fn bad_weight_map_shard_name(name: &str) -> bool {
         || name.starts_with('.')
 }
 
-fn check_src_not_quantised(src_dir: &Path) -> Result<()> {
+/// Verbatim refusal string for patched safetensors export (`--save-checkpoint` / dir-out
+/// `apply-edits`) on quantized or mixed-precision HF checkpoints (`approved-spec`).
+pub const MIXED_HF_SAVE_CHECKPOINT_ERR: &str = "--save-checkpoint is not supported on quantized/mixed HF checkpoints; use edits.json with --wsp-patch or convert via hf-to-gguf --outtype bf16 --text-only and export with --save-gguf";
+
+/// Returns `true` iff `root` (a parsed HF `config.json`) declares an Inkling 2 / Inkling 2 Loop
+/// model (`inkling2{,_loop,_text,_loop_text}` or `architectures` matching `Inkling2{,Loop}For*`).
+pub fn is_inkling2_hf_config(root: &Json) -> bool {
+    let mt_match = |j: &Json| {
+        j.get("model_type").and_then(Json::as_str).is_some_and(|m| {
+            matches!(m, "inkling2" | "inkling2_loop" | "inkling2_text" | "inkling2_loop_text")
+        })
+    };
+    let arch_match = |j: &Json| {
+        j.get("architectures").and_then(Json::as_array).is_some_and(|arr| {
+            arr.iter().filter_map(Json::as_str).any(|a| {
+                a.starts_with("Inkling2For") || a.starts_with("Inkling2LoopFor")
+            })
+        })
+    };
+    mt_match(root)
+        || arch_match(root)
+        || root
+            .get("text_config")
+            .is_some_and(|t| mt_match(t) || arch_match(t))
+}
+
+fn config_declares_quant(j: &Json) -> bool {
+    let has_q = |o: &Json| {
+        o.get("quantization").is_some_and(|v| !v.is_null())
+            || o.get("quantization_config").is_some_and(|v| !v.is_null())
+    };
+    has_q(j) || j.get("text_config").is_some_and(has_q)
+}
+
+fn dir_has_quantized_inkling2_tensors(src_dir: &Path) -> bool {
+    let index_path = src_dir.join(INDEX_FILE);
+    let shard_paths: Vec<std::path::PathBuf> = if index_path.is_file() {
+        let Ok(raw) = std::fs::read(&index_path) else { return false };
+        let Ok(j) = json::parse_bytes(&raw) else { return false };
+        let Some(map_obj) = j.get("weight_map").and_then(Json::as_object) else { return false };
+        let mut names: Vec<String> = map_obj
+            .iter()
+            .filter_map(|(_, v)| v.as_str().map(str::to_string))
+            .filter(|n| !bad_weight_map_shard_name(n))
+            .collect();
+        names.sort();
+        names.dedup();
+        names.into_iter().map(|n| src_dir.join(n)).collect()
+    } else if src_dir.join("model.safetensors").is_file() {
+        vec![src_dir.join("model.safetensors")]
+    } else {
+        let Ok(rd) = std::fs::read_dir(src_dir) else { return false };
+        let mut v: Vec<_> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                is_weight_file(n)
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    for sp in shard_paths {
+        if let Ok(hdr) = parse_shard_header(&sp)
+            && hdr.tensors.iter().any(|t| {
+                !t.name.starts_with("model.visual.")
+                    && !t.name.starts_with("mtp.")
+                    && matches!(t.dtype.as_str(), "U8" | "F8_E4M3")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `src_dir` is a quantized or mixed-precision HF safetensors directory
+/// (`quantization` / `quantization_config` in `config.json`, `hf_quant_config.json`, or
+/// quantized non-visual/non-MTP Inkling 2 `U8` / `F8_E4M3` tensors in shard headers).
+pub fn is_quantized_or_mixed_hf_dir(src_dir: &Path) -> bool {
+    if src_dir.join("hf_quant_config.json").is_file() {
+        return true;
+    }
     if let Ok(cfg_bytes) = std::fs::read(src_dir.join("config.json"))
         && let Ok(j) = json::parse_bytes(&cfg_bytes)
-        && (j.get("quantization").is_some_and(|v| !v.is_null())
-            || j.get("quantization_config").is_some_and(|v| !v.is_null())
-            || j.get("text_config").is_some_and(|t| {
-                t.get("quantization").is_some_and(|v| !v.is_null())
-                    || t.get("quantization_config").is_some_and(|v| !v.is_null())
-            }))
     {
-        return Err(Error::Unsupported(format!(
-            "{}: source directory config.json declares quantised weights; pass the dense safetensors source directory",
-            src_dir.display()
-        )));
+        if config_declares_quant(&j) {
+            return true;
+        }
+        if is_inkling2_hf_config(&j) && dir_has_quantized_inkling2_tensors(src_dir) {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_src_not_quantised(src_dir: &Path) -> Result<()> {
+    if is_quantized_or_mixed_hf_dir(src_dir) {
+        return Err(Error::Unsupported(MIXED_HF_SAVE_CHECKPOINT_ERR.into()));
     }
     Ok(())
 }
@@ -352,7 +437,17 @@ pub(super) fn validate_patch_inner(
 }
 
 pub(super) fn discover_source(src_dir: &Path, patches: &[PatchTensor]) -> Result<SourcePlan> {
-    check_src_not_quantised(src_dir)?;
+    discover_source_inner(src_dir, patches, true)
+}
+
+fn discover_source_inner(
+    src_dir: &Path,
+    patches: &[PatchTensor],
+    check_quant: bool,
+) -> Result<SourcePlan> {
+    if check_quant {
+        check_src_not_quantised(src_dir)?;
+    }
     let mut seen_patches = HashSet::with_capacity(patches.len());
     for p in patches {
         if !seen_patches.insert(p.name.as_str()) {
@@ -518,7 +613,7 @@ pub(crate) fn read_patched_source_tensor_names(src_dir: &Path) -> Result<HashSet
             src_dir.display()
         )));
     }
-    let plan = discover_source(src_dir, &[])?;
+    let plan = discover_source_inner(src_dir, &[], false)?;
     if !plan.all_tensor_names.is_empty() {
         return Ok(plan.all_tensor_names);
     }

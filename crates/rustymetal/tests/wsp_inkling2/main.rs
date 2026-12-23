@@ -24,6 +24,8 @@ pub(crate) static GLOBAL_COUNTERS_LOCK: RwLock<()> = RwLock::new(());
 
 mod cli_and_capi;
 mod detach_raii_and_cow;
+mod mixed_hf_and_scoped_detach;
+mod multirecord_and_domain_filter;
 mod smoke_and_pullback;
 
 pub(crate) fn synth_vals(n: usize, seed: u64, scale: f32) -> Vec<f32> {

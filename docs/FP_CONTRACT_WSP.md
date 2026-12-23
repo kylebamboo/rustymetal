@@ -563,18 +563,29 @@ JSON integers; `applied[]` is a summary and is not the replay source.
 
 ### 9.1 Ownership Detach & Exclusivity (`wsp::mutate`, `wsp::session_basis`)
 
-- **`detach_mapped_float_wsp_targets(&mut LlamaModel)`:** Detaches editable float targets
-  (`ink.layers[ip].o_proj` when `Linear::Dense`, `ink.layers[ip].moe.down` when `Experts::Dense`,
+- **`detach_mapped_float_wsp_targets(&mut LlamaModel)` & `detach_mapped_float_wsp_targets_for(&mut LlamaModel, layers: Option<&[usize]>, attn: bool, moe: bool)`:**
+  Detaches editable float targets (`ink.layers[ip].o_proj` when `attn` and `Linear::Dense`,
+  `ink.layers[ip].moe.down` when `moe` and `Experts::Dense`, filtered to `layers` when `Some`,
   plus dense `model.layers` / Gemma 4 targets when explicitly called) into dedicated `Pooled`
   buffers (`offset == 0`, `ref_count == 1`, `strong_count == 1`, `!is_mapped_file()`) in a single
-  batched `eval`, leaving `Experts::Gguf` and `Experts::Offloaded` zero-copy `mmap`-ed. Runs
-  before `WeightEditSession::new` so `ModelFingerprint` captures the detached `NodeId`s.
+  batched `eval`, leaving untouched layers, `Experts::Gguf`, and `Experts::Offloaded` zero-copy
+  `mmap`-ed. `detach_mapped_float_wsp_targets(model)` delegates to
+  `detach_mapped_float_wsp_targets_for(model, None, true, true)`. `replay_edits_json` pre-scans
+  `parsed_ops` to detach only touched layers/targets. Runs before `WeightEditSession::new` so
+  `ModelFingerprint` captures the detached `NodeId`s.
 - **Scoped mapped-file refusal:** On Inkling 2 (`model.inkling2.is_some()`), `check_exclusivity`
   refuses any target whose `Storage` is still file-mapped (`is_mapped_file()`). Non-Inkling-2
   models retain the §8.4 `StorageKind::Mapped` (`MAP_PRIVATE`) zero-copy contract.
 - **Per-layer `Experts::Dense` boundary:** `wsp::mutate`, `inkling2::wsp_probe`, and
   `ModelFingerprint` inspect `Experts::Dense` vs `Experts::Gguf`/`Offloaded` strictly per physical
   layer (supporting mixed-precision Inkling 2 checkpoints and selective per-layer BF16 upcast).
+- **Mixed HF Inkling 2 load & write boundary:** `wsp` load exempts Inkling 2 configs
+  (`inkling2{,_loop,_text,_loop_text}` / `Inkling2{,Loop}For*`) from the quantized-config refusal
+  and decouples read-only header scanning (`read_patched_source_tensor_names`) so `replay_edits_json`
+  and `TargetKey::hf_tensor_name_for(..., is_inkling2 = true)` (`{lp}.attn.wo_ud.weight`,
+  `{lp}.mlp.experts.w2_weight`) work on mixed HF directories, while `save_patched_safetensors` /
+  `--save-checkpoint` / dir-out `apply-edits` fail closed on quantized/mixed HF directories. Pure
+  BF16 HF Inkling 2 directories retain `--save-checkpoint`.
 
 ### 9.2 Static ShortConv Cotangent Pullback (`effective_dir_f64`)
 
@@ -594,18 +605,43 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   `d_prot^T (g * u_hat) = 0` and sequential `u_1^T u_2 = 0` hold after `EditOp` applies
   `effective_dir_f64` once.
 
-### 9.3 Signed Multi-Pass Locator (`locate_columns_multipass_t0`, `locate_down_proj_columns_looped`)
+### 9.3 Signed Multi-Pass & Multi-Record T0 Locator (`locate_columns_multipass_t0`, `score_columns_multipass_raw_t0`, `MultiRecordColumnScorer`)
 
-- When `slots.len() == 1`, `locate_columns_multipass_t0` delegates directly to
-  `locate_columns_differential_t0` on the pulled `d_eff` and returns those exact bits (**0-ULP**,
-  no extra `+ 0.0`).
-- When `slots.len() > 1`, each virtual slot `il` computes its signed differential score
-  `s_il = (d_eff_il^T W[:, col] / ||d_eff_il||_2) * (mean_act_neg_il[col] - mean_act_pos_il[col])`
-  using its own `d_eff_il` and shared physical `W`, accumulates `total = s_0; total += s_i` in
-  strictly ascending `il` order, and retains `total > 0.0 && total.is_finite()` **only after**
-  summing across all passes (allowing opposing-sign passes to cancel before filtering).
+- **Per-record pass sum (`score_columns_multipass_raw_t0`, `locate_columns_multipass_t0`):**
+  - When `slots.len() == 1`, `locate_columns_multipass_t0` delegates directly to
+    `locate_columns_differential_t0` on the pulled `d_eff` and returns those exact bits (**0-ULP**,
+    no extra `+ 0.0`). `score_columns_multipass_raw_t0` computes the identical per-column score
+    without `> 0` filtering or `top_k` truncation (`d_norm == 0.0` yields `+0.0`; non-finite
+    `d_norm` fails closed with `Error::InvalidArgument`).
+  - When `slots.len() > 1`, each virtual slot `il` computes its signed differential score
+    `s_il = (d_eff_il^T W[:, col] / ||d_eff_il||_2) * (mean_act_neg_il[col] - mean_act_pos_il[col])`
+    using its own `d_eff_il` and shared physical `W` (after projecting per-slot `d_res = contrast_neg - contrast_pos`
+    via `project_candidate` on the exact commit target — `AttnOut` or `ExpertDown(e)`, never
+    `SharedDown` for `ExpertDown`, aborting fail-closed on collinearity with zero fallback),
+    accumulates `total = s_0; total += s_i` in strictly ascending `slot_il` order, and retains
+    `total > 0.0 && total.is_finite()` **only after** summing across all passes (allowing
+    opposing-sign passes to cancel before filtering).
+- **Across-record T0 mean & 5-bucket domain consistency (`MultiRecordColumnScorer`):**
+  - Streams each record's full-width per-record pass-sum vector `total_r` in input order without
+    retaining `WspInklingAccum` structs: `sum = total_0; sum += total_r` (`r = 1..N-1`), followed
+    by one trailing multiply `mean = R_f64(sum * R_f64(1.0_f64 / (N as f64)))`. A column passes the
+    mean test iff `mean > 0.0 && mean.is_finite()`. (For `N == 1` and 1 slot, `mean` is **0-ULP**
+    identical to `locate_columns_differential_t0`.)
+  - **5-bucket sign filter** (active iff every contrastive record carries `domain_bucket`; mixed
+    presence, unknown bucket names, or any empty canonical bucket fail closed with
+    `Error::InvalidArgument`): canonical UTF-8 order
+    `["cli_devops", "code_refactoring", "multi_agent_coordination", "osworld_gui", "sql_api_data"]`.
+    Each bucket sums its member `total_r` in input order (`bucket_sum = first; bucket_sum += next`)
+    and votes yes iff `bucket_sum > 0.0 && bucket_sum.is_finite()`. A column survives iff it passes
+    the mean test AND `(yes_count as f64) >= R_f64(min_c * 5.0_f64)` (default `min_c = 0.80`,
+    where `0.80_f64 * 5.0_f64 == 4.0_f64` so 4-of-5 passes and 3-of-5 fails; `min_c == 0.0`
+    disables only the fraction threshold while still validating all 5 buckets).
+  - **Rank-1 edit direction:** Input-order mean of per-record slot-mean residual contrasts
+    (single trailing `*(1.0 / N)`), projected once via `project_candidate` on the winning commit
+    target (`EditOp` pulls through `effective_dir_f64` once). Protected direction seeding uses
+    one input-order T0 mean `d_prot` and one `seed_protected_ffn_direction` call (no bucket vote).
 
-### 9.4 48-Slot RAII Probe, 5-Site Exact Pinning & Worst-Slot Router Guard (`inkling2::wsp_probe`)
+### 9.4 48-Slot RAII Probe, Logits-Free Layer-Filtered Probe, 5-Site Exact Pinning & Worst-Slot Router Guard (`inkling2::wsp_probe`)
 
 - Uses thread-local `PROBE_ACTIVE: Cell<bool>` + panic-safe RAII `ProbeStepGuard` / `enter_slot(il, ip)`
   with zero allocation on normal forward. Cacheless only; validates `query_positions` non-empty,
@@ -613,8 +649,21 @@ JSON integers; `applied[]` is a summary and is not the replay source.
 - Forces `ExecMode::Exact` probe-locally (without mutating `model.exec_mode`) at all 5 sites:
   `run_layer` `mm = MatmulImpl::Exact`, `fast_sc = false`, `use_fast_rel = false`,
   `depth_mix_normed` (`msgs` + `output_res_query`), and `logits_from_hidden`.
+- **`probe_inkling2_accum_only(model, tokens, query_positions, target, target_phys_layer, include_moe)`:**
+  Runs cacheless `ExecMode::Exact` `forward_hidden` WITHOUT computing `[T, V_unpad]` F32 logits,
+  tapping ONLY slots where `phys_layer == target_phys_layer` (and `moe_act` only when
+  `include_moe == true && target == WspProbeTarget::Moe`), evaluating only those slot taps in one
+  batched `crate::eval(&roots)`. Every tapped slot's `contrast_mean`, `pre_o_mean`,
+  `moe_uncond_mean` (when `include_moe`), and `router_sparse` are **0-ULP GPU == CPU** (`Exact`)
+  and **0-ULP** identical to `probe_inkling2_step` on the tapped physical layer.
+- **`probe_inkling2_router_only(model, tokens, query_positions)`:** Logits-free Exact probe
+  capturing only unbiased 48-slot `(idx as u16, w_raw)` for paired `ref_rec` worst-slot router
+  drift checks (**0-ULP** vs `probe_inkling2_step`). Router anchor retention is capped to `<= 8`
+  anchors (`<= 1.2 MiB`), `alloc::clear_cache()` runs every 16 records plus phase switches and
+  rollbacks, and idle Metal pool auto-caps at `512 MiB` when wired headroom `< 20 GiB`.
 - Lazy-slices `query_positions` inside tap hooks (indexed by logical slot `il`, never `.push()`)
-  and evaluates `logits` plus all slot taps in ONE batched `crate::eval(&roots)`:
+  and evaluates `logits` (for `probe_inkling2_step`) plus active slot taps in ONE batched
+  `crate::eval(&roots)`:
   - `--target attention`: pre-`o_proj` `gated_attn` and post-`attn_post_conv` contrast `ffn_inp`.
   - `--target moe`: per-layer `Experts::Dense` pre-`down` `act` (skipping quantized/offloaded
     layers) and post-`ffn_post_conv` contrast `ffn_out` (pre-residual-add).

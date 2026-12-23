@@ -6,7 +6,7 @@
 use super::common::{
     Budget, bounded_positions, eval_kl_and_nlls, eval_mean_nll, export_edited_outputs,
     extract_router_sparse, is_gguf_path, load_wsp_model, mean_vec_f64, physical_num_layers,
-    resolve_target_and_top_cols, select_target_layer,
+    resolve_target_and_top_cols, scoped_detach_for_target, select_target_layer,
 };
 use super::inkling2_driver::{build_inkling2_candidates, sweep_inkling2_candidates};
 use super::{AutoDeloopArgs, EditKind, TargetKind};
@@ -46,6 +46,9 @@ fn load_prompt_lines(path: &Path) -> Result<Vec<String>> {
 }
 
 pub fn run(args: &AutoDeloopArgs) -> Result<()> {
+    if args.low_mem {
+        rustymetal::alloc::set_max_cached_bytes(256 << 20);
+    }
     let prompt_strs = load_prompt_lines(&args.prompts)?;
     if let Some(ckpt_dir) = &args.save_checkpoint {
         if is_gguf_path(&args.model) {
@@ -67,6 +70,8 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
     }
     let (eff_target, eff_top_cols) =
         resolve_target_and_top_cols(&model, args.target, args.top_cols)?;
+    let target_layer = select_target_layer(&model, eff_target);
+    let _ = scoped_detach_for_target(&mut model, target_layer, eff_target)?;
 
     let prompt_ids: Vec<Vec<u32>> = prompt_strs
         .iter()
@@ -128,10 +133,9 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
         let pos_seq = &base_rollouts[pos_span.rollout_idx].tokens;
         let neg_pos = bounded_positions(neg_span.start, neg_span.end);
         let pos_pos = bounded_positions(pos_span.start, pos_span.end);
-        let target_layer = select_target_layer(&model, eff_target);
 
         if model.inkling2.is_some() {
-            if let Some((base_accum, candidates)) = build_inkling2_candidates(
+            if let Some(build) = build_inkling2_candidates(
                 &model,
                 &session,
                 neg_seq,
@@ -148,14 +152,13 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                     &mut model,
                     &mut session,
                     target_layer,
-                    candidates,
+                    build.candidates,
                     &kl_seq,
                     kl_pos,
                     &base_logits,
                     &base_seq_nlls,
-                    neg_seq,
-                    &neg_pos,
-                    &base_accum,
+                    &build.router_anchors,
+                    build.probe_target,
                     corpus_ids.as_deref(),
                     base_ppl_nll,
                     args.max_kl,

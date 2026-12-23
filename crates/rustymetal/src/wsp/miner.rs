@@ -229,16 +229,71 @@ fn select_bounded_queries(
 }
 
 /// One pre-labeled contrastive token-ID span record (`rustymetal wsp edit --contrastive-spans`
-/// and `--protect-spans`).
+/// and `--protect-spans`). Supports both legacy single-sequence (`prompt_tokens`) and paired
+/// (`pos_tokens` + `neg_tokens`, stored with `neg_tokens` in `prompt_tokens`) schemas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabeledContrastiveSpan {
+    /// Shared sequence in legacy mode, or `neg_tokens` in paired mode.
     pub prompt_tokens: Vec<u32>,
     pub neg_span: (usize, usize),
     pub pos_span: (usize, usize),
+    /// Separate positive sequence in paired mode (`None` in legacy single-sequence mode).
+    pub pos_tokens: Option<Vec<u32>>,
+    /// Optional explicit KL anchor token index (`< min(neg_tokens.len(), pos_tokens.len())`).
+    pub kl_anchor_pos: Option<usize>,
+    /// Optional canonical domain bucket label for 5-bucket domain consistency filtering.
+    pub domain_bucket: Option<String>,
 }
 
-/// Parse and validate a JSONL file of [`LabeledContrastiveSpan`] records (`{"prompt_tokens":[u32],
-/// "neg_span":[start,end],"pos_span":[start,end]}` per non-empty line).
+impl LabeledContrastiveSpan {
+    /// Negative-side token sequence (`prompt_tokens` in legacy mode, `neg_tokens` in paired mode).
+    pub fn neg_tokens(&self) -> &[u32] {
+        &self.prompt_tokens
+    }
+
+    /// Positive-side token sequence (`prompt_tokens` in legacy mode, `pos_tokens` in paired mode).
+    pub fn pos_tokens(&self) -> &[u32] {
+        self.pos_tokens.as_deref().unwrap_or(&self.prompt_tokens)
+    }
+
+    /// Returns `true` iff this record carries separate `pos_tokens` and `neg_tokens`.
+    pub fn is_paired(&self) -> bool {
+        self.pos_tokens.is_some()
+    }
+
+    /// Anchor position for KL/NLL evaluation (`kl_anchor_pos` if specified, else
+    /// `min(pos_span.0, neg_span.0)`).
+    pub fn kl_anchor(&self) -> usize {
+        self.kl_anchor_pos
+            .unwrap_or_else(|| self.pos_span.0.min(self.neg_span.0))
+    }
+}
+
+fn parse_u32_token_array(val: Option<&Json>) -> Option<Vec<u32>> {
+    let arr = val?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let tok = v.as_u64().and_then(|u| u32::try_from(u).ok())?;
+        out.push(tok);
+    }
+    Some(out)
+}
+
+fn parse_bounded_span(doc: &Json, field: &str, seq_len: usize) -> Option<(usize, usize)> {
+    let [s_val, e_val] = doc.get(field)?.as_array()? else {
+        return None;
+    };
+    let s = usize::try_from(s_val.as_u64()?).ok()?;
+    let e = usize::try_from(e_val.as_u64()?).ok()?;
+    if s < e && e <= seq_len { Some((s, e)) } else { None }
+}
+
+/// Parse and validate a JSONL file of [`LabeledContrastiveSpan`] records, accepting either legacy
+/// `{"prompt_tokens":[u32],"neg_span":[s,e],"pos_span":[s,e],"domain_bucket"?:str}` or paired
+/// `{"pos_tokens":[u32],"pos_span":[s,e],"neg_tokens":[u32],"neg_span":[s,e],"kl_anchor_pos"?:usize,"domain_bucket"?:str}`.
 pub fn parse_contrastive_spans_jsonl(
     text: &str,
     flag: &str,
@@ -258,41 +313,89 @@ pub fn parse_contrastive_spans_jsonl(
         if doc.as_object().is_none() {
             return Err(Error::InvalidArgument(format!("{flag} {p} line {n}: malformed JSON")));
         }
-        let Some(pt_arr) = doc.get("prompt_tokens").and_then(Json::as_array) else {
+
+        let has_prompt = doc.get("prompt_tokens").is_some();
+        let has_pos = doc.get("pos_tokens").is_some();
+        let has_neg = doc.get("neg_tokens").is_some();
+        if has_prompt && (has_pos || has_neg) {
             return Err(Error::InvalidArgument(format!(
-                "{flag} {p} line {n}: prompt_tokens must be a non-empty array of u32"
-            )));
-        };
-        if pt_arr.is_empty() {
-            return Err(Error::InvalidArgument(format!(
-                "{flag} {p} line {n}: prompt_tokens must be a non-empty array of u32"
+                "{flag} {p} line {n}: cannot mix prompt_tokens with pos_tokens/neg_tokens"
             )));
         }
-        let mut prompt_tokens = Vec::with_capacity(pt_arr.len());
-        for v in pt_arr {
-            let Some(tok) = v.as_u64().and_then(|u| u32::try_from(u).ok()) else {
+
+        let (prompt_tokens, pos_tokens, neg_span, pos_span, min_len) = if has_pos || has_neg {
+            let (Some(pt), Some(nt)) = (
+                parse_u32_token_array(doc.get("pos_tokens")),
+                parse_u32_token_array(doc.get("neg_tokens")),
+            ) else {
+                return Err(Error::InvalidArgument(format!(
+                    "{flag} {p} line {n}: pos_tokens and neg_tokens must be non-empty arrays of u32"
+                )));
+            };
+            let (Some(ns), Some(ps)) = (
+                parse_bounded_span(&doc, "neg_span", nt.len()),
+                parse_bounded_span(&doc, "pos_span", pt.len()),
+            ) else {
+                return Err(Error::InvalidArgument(format!(
+                    "{flag} {p} line {n}: neg_span/pos_span must satisfy 0 <= start < end <= sequence len"
+                )));
+            };
+            let ml = nt.len().min(pt.len());
+            (nt, Some(pt), ns, ps, ml)
+        } else {
+            let Some(pt) = parse_u32_token_array(doc.get("prompt_tokens")) else {
                 return Err(Error::InvalidArgument(format!(
                     "{flag} {p} line {n}: prompt_tokens must be a non-empty array of u32"
                 )));
             };
-            prompt_tokens.push(tok);
-        }
-        let pt_len = prompt_tokens.len();
-        let parse_span = |field: &str| -> Option<(usize, usize)> {
-            let [s_val, e_val] = doc.get(field)?.as_array()? else {
-                return None;
+            let pt_len = pt.len();
+            let (Some(ns), Some(ps)) = (
+                parse_bounded_span(&doc, "neg_span", pt_len),
+                parse_bounded_span(&doc, "pos_span", pt_len),
+            ) else {
+                return Err(Error::InvalidArgument(format!(
+                    "{flag} {p} line {n}: neg_span and pos_span must be [start, end] with 0 <= start < end <= prompt_tokens.len()"
+                )));
             };
-            let s = usize::try_from(s_val.as_u64()?).ok()?;
-            let e = usize::try_from(e_val.as_u64()?).ok()?;
-            if s < e && e <= pt_len { Some((s, e)) } else { None }
+            (pt, None, ns, ps, pt_len)
         };
-        let (Some(neg_span), Some(pos_span)) = (parse_span("neg_span"), parse_span("pos_span"))
-        else {
-            return Err(Error::InvalidArgument(format!(
-                "{flag} {p} line {n}: neg_span and pos_span must be [start, end] with 0 <= start < end <= prompt_tokens.len()"
-            )));
+
+        let kl_anchor_pos = match doc.get("kl_anchor_pos") {
+            None => None,
+            Some(kv) => {
+                let Some(k) = kv
+                    .as_u64()
+                    .and_then(|u| usize::try_from(u).ok())
+                    .filter(|&k| k < min_len)
+                else {
+                    return Err(Error::InvalidArgument(format!(
+                        "{flag} {p} line {n}: kl_anchor_pos must be an integer < min(neg_tokens.len(), pos_tokens.len())"
+                    )));
+                };
+                Some(k)
+            }
         };
-        records.push(LabeledContrastiveSpan { prompt_tokens, neg_span, pos_span });
+
+        let domain_bucket = match doc.get("domain_bucket") {
+            None => None,
+            Some(dv) => {
+                let Some(s) = dv.as_str().filter(|s| !s.trim().is_empty()) else {
+                    return Err(Error::InvalidArgument(format!(
+                        "{flag} {p} line {n}: domain_bucket must be a non-empty string"
+                    )));
+                };
+                Some(s.to_string())
+            }
+        };
+
+        records.push(LabeledContrastiveSpan {
+            prompt_tokens,
+            neg_span,
+            pos_span,
+            pos_tokens,
+            kl_anchor_pos,
+            domain_bucket,
+        });
     }
     if records.is_empty() {
         return Err(Error::InvalidArgument(format!("{flag} {p} contains no spans")));
@@ -337,18 +440,20 @@ pub fn mine_labeled_contrastive_spans(
     let mut lens = Vec::with_capacity(records.len());
 
     for (rollout_idx, rec) in records.iter().enumerate() {
-        let len = rec.prompt_tokens.len();
-        if len == 0
+        let neg_len = rec.neg_tokens().len();
+        let pos_len = rec.pos_tokens().len();
+        if neg_len == 0
+            || pos_len == 0
             || rec.neg_span.0 >= rec.neg_span.1
-            || rec.neg_span.1 > len
+            || rec.neg_span.1 > neg_len
             || rec.pos_span.0 >= rec.pos_span.1
-            || rec.pos_span.1 > len
+            || rec.pos_span.1 > pos_len
         {
             return Err(Error::InvalidArgument(format!(
                 "mine_labeled_contrastive_spans: invalid span bounds on record {rollout_idx}"
             )));
         }
-        lens.push(len);
+        lens.push(neg_len.max(pos_len));
         let ns = TokenSpan { rollout_idx, start: rec.neg_span.0, end: rec.neg_span.1 };
         if seen_neg.insert(ns) {
             neg_spans.push(ns);

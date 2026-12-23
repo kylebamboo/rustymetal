@@ -669,6 +669,16 @@ impl WeightEditSession {
         }
     }
 
+    pub(crate) fn is_inkling2(&self) -> bool {
+        self.fingerprint.is_inkling2
+    }
+
+    pub(crate) fn has_committed_basis(&self, layer: usize, target: TensorTarget) -> bool {
+        self.committed_basis
+            .get(&(layer, target))
+            .is_some_and(|v| !v.is_empty())
+    }
+
     /// Deterministic JSON report of applied edits, per-layer counts, deduplicated
     /// `unique_weights_edited`, `total_model_params`, `weights_edited_pct`, and canonical GGUF
     /// tensor names + column indices for downstream `verify-quant`.

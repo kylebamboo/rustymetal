@@ -8,14 +8,23 @@
 //! sites without mutating `model.exec_mode`, evaluates `logits` + all slot taps in ONE batched
 //! `crate::eval(&roots)`, and runs per-slot worst-case (`max`) router drift guards.
 
+#[path = "wsp_probe_reduce.rs"]
+mod reduce;
+
+pub use reduce::{check_inkling2_accum_router_drift, check_inkling2_router_drift_worst_slot};
+
 use crate::moe::Experts;
 use crate::nn::LlamaModel;
-use crate::wsp::{RouterDriftConfig, RouterDriftStats, moe_router_drift_t0};
-use crate::{Array, Dtype, Error, Result};
+use crate::wsp::RouterDriftStats;
+use crate::{Array, Error, Result};
+use reduce::{reduce_accum_only, reduce_router_only, reduce_step};
 use std::cell::{Cell, RefCell};
 
 /// Maximum cumulative staged tap bytes per probe step (`512 MiB`, `docs/FP_CONTRACT_WSP.md` §2.1).
 pub const MAX_PROBE_TAP_BYTES: usize = 512 * 1024 * 1024;
+
+/// Maximum number of 48-slot router drift anchor snapshots retained simultaneously (`<= 1.2 MiB`).
+pub const MAX_ROUTER_ANCHORS: usize = 8;
 
 /// Target family captured by [`probe_inkling2_step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +36,12 @@ pub enum WspProbeTarget {
     /// (`ffn_out`, pre-residual-add), plus 48-slot unbiased router `(idx, w_raw)`.
     Moe,
 }
+
+/// Per-query-position unbiased sparse router entries `(expert_id as u16, w_raw)` (`[Q][K]`).
+pub type SlotRouterSeq = Vec<Vec<(u16, f32)>>;
+
+/// Unbiased sparse router sequences across all virtual slots `0..N_slot`.
+pub type AllSlotRouters = Vec<SlotRouterSeq>;
 
 /// Reduced T0 host `f64` activations and sparse router sequences for one virtual slot `il`.
 #[derive(Clone, Debug)]
@@ -41,7 +56,7 @@ pub struct WspSlotAccum {
     /// `WspProbeTarget::Moe` and physical layer `phys_layer` has `Experts::Dense`.
     pub moe_uncond_mean: Option<Vec<Vec<f64>>>,
     /// Per-query-position unbiased sparse router entries `(expert_id as u16, w_raw)` (`[Q][K]`).
-    pub router_sparse: Vec<Vec<(u16, f32)>>,
+    pub router_sparse: SlotRouterSeq,
 }
 
 /// Complete reduced T0 host `f64` probe accumulator across all virtual slots `0..N_slot`.
@@ -91,7 +106,19 @@ struct SlotTaps {
     router_w_eff: Option<Array>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeMode {
+    Full,
+    LayerFiltered {
+        target_phys_layer: usize,
+        include_moe: bool,
+        capture_all_slot_routers: bool,
+    },
+    RouterOnly,
+}
+
 struct ActiveProbe {
+    mode: ProbeMode,
     target: WspProbeTarget,
     seq_len: usize,
     n_slots: usize,
@@ -140,6 +167,7 @@ pub fn with_probe_guard_for_test<R>(
     let (num_experts, top_k) = model.moe_geometry();
     let select = QuerySelect::Contiguous { lo: 0, hi: query_positions.len().min(tokens.len()) };
     let _guard = ProbeStepGuard::install(ActiveProbe {
+        mode: ProbeMode::Full,
         target,
         seq_len: tokens.len(),
         n_slots,
@@ -171,13 +199,27 @@ impl ProbeStepGuard {
         Ok(Self { armed: true })
     }
 
-    fn finish_step(mut self, logits: Array) -> Result<WspInklingStep> {
+    fn take_state(mut self) -> Result<ActiveProbe> {
         self.armed = false;
         PROBE_ACTIVE.with(|f| f.set(false));
-        let state = PROBE_STATE
+        PROBE_STATE
             .with(|c| c.borrow_mut().take())
-            .ok_or_else(|| Error::Internal("inkling2 wsp probe: active state disappeared".into()))?;
+            .ok_or_else(|| Error::Internal("inkling2 wsp probe: active state disappeared".into()))
+    }
+
+    fn finish_step(self, logits: Array) -> Result<WspInklingStep> {
+        let state = self.take_state()?;
         reduce_step(state, logits)
+    }
+
+    fn finish_accum_only(self) -> Result<(WspInklingAccum, Option<AllSlotRouters>)> {
+        let state = self.take_state()?;
+        reduce_accum_only(state)
+    }
+
+    fn finish_router_only(self) -> Result<AllSlotRouters> {
+        let state = self.take_state()?;
+        reduce_router_only(state)
     }
 }
 
@@ -247,6 +289,7 @@ fn lazy_slice_queries(arr: &Array, seq_len: usize, select: &QuerySelect) -> Resu
 
 fn tap_slot_for(
     want_target: Option<WspProbeTarget>,
+    is_moe_act: bool,
     arr: &Array,
     store: impl FnOnce(&mut SlotTaps, Array),
 ) -> Result<()> {
@@ -256,7 +299,19 @@ fn tap_slot_for(
         if want_target.is_some_and(|wt| s.target != wt) {
             return Ok(());
         }
-        let Some((il, _)) = s.current_slot else { return Ok(()) };
+        let Some((il, ip)) = s.current_slot else { return Ok(()) };
+        match s.mode {
+            ProbeMode::Full => {}
+            ProbeMode::RouterOnly => return Ok(()),
+            ProbeMode::LayerFiltered { target_phys_layer, include_moe, .. } => {
+                if ip != target_phys_layer {
+                    return Ok(());
+                }
+                if is_moe_act && !include_moe {
+                    return Ok(());
+                }
+            }
+        }
         let sliced = lazy_slice_queries(arr, s.seq_len, &s.select)?;
         store(&mut s.slots[il], sliced);
         Ok(())
@@ -264,31 +319,51 @@ fn tap_slot_for(
 }
 
 pub(crate) fn tap_pre_o_proj(gated_attn: &Array) -> Result<()> {
-    tap_slot_for(Some(WspProbeTarget::Attention), gated_attn, |st, a| st.pre_o = Some(a))
+    tap_slot_for(Some(WspProbeTarget::Attention), false, gated_attn, |st, a| st.pre_o = Some(a))
 }
 
 pub(crate) fn tap_attn_contrast(ffn_inp: &Array) -> Result<()> {
-    tap_slot_for(Some(WspProbeTarget::Attention), ffn_inp, |st, a| st.contrast = Some(a))
+    tap_slot_for(Some(WspProbeTarget::Attention), false, ffn_inp, |st, a| st.contrast = Some(a))
 }
 
 pub(crate) fn tap_moe_contrast(ffn_out: &Array) -> Result<()> {
-    tap_slot_for(Some(WspProbeTarget::Moe), ffn_out, |st, a| st.contrast = Some(a))
+    tap_slot_for(Some(WspProbeTarget::Moe), false, ffn_out, |st, a| st.contrast = Some(a))
 }
 
 pub(crate) fn tap_moe_act(act: &Array) -> Result<()> {
-    tap_slot_for(Some(WspProbeTarget::Moe), act, |st, a| st.moe_act = Some(a))
+    tap_slot_for(Some(WspProbeTarget::Moe), true, act, |st, a| st.moe_act = Some(a))
 }
 
 pub(crate) fn tap_router(idx: &Array, w_raw: &Array, w_eff: &Array) -> Result<()> {
     PROBE_STATE.with(|c| {
         let mut borrow = c.borrow_mut();
         let Some(s) = borrow.as_mut() else { return Ok(()) };
-        let Some((il, _)) = s.current_slot else { return Ok(()) };
+        let Some((il, ip)) = s.current_slot else { return Ok(()) };
+        let (want_raw, want_eff) = match s.mode {
+            ProbeMode::Full => (true, s.target == WspProbeTarget::Moe),
+            ProbeMode::RouterOnly => (true, false),
+            ProbeMode::LayerFiltered {
+                target_phys_layer,
+                include_moe,
+                capture_all_slot_routers,
+            } => {
+                if ip == target_phys_layer {
+                    (true, s.target == WspProbeTarget::Moe && include_moe)
+                } else if capture_all_slot_routers {
+                    (true, false)
+                } else {
+                    (false, false)
+                }
+            }
+        };
+        if !want_raw {
+            return Ok(());
+        }
         let s_idx = lazy_slice_queries(idx, s.seq_len, &s.select)?;
         let s_raw = lazy_slice_queries(w_raw, s.seq_len, &s.select)?;
         s.slots[il].router_idx = Some(s_idx);
         s.slots[il].router_w_raw = Some(s_raw);
-        if s.target == WspProbeTarget::Moe {
+        if want_eff {
             let s_eff = lazy_slice_queries(w_eff, s.seq_len, &s.select)?;
             s.slots[il].router_w_eff = Some(s_eff);
         }
@@ -296,220 +371,36 @@ pub(crate) fn tap_router(idx: &Array, w_raw: &Array, w_eff: &Array) -> Result<()
     })
 }
 
-fn read_f32_widened(arr: &Array) -> Result<Vec<f32>> {
-    let dt = arr.dtype();
-    let bits = arr.to_bits()?;
-    Ok(match dt {
-        Dtype::F32 => bits.into_iter().map(f32::from_bits).collect(),
-        _ => bits.into_iter().map(|b| dt.load(b)).collect(),
-    })
-}
-
-fn mean_rows_checked_t0(
-    arr: &Array,
-    slot_il: usize,
+fn build_query_select(
+    model: &LlamaModel,
+    tokens: &[u32],
     query_positions: &[usize],
-) -> Result<Vec<f64>> {
-    let &[q, cols] = arr.shape() else {
-        return Err(Error::Internal(format!(
-            "inkling2 WSP probe: expected 2-D [Q, C] tap at slot {slot_il}, got {:?}",
-            arr.shape()
-        )));
-    };
-    if q != query_positions.len() {
-        return Err(Error::Internal(format!(
-            "inkling2 WSP probe: tap rows {q} != query_positions.len() {}",
-            query_positions.len()
-        )));
+) -> Result<QuerySelect> {
+    let t = tokens.len();
+    let bad_q = query_positions.is_empty()
+        || query_positions.iter().any(|&p| p >= t)
+        || query_positions.windows(2).any(|w| w[0] >= w[1]);
+    if bad_q {
+        return Err(Error::InvalidArgument(
+            "inkling2 wsp probe: query_positions must be non-empty, strictly increasing, and < T"
+                .into(),
+        ));
     }
-    let vals = read_f32_widened(arr)?;
-    let mut acc = vec![0.0_f64; cols];
-    for (qi, &p) in query_positions.iter().enumerate() {
-        let row = &vals[qi * cols..(qi + 1) * cols];
-        for (dst, &v) in acc.iter_mut().zip(row) {
-            if !v.is_finite() {
-                return Err(Error::InvalidArgument(format!(
-                    "inkling2 WSP probe: non-finite activation at slot {slot_il} pos {p}"
-                )));
-            }
-            *dst += f64::from(v);
-        }
+    let p_min = query_positions[0];
+    let p_max = query_positions[query_positions.len() - 1];
+    if p_max - p_min + 1 == query_positions.len() {
+        Ok(QuerySelect::Contiguous { lo: p_min, hi: p_max + 1 })
+    } else {
+        let pos_u32: Vec<u32> = query_positions
+            .iter()
+            .map(|&p| {
+                u32::try_from(p)
+                    .map_err(|_| Error::InvalidArgument("query position exceeds u32".into()))
+            })
+            .collect::<Result<_>>()?;
+        let indices = Array::from_indices(&pos_u32, &[pos_u32.len()], model.device)?;
+        Ok(QuerySelect::Gather { indices })
     }
-    let inv_q = 1.0_f64 / (q as f64);
-    for v in &mut acc {
-        *v *= inv_q;
-    }
-    Ok(acc)
-}
-
-fn reduce_step(state: ActiveProbe, logits: Array) -> Result<WspInklingStep> {
-    let ActiveProbe {
-        target,
-        n_slots,
-        n_phys,
-        num_experts,
-        top_k,
-        query_positions,
-        slots: mut slot_taps,
-        ..
-    } = state;
-
-    let mut total_bytes: usize = 0;
-    let mut add_bytes = |a: &Array| -> Result<()> {
-        let nb = a
-            .size()
-            .checked_mul(a.dtype().size())
-            .ok_or_else(|| Error::InvalidArgument("wsp_probe: tap byte count overflow".into()))?;
-        total_bytes = total_bytes
-            .checked_add(nb)
-            .ok_or_else(|| Error::InvalidArgument("wsp_probe: tap byte count overflow".into()))?;
-        if total_bytes > MAX_PROBE_TAP_BYTES {
-            return Err(Error::InvalidArgument(format!(
-                "wsp_probe: tap {total_bytes} B > 512 MiB cap"
-            )));
-        }
-        Ok(())
-    };
-
-    let mut roots: Vec<&Array> = Vec::with_capacity(1 + n_slots * 5);
-    roots.push(&logits);
-    for st in &slot_taps {
-        for a in [
-            &st.contrast,
-            &st.pre_o,
-            &st.moe_act,
-            &st.router_idx,
-            &st.router_w_raw,
-            &st.router_w_eff,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            add_bytes(a)?;
-            roots.push(a);
-        }
-    }
-    crate::eval(&roots)?;
-    drop(roots);
-
-    let q_len = query_positions.len();
-    let inv_q = 1.0_f64 / (q_len as f64);
-    let mut out_slots = Vec::with_capacity(n_slots);
-
-    for (il, st) in slot_taps.iter_mut().enumerate() {
-        if !st.seen {
-            return Err(Error::Internal(format!(
-                "inkling2 WSP probe: virtual slot {il} was not visited during forward"
-            )));
-        }
-        let contrast_arr = st.contrast.take().ok_or_else(|| {
-            Error::Internal(format!("inkling2 WSP probe: missing contrast tap at slot {il}"))
-        })?;
-        let contrast_mean = mean_rows_checked_t0(&contrast_arr, il, &query_positions)?;
-        drop(contrast_arr);
-
-        let pre_o_mean = match st.pre_o.take() {
-            Some(a) => {
-                let m = mean_rows_checked_t0(&a, il, &query_positions)?;
-                drop(a);
-                Some(m)
-            }
-            None => None,
-        };
-
-        let idx_arr = st.router_idx.take().ok_or_else(|| {
-            Error::Internal(format!("inkling2 WSP probe: missing router idx at slot {il}"))
-        })?;
-        let w_raw_arr = st.router_w_raw.take().ok_or_else(|| {
-            Error::Internal(format!("inkling2 WSP probe: missing router w_raw at slot {il}"))
-        })?;
-        let idx_u32 = idx_arr.to_bits()?;
-        let w_raw_f32 = read_f32_widened(&w_raw_arr)?;
-        drop(idx_arr);
-        drop(w_raw_arr);
-
-        let mut router_sparse = Vec::with_capacity(q_len);
-        for qi in 0..q_len {
-            let mut row = Vec::with_capacity(top_k);
-            for s in 0..top_k {
-                let flat = qi * top_k + s;
-                let id = idx_u32[flat];
-                let id16 = u16::try_from(id).map_err(|_| {
-                    Error::InvalidArgument(format!(
-                        "inkling2 WSP router probe: expert id {id} exceeds u16"
-                    ))
-                })?;
-                row.push((id16, w_raw_f32[flat]));
-            }
-            router_sparse.push(row);
-        }
-
-        let moe_uncond_mean = match st.moe_act.take() {
-            Some(act_arr) => {
-                let w_eff_arr = st.router_w_eff.take().ok_or_else(|| {
-                    Error::Internal(format!("inkling2 WSP probe: missing router w_eff at slot {il}"))
-                })?;
-                let w_eff_f32 = read_f32_widened(&w_eff_arr)?;
-                let act_f32 = read_f32_widened(&act_arr)?;
-                let im = act_arr.shape()[1] / top_k.max(1);
-                drop(w_eff_arr);
-                drop(act_arr);
-
-                let mut means = vec![vec![0.0_f64; im]; num_experts];
-                for (qi, &p) in query_positions.iter().enumerate() {
-                    for s in 0..top_k {
-                        let flat = qi * top_k + s;
-                        let e = idx_u32[flat] as usize;
-                        if e >= num_experts {
-                            return Err(Error::InvalidArgument(format!(
-                                "inkling2 WSP probe: expert index {e} >= {num_experts} at slot {il}"
-                            )));
-                        }
-                        let r_te = f64::from(w_eff_f32[flat]);
-                        if !r_te.is_finite() {
-                            return Err(Error::InvalidArgument(format!(
-                                "inkling2 WSP probe: non-finite activation at slot {il} pos {p}"
-                            )));
-                        }
-                        let off = flat * im;
-                        let acc = &mut means[e];
-                        for (dst, &v) in acc.iter_mut().zip(&act_f32[off..off + im]) {
-                            if !v.is_finite() {
-                                return Err(Error::InvalidArgument(format!(
-                                    "inkling2 WSP probe: non-finite activation at slot {il} pos {p}"
-                                )));
-                            }
-                            *dst += r_te * f64::from(v);
-                        }
-                    }
-                }
-                for acc in &mut means {
-                    for v in acc {
-                        *v *= inv_q;
-                    }
-                }
-                Some(means)
-            }
-            None => {
-                st.router_w_eff = None;
-                None
-            }
-        };
-
-        out_slots.push(WspSlotAccum {
-            slot_il: il,
-            phys_layer: st.phys_layer,
-            contrast_mean,
-            pre_o_mean,
-            moe_uncond_mean,
-            router_sparse,
-        });
-    }
-
-    Ok(WspInklingStep {
-        logits,
-        accum: WspInklingAccum { n_slots, n_phys, target, query_positions, slots: out_slots },
-    })
 }
 
 /// Run one cacheless, Exact-pinned Inkling 2 WSP probe forward over `tokens` at `query_positions`.
@@ -528,16 +419,7 @@ pub fn probe_inkling2_step(
             "inkling2 wsp probe requires an Inkling 2 model".into(),
         ));
     };
-    let t = tokens.len();
-    let bad_q = query_positions.is_empty()
-        || query_positions.iter().any(|&p| p >= t)
-        || query_positions.windows(2).any(|w| w[0] >= w[1]);
-    if bad_q {
-        return Err(Error::InvalidArgument(
-            "inkling2 wsp probe: query_positions must be non-empty, strictly increasing, and < T"
-                .into(),
-        ));
-    }
+    let select = build_query_select(model, tokens, query_positions)?;
     if target == WspProbeTarget::Moe
         && !ink
             .layers
@@ -552,25 +434,11 @@ pub fn probe_inkling2_step(
     let n_slots = ink.config.cache_slots();
     let n_phys = ink.layers.len();
     let (num_experts, top_k) = model.moe_geometry();
-    let p_min = query_positions[0];
-    let p_max = query_positions[query_positions.len() - 1];
-    let select = if p_max - p_min + 1 == query_positions.len() {
-        QuerySelect::Contiguous { lo: p_min, hi: p_max + 1 }
-    } else {
-        let pos_u32: Vec<u32> = query_positions
-            .iter()
-            .map(|&p| {
-                u32::try_from(p)
-                    .map_err(|_| Error::InvalidArgument("query position exceeds u32".into()))
-            })
-            .collect::<Result<_>>()?;
-        let indices = Array::from_indices(&pos_u32, &[pos_u32.len()], model.device)?;
-        QuerySelect::Gather { indices }
-    };
 
     let guard = ProbeStepGuard::install(ActiveProbe {
+        mode: ProbeMode::Full,
         target,
-        seq_len: t,
+        seq_len: tokens.len(),
         n_slots,
         n_phys,
         num_experts,
@@ -586,146 +454,156 @@ pub fn probe_inkling2_step(
     guard.finish_step(logits)
 }
 
-/// Evaluate [`moe_router_drift_t0`] independently for EVERY virtual slot `il in 0..N_slot` and
-/// enforce `cfg` on the **worst virtual slot** (`min_{il} jaccard >= min_jaccard`,
-/// `max_{il} tv <= max_tv`, `max_{il} d_js <= max_d_js_nats`) — NEVER averaged across slots.
-pub fn check_inkling2_router_drift_worst_slot<S: AsRef<[(u16, f32)]>>(
-    base_slots: &[Vec<S>],
-    edited_slots: &[Vec<S>],
-    cfg: &RouterDriftConfig,
-) -> Result<WorstSlotRouterReport> {
-    if base_slots.is_empty() || base_slots.len() != edited_slots.len() {
+fn probe_inkling2_accum_only_inner(
+    model: &LlamaModel,
+    tokens: &[u32],
+    query_positions: &[usize],
+    target: WspProbeTarget,
+    target_phys_layer: usize,
+    include_moe: bool,
+    capture_all_slot_routers: bool,
+) -> Result<(WspInklingAccum, Option<AllSlotRouters>)> {
+    let Some(ink) = &model.inkling2 else {
+        return Err(Error::Unsupported(
+            "inkling2 wsp probe requires an Inkling 2 model".into(),
+        ));
+    };
+    let select = build_query_select(model, tokens, query_positions)?;
+    let n_phys = ink.layers.len();
+    if target_phys_layer >= n_phys {
         return Err(Error::InvalidArgument(format!(
-            "check_inkling2_router_drift_worst_slot: mismatched or empty slot counts ({} vs {})",
-            base_slots.len(),
-            edited_slots.len()
+            "inkling2 wsp probe: target_phys_layer {target_phys_layer} >= {n_phys}"
         )));
     }
-    let mut passed = true;
-    let mut worst_slot_il = 0usize;
-    let mut min_jaccard = f64::INFINITY;
-    let mut max_tv = f64::NEG_INFINITY;
-    let mut max_d_js_nats = f64::NEG_INFINITY;
-    let mut worst_stats = RouterDriftStats {
-        tokens: 0,
-        mean_jaccard: 1.0,
-        mean_tv: 0.0,
-        mean_d_js_nats: 0.0,
+    if target == WspProbeTarget::Moe && include_moe {
+        let any_float = ink
+            .layers
+            .iter()
+            .any(|l| matches!(&l.moe.down, Experts::Dense { w } if w.dtype().is_float()));
+        if !any_float {
+            return Err(Error::Unsupported(
+                "--target moe refused: model has no float MoE down_proj targets (use --target attention or --target auto)".into(),
+            ));
+        }
+        if !matches!(&ink.layers[target_phys_layer].moe.down, Experts::Dense { w } if w.dtype().is_float()) {
+            return Err(Error::Unsupported(format!(
+                "inkling2 wsp probe: --target moe requires dense float ffn_down_exps (layer {target_phys_layer} is quantized or offloaded)"
+            )));
+        }
+    }
+
+    let n_slots = ink.config.cache_slots();
+    let (num_experts, top_k) = model.moe_geometry();
+
+    let guard = ProbeStepGuard::install(ActiveProbe {
+        mode: ProbeMode::LayerFiltered {
+            target_phys_layer,
+            include_moe,
+            capture_all_slot_routers,
+        },
+        target,
+        seq_len: tokens.len(),
+        n_slots,
+        n_phys,
+        num_experts,
+        top_k,
+        query_positions: query_positions.to_vec(),
+        select,
+        current_slot: None,
+        slots: (0..n_slots).map(|_| SlotTaps::default()).collect(),
+    })?;
+
+    // Build lazy forward graph WITHOUT computing final `[T, V_unpad]` F32 logits; evaluating only
+    // the tapped slots skips both `lm_head` and any layers after the last slot of `target_phys_layer`.
+    let _hidden = super::forward_hidden(model, ink, tokens, 1, None)?;
+    drop(_hidden);
+    guard.finish_accum_only()
+}
+
+/// Logits-free, layer-filtered cacheless Exact Inkling 2 WSP probe (`docs/FP_CONTRACT_WSP.md` §9.4).
+///
+/// Skips `[T, V_unpad]` F32 logits and taps ONLY virtual slots where `phys_layer == target_phys_layer`
+/// (and `moe_act` only when `include_moe == true && target == WspProbeTarget::Moe`).
+/// Returned slot means are **0-ULP GPU == CPU** (`Exact`) and **0-ULP** identical to
+/// [`probe_inkling2_step`] on the tapped physical layer.
+pub fn probe_inkling2_accum_only(
+    model: &LlamaModel,
+    tokens: &[u32],
+    query_positions: &[usize],
+    target: WspProbeTarget,
+    target_phys_layer: usize,
+    include_moe: bool,
+) -> Result<WspInklingAccum> {
+    probe_inkling2_accum_only_inner(
+        model,
+        tokens,
+        query_positions,
+        target,
+        target_phys_layer,
+        include_moe,
+        false,
+    )
+    .map(|(accum, _)| accum)
+}
+
+/// Like [`probe_inkling2_accum_only`], also capturing unbiased 48-slot router `(idx, w_raw)`
+/// across all virtual slots (`0..N_slot`) in the same logits-free forward pass for worst-slot
+/// router drift anchors (`<= 196 KiB` taps, zero extra forwards).
+pub fn probe_inkling2_accum_only_with_router(
+    model: &LlamaModel,
+    tokens: &[u32],
+    query_positions: &[usize],
+    target: WspProbeTarget,
+    target_phys_layer: usize,
+    include_moe: bool,
+) -> Result<(WspInklingAccum, AllSlotRouters)> {
+    let (accum, routers) = probe_inkling2_accum_only_inner(
+        model,
+        tokens,
+        query_positions,
+        target,
+        target_phys_layer,
+        include_moe,
+        true,
+    )?;
+    let routers = routers.ok_or_else(|| {
+        Error::Internal("inkling2 WSP probe: missing all-slot router capture".into())
+    })?;
+    Ok((accum, routers))
+}
+
+/// Logits-free Exact probe capturing ONLY unbiased 48-slot router `(idx as u16, w_raw)` across all
+/// virtual slots (`0..N_slot`) for worst-slot router drift guards (**0-ULP** vs [`probe_inkling2_step`]).
+pub fn probe_inkling2_router_only(
+    model: &LlamaModel,
+    tokens: &[u32],
+    query_positions: &[usize],
+) -> Result<AllSlotRouters> {
+    let Some(ink) = &model.inkling2 else {
+        return Err(Error::Unsupported(
+            "inkling2 wsp probe requires an Inkling 2 model".into(),
+        ));
     };
-    let mut first_fail_recorded = false;
+    let select = build_query_select(model, tokens, query_positions)?;
+    let n_slots = ink.config.cache_slots();
+    let n_phys = ink.layers.len();
+    let (num_experts, top_k) = model.moe_geometry();
 
-    for il in 0..base_slots.len() {
-        let stats = moe_router_drift_t0(&base_slots[il], &edited_slots[il])?;
-        let slot_ok = stats.passes(cfg)?;
-        if stats.mean_jaccard < min_jaccard {
-            min_jaccard = stats.mean_jaccard;
-        }
-        if stats.mean_tv > max_tv {
-            max_tv = stats.mean_tv;
-            if !first_fail_recorded {
-                worst_slot_il = il;
-                worst_stats = stats;
-            }
-        }
-        if stats.mean_d_js_nats > max_d_js_nats {
-            max_d_js_nats = stats.mean_d_js_nats;
-        }
-        if !slot_ok {
-            passed = false;
-            if !first_fail_recorded || stats.mean_tv > worst_stats.mean_tv {
-                first_fail_recorded = true;
-                worst_slot_il = il;
-                worst_stats = stats;
-            }
-        }
-    }
-    Ok(WorstSlotRouterReport {
-        n_slots: base_slots.len(),
-        worst_slot_il,
-        min_jaccard,
-        max_tv,
-        max_d_js_nats,
-        worst_stats,
-        passed,
-    })
-}
+    let guard = ProbeStepGuard::install(ActiveProbe {
+        mode: ProbeMode::RouterOnly,
+        target: WspProbeTarget::Attention,
+        seq_len: tokens.len(),
+        n_slots,
+        n_phys,
+        num_experts,
+        top_k,
+        query_positions: query_positions.to_vec(),
+        select,
+        current_slot: None,
+        slots: (0..n_slots).map(|_| SlotTaps::default()).collect(),
+    })?;
 
-/// Convenience wrapper over [`check_inkling2_router_drift_worst_slot`] for two [`WspInklingAccum`]s.
-pub fn check_inkling2_accum_router_drift(
-    base: &WspInklingAccum,
-    edited: &WspInklingAccum,
-    cfg: &RouterDriftConfig,
-) -> Result<WorstSlotRouterReport> {
-    let base_s: Vec<Vec<Vec<(u16, f32)>>> =
-        base.slots.iter().map(|s| s.router_sparse.clone()).collect();
-    let edit_s: Vec<Vec<Vec<(u16, f32)>>> =
-        edited.slots.iter().map(|s| s.router_sparse.clone()).collect();
-    check_inkling2_router_drift_worst_slot(&base_s, &edit_s, cfg)
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-    use crate::Device;
-
-    fn mk_probe(slot: SlotTaps) -> ActiveProbe {
-        ActiveProbe {
-            target: WspProbeTarget::Attention,
-            seq_len: 1,
-            n_slots: 1,
-            n_phys: 1,
-            num_experts: 2,
-            top_k: 1,
-            query_positions: vec![0],
-            select: QuerySelect::Contiguous { lo: 0, hi: 1 },
-            current_slot: None,
-            slots: vec![slot],
-        }
-    }
-
-    #[test]
-    fn reduce_step_enforces_u16_expert_id_and_512mib_tap_cap() {
-        let logits = Array::from_slice(&[0.0f32; 4], &[1, 4], Device::Cpu).unwrap();
-        let contrast = Array::from_slice(&[1.0f32; 4], &[1, 4], Device::Cpu).unwrap();
-        let idx = Array::from_indices(&[70_000u32], &[1, 1], Device::Cpu).unwrap();
-        let w_raw = Array::from_slice(&[0.5f32], &[1, 1], Device::Cpu).unwrap();
-        let err17 = reduce_step(
-            mk_probe(SlotTaps {
-                phys_layer: 0,
-                seen: true,
-                contrast: Some(contrast),
-                router_idx: Some(idx),
-                router_w_raw: Some(w_raw),
-                ..SlotTaps::default()
-            }),
-            logits.clone(),
-        )
-        .err()
-        .unwrap();
-        assert!(
-            matches!(err17, Error::InvalidArgument(ref s) if s == "inkling2 WSP router probe: expert id 70000 exceeds u16"),
-            "expected #17, got {err17:?}"
-        );
-
-        let big = Array::scalar(1.0f32, Device::Cpu)
-            .unwrap()
-            .try_broadcast_to(&[1024, 1024, 129])
-            .unwrap();
-        let err24a = reduce_step(
-            mk_probe(SlotTaps {
-                phys_layer: 0,
-                seen: true,
-                contrast: Some(big),
-                ..SlotTaps::default()
-            }),
-            logits,
-        )
-        .err()
-        .unwrap();
-        assert!(
-            matches!(err24a, Error::InvalidArgument(ref s) if s.starts_with("wsp_probe: tap ") && s.ends_with(" B > 512 MiB cap")),
-            "expected #24a, got {err24a:?}"
-        );
-    }
+    let _hidden = super::forward_hidden(model, ink, tokens, 1, None)?;
+    drop(_hidden);
+    guard.finish_router_only()
 }

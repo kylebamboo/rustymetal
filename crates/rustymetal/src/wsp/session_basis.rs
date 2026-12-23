@@ -15,7 +15,7 @@ pub(super) struct ModelFingerprint {
     pub(super) num_layers: usize,
     pub(super) hidden_size: usize,
     is_gemma4: bool,
-    is_inkling2: bool,
+    pub(super) is_inkling2: bool,
 }
 
 impl ModelFingerprint {

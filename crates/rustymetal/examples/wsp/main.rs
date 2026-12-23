@@ -12,7 +12,9 @@ mod inkling2_driver;
 mod verify_quant;
 
 use common::is_gguf_path;
+use rustymetal::finetune::export::{MIXED_HF_SAVE_CHECKPOINT_ERR, is_quantized_or_mixed_hf_dir};
 use rustymetal::wsp::miner::{LabeledContrastiveSpan, parse_contrastive_spans_jsonl};
+use rustymetal::wsp::validate_domain_buckets;
 use rustymetal::{Device, Error, Result};
 use std::path::PathBuf;
 
@@ -39,25 +41,29 @@ auto-deloop options:
   --save-checkpoint <dir>  Export patched safetensors checkpoint directory
   --save-gguf <file>       Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)
   --copy-shards            Copy untouched shards instead of symlinking them
+  --low-mem                Cap Metal buffer pool at 256 MiB
   --cpu                    Run on CPU reference stream instead of Metal GPU
 
 edit options:
-  --model <dir|file.gguf>      Float safetensors directory or mixed-float .gguf file (required)
-  --contrastive-spans <jsonl>  Token-ID contrastive spans JSONL (required)
-  --protect-spans <jsonl>      Optional token-ID spans JSONL to seed protected FFN direction
-  --budget <10|25|50>          Hard forward-pass budget: 10, 25, or 50 (default: 25)
-  --top-cols <n>               Top columns per layer/target to edit (default: 24 on Inkling 2 --target attention, 64 otherwise; >= 1)
-  --max-kl <f>                 Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0; note: 3-5+ chained edits on looped Inkling 2 o_proj should use --max-kl <= 0.012)
-  --edit-kind <k>              Edit operation: project | scale (default: project)
-  --target <t>                 Target family: dense | attention | moe | auto (default: auto)
-  --layer-chunk <n>            Layers tapped per probe pass (default: 2, 1..=num_layers)
-  --corpus <file>              Optional text corpus for T0 PPL guard (<= 1% rel change)
-  --seed <u64>                 Deterministic seed recorded in edits.json (default: 0)
-  --out <dir>                  Output directory for edits.json (default: .)
-  --save-checkpoint <dir>      Export patched safetensors checkpoint directory
-  --save-gguf <file>           Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)
-  --copy-shards                Copy untouched shards instead of symlinking them
-  --cpu                        Run on CPU reference stream instead of Metal GPU
+  --model <dir|file.gguf>           Float safetensors directory or mixed-float .gguf file (required)
+  --contrastive-spans <jsonl>       Token-ID contrastive spans JSONL (legacy or paired; required)
+  --protect-spans <jsonl>           Optional token-ID spans JSONL to seed protected FFN direction
+  --layer <n>                       Optional physical target layer (default: auto-selected)
+  --min-domain-consistency <f>      Min fraction of 5 canonical buckets voting positive in [0.0, 1.0] (default: 0.80 when domain_bucket set)
+  --budget <10..=2000>              Hard forward-pass budget in 10..=2000 (default: 25)
+  --top-cols <n>                    Top columns per layer/target to edit (default: 24 on Inkling 2 --target attention, 64 otherwise; >= 1)
+  --max-kl <f>                      Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0; note: 3-5+ chained edits on looped Inkling 2 o_proj should use --max-kl <= 0.012)
+  --edit-kind <k>                   Edit operation: project | scale (default: project)
+  --target <t>                      Target family: dense | attention | moe | auto (default: auto)
+  --layer-chunk <n>                 Layers tapped per probe pass (default: 2, 1..=num_layers)
+  --corpus <file>                   Optional text corpus for T0 PPL guard (<= 1% rel change)
+  --seed <u64>                      Deterministic seed recorded in edits.json (default: 0)
+  --out <dir>                       Output directory for edits.json (default: .)
+  --save-checkpoint <dir>           Export patched safetensors checkpoint directory
+  --save-gguf <file>                Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)
+  --copy-shards                     Copy untouched shards instead of symlinking them
+  --low-mem                         Cap Metal buffer pool at 256 MiB
+  --cpu                             Run on CPU reference stream instead of Metal GPU
 
 apply-edits options:
   --model <src-dir|file.gguf>  Source safetensors checkpoint directory or mixed-float .gguf file (required)
@@ -104,6 +110,7 @@ pub struct AutoDeloopArgs {
     pub save_checkpoint: Option<PathBuf>,
     pub save_gguf: Option<PathBuf>,
     pub copy_shards: bool,
+    pub low_mem: bool,
     pub device: Device,
 }
 
@@ -113,6 +120,9 @@ pub struct EditArgs {
     pub contrastive_records: Vec<LabeledContrastiveSpan>,
     pub protect_spans: Option<PathBuf>,
     pub protect_records: Option<Vec<LabeledContrastiveSpan>>,
+    pub layer: Option<usize>,
+    pub has_domain_buckets: bool,
+    pub min_domain_consistency: Option<f64>,
     pub budget: usize,
     pub top_cols: Option<usize>,
     pub max_kl: f64,
@@ -125,6 +135,7 @@ pub struct EditArgs {
     pub save_checkpoint: Option<PathBuf>,
     pub save_gguf: Option<PathBuf>,
     pub copy_shards: bool,
+    pub low_mem: bool,
     pub device: Device,
 }
 
@@ -170,6 +181,7 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
     let mut save_checkpoint: Option<PathBuf> = None;
     let mut save_gguf: Option<PathBuf> = None;
     let mut copy_shards = false;
+    let mut low_mem = false;
     let mut device = Device::Gpu;
 
     let mut it = args.iter();
@@ -264,6 +276,7 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
                 save_gguf = Some(PathBuf::from(next_val(&mut it, "--save-gguf")));
             }
             "--copy-shards" => copy_shards = true,
+            "--low-mem" => low_mem = true,
             "--cpu" => device = Device::Cpu,
             other => die_usage(&format!("unknown option {other:?}")),
         }
@@ -278,6 +291,9 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
     }
     if save_gguf.is_some() && !is_gguf_path(&model) {
         die_usage("--save-gguf requires a .gguf --model input");
+    }
+    if save_checkpoint.is_some() && !is_gguf_path(&model) && is_quantized_or_mixed_hf_dir(&model) {
+        die_usage(MIXED_HF_SAVE_CHECKPOINT_ERR);
     }
     let prompt_text = std::fs::read_to_string(&prompts)
         .unwrap_or_else(|e| die_usage(&format!("failed to read --prompts {}: {e}", prompts.display())));
@@ -301,6 +317,7 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
         save_checkpoint,
         save_gguf,
         copy_shards,
+        low_mem,
         device,
     }
 }
@@ -319,6 +336,8 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let mut model: Option<PathBuf> = None;
     let mut contrastive_spans: Option<PathBuf> = None;
     let mut protect_spans: Option<PathBuf> = None;
+    let mut layer: Option<usize> = None;
+    let mut min_domain_consistency: Option<f64> = None;
     let mut budget: usize = 25;
     let mut top_cols: Option<usize> = None;
     let mut max_kl: f64 = 0.08;
@@ -331,6 +350,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let mut save_checkpoint: Option<PathBuf> = None;
     let mut save_gguf: Option<PathBuf> = None;
     let mut copy_shards = false;
+    let mut low_mem = false;
     let mut device = Device::Gpu;
 
     let mut it = args.iter();
@@ -347,13 +367,34 @@ fn parse_edit(args: &[String]) -> EditArgs {
             "--protect-spans" => {
                 protect_spans = Some(PathBuf::from(next_val(&mut it, "--protect-spans")));
             }
+            "--layer" => {
+                let raw = next_val(&mut it, "--layer");
+                let l: usize = raw.parse().unwrap_or_else(|_| {
+                    die_usage(&format!("--layer must be a non-negative integer, got {raw:?}"))
+                });
+                layer = Some(l);
+            }
+            "--min-domain-consistency" => {
+                let raw = next_val(&mut it, "--min-domain-consistency");
+                let f: f64 = raw.parse().unwrap_or_else(|_| {
+                    die_usage(&format!(
+                        "--min-domain-consistency must be finite in [0.0, 1.0], got {raw:?}"
+                    ))
+                });
+                if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                    die_usage(&format!(
+                        "--min-domain-consistency must be finite in [0.0, 1.0], got {raw:?}"
+                    ));
+                }
+                min_domain_consistency = Some(f);
+            }
             "--budget" => {
                 let raw = next_val(&mut it, "--budget");
                 let b: usize = raw.parse().unwrap_or_else(|_| {
-                    die_usage(&format!("--budget must be 10, 25, or 50, got {raw:?}"))
+                    die_usage(&format!("--budget must be in 10..=2000, got {raw:?}"))
                 });
-                if !matches!(b, 10 | 25 | 50) {
-                    die_usage(&format!("--budget must be 10, 25, or 50, got {b}"));
+                if !(10..=2000).contains(&b) {
+                    die_usage(&format!("--budget must be in 10..=2000, got {raw:?}"));
                 }
                 budget = b;
             }
@@ -424,6 +465,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
                 save_gguf = Some(PathBuf::from(next_val(&mut it, "--save-gguf")));
             }
             "--copy-shards" => copy_shards = true,
+            "--low-mem" => low_mem = true,
             "--cpu" => device = Device::Cpu,
             other => die_usage(&format!("unknown option {other:?}")),
         }
@@ -438,7 +480,22 @@ fn parse_edit(args: &[String]) -> EditArgs {
     if save_gguf.is_some() && !is_gguf_path(&model) {
         die_usage("--save-gguf requires a .gguf --model input");
     }
+    if save_checkpoint.is_some() && !is_gguf_path(&model) && is_quantized_or_mixed_hf_dir(&model) {
+        die_usage(MIXED_HF_SAVE_CHECKPOINT_ERR);
+    }
     let contrastive_records = load_spans_or_die("--contrastive-spans", &contrastive_spans);
+    let bucket_refs: Vec<Option<&str>> = contrastive_records
+        .iter()
+        .map(|r| r.domain_bucket.as_deref())
+        .collect();
+    let has_domain_buckets = match validate_domain_buckets(&bucket_refs) {
+        Ok(b) => b,
+        Err(Error::InvalidArgument(msg)) => die_usage(&msg),
+        Err(e) => die_usage(&e.to_string()),
+    };
+    if !has_domain_buckets && min_domain_consistency.is_some() {
+        die_usage("--min-domain-consistency requires domain_bucket on contrastive records");
+    }
     let protect_records = protect_spans
         .as_ref()
         .map(|p| load_spans_or_die("--protect-spans", p));
@@ -449,6 +506,9 @@ fn parse_edit(args: &[String]) -> EditArgs {
         contrastive_records,
         protect_spans,
         protect_records,
+        layer,
+        has_domain_buckets,
+        min_domain_consistency,
         budget,
         top_cols,
         max_kl,
@@ -461,6 +521,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
         save_checkpoint,
         save_gguf,
         copy_shards,
+        low_mem,
         device,
     }
 }
@@ -492,6 +553,9 @@ fn parse_apply_edits(args: &[String]) -> ApplyEditsArgs {
     let (Some(model), Some(edits), Some(out)) = (model, edits, out) else {
         die_usage("apply-edits requires --model, --edits, and --out");
     };
+    if !is_gguf_path(&model) && is_quantized_or_mixed_hf_dir(&model) {
+        die_usage(MIXED_HF_SAVE_CHECKPOINT_ERR);
+    }
     ApplyEditsArgs { model, edits, out, copy_shards, low_mem, device }
 }
 

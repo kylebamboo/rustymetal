@@ -17,7 +17,7 @@ rustymetal wsp auto-deloop \
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--model <dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory (Dense, `FeedForward::Moe`, Gemma 4 Dense + Parallel MoE) or a single-file mixed-float `.gguf` (`is_gguf_path`: extension `gguf`, ASCII case-insensitive). Safetensors with `quantization` or `quantization_config` (including under `text_config`) are refused: `WSP requires dense float F32/F16/BF16 safetensors; quantized checkpoints are not supported`. Attached LoRA / IA³, a residual-steer hook, `--f32-residual`, and `check_wsp_supported` architectures (Nemotron-H, DeepSeek2, GLM-5, Nanbeige, Qwen4, Muse, gpt-oss, Llama 4, NemoChonk) are refused (`WSP weight editing is not supported on {arch} models`, or the matching adapter / steer / f32-residual string). Gemma 4 PLE / shared-KV models (`E4B` / `E2B`) stay refused (`Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)`; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5 R15). A GGUF with no float `F32`/`F16`/`BF16` target and no offloaded MoE is refused: `WSP requires at least one float F32/F16/BF16 target tensor; all-quantized GGUF models are not supported`. `SparseMoe` with `sigmoid_pre_input` is refused (`WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input`). A resolved column whose `Linear::Dense` bias has any non-zero element is refused (`WSP edit on layer {layer} {target:?} refused: non-zero Linear::Dense.bias is not yet supported`); an all-zero bias is kept. Inkling 2 calls `detach_mapped_float_wsp_targets` before the session. |
+| `--model <dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory (Dense, `FeedForward::Moe`, Gemma 4 Dense + Parallel MoE), mixed-precision Inkling 2 HF safetensors directory (`inkling2{,_loop,_text,_loop_text}` / `Inkling2{,Loop}For*`, exempted on load; `--save-checkpoint` fails closed on mixed/quantized HF), or a single-file mixed-float `.gguf` (`is_gguf_path`: extension `gguf`, ASCII case-insensitive). Non-Inkling-2 safetensors with `quantization` or `quantization_config` (including under `text_config`) are refused: `WSP requires dense float F32/F16/BF16 safetensors; quantized checkpoints are not supported`. Attached LoRA / IA³, a residual-steer hook, `--f32-residual`, and `check_wsp_supported` architectures (Nemotron-H, DeepSeek2, GLM-5, Nanbeige, Qwen4, Muse, gpt-oss, Llama 4, NemoChonk) are refused (`WSP weight editing is not supported on {arch} models`, or the matching adapter / steer / f32-residual string). Gemma 4 PLE / shared-KV models (`E4B` / `E2B`) stay refused (`Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)`; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5 R15). A GGUF with no float `F32`/`F16`/`BF16` target and no offloaded MoE is refused: `WSP requires at least one float F32/F16/BF16 target tensor; all-quantized GGUF models are not supported`. `SparseMoe` with `sigmoid_pre_input` is refused (`WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input`). A resolved column whose `Linear::Dense` bias has any non-zero element is refused (`WSP edit on layer {layer} {target:?} refused: non-zero Linear::Dense.bias is not yet supported`); an all-zero bias is kept. Inkling 2 performs scoped detach (`detach_mapped_float_wsp_targets_for`) on only the targeted layer/family before the session and auto-caps the idle Metal buffer pool at `512 MiB` when wired headroom is `< 20 GiB`. |
 | `--prompts <file>` | required | One prompt per non-empty line; empty file refused pre-load. |
 | `--budget <10\|25\|50>` | required | Hard forward-pass budget (`10`, `25`, or `50` only); any other value refused pre-load (`exit(2)`). |
 | `--top-cols <n>` | `64` (`24` on Inkling 2 attention) | Top strictly-positive (`score > 0.0`) differential columns per candidate (`>= 1`). Omitted on Inkling 2 `--target attention`, and on `--target auto` that falls through to float `o_proj`, uses `24` (`INKLING2_ATTN_DEFAULT_TOP_COLS`). An explicit `n` always wins. |
@@ -29,9 +29,10 @@ rustymetal wsp auto-deloop \
 | `--max-new-tokens <n>` | `128` | Greedy rollout length per prompt (`>= 1`). |
 | `--cpu` | off | Run on the CPU reference stream instead of the Metal GPU. |
 | `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed echo; writes `<out>/edits.json` (`schema_version: 2`; no weight tensors). |
-| `--save-checkpoint <dir>` | none | After the run, export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, `<= 32 MiB` streaming writer scratch buffers plus resident pages of the patched tensors). Preflight refuses in-place/aliasing `out_dir` before the run. |
+| `--save-checkpoint <dir>` | none | After the run, export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, `<= 32 MiB` streaming writer scratch buffers plus resident pages of the patched tensors). Preflight refuses in-place/aliasing `out_dir` before the run, and fails closed (`exit(2)`) on quantized/mixed HF checkpoints (`--save-checkpoint is not supported on quantized/mixed HF checkpoints; use edits.json with --wsp-patch or convert via hf-to-gguf --outtype bf16 --text-only and export with --save-gguf`). Pure-BF16 HF checkpoints retain `--save-checkpoint`. |
 | `--save-gguf <file>` | none | After an accepted edit of a `.gguf` `--model`, export an APFS CoW float-patched single-file GGUF (`save_patched_gguf_cow`; [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §9.5). `exit(2)` if combined with `--save-checkpoint` or `--copy-shards` (`--save-gguf cannot be combined with --save-checkpoint or --copy-shards`) or if `--model` is not `.gguf` (`--save-gguf requires a .gguf --model input`). Multi-shard inputs fail at export: `save_patched_gguf_cow: multi-shard split GGUF ({n} shards) is not supported (deferred)`. |
 | `--copy-shards` | off | Stream-copy untouched shards into `--save-checkpoint` instead of symlinking them. |
+| `--low-mem` | off | Cap the idle Metal buffer pool at `256 MiB` before model load. |
 
 `edits.json` is `schema_version: 2`: an ordered `ops[]` log (each entry carries `op_kind`,
 `target_kind`, the target coordinates and exact IEEE-754 `u32` bit fields — `dir_f32_bits`,
@@ -48,18 +49,21 @@ optional streaming `--save-checkpoint`:
 
 ```bash
 rustymetal wsp edit --model <dir|file.gguf> --contrastive-spans <spans.jsonl> \
-  [--protect-spans <spans.jsonl>] [--budget <10|25|50>] [--top-cols 64] [--max-kl 0.08] \
+  [--protect-spans <spans.jsonl>] [--layer <n>] [--min-domain-consistency <f>] \
+  [--budget <10..=2000>] [--top-cols 64] [--max-kl 0.08] \
   [--edit-kind project|scale] [--target dense|attention|moe|auto] [--layer-chunk 2] \
   [--corpus <corpus.txt>] [--seed 0] [--out <dir>] \
-  [--save-checkpoint <dir>] [--save-gguf <file.gguf>] [--copy-shards] [--cpu]
+  [--save-checkpoint <dir>] [--save-gguf <file.gguf>] [--copy-shards] [--low-mem] [--cpu]
 ```
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--model <dir\|file.gguf>` | required | Same inputs and refusals as `auto-deloop` (dense float safetensors directory or single-file mixed-float `.gguf`). |
-| `--contrastive-spans <jsonl>` | required | Labeled token-ID spans JSONL (see below); parsed and validated before any model load (`exit(2)` on malformed JSON, bad token type, bad span bounds, or empty file). |
-| `--protect-spans <jsonl>` | none | Optional token-ID spans JSONL whose mined residual direction is seeded as a layer-level protected FFN basis via `WeightEditSession::seed_protected_ffn_direction` before locating; candidate directions are orthogonalized against it. |
-| `--budget <10\|25\|50>` | `25` | Hard forward-pass budget (`10`, `25`, or `50` only). |
+| `--model <dir\|file.gguf>` | required | Same inputs and refusals as `auto-deloop` (dense float or mixed HF Inkling 2 safetensors directory, or single-file mixed-float `.gguf`). |
+| `--contrastive-spans <jsonl>` | required | Labeled token-ID spans JSONL (legacy or paired schema, see below); parsed and validated before any model load (`exit(2)` on malformed JSON, mixed schemas, bad token type, bad span bounds, bad `kl_anchor_pos`, bad `domain_bucket`, or empty file). |
+| `--protect-spans <jsonl>` | none | Optional token-ID spans JSONL whose mined residual direction (T0 input-order mean, no bucket vote) is seeded once as a layer-level protected FFN basis via `WeightEditSession::seed_protected_ffn_direction` before locating; candidate directions are orthogonalized against it. |
+| `--layer <n>` | auto (`select_target_layer`) | Optional physical target layer (`--layer must be a non-negative integer, got {raw:?}` at `exit(2)`; `--layer {layer} out of range (model has {num_layers} physical layers)` at `exit(1)`). When targeting MoE, refuses quantized/offloaded layers (`--layer {layer} has quantized or offloaded MoE down_proj (not float Experts::Dense)`, `exit(1)`). |
+| `--min-domain-consistency <f>` | `0.80` when `domain_bucket` set | Finite fraction in `[0.0, 1.0]` (`--min-domain-consistency must be finite in [0.0, 1.0], got {raw:?}`, `exit(2)`). Refused if contrastive records lack `domain_bucket` (`--min-domain-consistency requires domain_bucket on contrastive records`, `exit(2)`). Requires `(yes_buckets as f64) >= min_c * 5.0` across the 5 canonical buckets (`0.80` => 4-of-5 passes, 3-of-5 fails; `0.0` disables only the fraction while still validating all 5 buckets). |
+| `--budget <10..=2000>` | `25` | Hard forward-pass budget in `10..=2000` (`--budget must be in 10..=2000, got {raw:?}`, `exit(2)`). Reserves `alphas.len() * (1 + is_paired + has_corpus)` (`>= 2` probe fwds at `--budget 10`); caps protect records to `((rem - res) / 4).max(1).min(prot.len())` and contrastive records to `((rem - res) / 2).min(con.len())`. When contrastive probing is truncated, emits a stderr warning and (when `domain_bucket` is set) selects round-robin across the 5 canonical buckets in UTF-8 order (failing closed if `< 5` records remain). |
 | `--top-cols <n>` | `64` (`24` on Inkling 2 attention) | Same default rule as `auto-deloop`. |
 | `--max-kl <f>` | `0.08` | T0 `f64` KL guard ceiling `KL(base \|\| edited) <= max_kl` (finite `>= 0.0`). Same Inkling 2 `o_proj` guidance as `auto-deloop` (not a hard cap). |
 | `--edit-kind <k>` | `project` | `project` or `scale` column ops. |
@@ -67,24 +71,26 @@ rustymetal wsp edit --model <dir|file.gguf> --contrastive-spans <spans.jsonl> \
 | `--layer-chunk <n>` | `2` | Layers tapped per probe pass (`1..=num_layers`; out-of-range refused after load). |
 | `--corpus <file>` | none | Optional text corpus for T0 PPL guard (`rel_change <= 0.01`); reported `"skipped"` when absent. |
 | `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed recorded in `edits.json`; writes `<out>/edits.json` (`schema_version: 2`). |
-| `--save-checkpoint <dir>` | none | Export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, streaming); prints `<edits.json path>` then `checkpoint: <dir>`. |
+| `--save-checkpoint <dir>` | none | Export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, streaming); prints `<edits.json path>` then `checkpoint: <dir>`. Refused fail-closed (`exit(2)`) on quantized/mixed HF checkpoints. |
 | `--save-gguf <file>` | none | Same mutual exclusion and `.gguf` `--model` requirement as `auto-deloop`. |
 | `--copy-shards` | off | Stream-copy untouched shards into `--save-checkpoint` instead of symlinking them. |
+| `--low-mem` | off | Cap the idle Metal buffer pool at `256 MiB` before model load (auto-caps at `512 MiB` with stderr warning when wired headroom `< 20 GiB`). |
 | `--cpu` | off | Run on the CPU reference stream instead of the Metal GPU. |
 
-The spans JSONL has one JSON object per non-empty line:
-`{"prompt_tokens":[<u32>,...],"neg_span":[<start>,<end>],"pos_span":[<start>,<end>]}` — `prompt_tokens`
-must be a non-empty array of `u32`, and each span `[start, end)` satisfies
-`0 <= start < end <= prompt_tokens.len()`. The parser (`wsp::miner::parse_contrastive_spans_jsonl`)
-names the flag, path, and 1-based line in every refusal. `wsp::miner::mine_labeled_contrastive_spans`
-turns records into bounded `ContrastiveSpans` with the same 256K-safe query sampler as the loop miner
-(`MineConfig` defaults apply; empty input is refused with `EMPTY_CONTRAST_CLASS_ERR`).
+The spans JSONL has one JSON object per non-empty line in either schema:
+- **Legacy:** `{"prompt_tokens":[<u32>,...],"neg_span":[<start>,<end>],"pos_span":[<start>,<end>],"domain_bucket"?:<str>}` — `prompt_tokens` must be a non-empty array of `u32`, and each span `[start, end)` satisfies `0 <= start < end <= prompt_tokens.len()`.
+- **Paired:** `{"pos_tokens":[<u32>,...],"pos_span":[<start>,<end>],"neg_tokens":[<u32>,...],"neg_span":[<start>,<end>],"kl_anchor_pos"?:<usize>,"domain_bucket"?:<str>}` — `pos_tokens` and `neg_tokens` must be non-empty arrays of `u32` (mixing `prompt_tokens` with `pos_tokens`/`neg_tokens` is refused), each span satisfies `0 <= start < end <= sequence len`, optional `kl_anchor_pos` is `< min(neg_tokens.len(), pos_tokens.len())`, and optional `domain_bucket` is a non-empty string. On paired `ref_rec`, KL + NLL guards evaluate on `pos_tokens` at `kl_anchor_pos` (default `min(pos_span.0, neg_span.0)`) and 48-slot router drift evaluates on `neg_tokens`.
+- **Canonical domain buckets (UTF-8 order):** `cli_devops`, `code_refactoring`, `multi_agent_coordination`, `osworld_gui`, `sql_api_data`. Either every contrastive record sets a valid canonical `domain_bucket` (with all 5 buckets non-empty) or none sets it.
+The parser (`wsp::miner::parse_contrastive_spans_jsonl`) names the flag, path, and 1-based line in every refusal. `wsp::miner::mine_labeled_contrastive_spans` validates both `neg_tokens` and `pos_tokens` bounds and turns records into bounded `ContrastiveSpans` with the same 256K-safe query sampler as the loop miner (`MineConfig` defaults apply; empty input is refused with `EMPTY_CONTRAST_CLASS_ERR`).
 
 `edits.json` for `wsp edit` is `schema_version: 2` and adds `contrastive_spans`, `protect_spans`
-(or `null`), `protected_directions_seeded`, `budget`, `forwards_used`, `top_cols`, `max_kl`,
-`max_nll_drift`, `guards` (`kl`, `max_kl`, `ppl_rel`, `router_passed`, `base_nll_drift`,
-`accepted`), `targets`, `applied`, the ordered `ops[]` log and the nested `session` report — so
-`rustymetal wsp apply-edits` replays it bit-exactly.
+(or `null`), `target_layer`, `contrastive_records_used`, `contrastive_records_total`,
+`protect_records_used`, `protect_records_total`, `domain_buckets_evaluated`,
+`min_domain_consistency`, `protected_directions_seeded`, `budget`, `forwards_used`, `top_cols`,
+`max_kl`, `max_nll_drift`, `guards` (`kl`, `max_kl`, `ppl_rel`, `router_passed`, `base_nll_drift`,
+`accepted`), `targets`, `applied`, the ordered `ops[]` log (emitting `{lp}.attn.wo_ud.weight` /
+`{lp}.mlp.experts.w2_weight` for Inkling 2 via `TargetKey::hf_tensor_name_for`) and the nested
+`session` report — so `rustymetal wsp apply-edits` replays it bit-exactly.
 
 ## 3. CLI `rustymetal wsp apply-edits`
 
@@ -99,7 +105,7 @@ rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json> --ou
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--model <src-dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory, or a single-file mixed-float `.gguf` (same `load_wsp_model` refusals as `auto-deloop`). |
+| `--model <src-dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory, or a single-file mixed-float `.gguf` (same `load_wsp_model` refusals as `auto-deloop`). Dir-out `apply-edits` on quantized/mixed HF checkpoints is refused fail-closed (`exit(2)`) with the `--save-checkpoint` refusal string (`replay_edits_json` itself supports read-only mixed HF header scanning). |
 | `--edits <edits.json>` | required | Replayable `schema_version: 2` edits file; parsed and validated before any model load. |
 | `--out <dir\|file.gguf>` | required | Safetensors `--model`: patched directory (`check_patched_export_dirs` preflight; in-place / source-aliasing `out_dir` refused). `.gguf` `--model`: CoW output path (`save_patched_gguf_cow`; parent directory must exist; multi-shard base refused). `--copy-shards` applies only to the safetensors path. |
 | `--copy-shards` | off | Copy untouched shards instead of symlinking them (same as `--save-checkpoint --copy-shards`). |

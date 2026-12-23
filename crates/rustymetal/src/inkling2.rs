@@ -20,9 +20,10 @@ pub mod wsp_probe;
 pub use forward::forward_hidden;
 pub use rel_attn::{REL_SINK_ATTN_MAX_D, try_fast_rel_sink_attention, try_rel_sink_attention};
 pub use wsp_probe::{
-    MAX_PROBE_TAP_BYTES, WorstSlotRouterReport, WspInklingAccum, WspInklingStep, WspProbeTarget,
-    WspSlotAccum, check_inkling2_accum_router_drift, check_inkling2_router_drift_worst_slot,
-    probe_inkling2_step,
+    MAX_PROBE_TAP_BYTES, MAX_ROUTER_ANCHORS, WorstSlotRouterReport, WspInklingAccum,
+    WspInklingStep, WspProbeTarget, WspSlotAccum, check_inkling2_accum_router_drift,
+    check_inkling2_router_drift_worst_slot, probe_inkling2_accum_only,
+    probe_inkling2_accum_only_with_router, probe_inkling2_router_only, probe_inkling2_step,
 };
 pub(crate) use rel_attn::{
     encode_gpu as encode_rel_sink_gpu, run_cpu as run_rel_sink_cpu, unfused_rel_sink_attention,
