@@ -220,6 +220,7 @@ pub(crate) fn replay_parsed_ops(
                 Err(rb_err) => {
                     model.wsp_mutated = true;
                     model.wsp_patch_digest = None;
+                    model.wsp_edit_epoch = model.wsp_edit_epoch.wrapping_add(1);
                     Err(Error::Internal(format!(
                         "WSP replay failed ({e}); rollback also failed ({rb_err}); model weights may be partially mutated"
                     )))

@@ -86,6 +86,8 @@ pub struct LlamaModel {
     pub(crate) wsp_mutated: bool,
     /// Canonical SHA-256 digest of applied WSP `ops[]` (folded into `serve` KV-cache fingerprints).
     pub(crate) wsp_patch_digest: Option<[u8; 32]>,
+    /// Monotonic counter incremented on every WSP weight write, rollback write, or rollback failure.
+    pub(crate) wsp_edit_epoch: u64,
 }
 
 /// The weights [`LlamaModel::from_weights`] builds from: borrowed (kept whole) or owned
@@ -350,6 +352,7 @@ impl LlamaModel {
             w0_identity: None,
             wsp_mutated: false,
             wsp_patch_digest: None,
+            wsp_edit_epoch: 0,
             f32_residual: false,
             checkpoint_every: 0,
         })

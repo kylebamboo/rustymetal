@@ -219,6 +219,7 @@ fn build_synth_loop_model(dev: Device, n_phys: usize, core_start: usize, core_en
         w0_identity: None,
         wsp_mutated: false,
         wsp_patch_digest: None,
+        wsp_edit_epoch: 0,
         checkpoint_every: 0,
     };
     let lcfg = LoraConfig { r: 2, alpha: 4.0, dropout: 0.1, seed: 37, ..LoraConfig::all_linear() };

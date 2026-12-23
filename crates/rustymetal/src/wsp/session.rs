@@ -95,6 +95,9 @@ pub struct WeightEditSession {
     undo_slice_cap_bytes: usize,
     model_was_mutated_at_start: bool,
     initial_wsp_patch_digest: Option<[u8; 32]>,
+    expected_epoch: u64,
+    lineage_owned: bool,
+    rollback_failed_depth: Option<usize>,
 }
 
 impl WeightEditSession {
@@ -139,6 +142,9 @@ impl WeightEditSession {
             undo_slice_cap_bytes: MAX_UNDO_SLICE_BYTES,
             model_was_mutated_at_start: model.wsp_mutated,
             initial_wsp_patch_digest: model.wsp_patch_digest,
+            expected_epoch: model.wsp_edit_epoch,
+            lineage_owned: true,
+            rollback_failed_depth: None,
         })
     }
 
@@ -180,7 +186,19 @@ impl WeightEditSession {
             parent.unique_edited_added.extend(top.unique_edited_added.iter().copied());
             Self::merge_frame_extensions(parent, top);
         }
+        if self.rollback_failed_depth.is_some_and(|d| self.frames.len() < d) {
+            self.rollback_failed_depth = (!self.frames.is_empty()).then_some(self.frames.len());
+            self.lineage_owned &= !self.frames.is_empty();
+        }
         true
+    }
+
+    fn advance_wsp_epoch(&mut self, model: &mut LlamaModel) {
+        if model.wsp_edit_epoch != self.expected_epoch {
+            self.lineage_owned = false;
+        }
+        model.wsp_edit_epoch = model.wsp_edit_epoch.wrapping_add(1);
+        self.expected_epoch = model.wsp_edit_epoch;
     }
 
     fn record_unique(&mut self, key: TargetKey, col: usize, elems: u64) {
@@ -423,16 +441,15 @@ impl WeightEditSession {
                 self.apply_damp_ple_rows(model, *table_id, rows, *scale_f32_bits, ple_shard_sha256)?;
             }
         }
+        self.advance_wsp_epoch(model);
         self.applied_ops.push(op.clone());
         model.wsp_mutated = true;
-        model.wsp_patch_digest = if self.model_was_mutated_at_start {
-            None
-        } else {
-            Some(report::canonical_patch_digest(
-                &self.applied_ops,
-                self.collinearity_floor,
-            ))
-        };
+        model.wsp_patch_digest =
+            if self.model_was_mutated_at_start || !self.lineage_owned || self.rollback_failed_depth.is_some() {
+                None
+            } else {
+                Some(report::canonical_patch_digest(&self.applied_ops, self.collinearity_floor))
+            };
         Ok(())
     }
 
@@ -592,46 +609,43 @@ impl WeightEditSession {
             let _ = check_exclusivity(model, scale_arr)?;
         }
 
-        // 1. Unwind saved columns in strict reverse (LIFO) order (skipping keys superseded by full slices).
-        for (key, cols) in &grouped {
-            if matches!(key, TargetKey::Gemma4DownExpsScale(_) | TargetKey::PleTable(_))
-                || frame.saved_slices.contains_key(key)
-            {
-                continue;
+        // 1-3. Unwind columns, slices/PLE overlays, and down_exps_scale in strict LIFO order.
+        let unwind_res: Result<()> = (|| {
+            for (key, cols) in &grouped {
+                if matches!(key, TargetKey::Gemma4DownExpsScale(_) | TargetKey::PleTable(_))
+                    || frame.saved_slices.contains_key(key)
+                {
+                    continue;
+                }
+                let (w, expert_base, rows, in_f) = resolve_target_slice(model, *key)?;
+                let storage = check_exclusivity(model, w)?;
+                write_columns_inplace(w, &storage, expert_base, rows, in_f, cols)?;
             }
-            let (w, expert_base, rows, in_f) = resolve_target_slice(model, *key)?;
-            let storage = check_exclusivity(model, w)?;
-            write_columns_inplace(w, &storage, expert_base, rows, in_f, cols)?;
-        }
-
-        // 2. Unwind full-width `RawSliceBits` and Copy-on-Read PLE overlays.
-        if let Err(e) = self.restore_rollback_slices(model, frame) {
+            self.restore_rollback_slices(model, frame)?;
+            for (layer, per_e) in scalar_restore {
+                let (scale_arr, _, _) = resolve_gemma4_down_exps_scale(model, layer)?;
+                let storage = check_exclusivity(model, scale_arr)?;
+                let entries: Vec<(usize, u32)> = per_e.into_iter().collect();
+                write_scalars_f32_inplace(scale_arr, &storage, &entries)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = unwind_res {
+            self.advance_wsp_epoch(model);
             model.wsp_mutated = true;
             model.wsp_patch_digest = None;
+            let d = self.frames.len();
+            self.rollback_failed_depth = Some(self.rollback_failed_depth.map_or(d, |p| p.min(d)));
             return Err(e);
         }
 
-        // 3. Unwind `down_exps_scale` raw bits in strict reverse (LIFO) order.
-        for (layer, per_e) in scalar_restore {
-            let (scale_arr, _, _) = resolve_gemma4_down_exps_scale(model, layer)?;
-            let storage = check_exclusivity(model, scale_arr)?;
-            let entries: Vec<(usize, u32)> = per_e.into_iter().collect();
-            write_scalars_f32_inplace(scale_arr, &storage, &entries)?;
-        }
-
         // 4. All restores succeeded: pop frame and unwind protected/committed directions, keys & logs.
-        let Some(frame) = self.frames.pop() else {
-            return Ok(false);
-        };
+        let Some(frame) = self.frames.pop() else { return Ok(false); };
         for layer in frame.protected_dirs_pushed.into_iter().rev() {
-            if let Some(v) = self.protected_ffn_basis.get_mut(&layer) {
-                v.pop();
-            }
+            if let Some(v) = self.protected_ffn_basis.get_mut(&layer) { v.pop(); }
         }
         for (layer, target) in frame.committed_dirs_pushed.into_iter().rev() {
-            if let Some(v) = self.committed_basis.get_mut(&(layer, target)) {
-                v.pop();
-            }
+            if let Some(v) = self.committed_basis.get_mut(&(layer, target)) { v.pop(); }
         }
         self.unwind_committed_keys(frame.committed_keys_pushed);
         self.applied.truncate(frame.applied_len_before);
@@ -639,40 +653,30 @@ impl WeightEditSession {
         for (key, col, _) in frame.unique_edited_added {
             self.unique_edited.remove(&(key, col));
         }
-        if self.applied_ops.is_empty() {
+        self.advance_wsp_epoch(model);
+        if self.lineage_owned && self.rollback_failed_depth.is_some_and(|d| self.frames.len() < d) {
+            self.rollback_failed_depth = None;
+        }
+        if !self.lineage_owned || self.rollback_failed_depth.is_some() {
+            model.wsp_mutated = true;
+            model.wsp_patch_digest = None;
+        } else if self.applied_ops.is_empty() {
             model.wsp_mutated = self.model_was_mutated_at_start;
             model.wsp_patch_digest = self.initial_wsp_patch_digest;
         } else if self.model_was_mutated_at_start {
             model.wsp_mutated = true;
             model.wsp_patch_digest = None;
         } else {
-            model.wsp_patch_digest = Some(report::canonical_patch_digest(
-                &self.applied_ops,
-                self.collinearity_floor,
-            ));
+            model.wsp_patch_digest = Some(report::canonical_patch_digest(&self.applied_ops, self.collinearity_floor));
         }
         Ok(true)
     }
 
-    pub fn applied_edits(&self) -> &[AppliedEdit] {
-        &self.applied
-    }
-
-    pub fn edit_count(&self) -> usize {
-        self.applied.len()
-    }
-
-    pub fn open_snapshots(&self) -> usize {
-        self.frames.len()
-    }
-
-    pub fn unique_weights_edited(&self) -> u64 {
-        self.unique_edited.values().copied().sum()
-    }
-
-    pub fn total_model_params(&self) -> u64 {
-        self.total_model_params
-    }
+    pub fn applied_edits(&self) -> &[AppliedEdit] { &self.applied }
+    pub fn edit_count(&self) -> usize { self.applied.len() }
+    pub fn open_snapshots(&self) -> usize { self.frames.len() }
+    pub fn unique_weights_edited(&self) -> u64 { self.unique_edited.values().copied().sum() }
+    pub fn total_model_params(&self) -> u64 { self.total_model_params }
 
     pub fn weights_edited_pct(&self) -> f64 {
         if self.total_model_params == 0 {

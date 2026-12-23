@@ -589,6 +589,7 @@ impl Gguf {
             w0_identity: None,
             wsp_mutated: false,
             wsp_patch_digest: None,
+            wsp_edit_epoch: 0,
             checkpoint_every: 0,
         })
     }
