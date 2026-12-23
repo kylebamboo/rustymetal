@@ -100,7 +100,8 @@ as one [E, N, K] weight per projection; block-quantised ones run `gather_gguf_ma
 (`Array::try_gather_gguf_matmul`): `gguf_matmul` row by row on the selected expert (the quantised
 matmul family: f32 weights, 256-element segment chains, left fold, one rounding), with the expert's
 rows reached by a row offset `e * N` into the repacked planes (decode: `gather_gguf_qmatvec`,
-qmatvec's schedule per (token, slot); prefill: `moe_bucket`, then `gather_gguf_qmatmul` tiles per
+qmatvec's schedule per (token, slot); prefill: [GPU expert bucketing](fp-contract/moe.md#gpu-bucketing),
+then `gather_gguf_qmatmul` tiles per
 (expert, row block)). Its merge step has kill-matrix rows (docs/MUTATION.md). In decode, gate and
 up run as one node, `gather_gguf_qmatvec_swiglu` (both experts' rows over one staged x, then SwiGLU on
 the stored values), and the routing after the router as two (`RouteTopK`, `RouteWeights`): 19 dispatches

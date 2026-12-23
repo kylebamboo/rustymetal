@@ -196,10 +196,11 @@ bit-identical). The fusion stays; the floor of this measurement, not the fusion,
 
 Three `ExecMode::Fast` Gemma 4 decode kernels landed and are not yet measured on a model (Exact tier unchanged):
 
-- `t1_moe_gguf_q40_{qmv,act}_nr2_sg{2,4}_<dt>` (`msl/fast/moe_q40_t1.metal`, `moe/fast_dispatch.rs`): pair-interleaved
+- `t1_moe_gguf_q40_{qmv,act}_*` (`msl/fast/moe_q40_t1.metal`, `moe/fast_dispatch.rs`): pair-interleaved
   Q4_0 MoE decode, one lane per 32-element block with the non-cancelling `(q - 8)` order. Chosen for Q4_0, unbucketed
-  `rows < 32` (`FAST_GATHER_BUCKET_MIN_ROWS`), `K % 32 == 0`, `aux <= 1` and 16-byte-aligned contiguous activation
-  rows; any other shape falls back to the generic `t1_moe_gguf_qmv[_act]`.
+  `rows < 32` (`FAST_GATHER_BUCKET_MIN_ROWS`), `K % 32 == 0`, `aux <= 1` and contiguous activation
+  rows aligned to four elements. Ineligible activation layouts use the generic unbucketed path.
+  [Gemma 4 FP contract](FP_CONTRACT_GEMMA4.md)
 - `Prim::FastMoeCombineRmsNorm` / `t1_moe_combine_rms_norm_<dt>_<wt>`: folds `down_exps_scale`, `combine` and the
   trailing `post_ffw_norm_2` into one 1024-thread-group-per-row dispatch (`e >= E` canonical quiet NaN).
 - `Prim::FastGemma4PostAttnNorms` / `t1_gemma4_post_attn_norms_<dt>_<wt>`: computes `u = x + post_attn_norm(yo)` once
@@ -208,7 +209,12 @@ Three `ExecMode::Fast` Gemma 4 decode kernels landed and are not yet measured on
 
 Sprint C2 (`500db715`, `ExecMode::Fast` only; Exact tier unchanged) wires `Prim::FastAddRmsNorm` (`t1_attn_add_rms_norm_*`, no new MSL) into the dense and DeepSeek2 residual norms, and adds `Prim::FastGgufMatmulAdd` (`M == 1` QMV plus an immutable residual, strict 0-ULP versus unfused Fast), `Prim::FastMlaKvPrep` (`t1_mla_kv_prep_*`), and `Prim::FastMoeCombineSigmoid` with `has_sh` / `has_res` (`t1_moe_combine_sigmoid_add_*`). This note records no new tok/s. Numerics: [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
 
-Sprint C1 (`193c795c`) adds, still with no model tok/s recorded: `t1_moe_gguf_q40_qmv` selects `NSG = 4` (128 threads) when `N >= 2048` and `NSG = 2` otherwise (`moe_q40_qmv_schedule`); `Prim::FastMoeRouteSoftmax` (`E <= 512`, `1 <= top_k <= 16`, `precise::exp`); `Prim::FastGemma4PostFfnNorms` (closing MoE FFN norm chain, `ple` off; row cap below); Split-K FlashDecoding writes `O` directly when `!gated && splits == 1`, and `flash_decode_splits` uses a 16-key floor when `D == 512 && rows <= 16` (64 otherwise). Exact tier stays off these kernels. Dispatch and ULP pins are `tests/gemma4_fast_decode_s2.rs` and `tests/gemma4_fast_norms.rs`. Numerics of the fused norms are in [MUSE_DECODE_FUSION.md](MUSE_DECODE_FUSION.md).
+Sprint C1 (`193c795c`) introduced width-based Q4_0 expert QMV scheduling, extended below. It also added
+`Prim::FastMoeRouteSoftmax` (`E <= 512`, `1 <= top_k <= 16`, `precise::exp`), `Prim::FastGemma4PostFfnNorms`
+(closing MoE FFN norm chain, `ple` off, row cap below), and Split-K FlashDecoding direct writes to `O`
+when `!gated && splits == 1`. `flash_decode_splits` uses a 16-key floor when `D == 512 && rows <= 16`
+(64 otherwise). Dispatch and ULP pins are `tests/gemma4_fast_decode_s2.rs` and `tests/gemma4_fast_norms.rs`.
+Numerics of the fused norms are in [MUSE_DECODE_FUSION.md](MUSE_DECODE_FUSION.md).
 
 `FastNormAddNorm` / `FastAddRmsNorm` still need a 1024-thread group pipeline, GPU, `D <= 4096` and at most `FAST_NORM_PAIR_MAX_ROWS` (16) rows.
 The three Gemma 4 ops (`FastMoeCombineRmsNorm`, `FastGemma4PostAttnNorms`, `FastGemma4PostFfnNorms`, including fused MoE combine when `top_k <= 16`) use `FAST_GEMMA4_NORM_MAX_ROWS` (4096) and cover decode and `pp512`.
@@ -216,11 +222,23 @@ They run in single-slot and batched decode. No new tok/s is recorded for the 409
 `crates/rustymetal/tests/gemma4_fast_decode.rs` and `crates/rustymetal/tests/gemma4_fast_norms.rs`. In the Q6_K tile work, `T1DeqTile<T1GgufQ6K, 64u>` halves the
 per-super-block dequant bytes of the five `BK = 64` T1 tile callers (`t1_gguf_mm64`, `t1_gguf_mm16`, `t1_gguf_mm16_sk`, `t1_gguf_mm16_act`, `t1_moe_gguf_mm64`). The two `BK = 32` callers (`t1_gguf_mm32`, `t1_moe_gguf_mm32`) use `T1DeqTile<T1GgufQ6K, 32u>` (530 -> 210 B/SB, 0 global loads on the second
 half of a `BK = 64` tile, 0-ULP identical tiles), and `t1_gguf_q6k_*` decode reports `kernelRegisterSpill = 0` under `spillcheck`.
-In `v050-perf-moe-pp512-and-q40-nr4` (no new model tok/s recorded yet; pinned by `tests/fast_t1_moe_q40_and_bucket.rs` and `spillcheck --include-gemm`):
-`t1_moe_store_tile` (`msl/fast/moe_mm_t1.metal`) caches `row_id[BM]` inside the aliased epilogue union (`Cs_sg[NSG][256] + row_id[BM]`, zero SRAM increase: `mm64` GGUF `18,944 B` / dense `10,752 B`, `mm32` `7,936 B`) and drains each `8x32` row strip with coalesced `vec4` writes when `N % 4 == 0` (scalar fallback otherwise);
-`moe_bucket_sram` (`msl/moe_bucket.metal`) moves `cnt`/`hist` into threadgroup SRAM with parallel `rx_tg_excl_scan_u32` for `E <= 512` (exact device-memory `moe_bucket` fallback for `E > 512`, 0-ULP identical `sc`);
-`t1_moe_gguf_q40_qmv` adds `nr4_sg2` (`N >= 2048 && K <= 1024`, M3 Ultra cold-ring Gemma 4 `down_exps` `[128, 2816, 704]` F32 29.1 us / 306 GB/s vs 30.7 us / 291 GB/s for `nr2_sg4`, 0-ULP identical); and
-`t1_q40_row_dot` uses exact 0-ULP `fma(float4(as_type<uchar4>(q[w] & 0xf0f0f0f0u)), 0.0625f, -8.0f)` while `q40_schedule` selects `(3, 4)` (`t1_gguf_q40_qmv[_add]_nr3_sg4`) for `N >= 65536` (Gemma 4 `lm_head` `[262144, 2816]` F32 543.7 us / 764 GB/s vs 593.6 us / 700 GB/s for `(2, 2)`, BF16 539.4 us / 770 GB/s, 0-ULP identical).
+
+The MoE prefill and Q4_0 decode changes in `25db3751` and `a0fb809f` have kernel timings on M3 Ultra.
+Regression coverage is in `tests/fast_t1_moe_q40_and_bucket.rs`. `spillcheck --include-gemm` audits
+the Fast tiled kernels as well as the decode schedules.
+
+- `t1_moe_store_tile` caches `row_id[BM]` in the same union as the staged accumulators and writes each
+  `8 × 32` row strip with coalesced four-element stores when `N % 4 == 0`. Other widths use scalar stores.
+  SRAM usage stays at 18,944 B for GGUF `mm64`, 10,752 B for dense `mm64`, and 7,936 B for `mm32`.
+- `moe_bucket_sram` uses threadgroup SRAM and a parallel scan for `E <= 512`. Device-memory
+  `moe_bucket` handles `E > 512`. Item count, populated items, row order, bucket offsets and indirect
+  arguments are bit-identical. [MoE bucketing contract](fp-contract/moe.md#gpu-bucketing)
+- `t1_moe_gguf_q40_qmv` selects `nr4_sg2` for `N >= 2048 && K <= 1024`. On Gemma 4 `down_exps`
+  `[128, 2816, 704]`, cold-ring F32 minimum time was 29.1 µs (306 GB/s) versus 30.7 µs (291 GB/s)
+  for `nr2_sg4`, with identical output bits. [Gemma 4 FP contract](FP_CONTRACT_GEMMA4.md)
+- Dense Q4_0 QMV and QMV+add select `(3, 4)` at `N >= 65536`. For Gemma 4 `lm_head` `[262144, 2816]`,
+  cold-ring F32 time was 543.7 µs (764 GB/s) versus 593.6 µs (700 GB/s) for `(2, 2)`, with identical
+  output bits. BF16 time was 539.4 µs (770 GB/s). [Q4_0 layout and unpacking](QUANT_LAYOUT.md)
 
 ## Qwen4 prefill (Qwen3.5-35B-A3B-style hybrid), December 2026
 

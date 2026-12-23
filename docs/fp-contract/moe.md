@@ -2,7 +2,7 @@
 
 Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 
-## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustymetal::moe`)
+## Mixture of experts (`reference::moe` ↔ `moe.metal`, `moe_bucket.metal`, `quant.metal`; `rustymetal::moe`)
 
 Sources of the semantics, read 2026-12 on `main`: Hugging Face transformers
 `models/qwen3_moe/modeling_qwen3_moe.py` (`Qwen3MoeTopKRouter.forward`, `Qwen3MoeExperts.forward`),
@@ -74,8 +74,7 @@ routing values (routing is data: one gathered-matmul node per projection, never 
   gather and softmax; nothing flows through `idx`.
 - **Schedules** (bits as above in every case): decode (up to 32 rows) runs `qmatvec`'s schedule (one lane
   per (column, K segment), folded in segment order) per (token, slot) row, reading only that row's
-  expert. Prefill buckets the T·k rows by expert with a deterministic counting sort (one threadgroup,
-  no atomics, rows in ascending order within an expert), then runs the tiled (dequantising) matmul per
+  expert. Prefill [buckets the T·k rows by expert](#gpu-bucketing), then runs the tiled (dequantising) matmul per
   (expert, row tile), reading only selected experts. Quantised
   experts and dense experts both use 32-row tiles (`gather_matmul_small`, and the quantised
   `gather_qmatmul_small` / `gather_gguf_qmatmul_small` siblings) when `rows <= e * GATHER_SMALL_ROWS_PER_EXPERT`
@@ -104,4 +103,30 @@ routing values (routing is data: one gathered-matmul node per projection, never 
   models (dense and quantised experts, with and without a shared expert) GPU == CPU == a hand-written per-token
   forward; gradients == hand-built graphs and finite differences; the plan cache hits across routings;
   mutation checks listed there.
+
+### GPU bucketing
+
+Both Exact and Fast GPU paths select `moe_bucket_sram` for `E <= 512` and device-memory
+`moe_bucket` for `E > 512` when building a bucket. Both use one threadgroup and deterministic
+counting sort without atomics. For each row `r`, the bucket is `min(idx[idx_off + r], E)`, so
+bucket `E` collects all out-of-range expert IDs. Work items are emitted in ascending bucket order
+and rows within each bucket are in ascending row order.
+
+The SRAM kernel scans the bucket row counts and tile counts with `rx_tg_excl_scan_u32`. Both
+kernels write bit-identical item counts, populated `(expert, start, len)` items, row order,
+bucket start offsets (consumed by `GatherMatmulDw`), and four indirect dispatch records.
+The per-simdgroup histogram region stays reserved in the scratch layout. The device kernel
+uses it as working storage and the SRAM kernel keeps its histograms in threadgroup memory.
+`tests/fast_t1_moe_q40_and_bucket.rs` compares the written outputs and covers dispatch at
+`E = 512` and `E = 513`.
+
+### Fast tiled writeback
+
+The dense and GGUF Fast `mm32` and `mm64` tile kernels cache row IDs in threadgroup memory
+alongside the staged accumulators. `t1_moe_store_tile` writes each `8 × 32` strip to its original
+routed rows. When `N % 4 == 0`, it converts four `f32` accumulators with `vec<OutT, 4>` and stores
+them together. Otherwise it converts and stores each element via `t1_from_f32<OutT>`. BF16
+output uses hardware conversion on both paths. Out-of-range expert IDs take the canonical
+quiet-NaN fill before the tile epilogue. GGUF items with `len < 4` use the separate K-streaming
+path.
 

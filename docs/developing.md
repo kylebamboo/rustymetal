@@ -83,9 +83,14 @@ make mutants        # print the quantised matmul merge-step kill matrix (docs/MU
 make all            # + whole workspace in the test profile (`make test-debug-full`), fpcheck --full,
                     # 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
 cargo run --release -p rustymetal-kernels --bin fpcheck -- --full   # FP contract check on this machine
-cargo run --release -p rustymetal-kernels --bin spillcheck          # T1 decode kernel register-spill audit (reflection usageFlags); exits 1 if any kernel spills (33 t1_attn_rel_sink_decode* names — 15 head-grouped, 15 row-granular, 3 reduce — and all t1_gguf_q6k_* pipelines are in the set; the Gemma 4 and LFM2 Fast decode norms, MoE Q4_0 (`t1_moe_gguf_q40_*` including `nr2_sg4`), `t1_moe_route_softmax_*`, `t1_gemma4_post_ffn_norms_*`, `t1_moe_route_v3_topk_*` / `t1_moe_combine_sigmoid_*` / `t1_attn_add_rms_norm_*` / `t1_lfm2_shortconv_decode` kernels are in the 614 decode kernels, 612 without simdgroup bf16)
+cargo run --release -p rustymetal-kernels --bin spillcheck          # Audit T1 decode kernel register spills
+cargo run --release -p rustymetal-kernels --bin spillcheck -- --include-gemm  # Include tiled GEMM
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
+
+`spillcheck` exits 1 if reflection reports either register spill flag on any audited kernel.
+Its decode list has 728 entries, or 726 without simdgroup BF16 support. The list includes
+36 dense Q4_0 and 12 MoE Q4_0 pipelines.
 
 `make test-debug` (the `metal`, `kernels` and `reference` crates plus five core `rustymetal` test
 files, with debug assertions and overflow checks) and `make test-debug-full` (`cargo test

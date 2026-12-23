@@ -228,8 +228,8 @@ prefill GEMM and the gathered MoE kernels (Gemma 4's Q4_0 experts) read it uncha
 consumer (dequantise, T2 matmuls at M = 1..70, slice, gather, fused stack, transposed product, gathered experts, GPU and CPU; K of
 1 to 32 blocks, odd and even) as recorded on the planar layout before the change: identical.
 
-New Fast-tier decode kernels `t1_gguf_q40_{qmv,act}` (`msl/fast/gguf_q40_t1.metal`, K a multiple of 32): lane per 32-element block,
-`d * sum((q - 8) * x)` per block (the regrouped `sum(q * x) - 8 * sum(x)` of a first version cancelled on the massive activations of some tokens: 300-step mean KL against the exact tier 7.8e-4 instead of 1.8e-5; `t1_q4_0_decode_does_not_cancel_on_a_massive_activation`), NR = 2 rows per simdgroup, 2 simdgroups (fused gate/up: 4). Single-token matvec on
+Fast-tier decode kernels `t1_gguf_q40_{qmv,act}` (`msl/fast/gguf_q40_t1.metal`, K a multiple of 32) use one lane per 32-element block and
+`d * sum((q - 8) * x)` per block (the regrouped `sum(q * x) - 8 * sum(x)` of a first version cancelled on the massive activations of some tokens: 300-step mean KL against the exact tier 7.8e-4 instead of 1.8e-5, covered by `t1_q4_0_decode_does_not_cancel_on_a_massive_activation`). The original schedule used two output rows per simdgroup and two simdgroups, or four for fused gate/up. Single-token matvec on
 the Muse 1.5 shapes (`bench_muse_decode 150 muse q4_0`, cold ring, min GPU time, GB/s; the machine was shared, so +-5%):
 
 | shape | planar, generic T1 kernel | pair-interleaved, `t1_gguf_q40_*` |
@@ -245,9 +245,11 @@ the Muse 1.5 shapes (`bench_muse_decode 150 muse q4_0`, cold ring, min GPU time,
 outputs (`N >= 65536`, e.g. Gemma 4 `lm_head` `262144x2816`), `q40_schedule` selects `(3, 4)` (`t1_gguf_q40_qmv[_add]_nr3_sg4_<dt>`,
 12 cols/TG, cutting TGs from 65,536 to 21,846: cold-ring M3 Ultra `[262144, 2816]` 543.7 us / 764 GB/s F32 vs 593.6 us /
 700 GB/s for `(2, 2)`, and 539.4 us / 770 GB/s BF16 vs 547.1 us / 759 GB/s; 0-ULP identical to `(2, 2)` and 0 register
-spills); smaller shapes stay on `(2, 2)` and fused gate/up on `(2, 4)`. The Exact tier never runs the new kernels
-(`tests/fast_t1_gguf.rs` and `tests/fast_t1_moe_q40_and_bucket.rs` check them against it for odd and even block counts,
-every activation dtype, batches, sliced rows, `qmv_add`, and the fused activation).
+spills). Smaller shapes use `(2, 2)` and fused gate/up uses `(2, 4)`. The `(4, 4)` plain QMV variant is
+available for direct dispatch and spill checking. `tests/fast_t1_moe_q40_and_bucket.rs` checks all 256
+packed byte values against Exact in isolated unpack cases, checks `(3, 4)` against `(2, 2)` for odd `N`
+and odd block count in F32, F16 and BF16, and checks fused `qmv_add` against the unfused Fast sequence.
+`tests/fast_t1_gguf.rs` covers the original Fast Q4_0 paths.
 
 ## NVFP4, Q1_0, Q2_0 and PTQ1_0 (planar, no interleaving yet)
 

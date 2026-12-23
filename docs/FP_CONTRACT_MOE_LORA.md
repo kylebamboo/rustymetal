@@ -40,7 +40,7 @@ For `y = gather_matmul(x, idx, W)` with `x` `[T, slots, K]`, `idx` `U32 [T, slot
   *definition*. When the tiling fits (`ceil(M / BM) + E + 1 <= 65535` work items, with
   `BM = MatmulParams::SMALL_TILE_M` if `M <= E * GATHER_SMALL_ROWS_PER_EXPERT`, else `TILE_M`, and
   `E`, `N`, `K` within `u32`), the VJP instead emits one `Prim::GatherMatmulDw { e }` node: on the
-  GPU a `moe_bucket` pass groups the rows by expert in ascending row order, then one
+  GPU the [shared bucketing pass](fp-contract/moe.md#gpu-bucketing) groups rows by expert in ascending row order, then one
   `gather_matmul_dw_{dt}` dispatch over `(ceil(K / 64), ceil(N / 64), E)` threadgroups accumulates
   each expert's rows in f32 and rounds once to `dt`; the CPU evaluates the same definition. It is
   bit-identical to the chunked graph (test `chunked_dw_is_bit_identical_to_unchunked_across_dtypes_and_streams`
