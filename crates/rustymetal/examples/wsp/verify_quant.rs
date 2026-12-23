@@ -273,6 +273,7 @@ pub fn run(args: &VerifyQuantArgs) -> Result<()> {
 
     let summary = summarize_column_audits_t0(&audits)?;
     let unweighted_passed = summary.median_snr_delta_db >= 15.0
+        && summary.p05_snr_delta_db >= 10.0
         && !summary.outlier_flagged
         && summary.median_delta_cosine >= 0.97;
 

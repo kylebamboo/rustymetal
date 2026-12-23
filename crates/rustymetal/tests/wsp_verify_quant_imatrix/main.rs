@@ -10,6 +10,7 @@
 
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;
+mod contract_fixes;
 mod t0_ordering_and_gate;
 
 use rustymetal::gguf::{ArrayValue, GgmlType, Value};
@@ -89,7 +90,7 @@ pub(crate) fn independent_pooled_snr_t0(terms: &[(f64, f64, f64)]) -> f64 {
     power_ratio_to_db_t0(num, den)
 }
 
-fn write_q8_gguf(path: &Path, name: &str, dims: Vec<usize>, vals: &[f32]) {
+pub(crate) fn write_q8_gguf(path: &Path, name: &str, dims: Vec<usize>, vals: &[f32]) {
     let d_ff = dims[0];
     let qbytes = gguf_encode(GgmlType::Q8_0, vals, d_ff, 1, None).unwrap();
     let md = vec![("general.architecture".into(), Value::String("qwen3".into()))];
@@ -111,7 +112,7 @@ pub(crate) fn write_legacy_imatrix(path: &Path, entries: &[(&str, i32, &[f32])])
     std::fs::write(path, b).unwrap();
 }
 
-fn write_raw_gguf_imatrix(path: &Path, name: &str, cols: usize, mats: usize, sum2: &[f32], counts: &[f32]) {
+pub(crate) fn write_raw_gguf_imatrix(path: &Path, name: &str, cols: usize, mats: usize, sum2: &[f32], counts: &[f32]) {
     let md = vec![
         ("general.type".into(), Value::String("imatrix".into())),
         ("imatrix.datasets".into(), Value::Array(ArrayValue::String(vec!["calib.txt".into()]))),

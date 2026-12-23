@@ -598,7 +598,10 @@ impl Gguf {
         let &i = self.by_name.get(name).ok_or_else(|| Error::InvalidArgument(format!("no tensor named {name:?}")))?;
         let t = &self.header.tensors[i];
         let (path, data_start) = &self.shard_files[self.tensor_shard[i]];
-        Ok((t, path.as_path(), data_start + t.offset))
+        let abs = data_start
+            .checked_add(t.offset)
+            .ok_or_else(|| Error::Format("gguf data_base offset overflow".into()))?;
+        Ok((t, path.as_path(), abs))
     }
 
     /// An F32, F16 or BF16 tensor as an array of its row-major [`TensorInfo::shape`]: a view

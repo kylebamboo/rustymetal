@@ -62,6 +62,9 @@ pub fn is_gemma4_rmsnorm_weight(safetensor_key: &str) -> bool {
 
 /// T0 `f64` decibel conversion `10 * log10(sig_sq / max(err_sq, 1e-30))` via owned `ln_f64`.
 pub fn power_ratio_to_db_t0(sig_sq: f64, err_sq: f64) -> f64 {
+    if err_sq.is_nan() {
+        return f64::NAN;
+    }
     let denom = if err_sq > 1e-30 { err_sq } else { 1e-30 };
     10.0_f64 * (ln_f64(sig_sq / denom) / core::f64::consts::LN_10)
 }
@@ -182,6 +185,11 @@ impl ActEditSnrAccum {
             self.den += 0.0;
             return Ok(());
         }
+        if !true_delta_sq.is_finite() || !delta_err_sq.is_finite() {
+            return Err(Error::InvalidArgument(
+                "verify-quant: activation-weighted SNR received non-finite column power".into(),
+            ));
+        }
         self.weight_sum += h;
         self.num += h * true_delta_sq;
         self.den += h * delta_err_sq;
@@ -194,6 +202,11 @@ impl ActEditSnrAccum {
             return Err(Error::InvalidArgument(
                 "verify-quant: activation-weighted SNR has zero weight on every edited column"
                     .into(),
+            ));
+        }
+        if !self.num.is_finite() || !self.den.is_finite() {
+            return Err(Error::InvalidArgument(
+                "verify-quant: non-finite activation-weighted SNR".into(),
             ));
         }
         let snr = power_ratio_to_db_t0(self.num, self.den);
@@ -302,11 +315,31 @@ fn sorted_percentile_linear(sorted: &[f64], p: f64) -> f64 {
     let lo = pos as usize;
     let hi = (lo + 1).min(n - 1);
     let frac = pos - (lo as f64);
-    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+    let a = sorted[lo];
+    if lo == hi || frac == 0.0 {
+        return a;
+    }
+    let b = sorted[hi];
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a.is_infinite() || b.is_infinite() {
+        return if a == b {
+            a
+        } else if a.is_infinite() && b.is_infinite() {
+            f64::NAN
+        } else if a.is_infinite() {
+            a
+        } else {
+            b
+        };
+    }
+    a + frac * (b - a)
 }
 
 /// Summarize per-column [`ColumnQuantAudit`] results in T0 `f64`, sorting ascending via `total_cmp`
-/// and flagging intra-block outlier collisions when `p05_snr_delta_db < 10.0`.
+/// and flagging intra-block outlier collisions whenever `!(p05_snr_delta_db >= 10.0)` (including
+/// unordered `NaN`).
 pub fn summarize_column_audits_t0(audits: &[ColumnQuantAudit]) -> Result<QuantAuditSummary> {
     if audits.is_empty() {
         return Err(Error::InvalidArgument(
@@ -325,7 +358,7 @@ pub fn summarize_column_audits_t0(audits: &[ColumnQuantAudit]) -> Result<QuantAu
         p05_snr_delta_db: p05,
         min_delta_cosine: cosines[0],
         median_delta_cosine: sorted_median(&cosines),
-        outlier_flagged: p05 < 10.0_f64,
+        outlier_flagged: p05.is_nan() || p05 < 10.0_f64,
     })
 }
 
@@ -458,12 +491,16 @@ pub fn read_gguf_column_streaming(
     expert: usize,
     col: usize,
 ) -> Result<Vec<f64>> {
-    let info = gguf.info(tensor_name).ok_or_else(|| {
-        Error::InvalidArgument(format!(
-            "tensor {tensor_name:?} not found in {}",
-            gguf_path.display()
-        ))
-    })?;
+    let (info, shard_path, data_base) = match gguf.tensor_file_offset(tensor_name) {
+        Ok(v) => v,
+        Err(Error::InvalidArgument(_)) => {
+            return Err(Error::InvalidArgument(format!(
+                "tensor {tensor_name:?} not found in {}",
+                gguf_path.display()
+            )));
+        }
+        Err(e) => return Err(e),
+    };
     if info.dims.len() != 2 && info.dims.len() != 3 {
         return Err(Error::Format(format!(
             "tensor {tensor_name:?} expected 2D/3D dims, got {:?}",
@@ -482,13 +519,8 @@ pub fn read_gguf_column_streaming(
         )));
     }
 
-    let io_err = |e: std::io::Error| Error::Io(format!("{}: {e}", gguf_path.display()));
-    let mut file = std::fs::File::open(gguf_path).map_err(io_err)?;
-    let data_base = gguf
-        .header()
-        .data_start
-        .checked_add(info.offset)
-        .ok_or_else(|| Error::Format("gguf data_base offset overflow".into()))?;
+    let io_err = |e: std::io::Error| Error::Io(format!("{}: {e}", shard_path.display()));
+    let mut file = std::fs::File::open(shard_path).map_err(io_err)?;
 
     if let Some(dt) = info.ty.dtype() {
         let esz = dt.size();

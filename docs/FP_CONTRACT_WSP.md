@@ -939,20 +939,18 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `f64::from(dt.load(raw))`. The same scalar read applies to float tensors in the base and edited
   exports. Quantised export tensors use one block per row at byte offset
   `data_base + expert * nb[2] + row * nb[1] + blk_idx * nb[0]`, followed by
-  `reference::gguf::repack` and `dequant_f32`. Use single-file GGUFs for all four GGUF inputs.
-  **Known implementation gap (`wsp-verify-quant-contract-fixes`).** For a split input, the
-  scalar and block readers add a sibling tensor's shard-local offset to the primary file's
-  `data_start` and read from the primary file. The offset may land on valid bytes from another
-  tensor, producing plausible JSON and potentially a false pass.
+  `reference::gguf::repack` and `dequant_f32`. Both single-file and split GGUF inputs are
+  supported for all four GGUF inputs: the scalar and block readers resolve each tensor's owning
+  shard file and absolute byte offset (`shard_data_start + info.offset`) via
+  `Gguf::tensor_file_offset`.
 - **T0 `f64` activation-weighted pooled Edit-Delta SNR (`act_edit_snr_db`, `--imatrix` / `--min-act-snr-db`):**
   All arithmetic uses plain IEEE-754 `f64` (`+ - * /`, owned `reference::rope::ln_f64`, zero FMA)
   and **never** reuses `Imatrix::quant_weights()`'s `f32` `1.0` zero-count sentinel:
   1. Per-column weight `h` for edited `(gguf_name, expert = m, col = j)` with tensor input width `K`:
-     - The raw GGUF F32 count must be finite and its half-away-from-zero rounded integer must be
-       positive. Compute `h = f64::from(in_sum2[m * K + j]) / (counts[m] as f64)`.
-       **Known malformed-input gap (`wsp-verify-quant-contract-fixes`).** The loader applies
-       `v.round() as i64` before validation. A raw `+Inf` saturates to `i64::MAX` and passes
-       the verifier's decoded count check.
+     - The raw GGUF F32 count must be finite (`Imatrix::from_gguf` rejects `+Inf`, `-Inf`, and
+       `NaN` before rounding/casting, reporting the offending tensor name and index) and its
+       half-away-from-zero rounded integer must be positive. Compute
+       `h = f64::from(in_sum2[m * K + j]) / (counts[m] as f64)`.
      - The legacy `.dat` integer `ncall` must be positive. Compute
        `h = f64::from(stored[m * K + j]) / (ncall as f64)`.
      - `K` is the first dimension of the base export tensor. The GGUF imatrix width must equal
@@ -968,20 +966,18 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
        `weight_sum += h`, `num += h * sig`, then `den += h * err`.
   3. Refuse `weight_sum == 0.0` (every selected column has `h == 0.0`).
   4. Require finite pooled `num` and `den` before applying the denominator floor.
-     Set `denom = den` if `den > 1e-30` and `denom = 1e-30` otherwise.
+     Set `denom = den` if `den > 1e-30` and `denom = 1e-30` otherwise (returning `NaN` if `err_sq`
+     is `NaN` in `power_ratio_to_db_t0`).
      Compute `act_edit_snr_db = 10.0 * (ln_f64(num / denom) / LN_10)`.
      A non-finite result returns `Error::InvalidArgument`.
-     **Known malformed-input gap (`wsp-verify-quant-contract-fixes`).** The accumulator accepts
-     non-finite powers on positive-weight columns and checks finiteness only after conversion to
-     dB. A NaN pooled error sum selects `1e-30` via the denominator conditional. A finite positive
-     signal sum can then yield a finite, inflated SNR.
   5. **Gate and JSON.** Passing the unweighted gate requires `median_snr_delta_db >= 15.0 &&
-     p05_snr_delta_db >= 10.0 && median_delta_cosine >= 0.97`. The p05 uses linear interpolation
-     in `total_cmp` order. With `--imatrix`, `passed` also requires
+     p05_snr_delta_db >= 10.0 && median_delta_cosine >= 0.97`, with
+     `outlier_flagged = !(p05_snr_delta_db >= 10.0)` so `< 10.0` or unordered (`NaN`) `p05` values
+     are flagged and fail the gate. The `p05` percentile uses linear interpolation in `total_cmp`
+     order, returning exact ranks (`lo == hi` or `frac == 0.0`) directly and handling infinite
+     endpoints (`(-Inf, -Inf) -> -Inf`, `(-Inf, finite) -> -Inf`, `(+Inf, +Inf) -> +Inf`,
+     `(finite, +Inf) -> +Inf`, `(-Inf, +Inf) -> NaN`) before finite interpolation
+     `a + frac * (b - a)`. With `--imatrix`, `passed` also requires
      `act_edit_snr_db >= min_act_snr_db`. The threshold defaults to `18.0` dB and equality passes
      this check. Without `--imatrix`, the activation-weighted fields are `null` and only the
      unweighted gate applies.
-     **Known implementation gap (`wsp-verify-quant-contract-fixes`).** Interpolation from a
-     negative-infinite SNR endpoint can produce NaN. The implementation checks
-     `!outlier_flagged`, where `outlier_flagged = p05_snr_delta_db < 10.0`. On NaN the flag
-     is false and p05 serializes as `null`, so the report can still show `passed: true`.
