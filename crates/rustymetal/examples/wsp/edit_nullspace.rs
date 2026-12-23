@@ -604,7 +604,7 @@ usage:
   rustymetal wsp probe-depth --model <dir|.gguf> --spans <jsonl> [--layers <spec>] [--wsp-patch <p>] [--igd-warn 0.5] [--out <p>] [--cpu]
   rustymetal wsp implant --model <dir|.gguf> --axioms <jsonl> --load-cov <path.cov> [--session-state <p>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
   rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json> --out <dir|file.gguf> [options]
-  rustymetal wsp verify-quant --base-bf16 <dir> --edited-bf16 <dir> --edits <edits.json> --base-gguf <file> --edited-gguf <file>
+  rustymetal wsp verify-quant (--base-bf16 <dir> | --base-float-gguf <file.gguf>) (--edited-bf16 <dir> | --edited-float-gguf <file.gguf>) --edits <edits.json> --base-gguf <file> --edited-gguf <file> [--imatrix <path>] [--min-act-snr-db 18.0]
 
 auto-deloop options:
   --model <dir|file.gguf>  Float safetensors directory or mixed-float .gguf file (required)
@@ -663,11 +663,15 @@ apply-edits options:
   --cpu                        Run on CPU reference stream instead of Metal GPU
 
 verify-quant options:
-  --base-bf16 <dir>        Base BF16/F16/F32 safetensors checkpoint directory (required)
-  --edited-bf16 <dir>      Edited BF16/F16/F32 safetensors checkpoint directory (required)
-  --edits <edits.json>     Session edits.json report with targets + col_indices (required)
-  --base-gguf <file>       Base quantised .gguf file (required)
-  --edited-gguf <file>     Edited quantised .gguf file (required)";
+  --base-bf16 <dir>               Base BF16/F16/F32 safetensors checkpoint directory (mutually exclusive with --base-float-gguf)
+  --base-float-gguf <file.gguf>   Base float (F32/F16/BF16) reference .gguf file
+  --edited-bf16 <dir>             Edited BF16/F16/F32 safetensors checkpoint directory (mutually exclusive with --edited-float-gguf)
+  --edited-float-gguf <file.gguf> Edited float (F32/F16/BF16) reference .gguf file
+  --edits <edits.json>            Session edits.json report with targets + col_indices (required)
+  --base-gguf <file>              Base quantised .gguf file (required)
+  --edited-gguf <file>            Edited quantised .gguf file (required)
+  --imatrix <path>                Optional GGUF or legacy .dat importance matrix for T0 f64 act_edit_snr_db
+  --min-act-snr-db <f>            Min pooled activation-weighted Edit-Delta SNR in dB (default: 18.0; requires --imatrix)";
 
 /// Map Path 1 CLI argument/unsupported refusals (`wsp-unlearn:`, `wsp-implant:`, `wsp-probe:`,
 /// `wsp-ple:`) to exit code 2 while preserving exit code 1 for `Format` / `Internal` / `Io`.

@@ -116,8 +116,10 @@ pub use ops::{
 };
 pub use session::{AppliedEdit, DEFAULT_COLLINEARITY_FLOOR, TensorTarget, WeightEditSession};
 pub use verify_quant::{
-    ColumnQuantAudit, Gemma4Variant, QuantAuditSummary, dequantize_gguf_column_3d_t0,
-    gemma4_model_turn_prefix, ggml_to_ref_format, gguf_row_strides, is_gemma4_rmsnorm_weight,
-    power_ratio_to_db_t0, read_gguf_column_streaming, read_safetensors_column_streaming,
-    should_mmap_gemma4_text_tensor, summarize_column_audits_t0, verify_column_edit_snr_t0,
+    ActEditSnrAccum, ColumnQuantAudit, ColumnQuantPowerAudit, DEFAULT_MIN_ACT_SNR_DB,
+    Gemma4Variant, QuantAuditSummary, dequantize_gguf_column_3d_t0, gemma4_model_turn_prefix,
+    ggml_to_ref_format, gguf_row_strides, imatrix_column_weight_t0, is_gemma4_rmsnorm_weight,
+    power_ratio_to_db_t0, read_float_gguf_column_streaming, read_gguf_column_streaming,
+    read_safetensors_column_streaming, should_mmap_gemma4_text_tensor, summarize_column_audits_t0,
+    verify_column_edit_snr_t0, verify_column_edit_snr_with_power_t0,
 };

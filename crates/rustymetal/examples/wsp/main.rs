@@ -104,12 +104,20 @@ pub struct ApplyEditsArgs {
     pub device: Device,
 }
 
+#[derive(Clone, Debug)]
+pub enum VerifyQuantRef {
+    SafetensorsDir(PathBuf),
+    FloatGguf(PathBuf),
+}
+
 pub struct VerifyQuantArgs {
-    pub base_bf16: PathBuf,
-    pub edited_bf16: PathBuf,
+    pub base_ref: VerifyQuantRef,
+    pub edited_ref: VerifyQuantRef,
     pub edits: PathBuf,
     pub base_gguf: PathBuf,
     pub edited_gguf: PathBuf,
+    pub imatrix: Option<PathBuf>,
+    pub min_act_snr_db: Option<f64>,
 }
 
 pub(crate) fn die_usage(msg: &str) -> ! {
@@ -634,37 +642,6 @@ fn parse_apply_edits(args: &[String]) -> ApplyEditsArgs {
     ApplyEditsArgs { model, edits, out, copy_shards, low_mem, device }
 }
 
-fn parse_verify_quant(args: &[String]) -> VerifyQuantArgs {
-    let mut base_bf16: Option<PathBuf> = None;
-    let mut edited_bf16: Option<PathBuf> = None;
-    let mut edits: Option<PathBuf> = None;
-    let mut base_gguf: Option<PathBuf> = None;
-    let mut edited_gguf: Option<PathBuf> = None;
-
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                println!("{HELP}");
-                std::process::exit(0);
-            }
-            "--base-bf16" => base_bf16 = Some(PathBuf::from(next_val(&mut it, "--base-bf16"))),
-            "--edited-bf16" => edited_bf16 = Some(PathBuf::from(next_val(&mut it, "--edited-bf16"))),
-            "--edits" => edits = Some(PathBuf::from(next_val(&mut it, "--edits"))),
-            "--base-gguf" => base_gguf = Some(PathBuf::from(next_val(&mut it, "--base-gguf"))),
-            "--edited-gguf" => edited_gguf = Some(PathBuf::from(next_val(&mut it, "--edited-gguf"))),
-            other => die_usage(&format!("unknown option {other:?}")),
-        }
-    }
-    VerifyQuantArgs {
-        base_bf16: base_bf16.unwrap_or_else(|| die_usage("--base-bf16 is required")),
-        edited_bf16: edited_bf16.unwrap_or_else(|| die_usage("--edited-bf16 is required")),
-        edits: edits.unwrap_or_else(|| die_usage("--edits is required")),
-        base_gguf: base_gguf.unwrap_or_else(|| die_usage("--base-gguf is required")),
-        edited_gguf: edited_gguf.unwrap_or_else(|| die_usage("--edited-gguf is required")),
-    }
-}
-
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     let Some(sub) = args.first() else {
         die_usage("missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, apply-edits, or verify-quant)");
@@ -703,7 +680,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             apply_edits::run(&parsed)
         }
         "verify-quant" => {
-            let parsed = parse_verify_quant(&args[1..]);
+            let parsed = verify_quant::parse(&args[1..]);
             verify_quant::run(&parsed)
         }
         other => die_usage(&format!("unknown wsp subcommand {other:?}")),

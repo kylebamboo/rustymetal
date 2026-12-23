@@ -167,18 +167,28 @@ owning shard's JSON header, zero `Weights::open_dir`, zero mmap).
 
 ## 4. CLI `rustymetal wsp verify-quant`
 
-Streaming Edit-Delta SNR (`SNR_delta`) & delta-cosine verifier for post-edit GGUF exports (zero full-tensor or 1 GB 3D expert copy):
+Streaming Edit-Delta SNR (`SNR_delta`), delta-cosine, and optional imatrix activation-weighted pooled SNR verifier for post-edit GGUF exports (zero full-tensor or 1 GB 3D expert copy):
 
 ```bash
 rustymetal wsp verify-quant \
-  --base-bf16 <base-safetensors-dir> \
-  --edited-bf16 <edited-safetensors-dir> \
+  (--base-bf16 <base-safetensors-dir> | --base-float-gguf <base-float.gguf>) \
+  (--edited-bf16 <edited-safetensors-dir> | --edited-float-gguf <edited-float.gguf>) \
   --edits <edits.json> \
   --base-gguf <base.gguf> \
-  --edited-gguf <edited.gguf>
+  --edited-gguf <edited.gguf> \
+  [--imatrix <path>] [--min-act-snr-db 18.0]
 ```
 
-Reads only `unique_edited` columns from safetensors and single quantised blocks from GGUF via unified 3D byte-stride offset `expert * nb[2] + row * nb[1] + blk_idx * nb[0]` using `reference::gguf::{repack, dequant_f32}` and T0 `f64` `10 * ln_f64(ratio) / LN_10`. Prints JSON with `column_count`, `min_snr_delta_db`, `median_snr_delta_db` (target `>= 15 dB`), `p05_snr_delta_db` (`outlier_flagged` if `< 10 dB`), `min_delta_cosine`, `median_delta_cosine` (target `>= 0.97`), and `passed`.
+| Flag | Default | Validation / Behavior |
+|---|---|---|
+| `--base-bf16 <dir>` / `--base-float-gguf <file.gguf>` | one required | Base unquantised float reference: safetensors directory (`F32`/`F16`/`BF16`, including Inkling 2 `model.llm.layers.{L}.attn.wo_ud.weight` and `mlp.experts.w2_weight`) or float `.gguf` (`F32`/`F16`/`BF16` only; non-float tensor types refused). Mutually exclusive (`exit(2)`); passing a `.gguf` to `--base-bf16` is refused (`exit(2)`). |
+| `--edited-bf16 <dir>` / `--edited-float-gguf <file.gguf>` | one required | Edited unquantised float reference; same mutual-exclusion, `.gguf` refusal, and float-only GGUF rules as base. |
+| `--edits <edits.json>` | required | Session `edits.json` report carrying `targets` (or `session.targets`) with `gguf_tensor_name`, `layer`, optional `expert`, and `col_indices`. |
+| `--base-gguf <file>` / `--edited-gguf <file>` | required | Base and edited quantised `.gguf` files to compare column-by-column against the float references. |
+| `--imatrix <path>` | none | Optional GGUF or legacy `.dat` importance matrix (`Imatrix::open`) enabling T0 `f64` pooled activation-weighted Edit-Delta SNR (`act_edit_snr_db`, [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §12.5). Refuses missing entries, out-of-bounds `(expert, col)`, non-positive counts, negative/non-finite weights, all-zero edited-column weights, and non-finite SNR. |
+| `--min-act-snr-db <f64>` | `18.0` when `--imatrix` set | Finite `>= 0.0` threshold for `act_edit_snr_db` (`!(act_edit_snr_db < min_act_snr_db)`; exact `18.0` passes). Refused without `--imatrix` (`exit(2)`). |
+
+Reads only `unique_edited` columns from safetensors or float GGUFs and single quantised blocks from quantised GGUFs via unified 3D byte-stride offset `expert * nb[2] + row * nb[1] + blk_idx * nb[0]` using `reference::gguf::{repack, dequant_f32}` and T0 `f64` `10 * ln_f64(ratio) / LN_10` in ascending `(gguf_name, expert, col)` order. Prints JSON with `column_count`, `min_snr_delta_db`, `median_snr_delta_db` (target `>= 15 dB`), `p05_snr_delta_db` (`outlier_flagged` if `< 10 dB`), `min_delta_cosine`, `median_delta_cosine` (target `>= 0.97`), `outlier_flagged`, `act_edit_snr_db` (`null` without `--imatrix`), `min_act_snr_db` (`null` without `--imatrix`), and `passed`.
 
 ## 5. C11 ABI & Python `WeightEditSession` (`crates/capi`)
 
