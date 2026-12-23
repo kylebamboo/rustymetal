@@ -12,8 +12,11 @@
 //!
 //! Tests here touch process-wide knobs (query chunk rows) and counters, so they run one at a time.
 
+
+pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[path = "../support/moe_synth.rs"]
 pub(crate) mod moe_synth;
+pub(crate) use moe_synth::tmp_path;
 
 use moe_synth::TmpPath;
 use reference::dtype::Dtype;
@@ -58,6 +61,7 @@ fn tricky_rows(r: &mut Rng, rows: usize, d: usize, dt: Dtype) -> Vec<f32> {
 
 #[test]
 fn kv_quantize_and_dequantize_match_the_reference() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let mut r = Rng::new(1);
     for dt in DTS {
@@ -203,6 +207,7 @@ pub(crate) fn check_case(c: &Case, p0: usize, tq: usize, r: &mut Rng, what: &str
 
 #[test]
 fn kv_attention_equals_the_visible_set_oracle_at_every_boundary() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let mut r = Rng::new(2);
     let base = Case { h: 4, hkv: 2, d: 64, s: 0, w: 0, ring: 0, quant: None, dt: Dtype::BF16 };
@@ -246,6 +251,7 @@ fn kv_attention_equals_the_visible_set_oracle_at_every_boundary() {
 
 #[test]
 fn kv_attention_split_dispatches_are_bit_identical() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let mut r = Rng::new(3);
     let c = Case { h: 4, hkv: 2, d: 64, s: 2, w: 9, ring: 17, quant: Some(KvQuant::Q8), dt: Dtype::BF16 };
@@ -263,6 +269,7 @@ fn kv_attention_split_dispatches_are_bit_identical() {
 /// extra +0 step would make it +0), and an inf value at a key some rows do not see (0 x inf).
 #[test]
 fn multi_row_schedule_equals_per_row_attention_including_zero_and_nan_fixes() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let mut r = Rng::new(6);
     for dt in [Dtype::BF16, Dtype::F32] {
@@ -323,6 +330,7 @@ fn multi_row_schedule_equals_per_row_attention_including_zero_and_nan_fixes() {
 /// window ring is filled by the KV-quantise-free dense path, so keys are identical.
 #[test]
 fn window_cache_equals_full_cache_with_window_mask() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let mut r = Rng::new(4);
     for dt in DTS {
@@ -358,6 +366,7 @@ fn window_cache_equals_full_cache_with_window_mask() {
 /// the packed store == KV attention over the dense dequantised store == `attention` (decode row).
 #[test]
 fn quantised_attention_is_attention_over_the_dequantised_copy() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _g = serial();
     let mut r = Rng::new(5);
     for dt in DTS {
@@ -390,3 +399,7 @@ fn quantised_attention_is_attention_over_the_dequantised_copy() {
 }
 
 mod models;
+
+mod paged_batch_decode;
+mod shrink;
+mod turn_rewind_ring;

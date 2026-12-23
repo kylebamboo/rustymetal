@@ -14,7 +14,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "../support/tmp_path.rs"]
-mod tmp_path;
+pub(crate) mod tmp_path;
 use tmp_path::TmpPath;
 
 mod fixture;
@@ -400,3 +400,5 @@ fn explicit_lifecycle_memory_budget_and_lru_eviction() {
     handle.shutdown();
     join_router(jh);
 }
+
+mod router_config;

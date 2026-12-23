@@ -116,7 +116,7 @@ pub fn build(kvs: &[(&str, Md)], tensors: &[T], align: usize) -> Vec<u8> {
 }
 
 #[path = "tmp_path.rs"]
-mod tmp_path;
+pub mod tmp_path;
 pub use tmp_path::TmpPath;
 
 /// A scratch file path, deleted when the guard drops.

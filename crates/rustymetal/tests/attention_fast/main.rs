@@ -1,0 +1,13 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Consolidated Flash / MLA / SWA / TQ4 attention & RoPE-scaling suite.
+
+#[path = "../support/tmp_path.rs"]
+pub(crate) mod tmp_path;
+
+mod flash_attention;
+mod flash_kv;
+mod mistral_swa;
+mod mla_attention;
+mod mla_decode_splitk;
+mod rope_scaling;
+mod tq4_kv_s3;
