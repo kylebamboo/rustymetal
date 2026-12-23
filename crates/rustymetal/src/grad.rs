@@ -27,6 +27,9 @@ use std::collections::{HashMap, HashSet};
 type Id = *const crate::array::Node;
 type CustomRule = Box<dyn Fn(&Array, &HashSet<Id>) -> Result<Vec<Option<Array>>>>;
 
+/// Maximum temporary `[g.size(), n]` scatter scratch in `Prim::GatherLast` VJP (512 MiB).
+const GATHER_LAST_VJP_MAX_BYTES: usize = 512 * 1024 * 1024;
+
 struct CustomVjp {
     inputs: Vec<Array>,
     rule: CustomRule,
@@ -364,13 +367,38 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
             return Err(Error::Unsupported(format!("gradient of {prim:?} is not implemented")));
         }
         Prim::GatherLast => {
-            // each slot's gradient placed at its index, then summed over the slots with the
-            // fixed tree (duplicates accumulate; out-of-range indices place nothing)
-            let (x, idx) = (&inputs[0], &inputs[1]);
-            let (n, m) = (x.shape()[x.ndim() - 1], idx.shape()[idx.ndim() - 1]);
-            let placed = Array::try_scatter_along_last(&g.try_reshape(&[g.size()])?, &idx.try_reshape(&[idx.size()])?, n)?;
-            let gx = placed.try_reshape(&[&idx.shape()[..idx.ndim() - 1], &[m, n]].concat())?.try_sum_axes(&[-2], false)?;
-            vec![Some(gx), None]
+            if !active.contains(&inputs[0].ptr_id()) {
+                vec![None, None]
+            } else {
+                // each slot's gradient placed at its index, then summed over the slots with the
+                // fixed tree (duplicates accumulate; out-of-range indices place nothing)
+                let (x, idx) = (&inputs[0], &inputs[1]);
+                let (n, m) = (x.shape()[x.ndim() - 1], idx.shape()[idx.ndim() - 1]);
+                let g_size = g.size();
+                if g_size == 0 || n == 0 {
+                    vec![Some(zeros(x.shape(), x.dtype(), dev)?), None]
+                } else {
+                    let elems = g_size.checked_mul(n);
+                    let bytes = elems.and_then(|e| e.checked_mul(g.dtype().size()));
+                    if elems.is_none_or(|e| e > u32::MAX as usize)
+                        || bytes.is_none_or(|b| b > GATHER_LAST_VJP_MAX_BYTES)
+                    {
+                        let bytes_u128 = (g_size as u128) * (n as u128) * (g.dtype().size() as u128);
+                        return Err(Error::Unsupported(format!(
+                            "gather_last VJP scratch [M={g_size}, N={n}] ({bytes_u128} bytes) exceeds limit {GATHER_LAST_VJP_MAX_BYTES} bytes (or 2^32-1 elements)"
+                        )));
+                    }
+                    let placed = Array::try_scatter_along_last(
+                        &g.try_reshape(&[g_size])?,
+                        &idx.try_reshape(&[idx.size()])?,
+                        n,
+                    )?;
+                    let gx = placed
+                        .try_reshape(&[&idx.shape()[..idx.ndim() - 1], &[m, n]].concat())?
+                        .try_sum_axes(&[-2], false)?;
+                    vec![Some(gx), None]
+                }
+            }
         }
         Prim::GatherMatmul if node.dtype() != inputs[0].dtype() => {
             return Err(Error::Unsupported("gradient of mixed-output gather_matmul_f32 (--f32-residual is inference only)".into()));
@@ -539,12 +567,24 @@ fn rule(prim: Prim, node: &Array, inputs: &[Array], g: &Array, active: &HashSet<
             return Err(Error::Unsupported("gradient of relative-sink attention over a 16-bit KV store (an f32 model's default cache, docs/FP_CONTRACT_KV_DTYPE.md): train with hidden_states (no cache) or a cache with store_dtype Some(F32)".into()));
         }
         Prim::RelSinkAttention { tk, offset, window, extent } => {
-            let (_, gs) = vjp(
-                |p| Ok(vec![crate::inkling2::unfused_rel_sink_attention(&p[0], &p[1], &p[2], &p[3], tk as usize, offset, window, extent)?]),
-                &inputs[..4],
-                std::slice::from_ref(g),
-            )?;
-            gs.into_iter().map(Some).collect()
+            let need = [
+                active.contains(&inputs[0].ptr_id()),
+                active.contains(&inputs[1].ptr_id()),
+                active.contains(&inputs[2].ptr_id()),
+                active.contains(&inputs[3].ptr_id()),
+            ];
+            crate::inkling2::rel_sink_attention_vjp(
+                &inputs[0],
+                &inputs[1],
+                &inputs[2],
+                &inputs[3],
+                g,
+                tk as usize,
+                offset,
+                window,
+                extent,
+                need,
+            )?
         }
         Prim::SwiGlu => swiglu_vjp(&inputs[0], &inputs[1], g)?,
     })

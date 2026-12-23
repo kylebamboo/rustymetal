@@ -1,16 +1,17 @@
-# FP Contract — Activation Checkpointing, Chunked Attention VJP, GeGLU VJP, Sequential DPO
+# FP Contract — Activation Checkpointing, Chunked Attention / RelSink VJP, GeGLU VJP, Sequential DPO
 
 Companion to [FP_CONTRACT.md](FP_CONTRACT.md) ("Autodiff", "LoRA"),
 [FP_CONTRACT_CHUNKED_LOSS.md](FP_CONTRACT_CHUNKED_LOSS.md), [FP_CONTRACT_DPO.md](FP_CONTRACT_DPO.md),
-and [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md).
+[FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md), and [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md).
 
-This file pins four reverse-mode schedules that bound training peak memory without adding any new
+This file pins five reverse-mode schedules that bound training peak memory without adding any new
 elementwise arithmetic:
 
 1. Per-`N`-layer activation checkpointing (`LlamaModel::checkpoint_every`).
 2. Query-row chunked exact `Prim::Attention` VJP (`ATTN_BWD_CHUNK_ROWS = 256`).
 3. Explicit `geglu` custom VJP (`gemma4::geglu`).
 4. Sequential DPO pair backward (`dpo::loss::pair_nll_sums`).
+5. Query-row chunked exact `Prim::RelSinkAttention` VJP (`VJP_Q_TILE = 128`).
 
 It also records the pinned numerical expectation for gradient accumulation (`4x1` vs `1x4`,
 Addendum #6).
@@ -247,3 +248,69 @@ count. `4x1` here is four `accumulate` calls of one sequence (or one micro-batch
 - An explicit `--checkpoint-every N` (including `0`) always wins over the `--grad-checkpoint` /
   `--low-mem` default. Resolution order: `explicit(N)` if seen, else `1` if
   `--grad-checkpoint || --low-mem`, else `0`.
+
+## 7. Query-Row Chunked `Prim::RelSinkAttention` VJP
+
+`grad::rule` for `Prim::RelSinkAttention { tk, offset, window, extent }` delegates to
+`inkling2::rel_sink_attention_vjp` (`crates/rustymetal/src/inkling2/rel_attn_vjp.rs`) with
+`VJP_Q_TILE = 128` (matching `unfused_rel_sink_attention`). The forward primitive (`rel_sink_attention.metal`
+↔ `reference::inkling2::rel_sink_attention_row`, callers `inkling2/forward.rs`, `gpt_oss.rs`) is
+unchanged. The VJP is 100% pure-lazy (`crate::eval()` and `alloc::clear_cache()` are never called
+inside `grad::rule()`) and gated on `active` (`inputs[0..4]`: inactive inputs return `None`, skipping
+`d_rel_table` when `!need_rt` and `dK`/`dV` when `!need_k && !need_v`; all-inactive returns
+`[None; 4]`).
+
+**Tile schedule and lazy mask.** For each query tile `t in (0..num_tiles).rev()` (`q0 = t * 128`,
+`sq = min(128, tq - q0)`):
+- `pq_first = offset + q0`, `pq_last = offset + q0 + sq - 1`,
+- `w0 = (pq_first + 1).saturating_sub(window) & !255` when `window > 0` else `0` (256-aligned so
+  `1 + (pk - w0) == 1 + pk (mod 256)` on the reduction tree),
+- `k_end = min(pq_last + 1, tk)`, `sub_tk = k_end - w0`.
+- When `tq == 0` or `b == 0`, each active input receives exact `+0.0` of its own shape and dtype.
+- An empty tile (`tk == 0 || w0 >= k_end`) emits `+0.0` for `dQ_t` (`dt`) and `d_rt_t` (`F32`) and
+  contributes nothing to `dK`/`dV`.
+- For each non-empty tile, the `[1, 1, 1, sq, sub_tk]` `F32` visibility mask (`0.0` where visible,
+  `-inf` otherwise) is built lazily from chunk-local relative offsets `(offset + q0 - w0) + qi - l`
+  (exact in `F32` below `2^24`; zero eager host `[sq, sub_tk]` mask buffer).
+
+**`rel_b` primal and zero-new-MSL `d_rel_table`.**
+1. `rel_b = rt_sub.try_gather_last(&b_arr)?.try_reshape(&[b, hkv, gq, sq, sub_tk])?` is computed
+   outside the inner `grad::vjp` and passed as a primal alongside `[q_c, k_c, v_c, rel_b, m_arr, sink_scalar]`,
+   so `Prim::GatherLast` VJP is never invoked for relative-bias attention.
+2. When `need_rt`, `d_rt_t` (`[b, h, sq, extent + 1]`, `F32`) is built directly from `d_scores = d_rel_b.reshape([b, h, sq, sub_tk])`:
+   - Unique buckets `j in 0..extent`: `l = (offset + q0 - w0) + qi - j`;
+     `Where(0 <= l < sub_tk, gather_last(d_scores, clamp(l, 0, sub_tk - 1)), +0.0) + 0.0`.
+   - Clamped bucket `extent`: full `sub_tk`-wide
+     `Where(bucket == extent, d_scores, +0.0).sum_axes(-1, true) + 0.0` (matching the exact
+     256-lane `reference::reduce::tree` order of legacy `grad.rs`), or fast-path `zeros([b, h, sq, 1])`
+     (`+0.0`) when `window > 0 && window <= extent` or `pq_last < extent + w0`.
+   - Tiles are concatenated in ascending tile order `0..num_tiles` on axis 2.
+
+**Cotangent stitching and carry-chain co-scheduling.**
+- `dQ`: each tile emits `dq_t + 0.0` in `dt` (normalizing `-0.0 -> +0.0`), concatenated in ascending
+  tile order `0..num_tiles` on axis 2.
+- `dK` / `dV`: folded in **descending tile index** (`num_tiles - 1` down to `0`) strictly in the
+  activation dtype `dt` into full `cap = k_store.shape()[2]` buffers (`[b, hkv, cap, d]`): the
+  highest non-empty tile initializes `acc = WriteSlice(zeros([b, hkv, cap, d], dt), tile_t, 2, w0)`
+  and each lower non-empty tile accumulates `acc = acc + WriteSlice(zeros, tile_t, 2, w0)`, matching
+  `grad::backward`'s reverse-DFS accumulation order over `unfused_rel_sink_attention`.
+- Co-scheduling (`pack_c` carry chain): each non-empty tile packs one `F32` element from each active
+  tile output (`dq_t`, `drt_t`, `acc_k`, `acc_v`) into a 4–16 B `Concat` gate and threads it into
+  tile `t - 1`'s zero-sink column (`Concat([0.0_f32, gate_t]).slice(0, 0, 1)` — pure bit movement,
+  zero FP arithmetic). Under `eval/order.rs::depth_first`, every consumer of `probs_t`/`dS_t`
+  completes and frees its tile scratch before tile `t - 1` executes.
+
+**Exactness, scratch bound, and fail-closed guards.**
+- **0-ULP (`to_bits()`):** all four cotangents (`dQ`, `dK`, `dV`, `d_rel_table`) in `F32` and `BF16`
+  satisfy `rel_sink_attention_vjp(Gpu) == rel_sink_attention_vjp(Cpu) == vjp(unfused_rel_sink_attention)`,
+  with `-0.0` normalized to `+0.0` on `dQ`/`d_rel_table`. There is no fallback to the unchunked graph.
+- **Scratch bound:** at most one tile's `[b, h, 128, sub_tk]` score/softmax/`dS` and gather index
+  scratch is live at a time, plus `O(b * hkv * cap * d)` `dK`/`dV` accumulators and the final outputs.
+- **Fail-closed guards (`Result::Err`, zero fallback):**
+  - 16-bit KV store (`inputs[1].dtype() != inputs[0].dtype()`): unchanged `Error::Unsupported`.
+  - Shape/dtype/device/`cap < tk`/`extent == 0` mismatch: `Error::InvalidArgument`.
+  - Chunk shape `b * h * sq * (ext + 1)` or `b * h * sq * (sub_tk + 1) > 2^32 - 1` (or `kernels::row_len(sub_tk + 1)`): `Error::Unsupported`.
+  - Lazy-mask chunk-local position/window/extent range `>= 2^24`: `Error::Unsupported`.
+  - `Prim::GatherLast` VJP (other callers, `grad.rs`): `active`-gated on `inputs[0]`, empty-safe, and
+    refuses `[g.size(), n]` scratch exceeding `GATHER_LAST_VJP_MAX_BYTES` (`512 MiB`) or `2^32 - 1`
+    elements with `Error::Unsupported`.

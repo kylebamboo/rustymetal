@@ -235,7 +235,7 @@ Connected elementwise region codegen, epilogues/prologues, alias views, and plan
 
 ## Autodiff (`rustymetal::grad`)
 
-Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains, explicit `SwiGlu` and `exp` VJPs, and `grad_norm`: [fp-contract/fusion-autodiff.md](fp-contract/fusion-autodiff.md). Activation checkpointing, the query-row chunked attention VJP, and the explicit GeGLU VJP: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md).
+Deterministic reverse-mode `vjp` / `value_and_grad`, batch-shared weight chains, explicit `SwiGlu` and `exp` VJPs, and `grad_norm`: [fp-contract/fusion-autodiff.md](fp-contract/fusion-autodiff.md). Activation checkpointing, the query-row chunked attention and `RelSinkAttention` VJPs, and the explicit GeGLU VJP: [FP_CONTRACT_GRAD_CHECKPOINT.md](FP_CONTRACT_GRAD_CHECKPOINT.md).
 
 ## LoRA (`rustymetal::lora`)
 
@@ -331,7 +331,10 @@ Changes that deliberately alter output bits (each keeps `GPU == CPU` 0-ULP):
 - Every new arithmetic kernel gets a **non-equivalent** mutation check, one that changes the number or
   order of roundings (an `fma`, a reassociation, a reordered loop), which the GPU==CPU test must catch.
   Commuting the operands of a single IEEE `+` or `*` is bit-identical, so it is not a valid mutation (seen
-  with RoPE: swapping `a*c + b*s` to `b*s + a*c` passes, as it should; fusing to `fma` is caught).
+  with RoPE: swapping `a*c + b*s` to `b*s + a*c` passes, as it should; fusing to `fma` is caught). The
+  query-tile chunked `RelSinkAttention` VJP mutation checks (descending vs ascending `dK`/`dV` fold, `dt` vs
+  `F32` fold, `-0.0 -> +0.0` normalization, clamped bucket order, 256-lane `w0` alignment, and SWA mask) live
+  in `tests/inkling2_long_ctx.rs`.
 
 ## Running
 

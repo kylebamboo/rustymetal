@@ -4,7 +4,7 @@
 //! deduplication, and long-context relative-sink attention regression tests
 //! (`docs/FP_CONTRACT_INKLING2.md`).
 
-#[path = "support/tmp_path.rs"]
+#[path = "../support/tmp_path.rs"]
 mod tmp_path;
 use tmp_path::TmpPath;
 
@@ -454,3 +454,6 @@ fn rel_sink_attention_gpu_eq_cpu_eq_oracle_vjp_and_mutations() -> Result<()> {
     assert_eq!(bf_g, bf_c, "40-tok default BF16 KV GPU != CPU");
     Ok(())
 }
+
+mod vjp_parity;
+mod vjp_edges_and_mutants;
