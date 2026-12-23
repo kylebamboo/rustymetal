@@ -2,12 +2,77 @@
 //! management for [`super::WeightEditSession`] (`docs/FP_CONTRACT_WSP.md` §8.1).
 
 use super::super::mutate::check_wsp_supported;
-use super::super::ops::{dot_f64, norm_f64};
-use super::{TensorTarget, WeightEditSession};
+use super::super::ops::{dot_f64, norm_f64, read_gemma4_layer_output_scale_f64};
+use super::{LayerPullbackGains, TensorTarget, WeightEditSession};
 use crate::array::NodeIds;
 use crate::moe::Experts;
 use crate::nn::{FeedForward, Linear, LlamaModel, Mixer};
 use crate::{Error, Result};
+
+pub(super) fn build_pullback_gains(model: &LlamaModel) -> Result<Option<Vec<LayerPullbackGains>>> {
+    if let Some(ink) = &model.inkling2 {
+        let d_model = model.config.hidden_size;
+        let read_gain = |taps: &[crate::Array]| -> Result<Option<Vec<f64>>> {
+            let Some(last) = taps.last() else {
+                return Ok(None);
+            };
+            let vals = last.try_astype(crate::Dtype::F32)?.to_vec()?;
+            if vals.len() != d_model {
+                return Ok(None);
+            }
+            Ok(Some(vals.into_iter().map(|t| 1.0_f64 + f64::from(t)).collect()))
+        };
+        let mut per_layer = Vec::with_capacity(ink.layers.len());
+        for il in &ink.layers {
+            let ffn = read_gain(&il.ffn_post_conv.taps)?;
+            per_layer.push(LayerPullbackGains {
+                attn: read_gain(&il.attn_post_conv.taps)?,
+                dense_mlp: ffn.clone(),
+                expert_down: ffn,
+            });
+        }
+        return Ok(Some(per_layer));
+    }
+    if let Some(g4) = &model.gemma4 {
+        let d_model = model.config.hidden_size;
+        let read_w = |a: &crate::Array| -> Result<Vec<f64>> {
+            let vals = a.try_astype(crate::Dtype::F32)?.to_vec()?;
+            if vals.len() != d_model {
+                return Err(Error::Internal(format!(
+                    "Gemma 4 post-norm weight len {} != hidden_size {d_model}",
+                    vals.len()
+                )));
+            }
+            Ok(vals.into_iter().map(f64::from).collect())
+        };
+        let mut per_layer = Vec::with_capacity(g4.layers.len());
+        for (l_idx, gl) in g4.layers.iter().enumerate() {
+            let s_l = read_gemma4_layer_output_scale_f64(gl, l_idx)?;
+            let g_attn: Vec<f64> =
+                read_w(&gl.post_attn_norm.weight)?.into_iter().map(|g| g * s_l).collect();
+            let g_ffn = read_w(&gl.post_ffn_norm.weight)?;
+            let (dense_mlp, expert_down) = match &gl.moe {
+                None => (Some(g_ffn.into_iter().map(|g| g * s_l).collect()), None),
+                Some(moe) => {
+                    let g1 = read_w(&moe.post_ffw_norm_1.weight)?;
+                    let g2 = read_w(&moe.post_ffw_norm_2.weight)?;
+                    let dm: Vec<f64> =
+                        g_ffn.iter().zip(&g1).map(|(&a, &b)| (a * b) * s_l).collect();
+                    let ed: Vec<f64> =
+                        g_ffn.iter().zip(&g2).map(|(&a, &b)| (a * b) * s_l).collect();
+                    (Some(dm), Some(ed))
+                }
+            };
+            per_layer.push(LayerPullbackGains {
+                attn: Some(g_attn),
+                dense_mlp,
+                expert_down,
+            });
+        }
+        return Ok(Some(per_layer));
+    }
+    Ok(None)
+}
 
 #[derive(Clone)]
 pub(super) struct ModelFingerprint {

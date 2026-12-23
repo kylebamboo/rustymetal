@@ -170,6 +170,16 @@ impl PlePrefetchPool {
     }
 
     pub fn finish_step(&mut self, cache: &mut PleRowCache2Q, shape: &[usize], dev: Device) -> core::result::Result<Array, PleStoreError> {
+        self.finish_step_with_overlay(cache, &BTreeMap::new(), shape, dev)
+    }
+
+    pub fn finish_step_with_overlay(
+        &mut self,
+        cache: &mut PleRowCache2Q,
+        overlay: &BTreeMap<RowKey, f32>,
+        shape: &[usize],
+        dev: Device,
+    ) -> core::result::Result<Array, PleStoreError> {
         let step = self.inflight.take().ok_or_else(|| PleStoreError::Backend(Error::InvalidArgument("offload: finish_step without active batch".into())))?;
         let mut st = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         while st.in_progress > 0 || (!st.worker_panicked && st.alive_workers > 0 && st.next_job < st.jobs.len()) {
@@ -184,7 +194,7 @@ impl PlePrefetchPool {
             let (rk, rw) = item.ok_or(PleStoreError::WorkerPanicked)?.map_err(PleStoreError::Backend)?;
             fresh.insert(rk, rw);
         }
-        let arr = super::assemble_step_array(cache, &fresh, &step.plan, step.plan_elems, shape, dev).map_err(PleStoreError::Backend)?;
+        let arr = super::assemble_step_array(cache, &fresh, overlay, &step.plan, step.plan_elems, shape, dev).map_err(PleStoreError::Backend)?;
         cache.insert_sorted_misses(fresh);
         Ok(arr)
     }

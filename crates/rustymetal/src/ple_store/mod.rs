@@ -5,6 +5,7 @@
 
 pub mod addressing;
 pub mod cache_2q;
+pub mod overlay;
 pub mod prefetch;
 pub mod shard_resolver;
 
@@ -13,6 +14,11 @@ pub use addressing::{
     PleAddressResolver,
 };
 pub use cache_2q::{DEFAULT_PLE_CACHE_BYTES, PleRowCache2Q, RowKey, RowWords};
+pub use overlay::{
+    MAX_PLE_OVERLAY_ROWS, PleIdentity, apply_overlay_entries, hash_ple_shard_header,
+    offload_format_ggml_name, offload_format_is_dense_float, restore_overlay_entries,
+    validate_ple_damp,
+};
 pub use prefetch::{
     PLE_PREFETCH_WORKERS, PlePrefetchPool, PreadFile, TableBinding, should_enable_ple_f_nocache,
     try_enable_nocache,
@@ -90,6 +96,7 @@ impl From<PleStoreError> for Error {
 pub(crate) fn assemble_step_array(
     cache: &mut PleRowCache2Q,
     fresh: &BTreeMap<RowKey, RowWords>,
+    overlay: &BTreeMap<RowKey, f32>,
     plan: &[(u16, Option<u64>, usize)],
     plan_elems: usize,
     shape: &[usize],
@@ -110,32 +117,60 @@ pub(crate) fn assemble_step_array(
                     .ok_or_else(|| Error::Internal("offload: ple_store F32 segment out of bounds".into()))?;
                 if let Some(r_idx) = opt_row {
                     let rk = RowKey { table_id: tid, row_idx: r_idx };
+                    let damp = overlay.get(&rk).copied();
+                    if damp == Some(0.0) {
+                        // Canonical `+0.0` across all dtypes without touching cached/raw words.
+                        off += seg_cols;
+                        continue;
+                    }
                     let rw = if cache.contains_key(&rk) { cache.get(rk) } else { fresh.get(&rk) }
                         .ok_or_else(|| Error::Internal("offload: missing decoded F32 PLE row".into()))?;
                     let RowWords::B32(words) = rw else { return Err(Error::Internal("offload: mismatched cache dtype".into())); };
                     if words.len() != seg_cols {
                         return Err(Error::Internal(format!("offload: cached F32 row width {} != {seg_cols}", words.len())));
                     }
-                    for (dst, &w) in dst_seg.iter_mut().zip(words.iter()) { *dst = f32::from_bits(w); }
+                    if let Some(sc) = damp {
+                        for (dst, &w) in dst_seg.iter_mut().zip(words.iter()) {
+                            *dst = reference::fp::canon(reference::ops::mul(f32::from_bits(w), sc));
+                        }
+                    } else {
+                        for (dst, &w) in dst_seg.iter_mut().zip(words.iter()) { *dst = f32::from_bits(w); }
+                    }
                 }
                 off += seg_cols;
             }
             Array::from_slice(&out, shape, dev)
         }
         dt @ (Dtype::F16 | Dtype::BF16) => {
+            let rdt = if dt == Dtype::F16 {
+                reference::dtype::Dtype::F16
+            } else {
+                reference::dtype::Dtype::BF16
+            };
             let (mut out, mut off) = (vec![0u16; total_elems], 0usize);
             for &(tid, opt_row, seg_cols) in plan {
                 let dst_seg = out.get_mut(off..off.saturating_add(seg_cols))
                     .ok_or_else(|| Error::Internal("offload: ple_store 16-bit segment out of bounds".into()))?;
                 if let Some(r_idx) = opt_row {
                     let rk = RowKey { table_id: tid, row_idx: r_idx };
+                    let damp = overlay.get(&rk).copied();
+                    if damp == Some(0.0) {
+                        off += seg_cols;
+                        continue;
+                    }
                     let rw = if cache.contains_key(&rk) { cache.get(rk) } else { fresh.get(&rk) }
                         .ok_or_else(|| Error::Internal("offload: missing decoded 16-bit PLE row".into()))?;
                     let RowWords::B16(words) = rw else { return Err(Error::Internal("offload: mismatched cache dtype".into())); };
                     if words.len() != seg_cols {
                         return Err(Error::Internal(format!("offload: cached 16-bit row width {} != {seg_cols}", words.len())));
                     }
-                    dst_seg.copy_from_slice(words);
+                    if let Some(sc) = damp {
+                        for (dst, &w) in dst_seg.iter_mut().zip(words.iter()) {
+                            *dst = rdt.store(reference::ops::mul(rdt.load(u32::from(w)), sc)) as u16;
+                        }
+                    } else {
+                        dst_seg.copy_from_slice(words);
+                    }
                 }
                 off += seg_cols;
             }
@@ -150,6 +185,7 @@ pub struct StreamedPleStore {
     tables: BTreeMap<u16, TableBinding>,
     pool: PlePrefetchPool,
     cache: PleRowCache2Q,
+    overlay: BTreeMap<RowKey, f32>,
     cap_bytes: usize,
     pending_shape: Option<[usize; 3]>,
 }
@@ -162,10 +198,36 @@ impl StreamedPleStore {
             let pread = PreadFile::open(&desc.shard_path, total_table_bytes, system_free_ram_bytes)?;
             tables.insert(tid, TableBinding { desc, blob: Arc::new(pread) });
         }
-        Ok(Self { tables, pool: PlePrefetchPool::new()?, cache: PleRowCache2Q::new(cap_bytes, dt)?, cap_bytes, pending_shape: None })
+        Ok(Self { tables, pool: PlePrefetchPool::new()?, cache: PleRowCache2Q::new(cap_bytes, dt)?, overlay: BTreeMap::new(), cap_bytes, pending_shape: None })
     }
 
     pub fn has_pending(&self) -> bool { self.pending_shape.is_some() }
+
+    pub fn table_descriptor(&self, table_id: u16) -> Option<&PleTensorDescriptor> {
+        self.tables.get(&table_id).map(|tb| &tb.desc)
+    }
+
+    pub fn overlay_len(&self) -> usize { self.overlay.len() }
+
+    pub fn cache_contains(&self, key: &RowKey) -> bool { self.cache.contains_key(key) }
+
+    pub fn apply_overlay(&mut self, table_id: u16, rows: &[u64], scale: f32) -> Result<Vec<(RowKey, Option<f32>)>> {
+        let tb = self.tables.get(&table_id).ok_or(PleStoreError::UnknownTable { table_id })?;
+        let is_dense = offload_format_is_dense_float(tb.desc.format);
+        let name = offload_format_ggml_name(tb.desc.format);
+        let undo = apply_overlay_entries(&mut self.overlay, table_id, tb.desc.rows, rows, scale, is_dense, &name)?;
+        for &(rk, _) in &undo {
+            self.cache.invalidate(rk);
+        }
+        Ok(undo)
+    }
+
+    pub fn restore_overlay(&mut self, prev: &[(RowKey, Option<f32>)]) {
+        restore_overlay_entries(&mut self.overlay, prev);
+        for &(rk, _) in prev {
+            self.cache.invalidate(rk);
+        }
+    }
 
     pub fn submit_step(&mut self, requests: &[(u16, Option<u64>)], b: usize, t: usize, out_cols: usize, dt: Dtype) -> Result<()> {
         if let Some(batch_id) = self.pool.inflight_batch_id() {
@@ -187,7 +249,7 @@ impl StreamedPleStore {
 
     pub fn finish_step(&mut self, dev: Device) -> Result<Array> {
         let shape = self.pending_shape.take().ok_or_else(|| Error::InvalidArgument("offload: finish_step without pending_shape".into()))?;
-        Ok(self.pool.finish_step(&mut self.cache, &shape, dev)?)
+        Ok(self.pool.finish_step_with_overlay(&mut self.cache, &self.overlay, &shape, dev)?)
     }
 
     pub fn cancel_and_drain(&mut self) {

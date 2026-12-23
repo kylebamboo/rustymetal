@@ -10,6 +10,10 @@ use super::common::{
     physical_num_layers, resolve_target_and_top_cols, resolve_target_layer,
     scoped_detach_for_target,
 };
+use super::edit_nullspace::{
+    build_regime1_low_rank_op, mine_residual_direction_t0, run_kv_axioms_edit,
+    validate_token_vocab,
+};
 use super::inkling2_driver::{
     INKLING2_PROJECT_ALPHAS, INKLING2_SCALE_GRID, build_inkling2_candidates_multirecord,
     seed_inkling2_protect_multirecord, sweep_inkling2_candidates,
@@ -17,107 +21,21 @@ use super::inkling2_driver::{
 use super::{EditArgs, EditKind, TargetKind};
 use rustymetal::finetune::export::check_patched_export_dirs;
 use rustymetal::json::{self, Json};
-use rustymetal::nn::{FeedForward, LlamaModel, Mixer};
+use rustymetal::nn::{FeedForward, Mixer};
 use rustymetal::steer::MlpActivationKind;
-use rustymetal::wsp::miner::{LabeledContrastiveSpan, mine_labeled_contrastive_spans};
 use rustymetal::wsp::{
-    CANONICAL_DOMAIN_BUCKETS, ColumnTarget, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE,
-    DEFAULT_MIN_DOMAIN_CONSISTENCY, EditOp, ExpertTarget, MineConfig, RouterDriftConfig,
-    TensorTarget, WeightEditSession, base_nll_drift_from_slices_t0, check_kl_guard_t0,
-    check_ppl_guard_t0, locate_attention_heads_differential, locate_down_proj_columns,
-    locate_moe_expert_columns, moe_router_drift_t0, select_round_robin_bucket_indices,
-    validate_domain_buckets,
+    CANONICAL_DOMAIN_BUCKETS, ColumnTarget, CovCacheReader, DEFAULT_MAX_NLL_DRIFT,
+    DEFAULT_MAX_PPL_REL_CHANGE, DEFAULT_MIN_DOMAIN_CONSISTENCY, EditOp, ExpertTarget,
+    RouterDriftConfig, TensorTarget, WeightEditSession, base_nll_drift_from_slices_t0,
+    check_kl_guard_t0, check_ppl_guard_t0, locate_attention_heads_differential,
+    locate_down_proj_columns, locate_moe_expert_columns, moe_router_drift_t0,
+    select_round_robin_bucket_indices, validate_domain_buckets,
 };
-use rustymetal::{Dtype, Error, Result};
+use rustymetal::{Error, Result};
 
 const PROJECT_ALPHAS_GEMMA4: &[f32] = &[1.0, 0.7, 1.3, 0.5, 0.25, 0.1];
 const PROJECT_ALPHAS_PRENORM: &[f32] = &[1.0, 0.7, 0.5, 0.25, 0.1];
 const SCALE_GRID: &[f32] = &[0.5, 0.75, 0.25, 0.0];
-
-fn validate_token_vocab(records: &[LabeledContrastiveSpan], vocab_size: usize) -> Result<()> {
-    for rec in records {
-        for &tok in rec.neg_tokens() {
-            if (tok as usize) >= vocab_size {
-                return Err(Error::InvalidArgument(format!(
-                    "token id {tok} out of range for vocab_size {vocab_size}"
-                )));
-            }
-        }
-        if let Some(pos_toks) = &rec.pos_tokens {
-            for &tok in pos_toks {
-                if (tok as usize) >= vocab_size {
-                    return Err(Error::InvalidArgument(format!(
-                        "token id {tok} out of range for vocab_size {vocab_size}"
-                    )));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Mine `mean(h_neg) - mean(h_pos)` at `target_layer` across up to `max_records` labeled records.
-/// Returns `(Option<direction>, records_used)`.
-fn mine_residual_direction_t0(
-    model: &LlamaModel,
-    records: &[LabeledContrastiveSpan],
-    target_layer: usize,
-    budget: &mut Budget,
-    max_records: usize,
-) -> Result<(Option<Vec<f64>>, usize)> {
-    let mined = mine_labeled_contrastive_spans(records, &MineConfig::default())?;
-    let d = model.config.hidden_size;
-    let mut sum_neg = vec![0.0_f64; d];
-    let mut sum_pos = vec![0.0_f64; d];
-    let (mut n_neg, mut n_pos) = (0usize, 0usize);
-    let mut used = 0usize;
-
-    for rq in mined.queries.iter().take(max_records.max(1)) {
-        let rec = &records[rq.rollout_idx];
-        let cost = if rec.is_paired() { 2 } else { 1 };
-        if !budget.take(cost) {
-            break;
-        }
-        let hid_neg = model.hidden_states_at(rec.neg_tokens(), &[target_layer])?;
-        let neg_vals = hid_neg[0].try_astype(Dtype::F32)?.to_vec()?;
-        for p in bounded_positions(rec.neg_span.0, rec.neg_span.1) {
-            let row = &neg_vals[p * d..(p + 1) * d];
-            for (dst, &v) in sum_neg.iter_mut().zip(row) {
-                *dst += f64::from(v);
-            }
-            n_neg += 1;
-        }
-        let pos_vals = if rec.is_paired() {
-            let hid_pos = model.hidden_states_at(rec.pos_tokens(), &[target_layer])?;
-            hid_pos[0].try_astype(Dtype::F32)?.to_vec()?
-        } else {
-            neg_vals
-        };
-        for p in bounded_positions(rec.pos_span.0, rec.pos_span.1) {
-            let row = &pos_vals[p * d..(p + 1) * d];
-            for (dst, &v) in sum_pos.iter_mut().zip(row) {
-                *dst += f64::from(v);
-            }
-            n_pos += 1;
-        }
-        used += 1;
-    }
-    if n_neg == 0 || n_pos == 0 {
-        return Ok((None, used));
-    }
-    let inv_neg = 1.0_f64 / (n_neg as f64);
-    let inv_pos = 1.0_f64 / (n_pos as f64);
-    Ok((
-        Some(
-            sum_neg
-                .iter()
-                .zip(&sum_pos)
-                .map(|(&n, &p)| n * inv_neg - p * inv_pos)
-                .collect(),
-        ),
-        used,
-    ))
-}
 
 pub fn run(args: &EditArgs) -> Result<()> {
     if args.low_mem {
@@ -157,8 +75,16 @@ pub fn run(args: &EditArgs) -> Result<()> {
     }
 
     let out_path = args.out_dir.join("edits.json");
-    let mut active_inputs: Vec<&std::path::Path> =
-        vec![args.contrastive_spans.as_path(), out_path.as_path()];
+    let mut active_inputs: Vec<&std::path::Path> = vec![out_path.as_path()];
+    if let Some(p) = &args.contrastive_spans {
+        active_inputs.push(p.as_path());
+    }
+    if let Some(p) = &args.kv_axioms {
+        active_inputs.push(p.as_path());
+    }
+    if let Some(p) = &args.load_cov {
+        active_inputs.push(p.as_path());
+    }
     if let Some(p) = &args.protect_spans {
         active_inputs.push(p.as_path());
     }
@@ -206,14 +132,6 @@ pub fn run(args: &EditArgs) -> Result<()> {
     };
 
     let mut budget = Budget::new(args.budget);
-    let ref_rec = &args.contrastive_records[0];
-    let kl_anchor = ref_rec.kl_anchor();
-    let (base_logits, base_seq_nlls) = eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
-    let _ = budget.take(1);
-    let base_ppl_nll = match &corpus_ids {
-        Some(c) if budget.take(1) => Some(eval_mean_nll(&model, c)?),
-        _ => None,
-    };
     let mut protected_seeded = 0usize;
     let mut protect_records_used = 0usize;
     let mut contrastive_records_used = 0usize;
@@ -229,7 +147,39 @@ pub fn run(args: &EditArgs) -> Result<()> {
         None
     };
 
-    if model.inkling2.is_some() {
+    if !args.kv_axiom_records.is_empty() {
+        let cov_p = args
+            .load_cov
+            .as_deref()
+            .ok_or_else(|| Error::InvalidArgument("--kv-axioms requires --load-cov <path.cov>".into()))?;
+        let ns = run_kv_axioms_edit(
+            &mut model,
+            &mut session,
+            cov_p,
+            &args.kv_axiom_records,
+            &args.nullspace_hp,
+            args.dense_nullspace,
+            eff_top_cols,
+            args.max_kl,
+            DEFAULT_MAX_NLL_DRIFT,
+            corpus_ids.as_deref(),
+            &mut budget,
+        )?;
+        accepted_any = ns.accepted_any;
+        last_kl = ns.last_kl;
+        last_ppl_rel = ns.last_ppl_rel;
+        last_nll_drift = ns.last_nll_drift;
+        last_router_passed = ns.last_router_passed;
+    } else if model.inkling2.is_some() {
+        let ref_rec = &args.contrastive_records[0];
+        let kl_anchor = ref_rec.kl_anchor();
+        let (base_logits, base_seq_nlls) =
+            eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
+        let _ = budget.take(1);
+        let base_ppl_nll = match &corpus_ids {
+            Some(c) if budget.take(1) => Some(eval_mean_nll(&model, c)?),
+            _ => None,
+        };
         let alphas_len = match args.edit_kind {
             EditKind::Project => INKLING2_PROJECT_ALPHAS.len(),
             EditKind::Scale => INKLING2_SCALE_GRID.len(),
@@ -336,6 +286,19 @@ pub fn run(args: &EditArgs) -> Result<()> {
             accepted_any = outcome.accepted_any;
         }
     } else {
+        let ref_rec = &args.contrastive_records[0];
+        let kl_anchor = ref_rec.kl_anchor();
+        let (base_logits, base_seq_nlls) =
+            eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
+        let _ = budget.take(1);
+        let base_ppl_nll = match &corpus_ids {
+            Some(c) if budget.take(1) => Some(eval_mean_nll(&model, c)?),
+            _ => None,
+        };
+        let cov_reader = match args.load_cov.as_deref() {
+            Some(p) => Some(CovCacheReader::open(p)?),
+            None => None,
+        };
         // 1. Optional `--protect-spans`: mine protected direction and seed layer-level FFN basis BEFORE locating.
         if let Some(prot_recs) = &args.protect_records {
             let max_prot = (budget.remaining().saturating_sub(4) / 2).max(1);
@@ -420,23 +383,41 @@ pub fn run(args: &EditArgs) -> Result<()> {
                     {
                         let dir_f32: Vec<f32> = d_unit.iter().map(|&x| x as f32).collect();
                         for &a in alphas {
-                            let op = match args.edit_kind {
-                                EditKind::Project => EditOp::ProjectExpertColumns {
-                                    layer: target_layer,
-                                    target: exp_target,
-                                    expert: e,
-                                    cols: cols.clone(),
-                                    dir_f32: dir_f32.clone(),
-                                    alpha: a,
-                                    norm_preserving: false,
-                                },
-                                EditKind::Scale => EditOp::ScaleExpertColumns {
-                                    layer: target_layer,
-                                    target: exp_target,
-                                    expert: e,
-                                    cols: cols.clone(),
-                                    scale: a,
-                                },
+                            let op = if let Some(cov) = cov_reader.as_ref()
+                                && args.edit_kind == EditKind::Project
+                            {
+                                build_regime1_low_rank_op(
+                                    &model,
+                                    &session,
+                                    cov,
+                                    target_layer,
+                                    TargetKind::Moe,
+                                    Some(e),
+                                    &d_unit,
+                                    &cols,
+                                    a,
+                                    &args.nullspace_hp,
+                                    args.dense_nullspace,
+                                )?
+                            } else {
+                                match args.edit_kind {
+                                    EditKind::Project => EditOp::ProjectExpertColumns {
+                                        layer: target_layer,
+                                        target: exp_target,
+                                        expert: e,
+                                        cols: cols.clone(),
+                                        dir_f32: dir_f32.clone(),
+                                        alpha: a,
+                                        norm_preserving: false,
+                                    },
+                                    EditKind::Scale => EditOp::ScaleExpertColumns {
+                                        layer: target_layer,
+                                        target: exp_target,
+                                        expert: e,
+                                        cols: cols.clone(),
+                                        scale: a,
+                                    },
+                                }
                             };
                             candidates.push((TensorTarget::ExpertDown(e), d_unit.clone(), op));
                         }
@@ -484,21 +465,39 @@ pub fn run(args: &EditArgs) -> Result<()> {
                     if !cols.is_empty() {
                         let dir_f32: Vec<f32> = d_unit.iter().map(|&x| x as f32).collect();
                         for &a in alphas {
-                            let op = match args.edit_kind {
-                                EditKind::Project => EditOp::ProjectColumns {
-                                    layer: target_layer,
-                                    target: ColumnTarget::DenseMlp,
-                                    cols: cols.clone(),
-                                    dir_f32: dir_f32.clone(),
-                                    alpha: a,
-                                    norm_preserving: false,
-                                },
-                                EditKind::Scale => EditOp::ScaleColumns {
-                                    layer: target_layer,
-                                    target: ColumnTarget::DenseMlp,
-                                    cols: cols.clone(),
-                                    scale: a,
-                                },
+                            let op = if let Some(cov) = cov_reader.as_ref()
+                                && args.edit_kind == EditKind::Project
+                            {
+                                build_regime1_low_rank_op(
+                                    &model,
+                                    &session,
+                                    cov,
+                                    target_layer,
+                                    TargetKind::Dense,
+                                    None,
+                                    &d_unit,
+                                    &cols,
+                                    a,
+                                    &args.nullspace_hp,
+                                    args.dense_nullspace,
+                                )?
+                            } else {
+                                match args.edit_kind {
+                                    EditKind::Project => EditOp::ProjectColumns {
+                                        layer: target_layer,
+                                        target: ColumnTarget::DenseMlp,
+                                        cols: cols.clone(),
+                                        dir_f32: dir_f32.clone(),
+                                        alpha: a,
+                                        norm_preserving: false,
+                                    },
+                                    EditKind::Scale => EditOp::ScaleColumns {
+                                        layer: target_layer,
+                                        target: ColumnTarget::DenseMlp,
+                                        cols: cols.clone(),
+                                        scale: a,
+                                    },
+                                }
                             };
                             candidates.push((TensorTarget::SharedDown, d_unit.clone(), op));
                         }
@@ -642,12 +641,18 @@ pub fn run(args: &EditArgs) -> Result<()> {
     } else {
         Json::Array(Vec::new())
     };
+    let schema_ver = session_doc
+        .get("schema_version")
+        .and_then(Json::as_u64)
+        .unwrap_or(2);
     let out_doc = Json::Object(vec![
-        ("schema_version".into(), Json::from_u64(2)),
+        ("schema_version".into(), Json::from_u64(schema_ver)),
         ("model".into(), Json::String(args.model.display().to_string())),
         (
             "contrastive_spans".into(),
-            Json::String(args.contrastive_spans.display().to_string()),
+            args.contrastive_spans
+                .as_ref()
+                .map_or(Json::Null, |p| Json::String(p.display().to_string())),
         ),
         (
             "protect_spans".into(),

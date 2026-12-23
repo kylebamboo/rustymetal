@@ -6,83 +6,28 @@
 
 mod apply_edits;
 mod auto_deloop;
+mod build_cov;
 mod common;
 mod edit;
+mod edit_nullspace;
+mod implant;
 mod inkling2_driver;
+mod probe_depth;
+mod unlearn;
 mod verify_quant;
 
 use common::is_gguf_path;
 use rustymetal::finetune::export::{MIXED_HF_SAVE_CHECKPOINT_ERR, is_quantized_or_mixed_hf_dir};
 use rustymetal::wsp::miner::{LabeledContrastiveSpan, parse_contrastive_spans_jsonl};
 use rustymetal::wsp::{
-    WSP_PATCH_SESSION_MUTEX_ERR, check_wsp_patch_model_path, validate_domain_buckets,
+    DEFAULT_NULL_LAMBDA, DEFAULT_PREV_LAMBDA, DEFAULT_RIDGE_LAMBDA, KvAxiomRecord,
+    NullSpaceHyperparams, WSP_PATCH_SESSION_MUTEX_ERR, check_wsp_patch_model_path,
+    parse_kv_axioms_jsonl, validate_domain_buckets,
 };
 use rustymetal::{Device, Error, Result};
 use std::path::PathBuf;
 
-pub const HELP: &str = "\
-usage:
-  rustymetal wsp auto-deloop --model <dir|file.gguf> --prompts <file> --budget <10|25|50> [options]
-  rustymetal wsp edit --model <dir|file.gguf> --contrastive-spans <jsonl> [options]
-  rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json> --out <dir|file.gguf> [options]
-  rustymetal wsp verify-quant --base-bf16 <dir> --edited-bf16 <dir> --edits <edits.json> --base-gguf <file> --edited-gguf <file>
-
-auto-deloop options:
-  --model <dir|file.gguf>  Float safetensors directory or mixed-float .gguf file (required)
-  --prompts <file>         One prompt per non-empty line (required; empty refused)
-  --budget <10|25|50>      Hard forward-pass budget: 10, 25, or 50 (required)
-  --top-cols <n>           Top columns per layer/target to edit (default: 24 on Inkling 2 --target attention, 64 otherwise; >= 1)
-  --max-kl <f>             Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0; note: 3-5+ chained edits on looped Inkling 2 o_proj should use --max-kl <= 0.012)
-  --edit-kind <k>          Edit operation: project | scale (default: project)
-  --target <t>             Target family: dense | attention | moe | auto (default: auto)
-  --layer-chunk <n>        Layers tapped per probe pass (default: 2, 1..=num_layers)
-  --corpus <file>          Optional text corpus for T0 PPL guard (<= 1% rel change)
-  --max-new-tokens <n>     Max greedy rollout tokens per prompt (default: 128)
-  --seed <u64>             Deterministic seed recorded in edits.json (default: 0)
-  --out <dir>              Output directory for edits.json (default: .)
-  --save-checkpoint <dir>  Export patched safetensors checkpoint directory
-  --save-gguf <file>       Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)
-  --copy-shards            Copy untouched shards instead of symlinking them
-  --low-mem                Cap Metal buffer pool at 256 MiB
-  --cpu                    Run on CPU reference stream instead of Metal GPU
-
-edit options:
-  --model <dir|file.gguf>           Float safetensors directory or mixed-float .gguf file (required)
-  --contrastive-spans <jsonl>       Token-ID contrastive spans JSONL (legacy or paired; required)
-  --protect-spans <jsonl>           Optional token-ID spans JSONL to seed protected FFN direction
-  --layer <n>                       Optional physical target layer (default: auto-selected)
-  --min-domain-consistency <f>      Min fraction of 5 canonical buckets voting positive in [0.0, 1.0] (default: 0.80 when domain_bucket set)
-  --budget <10..=2000>              Hard forward-pass budget in 10..=2000 (default: 25)
-  --top-cols <n>                    Top columns per layer/target to edit (default: 24 on Inkling 2 --target attention, 64 otherwise; >= 1)
-  --max-kl <f>                      Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0; note: 3-5+ chained edits on looped Inkling 2 o_proj should use --max-kl <= 0.012)
-  --edit-kind <k>                   Edit operation: project | scale (default: project)
-  --target <t>                      Target family: dense | attention | moe | auto (default: auto)
-  --layer-chunk <n>                 Layers tapped per probe pass (default: 2, 1..=num_layers)
-  --corpus <file>                   Optional text corpus for T0 PPL guard (<= 1% rel change)
-  --seed <u64>                      Deterministic seed recorded in edits.json (default: 0)
-  --out <dir>                       Output directory for edits.json (default: .)
-  --save-checkpoint <dir>           Export patched safetensors checkpoint directory
-  --session-state <file>            Resume/persist session.json v1 atomically on accept (mutually exclusive with --wsp-patch)
-  --wsp-patch <file>                Apply read-only edits.json v2 or session.json v1 overlay onto W0 (mutually exclusive with --session-state)
-  --save-gguf <file>                Export APFS CoW float-patched .gguf on accept (mutually exclusive with --save-checkpoint/--copy-shards)
-  --copy-shards                     Copy untouched shards instead of symlinking them
-  --low-mem                         Cap Metal buffer pool at 256 MiB
-  --cpu                             Run on CPU reference stream instead of Metal GPU
-
-apply-edits options:
-  --model <src-dir|file.gguf>  Source safetensors checkpoint directory or mixed-float .gguf file (required)
-  --edits <edits.json>         Replayable schema_version 2 edits.json file (required)
-  --out <dir|file.gguf>        Output patched safetensors directory or CoW .gguf file (required)
-  --copy-shards                Copy untouched shards instead of symlinking them
-  --low-mem                    Cap Metal buffer pool at 256 MiB and flush before streaming export
-  --cpu                        Run on CPU reference stream instead of Metal GPU
-
-verify-quant options:
-  --base-bf16 <dir>        Base BF16/F16/F32 safetensors checkpoint directory (required)
-  --edited-bf16 <dir>      Edited BF16/F16/F32 safetensors checkpoint directory (required)
-  --edits <edits.json>     Session edits.json report with targets + col_indices (required)
-  --base-gguf <file>       Base quantised .gguf file (required)
-  --edited-gguf <file>     Edited quantised .gguf file (required)";
+pub use edit_nullspace::HELP;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditKind {
@@ -120,8 +65,13 @@ pub struct AutoDeloopArgs {
 
 pub struct EditArgs {
     pub model: PathBuf,
-    pub contrastive_spans: PathBuf,
+    pub contrastive_spans: Option<PathBuf>,
     pub contrastive_records: Vec<LabeledContrastiveSpan>,
+    pub kv_axioms: Option<PathBuf>,
+    pub kv_axiom_records: Vec<KvAxiomRecord>,
+    pub load_cov: Option<PathBuf>,
+    pub nullspace_hp: NullSpaceHyperparams,
+    pub dense_nullspace: bool,
     pub protect_spans: Option<PathBuf>,
     pub protect_records: Option<Vec<LabeledContrastiveSpan>>,
     pub layer: Option<usize>,
@@ -162,12 +112,12 @@ pub struct VerifyQuantArgs {
     pub edited_gguf: PathBuf,
 }
 
-fn die_usage(msg: &str) -> ! {
+pub(crate) fn die_usage(msg: &str) -> ! {
     eprintln!("error: {msg}\n\n{HELP}");
     std::process::exit(2);
 }
 
-fn next_val<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str) -> &'a str {
+pub(crate) fn next_val<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str) -> &'a str {
     it.next().map(String::as_str).unwrap_or_else(|| die_usage(&format!("{flag} requires a value")))
 }
 
@@ -328,7 +278,7 @@ fn parse_auto_deloop(args: &[String]) -> AutoDeloopArgs {
     }
 }
 
-fn load_spans_or_die(flag: &str, path: &std::path::Path) -> Vec<LabeledContrastiveSpan> {
+pub(crate) fn load_spans_or_die(flag: &str, path: &std::path::Path) -> Vec<LabeledContrastiveSpan> {
     let raw = std::fs::read_to_string(path)
         .unwrap_or_else(|e| die_usage(&format!("failed to read {flag} {}: {e}", path.display())));
     match parse_contrastive_spans_jsonl(&raw, flag, path) {
@@ -341,6 +291,14 @@ fn load_spans_or_die(flag: &str, path: &std::path::Path) -> Vec<LabeledContrasti
 fn parse_edit(args: &[String]) -> EditArgs {
     let mut model: Option<PathBuf> = None;
     let mut contrastive_spans: Option<PathBuf> = None;
+    let mut kv_axioms: Option<PathBuf> = None;
+    let mut load_cov: Option<PathBuf> = None;
+    let mut nullspace_hp = NullSpaceHyperparams {
+        lambda_null: DEFAULT_NULL_LAMBDA,
+        lambda2: DEFAULT_RIDGE_LAMBDA,
+        lambda_prev: DEFAULT_PREV_LAMBDA,
+    };
+    let mut dense_nullspace = false;
     let mut protect_spans: Option<PathBuf> = None;
     let mut layer: Option<usize> = None;
     let mut min_domain_consistency: Option<f64> = None;
@@ -372,6 +330,22 @@ fn parse_edit(args: &[String]) -> EditArgs {
             "--contrastive-spans" => {
                 contrastive_spans = Some(PathBuf::from(next_val(&mut it, "--contrastive-spans")));
             }
+            "--kv-axioms" => {
+                kv_axioms = Some(PathBuf::from(next_val(&mut it, "--kv-axioms")));
+            }
+            "--load-cov" => {
+                load_cov = Some(PathBuf::from(next_val(&mut it, "--load-cov")));
+            }
+            "--null-lambda" => {
+                nullspace_hp.lambda_null = next_val(&mut it, "--null-lambda").parse().unwrap_or(f64::NAN);
+            }
+            "--ridge-lambda" => {
+                nullspace_hp.lambda2 = next_val(&mut it, "--ridge-lambda").parse().unwrap_or(f64::NAN);
+            }
+            "--prev-lambda" => {
+                nullspace_hp.lambda_prev = next_val(&mut it, "--prev-lambda").parse().unwrap_or(f64::NAN);
+            }
+            "--dense-nullspace" => dense_nullspace = true,
             "--protect-spans" => {
                 protect_spans = Some(PathBuf::from(next_val(&mut it, "--protect-spans")));
             }
@@ -485,9 +459,21 @@ fn parse_edit(args: &[String]) -> EditArgs {
         }
     }
 
-    let (Some(model), Some(contrastive_spans)) = (model, contrastive_spans) else {
+    let Some(model) = model else {
         die_usage("edit requires --model and --contrastive-spans");
     };
+    if let Err(e) = nullspace_hp.validate() {
+        die_usage(&e.to_string());
+    }
+    if contrastive_spans.is_some() && kv_axioms.is_some() {
+        die_usage("--contrastive-spans and --kv-axioms are mutually exclusive");
+    }
+    if contrastive_spans.is_none() && kv_axioms.is_none() {
+        die_usage("edit requires --model and --contrastive-spans");
+    }
+    if kv_axioms.is_some() && load_cov.is_none() {
+        die_usage("--kv-axioms requires --load-cov <path.cov>");
+    }
     if session_state.is_some() && wsp_patch.is_some() {
         die_usage(WSP_PATCH_SESSION_MUTEX_ERR);
     }
@@ -498,8 +484,16 @@ fn parse_edit(args: &[String]) -> EditArgs {
     }
     if let Some(sp) = session_state.as_deref() {
         let out_edits = out_dir.join("edits.json");
-        let mut alias_guards: Vec<&std::path::Path> =
-            vec![contrastive_spans.as_path(), out_edits.as_path()];
+        let mut alias_guards: Vec<&std::path::Path> = vec![out_edits.as_path()];
+        if let Some(p) = contrastive_spans.as_deref() {
+            alias_guards.push(p);
+        }
+        if let Some(p) = kv_axioms.as_deref() {
+            alias_guards.push(p);
+        }
+        if let Some(p) = load_cov.as_deref() {
+            alias_guards.push(p);
+        }
         if let Some(p) = protect_spans.as_deref() {
             alias_guards.push(p);
         }
@@ -542,15 +536,30 @@ fn parse_edit(args: &[String]) -> EditArgs {
     if save_checkpoint.is_some() && !is_gguf_path(&model) && is_quantized_or_mixed_hf_dir(&model) {
         die_usage(MIXED_HF_SAVE_CHECKPOINT_ERR);
     }
-    let contrastive_records = load_spans_or_die("--contrastive-spans", &contrastive_spans);
+    let contrastive_records = contrastive_spans
+        .as_deref()
+        .map(|p| load_spans_or_die("--contrastive-spans", p))
+        .unwrap_or_default();
+    let kv_axiom_records = kv_axioms
+        .as_deref()
+        .map(|p| {
+            let raw = std::fs::read_to_string(p)
+                .unwrap_or_else(|e| die_usage(&format!("failed to read --kv-axioms {}: {e}", p.display())));
+            parse_kv_axioms_jsonl(&raw, "--kv-axioms", p).unwrap_or_else(|e| die_usage(&e.to_string()))
+        })
+        .unwrap_or_default();
     let bucket_refs: Vec<Option<&str>> = contrastive_records
         .iter()
         .map(|r| r.domain_bucket.as_deref())
         .collect();
-    let has_domain_buckets = match validate_domain_buckets(&bucket_refs) {
-        Ok(b) => b,
-        Err(Error::InvalidArgument(msg)) => die_usage(&msg),
-        Err(e) => die_usage(&e.to_string()),
+    let has_domain_buckets = if bucket_refs.is_empty() {
+        false
+    } else {
+        match validate_domain_buckets(&bucket_refs) {
+            Ok(b) => b,
+            Err(Error::InvalidArgument(msg)) => die_usage(&msg),
+            Err(e) => die_usage(&e.to_string()),
+        }
     };
     if !has_domain_buckets && min_domain_consistency.is_some() {
         die_usage("--min-domain-consistency requires domain_bucket on contrastive records");
@@ -563,6 +572,11 @@ fn parse_edit(args: &[String]) -> EditArgs {
         model,
         contrastive_spans,
         contrastive_records,
+        kv_axioms,
+        kv_axiom_records,
+        load_cov,
+        nullspace_hp,
+        dense_nullspace,
         protect_spans,
         protect_records,
         layer,
@@ -667,6 +681,22 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         "edit" => {
             let parsed = parse_edit(&args[1..]);
             edit::run(&parsed)
+        }
+        "build-cov" => {
+            let parsed = build_cov::parse(&args[1..]);
+            build_cov::run(&parsed)
+        }
+        "unlearn" => {
+            let parsed = unlearn::parse(&args[1..]);
+            edit_nullspace::map_path1_cli_err(unlearn::run(&parsed))
+        }
+        "probe-depth" => {
+            let parsed = probe_depth::parse(&args[1..]);
+            edit_nullspace::map_path1_cli_err(probe_depth::run(&parsed))
+        }
+        "implant" => {
+            let parsed = implant::parse(&args[1..]);
+            edit_nullspace::map_path1_cli_err(implant::run(&parsed))
         }
         "apply-edits" => {
             let parsed = parse_apply_edits(&args[1..]);

@@ -28,6 +28,36 @@ pub(crate) enum RawColumnBits {
     U32(Vec<u32>),
 }
 
+/// Stored raw bit pattern of one contiguous 2-D matrix or 3-D expert slice (`rows * in_features`
+/// elements), used for opt-in full-width `--dense-nullspace` `AddLowRank` LIFO rollback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RawSliceBits {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl RawSliceBits {
+    pub(crate) fn byte_len(&self) -> usize {
+        match self {
+            RawSliceBits::U16(v) => v.len().saturating_mul(2),
+            RawSliceBits::U32(v) => v.len().saturating_mul(4),
+        }
+    }
+
+    pub(crate) fn elem_len(&self) -> usize {
+        match self {
+            RawSliceBits::U16(v) => v.len(),
+            RawSliceBits::U32(v) => v.len(),
+        }
+    }
+}
+
+/// Maximum staging buffer size per coalesced 1-D `copy_into_b{16,32}` dispatch (`16 MiB`).
+pub const MAX_CONTIGUOUS_STAGE_BYTES: usize = 16 << 20;
+
+/// Maximum uncommitted `RawSliceBits` in-memory undo residency across open snapshot frames (`8 GiB`).
+pub const MAX_UNDO_SLICE_BYTES: usize = 8 * 1024 * 1024 * 1024;
+
 /// Fail-closed architecture gate for WSP weight editing (`docs/FP_CONTRACT_WSP.md`).
 ///
 /// Allows Dense (`F32`/`F16`/`BF16`), `FeedForward::Moe` (`Experts::Dense`), Gemma 4
@@ -256,6 +286,130 @@ pub(crate) fn read_scalar_f32_bits(w: &Array, storage: &Storage, idx: usize) -> 
     let off = w.offset() + idx;
     let v = storage.read_bits_range(Dtype::F32, off, off + 1)?;
     Ok(v[0])
+}
+
+/// Read one contiguous 2-D matrix (or one expert `[rows, in_features]` slice of a 3-D tensor)
+/// into raw stored bit words (`0-ULP` snapshot for opt-in `--dense-nullspace` `AddLowRank`).
+pub(crate) fn read_slice_raw(
+    w: &Array,
+    storage: &Storage,
+    expert_base: usize,
+    rows: usize,
+    in_features: usize,
+) -> Result<RawSliceBits> {
+    let dt = w.dtype();
+    let total = rows
+        .checked_mul(in_features)
+        .ok_or_else(|| Error::InvalidArgument("slice read element count overflow".into()))?;
+    let lo = w
+        .offset()
+        .checked_add(expert_base)
+        .ok_or_else(|| Error::Unsupported("write_slice_inplace: element offset beyond i64::MAX".into()))?;
+    let hi = lo
+        .checked_add(total)
+        .ok_or_else(|| Error::Unsupported("write_slice_inplace: element offset beyond i64::MAX".into()))?;
+    let raw = storage.read_bits_range(dt, lo, hi)?;
+    match dt.size() {
+        4 => Ok(RawSliceBits::U32(raw)),
+        _ => Ok(RawSliceBits::U16(raw.into_iter().map(|b| b as u16).collect())),
+    }
+}
+
+/// Validate that `(base_off + total)` does not overflow `i64::MAX` for 1-D `copy_into_b{16,32}`.
+pub fn check_write_slice_offset(base_off: u64, total: u64) -> Result<()> {
+    match base_off.checked_add(total) {
+        Some(end) if end <= i64::MAX as u64 => Ok(()),
+        _ => Err(Error::Unsupported(
+            "write_slice_inplace: element offset beyond i64::MAX".into(),
+        )),
+    }
+}
+
+/// Coalesced chunked 1-D in-place write-back of one contiguous `[rows, in_features]` slice via
+/// `copy_into_b{16,32}` (`<= 16 MiB` staging per chunk, `commit_and_wait` per chunk).
+pub(crate) fn write_slice_inplace(
+    w: &Array,
+    storage: &Storage,
+    expert_base: usize,
+    rows: usize,
+    in_features: usize,
+    bits: &RawSliceBits,
+) -> Result<()> {
+    let total = rows
+        .checked_mul(in_features)
+        .ok_or_else(|| Error::InvalidArgument("slice write element count overflow".into()))?;
+    if total == 0 {
+        return Ok(());
+    }
+    if u32::try_from(total).is_err() {
+        return Err(Error::Unsupported(
+            "write_slice_inplace: slice element count beyond u32::MAX".into(),
+        ));
+    }
+    if bits.elem_len() != total {
+        return Err(Error::Internal(format!(
+            "write_slice_inplace: bits len {} != rows * in_features ({total})",
+            bits.elem_len()
+        )));
+    }
+    let dt = w.dtype();
+    let base_off = w
+        .offset()
+        .checked_add(expert_base)
+        .ok_or_else(|| Error::Unsupported("write_slice_inplace: element offset beyond i64::MAX".into()))?;
+    check_write_slice_offset(base_off as u64, total as u64)?;
+
+    let ctx = crate::context()?;
+    let kname = if dt.size() == 4 { "copy_into_b32" } else { "copy_into_b16" };
+    let pso = ctx.pipeline(kname)?;
+    let chunk_elems = (MAX_CONTIGUOUS_STAGE_BYTES / dt.size()).max(1);
+
+    let mut pos = 0usize;
+    while pos < total {
+        let len = (total - pos).min(chunk_elems);
+        let mut staging = Storage::alloc(len * dt.size())?;
+        match (dt.size(), bits) {
+            (4, RawSliceBits::U32(v)) => staging.write(0, &v[pos..pos + len])?,
+            (2, RawSliceBits::U16(v)) => staging.write(0, &v[pos..pos + len])?,
+            _ => {
+                return Err(Error::Internal(
+                    "write_slice_inplace: dtype/RawSliceBits width mismatch".into(),
+                ));
+            }
+        }
+        let len_u32 = u32::try_from(len)
+            .map_err(|_| Error::Unsupported("write_slice_inplace: chunk len beyond u32::MAX".into()))?;
+        let b_off = i64::try_from(base_off + pos)
+            .map_err(|_| Error::Unsupported("write_slice_inplace: element offset beyond i64::MAX".into()))?;
+        autorelease_pool(|| {
+            let cb = ctx.queue.command_buffer()?;
+            let enc = cb.compute_encoder()?;
+            enc.set_pipeline(&pso);
+            enc.set_buffer(0, staging.buffer(), 0);
+            enc.set_buffer(1, storage.buffer(), 0);
+            let mut a_strides = [0i64; MAX_DIMS];
+            let mut b_strides = [0i64; MAX_DIMS];
+            let mut shape = [1u32; MAX_DIMS];
+            a_strides[0] = 1;
+            b_strides[0] = 1;
+            shape[0] = len_u32;
+            let layout = Layout2 {
+                a_strides,
+                b_strides,
+                shape,
+                a_off: 0,
+                b_off,
+                ndim: 1,
+                n: len_u32,
+            };
+            enc.set_bytes(2, &layout.to_bytes());
+            enc.dispatch_threads(MTLSize::x(len), MTLSize::x(THREADGROUP));
+            enc.end_encoding();
+            cb.commit_and_wait()
+        })?;
+        pos += len;
+    }
+    Ok(())
 }
 
 /// Stage `cols` into one tiny temporary [`Storage`] and scatter-write every column in-place into

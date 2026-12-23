@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_ROUTER_TV: f64 = 0.10;
 /// Default maximum per-token sparse MoE Jensen-Shannon divergence in nats (`<=`).
 pub const DEFAULT_MAX_ROUTER_D_JS_NATS: f64 = 0.015;
 
-fn log_softmax_t0(xs: &[f32]) -> Vec<f64> {
+pub(crate) fn log_softmax_t0(xs: &[f32]) -> Vec<f64> {
     let mut max_v = f64::NEG_INFINITY;
     for &x in xs {
         let xf = f64::from(x);

@@ -6,6 +6,8 @@
 //! `reference::ops::sqrt_f64` / `reference::rope::{exp_f64, ln_f64}` (zero platform libm, zero FMA).
 
 pub mod atomic_io;
+pub mod cov;
+pub mod cov_build;
 mod detach;
 pub mod gguf_export;
 pub mod guards;
@@ -14,14 +16,19 @@ pub mod locate;
 mod locate_ext;
 mod locate_multi;
 pub mod loop_detect;
+pub mod low_rank;
 pub mod miner;
 pub mod mutate;
+pub mod nullspace;
 pub mod ops;
 pub mod patch;
+pub mod path1;
 pub mod report;
 mod report_replay;
+mod report_v3;
 pub mod session;
 pub mod state;
+mod state_ext;
 pub mod verify_quant;
 
 pub use atomic_io::{
@@ -69,10 +76,36 @@ pub use miner::{
     ContrastiveSpans, MineConfig, Rollout, RolloutQueries, TokenSpan, mine_contrastive_spans,
     span_text, span_tokens,
 };
+pub use cov::{
+    ALGO_DENSE_MM32, ALGO_MOE_F64, COV_JSON_FORMAT, COV_MAGIC, COV_MAX_DIM, COV_MAX_HEADER_BYTES,
+    COV_MICROBATCH_TOKENS, COV_TILE_BYTES, COV_TILE_NB, COV_VERSION, CovCacheReader, CovEntryMeta,
+    CovHeader, CovStreamingWriter, checked_num_tiles, cov_corpus_sha256, packed_gram_trace_t0,
+};
+pub use cov_build::{
+    CovBuildConfig, CovBuildReport, CovTargetMode, WSP_COV_STRIP_CANDIDATES,
+    accumulate_dense_gram_strip_t2, accumulate_moe_gram_t0, build_cov_cache,
+    resolve_cov_layer_chunk, select_wsp_cov_strip_rows,
+};
+pub use low_rank::{
+    MAX_COMMITTED_KEYS_PER_TARGET, MAX_LOW_RANK, decode_f64_hex, encode_f64_hex,
+    ple_identity_of_model, resolve_ple_table,
+};
 pub use mutate::{
+    MAX_CONTIGUOUS_STAGE_BYTES, MAX_UNDO_SLICE_BYTES, check_write_slice_offset,
     check_wsp_supported, detach_mapped_float_wsp_targets, detach_mapped_float_wsp_targets_for,
     has_any_float_moe_target, has_any_float_wsp_target, maybe_cap_wsp_metal_pool,
     metal_wired_headroom_bytes,
+};
+pub use nullspace::{
+    DEFAULT_NULL_LAMBDA, DEFAULT_PREV_LAMBDA, DEFAULT_RIDGE_LAMBDA, KvAxiomRecord, LowRankFactors,
+    NullSpaceHyperparams, check_predown_axiom_supported, extract_principal_submatrix_t0,
+    parse_kv_axioms_jsonl, prepare_and_factor_c0_t0, solve_regime1_t0, solve_regime2_woodbury_t0,
+};
+pub use path1::{
+    DEFAULT_IGD_WARN_THRESHOLD, ExpertSpecificity, PROBE_DEPTH_JSON_FORMAT, ProbeDepthLayerEntry,
+    ProbeDepthReport, SPECIFICITY_EPS, compute_expert_specificity_t0, default_probe_depth_layers,
+    default_unlearn_layer_range, distribute_implant_delta_t0, parse_unlearn_layer_range,
+    probe_depth_t0, score_expert_specificity_t0, select_uncollided_ple_rows_t0,
 };
 pub use ops::{
     ColumnTarget, EditOp, ExpertTarget, NORM_PRESERVE_MAX_RATIO, TargetKey, dot_f64, norm_f64,
