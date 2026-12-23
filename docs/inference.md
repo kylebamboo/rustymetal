@@ -262,6 +262,7 @@ prefill. The definitions are in [FP_CONTRACT.md](FP_CONTRACT.md) "KV cache modes
 | `--kv-window N` | `window: Some(N)` | sliding window: position p sees keys with `p - j < N`; keys keep their original RoPE positions; memory bounded by `S + N + chunk` rows per layer, evicted rows reused as a ring |
 | `--kv-sinks S` | `sinks: S` | with a window: the first S positions stay visible forever (attention sinks) |
 | `--kv-quant q8` | `quant: Some(KvQuant::Q8)` | keys and values stored 8-bit (MLX affine, groups of 64 per (token, head) row): 53% of the bf16 bytes; attention is defined over the dequantised cache. `q4` exists as an experiment only; `none` (the default) is unquantised (dtype names such as `bf16` are refused here: a 16-bit store is `--kv-dtype`) |
+| `--kv-quant tq4` / `tq-k8v4` | `quant: Some(KvQuant::Tq4)` / `KvQuant::TqK8V4` | Block-H64 Stage-1 TurboQuant split-plane SoA cache (`34 B / 64 dims`, `4.25 bpw`; `tq-k8v4` = Q8 K + TQ4 V); full-cache only, pairs with `--attn flash` (`T2FlashPrefillDecoded`). `--[no-]kv-tq4-protect-boundaries` (default on) keeps layer 0 and the last layer in Q8. Refused with `--kv-window`/`--context-shift` (`ERR_SWA_WINDOW_SHIFT`), auto-bypassed on `DeepSeek2`/`GLM-5` MLA caches, and stripped from draft/MTP caches (`for_draft()`). [FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md) §7 |
 | `--kv-dtype f32` | `store_dtype: Some(Dtype::F32)` | f32-activation models (GGUF): **the default store is bf16** (`None`): keys and values rounded to bf16 when cached and widened exactly when read; attention math stays f32; half the f32 cache's bytes (llama.cpp keeps an f16 cache). `f32` restores the f32 cache (the pre-2026-12-12 default bits); `f16` is also available, but bf16 is the one to use for speed (measured below). An explicit 16-bit store is refused with `--kv-quant` (both define the stored row; a quantised cache is unaffected by the default) and under bf16/f16 activations, whose cache already stores their dtype. [FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md) |
 | `--prefill-chunk N` | `prefill_chunk: Some(N)` | feed long prompts N tokens per step (bounded activation memory); window mode defaults to 512 |
 
@@ -276,7 +277,8 @@ let est = model.kv_estimate(ids.len(), ids.len() + 256, &cfg, KvUse::PromptThenD
 `--attn flash` combines with the full cache (chunked or not), with a window (and sinks), and with
 `--kv-quant q8` on the full cache: each combination is its own pinned definition
 ([FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md); flash reads the packed 8-bit rows directly, with no
-dense copy). `--attn flash` with `--kv-quant q4`, or with a window and `--kv-quant` together, is refused
+dense copy). Full-cache `--kv-quant tq4` / `tq-k8v4` with flash runs `T2FlashPrefillDecoded`
+([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md) §5). `--attn flash` with `--kv-quant q4`, or with a window and `--kv-quant` together, is refused
 with an error. Every `--kv-dtype` store combines with flash wherever an f32 cache does.
 
 **The KV store dtype, measured** (Qwen3-8B Q4_K_M GGUF, M3 Ultra, `bench_long --chunk 2048`, 16 decode

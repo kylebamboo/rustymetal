@@ -36,7 +36,7 @@ Block-H64 Stage-1 TurboQuant (`KvQuant::Tq4`, `KvQuant::TqK8V4`) is not this aff
 The affine flash encoder in `flash.rs` `encode_with` still returns
 `Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1")`. The working full-cache
 flash schedule is `T2FlashPrefillDecoded` in [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §5 (its own T2
-definition, not 0-ULP equal to `T2Exact`). `--kv-quant` does not accept `tq4`.
+definition, not 0-ULP equal to `T2Exact`). `--kv-quant` accepts `tq4` and `tq-k8v4` (Slice 3, [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §7): boundary layers 0 and `num_layers - 1` use `Q8` when `--kv-tq4-protect-boundaries` is on (default), draft/MTP caches strip TQ4 (`for_draft()`), and `DeepSeek2` / `GLM-5` MLA caches auto-bypass TQ4 with a `stderr` notice (`resolve_kv_config`).
 
 **Positions and RoPE.** A key is rotated once, at write, with its own absolute position, and is never
 re-rotated: a key keeps its original RoPE position however far the window has moved. This is the classic
@@ -144,6 +144,14 @@ dequantise in registers; the result is the same bits. In full mode, single-query
 multi-row calls dequantise rows `0 .. offset + T` to a dense temporary and run `attention` unchanged (every
 row is visible to the call; `kvcache::estimate` counts `ceil(512 MiB / layer) + 1` layers' dense
 K, V: each lives until eval's next flush).
+
+**Context shift (`KvCache::shift_context`, `serve --context-shift`).** `shift_context(model, n_keep, n_discard)`
+drops cached positions `n_keep .. n_keep + n_discard`, moves the rest down, and re-rotates their keys by
+`-n_discard` positions (`R(p - d) = R(-d) R(p)`); refused for recurrent/hybrid state, MLA, per-layer/model-wide
+windows, Qwen4 QSA, dynamic NTK, position-dependent temperature, and quantised (including TQ4) caches
+(`context_shift_unsupported`). When the shifted tail is empty (`n_keep + n_discard == len`), the layer is
+truncated to its kept head slice without calling `rerotate_keys` (kept head keys stay bit-identical; `n_keep == 0`
+clears the layer); when `len == n_discard` the reserve is reset to `0` (`kvcache/shift.rs`).
 
 **Chunked prefill (any mode).** A prompt fed as several forward calls ("chunks") gives, row for row, the
 logits of one call over the whole prompt, because every op except attention is row-independent and attention

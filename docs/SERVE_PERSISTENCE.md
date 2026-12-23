@@ -46,8 +46,10 @@ GLM-5 MTP state; a reader refuses unknown tags), trailing 64-bit checksum
 `1..=2`; any other version is `"KV state file version {v}, this build reads versions 1..=2"`. A file
 whose version is not the one this cache mode would write is `"KV state file version {v} does not match cache mode (expected version {expected})"`.
 Non-TQ4 fingerprints still start `v1;`, so existing disk caches keep matching. A TQ4 fingerprint starts
-`v2;` and appends `;tq4_protect={0|1};tq4_schema=tq4_v1`. `--kv-quant` does not accept `tq4`, so a serve
-flag does not write version 2 today ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md) §6). The fingerprint covers the architecture family, layer
+`v2;` and appends `;tq4_protect={0|1};tq4_schema=tq4_v1`. `--kv-quant` accepts `tq4` / `tq-k8v4`
+(Slice 3), so a serve started with either selects the version-2 file format; legacy `v1` entries and
+`tq4_protect=0` / `protect=1` entries are isolated by the fingerprint and never cross-match
+([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md) §6–§7). The fingerprint covers the architecture family, layer
 count, hidden / head / KV-head / head dims, FFN size, vocab, RoPE theta, activation dtype, KV
 quantisation, KV store dtype, KV window, the model's own sliding window (Mistral / Mixtral v0.1, when
 set), the LoRA adapter config, a digest of the residual
@@ -66,7 +68,11 @@ capped at `ctx_size - prompt`, and a prompt of `ctx_size` tokens or more is trun
 first `N` tokens plus a tail (llama.cpp's block erase) instead of refused (every generation
 endpoint: `/v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/responses`,
 `/v1/messages`, `/api/chat`, `/api/generate`). A shifted slot is cut back to `N` rows before any later
-reuse, save or prefix publication (its later rows no longer equal a fresh prefill).
+reuse, save or prefix publication (its later rows no longer equal a fresh prefill). While `shifted_keep == Some(k)`,
+prefix-reuse planning and idle-slot selection only ever consider `cached_tokens[..k]` (`reusable_cached_tokens`,
+`radix/reuse.rs`; an empty reusable prefix is a `Fresh` plan), a failed request clears `shifted_keep` (`fail_slot`),
+and a context shift with an empty tail (`n_keep + n_discard == len`) truncates without re-rotating kept keys
+(`kvcache/shift.rs`).
 Supported: stateless standard-RoPE models (no / linear / Llama-3 / YaRN scaling) with an
 unquantised full cache. Refused at startup: hybrid/recurrent, Qwen4, Llama 4, Inkling 2,
 Muse, Gemma 4, DeepSeek2/GLM (MLA), gpt-oss (sliding-window layers), Mistral / Mixtral with an active `sliding_window`, per-layer
