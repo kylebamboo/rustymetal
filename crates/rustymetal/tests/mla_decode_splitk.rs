@@ -219,25 +219,48 @@ fn fast_mla_decode_splitk_propagates_nan_and_preserves_causal_control() -> Resul
         );
     }
 
-    // 3. Also verify canonical dtype qNaN bits for F16 (`0x7e00`) and BF16 (`0x7fc0`) via `t1_store_exact<QT>`.
-    for (dt, canon_nan) in [(Dtype::F16, 0x7e00u32), (Dtype::BF16, 0x7fc0u32)] {
-        let dk = 70usize;
-        let mut r = Rng::new(750 + canon_nan as u64);
+    // 3. RoPE-tail NaN (`col = dv`, enters only `d`/`dot_v` and never `o4`/`o_sg`, followed by finite keys)
+    //    on both vec4 `full_dv && rope16` (`dk = 576, dv = 512`) and scalar (`dk = 70, dv = 64`), using a
+    //    negative minimal-payload NaN (`0xff80_0001`) to exercise `nan_max > 0x7f800000u`.
+    for (ci, (dk, dv_case)) in [(576usize, 512usize), (70usize, 64usize)].into_iter().enumerate() {
+        let mut r = Rng::new(720 + ci as u64);
         let qv: Vec<f32> = (0..b * h * dk).map(|_| r.uniform(-0.35, 0.35)).collect();
         let mut kv: Vec<f32> = (0..b * tk * dk).map(|_| r.uniform(-0.35, 0.35)).collect();
-        kv[0] = f32::NAN;
+        kv[dv_case] = f32::from_bits(0xff80_0001);
         let scale = 1.0 / (dk as f32).sqrt();
-        let q = Array::from_slice(&qv, &[b, h, 1, dk], Device::Gpu)?.try_astype(dt)?;
-        let z = Array::from_slice(&kv, &[b, 1, tk, dk], Device::Gpu)?.try_astype(dt)?;
-        let fast_bits = q.try_fast_mla_attention(&z, dv, scale, tk - 1, true)?.to_bits()?;
-        let exact_bits = q.try_mla_attention(&z, dv, scale, tk - 1, true)?.to_bits()?;
-        assert_eq!(fast_bits.len(), dv);
-        assert_eq!(fast_bits, exact_bits, "{dt:?}: fast split-K NaN bits != T2 exact");
+        let q = Array::from_slice(&qv, &[b, h, 1, dk], Device::Gpu)?;
+        let z = Array::from_slice(&kv, &[b, 1, tk, dk], Device::Gpu)?;
+        let fast_bits = q.try_fast_mla_attention(&z, dv_case, scale, tk - 1, true)?.to_bits()?;
+        let exact_bits = q.try_mla_attention(&z, dv_case, scale, tk - 1, true)?.to_bits()?;
+        assert_eq!(fast_bits.len(), dv_case);
+        assert_eq!(fast_bits, exact_bits, "dk={dk} dv={dv_case}: RoPE-tail NaN fast != exact");
         assert!(
-            fast_bits.iter().all(|&bits| bits == canon_nan),
-            "{dt:?}: expected canonical qNaN {canon_nan:#06x}, got {:?}",
-            &fast_bits[..fast_bits.len().min(4)]
+            fast_bits.iter().all(|&bits| bits == CANONICAL_F32_QNAN),
+            "dk={dk} dv={dv_case}: expected canonical F32 qNaN {CANONICAL_F32_QNAN:#010x}"
         );
+    }
+
+    // 4. Also verify canonical dtype qNaN bits for F16 (`0x7e00`) and BF16 (`0x7fc0`) via `t1_store_exact<QT>`
+    //    across both vec4 (`dk = 64`) and scalar (`dk = 70`) loop bodies.
+    for dk in [64usize, 70usize] {
+        for (dt, canon_nan) in [(Dtype::F16, 0x7e00u32), (Dtype::BF16, 0x7fc0u32)] {
+            let mut r = Rng::new(750 + dk as u64 + canon_nan as u64);
+            let qv: Vec<f32> = (0..b * h * dk).map(|_| r.uniform(-0.35, 0.35)).collect();
+            let mut kv: Vec<f32> = (0..b * tk * dk).map(|_| r.uniform(-0.35, 0.35)).collect();
+            kv[0] = f32::NAN;
+            let scale = 1.0 / (dk as f32).sqrt();
+            let q = Array::from_slice(&qv, &[b, h, 1, dk], Device::Gpu)?.try_astype(dt)?;
+            let z = Array::from_slice(&kv, &[b, 1, tk, dk], Device::Gpu)?.try_astype(dt)?;
+            let fast_bits = q.try_fast_mla_attention(&z, dv, scale, tk - 1, true)?.to_bits()?;
+            let exact_bits = q.try_mla_attention(&z, dv, scale, tk - 1, true)?.to_bits()?;
+            assert_eq!(fast_bits.len(), dv);
+            assert_eq!(fast_bits, exact_bits, "dk={dk} {dt:?}: fast split-K NaN bits != T2 exact");
+            assert!(
+                fast_bits.iter().all(|&bits| bits == canon_nan),
+                "dk={dk} {dt:?}: expected canonical qNaN {canon_nan:#06x}, got {:?}",
+                &fast_bits[..fast_bits.len().min(4)]
+            );
+        }
     }
     Ok(())
 }
