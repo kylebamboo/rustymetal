@@ -216,6 +216,74 @@ fn glm54_long_row_topk_4096_4097_ties_causal_and_oracle() -> Result<()> {
 }
 
 #[test]
+fn glm54_long_row_topk_b2_q65_tile_boundary_oracle() -> Result<()> {
+    // Should-fix #3: exercise BOTH `glm5/kpool.rs` 64-row query tiling (`tq = 65 > 64`) AND
+    // `eval/qsa_select.rs` 64-row flattened batch tiling (`B * 64 = 128 > 64`) across `t_kv = 4097`.
+    // With `offset = 4032`, row 63 (last row of tile 0) has `nv = 4096` (cannot see key 4096) and
+    // row 64 (first row of tile 1) has `nv = 4097` (sees key 4096, which carries the peak score).
+    let (b, h_idx, tq, d, t_kv, top_k, offset) = (2usize, 2, 65, 8, 4097, 2048, 4032);
+    let mut rng = Rng::new(5465);
+    let q_v = rand_f32(&mut rng, b * h_idx * tq * d, 0.4, 0.5);
+    let hw_v = rand_f32(&mut rng, b * h_idx * tq, 0.3, 0.6);
+    let mut k_v = rand_f32(&mut rng, b * t_kv * d, 0.35, 0.25);
+
+    // Distinct tie plateau + peak-scoring final key 4096 per batch element so any dropped/duplicated
+    // row 64, wrong tile offset, or cross-batch flattening bug fails immediately.
+    for bi in 0..b {
+        let b_off = bi * t_kv * d;
+        for j in 2040..2060 {
+            let base = b_off + j * d;
+            let v = if bi == 0 { 0.85 } else { 0.95 };
+            k_v[base..base + d].copy_from_slice(&[v, 0.25, 0.125, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+        let peak = b_off + 4096 * d;
+        k_v[peak..peak + d].copy_from_slice(&[4.0 + bi as f32, 2.0, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    let mut dev_all = Vec::new();
+    for dev in [Device::Cpu, Device::Gpu] {
+        let q_a = Array::from_slice(&q_v, &[b, h_idx, tq, d], dev)?;
+        let k_a = Array::from_slice(&k_v, &[b, 1, t_kv, d], dev)?;
+        let hw_a = Array::from_slice(&hw_v, &[b, h_idx, tq, 1], dev)?;
+        let got = dsa_select_topk_kpool(&q_a, Some(&k_a), &hw_a, t_kv, 1, top_k, false, offset, true)?;
+        assert_eq!(got.shape(), &[b, tq, top_k]);
+        let bits = got.to_bits()?;
+
+        // Check representative rows at tile 0 start (0), tile 0 end (63), and tile 1 start (64)
+        // for BOTH batch elements against the independent host oracle.
+        for bi in 0..b {
+            let k_b = &k_v[bi * t_kv * d..(bi + 1) * t_kv * d];
+            for row in [0usize, 63, 64] {
+                let mut q_row = Vec::with_capacity(h_idx * d);
+                let mut hw_row = Vec::with_capacity(h_idx);
+                for h in 0..h_idx {
+                    let q_base = ((bi * h_idx + h) * tq + row) * d;
+                    q_row.extend_from_slice(&q_v[q_base..q_base + d]);
+                    hw_row.push(hw_v[(bi * h_idx + h) * tq + row]);
+                }
+                let oracle = independent_dsa_topk_oracle(
+                    &q_row, k_b, &hw_row, h_idx, 1, t_kv, d, top_k, offset + row, true,
+                );
+                let got_row = &bits[(bi * tq + row) * top_k..(bi * tq + row + 1) * top_k];
+                assert_eq!(
+                    got_row,
+                    oracle.as_slice(),
+                    "{dev:?}: B={bi}, row={row} must match independent oracle 0-ULP across 64-row tile boundary"
+                );
+                if row == 63 {
+                    assert!(!got_row.contains(&4096), "row 63 (nv=4096) must not see future key 4096");
+                } else if row == 64 {
+                    assert_eq!(*got_row.last().unwrap(), 4096, "row 64 (nv=4097) must select peak key 4096");
+                }
+            }
+        }
+        dev_all.push(bits);
+    }
+    assert_eq!(dev_all[0], dev_all[1], "B=2, Tq=65, Tkv=4097 full tensor GPU == CPU 0-ULP");
+    Ok(())
+}
+
+#[test]
 fn glm54_kpool1_dynamic_rope_refusal_and_stationary_yarn_parity() -> Result<()> {
     let mut rng = Rng::new(5498);
     let (dim, q_rank, h_idx, idx_d, idx_rd) = (16usize, 8usize, 2usize, 8usize, 4usize);

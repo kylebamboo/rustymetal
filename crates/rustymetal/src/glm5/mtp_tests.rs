@@ -485,5 +485,233 @@ fn kpool1_fingerprint_versioned_legacy_refused_and_kpool4_unchanged() {
             .forward_step(&m_k1, &g5.config, &h_last, &[13], Some((&mut st_legacy_pool, 0)), None, true)
             .unwrap_err();
         assert!(matches!(err_mtp_step, Error::Format(_)), "MTP step must refuse legacy idx_pool, got {err_mtp_step:?}");
+
+        // Should-fix #2: hydrated `kpool == 1` producer caches must also reject missing `idx_k`,
+        // non-`F32` `idx_k`, and wrong-batch `idx_k` (for both `KvCache` and `Glm5MtpState`),
+        // while preserving legal empty MTP blocks.
+        let mut ca_missing = decode_state(cur_bytes.as_slice(), &fp_k1, &m_k1, kv_cfg, None).unwrap().0.cache;
+        ca_missing.qwen4_idx_k[0] = None;
+        let mut b_missing = Vec::new();
+        encode_state(&mut b_missing, "slot", &fp_k1, &prompt, &ca_missing, None).unwrap();
+        assert!(matches!(
+            decode_state(b_missing.as_slice(), &fp_k1, &m_k1, kv_cfg, None).err().unwrap(),
+            Error::Format(_)
+        ));
+
+        let mut ca_f16 = decode_state(cur_bytes.as_slice(), &fp_k1, &m_k1, kv_cfg, None).unwrap().0.cache;
+        ca_f16.qwen4_idx_k[0] = Some(ca_f16.qwen4_idx_k[0].as_ref().unwrap().try_astype(Dtype::F16).unwrap());
+        let mut b_f16 = Vec::new();
+        encode_state(&mut b_f16, "slot", &fp_k1, &prompt, &ca_f16, None).unwrap();
+        assert!(matches!(
+            decode_state(b_f16.as_slice(), &fp_k1, &m_k1, kv_cfg, None).err().unwrap(),
+            Error::Format(_)
+        ));
+
+        let mut ca_bad_b = decode_state(cur_bytes.as_slice(), &fp_k1, &m_k1, kv_cfg, None).unwrap().0.cache;
+        ca_bad_b.qwen4_idx_k[0] = Some(det_arr(777, &[2, 64, 16], 0.1, 0.0, dev));
+        let mut b_bad_b = Vec::new();
+        encode_state(&mut b_bad_b, "slot", &fp_k1, &prompt, &ca_bad_b, None).unwrap();
+        assert!(matches!(
+            decode_state(b_bad_b.as_slice(), &fp_k1, &m_k1, kv_cfg, None).err().unwrap(),
+            Error::Format(_)
+        ));
+
+        for bad_st in [
+            {
+                let mut s = st.clone();
+                s.idx_k[0] = None;
+                s
+            },
+            {
+                let mut s = st.clone();
+                s.idx_k[0] = Some(s.idx_k[0].as_ref().unwrap().try_astype(Dtype::F16).unwrap());
+                s
+            },
+            {
+                let mut s = st.clone();
+                s.idx_k[0] = Some(det_arr(778, &[2, 64, 16], 0.1, 0.0, dev));
+                s
+            },
+        ] {
+            let ms_inv = MtpState::Glm5(bad_st);
+            let mut b_inv = Vec::new();
+            encode_state(&mut b_inv, "slot", &fp_k1, &prompt, &ca_clean, Some((&ms_inv, Some(&h_last)))).unwrap();
+            assert!(matches!(
+                decode_state(b_inv.as_slice(), &fp_k1, &m_k1, kv_cfg, Some(kv_cfg)).err().unwrap(),
+                Error::Format(_)
+            ));
+        }
+
+        // Legal empty MTP block (`mlen == 0`, `mla_kv == None`, `idx_k == None`) hydrates cleanly.
+        let ms_empty = MtpState::Glm5(mtp.new_state(kv_cfg));
+        let mut b_empty = Vec::new();
+        encode_state(&mut b_empty, "slot", &fp_k1, &prompt, &ca_clean, Some((&ms_empty, Some(&h_last)))).unwrap();
+        decode_state(b_empty.as_slice(), &fp_k1, &m_k1, kv_cfg, Some(kv_cfg)).unwrap();
+    }
+}
+
+#[test]
+fn mtp_refusals_leave_state_unchanged_and_retry_matches_clean_0ulp() {
+    // Must-fix #1: refused `Scaling::Dynamic` and legacy `idx_pool` calls through public MTP
+    // entry points (`populate_state_only` & `propose_draft_with_sampling`) must not mutate
+    // `meta.lens`, `mla_kv`, or `idx_k`, and retrying after correcting the condition must match
+    // a clean state 0-ULP (including multi-block MTP preflight when block 1 refuses).
+    let kv_cfg = KvCacheConfig::default();
+    let dyn_scaling = crate::rope::Scaling::Dynamic { factor: 2.0, max_position_embeddings: 4.0 };
+
+    for dev in [Device::Cpu, Device::Gpu] {
+        let mut model = tiny_glm54_model_with_kpool(dev, false, 1);
+        let prompt = [1u32, 3, 5, 7, 9, 11];
+        let mut ca = model.new_cache_with(kv_cfg).unwrap();
+        ca.set_mtp_capture(true);
+        let _ = model.forward(&prompt[..5], &mut ca, false).unwrap();
+        let h_pre = ca.take_mtp_hidden().unwrap();
+        let h_0_4 = h_pre.try_slice(1, 0, 4).unwrap();
+        let h_4 = h_pre.try_slice(1, 4, 5).unwrap();
+
+        // Clean reference state + clean proposal (never saw any refusal).
+        let mut st_clean = model.glm5.as_ref().unwrap().mtp.as_ref().unwrap().new_state(kv_cfg);
+        model
+            .glm5
+            .as_ref()
+            .unwrap()
+            .mtp
+            .as_ref()
+            .unwrap()
+            .populate_state_only(&model, &h_0_4, &prompt[1..5], &mut st_clean)
+            .unwrap();
+        let clean_mla_4 = st_clean.mla_kv[0].as_ref().unwrap().try_slice(2, 0, 4).unwrap().to_bits().unwrap();
+        let clean_idx_4 = st_clean.idx_k[0].as_ref().unwrap().try_slice(1, 0, 4).unwrap().to_bits().unwrap();
+        let clean_draft = model
+            .glm5
+            .as_ref()
+            .unwrap()
+            .mtp
+            .as_ref()
+            .unwrap()
+            .propose_draft_with_sampling(&model, &h_4, prompt[5], &mut st_clean, &[], 3, None, None, 0.0)
+            .unwrap();
+        let clean_mla_5 = st_clean.mla_kv[0].as_ref().unwrap().try_slice(2, 0, 5).unwrap().to_bits().unwrap();
+        let clean_idx_5 = st_clean.idx_k[0].as_ref().unwrap().try_slice(1, 0, 5).unwrap().to_bits().unwrap();
+
+        // 1. Fresh state + `Scaling::Dynamic` on `populate_state_only`: must stay empty & retry 0-ULP!
+        let mut st_fresh = model.glm5.as_ref().unwrap().mtp.as_ref().unwrap().new_state(kv_cfg);
+        model.config.rope_scaling = dyn_scaling.clone();
+        let err_dyn_fresh = model
+            .glm5
+            .as_ref()
+            .unwrap()
+            .mtp
+            .as_ref()
+            .unwrap()
+            .populate_state_only(&model, &h_0_4, &prompt[1..5], &mut st_fresh)
+            .unwrap_err();
+        assert!(matches!(err_dyn_fresh, Error::Unsupported(_)));
+        assert_eq!(st_fresh.len(), 0, "{dev:?}: refused fresh populate must leave len == 0");
+        assert!(st_fresh.mla_kv[0].is_none() && st_fresh.idx_k[0].is_none());
+
+        model.config.rope_scaling = crate::rope::Scaling::None;
+        model
+            .glm5
+            .as_ref()
+            .unwrap()
+            .mtp
+            .as_ref()
+            .unwrap()
+            .populate_state_only(&model, &h_0_4, &prompt[1..5], &mut st_fresh)
+            .unwrap();
+        assert_eq!(st_fresh.len(), 4);
+        assert_eq!(st_fresh.mla_kv[0].as_ref().unwrap().try_slice(2, 0, 4).unwrap().to_bits().unwrap(), clean_mla_4);
+        assert_eq!(st_fresh.idx_k[0].as_ref().unwrap().try_slice(1, 0, 4).unwrap().to_bits().unwrap(), clean_idx_4);
+
+        // 2. Populated state + `Scaling::Dynamic` on `propose_draft_with_sampling`: must leave len==4 & bits intact!
+        model.config.rope_scaling = dyn_scaling.clone();
+        let err_dyn_prop = model
+            .glm5
+            .as_ref()
+            .unwrap()
+            .mtp
+            .as_ref()
+            .unwrap()
+            .propose_draft_with_sampling(&model, &h_4, prompt[5], &mut st_fresh, &[], 3, None, None, 0.0)
+            .unwrap_err();
+        assert!(matches!(err_dyn_prop, Error::Unsupported(_)));
+        assert_eq!(st_fresh.len(), 4, "{dev:?}: refused Dynamic propose must leave len == 4");
+        assert_eq!(st_fresh.mla_kv[0].as_ref().unwrap().try_slice(2, 0, 4).unwrap().to_bits().unwrap(), clean_mla_4);
+        assert_eq!(st_fresh.idx_k[0].as_ref().unwrap().try_slice(1, 0, 4).unwrap().to_bits().unwrap(), clean_idx_4);
+
+        // 3. Populated state + legacy `idx_pool = Some(...)` on `propose_draft_with_sampling`:
+        //    must leave len==4 & bits intact, then clearing `idx_pool` retries 0-ULP!
+        model.config.rope_scaling = crate::rope::Scaling::None;
+        st_fresh.idx_pool[0] = Some(det_arr(888, &[1, 1, 4, 16], 0.1, 0.0, dev));
+        let err_leg_prop = model
+            .glm5
+            .as_ref()
+            .unwrap()
+            .mtp
+            .as_ref()
+            .unwrap()
+            .propose_draft_with_sampling(&model, &h_4, prompt[5], &mut st_fresh, &[], 3, None, None, 0.0)
+            .unwrap_err();
+        assert!(matches!(err_leg_prop, Error::Format(_)));
+        assert_eq!(st_fresh.len(), 4, "{dev:?}: refused legacy idx_pool propose must leave len == 4");
+        assert_eq!(st_fresh.mla_kv[0].as_ref().unwrap().try_slice(2, 0, 4).unwrap().to_bits().unwrap(), clean_mla_4);
+        assert_eq!(st_fresh.idx_k[0].as_ref().unwrap().try_slice(1, 0, 4).unwrap().to_bits().unwrap(), clean_idx_4);
+
+        st_fresh.idx_pool[0] = None;
+        let retry_draft = model
+            .glm5
+            .as_ref()
+            .unwrap()
+            .mtp
+            .as_ref()
+            .unwrap()
+            .propose_draft_with_sampling(&model, &h_4, prompt[5], &mut st_fresh, &[], 3, None, None, 0.0)
+            .unwrap();
+        assert_eq!(retry_draft, clean_draft, "{dev:?}: retry draft after refusal must match clean 0-ULP");
+        assert_eq!(st_fresh.len(), 5);
+        assert_eq!(st_fresh.mla_kv[0].as_ref().unwrap().try_slice(2, 0, 5).unwrap().to_bits().unwrap(), clean_mla_5);
+        assert_eq!(st_fresh.idx_k[0].as_ref().unwrap().try_slice(1, 0, 5).unwrap().to_bits().unwrap(), clean_idx_5);
+
+        // 4. Multi-block MTP preflight: block 1 has legacy `idx_pool`, block 0 is clean.
+        //    `populate_state_only` must refuse BEFORE advancing block 0!
+        let mut model2 = tiny_glm54_model_with_kpool(dev, false, 1);
+        let blk1 = tiny_glm54_model_with_kpool(dev, false, 1)
+            .glm5
+            .unwrap()
+            .mtp
+            .unwrap()
+            .blocks
+            .pop()
+            .unwrap();
+        model2.glm5.as_mut().unwrap().mtp.as_mut().unwrap().blocks.push(blk1);
+        let mut st2 = model2.glm5.as_ref().unwrap().mtp.as_ref().unwrap().new_state(kv_cfg);
+        st2.idx_pool[1] = Some(det_arr(889, &[1, 1, 1, 16], 0.1, 0.0, dev));
+        let err_b2 = model2
+            .glm5
+            .as_ref()
+            .unwrap()
+            .mtp
+            .as_ref()
+            .unwrap()
+            .populate_state_only(&model2, &h_0_4, &prompt[1..5], &mut st2)
+            .unwrap_err();
+        assert!(matches!(err_b2, Error::Format(_)));
+        assert_eq!(st2.meta.lens, vec![0, 0], "{dev:?}: multi-block preflight must not advance block 0");
+        assert!(st2.mla_kv[0].is_none() && st2.idx_k[0].is_none());
+
+        st2.idx_pool[1] = None;
+        model2
+            .glm5
+            .as_ref()
+            .unwrap()
+            .mtp
+            .as_ref()
+            .unwrap()
+            .populate_state_only(&model2, &h_0_4, &prompt[1..5], &mut st2)
+            .unwrap();
+        assert_eq!(st2.meta.lens, vec![4, 3]);
+        assert_eq!(st2.mla_kv[0].as_ref().unwrap().try_slice(2, 0, 4).unwrap().to_bits().unwrap(), clean_mla_4);
+        assert_eq!(st2.idx_k[0].as_ref().unwrap().try_slice(1, 0, 4).unwrap().to_bits().unwrap(), clean_idx_4);
     }
 }

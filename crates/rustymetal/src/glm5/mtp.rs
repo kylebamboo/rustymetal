@@ -350,23 +350,24 @@ impl Glm5MtpBlock {
         let z_new = Array::try_concatenate(&[&c_kv, &k_pe], 3)?;
 
         let mut state_slot = state;
-        let kv_active = match state_slot.as_mut() {
+        let (kv_active, pending_mla) = match state_slot.as_ref() {
             Some((st, idx)) => {
                 let store_dt = st.config.store_dt(z_new.dtype());
                 let (active, buf) = append_mla_kv(st.mla_kv[*idx].as_ref(), &z_new, offset, store_dt)?;
-                st.mla_kv[*idx] = Some(buf);
-                st.meta.lens[*idx] = offset + t;
-                if active.dtype() != q_lat.dtype() {
+                let active = if active.dtype() != q_lat.dtype() {
                     active.try_astype(q_lat.dtype())?
                 } else {
                     active
-                }
+                };
+                (active, Some(buf))
             }
-            None => z_new,
+            None => (z_new, None),
         };
 
+        let mut sc = share_cache;
+        let mut pending_idx: Option<(Array, Option<Array>)> = None;
+        let mut pending_share: Option<(usize, usize, Array)> = None;
         let o_lat = if let Some(indexer) = &self.dsa.indexer {
-            let mut sc = share_cache;
             let gid = self.dsa.share_group.unwrap_or(0);
             let cached_idx = sc.as_ref().and_then(|(cache, mtp_iter)| {
                 cache.get_for_mtp(gid, *mtp_iter).and_then(|ti| match ti.shape() {
@@ -399,12 +400,9 @@ impl Glm5MtpBlock {
                         end,
                         mm,
                     )?;
-                    if let Some((st, idx)) = state_slot.as_mut() {
-                        st.idx_k[*idx] = Some(k_all);
-                        st.idx_pool[*idx] = k_pool;
-                    }
-                    if let Some((cache, mtp_iter)) = sc.as_mut() {
-                        cache.insert_for_mtp(gid, *mtp_iter, ti.clone());
+                    pending_idx = Some((k_all, k_pool));
+                    if let Some((_, mtp_iter)) = sc.as_ref() {
+                        pending_share = Some((gid, *mtp_iter, ti.clone()));
                     }
                     ti
                 }
@@ -428,11 +426,27 @@ impl Glm5MtpBlock {
         let x_2d = x.try_reshape(&[b * t, d])?;
         let normed = self.head_norm.as_ref().unwrap_or(&model.norm).forward(&x_2d)?;
         let h_out = normed.try_reshape(&[b, t, d])?;
-        if !compute_logits {
-            return Ok((h_out, None));
+        let logits = if compute_logits {
+            let raw = self.head_proj.as_ref().unwrap_or(model.head_linear()).forward_with(&normed, mm)?;
+            Some(model.head_post().apply(&raw)?)
+        } else {
+            None
+        };
+
+        // Commit state & share cache only after every check and graph op succeeded so refused
+        // calls never leave latent history ahead of indexer history.
+        if let (Some((st, idx)), Some(buf)) = (state_slot.as_mut(), pending_mla) {
+            st.mla_kv[*idx] = Some(buf);
+            if let Some((k_all, k_pool)) = pending_idx {
+                st.idx_k[*idx] = Some(k_all);
+                st.idx_pool[*idx] = k_pool;
+            }
+            st.meta.lens[*idx] = offset + t;
         }
-        let raw = self.head_proj.as_ref().unwrap_or(model.head_linear()).forward_with(&normed, mm)?;
-        Ok((h_out, Some(model.head_post().apply(&raw)?)))
+        if let (Some((cache, _)), Some((gid, mtp_iter, ti))) = (sc.as_mut(), pending_share) {
+            cache.insert_for_mtp(gid, mtp_iter, ti);
+        }
+        Ok((h_out, logits))
     }
 }
 
@@ -460,6 +474,28 @@ impl Glm5MtpHead {
         Ok(())
     }
 
+    fn preflight_blocks(&self, model: &LlamaModel, state: &Glm5MtpState) -> Result<()> {
+        for (m, blk) in self.blocks.iter().enumerate() {
+            if let Some(idx) = &blk.dsa.indexer
+                && idx.kpool == 1
+            {
+                if matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. }) {
+                    return Err(Error::Unsupported(
+                        "Glm5DsaIndexer: kpool=1 pre-rotated key cache does not support length-dependent Scaling::Dynamic"
+                            .into(),
+                    ));
+                }
+                if state.idx_pool.get(m).and_then(Option::as_ref).is_some() {
+                    return Err(Error::Format(
+                        "legacy kpool=1 MTP indexer cache contains idx_pool (expected pre-rotated idx_k without idx_pool)"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Append verified positions to every block's KV (see `mtp::cascade::populate`).
     pub fn populate_state_only(
         &self,
@@ -472,6 +508,7 @@ impl Glm5MtpHead {
             return Ok(());
         }
         self.check_state(state)?;
+        self.preflight_blocks(model, state)?;
         let cfg = self.glm5_config(model)?;
         let mut run = |st: &mut Glm5MtpState, m: usize, h: &Array, toks: &[u32], logits: bool| {
             self.blocks[m].forward_step(model, cfg, h, toks, Some((st, m)), None, logits)
@@ -508,6 +545,7 @@ impl Glm5MtpHead {
         p_min: f32,
     ) -> Result<Vec<u32>> {
         self.check_state(state)?;
+        self.preflight_blocks(model, state)?;
         let cfg = self.glm5_config(model)?;
         let n = self.blocks.len();
         let mut share: Vec<DsaIndexShareCache> =

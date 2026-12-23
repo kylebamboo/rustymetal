@@ -276,27 +276,61 @@ impl Glm5Extra {
     }
 
     /// Reject legacy/incompatible hydrated `kpool == 1` indexer caches (which populated `idx_pool`
-    /// alongside raw `idx_k`, or have mismatched `idx_k` rank/dims).
+    /// alongside raw `idx_k`, omitted `idx_k` on a populated producer, or have wrong dtype/batch/dims).
     pub(crate) fn validate_hydrated_idx_cache(&self, cache: &KvCache) -> Result<()> {
+        let mut seen_groups: Vec<usize> = Vec::new();
         for (i, layer) in self.layers.iter().enumerate() {
-            if let Glm5Mixer::Dsa(d) = &layer.mixer
-                && let Some(idx) = &d.indexer
-                && idx.kpool == 1
-            {
-                if cache.qwen4_idx_pool.get(i).and_then(Option::as_ref).is_some() {
-                    return Err(Error::Format(format!(
-                        "legacy kpool=1 indexer cache at layer {i} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
-                    )));
-                }
-                if let Some(ik) = cache.qwen4_idx_k.get(i).and_then(Option::as_ref)
-                    && (ik.ndim() != 3 || ik.shape()[1] < cache.len() || ik.shape()[2] != idx.head_dim)
+            if let Glm5Mixer::Dsa(d) = &layer.mixer {
+                let is_producer = match d.share_group {
+                    Some(gid) if seen_groups.contains(&gid) => false,
+                    Some(gid) => {
+                        if d.indexer.is_some() {
+                            seen_groups.push(gid);
+                        }
+                        d.indexer.is_some()
+                    }
+                    None => d.indexer.is_some(),
+                };
+                if let Some(idx) = &d.indexer
+                    && idx.kpool == 1
                 {
-                    return Err(Error::Format(format!(
-                        "kpool=1 indexer cache at layer {i} has incompatible idx_k shape {:?} for len {} and head_dim {}",
-                        ik.shape(),
-                        cache.len(),
-                        idx.head_dim
-                    )));
+                    if cache.qwen4_idx_pool.get(i).and_then(Option::as_ref).is_some() {
+                        return Err(Error::Format(format!(
+                            "legacy kpool=1 indexer cache at layer {i} contains idx_pool (expected pre-rotated idx_k without idx_pool)"
+                        )));
+                    }
+                    let mla_batch = cache.mla_kv.get(i).and_then(Option::as_ref).map(|a| a.shape()[0]);
+                    let ik_opt = cache.qwen4_idx_k.get(i).and_then(Option::as_ref);
+                    if !cache.is_empty() && is_producer && mla_batch.is_some() && ik_opt.is_none() {
+                        return Err(Error::Format(format!(
+                            "kpool=1 indexer cache at layer {i} is missing idx_k for populated latent cache (len={})",
+                            cache.len()
+                        )));
+                    }
+                    if let Some(ik) = ik_opt {
+                        if ik.dtype() != Dtype::F32 {
+                            return Err(Error::Format(format!(
+                                "kpool=1 indexer cache at layer {i} has idx_k dtype {:?} (expected F32)",
+                                ik.dtype()
+                            )));
+                        }
+                        if ik.ndim() != 3 || ik.shape()[1] < cache.len() || ik.shape()[2] != idx.head_dim {
+                            return Err(Error::Format(format!(
+                                "kpool=1 indexer cache at layer {i} has incompatible idx_k shape {:?} for len {} and head_dim {}",
+                                ik.shape(),
+                                cache.len(),
+                                idx.head_dim
+                            )));
+                        }
+                        if let Some(b) = mla_batch
+                            && ik.shape()[0] != b
+                        {
+                            return Err(Error::Format(format!(
+                                "kpool=1 indexer cache at layer {i} has idx_k batch {} != latent batch {b}",
+                                ik.shape()[0]
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -318,14 +352,35 @@ impl Glm5Extra {
                     )));
                 }
                 let mlen = st.meta.lens.get(m).copied().unwrap_or(0);
-                if let Some(ik) = st.idx_k.get(m).and_then(Option::as_ref)
-                    && (ik.ndim() != 3 || ik.shape()[1] < mlen || ik.shape()[2] != idx.head_dim)
-                {
+                let mla_batch = st.mla_kv.get(m).and_then(Option::as_ref).map(|a| a.shape()[0]);
+                let ik_opt = st.idx_k.get(m).and_then(Option::as_ref);
+                if mlen > 0 && mla_batch.is_some() && ik_opt.is_none() {
                     return Err(Error::Format(format!(
-                        "kpool=1 MTP indexer cache at block {m} has incompatible idx_k shape {:?} for len {mlen} and head_dim {}",
-                        ik.shape(),
-                        idx.head_dim
+                        "kpool=1 MTP indexer cache at block {m} is missing idx_k for populated latent cache (len={mlen})"
                     )));
+                }
+                if let Some(ik) = ik_opt {
+                    if ik.dtype() != Dtype::F32 {
+                        return Err(Error::Format(format!(
+                            "kpool=1 MTP indexer cache at block {m} has idx_k dtype {:?} (expected F32)",
+                            ik.dtype()
+                        )));
+                    }
+                    if ik.ndim() != 3 || ik.shape()[1] < mlen || ik.shape()[2] != idx.head_dim {
+                        return Err(Error::Format(format!(
+                            "kpool=1 MTP indexer cache at block {m} has incompatible idx_k shape {:?} for len {mlen} and head_dim {}",
+                            ik.shape(),
+                            idx.head_dim
+                        )));
+                    }
+                    if let Some(b) = mla_batch
+                        && ik.shape()[0] != b
+                    {
+                        return Err(Error::Format(format!(
+                            "kpool=1 MTP indexer cache at block {m} has idx_k batch {} != latent batch {b}",
+                            ik.shape()[0]
+                        )));
+                    }
                 }
             }
         }
