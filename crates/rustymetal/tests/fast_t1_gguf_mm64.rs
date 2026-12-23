@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Tier T1 `t1_gguf_mm64` (`BK=64`, `Cs_sg[8][64]`, `18,432 B` SRAM), `T1DeqTile<T1GgufQ4K, 32u|64u>`
+//! Tier T1 `t1_gguf_mm64` (`BK=64`, coalesced `Cs[64][64]`, `18,432 B` SRAM), `T1DeqTile<T1GgufQ4K, 32u|64u>`
 //! (single-read lo+hi nibbles + exact-f32 `d*sc`/`dmin*m` FMA with single `half4` narrowing), and
 //! vectorized `T1GgufQ4_0::deq_word_half4` parity, tail, and extreme scale/min edge-case tests vs T2 Exact.
 
@@ -57,7 +57,7 @@ fn make_q4k_block(d_bits: u16, dmin_bits: u16, sc: [u8; 8], mn: [u8; 8], qs: [u8
     blk
 }
 
-/// Prefill `M = 512` (`t1_gguf_mm64` `BK=64` + `Cs_sg[8][64]`) parity and `0-ULP` repeat determinism
+/// Prefill `M = 512` (`t1_gguf_mm64` `BK=64` + coalesced `Cs[64][64]`) parity and `0-ULP` repeat determinism
 /// across `Q4_K`, `Q4_0`, `Q6_K`, `Q8_0` in `F32`, `F16`, `BF16` vs T2 Exact (`docs/fp-contract/quant.md`).
 #[test]
 fn t1_gguf_mm64_m512_parity_and_determinism_q4k_q40_q6k_q80() {
@@ -113,7 +113,7 @@ fn t1_gguf_mm64_m512_parity_and_determinism_q4k_q40_q6k_q80() {
     }
 }
 
-/// `t1_gguf_mm64` (`BK=64`, `Cs_sg[8][64]`) edge shapes: non-multiple `M`/`N`,
+/// `t1_gguf_mm64` (`BK=64`, coalesced `Cs[64][64]`) edge shapes: non-multiple `M`/`N`,
 /// misaligned `c_off`, non-contiguous `a_cs != 1`, `NaN`-poisoned guard bands, batched 3D `[2, 65, K]`,
 /// and `T2` Exact `0-ULP` GPU==CPU preservation.
 #[test]
