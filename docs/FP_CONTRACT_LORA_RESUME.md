@@ -1,0 +1,108 @@
+# Floating-Point & Persistence Contract: LoRA Exact Resume (`--resume` & `--init-adapter`)
+
+This document specifies the bit-exact continuation (`1 x N == K x (N / K)` at **0 ULP**) and
+crash-safe 4-file checkpoint persistence contract for `rustymetal::lora::checkpoint` and
+`rustymetal lora-train --resume` / `--init-adapter` / `--max-steps-this-run` /
+`--save-trainer-state` (`crates/rustymetal/src/lora/checkpoint/`, `src/optim.rs`,
+`examples/lora_train.rs`).
+
+## 1. Exact Continuation Invariant (0 ULP, No Tolerance Band)
+
+Splitting a global `N`-step `lora-train` run into `K` slices via `--steps N --max-steps-this-run M`
+and resuming each subsequent slice with `--resume <dir> --out <dir>` executes the **exact same
+Tier T2 operation graph in the exact same order** as a single contiguous `N`-step run.
+Accordingly, for both `Device::Gpu` and `Device::Cpu`, with `checkpoint_every in {0, 1}`, and
+across LoRA, DoRA/QDoRA (with `--loraplus-lr-ratio`), IA³, `modules_to_save`, `--rslora`,
+`--peft-experts`, `--dropout > 0 --seed != 0`, `batch > 1`, `accum > 1`, dataset wrap, and
+Inkling 2 Loop (`num_passes > 1` core-layer `1 / num_passes` scaling):
+
+- Every step's scalar `loss.to_bits()` and `grad_norm.to_bits()` are **0-ULP identical**.
+- Every final trainable parameter tensor (`LoraAdapter::params()`) is **0-ULP identical** (`to_bits()`).
+- Every AdamW moment tensor (`m`, `v`, preserving `-0.0`) and step counter `t` are **0-ULP identical**.
+- `save -> load -> save` produces **byte-for-byte identical** `optimizer_state.safetensors` and
+  `trainer_state.json`.
+- No bounded tolerance band is permitted: any ULP difference between split and contiguous runs is a bug.
+
+## 2. State Crossing a Slice Boundary
+
+Every piece of numerical and scheduling state that affects subsequent steps is persisted and
+restored bit-exactly:
+
+1. **PEFT adapter files (unchanged standard HF PEFT / Unsloth layout):**
+   - `adapter_model.safetensors` (`F32` weights, metadata `format = "pt"`, 3-D `switch_mlp.*` or
+     2-D `mlp.experts.{0..E}.*` under `--peft-experts`, plus `modules_to_save` `F32` masters).
+   - `adapter_config.json` (standard PEFT `LoraConfig` / `Ia3Config`, zero extra keys).
+   - Restored via `LoraAdapter::load_inner` + `install_into` (`LoraAdapter::load_into` semantics),
+     so `modules_to_save` installs `R_dt(master)` cleanly while keeping `s.original` pristine for
+     `--save-merged` and `detach_from`. DoRA `norm = ||W + s B A||_2` is recomputed deterministically
+     from bit-equal `a`, `b`.
+2. **`optimizer_state.safetensors` (sidecar, ignored by PEFT / C11 `rx_model_lora_load`):**
+   - `F32` tensors `m.<canon_name>` and `v.<canon_name>` in exact `LoraAdapter::params()` /
+     `LoraAdapter::param_names()` order, always using canonical 3-D `mlp.switch_mlp.*` keys even
+     when `--peft-experts` unstacked `adapter_model.safetensors`.
+   - Strict `__metadata__` (exact 5 keys; extras refused): `format = "rustymetal.lora-optim"`,
+     `version = "1"`, `checkpoint_id` (deterministic SHA-256), `completed_steps`, `param_count`.
+   - Loaded as owned `F32` `Array`s via `Array::from_slice` directly from an `O_NOFOLLOW`-opened
+     descriptor (preserving `-0.0`, zero mmap views, zero 2x GPU allocation), refusing any
+     non-finite `m` or non-finite / `< 0.0` `v`.
+3. **`trainer_state.json` (sidecar, strict RFC 8259 JSON, unknown/missing keys refused):**
+   - `format = "rustymetal.lora-trainer-state"`, `version = 1`, `checkpoint_id`, and the three
+     sibling SHA-256 digests (`adapter_model_sha256`, `adapter_config_sha256`,
+     `optimizer_state_sha256`).
+   - `base_model_sha256` & `tokenizer_sha256` (streaming `dpo::ref_cache::model_and_tokenizer_sha256`)
+     plus `model_arch_fingerprint` (capturing geometry, weight kind, MoE/hybrid/family, and
+     `inkling2_loop` pass schedule).
+   - `peft_type`, `peft_experts`, `seed` (explicitly restoring `adapter.config.seed`, which PEFT
+     `adapter_config.json` omits), and `dropout_bits` (`f64::to_bits()`).
+   - `completed_steps == dropout_step == AdamW::steps() <= lr_schedule.total_steps`.
+   - Dataset cursor & digest: `dataset_sha256` (over `(tokens, mask)`, `raw_mode`, `no_append_eos`,
+     `pad_id`, and `ChatDelimiters`), `uses_external_data`, `dataset_len`, `batch`, `accum`,
+     `next_example_idx == completed_steps * batch * accum`, `epoch == next_example_idx / dataset_len`,
+     and `shuffle_state: null` (non-null refused fail-closed).
+   - `lr_schedule`: `kind`, `max_lr_bits`, `min_lr_bits`, `warmup_steps`, `total_steps`. Resumed
+     slices always evaluate `sched.lr_at(start_step + local)` against the fixed global `total_steps`.
+   - `adamw`: `b1_bits`, `b2_bits`, `eps_bits`, `weight_decay_bits`, `loraplus_lr_ratio_bits`,
+     `lr_mults_bits`, `wd_mults_bits` (re-derived from `param_lr_mults_for_model` / `param_wd_mults`
+     and bit-asserted on resume).
+   - `params`: 1:1 manifest (`name`, `shape`, `dtype`, `saved_storage_dtype`) matching `LoraAdapter`.
+
+## 3. Streaming Zero-`unsafe` Atomic 4-File Commit & Fail-Closed Guards
+
+- **Zero `unsafe`:** All filesystem checks use safe std/Unix APIs (`symlink_metadata`,
+  `OpenOptionsExt::custom_flags(O_NOFOLLOW)`, `create_new`, `MetadataExt::{dev, ino}`, `sync_all`).
+- **Pre-write & read guards:** Output and resume directories must satisfy `!is_symlink() && is_dir()`;
+  files must satisfy `!is_symlink() && is_file()` before and after `O_NOFOLLOW` open (FIFOs and
+  symlinks fail immediately without blocking). JSON reads are hard-capped at `16,777,216` bytes
+  (16 MiB); `optimizer_state.safetensors` headers are capped at `100 MiB` with exact file-length
+  verification `file_len == data_start + 2 * sum_k(numel(param_k) * 4)`.
+- **Streaming staging:** Both safetensors files stream one tensor at a time through a `<= 8 MiB`
+  `BufWriter` + incremental `Sha256` into `.rmx-ckpt-<tag8>-<rand16>-<pid>-<seq>.partial`
+  (`create_new | O_NOFOLLOW`), guarded by RAII `StagedGuard` (`(dev, ino)` `still_ours()`).
+- **Commit order (`--resume DIR == --out DIR` mmap-safe):** `sync_all()` all 4 staged files,
+  verify `still_ours()` on all 4, then atomically rename in order
+  `adapter_model.safetensors -> adapter_config.json -> optimizer_state.safetensors -> trainer_state.json`
+  (barrier) followed by `dir.sync_all()`. No `O_TRUNC` ever touches a live mmap view.
+- **Pending accumulation:** Checkpointing refuses any pending `LoraTrainer::accumulate` micro-batches
+  via `no_pending()?`.
+- **`--init-adapter DIR`:** Loads adapter weights only via `LoraAdapter::load_into` with fresh
+  `AdamW` (`t = 0`, `m = v = 0`, `dropout_step = 0`, `next = 0`), ignores trainer sidecars, and
+  unlinks stale sidecars after committing new PEFT files when `--init-adapter DIR --out DIR` runs
+  without trainer-state saving.
+
+## 4. Test Obligations
+
+- `crates/rustymetal/tests/lora_resume/` (T1–T5):
+  - T1: `1x6 == 3x2` (`DIR == --out`, GPU & CPU, `checkpoint_every in {0, 1}`) across LoRA, DoRA
+    (`loraplus = 8`), IA³, `modules_to_save`, `rslora`, `--peft-experts`, and non-restarting cursor
+    wrap (`len = 7, 3x3 = 9` across epoch boundary).
+  - T2: `inkling2_loop` (`num_passes = 3`) exact `1/3` `lr_mults` bit assertion + split == contiguous
+    with `dropout > 0`.
+  - T3: `save -> load -> save` byte-identical `optimizer_state.safetensors` + zero-leak
+    (`live_bytes == owned_bytes == mapped_view_bytes == 0`) + peak owned `<= 1.05x`.
+  - T4: quantised MLX 4-bit and GGUF `Q8_0` base split == contiguous (including DoRA).
+  - T5: 7 non-equivalent mutants (`seed = 0`, `t = 0`, local schedule, `next = 0`, zero `m`/`v`,
+    dropped `lr_mults`/`wd_mults`, reordered `accum`) + full tamper/security/fail-closed matrix.
+- `crates/rustymetal/tests/cli_refusals/` (`lora_resume.rs`): pre-load CLI flag refusals +
+  end-to-end `lora-train` `2x2` vs `1x4` CLI parity & sidecar lifecycle.
+- `crates/capi/tests/c_and_python_sampling_lora.rs` (T6): C11 `rx_model_lora_load == RX_OK` on an
+  adapter directory containing `optimizer_state.safetensors` and `trainer_state.json`.

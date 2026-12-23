@@ -74,7 +74,13 @@ full-rank with f32 master weights, [FP_CONTRACT_MODULES_TO_SAVE.md](FP_CONTRACT_
 safetensors checkpoint after training on a dense base, [FP_CONTRACT_LORA_MERGE.md](FP_CONTRACT_LORA_MERGE.md)),
 `--raw` (no chat template; verbatim prompt/response), `--no-append-eos` (omit the trailing
 `turn_close`; a per-row `"append_eos"` boolean overrides it), `--batch B`, `--accum N`,
-`--rslora`, `--seed S`, `--low-mem` (caps the idle Metal buffer pool at 256 MiB),
+`--rslora`, `--seed S`, `--resume DIR` (0-ULP exact resume restoring AdamW `m`/`v`/`t`,
+`dropout_step`, `seed`, dataset cursor, and global `LrSchedule` from `optimizer_state.safetensors`
++ `trainer_state.json`; [FP_CONTRACT_LORA_RESUME.md](FP_CONTRACT_LORA_RESUME.md)),
+`--init-adapter DIR` (warm-start from PEFT weights with fresh AdamW, ignoring sidecars),
+`--max-steps-this-run K` (cap one slice at `K >= 1` steps while keeping `--steps N` as the global
+schedule horizon; auto-implies `--save-trainer-state`), `--save-trainer-state` (persist trainer
+sidecars on single-shot runs), `--low-mem` (caps the idle Metal buffer pool at 256 MiB),
 `--skip-preflight`, `--preflight-only`, `--trace-peak-mem` (training memory preflight, [below](#training-memory-preflight)),
 `--cpu` (legacy `--mlp` / `--linear-attn` flags select `q/k/v/o`
 plus those projections and are mutually exclusive with `--targets`). Pairs

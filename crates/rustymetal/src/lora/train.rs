@@ -565,6 +565,24 @@ impl LoraTrainer {
         self.opt.lr = lr;
     }
 
+    /// Completed optimiser steps used as the Philox dropout step counter.
+    pub fn dropout_step(&self) -> u32 {
+        self.dropout_step
+    }
+
+    /// Read-only reference to the AdamW optimiser state.
+    pub fn opt(&self) -> &AdamW {
+        &self.opt
+    }
+
+    pub(super) fn ensure_no_pending(&self) -> Result<()> {
+        self.no_pending()
+    }
+
+    pub(super) fn from_restored(opt: AdamW, loraplus_lr_ratio: f32, dropout_step: u32) -> Self {
+        LoraTrainer { opt, loraplus_lr_ratio, accum: None, dropout_step }
+    }
+
     fn no_pending(&self) -> Result<()> {
         match &self.accum {
             Some(a) => Err(Error::InvalidArgument(format!("{} accumulated micro-batches are pending: apply or discard them first", a.micro_batches))),

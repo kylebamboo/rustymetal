@@ -141,6 +141,80 @@ impl AdamW {
         self.t
     }
 
+    /// First and second moment buffers `(m, v)` in parameter order (`F32`).
+    pub fn moments(&self) -> (&[Array], &[Array]) {
+        (&self.m, &self.v)
+    }
+
+    /// Reconstruct an [`AdamW`] optimizer from persisted state (`docs/FP_CONTRACT_LORA_RESUME.md`).
+    /// Validates moment counts, `F32` dtypes, matching shapes/devices, finite hyperparameters
+    /// (`lr >= 0`, `b1, b2 in [0, 1)`, `eps > 0`, `weight_decay >= 0`), and optional per-parameter
+    /// multipliers before returning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_state(
+        t: u32,
+        m: Vec<Array>,
+        v: Vec<Array>,
+        lr: f32,
+        b1: f32,
+        b2: f32,
+        eps: f32,
+        weight_decay: f32,
+        lr_mults: Option<Vec<f32>>,
+        wd_mults: Option<Vec<f32>>,
+    ) -> Result<Self> {
+        let bad = |reason: String| Error::InvalidArgument(format!("AdamW::from_state: {reason}"));
+        if m.len() != v.len() {
+            return Err(bad(format!("m length {} does not match v length {}", m.len(), v.len())));
+        }
+        for (k, (mk, vk)) in m.iter().zip(&v).enumerate() {
+            if mk.dtype() != Dtype::F32 {
+                return Err(bad(format!("m[{k}] has dtype {:?}, expected F32", mk.dtype())));
+            }
+            if vk.dtype() != Dtype::F32 {
+                return Err(bad(format!("v[{k}] has dtype {:?}, expected F32", vk.dtype())));
+            }
+            if mk.shape() != vk.shape() {
+                return Err(bad(format!("moment {k} shape mismatch: m {:?} vs v {:?}", mk.shape(), vk.shape())));
+            }
+            if mk.device() != vk.device() {
+                return Err(bad(format!("moment {k} device mismatch: m {:?} vs v {:?}", mk.device(), vk.device())));
+            }
+        }
+        if !(lr.is_finite() && lr >= 0.0) {
+            return Err(bad(format!("lr {lr} must be finite and >= 0")));
+        }
+        if !(b1.is_finite() && (0.0..1.0).contains(&b1)) {
+            return Err(bad(format!("b1 {b1} must be finite and in [0, 1)")));
+        }
+        if !(b2.is_finite() && (0.0..1.0).contains(&b2)) {
+            return Err(bad(format!("b2 {b2} must be finite and in [0, 1)")));
+        }
+        if !(eps.is_finite() && eps > 0.0) {
+            return Err(bad(format!("eps {eps} must be finite and > 0")));
+        }
+        if !(weight_decay.is_finite() && weight_decay >= 0.0) {
+            return Err(bad(format!("weight_decay {weight_decay} must be finite and >= 0")));
+        }
+        if let Some(ref ms) = lr_mults {
+            if ms.len() != m.len() {
+                return Err(bad(format!("lr_mults length {} does not match parameter count {}", ms.len(), m.len())));
+            }
+            if let Some((i, &c)) = ms.iter().enumerate().find(|(_, c)| !(c.is_finite() && **c >= 0.0)) {
+                return Err(bad(format!("lr_mults[{i}] = {c} must be finite and >= 0")));
+            }
+        }
+        if let Some(ref ms) = wd_mults {
+            if ms.len() != m.len() {
+                return Err(bad(format!("wd_mults length {} does not match parameter count {}", ms.len(), m.len())));
+            }
+            if let Some((i, &c)) = ms.iter().enumerate().find(|(_, c)| !(c.is_finite() && **c >= 0.0)) {
+                return Err(bad(format!("wd_mults[{i}] = {c} must be finite and >= 0")));
+            }
+        }
+        Ok(AdamW { lr, b1, b2, eps, weight_decay, lr_mults, wd_mults, t, m, v })
+    }
+
     /// One update: returns the new parameters (lazy) and advances the state. Evaluate the
     /// returned parameters each step to keep graphs short (the state is evaluated with them:
     /// arrays held outside the graph are always materialised).
@@ -254,6 +328,17 @@ pub enum LrScheduleKind {
     Constant,
     Cosine,
     Linear,
+}
+
+impl LrScheduleKind {
+    /// Canonical lowercase name (`"constant"`, `"cosine"`, `"linear"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Constant => "constant",
+            Self::Cosine => "cosine",
+            Self::Linear => "linear",
+        }
+    }
 }
 
 impl std::str::FromStr for LrScheduleKind {
@@ -371,5 +456,40 @@ mod tests {
         assert_eq!(lin.lr_at(0).to_bits(), 1e-3f32.to_bits());
         assert!((lin.lr_at(2) - 6e-4).abs() < 1e-9);
         assert_eq!(lin.lr_at(4).to_bits(), 2e-4f32.to_bits());
+    }
+
+    #[test]
+    fn adamw_from_state() {
+        let m0 = Array::from_slice(&[1.0, -0.0], &[2], crate::Device::Cpu).unwrap();
+        let v0 = Array::from_slice(&[0.25, 0.5], &[2], crate::Device::Cpu).unwrap();
+        let ok = AdamW::from_state(3, vec![m0.clone()], vec![v0.clone()], 1e-3, 0.9, 0.999, 1e-8, 0.01, Some(vec![2.0]), Some(vec![0.0])).unwrap();
+        assert_eq!(ok.steps(), 3);
+        assert_eq!(ok.moments().0.len(), 1);
+        assert_eq!(ok.moments().1.len(), 1);
+        assert_eq!(ok.moments().0[0].to_bits().unwrap(), m0.to_bits().unwrap());
+        assert_eq!(ok.lr_mults(), Some(&[2.0][..]));
+        assert_eq!(ok.wd_mults(), Some(&[0.0][..]));
+
+        let err_msg = |r: Result<AdamW>| r.err().unwrap().to_string();
+        assert!(err_msg(AdamW::from_state(0, vec![m0.clone()], vec![], 1e-3, 0.9, 0.999, 1e-8, 0.0, None, None)).contains("AdamW::from_state:"));
+        let f16 = m0.try_astype(Dtype::F16).unwrap();
+        assert!(err_msg(AdamW::from_state(0, vec![f16.clone()], vec![v0.clone()], 1e-3, 0.9, 0.999, 1e-8, 0.0, None, None)).contains("AdamW::from_state:"));
+        assert!(err_msg(AdamW::from_state(0, vec![m0.clone()], vec![f16], 1e-3, 0.9, 0.999, 1e-8, 0.0, None, None)).contains("AdamW::from_state:"));
+        let bad_shape = Array::from_slice(&[0.0, 0.0, 0.0], &[3], crate::Device::Cpu).unwrap();
+        assert!(err_msg(AdamW::from_state(0, vec![m0.clone()], vec![bad_shape], 1e-3, 0.9, 0.999, 1e-8, 0.0, None, None)).contains("AdamW::from_state:"));
+        for (lr, b1, b2, eps, wd) in [
+            (-1.0, 0.9, 0.999, 1e-8, 0.0),
+            (f32::NAN, 0.9, 0.999, 1e-8, 0.0),
+            (1e-3, 1.0, 0.999, 1e-8, 0.0),
+            (1e-3, -0.1, 0.999, 1e-8, 0.0),
+            (1e-3, 0.9, 1.0, 1e-8, 0.0),
+            (1e-3, 0.9, 0.999, 0.0, 0.0),
+            (1e-3, 0.9, 0.999, 1e-8, -0.01),
+        ] {
+            assert!(err_msg(AdamW::from_state(0, vec![m0.clone()], vec![v0.clone()], lr, b1, b2, eps, wd, None, None)).contains("AdamW::from_state:"));
+        }
+        assert!(err_msg(AdamW::from_state(0, vec![m0.clone()], vec![v0.clone()], 1e-3, 0.9, 0.999, 1e-8, 0.0, Some(vec![]), None)).contains("AdamW::from_state:"));
+        assert!(err_msg(AdamW::from_state(0, vec![m0.clone()], vec![v0.clone()], 1e-3, 0.9, 0.999, 1e-8, 0.0, Some(vec![-1.0]), None)).contains("AdamW::from_state:"));
+        assert!(err_msg(AdamW::from_state(0, vec![m0.clone()], vec![v0.clone()], 1e-3, 0.9, 0.999, 1e-8, 0.0, None, Some(vec![f32::INFINITY]))).contains("AdamW::from_state:"));
     }
 }

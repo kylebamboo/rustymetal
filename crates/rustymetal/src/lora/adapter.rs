@@ -14,7 +14,7 @@ use super::dora::{self, DoraBase, DoraState};
 use super::ia3::Ia3Config;
 use super::io::peft_prefix;
 use super::saved::{self, SavedKind, SavedModule};
-use super::{LoraConfig, Module};
+use super::{LoraConfig, Module, PEFT_PREFIX};
 use crate::nn::LlamaModel;
 use crate::random::Key;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
@@ -76,6 +76,12 @@ impl LoraAdapter {
     /// IA³ configuration if this adapter was created or loaded with `peft_type = "IA3"`.
     pub fn ia3_config(&self) -> Option<&Ia3Config> {
         self.ia3_cfg.as_ref()
+    }
+
+    /// Update the Philox dropout seed on `self.config` (restored on `--resume`, since PEFT
+    /// `adapter_config.json` does not store `seed`).
+    pub fn set_seed(&mut self, seed: u64) {
+        self.config.seed = seed;
     }
 
     /// Fresh adapters for `model` (docs/FP_CONTRACT.md "LoRA", initialisation): B = +0, A
@@ -209,6 +215,44 @@ impl LoraAdapter {
             }
         }
         out.extend(self.saved.iter().map(|s| s.master.clone()));
+        out
+    }
+
+    /// Canonical parameter names in the exact order of [`LoraAdapter::params`]: packed 3-D
+    /// `mlp.switch_mlp.*` keys for MoE experts (even when saved with `--peft-experts`), followed by
+    /// `modules_to_save` PEFT names.
+    pub fn param_names(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.lora_param_count() + self.saved.len());
+        for (i, slots) in self.layers.iter().enumerate() {
+            for m in Module::ALL {
+                if let Some(l) = &slots[m.index()] {
+                    let path = if l.num_experts().is_some() {
+                        format!("{}layers.{i}.mlp.switch_mlp.{}", self.prefix, m.name())
+                    } else {
+                        m.path_in(&self.prefix, i)
+                    };
+                    if l.ia3.is_some() {
+                        out.push(format!("{PEFT_PREFIX}{path}.ia3_l"));
+                    } else {
+                        out.push(format!("{PEFT_PREFIX}{path}.lora_A.weight"));
+                        out.push(format!("{PEFT_PREFIX}{path}.lora_B.weight"));
+                        if l.dora.is_some() {
+                            out.push(format!("{PEFT_PREFIX}{path}.lora_magnitude_vector"));
+                        }
+                    }
+                }
+            }
+        }
+        out.extend(self.saved.iter().map(|s| s.kind.peft_name(&self.prefix)));
+        out
+    }
+
+    /// Per-parameter storage dtype (`None` for LoRA/DoRA/IA³ tensors, `Some(dt)` for
+    /// `modules_to_save` entries), matching [`LoraAdapter::params`] order.
+    pub(crate) fn param_saved_storage_dtypes(&self) -> Vec<Option<Dtype>> {
+        let n_lora = self.lora_param_count();
+        let mut out = vec![None; n_lora];
+        out.extend(self.saved.iter().map(|s| Some(s.target_dtype)));
         out
     }
 
