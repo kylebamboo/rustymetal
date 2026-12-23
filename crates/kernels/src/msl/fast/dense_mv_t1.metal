@@ -1,8 +1,11 @@
 // Tier T1 decode matvec (`ExecMode::Fast`): `out[b, n] = sum_k A[b, k] * B[b, k, n]` for one activation row
-// per batch entry (`M == 1`), f16 / bf16 / f32 operands, f32 accumulation, one rounding to the output type.
+// per batch entry (`M == 1`), f16 / bf16 / f32 operands (plus mixed F32 activation x F16/BF16 weight -> F32),
+// f32 accumulation, one rounding to the output type.
 // The reduction over K is split across simdgroups and lanes (a fixed order, but not the T2 sequential
 // chain), so results differ from the exact tier in the last bits only. Two layouts of B:
-//   `nc`: B is N-contiguous (`b_cs == 1`, rows of N elements: the absorbed MLA `W_uk` / `W_uv`).
+//   `nc` / `nc64`: B is N-contiguous (`b_cs == 1`, rows of N elements: the absorbed MLA `W_uk` / `W_uv`).
+//                  Both 128-col (`NSG=8`) and 64-col (`NSG=4`) use the exact same 8-way K split and fixed
+//                  reduction order, so `nc64` == `nc` and `f32_w{16,bf16}` == F32-widened `f32` at 0 ULP.
 //   `kc`: B is K-contiguous (`b_rs == 1`, rows of K elements: a checkpoint `[N, K]` Linear weight); used for
 //         narrow outputs (the MoE router), where the exact kernel has too few threadgroups to cover its tiles.
 
@@ -12,12 +15,15 @@ struct T1MvParams {
     long b_bs, b_rs, b_cs, b_off;
 };
 
-// 8 simdgroups x 32 lanes. A threadgroup owns 128 output columns of one batch entry; lane `l` of every
-// simdgroup holds columns `4 l .. 4 l + 3` and simdgroup `s` accumulates the rows `k = s mod 8`.
-template <typename T, typename OT>
+// `COLS_PER_TG == 128`: 8 simdgroups x 32 lanes (256 threads). A threadgroup owns 128 output columns of one
+// batch entry; lane `l` holds columns `4 l .. 4 l + 3` and simdgroup `s` accumulates rows `k = s mod 8`.
+// `COLS_PER_TG == 64`: 4 simdgroups x 32 lanes (128 threads). A threadgroup owns 64 output columns; half-warp
+// `col_lane = lane & 15` holds columns `4 col_lane .. 4 col_lane + 3` and `k_slot = sg_id * 2 + (lane >> 4)`
+// accumulates rows `k = k_slot mod 8` (identical 8-way K split and reduction order -> 0-ULP identical to 128-col).
+template <typename TA, typename TB, typename OT, uint COLS_PER_TG>
 [[kernel]] void t1_dense_mv_nc(
-    device const T*        A [[buffer(0)]],
-    device const T*        B [[buffer(1)]],
+    device const TA*       A [[buffer(0)]],
+    device const TB*       B [[buffer(1)]],
     device OT*             C [[buffer(2)]],
     constant T1MvParams&   P [[buffer(3)]],
     uint3                  tg    [[threadgroup_position_in_grid]],
@@ -25,39 +31,42 @@ template <typename T, typename OT>
     uint                   sg_id [[simdgroup_index_in_threadgroup]],
     uint                   lane  [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint NSG = 8u;
+    constexpr uint K_STRIDE = 8u;
     constexpr uint UNROLL = 4u;
+    constexpr uint COL_LANES = COLS_PER_TG / 4u;
     const uint batch = tg.y;
     if (batch >= P.batch) return; // uniform across the threadgroup
-    const uint col0 = tg.x * 128u + lane * 4u;
+    const uint col_lane = (COLS_PER_TG == 128u) ? lane : (lane & 15u);
+    const uint k_slot = (COLS_PER_TG == 128u) ? sg_id : (sg_id * 2u + (lane >> 4));
+    const uint col0 = tg.x * COLS_PER_TG + col_lane * 4u;
     const bool active = col0 < P.n;
-    device const T* a = A + P.a_off + long(batch) * P.a_bs;
-    device const T* b = B + P.b_off + long(batch) * P.b_bs + col0;
+    device const TA* a = A + P.a_off + long(batch) * P.a_bs;
+    device const TB* b = B + P.b_off + long(batch) * P.b_bs + col0;
 
     float4 acc = float4(0.0f);
-    uint k = sg_id;
-    for (; k + (UNROLL - 1u) * NSG < P.k; k += UNROLL * NSG) {
+    uint k = k_slot;
+    for (; k + (UNROLL - 1u) * K_STRIDE < P.k; k += UNROLL * K_STRIDE) {
         float av[UNROLL];
-        vec<T, 4> bv[UNROLL];
+        vec<TB, 4> bv[UNROLL];
         _Pragma("unroll") for (uint u = 0u; u < UNROLL; ++u) {
-            av[u] = float(a[k + u * NSG]);
-            bv[u] = active ? *reinterpret_cast<device const vec<T, 4>*>(b + long(k + u * NSG) * P.b_rs)
-                           : vec<T, 4>(0);
+            av[u] = float(a[k + u * K_STRIDE]);
+            bv[u] = active ? *reinterpret_cast<device const vec<TB, 4>*>(b + long(k + u * K_STRIDE) * P.b_rs)
+                           : vec<TB, 4>(0);
         }
         _Pragma("unroll") for (uint u = 0u; u < UNROLL; ++u) acc = fma(float4(av[u]), float4(bv[u]), acc);
     }
-    for (; k < P.k; k += NSG) {
-        const vec<T, 4> bv = active ? *reinterpret_cast<device const vec<T, 4>*>(b + long(k) * P.b_rs) : vec<T, 4>(0);
+    for (; k < P.k; k += K_STRIDE) {
+        const vec<TB, 4> bv = active ? *reinterpret_cast<device const vec<TB, 4>*>(b + long(k) * P.b_rs) : vec<TB, 4>(0);
         acc = fma(float4(float(a[k])), float4(bv), acc);
     }
 
-    threadgroup float4 red[NSG][32];
-    red[sg_id][lane] = acc;
+    threadgroup float4 red[K_STRIDE][COL_LANES];
+    red[k_slot][col_lane] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 32u) {
+    if (tid < COL_LANES) {
         float4 s = red[0][tid];
-        _Pragma("unroll") for (uint i = 1u; i < NSG; ++i) s += red[i][tid];
-        const uint c = tg.x * 128u + tid * 4u;
+        _Pragma("unroll") for (uint i = 1u; i < K_STRIDE; ++i) s += red[i][tid];
+        const uint c = tg.x * COLS_PER_TG + tid * 4u;
         if (c < P.n) {
             device OT* o = C + ulong(batch) * P.n + c;
             o[0] = OT(s.x);
@@ -161,11 +170,21 @@ template <typename In, typename Out, uint MR>
     }
 }
 
-RX_INSTANTIATE("t1_dense_mv_nc_f32",      t1_dense_mv_nc, float,  float)
-RX_INSTANTIATE("t1_dense_mv_nc_f16",      t1_dense_mv_nc, half,   half)
-RX_INSTANTIATE("t1_dense_mv_nc_f16_f32",  t1_dense_mv_nc, half,   float)
-RX_INSTANTIATE("t1_dense_mv_nc_bf16",     t1_dense_mv_nc, bfloat, bfloat)
-RX_INSTANTIATE("t1_dense_mv_nc_bf16_f32", t1_dense_mv_nc, bfloat, float)
+RX_INSTANTIATE("t1_dense_mv_nc_f32",         t1_dense_mv_nc, float,  float,  float,  128)
+RX_INSTANTIATE("t1_dense_mv_nc_f16",         t1_dense_mv_nc, half,   half,   half,   128)
+RX_INSTANTIATE("t1_dense_mv_nc_f16_f32",     t1_dense_mv_nc, half,   half,   float,  128)
+RX_INSTANTIATE("t1_dense_mv_nc_bf16",        t1_dense_mv_nc, bfloat, bfloat, bfloat, 128)
+RX_INSTANTIATE("t1_dense_mv_nc_bf16_f32",    t1_dense_mv_nc, bfloat, bfloat, float,  128)
+RX_INSTANTIATE("t1_dense_mv_nc_f32_w16",     t1_dense_mv_nc, float,  half,   float,  128)
+RX_INSTANTIATE("t1_dense_mv_nc_f32_wbf16",   t1_dense_mv_nc, float,  bfloat, float,  128)
+
+RX_INSTANTIATE("t1_dense_mv_nc64_f32",       t1_dense_mv_nc, float,  float,  float,  64)
+RX_INSTANTIATE("t1_dense_mv_nc64_f16",       t1_dense_mv_nc, half,   half,   half,   64)
+RX_INSTANTIATE("t1_dense_mv_nc64_f16_f32",   t1_dense_mv_nc, half,   half,   float,  64)
+RX_INSTANTIATE("t1_dense_mv_nc64_bf16",      t1_dense_mv_nc, bfloat, bfloat, bfloat, 64)
+RX_INSTANTIATE("t1_dense_mv_nc64_bf16_f32",  t1_dense_mv_nc, bfloat, bfloat, float,  64)
+RX_INSTANTIATE("t1_dense_mv_nc64_f32_w16",   t1_dense_mv_nc, float,  half,   float,  64)
+RX_INSTANTIATE("t1_dense_mv_nc64_f32_wbf16", t1_dense_mv_nc, float,  bfloat, float,  64)
 RX_INSTANTIATE("t1_dense_mv_kc_f32",      t1_dense_mv_kc, float,  float)
 RX_INSTANTIATE("t1_dense_mv_kc_f16",      t1_dense_mv_kc, half,   half)
 RX_INSTANTIATE("t1_dense_mv_kc_f16_f32",  t1_dense_mv_kc, half,   float)

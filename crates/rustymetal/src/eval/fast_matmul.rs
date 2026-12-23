@@ -72,22 +72,136 @@ fn mv_bytes(p: &MatmulParams) -> [u8; 64] {
     out
 }
 
-/// Which decode matvec a node runs, if any: `nc` (N-contiguous B, `t1_dense_mv_nc_*`) or `kc` (K-contiguous
-/// B with at most [`MV_KC_MAX_N`] columns, `t1_dense_mv_kc_*`); `M == 1`, f16 / bf16 / f32 operands and
-/// vector-aligned strides. Anything else keeps the exact-chain matvec.
-fn decode_matvec(p: &MatmulParams, in_dt: crate::Dtype, out_dt: crate::Dtype) -> Option<&'static str> {
-    let dt_ok = matches!(in_dt, crate::Dtype::F16 | crate::Dtype::BF16 | crate::Dtype::F32) && (out_dt == in_dt || out_dt == crate::Dtype::F32);
+/// Decode matvec kernel geometry selected by [`decode_matvec`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeMvKind {
+    /// 128-col/TG (`NSG = 8`, 256 threads), N-contiguous B (`t1_dense_mv_nc_*`).
+    Nc128,
+    /// 64-col/TG (`NSG = 4`, 128 threads), N-contiguous B (`t1_dense_mv_nc64_*`), 0-ULP identical 8-way K split.
+    Nc64,
+    /// 4-col/TG (`NSG = 4`, 128 threads), K-contiguous B (`t1_dense_mv_kc_*`).
+    Kc,
+}
+
+/// Minimum 128-col threadgroups (`ceil(N / 128) * batch`) for `t1_dense_mv_nc` (`NSG = 8`, 256 threads).
+/// Below this floor, dispatch 64-col/TG `t1_dense_mv_nc64` (`NSG = 4`, 128 threads, 0-ULP identical 8-way
+/// K split) to double GPU occupancy on wide chips (M3 Ultra 80 cores, GLM-4.7-Flash MLA `H = 20`:
+/// `W_uv` `N = 256` goes 40 -> 80 TGs, `W_uk` `N = 512` goes 80 -> 160 TGs).
+pub(crate) const MV_NC_64_MAX_TGS128: usize = 160;
+
+/// Which decode matvec a node runs, if any: `Nc128` / `Nc64` (N-contiguous B, `t1_dense_mv_nc*`) or
+/// `Kc` (K-contiguous B with at most [`MV_KC_MAX_N`] columns, `t1_dense_mv_kc_*`); `M == 1`,
+/// f16 / bf16 / f32 operands (plus mixed `F32 x F16/BF16 -> F32` for N-contiguous B) and
+/// vector-aligned strides. Anything else keeps the exact-chain matvec (or widens mixed weights).
+pub(crate) fn decode_matvec(
+    p: &MatmulParams,
+    a_dt: crate::Dtype,
+    b_dt: crate::Dtype,
+    out_dt: crate::Dtype,
+) -> Option<(DecodeMvKind, &'static str)> {
+    let (mixed_w16, tag) = if a_dt == b_dt {
+        let dt_ok = matches!(a_dt, crate::Dtype::F16 | crate::Dtype::BF16 | crate::Dtype::F32)
+            && (out_dt == a_dt || out_dt == crate::Dtype::F32);
+        if !dt_ok {
+            return None;
+        }
+        (false, matmul::dtype_tag(a_dt, out_dt))
+    } else if a_dt == crate::Dtype::F32 && out_dt == crate::Dtype::F32 {
+        match b_dt {
+            crate::Dtype::F16 => (true, "f32_w16"),
+            crate::Dtype::BF16 => (true, "f32_wbf16"),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
     let aligned4 = |v: i64| v >= 0 && v % 4 == 0;
-    if !dt_ok || p.m != 1 || p.n == 0 || p.k == 0 || p.a_cs != 1 || ![p.a_bs, p.a_off, p.b_bs, p.b_off].into_iter().all(aligned4) {
+    if p.m != 1
+        || p.n == 0
+        || p.k == 0
+        || p.batch == 0
+        || p.a_cs != 1
+        || ![p.a_bs, p.a_off, p.b_bs, p.b_off].into_iter().all(aligned4)
+    {
         return None;
     }
     if p.b_cs == 1 && p.b_rs != 1 && p.n.is_multiple_of(4) && aligned4(p.b_rs) {
-        Some("nc")
-    } else if p.b_rs == 1 && p.b_cs != 1 && p.n <= MV_KC_MAX_N && p.k.is_multiple_of(8) && aligned4(p.b_cs) {
-        Some("kc")
+        let tgs128 = (p.n as usize).div_ceil(128).saturating_mul(p.batch as usize);
+        let kind = if tgs128 < MV_NC_64_MAX_TGS128 { DecodeMvKind::Nc64 } else { DecodeMvKind::Nc128 };
+        Some((kind, tag))
+    } else if !mixed_w16 && p.b_rs == 1 && p.b_cs != 1 && p.n <= MV_KC_MAX_N && p.k.is_multiple_of(8) && aligned4(p.b_cs) {
+        Some((DecodeMvKind::Kc, tag))
     } else {
         None
     }
+}
+
+/// Widen a 16-bit weight view `B` to contiguous `F32` scratch when a mixed `F32 x F16/BF16`
+/// `Prim::FastMatmul` is ineligible for `t1_dense_mv_nc*` (e.g. `M > 1` prefill, odd `N`,
+/// K-contiguous `B`, or unaligned offsets/strides).
+fn widen_b_to_f32(
+    ctx: &kernels::Context,
+    enc: &NodeEncoder<'_>,
+    b_dt: crate::Dtype,
+    p: &MatmulParams,
+    b_in: &Arc<Storage>,
+    scratch: &mut Vec<Arc<Storage>>,
+) -> Result<(MatmulParams, Arc<Storage>, usize)> {
+    if p.k == 0 || p.n == 0 || p.batch == 0 {
+        return Ok((*p, Arc::clone(b_in), 0));
+    }
+    let bcast_batch = p.b_bs == 0;
+    let cast_batch = if bcast_batch { 1usize } else { p.batch as usize };
+    let elems = cast_batch
+        .checked_mul(p.k as usize)
+        .and_then(|v| v.checked_mul(p.n as usize))
+        .ok_or_else(|| kernels::metal::Error::Unsupported("mixed matmul weight size overflows".into()))?;
+    let elems_u32 = u32::try_from(elems)
+        .map_err(|_| kernels::metal::Error::Unsupported("mixed matmul weight size beyond 2^32-1".into()))?;
+    let bytes = elems
+        .checked_mul(4)
+        .ok_or_else(|| kernels::metal::Error::Unsupported("mixed matmul weight byte size overflows".into()))?;
+    let out_buf = Arc::new(Storage::alloc(bytes)?);
+    let mut a_strides = [0i64; kernels::MAX_DIMS];
+    let mut shape = [1u32; kernels::MAX_DIMS];
+    let ndim = if bcast_batch {
+        shape[0] = p.k;
+        shape[1] = p.n;
+        a_strides[0] = p.b_rs;
+        a_strides[1] = p.b_cs;
+        2u32
+    } else {
+        shape[0] = p.batch;
+        shape[1] = p.k;
+        shape[2] = p.n;
+        a_strides[0] = p.b_bs;
+        a_strides[1] = p.b_rs;
+        a_strides[2] = p.b_cs;
+        3u32
+    };
+    let layout = kernels::Layout1 {
+        a_strides,
+        shape,
+        a_off: p.b_off,
+        ndim,
+        n: elems_u32,
+    };
+    let pso = ctx.pipeline(&format!("cast_strided_{}_f32", b_dt.name()))?;
+    enc.set_pipeline(&pso);
+    enc.set_buffer(0, b_in.buffer(), 0);
+    enc.set_buffer(1, out_buf.buffer(), 0);
+    enc.set_bytes(2, &layout.to_bytes());
+    enc.dispatch_threads(MTLSize::x(elems), MTLSize::x(kernels::THREADGROUP));
+    scratch.push(Arc::clone(&out_buf));
+    let kn = i64::from(p.k) * i64::from(p.n);
+    let p_out = MatmulParams {
+        b_bs: if bcast_batch { 0 } else { kn },
+        b_rs: i64::from(p.n),
+        b_cs: 1,
+        b_off: 0,
+        ..*p
+    };
+    Ok((p_out, out_buf, 1))
 }
 
 /// Widest output for which the K-contiguous decode matvec replaces the exact one (the exact `matvec1n` covers
@@ -148,46 +262,84 @@ pub(crate) fn encode_gpu(
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
     let p = matmul_params(&inputs[0], &inputs[1])?;
-    let tag = matmul::dtype_tag(inputs[0].dtype(), node.dtype());
-    if let Some(kind) = decode_matvec(&p, inputs[0].dtype(), node.dtype()) {
-        let pso = ctx.pipeline(&format!("t1_dense_mv_{kind}_{tag}"))?;
+    let a_dt = inputs[0].dtype();
+    let b_dt = inputs[1].dtype();
+    let out_dt = node.dtype();
+    if let Some((kind, mv_tag)) = decode_matvec(&p, a_dt, b_dt, out_dt) {
+        let prefix = match kind {
+            DecodeMvKind::Nc128 => "t1_dense_mv_nc",
+            DecodeMvKind::Nc64 => "t1_dense_mv_nc64",
+            DecodeMvKind::Kc => "t1_dense_mv_kc",
+        };
+        let pso = ctx.pipeline(&format!("{prefix}_{mv_tag}"))?;
         enc.set_pipeline(&pso);
         enc.set_buffer(0, ins[0].buffer(), 0);
         enc.set_buffer(1, ins[1].buffer(), 0);
         enc.set_buffer(2, out.buffer(), 0);
         enc.set_bytes(3, &mv_bytes(&p));
         let batch = p.batch as usize;
-        if kind == "nc" {
-            enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(128), batch, 1), MTLSize::x(256));
-        } else {
-            enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(4), batch, 1), MTLSize::x(128));
+        match kind {
+            DecodeMvKind::Nc128 => {
+                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(128), batch, 1), MTLSize::x(256));
+            }
+            DecodeMvKind::Nc64 => {
+                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(64), batch, 1), MTLSize::x(128));
+            }
+            DecodeMvKind::Kc => {
+                enc.dispatch_threadgroups(MTLSize::new((p.n as usize).div_ceil(4), batch, 1), MTLSize::x(128));
+            }
         }
         return Ok(1);
     }
-    if let Some(mr) = decode_matvec_mr(&p, inputs[0].dtype(), node.dtype()) {
+    let mut dispatches = 0usize;
+    let (p, b_storage) = if a_dt != b_dt {
+        if a_dt != crate::Dtype::F32 || !matches!(b_dt, crate::Dtype::F16 | crate::Dtype::BF16) || out_dt != crate::Dtype::F32 {
+            return Err(kernels::metal::Error::Internal(format!(
+                "unsupported mixed FastMatmul dtypes ({a_dt:?}, {b_dt:?}) -> {out_dt:?}"
+            )));
+        }
+        let (p_w, b_w, cast_d) = widen_b_to_f32(ctx, enc, b_dt, &p, &ins[1], scratch)?;
+        dispatches += cast_d;
+        if p_w.m == 1 {
+            // Ineligible M == 1 mixed shape falls back directly to exact T2 `matmul`.
+            let (pso, narrow) = matmul::plain_pipeline(ctx, &p_w, "f32")?;
+            enc.set_pipeline(&pso);
+            enc.set_buffer(0, ins[0].buffer(), 0);
+            enc.set_buffer(1, b_w.buffer(), 0);
+            enc.set_buffer(2, out.buffer(), 0);
+            enc.set_bytes(3, &p_w.to_bytes());
+            matmul::dispatch_plain(enc, &p_w, narrow, pso.max_total_threads_per_threadgroup())?;
+            return Ok(dispatches + 1);
+        }
+        (p_w, b_w)
+    } else {
+        (p, Arc::clone(&ins[1]))
+    };
+    let tag = matmul::dtype_tag(a_dt, out_dt);
+    if let Some(mr) = decode_matvec_mr(&p, a_dt, out_dt) {
         let pso = ctx.pipeline(&format!("t1_dense_mv_kc_{mr}_{tag}"))?;
         let dp = T1DenseParams::from_matmul(&p);
         enc.set_pipeline(&pso);
         enc.set_buffer(0, ins[0].buffer(), 0);
-        enc.set_buffer(1, ins[1].buffer(), 0);
+        enc.set_buffer(1, b_storage.buffer(), 0);
         enc.set_buffer(2, out.buffer(), 0);
         enc.set_bytes(3, &dp.to_bytes());
         enc.dispatch_threadgroups(
             MTLSize::new((p.n as usize).div_ceil(8), 1, p.batch as usize),
             MTLSize::x(128),
         );
-        return Ok(1);
+        return Ok(dispatches + 1);
     }
     let allow_sk_m4 = p.m >= 4 && p.m <= 32 && p.k >= 512;
     if !ctx.caps.simdgroup_f16_f32 || (!super::params::use_t1_gemm(p.m) && !allow_sk_m4) || p.k == 0 {
         let (pso, narrow) = matmul::plain_pipeline(ctx, &p, tag)?;
         enc.set_pipeline(&pso);
         enc.set_buffer(0, ins[0].buffer(), 0);
-        enc.set_buffer(1, ins[1].buffer(), 0);
+        enc.set_buffer(1, b_storage.buffer(), 0);
         enc.set_buffer(2, out.buffer(), 0);
         enc.set_bytes(3, &p.to_bytes());
         matmul::dispatch_plain(enc, &p, narrow, pso.max_total_threads_per_threadgroup())?;
-        return Ok(1);
+        return Ok(dispatches + 1);
     }
 
     let dp = T1DenseParams::from_matmul(&p);
@@ -217,13 +369,13 @@ pub(crate) fn encode_gpu(
             if split_shift >= 1 {
                 let splits = 1usize << split_shift;
                 let partials = Arc::new(Storage::alloc(splits * out_elems * 4)?);
-                let in_tag = inputs[0].dtype().name();
-                let out_tag = node.dtype().name();
+                let in_tag = a_dt.name();
+                let out_tag = out_dt.name();
                 let kname = format!("t1_dense_mm16_sk_{in_tag}");
                 let pso = ctx.pipeline(&kname)?;
                 enc.set_pipeline(&pso);
                 enc.set_buffer(0, ins[0].buffer(), 0);
-                enc.set_buffer(1, ins[1].buffer(), 0);
+                enc.set_buffer(1, b_storage.buffer(), 0);
                 enc.set_buffer(2, partials.buffer(), 0);
                 enc.set_bytes(3, &dp.to_bytes());
                 enc.set_value(4, split_shift);
@@ -243,7 +395,7 @@ pub(crate) fn encode_gpu(
                 enc.set_value(3, splits as u32);
                 enc.dispatch_threads(MTLSize::x(out_elems), MTLSize::x(256));
                 scratch.push(partials);
-                return Ok(2);
+                return Ok(dispatches + 2);
             }
         }
     }
@@ -252,11 +404,11 @@ pub(crate) fn encode_gpu(
         let (pso, narrow) = matmul::plain_pipeline(ctx, &p, tag)?;
         enc.set_pipeline(&pso);
         enc.set_buffer(0, ins[0].buffer(), 0);
-        enc.set_buffer(1, ins[1].buffer(), 0);
+        enc.set_buffer(1, b_storage.buffer(), 0);
         enc.set_buffer(2, out.buffer(), 0);
         enc.set_bytes(3, &p.to_bytes());
         matmul::dispatch_plain(enc, &p, narrow, pso.max_total_threads_per_threadgroup())?;
-        return Ok(1);
+        return Ok(dispatches + 1);
     }
 
     let (bm, bn, tg_threads, kname) = if p.m <= 16 {
@@ -269,7 +421,7 @@ pub(crate) fn encode_gpu(
     let pso = ctx.pipeline(&kname)?;
     enc.set_pipeline(&pso);
     enc.set_buffer(0, ins[0].buffer(), 0);
-    enc.set_buffer(1, ins[1].buffer(), 0);
+    enc.set_buffer(1, b_storage.buffer(), 0);
     enc.set_buffer(2, out.buffer(), 0);
     enc.set_bytes(3, &dp.to_bytes());
     let grid = MTLSize::new(
@@ -278,5 +430,5 @@ pub(crate) fn encode_gpu(
         p.batch as usize,
     );
     enc.dispatch_threadgroups(grid, MTLSize::x(tg_threads));
-    Ok(1)
+    Ok(dispatches + 1)
 }

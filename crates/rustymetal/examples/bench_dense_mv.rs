@@ -89,4 +89,27 @@ fn main() {
         let d = ye.iter().zip(&yf).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         println!("{name} {dt:?}: exact {te:7.1} us, fast {tf:7.1} us ({:5.0} GB/s), max diff {d:.2e}", gb / (tf * 1e-6));
     }
+
+    // Mixed F32 activation x native 16-bit W_uk/W_uv (`t1_dense_mv_nc64_f32_w{16,bf16}`):
+    // verifies half-DRAM-read speedup and strict 0-ULP parity vs F32-widened `t1_dense_mv_nc64_f32`.
+    let mixed_cases: &[(&str, Vec<usize>, Vec<usize>)] = &[
+        ("W_uk  nc64 [20,1,192] @ [20,192,512]", vec![20, 1, 192], vec![20, 192, 512]),
+        ("W_uv  nc64 [20,1,512] @ [20,512,256]", vec![20, 1, 512], vec![20, 512, 256]),
+    ];
+    for &(name, ref xs, ref ws) in mixed_cases {
+        for w_dt in [Dtype::F16, Dtype::BF16] {
+            let x = rand(&mut r, xs, 1.0, Dtype::F32);
+            let copies = ((256usize << 20) / (ws.iter().product::<usize>() * w_dt.size())).clamp(COPIES, 4096);
+            let weights: Vec<Array> = (0..copies).map(|_| rand(&mut r, ws, 0.05, w_dt)).collect();
+            let w0_f32 = weights[0].astype(Dtype::F32);
+            let y_wide_bits = x.try_fast_matmul(&w0_f32).unwrap().to_bits().unwrap();
+            let y_mix_bits = x.try_fast_matmul(&weights[0]).unwrap().to_bits().unwrap();
+            assert_eq!(y_mix_bits, y_wide_bits, "{name} F32x{w_dt:?}: 0-ULP mismatch vs F32-widened");
+            let (tf, yf) = time(&weights, &x, true, false);
+            let ye = x.matmul(&w0_f32).to_vec().unwrap();
+            let gb = (ws.iter().product::<usize>() * w_dt.size()) as f64 / 1e9;
+            let d = ye.iter().zip(&yf).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            println!("{name} F32x{w_dt:?}: fast {tf:7.1} us ({:5.0} GB/s), 0-ULP vs F32-widened, max diff vs exact {d:.2e}", gb / (tf * 1e-6));
+        }
+    }
 }

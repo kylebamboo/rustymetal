@@ -207,6 +207,7 @@ const GGUF_FORMATS: [&str; 22] = [
     "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "mxfp4", "nvfp4", "q1_0", "q2_0", "ptq1_0",
 ];
 const DENSE_MV_DTAGS: [&str; 5] = ["f32", "f16", "f16_f32", "bf16", "bf16_f32"];
+const DENSE_MV_NC_DTAGS: [&str; 7] = ["f32", "f16", "f16_f32", "bf16", "bf16_f32", "f32_w16", "f32_wbf16"];
 const FLASH_DECODE_D: [u32; 4] = [64, 128, 256, 512];
 const REL_SINK_D: [u32; 3] = [64, 128, 256];
 
@@ -249,11 +250,13 @@ fn gemm_kernel_names() -> Vec<String> {
 /// Every host name instantiated for the memo §4 decode families, in source order.
 fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    // dense_mv_t1.metal: t1_dense_mv_{nc,kc}_{f32,f16,f16_f32,bf16,bf16_f32}
+    // dense_mv_t1.metal: t1_dense_mv_{nc,nc64}_{7 tags} + t1_dense_mv_kc_{5 tags}
+    for dt in DENSE_MV_NC_DTAGS {
+        names.push(format!("t1_dense_mv_nc_{dt}"));
+        names.push(format!("t1_dense_mv_nc64_{dt}"));
+    }
     for dt in DENSE_MV_DTAGS {
-        for layout in ["nc", "kc"] {
-            names.push(format!("t1_dense_mv_{layout}_{dt}"));
-        }
+        names.push(format!("t1_dense_mv_kc_{dt}"));
     }
     // gguf_qmv_t1.metal: m1 (token), m1_add (residual epilogue), and act (T=1 fused epilogue), 22 formats x 3 dtypes
     for fmt in GGUF_FORMATS {
@@ -414,6 +417,10 @@ mod tests {
     fn decode_name_filter_accepts_memo_section_4_families() {
         let accepted = [
             "t1_dense_mv_nc_f32",
+            "t1_dense_mv_nc_f32_w16",
+            "t1_dense_mv_nc_f32_wbf16",
+            "t1_dense_mv_nc64_f32_w16",
+            "t1_dense_mv_nc64_f32_wbf16",
             "t1_dense_mv_kc_bf16_f32",
             "t1_gguf_qmv_m1_q8_0_bf16",
             "t1_gguf_qmv_m1_add_q8_0_bf16",
@@ -518,7 +525,7 @@ mod tests {
             assert_ne!(domain_group(name), "other", "{name} has no T1 fast domain");
         }
         let count = |p: &str| names.iter().filter(|n| n.starts_with(p)).count();
-        assert_eq!(count("t1_dense_mv_"), 10);
+        assert_eq!(count("t1_dense_mv_"), 19);
         assert_eq!(count("t1_gguf_qmv_m1_"), 132);
         assert_eq!(count("t1_gguf_qmv_act_"), 66);
         assert_eq!(count("t1_gguf_q4k_"), 27);
@@ -543,10 +550,10 @@ mod tests {
         assert_eq!(count("t1_moe_route_v3_topk_"), 3);
         assert_eq!(count("t1_moe_route_softmax_"), 5);
         assert_eq!(count("t1_moe_combine_sigmoid_"), 10);
-        assert_eq!(names.len(), 714);
+        assert_eq!(names.len(), 723);
 
         let no_bf16 = decode_kernel_names(false);
-        assert_eq!(no_bf16.len(), 712);
+        assert_eq!(no_bf16.len(), 721);
         assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));
