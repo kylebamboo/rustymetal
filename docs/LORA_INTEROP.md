@@ -183,6 +183,7 @@ Loading (`PeftConfigMixin.from_pretrained`, checked by loading hand-trimmed conf
 - A missing `task_type` loads as a bare `PeftModel`; the forward is the same.
 
 **rustymetal writing.** `peft_type`, `r`, `lora_alpha`, `target_modules`, `use_rslora`,
+`use_dora`, and `dora_skip_normed` when true (omitted when false; PEFT ignores the unknown key),
 `rank_pattern`, `alpha_pattern`, `bias: "none"`, `lora_dropout`, `task_type: "CAUSAL_LM"`,
 `base_model_name_or_path` and `inference_mode` are enough for PEFT and Unsloth to load the
 adapter. Keep `rank_pattern`/`alpha_pattern` in insertion order.

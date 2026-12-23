@@ -55,11 +55,15 @@ Flags (full table: [CLI_REFERENCE.md](CLI_REFERENCE.md) §2.2, or `rustymetal lo
 `--targets SPEC` (`all-linear`, `attn`, `mlp`, `attn+mlp`, `experts`,
 `attn+experts`, `shared-expert`, `attn+shared-expert`, `linear-attn`, or comma-separated names like
 `q_proj,v_proj,gate_proj,up_proj,down_proj`),
-`--dora` (DoRA / QDoRA), `--ia3` (IA³ vectors; with `--feedforward-modules LIST`; the rank, alpha,
+`--dora` (DoRA / QDoRA), `--dora-skip-normed` (with `--dora`, keep additive LoRA on RMSNorm-followed
+`Q`/`K`, Gemma 4 `V`/`O`/`Down`, and Muse `O`/`Down`; omitted from `adapter_config.json` when false),
+`--ia3` (IA³ vectors; with `--feedforward-modules LIST`; the rank, alpha,
 rsLoRA, dropout, seed, pattern and LoRA+ flags are refused with it, and `--feedforward-modules`
 without it),
 `--lr X`, `--lr-schedule constant|cosine|linear`, `--warmup-steps W`, `--min-lr M`,
-`--loraplus-lr-ratio R` (LoRA+: `lora_B` learns `R` times faster),
+`--loraplus-lr-ratio R` (LoRA+: `lora_B` learns `R` times faster; on Inkling 2 Loop with
+`num_passes > 1`, core-layer rates are also scaled by `1/num_passes`,
+[FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md) §1),
 `--rank R`, `--alpha A`, `--dropout P` (bit-exact Philox-4x32-10 training dropout,
 [FP_CONTRACT_LORA_DROPOUT.md](FP_CONTRACT_LORA_DROPOUT.md)), `--rank-pattern K:R,...`,
 `--alpha-pattern K:A,...`, `--layers SPEC` (e.g. `0,1` or `12..28`), `--train-norms`,

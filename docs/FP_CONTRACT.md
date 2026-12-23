@@ -260,8 +260,8 @@ zero-centred norms, and the recurrent states in the KV cache). Its gradient and 
 multi-stream hyper-connections, lightning-indexer sparse attention, and N-gram per-layer embeddings:
 [FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md). Llama 4 (`llama4` Scout / Maverick) iRoPE schedule and
 sigmoid pre-input MoE routing: [FP_CONTRACT_LLAMA4.md](FP_CONTRACT_LLAMA4.md). Inkling 2 (`inkling2` /
-`inkling2_loop`) looped MoE, relative-position + dynamic-sink attention, shortconv, and block attention
-residuals: [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md). Muse-Glimmer (`muse-glimmer`) 4-norm sandwich,
+`inkling2_loop`, including `*_text` HF `model_type`s) looped MoE, relative-position + dynamic-sink attention, shortconv, block attention
+residuals, and the mixed-precision HF safetensors loader / streaming `hf-to-gguf` export (§8): [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md). Muse-Glimmer (`muse-glimmer`) 4-norm sandwich,
 3:1 SWA + interleaved RoPE / NoPE schedule, pre-`o_proj` attention gate, and scaled softcapped logits / QLoRA:
 [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md). Gemma 4 (`gemma4`) owned `tanh`-GeGLU, heterogeneous
 5:1 SWA / global `k_eq_v` attention, proportional RoPE, parallel Dense + 128E MoE, and SPM-BPE tokenizer / QLoRA:
@@ -276,7 +276,7 @@ T5 encoders, bidirectional sliding-window attention, and Unigram tokenizers: [FP
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
 
-Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md). Weight-space patching (WSP) Exact-tier attention/MLP/pre-MLP probes (`attention_weights_at`, `mlp_activations_at`, Gemma 4 `pre_mlp_states_at`, 256-aligned SWA slicing, streaming `max_layers_per_pass`) and T0 host `f64` acceptance guards (`rustymetal::wsp::guards`): [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md). Structural model pruning (`prune strip-vision` raw-byte multimodal stripping, `prune reap-collect` Exact-tier MoE tapping + T0 host `f64` `rustymetal.reap/1` accumulation, and `prune reap-slice` zero-dequant GGUF/Safetensors expert slicing): [FP_CONTRACT_PRUNE.md](FP_CONTRACT_PRUNE.md).
+Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md). Weight-space patching (WSP) Exact-tier attention/MLP/pre-MLP probes (`attention_weights_at`, `attention_o_inputs_at`, `mlp_activations_at`, Gemma 4 `pre_mlp_states_at`, 256-aligned SWA slicing, streaming `max_layers_per_pass`), pullback-space MGS, and T0 host `f64` acceptance guards (`rustymetal::wsp::guards`): [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md). Structural model pruning (`prune strip-vision` raw-byte multimodal stripping, `prune reap-collect` Exact-tier MoE tapping + T0 host `f64` `rustymetal.reap/1` accumulation, and `prune reap-slice` zero-dequant GGUF/Safetensors expert slicing): [FP_CONTRACT_PRUNE.md](FP_CONTRACT_PRUNE.md).
 
 ## Intentional bit-changing spec updates
 

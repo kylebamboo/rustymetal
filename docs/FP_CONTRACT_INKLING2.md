@@ -224,10 +224,16 @@ CoW GGUF export are [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §9. CLI flags are 
 
 ## 8. Hugging Face Mixed-Precision Safetensors Loader & Streaming Export
 
-Official Hugging Face checkpoints (`thinkingmachines/Inkling-2-Mini`, `model_type = "inkling2"` /
-`"inkling2_loop"`, `hf_quant_config.json`) store `BF16` attention/embedding/norm/controller/router
-weights, `F32` AttnRes / cross-pass queries and router biases, `NVFP4` MoE experts (`layers 0..=19`,
-`[1, 16]`, `amax_denominator`), and `MXFP8` MoE experts (`layers 20..=23`, `F8_E4M3` + OCP `ue8m0`):
+`LlamaModel::load` accepts `model_type` or `text_config.model_type` in
+`inkling2` / `inkling2_loop` / `inkling2_text` / `inkling2_loop_text`
+(`nn/model.rs` `load_from_dir`). `hf-to-gguf` / float `quantize` also accept
+`architectures[0]` `Inkling2ForCausalLM`, `Inkling2ForConditionalGeneration`,
+`Inkling2LoopForCausalLM`, or `Inkling2LoopForConditionalGeneration`
+(`hf_to_gguf/inkling2.rs` `is_inkling2`). Per-tensor `hf_quant_config.json` selects `NVFP4`,
+`MXFP8`, or float experts (the loader does not hardcode a layer split). Attention, embedding,
+norm, controller, and router weights are float; AttnRes / cross-pass queries and router biases
+are widened to `F32`; `NVFP4` uses `amax_denominator`; `MXFP8` is `F8_E4M3` plus an OCP `ue8m0`
+scale:
 
 1. **Tensor layout canonicalization:**
    - `mlp.experts.w13_weight` rows are interleaved `[gate_0, up_0, gate_1, up_1, ...]` per expert
@@ -241,6 +247,11 @@ weights, `F32` AttnRes / cross-pass queries and router biases, `NVFP4` MoE exper
      assemble each core layer `idx = ip - core_start`'s `[4, D]` `msg_query` as
      `[queries[2*idx], kv_queries[2*idx], kv_queries[2*idx + 1], queries[2*idx + 1]]`.
    - `mlp.gate.weight` (`BF16`) is widened to `F32` on load (§5).
+   - AttnRes queries (`output_query`, `attn_queries.{i}`, `mlp_queries.{i}`) must be float.
+     `q_cnt == 1` accepts `[D]` or `[1, D]`; `q_cnt > 1` accepts only `[q_cnt, D]`. The loaded
+     array is reshaped to `[q_cnt, D]` `F32` (`load_query` / export `check_query`).
+   - Direct shortconv weights must be float and `[C, 1, K_conv]` or `[C, K_conv]`
+     (`load_sconv_direct` / export `check_sconv`).
 2. **`NVFP4` experts (`GgufFormat::NVFP4` via `GgufWeight::from_nvfp4_planes`):**
    - Packed `U8 [E, N, K/2]` uses adjacent nibble order (`lo = byte & 0xf` is element `2j`,
      `hi = byte >> 4` is element `2j + 1`), mapping directly to little-endian `U32` `qs [E*N, K/8]`.
@@ -257,8 +268,29 @@ weights, `F32` AttnRes / cross-pass queries and router biases, `NVFP4` MoE exper
      - `e < 2`: `mul(mul(f8_e4m3_to_f32(q), 2^-64), 2^(e - 63))` (two exact normal `f32` products).
      - `e >= 2`: `mul(f8_e4m3_to_f32(q), 2^(e - 127))`.
    - Rounded once via `reference::fp::f32_to_bf16` (RNE, canonical `0x7fc0` NaN). `0-ULP` (`GPU == CPU`).
-4. **Streaming `hf-to-gguf --outtype bf16 --text-only` upcast export:**
+4. **Mapped-float detach on quant or skipped-tower loads:**
+   - `detach_floats` is set when `hf_quant_config.json` names any `NVFP4` or `MXFP8` expert, when
+     any non-`model.visual.*` / non-`mtp.*` tensor is `U8` or `F8_E4M3`, or when any
+     `model.visual.*` or `mtp.*` tensor is present (`safetensors.rs` `load_with_options`).
+   - Each loaded float then passes `detach_array`: `View` prims are walked to the root, and a root
+     that already has storage is `try_copy`'d into owned pooled storage so dropping `Weights`
+     releases the mapped window that also holds the quantised or vision bytes. A pure-float
+     checkpoint (`detach_floats == false`) keeps the mapped view.
+5. **Streaming `hf-to-gguf` upcast export (`--outtype f32|f16|bf16`):**
+   - Any other `outtype` is `Error::InvalidArgument` (`outtype {name} (F32, F16 or BF16)`).
    - Streams 1 layer / 1 expert disk-to-disk via `FileExt::read_exact_at` (zero `mmap`, `<= 4 GiB`
-     RSS), skipping `model.visual.*` and `mtp.safetensors`, dequantizing `NVFP4`/`MXFP8` experts via
+     RSS), skipping `model.visual.*` and `mtp.*`, dequantizing `NVFP4`/`MXFP8` experts via
      the formulas above + single RNE rounding to `--outtype`. No `0-ULP` claim is made between an
-     upcast `BF16` export and the quantized `NVFP4` forward. `--ple-only` is refused fail-closed.
+     upcast export and the quantized `NVFP4` forward.
+   - `model.visual.*` without `--text-only` is `Error::Unsupported`
+     (`hf-to-gguf: Inkling 2 checkpoint contains model.visual.* vision tower; pass --text-only`).
+     With `--text-only`, those tensors are skipped and a stderr note prints the count.
+     `mtp.safetensors` inside the directory is skipped with
+     `inkling2 hf: note: skipping mtp.safetensors (MTP drafter not loaded in this build)` after a
+     canonical-path confinement check.
+   - `--ple-only` is `Error::Unsupported`
+     (`hf-to-gguf: Inkling 2 has no PLE tables; --ple-only is not supported`), checked before
+     conversion. The SIGBUS input set is `input_files(dir)` plus `hf_quant_config.json`.
+   - `quantize --type f16|bf16|f32` calls the same converter with `text_only: false`, so a vision
+     tower still needs `hf-to-gguf --text-only` (`quantize` has no `--text-only`). A quantised
+     `--type` uses `HfSource::open` → `Conversion::plan` and does not take this planner.
