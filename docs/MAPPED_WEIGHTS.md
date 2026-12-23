@@ -57,6 +57,8 @@ paid only by a consumer that needs it, never by the decode and prefill kernels. 
 view with the separately built gate and up weights, bit for bit, on the decode, bucketed and prefill row counts of
 both tiers, the fused SwiGLU, dequantisation, the autodiff and a move to the CPU stream, on GPU and CPU (reverting
 the stride in either the Metal dispatch or the CPU executor fails it).
+`tests/fast_t1_moe_mm16_act.rs` also compares the split gate/up view and separate weights
+under the same Fast `mm16_act` schedule. [Fast MoE prefill contract](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only)
 
 ## Accounting
 

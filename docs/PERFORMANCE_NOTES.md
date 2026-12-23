@@ -226,7 +226,7 @@ Numerics of the fused norms are in [MUSE_DECODE_FUSION.md](MUSE_DECODE_FUSION.md
 The three Gemma 4 ops (`FastMoeCombineRmsNorm`, `FastGemma4PostAttnNorms`, `FastGemma4PostFfnNorms`, including fused MoE combine when `top_k <= 16`) use `FAST_GEMMA4_NORM_MAX_ROWS` (4096) and cover decode and `pp512`.
 They run in single-slot and batched decode. No new tok/s is recorded for the 4096-row cap. Dispatch lock, 0-ULP versus the two-dispatch Fast pair, and the ULP caps (`BF16`/`F16` 3 or 6 with folded `down_scale`; `F32` 16 or 32 with `has_ds`) are pinned by
 `crates/rustymetal/tests/gemma4_fast_decode.rs` and `crates/rustymetal/tests/gemma4_fast_norms.rs`. In the Q6_K tile work, `T1DeqTile<T1GgufQ6K, 64u>` halves the
-per-super-block dequant bytes of the five `BK = 64` T1 tile callers (`t1_gguf_mm64`, `t1_gguf_mm16`, `t1_gguf_mm16_sk`, `t1_gguf_mm16_act`, `t1_moe_gguf_mm64`). The two `BK = 32` callers (`t1_gguf_mm32`, `t1_moe_gguf_mm32`) use `T1DeqTile<T1GgufQ6K, 32u>` (530 -> 210 B/SB, 0 global loads on the second
+per-super-block dequant bytes of the five `BK = 64` T1 tile callers (`t1_gguf_mm64`, `t1_gguf_mm16`, `t1_gguf_mm16_sk`, `t1_gguf_mm16_act`, `t1_moe_gguf_mm64`). The `mm32` callers (`t1_gguf_mm32`, `t1_moe_gguf_mm32`) use `T1DeqTile<T1GgufQ6K, 32u>` (530 -> 210 B/SB, 0 global loads on the second
 half of a `BK = 64` tile, 0-ULP identical tiles), and `t1_gguf_q6k_*` decode reports `kernelRegisterSpill = 0` under `spillcheck`.
 
 The MoE prefill and Q4_0 decode changes in `25db3751` and `a0fb809f` have kernel timings on M3 Ultra.
@@ -236,6 +236,8 @@ the Fast tiled kernels as well as the decode schedules.
 - `t1_moe_store_tile` caches `row_id[BM]` in the same union as the staged accumulators and writes each
   `8 × 32` row strip with coalesced four-element stores when `N % 4 == 0`. Other widths use scalar stores.
   SRAM usage stays at 18,944 B for GGUF `mm64`, 10,752 B for dense `mm64`, and 7,936 B for `mm32`.
+- Fast bucketed GGUF MoE also dispatches `mm16` and fused `mm16_act` with `BM = 16` and
+  6,528 B of static threadgroup storage each. [MoE dispatch and rounding](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only)
 - `moe_bucket_sram` uses threadgroup SRAM and a parallel scan for `E <= 512`. Device-memory
   `moe_bucket` handles `E > 512`. Item count, populated items, row order, bucket offsets and indirect
   arguments are bit-identical. [MoE bucketing contract](fp-contract/moe.md#gpu-bucketing)
@@ -354,8 +356,8 @@ Profile after the changes at 512 tokens (356 ms per-node GPU): `t1_gguf_mm` 145 
 **What remains.** (1) The fused GGUF GEMM kernels reach 12 to 15 TFLOP/s dense and 7 to 9 on the routed experts; with
 dequantisation removed from the kernel a 4096 x 4096 f16 GEMM-shaped loop reaches 17.5, so the 8x8 half
 `simdgroup_matrix` loop with a threadgroup staging tile is the ceiling here, and llama.cpp's matmul is about 1.3x faster
-at the same shapes: a 16-row expert tile (`mm16`, bit-identical to `mm32`, measured 7.3 against 6.3 TFLOP/s in
-`bench_moe_mm`) gave no end-to-end gain (the full forward stayed at 352 ms) and was not kept; skipping the zero row
+at the same shapes. In that measurement, a 16-row expert tile (`mm16`, bit-identical to `mm32`, measured 7.3 against 6.3 TFLOP/s in
+`bench_moe_mm`) gave no end-to-end gain (the full forward stayed at 352 ms). That experimental tile was dropped; skipping the zero row
 groups of short expert tiles was neutral. Larger tiles or a staged-A / direct-B load scheme are the next experiment.
 (2) QSA attention is 10 % of a 4096-token forward (279 ms in 10 layers). (3) About 165 ms of GPU idle remains at 4096
 tokens in 287 command buffers (each commit-to-start gap is the driver's scheduling time), and 2079 dispatches per

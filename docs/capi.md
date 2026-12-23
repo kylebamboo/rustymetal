@@ -11,9 +11,9 @@
 - **C11 / C++17 header:** `crates/capi/include/rustymetal.h`
 - **Zero-dependency Python `ctypes` package:** `crates/capi/python/rustymetal/__init__.py` (pure Python 3 stdlib `ctypes`)
 
-**Platform:** macOS on Apple silicon only, like the rest of `rustymetal`. The crate links the Metal
-framework unconditionally (`crates/metal/src/lib.rs`) and has no non-Apple backend, so it does not build
-as a `.so` or `.dll`; CI and the test suite run on macOS only.
+Metal execution and the release package target macOS on Apple silicon. On glibc Linux
+(x86_64 and aarch64), Cargo builds the CPU-only ABI, including `librustymetal_capi.so`. The
+scanner container runs the C ABI library tests with the Linux backend. [Developer setup](developing.md)
 
 ## macOS packaging and ABI version
 

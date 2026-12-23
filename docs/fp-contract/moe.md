@@ -149,16 +149,17 @@ path.
   batches (`rows < 32`, including `E * 4 < rows < 32` such as `E = 2, rows = 16`, and sparse
   `rows <= 48 && rows * 4 < E`) on direct unbucketed QMV (`t1_moe_gguf_{q40,q4k,qmv}[_act]`) with
   `bucket_spec == None`, avoiding bucket-sort and indirect-dispatch overhead. Under
-  `use_fast_bucketed_moe` (with `k > 0 && k % 32 == 0` and a T1-supported GGUF format):
-  - `Prim::FastGatherGgufAct` emits `bm = 16` (`gx = [ceil(N/8), ceil(K/8), ceil(N/32), ceil(K/64)]`)
+  `use_fast_bucketed_moe` (with `k > 0` and a T1-supported GGUF format):
+  - `Prim::FastGatherGgufAct` requires `k % 32 == 0` for the Fast path and emits `bm = 16` (`gx = [ceil(N/8), ceil(K/8), ceil(N/32), ceil(K/64)]`)
     and dispatches `t1_moe_gguf_mm16_act` iff `rows > E * 4 && simdgroup_f16_f32`, else
     `t1_moe_gguf_bucket_qmv_act` (`rows <= E * 4` or `!simdgroup_f16_f32`).
   - `Prim::FastGatherGgufMatmul` emits `bm = 16` for `rows <= E * 64` (sharing one `bm = 16`
     `moe_bucket` with `FastGatherGgufAct`; dispatching `t1_moe_gguf_bucket_qmv` when
     `rows <= E * 4 && k % 32 == 0`, else `t1_moe_gguf_mm16` under `simdgroup_f16_f32`), `bm = 32`
     (`t1_moe_gguf_mm32`) for `E * 64 < rows <= E * 256`, and `bm = 64` (`t1_moe_gguf_mm64`) for
-    `rows > E * 256`. Without `simdgroup_f16_f32` and `rows > E * 4`, it falls back to T2
-    (`bm = 32 | 64`, never `16`).
+    `rows > E * 256`. Without `simdgroup_f16_f32`, the bucketed Fast path requires both
+    `rows <= E * 4` and `k % 32 == 0`. Other bucketed gathers fall back to T2
+    (`bm = 32` or `64`).
 - **Rounding & activation boundary:**
   - `t1_moe_gguf_mm16` (`BN = 64`): short buckets `len < 4` take the zero-barrier K-streaming
     register-dot fast path (`f32` activation × `f32` dequantised weight across 16-element segments,
@@ -192,5 +193,3 @@ path.
   view vs separate weights, and fixed-hardware golden hashes in `tests/q4k_fast_golden.rs`, where
   each `rows40` hash covers the combined `mm16 + mm16_act` schedule). Cross-tier checks (`T1 Fast`
   vs `T2 Exact`) are tolerance-bounded (`tests/fast_t1_moe_mm16_act.rs`).
-
-

@@ -19,6 +19,11 @@ reduction order.
 - **Fast (`ExecMode::Fast`, Tier `T1`):** Remains deterministic per chip and OS (`T0`). Offload never
   implicitly changes execution tier. Autodiff and training continue to refuse `ExecMode::Fast`.
 
+For WSP copy-on-read damping, a pending PLE step uses the overlay factors it saw at submission.
+An apply or rollback preserves affected pending cache hits before invalidating them. If the overlay
+version changes, that step’s fetched rows are excluded from cache insertion. See
+[the WSP contract](FP_CONTRACT_WSP.md) §12.4.
+
 ## 2. Parity Lemmas
 
 1. **L1 (Byte Identity):** Streamed bytes equal resident bytes bit-for-bit. Block-quantised lookup
