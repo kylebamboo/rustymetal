@@ -3,8 +3,10 @@
 //! (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
 
 use crate::lora::LoraAdapter;
+use crate::moe::Experts;
 use crate::nn::{LlamaModel, Mixer, RmsNorm};
 use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, Result};
+use std::collections::HashSet;
 
 /// Whether activation checkpointing is eligible for this forward: reverse-mode tracing, a
 /// nonzero interval, an installed model-owned adapter (chunks register only adapter leaves, so
@@ -51,15 +53,72 @@ where
     Ok(())
 }
 
+/// Register a custom multi-input checkpointed chunk for Inkling 2 / Inkling 2 Loop
+/// (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1.1):
+/// - Validates physical layer bounds (`ip < ink.layers.len()`) and fail-closed `ptr_id()`
+///   uniqueness across `inputs` (preventing silent 2x gradient accumulation in `grad::backward`).
+/// - Snapshots `model.replay_snapshot()` (refusing `Experts::Offloaded`) and `DropoutCtx`
+///   (preserving loop `pass: u32`).
+/// - Inside replay, passes **all** boundary + leaf `primals` to inner `grad::vjp` so inner DFS
+///   stops strictly at the chunk boundary, and masks returned cotangents to outer `active`.
+pub(crate) fn register_inkling2_chunk<F>(
+    model: &LlamaModel,
+    kind: &'static str,
+    ip: usize,
+    inputs: Vec<Array>,
+    x_out: &Array,
+    replay: F,
+) -> Result<()>
+where
+    F: Fn(&LlamaModel, &[Array]) -> Result<Array> + 'static,
+{
+    if let Some(ink) = model.inkling2.as_deref()
+        && ip >= ink.layers.len()
+    {
+        return Err(Error::Internal(format!(
+            "checkpoint: invalid Inkling 2 chunk layer ip={ip} for {} physical layers",
+            ink.layers.len()
+        )));
+    }
+    let mut seen: HashSet<*const crate::array::Node> = HashSet::with_capacity(inputs.len());
+    for a in &inputs {
+        if !seen.insert(a.ptr_id()) {
+            return Err(Error::Internal(format!(
+                "checkpoint: duplicate input node in Inkling 2 chunk ({kind}, ip={ip})"
+            )));
+        }
+    }
+    let n_in = inputs.len();
+    let primals = inputs.clone();
+    let snap = model.replay_snapshot()?;
+    let ctx = crate::lora::DropoutCtx::snapshot();
+    crate::grad::register_custom_vjp(x_out, inputs, move |g, active| {
+        if !primals.iter().any(|a| active.contains(&a.ptr_id())) {
+            return Ok(vec![None; n_in]);
+        }
+        let _restore = ctx.restore();
+        let (_, grads) = crate::grad::vjp(
+            |p| Ok(vec![replay(&snap, p)?]),
+            &primals,
+            std::slice::from_ref(g),
+        )?;
+        Ok(primals
+            .iter()
+            .zip(grads)
+            .map(|(p, gr)| active.contains(&p.ptr_id()).then_some(gr))
+            .collect())
+    });
+    Ok(())
+}
+
 impl LlamaModel {
     /// A forward-only replica of this model for checkpoint replay: the same `Array` handles
     /// (same leaf identities and values), the same adapter identity/dropout slots (fresh `-B`
     /// caches), and the same architecture extras. Only the replay-capable architectures (Gemma 4,
-    /// Muse-Glimmer, and the generic decoder) can be snapshotted.
+    /// Muse-Glimmer, Inkling 2 / Inkling 2 Loop, and the generic decoder) can be snapshotted.
     pub(crate) fn replay_snapshot(&self) -> Result<LlamaModel> {
         if self.qwen4.is_some()
             || self.llama4.is_some()
-            || self.inkling2.is_some()
             || self.deepseek2.is_some()
             || self.glm5.is_some()
             || self.gpt_oss.is_some()
@@ -69,6 +128,15 @@ impl LlamaModel {
             || self.media.is_some()
         {
             return Err(Error::Unsupported("activation checkpoint replay is not supported on this architecture".into()));
+        }
+        if let Some(ink) = self.inkling2.as_deref()
+            && ink.layers.iter().any(|l| {
+                matches!(l.moe.gate_up, Experts::Offloaded(_)) || matches!(l.moe.down, Experts::Offloaded(_))
+            })
+        {
+            return Err(Error::Unsupported(
+                "checkpoint: activation checkpointing is not supported with offloaded MoE experts".into(),
+            ));
         }
         Ok(LlamaModel {
             config: self.config.clone(),
@@ -87,7 +155,7 @@ impl LlamaModel {
             lm_head_prefix: self.lm_head_prefix.clone(),
             qwen4: None,
             llama4: None,
-            inkling2: None,
+            inkling2: self.inkling2.clone(),
             muse: self.muse.clone(),
             gemma4: self.gemma4.clone(),
             deepseek2: None,

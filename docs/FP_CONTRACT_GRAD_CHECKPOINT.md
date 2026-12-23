@@ -18,9 +18,9 @@ Addendum #6).
 
 ## 1. Per-`N`-Layer Activation Checkpointing
 
-`LlamaModel::checkpoint_every` (`0` = disabled) is read by the three training decoder loops:
-Gemma 4 (`gemma4.rs`), Muse-Glimmer (`muse.rs`), and the generic `LlamaModel::hidden` path
-(`nn/model.rs`). It is active only when all of the following hold:
+`LlamaModel::checkpoint_every` (`0` = disabled) is read by the four training decoder loops:
+Gemma 4 (`gemma4.rs`), Muse-Glimmer (`muse.rs`), Inkling 2 / Inkling 2 Loop (`inkling2/forward.rs::forward_hidden`),
+and the generic `LlamaModel::hidden` path (`nn/model.rs`). It is active only when all of the following hold:
 
 - the forward runs **without a KV cache** (`cache.is_none()`, i.e. a training forward);
 - reverse-mode autodiff is tracing (`grad::is_tracing()`, so inference never pays for it);
@@ -29,8 +29,9 @@ Gemma 4 (`gemma4.rs`), Muse-Glimmer (`muse.rs`), and the generic `LlamaModel::hi
   leaves, so a base-weight gradient would otherwise be dropped);
 - the model's adapter is the model-owned one (`ActiveAdapter::Model`/`None`, never
   `ActiveAdapter::Shared` — a shared/override adapter has no checkpoint leaf map);
-- for Gemma 4 and Muse-Glimmer: no residual tap (`tap.is_none()`); for the generic loop:
-  no `nanbeige` loop and `n == self.layers.len()`.
+- for Gemma 4 and Muse-Glimmer: no residual tap (`tap.is_none()`); for Inkling 2 / Inkling 2 Loop:
+  neither `wsp_probe` nor `reap_collect` is active (`!probe_exact && !reap_collect::is_active()`);
+  for the generic loop: no `nanbeige` loop and `n == self.layers.len()`.
 
 When active, the decoder layers `0..n` (or `0..=stop_at` for a tapped forward) are processed in
 contiguous groups `[lo, hi)` with `hi = min(lo + N, n)`:
@@ -80,6 +81,57 @@ Each leaf belongs to exactly one chunk, so its outer accumulation is a direct st
 `-0.0 + 0.0` add). The chunk boundary is an ordinary residual `add`; the cotangent of `x_in`
 arrives as the `g` of `x_out` in deterministic chunk order, and summing `x_in`'s in-chunk consumers
 happens in the same order as in the unchunked backward.
+
+### 1.1 Inkling 2 / Inkling 2 Loop Sub-Layer & `msgs` Checkpointing
+
+`inkling2/forward.rs::forward_hidden` activates sub-layer activation checkpointing iff
+`cache.is_none() && !probe_exact && !crate::prune::reap_collect::is_active() && crate::checkpoint::enabled(model)`;
+otherwise it runs the unchunked forward unchanged (0-ULP silent fallback). Any `checkpoint_every >= 1`
+is silently clamped to sub-layer granularity (`0` = off) because whole-`run_layer` or multi-slot
+chunks sum `blocks[k]`'s Attn and FFN consumers inside a single chunk (`g_later + (g_ffn + g_attn)`),
+breaking 0-ULP associativity by 1–2 ULP against the flat `((g_later + g_ffn) + g_attn)` fold.
+
+1. **Phase & pass boundaries (shared handles):** chunks never span across prelude (`0..core_start`),
+   any core pass (`pass in 0..num_passes` over `core_start..core_end`), or coda (`core_end..n_phys`).
+   `prelude`, `prelude_blocks`, `bank`, and `bank_out_normed` reuse the exact same `Array` handles
+   (never recomputed).
+2. **Block boundary `nb` outside Attn:** when `ip.is_multiple_of(cfg.attn_res_block_size)`,
+   `nb = norm_depth_block(&cur, &ink.unit_d)` is computed once outside the Attn chunk, passed as
+   `pre_cur_normed` into `run_layer_attn` when `layer.attn_res_query.is_some()` (replacing the
+   internal `norm_depth_block`; `cur` is then unused inside Attn and omitted from its inputs), and
+   pushed onto `blocks` after Attn (before FFN). Every chunk is strictly single-output and every
+   `blocks[k]` has `<= 1` consumer per chunk.
+3. **Chunk kinds (all unique `ptr_id()` inputs):**
+   - **Attn chunk (`run_layer_attn -> ffn_inp`):** inputs `[cur (when !is_block_boundary || attn_res_query.is_none()), pre_cur_normed (when is_block_boundary && attn_res_query.is_some() && pre_mixed.is_none()), pre_mixed (if Some), blocks_before (only when attn_res_query.is_some() && pre_mixed.is_none()), msgs (if Some), attn_leaves(ip)...]`.
+   - **Pass `> 0` block-boundary `attn_res` chunk (0-leaf):** when `messages.is_some()` at a block boundary (`ip == core_start` on `pass > 0`, where `cur`/`blocks` were reset to `prelude`/`prelude_blocks`), `pre_mixed = depth_mix_normed(blocks, &nb, dt, q_res, mm)` does not depend on `messages`, so in unchunked DFS it finishes before previous passes. Wrapping `pre_mixed` in its own 0-leaf `"attn_res"` chunk with inputs `[blocks..., nb]` and passing `pre_mixed` into the Attn chunk before `msgs` preserves the exact 0-ULP reverse-DFS consumer order on multi-block `prelude_blocks`.
+   - **FFN chunk (`run_layer_ffn -> cur_next`):** inputs `[ffn_inp, blocks_after..., msgs (if Some), ffn_leaves(ip)...]`.
+   - **Pass `> 0` `msgs` chunk (0-leaf):** wraps `depth_mix_normed(bank, bank_out_normed, *bank_dt, &ll.msg_query, top_mm)` with inputs `[bank..., bank_out_normed]` and output `msgs`. Attn consumes slices `0..3` and FFN slice `3` (disjoint `WriteSlice` cotangents, bit-identical up to `-0.0 -> +0.0` normalization).
+4. **Sub-layer leaves & outer `modules_to_save`:** `LoraAdapter::inkling2_sublayer_leaves(ip, is_ffn)`
+   collects layer `ip`'s `[Q, K, V, O, AttnGate]` (Attn) or `[Gate, Up, Down]` (FFN, including packed
+   MoE expert LoRA/DoRA/IA³ parameters). Across looped core passes `0..num_passes`, shared physical
+   core-layer leaves accumulate (`+=`) in reverse pass order `((g_{P-1} + g_{P-2}) + ... + g_0)`.
+   Because `model.layers` is empty on Inkling 2, `modules_to_save` (`FinalNorm`, `LmHead`) are
+   applied outside `forward_hidden` in `logits_from_hidden` and remain outer leaves.
+5. **Dropout `pass` & `replay_snapshot`:** `LlamaModel::replay_snapshot()` clones `inkling2`
+   (zero-copy `Arc` handles) and sets `checkpoint_every = 0`. `DropoutCtx::snapshot()` inside the
+   core pass loop captures `pass: u32` (set by `dropout_pass_guard(pass32)`) and restores it via an
+   RAII guard around replay.
+6. **Fail-closed safety guards & inner stop-nodes:**
+   - Every chunk validates `ptr_id()` uniqueness over `inputs` (`HashSet<*const Node>`), failing
+     closed with `Error::Internal("checkpoint: duplicate input node in Inkling 2 chunk ({kind}, ip={ip})")`.
+   - Layer index bounds fail closed with
+     `Error::Internal("checkpoint: invalid Inkling 2 chunk layer ip={ip} for {n} physical layers")`,
+     and a missing `inkling2` extra on replay fails with
+     `Error::Internal("checkpoint replay lost Inkling 2 extra")`.
+   - Offloaded MoE experts (`Experts::Offloaded`) are refused in `replay_snapshot()` with
+     `Error::Unsupported("checkpoint: activation checkpointing is not supported with offloaded MoE experts")`.
+   - Inner `grad::vjp` receives **all** boundary + leaf primals so inner DFS stops strictly at the
+     chunk boundary, and the custom VJP returns `Some(g)` only for inputs present in outer `active`
+     (`None` otherwise).
+7. **0-ULP invariant:** `checkpoint_every >= 1` matches `checkpoint_every = 0` at **0-ULP**
+   (`to_bits()`, `-0.0 -> +0.0` allowed) for loss, every adapter gradient, `grad_norm`, and updated
+   parameters on GPU and CPU (`dropout in {0.0, 0.1}`, `F32`/`BF16`, `step_batch` and
+   `accumulate`/`apply`).
 
 ## 2. Query-Row Chunked `Prim::Attention` VJP
 
@@ -248,6 +300,9 @@ count. `4x1` here is four `accumulate` calls of one sequence (or one micro-batch
 - An explicit `--checkpoint-every N` (including `0`) always wins over the `--grad-checkpoint` /
   `--low-mem` default. Resolution order: `explicit(N)` if seen, else `1` if
   `--grad-checkpoint || --low-mem`, else `0`.
+- On Inkling 2 / Inkling 2 Loop, any `checkpoint_every >= 1` is silently clamped to sub-layer
+  granularity (Attn, FFN, and pass `> 0` `msgs` chunks; `0` = disabled) to preserve the 0-ULP
+  invariant (§1.1).
 
 ## 7. Query-Row Chunked `Prim::RelSinkAttention` VJP
 

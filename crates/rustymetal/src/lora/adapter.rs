@@ -287,6 +287,37 @@ impl LoraAdapter {
         Ok(out)
     }
 
+    /// Trainable leaf arrays for one Inkling 2 physical layer's attention (`is_ffn == false`:
+    /// `Q/K/V/O/AttnGate`) or FFN (`is_ffn == true`: `Gate/Up/Down`, including MoE expert
+    /// LoRA/DoRA/IA³ parameters) sub-layer checkpoint chunk
+    /// (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1.1). `model.layers` is empty on Inkling 2, so
+    /// `modules_to_save` (`FinalNorm`, `LmHead`) remain outer leaves outside `forward_hidden`.
+    pub(crate) fn inkling2_sublayer_leaves(&self, ip: usize, is_ffn: bool) -> Vec<Array> {
+        let Some(slots) = self.layers.get(ip) else {
+            return Vec::new();
+        };
+        let mods: &[Module] = if is_ffn {
+            &[Module::Gate, Module::Up, Module::Down]
+        } else {
+            &[Module::Q, Module::K, Module::V, Module::O, Module::AttnGate]
+        };
+        let mut out = Vec::new();
+        for &m in mods {
+            if let Some(l) = &slots[m.index()] {
+                if let Some(ia3_st) = &l.ia3 {
+                    out.push(ia3_st.l.clone());
+                } else {
+                    out.push(l.a.clone());
+                    out.push(l.b.clone());
+                    if let Some(d) = &l.dora {
+                        out.push(d.m.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// A detached replica of this adapter for activation-checkpoint recompute: same adapter id,
     /// dropout slots, parameters, scales, and saved records, with fresh `-B` caches. Unlike
     /// [`Clone`] it is not a new adapter identity and changes no installation state

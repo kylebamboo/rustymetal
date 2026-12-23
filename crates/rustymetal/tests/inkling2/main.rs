@@ -65,6 +65,10 @@ struct SynthInklingOpts {
     im_override: Option<usize>,
     /// Optional `(layer_idx, attn_norm_const, attn_proj_scale)` for overflow atomicity tests.
     attn_norm_override: Option<(usize, f32, f32)>,
+    /// Optional override for physical layer count (default `6`).
+    n_layers_override: Option<usize>,
+    /// Optional override for `(core_start, core_end)` on `inkling2_loop` (default `(2, 4)`).
+    core_range_override: Option<(usize, usize)>,
 }
 
 impl Default for SynthInklingOpts {
@@ -85,6 +89,8 @@ impl Default for SynthInklingOpts {
             dims_override: None,
             im_override: None,
             attn_norm_override: None,
+            n_layers_override: None,
+            core_range_override: None,
         }
     }
 }
@@ -122,11 +128,12 @@ fn write_synth_inkling_gguf(path: &Path, o: &SynthInklingOpts) {
     let arch = o.arch;
     let (d, h, hkv, hd) = o.dims_override.unwrap_or((32, 4, 2, 8));
     let (d_rel, rel_ext, swa_w) = (4usize, 8usize, 4usize);
-    let (n_layers, res_blk, k_conv) = (6usize, 2usize, 4usize);
+    let (n_layers, res_blk, k_conv) = (o.n_layers_override.unwrap_or(6usize), 2usize, 4usize);
+    let (core_start, core_end) = o.core_range_override.unwrap_or((2usize, 4usize));
     let (n_exp, top_k, im) = (4usize, 2usize, o.im_override.unwrap_or(32usize));
     let (v_pad, v_unpad_real) = (64usize, 50usize);
     let v_unpad_meta = o.vocab_unpadded_override.unwrap_or(v_unpad_real as u32);
-    let is_swa = vec![true, false, true, false, true, false];
+    let is_swa: Vec<bool> = (0..n_layers).map(|i| i % 2 == 0).collect();
 
     let tok_strs: Vec<String> = (0..v_unpad_real)
         .map(|i| match i {
@@ -185,8 +192,8 @@ fn write_synth_inkling_gguf(path: &Path, o: &SynthInklingOpts) {
     ];
     if arch == "inkling2_loop" {
         md.extend([
-            (k("loop.start"), Value::U32(2)),
-            (k("loop.end"), Value::U32(4)),
+            (k("loop.start"), Value::U32(core_start as u32)),
+            (k("loop.end"), Value::U32(core_end as u32)),
             (k("loop.count"), Value::U32(o.loop_passes)),
             (k("loop.gate_rank"), Value::U32(4)),
         ]);
@@ -273,7 +280,7 @@ fn write_synth_inkling_gguf(path: &Path, o: &SynthInklingOpts) {
 
     if arch == "inkling2_loop" {
         let rank = 4usize;
-        for ip in 2..4 {
+        for ip in core_start..core_end {
             let p = |s: &str| format!("blk.{ip}.{s}");
             add(p("loop_msg_query.weight"), GgmlType::F32, vec![d, 4], 0.7);
             for nm in ["q", "k", "v", "ffn"] {
@@ -299,5 +306,6 @@ fn write_synth_inkling_gguf(path: &Path, o: &SynthInklingOpts) {
 }
 
 mod adapters;
+mod grad_checkpoint;
 mod loop_and_refusals;
 mod primitives;
