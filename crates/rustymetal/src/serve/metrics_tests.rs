@@ -359,4 +359,87 @@ fn two_loaded_models_scope_radix_trunk_metrics_per_owner() {
     assert_eq!(snap_a_after.radix_trunk_resident_bytes, 0);
     assert_eq!(snap_a_after.radix_trunk_mma_dispatches, 2);
     assert_eq!(snap_b_after.radix_trunk_resident_bytes, 0);
+
+    // 2. Drive fresh-admission reset (`apply_reuse_plan(..., ReusePlan::Fresh)`) with both
+    //    `Some(&s_alpha)` and `None`, then export -> sibling import -> batched MMA: owner ID must
+    //    survive reset so `alpha` receives the additional 2 MMA dispatches & live resident bytes
+    //    while `beta` stays strictly at 0.
+    {
+        use crate::kvcache::KvCacheConfig;
+        use crate::serve::radix::{EngineSlot, ReusePlan, RewindRingConfig, SlotRewindRing, apply_reuse_plan};
+        let mk_slot = |id: usize, owner: u64| -> EngineSlot {
+            let mut cache = model.new_cache();
+            cache.set_radix_owner_id(owner);
+            EngineSlot {
+                id,
+                cache,
+                mtp_state: None,
+                mtp_last_hc: None,
+                draft: None,
+                cached_tokens: vec![1, 2, 3],
+                system_anchor: None,
+                shared_anchor: None,
+                body_anchor: None,
+                prompt_anchor: None,
+                last_used: 0,
+                active: None,
+                shifted_keep: None,
+                lora: Default::default(),
+                cache_gen: 0,
+                rewind_ring: SlotRewindRing::new(id, RewindRingConfig::default()),
+            }
+        };
+        let mut producer = mk_slot(0, s_alpha.radix_owner_id());
+        let reused = apply_reuse_plan(
+            &model,
+            KvCacheConfig::default(),
+            RewindRingConfig::default(),
+            Some(s_alpha.as_ref()),
+            &mut producer,
+            ReusePlan::Fresh,
+        )
+        .unwrap();
+        assert_eq!(reused, 0);
+        assert_eq!(producer.cache.radix_owner_id(), s_alpha.radix_owner_id());
+        model.forward(&prefix, &mut producer.cache, true).unwrap().eval().unwrap();
+        let pfx2 = producer.cache.export_shared_prefix().unwrap();
+
+        let mut siblings: Vec<EngineSlot> = (0..4)
+            .map(|id| {
+                let mut sl = mk_slot(id + 1, s_alpha.radix_owner_id());
+                let sched_opt = if id % 2 == 0 { Some(s_alpha.as_ref()) } else { None };
+                apply_reuse_plan(
+                    &model,
+                    KvCacheConfig::default(),
+                    RewindRingConfig::default(),
+                    sched_opt,
+                    &mut sl,
+                    ReusePlan::Fresh,
+                )
+                .unwrap();
+                assert_eq!(sl.cache.radix_owner_id(), s_alpha.radix_owner_id());
+                sl.cache.import_shared_prefix(&pfx2).unwrap();
+                sl
+            })
+            .collect();
+        let mut refs: Vec<&mut crate::kvcache::KvCache> = siblings.iter_mut().map(|s| &mut s.cache).collect();
+        model.forward_batch_tokens(&[&[5], &[6], &[7], &[8]], &mut refs, false).unwrap().eval().unwrap();
+
+        let snap_a2 = s_alpha.metrics.snapshot(&s_alpha);
+        let snap_b2 = s_beta.metrics.snapshot(&s_beta);
+        assert_eq!(snap_a2.radix_trunk_mma_dispatches, 4, "reset_fresh must preserve owner_id for alpha MMA");
+        assert_eq!(snap_a2.radix_trunk_queries_batched, 64);
+        assert!(snap_a2.radix_trunk_resident_bytes > 0, "reset_fresh trunk must attribute resident bytes to alpha");
+        assert_eq!(
+            (
+                snap_b2.radix_trunk_mma_dispatches,
+                snap_b2.radix_trunk_queries_batched,
+                snap_b2.radix_trunk_kv_bytes_saved,
+                snap_b2.radix_trunk_resident_bytes,
+            ),
+            (0, 0, 0, 0),
+            "beta must remain strictly 0 after alpha ReusePlan::Fresh cycle"
+        );
+    }
+    assert_eq!(s_alpha.metrics.snapshot(&s_alpha).radix_trunk_resident_bytes, 0);
 }

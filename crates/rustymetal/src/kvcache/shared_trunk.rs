@@ -244,6 +244,11 @@ impl KvCache {
         self.radix_owner_id = owner_id;
     }
 
+    /// Opaque model/scheduler owner ID attached to this cache (`0` when unowned).
+    pub(crate) fn radix_owner_id(&self) -> u64 {
+        self.radix_owner_id
+    }
+
     /// Drop any lazily materialized logical `[trunk, tail]` views cached for public `stores()`/`planes()`.
     pub(crate) fn invalidate_logical_views(&mut self) {
         let _ = self.logical_views.take();
@@ -464,6 +469,18 @@ impl KvCache {
         }
         for a in self.arrays() {
             total = total.saturating_add(add_array_unique_bytes(a, seen));
+        }
+        if let Some(views) = self.logical_views.get() {
+            let mut arrs = Vec::new();
+            for cell in views {
+                if let Some(Some((k, v))) = cell.get() {
+                    k.push_arrays(&mut arrs);
+                    v.push_arrays(&mut arrs);
+                }
+            }
+            for a in arrs {
+                total = total.saturating_add(add_array_unique_bytes(a, seen));
+            }
         }
         total
     }
