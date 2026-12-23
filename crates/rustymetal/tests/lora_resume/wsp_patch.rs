@@ -464,10 +464,14 @@ fn t6_wsp_patch_refusals_legacy_provenance_tamper_and_schema() {
         let _ = LoraAdapter::detach_from(m).unwrap();
     };
 
-    // 6a. Failed rollback -> (true, None): apply AddLowRank cleanly, then inject a mid-chunk
-    //     failure during `rollback` so weights are partially unwound -> `(wsp_mutated=true, digest=None)`.
+    // 6a. Failed rollback -> (true, None): apply AddLowRank cleanly, inject a mid-chunk rollback
+    //     failure -> `(true, None)`; a subsequent `apply()` on the same session MUST NOT re-certify
+    //     a digest (even across an inner snapshot rollback); clean recovery of the failed frame
+    //     restores exact `W0` weights and clean `(false, None)` provenance.
     {
         let mut m_fail = LlamaModel::load(&model_dir, Device::Gpu).unwrap();
+        let orig_l0 = down_proj_bits(&m_fail, 0);
+        let orig_l1 = down_proj_bits(&m_fail, 1);
         let mut s_fail = WeightEditSession::new(&m_fail).unwrap();
         let op_lr = EditOp::AddLowRank {
             layer: 0,
@@ -477,6 +481,7 @@ fn t6_wsp_patch_refusals_legacy_provenance_tamper_and_schema() {
             u_f64: vec![0.01; 64],
             v_f64: vec![0.01; 128],
         };
+        let op_l1 = EditOp::ScaleColumns { layer: 1, target: ColumnTarget::DenseMlp, cols: vec![0, 1], scale: 0.5 };
         s_fail.snapshot();
         s_fail.apply(&mut m_fail, &op_lr).unwrap();
         assert!(m_fail.wsp_mutated());
@@ -487,6 +492,26 @@ fn t6_wsp_patch_refusals_legacy_provenance_tamper_and_schema() {
         set_write_slice_test_hook_for_test(None, None, false);
         assert!(err.to_string().contains("injected failure on chunk 1"), "unexpected error: {err}");
         check_unverified_refusals(&mut m_fail, "failed_rollback");
+
+        // Subsequent apply on the same session must NOT re-certify a fresh digest over partially unwound frame.
+        s_fail.apply(&mut m_fail, &op_l1).unwrap();
+        assert_ne!(down_proj_bits(&m_fail, 1), orig_l1);
+        check_unverified_refusals(&mut m_fail, "post_failed_rollback_apply");
+
+        // Rolling back a newly pushed inner frame still leaves the outer failed frame unrecovered.
+        s_fail.snapshot();
+        s_fail.apply(&mut m_fail, &EditOp::ScaleColumns { layer: 1, target: ColumnTarget::DenseMlp, cols: vec![2], scale: 0.25 }).unwrap();
+        assert!(s_fail.rollback(&mut m_fail).unwrap());
+        check_unverified_refusals(&mut m_fail, "post_inner_rollback_only");
+
+        // Clean recovery rollback of the failed outer frame restores exact W0 bits and clean provenance!
+        assert!(s_fail.rollback(&mut m_fail).unwrap());
+        assert_eq!(down_proj_bits(&m_fail, 0), orig_l0, "clean recovery must restore layer 0 0-ULP");
+        assert_eq!(down_proj_bits(&m_fail, 1), orig_l1, "clean recovery must restore layer 1 0-ULP");
+        assert!(!m_fail.wsp_mutated(), "clean recovery must clear wsp_mutated");
+        assert_eq!(m_fail.wsp_patch_digest(), None);
+        let loaded = LoraTrainer::from_checkpoint(&unpatched_ckpt, &mut m_fail, &expect).unwrap();
+        assert_eq!(loaded.completed_steps, 2);
     }
 
     // 6b. Stacked WeightEditSession -> (true, None), partial rollback stays (true, None), full rollback restores Some(dA)
@@ -617,5 +642,120 @@ fn t6_wsp_patch_refusals_legacy_provenance_tamper_and_schema() {
         let mut m = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
         assert_format_err_exact(LoraTrainer::from_checkpoint(&d, &mut m, &expect), fmt_err);
         assert!(m.adapter.is_none());
+    }
+}
+
+#[test]
+fn t6_wsp_overlapping_sessions_epoch_and_lineage_isolation() {
+    let _g = alloc_guard();
+    let tmp = TmpPath::dir("lora-resume-wsp-overlap", "work");
+    let model_dir = tmp.join("model");
+    write_disk_model(&model_dir, 113);
+    let (bm_sha, tok_sha) = model_and_tokenizer_sha256(&model_dir).unwrap();
+
+    let examples = make_examples(4);
+    let ds_sha = dataset_sha256(&examples, true, false, 0, ChatDelimiters::raw());
+    let sched = LrSchedule::new(LrScheduleKind::Cosine, 2e-3, 2e-4, 1, 4).unwrap();
+    let expect = ResumeExpectations::new(bm_sha.clone(), tok_sha.clone(), ds_sha.clone(), examples.len());
+
+    // Save baseline unpatched checkpoint for resume refusal probes.
+    let unpatched_ckpt = tmp.join("ckpt_unpatched");
+    {
+        let mut m = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+        LoraAdapter::new(&m, base_lora_cfg(42, 0.05)).unwrap().install_into(&mut m).unwrap();
+        let mut tr = LoraTrainer::new(&m, sched.max_lr, 0.01).unwrap();
+        let mut next = 0usize;
+        run_steps(&mut m, &mut tr, sched, &examples, 2, 1, 0, 0, 2, &mut next);
+        let meta = make_meta(&bm_sha, &tok_sha, &ds_sha, next, examples.len(), sched);
+        tr.save_checkpoint(&unpatched_ckpt, &m, &meta).unwrap();
+    }
+
+    let op_l0 = EditOp::ScaleColumns { layer: 0, target: ColumnTarget::DenseMlp, cols: vec![0, 1], scale: 0.5 };
+    let op_l1 = EditOp::ScaleColumns { layer: 1, target: ColumnTarget::DenseMlp, cols: vec![0, 1], scale: 0.25 };
+    let edits_l0 = tmp.join("edits_l0.json");
+    let _ = write_edits_and_session(&model_dir, &edits_l0, &tmp.join("sess_l0.json"), &op_l0, None);
+
+    let assert_unknown_refused = |m: &mut LlamaModel, tag: &str| {
+        assert!(m.wsp_mutated(), "{tag}: wsp_mutated must remain true");
+        assert_eq!(m.wsp_patch_digest(), None, "{tag}: wsp_patch_digest must be None");
+        assert_invalid_arg(
+            LoraTrainer::from_checkpoint(&unpatched_ckpt, m, &expect),
+            "lora resume: refusing to resume onto a WSP-mutated model without a canonical wsp_patch_digest",
+        );
+        assert!(m.adapter.is_none());
+        LoraAdapter::new(m, base_lora_cfg(42, 0.05)).unwrap().install_into(m).unwrap();
+        let tr = LoraTrainer::new(m, sched.max_lr, 0.01).unwrap();
+        let meta = make_meta(&bm_sha, &tok_sha, &ds_sha, 0, examples.len(), sched);
+        let out_dir = tmp.join(format!("refused_save_{tag}"));
+        assert_invalid_arg(
+            tr.save_checkpoint(&out_dir, m, &meta),
+            "lora checkpoint: refusing to save from a WSP-mutated model without a canonical wsp_patch_digest",
+        );
+        assert!(!out_dir.exists());
+        let _ = LoraAdapter::detach_from(m).unwrap();
+    };
+
+    // Case 1: Two overlapping sessions created on clean W0 editing disjoint layers (layer 0 vs layer 1).
+    {
+        let mut m = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+        let orig_l0 = down_proj_bits(&m, 0);
+        let orig_l1 = down_proj_bits(&m, 1);
+
+        let mut s1 = WeightEditSession::new(&m).unwrap();
+        let mut s2 = WeightEditSession::new(&m).unwrap();
+
+        // s1 edits layer 0 cleanly -> valid digest
+        s1.snapshot();
+        s1.apply(&mut m, &op_l0).unwrap();
+        assert!(m.wsp_mutated());
+        assert!(m.wsp_patch_digest().is_some());
+        assert_ne!(down_proj_bits(&m, 0), orig_l0);
+        assert_eq!(down_proj_bits(&m, 1), orig_l1);
+
+        // s2 edits disjoint layer 1 -> epoch mismatch marks s2 lineage unowned -> (true, None)
+        s2.snapshot();
+        s2.apply(&mut m, &op_l1).unwrap();
+        assert_ne!(down_proj_bits(&m, 0), orig_l0);
+        assert_ne!(down_proj_bits(&m, 1), orig_l1);
+        assert_unknown_refused(&mut m, "s2_intervening_apply");
+
+        // s1 rolls back layer 0 -> layer 1 edit STILL in model -> s1 MUST NOT restore (false, None)!
+        assert!(s1.rollback(&mut m).unwrap());
+        assert_eq!(down_proj_bits(&m, 0), orig_l0, "s1 rollback unwinds layer 0");
+        assert_ne!(down_proj_bits(&m, 1), orig_l1, "s2 layer 1 edit must still be present");
+        assert_unknown_refused(&mut m, "s1_rollback_while_s2_live");
+
+        // s1 applying again after losing lineage must stay (true, None) (never re-certify)
+        s1.apply(&mut m, &op_l0).unwrap();
+        assert_ne!(down_proj_bits(&m, 0), orig_l0);
+        assert_unknown_refused(&mut m, "s1_reapply_after_lost_lineage");
+
+        // s2 rolls back layer 1 -> layer 0 edit from s1 STILL in model -> stays (true, None)
+        assert!(s2.rollback(&mut m).unwrap());
+        assert_eq!(down_proj_bits(&m, 1), orig_l1);
+        assert_ne!(down_proj_bits(&m, 0), orig_l0);
+        assert_unknown_refused(&mut m, "s2_rollback_while_s1_live");
+    }
+
+    // Case 2: Intervening apply_wsp_patch_file between session creation and session apply/rollback.
+    {
+        let mut m = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+        let orig_l0 = down_proj_bits(&m, 0);
+        let orig_l1 = down_proj_bits(&m, 1);
+
+        let mut s_pre = WeightEditSession::new(&m).unwrap();
+        let rep = apply_wsp_patch_file(&mut m, &model_dir, &edits_l0).unwrap();
+        assert!(rep.digest.is_some());
+        assert_ne!(down_proj_bits(&m, 0), orig_l0);
+
+        s_pre.snapshot();
+        s_pre.apply(&mut m, &op_l1).unwrap();
+        assert_ne!(down_proj_bits(&m, 1), orig_l1);
+        assert_unknown_refused(&mut m, "intervening_patch_then_apply");
+
+        assert!(s_pre.rollback(&mut m).unwrap());
+        assert_eq!(down_proj_bits(&m, 1), orig_l1);
+        assert_ne!(down_proj_bits(&m, 0), orig_l0, "intervening patch on layer 0 remains in model");
+        assert_unknown_refused(&mut m, "intervening_patch_then_rollback");
     }
 }

@@ -687,6 +687,7 @@ pub(crate) fn load(root: &Json, w: &Weights, device: Device) -> Result<LlamaMode
         w0_identity: None,
         wsp_mutated: false,
         wsp_patch_digest: None,
+        wsp_edit_epoch: 0,
         f32_residual: false,
     })
 }

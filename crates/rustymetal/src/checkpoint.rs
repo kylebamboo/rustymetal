@@ -173,6 +173,7 @@ impl LlamaModel {
             w0_identity: self.w0_identity.clone(),
             wsp_mutated: self.wsp_mutated,
             wsp_patch_digest: self.wsp_patch_digest,
+            wsp_edit_epoch: self.wsp_edit_epoch,
             // Replays are forward-only and never traced; keep the flag off defensively.
             checkpoint_every: 0,
         })

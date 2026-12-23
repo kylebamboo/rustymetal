@@ -559,6 +559,7 @@ pub(crate) fn load_with_options(
         w0_identity: None,
         wsp_mutated: false,
         wsp_patch_digest: None,
+        wsp_edit_epoch: 0,
         f32_residual: false,
         checkpoint_every: 0,
     };
