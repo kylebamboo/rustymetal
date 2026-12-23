@@ -46,7 +46,7 @@ pub(super) fn can_fast_route_v3_sigmoid(
             .is_some_and(|sz| u32::try_from(sz).is_ok())
 }
 
-fn prep_logits_rows(logits: &Array) -> Result<Array> {
+pub(super) fn prep_logits_rows(logits: &Array) -> Result<Array> {
     if logits.strides()[1] == 1
         && logits.strides()[0] >= 0
         && u32::try_from(logits.strides()[0]).is_ok()

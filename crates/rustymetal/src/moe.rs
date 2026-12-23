@@ -21,6 +21,7 @@ use kernels::{MatmulParams, THREADGROUP};
 mod cpu;
 mod dispatch;
 pub(crate) mod fast_dispatch;
+pub(crate) mod fast_perm;
 mod fast_route;
 mod layer;
 mod route_v3;
@@ -163,6 +164,9 @@ pub(crate) fn bucket_spec(
     inputs: &[Array],
     has_simdgroup_f16: bool,
 ) -> Result<Option<MoeBucketSpec>> {
+    if matches!(prim, Prim::FastMoePermGguf { .. }) {
+        return fast_perm::bucket_spec_perm(inputs);
+    }
     let is_gather = matches!(
         prim,
         Prim::GatherMatmul
@@ -600,7 +604,7 @@ impl Array {
 
 /// Whether one fused dispatch can read `gate` and `up`: the kernels take a single expert stride (rows between
 /// experts in the stored planes), so a split view of a fused stack and a contiguous weight do not pair.
-fn fusable_experts(gate: &GgufWeight, up: &GgufWeight) -> bool {
+pub(super) fn fusable_experts(gate: &GgufWeight, up: &GgufWeight) -> bool {
     gate.format() == up.format() && gate.shape() == up.shape() && gate.expert_stride_rows() == up.expert_stride_rows()
 }
 

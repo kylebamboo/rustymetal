@@ -85,7 +85,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
-  `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_q4k_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
+  `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
   `flash_decode_t1.metal`, `flash_decode_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
@@ -100,12 +100,19 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `8×32` passes. It applies fast SwiGLU/GeGLU to the unrounded `f32` gate sum and multiplies
   by the unrounded `f32` up sum before a single narrowing store.
   [fp-contract/quant.md](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill).
-- **Fast MoE `mm16` / fused `mm16_act` prefill (`moe_mm16_t1.metal`):** Bucketed T1 GGUF MoE prefill
+- **Fast MoE `mm16` / fused `mm16_act` & permuted combine prefill (`moe_mm16_t1.metal`, `moe_perm_t1.metal`):** Bucketed T1 GGUF MoE prefill
   (`use_fast_bucketed_moe` decode carve-out `rows >= 32 && (rows > 48 || rows * 4 >= E)`) stages activations
   and GGUF weights in `half` and accumulates `f32` across ascending `BK=32` slices. The fused kernel
   activates the unrounded `f32` gate sum and multiplies it by the unrounded `f32` up sum before one
   vec4/scalar store. The standalone kernel keeps the `len < 4`
-  register-dot path. Both kernels write canonical OOB qNaN before weight loads.
+  register-dot path. For layer-level `SparseMoe` and `Gemma4MoeBranch` prefill (`M >= 16`, `rows > E * 4`,
+  `mm == mm_down == Fast`, `!reap_collect`, `!sigmoid_pre_input`), `Prim::FastMoePermGguf` gathers `X`
+  once into bucket-contiguous `half` `X_perm` while writing `inv_perm[order[p]] = p` into a separate T1
+  scratch buffer (leaving `moe_bucket` / `moe_bucket_sram` unchanged for T2), runs `t1_moe_gguf_mm16_act_perm`
+  (`half` `A_perm`) and `t1_moe_gguf_mm16_perm` (`T` `Y_perm`), and finishes with coalesced `inv_perm`
+  weighted combine (`t1_moe_combine_perm[_sigmoid]`, fusing `w_route * down_exps_scale` on Gemma 4 and
+  optional `+ sh + res`). All paths write canonical OOB qNaN (`e >= P.e`) before weight loads and keep
+  standalone `FastGatherGgufAct`/`Matmul` ops unpermuted.
   [fp-contract/moe.md](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only).
 - **Measured quality (`Qwen3-8B Q4_K_M`, 1,020 tokens):** `|ΔPPL| = 0.00034`, full-vocab mean
   `KLD = 7.24e-7`, `100.000%` top-1 token match vs `--exact`, with `1.36×–1.56×` GPU prefill speedup.

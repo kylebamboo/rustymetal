@@ -29,6 +29,7 @@ pub(crate) const FAST_SOURCES: &[(&str, &str)] = &[
     ("gguf_q40_t1.metal", include_str!("msl/fast/gguf_q40_t1.metal")),
     ("moe_mm_t1.metal", include_str!("msl/fast/moe_mm_t1.metal")),
     ("moe_mm16_t1.metal", include_str!("msl/fast/moe_mm16_t1.metal")),
+    ("moe_perm_t1.metal", include_str!("msl/fast/moe_perm_t1.metal")),
     ("moe_qmv_t1.metal", include_str!("msl/fast/moe_qmv_t1.metal")),
     ("moe_bucket_qmv_t1.metal", include_str!("msl/fast/moe_bucket_qmv_t1.metal")),
     ("moe_q40_t1.metal", include_str!("msl/fast/moe_q40_t1.metal")),
@@ -300,7 +301,7 @@ impl Domain {
             ),
             Domain::FastMoe => (
                 &["gguf_policies_t1.metal", "gguf_iq3_t1.metal", "gguf_iq2_t1.metal", "gguf_iq2s_t1.metal", "gguf_fp4_t1.metal", "gguf_lowbit_t1.metal", "gguf_deq_tile_t1.metal"],
-                &["moe_mm_t1.metal", "moe_mm16_t1.metal", "moe_qmv_t1.metal", "moe_bucket_qmv_t1.metal", "moe_q40_t1.metal", "moe_q4k_t1.metal", "moe_route_t1.metal"],
+                &["moe_mm_t1.metal", "moe_mm16_t1.metal", "moe_perm_t1.metal", "moe_qmv_t1.metal", "moe_bucket_qmv_t1.metal", "moe_q40_t1.metal", "moe_q4k_t1.metal", "moe_route_t1.metal"],
             ),
             Domain::FastAttn => (
                 &[],

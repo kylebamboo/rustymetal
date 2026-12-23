@@ -179,7 +179,8 @@ path.
     directly to the unrounded `f32` `gate` sum, multiplies by the unrounded `f32` `up` sum, and
     narrows once on the `vec<T, 4>` (`N % 4 == 0`) or scalar `t1_from_f32<T>` store.
   - Gemma 4 `down_exps_scale` continues to be applied in `f32` after the gathered `down` projection
-    (`gemma4/batch_decode.rs`), preserving its existing rounding boundary.
+    (`gemma4/batch_decode.rs`), preserving its existing rounding boundary (and fused as
+    `w_route * down_exps_scale[e]` in `f32` on the permuted T1 combine path below).
 - **Special values & canonical OOB qNaN:** Out-of-range expert IDs (`e >= P.e`) execute
   `t1_moe_fill_nan` before any expert weight load, writing canonical quiet NaN (`0x7fc00000` F32,
   `0x7e00` F16, `0x7fc0` BF16). On valid experts (`e < P.e`): signed-zero inputs produce finite
@@ -193,3 +194,50 @@ path.
   view vs separate weights, and fixed-hardware golden hashes in `tests/q4k_fast_golden.rs`, where
   each `rows40` hash covers the combined `mm16 + mm16_act` schedule). Cross-tier checks (`T1 Fast`
   vs `T2 Exact`) are tolerance-bounded (`tests/fast_t1_moe_mm16_act.rs`).
+
+### Fast permuted `X_perm` -> `A_perm` -> `Y_perm` -> `inv_perm` combine (T1-only)
+
+`moe_perm_t1.metal` (`Prim::FastMoePermGguf`, `crates/rustymetal/src/moe/fast_perm.rs`) adds a
+layer-level `ExecMode::Fast`-only (`T1`) permuted prefill path for `SparseMoe` and `Gemma4MoeBranch`,
+leaving `ExecMode::Exact` (`T2`), `moe_bucket` / `moe_bucket_sram` scratch layout, and standalone
+`FastGatherGgufAct` / `FastGatherGgufMatmul` outputs completely unchanged:
+
+- **Eligibility & standalone isolation:** Activated only inside `SparseMoe::forward_inner` and
+  `Gemma4MoeBranch` (`run_gemma4_moe_mode` / `run_gemma4_moe_and_post_ffn_norms`) when all of:
+  `mm == Fast && mm_down == Fast`, `Device::Gpu`, `fast_fusion_enabled()`, `simdgroup_f16_f32`,
+  `!reap_collect::is_active()`, `!sigmoid_pre_input`, all three projections are `Experts::Gguf`
+  with T1-supported formats (`gate`/`up` matching via `fusable_experts`, `D % 32 == 0`,
+  `I > 0 && I % 16 == 0`), `M >= 16` (`FAST_MOE_PERM_MIN_TOKENS = 16`),
+  `use_fast_bucketed_moe(rows, E)`, `rows > E * 4`, and
+  `ceil(rows / 16) + E + 1 <= 65535`. Mistral Small 4 (`mm_down == Exact`), REAP collection,
+  Llama 4 (`sigmoid_pre_input`), decode/small-batch (`M < 16` or `rows <= E * 4`), CPU execution
+  (`Error::Unsupported("FastMoePermGguf is GPU-only (ExecMode::Fast)")`), and autodiff
+  (`Error::Unsupported("autodiff requires ExecMode::Exact (T2)")`) never enter or are refused
+  fail-closed.
+- **T2 scratch safety:** Uses the unmodified `bm = 16` `moe_bucket` / `moe_bucket_sram` scratch
+  (`cnt = order + R`, preserving T2 `gather_matmul_dw`). `t1_moe_perm_gather_<dt>` gathers
+  `H [T, D]` once into bucket-contiguous `half` `X_perm [R, D]` and writes `inv_perm[order[p]] = p`
+  into a separate transient T1 `U32 [R]` scratch buffer.
+- **Contiguous GEMM & coalesced combine boundary:**
+  - `t1_moe_gguf_mm16_act_perm_<fmt>` (`BM = 16, BN = 32, BK = 32, NSG = 4`, `6,400 B` static SRAM
+    = 4 TGs/CU) reads contiguous `half4` rows from `X_perm[start..start+len, :]`, applies the same
+    unrounded `f32` SwiGLU (`aux == 0`) or GeGLU (`aux != 0`) as `t1_moe_gguf_mm16_act`, and stores
+    contiguous `half4` (or scalar `half` when `I % 4 != 0`) into `A_perm [R, I]`.
+  - `t1_moe_gguf_mm16_perm_<fmt>_<dt>` (`BM = 16, BN = 64, BK = 32, NSG = 4`, `6,400 B` static SRAM
+    = 4 TGs/CU) reads contiguous `half4` rows from `A_perm[start..start+len, :]` on both the
+    `len < 4` zero-barrier register-dot path and the `4 <= len <= 16` MMA path, and writes
+    contiguous `vec<T, 4>` (`D % 4 == 0`) or scalar `t1_from_f32<T>` into `Y_perm [R, D]`
+    (reusing `X_perm`'s transient buffer after the encoder's buffer barrier).
+  - `t1_moe_combine_perm_<dt>` (weighted + optional Gemma 4 `down_exps_scale` + optional `+ sh` /
+    `+ res`) and `t1_moe_combine_perm_sigmoid_<lt>_<dt>` (v3 sigmoid weights-in-registers +
+    optional `+ sh` / `+ res`) gather `p = inv_perm[row * top_k + j]` in ascending slot order
+    `j = 0..top_k - 1`, multiply `w_j` (or `w_j * down_exps_scale[e]` in `f32`) with `Y_perm[p, :]`
+    via `fma` in `f32`, and store via `t1_store_exact<T>` (exact RNE + canonical qNaN; coalesced
+    `vec<T, 4>` when `D % 4 == 0` and optional `sh`/`res` offsets are 4-aligned).
+- **Special values, OOB qNaN, & determinism:** Every OOB expert (`e >= P.e`) fills canonical qNaN
+  in `A_perm` (`0x7e00`) and `Y_perm` (`0x7fc00000` / `0x7e00` / `0x7fc0`) before any weight load,
+  and both combine kernels check `idx[row, j] >= E` (or NaN logit in sigmoid combine) and emit
+  canonical qNaN across the affected token row. Same-schedule repeat calls are `0-ULP` bit-exact;
+  cross-tier (`T1` permuted vs `T2 Exact` and vs unfused `T1`) parity is verified in
+  `tests/fast_t1_moe_perm_combine.rs`, and all 99 new kernels are audited for `0` register spills
+  in `spillcheck --include-gemm`.

@@ -612,19 +612,6 @@ impl SparseMoe {
             let (idx, w) = route(&logits, self.top_k, self.norm_topk_prob, dt)?;
             (idx, Some(w), h.try_reshape(&[t, 1, d])?.try_broadcast_to(&[t, self.top_k, d])?, false)
         };
-        let y = if let Experts::Offloaded(h) = &self.down {
-            crate::moe_store::dispatch_arch::run_sparse_moe(h, &hb, &idx, mm, mm_down, [None, None, None])?
-        } else {
-            let a = match (&self.gate, &self.up) {
-                (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => mm.gather_gguf_swiglu(&hb, &idx, g, u)?,
-                (
-                    Experts::Quantized { wq: gw, scales: gs, biases: gb, group: gg, bits: gbits },
-                    Experts::Quantized { wq: uw, scales: us, biases: ub, group: ug, bits: ubits },
-                ) => hb.try_gather_q_swiglu(&idx, (gw, gs, gb, *gg, *gbits), (uw, us, ub, *ug, *ubits))?,
-                _ => Array::try_swiglu(&self.gate.forward_with(&hb, &idx, mm)?, &self.up.forward_with(&hb, &idx, mm)?)?,
-            };
-            self.down.forward_with(&a, &idx, mm_down)?
-        };
         let sh_ready = match (&self.shared, sh_mlp_out) {
             (Some(s), Some(mut sh)) => {
                 if let Some(g) = &s.gate {
@@ -643,35 +630,71 @@ impl SparseMoe {
             _ => None,
         };
         let mut fused_res = false;
-        let mut out = if fast_comb {
-            if sh_ready.is_some() || res_2d.is_some() {
-                fused_res = res_2d.is_some();
-                super::fast_dispatch::try_fast_moe_combine_sigmoid_add(
-                    &y, &logits, &idx, sh_ready.as_ref(), res_2d.as_ref(),
-                    self.norm_topk_prob, self.v3_routing.routed_scaling_factor,
+        let mut out = if !reap_on
+            && !self.sigmoid_pre_input
+            && let (Experts::Gguf { w: g }, Experts::Gguf { w: u }, Experts::Gguf { w: dn }) =
+                (&self.gate, &self.up, &self.down)
+            && super::fast_perm::can_fast_moe_perm_gguf(
+                &h, &idx, g, u, dn, mm, mm_down, None, sh_ready.as_ref(), res_2d.as_ref(),
+            )
+        {
+            fused_res = res_2d.is_some();
+            if fast_comb {
+                super::fast_perm::try_fast_moe_perm_gguf_sigmoid(
+                    &h, &idx, g, u, dn, &logits, self.norm_topk_prob,
+                    self.v3_routing.routed_scaling_factor, sh_ready.as_ref(), res_2d.as_ref(), false,
                 )?
             } else {
-                super::fast_dispatch::try_fast_moe_combine_sigmoid(&y, &logits, &idx, self.norm_topk_prob, self.v3_routing.routed_scaling_factor)?
+                let w_ref = w.as_ref().ok_or_else(|| Error::Internal("missing MoE combine weights".into()))?;
+                super::fast_perm::try_fast_moe_perm_gguf_weighted(
+                    &h, &idx, g, u, dn, w_ref, None, sh_ready.as_ref(), res_2d.as_ref(), false,
+                )?
             }
         } else {
-            let mut acc = if self.sigmoid_pre_input {
-                let mut a = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
-                for s in 1..self.top_k {
-                    a = a.try_binary(&y.try_slice(1, s, s + 1)?.try_reshape(&[t, d])?, BinaryOp::Add)?;
-                }
-                a
+            let y = if let Experts::Offloaded(h) = &self.down {
+                crate::moe_store::dispatch_arch::run_sparse_moe(h, &hb, &idx, mm, mm_down, [None, None, None])?
             } else {
-                combine(w.as_ref().ok_or_else(|| Error::Internal("missing MoE combine weights".into()))?, &y)?
+                let a = match (&self.gate, &self.up) {
+                    (Experts::Gguf { w: g }, Experts::Gguf { w: u }) => mm.gather_gguf_swiglu(&hb, &idx, g, u)?,
+                    (
+                        Experts::Quantized { wq: gw, scales: gs, biases: gb, group: gg, bits: gbits },
+                        Experts::Quantized { wq: uw, scales: us, biases: ub, group: ug, bits: ubits },
+                    ) => hb.try_gather_q_swiglu(&idx, (gw, gs, gb, *gg, *gbits), (uw, us, ub, *ug, *ubits))?,
+                    _ => Array::try_swiglu(&self.gate.forward_with(&hb, &idx, mm)?, &self.up.forward_with(&hb, &idx, mm)?)?,
+                };
+                self.down.forward_with(&a, &idx, mm_down)?
             };
-            if let Some(sh) = sh_ready {
-                acc = acc.try_binary(&sh, BinaryOp::Add)?;
+            let out_unperm = if fast_comb {
+                if sh_ready.is_some() || res_2d.is_some() {
+                    fused_res = res_2d.is_some();
+                    super::fast_dispatch::try_fast_moe_combine_sigmoid_add(
+                        &y, &logits, &idx, sh_ready.as_ref(), res_2d.as_ref(),
+                        self.norm_topk_prob, self.v3_routing.routed_scaling_factor,
+                    )?
+                } else {
+                    super::fast_dispatch::try_fast_moe_combine_sigmoid(&y, &logits, &idx, self.norm_topk_prob, self.v3_routing.routed_scaling_factor)?
+                }
+            } else {
+                let mut acc = if self.sigmoid_pre_input {
+                    let mut a = y.try_slice(1, 0, 1)?.try_reshape(&[t, d])?;
+                    for s in 1..self.top_k {
+                        a = a.try_binary(&y.try_slice(1, s, s + 1)?.try_reshape(&[t, d])?, BinaryOp::Add)?;
+                    }
+                    a
+                } else {
+                    combine(w.as_ref().ok_or_else(|| Error::Internal("missing MoE combine weights".into()))?, &y)?
+                };
+                if let Some(sh) = sh_ready {
+                    acc = acc.try_binary(&sh, BinaryOp::Add)?;
+                }
+                acc
+            };
+            if reap_on {
+                let w_ref = w.as_ref().ok_or_else(|| Error::Internal("missing MoE REAP weights".into()))?;
+                crate::prune::reap_collect::tap_sparse_moe(self, &logits, &idx, w_ref, &y, &out_unperm, dt)?;
             }
-            acc
+            out_unperm
         };
-        if reap_on {
-            let w_ref = w.as_ref().ok_or_else(|| Error::Internal("missing MoE REAP weights".into()))?;
-            crate::prune::reap_collect::tap_sparse_moe(self, &logits, &idx, w_ref, &y, &out, dt)?;
-        }
         out = out.try_reshape(x.shape())?;
         if let Some(r) = residual && !fused_res {
             out = r.try_binary(&out, BinaryOp::Add)?;

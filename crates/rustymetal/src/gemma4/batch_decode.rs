@@ -618,7 +618,12 @@ pub(crate) fn run_gemma4_moe_and_post_ffn_norms(
     pre_norms: Option<(Array, Array)>,
     next_norm: Option<&RmsNorm>,
 ) -> Result<(Array, Option<Array>)> {
-    if matches!(&moe.down_exps, Experts::Offloaded(_)) {
+    if matches!(&moe.down_exps, Experts::Offloaded(_))
+        || crate::moe::fast_perm::gemma4_perm_eligible(
+            u, rows, top_k, d, &moe.gate_exps, &moe.up_exps, &moe.down_exps,
+            moe.down_exps_scale.as_ref(), mm, fast,
+        )
+    {
         let y2 = run_gemma4_moe_mode(moe, u, rows, d, eps, top_k, unit_d_f32, inv_sqrt_d, mm, pre_norms, fast)?;
         return post_ffn_norms(fast, gl, moe, yd1, &y2, u, next_norm);
     }
@@ -689,9 +694,9 @@ pub(crate) fn run_gemma4_moe_mode(
     pre_norms: Option<(Array, Array)>,
     fast: bool,
 ) -> Result<Array> {
-    if let Experts::Offloaded(h) = &moe.down_exps {
+    let route_g4 = |pn: Option<(Array, Array)>| -> Result<(Array, Array, Array)> {
         let dt = u.dtype();
-        let (h2, r_in) = match pre_norms {
+        let (h2, r_in) = match pn {
             Some(pair) => pair,
             None => {
                 let u2 = u.try_reshape(&[rows, d])?;
@@ -705,9 +710,25 @@ pub(crate) fn run_gemma4_moe_mode(
         };
         let logits = moe.router.forward_with(&r_in, mm)?;
         let (idx, w_route) = route_fast(&logits, top_k, true, dt, fast)?;
+        Ok((h2, idx, w_route))
+    };
+    if let Experts::Offloaded(h) = &moe.down_exps {
+        let (h2, idx, w_route) = route_g4(pre_norms)?;
         let h2 = h2.try_reshape(&[rows, 1, d])?.try_broadcast_to(&[rows, top_k, d])?;
         let d_exp = crate::moe_store::dispatch_arch::run_gemma4_moe(h, &h2, &idx, moe.down_exps_scale.as_ref(), mm)?;
         let combined = combine(&w_route, &d_exp)?;
+        return moe.post_ffw_norm_2.forward(&combined)?.try_reshape(u.shape());
+    }
+    if crate::moe::fast_perm::gemma4_perm_eligible(
+        u, rows, top_k, d, &moe.gate_exps, &moe.up_exps, &moe.down_exps,
+        moe.down_exps_scale.as_ref(), mm, fast,
+    ) && let (Experts::Gguf { w: g }, Experts::Gguf { w: uw }, Experts::Gguf { w: dn }) =
+        (&moe.gate_exps, &moe.up_exps, &moe.down_exps)
+    {
+        let (h2, idx, w_route) = route_g4(pre_norms)?;
+        let combined = crate::moe::fast_perm::try_fast_moe_perm_gguf_weighted(
+            &h2, &idx, g, uw, dn, &w_route, moe.down_exps_scale.as_ref(), None, None, true,
+        )?;
         return moe.post_ffw_norm_2.forward(&combined)?.try_reshape(u.shape());
     }
     let (idx, w_route, a_exp) =

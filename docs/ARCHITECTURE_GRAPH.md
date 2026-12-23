@@ -109,7 +109,7 @@ flowchart TD
 | `upward` | `glm5` -> `prune` | `crates/rustymetal/src/glm5/model.rs:429` |
 | `upward` | `gpt_oss` -> `prune` | `crates/rustymetal/src/gpt_oss.rs:123` |
 | `upward` | `gpt_oss` -> `steer` | `crates/rustymetal/src/gpt_oss.rs:187` |
-| `upward` | `grad` -> `inkling2` | `crates/rustymetal/src/grad.rs:581` |
+| `upward` | `grad` -> `inkling2` | `crates/rustymetal/src/grad.rs:582` |
 | `upward` | `inkling2` -> `checkpoint` | `crates/rustymetal/src/inkling2.rs:294` |
 | `upward` | `inkling2` -> `lora` | `crates/rustymetal/src/inkling2.rs:165` |
 | `upward` | `inkling2` -> `preflight` | `crates/rustymetal/src/inkling2/safetensors.rs:364` |
@@ -133,12 +133,12 @@ flowchart TD
 | `upward` | `lora` -> `steer` | `crates/rustymetal/src/lora/ffn.rs:230` |
 | `upward` | `mamba2` -> `nn` | `crates/rustymetal/src/mamba2.rs:11` |
 | `upward` | `mla` -> `kvcache` | `crates/rustymetal/src/mla.rs:447` |
-| `upward` | `moe` -> `gemma4` | `crates/rustymetal/src/moe.rs:489` |
-| `upward` | `moe` -> `gpt_oss` | `crates/rustymetal/src/moe.rs:536` |
+| `upward` | `moe` -> `gemma4` | `crates/rustymetal/src/moe.rs:493` |
+| `upward` | `moe` -> `gpt_oss` | `crates/rustymetal/src/moe.rs:540` |
 | `upward` | `moe` -> `grad` | `crates/rustymetal/src/moe/vjp.rs:36` |
 | `upward` | `moe` -> `moe_store` | `crates/rustymetal/src/moe/layer.rs:68` |
 | `upward` | `moe` -> `nn` | `crates/rustymetal/src/moe/layer.rs:7` |
-| `upward` | `moe` -> `prune` | `crates/rustymetal/src/moe/layer.rs:573` |
+| `upward` | `moe` -> `prune` | `crates/rustymetal/src/moe/fast_perm.rs:129` |
 | `upward` | `moe_store` -> `gemma4` | `crates/rustymetal/src/moe_store/dispatch_arch.rs:99` |
 | `upward` | `moe_store` -> `gpt_oss` | `crates/rustymetal/src/moe_store/dispatch_arch.rs:134` |
 | `upward` | `moe_store` -> `inkling2` | `crates/rustymetal/src/moe_store/dispatch_arch.rs:167` |

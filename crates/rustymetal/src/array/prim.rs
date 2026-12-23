@@ -235,6 +235,20 @@ pub(crate) enum Prim {
     /// inputs `[y [T, top_k, D], logits [T, E], idx U32 [T, top_k]]` (+ optional `sh [T, D]`, + optional `res [T, D]`),
     /// output `[T, D]` (`msl/fast/moe_route_t1.metal`: `t1_moe_combine_sigmoid` / `t1_moe_combine_sigmoid_add`).
     FastMoeCombineSigmoid { norm: bool, scale_bits: u32, has_sh: bool, has_res: bool },
+    /// Tier T1 permuted bucketed GGUF MoE prefill (`ExecMode::Fast`, `M >= 16`, `rows > E * 4`,
+    /// `msl/fast/moe_perm_t1.metal`): `X_perm`+`inv_perm` -> `mm16_act_perm` -> `mm16_perm` ->
+    /// coalesced `inv_perm` weighted/sigmoid combine. Internal to `SparseMoe` / `Gemma4MoeBranch`.
+    FastMoePermGguf {
+        gate_up_fmt: reference::gguf::GgufFormat,
+        down_fmt: reference::gguf::GgufFormat,
+        is_geglu: bool,
+        sigmoid_combine: bool,
+        norm_topk_prob: bool,
+        scale_bits: u32,
+        has_down_scale: bool,
+        has_sh: bool,
+        has_res: bool,
+    },
     /// Tier T1 fused MoE per-expert down-scale + combine + post-FFN RMSNorm (`ExecMode::Fast`):
     /// inputs `[d_exp [rows, top_k, D], w_route [rows, top_k], idx U32 [rows, top_k], w_norm [D]]`
     /// (+ optional `down_scale F32 [E]`), output `[rows, D]` (`msl/fast/norm_t1.metal`).
