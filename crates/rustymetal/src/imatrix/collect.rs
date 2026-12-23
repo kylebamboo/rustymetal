@@ -104,6 +104,7 @@ fn validate_model(model: &LlamaModel) -> Result<()> {
     if model.nemochonk.is_some() {
         return Err(Error::Unsupported("imatrix: NemoChonk models are not yet supported".into()));
     }
+    let _supported = (&model.llama4,);
     if model.steer.is_some() {
         return Err(Error::Unsupported("imatrix: residual steering must be disabled during collection".into()));
     }

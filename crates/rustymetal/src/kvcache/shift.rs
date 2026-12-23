@@ -34,6 +34,7 @@ pub(crate) fn context_shift_unsupported(model: &LlamaModel, cfg: &KvCacheConfig)
         // its window lives in the gpt-oss extra, not `config.sliding_window`
         return Some("gpt-oss's sliding-window layers would see shifted keys inside their window that were outside it");
     }
+    let _supported = (&model.nanbeige,);
     if c.hybrid.is_some() {
         return Some("hybrid models carry recurrent state that cannot be shifted");
     }

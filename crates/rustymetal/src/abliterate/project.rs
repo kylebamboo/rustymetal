@@ -362,6 +362,7 @@ pub fn check_excise_supported(model: &LlamaModel, cfg: &ExciseConfig) -> Result<
             "excise_model attention / MLP / MoE edits are not supported on Muse models (the post-sublayer norm gain breaks direct residual-write projection)".into(),
         ));
     }
+    let _supported = (&model.llama4,);
     if cfg.include_embed && model.lm_head.is_none() && !cfg.allow_tied_embed {
         return Err(Error::Unsupported(
             "excise_model --include-embed on tied embeddings would also mutate lm_head; pass --allow-tied-embed to opt in (forces standard projection mode on embed_tokens)".into(),

@@ -125,6 +125,8 @@ impl LlamaModel {
         if self.nanbeige.is_some() {
             return Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not supported on looped Nanbeige models (one weight set serves several logical layers)".into()));
         }
+        let _supported = (&self.qwen4, &self.llama4, &self.inkling2, &self.muse, &self.gemma4);
+        let _refused_at_forward = (&self.deepseek2, &self.gpt_oss, &self.glm5);
         Ok(())
     }
 
