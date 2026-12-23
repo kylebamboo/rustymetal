@@ -67,6 +67,12 @@ and reference math only through `ops`.
   Shader failures carry the Metal compiler log. Operator sugar (`&a + &b`) panics like std operators do;
   every op has a `try_*` form.
 - **Reference arithmetic goes only through `reference::ops`.** Kernels mirror the same op sequence.
+- **Architecture and numerical source checks.** [`gauge_lint`](../crates/policy/tests/gauge_lint/main.rs)
+  requires an explicit reference to each specialized `LlamaModel` field in the WSP, imatrix, width-ridge,
+  residual-tap, adapter, context-shift and excision gates. It checks that the GGUF LoRA RoPE
+  un-permutation set exactly matches the `ARCH_NAMES` entries mapped to `Arch::Llama`. It also
+  checks for host `exp` and `ln` calls in production WSP and abliteration code, residual-stream
+  direction mining in the WSP examples, and the relative floor and ratio cap in both norm-rescaling paths.
 - **Floating-point test comparisons** can use `reference::check` for max-error assertions. The
   comparison helpers check equal lengths, finite inputs and finite differences before taking a
   maximum. The policy hygiene tests flag unchecked float maximum reductions, silent early

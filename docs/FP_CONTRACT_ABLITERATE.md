@@ -171,7 +171,7 @@ unchanged.
      - `norm_new = sqrt(sum(mul(w_perp, w_perp), axis=0, keep_dims=true))` (`[1, K]`)
      - `floor = maximum(mul(norm_orig, NORM_PRESERVE_REL_FLOOR), NORM_PRESERVE_EPS)`
        (`NORM_PRESERVE_REL_FLOOR = 0.2_f32`, `NORM_PRESERVE_EPS = 1e-12_f32`)
-     - `safe = gt(norm_new, floor)` (skips columns with `norm_new <= max(0.2 * norm_orig, 1e-12)`)
+     - `safe = gt(norm_new, floor)` (skips rescaling when `norm_new <= max(0.2 * norm_orig, 1e-12)`)
      - `denom = select(safe, norm_new, 1.0)`
      - `ratio = minimum(div(norm_orig, denom), NORM_PRESERVE_MAX_RATIO)`
        (`NORM_PRESERVE_MAX_RATIO = 2.0_f32`)
@@ -441,8 +441,9 @@ and every `rustymetal steer` mode (the auto-selector only steers); pre-MLP taps 
 | Qwen4, Inkling 2 | refused | refused | refused | refused | refused |
 | DeepSeek2 / Kimi K2 / GLM-4.7 (`deepseek2`, `kimi_k2`, `glm4_moe_lite`, `glm_moe_dsa`) | yes (hook after each MLA block), so `auto_select` with a loaded bundle too | refused (`Error::Unsupported`: the blocks are not in `model.layers`), so `probe_contrastive` / `probe_moe_routing` too | refused | refused (the forward refuses LoRA) | refused |
 | GLM-5 (`glm5next`) | refused | refused (as DeepSeek2) | refused | refused (the forward refuses LoRA) | refused |
-| Kimi-Linear (`glm5` with `mla_nope`; `hybrid_arch_label()` is `Kimi-Linear`) | refused (`residual steering is not yet supported on Kimi-Linear models`) | refused (`residual-stream tapping is not supported on Kimi-Linear models`) | refused | refused (`to_rank1_lora` via `adapter_unsupported_arch`) | refused (`excise_model` names `hybrid_arch_label()`) |
-| Nemotron-H / LFM2 (`nemotron_h`; `nh_label()` / `label()` is `Nemotron-H`, or `LFM2` when `lfm2` is set) | refused (`residual steering is not yet supported on {label} models`) | refused (`residual-stream tapping and steering are not supported on {label} models`) | refused | refused (`adapter_unsupported_arch` returns that label) | refused (`excise_model is not supported on {label} models`) |
+| Kimi-Linear (`glm5` with `mla_nope`; `hybrid_arch_label()` is `Kimi-Linear`) | refused (`residual steering is not supported on Kimi-Linear models`) | refused (`residual-stream tapping is not supported on Kimi-Linear models`) | refused | refused (`to_rank1_lora` via `adapter_unsupported_arch`) | refused (`excise_model` names `hybrid_arch_label()`) |
+| Nemotron-H / LFM2 (`nemotron_h`; `nh_label()` / `label()` is `Nemotron-H`, or `LFM2` when `lfm2` is set) | refused (`residual steering is not supported on {label} models`) | refused (`residual-stream tapping and steering are not supported on {label} models`) | refused | refused (`adapter_unsupported_arch` returns that label) | refused (`excise_model is not supported on {label} models`) |
+| NemoChonk | refused (`steerable_layers`) | refused (`check_tappable`) | refused (`check_tappable`) | refused (`adapter_unsupported_arch` returns `NemoChonk`) | refused (wide residual and blocks outside `model.layers`) |
 | looped Nanbeige | refused (`residual steering is not supported on looped Nanbeige models`) | refused (`residual-stream tapping and steering are not supported on looped Nanbeige models`) | refused | refused (`adapter_unsupported_arch`: `Nanbeige (looped shared layers)`) | refused (`excise_model is not supported on looped Nanbeige models`) |
 | MiniCPM5 (no hybrid, an attention `output_gate`) | yes (`steerable_layers` does not refuse it) | yes | yes | refused (`MiniCPM5 (gated attention)`) | yes (`check_excise_supported` does not refuse it) |
 | gpt-oss | yes | yes: the gpt-oss forward itself (sinks, sliding window, expert biases, clamped SwiGLU), bit-identical to `forward` | refused (`SparseMoe::route_tokens` does not reproduce its softmax-over-selected routing) | refused (the forward refuses LoRA) | dense float weights only; `moe_experts` refused (per-expert `down_proj` biases are not projected) |

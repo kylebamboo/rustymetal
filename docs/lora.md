@@ -3,7 +3,7 @@
 `rustymetal::lora` and `rustymetal::dpo` train deterministic `f32` adapters on a frozen `LlamaModel`
 (Llama, Llama 4, Mistral, Mixtral, Phi-4, DeepSeek-R1-Distill-Qwen, Qwen2/2.5/3, Qwen3.5/3.6/3.8 hybrids,
 Qwen2/3/3.5-MoE, Qwen4-35B-A3B, Muse-Glimmer-30B, Gemma 4, and looped Inkling 2; adapters are refused on
-gpt-oss, DeepSeek2 / Kimi K2 / GLM-4.7, GLM-5, Nemotron-H, LFM2, Nanbeige (looped shared layers) and MiniCPM5 (gated attention): `adapter_unsupported_arch`, which `LoraTrainer` / `DpoTrainer` check at construction), whatever the base
+gpt-oss, DeepSeek2 / Kimi K2 / GLM-4.7, GLM-5, Nemotron-H, LFM2, NemoChonk, Nanbeige (looped shared layers) and MiniCPM5 (gated attention): `adapter_unsupported_arch`, which `LoraTrainer` / `DpoTrainer` check at construction), whatever the base
 weights are: dense (`f32`/`f16`/`bf16`), MLX 4/8-bit, or GGUF (`Q8_0`/`Q4_K`/`Q6_K`/`IQ4_XS`/`IQ3_S`/`IQ3_XXS`/...).
 Training is Tier T2 bit-exact (`Device::Gpu == Device::Cpu` 0-ULP;
 [FP_CONTRACT.md](FP_CONTRACT.md) "LoRA", [FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md),
@@ -241,7 +241,8 @@ recurrence's gradient is pinned in
   checks this on a dense model only; the hybrid steering tests run without an adapter. From the CLI,
   `rustymetal serve --lora DIR --control-vector FILE` (single model) combines them; `rustymetal generate`
   has no steering flag and `rustymetal steer` no adapter flag. Steering itself is refused on Qwen4,
-  Inkling 2, GLM-5, Nemotron-H, LFM2 and looped Nanbeige, and LoRA on gpt-oss, DeepSeek2/GLM-4.7, GLM-5, Nemotron-H, LFM2, Nanbeige (looped shared layers) and MiniCPM5 (gated attention), whatever the other one is.
+  Inkling 2, GLM-5, Nemotron-H, LFM2, NemoChonk and looped Nanbeige. LoRA is refused on gpt-oss,
+  DeepSeek2/GLM-4.7, GLM-5, Nemotron-H, LFM2, NemoChonk, Nanbeige (looped shared layers) and MiniCPM5 (gated attention).
   Training refuses a model with steering attached: `LoraTrainer` and `DpoTrainer` (`lora-train`,
   `dpo-train`; at construction and at every step), `full-train` and `rustymetal imatrix`.
 
