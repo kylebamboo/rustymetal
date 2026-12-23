@@ -220,6 +220,10 @@ pub struct SharedScheduler {
     vision: std::sync::OnceLock<VisionFront>,
     /// Server-level resolved sampling defaults (`L2` CLI/config, `L3` HF `generation_config.json`, `L4` arch table).
     sampling: std::sync::OnceLock<super::sampling::ResolvedSamplingConfig>,
+    /// Causal zero-KV embeddings-only mode (`--embeddings`).
+    embeddings_only: AtomicBool,
+    /// Default causal pooling mode (`--pooling` or GGUF `{arch}.pooling_type`).
+    default_embed_pooling: std::sync::OnceLock<crate::embed::EmbedPooling>,
 }
 
 /// What request threads need for image input: the store (decode, hash, token grid, handles),
@@ -274,7 +278,32 @@ impl SharedScheduler {
             lora: super::lora_set::LoraBank::default(),
             vision: std::sync::OnceLock::new(),
             sampling: std::sync::OnceLock::new(),
+            embeddings_only: AtomicBool::new(false),
+            default_embed_pooling: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Enable or disable causal zero-KV embeddings-only mode.
+    pub fn set_embeddings_only(&self, on: bool) {
+        self.embeddings_only.store(on, Ordering::Release);
+    }
+
+    /// Whether the server runs in causal zero-KV `--embeddings` mode.
+    pub fn embeddings_only(&self) -> bool {
+        self.embeddings_only.load(Ordering::Acquire)
+    }
+
+    /// Set the default causal embedding pooling mode (first call wins).
+    pub fn set_default_embed_pooling(&self, p: crate::embed::EmbedPooling) {
+        let _ = self.default_embed_pooling.set(p);
+    }
+
+    /// Server default causal embedding pooling mode (`Last` when unset).
+    pub fn default_embed_pooling(&self) -> crate::embed::EmbedPooling {
+        self.default_embed_pooling
+            .get()
+            .copied()
+            .unwrap_or(crate::embed::EmbedPooling::Last)
     }
 
     /// Enable image input (first call wins).

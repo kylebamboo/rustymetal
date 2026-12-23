@@ -171,6 +171,8 @@ pub struct ModelConfig {
     pub config: Config,
     /// `{arch}.context_length` (training context), if present.
     pub context_length: Option<u64>,
+    /// Optional validated `{arch}.pooling_type` (`0` = None, `1` = Mean, `2` = Cls, `3` = Last).
+    pub pooling_type: Option<u32>,
     pub rope_scaling: RopeScaling,
     /// Multi-token-prediction blocks stored after the decoder (`{arch}.nextn_predict_layers`):
     /// not loaded.
@@ -236,6 +238,23 @@ impl Gguf {
         match self.get(key) {
             None => Ok(None),
             Some(v) => v.as_f64().map(Some).ok_or_else(|| md_err(format!("{key} must be a float, got {}", v.type_name()))),
+        }
+    }
+
+    pub(super) fn pooling_type_key(&self, arch_name: &str) -> Result<Option<u32>> {
+        let key = format!("{arch_name}.pooling_type");
+        match self.get(&key) {
+            None => Ok(None),
+            Some(v) => {
+                let raw = v.as_u64().ok_or_else(|| {
+                    md_err(format!("{key} must be an integer in 0..=3, got {}", v.type_name()))
+                })?;
+                if raw <= 3 {
+                    Ok(Some(raw as u32))
+                } else {
+                    Err(Error::Unsupported(format!("{arch_name}.pooling_type = {raw}")))
+                }
+            }
         }
     }
 
@@ -527,6 +546,7 @@ impl Gguf {
             }
             config.sliding_window = Some(sw);
         }
-        Ok(ModelConfig { arch, config, context_length, rope_scaling, mtp_layers, qwen4, llama4, inkling2, muse, gemma4, deepseek2, glm5, gpt_oss, nemotron_h: None, nemochonk: None, nanbeige })
+        let pooling_type = self.pooling_type_key(name)?;
+        Ok(ModelConfig { arch, config, context_length, pooling_type, rope_scaling, mtp_layers, qwen4, llama4, inkling2, muse, gemma4, deepseek2, glm5, gpt_oss, nemotron_h: None, nemochonk: None, nanbeige })
     }
 }

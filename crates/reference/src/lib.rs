@@ -10,6 +10,7 @@
 
 pub mod abliterate;
 pub mod attention;
+pub mod audio;
 pub mod cholesky;
 pub mod dtype;
 pub mod elementwise;

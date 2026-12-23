@@ -132,6 +132,7 @@ pub fn serve_encoder_with_limits(
         limits,
         heads: model.num_heads(),
         always_unfused: model.attention_always_unfused(),
+        default_pooling: cfg.default_pooling,
     };
     let read_timeout = cfg.request_read_timeout.unwrap_or(DEFAULT_REQUEST_READ_TIMEOUT);
     let spec = IngressSpec {
@@ -231,6 +232,7 @@ struct ConnCtx {
     limits: EncoderLimits,
     heads: usize,
     always_unfused: bool,
+    default_pooling: Option<Pooling>,
 }
 
 /// `F32` attention-score bytes one forward over `b` sequences padded to `t` materialises
@@ -454,12 +456,16 @@ fn handle_openai_embeddings(
         Some(v) => match v.as_str() {
             Some("float") => EmbedEncodingFormat::Float,
             Some("base64") => EmbedEncodingFormat::Base64,
-            Some(other) => return Err(bad(format!("unsupported encoding_format {other:?}"))),
+            Some(other) => {
+                return Err(bad(format!(
+                    "unsupported \"encoding_format\" {other:?} (expected \"float\" or \"base64\")"
+                )));
+            }
             None => return Err(bad("\"encoding_format\" must be a string".into())),
         },
     };
     let pooling = match root.get("pooling_type").or_else(|| root.get("pooling")).filter(|v| !v.is_null()) {
-        None => None,
+        None => ctx.default_pooling,
         Some(v) => {
             let s = v.as_str().ok_or_else(|| bad("\"pooling_type\" must be a string".into()))?;
             let p = Pooling::parse(s).map_err(|e| bad(e.to_string()))?;

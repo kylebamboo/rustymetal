@@ -11,8 +11,10 @@ pub struct ModelEntryConfig {
     /// Model directory or `.gguf` path (`None` only for pre-loaded in-memory Rust API models).
     pub path: Option<PathBuf>,
     pub draft_path: Option<PathBuf>,
-    /// Vision projector GGUF (`--mmproj`): gives this model image input.
-    pub mmproj: Option<PathBuf>,
+    /// Multimodal projector GGUF path(s) (`--mmproj`, repeatable for vision + audio).
+    pub mmproj: Vec<PathBuf>,
+    /// Override non-structural `--mmproj` metadata `(family, tier, task)` tag mismatches.
+    pub allow_mmproj_mismatch: bool,
     /// Per-image token budget overrides `(min, max)` for the projector (`None` = its default).
     pub image_tokens: (Option<usize>, Option<usize>),
     pub serve: ServeConfig,
@@ -44,7 +46,8 @@ impl ModelEntryConfig {
             alias,
             path,
             draft_path: None,
-            mmproj: None,
+            mmproj: Vec::new(),
+            allow_mmproj_mismatch: false,
             image_tokens: (None, None),
             serve,
             weight: 1,

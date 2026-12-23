@@ -146,6 +146,11 @@ pub struct ServeConfig {
     /// Server-level sampling defaults (`L2`: `--temp`, `--top-p`, `--top-k`, `--min-p`,
     /// `--presence-penalty`, or `"sampling_defaults"` in `--models-config`).
     pub sampling_defaults: SamplingDefaults,
+    /// Causal zero-KV embeddings-only mode (`--embeddings` / `--embedding`): allocates 0 KV slots,
+    /// 0 rerank cache, skips warmup, and refuses generation/rerank endpoints with HTTP 400.
+    pub embeddings_only: bool,
+    /// Optional server default pooling mode (`--pooling auto|mean|cls|last|none`; `None` = auto).
+    pub default_pooling: Option<crate::bert::Pooling>,
 }
 
 impl Default for ServeConfig {
@@ -180,6 +185,8 @@ impl Default for ServeConfig {
             rewind_budget_mib: None,
             arch_sampling_defaults: true,
             sampling_defaults: SamplingDefaults::default(),
+            embeddings_only: false,
+            default_pooling: None,
         }
     }
 }
@@ -194,7 +201,7 @@ impl ServeConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.slots == 0 {
+        if !self.embeddings_only && self.slots == 0 {
             return Err(Error::InvalidArgument("--slots must be >= 1".into()));
         }
         if self.ctx_size < 2 {
@@ -303,10 +310,11 @@ pub fn serve_with_listener_spec(
         cfg.chat_template.as_deref(),
         cfg.chat_template_kwargs.as_deref(),
     )?);
+    let effective_slots = if cfg.embeddings_only { 0 } else { cfg.slots };
     let sched = SharedScheduler::new(
         cfg.alias.clone(),
         cfg.ctx_size,
-        cfg.slots,
+        effective_slots,
         cfg.default_max_tokens,
         cfg.reasoning_split,
         cfg.api_key.clone(),
@@ -314,6 +322,8 @@ pub fn serve_with_listener_spec(
         model.exec_mode,
         chat_render,
     );
+    sched.set_embeddings_only(cfg.embeddings_only);
+    sched.set_default_embed_pooling(resolve_causal_default_pooling(cfg.default_pooling, model.pooling_type)?);
     sched.metrics.set_enabled(cfg.metrics);
     media::attach_front(&sched, model, tok)?;
     if !cfg.lora.is_empty() {
@@ -345,7 +355,7 @@ pub fn serve_with_listener_spec(
         cfg.sampling_defaults,
     ));
 
-    let sizing = IngressSizing::for_single_model(cfg.slots, cfg.max_queue_depth);
+    let sizing = IngressSizing::for_single_model(cfg.slots.max(1), cfg.max_queue_depth);
     let read_timeout = cfg.request_read_timeout.unwrap_or(DEFAULT_REQUEST_READ_TIMEOUT);
     let spec = IngressSpec {
         sizing,
@@ -508,7 +518,47 @@ fn handle_control_request(stream: &mut TcpStream, req: &HttpRequest, sched: &Arc
     }
 }
 
+const EMBEDDINGS_ONLY_REFUSAL: &str = "server started with --embeddings (use POST /v1/embeddings)";
+
+pub(crate) fn resolve_causal_default_pooling(
+    cli: Option<crate::bert::Pooling>,
+    gguf_pooling_type: Option<u32>,
+) -> Result<crate::embed::EmbedPooling> {
+    match cli {
+        Some(crate::bert::Pooling::Last) => Ok(crate::embed::EmbedPooling::Last),
+        Some(crate::bert::Pooling::Mean) => Ok(crate::embed::EmbedPooling::Mean),
+        Some(other) => Err(Error::InvalidArgument(format!(
+            "unsupported pooling {other:?} for causal model (expected \"last\" or \"mean\")"
+        ))),
+        None => match gguf_pooling_type {
+            Some(1) => Ok(crate::embed::EmbedPooling::Mean),
+            Some(3) | None => Ok(crate::embed::EmbedPooling::Last),
+            Some(other) => Err(Error::Unsupported(format!(
+                "causal model pooling_type = {other} is not supported (expected 1=mean or 3=last)"
+            ))),
+        },
+    }
+}
+
 fn handle_generation_request(stream: &mut TcpStream, req: &HttpRequest, sched: &Arc<SharedScheduler>, tok: &Tokenizer) {
+    if sched.embeddings_only() {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/v1/embeddings" | "/embeddings" | "/api/embed" | "/api/embeddings") => {}
+            ("POST", "/v1/messages" | "/messages") => {
+                anthropic::write_anthropic_error(stream, 400, "invalid_request_error", EMBEDDINGS_ONLY_REFUSAL);
+                return;
+            }
+            ("POST", "/api/chat" | "/api/generate") => {
+                ollama::write_ollama_error(stream, 400, EMBEDDINGS_ONLY_REFUSAL);
+                return;
+            }
+            ("POST", "/v1/chat/completions" | "/chat/completions" | "/v1/completions" | "/completions" | "/completion" | "/v1/responses" | "/responses" | "/v1/rerank" | "/rerank") => {
+                let _ = write_error(stream, 400, "invalid_request_error", EMBEDDINGS_ONLY_REFUSAL);
+                return;
+            }
+            _ => {}
+        }
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/v1/embeddings" | "/embeddings") => {
             if let Err((code, kind, msg)) = embed::handle_embeddings(stream, req, sched, tok) {

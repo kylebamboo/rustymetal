@@ -68,6 +68,7 @@ pub fn is_encoder_path(path: impl AsRef<Path>) -> bool {
                 | "xlm-roberta"
                 | "nomic-bert"
                 | "jina-bert-v2"
+                | "eurobert"
                 | "t5encoder"
                 | "gemma-embedding"
         )
@@ -120,7 +121,7 @@ impl EncoderModel {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Format("GGUF encoder: missing general.architecture".into()))?;
         match arch {
-            "bert" | "roberta" | "xlm-roberta" | "nomic-bert" | "jina-bert-v2" => {
+            "bert" | "roberta" | "xlm-roberta" | "nomic-bert" | "jina-bert-v2" | "eurobert" => {
                 Ok(EncoderModel::Bert(BertModel::from_gguf(g)?))
             }
             "gemma-embedding" => Ok(EncoderModel::Gemma(GemmaEncoderModel::from_gguf(g)?)),

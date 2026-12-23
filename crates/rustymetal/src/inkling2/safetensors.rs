@@ -554,6 +554,8 @@ pub(crate) fn load_with_options(
         media: None,
         sampling_arch: None,
         source_dir: None,
+        max_position_embeddings: None,
+        pooling_type: None,
         f32_residual: false,
         checkpoint_every: 0,
     };

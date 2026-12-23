@@ -5,6 +5,7 @@
 //! Specification: `docs/FP_CONTRACT_EMBED_RERANK.md`.
 
 use crate::linear::sigmoid_f32;
+use crate::mmproj::Modality;
 use crate::nn::{KvCache, LlamaModel};
 use crate::tokenizer::Tokenizer;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
@@ -118,7 +119,200 @@ pub fn embed_tokens(model: &LlamaModel, tokens: &[u32], opts: EmbedOptions) -> R
         )));
     }
     let t = tokens.len();
+    if let Some(max_pos) = model.max_position_embeddings
+        && t > max_pos
+    {
+        return Err(Error::InvalidArgument(format!(
+            "multimodal sequence length {t} exceeds max_position_embeddings {max_pos}"
+        )));
+    }
     let raw = model.hidden_states(tokens)?; // [T, D]
+    readout_causal_embedding(model, &raw, t, opts)
+}
+
+/// One multimodal embedding span bounded by trained delimiter tokens (`vis_start`/`vis_end` or
+/// `aud_start`/`aud_end`).
+///
+/// `start` is the index of the opening delimiter token and `end` is the index of the closing
+/// delimiter token in `tokens`. Both delimiter rows are retained from the text embedding table;
+/// only the interior rows `(start + 1)..end` (`len == end - start - 1`) are replaced by `embeds`.
+pub struct MediaSpan<'a> {
+    pub modality: Modality,
+    pub start: usize,
+    pub end: usize,
+    pub embeds: &'a Array,
+}
+
+/// Configured media delimiter token IDs checked for pairwise distinctness at attach time.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DelimiterIds {
+    pub vis_start: Option<u32>,
+    pub vis_end: Option<u32>,
+    pub aud_start: Option<u32>,
+    pub aud_end: Option<u32>,
+}
+
+impl DelimiterIds {
+    /// Fail closed if any two configured delimiter IDs collide.
+    pub fn validate_distinct(&self) -> Result<()> {
+        let mut seen = Vec::with_capacity(4);
+        for (name, id) in [
+            ("vis_start", self.vis_start),
+            ("vis_end", self.vis_end),
+            ("aud_start", self.aud_start),
+            ("aud_end", self.aud_end),
+        ] {
+            if let Some(tok) = id {
+                if let Some((prev, _)) = seen.iter().find(|&&(_, v)| v == tok) {
+                    return Err(Error::InvalidArgument(format!(
+                        "embed: delimiter token IDs {prev} and {name} collide ({tok})"
+                    )));
+                }
+                seen.push((name, tok));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Verify that `tokens` holds exact `want` occurrences of `placeholder_id` for `modality`.
+pub fn validate_placeholder_count(
+    tokens: &[u32],
+    placeholder_id: u32,
+    want: usize,
+    modality: Modality,
+) -> Result<()> {
+    let got = tokens.iter().filter(|&&id| id == placeholder_id).count();
+    if got != want {
+        let m = modality.as_str();
+        return Err(Error::InvalidArgument(format!(
+            "prompt holds {got} {m} placeholder tokens for {want} {m} inputs"
+        )));
+    }
+    Ok(())
+}
+
+/// Splice projector rows into the interior `(start + 1)..end` of each [`MediaSpan`] while retaining
+/// the trained opening (`start`) and closing (`end`) delimiter rows from `base` (`[T, D]`).
+///
+/// Validates sorted, disjoint, in-bounds spans and exact `end - start - 1 == projector_rows`,
+/// applies a single RNE cast of each projector array to `base.dtype()`, and concatenates via
+/// `Prim::Concat`. When `spans` is empty, returns `base.clone()` (0-ULP text-only identity).
+pub fn splice_inputs_embeds(base: &Array, spans: &[MediaSpan<'_>]) -> Result<Array> {
+    if base.ndim() != 2 {
+        return Err(Error::InvalidArgument(format!(
+            "splice_inputs_embeds expects 2-D [T, D] base, got {:?}",
+            base.shape()
+        )));
+    }
+    if spans.is_empty() {
+        return Ok(base.clone());
+    }
+    let (seq_len, d) = (base.shape()[0], base.shape()[1]);
+    let dt = base.dtype();
+    let mut parts: Vec<Array> = Vec::with_capacity(spans.len() * 2 + 1);
+    let mut prev_pos: usize = 0;
+    let mut prev_end: Option<usize> = None;
+
+    for span in spans {
+        let mod_s = span.modality.as_str();
+        if let Some(pe) = prev_end
+            && span.start <= pe
+        {
+            return Err(Error::InvalidArgument(format!(
+                "embed: {mod_s} spans overlap or are out of order"
+            )));
+        }
+        if span.end >= seq_len || span.start >= span.end {
+            return Err(Error::InvalidArgument(format!(
+                "embed: {mod_s} span [{},{}) out of bounds for sequence length {seq_len}",
+                span.start, span.end
+            )));
+        }
+        if span.embeds.ndim() != 2 || span.embeds.shape()[1] != d {
+            return Err(Error::InvalidArgument(format!(
+                "embed: {mod_s} projector shape {:?} does not match model hidden_size {d}",
+                span.embeds.shape()
+            )));
+        }
+        let n = span.embeds.shape()[0];
+        let interior_start = span.start + 1;
+        let interior_len = span.end - interior_start;
+        if interior_len != n {
+            return Err(Error::InvalidArgument(format!(
+                "embed: {mod_s} span [{interior_start},{}) length {interior_len} != projector rows {n}",
+                span.end
+            )));
+        }
+        // Retain text rows up through `span.start` (inclusive: preserves opening delimiter row).
+        if interior_start > prev_pos {
+            parts.push(base.try_slice(0, prev_pos, interior_start)?);
+        }
+        if n > 0 {
+            parts.push(if span.embeds.dtype() == dt {
+                span.embeds.clone()
+            } else {
+                span.embeds.try_astype(dt)?
+            });
+        }
+        // Resume at `span.end` (inclusive: preserves closing delimiter row).
+        prev_pos = span.end;
+        prev_end = Some(span.end);
+    }
+    if prev_pos < seq_len {
+        parts.push(base.try_slice(0, prev_pos, seq_len)?);
+    }
+    let refs: Vec<&Array> = parts.iter().collect();
+    if refs.len() == 1 {
+        Ok(parts.swap_remove(0))
+    } else {
+        Array::try_concatenate(&refs, 0)
+    }
+}
+
+/// Compute one causal `f32` embedding from `tokens` plus zero or more interior [`MediaSpan`]
+/// projector splices (zero KV cache, 1D sequential RoPE `0..expanded_seq_len`, post-splice
+/// pooling -> Matryoshka -> `l2_normalize_f32`).
+pub fn embed_inputs_embeds(
+    model: &LlamaModel,
+    tokens: &[u32],
+    spans: &[MediaSpan<'_>],
+    opts: EmbedOptions,
+) -> Result<Vec<f32>> {
+    if tokens.is_empty() {
+        return Err(Error::InvalidArgument(
+            "embedding input encoded to 0 tokens".into(),
+        ));
+    }
+    let d = model.config.hidden_size;
+    if let Some(d_out) = opts.dimensions
+        && (d_out == 0 || d_out > d)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "\"dimensions\" ({d_out}) must be in 1..={d}"
+        )));
+    }
+    let t = tokens.len();
+    if let Some(max_pos) = model.max_position_embeddings
+        && t > max_pos
+    {
+        return Err(Error::InvalidArgument(format!(
+            "multimodal sequence length {t} exceeds max_position_embeddings {max_pos}"
+        )));
+    }
+    let base = model.embed.forward(tokens, model.device)?.try_reshape(&[t, d])?;
+    let spliced = splice_inputs_embeds(&base, spans)?;
+    let raw = model.hidden_from_embeds(&spliced)?;
+    readout_causal_embedding(model, &raw, t, opts)
+}
+
+fn readout_causal_embedding(
+    model: &LlamaModel,
+    raw: &Array,
+    t: usize,
+    opts: EmbedOptions,
+) -> Result<Vec<f32>> {
+    let d = model.config.hidden_size;
     let pooled = match opts.pooling {
         EmbedPooling::Last => {
             let last_raw = raw.try_slice(0, t - 1, t)?;
@@ -126,7 +320,7 @@ pub fn embed_tokens(model: &LlamaModel, tokens: &[u32], opts: EmbedOptions) -> R
             last_norm.try_astype(Dtype::F32)?.try_reshape(&[d])?
         }
         EmbedPooling::Mean => {
-            let all_norm = model.norm_hidden_for_logits(&raw)?.try_astype(Dtype::F32)?;
+            let all_norm = model.norm_hidden_for_logits(raw)?.try_astype(Dtype::F32)?;
             all_norm.try_mean(0)?
         }
     };

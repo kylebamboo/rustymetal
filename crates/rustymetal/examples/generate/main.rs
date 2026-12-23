@@ -1,0 +1,367 @@
+//! Text generation CLI (`rustymetal generate`) for safetensors directories and GGUF files.
+//!
+//! Supports chat-template rendering, full sampler chain (`--temperature`, `--top-k`/`--top-p`,
+//! DRY, XTC, Mirostat v2, `--seed`), LoRA adapters (`--adapter` / `--fuse-adapter`), KV modes
+//! (`--kv-window`, `--kv-sinks`, `--kv-quant`, `--kv-dtype`, `--prefill-chunk`), and lossless
+//! speculative decoding (`--mtp`, `--mtp-min-accept`, `--draft-model`). See `HELP` / `docs/CLI_REFERENCE.md`.
+
+mod cli;
+
+use rustymetal::nn::LlamaModel;
+use rustymetal::random::{DryBreakers, Key, SamplerState, dry_breakers_from_tokenizer};
+use rustymetal::tokenizer::Tokenizer;
+use rustymetal::{Device, Error, Result};
+use std::io::Write;
+use std::time::Instant;
+
+#[allow(dead_code)]
+fn main() -> Result<()> {
+    run_cli(std::env::args().skip(1).collect())
+}
+
+/// Load a PEFT / Unsloth / rustymetal LoRA adapter into `model` and merge it into the dense float
+/// weights (`LoraAdapter::load_into` then `merge_attached(model, None)`): each weight keeps its
+/// dtype, `model.adapter` is left `None`, and `merge_attached`'s refusals stay fail-closed.
+pub fn fuse_adapter_into(dir: impl AsRef<std::path::Path>, model: &mut LlamaModel) -> Result<()> {
+    rustymetal::lora::LoraAdapter::load_into(dir, model)?;
+    rustymetal::lora::LoraAdapter::merge_attached(model, None)
+}
+
+pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
+    let Some(mut parsed) = cli::parse_args(raw_args)? else {
+        return Ok(());
+    };
+    let cpu = parsed.flags.iter().any(|a| a == "--cpu");
+    let no_mmap = parsed.flags.iter().any(|a| a == "--no-mmap");
+    let device = if cpu { Device::Cpu } else { Device::Gpu };
+    let f32_residual = parsed.flags.iter().any(|a| a == "--f32-residual");
+    rustymetal::set_prefetch_weight_files(parsed.flags.iter().any(|a| a == "--prefetch"));
+    rustymetal::set_map_weight_files(!no_mmap);
+    let skip_mtp = parsed.mtp_draft_k.is_none_or(|k| k == 0)
+        || parsed.adapter.is_some()
+        || parsed.fuse_adapter.is_some()
+        || parsed.draft_model_path.is_some();
+    let dir = std::path::Path::new(parsed.dir.as_str());
+
+    let t0 = Instant::now();
+    if parsed.low_mem {
+        rustymetal::alloc::set_max_cached_bytes(256 << 20);
+    }
+    let (tok, mut model) = if dir.extension().is_some_and(|e| e == "gguf") {
+        let g = rustymetal::gguf::Gguf::open_with_offload(dir, device, &parsed.offload)?;
+        g.check_arch()?;
+        (
+            Tokenizer::from_gguf(&g)?,
+            g.load_model_with_offload(
+                rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp },
+                &parsed.offload,
+            )?,
+        )
+    } else {
+        if f32_residual {
+            return Err(Error::Unsupported("--f32-residual applies to .gguf files only".into()));
+        }
+        if !parsed.offload.is_default() {
+            return Err(Error::Unsupported("offload flags apply to .gguf files only".into()));
+        }
+        (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
+    };
+    if let Some(a) = &parsed.adapter {
+        rustymetal::lora::LoraAdapter::load_into(a, &mut model)?;
+    }
+    if let Some(f) = &parsed.fuse_adapter {
+        fuse_adapter_into(f, &mut model)?;
+    }
+    if parsed.low_mem {
+        rustymetal::offload::cli::apply_low_mem_generate(&model, &mut parsed.kv, &mut parsed.attn);
+    }
+    let resolved_attn = parsed.attn.unwrap_or(rustymetal::AttnImpl::Exact);
+    model.attn_impl = resolved_attn;
+    model.matmul_impl = parsed.matmul;
+    let exact_t2 = device == Device::Cpu || parsed.flags.iter().any(|a| a == "--exact" || a == "--t2");
+    model.exec_mode = if exact_t2 {
+        rustymetal::ExecMode::Exact
+    } else {
+        rustymetal::ExecMode::Fast
+    };
+    eprintln!(
+        "loaded in {:.2?} ({} layers, {:?}{}{})",
+        t0.elapsed(),
+        model.config.num_layers,
+        device,
+        if parsed.adapter.is_some() { ", with LoRA adapter" } else if parsed.fuse_adapter.is_some() { ", with fused LoRA adapter" } else { "" },
+        if resolved_attn == rustymetal::AttnImpl::Flash { ", flash attention" } else { "" }
+    );
+    let weight_bytes = model.weight_bytes();
+
+    // image input: the projector, the images' placeholders before the prompt text
+    let store = if !parsed.mmproj.is_empty() {
+        rustymetal::mmproj::validate_image_token_limits(parsed.img_min, parsed.img_max)?;
+        let mm_paths: Vec<std::path::PathBuf> = parsed.mmproj.iter().map(std::path::PathBuf::from).collect();
+        let meta = rustymetal::mmproj::read_model_metadata(dir, model.config.hidden_size);
+        let classified = rustymetal::mmproj::classify_and_validate(&mm_paths, &meta, parsed.allow_mmproj_mismatch)?;
+        if let Some(vis) = classified.vision {
+            let tm = Instant::now();
+            let exec = model.exec_mode;
+            let s = rustymetal::vision::attach(&mut model, &tok, &vis.path, exec, (parsed.img_min, parsed.img_max))?;
+            eprintln!("loaded vision projector in {:.2?}", tm.elapsed());
+            Some(s)
+        } else if !parsed.images.is_empty() {
+            return Err(Error::InvalidArgument("--image needs a vision --mmproj".into()));
+        } else {
+            None
+        }
+    } else if !parsed.images.is_empty() {
+        return Err(Error::InvalidArgument("--image needs --mmproj".into()));
+    } else if parsed.img_min.is_some() || parsed.img_max.is_some() {
+        return Err(Error::InvalidArgument("--image-min-tokens / --image-max-tokens need --mmproj".into()));
+    } else {
+        None
+    };
+    let mut pending = Vec::new();
+    let marker = match store.as_ref().and_then(|s| s.config()) {
+        Some(c) if !parsed.images.is_empty() => c.kind.prompt_marker(),
+        _ => String::new(),
+    };
+    let with_images = marker.repeat(parsed.images.len()) + &parsed.prompt;
+    let prompt: &str = &with_images;
+
+    let is_raw = parsed.flags.iter().any(|a| a == "--raw");
+    let add_special = parsed.flags.iter().any(|a| a == "--add-special");
+    if add_special && !is_raw {
+        eprintln!("--add-special needs --raw (a chat-wrapped prompt already has its special tokens)");
+        std::process::exit(2);
+    }
+    let jinja_ids = if !is_raw && parsed.use_jinja {
+        rustymetal::serve::chat::encode_cli_chat_prompt(
+            &tok,
+            model.qwen4.is_some(),
+            parsed.system_prompt.as_deref(),
+            prompt,
+            parsed.chat_template.as_deref(),
+            parsed.chat_template_kwargs.as_deref(),
+        )?
+    } else {
+        None
+    };
+    let mut ids = if let Some(j_ids) = jinja_ids {
+        j_ids
+    } else {
+        let text = if is_raw {
+            prompt.to_string()
+        } else {
+            render_fallback_chat(&tok, parsed.system_prompt.as_deref(), prompt)
+        };
+        tok.encode(&rustymetal::vision::expand_media_marker(&tok, &text), add_special)?
+    };
+    if let Some(st) = store.as_ref().filter(|_| !parsed.images.is_empty()) {
+        let te = Instant::now();
+        let mut img_ids = Vec::new();
+        for f in &parsed.images {
+            let bytes = std::fs::read(f).map_err(|e| Error::Io(format!("--image {f}: {e}")))?;
+            let (mut p, t) = st.prepare(&bytes)?;
+            st.ensure(&mut p)?;
+            eprintln!("image {f}: {}x{} -> {} tokens", p.image.width, p.image.height, t.len());
+            pending.push(p);
+            img_ids.push(t);
+        }
+        let pad = st.placeholder();
+        rustymetal::serve::media::splice(&mut ids, pad, &img_ids, &mut [])?;
+        eprintln!("encoded {} image(s) in {:.2?}", parsed.images.len(), te.elapsed());
+    }
+    let stop = collect_stop_ids(&tok);
+
+    let mut cache = rustymetal::offload::cli::reserve_and_check_generate_kv(
+        &model,
+        &parsed.kv,
+        weight_bytes,
+        ids.len(),
+        parsed.max_new,
+    )?;
+
+    let draft_model = if let Some(ref dpath) = parsed.draft_model_path {
+        let ddir = std::path::Path::new(dpath.as_str());
+        let mut dm = if ddir.extension().is_some_and(|e| e == "gguf") {
+            let g = rustymetal::gguf::Gguf::open(ddir, device)?;
+            g.check_arch()?;
+            g.load_model_with(rustymetal::gguf::GgufLoadOptions { f32_residual, skip_mtp: true })?
+        } else {
+            LlamaModel::load(ddir, device)?
+        };
+        if dm.config.vocab_size != model.config.vocab_size {
+            return Err(Error::InvalidArgument(format!(
+                "--draft-model vocab_size ({}) != target vocab_size ({})",
+                dm.config.vocab_size, model.config.vocab_size
+            )));
+        }
+        dm.attn_impl = resolved_attn;
+        dm.matmul_impl = parsed.matmul;
+        dm.exec_mode = model.exec_mode;
+        rustymetal::serve::check_draft_arch(&model, &dm, parsed.kv)?;
+        Some(dm)
+    } else {
+        None
+    };
+
+    let t1 = Instant::now();
+    let mut first: Option<std::time::Duration> = None;
+    let mut printed = 0usize;
+    let mut all = vec![];
+    if parsed.params.temperature > 0.0 || !parsed.params.is_basic() {
+        eprintln!("sampling: {:?}, seed {}", parsed.params, parsed.seed);
+    }
+    let breakers = if parsed.params.dry_multiplier > 0.0 && parsed.params.dry_penalty_last_n != 0 {
+        dry_breakers_from_tokenizer(&tok, &parsed.params.dry_sequence_breakers)?
+    } else {
+        DryBreakers::default()
+    };
+    let mut sampler_state = SamplerState::new(&parsed.params, breakers, &ids);
+    let mut on_tok = |t: u32| {
+        first.get_or_insert(t1.elapsed());
+        all.push(t);
+        if let Ok(s) = tok.decode(&all, true) {
+            let s = s.trim_end_matches('\u{fffd}');
+            if s.len() > printed {
+                print!("{}", &s[printed..]);
+                let _ = std::io::stdout().flush();
+                printed = s.len();
+            }
+        }
+    };
+    let (out, mtp_acc, mtp_prop, spec_label) = if let Some(ref dm) = draft_model {
+        let (toks, stats) = rustymetal::spec::generate_speculative_chain(
+            &model, &mut cache, dm, parsed.kv, &ids, parsed.max_new, &stop,
+            &parsed.params, &mut sampler_state, Key::new(parsed.seed), parsed.draft_k, &mut on_tok,
+        )?;
+        (toks, stats.total_accepted, stats.total_drafted, "Spec")
+    } else {
+        match (
+            parsed.mtp_draft_k.filter(|&k| k > 0 && parsed.adapter.is_none() && parsed.fuse_adapter.is_none()),
+            model.mtp_head(),
+        ) {
+            (Some(k), Some(mtp)) => {
+                let mut mtp_state = mtp.new_state(parsed.kv);
+                let (toks, acc, prop) = mtp.generate_with_sampler_min_accept_in(
+                    &model, &mut cache, &mut mtp_state, &ids, parsed.max_new, &stop,
+                    &parsed.params, &mut sampler_state, Key::new(parsed.seed), k, parsed.mtp_min_accept, &mut on_tok,
+                )?;
+                (toks, acc, prop, mtp.label())
+            }
+            _ => {
+                let toks = model.generate_with_sampler_in(
+                    &mut cache, &ids, parsed.max_new, &stop, &parsed.params,
+                    &mut sampler_state, Key::new(parsed.seed), &mut on_tok,
+                )?;
+                (toks, 0, 0, "MTP")
+            }
+        }
+    };
+    println!();
+    let total = t1.elapsed();
+    if std::env::var("RX_STATS").is_ok() {
+        print_stats(&model)?;
+    }
+    let prefill = first.unwrap_or(total);
+    let decode_n = out.len().saturating_sub(1);
+    if mtp_prop > 0 {
+        eprintln!(
+            "prompt {} tokens: {:.2?} ({:.1} tok/s) | generated {} tokens: {:.1} tok/s ({spec_label} accepted {mtp_acc}/{mtp_prop} = {:.1}%)",
+            ids.len(), prefill, ids.len() as f64 / prefill.as_secs_f64(),
+            out.len(), decode_n as f64 / (total - prefill).as_secs_f64().max(1e-9),
+            100.0 * mtp_acc as f64 / mtp_prop as f64
+        );
+    } else {
+        eprintln!(
+            "prompt {} tokens: {:.2?} ({:.1} tok/s) | generated {} tokens: {:.1} tok/s",
+            ids.len(), prefill, ids.len() as f64 / prefill.as_secs_f64(),
+            out.len(), decode_n as f64 / (total - prefill).as_secs_f64().max(1e-9)
+        );
+    }
+    Ok(())
+}
+
+fn render_fallback_chat(tok: &Tokenizer, system_prompt: Option<&str>, prompt: &str) -> String {
+    if tok.token_to_id("<|im_start|>").is_some() {
+        match system_prompt {
+            Some(sys) => format!("<|im_start|>system\n{sys}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"),
+            None => format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"),
+        }
+    } else if tok.token_to_id("<｜User｜>").is_some() && tok.token_to_id("<｜Assistant｜>").is_some() {
+        let bos = if tok.token_to_id("<｜begin▁of▁sentence｜>").is_some() { "<｜begin▁of▁sentence｜>" } else { "" };
+        let think = if tok.token_to_id("<think>").is_some() { "<think>\n" } else { "" };
+        let sys_part = system_prompt.map_or_else(String::new, |s| format!("{s}\n"));
+        format!("{bos}{sys_part}<｜User｜>{prompt}<｜Assistant｜>{think}")
+    } else if tok.token_to_id("<|header_start|>").is_some() && tok.token_to_id("<|eot|>").is_some() {
+        let bos = if tok.token_to_id("<|begin_of_text|>").is_some() { "<|begin_of_text|>" } else { "" };
+        let sys_part = system_prompt.map_or_else(String::new, |s| format!("<|header_start|>system<|header_end|>\n\n{s}<|eot|>"));
+        format!("{bos}{sys_part}<|header_start|>user<|header_end|>\n\n{prompt}<|eot|><|header_start|>assistant<|header_end|>\n\n")
+    } else if tok.token_to_id("<|start_header_id|>").is_some() {
+        let sys_part = system_prompt.map_or_else(String::new, |s| format!("<|start_header_id|>system<|end_header_id|>\n\n{s}<|eot_id|>"));
+        format!("<|begin_of_text|>{sys_part}<|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
+    } else if tok.token_to_id("<|message_user|>").is_some()
+        && tok.token_to_id("<|message_model|>").is_some()
+        && tok.token_to_id("<|content_text|>").is_some()
+        && tok.token_to_id("<|end_message|>").is_some()
+    {
+        let sys_part = system_prompt.map_or_else(String::new, |s| format!("<|message_system|><|content_text|>{s}<|end_message|>"));
+        format!("{sys_part}<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>{prompt}<|end_message|>")
+    } else if tok.token_to_id("<|start|>").is_some()
+        && tok.token_to_id("<|message|>").is_some()
+        && tok.token_to_id("<|eot|>").is_some()
+    {
+        let bos = if tok.token_to_id("<|begin_of_text|>").is_some() { "<|begin_of_text|>" } else { "" };
+        let sys_body = system_prompt.unwrap_or("You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.");
+        format!(
+            "{bos}<|start|>system<|message|>{sys_body}\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>{prompt}<|eot|><|start|>assistant"
+        )
+    } else if tok.token_to_id("<|turn>").is_some() && tok.token_to_id("<turn|>").is_some() {
+        let bos = if tok.token_to_id("<bos>").is_some() { "<bos>" } else { "" };
+        let no_think = if tok.token_to_id("<|channel>").is_some() && tok.token_to_id("<channel|>").is_some() {
+            "<|channel>thought\n<channel|>"
+        } else {
+            ""
+        };
+        let sys_part = system_prompt.map_or_else(String::new, |s| format!("<|turn>system\n{s}<turn|>\n"));
+        format!("{bos}{sys_part}<|turn>user\n{prompt}<turn|>\n<|turn>model\n{no_think}")
+    } else {
+        eprintln!("unknown chat format: pass --raw or --chat-template <preset>");
+        std::process::exit(2);
+    }
+}
+
+fn collect_stop_ids(tok: &Tokenizer) -> Vec<u32> {
+    let mut stop: Vec<u32> = [
+        "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eot|>", "<|end_of_text|>",
+        "<｜end▁of▁sentence｜>", "<|content_model_end_sampling|>", "<|eom_id|>", "<|eom|>",
+        "<turn|>", "<eos>", "<|tool_response>",
+    ]
+    .iter()
+    .filter_map(|s| tok.token_to_id(s))
+    .collect();
+    if let Some(id) = tok.token_to_id("</s>").filter(|&id| tok.is_special_token(id))
+        && !stop.contains(&id)
+    {
+        stop.push(id);
+    }
+    stop
+}
+
+fn print_stats(model: &LlamaModel) -> Result<()> {
+    eprintln!("fusion kernel cache: {:?}", rustymetal::fusion_cache_stats()?);
+    let gib = |b: isize| b as f64 / (1u64 << 30) as f64;
+    use rustymetal::alloc;
+    eprintln!(
+        "buffers: owned {:.2} GiB (peak {:.2}), mapped weight files {:.2} GiB, pooled idle {:.2} GiB",
+        gib(alloc::owned_bytes()),
+        gib(alloc::peak_owned_bytes()),
+        gib(alloc::mapped_bytes()),
+        gib(alloc::cached_bytes() as isize)
+    );
+    let (w_owned, w_mapped) = model.weight_bytes_split();
+    eprintln!(
+        "weights: owned {:.2} GiB + mapped (viewed in place) {:.2} GiB",
+        w_owned as f64 / (1u64 << 30) as f64,
+        w_mapped as f64 / (1u64 << 30) as f64
+    );
+    Ok(())
+}

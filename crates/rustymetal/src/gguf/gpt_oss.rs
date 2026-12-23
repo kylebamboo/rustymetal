@@ -211,6 +211,8 @@ impl Gguf {
             media: None,
             sampling_arch: None,
             source_dir: None,
+            max_position_embeddings: None,
+            pooling_type: None,
             checkpoint_every: 0,
         })
     }

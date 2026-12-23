@@ -75,6 +75,10 @@ pub struct LlamaModel {
     /// Source model directory when loaded from a Hugging Face safetensors directory (`None` for GGUF
     /// and in-memory models; used by `serve` to probe `generation_config.json`).
     pub(crate) source_dir: Option<std::path::PathBuf>,
+    /// Training context limit (`max_position_embeddings` or GGUF `{arch}.context_length`), if known.
+    pub max_position_embeddings: Option<usize>,
+    /// Optional GGUF `{arch}.pooling_type` (`0` = None, `1` = Mean, `2` = Cls, `3` = Last).
+    pub pooling_type: Option<u32>,
 }
 
 /// The weights [`LlamaModel::from_weights`] builds from: borrowed (kept whole) or owned
@@ -110,111 +114,6 @@ impl LlamaModel {
         }
     }
 
-    /// Active MoE offload rung and offloaded physical layer count (derived directly from live
-    /// [`crate::moe::Experts::Offloaded`] handles).
-    pub fn moe_offload_info(&self) -> (crate::offload::OffloadRung, usize) {
-        let from_ex = |ex: &crate::moe::Experts| match ex {
-            crate::moe::Experts::Offloaded(h) => Some((h.store.rung(), h.store.offloaded_layer_count())),
-            _ => None,
-        };
-        for b in &self.layers {
-            if let FeedForward::Moe(m) = &b.mlp
-                && let Some(info) = from_ex(&m.down)
-            {
-                return info;
-            }
-        }
-        if let Some(g4) = &self.gemma4 {
-            for l in &g4.layers {
-                if let Some(m) = &l.moe
-                    && let Some(info) = from_ex(&m.down_exps)
-                {
-                    return info;
-                }
-            }
-        }
-        if let Some(ik) = &self.inkling2 {
-            for l in &ik.layers {
-                if let Some(info) = from_ex(&l.moe.down) {
-                    return info;
-                }
-            }
-        }
-        if let Some(ds) = &self.deepseek2 {
-            for b in &ds.layers {
-                if let FeedForward::Moe(m) = &b.mlp
-                    && let Some(info) = from_ex(&m.down)
-                {
-                    return info;
-                }
-            }
-        }
-        if let Some(g5) = &self.glm5 {
-            for l in &g5.layers {
-                if let FeedForward::Moe(m) = &l.mlp
-                    && let Some(info) = from_ex(&m.down)
-                {
-                    return info;
-                }
-            }
-        }
-        if let Some(nh) = &self.nemotron_h {
-            for b in &nh.layers {
-                match &b.mixer {
-                    crate::nemotron_h::NhMixer::Moe(m) => {
-                        if let Some(info) = from_ex(&m.down) {
-                            return info;
-                        }
-                    }
-                    crate::nemotron_h::NhMixer::Ffn(FeedForward::Moe(m)) => {
-                        if let Some(info) = from_ex(&m.down) {
-                            return info;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Some(nc) = &self.nemochonk {
-            for b in &nc.layers {
-                if let Some(crate::nemochonk::NemoChonkFfn::Moe { moe, .. }) = &b.ffn
-                    && let Some(info) = from_ex(&moe.down)
-                {
-                    return info;
-                }
-            }
-        }
-        (crate::offload::OffloadRung::AllResident, 0)
-    }
-
-    /// Resolve effective MTP draft depth (`draft_num_predict`): defaults to `0` on Rung 2/3 when
-    /// `offloaded_moe_layers > 0`, while preserving model default on Rung 0/1 and honoring any
-    /// explicit CLI override (`--mtp` / `--no-mtp`).
-    pub fn effective_mtp_draft_k(&self, explicit_cli: Option<usize>) -> usize {
-        let Some(head) = self.mtp_head() else {
-            return 0;
-        };
-        let (rung, offloaded) = self.moe_offload_info();
-        crate::offload::effective_mtp_draft_k(explicit_cli, head.default_k(), rung, offloaded)
-    }
-
-    /// Effective structural [`crate::serve::SamplingArch`] for serve sampling presets.
-    pub fn effective_sampling_arch(&self) -> Option<crate::serve::SamplingArch> {
-        if let Some(a) = self.sampling_arch {
-            return Some(a);
-        }
-        if self.qwen4.is_some() {
-            return Some(crate::serve::SamplingArch::Qwen4Exp);
-        }
-        if self.gemma4.is_some() {
-            return Some(crate::serve::SamplingArch::Gemma4);
-        }
-        if self.nemochonk.is_some() {
-            return Some(crate::serve::SamplingArch::NemoChonk);
-        }
-        None
-    }
-
     /// Load `config.json` and the safetensors weights of `dir`.
     pub fn load(dir: impl AsRef<Path>, device: Device) -> Result<LlamaModel> {
         Self::load_from_dir(dir.as_ref(), None, device)
@@ -233,6 +132,13 @@ impl LlamaModel {
         let text_mt = root.get("text_config").and_then(|t| t.get("model_type")).and_then(json::Json::as_str);
         let model_type = root.get("model_type").and_then(json::Json::as_str);
         let sampling_arch = crate::serve::SamplingArch::from_hf_config(&root);
+        let max_pos = root
+            .get("text_config")
+            .and_then(|t| t.get("max_position_embeddings"))
+            .or_else(|| root.get("max_position_embeddings"))
+            .and_then(json::Json::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0);
         let is_mt = |pat: &[&str]| {
             model_type.is_some_and(|m| pat.contains(&m)) || text_mt.is_some_and(|m| pat.contains(&m))
         };
@@ -255,6 +161,7 @@ impl LlamaModel {
         };
         m.sampling_arch = sampling_arch;
         m.source_dir = Some(dir.to_path_buf());
+        m.max_position_embeddings = max_pos;
         Ok(m)
     }
 
@@ -404,6 +311,8 @@ impl LlamaModel {
             media: None,
             sampling_arch: None,
             source_dir: None,
+            max_position_embeddings: None,
+            pooling_type: None,
             f32_residual: false,
             checkpoint_every: 0,
         })
@@ -546,18 +455,33 @@ impl LlamaModel {
         if t == 0 {
             return Err(Error::InvalidArgument("forward needs at least one token".into()));
         }
-        let n = self.cache_layers();
-        let offset = match &cache {
-            Some(cache) if cache.num_layers() != n => {
-                return Err(Error::InvalidArgument(format!("cache has {} layers, model {n}", cache.num_layers())));
-            }
-            Some(cache) => cache.len(),
-            None => 0,
-        };
+        if let Some(cache) = &cache
+            && cache.num_layers() != self.cache_layers()
+        {
+            return Err(Error::InvalidArgument(format!("cache has {} layers, model {}", cache.num_layers(), self.cache_layers())));
+        }
         self.check_active_adapter()?;
         if let Some(out) = self.dispatch_arch_hidden(tokens, b, &mut cache, rope_len, pad_mask)? {
             return Ok(out);
         }
+        let x = self.embed.forward(tokens, self.device)?.try_reshape(&[b, t, c.hidden_size])?;
+        self.hidden_after_embed(x, b, t, cache, rope_len)
+    }
+
+    pub(super) fn hidden_after_embed(
+        &self,
+        mut x: Array,
+        b: usize,
+        t: usize,
+        cache: Option<&mut KvCache>,
+        rope_len: Option<u64>,
+    ) -> Result<Array> {
+        let c = &self.config;
+        let n = self.cache_layers();
+        let offset = match &cache {
+            Some(cache) => cache.len(),
+            None => 0,
+        };
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
@@ -565,7 +489,6 @@ impl LlamaModel {
         let (cos, sin) = crate::rope::scaled_tables(off32, t, rotary, c.rope_theta, &c.rope_scaling, end, dev)?;
         let scale = 1.0 / (c.head_dim as f32).sqrt();
         let mask = AttnMask::Causal { offset: off32, window: self.swa_window()? };
-        let mut x = self.embed.forward(tokens, dev)?.try_reshape(&[b, t, c.hidden_size])?;
         let q_temp = super::attn_temp_scale_array(c.attn_temp_scale, offset, t, x.dtype(), dev)?;
         steer::check(&self.steer, n, b)?;
         if cache.is_none() && self.nanbeige.is_none() && n == self.layers.len() && crate::checkpoint::enabled(self) {

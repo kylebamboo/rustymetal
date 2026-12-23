@@ -405,7 +405,7 @@ mod tests {
             qwen4: None, llama4: None, inkling2: None, muse: None, gemma4: None, deepseek2: None,
             glm5: None, gpt_oss: None, nemotron_h: None,
             nemochonk: Some(Box::new(NemoChonkExtra { config: nc, head_read: [0.33; 3], layers: Vec::new() })),
-            nanbeige: None, f32_residual: false, media: None, sampling_arch: None, source_dir: None, checkpoint_every: 0,
+            nanbeige: None, f32_residual: false, media: None, sampling_arch: None, source_dir: None, max_position_embeddings: None, pooling_type: None, checkpoint_every: 0,
         };
 
         // Fail-closed Site 3: context_shift_unsupported & shift_context refuse NemoChonk.

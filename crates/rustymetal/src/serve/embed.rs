@@ -162,7 +162,7 @@ pub fn handle_embeddings(
     };
 
     let pooling = match root.get("pooling_type").or_else(|| root.get("pooling")).filter(|v| !v.is_null()) {
-        None => EmbedPooling::Last,
+        None => sched.default_embed_pooling(),
         Some(v) => {
             let s = v.as_str().ok_or_else(|| bad("\"pooling_type\" must be a string".into()))?;
             EmbedPooling::parse(s).map_err(|e| bad(e.to_string()))?

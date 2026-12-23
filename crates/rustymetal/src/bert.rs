@@ -352,4 +352,158 @@ impl BertModel {
         )
     }
 
+    /// Unpooled hidden states `[T, hidden_size]` from `tokens` with interior [`crate::embed::MediaSpan`]
+    /// rows spliced at word-embedding level (before position/token-type/embed-norm and 1D sequential
+    /// RoPE `0..T`). Retains trained delimiter rows from `word_embeddings`.
+    pub fn encode_inputs_embeds(
+        &self,
+        tokens: &[u32],
+        spans: &[crate::embed::MediaSpan<'_>],
+        token_type_ids: Option<&[u32]>,
+    ) -> Result<Array> {
+        let c = &self.config;
+        let t = tokens.len();
+        if t == 0 {
+            return Err(Error::InvalidArgument(
+                "BertModel::encode_inputs_embeds needs at least one token".into(),
+            ));
+        }
+        if c.max_position_embeddings > 0 && t + c.pos_id_offset > c.max_position_embeddings {
+            return Err(Error::InvalidArgument(format!(
+                "multimodal sequence length {t} exceeds max_position_embeddings {}",
+                c.max_position_embeddings
+            )));
+        }
+        if let Some(tt) = token_type_ids
+            && tt.len() != t
+        {
+            return Err(Error::InvalidArgument(format!(
+                "token_type_ids length {} != tokens length {t}",
+                tt.len()
+            )));
+        }
+        let base = self.word_embeddings.forward(tokens, self.device)?;
+        let spliced = crate::embed::splice_inputs_embeds(&base, spans)?;
+        let x = spliced.try_reshape(&[1, t, c.hidden_size])?;
+        let y = self.encode_from_word_embeds(x, 1, t, token_type_ids, None)?;
+        y.try_reshape(&[t, c.hidden_size])
+    }
+
+    /// Pooled (and optionally Dense-projected, Matryoshka-truncated & L2-normalised) multimodal
+    /// embedding from `tokens` + interior [`crate::embed::MediaSpan`] splices (`Pooling::Last`
+    /// selects post-splice index `expanded_seq_len - 1`).
+    pub fn embed_inputs_embeds(
+        &self,
+        tokens: &[u32],
+        spans: &[crate::embed::MediaSpan<'_>],
+        pooling: Option<Pooling>,
+        dim: Option<usize>,
+        normalize: bool,
+    ) -> Result<Array> {
+        let h = self.encode_inputs_embeds(tokens, spans, None)?;
+        let expanded_len = h.shape()[0];
+        pool_and_project(
+            &h,
+            expanded_len,
+            self.config.hidden_size,
+            pooling.unwrap_or(self.config.default_pooling),
+            &self.dense_head,
+            self.effective_matmul(),
+            dim,
+            normalize,
+        )
+    }
+
+    /// Batched multimodal embeddings `[B, D_out]` where each sequence has its own interior
+    /// [`crate::embed::MediaSpan`] splices. Pads post-splice word embeddings with `pad_id`'s
+    /// row and an exact `-inf` key mask, and gathers per-row post-splice `expanded_len - 1`
+    /// under `Pooling::Last`.
+    pub fn embed_batch_inputs_embeds(
+        &self,
+        items: &[(&[u32], &[crate::embed::MediaSpan<'_>])],
+        pad_id: u32,
+        pooling: Option<Pooling>,
+        dim: Option<usize>,
+        normalize: bool,
+    ) -> Result<Array> {
+        let mode = pooling.unwrap_or(self.config.default_pooling);
+        if mode == Pooling::None {
+            return Err(Error::InvalidArgument(
+                "BertModel::embed_batch_inputs_embeds requires Cls, Mean, or Last pooling".into(),
+            ));
+        }
+        if items.is_empty() {
+            return Err(Error::InvalidArgument(
+                "BertModel::embed_batch_inputs_embeds needs at least one sequence".into(),
+            ));
+        }
+        let c = &self.config;
+        if pad_id as usize >= c.vocab_size {
+            return Err(Error::InvalidArgument(format!(
+                "pad_id {pad_id} >= vocab_size {}",
+                c.vocab_size
+            )));
+        }
+        let b = items.len();
+        let mut spliced_rows = Vec::with_capacity(b);
+        let mut lengths = Vec::with_capacity(b);
+        for &(toks, spans) in items {
+            let t = toks.len();
+            if t == 0 {
+                return Err(Error::InvalidArgument(
+                    "BertModel::embed_batch_inputs_embeds cannot encode an empty sequence".into(),
+                ));
+            }
+            if c.max_position_embeddings > 0 && t + c.pos_id_offset > c.max_position_embeddings {
+                return Err(Error::InvalidArgument(format!(
+                    "multimodal sequence length {t} exceeds max_position_embeddings {}",
+                    c.max_position_embeddings
+                )));
+            }
+            let base = self.word_embeddings.forward(toks, self.device)?;
+            let sp = crate::embed::splice_inputs_embeds(&base, spans)?;
+            lengths.push(sp.shape()[0]);
+            spliced_rows.push(sp);
+        }
+        let t_max = lengths.iter().copied().max().unwrap_or(0);
+        let all_equal = lengths.iter().all(|&l| l == t_max);
+        let mut batch_rows = Vec::with_capacity(b);
+        for (row, &len) in spliced_rows.into_iter().zip(&lengths) {
+            let padded = if len == t_max {
+                row
+            } else {
+                let pad_toks = vec![pad_id; t_max - len];
+                let pad_emb = self.word_embeddings.forward(&pad_toks, self.device)?;
+                Array::try_concatenate(&[&row, &pad_emb], 0)?
+            };
+            batch_rows.push(padded.try_reshape(&[1, t_max, c.hidden_size])?);
+        }
+        let refs: Vec<&Array> = batch_rows.iter().collect();
+        let x = if refs.len() == 1 {
+            batch_rows.swap_remove(0)
+        } else {
+            Array::try_concatenate(&refs, 0)?
+        };
+        let key_mask = if all_equal {
+            None
+        } else {
+            let mut m = Vec::with_capacity(b * t_max);
+            for &len in &lengths {
+                m.extend(std::iter::repeat_n(0.0_f32, len));
+                m.extend(std::iter::repeat_n(f32::NEG_INFINITY, t_max - len));
+            }
+            Some(Array::from_slice(&m, &[b, 1, 1, t_max], self.device)?)
+        };
+        let h = self.encode_from_word_embeds(x, b, t_max, None, key_mask.as_ref())?;
+        pool_and_project_batch(
+            &h,
+            &lengths,
+            c.hidden_size,
+            mode,
+            &self.dense_head,
+            self.effective_matmul(),
+            dim,
+            normalize,
+        )
+    }
 }

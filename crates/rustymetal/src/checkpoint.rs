@@ -100,6 +100,8 @@ impl LlamaModel {
             media: None,
             sampling_arch: self.sampling_arch,
             source_dir: self.source_dir.clone(),
+            max_position_embeddings: self.max_position_embeddings,
+            pooling_type: self.pooling_type,
             // Replays are forward-only and never traced; keep the flag off defensively.
             checkpoint_every: 0,
         })

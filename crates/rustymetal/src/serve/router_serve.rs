@@ -364,6 +364,13 @@ fn handle_router_control(stream: &mut TcpStream, req: &HttpRequest, router: &Arc
     }
 }
 
+fn reject_if_embeddings_only(lh: &router::LoadedHandle) -> std::result::Result<(), (u16, &'static str, String)> {
+    if lh.sched.embeddings_only() {
+        return Err((400, "invalid_request_error", EMBEDDINGS_ONLY_REFUSAL.into()));
+    }
+    Ok(())
+}
+
 fn handle_router_generation(stream: &mut TcpStream, req: &HttpRequest, router: &Arc<Router>) {
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/v1/embeddings" | "/embeddings") => {
@@ -375,42 +382,59 @@ fn handle_router_generation(stream: &mut TcpStream, req: &HttpRequest, router: &
         }
         ("POST", "/v1/rerank" | "/rerank") => {
             let res = resolve_ready_from_body(router, req)
-                .and_then(|lh| embed::handle_rerank(stream, req, &lh.sched, &lh.tok));
+                .and_then(|lh| {
+                    reject_if_embeddings_only(&lh)?;
+                    embed::handle_rerank(stream, req, &lh.sched, &lh.tok)
+                });
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/v1/messages" | "/messages") => {
             let res = resolve_ready_from_body(router, req)
-                .and_then(|lh| anthropic::handle_messages(stream, req, &lh.sched, &lh.tok));
+                .and_then(|lh| {
+                    reject_if_embeddings_only(&lh)?;
+                    anthropic::handle_messages(stream, req, &lh.sched, &lh.tok)
+                });
             if let Err((code, kind, msg)) = res {
                 anthropic::write_anthropic_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/v1/chat/completions" | "/chat/completions") => {
             let res = resolve_ready_from_body(router, req)
-                .and_then(|lh| openai::handle_chat_completions(stream, req, &lh.sched, &lh.tok));
+                .and_then(|lh| {
+                    reject_if_embeddings_only(&lh)?;
+                    openai::handle_chat_completions(stream, req, &lh.sched, &lh.tok)
+                });
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/v1/responses" | "/responses") => {
             let res = resolve_ready_from_body(router, req)
-                .and_then(|lh| responses::handle_responses(stream, req, &lh.sched, &lh.tok));
+                .and_then(|lh| {
+                    reject_if_embeddings_only(&lh)?;
+                    responses::handle_responses(stream, req, &lh.sched, &lh.tok)
+                });
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/v1/completions" | "/completions" | "/completion") => {
             let res = resolve_ready_from_body(router, req)
-                .and_then(|lh| openai::handle_raw_completions(stream, req, &lh.sched, &lh.tok));
+                .and_then(|lh| {
+                    reject_if_embeddings_only(&lh)?;
+                    openai::handle_raw_completions(stream, req, &lh.sched, &lh.tok)
+                });
             if let Err((code, kind, msg)) = res {
                 let _ = write_error(stream, code, kind, &msg);
             }
         }
         ("POST", "/api/chat") => match resolve_ready_from_body(router, req) {
             Ok(lh) => {
-                if let Err((code, msg)) = ollama::handle_chat(stream, req, &lh.sched, &lh.tok) {
+                if let Err((code, _, msg)) = reject_if_embeddings_only(&lh) {
+                    ollama::write_ollama_error(stream, code, &msg);
+                } else if let Err((code, msg)) = ollama::handle_chat(stream, req, &lh.sched, &lh.tok) {
                     ollama::write_ollama_error(stream, code, &msg);
                 }
             }
@@ -418,7 +442,9 @@ fn handle_router_generation(stream: &mut TcpStream, req: &HttpRequest, router: &
         },
         ("POST", "/api/generate") => match resolve_ready_from_body(router, req) {
             Ok(lh) => {
-                if let Err((code, msg)) = ollama::handle_generate(stream, req, &lh.sched, &lh.tok) {
+                if let Err((code, _, msg)) = reject_if_embeddings_only(&lh) {
+                    ollama::write_ollama_error(stream, code, &msg);
+                } else if let Err((code, msg)) = ollama::handle_generate(stream, req, &lh.sched, &lh.tok) {
                     ollama::write_ollama_error(stream, code, &msg);
                 }
             }
