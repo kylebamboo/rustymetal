@@ -86,6 +86,9 @@ On a sparse MoE layer `i` (`config.moe.is_sparse(i)`), `Module::Gate`, `Module::
   `serve --lora`) name them `blk.{i}.ffn_{gate,up,down}_shexp.weight.lora_{a,b}` and load onto the
   same modules, bit-identical to the PEFT adapter and reloading bit for bit after `save_peft`
   (`tests/moe_lora_gguf.rs`); GGUF LoRA on packed routed experts (`ffn_*_exps`) is refused.
+  When `general.architecture` is `llama`, `mistral3`, or `ministral3`, `load_gguf` un-permutes
+  the Q/K `lora_b` rows (`unpermute_rows`, `lora/gguf.rs`) the same way the base loader
+  un-permutes those architectures. Other architectures leave `lora_b` in file order.
 - **Unadapted components:** the router (`mlp.gate`) and the 1-row scalar `mlp.shared_expert_gate`
   stay frozen (explicitly targeting them in `target_modules` is refused with `Error::Unsupported`).
 - **Default targets:** `LoraConfig::for_model(&Config)` defaults to attention-only (`q/k/v/o`, plus

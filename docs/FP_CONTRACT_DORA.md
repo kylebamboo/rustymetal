@@ -64,7 +64,12 @@ Hugging Face PEFT `peft.optimizers.create_loraplus_optimizer`:
                 reference::ops::mul(self.weight_decay, mults[k])
             };
      ```
-     Failing closed (`Error::InvalidArgument`) if `!self.weight_decay.is_finite()` or `!wd_k.is_finite()`.
+     When `wd_mults` is `Some`, this fold refuses `!self.weight_decay.is_finite()` before any
+     product and refuses `!wd_k.is_finite()` after each product (`Error::InvalidArgument`), both
+     before `self.t` increments or `m` / `v` change. When `wd_mults` is `None`, every `wd_k` is
+     `self.weight_decay` and this fold does not add a finite check (`AdamW::new` does not either).
+     `FullTrainer`, `LoraTrainer`, and `DpoTrainer` always install `wd_mults`, so their steps take
+     the checked path.
    - When `wd_k == 0.0_f32` and `grad == 0.0_f32`, parameter `k` receives exact `0.0` decay and stays
      **0-ULP bit-exact** across optimizer steps.
    - Default trainer wiring:

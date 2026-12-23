@@ -248,7 +248,7 @@ reproduce:
   rule, word-size removal, trailing-version basename, the `/` count, key order, the Norway fix,
   card key priority, base-model repo URL, non-string entries, empty strings, the size-label
   fallback, canonicalised directory names) are all caught by that test.
-- **Refused**: other architectures (e.g. Mistral, Mixtral, Phi-4, Gemma), RoPE scaling: a
+- **Refused**: other architectures (e.g. Mistral, Mixtral, Phi-4, Gemma). Inkling 2 is not this planner: float `hf-to-gguf` / `quantize --type f16|bf16|f32` uses `hf_to_gguf/inkling2.rs` ([FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md) §8). RoPE scaling: a
   non-null `rope_scaling` or `rope_parameters` with any key other than `rope_theta` and
   `rope_type`/`type: "default"` (plus `partial_rotary_factor` and `mrope_*` on Qwen3.5;
   `hybrid_moe::check_rope_config`), except Llama `rope_type: "llama3"` (above); a sentencepiece

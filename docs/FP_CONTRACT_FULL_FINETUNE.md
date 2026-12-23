@@ -122,9 +122,12 @@ to differentiating an explicit forward graph starting from `w_raw_k = R_dt(maste
    - `GatedDeltaNet` `A_log` (`neg_a = -exp(f32(w_raw))`): `g_f32 = (-g_neg_a) * exp(f32(w_raw))`,
      `g_master_k = f32(R_dt(g_f32))`.
 4. **Optimizer step and install:** `grad_norm(g_masters)` and `AdamW::step(masters, g_masters)` run
-   in f32 (`new_master_k`), recast `new_raw_k = R_dt(new_master_k)` (or clone when `dt == F32`) plus
+   in f32 (`new_master_k`). `FullTrainer::new` installs `AdamW::wd_mults` from `Slot::wd_mult`:
+   `0.0` on non-`zc_raw` 1-D norms, linear biases, `LinDtBias`, `LinALog`, and `LinNorm`; `1.0` on
+   2-D weights (including `LinConvW`) and Qwen3.5 `zc_raw` norms ([FP_CONTRACT_DORA.md](FP_CONTRACT_DORA.md) §1).
+   The step recasts `new_raw_k = R_dt(new_master_k)` (or clones when `dt == F32`) plus
    any derived runtime tensors (`f32(new_raw) + 1.0`, `conv_taps`, `f32(new_raw)`,
-   `-exp(f32(new_raw))`), and evaluate `[new_masters, new_raws, derived, loss, norm, opt.state()]`
+   `-exp(f32(new_raw))`), then evaluates `[new_masters, new_raws, derived, loss, norm, opt.state()]`
    in a single `eval` call. On success, the updated storage and derived weights are installed
    atomically into `model` and `FullTrainer` updates its masters, installed handles, and optimizer
    state. On any error neither `model` nor `FullTrainer` changes.
@@ -144,7 +147,11 @@ shape), `dt_bias`, and `A_log` in their stored checkpoint dtypes. On `save_check
 src_dir, out_dir)`, if `src_dir` contains safetensors weights (required when
 `config.language_model_prefix == true`), any non-decoder tensors in `src_dir` (such as
 `model.visual.*` or `mtp.*`) are streamed verbatim after the decoder tensors so multimodal and MTP
-weights are preserved bit for bit. When total tensor bytes exceed the shard limit (default 4 GiB, under Hugging Face's
+weights are preserved bit for bit. Passthrough already skips names the decoder export wrote,
+`{decoder_prefix}layers.*`, `{decoder_prefix}norm.weight`, and `{lm_head_prefix}.weight`. When
+`model.lm_head` is `None` (tied), it also skips a source tensor named `lm_head.weight` or ending
+in `.lm_head.weight`, so a stale untied head is not copied beside the tied embedding
+(`append_src_passthrough`). When total tensor bytes exceed the shard limit (default 4 GiB, under Hugging Face's
 5 GB default), tensors are written to temporary shard files and a temporary
 `model.safetensors.index.json` first. Shards are renamed to names no existing file uses (the
 standard `model-0000i-of-0000n.safetensors`, or those names plus a `-g<id>` generation suffix when

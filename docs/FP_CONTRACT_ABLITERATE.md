@@ -169,13 +169,17 @@ unchanged.
      - `norm_orig = sqrt(sum(mul(w32, w32), axis=0, keep_dims=true))` (`[1, K]`)
      - `w_perp = sub(w32, delta)` (same `delta` as Standard)
      - `norm_new = sqrt(sum(mul(w_perp, w_perp), axis=0, keep_dims=true))` (`[1, K]`)
-     - `safe = gt(norm_new, NORM_PRESERVE_EPS) & ge(norm_new, mul(NORM_PRESERVE_REL_FLOOR, norm_orig))`
-       (`NORM_PRESERVE_EPS = 1e-12`, `NORM_PRESERVE_REL_FLOOR = 0.15_f32`)
-     - `ratio = minimum(div(norm_orig, select(safe_abs, norm_new, 1.0)), NORM_PRESERVE_MAX_RATIO)`
+     - `safe_abs = gt(norm_new, NORM_PRESERVE_EPS)` (`NORM_PRESERVE_EPS = 1e-12`)
+     - `safe_rel = ge(norm_new, mul(norm_orig, NORM_PRESERVE_REL_FLOOR))`
+       (`NORM_PRESERVE_REL_FLOOR = 0.15_f32`)
+     - `denom = select(safe_abs, norm_new, 1.0)`
+     - `ratio = minimum(div(norm_orig, denom), NORM_PRESERVE_MAX_RATIO)`
        (`NORM_PRESERVE_MAX_RATIO = 2.0_f32`)
-     - `scale_col = select(safe, ratio, 1.0)` (prevents 50x–250x amplification of BF16/F16 rounding
-       noise on columns nearly collinear with `U`)
-     - `w_out = R_dt(mul(w_perp, scale_col))`
+     - `scale_abs = select(safe_abs, ratio, 1.0)`
+     - `scale_col = select(safe_rel, scale_abs, 1.0)` (prevents 50x–250x amplification of BF16/F16
+       rounding noise on columns nearly collinear with `U`; `rescale_norms` in
+       `abliterate/project.rs`)
+     - `w_out = R_dt(mul(w_perp, scale_col))` (one cast back to `w.dtype()` after the `f32` rescale)
    - **Optional bias (`project_bias`, `bias == Some(b)`):** `try_matmul` against the `[D, k]` basis
      `U` from `as_basis_2d` (a rank-1 direction is that basis with `k = 1`):
      - `b32 = f32(b)` (`[D]`)
