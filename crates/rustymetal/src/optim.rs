@@ -223,12 +223,12 @@ impl AdamW {
         if params.len() != self.m.len() {
             return Err(Error::InvalidArgument("AdamW: parameter count changed".into()));
         }
+        if !self.lr.is_finite() {
+            return Err(Error::InvalidArgument(format!("AdamW: base lr {} is not finite", self.lr)));
+        }
         let lr_ks: Vec<f32> = match &self.lr_mults {
             None => vec![self.lr; params.len()],
             Some(ms) => {
-                if !self.lr.is_finite() {
-                    return Err(Error::InvalidArgument(format!("AdamW: base lr {} is not finite", self.lr)));
-                }
                 let mut out_lrs = Vec::with_capacity(ms.len());
                 for (k, &c) in ms.iter().enumerate() {
                     let lk = if c == 1.0 { self.lr } else { reference::ops::mul(self.lr, c) };
@@ -243,15 +243,15 @@ impl AdamW {
                 out_lrs
             }
         };
+        if !self.weight_decay.is_finite() {
+            return Err(Error::InvalidArgument(format!(
+                "AdamW: base weight_decay {} is not finite",
+                self.weight_decay
+            )));
+        }
         let wd_ks: Vec<f32> = match &self.wd_mults {
             None => vec![self.weight_decay; params.len()],
             Some(ms) => {
-                if !self.weight_decay.is_finite() {
-                    return Err(Error::InvalidArgument(format!(
-                        "AdamW: base weight_decay {} is not finite",
-                        self.weight_decay
-                    )));
-                }
                 let mut out_wds = Vec::with_capacity(ms.len());
                 for (k, &c) in ms.iter().enumerate() {
                     let wk = if c == 1.0 {
@@ -491,5 +491,116 @@ mod tests {
         assert!(err_msg(AdamW::from_state(0, vec![m0.clone()], vec![v0.clone()], 1e-3, 0.9, 0.999, 1e-8, 0.0, Some(vec![]), None)).contains("AdamW::from_state:"));
         assert!(err_msg(AdamW::from_state(0, vec![m0.clone()], vec![v0.clone()], 1e-3, 0.9, 0.999, 1e-8, 0.0, Some(vec![-1.0]), None)).contains("AdamW::from_state:"));
         assert!(err_msg(AdamW::from_state(0, vec![m0.clone()], vec![v0.clone()], 1e-3, 0.9, 0.999, 1e-8, 0.0, None, Some(vec![f32::INFINITY]))).contains("AdamW::from_state:"));
+    }
+
+    #[test]
+    fn adamw_step_rejects_nonfinite_lr_and_weight_decay_on_none_paths() {
+        let p0 = Array::from_slice(&[1.25f32, -2.5], &[2], crate::Device::Cpu).unwrap();
+        let g0 = Array::from_slice(&[0.5f32, -0.75], &[2], crate::Device::Cpu).unwrap();
+        let params = std::slice::from_ref(&p0);
+        let grads = std::slice::from_ref(&g0);
+
+        let snapshot_moments = |opt: &AdamW| -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+            let (m, v) = opt.moments();
+            (
+                m.iter().map(|a| a.to_bits().unwrap()).collect(),
+                v.iter().map(|a| a.to_bits().unwrap()).collect(),
+            )
+        };
+
+        let assert_invalid_arg = |res: Result<Vec<Array>>, expected: &str| match res {
+            Err(Error::InvalidArgument(msg)) => assert_eq!(msg, expected),
+            Ok(_) => panic!("expected Err(InvalidArgument({expected:?})), got Ok"),
+            Err(other) => panic!("expected Err(InvalidArgument({expected:?})), got Err({other:?})"),
+        };
+
+        // 1. Fresh optimizer (t == 0, lr_mults = None, wd_mults = None): reject NaN, +inf, -inf.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut opt_lr = AdamW::new(params, bad, 0.01).unwrap();
+            assert_eq!(opt_lr.lr_mults(), None);
+            assert_eq!(opt_lr.wd_mults(), None);
+            let before = snapshot_moments(&opt_lr);
+            assert_invalid_arg(opt_lr.step(params, grads), &format!("AdamW: base lr {bad} is not finite"));
+            assert_eq!(opt_lr.steps(), 0);
+            assert_eq!(snapshot_moments(&opt_lr), before);
+
+            let mut opt_wd = AdamW::new(params, 1e-3, bad).unwrap();
+            assert_eq!(opt_wd.lr_mults(), None);
+            assert_eq!(opt_wd.wd_mults(), None);
+            let before = snapshot_moments(&opt_wd);
+            assert_invalid_arg(
+                opt_wd.step(params, grads),
+                &format!("AdamW: base weight_decay {bad} is not finite"),
+            );
+            assert_eq!(opt_wd.steps(), 0);
+            assert_eq!(snapshot_moments(&opt_wd), before);
+        }
+
+        // 2. Stepped optimizer (t == 1, non-zero m/v, lr_mults = None, wd_mults = None):
+        //    failed non-finite steps must leave t, m, v untouched and subsequent finite step
+        //    must remain 0-ULP bit-identical to an untouched baseline.
+        let mut opt = AdamW::new(params, 1e-2, 0.01).unwrap();
+        let mut baseline = AdamW::new(params, 1e-2, 0.01).unwrap();
+        let p1 = opt.step(params, grads).unwrap();
+        let p1_base = baseline.step(params, grads).unwrap();
+        assert_eq!(p1[0].to_bits().unwrap(), p1_base[0].to_bits().unwrap());
+        assert_eq!(opt.steps(), 1);
+        let before = snapshot_moments(&opt);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            opt.lr = bad;
+            opt.weight_decay = 0.01;
+            assert_invalid_arg(opt.step(&p1, grads), &format!("AdamW: base lr {bad} is not finite"));
+            assert_eq!(opt.steps(), 1);
+            assert_eq!(snapshot_moments(&opt), before);
+
+            opt.lr = 1e-2;
+            opt.weight_decay = bad;
+            assert_invalid_arg(
+                opt.step(&p1, grads),
+                &format!("AdamW: base weight_decay {bad} is not finite"),
+            );
+            assert_eq!(opt.steps(), 1);
+            assert_eq!(snapshot_moments(&opt), before);
+        }
+
+        // Mixed Some/None combinations also fail closed with the same error strings and untouched state.
+        let mut opt_lr_none_wd_some = opt.clone().with_wd_mults(vec![1.0]).unwrap();
+        opt_lr_none_wd_some.lr = f32::NEG_INFINITY;
+        opt_lr_none_wd_some.weight_decay = 0.01;
+        assert_invalid_arg(
+            opt_lr_none_wd_some.step(&p1, grads),
+            "AdamW: base lr -inf is not finite",
+        );
+        assert_eq!(opt_lr_none_wd_some.steps(), 1);
+        assert_eq!(snapshot_moments(&opt_lr_none_wd_some), before);
+
+        let mut opt_lr_some_wd_none = opt.clone().with_lr_mults(vec![1.0]).unwrap();
+        opt_lr_some_wd_none.lr = 1e-2;
+        opt_lr_some_wd_none.weight_decay = f32::INFINITY;
+        assert_invalid_arg(
+            opt_lr_some_wd_none.step(&p1, grads),
+            "AdamW: base weight_decay inf is not finite",
+        );
+        assert_eq!(opt_lr_some_wd_none.steps(), 1);
+        assert_eq!(snapshot_moments(&opt_lr_some_wd_none), before);
+
+        // Restoring finite hparams produces a 0-ULP identical next step.
+        opt.lr = 1e-2;
+        opt.weight_decay = 0.01;
+        let p2 = opt.step(&p1, grads).unwrap();
+        let p2_base = baseline.step(&p1_base, grads).unwrap();
+        assert_eq!(opt.steps(), 2);
+        assert_eq!(p2[0].to_bits().unwrap(), p2_base[0].to_bits().unwrap());
+        assert_eq!(snapshot_moments(&opt), snapshot_moments(&baseline));
+
+        // 3. Empty parameter list also fails closed before incrementing t.
+        let mut opt_empty = AdamW::new(&[], f32::NAN, 0.0).unwrap();
+        assert_invalid_arg(opt_empty.step(&[], &[]), "AdamW: base lr NaN is not finite");
+        assert_eq!(opt_empty.steps(), 0);
+        opt_empty.lr = 1e-3;
+        opt_empty.weight_decay = f32::NEG_INFINITY;
+        assert_invalid_arg(opt_empty.step(&[], &[]), "AdamW: base weight_decay -inf is not finite");
+        assert_eq!(opt_empty.steps(), 0);
     }
 }
