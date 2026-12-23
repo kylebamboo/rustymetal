@@ -397,3 +397,31 @@ pub fn load_injections(path: &Path, tok: &Tokenizer, add_special: bool) -> Resul
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, parse_args};
+
+    fn argv(items: &[&str]) -> std::vec::IntoIter<String> {
+        items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn parse_args_allow_tied_embed_flag() -> std::result::Result<(), String> {
+        let base = parse_args(argv(&[
+            "--mode", "excise", "--model", "m", "--load-dirs", "d", "--out", "o", "--include-embed",
+        ]))?;
+        assert!(base.mode == Mode::Excise);
+        assert!(base.include_embed);
+        assert!(!base.allow_tied_embed);
+
+        let opt_in = parse_args(argv(&[
+            "--mode", "excise", "--model", "m", "--load-dirs", "d", "--out", "o",
+            "--include-embed", "--allow-tied-embed",
+        ]))?;
+        assert!(opt_in.mode == Mode::Excise);
+        assert!(opt_in.include_embed);
+        assert!(opt_in.allow_tied_embed);
+        Ok(())
+    }
+}
