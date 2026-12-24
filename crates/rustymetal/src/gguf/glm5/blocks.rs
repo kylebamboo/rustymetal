@@ -352,6 +352,8 @@ impl Gguf {
         };
         let o_proj = tl.linear(&format!("{p}.attn_output.weight"))?;
         let indexer = if g5_cfg.index_num_heads > 0 && self.info(&format!("{p}.indexer_q.weight")).is_some() {
+            let is_promoted_ds2 =
+                self.get("general.architecture").and_then(super::super::Value::as_str) == Some("deepseek2");
             let iq = tl.linear(&format!("{p}.indexer_q.weight"))?;
             let q_in = iq.in_features();
             let q_from_q_lora = if let Some(qr) = dc.q_lora_rank
@@ -362,10 +364,11 @@ impl Gguf {
             } else if q_in == hidden_size {
                 false
             } else {
-                return Err(Error::InvalidArgument(format!(
+                let msg = format!(
                     "{p}.indexer_q.weight in_features={q_in} matches neither hidden_size={hidden_size} nor q_lora_rank={:?}",
                     dc.q_lora_rank
-                )));
+                );
+                return Err(if is_promoted_ds2 { Error::Format(msg) } else { Error::InvalidArgument(msg) });
             };
             let has_kn_w = self.info(&format!("{p}.indexer_k_norm.weight")).is_some();
             let has_kn_b = self.info(&format!("{p}.indexer_k_norm.bias")).is_some();
@@ -402,7 +405,14 @@ impl Gguf {
             };
             let k_proj = tl.linear(&format!("{p}.indexer_k.weight"))?;
             let head_weights = tl.linear(&format!("{p}.indexer_weights.weight"))?;
-            if iq.out_features() != g5_cfg.index_num_heads * g5_cfg.index_head_dim
+            if k_proj.in_features() != hidden_size || head_weights.in_features() != hidden_size {
+                return Err(Error::Format(format!(
+                    "{p} indexer projection in_features mismatch: k_in={}, w_in={} vs hidden_size={hidden_size}",
+                    k_proj.in_features(),
+                    head_weights.in_features(),
+                )));
+            }
+            if g5_cfg.index_num_heads.checked_mul(g5_cfg.index_head_dim) != Some(iq.out_features())
                 || k_proj.out_features() != g5_cfg.index_head_dim
                 || head_weights.out_features() != g5_cfg.index_num_heads
             {

@@ -188,9 +188,10 @@ fn validate_layer_planes(
 /// Read and strictly validate all layer K/V stores in `v2` tagged-plane format in a single pass.
 ///
 /// Validates normally against `cache.tq4_boundary` first. If and only if that fails AND every
-/// layer strictly validates against `legacy_tq4_boundary` (still rejecting genuinely corrupt
-/// files), returns `Ok((layers, true))` so the caller can rebuild a fresh cache with the
-/// corrected boundary from the saved tokens.
+/// layer strictly validates against `legacy_tq4` (including requiring populated `(Some, Some)`
+/// planes on every expected attention slot when `len > 0`, still rejecting corrupt/incomplete
+/// files), drops hydrated legacy layer buffers and returns `Ok((Vec::new(), true))` so the caller
+/// can rebuild a fresh cache with the corrected boundary from the saved tokens.
 pub(crate) fn read_layers_v2<R: Read>(
     cache: &KvCache,
     r: &mut StateReader<R>,
@@ -198,9 +199,9 @@ pub(crate) fn read_layers_v2<R: Read>(
     len: usize,
     device: Device,
     expected_dims: Option<(usize, usize)>,
-    legacy_tq4_boundary: Option<(usize, usize)>,
+    legacy_tq4: Option<((usize, usize), &[bool])>,
 ) -> Result<(Vec<Option<KvLayer>>, bool)> {
-    let legacy = legacy_tq4_boundary.filter(|&b| {
+    let legacy = legacy_tq4.filter(|&(b, _)| {
         b != cache.tq4_boundary()
             && cache.config().tq4_protect_boundaries
             && cache.config().quant.is_some_and(|q| q.is_tq4())
@@ -212,15 +213,29 @@ pub(crate) fn read_layers_v2<R: Read>(
         let kp = read_plane_v2(r, i, len, device)?;
         let vp = read_plane_v2(r, i, len, device)?;
         match (kp, vp) {
-            (None, None) => layers.push(None),
+            (None, None) => {
+                if len > 0
+                    && let Some((_, attn_mask)) = legacy
+                    && attn_mask.get(i).copied().unwrap_or(false)
+                {
+                    legacy_ok = false;
+                    if let Some(e) = cur_err {
+                        return Err(e);
+                    }
+                }
+                if cur_err.is_none() {
+                    layers.push(None);
+                }
+            }
             (Some(k), Some(v)) => {
                 if let Err(e) = validate_layer_planes(i, &k, &v, cache.effective_layer_quant(i), expected_dims, len)
                     && cur_err.is_none()
                 {
                     cur_err = Some(e);
+                    layers.clear();
                 }
                 if legacy_ok
-                    && let Some(lb) = legacy
+                    && let Some((lb, _)) = legacy
                     && validate_layer_planes(
                         i,
                         &k,
@@ -238,7 +253,9 @@ pub(crate) fn read_layers_v2<R: Read>(
                 {
                     return Err(e);
                 }
-                layers.push(Some((k, v)));
+                if cur_err.is_none() {
+                    layers.push(Some((k, v)));
+                }
             }
             _ => {
                 let (hkv, d) = expected_dims.unwrap_or((0, 0));
@@ -248,9 +265,207 @@ pub(crate) fn read_layers_v2<R: Read>(
     }
     if let Some(e) = cur_err {
         if legacy_ok {
-            return Ok((layers, true));
+            return Ok((Vec::new(), true));
         }
         return Err(e);
     }
     Ok((layers, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::tiny_gqa_model;
+    use crate::alloc::{clear_cache, command_buffers, fault};
+    use crate::kvcache::persist::{StateReader, StateWriter};
+    use crate::kvcache::{KvCacheConfig, KvQuant};
+    use crate::serve::profile::CoopChunkPolicy;
+    use crate::serve::slot_store::{decode_state, encode_state, model_fingerprint};
+    use crate::{Array, Device, Error, Result};
+    use reference::rng::Rng;
+
+    /// Checksummed nonempty legacy saves missing a required attention layer (`(None, None)`) must
+    /// be rejected instead of masked by legacy rebuild (for both Nanbeige and multi-attention
+    /// Nemotron-H `FAFAF`, while intact `FAFAF` with empty non-attention slots still migrates).
+    #[test]
+    fn legacy_tq4_restore_rejects_missing_attention_layer_and_allows_non_attention_nones() -> Result<()> {
+        let pre = [2u32, 5, 7, 11];
+        // 1. Looped Nanbeige (6 logical attention layers): missing layer 1 (before changed 2) or 3 (after 2).
+        let mut nb = tiny_gqa_model(3, 64, Device::Cpu);
+        nb.nanbeige = Some(crate::nanbeige::NanbeigeLoop::new(3, 2, false)?);
+        nb.config.num_layers = 6;
+        for qmode in [KvQuant::Tq4, KvQuant::TqK8V4] {
+            let cfg = KvCacheConfig { quant: Some(qmode), tq4_protect_boundaries: true, ..Default::default() };
+            let fp = model_fingerprint(&nb, &cfg, "nb-miss")?;
+            let mut old_c = nb.new_cache_with(cfg)?;
+            old_c.set_tq4_boundary_for_test((0, 2));
+            let _ = nb.forward(&pre, &mut old_c, true)?;
+            for drop_layer in [1usize, 3usize] {
+                let saved = old_c.layers[drop_layer].take();
+                let (buf, _) = encode_state(Vec::new(), "slot", &fp, &pre, &old_c, None)?;
+                old_c.layers[drop_layer] = saved;
+                assert!(
+                    matches!(decode_state(buf.as_slice(), &fp, &nb, cfg, None), Err(Error::Format(_))),
+                    "nanbeige {qmode:?}: missing required attention layer {drop_layer} must fail"
+                );
+            }
+        }
+
+        // 2. Nemotron-H `FAFAF` (attention at 1 and 3; non-attention Nones at 0, 2, 4).
+        let mut nh = tiny_gqa_model(0, 64, Device::Cpu);
+        let (v, d, h, hkv, hd, f) = (nh.config.vocab_size, nh.config.hidden_size, nh.config.num_heads, nh.config.num_kv_heads, 64, nh.config.intermediate_size);
+        let mut r = Rng::new(0x7052);
+        let mut mk_lin = |o: usize, k: usize| -> Result<crate::nn::Linear> {
+            let s = 1.0 / (k as f32).sqrt();
+            let vals: Vec<f32> = (0..o * k).map(|_| r.uniform(-s, s)).collect();
+            Ok(crate::nn::Linear::Dense { w: Array::from_slice(&vals, &[o, k], Device::Cpu)?, bias: None })
+        };
+        let norm = crate::nn::RmsNorm::new(Array::from_slice(&vec![1.0f32; d], &[d], Device::Cpu)?, 1e-6);
+        nh.embed = crate::nn::Embedding(mk_lin(v, d)?, true);
+        nh.norm = norm.clone();
+        nh.f32_residual = true;
+        let mk_mlp = |mk_lin: &mut dyn FnMut(usize, usize) -> Result<crate::nn::Linear>| -> Result<crate::nemotron_h::NhBlock> {
+            Ok(crate::nemotron_h::NhBlock { norm: norm.clone(), mixer: crate::nemotron_h::NhMixer::Mlp { up: mk_lin(f, d)?, down: mk_lin(d, f)? } })
+        };
+        let mk_attn = |mk_lin: &mut dyn FnMut(usize, usize) -> Result<crate::nn::Linear>| -> Result<crate::nemotron_h::NhBlock> {
+            Ok(crate::nemotron_h::NhBlock {
+                norm: norm.clone(),
+                mixer: crate::nemotron_h::NhMixer::Attention(crate::nn::Attention {
+                    qkv: crate::nn::Projections::new(vec![mk_lin(h * hd, d)?, mk_lin(hkv * hd, d)?, mk_lin(hkv * hd, d)?])?,
+                    o: mk_lin(d, h * hd)?, q_norm: None, k_norm: None, output_gate: false,
+                }),
+            })
+        };
+        let nh_layers = vec![mk_mlp(&mut mk_lin)?, mk_attn(&mut mk_lin)?, mk_mlp(&mut mk_lin)?, mk_attn(&mut mk_lin)?, mk_mlp(&mut mk_lin)?];
+        nh.config.num_layers = 5;
+        nh.nemotron_h = Some(Box::new(crate::nemotron_h::NemotronHExtra {
+            config: crate::nemotron_h::NemotronHConfig {
+                mamba: None, lfm2: None,
+                kinds: vec![
+                    crate::nemotron_h::NhKind::Mlp, crate::nemotron_h::NhKind::Attention,
+                    crate::nemotron_h::NhKind::Mlp, crate::nemotron_h::NhKind::Attention,
+                    crate::nemotron_h::NhKind::Mlp,
+                ],
+                ff: vec![f, 0, f, 0, f], num_experts: 0, num_experts_per_tok: 0, norm_topk_prob: false, routed_scale: 1.0,
+            },
+            layers: nh_layers,
+        }));
+        assert_eq!(nh.tq4_boundary(), Some((1, 3)));
+        assert_eq!(nh.legacy_tq4_boundary(), Some((0, 4)));
+        assert_eq!(nh.tq4_attention_slot_mask(), vec![false, true, false, true, false]);
+
+        let cfg = KvCacheConfig { quant: Some(KvQuant::Tq4), tq4_protect_boundaries: true, ..Default::default() };
+        let fp = model_fingerprint(&nh, &cfg, "nh-fafaf")?;
+        let mut old_c = nh.new_cache_with(cfg)?;
+        old_c.set_tq4_boundary_for_test((0, 4));
+        let _ = nh.forward(&pre, &mut old_c, true)?;
+        let (ok_buf, _) = encode_state(Vec::new(), "slot", &fp, &pre, &old_c, None)?;
+        let (restored, _) = decode_state(ok_buf.as_slice(), &fp, &nh, cfg, None)?;
+        assert_eq!(restored.cache.tq4_boundary(), (1, 3));
+        assert!(restored.cache.stores(1).is_some() && restored.cache.stores(3).is_some());
+
+        for drop_attn in [1usize, 3usize] {
+            let saved = old_c.layers[drop_attn].take();
+            let (bad_buf, _) = encode_state(Vec::new(), "slot", &fp, &pre, &old_c, None)?;
+            old_c.layers[drop_attn] = saved;
+            assert!(
+                matches!(decode_state(bad_buf.as_slice(), &fp, &nh, cfg, None), Err(Error::Format(_))),
+                "nemotron_h FAFAF: missing required attention slot {drop_attn} must fail"
+            );
+        }
+        Ok(())
+    }
+
+    /// Multi-chunk legacy TQ4 restore drops all legacy buffers BEFORE replay (`bytes() == 0`,
+    /// `arrays().is_empty()`), honors the serving prefill chunk cap (`min(prefill_chunk,
+    /// mem_ceiling)`), replays in bounded chunks under a tight thread-local allocation bound,
+    /// and matches a fresh corrected-boundary cache 0-ULP on subsequent append.
+    #[test]
+    fn legacy_tq4_restore_drops_old_buffers_and_replays_in_bounded_chunks() -> Result<()> {
+        let _g = fault::GPU_COUNTERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_cache();
+        let mut nb = tiny_gqa_model(3, 64, Device::Gpu);
+        nb.nanbeige = Some(crate::nanbeige::NanbeigeLoop::new(3, 2, false)?);
+        nb.config.num_layers = 6;
+        let pre: Vec<u32> = (1..=12).collect();
+        let cont = [13u32, 17];
+        let cfg = KvCacheConfig {
+            quant: Some(KvQuant::Tq4),
+            tq4_protect_boundaries: true,
+            prefill_chunk: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(CoopChunkPolicy::replay_prefill_chunk(&nb, cfg, pre.len()), 4);
+        let big_cfg = KvCacheConfig { prefill_chunk: Some(8192), ..cfg };
+        assert!(CoopChunkPolicy::replay_prefill_chunk(&nb, big_cfg, pre.len()) <= 2048);
+
+        let fp = model_fingerprint(&nb, &cfg, "nb-chunk")?;
+        let (legacy_buf, kv_only_buf) = {
+            let mut old_c = nb.new_cache_with(cfg)?;
+            old_c.set_tq4_boundary_for_test((0, 2));
+            let _ = nb.forward(&pre, &mut old_c, true)?;
+            crate::eval(&old_c.arrays())?;
+            let (buf, _) = encode_state(Vec::new(), "slot", &fp, &pre, &old_c, None)?;
+            let mut sw = StateWriter::new(Vec::new());
+            old_c.write_state(&mut sw)?;
+            let (kv_buf, _) = sw.finish()?;
+            (buf, kv_buf)
+        };
+
+        // 1. Direct proof: legacy recognition retains ZERO legacy Metal buffers before replay.
+        let mask = nb.tq4_attention_slot_mask();
+        let mut probe = nb.new_cache_with(cfg)?;
+        let mut sr = StateReader::new(kv_only_buf.as_slice());
+        let matched = probe.read_state_versioned_with_legacy(
+            2, &mut sr, Device::Gpu, Some((nb.config.num_kv_heads, nb.config.head_dim)), Some(((0, 2), &mask)),
+        )?;
+        let _ = sr.finish()?;
+        assert!(matched, "expected legacy boundary match");
+        assert_eq!(probe.len(), pre.len());
+        assert_eq!(probe.bytes(), 0, "legacy read must release all legacy buffers before replay");
+        assert!(probe.arrays().is_empty(), "legacy read must retain zero array handles");
+
+        // 2. Reference fresh single-cache chunked prefill.
+        let mut fresh = nb.new_cache_with(cfg)?;
+        for ch in pre.chunks(4) {
+            let _ = nb.forward(ch, &mut fresh, true)?;
+            crate::eval(&fresh.arrays())?;
+        }
+        let fresh_bytes = fresh.bytes();
+        let want = nb.forward(&cont, &mut fresh, true)?.to_bits()?;
+        drop(fresh);
+        clear_cache();
+
+        // 3. Multi-chunk legacy restore: measure thread-local allocation count and verify bounded
+        //    replay succeeds under exact tight allocation limit (and fails cleanly at budget - 1).
+        let a0 = fault::count();
+        let cb0 = command_buffers();
+        let (mut restored, _) = decode_state(legacy_buf.as_slice(), &fp, &nb, cfg, None)?;
+        let cb_delta = command_buffers() - cb0;
+        let alloc_budget = fault::count() - a0;
+        assert_eq!(restored.cache.tq4_boundary(), (0, 5));
+        assert_eq!(restored.cache.len(), pre.len());
+        assert_eq!(restored.cache.bytes(), fresh_bytes);
+        assert!(cb_delta >= 3, "expected >= 3 chunked replay command buffers, got {cb_delta}");
+        let got = nb.forward(&cont, &mut restored.cache, true)?.to_bits()?;
+        assert_eq!(got, want, "multi-chunk legacy restore append diverged");
+        drop(restored);
+        clear_cache();
+
+        fault::fail_after(alloc_budget);
+        let tight_ok = decode_state(legacy_buf.as_slice(), &fp, &nb, cfg, None);
+        fault::clear();
+        let (mut tight_restored, _) = tight_ok?;
+        assert_eq!(tight_restored.cache.tq4_boundary(), (0, 5));
+        assert_eq!(nb.forward(&cont, &mut tight_restored.cache, true)?.to_bits()?, want);
+        drop(tight_restored);
+        clear_cache();
+
+        if alloc_budget > 0 {
+            fault::fail_after(alloc_budget - 1);
+            let tight_oom = decode_state(legacy_buf.as_slice(), &fp, &nb, cfg, None);
+            fault::clear();
+            assert!(tight_oom.is_err(), "expected OOM failure below exact thread-local budget");
+        }
+        Ok(())
+    }
 }

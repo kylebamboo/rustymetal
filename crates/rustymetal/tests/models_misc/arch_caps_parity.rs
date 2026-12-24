@@ -507,6 +507,105 @@ fn promoted_deepseek2_dsa_loads_active_indexer_with_kpool1_and_rejects_incomplet
     );
     assert!(matches!(Gguf::open(&p_missing, Device::Cpu).unwrap().load_model(), Err(Error::Format(_))));
 
+    // 2b. Malformed indexer projection input widths (k, weights, q) fail closed with Error::Format
+    //     at load time, and `index_share_groups=[-1,-1]` cannot silently drop blk.1 to dense MLA,
+    //     while a legitimate shared follower (`[0, 0]`) loads and runs cleanly.
+    let write_ds2_custom = |path: &std::path::Path,
+                            extra_meta: Vec<(String, Value)>,
+                            idx_blocks: &[bool],
+                            in_dims: (usize, usize, usize)| {
+        let (v, d, h, d_nope, d_r, d_c, d_v, ff, idx_h, idx_d, n_layers) = (32, 16, 2, 4, 4, 8, 4, 16, 2, 8, idx_blocks.len());
+        let (q_in, k_in, w_in) = in_dims;
+        let mut md = vec![
+            ("general.architecture".into(), Value::String("deepseek2".into())),
+            ("deepseek2.block_count".into(), Value::U32(n_layers as u32)),
+            ("deepseek2.context_length".into(), Value::U32(64)),
+            ("deepseek2.embedding_length".into(), Value::U32(d as u32)),
+            ("deepseek2.feed_forward_length".into(), Value::U32(ff as u32)),
+            ("deepseek2.attention.head_count".into(), Value::U32(h as u32)),
+            ("deepseek2.attention.head_count_kv".into(), Value::U32(1)),
+            ("deepseek2.attention.key_length".into(), Value::U32((d_nope + d_r) as u32)),
+            ("deepseek2.attention.value_length".into(), Value::U32(d_v as u32)),
+            ("deepseek2.attention.key_length_mla".into(), Value::U32((d_nope + d_r) as u32)),
+            ("deepseek2.attention.value_length_mla".into(), Value::U32(d_v as u32)),
+            ("deepseek2.attention.kv_lora_rank".into(), Value::U32(d_c as u32)),
+            ("deepseek2.rope.dimension_count".into(), Value::U32(d_r as u32)),
+            ("deepseek2.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-5)),
+            ("deepseek2.vocab_size".into(), Value::U32(v as u32)),
+            ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String((0..v).map(|i| format!("t{i}")).collect()))),
+        ];
+        md.extend(extra_meta);
+        let mut specs = Vec::new();
+        let mut blobs = Vec::new();
+        let mut seed = 900u64;
+        let mut add = |name: String, shape: &[usize], bias: f32| {
+            seed += 1;
+            blobs.push(f32_bytes(&pattern_f32(shape.iter().product(), seed, 0.2, bias)));
+            specs.push(TensorSpec { name, ty: GgmlType::F32, dims: shape.iter().rev().copied().collect() });
+        };
+        add("token_embd.weight".into(), &[v, d], 0.0);
+        add("output_norm.weight".into(), &[d], 1.0);
+        add("output.weight".into(), &[v, d], 0.0);
+        for (i, &has_idx) in idx_blocks.iter().enumerate() {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            add(p("attn_norm.weight"), &[d], 1.0);
+            add(p("ffn_norm.weight"), &[d], 1.0);
+            add(p("attn_q.weight"), &[h * (d_nope + d_r), d], 0.0);
+            add(p("attn_kv_a_mqa.weight"), &[d_c + d_r, d], 0.0);
+            add(p("attn_kv_a_norm.weight"), &[d_c], 1.0);
+            add(p("attn_kv_b.weight"), &[h * (d_nope + d_v), d_c], 0.0);
+            add(p("attn_output.weight"), &[d, h * d_v], 0.0);
+            if has_idx {
+                add(p("indexer_q.weight"), &[idx_h * idx_d, q_in], 0.0);
+                add(p("indexer_k.weight"), &[idx_d, k_in], 0.0);
+                add(p("indexer_k_norm.weight"), &[idx_d], 1.0);
+                add(p("indexer_weights.weight"), &[idx_h, w_in], 0.0);
+            }
+            add(p("ffn_gate.weight"), &[ff, d], 0.0);
+            add(p("ffn_up.weight"), &[ff, d], 0.0);
+            add(p("ffn_down.weight"), &[d, ff], 0.0);
+        }
+        let mut w = GgufWriter::new(File::create(path).unwrap(), &md, specs).unwrap();
+        for b in &blobs { w.write_tensor(b).unwrap(); }
+        w.finish().unwrap();
+    };
+    for (tag, in_dims) in [("bad-k-in", (16, 15, 16)), ("bad-w-in", (16, 16, 15)), ("bad-q-in", (15, 16, 16))] {
+        let p_bad = TmpPath::new("rmx-ds2-in", &format!("{tag}.gguf"));
+        write_ds2_custom(&p_bad, Vec::new(), &[true, true], in_dims);
+        let err = Gguf::open(&p_bad, Device::Cpu).unwrap().load_model().err();
+        assert!(matches!(err, Some(Error::Format(_))), "{tag}: expected Error::Format, got {err:?}");
+    }
+    let p_neg_grp = TmpPath::new("rmx-ds2-sg-neg", "neg_grp.gguf");
+    write_ds2_custom(
+        &p_neg_grp,
+        vec![("deepseek2.attention.index_share_groups".into(), Value::Array(ArrayValue::I32(vec![-1, -1])))],
+        &[true, false],
+        (16, 16, 16),
+    );
+    assert!(
+        matches!(Gguf::open(&p_neg_grp, Device::Cpu).unwrap().load_model(), Err(Error::Format(_))),
+        "index_share_groups=[-1,-1] with missing blk.1 indexer must fail with Error::Format"
+    );
+
+    let p_shared = TmpPath::new("rmx-ds2-sg-ok", "shared_ok.gguf");
+    write_ds2_custom(
+        &p_shared,
+        vec![
+            ("deepseek2.attention.index_topk".into(), Value::U32(4)),
+            ("deepseek2.attention.index_share_groups".into(), Value::Array(ArrayValue::I32(vec![0, 0]))),
+        ],
+        &[true, false],
+        (16, 16, 16),
+    );
+    let m_sh = Gguf::open(&p_shared, Device::Cpu).unwrap().load_model().unwrap();
+    let g5_sh = m_sh.glm5.as_deref().expect("shared promoted deepseek2 must populate glm5");
+    let rustymetal::glm5::model::Glm5Mixer::Dsa(d0) = &g5_sh.layers[0].mixer else { panic!("blk.0 must be DSA") };
+    let rustymetal::glm5::model::Glm5Mixer::Dsa(d1) = &g5_sh.layers[1].mixer else { panic!("blk.1 must be DSA") };
+    assert!(d0.share_group == Some(0) && d0.indexer.as_ref().is_some_and(|x| x.kpool == 1));
+    assert!(d1.share_group == Some(0) && d1.indexer.is_none());
+    let mut c_sh = m_sh.new_cache();
+    let _ = m_sh.forward(&[1, 3, 5, 7, 9], &mut c_sh, true).unwrap();
+
     // 3. Selection regression: individual-token kpool=1 selects token 0 inside a negative-mean
     //    4-token pool {0..4}, whereas kpool=4 pooling drops pool 0 entirely and selects {4,5,6,7}.
     let dev = Device::Cpu;

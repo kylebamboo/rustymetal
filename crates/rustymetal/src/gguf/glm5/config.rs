@@ -130,6 +130,28 @@ impl Gguf {
         Ok(groups)
     }
 
+    /// Per-layer flags marking blocks explicitly declared dense (`"none" | "" | "dense"`) in
+    /// `{name}.attention.indexer_types` / `{name}.indexer_types` (never inferred from `-1` entries
+    /// in `index_share_groups`).
+    pub(super) fn explicit_dense_indexer_blocks(&self, name: &str, num_layers: usize) -> Result<Vec<bool>> {
+        let types_key = format!("{name}.attention.indexer_types");
+        let alt_key = format!("{name}.indexer_types");
+        let Some((src_key, v)) = self
+            .get(&types_key)
+            .map(|v| (types_key, v))
+            .or_else(|| self.get(&alt_key).map(|v| (alt_key, v)))
+        else {
+            return Ok(vec![false; num_layers]);
+        };
+        let Some(ArrayValue::String(ss)) = v.as_array() else {
+            return Err(md_err(format!("{src_key} must be a string array")));
+        };
+        if ss.len() != num_layers {
+            return Err(md_err(format!("{src_key} length {} != block_count {num_layers}", ss.len())));
+        }
+        Ok(ss.iter().map(|s| matches!(s.as_str(), "none" | "" | "dense")).collect())
+    }
+
     fn parse_glm5_loop_config(
         &self,
         name: &str,
@@ -174,6 +196,8 @@ impl Gguf {
     fn resolve_promoted_deepseek2_indexer_geometry(
         &self,
         num_layers: usize,
+        hidden_size: Option<usize>,
+        q_lora_rank: Option<usize>,
         meta_heads: Option<usize>,
         meta_dim: Option<usize>,
     ) -> Result<(usize, usize)> {
@@ -203,6 +227,20 @@ impl Gguf {
                 return Err(md_err(format!(
                     "promoted deepseek2 DSA {p} indexer projection tensors must be 2D"
                 )));
+            }
+            if let Some(d) = hidden_size {
+                if kt.dims[0] != d || wt.dims[0] != d {
+                    return Err(md_err(format!(
+                        "promoted deepseek2 DSA {p} indexer projection in_features mismatch: k_in={}, w_in={} vs hidden_size={d}",
+                        kt.dims[0], wt.dims[0]
+                    )));
+                }
+                if qt.dims[0] != d && q_lora_rank != Some(qt.dims[0]) {
+                    return Err(md_err(format!(
+                        "promoted deepseek2 DSA {p}.indexer_q.weight in_features={} matches neither hidden_size={d} nor q_lora_rank={q_lora_rank:?}",
+                        qt.dims[0]
+                    )));
+                }
             }
             let (q_out, k_out, w_out) = (qt.dims[1], kt.dims[1], wt.dims[1]);
             if w_out == 0 || k_out == 0 || w_out.checked_mul(k_out) != Some(q_out) {
@@ -303,7 +341,14 @@ impl Gguf {
             .usize_key(&k("attention.index_head_dim"))?
             .or(self.usize_key(&k("index_head_dim"))?);
         let (index_num_heads, index_head_dim) = if is_promoted_ds2 {
-            self.resolve_promoted_deepseek2_indexer_geometry(num_layers, meta_index_heads, meta_index_dim)?
+            let hidden_size = self.usize_key(&k("embedding_length"))?;
+            self.resolve_promoted_deepseek2_indexer_geometry(
+                num_layers,
+                hidden_size,
+                mla.q_lora_rank,
+                meta_index_heads,
+                meta_index_dim,
+            )?
         } else {
             (meta_index_heads.unwrap_or(0), meta_index_dim.unwrap_or(if is_glm_loop { 128 } else { 64 }))
         };

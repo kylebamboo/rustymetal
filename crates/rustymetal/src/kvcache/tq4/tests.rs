@@ -14,7 +14,7 @@ use reference::fp::CANONICAL_NAN_F16;
 use reference::rng::Rng;
 use std::collections::HashSet;
 
-fn tiny_gqa_model(layers: usize, hd: usize, dev: Device) -> LlamaModel {
+pub(super) fn tiny_gqa_model(layers: usize, hd: usize, dev: Device) -> LlamaModel {
     let (v, d, h, hkv, f) = (48, 32, 4, 2, 64);
     let mut r = Rng::new(0x7042);
     let mut w = std::collections::HashMap::new();
