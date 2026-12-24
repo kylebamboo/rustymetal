@@ -52,6 +52,9 @@ fn is_get_or_helper_call(
         while id_start > 0 && is_ident_byte(b[id_start - 1]) {
             id_start -= 1;
         }
+        if id_start > 0 && b[id_start - 1] >= 0x80 {
+            return false;
+        }
         let ident = &code[id_start..=id_end];
         if ident != "get" {
             return false;
@@ -67,6 +70,9 @@ fn is_get_or_helper_call(
         let mut recv_start = recv_end + 1;
         while recv_start > 0 && is_ident_byte(b[recv_start - 1]) {
             recv_start -= 1;
+        }
+        if recv_start > 0 && b[recv_start - 1] >= 0x80 {
+            return false;
         }
         if prev_non_ws(b, recv_start).is_some_and(|p| matches!(b[p], b'.' | b':')) {
             return false;
@@ -88,6 +94,9 @@ fn is_get_or_helper_call(
                     let mut id_start = id_end + 1;
                     while id_start > 0 && is_ident_byte(b[id_start - 1]) {
                         id_start -= 1;
+                    }
+                    if id_start > 0 && b[id_start - 1] >= 0x80 {
+                        return false;
                     }
                     let ident = &code[id_start..=id_end];
                     if !(ident.starts_with("opt_") || ident.starts_with("req_")) {
@@ -184,7 +193,10 @@ fn resolve_mod_target(
     let is_dir_root = matches!(file_name, "mod.rs" | "lib.rs" | "main.rs")
         || parent_dir.ends_with("/src/bin")
         || parent_dir.ends_with("/examples");
-    let mut base = if is_dir_root {
+    let use_parent_dir = is_dir_root
+        || inline_mods.first().is_some_and(|&(_, is_path)| is_path)
+        || (inline_mods.is_empty() && attr_path.is_some());
+    let mut base = if use_parent_dir {
         parent_dir.to_string()
     } else {
         join_norm(parent_dir, stem)
@@ -192,28 +204,12 @@ fn resolve_mod_target(
     for (seg, _) in inline_mods {
         base = join_norm(&base, seg);
     }
-    let has_inline_path = inline_mods.iter().any(|&(_, is_path)| is_path);
-    let alt_base = || {
-        let mut alt = parent_dir.to_string();
-        for (seg, _) in inline_mods {
-            alt = join_norm(&alt, seg);
-        }
-        alt
-    };
     let mut cands = Vec::new();
     if let Some(rp) = attr_path {
         cands.push(join_norm(&base, rp));
-        if !is_dir_root {
-            cands.push(join_norm(&alt_base(), rp));
-        }
     } else {
         cands.push(join_norm(&base, &format!("{mod_name}.rs")));
         cands.push(join_norm(&base, &format!("{mod_name}/mod.rs")));
-        if !is_dir_root && has_inline_path {
-            let alt = alt_base();
-            cands.push(join_norm(&alt, &format!("{mod_name}.rs")));
-            cands.push(join_norm(&alt, &format!("{mod_name}/mod.rs")));
-        }
     }
     cands.into_iter().find(|c| all_paths.contains(c.as_str()))
 }

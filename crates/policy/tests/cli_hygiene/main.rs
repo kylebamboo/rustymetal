@@ -472,6 +472,8 @@ fn cli_hygiene_catches_each_forbidden_form() {
         fn apply_model_fields(obj: &Json) {
             let _ = opt_usize(obj, "slots");
             let _ = labels.get("diag_only_field");
+            let _ = éobj.get("diag_only_field");
+            let _ = éopt_str(obj, "diag_only_field");
             let _ = opt_str(labels, "diag_only_field");
             let _ = opt_str(&labels, "diag_only_field");
             let _ = format!("unsupported: {}", "diag_only_field");
@@ -523,6 +525,25 @@ fn cli_hygiene_catches_each_forbidden_form() {
         ),
         ("crates/rustymetal/src/dual/outer/shared.rs".into(), r#"fn f(a: &str) { if a == "--lowrank-edit" {} }"#.into()),
         ("crates/rustymetal/src/dual/alt_dir/leaf.rs".into(), r#"fn f(a: &str) { if a == "--lowrank-edit" {} }"#.into()),
+        (
+            "crates/rustymetal/src/lib.rs".into(),
+            concat!(
+                "pub mod parent;\n",
+                "#[cfg(test)]\n#[path = \"alternate/leaf.rs\"]\nmod test_alt_leaf;\n",
+                "#[cfg(test)]\n#[path = \"shared.rs\"]\nmod test_shared_sibling;\n",
+            ).into(),
+        ),
+        (
+            "crates/rustymetal/src/parent.rs".into(),
+            concat!(
+                "#[path = \"alternate\"]\nmod inline { pub mod leaf; }\n",
+                "#[path = \"shared.rs\"]\nmod shared;\n",
+            ).into(),
+        ),
+        ("crates/rustymetal/src/alternate/leaf.rs".into(), r#"fn f(a: &str) { if a == "--lowrank-edit" {} }"#.into()),
+        ("crates/rustymetal/src/parent/alternate/leaf.rs".into(), "fn shadow() {}\n".into()),
+        ("crates/rustymetal/src/shared.rs".into(), r#"fn f(a: &str) { if a == "--lowrank-edit" {} }"#.into()),
+        ("crates/rustymetal/src/parent/shared.rs".into(), "fn shadow() {}\n".into()),
         ("crates/rustymetal/src/wsp/comment_only.rs".into(), "// never add --lowrank-edit\nfn f() {}".into()),
     ];
     let v_dup = check_duplication_and_parallel_knobs(
@@ -541,6 +562,8 @@ fn cli_hygiene_catches_each_forbidden_form() {
     assert!(v_dup.iter().any(|m| m.contains("unlisted/tests.rs") && m.contains("--lowrank-edit")), "unreferenced tests.rs must fail hard ban: {v_dup:?}");
     assert!(v_dup.iter().any(|m| m.contains("dual/outer/shared.rs") && m.contains("--lowrank-edit")), "dual-included inline mod file must fail hard ban: {v_dup:?}");
     assert!(v_dup.iter().any(|m| m.contains("dual/alt_dir/leaf.rs") && m.contains("--lowrank-edit")), "dual-included #[path] inline mod file must fail hard ban: {v_dup:?}");
+    assert!(v_dup.iter().any(|m| m.contains("src/alternate/leaf.rs") && m.contains("--lowrank-edit")), "non-mod.rs #[path] inline mod must resolve sibling over shadow: {v_dup:?}");
+    assert!(v_dup.iter().any(|m| m.contains("src/shared.rs") && m.contains("--lowrank-edit")), "non-mod.rs file-scope #[path] mod must resolve sibling over shadow: {v_dup:?}");
     assert!(!v_dup.iter().any(|m| m.contains("real_mod/tests.rs")), "#[cfg(test)] mod tests; must be skipped: {v_dup:?}");
     assert!(!v_dup.iter().any(|m| m.contains("comment_only.rs")), "{v_dup:?}");
 }
