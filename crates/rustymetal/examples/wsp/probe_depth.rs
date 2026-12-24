@@ -6,7 +6,7 @@ use super::common::load_wsp_model;
 use super::{HELP, die_usage, load_spans_or_die, next_val};
 use rustymetal::wsp::miner::LabeledContrastiveSpan;
 use rustymetal::wsp::{
-    DEFAULT_IGD_WARN_THRESHOLD, apply_wsp_patch_file, check_write_destination,
+    DEFAULT_IGD_WARN_THRESHOLD, apply_wsp_patch_file_with_routed_experts, check_write_destination,
     check_wsp_patch_model_path, probe_depth_t0, write_atomic_file,
 };
 use rustymetal::{Device, Error, Result};
@@ -18,6 +18,7 @@ pub struct ProbeDepthArgs {
     pub records: Vec<LabeledContrastiveSpan>,
     pub layers: Option<Vec<usize>>,
     pub wsp_patch: Option<PathBuf>,
+    pub allow_routed_experts: bool,
     pub igd_warn: f64,
     pub out: Option<PathBuf>,
     pub device: Device,
@@ -28,6 +29,7 @@ pub fn parse(args: &[String]) -> ProbeDepthArgs {
     let mut spans: Option<PathBuf> = None;
     let mut layers: Option<Vec<usize>> = None;
     let mut wsp_patch: Option<PathBuf> = None;
+    let mut allow_routed_experts = false;
     let mut igd_warn: f64 = DEFAULT_IGD_WARN_THRESHOLD;
     let mut out: Option<PathBuf> = None;
     let mut device = Device::Gpu;
@@ -54,6 +56,7 @@ pub fn parse(args: &[String]) -> ProbeDepthArgs {
                 }
             }
             "--wsp-patch" => wsp_patch = Some(PathBuf::from(next_val(&mut it, "--wsp-patch"))),
+            "--allow-routed-experts" => allow_routed_experts = true,
             "--igd-warn" => {
                 let raw = next_val(&mut it, "--igd-warn");
                 let f: f64 = raw.parse().unwrap_or_else(|_| {
@@ -73,6 +76,9 @@ pub fn parse(args: &[String]) -> ProbeDepthArgs {
     let (Some(model), Some(spans)) = (model, spans) else {
         die_usage("probe-depth requires --model and --spans");
     };
+    if allow_routed_experts && wsp_patch.is_none() {
+        die_usage("--allow-routed-experts requires --wsp-patch");
+    }
     if wsp_patch.is_some()
         && let Err(e) = check_wsp_patch_model_path(&model)
     {
@@ -93,13 +99,18 @@ pub fn parse(args: &[String]) -> ProbeDepthArgs {
             die_usage(&e.to_string());
         }
     }
-    ProbeDepthArgs { model, spans, records, layers, wsp_patch, igd_warn, out, device }
+    ProbeDepthArgs { model, spans, records, layers, wsp_patch, allow_routed_experts, igd_warn, out, device }
 }
 
 pub fn run(args: &ProbeDepthArgs) -> Result<()> {
     let (mut model, _) = load_wsp_model(&args.model, args.device, false)?;
     if let Some(wp) = args.wsp_patch.as_deref() {
-        let _ = apply_wsp_patch_file(&mut model, &args.model, wp)?;
+        let _ = apply_wsp_patch_file_with_routed_experts(
+            &mut model,
+            &args.model,
+            wp,
+            args.allow_routed_experts,
+        )?;
     }
     let rep = probe_depth_t0(&model, &args.records, args.layers.as_deref(), args.igd_warn)?;
     let json_text = rep.to_json();

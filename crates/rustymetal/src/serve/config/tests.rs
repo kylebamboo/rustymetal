@@ -329,3 +329,25 @@ fn no_tune_profile_flag_and_json_config() {
         "{err}"
     );
 }
+
+#[test]
+fn wsp_allow_routed_experts_requires_wsp_patch_and_cli_rejection() {
+    let bad = r#"{ "models": [ { "alias": "a", "path": "/tmp/a", "wsp_allow_routed_experts": true } ] }"#;
+    let err = parse_router_config_json(bad).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m.contains("\"wsp_allow_routed_experts\" requires \"wsp_patch\"")),
+        "{err:?}"
+    );
+
+    let ok = parse_router_config_json(
+        r#"{ "models": [ { "alias": "a", "path": "/tmp/a", "wsp_patch": "/tmp/edits.json", "wsp_allow_routed_experts": true } ] }"#,
+    )
+    .unwrap();
+    assert!(ok.models[0].wsp_allow_routed_experts);
+
+    let err = check_models_config_cli_flags(["--allow-routed-experts"]).unwrap_err().to_string();
+    assert!(
+        err.contains("--allow-routed-experts (set \"wsp_allow_routed_experts\" in the file, per model or under \"defaults\")"),
+        "{err}"
+    );
+}

@@ -546,7 +546,9 @@ impl WeightEditSession {
         let num_layers = model
             .inkling2
             .as_ref()
-            .map_or(model.layers.len(), |ink| ink.layers.len());
+            .map(|ink| ink.layers.len())
+            .or_else(|| model.gemma4.as_ref().map(|g4| g4.layers.len()))
+            .unwrap_or(model.layers.len());
         self.snapshot();
         let mut applied = 0usize;
         let res: Result<()> = (|| {

@@ -398,6 +398,10 @@ rx_status_t rx_wsp_apply_scale_attention_head(
     size_t head,
     float scale
 );
+rx_status_t rx_wsp_set_allow_routed_experts(
+    rx_wsp_session_handle handle,
+    int32_t allow
+);
 rx_status_t rx_wsp_apply_project_expert_columns(
     rx_wsp_session_handle handle,
     size_t layer,

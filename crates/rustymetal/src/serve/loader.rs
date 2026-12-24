@@ -333,7 +333,12 @@ pub(crate) fn load_model_bundle(
     let skip_mtp = cfg.serve.mtp_draft_k == Some(0) || cfg.draft_path.is_some();
     let (tok, mut model) = load_one(path, cfg.device, cfg.f32_residual, skip_mtp)?;
     if let Some(wp) = cfg.wsp_patch.as_deref() {
-        crate::wsp::apply_wsp_patch_file(&mut model, path, wp)?;
+        crate::wsp::apply_wsp_patch_file_with_routed_experts(
+            &mut model,
+            path,
+            wp,
+            cfg.wsp_allow_routed_experts,
+        )?;
     }
     model.attn_impl = cfg.attn_impl;
     model.matmul_impl = cfg.matmul_impl;

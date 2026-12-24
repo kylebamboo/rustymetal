@@ -164,6 +164,7 @@ standalone merge & export (dense bf16/f16/f32 base directories only):
   --save-merged DIR                Merge W + (B @ A) * scale after training and export standalone HF checkpoint
   --merged-dtype bf16|f16|f32      Convert dense decoder weights during --save-merged (default: keep base dtype)
   --wsp-patch FILE                 Apply a WSP edits.json (v2) or session.json (v1) overlay onto dense safetensors W0 before LoRA (refuses --save-merged)
+  --allow-routed-experts           Opt in to routed MoE expert targets (MoeDown/Gemma4MoeDown) when applying --wsp-patch
   -h, --help                       Print this help and exit
 
 examples:
@@ -255,6 +256,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let (mut train_norms, mut train_lm_head, mut extra_saved) = (false, false, Vec::<String>::new());
     let (mut peft_experts, mut save_merged, mut merged_dtype) = (false, None::<String>, None);
     let mut wsp_patch: Option<String> = None;
+    let mut allow_routed_experts = false;
     let (mut use_ia3, mut ia3_ffn_spec, mut low_mem) = (false, None::<Vec<String>>, false);
     let (mut skip_preflight, mut preflight_only, mut trace_peak_mem) = (false, false, false);
     let (mut grad_checkpoint, mut checkpoint_every) = (false, None::<usize>);
@@ -311,6 +313,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--save-merged" => save_merged = Some(val("a directory")),
             "--merged-dtype" => merged_dtype = Some(parse_merge_dtype(&val("bf16, f16, or f32"))?),
             "--wsp-patch" => wsp_patch = Some(val("a WSP edits.json or session.json path")),
+            "--allow-routed-experts" => allow_routed_experts = true,
             "--steps" => steps_opt = Some(usize::try_from(int(val("a count"))).unwrap_or_else(|_| usage())),
             "--lr" => lr_opt = Some(num(val("a number")) as f32),
             "--lr-schedule" => sched_kind_opt = Some(val("constant, cosine, or linear").parse()?),
@@ -388,6 +391,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         return Err(Error::InvalidArgument("--max-steps-this-run must be >= 1".into()));
     }
     rustymetal::lora::check_ia3_cli_flags(use_ia3, seen_flags.iter().map(String::as_str))?;
+    if allow_routed_experts && wsp_patch.is_none() {
+        return Err(Error::InvalidArgument("--allow-routed-experts requires --wsp-patch".into()));
+    }
     if cfg.dora_skip_normed && !cfg.use_dora {
         return Err(Error::InvalidArgument("--dora-skip-normed requires --dora".into()));
     }
@@ -437,7 +443,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
     if let Some(ref wp) = wsp_patch {
-        rustymetal::wsp::apply_wsp_patch_file(&mut model, path, Path::new(wp))?;
+        rustymetal::wsp::apply_wsp_patch_file_with_routed_experts(
+            &mut model,
+            path,
+            Path::new(wp),
+            allow_routed_experts,
+        )?;
     }
     if save_merged.is_some() {
         if !path.is_dir() {

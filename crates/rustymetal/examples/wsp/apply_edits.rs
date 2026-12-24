@@ -16,9 +16,7 @@ use rustymetal::finetune::export::{
 };
 use rustymetal::finetune::{PatchOpts, save_patched_safetensors_with_metadata};
 use rustymetal::json::{self, Json};
-use rustymetal::wsp::report::{
-    collect_patched_tensors, parse_edits_json_v2, replay_edits_json,
-};
+use rustymetal::wsp::report::{collect_patched_tensors, parse_edits_json_v2};
 use rustymetal::wsp::{
     EditRegionScale, MAX_WSP_JSON_BYTES, Mxfp8FeedbackOpts, ParsedSessionState,
     PatchEditBundleOpts, SESSION_JSON_FORMAT, WeightEditSession,
@@ -43,6 +41,7 @@ pub struct ApplyEditsArgs {
     pub include_mtp: bool,
     pub copy_shards: bool,
     pub dirty_shards_only: bool,
+    pub allow_routed_experts: bool,
     pub low_mem: bool,
     pub device: Device,
 }
@@ -111,6 +110,7 @@ pub fn parse(args: &[String]) -> ApplyEditsArgs {
     let mut include_mtp = true;
     let mut copy_shards = false;
     let mut dirty_shards_only = false;
+    let mut allow_routed_experts = false;
     let mut low_mem = false;
     let mut device = Device::Gpu;
 
@@ -195,6 +195,7 @@ pub fn parse(args: &[String]) -> ApplyEditsArgs {
                 "--no-mtp" => include_mtp = false,
                 "--copy-shards" => copy_shards = true,
                 "--dirty-shards-only" => dirty_shards_only = true,
+                "--allow-routed-experts" => allow_routed_experts = true,
                 "--low-mem" => low_mem = true,
                 "--cpu" => device = Device::Cpu,
                 other => die_usage(&format!("unknown option {other:?}")),
@@ -252,6 +253,7 @@ pub fn parse(args: &[String]) -> ApplyEditsArgs {
         include_mtp,
         copy_shards,
         dirty_shards_only,
+        allow_routed_experts,
         low_mem,
         device,
     }
@@ -282,6 +284,7 @@ fn run_edit_bundle_safetensors_dir(args: &ApplyEditsArgs) -> Result<()> {
         include_mtp: args.include_mtp,
         copy_shards: args.copy_shards,
         dirty_shards_only: args.dirty_shards_only,
+        allow_routed_experts: args.allow_routed_experts,
     };
     let _report = opts.patch_safetensors_dir_with_sidecars(
         &args.model,
@@ -318,6 +321,7 @@ pub fn run(args: &ApplyEditsArgs) -> Result<()> {
         let (mut model, _) = load_wsp_model(&args.model, args.device, false)?;
         detach_mapped_float_wsp_targets(&mut model)?;
         let mut session = WeightEditSession::new(&model)?;
+        session.set_allow_routed_experts(args.allow_routed_experts);
         let _ = session.apply_edit_bundle(&mut model, &bundle, &region_scale, args.include_mtp)?;
         if args.low_mem {
             rustymetal::alloc::clear_cache();
@@ -346,7 +350,12 @@ pub fn run(args: &ApplyEditsArgs) -> Result<()> {
 
     if is_gguf_path(&args.model) {
         let (mut model, _) = load_wsp_model(&args.model, args.device, false)?;
-        let session = replay_edits_json(&mut model, None, &edits_text)?;
+        let session = WeightEditSession::replay_edits_json_with_routed_experts(
+            &mut model,
+            None,
+            &edits_text,
+            args.allow_routed_experts,
+        )?;
         if args.low_mem {
             rustymetal::alloc::clear_cache();
         }
@@ -364,9 +373,18 @@ pub fn run(args: &ApplyEditsArgs) -> Result<()> {
     let _ = check_patched_export_dirs(&args.model, &args.out)?;
     let (mut model, _) = load_wsp_model(&args.model, args.device, false)?;
     let session = if is_session {
-        WeightEditSession::load_state(&mut model, &args.edits)?
+        WeightEditSession::load_state_with_routed_experts(
+            &mut model,
+            &args.edits,
+            args.allow_routed_experts,
+        )?
     } else {
-        replay_edits_json(&mut model, Some(&args.model), &edits_text)?
+        WeightEditSession::replay_edits_json_with_routed_experts(
+            &mut model,
+            Some(&args.model),
+            &edits_text,
+            args.allow_routed_experts,
+        )?
     };
     if args.low_mem {
         rustymetal::alloc::clear_cache();

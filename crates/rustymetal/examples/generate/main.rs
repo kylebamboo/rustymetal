@@ -73,7 +73,12 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         (Tokenizer::from_file(dir.join("tokenizer.json"))?, LlamaModel::load(dir, device)?)
     };
     if let Some(wp) = &parsed.wsp_patch {
-        rustymetal::wsp::apply_wsp_patch_file(&mut model, dir, std::path::Path::new(wp))?;
+        rustymetal::wsp::apply_wsp_patch_file_with_routed_experts(
+            &mut model,
+            dir,
+            std::path::Path::new(wp),
+            parsed.allow_routed_experts,
+        )?;
     }
     if let Some(a) = &parsed.adapter {
         rustymetal::lora::LoraAdapter::load_into(a, &mut model)?;

@@ -123,6 +123,11 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         } else {
             crate::mmproj::validate_image_token_limits(entry.image_tokens.0, entry.image_tokens.1)?;
         }
+        if entry.wsp_allow_routed_experts && entry.wsp_patch.is_none() {
+            return Err(Error::InvalidArgument(format!(
+                "models[{idx}]: \"wsp_allow_routed_experts\" requires \"wsp_patch\""
+            )));
+        }
         if entry.serve.embeddings_only && entry.draft_path.is_some() {
             return Err(Error::InvalidArgument(format!(
                 "models[{idx}]: \"embeddings\" cannot be combined with \"draft_model\""
@@ -196,6 +201,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--presence-penalty" | "--pres-penalty" => "sampling_defaults.presence_penalty",
         "--lora" | "--adapter" | "--lora-scaled" => "lora",
         "--wsp-patch" => "wsp_patch",
+        "--allow-routed-experts" => "wsp_allow_routed_experts",
         _ => return None,
     })
 }
@@ -300,6 +306,9 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_str(obj, "wsp_patch")? {
         entry.wsp_patch = Some(PathBuf::from(v));
+    }
+    if let Some(v) = opt_bool(obj, "wsp_allow_routed_experts")? {
+        entry.wsp_allow_routed_experts = v;
     }
     if let Some(mm) = obj.get("mmproj").filter(|v| !v.is_null()) {
         if let Some(s) = mm.as_str() {

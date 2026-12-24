@@ -13,6 +13,8 @@ pub struct ModelEntryConfig {
     pub draft_path: Option<PathBuf>,
     /// Optional WSP `edits.json` / `session.json` overlay applied in-memory at load (`--wsp-patch`).
     pub wsp_patch: Option<PathBuf>,
+    /// Opt in to routed MoE expert targets (`MoeDown` / `Gemma4MoeDown`) when applying `wsp_patch`.
+    pub wsp_allow_routed_experts: bool,
     /// Multimodal projector GGUF path(s) (`--mmproj`, repeatable for vision + audio).
     pub mmproj: Vec<PathBuf>,
     /// Override non-structural `--mmproj` metadata `(family, tier, task)` tag mismatches.
@@ -49,6 +51,7 @@ impl ModelEntryConfig {
             path,
             draft_path: None,
             wsp_patch: None,
+            wsp_allow_routed_experts: false,
             mmproj: Vec::new(),
             allow_mmproj_mismatch: false,
             image_tokens: (None, None),

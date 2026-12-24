@@ -628,7 +628,7 @@ usage:
   rustymetal wsp edit --model <dir|file.gguf> (--contrastive-spans <jsonl> | --kv-axioms <jsonl> --load-cov <cov>) [options]
   rustymetal wsp build-cov --model <dir> --corpus <txt> --save-cov <path.cov> [--target dense|moe|auto] [--layers <spec>] [--layer-chunk <n>] [--ctx 512] [--max-tokens <n>] [--cpu]
   rustymetal wsp unlearn --model <dir|.gguf> --forget-spans <jsonl> --retain-spans <jsonl> --load-cov <path.cov> (--cov-corpus-sha256 <64-hex> | --retain-corpus <txt> [--cov-ctx 512] [--cov-max-tokens <n>]) [--session-state <p>] [--span-only] [--layer-range <a..b>] [--top-experts <n>] [--audit-layers [<spec>]] [--ple-damp <f>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
-  rustymetal wsp probe-depth --model <dir|.gguf> --spans <jsonl> [--layers <spec>] [--wsp-patch <p>] [--igd-warn 0.5] [--out <p>] [--cpu]
+  rustymetal wsp probe-depth --model <dir|.gguf> --spans <jsonl> [--layers <spec>] [--wsp-patch <p>] [--allow-routed-experts] [--igd-warn 0.5] [--out <p>] [--cpu]
   rustymetal wsp implant --model <dir|.gguf> --axioms <jsonl> --load-cov <path.cov> [--session-state <p>] [--targets routed-experts|moe|dense|auto] [--out <dir>] [--cpu]
   rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json|session_state.json|edit.safetensors> --out <dir|file.gguf> [options]
   rustymetal wsp export --edits <edits.json|session_state.json|edit.safetensors> --model <src-dir|file.gguf> --format <peft|gguf-lora|edit-safetensors> --out <dir|file> [options]
@@ -699,6 +699,7 @@ apply-edits options:
   --no-mtp                     Skip MTP layers (>= num_hidden_layers)
   --copy-shards                Copy untouched shards instead of symlinking/CoW-cloning them
   --dirty-shards-only          Write only modified shards + patch_manifest.json overlay (HF dir only)
+  --allow-routed-experts       Opt in to routed MoE expert targets (MoeDown/Gemma4MoeDown)
   --low-mem                    Cap Metal buffer pool at 256 MiB and flush before streaming export
   --cpu                        Run on CPU reference stream instead of Metal GPU
 

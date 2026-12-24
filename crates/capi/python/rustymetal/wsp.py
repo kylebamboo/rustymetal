@@ -117,6 +117,11 @@ def configure_wsp_signatures(lib: ctypes.CDLL) -> None:
             c_int32,
         ),
         (
+            "rx_wsp_set_allow_routed_experts",
+            [c_uint64, c_int32],
+            c_int32,
+        ),
+        (
             "rx_wsp_apply_project_expert_columns",
             [c_uint64, c_size_t, c_int32, sz_p, c_size_t, f32_p, c_size_t, c_void_p],
             c_int32,
@@ -499,6 +504,11 @@ class WeightEditSession:
             self._lib_fn().rx_wsp_seed_protected_direction(
                 self._handle, lyr, int(target), c_dir, len(vals)
             )
+        )
+
+    def set_allow_routed_experts(self, allow: bool) -> None:
+        self._check(
+            self._lib_fn().rx_wsp_set_allow_routed_experts(self._handle, 1 if allow else 0)
         )
 
     def scale_expert_scalar(self, layer: int, expert: int, scale: float) -> None:
