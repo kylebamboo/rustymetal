@@ -47,33 +47,33 @@ fn write_gguf(md: &[(String, Value)], specs: Vec<TensorSpec>, blobs: &[Vec<u8>])
     out
 }
 
-pub(super) fn exact_logits_bits(m: &LlamaModel, toks: &[u32]) -> Vec<u32> {
+pub(crate) fn exact_logits_bits(m: &LlamaModel, toks: &[u32]) -> Vec<u32> {
     let mut cache = m.new_cache();
     m.forward(toks, &mut cache, false).unwrap().to_bits().unwrap()
 }
 
-pub(super) fn lin_bits(l: &Linear) -> Vec<u32> {
+pub(crate) fn lin_bits(l: &Linear) -> Vec<u32> {
     match l {
         Linear::Dense { w, .. } => w.to_bits().unwrap(),
         _ => panic!("expected Linear::Dense"),
     }
 }
 
-pub(super) fn lin_mapped(l: &Linear) -> bool {
+pub(crate) fn lin_mapped(l: &Linear) -> bool {
     match l {
         Linear::Dense { w, .. } => w.is_mapped_weight(),
         _ => panic!("expected Linear::Dense"),
     }
 }
 
-pub(super) fn ffn_down_bits(f: &FeedForward) -> Vec<u32> {
+pub(crate) fn ffn_down_bits(f: &FeedForward) -> Vec<u32> {
     match f {
         FeedForward::Dense(m) => lin_bits(&m.down),
         FeedForward::Moe(m) => lin_bits(&m.shared.as_ref().unwrap().mlp.down),
     }
 }
 
-pub(super) fn moe_exps_bits(f: &FeedForward) -> Vec<u32> {
+pub(crate) fn moe_exps_bits(f: &FeedForward) -> Vec<u32> {
     match f {
         FeedForward::Moe(m) => match &m.down {
             Experts::Dense { w } => w.to_bits().unwrap(),
@@ -83,7 +83,21 @@ pub(super) fn moe_exps_bits(f: &FeedForward) -> Vec<u32> {
     }
 }
 
-pub(super) fn build_deepseek2_gguf(seed: u64) -> Vec<u8> {
+fn poison_first_blob_row(blobs: &mut [Vec<u8>], d: usize, poison: Option<(usize, f32)>) {
+    if let Some((tok, val)) = poison {
+        let bytes = val.to_le_bytes();
+        let row = &mut blobs[0][tok * d * 4..(tok + 1) * d * 4];
+        for chunk in row.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&bytes);
+        }
+    }
+}
+
+pub(crate) fn build_deepseek2_gguf(seed: u64) -> Vec<u8> {
+    build_deepseek2_gguf_with_poison(seed, None)
+}
+
+pub(crate) fn build_deepseek2_gguf_with_poison(seed: u64, poison_embed: Option<(usize, f32)>) -> Vec<u8> {
     let mut r = Rng::new(seed);
     let (vocab, d, h) = (48usize, 32usize, 4usize);
     let (d_c, d_nope, d_r, d_v, q_rank) = (16usize, 8usize, 8usize, 8usize, 16usize);
@@ -115,6 +129,7 @@ pub(super) fn build_deepseek2_gguf(seed: u64) -> Vec<u8> {
     ];
     let (mut specs, mut blobs) = (Vec::new(), Vec::new());
     push_f32_tensor(&mut specs, &mut blobs, &mut r, "token_embd.weight".into(), &[vocab, d], 0.3, 0.0);
+    poison_first_blob_row(&mut blobs, d, poison_embed);
     push_f32_tensor(&mut specs, &mut blobs, &mut r, "output_norm.weight".into(), &[d], 0.1, 1.0);
     push_f32_tensor(&mut specs, &mut blobs, &mut r, "output.weight".into(), &[vocab, d], 0.2, 0.0);
     for (i, use_moe) in [(0usize, false), (1, true), (2, true)] {
@@ -150,7 +165,7 @@ pub(super) fn build_deepseek2_gguf(seed: u64) -> Vec<u8> {
     write_gguf(&md, specs, &blobs)
 }
 
-pub(super) fn build_glm5next_gguf(seed: u64, kda_out_name: &str) -> Vec<u8> {
+pub(crate) fn build_glm5next_gguf(seed: u64, kda_out_name: &str) -> Vec<u8> {
     let mut r = Rng::new(seed);
     let (vocab, d, h) = (48usize, 32usize, 4usize);
     let (d_c, d_nope, d_r, d_v, q_rank) = (16usize, 8usize, 8usize, 8usize, 16usize);
@@ -252,7 +267,11 @@ pub(super) fn build_glm5next_gguf(seed: u64, kda_out_name: &str) -> Vec<u8> {
     write_gguf(&md, specs, &blobs)
 }
 
-pub(super) fn build_kimi_linear_gguf(seed: u64) -> Vec<u8> {
+pub(crate) fn build_kimi_linear_gguf(seed: u64) -> Vec<u8> {
+    build_kimi_linear_gguf_with_poison(seed, None)
+}
+
+pub(crate) fn build_kimi_linear_gguf_with_poison(seed: u64, poison_embed: Option<(usize, f32)>) -> Vec<u8> {
     let mut r = Rng::new(seed);
     let (vocab, d, h) = (48usize, 32usize, 4usize);
     let (d_c, d_nope, d_r, d_v) = (16usize, 8usize, 8usize, 8usize);
@@ -283,6 +302,7 @@ pub(super) fn build_kimi_linear_gguf(seed: u64) -> Vec<u8> {
     ];
     let (mut specs, mut blobs) = (Vec::new(), Vec::new());
     push_f32_tensor(&mut specs, &mut blobs, &mut r, "token_embd.weight".into(), &[vocab, d], 0.3, 0.0);
+    poison_first_blob_row(&mut blobs, d, poison_embed);
     push_f32_tensor(&mut specs, &mut blobs, &mut r, "output_norm.weight".into(), &[d], 0.1, 1.0);
     push_f32_tensor(&mut specs, &mut blobs, &mut r, "output.weight".into(), &[vocab, d], 0.2, 0.0);
     let w_kda = h * dk;
@@ -323,7 +343,7 @@ pub(super) fn build_kimi_linear_gguf(seed: u64) -> Vec<u8> {
     write_gguf(&md, specs, &blobs)
 }
 
-pub(super) fn write_stub_safetensors_dir(dir: &Path, tensors: &[(&str, &Array)]) {
+pub(crate) fn write_stub_safetensors_dir(dir: &Path, tensors: &[(&str, &Array)]) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("config.json"), r#"{"model_type":"deepseek_v3"}"#).unwrap();
     safetensors::save(dir.join("model.safetensors"), tensors, &[("format", "pt")]).unwrap();

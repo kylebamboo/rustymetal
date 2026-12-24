@@ -396,9 +396,16 @@ where
                 if !matches!(g5.layers.get(l).map(|b| &b.mixer), Some(crate::glm5::model::Glm5Mixer::Kda(_))) {
                     return Err(Error::Unsupported(format!("save_patched_gguf_cow: layer {l} is not a KDA layer")));
                 }
+                let arch = gguf.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
                 let n = if g5.config.mla_nope {
+                    if arch != "kimi-linear" {
+                        return Err(Error::Unsupported(format!("save_patched_gguf_cow: expected general.architecture \"kimi-linear\", got {arch:?}")));
+                    }
                     format!("blk.{l}.attn_output.weight")
                 } else {
+                    if !matches!(arch, "glm5next" | "glm5-next" | "glm_moe_dsa" | "glm_loop") {
+                        return Err(Error::Unsupported(format!("save_patched_gguf_cow: expected GLM-5 general.architecture, got {arch:?}")));
+                    }
                     let kda_n = format!("blk.{l}.kda_out.weight");
                     if gguf.info(&kda_n).is_some() { kda_n } else { format!("blk.{l}.ssm_out.weight") }
                 };

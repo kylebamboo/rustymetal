@@ -119,6 +119,9 @@ pub fn locate_attention_heads_differential(
     top_k: usize,
 ) -> Result<Vec<HeadScore>> {
     check_wsp_supported(model)?;
+    if super::ops::has_glm5_mhc(model) {
+        return Err(Error::Unsupported(super::ops::GLM5_MHC_DIRECTIONAL_ERR.into()));
+    }
     if neg_tap.layer != layer || pos_tap.layer != layer {
         return Err(Error::InvalidArgument(format!(
             "locate_attention_heads_differential: tap layers ({}, {}) != requested layer {layer}",
