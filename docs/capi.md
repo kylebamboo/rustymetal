@@ -211,10 +211,12 @@ second session or concurrent LoRA load/detach. Forward calls enforce the budget 
 `rx_wsp_snapshot` frames and retains edits applied outside a snapshot.
 
 The model-slot KV-cache epoch advances after a successful apply, a successful rollback that
-pops a frame, and on session free. The Rust edit session can mark weight provenance as dirty
-on a possibly partial apply or rollback failure. The C ABI apply and rollback wrappers return
-that error before advancing the model-slot KV-cache epoch. `rx_model_forward` checks the
-model-slot epoch when validating a KV handle.
+pops a frame, on session free, and whenever a failed apply, rollback, or state-load replay
+leaves a dirty weight write (`LlamaModel::wsp_edit_epoch()` advances). On a dirty apply or
+rollback failure, the C ABI syncs `wsp_dirty` from `LlamaModel::wsp_mutated()` and advances
+the model-slot KV-cache epoch before returning the error, so pre-existing `KvCache` handles
+are rejected as stale by `rx_model_forward`; clean pre-write validation errors leave the
+epoch and `wsp_dirty` unchanged.
 
 `rx_wsp_seed_protected_direction(handle, layer, target_kind, dir_f64, dir_len)` seeds a layer-level
 protected FFN control direction (`dir_len == hidden_size`, finite non-zero `double`s; `target_kind`

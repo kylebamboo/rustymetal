@@ -333,6 +333,8 @@ thread_local! {
     static WRITE_SLICE_TEST_FAIL_CHUNK: Cell<Option<usize>> = const { Cell::new(None) };
     static WRITE_SLICE_TEST_FAIL_AFTER_SUBMIT_CHUNK: Cell<Option<usize>> = const { Cell::new(None) };
     static WRITE_SLICE_TEST_FAIL_RESTORE: Cell<bool> = const { Cell::new(false) };
+    static WRITE_COLUMNS_TEST_FAIL_AFTER_SUBMIT: Cell<usize> = const { Cell::new(0) };
+    static WRITE_SCALARS_TEST_FAIL_AFTER_SUBMIT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Thread-local fault-injection test hook for `write_slice_inplace` multi-chunk error recovery.
@@ -360,6 +362,25 @@ pub fn set_write_slice_post_submit_fail_for_test(
     WRITE_SLICE_TEST_FAIL_CHUNK.with(|c| c.set(None));
     WRITE_SLICE_TEST_FAIL_AFTER_SUBMIT_CHUNK.with(|c| c.set(fail_after_submit_chunk_idx));
     WRITE_SLICE_TEST_FAIL_RESTORE.with(|c| c.set(fail_restore));
+}
+
+fn take_test_fail(cell: &'static std::thread::LocalKey<Cell<usize>>) -> bool {
+    cell.with(|c| {
+        let n = c.get();
+        if n > 0 { c.set(n - 1); true } else { false }
+    })
+}
+
+/// Thread-local hook injecting `fail_count` post-submit errors in `write_columns_inplace_checked`.
+#[doc(hidden)]
+pub fn set_write_columns_post_submit_fail_for_test(fail_count: usize) {
+    WRITE_COLUMNS_TEST_FAIL_AFTER_SUBMIT.with(|c| c.set(fail_count));
+}
+
+/// Thread-local hook injecting `fail_count` post-submit errors in `write_scalars_f32_inplace_checked`.
+#[doc(hidden)]
+pub fn set_write_scalars_post_submit_fail_for_test(fail_count: usize) {
+    WRITE_SCALARS_TEST_FAIL_AFTER_SUBMIT.with(|c| c.set(fail_count));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -628,7 +649,12 @@ pub(crate) fn write_columns_inplace_checked(
             enc.dispatch_threads(MTLSize::x(rows), MTLSize::x(THREADGROUP));
         }
         enc.end_encoding();
-        cb.commit_and_wait().map_err(|e| (e, true))
+        let res = cb.commit_and_wait().map_err(|e| (e, true));
+        if take_test_fail(&WRITE_COLUMNS_TEST_FAIL_AFTER_SUBMIT) {
+            res?;
+            return Err((Error::Internal("write_columns_inplace: injected post-submit failure".into()), true));
+        }
+        res
     })
 }
 
@@ -695,7 +721,12 @@ pub(crate) fn write_scalars_f32_inplace_checked(
             enc.dispatch_threads(MTLSize::x(1), MTLSize::x(1));
         }
         enc.end_encoding();
-        cb.commit_and_wait().map_err(|e| (e, true))
+        let res = cb.commit_and_wait().map_err(|e| (e, true));
+        if take_test_fail(&WRITE_SCALARS_TEST_FAIL_AFTER_SUBMIT) {
+            res?;
+            return Err((Error::Internal("write_scalars_f32_inplace: injected post-submit failure".into()), true));
+        }
+        res
     })
 }
 
