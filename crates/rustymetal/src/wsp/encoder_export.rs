@@ -9,7 +9,9 @@ use super::super::gguf_export::CowGgufExportSummary;
 use super::super::ops::TargetKey;
 use crate::alloc::Storage;
 use crate::gguf::Gguf;
-use crate::nn::{EncoderWspArch, EncoderWspModel};
+use crate::nn::encoder_wsp::feed_gguf_provenance;
+use crate::nn::{EncoderWspArch, EncoderWspModel, EncoderWspTargetKind};
+use crate::sha256::Sha256;
 use crate::{Device, Dtype, Error, Result};
 use kernels::metal::sys::{ERRNO_ENOSYS, ERRNO_ENOTSUP, O_NOFOLLOW};
 use std::collections::{BTreeSet, HashSet};
@@ -217,6 +219,18 @@ fn collect_encoder_spans<M: EncoderWspModel>(
         )));
     }
     check_encoder_gguf_arch(model, &gguf)?;
+    let expected_prov = model.wsp_gguf_provenance().ok_or_else(|| {
+        Error::InvalidArgument(
+            "save_patched_encoder_gguf_cow: model was not loaded from a GGUF checkpoint (missing GGUF provenance)".into(),
+        )
+    })?;
+    let mut prov_hasher = Sha256::new();
+    feed_gguf_provenance(&gguf, |b| prov_hasher.update(b));
+    if prov_hasher.finalize() != expected_prov {
+        return Err(Error::InvalidArgument(
+            "save_patched_encoder_gguf_cow: base_gguf header provenance does not match the loaded encoder checkpoint".into(),
+        ));
+    }
     let data_start = gguf.header().data_start;
     let touched: BTreeSet<TargetKey> = session.applied_edits().iter().map(|e| e.target).collect();
     let mut spans = Vec::with_capacity(touched.len());
@@ -224,10 +238,24 @@ fn collect_encoder_spans<M: EncoderWspModel>(
 
     for key in touched {
         let name = encoder_gguf_tensor_name(model.wsp_arch(), key)?;
+        let kind = match key {
+            TargetKey::AttnOut(_) => EncoderWspTargetKind::AttnOut,
+            TargetKey::DenseMlp(_) => EncoderWspTargetKind::DenseMlp,
+            _ => return Err(Error::Unsupported(format!("save_patched_encoder_gguf_cow: unsupported target {key:?}"))),
+        };
         let (w, _rows, _in_f, src_dt) = resolve_encoder_target_by_key(model, key)?;
         let t = gguf.info(&name).ok_or_else(|| {
             Error::Format(format!("save_patched_encoder_gguf_cow: tensor {name:?} not found in GGUF"))
         })?;
+        let expected_ty_id = model.wsp_target_gguf_type_id(key.layer(), kind).ok_or_else(|| {
+            Error::InvalidArgument(format!("save_patched_encoder_gguf_cow: missing recorded GGUF type for {name:?}"))
+        })?;
+        if t.ty.id() != expected_ty_id {
+            return Err(Error::InvalidArgument(format!(
+                "save_patched_encoder_gguf_cow: GGUF tensor {name:?} type id {} != loaded checkpoint type id {expected_ty_id}",
+                t.ty.id()
+            )));
+        }
         let dt = w.dtype();
         let disk_dt = t.ty.dtype().ok_or_else(|| {
             Error::Unsupported(format!(

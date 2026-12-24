@@ -21,9 +21,10 @@ use super::session::{AppliedEdit, DEFAULT_COLLINEARITY_FLOOR};
 use crate::nn::{EncoderWspArch, EncoderWspModel, EncoderWspTargetKind, Linear};
 use crate::{Array, Error, Result};
 use encoder_ops::{
-    EncoderFingerprint, bert_refusal_err, check_encoder_exclusivity, count_encoder_params,
-    encoder_effective_dir_f64, has_any_float_encoder_target, patch_saved_cols_into_slice,
-    resolve_encoder_target, resolve_encoder_target_by_key,
+    EncoderFingerprint, GEMMA_ADD_RANK1_ERR, GEMMA_PROJECT_ERR, bert_refusal_err,
+    check_encoder_exclusivity, count_encoder_params, encoder_effective_dir_f64,
+    has_any_float_encoder_target, patch_saved_cols_into_slice, resolve_encoder_target,
+    resolve_encoder_target_by_key,
 };
 use std::collections::{BTreeMap, HashSet};
 
@@ -88,9 +89,7 @@ pub fn detach_mapped_float_encoder_targets<M: EncoderWspModel>(model: &mut M) ->
     crate::eval(&refs)?;
     let count = staged.len();
     for (l, kind, cp) in staged {
-        if let Some(w) = model.wsp_target_weight_mut(l, kind) {
-            *w = cp;
-        }
+        if let Some(w) = model.wsp_target_weight_mut(l, kind) { *w = cp; }
     }
     Ok(count)
 }
@@ -219,12 +218,8 @@ impl EncoderEditSession {
                 }
             }
         }
-        if let Err((e, _)) = write_res {
-            return Err(e);
-        }
-        for &(col, _) in &new_cols {
-            self.record_unique(key, col, rows as u64);
-        }
+        if let Err((e, _)) = write_res { return Err(e); }
+        for &(col, _) in &new_cols { self.record_unique(key, col, rows as u64); }
         Ok(())
     }
 
@@ -320,9 +315,8 @@ impl EncoderEditSession {
         let is_gemma = model.wsp_arch() == EncoderWspArch::Gemma;
         match op {
             EditOp::ProjectColumns { layer, target, cols, dir_f32, alpha, norm_preserving } => {
-                if !alpha.is_finite() {
-                    return Err(Error::InvalidArgument(format!("alpha must be finite, got {alpha}")));
-                }
+                if is_gemma { return Err(Error::Unsupported(GEMMA_PROJECT_ERR.into())); }
+                if !alpha.is_finite() { return Err(Error::InvalidArgument(format!("alpha must be finite, got {alpha}"))); }
                 let (w, rows, in_f, key, _) = resolve_encoder_target(model, *layer, *target)?;
                 validate_cols(cols, in_f)?;
                 let d_res: Vec<f64> = dir_f32.iter().map(|&x| f64::from(x)).collect();
@@ -335,9 +329,7 @@ impl EncoderEditSession {
                 )?;
             }
             EditOp::ScaleColumns { layer, target, cols, scale } => {
-                if !scale.is_finite() {
-                    return Err(Error::InvalidArgument(format!("scale must be finite, got {scale}")));
-                }
+                if !scale.is_finite() { return Err(Error::InvalidArgument(format!("scale must be finite, got {scale}"))); }
                 let (w, rows, in_f, key, _) = resolve_encoder_target(model, *layer, *target)?;
                 validate_cols(cols, in_f)?;
                 if is_gemma && cols.len() == in_f && *scale > 0.0 && *scale != 1.0 {
@@ -351,13 +343,9 @@ impl EncoderEditSession {
                 )?;
             }
             EditOp::ScaleAttentionHead { layer, head, scale } => {
-                if !scale.is_finite() {
-                    return Err(Error::InvalidArgument(format!("scale must be finite, got {scale}")));
-                }
+                if !scale.is_finite() { return Err(Error::InvalidArgument(format!("scale must be finite, got {scale}"))); }
                 let num_heads = model.wsp_num_heads();
-                if *head >= num_heads {
-                    return Err(Error::InvalidArgument(format!("head {head} out of range for num_heads = {num_heads}")));
-                }
+                if *head >= num_heads { return Err(Error::InvalidArgument(format!("head {head} out of range for num_heads = {num_heads}"))); }
                 let hd = model.wsp_head_dim();
                 let cols: Vec<usize> = (*head * hd..(*head + 1) * hd).collect();
                 let (w, rows, in_f, key, _) = resolve_encoder_target(model, *layer, ColumnTarget::AttnOut)?;
@@ -373,19 +361,14 @@ impl EncoderEditSession {
                 )?;
             }
             EditOp::AddRank1 { layer, target, cols, u_f32, v_f32, alpha } => {
-                if !alpha.is_finite() {
-                    return Err(Error::InvalidArgument(format!("alpha must be finite, got {alpha}")));
-                }
-                if v_f32.len() != cols.len() {
-                    return Err(Error::InvalidArgument(format!("AddRank1 v_f32 len {} != cols len {}", v_f32.len(), cols.len())));
-                }
+                if is_gemma { return Err(Error::Unsupported(GEMMA_ADD_RANK1_ERR.into())); }
+                if !alpha.is_finite() { return Err(Error::InvalidArgument(format!("alpha must be finite, got {alpha}"))); }
+                if v_f32.len() != cols.len() { return Err(Error::InvalidArgument(format!("AddRank1 v_f32 len {} != cols len {}", v_f32.len(), cols.len()))); }
                 if u_f32.iter().any(|x| !x.is_finite()) || v_f32.iter().any(|x| !x.is_finite()) {
                     return Err(Error::InvalidArgument("AddRank1 u_f32 and v_f32 must be finite".into()));
                 }
                 let (w, rows, in_f, key, _) = resolve_encoder_target(model, *layer, *target)?;
-                if u_f32.len() != rows {
-                    return Err(Error::InvalidArgument(format!("AddRank1 u_f32 len {} != rows {rows}", u_f32.len())));
-                }
+                if u_f32.len() != rows { return Err(Error::InvalidArgument(format!("AddRank1 u_f32 len {} != rows {rows}", u_f32.len()))); }
                 validate_cols(cols, in_f)?;
                 self.apply_col_transform(
                     model, w, key, rows, in_f, cols, "add_rank1", *alpha,
@@ -395,9 +378,7 @@ impl EncoderEditSession {
             EditOp::AddLowRank { layer, target, cols, rank, u_f64, v_f64 } => {
                 self.apply_add_low_rank(model, *layer, *target, cols.as_deref(), *rank, u_f64, v_f64)?;
             }
-            other => {
-                return Err(Error::Unsupported(format!("wsp-encoder: EditOp {other:?} is not supported on encoder models")));
-            }
+            other => return Err(Error::Unsupported(format!("wsp-encoder: EditOp {other:?} is not supported on encoder models"))),
         }
         self.applied_ops.push(op.clone());
         Ok(())

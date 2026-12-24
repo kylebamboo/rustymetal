@@ -10,7 +10,7 @@ use crate::bert::{
 use crate::gguf::{Gguf, SUPPORTED_QUANT, Value};
 use crate::json::{self, Json};
 pub(crate) use crate::nn::{EncoderWspArch, EncoderWspModel, EncoderWspTargetKind, Linear};
-use crate::nn::encoder_wsp::{push_linear_arrays, push_proj_arrays};
+use crate::nn::encoder_wsp::{feed_gguf_provenance, push_linear_arrays, push_proj_arrays};
 use crate::nn::{Embedding, Projections, Quantization, Weights};
 use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, GgufFormat, GgufWeight, MatmulImpl, Result};
 use std::collections::HashMap;
@@ -63,6 +63,8 @@ pub struct GemmaEncoderModel {
     pub output_norm: Array,
     pub dense_head: Vec<Linear>,
     pub encoder_prefix: String,
+    pub gguf_provenance: Option<[u8; 32]>,
+    pub gguf_target_types: HashMap<(usize, bool), u32>,
     pub device: Device,
     pub matmul_impl: MatmulImpl,
     pub exec_mode: ExecMode,
@@ -213,6 +215,7 @@ impl GemmaEncoderModel {
         };
         let mut arrays: HashMap<String, Array> = HashMap::new();
         let mut quantised: HashMap<String, GgufWeight> = HashMap::new();
+        let mut gguf_target_types: HashMap<(usize, bool), u32> = HashMap::new();
         for t in g.tensors() {
             let Some(hf) = gguf_gemma_embed_name(&t.name, num_layers) else {
                 return Err(Error::Unsupported(format!(
@@ -220,6 +223,13 @@ impl GemmaEncoderModel {
                     t.name
                 )));
             };
+            if let Some(rest) = t.name.strip_prefix("blk.")
+                && let Some((ls, part)) = rest.split_once('.')
+                && let Ok(li) = ls.parse::<usize>()
+            {
+                if part == "attn_output.weight" { gguf_target_types.insert((li, false), t.ty.id()); }
+                if part == "ffn_down.weight" { gguf_target_types.insert((li, true), t.ty.id()); }
+            }
             if t.ty.dtype().is_none() {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!(
@@ -268,7 +278,12 @@ impl GemmaEncoderModel {
             normalize_by_default: true,
             quantization: None,
         };
-        Self::from_weights(config, &Weights::from_parts(arrays, quantised), g.device(), false)
+        let mut model = Self::from_weights(config, &Weights::from_parts(arrays, quantised), g.device(), false)?;
+        let mut h = crate::sha256::Sha256::new();
+        feed_gguf_provenance(g, |b| h.update(b));
+        model.gguf_provenance = Some(h.finalize());
+        model.gguf_target_types = gguf_target_types;
+        Ok(model)
     }
 
     fn from_weights(
@@ -331,6 +346,8 @@ impl GemmaEncoderModel {
             output_norm,
             dense_head,
             encoder_prefix: p.to_string(),
+            gguf_provenance: None,
+            gguf_target_types: HashMap::new(),
             device,
             matmul_impl: MatmulImpl::Exact,
             exec_mode: ExecMode::Exact,
@@ -651,6 +668,12 @@ impl EncoderWspModel for GemmaEncoderModel {
 
     fn wsp_probe_layer_exact(&self, tokens: &[u32], layer: usize) -> Result<(Array, Array, Array, Array)> {
         self.probe_layer_exact(tokens, layer)
+    }
+
+    fn wsp_gguf_provenance(&self) -> Option<[u8; 32]> { self.gguf_provenance }
+
+    fn wsp_target_gguf_type_id(&self, layer: usize, kind: EncoderWspTargetKind) -> Option<u32> {
+        self.gguf_target_types.get(&(layer, kind == EncoderWspTargetKind::DenseMlp)).copied()
     }
 }
 

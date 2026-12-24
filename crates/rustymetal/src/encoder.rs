@@ -432,4 +432,20 @@ impl EncoderWspModel for EncoderModel {
             EncoderModel::T5(m) => m.wsp_probe_layer_exact(tokens, layer),
         }
     }
+
+    fn wsp_gguf_provenance(&self) -> Option<[u8; 32]> {
+        match self {
+            EncoderModel::Bert(_) => None,
+            EncoderModel::Gemma(m) => m.wsp_gguf_provenance(),
+            EncoderModel::T5(m) => m.wsp_gguf_provenance(),
+        }
+    }
+
+    fn wsp_target_gguf_type_id(&self, layer: usize, kind: EncoderWspTargetKind) -> Option<u32> {
+        match self {
+            EncoderModel::Bert(_) => None,
+            EncoderModel::Gemma(m) => m.wsp_target_gguf_type_id(layer, kind),
+            EncoderModel::T5(m) => m.wsp_target_gguf_type_id(layer, kind),
+        }
+    }
 }
