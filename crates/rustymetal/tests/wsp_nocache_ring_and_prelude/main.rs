@@ -10,6 +10,7 @@
 
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;
+mod discover_streaming;
 mod round1_fixes;
 
 use kernels::metal::HOSTMEM_MAPPED_LIVE;

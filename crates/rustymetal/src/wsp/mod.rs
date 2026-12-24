@@ -9,6 +9,10 @@ pub mod atomic_io;
 pub mod cov;
 pub mod cov_build;
 mod detach;
+pub mod discover;
+pub mod discover_format;
+mod discover_pass;
+mod discover_svd;
 pub mod edit_bundle;
 pub mod gguf_export;
 pub mod guards;
@@ -50,6 +54,12 @@ pub use edit_bundle::{
     save_edit_bundle_safetensors_with_dtype,
 };
 pub use identity::{W0Identity, WSP_EXPORT_METADATA_KEY};
+pub use discover::{DISCOVER_MOE_CHUNK_TOKENS, DiscoverOpts, DiscoverReport, run_streaming_discover_dir};
+pub use discover_format::{
+    DEFAULT_DISCOVER_MAX_RANK, DEFAULT_DISCOVER_RANK, DiscoverRegion, LOWRANK_EDIT_FORMAT_VERSION,
+    LowRankEditMetadata, LowRankEditTarget, LowRankEditV1, MAX_DISCOVER_ACCUM_BYTES,
+    load_lowrank_edit_v1, save_lowrank_edit_v1_atomic,
+};
 pub use prelude::{
     PRELUDE_EXEC_MODE, PRELUDE_FORMAT_VERSION, PreludeBundle, PreludeMetadata, PreludeModelSpec,
     load_prelude, parse_prelude_metadata, save_prelude_atomic,

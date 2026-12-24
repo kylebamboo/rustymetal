@@ -43,6 +43,8 @@ mod steer_poc;
 mod wsp;
 #[path = "../../examples/wsp_cache_prelude.rs"]
 mod wsp_cache_prelude;
+#[path = "../../examples/wsp_discover.rs"]
+mod wsp_discover;
 
 use rustymetal::Result;
 
@@ -115,6 +117,10 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         "wsp" => match rest.first().map(String::as_str) {
             Some("cache-prelude" | "cache_prelude") => {
                 wsp_cache_prelude::run_cli(rest[1..].to_vec());
+                Ok(())
+            }
+            Some("discover") => {
+                wsp_discover::run_cli(rest[1..].to_vec());
                 Ok(())
             }
             _ => wsp::run_cli(rest),
