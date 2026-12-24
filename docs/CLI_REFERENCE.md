@@ -10,13 +10,23 @@ Complete flag tables, examples, and Rust API snippets for every `rustymetal` sub
 
 ```sh
 rustymetal generate [FLAGS] [--] <model-dir-or.gguf> <prompt> [max-tokens]
+rustymetal generate --model PATH [FLAGS] [--] <prompt> [max-tokens]
 ```
 
-*(Valued flags accept `--flag VALUE` or `--flag=VALUE`. Pass `--` before `<model-dir-or.gguf>` if an argument starts with `-`.)*
+Supply the model once, either as the first positional argument or with `-m PATH`,
+`--model PATH`, `-m=PATH`, or `--model=PATH`. With a model flag, the positional
+arguments are the prompt and an optional non-negative integer token limit.
+Repeating the model flag, leaving its path empty, or passing extra positional
+arguments exits with status `2`.
+
+Unknown short and long flags before `--` also exit with status `2`. Put `--`
+before a positional model path or prompt that starts with `-` to pass it literally.
+A bare `-` is positional even before `--`. Valued long flags accept
+`--flag VALUE` and `--flag=VALUE`.
 
 | Parameter | Default | Accepted Values | Rust API Equivalent | Guidance |
 |---|---|---|---|---|
-| `<model-dir-or.gguf>` | *(required)* | Safetensors dir or `.gguf` (`*-00001-of-0000N.gguf`) | `LlamaModel::load` / `Gguf::open` | `.gguf` (`Q4_K_M`/`Q5_K_M`/`Q6_K`) or MLX 4-bit for lowest RAM & highest `tok/s`; `bf16` dir for HF parity or `lora-merge`. |
+| `<model-dir-or.gguf>` or `-m` / `--model PATH` | *(required)* | Safetensors dir or `.gguf` (`*-00001-of-0000N.gguf`) | `LlamaModel::load` / `Gguf::open` | `.gguf` (`Q4_K_M`/`Q5_K_M`/`Q6_K`) or MLX 4-bit for lowest RAM & highest `tok/s`; `bf16` dir for HF parity or `lora-merge`. |
 | `<prompt>` | *(required)* | UTF-8 string | `Tokenizer::encode` | Wrapped in the model's chat template unless `--raw`: the embedded GGUF / HF Jinja `chat_template`, else a preset detected from special tokens (see `--chat-template`), else a built-in ChatML, DeepSeek-R1, Llama 3, Llama 4, Muse, Inkling 2 or Gemma 4 wrapper. |
 | `[max-tokens]` | `64` | `usize >= 0` | `max_new` in `generate_*` | Max new tokens; validates weights + peak KV for `prompt_len + max_tokens` against 90% of the Metal recommended working set (or of physical RAM, if smaller) upfront. |
 | `--temperature`, `--temp` | `0.0` | Finite `f32 >= 0.0` | `SamplerChainParams.temperature` | `0.0` = greedy argmax; `0.6` for thinking models (R1/Qwen3), `0.7` for chat, `0.8–1.0` for creative writing. |
@@ -604,7 +614,10 @@ rustymetal down [--timeout-ms <MS>] [--json]  # alias for `daemon stop`
 ```
 
 - **Secret hygiene (`RUSTYMETAL_API_KEY`):** `daemon` resolves the key as CLI `--api-key`, then `RUSTYMETAL_API_KEY`, then `config.json` (empty env is ignored). The child `serve` receives it only as `RUSTYMETAL_API_KEY`; when no key is set, that variable is removed from the child. It is never placed on argv, never written to `serve.json` (which records only `api_key_set: bool`), and never written to `serve.log`. `rustymetal serve` itself uses `--api-key` when present, otherwise a non-empty `RUSTYMETAL_API_KEY`, and does not read `config.json`. With `--models-config`, a resolved key replaces the file's `api_key`.
-- **Passthrough refusals:** Arguments after `--` are forwarded to `serve`, except bind and key flags, which exit `2` before any process is signaled. `--api-key` and `--api-key=...` print `daemon: REFUSED: do not pass --api-key after '--' (kept off argv)`. `--host`, `--host=...`, `-p`, `--port`, and `--port=...` print `daemon: REFUSED: pass '<arg>' before '--' so bind policy and state stay enforced`.
+- **Passthrough refusals.** For `daemon start`, `up`, and `daemon restart`, put the model and managed options before `--`. Use a positional model or `-m PATH` / `--model PATH`, and use `--host HOST`, `-p PORT` / `--port PORT`, `--alias NAME`, `-c N` / `--ctx-size N`, and `-np N` / `--slots N`. Pass additional serving options after `--`, for example `-- --attn flash --kv-quant=q8`. The following flags after `--` cause exit status `2` before the daemon spawns or signals a process. The check applies to both `FLAG VALUE` and `FLAG=VALUE`.
+  - `--host`, `-p`, `--port`, `--alias`, `--ctx-size`, `-c`, `--slots`, `-np`, `--parallel`, `-m`, and `--model` print `daemon: REFUSED: pass '<arg>' before '--' so bind policy and state stay enforced`. For parallelism, use `--slots` or `-np` before `--`.
+  - `--api-key` prints `daemon: REFUSED: do not pass --api-key after '--' (kept off argv)`.
+  - `--models-config` prints `daemon: REFUSED: --models-config is not supported in single-model daemon mode`. Run `rustymetal serve --models-config FILE` directly for multi-model serving.
 - **Loopback bind guard:** Managed `serve` always starts with `--metrics`. Defaults are `127.0.0.1` and port `8080` (`-p` / `--port` must be `> 0`; `-c` / `--ctx-size` must be `>= 2`). A non-loopback host without an API key is refused with exit `2` (`daemon: REFUSED: non-loopback bind '<HOST>' without api_key (pass --allow-unauthenticated-bind to override)`). Loopback is `localhost` (any case), `::1`, or any address `IpAddr::is_loopback` accepts, including `127.0.0.0/8`.
 - **Restart validates before stop:** `daemon restart` resolves the model, bind policy, and `--` passthrough before it signals the running process. `--dry-run` prints that plan (`daemon start (dry-run): http://<host>:<port> model=<path> api_key_set=<bool> args=<argv>`, or JSON `dry_run`, `host`, `port`, `model`, `api_key_set`, `state_dir`, `args`) and does not stop or spawn. A usage error or bind/passthrough refusal exits `2`. Without `--dry-run`, a missing model exits `1` with `no model specified (pass <model> or run rustymetal models use)` or `model '<id>' not found in <dir>`. Those exits leave the live process and `serve.pid` / `serve.json` untouched. `--dry-run` keeps an unresolved name as the model string and also does not stop. A path that exists on disk is accepted even when it is not in the models directory. A plan that passes stops with the default timeout of `5000` ms (`restart` has no `--timeout-ms`) and then starts. `start` while a verified daemon is already running exits `1` (`already running (pid <PID> on <HOST>:<PORT>)`). If the new pid cannot be recorded (`pid_rusage` failure, or the `serve.json` / `serve.pid` write), the child is killed and the command exits `1`.
 - **PID-reuse safety:** `start`, `status`, `stop`, and `restart` require `pid > 1`, a non-zero saved `start_abstime`, `metal::host::pid_rusage(pid).start_abstime == saved`, and `proc_name_for_pid(pid) == Some("rustymetal")`. A mismatch clears `serve.pid` and `serve.json` and prints `daemon: note: stale serve.pid (<PID>) start_abstime mismatch; cleared state` on stderr. No signal is sent unless `metal::host::signal_term_verified` confirms that identity. `EPERM` from `pid_rusage` does not clear state and does not signal (`daemon: cannot verify pid <PID> (EPERM); not signaling`, exit `1`). `stop` `--timeout-ms` defaults to `5000` and must be `>= 50`; a timeout exits `1` with `daemon: timed out waiting for pid <PID> to exit`. `logs` prints the last `-n` / `--lines` lines of `serve.log` (default `50`, must be `> 0`). `up` is `daemon start` and `down` is `daemon stop`, both as top-level commands and as `daemon` subcommands. Short flags on start: `-m` / `--model`, `-p` / `--port`, `-c` / `--ctx-size`, `-np` / `--slots`.
@@ -672,7 +685,8 @@ profile entry. See the [measurement and output rules](SERVE_TUNING.md#generating
 | `--out PATH` | [default cache path](SERVE_TUNING.md#tier-t1-tune-profile) | Destination for the schema-v1 profile. |
 | `--ledger PATH` | sibling `ledger.jsonl` | Destination for candidate decisions. |
 | `--allow-battery` | off | Permit reported battery power. Thermal and power changes still invalidate measurements. |
-| `--no-tune-profile`, `--exact`, `--t2`, `--cpu` | off | Reset to static T1 thresholds and exit silently before model resolution or tuning. |
+| `--no-tune-profile` | off | Reset the active thresholds to the static T1 defaults and print `tune: ignoring existing tune_profile.json; seeding from static T1 defaults` on stderr. Continue with the requested dry run or live tune. A successful live run still writes the profile and ledger. |
+| `--exact`, `--t2`, `--cpu` | off | Exit with status `2` before resolving the model, including with `--dry-run` or `--no-tune-profile`. Stderr reports `tune: cannot tune under --exact, --t2, or --cpu (Tier T2 schedule is fixed)`. |
 | `--dry-run` | off | Read model headers and print architecture, chip, OS, build SHA prefix, candidate count, and profile path. Skips live evaluation, output validation, and writes. |
 | `--json` | off | Print the saved profile entry JSON on a successful live run. Dry runs print the text summary. |
 | `-h`, `--help` | off | Print command help and exit. |
