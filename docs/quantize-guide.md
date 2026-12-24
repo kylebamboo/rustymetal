@@ -57,7 +57,12 @@ checkpoints with F16/BF16/F32 safetensors and a `tokenizer.json`
 metadata matching the GGUF loaders). Bidirectional encoders (`bert`, `roberta` incl. `xlm-roberta`,
 `nomic-bert`, `t5encoder`, `gemma-embedding`) convert too, including SentenceTransformers
 directories (`modules.json`, `1_Pooling`, `2_Dense`..`4_Dense`, `Normalize`); see
-[QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md). Inkling 2 mixed-precision directories convert only as float `f16` / `bf16` / `f32` (`hf-to-gguf`, or `quantize --type` of those three; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md) §8). A vision tower needs `hf-to-gguf --text-only`. No other `architectures` value is converted:
+[QUANTIZE_SAFETENSORS.md](QUANTIZE_SAFETENSORS.md). Inkling 2 mixed-precision directories convert only as float `f16` / `bf16` / `f32` (`hf-to-gguf`, or `quantize --type` of those three; [FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md) §8). An Inkling 2 vision tower needs `hf-to-gguf --text-only`. GLM-5.4 `glm_loop` checkpoints also
+take a dedicated float path with either command, including when routed experts use MXFP8.
+The GLM-5.4 converter automatically omits vision tensors with the supported prefixes.
+[GLM-5 conversion contract](FP_CONTRACT_GLM5.md#streaming-hugging-face-conversion)
+
+Example Qwen3 commands:
 
 ```
 rustymetal quantize --type f16 --input ./Qwen3-0.6B --output qwen3-0.6b-f16.gguf      # convert only

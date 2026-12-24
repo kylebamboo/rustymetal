@@ -59,9 +59,11 @@ same per-step Philox key, so greedy and seeded sampled output is identical to de
 Heads:
 - Qwen4 (`qwen4exp`): the single `blk.40` head ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md) §5).
 - DeepSeek-V3 / R1 / Kimi K2 (`deepseek2`), GLM-4.7 (`glm4_moe_lite`), GLM-5 (`glm_moe_dsa`): the
-  `nextn_predict_layers` MLA + dense/MoE modules `blk.{L+m}.nextn.*`; `Glm5Next` (`glm5next`): DSA
+  `nextn_predict_layers` MLA + dense/MoE modules `blk.{L+m}.nextn.*`. The hybrid GLM-5 family
+  (`glm5next`, `glm5-next`, `glm_loop`) uses DSA
   modules with the KPool indexer, including GLM-5.4 query-LoRA, partial RoPE and `index_kpool = 1`
-  support. Files whose `nextn` tensors were stripped load without a head. [GLM-5 contract](FP_CONTRACT_GLM5.md)
+  support. On `glm_loop`, `L` is the physical layer count. Files whose `nextn` tensors were
+  stripped load without a head. [GLM-5 contract](FP_CONTRACT_GLM5.md)
 
 DeepSeek-family heads:
 - Module 0 reads `eh_proj([enorm(embed(t_{i+1})); hnorm(h_i)])` with `h_i` the main model's hidden

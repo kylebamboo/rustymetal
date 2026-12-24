@@ -102,8 +102,10 @@ two fusions live in shared modules and therefore fire under `ExecMode::Fast` on 
   multi-token steps up to 16 rows.
 
 1. **`Prim::FastLfm2ShortConv` (`t1_lfm2_shortconv_decode` for `T == 1`, `t1_lfm2_shortconv_prefill` for `T >= 2`, `msl/fast/shortconv_t1.metal`, `Domain::FastAttn`):**
-   - **Trigger:** `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion && T >= 1 && K >= 2` with `F32` `past` and
-     `conv_w` (for any input `h.dtype()` — `in_proj` output is widened to `F32` before shortconv and `y` is cast back via
+   - **Trigger:** The model passes its effective matmul mode. `ShortConv::forward` requires
+     `MatmulImpl::Fast`, GPU, Fast fusion enabled, `B > 0`, `T >= 1`, `D > 0`, `K >= 2`, and
+     `B * (T + K - 1) * D <= u32::MAX`. It requires `F32` `past` shaped `[B, K - 1, D]` and
+     uses the layer’s `F32` `conv_w` (for any input `h.dtype()` — `in_proj` output is widened to `F32` before shortconv and `y` is cast back via
      `y.try_astype(h.dtype())` before `out_proj`; distinct from Inkling 2's `Prim::FastShortConv`).
    - **Schedule:** Reads `(proj [B, T, 3*D], past [B, K-1, D], conv_w [D, K])` (`F32`) and writes one distinct packed
      `[B * (T + K - 1), D]` `F32` buffer (zero aliasing on `past`): rows `0..B*T` hold `y [B, T, D]`, rows
@@ -119,16 +121,18 @@ two fusions live in shared modules and therefore fire under `ExecMode::Fast` on 
        threadgroup cooperatively loads `conv_w` (`K × 32`) and stages `n_t + (K - 1)` pre-gated
        `bx = t1_lfm2_canon_f32(b * x)` (or `past` for `ti + j < K - 1`) into `threadgroup float` SRAM once per tile; for
        `K > 8`, it falls back to direct global reads in the same ascending tap order `j = 0..K-1`, with separate IEEE-754
-       product and sum rounding (`acc = acc + (tap_j * w_j)`). The final `t_chunk` writes the trailing `K - 1` rows of
+       product and sum rounding (`acc = acc + (tap_j * w_j)`). Both paths initialize `acc` from
+       the tap-0 product, then add taps `1..K` in order and canonicalize NaNs in the final `c * acc`. The final `t_chunk` writes the trailing `K - 1` rows of
        `[past; bx]` to the `next` region of `OUT`, using raw 32-bit `uint` copy from `past` whenever `T < K - 1` borrows
        rows from `past` and `t1_lfm2_canon_f32(b * x)` for rows sourced from `bx`. In `ShortConv::forward`, `next` is
        detached on prefill (`t > 1`) via `next.try_copy()?` (bit-exact `copy_strided_b32`) so `LinearState::conv` keeps
-       `O(1)` `B * (K - 1) * D` storage (`16 KiB`/layer on LFM2-8B-A1B) rather than pinning the `[B * (T + K - 1), D]`
+       `O(1)` `B * (K - 1) * D` storage (`16 KiB` per layer at batch size 1 on LFM2-8B-A1B) rather than pinning the `[B * (T + K - 1), D]`
        packed prefill buffer in `KvCache` or `RadixPrefixCache`; `t == 1` decode keeps the zero-copy view untouched.
    - **Tolerance class:** Persistent state `next` (`uint` copy rows from `past` and `bx = t1_lfm2_canon_f32(b * x)`) is
      **`0-ULP` bit-identical (`to_bits()`)** to the unfused graph (`part(0) * part(2)` + `concatenate` + `slice`) across all
      `T >= 1` (including `T < K - 1` partial-past shift).
-     - For `T >= 2` (`t1_lfm2_shortconv_prefill`), `math_mode(safe)` + `contract(off)` matches Tier T2 `conv_of_rows` +
+     - For `T >= 2` (`t1_lfm2_shortconv_prefill`), with identical `proj`, `past`, and `conv_w`,
+       `math_mode(safe)` + `contract(off)` matches Tier T2 `conv_of_rows` +
        `c * conv` at **`0-ULP` bit-exact (`to_bits()`)** (including `-0.0`, `±Inf`, intermediate overflow, and canonical quiet
        NaN `0x7fc00000`), with `0-ULP` repeat-run GPU `to_bits()` determinism.
      - For `T == 1` (`t1_lfm2_shortconv_decode`), the kernel stays **`0-ULP`** bit-identical to prior
@@ -174,12 +178,11 @@ two fusions live in shared modules and therefore fire under `ExecMode::Fast` on 
 ### Fallback and Refusal Rules
 
 - **Deterministic silent fallback to unfused ops:** In the model and layer callers (`lfm2.rs`, `nemotron_h/forward.rs`,
-  `moe/layer.rs`), whenever `exec_mode != ExecMode::Fast`, `device != Device::Gpu`, `force_no_fast_fusion(true)`, `T == 0`
-  or non-`F32` `st.conv` or `B * (T + K - 1) * D` overflowing `u32` (for `ShortConv`), `rows > 16` or `!fast_fusion_caps().1` or `out.dtype() != x.dtype()` (checked in
-  `nemotron_h/forward.rs` before calling `Array::try_fast_add_rms_norm`; `Array::try_fast_add_rms_norm` itself silently
-  falls back on `device != Device::Gpu`, `rows > 16`, or `!fast_fusion_caps().1`), or
-  `n_group != 1 || !sigmoid_routing || E > 512 || top_k > 16` (for MoE routing/combine), the callers compose the existing
-  unfused `Array` ops with zero error.
+  `moe/layer.rs`), the layer uses the unfused graph when the corresponding fusion guards fail.
+  For `ShortConv`, the full guard is in §5.1. For the norm pair, model fallback includes
+  `rows > 16`, `!fast_fusion_caps().1`, or `out.dtype() != x.dtype()`. The norm builder also falls
+  back for a non-GPU device, more than 16 rows, or missing threadgroup capacity. MoE routing/combine
+  fallback includes `n_group != 1 || !sigmoid_routing || E > 512 || top_k > 16`. The unfused operations still validate their own inputs.
 - **Direct builder validation (`Error::InvalidArgument`):** Direct calls to `Array::try_fast_add_rms_norm` return
   `Error::InvalidArgument` on mismatched shape, device, or dtype (including `out.dtype() != self.dtype()` or a weight dtype
   other than `self.dtype()` / `Dtype::F32`) rather than implicitly casting; direct calls to `try_fast_lfm2_shortconv`,
