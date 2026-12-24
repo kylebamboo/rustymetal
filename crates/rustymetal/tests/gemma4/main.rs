@@ -582,8 +582,8 @@ fn gemma4_grad_checkpoint_zero_ulp_vs_uncheckpointed() {
 }
 
 /// The explicit `geglu` custom VJP is 0-ULP bit-identical to differentiating the defining graph
-/// on GPU and CPU, in F32 and BF16, with finite saturated cotangents for unit and zero upstream
-/// cotangents (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §3).
+/// on GPU and CPU, in F32 and BF16, with finite cotangents across the tested saturation regime plus
+/// special-value (`±Inf`, `NaN`) parity (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §3).
 #[test]
 fn geglu_custom_vjp_zero_ulp_vs_defining_graph() {
     fn defining(gate: &Array, up: &Array) -> rustymetal::Result<Array> {
@@ -599,10 +599,9 @@ fn geglu_custom_vjp_zero_ulp_vs_defining_graph() {
     let n_pin = gv.len();
     gv.extend(synth_vals(256, 17, 8.0));
     let mut uv = synth_vals(gv.len(), 29, 5.0);
-    for (idx, val) in [(14, 1.5), (15, 2.0), (16, -1.5), (21, -3.0), (22, 4.0)] {
-        uv[idx] = val;
-    }
+    for (idx, val) in [(14, 1.5), (15, 2.0), (16, -1.5), (21, -3.0), (22, 4.0)] { uv[idx] = val; }
     let (pos_sat, neg_sat) = ([14usize, 15, 17, 19, 21], [16usize, 18, 20, 22]);
+    let (sp_g, sp_u) = ([f32::INFINITY, f32::NEG_INFINITY, f32::NAN], [2.0_f32, 2.0, 2.0]);
     let b = |a: &Array| bits(&a.to_vec().unwrap());
     let assert_finite = |a: &Array, label: &str| {
         let v = a.to_vec().unwrap();
@@ -611,7 +610,7 @@ fn geglu_custom_vjp_zero_ulp_vs_defining_graph() {
     };
     for dt in [Dtype::F32, Dtype::BF16] {
         for cot in [1.0_f32, 0.0] {
-            let mut per_dev: Vec<(Vec<u32>, Vec<Vec<u32>>)> = Vec::new();
+            let (mut per_dev, mut sp_dev) = (Vec::new(), Vec::new());
             for dev in [Device::Gpu, Device::Cpu] {
                 let gate = Array::from_slice(&gv, &[gv.len()], dev).unwrap().try_astype(dt).unwrap();
                 let up = Array::from_slice(&uv, &[gv.len()], dev).unwrap().try_astype(dt).unwrap();
@@ -626,21 +625,29 @@ fn geglu_custom_vjp_zero_ulp_vs_defining_graph() {
                     for &i in &pos_sat {
                         assert_eq!((dg[i].to_bits(), du[i].to_bits()), (uv_dt[i].to_bits(), gv_dt[i].to_bits()), "{dt:?} {dev:?}: pos-sat[{i}]");
                     }
-                    for &i in &neg_sat {
-                        assert_eq!((dg[i], du[i]), (0.0, 0.0), "{dt:?} {dev:?}: neg-sat[{i}]");
-                    }
+                    for &i in &neg_sat { assert_eq!((dg[i], du[i]), (0.0, 0.0), "{dt:?} {dev:?}: neg-sat[{i}]"); }
                 } else {
-                    for i in 0..n_pin {
-                        assert_eq!((dg[i], du[i]), (0.0, 0.0), "{dt:?} {dev:?}: zero-cot[{i}]");
-                    }
+                    for i in 0..n_pin { assert_eq!((dg[i], du[i]), (0.0, 0.0), "{dt:?} {dev:?}: zero-cot[{i}]"); }
                 }
                 assert_eq!(b(&o1[0]), b(&o2[0]), "{dt:?} {dev:?} cot={cot}: geglu value != defining graph");
                 for (i, (x, y)) in g1.iter().zip(&g2).enumerate() {
                     assert_eq!(b(x), b(y), "{dt:?} {dev:?} cot={cot}: grad[{i}] geglu_vjp != defining graph");
                 }
-                per_dev.push((b(&o1[0]), g1.iter().map(b).collect()));
+                per_dev.push((b(&o1[0]), g1.iter().map(b).collect::<Vec<_>>()));
+                let sg = Array::from_slice(&sp_g, &[3], dev).unwrap().try_astype(dt).unwrap();
+                let su = Array::from_slice(&sp_u, &[3], dev).unwrap().try_astype(dt).unwrap();
+                let sc = Array::from_slice(&[cot; 3], &[3], dev).unwrap().try_astype(dt).unwrap();
+                let (so1, sg1) = vjp(|p| Ok(vec![geglu(&p[0], &p[1])?]), &[sg.clone(), su.clone()], std::slice::from_ref(&sc)).unwrap();
+                let (so2, sg2) = vjp(|p| Ok(vec![defining(&p[0], &p[1])?]), &[sg, su], std::slice::from_ref(&sc)).unwrap();
+                let (ov, dgv, duv) = (so1[0].to_vec().unwrap(), sg1[0].to_vec().unwrap(), sg1[1].to_vec().unwrap());
+                assert!(ov[0].is_infinite() && ov[0].is_sign_positive() && ov[1].is_nan() && ov[2].is_nan());
+                assert!(dgv.iter().all(|x| x.is_nan()) && duv[1].is_nan() && duv[2].is_nan());
+                assert!(if cot == 1.0 { duv[0].is_infinite() && duv[0].is_sign_positive() } else { duv[0].is_nan() });
+                assert_eq!((b(&so1[0]), b(&sg1[0]), b(&sg1[1])), (b(&so2[0]), b(&sg2[0]), b(&sg2[1])));
+                sp_dev.push((b(&so1[0]), b(&sg1[0]), b(&sg1[1])));
             }
             assert_eq!(per_dev[0], per_dev[1], "{dt:?} cot={cot}: geglu GPU != CPU");
+            assert_eq!(sp_dev[0], sp_dev[1], "{dt:?} cot={cot}: geglu specials GPU != CPU");
         }
     }
 }
