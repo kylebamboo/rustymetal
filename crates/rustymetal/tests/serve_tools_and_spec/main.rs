@@ -11,6 +11,7 @@ pub(crate) mod tmp_path;
 pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 mod agentic_tests;
+mod autotune_and_rmvf_boundaries;
 mod encoder_serve;
 mod persist;
 mod profile_tune_boundaries;
