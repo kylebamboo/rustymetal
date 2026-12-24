@@ -123,6 +123,15 @@ finishes successfully.
 [Converter](../crates/rustymetal/src/hf_to_gguf/glm_loop/mod.rs) ·
 [Expert decoding and streaming](../crates/rustymetal/src/hf_to_gguf/glm_loop/io.rs)
 
+### Readout WSP on non-looped GLM-5
+
+The [WSP probe contract](FP_CONTRACT_WSP.md#24-exact-mla-and-kda-readout-probes)
+covers Exact KDA and DSA readouts and FFN taps. Eligible float projections
+support [transactional edits and checkpoint writeback](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
+Multi-stream mHC refuses directional locators, projections, rank-one edits,
+and MGS because the token-dependent `H_post` gain changes the pullback.
+Looped GLM-5 remains outside the live probe and edit-session gate.
+
 ### Streamed WSP prelude
 
 The HF GLM Loop prelude accepts `1 <= slot <= loop_start` within

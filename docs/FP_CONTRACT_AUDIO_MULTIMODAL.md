@@ -69,7 +69,7 @@ produces up to 1500 projector tokens. [HTTP input formats](SERVE_REFERENCE.md#mu
 ### 2.4 Zero-Crate WAV Decoder & `qwen2.5o` Whisper Audio Tower (`src/audio/`)
 
 1. **Header-before-alloc WAV validation (`audio/wav.rs`):**
-   - The RIFF/WAVE buffer is at most 16 MiB (`16_777_216` bytes), with at most 64 chunks and exactly one `fmt ` and one `data` chunk within the declared RIFF extent. Unknown chunks are skipped. The next chunk offset is `data_end + (size & 1)` with checked addition. The parser accepts bytes beyond the declared RIFF extent and accepts a final odd-sized chunk whose payload ends at that extent without a pad byte.
+   - The RIFF/WAVE buffer is at most 16 MiB (`16_777_216` bytes), with at most 64 chunks and exactly one `fmt ` and one `data` chunk within the declared RIFF extent. Unknown chunks are skipped. The next chunk offset is `data_end + (size & 1)` with checked addition. The next offset, including any odd-sized chunk's pad byte, must be within the declared RIFF extent. A missing pad or a pad outside RIFF is `Error::Format("wav: truncated chunk")`, including for the terminal chunk. The parser ignores trailing bytes outside RIFF.
    - The format permits one or two channels at exactly 16,000 Hz, using little-endian PCM16 (tag `0x0001`) or IEEE float32 (tag `0x0003`). `block_align` must equal channels times bytes per sample, and `data_len` must be its multiple. There must be 1 to 480,000 sample frames. PCM16 uses `reference::audio::pcm16_to_f32`. Float32 finiteness is checked during decoding, with stereo error indices in interleaved channel order. Stereo averages to mono via `reference::fp::flush(((l as f64 + r as f64) * 0.5) as f32)`.
    - `wav::plan_wav` validates headers and computes `T_mel = max(1, floor(n_samples / 160))` without allocating PCM. `AudioModel::plan_wav` then computes `T_conv = ceil(T_mel / 2)` and checks `T_conv <= position_table_rows`. `clip.audio.stack_factor` defaults to 2 and accepts 1 or 2. Factor 1 emits `T_conv` tokens. Factor 2 emits `floor(T_conv / 2)` tokens and refuses `T_conv < 2`. Both paths enforce 1 to 1500 output tokens before convolution allocation. [WAV planner](../crates/rustymetal/src/audio/wav.rs) · [Tower planner](../crates/rustymetal/src/audio/whisper.rs)
 2. **Conv1D Stem & Single-FMA-Chain im2col (`audio/mel.rs`, `audio/whisper.rs`):**
@@ -123,18 +123,23 @@ corresponding audio span. [Marker resolution](../crates/rustymetal/src/audio/mod
      bound on each expanded sequence before RoPE or attention allocation. The length
      `T` must satisfy `1 <= T <= max_position_embeddings`. For BERT the upper-bound
      check uses `T + pos_id_offset <= max_position_embeddings`.
-   - HTTP planning checks the expanded length before pixel or PCM decoding against
-     `min(configured model limit, ctx_size)`, or `ctx_size` for a causal model without
-     limit metadata. For BERT the model limit used in planning deducts `pos_id_offset`
-     with saturating subtraction, and the encoder HTTP limit has a floor of 1.
+   - Causal HTTP checks host admission, then the presence of explicit
+     `max_position_embeddings` metadata, before planning media headers. Either
+     refusal returns HTTP 400 `invalid_request_error`. HTTP planning checks the
+     expanded length against `min(configured model limit, ctx_size)` after header
+     planning and before pixel or PCM decoding. An explicit zero bound follows
+     this length check. BERT deducts `pos_id_offset` with saturating subtraction
+     when computing the model limit, and the encoder HTTP limit can be zero.
      An input over the effective limit is refused with HTTP 400
      `context_length_exceeded` and a message containing
      `multimodal sequence length {expanded} exceeds max_position_embeddings {max_pos}`.
-   - `mmproj-context-bound-hardening` tracks the current implementation gaps.
-     With absent position-limit metadata, causal direct readout skips the upper-bound
-     check and causal CLI planning falls back to `usize::MAX`. Single-sequence and
-     batched BERT forward entry points skip the upper-bound check when the configured
-     limit is zero.
+   - The causal CLI checks host admission, projector presence, and a positive
+     position limit in that order before reading media files. The causal Rust
+     readout rejects absent metadata with `Error::InvalidArgument` and rejects a
+     zero bound with the sequence-length error. BERT's single-sequence and
+     batched splice entry points reject a zero bound, checked-add overflow for
+     `T + pos_id_offset`, or a sum above the bound before splicing. The batched
+     entry point checks every input length before building any splice.
    - Causal `LlamaModel::hidden_from_embeds` runs with `cache: None` (zero KV cache allocation, zero `lm_head` evaluation).
 3. **Post-Splice Pooling, Dense Head, Matryoshka & L2 Norm:**
    - `Pooling::Last` selects index `expanded_seq_len - 1` (per-row `len - 1` in a ragged batch). Causal `embed_inputs_embeds` passes the original token length `t` into the readout: splicing replaces interior rows and does not change length (`embed.rs`).

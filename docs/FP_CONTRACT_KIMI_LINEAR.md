@@ -6,6 +6,12 @@ Kimi-Linear-48B-A3B-Instruct / Base): 27 blocks, 20 Kimi Delta Attention (KDA) l
 expert. Code: `crates/rustymetal/src/gguf/kimi_linear.rs` (metadata and loader), `glm5/model.rs` (the
 decoder, shared with GLM-5), `serve/tools/` (the tool family). General rules: [FP_CONTRACT.md](FP_CONTRACT.md).
 
+Rust WSP supports Exact trunk probes and edits on eligible float KDA/MLA output
+and dense/shared-expert down projections. GGUF checkpoint writeback uses
+`blk.{layer}.attn_output.weight` for KDA and MLA output. See the
+[WSP probe contract](FP_CONTRACT_WSP.md#24-exact-mla-and-kda-readout-probes)
+and [GGUF writeback](FP_CONTRACT_WSP.md#95-apfs-cow-float-patch-gguf-export-wspgguf_export).
+
 ## 1. Architecture
 
 A block is `x = x + mixer(RMSNorm(x))`, then `x = x + ffn(RMSNorm(x))` (`attn_norm`, `ffn_norm`), then the

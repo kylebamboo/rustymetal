@@ -69,6 +69,11 @@ $u \in \mathrm{dt}$:
 
 $$\mathrm{geglu}(g, u) = R_{\mathrm{dt}}\!\bigl(\mathrm{gelu\_tanh\_f32}(\text{f32}(g)) \cdot \text{f32}(u)\bigr)$$
 
+The explicit [GeGLU VJP](FP_CONTRACT_GRAD_CHECKPOINT.md#3-explicit-geglu-vjp)
+replays this graph in backward. At extreme gates such as `|g| = 2^65`, `x * x`
+overflows in the GELU polynomial and the argument multiply can produce
+`0 * +inf = NaN` in backward.
+
 ---
 
 ## 2. Heterogeneous 5:1 SWA / Global Attention & Proportional RoPE

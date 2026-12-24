@@ -143,6 +143,9 @@ on both streams by construction. These definitions pin the graph.
     evaluated separately to bound memory), and equal to the hand-built graph above bit for bit. Swapping
     micro-batches can change bits (f32 addition is commutative but not associative, so the order of three or
     more matters).
+- A proposed update with non-finite loss or total gradient norm returns `Error::Internal`
+  before committing adapter parameters, saved weights, optimizer state, or the
+  dropout step. See [trainer commit checks](../FP_CONTRACT_GRAD_CHECKPOINT.md#trainer-commit-checks).
 - **Evidence.** `rustymetal/tests/lora/`: B = 0 adapters on every module give the base logits bit for
   bit on GPU and CPU for dense bf16, MLX 4-bit and GGUF Q8_0/Q4_K/Q6_K models, and an adapted layer
   keeps a -0 base output; a 20-step fine-tune of a quantised model gives identical losses and adapter

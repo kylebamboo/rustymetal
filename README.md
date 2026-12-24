@@ -262,6 +262,9 @@ see the [WSP model and command support](docs/CLI_WSP.md).
 Rust callers can use [`EncoderEditSession`](docs/CLI_WSP.md#embeddinggemma-and-t5-encoder-edits-in-rust)
 to edit eligible float EmbeddingGemma and T5 projections, roll back edits bit for bit,
 and export patched single-file GGUF checkpoints.
+The Rust [MLA and KDA readout edit path](docs/CLI_WSP.md#mla-and-kda-readout-edits)
+covers DeepSeek2, non-looped GLM-5, and KimiLinear.
+
 For streamed GLM-5.4 low-rank discovery, see [`wsp discover`](docs/CLI_WSP.md#8-cli-rustymetal-wsp-discover).
 
 ## Runtime, memory pool & profiling API (`rustymetal` & `rustymetal::alloc`)
