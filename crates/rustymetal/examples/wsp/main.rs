@@ -16,6 +16,7 @@ mod inkling2_driver;
 mod probe_depth;
 mod unlearn;
 mod verify_quant;
+mod w0_guards;
 
 use common::is_gguf_path;
 use rustymetal::finetune::export::{MIXED_HF_SAVE_CHECKPOINT_ERR, is_quantized_or_mixed_hf_dir};
@@ -81,6 +82,7 @@ pub struct EditArgs {
     pub budget: usize,
     pub top_cols: Option<usize>,
     pub max_kl: f64,
+    pub max_cum_kl: f64,
     pub edit_kind: EditKind,
     pub target: TargetKind,
     pub layer_chunk: usize,
@@ -305,6 +307,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let mut budget: usize = 25;
     let mut top_cols: Option<usize> = None;
     let mut max_kl: f64 = 0.08;
+    let mut max_cum_kl: Option<f64> = None;
     let mut edit_kind = EditKind::Project;
     let mut target = TargetKind::Auto;
     let mut layer_chunk: usize = 2;
@@ -399,6 +402,16 @@ fn parse_edit(args: &[String]) -> EditArgs {
                     die_usage(&format!("--max-kl must be finite >= 0, got {raw:?}"));
                 }
                 max_kl = f;
+            }
+            "--max-cum-kl" => {
+                let raw = next_val(&mut it, "--max-cum-kl");
+                let f: f64 = raw.parse().unwrap_or_else(|_| {
+                    die_usage(&format!("--max-cum-kl must be finite >= 0, got {raw:?}"))
+                });
+                if !f.is_finite() || f < 0.0 {
+                    die_usage(&format!("--max-cum-kl must be finite >= 0, got {raw:?}"));
+                }
+                max_cum_kl = Some(f);
             }
             "--edit-kind" => {
                 let raw = next_val(&mut it, "--edit-kind");
@@ -567,6 +580,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let protect_records = protect_spans
         .as_ref()
         .map(|p| load_spans_or_die("--protect-spans", p));
+    let max_cum_kl = w0_guards::resolve_max_cum_kl(max_kl, max_cum_kl);
 
     EditArgs {
         model,
@@ -585,6 +599,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
         budget,
         top_cols,
         max_kl,
+        max_cum_kl,
         edit_kind,
         target,
         layer_chunk,

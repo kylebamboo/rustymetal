@@ -4,19 +4,21 @@
 use super::common::{
     Budget, SparseRouterSeq, bounded_positions, eval_mean_nll, logits_to_kl_and_nlls,
 };
+use super::w0_guards::{
+    DualGuardMetrics, W0ContrastiveBaseline, check_dual_inkling2_router, check_dual_kl_and_nll,
+    check_dual_ppl,
+};
 use super::{EditKind, TargetKind};
 use rustymetal::inkling2::{
-    MAX_ROUTER_ANCHORS, WspInklingAccum, WspProbeTarget, check_inkling2_router_drift_worst_slot,
-    probe_inkling2_accum_only, probe_inkling2_accum_only_with_router, probe_inkling2_router_only,
-    probe_inkling2_step,
+    MAX_ROUTER_ANCHORS, WspInklingAccum, WspProbeTarget, probe_inkling2_accum_only,
+    probe_inkling2_accum_only_with_router, probe_inkling2_router_only, probe_inkling2_step,
 };
 use rustymetal::nn::LlamaModel;
 use rustymetal::wsp::miner::LabeledContrastiveSpan;
 use rustymetal::wsp::{
     ColumnTarget, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE, DownProjScoringCache, EditOp,
     ExpertTarget, MoePassSlotInput, MultiRecordColumnScorer, PassSlotInput, RouterDriftConfig,
-    TensorTarget, WeightEditSession, base_nll_drift_from_slices_t0, check_kl_guard_t0,
-    check_ppl_guard_t0, score_moe_record_looped_t0,
+    TensorTarget, WeightEditSession, score_moe_record_looped_t0,
 };
 use rustymetal::{Error, Result};
 
@@ -24,13 +26,7 @@ pub const INKLING2_PROJECT_ALPHAS: &[f32] = &[1.0, 0.7, 0.5, 0.25, 0.1];
 pub const INKLING2_SCALE_GRID: &[f32] = &[0.5, 0.75, 0.25, 0.0];
 const CLEAR_CACHE_EVERY_RECORDS: usize = 16;
 
-pub struct Inkling2GuardOutcome {
-    pub last_kl: f64,
-    pub last_ppl_rel: Option<f64>,
-    pub last_nll_drift: Option<f64>,
-    pub last_router_passed: Option<bool>,
-    pub accepted_any: bool,
-}
+pub type Inkling2GuardOutcome = DualGuardMetrics;
 
 /// 48-slot baseline router snapshot for one anchor sequence (`<= MAX_ROUTER_ANCHORS` retained).
 pub struct RouterAnchorSnapshot {
@@ -509,19 +505,15 @@ pub fn sweep_inkling2_candidates<F>(
     corpus_ids: Option<&[u32]>,
     base_ppl_nll: Option<f64>,
     max_kl: f64,
+    max_cum_kl: f64,
+    w0: Option<&W0ContrastiveBaseline>,
     budget: &mut Budget,
     mut extra_check: F,
 ) -> Result<Inkling2GuardOutcome>
 where
     F: FnMut(&LlamaModel, &mut Budget) -> Result<Option<bool>>,
 {
-    let mut out = Inkling2GuardOutcome {
-        last_kl: 0.0,
-        last_ppl_rel: None,
-        last_nll_drift: None,
-        last_router_passed: None,
-        accepted_any: false,
-    };
+    let mut out = DualGuardMetrics::default();
     let capped_anchors = &router_anchors[..router_anchors.len().min(MAX_ROUTER_ANCHORS)];
     let primary_same_seq =
         capped_anchors.first().is_some_and(|a| a.seq.as_slice() == kl_seq);
@@ -549,24 +541,18 @@ where
             (l, nlls, None)
         };
 
-        let kl_rep = check_kl_guard_t0(base_logits, &edit_logits, max_kl)?;
-        out.last_kl = kl_rep.kl;
-        let nll_drift_ok =
-            if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
-                let mid = base_seq_nlls.len() / 2;
-                let nd = base_nll_drift_from_slices_t0(
-                    &base_seq_nlls[..mid],
-                    &base_seq_nlls[mid..],
-                    &edit_seq_nlls[..mid],
-                    &edit_seq_nlls[mid..],
-                    DEFAULT_MAX_NLL_DRIFT,
-                )?;
-                out.last_nll_drift = Some(nd.dd_nll);
-                nd.passed
-            } else {
-                true
-            };
-        if !kl_rep.passed || !nll_drift_ok {
+        let kl_chk = check_dual_kl_and_nll(
+            base_logits,
+            base_seq_nlls,
+            w0.map(|w| (w.logits.as_slice(), w.seq_nlls.as_slice())),
+            &edit_logits,
+            &edit_seq_nlls,
+            max_kl,
+            max_cum_kl,
+            DEFAULT_MAX_NLL_DRIFT,
+        )?;
+        kl_chk.record_into(&mut out);
+        if !kl_chk.passed {
             session.rollback(model)?;
             rustymetal::alloc::clear_cache();
             continue;
@@ -579,16 +565,21 @@ where
                 break;
             }
             let enll = eval_mean_nll(model, c)?;
-            let pr = check_ppl_guard_t0(bnll, enll, DEFAULT_MAX_PPL_REL_CHANGE)?;
-            out.last_ppl_rel = Some(pr.rel_change);
-            if !pr.passed {
+            if !check_dual_ppl(
+                bnll,
+                w0.and_then(|w| w.ppl_nll),
+                enll,
+                DEFAULT_MAX_PPL_REL_CHANGE,
+                &mut out,
+            )? {
                 session.rollback(model)?;
                 rustymetal::alloc::clear_cache();
                 continue;
             }
         }
 
-        let mut all_routers_ok = true;
+        let mut step_routers_ok = true;
+        let mut cum_routers_ok = true;
         let mut budget_exhausted = false;
         for (ai, anchor) in capped_anchors.iter().enumerate() {
             let edit_slots = if ai == 0 {
@@ -609,13 +600,31 @@ where
                 }
                 probe_inkling2_router_only(model, &anchor.seq, &anchor.positions)?
             };
-            let router_rep = check_inkling2_router_drift_worst_slot(
+            let w0_slots = match w0 {
+                Some(w0_base) => Some(
+                    w0_base
+                        .find_inkling2_router(&anchor.seq, &anchor.positions)
+                        .ok_or_else(|| {
+                            Error::Internal(
+                                "wsp edit: missing W0 Inkling 2 router anchor baseline".into(),
+                            )
+                        })?,
+                ),
+                None => None,
+            };
+            let (step_ok, cum_ok) = check_dual_inkling2_router(
                 &anchor.slots,
+                w0_slots,
                 &edit_slots,
                 &RouterDriftConfig::default(),
             )?;
-            if !router_rep.passed {
-                all_routers_ok = false;
+            if !step_ok {
+                step_routers_ok = false;
+            }
+            if !cum_ok {
+                cum_routers_ok = false;
+            }
+            if !step_routers_ok || !cum_routers_ok {
                 break;
             }
         }
@@ -625,8 +634,9 @@ where
             break;
         }
         if !capped_anchors.is_empty() {
-            out.last_router_passed = Some(all_routers_ok);
-            if !all_routers_ok {
+            out.last_router_passed = Some(step_routers_ok);
+            out.last_cum_router_passed = Some(cum_routers_ok);
+            if !step_routers_ok || !cum_routers_ok {
                 session.rollback(model)?;
                 rustymetal::alloc::clear_cache();
                 continue;

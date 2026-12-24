@@ -162,6 +162,8 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
                     corpus_ids.as_deref(),
                     base_ppl_nll,
                     args.max_kl,
+                    args.max_kl,
+                    None,
                     &mut budget,
                     |m, b| {
                         if !b.take(prompt_ids.len()) {
