@@ -354,6 +354,7 @@ fn solve_knobs_budget_f16_vs_tq4_mtp_guard_hybrid_pool_and_chunk_buckets() {
     // 8. When F16 fits in <= 75% pool budget BUT kv_step >= 15% base_weight_step, TQ4 is chosen
     //    only when transfer savings exceed codec overhead, and never when inv.has_mtp && spec_k > 0.
     let bw_heavy_inv = ModelByteInventory {
+        num_layers: 16,
         resident_weight_bytes: 2 * GIB,
         lm_head_read_bytes: 64 * MIB,
         regions: vec![RegionWeightBytes { cycles: 1, dense_bytes: 2 * GIB, ..Default::default() }],
@@ -382,12 +383,32 @@ fn solve_knobs_budget_f16_vs_tq4_mtp_guard_hybrid_pool_and_chunk_buckets() {
     let mtp_inv = ModelByteInventory { has_mtp: true, ..bw_heavy_inv };
     let bw_mtp = solve_knobs(&mtp_inv, &f96, &KnobSolveRequest { spec_k: 2, ..bw_req }).unwrap();
     assert_eq!(bw_mtp.kv_choice, KvChoice::F16, "checkpoint MTP with spec_k > 0 must forbid TQ4");
+
+    // 9. Zero KV geometry on a non-cacheless inventory fails closed with Error::Format.
+    let zero_kv_inv = ModelByteInventory {
+        num_layers: 8,
+        f16_kv_bytes_per_token: 0,
+        tq4_kv_bytes_per_token: Some(0),
+        resident_weight_bytes: GIB,
+        ..Default::default()
+    };
+    assert!(matches!(
+        solve_knobs(&zero_kv_inv, &f96, &KnobSolveRequest::default()),
+        Err(Error::Format(_))
+    ));
 }
 
 #[test]
 fn tune_profile_loader_stale_fallback_and_escape_hatches() {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            reset_active_t1_thresholds();
+        }
+    }
     let _lock = crate::eval::t1_thresholds::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset_active_t1_thresholds();
+    let _guard = ResetGuard;
 
     let key = TuneProfileKey {
         chip_name: "Apple M3 Ultra".into(),
@@ -474,6 +495,203 @@ fn tune_profile_loader_stale_fallback_and_escape_hatches() {
             Some("serve: ignoring tune_profile.json entry (expected a regular file); using default static T1")
         );
     }
+}
 
-    reset_active_t1_thresholds();
+#[test]
+fn headers_reject_bad_split_overflow_missing_config_fifo_and_classify_mlx_ple_engram() {
+    use crate::gguf::{ArrayValue, GgmlType, Value};
+    use crate::gguf_write::{GgufWriter, TensorSpec};
+
+    let write_custom_gguf = |path: &Path, meta: &[(String, Value)], specs: Vec<TensorSpec>, blobs: &[&[u8]]| {
+        let f = fs::File::create(path).unwrap();
+        let mut w = GgufWriter::new(f, meta, specs).unwrap();
+        for b in blobs {
+            w.write_tensor(b).unwrap();
+        }
+        w.finish().unwrap();
+    };
+    let base_meta = || -> Vec<(String, Value)> {
+        vec![
+            ("general.architecture".into(), Value::String("llama".into())),
+            ("llama.block_count".into(), Value::U32(2)),
+            ("llama.embedding_length".into(), Value::U32(64)),
+            ("llama.attention.head_count".into(), Value::U32(4)),
+            ("llama.attention.head_count_kv".into(), Value::U32(2)),
+            ("llama.attention.key_length".into(), Value::U32(16)),
+            ("llama.attention.value_length".into(), Value::U32(16)),
+        ]
+    };
+    let norm = vec![0u8; 64 * 4];
+
+    // 1. Unbounded / invalid / mismatched split.count & split.no > 0 fail closed immediately.
+    for (name, extra_meta) in [
+        ("huge-00001-of-00002.gguf", vec![("split.count".into(), Value::U64(1_000_000_000))]),
+        ("zero-00001-of-00002.gguf", vec![("split.count".into(), Value::U32(0))]),
+        ("mismatch-00001-of-00003.gguf", vec![("split.count".into(), Value::U32(2))]),
+        ("nonsplit.gguf", vec![("split.count".into(), Value::U32(2))]),
+        ("shard2-00002-of-00002.gguf", vec![("split.no".into(), Value::U32(1)), ("split.count".into(), Value::U32(2))]),
+    ] {
+        let p = TmpPath::new("autotune_split_bad", name);
+        let mut md = base_meta();
+        md.extend(extra_meta);
+        write_custom_gguf(
+            &p,
+            &md,
+            vec![TensorSpec { name: "output_norm.weight".into(), ty: GgmlType::F32, dims: vec![64] }],
+            &[&norm],
+        );
+        let err = ModelByteInventory::from_path(&p).unwrap_err();
+        assert!(matches!(err, Error::Format(_)), "{name}: expected Format err, got {err:?}");
+    }
+
+    // Valid uppercase .GGUF 2-shard split succeeds cleanly.
+    let sdir = TmpPath::dir("autotune_split_ok", "upper");
+    let s1 = sdir.join("m-00001-of-00002.GGUF");
+    let s2 = sdir.join("m-00002-of-00002.GGUF");
+    let mut md1 = base_meta();
+    md1.push(("split.no".into(), Value::U32(0)));
+    md1.push(("split.count".into(), Value::U32(2)));
+    let mut md2 = base_meta();
+    md2.push(("split.no".into(), Value::U32(1)));
+    md2.push(("split.count".into(), Value::U32(2)));
+    let emb = vec![0u8; 64 * 128 * 2];
+    write_custom_gguf(
+        &s1,
+        &md1,
+        vec![TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::F16, dims: vec![64, 128] }],
+        &[&emb],
+    );
+    write_custom_gguf(
+        &s2,
+        &md2,
+        vec![TensorSpec { name: "output_norm.weight".into(), ty: GgmlType::F32, dims: vec![64] }],
+        &[&norm],
+    );
+    let split_inv = ModelByteInventory::from_path(&s1).unwrap();
+    assert_eq!(split_inv.resident_weight_bytes, (emb.len() + norm.len()) as u64);
+
+    // 2. Overflowing loop_cycles = u64::MAX and head_count_kv sum fail closed with Error::Format.
+    let ov_gguf = TmpPath::new("autotune_ov", "loop.gguf");
+    let mut md_ov = base_meta();
+    md_ov.push(("llama.loop_cycles".into(), Value::U64(u64::MAX)));
+    write_custom_gguf(
+        &ov_gguf,
+        &md_ov,
+        vec![TensorSpec { name: "output_norm.weight".into(), ty: GgmlType::F32, dims: vec![64] }],
+        &[&norm],
+    );
+    assert!(matches!(ModelByteInventory::from_path(&ov_gguf), Err(Error::Format(_))));
+
+    let ov_kv = TmpPath::new("autotune_ov", "kvsum.gguf");
+    let md_kv = vec![
+        ("general.architecture".into(), Value::String("llama".into())),
+        ("llama.block_count".into(), Value::U32(2)),
+        ("llama.embedding_length".into(), Value::U32(64)),
+        ("llama.attention.head_count".into(), Value::U32(4)),
+        ("llama.attention.head_count_kv".into(), Value::Array(ArrayValue::U64(vec![u64::MAX, 1]))),
+        ("llama.attention.key_length".into(), Value::U32(16)),
+    ];
+    write_custom_gguf(
+        &ov_kv,
+        &md_kv,
+        vec![TensorSpec { name: "output_norm.weight".into(), ty: GgmlType::F32, dims: vec![64] }],
+        &[&norm],
+    );
+    assert!(matches!(ModelByteInventory::from_path(&ov_kv), Err(Error::Format(_))));
+
+    // Overflowing loop_cycles in config.json fails closed.
+    let ov_st = TmpPath::dir("autotune_ov", "st");
+    fs::write(
+        ov_st.join("config.json"),
+        format!(
+            r#"{{"model_type":"glm_loop","hidden_size":64,"num_hidden_layers":4,"num_attention_heads":4,"head_dim":16,"loop_start":1,"loop_end":3,"loop_cycles":{}}}"#,
+            u64::MAX
+        ),
+    )
+    .unwrap();
+    write_safetensors(&ov_st.join("model.safetensors"), &[("model.embed_tokens.weight", "BF16", &[8, 8], 128)]);
+    assert!(matches!(ModelByteInventory::from_path(&ov_st), Err(Error::Format(_))));
+
+    // 3. Missing config.json fails closed for both dir and single .safetensors; companion config.json works.
+    let nocfg_dir = TmpPath::dir("autotune_nocfg", "d");
+    let st_file = nocfg_dir.join("model.safetensors");
+    write_safetensors(&st_file, &[("model.embed_tokens.weight", "BF16", &[16, 64], 16 * 64 * 2)]);
+    assert!(matches!(ModelByteInventory::from_path(&nocfg_dir), Err(Error::Format(_))));
+    assert!(matches!(ModelByteInventory::from_path(&st_file), Err(Error::Format(_))));
+
+    // Add companion config.json with MLX .switch_mlp. routed experts + coexisting tied lm_head.weight.
+    fs::write(
+        nocfg_dir.join("config.json"),
+        r#"{"model_type":"qwen3_moe","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"tie_word_embeddings":true,"num_experts":8,"num_experts_per_tok":2}"#,
+    )
+    .unwrap();
+    write_safetensors(
+        &st_file,
+        &[
+            ("model.embed_tokens.weight", "BF16", &[16, 64], 2048),
+            ("lm_head.weight", "BF16", &[16, 64], 2048),
+            ("model.layers.0.self_attn.q_proj.weight", "BF16", &[64, 64], 8192),
+            ("model.layers.0.mlp.switch_mlp.down_proj.weight", "BF16", &[8, 64, 32], 32768),
+            ("model.layers.0.mlp.shared_expert.down_proj.weight", "BF16", &[64, 32], 4096),
+        ],
+    );
+    let mlx_inv = ModelByteInventory::from_path(&st_file).unwrap();
+    assert!(mlx_inv.tied_embeddings);
+    assert_eq!(mlx_inv.lm_head_read_bytes, 2048);
+    // Tied lm_head.weight is omitted from resident_weight_bytes (embed + q_proj + switch_mlp + shared_expert).
+    assert_eq!(mlx_inv.resident_weight_bytes, 2048 + 8192 + 32768 + 4096);
+    assert_eq!(mlx_inv.regions[0].routed_expert_pool_bytes, 32768, ".switch_mlp. must be routed");
+    assert_eq!(mlx_inv.regions[0].dense_bytes, 8192 + 4096);
+
+    // 4. Canonical GGUF PLE / Engram exclusion (per-layer PLE + Engram .weight -> host_only_ple_bytes; .scale skipped).
+    let ple_gguf = TmpPath::new("autotune_ple", "engram.gguf");
+    let ple_w = vec![0u8; 64 * 32 * 2];
+    let ple_s = vec![0u8; 64 * 4];
+    write_custom_gguf(
+        &ple_gguf,
+        &base_meta(),
+        vec![
+            TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::F16, dims: vec![64, 128] },
+            TensorSpec { name: "blk.0.per_layer_token_embd.weight".into(), ty: GgmlType::F16, dims: vec![64, 32] },
+            TensorSpec { name: "blk.0.per_layer_token_embd.scale".into(), ty: GgmlType::F32, dims: vec![64] },
+            TensorSpec { name: "engram.token_embd.weight".into(), ty: GgmlType::F16, dims: vec![64, 32] },
+            TensorSpec { name: "engram.token_embd.scale".into(), ty: GgmlType::F32, dims: vec![64] },
+            TensorSpec { name: "blk.1.engram.token_embd.weight".into(), ty: GgmlType::F16, dims: vec![64, 32] },
+            TensorSpec { name: "blk.1.engram.token_embd.scale".into(), ty: GgmlType::F32, dims: vec![64] },
+            TensorSpec { name: "output_norm.weight".into(), ty: GgmlType::F32, dims: vec![64] },
+        ],
+        &[&emb, &ple_w, &ple_s, &ple_w, &ple_s, &ple_w, &ple_s, &norm],
+    );
+    let pinv = ModelByteInventory::from_path(&ple_gguf).unwrap();
+    assert_eq!(pinv.host_only_ple_bytes, (3 * ple_w.len()) as u64);
+    assert_eq!(pinv.resident_weight_bytes, (emb.len() + norm.len()) as u64);
+    assert_eq!(pinv.regions[0].dense_bytes, norm.len() as u64);
+
+    // 5. Writer-less FIFO fails immediately without blocking (O_NONBLOCK + is_file()).
+    #[cfg(unix)]
+    {
+        let fdir = TmpPath::dir("autotune_fifo", "d");
+        let fifo_prof = fdir.join("tune_profile.json");
+        let fifo_gguf = fdir.join("model.gguf");
+        let fifo_st = fdir.join("model.safetensors");
+        for p in [&fifo_prof, &fifo_gguf, &fifo_st] {
+            let st = std::process::Command::new("mkfifo").arg(p).status().unwrap();
+            assert!(st.success(), "mkfifo failed for {}", p.display());
+        }
+        let key = TuneProfileKey {
+            chip_name: "Apple M3 Ultra".into(),
+            macos_build: "24D70".into(),
+            rustymetal_git_sha: "c2f6b1dd".into(),
+            model_arch: "llama".into(),
+        };
+        assert_eq!(
+            resolve_tune_profile(Some(&fifo_prof), &key, ExecMode::Fast, false, false),
+            TuneProfileLoadOutcome::Ignored {
+                warning: "serve: ignoring tune_profile.json entry (expected a regular file); using default static T1".into(),
+            }
+        );
+        assert!(matches!(crate::gguf::parse_header_from_file(&fifo_gguf), Err(Error::Format(_))));
+        assert!(matches!(crate::safetensors::parse_header_from_file(&fifo_st), Err(Error::Format(_))));
+        assert!(matches!(ModelByteInventory::from_path(&fifo_gguf), Err(Error::Format(_))));
+    }
 }

@@ -40,6 +40,23 @@ pub fn map_weight_files() -> bool {
     MAP_FILES.load(Ordering::Relaxed)
 }
 
+/// Open `path` read-only without blocking on writer-less FIFOs (`O_NONBLOCK` on Unix, zero `unsafe`).
+pub(crate) fn open_file_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(target_os = "macos"))]
+        const O_NONBLOCK: i32 = 0x0800;
+        std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
 /// `path`'s identity for the fingerprint: canonical path, byte size and modification time of
 /// the file (or of every regular file directly inside a directory).
 pub fn file_identity(path: &Path) -> String {

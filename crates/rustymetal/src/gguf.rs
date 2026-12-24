@@ -410,12 +410,12 @@ pub fn parse_header(file: &[u8]) -> Result<Header> {
 }
 
 /// Parse only the GGUF header of `path` using plain [`std::fs::File`] reads (zero `mmap`,
-/// zero Metal device/context initialisation, bounded by `64 MiB`).
+/// zero Metal device/context initialisation, bounded by `64 MiB`, non-blocking open on Unix).
 pub(crate) fn parse_header_from_file(path: &Path) -> Result<Header> {
     use std::io::Read as _;
     const MAX_GGUF_HEADER_BYTES: usize = 64 << 20;
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let mut f = std::fs::File::open(path).map_err(io)?;
+    let mut f = crate::filemap::open_file_nonblocking(path).map_err(io)?;
     let meta = f.metadata().map_err(io)?;
     if !meta.is_file() {
         return Err(Error::Format(format!("{}: expected a regular GGUF file", path.display())));

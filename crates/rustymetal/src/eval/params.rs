@@ -46,15 +46,10 @@ pub(crate) const fn use_gdn_fused_decode(b: usize, t: usize) -> bool {
     b == 1 && t >= 1 && t <= GDN_FUSED_MAX_T
 }
 
-#[inline]
-pub(crate) fn t1_gemm_min_m() -> u32 {
-    super::t1_thresholds::active_t1_thresholds().t1_gemm_min_m
-}
-
-#[inline]
-pub(crate) fn t1_gemm_mm64_min_m() -> u32 {
-    super::t1_thresholds::active_t1_thresholds().t1_gemm_mm64_min_m
-}
+/// Maximum `M` rows supported by `t1_gguf_qmv_m7` (`MAX_M = 7` in `gguf_qmv_t1.metal`).
+/// Rows `M > 7` always take fused T1 GEMM (`mm16`/`mm32`/`mm64`) on `simdgroup_f16_f32` GPUs
+/// regardless of `t1_gemm_min_m` so raising `t1_gemm_min_m` never drops `M = 8..=15` to T2.
+pub(crate) const T1_GGUF_QMV_MAX_M: u32 = 7;
 
 #[inline]
 pub(crate) fn t1_gguf_act_mm64_min_rows() -> usize {
@@ -62,13 +57,27 @@ pub(crate) fn t1_gguf_act_mm64_min_rows() -> usize {
 }
 
 #[inline]
-pub(crate) fn use_t1_gemm(m: u32) -> bool {
-    m >= t1_gemm_min_m()
+pub(crate) const fn use_t1_gguf_gemm(m: u32, min_m: u32) -> bool {
+    m >= min_m || m > T1_GGUF_QMV_MAX_M
 }
 
+/// Snapshot `(use_gguf_gemm, mm64_min_m)` from a single atomic load of [`T1Thresholds`].
+#[inline]
+pub(crate) fn gguf_gemm_thresholds(m: u32) -> (bool, u32) {
+    let t = super::t1_thresholds::active_t1_thresholds();
+    (use_t1_gguf_gemm(m, t.t1_gemm_min_m), t.t1_gemm_mm64_min_m)
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn use_t1_gemm(m: u32) -> bool {
+    m >= super::t1_thresholds::active_t1_thresholds().t1_gemm_min_m
+}
+
+#[cfg(test)]
 #[inline]
 pub(crate) fn use_t1_gemm_mm64(m: u32) -> bool {
-    m >= t1_gemm_mm64_min_m()
+    m >= super::t1_thresholds::active_t1_thresholds().t1_gemm_mm64_min_m
 }
 
 #[inline]

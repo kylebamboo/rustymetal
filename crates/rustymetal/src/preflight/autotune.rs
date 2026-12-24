@@ -8,6 +8,7 @@ use super::{Facts, GIB};
 use crate::{Error, Result};
 use std::path::Path;
 
+mod gguf_headers;
 mod headers;
 mod tune_profile;
 
@@ -168,13 +169,13 @@ impl ModelByteInventory {
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
         {
-            headers::inventory_from_gguf(path)
+            gguf_headers::inventory_from_gguf(path)
         } else if path
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
         {
-            headers::inventory_from_safetensors_files(None, &[path.to_path_buf()])
+            headers::inventory_from_safetensors_file(path)
         } else {
             Err(Error::Format(format!(
                 "{}: unsupported model format for header-only inventory (expected safetensors dir/file or .gguf)",
@@ -302,6 +303,13 @@ pub fn solve_knobs(
     }
     if req.target_ctx < 2 {
         return Err(Error::InvalidArgument("preflight: target_ctx must be >= 2".into()));
+    }
+    if inv.num_layers == 0
+        || (inv.num_hybrid_layers < inv.num_layers && inv.f16_kv_bytes_per_token == 0)
+    {
+        return Err(Error::Format(
+            "preflight: missing KV geometry in model inventory (cannot size slots/context with zero KV bytes)".into(),
+        ));
     }
     let best_k = req.spec_k.min(4);
     let memory_budget = autotune_memory_budget(facts).ok_or_else(|| {
