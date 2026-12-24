@@ -138,7 +138,7 @@ fn domain_group(name: &str) -> &'static str {
 
 /// Memo §4 decode-kernel host-name filter (T1 decode only; §5 families excluded).
 fn is_decode_kernel(name: &str) -> bool {
-    const PREFIXES: [&str; 21] = [
+    const PREFIXES: [&str; 22] = [
         "t1_dense_mv_",
         "t1_gguf_qmv_m1_",
         "t1_gguf_qmv_act_",
@@ -159,6 +159,7 @@ fn is_decode_kernel(name: &str) -> bool {
         "t1_gemma4_post_attn_norms_",
         "t1_gemma4_post_ffn_norms_",
         "t1_lfm2_shortconv_decode",
+        "t1_lfm2_shortconv_prefill",
         "t1_mla_kv_prep_",
     ];
     if PREFIXES.iter().any(|p| name.starts_with(p)) {
@@ -367,8 +368,9 @@ fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
     for dt in DTYPES {
         names.push(format!("t1_attn_rel_sink_decode_reduce_{dt}"));
     }
-    // shortconv_t1.metal: LFM2 T=1 decode shortconv
+    // shortconv_t1.metal: LFM2 T=1 decode and T>=2 prefill shortconv
     names.push("t1_lfm2_shortconv_decode".to_string());
+    names.push("t1_lfm2_shortconv_prefill".to_string());
     // norm_t1.metal: activation dtype + weight dtype pairs
     for (dtag, wtag) in [("f32", "f32"), ("f16", "f16"), ("bf16", "bf16"), ("f16", "f32"), ("bf16", "f32")] {
         names.push(format!("t1_attn_norm_add_norm_{dtag}_{wtag}"));
@@ -497,6 +499,7 @@ mod tests {
             "t1_gemma4_post_ffn_norms_bf16_f32",
             "t1_attn_add_rms_norm_f32_f32",
             "t1_lfm2_shortconv_decode",
+            "t1_lfm2_shortconv_prefill",
             "t1_moe_route_v3_topk_f32",
             "t1_moe_route_softmax_f32_bf16",
             "t1_moe_combine_sigmoid_f32_f32",
@@ -581,13 +584,14 @@ mod tests {
         assert_eq!(count("t1_gemma4_post_ffn_norms_"), 5);
         assert_eq!(count("t1_mla_kv_prep_"), 5);
         assert_eq!(count("t1_lfm2_shortconv_decode"), 1);
+        assert_eq!(count("t1_lfm2_shortconv_prefill"), 1);
         assert_eq!(count("t1_moe_route_v3_topk_"), 3);
         assert_eq!(count("t1_moe_route_softmax_"), 5);
         assert_eq!(count("t1_moe_combine_sigmoid_"), 10);
-        assert_eq!(names.len(), 762);
+        assert_eq!(names.len(), 763);
 
         let no_bf16 = decode_kernel_names(false);
-        assert_eq!(no_bf16.len(), 760);
+        assert_eq!(no_bf16.len(), 761);
         assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));

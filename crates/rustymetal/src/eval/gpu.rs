@@ -571,8 +571,8 @@ pub(super) fn encode_gpu(
         Prim::FastShortConv { k, h_kv, scale_bits } => {
             dispatches = super::fast_attn::encode_shortconv_gpu(ctx, enc, (k, h_kv, scale_bits), node, inputs, ins, out)?;
         }
-        Prim::FastLfm2ShortConv { b, k } => {
-            dispatches = super::fast_shortconv::encode_lfm2_shortconv_gpu(ctx, enc, (b, k), node, inputs, ins, out)?;
+        Prim::FastLfm2ShortConv { b, t, k } => {
+            dispatches = super::fast_shortconv::encode_lfm2_shortconv_gpu(ctx, enc, (b, t, k), node, inputs, ins, out)?;
         }
         Prim::FastMoeRouteV3TopK { k } => {
             dispatches = crate::moe::fast_dispatch::encode_route_v3_topk_gpu(ctx, enc, k, node, inputs, ins, out)?;

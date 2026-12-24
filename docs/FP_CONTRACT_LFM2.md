@@ -85,11 +85,12 @@ plus 12 KB of K/V per token (6 attention layers x 2 x 8 heads x 64 x bf16).
 
 Under `ExecMode::Exact` (`--exact`, `--t2`, `--cpu`, library defaults, and autodiff), **zero** `Prim::Fast*` primitives are
 constructed; the Tier T2 `0-ULP` (`GPU == CPU`) contract above and `tests/lfm2/synth.rs` hold untouched. Under
-`ExecMode::Fast` on `Device::Gpu` (when `!force_no_fast_fusion`), three Fast-tier fusions collapse decode (and short-prefill)
+`ExecMode::Fast` on `Device::Gpu` (when `!force_no_fast_fusion`), three Fast-tier fusions collapse decode and prefill
 dispatch and barrier overhead while preserving Tier T0 (`0-ULP` repeat-run `to_bits()` determinism on the same chip and OS,
 fixed reduction trees, ascending loops, no atomics).
 
-**Cross-model reach:** `Prim::FastLfm2ShortConv` is LFM2-specific (`src/lfm2.rs`, single-token `T == 1`), whereas the other
+**Cross-model reach:** `Prim::FastLfm2ShortConv` is LFM2-specific (`src/lfm2.rs`, `T >= 1` decode and prefill, any input float
+dtype with `F32` internal state/conv), whereas the other
 two fusions live in shared modules and therefore fire under `ExecMode::Fast` on every model meeting their static guards:
 - `Prim::FastMoeRouteV3TopK` + `Prim::FastMoeCombineSigmoid` live in shared `SparseMoe` (`src/moe/layer.rs`), firing on any
   model that uses sigmoid `route_v3` with `n_group == 1, 1 <= top_k <= 16, top_k <= E <= 512` (including LFM2-MoE,
@@ -100,18 +101,32 @@ two fusions live in shared modules and therefore fire under `ExecMode::Fast` on 
   (including LFM2 and LFM2-MoE) for `rows = B * T <= 16` — covering both single-token decode (`T == 1`) and short prefill /
   multi-token steps up to 16 rows.
 
-1. **`Prim::FastLfm2ShortConv` (`t1_lfm2_shortconv_decode`, `msl/fast/shortconv_t1.metal`, `Domain::FastAttn`):**
-   - **Trigger:** `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion && T == 1 && F32 && K >= 2` (distinct from
-     Inkling 2's `Prim::FastShortConv`).
-   - **Schedule:** Reads `(proj [B, 1, 3*D], past [B, K-1, D], conv_w [D, K])` (`F32`) and writes one packed `[B * K, D]`
-     `F32` buffer: rows `0..B` hold `y [B, 1, D]`, rows `B..B*K` hold `next [B, K-1, D]`, taken as zero-copy row-major
-     slices. The `K - 2` shifted history rows of `next` are raw 32-bit `uint` copies of `past[:, 1..K-1, :]`, the newest
-     state row is `bx = R(b * x)` (with bit-level canonical quiet NaN `0x7fc00000`), and the conv output accumulates
-     `acc = sum_{j=0}^{K-1} tap_j * conv_w[d, j]` in ascending tap order `j = 0..K-1` followed by `y = R(c * acc)`.
-   - **Tolerance class:** Persistent state `next` (`copy` rows and `bx = b * x`) is **`0-ULP` bit-identical (`to_bits()`)**
-     to the unfused graph (`part(0) * part(2)`). Because `msl/fast/` compiles under `math_mode(fast)` and `fp contract(on)`
-     (allowing FMA contraction of `tap_j * w_j + acc`), `y` does **not** claim `0-ULP` vs `conv_of_rows`: on non-cancelling
-     inputs `y` stays within **`<= 4 ULP`** (`f32`; under near-exact tap cancellation, `|y - y_ref| <= 4 * 2^-23 * |c| * sum_j |tap_j * w_j|`), with `0-ULP` repeat-run GPU `to_bits()` determinism.
+1. **`Prim::FastLfm2ShortConv` (`t1_lfm2_shortconv_decode` for `T == 1`, `t1_lfm2_shortconv_prefill` for `T >= 2`, `msl/fast/shortconv_t1.metal`, `Domain::FastAttn`):**
+   - **Trigger:** `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion && T >= 1 && K >= 2` with `F32` `past` and
+     `conv_w` (for any input `h.dtype()` — `in_proj` output is widened to `F32` before shortconv and `y` is cast back via
+     `y.try_astype(h.dtype())` before `out_proj`; distinct from Inkling 2's `Prim::FastShortConv`).
+   - **Schedule:** Reads `(proj [B, T, 3*D], past [B, K-1, D], conv_w [D, K])` (`F32`) and writes one distinct packed
+     `[B * (T + K - 1), D]` `F32` buffer (zero aliasing on `past`): rows `0..B*T` hold `y [B, T, D]`, rows
+     `B*T..B*(T+K-1)` hold `next [B, K-1, D]`, taken as zero-copy row-major slices.
+     - For `T == 1`, `t1_lfm2_shortconv_decode` runs untouched: the `K - 2` shifted history rows of `next` are raw 32-bit
+       `uint` copies of `past[:, 1..K-1, :]`, the newest state row is `bx = R(b * x)` (with bit-level canonical quiet NaN
+       `0x7fc00000` via `t1_lfm2_canon_f32`), and the conv output accumulates `acc = sum_{j=0}^{K-1} tap_j * conv_w[d, j]`
+       in ascending tap order `j = 0..K-1` followed by `y = t1_lfm2_canon_f32(c * acc)`.
+     - For `T >= 2`, `t1_lfm2_shortconv_prefill` dispatches a 2-D tiled `(C_TILE = 32, T_CHUNK = 64)` grid
+       `(ceil(D / 32), ceil(T / 64), B)` with `256` threads `(32, 8, 1)` per threadgroup. For `K <= MAX_K_LOCAL (8)`, each
+       threadgroup cooperatively loads `conv_w` (`K × 32`) and stages `n_t + (K - 1)` pre-gated
+       `bx = t1_lfm2_canon_f32(b * x)` (or `past` for `ti + j < K - 1`) into `threadgroup float` SRAM once per tile; for
+       `K > 8`, it falls back to direct global reads in the same ascending tap order `j = 0..K-1`. The final `t_chunk`
+       writes the trailing `K - 1` rows of `[past; bx]` to the `next` region of `OUT`, using raw 32-bit `uint` copy from
+       `past` whenever `T < K - 1` borrows rows from `past` and `t1_lfm2_canon_f32(b * x)` for rows sourced from `bx`.
+   - **Tolerance class:** Persistent state `next` (`uint` copy rows from `past` and `bx = t1_lfm2_canon_f32(b * x)`) is
+     **`0-ULP` bit-identical (`to_bits()`)** to the unfused graph (`part(0) * part(2)` + `concatenate` + `slice`) across all
+     `T >= 1` (including `T < K - 1` partial-past shift). `T == 1` stays **`0-ULP`** bit-identical to prior
+     `t1_lfm2_shortconv_decode`. Because `msl/fast/` compiles under `math_mode(fast)` and `fp contract(on)` (allowing FMA
+     contraction of `tap_j * w_j + acc`), `y` does **not** claim `0-ULP` vs `conv_of_rows`: on non-cancelling inputs `y`
+     stays within **`<= 4 ULP`** (`f32`; under near-exact tap cancellation,
+     `|y - y_ref| <= 4 * 2^-23 * |c| * sum_j |tap_j * w_j|`, plus `(|c| * K + 1) * 2^-126` across the `f32` subnormal FTZ
+     boundary where FMA retains unrounded subnormal tap products), with `0-ULP` repeat-run GPU `to_bits()` determinism.
 2. **`Prim::FastMoeRouteV3TopK` + `Prim::FastMoeCombineSigmoid` (`t1_moe_route_v3_topk_<lt>` + `t1_moe_combine_sigmoid_<lt>_<dt>`, `msl/fast/moe_route_t1.metal`, `Domain::FastMoe`):**
    - **Trigger:** `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion && n_group == 1 && sigmoid_routing && 1 <= top_k <= 16 && top_k <= E <= 512` for float activations `dt in {F32, BF16, F16}` with `logits.dtype() in {dt, F32}` (and `F32` `exp_probs_b` when present), shared across `SparseMoe` callers.
    - **Schedule:** `t1_moe_route_v3_topk` (one 32-lane simdgroup per token row, 0 SRAM, 0 barriers) evaluates
@@ -150,8 +165,8 @@ two fusions live in shared modules and therefore fire under `ExecMode::Fast` on 
 ### Fallback and Refusal Rules
 
 - **Deterministic silent fallback to unfused ops:** In the model and layer callers (`lfm2.rs`, `nemotron_h/forward.rs`,
-  `moe/layer.rs`), whenever `exec_mode != ExecMode::Fast`, `device != Device::Gpu`, `force_no_fast_fusion(true)`, `T != 1`
-  or non-`F32` (for `ShortConv`), `rows > 16` or `!fast_fusion_caps().1` or `out.dtype() != x.dtype()` (checked in
+  `moe/layer.rs`), whenever `exec_mode != ExecMode::Fast`, `device != Device::Gpu`, `force_no_fast_fusion(true)`, `T == 0`
+  or non-`F32` `st.conv` or `B * (T + K - 1) * D` overflowing `u32` (for `ShortConv`), `rows > 16` or `!fast_fusion_caps().1` or `out.dtype() != x.dtype()` (checked in
   `nemotron_h/forward.rs` before calling `Array::try_fast_add_rms_norm`; `Array::try_fast_add_rms_norm` itself silently
   falls back on `device != Device::Gpu`, `rows > 16`, or `!fast_fusion_caps().1`), or
   `n_group != 1 || !sigmoid_routing || E > 512 || top_k > 16` (for MoE routing/combine), the callers compose the existing

@@ -8,6 +8,7 @@ use rustymetal::Device;
 mod fast_decode;
 mod fast_kernels;
 mod real;
+mod shortconv_prefill;
 mod synth;
 mod template;
 

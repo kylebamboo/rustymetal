@@ -146,7 +146,8 @@ fn lfm2_shortconv_next_state_bit_exact_and_y_tolerance_1m_probe() {
         "non-equivalent tap-reversal mutation was not caught"
     );
 
-    // 5. Fallback guards on `ShortConv::forward`: `T = 2`, `ExecMode::Exact`, `BF16` input, `Device::Cpu`.
+    // 5. Fusion & fallback guards on `ShortConv::forward`:
+    //    `T >= 1` and `F32`/`BF16`/`F16` on `Gpu + Fast` fuse; `ExecMode::Exact` and `Device::Cpu` fall back.
     let ds = 16usize;
     let mk_lin_dev = |rows: usize, cols: usize, s: u64, dev: Device, dt: Dtype| {
         let w = Array::from_slice(&rand(rows * cols, s, -0.3, 0.3), &[rows, cols], dev)
@@ -164,21 +165,53 @@ fn lfm2_shortconv_next_state_bit_exact_and_y_tolerance_1m_probe() {
     .unwrap();
     let h_t2 = Array::from_slice(&rand(2 * ds, 74, -1.0, 1.0), &[1, 2, ds], Device::Gpu).unwrap();
     let (o_t2, s_t2) = sc_gpu.forward(&h_t2, None, MatmulImpl::Fast).unwrap();
-    assert_eq!(prim_count(&[&o_t2, &s_t2.conv], "FastLfm2ShortConv"), 0, "T=2 must fall back");
+    assert_eq!(prim_count(&[&o_t2, &s_t2.conv], "FastLfm2ShortConv"), 1, "T=2 Fast GPU must fuse");
+    let (o_t2_ex, s_t2_ex) = sc_gpu.forward(&h_t2, None, MatmulImpl::Exact).unwrap();
+    assert_eq!(prim_count(&[&o_t2_ex, &s_t2_ex.conv], "FastLfm2ShortConv"), 0, "T=2 Exact must fall back");
+    assert_eq!(o_t2.dtype(), Dtype::F32);
+    assert_eq!(s_t2.conv.dtype(), Dtype::F32);
+    for (a, b) in o_t2.to_vec().unwrap().iter().zip(o_t2_ex.to_vec().unwrap().iter()) {
+        assert!((a - b).abs() < 1e-4, "T=2 ShortConv Fast vs Exact mismatch: {a} vs {b}");
+    }
 
     let h_t1 = Array::from_slice(&rand(ds, 75, -1.0, 1.0), &[1, 1, ds], Device::Gpu).unwrap();
     let (o_ex, s_ex) = sc_gpu.forward(&h_t1, None, MatmulImpl::Exact).unwrap();
     assert_eq!(prim_count(&[&o_ex, &s_ex.conv], "FastLfm2ShortConv"), 0, "Exact must fall back");
 
-    let sc_bf16 = ShortConv::new(
-        mk_lin_dev(3 * ds, ds, 76, Device::Gpu, Dtype::BF16),
-        mk_lin_dev(ds, ds, 77, Device::Gpu, Dtype::BF16),
-        &cw_s,
-    )
-    .unwrap();
-    let h_bf16 = h_t1.try_astype(Dtype::BF16).unwrap();
-    let (o_bf, s_bf) = sc_bf16.forward(&h_bf16, None, MatmulImpl::Fast).unwrap();
-    assert_eq!(prim_count(&[&o_bf, &s_bf.conv], "FastLfm2ShortConv"), 0, "BF16 must fall back");
+    for (dt, seed_base) in [(Dtype::BF16, 76u64), (Dtype::F16, 86u64)] {
+        let sc_lo = ShortConv::new(
+            mk_lin_dev(3 * ds, ds, seed_base, Device::Gpu, dt),
+            mk_lin_dev(ds, ds, seed_base + 1, Device::Gpu, dt),
+            &cw_s,
+        )
+        .unwrap();
+        for (h_src, label) in [(&h_t1, "T=1"), (&h_t2, "T=2")] {
+            let h_lo = h_src.try_astype(dt).unwrap();
+            let (o_lo, s_lo) = sc_lo.forward(&h_lo, None, MatmulImpl::Fast).unwrap();
+            assert_eq!(
+                prim_count(&[&o_lo, &s_lo.conv], "FastLfm2ShortConv"),
+                1,
+                "{dt:?} {label} Fast GPU must fuse"
+            );
+            assert_eq!(o_lo.dtype(), dt, "{dt:?} {label} output dtype must match h.dtype()");
+            assert_eq!(s_lo.conv.dtype(), Dtype::F32, "{dt:?} {label} state dtype must remain F32");
+            let (o_lo_ex, s_lo_ex) = sc_lo.forward(&h_lo, None, MatmulImpl::Exact).unwrap();
+            let tol = if dt == Dtype::BF16 { 5e-2 } else { 5e-3 };
+            for (a, b) in o_lo
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap()
+                .iter()
+                .zip(o_lo_ex.try_astype(Dtype::F32).unwrap().to_vec().unwrap().iter())
+            {
+                assert!((a - b).abs() < tol, "{dt:?} {label} ShortConv Fast vs Exact: {a} vs {b}");
+            }
+            for (a, b) in s_lo.conv.to_vec().unwrap().iter().zip(s_lo_ex.conv.to_vec().unwrap().iter()) {
+                assert!((a - b).abs() < tol, "{dt:?} {label} ShortConv state Fast vs Exact: {a} vs {b}");
+            }
+        }
+    }
 
     let cw_cpu = cw_s.on(Device::Cpu);
     let sc_cpu = ShortConv::new(
@@ -187,9 +220,11 @@ fn lfm2_shortconv_next_state_bit_exact_and_y_tolerance_1m_probe() {
         &cw_cpu,
     )
     .unwrap();
-    let (o_cpu, s_cpu) = sc_cpu.forward(&h_t1.on(Device::Cpu), None, MatmulImpl::Fast).unwrap();
-    assert_eq!(prim_count(&[&o_cpu, &s_cpu.conv], "FastLfm2ShortConv"), 0, "CPU must fall back");
-    let _ = o_cpu.to_vec().unwrap();
+    for h_src in [&h_t1, &h_t2] {
+        let (o_cpu, s_cpu) = sc_cpu.forward(&h_src.on(Device::Cpu), None, MatmulImpl::Fast).unwrap();
+        assert_eq!(prim_count(&[&o_cpu, &s_cpu.conv], "FastLfm2ShortConv"), 0, "CPU must fall back");
+        let _ = o_cpu.to_vec().unwrap();
+    }
 }
 
 #[test]
@@ -640,14 +675,29 @@ fn lfm2_moe_route_v3_and_combine_sigmoid_16bit_dtype_cells_and_edge_cases() {
 #[test]
 fn lfm2_fast_prims_cpu_and_autodiff_refusal_strings() {
     let _g = serial();
-    let proj_cpu = Array::from_slice(&[1.0f32; 12], &[1, 1, 12], Device::Cpu).unwrap();
-    let past_cpu = Array::from_slice(&[0.5f32; 8], &[1, 2, 4], Device::Cpu).unwrap();
-    let cw_cpu = Array::from_slice(&[0.25f32; 12], &[4, 3], Device::Cpu).unwrap();
-    let (sc_y, _) = proj_cpu.try_fast_lfm2_shortconv(&past_cpu, &cw_cpu).unwrap();
-    assert!(
-        matches!(sc_y.to_vec(), Err(Error::Unsupported(ref m)) if m == "FastLfm2ShortConv is GPU-only (ExecMode::Fast)"),
-        "FastLfm2ShortConv CPU error mismatch"
-    );
+    for t in [1usize, 4] {
+        let proj_cpu = Array::from_slice(&vec![1.0f32; t * 12], &[1, t, 12], Device::Cpu).unwrap();
+        let past_cpu = Array::from_slice(&[0.5f32; 8], &[1, 2, 4], Device::Cpu).unwrap();
+        let cw_cpu = Array::from_slice(&[0.25f32; 12], &[4, 3], Device::Cpu).unwrap();
+        let (sc_y, _) = proj_cpu.try_fast_lfm2_shortconv(&past_cpu, &cw_cpu).unwrap();
+        assert!(
+            matches!(sc_y.to_vec(), Err(Error::Unsupported(ref m)) if m == "FastLfm2ShortConv is GPU-only (ExecMode::Fast)"),
+            "T={t}: FastLfm2ShortConv CPU error mismatch"
+        );
+
+        let proj_gpu = proj_cpu.on(Device::Gpu);
+        let past_gpu = past_cpu.on(Device::Gpu);
+        let cw_gpu = cw_cpu.on(Device::Gpu);
+        let e1 = rustymetal::grad::value_and_grad(
+            |p| p[0].try_fast_lfm2_shortconv(&past_gpu, &cw_gpu)?.0.try_sum_axes(&[0, 1, 2], false),
+            std::slice::from_ref(&proj_gpu),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e1, Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"),
+            "T={t}: FastLfm2ShortConv autodiff error mismatch: {e1:?}"
+        );
+    }
 
     let logits_cpu = Array::from_slice(&[0.1f32, 0.5, -0.2, 0.9], &[1, 4], Device::Cpu).unwrap();
     let route_cpu = logits_cpu.try_fast_moe_route_v3_topk(2, None).unwrap();
@@ -663,16 +713,6 @@ fn lfm2_fast_prims_cpu_and_autodiff_refusal_strings() {
         matches!(comb_cpu.to_vec(), Err(Error::Unsupported(ref m)) if m == "FastMoeCombineSigmoid is GPU-only (ExecMode::Fast)"),
         "FastMoeCombineSigmoid CPU error mismatch"
     );
-
-    let proj_gpu = proj_cpu.on(Device::Gpu);
-    let past_gpu = past_cpu.on(Device::Gpu);
-    let cw_gpu = cw_cpu.on(Device::Gpu);
-    let e1 = rustymetal::grad::value_and_grad(
-        |p| p[0].try_fast_lfm2_shortconv(&past_gpu, &cw_gpu)?.0.try_sum_axes(&[0, 1, 2], false),
-        std::slice::from_ref(&proj_gpu),
-    )
-    .unwrap_err();
-    assert!(matches!(&e1, Error::Unsupported(m) if m == "autodiff requires ExecMode::Exact (T2)"));
 
     let x_gpu = Array::from_slice(&[1.0f32; 64], &[1, 64], Device::Gpu).unwrap();
     let o_gpu = Array::from_slice(&[0.5f32; 64], &[1, 64], Device::Gpu).unwrap();

@@ -350,6 +350,36 @@ fn lfm2_fast_decode_fuses_shortconv_add_norm_and_moe_and_drops_dispatches() {
         b_fused <= 256 && b_fused + 100 <= b_unfused,
         "48-block LFM2-8B-A1B topology barriers: unfused={b_unfused} -> fused={b_fused} (dispatches: {d_unfused} -> {d_fused})"
     );
+
+    // Prefill (T = 65 > 1) evaluates block-by-block inside `forward_hidden`, so inspect the real
+    // GPU kernel profile: all 18 ShortConv layers fuse and drop dispatches/barriers cleanly.
+    let measure_prefill = |unfused: bool| -> (usize, usize, usize) {
+        let _guard = unfused.then(NoFastFusionGuard::enable);
+        let mut cache = m8.new_cache();
+        let toks: Vec<u32> = (0..65u32).collect();
+        rustymetal::alloc::set_kernel_profile(true);
+        let d0 = rustymetal::alloc::dispatches();
+        let b0 = rustymetal::alloc::barriers();
+        let pre = m8.forward(&toks, &mut cache, true).unwrap();
+        let roots = cache_roots(&m8, &cache, &pre);
+        rustymetal::eval(&roots).unwrap();
+        let dispatches = rustymetal::alloc::dispatches() - d0;
+        let barriers = rustymetal::alloc::barriers() - b0;
+        rustymetal::alloc::set_kernel_profile(false);
+        let sc_count = rustymetal::alloc::kernel_profile()
+            .into_iter()
+            .find(|(n, _, _)| n == "t1_lfm2_shortconv")
+            .map_or(0, |(_, c, _)| c);
+        (dispatches, barriers, sc_count)
+    };
+    let (pd_unfused, pb_unfused, psc_unfused) = measure_prefill(true);
+    let (pd_fused, pb_fused, psc_fused) = measure_prefill(false);
+    assert_eq!(psc_unfused, 0, "force_no_fast_fusion(true) must emit 0 t1_lfm2_shortconv prefill dispatches");
+    assert_eq!(psc_fused, 18, "48-block LFM2-8B-A1B T=65 prefill must fuse all 18 ShortConv layers");
+    assert!(
+        pd_fused + 50 <= pd_unfused,
+        "48-block LFM2-8B-A1B T=65 prefill dispatches: unfused={pd_unfused} -> fused={pd_fused} (barriers: {pb_unfused} -> {pb_fused})"
+    );
 }
 
 #[test]
