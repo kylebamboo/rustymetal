@@ -683,6 +683,7 @@ pub(crate) mod slice_b_tests {
         write_g4_1l(&g4_1e_dir, 1, true, &[1.0_f32.to_bits()]);
         let (rust_dev, c_dev) = if cfg!(target_os = "macos") { (Device::Gpu, 0) } else { (Device::Cpu, 1) };
         let mut rust_m = rustymetal::nn::LlamaModel::load(&g4_dir, rust_dev).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut rust_m).unwrap();
         let mut rust_s = rustymetal::wsp::WeightEditSession::new(&rust_m).unwrap();
         let c_p = CString::new(g4_dir.to_str().unwrap()).unwrap();
         let (mut m, mut sess, mut cache) = (0u64, 0u64, 0u64);

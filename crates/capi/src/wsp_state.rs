@@ -88,9 +88,7 @@ pub unsafe extern "C" fn rx_wsp_session_load_state(
             ))));
         }
         check_wsp_supported(&guard)?;
-        if guard.inkling2.is_some() {
-            let _ = rustymetal::wsp::detach_mapped_float_wsp_targets(&mut guard)?;
-        }
+        let _ = rustymetal::wsp::detach_mapped_float_wsp_targets(&mut guard)?;
         let session = match WeightEditSession::load_parsed_state(&mut guard, parsed) {
             Ok(s) => s,
             Err(e) => {
