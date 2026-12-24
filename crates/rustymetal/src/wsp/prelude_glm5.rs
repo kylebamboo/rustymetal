@@ -34,31 +34,35 @@ pub(super) fn is_glm_loop_config(root: &Json) -> bool {
         || matches!(arch, Some("GlmLoopForConditionalGeneration" | "GlmLoopForCausalLM"))
 }
 
-struct GlmLoopPreludeCfg {
-    hidden: usize,
-    mla: DeepSeek2Config,
-    rms_eps: f32,
-    rope_theta: f64,
-    rope_scaling: Scaling,
-    first_dense: usize,
-    n_experts: usize,
-    top_k: usize,
-    n_group: usize,
-    topk_group: usize,
-    routed_scale: f32,
-    norm_topk: bool,
-    idx_heads: usize,
-    idx_head_dim: usize,
-    idx_rope_dim: usize,
-    idx_topk: usize,
-    idx_k_norm_eps: f32,
-    share_groups: Vec<Option<usize>>,
-    indexer_is_full: Vec<bool>,
-    loop_start: usize,
-    hc_mult: usize,
+pub(super) struct GlmLoopPreludeCfg {
+    pub(super) hidden: usize,
+    pub(super) mla: DeepSeek2Config,
+    pub(super) rms_eps: f32,
+    pub(super) rope_theta: f64,
+    pub(super) rope_scaling: Scaling,
+    pub(super) first_dense: usize,
+    pub(super) n_experts: usize,
+    pub(super) top_k: usize,
+    pub(super) n_group: usize,
+    pub(super) topk_group: usize,
+    pub(super) routed_scale: f32,
+    pub(super) norm_topk: bool,
+    pub(super) idx_heads: usize,
+    pub(super) idx_head_dim: usize,
+    pub(super) idx_rope_dim: usize,
+    pub(super) idx_topk: usize,
+    pub(super) idx_k_norm_eps: f32,
+    pub(super) share_groups: Vec<Option<usize>>,
+    pub(super) indexer_is_full: Vec<bool>,
+    pub(super) loop_start: usize,
+    pub(super) loop_end: usize,
+    pub(super) loop_cycles: usize,
+    pub(super) loop_swa_window: usize,
+    pub(super) mtp_layers: usize,
+    pub(super) hc_mult: usize,
 }
 
-fn parse_glm_loop_cfg(root: &Json, num_layers: usize) -> Result<GlmLoopPreludeCfg> {
+pub(super) fn parse_glm_loop_cfg(root: &Json, num_layers: usize) -> Result<GlmLoopPreludeCfg> {
     let cfg = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(root);
     let get_u = |k: &str| cfg.get(k).and_then(Json::as_u64).and_then(|u| usize::try_from(u).ok());
     let need_u = |k: &str| get_u(k).ok_or_else(|| Error::Format(format!("config.json lacks {k}")));
@@ -214,7 +218,9 @@ fn parse_glm_loop_cfg(root: &Json, num_layers: usize) -> Result<GlmLoopPreludeCf
         routed_scale: get_f("routed_scaling_factor").unwrap_or(1.0) as f32,
         norm_topk: cfg.get("norm_topk_prob").and_then(Json::as_bool).unwrap_or(true),
         idx_heads, idx_head_dim, idx_rope_dim, idx_topk, idx_k_norm_eps,
-        share_groups, indexer_is_full, loop_start, hc_mult,
+        share_groups, indexer_is_full, loop_start, loop_end, loop_cycles, loop_swa_window,
+        mtp_layers: get_u("num_nextn_predict_layers").unwrap_or(0),
+        hc_mult,
     })
 }
 
@@ -229,7 +235,7 @@ fn mxfp8_dequant(q: u8, e: u8) -> f32 {
     }
 }
 
-fn load_linear(lease: &RingLease, name: &str) -> Result<Linear> {
+pub(super) fn load_linear(lease: &RingLease, name: &str) -> Result<Linear> {
     let w = lease.array(&format!("{name}.weight"))?;
     let bias = if lease.contains(&format!("{name}.bias")) {
         Some(lease.array(&format!("{name}.bias"))?)
@@ -239,11 +245,11 @@ fn load_linear(lease: &RingLease, name: &str) -> Result<Linear> {
     Ok(Linear::Dense { w, bias })
 }
 
-fn load_norm(lease: &RingLease, name: &str, eps: f32) -> Result<RmsNorm> {
+pub(super) fn load_norm(lease: &RingLease, name: &str, eps: f32) -> Result<RmsNorm> {
     Ok(RmsNorm { weight: lease.array(&format!("{name}.weight"))?, eps, zc_raw: None })
 }
 
-fn validate_moe_layer_catalog(
+pub(super) fn validate_moe_layer_catalog(
     catalog: &ShardCatalog,
     lp: &str,
     names: &[String],
@@ -407,7 +413,7 @@ fn load_expert_stack(
     Ok(Experts::Dense { w: stacked_arr })
 }
 
-fn load_glm_loop_dsa(
+pub(super) fn load_glm_loop_dsa(
     lease: &RingLease,
     lp: &str,
     layer_idx: usize,
@@ -505,7 +511,7 @@ fn load_glm_loop_dsa(
     Ok(Glm5DsaBlock { q_proj, kv_a, kv_a_norm, w_uk, w_uv, o_proj, indexer, share_group })
 }
 
-fn load_glm_loop_ffn(
+pub(super) fn load_glm_loop_ffn(
     lease: &RingLease,
     lp: &str,
     layer_idx: usize,
