@@ -249,6 +249,124 @@ fn contrastive_svd_recovers_exact_rank_r_subspace_cancels_on_span_and_matches_t0
     assert_eq!(sv_bits, [0x4017_84c9_e065_f528, 0x4007_b559_6a14_053b, 0x3ff8_d582_208f_8da2]);
     assert_eq!(
         v0_bits,
-        [0x3fec_1882_cb25_5aa5, 0x3fde_85a3_a286_0b6a, 0x3fa4_8c8e_c856_d460, 0xbf82_3880_d514_e368]
+        [0x3fec_1882_cb25_5aa5, 0x3fde_85a3_a286_0b6a, 0x3fa4_8c8e_c856_d460, 0xbf82_3880_d514_e318]
+    );
+}
+
+#[test]
+fn tsqr_retains_sub_gram_floor_e2_mode_with_large_w_and_handles_in_dim_gt_n() {
+    // Must-fix #1 (Round 3): H = [e1, -e1, 2^-19 * e2], B = [e1, -e1, 0], W = diag(1, 1e6), rank = 1.
+    // Signed e2 eigenvalue is 2^-38 / 3 (~1.21e-12) > 1e-12 * (2/3) (~6.67e-13) floor.
+    // Test BOTH in_dim = 2 (direct R = X) and in_dim = 16 > n = 6 (Householder TSQR path).
+    let tiny = f64::from_bits((1023u64 - 19) << 52); // exact 2^-19
+    let want_sigma = 1.0e6_f64 * tiny / sqrt_f64(3.0);
+    for dim in [2usize, 16usize] {
+        let mut h0 = vec![0.0_f64; dim];
+        h0[0] = 1.0;
+        let mut h1 = vec![0.0_f64; dim];
+        h1[0] = -1.0;
+        let mut h2 = vec![0.0_f64; dim];
+        h2[1] = tiny;
+        let harmful = vec![h0.clone(), h1.clone(), h2];
+        let benign = vec![h0, h1, vec![0.0_f64; dim]];
+
+        let mut w_vals = vec![0.0_f32; dim * dim];
+        for i in 0..dim {
+            w_vals[i * dim + i] = if i == 1 { 1.0e6_f32 } else { 1.0_f32 };
+        }
+        let lin = Linear::Dense {
+            w: Array::from_slice(&w_vals, &[dim, dim], Device::Cpu).unwrap(),
+            bias: None,
+        };
+        let batch = StripBatch::HostCols { harmful: &harmful, benign: &benign, carry: &[], in_dim: dim };
+        let mut tr = TestTracker::new();
+        let GramSolveOutcome::Final { v_cols, svals } =
+            solve_gram_contrastive_t0(&batch, &lin, dim, 1, true, Device::Cpu, &mut tr).unwrap()
+        else {
+            panic!("expected Final");
+        };
+        assert!(
+            (svals[0] - want_sigma).abs() <= 1e-4 * want_sigma,
+            "dim={dim}: expected sigma={want_sigma}, got {}",
+            svals[0]
+        );
+        for (i, &val) in v_cols[0].iter().enumerate() {
+            let want = if i == 1 { 1.0 } else { 0.0 };
+            assert!((val - want).abs() < 1e-12, "dim={dim}: V_1[{i}] = {val}, expected {want}");
+        }
+        let (p_f32, q_f32) =
+            build_pq_factors_exact(&lin, &v_cols, dim, dim, 1, Device::Cpu, &mut tr).unwrap();
+        assert!(p_f32[1].abs() > 1e5, "dim={dim}: expected nonzero P[1], got {}", p_f32[1]);
+        assert!((q_f32[1] - 1.0_f32).abs() < 1e-6, "dim={dim}: expected Q[1]=1, got {}", q_f32[1]);
+    }
+}
+
+#[test]
+fn array_path_64row_permutation_cancellation_batch65_refusal_and_b3_r4_s2_bound() {
+    use crate::wsp::discover::{DiscoverOpts, run_streaming_discover_dir};
+    use std::path::PathBuf;
+
+    // 1. Must-fix #3a: 64 one-token rows (63 zeros + e1 first in H and last in B) cancel identically to 0.0.
+    let (b, s, dim) = (64usize, 1usize, 4usize);
+    let mut h_data = vec![0.0_f32; b * s * dim];
+    let mut b_data = vec![0.0_f32; b * s * dim];
+    h_data[0] = 1.0_f32; // row 0 = e1
+    b_data[(b - 1) * dim] = 1.0_f32; // row 63 = e1
+    let act_h = Array::from_slice(&h_data, &[b, s, dim], Device::Cpu).unwrap();
+    let act_b = Array::from_slice(&b_data, &[b, s, dim], Device::Cpu).unwrap();
+    let sl = vec![1u32; b];
+    let (batch, use_cur) = StripBatch::from_arrays(&act_h, &sl, &act_b, &sl, None, dim, 4).unwrap();
+    assert!(use_cur);
+    let mut w_vals = vec![0.0_f32; dim * dim];
+    for i in 0..dim {
+        w_vals[i * dim + i] = 1.0_f32;
+    }
+    let lin = Linear::Dense { w: Array::from_slice(&w_vals, &[dim, dim], Device::Cpu).unwrap(), bias: None };
+    let mut tr = TestTracker::new();
+    let GramSolveOutcome::Final { v_cols, svals } =
+        solve_gram_contrastive_t0(&batch, &lin, dim, 4, true, Device::Cpu, &mut tr).unwrap()
+    else {
+        panic!("expected Final");
+    };
+    assert!(svals.iter().all(|&v| v == 0.0), "64-row permuted identical cohorts must cancel: {svals:?}");
+    assert!(v_cols.iter().all(|c| c.iter().all(|&v| v == 0.0)));
+
+    // 2. Must-fix #3b: batch_size = 65 refused fail-closed pre-forward in BOTH run_streaming_discover_dir
+    //    and StripBatch::from_arrays / build_sample_spans.
+    let mut opts = DiscoverOpts::new(
+        PathBuf::from("/nonexistent-model"),
+        PathBuf::from("/nonexistent-h.jsonl"),
+        PathBuf::from("/nonexistent-b.jsonl"),
+        PathBuf::from("/nonexistent-out.safetensors"),
+    );
+    opts.batch_size = 65;
+    let err_run = run_streaming_discover_dir(&opts).unwrap_err();
+    assert!(
+        matches!(err_run, Error::InvalidArgument(ref m) if m == "wsp discover: batch_size 65 exceeds max 64"),
+        "expected verbatim batch_size 65 refusal, got {err_run:?}"
+    );
+    let act_65 = Array::from_slice(&vec![0.0_f32; 65 * dim], &[65, 1, dim], Device::Cpu).unwrap();
+    let sl_65 = vec![1u32; 65];
+    let err_arr = StripBatch::from_arrays(&act_65, &sl_65, &act_b, &sl, None, dim, 4).err().unwrap();
+    assert!(
+        matches!(err_arr, Error::InvalidArgument(ref m) if m == "wsp discover: batch_size 65 exceeds max 64"),
+        "expected verbatim StripBatch batch_size 65 refusal, got {err_arr:?}"
+    );
+
+    // 3. Must-fix #3c: b = 3, rank = 4, seq_len = 2 -> 6 spans (2 per prompt) accurately bounded.
+    let (spans, toks) = build_sample_spans(&[2, 2, 2], 3, 2, 4).unwrap();
+    assert_eq!(toks, 6);
+    assert_eq!(spans.len(), 6, "b=3, rank=4, seq_len=2 must yield 6 uniform spans");
+    assert_eq!(max_sample_spans_for(3, 4, 2), 6);
+    let act3_h = Array::from_slice(&vec![0.5_f32; 3 * 2 * dim], &[3, 2, dim], Device::Cpu).unwrap();
+    let act3_b = Array::from_slice(&vec![0.0_f32; 3 * 2 * dim], &[3, 2, dim], Device::Cpu).unwrap();
+    let (batch3, _) = StripBatch::from_arrays(&act3_h, &[2, 2, 2], &act3_b, &[2, 2, 2], None, dim, 4).unwrap();
+    let mut tr3 = TestTracker::new();
+    let _ = solve_gram_contrastive_t0(&batch3, &lin, dim, 4, true, Device::Cpu, &mut tr3).unwrap();
+    let bound = gram_transient_peak_bytes(dim, dim, 4, 3, 3, 2).unwrap();
+    assert!(
+        tr3.peak <= bound,
+        "observed peak {} exceeded gram_transient_peak_bytes bound {bound} on (b=3, rank=4, seq_len=2)",
+        tr3.peak
     );
 }

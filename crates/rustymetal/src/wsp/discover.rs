@@ -17,6 +17,7 @@ use super::discover_pass::{
     AccumBudget, accumulate_or_finalize_target, build_layer_plan, forward_ffn_chunked_exact,
     load_loop_gates_unmapped, preflight_discover_accum_budget, push_zero_target, run_dsa_step_exact,
 };
+use super::discover_svd::MAX_CONTRASTIVE_SAMPLES;
 use super::edit_bundle::EditModule;
 use super::identity::MAX_W0_CONFIG_BYTES;
 use super::prelude::{PRELUDE_EXEC_MODE, PreludeModelSpec};
@@ -138,6 +139,12 @@ pub fn run_streaming_discover_dir_with_final_hidden(
         return Err(Error::InvalidArgument(
             "wsp discover: batch_size, seq_len, and moe_chunk_tokens must be >= 1".into(),
         ));
+    }
+    if opts.batch_size > MAX_CONTRASTIVE_SAMPLES {
+        return Err(Error::InvalidArgument(format!(
+            "wsp discover: batch_size {} exceeds max {MAX_CONTRASTIVE_SAMPLES}",
+            opts.batch_size
+        )));
     }
     check_write_destination(&opts.out_path, &[&opts.model_dir, &opts.harmful_path, &opts.benign_path])?;
 
