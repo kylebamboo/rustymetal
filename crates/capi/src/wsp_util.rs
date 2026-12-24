@@ -234,8 +234,15 @@ pub(crate) fn apply_op_locked(
     if slot.model_slot.epoch.load(Ordering::SeqCst) != slot.expected_epoch {
         return Err(FfiError::InvalidArg("model epoch changed outside WSP session".into()));
     }
-    slot.session.apply(&mut model, op)?;
-    slot.model_slot.wsp_dirty.store(true, Ordering::SeqCst);
+    let before = model.wsp_edit_epoch();
+    if let Err(e) = slot.session.apply(&mut model, op) {
+        if model.wsp_edit_epoch() != before {
+            slot.model_slot.wsp_dirty.store(model.wsp_mutated(), Ordering::SeqCst);
+            slot.expected_epoch = slot.model_slot.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        }
+        return Err(e.into());
+    }
+    slot.model_slot.wsp_dirty.store(model.wsp_mutated(), Ordering::SeqCst);
     slot.expected_epoch = slot.model_slot.epoch.fetch_add(1, Ordering::SeqCst) + 1;
     Ok(())
 }

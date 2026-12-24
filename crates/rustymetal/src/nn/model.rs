@@ -129,6 +129,11 @@ impl LlamaModel {
         self.wsp_patch_digest
     }
 
+    /// Monotonic counter incremented on every WSP weight write, rollback write, or rollback failure.
+    pub fn wsp_edit_epoch(&self) -> u64 {
+        self.wsp_edit_epoch
+    }
+
     /// Effective matmul schedule: `MatmulImpl::Fast` when `self.exec_mode == ExecMode::Fast`,
     /// otherwise `self.matmul_impl`.
     pub fn effective_matmul(&self) -> crate::MatmulImpl {

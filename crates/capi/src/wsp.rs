@@ -180,7 +180,20 @@ pub extern "C" fn rx_wsp_rollback(handle: u64) -> i32 {
         let model_slot = slot.model_slot.clone();
         let was_poisoned = model_slot.lock.is_poisoned();
         let mut model = model_slot.lock.write().unwrap_or_else(|e| e.into_inner());
-        let rolled = slot.session.rollback(&mut model)?;
+        let before = model.wsp_edit_epoch();
+        let rolled = match slot.session.rollback(&mut model) {
+            Ok(rolled) => rolled,
+            Err(e) => {
+                if model.wsp_edit_epoch() != before {
+                    model_slot.wsp_dirty.store(model.wsp_mutated(), Ordering::SeqCst);
+                    let prev = model_slot.epoch.fetch_add(1, Ordering::SeqCst);
+                    if slot.expected_epoch == prev {
+                        slot.expected_epoch = prev + 1;
+                    }
+                }
+                return Err(e.into());
+            }
+        };
         if was_poisoned && !rolled {
             return Err(FfiError::Internal(
                 "cannot recover poisoned model without an open snapshot".into(),
@@ -614,7 +627,7 @@ pub extern "C" fn rx_wsp_scale_expert_scalar(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod slice_b_tests {
+pub(crate) mod slice_b_tests {
     use super::*;
     use crate::models::{rx_cache_free, rx_cache_new, rx_model_forward, rx_model_free, rx_model_load_safetensors};
     use crate::{RX_ERR_INTERNAL, RX_ERR_INVALID_ARGUMENT, RX_ERR_INVALID_HANDLE, RX_OK, rx_array_free, rx_last_error};
@@ -626,7 +639,7 @@ mod slice_b_tests {
         unsafe { CStr::from_ptr(rx_last_error()) }.to_string_lossy().into_owned()
     }
 
-    fn write_g4_1l(dir: &std::path::Path, num_e: usize, scale_bf16: bool, raw_scales: &[u32]) {
+    pub(crate) fn write_g4_1l(dir: &std::path::Path, num_e: usize, scale_bf16: bool, raw_scales: &[u32]) {
         let (d, h, hkv, hd, f, im, v, top_k) = (16usize, 2, 1, 8, 16, 8, 16, num_e.min(2));
         let cfg = format!(
             r#"{{"model_type":"gemma4","text_config":{{"model_type":"gemma4_text","hidden_size":{d},"num_hidden_layers":1,"num_attention_heads":{h},"num_key_value_heads":{hkv},"head_dim":{hd},"global_head_dim":{hd},"num_global_key_value_heads":{hkv},"attention_k_eq_v":false,"intermediate_size":{f},"moe_intermediate_size":{im},"num_experts":{num_e},"top_k_experts":{top_k},"enable_moe_block":true,"vocab_size":{v},"rms_norm_eps":1e-6,"sliding_window":4,"tie_word_embeddings":false,"hidden_activation":"gelu_pytorch_tanh","final_logit_softcapping":30.0,"layer_types":["sliding_attention"],"rope_parameters":{{"sliding_attention":{{"rope_type":"default","rope_theta":10000.0}}}}}}}}"#

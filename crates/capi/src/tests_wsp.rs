@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // unit test code
 //! FFI soundness, locking, budget, epoch-invalidation, and out-of-order-free tests for `wsp.rs`.
 
-use crate::generate::{rx_model_lora_detach, rx_model_lora_load};
+use crate::generate::{
+    RX_EXEC_MODE_FAST, rx_model_lora_detach, rx_model_lora_load, rx_model_set_exec_mode,
+};
 use crate::models::{
     rx_cache_free, rx_cache_new, rx_model_forward, rx_model_free, rx_model_load_safetensors,
 };
@@ -10,17 +12,24 @@ use crate::wsp::{
     rx_wsp_apply_scale_attention_head, rx_wsp_apply_scale_columns, rx_wsp_commit,
     rx_wsp_edit_opts_default, rx_wsp_export_edits_json, rx_wsp_forwards_remaining,
     rx_wsp_generate_greedy, rx_wsp_locate_attention_heads, rx_wsp_locate_down_proj_columns,
-    rx_wsp_rollback, rx_wsp_session_free, rx_wsp_session_new, rx_wsp_snapshot,
+    rx_wsp_rollback, rx_wsp_scale_expert_scalar, rx_wsp_session_free, rx_wsp_session_new,
+    rx_wsp_snapshot,
 };
+use crate::wsp_state::{rx_wsp_session_load_state, rx_wsp_session_save_state};
 use crate::{
-    FfiError, RX_ERR_BUDGET_EXCEEDED, RX_ERR_INTERNAL, RX_ERR_INVALID_ARGUMENT,
-    RX_ERR_INVALID_HANDLE, RX_ERR_UNSUPPORTED, RX_OK, llama_models, rx_array_free, rx_array_size,
-    rx_array_to_bits, rx_last_error, wsp_sessions,
+    FfiError, ModelSlot, RX_ERR_BUDGET_EXCEEDED, RX_ERR_INTERNAL, RX_ERR_INVALID_ARGUMENT,
+    RX_ERR_INVALID_HANDLE, RX_ERR_UNSUPPORTED, RX_OK, arrays, kv_caches, llama_models,
+    rx_array_free, rx_array_size, rx_array_to_bits, rx_last_error, wsp_sessions,
 };
 use crate::wsp_util::{ActiveSessionGuard, lock_session};
+use rustymetal::wsp::DIRTY_MODEL_LOAD_ERR;
+use rustymetal::wsp::mutate::{
+    set_write_columns_post_submit_fail_for_test, set_write_scalars_post_submit_fail_for_test,
+};
 use rustymetal::{Array, Device, Dtype, safetensors};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn make_tmp_dir(tag: &str) -> PathBuf {
@@ -416,5 +425,317 @@ fn wsp_capi_poison_recovery_and_active_session_guard_unwind() {
     assert!(model_slot.lock.is_poisoned(), "free without open snapshot must keep model poisoned");
 
     assert_eq!(rx_model_free(model), RX_OK);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const STALE_KV_CACHE_ERR: &str =
+    "stale KV cache: the model's LoRA adapter or execution mode changed after this cache was created; \
+     free it and create a new one with rx_cache_new";
+
+struct PostSubmitFailGuard;
+impl PostSubmitFailGuard {
+    fn arm_columns(count: usize) -> Self { set_write_columns_post_submit_fail_for_test(count); Self }
+    fn arm_scalars(count: usize) -> Self { set_write_scalars_post_submit_fail_for_test(count); Self }
+}
+impl Drop for PostSubmitFailGuard {
+    fn drop(&mut self) {
+        set_write_columns_post_submit_fail_for_test(0);
+        set_write_scalars_post_submit_fail_for_test(0);
+    }
+}
+
+fn scale_cols(sess: u64, cols: &[usize], scale: f32) -> i32 {
+    // SAFETY: Valid session handle and aligned column slice.
+    unsafe { rx_wsp_apply_scale_columns(sess, 0, 1, cols.as_ptr(), cols.len(), scale) }
+}
+
+fn load_model_and_slot(dir: &Path) -> (u64, Arc<ModelSlot>) {
+    let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+    let mut m = 0u64;
+    // SAFETY: `c_dir` is a valid C string and `m` is an aligned stack output pointer.
+    unsafe { assert_eq!(rx_model_load_safetensors(c_dir.as_ptr(), TEST_C_DEV, &mut m), RX_OK); }
+    let slot = llama_models().get_cloned(m).ok().unwrap();
+    (m, slot)
+}
+
+fn new_cache(m: u64) -> u64 {
+    let mut c = 0u64;
+    // SAFETY: Valid model handle and aligned stack output pointer.
+    unsafe { assert_eq!(rx_cache_new(m, &mut c), RX_OK); }
+    c
+}
+
+fn new_session(m: u64, budget: u64) -> u64 {
+    let mut s = 0u64;
+    // SAFETY: Valid model handle and aligned stack output pointer.
+    unsafe { assert_eq!(rx_wsp_session_new(m, budget, &mut s), RX_OK); }
+    s
+}
+
+fn assert_stale_kv_rejected(model: u64, cache: u64, prompt: &[u32]) {
+    let mut logits = 0u64;
+    // SAFETY: Valid handles, aligned output pointer, and valid prompt slice.
+    let rc = unsafe { rx_model_forward(model, cache, prompt.as_ptr(), prompt.len(), true, &mut logits) };
+    assert_eq!((rc, last_err_str().as_str(), logits), (RX_ERR_INVALID_ARGUMENT, STALE_KV_CACHE_ERR, 0));
+}
+
+fn assert_model_handles_released(model: u64, slot: &Arc<ModelSlot>) {
+    assert_eq!(kv_caches().count_where(|c| c.model == model), 0, "leaked KvCache handle");
+    assert_eq!(
+        wsp_sessions().count_where(|s| Arc::ptr_eq(&s.lock().unwrap_or_else(|e| e.into_inner()).model_slot, slot)),
+        0,
+        "leaked WSP session handle"
+    );
+    assert_eq!(Arc::strong_count(slot), 1, "ModelSlot still retained after rx_model_free");
+}
+
+#[test]
+fn wsp_capi_dirty_apply_syncs_epoch_and_dirty_flag_with_0_ulp_rollback() {
+    let prompt = [1u32, 3, 5];
+
+    // 1. `rx_wsp_apply_scale_columns` post-submit dirty write + 0-ULP clean rollback recovery.
+    let dir = make_tmp_dir("dirty-apply-cols");
+    write_tiny_qwen3(&dir);
+    let (m, slot) = load_model_and_slot(&dir);
+    let base_bits = forward_bits(m, &prompt);
+    let (pre_cache, sess) = (new_cache(m), new_session(m, 4));
+    let entry = wsp_sessions().get_cloned(sess).ok().unwrap();
+    assert_eq!(rx_wsp_snapshot(sess), RX_OK);
+    let (edit0, ep0) = (slot.lock.read().unwrap().wsp_edit_epoch(), slot.epoch.load(Ordering::SeqCst));
+    assert!(!slot.wsp_dirty.load(Ordering::SeqCst));
+
+    let cols = [0usize, 2];
+    let rc = { let _g = PostSubmitFailGuard::arm_columns(1); scale_cols(sess, &cols, 0.25) };
+    assert_eq!(rc, RX_ERR_INTERNAL);
+    assert!(last_err_str().contains("write_columns_inplace: injected post-submit failure"));
+    assert_eq!(slot.lock.read().unwrap().wsp_edit_epoch(), edit0 + 1);
+    assert!(slot.lock.read().unwrap().wsp_mutated() && slot.wsp_dirty.load(Ordering::SeqCst));
+    assert_eq!((slot.epoch.load(Ordering::SeqCst), entry.lock().unwrap().expected_epoch), (ep0 + 1, ep0 + 1));
+    assert_stale_kv_rejected(m, pre_cache, &prompt);
+    assert_eq!(rx_cache_free(pre_cache), RX_OK);
+    assert_ne!(forward_bits(m, &prompt), base_bits);
+
+    assert_eq!(rx_wsp_rollback(sess), RX_OK);
+    assert!(!slot.wsp_dirty.load(Ordering::SeqCst) && !slot.lock.read().unwrap().wsp_mutated());
+    assert_eq!(forward_bits(m, &prompt), base_bits);
+    drop(entry);
+    assert_eq!((rx_wsp_session_free(sess), rx_model_free(m)), (RX_OK, RX_OK));
+    assert_model_handles_released(m, &slot);
+    drop(slot);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. `rx_wsp_scale_expert_scalar` post-submit dirty write + 0-ULP clean rollback recovery.
+    let g4_dir = make_tmp_dir("dirty-apply-scalar");
+    let raw_s = [(-0.0_f32).to_bits(), 0x0000_0001_u32, 1.25_f32.to_bits(), (-0.75_f32).to_bits()];
+    crate::wsp::slice_b_tests::write_g4_1l(&g4_dir, 4, false, &raw_s);
+    let (m_g4, g4_slot) = load_model_and_slot(&g4_dir);
+    let g4_base = forward_bits(m_g4, &prompt);
+    let (pre_g4, s_g4) = (new_cache(m_g4), new_session(m_g4, 4));
+    let g4_entry = wsp_sessions().get_cloned(s_g4).ok().unwrap();
+    assert_eq!(rx_wsp_snapshot(s_g4), RX_OK);
+    let (g4_ed0, g4_ep0) = (g4_slot.lock.read().unwrap().wsp_edit_epoch(), g4_slot.epoch.load(Ordering::SeqCst));
+    assert!(!g4_slot.wsp_dirty.load(Ordering::SeqCst));
+
+    let rc = { let _g = PostSubmitFailGuard::arm_scalars(1); rx_wsp_scale_expert_scalar(s_g4, 0, 2, 0.5) };
+    assert_eq!(rc, RX_ERR_INTERNAL);
+    assert!(last_err_str().contains("write_scalars_f32_inplace: injected post-submit failure"));
+    assert_eq!(g4_slot.lock.read().unwrap().wsp_edit_epoch(), g4_ed0 + 1);
+    assert!(g4_slot.lock.read().unwrap().wsp_mutated() && g4_slot.wsp_dirty.load(Ordering::SeqCst));
+    assert_eq!((g4_slot.epoch.load(Ordering::SeqCst), g4_entry.lock().unwrap().expected_epoch), (g4_ep0 + 1, g4_ep0 + 1));
+    assert_stale_kv_rejected(m_g4, pre_g4, &prompt);
+    assert_eq!(rx_cache_free(pre_g4), RX_OK);
+
+    assert_eq!(rx_wsp_rollback(s_g4), RX_OK);
+    assert!(!g4_slot.wsp_dirty.load(Ordering::SeqCst) && !g4_slot.lock.read().unwrap().wsp_mutated());
+    assert_eq!(forward_bits(m_g4, &prompt), g4_base);
+    let restored = g4_slot.lock.read().unwrap().gemma4.as_ref().unwrap().layers[0]
+        .moe.as_ref().unwrap().down_exps_scale.as_ref().unwrap().to_bits().unwrap();
+    assert_eq!(restored, raw_s);
+    drop(g4_entry);
+    assert_eq!((rx_wsp_session_free(s_g4), rx_model_free(m_g4)), (RX_OK, RX_OK));
+    assert_model_handles_released(m_g4, &g4_slot);
+    drop(g4_slot);
+    let _ = std::fs::remove_dir_all(&g4_dir);
+}
+
+#[test]
+fn wsp_capi_clean_apply_error_preserves_epoch_dirty_flag_and_kv_cache() {
+    let dir = make_tmp_dir("clean-apply-err");
+    write_tiny_qwen3(&dir);
+    let (m, slot) = load_model_and_slot(&dir);
+    let (cache, sess) = (new_cache(m), new_session(m, 4));
+    let entry = wsp_sessions().get_cloned(sess).ok().unwrap();
+    let (ed0, ep0, exp0) = (
+        slot.lock.read().unwrap().wsp_edit_epoch(),
+        slot.epoch.load(Ordering::SeqCst),
+        entry.lock().unwrap().expected_epoch,
+    );
+    assert!(!slot.wsp_dirty.load(Ordering::SeqCst));
+
+    assert_eq!(scale_cols(sess, &[9999], 0.5), RX_ERR_INVALID_ARGUMENT);
+    assert_eq!(slot.lock.read().unwrap().wsp_edit_epoch(), ed0);
+    assert!(!slot.wsp_dirty.load(Ordering::SeqCst));
+    assert_eq!((slot.epoch.load(Ordering::SeqCst), entry.lock().unwrap().expected_epoch), (ep0, exp0));
+
+    let unique_prompt = [1u32, 2, 3, 4, 5, 6, 7];
+    let unique_shape = [unique_prompt.len(), 16usize];
+    assert_eq!(arrays().count_where(|a| a.shape() == unique_shape), 0);
+    let mut logits = 0u64;
+    // SAFETY: Valid handles, prompt slice, and aligned output pointer.
+    unsafe {
+        assert_eq!(rx_model_forward(m, cache, unique_prompt.as_ptr(), unique_prompt.len(), false, &mut logits), RX_OK);
+    }
+    assert_eq!(arrays().count_where(|a| a.shape() == unique_shape), 1);
+    assert_eq!(rx_array_free(logits), RX_OK);
+    assert_eq!(arrays().count_where(|a| a.shape() == unique_shape), 0);
+
+    drop(entry);
+    assert_eq!((rx_cache_free(cache), rx_wsp_session_free(sess), rx_model_free(m)), (RX_OK, RX_OK, RX_OK));
+    assert_model_handles_released(m, &slot);
+    drop(slot);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wsp_capi_dirty_rollback_syncs_epoch_preserves_poison_and_external_drift() {
+    let (prompt, cols) = ([1u32, 3, 5], [0usize, 2]);
+
+    // 1. Dirty rollback under poisoned locks preserves poison, retains frame, and bumps epoch.
+    let dir1 = make_tmp_dir("dirty-rb-poison");
+    write_tiny_qwen3(&dir1);
+    let (m1, slot1) = load_model_and_slot(&dir1);
+    let base1 = forward_bits(m1, &prompt);
+    let s1 = new_session(m1, 4);
+    assert_eq!((rx_wsp_snapshot(s1), scale_cols(s1, &cols, 0.25)), (RX_OK, RX_OK));
+    let cache1 = new_cache(m1);
+    let entry1 = wsp_sessions().get_cloned(s1).ok().unwrap();
+    let (e1p, s1p) = (entry1.clone(), slot1.clone());
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let (_s, _m) = (e1p.lock().unwrap(), s1p.lock.write().unwrap());
+        panic!("poison before dirty rollback");
+    }));
+    assert!(entry1.is_poisoned() && slot1.lock.is_poisoned());
+
+    let ed0 = slot1.lock.read().unwrap_or_else(|e| e.into_inner()).wsp_edit_epoch();
+    let ep0 = slot1.epoch.load(Ordering::SeqCst);
+    assert_eq!({ let _g = PostSubmitFailGuard::arm_columns(1); rx_wsp_rollback(s1) }, RX_ERR_INTERNAL);
+    assert_eq!(entry1.lock().unwrap_or_else(|e| e.into_inner()).session.open_snapshots(), 1);
+    assert_eq!(slot1.lock.read().unwrap_or_else(|e| e.into_inner()).wsp_edit_epoch(), ed0 + 1);
+    assert!(slot1.wsp_dirty.load(Ordering::SeqCst));
+    assert_eq!(
+        (slot1.epoch.load(Ordering::SeqCst), entry1.lock().unwrap_or_else(|e| e.into_inner()).expected_epoch),
+        (ep0 + 1, ep0 + 1)
+    );
+    assert!(slot1.lock.is_poisoned() && entry1.is_poisoned());
+    assert_eq!(rx_wsp_rollback(s1), RX_OK);
+    assert!(!slot1.lock.is_poisoned() && !entry1.is_poisoned());
+    assert_stale_kv_rejected(m1, cache1, &prompt);
+    assert_eq!(forward_bits(m1, &prompt), base1);
+    drop(entry1);
+    assert_eq!((rx_cache_free(cache1), rx_wsp_session_free(s1), rx_model_free(m1)), (RX_OK, RX_OK, RX_OK));
+    assert_model_handles_released(m1, &slot1);
+    drop(slot1);
+    let _ = std::fs::remove_dir_all(&dir1);
+
+    // 2. Dirty rollback without poison rejects post-edit cache and preserves `rx_model_set_exec_mode` drift.
+    let dir2 = make_tmp_dir("dirty-rb-drift");
+    write_tiny_qwen3(&dir2);
+    let (m2, slot2) = load_model_and_slot(&dir2);
+    let s2 = new_session(m2, 4);
+    assert_eq!((rx_wsp_snapshot(s2), scale_cols(s2, &cols, 0.25)), (RX_OK, RX_OK));
+    let post_edit_cache = new_cache(m2);
+    let entry2 = wsp_sessions().get_cloned(s2).ok().unwrap();
+    let ep2 = slot2.epoch.load(Ordering::SeqCst);
+
+    assert_eq!({ let _g = PostSubmitFailGuard::arm_columns(1); rx_wsp_rollback(s2) }, RX_ERR_INTERNAL);
+    assert_eq!(entry2.lock().unwrap().session.open_snapshots(), 1);
+    assert!(slot2.wsp_dirty.load(Ordering::SeqCst));
+    assert_eq!((slot2.epoch.load(Ordering::SeqCst), entry2.lock().unwrap().expected_epoch), (ep2 + 1, ep2 + 1));
+    assert_stale_kv_rejected(m2, post_edit_cache, &prompt);
+    assert_eq!(rx_cache_free(post_edit_cache), RX_OK);
+
+    assert_eq!(rx_model_set_exec_mode(m2, RX_EXEC_MODE_FAST), RX_OK);
+    assert_eq!((slot2.epoch.load(Ordering::SeqCst), entry2.lock().unwrap().expected_epoch), (ep2 + 2, ep2 + 1));
+    let post_drift_cache = new_cache(m2);
+    assert_eq!({ let _g = PostSubmitFailGuard::arm_columns(1); rx_wsp_rollback(s2) }, RX_ERR_INTERNAL);
+    assert_eq!(entry2.lock().unwrap().session.open_snapshots(), 1);
+    assert!(slot2.wsp_dirty.load(Ordering::SeqCst));
+    assert_eq!((slot2.epoch.load(Ordering::SeqCst), entry2.lock().unwrap().expected_epoch), (ep2 + 3, ep2 + 1));
+    assert_stale_kv_rejected(m2, post_drift_cache, &prompt);
+    assert_eq!(rx_cache_free(post_drift_cache), RX_OK);
+    assert_eq!((scale_cols(s2, &cols, 0.5), last_err_str().as_str()), (RX_ERR_INVALID_ARGUMENT, "model epoch changed outside WSP session"));
+
+    drop(entry2);
+    assert_eq!((rx_wsp_session_free(s2), rx_model_free(m2)), (RX_OK, RX_OK));
+    assert_model_handles_released(m2, &slot2);
+    drop(slot2);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn wsp_capi_dirty_session_free_and_load_state_rollback_errors() {
+    let (prompt, cols) = ([1u32, 3, 5], [0usize]);
+    let dir = make_tmp_dir("dirty-free-and-load");
+    write_tiny_qwen3(&dir);
+    let state_path = dir.join("session_state.json");
+    let c_state = CString::new(state_path.to_str().unwrap()).unwrap();
+
+    // Save a valid 1-edit session state for the `load_state` replay+rollback fault test.
+    let (m_save, _) = load_model_and_slot(&dir);
+    let s_save = new_session(m_save, 4);
+    assert_eq!(scale_cols(s_save, &cols, 0.5), RX_OK);
+    // SAFETY: Valid session handle and valid C string.
+    unsafe { assert_eq!(rx_wsp_session_save_state(s_save, c_state.as_ptr()), RX_OK); }
+    assert_eq!((rx_wsp_session_free(s_save), rx_model_free(m_save)), (RX_OK, RX_OK));
+
+    // 1. Dirty `rx_wsp_session_free` rollback error.
+    let (m1, slot1) = load_model_and_slot(&dir);
+    let s1 = new_session(m1, 4);
+    assert_eq!((rx_wsp_snapshot(s1), scale_cols(s1, &cols, 0.25)), (RX_OK, RX_OK));
+    let pre_free_cache = new_cache(m1);
+    let ep1 = slot1.epoch.load(Ordering::SeqCst);
+
+    assert_eq!({ let _g = PostSubmitFailGuard::arm_columns(1); rx_wsp_session_free(s1) }, RX_ERR_INTERNAL);
+    assert!(last_err_str().contains("write_columns_inplace: injected post-submit failure"));
+    assert!(slot1.wsp_dirty.load(Ordering::SeqCst) && slot1.lock.read().unwrap().wsp_mutated());
+    assert_eq!((slot1.epoch.load(Ordering::SeqCst), slot1.active_wsp_session.load(Ordering::SeqCst)), (ep1 + 1, 0));
+    assert_stale_kv_rejected(m1, pre_free_cache, &prompt);
+    assert_eq!(rx_cache_free(pre_free_cache), RX_OK);
+    let mut next_s1 = 0u64;
+    // SAFETY: Valid handle, C string, and aligned output pointer.
+    let rc1 = unsafe { rx_wsp_session_load_state(m1, 4, c_state.as_ptr(), &mut next_s1) };
+    assert_eq!((rc1, next_s1, last_err_str()), (RX_ERR_INVALID_ARGUMENT, 0, format!("invalid argument: {DIRTY_MODEL_LOAD_ERR}")));
+    assert_eq!(rx_model_free(m1), RX_OK);
+    assert_model_handles_released(m1, &slot1);
+    drop(slot1);
+
+    // 2. Dirty `rx_wsp_session_load_state` replay + rollback error.
+    let (m2, slot2) = load_model_and_slot(&dir);
+    let pre_load_cache = new_cache(m2);
+    let ep2 = slot2.epoch.load(Ordering::SeqCst);
+    let mut loaded_s = 0u64;
+    let rc2 = {
+        let _g = PostSubmitFailGuard::arm_columns(2);
+        // SAFETY: Valid handle, C string, and aligned output pointer.
+        unsafe { rx_wsp_session_load_state(m2, 4, c_state.as_ptr(), &mut loaded_s) }
+    };
+    assert_eq!((rc2, loaded_s), (RX_ERR_INTERNAL, 0));
+    assert_eq!(
+        last_err_str(),
+        "internal error: WSP session replay failed (internal error: write_columns_inplace: injected post-submit failure); \
+         rollback also failed (internal error: write_columns_inplace: injected post-submit failure); \
+         model weights may be partially mutated"
+    );
+    assert!(slot2.wsp_dirty.load(Ordering::SeqCst) && slot2.lock.read().unwrap().wsp_mutated());
+    assert_eq!((slot2.epoch.load(Ordering::SeqCst), slot2.active_wsp_session.load(Ordering::SeqCst)), (ep2 + 1, 0));
+    assert_stale_kv_rejected(m2, pre_load_cache, &prompt);
+    assert_eq!(rx_cache_free(pre_load_cache), RX_OK);
+    let mut retry_s = 0u64;
+    // SAFETY: Valid handle, C string, and aligned output pointer.
+    let rc3 = unsafe { rx_wsp_session_load_state(m2, 4, c_state.as_ptr(), &mut retry_s) };
+    assert_eq!((rc3, retry_s, last_err_str()), (RX_ERR_INVALID_ARGUMENT, 0, format!("invalid argument: {DIRTY_MODEL_LOAD_ERR}")));
+    assert_eq!(rx_model_free(m2), RX_OK);
+    assert_model_handles_released(m2, &slot2);
+    drop(slot2);
     let _ = std::fs::remove_dir_all(&dir);
 }

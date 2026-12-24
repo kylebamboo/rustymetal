@@ -131,9 +131,10 @@ pub(crate) fn llama_models() -> &'static Registry<Arc<ModelSlot>> {
     REG.get_or_init(Registry::new)
 }
 
-/// A registered causal decoder: the model under its lock plus an `epoch` that every successful
-/// weight or execution-mode change (LoRA attach / detach, WSP apply/rollback, `rx_model_set_exec_mode`)
-/// increments, and `active_wsp_session` (`0` = none, else owning WSP session handle).
+/// A registered causal decoder: the model under its lock plus an `epoch` that every weight or
+/// execution-mode change (LoRA attach / detach, WSP apply/rollback including dirty post-submit
+/// errors, session free, `rx_model_set_exec_mode`) increments, and `active_wsp_session` (`0` =
+/// none, else owning WSP session handle).
 pub(crate) struct ModelSlot {
     pub(crate) lock: RwLock<rustymetal::nn::LlamaModel>,
     pub(crate) epoch: AtomicU64,
