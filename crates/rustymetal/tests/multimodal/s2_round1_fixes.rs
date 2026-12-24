@@ -286,19 +286,20 @@ fn build_tiny_eurobert(dev: Device, max_pos: usize) -> BertModel {
 }
 
 /// Independent pre-Slice-2 Qwen4 ViT `Array` graph (1 layer, `Array::try_attention` +
-/// `gemma4::gelu_tanh_f32` directly, or `Array::try_fast_flash_attention` when `use_fast_flash`).
+/// `gemma4::gelu_tanh_f32` directly, or `Array::try_flash_attention` (`Prim::FlashAttention` ->
+/// T2 `flash::encode_gpu` directly) when `use_t2_flash`).
 fn independent_qwen4_graph(
     raw: &HashMap<String, Vec<f32>>,
     (e, heads, ff, patch, proj): (usize, usize, usize, usize, usize),
     img: &RgbImage,
     dev: Device,
-    use_fast_flash: bool,
+    use_t2_flash: bool,
 ) -> Vec<f32> {
     let (w, h) = (img.width as usize, img.height as usize);
     let (gw, gh) = (w / patch, h / patch);
     let n = gw * gh;
     let d = e / heads;
-    let mm = if use_fast_flash { MatmulImpl::Fast } else { MatmulImpl::Exact };
+    let mm = if use_t2_flash { MatmulImpl::Fast } else { MatmulImpl::Exact };
     let mut planar = vec![0f32; 3 * w * h];
     for y in 0..h {
         for x in 0..w {
@@ -369,8 +370,8 @@ fn independent_qwen4_graph(
     let q = part(0).try_rope(&cos, &sin, false).unwrap();
     let kk = part(1).try_rope(&cos, &sin, false).unwrap();
     let v = part(2);
-    let a = if use_fast_flash {
-        Array::try_fast_flash_attention(&q, &kk, &v, scale, AttnMask::None).unwrap()
+    let a = if use_t2_flash {
+        Array::try_flash_attention(&q, &kk, &v, scale, AttnMask::None).unwrap()
     } else {
         Array::try_attention(&q, &kk, &v, scale, AttnMask::None).unwrap()
     };
@@ -552,17 +553,25 @@ fn legacy_qwen4_d72_exact_0ulp_oracle_and_fast_flash_d64_d128_d72_dispatch() {
     assert_eq!(bits(&exact_gpu), bits(&oracle_gpu), "D=72 Exact GPU must match legacy Qwen4 oracle 0-ULP");
     assert_eq!(bits(&exact_cpu), bits(&exact_gpu), "D=72 Exact GPU == CPU must be 0-ULP");
 
-    // (b) D=72 Fast on GPU matches independent FastFlashAttention (T2 flash::encode_gpu) 0-ULP
-    //     and stays within < 1e-2 of Exact.
+    // (b) D=72 Fast on GPU hits `t1_flash_attn_t2_fallback >= 1` (`t1_flash_attn == 0`), matches
+    //     independent `Array::try_flash_attention` (`Prim::FlashAttention` -> T2 `flash::encode_gpu`)
+    //     0-ULP, and stays within < 1e-2 of Exact.
+    let _lock = PROFILE_LOCK.lock().unwrap();
     vm_gpu.set_exec_mode(ExecMode::Fast);
+    let guard72 = KernelProfileGuard::on();
     let fast72_gpu = vm_gpu.encode(&img).unwrap().embeds.to_vec().unwrap();
+    let prof72 = guard72.drain();
+    let t1_72: usize = prof72.iter().filter(|(k, _, _)| k == "t1_flash_attn").map(|(_, c, _)| *c).sum();
+    let t2_72: usize = prof72.iter().filter(|(k, _, _)| k == "t1_flash_attn_t2_fallback").map(|(_, c, _)| *c).sum();
+    assert_eq!(t1_72, 0, "D=72 Fast must not report t1_flash_attn, got {prof72:?}");
+    assert!(t2_72 >= 1, "D=72 Fast must report t1_flash_attn_t2_fallback >= 1, got {prof72:?}");
     let flash72_gpu = independent_qwen4_graph(&raw72, (144, 2, 288, 4, 32), &img, Device::Gpu, true);
-    assert_eq!(bits(&fast72_gpu), bits(&flash72_gpu), "D=72 Fast GPU must match T2 flash::encode_gpu 0-ULP");
+    assert_eq!(bits(&fast72_gpu), bits(&flash72_gpu), "D=72 Fast GPU must match independent Array::try_flash_attention 0-ULP");
     let diff72 = reference::check::max_abs_diff(&fast72_gpu, &exact_gpu);
     assert!(diff72 < 1e-2, "D=72 Fast vs Exact max_abs={diff72}");
 
-    // (c) D=64 & D=128 Fast on GPU dispatch `t1_flash_attn` (P=16 >= 16 patches) and stay < 1e-2 of Exact.
-    let _lock = PROFILE_LOCK.lock().unwrap();
+    // (c) D=64 & D=128 Fast on GPU dispatch real `t1_flash_attn >= 1` with `t1_flash_attn_t2_fallback == 0`
+    //     (P=16 >= 16 patches) and stay < 1e-2 of Exact.
     for (name, e, ff) in [("d64", 64usize, 128usize), ("d128", 128usize, 256usize)] {
         let p = dir.join(format!("{name}.gguf"));
         write_qwen_vit_gguf(&p, (e, 1, ff, 4, 4, 32), false, 1.3);
@@ -574,7 +583,9 @@ fn legacy_qwen4_d72_exact_0ulp_oracle_and_fast_flash_d64_d128_d72_dispatch() {
         let fa = vm.encode(&img).unwrap().embeds.to_vec().unwrap();
         let prof = guard.drain();
         let t1_hits: usize = prof.iter().filter(|(k, _, _)| k == "t1_flash_attn").map(|(_, c, _)| *c).sum();
-        assert!(t1_hits >= 1, "{name}: expected t1_flash_attn dispatch in Fast mode, got {prof:?}");
+        let t2_hits: usize = prof.iter().filter(|(k, _, _)| k == "t1_flash_attn_t2_fallback").map(|(_, c, _)| *c).sum();
+        assert!(t1_hits >= 1, "{name}: expected t1_flash_attn >= 1 in Fast mode, got {prof:?}");
+        assert_eq!(t2_hits, 0, "{name}: unexpected t1_flash_attn_t2_fallback in Fast mode, got {prof:?}");
         let diff = reference::check::max_abs_diff(&fa, &ex);
         assert!(diff < 1e-2, "{name}: Fast vs Exact max_abs={diff}");
     }
@@ -612,11 +623,15 @@ fn video_distinct_frame_grids_materialization_and_multiframe_http_0ulp_both_host
         assert_eq!(combined.shape(), &[16, 16], "{dev:?}: expected [4+6+6, 16]");
         assert_eq!(end - start - 1, 16);
 
+        // Encode independent single-image references on a separate cold MediaStore (never reusing cached video handles).
+        let mut cold_vm = VisionModel::load(&vis_path, dev).unwrap();
+        cold_vm.set_exec_mode(ExecMode::Exact);
+        let cold_store = MediaStore::with_encoder(11, 1 << 20, cold_vm).with_marker_ids(Some(10), Some(12));
         let mut single_rows = Vec::new();
         let mut row_off = 0usize;
         for (fi, (bmp, want_n)) in bmps.iter().zip([4usize, 6, 6]).enumerate() {
-            let mut p = store.prepare(bmp).unwrap().0;
-            store.ensure(&mut p).unwrap();
+            let mut p = cold_store.prepare(bmp).unwrap().0;
+            cold_store.ensure(&mut p).unwrap();
             let s_arr = &p.entry.as_ref().unwrap().embeds;
             assert_eq!(s_arr.shape(), &[want_n, 16], "{dev:?} frame {fi}");
             let slice_v = combined.try_slice(0, row_off, row_off + want_n).unwrap().to_vec().unwrap();

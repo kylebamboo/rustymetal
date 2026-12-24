@@ -286,6 +286,21 @@ fn encode_flash_decode(
     Ok(2)
 }
 
+/// Whether `encode_gpu` dispatches a Tier-1 Metal flash-attention kernel (vs T2 fallback).
+pub(super) fn uses_t1_kernel(ctx: &kernels::Context, mask: AttnMask, inputs: &[Array]) -> bool {
+    let ((q, k, v), is_q8) = ((&inputs[0], &inputs[1], &inputs[2]), inputs[1].dtype() == crate::Dtype::U32);
+    let ((b, h, tq, d), (tk, dv)) = ((q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]), (k.shape()[2], v.shape()[3]));
+    if !is_q8 && dv != d { return ctx.caps.simdgroup_f16_f32 && d == 192 && dv == 128; }
+    if !matches!(d, 64 | 128 | 256 | 512) { return false; }
+    let bi_win = matches!(mask, AttnMask::BidirectionalWindow { .. });
+    let tgs = tq.div_ceil(if d >= 256 { 16 } else { 32 }).saturating_mul(b).saturating_mul(h);
+    if !bi_win && (super::params::use_t1_flash_decode(tq, tk, is_q8) || ((1..=T1_FLASH_MIN_TQ).contains(&tq) && (is_q8 || tk > 0) && tgs < 64)) {
+        return true;
+    }
+    ctx.caps.simdgroup_f16_f32 && super::params::use_t1_flash_prefill(tq)
+        && matches!((kv_head_stride(k.shape(), k.strides()), kv_head_stride(v.shape(), v.strides())), (Some(a), Some(b)) if a == b)
+}
+
 /// Encode `Prim::FastFlashAttention` on GPU:
 /// - Prefill (`Tq >= 16`, `D in {64, 128, 256, 512}`): `t1_attn_flash_prefill_d{D}_{dt}`
 /// - Decode (`Tq <= 4`, or `Tq <= 16` with prefill grid `< 64` TGs, `D in {64, 128, 256, 512}`,
