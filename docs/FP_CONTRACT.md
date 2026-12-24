@@ -343,6 +343,9 @@ T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
 
+See [WSP edit and rollback failure behavior](FP_CONTRACT_WSP.md#84-editop-rounding-special-value-rules--rollback-wspops-wspsession-wspmutate)
+for dirty weight provenance and C ABI KV-cache invalidation.
+
 Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md). Weight-space patching (WSP) Exact-tier attention/MLP/pre-MLP probes (`attention_weights_at`, `attention_o_inputs_at`, `mlp_activations_at`, Gemma 4 `pre_mlp_states_at`, 256-aligned SWA slicing, streaming `max_layers_per_pass`), pullback-space MGS, T0 host `f64` acceptance guards (`rustymetal::wsp::guards`), Inkling 2 multi-record T0 scoring with five-bucket filtering, `session.json` v1 persistence, and in-memory overlays with KV-cache fingerprinting, T0 AlphaEdit solves over cached covariance, v3 low-rank report operands, and PLE overlay cache semantics: [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md). Structural model pruning (`prune strip-vision` raw-byte multimodal stripping, `prune reap-collect` Exact-tier MoE tapping + T0 host `f64` `rustymetal.reap/1` accumulation, and `prune reap-slice` zero-dequant GGUF/Safetensors expert slicing): [FP_CONTRACT_PRUNE.md](FP_CONTRACT_PRUNE.md).
 
 ## Intentional bit-changing spec updates

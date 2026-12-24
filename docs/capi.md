@@ -211,12 +211,16 @@ second session or concurrent LoRA load/detach. Forward calls enforce the budget 
 `rx_wsp_snapshot` frames and retains edits applied outside a snapshot.
 
 The model-slot KV-cache epoch advances after a successful apply, a successful rollback that
-pops a frame, on session free, and whenever a failed apply, rollback, or state-load replay
-leaves a dirty weight write (`LlamaModel::wsp_edit_epoch()` advances). On a dirty apply or
-rollback failure, the C ABI syncs `wsp_dirty` from `LlamaModel::wsp_mutated()` and advances
-the model-slot KV-cache epoch before returning the error, so pre-existing `KvCache` handles
-are rejected as stale by `rx_model_forward`; clean pre-write validation errors leave the
-epoch and `wsp_dirty` unchanged.
+pops a frame, and on session free. If apply or rollback returns an error and changed
+`LlamaModel::wsp_edit_epoch()`, the C ABI copies `LlamaModel::wsp_mutated()` to `wsp_dirty`
+and advances the cache epoch before returning the error. Clean pre-write validation errors
+leave both values unchanged. State load advances the cache epoch and sets `wsp_dirty` after
+a successful nonempty replay or when failed replay leaves `LlamaModel::wsp_mutated()` true.
+A successful restore after failed replay leaves the cache epoch unchanged.
+
+`rx_model_forward` rejects caches from an older model-slot epoch with
+`RX_ERR_INVALID_ARGUMENT` ("stale KV cache"). Free the stale cache and create a new one
+with `rx_cache_new` before the next cached forward.
 
 `rx_wsp_seed_protected_direction(handle, layer, target_kind, dir_f64, dir_len)` seeds a layer-level
 protected FFN control direction (`dir_len == hidden_size`, finite non-zero `double`s; `target_kind`

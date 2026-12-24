@@ -44,6 +44,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- The C ABI now updates the WSP dirty flag and invalidates existing KV-cache handles when a failed apply or rollback may have changed weights. [C ABI weight-edit sessions](docs/capi.md#weight-edit-sessions-weighteditsession-rx_wsp_)
 - `wsp verify-quant` reads selected tensors from their owning GGUF shards, flags NaN p05 as a failed gate, and rejects non-finite pooled powers with imatrix weighting. The GGUF imatrix reader rejects non-finite counts before integer conversion. [WSP CLI](docs/CLI_WSP.md#4-cli-rustymetal-wsp-verify-quant)
 - Fast dense GGUF `mm64` uses a 32-wide K tile, 128 threads, and 10 KiB of static threadgroup memory. [GGUF contract](docs/fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill)
 - Architecture policy makes imports from lower layers into HTTP serving (M7) and CLI binaries (M8) hard violations. [Developer rules](docs/developing.md#engineering-rules)
