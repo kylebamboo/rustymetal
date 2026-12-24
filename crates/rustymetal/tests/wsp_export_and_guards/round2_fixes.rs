@@ -522,3 +522,241 @@ fn export_unknown_arch_attn_post_norm_refused_and_gemma4_pullback_finite_differe
         "Gemma 4 post-norm pullback should rotate direction away from un-pulled-back d_res (got cos={naive_cos})"
     );
 }
+
+#[test]
+fn export_gemma4_and_inkling2_scale_gauge_cancellation_refused() {
+    let tmp = TmpDir::new("r3-gauge-cancel");
+    let opts = ExportEditsOpts {
+        format: ExportFormat::EditSafetensors,
+        dtype: ExportDtype::F32,
+        region_scale: EditRegionScale::default(),
+        include_mtp: false,
+    };
+
+    // 1. Gemma 4 full-column positive non-unit ScaleColumns on o_proj and mlp.down_proj refused;
+    //    negative scale (-1.0) does not cancel in RMSNorm and is allowed.
+    let g4_dir = tmp.0.join("g4_gauge");
+    g4st::write_checkpoint(&g4_dir);
+    let cols_o: Vec<String> = (0..(g4st::H * g4st::HD_SWA)).map(|c| c.to_string()).collect();
+    let cols_mlp: Vec<String> = (0..g4st::F).map(|c| c.to_string()).collect();
+
+    let g4_o_pos = tmp.0.join("g4_o_pos.json");
+    std::fs::write(
+        &g4_o_pos,
+        format!(
+            r#"{{"schema_version":2,"ops":[{{"op_kind":"scale_columns","layer":0,"target_kind":"attn_out","cols":[{}],"scale_bits":{}}}]}}"#,
+            cols_o.join(","),
+            0.5_f32.to_bits()
+        ),
+    )
+    .unwrap();
+    let err = export_edits_to_adapter(&g4_dir, &g4_o_pos, &tmp.0.join("g4_o_pos.st"), &opts).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref s) if s == "uniform scaling across all columns on post-normed Gemma 4 matrix cancels in RMSNorm"),
+        "expected Gemma 4 o_proj gauge-cancellation refusal, got {err:?}"
+    );
+
+    let g4_mlp_pos = tmp.0.join("g4_mlp_pos.json");
+    std::fs::write(
+        &g4_mlp_pos,
+        format!(
+            r#"{{"schema_version":2,"ops":[{{"op_kind":"scale_columns","layer":0,"target_kind":"dense_mlp","cols":[{}],"scale_bits":{}}}]}}"#,
+            cols_mlp.join(","),
+            2.0_f32.to_bits()
+        ),
+    )
+    .unwrap();
+    let err = export_edits_to_adapter(&g4_dir, &g4_mlp_pos, &tmp.0.join("g4_mlp_pos.st"), &opts).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref s) if s == "uniform scaling across all columns on post-normed Gemma 4 matrix cancels in RMSNorm"),
+        "expected Gemma 4 mlp.down_proj gauge-cancellation refusal, got {err:?}"
+    );
+
+    let g4_o_neg = tmp.0.join("g4_o_neg.json");
+    std::fs::write(
+        &g4_o_neg,
+        format!(
+            r#"{{"schema_version":2,"ops":[{{"op_kind":"scale_columns","layer":0,"target_kind":"attn_out","cols":[{}],"scale_bits":{}}}]}}"#,
+            cols_o.join(","),
+            (-1.0_f32).to_bits()
+        ),
+    )
+    .unwrap();
+    export_edits_to_adapter(&g4_dir, &g4_o_neg, &tmp.0.join("g4_o_neg.st"), &opts).unwrap();
+
+    // 2. Single-head Gemma 4 ScaleAttentionHead refusal.
+    let g4_1h = tmp.0.join("g4_1h");
+    std::fs::create_dir_all(&g4_1h).unwrap();
+    std::fs::write(
+        g4_1h.join("config.json"),
+        r#"{"model_type":"gemma4_text","num_hidden_layers":1,"hidden_size":4,"num_attention_heads":1,"head_dim":4,"global_head_dim":4,"layer_types":["full_attention"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        g4_1h.join("model.safetensors"),
+        encode_raw_safetensors(&[("model.layers.0.self_attn.o_proj.weight", "F32", &[4, 4], &f32_bytes(&[0.25; 16]))], &[])
+            .unwrap(),
+    )
+    .unwrap();
+    let head0_edits = tmp.0.join("head0.json");
+    std::fs::write(
+        &head0_edits,
+        format!(
+            r#"{{"schema_version":2,"ops":[{{"op_kind":"scale_attention_head","layer":0,"target_kind":"attn_out","cols":[],"head":0,"scale_bits":{}}}]}}"#,
+            0.5_f32.to_bits()
+        ),
+    )
+    .unwrap();
+    let err = export_edits_to_adapter(&g4_1h, &head0_edits, &tmp.0.join("g4_1h.st"), &opts).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref s) if s == "uniform scaling across all attention heads on post-normed Gemma 4 matrix cancels in RMSNorm"),
+        "expected Gemma 4 single-head ScaleAttentionHead refusal, got {err:?}"
+    );
+
+    // 3. Inkling 2 block-boundary o_proj (layer 0, block_size=4) refused for both ScaleColumns and
+    //    ScaleAttentionHead, while non-boundary layer 1 is allowed.
+    let ink_dir = tmp.0.join("ink2_gauge");
+    std::fs::create_dir_all(&ink_dir).unwrap();
+    std::fs::write(
+        ink_dir.join("config.json"),
+        r#"{"model_type":"inkling2","num_hidden_layers":2,"hidden_size":4,"num_attention_heads":1,"head_dim":4,"n_layers_per_attn_res_block":4}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ink_dir.join("model.safetensors"),
+        encode_raw_safetensors(
+            &[
+                ("model.llm.layers.0.attn.wo_ud.weight", "F32", &[4, 4], &f32_bytes(&[0.25; 16])),
+                ("model.llm.layers.1.attn.wo_ud.weight", "F32", &[4, 4], &f32_bytes(&[0.25; 16])),
+            ],
+            &[],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let ink_l0_cols = tmp.0.join("ink_l0_cols.json");
+    std::fs::write(
+        &ink_l0_cols,
+        format!(
+            r#"{{"schema_version":2,"ops":[{{"op_kind":"scale_columns","layer":0,"target_kind":"attn_out","cols":[0,1,2,3],"scale_bits":{}}}]}}"#,
+            0.5_f32.to_bits()
+        ),
+    )
+    .unwrap();
+    let err = export_edits_to_adapter(&ink_dir, &ink_l0_cols, &tmp.0.join("ink_l0.st"), &opts).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref s) if s == "uniform scaling across all columns on Inkling 2 block-boundary o_proj cancels in norm_depth_block"),
+        "expected Inkling 2 block-boundary ScaleColumns refusal, got {err:?}"
+    );
+    let err = export_edits_to_adapter(&ink_dir, &head0_edits, &tmp.0.join("ink_h0.st"), &opts).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref s) if s == "uniform scaling across all attention heads on Inkling 2 block-boundary o_proj cancels in norm_depth_block"),
+        "expected Inkling 2 block-boundary ScaleAttentionHead refusal, got {err:?}"
+    );
+    let ink_l1_cols = tmp.0.join("ink_l1_cols.json");
+    std::fs::write(
+        &ink_l1_cols,
+        format!(
+            r#"{{"schema_version":2,"ops":[{{"op_kind":"scale_columns","layer":1,"target_kind":"attn_out","cols":[0,1,2,3],"scale_bits":{}}}]}}"#,
+            0.5_f32.to_bits()
+        ),
+    )
+    .unwrap();
+    export_edits_to_adapter(&ink_dir, &ink_l1_cols, &tmp.0.join("ink_l1.st"), &opts).unwrap();
+}
+
+#[test]
+fn export_glm_loop_refuses_project_columns_and_allows_precomputed_add_low_rank() {
+    let tmp = TmpDir::new("r3-glm-loop");
+    let opts = ExportEditsOpts {
+        format: ExportFormat::EditSafetensors,
+        dtype: ExportDtype::F32,
+        region_scale: EditRegionScale::default(),
+        include_mtp: false,
+    };
+
+    let dir4 = [1.0_f32, -0.5, 0.25, 0.75];
+    let dir_bits: Vec<String> = dir4.iter().map(|x| x.to_bits().to_string()).collect();
+    let proj_edits = tmp.0.join("proj.json");
+    std::fs::write(
+        &proj_edits,
+        format!(
+            r#"{{"schema_version":2,"ops":[{{"op_kind":"project_columns","layer":0,"target_kind":"attn_out","cols":[0,1],"dir_f32_bits":[{}],"alpha_bits":{},"norm_preserving":false}}]}}"#,
+            dir_bits.join(","),
+            1.0_f32.to_bits()
+        ),
+    )
+    .unwrap();
+
+    // All 4 looped checkpoint markers must fail closed with Error::Unsupported on ProjectColumns:
+    // (a) model_type="glm_loop", (b) model_type="glm_loop_text", (c) glm4 with loop_cycles=2,
+    // (d) glm4 carrying a loop_region_gate_* header tensor.
+    let cases: &[(&str, &str, bool)] = &[
+        ("glm_loop_mt", r#"{"model_type":"glm_loop","num_hidden_layers":1,"hidden_size":4}"#, false),
+        ("glm_loop_text_mt", r#"{"model_type":"glm_loop_text","num_hidden_layers":1,"hidden_size":4}"#, false),
+        ("glm4_cycles2", r#"{"model_type":"glm4","num_hidden_layers":1,"hidden_size":4,"loop_cycles":2}"#, false),
+        ("glm4_gate_tensor", r#"{"model_type":"glm4","num_hidden_layers":1,"hidden_size":4}"#, true),
+    ];
+    let w_bytes = f32_bytes(&[0.25; 16]);
+    let gate_bytes = f32_bytes(&[1.0; 4]);
+    for &(tag, cfg, with_gate) in cases {
+        let dir = tmp.0.join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), cfg).unwrap();
+        let mut tensors: Vec<(&str, &str, &[usize], &[u8])> = vec![
+            ("model.layers.0.self_attn.o_proj.weight", "F32", &[4, 4], &w_bytes),
+        ];
+        if with_gate {
+            tensors.push(("model.layers.loop_region_gate_1_0.weight", "F32", &[1, 4], &gate_bytes));
+        }
+        std::fs::write(dir.join("model.safetensors"), encode_raw_safetensors(&tensors, &[]).unwrap()).unwrap();
+
+        let err = export_edits_to_adapter(&dir, &proj_edits, &tmp.0.join(format!("{tag}.st")), &opts).unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported(ref s) if s.contains("looped checkpoint")),
+            "case {tag}: expected Error::Unsupported on looped ProjectColumns, got {err:?}"
+        );
+    }
+
+    // Precomputed AddLowRank factor interchange (edit.safetensors) on a full glm_loop checkpoint
+    // (model_type="glm_loop" + loop_cycles=2 + loop_region_gate_1_0.weight) continues to work!
+    let full_loop = tmp.0.join("glm_loop_full");
+    std::fs::create_dir_all(&full_loop).unwrap();
+    std::fs::write(
+        full_loop.join("config.json"),
+        r#"{"model_type":"glm_loop","num_hidden_layers":1,"hidden_size":4,"loop_cycles":2}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        full_loop.join("model.safetensors"),
+        encode_raw_safetensors(
+            &[
+                ("model.layers.0.self_attn.o_proj.weight", "F32", &[4, 4], &w_bytes),
+                ("model.layers.loop_region_gate_1_0.weight", "F32", &[1, 4], &gate_bytes),
+            ],
+            &[],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let in_bundle = tmp.0.join("precomputed_lr.safetensors");
+    save_edit_bundle_safetensors(
+        &in_bundle,
+        &[EditBundleEntry {
+            layer: 0,
+            module: EditModule::AttnOut,
+            out_features: 4,
+            in_features: 4,
+            rank: 1,
+            p_f64: vec![0.1, -0.2, 0.3, -0.4],
+            q_f64: vec![1.0, 0.0, 0.5, -0.5],
+        }],
+        &[],
+    )
+    .unwrap();
+    let out_bundle = tmp.0.join("exported_glm_loop_lr.safetensors");
+    export_edits_to_adapter(&full_loop, &in_bundle, &out_bundle, &opts).unwrap();
+    let parsed = parse_edit_bundle_safetensors(&out_bundle).unwrap();
+    assert_eq!(parsed.entries.len(), 1);
+    assert_eq!(parsed.entries[0].rank, 1);
+}

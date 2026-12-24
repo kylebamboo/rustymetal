@@ -2,8 +2,9 @@
 //! and exact low-rank factor extraction from `edits.json` / `session_state.json` ops (zero GPU).
 
 use super::pullback::{
-    LayerHeadDims, PullbackArch, effective_dir_f64_header_only, parse_layer_head_dims_gguf,
-    parse_layer_head_dims_hf,
+    LayerHeadDims, PullbackArch, check_scale_gauge_cancellation, effective_dir_f64_header_only,
+    is_looped_gguf_checkpoint, is_looped_hf_checkpoint, parse_attn_res_block_size_gguf,
+    parse_attn_res_block_size_hf, parse_layer_head_dims_gguf, parse_layer_head_dims_hf,
 };
 use super::super::io::{
     detect_loop_layers_from_config, discover_shards_and_map, read_config_num_layers,
@@ -41,6 +42,7 @@ pub(super) enum BaseModelHeaders {
         shared_plural: bool,
         gguf_arch: String,
         pullback_arch: PullbackArch,
+        attn_res_block_size: Option<usize>,
     },
     GgufFile {
         path: PathBuf,
@@ -51,6 +53,7 @@ pub(super) enum BaseModelHeaders {
         decoder_prefix: String,
         gguf_arch: String,
         pullback_arch: PullbackArch,
+        attn_res_block_size: Option<usize>,
     },
 }
 
@@ -72,7 +75,8 @@ fn classify_hf_model_type(model_type: Option<&str>, decoder_prefix: &str) -> (St
         "qwen3_moe" => ("qwen3moe".into(), PullbackArch::VerifiedLinearResidual),
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" => ("qwen35".into(), PullbackArch::VerifiedLinearResidual),
         "mistral" | "mistral3" | "llama" => ("llama".into(), PullbackArch::VerifiedLinearResidual),
-        "glm4" | "glm4_moe" | "glm5" | "glm_loop" => ("glm4".into(), PullbackArch::VerifiedLinearResidual),
+        "glm4" | "glm4_moe" | "glm5" => ("glm4".into(), PullbackArch::VerifiedLinearResidual),
+        "glm_loop" | "glm_loop_text" => ("glm_loop".into(), PullbackArch::LoopedUnsupported),
         "deepseek_v2" | "deepseek_v3" => ("deepseek2".into(), PullbackArch::VerifiedLinearResidual),
         "gemma4" | "gemma4_text" => ("gemma4".into(), PullbackArch::Gemma4),
         "inkling2" | "inkling2_text" => ("inkling2".into(), PullbackArch::Inkling2),
@@ -91,6 +95,7 @@ fn classify_gguf_arch(arch: Option<&str>) -> (String, PullbackArch) {
         "llama" | "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "qwen35" | "glm4" | "deepseek2" => {
             PullbackArch::VerifiedLinearResidual
         }
+        "glm_loop" => PullbackArch::LoopedUnsupported,
         _ => PullbackArch::Unknown,
     };
     (a.to_string(), pb)
@@ -103,13 +108,17 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
     {
         let gguf = Gguf::open_external_header(model_path)?;
         let raw_arch = gguf.get("general.architecture").and_then(Value::as_str);
-        let (arch, pullback_arch) = classify_gguf_arch(raw_arch);
+        let (arch, mut pullback_arch) = classify_gguf_arch(raw_arch);
+        if pullback_arch != PullbackArch::Inkling2 && is_looped_gguf_checkpoint(&gguf, &arch) {
+            pullback_arch = PullbackArch::LoopedUnsupported;
+        }
         let num_hidden_layers = gguf
             .get(&format!("{arch}.block_count"))
             .and_then(Value::as_u64)
             .and_then(|v| usize::try_from(v).ok());
         let (head_dims, num_heads) =
             parse_layer_head_dims_gguf(&gguf, &arch, pullback_arch, num_hidden_layers);
+        let attn_res_block_size = parse_attn_res_block_size_gguf(&gguf, &arch);
         return Ok(BaseModelHeaders::GgufFile {
             path: model_path.to_path_buf(),
             gguf,
@@ -119,6 +128,7 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
             decoder_prefix: "model.".to_string(),
             gguf_arch: arch,
             pullback_arch,
+            attn_res_block_size,
         });
     }
 
@@ -140,26 +150,25 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
     };
     let shared_plural = weight_map.keys().any(|k| k.contains(".mlp.shared_experts."));
 
-    let (head_dims, num_heads, gguf_arch, pullback_arch) =
-        match std::fs::read_to_string(model_path.join("config.json"))
-            .ok()
-            .and_then(|raw| json::parse(&raw).ok())
-        {
-            Some(j) => {
-                let root = j.get("text_config").unwrap_or(&j);
-                let mt = root
-                    .get("model_type")
-                    .or_else(|| j.get("model_type"))
-                    .and_then(json::Json::as_str);
-                let (ga, pb) = classify_hf_model_type(mt, &decoder_prefix);
-                let (hds, nh) = parse_layer_head_dims_hf(&j, pb, num_hidden_layers);
-                (hds, nh, ga, pb)
-            }
-            None => {
-                let (ga, pb) = classify_hf_model_type(None, &decoder_prefix);
-                (LayerHeadDims::Missing, None, ga, pb)
-            }
-        };
+    let cfg_json = std::fs::read_to_string(model_path.join("config.json"))
+        .ok()
+        .and_then(|raw| json::parse(&raw).ok());
+    let (head_dims, num_heads, gguf_arch, mut pullback_arch, attn_res_block_size) = match &cfg_json {
+        Some(j) => {
+            let root = j.get("text_config").unwrap_or(j);
+            let mt = root.get("model_type").or_else(|| j.get("model_type")).and_then(json::Json::as_str);
+            let (ga, pb) = classify_hf_model_type(mt, &decoder_prefix);
+            let (hds, nh) = parse_layer_head_dims_hf(j, pb, num_hidden_layers);
+            (hds, nh, ga, pb, parse_attn_res_block_size_hf(j))
+        }
+        None => {
+            let (ga, pb) = classify_hf_model_type(None, &decoder_prefix);
+            (LayerHeadDims::Missing, None, ga, pb, None)
+        }
+    };
+    if pullback_arch != PullbackArch::Inkling2 && is_looped_hf_checkpoint(cfg_json.as_ref(), &weight_map) {
+        pullback_arch = PullbackArch::LoopedUnsupported;
+    }
 
     Ok(BaseModelHeaders::SafetensorsDir {
         dir: model_path.to_path_buf(),
@@ -173,6 +182,7 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
         shared_plural,
         gguf_arch,
         pullback_arch,
+        attn_res_block_size,
     })
 }
 
@@ -225,6 +235,13 @@ impl BaseModelHeaders {
         match self {
             BaseModelHeaders::SafetensorsDir { pullback_arch, .. }
             | BaseModelHeaders::GgufFile { pullback_arch, .. } => *pullback_arch,
+        }
+    }
+
+    pub(super) fn attn_res_block_size(&self) -> Option<usize> {
+        match self {
+            BaseModelHeaders::SafetensorsDir { attn_res_block_size, .. }
+            | BaseModelHeaders::GgufFile { attn_res_block_size, .. } => *attn_res_block_size,
         }
     }
 
@@ -417,6 +434,7 @@ fn collect_col_op_touched_cols(
     target_ops: &[&EditOp],
     headers: &BaseModelHeaders,
     layer: usize,
+    module: EditModule,
     in_f: usize,
 ) -> Result<(BTreeSet<usize>, usize, Option<usize>)> {
     let mut touched = BTreeSet::new();
@@ -426,36 +444,25 @@ fn collect_col_op_touched_cols(
         match op {
             EditOp::ProjectColumns { cols, .. } | EditOp::ScaleColumns { cols, .. } => {
                 col_op_count += 1;
-                if first_col_op_idx.is_none() {
-                    first_col_op_idx = Some(idx);
-                }
+                first_col_op_idx.get_or_insert(idx);
                 for &c in cols {
                     if c >= in_f {
-                        return Err(Error::InvalidArgument(format!(
-                            "wsp export: column {c} out of bounds for in_features {in_f}"
-                        )));
+                        return Err(Error::InvalidArgument(format!("wsp export: column {c} out of bounds for in_features {in_f}")));
                     }
                     touched.insert(c);
                 }
+                check_scale_gauge_cancellation(headers, layer, module, in_f, op, None)?;
             }
             EditOp::ScaleAttentionHead { head, .. } => {
                 col_op_count += 1;
-                if first_col_op_idx.is_none() {
-                    first_col_op_idx = Some(idx);
-                }
+                first_col_op_idx.get_or_insert(idx);
                 let hd = headers.head_dim_for_layer(layer, in_f)?;
-                let start = head
-                    .checked_mul(hd)
-                    .ok_or_else(|| Error::InvalidArgument("wsp export: ScaleAttentionHead offset overflow".into()))?;
-                let end = head
-                    .checked_add(1)
-                    .and_then(|h1| h1.checked_mul(hd))
-                    .ok_or_else(|| Error::InvalidArgument("wsp export: ScaleAttentionHead end overflow".into()))?;
+                let start = head.checked_mul(hd).ok_or_else(|| Error::InvalidArgument("wsp export: ScaleAttentionHead offset overflow".into()))?;
+                let end = head.checked_add(1).and_then(|h1| h1.checked_mul(hd)).ok_or_else(|| Error::InvalidArgument("wsp export: ScaleAttentionHead end overflow".into()))?;
                 if end > in_f {
-                    return Err(Error::InvalidArgument(format!(
-                        "wsp export: ScaleAttentionHead head {head} exceeds in_features {in_f}"
-                    )));
+                    return Err(Error::InvalidArgument(format!("wsp export: ScaleAttentionHead head {head} exceeds in_features {in_f}")));
                 }
+                check_scale_gauge_cancellation(headers, layer, module, in_f, op, Some(hd))?;
                 for c in start..end {
                     touched.insert(c);
                 }
@@ -519,7 +526,7 @@ pub(super) fn ops_to_scaled_entries(
         }
         let (tensor_name, out_f, in_f, target_dtype) = headers.resolve_shape_and_name(layer, module)?;
         let (touched, col_op_count, first_col_op_idx) =
-            collect_col_op_touched_cols(&target_ops, headers, layer, in_f)?;
+            collect_col_op_touched_cols(&target_ops, headers, layer, module, in_f)?;
         let mut rank = 0usize;
         let mut p_acc = Vec::new();
         let mut q_acc = Vec::new();
