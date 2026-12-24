@@ -230,6 +230,9 @@ pub fn plan_wav(bytes: &[u8]) -> Result<WavPlan> {
         pos = data_end
             .checked_add(pad)
             .ok_or_else(|| Error::Format("wav: truncated chunk".into()))?;
+        if pos > riff_end {
+            return Err(Error::Format("wav: truncated chunk".into()));
+        }
     }
 
     let fmt = fmt.ok_or_else(|| Error::Format("wav: truncated chunk".into()))?;
