@@ -12,6 +12,7 @@ use super::{TELEMETRY_LOCK, tmp_path, write_synthetic_dense_dir};
 use rustymetal::alloc;
 use rustymetal::gguf::{GgmlType, Gguf};
 use rustymetal::hf_to_gguf::{ConvertOptions, convert_hf_dir};
+use rustymetal::nn::LlamaModel;
 use rustymetal::wsp::{
     CachePreludeOpts, PreludeModelSpec, load_prelude, run_model_prelude_exact,
     run_streaming_prelude_dir,
@@ -161,6 +162,9 @@ fn architectures_only_glm_loop_spec_and_cache_prelude_roundtrip_0ulp() {
 
 #[test]
 fn explicit_model_type_empty_text_config_and_window_precedence() {
+    let _guard = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    alloc::clear_cache();
+
     let dir = tmp_path::TmpPath::dir("wsp-arch-parity", "precedence");
     write_synthetic_dense_dir(&dir);
 
@@ -168,7 +172,7 @@ fn explicit_model_type_empty_text_config_and_window_precedence() {
   "num_hidden_layers": 4, "num_attention_heads": 2, "num_key_value_heads": 2,
   "head_dim": 4, "rms_norm_eps": 1e-5, "rope_theta": 10000.0"#;
 
-    let cases: [(&str, String, &str, usize); 10] = [
+    let cases: [(&str, String, &str, usize); 12] = [
         (
             "empty-text-config-and-root-arch",
             format!(
@@ -245,6 +249,22 @@ fn explicit_model_type_empty_text_config_and_window_precedence() {
             "mistral",
             16,
         ),
+        (
+            "dense-mistral-null-loop-swa-preserves-zero",
+            format!(
+                r#"{{ "model_type": "mistral", "loop_swa_window": null, "sliding_window": 32, {base_body} }}"#
+            ),
+            "mistral",
+            0,
+        ),
+        (
+            "dense-empty-text-config-preserves-llama",
+            format!(
+                r#"{{ "model_type": "mistral", "text_config": {{ "model_type": "", {base_body} }} }}"#
+            ),
+            "llama",
+            0,
+        ),
     ];
 
     for (tag, cfg, want_arch, want_win) in cases {
@@ -254,9 +274,42 @@ fn explicit_model_type_empty_text_config_and_window_precedence() {
         assert_eq!(spec.loop_swa_window, want_win, "{tag}: loop_swa_window mismatch");
     }
 
-    // Verify load_prelude refuses a mismatched llama/0 prelude against a glm_loop/128 spec.
+    // Dense backward-compat fixture: mistral with loop_swa_window: null & sliding_window: 32
+    // preserves loop_swa_window == 0 in BOTH header-only and loaded-model specs, loading a v1
+    // cache with loop_swa_window = 0 under the same W0 and matching run_model_prelude_exact 0-ULP.
     let prompts = dir.join("cal.jsonl");
     std::fs::write(&prompts, "{\"prompt\":\"abcd\"}\n").unwrap();
+    let mistral_null_cfg = format!(
+        r#"{{ "model_type": "mistral", "loop_swa_window": null, "sliding_window": 32, "tie_word_embeddings": true, {base_body} }}"#
+    );
+    std::fs::write(dir.join("config.json"), mistral_null_cfg).unwrap();
+    let mistral_out = dir.join("mistral_null_x0.safetensors");
+    let mistral_rep = run_streaming_prelude_dir(&CachePreludeOpts {
+        model_dir: dir.to_path_buf(),
+        prompts_path: prompts.clone(),
+        out_path: mistral_out.clone(),
+        slot: Some(2),
+        batch_size: 1,
+        seq_len: 4,
+        device: Device::Cpu,
+        skip_preflight: false,
+    })
+    .unwrap();
+    assert_eq!(mistral_rep.meta.model_arch, "mistral");
+    assert_eq!(mistral_rep.meta.loop_swa_window, 0);
+    let mistral_hdr = PreludeModelSpec::from_safetensors_dir_header_only(&dir).unwrap();
+    let loaded_mistral = LlamaModel::load(&dir, Device::Cpu).unwrap();
+    let mistral_loaded = PreludeModelSpec::from_loaded_model(&dir, &loaded_mistral).unwrap();
+    assert_eq!(mistral_hdr.model_arch, "mistral");
+    assert_eq!(mistral_hdr.loop_swa_window, 0);
+    assert_eq!(mistral_loaded, mistral_hdr);
+    let b_hdr = load_prelude(&mistral_out, &mistral_hdr, Device::Cpu).unwrap();
+    let b_loaded = load_prelude(&mistral_out, &mistral_loaded, Device::Cpu).unwrap();
+    let toks = b_loaded.token_ids.to_bits().unwrap();
+    let (ref_x0, _) = run_model_prelude_exact(&loaded_mistral, &toks, 1, 2).unwrap();
+    assert_eq!(b_hdr.x0.to_bits().unwrap(), ref_x0.to_bits().unwrap());
+
+    // Verify load_prelude refuses a mismatched llama/0 prelude against a glm_loop/128 spec.
     let llama_cfg = format!(
         r#"{{ "model_type": "llama", "architectures": ["LlamaForCausalLM"], {base_body} }}"#
     );

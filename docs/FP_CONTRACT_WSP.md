@@ -1327,14 +1327,16 @@ Metadata includes the header-only `w0_sha256`, the SHA-256 digests of the origin
 prompts file and `tokenizer.json`, and `model_arch`, `slot`, `num_layers`,
 `hidden_size`, `batch_size`, `seq_len`, `loop_swa_window`, and `hc_mult`.
 
-The header-only model spec takes `model_arch` from the first non-empty `model_type`
-on `text_config` or the root config. When `model_type` is absent or empty on both, it
-resolves `architectures[0]` of `GlmLoopForConditionalGeneration` or
-`GlmLoopForCausalLM` to `"glm_loop"`, and defaults to `"llama"` otherwise. Its window
-uses `loop_swa_window` or `sliding_window` from the selected config. Without either
-value it defaults to `128` for GLM Loop configs (`model_type` of `glm_loop` or
-`glm_loop_text`, or a recognized GLM Loop `architectures[0]`) and `0` otherwise,
-matching GLM execution dispatch. [Header-only model spec](../crates/rustymetal/src/wsp/prelude.rs) ·
+For GLM Loop configs (`model_type` of `glm_loop` or `glm_loop_text` on `text_config` or
+the root config, or `architectures[0]` of `GlmLoopForConditionalGeneration` or
+`GlmLoopForCausalLM`), the header-only model spec takes `model_arch` from the first
+non-empty `model_type` on `text_config` or the root config, defaulting to `"glm_loop"`,
+and takes `loop_swa_window` from the first valid integer `loop_swa_window` or
+`sliding_window` on the selected config, defaulting to `128` to match GLM execution
+dispatch. For other configs it preserves the existing lookup: `model_type` from
+`text_config` if present else root (defaulting to `"llama"` when absent or empty) and
+`loop_swa_window` if present else `sliding_window` (defaulting to `0`).
+[Header-only model spec](../crates/rustymetal/src/wsp/prelude.rs) ·
 [GLM executor](../crates/rustymetal/src/wsp/prelude_glm5.rs)
 
 The writer publishes through the atomic file helper. `load_prelude` checks metadata
