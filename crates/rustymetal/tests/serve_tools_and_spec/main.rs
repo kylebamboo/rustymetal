@@ -13,6 +13,7 @@ pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 mod agentic_tests;
 mod encoder_serve;
 mod persist;
+mod profile_tune_boundaries;
 mod profiles;
 mod radix;
 mod spec;
