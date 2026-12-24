@@ -471,6 +471,33 @@ fn nn_model_qwen3_qk_norm_dispatches_fused_kernel_and_respects_force_no_fast_fus
     check_close(&lp_fast, &lp_nf, 3e-2, "Qwen3 prefill Fast vs no-fusion");
     check_close(&ld_fast, &ld_nf, 3e-2, "Qwen3 decode Fast vs no-fusion");
 
+    // 2b. Uncached `hidden_states` in Fast mode must preserve QKV norm/RoPE and add/norm fusions,
+    //     and cleanly fall back under `force_no_fast_fusion(true)`.
+    let had_add_norm = prof_prefill.iter().any(|(k, c, _)| k == "t1_add_rms_norm" && *c == 1);
+    let pg_hs = ProfileGuard::start();
+    let hs_fast = m_gpu.hidden_states(&[1, 5, 9, 2]).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+    let prof_hs = pg_hs.finish();
+    assert!(
+        prof_hs.iter().any(|(k, c, _)| k == "t1_qkv_rms_norm_rope" && *c == 1),
+        "uncached Fast hidden_states must dispatch t1_qkv_rms_norm_rope once, got {prof_hs:?}"
+    );
+    assert_eq!(
+        prof_hs.iter().any(|(k, c, _)| k == "t1_add_rms_norm" && *c == 1),
+        had_add_norm,
+        "uncached Fast hidden_states must match cached t1_add_rms_norm dispatch, got {prof_hs:?}"
+    );
+    let (hs_nf, prof_hs_off) = {
+        let _nf = NoFusionGuard::enable();
+        let pg = ProfileGuard::start();
+        let h = m_gpu.hidden_states(&[1, 5, 9, 2]).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+        (h, pg.finish())
+    };
+    assert!(
+        !prof_hs_off.iter().any(|(k, _, _)| k == "t1_qkv_rms_norm_rope" || k == "t1_add_rms_norm"),
+        "force_no_fast_fusion(true) must disable fused dispatches in hidden_states, got {prof_hs_off:?}"
+    );
+    check_close(&hs_fast, &hs_nf, 3e-2, "Qwen3 hidden_states Fast vs no-fusion");
+
     // 3. ExecMode::Exact: never dispatches `t1_qkv_rms_norm_rope` and is 0-ULP GPU == CPU
     m_gpu.exec_mode = ExecMode::Exact;
     let mut cache_ex_g = m_gpu.new_cache();

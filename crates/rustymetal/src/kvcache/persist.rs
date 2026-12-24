@@ -462,6 +462,20 @@ impl KvCache {
         device: Device,
         expected_dims: Option<(usize, usize)>,
     ) -> Result<()> {
+        self.read_state_versioned_with_legacy(version, r, device, expected_dims, None).map(|_| ())
+    }
+
+    /// Version-aware state hydration with optional pre-fix `legacy_tq4_boundary` recognition.
+    /// Returns `Ok(true)` iff `v2` validation failed against the current boundary and strictly
+    /// matched `legacy_tq4_boundary` on every layer.
+    pub(crate) fn read_state_versioned_with_legacy<R: Read>(
+        &mut self,
+        version: u32,
+        r: &mut StateReader<R>,
+        device: Device,
+        expected_dims: Option<(usize, usize)>,
+        legacy_tq4_boundary: Option<(usize, usize)>,
+    ) -> Result<bool> {
         let len = r.usize()?;
         let n = r.usize()?;
         if n != self.layers.len() {
@@ -472,8 +486,8 @@ impl KvCache {
                 "KV state file version {version} cannot hydrate TQ4 KV cache (expected version 2)"
             )));
         }
-        let layers = if version == 2 {
-            super::tq4::persist::read_layers_v2(self, r, n, len, device, expected_dims)?
+        let (layers, legacy_boundary_matched) = if version == 2 {
+            super::tq4::persist::read_layers_v2(self, r, n, len, device, expected_dims, legacy_tq4_boundary)?
         } else {
             let trim_len = (len > 0).then_some(len);
             let mut v = Vec::with_capacity(n);
@@ -491,7 +505,7 @@ impl KvCache {
                     tag => return Err(Error::Format(format!("KV state: unknown plane tag {tag} at layer {i}"))),
                 }
             }
-            v
+            (v, false)
         };
         let mut linear = Vec::with_capacity(n);
         for i in 0..n {
@@ -526,7 +540,7 @@ impl KvCache {
         self.poisoned = false;
         self.len = len;
         self.mm_pos = Default::default();
-        Ok(())
+        Ok(legacy_boundary_matched)
     }
 
     /// Deep-copy all evaluated stores and states into independent single-owner buffers so fault-sweep

@@ -274,7 +274,11 @@ impl Gguf {
             || self.get(&format!("{name}.index_head_count")).is_some()
             || self.get(&format!("{name}.attention.indexer_types")).is_some()
             || self.get(&format!("{name}.indexer_types")).is_some()
-            || self.tensors().iter().any(|t| t.name.ends_with(".indexer_q.weight"))
+            || self.tensors().iter().any(|t| {
+                t.name.ends_with(".indexer_q.weight")
+                    || t.name.ends_with(".indexer_k.weight")
+                    || t.name.ends_with(".indexer_weights.weight")
+            })
     }
 
     pub fn model_config(&self) -> Result<ModelConfig> {

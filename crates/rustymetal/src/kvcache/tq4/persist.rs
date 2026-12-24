@@ -156,7 +156,41 @@ fn validate_single_plane(i: usize, plane: &KvPlane, expect_u32: bool, expected_d
     Ok(())
 }
 
-/// Read and strictly validate all layer K/V stores in `v2` tagged-plane format.
+fn validate_layer_planes(
+    i: usize,
+    k: &KvPlane,
+    v: &KvPlane,
+    quant: Option<KvQuant>,
+    expected_dims: Option<(usize, usize)>,
+    len: usize,
+) -> Result<()> {
+    match quant {
+        Some(KvQuant::Tq4) => {
+            validate_tq4_plane(i, k, expected_dims, len)?;
+            validate_tq4_plane(i, v, expected_dims, len)?;
+        }
+        Some(KvQuant::TqK8V4) => {
+            validate_single_plane(i, k, true, expected_dims, len)?;
+            validate_tq4_plane(i, v, expected_dims, len)?;
+        }
+        Some(KvQuant::Affine { .. }) => {
+            validate_single_plane(i, k, true, expected_dims, len)?;
+            validate_single_plane(i, v, true, expected_dims, len)?;
+        }
+        None => {
+            validate_single_plane(i, k, false, expected_dims, len)?;
+            validate_single_plane(i, v, false, expected_dims, len)?;
+        }
+    }
+    Ok(())
+}
+
+/// Read and strictly validate all layer K/V stores in `v2` tagged-plane format in a single pass.
+///
+/// Validates normally against `cache.tq4_boundary` first. If and only if that fails AND every
+/// layer strictly validates against `legacy_tq4_boundary` (still rejecting genuinely corrupt
+/// files), returns `Ok((layers, true))` so the caller can rebuild a fresh cache with the
+/// corrected boundary from the saved tokens.
 pub(crate) fn read_layers_v2<R: Read>(
     cache: &KvCache,
     r: &mut StateReader<R>,
@@ -164,31 +198,45 @@ pub(crate) fn read_layers_v2<R: Read>(
     len: usize,
     device: Device,
     expected_dims: Option<(usize, usize)>,
-) -> Result<Vec<Option<KvLayer>>> {
+    legacy_tq4_boundary: Option<(usize, usize)>,
+) -> Result<(Vec<Option<KvLayer>>, bool)> {
+    let legacy = legacy_tq4_boundary.filter(|&b| {
+        b != cache.tq4_boundary()
+            && cache.config().tq4_protect_boundaries
+            && cache.config().quant.is_some_and(|q| q.is_tq4())
+    });
     let mut layers = Vec::with_capacity(n);
+    let mut cur_err: Option<Error> = None;
+    let mut legacy_ok = legacy.is_some();
     for i in 0..n {
         let kp = read_plane_v2(r, i, len, device)?;
         let vp = read_plane_v2(r, i, len, device)?;
         match (kp, vp) {
             (None, None) => layers.push(None),
             (Some(k), Some(v)) => {
-                match cache.effective_layer_quant(i) {
-                    Some(KvQuant::Tq4) => {
-                        validate_tq4_plane(i, &k, expected_dims, len)?;
-                        validate_tq4_plane(i, &v, expected_dims, len)?;
-                    }
-                    Some(KvQuant::TqK8V4) => {
-                        validate_single_plane(i, &k, true, expected_dims, len)?;
-                        validate_tq4_plane(i, &v, expected_dims, len)?;
-                    }
-                    Some(KvQuant::Affine { .. }) => {
-                        validate_single_plane(i, &k, true, expected_dims, len)?;
-                        validate_single_plane(i, &v, true, expected_dims, len)?;
-                    }
-                    None => {
-                        validate_single_plane(i, &k, false, expected_dims, len)?;
-                        validate_single_plane(i, &v, false, expected_dims, len)?;
-                    }
+                if let Err(e) = validate_layer_planes(i, &k, &v, cache.effective_layer_quant(i), expected_dims, len)
+                    && cur_err.is_none()
+                {
+                    cur_err = Some(e);
+                }
+                if legacy_ok
+                    && let Some(lb) = legacy
+                    && validate_layer_planes(
+                        i,
+                        &k,
+                        &v,
+                        cache.effective_layer_quant_for_boundary(i, lb),
+                        expected_dims,
+                        len,
+                    )
+                    .is_err()
+                {
+                    legacy_ok = false;
+                }
+                if !legacy_ok
+                    && let Some(e) = cur_err
+                {
+                    return Err(e);
                 }
                 layers.push(Some((k, v)));
             }
@@ -198,5 +246,11 @@ pub(crate) fn read_layers_v2<R: Read>(
             }
         }
     }
-    Ok(layers)
+    if let Some(e) = cur_err {
+        if legacy_ok {
+            return Ok((layers, true));
+        }
+        return Err(e);
+    }
+    Ok((layers, false))
 }

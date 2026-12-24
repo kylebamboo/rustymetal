@@ -287,12 +287,22 @@ pub(crate) fn decode_state<R: Read>(
         .saturating_mul(4)
         .clamp(64 << 20, crate::kvcache::persist::DEFAULT_MAX_ARRAY_BYTES);
     sr.set_max_array_bytes(model_cap);
+    let legacy_tq4 = (kv_cfg.tq4_protect_boundaries && kv_cfg.quant.is_some_and(|q| q.is_tq4()))
+        .then(|| model.legacy_tq4_boundary())
+        .flatten();
     let mut mtp = None;
     let mut saw_kv = false;
+    let mut legacy_tq4_rebuild = false;
     for _ in 0..sr.u64()? {
         match sr.str()?.as_str() {
             "kv" => {
-                cache.read_state_versioned(h.version, &mut sr, model.device, expected_dims)?;
+                legacy_tq4_rebuild = cache.read_state_versioned_with_legacy(
+                    h.version,
+                    &mut sr,
+                    model.device,
+                    expected_dims,
+                    legacy_tq4,
+                )?;
                 saw_kv = true;
             }
             sec @ ("mtp" | "mtp_ds2" | "mtp_glm5") => {
@@ -308,6 +318,14 @@ pub(crate) fn decode_state<R: Read>(
     let bytes = sr.finish()?;
     if !saw_kv || cache.len() != h.tokens.len() {
         return Err(Error::Format("KV state file has no KV section matching its tokens".into()));
+    }
+    if legacy_tq4_rebuild {
+        let mut rebuilt = model.new_cache_with(kv_cfg)?;
+        if !h.tokens.is_empty() {
+            let _ = model.forward(&h.tokens, &mut rebuilt, true)?;
+            crate::eval(&rebuilt.arrays())?;
+        }
+        cache = rebuilt;
     }
     if let Some(g5) = model.glm5.as_deref() {
         g5.validate_hydrated_idx_cache(&cache)?;

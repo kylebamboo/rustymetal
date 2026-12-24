@@ -69,6 +69,43 @@ impl Gguf {
             layers.push(Glm5Layer { input_norm, mixer, attn_mhc, post_attn_norm, mlp, ffn_mhc });
         }
 
+        if self.get("general.architecture").and_then(super::Value::as_str) == Some("deepseek2") {
+            let has_explicit_idx_schedule = self.get("deepseek2.attention.indexer_types").is_some()
+                || self.get("deepseek2.indexer_types").is_some()
+                || self.get("deepseek2.attention.index_share_groups").is_some();
+            let mut saw_group_producer = std::collections::HashSet::new();
+            let mut active_indexers = 0usize;
+            for (i, l) in layers.iter().enumerate() {
+                if let Glm5Mixer::Dsa(d) = &l.mixer {
+                    match (d.share_group, d.indexer.is_some()) {
+                        (Some(gid), true) => {
+                            saw_group_producer.insert(gid);
+                            active_indexers += 1;
+                        }
+                        (Some(gid), false) => {
+                            if !saw_group_producer.contains(&gid) {
+                                return Err(Error::Format(format!(
+                                    "promoted deepseek2 DSA blk.{i} (share_group {gid}) is missing producer indexer tensors"
+                                )));
+                            }
+                        }
+                        (None, true) => active_indexers += 1,
+                        (None, false) if !has_explicit_idx_schedule => {
+                            return Err(Error::Format(format!(
+                                "promoted deepseek2 DSA blk.{i} is missing indexer tensors (refusing silent dense MLA fallback)"
+                            )));
+                        }
+                        (None, false) => {}
+                    }
+                }
+            }
+            if active_indexers == 0 {
+                return Err(Error::Format(
+                    "promoted deepseek2 DSA model has no active indexer blocks (refusing silent dense MLA fallback)".into(),
+                ));
+            }
+        }
+
         let mtp_layers = if opts.skip_mtp { 0 } else { mc.mtp_layers };
         let mtp = self.load_glm5_mtp(&tl, c, &g5_cfg, act, mtp_layers)?;
 

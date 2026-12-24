@@ -152,3 +152,29 @@ fn adapters_are_refused_up_front() {
     let e = rustymetal::lora::LoraAdapter::new(&m, rustymetal::lora::LoraConfig::default()).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("Nanbeige"), "{e}");
 }
+
+/// Cacheless `hidden_states` matches cached Exact prefill (activation-dtype KV store) `0-ULP`
+/// bit-for-bit with both inter-pass norm enabled (`model.gguf`) and disabled (`model_skip.gguf`).
+#[test]
+fn cacheless_matches_cached_exact_prefill_with_and_without_inter_pass_norm() {
+    let _g = serial();
+    let toks = tokens();
+    for model in ["model.gguf", "model_skip.gguf"] {
+        for dev in [Device::Cpu, Device::Gpu] {
+            let m = Gguf::open(fixture(model), dev).unwrap().load_model().unwrap();
+            let mut kv = m
+                .new_cache_with(rustymetal::kvcache::KvCacheConfig {
+                    store_dtype: Some(m.activation_dtype()),
+                    ..Default::default()
+                })
+                .unwrap();
+            let cached = m.forward(&toks, &mut kv, false).unwrap().to_bits().unwrap();
+            let cacheless = m
+                .logits_from_hidden(&m.hidden_states(&toks).unwrap())
+                .unwrap()
+                .to_bits()
+                .unwrap();
+            assert_eq!(cacheless, cached, "{model} {dev:?}: cacheless != cached Exact prefill");
+        }
+    }
+}

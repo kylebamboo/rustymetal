@@ -400,11 +400,26 @@ impl Gguf {
             } else {
                 None
             };
+            let k_proj = tl.linear(&format!("{p}.indexer_k.weight"))?;
+            let head_weights = tl.linear(&format!("{p}.indexer_weights.weight"))?;
+            if iq.out_features() != g5_cfg.index_num_heads * g5_cfg.index_head_dim
+                || k_proj.out_features() != g5_cfg.index_head_dim
+                || head_weights.out_features() != g5_cfg.index_num_heads
+            {
+                return Err(Error::Format(format!(
+                    "{p} indexer projection dims mismatch: q_out={}, k_out={}, w_out={} vs index_num_heads={} index_head_dim={}",
+                    iq.out_features(),
+                    k_proj.out_features(),
+                    head_weights.out_features(),
+                    g5_cfg.index_num_heads,
+                    g5_cfg.index_head_dim,
+                )));
+            }
             Some(Glm5DsaIndexer {
                 q_proj: iq,
-                k_proj: tl.linear(&format!("{p}.indexer_k.weight"))?,
+                k_proj,
                 k_norm,
-                head_weights: tl.linear(&format!("{p}.indexer_weights.weight"))?,
+                head_weights,
                 num_heads: g5_cfg.index_num_heads,
                 head_dim: g5_cfg.index_head_dim,
                 topk: g5_cfg.index_topk,

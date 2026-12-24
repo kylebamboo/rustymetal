@@ -538,18 +538,18 @@ impl LlamaModel {
         let mask = AttnMask::Causal { offset: off32, window: self.swa_window()? };
         let q_temp = super::attn_temp_scale_array(c.attn_temp_scale, offset, t, x.dtype(), dev)?;
         steer::check(&self.steer, n, b)?;
+        let fast_add_norm_ok = self.exec_mode == crate::ExecMode::Fast
+            && dev == Device::Gpu
+            && b * t <= crate::array::FAST_NORM_PAIR_MAX_ROWS
+            && crate::eval::fast_norm::fast_fusion_caps().1;
         let Some(cache) = cache else {
-            let genv = crate::checkpoint::GenericEnv { b, t, offset, end: end as usize, cos, sin, scale, mask, q_temp };
+            let genv = crate::checkpoint::GenericEnv {
+                b, t, offset, end: end as usize, cos, sin, scale, mask, q_temp, fast_add_norm_ok,
+            };
             if self.nanbeige.is_none() && n == self.layers.len() && crate::checkpoint::enabled(self) {
                 return crate::checkpoint::hidden_generic(self, x, &genv, n);
             }
-            for i in 0..n {
-                x = crate::checkpoint::generic_layer(self, &genv, &x, i)?;
-                if self.nanbeige.is_some_and(|nb| nb.norm_after(i)) {
-                    x = self.norm.forward(&x)?;
-                }
-            }
-            return x.try_reshape(&[b * t, c.hidden_size]);
+            return crate::checkpoint::hidden_uncached(self, x, &genv, n);
         };
         // new per-layer keys/values, committed to `cache` only if this whole graph is built (a
         // chunked `forward` rolls back its earlier chunks if a later one fails)
@@ -564,10 +564,6 @@ impl LlamaModel {
         let mut spec_lazy: Vec<Array> = Vec::new();
         let mut all_lin_lazy = true;
         let add = |a: &Array, b: &Array| a.try_binary(b, crate::BinaryOp::Add);
-        let fast_add_norm_ok = self.exec_mode == crate::ExecMode::Fast
-            && dev == Device::Gpu
-            && b * t <= crate::array::FAST_NORM_PAIR_MAX_ROWS
-            && crate::eval::fast_norm::fast_fusion_caps().1;
         let norm_fast_ok = |x: &Array, norm: &RmsNorm| -> bool {
             fast_add_norm_ok
                 && norm.weight.shape() == [c.hidden_size]
