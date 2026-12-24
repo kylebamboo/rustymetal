@@ -7,9 +7,11 @@
 mod cli;
 mod encoder;
 
-use cli::{HELP, default_alias, has_modules_to_save, parse_bytes};
+use cli::{HELP, default_alias, has_modules_to_save};
 use encoder::{EncoderFlags, LoadingResponder, run_encoder_serve};
 use rustymetal::nn::LlamaModel;
+use rustymetal::preflight::autotune::parse_byte_size;
+use rustymetal::serve::profile::{ExplicitServeFlags, apply_serve_tune_profile_for_model};
 use rustymetal::serve::{
     LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile, load_router_config_file,
     serve_router_blocking, serve_with_listener_spec,
@@ -46,10 +48,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut cvecs: Vec<(String, f32)> = Vec::new();
     let mut cvec_range: Option<(usize, usize)> = None;
     let mut attn: Option<AttnImpl> = None;
-    let mut prefill_set = false;
-    let mut slots_auto = false;
+    let mut explicit = ExplicitServeFlags::default();
     let mut matmul = MatmulImpl::Exact;
-    let mut low_mem = false;
     let mut f32_residual = false;
     let mut exact_t2 = false;
     let mut cpu = false;
@@ -67,7 +67,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     // Flag names as given (without `=value`), so router modes can refuse what they do not apply.
     let mut seen_flags: Vec<String> = Vec::new();
 
-    let mut args = raw_args.into_iter();
+    let mut args = raw_args.into_iter().peekable();
     while let Some(a) = args.next() {
         if !only_pos && a.starts_with('-') && a != "--" {
             seen_flags.push(a.split_once('=').map_or(a.as_str(), |(n, _)| n).to_string());
@@ -97,10 +97,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             no_mmap = true;
             rustymetal::set_map_weight_files(false);
         } else if a == "--low-mem" {
-            low_mem = true;
+            explicit.low_mem = true;
         } else if a == "--mtp" {
-            cfg.mtp_draft_k = Some(rustymetal::qwen4::QWEN4_MTP_DEFAULT_K);
+            explicit.mtp = true;
+            cfg.mtp_draft_k = Some(match args.next_if(|v| matches!(v.as_str(), "0" | "1" | "2" | "3")) {
+                Some(k) => k.parse().unwrap_or(rustymetal::qwen4::QWEN4_MTP_DEFAULT_K),
+                None => rustymetal::qwen4::QWEN4_MTP_DEFAULT_K,
+            });
         } else if a == "--no-mtp" {
+            explicit.mtp = true;
             cfg.mtp_draft_k = Some(0);
         } else if a == "--metrics" {
             cfg.metrics = true;
@@ -160,7 +165,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 }
                 "--models-config" => models_config_path = Some(val),
                 "--memory-budget" => {
-                    memory_budget = Some(parse_bytes(&val).unwrap_or_else(|| bad("a byte count (K/M/G suffix allowed)")));
+                    memory_budget = Some(parse_byte_size(&val).unwrap_or_else(|| bad("a byte count (K/M/G suffix allowed)")));
                 }
                 "--prefill-time-budget-ms" => {
                     let ms: u64 = val.parse().unwrap_or_else(|_| bad("a positive integer"));
@@ -179,22 +184,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     port_set = true;
                 }
                 "-np" | "--slots" | "--parallel" => {
-                    slots_auto = val == "auto";
-                    if !slots_auto {
-                        cfg.slots = val.parse().unwrap_or_else(|_| bad("a positive integer or auto"));
-                    }
+                    explicit.slots_auto = val == "auto";
+                    explicit.slots = !explicit.slots_auto;
+                    if !explicit.slots_auto { cfg.slots = val.parse().unwrap_or_else(|_| bad("a positive integer or auto")); }
                 }
                 "-c" | "--ctx-size" => cfg.ctx_size = val.parse().unwrap_or_else(|_| bad("an integer >= 2")),
-                "--prefill-chunk" => {
-                    cfg.prefill_chunk = val.parse().unwrap_or_else(|_| bad("a positive integer"));
-                    prefill_set = true;
-                }
-                "--profile" => {
-                    cfg.profile = ServeProfile::parse(&val).unwrap_or_else(|e| {
-                        eprintln!("{e}");
-                        usage()
-                    });
-                }
+                "--prefill-chunk" => { cfg.prefill_chunk = val.parse().unwrap_or_else(|_| bad("a positive integer")); explicit.prefill_chunk = true; }
+                "--profile" => { cfg.profile = ServeProfile::parse(&val).unwrap_or_else(|e| { eprintln!("{e}"); usage() }); explicit.profile = true; }
                 "--coop-prefill-chunk" => {
                     cfg.coop_prefill_chunk = Some(val.parse().unwrap_or_else(|_| bad("a positive integer")));
                 }
@@ -217,7 +213,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     rustymetal::serve::parse_cli_sampling_flag(name.as_str(), &val, &mut cfg.sampling_defaults)
                         .unwrap_or_else(|what| bad(what));
                 }
-                "-md" | "--model-draft" | "--draft-model" => draft_path = Some(val),
+                "-md" | "--model-draft" | "--draft-model" => { explicit.draft_model = true; draft_path = Some(val); }
                 "-mm" | "--mmproj" => mmproj.push(val.into()),
                 "--pooling" => {
                     if val.eq_ignore_ascii_case("auto") {
@@ -228,7 +224,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 }
                 "--image-min-tokens" => img_min = Some(val.parse().unwrap_or_else(|_| bad("a positive integer"))),
                 "--image-max-tokens" => img_max = Some(val.parse().unwrap_or_else(|_| bad("a positive integer"))),
-                "--draft-max" | "--draft" | "--draft-n" | "--spec-draft-n-max" => {
+                "--draft-max" | "--draft-k" | "--draft" | "--draft-n" | "--spec-draft-n-max" => {
                     cfg.spec.draft_max = val.parse().unwrap_or_else(|_| bad("an integer in 1..=16"))
                 }
                 "--draft-min" | "--draft-n-min" | "--spec-draft-n-min" => {
@@ -251,6 +247,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                         eprintln!("{e}");
                         std::process::exit(2)
                     });
+                    explicit.pruned_draft_head = true;
                 }
                 "--pruned-draft-head-table" => cfg.pruned_draft_head_table = Some(val.into()),
                 "--spec-ngram-n-min" => cfg.spec.ngram_n_min = val.parse().unwrap_or_else(|_| bad("a positive integer")),
@@ -276,10 +273,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 "--wsp-patch" => wsp_patch = Some(val),
                 "--attn" => attn = Some(val.parse().unwrap_or_else(|_| bad("exact or flash"))),
                 "--matmul" => matmul = val.parse().unwrap_or_else(|_| bad("exact or split-k")),
-                "--mtp" => cfg.mtp_draft_k = Some(val.parse().unwrap_or_else(|_| bad("0, 1, 2, or 3"))),
+                "--mtp" => { explicit.mtp = true; cfg.mtp_draft_k = Some(val.parse().ok().filter(|k| *k <= 3).unwrap_or_else(|| bad("0, 1, 2, or 3"))); }
                 "--slot-save-path" => cfg.persist.slot_save_path = Some(val.into()),
                 "--cache-disk" => cfg.persist.cache_disk = Some(val.into()),
-                "--cache-disk-max-size" => cfg.persist.cache_disk_max_size = parse_bytes(&val).unwrap_or_else(|| bad("a byte count (K/M/G suffix allowed)")),
+                "--cache-disk-max-size" => cfg.persist.cache_disk_max_size = parse_byte_size(&val).unwrap_or_else(|| bad("a byte count (K/M/G suffix allowed)")),
                 "--cache-disk-min-tokens" => cfg.persist.cache_disk_min_tokens = val.parse().unwrap_or_else(|_| bad("a positive integer")),
                 "--keep" => cfg.persist.n_keep = val.parse().unwrap_or_else(|_| bad("an integer >= -1")),
                 "--kv-window" => cfg.kv_config.window = Some(val.parse().unwrap_or_else(|_| bad("a positive integer"))),
@@ -306,13 +303,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                     cfg.kv_config.quant = rustymetal::kvcache::parse_kv_quant(&val).unwrap_or_else(|e| {
                         eprintln!("{name}: {e}");
                         usage()
-                    })
+                    });
+                    explicit.kv_quant = true;
                 }
                 "--kv-dtype" => {
                     cfg.kv_config.store_dtype = rustymetal::kvcache::parse_kv_dtype(&val).unwrap_or_else(|e| {
                         eprintln!("{name}: {e}");
                         usage()
-                    })
+                    });
+                    explicit.kv_dtype = true;
                 }
                 _ if rustymetal::offload::cli::is_offload_flag(name.as_str()) => {
                     rustymetal::offload::cli::parse_offload_flag(name.as_str(), &val, &mut offload)
@@ -381,6 +380,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         eprintln!("{msg}");
         usage();
     }
+    if cfg.mtp_draft_k.is_some_and(|k| k > 0) && draft_path.is_some() {
+        eprintln!("--mtp cannot be combined with --draft-model (choose one speculative decoder)");
+        usage();
+    }
 
     if !multi_models.is_empty() {
         if let Some(m) = model_opt.take() {
@@ -395,8 +398,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             (!cvecs.is_empty() || cvec_range.is_some(), "--control-vector*", "control vectors need a single model"),
             (wsp_patch.is_some(), "--wsp-patch", "set \"wsp_patch\" per model in a --models-config file"),
             (allow_routed_experts, "--allow-routed-experts", "set \"wsp_allow_routed_experts\" per model in a --models-config file"),
-            (low_mem, "--low-mem", "set prefill_chunk / attn / kv_quant per model in a --models-config file"),
-            (slots_auto, "--slots auto", "give --slots N, or per-model \"slots\" in a --models-config file"),
+            (explicit.low_mem, "--low-mem", "set prefill_chunk / attn / kv_quant per model in a --models-config file"),
+            (explicit.slots_auto, "--slots auto", "give --slots N, or per-model \"slots\" in a --models-config file"),
             (offload_flag_seen.is_some(), offload_flag_seen.as_deref().unwrap_or("--offload"), "offload needs a single model"),
         ] {
             if set {
@@ -506,7 +509,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             t0,
         );
     }
-    if low_mem {
+    if explicit.low_mem {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
     }
     // MTP blocks are only loaded when MTP can run (`--mtp 0` / `--no-mtp` and `--draft-model` disable it).
@@ -554,8 +557,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         model.steer = rustymetal::steer::load_control_vectors(&cvecs, cvec_range, &model)?;
     }
     cfg.persist.model_id = model_id;
-    if low_mem {
-        if !prefill_set {
+    if explicit.low_mem {
+        if !explicit.prefill_chunk {
             cfg.prefill_chunk = 512;
         }
         if cfg.rewind_slots.is_none() {
@@ -582,25 +585,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             }
         }
     }
-    cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
-    cfg.kv_config = rustymetal::kvcache::resolve_kv_config_with_notice(&model, cfg.kv_config);
     model.attn_impl = attn.unwrap_or(AttnImpl::Exact);
     model.matmul_impl = matmul;
-    model.exec_mode = if cpu || exact_t2 {
-        rustymetal::ExecMode::Exact
-    } else {
-        rustymetal::ExecMode::Fast
-    };
-    if cpu || exact_t2 || cfg.no_tune_profile {
-        rustymetal::reset_active_t1_thresholds();
-    } else if let Some(arch) = rustymetal::preflight::autotune::detect_model_arch(path) {
-        let key = rustymetal::preflight::autotune::current_tune_profile_key(arch);
-        let (_, warn) = rustymetal::preflight::autotune::apply_serve_tune_profile(
-            rustymetal::preflight::autotune::default_tune_profile_path().as_deref(),
-            &key, model.exec_mode, cpu, cfg.no_tune_profile,
-        );
-        if let Some(msg) = warn { eprintln!("{msg}"); }
+    model.exec_mode = if cpu || exact_t2 { rustymetal::ExecMode::Exact } else { rustymetal::ExecMode::Fast };
+    let prof_path = rustymetal::preflight::autotune::default_tune_profile_path();
+    if let Some(msg) = apply_serve_tune_profile_for_model(prof_path.as_deref(), path, &model, &mut cfg, explicit, model.exec_mode, cpu) {
+        eprintln!("{msg}");
     }
+    cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
+    cfg.kv_config = rustymetal::kvcache::resolve_kv_config_with_notice(&model, cfg.kv_config);
 
     let (mmproj_weight_bytes, mmproj_modalities) = encoder::attach_causal_mmproj(
         &mut model, &tok, path, &mmproj, (img_min, img_max), allow_mmproj_mismatch,
@@ -640,7 +633,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             &cfg.kv_config,
             rustymetal::kvcache::KvUse::MultiTurn,
         );
-        if slots_auto {
+        if explicit.slots_auto {
             let auto = rustymetal::serve::auto_slots(&model, weight_bytes as u64, est.bytes as u64, cfg.mtp_draft_k);
             eprintln!("--slots auto -> {auto}");
             cfg.slots = auto.slots;

@@ -81,8 +81,8 @@ adapter, attention & KV cache options:
   --pooling auto|mean|cls|last|none Default pooling mode for /v1/embeddings (default: auto)
   --image-min-tokens N / --image-max-tokens N  Token budget per image (default: the projector's; cap 8192)
   -md, --draft-model PATH          Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
-                                   (lossless; disables --mtp; refused for hybrid/recurrent targets)
-  --draft-max N                    Max draft tokens per verify step (1..=16, default: 4; alias --spec-draft-n-max)
+                                   (lossless; refuses explicit --mtp K > 0; refused for hybrid/recurrent targets)
+  --draft-max, --draft-k N         Max draft tokens per verify step (1..=16, default: 4; alias --spec-draft-n-max)
   --draft-min N                    Skip speculation when the draft is shorter than N (default: 0)
   --draft-p-min P                  Stop drafting when the draft's top-token probability < P (default: 0.75)
   --spec-ngram / --no-spec-ngram   N-gram prompt lookup: default single-slot decode only; --spec-ngram also
@@ -91,7 +91,7 @@ adapter, attention & KV cache options:
   --spec-ngram-n-max N             Longest n-gram suffix matched (default: 4)
   --spec-ngram-draft-max N         Max tokens proposed per n-gram match (1..=16, default: 3)
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (single-model GGUF; default: auto)
-  --mem-budget-mib N               Override single-model working-set memory budget in MiB (> 0)
+  --mem-budget BYTES               Override single-model working-set memory budget >= 1M (e.g. 512M, 48G; alias --mem-budget-mib N)
   --moe-cache-mib N                MoE hot-expert slot cache size in MiB (0..=65536; 0 = auto)
   --pin-moe-layers L0,L1,...       Pin physical MoE layer IDs resident in RAM (repeatable)
   --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
@@ -134,19 +134,6 @@ pub fn default_alias(path: &Path) -> String {
     } else {
         raw.to_string()
     }
-}
-
-/// `123`, `64K`, `512M`, `20G` (binary multiples) as bytes.
-pub fn parse_bytes(s: &str) -> Option<u64> {
-    let s = s.trim();
-    let (num, mul) = match s.char_indices().last()? {
-        (i, 'k' | 'K') => (&s[..i], 1u64 << 10),
-        (i, 'm' | 'M') => (&s[..i], 1 << 20),
-        (i, 'g' | 'G') => (&s[..i], 1 << 30),
-        (i, 't' | 'T') => (&s[..i], 1 << 40),
-        _ => (s, 1),
-    };
-    num.trim().parse::<u64>().ok()?.checked_mul(mul)
 }
 
 /// Resolve `serve` API key: CLI `--api-key` wins over `RUSTYMETAL_API_KEY` env (empty env ignored).

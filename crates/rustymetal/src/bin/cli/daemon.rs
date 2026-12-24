@@ -56,7 +56,7 @@ usage:
 options:
   -m, --model <MODEL>          Model path, filename, stem, or catalog slug
   --host <HOST> / --port <P>   Bind host (default 127.0.0.1) and port (default 8080)
-  --alias <A> --ctx-size <N> --slots <N|auto>  Forwarded to serve
+  --alias <A> --ctx-size <N> --slots/--parallel <N|auto>  Forwarded to serve
   --api-key <KEY>              Bearer key (passed via RUSTYMETAL_API_KEY env only, never argv)
   --allow-unauthenticated-bind Allow non-loopback --host without an API key
   --models-dir <DIR>           Override local models directory
@@ -464,27 +464,32 @@ struct StartOpts {
 }
 
 fn parse_start_opts(args: &[String], usage_str: &str) -> StartOpts {
-    let mut o = StartOpts::default();
-    let mut i = 0;
+    let (mut o, mut i) = (StartOpts::default(), 0);
     while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" { o.extra_args.extend(args[i + 1..].iter().cloned()); break; }
+        if !a.starts_with('-') {
+            if o.model.is_some() { usage(usage_str); }
+            o.model = Some(a.into()); i += 1; continue;
+        }
+        let (flag, inline) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
         let next = |idx: &mut usize| -> String {
-            *idx += 1;
-            args.get(*idx).cloned().unwrap_or_else(|| usage(usage_str))
+            let v = inline.map(str::to_string).unwrap_or_else(|| { *idx += 1; args.get(*idx).cloned().unwrap_or_else(|| usage(usage_str)) });
+            if v.is_empty() { usage(usage_str); }
+            v
         };
-        match args[i].as_str() {
-            "--" => { o.extra_args.extend(args[i + 1..].iter().cloned()); break; }
-            "-m" | "--model" => o.model = Some(next(&mut i)),
+        match flag {
+            "-m" | "--model" if o.model.is_none() => o.model = Some(next(&mut i)),
             "--host" => o.host = Some(next(&mut i)),
             "-p" | "--port" => o.port = Some(next(&mut i).parse::<u16>().ok().filter(|&p| p > 0).unwrap_or_else(|| usage(usage_str))),
             "--alias" => o.alias = Some(next(&mut i)),
             "-c" | "--ctx-size" => o.ctx_size = Some(next(&mut i).parse::<u64>().ok().filter(|&n| n >= 2).unwrap_or_else(|| usage(usage_str))),
-            "-np" | "--slots" => o.slots = Some(next(&mut i)),
+            "-np" | "--slots" | "--parallel" => o.slots = Some(next(&mut i)),
             "--api-key" => o.api_key = Some(next(&mut i)),
-            "--allow-unauthenticated-bind" => o.allow_unauthenticated_bind = true,
             "--models-dir" => o.models_dir = Some(next(&mut i)),
-            "--dry-run" => o.dry_run = true,
-            "--json" => o.as_json = true,
-            s if !s.starts_with('-') && o.model.is_none() => o.model = Some(s.into()),
+            "--allow-unauthenticated-bind" if inline.is_none() => o.allow_unauthenticated_bind = true,
+            "--dry-run" if inline.is_none() => o.dry_run = true,
+            "--json" if inline.is_none() => o.as_json = true,
             _ => usage(usage_str),
         }
         i += 1;

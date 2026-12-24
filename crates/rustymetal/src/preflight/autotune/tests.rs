@@ -697,3 +697,77 @@ fn headers_reject_bad_split_overflow_missing_config_fifo_and_classify_mlx_ple_en
         assert!(matches!(ModelByteInventory::from_path(&fifo_gguf), Err(Error::Format(_))));
     }
 }
+
+#[test]
+fn tune_profile_serve_knobs_parse_legacy_and_fail_closed() {
+    struct ResetGuard;
+    impl Drop for ResetGuard { fn drop(&mut self) { reset_active_t1_thresholds(); } }
+    let _lock = crate::eval::t1_thresholds::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_active_t1_thresholds();
+    let _guard = ResetGuard;
+
+    // 1. Canonical ServeProfile strict parse rejects legacy aliases; parse_with_legacy maps them.
+    for (legacy, canon) in [("latency", ServeProfile::Interactive), ("balanced", ServeProfile::Auto), ("throughput", ServeProfile::Batch)] {
+        assert_eq!(
+            ServeProfile::parse(legacy).unwrap_err(),
+            Error::InvalidArgument(format!("unknown --profile {legacy:?} (expected auto, interactive, code, desktop, team, or batch)"))
+        );
+        assert_eq!(ServeProfile::parse_with_legacy(legacy).unwrap(), (canon, Some(legacy)));
+    }
+    for name in ServeProfile::ALL_NAMES {
+        let p = ServeProfile::parse(name).unwrap();
+        assert_eq!(ServeProfile::parse_with_legacy(name).unwrap(), (p, None));
+    }
+    assert_eq!(
+        (parse_byte_size("48G"), parse_byte_size("512M"), parse_byte_size("64K"), parse_byte_size("1T"), parse_byte_size("123"), parse_byte_size("bogus")),
+        (Some(48u64 << 30), Some(512u64 << 20), Some(64u64 << 10), Some(1u64 << 40), Some(123), None)
+    );
+
+    // 2. Valid serve_knobs with legacy profile alias loads cleanly; absent/null serve_knobs -> Ok(None).
+    let key = TuneProfileKey {
+        chip_name: "Apple M3 Ultra".into(), macos_build: "24D70".into(),
+        rustymetal_git_sha: "c2f6b1dd105d".into(), model_arch: "qwen3".into(),
+    };
+    let make_doc = |knobs_field: &str| format!(
+        r#"{{"schema_version":1,"entries":[{{"chip_name":"Apple M3 Ultra","macos_build":"24D70","rustymetal_git_sha":"c2f6b1dd105d","model_arch":"qwen3","t1_thresholds":{{"t1_gemm_min_m":12,"slc_strip_budget_mib":0}}{knobs_field}}}]}}"#
+    );
+    let p_full = TmpPath::new("tune_knobs", "full.json");
+    fs::write(&p_full, make_doc(r#","serve_knobs":{"spec_k":2,"kv_quant":"tq4","slots":4,"prefill_chunk":512,"profile":"latency","pruned_draft_head":"auto"}"#)).unwrap();
+    let res = apply_serve_tune_profile_entry(Some(&p_full), &key, ExecMode::Fast, false, false);
+    assert!(res.applied && res.notice.is_none() && res.t1_thresholds.t1_gemm_min_m == 12 && active_t1_thresholds().t1_gemm_min_m == 12);
+    assert_eq!(res.serve_knobs, Some(TunedServeKnobs {
+        spec_k: Some(2), kv_quant: Some(KvChoice::Tq4), slots: Some(4),
+        prefill_chunk: Some(512), profile: Some(ServeProfile::Interactive), pruned_draft_head: Some("auto"),
+    }));
+    let p_null = TmpPath::new("tune_knobs", "null.json");
+    fs::write(&p_null, make_doc(r#","serve_knobs":null"#)).unwrap();
+    let res_null = apply_serve_tune_profile_entry(Some(&p_null), &key, ExecMode::Fast, false, false);
+    assert!(res_null.applied && res_null.serve_knobs.is_none());
+
+    // 3. Escape hatches return pinned bypass notice on *_entry while wrapper stays silent.
+    for (mode, cpu, no_prof, want_reason) in [
+        (ExecMode::Fast, false, true, "--no-tune-profile"),
+        (ExecMode::Exact, true, false, "--cpu"),
+        (ExecMode::Exact, false, false, "--exact/--t2"),
+    ] {
+        let e = apply_serve_tune_profile_entry(Some(&p_full), &key, mode, cpu, no_prof);
+        assert!(!e.applied && e.bypassed && e.serve_knobs.is_none() && e.t1_thresholds == T1Thresholds::DEFAULT && active_t1_thresholds() == T1Thresholds::DEFAULT);
+        assert_eq!(e.notice.as_deref(), Some(format!("serve: skipping tune_profile.json ({want_reason}); using default static T1").as_str()));
+        assert!(apply_serve_tune_profile(Some(&p_full), &key, mode, cpu, no_prof).1.is_none());
+    }
+
+    // 4. Any invalid serve_knobs field ignores the entire entry and resets T1 thresholds to DEFAULT.
+    for bad_field in [
+        r#","serve_knobs":123"#, r#","serve_knobs":{"spec_k":5}"#, r#","serve_knobs":{"kv_quant":"q8"}"#,
+        r#","serve_knobs":{"slots":0}"#, r#","serve_knobs":{"prefill_chunk":99}"#,
+        r#","serve_knobs":{"profile":"turbo"}"#, r#","serve_knobs":{"pruned_draft_head":"128"}"#,
+    ] {
+        let _ = apply_serve_tune_profile_entry(Some(&p_full), &key, ExecMode::Fast, false, false);
+        assert_eq!(active_t1_thresholds().t1_gemm_min_m, 12);
+        let p_bad = TmpPath::new("tune_knobs", "bad.json");
+        fs::write(&p_bad, make_doc(bad_field)).unwrap();
+        let bad = apply_serve_tune_profile_entry(Some(&p_bad), &key, ExecMode::Fast, false, false);
+        assert!(!bad.applied && !bad.bypassed && bad.serve_knobs.is_none() && bad.t1_thresholds == T1Thresholds::DEFAULT && active_t1_thresholds() == T1Thresholds::DEFAULT, "{bad_field}");
+        assert!(bad.notice.as_deref().is_some_and(|m| m.starts_with("serve: ignoring tune_profile.json entry (")), "{bad_field}: {:?}", bad.notice);
+    }
+}

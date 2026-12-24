@@ -572,3 +572,72 @@ fn offload_moe_and_layer_cli_end_to_end_and_pin_refusals() {
         )
     );
 }
+
+#[test]
+fn mem_budget_byte_size_parity_bounds_and_router_mutex() {
+    use rustymetal::offload::OffloadOptions;
+    use rustymetal::offload::cli::parse_offload_flag;
+
+    // 1. Exact parser parity: `--mem-budget 48G` == `--mem-budget-mib 49152` and conservative floor `>> 20`.
+    let (mut a, mut b) = (OffloadOptions::default(), OffloadOptions::default());
+    assert_eq!(parse_offload_flag("--mem-budget", "48G", &mut a), Ok(true));
+    assert_eq!(parse_offload_flag("--mem-budget-mib", "49152", &mut b), Ok(true));
+    assert_eq!(a.mem_budget_mib, Some(49152));
+    assert_eq!(a.mem_budget_mib, b.mem_budget_mib);
+    assert_eq!(parse_offload_flag("--mem-budget", "512M", &mut a), Ok(true));
+    assert_eq!(a.mem_budget_mib, Some(512));
+    assert_eq!(parse_offload_flag("--mem-budget", "1536K", &mut a), Ok(true));
+    assert_eq!(a.mem_budget_mib, Some(1));
+    for bad in ["0", "0M", "512K", "1048575", "bogus", ""] {
+        assert_eq!(
+            parse_offload_flag("--mem-budget", bad, &mut a),
+            Err("a byte size >= 1M (e.g. 512M, 48G)"),
+            "bad={bad:?}"
+        );
+    }
+
+    // 2. Exit-2 invalid `--mem-budget` refusal across all 5 offload CLIs.
+    let bad_need = "--mem-budget: expected a byte size >= 1M (e.g. 512M, 48G)";
+    for args in [
+        &["generate", "--mem-budget=512K", MISSING, "hi"][..],
+        &["serve", "--mem-budget", "0", MISSING][..],
+        &["eval-ppl", "-m", MISSING, "-f", MISSING, "--mem-budget=512K"][..],
+        &["bench-decode", "--model", MISSING, "--mem-budget", "0"][..],
+        &["bench", "--mem-budget=512K", MISSING][..],
+    ] {
+        let (code, _, err) = run_code(args);
+        assert_eq!(code, Some(2), "{args:?}: expected exit 2, got {code:?}: {err}");
+        assert!(err.contains(bad_need), "{args:?}: expected {bad_need:?} in {err:?}");
+    }
+
+    // 3. `serve` router `--memory-budget` collision (exit 2), `--models-config`, multi-`-m`, and `eval-ppl --logits`.
+    let (code, _, err) = run_code(&["serve", "--mem-budget", "2G", "--memory-budget", "4G", MISSING]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("--mem-budget / --mem-budget-mib cannot be combined with --memory-budget; --memory-budget is the multi-model router budget (bytes)"),
+        "got: {err}"
+    );
+    let (_, _, mc_err) = run_code(&["serve", "--models-config", MISSING, "--mem-budget", "2G"]);
+    assert!(mc_err.contains("--mem-budget (no --models-config equivalent)"), "got: {mc_err}");
+    let (_, _, mm_err) = run_code(&["serve", "-m", "a=/nonexistent/a.gguf", "--mem-budget", "2G"]);
+    assert!(
+        mm_err.contains("--mem-budget is not supported with -m ALIAS=PATH or several -m models (offload needs a single model)"),
+        "got: {mm_err}"
+    );
+    let (code_log, _, err_log) = run_code(&["eval-ppl", "--logits", MISSING, "--mem-budget", "2G"]);
+    assert_eq!(code_log, Some(2), "{err_log}");
+    assert!(err_log.contains("needs a model (-m): --logits takes saved logits"), "got: {err_log}");
+
+    // 4. End-to-end runtime parity: `--mem-budget 1M` plans StreamEngramOnly identically to `--mem-budget-mib 1`.
+    let dir = TmpPath::dir("rustymetal-offload-cli", "mem-budget-e2e");
+    let (q4_p, ple_p) = write_minimal_qwen4_and_ple(&dir, 40_000);
+    let (code_e2e, _, err_e2e) = run_code(&[
+        "generate", "--raw", "--no-mmap", "--offload", "auto", "--mem-budget", "1M",
+        "--ple", ple_p.to_str().unwrap(), q4_p.to_str().unwrap(), "t1", "1",
+    ]);
+    assert_eq!(code_e2e, Some(1), "expected exit 1, got {code_e2e:?}: {err_e2e}");
+    assert!(
+        err_e2e.contains("offload: --no-mmap forbids reading the shard during inference, but --offload auto planned StreamEngramOnly; pass --offload none"),
+        "got: {err_e2e}"
+    );
+}

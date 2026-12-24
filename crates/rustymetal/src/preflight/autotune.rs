@@ -14,9 +14,11 @@ mod tune_profile;
 
 pub use headers::detect_model_arch;
 pub use tune_profile::{
-    TUNE_PROFILE_MAX_BYTES, TUNE_PROFILE_SCHEMA_VERSION, TuneProfileKey, TuneProfileLoadOutcome,
-    apply_serve_tune_profile, current_tune_profile_key, default_tune_profile_path,
-    format_ignore_warning, resolve_tune_profile,
+    AppliedServeTuneEntry, LoadedTuneProfileEntry, ServeProfile, TUNE_PROFILE_MAX_BYTES,
+    TUNE_PROFILE_SCHEMA_VERSION, TuneProfileBypassReason, TuneProfileEntryOutcome, TuneProfileKey,
+    TuneProfileLoadOutcome, TunedServeKnobs, apply_serve_tune_profile,
+    apply_serve_tune_profile_entry, current_tune_profile_key, default_tune_profile_path,
+    format_ignore_warning, format_skip_notice, resolve_tune_profile, resolve_tune_profile_entry,
 };
 
 #[cfg(test)]
@@ -24,6 +26,19 @@ mod tests;
 
 /// Allowed `BM = 64`-aligned prefill chunk buckets for autotune knob solving.
 pub const PREFILL_CHUNK_BUCKETS: [usize; 5] = [64, 128, 256, 512, 1024];
+
+/// Parse a binary byte size string (`123`, `64K`, `512M`, `48G`, `1T`).
+pub fn parse_byte_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mul) = match s.char_indices().last()? {
+        (i, 'k' | 'K') => (&s[..i], 1u64 << 10),
+        (i, 'm' | 'M') => (&s[..i], 1 << 20),
+        (i, 'g' | 'G') => (&s[..i], 1 << 30),
+        (i, 't' | 'T') => (&s[..i], 1 << 40),
+        _ => (s, 1),
+    };
+    num.trim().parse::<u64>().ok()?.checked_mul(mul)
+}
 
 /// Default conservative effective memory bandwidth (400 GB/s) when caller does not specify one.
 const DEFAULT_EFFECTIVE_BW_BPS: f64 = 400e9;

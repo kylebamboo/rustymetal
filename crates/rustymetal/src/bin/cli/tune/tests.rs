@@ -570,7 +570,7 @@ fn closed_candidate_space_bootstrap_determinism_and_profile_upsert() {
     assert_eq!(KV_QUANT_CANDIDATES, ["none", "tq4"]);
     assert_eq!(SLOTS_CANDIDATES, [1, 2, 4]);
     assert_eq!(PREFILL_CHUNK_CANDIDATES, [64, 128, 256, 512, 1024]);
-    assert_eq!(PROFILE_CANDIDATES, ["latency", "balanced", "throughput"]);
+    assert_eq!(PROFILE_CANDIDATES, ["auto", "interactive", "code", "desktop", "team", "batch"]);
     assert_eq!(PRUNED_DRAFT_HEAD_CANDIDATES, ["off", "256", "512", "auto"]);
 
     // Every generated T1 candidate validates and keeps slc_strip_budget_mib == 0; MTP forbids tq4.
