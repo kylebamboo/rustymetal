@@ -21,11 +21,11 @@ use super::stats::{
     evaluate_aba_triplets, evaluate_held_out_triplets,
 };
 use super::{
-    FLASH_DECODE_SPLITK_TARGET_TGS_CANDIDATES, KV_QUANT_CANDIDATES, LeverEvaluator,
-    ModelKnobBounds, PREFILL_CHUNK_CANDIDATES, PROFILE_CANDIDATES, PRUNED_DRAFT_HEAD_CANDIDATES,
-    SLOTS_CANDIDATES, SPEC_K_CANDIDATES, T1_GEMM_MIN_M_CANDIDATES, T1_GEMM_MM64_MIN_M_CANDIDATES,
-    T1_GGUF_ACT_MM64_MIN_ROWS_CANDIDATES, TuneConfig, closed_lever_candidates, parse_args,
-    run_hill_climb,
+    FLASH_DECODE_SPLITK_TARGET_TGS_CANDIDATES, HELP, KV_QUANT_CANDIDATES, LeverEvaluator,
+    ModelKnobBounds, NO_TUNE_PROFILE_NOTE, PREFILL_CHUNK_CANDIDATES, PROFILE_CANDIDATES,
+    PRUNED_DRAFT_HEAD_CANDIDATES, SLOTS_CANDIDATES, SPEC_K_CANDIDATES, T1_GEMM_MIN_M_CANDIDATES,
+    T1_GEMM_MM64_MIN_M_CANDIDATES, T1_GGUF_ACT_MM64_MIN_ROWS_CANDIDATES, TUNE_EXACT_REFUSAL,
+    TuneConfig, apply_no_tune_profile, closed_lever_candidates, parse_args, run_hill_climb,
 };
 use kernels::metal::sys::{PowerSource, ThermalState};
 use rustymetal::json::{self, Json};
@@ -234,12 +234,27 @@ fn escape_hatch() {
         assert_eq!(thresholds_for_mode(ExecMode::Exact), T1Thresholds::DEFAULT);
     }
 
-    // CLI flags `--no-tune-profile`, `--exact`, `--t2`, and `--cpu` parse cleanly and trigger silent skip.
-    for flag in ["--no-tune-profile", "--exact", "--t2", "--cpu"] {
-        let parsed = parse_args(&[flag.into()])
-            .unwrap_or_else(|e| panic!("parse_args({flag}) failed: {e}"));
-        assert!(parsed.no_tune_profile || parsed.exact || parsed.cpu);
+    // In `rustymetal tune`, `--exact`/`--t2`/`--cpu` fail closed with verbatim refusal (not a silent no-op).
+    for flag in ["--exact", "--t2", "--cpu"] {
+        assert_eq!(parse_args(&[flag.into()]).err().as_deref(), Some(TUNE_EXACT_REFUSAL), "{flag}");
+        assert_eq!(
+            parse_args(&["--no-tune-profile".into(), flag.into()]).err().as_deref(),
+            Some(TUNE_EXACT_REFUSAL),
+            "--no-tune-profile {flag}"
+        );
     }
+    // `--no-tune-profile` parses cleanly, resets active T1 thresholds, emits provenance, and proceeds.
+    let parsed = parse_args(&["--no-tune-profile".into(), "--dry-run".into(), "-m".into(), "/tmp/m.gguf".into()])
+        .unwrap_or_else(|e| panic!("parse_args(--no-tune-profile) failed: {e}"));
+    assert!(parsed.no_tune_profile && parsed.dry_run && parsed.model.as_deref() == Some("/tmp/m.gguf"));
+    if let Err(e) = set_active_t1_thresholds(custom) {
+        panic!("set custom: {e}");
+    }
+    assert_eq!(apply_no_tune_profile(false), None);
+    assert_eq!(active_t1_thresholds(), custom);
+    assert_eq!(apply_no_tune_profile(true), Some(NO_TUNE_PROFILE_NOTE));
+    assert_eq!(active_t1_thresholds(), T1Thresholds::DEFAULT);
+    assert!(!HELP.contains("Silently skip tune_profile.json") && HELP.contains("Refused (exit 2)"));
     reset_active_t1_thresholds();
 }
 

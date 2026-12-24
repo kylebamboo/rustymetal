@@ -214,18 +214,59 @@ mod tests {
             vec!["--host".into(), "0.0.0.0".into()],
             vec!["--host=0.0.0.0".into()],
             vec!["-p".into(), "9000".into()],
+            vec!["-p=9000".into()],
             vec!["--port".into(), "9000".into()],
             vec!["--port=9000".into()],
+            vec!["--alias".into(), "q".into()],
+            vec!["--alias=q".into()],
+            vec!["--ctx-size".into(), "4096".into()],
+            vec!["--ctx-size=4096".into()],
+            vec!["-c".into(), "4096".into()],
+            vec!["-c=4096".into()],
+            vec!["--slots".into(), "2".into()],
+            vec!["--slots=2".into()],
+            vec!["-np".into(), "2".into()],
+            vec!["-np=2".into()],
+            vec!["--parallel".into(), "2".into()],
+            vec!["--parallel=2".into()],
+            vec!["-m".into(), "/tmp/other.gguf".into()],
+            vec!["-m=/tmp/other.gguf".into()],
+            vec!["--model".into(), "/tmp/other.gguf".into()],
+            vec!["--model=/tmp/other.gguf".into()],
         ] {
-            assert!(
-                build_serve_spawn_spec(
-                    "127.0.0.1", 8080, "/tmp/q.gguf", None, None, None,
-                    &forbidden, None, false,
-                )
-                .is_err(),
-                "expected passthrough refusal for {forbidden:?}"
+            let err = build_serve_spawn_spec(
+                "127.0.0.1", 8080, "/tmp/q.gguf", None, None, None, &forbidden, None, false,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("expected passthrough refusal for {forbidden:?}"));
+            if forbidden[0].starts_with("--api-key") {
+                assert_eq!(err, "daemon: REFUSED: do not pass --api-key after '--' (kept off argv)");
+            } else {
+                assert_eq!(
+                    err,
+                    format!("daemon: REFUSED: pass '{}' before '--' so bind policy and state stay enforced", forbidden[0])
+                );
+            }
+        }
+        for mc in [
+            vec!["--models-config".into(), "/tmp/m.json".into()],
+            vec!["--models-config=/tmp/m.json".into()],
+        ] {
+            assert_eq!(
+                build_serve_spawn_spec("127.0.0.1", 8080, "/tmp/q.gguf", None, None, None, &mc, None, false)
+                    .err()
+                    .as_deref(),
+                Some("daemon: REFUSED: --models-config is not supported in single-model daemon mode"),
+                "{mc:?}"
             );
         }
+        assert!(
+            build_serve_spawn_spec(
+                "127.0.0.1", 8080, "/tmp/q.gguf", None, None, None,
+                &["--attn".into(), "flash".into(), "--kv-quant=q8".into()], None, false,
+            )
+            .is_ok()
+        );
         let refused = build_serve_spawn_spec(
             "0.0.0.0", 8080, "/tmp/q.gguf", None, None, None, &[], None, false,
         );

@@ -9,8 +9,10 @@ rustymetal generate — chat and raw text generation (safetensors dir or .gguf, 
 
 usage:
   rustymetal generate [OPTIONS] [--] <model-dir-or.gguf> <prompt> [max-tokens=64]
+  rustymetal generate -m, --model <model-dir-or.gguf> [OPTIONS] [--] <prompt> [max-tokens=64]
 
 sampling & prompt options:
+  -m, --model PATH                 Model directory or .gguf path (alternative to positional <model-dir-or.gguf>)
   --temperature, --temp T          Sampling temperature >= 0 (default: 0.0 = greedy argmax)
   --top-k K                        Keep top K logits when temperature > 0 (default: 0 = disabled)
   --top-p P                        Nucleus cumulative probability in [0, 1] (default: 1.0 = disabled)
@@ -126,13 +128,37 @@ pub struct GenerateArgs {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: generate [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--fuse-adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] <model-dir> <prompt> [max-tokens]\nRun `rustymetal generate --help` for full option details."
+        "usage: generate [-m|--model PATH] [--cpu] [--raw] [--add-special] [--temperature T] [--top-k K] [--top-p P] [--seed N] [--adapter DIR] [--fuse-adapter DIR] [--attn exact|flash] [--kv-window N] [--kv-sinks S] [--kv-quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype bf16|f16|f32|default] [--prefill-chunk N] [--] [<model-dir>] <prompt> [max-tokens]\nRun `rustymetal generate --help` for full option details."
     );
     std::process::exit(2)
 }
 
+#[derive(Debug)]
+enum ParseFail {
+    Usage(Option<String>),
+    Error(Error),
+}
+
 pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
+    match parse_args_inner(raw_args) {
+        Ok(None) => {
+            println!("{HELP}");
+            Ok(None)
+        }
+        Ok(Some(args)) => Ok(Some(args)),
+        Err(ParseFail::Usage(msg)) => {
+            if let Some(m) = msg {
+                eprintln!("{m}");
+            }
+            usage()
+        }
+        Err(ParseFail::Error(e)) => Err(e),
+    }
+}
+
+fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<GenerateArgs>, ParseFail> {
     let (mut flags, mut pos) = (vec![], vec![]);
+    let mut model_flag: Option<String> = None;
     let mut params = SamplerChainParams::default();
     let mut custom_breakers: Option<Vec<String>> = None;
     let mut seed = 0u64;
@@ -164,9 +190,8 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
     let mut args = raw_args.into_iter().peekable();
     while let Some(a) = args.next() {
         if !only_pos && (a == "-h" || a == "--help") {
-            println!("{HELP}");
             return Ok(None);
-        } else if only_pos || (!a.starts_with("--") && a != "-mm") {
+        } else if only_pos || !a.starts_with('-') || a == "-" {
             pos.push(a);
         } else if a == "--" {
             only_pos = true;
@@ -194,97 +219,194 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
             custom_breakers = Some(Vec::new());
         } else if rustymetal::offload::cli::parse_kv_flag(&a, &mut kv, &mut tq4_protect_explicit) {
         } else {
-            // valued flags: `--name value` or `--name=value`
-            let (name, inline) = match a.split_once('=') {
+            // valued flags: `--name value`, `-m value`, `--name=value`, `-m=value`
+            let (name, mut inline) = match a.split_once('=') {
                 Some((n, v)) => (n.to_string(), Some(v.to_string())),
                 None => (a.clone(), None),
             };
-            let Some(value) = inline.or_else(|| args.next()) else {
-                eprintln!("{name} needs a value");
-                usage()
+            let mut take_val = || {
+                inline.take().or_else(|| args.next()).ok_or_else(|| {
+                    ParseFail::Usage(Some(format!("{name} needs a value")))
+                })
             };
-            let bad = |what: &str| -> ! {
-                eprintln!("{name}: expected {what}, got {value:?}");
-                usage()
+            let bad = |what: &str, value: &str| {
+                ParseFail::Usage(Some(format!("{name}: expected {what}, got {value:?}")))
             };
             match name.as_str() {
-                "--temperature" | "--temp" => params.temperature = value.parse().unwrap_or_else(|_| bad("a number")),
-                "--top-k" => params.top_k = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
-                "--top-p" => params.top_p = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
-                "--min-p" => params.min_p = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
-                "--top-n-sigma" => params.top_n_sigma = value.parse().unwrap_or_else(|_| bad("a number")),
-                "--typical" | "--typical-p" => params.typical_p = value.parse().unwrap_or_else(|_| bad("a number in (0, 1]")),
-                "--xtc-probability" => params.xtc_probability = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
-                "--xtc-threshold" => params.xtc_threshold = value.parse().unwrap_or_else(|_| bad("a number in [0, 1]")),
-                "--repeat-penalty" => params.repeat_penalty = value.parse().unwrap_or_else(|_| bad("a positive number")),
-                "--repeat-last-n" => params.repeat_last_n = value.parse().unwrap_or_else(|_| bad("a 32-bit integer")),
-                "--frequency-penalty" | "--freq-penalty" => params.frequency_penalty = value.parse().unwrap_or_else(|_| bad("a number")),
-                "--presence-penalty" | "--pres-penalty" => params.presence_penalty = value.parse().unwrap_or_else(|_| bad("a number")),
-                "--dry-multiplier" => params.dry_multiplier = value.parse().unwrap_or_else(|_| bad("a non-negative number")),
-                "--dry-base" => params.dry_base = value.parse().unwrap_or_else(|_| bad("a number >= 1.0")),
-                "--dry-allowed-length" => params.dry_allowed_length = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
-                "--dry-penalty-last-n" => params.dry_penalty_last_n = value.parse().unwrap_or_else(|_| bad("a 32-bit integer")),
-                "--dry-sequence-breaker" => custom_breakers.get_or_insert_with(Vec::new).push(value),
-                "--mirostat" => params.mirostat = value.parse().unwrap_or_else(|_| bad("0 or 2")),
-                "--mirostat-ent" | "--mirostat-tau" => params.mirostat_tau = value.parse().unwrap_or_else(|_| bad("a positive number")),
-                "--mirostat-lr" | "--mirostat-eta" => params.mirostat_eta = value.parse().unwrap_or_else(|_| bad("a non-negative number")),
-                "--seed" => seed = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
-                "--adapter" => adapter = Some(value),
-                "--fuse-adapter" => fuse_adapter = Some(value),
-                "--wsp-patch" => wsp_patch = Some(value),
-                "--kv-window" => kv.window = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
-                "--kv-sinks" => kv.sinks = value.parse().unwrap_or_else(|_| bad("a non-negative integer")),
-                "--prefill-chunk" => kv.prefill_chunk = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
+                "-m" | "--model" => {
+                    if model_flag.is_some() {
+                        return Err(ParseFail::Usage(Some(
+                            "duplicate model: -m/--model specified more than once".into(),
+                        )));
+                    }
+                    let value = take_val()?;
+                    if value.is_empty() {
+                        return Err(ParseFail::Usage(Some(format!("{name} needs a value"))));
+                    }
+                    model_flag = Some(value);
+                }
+                "--temperature" | "--temp" => {
+                    let v = take_val()?;
+                    params.temperature = v.parse().map_err(|_| bad("a number", &v))?;
+                }
+                "--top-k" => {
+                    let v = take_val()?;
+                    params.top_k = v.parse().map_err(|_| bad("a non-negative integer", &v))?;
+                }
+                "--top-p" => {
+                    let v = take_val()?;
+                    params.top_p = v.parse().map_err(|_| bad("a number in [0, 1]", &v))?;
+                }
+                "--min-p" => {
+                    let v = take_val()?;
+                    params.min_p = v.parse().map_err(|_| bad("a number in [0, 1]", &v))?;
+                }
+                "--top-n-sigma" => {
+                    let v = take_val()?;
+                    params.top_n_sigma = v.parse().map_err(|_| bad("a number", &v))?;
+                }
+                "--typical" | "--typical-p" => {
+                    let v = take_val()?;
+                    params.typical_p = v.parse().map_err(|_| bad("a number in (0, 1]", &v))?;
+                }
+                "--xtc-probability" => {
+                    let v = take_val()?;
+                    params.xtc_probability = v.parse().map_err(|_| bad("a number in [0, 1]", &v))?;
+                }
+                "--xtc-threshold" => {
+                    let v = take_val()?;
+                    params.xtc_threshold = v.parse().map_err(|_| bad("a number in [0, 1]", &v))?;
+                }
+                "--repeat-penalty" => {
+                    let v = take_val()?;
+                    params.repeat_penalty = v.parse().map_err(|_| bad("a positive number", &v))?;
+                }
+                "--repeat-last-n" => {
+                    let v = take_val()?;
+                    params.repeat_last_n = v.parse().map_err(|_| bad("a 32-bit integer", &v))?;
+                }
+                "--frequency-penalty" | "--freq-penalty" => {
+                    let v = take_val()?;
+                    params.frequency_penalty = v.parse().map_err(|_| bad("a number", &v))?;
+                }
+                "--presence-penalty" | "--pres-penalty" => {
+                    let v = take_val()?;
+                    params.presence_penalty = v.parse().map_err(|_| bad("a number", &v))?;
+                }
+                "--dry-multiplier" => {
+                    let v = take_val()?;
+                    params.dry_multiplier = v.parse().map_err(|_| bad("a non-negative number", &v))?;
+                }
+                "--dry-base" => {
+                    let v = take_val()?;
+                    params.dry_base = v.parse().map_err(|_| bad("a number >= 1.0", &v))?;
+                }
+                "--dry-allowed-length" => {
+                    let v = take_val()?;
+                    params.dry_allowed_length = v.parse().map_err(|_| bad("a non-negative integer", &v))?;
+                }
+                "--dry-penalty-last-n" => {
+                    let v = take_val()?;
+                    params.dry_penalty_last_n = v.parse().map_err(|_| bad("a 32-bit integer", &v))?;
+                }
+                "--dry-sequence-breaker" => custom_breakers.get_or_insert_with(Vec::new).push(take_val()?),
+                "--mirostat" => {
+                    let v = take_val()?;
+                    params.mirostat = v.parse().map_err(|_| bad("0 or 2", &v))?;
+                }
+                "--mirostat-ent" | "--mirostat-tau" => {
+                    let v = take_val()?;
+                    params.mirostat_tau = v.parse().map_err(|_| bad("a positive number", &v))?;
+                }
+                "--mirostat-lr" | "--mirostat-eta" => {
+                    let v = take_val()?;
+                    params.mirostat_eta = v.parse().map_err(|_| bad("a non-negative number", &v))?;
+                }
+                "--seed" => {
+                    let v = take_val()?;
+                    seed = v.parse().map_err(|_| bad("a non-negative integer", &v))?;
+                }
+                "--adapter" => adapter = Some(take_val()?),
+                "--fuse-adapter" => fuse_adapter = Some(take_val()?),
+                "--wsp-patch" => wsp_patch = Some(take_val()?),
+                "--kv-window" => {
+                    let v = take_val()?;
+                    kv.window = Some(v.parse().map_err(|_| bad("a positive integer", &v))?);
+                }
+                "--kv-sinks" => {
+                    let v = take_val()?;
+                    kv.sinks = v.parse().map_err(|_| bad("a non-negative integer", &v))?;
+                }
+                "--prefill-chunk" => {
+                    let v = take_val()?;
+                    kv.prefill_chunk = Some(v.parse().map_err(|_| bad("a positive integer", &v))?);
+                }
                 "--kv-quant" => {
-                    kv.quant = rustymetal::kvcache::parse_kv_quant(&value).unwrap_or_else(|e| {
-                        eprintln!("{name}: {e}");
-                        usage()
-                    })
+                    let v = take_val()?;
+                    kv.quant = rustymetal::kvcache::parse_kv_quant(&v)
+                        .map_err(|e| ParseFail::Usage(Some(format!("{name}: {e}"))))?;
                 }
                 "--kv-dtype" => {
-                    kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&value).unwrap_or_else(|e| {
-                        eprintln!("{name}: {e}");
-                        usage()
-                    })
+                    let v = take_val()?;
+                    kv.store_dtype = rustymetal::kvcache::parse_kv_dtype(&v)
+                        .map_err(|e| ParseFail::Usage(Some(format!("{name}: {e}"))))?;
                 }
-                "--attn" => attn = Some(value.parse().unwrap_or_else(|_| bad("exact or flash"))),
-                "--matmul" => matmul = value.parse().unwrap_or_else(|_| bad("exact or split-k")),
-                "--mtp" => mtp_draft_k = Some(value.parse().ok().filter(|k| *k <= 3).unwrap_or_else(|| bad("0, 1, 2, or 3"))),
+                "--attn" => {
+                    let v = take_val()?;
+                    attn = Some(v.parse().map_err(|_| bad("exact or flash", &v))?);
+                }
+                "--matmul" => {
+                    let v = take_val()?;
+                    matmul = v.parse().map_err(|_| bad("exact or split-k", &v))?;
+                }
+                "--mtp" => {
+                    let v = take_val()?;
+                    mtp_draft_k = Some(
+                        v.parse().ok().filter(|k| *k <= 3).ok_or_else(|| bad("0, 1, 2, or 3", &v))?,
+                    );
+                }
                 "--mtp-min-accept" => {
-                    mtp_min_accept = value.parse().unwrap_or_else(|_| bad("a probability in [0, 1]"));
+                    let v = take_val()?;
+                    mtp_min_accept = v.parse().map_err(|_| bad("a probability in [0, 1]", &v))?;
                     if !(0.0..=1.0).contains(&mtp_min_accept) {
-                        bad("a probability in [0, 1]");
+                        return Err(bad("a probability in [0, 1]", &v));
                     }
                 }
-                "--draft-model" => draft_model_path = Some(value),
+                "--draft-model" => draft_model_path = Some(take_val()?),
                 "--draft-k" => {
-                    draft_k = value.parse().unwrap_or_else(|_| bad("an integer in 1..=7"));
+                    let v = take_val()?;
+                    draft_k = v.parse().map_err(|_| bad("an integer in 1..=7", &v))?;
                     if !(1..=rustymetal::spec::MAX_SPEC_DRAFT_K).contains(&draft_k) {
-                        bad("an integer in 1..=7");
+                        return Err(bad("an integer in 1..=7", &v));
                     }
                 }
-                "--chat-template" => chat_template = Some(value),
+                "--chat-template" => chat_template = Some(take_val()?),
                 "--chat-template-file" => {
-                    let s = std::fs::read_to_string(&value).map_err(|e| {
-                        Error::Io(format!("read --chat-template-file {value}: {e}"))
+                    let v = take_val()?;
+                    let s = std::fs::read_to_string(&v).map_err(|e| {
+                        ParseFail::Error(Error::Io(format!("read --chat-template-file {v}: {e}")))
                     })?;
                     chat_template = Some(s);
                 }
-                "--chat-template-kwargs" => chat_template_kwargs = Some(value),
-                "--system" => system_prompt = Some(value),
-                "-mm" | "--mmproj" => mmproj.push(value),
-                "--image-min-tokens" => img_min = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
-                "--image-max-tokens" => img_max = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
-                "--image" => images.push(value),
-                "--audio" => audio.push(value),
+                "--chat-template-kwargs" => chat_template_kwargs = Some(take_val()?),
+                "--system" => system_prompt = Some(take_val()?),
+                "-mm" | "--mmproj" => mmproj.push(take_val()?),
+                "--image-min-tokens" => {
+                    let v = take_val()?;
+                    img_min = Some(v.parse().map_err(|_| bad("a positive integer", &v))?);
+                }
+                "--image-max-tokens" => {
+                    let v = take_val()?;
+                    img_max = Some(v.parse().map_err(|_| bad("a positive integer", &v))?);
+                }
+                "--image" => images.push(take_val()?),
+                "--audio" => audio.push(take_val()?),
                 _ if rustymetal::offload::cli::is_offload_flag(name.as_str()) => {
-                    rustymetal::offload::cli::parse_offload_flag(name.as_str(), &value, &mut offload)
-                        .unwrap_or_else(|what| bad(what));
+                    let v = take_val()?;
+                    rustymetal::offload::cli::parse_offload_flag(name.as_str(), &v, &mut offload)
+                        .map_err(|what| bad(what, &v))?;
                 }
-                _ => {
-                    eprintln!("unknown flag {name}");
-                    usage();
-                }
+                _ => return Err(ParseFail::Usage(Some(format!("unknown flag {name}")))),
             }
         }
     }
@@ -292,51 +414,78 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
         params.dry_sequence_breakers = cb;
     }
     if let Err(e) = params.validate() {
-        eprintln!("{e}");
-        usage();
+        return Err(ParseFail::Usage(Some(e.to_string())));
     }
     if fuse_adapter.is_some() && adapter.is_some() {
-        eprintln!("--fuse-adapter cannot be combined with --adapter (fuse merges one adapter into the weights at load); drop one of them");
-        usage();
+        return Err(ParseFail::Usage(Some(
+            "--fuse-adapter cannot be combined with --adapter (fuse merges one adapter into the weights at load); drop one of them".into(),
+        )));
     }
     if mtp_draft_k.is_some_and(|k| k > 0) {
         if adapter.is_some() {
-            eprintln!("--mtp cannot be combined with --adapter (MTP decoding does not run with a LoRA adapter); drop one of them");
-            usage();
+            return Err(ParseFail::Usage(Some(
+                "--mtp cannot be combined with --adapter (MTP decoding does not run with a LoRA adapter); drop one of them".into(),
+            )));
         }
         if fuse_adapter.is_some() {
-            eprintln!("--mtp cannot be combined with --fuse-adapter (MTP decoding does not run with a LoRA adapter); drop one of them");
-            usage();
+            return Err(ParseFail::Usage(Some(
+                "--mtp cannot be combined with --fuse-adapter (MTP decoding does not run with a LoRA adapter); drop one of them".into(),
+            )));
         }
         if draft_model_path.is_some() {
-            eprintln!("--mtp cannot be combined with --draft-model (choose one speculative decoder)");
-            usage();
+            return Err(ParseFail::Usage(Some(
+                "--mtp cannot be combined with --draft-model (choose one speculative decoder)".into(),
+            )));
         }
     }
     let cpu = flags.iter().any(|a| a == "--cpu");
     let no_mmap = flags.iter().any(|a| a == "--no-mmap");
     if let Err(msg) = rustymetal::offload::cli::validate_cli_combinations(&offload, no_mmap, cpu) {
-        eprintln!("{msg}");
-        usage();
+        return Err(ParseFail::Usage(Some(msg)));
     }
     if allow_routed_experts && wsp_patch.is_none() {
-        return Err(Error::InvalidArgument("--allow-routed-experts requires --wsp-patch".into()));
+        return Err(ParseFail::Error(Error::InvalidArgument(
+            "--allow-routed-experts requires --wsp-patch".into(),
+        )));
     }
     if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&kv, tq4_protect_explicit) {
-        eprintln!("{msg}");
-        usage();
+        return Err(ParseFail::Usage(Some(msg.to_string())));
     }
-    let (Some(dir), Some(prompt)) = (pos.first().cloned(), pos.get(1).cloned()) else { usage() };
-    let max_new: usize = match pos.get(2) {
-        None => 64,
-        Some(s) => s.parse().unwrap_or_else(|_| {
-            eprintln!("max-tokens must be a non-negative integer, got {s:?}");
-            usage()
-        }),
+    let (dir, prompt, max_new) = if let Some(m) = model_flag {
+        let Some(prompt) = pos.first().cloned() else {
+            return Err(ParseFail::Usage(None));
+        };
+        if pos.len() > 2 {
+            return Err(ParseFail::Usage(Some(
+                "duplicate model: do not pass positional <model> with -m/--model".into(),
+            )));
+        }
+        let max_new: usize = match pos.get(1) {
+            None => 64,
+            Some(s) => s.parse().map_err(|_| {
+                ParseFail::Usage(Some(format!(
+                    "duplicate model or invalid max-tokens {s:?}: with -m/--model, pass <prompt> [max-tokens]"
+                )))
+            })?,
+        };
+        (m, prompt, max_new)
+    } else {
+        let (Some(dir), Some(prompt)) = (pos.first().cloned(), pos.get(1).cloned()) else {
+            return Err(ParseFail::Usage(None));
+        };
+        if pos.len() > 3 {
+            return Err(ParseFail::Usage(None));
+        }
+        let max_new: usize = match pos.get(2) {
+            None => 64,
+            Some(s) => s.parse().map_err(|_| {
+                ParseFail::Usage(Some(format!(
+                    "max-tokens must be a non-negative integer, got {s:?}"
+                )))
+            })?,
+        };
+        (dir, prompt, max_new)
     };
-    if pos.len() > 3 {
-        usage();
-    }
     Ok(Some(GenerateArgs {
         flags,
         params,
@@ -368,4 +517,83 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
         prompt,
         max_new,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ParseFail, parse_args_inner};
+
+    fn args(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn expect_usage(xs: &[&str]) -> Option<String> {
+        match parse_args_inner(args(xs)) {
+            Err(ParseFail::Usage(msg)) => msg,
+            other => panic!("expected ParseFail::Usage for {xs:?}, got {:?}", other.map(|o| o.map(|a| (a.dir, a.prompt, a.max_new)))),
+        }
+    }
+
+    #[test]
+    fn generate_model_flag_positional_compat_and_unknown_single_dash_rejection() {
+        // 1. `-m` / `--model` (space-separated and `=PATH` forms) parse model + prompt + optional max-tokens.
+        for (argv, want_max) in [
+            (&["-m", "/tmp/m", "hi"][..], 64usize),
+            (&["--model", "/tmp/m", "hi"][..], 64),
+            (&["-m=/tmp/m", "hi", "32"][..], 32),
+            (&["--model=/tmp/m", "hi", "16"][..], 16),
+        ] {
+            let Ok(Some(parsed)) = parse_args_inner(args(argv)) else {
+                panic!("expected Ok(Some) for {argv:?}");
+            };
+            assert_eq!(parsed.dir, "/tmp/m", "{argv:?}");
+            assert_eq!(parsed.prompt, "hi", "{argv:?}");
+            assert_eq!(parsed.max_new, want_max, "{argv:?}");
+        }
+
+        // 2. Backward-compatible positional `<model> <prompt> [max-tokens]` and `-mm` / `-mm=PATH`.
+        let Ok(Some(pos)) = parse_args_inner(args(&["-mm=/tmp/vis.gguf", "/tmp/m", "hi", "12"])) else {
+            panic!("expected positional parse to succeed");
+        };
+        assert_eq!((pos.dir.as_str(), pos.prompt.as_str(), pos.max_new), ("/tmp/m", "hi", 12));
+        assert_eq!(pos.mmproj, vec!["/tmp/vis.gguf".to_string()]);
+
+        // 3. Bare `-` and tokens after `--` stay positional.
+        let Ok(Some(bare_dash)) = parse_args_inner(args(&["-m", "/tmp/m", "-"])) else {
+            panic!("expected bare `-` prompt to succeed");
+        };
+        assert_eq!((bare_dash.dir.as_str(), bare_dash.prompt.as_str()), ("/tmp/m", "-"));
+        let Ok(Some(after_dd)) = parse_args_inner(args(&["-m", "/tmp/m", "--", "-z", "8"])) else {
+            panic!("expected `-- -z 8` to succeed");
+        };
+        assert_eq!((after_dd.dir.as_str(), after_dd.prompt.as_str(), after_dd.max_new), ("/tmp/m", "-z", 8));
+
+        // 4. Unknown single-dash and double-dash flags fail closed naming the flag (even as last arg).
+        for (argv, flag) in [
+            (&["-z", "/tmp/m", "hi"][..], "-z"),
+            (&["-z"][..], "-z"),
+            (&["/tmp/m", "hi", "-z"][..], "-z"),
+            (&["-x=1", "/tmp/m", "hi"][..], "-x"),
+            (&["--no-such-flag", "/tmp/m", "hi"][..], "--no-such-flag"),
+        ] {
+            let msg = expect_usage(argv);
+            assert_eq!(msg.as_deref(), Some(format!("unknown flag {flag}").as_str()), "{argv:?}");
+        }
+
+        // 5. Duplicate model specifications and empty `-m=` / `--model=` fail closed.
+        for dup in [
+            &["-m", "/tmp/a", "/tmp/b", "hi"][..],
+            &["-m", "/tmp/a", "/tmp/b", "hi", "64"][..],
+            &["-m", "/tmp/a", "-m", "/tmp/b", "hi"][..],
+            &["-m", "/tmp/a", "--model=/tmp/b", "hi"][..],
+        ] {
+            let msg = expect_usage(dup);
+            assert!(
+                msg.as_deref().is_some_and(|m| m.contains("duplicate model")),
+                "expected duplicate model error for {dup:?}, got {msg:?}"
+            );
+        }
+        assert_eq!(expect_usage(&["-m=", "hi"]).as_deref(), Some("-m needs a value"));
+        assert_eq!(expect_usage(&["--model=", "hi"]).as_deref(), Some("--model needs a value"));
+    }
 }
