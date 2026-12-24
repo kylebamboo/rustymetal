@@ -1361,11 +1361,18 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   tags and tensor substring, plus `<arch>.loop_cycles` and `glm_loop.loop_cycles`.
   Loop detection is independent of the architecture classification used for scale
   checks and leaves precomputed low-rank interchange available.
-- `ProjectColumns` refuses `glm5`, `glm4`, and `glm4_moe` checkpoints when any integer
-  `hc_mult`, `num_streams`, or `hyper_connection_mult` is greater than `1`. HF checks
-  both `text_config` and the top level. GGUF checks the keys prefixed by the checkpoint
-  architecture. The multistream residual has no verified pullback. Single-stream
-  metadata and absent stream counts retain the linear-residual pullback.
+- `ProjectColumns` refuses `glm5`, `glm4`, `glm4_moe`, `glm4_moe_lite`, `glm_moe_dsa`,
+  `glm5next`, and `glm5-next` checkpoints when any integer `hc_mult`, `num_streams`,
+  `hyper_connection_mult`, or `mhc.stream_count` is greater than `1`. GGUF prefixes
+  these keys with the checkpoint architecture. HF checks both `text_config` and the
+  top level and also accepts `mhc_stream_count`. The `glm5next` and `glm5-next` tags
+  default to four streams if no integer count is present. An explicit count with all
+  counts at most `1` clears the metadata guard, and both tags retain unverified pullback
+  classification.
+- Layer mHC projection, pre/post/residual bias, and residual mixing tensors also
+  trigger the multistream refusal. The header check recognizes `attn_mhc_proj.weight`,
+  `ffn_mhc_proj.weight`, the `attn_mhc_*` and `ffn_mhc_*` biases (`pre`, `post`, `res`),
+  `mhc.b_res`, and `mhc.h_res`. Precomputed `AddLowRank` factors remain exportable.
 - Gemma 4 pullback uses post-norm gains and the applicable layer output scale.
   Inkling 2 supports attention output pullback with the per-channel `1 + tap_last`
   short-conv gain. For other architectures export refuses recognized FFN post-norm,
