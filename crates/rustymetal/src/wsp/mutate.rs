@@ -81,7 +81,7 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
         ));
     }
     let refused = if model.nemotron_h.is_some() {
-        Some("Nemotron-H")
+        Some(model.nh_label())
     } else if model.deepseek2.is_some() {
         Some("DeepSeek2")
     } else if model.glm5.is_some() {
@@ -130,9 +130,9 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
 }
 
 /// Pre-mutation ownership proof: verifies `w` is a materialized, row-major float `Array` with
-/// `ref_count() == 1` whose underlying `Arc<Storage>` is not shared outside `model`.
-/// On Inkling 2 (`model.inkling2.is_some()`), also refuses file-mapped storage until
-/// [`detach_mapped_float_wsp_targets`] has been called.
+/// `ref_count() == 1` whose underlying `Arc<Storage>` is not file-mapped and not shared outside
+/// `model`. Refuses file-mapped storage universally until [`detach_mapped_float_wsp_targets`]
+/// (or [`detach_mapped_float_wsp_targets_for`]) has been called.
 pub(crate) fn check_exclusivity(model: &LlamaModel, w: &Array) -> Result<Arc<Storage>> {
     if !w.dtype().is_float() {
         return Err(Error::Unsupported(format!(
@@ -154,7 +154,7 @@ pub(crate) fn check_exclusivity(model: &LlamaModel, w: &Array) -> Result<Arc<Sto
     let target_storage = w.storage().ok_or_else(|| {
         Error::Unsupported("WSP in-place edit requires a materialized (State::Ready) weight".into())
     })?;
-    if model.inkling2.is_some() && target_storage.is_mapped_file() {
+    if target_storage.is_mapped_file() {
         return Err(Error::Unsupported(
             "WSP in-place edit refused: weight Storage is file-mapped (call detach_mapped_float_wsp_targets before WeightEditSession::new)".into(),
         ));

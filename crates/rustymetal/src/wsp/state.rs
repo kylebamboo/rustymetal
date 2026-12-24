@@ -500,6 +500,7 @@ pub(crate) fn check_w0_identity_match(
 pub(crate) fn load_parsed_session_state(
     model: &mut LlamaModel,
     parsed: ParsedSessionState,
+    allow_routed_experts: bool,
 ) -> Result<WeightEditSession> {
     if model.wsp_mutated {
         return Err(Error::InvalidArgument(DIRTY_MODEL_LOAD_ERR.into()));
@@ -508,11 +509,17 @@ pub(crate) fn load_parsed_session_state(
     check_ple_identity_match(model, parsed.ple_identity.as_ref())?;
     super::mutate::check_wsp_supported(model)?;
     validate_committed_keys_against_model(model, &parsed.committed_keys)?;
+    for entry in &parsed.ops {
+        super::ops::check_safe_edit_op(&entry.op, allow_routed_experts)?;
+    }
 
     let src_dir = model.source_dir.clone();
     prevalidate_and_detach_ops(model, src_dir.as_deref(), &parsed.ops)?;
 
     let mut session = WeightEditSession::with_collinearity_floor(model, parsed.collinearity_floor)?;
+    if allow_routed_experts {
+        session.set_allow_routed_experts(true);
+    }
 
     // Validate all basis entries against `model` (including exact pullback inner product) BEFORE
     // mutating any weights.
@@ -588,18 +595,39 @@ impl WeightEditSession {
     }
 
     /// Load `session.json` (`schema_version: 1`) from `path`, verify `W0Identity`, validate
-    /// orthonormal bases, replay `ops[]` atomically, and restore MGS bases 0-ULP without re-MGS.
+    /// orthonormal bases, enforce default safe-target policy (`allow_routed_experts = false`),
+    /// replay `ops[]` atomically, and restore MGS bases 0-ULP without re-MGS.
     pub fn load_state(model: &mut LlamaModel, path: impl AsRef<Path>) -> Result<Self> {
         let parsed = ParsedSessionState::from_file(path.as_ref())?;
         Self::load_parsed_state(model, parsed)
     }
 
-    /// Resume a session from an already-parsed [`ParsedSessionState`].
+    /// Like [`Self::load_state`], with explicit opt-in for routed MoE expert targets
+    /// (`MoeDown` / `Gemma4MoeDown`) when `allow_routed_experts` is `true`.
+    pub fn load_state_with_routed_experts(
+        model: &mut LlamaModel,
+        path: impl AsRef<Path>,
+        allow_routed_experts: bool,
+    ) -> Result<Self> {
+        let parsed = ParsedSessionState::from_file(path.as_ref())?;
+        Self::load_parsed_state_with_routed_experts(model, parsed, allow_routed_experts)
+    }
+
+    /// Resume a session from an already-parsed [`ParsedSessionState`] (`allow_routed_experts = false`).
     pub fn load_parsed_state(
         model: &mut LlamaModel,
         parsed: ParsedSessionState,
     ) -> Result<Self> {
-        load_parsed_session_state(model, parsed)
+        load_parsed_session_state(model, parsed, false)
+    }
+
+    /// Like [`Self::load_parsed_state`], with explicit opt-in for routed MoE expert targets.
+    pub fn load_parsed_state_with_routed_experts(
+        model: &mut LlamaModel,
+        parsed: ParsedSessionState,
+        allow_routed_experts: bool,
+    ) -> Result<Self> {
+        load_parsed_session_state(model, parsed, allow_routed_experts)
     }
 }
 

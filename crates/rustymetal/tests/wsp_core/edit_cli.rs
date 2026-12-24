@@ -79,6 +79,7 @@ fn seed_protected_ffn_direction_hidden_size_guard_and_lifo_snapshot_rollback() {
     let model_dir = work.join("dense");
     write_nonloop_dense_bf16(&model_dir);
     let mut model = LlamaModel::load(&model_dir, Device::Gpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
     let mut sess = WeightEditSession::new(&model).unwrap();
 
     // 1. Rejects `hidden_size - 1` (15) and `hidden_size + 1` (17) on FIRST seed before basis check.
@@ -444,7 +445,7 @@ fn wsp_edit_contrastive_and_protect_spans_end_to_end_replay_0_ulp() {
     assert_ne!(base_l, ckpt_l, "accepted edit must change forward logits");
     assert_eq!(ckpt_l, rep_l, "apply-edits replay must match --save-checkpoint 0-ULP");
 
-    // 2. Multi-shard BF16 Gemma 4 Parallel-MoE checkpoint (`wsp edit` -> `wsp apply-edits` 0-ULP).
+    // 2. Multi-shard BF16 Gemma 4 Parallel-MoE checkpoint (`wsp edit --target dense` -> `wsp apply-edits` 0-ULP).
     let g4_dir = work.join("g4_base");
     g4st::write_checkpoint(&g4_dir);
     let g4_out = work.join("g4_out");
@@ -458,6 +459,8 @@ fn wsp_edit_contrastive_and_protect_spans_end_to_end_replay_0_ulp() {
         spans_jsonl.to_str().unwrap(),
         "--protect-spans",
         protect_jsonl.to_str().unwrap(),
+        "--target",
+        "dense",
         "--top-cols",
         "3",
         "--max-kl",

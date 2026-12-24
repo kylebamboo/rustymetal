@@ -17,8 +17,7 @@ use super::ops::{
     resolve_gemma4_down_exps_scale, resolve_target_slice, validate_cols,
 };
 use super::report;
-use crate::moe::Experts;
-use crate::nn::{FeedForward, LlamaModel};
+use crate::nn::LlamaModel;
 use crate::{Error, Result};
 use reference::ops::mul;
 use session_basis::{ModelFingerprint, build_pullback_gains};
@@ -92,6 +91,7 @@ pub struct WeightEditSession {
     /// Inkling 2 (`1 + tap_last`). `None` on identity linear-residual models.
     pullback_gains: Option<Vec<LayerPullbackGains>>,
     routed_experts_only: bool,
+    allow_routed_experts: bool,
     undo_slice_cap_bytes: usize,
     model_was_mutated_at_start: bool,
     initial_wsp_patch_digest: Option<[u8; 32]>,
@@ -115,15 +115,7 @@ impl WeightEditSession {
                 "collinearity_floor must be in (0, 1], got {collinearity_floor}"
             )));
         }
-        let moe_layout = if model.inkling2.is_none()
-            && model.layers.iter().any(|b| {
-                matches!(&b.mlp, FeedForward::Moe(m) if matches!(&m.down, Experts::Dense { w } if !w.is_mapped_weight()))
-            })
-        {
-            report::MoeTensorLayout::PerExpert
-        } else {
-            report::MoeTensorLayout::FusedV5
-        };
+        let moe_layout = super::detach::infer_session_moe_layout(model);
         let pullback_gains = build_pullback_gains(model)?;
         Ok(Self {
             fingerprint: ModelFingerprint::of(model),
@@ -140,6 +132,7 @@ impl WeightEditSession {
             committed_keys: BTreeMap::new(),
             pullback_gains,
             routed_experts_only: false,
+            allow_routed_experts: false,
             undo_slice_cap_bytes: MAX_UNDO_SLICE_BYTES,
             model_was_mutated_at_start: model.wsp_mutated,
             initial_wsp_patch_digest: model.wsp_patch_digest,

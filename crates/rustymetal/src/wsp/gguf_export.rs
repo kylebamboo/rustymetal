@@ -317,6 +317,11 @@ where
     let mut patched_tensor_names: HashSet<String> = HashSet::new();
 
     for key in touched {
+        if let TargetKey::PleTable(id) = key {
+            return Err(Error::Unsupported(format!(
+                "save_patched_gguf_cow: host-only PleTable({id}) cannot be exported into GGUF"
+            )));
+        }
         let name = key.gguf_tensor_name();
         let (w, expert_base, rows, in_f) = resolve_target_slice(model, key)?;
         let t = gguf.info(&name).ok_or_else(|| {

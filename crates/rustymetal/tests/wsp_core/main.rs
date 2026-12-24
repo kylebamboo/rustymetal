@@ -180,6 +180,7 @@ mod edit_cli;
 mod edits_replay;
 mod harness;
 mod loop_detect;
+mod safety_guards;
 mod session_persist;
 mod session_persist_regressions;
 mod verify_quant_imatrix;

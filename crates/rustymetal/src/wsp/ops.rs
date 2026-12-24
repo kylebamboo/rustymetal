@@ -189,6 +189,58 @@ pub enum EditOp {
     },
 }
 
+/// Returns `true` iff `name` refers to a routed MoE expert down-projection tensor/target
+/// (excluding shared experts and `router.per_expert_scale`).
+pub fn is_routed_expert_target_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.contains("shared_expert") || lower.contains("ffn_down_shexp") || lower.contains("per_expert_scale") {
+        return false;
+    }
+    let has_expert_seg = lower.starts_with("experts.")
+        || lower.contains(".experts.")
+        || lower.starts_with("switch_mlp.")
+        || lower.contains(".switch_mlp.");
+    let is_down_proj = lower.contains("down_proj") || lower.contains("down_exps");
+    matches!(lower.as_str(), "moe_down" | "moe_down_parallel")
+        || lower.contains(".moe_down.")
+        || lower.contains(".moe_down_parallel.")
+        || lower.contains("ffn_down_exps")
+        || (has_expert_seg && is_down_proj)
+}
+
+/// Central runtime safe-target allow/denylist: freezes decay/conv (`a_log`, `dt_bias`, `beta_proj`,
+/// `conv_weight`), MLA/DSA (`kv_a`, `q_a`, `w_uk`, `indexer.*`), `mHC` (`b_pre`, `b_post`, `b_res`),
+/// and routed experts (`MoeDown`/`Gemma4MoeDown`) by default unless `allow_routed_experts` is `true`.
+pub fn check_safe_target_name(name: &str, allow_routed_experts: bool) -> Result<()> {
+    use super::edit_bundle::{SafeTargetClass, classify_edit_target};
+    match classify_edit_target(name) {
+        SafeTargetClass::Allowed(_) => Ok(()),
+        SafeTargetClass::RefusedNotAllowlisted if allow_routed_experts && is_routed_expert_target_name(name) => Ok(()),
+        _ => Err(Error::Unsupported(format!(
+            "wsp: target {name} is frozen by default safe-target policy (decay/conv, MLA/DSA, mHC, or routed expert)"
+        ))),
+    }
+}
+
+/// Enforce the runtime safe-target policy on an [`EditOp`]: freezes routed MoE expert targets
+/// (`MoeDown`/`Gemma4MoeDown`) unless `allow_routed_experts` is `true`.
+pub fn check_safe_edit_op(op: &EditOp, allow_routed_experts: bool) -> Result<()> {
+    let (layer, target, expert) = match op {
+        EditOp::ProjectExpertColumns { layer, target, expert, .. }
+        | EditOp::ScaleExpertColumns { layer, target, expert, .. }
+        | EditOp::AddExpertLowRank { layer, target, expert, .. }
+            if !allow_routed_experts => (*layer, *target, *expert),
+        _ => return Ok(()),
+    };
+    let kind = match target {
+        ExpertTarget::MoeDown => TargetKey::MoeDown(layer, expert).kind_name(),
+        ExpertTarget::Gemma4MoeDown => TargetKey::Gemma4MoeDown(layer, expert).kind_name(),
+    };
+    Err(Error::Unsupported(format!(
+        "wsp: target layer.{layer}.{kind}.expert.{expert} is frozen by default safe-target policy (decay/conv, MLA/DSA, mHC, or routed expert)"
+    )))
+}
+
 /// Plain IEEE-754 `f64` ascending inner product (no FMA, T0 across machines).
 pub fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
     let mut s = 0.0_f64;
@@ -563,33 +615,12 @@ pub(crate) fn resolve_target_slice(
     key: TargetKey,
 ) -> Result<(&Array, usize, usize, usize)> {
     match key {
-        TargetKey::AttnOut(l) => {
-            let (w, rows, in_f, _, _) = resolve_column_target(model, l, ColumnTarget::AttnOut)?;
-            Ok((w, 0, rows, in_f))
-        }
-        TargetKey::DenseMlp(l) => {
-            let (w, rows, in_f, _, _) = resolve_column_target(model, l, ColumnTarget::DenseMlp)?;
-            Ok((w, 0, rows, in_f))
-        }
-        TargetKey::SharedExpert(l) => {
-            let (w, rows, in_f, _, _) =
-                resolve_column_target(model, l, ColumnTarget::SharedExpert)?;
-            Ok((w, 0, rows, in_f))
-        }
-        TargetKey::MoeDown(l, e) => {
-            let (w, _, rows, in_f, _, _) =
-                resolve_expert_target(model, l, ExpertTarget::MoeDown, e)?;
-            Ok((w, e * rows * in_f, rows, in_f))
-        }
-        TargetKey::Gemma4MoeDown(l, e) => {
-            let (w, _, rows, in_f, _, _) =
-                resolve_expert_target(model, l, ExpertTarget::Gemma4MoeDown, e)?;
-            Ok((w, e * rows * in_f, rows, in_f))
-        }
-        TargetKey::Gemma4DownExpsScale(l) => {
-            let (w, n, _) = resolve_gemma4_down_exps_scale(model, l)?;
-            Ok((w, 0, 1, n))
-        }
+        TargetKey::AttnOut(l) => { let (w, r, c, _, _) = resolve_column_target(model, l, ColumnTarget::AttnOut)?; Ok((w, 0, r, c)) }
+        TargetKey::DenseMlp(l) => { let (w, r, c, _, _) = resolve_column_target(model, l, ColumnTarget::DenseMlp)?; Ok((w, 0, r, c)) }
+        TargetKey::SharedExpert(l) => { let (w, r, c, _, _) = resolve_column_target(model, l, ColumnTarget::SharedExpert)?; Ok((w, 0, r, c)) }
+        TargetKey::MoeDown(l, e) => { let (w, _, r, c, _, _) = resolve_expert_target(model, l, ExpertTarget::MoeDown, e)?; Ok((w, e * r * c, r, c)) }
+        TargetKey::Gemma4MoeDown(l, e) => { let (w, _, r, c, _, _) = resolve_expert_target(model, l, ExpertTarget::Gemma4MoeDown, e)?; Ok((w, e * r * c, r, c)) }
+        TargetKey::Gemma4DownExpsScale(l) => { let (w, n, _) = resolve_gemma4_down_exps_scale(model, l)?; Ok((w, 0, 1, n)) }
         TargetKey::PleTable(id) => Err(Error::Internal(format!(
             "resolve_target_slice called on host-only PleTable({id})"
         ))),

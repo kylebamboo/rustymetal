@@ -159,12 +159,14 @@ fn session_overlay_preserves_non_default_collinearity_floor_0ulp_and_kv_fingerpr
 
     // Apply at default floor (0.15) vs non-default floor (0.90).
     let mut m_015 = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_015).unwrap();
     let mut s_015 = WeightEditSession::new(&m_015).unwrap();
     s_015.apply(&mut m_015, &op).unwrap();
     let state_015 = work.join("state_015.json");
     s_015.save_state(&m_015, &state_015).unwrap();
 
     let mut m_090 = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_090).unwrap();
     let mut s_090 = WeightEditSession::with_collinearity_floor(&m_090, 0.90).unwrap();
     s_090.apply(&mut m_090, &op).unwrap();
     let state_090 = work.join("state_090.json");
@@ -285,6 +287,7 @@ fn wsp_edit_refuses_session_state_edits_json_alias_and_preserves_state_on_export
 
     // Seed a valid prior `session.json` to ensure neither alias refusal nor export failure clobbers it.
     let mut m0 = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m0).unwrap();
     let mut s0 = WeightEditSession::new(&m0).unwrap();
     s0.apply(
         &mut m0,
@@ -429,6 +432,7 @@ fn wsp_edit_refuses_wsp_patch_with_save_checkpoint_and_rollback_restores_initial
     write_dense_bf16(&model_dir, 0x7777_6666_5555_4444);
 
     let mut m0 = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m0).unwrap();
     let mut s0 = WeightEditSession::new(&m0).unwrap();
     s0.apply(
         &mut m0,
@@ -491,6 +495,7 @@ fn wsp_edit_refuses_wsp_patch_with_save_checkpoint_and_rollback_restores_initial
     assert!(m1.wsp_mutated());
     assert_eq!(m1.wsp_patch_digest(), Some(d0));
 
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m1).unwrap();
     let mut s1 = WeightEditSession::new(&m1).unwrap();
     s1.snapshot();
     s1.apply(

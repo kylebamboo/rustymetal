@@ -363,6 +363,7 @@ fn per_layer_experts_dense_boundary_and_nvfp4_scale_loader_fix() {
     }
 
     let mut sess = WeightEditSession::new(&model).unwrap();
+    sess.set_allow_routed_experts(true);
     // Explicit MoeDown op on quantized layer 0 hits pinned string #16.
     let err16 = sess
         .apply(

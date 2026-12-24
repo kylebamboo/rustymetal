@@ -137,6 +137,7 @@ pub(crate) fn write_edits_and_session(
     collinearity_floor: Option<f64>,
 ) -> [u8; 32] {
     let mut m = LlamaModel::load(model_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m).unwrap();
     let before = down_proj_bits(&m, 0);
     let mut sess = match collinearity_floor {
         Some(f) => WeightEditSession::with_collinearity_floor(&m, f).unwrap(),
@@ -470,6 +471,7 @@ fn t6_wsp_patch_refusals_legacy_provenance_tamper_and_schema() {
     //     restores exact `W0` weights and clean `(false, None)` provenance.
     {
         let mut m_fail = LlamaModel::load(&model_dir, Device::Gpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_fail).unwrap();
         let orig_l0 = down_proj_bits(&m_fail, 0);
         let orig_l1 = down_proj_bits(&m_fail, 1);
         let mut s_fail = WeightEditSession::new(&m_fail).unwrap();
@@ -517,6 +519,7 @@ fn t6_wsp_patch_refusals_legacy_provenance_tamper_and_schema() {
     // 6b. Stacked WeightEditSession -> (true, None), partial rollback stays (true, None), full rollback restores Some(dA)
     {
         let mut m_stack = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_stack).unwrap();
         let rep = apply_wsp_patch_file(&mut m_stack, &model_dir, &edits_a).unwrap();
         let d_a_bytes = rep.digest.unwrap();
 

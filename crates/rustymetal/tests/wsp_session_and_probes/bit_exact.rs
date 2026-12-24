@@ -297,6 +297,7 @@ fn bit_exact_edited_columns_across_f32_f16_bf16_and_f32_subnormal_daz_ftz() {
             w.eval().unwrap();
         }
 
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
         let orig_down = dense_down_bits(&model, 0);
         let orig_attn = attn_out_bits(&model, 0);
         let mut sess = WeightEditSession::new(&model).unwrap();
@@ -456,7 +457,9 @@ fn bit_exact_moe_and_gemma4_expert_edits_scalars_and_zero_scale_rollback() {
             w.to_bits().unwrap()
         };
         let orig = read_moe(&m);
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m).unwrap();
         let mut sess = WeightEditSession::new(&m).unwrap();
+        sess.set_allow_routed_experts(true);
         let dir_f32: Vec<f32> = (0..d).map(|i| ((i as f32) - 5.5) * 0.19).collect();
         let u_hat: Vec<f32> = normalize_f64(&dir_f32.iter().map(|&x| f64::from(x)).collect::<Vec<_>>())
             .unwrap()
@@ -526,7 +529,9 @@ fn bit_exact_moe_and_gemma4_expert_edits_scalars_and_zero_scale_rollback() {
             .collect();
         let u_hat: Vec<f32> = normalize_f64(&pulled).unwrap().into_iter().map(|x| x as f32).collect();
 
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut g4).unwrap();
         let mut gs = WeightEditSession::new(&g4).unwrap();
+        gs.set_allow_routed_experts(true);
 
         // Single `ScaleExpertScalar { scale: 0.0 }` -> `-0.0` (`0x8000_0000`), then bit-exact rollback!
         gs.snapshot();
@@ -592,6 +597,7 @@ fn rollback_prevalidates_all_targets_atomically_before_pop_or_write() {
     let dir = TmpPath::dir("wsp-edit", "atomic-rollback");
     write_dense_qwen3(&dir, Dtype::F32, 2, 830);
     let mut model = LlamaModel::load(&dir, Device::Gpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
     let (orig_attn, orig_down) = (attn_out_bits(&model, 0), dense_down_bits(&model, 0));
 
     let mut sess = WeightEditSession::new(&model).unwrap();
@@ -632,6 +638,7 @@ fn rollback_prevalidates_all_targets_atomically_before_pop_or_write() {
     let path = tmp.join("g4_rb.gguf");
     write_gemma4_gguf(&path, &g4_spec_1l(true, 4, 8, Some(vec![0.9, -0.5, 1.1, 0.7]), None, None));
     let mut g4 = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut g4).unwrap();
     let g4_attn_orig = attn_out_bits(&g4, 0);
     let g4_scale_orig = g4.gemma4.as_ref().unwrap().layers[0]
         .moe.as_ref().unwrap().down_exps_scale.as_ref().unwrap().to_bits().unwrap();

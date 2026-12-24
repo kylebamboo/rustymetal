@@ -159,46 +159,44 @@ pub(crate) fn prevalidate_and_detach_ops(
         check_op_target_in_model(model, src_names.as_ref(), idx, entry)?;
     }
     super::mutate::check_wsp_supported(model)?;
-    if model.inkling2.is_some() {
-        let mut touched_layers: BTreeSet<usize> = BTreeSet::new();
-        let mut need_attn = false;
-        let mut need_moe = false;
-        for entry in parsed_ops {
-            match &entry.op {
-                EditOp::ProjectColumns { layer, target, .. }
-                | EditOp::ScaleColumns { layer, target, .. }
-                | EditOp::AddRank1 { layer, target, .. }
-                | EditOp::AddLowRank { layer, target, .. } => {
-                    touched_layers.insert(*layer);
-                    match target {
-                        ColumnTarget::AttnOut => need_attn = true,
-                        ColumnTarget::DenseMlp | ColumnTarget::SharedExpert => need_moe = true,
-                    }
+    let mut touched_layers: BTreeSet<usize> = BTreeSet::new();
+    let mut need_attn = false;
+    let mut need_moe = false;
+    for entry in parsed_ops {
+        match &entry.op {
+            EditOp::ProjectColumns { layer, target, .. }
+            | EditOp::ScaleColumns { layer, target, .. }
+            | EditOp::AddRank1 { layer, target, .. }
+            | EditOp::AddLowRank { layer, target, .. } => {
+                touched_layers.insert(*layer);
+                match target {
+                    ColumnTarget::AttnOut => need_attn = true,
+                    ColumnTarget::DenseMlp | ColumnTarget::SharedExpert => need_moe = true,
                 }
-                EditOp::ScaleAttentionHead { layer, .. } => {
-                    touched_layers.insert(*layer);
-                    need_attn = true;
-                }
-                EditOp::ProjectExpertColumns { layer, .. }
-                | EditOp::ScaleExpertColumns { layer, .. }
-                | EditOp::ScaleExpertScalar { layer, .. }
-                | EditOp::ScaleExpertScalarsBatch { layer, .. }
-                | EditOp::AddExpertLowRank { layer, .. } => {
-                    touched_layers.insert(*layer);
-                    need_moe = true;
-                }
-                EditOp::DampPleRows { .. } => {}
             }
+            EditOp::ScaleAttentionHead { layer, .. } => {
+                touched_layers.insert(*layer);
+                need_attn = true;
+            }
+            EditOp::ProjectExpertColumns { layer, .. }
+            | EditOp::ScaleExpertColumns { layer, .. }
+            | EditOp::ScaleExpertScalar { layer, .. }
+            | EditOp::ScaleExpertScalarsBatch { layer, .. }
+            | EditOp::AddExpertLowRank { layer, .. } => {
+                touched_layers.insert(*layer);
+                need_moe = true;
+            }
+            EditOp::DampPleRows { .. } => {}
         }
-        if !touched_layers.is_empty() {
-            let layers_vec: Vec<usize> = touched_layers.into_iter().collect();
-            let _ = super::mutate::detach_mapped_float_wsp_targets_for(
-                model,
-                Some(&layers_vec),
-                need_attn,
-                need_moe,
-            )?;
-        }
+    }
+    if !touched_layers.is_empty() {
+        let layers_vec: Vec<usize> = touched_layers.into_iter().collect();
+        let _ = super::mutate::detach_mapped_float_wsp_targets_for(
+            model,
+            Some(&layers_vec),
+            need_attn,
+            need_moe,
+        )?;
     }
     Ok(())
 }
@@ -208,10 +206,17 @@ pub(crate) fn replay_parsed_ops(
     src_dir: Option<&Path>,
     parsed_ops: &[ParsedReplayOp],
     collinearity_floor: Option<f64>,
+    allow_routed_experts: bool,
 ) -> Result<WeightEditSession> {
+    for entry in parsed_ops {
+        super::ops::check_safe_edit_op(&entry.op, allow_routed_experts)?;
+    }
     prevalidate_and_detach_ops(model, src_dir, parsed_ops)?;
     let floor = collinearity_floor.unwrap_or(super::session::DEFAULT_COLLINEARITY_FLOOR);
     let mut session = WeightEditSession::with_collinearity_floor(model, floor)?;
+    if allow_routed_experts {
+        session.set_allow_routed_experts(true);
+    }
     session.snapshot();
     for entry in parsed_ops {
         if let Err(e) = session.apply(model, &entry.op) {
@@ -233,15 +238,30 @@ pub(crate) fn replay_parsed_ops(
 }
 
 /// Replay ordered `ops[]` from an `edits.json` (`schema_version: 2`) onto `model` using a fresh
-/// [`WeightEditSession`], pre-validating all targets upfront, performing scoped detach on touched
-/// Inkling 2 layers/targets, and rolling back atomically on error.
+/// [`WeightEditSession`], pre-validating all targets upfront, enforcing default safe-target policy
+/// (`allow_routed_experts = false`), performing unconditional scoped detach on touched layers, and
+/// rolling back atomically on error.
 pub fn replay_edits_json(
     model: &mut LlamaModel,
     src_dir: Option<&Path>,
     edits_json_text: &str,
 ) -> Result<WeightEditSession> {
     let parsed_ops = parse_edits_json_v2(edits_json_text)?;
-    replay_parsed_ops(model, src_dir, &parsed_ops, None)
+    replay_parsed_ops(model, src_dir, &parsed_ops, None, false)
+}
+
+impl WeightEditSession {
+    /// Like [`replay_edits_json`], with explicit opt-in for routed MoE expert targets
+    /// (`MoeDown` / `Gemma4MoeDown`) when `allow_routed_experts` is `true`.
+    pub fn replay_edits_json_with_routed_experts(
+        model: &mut LlamaModel,
+        src_dir: Option<&Path>,
+        edits_json_text: &str,
+        allow_routed_experts: bool,
+    ) -> Result<Self> {
+        let parsed_ops = parse_edits_json_v2(edits_json_text)?;
+        replay_parsed_ops(model, src_dir, &parsed_ops, None, allow_routed_experts)
+    }
 }
 
 /// Collect deduplicated [`PatchTensor`]s for all applied edits in `session` against `model` and

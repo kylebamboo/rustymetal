@@ -552,6 +552,7 @@ fn offload_moe_and_layer_cli_end_to_end_and_pin_refusals() {
     let mut model = g.load_model_with_offload(rustymetal::gguf::GgufLoadOptions::default(), &off).unwrap();
     model.qwen4 = None; // test generic MoE WSP refusal on the loaded `Experts::Offloaded` block
     let mut wsp = rustymetal::wsp::WeightEditSession::new(&model).unwrap();
+    wsp.set_allow_routed_experts(true);
     let err = wsp
         .apply(
             &mut model,

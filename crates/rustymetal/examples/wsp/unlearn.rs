@@ -406,13 +406,23 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
     if let Some(rc) = args.retain_corpus.as_deref() {
         active_inputs.push(rc);
     }
+    let has_moe = layers.iter().any(|&l| matches!(model.layers[l].mlp, FeedForward::Moe(_)));
+    let eff_target = match args.target {
+        TargetKind::Auto => if has_moe { TargetKind::Moe } else { TargetKind::Dense },
+        other => other,
+    };
+    let allow_routed = args.routed_experts_only || eff_target == TargetKind::Moe;
+    let _ = rustymetal::wsp::detach_mapped_float_wsp_targets_for(&mut model, Some(&layers), false, true)?;
     let mut session = if let Some(sp) = args.session_state.as_deref()
         && sp.exists()
     {
-        WeightEditSession::load_state(&mut model, sp)?
+        WeightEditSession::load_state_with_routed_experts(&mut model, sp, allow_routed)?
     } else {
         WeightEditSession::new(&model)?
     };
+    if allow_routed {
+        session.set_allow_routed_experts(true);
+    }
     if args.routed_experts_only {
         session.set_routed_experts_only(true);
     }
@@ -423,11 +433,6 @@ pub fn run(args: &UnlearnArgs) -> Result<()> {
     let (base_logits, base_seq_nlls) = eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
     let _ = budget.take(1);
 
-    let has_moe = layers.iter().any(|&l| matches!(model.layers[l].mlp, FeedForward::Moe(_)));
-    let eff_target = match args.target {
-        TargetKind::Auto => if has_moe { TargetKind::Moe } else { TargetKind::Dense },
-        other => other,
-    };
     let specificity_map = if eff_target == TargetKind::Moe {
         score_expert_specificity_t0(&model, &args.forget_records, &args.retain_records, &layers, 1)?
     } else {

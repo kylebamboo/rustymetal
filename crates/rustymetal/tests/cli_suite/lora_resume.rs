@@ -204,6 +204,7 @@ fn lora_train_cli_wsp_patch_resume_parity_refusals_and_init_adapter() {
     // Generate patch A (edits.json + reformatted copy at alternate path) and patch B (different scale).
     let make_patch = |scale: f32, out_path: &std::path::Path| -> String {
         let mut m = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m).unwrap();
         let mut sess = WeightEditSession::new(&m).unwrap();
         sess.apply(
             &mut m,
