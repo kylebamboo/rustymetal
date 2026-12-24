@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Tier T1 fused `t1_gguf_mm64_act` (`BM=64, BN=32` gate+up, `BK=32, NSG=4`, `10,240 B` SRAM,
-//! 2-pass `c_sg.{g,u}[4][8][36]`): all-22 format parity/tails/determinism, directed bit-exact
+//! Tier T1 fused `t1_gguf_mm64_act` (`BM=64, BN=32` gate+up, `BK=32, NSG=8`, `10,240 B` SRAM,
+//! 2-pass `c_sg.{g,u}[8][8][20]`): all-22 format parity/tails/determinism, directed bit-exact
 //! single-store F32-retention regressions, special-value & `-80.0` threshold boundary locks,
 //! error/autodiff refusals, and real `nn::Mlp` prefill fusion.
 
@@ -85,37 +85,78 @@ fn exact_act(x: &Array, wg: &GgufWeight, n: usize, is_geglu: bool) -> Vec<f32> {
     y.to_vec().unwrap()
 }
 
-/// Fused `t1_gguf_mm64_act` (`BM=64, BN=32`, `BK=32, NSG=4`, `10,240 B` SRAM) across all 22 T1
+const T1_FORMATS: [(GgufFormat, GgmlType); 22] = [
+    (GgufFormat::Q8_0, GgmlType::Q8_0),
+    (GgufFormat::Q4K, GgmlType::Q4_K),
+    (GgufFormat::Q6K, GgmlType::Q6_K),
+    (GgufFormat::Q4_0, GgmlType::Q4_0),
+    (GgufFormat::Q4_1, GgmlType::Q4_1),
+    (GgufFormat::Q5_0, GgmlType::Q5_0),
+    (GgufFormat::Q5_1, GgmlType::Q5_1),
+    (GgufFormat::Q2K, GgmlType::Q2_K),
+    (GgufFormat::Q3K, GgmlType::Q3_K),
+    (GgufFormat::Q5K, GgmlType::Q5_K),
+    (GgufFormat::IQ4NL, GgmlType::IQ4_NL),
+    (GgufFormat::IQ4XS, GgmlType::IQ4_XS),
+    (GgufFormat::IQ2XXS, GgmlType::IQ2_XXS),
+    (GgufFormat::IQ2XS, GgmlType::IQ2_XS),
+    (GgufFormat::IQ2S, GgmlType::IQ2_S),
+    (GgufFormat::IQ3XXS, GgmlType::IQ3_XXS),
+    (GgufFormat::IQ3S, GgmlType::IQ3_S),
+    (GgufFormat::MXFP4, GgmlType::MXFP4),
+    (GgufFormat::NVFP4, GgmlType::NVFP4),
+    (GgufFormat::Q1_0, GgmlType::Q1_0),
+    (GgufFormat::Q2_0, GgmlType::Q2_0),
+    (GgufFormat::PTQ1_0, GgmlType::PTQ1_0),
+];
+
+#[test]
+fn t1_gguf_mm32_and_mm64_all_22_formats_match_t2_exact() {
+    let mut rng = reference::rng::Rng::new(0x6432_7022);
+    let x_vals: Vec<f32> = (0..65 * 256).map(|_| rng.uniform(-0.35, 0.35)).collect();
+    let w_vals: Vec<f32> = (0..128 * 256).map(|_| rng.uniform(-0.35, 0.35)).collect();
+
+    for (fmt, ty) in T1_FORMATS {
+        // K includes an odd 32-weight block for the formats that permit it.
+        let k = if fmt.block_elems() == 32 { 96 } else { 256 };
+        for (m, n) in [(24, 64), (17, 65), (64, 128), (65, 65)] {
+            let raw = raw_blocks_any(fmt, ty, &w_vals[..n * k], n, k);
+            let wg = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
+            for (dt, abs_tol, rel_tol) in [
+                (Dtype::F32, 1.5e-2f32, 5e-3f32),
+                (Dtype::F16, 1.5e-2, 5e-3),
+                (Dtype::BF16, 3.5e-2, 2.5e-2),
+            ] {
+                let x = Array::from_slice(&x_vals[..m * k], &[m, k], Device::Gpu)
+                    .unwrap()
+                    .try_astype(dt)
+                    .unwrap();
+                let fast = x.try_fast_gguf_matmul(&wg).unwrap();
+                let exact = x.try_gguf_matmul(&wg).unwrap();
+                let label = format!("dense {fmt:?} {dt:?} M={m} N={n} K={k}");
+                assert_eq!(
+                    fast.to_bits().unwrap(),
+                    x.try_fast_gguf_matmul(&wg).unwrap().to_bits().unwrap(),
+                    "{label}: repeat determinism"
+                );
+                check_close(
+                    &fast.try_astype(Dtype::F32).unwrap().to_vec().unwrap(),
+                    &exact.try_astype(Dtype::F32).unwrap().to_vec().unwrap(),
+                    abs_tol,
+                    rel_tol,
+                    &label,
+                );
+            }
+        }
+    }
+}
+
+/// Fused `t1_gguf_mm64_act` (`BM=64, BN=32`, `BK=32, NSG=8`, `10,240 B` SRAM) across all 22 T1
 /// GGUF formats, `F32`/`F16`/`BF16`, SwiGLU & GeGLU, aligned (`N=64` vec4) & unaligned (`N=37`
 /// scalar) epilogues, all Lock 2 tail shapes `M in {4, 5, 16, 17, 31, 32, 63, 64, 65, 512}`,
 /// `NaN`-poisoned guard bands, `0-ULP` repeat determinism, and error/autodiff refusals.
 #[test]
 fn t1_gguf_mm64_act_all_22_formats_tails_and_determinism() {
-    let all_22 = [
-        (GgufFormat::Q8_0, GgmlType::Q8_0),
-        (GgufFormat::Q4K, GgmlType::Q4_K),
-        (GgufFormat::Q6K, GgmlType::Q6_K),
-        (GgufFormat::Q4_0, GgmlType::Q4_0),
-        (GgufFormat::Q4_1, GgmlType::Q4_1),
-        (GgufFormat::Q5_0, GgmlType::Q5_0),
-        (GgufFormat::Q5_1, GgmlType::Q5_1),
-        (GgufFormat::Q2K, GgmlType::Q2_K),
-        (GgufFormat::Q3K, GgmlType::Q3_K),
-        (GgufFormat::Q5K, GgmlType::Q5_K),
-        (GgufFormat::IQ4NL, GgmlType::IQ4_NL),
-        (GgufFormat::IQ4XS, GgmlType::IQ4_XS),
-        (GgufFormat::IQ2XXS, GgmlType::IQ2_XXS),
-        (GgufFormat::IQ2XS, GgmlType::IQ2_XS),
-        (GgufFormat::IQ2S, GgmlType::IQ2_S),
-        (GgufFormat::IQ3XXS, GgmlType::IQ3_XXS),
-        (GgufFormat::IQ3S, GgmlType::IQ3_S),
-        (GgufFormat::MXFP4, GgmlType::MXFP4),
-        (GgufFormat::NVFP4, GgmlType::NVFP4),
-        (GgufFormat::Q1_0, GgmlType::Q1_0),
-        (GgufFormat::Q2_0, GgmlType::Q2_0),
-        (GgufFormat::PTQ1_0, GgmlType::PTQ1_0),
-    ];
-
     let mut r = reference::rng::Rng::new(0x64ac_7022);
     let k = 256usize;
     let w_base: Vec<f32> = (0..128 * k).map(|_| r.uniform(-0.35, 0.35)).collect();
@@ -123,7 +164,7 @@ fn t1_gguf_mm64_act_all_22_formats_tails_and_determinism() {
 
     // 1. All 22 formats on `t1_gguf_mm64_act` across aligned vec4 (`N=64, M=32`) and unaligned
     //    scalar (`N=37, M=65`) epilogues, both SwiGLU and GeGLU, all 3 dtypes.
-    for (fmt, ty) in all_22 {
+    for (fmt, ty) in T1_FORMATS {
         for &(m, n) in &[(32usize, 64usize), (65, 37)] {
             let raw = raw_blocks_any(fmt, ty, &w_base[..2 * n * k], 2 * n, k);
             let wg = GgufWeight::from_blocks(&raw, fmt, &[2 * n, k], Device::Gpu).unwrap();

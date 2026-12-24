@@ -1,11 +1,11 @@
 // Tier T1 fused GGUF simdgroup_matrix GEMM (`ExecMode::Fast`).
 // Computes `C [batch, M, N] = A [batch, M, K] @ dequant(W [N, K])^T` in one pass with zero
 // intermediate global-memory dequantization buffer:
-//   - `mm64` / `mm64_act`: see `gguf_mm64_t1.metal` (128T, `BK = 32`, `10,240 B` SRAM)
-//   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32 (`8,192 B` SRAM)
+//   - `mm64` / `mm64_act`: see `gguf_mm64_t1.metal` (256T, `BK = 32`, `10,240 B` SRAM)
+//   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32 (`7,680 B` SRAM)
 //   - `mm16`: 128 threads (4 simdgroups, 2x2 layout), BM = 16, BN = 32, BK = 64 (`6,912 B` SRAM)
 //   - Flat bank-conflict-free padded SRAM (`As[BM][BK+8]`, `Bs[BN][BK+8]`) unioned with
-//     `Cs[BM][BN]` + single-barrier coalesced `vec<T, 4>` epilogue
+//     `Cs[BM][BN]` on mm16 or padded per-SG scratch on mm32 with a coalesced `vec<T, 4>` epilogue
 //   - `simdgroup_half8x8` x `simdgroup_half8x8` -> `simdgroup_float8x8` accumulators
 //   - Hardware transpose on `Bs` via `simdgroup_load(..., STRIDE, ulong2(0, 0), true)`.
 
@@ -13,6 +13,40 @@ struct T1GgufParams {
     uint m, n, k, batch;
     long a_bs, a_rs, a_cs, a_off;
 };
+
+// Drain one 8x32 SIMD-local strip. The padded row stride separates the matrix-store
+// banks while keeping each row 16-byte aligned for coalesced float4 loads.
+constant constexpr uint T1_GGUF_CS_STRIDE = 36u;
+
+template <typename T>
+static inline void t1_gguf_drain_sg_rows(
+    device T* C,
+    constant T1GgufParams& p,
+    ulong c_base,
+    uint row_base,
+    uint col_base,
+    bool n_vec4,
+    uint lane,
+    threadgroup const float cs[8][T1_GGUF_CS_STRIDE]
+) {
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (n_vec4 && row_base + 8u <= p.m) {
+        _Pragma("unroll") for (uint v = lane; v < 64u; v += 32u) {
+            const uint r = v >> 3u;
+            const uint c4 = (v & 7u) << 2u;
+            const float4 fv = *(threadgroup const float4*)(&cs[r][c4]);
+            *(device vec<T, 4>*)(C + c_base + ulong(row_base + r) * p.n + col_base + c4) = vec<T, 4>(fv);
+        }
+    } else {
+        _Pragma("unroll") for (uint r = 0u; r < 8u; ++r) {
+            const uint gm = row_base + r;
+            const uint gn = col_base + lane;
+            if (gm < p.m && gn < p.n) {
+                C[c_base + ulong(gm) * p.n + gn] = t1_from_f32<T>(cs[r][lane]);
+            }
+        }
+    }
+}
 
 template <typename T>
 static inline void t1_gguf_store_tile(
@@ -86,7 +120,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
     constexpr uint STRIDE = BK + 8u; // +8 half padding for bank-conflict-free 8x8 simdgroup loads
     constexpr uint SG_N = (BN >= 16u) ? 2u : 1u;
     constexpr uint SG_M = NSG / SG_N;
-    constexpr uint TM = (BM / SG_M) >> 3; // 2 for mm64/mm32, 1 for mm16
+    constexpr uint TM = (BM / SG_M) >> 3; // 2 for mm32, 1 for mm16
     constexpr uint TN = (BN / SG_N) >> 3; // 4 for BN=64, 2 for BN=32
     static_assert(SG_M * SG_N == NSG && TM >= 1u && TN >= 1u, "t1_gguf_mm: invalid SG grid");
     static_assert(SG_M * TM * 8u == BM && SG_N * TN * 8u == BN, "t1_gguf_mm: tile mismatch");
@@ -111,7 +145,8 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
             alignas(16) half As[BM][STRIDE];
             alignas(16) half Bs[BN][STRIDE];
         } ab;
-        alignas(16) float Cs[BM][BN];
+        alignas(16) float Cs[BM == 16u ? BM : 1u][BN];
+        alignas(16) float Cs_sg[NSG][8][T1_GGUF_CS_STRIDE];
     } smem;
 
     const uint sg_m = ((SG_N == 2u) ? (sg_id >> 1) : sg_id) * (TM * 8u);
@@ -124,9 +159,10 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
         }
     }
 
+    const bool k_aligned = (p.k % BK == 0u);
     typename T1DeqDispatch<F, BN, BK, NT, STRIDE>::State deq_st;
     for (uint k0 = 0; k0 < p.k; k0 += BK) {
-        const bool full_k = (k0 + BK <= p.k);
+        const bool full_k = k_aligned || BK <= p.k - k0;
         // Stage A tile [BM, BK] into flat padded half SRAM (zeroing OOB rows/cols to prevent 0*NaN)
         if (full_m && full_k && a_vec4) {
             _Pragma("unroll") for (uint vidx = tid; vidx < BM * BK4; vidx += NT) {
@@ -188,33 +224,49 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
         threadgroup_barrier(mem_flags::mem_threadgroup); // finish reading As & Bs before next K-tile or aliased Cs
     }
 
-    // Single-barrier coalesced vec4 epilogue via aliased smem.Cs[BM][BN]
-    _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
-        _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
-            simdgroup_store(acc[i][j], &smem.Cs[sg_m + i * 8][sg_n + j * 8], BN);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup); // Cs visible to all threads
-    if (full_m && (n0 + BN <= p.n) && ((c_base & 3ul) == 0ul) && ((p.n & 3u) == 0u)) {
-        constexpr uint BN4 = BN >> 2;
-        constexpr uint BN4_SHIFT = (BN == 64u) ? 4u : 3u;
-        static_assert((1u << BN4_SHIFT) == BN4, "t1_gguf_mm: BN4 shift mismatch");
-        _Pragma("unroll") for (uint vidx = tid; vidx < BM * BN4; vidx += NT) {
-            const uint r = vidx >> BN4_SHIFT;
-            const uint c = (vidx & (BN4 - 1u)) << 2;
-            const float4 fv = *(threadgroup const float4*)(&smem.Cs[r][c]);
-            *(device vec<T, 4>*)(C + c_base + ulong(m0 + r) * p.n + n0 + c) = vec<T, 4>(fv);
+    if constexpr (BM == 32u) {
+        // Two 8x32 strips per SG. The 4,608 B scratch fits inside the 7,680 B As/Bs union.
+        const uint col_base = n0 + sg_n;
+        if (col_base >= p.n) return;
+        const bool n_vec4 = (n0 + BN <= p.n) && ((c_base & 3ul) == 0ul) && ((p.n & 3u) == 0u);
+        _Pragma("unroll") for (uint i = 0u; i < TM; ++i) {
+            const uint row_base = m0 + sg_m + i * 8u;
+            if (row_base >= p.m) break;
+            if (i != 0u) simdgroup_barrier(mem_flags::mem_threadgroup); // Previous drain is done.
+            _Pragma("unroll") for (uint j = 0u; j < TN; ++j) {
+                simdgroup_store(acc[i][j], &smem.Cs_sg[sg_id][0][j * 8u], T1_GGUF_CS_STRIDE);
+            }
+            t1_gguf_drain_sg_rows<T>(C, p, c_base, row_base, col_base, n_vec4, lane, smem.Cs_sg[sg_id]);
         }
     } else {
-        constexpr uint BN_SHIFT = (BN == 64u) ? 6u : 5u;
-        static_assert((1u << BN_SHIFT) == BN, "t1_gguf_mm: BN shift mismatch");
-        _Pragma("unroll") for (uint idx = tid; idx < BM * BN; idx += NT) {
-            const uint r = idx >> BN_SHIFT;
-            const uint c = idx & (BN - 1u);
-            const uint gm = m0 + r;
-            const uint gn = n0 + c;
-            if (gm < p.m && gn < p.n) {
-                C[c_base + ulong(gm) * p.n + gn] = t1_from_f32<T>(smem.Cs[r][c]);
+        // Single-barrier coalesced vec4 epilogue via aliased smem.Cs[BM][BN]
+        _Pragma("unroll") for (uint i = 0; i < TM; ++i) {
+            _Pragma("unroll") for (uint j = 0; j < TN; ++j) {
+                simdgroup_store(acc[i][j], &smem.Cs[sg_m + i * 8][sg_n + j * 8], BN);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); // Cs visible to all threads
+        if (full_m && (n0 + BN <= p.n) && ((c_base & 3ul) == 0ul) && ((p.n & 3u) == 0u)) {
+            constexpr uint BN4 = BN >> 2;
+            constexpr uint BN4_SHIFT = (BN == 64u) ? 4u : 3u;
+            static_assert((1u << BN4_SHIFT) == BN4, "t1_gguf_mm: BN4 shift mismatch");
+            _Pragma("unroll") for (uint vidx = tid; vidx < BM * BN4; vidx += NT) {
+                const uint r = vidx >> BN4_SHIFT;
+                const uint c = (vidx & (BN4 - 1u)) << 2;
+                const float4 fv = *(threadgroup const float4*)(&smem.Cs[r][c]);
+                *(device vec<T, 4>*)(C + c_base + ulong(m0 + r) * p.n + n0 + c) = vec<T, 4>(fv);
+            }
+        } else {
+            constexpr uint BN_SHIFT = (BN == 64u) ? 6u : 5u;
+            static_assert((1u << BN_SHIFT) == BN, "t1_gguf_mm: BN shift mismatch");
+            _Pragma("unroll") for (uint idx = tid; idx < BM * BN; idx += NT) {
+                const uint r = idx >> BN_SHIFT;
+                const uint c = idx & (BN - 1u);
+                const uint gm = m0 + r;
+                const uint gn = n0 + c;
+                if (gm < p.m && gn < p.n) {
+                    C[c_base + ulong(gm) * p.n + gn] = t1_from_f32<T>(smem.Cs[r][c]);
+                }
             }
         }
     }
