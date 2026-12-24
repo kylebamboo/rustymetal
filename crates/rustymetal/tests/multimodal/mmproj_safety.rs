@@ -394,3 +394,303 @@ fn eurobert_gguf_loads_and_model_config_validates_pooling_and_hadamard() {
     assert!(matches!(err, Error::Unsupported(ref m) if m == "qwen3.pooling_type = 4"), "{err:?}");
     let _ = PathBuf::from(&qwen_ok);
 }
+
+fn write_qwen_vit_fixture(
+    path: &Path,
+    (e, heads, ff, patch, side, proj): (usize, usize, usize, usize, usize, usize),
+    with_weight1: bool,
+    extra_md: Vec<(String, Value)>,
+    mm2_in_override: Option<usize>,
+) {
+    let mut ts: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    let det = |n: usize, s: f32| -> Vec<f32> { (0..n).map(|k| ((k as f32 * 0.173 + s).sin()) * 0.15).collect() };
+    ts.push(("v.patch_embd.weight".into(), vec![patch, patch, 3, e], det(patch * patch * 3 * e, 0.1)));
+    if with_weight1 {
+        ts.push(("v.patch_embd.weight.1".into(), vec![patch, patch, 3, e], det(patch * patch * 3 * e, 0.2)));
+    }
+    ts.push(("v.patch_embd.bias".into(), vec![e], det(e, 0.3)));
+    ts.push(("v.position_embd.weight".into(), vec![e, side * side], det(e * side * side, 0.4)));
+    ts.push(("v.blk.0.ln1.weight".into(), vec![e], vec![1.0; e]));
+    ts.push(("v.blk.0.ln1.bias".into(), vec![e], det(e, 0.5)));
+    ts.push(("v.blk.0.attn_qkv.weight".into(), vec![e, 3 * e], det(e * 3 * e, 0.6)));
+    ts.push(("v.blk.0.attn_qkv.bias".into(), vec![3 * e], det(3 * e, 0.7)));
+    ts.push(("v.blk.0.attn_out.weight".into(), vec![e, e], det(e * e, 0.8)));
+    ts.push(("v.blk.0.attn_out.bias".into(), vec![e], det(e, 0.9)));
+    ts.push(("v.blk.0.ln2.weight".into(), vec![e], vec![1.0; e]));
+    ts.push(("v.blk.0.ln2.bias".into(), vec![e], det(e, 1.0)));
+    ts.push(("v.blk.0.ffn_up.weight".into(), vec![e, ff], det(e * ff, 1.1)));
+    ts.push(("v.blk.0.ffn_up.bias".into(), vec![ff], det(ff, 1.2)));
+    ts.push(("v.blk.0.ffn_down.weight".into(), vec![ff, e], det(ff * e, 1.3)));
+    ts.push(("v.blk.0.ffn_down.bias".into(), vec![e], det(e, 1.4)));
+    ts.push(("v.post_ln.weight".into(), vec![e], vec![1.0; e]));
+    ts.push(("v.post_ln.bias".into(), vec![e], det(e, 1.5)));
+    ts.push(("mm.0.weight".into(), vec![4 * e, 4 * e], det(4 * e * 4 * e, 1.6)));
+    ts.push(("mm.0.bias".into(), vec![4 * e], det(4 * e, 1.7)));
+    let mm2_in = mm2_in_override.unwrap_or(4 * e);
+    ts.push(("mm.2.weight".into(), vec![mm2_in, proj], det(mm2_in * proj, 1.8)));
+    ts.push(("mm.2.bias".into(), vec![proj], det(proj, 1.9)));
+
+    let mut md = vec![
+        ("general.architecture".into(), s("clip")),
+        ("clip.has_vision_encoder".into(), Value::Bool(true)),
+        ("clip.vision.projector_type".into(), s("qwen3vl_merger")),
+        ("clip.vision.patch_size".into(), Value::U32(patch as u32)),
+        ("clip.vision.embedding_length".into(), Value::U32(e as u32)),
+        ("clip.vision.feed_forward_length".into(), Value::U32(ff as u32)),
+        ("clip.vision.block_count".into(), Value::U32(1)),
+        ("clip.vision.attention.head_count".into(), Value::U32(heads as u32)),
+        ("clip.vision.projection_dim".into(), Value::U32(proj as u32)),
+        ("clip.vision.attention.layer_norm_epsilon".into(), Value::F32(1e-6)),
+        ("clip.vision.image_mean".into(), Value::Array(rustymetal::gguf::ArrayValue::F32(vec![0.5; 3]))),
+        ("clip.vision.image_std".into(), Value::Array(rustymetal::gguf::ArrayValue::F32(vec![0.5; 3]))),
+        ("clip.vision.spatial_merge_size".into(), Value::U32(2)),
+    ];
+    md.extend(extra_md);
+    let specs: Vec<TensorSpec> = ts
+        .iter()
+        .map(|(n, dims, _)| TensorSpec { name: n.clone(), ty: GgmlType::F32, dims: dims.clone() })
+        .collect();
+    let f = std::io::BufWriter::new(File::create(path).unwrap());
+    let mut w = GgufWriter::new(f, &md, specs).unwrap();
+    for (_, _, vals) in &ts {
+        let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+        w.write_tensor(&bytes).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+#[test]
+fn vision_qwen35_siglip2_1kernel_gelu_ruling1_d72_and_bounds_hardening() {
+    use rustymetal::ExecMode;
+    use rustymetal::image::RgbImage;
+    use rustymetal::vision::VisionModel;
+
+    let dir = TmpPath::dir("mmproj_safety", "s2_vision");
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = RgbImage {
+        width: 16,
+        height: 16,
+        pixels: (0..16 * 16 * 3).map(|i| ((i * 29 + 17) % 251) as u8).collect(),
+    };
+    let bits_of = |vm: &VisionModel| -> Vec<u32> {
+        vm.encode(&img).unwrap().embeds.to_vec().unwrap().iter().map(|x| x.to_bits()).collect()
+    };
+
+    // 1. 1-kernel Conv2d (v.patch_embd.weight.1 omitted; SigLIP2/Qwen3.5) -> 0-ULP GPU == CPU
+    let k1 = dir.join("qwen_1kernel.gguf");
+    write_qwen_vit_fixture(&k1, (16, 2, 32, 4, 2, 16), false, vec![], None);
+    let vm1_cpu = VisionModel::load(&k1, Device::Cpu).unwrap();
+    let vm1_gpu = VisionModel::load(&k1, Device::Gpu).unwrap();
+    assert_eq!(bits_of(&vm1_cpu), bits_of(&vm1_gpu), "1-kernel Conv2d must be 0-ULP GPU == CPU");
+
+    // 2. Binding Ruling #1 GELU routing:
+    //    - absent clip.use_gelu == clip.use_gelu=true (GeluKind::Tanh, preserving Qwen4 bit-for-bit)
+    //    - clip.use_gelu_erf=true -> GeluKind::Erf (0-ULP GPU == CPU, distinct bits from Tanh)
+    //    - clip.use_silu=true and clip.use_gelu=false (without use_gelu_erf) refused verbatim
+    let k2_absent = dir.join("qwen_gelu_absent.gguf");
+    let k2_tanh = dir.join("qwen_gelu_tanh.gguf");
+    let k2_erf = dir.join("qwen_gelu_erf.gguf");
+    write_qwen_vit_fixture(&k2_absent, (16, 2, 32, 4, 2, 16), true, vec![], None);
+    write_qwen_vit_fixture(&k2_tanh, (16, 2, 32, 4, 2, 16), true, vec![("clip.use_gelu".into(), Value::Bool(true))], None);
+    write_qwen_vit_fixture(&k2_erf, (16, 2, 32, 4, 2, 16), true, vec![("clip.use_gelu_erf".into(), Value::Bool(true))], None);
+    let b_absent = bits_of(&VisionModel::load(&k2_absent, Device::Gpu).unwrap());
+    let b_tanh_g = bits_of(&VisionModel::load(&k2_tanh, Device::Gpu).unwrap());
+    let b_tanh_c = bits_of(&VisionModel::load(&k2_tanh, Device::Cpu).unwrap());
+    let b_erf_g = bits_of(&VisionModel::load(&k2_erf, Device::Gpu).unwrap());
+    let b_erf_c = bits_of(&VisionModel::load(&k2_erf, Device::Cpu).unwrap());
+    assert_eq!(b_absent, b_tanh_g, "absent clip.use_gelu must match clip.use_gelu=true (Qwen4 Tanh)");
+    assert_eq!(b_tanh_g, b_tanh_c);
+    assert_eq!(b_erf_g, b_erf_c);
+    assert_ne!(b_tanh_g, b_erf_g, "GeluKind::Erf must differ from GeluKind::Tanh");
+
+    let k2_silu = dir.join("qwen_silu.gguf");
+    write_qwen_vit_fixture(&k2_silu, (16, 2, 32, 4, 2, 16), true, vec![("clip.use_silu".into(), Value::Bool(true))], None);
+    let err = VisionModel::load(&k2_silu, Device::Cpu).err().unwrap().to_string();
+    assert!(err.contains("mmproj: clip.use_silu=true is not supported for qwen3vl_merger"), "{err}");
+
+    let k2_qg = dir.join("qwen_quickgelu.gguf");
+    write_qwen_vit_fixture(&k2_qg, (16, 2, 32, 4, 2, 16), true, vec![("clip.use_gelu".into(), Value::Bool(false))], None);
+    let err = VisionModel::load(&k2_qg, Device::Cpu).err().unwrap().to_string();
+    assert!(err.contains("mmproj: QuickGELU (clip.use_gelu=false) is not supported"), "{err}");
+
+    // 3. mm0.out != mm2.in refused fail-closed
+    let k_bad_mm = dir.join("qwen_bad_mm.gguf");
+    write_qwen_vit_fixture(&k_bad_mm, (16, 2, 32, 4, 2, 16), false, vec![], Some(4 * 16 - 4));
+    let err = VisionModel::load(&k_bad_mm, Device::Cpu).err().unwrap().to_string();
+    assert!(err.contains("mmproj: merger shapes do not match n_embd / projection_dim"), "{err}");
+
+    // 4. D=64 (SigLIP2 T1 Flash) and D=72 (Qwen3.5 deterministic T2 flash fallback): Exact 0-ULP & Fast GPU
+    for (tag, e, heads) in [("d64", 128usize, 2usize), ("d72", 144usize, 2usize)] {
+        let p = dir.join(format!("qwen_{tag}.gguf"));
+        write_qwen_vit_fixture(&p, (e, heads, e, 4, 2, 16), false, vec![("clip.use_gelu_erf".into(), Value::Bool(true))], None);
+        let c = VisionModel::load(&p, Device::Cpu).unwrap();
+        let mut g = VisionModel::load(&p, Device::Gpu).unwrap();
+        let bc = bits_of(&c);
+        let bg = bits_of(&g);
+        assert_eq!(bc, bg, "{tag}: Exact GPU == CPU must be 0-ULP");
+        g.set_exec_mode(ExecMode::Fast);
+        let fast_v = g.encode(&img).unwrap().embeds.to_vec().unwrap();
+        assert!(fast_v.iter().all(|x| x.is_finite()), "{tag}: Fast output non-finite");
+        let exact_v: Vec<f32> = bc.iter().map(|&b| f32::from_bits(b)).collect();
+        let max_diff = reference::check::max_abs_diff(&fast_v, &exact_v);
+        assert!(max_diff < 1e-2, "{tag}: Fast vs Exact max_diff={max_diff}");
+    }
+
+    // 5. vision.rs bounds hardening (patch_size > 128, projection_dim == 0 | > 16384, n_ff == 0 | > 65536, GGUF image_{min,max}_pixels, set_token_limits)
+    let base_v = |name: &str, patch: u32, ff: u32, pdim: u32, extra: Vec<(String, Value)>| {
+        let p = dir.join(name);
+        let mut md = vec![
+            ("general.architecture".into(), s("clip")),
+            ("clip.has_vision_encoder".into(), Value::Bool(true)),
+            ("clip.vision.projector_type".into(), s("qwen3vl_merger")),
+            ("clip.vision.patch_size".into(), Value::U32(patch)),
+            ("clip.vision.embedding_length".into(), Value::U32(16)),
+            ("clip.vision.feed_forward_length".into(), Value::U32(ff)),
+            ("clip.vision.block_count".into(), Value::U32(1)),
+            ("clip.vision.attention.head_count".into(), Value::U32(2)),
+            ("clip.vision.projection_dim".into(), Value::U32(pdim)),
+            ("clip.vision.image_mean".into(), Value::Array(rustymetal::gguf::ArrayValue::F32(vec![0.5; 3]))),
+            ("clip.vision.image_std".into(), Value::Array(rustymetal::gguf::ArrayValue::F32(vec![0.5; 3]))),
+        ];
+        md.extend(extra);
+        write_header_only_gguf(&p, md);
+        p
+    };
+    for (name, patch, ff, pdim) in [
+        ("bad_patch.gguf", 129, 32, 16),
+        ("bad_pdim0.gguf", 4, 32, 0),
+        ("bad_pdim_hi.gguf", 4, 32, 16385),
+        ("bad_nff0.gguf", 4, 0, 16),
+        ("bad_nff_hi.gguf", 4, 65537, 16),
+    ] {
+        let p = base_v(name, patch, ff, pdim, vec![]);
+        let err = VisionModel::load(&p, Device::Cpu).err().unwrap().to_string();
+        assert!(err.contains("inconsistent vision hyper-parameters"), "{name}: {err}");
+    }
+    let bad_px_order = base_v(
+        "bad_px_order.gguf", 4, 32, 16,
+        vec![("clip.vision.image_min_pixels".into(), Value::U32(2048)), ("clip.vision.image_max_pixels".into(), Value::U32(1024))],
+    );
+    assert!(matches!(VisionModel::load(&bad_px_order, Device::Cpu), Err(Error::Format(_))));
+    let bad_px_cap = base_v(
+        "bad_px_cap.gguf", 4, 32, 16,
+        vec![("clip.vision.image_max_pixels".into(), Value::U64(8193 * 64))],
+    );
+    assert!(matches!(VisionModel::load(&bad_px_cap, Device::Cpu), Err(Error::Format(_))));
+
+    let ok_px = dir.join("ok_px.gguf");
+    write_qwen_vit_fixture(
+        &ok_px, (16, 2, 32, 4, 2, 16), false,
+        vec![("clip.vision.image_min_pixels".into(), Value::U32(4 * 64)), ("clip.vision.image_max_pixels".into(), Value::U32(16 * 64))],
+        None,
+    );
+    let mut vm_px = VisionModel::load(&ok_px, Device::Cpu).unwrap();
+    assert_eq!((vm_px.config.size.min_pixels, vm_px.config.size.max_pixels), (256, 1024));
+    // set_token_limits refuses min > existing_max without mutating config.size
+    let err = vm_px.set_token_limits(Some(32), None).unwrap_err().to_string();
+    assert!(err.contains("--image-min-tokens (32) exceeds --image-max-tokens (16)"), "{err}");
+    assert_eq!((vm_px.config.size.min_pixels, vm_px.config.size.max_pixels), (256, 1024));
+}
+
+#[test]
+fn embed_parse_rejects_remote_file_uris_over_32_frames_audio_bad_format_and_predecode_ctx() {
+    use rustymetal::json::parse;
+    use rustymetal::serve::embed_parse::{image_bytes_from_data_uri, parse_embed_inputs, parse_encoding_format};
+    use rustymetal::serve::engine::VisionFront;
+    use rustymetal::tokenizer::Tokenizer;
+    use rustymetal::vision::VisionModel;
+    use rustymetal::vision::media::{MediaStore, NO_PROJECTOR};
+    use std::sync::Arc;
+
+    for (uri, want) in [
+        ("http://example.com/a.png", "remote image URLs are not supported"),
+        ("HTTPS://example.com/a.png", "remote image URLs are not supported"),
+        ("file:///etc/passwd", "file:// image URLs are not supported"),
+        ("FILE:///tmp/a.png", "file:// image URLs are not supported"),
+        ("/tmp/local.png", "data:image/...;base64,... URI"),
+        ("aGk=", "data:image/...;base64,... URI"),
+    ] {
+        let err = image_bytes_from_data_uri(uri).unwrap_err().to_string();
+        assert!(err.contains(want), "{uri}: {err}");
+    }
+    let bad_fmt = parse(r#"{"encoding_format":"int8"}"#).unwrap();
+    let (_, _, msg) = parse_encoding_format(&bad_fmt).unwrap_err();
+    assert_eq!(msg, "unsupported \"encoding_format\" \"int8\" (expected \"float\" or \"base64\")");
+
+    let tok_json = r###"{"version":"1.0","added_tokens":[{"id":10,"content":"<|vision_start|>","special":true},{"id":11,"content":"<|image_pad|>","special":true},{"id":12,"content":"<|vision_end|>","special":true}],"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[PAD]":0,"[CLS]":1,"[SEP]":2,"[UNK]":3,"hi":4,"<|vision_start|>":10,"<|image_pad|>":11,"<|vision_end|>":12}}}"###;
+    let tok = Tokenizer::from_json(&parse(tok_json).unwrap()).unwrap();
+    let dir = TmpPath::dir("mmproj_safety", "embed_parse");
+    std::fs::create_dir_all(&dir).unwrap();
+    let vis_path = dir.join("vis.gguf");
+    write_qwen_vit_fixture(&vis_path, (16, 2, 32, 4, 2, 16), false, vec![], None);
+    let vm = VisionModel::load(&vis_path, Device::Cpu).unwrap();
+    let store = Arc::new(MediaStore::with_encoder(11, 1 << 20, vm).with_marker_ids(Some(10), Some(12)));
+    let front = VisionFront { store, marker: "<|vision_start|><|image_pad|><|vision_end|>".into(), pad_id: 11 };
+
+    // Audio part refused verbatim
+    let aud_req = parse(r#"{"input":{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}}"#).unwrap();
+    let (_, _, msg) = parse_embed_inputs(aud_req.get("input"), &tok, 64, true, Some(&front)).err().unwrap();
+    assert_eq!(msg, "audio input is not supported - hint: if this is unexpected, you may need to provide an audio --mmproj");
+
+    // Image without vision projector refused verbatim
+    let img_req = parse(r#"{"input":{"image_url":"data:image/png;base64,aGk="}}"#).unwrap();
+    let (_, _, msg) = parse_embed_inputs(img_req.get("input"), &tok, 64, true, None).err().unwrap();
+    assert_eq!(msg, NO_PROJECTOR);
+
+    // 33 video frames refused verbatim (> 32 cap)
+    let frames33 = vec![r#""data:image/png;base64,aGk=""#; 33].join(",");
+    let v33 = parse(&format!(r#"{{"input":{{"video_frames":[{frames33}]}}}}"#)).unwrap();
+    let (_, _, msg) = parse_embed_inputs(v33.get("input"), &tok, 1024, true, Some(&front)).err().unwrap();
+    assert_eq!(msg, "video input has 33 frames (at most 32)");
+
+    // 17 standalone images refused (> 16 cap)
+    let imgs17 = vec![r#"{"image_url":"data:image/png;base64,aGk="}"#; 17].join(",");
+    let i17 = parse(&format!(r#"{{"input":[{imgs17}]}}"#)).unwrap();
+    let (_, _, msg) = parse_embed_inputs(i17.get("input"), &tok, 1024, true, Some(&front)).err().unwrap();
+    assert_eq!(msg, "17 images in one request (at most 16)");
+
+    // Pre-decode MediaStore::plan context overflow check: 54-byte BMP header claiming 32x32
+    // (16 tokens at 8px align) with ZERO pixel payload -> rejected as context_length_exceeded
+    // BEFORE image::decode (which would have failed on truncated pixel bytes)!
+    let mut hdr_only_bmp = vec![0u8; 54];
+    hdr_only_bmp[0..2].copy_from_slice(b"BM");
+    hdr_only_bmp[2..6].copy_from_slice(&(54u32 + 32 * 32 * 3).to_le_bytes());
+    hdr_only_bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    hdr_only_bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    hdr_only_bmp[18..22].copy_from_slice(&32i32.to_le_bytes());
+    hdr_only_bmp[22..26].copy_from_slice(&32i32.to_le_bytes());
+    hdr_only_bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    hdr_only_bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    let b64 = encode_bytes_b64(&hdr_only_bmp);
+    let over_req = parse(&format!(r#"{{"input":{{"image_url":"data:image/bmp;base64,{b64}"}}}}"#)).unwrap();
+    let (code, kind, msg) = parse_embed_inputs(over_req.get("input"), &tok, 8, true, Some(&front)).err().unwrap();
+    assert_eq!((code, kind), (400, "context_length_exceeded"));
+    assert!(msg.contains("multimodal sequence length") && msg.contains("exceeds max_position_embeddings 8"), "{msg}");
+}
+
+fn encode_bytes_b64(bytes: &[u8]) -> String {
+    const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        for s in [18, 12, 6, 0] {
+            out.push(LUT[((n >> s) & 63) as usize] as char);
+        }
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = (bytes[i] as u32) << 16;
+        out.push(LUT[((n >> 18) & 63) as usize] as char);
+        out.push(LUT[((n >> 12) & 63) as usize] as char);
+        out.push_str("==");
+    } else if rem == 2 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+        out.push(LUT[((n >> 18) & 63) as usize] as char);
+        out.push(LUT[((n >> 12) & 63) as usize] as char);
+        out.push(LUT[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}

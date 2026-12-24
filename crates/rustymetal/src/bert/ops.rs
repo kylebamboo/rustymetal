@@ -1,73 +1,20 @@
 //! Element-wise maths (owned `erf` / GELU, L2 normalisation, ALiBi), pooling + projection heads,
 //! and the shared bidirectional attention used by every encoder family.
 
+use crate::nn::activations::bidirectional_attention_unbiased;
 use crate::nn::Linear;
-use crate::{Array, AttnMask, BinaryOp, CompareOp, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
+use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
 use super::{GeluKind, Pooling};
 
-/// Owned 2-region `F32` `erf(z)` graph (`|err| <= 1.8e-7`, `<= 3` ULP everywhere):
-/// - `|z| <= 1`: degree-5 Chebyshev odd polynomial `z * P(z^2)` (avoids `1 - exp(-z^2)` cancellation
-///   near `0` and preserves `erf(±0.0) = ±0.0`),
-/// - `1 < |z| < 4`: Abramowitz & Stegun 7.1.26 `sign(z) * (1 - poly(t) * exp(-z^2))`,
-/// - `|z| >= 4`: `±1.0` (`1 - erfc(|z|) == 1.0_f32` to 0 ULP).
-///
-/// Built solely from Tier-2 elementwise ops so `GPU == CPU` is 0-ULP bit-exact.
-#[allow(clippy::approx_constant)]
+/// Owned 2-region `F32` `erf(z)` graph (`|err| <= 1.8e-7`, `<= 3` ULP everywhere).
 pub fn erf_f32(z: &Array) -> Result<Array> {
-    if z.dtype() != Dtype::F32 {
-        return Err(Error::InvalidArgument(format!("erf_f32 expects F32, got {:?}", z.dtype())));
-    }
-    let dev = z.device();
-    let sc = |v: f32| Array::scalar(v, dev);
-    let one = sc(1.0)?;
-    let four = sc(4.0)?;
-    let a = z.try_abs()?;
-    let a_clamped = a.try_minimum(&four)?;
-    let u = a_clamped.try_binary(&a_clamped, BinaryOp::Mul)?;
-
-    // Small region (|z| <= 1): z * (c0 + u * (c1 + u * (c2 + u * (c3 + u * (c4 + u * c5)))))
-    let p = sc(-0.000_564_806)?.try_binary(&u, BinaryOp::Mul)?;
-    let p = sc(0.004_921_762)?.try_binary(&p, BinaryOp::Add)?.try_binary(&u, BinaryOp::Mul)?;
-    let p = sc(-0.026_715_055)?.try_binary(&p, BinaryOp::Add)?.try_binary(&u, BinaryOp::Mul)?;
-    let p = sc(0.112_803_17)?.try_binary(&p, BinaryOp::Add)?.try_binary(&u, BinaryOp::Mul)?;
-    let p = sc(-0.376_123_43)?.try_binary(&p, BinaryOp::Add)?.try_binary(&u, BinaryOp::Mul)?;
-    let small = z.try_binary(&sc(1.128_379_1)?.try_binary(&p, BinaryOp::Add)?, BinaryOp::Mul)?;
-
-    // Tail region (1 < |z| < 4): A&S 7.1.26 rational * exp(-u)
-    let t = one.try_binary(
-        &one.try_binary(&sc(0.327_591_1)?.try_binary(&a, BinaryOp::Mul)?, BinaryOp::Add)?,
-        BinaryOp::Div,
-    )?;
-    let h = sc(1.061_405_4)?.try_binary(&t, BinaryOp::Mul)?;
-    let h = sc(-1.453_152)?.try_binary(&h, BinaryOp::Add)?.try_binary(&t, BinaryOp::Mul)?;
-    let h = sc(1.421_413_7)?.try_binary(&h, BinaryOp::Add)?.try_binary(&t, BinaryOp::Mul)?;
-    let h = sc(-0.284_496_74)?.try_binary(&h, BinaryOp::Add)?.try_binary(&t, BinaryOp::Mul)?;
-    let poly = sc(0.254_829_6)?.try_binary(&h, BinaryOp::Add)?.try_binary(&t, BinaryOp::Mul)?;
-    let exp_neg_u = u.try_neg()?.try_exp()?;
-    let mag_raw = one.try_binary(&poly.try_binary(&exp_neg_u, BinaryOp::Mul)?, BinaryOp::Sub)?;
-    let mag = Array::try_where(&a.try_compare(&four, CompareOp::Ge)?, &one, &mag_raw)?;
-    let zero = sc(0.0)?;
-    let tail = Array::try_where(&z.try_compare(&zero, CompareOp::Lt)?, &mag.try_neg()?, &mag)?;
-
-    // Use `a <= 1` -> `small` (for NaN, `a <= 1` is false, falling through to `tail` which preserves NaN).
-    Array::try_where(&a.try_compare(&one, CompareOp::Le)?, &small, &tail)
+    crate::nn::activations::erf_f32(z)
 }
 
 /// Owned `F32` exact-`erf` GELU: `(0.5 * x) * (1 + erf(x * (1 / sqrt(2))))`, returning `+0.0`
-/// for `x <= -10.0` (avoiding `-inf * 0 = NaN` at `x = -inf`, where `0.5 * x * erfc(|x|/sqrt(2))`
-/// has already vanished below `1e-22`).
+/// for `x <= -10.0`.
 pub fn gelu_erf_f32(x: &Array) -> Result<Array> {
-    if x.dtype() != Dtype::F32 {
-        return Err(Error::InvalidArgument(format!("gelu_erf_f32 expects F32, got {:?}", x.dtype())));
-    }
-    let dev = x.device();
-    let half_x = Array::scalar(0.5, dev)?.try_binary(x, BinaryOp::Mul)?;
-    let z = x.try_binary(&Array::scalar(std::f32::consts::FRAC_1_SQRT_2, dev)?, BinaryOp::Mul)?;
-    let one_plus = Array::scalar(1.0, dev)?.try_binary(&erf_f32(&z)?, BinaryOp::Add)?;
-    let raw = half_x.try_binary(&one_plus, BinaryOp::Mul)?;
-    let neg_ten = Array::scalar(-10.0, dev)?;
-    let zero = Array::scalar(0.0, dev)?;
-    Array::try_where(&x.try_compare(&neg_ten, CompareOp::Le)?, &zero, &raw)
+    crate::nn::activations::gelu_erf_f32(x)
 }
 
 /// The shared embedding L2 normalisation (`x / max(||x||_2, 1e-12)`), defined in [`crate::embed`].
@@ -106,7 +53,7 @@ pub(crate) fn alibi_bias_f32(num_heads: usize, seq_len: usize, device: Device) -
 }
 
 pub(crate) fn apply_gelu(x: &Array, kind: GeluKind) -> Result<Array> {
-    let h32 = x.try_astype(Dtype::F32)?;
+    let h32 = if x.dtype() == Dtype::F32 { x.clone() } else { x.try_astype(Dtype::F32)? };
     let act32 = match kind {
         GeluKind::Erf => gelu_erf_f32(&h32)?,
         GeluKind::Tanh => crate::gemma4::gelu_tanh_f32(&h32)?,
@@ -263,10 +210,7 @@ pub(crate) fn bidirectional_attention_with(
     exec_mode: ExecMode,
 ) -> Result<Array> {
     if bias_f32.is_none() && key_mask_f32.is_none() {
-        if exec_mode == ExecMode::Fast {
-            return Array::try_fast_flash_attention(q, k, v, scale, mask);
-        }
-        return Array::try_attention(q, k, v, scale, mask);
+        return bidirectional_attention_unbiased(q, k, v, scale, mask, exec_mode);
     }
     let dt = q.dtype();
     let dev = q.device();

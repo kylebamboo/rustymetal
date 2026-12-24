@@ -5,6 +5,7 @@
 use super::weights::{has, linear, tensor_f32};
 use super::VisionConfig;
 use crate::gguf::Gguf;
+use crate::nn::activations::{GeluVariant, apply_gelu_variant, bidirectional_attention_unbiased};
 use crate::nn::Linear;
 use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, MatmulImpl, Result};
 
@@ -19,11 +20,14 @@ struct Layer {
 
 pub(super) struct QwenVit {
     /// `[n_embd, 3 * p * p]` F32, features ordered (channel, row, column)
-    patch: [Array; 2],
+    patch0: Array,
+    /// Optional second temporal patch kernel (`v.patch_embd.weight.1`); absent for 1-kernel Conv2d (`SigLIP2` / `Qwen3.5`).
+    patch1: Option<Array>,
     patch_bias: Array,
     /// host copy of the learned `[side * side, n_embd]` position table
     pos_table: Vec<f32>,
     pos_side: usize,
+    gelu: GeluVariant,
     layers: Vec<Layer>,
     post_ln: (Array, Array),
     mm0: Linear,
@@ -46,13 +50,32 @@ impl QwenVit {
         if deepstack {
             return Err(Error::Unsupported("qwen3vl_merger deepstack layers are not supported".into()));
         }
-        if !has(g, "v.patch_embd.weight.1") {
-            return Err(Error::Format("mmproj: qwen3vl_merger needs both temporal patch kernels (v.patch_embd.weight.1)".into()));
+        let use_silu = g.get("clip.use_silu").and_then(|v| v.as_bool()) == Some(true);
+        if use_silu {
+            return Err(Error::Unsupported(
+                "mmproj: clip.use_silu=true is not supported for qwen3vl_merger".into(),
+            ));
         }
+        let use_gelu = g.get("clip.use_gelu").and_then(|v| v.as_bool());
+        let use_gelu_erf = g.get("clip.use_gelu_erf").and_then(|v| v.as_bool()) == Some(true);
+        let gelu = if use_gelu_erf {
+            GeluVariant::Erf
+        } else if use_gelu == Some(false) {
+            return Err(Error::Unsupported(
+                "mmproj: QuickGELU (clip.use_gelu=false) is not supported".into(),
+            ));
+        } else {
+            GeluVariant::Tanh
+        };
         if c.size.align != 2 * p {
             return Err(Error::Format("mmproj: qwen3vl_merger merges 2x2 patches".into()));
         }
-        let patch = [patch_w("v.patch_embd.weight")?, patch_w("v.patch_embd.weight.1")?];
+        let patch0 = patch_w("v.patch_embd.weight")?;
+        let patch1 = if has(g, "v.patch_embd.weight.1") {
+            Some(patch_w("v.patch_embd.weight.1")?)
+        } else {
+            None
+        };
         let patch_bias = tensor_f32(g, "v.patch_embd.bias")?;
         let pos = tensor_f32(g, "v.position_embd.weight")?;
         let n_pos = pos.shape().first().copied().unwrap_or(0);
@@ -80,10 +103,13 @@ impl QwenVit {
         }
         let mm0 = linear(g, "mm.0", true)?;
         let mm2 = linear(g, "mm.2", true)?;
-        if mm0.in_features() != 4 * c.n_embd || mm2.out_features() != c.projection_dim {
+        if mm0.in_features() != 4 * c.n_embd
+            || mm0.out_features() != mm2.in_features()
+            || mm2.out_features() != c.projection_dim
+        {
             return Err(Error::Format("mmproj: merger shapes do not match n_embd / projection_dim".into()));
         }
-        Ok(QwenVit { patch, patch_bias, pos_table, pos_side: side, layers, post_ln: ln("v.post_ln")?, mm0, mm2 })
+        Ok(QwenVit { patch0, patch1, patch_bias, pos_table, pos_side: side, gelu, layers, post_ln: ln("v.post_ln")?, mm0, mm2 })
     }
 
     /// `planar`: normalised `[3, h, w]` f32. Returns F32 `[(w/32) * (h/32), projection_dim]`.
@@ -114,7 +140,10 @@ impl QwenVit {
         }
         let xp = Array::from_slice(&rows, &[n, k], dev)?;
         let conv = |wt: &Array| mm.matmul(&xp, &wt.try_t()?);
-        let mut x = conv(&self.patch[0])?.try_binary(&conv(&self.patch[1])?, BinaryOp::Add)?;
+        let mut x = match &self.patch1 {
+            Some(p1) => conv(&self.patch0)?.try_binary(&conv(p1)?, BinaryOp::Add)?,
+            None => conv(&self.patch0)?,
+        };
         x = x.try_binary(&self.patch_bias, BinaryOp::Add)?;
         let pos = interp_pos(&self.pos_table, self.pos_side, c.n_embd, gw, gh);
         let mut pos_blocks = vec![0f32; n * c.n_embd];
@@ -150,18 +179,18 @@ impl QwenVit {
             let q = part(0)?.try_rope(&cos, &sin, false)?;
             let kk = part(1)?.try_rope(&cos, &sin, false)?;
             let v = part(2)?;
-            let a = Array::try_attention(&q, &kk, &v, scale, AttnMask::None)?;
+            let a = bidirectional_attention_unbiased(&q, &kk, &v, scale, AttnMask::None, exec)?;
             let a = a.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[n, c.n_embd])?;
             x = x.try_binary(&l.o.forward_with(&a, mm)?, BinaryOp::Add)?;
             let hn = x.try_layer_norm(&l.ln2.0, &l.ln2.1, c.eps)?;
             let up = l.up.forward_with(&hn, mm)?;
-            let act = crate::gemma4::gelu_tanh_f32(&up)?;
+            let act = apply_gelu_variant(&up, self.gelu)?;
             x = x.try_binary(&l.down.forward_with(&act, mm)?, BinaryOp::Add)?;
         }
         let x = x.try_layer_norm(&self.post_ln.0, &self.post_ln.1, c.eps)?;
         let merged = x.try_reshape(&[n / 4, 4 * c.n_embd])?;
         let y = self.mm0.forward_with(&merged, mm)?;
-        let y = crate::gemma4::gelu_tanh_f32(&y)?;
+        let y = apply_gelu_variant(&y, self.gelu)?;
         let y = self.mm2.forward_with(&y, mm)?;
         if y.dtype() != Dtype::F32 { y.try_astype(Dtype::F32) } else { Ok(y) }
     }

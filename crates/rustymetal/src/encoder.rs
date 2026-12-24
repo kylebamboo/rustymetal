@@ -299,6 +299,45 @@ impl EncoderModel {
         }
     }
 
+    /// Pooled multimodal embedding `[D_out]` from `tokens` with interior [`crate::embed::MediaSpan`]
+    /// rows spliced at word-embedding level (1D sequential RoPE `0..expanded_seq_len`).
+    pub fn embed_inputs_embeds(
+        &self,
+        tokens: &[u32],
+        spans: &[crate::embed::MediaSpan<'_>],
+        pooling: Option<Pooling>,
+        dim: Option<usize>,
+        normalize: Option<bool>,
+    ) -> Result<Array> {
+        let norm = normalize.unwrap_or_else(|| self.normalize_by_default());
+        match self {
+            EncoderModel::Bert(m) => m.embed_inputs_embeds(tokens, spans, pooling, dim, norm),
+            EncoderModel::Gemma(_) | EncoderModel::T5(_) => Err(Error::Unsupported(format!(
+                "multimodal embed_inputs_embeds is not supported on {} encoder models",
+                self.arch_name()
+            ))),
+        }
+    }
+
+    /// Batched multimodal sentence embeddings `[B, D_out]` over sequences with interior media spans.
+    pub fn embed_batch_inputs_embeds(
+        &self,
+        items: &[(&[u32], &[crate::embed::MediaSpan<'_>])],
+        pooling: Option<Pooling>,
+        dim: Option<usize>,
+        normalize: Option<bool>,
+    ) -> Result<Array> {
+        let norm = normalize.unwrap_or_else(|| self.normalize_by_default());
+        let pad_id = self.pad_token_id();
+        match self {
+            EncoderModel::Bert(m) => m.embed_batch_inputs_embeds(items, pad_id, pooling, dim, norm),
+            EncoderModel::Gemma(_) | EncoderModel::T5(_) => Err(Error::Unsupported(format!(
+                "multimodal embed_batch_inputs_embeds is not supported on {} encoder models",
+                self.arch_name()
+            ))),
+        }
+    }
+
     /// Cross-encoder relevance probability in `[0, 1]` for one already-encoded pair.
     /// Gemma and T5 have no classification head.
     pub fn relevance_score(&self, tokens: &[u32], token_type_ids: &[u32]) -> Result<f32> {

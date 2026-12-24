@@ -45,6 +45,8 @@ pub struct PreparedImages {
 
 /// Most images one request may carry.
 pub const MAX_IMAGES_PER_REQUEST: usize = 16;
+/// Most video frames one video input may carry (`video_frames` / `--video-frames`).
+pub const MAX_VIDEO_FRAMES: usize = 32;
 
 /// Prepare a request's images: at most [`MAX_IMAGES_PER_REQUEST`], their tokens (read from the
 /// headers, before any pixel is decoded) at most `max_tokens` together; each image is decoded and

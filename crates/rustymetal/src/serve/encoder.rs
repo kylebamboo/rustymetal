@@ -9,6 +9,8 @@
 
 use super::chat::json_quote;
 use super::embed::EmbedEncodingFormat;
+use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs, parse_encoding_format};
+use super::engine::VisionFront;
 use super::http::{DEFAULT_REQUEST_READ_TIMEOUT, HttpRequest, write_error, write_json};
 use super::ingress::{self, IngressHandler, IngressSizing, IngressSpec, Lane};
 use super::{ServeConfig, check_auth, parse_json_body};
@@ -35,7 +37,7 @@ enum EncoderWork {
 }
 
 struct EncoderJob {
-    inputs: Vec<Vec<u32>>,
+    inputs: Vec<ParsedEmbedInput>,
     pooling: Option<Pooling>,
     dimensions: Option<usize>,
     normalize: Option<bool>,
@@ -111,7 +113,20 @@ pub fn serve_encoder_with_listener(
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let limits = EncoderLimits::for_config(&cfg);
-    serve_encoder_with_limits(model, tok, cfg, listener, shutdown, limits)
+    serve_encoder_with_limits_and_vision(model, tok, cfg, None, listener, shutdown, limits)
+}
+
+/// Serve a bidirectional [`EncoderModel`] with an optional attached vision [`crate::vision::media::MediaStore`].
+pub fn serve_encoder_with_vision(
+    model: EncoderModel,
+    tok: Tokenizer,
+    cfg: ServeConfig,
+    vision_store: Option<Arc<crate::vision::media::MediaStore>>,
+    listener: TcpListener,
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    let limits = EncoderLimits::for_config(&cfg);
+    serve_encoder_with_limits_and_vision(model, tok, cfg, vision_store, listener, shutdown, limits)
 }
 
 /// [`serve_encoder_with_listener`] with explicit [`EncoderLimits`].
@@ -119,6 +134,18 @@ pub fn serve_encoder_with_limits(
     model: EncoderModel,
     tok: Tokenizer,
     cfg: ServeConfig,
+    listener: TcpListener,
+    shutdown: Arc<AtomicBool>,
+    limits: EncoderLimits,
+) -> Result<()> {
+    serve_encoder_with_limits_and_vision(model, tok, cfg, None, listener, shutdown, limits)
+}
+
+fn serve_encoder_with_limits_and_vision(
+    model: EncoderModel,
+    tok: Tokenizer,
+    cfg: ServeConfig,
+    vision_store: Option<Arc<crate::vision::media::MediaStore>>,
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
     limits: EncoderLimits,
@@ -132,6 +159,15 @@ pub fn serve_encoder_with_limits(
     if limits.http_workers == 0 || limits.max_inputs == 0 || limits.max_total_tokens == 0 {
         return Err(Error::InvalidArgument("encoder server limits must be >= 1".into()));
     }
+    let vision = match &vision_store {
+        Some(store) => {
+            let cfg = store.config().ok_or_else(|| Error::Internal("media store without a projector".into()))?;
+            let (_, pad, _) = cfg.kind.marker_parts();
+            let pad_id = tok.token_to_id(pad).ok_or_else(|| Error::Format(format!("the tokenizer has no {pad} token")))?;
+            Some(VisionFront { store: store.clone(), marker: cfg.kind.prompt_marker(), pad_id })
+        }
+        None => None,
+    };
     let addr = listener.local_addr().map_err(|e| Error::Io(format!("local_addr: {e}")))?;
     let ctx = ConnCtx {
         tok,
@@ -143,6 +179,7 @@ pub fn serve_encoder_with_limits(
         heads: model.num_heads(),
         always_unfused: model.attention_always_unfused(),
         default_pooling: cfg.default_pooling,
+        vision,
     };
     let read_timeout = cfg.request_read_timeout.unwrap_or(DEFAULT_REQUEST_READ_TIMEOUT);
     let spec = IngressSpec {
@@ -152,11 +189,12 @@ pub fn serve_encoder_with_limits(
     };
     let (job_tx, job_rx) = mpsc::channel::<EncoderWork>();
     std::thread::scope(|outer| {
+        let model_store = vision_store.clone();
         outer.spawn(move || {
             while let Ok(work) = job_rx.recv() {
                 match work {
-                    EncoderWork::Embed(job) => {
-                        let res = run_encoder_job(&model, &job, limits.attn_bytes_budget);
+                    EncoderWork::Embed(mut job) => {
+                        let res = run_encoder_job(&model, model_store.as_deref(), &mut job, limits.attn_bytes_budget);
                         let _ = job.tx.send(res);
                     }
                     EncoderWork::Rerank(job) => {
@@ -243,6 +281,7 @@ struct ConnCtx {
     heads: usize,
     always_unfused: bool,
     default_pooling: Option<Pooling>,
+    vision: Option<VisionFront>,
 }
 
 /// `F32` attention-score bytes one forward over `b` sequences padded to `t` materialises
@@ -278,25 +317,62 @@ fn micro_batches(lens: &[usize], heads: usize, always_unfused: bool, budget: usi
     out
 }
 
-fn run_encoder_job(model: &EncoderModel, job: &EncoderJob, budget: usize) -> EncoderReply {
-    let lens: Vec<usize> = job.inputs.iter().map(Vec::len).collect();
+fn run_encoder_job(
+    model: &EncoderModel,
+    vision_store: Option<&crate::vision::media::MediaStore>,
+    job: &mut EncoderJob,
+    budget: usize,
+) -> EncoderReply {
+    let lens: Vec<usize> = job.inputs.iter().map(|it| it.tokens.len()).collect();
     let mut rows = Vec::with_capacity(job.inputs.len());
+    let (pooling, dimensions, normalize) = (job.pooling, job.dimensions, job.normalize);
     for r in micro_batches(&lens, model.num_heads(), model.attention_always_unfused(), budget) {
-        rows.extend(run_encoder_batch(model, &job.inputs[r], job)?);
+        rows.extend(run_encoder_batch(model, vision_store, &mut job.inputs[r], pooling, dimensions, normalize)?);
     }
     Ok(rows)
 }
 
-fn run_encoder_batch(model: &EncoderModel, inputs: &[Vec<u32>], job: &EncoderJob) -> EncoderReply {
-    let arr = if inputs.len() == 1 {
-        model
-            .embed(&inputs[0], job.pooling, job.dimensions, job.normalize)
-            .map_err(|e| (400, e.to_string()))?
+fn run_encoder_batch(
+    model: &EncoderModel,
+    vision_store: Option<&crate::vision::media::MediaStore>,
+    inputs: &mut [ParsedEmbedInput],
+    pooling: Option<Pooling>,
+    dimensions: Option<usize>,
+    normalize: Option<bool>,
+) -> EncoderReply {
+    let any_media = inputs.iter().any(|it| !it.spans.is_empty());
+    let arr = if !any_media {
+        if inputs.len() == 1 {
+            model
+                .embed(&inputs[0].tokens, pooling, dimensions, normalize)
+                .map_err(|e| (400, e.to_string()))?
+        } else {
+            let refs: Vec<&[u32]> = inputs.iter().map(|it| it.tokens.as_slice()).collect();
+            model
+                .embed_batch(&refs, pooling, dimensions, normalize)
+                .map_err(|e| (400, e.to_string()))?
+        }
     } else {
-        let refs: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
-        model
-            .embed_batch(&refs, job.pooling, job.dimensions, job.normalize)
-            .map_err(|e| (400, e.to_string()))?
+        let store = vision_store.ok_or_else(|| (400u16, crate::vision::media::NO_PROJECTOR.to_string()))?;
+        let mut mat_all = Vec::with_capacity(inputs.len());
+        for it in inputs.iter_mut() {
+            mat_all.push(materialize_span_arrays(store, &mut it.spans).map_err(|e| (400, e.to_string()))?);
+        }
+        let span_vecs: Vec<Vec<crate::embed::MediaSpan<'_>>> = mat_all.iter().map(|m| as_media_spans(m)).collect();
+        if inputs.len() == 1 {
+            model
+                .embed_inputs_embeds(&inputs[0].tokens, &span_vecs[0], pooling, dimensions, normalize)
+                .map_err(|e| (400, e.to_string()))?
+        } else {
+            let items: Vec<(&[u32], &[crate::embed::MediaSpan<'_>])> = inputs
+                .iter()
+                .zip(&span_vecs)
+                .map(|(it, sp)| (it.tokens.as_slice(), sp.as_slice()))
+                .collect();
+            model
+                .embed_batch_inputs_embeds(&items, pooling, dimensions, normalize)
+                .map_err(|e| (400, e.to_string()))?
+        }
     };
     let vals = arr.to_vec().map_err(|e| (500, e.to_string()))?;
     if vals.iter().any(|x| !x.is_finite()) {
@@ -312,17 +388,17 @@ fn run_encoder_batch(model: &EncoderModel, inputs: &[Vec<u32>], job: &EncoderJob
 
 /// `413` for a request over the per-request bounds (input count, total tokens, or an input
 /// whose own forward exceeds the attention budget).
-fn check_request_size(inputs: &[Vec<u32>], ctx: &ConnCtx) -> std::result::Result<(), (u16, &'static str, String)> {
+fn check_request_lengths(lens: &[usize], ctx: &ConnCtx) -> std::result::Result<(), (u16, &'static str, String)> {
     let too_large = |m: String| (413u16, "request_too_large", m);
     let l = &ctx.limits;
-    if inputs.len() > l.max_inputs {
-        return Err(too_large(format!("{} inputs exceed the limit of {} per request", inputs.len(), l.max_inputs)));
+    if lens.len() > l.max_inputs {
+        return Err(too_large(format!("{} inputs exceed the limit of {} per request", lens.len(), l.max_inputs)));
     }
-    let total: usize = inputs.iter().map(Vec::len).sum();
+    let total: usize = lens.iter().copied().sum();
     if total > l.max_total_tokens {
         return Err(too_large(format!("{total} tokens exceed the limit of {} per request", l.max_total_tokens)));
     }
-    if let Some(longest) = inputs.iter().map(Vec::len).max() {
+    if let Some(&longest) = lens.iter().max() {
         let need = attention_scratch_bytes(ctx.heads, ctx.always_unfused, 1, longest, false);
         if need > l.attn_bytes_budget {
             return Err(too_large(format!(
@@ -332,6 +408,16 @@ fn check_request_size(inputs: &[Vec<u32>], ctx: &ConnCtx) -> std::result::Result
         }
     }
     Ok(())
+}
+
+fn check_request_size(inputs: &[Vec<u32>], ctx: &ConnCtx) -> std::result::Result<(), (u16, &'static str, String)> {
+    let lens: Vec<usize> = inputs.iter().map(Vec::len).collect();
+    check_request_lengths(&lens, ctx)
+}
+
+fn check_embed_request_size(inputs: &[ParsedEmbedInput], ctx: &ConnCtx) -> std::result::Result<(), (u16, &'static str, String)> {
+    let lens: Vec<usize> = inputs.iter().map(|it| it.tokens.len()).collect();
+    check_request_lengths(&lens, ctx)
 }
 
 fn handle_encoder_control(stream: &mut TcpStream, req: &HttpRequest, ctx: &ConnCtx) {
@@ -385,70 +471,6 @@ fn handle_encoder_work(stream: &mut TcpStream, req: &HttpRequest, job_tx: &mpsc:
     }
 }
 
-fn parse_inputs(
-    val: Option<&Json>,
-    tok: &Tokenizer,
-    max_seq: usize,
-    add_special: bool,
-) -> std::result::Result<Vec<Vec<u32>>, (u16, &'static str, String)> {
-    let bad = |m: String| (400u16, "invalid_request_error", m);
-    let Some(v) = val.filter(|x| !x.is_null()) else {
-        return Err(bad("missing \"input\" field".into()));
-    };
-    let vocab = tok.vocab_size().max(1);
-    let parse_ids = |arr: &[Json]| -> std::result::Result<Vec<u32>, (u16, &'static str, String)> {
-        if arr.is_empty() {
-            return Err(bad("token array must not be empty".into()));
-        }
-        let mut ids = Vec::with_capacity(arr.len());
-        for (i, item) in arr.iter().enumerate() {
-            let u = item
-                .as_u64()
-                .ok_or_else(|| bad(format!("token[{i}] must be a non-negative integer")))?;
-            let id = u32::try_from(u).map_err(|_| bad(format!("token ID {u} overflows u32")))?;
-            if (id as usize) >= vocab {
-                return Err(bad(format!("token ID {id} >= vocab_size {vocab}")));
-            }
-            ids.push(id);
-        }
-        if ids.len() > max_seq {
-            return Err((400, "context_length_exceeded", format!("input ({} tokens) exceeds max_seq ({max_seq})", ids.len())));
-        }
-        Ok(ids)
-    };
-    let encode_str = |s: &str| -> std::result::Result<Vec<u32>, (u16, &'static str, String)> {
-        let ids = tok.encode(s, add_special).map_err(|e| bad(e.to_string()))?;
-        if ids.is_empty() {
-            return Err(bad("embedding \"input\" encoded to 0 tokens".into()));
-        }
-        if ids.len() > max_seq {
-            return Err((400, "context_length_exceeded", format!("input ({} tokens) exceeds max_seq ({max_seq})", ids.len())));
-        }
-        Ok(ids)
-    };
-    match v {
-        Json::String(s) => Ok(vec![encode_str(s)?]),
-        Json::Array(items) => {
-            if items.is_empty() {
-                return Err(bad("\"input\" array must not be empty".into()));
-            }
-            if items.first().is_some_and(|x| x.as_u64().is_some()) {
-                return Ok(vec![parse_ids(items)?]);
-            }
-            let mut batch = Vec::with_capacity(items.len());
-            for (idx, item) in items.iter().enumerate() {
-                match item {
-                    Json::String(s) => batch.push(encode_str(s)?),
-                    Json::Array(sub) => batch.push(parse_ids(sub)?),
-                    _ => return Err(bad(format!("input[{idx}] must be string or token ID array"))),
-                }
-            }
-            Ok(batch)
-        }
-        _ => Err(bad("\"input\" must be a string, array of strings, or array of token IDs".into())),
-    }
-}
-
 fn handle_openai_embeddings(
     stream: &mut TcpStream,
     req: &HttpRequest,
@@ -458,22 +480,15 @@ fn handle_openai_embeddings(
     let bad = |m: String| (400u16, "invalid_request_error", m);
     let root = parse_json_body(req)?;
     let add_special = root.get("add_special").and_then(Json::as_bool).unwrap_or(true);
-    let inputs = parse_inputs(root.get("input").or_else(|| root.get("content")), &ctx.tok, ctx.max_seq, add_special)?;
-    check_request_size(&inputs, ctx)?;
-
-    let encoding_format = match root.get("encoding_format").filter(|v| !v.is_null()) {
-        None => EmbedEncodingFormat::Float,
-        Some(v) => match v.as_str() {
-            Some("float") => EmbedEncodingFormat::Float,
-            Some("base64") => EmbedEncodingFormat::Base64,
-            Some(other) => {
-                return Err(bad(format!(
-                    "unsupported \"encoding_format\" {other:?} (expected \"float\" or \"base64\")"
-                )));
-            }
-            None => return Err(bad("\"encoding_format\" must be a string".into())),
-        },
-    };
+    let inputs = parse_embed_inputs(
+        root.get("input").or_else(|| root.get("content")),
+        &ctx.tok,
+        ctx.max_seq,
+        add_special,
+        ctx.vision.as_ref(),
+    )?;
+    check_embed_request_size(&inputs, ctx)?;
+    let encoding_format = parse_encoding_format(&root)?;
     let pooling = match root.get("pooling_type").or_else(|| root.get("pooling")).filter(|v| !v.is_null()) {
         None => ctx.default_pooling,
         Some(v) => {
@@ -501,7 +516,7 @@ fn handle_openai_embeddings(
         Some(v) => Some(v.as_bool().ok_or_else(|| bad("\"normalize\" must be a boolean".into()))?),
     };
 
-    let prompt_tokens: usize = inputs.iter().map(Vec::len).sum();
+    let prompt_tokens: usize = inputs.iter().map(|it| it.tokens.len()).sum();
     let (tx, rx) = mpsc::channel();
     job_tx
         .send(EncoderWork::Embed(EncoderJob { inputs, pooling, dimensions, normalize, tx }))
@@ -536,8 +551,8 @@ fn handle_ollama_embed(
     ctx: &ConnCtx,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
-    let inputs = parse_inputs(root.get("input"), &ctx.tok, ctx.max_seq, true)?;
-    check_request_size(&inputs, ctx)?;
+    let inputs = parse_embed_inputs(root.get("input"), &ctx.tok, ctx.max_seq, true, ctx.vision.as_ref())?;
+    check_embed_request_size(&inputs, ctx)?;
     let (tx, rx) = mpsc::channel();
     job_tx
         .send(EncoderWork::Embed(EncoderJob { inputs, pooling: ctx.default_pooling, dimensions: None, normalize: None, tx }))

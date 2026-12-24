@@ -25,8 +25,12 @@ mod coordinator;
 mod ctx_shift;
 mod disk_cache;
 pub mod embed;
+pub mod embed_parse;
 pub mod encoder;
-pub use encoder::{EncoderLimits, refuse_decoder_options, serve_encoder_with_limits, serve_encoder_with_listener};
+pub use encoder::{
+    EncoderLimits, refuse_decoder_options, serve_encoder_with_limits, serve_encoder_with_listener,
+    serve_encoder_with_vision,
+};
 pub mod engine;
 pub mod http;
 pub mod ingress;
@@ -349,6 +353,7 @@ pub fn serve_with_listener_spec(
         chat_render,
     );
     sched.set_embeddings_only(cfg.embeddings_only);
+    sched.set_max_position_embeddings(model.max_position_embeddings);
     sched.set_default_embed_pooling(resolve_causal_default_pooling(cfg.default_pooling, model.pooling_type)?);
     sched.set_kv_quant(kv_cfg.quant);
     sched.set_profile(cfg.profile);

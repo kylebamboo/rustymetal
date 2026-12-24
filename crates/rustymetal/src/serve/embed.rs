@@ -4,12 +4,16 @@
 //! Specification: `docs/FP_CONTRACT_EMBED_RERANK.md`.
 
 use super::chat::json_quote;
+use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs, parse_encoding_format};
 use super::engine::SharedScheduler;
 use super::http::{HttpRequest, write_json};
 use super::parse_json_body;
-use crate::embed::{EmbedOptions, EmbedPooling, encode_f32_le_base64};
+use crate::embed::{EmbedOptions, EmbedPooling, embed_inputs_embeds, embed_tokens, encode_f32_le_base64};
 use crate::json::Json;
+use crate::nn::LlamaModel;
 use crate::tokenizer::Tokenizer;
+use crate::vision::media::NO_PROJECTOR;
+use crate::{Error, Result};
 use std::fmt::Write as _;
 use std::net::TcpStream;
 use std::sync::{Arc, mpsc};
@@ -28,9 +32,27 @@ pub type RerankReply = std::result::Result<(Vec<(usize, f32)>, usize), (u16, Str
 /// Embedding batch job queued onto the GPU owner thread.
 pub struct EmbedJob {
     pub req_id: u64,
-    pub inputs: Vec<Vec<u32>>,
+    pub inputs: Vec<ParsedEmbedInput>,
     pub opts: EmbedOptions,
     pub tx: mpsc::Sender<EmbedReply>,
+}
+
+/// Evaluate one parsed causal embedding item (text-only or multimodal vision/video) on the GPU thread.
+pub(crate) fn run_causal_embed_item(
+    model: &LlamaModel,
+    item: &mut ParsedEmbedInput,
+    opts: EmbedOptions,
+) -> Result<Vec<f32>> {
+    if item.spans.is_empty() {
+        return embed_tokens(model, &item.tokens, opts);
+    }
+    let store = model
+        .media
+        .as_deref()
+        .ok_or_else(|| Error::InvalidArgument(NO_PROJECTOR.into()))?;
+    let mats = materialize_span_arrays(store, &mut item.spans)?;
+    let spans = as_media_spans(&mats);
+    embed_inputs_embeds(model, &item.tokens, &spans, opts)
 }
 
 /// Rerank batch job queued onto the GPU owner thread.
@@ -41,97 +63,6 @@ pub struct RerankJob {
     pub instruction: Option<String>,
     pub top_n: Option<usize>,
     pub tx: mpsc::Sender<RerankReply>,
-}
-
-fn parse_token_array(arr: &[Json], vocab_limit: usize) -> std::result::Result<Vec<u32>, String> {
-    if arr.is_empty() {
-        return Err("token array input must not be empty".into());
-    }
-    let mut ids = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        let Some(u) = item.as_u64() else {
-            return Err(format!("token array element [{i}] must be a non-negative integer"));
-        };
-        let id = u32::try_from(u).map_err(|_| format!("token ID {u} overflows u32"))?;
-        if (id as usize) >= vocab_limit {
-            return Err(format!("token ID {id} out of vocabulary range 0..{vocab_limit}"));
-        }
-        ids.push(id);
-    }
-    Ok(ids)
-}
-
-fn parse_embed_inputs(
-    val: Option<&Json>,
-    tok: &Tokenizer,
-    ctx_size: usize,
-    add_special: bool,
-) -> std::result::Result<Vec<Vec<u32>>, (u16, &'static str, String)> {
-    let bad = |m: String| (400u16, "invalid_request_error", m);
-    let Some(v) = val.filter(|x| !x.is_null()) else {
-        return Err(bad("missing \"input\" field".into()));
-    };
-    let vocab = tok.vocab_size().max(1);
-    let encode_str = |s: &str| -> std::result::Result<Vec<u32>, (u16, &'static str, String)> {
-        let ids = tok.encode(s, add_special).map_err(|e| bad(e.to_string()))?;
-        if ids.is_empty() {
-            return Err(bad("embedding \"input\" string encoded to 0 tokens".into()));
-        }
-        if ids.len() > ctx_size {
-            return Err((
-                400,
-                "context_length_exceeded",
-                format!("embedding input ({} tokens) exceeds server ctx_size ({ctx_size})", ids.len()),
-            ));
-        }
-        Ok(ids)
-    };
-    match v {
-        Json::String(s) => Ok(vec![encode_str(s)?]),
-        Json::Array(items) => {
-            if items.is_empty() {
-                return Err(bad("\"input\" array must not be empty".into()));
-            }
-            if items.first().is_some_and(|x| x.as_u64().is_some()) {
-                let ids = parse_token_array(items, vocab).map_err(bad)?;
-                if ids.len() > ctx_size {
-                    return Err((
-                        400,
-                        "context_length_exceeded",
-                        format!("embedding input ({} tokens) exceeds server ctx_size ({ctx_size})", ids.len()),
-                    ));
-                }
-                return Ok(vec![ids]);
-            }
-            let mut batch = Vec::with_capacity(items.len());
-            for (idx, item) in items.iter().enumerate() {
-                match item {
-                    Json::String(s) => batch.push(encode_str(s)?),
-                    Json::Array(sub) => {
-                        let ids = parse_token_array(sub, vocab)
-                            .map_err(|e| bad(format!("input[{idx}]: {e}")))?;
-                        if ids.len() > ctx_size {
-                            return Err((
-                                400,
-                                "context_length_exceeded",
-                                format!("input[{idx}] ({} tokens) exceeds server ctx_size ({ctx_size})", ids.len()),
-                            ));
-                        }
-                        batch.push(ids);
-                    }
-                    _ => {
-                        return Err(bad(format!(
-                            "input[{idx}] must be a string or array of token IDs"
-                        )));
-                    }
-                }
-            }
-            Ok(batch)
-        }
-        _ => Err(bad(
-            "\"input\" must be a string, array of strings, or array of token IDs".into(),
-        )),
-    }
 }
 
 /// Handle `POST /v1/embeddings` and `POST /embeddings`.
@@ -145,21 +76,8 @@ pub fn handle_embeddings(
     let root = parse_json_body(req)?;
     let add_special = root.get("add_special").and_then(Json::as_bool).unwrap_or(true);
     let input_val = root.get("input").or_else(|| root.get("content"));
-    let inputs = parse_embed_inputs(input_val, tok, sched.ctx_size, add_special)?;
-
-    let encoding_format = match root.get("encoding_format").filter(|v| !v.is_null()) {
-        None => EmbedEncodingFormat::Float,
-        Some(v) => match v.as_str() {
-            Some("float") => EmbedEncodingFormat::Float,
-            Some("base64") => EmbedEncodingFormat::Base64,
-            Some(other) => {
-                return Err(bad(format!(
-                    "unsupported \"encoding_format\" {other:?} (expected \"float\" or \"base64\")"
-                )));
-            }
-            None => return Err(bad("\"encoding_format\" must be a string".into())),
-        },
-    };
+    let inputs = parse_embed_inputs(input_val, tok, sched.effective_embed_max_seq(), add_special, sched.vision())?;
+    let encoding_format = parse_encoding_format(&root)?;
 
     let pooling = match root.get("pooling_type").or_else(|| root.get("pooling")).filter(|v| !v.is_null()) {
         None => sched.default_embed_pooling(),
@@ -186,7 +104,7 @@ pub fn handle_embeddings(
         Some(v) => v.as_bool().ok_or_else(|| bad("\"normalize\" must be a boolean".into()))?,
     };
 
-    let prompt_tokens: usize = inputs.iter().map(Vec::len).sum();
+    let prompt_tokens: usize = inputs.iter().map(|it| it.tokens.len()).sum();
     let req_id = sched.alloc_req_id();
     let (tx, rx) = mpsc::channel();
     sched

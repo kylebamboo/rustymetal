@@ -99,8 +99,79 @@ impl ProjectorKind {
 /// keeps a few large images (typical ones are about 10 MiB); a much wider projector keeps fewer.
 pub const DEFAULT_MEDIA_BUDGET: usize = 256 << 20;
 
+fn is_standard_causal(model: &crate::nn::LlamaModel) -> bool {
+    model.llama4.is_none()
+        && model.inkling2.is_none()
+        && model.muse.is_none()
+        && model.deepseek2.is_none()
+        && model.glm5.is_none()
+        && model.gpt_oss.is_none()
+        && model.nemotron_h.is_none()
+        && model.nemochonk.is_none()
+}
+
+fn finalize_attach_store(
+    vm: VisionModel,
+    hidden_size: usize,
+    tok: &crate::tokenizer::Tokenizer,
+) -> Result<std::sync::Arc<media::MediaStore>> {
+    let c = &vm.config;
+    if c.projection_dim != hidden_size {
+        return Err(Error::InvalidArgument(format!(
+            "--mmproj: projector output width {} != model hidden size {}",
+            c.projection_dim, hidden_size
+        )));
+    }
+    let (beg, pad, end) = c.kind.marker_parts();
+    let mut ids = [None, None, None];
+    for (slot, t) in ids.iter_mut().zip([beg, pad, end]) {
+        if t.is_empty() {
+            continue;
+        }
+        let id = tok
+            .token_to_id(t)
+            .ok_or_else(|| Error::Format(format!("--mmproj: the tokenizer has no {t} token")))?;
+        *slot = Some(id);
+    }
+    let pad_id = ids[1].ok_or_else(|| Error::Format("--mmproj: projector has no placeholder token".into()))?;
+    if let (Some(b), Some(e)) = (ids[0], ids[2])
+        && b == e
+    {
+        return Err(Error::InvalidArgument(format!(
+            "embed: delimiter token IDs vis_start and vis_end collide ({b})"
+        )));
+    }
+    let store = media::MediaStore::with_encoder(pad_id, DEFAULT_MEDIA_BUDGET, vm)
+        .with_marker_ids(ids[0], ids[2]);
+    Ok(std::sync::Arc::new(store))
+}
+
+/// Load a vision projector for a bidirectional encoder (`EuroBert`, etc.; 1D sequential host RoPE)
+/// and verify its output width and tokenizer markers.
+pub fn load_store_for_encoder(
+    path: &Path,
+    device: Device,
+    exec: ExecMode,
+    limits: (Option<usize>, Option<usize>),
+    hidden_size: usize,
+    tok: &crate::tokenizer::Tokenizer,
+) -> Result<std::sync::Arc<media::MediaStore>> {
+    let mut vm = VisionModel::load(path, device)?;
+    vm.set_exec_mode(exec);
+    vm.set_token_limits(limits.0, limits.1)?;
+    if vm.config.kind != ProjectorKind::Qwen3Vl {
+        return Err(Error::Unsupported(format!(
+            "--mmproj: a {:?} projector is not supported on a bidirectional encoder model",
+            vm.config.kind
+        )));
+    }
+    finalize_attach_store(vm, hidden_size, tok)
+}
+
 /// Load the mmproj at `path` and give `model` image input (`model.media`): checks that the
 /// projector fits the language model (kind and width) and that the tokenizer has its tokens.
+/// 3D M-RoPE (`qwen4::mm::check_sections`) is gated strictly on `model.qwen4.is_some()`;
+/// `Qwen3`/`Llama`/`Gemma 4` hosts use 1D sequential RoPE.
 pub fn attach(
     model: &mut crate::nn::LlamaModel,
     tok: &crate::tokenizer::Tokenizer,
@@ -121,7 +192,7 @@ pub fn attach(
     vm.set_token_limits(limits.0, limits.1)?;
     let c = &vm.config;
     let fits = match c.kind {
-        ProjectorKind::Qwen3Vl => model.qwen4.is_some(),
+        ProjectorKind::Qwen3Vl => model.qwen4.is_some() || model.gemma4.is_some() || is_standard_causal(model),
         ProjectorKind::Gemma4V => model.gemma4.is_some(),
         ProjectorKind::MuseGlimmer15 => model.muse.is_some(),
         ProjectorKind::Pixtral => model.deepseek2.as_ref().is_some_and(|d| d.config.mistral4),
@@ -129,24 +200,10 @@ pub fn attach(
     if !fits {
         return Err(Error::Unsupported(format!("--mmproj: a {:?} projector does not belong to this model architecture", c.kind)));
     }
-    if c.kind == ProjectorKind::Qwen3Vl {
+    if c.kind == ProjectorKind::Qwen3Vl && model.qwen4.is_some() {
         crate::qwen4::mm::check_sections(model).map_err(|e| Error::Unsupported(format!("--mmproj: {e}")))?;
     }
-    if c.projection_dim != model.config.hidden_size {
-        return Err(Error::InvalidArgument(format!(
-            "--mmproj: projector output width {} != model hidden size {}",
-            c.projection_dim, model.config.hidden_size
-        )));
-    }
-    let (beg, pad, end) = c.kind.marker_parts();
-    let mut ids = [0u32; 3];
-    for (slot, t) in ids.iter_mut().zip([beg, pad, end]) {
-        if t.is_empty() {
-            continue;
-        }
-        *slot = tok.token_to_id(t).ok_or_else(|| Error::Format(format!("--mmproj: the tokenizer has no {t} token")))?;
-    }
-    let store = std::sync::Arc::new(media::MediaStore::with_encoder(ids[1], DEFAULT_MEDIA_BUDGET, vm));
+    let store = finalize_attach_store(vm, model.config.hidden_size, tok)?;
     model.media = Some(store.clone());
     Ok(store)
 }
@@ -244,8 +301,19 @@ fn md(g: &Gguf, key: &str) -> Option<f64> {
 fn md_usize(g: &Gguf, key: &str) -> Result<usize> {
     g.get(key)
         .and_then(|v| v.as_u64())
-        .map(|v| v as usize)
+        .and_then(|v| usize::try_from(v).ok())
         .ok_or_else(|| Error::Format(format!("mmproj: missing or non-integer {key}")))
+}
+
+fn md_opt_usize(g: &Gguf, key: &str) -> Result<Option<usize>> {
+    match g.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|x| usize::try_from(x).ok())
+            .map(Some)
+            .ok_or_else(|| Error::Format(format!("mmproj: non-integer {key}"))),
+    }
 }
 
 fn md_vec3(g: &Gguf, key: &str) -> Result<[f32; 3]> {
@@ -300,13 +368,27 @@ impl VisionModel {
         let n_layer = md_usize(g, "clip.vision.block_count")?;
         let projection_dim = md_usize(g, "clip.vision.projection_dim")?;
         let eps = md(g, "clip.vision.attention.layer_norm_epsilon").unwrap_or(1e-6) as f32;
-        if patch_size == 0 || n_head == 0 || n_embd % n_head != 0 || n_layer == 0 || n_layer > 256 || n_embd > 16384 {
+        if patch_size == 0
+            || patch_size > 128
+            || n_embd == 0
+            || n_embd > 16384
+            || n_head == 0
+            || !n_embd.is_multiple_of(n_head)
+            || n_ff == 0
+            || n_ff > 65536
+            || n_layer == 0
+            || n_layer > 256
+            || projection_dim == 0
+            || projection_dim > 16384
+            || !eps.is_finite()
+            || eps <= 0.0
+        {
             return Err(Error::Format("mmproj: inconsistent vision hyper-parameters".into()));
         }
         let (mean, std) = (md_vec3(g, "clip.vision.image_mean")?, md_vec3(g, "clip.vision.image_std")?);
-        let (n_merge, min_tok, max_tok, round_half_even) = match kind {
+        let (n_merge, min_tok, max_tok, round_half_even): (usize, usize, usize, bool) = match kind {
             ProjectorKind::Qwen3Vl => {
-                let m = g.get("clip.vision.spatial_merge_size").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                let m = md_opt_usize(g, "clip.vision.spatial_merge_size")?.unwrap_or(2);
                 if m != 2 {
                     return Err(Error::Format(format!("mmproj: spatial_merge_size {m} must be 2")));
                 }
@@ -314,11 +396,14 @@ impl VisionModel {
                 (m, 8, 46 * 46, true)
             }
             ProjectorKind::Gemma4V => {
-                let m = g.get("clip.vision.projector.scale_factor").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                let m = md_opt_usize(g, "clip.vision.projector.scale_factor")?.unwrap_or(3);
+                if m == 0 || m > 16 {
+                    return Err(Error::Format(format!("mmproj: projector.scale_factor {m} out of range 1..=16")));
+                }
                 (m, 70, 280, false)
             }
             ProjectorKind::MuseGlimmer15 => {
-                let m = g.get("clip.vision.spatial_merge_size").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                let m = md_opt_usize(g, "clip.vision.spatial_merge_size")?.unwrap_or(2);
                 if m != 2 {
                     return Err(Error::Format(format!("mmproj: spatial_merge_size {m} must be 2")));
                 }
@@ -326,10 +411,57 @@ impl VisionModel {
                 (m, 1, 32 * 32, false)
             }
             // the reference reads the merge size (default 1) and limits an image to 8..1024 merged patches
-            ProjectorKind::Pixtral => (g.get("clip.vision.spatial_merge_size").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize, 8, 1024, false),
+            ProjectorKind::Pixtral => {
+                let m = md_opt_usize(g, "clip.vision.spatial_merge_size")?.unwrap_or(1).max(1);
+                if m > 16 {
+                    return Err(Error::Format(format!("mmproj: spatial_merge_size {m} out of range 1..=16")));
+                }
+                (m, 8, 1024, false)
+            }
         };
-        let area = patch_size * patch_size * n_merge * n_merge;
-        let size = SizeRule { align: patch_size * n_merge, min_pixels: min_tok * area, max_pixels: max_tok * area, round_half_even };
+        let align = patch_size
+            .checked_mul(n_merge)
+            .ok_or_else(|| Error::Format("mmproj: patch align overflow".into()))?;
+        let area = align
+            .checked_mul(align)
+            .ok_or_else(|| Error::Format("mmproj: patch area overflow".into()))?;
+        let max_cap_pixels = crate::mmproj::MAX_MEDIA_TOKENS
+            .checked_mul(area)
+            .ok_or_else(|| Error::Format("mmproj: max pixel cap overflow".into()))?;
+        let default_min_pixels = min_tok
+            .checked_mul(area)
+            .ok_or_else(|| Error::Format("mmproj: min_pixels overflow".into()))?;
+        let default_max_pixels = max_tok
+            .checked_mul(area)
+            .ok_or_else(|| Error::Format("mmproj: max_pixels overflow".into()))?;
+        let min_pixels = match md_opt_usize(g, "clip.vision.image_min_pixels")? {
+            Some(p) => {
+                if p == 0 || p > max_cap_pixels {
+                    return Err(Error::Format(format!(
+                        "mmproj: clip.vision.image_min_pixels ({p}) outside 1..={max_cap_pixels}"
+                    )));
+                }
+                p
+            }
+            None => default_min_pixels,
+        };
+        let max_pixels = match md_opt_usize(g, "clip.vision.image_max_pixels")? {
+            Some(p) => {
+                if p == 0 || p > max_cap_pixels {
+                    return Err(Error::Format(format!(
+                        "mmproj: clip.vision.image_max_pixels ({p}) outside 1..={max_cap_pixels}"
+                    )));
+                }
+                p
+            }
+            None => default_max_pixels,
+        };
+        if min_pixels > max_pixels {
+            return Err(Error::Format(format!(
+                "mmproj: clip.vision.image_min_pixels ({min_pixels}) exceeds clip.vision.image_max_pixels ({max_pixels})"
+            )));
+        }
+        let size = SizeRule { align, min_pixels, max_pixels, round_half_even };
         let filter = match kind {
             ProjectorKind::MuseGlimmer15 => Filter::Lanczos,
             ProjectorKind::Pixtral => Filter::Bilinear,
@@ -368,19 +500,23 @@ impl VisionModel {
             .and_then(|v| v.checked_mul(c.n_merge))
             .and_then(|v| v.checked_mul(c.n_merge))
             .ok_or_else(|| Error::Format("mmproj: patch area overflow".into()))?;
-        if let Some(n) = max_tokens {
-            c.size.max_pixels = n.checked_mul(area).ok_or_else(|| Error::InvalidArgument("--image-max-tokens pixel overflow".into()))?;
+        let new_max = match max_tokens {
+            Some(n) => n.checked_mul(area).ok_or_else(|| Error::InvalidArgument("--image-max-tokens pixel overflow".into()))?,
+            None => c.size.max_pixels,
+        };
+        let new_min = match min_tokens {
+            Some(n) => n.checked_mul(area).ok_or_else(|| Error::InvalidArgument("--image-min-tokens pixel overflow".into()))?,
+            None => c.size.min_pixels,
+        };
+        if new_min > new_max {
+            let eff_min = min_tokens.unwrap_or_else(|| c.size.min_pixels.div_ceil(area));
+            let eff_max = max_tokens.unwrap_or(c.size.max_pixels / area);
+            return Err(Error::InvalidArgument(format!(
+                "--image-min-tokens ({eff_min}) exceeds --image-max-tokens ({eff_max})"
+            )));
         }
-        if let Some(n) = min_tokens {
-            c.size.min_pixels = n.checked_mul(area).ok_or_else(|| Error::InvalidArgument("--image-min-tokens pixel overflow".into()))?;
-        }
-        if c.size.min_pixels > c.size.max_pixels {
-            if min_tokens.is_some() && max_tokens.is_none() {
-                c.size.max_pixels = c.size.min_pixels;
-            } else {
-                c.size.min_pixels = c.size.max_pixels;
-            }
-        }
+        c.size.min_pixels = new_min;
+        c.size.max_pixels = new_max;
         Ok(())
     }
 

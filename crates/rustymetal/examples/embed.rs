@@ -3,13 +3,21 @@
 //! Dispatches to [`EncoderModel`] (BERT, RoBERTa / XLM-RoBERTa, `nomic-bert`, ModernBERT,
 //! Jina-BERT v2, NeoBERT, EuroBERT, EmbeddingGemma, T5 encoder) when `is_encoder_path` matches,
 //! otherwise loads a causal [`LlamaModel`] with zero KV cache and zero `lm_head` evaluation.
+//! Supports multimodal vision (`--image`) and multi-frame video (`--video-frames`, `<= 32` frames,
+//! per-frame ViT bit-identical to single-image) via repeatable `--mmproj`.
 
 use rustymetal::bert::Pooling;
-use rustymetal::embed::{EmbedOptions, EmbedPooling, embed_tokens};
+use rustymetal::embed::{
+    EmbedOptions, EmbedPooling, MediaSpan, concat_frame_embeds, embed_inputs_embeds, embed_tokens,
+    expand_vision_placeholders,
+};
 use rustymetal::encoder::{EncoderModel, is_encoder_path};
+use rustymetal::mmproj::Modality;
 use rustymetal::nn::LlamaModel;
+use rustymetal::serve::media::{MAX_IMAGES_PER_REQUEST, MAX_VIDEO_FRAMES};
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Device, Error, ExecMode, Result};
+use rustymetal::vision::media::{MediaStore, NO_PROJECTOR};
+use rustymetal::{Array, Device, Error, ExecMode, Result};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -20,10 +28,14 @@ rustymetal embed — bidirectional encoder & causal zero-KV embeddings (SafeTens
 usage:
   rustymetal embed [OPTIONS] <model-dir-or.gguf> --text <TEXT> [--text <TEXT> ...]
   rustymetal embed [OPTIONS] <model-dir-or.gguf> --batch-file <FILE>
+  rustymetal embed [OPTIONS] <model-dir-or.gguf> --mmproj <VIS.gguf> [--text <PREFIX>] --image <IMG>
+  rustymetal embed [OPTIONS] <model-dir-or.gguf> --mmproj <VIS.gguf> [--text <PREFIX>] --video-frames <F1,F2,...>
 
 options:
-  -t, --text TEXT               Input text to embed (repeatable for batched encoding)
+  -t, --text TEXT               Input text to embed (repeatable for batched encoding, or prefix for media)
   -f, --batch-file FILE         Read one input text per non-empty line from FILE
+  --image PATH                  Image file to embed (repeatable up to 16; requires vision --mmproj)
+  --video-frames PATH[,PATH..]  Ordered video frame image(s) (repeatable or comma-separated, up to 32)
   --embeddings, --embedding     Embeddings mode (default for embed; accepted for CLI parity)
   --pooling MODE                Pooling mode: auto|mean|cls|last|none (default: auto from config)
   --dimensions N                Optional Matryoshka truncation width (1..=embedding_dim)
@@ -42,6 +54,8 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let mut model_path: Option<String> = None;
     let mut texts: Vec<String> = Vec::new();
     let mut batch_file: Option<String> = None;
+    let mut images: Vec<PathBuf> = Vec::new();
+    let mut video_frames: Vec<PathBuf> = Vec::new();
     let mut pooling: Option<Pooling> = None;
     let mut dimensions: Option<usize> = None;
     let mut normalize: Option<bool> = None;
@@ -71,6 +85,21 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
                 let s = args.get(i).ok_or_else(|| Error::InvalidArgument("--batch-file needs a path".into()))?;
                 batch_file = Some(s.clone());
             }
+            "--image" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| Error::InvalidArgument("--image needs a path".into()))?;
+                images.push(PathBuf::from(s));
+            }
+            "--video-frames" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| Error::InvalidArgument("--video-frames needs one or more paths".into()))?;
+                for part in s.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        video_frames.push(PathBuf::from(trimmed));
+                    }
+                }
+            }
             "--embeddings" | "--embedding" => {}
             "--allow-mmproj-mismatch" => allow_mmproj_mismatch = true,
             "-mm" | "--mmproj" => {
@@ -81,14 +110,12 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--image-min-tokens" => {
                 i += 1;
                 let s = args.get(i).ok_or_else(|| Error::InvalidArgument("--image-min-tokens needs an integer".into()))?;
-                let n: usize = s.parse().map_err(|_| Error::InvalidArgument(format!("invalid --image-min-tokens {s:?}")))?;
-                img_min = Some(n);
+                img_min = Some(s.parse().map_err(|_| Error::InvalidArgument(format!("invalid --image-min-tokens {s:?}")))?);
             }
             "--image-max-tokens" => {
                 i += 1;
                 let s = args.get(i).ok_or_else(|| Error::InvalidArgument("--image-max-tokens needs an integer".into()))?;
-                let n: usize = s.parse().map_err(|_| Error::InvalidArgument(format!("invalid --image-max-tokens {s:?}")))?;
-                img_max = Some(n);
+                img_max = Some(s.parse().map_err(|_| Error::InvalidArgument(format!("invalid --image-max-tokens {s:?}")))?);
             }
             "--pooling" => {
                 i += 1;
@@ -100,8 +127,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--dimensions" | "--dim" => {
                 i += 1;
                 let s = args.get(i).ok_or_else(|| Error::InvalidArgument("--dimensions needs an integer".into()))?;
-                let d: usize = s.parse().map_err(|_| Error::InvalidArgument(format!("invalid --dimensions {s:?}")))?;
-                dimensions = Some(d);
+                dimensions = Some(s.parse().map_err(|_| Error::InvalidArgument(format!("invalid --dimensions {s:?}")))?);
             }
             "--normalize" => normalize = Some(true),
             "--no-normalize" => normalize = Some(false),
@@ -130,17 +156,39 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     } else if img_min.is_some() || img_max.is_some() {
         return Err(Error::InvalidArgument("--image-min-tokens / --image-max-tokens need --mmproj".into()));
     }
+    if images.len() > MAX_IMAGES_PER_REQUEST {
+        return Err(Error::InvalidArgument(format!(
+            "{} images in one request (at most {MAX_IMAGES_PER_REQUEST})",
+            images.len()
+        )));
+    }
+    if video_frames.len() > MAX_VIDEO_FRAMES {
+        return Err(Error::InvalidArgument(format!(
+            "video input has {} frames (at most {MAX_VIDEO_FRAMES})",
+            video_frames.len()
+        )));
+    }
+    if !images.is_empty() && !video_frames.is_empty() {
+        return Err(Error::InvalidArgument(
+            "pass either --image or --video-frames per embed invocation, not both".into(),
+        ));
+    }
     if let Some(bf) = batch_file {
-        let content = std::fs::read_to_string(&bf)
-            .map_err(|e| Error::Io(format!("{bf}: {e}")))?;
+        let content = std::fs::read_to_string(&bf).map_err(|e| Error::Io(format!("{bf}: {e}")))?;
         for line in content.lines() {
             if !line.is_empty() {
                 texts.push(line.to_string());
             }
         }
     }
-    if texts.is_empty() {
-        return Err(Error::InvalidArgument("provide at least one --text or --batch-file".into()));
+    let has_media = !images.is_empty() || !video_frames.is_empty();
+    if texts.is_empty() && !has_media {
+        return Err(Error::InvalidArgument(
+            "provide at least one --text, --batch-file, --image, or --video-frames".into(),
+        ));
+    }
+    if has_media && mmproj.is_empty() {
+        return Err(Error::InvalidArgument(NO_PROJECTOR.into()));
     }
 
     let path = Path::new(&path_str);
@@ -151,29 +199,61 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let (arch_label, load_ms, embed_ms, rows, dim) = if is_encoder_path(path) {
         let (mut model, tok) = EncoderModel::load_with_tokenizer(path, device)?;
         model.set_exec_mode(exec_mode);
+        let mut vision_store = None;
         if !mmproj.is_empty() {
             let meta = rustymetal::mmproj::read_model_metadata(path, model.hidden_size());
-            let _ = rustymetal::mmproj::classify_and_validate(&mmproj, &meta, allow_mmproj_mismatch)?;
+            let classified = rustymetal::mmproj::classify_and_validate(&mmproj, &meta, allow_mmproj_mismatch)?;
+            if let Some(vis) = classified.vision {
+                vision_store = Some(rustymetal::vision::load_store_for_encoder(
+                    &vis.path,
+                    model.device(),
+                    exec_mode,
+                    (img_min, img_max),
+                    model.hidden_size(),
+                    &tok,
+                )?);
+            }
         }
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let encoded = encode_texts(&tok, &texts, add_special)?;
         let t1 = Instant::now();
-        let (rows, dim) = if encoded.len() == 1 {
-            let arr = model.embed(&encoded[0], pooling, dimensions, normalize)?;
-            let shape = arr.shape().to_vec();
-            let vals = arr.to_vec()?;
-            if shape.len() == 1 {
-                (vec![vals], shape[0])
+        let (rows, dim) = if has_media {
+            let store = vision_store.as_deref().ok_or_else(|| Error::InvalidArgument(NO_PROJECTOR.into()))?;
+            let prepared = prepare_cli_media_items(store, &tok, &texts, &images, &video_frames, model.max_seq_len(), add_special)?;
+            let mut out_rows = Vec::with_capacity(prepared.len());
+            let mut out_dim = model.embedding_dim();
+            for (toks, start, end, arr) in &prepared {
+                let span = [MediaSpan { modality: Modality::Vision, start: *start, end: *end, embeds: arr }];
+                let vec_arr = model.embed_inputs_embeds(toks, &span, pooling, dimensions, normalize)?;
+                let shape = vec_arr.shape().to_vec();
+                let vals = vec_arr.to_vec()?;
+                if shape.len() == 1 {
+                    out_dim = shape[0];
+                    out_rows.push(vals);
+                } else {
+                    out_dim = shape[1];
+                    out_rows.extend(vals.chunks_exact(out_dim).map(|c| c.to_vec()));
+                }
+            }
+            (out_rows, out_dim)
+        } else {
+            let encoded = encode_texts(&tok, &texts, add_special)?;
+            if encoded.len() == 1 {
+                let arr = model.embed(&encoded[0], pooling, dimensions, normalize)?;
+                let shape = arr.shape().to_vec();
+                let vals = arr.to_vec()?;
+                if shape.len() == 1 {
+                    (vec![vals], shape[0])
+                } else {
+                    let d = shape[1];
+                    (vals.chunks_exact(d).map(|c| c.to_vec()).collect(), d)
+                }
             } else {
-                let d = shape[1];
+                let refs: Vec<&[u32]> = encoded.iter().map(Vec::as_slice).collect();
+                let arr = model.embed_batch(&refs, pooling, dimensions, normalize)?;
+                let d = arr.shape()[1];
+                let vals = arr.to_vec()?;
                 (vals.chunks_exact(d).map(|c| c.to_vec()).collect(), d)
             }
-        } else {
-            let refs: Vec<&[u32]> = encoded.iter().map(Vec::as_slice).collect();
-            let arr = model.embed_batch(&refs, pooling, dimensions, normalize)?;
-            let d = arr.shape()[1];
-            let vals = arr.to_vec()?;
-            (vals.chunks_exact(d).map(|c| c.to_vec()).collect(), d)
         };
         let embed_ms = t1.elapsed().as_secs_f64() * 1e3;
         (model.arch_name().to_string(), load_ms, embed_ms, rows, dim)
@@ -182,21 +262,33 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         model.exec_mode = exec_mode;
         if !mmproj.is_empty() {
             let meta = rustymetal::mmproj::read_model_metadata(path, model.config.hidden_size);
-            let _ = rustymetal::mmproj::classify_and_validate(&mmproj, &meta, allow_mmproj_mismatch)?;
+            let classified = rustymetal::mmproj::classify_and_validate(&mmproj, &meta, allow_mmproj_mismatch)?;
+            if let Some(vis) = classified.vision {
+                let _ = rustymetal::vision::attach(&mut model, &tok, &vis.path, exec_mode, (img_min, img_max))?;
+            }
         }
         let causal_pool = resolve_causal_pooling(pooling, model.pooling_type)?;
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let encoded = encode_texts(&tok, &texts, add_special)?;
-        let opts = EmbedOptions {
-            pooling: causal_pool,
-            dimensions,
-            normalize: normalize.unwrap_or(true),
-        };
+        let opts = EmbedOptions { pooling: causal_pool, dimensions, normalize: normalize.unwrap_or(true) };
         let t1 = Instant::now();
-        let mut rows = Vec::with_capacity(encoded.len());
-        for ids in &encoded {
-            rows.push(embed_tokens(&model, ids, opts)?);
-        }
+        let rows = if has_media {
+            let store = model.media.as_deref().ok_or_else(|| Error::InvalidArgument(NO_PROJECTOR.into()))?;
+            let max_seq = model.max_position_embeddings.unwrap_or(usize::MAX);
+            let prepared = prepare_cli_media_items(store, &tok, &texts, &images, &video_frames, max_seq, add_special)?;
+            let mut out = Vec::with_capacity(prepared.len());
+            for (toks, start, end, arr) in &prepared {
+                let span = [MediaSpan { modality: Modality::Vision, start: *start, end: *end, embeds: arr }];
+                out.push(embed_inputs_embeds(&model, toks, &span, opts)?);
+            }
+            out
+        } else {
+            let encoded = encode_texts(&tok, &texts, add_special)?;
+            let mut out = Vec::with_capacity(encoded.len());
+            for ids in &encoded {
+                out.push(embed_tokens(&model, ids, opts)?);
+            }
+            out
+        };
         let embed_ms = t1.elapsed().as_secs_f64() * 1e3;
         let dim = rows.first().map_or(model.config.hidden_size, Vec::len);
         ("causal".to_string(), load_ms, embed_ms, rows, dim)
@@ -210,11 +302,73 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+type PreparedCliMedia = (Vec<u32>, usize, usize, Array);
+
+/// Build `(expanded_tokens, span_start, span_end, projector_array)` for each `--image` or the
+/// single `--video-frames` sequence. Validates `MediaStore::plan` token budgets before decoding.
+fn prepare_cli_media_items(
+    store: &MediaStore,
+    tok: &Tokenizer,
+    texts: &[String],
+    images: &[PathBuf],
+    video_frames: &[PathBuf],
+    max_seq: usize,
+    add_special: bool,
+) -> Result<Vec<PreparedCliMedia>> {
+    let cfg = store.config().ok_or_else(|| Error::Unsupported(NO_PROJECTOR.into()))?;
+    let marker = cfg.kind.prompt_marker();
+    let (_, pad_str, _) = cfg.kind.marker_parts();
+    let groups: Vec<Vec<PathBuf>> = if !video_frames.is_empty() {
+        vec![video_frames.to_vec()]
+    } else {
+        images.iter().cloned().map(|p| vec![p]).collect()
+    };
+    if !texts.is_empty() && texts.len() != 1 && texts.len() != groups.len() {
+        return Err(Error::InvalidArgument(format!(
+            "got {} --text values for {} media inputs (pass 0, 1, or one per media item)",
+            texts.len(),
+            groups.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(groups.len());
+    for (gi, paths) in groups.iter().enumerate() {
+        let mut blobs = Vec::with_capacity(paths.len());
+        let mut planned_total = 0usize;
+        for p in paths {
+            let bytes = std::fs::read(p).map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
+            let n = store.plan(&bytes)?;
+            planned_total = planned_total
+                .checked_add(n)
+                .ok_or_else(|| Error::InvalidArgument("multimodal token count overflow".into()))?;
+            blobs.push(bytes);
+        }
+        let prefix = texts.get(gi).or_else(|| texts.first()).map(String::as_str).unwrap_or("");
+        let prompt = if prefix.contains(pad_str) {
+            prefix.to_string()
+        } else {
+            format!("{prefix}{marker}")
+        };
+        let raw = tok.encode(&prompt, add_special)?;
+        let (tokens, spans) = expand_vision_placeholders(&raw, store.marker_ids(), &[planned_total], max_seq)?;
+        let (start, end) = spans[0];
+        let mut pending = Vec::with_capacity(blobs.len());
+        for b in &blobs {
+            let (mut p, _) = store.prepare(b)?;
+            store.ensure(&mut p)?;
+            pending.push(p);
+        }
+        let mut refs = Vec::with_capacity(pending.len());
+        for p in &pending {
+            let e = p.entry.as_ref().ok_or_else(|| Error::Internal("missing MediaEntry after ensure".into()))?;
+            refs.push(&e.embeds);
+        }
+        out.push((tokens, start, end, concat_frame_embeds(&refs)?));
+    }
+    Ok(out)
+}
+
 fn load_causal(path: &Path, device: Device) -> Result<(Tokenizer, LlamaModel)> {
-    let is_gguf = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    let is_gguf = path.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
     if is_gguf {
         let g = rustymetal::gguf::Gguf::open(path, device)?;
         g.check_arch()?;
@@ -232,15 +386,11 @@ fn resolve_causal_pooling(cli: Option<Pooling>, gguf_pt: Option<u32>) -> Result<
     match cli {
         Some(Pooling::Last) => Ok(EmbedPooling::Last),
         Some(Pooling::Mean) => Ok(EmbedPooling::Mean),
-        Some(other) => Err(Error::InvalidArgument(format!(
-            "unsupported pooling {other:?} for causal model (expected \"last\" or \"mean\")"
-        ))),
+        Some(other) => Err(Error::InvalidArgument(format!("unsupported pooling {other:?} for causal model (expected \"last\" or \"mean\")"))),
         None => match gguf_pt {
             Some(1) => Ok(EmbedPooling::Mean),
             Some(3) | None => Ok(EmbedPooling::Last),
-            Some(other) => Err(Error::Unsupported(format!(
-                "causal model pooling_type = {other} is not supported (expected 1=mean or 3=last)"
-            ))),
+            Some(other) => Err(Error::Unsupported(format!("causal model pooling_type = {other} is not supported (expected 1=mean or 3=last)"))),
         },
     }
 }

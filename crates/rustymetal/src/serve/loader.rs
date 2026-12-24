@@ -462,6 +462,7 @@ pub(crate) fn build_loaded_bundle(
         chat_render,
     );
     sched.set_embeddings_only(cfg.serve.embeddings_only);
+    sched.set_max_position_embeddings(model.max_position_embeddings);
     sched.set_default_embed_pooling(super::resolve_causal_default_pooling(cfg.serve.default_pooling, model.pooling_type)?);
     sched.set_kv_quant(resolved_kv.quant);
     sched.set_profile(cfg.serve.profile);

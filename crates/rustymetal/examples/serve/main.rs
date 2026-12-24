@@ -492,7 +492,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg,
             EncoderFlags {
                 has_draft: draft_path.is_some(),
-                has_mmproj: !mmproj.is_empty(),
+                mmproj: &mmproj, image_tokens: (img_min, img_max), allow_mmproj_mismatch,
                 has_cvecs: !cvecs.is_empty(),
                 f32_residual,
                 attn,
