@@ -432,7 +432,9 @@ pub(crate) fn build_loaded_bundle(
         ));
     }
     let effective_slots = if cfg.serve.embeddings_only { 0 } else { cfg.serve.slots };
-    if effective_slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+    if effective_slots > 1
+        && model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::SingleSlotOnly
+    {
         return Err(Error::Unsupported(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));

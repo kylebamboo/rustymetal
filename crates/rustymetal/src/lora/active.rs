@@ -113,42 +113,33 @@ impl LlamaModel {
     /// so the message names the architecture. The other architectures that skip adapters in their
     /// forward refuse at the first forward or trainer (`adapter_unsupported_arch`).
     pub(crate) fn check_adapters_supported(&self) -> Result<()> {
-        if self.nemotron_h.is_some() {
-            return Err(Error::Unsupported(format!("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on {} models", self.nh_label())));
+        use crate::nn::ArchId;
+        let _arch = (&self.nemotron_h, &self.nemochonk, &self.nanbeige, &self.qwen4, &self.llama4, &self.inkling2, &self.muse, &self.gemma4, &self.deepseek2, &self.gpt_oss, &self.glm5);
+        match self.arch_id() {
+            ArchId::NemotronH | ArchId::Lfm2 => Err(Error::Unsupported(format!("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on {} models", self.nh_label()))),
+            ArchId::NemoChonk => Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on NemoChonk models".into())),
+            ArchId::MiniCpm5 => Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not supported on MiniCPM5 (gated attention) models".into())),
+            ArchId::Nanbeige => Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not supported on looped Nanbeige models (one weight set serves several logical layers)".into())),
+            ArchId::Standard | ArchId::Qwen35Hybrid | ArchId::Qwen4 | ArchId::Llama4
+            | ArchId::Inkling2 | ArchId::MuseGlimmer | ArchId::Gemma4
+            | ArchId::DeepSeek2 | ArchId::Glm5 | ArchId::GptOss => Ok(()),
         }
-        if self.nemochonk.is_some() {
-            return Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not yet supported on NemoChonk models".into()));
-        }
-        if self.config.hybrid.is_none() && self.layers.iter().any(|l| l.attn().is_some_and(|a| a.output_gate)) {
-            return Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not supported on MiniCPM5 (gated attention) models".into()));
-        }
-        if self.nanbeige.is_some() {
-            return Err(Error::Unsupported("LoRA / IA3 adapters, merging and full fine-tuning are not supported on looped Nanbeige models (one weight set serves several logical layers)".into()));
-        }
-        let _supported = (&self.qwen4, &self.llama4, &self.inkling2, &self.muse, &self.gemma4);
-        let _refused_at_forward = (&self.deepseek2, &self.gpt_oss, &self.glm5);
-        Ok(())
     }
 
     /// The architecture name when this model's forward does not apply LoRA adapters (an
     /// active adapter must be refused, not silently ignored), else `None`.
     pub fn adapter_unsupported_arch(&self) -> Option<&'static str> {
-        if self.deepseek2.is_some() {
-            Some("DeepSeek2/GLM-4.7")
-        } else if self.gpt_oss.is_some() {
-            Some("gpt-oss")
-        } else if self.glm5.is_some() {
-            Some(self.hybrid_arch_label())
-        } else if self.nemotron_h.is_some() {
-            Some(self.nh_label())
-        } else if self.nemochonk.is_some() {
-            Some("NemoChonk")
-        } else if self.nanbeige.is_some() {
-            Some("Nanbeige (looped shared layers)")
-        } else if self.config.hybrid.is_none() && self.layers.iter().any(|l| l.attn().is_some_and(|a| a.output_gate)) {
-            Some("MiniCPM5 (gated attention)")
-        } else {
-            None
+        use crate::nn::ArchId;
+        match self.arch_id() {
+            ArchId::DeepSeek2 => Some("DeepSeek2/GLM-4.7"),
+            ArchId::GptOss => Some("gpt-oss"),
+            ArchId::Glm5 => Some(self.hybrid_arch_label()),
+            ArchId::NemotronH | ArchId::Lfm2 => Some(self.nh_label()),
+            ArchId::NemoChonk => Some("NemoChonk"),
+            ArchId::Nanbeige => Some("Nanbeige (looped shared layers)"),
+            ArchId::MiniCpm5 => Some("MiniCPM5 (gated attention)"),
+            ArchId::Standard | ArchId::Qwen35Hybrid | ArchId::Qwen4 | ArchId::Llama4
+            | ArchId::Inkling2 | ArchId::MuseGlimmer | ArchId::Gemma4 => None,
         }
     }
 }

@@ -447,22 +447,14 @@ impl SpecCtx<'_> {
 pub fn check_draft_arch(target: &LlamaModel, draft: &LlamaModel, kv_cfg: KvCacheConfig) -> Result<()> {
     crate::kvcache::reject_tq4_draft_or_mtp(&kv_cfg)?;
     let unsupported = |m: String| Err(Error::Unsupported(m));
-    let recurrent = |m: &LlamaModel| {
-        m.config.hybrid.is_some()
-            || m.qwen4.is_some()
-            || m.inkling2.is_some()
-            || m.glm5.is_some()
-            || m.nemotron_h.is_some()
-            || m.nemochonk.is_some()
-    };
-    if recurrent(target) {
+    if target.arch_caps().kv.has_recurrent_state {
         return unsupported(
             "--draft-model needs an attention-only target: hybrid/recurrent models (Qwen3.5/Qwen4, \
              Inkling-2, GLM-5) cannot rewind rejected drafts (Qwen4 targets use --mtp instead)"
                 .into(),
         );
     }
-    if recurrent(draft) {
+    if draft.arch_caps().kv.has_recurrent_state {
         return unsupported("--draft-model must be an attention-only (non-recurrent) model".into());
     }
     if kv_cfg.window.is_some() {

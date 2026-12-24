@@ -80,31 +80,20 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
             "WSP weight editing is not supported on --f32-residual models".into(),
         ));
     }
-    let refused = if model.nemotron_h.is_some() {
-        Some(model.nh_label())
-    } else if model.glm5.as_ref().is_some_and(|g5| g5.config.loop_cfg.is_some()) {
-        Some("GLM-5 looped")
-    } else if model.nanbeige.is_some() {
-        Some("Nanbeige")
-    } else if model.qwen4.is_some() {
-        Some("Qwen4")
-    } else if model.muse.is_some() {
-        Some("Muse")
-    } else if model.gpt_oss.is_some() {
-        Some("gpt-oss")
-    } else if model.llama4.is_some() {
-        Some("Llama 4")
-    } else if model.nemochonk.is_some() {
-        Some("NemoChonk")
-    } else {
-        None
+    let _arch = (&model.nemotron_h, &model.glm5, &model.nanbeige, &model.qwen4, &model.muse, &model.gpt_oss, &model.llama4, &model.nemochonk, &model.inkling2, &model.deepseek2, &model.gemma4);
+    let refused = match model.arch_id() {
+        crate::nn::ArchId::NemotronH | crate::nn::ArchId::Lfm2 => Some(model.nh_label()),
+        crate::nn::ArchId::Glm5 if !model.arch_caps().surgery.supports_wsp => Some("GLM-5 looped"),
+        crate::nn::ArchId::MuseGlimmer => Some("Muse"),
+        id @ (crate::nn::ArchId::Nanbeige | crate::nn::ArchId::Qwen4 | crate::nn::ArchId::GptOss
+            | crate::nn::ArchId::Llama4 | crate::nn::ArchId::NemoChonk) => Some(id.canonical_label()),
+        crate::nn::ArchId::Standard | crate::nn::ArchId::Qwen35Hybrid | crate::nn::ArchId::MiniCpm5
+        | crate::nn::ArchId::Inkling2 | crate::nn::ArchId::Gemma4 | crate::nn::ArchId::DeepSeek2
+        | crate::nn::ArchId::Glm5 => None,
     };
     if let Some(arch) = refused {
-        return Err(Error::Unsupported(format!(
-            "WSP weight editing is not supported on {arch} models"
-        )));
+        return Err(Error::Unsupported(format!("WSP weight editing is not supported on {arch} models")));
     }
-    let _supported = (&model.inkling2, &model.deepseek2, &model.glm5);
     if super::detach::has_sigmoid_pre_input_moe(model) {
         return Err(Error::Unsupported(
             "WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input".into(),

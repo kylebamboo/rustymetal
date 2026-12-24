@@ -92,7 +92,7 @@ pub fn resolve_kv_config(
     model: &crate::nn::LlamaModel,
     cfg: KvCacheConfig,
 ) -> (KvCacheConfig, Option<String>) {
-    if model.deepseek2.is_some() || model.glm5.is_some() {
+    if model.arch_caps().kv.bypass_tq4_to_latent {
         let mode = match cfg.quant {
             Some(KvQuant::Tq4) => Some("tq4"),
             Some(KvQuant::TqK8V4) => Some("tq-k8v4"),
@@ -311,8 +311,8 @@ impl crate::nn::LlamaModel {
     /// ..Default::default() }` and `AttnImpl::Exact`, a cached forward's rows equal the
     /// cacheless [`crate::nn::LlamaModel::hidden_states`] path bit for bit.
     pub fn activation_dtype(&self) -> Dtype {
-        // Nemotron-H computes its mixers and routing in f32: its residual stream is f32 whatever the file's dtype
-        if self.f32_residual || self.nemotron_h.is_some() { Dtype::F32 } else { crate::linear::activation_dtype(self.embed.linear()) }
+        // Nemotron-H / LFM2 compute their mixers and routing in f32: residual stream is f32 whatever the file's dtype
+        if self.f32_residual || self.arch_caps().kv.forces_f32_residual { Dtype::F32 } else { crate::linear::activation_dtype(self.embed.linear()) }
     }
 }
 
@@ -357,6 +357,11 @@ impl KvCache {
                 "mla_append: sliding-window and quantized MLA latent caches are not yet supported".into(),
             ));
         }
+        if m.gpt_oss.is_some() && (config.window.is_some() || config.quant.is_some()) {
+            return Err(crate::Error::Unsupported(
+                "gpt-oss sink attention does not support --kv-window or --kv-quant cache overrides".into(),
+            ));
+        }
         if let Some(why) = m.swa_cache_unsupported(&config) {
             return Err(crate::Error::Unsupported(why));
         }
@@ -367,10 +372,8 @@ impl KvCache {
             && config.window.is_none()
             && config.quant.is_none()
             && config.store_dt(m.activation_dtype()) == Dtype::F16;
-        let mut attn_idx = m.layers.iter().enumerate().filter_map(|(i, l)| matches!(l.mixer, crate::nn::Mixer::Attention(_)).then_some(i));
-        if let Some(first) = attn_idx.next() {
-            let last = attn_idx.next_back().unwrap_or(first);
-            cache.tq4_boundary = (first, last);
+        if let Some(boundary) = m.tq4_boundary() {
+            cache.tq4_boundary = boundary;
         }
         Ok(cache)
     }

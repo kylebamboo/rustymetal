@@ -22,19 +22,10 @@ impl LlamaModel {
     /// An active LoRA adapter (shared by all slots of the call) keeps the native path; residual
     /// steering does not.
     pub fn supports_batch_decode(&self) -> bool {
-        if self.steer.is_some() {
-            return false;
-        }
-        if self.qwen4.is_some() {
-            return self.attn_impl != crate::AttnImpl::Flash;
-        }
-        if let Some(g4) = &self.gemma4 {
-            return !g4.config.has_ple_or_kv_sharing();
-        }
-        if self.deepseek2.is_some() || self.glm5.is_some() {
-            return true;
-        }
-        self.generic_gqa_batch()
+        matches!(
+            self.arch_caps().depth.native_batch_decode,
+            super::NativeBatchKind::GenericGqa | super::NativeBatchKind::Specialized
+        )
     }
 
     /// Whether the generic batched GQA forward in [`Self::forward_batch_tokens`] computes this
@@ -42,19 +33,7 @@ impl LlamaModel {
     /// forward (gpt-oss's sinks, windows and expert biases, DeepSeek2's MLA, ...). Everything
     /// else falls back to per-slot `forward()` calls.
     fn generic_gqa_batch(&self) -> bool {
-        self.steer.is_none()
-            && self.qwen4.is_none()
-            && self.gemma4.is_none()
-            && self.gpt_oss.is_none()
-            && self.llama4.is_none()
-            && self.inkling2.is_none()
-            && self.muse.is_none()
-            && self.deepseek2.is_none()
-            && self.glm5.is_none()
-            && self.nemotron_h.is_none()
-            && self.nemochonk.is_none()
-            && self.nanbeige.is_none()
-            && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)))
+        self.arch_caps().depth.native_batch_decode == super::NativeBatchKind::GenericGqa
     }
 
     /// Advance `B = tokens.len()` independent decode slots by 1 token each, sharing a single pass

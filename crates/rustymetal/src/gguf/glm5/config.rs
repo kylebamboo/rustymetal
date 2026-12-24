@@ -66,7 +66,7 @@ impl Gguf {
             }
             return Ok(kinds);
         }
-        if matches!(name, "glm_loop" | "glm_moe_dsa") {
+        if matches!(name, "glm_loop" | "glm_moe_dsa" | "deepseek2") {
             return Ok(vec![Glm5LayerKind::Dsa; num_layers]);
         }
         let interval = self.usize_key(&format!("{name}.full_attention_interval"))?.unwrap_or(4);
@@ -179,7 +179,7 @@ impl Gguf {
         let k = |s: &str| format!("{name}.{s}");
         let is_glm_loop = name == "glm_loop";
         let layer_types = self.parse_glm5_layer_types(name, num_layers)?;
-        let default_hc = if matches!(name, "glm_loop" | "glm_moe_dsa") { 1 } else { 4 };
+        let default_hc = if matches!(name, "glm_loop" | "glm_moe_dsa" | "deepseek2") { 1 } else { 4 };
         let hc_mult = self
             .usize_key(&k("hc_mult"))?
             .or(self.usize_key(&k("mhc.stream_count"))?)

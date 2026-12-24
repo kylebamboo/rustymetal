@@ -41,11 +41,11 @@ fn bits(v: &[f32]) -> Vec<u32> {
 }
 
 /// The tensors (row-major values as the model sees them) and the GGUF file.
-struct Synth {
+pub(super) struct Synth {
     t: HashMap<String, Vec<f32>>,
 }
 
-fn write_synth(path: &Path) -> Synth {
+pub(super) fn write_synth(path: &Path) -> Synth {
     let arch = "gpt-oss";
     let k = |s: &str| format!("{arch}.{s}");
     let md: Vec<(String, Value)> = vec![

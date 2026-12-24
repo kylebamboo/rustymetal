@@ -562,10 +562,8 @@ pub(super) fn step_ready_decode_batch(
         } else {
             Vec::new()
         };
-        let special = model.qwen4.is_some()
-            || model.gemma4.is_some()
-            || model.deepseek2.is_some()
-            || model.glm5.is_some();
+        let special =
+            model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::Specialized;
         let cache_ok = !special
             || (slots[idx].cache.config().window.is_none() && slots[idx].cache.config().quant.is_none());
         if !cache_ok {

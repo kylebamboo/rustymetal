@@ -4,6 +4,7 @@
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;
 
+mod arch_caps_parity;
 mod gpt_oss;
 mod llama4;
 mod minicpm5;

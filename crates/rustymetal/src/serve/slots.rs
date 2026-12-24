@@ -71,7 +71,7 @@ pub fn auto_slots(model: &LlamaModel, weight_bytes: u64, kv_per_slot: u64, mtp_d
         0
     };
     let mut a = auto_slots_from(usable_memory(physical, working_set), weight_bytes, kv_per_slot, mtp_k, model.supports_batch_decode());
-    if model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+    if model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::SingleSlotOnly {
         a.batch_cap = 1;
         a.slots = 1;
     }

@@ -102,6 +102,7 @@ pub fn attach_model_lookahead(store: &MoeOffloadStore, model: &LlamaModel) {
         }
     } else if let Some(gl) = &model.glm5 {
         n_phys = gl.layers.len();
+        loop_cfg = gl.config.loop_cfg.as_ref().map(|lp| (lp.loop_start, lp.loop_end, lp.loop_cycles));
         for (i, l) in gl.layers.iter().enumerate() {
             if let FeedForward::Moe(m) = &l.mlp { add_sparse_router(store, eps, i, m, &l.post_attn_norm.weight, &mut moe_set, &mut routers); }
         }
@@ -140,4 +141,38 @@ pub fn attach_model_lookahead(store: &MoeOffloadStore, model: &LlamaModel) {
     if routers.is_empty() { return; }
     let schedule = build_logical_schedule(n_phys, &moe_set, loop_cfg);
     let _ = store.enable_lookahead(LookaheadConfig::new(schedule, routers));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glm5::{Glm5Config, Glm5LayerKind, Glm5LoopConfig};
+
+    #[test]
+    fn glm5_lookahead_extracts_loop_cfg_and_builds_two_pass_schedule() {
+        let cfg = Glm5Config {
+            mla: crate::deepseek2::DeepSeek2Config {
+                q_lora_rank: None, kv_lora_rank: 32, qk_nope_head_dim: 16, qk_rope_head_dim: 16,
+                v_head_dim: 16, num_heads: 4, attn_scale: 0.25, rope_traditional: true,
+                mistral4: false, exact_moe_down: false,
+            },
+            layer_types: vec![Glm5LayerKind::Dsa; 6],
+            hc_mult: 1, mhc_sinkhorn_iters: 20, index_num_heads: 2, index_head_dim: 32,
+            index_rope_dim: 16, index_rope_traditional: true, index_rope_at_tail: false,
+            index_k_norm_eps: 1e-6, index_weights_scale: 1.0, index_score_scale: 1.0,
+            index_hadamard: true, index_topk: 16, index_kpool: 1,
+            index_kpool_always_select_tail: true, index_share_for_mtp_iteration: false,
+            index_share_groups: vec![None; 6], kda_num_k_heads: 4, kda_num_v_heads: 4,
+            kda_head_k_dim: 16, kda_head_v_dim: 16, kda_conv_kernel: 4, mla_nope: false,
+            loop_cfg: Some(Glm5LoopConfig {
+                loop_start: 1, loop_end: 4, loop_cycles: 2,
+                loop_swa_window: 128, loop_gate_norm_cast_bf16: true,
+            }),
+        };
+        let tup = cfg.loop_cfg.as_ref().map(|lp| (lp.loop_start, lp.loop_end, lp.loop_cycles));
+        assert_eq!(tup, Some((1, 4, 2)));
+        let moe_set: BTreeSet<u16> = (0..6u16).collect();
+        let phys: Vec<u16> = build_logical_schedule(6, &moe_set, tup).iter().map(|s| s.phys_layer).collect();
+        assert_eq!(phys, vec![0, 1, 2, 3, 1, 2, 3, 4, 5]);
+    }
 }

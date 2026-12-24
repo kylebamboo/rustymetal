@@ -430,6 +430,11 @@ impl KvCache {
         self.layers.get(layer)?.as_ref()
     }
 
+    /// First and last attention layer indices protected as Q8 when TQ4 boundary protection is active.
+    pub fn tq4_boundary(&self) -> (usize, usize) {
+        self.tq4_boundary
+    }
+
     /// Effective quantisation mode for layer `i` (applies TQ4 boundary protection `{min F, max F}` -> `Q8`).
     pub(crate) fn effective_layer_quant(&self, i: usize) -> Option<KvQuant> {
         match self.config.quant {
