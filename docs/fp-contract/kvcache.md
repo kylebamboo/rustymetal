@@ -44,16 +44,39 @@ sliding-window semantics. StreamingLLM's variant, which re-positions the cached 
 (rotating at read time, so sinks sit at positions 0..S-1 and window keys right after), is a different model
 and is **not** implemented.
 
-**Persisted GLM-5 DSA indexer keys (`kpool == 1` vs `kpool > 1`).** For `kpool > 1` (GLM-5.3),
+### Persisted GLM-5 DSA indexer keys
+
+For `kpool > 1` (the GLM-5.3 pool path),
 `qwen4_idx_k` / `Glm5MtpState::idx_k` stores raw projected `F32` keys and `qwen4_idx_pool` /
-`idx_pool` stores the compressed, normalized, rotated pool keys. For `kpool == 1` (GLM-5.4),
-`qwen4_idx_k` / `Glm5MtpState::idx_k` stores capacity-doubled `[B, cap, D]` pre-normalized,
-pre-rotated `F32` keys (stationary RoPE scaling only; `Scaling::Dynamic` refused) and `idx_pool` is
-always `None`. Positive `Glm5MtpState::rewind_kv` retains `[B, cap, D]` capacity and uses
-`meta.lens[m]` as the exclusive visibility/append boundary. Serving/disk persistence versions this
-layout in `model_fingerprint` with `;glm5_idx_k=rot_v1` whenever any GLM-5 main or MTP indexer has
-`kpool == 1` (leaving `kpool > 1` fingerprints unchanged) and fails closed on hydrated `kpool == 1`
-caches containing `idx_pool`.
+`idx_pool` stores the pool keys, normalized when configured and then rotated. For `kpool == 1`,
+`qwen4_idx_k` / `Glm5MtpState::idx_k` stores `[B, cap, D]` `F32` keys normalized when configured
+and rotated on append. The allocation target is `max(64, next_power_of_two(offset + T_q))`, and
+`idx_pool` stays empty. Positive `Glm5MtpState::rewind_kv` retains key and MLA capacity, clears
+`idx_pool`, and uses `meta.lens[m]` as the exclusive visibility and append boundary. Rewind to
+zero drops all three stores. See the [GLM-5 indexer contract](../FP_CONTRACT_GLM5.md).
+
+`model_fingerprint` adds `;glm5_idx_k=rot_v1` when any loaded GLM-5 main or MTP indexer has
+`kpool == 1`. On restore, a `kpool == 1` layer or block with an indexer refuses `idx_pool`.
+Each present MLA latent store must have shape `[B, 1, cap, kv_lora_rank + qk_rope_head_dim]`,
+with `B >= 1` and `cap >= len`. With that store present and `len > 0`, an index-producing
+main layer or an MTP block must have `idx_k`. Any present `idx_k` must be rank-3 `F32`, with
+capacity at least `len` and last dimension equal to the indexer head dimension. Its batch
+must equal the latent batch when MLA storage is present. `len` is the main cache's logical
+length or the MTP block's own length. Violations return `Error::Format`.
+[Hydration validators](../../crates/rustymetal/src/glm5/model.rs)
+
+### Shared radix KV trunk
+
+For eligible full unquantised native-`F16` uniform GQA caches, a shared prefix of at least
+128 tokens can adopt an immutable `SharedKvTrunk` backed by evaluated, head-strided K/V.
+Each slot appends to private tail planes. Rewind to a positive position at or inside the
+trunk clamps that slot's logical trunk length and clears its tail. Rewind to zero releases
+the slot's trunk reference and clears its tail. `stores()` and `planes()` lazily materialise
+the full logical K/V rows for inspection. Saving writes the logical rows in prefix-to-tail
+order. Context shift materialises those rows before rotating and replacing the cache.
+[Shared trunk implementation](../../crates/rustymetal/src/kvcache/shared_trunk.rs) · [Attention dispatch and reduction](attention.md#fast-split-k-radix-trunk-mma-radix_trunk_t1metal-t1-only)
+
+### Window-mode visible keys
 
 **Visible set and logical order (window mode).** `V(p) = {j ≤ p : j < S} ∪ {j ≤ p : p - j < W}`. A position
 that is both a sink and in the window is counted once. So:

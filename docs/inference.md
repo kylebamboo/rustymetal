@@ -60,7 +60,8 @@ Heads:
 - Qwen4 (`qwen4exp`): the single `blk.40` head ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md) §5).
 - DeepSeek-V3 / R1 / Kimi K2 (`deepseek2`), GLM-4.7 (`glm4_moe_lite`), GLM-5 (`glm_moe_dsa`): the
   `nextn_predict_layers` MLA + dense/MoE modules `blk.{L+m}.nextn.*`; `Glm5Next` (`glm5next`): DSA
-  modules with the KPool indexer. Files whose `nextn` tensors were stripped load without a head.
+  modules with the KPool indexer, including GLM-5.4 query-LoRA, partial RoPE and `index_kpool = 1`
+  support. Files whose `nextn` tensors were stripped load without a head. [GLM-5 contract](FP_CONTRACT_GLM5.md)
 
 DeepSeek-family heads:
 - Module 0 reads `eh_proj([enorm(embed(t_{i+1})); hnorm(h_i)])` with `h_i` the main model's hidden
@@ -72,8 +73,10 @@ DeepSeek-family heads:
   `len - m` verified positions of its own latent KV, carrying module `m - 1`'s last output across
   calls. Draft depth `d` below the module count runs module `d` over its pending positions; deeper
   steps chain the last module. With one module (every released checkpoint) each step chains it.
-- `index_share_for_mtp_iteration` (GLM-5): repeated runs of one module within a draft reuse that
-  module's first top-k indices; verified positions always run the module's own indexer.
+- `index_share_for_mtp_iteration` (GLM-5, default false) lets a later draft iteration reuse the
+  suffix of that module's first top-k rows when it has at least as many rows as the new query
+  span. A shorter saved result triggers fresh selection. Verified state population runs the
+  module's own indexer.
 - The MTP blocks are loaded only when MTP can run (`GgufLoadOptions::skip_mtp`: `generate` without
   `--mtp K > 0`, which it refuses with `--adapter` or `--draft-model`; `serve --mtp 0` /
   `--draft-model`). This covers Qwen4's `blk.<n>.nextn.*` head as well as the DeepSeek-family
@@ -217,8 +220,9 @@ Measured on Qwen3-Embedding-0.6B (WikiText-2, `-c 512`, 20 chunks; details and c
   stores, and Inkling2 conv stores are constant- or self-sized and untouched. Intended
   for parked caches or after rollback rather than between decode steps (shrinking to `len` triggers
   regrowth on the next appended token).
-- **Paged KV pool (`kvcache::PagedKvPool`):** a library primitive for block-table paged attention — `serve`
-  does not use it yet (slots still hold one contiguous `KvCache` each plus the radix prefix cache).
+- **Paged KV pool (`kvcache::PagedKvPool`):** a library primitive for block-table paged attention.
+  Serving uses per-slot `KvCache` instances and the radix prefix cache, which can share a native-F16
+  trunk across eligible slots with private tails. [Serving reference](SERVE_REFERENCE.md#shared-radix-kv-trunks)
   The pool allocates fixed-size physical blocks `[num_blocks, Hkv, block_size, D]` per layer
   (`KV_BLOCK_SIZE = 256`) with refcounted Copy-on-Write sharing across sequences. Each sequence is a
   `PagedSeq` (alias `SeqBlocks`) owning its blocks by RAII: `fork()` / `fork_prefix(n)` share blocks,

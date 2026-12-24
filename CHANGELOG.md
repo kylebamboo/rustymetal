@@ -7,6 +7,8 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- GLM-5.4 DSA indexer support for `glm5next` / `glm5-next`, including query-LoRA inputs, biased key LayerNorm, partial RoPE, and cached pre-rotated keys for `index_kpool = 1`. Main and MTP blocks support index sharing. [GLM-5 contract](docs/FP_CONTRACT_GLM5.md)
+- Native-F16 radix prefix reuse can share one KV trunk across serving slots with private tails. Fast grouped decode uses split-K MMA on eligible inputs, and `/metrics` reports dispatches, batched queries, estimated read savings, and resident trunk bytes. [Serving reference](docs/SERVE_REFERENCE.md#shared-radix-kv-trunks)
 - Serving profiles `code`, `desktop`, and `team` cap cooperative prefill by decode-tile slack. `--metrics` reports piggybacked prefill and verified-token stalls. [Serving profiles](docs/SERVE_REFERENCE.md#serving-profiles)
 - Multi-connection serving profile benchmarks cover coding swarms, best-of-N sampling, desktop coexistence and batch ETL, with optional llama-server comparisons. [Benchmark harness](docs/SERVE_TUNING.md#multi-connection-profile-benchmarks-scriptsbench_serve_profilespy)
 - Fast GGUF MoE prefill can keep expert rows in bucket order through activation and projection, then combine them in route-slot order. [Permuted MoE contract](docs/fp-contract/moe.md#fast-permuted-x_perm---a_perm---y_perm---inv_perm-combine-t1-only)

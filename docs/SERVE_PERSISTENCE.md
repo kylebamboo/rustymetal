@@ -53,7 +53,7 @@ GLM-5 MTP state; a reader refuses unknown tags), trailing 64-bit checksum
 `Tq4` or `TqK8V4`, in which case it stores version `2` (`state_version_for`). The reader accepts
 `1..=2`; any other version is `"KV state file version {v}, this build reads versions 1..=2"`. A file
 whose version is not the one this cache mode would write is `"KV state file version {v} does not match cache mode (expected version {expected})"`.
-Non-TQ4 fingerprints still start `v1;`, so existing disk caches keep matching. A TQ4 fingerprint starts
+Non-TQ4 fingerprints start `v1;`. A TQ4 fingerprint starts
 `v2;` and appends `;tq4_protect={0|1};tq4_schema=tq4_v1`. `--kv-quant` accepts `tq4` / `tq-k8v4`
 (Slice 3), so a serve started with either selects the version-2 file format; legacy `v1` entries and
 `tq4_protect=0` / `protect=1` entries are isolated by the fingerprint and never cross-match
@@ -66,6 +66,17 @@ size + mtime of the GGUF or of each file of a model directory, plus each startup
 its scale; the multi-model router sets it the same way per model). Any difference refuses the
 restore (400, naming the differing fields). Files written before the steering digest was added
 no longer match (cache misses).
+
+When a loaded GLM-5 main or MTP DSA indexer uses `kpool == 1`, the fingerprint includes
+`;glm5_idx_k=rot_v1`. Slot saves with an older fingerprint are refused, and disk entries with
+that fingerprint miss the lookup. With a matching fingerprint, hydration still checks legacy
+`idx_pool`, required key stores, and the key and latent shapes.
+[GLM-5 cache validation](fp-contract/kvcache.md#persisted-glm-5-dsa-indexer-keys)
+
+For a shared radix trunk, slot saves write the logical trunk and tail rows in token order.
+Disk prompt-cache promotion attaches the receiving scheduler's owner ID before publishing
+the prefix to the RAM radix cache. Eligible slots can share that prefix on reuse.
+[Shared radix KV trunk](fp-contract/kvcache.md#shared-radix-kv-trunk)
 
 When a WSP overlay replays at least one operation, its digest is included as
 `wsp=<64-hex>` in the fingerprint and in the model identity. The digest includes the effective
