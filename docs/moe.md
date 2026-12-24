@@ -261,7 +261,7 @@ attention and its dense MLP, so `experts` and `shared-expert` targets are refuse
 GLM-4.7-Flash), GLM-5, `gpt-oss`, Nemotron-H, LFM2, Nanbeige (looped shared layers) and MiniCPM5 (gated attention) refuse adapters altogether (`LlamaModel::adapter_unsupported_arch`).
 Expert base weights (dense, MLX 4/8-bit, or GGUF), the router (`mlp.gate`), and the scalar
 `shared_expert_gate` stay frozen during LoRA training; training (including dropout, batching, gradient accumulation, and
-`modules_to_save` norms) is bit-identical on GPU and CPU (`tests/moe_lora/`, `tests/lora_merge.rs`).
+`modules_to_save` norms) is bit-identical on GPU and CPU (`tests/moe_suite/lora/`, `tests/lora_extra/merge/`).
 
 Not supported yet: router training (with load-balancing loss) and full-parameter MoE fine-tuning via
 `FullTrainer`, which refuses any MoE layer (use LoRA + `lora_merge` on dense MoE instead).

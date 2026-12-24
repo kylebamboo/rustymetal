@@ -62,7 +62,7 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   bf16 latent, which needs Apple9+; nothing is narrowed, so values outside the half range stay finite), scores and the output accumulate in float,
   scores are summed across simdgroups in a fixed order and keys are consumed in 32-key blocks, so its bits differ
   from the scalar split-K kernel and from Exact (deterministic: fixed order, no atomics). Tolerance tests against the
-  Exact tier: `tests/mla_decode_splitk.rs`. It needs a f16 / bf16 latent, `dk` and `dv` multiples of 64 with `dk <= 576`, a latent element offset `kv_off % 8 == 0`, and at least 4096 visible keys (the default of `MIN_KEYS`), so a decode changes
+  Exact tier: `tests/attention_fast/mla_decode_splitk.rs`. It needs a f16 / bf16 latent, `dk` and `dv` multiples of 64 with `dk <= 576`, a latent element offset `kv_off % 8 == 0`, and at least 4096 visible keys (the default of `MIN_KEYS`), so a decode changes
   kernel (and last bits) when the visible keys reach 4096. Fast MLA queries with `2 <= tq < 16` use `t1_attn_mla_splitk`.
   Starting at `tq == 16`, the Q-tiled MLA prefill path takes precedence when `dk <= 576` and the GPU supports
   `simdgroup_f16_f32`. A verify row can differ in the last bits from the same token decoded alone.
@@ -102,7 +102,9 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   [fp-contract/quant.md](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill).
 - **Fast MoE `mm16` / fused `mm16_act` & permuted combine prefill (`moe_mm16_t1.metal`, `moe_perm_t1.metal`):** Bucketed T1 GGUF MoE prefill
   (`use_fast_bucketed_moe` decode carve-out `rows >= 32 && (rows > 48 || rows * 4 >= E)`) stages activations
-  and GGUF weights in `half` and accumulates `f32` across ascending `BK=32` slices. The fused kernel
+  and GGUF weights in `half` and accumulates `f32` across ascending `BK=32` slices. The standalone
+  GGUF tiled path uses `mm16` through `E * 32` rows, `mm32` through `E * 256` rows, and `mm64`
+  above that. The bucketed QMV path takes precedence through `E * 4` rows when `K % 32 == 0`. The fused kernel
   activates the unrounded `f32` gate sum and multiplies it by the unrounded `f32` up sum before one
   vec4/scalar store. The standalone kernel keeps the `len < 4`
   register-dot path. For layer-level `SparseMoe` and `Gemma4MoeBranch` prefill (`M >= 16`, `rows > E * 4`,
@@ -196,7 +198,7 @@ and a canonical NaN (`reference::dtype::Dtype::{load, store}` ↔ `dtype.metal`)
 - Casts are load then store: exact widening, RNE narrowing, no arithmetic (so no DAZ). Raw subnormal
   bits survive f32↔bf16, as on the CPU.
 - Binary ops require equal dtypes. There is no implicit promotion; use `astype`.
-- Evidence: `rustymetal/tests/dtypes.rs`. It tests every f16 and bf16 value for widen, round-trip,
+- Evidence: `rustymetal/tests/quant_layouts/dtypes.rs`. It tests every f16 and bf16 value for widen, round-trip,
   cross-casts and `exp`, plus tie-point and random f32→f16/bf16 narrowing, broadcast `+ - * /` over
   random bit patterns, and `sum`, all on both streams against an oracle built from `reference::fp`.
 
@@ -261,7 +263,8 @@ MLX-compatible 4/8-bit affine group quantisation, `dequantize`, and host `quanti
 Block layouts, `f32` dequantisation formulas, aligned plane repacking, and `llama.cpp` agreement bounds across `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`..`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `Q1_0`, `Q2_0` and `PTQ1_0`: [fp-contract/quant.md](fp-contract/quant.md). Opt-in `--f32-residual` keeps float GGUF projections in their file dtype and runs an F32 residual (`try_matmul_f32` / `try_gather_matmul_f32`, no intermediate rounding back to the weight dtype): [FP_CONTRACT_GGUF_F32_RESIDUAL.md](FP_CONTRACT_GGUF_F32_RESIDUAL.md).
 
 The [T1 GGUF tile contract](fp-contract/quant.md#t1-gguf-tile-staging) pins half-operand staging
-for dense and MoE matmul, including the Q5_K rounding order and FP4 zero codes.
+for dense and MoE matmul, including the Q5_K rounding order and MXFP4's lookup and single f32
+scale multiply, with signed half zero for exponent bytes below two.
 
 ### GGUF quantisation (encoder: `reference::gguf_quant`)
 

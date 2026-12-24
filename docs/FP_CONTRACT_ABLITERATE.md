@@ -452,7 +452,7 @@ Tests: `gpt_oss_taps_and_steering_match_its_forward` (taps == forward bit for bi
 cached / chunked; steering GPU == CPU, `alpha == 0` no-op, steered tap == `add_direction` of the
 unsteered tap), `deepseek2_steering_runs_and_taps_are_refused`,
 `glm5_taps_and_abliteration_edits_are_refused`, and the Llama 4 routing probe checked bit for bit
-against an independent `post_attn_norm(x + o(v))` on one-token prompts (`tests/llama4.rs`).
+against an independent `post_attn_norm(x + o(v))` on one-token prompts (`tests/models_misc/llama4.rs`).
 
 Encoders (`BertModel`, `EncoderModel`) have no `steer` field or residual taps; steering and
 abliteration do not apply to them.

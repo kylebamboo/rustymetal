@@ -155,8 +155,8 @@ The checkpoint persists the adapter, optimizer, and training-loop state bit-exac
     `collinearity_floor` difference, legacy v1 missing-key pristine vs patched, `(true, None)`
     failed rollback & stacked session/replay on save and resume), tamper tests (delete key, set
     `null`, inject hex, substitute hex -> `checkpoint_id mismatch`), and malformed JSON values.
-- `crates/rustymetal/tests/cli_refusals/` (`lora_resume.rs`): pre-load CLI flag refusals +
+- `crates/rustymetal/tests/cli_suite/` (`lora_resume.rs`): pre-load CLI flag refusals +
   end-to-end `lora-train` `2x2` vs `1x4` CLI parity, `--wsp-patch` split/resume/refusal/warm-start
   lifecycle, and sidecar lifecycle.
-- `crates/capi/tests/c_and_python_sampling_lora.rs` (T7): C11 `rx_model_lora_load == RX_OK` on an
+- `crates/capi/tests/abi/sampling_lora.rs` (T7): C11 `rx_model_lora_load == RX_OK` on an
   adapter directory containing `optimizer_state.safetensors` and `trainer_state.json`.

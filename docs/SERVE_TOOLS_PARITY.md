@@ -3,7 +3,7 @@
 `crates/rustymetal/tests/fixtures/tool_parity.json` records what llama.cpp (commit `3a4d304`, the
 tree closest to llama-server 1.2.0) does with a set of generated token sequences, on each model's
 real vocabulary: after which token its grammar first constrains the output, which token the
-grammar rejects, and the message its chat parser returns. `crates/rustymetal/tests/tool_parity.rs`
+grammar rejects, and the message its chat parser returns. `crates/rustymetal/tests/tools_and_templates/tool_parity.rs`
 replays the same tokens through rustymetal ([SERVE_TOOLS.md § Call opening](SERVE_TOOLS.md#call-opening)).
 `make check` needs no C++: the steps below only matter to regenerate the fixtures, for example
 after a llama.cpp update or to add a format.

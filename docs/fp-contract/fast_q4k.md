@@ -54,7 +54,7 @@ $$M_g = |d| \cdot (|sc_0| \cdot |\text{dot\_lo}_g| + |sc_1| \cdot |\text{dot\_hi
 Against T2 Exact (`try_gguf_matmul` / `try_gather_gguf_matmul`) in `f32` (depth-4 16-element pairwise tree):
 $$|\Delta_{\text{row}}| \le 8 \cdot 2^{-23} \cdot \sum_{g} M_g$$
 
-Ordinary inputs are tested at `2e-5 * scale` (F32), `2e-3 * scale` (F16), and `1.6e-2 * scale` (BF16) by `t1_interleaved_decode_kernels_match_t2_exact_on_every_schedule` (`crates/rustymetal/tests/fast_t1_gguf.rs`). The qmv rows of the massive-activation test (`K = 2048`) and the DC-offset qmv rows (`K = 1024`) assert `|Δ_row| <= 8 * 2^-23 * Σ M_g` in that file; the MoE DC-offset qmv rows assert the same bound in `tests/fast_t1_moe_q4k.rs`. The fused-act half of the massive-activation test uses a propagated bound, not that bare assert.
+Ordinary inputs are tested at `2e-5 * scale` (F32), `2e-3 * scale` (F16), and `1.6e-2 * scale` (BF16) by `t1_interleaved_decode_kernels_match_t2_exact_on_every_schedule` (`crates/rustymetal/tests/fast_t1_gguf/gguf_core.rs`). The qmv rows of the massive-activation test (`K = 2048`) and the DC-offset qmv rows (`K = 1024`) assert `|Δ_row| <= 8 * 2^-23 * Σ M_g` in that file; the MoE DC-offset qmv rows assert the same bound in `tests/fast_t1_profiled/moe_q4k.rs`. The fused-act half of the massive-activation test uses a propagated bound, not that bare assert.
 
 ## Determinism, Invariance, and Safety Guards
 

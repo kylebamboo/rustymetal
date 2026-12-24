@@ -4,7 +4,7 @@ One process serves several models on one port. A single GPU coordinator thread s
 model; each model keeps its own slots, KV caches, queue and chat template. Code:
 `crates/rustymetal/src/serve/{router,router_serve,coordinator,loader,config}.rs`,
 `serve/router/handle.rs`. Tests: `crates/rustymetal/tests/serve_router/`,
-`crates/rustymetal/tests/serve_router_config.rs`. The single-model server is described in
+`crates/rustymetal/tests/serve_router/router_config.rs`. The single-model server is described in
 [SERVE_REFERENCE.md](SERVE_REFERENCE.md).
 
 ## Starting the router

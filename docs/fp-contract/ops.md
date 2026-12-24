@@ -13,7 +13,7 @@ separate primitive (contraction is off):
 - **RMSNorm:** r = rsqrt(tree-sum(x_i * x_i) / n + eps); y_i = (x_i * r) * w_i.
 - **LayerNorm (two-pass):** mu = tree-sum(x) / n; var = tree-sum((x_i - mu)^2) / n;
   y_i = ((x_i - mu) * rsqrt(var + eps)) * w_i + b_i.
-- Evidence: `rustymetal/tests/norms.rs`, which runs every op in f32, f16 and bf16 over row lengths around the
+- Evidence: `rustymetal/tests/quant_layouts/norms.rs`, which runs every op in f32, f16 and bf16 over row lengths around the
   256/32 tree boundaries, with NaN, ±0, subnormals, ±inf and ties. A mutation check (reordering one
   multiply in GPU RMSNorm) makes the GPU and CPU streams differ, so the test does detect order changes.
 
@@ -34,7 +34,7 @@ separate primitive (contraction is off):
   Opt-in `MatmulImpl::SplitK` (`--matmul split-k`) dispatches `Prim::SegMatmul` and `Prim::GatherSegMatmul`
   (pinned `QSEG = 256` segments: [FP_CONTRACT_DENSE_SPLIT_K.md](../FP_CONTRACT_DENSE_SPLIT_K.md)). The
   quantised matmul family keeps its own pinned segmentation.
-- Evidence: `tests/matmul.rs` and `tests/matvec.rs` (tile edges, M = 1..5, every dtype and weight
+- Evidence: `tests/matmul.rs` and `tests/quant_layouts/matvec.rs` (tile edges, M = 1..5, every dtype and weight
   layout, batches, K = 0, cancellation, NaN/inf/subnormals, order-sensitive inputs, fused epilogues;
   matvec rows == tiled rows). Mutants caught: k reversed in a tile; for matvec also k reversed in a
   16-byte block, neighbouring columns swapped, a -0 or 2^-20 start, K split in two partials, each

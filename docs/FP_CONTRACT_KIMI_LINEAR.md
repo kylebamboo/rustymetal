@@ -65,7 +65,7 @@ also serves Kimi K2.
 layout, with the up-projection both split and fused) against a float64 PyTorch reference of the Hugging
 Face slow path: the residual stream after every block and the logits agree within 1e-4, GPU == CPU bit for
 bit, a cached prefill equals token-by-token decode. `contract.rs` pins the fail-closed loading rules,
-`template.rs` the chat template, `tokenizer.rs` (ignored, `RUSTYMETAL_KIMI_VOCAB`) the GGUF `kimi-k2` pre-tokenizer against llama.cpp's ids. `tests/tool_formats/` covers the tool family.
+`template.rs` the chat template, `tokenizer.rs` (ignored, `RUSTYMETAL_KIMI_VOCAB`) the GGUF `kimi-k2` pre-tokenizer against llama.cpp's ids. `tests/tools_and_templates/` covers the tool family.
 
 ## 4. Not supported
 

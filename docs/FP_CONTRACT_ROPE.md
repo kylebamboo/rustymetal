@@ -152,7 +152,7 @@ inverse frequencies themselves:
   converter's f32 factors, not HF's f64 llama3 formula. The smoothed-band inverse frequencies
   therefore differ from a safetensors load by up to ~5e-7 relative. Logits match a safetensors load
   bit for bit only when that load is given the same divisors
-  (`tests/hf_to_gguf.rs::llama31_gguf_loads_with_rope_freqs`).
+  (`tests/hf_convert/hf_to_gguf.rs::llama31_gguf_loads_with_rope_freqs`).
 - **Separate bases.** `gemma4` and `muse-glimmer` read `rope.freq_base_swa` for their SWA layers.
 - **GGUF YaRN metadata (`{arch}.rope.scaling.*`).** A GGUF file with `rope.scaling.type = "yarn"` loads its
   scaling for `llama`, `deepseek2`, `glm5next`, `gpt-oss` and `qwen3` only; every other architecture keeps the
@@ -194,21 +194,21 @@ inverse frequencies themselves:
 
 - `rustymetal/tests/rope.rs`: rotation GPU == CPU == `reference::rope::rotate` in f32/f16/bf16, both layouts,
   partial rotary, position offsets.
-- `rustymetal/tests/fusion_rope.rs`: fused == unfused == CPU for q/k-norm + RoPE (both norm styles, both pair
+- `rustymetal/tests/fast_t1_profiled/fusion_rope.rs`: fused == unfused == CPU for q/k-norm + RoPE (both norm styles, both pair
   layouts, rotary dims 2, d/4, d/2, d, odd head counts, GQA, NaN/inf/subnormal/±0/huge/tiny activations,
   weights and tables), RoPE in headless regions (input computed in the region or read from an external, T > 1,
   batch dims), the refusals (norm row not a multiple of the rope row; prefill), and decoder graphs in which the
   fused kernels appear exactly where the pattern is. Mutants: MATMUL_TUNING.md "q/k-norm + RoPE and SwiGLU".
-- `rustymetal/tests/rope_scaling.rs`: for every scheme (with real and non-dyadic parameters, so that every
+- `rustymetal/tests/attention_fast/rope_scaling.rs`: for every scheme (with real and non-dyadic parameters, so that every
   reordering inside a formula shows), the f64 `inv_j` bits and the uploaded GPU and CPU tables == an
   independent re-derivation of the formulas above, bit for bit; the rotation with scaled tables GPU == CPU at
   positions 0, 1M and 1.6M − 4; tables past the range are an error (up to `u32::MAX`). Mutations caught:
   reassociating the yarn blend, the llama3 smoothing and the dynamic exponent, dropping the `lo == hi` guard,
   rounding the attention factor to f32 before the product. Config resolution and rotary dims: every bad input
-  is an error. `rustymetal/tests/model.rs` `scaled_rope_models`: each scheme in a model, GPU == CPU, and chunked
+  is an error. `rustymetal/tests/memory_budgets/model.rs` `scaled_rope_models`: each scheme in a model, GPU == CPU, and chunked
   prefill == one call (caught when a chunk reads its own L for dynamic NTK).
   `yarn-bonsai` is the Ternary-Bonsai-1.7B-Q2_0_g64 shape (factor 4, L0 8192, beta 32/1).
-- `rustymetal/tests/qwen3_yarn_model.rs`: a synthetic `qwen3` GGUF with `rope.scaling.type = "yarn"` (factor 4,
+- `rustymetal/tests/models_misc/qwen3_yarn_model.rs`: a synthetic `qwen3` GGUF with `rope.scaling.type = "yarn"` (factor 4,
   `original_context_length` 8192, no beta keys, `rope.freq_base` 1e6, q/k-norm) resolves to `Scaling::Yarn`
   with `attention_factor == yarn_mscale(4.0, 1.0)` and runs 0-ULP GPU == CPU prefill and decode past
   L0 = 8192, with `ExecMode::Fast` parity. `rustymetal/tests/gguf/models.rs` asserts the resolved

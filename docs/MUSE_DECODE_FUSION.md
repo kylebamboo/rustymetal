@@ -70,14 +70,14 @@ prefill chunks while leaving global `FAST_NORM_PAIR_MAX_ROWS = 16` untouched for
 All four run in single-slot and batched Gemma 4 forward (`gemma4.rs`, `gemma4/batch_decode.rs`), and are bypassed under
 `ExecMode::Exact`, row/size caps, `force_no_fast_fusion`, or eps mismatches. Dispatch lock and `0-ULP` bit-identity of
 the fused combine+post-FFN dispatch against the two-dispatch Fast pair (`try_fast_moe_combine_rms_norm` then
-`try_fast_gemma4_post_ffn_norms`) are pinned by `crates/rustymetal/tests/gemma4_fast_norms.rs`, together with
+`try_fast_gemma4_post_ffn_norms`) are pinned by `crates/rustymetal/tests/gemma4_fast/fast_norms.rs`, together with
 parity versus the unfused T2 Exact chain: `BF16`/`F16` at most 3 ULP, or 6 ULP when `has_ds` folds
 `down_exps_scale`; `F32` at most 16 ULP, or 32 ULP when `has_ds` (`F32` with `f32` weights is skipped).
 Rows are 1, 16, and 512. At 512 rows only the corners `(has_ds, has_scale, has_next) = (true, true, true)` and
 `(false, false, false)` run; the other corners run at 1 and 16 rows. A 17-row `FastNormAddNorm` /
 `FastAddRmsNorm` does not fuse. Massive-activation non-cancellation, `e >= E` NaN propagation and silent
 fallbacks above 4096 rows, `top_k > 16`, `D > 4096`, CPU, or `force_no_fast_fusion` are also pinned there and in
-`crates/rustymetal/tests/gemma4_fast_decode.rs` and `crates/rustymetal/tests/gemma4_fast_decode_s2.rs`.
+`crates/rustymetal/tests/gemma4_fast/s1_decode.rs` and `crates/rustymetal/tests/gemma4_fast/s2_decode.rs`.
 
 ## Attention gate fold
 
@@ -104,6 +104,6 @@ The Gemma 4 fused norms check the same 1024-thread-group capability (`fast_fusio
 `t1_moe_combine_rms_norm_f32_f32`, `t1_gemma4_post_attn_norms_f32_f32`, and
 `t1_gemma4_post_ffn_norms_f32_f32` (`FastGemma4PostFfnNorms`)). A
 device or call without them gets the separate ops from the same builders (`Array::try_fast_norm_add_norm`,
-`Array::try_fast_flash_decode_gated`), so a forward never fails at encode time; `tests/fast_fusion_caps.rs` simulates
+`Array::try_fast_flash_decode_gated`), so a forward never fails at encode time; `tests/fast_t1_profiled/fast_fusion_caps.rs` simulates
 a device without the capabilities (`force_no_fast_fusion`) and checks that the norms and the gate are still applied.
 

@@ -414,7 +414,7 @@ run in parallel): a threadgroup owns 32 columns; 256 producer threads stage 256-
 each weight column (coalesced 16-byte reads of W stored [N, K], read as W.T in place) and x into
 a double-buffered threadgroup tile, while 32 consumer lanes run one column's chain each
 (`matvec1`, M = 1; `matvec4`, M = 2..4). It is also a fusion head (`HeadKind::Matvec1/4`).
-Bits: logits hashes unchanged (9B, 0.8B, 4B 4-bit), `tests/matvec.rs` (matvec == tiled == CPU),
+Bits: logits hashes unchanged (9B, 0.8B, 4B 4-bit), `tests/quant_layouts/matvec.rs` (matvec == tiled == CPU),
 5 kernel mutants caught (FP_CONTRACT.md, "Matmul").
 
 | bf16, M = 1, us (min) | 12352x4096 | 24576x4096 | 4096x12288 | 4096x4096 | 1024x4096 | 248320x4096 |

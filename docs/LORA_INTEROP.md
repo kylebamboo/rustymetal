@@ -331,7 +331,7 @@ the adapter logits to differ from the base logits by more than `1e3 × LOGIT_TOL
 
 ## Test
 
-`crates/rustymetal/tests/peft_interop.rs` runs seven checks on every `make check`:
+`crates/rustymetal/tests/lora_extra/peft_interop.rs` runs seven checks on every `make check`:
 
 - `base_model_matches_pytorch`: loads `base/` with `LlamaModel::load`, checks `GPU == CPU` bit for
   bit, and verifies the gap to PyTorch is within `LOGIT_TOL`.

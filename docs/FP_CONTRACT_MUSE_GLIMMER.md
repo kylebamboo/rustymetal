@@ -145,7 +145,7 @@ After layer $L - 1$:
 
 ## 4. Test & Mutation Obligations
 
-`crates/rustymetal/tests/muse_glimmer.rs` enforces:
+`crates/rustymetal/tests/models_misc/muse_glimmer.rs` enforces:
 1. **0-ULP `Device::Gpu == Device::Cpu == reference`** forward logits parity across mixed SWA +
    global NoPE blocks (both `F32`/quantised `Q8_0` and `BF16` + `--f32-residual`).
 2. **0-ULP invariance** across uncached `hidden_states`, one-shot cached prefill (`F32` KV store),
@@ -187,7 +187,7 @@ GGUF, 12 chunks of 512 tokens of this repository's docs (3 060 scored tokens, Fa
 6.1885, mean KLD `1e-6` (maximum `6e-5`), same top-1 on 100 % of positions. Tokenisation of 12 strings (control
 tokens as text and parsed) equals `llama-tokenize`'s ids; the chat template renders byte for byte like
 Python jinja2 and like llama-server's `/apply-template`
-(`tests/muse15_template.rs` runs a synthetic template written for this repository, with the real one's control
+(`tests/tools_and_templates/muse15_template.rs` runs a synthetic template written for this repository, with the real one's control
 tokens, channels, tool sections and Jinja features and placeholder prose, against jinja2 goldens made by
 `scripts/gen_template_fixtures.py synthetic`; no vendor template text is committed. To check the real template on a
 machine that has the model, run `python3 scripts/gen_template_fixtures.py local` (jinja2 3.1.6) and

@@ -243,7 +243,7 @@ platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_
 
 ## 7. Verification & Test Suite
 
-Locked by `crates/rustymetal/tests/wsp_probes/` and `crates/rustymetal/tests/wsp_loop_detect.rs`:
+Locked by `crates/rustymetal/tests/wsp_session_and_probes/probes/` and `crates/rustymetal/tests/wsp_core/loop_detect.rs`:
 - 0-ULP GPU == CPU (`to_bits()`) across F32/F16/BF16 on Dense, `FeedForward::Moe`, synthetic hybrid
   `Mixer::Linear`+`Attention` (`output_gate = true`), and synthetic Gemma 4 (Dense + Parallel MoE,
   SWA + global, `head_dim = 256/512`, `k_eq_v`, `down_exps_scale` / `layer_output_scale`).
@@ -701,7 +701,7 @@ JSON integers; `applied[]` is a summary and is not the replay source.
 
 Every WSP-enabled architecture and upcoming unlock MUST satisfy these six invariants (verified by
 finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) / ε⟩` in
-`crates/rustymetal/tests/wsp_chain_rule.rs`):
+`crates/rustymetal/tests/wsp_core/chain_rule.rs`):
 
 1. **Exact Pre-Projection Activation Tap:** `locate_*` taps the exact vector `a_t` right-multiplying
    `W` (post-activations, clamps/offsets, pre-`o_proj` `output_gate` `o ⊙ σ(gate)`, gated norms, and

@@ -43,7 +43,7 @@ refused with a message naming Nanbeige:
 
 ## 3. Tests
 
-`tests/nanbeige.rs`: a tiny random model (32 hidden, 4 heads, 2 KV heads, head size 16, 3 blocks, 2 loops;
+`tests/models_misc/nanbeige.rs`: a tiny random model (32 hidden, 4 heads, 2 KV heads, head size 16, 3 blocks, 2 loops;
 `scripts/gen_nanbeige_fixture.py` writes the weights in the Hugging Face layout, a float64 PyTorch reference of
 the modeling code and the GGUF the converter writes) agrees with the reference to 3e-6 in the logits with and
 without `skip_loop_final_norm`, and a single-loop file with tied embeddings; GPU == CPU bit for bit; a cached
@@ -57,7 +57,7 @@ tested by name.
 never after a special token, and not before text that already starts with a space (llama.cpp's rule; before
 this model the encoder added `▁` after every special token). The ids equal llama.cpp's on 40 corpus strings
 (Chinese, mixed scripts, chat markers, tool XML, whitespace runs) in the three parse modes
-(`tests/nanbeige.rs`, ignored test with `RUSTYMETAL_NANBEIGE_VOCAB`; the unit test in `tests/gguf_tokenizer.rs`
+(`tests/models_misc/nanbeige.rs`, ignored test with `RUSTYMETAL_NANBEIGE_VOCAB`; the unit test in `tests/gguf/gguf_tokenizer.rs`
 needs no model).
 
 ## 5. Chat template, thinking and tool calls

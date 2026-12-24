@@ -88,6 +88,11 @@ memory, `simdgroup_half8x8` accumulate; `RX_T1_MOE_GGUF_INST(mxfp4, T1GgufMXFP4)
 decode uses (`moe_bucket_qmv_t1.metal`). Shapes (20B, from its GGUF): 24 layers, 32 experts with 4 active, hidden 2880, expert FFN 2880. Decode is the larger gap (80 vs 120 and 69 vs 99 tok/s, `--profile` of `bench-decode` is the
 place to start: about 700 dispatches and 475 barriers per token on the 20B).
 
+At 512 tokens with four active experts per token and 32 experts total, the 20B standalone
+bucketed gather has 2,048 routed rows and selects `t1_moe_gguf_mm32_mxfp4_<dtype>` on the tiled Fast path.
+The MXFP4 half-staging rule applies to both `BK = 32` and `BK = 64`.
+[MoE dispatch](fp-contract/moe.md#fast-tiled-writeback) · [GGUF tile staging](fp-contract/quant.md#t1-gguf-tile-staging)
+
 ## MLA decode (GLM-4.7-Flash), December 2026
 
 Fast-mode `M = 1` matmuls with N-contiguous weights (the absorbed `W_uk` / `W_uv`) and narrow K-contiguous ones
@@ -219,13 +224,13 @@ Sprint C1 (`193c795c`) introduced width-based Q4_0 expert QMV scheduling, extend
 `Prim::FastMoeRouteSoftmax` (`E <= 512`, `1 <= top_k <= 16`, `precise::exp`), `Prim::FastGemma4PostFfnNorms`
 (closing MoE FFN norm chain, `ple` off, row cap below), and Split-K FlashDecoding direct writes to `O`
 when `!gated && splits == 1`. `flash_decode_splits` uses a 16-key floor when `D == 512 && rows <= 16`
-(64 otherwise). Dispatch and ULP pins are `tests/gemma4_fast_decode_s2.rs` and `tests/gemma4_fast_norms.rs`.
+(64 otherwise). Dispatch and ULP pins are `tests/gemma4_fast/s2_decode.rs` and `tests/gemma4_fast/fast_norms.rs`.
 Numerics of the fused norms are in [MUSE_DECODE_FUSION.md](MUSE_DECODE_FUSION.md).
 
 `FastNormAddNorm` / `FastAddRmsNorm` still need a 1024-thread group pipeline, GPU, `D <= 4096` and at most `FAST_NORM_PAIR_MAX_ROWS` (16) rows.
 The three Gemma 4 ops (`FastMoeCombineRmsNorm`, `FastGemma4PostAttnNorms`, `FastGemma4PostFfnNorms`, including fused MoE combine when `top_k <= 16`) use `FAST_GEMMA4_NORM_MAX_ROWS` (4096) and cover decode and `pp512`.
 They run in single-slot and batched decode. No new tok/s is recorded for the 4096-row cap. Dispatch lock, 0-ULP versus the two-dispatch Fast pair, and the ULP caps (`BF16`/`F16` 3 or 6 with folded `down_scale`; `F32` 16 or 32 with `has_ds`) are pinned by
-`crates/rustymetal/tests/gemma4_fast_decode.rs` and `crates/rustymetal/tests/gemma4_fast_norms.rs`.
+`crates/rustymetal/tests/gemma4_fast/s1_decode.rs` and `crates/rustymetal/tests/gemma4_fast/fast_norms.rs`.
 
 The dense GGUF `mm64` and fused `mm64_act` use `BK = 32`, 128 threads, and 10,240 B of
 static threadgroup memory per group. Both use the Q6_K 32-wide tile cache alongside the
@@ -234,7 +239,7 @@ MoE GGUF `mm64` use the 64-wide cache.
 [GGUF matmul contract](fp-contract/quant.md#t1-dense-gguf-mm64-and-fused-mm64_act-prefill) · [Q6_K layout](QUANT_LAYOUT.md)
 
 The MoE prefill and Q4_0 decode changes in `25db3751` and `a0fb809f` have kernel timings on M3 Ultra.
-Regression coverage is in `tests/fast_t1_moe_q40_and_bucket.rs`. `spillcheck --include-gemm` audits
+Regression coverage is in `tests/fast_t1_profiled/moe_q40_and_bucket.rs`. `spillcheck --include-gemm` audits
 the Fast tiled kernels as well as the decode schedules.
 
 - `t1_moe_store_tile` caches `row_id[BM]` in the same union as the staged accumulators and writes each

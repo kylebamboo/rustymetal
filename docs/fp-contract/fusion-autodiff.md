@@ -35,7 +35,7 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
 - **Evidence.** Fused == unfused bits (`eval_with` with fusion on vs off) on random graphs (broadcasting,
   casts, compares, where, strided copies, NaN/inf/subnormal/±0) in three dtypes. Every GPU == CPU test in
   the suite now runs fused. Mutants (no validity check, wrong load dtype, outputs not written) are caught.
-  Row heads, RoPE, matvec prologues: `tests/fusion_rows.rs`, `fusion_rope.rs`; mutants: [MATMUL_TUNING.md](../MATMUL_TUNING.md).
+  Row heads, RoPE, matvec prologues: `tests/fast_t1_profiled/fusion_rows.rs`, `fusion_rope.rs`; mutants: [MATMUL_TUNING.md](../MATMUL_TUNING.md).
 
 ## Autodiff (`rustymetal::grad`)
 - **Gradients are graphs of contracted ops** (`vjp`, `value_and_grad`, `grad`), so they are bit-identical
@@ -59,7 +59,7 @@ Part of [FP_CONTRACT.md](../FP_CONTRACT.md).
     `e = exp(x · -1)`, `d = 1 + e`, `s = 1 / d`: `d_up = g · (x / d)` and
     `d_gate = ((g · f32(up)) · s) · (1 + x · (1 − s))`. It is finite for every finite x. Differentiating
     the defining graph instead gives `0 · inf = NaN` once `exp(-x)` overflows (x below about -88),
-    which happens in Qwen3-0.6B's last MLP; the old rule is caught by `tests/grad.rs`;
+    which happens in Qwen3-0.6B's last MLP; the old rule is caught by `tests/train_suite/grad.rs`;
   - `exp`'s VJP is `mul(g, e)` with `e = where(g == 0, where(y == +inf, +0, y), y)` (flushed compares; y
     the output): it equals `g · y` bit for bit unless y = +inf and g is ±0 (or subnormal), where it gives
     `g · (+0)` = ±0 instead of NaN (0·inf). Proof: y = exp(x) is ≥ +0 or NaN; where the guard does not fire,

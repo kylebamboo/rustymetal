@@ -40,8 +40,8 @@ stay 32-bit because the index is local to the window, not to the file. Requireme
 Everything else that consumes a weight sees the same arrays as before: slicing and row gathers are views or copies as
 they were; `Linear::fuse`, the CPU executors, the T2 and T1 kernels, MoE gathers, MTP, tensor splits, abliterate and
 LoRA / DoRA read it (LoRA keeps the base frozen: an adapter never writes into a weight; a merge builds new arrays).
-Results are bit for bit those of the repacked load: `tests/q4k_layout.rs` and `tests/q4k_fast_golden.rs` pin every
-consumer (hashes recorded before the layout change), `tests/mapped_q4k.rs` loads a Q4_K GGUF both in place and through
+Results are bit for bit those of the repacked load: `tests/quant_layouts/q4k_layout.rs` and `tests/quant_layouts/q4k_fast_golden.rs` pin every
+consumer (hashes recorded before the layout change), `tests/gguf_mapped/mapped_q4k.rs` loads a Q4_K GGUF both in place and through
 the copying path (a file split into more than one buffer) and compares logits on GPU and CPU, and greedy generation of
 Qwen3-8B Q4_K_M and GLM-4.7-Flash UD-Q4_K_XL (`--exact` and the default tier) produces the same text as the build before.
 
@@ -53,11 +53,11 @@ transposed product of the autodiff, the CPU executor) take the expert stride in 
 (`GatherParams::w_es`, 0 = the expert's own rows) and offset expert `e` by `e * stride` rows; the up half starts `I` rows
 in through the buffer offset. Everything else that reads such a weight's planes (`planes()`, `try_dequantize`: LoRA
 and DoRA merges, abliterate, per-expert reads) gets contiguous planes copied once from the rows and kept: the copy is
-paid only by a consumer that needs it, never by the decode and prefill kernels. `tests/q4k_expert_views.rs` compares a
+paid only by a consumer that needs it, never by the decode and prefill kernels. `tests/quant_layouts/q4k_expert_views.rs` compares a
 view with the separately built gate and up weights, bit for bit, on the decode, bucketed and prefill row counts of
 both tiers, the fused SwiGLU, dequantisation, the autodiff and a move to the CPU stream, on GPU and CPU (reverting
 the stride in either the Metal dispatch or the CPU executor fails it).
-`tests/fast_t1_moe_mm16_act.rs` also compares the split gate/up view and separate weights
+`tests/fast_t1_moe/mm16_act.rs` also compares the split gate/up view and separate weights
 under the same Fast `mm16_act` schedule. [Fast MoE prefill contract](fp-contract/moe.md#fast-mm16-and-fused-mm16_act-prefill-t1-only)
 
 ## Accounting
@@ -146,7 +146,7 @@ mapped weights only and prints a note when a table is streamed.
 ## Safety
 
 - The mapping is `MAP_PRIVATE`: a write by the process would land in an anonymous copy-on-write page and never reach
-  the file. The loaders and kernels never write to a weight (verified by `tests/mapped_q4k.rs`, which hashes the file
+  the file. The loaders and kernels never write to a weight (verified by `tests/gguf_mapped/mapped_q4k.rs`, which hashes the file
   before and after a load and two forward passes). The read-only view the loaders parse from is `PROT_READ`.
 - **A file that is truncated, deleted from a volume that goes away, or overwritten in place while a model is loaded
   breaks the model.** Truncation or an unplugged volume raises `SIGBUS` in the first thread that touches a missing page

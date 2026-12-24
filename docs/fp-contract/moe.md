@@ -96,8 +96,9 @@ routing values (routing is data: one gathered-matmul node per projection, never 
   owned exp, and correctly rounded `+ - * / fma`: nothing chip-specific beyond what `fpcheck` already
   measures. `fpcheck` runs a top-k probe (GPU vs reference on tie-heavy and NaN rows), so a run on another
   chip checks it.
-- **Evidence:** `rustymetal/tests/moe_ops.rs`, `moe_model.rs`, `moe_train.rs`, `moe_lora/` (`moe_real.rs`
-  is ignored: the real checkpoint) and the `reference::moe` tests: top-k GPU == CPU == an independent
+- **Evidence:** `rustymetal/tests/moe_suite/` (`ops.rs`, `model.rs`, `lora/`, and `real.rs`, which
+  is ignored and needs a checkpoint), `rustymetal/tests/train_suite/moe_train.rs`, and the
+  `reference::moe` tests: top-k GPU == CPU == an independent
   oracle (ties, ±0, subnormals, NaN rows, all-equal rows, a tie storm); gathered matmul (dense and 4/8-bit,
   decode and prefill schedules, out-of-range indices) == per-row `quantized_matmul`/`matmul`; synthetic MoE
   models (dense and quantised experts, with and without a shared expert) GPU == CPU == a hand-written per-token
@@ -117,15 +118,16 @@ kernels write bit-identical item counts, populated `(expert, start, len)` items,
 bucket start offsets (consumed by `GatherMatmulDw`), and four indirect dispatch records.
 The per-simdgroup histogram region stays reserved in the scratch layout. The device kernel
 uses it as working storage and the SRAM kernel keeps its histograms in threadgroup memory.
-`tests/fast_t1_moe_q40_and_bucket.rs` compares the written outputs and covers dispatch at
+`tests/fast_t1_profiled/moe_q40_and_bucket.rs` compares the written outputs and covers dispatch at
 `E = 512` and `E = 513`.
 
 ### Fast tiled writeback
 
-For bucketed Fast GGUF matmul that reaches the tiled path, `rows = T * top_k` selects
-`t1_moe_gguf_mm32` when `rows <= E * 256` and `t1_moe_gguf_mm64` above that. The bucketed
-QMV path is preferred when `rows <= E * 4` and `K` is a multiple of 32. The tile-selection test
-covers both ordinary and odd multiples of 32 for `K`.
+Bucketed Fast GGUF matmul first selects QMV when `rows = T * top_k <= E * 4` and `K` is a
+multiple of 32. Otherwise, with `simdgroup_f16_f32`, it selects `t1_moe_gguf_mm16` for
+`rows <= E * 32`, `t1_moe_gguf_mm32` for `E * 32 < rows <= E * 256`, and
+`t1_moe_gguf_mm64` for `rows > E * 256`. The tile-selection tests cover the boundary at
+`E * 32`, the gpt-oss-20B prefill shape at `E * 64`, and both even and odd multiples of 32 for `K`.
 [Dispatch](../../crates/rustymetal/src/moe/dispatch.rs),
 [Fast selection](../../crates/rustymetal/src/moe/fast_dispatch.rs),
 [tests](../../crates/rustymetal/src/moe/tests.rs)
@@ -191,9 +193,9 @@ path.
   except that an `-Inf` SwiGLU gate with finite `up` maps through `g < -80.0f` to `0.0`.
 - **Scope of same-schedule bit assertions:** Bit-exact (`to_bits()`) checks for `mm16` / `mm16_act`
   apply strictly within the same T1 schedule on the same GPU (repeat determinism, split `[E, 2I, K]`
-  view vs separate weights, and fixed-hardware golden hashes in `tests/q4k_fast_golden.rs`, where
+  view vs separate weights, and fixed-hardware golden hashes in `tests/quant_layouts/q4k_fast_golden.rs`, where
   each `rows40` hash covers the combined `mm16 + mm16_act` schedule). Cross-tier checks (`T1 Fast`
-  vs `T2 Exact`) are tolerance-bounded (`tests/fast_t1_moe_mm16_act.rs`).
+  vs `T2 Exact`) are tolerance-bounded (`tests/fast_t1_moe/mm16_act.rs`).
 
 ### Fast permuted `X_perm` -> `A_perm` -> `Y_perm` -> `inv_perm` combine (T1-only)
 
@@ -251,7 +253,7 @@ leaving `ExecMode::Exact` (`T2`), `moe_bucket` / `moe_bucket_sram` scratch layou
   canonical qNaN across the affected token row. Same-schedule repeat calls, `forward_traced_with`
   vs `forward_with`, and split `[E, 2I, D]` vs separate expert weights are `0-ULP` bit-exact;
   cross-tier (`T1` permuted vs `T2 Exact`) parity and isolation are verified in
-  `tests/fast_t1_moe_perm_combine.rs`, directed bit-exact checks for the single-store `f32 -> half`
+  `tests/fast_t1_moe/perm_combine.rs`, directed bit-exact checks for the single-store `f32 -> half`
   `A_perm` activation boundary, F32 `w_route * down_exps_scale` combine fusion, and ascending
   `inv_perm` slot accumulation live in `src/moe/fast_perm/tests.rs`, and all 99 new kernels are
   audited for `0` register spills in `spillcheck --include-gemm`.

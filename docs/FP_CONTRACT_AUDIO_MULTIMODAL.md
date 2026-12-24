@@ -4,7 +4,7 @@ This document pins the numerical semantics for host-side audio preprocessing (Ti
 
 No new Metal shaders and no new `Prim` ops are introduced in Slices 1–3: every GPU graph composes existing contracted Tier T2 primitives.
 
-`serve` and `generate` classify a repeatable `--mmproj` and call `vision::attach` only for the vision projector. A `qwen2.5o` audio header is dimension-checked (`audio projection_dim == hidden_size`) and counted in the media byte budget. `log_mel_spectrogram` is this host library (`tests/audio_mel.rs`); serve and generate do not call it, and chat audio input is not wired.
+`serve` and `generate` classify a repeatable `--mmproj` and call `vision::attach` only for the vision projector. A `qwen2.5o` audio header is dimension-checked (`audio projection_dim == hidden_size`) and counted in the media byte budget. `log_mel_spectrogram` is this host library (`tests/multimodal/audio_mel.rs`); serve and generate do not call it, and chat audio input is not wired.
 
 ---
 

@@ -436,7 +436,7 @@ Given post-FFN residual $z = R_{\mathrm{dt}}(u + y_{\mathrm{comb}})$:
   string fallback for synthetic merges); `▁` whitespace escaping and `<0xXX>` byte fallback are the
   same rules as items 2–4 above. Missing `<0xXX>` for a byte that must be produced is refused
   fail-closed.
-- Tests: `crates/rustymetal/tests/hf_gemma4_tokenizer.rs` (synthetic `tokenizer.json` round-trips,
+- Tests: `crates/rustymetal/tests/hf_convert/hf_gemma4_tokenizer.rs` (synthetic `tokenizer.json` round-trips,
   fail-closed config validation, `dpo::chat` SFT/preference encoding).
 
 ---
@@ -487,7 +487,7 @@ Given post-FFN residual $z = R_{\mathrm{dt}}(u + y_{\mathrm{comb}})$:
      `up.offset = gate.offset + I·D`) whose `GatherMatmul` forward + VJP `dx`/`dw` match a contiguous
      copy 0-ULP; `non_mapped_fused_bf16_experts_fall_back_to_contiguous_copies` asserts the
      non-mapped fallback copies with row-major strides and identical bits.
-  4. *`--low-mem` multi-shard residency:* `crates/rustymetal/tests/gemma4_zero_copy_memory.rs`
+  4. *`--low-mem` multi-shard residency:* `crates/rustymetal/tests/alloc_counters/gemma4_zero_copy_memory.rs`
      `low_mem_multi_shard_bf16_gemma4_loads_with_zero_owned_weight_bytes` (own test binary, 256 MiB
      `alloc::set_max_cached_bytes` pool) loads a synthetic 2-shard BF16 checkpoint (dense + 4E MoE)
      with `weight_bytes_split() == (0, mapped)` (owned `== 0` for every BF16 weight), `alloc::owned_bytes()`
