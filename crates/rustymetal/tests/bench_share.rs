@@ -332,17 +332,15 @@ fn pii_self_check_blocks_paths_domains_and_ips() {
 
 #[test]
 fn non_tty_without_yes_refuses_and_share_allowlist_enforced() {
-    assert_eq!(
-        bench_share::check_share_confirmation(false, false),
-        Err(ShareError::Usage(NON_TTY_SHARE_REFUSAL.into()))
-    );
+    assert_eq!(bench_share::check_share_confirmation(false, false), Err(ShareError::Usage(NON_TTY_SHARE_REFUSAL.into())));
     assert_eq!(bench_share::check_share_confirmation(false, true), Ok(true));
     assert_eq!(bench_share::check_share_confirmation(true, false), Ok(false));
 
     let args = bench_share::build_share_curl_args(DEFAULT_SHARE_URL).unwrap();
     assert_eq!(args[0], "-q");
-    assert!(args.contains(&"POST".to_string()));
-    assert!(args.contains(&DEFAULT_SHARE_URL.to_string()));
+    assert!(args.contains(&"POST".to_string()) && args.contains(&DEFAULT_SHARE_URL.to_string()));
+    assert!(args.windows(2).any(|w| w == ["--max-filesize", "65536"]));
+    assert!(args.windows(2).any(|w| w[0] == "--user-agent" && w[1].starts_with("rustymetal/")));
 
     for bad_url in [
         "https://evil.example/api/v1/leaderboard", "http://rustymetal.org/api/v1/leaderboard",
@@ -351,6 +349,24 @@ fn non_tty_without_yes_refuses_and_share_allowlist_enforced() {
         let bad = bench_share::build_share_curl_args(bad_url);
         assert!(matches!(bad, Err(ShareError::Usage(_))), "expected ShareError::Usage refusal for {bad_url:?}, got {bad:?}");
     }
+
+    // Firewall / proxy / TLS / HTTP error guidance messages
+    let dns = bench_share::classify_curl_share_error(Some(6), "curl: (6) Could not resolve host");
+    assert!(dns.contains("firewall") && dns.contains("--dry-run"), "{dns}");
+    let blocked = bench_share::classify_curl_share_error(Some(7), "curl: (7) Failed to connect");
+    assert!(blocked.contains("Little Snitch") && blocked.contains("unaffected"), "{blocked}");
+    let timeout = bench_share::classify_curl_share_error(Some(28), "curl: (28) Operation timed out");
+    assert!(timeout.contains("timed out") && timeout.contains("firewall"), "{timeout}");
+    let tls = bench_share::classify_curl_share_error(Some(60), "curl: (60) SSL certificate problem");
+    assert!(tls.contains("TLS verification") && tls.contains("will not bypass"), "{tls}");
+    assert!(bench_share::format_share_http_error(403, "Forbidden").contains("403"));
+    assert!(bench_share::format_share_http_error(429, "rate_limited").contains("rate limit"));
+    assert!(bench_share::format_share_http_error(503, "unavailable").contains("temporarily unavailable"));
+
+    // Leading-dash model_name refused client-side (parity with server)
+    let mut dash_sub = make_valid_submission();
+    dash_sub.model.model_name = "-bad-model".into();
+    assert!(bench_share::check_submission_pii(&dash_sub).is_err());
 }
 
 // ---------------------------------------------------------------------------------------
@@ -771,23 +787,11 @@ fn cli_help_version_and_bench_share_non_tty_invariants() {
     }
 
     // `bench --share` without `--eval` -> exit 2
-    let no_eval = Command::new(bin())
-        .args(["bench", "--share", "dummy.gguf"])
-        .output()
-        .unwrap();
+    let no_eval = Command::new(bin()).args(["bench", "--share", "dummy.gguf"]).output().unwrap();
     assert_eq!(no_eval.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&no_eval.stderr).contains("bench: --share requires --eval")
-    );
-
+    assert!(String::from_utf8_lossy(&no_eval.stderr).contains("bench: --share requires --eval"));
     // `bench --eval --share` on non-TTY without `--yes` -> exit 2 with verbatim string
-    let non_tty = Command::new(bin())
-        .args(["bench", "--eval", "--share", "dummy.gguf"])
-        .output()
-        .unwrap();
+    let non_tty = Command::new(bin()).args(["bench", "--eval", "--share", "dummy.gguf"]).output().unwrap();
     assert_eq!(non_tty.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8_lossy(&non_tty.stderr).trim(),
-        NON_TTY_SHARE_REFUSAL
-    );
+    assert_eq!(String::from_utf8_lossy(&non_tty.stderr).trim(), NON_TTY_SHARE_REFUSAL);
 }
