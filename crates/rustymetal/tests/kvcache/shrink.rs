@@ -35,12 +35,18 @@ fn tokens(n: usize, seed: u32) -> Vec<u32> {
 }
 
 fn dense_model(layers: usize, kv_heads: usize, heads: usize, hd: usize, d: usize, dev: Device) -> LlamaModel {
+    dense_model_with_dtype(layers, kv_heads, heads, hd, d, dev, Dtype::BF16)
+}
+
+pub(super) fn dense_model_with_dtype(
+    layers: usize, kv_heads: usize, heads: usize, hd: usize, d: usize, dev: Device, dtype: Dtype,
+) -> LlamaModel {
     let f = d;
     let mut r = Rng::new(19);
     let mut w = HashMap::new();
     let mut add = |name: String, shape: &[usize], scale: f32, center: f32| {
         let vals: Vec<f32> = (0..shape.iter().product()).map(|_| center + r.uniform(-scale, scale)).collect();
-        w.insert(name, Array::from_slice(&vals, shape, dev).unwrap().astype(Dtype::BF16));
+        w.insert(name, Array::from_slice(&vals, shape, dev).unwrap().astype(dtype));
     };
     add("model.embed_tokens.weight".into(), &[V, d], 1.0, 0.0);
     for i in 0..layers {

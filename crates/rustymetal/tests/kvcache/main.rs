@@ -401,5 +401,6 @@ fn quantised_attention_is_attention_over_the_dequantised_copy() {
 mod models;
 
 mod paged_batch_decode;
+mod persist_and_trunk_boundaries;
 mod shrink;
 mod turn_rewind_ring;
