@@ -39,7 +39,7 @@ cargo run --release -p rustymetal --example generate -- <model-dir-or.gguf> "<pr
 | `--wsp-patch PATH` | apply a WSP `edits.json` v2/v3, `session.json` v1 or `edit.safetensors` overlay in memory at load, before LoRA, on a supported safetensors base ([WSP CLI](CLI_WSP.md)) |
 | `--adapter DIR` | apply a LoRA adapter saved in PEFT's layout (see [lora.md](lora.md)) |
 | `--fuse-adapter DIR` | load a LoRA adapter and merge it into the dense float weights at load (`load_into` then `merge_attached`, each weight keeps its dtype; refuses quantised bases; not with `--adapter` or `--mtp K > 0`) |
-| `--mtp-min-accept P` | rolling-EMA acceptance threshold in `[0, 1]` (default `0.12`) below which adaptive MTP backs off to periodic one-token re-probing (with `--mtp`; also on `serve`) |
+| `--mtp-min-accept P` | rolling acceptance threshold in `[0, 1]` (default `0.12`) for DeepSeek2/GLM-5 MTP generation |
 | `--attn flash` | opt-in flash attention (default `--attn exact`); see below |
 | `--cpu` | run on the CPU reference stream |
 
@@ -49,12 +49,13 @@ In code, `LlamaModel::generate_greedy(prompt, max_new, stop, on_token)` and
 
 ## Multi-token prediction (MTP) speculative decoding
 
-`generate --mtp[=K]` (off by default) and `serve` (on by default; `--no-mtp` or `--mtp 0` turns it
-off) draft up to `K` tokens per step (`1..=3`, bare `--mtp` = 3) with the checkpoint's own NextN/MTP
-head and verify them with one forward of the main model. A drafted token is kept only if it equals
-the token the main model samples at that position with the request's full sampler chain and the
-same per-step Philox key, so greedy and seeded sampled output is identical to decoding without MTP
-(and GPU == CPU in `--exact`).
+`generate --mtp[=K]` (off by default, `K` in `1..=3`, bare `--mtp` = 3) and `serve` (on by
+default for eligible models) draft with the checkpoint's own NextN/MTP head and verify the draft
+with one forward of the main model. `--no-mtp` or `--mtp 0` disables MTP. A draft is kept only
+when it matches the target sample at that position under the full sampler chain and the same
+per-step Philox key. Exact mode preserves greedy and seeded token parity with single-token
+decoding. Fast verification can use a different numerical schedule for multiple rows.
+[Execution policy](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact)
 
 Heads:
 - Qwen4 (`qwen4exp`): the single `blk.40` head ([FP_CONTRACT_QWEN4.md](FP_CONTRACT_QWEN4.md) §5).
@@ -87,29 +88,29 @@ DeepSeek-family heads:
 - `generate` decodes without MTP when the cache already holds context, with `--kv-window`, or with
   dynamic-NTK RoPE (the MTP state could not follow the cache).
 
-Adaptive depth (`generate` for the DeepSeek-family heads, single-slot `serve` steps for all heads):
-the first 16 verify steps draft `K`; then the depth follows the acceptance EMA (`alpha = 0.1`):
-below `--mtp-min-accept P` (default `0.12`, range `[0, 1]`) there is no drafting except a
-one-token probe every 32 undrafted tokens (`mtp::MTP_REPROBE_INTERVAL`), so acceptance can
-recover; otherwise `>= 0.45` gives `K`, `>= 0.25` gives `min(K, 2)`, else 1. The comparison is
-strict, so a rate equal to `P` keeps drafting (the `0.12` default reproduces the earlier ladder),
-and a NaN rate or NaN threshold fails closed to the backoff. `--mtp-min-accept` is accepted by
-`generate` and `serve` (per-model `mtp_min_accept`; refused on the CLI under `--models-config`).
-`serve`'s batched (`B >= 2`) depth uses stricter tiers but the same probe; DeepSeek2 and
-Glm5Next verify in the same ragged batched pass (`deepseek2/batch_decode.rs`, `glm5/batch_decode.rs`)
-with per-slot drafts. `serve` details (n-gram lookup on undrafted steps, prefix reuse) are in
-[SERVE_REFERENCE.md](SERVE_REFERENCE.md#speculative-decoding).
+For DeepSeek2/GLM-5 `generate`, adaptive depth starts with a 16-verify-step warmup at the
+configured depth. It then compares the rolling acceptance EMA (`alpha = 0.1`) to
+`--mtp-min-accept P` (default `0.12`, range `[0, 1]`). Below `P`, a backed-off request probes once
+every 32 undrafted tokens. At or above `P`, acceptance `>= 0.45` uses `K`, acceptance `>= 0.25`
+uses `min(K, 2)`, and lower acceptance uses 1. Qwen4 `generate` uses its configured depth
+subject to cache and output limits.
+
+Single-slot and batched `serve` use a per-request, per-depth EWMA with context and concurrency
+caps. Serving also accepts `--pruned-draft-head` to narrow eligible greedy draft projections.
+See the [serving reference](SERVE_REFERENCE.md#speculative-decoding) for the flags and the
+[MTP serving contract](FP_CONTRACT_SAMPLING_EXT.md#4-mtp-depth-and-draft-head-in-serve) for the policy.
 
 `serve --mtp-p-min P` (default `0.0`, off; per-model `mtp_draft_p_min`) stops an MTP draft
 before appending a logit-backed draft token whose top-1 probability is below `P`. The probability
-is read from the raw pre-mask logit row, `exp(max(x) - logsumexp(x))` (`mtp::draft_top_prob`, the
+is read from the raw pre-mask draft logit row (the subset row if pruning is active),
+`exp(max(x) - logsumexp(x))` (`mtp::draft_top_prob`, the
 same graph as `--draft-model`'s `--draft-p-min`); the comparison is strict, so a token equal to
 `P` stays, and a NaN row (all `-inf`, a `+inf`, or NaN) does not stop the draft. Grammar-forced
 tokens have no logits and stay. `P` is in `[0, 1]` (anything else is refused at startup). `0.0`
 skips the probability path, so drafts are identical to not passing it. It applies to the
 single-slot MTP path (Qwen4, DeepSeek2 and GLM-5 heads, through `mtp::pick_draft_token_with_arrays`)
 and the per-slot DeepSeek2 / Glm5Next drafts of a batched `B >= 2` chunk; the batched Qwen4 `B >= 2`
-path (`Qwen4MtpHead::propose_draft_batch`) does not read it.
+path (`Qwen4MtpHead::propose_draft_batch_with_head`) does not read it.
 
 ## Flash attention (opt-in)
 

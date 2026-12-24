@@ -179,12 +179,49 @@ Thinking selects the L4 row and stays on unless turned off. On OpenAI chat, requ
 
 ## Speculative decoding
 
-Each draft token is kept only if it equals the target's sample under the request's full sampler chain (penalties, DRY, Mirostat, grammar) with the same per-step Philox key (Leviathan/Chen with a point-mass draft), so the output equals non-speculative decoding for a seed. Precedence is `--draft-model` > `--mtp` > n-gram.
+Each draft token is kept only if it equals the target's sample under the request's full sampler chain
+(penalties, DRY, Mirostat, grammar) with the same per-step Philox key. Seeded parity with single-token
+decoding follows in Exact mode. Fast multi-row verification can produce different logits from
+single-token decoding. Precedence is `--draft-model` > `--mtp` > n-gram.
+[Execution policy](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact)
 - `-md, --draft-model PATH`: same-vocab attention-only draft (identical token texts on shared ids; head rows may differ only by padding). Hybrid/recurrent targets and `--kv-window` are refused. Each slot keeps its own draft KV, re-synced to its target history by LCP. Drafts are greedy, grammar-masked, or coupled-stochastic at temp >= 0.5. Batched decode drafts all slots in one ragged forward. Draft failures cost speculation only (output stays exact): a failed draft step returns no drafts, is never re-run, and a lane it left half-fed re-prefills its draft KV on its next draft (if that cache cannot be rebuilt, the stale one is dropped unevaluated and the request stops drafting). A request whose own draft (catch-up, token pick, or a step drafted alone) fails twice in a row continues without drafts (logged once, `spec_counters().draft_failures`); a lane that drafts in between clears its strike. A failed batched forward makes every lane draft alone for 8 batched steps (`draft_batch_failures`, logged once per process), ended early when a lane's own failure is found; repeated batch-only failures double that window up to 1024 steps, reset by a successful batched step. Known trade-offs: two failures in a row of one lane disable its request even if both were transient; a persistent batch-only failure costs one empty-draft step per window (logarithmic in the steps decoded) plus a re-prefill of each lane's draft KV. LoRA targets stay exact. `--draft-max N` (`--spec-draft-n-max`, 1..=16, default 4), `--draft-min N` (default 0), `--draft-p-min P` (stop when the draft's top prob < P, default 0.75).
 - N-gram lookup (single-slot path by default): `--spec-ngram` also enables it when batched, `--no-spec-ngram` turns it off. Tune with `--spec-ngram-n-min/-n-max N` (2/4) and `--spec-ngram-draft-max N` (3).
 - `done` log lines end with `draft=acc/drafted (rate, steps)` or `ngram=…`. Totals: `SharedScheduler::spec_counters()` and `/metrics` `n_draft_total`/`n_draft_accepted_total`.
 - The draft model runs without the slot's LoRA adapter set; `--draft-model` disables `--mtp`. In the multi-model router a draft model is set per model (`draft_model` in `--models-config`).
-- MTP (on by default for models with a head; `--mtp K` sets the depth, `--no-mtp` / `--mtp 0` turns it off and then the MTP blocks are not loaded, as with `--draft-model`; router: `mtp_draft_k`): single-slot steps draft `K` tokens for the first 16 verify steps, then follow the request's acceptance EMA (below `--mtp-min-accept P`, default `0.12`, router: `mtp_min_accept`: pause and probe with one token every 32 undrafted tokens so a request recovers when its text becomes predictable; otherwise `>= 0.45`: `K`, `>= 0.25`: `min(K, 2)`, else `1`). On the steps MTP does not draft, n-gram lookup runs (stateless caches) and the MTP state follows the tokens it commits. Batched decode (`B >= 2`) has its own per-chunk depth (the minimum over the chunk's slots: a 4-step probe at `min(K, 2)`, then `>= 0.85`: `min(K, 3)`, `>= 0.65`: `min(K, 2)`, lower: none; grammar slots an 8-step warmup, then `>= 0.65` / `>= 0.35`); a backed-off slot also probes with one token every 32 undrafted tokens. DeepSeek2 and Glm5Next take part in ragged `B >= 2` batched MTP verify (`deepseek2/batch_decode.rs`, `glm5/batch_decode.rs`, `serve/batch_step/mtp_heads.rs`): their verify forward is batched, while drafts are proposed per slot (`propose_draft_with_grammar`, reading `--mtp-p-min`) and Qwen4 keeps batched `propose_draft_batch` / `populate_state_only_batch`. Prefix reuse keeps MTP: a hit that ends before the cached state's last position (partial slot reuse, a shorter common prefix of a RAM or `--cache-disk` entry) re-runs the last `nextn_predict_layers` tokens through the model to recover the hidden state MTP needs (stateless MLA caches; base-model requests). `--mtp-p-min P` (default `0.0`, off; router: `mtp_draft_p_min`) stops an MTP draft before appending a logit-backed draft token whose top-1 probability is below `P` (the raw pre-mask row: `exp(max(x) - logsumexp(x))`, strict `<`, so a token equal to `P` stays and a NaN row does not stop the draft; grammar-forced tokens have no logits and stay). `0.0` skips the probability path, so drafts are unchanged. It applies on the single-slot MTP path (all three heads: Qwen4, DeepSeek2, GLM-5) and to the per-slot DeepSeek2 / Glm5Next drafts of a batched (`B >= 2`) chunk; the batched Qwen4 `B >= 2` path (`propose_draft_batch`) does not read it. `done` log lines show `mtp=acc/drafted (rate, steps, forced) avg_len`; `/metrics` exposes `rustymetal:mtp_avg_accept_len` (`1 + accepted / draft_steps`, or `0` before any MTP steps) and `rustymetal:model_mtp_avg_accept_len{model="..."}` in router mode. Details: [inference.md](inference.md#multi-token-prediction-mtp-speculative-decoding).
+- MTP is on by default for eligible models with a head. `--mtp K` sets the depth ceiling
+  (router key `mtp_draft_k`). `--mtp 0`, `--no-mtp`, and `--draft-model` skip loading the MTP blocks.
+  Single-slot and batched serving both choose depth per request using per-depth acceptance EWMAs,
+  with live-concurrency and context-length caps. `--mtp-min-accept P` (default `0.12`, range `[0, 1]`,
+  router key `mtp_min_accept`) sets the backoff threshold for both rolling and first-token acceptance.
+  The [MTP serving contract](FP_CONTRACT_SAMPLING_EXT.md#4-mtp-depth-and-draft-head-in-serve)
+  gives the caps, warmup, hysteresis, and probe rules.
+- Qwen4 batches MTP proposals. DeepSeek2 and GLM-5 propose per slot and can verify in the ragged
+  batch. On steps without an MTP draft, eligible stateless caches can use n-gram lookup and advance
+  MTP state over the committed tokens. For base-model requests on stateless MLA caches, a prefix hit
+  ending before the cached MTP state can recover its hidden state by re-running the last
+  `nextn_predict_layers` tokens.
+- `--mtp-p-min P` (default `0.0`, off, router key `mtp_draft_p_min`) stops a logit-backed draft before
+  appending a token whose top-1 probability is strictly below `P`. This uses the raw draft row before
+  masking, or the subset row when pruning is active. Equality and NaN do not stop drafting. Forced
+  tokens skip the probability check. The cutoff applies to single-slot drafts and to batched
+  DeepSeek2/GLM-5 per-slot drafts. Batched Qwen4 proposals skip it.
+- The `done` log includes `mtp=acc/drafted (rate, steps, forced) avg_len`. The
+  `rustymetal:mtp_avg_accept_len` and router `rustymetal:model_mtp_avg_accept_len{model="..."}` gauges
+  report `1 + accepted / draft_steps` (zero before any MTP verify steps).
+
+### Pruned MTP draft head
+
+| Flag | Default | Behavior |
+|---|---|---|
+| `--pruned-draft-head MODE` | `off` | `256` or `512` selects up to 16,384 or 32,768 token IDs, respectively. `auto` uses the 512-block limit if it finds a valid table and warns and uses the full draft head if the file is missing. Explicit sizes require the file. Invalid tables fail loading in all enabled modes. |
+| `--pruned-draft-head-table PATH` | `mtp_vocab_freq.bin` in the model directory or next to the GGUF | Overrides the path to the RMVF v1 token-ID table. |
+
+Pruning applies to eligible greedy MTP draft rows. Sampled requests and active grammar steps with
+multiple choices use the full draft head. Grammar-forced tokens need no logits. Target verification
+uses the full vocabulary. Encoder serving refuses an enabled mode or a table override. An external
+draft model or explicitly disabled MTP skips loading the table. See the
+[RMVF format and projection rules](FP_CONTRACT_SAMPLING_EXT.md#rmvf-v1-and-draft-projection) and
+[per-model configuration](SERVE_ROUTER.md#--models-config-json).
 
 ## KV persistence & context management
 

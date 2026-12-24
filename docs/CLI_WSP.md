@@ -155,7 +155,10 @@ Unified checkpoint patcher auto-detecting `--model` (HF safetensors directory vs
   scales (requiring explicit `weight_block_size` unless the grid is per row, per column, per tensor, or per element), and
   native `BF16`/`F16`/`F32` spines via APFS CoW `clone_file_exclusive` (or `--copy-shards`),
   writing `wsp_patch_report.json` (`wsp_patch_digest` + per-tensor `Mxfp8FeedbackAudit`) and
-  `patch_manifest.json` when `--dirty-shards-only` is set.
+  `patch_manifest.json` when `--dirty-shards-only` is set. Choose an absent or empty real output
+  directory distinct from the source. The patcher syncs staged files and sidecars, then publishes
+  them together in one directory rename. A parent sync error can be reported after the complete
+  output becomes visible. [HF bundle publish contract](FP_CONTRACT_WSP.md#hf-bundle-directory-publication)
 - **`edit.safetensors` onto a mixed-float GGUF:** Applies the bundle in memory to supported float targets, then writes a single-file CoW checkpoint. This path accepts the feedback flags but uses the normal low-rank weight update.
 - **`edits.json` (v2/v3) or `session_state.json` (v1):** Replays ordered `ops[]` deterministically
   onto dense/mixed-float checkpoints (`save_patched_safetensors_with_metadata` or

@@ -224,3 +224,79 @@ If `temperature == 0.0`, return `argmax_row_f32(&x)`.
 seed-identity invariant of §2 item 1 this is the token `sample_token` would return. `serve` also batches
 this path across slots without a grammar, `logit_bias` or logprobs (`serve::batch_sample`, one `eval` for all
 of them). On `Device::Cpu`, or with any extended stage active, the host chain above runs.
+
+## 4. MTP depth and draft head in serve
+
+### Per-request depth controller
+
+Single-slot and batched MTP use the same controller. Each request has its own cap, the
+minimum of the configured depth, the model head's maximum, and these context and concurrency limits.
+The context length is the slot's cached token count. Concurrency counts active engine slots,
+including the current slot on a single-slot fallback. The remaining output budget and cache
+chunk limits can reduce or skip a draft further.
+
+| Cached tokens | Context cap | Active slots | Concurrency cap |
+|---|---:|---|---:|
+| 0–32,767 | 4 | 1 | 4 |
+| 32,768–65,535 | 3 | 2 | 3 |
+| 65,536–131,071 | 2 | 3–4 | 2 |
+| 131,072 and above | 1 | 5–8 | 1 |
+| | | 9 and above | 0 |
+
+- From a verify step with `p > 0` proposals and an accepted prefix of length `a`, the
+  first `min(a, p, 4)` depths observe `1.0` and the next depth observes `0.0` if
+  `a < p` and `a < 4`. Deeper slots are right-censored and retain their prior counters and
+  estimates. Each observed depth starts at its first observation and thereafter updates
+  in `f32` as `0.125 * observation + (1.0 - 0.125) * previous`. The separate rolling
+  acceptance EMA starts at `accepted / proposed` and uses weights `0.10` and `0.90`.
+- A zero cap returns zero. Otherwise the first 16 MTP verify steps use the current cap.
+  After warmup, with dwell satisfied, the controller can drop to zero when the rolling
+  EMA is strictly below `--mtp-min-accept` (default `0.12`) and the first-depth EMA is
+  either absent or strictly below it. A NaN threshold or EMA immediately selects the
+  zero-depth backoff and its one-token probe schedule.
+- After warmup and subject to dwell, eight reached observations with an EMA below `0.25`
+  at any enabled depth reduce the effective depth by one. Eight reached observations with
+  an EMA above `0.25 * 1.15` at the next depth can raise it by one. A rise from zero
+  also requires a first-depth EMA at least `--mtp-min-accept`. The inclusive band
+  between the two depth thresholds resets both streaks.
+- A depth transition starts a 32-step dwell. The step counter advances on an MTP verify
+  or a recorded undrafted step. At nonzero depth below cap, a periodic probe can try one
+  extra token after 32 steps since the previous probe or transition. At zero depth,
+  the controller probes with one token after 32 undrafted steps, subject to a positive cap.
+
+[Controller](../crates/rustymetal/src/mtp/policy.rs) ·
+[Single-slot path](../crates/rustymetal/src/serve/radix/mtp_step.rs) ·
+[Batched path](../crates/rustymetal/src/serve/batch_step.rs)
+
+### RMVF v1 and draft projection
+
+- The table starts with a 48-byte header. Bytes 0–7 are `RMVF\0\0\0\x01`, bytes 8–11
+  hold a little-endian `u32` model vocabulary size, bytes 12–43 hold the 32-byte tokenizer
+  vocabulary fingerprint, and bytes 44–47 hold a little-endian `u32` token count. Exactly
+  that many little-endian `u32` token IDs follow in selection order. The parser requires a
+  nonzero count at most the model vocabulary size and distinct in-range IDs. It checks the
+  header, exact file length, vocabulary size, and fingerprint before gathering. File metadata
+  on the opened descriptor must identify a regular file. The limit is 16 MiB and the read
+  takes at most one byte beyond it to detect growth.
+- The vocabulary fingerprint is SHA-256 over the length-prefixed bytes of
+  `rustymetal.rmvf.tokenizer.v1`, the tokenizer vocabulary size as little-endian `u64`,
+  then entries in ascending token ID order. Each entry is a one-byte presence marker
+  (`0` absent, `1` present), followed for present entries by the length-prefixed token
+  bytes. Each length prefix is a little-endian `u64` byte count.
+- The first `min(count, blocks * 64)` IDs select rows in table order. Qwen4 gathers from
+  the model LM head. DeepSeek2 and GLM-5 gather from the first MTP block's head projection
+  when present, otherwise from the model LM head. The gather materializes dense or packed
+  quantized planes and optional biases once, without dequantizing or requantizing weights.
+- On eligible greedy draft rows, argmax runs over the projected subset and the index maps
+  back through the selected token IDs. Positive or non-finite temperature and
+  `DraftMaskPlan::Multiple` route to full draft logits. Forced tokens skip logits, and
+  grammar dead ends end drafting. Batched Qwen4 routes eligible rows between full and
+  pruned projections inside the same draft step. Target verification still runs the full
+  main model and target sampler. Exact mode gives seeded parity with single-token decode.
+  Fast mode can use different numerical schedules for single-row and multi-row forwards.
+  Where `--mtp-p-min` applies, the top-1 probability uses the actual draft row, including
+  the subset projection when selected.
+
+[RMVF loader and gather](../crates/rustymetal/src/mtp/pruned_head.rs) ·
+[Draft mask and token selection](../crates/rustymetal/src/mtp.rs) ·
+[Batched Qwen4 proposals](../crates/rustymetal/src/qwen4/mtp_batch/propose.rs)

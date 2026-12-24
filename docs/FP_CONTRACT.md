@@ -312,6 +312,9 @@ Sign-preserving `B = 0` adapter graph, `rslora` scaling, Philox Kaiming init, ri
 
 Philox-4x32-10 key splitting, uniform/Gumbel-max categorical draw, bitonic `argsort`, `cumsum`, `top_k`/`top_p` nucleus filtering, the extended `llama.cpp`-order stateful sampler chain (penalties, DRY, Mirostat v2, `top_n_sigma`, `typical_p`, `min_p`, XTC), and sign-preserving byte-level Grammar PDA logit masking + Rank 8 forced-token batched fast-forward (`response_format`, JSON Schema, GBNF `grammar`): [fp-contract/sampling.md](fp-contract/sampling.md), [FP_CONTRACT_SAMPLING_EXT.md](FP_CONTRACT_SAMPLING_EXT.md), and [FP_CONTRACT_GRAMMAR_MASK.md](FP_CONTRACT_GRAMMAR_MASK.md), including the process-wide grammar cache policy. `rustymetal bench --eval` gate determinism and `rustymetal-lb-v1` canonical hashing: [FP_CONTRACT_EVAL.md](FP_CONTRACT_EVAL.md).
 
+The [MTP serving contract](FP_CONTRACT_SAMPLING_EXT.md#4-mtp-depth-and-draft-head-in-serve)
+covers right-censored acceptance EWMAs, the RMVF v1 sidecar and full-vocabulary target verification.
+
 ## Mixture of experts (`reference::moe` ↔ `moe.metal`, `quant.metal`; `rustymetal::moe`)
 
 `f32` router softmax, deterministic `top_k`, ascending-expert-id combine, shared-expert gating,
@@ -360,6 +363,9 @@ See [WSP edit and rollback failure behavior](FP_CONTRACT_WSP.md#84-editop-roundi
 for dirty weight provenance and C ABI KV-cache invalidation.
 
 Host `f64` Procrustes fit (T0 across machines) and the `ResidualSteer` hook (`Transform`, `BlendTarget`, `Multi`; T2 by construction from existing `Array` ops): [FP_CONTRACT_STEER.md](FP_CONTRACT_STEER.md). Host `f64` refusal-direction estimators (T0 across machines), the `ProjectOut` / `ProjectOutSubspace` / `AddDirection` steering ops, weight projection, LoRA export, MoE expert surgery, verification and auto-selection, with per-architecture support: [FP_CONTRACT_ABLITERATE.md](FP_CONTRACT_ABLITERATE.md). Weight-space patching (WSP) Exact-tier attention/MLP/pre-MLP probes (`attention_weights_at`, `attention_o_inputs_at`, `mlp_activations_at`, Gemma 4 `pre_mlp_states_at`, 256-aligned SWA slicing, streaming `max_layers_per_pass`), pullback-space MGS, T0 host `f64` acceptance guards (`rustymetal::wsp::guards`), Inkling 2 multi-record T0 scoring with five-bucket filtering, `session.json` v1 persistence, and in-memory overlays with KV-cache fingerprinting, T0 AlphaEdit solves over cached covariance, v3 low-rank report operands, and PLE overlay cache semantics: [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md). Structural model pruning (`prune strip-vision` raw-byte multimodal stripping, `prune reap-collect` Exact-tier MoE tapping + T0 host `f64` `rustymetal.reap/1` accumulation, and `prune reap-slice` zero-dequant GGUF/Safetensors expert slicing): [FP_CONTRACT_PRUNE.md](FP_CONTRACT_PRUNE.md).
+
+The [HF bundle directory publication contract](FP_CONTRACT_WSP.md#hf-bundle-directory-publication)
+covers stage sync, the directory rename commit point, and parent sync outcomes.
 
 ## Intentional bit-changing spec updates
 

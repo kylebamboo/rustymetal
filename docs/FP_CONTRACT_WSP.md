@@ -1110,23 +1110,33 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   fails, it returns `Error::Internal`, marks the model mutated, clears the digest and
   advances `wsp_edit_epoch`. A successful apply inside an outer snapshot can still
   be rolled back through the normal session rules in §8.4.
-- The HF patcher refuses a source-aliasing output directory and refuses existing
-  symlinks, non-directory paths, and non-empty output directories. It reads target
-  bytes without mmap (including raw one-byte `F8_E8M0`) and patches shards staged
-  inside a sibling temporary directory (`O_NOFOLLOW`) guarded by RAII cleanup on
-  error. Copy fallback covers `EPERM`, `EACCES`, `EXDEV`, `EINVAL`, `ENOTSUP` and
-  `ENOSYS`; `--copy-shards` forces streaming copies. It stages all modified and
-  untouched shards, auxiliary files, and CLI sidecars (`wsp_patch_report.json` and
-  optional `patch_manifest.json`) into the staging directory, calls `sync_all` on
-  every staged file and `fsync` directly on the held staging directory descriptor
-  (propagating any stage-sync error fail-closed before `rename`), and publishes
-  the complete generation in a single directory `rename` commit point followed by
-  parent directory `fsync`. An error before the directory rename leaves the output
-  directory unpublished (or untouched if empty) and removes the staging directory;
-  a post-rename parent-directory `fsync` error affects durability confirmation and
-  the return status after the complete output directory is already visible. HF
-  patching still processes zero-gain entries. Dirty-only output omits untouched
-  shards and auxiliary files. See the [WSP CLI](CLI_WSP.md#rustymetal-wsp-apply-edits) for flag scope.
+
+#### HF bundle directory publication
+
+- The HF patcher refuses output that aliases the source directory, contains a resolved
+  source shard or auxiliary file, or is an existing symlink, non-directory, or non-empty
+  directory. It creates missing output parents before staging. It reads target bytes
+  without mmap, including raw one-byte `F8_E8M0`, and patches shards in a sibling stage
+  opened with `O_NOFOLLOW`. CoW copy fallback covers `EPERM`, `EACCES`, `EXDEV`,
+  `EINVAL`, `ENOTSUP` and `ENOSYS`. `--copy-shards` forces streaming copies.
+- The stage contains modified shards, untouched shards and auxiliary files in full
+  mode, and CLI sidecars (`wsp_patch_report.json` and the optional `patch_manifest.json`).
+  Dirty-only mode omits untouched shards and auxiliary files. HF patching still
+  processes zero-gain entries.
+- The patcher syncs every staged file and calls `sync_all` directly on the held
+  staging-directory descriptor. Any stage sync error aborts before publication.
+  The patcher rechecks the staging directory's device and inode and the destination's
+  eligibility before one directory `rename` publishes the complete output.
+- Before the rename, the cleanup guard attempts to remove the stage on error.
+  Cleanup is best effort. When a staging path type or identity mismatch is detected
+  by the creation or publication checks, the guard disarms to avoid removing a
+  replacement path.
+- After the rename the patcher syncs the parent directory. `EPERM`, `EACCES`,
+  `EINVAL`, `ENOTSUP` and the corresponding permission denied, invalid input or
+  unsupported error kinds produce a warning and a successful return. Other parent
+  sync failures return an I/O error after the complete output has become visible.
+
+[WSP CLI](CLI_WSP.md#rustymetal-wsp-apply-edits)
 
 #### Portable adapter export
 
