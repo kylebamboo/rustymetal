@@ -12,8 +12,7 @@ use crate::glm5::{
 use crate::nn::LlamaModel;
 use crate::steer::{
     AttentionOInputTap, AttentionWeightsTap, MlpActivationTap, check_attn_o_probe_cap,
-    check_attn_probe_cap, compute_key_window, exact_attention_weights, gather_leading_rows,
-    push_mlp_tap_arrays,
+    check_attn_probe_cap, compute_key_window, gather_leading_rows, push_mlp_tap_arrays,
 };
 use crate::{Array, BinaryOp, Error, MatmulImpl, Result};
 
@@ -73,6 +72,57 @@ pub(crate) fn try_probe_mlp_activations(
         return Some(probe_glm5_mlp_activations(model, g5, tokens, layers, token_positions, max_layers_per_pass));
     }
     None
+}
+
+/// Exact T2 MLA post-softmax attention weights `[H, Q, T_k]` using `Array::try_where` to select
+/// `-Inf` for future causal cells (`j > p`) instead of additive masking (`scores + (-Inf)`), so
+/// non-finite future scores (`+Inf`/`NaN`) never contaminate earlier visible rows (matching
+/// `reference::mla::mla_attention` / `mla_attention.metal` visible-prefix semantics).
+fn exact_mla_attention_weights(
+    q: &Array,
+    k: &Array,
+    head_dim: usize,
+    scale: f32,
+    query_positions: &[usize],
+    layer: usize,
+) -> Result<AttentionWeightsTap> {
+    let (h, t, d) = (q.shape()[1], q.shape()[2], q.shape()[3]);
+    let (dt, dev) = (q.dtype(), q.device());
+    let (key_offset, k_end) = compute_key_window(query_positions, 0);
+    let (t_k, q_len) = (k_end - key_offset, query_positions.len());
+    let (p_min, p_max) = (query_positions[0], query_positions[q_len - 1]);
+    let q_sub = if p_max - p_min + 1 == q_len {
+        q.try_slice(2, p_min, p_max + 1)?
+    } else {
+        let idx_u32: Vec<u32> = query_positions
+            .iter()
+            .map(|&p| u32::try_from(p).map_err(|_| Error::InvalidArgument(format!("query position {p} beyond u32::MAX"))))
+            .collect::<Result<_>>()?;
+        let idx_arr = Array::from_indices(&idx_u32, &[q_len], dev)?;
+        q.try_transpose(&[0, 2, 1, 3])?
+            .try_reshape(&[t, h * d])?
+            .try_take_rows(&idx_arr)?
+            .try_reshape(&[1, q_len, h, d])?
+            .try_transpose(&[0, 2, 1, 3])?
+    };
+    let k_sub = k.try_slice(2, key_offset, k_end)?;
+    let q5 = q_sub.try_reshape(&[1, 1, h, q_len, d])?;
+    let k5 = k_sub.try_reshape(&[1, 1, 1, t_k, d])?;
+    let sc = Array::scalar(scale, dev)?.try_astype(dt)?;
+    let s = q5.try_matmul(&k5.try_transpose(&[0, 1, 2, 4, 3])?)?.try_binary(&sc, BinaryOp::Mul)?;
+    let mut vis = vec![0u32; q_len * t_k];
+    for (qi, &p) in query_positions.iter().enumerate() {
+        let row = &mut vis[qi * t_k..(qi + 1) * t_k];
+        let end_j = (p + 1).min(k_end);
+        for j_abs in key_offset..end_j {
+            row[j_abs - key_offset] = 1;
+        }
+    }
+    let vis_mask = Array::from_indices(&vis, &[q_len, t_k], dev)?;
+    let neg_inf = Array::scalar(f32::NEG_INFINITY, dev)?.try_astype(dt)?;
+    let s_masked = Array::try_where(&vis_mask, &s, &neg_inf)?;
+    let weights = s_masked.try_softmax(-1)?.try_reshape(&[h, q_len, t_k])?;
+    Ok(AttentionWeightsTap { layer, head_dim, num_kv_heads: 1, key_offset, weights })
 }
 
 fn ds2_mla_q_kv(
@@ -221,7 +271,7 @@ pub(super) fn probe_deepseek2_attention_weights(
         let h_in = layer.input_norm.forward(&x)?;
         let (q_lat, z_new) = ds2_mla_q_kv(layer, ds, &h_in, t, &cos, &sin, q_temp.as_ref())?;
         if tap_mask[i] {
-            captured[i] = Some(exact_attention_weights(&q_lat, &z_new, dc.v_head_dim, 1, dc.attn_scale, 0, query_positions, i)?);
+            captured[i] = Some(exact_mla_attention_weights(&q_lat, &z_new, dc.v_head_dim, dc.attn_scale, query_positions, i)?);
             pending.push(i);
         }
         if i == stop_at {
@@ -385,6 +435,12 @@ pub(super) fn probe_deepseek2_mlp_activations(
 }
 
 fn init_glm5_streams(model: &LlamaModel, g5: &Glm5Extra, tokens: &[u32]) -> Result<(Array, Array, Array)> {
+    if model.steer.is_some() {
+        return Err(Error::Unsupported(format!(
+            "residual steering is not supported on {} models",
+            model.hybrid_arch_label()
+        )));
+    }
     let (c, dc, t, dev) = (&model.config, &g5.config.mla, tokens.len(), model.device);
     let (cos, sin) = crate::rope::scaled_tables(0, t, dc.qk_rope_head_dim, c.rope_theta, &c.rope_scaling, t as u64, dev)?;
     let emb = model.embed.forward(tokens, dev)?.try_reshape(&[1, t, c.hidden_size])?;
@@ -468,7 +524,7 @@ pub(super) fn probe_glm5_attention_weights(
             Glm5Mixer::Dsa(dsa) => {
                 let (q_lat, z_new, q_resid) = glm5_dsa_q_kv(dsa, g5, &h_in, t, &cos, &sin)?;
                 if tap_mask[i] {
-                    captured[i] = Some(exact_attention_weights(&q_lat, &z_new, dc.v_head_dim, 1, dc.attn_scale, 0, query_positions, i)?);
+                    captured[i] = Some(exact_mla_attention_weights(&q_lat, &z_new, dc.v_head_dim, dc.attn_scale, query_positions, i)?);
                     pending.push(i);
                 }
                 if i == stop_at {

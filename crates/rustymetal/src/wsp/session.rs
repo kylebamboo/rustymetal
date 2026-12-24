@@ -269,6 +269,9 @@ impl WeightEditSession {
                 {
                     return Err(Error::Unsupported(super::ops::GEMMA4_PLE_DIRECTIONAL_ERR.into()));
                 }
+                if super::ops::has_glm5_mhc(model) {
+                    return Err(Error::Unsupported(super::ops::GLM5_MHC_DIRECTIONAL_ERR.into()));
+                }
                 if !alpha.is_finite() {
                     return Err(Error::InvalidArgument(format!("alpha must be finite, got {alpha}")));
                 }
@@ -356,6 +359,9 @@ impl WeightEditSession {
                         "EditOp::AddRank1 is not supported on post-shortconv Inkling 2 models".into(),
                     ));
                 }
+                if super::ops::has_glm5_mhc(model) {
+                    return Err(Error::Unsupported(super::ops::GLM5_MHC_DIRECTIONAL_ERR.into()));
+                }
                 if !alpha.is_finite() {
                     return Err(Error::InvalidArgument(format!("alpha must be finite, got {alpha}")));
                 }
@@ -385,6 +391,9 @@ impl WeightEditSession {
             EditOp::ProjectExpertColumns {
                 layer, target, expert, cols, dir_f32, alpha, norm_preserving,
             } => {
+                if super::ops::has_glm5_mhc(model) {
+                    return Err(Error::Unsupported(super::ops::GLM5_MHC_DIRECTIONAL_ERR.into()));
+                }
                 if !alpha.is_finite() {
                     return Err(Error::InvalidArgument(format!("alpha must be finite, got {alpha}")));
                 }

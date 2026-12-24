@@ -234,6 +234,7 @@ pub fn classify_edit_target(name: &str) -> SafeTargetClass {
     // 3. mHC Sinkhorn biases.
     if segments.iter().any(|&seg| {
         matches!(seg, "b_pre" | "b_post" | "b_res" | "h_pre" | "h_post" | "h_res" | "mhc")
+            || seg.ends_with("_mhc")
     }) || lower.contains("b_pre")
         || lower.contains("b_post")
         || lower.contains("b_res")

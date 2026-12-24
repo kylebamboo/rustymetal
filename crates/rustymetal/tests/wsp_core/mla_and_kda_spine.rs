@@ -2,9 +2,7 @@
 //! Deterministic CPU/GPU `0-ULP` + LIFO rollback + frozen-target refusal + SafeTensors/CoW GGUF
 //! export tests for `wsp-mla-and-kda-spine` (`DeepSeek2`, `GLM-5`/`GLM-5.3`, and `KimiLinear`).
 
-#[path = "mla_and_kda_fixtures.rs"]
-mod fx;
-
+use crate::mla_and_kda_fixtures as fx;
 use crate::tmp_path::TmpPath;
 use crate::{TELEMETRY_LOCK, err_msg};
 use fx::{
@@ -16,17 +14,21 @@ use rustymetal::gguf::Gguf;
 use rustymetal::glm5::loop_core::Glm5LoopConfig;
 use rustymetal::glm5::model::Glm5Mixer;
 use rustymetal::nn::{FeedForward, Linear};
-use rustymetal::steer::MlpActivationKind;
+use rustymetal::steer::{MlpActivationKind, PositionTarget, ResidualSteer, SteerOp};
+use rustymetal::wsp::edit_bundle::{SafeTargetClass, classify_edit_target};
 use rustymetal::wsp::ops::check_safe_target_name;
 use rustymetal::wsp::report::{collect_patched_tensors, replay_edits_json};
 use rustymetal::wsp::{
-    ColumnTarget, EditOp, ExpertTarget, WeightEditSession, check_wsp_supported,
-    detach_mapped_float_wsp_targets, save_patched_gguf_cow,
+    ColumnTarget, EditOp, ExpertTarget, TensorTarget, WeightEditSession, check_wsp_supported,
+    detach_mapped_float_wsp_targets, locate_attention_heads, locate_attention_heads_differential,
+    locate_down_proj_columns, locate_moe_expert_columns, save_patched_gguf_cow,
 };
-use rustymetal::{Device, Error, ExecMode, safetensors};
+use rustymetal::{Array, Device, Error, ExecMode, safetensors};
 
 const MAPPED_REFUSAL: &str =
     "WSP in-place edit refused: weight Storage is file-mapped (call detach_mapped_float_wsp_targets before WeightEditSession::new)";
+const GLM5_MHC_DIRECTIONAL_REFUSAL: &str =
+    "wsp: residual-direction edits, locators, AddRank1, and MGS are not supported on GLM-5 mHC multi-stream layers (token-dependent H_post pullback)";
 
 fn safe_err(name: &str) -> String {
     format!("wsp: target {name} is frozen by default safe-target policy (decay/conv, MLA/DSA, mHC, or routed expert)")
@@ -360,11 +362,46 @@ fn glm5_kda_dsa_mhc_spine_probe_edit_rollback_and_exports_0ulp() {
         "model.layers.3.self_attn.o_proj.weight",
         "model.layers.3.mlp.shared_experts.down_proj.weight",
     ]);
+    drop(patches);
 
     let _g_sess = replay_edits_json(&mut mg, Some(&st_src), &sess.edits_json()).unwrap();
     assert_eq!(exact_logits_bits(&mg, &toks), edited_logits);
 
-    // 5. GLM-5.4 GlmLoop (`loop_cfg.is_some()`) remains fail-closed refused (deferred).
+    // 5. GLM-5 mHC fails closed on residual-direction locators, directional writes, AddRank1, and MGS,
+    //    while keeping explicit weight-space ops, probes, and export enabled; also check arch mismatch + steer refusal.
+    let d_res = vec![1.0_f64 / 32.0_f64.sqrt(); 32];
+    let d_f32: Vec<f32> = d_res.iter().map(|&x| x as f32).collect();
+    let kda0_before = match &mc.glm5.as_ref().unwrap().layers[0].mixer { Glm5Mixer::Kda(k) => lin_bits(&k.o_proj), _ => unreachable!() };
+    assert_eq!(err_msg(sess.apply(&mut mc, &EditOp::ProjectColumns { layer: 0, target: ColumnTarget::LinearAttnOut, cols: vec![0], dir_f32: d_f32.clone(), alpha: 0.5, norm_preserving: false }).unwrap_err()), GLM5_MHC_DIRECTIONAL_REFUSAL);
+    assert_eq!(err_msg(sess.apply(&mut mc, &EditOp::ProjectColumns { layer: 3, target: ColumnTarget::AttnOut, cols: vec![0], dir_f32: d_f32.clone(), alpha: 0.5, norm_preserving: false }).unwrap_err()), GLM5_MHC_DIRECTIONAL_REFUSAL);
+    assert_eq!(err_msg(sess.apply(&mut mc, &EditOp::AddRank1 { layer: 0, target: ColumnTarget::DenseMlp, cols: vec![0], u_f32: d_f32.clone(), v_f32: vec![1.0], alpha: 0.5 }).unwrap_err()), GLM5_MHC_DIRECTIONAL_REFUSAL);
+    sess.set_allow_routed_experts(true);
+    assert_eq!(err_msg(sess.apply(&mut mc, &EditOp::ProjectExpertColumns { layer: 3, target: ExpertTarget::MoeDown, expert: 0, cols: vec![0], dir_f32: d_f32.clone(), alpha: 0.5, norm_preserving: false }).unwrap_err()), GLM5_MHC_DIRECTIONAL_REFUSAL);
+    sess.set_allow_routed_experts(false);
+    assert_eq!(err_msg(sess.seed_protected_ffn_direction(0, &d_res).unwrap_err()), GLM5_MHC_DIRECTIONAL_REFUSAL);
+    assert_eq!(err_msg(sess.project_candidate(3, TensorTarget::AttnOut, &d_res).unwrap_err()), GLM5_MHC_DIRECTIONAL_REFUSAL);
+    assert_eq!(err_msg(sess.commit_direction(3, TensorTarget::SharedDown, &d_res).unwrap_err()), GLM5_MHC_DIRECTIONAL_REFUSAL);
+    assert_eq!(err_msg(locate_down_proj_columns(&mc, 0, ColumnTarget::LinearAttnOut, &d_res, None, None, 2).unwrap_err()), GLM5_MHC_DIRECTIONAL_REFUSAL);
+    assert_eq!(err_msg(locate_attention_heads(&mc, 3, &d_res, &[1.0; 4], &[0.5; 4], 2).unwrap_err()), GLM5_MHC_DIRECTIONAL_REFUSAL);
+    assert_eq!(err_msg(locate_attention_heads_differential(&mc, 3, &d_res, ao_c[2].as_ref().unwrap(), ao_c[2].as_ref().unwrap(), 2).unwrap_err()), GLM5_MHC_DIRECTIONAL_REFUSAL);
+    assert_eq!(err_msg(locate_moe_expert_columns(&mc, 3, ExpertTarget::MoeDown, &d_res, &mlp_c[1], &mlp_c[1], 2).unwrap_err()), GLM5_MHC_DIRECTIONAL_REFUSAL);
+    assert_eq!(match &mc.glm5.as_ref().unwrap().layers[0].mixer { Glm5Mixer::Kda(k) => lin_bits(&k.o_proj), _ => unreachable!() }, kda0_before);
+    // Explicit weight-space AddLowRank remains enabled on GLM-5 mHC.
+    sess.snapshot();
+    sess.apply(&mut mc, &EditOp::AddLowRank { layer: 0, target: ColumnTarget::LinearAttnOut, cols: Some(vec![0, 1]), rank: 1, u_f64: vec![0.1; 32], v_f64: vec![0.2, -0.1] }).unwrap();
+    assert!(sess.rollback(&mut mc).unwrap());
+    // GGUF arch mismatch refused on GLM-5 LinearAttnOut export; steer refused on GLM-5 probes.
+    let kimi_wrong = work.join("wrong_arch_kimi.gguf");
+    std::fs::write(&kimi_wrong, build_kimi_linear_gguf(0x4142)).unwrap();
+    let arch_err = save_patched_gguf_cow(&kimi_wrong, &work.join("bad_out.gguf"), &m_ssm, &s_ssm).unwrap_err();
+    assert!(matches!(arch_err, Error::Unsupported(_)));
+    assert!(err_msg(arch_err).contains("expected GLM-5 general.architecture"));
+    let mut steered = Gguf::open(&gguf_kda, Device::Cpu).unwrap().load_model().unwrap();
+    let steer_dir = Array::from_slice(&[0.0_f32; 32], &[32], Device::Cpu).unwrap();
+    steered.steer = Some(ResidualSteer::new(0, PositionTarget::All, SteerOp::AddDirection { dir: steer_dir, alpha: 1.0 }).unwrap());
+    assert!(matches!(steered.attention_o_inputs_at(&toks, &[0], None, 1), Err(Error::Unsupported(_))));
+
+    // 6. GLM-5.4 GlmLoop (`loop_cfg.is_some()`) remains fail-closed refused (deferred).
     let mut looped = Gguf::open(&gguf_kda, Device::Cpu).unwrap().load_model().unwrap();
     looped.glm5.as_mut().unwrap().config.loop_cfg = Some(Glm5LoopConfig {
         loop_start: 1, loop_end: 3, loop_cycles: 2, loop_swa_window: 8, loop_gate_norm_cast_bf16: true,
@@ -466,11 +503,16 @@ fn mla_kda_mhc_frozen_target_denylist_verbatim() {
         "model.layers.0.mhc.b_res",
         "blk.0.attn_mhc_pre.bias",
         "blk.0.ffn_mhc_res.bias",
+        "model.layers.0.attn_mhc.proj.weight",
+        "model.layers.0.ffn_mhc.proj.weight",
     ];
     for name in frozen {
         assert_eq!(err_msg(check_safe_target_name(name, false).unwrap_err()), safe_err(name));
         assert_eq!(err_msg(check_safe_target_name(name, true).unwrap_err()), safe_err(name), "opt-in routed experts must never unfreeze {name}");
     }
+    assert_eq!(classify_edit_target("model.layers.0.attn_mhc.proj.weight"), SafeTargetClass::RefusedMhcSinkhornBias);
+    assert_eq!(classify_edit_target("model.layers.0.ffn_mhc.proj.weight"), SafeTargetClass::RefusedMhcSinkhornBias);
+    assert_eq!(classify_edit_target("model.layers.0.self_attn.w_uv_proj.weight"), SafeTargetClass::RefusedMlaOrDsaBottleneck);
     for routed in ["blk.1.ffn_down_exps.weight", "model.layers.1.mlp.experts.0.down_proj.weight"] {
         assert_eq!(err_msg(check_safe_target_name(routed, false).unwrap_err()), safe_err(routed));
         check_safe_target_name(routed, true).unwrap();

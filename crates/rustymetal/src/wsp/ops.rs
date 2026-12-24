@@ -3,6 +3,7 @@
 
 #[path = "ops_spine.rs"]
 mod ops_spine;
+pub(crate) use ops_spine::{GLM5_MHC_DIRECTIONAL_ERR, has_glm5_mhc};
 
 use super::mutate::RawColumnBits;
 use crate::moe::Experts;
@@ -386,9 +387,10 @@ pub(crate) fn effective_dir_f64(
         }
         return normalize_f64(&pulled);
     }
-    let Some(g4) = &model.gemma4 else {
-        return normalize_f64(d_res);
-    };
+    if ops_spine::has_glm5_mhc(model) {
+        return Err(Error::Unsupported(ops_spine::GLM5_MHC_DIRECTIONAL_ERR.into()));
+    }
+    let Some(g4) = &model.gemma4 else { return normalize_f64(d_res); };
     if g4.ple.is_some() || g4.layers.iter().any(|l| l.ple.is_some()) {
         return Err(Error::Unsupported(GEMMA4_PLE_DIRECTIONAL_ERR.into()));
     }

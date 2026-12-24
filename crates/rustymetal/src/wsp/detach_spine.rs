@@ -4,7 +4,7 @@
 
 use super::{account_experts_quant, account_linear_quant, account_proj_quant};
 use crate::deepseek2::MlaQueryProj;
-use crate::glm5::model::Glm5Mixer;
+use crate::glm5::model::{Glm5DsaBlock, Glm5Mixer};
 use crate::nn::{FeedForward, LlamaModel, Mixer};
 use crate::{Error, Result};
 use std::collections::HashSet;
@@ -139,6 +139,22 @@ fn account_mla_q_quant(
     }
 }
 
+fn account_glm5_dsa_quant(
+    d: &Glm5DsaBlock,
+    skip_ids: &mut HashSet<usize>,
+    seen_logical: &mut HashSet<usize>,
+    logical_quant: &mut u64,
+) {
+    account_mla_q_quant(&d.q_proj, skip_ids, seen_logical, logical_quant);
+    account_linear_quant(&d.kv_a, skip_ids, seen_logical, logical_quant);
+    account_linear_quant(&d.o_proj, skip_ids, seen_logical, logical_quant);
+    if let Some(ix) = &d.indexer {
+        for l in [&ix.q_proj, &ix.k_proj, &ix.head_weights] {
+            account_linear_quant(l, skip_ids, seen_logical, logical_quant);
+        }
+    }
+}
+
 pub(super) fn account_mla_kda_quant(
     model: &LlamaModel,
     skip_ids: &mut HashSet<usize>,
@@ -179,16 +195,7 @@ pub(super) fn account_mla_kda_quant(
                         account_linear_quant(l, skip_ids, seen_logical, logical_quant);
                     }
                 }
-                Glm5Mixer::Dsa(d) => {
-                    account_mla_q_quant(&d.q_proj, skip_ids, seen_logical, logical_quant);
-                    account_linear_quant(&d.kv_a, skip_ids, seen_logical, logical_quant);
-                    account_linear_quant(&d.o_proj, skip_ids, seen_logical, logical_quant);
-                    if let Some(ix) = &d.indexer {
-                        for l in [&ix.q_proj, &ix.k_proj, &ix.head_weights] {
-                            account_linear_quant(l, skip_ids, seen_logical, logical_quant);
-                        }
-                    }
-                }
+                Glm5Mixer::Dsa(d) => account_glm5_dsa_quant(d, skip_ids, seen_logical, logical_quant),
             }
             for m in [&blk.attn_mhc, &blk.ffn_mhc].into_iter().flatten() {
                 if let Some(p) = &m.proj {
@@ -196,6 +203,16 @@ pub(super) fn account_mla_kda_quant(
                 }
             }
             account_ffn_quant(&blk.mlp, skip_ids, seen_logical, logical_quant);
+        }
+        if let Some(mtp) = &g5.mtp {
+            for b in &mtp.blocks {
+                account_linear_quant(&b.eh_proj, skip_ids, seen_logical, logical_quant);
+                account_glm5_dsa_quant(&b.dsa, skip_ids, seen_logical, logical_quant);
+                account_ffn_quant(&b.mlp, skip_ids, seen_logical, logical_quant);
+                if let Some(p) = &b.head_proj {
+                    account_linear_quant(p, skip_ids, seen_logical, logical_quant);
+                }
+            }
         }
     }
 }

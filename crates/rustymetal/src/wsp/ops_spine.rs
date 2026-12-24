@@ -10,6 +10,20 @@ use crate::glm5::model::Glm5Mixer;
 use crate::nn::{FeedForward, Linear, LlamaModel};
 use crate::{Error, Result};
 
+/// Verbatim refusal for residual-direction operations on GLM-5 mHC multi-stream models
+/// (whose token-dependent `H_post` write gains violate identity residual-direction pullback).
+pub(crate) const GLM5_MHC_DIRECTIONAL_ERR: &str =
+    "wsp: residual-direction edits, locators, AddRank1, and MGS are not supported on GLM-5 mHC multi-stream layers (token-dependent H_post pullback)";
+
+/// Returns `true` iff `model` is a GLM-5 model using multi-stream mHC residual mixing
+/// (`hc_mult > 1` or any layer carrying `attn_mhc` / `ffn_mhc`).
+pub(crate) fn has_glm5_mhc(model: &LlamaModel) -> bool {
+    model.glm5.as_ref().is_some_and(|g5| {
+        g5.config.hc_mult > 1
+            || g5.layers.iter().any(|l| l.attn_mhc.is_some() || l.ffn_mhc.is_some())
+    })
+}
+
 fn resolve_ffn_column(
     ffn: &FeedForward,
     layer: usize,

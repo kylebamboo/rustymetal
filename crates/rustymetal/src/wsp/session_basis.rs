@@ -91,6 +91,7 @@ pub(super) struct ModelFingerprint {
     pub(super) is_inkling2: bool,
     is_deepseek2: bool,
     is_glm5: bool,
+    is_glm5_mhc: bool,
 }
 
 impl ModelFingerprint {
@@ -238,6 +239,7 @@ impl ModelFingerprint {
             is_inkling2: model.inkling2.is_some(),
             is_deepseek2: model.deepseek2.is_some(),
             is_glm5: model.glm5.is_some(),
+            is_glm5_mhc: super::super::ops::has_glm5_mhc(model),
         }
     }
 
@@ -250,6 +252,7 @@ impl ModelFingerprint {
             && self.is_inkling2 == cur.is_inkling2
             && self.is_deepseek2 == cur.is_deepseek2
             && self.is_glm5 == cur.is_glm5
+            && self.is_glm5_mhc == cur.is_glm5_mhc
             && self.node_ids == cur.node_ids
             && self.ple_overlay_ids == cur.ple_overlay_ids
     }
@@ -305,6 +308,9 @@ impl WeightEditSession {
     pub fn seed_protected_ffn_direction(&mut self, layer: usize, d_raw: &[f64]) -> Result<()> {
         if self.fingerprint.is_gemma4_ple {
             return Err(Error::Unsupported(GEMMA4_PLE_DIRECTIONAL_ERR.into()));
+        }
+        if self.fingerprint.is_glm5_mhc {
+            return Err(Error::Unsupported(super::super::ops::GLM5_MHC_DIRECTIONAL_ERR.into()));
         }
         if layer >= self.fingerprint.num_layers {
             return Err(Error::InvalidArgument(format!(
@@ -377,6 +383,9 @@ impl WeightEditSession {
     ) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
         if self.fingerprint.is_gemma4_ple {
             return Err(Error::Unsupported(GEMMA4_PLE_DIRECTIONAL_ERR.into()));
+        }
+        if self.fingerprint.is_glm5_mhc {
+            return Err(Error::Unsupported(super::super::ops::GLM5_MHC_DIRECTIONAL_ERR.into()));
         }
         if layer >= self.fingerprint.num_layers {
             return Err(Error::InvalidArgument(format!(

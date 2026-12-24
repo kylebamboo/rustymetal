@@ -184,6 +184,9 @@ pub fn locate_down_proj_columns(
     top_k: usize,
 ) -> Result<Vec<ColumnScore>> {
     check_wsp_supported(model)?;
+    if super::ops::has_glm5_mhc(model) {
+        return Err(Error::Unsupported(super::ops::GLM5_MHC_DIRECTIONAL_ERR.into()));
+    }
     let (w, d_model, d_ff, _, pb) = resolve_column_target(model, layer, target)?;
     let d_eff = effective_dir_f64(model, layer, pb, d_res)?;
     let w_f32 = read_matrix_f32_slice(w, 0, d_model, d_ff)?;
@@ -247,6 +250,9 @@ pub fn locate_attention_heads(
     top_k: usize,
 ) -> Result<Vec<HeadScore>> {
     check_wsp_supported(model)?;
+    if super::ops::has_glm5_mhc(model) {
+        return Err(Error::Unsupported(super::ops::GLM5_MHC_DIRECTIONAL_ERR.into()));
+    }
     let (num_heads, hd) = super::detach::wsp_attn_head_geometry(model, layer)?;
     if neg_head_mass.len() != num_heads || pos_head_mass.len() != num_heads {
         return Err(Error::InvalidArgument(format!(
@@ -406,6 +412,9 @@ pub fn locate_moe_expert_columns(
     top_k: usize,
 ) -> Result<Vec<ColumnScore>> {
     check_wsp_supported(model)?;
+    if super::ops::has_glm5_mhc(model) {
+        return Err(Error::Unsupported(super::ops::GLM5_MHC_DIRECTIONAL_ERR.into()));
+    }
     let (w, num_e, d_model, d_ff, _, pb) = resolve_expert_target(model, layer, target, 0)?;
     let d_eff = effective_dir_f64(model, layer, pb, d_res)?;
 
