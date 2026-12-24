@@ -245,6 +245,8 @@ float WSP targets before constructing or restoring the session. The C11 and Pyth
 use the default routed-expert guard. Routed-expert column apply calls and state replay
 containing those operations return `RX_ERR_UNSUPPORTED`. Gemma 4 expert-scalar edits are
 governed by the scalar validation above.
+Direct column edit calls accept attention output, dense MLP, and shared-expert targets.
+The Qwen3.5 `LinearAttnOut` target is exposed by the Rust column edit API.
 Full flag/ABI notes: [CLI_WSP.md](CLI_WSP.md).
 
 ### Execution mode

@@ -17,6 +17,15 @@ expert-naming axiom, or an axiom targeting a standard MoE layer. In Rust, use
 `WeightEditSession::set_allow_routed_experts(true)` for live edits and the
 `*_with_routed_experts` APIs for JSON replay and session restoration.
 
+### Qwen3.5 linear-attention readout
+
+The Rust `ColumnTarget::LinearAttnOut` edits the untiled float Gated DeltaNet
+`linear_attn.out_proj.weight`. `LlamaModel::attention_o_inputs_at` captures the input to that
+projection in Hugging Face value-head order. The existing `--target attention` candidate selection
+in `edit` and `auto-deloop` uses full-attention output projections, as do the C11/Python attention
+head edit calls. Use the Rust column API to author a linear readout edit. The CLI can replay its
+ordered JSON ops with `apply-edits`. [WSP contract](FP_CONTRACT_WSP.md#23-llamamodelattention_o_inputs_at)
+
 ## 1. CLI `rustymetal wsp auto-deloop`
 
 ```bash
@@ -185,6 +194,11 @@ Unified checkpoint patcher auto-detecting `--model` (HF safetensors directory vs
   `--mtp-scale`, `--loop-layers`, `--no-mtp`, `--feedback-rounds`, `--max-scale-bump`) exit `2`
   on JSON `--edits`. JSON replay uses the [default routed-expert guard](#routed-expert-edits-and-replay).
 
+For `linear_attn_out` JSON ops, a single-file Qwen3.5/Qwen3.5-MoE mixed-float GGUF base is eligible when
+the selected `ssm_out` loads as an untiled float matrix. The CoW checkpoint writer validates the
+GGUF head metadata and writes the edited matrix back in disk head order. Replay refuses a target
+that still uses a tiled projection. [GGUF writeback contract](FP_CONTRACT_WSP.md#95-apfs-cow-float-patch-gguf-export-wspgguf_export)
+
 ```bash
 rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json|session_state.json|edit.safetensors> \
   --out <dir|file.gguf> [--scale <f>] [--loop-scale <f>] [--coda-scale <f>] [--mtp-scale <f>] \
@@ -256,6 +270,11 @@ single float factor delta and can differ from ordered replay. For loop-marked ch
 Routed-expert ops and PLE overlays are outside portable export. For typed replay and rounding,
 see [bundle and export contract](FP_CONTRACT_WSP.md#126-t0-mxfp8--fp8--bf16-frozen-scale-subspace-error-feedback--editsafetensors-interchange-referencemxfp8-wspedit_bundle).
 
+With a GGUF base, portable export refuses JSON `linear_attn_out` ops for all three `--format`
+values. Precomputed `edit.safetensors` factors take the factor export path and receive no
+`ssm_out` head reordering. For a patched checkpoint, use the JSON replay path in
+[`wsp apply-edits`](#rustymetal-wsp-apply-edits).
+
 ## 4. CLI `rustymetal wsp verify-quant`
 
 Verify how much of an edit survives GGUF quantisation using Edit-Delta SNR, delta cosine, and optional activation-weighted pooled SNR. This example uses a safetensors base reference and a float GGUF edited reference.
@@ -284,6 +303,10 @@ selected quantised column from each tensor's owning GGUF shard (`Gguf::tensor_fi
 supporting both single-file and split GGUFs. It processes report entries in ascending
 `(gguf_name, expert, col)` order and counts duplicate entries separately. See
 [FP_CONTRACT_WSP.md §12.5](FP_CONTRACT_WSP.md#125-post-edit-quantisation-verification-float-gguf-references--activation-weighted-pooled-snr-wspverify_quant).
+
+`verify-quant` refuses `linear_attn_out` / `ssm_out` targets even when all GGUF weights are
+float or `--imatrix` is omitted. Readout edits use HF column order, and the verifier has no
+conversion for GGUF disk head order.
 
 The JSON report includes `column_count`, `min_snr_delta_db`, `median_snr_delta_db`,
 `p05_snr_delta_db`, `min_delta_cosine`, `median_delta_cosine`, `outlier_flagged`,

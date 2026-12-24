@@ -7,6 +7,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- Qwen3.5 WSP supports Exact Gated DeltaNet readout taps and Rust `LinearAttnOut` column edits, with JSON replay and float checkpoint writeback. CoW GGUF checkpoint export restores the on-disk `ssm_out` head order. Portable export from a GGUF base refuses readout JSON ops, and `wsp verify-quant` refuses readout targets. [WSP CLI](docs/CLI_WSP.md#qwen35-linear-attention-readout)
 - `wsp cache-prelude` streams Exact-mode layers from supported HF safetensors directories through a two-slot ring, without mapping weights, and writes a `wsp-prelude-v1` activation file. [WSP CLI](docs/CLI_WSP.md#7-cli-rustymetal-wsp-cache-prelude)
 - WSP mutation refuses file-mapped storage across supported architectures. C11/Python session creation and restoration detach mapped float targets. Routed-expert column edits and JSON replay require opt-in. [WSP contract](docs/FP_CONTRACT_WSP.md#84-editop-rounding-special-value-rules--rollback-wspops-wspsession-wspmutate)
 - `serve` uses a per-request MTP depth controller in single-slot and batched decode, with caps for context length and live concurrency. `--pruned-draft-head` optionally loads an RMVF table to narrow eligible greedy draft projections. Target verification keeps the full vocabulary. [Serving reference](docs/SERVE_REFERENCE.md#speculative-decoding)
