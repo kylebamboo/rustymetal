@@ -509,6 +509,11 @@ pub(crate) fn load_parsed_session_state(
     check_ple_identity_match(model, parsed.ple_identity.as_ref())?;
     super::mutate::check_wsp_supported(model)?;
     validate_committed_keys_against_model(model, &parsed.committed_keys)?;
+    if model.gemma4.as_ref().is_some_and(|g4| g4.ple.is_some() || g4.layers.iter().any(|l| l.ple.is_some()))
+        && (!parsed.protected_ffn_basis.is_empty() || !parsed.committed_basis.is_empty())
+    {
+        return Err(Error::Unsupported(super::ops::GEMMA4_PLE_DIRECTIONAL_ERR.into()));
+    }
     for entry in &parsed.ops {
         super::ops::check_safe_edit_op(&entry.op, allow_routed_experts)?;
     }
@@ -724,10 +729,7 @@ mod tests {
         };
         sess_ops.applied_ops = vec![dummy_op; MAX_SESSION_OPS + 1];
         let err = sess_ops.save_state(&model, &state_path).unwrap_err().to_string();
-        assert!(
-            err.contains("exceeds maximum 65536"),
-            "unexpected ops cap error: {err}"
-        );
+        assert!(err.contains("exceeds maximum 65536"), "unexpected ops cap error: {err}");
         assert_eq!(std::fs::read(&state_path).unwrap(), sentinel);
 
         // 3. Exceeding serialized JSON byte cap (`MAX_WSP_JSON_BYTES` path via `save_session_state_with_limit`).
@@ -735,10 +737,7 @@ mod tests {
         let err = save_session_state_with_limit(&sess_ok, &model, &state_path, &[], 32)
             .unwrap_err()
             .to_string();
-        assert!(
-            err.contains("exceeds maximum allowed size (32 bytes)"),
-            "unexpected size cap error: {err}"
-        );
+        assert!(err.contains("exceeds maximum allowed size (32 bytes)"), "unexpected size cap error: {err}");
         assert_eq!(std::fs::read(&state_path).unwrap(), sentinel);
 
         let _ = std::fs::remove_dir_all(&dir);

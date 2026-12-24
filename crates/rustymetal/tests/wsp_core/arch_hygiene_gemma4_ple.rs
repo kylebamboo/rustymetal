@@ -22,7 +22,7 @@ use rustymetal::vision::ImageEmbedding;
 use rustymetal::vision::media::MediaStore;
 use rustymetal::wsp::report::{collect_patched_tensors, parse_edits_json_v2, replay_edits_json};
 use rustymetal::wsp::{
-    ColumnTarget, CovBuildConfig, CovCacheReader, CovTargetMode, EditOp, TensorTarget,
+    ColumnTarget, CovBuildConfig, CovCacheReader, CovTargetMode, EditOp, TargetKey, TensorTarget,
     WeightEditSession, build_cov_cache, cov_corpus_sha256, detach_mapped_float_wsp_targets,
     save_patched_gguf_cow,
 };
@@ -548,6 +548,10 @@ fn gemma4_e2b_ple_damp_ple_rows_edit_rollback_replay_and_gguf_refusal_0ulp() {
     assert_eq!(base_g, base_c);
     let MlpActivationKind::Dense { act: base_act_g } = &mg.mlp_activations_at(&toks, &[3], None, 1).unwrap()[0].kind else { unreachable!() };
     let base_act_bits = base_act_g.to_bits().unwrap();
+    let cov_cfg = CovBuildConfig { target_mode: CovTargetMode::Dense, layers: Some(vec![3]), skip_preflight: true, ..CovBuildConfig::default() };
+    let cov_base = work.join("e2b_cov_base.cov");
+    build_cov_cache(&mc, &toks, Some(&st_dir), &cov_base, &[], &cov_cfg).unwrap();
+    let cov_base_bytes = std::fs::read(&cov_base).unwrap();
 
     detach_mapped_float_wsp_targets(&mut mg).unwrap();
     detach_mapped_float_wsp_targets(&mut mc).unwrap();
@@ -607,6 +611,12 @@ fn gemma4_e2b_ple_damp_ple_rows_edit_rollback_replay_and_gguf_refusal_0ulp() {
     assert_ne!(damped_act_bits, base_act_bits, "damped PLE probe must differ from undamped baseline before matrix edit");
     assert_eq!(damped_act_bits, act_c.to_bits().unwrap(), "post-DampPleRows probe GPU == CPU 0-ULP");
 
+    // Base-W0 covariance build refuses active PLE damping overlay BEFORE creating output file.
+    let cov_mut_err = "wsp cov-build: WSP-mutated weights or active PLE damping overlay are unsupported for base-W0 covariance cache";
+    let cov_refused = work.join("e2b_cov_refused.cov");
+    assert_eq!(err_msg(build_cov_cache(&mg, &toks, Some(&st_dir), &cov_refused, &[], &cov_cfg).unwrap_err()), cov_mut_err);
+    assert!(!cov_refused.exists(), "refused cov_build after DampPleRows must not write file");
+
     for op in [&scale_op, &head_op, &lr_op] {
         sg.apply(&mut mg, op).unwrap();
         sc.apply(&mut mc, op).unwrap();
@@ -627,13 +637,58 @@ fn gemma4_e2b_ple_damp_ple_rows_edit_rollback_replay_and_gguf_refusal_0ulp() {
         "Gemma 4 E2B DampPleRows + Scale/AddLowRank replay 0-ULP"
     );
 
-    // LIFO rollback restores exact 0-ULP base logits (unwinding both DenseMlp and PleTable overlay).
+    // LIFO rollback restores exact 0-ULP base logits (unwinding both DenseMlp and PleTable overlay)
+    // and re-enables base-W0 `build_cov_cache` matching clean baseline 0-ULP (GPU == CPU).
     sg.rollback(&mut mg).unwrap();
+    sc.rollback(&mut mc).unwrap();
     assert_eq!(
         mg.logits_from_hidden(&mg.hidden_states(&toks).unwrap()).unwrap().to_bits().unwrap(),
         base_g,
         "Gemma 4 E2B LIFO rollback 0-ULP"
     );
+    let cov_post_g = work.join("e2b_cov_post_g.cov");
+    let cov_post_c = work.join("e2b_cov_post_c.cov");
+    build_cov_cache(&mg, &toks, Some(&st_dir), &cov_post_g, &[], &cov_cfg).unwrap();
+    build_cov_cache(&mc, &toks, Some(&st_dir), &cov_post_c, &[], &cov_cfg).unwrap();
+    assert_eq!(std::fs::read(&cov_post_g).unwrap(), cov_base_bytes, "post-rollback GPU cov == clean baseline 0-ULP");
+    assert_eq!(std::fs::read(&cov_post_c).unwrap(), cov_base_bytes, "post-rollback CPU cov == clean baseline 0-ULP");
+
+    // Direct PleTable alias damping (with `wsp_mutated == false`) also fails closed before file creation.
+    let alias_tbl = mg.gemma4.as_ref().unwrap().ple.as_ref().unwrap().table.clone();
+    let prev_ov = alias_tbl.apply_row_damping(0, &[2], 0.25).unwrap();
+    assert!(!mg.wsp_mutated());
+    let cov_alias_refused = work.join("e2b_cov_alias_refused.cov");
+    assert_eq!(err_msg(build_cov_cache(&mg, &toks, Some(&st_dir), &cov_alias_refused, &[], &cov_cfg).unwrap_err()), cov_mut_err);
+    assert!(!cov_alias_refused.exists(), "refused cov_build on direct PleTable alias overlay must not write file");
+    alias_tbl.restore_row_overlay(&prev_ov);
+
+    // Persisted session.json preserves committed_keys (low-rank) while refusing nonempty directional basis maps on PLE.
+    let mut sess_ple = WeightEditSession::new(&mg).unwrap();
+    sess_ple.apply(&mut mg, &damp_op).unwrap();
+    sess_ple.apply(&mut mg, &lr_op).unwrap();
+    let mut key64 = vec![0.0_f64; 64];
+    key64[1] = 1.0;
+    sess_ple.push_committed_keys(TargetKey::DenseMlp(3), vec![key64.clone()]).unwrap();
+    let sess_ok_path = work.join("e2b_ok_session.json");
+    sess_ple.save_state(&mg, &sess_ok_path).unwrap();
+    let mut m_load_ok = LlamaModel::load(&st_dir, Device::Cpu).unwrap();
+    let s_load_ok = WeightEditSession::load_state(&mut m_load_ok, &sess_ok_path).unwrap();
+    assert_eq!(s_load_ok.committed_keys(TargetKey::DenseMlp(3)), &[key64]);
+    let ok_json = std::fs::read_to_string(&sess_ok_path).unwrap();
+    let mut e0 = vec![format!("{:016x}", 0.0_f64.to_bits()); 32];
+    e0[0] = format!("{:016x}", 1.0_f64.to_bits());
+    let vec_json = e0.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(",");
+    for (needle, repl) in [
+        ("\"protected_ffn_basis\":{}", format!("\"protected_ffn_basis\":{{\"0\":[[{vec_json}]]}}")),
+        ("\"committed_basis\":[]", format!("\"committed_basis\":[{{\"layer\":0,\"target\":\"shared_down\",\"expert\":null,\"vectors_f64_bits_hex\":[[{vec_json}]]}}]")),
+    ] {
+        assert!(ok_json.contains(needle), "expected {needle} in session.json");
+        let bad_path = work.join("e2b_bad_basis_session.json");
+        std::fs::write(&bad_path, ok_json.replacen(needle, &repl, 1)).unwrap();
+        let mut m_fresh = LlamaModel::load(&st_dir, Device::Cpu).unwrap();
+        assert_eq!(err_msg(WeightEditSession::load_state(&mut m_fresh, &bad_path).err().unwrap()), ple_dir_err);
+        assert!(!m_fresh.wsp_mutated());
+    }
 
     // CoW GGUF export preserves verbatim `PleTable(0)` Error::Unsupported refusal with zero output file.
     let gg_path = work.join("e2b.gguf");
