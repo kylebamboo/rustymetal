@@ -38,7 +38,7 @@ impl Default for ServeKnobs {
             kv_quant: "none".into(),
             slots: 2,
             prefill_chunk: 512,
-            profile: "balanced".into(),
+            profile: "auto".into(),
             pruned_draft_head: "off".into(),
         }
     }

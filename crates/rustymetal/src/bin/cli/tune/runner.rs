@@ -17,8 +17,8 @@ use rustymetal::nn::LlamaModel;
 use rustymetal::offload::OffloadOptions;
 use rustymetal::preflight::{self, Facts};
 use rustymetal::preflight::autotune::{
-    KnobSolveRequest, KvChoice, ModelByteInventory, SolvedKnobs, autotune_memory_budget,
-    solve_knobs,
+    KnobSolveRequest, KvChoice, ModelByteInventory, ServeProfile, SolvedKnobs,
+    autotune_memory_budget, solve_knobs,
 };
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{AttnImpl, Device, Dtype, ExecMode, set_active_t1_thresholds};
@@ -157,7 +157,7 @@ pub struct LiveModelEvaluator {
     tok: Tokenizer,
     ctx_len: usize,
     decode_steps: usize,
-    metric_profile: String,
+    metric_profile: ServeProfile,
     panel_tokens: Vec<u32>,
     watchdog_limits: WatchdogLimits,
 }
@@ -167,7 +167,7 @@ impl LiveModelEvaluator {
         model_path: &Path,
         ctx_len: usize,
         decode_steps: usize,
-        metric_profile: String,
+        metric_profile: ServeProfile,
         watchdog_limits: WatchdogLimits,
     ) -> Result<Self, String> {
         let offload = OffloadOptions::default();
@@ -302,9 +302,11 @@ impl LiveModelEvaluator {
         drop(caches);
         rustymetal::alloc::clear_cache();
 
-        let (primary, secondary) = match self.metric_profile.as_str() {
-            "latency" => (prefill_tps, decode_tps),
-            _ => (decode_tps, prefill_tps),
+        let (primary, secondary) = match self.metric_profile {
+            ServeProfile::Interactive | ServeProfile::Desktop => (prefill_tps, decode_tps),
+            ServeProfile::Auto | ServeProfile::Code | ServeProfile::Team | ServeProfile::Batch => {
+                (decode_tps, prefill_tps)
+            }
         };
         Ok(ArmMetrics { primary, secondary })
     }

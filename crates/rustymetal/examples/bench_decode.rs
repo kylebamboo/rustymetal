@@ -42,7 +42,7 @@ fn main() -> Result<()> {
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     let usage = || -> ! {
         eprintln!(
-            "usage: rustymetal bench-decode [--model PATH | <model-dir|file.gguf>] [--steps N | steps=50] [--context N | context=20] [--tq=N] [--profile] [--trace] [--timeline] [--mem-trace] [--exact|--t2] [--cpu] [--prefetch] [--no-mmap] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--f32-residual] [--offload auto|none|engram|moe|layer] [--mem-budget-mib N] [--moe-cache-mib N] [--ple|--shard PATH] [--engram PATH]"
+            "usage: rustymetal bench-decode [--model PATH | <model-dir|file.gguf>] [--steps N | steps=50] [--context N | context=20] [--tq=N] [--profile] [--trace] [--timeline] [--mem-trace] [--exact|--t2] [--cpu] [--prefetch] [--no-mmap] [--attn exact|flash] [--matmul exact|split-k] [--kv-dtype=bf16|f16|f32|default] [--kv-quant=none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--f32-residual] [--offload auto|none|engram|moe|layer] [--mem-budget BYTES] [--mem-budget-mib N] [--moe-cache-mib N] [--ple|--shard PATH] [--engram PATH]"
         );
         std::process::exit(2)
     };

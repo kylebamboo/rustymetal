@@ -358,3 +358,64 @@ fn wsp_allow_routed_experts_requires_wsp_patch_and_cli_rejection() {
         "{err}"
     );
 }
+
+#[test]
+fn models_config_refuses_mtp_with_draft_model() {
+    // Per-model `"mtp_draft_k" (> 0)` + `"draft_model"` fails closed with exact pinned string.
+    let bad = r#"{
+        "models": [
+            { "alias": "a", "path": "/tmp/a.gguf" },
+            { "alias": "b", "path": "/tmp/b.gguf", "mtp_draft_k": 2, "draft_model": "/tmp/d.gguf" }
+        ]
+    }"#;
+    let err = parse_router_config_json(bad).unwrap_err();
+    assert_eq!(
+        err,
+        Error::InvalidArgument(
+            "models[1]: \"mtp_draft_k\" (> 0) cannot be combined with \"draft_model\" (choose one speculative decoder)".into()
+        )
+    );
+
+    // Inherited from `"defaults"` also fails closed.
+    let bad_def = r#"{
+        "defaults": { "mtp_draft_k": 1 },
+        "models": [ { "alias": "a", "path": "/tmp/a.gguf", "draft_model": "/tmp/d.gguf" } ]
+    }"#;
+    let err = parse_router_config_json(bad_def).unwrap_err();
+    assert_eq!(
+        err,
+        Error::InvalidArgument(
+            "models[0]: \"mtp_draft_k\" (> 0) cannot be combined with \"draft_model\" (choose one speculative decoder)".into()
+        )
+    );
+
+    // `"mtp_draft_k": 0` or omitted `"mtp_draft_k"` with `"draft_model"` stays valid.
+    let ok = parse_router_config_json(
+        r#"{
+            "models": [
+                { "alias": "a", "path": "/tmp/a.gguf", "mtp_draft_k": 0, "draft_model": "/tmp/d.gguf" },
+                { "alias": "b", "path": "/tmp/b.gguf", "draft_model": "/tmp/d.gguf" }
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(ok.models[0].serve.mtp_draft_k, Some(0));
+    assert_eq!(ok.models[1].serve.mtp_draft_k, None);
+
+    // `models.json` `"profile"` strictly rejects legacy `tune` aliases.
+    for legacy in ["latency", "balanced", "throughput"] {
+        let j = format!(r#"{{ "models": [ {{ "alias": "a", "path": "/tmp/a.gguf", "profile": "{legacy}" }} ] }}"#);
+        let err = parse_router_config_json(&j).unwrap_err();
+        assert_eq!(
+            err,
+            Error::InvalidArgument(format!(
+                "unknown --profile {legacy:?} (expected auto, interactive, code, desktop, team, or batch)"
+            ))
+        );
+    }
+
+    // `--models-config` CLI check refuses `--draft-k` and `--mem-budget`.
+    let err = check_models_config_cli_flags(["--draft-k", "--mem-budget"]).unwrap_err().to_string();
+    assert!(err.contains("--draft-k (no --models-config equivalent)"), "{err}");
+    assert!(err.contains("--mem-budget (no --models-config equivalent)"), "{err}");
+}

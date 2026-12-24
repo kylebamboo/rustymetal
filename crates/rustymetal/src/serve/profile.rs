@@ -2,10 +2,17 @@
 //! load-time [`ServeProfilePolicy`], and Pillar 3 tile-slack cooperative prefill chunk sizing
 //! ([`CoopChunkPolicy`]).
 
+use super::ServeConfig;
 use super::radix::EngineSlot;
-use crate::kvcache::KvCacheConfig;
+use crate::kvcache::{KvCacheConfig, KvQuant};
 use crate::nn::LlamaModel;
-use crate::{Device, Error, Result};
+use crate::preflight::autotune::{
+    KvChoice, TuneProfileKey, TunedServeKnobs, apply_serve_tune_profile_entry,
+    current_tune_profile_key, detect_model_arch,
+};
+pub use crate::preflight::autotune::ServeProfile;
+use crate::{Device, ExecMode, T1Thresholds};
+use std::path::Path;
 
 /// Bounded `RadixPrefixCache` entry cap under `--profile code`.
 pub const CODE_RADIX_CAP: usize = 32;
@@ -21,55 +28,167 @@ pub const TILE_SLACK_MIN_CHUNK: usize = 16;
 /// GEMM M-tile width (`BM = 64`) used by Pillar 3 tile-slack piggybacking.
 pub const TILE_SLACK_TILE_M: usize = 64;
 
-/// Adaptive serving throughput vs. latency profile
-/// (`--profile auto|interactive|code|desktop|team|batch`).
+/// Explicit single-model `serve` CLI flags that take strict L1 precedence over
+/// `tune_profile.json` `serve_knobs`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum ServeProfile {
-    /// Switch automatically between the architecture-aware interactive floor and full batch
-    /// prefill based on pending queue depth, slot saturation, and streaming mode.
-    #[default]
-    Auto,
-    /// Pin cooperative prefill to the architecture-aware floor (`512` dense, `512..=2048` MoE)
-    /// for smooth interactive SSE inter-token latency.
-    Interactive,
-    /// Multi-agent coding swarm profile: tile-slack `c = 2`, bounded larger `RadixPrefixCache`
-    /// (`cap = 32`, `max_bytes <= 8 GiB`), grammar DFA LRU `<= 32`, and pre-warmed JSON grammar.
-    Code,
-    /// Always-on personal desktop profile: foreground `stream: true` priority (`c = 1` whenever
-    /// any streaming slot is actively decoding) and zero host-CPU drafting contention.
-    Desktop,
-    /// Small-team multi-connection profile: tile-slack `c = 2` with host-CPU drafting enabled.
-    Team,
-    /// Pin cooperative prefill to the full chunk size (up to `2048`, capped by memory headroom)
-    /// for maximum batch throughput (`filings/hr`).
-    Batch,
+pub struct ExplicitServeFlags {
+    pub mtp: bool,
+    pub kv_quant: bool,
+    pub kv_dtype: bool,
+    pub slots: bool,
+    pub slots_auto: bool,
+    pub prefill_chunk: bool,
+    pub profile: bool,
+    pub pruned_draft_head: bool,
+    pub low_mem: bool,
+    pub draft_model: bool,
 }
 
-impl ServeProfile {
-    pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "auto" => Ok(ServeProfile::Auto),
-            "interactive" => Ok(ServeProfile::Interactive),
-            "code" => Ok(ServeProfile::Code),
-            "desktop" => Ok(ServeProfile::Desktop),
-            "team" => Ok(ServeProfile::Team),
-            "batch" => Ok(ServeProfile::Batch),
-            other => Err(Error::InvalidArgument(format!(
-                "unknown --profile {other:?} (expected auto, interactive, code, desktop, team, or batch)"
-            ))),
-        }
-    }
+/// Model capability flags gating which persisted `serve_knobs` may safely apply.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServeModelCapabilities {
+    pub has_mtp: bool,
+    pub has_rmvf_table: bool,
+    pub requires_single_slot: bool,
+    pub supports_tq4_kv: bool,
+}
 
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            ServeProfile::Auto => "auto",
-            ServeProfile::Interactive => "interactive",
-            ServeProfile::Code => "code",
-            ServeProfile::Desktop => "desktop",
-            ServeProfile::Team => "team",
-            ServeProfile::Batch => "batch",
+impl ServeModelCapabilities {
+    /// Inspect a loaded single-model `serve` instance and its model path (zero weight mutation).
+    pub fn for_model(model: &LlamaModel, model_path: &Path, cfg: &ServeConfig) -> Self {
+        let has_mtp = model.mtp_head().is_some() && model.adapter.is_none();
+        let has_rmvf_table = cfg
+            .pruned_draft_head_table
+            .as_ref()
+            .map_or_else(|| crate::mtp::default_pruned_head_table_path(Some(model_path)), Clone::clone)
+            .is_file();
+        let requires_single_slot =
+            model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing());
+        let supports_tq4_kv = model.deepseek2.is_none()
+            && model.glm5.is_none()
+            && cfg.kv_config.window.is_none()
+            && model
+                .new_cache_with(KvCacheConfig { quant: Some(KvQuant::Tq4), ..cfg.kv_config })
+                .is_ok();
+        Self { has_mtp, has_rmvf_table, requires_single_slot, supports_tq4_kv }
+    }
+}
+
+/// Apply validated `tune_profile.json` `serve_knobs` strictly below explicit CLI flags,
+/// `--low-mem`, `--embeddings`, `--slots auto`, and model capability gates.
+///
+/// Returns the ordered list of `key=value` entries actually applied for 1-line provenance logging.
+pub fn apply_tuned_serve_knobs(
+    cfg: &mut ServeConfig,
+    knobs: &TunedServeKnobs,
+    explicit: ExplicitServeFlags,
+    caps: ServeModelCapabilities,
+) -> Vec<String> {
+    if cfg.embeddings_only {
+        return Vec::new();
+    }
+    let mut applied = Vec::new();
+    if let Some(k) = knobs.spec_k
+        && !explicit.mtp
+        && !explicit.draft_model
+        && caps.has_mtp
+        && !(k > 0 && cfg.kv_config.quant.is_some_and(|q| q.is_tq4()))
+    {
+        cfg.mtp_draft_k = Some(k);
+        applied.push(format!("spec_k={k}"));
+    }
+    if let Some(choice) = knobs.kv_quant
+        && !explicit.kv_quant
+        && !explicit.low_mem
+    {
+        match choice {
+            KvChoice::F16 => {
+                cfg.kv_config.quant = None;
+                applied.push("kv_quant=none".into());
+            }
+            KvChoice::Tq4 => {
+                let mtp_or_draft_active =
+                    explicit.draft_model || (caps.has_mtp && cfg.mtp_draft_k != Some(0));
+                if caps.supports_tq4_kv && cfg.kv_config.window.is_none() && !mtp_or_draft_active {
+                    cfg.kv_config.quant = Some(KvQuant::Tq4);
+                    applied.push("kv_quant=tq4".into());
+                }
+            }
         }
     }
+    if let Some(slots) = knobs.slots
+        && !explicit.slots
+        && !explicit.slots_auto
+        && (!caps.requires_single_slot || slots == 1)
+    {
+        cfg.slots = slots;
+        applied.push(format!("slots={slots}"));
+    }
+    if let Some(chunk) = knobs.prefill_chunk
+        && !explicit.prefill_chunk
+        && !explicit.low_mem
+    {
+        cfg.prefill_chunk = chunk;
+        cfg.kv_config.prefill_chunk = Some(chunk);
+        applied.push(format!("prefill_chunk={chunk}"));
+    }
+    if let Some(prof) = knobs.profile
+        && !explicit.profile
+    {
+        cfg.profile = prof;
+        applied.push(format!("profile={}", prof.as_str()));
+    }
+    if let Some(raw_pdh) = knobs.pruned_draft_head
+        && !explicit.pruned_draft_head
+        && !explicit.draft_model
+        && caps.has_mtp
+        && let Ok(mode) = crate::mtp::PrunedDraftHeadMode::parse(raw_pdh)
+        && (!mode.is_enabled() || (caps.has_rmvf_table && cfg.mtp_draft_k != Some(0)))
+    {
+        cfg.pruned_draft_head = mode;
+        applied.push(format!("pruned_draft_head={}", mode.as_str()));
+    }
+    applied
+}
+
+/// Format the verbatim 1-line stderr provenance log when `tune_profile.json` is applied.
+pub fn format_applied_tune_profile_notice(
+    arch: &str,
+    t1: T1Thresholds,
+    applied_knobs: &[String],
+) -> String {
+    let t1_state = if t1 == T1Thresholds::DEFAULT { "default" } else { "custom" };
+    let knobs = if applied_knobs.is_empty() { "none".to_string() } else { applied_knobs.join(", ") };
+    format!("serve: applied tune_profile.json (arch={arch}; t1={t1_state}; serve_knobs: {knobs})")
+}
+
+/// Resolve and apply `tune_profile.json` (Tier T1 thresholds + non-overridden `serve_knobs`) for
+/// single-model `rustymetal serve`, returning any 1-line stderr provenance/warning message.
+pub fn apply_serve_tune_profile_for_model(
+    profile_path: Option<&Path>,
+    model_path: &Path,
+    model: &LlamaModel,
+    cfg: &mut ServeConfig,
+    explicit: ExplicitServeFlags,
+    exec_mode: ExecMode,
+    cpu: bool,
+) -> Option<String> {
+    if cfg.no_tune_profile || cpu || exec_mode == ExecMode::Exact {
+        let empty = TuneProfileKey {
+            chip_name: String::new(), macos_build: String::new(),
+            rustymetal_git_sha: String::new(), model_arch: String::new(),
+        };
+        return apply_serve_tune_profile_entry(profile_path, &empty, exec_mode, cpu, cfg.no_tune_profile).notice;
+    }
+    let arch = detect_model_arch(model_path)?;
+    let key = current_tune_profile_key(arch.clone());
+    let res = apply_serve_tune_profile_entry(profile_path, &key, exec_mode, cpu, cfg.no_tune_profile);
+    if !res.applied { return res.notice; }
+    let applied_knobs = res.serve_knobs.as_ref().map_or_else(Vec::new, |knobs| {
+        let caps = ServeModelCapabilities::for_model(model, model_path, cfg);
+        apply_tuned_serve_knobs(cfg, knobs, explicit, caps)
+    });
+    Some(format_applied_tune_profile_notice(&arch, res.t1_thresholds, &applied_knobs))
 }
 
 /// Boot-time serving policy derived strictly from [`ServeProfile`] and load-time model geometry
@@ -533,5 +652,84 @@ mod tests {
         let radix = RadixPrefixCache::new_with_limits(4, pol.radix_cap, pol.radix_max_bytes);
         assert_eq!(radix.cap(), super::CODE_RADIX_CAP);
         assert_eq!(radix.max_bytes(), 4 << 30);
+    }
+
+    #[test]
+    fn tuned_serve_knobs_precedence_caps_and_provenance() {
+        use super::{
+            ExplicitServeFlags, ServeModelCapabilities, apply_tuned_serve_knobs,
+            format_applied_tune_profile_notice,
+        };
+        use crate::kvcache::KvQuant;
+        use crate::mtp::PrunedDraftHeadMode;
+        use crate::preflight::autotune::{KvChoice, TunedServeKnobs};
+        use crate::serve::ServeConfig;
+        use crate::T1Thresholds;
+
+        let knobs = TunedServeKnobs {
+            spec_k: Some(2), kv_quant: Some(KvChoice::Tq4), slots: Some(4),
+            prefill_chunk: Some(512), profile: Some(ServeProfile::Code), pruned_draft_head: Some("auto"),
+        };
+        let all_caps = ServeModelCapabilities {
+            has_mtp: true, has_rmvf_table: true, requires_single_slot: false, supports_tq4_kv: true,
+        };
+
+        // 1. MTP active (spec_k=2) forbids TQ4 KV even when supports_tq4_kv=true; other 5 knobs apply.
+        let mut cfg = ServeConfig::default();
+        let applied = apply_tuned_serve_knobs(&mut cfg, &knobs, ExplicitServeFlags::default(), all_caps);
+        assert_eq!(applied, vec!["spec_k=2", "slots=4", "prefill_chunk=512", "profile=code", "pruned_draft_head=auto"]);
+        assert_eq!((cfg.mtp_draft_k, cfg.kv_config.quant, cfg.slots, cfg.prefill_chunk, cfg.profile, cfg.pruned_draft_head),
+            (Some(2), None, 4, 512, ServeProfile::Code, PrunedDraftHeadMode::Auto));
+        assert_eq!(
+            format_applied_tune_profile_notice("qwen3", T1Thresholds::DEFAULT, &applied),
+            "serve: applied tune_profile.json (arch=qwen3; t1=default; serve_knobs: spec_k=2, slots=4, prefill_chunk=512, profile=code, pruned_draft_head=auto)"
+        );
+
+        // 2. Non-MTP model skips spec_k & pruned_draft_head, applies TQ4 when supported, skips when MLA/unsupported.
+        let mut cfg_dense = ServeConfig::default();
+        let dense_caps = ServeModelCapabilities { has_mtp: false, ..all_caps };
+        let app_dense = apply_tuned_serve_knobs(&mut cfg_dense, &knobs, ExplicitServeFlags::default(), dense_caps);
+        assert_eq!(app_dense, vec!["kv_quant=tq4", "slots=4", "prefill_chunk=512", "profile=code"]);
+        assert_eq!(cfg_dense.kv_config.quant, Some(KvQuant::Tq4));
+        let mut cfg_mla = ServeConfig::default();
+        let mla_caps = ServeModelCapabilities { has_mtp: false, supports_tq4_kv: false, ..all_caps };
+        assert_eq!(apply_tuned_serve_knobs(&mut cfg_mla, &knobs, ExplicitServeFlags::default(), mla_caps),
+            vec!["slots=4", "prefill_chunk=512", "profile=code"]);
+
+        // 3. Explicit CLI flags, --low-mem, --slots auto, --embeddings, --draft-model, and caps all win.
+        let mut cfg_cli = ServeConfig {
+            slots: 1, prefill_chunk: 1024, profile: ServeProfile::Desktop, mtp_draft_k: Some(1),
+            pruned_draft_head: PrunedDraftHeadMode::Blocks256, ..ServeConfig::default()
+        };
+        let all_exp = ExplicitServeFlags {
+            mtp: true, kv_quant: true, kv_dtype: false, slots: true, slots_auto: false,
+            prefill_chunk: true, profile: true, pruned_draft_head: true, low_mem: false, draft_model: false,
+        };
+        assert!(apply_tuned_serve_knobs(&mut cfg_cli, &knobs, all_exp, all_caps).is_empty());
+        assert_eq!((cfg_cli.slots, cfg_cli.prefill_chunk, cfg_cli.profile, cfg_cli.mtp_draft_k, cfg_cli.pruned_draft_head),
+            (1, 1024, ServeProfile::Desktop, Some(1), PrunedDraftHeadMode::Blocks256));
+
+        let mut cfg_low = ServeConfig { prefill_chunk: 512, ..ServeConfig::default() };
+        let app_low = apply_tuned_serve_knobs(&mut cfg_low, &knobs, ExplicitServeFlags { low_mem: true, slots_auto: true, ..Default::default() }, dense_caps);
+        assert_eq!(app_low, vec!["profile=code"]);
+        assert_eq!((cfg_low.kv_config.quant, cfg_low.slots, cfg_low.prefill_chunk), (None, 2, 512));
+
+        let mut cfg_emb = ServeConfig { embeddings_only: true, ..ServeConfig::default() };
+        assert!(apply_tuned_serve_knobs(&mut cfg_emb, &knobs, ExplicitServeFlags::default(), all_caps).is_empty());
+        let custom_t1 = T1Thresholds { t1_gemm_min_m: 12, ..T1Thresholds::DEFAULT };
+        assert_eq!(format_applied_tune_profile_notice("glm5", custom_t1, &[]),
+            "serve: applied tune_profile.json (arch=glm5; t1=custom; serve_knobs: none)");
+
+        // 4. Gemma 4 single-slot gate & missing RMVF table gate & explicit TQ4 vs tuned spec_k.
+        let mut cfg_g4 = ServeConfig::default();
+        let g4_caps = ServeModelCapabilities { has_mtp: true, has_rmvf_table: false, requires_single_slot: true, supports_tq4_kv: true };
+        let app_g4 = apply_tuned_serve_knobs(&mut cfg_g4, &knobs, ExplicitServeFlags::default(), g4_caps);
+        assert_eq!(app_g4, vec!["spec_k=2", "prefill_chunk=512", "profile=code"]);
+        assert_eq!((cfg_g4.slots, cfg_g4.pruned_draft_head), (2, PrunedDraftHeadMode::Off));
+        let mut cfg_tq4 = ServeConfig::default();
+        cfg_tq4.kv_config.quant = Some(KvQuant::Tq4);
+        let app_tq4 = apply_tuned_serve_knobs(&mut cfg_tq4, &knobs, ExplicitServeFlags { kv_quant: true, ..Default::default() }, all_caps);
+        assert!(!app_tq4.iter().any(|s| s.starts_with("spec_k=")));
+        assert_eq!(cfg_tq4.mtp_draft_k, None);
     }
 }

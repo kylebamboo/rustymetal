@@ -21,15 +21,7 @@ pub fn parse_pruned_draft_head(val: &str) -> Result<crate::mtp::PrunedDraftHeadM
 
 /// Parse a binary byte size string (`123`, `64K`, `512M`, `48G`, `1T`).
 pub fn parse_byte_size(s: &str) -> Option<u64> {
-    let s = s.trim();
-    let (num, mul) = match s.char_indices().last()? {
-        (i, 'k' | 'K') => (&s[..i], 1u64 << 10),
-        (i, 'm' | 'M') => (&s[..i], 1 << 20),
-        (i, 'g' | 'G') => (&s[..i], 1 << 30),
-        (i, 't' | 'T') => (&s[..i], 1 << 40),
-        _ => (s, 1),
-    };
-    num.trim().parse::<u64>().ok()?.checked_mul(mul)
+    crate::preflight::autotune::parse_byte_size(s)
 }
 
 /// Read and parse a `--models-config` JSON file.
@@ -136,6 +128,11 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         if entry.serve.embeddings_only && entry.draft_path.is_some() {
             return Err(Error::InvalidArgument(format!(
                 "models[{idx}]: \"embeddings\" cannot be combined with \"draft_model\""
+            )));
+        }
+        if entry.serve.mtp_draft_k.is_some_and(|k| k > 0) && entry.draft_path.is_some() {
+            return Err(Error::InvalidArgument(format!(
+                "models[{idx}]: \"mtp_draft_k\" (> 0) cannot be combined with \"draft_model\" (choose one speculative decoder)"
             )));
         }
         entry.serve.validate()?;

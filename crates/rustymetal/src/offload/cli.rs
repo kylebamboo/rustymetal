@@ -50,7 +50,7 @@ pub fn validate_kv_cli_flags(
 /// Shared help lines for SSD offload and external PLE/Engram shard flags.
 pub const HELP_FLAGS: &str = "\
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (default: auto)
-  --mem-budget-mib N               Override working-set memory budget in MiB (> 0)
+  --mem-budget BYTES               Override working-set memory budget >= 1M (e.g. 512M, 48G; alias --mem-budget-mib N)
   --moe-cache-mib N                MoE hot-expert slot cache size in MiB (0..=65536; 0 = auto)
   --pin-moe-layers L0,L1,...       Pin physical MoE layer IDs resident in RAM (repeatable)
   --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
@@ -61,6 +61,7 @@ pub fn is_offload_flag(name: &str) -> bool {
     matches!(
         name,
         "--offload"
+            | "--mem-budget"
             | "--mem-budget-mib"
             | "--moe-cache-mib"
             | "--pin-moe-layers"
@@ -82,6 +83,13 @@ pub fn parse_offload_flag(
     match name {
         "--offload" => {
             opts.mode = OffloadMode::parse(value).ok_or("auto, none, engram, moe or layer")?;
+            Ok(true)
+        }
+        "--mem-budget" => {
+            let bytes = crate::preflight::autotune::parse_byte_size(value)
+                .filter(|&b| b >= (1u64 << 20))
+                .ok_or("a byte size >= 1M (e.g. 512M, 48G)")?;
+            opts.mem_budget_mib = Some(bytes >> 20);
             Ok(true)
         }
         "--mem-budget-mib" => {
@@ -151,15 +159,15 @@ pub fn validate_cli_combinations(
     Ok(())
 }
 
-/// Validate `serve`-specific mutual exclusion between single-model `--mem-budget-mib` and router
-/// `--memory-budget` (exit 2 on `Err`).
+/// Validate `serve`-specific mutual exclusion between single-model `--mem-budget` /
+/// `--mem-budget-mib` and router `--memory-budget` (exit 2 on `Err`).
 pub fn validate_serve_budget_flags(
     opts: &OffloadOptions,
     router_memory_budget_set: bool,
 ) -> core::result::Result<(), &'static str> {
     if opts.mem_budget_mib.is_some() && router_memory_budget_set {
         return Err(
-            "--mem-budget-mib cannot be combined with --memory-budget; --memory-budget is the multi-model router budget (bytes)",
+            "--mem-budget / --mem-budget-mib cannot be combined with --memory-budget; --memory-budget is the multi-model router budget (bytes)",
         );
     }
     Ok(())

@@ -130,3 +130,60 @@ fn validate_output_paths_fails_fast_on_symlink_parents_and_non_regular_targets_w
     assert!(validate_output_paths(&good_out, &fifo_target).is_err());
     assert!(!real_dir.join("new_sub").exists());
 }
+
+#[test]
+fn tune_profile_aliases_and_duplicate_model_refusal() {
+    use super::super::profile_io::ServeKnobs;
+    use super::super::{PROFILE_CANDIDATES, TUNE_DUP_MODEL_REFUSAL, parse_args};
+    use rustymetal::preflight::autotune::ServeProfile;
+
+    assert_eq!(PROFILE_CANDIDATES, ServeProfile::ALL_NAMES);
+    assert_eq!(ServeKnobs::default().profile, "auto");
+
+    // Canonical names parse cleanly without deprecation notes.
+    for (name, want) in [
+        ("auto", ServeProfile::Auto),
+        ("interactive", ServeProfile::Interactive),
+        ("code", ServeProfile::Code),
+        ("desktop", ServeProfile::Desktop),
+        ("team", ServeProfile::Team),
+        ("batch", ServeProfile::Batch),
+    ] {
+        let parsed = parse_args(&["--profile".into(), name.into(), "-m".into(), "/tmp/m.gguf".into()])
+            .unwrap_or_else(|e| panic!("canonical --profile {name} failed: {e}"));
+        assert_eq!(parsed.profile, want);
+        assert_eq!(parsed.profile_legacy_note, None);
+    }
+
+    // Legacy aliases map to canonical ServeProfile with exact verbatim deprecation note.
+    for (old, want, canon) in [
+        ("latency", ServeProfile::Interactive, "interactive"),
+        ("balanced", ServeProfile::Auto, "auto"),
+        ("throughput", ServeProfile::Batch, "batch"),
+    ] {
+        let parsed = parse_args(&[format!("--profile={old}"), "/tmp/m.gguf".into()])
+            .unwrap_or_else(|e| panic!("legacy --profile={old} failed: {e}"));
+        assert_eq!(parsed.profile, want);
+        assert_eq!(
+            parsed.profile_legacy_note.as_deref(),
+            Some(format!("tune: note: --profile '{old}' is deprecated; mapped to '{canon}'").as_str())
+        );
+    }
+
+    // Invalid profile fails closed with canonical pinned string.
+    assert_eq!(
+        parse_args(&["--profile".into(), "turbo".into()]).err().as_deref(),
+        Some("unknown --profile \"turbo\" (expected auto, interactive, code, desktop, team, or batch)")
+    );
+
+    // Duplicate model refused in all 4 orders with exact verbatim refusal.
+    for dup in [
+        &["/a.gguf", "-m", "/b.gguf"][..],
+        &["-m", "/a.gguf", "/b.gguf"][..],
+        &["-m", "/a.gguf", "--model=/b.gguf"][..],
+        &["/a.gguf", "/b.gguf"][..],
+    ] {
+        let argv: Vec<String> = dup.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(parse_args(&argv).err().as_deref(), Some(TUNE_DUP_MODEL_REFUSAL), "{dup:?}");
+    }
+}

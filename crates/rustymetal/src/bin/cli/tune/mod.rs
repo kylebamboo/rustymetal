@@ -35,7 +35,8 @@ use runner::{
     serve_knobs_from_roofline,
 };
 use rustymetal::preflight::autotune::{
-    PREFILL_CHUNK_BUCKETS, TuneProfileKey, current_tune_profile_key, default_tune_profile_path,
+    PREFILL_CHUNK_BUCKETS, ServeProfile, TuneProfileKey, current_tune_profile_key,
+    default_tune_profile_path,
 };
 use rustymetal::{T1Thresholds, reset_active_t1_thresholds};
 use stats::{
@@ -57,11 +58,13 @@ pub const SPEC_K_CANDIDATES: [usize; 5] = [0, 1, 2, 3, 4];
 pub const KV_QUANT_CANDIDATES: [&str; 2] = ["none", "tq4"];
 pub const SLOTS_CANDIDATES: [usize; 3] = [1, 2, 4];
 pub const PREFILL_CHUNK_CANDIDATES: [usize; 5] = PREFILL_CHUNK_BUCKETS;
-pub const PROFILE_CANDIDATES: [&str; 3] = ["latency", "balanced", "throughput"];
+#[cfg(test)]
+pub const PROFILE_CANDIDATES: [&str; 6] = ServeProfile::ALL_NAMES;
 pub const PRUNED_DRAFT_HEAD_CANDIDATES: [&str; 4] = ["off", "256", "512", "auto"];
 
 const USAGE: &str = "usage: tune --model <PATH|NAME> [OPTIONS]";
 pub const TUNE_EXACT_REFUSAL: &str = "tune: cannot tune under --exact, --t2, or --cpu (Tier T2 schedule is fixed)";
+pub const TUNE_DUP_MODEL_REFUSAL: &str = "tune: duplicate model (pass either positional <model> or a single -m/--model)";
 pub const NO_TUNE_PROFILE_NOTE: &str = "tune: ignoring existing tune_profile.json; seeding from static T1 defaults";
 
 const HELP: &str = "\
@@ -76,7 +79,7 @@ options:
   --steps <N>                Decode steps per A-B-A arm (default: 32)
   --triplets <N>             Complete A-B-A triplets per lever (default: 6; min 6)
   --seed <U64>               Deterministic bootstrap PRNG seed
-  --profile <NAME>           Initial workload profile: latency | balanced | throughput (default: balanced)
+  --profile <NAME>           Initial workload profile: auto|interactive|code|desktop|team|batch (default: auto)
   --out <PATH>               Override tune_profile.json output path (default: $XDG_CACHE_HOME/rustymetal/tune_profile.json)
   --ledger <PATH>            Override ledger.jsonl path (default: sibling of --out)
   --allow-battery            Allow tuning while on battery power (default: AC required)
@@ -487,7 +490,8 @@ pub struct TuneArgs {
     pub steps: usize,
     pub triplets: usize,
     pub seed: u64,
-    pub profile: String,
+    pub profile: ServeProfile,
+    pub profile_legacy_note: Option<String>,
     pub out_path: Option<PathBuf>,
     pub ledger_path: Option<PathBuf>,
     pub allow_battery: bool,
@@ -507,7 +511,8 @@ impl Default for TuneArgs {
             steps: 32,
             triplets: MIN_TRIPLETS,
             seed: DEFAULT_BOOTSTRAP_SEED,
-            profile: "balanced".into(),
+            profile: ServeProfile::Auto,
+            profile_legacy_note: None,
             out_path: None,
             ledger_path: None,
             allow_battery: false,
@@ -526,11 +531,9 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if !arg.starts_with('-') {
-            if cfg.model.is_none() {
-                cfg.model = Some(arg.clone());
-                continue;
-            }
-            return Err(USAGE.into());
+            if cfg.model.is_some() { return Err(TUNE_DUP_MODEL_REFUSAL.into()); }
+            cfg.model = Some(arg.clone());
+            continue;
         }
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) => (f, Some(v)),
@@ -550,7 +553,10 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
             "--cpu" if inline.is_none() => { cfg.cpu = true; cfg.exact = true; }
             "--dry-run" if inline.is_none() => cfg.dry_run = true,
             "--json" if inline.is_none() => cfg.as_json = true,
-            "-m" | "--model" => cfg.model = Some(next_val(inline)?),
+            "-m" | "--model" => {
+                if cfg.model.is_some() { return Err(TUNE_DUP_MODEL_REFUSAL.into()); }
+                cfg.model = Some(next_val(inline)?);
+            }
             "--ctx" | "--ctx-size" => {
                 cfg.ctx_len = next_val(inline)?
                     .parse()
@@ -579,12 +585,14 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
             }
             "--profile" => {
                 let p = next_val(inline)?;
-                if !PROFILE_CANDIDATES.contains(&p.as_str()) {
-                    return Err(format!(
-                        "tune: --profile must be latency, balanced, or throughput, got {p:?}"
-                    ));
-                }
-                cfg.profile = p;
+                let (parsed, legacy) = ServeProfile::parse_with_legacy(&p).map_err(|e| match e {
+                    rustymetal::Error::InvalidArgument(m) => m,
+                    other => other.to_string(),
+                })?;
+                cfg.profile = parsed;
+                cfg.profile_legacy_note = legacy.map(|old| {
+                    format!("tune: note: --profile '{old}' is deprecated; mapped to '{}'", parsed.as_str())
+                });
             }
             "--out" => cfg.out_path = Some(PathBuf::from(next_val(inline)?)),
             "--ledger" => cfg.ledger_path = Some(PathBuf::from(next_val(inline)?)),
@@ -604,6 +612,7 @@ pub(crate) fn apply_no_tune_profile(no_tune_profile: bool) -> Option<&'static st
 pub fn run_cli(args: Vec<String>) {
     if args.iter().any(|a| a == "-h" || a == "--help") { println!("{HELP}"); return; }
     let cfg = parse_args(&args).unwrap_or_else(|msg| { eprintln!("{msg}"); std::process::exit(2); });
+    if let Some(ref note) = cfg.profile_legacy_note { eprintln!("{note}"); }
     if let Some(note) = apply_no_tune_profile(cfg.no_tune_profile) { eprintln!("{note}"); }
 
     let resolved_cfg = config::load_resolved(&CliOverrides {
@@ -639,7 +648,7 @@ pub fn run_cli(args: Vec<String>) {
         });
     let key = current_tune_profile_key(seed.inventory.model_arch.clone());
     let mut init_serve = serve_knobs_from_roofline(seed.solved.as_ref(), seed.has_rmvf_table);
-    init_serve.profile = cfg.profile.clone();
+    init_serve.profile = cfg.profile.as_str().into();
     let initial = TuneConfig { t1: T1Thresholds::DEFAULT, serve: init_serve };
     let mut bounds = ModelKnobBounds {
         has_mtp: seed.inventory.has_mtp,
@@ -685,7 +694,7 @@ pub fn run_cli(args: Vec<String>) {
         &model_path,
         cfg.ctx_len,
         cfg.steps,
-        cfg.profile.clone(),
+        cfg.profile,
         seed.watchdog_limits,
     )
     .unwrap_or_else(|e| {
