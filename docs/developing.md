@@ -92,11 +92,7 @@ and reference math only through `ops`.
   - `fpcheck --full` for any FP or compiler-flag change;
   - AddressSanitizer on the host side.
 - **New semantics go into [FP_CONTRACT.md](FP_CONTRACT.md) (the index, or the `docs/fp-contract/` / `docs/FP_CONTRACT_*.md` area file it links to) before code.**
-- **Deterministic kernel selection.** Dispatch follows reviewed rules for the graph, shape, and
-  device capabilities. Fast GPU dispatch also takes a bounded T1 threshold tuple. Single-model Fast
-  decoder serving can load that tuple from a [matched cache entry](SERVE_TUNING.md#tier-t1-tune-profile)
-  without startup benchmarks. Keep dispatch tests explicit about the selected tuple and the relevant
-  boundaries. Exact dispatch and its bit comparisons use the fixed schedules.
+- **Deterministic kernel selection (`T2` fixed; `T1` opt-in bounded tuning).** Under `ExecMode::Exact` (`T2`), kernel/fusion selection is a pure function of graph, shapes and source—never tuned, zero probes, zero caches—preserving `0-ULP` GPU == CPU. Under `ExecMode::Fast` (`T1`) and `serve` knobs, normal runs stay zero-probe and deterministic (`--no-tune-profile` reproduces static `T1`). Per-machine tuning is allowed **only** via explicit `rustymetal tune --model <path>` over a closed `make test`+`fpcheck`-covered space, keyed by `(chip_name, macos_build, rustymetal_git_sha, model_arch)` and gated by `A-B-A` 95% CI `>1.0`, `<=0.025`-nat divergence, shingle-loop, and wired-memory checks.
 
 ## Checks
 

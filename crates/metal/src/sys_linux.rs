@@ -188,6 +188,54 @@ pub fn sysctl_string(_name: &CStr) -> Option<String> {
     None
 }
 
+/// Thermal state enum (Darwin `NSProcessInfoThermalState`; probe returns `None` on Linux).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ThermalState {
+    Nominal,
+    Fair,
+    Serious,
+    Critical,
+}
+
+impl ThermalState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nominal => "nominal",
+            Self::Fair => "fair",
+            Self::Serious => "serious",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+/// System power supply state (Darwin IOKit; probe returns `None` on Linux).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PowerSource {
+    Ac,
+    Battery,
+    Ups,
+}
+
+impl PowerSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ac => "ac",
+            Self::Battery => "battery",
+            Self::Ups => "ups",
+        }
+    }
+}
+
+/// Thermal-state probe (unsupported on Linux; returns `None` cleanly).
+pub fn thermal_state() -> Option<ThermalState> {
+    None
+}
+
+/// Power-source probe (unsupported on Linux; returns `None` cleanly).
+pub fn power_source() -> Option<PowerSource> {
+    None
+}
+
 /// Host VM page accounting in bytes (Darwin Mach probe; unavailable on Linux).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmStats {

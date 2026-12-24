@@ -1,0 +1,271 @@
+//! Atomic `tune_profile.json` writer (`schema_version: 1`) and `ledger.jsonl` audit logger.
+//!
+//! `tune_profile.json` matches [`rustymetal::preflight::autotune::resolve_tune_profile`] verbatim:
+//! - Root `{ "schema_version": 1, "entries": [ ... ] }`
+//! - Strictly keyed by `(chip_name, macos_build, rustymetal_git_sha, model_arch)`
+//! - Written atomically via `O_CREAT | O_EXCL` sibling temp file + `sync_all` + `rename`
+//! - Refuses symlinks and enforces `0o700` dir / `0o600` file permissions and the `4 MiB` cap.
+
+use rustymetal::T1Thresholds;
+use rustymetal::json::{self, Json};
+use rustymetal::preflight::autotune::{
+    TUNE_PROFILE_MAX_BYTES, TUNE_PROFILE_SCHEMA_VERSION, TuneProfileKey,
+};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Tuned `serve` knobs persisted alongside validated [`T1Thresholds`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServeKnobs {
+    pub spec_k: usize,
+    pub kv_quant: String,
+    pub slots: usize,
+    pub prefill_chunk: usize,
+    pub profile: String,
+    pub pruned_draft_head: String,
+}
+
+impl Default for ServeKnobs {
+    fn default() -> Self {
+        Self {
+            spec_k: 0,
+            kv_quant: "none".into(),
+            slots: 2,
+            prefill_chunk: 512,
+            profile: "balanced".into(),
+            pruned_draft_head: "off".into(),
+        }
+    }
+}
+
+impl ServeKnobs {
+    pub fn to_json(&self) -> Json {
+        Json::Object(vec![
+            ("spec_k".into(), Json::from_u64(self.spec_k as u64)),
+            ("kv_quant".into(), Json::String(self.kv_quant.clone())),
+            ("slots".into(), Json::from_u64(self.slots as u64)),
+            ("prefill_chunk".into(), Json::from_u64(self.prefill_chunk as u64)),
+            ("profile".into(), Json::String(self.profile.clone())),
+            ("pruned_draft_head".into(), Json::String(self.pruned_draft_head.clone())),
+        ])
+    }
+}
+
+/// Complete `tune_profile.json` entry written by `rustymetal tune`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TuneProfileEntry {
+    pub key: TuneProfileKey,
+    pub t1_thresholds: T1Thresholds,
+    pub serve_knobs: ServeKnobs,
+    pub updated_unix_secs: u64,
+}
+
+impl TuneProfileEntry {
+    pub fn to_json(&self) -> Json {
+        Json::Object(vec![
+            ("chip_name".into(), Json::String(self.key.chip_name.clone())),
+            ("macos_build".into(), Json::String(self.key.macos_build.clone())),
+            ("rustymetal_git_sha".into(), Json::String(self.key.rustymetal_git_sha.clone())),
+            ("model_arch".into(), Json::String(self.key.model_arch.clone())),
+            (
+                "t1_thresholds".into(),
+                Json::Object(vec![
+                    ("t1_gemm_min_m".into(), Json::from_u64(u64::from(self.t1_thresholds.t1_gemm_min_m))),
+                    (
+                        "t1_gemm_mm64_min_m".into(),
+                        Json::from_u64(u64::from(self.t1_thresholds.t1_gemm_mm64_min_m)),
+                    ),
+                    (
+                        "t1_gguf_act_mm64_min_rows".into(),
+                        Json::from_u64(self.t1_thresholds.t1_gguf_act_mm64_min_rows as u64),
+                    ),
+                    (
+                        "flash_decode_splitk_target_tgs".into(),
+                        Json::from_u64(self.t1_thresholds.flash_decode_splitk_target_tgs as u64),
+                    ),
+                    (
+                        "slc_strip_budget_mib".into(),
+                        Json::from_u64(self.t1_thresholds.slc_strip_budget_mib as u64),
+                    ),
+                ]),
+            ),
+            ("serve_knobs".into(), self.serve_knobs.to_json()),
+            ("updated_unix_secs".into(), Json::from_u64(self.updated_unix_secs)),
+        ])
+    }
+}
+
+/// One JSONL audit record appended to `ledger.jsonl` for every evaluated lever candidate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LedgerEntry {
+    pub ts_unix_secs: u64,
+    pub key: TuneProfileKey,
+    pub lever: String,
+    pub candidate: String,
+    pub accepted: bool,
+    pub gate: Option<String>,
+    pub detail: String,
+    pub message: Option<String>,
+    pub primary_ci_lo_a1: Option<f64>,
+    pub primary_ci_lo_a2: Option<f64>,
+    pub secondary_ratio_a1: Option<f64>,
+    pub secondary_ratio_a2: Option<f64>,
+    pub thermal_state: Option<String>,
+    pub power_source: Option<String>,
+    pub invalidations: usize,
+    pub command: String,
+}
+
+impl LedgerEntry {
+    pub fn to_json_line(&self) -> String {
+        let opt_f = |v: Option<f64>| v.and_then(Json::from_f64).unwrap_or(Json::Null);
+        let opt_s = |v: &Option<String>| {
+            v.as_ref().map_or(Json::Null, |s| Json::String(s.clone()))
+        };
+        Json::Object(vec![
+            ("ts_unix_secs".into(), Json::from_u64(self.ts_unix_secs)),
+            ("chip_name".into(), Json::String(self.key.chip_name.clone())),
+            ("macos_build".into(), Json::String(self.key.macos_build.clone())),
+            ("rustymetal_git_sha".into(), Json::String(self.key.rustymetal_git_sha.clone())),
+            ("model_arch".into(), Json::String(self.key.model_arch.clone())),
+            ("lever".into(), Json::String(self.lever.clone())),
+            ("candidate".into(), Json::String(self.candidate.clone())),
+            ("status".into(), Json::String(if self.accepted { "accepted" } else { "rejected" }.into())),
+            ("gate".into(), opt_s(&self.gate)),
+            ("detail".into(), Json::String(self.detail.clone())),
+            ("message".into(), opt_s(&self.message)),
+            ("primary_ci_lo_a1".into(), opt_f(self.primary_ci_lo_a1)),
+            ("primary_ci_lo_a2".into(), opt_f(self.primary_ci_lo_a2)),
+            ("secondary_ratio_a1".into(), opt_f(self.secondary_ratio_a1)),
+            ("secondary_ratio_a2".into(), opt_f(self.secondary_ratio_a2)),
+            ("thermal_state".into(), opt_s(&self.thermal_state)),
+            ("power_source".into(), opt_s(&self.power_source)),
+            ("invalidations".into(), Json::from_u64(self.invalidations as u64)),
+            ("command".into(), Json::String(self.command.clone())),
+        ])
+        .to_json()
+    }
+}
+
+/// Default `ledger.jsonl` sibling path alongside `tune_profile.json`.
+pub fn default_ledger_path(profile_path: &Path) -> PathBuf {
+    profile_path.parent().unwrap_or_else(|| Path::new(".")).join("ledger.jsonl")
+}
+
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    if let Ok(md) = fs::symlink_metadata(path)
+        && md.file_type().is_symlink()
+    {
+        return Err(format!("tune: refusing to write symlink path {}", path.display()));
+    }
+    Ok(())
+}
+
+fn ensure_private_parent(path: &Path) -> Result<&Path, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    reject_symlink(parent)?;
+    if !parent.exists() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("tune: failed creating {}: {e}", parent.display()))?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    Ok(parent)
+}
+
+fn entry_matches_key(existing: &Json, key: &TuneProfileKey) -> bool {
+    existing.get("chip_name").and_then(Json::as_str) == Some(key.chip_name.as_str())
+        && existing.get("macos_build").and_then(Json::as_str) == Some(key.macos_build.as_str())
+        && existing.get("rustymetal_git_sha").and_then(Json::as_str)
+            == Some(key.rustymetal_git_sha.as_str())
+        && existing.get("model_arch").and_then(Json::as_str) == Some(key.model_arch.as_str())
+}
+
+/// Atomically upsert `entry` into `tune_profile.json` (`schema_version: 1`).
+///
+/// Validates `entry.t1_thresholds` before touching disk, preserves other valid entries in an
+/// existing `schema_version: 1` file, and writes via exclusive temp file + `sync_all` + `rename`.
+pub fn write_tune_profile_atomic(path: &Path, entry: &TuneProfileEntry) -> Result<(), String> {
+    entry.t1_thresholds.validate().map_err(|e| e.to_string())?;
+    reject_symlink(path)?;
+    let parent = ensure_private_parent(path)?;
+
+    let mut entries: Vec<Json> = Vec::new();
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+        && meta.len() <= TUNE_PROFILE_MAX_BYTES as u64
+        && let Ok(bytes) = fs::read(path)
+        && let Ok(root) = json::parse_bytes(&bytes)
+        && root.get("schema_version").and_then(Json::as_u64) == Some(TUNE_PROFILE_SCHEMA_VERSION)
+        && let Some(arr) = root.get("entries").and_then(Json::as_array)
+    {
+        for item in arr {
+            if !entry_matches_key(item, &entry.key) {
+                entries.push(item.clone());
+            }
+        }
+    }
+    entries.push(entry.to_json());
+
+    let doc = Json::Object(vec![
+        ("schema_version".into(), Json::from_u64(TUNE_PROFILE_SCHEMA_VERSION)),
+        ("entries".into(), Json::Array(entries)),
+    ]);
+    let mut payload = doc.to_json();
+    payload.push('\n');
+    if payload.len() > TUNE_PROFILE_MAX_BYTES {
+        return Err(format!(
+            "tune: tune_profile.json size {} exceeds {TUNE_PROFILE_MAX_BYTES} byte limit",
+            payload.len()
+        ));
+    }
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!("tune_profile.json.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("tune: create temp {}: {e}", tmp.display()))?;
+        f.write_all(payload.as_bytes())
+            .map_err(|e| format!("tune: write temp {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("tune: sync temp {}: {e}", tmp.display()))?;
+        drop(f);
+        fs::rename(&tmp, path)
+            .map_err(|e| format!("tune: rename {} -> {}: {e}", tmp.display(), path.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+/// Append one structured JSONL record to `ledger.jsonl`.
+pub fn append_ledger_entry(path: &Path, entry: &LedgerEntry) -> Result<(), String> {
+    reject_symlink(path)?;
+    let _ = ensure_private_parent(path)?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("tune: open ledger {}: {e}", path.display()))?;
+    let mut line = entry.to_json_line();
+    line.push('\n');
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("tune: write ledger {}: {e}", path.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("tune: sync ledger {}: {e}", path.display()))?;
+    Ok(())
+}
