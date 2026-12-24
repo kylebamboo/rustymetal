@@ -20,11 +20,14 @@ mod w0_guards;
 
 use common::is_gguf_path;
 use rustymetal::finetune::export::{MIXED_HF_SAVE_CHECKPOINT_ERR, is_quantized_or_mixed_hf_dir};
-use rustymetal::wsp::miner::{LabeledContrastiveSpan, parse_contrastive_spans_jsonl};
+use rustymetal::wsp::miner::{
+    ContrastiveTextPair, LabeledContrastiveSpan, parse_contrastive_spans_jsonl,
+    parse_contrastive_text_pairs_jsonl,
+};
 use rustymetal::wsp::{
     DEFAULT_NULL_LAMBDA, DEFAULT_PREV_LAMBDA, DEFAULT_RIDGE_LAMBDA, KvAxiomRecord,
-    NullSpaceHyperparams, WSP_PATCH_SESSION_MUTEX_ERR, check_wsp_patch_model_path,
-    parse_kv_axioms_jsonl, validate_domain_buckets,
+    MAX_WSP_JSON_BYTES, NullSpaceHyperparams, WSP_PATCH_SESSION_MUTEX_ERR,
+    check_wsp_patch_model_path, parse_kv_axioms_jsonl, read_bounded_utf8, validate_domain_buckets,
 };
 use rustymetal::{Device, Error, Result};
 use std::path::PathBuf;
@@ -68,6 +71,8 @@ pub struct AutoDeloopArgs {
 pub struct EditArgs {
     pub model: PathBuf,
     pub contrastive_spans: Option<PathBuf>,
+    pub contrastive_pairs: Option<PathBuf>,
+    pub contrastive_text_pairs: Vec<ContrastiveTextPair>,
     pub contrastive_records: Vec<LabeledContrastiveSpan>,
     pub kv_axioms: Option<PathBuf>,
     pub kv_axiom_records: Vec<KvAxiomRecord>,
@@ -75,6 +80,7 @@ pub struct EditArgs {
     pub nullspace_hp: NullSpaceHyperparams,
     pub dense_nullspace: bool,
     pub protect_spans: Option<PathBuf>,
+    pub no_default_protect_spans: bool,
     pub protect_records: Option<Vec<LabeledContrastiveSpan>>,
     pub layer: Option<usize>,
     pub has_domain_buckets: bool,
@@ -290,9 +296,25 @@ pub(crate) fn load_spans_or_die(flag: &str, path: &std::path::Path) -> Vec<Label
     }
 }
 
+fn load_text_pairs_or_die(flag: &str, path: &std::path::Path) -> Vec<ContrastiveTextPair> {
+    if let Ok(md) = std::fs::metadata(path)
+        && !md.is_file()
+    {
+        die_usage(&format!("failed to read {flag} {}: expected a regular file", path.display()));
+    }
+    let raw = read_bounded_utf8(path, MAX_WSP_JSON_BYTES)
+        .unwrap_or_else(|e| die_usage(&format!("failed to read {flag} {}: {e}", path.display())));
+    match parse_contrastive_text_pairs_jsonl(&raw, flag, path) {
+        Ok(v) => v,
+        Err(Error::InvalidArgument(msg)) => die_usage(&msg),
+        Err(e) => die_usage(&e.to_string()),
+    }
+}
+
 fn parse_edit(args: &[String]) -> EditArgs {
     let mut model: Option<PathBuf> = None;
     let mut contrastive_spans: Option<PathBuf> = None;
+    let mut contrastive_pairs: Option<PathBuf> = None;
     let mut kv_axioms: Option<PathBuf> = None;
     let mut load_cov: Option<PathBuf> = None;
     let mut nullspace_hp = NullSpaceHyperparams {
@@ -302,6 +324,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
     };
     let mut dense_nullspace = false;
     let mut protect_spans: Option<PathBuf> = None;
+    let mut no_default_protect_spans = false;
     let mut layer: Option<usize> = None;
     let mut min_domain_consistency: Option<f64> = None;
     let mut budget: usize = 25;
@@ -333,6 +356,9 @@ fn parse_edit(args: &[String]) -> EditArgs {
             "--contrastive-spans" => {
                 contrastive_spans = Some(PathBuf::from(next_val(&mut it, "--contrastive-spans")));
             }
+            "--contrastive-pairs" => {
+                contrastive_pairs = Some(PathBuf::from(next_val(&mut it, "--contrastive-pairs")));
+            }
             "--kv-axioms" => {
                 kv_axioms = Some(PathBuf::from(next_val(&mut it, "--kv-axioms")));
             }
@@ -352,6 +378,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
             "--protect-spans" => {
                 protect_spans = Some(PathBuf::from(next_val(&mut it, "--protect-spans")));
             }
+            "--no-default-protect-spans" => no_default_protect_spans = true,
             "--layer" => {
                 let raw = next_val(&mut it, "--layer");
                 let l: usize = raw.parse().unwrap_or_else(|_| {
@@ -478,10 +505,16 @@ fn parse_edit(args: &[String]) -> EditArgs {
     if let Err(e) = nullspace_hp.validate() {
         die_usage(&e.to_string());
     }
+    if contrastive_spans.is_some() && contrastive_pairs.is_some() {
+        die_usage("--contrastive-spans and --contrastive-pairs are mutually exclusive");
+    }
+    if contrastive_pairs.is_some() && kv_axioms.is_some() {
+        die_usage("--contrastive-pairs and --kv-axioms are mutually exclusive");
+    }
     if contrastive_spans.is_some() && kv_axioms.is_some() {
         die_usage("--contrastive-spans and --kv-axioms are mutually exclusive");
     }
-    if contrastive_spans.is_none() && kv_axioms.is_none() {
+    if contrastive_spans.is_none() && contrastive_pairs.is_none() && kv_axioms.is_none() {
         die_usage("edit requires --model and --contrastive-spans");
     }
     if kv_axioms.is_some() && load_cov.is_none() {
@@ -499,6 +532,9 @@ fn parse_edit(args: &[String]) -> EditArgs {
         let out_edits = out_dir.join("edits.json");
         let mut alias_guards: Vec<&std::path::Path> = vec![out_edits.as_path()];
         if let Some(p) = contrastive_spans.as_deref() {
+            alias_guards.push(p);
+        }
+        if let Some(p) = contrastive_pairs.as_deref() {
             alias_guards.push(p);
         }
         if let Some(p) = kv_axioms.as_deref() {
@@ -553,6 +589,10 @@ fn parse_edit(args: &[String]) -> EditArgs {
         .as_deref()
         .map(|p| load_spans_or_die("--contrastive-spans", p))
         .unwrap_or_default();
+    let contrastive_text_pairs = contrastive_pairs
+        .as_deref()
+        .map(|p| load_text_pairs_or_die("--contrastive-pairs", p))
+        .unwrap_or_default();
     let kv_axiom_records = kv_axioms
         .as_deref()
         .map(|p| {
@@ -561,10 +601,11 @@ fn parse_edit(args: &[String]) -> EditArgs {
             parse_kv_axioms_jsonl(&raw, "--kv-axioms", p).unwrap_or_else(|e| die_usage(&e.to_string()))
         })
         .unwrap_or_default();
-    let bucket_refs: Vec<Option<&str>> = contrastive_records
-        .iter()
-        .map(|r| r.domain_bucket.as_deref())
-        .collect();
+    let bucket_refs: Vec<Option<&str>> = if !contrastive_text_pairs.is_empty() {
+        contrastive_text_pairs.iter().map(|r| r.domain_bucket.as_deref()).collect()
+    } else {
+        contrastive_records.iter().map(|r| r.domain_bucket.as_deref()).collect()
+    };
     let has_domain_buckets = if bucket_refs.is_empty() {
         false
     } else {
@@ -585,6 +626,8 @@ fn parse_edit(args: &[String]) -> EditArgs {
     EditArgs {
         model,
         contrastive_spans,
+        contrastive_pairs,
+        contrastive_text_pairs,
         contrastive_records,
         kv_axioms,
         kv_axiom_records,
@@ -592,6 +635,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
         nullspace_hp,
         dense_nullspace,
         protect_spans,
+        no_default_protect_spans,
         protect_records,
         layer,
         has_domain_buckets,
@@ -630,8 +674,8 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             auto_deloop::run(&parsed)
         }
         "edit" => {
-            let parsed = parse_edit(&args[1..]);
-            edit::run(&parsed)
+            let mut parsed = parse_edit(&args[1..]);
+            edit::run(&mut parsed)
         }
         "build-cov" => {
             let parsed = build_cov::parse(&args[1..]);

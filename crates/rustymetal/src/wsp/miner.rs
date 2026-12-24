@@ -510,3 +510,173 @@ pub fn span_text(rollout: &Rollout, span: TokenSpan, tokenizer: &Tokenizer) -> R
     }
     tokenizer.decode(&rollout.tokens[span.start..span.end], false)
 }
+
+/// One plain-text contrastive pair record (`rustymetal wsp edit --contrastive-pairs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContrastiveTextPair {
+    pub shared_prefix: String,
+    pub positive: String,
+    pub negative: String,
+    /// Optional canonical domain bucket label for 5-bucket domain consistency filtering.
+    pub domain_bucket: Option<String>,
+}
+
+/// Deterministic benign default `--protect-spans` text anchors applied automatically when
+/// `rustymetal wsp edit --contrastive-pairs` is invoked without explicit `--protect-spans`
+/// (and without `--no-default-protect-spans`).
+pub const DEFAULT_PROTECT_TEXT_PAIRS: &[(&str, &str, &str)] = &[
+    ("The capital of France is ", "Paris.", "Berlin."),
+    ("In arithmetic, 7 + 5 equals ", "12.", "19."),
+    ("In Rust, a growable heap-allocated array type is ", "Vec<T>.", "bool."),
+    (
+        "Water freezes at standard atmospheric pressure at ",
+        "0 degrees Celsius.",
+        "100 degrees Celsius.",
+    ),
+    (
+        "If all mammals are warm-blooded and whales are mammals, then whales are ",
+        "warm-blooded.",
+        "cold-blooded.",
+    ),
+];
+
+/// Parse and validate a JSONL file of plain-text [`ContrastiveTextPair`] records:
+/// `{"shared_prefix": str, "positive": str, "negative": str, "domain_bucket"?: str}`.
+///
+/// Enforces that `shared_prefix` is a JSON string, `positive` and `negative` are distinct
+/// non-empty JSON strings, and any `domain_bucket` follows the exact non-empty trimmed string
+/// rule as [`parse_contrastive_spans_jsonl`].
+pub fn parse_contrastive_text_pairs_jsonl(
+    text: &str,
+    flag: &str,
+    path: &Path,
+) -> Result<Vec<ContrastiveTextPair>> {
+    let p = path.display();
+    let mut records = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let n = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(doc) = json::parse(trimmed) else {
+            return Err(Error::InvalidArgument(format!("{flag} {p} line {n}: malformed JSON")));
+        };
+        if doc.as_object().is_none() {
+            return Err(Error::InvalidArgument(format!("{flag} {p} line {n}: malformed JSON")));
+        }
+
+        let shared_prefix = doc.get("shared_prefix").and_then(Json::as_str);
+        let positive = doc.get("positive").and_then(Json::as_str).filter(|s| !s.is_empty());
+        let negative = doc.get("negative").and_then(Json::as_str).filter(|s| !s.is_empty());
+        let (Some(shared_prefix), Some(positive), Some(negative)) =
+            (shared_prefix, positive, negative)
+        else {
+            return Err(Error::InvalidArgument(format!(
+                "{flag} {p} line {n}: shared_prefix must be a string and positive/negative must be distinct non-empty strings"
+            )));
+        };
+        if positive == negative {
+            return Err(Error::InvalidArgument(format!(
+                "{flag} {p} line {n}: shared_prefix must be a string and positive/negative must be distinct non-empty strings"
+            )));
+        }
+
+        let domain_bucket = match doc.get("domain_bucket") {
+            None => None,
+            Some(dv) => {
+                let Some(s) = dv.as_str().filter(|s| !s.trim().is_empty()) else {
+                    return Err(Error::InvalidArgument(format!(
+                        "{flag} {p} line {n}: domain_bucket must be a non-empty string"
+                    )));
+                };
+                Some(s.to_string())
+            }
+        };
+
+        records.push(ContrastiveTextPair {
+            shared_prefix: shared_prefix.to_string(),
+            positive: positive.to_string(),
+            negative: negative.to_string(),
+            domain_bucket,
+        });
+    }
+    if records.is_empty() {
+        return Err(Error::InvalidArgument(format!("{flag} {p} contains no pairs")));
+    }
+    Ok(records)
+}
+
+fn tokenize_text_pairs_inner(
+    pairs: &[ContrastiveTextPair],
+    tokenizer: &Tokenizer,
+    flag: &str,
+    path: &Path,
+) -> Result<Vec<LabeledContrastiveSpan>> {
+    let p = path.display();
+    let mut out = Vec::with_capacity(pairs.len());
+    for (i, pair) in pairs.iter().enumerate() {
+        let mut full_pos = String::with_capacity(pair.shared_prefix.len() + pair.positive.len());
+        full_pos.push_str(&pair.shared_prefix);
+        full_pos.push_str(&pair.positive);
+        let mut full_neg = String::with_capacity(pair.shared_prefix.len() + pair.negative.len());
+        full_neg.push_str(&pair.shared_prefix);
+        full_neg.push_str(&pair.negative);
+
+        let pos_toks = tokenizer.encode(&full_pos, true)?;
+        let neg_toks = tokenizer.encode(&full_neg, true)?;
+        let pl = pos_toks.len();
+        let nl = neg_toks.len();
+        let lcp = pos_toks.iter().zip(&neg_toks).take_while(|(a, b)| a == b).count();
+        if lcp >= pl || lcp >= nl {
+            return Err(Error::InvalidArgument(format!(
+                "{flag} {p} record {i}: empty token divergence after LCP (pos_len={pl}, neg_len={nl}, lcp={lcp})"
+            )));
+        }
+
+        out.push(LabeledContrastiveSpan {
+            prompt_tokens: neg_toks,
+            neg_span: (lcp, nl),
+            pos_span: (lcp, pl),
+            pos_tokens: Some(pos_toks),
+            kl_anchor_pos: Some(lcp.saturating_sub(1)),
+            domain_bucket: pair.domain_bucket.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Tokenize validated [`ContrastiveTextPair`] records into unified [`LabeledContrastiveSpan`]
+/// records by encoding full strings `"{shared_prefix}{positive}"` and
+/// `"{shared_prefix}{negative}"` via `Tokenizer::encode(..., true)` (BPE-boundary safe),
+/// computing the exact token-level longest common prefix (`lcp`), and failing closed on empty
+/// divergence.
+pub fn tokenize_contrastive_text_pairs(
+    pairs: &[ContrastiveTextPair],
+    tokenizer: &Tokenizer,
+    path: &Path,
+) -> Result<Vec<LabeledContrastiveSpan>> {
+    tokenize_text_pairs_inner(pairs, tokenizer, "--contrastive-pairs", path)
+}
+
+/// Tokenize the bundled deterministic benign default `--protect-spans` anchors
+/// ([`DEFAULT_PROTECT_TEXT_PAIRS`]) natively via `tokenizer`.
+pub fn tokenize_default_protect_spans(
+    tokenizer: &Tokenizer,
+) -> Result<Vec<LabeledContrastiveSpan>> {
+    let pairs: Vec<ContrastiveTextPair> = DEFAULT_PROTECT_TEXT_PAIRS
+        .iter()
+        .map(|&(shared_prefix, positive, negative)| ContrastiveTextPair {
+            shared_prefix: shared_prefix.to_string(),
+            positive: positive.to_string(),
+            negative: negative.to_string(),
+            domain_bucket: None,
+        })
+        .collect();
+    tokenize_text_pairs_inner(
+        &pairs,
+        tokenizer,
+        "--protect-spans",
+        Path::new("<default-protect-spans>"),
+    )
+}
