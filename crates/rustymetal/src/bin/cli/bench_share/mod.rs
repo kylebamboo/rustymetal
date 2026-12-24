@@ -7,13 +7,17 @@
 //! - Rejects `NaN`/`±Inf`/`< 0.0` metrics and any control character `< 0x20` fail-closed.
 //! - Strictly excludes client-derived `PublicScoreCard`/`FeelTier` and local `offload_mode`.
 
-use crate::cli::curl::{self, CURL_BIN};
+mod http;
+#[allow(unused_imports)]
+pub use http::{
+    build_share_curl_args, classify_curl_share_error, format_share_http_error,
+    submit_signed_payload,
+};
+
 use crate::cli::eval_gates::{self, EvalGateResult};
 use rustymetal::gguf::Gguf;
 use rustymetal::sha256::sha256_hex;
-use std::io::Write;
 use std::net::IpAddr;
-use std::process::{Command, Stdio};
 
 pub const SCHEMA_VERSION: &str = "rustymetal-lb-v1";
 pub const PROVENANCE_COMMUNITY_CLI: &str = "community_cli";
@@ -552,6 +556,11 @@ pub fn check_submission_pii(sub: &LbSubmission) -> Result<(), String> {
             ));
         }
     }
+    if sub.model.model_name.starts_with('-') {
+        return Err(
+            "bench: refused to share: field \"model.model_name\" must not start with '-'".into(),
+        );
+    }
     for (i, g) in sub.eval_gates.iter().enumerate() {
         for (sub_k, val) in [
             ("gate_id", g.gate_id.as_str()),
@@ -640,71 +649,6 @@ pub fn compute_gguf_active_bytes(gguf: &Gguf, file_bytes: u64) -> u64 {
         }
     }
     compute_moe_active_bytes(dense_bytes, expert_bytes, top_k, n_experts, file_bytes)
-}
-
-/// Build hardened `/usr/bin/curl` argv for submitting a signed JSON payload to `rustymetal.org`.
-pub fn build_share_curl_args(url: &str) -> Result<Vec<String>, ShareError> {
-    let validated = curl::validate_https_url(url, SHARE_ALLOWLIST).map_err(|e| {
-        let msg = e.message().strip_prefix("models pull: ").unwrap_or(e.message());
-        ShareError::Usage(format!("bench: {msg}"))
-    })?;
-    let mut args: Vec<String> = curl::base_curl_args().into_iter().map(String::from).collect();
-    args.retain(|a| a != "--fail");
-    args.extend([
-        "--max-time".into(),
-        "30".into(),
-        "--request".into(),
-        "POST".into(),
-        "-H".into(),
-        "Content-Type: application/json".into(),
-        "--data-binary".into(),
-        "@-".into(),
-        "-w".into(),
-        "\n%{http_code}".into(),
-        "--".into(),
-        validated.url,
-    ]);
-    Ok(args)
-}
-
-/// Submit signed `wire_json` over hardened `/usr/bin/curl` to `url` (must be on `rustymetal.org`).
-pub fn submit_signed_payload(url: &str, wire_json: &str) -> Result<(u16, String), ShareError> {
-    let args = build_share_curl_args(url)?;
-    let mut child = Command::new(CURL_BIN)
-        .args(&args)
-        .env_remove("HF_TOKEN")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| ShareError::Runtime(format!("bench: failed to spawn {CURL_BIN}: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(wire_json.as_bytes()) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ShareError::Runtime(format!(
-                "bench: failed writing share payload to curl: {e}"
-            )));
-        }
-        drop(stdin);
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| ShareError::Runtime(format!("bench: failed waiting on curl: {e}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(ShareError::Runtime(format!("bench: share upload failed: {stderr}")));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let (body, code_str) = stdout.rsplit_once('\n').unwrap_or(("", stdout.trim()));
-    let status = code_str.trim().parse::<u16>().map_err(|_| {
-        ShareError::Runtime(format!(
-            "bench: invalid HTTP status from leaderboard: {code_str:?}"
-        ))
-    })?;
-    Ok((status, body.trim().to_string()))
 }
 
 #[cfg(test)]
