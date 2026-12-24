@@ -384,6 +384,40 @@ pub(crate) fn forward_hidden(
     cache: Option<&mut KvCache>,
     rope_len: Option<u64>,
 ) -> Result<Array> {
+    let (collapsed, _) = forward_hidden_until(model, g5, tokens, b, cache, rope_len, None, false)?;
+    collapsed.try_reshape(&[b * (tokens.len() / b), model.config.hidden_size])
+}
+
+/// Run slots `0..stop_slot` of a `Glm5Next` / `GlmLoop` model strictly under `ExecMode::Exact`
+/// (ephemeral KV, `MatmulImpl::Exact`, `fast = false`), returning 3-D `(x0 [B, T, D],
+/// Option<x0_streams [B, T, hc_mult, D]>)`.
+pub(crate) fn forward_prelude_exact(
+    model: &LlamaModel,
+    g5: &Glm5Extra,
+    tokens: &[u32],
+    b: usize,
+    stop_slot: usize,
+) -> Result<(Array, Option<Array>)> {
+    let n_slots = g5.config.cache_slots(g5.layers.len());
+    if stop_slot == 0 || stop_slot > n_slots {
+        return Err(Error::InvalidArgument(format!(
+            "wsp prelude: invalid slot {stop_slot} for {n_slots} slots"
+        )));
+    }
+    forward_hidden_until(model, g5, tokens, b, None, None, Some(stop_slot), true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_hidden_until(
+    model: &LlamaModel,
+    g5: &Glm5Extra,
+    tokens: &[u32],
+    b: usize,
+    cache: Option<&mut KvCache>,
+    rope_len: Option<u64>,
+    stop_slot: Option<usize>,
+    force_exact: bool,
+) -> Result<(Array, Option<Array>)> {
     let c = &model.config;
     let cfg = &g5.config;
     if let Some(lc) = &cfg.loop_cfg {
@@ -416,8 +450,8 @@ pub(crate) fn forward_hidden(
         .try_broadcast_to(&[b, t, hc, c.hidden_size])?
         .try_contiguous()?;
 
-    let mm = model.effective_matmul();
-    let fast = model.exec_mode == crate::ExecMode::Fast;
+    let mm = if force_exact { crate::MatmulImpl::Exact } else { model.effective_matmul() };
+    let fast = !force_exact && model.exec_mode == crate::ExecMode::Fast;
     let capture_spec = cache.as_deref().is_some_and(|ca| ca.capture_spec_steps && t > 1);
     let mut spec_linear: Vec<NewLinear> = if capture_spec {
         vec![vec![None; n_slots]; t]
@@ -436,6 +470,9 @@ pub(crate) fn forward_hidden(
     let mut cycle_entry: Option<Array> = None;
 
     for step in super::loop_core::exec_schedule(g5.layers.len(), cfg.loop_cfg.as_ref()) {
+        if stop_slot == Some(step.slot) {
+            break;
+        }
         if step.is_cycle_start {
             cycle_entry = Some(x_streams.try_slice(2, 0, 1)?.try_reshape(&[b, t, c.hidden_size])?);
         }
@@ -631,6 +668,11 @@ pub(crate) fn forward_hidden(
         x_streams.try_reshape(&[b, t, c.hidden_size])?
     };
 
+    if stop_slot.is_some() {
+        let streams = (hc > 1).then_some(x_streams);
+        return Ok((collapsed, streams));
+    }
+
     if let Some(ca) = cache {
         ca.commit_glm5(new_lin, new_mla, new_idx_k, new_idx_pool, t)?;
         if capture_spec {
@@ -653,5 +695,5 @@ pub(crate) fn forward_hidden(
         }
     }
 
-    collapsed.try_reshape(&[b * t, c.hidden_size])
+    Ok((collapsed, None))
 }

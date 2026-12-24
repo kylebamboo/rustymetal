@@ -17,7 +17,7 @@ pub use patched::{
     is_quantized_or_mixed_hf_dir, save_patched_safetensors_with_io,
 };
 pub(crate) use patched::{
-    bad_weight_map_shard_name, parse_shard_header, precheck_patched_export,
+    bad_weight_map_shard_name, precheck_patched_export,
     read_patched_source_tensor_dtype, read_patched_source_tensor_names,
     save_patched_safetensors_with_paths,
 };

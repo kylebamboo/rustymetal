@@ -41,6 +41,8 @@ mod serve;
 mod steer_poc;
 #[path = "../../examples/wsp/main.rs"]
 mod wsp;
+#[path = "../../examples/wsp_cache_prelude.rs"]
+mod wsp_cache_prelude;
 
 use rustymetal::Result;
 
@@ -109,7 +111,13 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         "long-context" | "long_context" => long_context::run_cli(rest),
         "steer" | "steer-poc" | "steer_poc" => steer_poc::run_cli(rest),
         "abliterate" => abliterate::run_cli(rest),
-        "wsp" => wsp::run_cli(rest),
+        "wsp" => match rest.first().map(String::as_str) {
+            Some("cache-prelude" | "cache_prelude") => {
+                wsp_cache_prelude::run_cli(rest[1..].to_vec());
+                Ok(())
+            }
+            _ => wsp::run_cli(rest),
+        },
         "device-info" | "device_info" | "info" => device_info::run_cli(rest),
         "doctor" => {
             cli::doctor::run_cli(rest);

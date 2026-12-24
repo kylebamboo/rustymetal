@@ -82,6 +82,55 @@ impl Buffer {
         unsafe { core::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, self.contents().add(off), bytes) };
         Ok(())
     }
+
+    /// Read exactly `len` bytes from `file` starting at `file_off` directly into this buffer at
+    /// byte offset `dst_off` via positional `pread` (`FileExt::read_at`), without modifying the
+    /// file descriptor's seek cursor and without an intermediate host bounce buffer.
+    ///
+    /// `&mut self` prevents concurrent Rust access to this buffer; callers must still await any
+    /// in-flight GPU command buffers referencing it before calling.
+    pub fn read_exact_from_file_at(
+        &mut self,
+        dst_off: usize,
+        file: &std::fs::File,
+        file_off: u64,
+        len: usize,
+    ) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.check(dst_off, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let base = self.contents();
+        if base.is_null() {
+            return Err(Error::Internal("MTLBuffer contents pointer is null".into()));
+        }
+        // SAFETY: `[dst_off, dst_off + len)` is within `[0, self.len())` (verified by `check`
+        // above) and `len > 0`; `base` is a non-null `StorageModeShared` Metal allocation valid
+        // for `self.len()` writable bytes while `self` lives; `u8` has alignment 1 and accepts
+        // any bit pattern; `&mut self` guarantees exclusive Rust access with no aliasing slices.
+        // Callers must await in-flight GPU work referencing this buffer before mutating it.
+        let dst = unsafe { core::slice::from_raw_parts_mut(base.add(dst_off), len) };
+        let mut done = 0usize;
+        while done < len {
+            let off = file_off
+                .checked_add(done as u64)
+                .ok_or_else(|| Error::Io(format!("read offset overflow at {file_off} + {done}")))?;
+            // Cap each syscall at 1 GiB so Darwin `pread(2)` never approaches its INT_MAX bound.
+            let chunk = (len - done).min(1 << 30);
+            match file.read_at(&mut dst[done..done + chunk], off) {
+                Ok(0) => {
+                    return Err(Error::Io(format!(
+                        "unexpected EOF at offset {off} (read {done} of {len} bytes)"
+                    )));
+                }
+                Ok(n) => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::Io(e.to_string())),
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -326,5 +375,49 @@ impl ReadOnlyMap {
 impl Drop for ReadOnlyMap {
     fn drop(&mut self) {
         sys::unmap(self.ptr as *mut u8, self.map_len);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::{Device, ResourceOptions};
+    use std::io::{Seek, SeekFrom};
+
+    #[test]
+    fn buffer_read_exact_from_file_at_reads_in_place_and_checks_bounds_and_eof() {
+        let p = crate::tmp_path::TmpPath::new("rustymetal-metal-pread", "shard.bin");
+        let payload: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        std::fs::write(&p, &payload).unwrap();
+
+        let mut f = std::fs::File::open(&p).unwrap();
+        f.seek(SeekFrom::Start(77)).unwrap();
+
+        let dev = Device::system_default().unwrap();
+        let mut buf = dev.new_buffer(1024, ResourceOptions::SHARED).unwrap();
+        buf.write(0, &vec![0xAAu8; 1024]).unwrap();
+
+        // Zero-length read is a no-op and preserves bytes.
+        buf.read_exact_from_file_at(64, &f, 128, 0).unwrap();
+        assert_eq!(buf.to_vec::<u8>(64, 4).unwrap(), [0xAA; 4]);
+
+        // Positional read into non-zero dst_off at non-zero file_off leaves seek cursor untouched.
+        buf.read_exact_from_file_at(64, &f, 300, 512).unwrap();
+        assert_eq!(buf.to_vec::<u8>(64, 512).unwrap(), &payload[300..812]);
+        assert_eq!(buf.to_vec::<u8>(0, 64).unwrap(), vec![0xAAu8; 64]);
+        assert_eq!(buf.to_vec::<u8>(576, 448).unwrap(), vec![0xAAu8; 448]);
+        assert_eq!(f.stream_position().unwrap(), 77, "pread must not move file seek cursor");
+
+        // Destination OOB fails closed with Error::OutOfBounds.
+        let oob = buf.read_exact_from_file_at(900, &f, 0, 200).unwrap_err();
+        assert!(matches!(oob, Error::OutOfBounds { offset: 900, len: 200, capacity } if capacity >= 1024));
+
+        // Reading past EOF fails closed with Error::Io("unexpected EOF ...").
+        let eof = buf.read_exact_from_file_at(0, &f, 4000, 256).unwrap_err();
+        assert!(
+            matches!(eof, Error::Io(ref m) if m.starts_with("unexpected EOF")),
+            "expected unexpected EOF Io error, got {eof:?}"
+        );
     }
 }
