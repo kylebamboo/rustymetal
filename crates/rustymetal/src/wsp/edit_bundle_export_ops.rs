@@ -42,6 +42,7 @@ pub(super) enum BaseModelHeaders {
         shared_plural: bool,
         gguf_arch: String,
         pullback_arch: PullbackArch,
+        has_loop_marker: bool,
         attn_res_block_size: Option<usize>,
     },
     GgufFile {
@@ -53,6 +54,7 @@ pub(super) enum BaseModelHeaders {
         decoder_prefix: String,
         gguf_arch: String,
         pullback_arch: PullbackArch,
+        has_loop_marker: bool,
         attn_res_block_size: Option<usize>,
     },
 }
@@ -76,7 +78,7 @@ fn classify_hf_model_type(model_type: Option<&str>, decoder_prefix: &str) -> (St
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" => ("qwen35".into(), PullbackArch::VerifiedLinearResidual),
         "mistral" | "mistral3" | "llama" => ("llama".into(), PullbackArch::VerifiedLinearResidual),
         "glm4" | "glm4_moe" | "glm5" => ("glm4".into(), PullbackArch::VerifiedLinearResidual),
-        "glm_loop" | "glm_loop_text" => ("glm_loop".into(), PullbackArch::LoopedUnsupported),
+        "glm_loop" | "glm_loop_text" => ("glm_loop".into(), PullbackArch::Unknown),
         "deepseek_v2" | "deepseek_v3" => ("deepseek2".into(), PullbackArch::VerifiedLinearResidual),
         "gemma4" | "gemma4_text" => ("gemma4".into(), PullbackArch::Gemma4),
         "inkling2" | "inkling2_text" => ("inkling2".into(), PullbackArch::Inkling2),
@@ -95,7 +97,6 @@ fn classify_gguf_arch(arch: Option<&str>) -> (String, PullbackArch) {
         "llama" | "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "qwen35" | "glm4" | "deepseek2" => {
             PullbackArch::VerifiedLinearResidual
         }
-        "glm_loop" => PullbackArch::LoopedUnsupported,
         _ => PullbackArch::Unknown,
     };
     (a.to_string(), pb)
@@ -108,10 +109,8 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
     {
         let gguf = Gguf::open_external_header(model_path)?;
         let raw_arch = gguf.get("general.architecture").and_then(Value::as_str);
-        let (arch, mut pullback_arch) = classify_gguf_arch(raw_arch);
-        if pullback_arch != PullbackArch::Inkling2 && is_looped_gguf_checkpoint(&gguf, &arch) {
-            pullback_arch = PullbackArch::LoopedUnsupported;
-        }
+        let (arch, pullback_arch) = classify_gguf_arch(raw_arch);
+        let has_loop_marker = is_looped_gguf_checkpoint(&gguf, &arch);
         let num_hidden_layers = gguf
             .get(&format!("{arch}.block_count"))
             .and_then(Value::as_u64)
@@ -128,6 +127,7 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
             decoder_prefix: "model.".to_string(),
             gguf_arch: arch,
             pullback_arch,
+            has_loop_marker,
             attn_res_block_size,
         });
     }
@@ -153,7 +153,7 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
     let cfg_json = std::fs::read_to_string(model_path.join("config.json"))
         .ok()
         .and_then(|raw| json::parse(&raw).ok());
-    let (head_dims, num_heads, gguf_arch, mut pullback_arch, attn_res_block_size) = match &cfg_json {
+    let (head_dims, num_heads, gguf_arch, pullback_arch, attn_res_block_size) = match &cfg_json {
         Some(j) => {
             let root = j.get("text_config").unwrap_or(j);
             let mt = root.get("model_type").or_else(|| j.get("model_type")).and_then(json::Json::as_str);
@@ -166,9 +166,7 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
             (LayerHeadDims::Missing, None, ga, pb, None)
         }
     };
-    if pullback_arch != PullbackArch::Inkling2 && is_looped_hf_checkpoint(cfg_json.as_ref(), &weight_map) {
-        pullback_arch = PullbackArch::LoopedUnsupported;
-    }
+    let has_loop_marker = is_looped_hf_checkpoint(cfg_json.as_ref(), &weight_map);
 
     Ok(BaseModelHeaders::SafetensorsDir {
         dir: model_path.to_path_buf(),
@@ -182,6 +180,7 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
         shared_plural,
         gguf_arch,
         pullback_arch,
+        has_loop_marker,
         attn_res_block_size,
     })
 }
@@ -235,6 +234,13 @@ impl BaseModelHeaders {
         match self {
             BaseModelHeaders::SafetensorsDir { pullback_arch, .. }
             | BaseModelHeaders::GgufFile { pullback_arch, .. } => *pullback_arch,
+        }
+    }
+
+    pub(super) fn has_loop_marker(&self) -> bool {
+        match self {
+            BaseModelHeaders::SafetensorsDir { has_loop_marker, .. }
+            | BaseModelHeaders::GgufFile { has_loop_marker, .. } => *has_loop_marker,
         }
     }
 
