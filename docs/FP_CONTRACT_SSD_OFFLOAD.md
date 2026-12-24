@@ -253,8 +253,12 @@ numerical output and `MoeSlotDirectory` state:
     `moe_lookahead: num_experts ({n}) exceeds u16::MAX`.
 - **Schedule & Adaptive Throttling:**
   - `resolve_lookahead_target` walks the logical execution schedule up to `max_hop_distance = 2`,
-    wrapping multi-pass looped MoE schedules (`inkling2_loop`) and skipping pinned resident layers
-    and non-MoE blocks.
+    following the configured core range and pass count for `inkling2_loop` and `glm_loop`
+    and skipping pinned resident layers and non-MoE blocks. The GGUF budget scan counts
+    each `glm_loop` core layer once per configured loop cycle (clamped to `1..=255`
+    for the visit counter) and counts layers outside the core once.
+    [Schedule attachment](../crates/rustymetal/src/moe_store/lookahead_attach.rs) ·
+    [GGUF scan](../crates/rustymetal/src/moe_store/gguf_scan.rs)
   - `TransitionAccuracyMeter` is a float-free `u16` 16-prediction shift register (`>= 10/16` boost,
     `>= 4/16` sustain, `< 4/16` throttle to `0` with periodic 1-expert recovery probe), keyed by
     **`logical_step_idx`** (NOT `phys_layer`) so looped MoE passes throttle independently while

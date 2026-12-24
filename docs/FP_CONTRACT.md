@@ -281,12 +281,15 @@ Exact widening on load, `f32` accumulation, and RNE rounding at unfused tensor b
 
 Exact GQA scaled dot-product attention, causal skip, and bounded decode scratch ([FP_CONTRACT_ATTENTION_SCRATCH.md](FP_CONTRACT_ATTENTION_SCRATCH.md)): [fp-contract/attention.md](fp-contract/attention.md).
 
+[Fast flash prefill at D = 72](fp-contract/attention.md#fast-flash-prefill-at-d--72)
+covers the 32-query by 16-key tile and Exact fallback for empty bidirectional keys.
+
 Exact CPU latent KV views and Fast split-K NaN propagation through the vector and scalar loops and shared reducer are covered under
 [Multi-head latent attention (MLA)](fp-contract/attention.md#multi-head-latent-attention-mla).
 
 [Fast split-K Radix-Trunk MMA](fp-contract/attention.md#fast-split-k-radix-trunk-mma-radix_trunk_t1metal-t1-only)
 covers T1 dispatch, the trunk and tail partials, and the ordered merge. [GLM-5 DSA indexer, looped decoder, and MTP](FP_CONTRACT_GLM5.md)
-covers GGUF routing, query-LoRA inputs, causal top-k, index sharing, loop gates, and streaming conversion.
+covers DeepSeek2 GGUF promotion and indexer validation, query-LoRA inputs, causal top-k, index sharing, loop gates, and streaming conversion.
 
 ## Flash attention (opt-in; `reference::flash_attention` ↔ `flash_attention.metal`)
 
@@ -355,6 +358,9 @@ and shared GPU bucketing (`moe_bucket_sram` through 512 experts, `moe_bucket` ab
 Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, Block-H64 Stage-1 TurboQuant ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md)), atomic chunked prefill, turn-boundary rewind matching, bit-preserving `KvCache::shrink_to_fit` / `shrink_to`, and speculative state capture with last-row logit selection: [fp-contract/kvcache.md](fp-contract/kvcache.md).
 
 [Shared radix KV trunk](fp-contract/kvcache.md#shared-radix-kv-trunk) covers the native-F16 shared prefix and slot-private tails.
+[TQ4 legacy v2 boundary layouts](FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts)
+covers plane validation and bounded token replay after a protected attention boundary changes.
+[Nanbeige](FP_CONTRACT_NANBEIGE.md) describes the inter-pass norm and logical KV slots.
 [Persisted GLM-5 DSA indexer keys](fp-contract/kvcache.md#persisted-glm-5-dsa-indexer-keys) covers the `kpool == 1` layout and hydration checks.
 [GLM-5.4 looped KV storage and Two-Bank Sparse MLA](fp-contract/kvcache.md#glm-54-glm_loop-106-slot-kv-storage-and-two-bank-sparse-mla) covers logical slots, bank ordering, and the query-chunk sizing target.
 Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.

@@ -1,12 +1,48 @@
 # GLM-5 DSA indexer, looped decoder, and MTP contract
 
 The hybrid GLM-5 loader handles the `glm5next`, `glm5-next`, and `glm_loop` GGUF architecture tags.
-`glm_moe_dsa` uses DeepSeek2 unless it has indexer head-count or type metadata, or an
-`.indexer_q.weight` tensor. Those markers select the hybrid loader. The rules below cover
-that loader’s main and MTP DSA blocks. The [MTP serving contract](FP_CONTRACT_SAMPLING_EXT.md#4-mtp-depth-and-draft-head-in-serve)
+For the `glm_moe_dsa` and `deepseek2` tags, the loader selects the GLM-5 path when the
+architecture namespace contains indexer head-count or type metadata, or any tensor name ends in
+`.indexer_q.weight`, `.indexer_k.weight`, or `.indexer_weights.weight`. Without those
+markers, both tags use the DeepSeek2 path. For promoted DeepSeek2, the main decoder
+and the MTP head have distinct indexer loading rules. The [MTP serving contract](FP_CONTRACT_SAMPLING_EXT.md#4-mtp-depth-and-draft-head-in-serve)
 covers adaptive depth and the optional draft projection gathered from the first MTP block's
 head projection, with the main LM head as fallback.
 [Architecture tags](../crates/rustymetal/src/gguf/config.rs) · [Loader dispatch](../crates/rustymetal/src/gguf/model.rs)
+
+## DeepSeek2 GGUFs with DSA
+
+For a promoted `deepseek2` file, `hc_mult` and `index_kpool` default to 1. The
+geometry scan covers the first `block_count - nextn_predict_layers` blocks, which
+are the main decoder stack. Indexer head count and dimension come from positive
+metadata or consistent main-block producer geometry. For a main-block producer,
+the Q, K, and head-weight projections must all be present and 2D. Their output
+widths are `head_count * head_dim`, `head_dim`, and `head_count`, respectively.
+The K and head-weight inputs must match `hidden_size`. The Q input can also match
+the query-LoRA rank. The scan requires shape `[head_dim]` for each main-block
+indexer key norm weight or bias it finds. The file is refused if supplied geometry
+conflicts with the projections or main-block producers disagree. With no main-block
+producer geometry to infer from, positive head-count metadata is required and an
+omitted head dimension defaults to 64.
+
+A main DSA block without its own indexer must either reuse an earlier producer of
+its share group or be ungrouped and explicitly marked dense (`none`, `dense`, or
+an empty string) in the indexer-type array. A share-group value of `-1` by itself
+leaves a block ungrouped. The loader returns `Error::Format` for a missing required
+main-block producer or a main stack with no active indexer.
+
+[Geometry validation](../crates/rustymetal/src/gguf/glm5/config.rs) ·
+[Block layout validation](../crates/rustymetal/src/gguf/glm5/mod.rs)
+
+The MTP loader loads each DSA block separately with no share group. An absent
+`indexer_q.weight` is accepted and yields no indexer. To load an indexer, the block
+loader checks the Q, K, and head-weight projection widths using the resolved
+geometry. MTP key norm tensors load through the tensor loader without the
+main-stack `[head_dim]` scan. The MTP loader assigns share group `0` only after
+an indexer loads successfully.
+
+[MTP block loader](../crates/rustymetal/src/gguf/glm5/blocks.rs) ·
+[Key norm tensor loading](../crates/rustymetal/src/gguf/tensor_load.rs)
 
 ## Projections and key preprocessing
 
@@ -35,7 +71,7 @@ head projection, with the main LM head as fallback.
   `Scaling::Dynamic` is refused. For `kpool > 1`, complete pools are formed by
   adding raw keys in ascending token order in `F32` and multiplying by the `F32`
   reciprocal of `kpool`. The pool is then normalized when configured and rotated
-  at the first token's position. The unlooped GGUF default for `index_kpool` is `4`.
+  at the first token's position. The unlooped GGUF default for `index_kpool` is `4`, or `1` for promoted `deepseek2`.
   [Pooling and scoring](../crates/rustymetal/src/glm5/kpool.rs) · [Cache layout](fp-contract/kvcache.md#persisted-glm-5-dsa-indexer-keys)
 
 ## Causal selection and sharing

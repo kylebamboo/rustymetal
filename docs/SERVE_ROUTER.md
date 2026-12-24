@@ -81,7 +81,7 @@ every entry first) and `models` (required, non-empty).
 | `preload` | `true` | Load at startup |
 | `auto_load` | router's `auto_load` | Load on the first request instead of answering `503` |
 | `jinja`, `chat_template`, `chat_template_kwargs`, `reasoning_format` | as `serve` | Chat rendering (`reasoning_format`: `deepseek`, `auto` or `none`) |
-| `kv_dtype`, `kv_quant`, `kv_window`, `kv_sinks`, `attn`, `matmul`, `f32_residual` | as `serve` | KV cache and kernels (`attn`: `exact`/`flash`; `matmul`: `exact`/`split-k`) |
+| `kv_dtype`, `kv_quant`, `kv_window`, `kv_sinks`, `attn`, `matmul`, `f32_residual` | as `serve` | KV cache and kernels (positive `kv_sinks` requires `kv_window` after per-model defaults are applied. `attn`: `exact`/`flash`; `matmul`: `exact`/`split-k`) |
 | `exact`, `cpu` | `false`, `false` | `exact: true` selects `ExecMode::Exact`; `cpu: true` runs on the CPU reference (implies exact) |
 | `mtp_draft_k`, `mtp_draft_p_min`, `mtp_min_accept`, `draft_model` | `3`, `0.0`, `0.12`, none | MTP depth; MTP draft top-1 probability cutoff in `[0, 1]` (`0.0` = off, `--mtp-p-min`; not read by the batched `B >= 2` Qwen4 path); per-request MTP backoff acceptance threshold in `[0, 1]` (`0.12`, `--mtp-min-accept`); same-vocab draft model path |
 | `pruned_draft_head`, `pruned_draft_head_table` | `"off"`, `mtp_vocab_freq.bin` in the model directory or next to the GGUF | `"off"`, `"auto"`, `"256"`, or `"512"` (numeric `256` and `512` are also accepted). The optional string path overrides the sidecar location. [Pruned MTP draft head](SERVE_REFERENCE.md#pruned-mtp-draft-head) |

@@ -15,7 +15,7 @@ Status:
 | flash + 8-bit quantised full cache | **implemented** (stage 2) | [Flash + quantised](#flash--quantised-cache) |
 | flash + tq4 / tq-k8v4 full cache | **implemented** | [FP_CONTRACT_TQ4.md §5](FP_CONTRACT_TQ4.md#5-encode-poisonzero-norm-guards-decode--attention) |
 | flash + window + quantised | written up only; refused | [The triple](#the-triple-flash--window--quantised) |
-| flash + 4-bit quantised (any window) | refused (4-bit is an experiment) | none |
+| flash + affine `q4` (full or windowed) | refused (4-bit is an experiment) | none |
 
 `KvCache::attend` refuses a combination that is not implemented with `Error::Unsupported`. Implementing a
 stage lifts the refusal for that combination only.
@@ -69,6 +69,9 @@ materialising `KvDequantize` + `KvPvFix` (~1.6e-4 mean KLD, +0.0014 PPL).
 Notation as in the two sections above: a forward call appends T tokens at positions `offset .. offset + T`;
 query row i has position `p = offset + i`; `V(p) = {j ≤ p : j < S} ∪ {j ≤ p : p − j < W}` is the window
 mode's visible set; R = store then load in the activation dtype; B = 32 (block), SEG = 128 (segment).
+
+[Fast flash prefill at D = 72](fp-contract/attention.md#fast-flash-prefill-at-d--72)
+covers symmetric T1 prefill and the Exact fallback for empty bidirectional keys.
 
 ## Fast split-K FlashDecoding bounds
 
