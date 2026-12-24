@@ -90,8 +90,11 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   weightless unit V-RMSNorm) + RoPE + `[B, T, H, D] -> [B, H, T, D]` transpose (`Prim::FastQkvRmsNormRope`,
   `t1_qkv_rms_norm_rope_<dt>_<wt>` in `qkv_norm_rope_t1.metal`, `(dt, wt) in {f32, f16, bf16}^2`, even `D <= 512`,
   partial `rope_dim <= D`, split-half or interleaved pairs in-register under `#pragma METAL fp math_mode(safe)` and
-  `#pragma METAL fp contract(off)`. Q/K round to the activation dtype before rotation. Raw V transpose copies
-  the input bits. The [QKV fusion contract](fp-contract/attention.md#fast-qkv-rmsnorm-rope-and-transpose)
+  `#pragma METAL fp contract(off)`; model call sites in `nn/model.rs` and `gemma4.rs` gate dispatch on
+  `T >= 2` (`T1_QKV_NORM_ROPE_MIN_T = 2`), falling back at `T < 2` to unfused `RmsNorm + [Alias] + Rope [+ Cast]`,
+  while direct `try_fast_qkv_rms_norm_rope` still accepts `T >= 1`). Q/K round to the activation dtype before
+  rotation. Raw V transpose copies the input bits. The
+  [QKV fusion contract](fp-contract/attention.md#fast-qkv-rmsnorm-rope-and-transpose)
   specifies the NaN/Inf handling, model dispatch gates, and parity tolerances.
   The matmul-add contract is in [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
 - **Mechanical shader & archive isolation:** All T1 shaders live under
