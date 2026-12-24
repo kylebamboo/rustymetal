@@ -330,7 +330,13 @@ fn fresh_multigroup_moe_kv_axioms_rolls_back_group1_on_cum_w0_router_drift() {
     // Independently replay edits.json onto stock W0 -> W1 and confirm layer 1 is bit-identical to
     // W0 while layer 1's router distribution indeed violates RouterDriftConfig::default() vs W0.
     let mut w1 = LlamaModel::load(&moe_dir, Device::Cpu).unwrap();
-    apply_wsp_patch_file(&mut w1, &moe_dir, &out_dir.join("edits.json")).unwrap();
+    rustymetal::wsp::patch::apply_wsp_patch_file_with_routed_experts(
+        &mut w1,
+        &moe_dir,
+        &out_dir.join("edits.json"),
+        true,
+    )
+    .unwrap();
     assert_ne!(moe_down_bits(&w1, 0), moe_down_bits(&w0, 0), "group 0 must mutate layer 0");
     assert_eq!(moe_down_bits(&w1, 1), moe_down_bits(&w0, 1), "rolled-back group 1 must match W0 0-ULP");
     let r1_w1 = router_sparse_at(&w1, &prompt, 1, key_pos);
@@ -344,17 +350,34 @@ fn fresh_multigroup_moe_kv_axioms_rolls_back_group1_on_cum_w0_router_drift() {
         "expected W0->W1 layer-1 router drift to breach default guard: {drift_w0_w1:?}"
     );
 
-    // Budget exhaustion during pre-group-0 W0 router baseline capture exits cleanly with zero edits.
-    // 10 distinct prompts consume all 10 forwards during KL capture, leaving 0 for W0 router capture.
+    // Budget exhaustion specifically during pre-group-0 stock W0 router capture exits cleanly with
+    // zero edits: 6 distinct prompts complete KL/NLL capture (6 fwds < budget 15), then 12
+    // distinct (layer, prompt, key_pos) router taps exhaust the remaining 9 fwds before group 0.
+    // Without pre-group-0 W0 router capture, group 0 (`(0, e0_min)` on P0) would commit in 14 <= 15.
+    let e0_a = r0_w0[0][0].0 as usize;
+    let e0_b = r0_w0[0][1].0 as usize;
+    let (e0_min, e0_max) = (e0_a.min(e0_b), e0_a.max(e0_b));
+    let vd_small = v_delta_hex_vec(&v_delta_l1);
+    let prompts_6: [&str; 6] = [
+        "[1,3,5,7,9,11]",
+        "[1,2,3,4,5,6]",
+        "[1,2,4,4,5,6]",
+        "[1,2,5,4,5,6]",
+        "[1,2,6,4,5,6]",
+        "[1,2,7,4,5,6]",
+    ];
     let mut exhaust_lines = String::new();
-    for k in 0..10u32 {
-        let layer = usize::from(k >= 5);
-        let exp = if layer == 0 { e0 } else { e1_keep };
+    let mut push_ax = |layer: usize, exp: usize, toks: &str| {
         exhaust_lines.push_str(&format!(
-            "{{\"layer\":{layer},\"expert\":{exp},\"prompt_tokens\":[1,2,{tok},4,5,6],\"key_pos\":4,\"target_prompt_tokens\":[1,2,{tok},4,5,6],\"target_pos\":4,\"v_delta_f64_bits_hex\":[{vd}]}}\n",
-            tok = 3 + k,
-            vd = v_delta_hex_vec(&v_delta_l1),
+            "{{\"layer\":{layer},\"expert\":{exp},\"prompt_tokens\":{toks},\"key_pos\":4,\"target_prompt_tokens\":{toks},\"target_pos\":4,\"v_delta_f64_bits_hex\":[{vd_small}]}}\n"
         ));
+    };
+    push_ax(0, e0_min, prompts_6[0]);
+    for &p in &prompts_6[1..] {
+        push_ax(0, e0_max, p);
+    }
+    for &p in &prompts_6 {
+        push_ax(1, e1_keep, p);
     }
     let exhaust_ax = tmp.0.join("moe_exhaust.jsonl");
     std::fs::write(&exhaust_ax, exhaust_lines).unwrap();
@@ -373,7 +396,7 @@ fn fresh_multigroup_moe_kv_axioms_rolls_back_group1_on_cum_w0_router_drift() {
         "--max-kl",
         "100.0",
         "--budget",
-        "10",
+        "15",
         "--out",
         exhaust_out.to_str().unwrap(),
     ]);
@@ -381,7 +404,7 @@ fn fresh_multigroup_moe_kv_axioms_rolls_back_group1_on_cum_w0_router_drift() {
     let ex_doc = read_json(&exhaust_out.join("edits.json"));
     assert!(!guard_bool(&ex_doc, "accepted"), "budget exhaustion must apply zero edits");
     assert_eq!(ex_doc.get("ops").unwrap().as_array().unwrap().len(), 0);
-    assert_eq!(ex_doc.get("forwards_used").and_then(Json::as_u64), Some(10));
+    assert_eq!(ex_doc.get("forwards_used").and_then(Json::as_u64), Some(15));
 }
 
 #[test]
