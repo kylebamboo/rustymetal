@@ -7,7 +7,7 @@
 //     (1 `float4`/lane, 12 floats/thr, 384 Nano / 640 Flash TGs).
 //   - `t1_gdp_f32_vec4_c2_e{1,2}` (`CPS = 2`, `T > 4` prefill): 2 value cols/SG sharing `k/q/a/b`.
 //   - `t1_gdp_f32_e{1..8}`: scalar fallback for arbitrary `Dk` not divisible by 4.
-// Native `pad_mask` preserves bitwise pad invariance (state untouched, `y = +0.0`).
+// Native `pad_mask` skips padded tokens (`y = +0.0`) and copies all-pad state as raw bits.
 
 struct T1GdpParams {
     uint b;
@@ -42,7 +42,6 @@ template <uint NE4, uint CPS>
     const uint kh = h / (P.hv / P.hk);
     const uint dk4 = P.dk >> 2;
     const ulong row4 = ((ulong(b) * P.hv + h) * P.dv + j0) * dk4;
-    device float4* s_out4 = (device float4*)out;
     device float* y = out + ulong(P.b) * P.hv * P.dv * P.dk;
 
     float4 s[CPS][NE4];
@@ -53,6 +52,7 @@ template <uint NE4, uint CPS>
         }
     }
 
+    bool any_active = false;
     for (uint t = 0; t < P.t; ++t) {
         const ulong bt_idx = ulong(b) * P.t + t;
         const ulong y_base = (bt_idx * P.hv + h) * P.dv;
@@ -60,6 +60,7 @@ template <uint NE4, uint CPS>
             if (lane < CPS && j0 + lane < P.dv) y[y_base + j0 + lane] = 0.0f;
             continue;
         }
+        any_active = true;
 
         const float a = alpha[bt_idx * P.hv + h];
         for (uint r = 0; r < P.r; ++r) {
@@ -111,10 +112,26 @@ template <uint NE4, uint CPS>
         if (lane < CPS && j0 + lane < P.dv) y[y_base + j0 + lane] = mine;
     }
 
-    _Pragma("unroll") for (uint c = 0; c < CPS; ++c) {
-        _Pragma("unroll") for (uint e = 0; e < NE4; ++e) {
-            const uint i4 = lane + T1_GDP_SIMD * e;
-            if (i4 < dk4 && j0 + c < P.dv) s_out4[row4 + ulong(c) * dk4 + i4] = s[c][e];
+    if (!any_active) {
+        // Copy raw bits to preserve NaN payloads, -0.0, and subnormals.
+        device const uint4* s_in_u4 = reinterpret_cast<device const uint4*>(s_in);
+        device uint4* out_u4 = reinterpret_cast<device uint4*>(out);
+        _Pragma("unroll") for (uint c = 0; c < CPS; ++c) {
+            _Pragma("unroll") for (uint e = 0; e < NE4; ++e) {
+                const uint i4 = lane + T1_GDP_SIMD * e;
+                if (i4 < dk4 && j0 + c < P.dv) {
+                    const ulong idx = row4 + ulong(c) * dk4 + i4;
+                    out_u4[idx] = s_in_u4[idx];
+                }
+            }
+        }
+    } else {
+        device float4* s_out4 = (device float4*)out;
+        _Pragma("unroll") for (uint c = 0; c < CPS; ++c) {
+            _Pragma("unroll") for (uint e = 0; e < NE4; ++e) {
+                const uint i4 = lane + T1_GDP_SIMD * e;
+                if (i4 < dk4 && j0 + c < P.dv) s_out4[row4 + ulong(c) * dk4 + i4] = s[c][e];
+            }
         }
     }
 }
@@ -150,6 +167,7 @@ template <uint NE>
         s[e] = i < P.dk ? s_in[row + i] : 0.0f;
     }
 
+    bool any_active = false;
     for (uint t = 0; t < P.t; ++t) {
         const ulong bt_idx = ulong(b) * P.t + t;
         const ulong y_base = (bt_idx * P.hv + h) * P.dv;
@@ -157,6 +175,8 @@ template <uint NE>
             if (lane == 0u) y[y_base + j] = 0.0f;
             continue;
         }
+        any_active = true;
+
         const float a = alpha[bt_idx * P.hv + h];
         for (uint r = 0; r < P.r; ++r) {
             const ulong btr = bt_idx * P.r + r;
@@ -193,9 +213,18 @@ template <uint NE>
         if (lane == 0u) y[y_base + j] = o;
     }
 
-    _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
-        const uint i = lane + T1_GDP_SIMD * e;
-        if (i < P.dk) out[row + i] = s[e];
+    if (!any_active) {
+        device const uint* s_in_u = reinterpret_cast<device const uint*>(s_in);
+        device uint* out_u = reinterpret_cast<device uint*>(out);
+        _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+            const uint i = lane + T1_GDP_SIMD * e;
+            if (i < P.dk) out_u[row + i] = s_in_u[row + i];
+        }
+    } else {
+        _Pragma("unroll") for (uint e = 0; e < NE; ++e) {
+            const uint i = lane + T1_GDP_SIMD * e;
+            if (i < P.dk) out[row + i] = s[e];
+        }
     }
 }
 

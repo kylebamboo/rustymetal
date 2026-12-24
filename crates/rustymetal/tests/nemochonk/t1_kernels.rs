@@ -309,19 +309,28 @@ fn fast_gdp_t1_accuracy_pad_invariance_and_layer_steps() {
         assert_finite_close(&y_t1.to_vec().unwrap(), &y_t2.to_vec().unwrap(), 2e-5, 2e-5, &format!("T1 GDP y ({b},{t},{r},{dk},{dv})"));
     }
 
-    // Native T1 pad_mask bitwise invariance with NaN/Inf in padded k/v/q and -0.0 in s_in (both c1 and c2).
-    for t in [2usize, 6usize] {
-        let (b, r, hk, hv, dk, dv) = (2usize, 3usize, 1usize, 2usize, 128usize, 8usize);
+    // Cover c1/c2 at the dispatch boundary, both vector widths, and the scalar fallback.
+    for (t, dk, dv) in [(4, 128, 8), (5, 128, 9), (4, 256, 8), (5, 256, 9), (3, 66, 8)] {
+        let (b, r, hk, hv) = (2usize, 3usize, 1usize, 2usize);
         let mut qv = rng.vec(b * t * hk * dk, 0.15);
         let mut kv = rng.vec(b * t * r * hk * dk, 0.15);
         let mut vv = rng.vec(b * t * r * hv * dv, 0.25);
         let mut av = rng.pos_vec(b * t * hv, 0.5, 0.4);
         let mut bv = rng.pos_vec(b * t * r * hv, 0.1, 0.35);
         let mut sv = rng.vec(b * hv * dv * dk, 0.15);
+        let s_stride = hv * dv * dk;
         sv[0] = -0.0;
-        sv[hv * dv * dk] = -0.0;
+        for (i, s) in sv[s_stride..].iter_mut().enumerate() {
+            match i % 7 {
+                0 => *s = -0.0,
+                1 => *s = f32::from_bits(0x7fc0_1234),
+                2 => *s = f32::from_bits(0x0000_0001),
+                _ => {}
+            }
+        }
         let mut mask = vec![0u32; b * t];
         mask[1] = 1; // row 0 interior pad
+        mask[t - 1] = 1; // row 0 ends with a pad but must store updated state
         for ti in 0..t {
             mask[t + ti] = 1; // row 1 all-pad
         }
@@ -343,14 +352,21 @@ fn fast_gdp_t1_accuracy_pad_invariance_and_layer_steps() {
         let be = Array::from_slice(&bv, &[b, t, r, hv], Device::Gpu).unwrap();
         let s0 = Array::from_slice(&sv, &[b, hv, dv, dk], Device::Gpu).unwrap();
         let pm = Array::from_indices(&mask, &[b, t], Device::Gpu).unwrap();
+        let (s_t2, _) = Array::try_gated_delta_product(&q, &k, &v, &a, &be, &s0, Some(&pm)).unwrap();
         let (s_t1, y_t1) = Array::try_fast_gated_delta_product(&q, &k, &v, &a, &be, &s0, Some(&pm)).unwrap();
         let s_bits = s_t1.to_bits().unwrap();
         let y_bits = y_t1.to_bits().unwrap();
-        let s_stride = hv * dv * dk;
+        assert_finite_close(
+            &s_t1.to_vec().unwrap()[..s_stride],
+            &s_t2.to_vec().unwrap()[..s_stride],
+            2e-5,
+            2e-5,
+            &format!("T1 GDP active row with trailing pad (T={t}, Dk={dk}, Dv={dv})"),
+        );
         assert_eq!(
             &s_bits[s_stride..],
             &sv[s_stride..].iter().map(|v| v.to_bits()).collect::<Vec<_>>()[..],
-            "T1 GDP all-pad row (T={t}) must preserve s_in bitwise incl. -0.0"
+            "T1 GDP all-pad row (T={t}, Dk={dk}, Dv={dv}) must preserve s_in bitwise incl. NaN payload, -0.0, and subnormal"
         );
         for bi in 0..b {
             for ti in 0..t {
