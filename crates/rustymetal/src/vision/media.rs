@@ -199,6 +199,7 @@ pub trait AudioBackend: Send + Sync {
     fn plan_wav(&self, bytes: &[u8]) -> Result<usize>;
     fn decode_wav(&self, bytes: &[u8]) -> Result<Vec<f32>>;
     fn encode_pcm(&self, pcm: &[f32]) -> Result<Array>;
+    fn encode_mel(&self, mel: &[f32], t_mel: usize) -> Result<Array>;
     fn projection_dim(&self) -> usize;
     fn n_layer(&self) -> usize;
     fn prompt_marker(&self) -> String;
@@ -428,6 +429,14 @@ impl MediaStore {
         let slot = self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
         let enc = slot.encoder.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
         enc.encode_pcm(pcm)
+    }
+
+    /// Encode a precomputed row-major `F32 [t_mel, 128]` log-mel spectrogram directly through the
+    /// attached audio encoder without touching the LRU cache.
+    pub fn encode_audio_mel(&self, mel: &[f32], t_mel: usize) -> Result<Array> {
+        let slot = self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
+        let enc = slot.encoder.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
+        enc.encode_mel(mel, t_mel)
     }
 
     /// The token count of an image file from its header alone (no pixels decoded).

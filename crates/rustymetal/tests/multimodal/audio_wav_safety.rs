@@ -179,6 +179,33 @@ fn wav_valid_pcm16_ieee_f32_mono_stereo_and_odd_chunk_padding() {
         pcm_f.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
         f32_in.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
     );
+
+    // IEEE F32 stereo edge cases: f64 widening (f32::MAX + f32::MAX avoids f32 +inf overflow),
+    // opposite signs, signed zeros, and flushed positive/negative subnormals.
+    let sub_pos = f32::from_bits(1);
+    let sub_neg = f32::from_bits(0x8000_0001);
+    let stereo_f32: [f32; 12] = [
+        f32::MAX, f32::MAX,       // exact f32::MAX via f64 widen
+        0.5, -0.5,                // exact +0.0
+        -0.0, -0.0,               // exact -0.0
+        -0.0, 0.0,                // exact +0.0
+        sub_pos, sub_pos,         // flushed +0.0
+        sub_neg, sub_neg,         // flushed -0.0
+    ];
+    let sf_bytes: Vec<u8> = stereo_f32.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let wav_sf = build_wav(3, 2, SAMPLE_RATE, 32, 8, &[], &sf_bytes);
+    let pcm_sf = decode_wav_mono_16k(&wav_sf).unwrap();
+    assert_eq!(
+        pcm_sf.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        vec![
+            f32::MAX.to_bits(),
+            0.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+        ]
+    );
 }
 
 #[test]
@@ -204,6 +231,10 @@ fn audio_uri_ssrf_caps_and_pre_decode_413_before_pcm_decode() {
         fn decode_wav(&self, bytes: &[u8]) -> Result<Vec<f32>> { decode_wav_mono_16k(bytes) }
         fn encode_pcm(&self, pcm: &[f32]) -> Result<Array> {
             let n = audio_tokens_for_samples(pcm.len(), 2)?;
+            Array::from_slice(&vec![0.0f32; n * 4], &[n, 4], Device::Cpu)
+        }
+        fn encode_mel(&self, _mel: &[f32], t_mel: usize) -> Result<Array> {
+            let n = audio_tokens_for_mel_frames(t_mel, 2)?;
             Array::from_slice(&vec![0.0f32; n * 4], &[n, 4], Device::Cpu)
         }
         fn projection_dim(&self) -> usize { 4 }

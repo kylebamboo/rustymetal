@@ -529,7 +529,10 @@ fn vision_qwen35_siglip2_1kernel_gelu_ruling1_d72_and_bounds_hardening() {
         let bg = bits_of(&g);
         assert_eq!(bc, bg, "{tag}: Exact GPU == CPU must be 0-ULP");
         g.set_exec_mode(ExecMode::Fast);
-        let fast_v = g.encode(&img).unwrap().embeds.to_vec().unwrap();
+        let fast_v = {
+            let _lock = crate::PROFILE_LOCK.lock().unwrap();
+            g.encode(&img).unwrap().embeds.to_vec().unwrap()
+        };
         assert!(fast_v.iter().all(|x| x.is_finite()), "{tag}: Fast output non-finite");
         let exact_v: Vec<f32> = bc.iter().map(|&b| f32::from_bits(b)).collect();
         let max_diff = reference::check::max_abs_diff(&fast_v, &exact_v);

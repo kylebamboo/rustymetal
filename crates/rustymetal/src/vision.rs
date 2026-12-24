@@ -99,7 +99,7 @@ impl ProjectorKind {
 /// keeps a few large images (typical ones are about 10 MiB); a much wider projector keeps fewer.
 pub const DEFAULT_MEDIA_BUDGET: usize = 256 << 20;
 
-fn is_standard_causal(model: &crate::nn::LlamaModel) -> bool {
+pub(crate) fn is_standard_causal(model: &crate::nn::LlamaModel) -> bool {
     model.qwen4.is_none()
         && model.gemma4.is_none()
         && model.llama4.is_none()
@@ -181,6 +181,11 @@ pub fn attach(
     exec: ExecMode,
     limits: (Option<usize>, Option<usize>),
 ) -> Result<std::sync::Arc<media::MediaStore>> {
+    if model.media.as_ref().is_some_and(|s| s.has_audio()) {
+        return Err(Error::InvalidArgument(
+            "--mmproj: attach vision projector before audio projector (existing audio MediaStore would be overwritten)".into(),
+        ));
+    }
     if model.nemochonk.is_some() {
         let g = Gguf::open(path, model.device)?;
         if VisionModel::read_config(&g)?.kind == ProjectorKind::Pixtral {

@@ -31,20 +31,40 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
-fn det_vec(n: usize, seed: f32, scale: f32) -> Vec<f32> {
+pub(crate) fn det_vec(n: usize, seed: f32, scale: f32) -> Vec<f32> {
     (0..n).map(|k| (((k as f32) * 0.173 + seed).sin()) * scale).collect()
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
+pub(crate) fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn pack_f32(vals: &[f32]) -> Vec<u8> {
+pub(crate) fn pack_f32(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn pack_bf16(vals: &[f32]) -> Vec<u8> {
+pub(crate) fn pack_f16(vals: &[f32]) -> Vec<u8> {
+    vals.iter().flat_map(|&x| reference::fp::f32_to_f16(x).to_le_bytes()).collect()
+}
+
+pub(crate) fn pack_bf16(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|&x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect()
+}
+
+fn rel_rms(got: &[f32], reference: &[f32]) -> f64 {
+    assert_eq!(got.len(), reference.len());
+    let (mut num, mut den) = (0.0f64, 0.0f64);
+    for (&a, &b) in got.iter().zip(reference) {
+        let d = f64::from(a) - f64::from(b);
+        num += d * d;
+        den += f64::from(b) * f64::from(b);
+    }
+    assert!(den > 0.0, "zero reference norm in rel_rms");
+    (num / den).sqrt()
+}
+
+fn count_prim(stats: &[(String, usize)], name: &str) -> usize {
+    stats.iter().find(|(k, _)| k == name).map_or(0, |(_, c)| *c)
 }
 
 fn pack_q8_0(vals: &[f32]) -> Vec<u8> {
@@ -90,25 +110,30 @@ fn b64_bytes(bytes: &[u8]) -> String {
     out
 }
 
-struct AudioFixtureOpts {
-    n_embd: usize,
-    n_head: usize,
-    n_ff: usize,
-    proj_dim: usize,
-    n_window: usize,
-    stack_factor: usize,
-    conv_ty: GgmlType,
-    lin_ty: GgmlType,
-    with_pos_embd: bool,
-    with_k_bias: bool,
-    mlp_proj: bool,
-    use_gelu_erf: bool,
+pub(crate) struct AudioFixtureOpts {
+    pub(crate) n_embd: usize,
+    pub(crate) n_head: usize,
+    pub(crate) n_ff: usize,
+    pub(crate) proj_dim: usize,
+    pub(crate) n_window: usize,
+    pub(crate) stack_factor: usize,
+    pub(crate) conv_ty: GgmlType,
+    pub(crate) lin_ty: GgmlType,
+    pub(crate) with_pos_embd: bool,
+    pub(crate) with_k_bias: bool,
+    pub(crate) mlp_proj: bool,
+    pub(crate) use_gelu_erf: bool,
 }
 
-fn write_audio_gguf(path: &Path, o: &AudioFixtureOpts, extra_md: Vec<(String, Value)>) {
+pub(crate) fn write_audio_gguf(path: &Path, o: &AudioFixtureOpts, extra_md: Vec<(String, Value)>) {
+    write_audio_gguf_pos_rows(path, o, 1500, extra_md);
+}
+
+pub(crate) fn write_audio_gguf_pos_rows(path: &Path, o: &AudioFixtureOpts, pos_rows: usize, extra_md: Vec<(String, Value)>) {
     let pack = |ty: GgmlType, vals: &[f32]| -> Vec<u8> {
         match ty {
             GgmlType::F32 => pack_f32(vals),
+            GgmlType::F16 => pack_f16(vals),
             GgmlType::BF16 => pack_bf16(vals),
             GgmlType::Q8_0 => pack_q8_0(vals),
             _ => unreachable!("unsupported test type"),
@@ -123,7 +148,7 @@ fn write_audio_gguf(path: &Path, o: &AudioFixtureOpts, extra_md: Vec<(String, Va
         ("a.conv1d.1.bias".into(), GgmlType::F32, vec![e], pack_f32(&det_vec(e, 0.4, 0.05))),
     ];
     if o.with_pos_embd {
-        ts.push(("a.position_embd.weight".into(), GgmlType::F32, vec![e, 1500], pack_f32(&det_vec(1500 * e, 0.5, 0.1))));
+        ts.push(("a.position_embd.weight".into(), GgmlType::F32, vec![e, pos_rows], pack_f32(&det_vec(pos_rows * e, 0.5, 0.1))));
     }
     ts.extend([
         ("a.blk.0.ln1.weight".into(), GgmlType::F32, vec![e], pack_f32(&vec![1.0; e])),
@@ -227,17 +252,38 @@ fn whisper_audio_0ulp_gpu_eq_cpu_across_t_mel_lengths_and_dtypes() {
         let want_toks = t_mel.div_ceil(2) / 2;
         assert_eq!(out_c.shape(), &[want_toks, 16], "T_mel={t_mel}");
         assert_eq!(out_g.shape(), &[want_toks, 16], "T_mel={t_mel}");
+        if t_mel == 401 {
+            let st_ex = rustymetal::graph_stats(&[&out_g]);
+            assert_eq!(count_prim(&st_ex, "FastFlashAttention"), 0, "Exact must emit 0 FastFlashAttention: {st_ex:?}");
+            assert_eq!(count_prim(&st_ex, "Attention"), 2, "Exact T_mel=401 (4 full + 1 tail) must emit 2 Attention: {st_ex:?}");
+        }
         let vc = out_c.to_vec().unwrap();
         let vg = out_g.to_vec().unwrap();
         assert_eq!(bits(&vc), bits(&vg), "qwen2.5o Exact GPU == CPU 0-ULP failed at T_mel={t_mel}");
     }
 
-    // Fast mode (D=64 hits T1 flash prefill/decode) agrees with Exact within tight tolerance
+    // Fast mode (D=64, T_mel=401 -> n_full=4 W=50 prefill + t_rem=1 tail decode): verify actual
+    // Tier 1 graph & profiler dispatch under suite-wide PROFILE_LOCK plus approved < 1e-5 rel RMS.
     let mut m_fast = AudioModel::load(&p_s2, Device::Gpu).unwrap();
     m_fast.set_exec_mode(ExecMode::Fast);
     let mel401 = det_vec(401 * 128, 1.23, 0.5);
     let exact_v = m_cpu.encode_mel(&mel401, 401).unwrap().to_vec().unwrap();
-    let fast_v = m_fast.encode_mel(&mel401, 401).unwrap().to_vec().unwrap();
+    let (fast_v, prof) = {
+        let _lock = crate::PROFILE_LOCK.lock().unwrap();
+        let guard = crate::KernelProfileGuard::on();
+        let out_fast = m_fast.encode_mel(&mel401, 401).unwrap();
+        let st_fast = rustymetal::graph_stats(&[&out_fast]);
+        assert_eq!(count_prim(&st_fast, "FastFlashAttention"), 2, "Fast T_mel=401 must emit 2 FastFlashAttention: {st_fast:?}");
+        assert_eq!(count_prim(&st_fast, "Attention"), 0, "Fast T_mel=401 must emit 0 Attention: {st_fast:?}");
+        let fv = out_fast.to_vec().unwrap();
+        (fv, guard.drain())
+    };
+    let t1_hits: usize = prof.iter().filter(|(k, _, _)| k == "t1_flash_attn").map(|(_, c, _)| *c).sum();
+    let t2_fb: usize = prof.iter().filter(|(k, _, _)| k == "t1_flash_attn_t2_fallback").map(|(_, c, _)| *c).sum();
+    assert_eq!(t1_hits, 2, "Fast D=64 T_mel=401 must dispatch t1_flash_attn == 2, got {prof:?}");
+    assert_eq!(t2_fb, 0, "Fast D=64 T_mel=401 must have 0 T2 fallback, got {prof:?}");
+    let rrms = rel_rms(&fast_v, &exact_v);
+    assert!(rrms < 1e-4, "Fast vs Exact rel_rms={rrms:e} (limit 1e-4; t1_attn_flash_prefill_d64_f32 stages Q/K/V as FP16)");
     let ma = reference::check::max_abs_diff(&exact_v, &fast_v);
     assert!(ma < 1e-4, "Fast vs Exact max_abs_diff={ma:e}");
 
@@ -407,7 +453,7 @@ fn audio_metadata_conv1d_shape_and_pool_refusals_verbatim() {
     }
 }
 
-fn build_omni_tokenizer() -> Tokenizer {
+pub(crate) fn build_omni_tokenizer() -> Tokenizer {
     let tok_json = r###"{
       "version": "1.0",
       "added_tokens": [
@@ -437,7 +483,7 @@ fn build_omni_tokenizer() -> Tokenizer {
     Tokenizer::from_json(&rustymetal::json::parse_bytes(tok_json.as_bytes()).unwrap()).unwrap()
 }
 
-fn build_tiny_causal(dev: Device, max_pos: Option<usize>) -> LlamaModel {
+pub(crate) fn build_tiny_causal(dev: Device, max_pos: Option<usize>) -> LlamaModel {
     let (v, d, h, hkv, hd, inter) = (32usize, 16usize, 2usize, 2usize, 8usize, 32usize);
     let mut map = HashMap::new();
     let arr = |vals: Vec<f32>, shape: &[usize]| Array::from_slice(&vals, shape, dev).unwrap();
@@ -489,7 +535,7 @@ fn build_tiny_eurobert(dev: Device, max_pos: usize) -> BertModel {
     BertModel::from_weights(cfg, &Weights::from_arrays(map), dev).unwrap()
 }
 
-fn write_tiny_vis_gguf(path: &Path, proj_dim: usize) {
+pub(crate) fn write_tiny_vis_gguf(path: &Path, proj_dim: usize) {
     let (e, heads, ff, p, side) = (16usize, 2usize, 32usize, 4usize, 2usize);
     let ts: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
         ("v.patch_embd.weight", vec![p, p, 3, e], det_vec(p * p * 3 * e, 0.1, 0.15)),

@@ -78,7 +78,7 @@ pub fn resolve_audio_markers(tok: &Tokenizer) -> Result<AudioMarkers> {
 
 /// A loaded `qwen2.5o` Whisper audio encoder projector.
 pub struct AudioModel {
-    pub config: AudioConfig,
+    config: AudioConfig,
     device: Device,
     exec: ExecMode,
     enc: whisper::WhisperAudio,
@@ -91,6 +91,11 @@ impl AudioModel {
         let config = whisper::read_audio_config(&g)?;
         let enc = whisper::WhisperAudio::load(&g, &config)?;
         Ok(AudioModel { config, device, exec: ExecMode::Exact, enc })
+    }
+
+    /// Validated read-only hyper-parameters of this audio projector.
+    pub fn config(&self) -> &AudioConfig {
+        &self.config
     }
 
     pub fn device(&self) -> Device {
@@ -128,7 +133,18 @@ impl AudioModel {
     /// Header-only token count for raw WAV bytes (zero PCM allocation).
     pub fn plan_wav(&self, bytes: &[u8]) -> Result<usize> {
         let plan = wav::plan_wav(bytes)?;
-        wav::audio_tokens_for_mel_frames(plan.mel_frames, self.config.stack_factor)
+        self.enc.plan_mel_frames(&self.config, plan.mel_frames)
+    }
+
+    /// Execute the validated Conv1 + Conv2 stem and return `(conv1_pre_gelu, conv2_pre_gelu)`.
+    #[doc(hidden)]
+    pub fn forward_conv_stem(&self, mel_data: &[f32], t_mel: usize) -> Result<(Array, Array)> {
+        let mm = match self.exec {
+            ExecMode::Fast => crate::MatmulImpl::Fast,
+            _ => crate::MatmulImpl::Exact,
+        };
+        let (c1, c2, _) = self.enc.forward_stem(&self.config, mel_data, t_mel, self.device, mm)?;
+        Ok((c1, c2))
     }
 }
 
@@ -148,6 +164,10 @@ impl AudioBackend for WhisperBackend {
 
     fn encode_pcm(&self, pcm: &[f32]) -> Result<Array> {
         self.model.encode_pcm(pcm)
+    }
+
+    fn encode_mel(&self, mel: &[f32], t_mel: usize) -> Result<Array> {
+        self.model.encode_mel(mel, t_mel)
     }
 
     fn projection_dim(&self) -> usize {
@@ -227,6 +247,11 @@ pub fn attach(
     path: &Path,
     exec: ExecMode,
 ) -> Result<Arc<MediaStore>> {
+    if !crate::vision::is_standard_causal(model) {
+        return Err(Error::Unsupported(
+            "--mmproj: a qwen2.5o audio projector does not belong to this model architecture".into(),
+        ));
+    }
     let store = attach_to_store(
         model.media.as_ref(),
         path,
