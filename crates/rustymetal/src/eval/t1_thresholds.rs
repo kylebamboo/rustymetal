@@ -304,7 +304,12 @@ mod tests {
 
             // Q8_0 GGUF weight `[n, k]` and `[2*n, k]` (gate+up) for FastGgufMatmul & FastGgufAct.
             let mut raw = vec![0u8; n * (k / 32) * GgufFormat::Q8_0.block_bytes()];
-            for (b, chunk) in raw.chunks_exact_mut(GgufFormat::Q8_0.block_bytes()).enumerate() {
+            for (b, chunk) in raw
+                .as_chunks_mut::<{ GgufFormat::Q8_0.block_bytes() }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 let scale = reference::fp::f32_to_f16(0.05 * (1.0 + (b % 3) as f32));
                 chunk[0..2].copy_from_slice(&scale.to_le_bytes());
                 for j in 0..32 {
