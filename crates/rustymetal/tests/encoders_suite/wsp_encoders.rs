@@ -278,44 +278,38 @@ fn gemma_encoder_detach_exclusivity_fingerprint_pullback_guard_low_rank_rollback
     assert_eq!(p0_gpu.residual_after_attn.to_bits().unwrap(), p0_cpu.residual_after_attn.to_bits().unwrap());
     assert_eq!(p0_gpu.residual_after_ffn.to_bits().unwrap(), p0_cpu.residual_after_ffn.to_bits().unwrap());
 
-    // 4. 4-norm sandwich pullback mathematical proof: projecting all columns of L0 down_proj along
-    //    d_res via d_eff = normalize(d_res * post_ffw_norm) annihilates dot(d_res, delta_ffn) = 0!
+    // 4. Gemma 4-norm sandwich refuses BOTH ProjectColumns and AddRank1 fail-closed on AttnOut and
+    //    DenseMlp before any weight read/write, leaving model weights 0-ULP unchanged.
     let d = 16usize;
     let raw_dir: Vec<f32> = (0..d).map(|i| if i % 3 == 0 { 1.0 } else { -0.5 }).collect();
     let dir_norm = raw_dir.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt() as f32;
     let d_res: Vec<f32> = raw_dir.iter().map(|&x| x / dir_norm).collect();
-    let proj_op = EditOp::ProjectColumns {
-        layer: 0,
-        target: ColumnTarget::DenseMlp,
-        cols: (0..24).collect(),
-        dir_f32: d_res.clone(),
-        alpha: 1.0,
-        norm_preserving: false,
-    };
+    let want_proj = "unsupported: wsp-encoder: residual-direction projection on Gemma 4-norm sandwich encoders requires input-dependent RMSNorm Jacobian pullback (use ScaleColumns, ScaleAttentionHead, or AddLowRank)";
+    let want_r1 = "unsupported: wsp-encoder: AddRank1 on Gemma 4-norm sandwich encoders is refused (use precomputed AddLowRank instead)";
+    for target in [ColumnTarget::AttnOut, ColumnTarget::DenseMlp] {
+        let proj_op = EditOp::ProjectColumns {
+            layer: 0,
+            target,
+            cols: vec![0, 1],
+            dir_f32: d_res.clone(),
+            alpha: 1.0,
+            norm_preserving: false,
+        };
+        let r1_op = EditOp::AddRank1 {
+            layer: 0,
+            target,
+            cols: vec![0, 1],
+            u_f32: d_res.clone(),
+            v_f32: vec![0.25, -0.25],
+            alpha: 0.5,
+        };
+        assert_eq!(sess_gpu.apply(&mut st_gpu, &proj_op).unwrap_err().to_string(), want_proj);
+        assert_eq!(sess_gpu.apply(&mut st_gpu, &r1_op).unwrap_err().to_string(), want_r1);
+    }
+    assert_eq!(sess_gpu.edit_count(), 0);
+    assert_eq!(st_gpu.forward(&toks).unwrap().to_bits().unwrap(), base_fwd_gpu, "refused Gemma ops must leave weights 0-ULP untouched");
     sess_gpu.snapshot();
     sess_cpu.snapshot();
-    sess_gpu.apply(&mut st_gpu, &proj_op).unwrap();
-    sess_cpu.apply(&mut st_cpu, &proj_op).unwrap();
-    let p1_gpu = probe_encoder_layer_exact(&st_gpu, &toks, 0).unwrap();
-    let p1_cpu = probe_encoder_layer_exact(&st_cpu, &toks, 0).unwrap();
-    assert_eq!(
-        p1_gpu.residual_after_ffn.to_bits().unwrap(),
-        p1_cpu.residual_after_ffn.to_bits().unwrap(),
-        "Gemma post-ProjectColumns GPU == CPU 0-ULP"
-    );
-    let r_attn = p1_gpu.residual_after_attn.to_vec().unwrap();
-    let r_ffn = p1_gpu.residual_after_ffn.to_vec().unwrap();
-    for t_idx in 0..toks.len() {
-        let mut dot = 0.0f64;
-        for j in 0..d {
-            let delta = f64::from(r_ffn[t_idx * d + j]) - f64::from(r_attn[t_idx * d + j]);
-            dot += delta * f64::from(d_res[j]);
-        }
-        assert!(
-            dot.abs() < 1e-4,
-            "Gemma 4-norm pullback failed to annihilate d_res at token {t_idx}: dot = {dot}"
-        );
-    }
 
     // 5. Uniform-scale guard on post-normed Gemma encoder (all columns refused; subset allowed).
     let uni_err = sess_gpu
@@ -370,6 +364,12 @@ fn gemma_encoder_detach_exclusivity_fingerprint_pullback_guard_low_rank_rollback
     assert_eq!(edited_gpu, edited_cpu, "Gemma edited forward GPU == CPU 0-ULP");
     assert_ne!(edited_gpu, base_fwd_gpu);
 
+    // SafeTensors-loaded Gemma model must refuse GGUF CoW export (missing GGUF provenance) pre-stage.
+    let bad_st_out = dir.join("gemma_st_wrong_base.gguf");
+    let st_err = save_patched_encoder_gguf_cow(&gpath, &bad_st_out, &st_gpu, &sess_gpu).unwrap_err();
+    assert!(matches!(st_err, Error::InvalidArgument(ref m) if m.contains("missing GGUF provenance")));
+    assert!(!bad_st_out.exists(), "missing provenance refusal must never create output GGUF");
+
     assert!(sess_gpu.rollback(&mut st_gpu).unwrap());
     assert!(sess_cpu.rollback(&mut st_cpu).unwrap());
     assert_eq!(sess_gpu.edit_count(), 0);
@@ -398,7 +398,7 @@ fn gemma_encoder_detach_exclusivity_fingerprint_pullback_guard_low_rank_rollback
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn write_t5_f16_gguf_fixture(dir: &Path, gated: bool) -> std::path::PathBuf {
+fn write_t5_gguf_fixture_typed(dir: &Path, gated: bool, ty: GgmlType) -> std::path::PathBuf {
     let (v, d, h, dkv, ff, nb, num_layers) = (16usize, 16, 4, 4, 24, 8, 2);
     let mut t = Tensors::default();
     let mut names = Vec::new();
@@ -427,7 +427,8 @@ fn write_t5_f16_gguf_fixture(dir: &Path, gated: bool) -> std::path::PathBuf {
         add(&format!("enc.blk.{l}.ffn_down.weight"), &format!("{lp}.1.DenseReluDense.wo.weight"), &[d, ff], 12 + b, 0.3);
     }
     let u = |x: usize| Value::U32(x as u32);
-    let gpath = dir.join(if gated { "t5_geglu_f16.gguf" } else { "t5_relu_f16.gguf" });
+    let ty_tag = if ty == GgmlType::F32 { "f32" } else { "f16" };
+    let gpath = dir.join(format!("t5_{}_{ty_tag}.gguf", if gated { "geglu" } else { "relu" }));
     write_gguf_typed(
         &gpath,
         vec![
@@ -443,9 +444,13 @@ fn write_t5_f16_gguf_fixture(dir: &Path, gated: bool) -> std::path::PathBuf {
         ],
         &t,
         &names,
-        GgmlType::F16,
+        ty,
     );
     gpath
+}
+
+fn write_t5_f16_gguf_fixture(dir: &Path, gated: bool) -> std::path::PathBuf {
+    write_t5_gguf_fixture_typed(dir, gated, GgmlType::F16)
 }
 
 #[test]
@@ -511,7 +516,21 @@ fn t5_encoder_f16_narrow_back_gguf_export_overflow_refusal_lifo_rollback_and_zer
         assert_eq!(edited_gpu, edited_cpu, "T5 edited GPU == CPU 0-ULP (gated={gated})");
         assert_ne!(edited_gpu, base_gpu);
 
-        // 3. CoW GGUF export preserves on-disk GgmlType::F16 and reloads 0-ULP GPU == CPU == live.
+        // 3. Same-family wrong-base GGUF provenance refusals pre-stage (no output file created).
+        let f32_same_shape = write_t5_gguf_fixture_typed(&dir, gated, GgmlType::F32);
+        let wrong_ty_out = dir.join(format!("t5_wrong_ty_{gated}.gguf"));
+        let wrong_ty_err = save_patched_encoder_gguf_cow(&f32_same_shape, &wrong_ty_out, &t5_gpu, &sess_gpu).unwrap_err();
+        assert!(matches!(wrong_ty_err, Error::InvalidArgument(ref m) if m.contains("provenance does not match")));
+        assert!(!wrong_ty_out.exists(), "wrong-dtype base refusal must never create output GGUF");
+        if gated {
+            let relu_f16 = dir.join("t5_relu_f16.gguf");
+            let wrong_var_out = dir.join("t5_wrong_variant.gguf");
+            let wrong_var_err = save_patched_encoder_gguf_cow(&relu_f16, &wrong_var_out, &t5_gpu, &sess_gpu).unwrap_err();
+            assert!(matches!(wrong_var_err, Error::InvalidArgument(ref m) if m.contains("provenance does not match")));
+            assert!(!wrong_var_out.exists(), "wrong-variant base refusal must never create output GGUF");
+        }
+
+        // 4. CoW GGUF export preserves on-disk GgmlType::F16 and reloads 0-ULP GPU == CPU == live.
         let out_f16 = dir.join(if gated { "t5_geglu_patched.gguf" } else { "t5_relu_patched.gguf" });
         let summary = save_patched_encoder_gguf_cow(&gpath, &out_f16, &t5_gpu, &sess_gpu).unwrap();
         assert_eq!(summary.tensors_patched, 2);
@@ -642,4 +661,111 @@ fn encoder_wsp_session_zero_leak_post_drop_isolated_process() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn t5_f16_narrow_back_rne_ties_signed_zero_and_exact_overflow_boundary() {
+    let dir = temp_dir("wsp-enc-t5-f16-rne");
+    let (v, d, h, dkv, ff, nb) = (16usize, 16, 4, 4, 24, 8);
+    let mut t = Tensors::default();
+    let mut names = Vec::new();
+    let mut add = |g: &str, hf: &str, s: &[usize], seed: u64, sc: f32| {
+        t.push(hf, s, seed, sc);
+        names.push((g.to_string(), hf.to_string()));
+    };
+    add("token_embd.weight", "encoder.embed_tokens.weight", &[v, d], 1, 0.4);
+    add("enc.blk.0.attn_rel_b.weight", "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight", &[nb, h], 2, 0.5);
+    add("enc.output_norm.weight", "encoder.final_layer_norm.weight", &[d], 3, 1.0);
+    add("enc.blk.0.attn_norm.weight", "encoder.block.0.layer.0.layer_norm.weight", &[d], 4, 1.0);
+    add("enc.blk.0.attn_q.weight", "encoder.block.0.layer.0.SelfAttention.q.weight", &[h * dkv, d], 5, 0.3);
+    add("enc.blk.0.attn_k.weight", "encoder.block.0.layer.0.SelfAttention.k.weight", &[h * dkv, d], 6, 0.3);
+    add("enc.blk.0.attn_v.weight", "encoder.block.0.layer.0.SelfAttention.v.weight", &[h * dkv, d], 7, 0.3);
+    add("enc.blk.0.ffn_norm.weight", "encoder.block.0.layer.1.layer_norm.weight", &[d], 9, 1.0);
+    add("enc.blk.0.ffn_up.weight", "encoder.block.0.layer.1.DenseReluDense.wi.weight", &[ff, d], 10, 0.3);
+    add("enc.blk.0.ffn_down.weight", "encoder.block.0.layer.1.DenseReluDense.wo.weight", &[d, ff], 12, 0.3);
+    // Initialize attn_o with +1.0 in columns 0 and 1 so deltas and -0.0 scaling are exact.
+    t.put("encoder.block.0.layer.0.SelfAttention.o.weight", &[d, h * dkv], vec![1.0f32; d * h * dkv]);
+    names.push(("enc.blk.0.attn_o.weight".into(), "encoder.block.0.layer.0.SelfAttention.o.weight".into()));
+    let u = |x: usize| Value::U32(x as u32);
+    let gpath = dir.join("t5_rne_base.gguf");
+    write_gguf_typed(
+        &gpath,
+        vec![
+            ("general.architecture", Value::String("t5encoder".into())),
+            ("t5encoder.embedding_length", u(d)),
+            ("t5encoder.block_count", u(1)),
+            ("t5encoder.attention.head_count", u(h)),
+            ("t5encoder.attention.key_length", u(dkv)),
+            ("t5encoder.feed_forward_length", u(ff)),
+            ("t5encoder.context_length", u(64)),
+            ("t5encoder.attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+            ("t5encoder.attention.relative_buckets_count", u(nb)),
+        ],
+        &t,
+        &names,
+        GgmlType::F16,
+    );
+
+    let mut m = EncoderModel::load(&gpath, Device::Cpu).unwrap();
+    detach_mapped_float_encoder_targets(&mut m).unwrap();
+    let mut sess = EncoderEditSession::new(&m).unwrap();
+    let mut u_col0 = vec![0.0f64; d];
+    u_col0[0] = 2.0_f64.powi(-11); // 1.0 + 2^-11 -> even mantissa tie -> 0x3c00
+    u_col0[1] = 3.0 * 2.0_f64.powi(-11); // 1.0 + 3*2^-11 -> odd mantissa tie -> 0x3c02
+    u_col0[2] = 65518.0; // 1.0 + 65518.0 = 65519.0 -> exact finite RNE max 0x7bff (65504.0)
+    sess.apply(
+        &mut m,
+        &EditOp::AddLowRank {
+            layer: 0,
+            target: ColumnTarget::AttnOut,
+            cols: Some(vec![0]),
+            rank: 1,
+            u_f64: u_col0,
+            v_f64: vec![1.0],
+        },
+    )
+    .unwrap();
+    // Scale +1.0 in column 1 by -0.0 to produce signed zero -0.0 -> 0x8000.
+    sess.apply(
+        &mut m,
+        &EditOp::ScaleColumns { layer: 0, target: ColumnTarget::AttnOut, cols: vec![1], scale: -0.0 },
+    )
+    .unwrap();
+
+    let out_ok = dir.join("t5_rne_ok.gguf");
+    save_patched_encoder_gguf_cow(&gpath, &out_ok, &m, &sess).unwrap();
+    let hdr = Gguf::open_header_only(&out_ok, Device::Cpu).unwrap();
+    let info = hdr.info("enc.blk.0.attn_o.weight").unwrap();
+    assert_eq!(info.ty, GgmlType::F16);
+    let raw = std::fs::read(&out_ok).unwrap();
+    let start = hdr.header().data_start + info.offset;
+    let read_u16 = |row: usize, col: usize| -> u16 {
+        let off = start + (row * d + col) * 2;
+        u16::from_le_bytes([raw[off], raw[off + 1]])
+    };
+    assert_eq!(read_u16(0, 0), 0x3c00, "even mantissa tie 1.0 + 2^-11 must round to 0x3c00");
+    assert_eq!(read_u16(1, 0), 0x3c02, "odd mantissa tie 1.0 + 3*2^-11 must round to 0x3c02");
+    assert_eq!(read_u16(2, 0), 0x7bff, "65519.0 must round to max finite F16 0x7bff");
+    assert_eq!(read_u16(0, 1), 0x8000, "-0.0 must preserve sign bit 0x8000");
+
+    // Step (2, 0) from 65519.0 to 65520.0 (exact RNE overflow boundary -> +inf 0x7c00) and verify refusal.
+    let mut u_step = vec![0.0f64; d];
+    u_step[2] = 1.0;
+    sess.apply(
+        &mut m,
+        &EditOp::AddLowRank {
+            layer: 0,
+            target: ColumnTarget::AttnOut,
+            cols: Some(vec![0]),
+            rank: 1,
+            u_f64: u_step,
+            v_f64: vec![1.0],
+        },
+    )
+    .unwrap();
+    let out_ovf = dir.join("t5_rne_ovf_65520.gguf");
+    let err = save_patched_encoder_gguf_cow(&gpath, &out_ovf, &m, &sess).unwrap_err();
+    assert!(matches!(err, Error::Format(ref msg) if msg.contains("overflows F16 range")));
+    assert!(!out_ovf.exists(), "65520.0 overflow refusal must never publish output GGUF");
+    let _ = std::fs::remove_dir_all(&dir);
 }

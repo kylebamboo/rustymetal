@@ -12,6 +12,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(super) const MAPPED_ENCODER_ERR: &str = "WSP in-place edit refused: weight Storage is file-mapped (call detach_mapped_float_encoder_targets before EncoderEditSession::new)";
+pub(super) const GEMMA_PROJECT_ERR: &str = "wsp-encoder: residual-direction projection on Gemma 4-norm sandwich encoders requires input-dependent RMSNorm Jacobian pullback (use ScaleColumns, ScaleAttentionHead, or AddLowRank)";
+pub(super) const GEMMA_ADD_RANK1_ERR: &str = "wsp-encoder: AddRank1 on Gemma 4-norm sandwich encoders is refused (use precomputed AddLowRank instead)";
 
 pub(super) fn bert_refusal_err<M: EncoderWspModel>(model: &M) -> Error {
     Error::Unsupported(format!(
@@ -227,16 +229,19 @@ pub(super) fn resolve_encoder_target_by_key<M: EncoderWspModel>(
     Ok((w, rows, cols, src_dt))
 }
 
-/// Pull residual-stream direction `d_res` back through `GemmaEncoderModel`'s 4-norm sandwich
-/// (`normalize_f64(d ⊙ g_post)`). On `T5EncoderModel`, returns `normalize_f64(d_res)`.
+/// Resolve residual-stream direction `d_res` for `ProjectColumns`: identity on `T5EncoderModel`
+/// (pre-norm linear residual stream), fail-closed on `GemmaEncoderModel` (4-norm sandwich RMSNorm
+/// denominator depends on input) and `BERT`.
 pub(super) fn encoder_effective_dir_f64<M: EncoderWspModel>(
     model: &M,
     layer: usize,
     target: ColumnTarget,
     d_res: &[f64],
 ) -> Result<Vec<f64>> {
-    if model.wsp_arch() == EncoderWspArch::Bert {
-        return Err(bert_refusal_err(model));
+    match model.wsp_arch() {
+        EncoderWspArch::Bert => return Err(bert_refusal_err(model)),
+        EncoderWspArch::Gemma => return Err(Error::Unsupported(GEMMA_PROJECT_ERR.into())),
+        EncoderWspArch::T5 => {}
     }
     let d_model = model.wsp_hidden_size();
     if d_res.len() != d_model {
@@ -245,19 +250,8 @@ pub(super) fn encoder_effective_dir_f64<M: EncoderWspModel>(
             d_res.len()
         )));
     }
-    let kind = to_encoder_kind(model, target)?;
-    let Some(norm_arr) = model.wsp_post_norm(layer, kind)? else {
-        return normalize_f64(d_res);
-    };
-    let g_vals = norm_arr.try_astype(Dtype::F32)?.to_vec()?;
-    if g_vals.len() != d_model {
-        return Err(Error::Internal(format!(
-            "Gemma encoder post-norm weight len {} != hidden_size {d_model}",
-            g_vals.len()
-        )));
-    }
-    let pulled: Vec<f64> = d_res.iter().zip(&g_vals).map(|(&d, &g)| d * f64::from(g)).collect();
-    normalize_f64(&pulled)
+    let _ = (layer, to_encoder_kind(model, target)?);
+    normalize_f64(d_res)
 }
 
 pub(super) fn count_encoder_params<M: EncoderWspModel>(model: &M) -> u64 {

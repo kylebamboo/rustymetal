@@ -10,7 +10,7 @@ use crate::bert::{
 };
 use crate::gguf::{Gguf, SUPPORTED_QUANT, Value};
 use crate::json::{self, Json};
-use crate::nn::encoder_wsp::{push_linear_arrays, push_proj_arrays};
+use crate::nn::encoder_wsp::{feed_gguf_provenance, push_linear_arrays, push_proj_arrays};
 use crate::nn::{
     Embedding, EncoderWspArch, EncoderWspModel, EncoderWspTargetKind, Linear, Projections,
     Quantization, Weights,
@@ -68,6 +68,8 @@ pub struct T5EncoderModel {
     pub final_norm: Array,
     pub dense_head: Vec<Linear>,
     pub encoder_prefix: String,
+    pub gguf_provenance: Option<[u8; 32]>,
+    pub gguf_target_types: HashMap<(usize, bool), u32>,
     pub device: Device,
     pub matmul_impl: MatmulImpl,
     pub exec_mode: ExecMode,
@@ -247,6 +249,7 @@ impl T5EncoderModel {
         let mut arrays: HashMap<String, Array> = HashMap::new();
         let mut quantised: HashMap<String, GgufWeight> = HashMap::new();
         let mut src_dtypes: HashMap<String, Dtype> = HashMap::new();
+        let mut gguf_target_types: HashMap<(usize, bool), u32> = HashMap::new();
         for t in g.tensors() {
             if t.name.starts_with("dec.") || t.name == "output.weight" {
                 continue;
@@ -254,6 +257,13 @@ impl T5EncoderModel {
             let Some(hf) = gguf_t5_enc_name(&t.name, num_layers, is_gated_act) else {
                 continue;
             };
+            if let Some(rest) = t.name.strip_prefix("enc.blk.")
+                && let Some((ls, part)) = rest.split_once('.')
+                && let Ok(li) = ls.parse::<usize>()
+            {
+                if part == "attn_o.weight" { gguf_target_types.insert((li, false), t.ty.id()); }
+                if part == "ffn_down.weight" { gguf_target_types.insert((li, true), t.ty.id()); }
+            }
             if let Some(orig_dt) = t.ty.dtype() {
                 src_dtypes.insert(hf.clone(), orig_dt);
             }
@@ -305,12 +315,14 @@ impl T5EncoderModel {
             normalize_by_default: true,
             quantization: None,
         };
-        Self::from_weights_with_src_dtypes(
-            config,
-            &Weights::from_parts(arrays, quantised),
-            &src_dtypes,
-            g.device(),
-        )
+        let mut model = Self::from_weights_with_src_dtypes(
+            config, &Weights::from_parts(arrays, quantised), &src_dtypes, g.device(),
+        )?;
+        let mut h = crate::sha256::Sha256::new();
+        feed_gguf_provenance(g, |b| h.update(b));
+        model.gguf_provenance = Some(h.finalize());
+        model.gguf_target_types = gguf_target_types;
+        Ok(model)
     }
 
     fn from_weights_with_src_dtypes(
@@ -407,6 +419,8 @@ impl T5EncoderModel {
             final_norm,
             dense_head,
             encoder_prefix: p.to_string(),
+            gguf_provenance: None,
+            gguf_target_types: HashMap::new(),
             device,
             matmul_impl: MatmulImpl::Exact,
             exec_mode: ExecMode::Exact,
@@ -696,16 +710,16 @@ impl EncoderWspModel for T5EncoderModel {
         }
     }
 
-    fn wsp_probe_layer_exact(&self, tokens: &[u32], layer: usize) -> Result<(Array, Array, Array, Array)> {
-        self.probe_layer_exact(tokens, layer)
+    fn wsp_probe_layer_exact(&self, tokens: &[u32], layer: usize) -> Result<(Array, Array, Array, Array)> { self.probe_layer_exact(tokens, layer) }
+    fn wsp_gguf_provenance(&self) -> Option<[u8; 32]> { self.gguf_provenance }
+    fn wsp_target_gguf_type_id(&self, layer: usize, kind: EncoderWspTargetKind) -> Option<u32> {
+        self.gguf_target_types.get(&(layer, kind == EncoderWspTargetKind::DenseMlp)).copied()
     }
 }
 
 fn gguf_t5_enc_name(gguf: &str, layers: usize, is_gated: bool) -> Option<String> {
     let (base, suffix) = gguf.rsplit_once('.')?;
-    if suffix != "weight" && suffix != "bias" {
-        return None;
-    }
+    if suffix != "weight" && suffix != "bias" { return None; }
     match base {
         "token_embd" => return Some(format!("encoder.embed_tokens.{suffix}")),
         "enc.output_norm" => return Some(format!("encoder.final_layer_norm.{suffix}")),
