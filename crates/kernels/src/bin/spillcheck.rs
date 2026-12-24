@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests/examples/tools may unwrap
-//! T1 decode (and opt-in `--include-gemm` prefill GEMM) kernel register-spill check
+//! T1 decode, D=72 flash prefill, and opt-in `--include-gemm` kernel register-spill check
 //! (research-spill-audit memo §4 + Sprint A `gguf-mm-6kib-tile`).
 //!
 //!   cargo run --release -p rustymetal-kernels --bin spillcheck
@@ -80,6 +80,7 @@ fn run() -> kernels::metal::Result<ExitCode> {
             return Err(Error::Internal(format!("generated decode kernel `{name}` is outside the memo §4 filter")));
         }
     }
+    names.extend(d72_prefill_kernel_names());
     if include_gemm {
         let gemm = gemm_kernel_names();
         for name in &gemm {
@@ -223,6 +224,10 @@ const DENSE_MV_DTAGS: [&str; 5] = ["f32", "f16", "f16_f32", "bf16", "bf16_f32"];
 const DENSE_MV_NC_DTAGS: [&str; 7] = ["f32", "f16", "f16_f32", "bf16", "bf16_f32", "f32_w16", "f32_wbf16"];
 const FLASH_DECODE_D: [u32; 4] = [64, 128, 256, 512];
 const REL_SINK_D: [u32; 3] = [64, 128, 256];
+
+fn d72_prefill_kernel_names() -> impl Iterator<Item = String> {
+    KV_DTYPES.into_iter().map(|dt| format!("t1_attn_flash_prefill_d72_{dt}"))
+}
 
 /// Every host name instantiated across `dense_matmul_t1.metal`, `gguf_mm_t1.metal`, and
 /// `moe_mm_t1.metal`, audited when `--include-gemm` is supplied.
@@ -471,6 +476,22 @@ mod tests {
         assert_eq!(count("t1_moe_dense_mm64_"), 5);
         assert_eq!(count("t1_moe_dense_mm32_"), 5);
         assert_eq!(gemm.len(), 793);
+    }
+
+    #[test]
+    fn audits_all_d72_flash_prefill_variants_separately_from_decode() {
+        let names: Vec<_> = d72_prefill_kernel_names().collect();
+        assert_eq!(names, [
+            "t1_attn_flash_prefill_d72_f32",
+            "t1_attn_flash_prefill_d72_f16",
+            "t1_attn_flash_prefill_d72_bf16",
+            "t1_attn_flash_prefill_d72_f32_kvf16",
+            "t1_attn_flash_prefill_d72_f32_kvbf16",
+        ]);
+        for name in names {
+            assert_eq!(domain_group(&name), "t1_attn");
+            assert!(!is_decode_kernel(&name));
+        }
     }
 
     #[test]

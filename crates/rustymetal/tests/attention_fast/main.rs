@@ -7,6 +7,7 @@ pub(crate) mod tmp_path;
 pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 mod flash_attention;
+mod flash_d72;
 mod flash_kv;
 mod mistral_swa;
 mod mla_attention;

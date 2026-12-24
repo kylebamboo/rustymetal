@@ -2,9 +2,9 @@
 // Computes `O [B, H, Tq, D] = softmax(scale * Q @ K^T + mask) @ V` using hardware
 // `simdgroup_half8x8` x `simdgroup_half8x8` -> `simdgroup_float8x8` and `fast::exp2` online
 // softmax.
-//   - 128 threads (4 simdgroups), Br = 32 query rows (8 per SG), Bc = 32 key/value rows
+//   - 128 threads (4 simdgroups), Br = 32 query rows (8 per SG), Bc = 32 key/value rows (16 at D=72)
 //   - Supports GQA (H % Hkv == 0), causal mask + offset, sliding window, symmetric bidirectional window, and strided KV head views
-//   - Head dimensions D in {64, 128} (here) and {256, 512} (`t1_attn_flash_prefill_wide` in flash_attn_wide_t1.metal), Q/O in {f32, f16, bf16}, KV in {Q's dtype, f16, bf16}.
+//   - Head dimensions D in {64, 72, 128} (here) and {256, 512} (`t1_attn_flash_prefill_wide` in flash_attn_wide_t1.metal), Q/O in {f32, f16, bf16}, KV in {Q's dtype, f16, bf16}.
 
 struct T1FlashAttnParams {
     uint b, h, hkv, tq;
@@ -49,18 +49,18 @@ inline ushort2 t1_fa_frag_coord(ushort lane) {
     return ushort2(((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u), ((lane >> 3) & 1u) * 4u + (lane & 1u) * 2u);
 }
 
-// Stage a [32, D] tile of K or V (rows >= `rows_valid` zero) as half; `vec4` is uniform across the grid.
-template <typename T, uint D>
+// Stage a [ROWS, D] tile (rows >= `rows_valid` zero) as half; `vec4` is uniform across the grid.
+template <typename T, uint D, uint ROWS>
 inline void t1_fa_stage_tile(threadgroup half (*dst)[D + 8], device const T* src, uint k0, uint rows_valid, uint tid, bool vec4) {
     constexpr uint D4 = D / 4;
     if (vec4) {
-        _Pragma("unroll") for (uint idx = tid; idx < 32u * D4; idx += 128u) {
+        _Pragma("unroll") for (uint idx = tid; idx < ROWS * D4; idx += 128u) {
             const uint r = idx / D4;
             const uint c = (idx % D4) << 2;
             *(threadgroup half4*)&dst[r][c] = (k0 + r < rows_valid) ? t1_fa_load_half4<T>(src + ulong(k0 + r) * D + c) : half4(0.0h);
         }
     } else {
-        _Pragma("unroll") for (uint idx = tid; idx < 32u * D4; idx += 128u) {
+        _Pragma("unroll") for (uint idx = tid; idx < ROWS * D4; idx += 128u) {
             const uint r = idx / D4;
             const uint c = (idx % D4) << 2;
             half4 v = half4(0.0h);
@@ -73,7 +73,7 @@ inline void t1_fa_stage_tile(threadgroup half (*dst)[D + 8], device const T* src
     }
 }
 
-// Prefill flash attention, D in {64, 128}: BR = 32 query rows (4 simdgroups x 8 rows), BC = 32 keys.
+// Prefill flash attention, D in {64, 72, 128}: BR = 32 query rows (4 simdgroups x 8 rows).
 // S = Q K^T stays in registers: the online softmax runs on each lane's fragment elements (row max / sum
 // by shuffle-xor), P goes straight into half fragments for P V, so there is no S / P round trip through
 // threadgroup memory and the only barriers are the K and V tile loads (vectorised, whole head dim at
@@ -91,10 +91,13 @@ template <typename QT, typename KVT, uint D>
     uint                        lane [[thread_index_in_simdgroup]]
 ) {
     constexpr uint BR = 32;
-    constexpr uint BC = 32;
+    constexpr uint BC = D == 72 ? 16 : 32;
+    constexpr uint KB = BC / 8;
     constexpr uint STRIDE = D + 8;
     constexpr uint DB = D / 8;
-    constexpr uint D4 = D / 4;
+    // D=72 uses nine complete MMA fragments and 160-byte rows. K and V share the same tile.
+    static_assert(D != 72 || (DB == 9 && STRIDE == 80 && (BR + BC) * STRIDE * sizeof(half) < 16u * 1024u),
+                  "D=72 prefill needs nine fragments, an 80-half stride, and less than 16 KiB per threadgroup");
     constexpr float LOG2E = 1.4426950408889634f;
     constexpr float NEG_LARGE = -3.402823466e+38f; // finite sentinel safe under math_mode(fast)
 
@@ -113,7 +116,7 @@ template <typename QT, typename KVT, uint D>
     threadgroup half Qs[BR][STRIDE];
     threadgroup half KVs[BC][STRIDE];
 
-    t1_fa_stage_tile<QT, D>(Qs, Q + q_base, q0, P.tq, tid, vec4);
+    t1_fa_stage_tile<QT, D, BR>(Qs, Q + q_base, q0, P.tq, tid, vec4);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint sg_r0 = sg_id * 8u;
@@ -138,7 +141,7 @@ template <typename QT, typename KVT, uint D>
     if (P.mask_mode == 1u) {
         k_end = min(P.tk, P.offset + q_last + 1u);
         if (P.window > 0u && P.offset + q0 + 1u > P.window) {
-            k_start = (P.offset + q0 + 1u - P.window) & ~31u;
+            k_start = (P.offset + q0 + 1u - P.window) & ~(BC - 1u);
         }
     } else if (P.mask_mode == 2u) {
         k_start = (q0 > P.window) ? (q0 - P.window) : 0u;
@@ -147,18 +150,18 @@ template <typename QT, typename KVT, uint D>
 
     for (uint k0 = k_start; k0 < k_end; k0 += BC) {
         threadgroup_barrier(mem_flags::mem_threadgroup); // previous tile (or Q stage) consumed
-        t1_fa_stage_tile<KVT, D>(KVs, K + k_base, k0, P.tk, tid, vec4);
+        t1_fa_stage_tile<KVT, D, BC>(KVs, K + k_base, k0, P.tk, tid, vec4);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_float8x8 s_acc[4];
-        _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
+        simdgroup_float8x8 s_acc[KB];
+        _Pragma("unroll") for (uint j = 0; j < KB; ++j) {
             s_acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
         _Pragma("unroll") for (uint db = 0; db < DB; ++db) {
             if ((db & 3u) == 0u) simdgroup_barrier(mem_flags::mem_none); // keep the compiler from hoisting every fragment load
             simdgroup_half8x8 mq;
             simdgroup_load(mq, &Qs[sg_r0][db * 8u], STRIDE);
-            _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
+            _Pragma("unroll") for (uint j = 0; j < KB; ++j) {
                 simdgroup_half8x8 mk;
                 simdgroup_load(mk, &KVs[j * 8u][db * 8u], STRIDE, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(s_acc[j], mq, mk, s_acc[j]);
@@ -168,11 +171,11 @@ template <typename QT, typename KVT, uint D>
         // Masked, scaled scores of this lane's fragment elements (`sv`) and their validity (`valid`) stay in
         // registers for the softmax. V reuses KVs, so the V tile is only written after every simdgroup has
         // finished reading K (barrier below).
-        float sv[8];
-        bool valid[8];
+        float sv[KB * 2u];
+        bool valid[KB * 2u];
         float rmax = NEG_LARGE;
         const uint q_abs = P.offset + gq_row;
-        _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
+        _Pragma("unroll") for (uint j = 0; j < KB; ++j) {
             _Pragma("unroll") for (uint e = 0; e < 2u; ++e) {
                 const uint k_pos = k0 + j * 8u + fn + e;
                 bool ok = (k_pos < P.tk) && (gq_row < P.tq);
@@ -201,8 +204,8 @@ template <typename QT, typename KVT, uint D>
             alpha = (m_row > NEG_LARGE) ? fast::exp2(m_row - new_m) : 0.0f;
         }
         float psum = 0.0f;
-        simdgroup_half8x8 mp[4];
-        _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
+        simdgroup_half8x8 mp[KB];
+        _Pragma("unroll") for (uint j = 0; j < KB; ++j) {
             half2 ph;
             _Pragma("unroll") for (uint e = 0; e < 2u; ++e) {
                 const float p = valid[j * 2u + e] ? fast::exp2(sv[j * 2u + e] - new_m) : 0.0f;
@@ -228,10 +231,10 @@ template <typename QT, typename KVT, uint D>
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup); // every simdgroup is done with the K tile
-        t1_fa_stage_tile<KVT, D>(KVs, V + v_base, k0, P.tk, tid, vec4);
+        t1_fa_stage_tile<KVT, D, BC>(KVs, V + v_base, k0, P.tk, tid, vec4);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
+        _Pragma("unroll") for (uint j = 0; j < KB; ++j) {
             _Pragma("unroll") for (uint db = 0; db < DB; ++db) {
                 if ((db & 3u) == 0u) simdgroup_barrier(mem_flags::mem_none);
                 simdgroup_half8x8 mv;
@@ -267,6 +270,7 @@ template <typename QT, typename KVT, uint D>
 
 #define RX_T1_FLASH_ALL_D(DTAG, QT, KVT)                                                           \
     RX_T1_FLASH_INST(DTAG, QT, KVT, 64)                                                            \
+    RX_T1_FLASH_INST(DTAG, QT, KVT, 72)                                                            \
     RX_T1_FLASH_INST(DTAG, QT, KVT, 128)
 
 RX_T1_FLASH_ALL_D(f32, float, float)
