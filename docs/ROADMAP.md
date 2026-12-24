@@ -41,6 +41,9 @@ Details in [CHANGELOG.md](../CHANGELOG.md); numbers in [PERFORMANCE_MATRIX.md](P
 
 ## Shipped since 0.4.0 (on `main`)
 
+- **WSP cumulative guards:** `wsp edit` captures stock-model baselines before session replay or overlay and checks candidates against both baselines. [WSP contract](FP_CONTRACT_WSP.md#61-step-and-stock-w0-guards-in-wsp-edit)
+- **Fast QKV preparation:** Eligible Gemma 4 and generic Q/K-normalized attention use one GPU kernel for normalization, RoPE, and head-major output preparation. [Attention contract](fp-contract/attention.md#fast-qkv-rmsnorm-rope-and-transpose)
+- **Fast quantized matvecs:** Q8_0 and NVFP4 have dedicated Fast matvec kernels. NVFP4 uses compact scale metadata for tiled and matvec paths. [GGUF quantization contract](fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs)
 - **GLM-5.4 DSA indexer:** The `glm5next` / `glm5-next` loader supports query-LoRA inputs, biased key LayerNorm, partial RoPE, `kpool == 1` pre-rotated key storage, and main/MTP index sharing. [GLM-5 contract](FP_CONTRACT_GLM5.md)
 - **Shared radix KV trunks:** Full native-F16 uniform GQA caches can share the prefix and append into slot-private tails. Fast GPU decode can use split-K MMA across slots sharing that prefix. [Serving reference](SERVE_REFERENCE.md#shared-radix-kv-trunks)
 - **Serving profiles:** `code`, `desktop`, and `team` size cooperative prefill using decode-tile slack. Piggyback and verified-token stall counters are available in `/metrics`. The multi-connection benchmark harness records overlap and telemetry across four scenarios. [Serving profiles](SERVE_REFERENCE.md#serving-profiles) · [Benchmark harness](SERVE_TUNING.md#multi-connection-profile-benchmarks-scriptsbench_serve_profilespy)

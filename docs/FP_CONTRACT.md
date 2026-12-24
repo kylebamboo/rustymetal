@@ -90,12 +90,10 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   weightless unit V-RMSNorm) + RoPE + `[B, T, H, D] -> [B, H, T, D]` transpose (`Prim::FastQkvRmsNormRope`,
   `t1_qkv_rms_norm_rope_<dt>_<wt>` in `qkv_norm_rope_t1.metal`, `(dt, wt) in {f32, f16, bf16}^2`, even `D <= 512`,
   partial `rope_dim <= D`, split-half or interleaved pairs in-register under `#pragma METAL fp math_mode(safe)` and
-  `#pragma METAL fp contract(off)` with separately rounded FTZ squares, `f32` `simd_sum` + `rsqrt`, explicit raw-bit
-  `NaN`/`Inf` head classification (`simd_any`) emitting canonical `qNaN` via `t1_store_exact<QT>`, explicit
-  `R_dt(rms_norm)` boundary before unfused rotation, and `t1_store_exact<QT>` store; raw V transpose without
-  `v_unit_norm` is `0-ULP` bit-copy preserving special-value payloads; T1 vs T2 parity bounds `<= 1e-4` F32,
-  `<= 3e-3` F16, `<= 1.5e-2` BF16; gated behind `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion` in
-  `nn/model.rs` and `gemma4.rs`): [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
+  `#pragma METAL fp contract(off)`. Q/K round to the activation dtype before rotation. Raw V transpose copies
+  the input bits. The [QKV fusion contract](fp-contract/attention.md#fast-qkv-rmsnorm-rope-and-transpose)
+  specifies the NaN/Inf handling, model dispatch gates, and parity tolerances.
+  The matmul-add contract is in [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
@@ -351,6 +349,9 @@ T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8
 [FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) (§6 MoE placement, §7 lookahead). The numerical statements live in that file.
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
+
+The [step and stock W0 guard contract](FP_CONTRACT_WSP.md#61-step-and-stock-w0-guards-in-wsp-edit)
+covers dual T0 checks in `wsp edit`, including resumed sessions and in-memory overlays.
 
 See [WSP edit and rollback failure behavior](FP_CONTRACT_WSP.md#84-editop-rounding-special-value-rules--rollback-wspops-wspsession-wspmutate)
 for dirty weight provenance and C ABI KV-cache invalidation.

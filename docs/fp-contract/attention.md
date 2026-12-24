@@ -114,6 +114,39 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   are each detected. Flash vs default attention is checked for closeness
   only.
 
+## Fast QKV RMSNorm, RoPE, and transpose
+
+`Prim::FastQkvRmsNormRope` dispatches `t1_qkv_rms_norm_rope_<dt>_<wt>` with one 32-lane SIMD
+group per batch, token, and head. It returns Q/K/V views of one head-major output
+`[B, H_q + H_k + H_v, T, D]`. Inputs are rank 3, with matching batch and sequence dimensions
+and projection widths divisible by even `D` in `2..=512`. Activations share a dtype, and Q/K norm
+weights share a dtype independently. Both use F32, F16, or BF16. Cosine and sine tables are F32
+`[T, rotary_dim / 2]` with `rotary_dim <= D`. Epsilons must be finite.
+See [the validator and encoder](../../crates/rustymetal/src/eval/fast_qkv_rope.rs).
+
+- In safe math with contraction disabled, each F32 square rounds separately. An exponent-zero
+  square becomes `+0.0` before lane accumulation and `simd_sum`. The usual inverse norm is
+  `rsqrt(sum / D + eps)`. A NaN input or sum makes the entire normalized head canonical NaN.
+  An infinite input or sum in the absence of NaN selects a zero inverse norm. Infinite input
+  components then become canonical NaN, while finite components still go through the multiply
+  by the zero inverse and their norm weight. NaN weights and NaN arithmetic results also
+  canonicalize.
+- The kernel multiplies `(x * inv) * weight` in F32. Each rotated pair rounds to the activation
+  dtype before the F32 rotation, with split-half or interleaved pairing. NaN in either rounded
+  member or in either table entry makes both rotated members canonical NaN. The final store
+  uses `t1_store_exact`. V with unit RMSNorm uses weight one and skips rotation. Raw V uses a
+  bit-copy transpose, preserving signed zeros and special-value payloads.
+  [Metal implementation](../../crates/kernels/src/msl/fast/qkv_norm_rope_t1.metal)
+- Model dispatch requires Fast GPU execution, enabled Fast fusion, and eligible inputs. The
+  generic attention path also requires Q and K norms, no output gate, and no query temperature.
+  Gemma 4 disables this fusion for pre-MLP probes. Its shared-KV layers fuse Q only, and its
+  non-shared layers fuse Q/K plus unit V RMSNorm.
+  [Generic model](../../crates/rustymetal/src/nn/model.rs) · [Gemma 4](../../crates/rustymetal/src/gemma4.rs)
+- The finite-value parity tests use `abs(got - ref) <= tol + tol * abs(ref)` with `tol`
+  equal to `1e-4` for F32, `3e-3` for F16, and `1.5e-2` for BF16. They also check same-schedule
+  bit repeats, strided views, FTZ squares, and special-value isolation.
+  [QKV fusion tests](../../crates/rustymetal/tests/fast_qkv_rmsnorm_rope.rs)
+
 ## Fast multi-query flash decode
 
 - `Prim::FastFlashAttention` can dispatch `t1_attn_flash_decode_mq_d{D}_{dt}` for

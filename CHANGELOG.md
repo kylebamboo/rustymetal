@@ -7,6 +7,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- `wsp edit` checks candidates against both the post-replay baseline and the stock model. `--max-cum-kl` sets the stock KL ceiling, and `edits.json` reports cumulative guard metrics. [WSP CLI](docs/CLI_WSP.md#step-and-cumulative-acceptance-guards)
+- Fast GPU attention fuses Q/K RMSNorm, RoPE, and the head transpose on eligible layers. Gemma 4 also fuses unit V RMSNorm on non-shared layers and uses a Q-only variant on shared-KV layers. [Attention contract](docs/fp-contract/attention.md#fast-qkv-rmsnorm-rope-and-transpose)
+- Q8_0 and NVFP4 have dedicated Fast matvec, residual add, and gated activation kernels. NVFP4 stores packed per-block scale bytes with one F32 scale per row. Both matvec kernels apply weight scales before dot products. [GGUF quantization contract](docs/fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs)
 - `wsp apply-edits` accepts saved sessions and low-rank `edit.safetensors` bundles. For HF bundles, it patches eligible MXFP8, FP8 or native float targets without GPU initialization and can emit only dirty shards plus a manifest. `wsp export` writes PEFT, GGUF LoRA or edit bundles, and `--wsp-patch` accepts bundles on supported in-memory targets. [WSP CLI](docs/CLI_WSP.md)
 - Fast speculative verification can share K/V reads across dense flash decode rows (`Tq = 2..=4`) and share latent reads in matrix MLA decode (`Tq = 1..=4`). The MLA causal epilogue fences partial stores, and the flash split reducer checks NaNs by raw bits. [Attention contract](docs/fp-contract/attention.md#fast-multi-query-flash-decode)
 

@@ -112,6 +112,9 @@ The backward is the same op with `−sin` (a rotation by −angle, scaled by a w
 
 ## Fusion (`fuse::rope`)
 
+For the Fast GPU Q/K normalization and head transpose fusion, see the
+[QKV fusion contract](fp-contract/attention.md#fast-qkv-rmsnorm-rope-and-transpose).
+
 RoPE may be a member of a fused region (FP_CONTRACT.md "Fusion"); the bits are the unfused graph's. Element i
 of the rotation reads its own input as any member does (the stored bits of its producer) and its partner's input
 from the rope's **chain**: the in-region ancestors of its input, recomputed at the partner index with the same
