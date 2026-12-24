@@ -475,12 +475,13 @@ once and continues with ordinary positioned reads.
 | `--skip-preflight` | off | Overrides a memory preflight refusal. Ring slot bounds still apply. |
 | `--trace-peak-mem` | off | Prints a peak-memory summary to stderr on success. |
 
-The GLM Loop executor accepts `model_type` of `glm_loop` or `glm_loop_text` or
-`architectures[0]` of `GlmLoopForConditionalGeneration` or `GlmLoopForCausalLM`.
-If the config identifies GLM Loop only through `architectures[0]` and omits
-`model_type`, the cache header records `model_arch = "llama"`. When that config
-also omits `loop_swa_window` and `sliding_window`, the header records
-`loop_swa_window = 0` while the GLM executor resolves the loop window to `128`.
+Both the header-only model spec and the GLM Loop executor accept `model_type` of
+`glm_loop` or `glm_loop_text` or `architectures[0]` of
+`GlmLoopForConditionalGeneration` or `GlmLoopForCausalLM`. When `model_type` is
+absent or empty on both `text_config` and the root config, a recognized GLM Loop
+`architectures[0]` records `model_arch = "glm_loop"` and defaults
+`loop_swa_window` to `128` when neither `loop_swa_window` nor `sliding_window` is
+configured.
 
 On success stdout contains JSON with `format`, `out`, `slot`, `shape`, `w0_sha256`,
 `exec_mode`, and `slot_bytes`. See the [prelude contract](FP_CONTRACT_WSP.md#13-streamed-exact-prelude-cache)
