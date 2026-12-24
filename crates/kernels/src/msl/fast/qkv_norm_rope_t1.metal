@@ -29,6 +29,18 @@ struct T1QkvNormRopeParams {
     ulong v_ts;
 };
 
+static inline bool t1_qkv_is_nan(float x) {
+    return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+
+static inline bool t1_qkv_is_inf(float x) {
+    return (as_type<uint>(x) & 0x7fffffffu) == 0x7f800000u;
+}
+
+static inline float t1_qkv_ftz(float x) {
+    return ((as_type<uint>(x) & 0x7f800000u) == 0u) ? 0.0f : x;
+}
+
 template <typename QT, typename WT>
 [[kernel]] void t1_qkv_rms_norm_rope_impl(
     device const QT*              yq       [[buffer(0)]],
@@ -43,6 +55,8 @@ template <typename QT, typename WT>
     uint3                         tg       [[threadgroup_position_in_grid]],
     uint                          lane     [[thread_index_in_simdgroup]]
 ) {
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
     const uint head_idx = tg.x;
     const uint ti = tg.y;
     const uint bi = tg.z;
@@ -89,6 +103,8 @@ template <typename QT, typename WT>
     float x0[8];
     float x1[8];
     float local_sq = 0.0f;
+    bool lane_nan = false;
+    bool lane_inf = false;
 
     _Pragma("unroll") for (uint k = 0u; k < 8u; ++k) {
         const uint p = lane + k * 32u;
@@ -104,13 +120,23 @@ template <typename QT, typename WT>
             const float v1 = t1_to_f32(in_head[i1]);
             x0[k] = v0;
             x1[k] = v1;
-            local_sq = fma(v0, v0, local_sq);
-            local_sq = fma(v1, v1, local_sq);
+            if (t1_qkv_is_nan(v0) || t1_qkv_is_nan(v1)) lane_nan = true;
+            if (t1_qkv_is_inf(v0) || t1_qkv_is_inf(v1)) lane_inf = true;
+            // Separately rounded squares with explicit subnormal FTZ (no FMA contraction, matching T2 norm.metal).
+            const float sq0 = t1_qkv_ftz(v0 * v0);
+            const float sq1 = t1_qkv_ftz(v1 * v1);
+            local_sq = local_sq + sq0;
+            local_sq = local_sq + sq1;
         }
     }
 
+    const float qnan = as_type<float>(0x7fc00000u);
+    const bool head_nan = simd_any(lane_nan);
+    const bool head_inf = simd_any(lane_inf);
     const float ss = simd_sum(local_sq);
-    const float inv = rsqrt(ss / float(P.d) + eps);
+    const bool ss_nan = head_nan || t1_qkv_is_nan(ss);
+    const bool ss_inf = !ss_nan && (head_inf || t1_qkv_is_inf(ss));
+    const float inv = ss_nan ? qnan : (ss_inf ? 0.0f : rsqrt(ss / float(P.d) + eps));
     device const float* cos_row = cos_tab + ulong(ti) * ulong(P.half_r);
     device const float* sin_row = sin_tab + ulong(ti) * ulong(P.half_r);
 
@@ -126,16 +152,24 @@ template <typename QT, typename WT>
                 : (i0 + 1u);
             const float w0 = is_v ? 1.0f : t1_to_f32(w_norm[i0]);
             const float w1 = is_v ? 1.0f : t1_to_f32(w_norm[i1]);
-            float o0 = (x0[k] * inv) * w0;
-            float o1 = (x1[k] * inv) * w1;
+            const bool bad0 = ss_nan || t1_qkv_is_nan(w0) || (ss_inf && t1_qkv_is_inf(x0[k]));
+            const bool bad1 = ss_nan || t1_qkv_is_nan(w1) || (ss_inf && t1_qkv_is_inf(x1[k]));
+            float o0 = bad0 ? qnan : ((x0[k] * inv) * w0);
+            float o1 = bad1 ? qnan : ((x1[k] * inv) * w1);
+            if (t1_qkv_is_nan(o0)) o0 = qnan;
+            if (t1_qkv_is_nan(o1)) o1 = qnan;
             if (in_rot) {
                 // Preserve the exact R_dt(rms_norm) boundary before RoPE (matching unfused Fast/Exact).
                 const float n0 = t1_to_f32(t1_store_exact<QT>(o0));
                 const float n1 = t1_to_f32(t1_store_exact<QT>(o1));
                 const float c = cos_row[p];
                 const float s = sin_row[p];
-                o0 = n0 * c - n1 * s;
-                o1 = n1 * c + n0 * s;
+                const bool rot_nan = t1_qkv_is_nan(n0) || t1_qkv_is_nan(n1)
+                    || t1_qkv_is_nan(c) || t1_qkv_is_nan(s);
+                o0 = rot_nan ? qnan : (n0 * c - n1 * s);
+                o1 = rot_nan ? qnan : (n1 * c + n0 * s);
+                if (t1_qkv_is_nan(o0)) o0 = qnan;
+                if (t1_qkv_is_nan(o1)) o1 = qnan;
             }
             out_head[i0] = t1_store_exact<QT>(o0);
             out_head[i1] = t1_store_exact<QT>(o1);

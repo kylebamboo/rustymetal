@@ -89,10 +89,13 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   strict 0-ULP vs unfused `FastMoeCombineSigmoid` + `Add`), and zero-SRAM fused per-head QK-RMSNorm (+ optional
   weightless unit V-RMSNorm) + RoPE + `[B, T, H, D] -> [B, H, T, D]` transpose (`Prim::FastQkvRmsNormRope`,
   `t1_qkv_rms_norm_rope_<dt>_<wt>` in `qkv_norm_rope_t1.metal`, `(dt, wt) in {f32, f16, bf16}^2`, even `D <= 512`,
-  partial `rope_dim <= D`, split-half or interleaved pairs in-register with `f32` `simd_sum` + `rsqrt`, explicit
-  `R_dt(rms_norm)` boundary (`t1_store_exact<QT>`) before rotation, and `t1_store_exact<QT>` output store; raw V
-  transpose without `v_unit_norm` is `0-ULP` bit-exact; gated behind `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion`
-  in `nn/model.rs` and `gemma4.rs`): [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
+  partial `rope_dim <= D`, split-half or interleaved pairs in-register under `#pragma METAL fp math_mode(safe)` and
+  `#pragma METAL fp contract(off)` with separately rounded FTZ squares, `f32` `simd_sum` + `rsqrt`, explicit raw-bit
+  `NaN`/`Inf` head classification (`simd_any`) emitting canonical `qNaN` via `t1_store_exact<QT>`, explicit
+  `R_dt(rms_norm)` boundary before unfused rotation, and `t1_store_exact<QT>` store; raw V transpose without
+  `v_unit_norm` is `0-ULP` bit-copy preserving special-value payloads; T1 vs T2 parity bounds `<= 1e-4` F32,
+  `<= 3e-3` F16, `<= 1.5e-2` BF16; gated behind `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion` in
+  `nn/model.rs` and `gemma4.rs`): [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
