@@ -239,6 +239,9 @@ pub fn dsa_sparse_mla(
                 .try_transpose(&[1, 0, 2])?
                 .try_reshape(&[1, h, qc, dv])?
                 .try_astype(dt)?;
+            if tq > q_chunk {
+                o_c.eval()?;
+            }
             q_outs.push(o_c);
             i0 = i1;
         }

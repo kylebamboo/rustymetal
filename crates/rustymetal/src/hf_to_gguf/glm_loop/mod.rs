@@ -536,6 +536,23 @@ fn plan_tensors(
         )?;
     }
 
+    // Verify every planned indexer producer (main or MTP) has BOTH `indexer_k_norm.weight` and
+    // `indexer_k_norm.bias` (biased LayerNorm) before streaming so conversion never writes an
+    // unloadable GGUF.
+    for t in &planned {
+        if let Some(prefix) = t.name.strip_suffix(".indexer_q.weight") {
+            let need_w = format!("{prefix}.indexer_k_norm.weight");
+            let need_b = format!("{prefix}.indexer_k_norm.bias");
+            let has_w = planned.iter().any(|p| p.name == need_w);
+            let has_b = planned.iter().any(|p| p.name == need_b);
+            if !has_w || !has_b {
+                return Err(ferr(format!(
+                    "glm_loop: {prefix}.indexer_k_norm requires both weight and bias (biased LayerNorm)"
+                )));
+            }
+        }
+    }
+
     Ok((planned, sources))
 }
 
