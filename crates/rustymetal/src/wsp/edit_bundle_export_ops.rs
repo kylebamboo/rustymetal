@@ -43,6 +43,7 @@ pub(super) enum BaseModelHeaders {
         gguf_arch: String,
         pullback_arch: PullbackArch,
         has_loop_marker: bool,
+        has_multistream_glm: bool,
         attn_res_block_size: Option<usize>,
     },
     GgufFile {
@@ -55,11 +56,25 @@ pub(super) enum BaseModelHeaders {
         gguf_arch: String,
         pullback_arch: PullbackArch,
         has_loop_marker: bool,
+        has_multistream_glm: bool,
         attn_res_block_size: Option<usize>,
     },
 }
 
-fn classify_hf_model_type(model_type: Option<&str>, decoder_prefix: &str) -> (String, PullbackArch) {
+const RESIDUAL_STREAM_KEYS: [&str; 3] = ["hc_mult", "num_streams", "hyper_connection_mult"];
+
+fn is_glm_pullback_arch(arch: &str) -> bool {
+    matches!(arch, "glm4" | "glm4_moe" | "glm5")
+}
+
+fn classify_hf_model_type(
+    model_type: Option<&str>,
+    decoder_prefix: &str,
+    has_multistream_glm: bool,
+) -> (String, PullbackArch) {
+    if has_multistream_glm {
+        return ("glm4".into(), PullbackArch::Unknown);
+    }
     if decoder_prefix == "model.llm." {
         let ga = match model_type {
             Some("inkling2_loop" | "inkling2_loop_text") => "inkling2_loop",
@@ -77,7 +92,7 @@ fn classify_hf_model_type(model_type: Option<&str>, decoder_prefix: &str) -> (St
         "qwen3_moe" => ("qwen3moe".into(), PullbackArch::VerifiedLinearResidual),
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" => ("qwen35".into(), PullbackArch::VerifiedLinearResidual),
         "mistral" | "mistral3" | "llama" => ("llama".into(), PullbackArch::VerifiedLinearResidual),
-        "glm4" | "glm4_moe" | "glm5" => ("glm4".into(), PullbackArch::VerifiedLinearResidual),
+        glm if is_glm_pullback_arch(glm) => ("glm4".into(), PullbackArch::VerifiedLinearResidual),
         "glm_loop" | "glm_loop_text" => ("glm_loop".into(), PullbackArch::Unknown),
         "deepseek_v2" | "deepseek_v3" => ("deepseek2".into(), PullbackArch::VerifiedLinearResidual),
         "gemma4" | "gemma4_text" => ("gemma4".into(), PullbackArch::Gemma4),
@@ -87,14 +102,15 @@ fn classify_hf_model_type(model_type: Option<&str>, decoder_prefix: &str) -> (St
     }
 }
 
-fn classify_gguf_arch(arch: Option<&str>) -> (String, PullbackArch) {
+fn classify_gguf_arch(arch: Option<&str>, has_multistream_glm: bool) -> (String, PullbackArch) {
     let Some(a) = arch else {
         return ("llama".into(), PullbackArch::Unknown);
     };
     let pb = match a {
         "gemma4" => PullbackArch::Gemma4,
         "inkling2" | "inkling2_loop" => PullbackArch::Inkling2,
-        "llama" | "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "qwen35" | "glm4" | "deepseek2" => {
+        glm if is_glm_pullback_arch(glm) && !has_multistream_glm => PullbackArch::VerifiedLinearResidual,
+        "llama" | "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "qwen35" | "deepseek2" => {
             PullbackArch::VerifiedLinearResidual
         }
         _ => PullbackArch::Unknown,
@@ -109,7 +125,12 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
     {
         let gguf = Gguf::open_external_header(model_path)?;
         let raw_arch = gguf.get("general.architecture").and_then(Value::as_str);
-        let (arch, pullback_arch) = classify_gguf_arch(raw_arch);
+        let has_multistream_glm = raw_arch.filter(|arch| is_glm_pullback_arch(arch)).is_some_and(|arch| {
+            RESIDUAL_STREAM_KEYS.iter().any(|key| {
+                gguf.get(&format!("{arch}.{key}")).and_then(Value::as_u64).is_some_and(|n| n > 1)
+            })
+        });
+        let (arch, pullback_arch) = classify_gguf_arch(raw_arch, has_multistream_glm);
         let has_loop_marker = is_looped_gguf_checkpoint(&gguf, &arch);
         let num_hidden_layers = gguf
             .get(&format!("{arch}.block_count"))
@@ -128,6 +149,7 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
             gguf_arch: arch,
             pullback_arch,
             has_loop_marker,
+            has_multistream_glm,
             attn_res_block_size,
         });
     }
@@ -153,17 +175,23 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
     let cfg_json = std::fs::read_to_string(model_path.join("config.json"))
         .ok()
         .and_then(|raw| json::parse(&raw).ok());
-    let (head_dims, num_heads, gguf_arch, pullback_arch, attn_res_block_size) = match &cfg_json {
+    let (head_dims, num_heads, gguf_arch, pullback_arch, has_multistream_glm, attn_res_block_size) = match &cfg_json {
         Some(j) => {
             let root = j.get("text_config").unwrap_or(j);
             let mt = root.get("model_type").or_else(|| j.get("model_type")).and_then(json::Json::as_str);
-            let (ga, pb) = classify_hf_model_type(mt, &decoder_prefix);
+            let has_multistream_glm = mt.is_some_and(is_glm_pullback_arch)
+                && [root, j].iter().any(|cfg| {
+                    RESIDUAL_STREAM_KEYS.iter().any(|key| {
+                        cfg.get(key).and_then(json::Json::as_u64).is_some_and(|n| n > 1)
+                    })
+                });
+            let (ga, pb) = classify_hf_model_type(mt, &decoder_prefix, has_multistream_glm);
             let (hds, nh) = parse_layer_head_dims_hf(j, pb, num_hidden_layers);
-            (hds, nh, ga, pb, parse_attn_res_block_size_hf(j))
+            (hds, nh, ga, pb, has_multistream_glm, parse_attn_res_block_size_hf(j))
         }
         None => {
-            let (ga, pb) = classify_hf_model_type(None, &decoder_prefix);
-            (LayerHeadDims::Missing, None, ga, pb, None)
+            let (ga, pb) = classify_hf_model_type(None, &decoder_prefix, false);
+            (LayerHeadDims::Missing, None, ga, pb, false, None)
         }
     };
     let has_loop_marker = is_looped_hf_checkpoint(cfg_json.as_ref(), &weight_map);
@@ -181,6 +209,7 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
         gguf_arch,
         pullback_arch,
         has_loop_marker,
+        has_multistream_glm,
         attn_res_block_size,
     })
 }
@@ -241,6 +270,13 @@ impl BaseModelHeaders {
         match self {
             BaseModelHeaders::SafetensorsDir { has_loop_marker, .. }
             | BaseModelHeaders::GgufFile { has_loop_marker, .. } => *has_loop_marker,
+        }
+    }
+
+    pub(super) fn has_multistream_glm(&self) -> bool {
+        match self {
+            BaseModelHeaders::SafetensorsDir { has_multistream_glm, .. }
+            | BaseModelHeaders::GgufFile { has_multistream_glm, .. } => *has_multistream_glm,
         }
     }
 
@@ -740,4 +776,68 @@ pub(super) fn ops_to_scaled_entries(
     }
 
     Ok(entries)
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/tmp_path.rs"]
+mod tmp_path;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf_write::GgufWriter;
+
+    fn check_glm_pullback(path: &Path, multistream: bool, arch: &str) -> Result<()> {
+        let headers = open_base_headers(path)?;
+        let direction = [1.0, 0.0];
+        let result = effective_dir_f64_header_only(&headers, 0, EditModule::AttnOut, &direction);
+        if multistream {
+            assert_eq!(headers.pullback_arch(), PullbackArch::Unknown);
+            assert!(matches!(result, Err(Error::Unsupported(ref msg)) if *msg == format!(
+                "wsp export: ProjectColumns pullback is unsupported on multistream GLM checkpoint (layer 0, arch {arch:?}); export precomputed AddLowRank factors instead"
+            )), "{result:?}");
+        } else {
+            assert_eq!(headers.pullback_arch(), PullbackArch::VerifiedLinearResidual);
+            assert_eq!(result?, direction);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glm_multistream_hf_headers_refuse_project_columns_pullback() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tmp_path::TmpPath::dir("wsp-glm-pullback", "hf");
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.layers.0.self_attn.o_proj.weight":"model.safetensors"}}"#,
+        )?;
+        for (cfg, multistream) in [
+            (r#"{"model_type":"glm5","hc_mult":4}"#, true),
+            (r#"{"model_type":"glm5","hc_mult":1}"#, false),
+            (r#"{"model_type":"glm5"}"#, false),
+            (r#"{"text_config":{"model_type":"glm4","num_streams":4}}"#, true),
+            (r#"{"hyper_connection_mult":4,"text_config":{"model_type":"glm4_moe","hyper_connection_mult":1}}"#, true),
+        ] {
+            std::fs::write(dir.join("config.json"), cfg)?;
+            check_glm_pullback(&dir, multistream, "glm4")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glm_multistream_gguf_headers_refuse_project_columns_pullback() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let path = tmp_path::TmpPath::new("wsp-glm-pullback", "base.gguf");
+        for (arch, counts, multistream) in [
+            ("glm5", &[("hc_mult", 4)][..], true),
+            ("glm5", &[("hc_mult", 1)][..], false),
+            ("glm4", &[][..], false),
+            ("glm4", &[("num_streams", 4)][..], true),
+            ("glm4_moe", &[("hc_mult", 1), ("hyper_connection_mult", 4)][..], true),
+        ] {
+            let mut metadata = vec![("general.architecture".into(), Value::String(arch.into()))];
+            metadata.extend(counts.iter().map(|&(key, count)| (format!("{arch}.{key}"), Value::U32(count))));
+            GgufWriter::new(std::fs::File::create(&path)?, &metadata, Vec::new())?.finish()?;
+            check_glm_pullback(&path, multistream, arch)?;
+        }
+        Ok(())
+    }
 }

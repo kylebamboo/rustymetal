@@ -347,6 +347,12 @@ pub(crate) fn forward_hidden_tapped(
     rope_len: Option<u64>,
     tap: Option<(usize, &[bool], bool)>,
 ) -> Result<(Array, Vec<Option<Array>>)> {
+    let checkpoint = crate::checkpoint::enabled(model);
+    if checkpoint && g4.config.has_ple_or_kv_sharing() {
+        return Err(Error::Unsupported(
+            "gemma4: activation checkpointing (--grad-checkpoint / --checkpoint-every) is not yet supported on PLE or KV-sharing Gemma 4 variants (pass --checkpoint-every 0 to train uncheckpointed)".into(),
+        ));
+    }
     let has_swa = g4.config.sliding_window > 0 && g4.config.is_swa.iter().any(|&s| s);
     let any_large_hd = g4.layers.iter().any(|l| l.head_dim > 256);
     if (has_swa || any_large_hd)
@@ -457,7 +463,7 @@ pub(crate) fn forward_hidden_tapped(
         b, t, offset, off32, need, end: end as usize, swa_w, dt, pre_mlp,
         rope_swa, rope_glo, unit_v_swa, unit_v_glo, unit_d_f32, inv_sqrt_d, img_spans, ple_all,
     };
-    if tap.is_none() && cache.is_none() && !g4.config.has_ple_or_kv_sharing() && crate::checkpoint::enabled(model) {
+    if tap.is_none() && cache.is_none() && checkpoint {
         // Per-N-layer activation checkpointing (docs/FP_CONTRACT_GRAD_CHECKPOINT.md §1): each
         // chunk replays its Gemma 4 layers from the chunk input residual in backward.
         let every = model.checkpoint_every.max(1);

@@ -213,6 +213,70 @@ fn write_e2b_safetensors_dir(dir: &Path, d_ple: usize, include_skips: bool, ple_
     rustymetal::safetensors::save(dir.join("model.safetensors"), &refs, &[("format", "pt")]).unwrap();
 }
 
+const CHECKPOINT_REFUSAL: &str = "gemma4: activation checkpointing (--grad-checkpoint / --checkpoint-every) is not yet supported on PLE or KV-sharing Gemma 4 variants (pass --checkpoint-every 0 to train uncheckpointed)";
+
+#[test]
+fn gemma4_ple_checkpoint_guard_rejects_traced_training_with_shared_kv() {
+    let tmp = TmpPath::dir("rustymetal_g4_ple", "checkpoint");
+    for d_ple in [0, 8] {
+        let dir = tmp.join(format!("ple-{d_ple}"));
+        write_e2b_safetensors_dir(&dir, d_ple, false, Dtype::BF16);
+        let mut model = LlamaModel::load(&dir, Device::Cpu).unwrap();
+        model.adapter = Some(LoraAdapter::new(&model, LoraConfig::all_linear()).unwrap());
+        let tokens = [2, 7, 11];
+        let batch = rustymetal::lora::Batch::single(&tokens, &completion_mask(1, tokens.len())).unwrap();
+        let mut trainer = LoraTrainer::new(&model, 0.0, 0.0).unwrap();
+        let uncheckpointed = model.hidden_states(&tokens).unwrap().to_bits().unwrap();
+
+        model.checkpoint_every = 1;
+        let err = trainer.accumulate(&model, &batch).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(ref msg) if msg == CHECKPOINT_REFUSAL), "{err:?}");
+        assert_eq!(trainer.pending(), (0, 0));
+        let untraced = model.hidden_states(&tokens).unwrap().to_bits().unwrap();
+        assert_eq!(untraced, uncheckpointed);
+
+        model.checkpoint_every = 0;
+        trainer.accumulate(&model, &batch).unwrap();
+        let (_, loss, targets) = trainer.accumulated().unwrap();
+        assert!(loss.to_vec().unwrap()[0].is_finite());
+        assert_eq!(targets, 2);
+    }
+}
+
+#[test]
+fn gemma4_ple_checkpoint_guard_reaches_lora_and_dpo_clis() {
+    let tmp = TmpPath::dir("rustymetal_g4_ple", "checkpoint-cli");
+    let dir = tmp.join("model");
+    write_e2b_safetensors_dir(&dir, 8, false, Dtype::BF16);
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        r#"{"model":{"type":"BPE","vocab":{"!":0,"+":1,"?":2},"merges":[]},"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":false},"decoder":{"type":"ByteLevel"},"added_tokens":[]}"#,
+    ).unwrap();
+    for (subcommand, row) in [
+        ("lora-train", r#"{"prompt":"!","response":"+"}"#),
+        ("dpo-train", r#"{"prompt":"!","chosen":"+","rejected":"?"}"#),
+    ] {
+        let data = tmp.join(format!("{subcommand}.jsonl"));
+        std::fs::write(&data, row).unwrap();
+        let adapter = tmp.join(subcommand);
+        let run = |overrides: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+                .args([subcommand, "--cpu", "--raw", "--low-mem", "--skip-preflight", "--steps", "1"])
+                .args(overrides)
+                .arg("--data").arg(&data)
+                .arg("--out").arg(&adapter)
+                .arg(&dir).output().unwrap()
+        };
+        let refused = run(&[]);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{subcommand}: {stderr}");
+        assert!(stderr.contains(CHECKPOINT_REFUSAL), "{subcommand}: {stderr}");
+        let uncheckpointed = run(&["--checkpoint-every", "0"]);
+        assert!(uncheckpointed.status.success(), "{subcommand}: {}", String::from_utf8_lossy(&uncheckpointed.stderr));
+        assert!(adapter.join("adapter_config.json").is_file(), "{subcommand}");
+    }
+}
+
 #[test]
 fn gemma4_ple_stage_ab_zero_ulp_matrix() {
     let _lk = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

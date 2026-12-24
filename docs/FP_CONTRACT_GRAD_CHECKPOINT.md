@@ -33,6 +33,10 @@ and the generic `LlamaModel::hidden` path (`nn/model.rs`). It is active only whe
   neither `wsp_probe` nor `reap_collect` is active (`!probe_exact && !reap_collect::is_active()`);
   for the generic loop: no `nanbeige` loop and `n == self.layers.len()`.
 
+When checkpointing is requested in a traced Gemma 4 forward with a model-owned adapter,
+variants with PLE or KV sharing return `Error::Unsupported`. Pass `--checkpoint-every 0`
+to train uncheckpointed, including when `--low-mem` would otherwise request checkpointing.
+
 Gemma 4, Muse-Glimmer, and the generic decoder process active checkpointing in contiguous groups
 `[lo, hi)` with `hi = min(lo + N, n)`. Inkling 2 uses the sub-layer schedule in §1.1.
 
