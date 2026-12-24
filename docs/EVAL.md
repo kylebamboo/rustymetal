@@ -142,7 +142,7 @@ cargo run --release -p rustymetal --example eval_ppl -- (-m MODEL.gguf | --logit
     [--kl-divergence-base FILE [--kl-divergence]] [--save-logits FILE] [--tokens-from FILE] [--per-token FILE]
     [--kv-dtype f32|bf16|f16|default] [--kv-quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--kv-window N [--kv-sinks S]] [--prefill-chunk N]
     [--attn exact|flash] [--matmul exact|split-k] [--exact|--t2] [--f32-residual] [--prefetch] [--no-mmap]
-    [--offload auto|none|engram|moe|layer] [--mem-budget-mib N] [--moe-cache-mib N] [--pin-moe-layers L0,L1]
+    [--offload auto|none|engram|moe|layer] [--mem-budget BYTES | --mem-budget-mib N] [--moe-cache-mib N] [--pin-moe-layers L0,L1]
     [--ple|--shard PATH] [--engram PATH]
 ```
 

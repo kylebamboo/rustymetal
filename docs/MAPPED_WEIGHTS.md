@@ -138,6 +138,9 @@ checkpoints carry the same kind of host-only table (`embed_tokens_per_layer.weig
 
 ## Streaming the PLE / Engram tables from NVMe (`--offload`)
 
+Override the working-set budget with `--mem-budget BYTES` (for example, `48G`)
+or `--mem-budget-mib N`. [Offload CLI](CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)
+
 `--offload engram` (or `--offload auto` when the tables do not fit the usable budget) streams PLE and
 Engram lookup rows from the shard instead of holding the table resident: `ple_store::StreamedPleStore`
 reads rows with `pread` through the active-dtype `PleRowCache2Q` and the 4-worker LBA-sorted

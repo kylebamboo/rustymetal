@@ -1,7 +1,7 @@
 # Floating-Point Contract — SSD Offloading (`ple_store`, `offload`, `moe_store`)
 
 This area file pins the numerical and determinism guarantees for Apple Silicon NVMe SSD weight and
-lookup-table offloading (`--offload`, `--mem-budget-mib`, `--moe-cache-mib`, `--pin-moe-layers`,
+lookup-table offloading (`--offload`, `--mem-budget` / `--mem-budget-mib`, `--moe-cache-mib`, `--pin-moe-layers`,
 `--ple`/`--shard`/`--engram`, `crates/rustymetal/src/ple_store/`, `crates/rustymetal/src/offload/`,
 and `crates/rustymetal/src/moe_store/`). It is linked from [FP_CONTRACT.md](FP_CONTRACT.md).
 
@@ -96,14 +96,21 @@ cache, which detects apply-and-restore cycles between the samples (§12.1).
   `warning: offload: F_NOCACHE unavailable for {path} ({errno}); continuing with OS page cache`
 - `--prefetch` note on streamed Rung 1+ tables (stderr, exit 0):
   `offload: --prefetch applies to resident mapped weights only (streamed tables use the bounded hot-row cache)`
+The offload parser accepts `--mem-budget BYTES` as a working-set override.
+Its byte parser accepts unsigned integers and binary `K`, `M`, `G`, and `T`
+suffixes in either case. A value of at least 1 MiB is required and the planner
+receives whole MiB, computed as `bytes >> 20`. `--mem-budget-mib N` takes positive
+integer MiB directly.
+
 - Parse-time CLI refusals (exit 2):
   - `--offload: expected auto, none, engram, moe or layer, got "{val}"`
+  - `--mem-budget: expected a byte size >= 1M (e.g. 512M, 48G), got "{val}"`
   - `--mem-budget-mib: expected a positive integer, got "{val}"`
   - `--moe-cache-mib: expected an integer in 0..=65536, got "{val}"`
   - `--ple: expected a path, got ""` (same for `--shard`, `--engram`)
   - `--no-mmap cannot be combined with --offload {mode}` (`engram|moe|layer`)
   - `--cpu cannot be combined with --offload {mode}` (`engram|moe|layer`)
-  - `--mem-budget-mib cannot be combined with --memory-budget; --memory-budget is the multi-model router budget (bytes)`
+  - `--mem-budget / --mem-budget-mib cannot be combined with --memory-budget; --memory-budget is the multi-model router budget (bytes)`
 - Runtime errors (exit 1):
   - `offload: external shard {path}: truncated read at offset {off} (expected {n} bytes)`
   - `offload: ple prefetch worker panicked`

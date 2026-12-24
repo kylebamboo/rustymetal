@@ -34,9 +34,9 @@ go to that model.
 `--models-config` fields), `--alias`,
 `--control-vector*` (including `--control-vector-layer-range`), the single-model sizing
 presets `--low-mem` and `--slots auto` (give `--slots N`, or per-model fields in a config file),
-and the single-model SSD offload flags `--offload`, `--mem-budget-mib`, `--moe-cache-mib`,
+and the single-model SSD offload flags `--offload`, `--mem-budget` / `--mem-budget-mib`, `--moe-cache-mib`,
 `--pin-moe-layers`, `--ple`/`--shard` and `--engram` (refused: `--offload (no --models-config equivalent)`).
-`--mem-budget-mib` also cannot be combined with `--memory-budget` (exit `2`).
+Either form of the single-model budget conflicts with `--memory-budget` (exit `2`).
 
 **With `--models-config FILE`:** the file defines everything; on the command line only `--host`,
 `--port`, `--api-key`, `--metrics`, `--memory-budget`, `--prefill-time-budget-ms` and the process-wide loading flags `--prefetch` and `--no-mmap` override it. Any other flag, and a model

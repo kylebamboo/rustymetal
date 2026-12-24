@@ -130,6 +130,10 @@ covers Exact KDA and DSA readouts and FFN taps. Eligible float projections
 support [transactional edits and checkpoint writeback](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
 Multi-stream mHC refuses directional locators, projections, rank-one edits,
 and MGS because the token-dependent `H_post` gain changes the pullback.
+Session restore refuses a nonempty protected FFN or committed basis before
+replaying edits. [Portable adapter export](FP_CONTRACT_WSP.md#portable-adapter-export)
+also refuses `ProjectColumns` pullback on multistream GLM headers, including hybrid
+GLM tags, and can export precomputed low-rank factors.
 Looped GLM-5 remains outside the live probe and edit-session gate.
 
 ### Streamed WSP prelude

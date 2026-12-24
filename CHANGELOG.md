@@ -73,6 +73,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Changed
 
+- Fast single-model `serve` applies compatible `serve_knobs` from a matched tune profile after explicit CLI settings. `tune --profile` uses the serving profile names and maps deprecated names to their equivalents. [Serving tuning](docs/SERVE_TUNING.md#tier-t1-tune-profile)
+- `generate` and `serve` share external-draft option aliases and refuse combining an external draft with positive `--mtp`. GGUF offload commands also accept byte-sized `--mem-budget`, and `daemon` accepts `--parallel` for slots. [CLI reference](docs/CLI_REFERENCE.md)
+- GLM-5 mHC session restore refuses saved MGS bases. Portable WSP export refuses `ProjectColumns` on multistream GLM, including hybrid tags. Gemma 4 PLE and KV-sharing variants refuse activation checkpointing in the traced adapter forward. [WSP](docs/FP_CONTRACT_WSP.md) · [Checkpointing](docs/FP_CONTRACT_GRAD_CHECKPOINT.md)
 - `generate` exits with status `2` for unknown short flags, repeated model flags, or extra positional arguments. Use `--` before a prompt that begins with a dash. [Generate CLI](docs/CLI_REFERENCE.md#11-rustymetal-generate-cli-reference)
 - `tune` exits with status `2` for `--exact`, `--t2`, and `--cpu`. With `--no-tune-profile`, it logs the reset to static T1 defaults and continues tuning. [Tune CLI](docs/CLI_REFERENCE.md#99-rustymetal-tune)
 - `daemon start` and `daemon restart` exit with status `2` if serving arguments after `--` include daemon-managed model, bind, alias, context-size, slot, or API-key flags, or `--models-config`. [Daemon CLI](docs/CLI_REFERENCE.md#96-rustymetal-daemon-up-down)
