@@ -79,6 +79,7 @@ subcommands:
   disconnect                     Restore config files backed up by rustymetal launch (SHA-256 verified)
   setup                          Interactive Apple Silicon RAM-tier setup wizard & catalog recommender
   bench                          Consumer ScoreCard, throughput benchmark, Exact eval-v1 gates & optional --share
+  tune                           Opt-in bounded T1 & serve knob hill-climber with A-B-A bootstrap & safety gates
   bench-decode  (bench_decode)   Single-token decode throughput, kernel profile & reference logits hash
   bench-prefill (bench_prefill)  Prompt prefill throughput across sequence lengths
   bench-long    (bench_long)     Long-context prefill + decode benchmark
@@ -161,6 +162,10 @@ fn dispatch(cmd: &str, rest: Vec<String>) -> Result<()> {
         }
         "bench" => {
             cli::bench::run_cli(rest);
+            Ok(())
+        }
+        "tune" => {
+            cli::tune::run_cli(rest);
             Ok(())
         }
         "bench-decode" | "bench_decode" => bench_decode::run_cli(rest),

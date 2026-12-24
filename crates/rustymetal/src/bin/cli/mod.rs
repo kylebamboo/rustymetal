@@ -17,6 +17,7 @@ pub mod prune;
 pub mod scorecard;
 pub mod setup;
 pub mod status;
+pub mod tune;
 
 #[cfg(test)]
 #[path = "tests.rs"]

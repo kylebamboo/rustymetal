@@ -52,6 +52,8 @@ pub mod host;
 mod objc;
 mod posix_consts;
 #[cfg(target_os = "macos")]
+mod power_thermal;
+#[cfg(target_os = "macos")]
 pub mod sys;
 #[cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "sys_linux.rs"]
