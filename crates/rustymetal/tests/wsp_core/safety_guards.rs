@@ -7,7 +7,8 @@
 //! - Central safe-target allow/denylist (`check_safe_target_name` & `check_safe_edit_op`) and
 //!   default-frozen routed experts across `WeightEditSession::apply`, `replay_edits_json`,
 //!   `load_state`, and `apply_wsp_patch_str`.
-//! - `TargetKey::PleTable(id)` `Error::Unsupported` refusal in `save_patched_gguf_cow`.
+//! - `TargetKey::PleTable(id)` `Error::Unsupported` refusal in `save_patched_gguf_cow` and
+//!   `collect_patched_tensors`.
 //! - `LFM2` vs `Nemotron-H` refusal labels in `check_wsp_supported`.
 
 use crate::tmp_path::TmpPath;
@@ -509,6 +510,112 @@ fn ple_table_gguf_export_returns_unsupported_verbatim() {
         other => panic!("expected Error::Unsupported for PleTable GGUF export, got {other:?}"),
     }
     assert!(!out_gguf.exists(), "failed GGUF export must not create out_gguf");
+}
+
+#[test]
+fn ple_table_safetensors_collect_returns_unsupported_verbatim() {
+    const PLE_ST_REFUSAL_EXACT: &str =
+        "collect_patched_tensors: host-only PleTable(0) cannot be exported into safetensors";
+
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let work = TmpPath::dir("wsp-safety-ple-safetensors", "work");
+
+    // Load dense Gemma 4 checkpoint, detach, and attach synthetic in-memory PleTable(0).
+    let g4_dir = work.join("gemma4");
+    crate::gemma4_safetensors::write_checkpoint(&g4_dir);
+    let mut g4_model = LlamaModel::load(&g4_dir, Device::Cpu).unwrap();
+    detach_mapped_float_wsp_targets(&mut g4_model).unwrap();
+    let mem_tbl = PleTable::from_f32(vec![1.0_f32; 8 * 4], 8, 4).unwrap();
+    g4_model.gemma4.as_mut().unwrap().ple = Some(rustymetal::gemma4::Gemma4Ple {
+        dim: 4,
+        table: mem_tbl,
+        model_projection: Linear::Dense {
+            w: Array::from_slice(&[0.0_f32; 4 * 2], &[4, 2], Device::Cpu).unwrap(),
+            bias: None,
+        },
+        projection_norm: rustymetal::nn::RmsNorm::new(
+            Array::from_slice(&[1.0_f32; 4], &[4], Device::Cpu).unwrap(),
+            1e-6,
+        ),
+        s_p: 1.0,
+        s_ctx: 1.0,
+        s_comb: 1.0,
+    });
+
+    let ple_op = EditOp::DampPleRows {
+        table_id: 0,
+        rows: vec![0, 1],
+        scale_f32_bits: 0.5_f32.to_bits(),
+        ple_shard_sha256: String::new(),
+    };
+    let dense_op = EditOp::ScaleColumns {
+        layer: 0,
+        target: ColumnTarget::DenseMlp,
+        cols: vec![0, 1],
+        scale: 0.5,
+    };
+
+    // 1. Standalone DampPleRows fails closed with exact Error::Unsupported; rollback restores Ok([]).
+    let mut sess = WeightEditSession::new(&g4_model).unwrap();
+    sess.snapshot();
+    sess.apply(&mut g4_model, &ple_op).unwrap();
+    match collect_patched_tensors(&g4_model, &g4_dir, &sess) {
+        Err(Error::Unsupported(msg)) => assert_eq!(msg, PLE_ST_REFUSAL_EXACT),
+        Err(other) => {
+            panic!("expected Error::Unsupported for standalone PleTable collect, got {other:?}")
+        }
+        Ok(p) => panic!("expected Error::Unsupported, got Ok({} patches)", p.len()),
+    }
+    sess.rollback(&mut g4_model).unwrap();
+    assert!(sess.applied_edits().is_empty());
+    let empty_patches = collect_patched_tensors(&g4_model, &g4_dir, &sess).unwrap();
+    assert!(empty_patches.is_empty());
+
+    // 2. Mixed session (committed DenseMlp + DampPleRows) fails closed with exact Error::Unsupported;
+    //    rolling back DampPleRows restores Ok([DenseMlp]).
+    sess.snapshot();
+    sess.apply(&mut g4_model, &dense_op).unwrap();
+    assert!(sess.commit());
+    let before_ple = collect_patched_tensors(&g4_model, &g4_dir, &sess).unwrap();
+    assert_eq!(before_ple.len(), 1);
+    let expected_dense_name = before_ple[0].name.clone();
+    assert!(
+        expected_dense_name.ends_with("layers.0.mlp.down_proj.weight"),
+        "unexpected dense patch name: {expected_dense_name}"
+    );
+    drop(before_ple);
+
+    sess.snapshot();
+    sess.apply(&mut g4_model, &ple_op).unwrap();
+    match collect_patched_tensors(&g4_model, &g4_dir, &sess) {
+        Err(Error::Unsupported(msg)) => assert_eq!(msg, PLE_ST_REFUSAL_EXACT),
+        Err(other) => {
+            panic!("expected Error::Unsupported for mixed Dense+PleTable collect, got {other:?}")
+        }
+        Ok(p) => panic!("expected Error::Unsupported, got Ok({} patches)", p.len()),
+    }
+
+    sess.rollback(&mut g4_model).unwrap();
+    assert_eq!(sess.applied_edits().len(), 1);
+    let after_rollback = collect_patched_tensors(&g4_model, &g4_dir, &sess).unwrap();
+    assert_eq!(after_rollback.len(), 1);
+    assert_eq!(after_rollback[0].name, expected_dense_name);
+    drop(after_rollback);
+
+    // 3. Opposite order (committed DampPleRows followed by DenseMlp) also fails closed.
+    sess.snapshot();
+    sess.apply(&mut g4_model, &ple_op).unwrap();
+    assert!(sess.commit());
+    sess.snapshot();
+    sess.apply(&mut g4_model, &dense_op).unwrap();
+    assert!(sess.commit());
+    match collect_patched_tensors(&g4_model, &g4_dir, &sess) {
+        Err(Error::Unsupported(msg)) => assert_eq!(msg, PLE_ST_REFUSAL_EXACT),
+        Err(other) => panic!(
+            "expected Error::Unsupported for committed PleTable+Dense collect, got {other:?}"
+        ),
+        Ok(p) => panic!("expected Error::Unsupported, got Ok({} patches)", p.len()),
+    }
 }
 
 #[test]
