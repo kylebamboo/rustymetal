@@ -396,6 +396,17 @@ pub fn check_causal_embed_inputs_supported(model: &LlamaModel) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the required finite `max_position_embeddings` bound for causal multimodal embedding
+/// planning and readout. Fails closed when metadata is absent (`None`); callers enforce
+/// `max_pos > 0` and `seq_len <= max_pos` strictly before media decode or forward allocation.
+pub fn require_causal_multimodal_max_pos(max_position_embeddings: Option<usize>) -> Result<usize> {
+    max_position_embeddings.ok_or_else(|| {
+        Error::InvalidArgument(
+            "multimodal causal embedding requires positive max_position_embeddings metadata".into(),
+        )
+    })
+}
+
 /// Compute one causal `f32` embedding from `tokens` plus zero or more interior [`MediaSpan`]
 /// projector splices (zero KV cache, 1D sequential RoPE `0..expanded_seq_len`, post-splice
 /// pooling -> Matryoshka -> `l2_normalize_f32`).
@@ -420,9 +431,8 @@ pub fn embed_inputs_embeds(
         )));
     }
     let t = tokens.len();
-    if let Some(max_pos) = model.max_position_embeddings
-        && t > max_pos
-    {
+    let max_pos = require_causal_multimodal_max_pos(model.max_position_embeddings)?;
+    if max_pos == 0 || t > max_pos {
         return Err(Error::InvalidArgument(format!(
             "multimodal sequence length {t} exceeds max_position_embeddings {max_pos}"
         )));

@@ -655,20 +655,24 @@ fn embed_parse_rejects_remote_file_uris_over_32_frames_audio_bad_format_and_pred
     // Pre-decode MediaStore::plan context overflow check: 54-byte BMP header claiming 32x32
     // (16 tokens at 8px align) with ZERO pixel payload -> rejected as context_length_exceeded
     // BEFORE image::decode (which would have failed on truncated pixel bytes)!
-    let mut hdr_only_bmp = vec![0u8; 54];
-    hdr_only_bmp[0..2].copy_from_slice(b"BM");
-    hdr_only_bmp[2..6].copy_from_slice(&(54u32 + 32 * 32 * 3).to_le_bytes());
-    hdr_only_bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
-    hdr_only_bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
-    hdr_only_bmp[18..22].copy_from_slice(&32i32.to_le_bytes());
-    hdr_only_bmp[22..26].copy_from_slice(&32i32.to_le_bytes());
-    hdr_only_bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
-    hdr_only_bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
-    let b64 = encode_bytes_b64(&hdr_only_bmp);
+    let b64 = encode_bytes_b64(&truncated_32x32_bmp());
     let over_req = parse(&format!(r#"{{"input":{{"image_url":"data:image/bmp;base64,{b64}"}}}}"#)).unwrap();
     let (code, kind, msg) = parse_embed_inputs(over_req.get("input"), &tok, 8, true, Some(&front)).err().unwrap();
     assert_eq!((code, kind), (400, "context_length_exceeded"));
     assert!(msg.contains("multimodal sequence length") && msg.contains("exceeds max_position_embeddings 8"), "{msg}");
+}
+
+fn truncated_32x32_bmp() -> Vec<u8> {
+    let mut b = vec![0u8; 54];
+    b[0..2].copy_from_slice(b"BM");
+    b[2..6].copy_from_slice(&(54u32 + 32 * 32 * 3).to_le_bytes());
+    b[10..14].copy_from_slice(&54u32.to_le_bytes());
+    b[14..18].copy_from_slice(&40u32.to_le_bytes());
+    b[18..22].copy_from_slice(&32i32.to_le_bytes());
+    b[22..26].copy_from_slice(&32i32.to_le_bytes());
+    b[26..28].copy_from_slice(&1u16.to_le_bytes());
+    b[28..30].copy_from_slice(&24u16.to_le_bytes());
+    b
 }
 
 fn encode_bytes_b64(bytes: &[u8]) -> String {
@@ -696,4 +700,98 @@ fn encode_bytes_b64(bytes: &[u8]) -> String {
         out.push('=');
     }
     out
+}
+
+#[test]
+fn multimodal_context_bound_hardening_bert_causal_http_and_cli() {
+    use crate::audio_encoder::{build_omni_tokenizer, build_tiny_causal, build_tiny_eurobert, http_req};
+    use rustymetal::Array;
+    use rustymetal::embed::{EmbedOptions, embed_inputs_embeds, embed_tokens, expand_vision_placeholders, require_causal_multimodal_max_pos};
+    use rustymetal::serve::{ServeConfig, serve_encoder_with_vision, serve_with_listener};
+    use rustymetal::vision::{VisionModel, media::MediaStore};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+
+    const NEED_POS: &str = "multimodal causal embedding requires positive max_position_embeddings metadata";
+    let assert_ia = |res: rustymetal::Result<()>, want: &str| {
+        assert!(matches!(res, Err(Error::InvalidArgument(ref m)) if m == want), "got {res:?}, want {want:?}");
+    };
+
+    // 1. BERT direct & batched: max_position_embeddings == 0 & pos_id_offset overflow fail closed (CPU & GPU)
+    for dev in [Device::Cpu, Device::Gpu] {
+        let mut b0 = build_tiny_eurobert(dev, 0);
+        assert_ia(b0.encode_inputs_embeds(&[1, 2, 3], &[], None).map(|_| ()), "multimodal sequence length 3 exceeds max_position_embeddings 0");
+        assert_ia(b0.embed_inputs_embeds(&[1, 2, 3], &[], Some(Pooling::Last), None, true).map(|_| ()), "multimodal sequence length 3 exceeds max_position_embeddings 0");
+        assert_ia(b0.embed_batch_inputs_embeds(&[(&[1, 2], &[]), (&[1, 2, 3], &[])], 0, Some(Pooling::Last), None, true).map(|_| ()), "multimodal sequence length 2 exceeds max_position_embeddings 0");
+        for max_pos in [16usize, usize::MAX] {
+            b0.config.max_position_embeddings = max_pos;
+            b0.config.pos_id_offset = usize::MAX;
+            let want = format!("multimodal sequence length 3 exceeds max_position_embeddings {max_pos}");
+            assert_ia(b0.encode_inputs_embeds(&[1, 2, 3], &[], None).map(|_| ()), &want);
+            assert_ia(b0.embed_batch_inputs_embeds(&[(&[1, 2, 3], &[])], 0, Some(Pooling::Last), None, true).map(|_| ()), &want);
+        }
+        b0.config.max_position_embeddings = 4;
+        b0.config.pos_id_offset = 0;
+        assert_ia(b0.embed_batch_inputs_embeds(&[(&[1, 2], &[]), (&[1, 2, 3, 4, 5], &[])], 0, Some(Pooling::Last), None, true).map(|_| ()), "multimodal sequence length 5 exceeds max_position_embeddings 4");
+    }
+
+    // 2. Causal direct: hidden_from_embeds & embed_inputs_embeds fail closed on None & Some(0); embed_tokens keeps None compat
+    let opts = EmbedOptions::default();
+    for dev in [Device::Cpu, Device::Gpu] {
+        let m_none = build_tiny_causal(dev, None);
+        let emb = Array::from_slice(&[0.1f32; 3 * 16], &[3, 16], dev).unwrap();
+        assert_ia(m_none.hidden_from_embeds(&emb).map(|_| ()), NEED_POS);
+        assert_ia(embed_inputs_embeds(&m_none, &[1, 2, 3], &[], opts).map(|_| ()), NEED_POS);
+        assert!(embed_tokens(&m_none, &[1, 2, 3], opts).is_ok(), "text-only embed_tokens must keep None fixture compat");
+        let m_zero = build_tiny_causal(dev, Some(0));
+        assert_ia(m_zero.hidden_from_embeds(&emb).map(|_| ()), "multimodal sequence length 3 exceeds max_position_embeddings 0");
+        assert_ia(embed_inputs_embeds(&m_zero, &[1, 2, 3], &[], opts).map(|_| ()), "multimodal sequence length 3 exceeds max_position_embeddings 0");
+        assert_ia(embed_tokens(&m_zero, &[1, 2, 3], opts).map(|_| ()), "multimodal sequence length 3 exceeds max_position_embeddings 0");
+    }
+
+    // 3. CLI causal media planning: None refuses before reading/decoding; Some(0) refuses pre-decode after header plan
+    let hdr_bmp = truncated_32x32_bmp();
+    let bad_uri = format!("data:image/bmp;base64,{}", encode_bytes_b64(&hdr_bmp));
+    let dir = TmpPath::dir("mmproj_safety", "ctx_hardening");
+    std::fs::create_dir_all(&dir).unwrap();
+    let vis_path = dir.join("vis.gguf");
+    write_qwen_vit_fixture(&vis_path, (16, 2, 32, 4, 2, 16), false, vec![], None);
+    let store = Arc::new(MediaStore::with_encoder(11, 1 << 20, VisionModel::load(&vis_path, Device::Cpu).unwrap()).with_marker_ids(Some(10), Some(12)));
+    let tok = build_omni_tokenizer();
+    assert_ia(require_causal_multimodal_max_pos(None).map(|_| ()), NEED_POS);
+    let max0 = require_causal_multimodal_max_pos(Some(0)).unwrap();
+    let n_planned = store.plan(&hdr_bmp).unwrap();
+    let raw = tok.encode("<|vision_start|><|image_pad|><|vision_end|>", true).unwrap();
+    let want0 = format!("multimodal sequence length {} exceeds max_position_embeddings 0", raw.len() - 1 + n_planned);
+    assert_ia(expand_vision_placeholders(&raw, store.marker_ids(), &[n_planned], max0).map(|_| ()), &want0);
+
+    // 4. Encoder HTTP server with max_position_embeddings == 0 drops .max(1) floor and refuses pre-decode with 400 context_length_exceeded
+    let (el, esd) = (TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(AtomicBool::new(false)));
+    let (eaddr, esd2, estore) = (el.local_addr().unwrap(), Arc::clone(&esd), Arc::clone(&store));
+    let ecfg = ServeConfig { alias: "enc-zero".into(), default_pooling: Some(Pooling::Last), ..ServeConfig::default() };
+    let eh = std::thread::spawn(move || serve_encoder_with_vision(EncoderModel::Bert(build_tiny_eurobert(Device::Cpu, 0)), build_omni_tokenizer(), ecfg, Some(estore), el, esd2).unwrap());
+    assert_eq!(http_req(eaddr, "GET", "/health", "").0, 200);
+    for ep in ["/v1/embeddings", "/api/embed"] {
+        let (code, body) = http_req(eaddr, "POST", ep, &format!(r#"{{"input":{{"image_url":"{bad_uri}"}}}}"#));
+        assert_eq!(code, 400, "{ep}: {body}");
+        assert!(body.contains("context_length_exceeded") && body.contains("exceeds max_position_embeddings 0"), "{ep}: {body}");
+    }
+    esd.store(true, Ordering::Release);
+    let _ = TcpStream::connect(eaddr);
+    eh.join().unwrap();
+
+    // 5. Causal HTTP server with max_position_embeddings == None keeps text-only 200 and refuses multimodal pre-decode
+    let mut c_none = build_tiny_causal(Device::Cpu, None);
+    c_none.media = Some(store);
+    let (cl, (tx, rx)) = (TcpListener::bind("127.0.0.1:0").unwrap(), mpsc::channel());
+    let caddr = cl.local_addr().unwrap();
+    let ccfg = ServeConfig { host: "127.0.0.1".into(), port: 0, slots: 0, ctx_size: 64, alias: "c-none".into(), embeddings_only: true, default_pooling: Some(Pooling::Last), ..ServeConfig::default() };
+    let ch = std::thread::spawn(move || { let _ = serve_with_listener(cl, &c_none, &build_omni_tokenizer(), ccfg, Some(tx)).unwrap(); });
+    let sh = rx.recv().unwrap();
+    assert_eq!(http_req(caddr, "POST", "/v1/embeddings", r#"{"input":"hello"}"#).0, 200);
+    let (code, body) = http_req(caddr, "POST", "/v1/embeddings", &format!(r#"{{"input":{{"image_url":"{bad_uri}"}}}}"#));
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains(NEED_POS), "{body}");
+    sh.shutdown();
+    ch.join().unwrap();
 }

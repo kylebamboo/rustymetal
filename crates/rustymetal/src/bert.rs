@@ -368,7 +368,9 @@ impl BertModel {
                 "BertModel::encode_inputs_embeds needs at least one token".into(),
             ));
         }
-        if c.max_position_embeddings > 0 && t + c.pos_id_offset > c.max_position_embeddings {
+        if c.max_position_embeddings == 0
+            || t.checked_add(c.pos_id_offset).is_none_or(|end| end > c.max_position_embeddings)
+        {
             return Err(Error::InvalidArgument(format!(
                 "multimodal sequence length {t} exceeds max_position_embeddings {}",
                 c.max_position_embeddings
@@ -444,22 +446,26 @@ impl BertModel {
                 c.vocab_size
             )));
         }
-        let b = items.len();
-        let mut spliced_rows = Vec::with_capacity(b);
-        let mut lengths = Vec::with_capacity(b);
-        for &(toks, spans) in items {
+        for &(toks, _) in items {
             let t = toks.len();
             if t == 0 {
                 return Err(Error::InvalidArgument(
                     "BertModel::embed_batch_inputs_embeds cannot encode an empty sequence".into(),
                 ));
             }
-            if c.max_position_embeddings > 0 && t + c.pos_id_offset > c.max_position_embeddings {
+            if c.max_position_embeddings == 0
+                || t.checked_add(c.pos_id_offset).is_none_or(|end| end > c.max_position_embeddings)
+            {
                 return Err(Error::InvalidArgument(format!(
                     "multimodal sequence length {t} exceeds max_position_embeddings {}",
                     c.max_position_embeddings
                 )));
             }
+        }
+        let b = items.len();
+        let mut spliced_rows = Vec::with_capacity(b);
+        let mut lengths = Vec::with_capacity(b);
+        for &(toks, spans) in items {
             let base = self.word_embeddings.forward(toks, self.device)?;
             let sp = crate::embed::splice_inputs_embeds(&base, spans)?;
             lengths.push(sp.shape()[0]);

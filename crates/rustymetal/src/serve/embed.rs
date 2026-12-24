@@ -4,7 +4,7 @@
 //! Specification: `docs/FP_CONTRACT_EMBED_RERANK.md`.
 
 use super::chat::json_quote;
-use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs_media_with_check, parse_encoding_format};
+use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs_causal, parse_encoding_format};
 use super::engine::SharedScheduler;
 use super::http::{HttpRequest, write_json};
 use super::parse_json_body;
@@ -50,6 +50,13 @@ pub(crate) fn run_causal_embed_item(
         return embed_tokens(model, &item.tokens, opts);
     }
     check_causal_embed_inputs_supported(model)?;
+    let max_pos = crate::embed::require_causal_multimodal_max_pos(model.max_position_embeddings)?;
+    if max_pos == 0 || item.tokens.len() > max_pos {
+        return Err(Error::InvalidArgument(format!(
+            "multimodal sequence length {} exceeds max_position_embeddings {max_pos}",
+            item.tokens.len()
+        )));
+    }
     let store = model.media.as_deref().ok_or_else(|| {
         let msg = if item.spans.iter().any(|s| s.modality == crate::mmproj::Modality::Audio) {
             NO_AUDIO_PROJECTOR
@@ -84,14 +91,14 @@ pub fn handle_embeddings(
     let root = parse_json_body(req)?;
     let add_special = root.get("add_special").and_then(Json::as_bool).unwrap_or(true);
     let input_val = root.get("input").or_else(|| root.get("content"));
-    let inputs = parse_embed_inputs_media_with_check(
+    let inputs = parse_embed_inputs_causal(
         input_val,
         tok,
         sched.effective_embed_max_seq(),
         add_special,
         sched.vision(),
         sched.audio(),
-        |_| Ok(()),
+        !sched.has_max_position_embeddings(),
     )?;
     let encoding_format = parse_encoding_format(&root)?;
 

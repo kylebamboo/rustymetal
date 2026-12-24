@@ -336,7 +336,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             let store = model.media.as_deref().ok_or_else(|| {
                 Error::InvalidArgument(if has_audio_in { "--audio needs an audio --mmproj" } else { NO_PROJECTOR }.into())
             })?;
-            let max_seq = model.max_position_embeddings.unwrap_or(usize::MAX);
+            let max_seq = rustymetal::embed::require_causal_multimodal_max_pos(model.max_position_embeddings)?;
             let (modality, prepared) = if has_audio_in {
                 (Modality::Audio, prepare_cli_audio_items(store, &tok, &texts, &audio_files, max_seq, add_special)?)
             } else {

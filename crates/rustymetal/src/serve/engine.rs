@@ -328,6 +328,11 @@ impl SharedScheduler {
         }
     }
 
+    /// Whether the loaded model reported explicit `max_position_embeddings` metadata.
+    pub fn has_max_position_embeddings(&self) -> bool {
+        self.max_pos.get().is_some()
+    }
+
     /// Effective token limit for `/v1/embeddings`: `min(max_position_embeddings, ctx_size)`.
     pub fn effective_embed_max_seq(&self) -> usize {
         self.max_pos.get().copied().map_or(self.ctx_size, |m| m.min(self.ctx_size))
