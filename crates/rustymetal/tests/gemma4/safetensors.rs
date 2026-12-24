@@ -704,3 +704,78 @@ fn gemma4_hf_loader_refuses_unsupported_configs_and_tensors() {
         }
     }
 }
+
+/// Synthetic `<256 MiB` dense-BF16 routed-MoE Gemma 4 matching 26B geometry (`256/512` head dims,
+/// `k_eq_v = true`, `final_logit_softcapping = 30.0`, routed BF16 experts, saturated `|gate| >= 70`),
+/// trained with `checkpoint_every = 1`, `--targets attn`, and `4x1` accumulation across the
+/// 256-query attention VJP chunk boundary: finite gradients and `grad_norm` BEFORE 0-ULP GPU == CPU.
+#[test]
+fn bf16_gemma4_26b_shape_routed_moe_checkpointed_accum4_finite_zero_ulp() {
+    use rustymetal::lora::Batch;
+    let (d, h, hkv, hkv_g, hd_swa, hd_glo, f_dim, i_moe, e, top_k, v, l) = (64, 2, 1, 1, 256, 512, 64, 32, 4, 2, 64, 2);
+    let p = g4st::PREFIX;
+    let cfg = format!(
+        r#"{{"architectures":["Gemma4ForConditionalGeneration"],"model_type":"gemma4","text_config":{{"model_type":"gemma4_text","hidden_size":{d},"num_hidden_layers":{l},"num_attention_heads":{h},"num_key_value_heads":{hkv},"head_dim":{hd_swa},"global_head_dim":{hd_glo},"num_global_key_value_heads":{hkv_g},"attention_k_eq_v":true,"intermediate_size":{f_dim},"moe_intermediate_size":{i_moe},"num_experts":{e},"top_k_experts":{top_k},"enable_moe_block":true,"vocab_size":{v},"rms_norm_eps":1e-06,"sliding_window":64,"tie_word_embeddings":false,"hidden_activation":"gelu_pytorch_tanh","final_logit_softcapping":30.0,"layer_types":["sliding_attention","full_attention"],"rope_parameters":{{"sliding_attention":{{"rope_type":"default","rope_theta":10000.0}},"full_attention":{{"rope_type":"proportional","rope_theta":1000000.0,"partial_rotary_factor":0.25}}}}}}}}"#
+    );
+    let (mut seed, mut ts, bf, f32_) = (9100u64, Vec::new(), Dtype::BF16, Dtype::F32);
+    let mut add = |name: String, shape: &[usize], scale: f32, center: f32, dt: Dtype| {
+        seed += 1;
+        let vals: Vec<f32> = synth_vals(shape.iter().product(), seed, scale).into_iter().map(|x| center + x).collect();
+        let a = Array::from_slice(&vals, shape, Device::Cpu).unwrap();
+        ts.push((name, if dt == Dtype::F32 { a } else { a.try_astype(dt).unwrap() }));
+    };
+    let sc = |k: usize| 0.5 / (k as f32).sqrt();
+    add(format!("{p}embed_tokens.weight"), &[v, d], 0.4, 0.0, bf);
+    for i in 0..l {
+        let lp = format!("{p}layers.{i}");
+        let (hd, kv, has_v) = if i == 0 { (hd_swa, hkv, true) } else { (hd_glo, hkv_g, false) };
+        add(format!("{lp}.self_attn.q_proj.weight"), &[h * hd, d], sc(d), 0.0, bf);
+        add(format!("{lp}.self_attn.k_proj.weight"), &[kv * hd, d], sc(d), 0.0, bf);
+        if has_v { add(format!("{lp}.self_attn.v_proj.weight"), &[kv * hd, d], sc(d), 0.0, bf); }
+        add(format!("{lp}.self_attn.o_proj.weight"), &[d, h * hd], sc(h * hd), 0.0, bf);
+        for qk in ["q_norm", "k_norm"] { add(format!("{lp}.self_attn.{qk}.weight"), &[hd], 0.15, 1.0, bf); }
+        for nm in ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm", "pre_feedforward_layernorm_2", "post_feedforward_layernorm_1", "post_feedforward_layernorm_2"] {
+            add(format!("{lp}.{nm}.weight"), &[d], 0.15, 1.0, bf);
+        }
+        // Saturate layer-0 dense & routed GeGLU gates (|gate| >= 70) while keeping down_proj bounded.
+        add(format!("{lp}.mlp.gate_proj.weight"), &[f_dim, d], if i == 0 { 45.0 } else { sc(d) }, 0.0, bf);
+        add(format!("{lp}.mlp.up_proj.weight"), &[f_dim, d], sc(d), 0.0, bf);
+        add(format!("{lp}.mlp.down_proj.weight"), &[d, f_dim], if i == 0 { 0.02 / (f_dim as f32).sqrt() } else { sc(f_dim) }, 0.0, bf);
+        add(format!("{lp}.layer_scalar"), &[1], 0.05, 1.0, f32_);
+        add(format!("{lp}.router.proj.weight"), &[e, d], 0.4, 0.0, f32_);
+        add(format!("{lp}.router.scale"), &[d], 0.1, 1.0, f32_);
+        add(format!("{lp}.router.per_expert_scale"), &[e], 0.1, 1.0, f32_);
+        add(format!("{lp}.experts.gate_up_proj"), &[e, 2 * i_moe, d], if i == 0 { 45.0 } else { sc(d) }, 0.0, bf);
+        add(format!("{lp}.experts.down_proj"), &[e, d, i_moe], if i == 0 { 0.01 / (i_moe as f32).sqrt() } else { sc(i_moe) }, 0.0, bf);
+    }
+    add(format!("{p}norm.weight"), &[d], 0.15, 1.0, bf);
+    add("lm_head.weight".into(), &[v, d], sc(d), 0.0, bf);
+    let tmp = TmpPath::dir("rustymetal_gemma4_st", "26b_accum4");
+    g4st::write_single(&tmp, &cfg, &ts);
+    assert!(ts.iter().map(|(_, a)| a.size() * a.dtype().size()).sum::<usize>() < 256 * 1024 * 1024);
+    let mbs: Vec<Batch> = [260usize, 258, 257, 259].iter().enumerate().map(|(k, &len)| {
+        let toks: Vec<u32> = (0..len).map(|j| ((j * 7 + k * 13 + 3) % v) as u32).collect();
+        Batch::single(&toks, &completion_mask(len - 32, len)).unwrap()
+    }).collect();
+    let lcfg = LoraConfig { r: 4, alpha: 8.0, seed: 41, target_modules: LoraConfig::parse_targets("attn").unwrap(), ..LoraConfig::default() };
+    let run = |dev: Device, ck: usize| -> (Vec<Vec<u32>>, u32, u32, Vec<Vec<u32>>) {
+        let mut m = LlamaModel::load(&tmp, dev).unwrap();
+        m.checkpoint_every = ck;
+        m.adapter = Some(LoraAdapter::new(&m, lcfg.clone()).unwrap());
+        let mut tr = LoraTrainer::new(&m, 1e-3, 0.0).unwrap();
+        for mb in &mbs { tr.accumulate(&m, mb).unwrap(); }
+        let (grads, loss, _) = tr.accumulated().unwrap();
+        let g_bits: Vec<Vec<u32>> = grads.iter().enumerate().map(|(i, g)| {
+            let vals = g.to_vec().unwrap();
+            assert!(vals.iter().all(|x| x.is_finite()), "{dev:?} ck={ck}: non-finite grad[{i}]");
+            vals.iter().map(|x| x.to_bits()).collect()
+        }).collect();
+        assert!(loss.to_vec().unwrap()[0].is_finite(), "{dev:?} ck={ck}: non-finite loss");
+        let st = tr.apply(&mut m).unwrap();
+        assert!(st.loss.is_finite() && st.grad_norm.is_finite() && st.grad_norm > 0.0, "{dev:?} ck={ck}: bad stats {st:?}");
+        (g_bits, st.loss.to_bits(), st.grad_norm.to_bits(), m.adapter.as_ref().unwrap().params().iter().map(arr_bits).collect())
+    };
+    let g_ck1 = run(Device::Gpu, 1);
+    assert_eq!(g_ck1, run(Device::Cpu, 1), "26B-shape BF16 routed-MoE ck=1 accum=4: GPU != CPU");
+    assert_eq!(g_ck1, run(Device::Gpu, 0), "26B-shape BF16 routed-MoE accum=4: ck=1 != ck=0");
+}

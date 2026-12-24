@@ -42,14 +42,16 @@ pub fn sigmoid_f32(x: f32) -> f32 {
 pub fn tanh_f32(x: f32) -> f32 {
     let x = canon(x);
     let a = unary(UnaryOp::Abs, x);
-    let z = canon(mul(x, x));
+    let small_cond = compare(CompareOp::Lt, a, TANH_SPLIT);
+    let x_small = if small_cond { x } else { 0.0 };
+    let z = canon(mul(x_small, x_small));
     let p = canon(add(canon(mul(TANH_P4, z)), TANH_P3));
     let p = canon(add(canon(mul(p, z)), TANH_P2));
     let p = canon(add(canon(mul(p, z)), TANH_P1));
     let p = canon(add(canon(mul(p, z)), TANH_P0));
     let zp = canon(mul(z, p));
-    let xzp = canon(mul(x, zp));
-    let poly = canon(add(x, xzp));
+    let xzp = canon(mul(x_small, zp));
+    let poly = canon(add(x_small, xzp));
 
     let neg2a = canon(mul(a, -2.0));
     let e = exp_f32(neg2a);
@@ -59,7 +61,7 @@ pub fn tanh_f32(x: f32) -> f32 {
     let neg_mag = unary(UnaryOp::Neg, mag);
     let rat = if compare(CompareOp::Lt, x, 0.0) { neg_mag } else { mag };
 
-    if compare(CompareOp::Lt, a, TANH_SPLIT) { poly } else { rat }
+    if small_cond { poly } else { rat }
 }
 
 /// `tanh_f32(x * (1 / cap)) * cap` in `f32` (`docs/FP_CONTRACT_INKLING2.md` §1).

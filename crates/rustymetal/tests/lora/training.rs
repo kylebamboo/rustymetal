@@ -60,3 +60,85 @@ fn fine_tuning_is_bit_identical_on_gpu_cpu_and_across_runs() {
         println!("{k:?}: loss {:.4} -> {:.4}, grad norm {:.4} -> {:.4} over {steps} steps; GPU == CPU == rerun", loss(&g, 0), loss(&g, steps - 2), n0, norm(&g, steps - 1));
     }
 }
+
+/// Fail-closed non-finite loss / `grad_norm` commit guard in `LoraTrainer::update`:
+/// bitwise (`to_bits()`) rollback of adapter weights, `modules_to_save` weights, AdamW `m`/`v` +
+/// `steps()`, and `dropout_step`; direct `apply()` preserves `pending()` while `step_accum()` clears it.
+#[test]
+fn lora_trainer_refuses_non_finite_loss_or_grad_norm_with_bitwise_rollback() {
+    let toks: Vec<u32> = [3, 11, 27, 42, 7, 19, 55, 12, 8].to_vec();
+    let mask = lora::completion_mask(3, toks.len());
+    let targets = mask.iter().skip(1).filter(|&&b| b).count();
+    let batch = lora::Batch::single(&toks, &mask).unwrap();
+    let snapshot = |m: &LlamaModel, tr: &LoraTrainer| {
+        let ad_bits: Vec<Vec<u32>> = m.adapter.as_ref().unwrap().params().iter().map(bits).collect();
+        let saved_bits = bits(&m.layers[0].input_norm.weight);
+        let (ms, vs) = tr.opt().moments();
+        let m_bits: Vec<Vec<u32>> = ms.iter().map(bits).collect();
+        let v_bits: Vec<Vec<u32>> = vs.iter().map(bits).collect();
+        (ad_bits, saved_bits, m_bits, v_bits, tr.opt().steps(), tr.dropout_step())
+    };
+    let assert_refusal = |res: rustymetal::Result<lora::StepStats>, label: &str| match res {
+        Err(Error::Internal(msg)) => assert!(
+            msg.starts_with("lora_train: non-finite loss or grad_norm (loss="),
+            "{label}: unexpected message: {msg}"
+        ),
+        other => panic!("{label}: expected Error::Internal, got {other:?}"),
+    };
+    for dev in [Device::Cpu, Device::Gpu] {
+        // 1) Non-finite loss + grad_norm after a valid step (non-zero AdamW moments & step=1).
+        let mut m = build(Kind::DenseF32, dev);
+        let lcfg = LoraConfig {
+            r: 4,
+            alpha: 8.0,
+            seed: 19,
+            modules_to_save: vec!["input_layernorm".into()],
+            ..LoraConfig::default()
+        };
+        m.adapter = Some(LoraAdapter::new(&m, lcfg).unwrap());
+        let mut tr = LoraTrainer::new(&m, 1e-2, 0.01).unwrap();
+        let st0 = tr.step(&mut m, &toks, &mask).unwrap();
+        assert!(st0.loss.is_finite() && st0.grad_norm.is_finite());
+        assert_eq!((tr.opt().steps(), tr.dropout_step()), (1, 1));
+        let before = snapshot(&m, &tr);
+
+        // Poison frozen final norm (untracked by adapter) so forward/backward goes non-finite.
+        let n_d = m.norm.weight.size();
+        m.norm.weight = Array::from_slice(&vec![f32::NAN; n_d], &[n_d], dev).unwrap();
+
+        assert_refusal(tr.step(&mut m, &toks, &mask), &format!("{dev:?} step"));
+        assert_eq!(snapshot(&m, &tr), before, "{dev:?}: step mutated state on non-finite");
+        assert_eq!(tr.pending(), (0, 0));
+
+        assert_refusal(tr.step_batch(&mut m, &batch), &format!("{dev:?} step_batch"));
+        assert_eq!(snapshot(&m, &tr), before, "{dev:?}: step_batch mutated state on non-finite");
+        assert_eq!(tr.pending(), (0, 0));
+
+        tr.accumulate(&m, &batch).unwrap();
+        assert_eq!(tr.pending(), (1, targets));
+        assert_refusal(tr.apply(&mut m), &format!("{dev:?} apply"));
+        assert_eq!(snapshot(&m, &tr), before, "{dev:?}: apply mutated state on non-finite");
+        assert_eq!(tr.pending(), (1, targets), "{dev:?}: direct apply must keep pending intact on Err");
+        tr.discard();
+        assert_eq!(tr.pending(), (0, 0));
+
+        assert_refusal(tr.step_accum(&mut m, &[batch.clone(), batch.clone()]), &format!("{dev:?} step_accum"));
+        assert_eq!(snapshot(&m, &tr), before, "{dev:?}: step_accum mutated state on non-finite");
+        assert_eq!(tr.pending(), (0, 0), "{dev:?}: step_accum must clear pending on Err");
+
+        // 2) Finite loss + non-finite grad_norm (+inf): B=0 keeps forward loss finite while huge scale overflows grad_norm.
+        let mut m2 = build(Kind::DenseF32, dev);
+        let big_cfg = LoraConfig { r: 2, alpha: 1e25, seed: 23, ..LoraConfig::default() };
+        m2.adapter = Some(LoraAdapter::new(&m2, big_cfg).unwrap());
+        let mut tr2 = LoraTrainer::new(&m2, 1e-2, 0.0).unwrap();
+        let before2 = snapshot(&m2, &tr2);
+        match tr2.step(&mut m2, &toks, &mask) {
+            Err(Error::Internal(msg)) => {
+                assert!(msg.starts_with("lora_train: non-finite loss or grad_norm (loss="), "{dev:?}: {msg}");
+                assert!(msg.contains("grad_norm=inf)") && !msg.contains("loss=NaN") && !msg.contains("loss=inf"), "{dev:?}: expected finite loss + inf grad_norm, got {msg}");
+            }
+            other => panic!("{dev:?}: expected Error::Internal for finite loss + inf grad_norm, got {other:?}"),
+        }
+        assert_eq!(snapshot(&m2, &tr2), before2, "{dev:?}: finite-loss/inf-grad_norm mutated state");
+    }
+}

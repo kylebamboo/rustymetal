@@ -601,24 +601,24 @@ impl LoraTrainer {
         let mut new_masters = opt.step(&t.masters, grads)?;
         let new_saved_masters = new_masters.split_off(t.n_lora);
         let new_lora = new_masters;
-        let new_model_ws: Vec<Array> = new_saved_masters
-            .iter()
-            .zip(&t.saved_dtypes)
+        let new_model_ws: Vec<Array> = new_saved_masters.iter().zip(&t.saved_dtypes)
             .map(|(m, &dt)| if dt == Dtype::F32 { Ok(m.clone()) } else { m.try_astype(dt)?.try_contiguous() })
             .collect::<Result<_>>()?;
         // Reverse (deepest-layer-first) root order: `eval::order::depth_first` pops `roots[0]`
         // first, so evaluating layer `L-1`'s update first lets each checkpoint replay be freed
         // before the next layer's replay is traced (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1).
-        let mut all: Vec<&Array> = new_lora
-            .iter()
-            .rev()
-            .chain(new_saved_masters.iter().rev())
-            .chain(new_model_ws.iter().rev())
-            .collect();
+        let mut all: Vec<&Array> = new_lora.iter().rev()
+            .chain(new_saved_masters.iter().rev()).chain(new_model_ws.iter().rev()).collect();
         all.extend([loss, &norm]);
         all.extend(opt.state());
         crate::eval(&all)?;
         let stats = StepStats { loss: scalar_value(loss)?, grad_norm: scalar_value(&norm)?, targets };
+        if !stats.loss.is_finite() || !stats.grad_norm.is_finite() {
+            return Err(Error::Internal(format!(
+                "lora_train: non-finite loss or grad_norm (loss={}, grad_norm={})",
+                stats.loss, stats.grad_norm
+            )));
+        }
         let mut ad = model.adapter.take().ok_or_else(|| Error::InvalidArgument("the model has no adapter to train".into()))?;
         let res = ad.apply_updated_params(new_lora, new_saved_masters, new_model_ws, model);
         model.adapter = Some(ad);

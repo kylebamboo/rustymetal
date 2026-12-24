@@ -582,8 +582,8 @@ fn gemma4_grad_checkpoint_zero_ulp_vs_uncheckpointed() {
 }
 
 /// The explicit `geglu` custom VJP is 0-ULP bit-identical to differentiating the defining graph
-/// on GPU and CPU, in F32 and BF16, including large `|x|` saturation
-/// (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §3).
+/// on GPU and CPU, in F32 and BF16, with finite saturated cotangents for unit and zero upstream
+/// cotangents (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §3).
 #[test]
 fn geglu_custom_vjp_zero_ulp_vs_defining_graph() {
     fn defining(gate: &Array, up: &Array) -> rustymetal::Result<Array> {
@@ -591,34 +591,131 @@ fn geglu_custom_vjp_zero_ulp_vs_defining_graph() {
         let g = gelu_tanh_f32(&gate.try_astype(Dtype::F32)?)?;
         g.try_binary(&up.try_astype(Dtype::F32)?, BinaryOp::Mul)?.try_astype(dt)
     }
+    let sub = f32::from_bits(1);
     let mut gv = vec![
-        0.0_f32, -0.0, 1e-20, -1e-20, 0.25, -0.25, 1.0, -1.0, 3.5, -4.5, 20.0, -20.0, 88.0, -88.0,
-        100.0, -100.0, 1000.0, -1000.0,
+        0.0_f32, -0.0, sub, -sub, 1e-20, -1e-20, 0.25, -0.25, 1.0, -1.0, 3.5, -4.5, 20.0, -20.0,
+        69.0, 70.0, -72.0, 88.0, -88.0, 384.0, -384.0, 1000.0, -1000.0,
     ];
+    let n_pin = gv.len();
     gv.extend(synth_vals(256, 17, 8.0));
     let mut uv = synth_vals(gv.len(), 29, 5.0);
-    uv[16] = -3.0;
-    uv[17] = 1000.0;
+    for (idx, val) in [(14, 1.5), (15, 2.0), (16, -1.5), (21, -3.0), (22, 4.0)] {
+        uv[idx] = val;
+    }
+    let (pos_sat, neg_sat) = ([14usize, 15, 17, 19, 21], [16usize, 18, 20, 22]);
+    let b = |a: &Array| bits(&a.to_vec().unwrap());
+    let assert_finite = |a: &Array, label: &str| {
+        let v = a.to_vec().unwrap();
+        assert!(v.iter().all(|x| x.is_finite()), "{label}: non-finite entry in {v:?}");
+        v
+    };
     for dt in [Dtype::F32, Dtype::BF16] {
-        for dev in [Device::Gpu, Device::Cpu] {
-            let gate = Array::from_slice(&gv, &[gv.len()], dev).unwrap().try_astype(dt).unwrap();
-            let up = Array::from_slice(&uv, &[gv.len()], dev).unwrap().try_astype(dt).unwrap();
-            let ones = Array::from_slice(&vec![1.0_f32; gv.len()], &[gv.len()], dev).unwrap().try_astype(dt).unwrap();
-            let (o1, g1) = vjp(|p| Ok(vec![geglu(&p[0], &p[1])?]), &[gate.clone(), up.clone()], std::slice::from_ref(&ones)).unwrap();
-            let (o2, g2) = vjp(|p| Ok(vec![defining(&p[0], &p[1])?]), &[gate.clone(), up.clone()], std::slice::from_ref(&ones)).unwrap();
-            let b = |a: &Array| bits(&a.to_vec().unwrap());
-            assert_eq!(b(&o1[0]), b(&o2[0]), "{dt:?} {dev:?}: geglu value != defining graph");
-            for (i, (x, y)) in g1.iter().zip(&g2).enumerate() {
-                assert_eq!(b(x), b(y), "{dt:?} {dev:?}: grad[{i}] geglu_vjp != defining graph");
-            }
-            if dev == Device::Cpu {
-                let (_, g0) = vjp(|p| Ok(vec![geglu(&p[0], &p[1])?]), &[gate, up], std::slice::from_ref(&ones)).unwrap();
-                for (i, (x, y)) in g1.iter().zip(&g0).enumerate() {
-                    assert_eq!(b(x), b(y), "{dt:?}: grad[{i}] GPU != CPU");
+        for cot in [1.0_f32, 0.0] {
+            let mut per_dev: Vec<(Vec<u32>, Vec<Vec<u32>>)> = Vec::new();
+            for dev in [Device::Gpu, Device::Cpu] {
+                let gate = Array::from_slice(&gv, &[gv.len()], dev).unwrap().try_astype(dt).unwrap();
+                let up = Array::from_slice(&uv, &[gv.len()], dev).unwrap().try_astype(dt).unwrap();
+                let g_in = Array::from_slice(&vec![cot; gv.len()], &[gv.len()], dev).unwrap().try_astype(dt).unwrap();
+                let (o1, g1) = vjp(|p| Ok(vec![geglu(&p[0], &p[1])?]), &[gate.clone(), up.clone()], std::slice::from_ref(&g_in)).unwrap();
+                let (o2, g2) = vjp(|p| Ok(vec![defining(&p[0], &p[1])?]), &[gate.clone(), up.clone()], std::slice::from_ref(&g_in)).unwrap();
+                assert_finite(&o1[0], &format!("{dt:?} {dev:?} cot={cot} out"));
+                let dg = assert_finite(&g1[0], &format!("{dt:?} {dev:?} cot={cot} dgate"));
+                let du = assert_finite(&g1[1], &format!("{dt:?} {dev:?} cot={cot} dup"));
+                let (gv_dt, uv_dt) = (gate.to_vec().unwrap(), up.to_vec().unwrap());
+                if cot == 1.0 {
+                    for &i in &pos_sat {
+                        assert_eq!((dg[i].to_bits(), du[i].to_bits()), (uv_dt[i].to_bits(), gv_dt[i].to_bits()), "{dt:?} {dev:?}: pos-sat[{i}]");
+                    }
+                    for &i in &neg_sat {
+                        assert_eq!((dg[i], du[i]), (0.0, 0.0), "{dt:?} {dev:?}: neg-sat[{i}]");
+                    }
+                } else {
+                    for i in 0..n_pin {
+                        assert_eq!((dg[i], du[i]), (0.0, 0.0), "{dt:?} {dev:?}: zero-cot[{i}]");
+                    }
                 }
+                assert_eq!(b(&o1[0]), b(&o2[0]), "{dt:?} {dev:?} cot={cot}: geglu value != defining graph");
+                for (i, (x, y)) in g1.iter().zip(&g2).enumerate() {
+                    assert_eq!(b(x), b(y), "{dt:?} {dev:?} cot={cot}: grad[{i}] geglu_vjp != defining graph");
+                }
+                per_dev.push((b(&o1[0]), g1.iter().map(b).collect()));
             }
+            assert_eq!(per_dev[0], per_dev[1], "{dt:?} cot={cot}: geglu GPU != CPU");
         }
     }
+}
+
+/// Owned `tanh_f32` and `gelu_tanh_f32` VJP under selector-guarded polynomial (`docs/FP_CONTRACT_INKLING2.md` §1):
+/// 0-ULP forward vs `reference::inkling2::tanh_f32`, finite backward across saturation + `±Inf`,
+/// 0-ULP GPU == CPU (including signed zeros, subnormals, `±Inf`, `NaN`), plus unguarded-polynomial witness.
+#[test]
+fn tanh_and_gelu_vjp_guarded_poly_saturation_and_specials() {
+    use rustymetal::CompareOp;
+    use rustymetal::inkling2::tanh_f32;
+    let sub = f32::from_bits(1);
+    let tanh_xs = [
+        0.0_f32, -0.0, sub, -sub, f32::MIN_POSITIVE / 2.0, -f32::MIN_POSITIVE / 2.0,
+        0.625_f32.next_down(), -0.625_f32.next_down(), 0.625, -0.625, 0.625_f32.next_up(), -0.625_f32.next_up(),
+        69.0, 70.0, -72.0, 88.0, -88.0, 384.0, -384.0, 1000.0, -1000.0, 12293.202, -12293.202,
+        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let ref_bits: Vec<u32> = tanh_xs.iter().map(|&x| reference::inkling2::tanh_f32(x).to_bits()).collect();
+    for cot in [1.0_f32, 0.0] {
+        let mut dev_out = Vec::new();
+        for dev in [Device::Gpu, Device::Cpu] {
+            let x = Array::from_slice(&tanh_xs, &[tanh_xs.len()], dev).unwrap();
+            let g = Array::from_slice(&vec![cot; tanh_xs.len()], &[tanh_xs.len()], dev).unwrap();
+            let (y, dx) = vjp(|p| Ok(vec![tanh_f32(&p[0])?]), std::slice::from_ref(&x), std::slice::from_ref(&g)).unwrap();
+            let (yb, d) = (bits(&y[0].to_vec().unwrap()), dx[0].to_vec().unwrap());
+            assert_eq!(yb, ref_bits, "{dev:?} cot={cot}: tanh_f32 forward != reference");
+            for (i, &xv) in tanh_xs.iter().enumerate() {
+                if xv.is_nan() { assert!(d[i].is_nan()); } else {
+                    assert!(d[i].is_finite(), "{dev:?} cot={cot}: tanh VJP({xv}) non-finite: {}", d[i]);
+                    if xv.is_infinite() || cot == 0.0 { assert_eq!(d[i], 0.0); }
+                }
+            }
+            dev_out.push((yb, bits(&d)));
+        }
+        assert_eq!(dev_out[0], dev_out[1], "cot={cot}: tanh_f32 GPU != CPU");
+    }
+    let gelu_xs = [
+        0.0_f32, -0.0, sub, -sub, 69.0, 70.0, -72.0, 88.0, -88.0, 384.0, -384.0, 1000.0, -1000.0,
+        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    for cot in [1.0_f32, 0.0] {
+        let mut dev_out = Vec::new();
+        for dev in [Device::Gpu, Device::Cpu] {
+            let x = Array::from_slice(&gelu_xs, &[gelu_xs.len()], dev).unwrap();
+            let g = Array::from_slice(&vec![cot; gelu_xs.len()], &[gelu_xs.len()], dev).unwrap();
+            let (y, dx) = vjp(|p| Ok(vec![gelu_tanh_f32(&p[0])?]), std::slice::from_ref(&x), std::slice::from_ref(&g)).unwrap();
+            let d = dx[0].to_vec().unwrap();
+            for (i, &xv) in gelu_xs.iter().enumerate() {
+                if xv.is_finite() {
+                    assert!(d[i].is_finite(), "{dev:?} cot={cot}: gelu_tanh VJP({xv}) non-finite: {}", d[i]);
+                    if cot == 0.0 || xv <= -72.0 { assert_eq!(d[i], 0.0); } else if xv >= 69.0 { assert_eq!(d[i], 1.0); }
+                }
+            }
+            dev_out.push((bits(&y[0].to_vec().unwrap()), bits(&d)));
+        }
+        assert_eq!(dev_out[0], dev_out[1], "cot={cot}: gelu_tanh_f32 GPU != CPU");
+    }
+    // Regression witness: pre-fix unguarded polynomial produces NaN at arg=12293.202 (gate=70).
+    let unguarded = |x: &Array| -> rustymetal::Result<Array> {
+        let s = |v: f32| Array::scalar(v, x.device());
+        let (a, z) = (x.try_abs()?, x.try_binary(x, BinaryOp::Mul)?);
+        let mut p = z.try_binary(&s(-5.704_988_7e-3)?, BinaryOp::Mul)?.try_binary(&s(2.063_909e-2)?, BinaryOp::Add)?;
+        for &c in &[-5.373_971_6e-2_f32, 1.333_144_2e-1, -3.333_328e-1] {
+            p = p.try_binary(&z, BinaryOp::Mul)?.try_binary(&s(c)?, BinaryOp::Add)?;
+        }
+        let poly = x.try_binary(&x.try_binary(&z.try_binary(&p, BinaryOp::Mul)?, BinaryOp::Mul)?, BinaryOp::Add)?;
+        let e = a.try_binary(&s(-2.0)?, BinaryOp::Mul)?.try_exp()?;
+        let mag = s(1.0)?.try_binary(&e, BinaryOp::Sub)?.try_binary(&s(1.0)?.try_binary(&e, BinaryOp::Add)?, BinaryOp::Div)?;
+        let rat = Array::try_where(&x.try_compare(&s(0.0)?, CompareOp::Lt)?, &mag.try_neg()?, &mag)?;
+        Array::try_where(&a.try_compare(&s(0.625)?, CompareOp::Lt)?, &poly, &rat)
+    };
+    let (probe, one) = (Array::from_slice(&[12293.202_f32], &[1], Device::Cpu).unwrap(), Array::from_slice(&[1.0_f32], &[1], Device::Cpu).unwrap());
+    let (_, bad_dx) = vjp(|p| Ok(vec![unguarded(&p[0])?]), std::slice::from_ref(&probe), std::slice::from_ref(&one)).unwrap();
+    assert!(bad_dx[0].to_vec().unwrap()[0].is_nan(), "unguarded polynomial witness must reproduce NaN at arg=12293.202");
 }
 
 /// Checkpointing's degraded branches (`docs/FP_CONTRACT_GRAD_CHECKPOINT.md` §1): a `checkpoint_every`

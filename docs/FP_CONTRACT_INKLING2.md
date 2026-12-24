@@ -28,19 +28,24 @@ Metal math-library `tanh` is forbidden under the T2 contract ([FP_CONTRACT.md](F
 `tanh_f32(x)` is defined as a two-branch `f32` graph composition over `reference::ops` and `UnaryOp::Exp`
 (`reference::math::exp_f32`), with every intermediate rounded in `f32` (no FMA contraction):
 
-- Let `a = abs(x)` (sign-bit clear).
-- **Small-magnitude minimax polynomial (`a < 0.625`, `CompareOp::Lt` on bit-flushed operands):**
-  - `z = x * x`
+- Let `a = abs(x)` (sign-bit clear) and `small_cond = (a < 0.625_f32)` (`CompareOp::Lt` on bit-flushed operands).
+- **Small-magnitude minimax polynomial (`small_cond`, fed selector-guarded `x_small`):**
+  - `x_small = select(small_cond, x, +0.0_f32)` (guards the inactive polynomial branch so large `|x|`
+    and `+-inf` never overflow `z * p` to `-inf` and poison reverse-mode `Mul` VJP with `0 * (-inf) = NaN`;
+    every op order and rounding on the active `|x| < 0.625` branch is unchanged).
+  - `z = x_small * x_small`
   - `P0 = -3.333328e-1_f32`, `P1 = 1.3331442e-1_f32`, `P2 = -5.3739716e-2_f32`,
     `P3 = 2.063909e-2_f32`, `P4 = -5.7049887e-3_f32`
   - `p = ((((P4 * z + P3) * z + P2) * z + P1) * z + P0)`
-  - `poly = x + (x * (z * p))`
+  - `poly = x_small + (x_small * (z * p))`
   (Maps `+-0.0 -> +0.0` under IEEE RNE and avoids `1 - exp(-2|x|)` cancellation near `0`.)
-- **Large-magnitude overflow-free exponential ratio (`!(a < 0.625)`, including `+-inf` and `NaN`):**
+- **Large-magnitude overflow-free exponential ratio (`!small_cond`, including `+-inf` and `NaN`):**
   - `e = exp_f32(a * -2.0_f32)` (`0.0` at `+inf`, canonical `NaN` at `NaN`)
   - `mag = (1.0_f32 - e) / (1.0_f32 + e)`
   - `rat = select(x < 0.0_f32, neg(mag), mag)`
-- `tanh_f32(x) = select(a < 0.625_f32, poly, rat)` (`<= 1 ULP` from exact `tanh` across `f32`, `0 ULP` `GPU == CPU`).
+- `tanh_f32(x) = select(small_cond, poly, rat)` (`<= 1 ULP` from exact `tanh` across `f32`, `0 ULP` `GPU == CPU`,
+  0-ULP forward identity with the unguarded polynomial and finite reverse-mode cotangents across all finite `f32`
+  inputs and `+-inf`).
 
 ### Soft-capping and `SiTU` expert activation
 For positive finite `cap`, `beta = activation.situ_beta`, and `lb = activation.situ_linear_beta`:

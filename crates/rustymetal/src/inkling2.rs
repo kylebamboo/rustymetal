@@ -299,12 +299,14 @@ pub fn tanh_f32(x: &Array) -> Result<Array> {
     let dev = x.device();
     let s = |v: f32| Array::scalar(v, dev);
     let a = x.try_abs()?;
-    let z = x.try_binary(x, BinaryOp::Mul)?;
+    let small_cond = a.try_compare(&s(TANH_SPLIT)?, CompareOp::Lt)?;
+    let x_small = Array::try_where(&small_cond, x, &s(0.0)?)?;
+    let z = x_small.try_binary(&x_small, BinaryOp::Mul)?;
     let mut p = z.try_binary(&s(TANH_P4)?, BinaryOp::Mul)?.try_binary(&s(TANH_P3)?, BinaryOp::Add)?;
     for &c in &[TANH_P2, TANH_P1, TANH_P0] {
         p = p.try_binary(&z, BinaryOp::Mul)?.try_binary(&s(c)?, BinaryOp::Add)?;
     }
-    let poly = x.try_binary(&x.try_binary(&z.try_binary(&p, BinaryOp::Mul)?, BinaryOp::Mul)?, BinaryOp::Add)?;
+    let poly = x_small.try_binary(&x_small.try_binary(&z.try_binary(&p, BinaryOp::Mul)?, BinaryOp::Mul)?, BinaryOp::Add)?;
 
     let one = s(1.0)?;
     let e = a.try_binary(&s(-2.0)?, BinaryOp::Mul)?.try_exp()?;
@@ -312,7 +314,6 @@ pub fn tanh_f32(x: &Array) -> Result<Array> {
     let neg_cond = x.try_compare(&s(0.0)?, CompareOp::Lt)?;
     let rat = Array::try_where(&neg_cond, &mag.try_neg()?, &mag)?;
 
-    let small_cond = a.try_compare(&s(TANH_SPLIT)?, CompareOp::Lt)?;
     Array::try_where(&small_cond, &poly, &rat)
 }
 
