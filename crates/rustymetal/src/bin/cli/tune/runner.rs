@@ -38,7 +38,62 @@ Summarize the loop invariant and termination bound in two concise sentences:\n";
 
 const QUALITY_STEPS: usize = 32;
 const PASSKEY_MAX_TOKENS: usize = 24;
-const PASSKEY_NOTES: usize = 24;
+const PASSKEY_NOTES: usize = 18;
+
+/// Target prompt lengths for the fixed 3-regime multi-length panel:
+/// - `short` (12 tok): exercises `t1_gemm_min_m ∈ {5, 8, 12, 16}`
+/// - `medium` (40 tok): exercises `t1_gemm_mm64_min_m` & `t1_gguf_act_mm64_min_rows ∈ {24, 32, 48, 64}`
+/// - `long` (1280 tok, clamped to `ctx_len - decode_steps - 8`): exercises `prefill_chunk ∈ {64..1024}`
+///   and `flash_decode_splitk_target_tgs ∈ {128, 256, 512}` at `vis_est >= 1024`.
+pub const PANEL_SHORT_TOKS: usize = 12;
+pub const PANEL_MEDIUM_TOKS: usize = 40;
+pub const PANEL_LONG_TOKS: usize = 1280;
+
+/// Fixed 3-regime code/prose token panel with matched lengths and per-triplet cold nonce prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiLengthPanel {
+    pub short: Vec<u32>,
+    pub medium: Vec<u32>,
+    pub long: Vec<u32>,
+}
+
+/// Build a deterministic 3-regime panel `(short=12, medium=40, long=min(1280, ctx-steps-8))`
+/// prefixed with `nonce_tokens` (capped so the nonce never crowds out the regime length).
+pub fn build_multi_length_panel(
+    base_tokens: &[u32],
+    nonce_tokens: &[u32],
+    ctx_len: usize,
+    decode_steps: usize,
+    vocab_size: usize,
+) -> MultiLengthPanel {
+    let v_mod = vocab_size.max(2) as u32;
+    let fallback_tok = |i: usize| -> u32 {
+        (1 + ((i as u32).wrapping_mul(7919) % (v_mod - 1).max(1))) % v_mod
+    };
+    let make_len = |target: usize| -> Vec<u32> {
+        let target = target.max(4);
+        let nonce_take = nonce_tokens.len().min(target / 3);
+        let mut out = Vec::with_capacity(target);
+        out.extend_from_slice(&nonce_tokens[..nonce_take]);
+        let mut idx = 0usize;
+        while out.len() < target {
+            if !base_tokens.is_empty() {
+                out.push(base_tokens[idx % base_tokens.len()]);
+            } else {
+                out.push(fallback_tok(idx));
+            }
+            idx += 1;
+        }
+        out
+    };
+    let max_long = ctx_len.saturating_sub(decode_steps.saturating_add(8)).max(PANEL_MEDIUM_TOKS);
+    let long_target = PANEL_LONG_TOKS.min(max_long);
+    MultiLengthPanel {
+        short: make_len(PANEL_SHORT_TOKS.min(max_long)),
+        medium: make_len(PANEL_MEDIUM_TOKS.min(max_long)),
+        long: make_len(long_target),
+    }
+}
 
 /// Header-only roofline seed computed before loading model weights.
 pub struct RooflineSeed {
@@ -133,12 +188,20 @@ impl LiveModelEvaluator {
         Ok(Self {
             model,
             tok,
-            ctx_len: ctx_len.max(256),
+            ctx_len: ctx_len.max(512),
             decode_steps: decode_steps.max(8),
             metric_profile,
             panel_tokens,
             watchdog_limits,
         })
+    }
+
+    /// True when the loaded architecture requires single-slot serving (e.g., Gemma 4 PLE/shared-KV).
+    pub fn requires_single_slot(&self) -> bool {
+        self.model
+            .gemma4
+            .as_ref()
+            .is_some_and(|g| g.config.has_ple_or_kv_sharing())
     }
 
     fn kv_config_for(&self, cfg: &TuneConfig) -> KvCacheConfig {
@@ -159,43 +222,71 @@ impl LiveModelEvaluator {
         )
     }
 
-    fn nonce_prompt(&self, nonce_id: u64) -> Vec<u32> {
+    fn nonce_panel(&self, nonce_id: u64) -> MultiLengthPanel {
         let nonce_txt = format!("[tune-nonce-{nonce_id:08x}]\n");
-        let mut toks = self.tok.encode(&nonce_txt, false).unwrap_or_default();
-        if toks.is_empty() {
+        let mut nonce_toks = self.tok.encode(&nonce_txt, false).unwrap_or_default();
+        if nonce_toks.is_empty() {
             let v_mod = self.model.config.vocab_size.max(2) as u32;
-            toks.push(((nonce_id as u32).wrapping_mul(2654435761) % (v_mod - 1).max(1)) + 1);
+            nonce_toks.push(((nonce_id as u32).wrapping_mul(2654435761) % (v_mod - 1).max(1)) + 1);
         }
-        toks.extend_from_slice(&self.panel_tokens);
-        let max_prompt = self.ctx_len.saturating_sub(self.decode_steps + 8).max(8);
-        if toks.len() > max_prompt {
-            toks.truncate(max_prompt);
-        }
-        toks
+        build_multi_length_panel(
+            &self.panel_tokens,
+            &nonce_toks,
+            self.ctx_len,
+            self.decode_steps,
+            self.model.config.vocab_size,
+        )
     }
 
-    fn run_arm(&self, cfg: &TuneConfig, prompt: &[u32]) -> Result<ArmMetrics, String> {
+    fn run_arm(&self, cfg: &TuneConfig, panel: &MultiLengthPanel) -> Result<ArmMetrics, String> {
         set_active_t1_thresholds(cfg.t1).map_err(|e| format!("tune: invalid T1 thresholds: {e}"))?;
         rustymetal::alloc::clear_cache();
         let kv_cfg = self.kv_config_for(cfg);
-        let mut cache = self
-            .model
-            .new_cache_with(kv_cfg)
-            .map_err(|e| format!("tune: cache init failed: {e}"))?;
+        let eff_slots = if self.requires_single_slot() { 1 } else { cfg.serve.slots.max(1) };
 
+        // Allocate all `eff_slots` KV caches upfront so multi-slot residency is genuinely exercised
+        // under the 1-second wired / phys_footprint / Metal allocation watchdog.
+        let mut caches = Vec::with_capacity(eff_slots);
+        for _ in 0..eff_slots {
+            caches.push(
+                self.model
+                    .new_cache_with(kv_cfg)
+                    .map_err(|e| format!("tune: cache init failed: {e}"))?,
+            );
+        }
+
+        let mut pp_toks = 0usize;
         let t_pp = Instant::now();
-        let mut cur = step_argmax(&self.model, prompt, &mut cache)?;
+        // Short (~12 tok) + medium (~40 tok) prefills exercise t1_gemm_min_m & mm64 thresholds.
+        for prompt in [&panel.short, &panel.medium] {
+            let mut probe_cache = self
+                .model
+                .new_cache_with(kv_cfg)
+                .map_err(|e| format!("tune: panel cache init failed: {e}"))?;
+            let _ = step_argmax(&self.model, prompt, &mut probe_cache)?;
+            pp_toks += prompt.len();
+        }
+        // Long (~1280 tok) prefill across all active slots exercises prefill_chunk & populates
+        // vis_est >= 1024 KV for FlashDecode Split-K.
+        let mut curs = Vec::with_capacity(eff_slots);
+        for cache in &mut caches {
+            let tok = step_argmax(&self.model, &panel.long, cache)?;
+            curs.push(tok);
+            pp_toks += panel.long.len();
+        }
         let pp_sec = t_pp.elapsed().as_secs_f64().max(1e-9);
-        let prefill_tps = prompt.len() as f64 / pp_sec;
+        let prefill_tps = pp_toks as f64 / pp_sec;
 
         let t_dec = Instant::now();
         for _ in 0..self.decode_steps {
-            cur = step_argmax(&self.model, &[cur], &mut cache)?;
+            for (slot_idx, cache) in caches.iter_mut().enumerate() {
+                curs[slot_idx] = step_argmax(&self.model, &[curs[slot_idx]], cache)?;
+            }
         }
         let dec_sec = t_dec.elapsed().as_secs_f64().max(1e-9);
-        let decode_tps = self.decode_steps as f64 / dec_sec;
+        let decode_tps = (self.decode_steps * eff_slots) as f64 / dec_sec;
 
-        drop(cache);
+        drop(caches);
         rustymetal::alloc::clear_cache();
 
         let (primary, secondary) = match self.metric_profile.as_str() {
@@ -263,6 +354,15 @@ impl LiveModelEvaluator {
 }
 
 impl LeverEvaluator for LiveModelEvaluator {
+    fn check_lever_wired(&self, lever: &str) -> Result<(), String> {
+        match lever {
+            "spec_k" | "pruned_draft_head" => Err(format!(
+                "live tune evaluator does not execute speculative/MTP {lever} arms"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn eval_aba(
         &mut self,
         baseline: &TuneConfig,
@@ -274,12 +374,12 @@ impl LeverEvaluator for LiveModelEvaluator {
         let run_res = (|| -> Result<Vec<TripletSample>, String> {
             let mut triplets = Vec::with_capacity(n_triplets);
             for i in 0..n_triplets {
-                let prompt = self.nonce_prompt(nonce_base.wrapping_add(i as u64));
+                let panel = self.nonce_panel(nonce_base.wrapping_add(i as u64));
                 let env_start = EnvSnapshot::capture();
-                let a1 = self.run_arm(baseline, &prompt)?;
+                let a1 = self.run_arm(baseline, &panel)?;
                 let env_mid = EnvSnapshot::capture();
-                let b = self.run_arm(candidate, &prompt)?;
-                let a2 = self.run_arm(baseline, &prompt)?;
+                let b = self.run_arm(candidate, &panel)?;
+                let a2 = self.run_arm(baseline, &panel)?;
                 let env_end = EnvSnapshot::capture();
                 triplets.push(TripletSample { a1, b, a2, env_start, env_mid, env_end });
                 if watchdog.current_violation().is_some() {
@@ -303,12 +403,12 @@ impl LeverEvaluator for LiveModelEvaluator {
         let run_res = (|| -> Result<Vec<TripletSample>, String> {
             let mut held_out = Vec::with_capacity(n_held_out);
             for i in 0..n_held_out {
-                let prompt = self.nonce_prompt(nonce_base.wrapping_add(10_000 + i as u64));
+                let panel = self.nonce_panel(nonce_base.wrapping_add(10_000 + i as u64));
                 let env_start = EnvSnapshot::capture();
-                let a1 = self.run_arm(baseline, &prompt)?;
+                let a1 = self.run_arm(baseline, &panel)?;
                 let env_mid = EnvSnapshot::capture();
-                let b = self.run_arm(candidate, &prompt)?;
-                let a2 = self.run_arm(baseline, &prompt)?;
+                let b = self.run_arm(candidate, &panel)?;
+                let a2 = self.run_arm(baseline, &panel)?;
                 let env_end = EnvSnapshot::capture();
                 held_out.push(TripletSample { a1, b, a2, env_start, env_mid, env_end });
                 if watchdog.current_violation().is_some() {
@@ -329,7 +429,7 @@ impl LeverEvaluator for LiveModelEvaluator {
     ) -> Result<Option<(&'static str, String)>, String> {
         let watchdog = MemoryWatchdog::start_live(self.watchdog_limits);
         let gate_res = (|| -> Result<Option<(&'static str, String)>, String> {
-            let q_prompt = self.nonce_prompt(nonce_base.wrapping_add(20_000));
+            let q_prompt = self.nonce_panel(nonce_base.wrapping_add(20_000)).medium;
             let base_toks = self.run_greedy_rollout(baseline, &q_prompt, QUALITY_STEPS)?;
             let cand_toks = self.run_greedy_rollout(candidate, &q_prompt, QUALITY_STEPS)?;
             if let Err(detail) = check_shingle_loop(&cand_toks) {

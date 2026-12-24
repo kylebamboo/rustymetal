@@ -209,17 +209,6 @@ pub fn closed_lever_candidates(
             });
         }
     }
-    for &v in &PROFILE_CANDIDATES {
-        if v != current.serve.profile {
-            let mut next = current.clone();
-            next.serve.profile = v.into();
-            out.push(LeverCandidate {
-                lever: "profile",
-                value_label: v.into(),
-                config: next,
-            });
-        }
-    }
     if bounds.has_mtp && bounds.has_rmvf_table && current.serve.spec_k > 0 {
         for &v in &PRUNED_DRAFT_HEAD_CANDIDATES {
             if v != current.serve.pruned_draft_head {
@@ -239,6 +228,11 @@ pub fn closed_lever_candidates(
 /// Trait abstracting staged live GPU evaluation (`A-B-A` -> held-out -> quality/watchdog gates)
 /// so losing candidates stop after `A-B-A` and unit tests remain 100% deterministic.
 pub trait LeverEvaluator {
+    /// Fail closed before running arms if a candidate lever is not wired in this evaluator.
+    fn check_lever_wired(&self, _lever: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     fn eval_aba(
         &mut self,
         baseline: &TuneConfig,
@@ -294,7 +288,7 @@ pub fn run_hill_climb<E: LeverEvaluator>(
     let mut rejected_messages = Vec::new();
     let mut evaluated_count = 0usize;
 
-    let lever_order: [&str; 10] = [
+    let lever_order: [&str; 9] = [
         "t1_gemm_min_m",
         "t1_gemm_mm64_min_m",
         "t1_gguf_act_mm64_min_rows",
@@ -303,7 +297,6 @@ pub fn run_hill_climb<E: LeverEvaluator>(
         "kv_quant",
         "slots",
         "prefill_chunk",
-        "profile",
         "pruned_draft_head",
     ];
 
@@ -352,6 +345,19 @@ pub fn run_hill_climb<E: LeverEvaluator>(
 
             if let Err(e) = cand.config.t1.validate() {
                 reject("bounds", e.to_string(), None, None, None, None, EnvSnapshot::capture(), 0)?;
+                continue;
+            }
+            if let Err(detail) = evaluator.check_lever_wired(cand.lever) {
+                reject(
+                    "unwired_live_harness",
+                    detail,
+                    None,
+                    None,
+                    None,
+                    None,
+                    EnvSnapshot::capture(),
+                    0,
+                )?;
                 continue;
             }
 
@@ -542,8 +548,8 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
                 cfg.ctx_len = next_val(inline)?
                     .parse()
                     .ok()
-                    .filter(|&n| n >= 256)
-                    .ok_or_else(|| "tune: --ctx must be >= 256".to_string())?;
+                    .filter(|&n| n >= 512)
+                    .ok_or_else(|| "tune: --ctx must be >= 512".to_string())?;
             }
             "--steps" => {
                 cfg.steps = next_val(inline)?
@@ -635,7 +641,7 @@ pub fn run_cli(args: Vec<String>) {
     let mut init_serve = serve_knobs_from_roofline(seed.solved.as_ref(), seed.has_rmvf_table);
     init_serve.profile = cfg.profile.clone();
     let initial = TuneConfig { t1: T1Thresholds::DEFAULT, serve: init_serve };
-    let bounds = ModelKnobBounds {
+    let mut bounds = ModelKnobBounds {
         has_mtp: seed.inventory.has_mtp,
         has_rmvf_table: seed.has_rmvf_table,
         is_mla: seed.inventory.is_mla,
@@ -681,6 +687,11 @@ pub fn run_cli(args: Vec<String>) {
         eprintln!("{e}");
         std::process::exit(1);
     });
+    let mut initial = initial;
+    if evaluator.requires_single_slot() {
+        bounds.max_slots = 1;
+        initial.serve.slots = 1;
+    }
     let boot_cfg = AbaBootstrapConfig {
         min_triplets: cfg.triplets,
         seed: cfg.seed,
