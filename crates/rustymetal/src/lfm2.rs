@@ -108,6 +108,19 @@ impl ShortConv {
         Ok((out, LinearState { conv: next, s: st.s.clone() }))
     }
 
+    /// Cacheless Exact-tier activation `[B, T, D]` immediately before `out_proj` (zero state).
+    pub(crate) fn out_input_exact(&self, h: &Array) -> Result<Array> {
+        let (b, t, d, k) = (h.shape()[0], h.shape()[1], self.dim(), self.kernel());
+        let st = self.zero_state(b, h.device())?;
+        let proj = self.in_proj.forward_with(h, crate::MatmulImpl::Exact)?.try_astype(Dtype::F32)?;
+        let part = |i: usize| proj.try_slice(-1, i * d, (i + 1) * d);
+        let bx = part(0)?.try_binary(&part(2)?, BinaryOp::Mul)?;
+        let xp = Array::try_concatenate(&[&st.conv, &bx], 1)?;
+        let rows = (0..k).map(|j| xp.try_slice(1, j, j + t)).collect::<Result<Vec<_>>>()?;
+        let y = part(1)?.try_binary(&conv_of_rows(&rows, &self.taps, Dtype::F32)?, BinaryOp::Mul)?;
+        y.try_astype(h.dtype())
+    }
+
     /// Every array of the layer (resident-weight accounting).
     pub fn arrays(&self) -> Vec<Array> {
         let mut v = vec![self.conv_w.clone()];

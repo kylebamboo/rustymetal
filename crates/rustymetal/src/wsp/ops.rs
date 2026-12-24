@@ -535,33 +535,7 @@ pub(crate) fn resolve_expert_target(
     expert: usize,
 ) -> Result<(&Array, usize, usize, usize, TargetKey, PullbackKind)> {
     let (ex, key, pb) = match target {
-        ExpertTarget::MoeDown => {
-            if let Some(ink) = &model.inkling2 {
-                let il = ink.layers.get(layer).ok_or_else(|| {
-                    Error::InvalidArgument(format!(
-                        "layer {layer} out of range for model with {} layers",
-                        ink.layers.len()
-                    ))
-                })?;
-                if !matches!(&il.moe.down, Experts::Dense { .. }) {
-                    return Err(Error::Unsupported(format!(
-                        "inkling2 wsp probe: --target moe requires dense float ffn_down_exps (layer {layer} is quantized or offloaded)"
-                    )));
-                }
-                (&il.moe.down, TargetKey::MoeDown(layer, expert), PullbackKind::StandardMoeDown)
-            } else {
-                let ffn = super::detach::wsp_layer_ffn(model, layer).ok_or_else(|| {
-                    Error::InvalidArgument(format!(
-                        "layer {layer} out of range for model with {} layers",
-                        super::detach::wsp_num_layers(model)
-                    ))
-                })?;
-                let FeedForward::Moe(moe) = ffn else {
-                    return Err(Error::InvalidArgument(format!("layer {layer} is not FeedForward::Moe")));
-                };
-                (&moe.down, TargetKey::MoeDown(layer, expert), PullbackKind::StandardMoeDown)
-            }
-        }
+        ExpertTarget::MoeDown => ops_spine::resolve_moe_down_target(model, layer, expert)?,
         ExpertTarget::Gemma4MoeDown => {
             let g4 = model.gemma4.as_ref().ok_or_else(|| {
                 Error::InvalidArgument("Gemma4MoeDown requires a Gemma 4 model".into())

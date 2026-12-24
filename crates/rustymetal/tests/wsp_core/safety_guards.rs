@@ -641,18 +641,32 @@ fn lfm2_and_nemotron_h_refusal_labels_exact() {
     };
 
     model.nemotron_h = Some(Box::new(make_nh(Some(Lfm2Config { conv_kernel: 3 }))));
+    assert_eq!(
+        crate::err_msg(model.steerable_layers().unwrap_err()),
+        "residual steering is not supported on LFM2 models"
+    );
+    assert!(
+        crate::err_msg(model.pre_mlp_states_at(&[1, 2], &[0]).unwrap_err()).contains("LFM2")
+    );
     match check_wsp_supported(&model).unwrap_err() {
         Error::Unsupported(msg) => {
-            assert_eq!(msg, "WSP weight editing is not supported on LFM2 models");
+            assert!(msg.contains("requires at least one float"), "unexpected empty LFM2 err: {msg}");
         }
-        other => panic!("expected Error::Unsupported for LFM2, got {other:?}"),
+        other => panic!("expected Error::Unsupported for empty LFM2, got {other:?}"),
     }
 
     model.nemotron_h = Some(Box::new(make_nh(None)));
+    assert_eq!(
+        crate::err_msg(model.steerable_layers().unwrap_err()),
+        "residual steering is not supported on Nemotron-H models"
+    );
+    assert!(
+        crate::err_msg(model.pre_mlp_states_at(&[1, 2], &[0]).unwrap_err()).contains("Nemotron-H")
+    );
     match check_wsp_supported(&model).unwrap_err() {
         Error::Unsupported(msg) => {
-            assert_eq!(msg, "WSP weight editing is not supported on Nemotron-H models");
+            assert!(msg.contains("requires at least one float"), "unexpected empty NH err: {msg}");
         }
-        other => panic!("expected Error::Unsupported for Nemotron-H, got {other:?}"),
+        other => panic!("expected Error::Unsupported for empty Nemotron-H, got {other:?}"),
     }
 }

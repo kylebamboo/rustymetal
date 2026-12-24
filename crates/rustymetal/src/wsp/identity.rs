@@ -102,7 +102,8 @@ fn infer_moe_layout(model: &LlamaModel, tensor_names: &[&str]) -> String {
         || model
             .glm5
             .as_ref()
-            .is_some_and(|g5| g5.layers.iter().any(|gl| matches!(gl.mlp, FeedForward::Moe(_))));
+            .is_some_and(|g5| g5.layers.iter().any(|gl| matches!(gl.mlp, FeedForward::Moe(_))))
+        || crate::nn::probes_nh::nh_has_any_moe_layer(model);
     if !has_moe {
         return String::from("none");
     }
@@ -264,15 +265,7 @@ impl W0Identity {
     /// `index.json <= 64 MiB`, shard headers `<= 100 MiB`).
     pub fn from_safetensors_dir(dir: &Path, model: &LlamaModel) -> Result<Self> {
         let (cfg_bytes, all_tensors, shard_metas) = read_dir_headers(dir)?;
-        let num_layers = if let Some(ink) = &model.inkling2 {
-            ink.layers.len()
-        } else if let Some(ds) = &model.deepseek2 {
-            ds.layers.len()
-        } else if let Some(g5) = &model.glm5 {
-            g5.layers.len()
-        } else {
-            model.layers.len()
-        };
+        let num_layers = super::detach::wsp_num_layers(model);
         let hidden_size = model.config.hidden_size;
         let vocab_size = model.config.vocab_size;
         let is_gemma4 = model.gemma4.is_some();

@@ -391,12 +391,14 @@ where
                 "save_patched_gguf_cow: host-only PleTable({id}) cannot be exported into GGUF"
             )));
         }
-        let (name, ssm_cfg) = if let TargetKey::LinearAttnOut(l) = key {
+        let arch = gguf.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
+        let (name, ssm_cfg) = if let Some(res) = crate::nn::probes_nh::resolve_nh_gguf_target(model, key, arch) {
+            (res?, None)
+        } else if let TargetKey::LinearAttnOut(l) = key {
             if let Some(g5) = &model.glm5 {
                 if !matches!(g5.layers.get(l).map(|b| &b.mixer), Some(crate::glm5::model::Glm5Mixer::Kda(_))) {
                     return Err(Error::Unsupported(format!("save_patched_gguf_cow: layer {l} is not a KDA layer")));
                 }
-                let arch = gguf.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
                 let n = if g5.config.mla_nope {
                     if arch != "kimi-linear" {
                         return Err(Error::Unsupported(format!("save_patched_gguf_cow: expected general.architecture \"kimi-linear\", got {arch:?}")));

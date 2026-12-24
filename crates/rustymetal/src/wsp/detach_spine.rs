@@ -17,19 +17,39 @@ pub(crate) fn wsp_num_layers(model: &LlamaModel) -> usize {
         ds.layers.len()
     } else if let Some(g5) = &model.glm5 {
         g5.layers.len()
+    } else if let Some(n) = crate::nn::probes_nh::nh_num_layers(model) {
+        n
     } else {
         model.layers.len()
     }
 }
 
-/// Borrow the [`FeedForward`] sublayer of `layer` for standard, DeepSeek2, and GLM-5 models.
+/// Borrow the [`FeedForward`] sublayer of `layer` for standard, DeepSeek2, GLM-5, and LFM2 models.
 pub(crate) fn wsp_layer_ffn(model: &LlamaModel, layer: usize) -> Option<&FeedForward> {
     if let Some(ds) = &model.deepseek2 {
         ds.layers.get(layer).map(|b| &b.mlp)
     } else if let Some(g5) = &model.glm5 {
         g5.layers.get(layer).map(|b| &b.mlp)
+    } else if model.nemotron_h.is_some() {
+        crate::nn::probes_nh::nh_layer_ffn(model, layer)
     } else {
         model.layers.get(layer).map(|b| &b.mlp)
+    }
+}
+
+pub(crate) fn wsp_num_experts_at_layer(model: &LlamaModel, layer: usize) -> Option<usize> {
+    if let Some(ink) = &model.inkling2 {
+        return ink.layers.get(layer).map(|l| l.moe.router.out_features());
+    }
+    if let Some(g4) = &model.gemma4 {
+        return g4.layers.get(layer).and_then(|gl| gl.moe.as_ref()).map(|_| g4.config.num_experts);
+    }
+    if let Some(n) = crate::nn::probes_nh::nh_num_experts_at_layer(model, layer) {
+        return n;
+    }
+    match wsp_layer_ffn(model, layer) {
+        Some(FeedForward::Moe(_)) => model.config.moe.as_ref().map(|mc| mc.num_experts),
+        _ => None,
     }
 }
 
@@ -68,6 +88,9 @@ pub(crate) fn wsp_attn_head_geometry(model: &LlamaModel, layer: usize) -> Result
         }
         return Ok((g5.config.mla.num_heads, g5.config.mla.v_head_dim));
     }
+    if let Some(res) = crate::nn::probes_nh::nh_attn_head_geometry(model, layer) {
+        return res;
+    }
     let blk = model.layers.get(layer).ok_or_else(|| {
         Error::InvalidArgument(format!(
             "layer {layer} out of range for model with {} layers",
@@ -95,6 +118,7 @@ pub(crate) fn has_sigmoid_pre_input_moe(model: &LlamaModel) -> bool {
     model.layers.iter().any(|b| sig(&b.mlp))
         || model.deepseek2.as_ref().is_some_and(|ds| ds.layers.iter().any(|b| sig(&b.mlp)))
         || model.glm5.as_ref().is_some_and(|g5| g5.layers.iter().any(|b| sig(&b.mlp)))
+        || crate::nn::probes_nh::nh_has_sigmoid_pre_input_moe(model)
 }
 
 pub(super) fn account_ffn_quant(
@@ -214,5 +238,15 @@ pub(super) fn account_mla_kda_quant(
                 }
             }
         }
+    }
+    let (lins, projs, exps) = crate::nn::probes_nh::collect_nh_quant_weights(model);
+    for l in lins {
+        account_linear_quant(l, skip_ids, seen_logical, logical_quant);
+    }
+    for p in projs {
+        account_proj_quant(p, skip_ids, seen_logical, logical_quant);
+    }
+    for e in exps {
+        account_experts_quant(e, skip_ids, seen_logical, logical_quant);
     }
 }

@@ -359,7 +359,7 @@ fn unsupported_features_are_refused_by_name() {
     named(c.forward_speculative(&m, &[4, 5]).unwrap_err());
     assert_eq!(m.adapter_unsupported_arch(), Some("Nemotron-H"));
     assert!(m.steerable_layers().unwrap_err().to_string().contains("Nemotron-H"));
-    assert!(m.hidden_states_at(&[1, 2], &[0]).unwrap_err().to_string().contains("Nemotron-H"));
+    assert!(m.pre_mlp_states_at(&[1, 2], &[0]).unwrap_err().to_string().contains("Nemotron-H"));
     named(rustymetal::lora::LoraAdapter::new(&m, Default::default()).err().unwrap());
     named(rustymetal::finetune::FullTrainer::new(&m, Default::default()).err().unwrap());
     named(rustymetal::abliterate::check_excise_supported(&m, &rustymetal::abliterate::ExciseConfig::dense_default(5)).unwrap_err());

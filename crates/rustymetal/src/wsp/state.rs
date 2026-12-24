@@ -15,7 +15,7 @@ use super::state_ext::{
     validate_committed_keys_against_model,
 };
 use crate::json::{self, Json};
-use crate::nn::{FeedForward, LlamaModel};
+use crate::nn::LlamaModel;
 use crate::ple_store::PleIdentity;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,20 +110,7 @@ fn check_orthonormal_with(vecs: &[Vec<f64>], g: Option<&[f64]>, field: &str) -> 
 }
 
 fn num_experts_at_layer(model: &LlamaModel, layer: usize) -> Option<usize> {
-    if let Some(ink) = &model.inkling2 {
-        return ink.layers.get(layer).map(|l| l.moe.router.out_features());
-    }
-    if let Some(g4) = &model.gemma4 {
-        return g4
-            .layers
-            .get(layer)
-            .and_then(|gl| gl.moe.as_ref())
-            .map(|_| g4.config.num_experts);
-    }
-    match super::detach::wsp_layer_ffn(model, layer) {
-        Some(FeedForward::Moe(_)) => model.config.moe.as_ref().map(|mc| mc.num_experts),
-        _ => None,
-    }
+    super::detach::wsp_num_experts_at_layer(model, layer)
 }
 
 impl ParsedSessionState {
@@ -425,13 +412,13 @@ pub(crate) fn serialize_session_state_json(
         })
         .collect();
 
-    let is_inkling2 = session.is_inkling2();
+    let (is_inkling2, is_lfm2) = (session.is_inkling2(), session.is_lfm2());
     let ops_json: Vec<Json> = session
         .applied
         .iter()
         .zip(&session.applied_ops)
         .map(|(a, op)| {
-            serialize_replay_op(a, op, &session.decoder_prefix, session.moe_layout, is_inkling2, session.shared_expert_plural_layers.contains(&a.target.layer()))
+            serialize_replay_op(a, op, &session.decoder_prefix, session.moe_layout, is_inkling2, is_lfm2, session.shared_expert_plural_layers.contains(&a.target.layer()))
         })
         .collect();
 

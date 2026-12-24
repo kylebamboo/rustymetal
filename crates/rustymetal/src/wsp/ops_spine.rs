@@ -108,5 +108,42 @@ pub(super) fn resolve_specialized_column_target(
         })();
         return Some(res);
     }
+    if let Some(res) = crate::nn::probes_nh::resolve_nh_column_target(model, layer, target) {
+        return Some(res);
+    }
     None
+}
+
+pub(super) fn resolve_moe_down_target(
+    model: &LlamaModel,
+    layer: usize,
+    expert: usize,
+) -> Result<(&crate::moe::Experts, TargetKey, PullbackKind)> {
+    if let Some(ink) = &model.inkling2 {
+        let il = ink.layers.get(layer).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "layer {layer} out of range for model with {} layers",
+                ink.layers.len()
+            ))
+        })?;
+        if !matches!(&il.moe.down, crate::moe::Experts::Dense { .. }) {
+            return Err(Error::Unsupported(format!(
+                "inkling2 wsp probe: --target moe requires dense float ffn_down_exps (layer {layer} is quantized or offloaded)"
+            )));
+        }
+        return Ok((&il.moe.down, TargetKey::MoeDown(layer, expert), PullbackKind::StandardMoeDown));
+    }
+    if let Some(res) = crate::nn::probes_nh::resolve_nh_expert_target(model, layer, expert) {
+        return res;
+    }
+    let ffn = super::super::detach::wsp_layer_ffn(model, layer).ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "layer {layer} out of range for model with {} layers",
+            super::super::detach::wsp_num_layers(model)
+        ))
+    })?;
+    let FeedForward::Moe(moe) = ffn else {
+        return Err(Error::InvalidArgument(format!("layer {layer} is not FeedForward::Moe")));
+    };
+    Ok((&moe.down, TargetKey::MoeDown(layer, expert), PullbackKind::StandardMoeDown))
 }

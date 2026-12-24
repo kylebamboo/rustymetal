@@ -189,6 +189,7 @@ mod mla_and_kda_boundaries;
 mod mla_and_kda_fixtures;
 mod mla_and_kda_round1_fixes;
 mod mla_and_kda_spine;
+mod nh_mamba2_lfm2;
 mod safety_guards;
 mod session_persist;
 mod session_persist_regressions;

@@ -93,12 +93,31 @@ fn bits_array(vals: &[f32]) -> Json {
     Json::Array(vals.iter().map(|&x| Json::from_u64(u64::from(x.to_bits()))).collect())
 }
 
+fn gguf_tensor_name_for(key: TargetKey, is_lfm2: bool) -> String {
+    if !is_lfm2 {
+        return key.gguf_tensor_name();
+    }
+    let b = key.layer() / 2;
+    match key {
+        TargetKey::AttnOut(_) => format!("blk.{b}.attn_output.weight"),
+        TargetKey::LinearAttnOut(_) => format!("blk.{b}.shortconv.out_proj.weight"),
+        TargetKey::DenseMlp(_) => format!("blk.{b}.ffn_down.weight"),
+        TargetKey::SharedExpert(_) => format!("blk.{b}.ffn_down_shexp.weight"),
+        TargetKey::MoeDown(_, _) | TargetKey::Gemma4MoeDown(_, _) => {
+            format!("blk.{b}.ffn_down_exps.weight")
+        }
+        _ => key.gguf_tensor_name(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn serialize_replay_op(
     applied: &super::session::AppliedEdit,
     op: &EditOp,
     prefix: &str,
     layout: MoeTensorLayout,
     is_inkling2: bool,
+    is_lfm2: bool,
     shared_plural: bool,
 ) -> Json {
     let key = applied.target;
@@ -110,7 +129,7 @@ pub(crate) fn serialize_replay_op(
             "safetensors_tensor_name".into(),
             Json::String(key.hf_tensor_name_with_shared(prefix, layout, is_inkling2, shared_plural)),
         ),
-        ("gguf_tensor_name".into(), Json::String(key.gguf_tensor_name())),
+        ("gguf_tensor_name".into(), Json::String(gguf_tensor_name_for(key, is_lfm2))),
         (
             "cols".into(),
             Json::Array(applied.cols.iter().map(|&c| Json::from_u64(c as u64)).collect()),
@@ -178,13 +197,14 @@ pub(crate) fn edits_json(session: &WeightEditSession) -> String {
         per_target_cols.entry(key).or_default().insert(col);
     }
 
+    let is_lfm2 = session.is_lfm2();
     let targets_json: Vec<Json> = per_target_cols
         .into_iter()
         .map(|(key, cols)| {
             let mut fields = vec![
                 ("layer".into(), Json::from_u64(key.layer() as u64)),
                 ("target_kind".into(), Json::String(key.kind_name().into())),
-                ("gguf_tensor_name".into(), Json::String(key.gguf_tensor_name())),
+                ("gguf_tensor_name".into(), Json::String(gguf_tensor_name_for(key, is_lfm2))),
             ];
             if let Some(e) = key.expert() {
                 fields.push(("expert".into(), Json::from_u64(e as u64)));
@@ -205,7 +225,7 @@ pub(crate) fn edits_json(session: &WeightEditSession) -> String {
                 ("op_kind".into(), Json::String(a.op_kind.into())),
                 ("layer".into(), Json::from_u64(a.target.layer() as u64)),
                 ("target_kind".into(), Json::String(a.target.kind_name().into())),
-                ("gguf_tensor_name".into(), Json::String(a.target.gguf_tensor_name())),
+                ("gguf_tensor_name".into(), Json::String(gguf_tensor_name_for(a.target, is_lfm2))),
             ];
             if let Some(e) = a.target.expert() {
                 fields.push(("expert".into(), Json::from_u64(e as u64)));
@@ -231,6 +251,7 @@ pub(crate) fn edits_json(session: &WeightEditSession) -> String {
                 &session.decoder_prefix,
                 session.moe_layout,
                 is_inkling2,
+                is_lfm2,
                 session.shared_expert_plural_layers.contains(&a.target.layer()),
             )
         })

@@ -361,8 +361,13 @@ fn plan_cov_layers(model: &LlamaModel, mode: CovTargetMode, layers: Option<&[usi
         None => (0..n).collect(),
     };
 
-    let mut plans = Vec::with_capacity(layer_list.len());
-    for l in layer_list {
+    let mut plans = if let Some(nh_res) = crate::nn::probes_nh::plan_nh_cov_layers(model, mode != CovTargetMode::Moe, mode != CovTargetMode::Dense, &layer_list, layers.is_some()) {
+        nh_res?.into_iter().map(|p| match p {
+            crate::nn::probes_nh::NhCovPlan::Dense { layer, d_ff } => LayerPlan::Dense { layer, d_ff },
+            crate::nn::probes_nh::NhCovPlan::Moe { layer, num_experts, d_ff_exp, sigmoid_pre_input } => LayerPlan::Moe { layer, num_experts, d_ff_exp, target_kind: "moe_down", sigmoid_pre_input },
+        }).collect()
+    } else { Vec::with_capacity(layer_list.len()) };
+    for l in if model.nemotron_h.is_some() { Vec::new() } else { layer_list } {
         if let Some(ink) = &model.inkling2 {
             if mode == CovTargetMode::Dense {
                 return Err(Error::InvalidArgument(format!(
