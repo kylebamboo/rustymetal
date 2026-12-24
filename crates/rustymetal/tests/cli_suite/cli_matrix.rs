@@ -1,0 +1,252 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // test code
+//! Zero-weight table-driven CLI matrix tests (`cli-help-and-matrix-hygiene`, `< 1 s`):
+//! - Orphan modifier refusals (`--allow-routed-experts`, `--kv-sinks`, `--control-vector-layer-range`,
+//!   `--[no-]kv-tq4-protect-boundaries`, `--add-special`).
+//! - Mutex refusals (`wsp edit --wsp-patch --session-state`, `lora-train --wsp-patch --save-merged`,
+//!   `generate --adapter --fuse-adapter`, `tune --exact/--t2/--cpu`, `daemon start -- --slots 4` et al.).
+//! - `--flag=value` vs `--flag value` parity (5 commands), unknown single-dash `-z` exit-2 rejection
+//!   (8 commands), and categorized `--help` smoke checks.
+
+use crate::{MISSING, TmpPath, run_code, run_full};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn run_with_xdg(xdg: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+        .args(args)
+        .env("XDG_CONFIG_HOME", xdg)
+        .env("XDG_STATE_HOME", xdg)
+        .env_remove("RUSTYMETAL_API_KEY")
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn cli_matrix_orphan_modifiers_refused_pre_load() {
+    let work = TmpPath::dir("cli_matrix_orphans", "root");
+    let spans = work.join("spans.jsonl");
+    fs::write(&spans, "{\"ids\":[1,2,3],\"neg_span\":[1,2]}\n").unwrap();
+    let spans_s = spans.to_str().unwrap();
+    let out_dir = work.join("out");
+    let out_s = out_dir.to_str().unwrap();
+
+    // 1. Orphan `--allow-routed-experts` without `--wsp-patch`.
+    let cases_routed: &[(&[&str], i32, &str)] = &[
+        (&["serve", "--allow-routed-experts", MISSING], 1, "--allow-routed-experts requires --wsp-patch"),
+        (&["generate", "--allow-routed-experts", MISSING, "hi"], 1, "--allow-routed-experts requires --wsp-patch"),
+        (&["lora-train", "--allow-routed-experts", "--out", out_s, MISSING], 1, "--allow-routed-experts requires --wsp-patch"),
+        (&["wsp", "probe-depth", "--model", MISSING, "--spans", spans_s, "--allow-routed-experts"], 2, "--allow-routed-experts requires --wsp-patch"),
+    ];
+    for &(args, want_code, needle) in cases_routed {
+        let (code, _, err) = run_code(args);
+        assert_eq!(code, Some(want_code), "{args:?}: expected exit {want_code}, got {code:?}: {err}");
+        assert!(err.contains(needle), "{args:?}: expected {needle:?} in {err:?}");
+    }
+
+    // 2. Orphan `--kv-sinks 4` without `--kv-window` (CLI + `--models-config`).
+    let mc_path = work.join("models_kv_sinks.json");
+    fs::write(
+        &mc_path,
+        r#"{"models":[{"alias":"m","path":"/nonexistent/m.gguf","kv_sinks":4}]}"#,
+    )
+    .unwrap();
+    let mc_s = mc_path.to_str().unwrap();
+
+    let cases_exit2: &[(&[&str], &str)] = &[
+        (&["serve", "--kv-sinks", "4", MISSING], "--kv-sinks requires --kv-window"),
+        (&["generate", "--kv-sinks", "4", MISSING, "hi"], "--kv-sinks requires --kv-window"),
+        (&["serve", "--models-config", mc_s], "models[0]: \"kv_sinks\" requires \"kv_window\""),
+        (&["serve", "--kv-tq4-protect-boundaries", MISSING], "tq4"),
+        (&["serve", "--no-kv-tq4-protect-boundaries", MISSING], "tq4"),
+        (&["generate", "--kv-tq4-protect-boundaries", MISSING, "hi"], "tq4"),
+        (&["generate", "--no-kv-tq4-protect-boundaries", MISSING, "hi"], "tq4"),
+        (
+            &["generate", "--add-special", MISSING, "hi"],
+            "--add-special needs --raw (a chat-wrapped prompt already has its special tokens)",
+        ),
+    ];
+    for &(args, needle) in cases_exit2 {
+        let (code, _, err) = run_code(args);
+        assert_eq!(code, Some(2), "{args:?}: expected exit 2, got {code:?}: {err}");
+        assert!(err.contains(needle), "{args:?}: expected {needle:?} in {err:?}");
+    }
+
+    // 3. Orphan `--control-vector-layer-range 0 1` without `--control-vector*`.
+    let (code, _, err) = run_code(&["serve", "--control-vector-layer-range", "0", "1", MISSING]);
+    assert_eq!(code, Some(1), "serve orphan cvec-layer-range: got {code:?}: {err}");
+    assert!(
+        err.contains("--control-vector-layer-range needs --control-vector or --control-vector-scaled"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn cli_matrix_mutexes_refused_with_exit2() {
+    let work = TmpPath::dir("cli_matrix_mutexes", "root");
+    let spans = work.join("spans.jsonl");
+    fs::write(&spans, "{\"ids\":[1,2,3],\"neg_span\":[1,2]}\n").unwrap();
+    let spans_s = spans.to_str().unwrap();
+    let patch_s = work.join("patch.json").to_string_lossy().into_owned();
+    let sess_s = work.join("session.json").to_string_lossy().into_owned();
+    let merged_s = work.join("merged").to_string_lossy().into_owned();
+    let out_s = work.join("out").to_string_lossy().into_owned();
+
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["wsp", "edit", "--model", MISSING, "--contrastive-spans", spans_s, "--wsp-patch", &patch_s, "--session-state", &sess_s],
+            "--wsp-patch cannot combine with --session-state",
+        ),
+        (
+            &["lora-train", "--wsp-patch", &patch_s, "--save-merged", &merged_s, "--out", &out_s, MISSING],
+            "--wsp-patch cannot be combined with --save-merged",
+        ),
+        (
+            &["generate", "--adapter", "/nonexistent/a", "--fuse-adapter", "/nonexistent/b", MISSING, "hi"],
+            "--fuse-adapter cannot be combined with --adapter",
+        ),
+        (&["tune", "--exact", MISSING], "cannot tune under --exact, --t2, or --cpu"),
+        (&["tune", "--t2", MISSING], "cannot tune under --exact, --t2, or --cpu"),
+        (&["tune", "--cpu", MISSING], "cannot tune under --exact, --t2, or --cpu"),
+    ];
+    for &(args, needle) in cases {
+        let (code, _, err) = run_code(args);
+        assert_eq!(code, Some(2), "{args:?}: expected exit 2, got {code:?}: {err}");
+        assert!(err.contains(needle), "{args:?}: expected {needle:?} in {err:?}");
+    }
+
+    // `daemon start` passthrough mutexes under isolated XDG dirs.
+    let xdg = TmpPath::dir("cli_matrix_daemon_xdg", "xdg");
+    let daemon_cases: &[(&[&str], &str)] = &[
+        (&["daemon", "start", "--dry-run", "/tmp/m.gguf", "--", "--slots", "4"], "pass '--slots' before '--'"),
+        (&["daemon", "start", "--dry-run", "/tmp/m.gguf", "--", "--host", "0.0.0.0"], "pass '--host' before '--'"),
+        (&["daemon", "start", "--dry-run", "/tmp/m.gguf", "--", "--api-key", "secret"], "do not pass --api-key after '--'"),
+        (&["daemon", "start", "--dry-run", "/tmp/m.gguf", "--", "--models-config", "/tmp/m.json"], "--models-config is not supported"),
+    ];
+    for &(args, needle) in daemon_cases {
+        let (code, _, err) = run_with_xdg(&xdg, args);
+        assert_eq!(code, Some(2), "{args:?}: expected exit 2, got {code:?}: {err}");
+        assert!(err.contains(needle), "{args:?}: expected {needle:?} in {err:?}");
+    }
+}
+
+#[test]
+fn cli_matrix_equals_parity_and_unknown_single_dash_rejection() {
+    let xdg = TmpPath::dir("cli_matrix_parity_xdg", "xdg");
+
+    // 1. `--flag=value` vs `--flag value` parity across 5 commands.
+    let (c_eq, _, e_eq) = run_code(&["serve", "--kv-sinks=4", MISSING]);
+    let (c_sp, _, e_sp) = run_code(&["serve", "--kv-sinks", "4", MISSING]);
+    assert_eq!((c_eq, c_sp), (Some(2), Some(2)));
+    assert!(e_eq.contains("--kv-sinks requires --kv-window") && e_sp.contains("--kv-sinks requires --kv-window"));
+
+    let (c_eq, _, e_eq) = run_code(&["generate", "--kv-sinks=4", MISSING, "hi"]);
+    let (c_sp, _, e_sp) = run_code(&["generate", "--kv-sinks", "4", MISSING, "hi"]);
+    assert_eq!((c_eq, c_sp), (Some(2), Some(2)));
+    assert!(e_eq.contains("--kv-sinks requires --kv-window") && e_sp.contains("--kv-sinks requires --kv-window"));
+
+    let (c_eq, o_eq, e_eq) = run_with_xdg(&xdg, &["daemon", "start", "--dry-run", "--json", "--port=8091", "--slots=2", "/tmp/m.gguf"]);
+    let (c_sp, o_sp, e_sp) = run_with_xdg(&xdg, &["daemon", "start", "--dry-run", "--json", "--port", "8091", "--slots", "2", "/tmp/m.gguf"]);
+    assert_eq!((c_eq, c_sp), (Some(0), Some(0)), "eq={e_eq} sp={e_sp}");
+    assert_eq!(o_eq, o_sp, "daemon start --flag=value != --flag value");
+
+    let (c_eq, _, e_eq) = run_code(&["tune", "--ctx=100", MISSING]);
+    let (c_sp, _, e_sp) = run_code(&["tune", "--ctx", "100", MISSING]);
+    assert_eq!((c_eq, c_sp), (Some(2), Some(2)));
+    assert_eq!(e_eq, e_sp, "tune --ctx=100 != --ctx 100");
+
+    let (c_eq, _, e_eq) = run_code(&["wsp", "apply-edits", "--feedback-rounds=0", "--model", MISSING, "--edits", MISSING, "--out", MISSING]);
+    let (c_sp, _, e_sp) = run_code(&["wsp", "apply-edits", "--feedback-rounds", "0", "--model", MISSING, "--edits", MISSING, "--out", MISSING]);
+    assert_eq!((c_eq, c_sp), (Some(2), Some(2)));
+    assert_eq!(e_eq, e_sp, "wsp apply-edits --feedback-rounds=0 != --feedback-rounds 0");
+
+    // 2. Unknown single-dash `-z` rejected with exit 2 across 8 commands.
+    let single_dash_cases: &[&[&str]] = &[
+        &["serve", "-z", MISSING],
+        &["generate", "-z", MISSING, "hi"],
+        &["lora-train", "-z", "--out", "/nonexistent/out", MISSING],
+        &["dpo-train", "-z", "--out", "/nonexistent/out", MISSING],
+        &["daemon", "start", "-z", "/tmp/m.gguf"],
+        &["launch", "claude", "-z"],
+        &["tune", "-z", MISSING],
+        &["wsp", "auto-deloop", "-z"],
+    ];
+    for &args in single_dash_cases {
+        let (code, _, err) = run_with_xdg(&xdg, args);
+        assert_eq!(code, Some(2), "{args:?}: expected exit 2 for unknown -z, got {code:?}: {err}");
+    }
+}
+
+#[test]
+fn cli_matrix_help_smoke_categories_and_drift_fixes() {
+    let checks: &[(&[&str], &[&str])] = &[
+        (
+            &["--help"],
+            &[
+                "Run & Serve:",
+                "Models & Setup:",
+                "Fine-Tune & Steering:",
+                "Quantize & Prune:",
+                "Bench & Diagnostics:",
+                "discover",
+                "cache-prelude",
+            ],
+        ),
+        (
+            &["wsp", "--help"],
+            &[
+                "rustymetal wsp discover",
+                "rustymetal wsp cache-prelude",
+                "--max-nll-drift <f>",
+                "--max-cum-kl <f>",
+                "auto-deloop",
+                "apply-edits",
+                "verify-quant",
+                "24 on Inkling 2 --target attention",
+                "--max-kl <= 0.012",
+                "--save-gguf",
+                "-h, --help",
+            ],
+        ),
+        (
+            &["serve", "--help"],
+            &[
+                "everyday options:",
+                "chat, sampling & multimodal options:",
+                "advanced / research options:",
+                "RUSTYMETAL_API_KEY",
+                "--kv-quant",
+                "--[no-]context-shift",
+                "--no-mtp",
+                "--model-draft",
+            ],
+        ),
+        (
+            &["generate", "--help"],
+            &[
+                "everyday options:",
+                "chat, multimodal & extended sampling options:",
+                "advanced / research options:",
+                "--fuse-adapter DIR",
+                "--kv-quant",
+                "--no-mtp",
+                "--model-draft",
+            ],
+        ),
+        (&["launch", "--help"], &["-p, --port <PORT>"]),
+        (&["daemon", "start", "--help"], &["-p, --port", "-h, --help"]),
+        (&["lora-train", "--help"], &["--mlp / --linear-attn"]),
+    ];
+    for &(args, needles) in checks {
+        let (ok, stdout, stderr) = run_full(args);
+        assert!(ok, "{args:?} failed: {stderr}");
+        for &needle in needles {
+            assert!(stdout.contains(needle), "{args:?} missing {needle:?} in:\n{stdout}");
+        }
+    }
+}

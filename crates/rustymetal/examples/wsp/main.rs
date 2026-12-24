@@ -11,6 +11,7 @@ mod common;
 mod edit;
 mod edit_nullspace;
 mod export;
+mod help;
 mod implant;
 mod inkling2_driver;
 mod probe_depth;
@@ -32,7 +33,7 @@ use rustymetal::wsp::{
 use rustymetal::{Device, Error, Result};
 use std::path::PathBuf;
 
-pub use edit_nullspace::HELP;
+pub use help::HELP;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditKind {
@@ -666,7 +667,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
 
 pub fn run_cli(args: Vec<String>) -> Result<()> {
     let Some(sub) = args.first() else {
-        die_usage("missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, apply-edits, export, or verify-quant)");
+        die_usage("missing wsp subcommand (expected auto-deloop, edit, build-cov, unlearn, probe-depth, implant, discover, cache-prelude, apply-edits, export, or verify-quant)");
     };
     match sub.as_str() {
         "-h" | "--help" => {

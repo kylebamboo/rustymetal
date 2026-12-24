@@ -55,12 +55,12 @@ usage:
 
 options:
   -m, --model <MODEL>          Model path, filename, stem, or catalog slug
-  --host <HOST> / --port <P>   Bind host (default 127.0.0.1) and port (default 8080)
+  --host <HOST> / -p, --port <P> Bind host (default 127.0.0.1) and port (default 8080)
   --alias <A> --ctx-size <N> --slots/--parallel <N|auto>  Forwarded to serve
   --api-key <KEY>              Bearer key (passed via RUSTYMETAL_API_KEY env only, never argv)
   --allow-unauthenticated-bind Allow non-loopback --host without an API key
   --models-dir <DIR>           Override local models directory
-  --dry-run / --json / -h      Dry-run plan, JSON output, or help";
+  --dry-run / --json / -h, --help Dry-run plan, JSON output, or help";
 
 const STOP_HELP: &str = "rustymetal daemon stop\n\nusage:\n  rustymetal daemon stop [--timeout-ms <MS>] [--json]";
 const STATUS_HELP: &str = "rustymetal daemon status\n\nusage:\n  rustymetal daemon status [--json]";

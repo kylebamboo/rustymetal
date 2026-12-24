@@ -291,7 +291,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--accum" => accum = usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage()),
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
-            s if s.starts_with("--") => usage(),
+            s if s.starts_with('-') => usage(),
             _ if model_path.is_none() => model_path = Some(a),
             _ => usage(),
         }

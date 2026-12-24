@@ -11,12 +11,32 @@ usage:
   rustymetal generate [OPTIONS] [--] <model-dir-or.gguf> <prompt> [max-tokens=64]
   rustymetal generate -m, --model <model-dir-or.gguf> [OPTIONS] [--] <prompt> [max-tokens=64]
 
-sampling & prompt options:
+everyday options:
   -m, --model PATH                 Model directory or .gguf path (alternative to positional <model-dir-or.gguf>)
   --temperature, --temp T          Sampling temperature >= 0 (default: 0.0 = greedy argmax)
   --top-k K                        Keep top K logits when temperature > 0 (default: 0 = disabled)
   --top-p P                        Nucleus cumulative probability in [0, 1] (default: 1.0 = disabled)
   --min-p P                        Minimum probability relative to top choice in [0, 1] (default: 0.0 = disabled)
+  --seed N                         Philox-4x32-10 PRNG seed for reproducible sampling (default: 0)
+  --system PROMPT                  Optional system message prepended in chat mode
+  --raw                            Skip automatic chat template wrapping
+  --adapter, --lora DIR            Attach a PEFT / Unsloth / rustymetal LoRA adapter directory
+  --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
+  -h, --help                       Print this help and exit
+
+chat, multimodal & extended sampling options:
+  --jinja / --no-jinja             Render GGUF/HF Jinja2 chat_template (default: --jinja on)
+  --chat-template NAME_OR_JINJA    Override chat template (preset name or inline Jinja2 string)
+  --chat-template-file PATH        Load override Jinja2 chat template from file
+  --chat-template-kwargs JSON      Extra JSON object kwargs passed to Jinja2 chat template
+  -mm, --mmproj PATH               Multimodal projector GGUF (repeatable for vision + audio projectors)
+  --image-min-tokens N             Minimum merged vision tokens per image (default: projector default)
+  --image-max-tokens N             Maximum merged vision tokens per image (default: projector default, cap 8192)
+  --allow-mmproj-mismatch          Override non-structural --mmproj task/name-tag mismatch warning
+  --image FILE                     Image for the prompt (repeatable; JPEG/PNG/GIF/BMP/WebP; needs --mmproj):
+                                   each image goes before the prompt text, as the reference CLI does
+  --audio FILE                     16 kHz WAV audio clip for the prompt (repeatable; needs an audio --mmproj)
+  --add-special                    Prepend configured BOS/special tokens (requires --raw)
   --top-n-sigma N                  Drop logits more than N std devs below max (default: -1.0 = disabled)
   --typical, --typical-p P         Locally typical sampling mass in (0, 1] (default: 1.0 = disabled)
   --xtc-probability P              XTC coin-flip probability in [0, 1] (default: 0.0 = disabled)
@@ -33,24 +53,8 @@ sampling & prompt options:
   --mirostat 0|2                   Mirostat mode: 0 = off, 2 = Mirostat v2 (default: 0; v1 is unsupported)
   --mirostat-ent, --mirostat-tau T Mirostat v2 target surprise tau > 0 (default: 5.0)
   --mirostat-lr, --mirostat-eta E  Mirostat v2 learning rate eta >= 0 (default: 0.1)
-  --seed N                         Philox-4x32-10 PRNG seed for reproducible sampling (default: 0)
-  --jinja / --no-jinja             Render GGUF/HF Jinja2 chat_template (default: --jinja on)
-  --chat-template NAME_OR_JINJA    Override chat template (preset name or inline Jinja2 string)
-  --chat-template-file PATH        Load override Jinja2 chat template from file
-  --chat-template-kwargs JSON      Extra JSON object kwargs passed to Jinja2 chat template
-  --system PROMPT                  Optional system message prepended in chat mode
-  -mm, --mmproj PATH               Multimodal projector GGUF (repeatable for vision + audio projectors)
-  --image-min-tokens N             Minimum merged vision tokens per image (default: projector default)
-  --image-max-tokens N             Maximum merged vision tokens per image (default: projector default, cap 8192)
-  --allow-mmproj-mismatch          Override non-structural --mmproj task/name-tag mismatch warning
-  --image FILE                     Image for the prompt (repeatable; JPEG/PNG/GIF/BMP/WebP; needs --mmproj):
-                                   each image goes before the prompt text, as the reference CLI does
-  --audio FILE                     16 kHz WAV audio clip for the prompt (repeatable; needs an audio --mmproj)
-  --raw                            Skip automatic chat template wrapping
-  --add-special                    Prepend configured BOS/special tokens (requires --raw)
 
-adapter, attention & long-context KV options:
-  --adapter, --lora DIR            Attach a PEFT / Unsloth / rustymetal LoRA adapter directory
+advanced / research options:
   --fuse-adapter DIR               Load a PEFT / Unsloth / rustymetal LoRA adapter and merge it into the dense float weights at load
                                    (each weight keeps its dtype; refuses quantised bases; not with --adapter or --mtp K > 0)
   --wsp-patch PATH                 Apply a WSP edits.json (v2) or session.json (v1) overlay onto dense safetensors W0 at load
@@ -63,12 +67,12 @@ adapter, attention & long-context KV options:
   --kv-window N                    Sliding-window ring KV cache capacity >= 1 (default: full history)
   --kv-sinks S                     Pinned initial sink tokens >= 0 (requires --kv-window; typically 4)
   --prefill-chunk N                Split prompt prefill into N-token chunks (default: unchunked; 512 if windowed)
-  --mtp[=K], --mtp K               MTP lossless speculative decoding (Qwen4, DeepSeek2 / GLM, GLM-5; K=1..3;
-                                   0 disables; the DeepSeek2 / GLM / GLM-5 head is loaded only with K > 0;
+  --mtp[=K], --mtp K, --no-mtp     MTP lossless speculative decoding (Qwen4, DeepSeek2 / GLM, GLM-5; K=1..3;
+                                   0 / --no-mtp disables; the DeepSeek2 / GLM / GLM-5 head is loaded only with K > 0;
                                    K > 0 is refused with --adapter, --fuse-adapter, or --draft-model)
   --mtp-min-accept P               Rolling EMA acceptance threshold below which adaptive MTP backs off
                                    to periodic one-token re-probing (range [0, 1], default: 0.12)
-  -md, --draft-model PATH          Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
+  -md, --draft-model, --model-draft PATH  Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
                                    (full sampler chain; same tokens as without it for a given --seed)
   --draft-k, --draft-max K         Max draft tokens per speculative step (1..=7, default: 4)
   --offload auto|none|engram|moe|layer  NVMe SSD offload mode (default: auto)
@@ -77,7 +81,6 @@ adapter, attention & long-context KV options:
   --pin-moe-layers L0,L1,...       Pin physical MoE layer IDs resident in RAM (repeatable)
   --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
   --engram PATH                    External GGUF shard supplying Engram lookup tables (repeatable)
-  --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files (zero-copy 16-bit weights)
   --prefetch                       Read the GGUF weight files into the page cache in the background before use
                                    (sequential readahead; a cold first token otherwise pages weights in on demand)
@@ -87,7 +90,6 @@ adapter, attention & long-context KV options:
   --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
   --no-tune-profile                Ignore tune_profile.json and force default static Tier T1 thresholds
   --cpu                            Run on pure-Rust CPU reference stream (implies --exact)
-  -h, --help                       Print this help and exit
 
 examples:
   rustymetal generate model.gguf \"What is the capital of France?\" 256
@@ -450,6 +452,13 @@ fn parse_args_inner(raw_args: Vec<String>) -> std::result::Result<Option<Generat
     }
     if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&kv, tq4_protect_explicit) {
         return Err(ParseFail::Usage(Some(msg.to_string())));
+    }
+    let is_raw = flags.iter().any(|a| a == "--raw");
+    let add_special = flags.iter().any(|a| a == "--add-special");
+    if add_special && !is_raw {
+        return Err(ParseFail::Usage(Some(
+            "--add-special needs --raw (a chat-wrapped prompt already has its special tokens)".into(),
+        )));
     }
     let (dir, prompt, max_new) = if let Some(m) = model_flag {
         let Some(prompt) = pos.first().cloned() else {

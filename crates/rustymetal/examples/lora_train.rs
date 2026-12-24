@@ -150,8 +150,7 @@ adapter rank, targets & PEFT options:
   --feedforward-modules LIST       IA3 input-scaled feedforward modules (needs --ia3; default: down_proj, or o_proj on MoE)
   --dropout P                      Philox training dropout in [0, 1) (default: 0.0; 0.05 regularises small sets)
   --targets SPEC                   all-linear | attn | mlp | attn+mlp | experts | attn+experts | shared-expert |
-                                   attn+shared-expert | linear-attn | a,b
-                                   (default: all-linear on dense/hybrid; attn on MoE)
+                                   attn+shared-expert | linear-attn | a,b (default: all-linear; attn on MoE; --mlp / --linear-attn)
   --rank-pattern K:R,...           Per-module rank overrides in PEFT first-match order
   --alpha-pattern K:A,...          Per-module alpha overrides in PEFT first-match order
   --layers SPEC                    Restrict suffix targets to layers (e.g. 16..32 or 0,1,31)
@@ -361,7 +360,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             "--accum" => accum_opt = Some(usize::try_from(int(val("a count"))).ok().filter(|&n| n > 0).unwrap_or_else(|| usage())),
             "--data" => data = Some(val("a file")),
             "--out" => out = Some(val("a directory")),
-            s if s.starts_with("--") => usage(),
+            s if s.starts_with('-') => usage(),
             _ if model_path.is_none() => model_path = Some(a),
             _ => usage(),
         }

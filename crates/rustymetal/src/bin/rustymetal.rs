@@ -54,34 +54,42 @@ rustymetal: bit-exact Apple silicon (Metal) LLM inference, fine-tuning, quantisa
 usage:
   rustymetal <subcommand> [options]
 
-subcommands:
+Run & Serve:
   generate      (gen, run)       Generate text from a safetensors dir or .gguf (with optional --adapter)
-  embed                          Compute bidirectional encoder embeddings (BERT, RoBERTa, ModernBERT, Jina, T5, Gemma)
   serve         (server)         Multi-slot OpenAI-compatible HTTP server (/v1/chat/completions, /v1/embeddings, SSE)
+  embed                          Compute bidirectional encoder embeddings (BERT, RoBERTa, ModernBERT, Jina, T5, Gemma)
+  daemon        (up, down)       Manage a background rustymetal serve daemon (start, stop, status, restart, logs)
+  status                         Live loopback dashboard for a running rustymetal serve instance (--watch, --json)
+
+Models & Setup:
+  setup                          Interactive Apple Silicon RAM-tier setup wizard & catalog recommender
+  models        (model)          List, pull (hardened HTTPS), inspect, select, and remove local models
+  config                         Inspect and update persistent CLI settings (~/.config/rustymetal/config.json)
+  launch                         Launch or configure coding agents (claude, aider, opencode, cline, open-webui, editor)
+  disconnect                     Restore config files backed up by rustymetal launch (SHA-256 verified)
+
+Fine-Tune & Steering:
   lora-train    (lora_train)     Train a LoRA, QLoRA, DoRA, QDoRA, LoRA+, or IA3 adapter
   dpo-train     (dpo_train, dpo) Preference optimization (DPO, SimPO, ORPO) over LoRA / QLoRA / DoRA
   lora-merge    (lora_merge)     Merge a LoRA / DoRA / IA3 adapter into a dense safetensors checkpoint
   full-train    (full_train)     Full-parameter dense fine-tuning with f32 master weights
+  steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
+  abliterate                     Contrastive refusal-direction probing & directional residual steering
+  wsp                            Weight-space patching (auto-deloop, edit, discover, cache-prelude, apply-edits, export, verify-quant)
+
+Quantize & Prune:
   imatrix                        Collect bit-exact calibration importance matrices for GGUF quantisation
   hf-to-gguf    (hf_to_gguf)     Convert HF safetensors -> GGUF (f16, bf16, f32; optional --text-only)
   quantize                       Convert HF safetensors -> GGUF and quantise (Q4_K_M, Q5_K_M, Q3_K_M, ...)
   prune                          Structural model pruning (strip-vision, reap-collect, reap-slice, width-ridge)
-  eval-ppl      (eval_ppl, ppl)  Chunked perplexity and KL-divergence evaluation (reference perplexity method)
-  long-context  (long_context)   32k-128k+ benchmark, needle-in-a-haystack, exactness & profiler harness
-  steer         (steer_poc)      Orthogonal Procrustes residual-stream steering (identity/cross-layer/cross-model)
-  abliterate                     Contrastive refusal-direction probing & directional residual steering
-  wsp                            Weight-space patching (auto-deloop, edit, apply-edits, export, verify-quant)
-  device-info   (device_info)    Print Metal GPU limits, working set, RAM, and buffer-pool cap
+
+Bench & Diagnostics:
   doctor                         Host hardware, Metal wired limit, swap & header-only local model check
-  models        (model)          List, pull (hardened HTTPS), inspect, select, and remove local models
-  config                         Inspect and update persistent CLI settings (~/.config/rustymetal/config.json)
-  status                         Live loopback dashboard for a running rustymetal serve instance (--watch, --json)
-  daemon        (up, down)       Manage a background rustymetal serve daemon (start, stop, status, restart, logs)
-  launch                         Launch or configure coding agents (claude, aider, opencode, cline, open-webui, editor)
-  disconnect                     Restore config files backed up by rustymetal launch (SHA-256 verified)
-  setup                          Interactive Apple Silicon RAM-tier setup wizard & catalog recommender
+  device-info   (device_info)    Print Metal GPU limits, working set, RAM, and buffer-pool cap
   bench                          Consumer ScoreCard, throughput benchmark, Exact eval-v1 gates & optional --share
   tune                           Opt-in bounded T1 & serve knob hill-climber with A-B-A bootstrap & safety gates
+  eval-ppl      (eval_ppl, ppl)  Chunked perplexity and KL-divergence evaluation (reference perplexity method)
+  long-context  (long_context)   32k-128k+ benchmark, needle-in-a-haystack, exactness & profiler harness
   bench-decode  (bench_decode)   Single-token decode throughput, kernel profile & reference logits hash
   bench-prefill (bench_prefill)  Prompt prefill throughput across sequence lengths
   bench-long    (bench_long)     Long-context prefill + decode benchmark

@@ -44,6 +44,9 @@ pub fn validate_kv_cli_flags(
     if tq4_protect_explicit && !kv.quant.is_some_and(|q| q.is_tq4()) {
         return Err(crate::kvcache::ERR_TQ4_PROTECT_REQUIRES_TQ4);
     }
+    if kv.sinks > 0 && kv.window.is_none() {
+        return Err("--kv-sinks requires --kv-window");
+    }
     Ok(())
 }
 
