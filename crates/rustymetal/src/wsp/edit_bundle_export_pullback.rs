@@ -523,6 +523,11 @@ pub(super) fn effective_dir_f64_header_only(
             "wsp export: ProjectColumns pullback is unsupported on looped checkpoint (layer {layer}, arch {arch:?}); export precomputed AddLowRank factors instead"
         )));
     }
+    if headers.has_multistream_glm() {
+        return Err(Error::Unsupported(format!(
+            "wsp export: ProjectColumns pullback is unsupported on multistream GLM checkpoint (layer {layer}, arch {arch:?}); export precomputed AddLowRank factors instead"
+        )));
+    }
 
     if pb_arch == PullbackArch::Gemma4 {
         if matches!(module, EditModule::SharedExpert) {
