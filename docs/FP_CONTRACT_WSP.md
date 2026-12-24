@@ -504,8 +504,15 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
     before writing. It restores saved pre-frame values using their raw bits and pops the
     frame after all restores succeed. A restore-phase error can leave a partial unwind.
     The session retains the frame, advances `wsp_edit_epoch`, and leaves the model marked
-    as mutated with no verified patch digest. The C ABI has a separate
-    [KV-cache epoch](capi.md#weight-edit-sessions-weighteditsession-rx_wsp_) for its model slot.
+    as mutated with no verified patch digest. Apply errors that may leave a partial write
+    also advance `wsp_edit_epoch` and clear the verified digest.
+  - On an apply or rollback error that advances `wsp_edit_epoch`, the C ABI copies
+    `wsp_mutated()` to `wsp_dirty` and advances its separate
+    [KV-cache epoch](capi.md#weight-edit-sessions-weighteditsession-rx_wsp_) before returning
+    the error. A dirty apply error advances the session's expected cache epoch with the slot.
+    A dirty rollback error advances the session's expected epoch only if it matched the
+    slot before the increment. This preserves an existing session/slot epoch mismatch.
+    Errors that leave `wsp_edit_epoch` unchanged preserve the slot's epoch and dirty flag.
 
 ### 8.5 Nested Snapshots and `edits.json` Schema 2 (`wsp::session`, `wsp::report`)
 
