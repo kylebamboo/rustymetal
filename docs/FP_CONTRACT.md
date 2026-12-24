@@ -392,6 +392,10 @@ covers Exact TSQR, including the Phase 2 signed-weight and retained eigenvalue b
 The [Inkling 2 contract](FP_CONTRACT_INKLING2.md) covers physical-layer covariance
 from Exact virtual-slot taps.
 
+The [encoder WSP contract](FP_CONTRACT_ENCODERS.md#8-encoder-weight-space-patching-wspencodereditsession)
+covers EmbeddingGemma and T5 Exact probes, architecture-specific edit rules,
+bit-exact rollback, and single-file GGUF export.
+
 [Streaming WSP discovery](FP_CONTRACT_WSP.md#14-streaming-contrastive-discovery-wsp-discover)
 covers Exact GLM Loop taps, host F64 contrastive statistics, banded Exact factor
 construction, and the `wsp-lowrank-edit-v1` schema.
