@@ -79,6 +79,7 @@ pub struct WeightEditSession {
     pub(crate) applied_ops: Vec<EditOp>,
     pub(crate) decoder_prefix: String,
     pub(crate) moe_layout: report::MoeTensorLayout,
+    pub(crate) shared_expert_plural: bool,
     /// Deduplicated `(TargetKey, col_or_expert_idx) -> element_count` so repeat edits never double-count.
     pub(crate) unique_edited: BTreeMap<(TargetKey, usize), u64>,
     pub(crate) total_model_params: u64,
@@ -116,6 +117,7 @@ impl WeightEditSession {
             )));
         }
         let moe_layout = super::detach::infer_session_moe_layout(model);
+        let shared_expert_plural = super::detach::infer_shared_expert_plural(model);
         let pullback_gains = build_pullback_gains(model)?;
         Ok(Self {
             fingerprint: ModelFingerprint::of(model),
@@ -125,6 +127,7 @@ impl WeightEditSession {
             applied_ops: Vec::new(),
             decoder_prefix: model.decoder_prefix.clone(),
             moe_layout,
+            shared_expert_plural,
             unique_edited: BTreeMap::new(),
             total_model_params: count_model_params(model),
             protected_ffn_basis: BTreeMap::new(),

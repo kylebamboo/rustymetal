@@ -33,6 +33,16 @@ pub(crate) fn infer_session_moe_layout(model: &LlamaModel) -> super::report::Moe
     super::report::MoeTensorLayout::FusedV5
 }
 
+/// Infer whether a safetensors-backed MoE checkpoint uses plural `mlp.shared_experts.*` naming
+/// instead of singular `mlp.shared_expert.*`.
+pub(crate) fn infer_shared_expert_plural(model: &LlamaModel) -> bool {
+    let Some(dir) = model.source_dir.as_deref() else {
+        return false;
+    };
+    crate::finetune::export::read_patched_source_tensor_names(dir)
+        .is_ok_and(|names| names.iter().any(|n| n.contains(".mlp.shared_experts.")))
+}
+
 /// Returns `true` iff `model` has at least one dense float (`F32`/`F16`/`BF16`) MoE down-projection
 /// target (`Experts::Dense`), inspected strictly per layer.
 pub fn has_any_float_moe_target(model: &LlamaModel) -> bool {

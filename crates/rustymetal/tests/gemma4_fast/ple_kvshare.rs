@@ -395,9 +395,20 @@ fn gemma4_topology_and_lora_isolation() {
     };
     assert_unsup(serve_with_listener(TcpListener::bind("127.0.0.1:0").unwrap(), &mg, &tok, sc, None).err(), "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet");
     let r15 = |tool: &str| format!("Gemma 4 PLE / shared-KV models are not yet supported by {tool} (deferred to Slice 2)");
-    assert_unsup(WeightEditSession::new(&mg).err(), &r15("wsp"));
-    assert_unsup(mg.attention_weights_at(&[2, 5], &[0], &[0], 1).err(), &r15("attention/MLP probes"));
-    assert_unsup(mg.mlp_activations_at(&[2, 5], &[0], None, 1).err(), &r15("attention/MLP probes"));
+    assert!(WeightEditSession::new(&mg).is_ok());
+    let aw_g = mg.attention_weights_at(&[2, 5], &[0, 3], &[0, 1], 1).unwrap();
+    let aw_c = mc.attention_weights_at(&[2, 5], &[0, 3], &[0, 1], 1).unwrap();
+    for (g, c) in aw_g.iter().zip(&aw_c) {
+        assert_eq!(g.as_ref().unwrap().weights.to_bits().unwrap(), c.as_ref().unwrap().weights.to_bits().unwrap());
+    }
+    let mp_g = mg.mlp_activations_at(&[2, 5], &[0, 3], None, 1).unwrap();
+    let mp_c = mc.mlp_activations_at(&[2, 5], &[0, 3], None, 1).unwrap();
+    for (g, c) in mp_g.iter().zip(&mp_c) {
+        let (rustymetal::steer::MlpActivationKind::Dense { act: ag }, rustymetal::steer::MlpActivationKind::Dense { act: ac }) = (&g.kind, &c.kind) else {
+            panic!("expected dense Gemma 4 E2B MLP tap");
+        };
+        assert_eq!(ag.to_bits().unwrap(), ac.to_bits().unwrap());
+    }
     assert_unsup(ImatrixCollector::new(&mg, &CollectOptions::default()).err(), &r15("imatrix"));
 
     for bad_t in ["per_layer_projection", "per_layer_input_gate", "per_layer_model_projection", "blk.0.proj"] {
@@ -506,6 +517,7 @@ fn gemma4_fusion_kv_savings_and_cli_refusals() {
     ck1(&["generate", r1_s, "hi"], "Gemma 4 topology: num_kv_shared_layers (4) must be < num_hidden_layers (4)");
     ck1(&["serve", "-m", ok_s, "--port", "0", "--slots", "2"], "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build");
     ck1(&["lora-train", "--targets", "per_layer_projection", "--data", c_s, "--out", ad_s, ok_s], "Gemma 4 per-layer embedding (PLE) projections do not support LoRA adapters");
-    ck1(&["wsp", "auto-deloop", "--model", st_s, "--prompts", p_s, "--budget", "10"], "Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)");
+    let ad_probe = Command::new(env!("CARGO_BIN_EXE_rustymetal")).args(["wsp", "auto-deloop", "--model", st_s, "--prompts", p_s, "--budget", "10"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&ad_probe.stderr).contains("deferred to Slice 2"), "wsp must no longer refuse Gemma 4 PLE / shared-KV");
     ck1(&["imatrix", "-c", "1", "-f", c_s, "-o", im_s, st_s], "Gemma 4 PLE / shared-KV models are not yet supported by imatrix (deferred to Slice 2)");
 }

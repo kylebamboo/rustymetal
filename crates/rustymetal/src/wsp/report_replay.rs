@@ -49,6 +49,17 @@ fn check_op_target_in_model(
             true
         } else {
             match &entry.op {
+                EditOp::ProjectColumns { layer, target: ColumnTarget::SharedExpert, .. }
+                | EditOp::ScaleColumns { layer, target: ColumnTarget::SharedExpert, .. }
+                | EditOp::AddRank1 { layer, target: ColumnTarget::SharedExpert, .. }
+                | EditOp::AddLowRank { layer, target: ColumnTarget::SharedExpert, .. } => {
+                    let lp = format!("{}layers.{layer}", model.decoder_prefix);
+                    let (a, b) = (
+                        format!("{lp}.mlp.shared_expert.down_proj.weight"),
+                        format!("{lp}.mlp.shared_experts.down_proj.weight"),
+                    );
+                    (st_name == a || st_name == b) && (names.contains(&a) || names.contains(&b))
+                }
                 EditOp::ProjectExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. }
                 | EditOp::ScaleExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. }
                 | EditOp::AddExpertLowRank { layer, target: ExpertTarget::MoeDown, expert, .. } => {
@@ -298,11 +309,22 @@ pub fn collect_patched_tensors(
         let (name, source) = match key {
             TargetKey::AttnOut(_)
             | TargetKey::LinearAttnOut(_)
-            | TargetKey::DenseMlp(_)
-            | TargetKey::SharedExpert(_) => (
+            | TargetKey::DenseMlp(_) => (
                 key.hf_tensor_name_for(p, session.moe_layout, is_inkling2),
                 PatchSource::Whole(w.clone()),
             ),
+            TargetKey::SharedExpert(_) => {
+                let sing = format!("{lp}.mlp.shared_expert.down_proj.weight");
+                let plur = format!("{lp}.mlp.shared_experts.down_proj.weight");
+                let chosen = if src_names.contains(&sing) {
+                    sing
+                } else if src_names.contains(&plur) || session.shared_expert_plural {
+                    plur
+                } else {
+                    sing
+                };
+                (chosen, PatchSource::Whole(w.clone()))
+            }
             TargetKey::Gemma4DownExpsScale(_) => {
                 let name = key.hf_tensor_name_for(p, session.moe_layout, is_inkling2);
                 if !seen_names.insert(name.clone()) {

@@ -106,13 +106,16 @@ struct SlotTaps {
     router_w_eff: Option<Array>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ProbeMode {
     Full,
     LayerFiltered {
         target_phys_layer: usize,
         include_moe: bool,
         capture_all_slot_routers: bool,
+    },
+    MoeCov {
+        target_mask: Vec<bool>,
     },
     RouterOnly,
 }
@@ -333,14 +336,19 @@ fn tap_slot_for(
             return Ok(());
         }
         let Some((il, ip)) = s.current_slot else { return Ok(()) };
-        match s.mode {
+        match &s.mode {
             ProbeMode::Full => {}
             ProbeMode::RouterOnly => return Ok(()),
             ProbeMode::LayerFiltered { target_phys_layer, include_moe, .. } => {
-                if ip != target_phys_layer {
+                if ip != *target_phys_layer {
                     return Ok(());
                 }
-                if is_moe_act && !include_moe {
+                if is_moe_act && !*include_moe {
+                    return Ok(());
+                }
+            }
+            ProbeMode::MoeCov { target_mask } => {
+                if !is_moe_act || !target_mask.get(ip).copied().unwrap_or(false) {
                     return Ok(());
                 }
             }
@@ -372,7 +380,7 @@ pub(crate) fn tap_router(idx: &Array, w_raw: &Array, w_eff: &Array) -> Result<()
         let mut borrow = c.borrow_mut();
         let Some(s) = borrow.as_mut() else { return Ok(()) };
         let Some((il, ip)) = s.current_slot else { return Ok(()) };
-        let (want_raw, want_eff) = match s.mode {
+        let (want_raw, want_eff) = match &s.mode {
             ProbeMode::Full => (true, s.target == WspProbeTarget::Moe),
             ProbeMode::RouterOnly => (true, false),
             ProbeMode::LayerFiltered {
@@ -380,22 +388,28 @@ pub(crate) fn tap_router(idx: &Array, w_raw: &Array, w_eff: &Array) -> Result<()
                 include_moe,
                 capture_all_slot_routers,
             } => {
-                if ip == target_phys_layer {
-                    (true, s.target == WspProbeTarget::Moe && include_moe)
-                } else if capture_all_slot_routers {
+                if ip == *target_phys_layer {
+                    (true, s.target == WspProbeTarget::Moe && *include_moe)
+                } else if *capture_all_slot_routers {
                     (true, false)
                 } else {
                     (false, false)
                 }
             }
+            ProbeMode::MoeCov { target_mask } => {
+                let hit = target_mask.get(ip).copied().unwrap_or(false);
+                (false, hit)
+            }
         };
-        if !want_raw {
+        if !want_raw && !want_eff {
             return Ok(());
         }
         let s_idx = lazy_slice_queries(idx, s.seq_len, &s.select)?;
-        let s_raw = lazy_slice_queries(w_raw, s.seq_len, &s.select)?;
         s.slots[il].router_idx = Some(s_idx);
-        s.slots[il].router_w_raw = Some(s_raw);
+        if want_raw {
+            let s_raw = lazy_slice_queries(w_raw, s.seq_len, &s.select)?;
+            s.slots[il].router_w_raw = Some(s_raw);
+        }
         if want_eff {
             let s_eff = lazy_slice_queries(w_eff, s.seq_len, &s.select)?;
             s.slots[il].router_w_eff = Some(s_eff);
@@ -639,4 +653,90 @@ pub fn probe_inkling2_router_only(
     let _hidden = super::forward_hidden(model, ink, tokens, 1, None)?;
     drop(_hidden);
     guard.finish_router_only()
+}
+
+/// Evaluated raw pre-`down` MoE activations for one Inkling 2 virtual slot.
+pub(crate) struct Inkling2MoeCovSlotTap {
+    pub phys_layer: usize,
+    pub idx: Array,
+    pub w_eff: Array,
+    pub act: Array,
+}
+
+/// Logits-free, layer-filtered cacheless Exact Inkling 2 probe returning evaluated raw
+/// `(idx, w_eff, act)` tensors across all virtual slots whose physical layer is in
+/// `target_phys_layers` (in ascending virtual-slot order `il in 0..N_slot`, enforcing the
+/// `512 MiB` tap cap).
+pub(crate) fn probe_inkling2_moe_cov_taps(
+    model: &LlamaModel,
+    tokens: &[u32],
+    target_phys_layers: &[usize],
+) -> Result<Vec<Inkling2MoeCovSlotTap>> {
+    let Some(ink) = &model.inkling2 else {
+        return Err(Error::Unsupported("inkling2 wsp probe requires an Inkling 2 model".into()));
+    };
+    if tokens.is_empty() {
+        return Err(Error::InvalidArgument("inkling2 wsp probe requires non-empty tokens".into()));
+    }
+    let n_phys = ink.layers.len();
+    let mut target_mask = vec![false; n_phys];
+    for &l in target_phys_layers {
+        if l >= n_phys {
+            return Err(Error::InvalidArgument(format!("inkling2 wsp probe: target_phys_layer {l} >= {n_phys}")));
+        }
+        if !matches!(&ink.layers[l].moe.down, Experts::Dense { w } if w.dtype().is_float()) {
+            return Err(Error::Unsupported(format!(
+                "wsp build-cov: layer {l} Inkling 2 MoE down requires float Experts::Dense"
+            )));
+        }
+        target_mask[l] = true;
+    }
+    let n_slots = ink.config.cache_slots();
+    let (num_experts, top_k) = model.moe_geometry();
+    let guard = ProbeStepGuard::install(ActiveProbe {
+        mode: ProbeMode::MoeCov { target_mask: target_mask.clone() },
+        target: WspProbeTarget::Moe,
+        seq_len: tokens.len(),
+        n_slots,
+        n_phys,
+        num_experts,
+        top_k,
+        query_positions: (0..tokens.len()).collect(),
+        select: QuerySelect::Contiguous { lo: 0, hi: tokens.len() },
+        current_slot: None,
+        slots: (0..n_slots).map(|_| SlotTaps::default()).collect(),
+    })?;
+    let _hidden = super::forward_hidden(model, ink, tokens, 1, None)?;
+    drop(_hidden);
+    let state = guard.take_state()?;
+    let mut total_bytes: usize = 0;
+    let mut roots: Vec<&Array> = Vec::new();
+    for st in &state.slots {
+        for a in [&st.moe_act, &st.router_idx, &st.router_w_eff].into_iter().flatten() {
+            let nb = a.size().checked_mul(a.dtype().size())
+                .ok_or_else(|| Error::InvalidArgument("wsp_probe: tap byte count overflow".into()))?;
+            total_bytes = total_bytes.checked_add(nb)
+                .ok_or_else(|| Error::InvalidArgument("wsp_probe: tap byte count overflow".into()))?;
+            if total_bytes > MAX_PROBE_TAP_BYTES {
+                return Err(Error::InvalidArgument(format!("wsp_probe: tap {total_bytes} B > 512 MiB cap")));
+            }
+            roots.push(a);
+        }
+    }
+    if !roots.is_empty() {
+        crate::eval(&roots)?;
+    }
+    let mut out = Vec::new();
+    for (il, mut st) in state.slots.into_iter().enumerate() {
+        if !st.seen {
+            return Err(Error::Internal(format!("inkling2 WSP probe: virtual slot {il} was not visited during forward")));
+        }
+        if target_mask[st.phys_layer] {
+            let idx = st.router_idx.take().ok_or_else(|| Error::Internal(format!("inkling2 WSP probe: missing router idx at slot {il}")))?;
+            let w_eff = st.router_w_eff.take().ok_or_else(|| Error::Internal(format!("inkling2 WSP probe: missing router w_eff at slot {il}")))?;
+            let act = st.moe_act.take().ok_or_else(|| Error::Internal(format!("inkling2 WSP probe: missing moe_act at slot {il}")))?;
+            out.push(Inkling2MoeCovSlotTap { phys_layer: st.phys_layer, idx, w_eff, act });
+        }
+    }
+    Ok(out)
 }

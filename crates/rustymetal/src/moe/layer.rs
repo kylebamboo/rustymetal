@@ -417,10 +417,30 @@ impl SparseMoe {
                 Experts::load_hf_per_expert(w, &ep, "down_proj", cfg.num_experts)?,
             )
         };
-        let shared = if w.contains(&format!("{p}.shared_expert.gate_proj.weight")) {
-            let (gp, up, dn) = (lin(&format!("{p}.shared_expert.gate_proj"))?, lin(&format!("{p}.shared_expert.up_proj"))?, lin(&format!("{p}.shared_expert.down_proj"))?);
-            let g = if w.contains(&format!("{p}.shared_expert_gate.weight")) {
+        let (sh_sing_pfx, sh_plur_pfx) = (format!("{p}.shared_expert."), format!("{p}.shared_experts."));
+        let has_sing = w.names().any(|n| n.starts_with(&sh_sing_pfx));
+        let has_plur = w.names().any(|n| n.starts_with(&sh_plur_pfx));
+        if has_sing && has_plur {
+            return Err(Error::Format(format!("{p}: ambiguous shared_expert and shared_experts weights")));
+        }
+        let sh_stem = if has_plur { "shared_experts" } else { "shared_expert" };
+        let (sh_gate_sing, sh_gate_plur) = (
+            format!("{p}.shared_expert_gate.weight"),
+            format!("{p}.shared_experts_gate.weight"),
+        );
+        if w.contains(&sh_gate_sing) && w.contains(&sh_gate_plur) {
+            return Err(Error::Format(format!("{p}: ambiguous shared_expert_gate and shared_experts_gate weights")));
+        }
+        let shared = if w.contains(&format!("{p}.{sh_stem}.gate_proj.weight")) {
+            let (gp, up, dn) = (
+                lin(&format!("{p}.{sh_stem}.gate_proj"))?,
+                lin(&format!("{p}.{sh_stem}.up_proj"))?,
+                lin(&format!("{p}.{sh_stem}.down_proj"))?,
+            );
+            let g = if w.contains(&sh_gate_sing) {
                 Some(lin(&format!("{p}.shared_expert_gate"))?)
+            } else if w.contains(&sh_gate_plur) {
+                Some(lin(&format!("{p}.shared_experts_gate"))?)
             } else {
                 None
             };
@@ -439,14 +459,12 @@ impl SparseMoe {
             }
             Some(SharedExpert { mlp: Mlp { gate_up: crate::nn::Projections::new(vec![gp, up])?, down: dn }, gate: g })
         } else {
-            let shared_pfx = format!("{p}.shared_expert.");
-            let sh_gate = format!("{p}.shared_expert_gate.weight");
-            if w.names().any(|n| n.starts_with(&shared_pfx)) || w.contains(&sh_gate) {
-                return Err(Error::Format(format!("{p}: incomplete shared_expert weights")));
+            if has_sing || has_plur || w.contains(&sh_gate_sing) || w.contains(&sh_gate_plur) {
+                return Err(Error::Format(format!("{p}: incomplete {sh_stem} weights")));
             }
             if let Some(want_si) = cfg.shared_intermediate_size {
                 return Err(Error::Format(format!(
-                    "{p}: config sets shared_expert_intermediate_size = {want_si}, but {p}.shared_expert.gate_proj.weight is missing"
+                    "{p}: config sets shared_expert_intermediate_size = {want_si}, but {p}.{sh_stem}.gate_proj.weight is missing"
                 )));
             }
             None
