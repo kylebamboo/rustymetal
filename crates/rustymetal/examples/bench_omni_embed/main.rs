@@ -306,7 +306,7 @@ fn main() -> Result<()> {
             println!("  [T2] image (224x224, {img_toks} toks): {med:7.2} ms/img ({:.1} imgs/s)", 1e3 / med.max(1e-6));
             records.push(format!("{{\"bench_kind\":\"embedding_omni\",\"track\":2,\"modality\":\"image\",\"model\":{model_name:?},\"arch\":{:?},\"mode\":{:?},\"tokens\":{img_toks},\"ms_per_item\":{med:.3}}}", target.arch_name(), format!("{exec_mode:?}")));
             for n_frames in [8usize, 16] {
-                let frames: Vec<RgbImage> = (0..n_frames).map(|f| synth_video_frame(0, f, 112, 112)).collect();
+                let frames: Vec<RgbImage> = (0..n_frames).map(|f| synth_fixture_image(0, f, 112, 112)).collect();
                 let (med, v_toks) = bench_media(&frames)?;
                 println!("  [T2] video ({n_frames}f 112x112, {v_toks} toks): {med:7.2} ms/vid ({:.1} frames/s)", n_frames as f64 * 1e3 / med.max(1e-6));
                 records.push(format!("{{\"bench_kind\":\"embedding_omni\",\"track\":2,\"modality\":\"video\",\"frames\":{n_frames},\"model\":{model_name:?},\"arch\":{:?},\"mode\":{:?},\"tokens\":{v_toks},\"ms_per_item\":{med:.3}}}", target.arch_name(), format!("{exec_mode:?}")));
