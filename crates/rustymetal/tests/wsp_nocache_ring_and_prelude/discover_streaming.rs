@@ -562,45 +562,72 @@ fn discover_round1_fixes_coda_parity_gate_mode_mtp_mask_loop_cycles_and_slope() 
     .unwrap_err();
     assert!(matches!(err_dup, Error::Format(ref m) if m.contains("duplicate loop_region_gate")), "got {err_dup:?}");
 
-    // 4. Must-fix #7: Finite-difference applied-edit directional slope check on real coda `o_proj`
-    //    from `em1`: E(alpha) = ||(W + alpha * P Q^T) v||_2^2 where v = Q[:, 0].
+    // 4. Must-fix #2 (Round 2): Real perturbed `MatmulImpl::Exact` directional-slope check on a copy
+    //    of coda `layer3.self_attn.o_proj` using reloaded `load_lowrank_edit_v1` `P`, `Q` factors
+    //    (`W + eps * P Q^T` vs `W - eps * P Q^T` through `Exact` matmul, GPU == CPU 0-ULP).
     let target = em1.targets.iter().find(|t| t.name == "layer3.self_attn.o_proj").unwrap();
     let cat = ShardCatalog::open_dir(&d_mtp).unwrap();
-    let w_arr = cat.read_array_unmapped("model.layers.3.self_attn.o_proj.weight", Device::Cpu).unwrap();
-    let w_f32 = w_arr.try_astype(rustymetal::Dtype::F32).unwrap().to_vec().unwrap();
     let (out_d, in_d, r) = (target.out_features, target.in_features, target.rank);
-    let v: Vec<f64> = (0..in_d).map(|c| f64::from(target.q_f32[c * r])).collect();
-    let eval_energy = |alpha: f64| -> f64 {
-        let mut qtv = vec![0.0_f64; r];
-        for (k, qk) in qtv.iter_mut().enumerate() {
-            for (c, &vc) in v.iter().enumerate() {
-                *qk += f64::from(target.q_f32[c * r + k]) * vc;
-            }
-        }
-        let mut e = 0.0_f64;
-        for row in 0..out_d {
-            let mut y = 0.0_f64;
-            for (c, &vc) in v.iter().enumerate() {
-                y += f64::from(w_f32[row * in_d + c]) * vc;
-            }
-            let mut dy = 0.0_f64;
-            for (k, &qk) in qtv.iter().enumerate() {
-                dy += f64::from(target.p_f32[row * r + k]) * qk;
-            }
-            let tot = y + alpha * dy;
-            e += tot * tot;
-        }
-        e
-    };
-    let e0 = eval_energy(0.0);
-    let e1 = eval_energy(1.0);
-    assert!(e0 > 1e-6 && e1 < 1e-6 * e0, "applied rank-r edit must suppress discovered direction: e0={e0}, e1={e1}");
-    let eps = 1e-5_f64;
-    let fd_slope = (eval_energy(eps) - eval_energy(-eps)) / (2.0 * eps);
-    let analytic_slope = -2.0 * e0;
-    assert!(fd_slope < 0.0, "directional slope must be strictly negative, got {fd_slope}");
-    assert!(
-        (fd_slope - analytic_slope).abs() <= 1e-4 * analytic_slope.abs(),
-        "FD slope {fd_slope} must match analytic slope {analytic_slope}"
-    );
+    let v_f32: Vec<f32> = (0..in_d).map(|c| target.q_f32[c * r]).collect();
+
+    let mut bits_by_dev = Vec::new();
+    for dev in [Device::Cpu, Device::Gpu] {
+        let w_arr = cat
+            .read_array_unmapped("model.layers.3.self_attn.o_proj.weight", dev)
+            .unwrap()
+            .try_astype(rustymetal::Dtype::F32)
+            .unwrap();
+        let p_arr = rustymetal::Array::from_slice(&target.p_f32, &[out_d, r], dev).unwrap();
+        let q_arr = rustymetal::Array::from_slice(&target.q_f32, &[in_d, r], dev).unwrap();
+        let v_arr = rustymetal::Array::from_slice(&v_f32, &[in_d, 1], dev).unwrap();
+        let delta_w = rustymetal::MatmulImpl::Exact
+            .matmul(&p_arr, &q_arr.try_transpose(&[1, 0]).unwrap())
+            .unwrap();
+
+        let eval_exact = |alpha: f32| -> (f64, Vec<u32>) {
+            let scale = rustymetal::Array::from_slice(&[alpha], &[1, 1], dev).unwrap();
+            let step = delta_w.try_binary(&scale, rustymetal::BinaryOp::Mul).unwrap();
+            let w_pert = w_arr.try_binary(&step, rustymetal::BinaryOp::Add).unwrap();
+            let y = rustymetal::MatmulImpl::Exact.matmul(&w_pert, &v_arr).unwrap();
+            rustymetal::eval(&[&y]).unwrap();
+            let vals = y.to_vec().unwrap();
+            let bits = y.to_bits().unwrap();
+            let energy: f64 = vals.iter().map(|&val| f64::from(val) * f64::from(val)).sum();
+            (energy, bits)
+        };
+
+        let y0_arr = rustymetal::MatmulImpl::Exact.matmul(&w_arr, &v_arr).unwrap();
+        let dy_arr = rustymetal::MatmulImpl::Exact.matmul(&delta_w, &v_arr).unwrap();
+        rustymetal::eval(&[&y0_arr, &dy_arr]).unwrap();
+        let y0_vals = y0_arr.to_vec().unwrap();
+        let dy_vals = dy_arr.to_vec().unwrap();
+
+        let (e0, _) = eval_exact(0.0);
+        let (e1, _) = eval_exact(1.0);
+        assert!(
+            e0 > 1e-6 && e1 < 1e-6 * e0,
+            "applied Exact rank-r edit must suppress discovered direction: e0={e0}, e1={e1}"
+        );
+        let eps = 1e-2_f32;
+        let (e_plus, bits_plus) = eval_exact(eps);
+        let (e_minus, bits_minus) = eval_exact(-eps);
+        let fd_slope = (e_plus - e_minus) / (2.0 * f64::from(eps));
+        let analytic_slope: f64 = y0_vals
+            .iter()
+            .zip(&dy_vals)
+            .map(|(&y, &dy)| 2.0 * f64::from(y) * f64::from(dy))
+            .sum();
+        assert!(fd_slope < 0.0, "Exact perturbed directional slope must be strictly negative, got {fd_slope}");
+        assert!(
+            (analytic_slope - (-2.0 * e0)).abs() <= 1e-4 * e0,
+            "analytic slope {analytic_slope} must match -2*e0 = {}",
+            -2.0 * e0
+        );
+        assert!(
+            (fd_slope - analytic_slope).abs() <= 1e-3 * analytic_slope.abs(),
+            "Exact FD slope {fd_slope} must match analytic slope {analytic_slope} within 1e-3 rel"
+        );
+        bits_by_dev.push((bits_plus, bits_minus));
+    }
+    assert_eq!(bits_by_dev[0], bits_by_dev[1], "perturbed Exact projections must be 0-ULP GPU == CPU");
 }

@@ -1322,7 +1322,7 @@ and dtypes. After reading `seq_lens` it rejects values greater than `S`. Prompt 
 tokenizer digests are syntax-checked provenance fields. The loader's expected model
 spec compares the weight identity and model geometry. [Bundle implementation](../crates/rustymetal/src/wsp/prelude.rs)
 
-### Streaming contrastive discovery (`wsp discover`)
+## 14. Streaming contrastive discovery (`wsp discover`)
 
 - **Schedule and Exact taps.** `rustymetal wsp discover` (`wsp/discover.rs`) streams
   one batched contrastive forward pass over `glm_loop` / `glm_loop_text` checkpoints
@@ -1342,30 +1342,55 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   up to `1`). Rows with `mtp_len == 0` are skipped in both cohorts; when `S == 1` or
   either cohort has zero valid MTP pairs, `mtp78` emits exact `0.0_f32` `P` and `Q`
   factors without fabricating padded pairs.
-- **T0 `f64` incremental QR and weight-aware SVD.** Host contrastive statistics use
-  plain IEEE-754 `f64` `+ - * /` and `reference::ops::sqrt_f64` (zero platform libm,
-  zero FMA). Each target streams one prompt vector at a time into a bounded
-  `IncrementalContrastSketch` (two-pass Modified Gram-Schmidt + in-place symmetric
-  cyclic Jacobi basis compression), extracts all positive-contrast covariance modes
-  `D_+ = Q_pos diag(λ) Q_pos^T` above the trace-energy floor
-  `1e-12 * max(tr_h, tr_b)` (canceling identical harmful/benign distributions
-  identically to zero and discarding benign-enriched variance), multiplies all
-  retained positive modes through `C = W Q_pos diag(√λ)` under `MatmulImpl::Exact`,
-  and computes top-`r` right singular vectors `V_r` via thin QR on `C` and Hestenes
-  one-sided Jacobi SVD on `R` — truncating to `rank` strictly after applying `W`.
-  Each singular vector is normalized and sign-canonicalized (largest-magnitude
-  component positive, tie-breaking on smallest index); rank-deficient trailing columns
-  are zero-padded, and non-finite activations, weights, or factors fail closed with
-  `Error::Format`.
+- **Exact feature-strip Gram-space protocol and cutoffs.** Host contrastive statistics
+  use plain IEEE-754 `f64` `+ - * /` and `reference::ops::sqrt_f64` (zero platform libm,
+  zero FMA) over feature strips of width `C <= 256` (`STRIP_WIDTH`), bounding every
+  `Array::to_vec()` host readback strictly to `<= 65,536 f32s` (`256 KiB`). Across all
+  `N = n_h + n_b + n_c` columns (`n_h, n_b <= 64` prompt/sub-chunk means centered by
+  the exact global benign token mean `mu_b`, plus optional Pass-1 carry columns `n_c`),
+  Phase 1 accumulates the exact symmetric `N x N` Gram matrix `G_in = X^T X` without
+  basis truncation or cohort insertion-order asymmetry. Phase 2 eigendecomposes `G_in`
+  via symmetric cyclic Jacobi (`JACOBI_TOL = 1e-14`, `<= 64` sweeps), retains all
+  `d_k > 1e-12 * d_max` (`GRAM_EIG_TOL`), forms `R_inv = U_{g,pos} diag(d_pos^{-1/2})`
+  and `C_diff = M^T S M` (`M = U_{g,pos} diag(d_pos^{1/2})`) with signed diagonal weights
+  `S`: `+w_cur / n_h` on harmful columns, `-w_cur / n_b` on benign columns, and
+  `+w_carry` on Pass-1 carry columns (`(w_cur, w_carry) = (0.5, 0.5)` when both are
+  present, `(0.0, 1.0)` for carry-only, `(1.0, 0.0)` for current-only). All positive
+  eigenmodes `lambda_k > 1e-12 * energy_ref` (`CONTRAST_ENERGY_TOL`) and
+  `lambda_k > 1e-15 * lambda_0` (`ZERO_COL_TOL`) are retained as
+  `A_pos = R_inv E_pos diag(sqrt(lambda_pos))`, where
+  `energy_ref = max(tr_h * w_cur / n_h, tr_b * w_cur / n_b) + tr_carry * w_carry` from
+  the diagonal of `G_in`. Identical harmful and benign distributions in any order cancel
+  identically to zero positive modes (`0.0_f32` `P` and `Q`).
+- **Weight-aware `F32` `MatmulImpl::Exact` projection and T0 `f64` reconstruction.**
+  Phase 3 materializes `F_pos = X A_pos` in `<= 4`-column micro-batches
+  (`F_POS_MICRO_BATCH = 4`, rounded once to `F32` per micro-batch), multiplies each
+  micro-batch by `W` (cast to `F32`) via `MatmulImpl::Exact` (`0-ULP` GPU == CPU),
+  accumulates `C_full` (`[p, out_dim]` `F32`) into the exact T0 `f64` Gram matrix
+  `G_pos_W = C_full^T C_full`, eigendecomposes `G_pos_W = Z diag(sigma^2) Z^T`, keeps up
+  to `rank` modes with `sigma_k^2 > 1e-12 * sigma_0^2`, and forms
+  `B_r = A_pos Z_r diag(sigma_r^{-1})`. Phase 4 reconstructs `V_r = X B_r` in T0 `f64`
+  in one feature-strip pass, re-orthonormalizes `V_r` in-place via two-pass Modified
+  Gram-Schmidt (dropping columns with residual norm `<= 1e-15 * orig_norm`), normalizes
+  and sign-canonicalizes each column (largest-magnitude entry positive, tie-breaking on
+  smallest index), and zero-pads trailing columns when rank-deficient. On Pass 1
+  (`!is_final_visit`), `p <= rank` carries `F_pos = X A_pos` directly with zero loss,
+  while `p > rank` scales each orthonormal `v_c` by exact T0 `f64`
+  `sqrt(v_c^T D_+ v_c) = ||A_pos^T G_in b_c||_2`. Non-finite activations, weights, carry
+  values, or factors fail closed with `Error::Format`.
 - **Accumulator RAM bound and `wsp-lowrank-edit-v1` rounding.** Before `StreamRing::open`,
   `preflight_discover_accum_budget` checks minimum `F32` loop-carry bytes across all
-  looped targets plus minimum simultaneous sketch/QR/SVD workspace against the hard
-  `25 MiB` cap (`MAX_DISCOVER_ACCUM_BYTES`), refusing infeasible `(rank, width)`
-  configurations with `Error::InvalidArgument`. During streaming, `AccumBudget`
-  retroactively compacts `CarrySketch::F64 -> F32` in deterministic key order and
-  accounts for all live workspace before fallible `try_reserve_exact` allocation.
-  Final factors `Q = V_r` (`[in, r]`) and `P = -W V_r` (`[out, r]`, with `-0.0`
-  normalized to `+0.0`) round once to `F32` and write atomically with required
-  metadata `rustymetal.format = "wsp-lowrank-edit-v1"`, `factor_layout = "dim_by_r"`,
-  `exec_mode = "exact"`, lowercase 64-hex `w0_sha256`, `rank`, and JSON `targets`
-  region map (`"loop" | "coda" | "mtp78"`), sorted numerically by `(layer, module)`.
+  looped targets plus exact worst-case simultaneous feature-strip Gram/SVD workspace
+  (`gram_transient_peak_bytes`, accounting for `seq_len` / strip readback, `mu_b`,
+  `N x N` Gram/Jacobi, `F_pos` micro-batch, `C_full`, `V_r`/`P`/`Q`, and column-by-column
+  carry conversion scratch) against the hard `25 MiB` cap (`MAX_DISCOVER_ACCUM_BYTES`),
+  refusing infeasible `(rank, width)` configurations with `Error::InvalidArgument`.
+  During streaming, `AccumBudget` tracks every live carry, active Pass-2 carry (consumed
+  by value and released before factor build), and transient allocation, retroactively
+  compacting stored `CarrySketch::F64 -> F32` column-by-column in deterministic key order
+  before any allocation could reach `25 MiB`. Final factors `Q = V_r` (`[in, r]`) and
+  `P = -W V_r` (`[out, r]`, with `-0.0` normalized to `+0.0`) round once to `F32` and
+  write atomically with required metadata `rustymetal.format = "wsp-lowrank-edit-v1"`,
+  `factor_layout = "dim_by_r"`, `exec_mode = "exact"`, lowercase 64-hex `w0_sha256`,
+  `rank`, and JSON `targets` region map (`"loop" | "coda" | "mtp78"`), sorted numerically
+  by `(layer, module)`.

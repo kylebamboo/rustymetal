@@ -226,7 +226,7 @@ pub fn run_streaming_discover_dir_with_final_hidden(
     if has_mtp {
         all_dims.extend(collect_target_dims(&catalog, prefix, std::iter::once(mtp_layer_idx))?);
     }
-    let _min_carry = preflight_discover_accum_budget(&loop_dims, &all_dims, opts.rank)?;
+    let _min_carry = preflight_discover_accum_budget(&loop_dims, &all_dims, opts.rank, bh, bb, opts.seq_len)?;
 
     let final_norm = if has_mtp {
         let w = catalog.read_array_unmapped(&format!("{prefix}norm.weight"), opts.device)?;
