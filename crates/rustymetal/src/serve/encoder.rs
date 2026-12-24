@@ -81,6 +81,10 @@ pub fn refuse_decoder_options(cfg: &ServeConfig) -> Result<()> {
     for (set, what) in [
         (!cfg.lora.is_empty() || cfg.lora_init_without_apply, "--lora (LoRA adapters)"),
         (cfg.mtp_draft_k.is_some(), "--mtp (MTP drafting)"),
+        (
+            cfg.pruned_draft_head.is_enabled() || cfg.pruned_draft_head_table.is_some(),
+            "--pruned-draft-head (MTP pruned draft head)",
+        ),
         (cfg.persist.slot_save_path.is_some(), "--slot-save-path"),
         (cfg.persist.cache_disk.is_some(), "--cache-disk"),
         (cfg.persist.context_shift, "--context-shift"),

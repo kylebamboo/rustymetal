@@ -148,6 +148,22 @@ impl Qwen4MtpHead {
         state: Option<&mut Qwen4MtpState>,
         compute_logits: bool,
     ) -> Result<(Array, Option<Array>)> {
+        let mode = if compute_logits {
+            crate::mtp::DraftLogitsMode::Full
+        } else {
+            crate::mtp::DraftLogitsMode::Skip
+        };
+        self.forward_step_with_head(model, res_hc_prev, next_tokens, state, mode)
+    }
+
+    pub(crate) fn forward_step_with_head(
+        &self,
+        model: &LlamaModel,
+        res_hc_prev: &Array,
+        next_tokens: &[u32],
+        state: Option<&mut Qwen4MtpState>,
+        logits_mode: crate::mtp::DraftLogitsMode<'_>,
+    ) -> Result<(Array, Option<Array>)> {
         let &[b, t, hc, d] = res_hc_prev.shape() else {
             return Err(Error::InvalidArgument(format!(
                 "Qwen4MtpHead expects res_hc_prev [B, T, Hc, D], got {:?}",
@@ -311,13 +327,18 @@ impl Qwen4MtpHead {
         };
         res_hc = hc_combine_fused(&res_hc, &y_ffn, &inj_ffn)?;
 
-        if !compute_logits {
+        if matches!(logits_mode, crate::mtp::DraftLogitsMode::Skip) {
             return Ok((res_hc, None));
         }
 
-        // 4. `hc_head` + shared `model.head` (`output.weight`)
+        // 4. `hc_head` + shared `model.head` (`output.weight`) or pruned draft head
         let (h_mtp, _) = self.hc_head.forward_with_unit(&res_hc, model.effective_matmul(), unit_d)?;
-        let logits = model.logits_from_hidden(&h_mtp.try_reshape(&[b * t, d])?)?;
+        let h_2d = h_mtp.try_reshape(&[b * t, d])?;
+        let logits = match logits_mode {
+            crate::mtp::DraftLogitsMode::Skip => unreachable!(),
+            crate::mtp::DraftLogitsMode::Full => model.logits_from_hidden(&h_2d)?,
+            crate::mtp::DraftLogitsMode::Pruned(ph) => ph.forward_with(&h_2d, model.effective_matmul())?,
+        };
         Ok((res_hc, Some(logits)))
     }
 

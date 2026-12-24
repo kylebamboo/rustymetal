@@ -97,3 +97,61 @@ fn mtp_min_accept_models_config_cli_refusal_and_file_validation() {
         "expected pinned range message, got:\n{stderr}"
     );
 }
+
+#[test]
+fn pruned_draft_head_cli_refuses_invalid_with_pinned_string_and_exit_2() {
+    let missing = "/nonexistent/rustymetal-pruned-head-test-model.gguf";
+    for bad in ["128", "1024", "yes", "AUTO"] {
+        let want = format!("serve: --pruned-draft-head must be off, 256, 512, or auto, got \"{bad}\"");
+        let inline = format!("--pruned-draft-head={bad}");
+        for (label, args) in [
+            ("split", vec!["serve", "--pruned-draft-head", bad, missing]),
+            ("inline", vec!["serve", inline.as_str(), missing]),
+        ] {
+            let (code, stderr) = run_bin(&args);
+            assert_eq!(code, Some(2), "{label} ({bad}): expected exit 2, got {code:?}; stderr:\n{stderr}");
+            assert!(stderr.contains(&want), "{label} ({bad}): expected {want:?}, got:\n{stderr}");
+        }
+    }
+
+    for good in ["off", "256", "512", "auto"] {
+        let (code, stderr) = run_bin(&["serve", "--port", "0", "--pruned-draft-head", good, missing]);
+        assert_ne!(
+            code,
+            Some(2),
+            "--pruned-draft-head {good}: should pass flag validation (fail only on missing model); stderr:\n{stderr}"
+        );
+    }
+
+    // --models-config refuses --pruned-draft-head on CLI and rejects bad JSON with exit 2.
+    let (code, stderr) = run_bin(&[
+        "serve",
+        "--models-config",
+        "/nonexistent/rustymetal-pruned-head-models.json",
+        "--port",
+        "0",
+        "--pruned-draft-head",
+        "256",
+    ]);
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("--pruned-draft-head (set") && stderr.contains("pruned_draft_head"),
+        "expected models-config refusal naming pruned_draft_head, got:\n{stderr}"
+    );
+
+    let dir = std::env::temp_dir().join(format!("rustymetal_pruned_head_cli_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad_cfg = dir.join("bad_pruned_head.json");
+    std::fs::write(
+        &bad_cfg,
+        r#"{ "models": [ { "alias": "a", "path": "/nonexistent/a.gguf", "pruned_draft_head": "128" } ] }"#,
+    )
+    .unwrap();
+    let (code, stderr) = run_bin(&["serve", "--models-config", bad_cfg.to_str().unwrap(), "--port", "0"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(2), "expected exit 2 on invalid JSON pruned_draft_head, got {code:?}; stderr:\n{stderr}");
+    assert!(
+        stderr.contains("serve: --pruned-draft-head must be off, 256, 512, or auto, got \"128\""),
+        "expected pinned message, got:\n{stderr}"
+    );
+}

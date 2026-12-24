@@ -12,8 +12,8 @@ use super::model::{Glm5Config, Glm5DsaBlock};
 use super::{DsaIndexShareCache, dsa_sparse_mla};
 use crate::grammar::{GrammarDraftProbe, VocabByteTrie};
 use crate::kvcache::KvCacheConfig;
-use crate::mtp::DraftSampling;
 use crate::mtp::cascade::{self, CascadeKv, CascadeMeta, ProposeArgs};
+use crate::mtp::{DraftLogitsMode, DraftSampling, PrunedDraftHead};
 use crate::nn::{FeedForward, Linear, LlamaModel, RmsNorm};
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 
@@ -275,6 +275,21 @@ impl Glm5MtpBlock {
         share_cache: Option<(&mut DsaIndexShareCache, usize)>,
         compute_logits: bool,
     ) -> Result<(Array, Option<Array>)> {
+        let mode = if compute_logits { DraftLogitsMode::Full } else { DraftLogitsMode::Skip };
+        self.forward_step_with_head(model, cfg, h_prev, next_tokens, state, share_cache, mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_step_with_head(
+        &self,
+        model: &LlamaModel,
+        cfg: &Glm5Config,
+        h_prev: &Array,
+        next_tokens: &[u32],
+        state: Option<(&mut Glm5MtpState, usize)>,
+        share_cache: Option<(&mut DsaIndexShareCache, usize)>,
+        logits_mode: DraftLogitsMode<'_>,
+    ) -> Result<(Array, Option<Array>)> {
         let (b, t, d) = match h_prev.shape() {
             &[b, t, d] => (b, t, d),
             &[b, t, _hc, d] => (b, t, d),
@@ -426,11 +441,18 @@ impl Glm5MtpBlock {
         let x_2d = x.try_reshape(&[b * t, d])?;
         let normed = self.head_norm.as_ref().unwrap_or(&model.norm).forward(&x_2d)?;
         let h_out = normed.try_reshape(&[b, t, d])?;
-        let logits = if compute_logits {
-            let raw = self.head_proj.as_ref().unwrap_or(model.head_linear()).forward_with(&normed, mm)?;
-            Some(model.head_post().apply(&raw)?)
-        } else {
-            None
+        let logits = match logits_mode {
+            DraftLogitsMode::Skip => None,
+            DraftLogitsMode::Full => {
+                let raw = self.head_proj.as_ref().unwrap_or(model.head_linear()).forward_with(&normed, mm)?;
+                Some(model.head_post().apply(&raw)?)
+            }
+            DraftLogitsMode::Pruned(ph) => {
+                let raw = ph.forward_with(&normed, mm)?;
+                let mut post = model.head_post();
+                post.vocab_slice = None;
+                Some(post.apply(&raw)?)
+            }
         };
 
         // Commit state & share cache only after every check and graph op succeeded so refused
@@ -510,10 +532,10 @@ impl Glm5MtpHead {
         self.check_state(state)?;
         self.preflight_blocks(model, state)?;
         let cfg = self.glm5_config(model)?;
-        let mut run = |st: &mut Glm5MtpState, m: usize, h: &Array, toks: &[u32], logits: bool| {
-            self.blocks[m].forward_step(model, cfg, h, toks, Some((st, m)), None, logits)
+        let mut run = |st: &mut Glm5MtpState, m: usize, h: &Array, toks: &[u32], mode: DraftLogitsMode<'_>| {
+            self.blocks[m].forward_step_with_head(model, cfg, h, toks, Some((st, m)), None, mode)
         };
-        cascade::populate(&mut run, state, h_seq, next_tokens, false)?;
+        cascade::populate(&mut run, state, h_seq, next_tokens, DraftLogitsMode::Skip)?;
         Ok(())
     }
 
@@ -544,6 +566,27 @@ impl Glm5MtpHead {
         sampling: Option<&DraftSampling<'_>>,
         p_min: f32,
     ) -> Result<Vec<u32>> {
+        self.propose_draft_with_sampling_and_head(
+            model, h_last, verified_tok, state, stop_ids, max_draft, grammar, sampling, p_min, None,
+        )
+    }
+
+    /// As [`Self::propose_draft_with_sampling`], optionally projecting greedy non-grammar steps
+    /// through a [`PrunedDraftHead`] and remapping subset indices back to full-vocab token IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_draft_with_sampling_and_head(
+        &self,
+        model: &LlamaModel,
+        h_last: &Array,
+        verified_tok: u32,
+        state: &mut Glm5MtpState,
+        stop_ids: &[u32],
+        max_draft: usize,
+        grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
+        sampling: Option<&DraftSampling<'_>>,
+        p_min: f32,
+        pruned_head: Option<&PrunedDraftHead>,
+    ) -> Result<Vec<u32>> {
         self.check_state(state)?;
         self.preflight_blocks(model, state)?;
         let cfg = self.glm5_config(model)?;
@@ -551,12 +594,22 @@ impl Glm5MtpHead {
         let mut share: Vec<DsaIndexShareCache> =
             (0..n).map(|_| DsaIndexShareCache::with_mtp_sharing(cfg.index_share_for_mtp_iteration)).collect();
         let mut runs = vec![0usize; n];
-        let mut run = |st: &mut Glm5MtpState, m: usize, h: &Array, toks: &[u32], logits: bool| {
+        let mut run = |st: &mut Glm5MtpState, m: usize, h: &Array, toks: &[u32], mode: DraftLogitsMode<'_>| {
             let iter = runs[m];
             runs[m] += 1;
-            self.blocks[m].forward_step(model, cfg, h, toks, Some((st, m)), Some((&mut share[m], iter)), logits)
+            self.blocks[m].forward_step_with_head(model, cfg, h, toks, Some((st, m)), Some((&mut share[m], iter)), mode)
         };
-        let args = ProposeArgs { h_last, verified_tok, stop_ids, max_draft, grammar, sampling, p_min };
+        let args = ProposeArgs {
+            vocab_size: model.config.vocab_size,
+            h_last,
+            verified_tok,
+            stop_ids,
+            max_draft,
+            grammar,
+            sampling,
+            p_min,
+            pruned_head,
+        };
         cascade::propose(&mut run, state, args)
     }
 }

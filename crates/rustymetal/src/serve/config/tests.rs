@@ -1,0 +1,309 @@
+use super::*;
+
+#[test]
+fn models_config_refuses_cli_flags_it_would_not_apply() {
+    assert!(check_models_config_cli_flags(["--models-config", "--host", "-p", "--metrics", "--memory-budget", "--api-key"]).is_ok());
+    let err = check_models_config_cli_flags(["--port", "--ctx-size", "--low-mem", "--ctx-size", "-m"]).unwrap_err().to_string();
+    assert!(err.contains("--ctx-size (set \"ctx_size\""), "{err}");
+    assert!(err.contains("--low-mem (no --models-config equivalent)"), "{err}");
+    assert!(err.contains("-m (set \"models[].path\" in the file)"), "{err}");
+    assert_eq!(err.matches("--ctx-size").count(), 1, "{err}");
+    assert!(!err.contains("--port ("), "{err}");
+}
+
+#[test]
+fn model_specs_take_an_alias_and_an_mmproj() {
+    let spec = |s: &str| parse_model_spec(s);
+    assert_eq!(spec("a.gguf"), (None, "a.gguf".into(), vec![]));
+    assert_eq!(spec("vl=/m/a.gguf"), (Some("vl".into()), "/m/a.gguf".into(), vec![]));
+    assert_eq!(spec("vl=/m/a.gguf,mmproj=/m/p.gguf"), (Some("vl".into()), "/m/a.gguf".into(), vec!["/m/p.gguf".into()]));
+    assert_eq!(
+        spec("omni=/m/a.gguf,mmproj=/m/vis.gguf,mmproj=/m/aud.gguf"),
+        (Some("omni".into()), "/m/a.gguf".into(), vec!["/m/vis.gguf".into(), "/m/aud.gguf".into()])
+    );
+    assert_eq!(spec("/m/a.gguf,mmproj=/m/p.gguf"), (None, "/m/a.gguf".into(), vec!["/m/p.gguf".into()]));
+    assert_eq!(spec("vl=/m/a.gguf,mmproj="), (Some("vl".into()), "/m/a.gguf".into(), vec![]), "an empty suffix is dropped");
+}
+
+#[test]
+fn mmproj_is_a_per_model_config_key_with_defaults() {
+    let cfg = parse_router_config_json(
+        r#"{ "defaults": { "image_max_tokens": 256 },
+             "models": [ { "alias": "vl", "path": "/m/a.gguf", "mmproj": "/m/p.gguf", "image_min_tokens": 8 },
+                         { "alias": "txt", "path": "/m/b.gguf" } ] }"#,
+    );
+    // limits inherited from defaults reach models with a projector and are ignored by the rest
+    let cfg = cfg.unwrap();
+    assert_eq!(cfg.models[0].image_tokens, (Some(8), Some(256)));
+    assert_eq!(cfg.models[1].image_tokens, (None, None));
+    // limits set on a model without a projector, and a projector under defaults, are refused
+    let bad = r#"{ "models": [ { "alias": "t", "path": "/m/b.gguf", "image_max_tokens": 64 } ] }"#;
+    assert!(parse_router_config_json(bad).unwrap_err().to_string().contains("need \"mmproj\""));
+    let bad = r#"{ "defaults": { "mmproj": "/m/p.gguf" }, "models": [ { "path": "/m/b.gguf" } ] }"#;
+    assert!(parse_router_config_json(bad).unwrap_err().to_string().contains("per-model"));
+    let cfg = parse_router_config_json(
+        r#"{ "models": [ { "alias": "vl", "path": "/m/a.gguf", "mmproj": "/m/p.gguf", "image_min_tokens": 8, "image_max_tokens": 64 },
+                         { "alias": "txt", "path": "/m/b.gguf" } ] }"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.models[0].mmproj, vec![PathBuf::from("/m/p.gguf")]);
+    assert_eq!(cfg.models[0].image_tokens, (Some(8), Some(64)));
+    assert!(cfg.models[1].mmproj.is_empty() && cfg.models[1].image_tokens == (None, None));
+    let dual = parse_router_config_json(
+        r#"{ "models": [ { "alias": "omni", "path": "/m/a.gguf", "mmproj": ["/m/vis.gguf", "/m/aud.gguf"], "embeddings": true, "pooling": "last" } ] }"#,
+    )
+    .unwrap();
+    assert_eq!(dual.models[0].mmproj, vec![PathBuf::from("/m/vis.gguf"), PathBuf::from("/m/aud.gguf")]);
+    assert!(dual.models[0].serve.embeddings_only);
+    assert_eq!(dual.models[0].serve.default_pooling, Some(crate::bert::Pooling::Last));
+    let err = check_models_config_cli_flags(["--mmproj", "--image-max-tokens"]).unwrap_err().to_string();
+    assert!(err.contains("--mmproj (set \"mmproj\""), "{err}");
+}
+
+#[test]
+fn parses_router_config_with_defaults_and_overrides() {
+    let cfg = parse_router_config_json(
+        r#"{
+            "host": "0.0.0.0",
+            "port": 9090,
+            "metrics": true,
+            "memory_budget": "48G",
+            "default_model": "chat",
+            "defaults": { "ctx_size": 8192, "prefill_chunk": 512, "max_queue_depth": 32 },
+            "models": [
+                { "alias": "chat", "path": "/tmp/a.gguf", "slots": 4, "weight": 3, "pinned": true },
+                { "alias": "embed", "path": "/tmp/b.gguf", "slots": 1, "preload": false }
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.router.host, "0.0.0.0");
+    assert_eq!(cfg.router.port, 9090);
+    assert!(cfg.router.metrics);
+    assert!(!cfg.router.auto_load);
+    assert_eq!(cfg.router.memory_budget_bytes, Some(48u64 << 30));
+    assert_eq!(cfg.models.len(), 2);
+    assert_eq!(cfg.models[0].serve.ctx_size, 8192);
+    assert_eq!(cfg.models[0].serve.prefill_chunk, 512);
+    assert_eq!(cfg.models[0].weight, 3);
+    assert!(cfg.models[0].pinned);
+    assert!(cfg.models[0].preload);
+    assert!(!cfg.models[1].preload);
+    assert_eq!(cfg.models[1].max_queue_depth, 32);
+}
+
+#[test]
+fn mtp_draft_p_min_validation_and_json_parsing() {
+    assert!(ServeConfig { mtp_draft_p_min: 0.0, ..ServeConfig::default() }.validate().is_ok());
+    assert!(ServeConfig { mtp_draft_p_min: 1.0, ..ServeConfig::default() }.validate().is_ok());
+    assert!(ServeConfig { mtp_draft_p_min: 1.5, ..ServeConfig::default() }.validate().is_err());
+    assert!(ServeConfig { mtp_draft_p_min: -0.1, ..ServeConfig::default() }.validate().is_err());
+    assert!(ServeConfig { mtp_draft_p_min: f32::NAN, ..ServeConfig::default() }.validate().is_err());
+
+    let cfg = parse_router_config_json(
+        r#"{
+            "defaults": { "mtp_draft_p_min": 0.35 },
+            "models": [
+                { "alias": "a", "path": "/tmp/a.gguf" },
+                { "alias": "b", "path": "/tmp/b.gguf", "mtp_draft_p_min": 0.75 }
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.models[0].serve.mtp_draft_p_min, 0.35);
+    assert_eq!(cfg.models[1].serve.mtp_draft_p_min, 0.75);
+
+    let err = check_models_config_cli_flags(["--mtp-p-min"]).unwrap_err().to_string();
+    assert!(
+        err.contains("--mtp-p-min (set \"mtp_draft_p_min\" in the file, per model or under \"defaults\")"),
+        "{err}"
+    );
+}
+
+#[test]
+fn prefill_time_budget_ms_json_validation_and_flag_allowed() {
+    let cfg = parse_router_config_json(r#"{ "models": [ { "alias": "a", "path": "/tmp/a.gguf" } ] }"#).unwrap();
+    assert_eq!(cfg.router.prefill_time_budget_ms, None);
+    assert!(cfg.router.validate().is_ok());
+
+    let cfg = parse_router_config_json(
+        r#"{ "prefill_time_budget_ms": 40, "models": [ { "alias": "a", "path": "/tmp/a.gguf" } ] }"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.router.prefill_time_budget_ms, Some(40));
+
+    let err = parse_router_config_json(
+        r#"{ "prefill_time_budget_ms": 0, "models": [ { "alias": "a", "path": "/tmp/a.gguf" } ] }"#,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(ref m) if m == "--prefill-time-budget-ms must be >= 1"), "{err:?}");
+    let err = RouterConfig { prefill_time_budget_ms: Some(0), ..RouterConfig::default() }.validate().unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(ref m) if m == "--prefill-time-budget-ms must be >= 1"), "{err:?}");
+    assert!(RouterConfig { prefill_time_budget_ms: Some(1), ..RouterConfig::default() }.validate().is_ok());
+
+    for bad in ["-1", "1.5", "\"40\"", "null_not_a_number"] {
+        let text = format!(
+            r#"{{ "prefill_time_budget_ms": {bad}, "models": [ {{ "alias": "a", "path": "/tmp/a.gguf" }} ] }}"#
+        );
+        assert!(parse_router_config_json(&text).is_err(), "{bad} should be refused");
+    }
+
+    assert!(check_models_config_cli_flags(["--models-config", "--prefill-time-budget-ms"]).is_ok());
+    let err = check_models_config_cli_flags(["--prefill-time-budget-ms", "--ctx-size"]).unwrap_err().to_string();
+    assert!(err.contains("--ctx-size (set \"ctx_size\""), "{err}");
+    assert!(!err.contains("--prefill-time-budget-ms ("), "refused list must not name it: {err}");
+}
+
+#[test]
+fn mtp_min_accept_validation_and_json_parsing() {
+    assert_eq!(ServeConfig::default().mtp_min_accept, crate::mtp::DEFAULT_MTP_MIN_ACCEPT);
+    assert!(ServeConfig { mtp_min_accept: 0.0, ..ServeConfig::default() }.validate().is_ok());
+    assert!(ServeConfig { mtp_min_accept: 0.12, ..ServeConfig::default() }.validate().is_ok());
+    assert!(ServeConfig { mtp_min_accept: 1.0, ..ServeConfig::default() }.validate().is_ok());
+    for bad in [-0.01f32, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = ServeConfig { mtp_min_accept: bad, ..ServeConfig::default() }
+            .validate()
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::InvalidArgument(ref m) if m == "--mtp-min-accept must be in [0, 1]"),
+            "expected pinned InvalidArgument for {bad}, got {err:?}"
+        );
+    }
+
+    let cfg = parse_router_config_json(
+        r#"{
+            "defaults": { "mtp_min_accept": 0.25 },
+            "models": [
+                { "alias": "a", "path": "/tmp/a.gguf" },
+                { "alias": "b", "path": "/tmp/b.gguf", "mtp_min_accept": 0.5 }
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.models[0].serve.mtp_min_accept, 0.25);
+    assert_eq!(cfg.models[1].serve.mtp_min_accept, 0.5);
+
+    for bad_json in ["-0.1", "1.5", "\"0.5\"", "true"] {
+        let text = format!(
+            r#"{{ "models": [ {{ "alias": "a", "path": "/tmp/a.gguf", "mtp_min_accept": {bad_json} }} ] }}"#
+        );
+        let err = parse_router_config_json(&text).unwrap_err();
+        assert!(matches!(err, crate::Error::InvalidArgument(_)), "{bad_json}: {err:?}");
+    }
+
+    let err = check_models_config_cli_flags(["--mtp-min-accept"]).unwrap_err().to_string();
+    assert!(
+        err.contains("--mtp-min-accept (set \"mtp_min_accept\" in the file, per model or under \"defaults\")"),
+        "{err}"
+    );
+}
+
+#[test]
+fn pruned_head_flag() {
+    use crate::mtp::PrunedDraftHeadMode;
+
+    // Default is off and no explicit table path.
+    let def = ServeConfig::default();
+    assert_eq!(def.pruned_draft_head, PrunedDraftHeadMode::Off);
+    assert_eq!(def.pruned_draft_head_table, None);
+
+    // Valid flag values.
+    assert_eq!(parse_pruned_draft_head("off").unwrap(), PrunedDraftHeadMode::Off);
+    assert_eq!(parse_pruned_draft_head("256").unwrap(), PrunedDraftHeadMode::Blocks256);
+    assert_eq!(parse_pruned_draft_head("512").unwrap(), PrunedDraftHeadMode::Blocks512);
+    assert_eq!(parse_pruned_draft_head("auto").unwrap(), PrunedDraftHeadMode::Auto);
+
+    // Invalid flag values refuse with the exact pinned string.
+    for val in ["", "0", "128", "384", "1024", "on", "true", "AUTO", "256 "] {
+        let err = parse_pruned_draft_head(val).unwrap_err();
+        let want = format!("serve: --pruned-draft-head must be off, 256, 512, or auto, got \"{val}\"");
+        assert!(
+            matches!(err, Error::InvalidArgument(ref m) if m == &want),
+            "val={val:?}: expected {want:?}, got {err:?}"
+        );
+    }
+
+    // Router JSON defaults + per-model overrides + table path.
+    let cfg = parse_router_config_json(
+        r#"{
+            "defaults": { "pruned_draft_head": "auto" },
+            "models": [
+                { "alias": "a", "path": "/tmp/a.gguf" },
+                { "alias": "b", "path": "/tmp/b.gguf", "pruned_draft_head": "256", "pruned_draft_head_table": "/tmp/freq.bin" },
+                { "alias": "c", "path": "/tmp/c.gguf", "pruned_draft_head": 512 }
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.models[0].serve.pruned_draft_head, PrunedDraftHeadMode::Auto);
+    assert_eq!(cfg.models[0].serve.pruned_draft_head_table, None);
+    assert_eq!(cfg.models[1].serve.pruned_draft_head, PrunedDraftHeadMode::Blocks256);
+    assert_eq!(cfg.models[1].serve.pruned_draft_head_table, Some(PathBuf::from("/tmp/freq.bin")));
+    assert_eq!(cfg.models[2].serve.pruned_draft_head, PrunedDraftHeadMode::Blocks512);
+
+    // Invalid JSON value refuses with exact pinned string.
+    let bad = r#"{ "models": [ { "alias": "a", "path": "/tmp/a.gguf", "pruned_draft_head": "128" } ] }"#;
+    let err = parse_router_config_json(bad).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref m) if m == "serve: --pruned-draft-head must be off, 256, 512, or auto, got \"128\""),
+        "{err:?}"
+    );
+
+    // Models-config CLI refusal maps both flags to their JSON keys.
+    let err = check_models_config_cli_flags(["--pruned-draft-head", "--pruned-draft-head-table"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--pruned-draft-head (set \"pruned_draft_head\" in the file, per model or under \"defaults\")"),
+        "{err}"
+    );
+    assert!(
+        err.contains("--pruned-draft-head-table (set \"pruned_draft_head_table\" in the file, per model or under \"defaults\")"),
+        "{err}"
+    );
+}
+
+#[test]
+fn rewind_ring_config() {
+    let def = ServeConfig::default();
+    assert_eq!(def.rewind_slots, None);
+    assert_eq!(def.rewind_budget_mib, None);
+    assert_eq!(def.effective_rewind_slots(), 4);
+    assert_eq!(def.effective_rewind_budget_mib(), 512);
+    assert!(def.validate().is_ok());
+
+    for ok in [0, 1, 4, 16] {
+        assert!(ServeConfig { rewind_slots: Some(ok), ..ServeConfig::default() }.validate().is_ok());
+    }
+    let err = ServeConfig { rewind_slots: Some(17), ..ServeConfig::default() }.validate().unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(ref m) if m == "--rewind-slots must be in 0..=16"), "{err:?}");
+
+    let cfg = parse_router_config_json(
+        r#"{
+            "defaults": { "rewind_slots": 2, "rewind_budget_mib": 256 },
+            "models": [
+                { "alias": "a", "path": "/tmp/a.gguf" },
+                { "alias": "b", "path": "/tmp/b.gguf", "rewind_slots": 8, "rewind_budget_mib": 1024 }
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.models[0].serve.rewind_slots, Some(2));
+    assert_eq!(cfg.models[0].serve.rewind_budget_mib, Some(256));
+    assert_eq!(cfg.models[1].serve.rewind_slots, Some(8));
+    assert_eq!(cfg.models[1].serve.rewind_budget_mib, Some(1024));
+
+    let bad = r#"{ "models": [ { "alias": "a", "path": "/tmp/a.gguf", "rewind_slots": 17 } ] }"#;
+    let err = parse_router_config_json(bad).unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(ref m) if m == "--rewind-slots must be in 0..=16"), "{err:?}");
+
+    let err = check_models_config_cli_flags(["--rewind-slots", "--rewind-budget-mib"]).unwrap_err().to_string();
+    assert!(
+        err.contains("--rewind-slots (set \"rewind_slots\" in the file, per model or under \"defaults\")"),
+        "{err}"
+    );
+    assert!(
+        err.contains("--rewind-budget-mib (set \"rewind_budget_mib\" in the file, per model or under \"defaults\")"),
+        "{err}"
+    );
+}

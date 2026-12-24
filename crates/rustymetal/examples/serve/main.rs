@@ -241,6 +241,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                         bad("a probability in [0, 1]");
                     }
                 }
+                "--pruned-draft-head" => {
+                    cfg.pruned_draft_head = rustymetal::serve::parse_pruned_draft_head(&val).unwrap_or_else(|e| {
+                        eprintln!("{e}");
+                        std::process::exit(2)
+                    });
+                }
+                "--pruned-draft-head-table" => cfg.pruned_draft_head_table = Some(val.into()),
                 "--spec-ngram-n-min" => cfg.spec.ngram_n_min = val.parse().unwrap_or_else(|_| bad("a positive integer")),
                 "--spec-ngram-n-max" => cfg.spec.ngram_n_max = val.parse().unwrap_or_else(|_| bad("a positive integer")),
                 "--spec-ngram-draft-max" => {
@@ -683,6 +690,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         "rustymetal serve listening on http://{local_addr} (alias={:?}, slots={}, ctx_size={}, prefill_chunk={})",
         cfg.alias, cfg.slots, cfg.ctx_size, cfg.prefill_chunk
     );
+    if cfg.pruned_draft_head.is_enabled() && cfg.pruned_draft_head_table.is_none() {
+        cfg.pruned_draft_head_table = Some(rustymetal::mtp::default_pruned_head_table_path(Some(path)));
+    }
     let (_handle, res) = serve_with_listener_spec(listener, &model, draft.as_ref(), &tok, cfg, None)?;
     res
 }

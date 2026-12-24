@@ -37,6 +37,7 @@ pub(in crate::serve) struct EngineCtx<'a> {
     pub(in crate::serve) mtp_draft_k: usize,
     pub(in crate::serve) mtp_draft_p_min: f32,
     pub(in crate::serve) mtp_min_accept: f32,
+    pub(in crate::serve) pruned_draft_head: Option<&'a crate::mtp::PrunedDraftHead>,
     pub(in crate::serve) spec: SpecCtx<'a>,
 }
 
@@ -67,9 +68,24 @@ pub fn run_engine_loop(
     coop_prefill_chunk: Option<usize>, mtp_draft_k: usize, mtp_draft_p_min: f32, mtp_min_accept: f32,
     draft: Option<&LlamaModel>, spec_cfg: SpecConfig,
 ) -> Result<()> {
+    run_engine_loop_with_pruned_head(
+        model, tok, sched, kv_cfg, prefill_chunk, profile, coop_prefill_chunk, mtp_draft_k,
+        mtp_draft_p_min, mtp_min_accept, None, draft, spec_cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::serve) fn run_engine_loop_with_pruned_head(
+    model: &LlamaModel, tok: &Tokenizer, sched: &Arc<SharedScheduler>, kv_cfg: KvCacheConfig,
+    prefill_chunk: usize, profile: ServeProfile,
+    coop_prefill_chunk: Option<usize>, mtp_draft_k: usize, mtp_draft_p_min: f32, mtp_min_accept: f32,
+    pruned_draft_head: Option<&crate::mtp::PrunedDraftHead>,
+    draft: Option<&LlamaModel>, spec_cfg: SpecConfig,
+) -> Result<()> {
     let mut ctx = EngineCtx::new(
         model, tok, sched, kv_cfg, prefill_chunk, profile, coop_prefill_chunk, mtp_draft_k, mtp_draft_p_min, mtp_min_accept,
     )?;
+    ctx.pruned_draft_head = pruned_draft_head;
     ctx.spec.draft = draft;
     ctx.spec.cfg = spec_cfg;
     ctx.spec.media_placeholder = crate::vision::media::draft_placeholder(model, draft);
@@ -146,6 +162,7 @@ impl<'a> EngineCtx<'a> {
             mtp_draft_k,
             mtp_draft_p_min,
             mtp_min_accept,
+            pruned_draft_head: None,
             spec: SpecCtx {
                 draft: None,
                 cfg: SpecConfig::default(),
@@ -354,6 +371,7 @@ fn step_slots(ctx: &EngineCtx<'_>, st: &mut EngineState) {
         ctx.rewind_ring,
         ctx.mtp_draft_k,
         ctx.mtp_draft_p_min,
+        ctx.pruned_draft_head,
         &ctx.spec,
         &mut st.radix,
         ctx.sched,
@@ -407,6 +425,7 @@ fn step_fallback_slot(ctx: &EngineCtx<'_>, st: &mut EngineState, slot_idx: usize
         ctx.mtp_draft_k,
         ctx.mtp_draft_p_min,
         ctx.mtp_min_accept,
+        ctx.pruned_draft_head,
         &ctx.spec,
         &mut st.radix,
         ctx.rewind_ring,
@@ -642,6 +661,7 @@ pub(in crate::serve) fn step_decode_pass(
         ctx.rewind_ring,
         ctx.mtp_draft_k,
         ctx.mtp_draft_p_min,
+        ctx.pruned_draft_head,
         &ctx.spec,
         &mut st.radix,
         ctx.sched,

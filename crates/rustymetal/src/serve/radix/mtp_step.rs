@@ -3,7 +3,7 @@
 
 use super::{ActiveJob, EngineSlot, emit_verified_token, sample_one};
 use crate::grammar::{GrammarSession, VocabByteTrie};
-use crate::mtp::MtpHeadRef;
+use crate::mtp::{DEFAULT_MTP_DEPTH_FLOOR, MtpHeadRef, PrunedDraftHead};
 use crate::nn::LlamaModel;
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
@@ -20,6 +20,7 @@ pub(in crate::serve) fn mtp_verify_step(
     mtp_draft_k: usize,
     mtp_draft_p_min: f32,
     mtp_min_accept: f32,
+    pruned_draft_head: Option<&PrunedDraftHead>,
     mtp_head: Option<MtpHeadRef<'_>>,
     rem_budget: usize,
     slot: &mut EngineSlot,
@@ -40,7 +41,13 @@ pub(in crate::serve) fn mtp_verify_step(
     }
     let kd = act
         .mtp_stats
-        .adaptive_k_with_min_accept(mtp_draft_k.min(mtp.max_k()), mtp_min_accept)
+        .effective_depth_ewma(
+            mtp_draft_k.min(mtp.max_k()),
+            mtp_min_accept,
+            DEFAULT_MTP_DEPTH_FLOOR,
+            slot.cached_tokens.len(),
+            1,
+        )
         .min(rem_budget);
     if kd == 0 {
         act.mtp_stats.note_undrafted_token();
@@ -48,7 +55,22 @@ pub(in crate::serve) fn mtp_verify_step(
     }
     let mut g_probe = act.grammar_session.as_mut().map(GrammarSession::draft_probe);
     let g_draft = g_probe.as_mut().zip(vocab_trie);
-    let draft = mtp.propose_draft_with_grammar(model, &prev_hc, sampled, ms, stop_ids, kd, g_draft, mtp_draft_p_min)?;
+    // Tie-breaker (`FP > Surface > Perf`): bypass `PrunedDraftHead` on non-greedy/sampled
+    // requests (`temperature > 0`) as well as active `DraftMaskPlan::Multiple` grammar steps.
+    let step_pruned = pruned_draft_head
+        .filter(|_| !PrunedDraftHead::should_bypass_temperature(act.job.params.temperature));
+    let draft = mtp.propose_draft_with_sampling_and_head(
+        model,
+        &prev_hc,
+        sampled,
+        ms,
+        stop_ids,
+        kd,
+        g_draft,
+        None,
+        mtp_draft_p_min,
+        step_pruned,
+    )?;
     if draft.is_empty() {
         // `propose` already committed `sampled`'s MTP position.
         act.mtp_stats.note_undrafted_token();

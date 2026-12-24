@@ -18,7 +18,8 @@ pub use profile::{CoopChunkPolicy, ServeProfile, ServeProfilePolicy};
 pub mod chat;
 pub mod config;
 pub use config::{
-    LoadedRouterFile, check_models_config_cli_flags, load_router_config_file, parse_byte_size, parse_model_spec, parse_router_config_json,
+    LoadedRouterFile, check_models_config_cli_flags, load_router_config_file, parse_byte_size,
+    parse_model_spec, parse_pruned_draft_head, parse_router_config_json,
 };
 mod coordinator;
 mod ctx_shift;
@@ -72,7 +73,7 @@ use crate::nn::LlamaModel;
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 use chat::{ChatRenderConfig, json_quote};
-use engine::{SharedScheduler, run_engine_loop};
+use engine::SharedScheduler;
 use http::{DEFAULT_REQUEST_READ_TIMEOUT, HttpRequest, write_error, write_json};
 use ingress::{IngressHandler, IngressSizing, IngressSpec, Lane};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -114,6 +115,11 @@ pub struct ServeConfig {
     /// Rolling EMA acceptance-rate threshold below which single-slot MTP backs off to periodic
     /// one-token re-probing (`--mtp-min-accept`). Default `0.12`. Range `[0, 1]`.
     pub mtp_min_accept: f32,
+    /// Pruned MTP draft LM head mode (`--pruned-draft-head off|256|512|auto`, default `off`).
+    pub pruned_draft_head: crate::mtp::PrunedDraftHeadMode,
+    /// Optional explicit `RMVF` frequency table path (`--pruned-draft-head-table PATH`;
+    /// default `<model_dir>/mtp_vocab_freq.bin`).
+    pub pruned_draft_head_table: Option<std::path::PathBuf>,
     /// Enable pure-Rust Jinja2 rendering of `tokenizer.chat_template` (default `true`, matching the reference server).
     pub jinja: bool,
     /// Optional Jinja2 template source or preset name override (`--chat-template` / `--chat-template-file`).
@@ -172,6 +178,8 @@ impl Default for ServeConfig {
             mtp_draft_k: None,
             mtp_draft_p_min: 0.0,
             mtp_min_accept: crate::mtp::DEFAULT_MTP_MIN_ACCEPT,
+            pruned_draft_head: crate::mtp::PrunedDraftHeadMode::Off,
+            pruned_draft_head_table: None,
             jinja: true,
             chat_template: None,
             chat_template_kwargs: None,
@@ -366,6 +374,27 @@ pub fn serve_with_listener_spec(
         cfg.sampling_defaults,
     ));
 
+    let mtp_k = if draft.is_some() { 0 } else { model.effective_mtp_draft_k(cfg.mtp_draft_k) };
+    let pruned_draft_head = if cfg.pruned_draft_head.is_enabled()
+        && !cfg.embeddings_only
+        && draft.is_none()
+        && cfg.mtp_draft_k != Some(0)
+    {
+        let (head, warn) = crate::mtp::PrunedDraftHead::load_for_model(
+            cfg.pruned_draft_head,
+            cfg.pruned_draft_head_table.as_deref(),
+            model.source_dir.as_deref(),
+            model,
+            tok,
+        )?;
+        if let Some(w) = warn {
+            eprintln!("{w}");
+        }
+        head
+    } else {
+        None
+    };
+
     let sizing = IngressSizing::for_single_model(cfg.slots.max(1), cfg.max_queue_depth);
     let read_timeout = cfg.request_read_timeout.unwrap_or(DEFAULT_REQUEST_READ_TIMEOUT);
     let spec = IngressSpec {
@@ -387,10 +416,9 @@ pub fn serve_with_listener_spec(
             let _ = tx.send(handle.clone());
         }
 
-        let mtp_k = if draft.is_some() { 0 } else { model.effective_mtp_draft_k(cfg.mtp_draft_k) };
-        let res = run_engine_loop(
+        let res = engine::tick::run_engine_loop_with_pruned_head(
             model, tok, &sched, kv_cfg, prefill_chunk, cfg.profile, cfg.coop_prefill_chunk, mtp_k,
-            cfg.mtp_draft_p_min, cfg.mtp_min_accept, draft, cfg.spec,
+            cfg.mtp_draft_p_min, cfg.mtp_min_accept, pruned_draft_head.as_ref(), draft, cfg.spec,
         );
         sched.signal_shutdown();
         queues.close();

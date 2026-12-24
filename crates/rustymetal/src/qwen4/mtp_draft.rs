@@ -10,31 +10,38 @@
 use super::{Qwen4MtpHead, Qwen4MtpState};
 use crate::grammar::{GrammarDraftProbe, VocabByteTrie};
 pub use crate::mtp::{DraftPolicy, DraftSampling, MtpRequestStats};
-use crate::mtp::{PickedDraft, below_mtp_p_min, note_forced_token, pick_draft_token_with_arrays};
+use crate::mtp::{
+    DraftLogitsMode, PickedDraft, PreparedDraftMask, PrunedDraftHead, below_mtp_p_min,
+    note_forced_token, pick_draft_token_prepared, prepare_draft_step,
+};
 use crate::nn::LlamaModel;
 use crate::random::SamplerState;
-use crate::{Array, Error, Result};
+use crate::{Array, Result};
 
 #[allow(clippy::too_many_arguments)]
 fn pick_draft_token(
     state: &Qwen4MtpState,
     cur_hc: &Array,
-    logits: &Array,
+    logits: Option<&Array>,
+    mask: PreparedDraftMask,
     grammar: &mut Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
     sampling: Option<&DraftSampling<'_>>,
     local_state: &mut Option<SamplerState>,
     draft_offset: usize,
     p_min: f32,
+    active_pruned: Option<&PrunedDraftHead>,
 ) -> Result<(PickedDraft, Option<f32>)> {
-    pick_draft_token_with_arrays(
+    pick_draft_token_prepared(
         state.arrays(),
         cur_hc,
         logits,
+        mask,
         grammar,
         sampling,
         local_state,
         draft_offset,
         p_min,
+        active_pruned,
     )
 }
 
@@ -102,10 +109,41 @@ impl Qwen4MtpHead {
         state: &mut Qwen4MtpState,
         stop_ids: &[u32],
         max_draft: usize,
-        mut grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
+        grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
         sampling: Option<&DraftSampling<'_>>,
         p_min: f32,
     ) -> Result<Vec<u32>> {
+        self.propose_draft_with_sampling_and_head(
+            model,
+            res_hc_last,
+            verified_tok,
+            state,
+            stop_ids,
+            max_draft,
+            grammar,
+            sampling,
+            p_min,
+            None,
+        )
+    }
+
+    /// As [`Self::propose_draft_with_sampling`], optionally projecting greedy non-grammar steps
+    /// through a [`PrunedDraftHead`] and remapping subset indices back to full-vocab token IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_draft_with_sampling_and_head(
+        &self,
+        model: &LlamaModel,
+        res_hc_last: &Array,
+        verified_tok: u32,
+        state: &mut Qwen4MtpState,
+        stop_ids: &[u32],
+        max_draft: usize,
+        mut grammar: Option<(&mut GrammarDraftProbe<'_>, &VocabByteTrie)>,
+        sampling: Option<&DraftSampling<'_>>,
+        p_min: f32,
+        pruned_head: Option<&PrunedDraftHead>,
+    ) -> Result<Vec<u32>> {
+        let vocab_size = model.config.vocab_size;
         if max_draft == 0 {
             self.populate_state_only(model, res_hc_last, &[verified_tok], state)?;
             crate::eval(&state.arrays())?;
@@ -147,20 +185,25 @@ impl Qwen4MtpHead {
 
         let mut unfed_idx = 0usize;
         let (mut cur_hc, verified_mtp_len) = if draft.is_empty() {
+            let (mask0, mode0) = prepare_draft_step(vocab_size, &mut grammar, sampling, pruned_head);
             let (hc0, logits_opt) =
-                self.forward_step(model, res_hc_last, &[verified_tok], Some(state), true)?;
+                self.forward_step_with_head(model, res_hc_last, &[verified_tok], Some(state), mode0)?;
             let vlen = state.len();
-            let logits =
-                logits_opt.ok_or_else(|| Error::Internal("MTP missing draft logits".into()))?;
+            let active_pruned = match mode0 {
+                DraftLogitsMode::Pruned(ph) => Some(ph),
+                _ => None,
+            };
             let (picked, p_top) = pick_draft_token(
                 state,
                 &hc0,
-                &logits,
+                logits_opt.as_ref(),
+                mask0,
                 &mut grammar,
                 sampling,
                 &mut local_state,
                 draft.len(),
                 p_min,
+                active_pruned,
             )?;
             let PickedDraft::Token(d1) = picked else {
                 state.truncate(vlen);
@@ -217,20 +260,25 @@ impl Qwen4MtpHead {
                 unfed_idx += 1;
             }
             let prev_d = draft[unfed_idx];
+            let (mask, mode) = prepare_draft_step(vocab_size, &mut grammar, sampling, pruned_head);
             let (next_hc, l_opt) =
-                self.forward_step(model, &cur_hc, &[prev_d], Some(state), true)?;
+                self.forward_step_with_head(model, &cur_hc, &[prev_d], Some(state), mode)?;
             unfed_idx += 1;
-            let l =
-                l_opt.ok_or_else(|| Error::Internal("MTP missing chained draft logits".into()))?;
+            let active_pruned = match mode {
+                DraftLogitsMode::Pruned(ph) => Some(ph),
+                _ => None,
+            };
             let (picked, p_top) = pick_draft_token(
                 state,
                 &next_hc,
-                &l,
+                l_opt.as_ref(),
+                mask,
                 &mut grammar,
                 sampling,
                 &mut local_state,
                 draft.len(),
                 p_min,
+                active_pruned,
             )?;
             let PickedDraft::Token(dk) = picked else {
                 break;
