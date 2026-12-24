@@ -16,30 +16,12 @@ pub(crate) const T1_GGUF_MIN_M: u32 = super::params::T1_GEMM_MIN_M;
 
 /// Formats backed by fused `t1_gguf_mm{32,64}_<fmt>_<dt>` shaders in `gguf_mm_t1.metal`.
 pub(crate) const fn supports_t1_fused_gguf(fmt: GgufFormat) -> bool {
+    use GgufFormat as F;
     matches!(
         fmt,
-        GgufFormat::Q8_0
-            | GgufFormat::Q4K
-            | GgufFormat::Q6K
-            | GgufFormat::Q4_0
-            | GgufFormat::Q4_1
-            | GgufFormat::Q5_0
-            | GgufFormat::Q5_1
-            | GgufFormat::Q2K
-            | GgufFormat::Q3K
-            | GgufFormat::Q5K
-            | GgufFormat::IQ4NL
-            | GgufFormat::IQ4XS
-            | GgufFormat::IQ2XXS
-            | GgufFormat::IQ2XS
-            | GgufFormat::IQ2S
-            | GgufFormat::IQ3XXS
-            | GgufFormat::IQ3S
-            | GgufFormat::MXFP4
-            | GgufFormat::NVFP4
-            | GgufFormat::Q1_0
-            | GgufFormat::Q2_0
-            | GgufFormat::PTQ1_0
+        F::Q8_0 | F::Q4K | F::Q6K | F::Q4_0 | F::Q4_1 | F::Q5_0 | F::Q5_1 | F::Q2K | F::Q3K | F::Q5K
+            | F::IQ4NL | F::IQ4XS | F::IQ2XXS | F::IQ2XS | F::IQ2S | F::IQ3XXS | F::IQ3S
+            | F::MXFP4 | F::NVFP4 | F::Q1_0 | F::Q2_0 | F::PTQ1_0
     )
 }
 
@@ -85,6 +67,8 @@ fn il_kernel(fmt: GgufFormat) -> Option<IlKernel> {
         GgufFormat::Q5K => Some(IlKernel { tag: "q5k", k_unit: 256, schedule: q5k_schedule }),
         GgufFormat::Q6K => Some(IlKernel { tag: "q6k", k_unit: 256, schedule: q6k_schedule }),
         GgufFormat::Q4_0 => Some(IlKernel { tag: "q40", k_unit: 32, schedule: q40_schedule }),
+        GgufFormat::Q8_0 => Some(IlKernel { tag: "q80", k_unit: 32, schedule: q80_schedule }),
+        GgufFormat::NVFP4 => Some(IlKernel { tag: "nvfp4", k_unit: 64, schedule: nvfp4_schedule }),
         _ => None,
     }
 }
@@ -145,6 +129,19 @@ fn q40_schedule(n: usize, _k: usize, act: bool) -> (usize, usize) {
     } else {
         (2, 2)
     }
+}
+
+/// Schedule of `t1_gguf_q80_{qmv,qmv_add,act}` (`gguf_q80_t1.metal`, 32-weight blocks, 0 spills):
+/// `act -> (2, 4)`, `n >= 65536 -> (3, 4)`, `n >= 4096 -> (4, 2)`, else `(2, 2)`.
+fn q80_schedule(n: usize, _k: usize, act: bool) -> (usize, usize) {
+    if act { (2, 4) } else if n >= 65536 { (3, 4) } else if n >= 4096 { (4, 2) } else { (2, 2) }
+}
+
+/// Schedule of `t1_gguf_nvfp4_{qmv,qmv_add,act}` (`gguf_nvfp4_t1.metal`, 64-weight blocks / 32-weight
+/// half-blocks over compact `U32 [N, 1 + K/64]` `META`, 0 spills):
+/// `act -> (2, 4)`, `n >= 65536 -> (3, 4)`, `n >= 4096 -> (4, 2)`, else `(2, 2)`.
+fn nvfp4_schedule(n: usize, _k: usize, act: bool) -> (usize, usize) {
+    if act { (2, 4) } else if n >= 65536 { (3, 4) } else if n >= 4096 { (4, 2) } else { (2, 2) }
 }
 
 /// Try to encode `Prim::FastGgufMatmul(fmt)` with a T1 QMV (`p.m < T1_GGUF_MIN_M`) or fused
@@ -512,6 +509,15 @@ mod tests {
         assert_eq!(super::q40_schedule(151936, 4096, false), (3, 4));
         assert_eq!(super::q40_schedule(202048, 6656, false), (3, 4));
         assert_eq!(super::q40_schedule(262144, 2816, false), (3, 4));
+        for sched in [super::q80_schedule, super::nvfp4_schedule] {
+            assert_eq!(sched(12288, 4096, true), (2, 4));
+            assert_eq!(sched(2048, 4096, false), (2, 2));
+            assert_eq!(sched(4095, 4096, false), (2, 2));
+            assert_eq!(sched(4096, 4096, false), (4, 2));
+            assert_eq!(sched(65535, 4096, false), (4, 2));
+            assert_eq!(sched(65536, 4096, false), (3, 4));
+            assert_eq!(sched(151936, 4096, false), (3, 4));
+        }
     }
 
     #[test]

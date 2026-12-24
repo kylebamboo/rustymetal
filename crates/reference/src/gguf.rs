@@ -245,7 +245,7 @@ impl GgufFormat {
             GgufFormat::Q8_0 | GgufFormat::Q4_0 | GgufFormat::IQ4NL | GgufFormat::Q4_1 | GgufFormat::MXFP4 => 1,
             GgufFormat::IQ1S | GgufFormat::IQ1M | GgufFormat::TQ1_0 | GgufFormat::TQ2_0 => 1,
             GgufFormat::Q1_0 | GgufFormat::Q2_0 | GgufFormat::PTQ1_0 => 1,
-            GgufFormat::NVFP4 => 4,
+            GgufFormat::NVFP4 => 1,
             GgufFormat::Q5_0 | GgufFormat::Q5_1 | GgufFormat::IQ4XS | GgufFormat::IQ2XXS => 2,
             GgufFormat::IQ2XS => 3,
             GgufFormat::Q4K => 4,
@@ -259,7 +259,13 @@ impl GgufFormat {
     /// Elements of the metadata plane per row of K weights (0 for an [`interleaved`](Self::interleaved)
     /// format, whose header words live in the `qs` array).
     pub const fn meta_per_row(self, k: usize) -> usize {
-        if self.interleaved() { 0 } else { self.meta_per_block() * (k / self.block_elems()) }
+        if self.interleaved() {
+            0
+        } else if matches!(self, GgufFormat::NVFP4) {
+            1 + k / self.block_elems()
+        } else {
+            self.meta_per_block() * (k / self.block_elems())
+        }
     }
 
     /// Whether the weights are stored interleaved: one `u32` array per row instead of separate `qs` and
@@ -568,6 +574,17 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
         let sc = (sc_byte as u8 as i8) as f32;
         let d = f16_to_f32(p.qs[b + 104] as u16);
         return mul(mul(d, sc), (q as i32 - 32) as f32);
+    }
+    if fmt == GgufFormat::NVFP4 {
+        // Compact META U32 [N, 1 + K/64]: word 0 = row_scale_2 (f32), words 1.. = packed 4-byte LE UE4M3 scales.
+        let row_base = n * fmt.meta_per_row(k_total);
+        let row_scale = f32::from_bits(p.meta[row_base]);
+        let d4 = p.meta[row_base + 1 + kk / 64];
+        let d_byte = ((d4 >> (8 * ((kk % 64) / 16))) & 0xff) as u8;
+        let scale = mul(ue4m3_to_f32(d_byte), row_scale).to_bits();
+        let word = p.qs[n * (k_total / 8) + kk / 8];
+        let nib = ((word >> (4 * (kk % 8))) & 0xf) as usize;
+        return nvfp4_value(scale, KVALUES_MXFP4[nib]);
     }
     let (word, m) = if fmt == GgufFormat::Q4_0 {
         // pair-interleaved row: block b = kk / 32 sits in pair b / 2 (9 words: both `d`, then 4 quant words per block)

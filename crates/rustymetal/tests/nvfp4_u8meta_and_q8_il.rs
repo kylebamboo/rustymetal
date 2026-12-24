@@ -1,0 +1,351 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // test code
+//! Verification suite for `nvfp4-u8meta-and-q8-qmv-il`:
+//! 1. Compact `NVFP4` `META: U32 [N, 1 + K/64]` (`4.508 bpw`):
+//!    - T2 (`Exact`) `0-ULP` GPU == CPU == `reference::gguf::dequant_f32` across scalar `.scale`,
+//!      subnormal-range `weight_scale_2 = 1e-4` (zero FP16 underflow), stacked `QKV` (`3` scales),
+//!      stacked `gate/up` (`2` scales), per-row scales (`N` scales), and 3-D MoE (`from_nvfp4_planes`).
+//! 2. Dedicated T1 `M == 1` `il_kernel` (`gguf_q80_t1.metal`, `gguf_nvfp4_t1.metal`) and updated
+//!    `T1DeqTile<T1GgufNVFP4, 32u|64u>` / `T1GgufNVFP4::seg`:
+//!    - `qmv` across all schedule regimes (`N < 4096` -> `(2,2)`, `N >= 4096` -> `(4,2)`,
+//!      `N >= 65536` -> `(3,4)`), `qmv_add` (`0-ULP` vs unfused Fast), fused `act` (SwiGLU & GeGLU,
+//!      distinct gate/up NVFP4 scales), `mm32`/`mm64`/`mm16_sk` (split-K `k_start > 0`), `mm64_act`,
+//!      and gathered MoE (`moe_qmv` & `moe_mm`), plus `0-ULP` repeat determinism and massive-activation
+//!      non-cancellation across `{F32, F16, BF16}`.
+
+use reference::gguf::{GgufFormat, apply_nvfp4_scales, dequant_f32, repack};
+use reference::rng::Rng;
+use rustymetal::nn::Linear;
+use rustymetal::{Array, Device, Dtype, GgufWeight};
+
+fn make_nvfp4_raw(n: usize, k: usize, seed: u64) -> Vec<u8> {
+    assert!(k.is_multiple_of(64));
+    let mut rng = Rng::new(seed);
+    let ue_pool: [u8; 10] = [0x00, 0x01, 0x07, 0x20, 0x38, 0x40, 0x48, 0x50, 0x7f, 0xff];
+    let n_blks = n * (k / 64);
+    let mut raw = Vec::with_capacity(n_blks * 36);
+    for b in 0..n_blks {
+        for s in 0..4usize {
+            let idx = (rng.next_u32() as usize + b + s) % ue_pool.len();
+            raw.push(ue_pool[idx]);
+        }
+        for _ in 0..32 {
+            raw.push((rng.next_u32() & 0xff) as u8);
+        }
+    }
+    raw
+}
+
+fn make_q80_raw(n: usize, k: usize, seed: u64) -> Vec<u8> {
+    assert!(k.is_multiple_of(32));
+    let mut rng = Rng::new(seed);
+    let scales: [u16; 6] = [0x1800, 0x1c00, 0x2000, 0x2400, 0x9c00, 0x2200]; // +-0.002..0.016 (weights ~[-1, 1])
+    let n_blks = n * (k / 32);
+    let mut raw = Vec::with_capacity(n_blks * 34);
+    for b in 0..n_blks {
+        let d = scales[(rng.next_u32() as usize + b) % scales.len()];
+        raw.extend_from_slice(&d.to_le_bytes());
+        for _ in 0..32 {
+            // signed int8 in [-64, 63]
+            let q = ((rng.next_u32() % 127) as i32 - 64) as i8;
+            raw.push(q as u8);
+        }
+    }
+    raw
+}
+
+fn make_weight(raw: &[u8], fmt: GgufFormat, shape: &[usize], scales: Option<&[f32]>, dev: Device) -> GgufWeight {
+    match scales {
+        Some(sc) => GgufWeight::from_blocks_scaled(raw, fmt, shape, dev, sc).unwrap(),
+        None => GgufWeight::from_blocks(raw, fmt, shape, dev).unwrap(),
+    }
+}
+
+fn assert_close(got: &[f32], want: &[f32], tol: f32, ctx: &str) {
+    assert_eq!(got.len(), want.len(), "{ctx}: len mismatch");
+    for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+        assert!(a.is_finite() && b.is_finite(), "{ctx}[{i}]: non-finite {a} vs {b}");
+        let lim = tol * b.abs().max(1.0);
+        assert!(
+            (a - b).abs() <= lim,
+            "{ctx}[{i}]: got={a} want={b} diff={} > lim={lim}",
+            (a - b).abs()
+        );
+    }
+}
+
+#[test]
+fn nvfp4_compact_meta_t2_exact_zero_ulp_scalar_qkv_gateup_perrow_moe_and_tiny_scale() {
+    let mut rng = Rng::new(0x4e56_0001);
+    let k = 128usize;
+
+    // 1. Scalar + tiny weight_scale_2 = 1e-4 (would underflow FP16 if pre-multiplied with UE4M3 2^-10)
+    for (tag, n, scales) in [
+        ("scalar_normal", 8usize, vec![0.375f32]),
+        ("tiny_1e_4", 8usize, vec![1e-4f32]),
+        ("per_row", 8usize, vec![1e-4, 0.05, 0.25, 0.5, 1.0, 1.5, 2.25, 0.125]),
+    ] {
+        let raw = make_nvfp4_raw(n, k, 0x101 + scales.len() as u64);
+        let mut planes = repack(GgufFormat::NVFP4, &raw, n, k).unwrap();
+        assert_eq!(planes.meta.len(), n * (1 + k / 64), "{tag}: compact meta word count");
+        apply_nvfp4_scales(&mut planes.meta, n, k, &scales).unwrap();
+
+        let wg = make_weight(&raw, GgufFormat::NVFP4, &[n, k], Some(&scales), Device::Gpu);
+        let wc = make_weight(&raw, GgufFormat::NVFP4, &[n, k], Some(&scales), Device::Cpu);
+        assert_eq!(wg.planes().1.shape(), &[n, 1 + k / 64]);
+
+        // Dequantize 0-ULP GPU == CPU == reference::gguf::dequant_f32
+        let dg = wg.try_dequantize(Dtype::F32).unwrap().to_bits().unwrap();
+        let dc = wc.try_dequantize(Dtype::F32).unwrap().to_bits().unwrap();
+        assert_eq!(dg, dc, "{tag}: dequant GPU != CPU");
+        for r in 0..n {
+            for c in 0..k {
+                let want = dequant_f32(GgufFormat::NVFP4, &planes, k, r, c).to_bits();
+                assert_eq!(dg[r * k + c], want, "{tag}: dequant ({r},{c}) != reference");
+            }
+        }
+
+        // Exact T2 matmul 0-ULP GPU == CPU across F32/F16/BF16 and M in {1, 4}
+        for m in [1usize, 4] {
+            let xv: Vec<f32> = (0..m * k).map(|_| rng.uniform(-1.0, 1.0)).collect();
+            for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+                let xg = Array::from_slice(&xv, &[m, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+                let xc = Array::from_slice(&xv, &[m, k], Device::Cpu).unwrap().try_astype(dt).unwrap();
+                assert_eq!(
+                    xg.try_gguf_matmul(&wg).unwrap().to_bits().unwrap(),
+                    xc.try_gguf_matmul(&wc).unwrap().to_bits().unwrap(),
+                    "{tag} T2 M={m} {dt:?} GPU != CPU"
+                );
+            }
+        }
+    }
+
+    // 2. Stacked QKV (3 distinct scales via Linear::fuse) & Gate/Up (2 distinct scales):
+    //    row word 0 carries each slice's scale cleanly across concatenation!
+    let make_lin = |n: usize, sc: f32, seed: u64, dev: Device| {
+        let raw = make_nvfp4_raw(n, k, seed);
+        Linear::Gguf {
+            w: GgufWeight::from_blocks_scaled(&raw, GgufFormat::NVFP4, &[n, k], dev, &[sc]).unwrap(),
+            bias: None,
+        }
+    };
+    let q_g = make_lin(8, 1e-4, 0x201, Device::Gpu);
+    let k_g = make_lin(4, 0.25, 0x202, Device::Gpu);
+    let v_g = make_lin(4, 1.75, 0x203, Device::Gpu);
+    let qkv_g = Linear::fuse(&[&q_g, &k_g, &v_g]).unwrap().unwrap();
+    let q_c = make_lin(8, 1e-4, 0x201, Device::Cpu);
+    let k_c = make_lin(4, 0.25, 0x202, Device::Cpu);
+    let v_c = make_lin(4, 1.75, 0x203, Device::Cpu);
+    let qkv_c = Linear::fuse(&[&q_c, &k_c, &v_c]).unwrap().unwrap();
+    let xv: Vec<f32> = (0..2 * k).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let xg = Array::from_slice(&xv, &[2, k], Device::Gpu).unwrap();
+    let xc = Array::from_slice(&xv, &[2, k], Device::Cpu).unwrap();
+    assert_eq!(
+        qkv_g.forward(&xg).unwrap().to_bits().unwrap(),
+        qkv_c.forward(&xc).unwrap().to_bits().unwrap(),
+        "stacked QKV NVFP4 T2 GPU != CPU"
+    );
+
+    let g_g = make_lin(12, 0.015, 0x301, Device::Gpu);
+    let u_g = make_lin(12, 3.25, 0x302, Device::Gpu);
+    let gu_g = Linear::fuse(&[&g_g, &u_g]).unwrap().unwrap();
+    let g_c = make_lin(12, 0.015, 0x301, Device::Cpu);
+    let u_c = make_lin(12, 3.25, 0x302, Device::Cpu);
+    let gu_c = Linear::fuse(&[&g_c, &u_c]).unwrap().unwrap();
+    assert_eq!(
+        gu_g.forward(&xg).unwrap().to_bits().unwrap(),
+        gu_c.forward(&xc).unwrap().to_bits().unwrap(),
+        "stacked gate/up NVFP4 T2 GPU != CPU"
+    );
+
+    // 3. 3-D MoE `from_nvfp4_planes` with distinct per-expert scales including 1e-4: T2 GPU == CPU 0-ULP!
+    let (e, n_e) = (4usize, 8usize);
+    let exp_scales = [1e-4f32, 0.125, 0.75, 2.5];
+    let raw_e = make_nvfp4_raw(e * n_e, k, 0x401);
+    let mut p_e = repack(GgufFormat::NVFP4, &raw_e, e * n_e, k).unwrap();
+    apply_nvfp4_scales(&mut p_e.meta, e * n_e, k, &exp_scales).unwrap();
+    let qs_c = Array::from_indices(&p_e.qs, &[e * n_e, k / 8], Device::Cpu).unwrap();
+    let mt_c = Array::from_indices(&p_e.meta, &[e * n_e, 1 + k / 64], Device::Cpu).unwrap();
+    let w_moe_c = GgufWeight::from_nvfp4_planes(vec![e, n_e, k], qs_c.clone(), mt_c.clone()).unwrap();
+    let w_moe_g = GgufWeight::from_nvfp4_planes(vec![e, n_e, k], qs_c.on(Device::Gpu), mt_c.on(Device::Gpu)).unwrap();
+
+    let x_m: Vec<f32> = (0..6 * k).map(|_| rng.uniform(-1.0, 1.0)).collect();
+    let idx_v = [0u32, 3, 1, 2, 0, 2];
+    let xm_g = Array::from_slice(&x_m, &[6, 1, k], Device::Gpu).unwrap();
+    let xm_c = Array::from_slice(&x_m, &[6, 1, k], Device::Cpu).unwrap();
+    let ix_g = Array::from_indices(&idx_v, &[6, 1], Device::Gpu).unwrap();
+    let ix_c = Array::from_indices(&idx_v, &[6, 1], Device::Cpu).unwrap();
+    assert_eq!(
+        xm_g.try_gather_gguf_matmul(&ix_g, &w_moe_g).unwrap().to_bits().unwrap(),
+        xm_c.try_gather_gguf_matmul(&ix_c, &w_moe_c).unwrap().to_bits().unwrap(),
+        "3-D MoE from_nvfp4_planes T2 GPU != CPU 0-ULP"
+    );
+}
+
+#[test]
+fn t1_q80_and_nvfp4_il_qmv_add_act_gemm_splitk_and_moe_parity() {
+    let mut rng = Rng::new(0x8844_0002);
+
+    // 1. Q8_0 and NVFP4 across all three M==1 schedule regimes:
+    //    N=17 (odd tail -> (2,2)), N=4097 (odd tail -> (4,2)), plus N=65536 ((3,4) in F16 for speed),
+    //    covering qmv, qmv_add (0-ULP vs unfused Fast), and repeat determinism.
+    for fmt in [GgufFormat::Q8_0, GgufFormat::NVFP4] {
+        for &(n, k, dtypes) in &[
+            (17usize, 128usize, &[Dtype::F32, Dtype::F16, Dtype::BF16][..]),
+            (4097usize, 128usize, &[Dtype::F32, Dtype::BF16][..]),
+            (65536usize, 64usize, &[Dtype::F16][..]),
+        ] {
+            let raw = if fmt == GgufFormat::Q8_0 {
+                make_q80_raw(n, k, 0x500 + n as u64)
+            } else {
+                make_nvfp4_raw(n, k, 0x600 + n as u64)
+            };
+            let sc = [0.25f32];
+            let scales = (fmt == GgufFormat::NVFP4).then_some(&sc[..]);
+            let wg = make_weight(&raw, fmt, &[n, k], scales, Device::Gpu);
+            let wc = make_weight(&raw, fmt, &[n, k], scales, Device::Cpu);
+
+            let xv: Vec<f32> = (0..k).map(|_| rng.uniform(-0.8, 0.8)).collect();
+            let rv: Vec<f32> = (0..n).map(|_| rng.uniform(-0.5, 0.5)).collect();
+            for &dt in dtypes {
+                let xg = Array::from_slice(&xv, &[1, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+                let xc = Array::from_slice(&xv, &[1, k], Device::Cpu).unwrap().try_astype(dt).unwrap();
+                let rg = Array::from_slice(&rv, &[1, n], Device::Gpu).unwrap().try_astype(dt).unwrap();
+
+                let y1 = xg.try_fast_gguf_matmul(&wg).unwrap();
+                let y2 = xg.try_fast_gguf_matmul(&wg).unwrap();
+                assert_eq!(y1.to_bits().unwrap(), y2.to_bits().unwrap(), "{fmt:?} N={n} {dt:?} qmv repeat 0-ULP");
+
+                let got = y1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let want = xc.try_gguf_matmul(&wc).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                let tol = match (fmt, dt) {
+                    (GgufFormat::Q8_0, Dtype::F32) => 5e-5,
+                    // `make_nvfp4_raw` mixes 0xff (240.0 * 12 = 2880) with 0x01 (2^-10), yielding ~1500x cancellation in F32.
+                    (GgufFormat::NVFP4, Dtype::F32) => 5e-4,
+                    (_, Dtype::F16) => 3e-3,
+                    (_, Dtype::BF16) => 2e-2,
+                    _ => unreachable!(),
+                };
+                assert_close(&got, &want, tol, &format!("{fmt:?} qmv N={n} {dt:?}"));
+
+                // Fused qmv_add must match unfused Fast `y1 + rg` 0-ULP!
+                let fused_add = xg.try_fast_gguf_matmul_add(&wg, &rg).unwrap();
+                let unfused_add = &y1 + &rg;
+                assert_eq!(
+                    fused_add.to_bits().unwrap(),
+                    unfused_add.to_bits().unwrap(),
+                    "{fmt:?} N={n} {dt:?} qmv_add != unfused Fast 0-ULP"
+                );
+            }
+        }
+    }
+
+    // 2. Fused `act` (SwiGLU & GeGLU) for Q8_0 and NVFP4 (with distinct gate/up scales on NVFP4!)
+    //    for both M=1 (`il_kernel` `act_nr2_sg4`) and M=64 (`mm64_act`), plus mm32 (M=24) & split-K mm16_sk (M=16, K=1024).
+    for fmt in [GgufFormat::Q8_0, GgufFormat::NVFP4] {
+        let (n, k) = (25usize, 128usize);
+        let raw_gu = if fmt == GgufFormat::Q8_0 {
+            make_q80_raw(2 * n, k, 0x701)
+        } else {
+            make_nvfp4_raw(2 * n, k, 0x702)
+        };
+        let mut gu_scales = vec![0.001f32; n];
+        gu_scales.extend(std::iter::repeat_n(0.002f32, n)); // distinct gate vs up scale!
+        let scales = (fmt == GgufFormat::NVFP4).then_some(gu_scales.as_slice());
+        let w_gu_g = make_weight(&raw_gu, fmt, &[2 * n, k], scales, Device::Gpu);
+        let w_gu_c = make_weight(&raw_gu, fmt, &[2 * n, k], scales, Device::Cpu);
+
+        for m in [1usize, 64] {
+            let xv: Vec<f32> = (0..m * k).map(|_| rng.uniform(-0.5, 0.5)).collect();
+            for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+                let xg = Array::from_slice(&xv, &[m, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
+                let xc = Array::from_slice(&xv, &[m, k], Device::Cpu).unwrap().try_astype(dt).unwrap();
+                let dense_gu = xc.try_gguf_matmul(&w_gu_c).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                for is_geglu in [false, true] {
+                    let y1 = xg.try_fast_gguf_act(&w_gu_g, is_geglu).unwrap();
+                    let y2 = xg.try_fast_gguf_act(&w_gu_g, is_geglu).unwrap();
+                    assert_eq!(y1.to_bits().unwrap(), y2.to_bits().unwrap(), "{fmt:?} act M={m} geglu={is_geglu} {dt:?} repeat");
+                    let got = y1.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+                    let mut want = Vec::with_capacity(m * n);
+                    for row in 0..m {
+                        for col in 0..n {
+                            let g = dense_gu[row * 2 * n + col];
+                            let u = dense_gu[row * 2 * n + n + col];
+                            let a = if is_geglu {
+                                let inner = 0.797_884_6_f32 * (g + 0.044715f32 * g * g * g);
+                                0.5 * g * (1.0 + inner.clamp(-15.0, 15.0).tanh())
+                            } else {
+                                g / (1.0 + (-g).exp())
+                            };
+                            want.push(a * u);
+                        }
+                    }
+                    let tol = match (m, dt) {
+                        (1, Dtype::F32) => 5e-4,
+                        (1, Dtype::F16) => 6e-3,
+                        (1, Dtype::BF16) => 3e-2,
+                        (_, Dtype::F32) => 1.5e-2,
+                        (_, Dtype::F16) => 2e-2,
+                        (_, Dtype::BF16) => 4e-2,
+                        _ => unreachable!(),
+                    };
+                    assert_close(&got, &want, tol, &format!("{fmt:?} act M={m} geglu={is_geglu} {dt:?}"));
+                }
+            }
+        }
+
+        // mm32 (M=24), mm64 (M=64), and split-K mm16_sk (M=16, K=1024 -> exercises non-zero k_start in T1DeqTile!)
+        let (n_sk, k_sk) = (32usize, 1024usize);
+        let raw_sk = if fmt == GgufFormat::Q8_0 {
+            make_q80_raw(n_sk, k_sk, 0x801)
+        } else {
+            make_nvfp4_raw(n_sk, k_sk, 0x802)
+        };
+        let sk_scales: Vec<f32> = (0..n_sk).map(|r| 0.0005 + 0.0001 * (r as f32)).collect();
+        let sc_opt = (fmt == GgufFormat::NVFP4).then_some(sk_scales.as_slice());
+        let w_sk_g = make_weight(&raw_sk, fmt, &[n_sk, k_sk], sc_opt, Device::Gpu);
+        let w_sk_c = make_weight(&raw_sk, fmt, &[n_sk, k_sk], sc_opt, Device::Cpu);
+        for m in [16usize, 24, 64] {
+            let xv: Vec<f32> = (0..m * k_sk).map(|_| rng.uniform(-0.5, 0.5)).collect();
+            let xg = Array::from_slice(&xv, &[m, k_sk], Device::Gpu).unwrap();
+            let xc = Array::from_slice(&xv, &[m, k_sk], Device::Cpu).unwrap();
+            let got = xg.try_fast_gguf_matmul(&w_sk_g).unwrap().to_vec().unwrap();
+            let want = xc.try_gguf_matmul(&w_sk_c).unwrap().to_vec().unwrap();
+            assert_close(&got, &want, 1.5e-2, &format!("{fmt:?} GEMM M={m} K={k_sk}"));
+        }
+    }
+
+    // 3. T1 Gathered MoE on NVFP4 (decode M=1 + bucketed prefill M=48 exercising moe_qmv & moe_mm)
+    let (e, n_e, k_e) = (4usize, 32usize, 128usize);
+    let exp_scales = [0.002f32, 0.005, 0.008, 0.012];
+    let raw_moe = make_nvfp4_raw(e * n_e, k_e, 0x901);
+    let w_moe_g = make_weight(&raw_moe, GgufFormat::NVFP4, &[e, n_e, k_e], Some(&exp_scales), Device::Gpu);
+    let w_moe_c = make_weight(&raw_moe, GgufFormat::NVFP4, &[e, n_e, k_e], Some(&exp_scales), Device::Cpu);
+    for m in [1usize, 48] {
+        let xv: Vec<f32> = (0..m * k_e).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        let idx: Vec<u32> = (0..m).map(|i| (i % e) as u32).collect();
+        let xg = Array::from_slice(&xv, &[m, 1, k_e], Device::Gpu).unwrap();
+        let xc = Array::from_slice(&xv, &[m, 1, k_e], Device::Cpu).unwrap();
+        let ig = Array::from_indices(&idx, &[m, 1], Device::Gpu).unwrap();
+        let ic = Array::from_indices(&idx, &[m, 1], Device::Cpu).unwrap();
+        let got = xg.try_fast_gather_gguf_matmul(&ig, &w_moe_g).unwrap().to_vec().unwrap();
+        let want = xc.try_gather_gguf_matmul(&ic, &w_moe_c).unwrap().to_vec().unwrap();
+        assert_close(&got, &want, if m == 1 { 1e-4 } else { 1.5e-2 }, &format!("NVFP4 MoE M={m}"));
+    }
+
+    // 4. Non-cancellation on massive activation spike (1e5) for Q8_0 and NVFP4 il_kernels
+    for fmt in [GgufFormat::Q8_0, GgufFormat::NVFP4] {
+        let (n, k) = (8usize, 64usize);
+        let raw = if fmt == GgufFormat::Q8_0 { make_q80_raw(n, k, 0xa01) } else { make_nvfp4_raw(n, k, 0xa02) };
+        let sc = [0.25f32];
+        let scales = (fmt == GgufFormat::NVFP4).then_some(&sc[..]);
+        let wg = make_weight(&raw, fmt, &[n, k], scales, Device::Gpu);
+        let wc = make_weight(&raw, fmt, &[n, k], scales, Device::Cpu);
+        let mut xv = vec![0.01f32; k];
+        xv[3] = 1e5;
+        let xg = Array::from_slice(&xv, &[1, k], Device::Gpu).unwrap();
+        let xc = Array::from_slice(&xv, &[1, k], Device::Cpu).unwrap();
+        let got = xg.try_fast_gguf_matmul(&wg).unwrap().to_vec().unwrap();
+        let want = xc.try_gguf_matmul(&wc).unwrap().to_vec().unwrap();
+        assert_close(&got, &want, 1e-5, &format!("{fmt:?} massive activation spike"));
+    }
+}

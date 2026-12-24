@@ -150,10 +150,13 @@ pub fn repack_into_slices(
                 qi += fmt.block_elems() / 16;
             }
             GgufFormat::NVFP4 => {
-                // the 4 scales leave as f32 (times the tensor scale, 1 here: see `apply_nvfp4_scales`)
-                let mut m = [0u32; 4];
-                super::nvfp4::repack_nvfp4(blk, &mut qs_out[qi..qi + 8], &mut m, 1.0);
-                m.into_iter().for_each(&mut push_meta);
+                // Compact META U32 [N, 1 + K/64]: word 0 = row_scale_2 (1.0f32 default; multiplied
+                // in place by `apply_nvfp4_scales`), words 1.. = packed 4-byte LE UE4M3 scales.
+                if (qi / 8).is_multiple_of(k / 64) {
+                    push_meta(1.0_f32.to_bits());
+                }
+                let d4 = super::nvfp4::repack_nvfp4(blk, &mut qs_out[qi..qi + 8]);
+                push_meta(d4);
                 qi += 8;
             }
             GgufFormat::MXFP4 => {

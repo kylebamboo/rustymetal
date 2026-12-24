@@ -385,7 +385,7 @@ fn load_nvfp4_experts(
         let arr = Array::from_storage(Arc::new(Storage::from_host_mem(mem)?), Dtype::BF16, &[e, n, k], 0, device)?;
         Ok(Experts::Dense { w: arr })
     } else {
-        let (q_row, m_row) = (k / 8, k / 16);
+        let (q_row, m_row) = (k / 8, 1 + k / 64);
         let q_elems = e.checked_mul(n).and_then(|x| x.checked_mul(q_row)).ok_or_else(|| Error::Format("NVFP4 qs overflow".into()))?;
         let m_elems = e.checked_mul(n).and_then(|x| x.checked_mul(m_row)).ok_or_else(|| Error::Format("NVFP4 meta overflow".into()))?;
         crate::alloc::check_buffer_bytes(crate::alloc::bucket(q_elems.saturating_mul(4)))?;
@@ -429,7 +429,7 @@ fn repack_nvfp4_planes(
     qs_out: &mut [u32],
     meta_out: &mut [u32],
 ) -> Result<()> {
-    let (q_row, m_row, w_row_bytes) = (k / 8, k / 16, k / 2);
+    let (q_row, sc_row, m_row, w_row_bytes) = (k / 8, k / 16, 1 + k / 64, k / 2);
     let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).clamp(1, 16).min(e.max(1));
     let exps_per = e.div_ceil(threads).max(1);
     std::thread::scope(|s| {
@@ -450,14 +450,18 @@ fn repack_nvfp4_planes(
                     for dst_r in 0..n {
                         let src_r = hf_expert_src_row(dst_r, n, is_w13);
                         let sw = &w_raw[(ei * n + src_r) * w_row_bytes..(ei * n + src_r + 1) * w_row_bytes];
-                        let ss = &sc_raw[(ei * n + src_r) * m_row..(ei * n + src_r + 1) * m_row];
+                        let ss = &sc_raw[(ei * n + src_r) * sc_row..(ei * n + src_r + 1) * sc_row];
                         let dq = &mut cq[(local_e * n + dst_r) * q_row..(local_e * n + dst_r + 1) * q_row];
                         for (word, &chunk) in dq.iter_mut().zip(sw.as_chunks::<4>().0) {
                             *word = u32::from_le_bytes(chunk);
                         }
                         let dm = &mut cm[(local_e * n + dst_r) * m_row..(local_e * n + dst_r + 1) * m_row];
-                        for (mword, &d_byte) in dm.iter_mut().zip(ss) {
-                            *mword = nvfp4_block_scale_bits(scale_name, d_byte, so)?;
+                        dm[0] = so.to_bits();
+                        for (mword, &sc4) in dm[1..].iter_mut().zip(ss.as_chunks::<4>().0) {
+                            for d_byte in sc4 {
+                                let _ = nvfp4_block_scale_bits(scale_name, d_byte, so)?;
+                            }
+                            *mword = u32::from_le_bytes(sc4);
                         }
                     }
                 }

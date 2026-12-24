@@ -268,8 +268,7 @@ scale:
      `hi = byte >> 4` is element `2j + 1`), mapping directly to little-endian `U32` `qs [E*N, K/8]`.
    - Companion `F32` `amax` and `outer_scale_denominator` scales must be finite and strictly positive
      (`!val.is_finite() || val <= 0.0` is refused fail-closed).
-   - Per-16 `F8_E4M3` block scale `d` (`d` must be non-NaN and non-negative) bakes into `meta`:
-     `scale_bits = mul(mul(0.5_f32, f8_e4m3_to_f32(d)), div(amax[e], denom)).to_bits()`.
+   - Per-16 `F8_E4M3` block scale `d` (`d` must be non-NaN and non-negative, and `mul(mul(0.5_f32, f8_e4m3_to_f32(d)), div(amax[e], denom))` must be finite and positive for `d != 0`) is validated at load and stored in compact `meta` `U32 [E*N, 1 + K/64]` (word `0` = `div(amax[e], denom).to_bits()`, words `1..` = packed 4-per-`u32` LE `u8` `d` bytes).
    - Dequantization and Exact T2 matmul match `reference::gguf::nvfp4_value(scale_bits, KVALUES_MXFP4[q])`
      at `0-ULP` (`to_bits()`, `GPU == CPU`). Fast T1 matmul stays bounded by `eval/fast_quant.rs`.
 3. **`MXFP8` experts (`Experts::Dense { w: BF16 }` at load):**

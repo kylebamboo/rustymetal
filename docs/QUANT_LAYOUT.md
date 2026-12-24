@@ -207,10 +207,7 @@ absent in the repeat); no format is gated.
 
 ## Types not ported
 
-Q8_0: the current generic kernel already reads 600 to 790 GB/s (near the 800 GB/s peak) and is at or above the
-reference kernel on every shape (Muse qkv 704 vs 678, o 704 vs 614, gate/up 747 vs 729, down 697 vs 702, lm_head 786
-vs 746; Qwen3 qkv 629 vs 605, o 617 vs 538, gate/up 717 vs 679, down 685 vs 596, lm_head 792 vs 689): no bandwidth gap
-to close, so Q8_0 keeps its planes (a 34-byte block would also not tile 4-byte words).
+Q8_0 keeps its existing `QS: U32 [N, K/4]` and `MT: F16 [N, K/32]` planes (zero repack/T2 change) and adds a dedicated Fast-tier `M == 1` `il_kernel` (`msl/fast/gguf_q80_t1.metal`, `t1_gguf_q80_{qmv,qmv_add,act}_nr{NR}_sg{NSG}_{f32,f16,bf16}`, `k_unit = 32`, `q80_schedule`: `act -> (2, 4)`, `n >= 65536 -> (3, 4)`, `n >= 4096 -> (4, 2)`, else `(2, 2)`): each lane owns 32-weight blocks `blk = lane, lane + 32, ...`, loads `float4 x[8]` once into registers, and reuses it across `NR` rows (`2 * NR` in `act`) with one `half` scale multiply per 32 weights (`d * sum_{w=0..7} dot(x[w], float4(as_type<char4>(q[w])))`).
 
 Q5_0, IQ4_NL, IQ4_XS: at parity with the reference kernel on the same shapes (Q5_0 Muse qkv 478 vs 472, down 498 vs
 503, lm_head 589 vs 585; IQ4_NL 501 vs 494, 501 vs 511, 647 vs 602; IQ4_XS 469 vs 466, 472 vs 493, 608 vs 575) and
@@ -266,7 +263,7 @@ Four types added after the layouts above, all on the generic planar `qs` / `meta
 
 | type (ggml id) | file block | planes in memory | per weight (file / memory) |
 |---|---|---|---|
-| NVFP4 (40) | 64 weights, 36 B: `d[4]` UE4M3 per 16 weights, `qs[32]` | `qs`: 8 words of nibbles in element order; `meta`: 4 words = f32 `ue4m3(d) * tensor scale` per 16 weights | 4.5 / 6 bits |
+| NVFP4 (40) | 64 weights, 36 B: `d[4]` UE4M3 per 16 weights, `qs[32]` | `qs`: 8 words of nibbles in element order; `meta` (`U32 [N, 1 + K/64]`): word `0` = `f32` `row_scale_2` per row, words `1..` = packed 4-per-`u32` LE `u8` `UE4M3` block scales | 4.5 / 4.508 bits (`K=4096`) |
 | Q1_0 (41) | 128 weights, 18 B: f16 `d`, 16 B of sign bits | `qs`: 8 words of 2-bit codes (0 or 2); `meta`: f16 `d` | 1.125 / 2.125 |
 | Q2_0 (42) | 64 weights, 18 B: f16 `d`, 16 B of 2-bit `q` | `qs`: 4 words (the file's bytes); `meta`: f16 `d` | 2.25 / 2.25 |
 | PTQ1_0 (143) | 128 weights, 28 B: `qs[24]`, `qh[2]` base-3 digits, f16 `d` | `qs`: 8 words of 2-bit codes (the digits decoded at repack); `meta`: f16 `d` | 1.75 / 2.125 |
@@ -276,11 +273,8 @@ Both products can round. For the other three formats, `(c - 1) * d` is exact in 
 The block tests pin agreement with ggml 1.3.0 using FNV hashes in `reference/src/gguf/tests.rs`
 and `tests/gguf_quant/synthetic.rs`. See [the GGUF contract](fp-contract/quant.md).
 
-**The NVFP4 tensor scale.** An NVFP4 GGUF tensor needs the F32 tensor `<name>.scale` next to it (a scalar, one value per row or
-one per expert; the reference refuses a tensor without it, and so does the loader). `ue4m3(d) * s` is formed once at load
-(`GgufWeight::from_blocks_scaled`) and stored as the f32 meta words, so the kernels decode nothing and every consumer (dense,
-gathered, LoRA merge, dequantise) sees the scaled weight. This costs 1.5 bits per weight over the file's 4.5 (the
-UE4M3 byte per 16 weights becomes an f32); a 16-bit meta would lose the scale's low bits. `<name>.input_scale` (the W4A4
+**The NVFP4 tensor scale and compact `META` (`4.508 bpw`, `-24.9%` DRAM).** An NVFP4 GGUF tensor needs the F32 tensor `<name>.scale` next to it (a scalar, one value per row or
+one per expert; the reference refuses a tensor without it, and so does the loader). `meta` has shape `U32 [N, 1 + K/64]`: word `0` of each row holds `row_scale_2.to_bits()` (`1.0f32` default, multiplied in place by `apply_nvfp4_scales` at load), and words `1 .. 1 + K/64` hold the 4 raw `u8` `UE4M3` block scales packed little-endian per 64-weight block. This preserves exact per-row/stacked (`Linear::stack` QKV/gate-up) and 3-D MoE slicing without FP16 scale underflow while shrinking memory from `6.00 bpw` to `4.508 bpw` at `K = 4096`. `RxGgufNVFP4::meta` (T2 `Exact`), `T1GgufNVFP4::seg`, `T1DeqTile<T1GgufNVFP4, 32u|64u>`, and the dedicated Fast-tier `M == 1` `il_kernel` (`msl/fast/gguf_nvfp4_t1.metal`, `t1_gguf_nvfp4_{qmv,qmv_add,act}`, `k_unit = 64`, `nvfp4_schedule`, multiplying `row_scale_2` once at `lane == 0` after `simd_sum`) all decode `UE4M3` bit-identically (`0-ULP` across all 256 bytes) to `reference::gguf::nvfp4::ue4m3_to_f32`. `<name>.input_scale` (the W4A4
 activation scale) is not needed: without activation quantisation it cancels, so `y = (w x) s` is the same as the reference's
 `(w (x / i)) i s` up to the activation rounding the reference adds. Loaders that rebuild expert stacks from raw rows (fused
 `gate_up`, split experts, MiniCPM5's `attn_q` + `attn_gate`) refuse an NVFP4 tensor instead of dropping its scale; a per-row scale vector on rows the loader reorders (Llama / Nanbeige un-permuted `attn_q` / `attn_k`, Qwen3.5 un-tiled rows, pieces of a stacked tensor) is refused too (a scalar is fine), and so is an NVFP4 Gemma 4 `ffn_down_exps` (its own `.scale` is the model's down-projection scale).
