@@ -15,6 +15,8 @@
 mod g4st;
 #[path = "wsp_export_and_guards/round1_fixes.rs"]
 mod round1_fixes;
+#[path = "wsp_export_and_guards/round2_fixes.rs"]
+mod round2_fixes;
 
 use reference::dtype::Dtype;
 use reference::fp::f32_to_bf16;
@@ -234,7 +236,7 @@ fn safe_target_allowlist_and_fail_closed_denylist() {
             ("layer2.kda_out.P", "F32", &[4, 2], &p_b),
             ("layer2.kda_out.Q", "F32", &[4, 2], &q_b),
         ],
-        &[],
+        &[("factor_layout", "dim_by_r")],
     )
     .unwrap();
     std::fs::write(&ok_p, raw).unwrap();

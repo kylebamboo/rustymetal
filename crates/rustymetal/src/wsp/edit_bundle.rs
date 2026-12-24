@@ -354,15 +354,9 @@ pub fn parse_edit_bundle_safetensors(path: &Path) -> Result<EditBundle> {
                 (true, false) => false,
                 (false, true) => true,
                 (true, true) => {
-                    if p_shape[0] > p_shape[1] {
-                        false
-                    } else if p_shape[0] < p_shape[1] {
-                        true
-                    } else {
-                        return Err(Error::Format(format!(
-                            "edit bundle: {prefix} ambiguous square factor shape {p_shape:?} with dim <= {MAX_LOW_RANK}; set __metadata__.factor_layout to \"dim_by_r\" or \"r_by_dim\""
-                        )));
-                    }
+                    return Err(Error::Format(format!(
+                        "edit bundle: {prefix} ambiguous factor shapes P={p_shape:?} Q={q_shape:?} with both shared axes in 1..={MAX_LOW_RANK}; set __metadata__.factor_layout to \"dim_by_r\" or \"r_by_dim\""
+                    )));
                 }
                 (false, false) => {
                     if axis1_match || axis0_match {
@@ -502,12 +496,29 @@ pub(in crate::wsp::edit_bundle) fn save_edit_bundle_safetensors_with_dtype_and_i
         owned.push((format!("{prefix}.Q"), vec![e.in_features, e.rank], q_bytes));
     }
 
+    let mut has_layout_meta = false;
+    let mut meta_out: Vec<(&str, &str)> = Vec::with_capacity(metadata.len() + 1);
+    for &(k, v) in metadata {
+        if k == "factor_layout" {
+            if v != "dim_by_r" {
+                return Err(Error::InvalidArgument(format!(
+                    "save_edit_bundle_safetensors: contradictory factor_layout metadata {v:?} (writer always emits canonical \"dim_by_r\")"
+                )));
+            }
+            has_layout_meta = true;
+        }
+        meta_out.push((k, v));
+    }
+    if !has_layout_meta {
+        meta_out.push(("factor_layout", "dim_by_r"));
+    }
+
     let st_dtype = dtype.safetensors_dtype();
     let refs: Vec<(&str, &str, &[usize], &[u8])> = owned
         .iter()
         .map(|(name, shape, bytes)| (name.as_str(), st_dtype, shape.as_slice(), bytes.as_slice()))
         .collect();
-    let encoded = encode_raw_safetensors(&refs, metadata)?;
+    let encoded = encode_raw_safetensors(&refs, &meta_out)?;
     write_atomic_file(path, "edit-bundle", &encoded, active_inputs)
 }
 

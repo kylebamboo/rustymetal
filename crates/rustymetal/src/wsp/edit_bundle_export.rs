@@ -22,6 +22,7 @@ use crate::wsp::atomic_io::{
     MAX_WSP_JSON_BYTES, check_write_destination, read_bounded_utf8, write_atomic_file,
 };
 use crate::wsp::report::{ParsedReplayOp, parse_edits_json_v2};
+use crate::wsp::session::DEFAULT_COLLINEARITY_FLOOR;
 use crate::wsp::state::{ParsedSessionState, SESSION_JSON_FORMAT};
 use crate::{Error, Result};
 use ops_extract::{open_base_headers, ops_to_scaled_entries};
@@ -375,12 +376,13 @@ pub fn export_edits_to_adapter(
     } else {
         let raw = read_bounded_utf8(edits_path, MAX_WSP_JSON_BYTES)?;
         let root = json::parse(&raw)?;
-        let ops: Vec<ParsedReplayOp> = if is_session_json(&root) {
-            ParsedSessionState::parse_json(&root)?.ops
+        let (ops, collinearity_floor): (Vec<ParsedReplayOp>, f64) = if is_session_json(&root) {
+            let parsed = ParsedSessionState::parse_json(&root)?;
+            (parsed.ops, parsed.collinearity_floor)
         } else {
-            parse_edits_json_v2(&raw)?
+            (parse_edits_json_v2(&raw)?, DEFAULT_COLLINEARITY_FLOOR)
         };
-        ops_to_scaled_entries(&ops, &mut headers, &eff_scale, opts.include_mtp)?
+        ops_to_scaled_entries(&ops, &mut headers, &eff_scale, opts.include_mtp, collinearity_floor)?
     };
 
     if entries.is_empty() {
