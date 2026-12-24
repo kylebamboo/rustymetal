@@ -15,6 +15,8 @@
 mod g4st;
 #[path = "wsp_export_and_guards/atomic_publish.rs"]
 mod atomic_publish;
+#[path = "wsp_export_and_guards/contrastive_text_pairs.rs"]
+mod contrastive_text_pairs;
 #[path = "wsp_export_and_guards/kv_axioms_w0_guards.rs"]
 mod kv_axioms_w0_guards;
 #[path = "wsp_export_and_guards/round1_fixes.rs"]

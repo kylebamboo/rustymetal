@@ -26,6 +26,7 @@ use super::{EditArgs, EditKind, TargetKind};
 use rustymetal::finetune::export::check_patched_export_dirs;
 use rustymetal::nn::{FeedForward, Mixer};
 use rustymetal::steer::MlpActivationKind;
+use rustymetal::wsp::miner::{tokenize_contrastive_text_pairs, tokenize_default_protect_spans};
 use rustymetal::wsp::{
     ColumnTarget, CovCacheReader, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE,
     DEFAULT_MIN_DOMAIN_CONSISTENCY, EditOp, ExpertTarget, RouterDriftConfig, TensorTarget,
@@ -38,7 +39,7 @@ const PROJECT_ALPHAS_GEMMA4: &[f32] = &[1.0, 0.7, 1.3, 0.5, 0.25, 0.1];
 const PROJECT_ALPHAS_PRENORM: &[f32] = &[1.0, 0.7, 0.5, 0.25, 0.1];
 const SCALE_GRID: &[f32] = &[0.5, 0.75, 0.25, 0.0];
 
-pub fn run(args: &EditArgs) -> Result<()> {
+pub fn run(args: &mut EditArgs) -> Result<()> {
     if args.low_mem {
         rustymetal::alloc::set_max_cached_bytes(256 << 20);
     }
@@ -51,11 +52,22 @@ pub fn run(args: &EditArgs) -> Result<()> {
         let _ = check_patched_export_dirs(&args.model, ckpt_dir)?;
     }
 
-    let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, args.corpus.is_some())?;
+    let need_tok = args.corpus.is_some() || args.contrastive_pairs.is_some();
+    let (mut model, tok_opt) = load_wsp_model(&args.model, args.device, need_tok)?;
     if model.inkling2.is_none() && args.has_domain_buckets {
         return Err(Error::Unsupported(
             "wsp edit: domain_bucket / --min-domain-consistency filtering is currently supported only on Inkling 2 models".into(),
         ));
+    }
+    if let Some(pairs_path) = &args.contrastive_pairs {
+        let tok = tok_opt.as_ref().ok_or_else(|| {
+            Error::Unsupported("wsp edit: --contrastive-pairs requires a model tokenizer".into())
+        })?;
+        args.contrastive_records =
+            tokenize_contrastive_text_pairs(&args.contrastive_text_pairs, tok, pairs_path)?;
+        if args.protect_spans.is_none() && !args.no_default_protect_spans {
+            args.protect_records = Some(tokenize_default_protect_spans(tok)?);
+        }
     }
     let num_layers = physical_num_layers(&model);
     if args.layer_chunk == 0 || args.layer_chunk > num_layers {
@@ -96,6 +108,9 @@ pub fn run(args: &EditArgs) -> Result<()> {
     let out_path = args.out_dir.join("edits.json");
     let mut active_inputs: Vec<&std::path::Path> = vec![out_path.as_path()];
     if let Some(p) = &args.contrastive_spans {
+        active_inputs.push(p.as_path());
+    }
+    if let Some(p) = &args.contrastive_pairs {
         active_inputs.push(p.as_path());
     }
     if let Some(p) = &args.kv_axioms {

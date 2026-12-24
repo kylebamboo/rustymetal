@@ -655,7 +655,8 @@ auto-deloop options:
 
 edit options:
   --model <dir|file.gguf>           Float safetensors directory or mixed-float .gguf file (required)
-  --contrastive-spans <jsonl>       Token-ID contrastive spans JSONL (legacy or paired; mutually exclusive with --kv-axioms)
+  --contrastive-spans <jsonl>       Token-ID contrastive spans JSONL (mutually exclusive with --contrastive-pairs/--kv-axioms)
+  --contrastive-pairs <jsonl>       Plain-text contrastive pairs JSONL (mutually exclusive with --contrastive-spans/--kv-axioms)
   --kv-axioms <jsonl>               Regime-2 associative KV axioms JSONL (requires --load-cov)
   --load-cov <path.cov>             RMXWCOV v1 covariance cache for AlphaEdit null-space projection
   --null-lambda <f>                 Null-space weight lambda_null >= 0 (default: 1.0)
@@ -663,6 +664,7 @@ edit options:
   --prev-lambda <f>                 Prior-round K1 folding weight lambda_prev >= 0 (default: 1.0)
   --dense-nullspace                 Opt-in full-width cols:None AddLowRank (default: column-sparse C)
   --protect-spans <jsonl>           Optional token-ID spans JSONL to seed protected FFN direction
+  --no-default-protect-spans        Disable bundled benign default --protect-spans anchors for --contrastive-pairs
   --layer <n>                       Optional physical target layer (default: auto-selected)
   --min-domain-consistency <f>      Min fraction of 5 canonical buckets voting positive in [0.0, 1.0] (default: 0.80 when domain_bucket set)
   --budget <10..=2000>              Hard forward-pass budget in 10..=2000 (default: 25)
