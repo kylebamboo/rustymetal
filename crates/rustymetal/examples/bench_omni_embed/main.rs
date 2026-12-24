@@ -7,13 +7,17 @@
 //! - Track 1: pure text embedding throughput (`p128`, `p512`, `p2048` at `B=1` and `B=16`).
 //! - Track 2: vision (`8` synthetic images) & video (`8`- and `16`-frame sequences) throughput.
 //! - Track 3: `Exact` `0-ULP` multi-frame `concat_frame_embeds` parity across every frame slice
-//!   plus optional `--reference-embeddings <json>` cosine/max-abs comparison.
+//!   (`track3-vid-0`) plus optional `--reference-embeddings <json>` cosine/max-abs comparison.
 //! - Track 4: leak-free synthetic image & video retrieval smoke (`Recall@1`, diagonal cosine margin,
-//!   media-omission/shuffle control, and optional `--f16-baseline <json>` comparison).
-//!
-//! Logs `"bench_kind": "embedding_omni"` records to `benchmarks/embeddings-history.jsonl`
-//! (strictly out of generative canaries).
+//!   media-omission/shuffle control across all candidates, and `--f16-baseline <json>` recall delta).
 
+mod fixtures;
+
+use fixtures::{
+    FIXTURE_32, FixtureRow, Track4Set, apply_task_prefix, check_finite_and_width,
+    compare_map_subset, cosine_and_max_abs, eval_f16_baseline, eval_retrieval_metrics,
+    load_embedding_json_map, synth_fixture_image, synth_video_frame,
+};
 use rustymetal::bert::Pooling;
 use rustymetal::embed::{
     EmbedOptions, EmbedPooling, MediaSpan, check_causal_embed_inputs_supported,
@@ -26,7 +30,6 @@ use rustymetal::nn::LlamaModel;
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::vision::media::MediaStore;
 use rustymetal::{Array, Device, Error, ExecMode, Result};
-use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -44,87 +47,12 @@ options:
   --task retrieval|text-matching  Task prefix mode (default: retrieval)
   --pooling auto|mean|cls|last    Pooling override (default: auto)
   --dimensions N              Optional Matryoshka truncation width
-  --reference-embeddings PATH Optional JSON map {id: [f32, ...]} for Track 3 comparison
-  --f16-baseline PATH         Optional JSON map {id: [f32, ...]} for Track 4 F16 baseline comparison
+  --reference-embeddings PATH Optional JSON map {track3-img-0|track3-vid-0: [f32, ...]} for Track 3
+  --f16-baseline PATH         Optional complete F16 baseline JSON for Track 4 per-modality Recall@1 delta
   --iters N / --warmup N      Measured / warmup iterations per regime (default: 5 / 2)
   --log PATH / --no-log       Append JSONL record (default: benchmarks/embeddings-history.jsonl)
   --exact, --t2 / --cpu       Tier T2 bit-exact mode (0-ULP GPU == CPU) / CPU reference
   --dump-fixture / -h, --help Print the 32-item Apache-2.0 fixture summary or this help";
-
-type FixtureRow = (&'static str, &'static str, &'static str, &'static str);
-
-const FIXTURE_32: [FixtureRow; 32] = [
-    ("txt-0", "text", "query", "Apple Silicon unified memory bandwidth for transformer prefill"),
-    ("txt-1", "text", "doc", "Metal compute shaders stream quantized matmuls directly from unified memory without host copies."),
-    ("txt-2", "text", "query", "How does bidirectional rotary position embedding differ from causal attention?"),
-    ("txt-3", "text", "doc", "EuroBERT applies 1D sequential NeoX RoPE across all tokens with full bidirectional attention."),
-    ("txt-4", "text", "query", "Log-mel spectrogram parameters for 16 kHz Whisper front-end"),
-    ("txt-5", "text", "doc", "A 400-sample periodic Hann window with hop 160 produces 128 Slaney mel bins per 10 ms frame."),
-    ("txt-6", "text", "query", "Deterministische Gleitkomma-Verifikation auf GPU und CPU"),
-    ("txt-7", "text", "doc", "La normalisation L2 intervient apres la troncature Matryoshka en virgule flottante 32 bits."),
-    ("img-0", "image", "doc", "Synthetic checkerboard 256-token visual document page 0"),
-    ("img-1", "image", "doc", "Synthetic horizontal gradient chart with axis grid 1"),
-    ("img-2", "image", "doc", "Synthetic diagonal stripe texture block 2"),
-    ("img-3", "image", "doc", "Synthetic two-column invoice layout mask 3"),
-    ("img-4", "image", "doc", "Synthetic bar plot silhouette 4"),
-    ("img-5", "image", "doc", "Synthetic scatter grid pattern 5"),
-    ("img-6", "image", "doc", "Synthetic high-contrast monochrome table 6"),
-    ("img-7", "image", "doc", "Synthetic color wheel quadrant tile 7"),
-    ("aud-0", "audio", "doc", "Synthetic 440 Hz pure tone 16 kHz mono"),
-    ("aud-1", "audio", "doc", "Synthetic 880 Hz harmonic chord 16 kHz mono"),
-    ("aud-2", "audio", "doc", "Synthetic linear frequency sweep 200 to 2000 Hz"),
-    ("aud-3", "audio", "doc", "Synthetic impulse train at 100 ms intervals"),
-    ("aud-4", "audio", "doc", "Synthetic square wave 300 Hz band-limited"),
-    ("aud-5", "audio", "doc", "Synthetic dual-tone multi-frequency cadence"),
-    ("aud-6", "audio", "doc", "Synthetic amplitude-modulated 1 kHz carrier"),
-    ("aud-7", "audio", "doc", "Synthetic quiet floor calibration burst"),
-    ("vid-0", "video", "doc", "Synthetic 8-frame translating bright square"),
-    ("vid-1", "video", "doc", "Synthetic 8-frame rotating luminance ramp"),
-    ("vid-2", "video", "doc", "Synthetic 8-frame expanding concentric rings"),
-    ("vid-3", "video", "doc", "Synthetic 8-frame scrolling horizontal bars"),
-    ("vid-4", "video", "doc", "Synthetic 16-frame checkerboard phase shift"),
-    ("vid-5", "video", "doc", "Synthetic 16-frame bouncing color quadrant"),
-    ("vid-6", "video", "doc", "Synthetic 16-frame pulsing grid contrast"),
-    ("vid-7", "video", "doc", "Synthetic 16-frame diagonal wipe sequence"),
-];
-
-/// Canonical `v5.1-omni` task prompt prefix (`"Query: "` / `"Document: "`).
-fn apply_task_prefix(task: &str, (_, modality, role, text): &FixtureRow) -> String {
-    match task {
-        "text-matching" => if matches!(*modality, "audio" | "video") { format!("Document: {text}") } else { format!("Query: {text}") },
-        _ => if *role == "query" { format!("Query: {text}") } else { format!("Document: {text}") },
-    }
-}
-
-/// Pure Apache-2.0 deterministic RGB8 image generator for synthetic Tracks 2–4 fixtures.
-fn synth_fixture_image(idx: usize, frame: usize, w: u32, h: u32) -> RgbImage {
-    let mut pixels = Vec::with_capacity((w * h * 3) as usize);
-    let f = frame as u32;
-    for y in 0..h {
-        for x in 0..w {
-            let (r, g, b) = match idx % 8 {
-                0 => { let c = if ((x / 8 + y / 8 + f) & 1) == 0 { 235 } else { 20 }; (c, c, c) }
-                1 => (((x * 255 / w.max(1) + f * 17) & 255) as u8, ((y * 255 / h.max(1)) & 255) as u8, 128),
-                2 => { let v = (((x + y + f * 7) % 32) * 8).min(255) as u8; (v, 255 - v, ((x * 5) & 255) as u8) }
-                3 => {
-                    let col = if (x > w / 10 && x < w * 9 / 20) || (x > w * 11 / 20 && x < w * 9 / 10) { 240 } else { 30 };
-                    (col, col, ((col as u32 + f * 9) & 255) as u8)
-                }
-                4 => {
-                    let bar = ((x / 12 + f) * 29) % h.max(1);
-                    if y >= h.saturating_sub(bar) { (40, 160, 220) } else { (245, 245, 245) }
-                }
-                5 => {
-                    if (x.wrapping_mul(17) ^ y.wrapping_mul(31) ^ f.wrapping_mul(13)).is_multiple_of(29) { (220, 40, 60) } else { (250, 250, 250) }
-                }
-                6 => if x.is_multiple_of(16) || y.is_multiple_of(12) { (15, 15, 15) } else { (245, 245, 245) },
-                _ => (if x < w / 2 { 220 } else { 40 }, if y < h / 2 { 200 } else { 50 }, (((x ^ y) + f * 19) & 255) as u8),
-            };
-            pixels.extend_from_slice(&[r, g, b]);
-        }
-    }
-    RgbImage { width: w, height: h, pixels }
-}
 
 enum LoadedTarget {
     Encoder(Box<EncoderModel>, Option<std::sync::Arc<MediaStore>>),
@@ -196,8 +124,6 @@ fn repeat_to_len(seed: &[u32], target_len: usize) -> Vec<u32> {
     out
 }
 
-struct Track4Set { cands: Vec<Vec<f32>>, r1: f64, hits: usize, margin: f64, shuf: f64, omit: f32 }
-
 fn bench_regime(
     target: &LoadedTarget, seqs: &[Vec<u32>], pooling: Option<Pooling>, dim: Option<usize>, warmup: usize, iters: usize,
 ) -> Result<(f64, f64, f64)> {
@@ -235,101 +161,6 @@ fn encode_frames_and_embed(
     let combined = concat_frame_embeds(&refs)?;
     let vec = target.embed_with_span(&tokens, spans[0].0, spans[0].1, &combined, pooling, dim)?;
     Ok((vec, tokens.len(), combined, frame_counts))
-}
-
-fn load_embedding_json_map(path: &Path) -> Result<HashMap<String, Vec<f32>>> {
-    let text = std::fs::read_to_string(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-    let root = rustymetal::json::parse(&text).map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
-    let obj = root.as_object().ok_or_else(|| Error::Format(format!("{}: expected JSON object {{id: [f32, ...]}}", path.display())))?;
-    let mut out = HashMap::with_capacity(obj.len());
-    for (k, v) in obj {
-        let arr = v.as_array().ok_or_else(|| Error::Format(format!("{}: entry {k:?} must be a number array", path.display())))?;
-        let mut vec = Vec::with_capacity(arr.len());
-        for (idx, elem) in arr.iter().enumerate() {
-            let x = elem.as_f64().ok_or_else(|| Error::Format(format!("{}: {k}[{idx}] must be a finite number", path.display())))? as f32;
-            if !x.is_finite() {
-                return Err(Error::Format(format!("{}: {k}[{idx}] is non-finite", path.display())));
-            }
-            vec.push(x);
-        }
-        out.insert(k.clone(), vec);
-    }
-    Ok(out)
-}
-
-fn check_finite_and_width(label: &str, vecs: &[Vec<f32>]) -> Result<usize> {
-    let Some(first) = vecs.first() else { return Err(Error::Internal(format!("{label}: empty embedding set"))); };
-    let width = first.len();
-    if width == 0 { return Err(Error::Internal(format!("{label}: zero-width embedding"))); }
-    for (i, v) in vecs.iter().enumerate() {
-        if v.len() != width {
-            return Err(Error::Internal(format!("{label}[{i}] width {} != {width}", v.len())));
-        }
-        if v.iter().any(|x| !x.is_finite()) {
-            return Err(Error::Internal(format!("{label}[{i}] contains non-finite value")));
-        }
-    }
-    Ok(width)
-}
-
-fn cosine_and_max_abs(a: &[f32], b: &[f32], label: &str) -> Result<(f64, f32)> {
-    if a.len() != b.len() || a.is_empty() {
-        return Err(Error::InvalidArgument(format!("{label}: vector width {} != reference width {}", a.len(), b.len())));
-    }
-    let (mut dot, mut na, mut nb, mut max_abs) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
-    for (&x, &y) in a.iter().zip(b) {
-        if !x.is_finite() || !y.is_finite() {
-            return Err(Error::Internal(format!("{label}: non-finite value in comparison")));
-        }
-        dot += f64::from(x) * f64::from(y);
-        na += f64::from(x) * f64::from(x);
-        nb += f64::from(y) * f64::from(y);
-        max_abs = max_abs.max((x - y).abs());
-    }
-    let denom = (na.sqrt() * nb.sqrt()).max(1e-12);
-    Ok((dot / denom, max_abs))
-}
-
-fn eval_retrieval_metrics(queries: &[Vec<f32>], candidates: &[Vec<f32>]) -> (f64, usize, f64, f64) {
-    let n = queries.len();
-    let mut hits = 0usize;
-    let mut shuffled_hits = 0usize;
-    let (mut diag_sum, mut off_sum, mut off_cnt) = (0.0f64, 0.0f64, 0usize);
-    for (qi, qv) in queries.iter().enumerate() {
-        let mut best_i = usize::MAX;
-        let mut best_s = f64::NEG_INFINITY;
-        for (di, dv) in candidates.iter().enumerate() {
-            let s: f64 = qv.iter().zip(dv).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
-            if di == qi { diag_sum += s; } else { off_sum += s; off_cnt += 1; }
-            if s > best_s { best_s = s; best_i = di; }
-        }
-        if best_i == qi { hits += 1; }
-        if best_i == (qi + 1) % n { shuffled_hits += 1; }
-    }
-    let margin = (diag_sum / n.max(1) as f64) - (off_sum / off_cnt.max(1) as f64);
-    (hits as f64 / n.max(1) as f64, hits, margin, shuffled_hits as f64 / n.max(1) as f64)
-}
-
-fn compare_map_subset(
-    label: &str,
-    produced: &[(&str, &Vec<f32>)],
-    ref_map: &HashMap<String, Vec<f32>>,
-) -> Result<(usize, f64, f32)> {
-    let mut matched = 0usize;
-    let mut min_cos = 1.0f64;
-    let mut max_abs = 0.0f32;
-    for &(id, vec) in produced {
-        if let Some(rv) = ref_map.get(id) {
-            let (cos, ma) = cosine_and_max_abs(vec, rv, &format!("{label}:{id}"))?;
-            min_cos = min_cos.min(cos);
-            max_abs = max_abs.max(ma);
-            matched += 1;
-        }
-    }
-    if matched == 0 {
-        return Err(Error::InvalidArgument(format!("{label}: no matching fixture IDs found in reference JSON")));
-    }
-    Ok((matched, min_cos, max_abs))
 }
 
 fn main() -> Result<()> {
@@ -405,9 +236,7 @@ fn main() -> Result<()> {
         for item in &FIXTURE_32 { println!("{} [{}] {}", item.0, item.1, apply_task_prefix(&task, item)); }
         return Ok(());
     }
-    if let Some(t) = track.as_deref()
-        && !matches!(t, "1" | "2" | "3" | "4" | "all")
-    {
+    if let Some(t) = track.as_deref() && !matches!(t, "1" | "2" | "3" | "4" | "all") {
         return Err(Error::InvalidArgument(format!("invalid --track {t:?} (expected 1|2|3|4|all)")));
     }
     if mmproj.is_empty() && (img_min.is_some() || img_max.is_some()) {
@@ -430,20 +259,14 @@ fn main() -> Result<()> {
     }
 
     let has_vision = target.media().is_some();
-    if let Some(t) = track.as_deref()
-        && matches!(t, "2" | "3" | "4")
-        && !has_vision
-    {
+    if let Some(t) = track.as_deref() && matches!(t, "2" | "3" | "4") && !has_vision {
         return Err(Error::InvalidArgument(format!("--track {t} requires a vision --mmproj")));
     }
     let track_sel = track.as_deref().unwrap_or(if has_vision { "all" } else { "1" });
     let run_t = |n: &str| track_sel == "all" || track_sel == n;
     let mut records = Vec::new();
     let model_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
-    println!(
-        "bench_omni_embed: model={model_name} arch={} device={device:?} mode={exec_mode:?} task={task} track={track_sel}",
-        target.arch_name()
-    );
+    println!("bench_omni_embed: model={model_name} arch={} device={device:?} mode={exec_mode:?} task={task} track={track_sel}", target.arch_name());
 
     if run_t("1") {
         let text_items: Vec<String> = FIXTURE_32.iter().filter(|it| it.1 == "text").map(|it| apply_task_prefix(&task, it)).collect();
@@ -483,7 +306,7 @@ fn main() -> Result<()> {
             println!("  [T2] image (224x224, {img_toks} toks): {med:7.2} ms/img ({:.1} imgs/s)", 1e3 / med.max(1e-6));
             records.push(format!("{{\"bench_kind\":\"embedding_omni\",\"track\":2,\"modality\":\"image\",\"model\":{model_name:?},\"arch\":{:?},\"mode\":{:?},\"tokens\":{img_toks},\"ms_per_item\":{med:.3}}}", target.arch_name(), format!("{exec_mode:?}")));
             for n_frames in [8usize, 16] {
-                let frames: Vec<RgbImage> = (0..n_frames).map(|f| synth_fixture_image(0, f, 112, 112)).collect();
+                let frames: Vec<RgbImage> = (0..n_frames).map(|f| synth_video_frame(0, f, 112, 112)).collect();
                 let (med, v_toks) = bench_media(&frames)?;
                 println!("  [T2] video ({n_frames}f 112x112, {v_toks} toks): {med:7.2} ms/vid ({:.1} frames/s)", n_frames as f64 * 1e3 / med.max(1e-6));
                 records.push(format!("{{\"bench_kind\":\"embedding_omni\",\"track\":2,\"modality\":\"video\",\"frames\":{n_frames},\"model\":{model_name:?},\"arch\":{:?},\"mode\":{:?},\"tokens\":{v_toks},\"ms_per_item\":{med:.3}}}", target.arch_name(), format!("{exec_mode:?}")));
@@ -493,8 +316,7 @@ fn main() -> Result<()> {
         if run_t("3") {
             let store = target.media().ok_or_else(|| Error::InvalidArgument("vision projector not attached".into()))?;
             let vid_frames = [synth_imgs[0].clone(), synth_imgs[1].clone(), synth_imgs[2].clone()];
-            let mut single_vecs = Vec::with_capacity(vid_frames.len());
-            let mut single_toks = Vec::with_capacity(vid_frames.len());
+            let (mut single_vecs, mut single_toks) = (Vec::with_capacity(vid_frames.len()), Vec::with_capacity(vid_frames.len()));
             for f in &vid_frames {
                 let emb = store.encode_image(f)?;
                 single_toks.push(emb.n_tokens());
@@ -508,15 +330,11 @@ fn main() -> Result<()> {
             if frame_counts != single_toks || shape.len() != 2 || shape[0] != expected_rows {
                 return Err(Error::Internal(format!("Track 3 video concat shape {:?} / counts {:?} != expected [{expected_rows}, H] / {:?}", shape, frame_counts, single_toks)));
             }
-            let mut total_diff_bits = 0usize;
-            let mut max_abs = 0.0f32;
-            let mut row_off = 0usize;
+            let (mut total_diff_bits, mut max_abs, mut row_off) = (0usize, 0.0f32, 0usize);
             for (fi, (&cnt, single_vals)) in single_toks.iter().zip(&single_vecs).enumerate() {
                 let slice_vals = combined.try_slice(0, row_off, row_off + cnt)?.to_vec()?;
                 row_off += cnt;
-                if slice_vals.len() != single_vals.len() {
-                    return Err(Error::Internal(format!("Track 3 frame {fi} length mismatch")));
-                }
+                if slice_vals.len() != single_vals.len() { return Err(Error::Internal(format!("Track 3 frame {fi} length mismatch"))); }
                 for (&a, &b) in slice_vals.iter().zip(single_vals) {
                     if a.to_bits() != b.to_bits() { total_diff_bits += 1; }
                     max_abs = max_abs.max((a - b).abs());
@@ -530,13 +348,13 @@ fn main() -> Result<()> {
             let mut ref_suffix = String::new();
             if let Some(rp) = ref_embs_path.as_deref() {
                 let ref_map = load_embedding_json_map(rp)?;
-                let (matched, min_cos, ref_ma) = compare_map_subset("track3_ref", &[("img-0", &v_img), ("vid-0", &v_vid)], &ref_map)?;
+                let (matched, min_cos, ref_ma) = compare_map_subset("track3_ref", &[("track3-img-0", &v_img), ("track3-vid-0", &v_vid)], &ref_map)?;
                 ref_suffix = format!(",\"ref_matched\":{matched},\"ref_min_cosine\":{min_cos:.6},\"ref_max_abs\":{ref_ma:.6}");
                 println!("  [T3] reference comparison ({matched} items): min_cosine={min_cos:.6} max_abs={ref_ma:.3e}");
             }
-            println!("  [T3] video 3-frame concat parity: diff_bits={total_diff_bits} max_abs={max_abs:.3e} img0_sha256={digest}");
+            println!("  [T3] video 3-frame concat parity (track3-vid-0): diff_bits={total_diff_bits} max_abs={max_abs:.3e} img0_sha256={digest}");
             records.push(format!(
-                "{{\"bench_kind\":\"embedding_omni\",\"track\":3,\"modality\":\"video\",\"frames\":3,\"model\":{model_name:?},\"mode\":{:?},\"all_frames_diff_bits\":{total_diff_bits},\"max_abs\":{max_abs:.6},\"img0_sha256\":{digest:?}{ref_suffix}}}",
+                "{{\"bench_kind\":\"embedding_omni\",\"track\":3,\"fixture_id\":\"track3-vid-0\",\"modality\":\"video\",\"frames\":3,\"model\":{model_name:?},\"mode\":{:?},\"all_frames_diff_bits\":{total_diff_bits},\"max_abs\":{max_abs:.6},\"img0_sha256\":{digest:?}{ref_suffix}}}",
                 format!("{exec_mode:?}")
             ));
         }
@@ -551,34 +369,40 @@ fn main() -> Result<()> {
                     let q_ids = tok.encode(&format!("Query: {}", it.3), true)?;
                     queries.push(target.embed_batch_ids(&[q_ids.as_slice()], pooling, dimensions)?.swap_remove(0));
                 }
-                let _ = check_finite_and_width(&format!("{tag}_cand"), &cands)?;
-                let _ = check_finite_and_width(&format!("{tag}_query"), &queries)?;
-                let (_, omit) = cosine_and_max_abs(&cands[0], &doc_only, &format!("{tag}_omit"))?;
-                let (r1, hits, margin, shuf) = eval_retrieval_metrics(&queries, &cands);
-                Ok(Track4Set { cands, r1, hits, margin, shuf, omit })
+                let (c_dim, q_dim) = (check_finite_and_width(&format!("{tag}_cand"), &cands)?, check_finite_and_width(&format!("{tag}_query"), &queries)?);
+                if q_dim != c_dim { return Err(Error::Internal(format!("{tag}: query dim {q_dim} != candidate dim {c_dim}"))); }
+                let (mut min_omit, mut max_omit) = (f32::INFINITY, 0.0f32);
+                for (ci, c) in cands.iter().enumerate() {
+                    let (_, d) = cosine_and_max_abs(c, &doc_only, &format!("{tag}_omit[{ci}]"))?;
+                    min_omit = min_omit.min(d);
+                    max_omit = max_omit.max(d);
+                }
+                let (r1, hits, margin, shuf) = eval_retrieval_metrics(&queries, &cands)?;
+                Ok(Track4Set { cands, r1, hits, margin, shuf, min_omit, max_omit })
             };
             let img_sets: Vec<Vec<RgbImage>> = synth_imgs.iter().map(|im| vec![im.clone()]).collect();
             let im = eval_set("t4_img", &img_items, &img_sets)?;
             let vid_n = 4usize.min(vid_items.len());
-            let vid_sets: Vec<Vec<RgbImage>> = (0..vid_n).map(|idx| (0..4).map(|f| synth_fixture_image(idx, f, 112, 112)).collect()).collect();
+            let vid_sets: Vec<Vec<RgbImage>> = (0..vid_n).map(|idx| (0..4).map(|f| synth_video_frame(idx, f, 112, 112)).collect()).collect();
             let vd = eval_set("t4_vid", &vid_items[..vid_n], &vid_sets)?;
 
             let mut f16_suffix = String::new();
             if let Some(fp) = f16_base_path.as_deref() {
-                let base_map = load_embedding_json_map(fp)?;
-                let mut pairs: Vec<(&str, &Vec<f32>)> = img_items.iter().zip(&im.cands).map(|(it, v)| (it.0, v)).collect();
-                pairs.extend(vid_items.iter().take(vid_n).zip(&vd.cands).map(|(it, v)| (it.0, v)));
-                let (m, mc, ma) = compare_map_subset("track4_f16", &pairs, &base_map)?;
-                f16_suffix = format!(",\"f16_matched\":{m},\"f16_min_cosine\":{mc:.6},\"f16_max_abs\":{ma:.6}");
-                println!("  [T4] F16 baseline ({m} items): min_cosine={mc:.6} max_abs={ma:.3e}");
+                let img_ids: Vec<&str> = img_items.iter().map(|it| it.0).collect();
+                let vid_ids: Vec<&str> = vid_items.iter().take(vid_n).map(|it| it.0).collect();
+                let b = eval_f16_baseline(fp, &img_ids, &vid_ids, &im, &vd)?;
+                let (id, vdlt) = (im.r1 - b.img_r1, vd.r1 - b.vid_r1);
+                let vs = b.vec_stats.map(|(mc, ma)| format!(",\"f16_min_cosine\":{mc:.6},\"f16_max_abs\":{ma:.6}")).unwrap_or_default();
+                f16_suffix = format!(",\"f16_img_recall_at_1\":{:.4},\"img_recall_delta\":{id:.4},\"f16_vid_recall_at_1\":{:.4},\"vid_recall_delta\":{vdlt:.4}{vs}", b.img_r1, b.vid_r1);
+                println!("  [T4] F16 baseline: img_R@1={:.3} (delta={id:+.3}) | vid_R@1={:.3} (delta={vdlt:+.3})", b.img_r1, b.vid_r1);
             }
             println!(
-                "  [T4] leak-free image R@1={:.3} ({}/{}) margin={:+.4} shuf={:.3} omit={:.3e} | video R@1={:.3} ({}/{vid_n}) margin={:+.4} shuf={:.3} omit={:.3e}",
-                im.r1, im.hits, img_items.len(), im.margin, im.shuf, im.omit, vd.r1, vd.hits, vd.margin, vd.shuf, vd.omit
+                "  [T4] leak-free image R@1={:.3} ({}/{}) margin={:+.4} shuf={:.3} omit=[{:.3e},{:.3e}] | video R@1={:.3} ({}/{vid_n}) margin={:+.4} shuf={:.3} omit=[{:.3e},{:.3e}]",
+                im.r1, im.hits, img_items.len(), im.margin, im.shuf, im.min_omit, im.max_omit, vd.r1, vd.hits, vd.margin, vd.shuf, vd.min_omit, vd.max_omit
             );
             records.push(format!(
-                "{{\"bench_kind\":\"embedding_omni\",\"track\":4,\"modality\":\"vision_video\",\"model\":{model_name:?},\"mode\":{:?},\"img_recall_at_1\":{:.4},\"img_diag_margin\":{:.6},\"img_shuffled_recall_at_1\":{:.4},\"img_omission_delta\":{:.6},\"vid_recall_at_1\":{:.4},\"vid_diag_margin\":{:.6},\"vid_shuffled_recall_at_1\":{:.4},\"vid_omission_delta\":{:.6}{f16_suffix}}}",
-                format!("{exec_mode:?}"), im.r1, im.margin, im.shuf, im.omit, vd.r1, vd.margin, vd.shuf, vd.omit
+                "{{\"bench_kind\":\"embedding_omni\",\"track\":4,\"modality\":\"vision_video\",\"model\":{model_name:?},\"mode\":{:?},\"img_recall_at_1\":{:.4},\"img_diag_margin\":{:.6},\"img_shuffled_recall_at_1\":{:.4},\"img_min_omission_delta\":{:.6},\"img_max_omission_delta\":{:.6},\"vid_recall_at_1\":{:.4},\"vid_diag_margin\":{:.6},\"vid_shuffled_recall_at_1\":{:.4},\"vid_min_omission_delta\":{:.6},\"vid_max_omission_delta\":{:.6}{f16_suffix}}}",
+                format!("{exec_mode:?}"), im.r1, im.margin, im.shuf, im.min_omit, im.max_omit, vd.r1, vd.margin, vd.shuf, vd.min_omit, vd.max_omit
             ));
         }
     }
@@ -588,9 +412,7 @@ fn main() -> Result<()> {
             std::fs::create_dir_all(parent).map_err(|e| Error::Io(format!("mkdir {}: {e}", parent.display())))?;
         }
         let mut f = OpenOptions::new().create(true).append(true).open(&lp).map_err(|e| Error::Io(format!("open {}: {e}", lp.display())))?;
-        for line in &records {
-            writeln!(f, "{line}").map_err(|e| Error::Io(format!("write {}: {e}", lp.display())))?;
-        }
+        for line in &records { writeln!(f, "{line}").map_err(|e| Error::Io(format!("write {}: {e}", lp.display())))?; }
         eprintln!("appended {} embedding_omni record(s) to {}", records.len(), lp.display());
     }
     Ok(())

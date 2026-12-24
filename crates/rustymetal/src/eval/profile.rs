@@ -129,7 +129,7 @@ pub(super) fn prim_label(ctx: &kernels::Context, prim: Prim, node: &Array, input
             "t1_moe_gguf_q4k_qmv".into()
         }
         Prim::FastGatherGgufMatmulBias(_) => "t1_moe_gguf_qmv_bias".into(),
-        Prim::FastFlashAttention { .. } => "t1_flash_attn".into(),
+        Prim::FastFlashAttention { mask, .. } => if super::fast_attn::uses_t1_kernel(ctx, mask, inputs) { "t1_flash_attn" } else { "t1_flash_attn_t2_fallback" }.into(),
         Prim::FastFlashDecodeBatch { .. } => "t1_flash_decode_batch".into(),
         Prim::FastRadixTrunkDecodeBatch { use_mma, .. } => {
             if use_mma { "t1_radix_trunk_mma".into() } else { "t1_radix_trunk_seg".into() }
