@@ -502,6 +502,21 @@ pub fn build_cov_cache(
             "wsp cov-build: active LoRA/IA³ adapter override is unsupported for base-W0 covariance cache".into(),
         ));
     }
+    let has_ple_overlay = model
+        .gemma4
+        .as_ref()
+        .and_then(|g4| g4.ple.as_ref())
+        .is_some_and(|p| p.table.overlay_len() > 0)
+        || model
+            .qwen4
+            .as_ref()
+            .and_then(|q4| q4.ple_table.as_ref())
+            .is_some_and(|p| p.overlay_len() > 0);
+    if model.wsp_mutated || model.wsp_patch_digest.is_some() || has_ple_overlay {
+        return Err(Error::Unsupported(
+            "wsp cov-build: WSP-mutated weights or active PLE damping overlay are unsupported for base-W0 covariance cache".into(),
+        ));
+    }
     if tokens.is_empty() {
         return Err(Error::InvalidArgument("wsp build-cov: corpus produced 0 tokens".into()));
     }
