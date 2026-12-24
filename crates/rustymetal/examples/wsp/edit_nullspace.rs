@@ -1,8 +1,12 @@
 //! Null-space (`--load-cov`) Regime-1 and Regime-2 (`--kv-axioms`) edit drivers for `wsp edit`.
 
 use super::common::{
-    Budget, bounded_positions, eval_kl_and_nlls, eval_mean_nll, extract_router_sparse,
-    SparseRouterSeq,
+    Budget, SparseRouterSeq, bounded_positions, eval_kl_and_nlls, eval_mean_nll,
+    extract_router_sparse,
+};
+use super::w0_guards::{
+    DualGuardMetrics, KlBaseline, W0KvAxiomsBaseline, check_dual_kl_and_nll, check_dual_moe_router,
+    check_dual_ppl, preflight_kv_axioms,
 };
 use super::TargetKind;
 use rustymetal::moe::Experts;
@@ -10,11 +14,9 @@ use rustymetal::nn::{FeedForward, Linear, LlamaModel};
 use rustymetal::steer::MlpActivationKind;
 use rustymetal::wsp::miner::{LabeledContrastiveSpan, mine_labeled_contrastive_spans};
 use rustymetal::wsp::{
-    ColumnTarget, CovCacheReader, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE, EditOp,
-    ExpertTarget, KvAxiomRecord, MAX_LOW_RANK, MineConfig, NullSpaceHyperparams,
-    RouterDriftConfig, TargetKey, TensorTarget, WeightEditSession, base_nll_drift_from_slices_t0,
-    check_kl_guard_t0, check_predown_axiom_supported, check_ppl_guard_t0, moe_router_drift_t0,
-    prepare_and_factor_c0_t0, regime1_pullback_dir_t0, solve_regime1_t0,
+    ColumnTarget, CovCacheReader, DEFAULT_MAX_PPL_REL_CHANGE, EditOp, ExpertTarget, KvAxiomRecord,
+    MAX_LOW_RANK, MineConfig, NullSpaceHyperparams, RouterDriftConfig, TargetKey, TensorTarget,
+    WeightEditSession, prepare_and_factor_c0_t0, regime1_pullback_dir_t0, solve_regime1_t0,
     solve_regime2_woodbury_t0,
 };
 use rustymetal::{Dtype, Error, Result};
@@ -105,13 +107,7 @@ pub fn mine_residual_direction_t0(
     ))
 }
 
-pub struct NullSpaceOutcome {
-    pub accepted_any: bool,
-    pub last_kl: f64,
-    pub last_ppl_rel: Option<f64>,
-    pub last_nll_drift: Option<f64>,
-    pub last_router_passed: Option<bool>,
-}
+pub type NullSpaceOutcome = DualGuardMetrics;
 
 fn read_weight_f32_dense(model: &LlamaModel, layer: usize) -> Result<(Vec<f32>, usize, usize)> {
     let FeedForward::Dense(mlp) = &model.layers[layer].mlp else {
@@ -297,41 +293,16 @@ pub fn run_kv_axioms_edit(
     dense_nullspace: bool,
     top_cols: usize,
     max_kl: f64,
+    max_cum_kl: f64,
     max_nll_drift: f64,
     corpus_ids: Option<&[u32]>,
+    w0: Option<&W0KvAxiomsBaseline>,
     budget: &mut Budget,
 ) -> Result<NullSpaceOutcome> {
-    check_predown_axiom_supported(model)?;
-    hp.validate()?;
-    let cov = CovCacheReader::open(cov_path)?;
-    let w0_sha = model
-        .w0_identity()
-        .ok_or_else(|| Error::Unsupported(rustymetal::wsp::MISSING_W0_IDENTITY_ERR.into()))?
-        .w0_sha256
-        .as_str();
-    cov.verify_w0_sha256(w0_sha)?;
-
-    // Upfront bounds check on every axiom's layer before any forward pass or mutation.
-    for ax in axioms {
-        if ax.layer >= model.layers.len() {
-            return Err(Error::InvalidArgument(format!(
-                "wsp-nullspace: layer {} out of range for model with {} layers",
-                ax.layer,
-                model.layers.len()
-            )));
-        }
-    }
-
-    let mut outcome = NullSpaceOutcome {
-        accepted_any: false,
-        last_kl: 0.0,
-        last_ppl_rel: None,
-        last_nll_drift: None,
-        last_router_passed: None,
-    };
+    let cov = preflight_kv_axioms(model, cov_path, axioms, hp)?;
+    let mut outcome = DualGuardMetrics::default();
 
     // Pin KL/NLL guard baselines across EVERY distinct `(prompt_tokens, key_pos)` in `axioms`.
-    type KlBaseline = (Vec<u32>, usize, Vec<f32>, Vec<f64>);
     let mut kl_baselines: Vec<KlBaseline> = Vec::new();
     for ax in axioms {
         if kl_baselines
@@ -346,8 +317,16 @@ pub fn run_kv_axioms_edit(
         let (bl, bn) = eval_kl_and_nlls(model, &ax.prompt_tokens, ax.key_pos)?;
         kl_baselines.push((ax.prompt_tokens.clone(), ax.key_pos, bl, bn));
     }
+    if let Some(w0_base) = w0
+        && w0_base.kl_baselines.len() != kl_baselines.len()
+    {
+        return Err(Error::Internal(
+            "wsp edit: W0 kv-axioms KL baseline count mismatch".into(),
+        ));
+    }
     let base_ppl_nll = match corpus_ids {
         Some(c) if budget.take(1) => Some(eval_mean_nll(model, c)?),
+        Some(_) if w0.is_some() => return Ok(outcome),
         _ => None,
     };
 
@@ -519,56 +498,94 @@ pub fn run_kv_axioms_edit(
 
             let mut ok = true;
             let mut worst_kl = 0.0_f64;
-            for (prompt_tokens, key_pos, base_logits, base_seq_nlls) in &kl_baselines {
+            let mut worst_cum_kl = 0.0_f64;
+            for (bi, (prompt_tokens, key_pos, base_logits, base_seq_nlls)) in
+                kl_baselines.iter().enumerate()
+            {
                 let (edit_logits, edit_seq_nlls) = eval_kl_and_nlls(model, prompt_tokens, *key_pos)?;
-                let kl_rep = check_kl_guard_t0(base_logits, &edit_logits, max_kl)?;
-                if kl_rep.kl > worst_kl {
-                    worst_kl = kl_rep.kl;
+                let w0_pair = w0.map(|w| {
+                    let (_, _, ref wl, ref wn) = w.kl_baselines[bi];
+                    (wl.as_slice(), wn.as_slice())
+                });
+                let chk = check_dual_kl_and_nll(
+                    base_logits,
+                    base_seq_nlls,
+                    w0_pair,
+                    &edit_logits,
+                    &edit_seq_nlls,
+                    max_kl,
+                    max_cum_kl,
+                    max_nll_drift,
+                )?;
+                if chk.step_kl > worst_kl {
+                    worst_kl = chk.step_kl;
                 }
-                let nll_ok =
-                    if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
-                        let mid = base_seq_nlls.len() / 2;
-                        let nd = base_nll_drift_from_slices_t0(
-                            &base_seq_nlls[..mid],
-                            &base_seq_nlls[mid..],
-                            &edit_seq_nlls[..mid],
-                            &edit_seq_nlls[mid..],
-                            max_nll_drift,
-                        )?;
-                        outcome.last_nll_drift = Some(nd.dd_nll);
-                        nd.passed
-                    } else {
-                        true
-                    };
-                if !kl_rep.passed || !nll_ok {
+                if chk.cum_kl > worst_cum_kl {
+                    worst_cum_kl = chk.cum_kl;
+                }
+                if let Some(d) = chk.step_nll_drift {
+                    outcome.last_nll_drift = Some(d);
+                }
+                if let Some(d) = chk.cum_nll_drift {
+                    outcome.last_cum_nll_drift = Some(d);
+                }
+                if !chk.passed {
                     ok = false;
                     break;
                 }
             }
             outcome.last_kl = worst_kl;
+            outcome.last_cum_kl = worst_cum_kl;
 
             if ok && let (Some(c), Some(bnll)) = (corpus_ids, base_ppl_nll) {
                 let enll = eval_mean_nll(model, c)?;
-                let pr = check_ppl_guard_t0(bnll, enll, DEFAULT_MAX_PPL_REL_CHANGE)?;
-                outcome.last_ppl_rel = Some(pr.rel_change);
-                ok = pr.passed;
+                ok = check_dual_ppl(
+                    bnll,
+                    w0.and_then(|w| w.ppl_nll),
+                    enll,
+                    DEFAULT_MAX_PPL_REL_CHANGE,
+                    &mut outcome,
+                )?;
             }
             if ok && !group_router_baselines.is_empty() {
-                let mut router_all_ok = true;
+                let mut step_all_ok = true;
+                let mut cum_all_ok = true;
                 for (prompt_tokens, key_pos, base_r) in &group_router_baselines {
                     let new_taps =
                         model.mlp_activations_at(prompt_tokens, &[layer], Some(&[*key_pos]), 1)?;
                     if let Some(new_r) = extract_router_sparse(&new_taps[0])? {
-                        let rs = moe_router_drift_t0(base_r, &new_r)?;
-                        let rp = rs.passes(&RouterDriftConfig::default())?;
-                        if !rp {
-                            router_all_ok = false;
+                        let w0_r = match w0 {
+                            Some(w0_base) => Some(
+                                w0_base.find_router(layer, prompt_tokens, *key_pos).ok_or_else(
+                                    || {
+                                        Error::Internal(
+                                            "wsp edit: missing W0 kv-axioms router baseline".into(),
+                                        )
+                                    },
+                                )?,
+                            ),
+                            None => None,
+                        };
+                        let (s_ok, c_ok) = check_dual_moe_router(
+                            base_r,
+                            w0_r,
+                            &new_r,
+                            &RouterDriftConfig::default(),
+                        )?;
+                        if !s_ok {
+                            step_all_ok = false;
+                        }
+                        if !c_ok {
+                            cum_all_ok = false;
+                        }
+                        if !step_all_ok || !cum_all_ok {
                             break;
                         }
                     }
                 }
-                outcome.last_router_passed = Some(router_all_ok);
-                ok = router_all_ok;
+                outcome.last_router_passed = Some(step_all_ok);
+                outcome.last_cum_router_passed = Some(cum_all_ok);
+                ok = step_all_ok && cum_all_ok;
             }
             Ok(ok)
         })();
@@ -591,7 +608,6 @@ pub fn run_kv_axioms_edit(
             }
         }
     }
-    let _ = DEFAULT_MAX_NLL_DRIFT;
     Ok(outcome)
 }
 
@@ -641,6 +657,7 @@ edit options:
   --budget <10..=2000>              Hard forward-pass budget in 10..=2000 (default: 25)
   --top-cols <n>                    Top columns per layer/target to edit (default: 24 on Inkling 2 --target attention, 64 otherwise; >= 1)
   --max-kl <f>                      Max T0 KL divergence KL(base || edited) (default: 0.08, finite >= 0; note: 3-5+ chained edits on looped Inkling 2 o_proj should use --max-kl <= 0.012)
+  --max-cum-kl <f>                  Max cumulative T0 KL divergence KL(W0 || edited) vs stock W0 (default: 0.06 when --max-kl <= 0.06, else --max-kl; finite >= 0)
   --edit-kind <k>                   Edit operation: project | scale (default: project)
   --target <t>                      Target family: dense | attention | moe | auto (default: auto)
   --layer-chunk <n>                 Layers tapped per probe pass (default: 2, 1..=num_layers)

@@ -183,3 +183,4 @@ mod loop_detect;
 mod session_persist;
 mod session_persist_regressions;
 mod verify_quant_imatrix;
+mod w0_cumulative_guards;

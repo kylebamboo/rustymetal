@@ -18,18 +18,19 @@ use super::inkling2_driver::{
     INKLING2_PROJECT_ALPHAS, INKLING2_SCALE_GRID, build_inkling2_candidates_multirecord,
     seed_inkling2_protect_multirecord, sweep_inkling2_candidates,
 };
+use super::w0_guards::{
+    DualGuardMetrics, build_edit_report_json, capture_w0_baseline_if_prior,
+    check_dual_kl_and_nll, check_dual_moe_router, check_dual_ppl,
+};
 use super::{EditArgs, EditKind, TargetKind};
 use rustymetal::finetune::export::check_patched_export_dirs;
-use rustymetal::json::{self, Json};
 use rustymetal::nn::{FeedForward, Mixer};
 use rustymetal::steer::MlpActivationKind;
 use rustymetal::wsp::{
-    CANONICAL_DOMAIN_BUCKETS, ColumnTarget, CovCacheReader, DEFAULT_MAX_NLL_DRIFT,
-    DEFAULT_MAX_PPL_REL_CHANGE, DEFAULT_MIN_DOMAIN_CONSISTENCY, EditOp, ExpertTarget,
-    RouterDriftConfig, TensorTarget, WeightEditSession, base_nll_drift_from_slices_t0,
-    check_kl_guard_t0, check_ppl_guard_t0, locate_attention_heads_differential,
-    locate_down_proj_columns, locate_moe_expert_columns, moe_router_drift_t0,
-    select_round_robin_bucket_indices, validate_domain_buckets,
+    ColumnTarget, CovCacheReader, DEFAULT_MAX_NLL_DRIFT, DEFAULT_MAX_PPL_REL_CHANGE,
+    DEFAULT_MIN_DOMAIN_CONSISTENCY, EditOp, ExpertTarget, RouterDriftConfig, TensorTarget,
+    WeightEditSession, locate_attention_heads_differential, locate_down_proj_columns,
+    locate_moe_expert_columns, select_round_robin_bucket_indices, validate_domain_buckets,
 };
 use rustymetal::{Error, Result};
 
@@ -110,17 +111,6 @@ pub fn run(args: &EditArgs) -> Result<()> {
         }
     }
 
-    let mut session = if let Some(patch_path) = args.wsp_patch.as_deref() {
-        let _ = rustymetal::wsp::apply_wsp_patch_file(&mut model, &args.model, patch_path)?;
-        WeightEditSession::new(&model)?
-    } else if let Some(sp) = args.session_state.as_deref()
-        && sp.exists()
-    {
-        WeightEditSession::load_state(&mut model, sp)?
-    } else {
-        WeightEditSession::new(&model)?
-    };
-
     let corpus_ids: Option<Vec<u32>> = match (&args.corpus, &tok_opt) {
         (Some(p), Some(tok)) => {
             let txt = std::fs::read_to_string(p)
@@ -132,14 +122,29 @@ pub fn run(args: &EditArgs) -> Result<()> {
     };
 
     let mut budget = Budget::new(args.budget);
+    let w0_baseline = capture_w0_baseline_if_prior(
+        &model,
+        args,
+        target_layer,
+        corpus_ids.as_deref(),
+        &mut budget,
+    )?;
+
+    let mut session = if let Some(patch_path) = args.wsp_patch.as_deref() {
+        let _ = rustymetal::wsp::apply_wsp_patch_file(&mut model, &args.model, patch_path)?;
+        WeightEditSession::new(&model)?
+    } else if let Some(sp) = args.session_state.as_deref()
+        && sp.exists()
+    {
+        WeightEditSession::load_state(&mut model, sp)?
+    } else {
+        WeightEditSession::new(&model)?
+    };
+
     let mut protected_seeded = 0usize;
     let mut protect_records_used = 0usize;
     let mut contrastive_records_used = 0usize;
-    let mut last_kl = 0.0_f64;
-    let mut last_ppl_rel: Option<f64> = None;
-    let mut last_nll_drift: Option<f64> = None;
-    let mut last_router_passed: Option<bool> = None;
-    let mut accepted_any = false;
+    let mut metrics = DualGuardMetrics::default();
 
     let eff_min_domain_consistency = if args.has_domain_buckets {
         Some(args.min_domain_consistency.unwrap_or(DEFAULT_MIN_DOMAIN_CONSISTENCY))
@@ -147,12 +152,14 @@ pub fn run(args: &EditArgs) -> Result<()> {
         None
     };
 
-    if !args.kv_axiom_records.is_empty() {
+    if w0_baseline.is_incomplete() {
+        // Budget exhausted before stock W0 baseline capture completed; do not mutate session.
+    } else if !args.kv_axiom_records.is_empty() {
         let cov_p = args
             .load_cov
             .as_deref()
             .ok_or_else(|| Error::InvalidArgument("--kv-axioms requires --load-cov <path.cov>".into()))?;
-        let ns = run_kv_axioms_edit(
+        metrics = run_kv_axioms_edit(
             &mut model,
             &mut session,
             cov_p,
@@ -161,15 +168,12 @@ pub fn run(args: &EditArgs) -> Result<()> {
             args.dense_nullspace,
             eff_top_cols,
             args.max_kl,
+            args.max_cum_kl,
             DEFAULT_MAX_NLL_DRIFT,
             corpus_ids.as_deref(),
+            w0_baseline.kv_axioms(),
             &mut budget,
         )?;
-        accepted_any = ns.accepted_any;
-        last_kl = ns.last_kl;
-        last_ppl_rel = ns.last_ppl_rel;
-        last_nll_drift = ns.last_nll_drift;
-        last_router_passed = ns.last_router_passed;
     } else if model.inkling2.is_some() {
         let ref_rec = &args.contrastive_records[0];
         let kl_anchor = ref_rec.kl_anchor();
@@ -222,7 +226,8 @@ pub fn run(args: &EditArgs) -> Result<()> {
         let max_contrast = (avail / 2).min(contrastive_total);
 
         let selected_indices: Vec<usize> = if max_contrast < contrastive_total {
-            let base_fwds = 1 + has_corpus;
+            let w0_fwds = w0_baseline.contrastive().map_or(0, |w| w.forwards_used);
+            let base_fwds = w0_fwds + 1 + has_corpus;
             let needed = base_fwds
                 + res_raw
                 + (2 * protect_total + 2 * contrastive_total).max(4 * protect_total);
@@ -262,7 +267,7 @@ pub fn run(args: &EditArgs) -> Result<()> {
             &mut budget,
         )? {
             contrastive_records_used = build.records_used;
-            let outcome = sweep_inkling2_candidates(
+            metrics = sweep_inkling2_candidates(
                 &mut model,
                 &mut session,
                 target_layer,
@@ -276,14 +281,11 @@ pub fn run(args: &EditArgs) -> Result<()> {
                 corpus_ids.as_deref(),
                 base_ppl_nll,
                 args.max_kl,
+                args.max_cum_kl,
+                w0_baseline.contrastive(),
                 &mut budget,
                 |_, _| Ok(Some(true)),
             )?;
-            last_kl = outcome.last_kl;
-            last_ppl_rel = outcome.last_ppl_rel;
-            last_nll_drift = outcome.last_nll_drift;
-            last_router_passed = outcome.last_router_passed;
-            accepted_any = outcome.accepted_any;
         }
     } else {
         let ref_rec = &args.contrastive_records[0];
@@ -551,24 +553,20 @@ pub fn run(args: &EditArgs) -> Result<()> {
                 }
                 let (edit_logits, edit_seq_nlls) =
                     eval_kl_and_nlls(&model, ref_rec.pos_tokens(), kl_anchor)?;
-                let kl_rep = check_kl_guard_t0(&base_logits, &edit_logits, args.max_kl)?;
-                last_kl = kl_rep.kl;
-                let nll_drift_ok =
-                    if base_seq_nlls.len() >= 2 && edit_seq_nlls.len() == base_seq_nlls.len() {
-                        let mid = base_seq_nlls.len() / 2;
-                        let nd = base_nll_drift_from_slices_t0(
-                            &base_seq_nlls[..mid],
-                            &base_seq_nlls[mid..],
-                            &edit_seq_nlls[..mid],
-                            &edit_seq_nlls[mid..],
-                            DEFAULT_MAX_NLL_DRIFT,
-                        )?;
-                        last_nll_drift = Some(nd.dd_nll);
-                        nd.passed
-                    } else {
-                        true
-                    };
-                if !kl_rep.passed || !nll_drift_ok {
+                let kl_chk = check_dual_kl_and_nll(
+                    &base_logits,
+                    &base_seq_nlls,
+                    w0_baseline
+                        .contrastive()
+                        .map(|w| (w.logits.as_slice(), w.seq_nlls.as_slice())),
+                    &edit_logits,
+                    &edit_seq_nlls,
+                    args.max_kl,
+                    args.max_cum_kl,
+                    DEFAULT_MAX_NLL_DRIFT,
+                )?;
+                kl_chk.record_into(&mut metrics);
+                if !kl_chk.passed {
                     session.rollback(&mut model)?;
                     rustymetal::alloc::clear_cache();
                     continue;
@@ -581,9 +579,13 @@ pub fn run(args: &EditArgs) -> Result<()> {
                         break;
                     }
                     let enll = eval_mean_nll(&model, c)?;
-                    let pr = check_ppl_guard_t0(bnll, enll, DEFAULT_MAX_PPL_REL_CHANGE)?;
-                    last_ppl_rel = Some(pr.rel_change);
-                    if !pr.passed {
+                    if !check_dual_ppl(
+                        bnll,
+                        w0_baseline.contrastive().and_then(|w| w.ppl_nll),
+                        enll,
+                        DEFAULT_MAX_PPL_REL_CHANGE,
+                        &mut metrics,
+                    )? {
                         session.rollback(&mut model)?;
                         rustymetal::alloc::clear_cache();
                         continue;
@@ -603,10 +605,21 @@ pub fn run(args: &EditArgs) -> Result<()> {
                         args.layer_chunk,
                     )?;
                     if let Some(new_r) = extract_router_sparse(&new_taps[0])? {
-                        let rs = moe_router_drift_t0(base_r, &new_r)?;
-                        let ok = rs.passes(&RouterDriftConfig::default())?;
-                        last_router_passed = Some(ok);
-                        if !ok {
+                        let w0_r = match w0_baseline.contrastive() {
+                            Some(w0_base) => Some(w0_base.moe_router.as_ref().ok_or_else(|| {
+                                Error::Internal("wsp edit: missing W0 MoE router baseline".into())
+                            })?),
+                            None => None,
+                        };
+                        let (step_ok, cum_ok) = check_dual_moe_router(
+                            base_r,
+                            w0_r,
+                            &new_r,
+                            &RouterDriftConfig::default(),
+                        )?;
+                        metrics.last_router_passed = Some(step_ok);
+                        metrics.last_cum_router_passed = Some(cum_ok);
+                        if !step_ok || !cum_ok {
                             session.rollback(&mut model)?;
                             rustymetal::alloc::clear_cache();
                             continue;
@@ -616,7 +629,7 @@ pub fn run(args: &EditArgs) -> Result<()> {
 
                 let _ = session.commit_direction(target_layer, ttarget, &d_unit);
                 session.commit();
-                accepted_any = true;
+                metrics.accepted_any = true;
                 break;
             }
         }
@@ -625,95 +638,18 @@ pub fn run(args: &EditArgs) -> Result<()> {
     // 4. Write deterministic schema_version 2 `edits.json` and optional patched checkpoint/GGUF.
     std::fs::create_dir_all(&args.out_dir)
         .map_err(|e| Error::Io(format!("{}: {e}", args.out_dir.display())))?;
-    let session_doc = json::parse(&session.edits_json())?;
-    let top_ops = session_doc.get("ops").cloned().unwrap_or_else(|| Json::Array(Vec::new()));
-    let top_targets =
-        session_doc.get("targets").cloned().unwrap_or_else(|| Json::Array(Vec::new()));
-    let top_applied =
-        session_doc.get("applied").cloned().unwrap_or_else(|| Json::Array(Vec::new()));
-    let domain_buckets_json = if args.has_domain_buckets {
-        Json::Array(
-            CANONICAL_DOMAIN_BUCKETS
-                .iter()
-                .map(|&b| Json::String(b.into()))
-                .collect(),
-        )
-    } else {
-        Json::Array(Vec::new())
-    };
-    let schema_ver = session_doc
-        .get("schema_version")
-        .and_then(Json::as_u64)
-        .unwrap_or(2);
-    let out_doc = Json::Object(vec![
-        ("schema_version".into(), Json::from_u64(schema_ver)),
-        ("model".into(), Json::String(args.model.display().to_string())),
-        (
-            "contrastive_spans".into(),
-            args.contrastive_spans
-                .as_ref()
-                .map_or(Json::Null, |p| Json::String(p.display().to_string())),
-        ),
-        (
-            "protect_spans".into(),
-            args.protect_spans
-                .as_ref()
-                .map_or(Json::Null, |p| Json::String(p.display().to_string())),
-        ),
-        ("target_layer".into(), Json::from_u64(target_layer as u64)),
-        (
-            "contrastive_records_used".into(),
-            Json::from_u64(contrastive_records_used as u64),
-        ),
-        (
-            "contrastive_records_total".into(),
-            Json::from_u64(args.contrastive_records.len() as u64),
-        ),
-        ("protect_records_used".into(), Json::from_u64(protect_records_used as u64)),
-        (
-            "protect_records_total".into(),
-            Json::from_u64(args.protect_records.as_ref().map_or(0, Vec::len) as u64),
-        ),
-        ("domain_buckets_evaluated".into(), domain_buckets_json),
-        (
-            "min_domain_consistency".into(),
-            eff_min_domain_consistency
-                .and_then(Json::from_f64)
-                .unwrap_or(Json::Null),
-        ),
-        ("protected_directions_seeded".into(), Json::from_u64(protected_seeded as u64)),
-        ("seed".into(), Json::from_u64(args.seed)),
-        ("budget".into(), Json::from_u64(args.budget as u64)),
-        ("forwards_used".into(), Json::from_u64(budget.used as u64)),
-        ("top_cols".into(), Json::from_u64(eff_top_cols as u64)),
-        ("max_kl".into(), Json::from_f64(args.max_kl).unwrap_or(Json::Null)),
-        ("max_nll_drift".into(), Json::from_f64(DEFAULT_MAX_NLL_DRIFT).unwrap_or(Json::Null)),
-        (
-            "guards".into(),
-            Json::Object(vec![
-                ("kl".into(), Json::from_f64(last_kl).unwrap_or(Json::Null)),
-                ("max_kl".into(), Json::from_f64(args.max_kl).unwrap_or(Json::Null)),
-                (
-                    "ppl_rel".into(),
-                    last_ppl_rel
-                        .and_then(Json::from_f64)
-                        .unwrap_or_else(|| Json::String("skipped".into())),
-                ),
-                ("router_passed".into(), last_router_passed.map_or(Json::Null, Json::Bool)),
-                (
-                    "base_nll_drift".into(),
-                    last_nll_drift
-                        .and_then(Json::from_f64)
-                        .unwrap_or_else(|| Json::String("skipped".into())),
-                ),
-                ("accepted".into(), Json::Bool(accepted_any)),
-            ]),
-        ),
-        ("targets".into(), top_targets),
-        ("applied".into(), top_applied),
-        ("ops".into(), top_ops),
-        ("session".into(), session_doc),
-    ]);
+    let out_doc = build_edit_report_json(
+        args,
+        &session,
+        target_layer,
+        contrastive_records_used,
+        protect_records_used,
+        eff_min_domain_consistency,
+        protected_seeded,
+        budget.used,
+        eff_top_cols,
+        &metrics,
+    )?;
     std::fs::write(&out_path, out_doc.to_json())
         .map_err(|e| Error::Io(format!("{}: {e}", out_path.display())))?;
     export_edited_outputs(
@@ -724,10 +660,10 @@ pub fn run(args: &EditArgs) -> Result<()> {
         args.save_checkpoint.as_deref(),
         args.save_gguf.as_deref(),
         args.copy_shards,
-        accepted_any,
+        metrics.accepted_any,
     )?;
     if let Some(sp) = args.session_state.as_deref()
-        && accepted_any
+        && metrics.accepted_any
         && session.open_snapshots() == 0
     {
         session.save_state_with_active_inputs(&model, sp, &active_inputs)?;
