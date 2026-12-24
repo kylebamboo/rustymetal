@@ -21,7 +21,7 @@ use rustymetal::wsp::{
     ColumnTarget, DEFAULT_COLLINEARITY_FLOOR, EditOp, ParsedSessionState, TensorTarget,
     WeightEditSession, apply_wsp_patch_file, canonical_ops_digest, canonical_patch_digest,
 };
-use rustymetal::{Array, Device, Dtype, Error, safetensors};
+use rustymetal::{Array, Device, Dtype, Error, json, safetensors};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -121,10 +121,7 @@ fn glm5_down(model: &mut LlamaModel) -> &mut Array {
     w
 }
 
-#[test]
-fn glm5_mhc_session_restore_refuses_each_basis_before_detach_and_replays_empty_basis() {
-    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let work = TmpPath::dir("wsp-glm5-restore", "work");
+fn glm5_restore_fixture(work: &Path, model_dir: &Path) -> LlamaModel {
     let gguf_path = work.join("glm5.gguf");
     std::fs::write(&gguf_path, build_glm5next_gguf(0x6153, "kda_out.weight")).unwrap();
     let gguf = Gguf::open(&gguf_path, Device::Cpu).unwrap();
@@ -132,10 +129,9 @@ fn glm5_mhc_session_restore_refuses_each_basis_before_detach_and_replays_empty_b
     assert!(g5.glm5.as_ref().unwrap().config.hc_mult > 1);
 
     // Give the synthetic GLM-5 model a matching W0 through a safetensors fixture.
-    let model_dir = work.join("identity");
     let (width, layers) = (g5.config.hidden_size, g5.config.num_layers);
-    write_dense_bf16(&model_dir, 0x6153, width, layers);
-    let mut model = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    write_dense_bf16(model_dir, 0x6153, width, layers);
+    let mut model = LlamaModel::load(model_dir, Device::Cpu).unwrap();
     model.config = g5.config;
     model.embed = g5.embed;
     model.norm = g5.norm;
@@ -143,8 +139,17 @@ fn glm5_mhc_session_restore_refuses_each_basis_before_detach_and_replays_empty_b
     model.layers.clear();
     model.glm5 = g5.glm5;
 
+    *glm5_down(&mut model) = gguf.array("blk.0.ffn_down.weight").unwrap();
+    model
+}
+
+#[test]
+fn glm5_mhc_session_restore_refuses_each_basis_before_detach_and_replays_empty_basis() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let work = TmpPath::dir("wsp-glm5-restore", "work");
+    let mut model = glm5_restore_fixture(&work, &work.join("identity"));
+    let width = model.config.hidden_size;
     let target = glm5_down(&mut model);
-    *target = gguf.array("blk.0.ffn_down.weight").unwrap();
     assert!(target.is_mapped_weight());
     let original_bits = target.to_bits().unwrap();
     let cols = target.shape()[1];
@@ -210,6 +215,91 @@ fn glm5_mhc_session_restore_refuses_each_basis_before_detach_and_replays_empty_b
     assert!(model.wsp_mutated());
     assert_eq!(model.wsp_edit_epoch(), initial_epoch + 1);
     assert_eq!(model.wsp_patch_digest(), Some(canonical_ops_digest(&[op])));
+}
+
+#[test]
+fn glm5_mhc_refuses_mixed_and_malformed_persisted_bases_before_detaching_weights() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let work = TmpPath::dir("wsp-glm5-restore", "persisted");
+    let model_dir = work.join("identity");
+    let mut glm = glm5_restore_fixture(&work, &model_dir);
+    let mut dense = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    assert_eq!(glm.w0_identity(), dense.w0_identity());
+
+    let mut unit = vec![0.0; dense.config.hidden_size];
+    unit[0] = 1.0;
+    let op = EditOp::ScaleColumns {
+        layer: 0, target: ColumnTarget::DenseMlp, cols: vec![0], scale: 0.5,
+    };
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut dense).unwrap();
+    let mut session = WeightEditSession::new(&dense).unwrap();
+    session.seed_protected_ffn_direction(0, &unit).unwrap();
+    session.commit_direction(1, TensorTarget::AttnOut, &unit).unwrap();
+    let unedited_dense = down_bits(&dense, 0);
+    session.apply(&mut dense, &op).unwrap();
+    let dense_expected = down_bits(&dense, 0);
+    assert_ne!(dense_expected, unedited_dense);
+    let valid_path = work.join("mixed.json");
+    session.save_state(&dense, &valid_path).unwrap();
+    let valid = std::fs::read_to_string(&valid_path).unwrap();
+    let json::Json::Object(fields) = json::parse(&valid).unwrap() else {
+        panic!("expected a persisted session object");
+    };
+    let original_bits = glm5_down(&mut glm).to_bits().unwrap();
+    let initial_epoch = glm.wsp_edit_epoch();
+    let initial_digest = glm.wsp_patch_digest();
+    let check_unchanged = |model: &mut LlamaModel| {
+        let target = glm5_down(model);
+        assert!(target.is_mapped_weight());
+        assert_eq!(target.to_bits().unwrap(), original_bits);
+        assert_eq!(model.wsp_edit_epoch(), initial_epoch);
+        assert_eq!(model.wsp_patch_digest(), initial_digest);
+        assert!(!model.wsp_mutated());
+    };
+
+    let mut nonfinite = vec![json::Json::String("0000000000000000".into()); unit.len()];
+    nonfinite[0] = json::Json::String("7ff0000000000000".into());
+    let bad_committed = format!(
+        r#"[{{"layer":1,"target":"attn_out","expert":null,"vectors_f64_bits_hex":[{}]}}]"#,
+        json::Json::Array(nonfinite).to_json(),
+    );
+    for (field, replacement) in [
+        ("protected_ffn_basis", r#"{"0":[["3ff0000000000000"]]}"#),
+        ("committed_basis", bad_committed.as_str()),
+    ] {
+        let mut malformed = fields.clone();
+        malformed.iter_mut().find(|(k, _)| k == field).unwrap().1 =
+            json::parse(replacement).unwrap();
+        let path = work.join(format!("{field}.json"));
+        std::fs::write(&path, json::Json::Object(malformed).to_json()).unwrap();
+        let err = WeightEditSession::load_state(&mut glm, &path).err().unwrap();
+        let expected = format!(
+            "session.json {field}: expected 16-char lowercase hex finite orthonormal f64"
+        );
+        assert!(matches!(err, Error::Format(ref msg) if *msg == expected), "{err:?}");
+        check_unchanged(&mut glm);
+    }
+
+    let err = WeightEditSession::load_state(&mut glm, &valid_path).err().unwrap();
+    assert!(matches!(
+        err, Error::Unsupported(ref msg) if msg.contains("GLM-5 mHC multi-stream")
+    ), "{err:?}");
+    check_unchanged(&mut glm);
+    assert_eq!(std::fs::read_to_string(&valid_path).unwrap(), valid);
+
+    let mut control = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    let restored = WeightEditSession::load_state(&mut control, &valid_path).unwrap();
+    assert_eq!(down_bits(&control, 0), dense_expected);
+    assert_eq!(control.wsp_patch_digest(), Some(canonical_ops_digest(&[op])));
+    assert_eq!(restored.applied_edits().len(), 1);
+    assert_eq!(restored.open_snapshots(), 0);
+    let restored_path = work.join("restored.json");
+    restored.save_state(&control, &restored_path).unwrap();
+    let expected = json::parse(&valid).unwrap();
+    let actual = json::parse(&std::fs::read_to_string(&restored_path).unwrap()).unwrap();
+    for field in ["protected_ffn_basis", "committed_basis"] {
+        assert_eq!(actual.get(field), expected.get(field), "{field}");
+    }
 }
 
 fn http_post(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String) {

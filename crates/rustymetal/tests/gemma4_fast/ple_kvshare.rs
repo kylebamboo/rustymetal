@@ -244,6 +244,61 @@ fn gemma4_ple_checkpoint_guard_rejects_traced_training_with_shared_kv() {
 }
 
 #[test]
+fn gemma4_checkpoint_guard_handles_ple_without_kv_sharing_and_preserves_pending_gradients() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TmpPath::dir("rustymetal_g4_ple", "checkpoint-boundaries");
+    let tokens = [2, 7, 11];
+    let batch = rustymetal::lora::Batch::single(&tokens, &completion_mask(1, tokens.len())).unwrap();
+    let accumulated_bits = |trainer: &LoraTrainer| {
+        let (grads, loss, targets) = trainer.accumulated().unwrap();
+        let grads: Vec<_> = grads.iter().map(|g| g.to_bits().unwrap()).collect();
+        (grads, loss.to_bits().unwrap(), targets)
+    };
+
+    for dp in [0, 8] {
+        let path = tmp.join(format!("ple-{dp}.gguf"));
+        let config = PleCfg {
+            d: 32, im: 32, sh: 0, dp, hds: 8, hdg: 16, hkv: vec![2; 4],
+            sv: vec![true; 4], gv: vec![true; 4], ..PleCfg::default()
+        };
+        write_ple_kvshare_gguf(&path, &config);
+        let mut model = Gguf::open(&path, Device::Cpu).unwrap().load_model().unwrap();
+        let g4 = &model.gemma4.as_ref().unwrap().config;
+        assert_eq!(g4.num_kv_shared_layers, 0);
+        assert_eq!(g4.hidden_size_per_layer_input, dp);
+        model.adapter = Some(LoraAdapter::new(&model, LoraConfig::all_linear()).unwrap());
+
+        let mut trainer = LoraTrainer::new(&model, 0.0, 0.0).unwrap();
+        trainer.accumulate(&model, &batch).unwrap();
+        let baseline = accumulated_bits(&trainer);
+        assert_eq!(trainer.pending(), (1, 2));
+        assert_eq!(baseline.2, 2);
+        assert!(baseline.0.iter().flatten().any(|&bits| bits & 0x7fff_ffff != 0));
+        let hidden = model.hidden_states(&tokens).unwrap().to_bits().unwrap();
+
+        // Cross a chunk boundary even though the final chunk has only one layer.
+        model.checkpoint_every = model.config.num_layers - 1;
+        assert_eq!(model.hidden_states(&tokens).unwrap().to_bits().unwrap(), hidden);
+        if dp == 0 {
+            let mut checkpointed = LoraTrainer::new(&model, 0.0, 0.0).unwrap();
+            checkpointed.accumulate(&model, &batch).unwrap();
+            assert_eq!(checkpointed.pending(), (1, 2));
+            assert_eq!(accumulated_bits(&checkpointed), baseline);
+        } else {
+            let err = trainer.accumulate(&model, &batch).unwrap_err();
+            assert!(matches!(err, Error::Unsupported(ref msg) if msg == CHECKPOINT_REFUSAL), "{err:?}");
+            assert_eq!(trainer.pending(), (1, 2));
+            assert_eq!(accumulated_bits(&trainer), baseline);
+
+            model.checkpoint_every = 0;
+            trainer.accumulate(&model, &batch).unwrap();
+            assert_eq!(trainer.pending(), (2, 4));
+            assert_eq!(accumulated_bits(&trainer), (baseline.0, baseline.1, 4));
+        }
+    }
+}
+
+#[test]
 fn gemma4_ple_checkpoint_guard_reaches_lora_and_dpo_clis() {
     let tmp = TmpPath::dir("rustymetal_g4_ple", "checkpoint-cli");
     let dir = tmp.join("model");

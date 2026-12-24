@@ -180,6 +180,7 @@ mod arch_hygiene_round1_fixes;
 mod chain_rule;
 mod edit_cli;
 mod edits_replay;
+mod glm_projection_export;
 mod harness;
 mod hybrid_gdn_readout;
 mod hybrid_gdn_round1_fixes;
