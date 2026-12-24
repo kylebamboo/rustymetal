@@ -50,10 +50,32 @@ pub(super) enum BaseModelHeaders {
     },
 }
 
-const RESIDUAL_STREAM_KEYS: [&str; 3] = ["hc_mult", "num_streams", "hyper_connection_mult"];
+const RESIDUAL_STREAM_KEYS: [&str; 4] = ["hc_mult", "num_streams", "hyper_connection_mult", "mhc.stream_count"];
 
 fn is_glm_pullback_arch(arch: &str) -> bool {
     matches!(arch, "glm4" | "glm4_moe" | "glm5")
+}
+
+fn has_multistream_glm_metadata(arch: &str, counts: impl Iterator<Item = u64>) -> bool {
+    let default_count = match arch {
+        "glm5next" | "glm5-next" => 4,
+        "glm4" | "glm4_moe" | "glm4_moe_lite" | "glm5" | "glm_moe_dsa" => 1,
+        _ => return false,
+    };
+    counts.max().unwrap_or(default_count) > 1
+}
+
+fn is_mhc_layer_tensor(name: &str, layer_prefix: &str) -> bool {
+    let Some((layer, tensor)) = name.strip_prefix(layer_prefix).and_then(|s| s.split_once('.')) else {
+        return false;
+    };
+    layer.parse::<usize>().is_ok()
+        && matches!(
+            tensor,
+            "attn_mhc_proj.weight" | "attn_mhc_pre.bias" | "attn_mhc_post.bias" | "attn_mhc_res.bias"
+                | "ffn_mhc_proj.weight" | "ffn_mhc_pre.bias" | "ffn_mhc_post.bias" | "ffn_mhc_res.bias"
+                | "mhc.b_res" | "mhc.h_res"
+        )
 }
 
 fn classify_hf_model_type(
@@ -61,7 +83,10 @@ fn classify_hf_model_type(
     decoder_prefix: &str,
     has_multistream_glm: bool,
 ) -> (String, PullbackArch) {
-    if has_multistream_glm {
+    if let Some(mt @ ("glm5next" | "glm5-next" | "glm_moe_dsa" | "glm4_moe_lite")) = model_type {
+        return (mt.into(), PullbackArch::Unknown);
+    }
+    if has_multistream_glm && model_type.is_some_and(is_glm_pullback_arch) {
         return ("glm4".into(), PullbackArch::Unknown);
     }
     if decoder_prefix == "model.llm." {
@@ -114,11 +139,12 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
     {
         let gguf = Gguf::open_external_header(model_path)?;
         let raw_arch = gguf.get("general.architecture").and_then(Value::as_str);
-        let has_multistream_glm = raw_arch.filter(|arch| is_glm_pullback_arch(arch)).is_some_and(|arch| {
-            RESIDUAL_STREAM_KEYS.iter().any(|key| {
-                gguf.get(&format!("{arch}.{key}")).and_then(Value::as_u64).is_some_and(|n| n > 1)
-            })
-        });
+        let has_multistream_glm = raw_arch.is_some_and(|arch| {
+            let counts = RESIDUAL_STREAM_KEYS.into_iter().filter_map(|key| {
+                gguf.get(&format!("{arch}.{key}")).and_then(Value::as_u64)
+            });
+            has_multistream_glm_metadata(arch, counts)
+        }) || gguf.tensors().iter().any(|t| is_mhc_layer_tensor(&t.name, "blk."));
         let (arch, pullback_arch) = classify_gguf_arch(raw_arch, has_multistream_glm);
         let has_loop_marker = is_looped_gguf_checkpoint(&gguf, &arch);
         let num_hidden_layers = gguf
@@ -164,23 +190,26 @@ pub(super) fn open_base_headers(model_path: &Path) -> Result<BaseModelHeaders> {
     let cfg_json = std::fs::read_to_string(model_path.join("config.json"))
         .ok()
         .and_then(|raw| json::parse(&raw).ok());
+    let layer_prefix = format!("{decoder_prefix}layers.");
+    let has_mhc_tensors = weight_map.keys().any(|name| is_mhc_layer_tensor(name, &layer_prefix));
     let (head_dims, num_heads, gguf_arch, pullback_arch, has_multistream_glm, attn_res_block_size) = match &cfg_json {
         Some(j) => {
             let root = j.get("text_config").unwrap_or(j);
             let mt = root.get("model_type").or_else(|| j.get("model_type")).and_then(json::Json::as_str);
-            let has_multistream_glm = mt.is_some_and(is_glm_pullback_arch)
-                && [root, j].iter().any(|cfg| {
-                    RESIDUAL_STREAM_KEYS.iter().any(|key| {
-                        cfg.get(key).and_then(json::Json::as_u64).is_some_and(|n| n > 1)
-                    })
+            let has_multistream_glm = has_mhc_tensors || mt.is_some_and(|arch| {
+                let counts = [root, j].into_iter().flat_map(|cfg| {
+                    RESIDUAL_STREAM_KEYS.into_iter().chain(["mhc_stream_count"])
+                        .filter_map(|key| cfg.get(key).and_then(json::Json::as_u64))
                 });
+                has_multistream_glm_metadata(arch, counts)
+            });
             let (ga, pb) = classify_hf_model_type(mt, &decoder_prefix, has_multistream_glm);
             let (hds, nh) = parse_layer_head_dims_hf(j, pb, num_hidden_layers);
             (hds, nh, ga, pb, has_multistream_glm, parse_attn_res_block_size_hf(j))
         }
         None => {
             let (ga, pb) = classify_hf_model_type(None, &decoder_prefix, false);
-            (LayerHeadDims::Missing, None, ga, pb, false, None)
+            (LayerHeadDims::Missing, None, ga, pb, has_mhc_tensors, None)
         }
     };
     let has_loop_marker = is_looped_hf_checkpoint(cfg_json.as_ref(), &weight_map);
