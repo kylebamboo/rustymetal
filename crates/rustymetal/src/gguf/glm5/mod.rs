@@ -70,9 +70,7 @@ impl Gguf {
         }
 
         if self.get("general.architecture").and_then(super::Value::as_str) == Some("deepseek2") {
-            let has_explicit_idx_schedule = self.get("deepseek2.attention.indexer_types").is_some()
-                || self.get("deepseek2.indexer_types").is_some()
-                || self.get("deepseek2.attention.index_share_groups").is_some();
+            let explicit_dense = self.explicit_dense_indexer_blocks("deepseek2", c.num_layers)?;
             let mut saw_group_producer = std::collections::HashSet::new();
             let mut active_indexers = 0usize;
             for (i, l) in layers.iter().enumerate() {
@@ -90,12 +88,12 @@ impl Gguf {
                             }
                         }
                         (None, true) => active_indexers += 1,
-                        (None, false) if !has_explicit_idx_schedule => {
+                        (None, false) if explicit_dense[i] => {}
+                        (None, false) => {
                             return Err(Error::Format(format!(
                                 "promoted deepseek2 DSA blk.{i} is missing indexer tensors (refusing silent dense MLA fallback)"
                             )));
                         }
-                        (None, false) => {}
                     }
                 }
             }

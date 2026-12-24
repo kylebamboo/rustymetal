@@ -465,16 +465,17 @@ impl KvCache {
         self.read_state_versioned_with_legacy(version, r, device, expected_dims, None).map(|_| ())
     }
 
-    /// Version-aware state hydration with optional pre-fix `legacy_tq4_boundary` recognition.
-    /// Returns `Ok(true)` iff `v2` validation failed against the current boundary and strictly
-    /// matched `legacy_tq4_boundary` on every layer.
+    /// Version-aware state hydration with optional pre-fix `legacy_tq4` (`(boundary, attn_mask)`)
+    /// recognition. Returns `Ok(true)` iff `v2` validation failed against the current boundary and
+    /// strictly matched `legacy_tq4` on every layer; in that case no legacy buffers are retained
+    /// in `self` (the caller rebuilds from tokens after stream verification).
     pub(crate) fn read_state_versioned_with_legacy<R: Read>(
         &mut self,
         version: u32,
         r: &mut StateReader<R>,
         device: Device,
         expected_dims: Option<(usize, usize)>,
-        legacy_tq4_boundary: Option<(usize, usize)>,
+        legacy_tq4: Option<((usize, usize), &[bool])>,
     ) -> Result<bool> {
         let len = r.usize()?;
         let n = r.usize()?;
@@ -487,7 +488,7 @@ impl KvCache {
             )));
         }
         let (layers, legacy_boundary_matched) = if version == 2 {
-            super::tq4::persist::read_layers_v2(self, r, n, len, device, expected_dims, legacy_tq4_boundary)?
+            super::tq4::persist::read_layers_v2(self, r, n, len, device, expected_dims, legacy_tq4)?
         } else {
             let trim_len = (len > 0).then_some(len);
             let mut v = Vec::with_capacity(n);
@@ -507,14 +508,20 @@ impl KvCache {
             }
             (v, false)
         };
-        let mut linear = Vec::with_capacity(n);
+        let mut linear = Vec::with_capacity(if legacy_boundary_matched { 0 } else { n });
         for i in 0..n {
             match r.u8()? {
-                0 => linear.push(None),
+                0 => {
+                    if !legacy_boundary_matched {
+                        linear.push(None);
+                    }
+                }
                 1 => {
                     let conv = r.array(device)?.ok_or_else(|| Error::Format("KV state: missing conv".into()))?;
                     let s = r.array(device)?.ok_or_else(|| Error::Format("KV state: missing state".into()))?;
-                    linear.push(Some(crate::linear::LinearState { conv, s }));
+                    if !legacy_boundary_matched {
+                        linear.push(Some(crate::linear::LinearState { conv, s }));
+                    }
                 }
                 tag => return Err(Error::Format(format!("KV state: unknown plane tag {tag} at layer {i}"))),
             }
@@ -526,14 +533,26 @@ impl KvCache {
         let ink = read_opts(r, n, device, "shortconv")?;
         let mla = read_opts(r, n, device, "MLA")?;
         self.clear_shared_trunk();
-        self.layers = layers;
-        self.linear = linear;
-        self.qwen4_idx_k = idx_k;
-        self.qwen4_idx_pool = idx_pool;
-        self.qwen4_ple_conv = ple;
-        self.qwen4_prev_tokens = prev;
-        self.inkling2_conv = ink;
-        self.mla_kv = mla;
+        if legacy_boundary_matched {
+            drop((idx_k, idx_pool, ple, prev, ink, mla));
+            self.layers = vec![None; n];
+            self.linear = vec![None; n];
+            self.qwen4_idx_k = vec![None; n];
+            self.qwen4_idx_pool = vec![None; n];
+            self.qwen4_ple_conv = vec![None; n];
+            self.qwen4_prev_tokens = Vec::new();
+            self.inkling2_conv = vec![None; n];
+            self.mla_kv = vec![None; n];
+        } else {
+            self.layers = layers;
+            self.linear = linear;
+            self.qwen4_idx_k = idx_k;
+            self.qwen4_idx_pool = idx_pool;
+            self.qwen4_ple_conv = ple;
+            self.qwen4_prev_tokens = prev;
+            self.inkling2_conv = ink;
+            self.mla_kv = mla;
+        }
         self.qwen4_last_res_hc = None;
         self.spec_steps = None;
         self.capture_spec_steps = false;

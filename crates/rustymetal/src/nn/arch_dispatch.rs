@@ -268,6 +268,26 @@ impl LlamaModel {
         None
     }
 
+    /// Per-cache-slot attention mask for `legacy_tq4_boundary` validation: `true` at logical
+    /// cache slots that MUST hold populated K/V planes when `len > 0` (`false` on non-attention
+    /// slots such as Nemotron-H/LFM2 Mamba/MLP/MoE blocks).
+    pub(crate) fn tq4_attention_slot_mask(&self) -> Vec<bool> {
+        let n = self.cache_layers();
+        if let Some(nh) = &self.nemotron_h {
+            return nh
+                .layers
+                .iter()
+                .map(|b| matches!(b.mixer, crate::nemotron_h::NhMixer::Attention(_)))
+                .collect();
+        }
+        if self.layers.is_empty() {
+            return vec![true; n];
+        }
+        (0..n)
+            .map(|i| matches!(self.layers[i % self.layers.len()].mixer, Mixer::Attention(_)))
+            .collect()
+    }
+
     /// Whether prefill chunks must keep images whole: every model with image input (an image is
     /// identified by its start id, which a later chunk would not see; Gemma 4 also decodes the
     /// image block non-causally).

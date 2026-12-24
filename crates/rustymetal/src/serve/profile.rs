@@ -395,6 +395,18 @@ impl CoopChunkPolicy {
         (chunk_policy, profile_policy)
     }
 
+    /// Bounded prefill chunk for legacy TQ4/TqK8V4 state rebuilds: caps `kv_cfg.prefill_chunk`
+    /// against the serving memory ceiling (`min(prefill_chunk, mem_ceiling)`).
+    pub(crate) fn replay_prefill_chunk(model: &LlamaModel, kv_cfg: KvCacheConfig, tokens_len: usize) -> usize {
+        let mem_ceiling = if model.device == Device::Gpu {
+            let headroom = estimate_memory_headroom_bytes(model, 1, tokens_len.max(1), kv_cfg);
+            memory_headroom_ceiling(headroom, 0)
+        } else {
+            2048
+        };
+        kv_cfg.prefill_chunk.unwrap_or(mem_ceiling).min(mem_ceiling).max(1)
+    }
+
     /// Whether this policy uses Pillar 3 tile-slack capping on ticks with active decode.
     pub const fn uses_tile_slack(self, has_active_decode: bool) -> bool {
         has_active_decode
