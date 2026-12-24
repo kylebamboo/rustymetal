@@ -8,7 +8,8 @@
 use super::atomic_io::{MAX_WSP_JSON_BYTES, read_bounded_file, read_bounded_utf8};
 use super::edit_bundle::{EditRegionScale, parse_edit_bundle_safetensors};
 use super::identity::MAX_W0_CONFIG_BYTES;
-use super::mutate::detach_mapped_float_wsp_targets;
+use super::mutate::detach_mapped_float_wsp_targets_for;
+use super::ops::ColumnTarget;
 use super::report::{
     ParsedReplayOp, canonical_patch_digest, parse_edits_json_v2,
 };
@@ -106,16 +107,67 @@ pub fn apply_wsp_patch_file_with_scale(
     region_scale: &EditRegionScale,
     include_mtp: bool,
 ) -> Result<WspPatchReport> {
+    apply_wsp_patch_file_with_opts(model, model_path, patch_path, region_scale, include_mtp, false)
+}
+
+/// Like [`apply_wsp_patch_file`], with explicit opt-in for routed MoE expert targets
+/// (`MoeDown` / `Gemma4MoeDown`) when replaying JSON `edits.json` / `session.json` or `.safetensors`
+/// edit bundles.
+pub fn apply_wsp_patch_file_with_routed_experts(
+    model: &mut LlamaModel,
+    model_path: &Path,
+    patch_path: &Path,
+    allow_routed_experts: bool,
+) -> Result<WspPatchReport> {
+    apply_wsp_patch_file_with_opts(
+        model,
+        model_path,
+        patch_path,
+        &EditRegionScale::default(),
+        false,
+        allow_routed_experts,
+    )
+}
+
+/// Full `--wsp-patch` loader supporting both `.safetensors` region scaling (`region_scale`,
+/// `include_mtp`) and explicit opt-in for routed MoE expert targets (`allow_routed_experts`).
+pub fn apply_wsp_patch_file_with_opts(
+    model: &mut LlamaModel,
+    model_path: &Path,
+    patch_path: &Path,
+    region_scale: &EditRegionScale,
+    include_mtp: bool,
+    allow_routed_experts: bool,
+) -> Result<WspPatchReport> {
     check_wsp_patch_model_path(model_path)?;
     if model.inkling2.is_none() && model.config.quantization.is_some() {
         return Err(Error::Unsupported(WSP_PATCH_UNSUPPORTED_MODEL_ERR.into()));
     }
     if is_safetensors_ext(patch_path) {
         let bundle = parse_edit_bundle_safetensors(patch_path)?;
-        detach_mapped_float_wsp_targets(model)?;
+        let mut layers: Vec<usize> = Vec::new();
+        let mut detach_attn = false;
+        let mut detach_moe = false;
+        for entry in &bundle.entries {
+            if !layers.contains(&entry.layer) {
+                layers.push(entry.layer);
+            }
+            match entry.module.column_target() {
+                Some(ColumnTarget::AttnOut | ColumnTarget::LinearAttnOut) => detach_attn = true,
+                Some(ColumnTarget::DenseMlp | ColumnTarget::SharedExpert) => detach_moe = true,
+                None => {
+                    detach_attn = true;
+                    detach_moe = true;
+                }
+            }
+        }
+        if !layers.is_empty() {
+            detach_mapped_float_wsp_targets_for(model, Some(&layers), detach_attn, detach_moe)?;
+        }
         let prev_mutated = model.wsp_mutated;
         let prev_digest = model.wsp_patch_digest;
         let mut session = WeightEditSession::new(model)?;
+        session.set_allow_routed_experts(allow_routed_experts);
         let ops_applied = match session.apply_edit_bundle(model, &bundle, region_scale, include_mtp) {
             Ok(n) => n,
             Err(e) => {
@@ -151,25 +203,6 @@ pub fn apply_wsp_patch_file_with_scale(
             digest,
             from_session_state: false,
         });
-    }
-    let text = read_bounded_utf8(patch_path, MAX_WSP_JSON_BYTES)?;
-    apply_wsp_patch_str(model, Some(model_path), &text)
-}
-
-/// Like [`apply_wsp_patch_file`], with explicit opt-in for routed MoE expert targets
-/// (`MoeDown` / `Gemma4MoeDown`) when replaying JSON `edits.json` / `session.json` patches.
-pub fn apply_wsp_patch_file_with_routed_experts(
-    model: &mut LlamaModel,
-    model_path: &Path,
-    patch_path: &Path,
-    allow_routed_experts: bool,
-) -> Result<WspPatchReport> {
-    if is_safetensors_ext(patch_path) {
-        return apply_wsp_patch_file(model, model_path, patch_path);
-    }
-    check_wsp_patch_model_path(model_path)?;
-    if model.inkling2.is_none() && model.config.quantization.is_some() {
-        return Err(Error::Unsupported(WSP_PATCH_UNSUPPORTED_MODEL_ERR.into()));
     }
     let text = read_bounded_utf8(patch_path, MAX_WSP_JSON_BYTES)?;
     apply_wsp_patch_str_with_routed_experts(model, Some(model_path), &text, allow_routed_experts)
@@ -250,4 +283,48 @@ pub fn apply_wsp_patch_str_with_routed_experts(
         digest,
         from_session_state,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::super::ops::{check_safe_target_name, is_routed_expert_target_name};
+
+    #[test]
+    fn routed_expert_target_names_cover_gemma4_and_exclude_shared_and_hazards() {
+        for name in [
+            "layers.15.moe.down_proj.52",
+            "model.language_model.layers.15.moe.down_exps.52",
+            "moe.down_proj.0",
+            "layers.15.experts.down_proj.52",
+            "model.layers.15.mlp.experts.52.down_proj.weight",
+            "blk.15.ffn_down_exps.weight",
+            "layer.15.moe_down_parallel.expert.52",
+        ] {
+            assert!(is_routed_expert_target_name(name), "expected routed expert: {name}");
+            assert!(check_safe_target_name(name, false).is_err(), "default must refuse: {name}");
+            assert!(check_safe_target_name(name, true).is_ok(), "opt-in must allow: {name}");
+        }
+
+        for name in [
+            "model.layers.15.mlp.shared_experts.down_proj.weight",
+            "model.layers.15.mlp.shared_expert.down_proj.weight",
+            "blk.15.ffn_down_shexp.weight",
+            "model.language_model.layers.15.router.per_expert_scale",
+            "model.layers.15.linear_attn.a_log",
+            "model.layers.15.self_attn.indexer.wk.weight",
+            "model.layers.15.mhc.b_res",
+        ] {
+            assert!(!is_routed_expert_target_name(name), "must not match routed expert: {name}");
+        }
+
+        // Structural hazards remain refused even with allow_routed_experts = true.
+        for hazard in [
+            "model.layers.15.linear_attn.a_log",
+            "model.layers.15.self_attn.indexer.wk.weight",
+            "model.layers.15.mhc.b_res",
+        ] {
+            assert!(check_safe_target_name(hazard, true).is_err(), "hazard must stay refused: {hazard}");
+        }
+    }
 }

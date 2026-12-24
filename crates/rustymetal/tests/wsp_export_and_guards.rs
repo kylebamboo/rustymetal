@@ -658,3 +658,22 @@ fn wsp_export_peft_gguf_lora_and_edit_safetensors_end_to_end() {
         assert_eq!(out.status.code(), Some(2), "{bad:?}");
     }
 }
+
+#[test]
+fn orphan_allow_routed_experts_cli_refused_without_wsp_patch() {
+    let bin = env!("CARGO_BIN_EXE_rustymetal");
+    for args in [
+        vec!["generate", "--allow-routed-experts", "/nonexistent/model", "hi"],
+        vec!["lora-train", "--allow-routed-experts", "--out", "/tmp/rx-out", "/nonexistent/model"],
+        vec!["serve", "--allow-routed-experts", "/nonexistent/model"],
+        vec!["wsp", "probe-depth", "--model", "/nonexistent/model", "--spans", "/nonexistent/s", "--allow-routed-experts"],
+    ] {
+        let out = Command::new(bin).args(&args).output().unwrap();
+        assert!(!out.status.success(), "expected refusal for {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--allow-routed-experts requires --wsp-patch"),
+            "unexpected stderr for {args:?}: {stderr}"
+        );
+    }
+}

@@ -51,6 +51,7 @@ adapter, attention & long-context KV options:
   --fuse-adapter DIR               Load a PEFT / Unsloth / rustymetal LoRA adapter and merge it into the dense float weights at load
                                    (each weight keeps its dtype; refuses quantised bases; not with --adapter or --mtp K > 0)
   --wsp-patch PATH                 Apply a WSP edits.json (v2) or session.json (v1) overlay onto dense safetensors W0 at load
+  --allow-routed-experts           Opt in to routed MoE expert targets (MoeDown/Gemma4MoeDown) when applying --wsp-patch
   --attn exact|flash               Attention kernel (default: exact; use flash above ~4k-8k tokens)
   --matmul exact|split-k           Dense matmul kernel (default: exact; split-k uses 256-elem segments)
   --kv-dtype default|bf16|f16|f32  KV store dtype (default: bf16 on f32/GGUF models, else activation dtype)
@@ -97,6 +98,7 @@ pub struct GenerateArgs {
     pub adapter: Option<String>,
     pub fuse_adapter: Option<String>,
     pub wsp_patch: Option<String>,
+    pub allow_routed_experts: bool,
     pub kv: KvCacheConfig,
     pub attn: Option<rustymetal::AttnImpl>,
     pub matmul: rustymetal::MatmulImpl,
@@ -135,6 +137,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
     let mut adapter: Option<String> = None;
     let mut fuse_adapter: Option<String> = None;
     let mut wsp_patch: Option<String> = None;
+    let mut allow_routed_experts = false;
     let mut kv = KvCacheConfig::default();
     let mut tq4_protect_explicit = false;
     let mut attn: Option<rustymetal::AttnImpl> = None;
@@ -170,6 +173,8 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
             low_mem = true;
         } else if a == "--allow-mmproj-mismatch" {
             allow_mmproj_mismatch = true;
+        } else if a == "--allow-routed-experts" {
+            allow_routed_experts = true;
         } else if a == "--mtp" {
             // `--mtp K` (a single digit 0..=3 as the next argument) or bare `--mtp` (default depth)
             mtp_draft_k = Some(match args.next_if(|v| matches!(v.as_str(), "0" | "1" | "2" | "3")) {
@@ -310,6 +315,9 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
         eprintln!("{msg}");
         usage();
     }
+    if allow_routed_experts && wsp_patch.is_none() {
+        return Err(Error::InvalidArgument("--allow-routed-experts requires --wsp-patch".into()));
+    }
     if let Err(msg) = rustymetal::offload::cli::validate_kv_cli_flags(&kv, tq4_protect_explicit) {
         eprintln!("{msg}");
         usage();
@@ -332,6 +340,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
         adapter,
         fuse_adapter,
         wsp_patch,
+        allow_routed_experts,
         kv,
         attn,
         matmul,

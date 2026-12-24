@@ -59,6 +59,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut only_pos = false;
     let mut draft_path: Option<String> = None;
     let mut wsp_patch: Option<String> = None;
+    let mut allow_routed_experts = false;
     let mut mmproj: Vec<std::path::PathBuf> = Vec::new();
     let mut allow_mmproj_mismatch = false;
     let mut tq4_protect_explicit = false;
@@ -130,6 +131,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cfg.embeddings_only = true;
         } else if a == "--allow-mmproj-mismatch" {
             allow_mmproj_mismatch = true;
+        } else if a == "--allow-routed-experts" {
+            allow_routed_experts = true;
         } else if rustymetal::offload::cli::parse_kv_flag(&a, &mut cfg.kv_config, &mut tq4_protect_explicit) {
         } else {
             let (name, inline) = match a.split_once('=') {
@@ -391,13 +394,10 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             (alias_opt.is_some(), "--alias", "name each model with -m ALIAS=PATH"),
             (!cvecs.is_empty() || cvec_range.is_some(), "--control-vector*", "control vectors need a single model"),
             (wsp_patch.is_some(), "--wsp-patch", "set \"wsp_patch\" per model in a --models-config file"),
+            (allow_routed_experts, "--allow-routed-experts", "set \"wsp_allow_routed_experts\" per model in a --models-config file"),
             (low_mem, "--low-mem", "set prefill_chunk / attn / kv_quant per model in a --models-config file"),
             (slots_auto, "--slots auto", "give --slots N, or per-model \"slots\" in a --models-config file"),
-            (
-                offload_flag_seen.is_some(),
-                offload_flag_seen.as_deref().unwrap_or("--offload"),
-                "offload needs a single model",
-            ),
+            (offload_flag_seen.is_some(), offload_flag_seen.as_deref().unwrap_or("--offload"), "offload needs a single model"),
         ] {
             if set {
                 return Err(Error::InvalidArgument(format!(
@@ -458,6 +458,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         return Err(Error::InvalidArgument(
             "--prefill-time-budget-ms requires multi-model router mode (-m ALIAS=PATH, multiple -m, or --models-config)".into(),
         ));
+    }
+    if allow_routed_experts && wsp_patch.is_none() {
+        return Err(Error::InvalidArgument("--allow-routed-experts requires --wsp-patch".into()));
     }
     if cvec_range.is_some() && cvecs.is_empty() {
         return Err(Error::InvalidArgument(
@@ -528,7 +531,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         (Tokenizer::from_file(path.join("tokenizer.json"))?, LlamaModel::load(path, device)?)
     };
     if let Some(ref wp) = wsp_patch {
-        rustymetal::wsp::apply_wsp_patch_file(&mut model, path, Path::new(wp))?;
+        rustymetal::wsp::apply_wsp_patch_file_with_routed_experts(&mut model, path, Path::new(wp), allow_routed_experts)?;
     }
     // Persisted KV (slot files, disk prompt cache) is only valid for the same weights: fold every
     // loaded adapter (and its startup scale) into the model identity. The per-request adapter set

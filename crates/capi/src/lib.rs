@@ -31,6 +31,8 @@ mod tests;
 mod tests_model;
 #[cfg(test)]
 mod tests_wsp;
+#[cfg(test)]
+pub(crate) mod tests_wsp_slice_b;
 
 use rustymetal::{Array, BinaryOp, Device, Dtype, Error};
 use std::cell::RefCell;

@@ -34,6 +34,8 @@ pub struct PatchEditBundleOpts {
     /// When `true`, skip untouched shards and aux files, writing only modified shards plus
     /// `patch_manifest.json` (`3-60 GB` overlay instead of full repo).
     pub dirty_shards_only: bool,
+    /// When `true`, permit routed MoE expert targets in addition to the default safe spine allowlist.
+    pub allow_routed_experts: bool,
 }
 
 impl Default for PatchEditBundleOpts {
@@ -44,6 +46,7 @@ impl Default for PatchEditBundleOpts {
             include_mtp: true,
             copy_shards: false,
             dirty_shards_only: false,
+            allow_routed_experts: false,
         }
     }
 }
@@ -200,6 +203,7 @@ impl PatchEditBundleOpts {
                     cands
                 ))
             })?;
+        crate::wsp::ops::check_safe_target_name(&hf_weight_name, opts.allow_routed_experts)?;
 
         let (w_ds, w_map) = load_shard_hdr(&weight_shard, &mut shard_headers)?;
         let w_info = w_map.get(&hf_weight_name).cloned().ok_or_else(|| {

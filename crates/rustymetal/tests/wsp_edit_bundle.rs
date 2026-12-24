@@ -432,6 +432,7 @@ fn offline_cow_patcher_bf16_mxfp8_cross_shard_hf_symlinks_and_cli() {
         include_mtp: true,
         copy_shards: false,
         dirty_shards_only: false,
+        allow_routed_experts: false,
     };
     assert!(patch_safetensors_dir_from_edit_bundle(&snap, &bundle, &snap, &opts).is_err());
 

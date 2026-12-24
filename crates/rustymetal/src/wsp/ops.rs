@@ -203,7 +203,9 @@ pub fn is_routed_expert_target_name(name: &str) -> bool {
     let has_expert_seg = lower.starts_with("experts.")
         || lower.contains(".experts.")
         || lower.starts_with("switch_mlp.")
-        || lower.contains(".switch_mlp.");
+        || lower.contains(".switch_mlp.")
+        || lower.starts_with("moe.")
+        || lower.contains(".moe.");
     let is_down_proj = lower.contains("down_proj") || lower.contains("down_exps");
     matches!(lower.as_str(), "moe_down" | "moe_down_parallel")
         || lower.contains(".moe_down.")

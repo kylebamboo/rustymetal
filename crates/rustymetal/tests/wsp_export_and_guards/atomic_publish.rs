@@ -469,6 +469,7 @@ fn atomic_publish_overwrite_guards_empty_dir_race_and_zero_ulp_cli_parity() {
         include_mtp: true,
         copy_shards: false,
         dirty_shards_only: false,
+        allow_routed_experts: false,
     };
 
     // 1. Source alias (direct & symlink) preserves verbatim overwrite refusal string.

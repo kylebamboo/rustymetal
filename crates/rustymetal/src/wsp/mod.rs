@@ -78,8 +78,9 @@ pub use stream_ring::{
 };
 pub use patch::{
     WSP_PATCH_SAVE_MERGED_ERR, WSP_PATCH_SESSION_MUTEX_ERR, WSP_PATCH_UNSUPPORTED_MODEL_ERR,
-    WspPatchReport, apply_wsp_patch_file, apply_wsp_patch_file_with_scale, apply_wsp_patch_str,
-    check_wsp_patch_model_path,
+    WspPatchReport, apply_wsp_patch_file, apply_wsp_patch_file_with_opts,
+    apply_wsp_patch_file_with_routed_experts, apply_wsp_patch_file_with_scale,
+    apply_wsp_patch_str, apply_wsp_patch_str_with_routed_experts, check_wsp_patch_model_path,
 };
 pub use report::{canonical_ops_digest, canonical_patch_digest};
 pub use state::{
