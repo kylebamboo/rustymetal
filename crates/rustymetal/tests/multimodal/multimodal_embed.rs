@@ -485,3 +485,295 @@ fn encoder_serve_refuses_pooling_none_and_honors_default_pooling_on_ollama_embed
     let _ = TcpStream::connect(addr);
     handle.join().unwrap();
 }
+
+fn build_vision_tokenizer() -> Tokenizer {
+    let tok_json = r###"{
+      "version": "1.0",
+      "added_tokens": [
+        { "id": 10, "content": "<|vision_start|>", "special": true },
+        { "id": 11, "content": "<|image_pad|>", "special": true },
+        { "id": 12, "content": "<|vision_end|>", "special": true }
+      ],
+      "normalizer": { "type": "BertNormalizer", "clean_text": true, "handle_chinese_chars": true, "strip_accents": true, "lowercase": true },
+      "pre_tokenizer": { "type": "BertPreTokenizer" },
+      "post_processor": { "type": "BertProcessing", "sep": ["[SEP]", 2], "cls": ["[CLS]", 1] },
+      "decoder": { "type": "WordPiece", "prefix": "##", "cleanup": true },
+      "model": {
+        "type": "WordPiece",
+        "unk_token": "[UNK]",
+        "continuing_subword_prefix": "##",
+        "max_input_chars_per_word": 100,
+        "vocab": {
+          "[PAD]": 0, "[CLS]": 1, "[SEP]": 2, "[UNK]": 3, "hello": 4, "world": 5, "rust": 6,
+          "<|vision_start|>": 10, "<|image_pad|>": 11, "<|vision_end|>": 12
+        }
+      }
+    }"###;
+    Tokenizer::from_json(&rustymetal::json::parse_bytes(tok_json.as_bytes()).unwrap()).unwrap()
+}
+
+fn encode_24bit_bmp(w: u32, h: u32, salt: u32) -> Vec<u8> {
+    let row_bytes = (w * 3) as usize;
+    let pad = (4 - (row_bytes % 4)) % 4;
+    let pixel_bytes = (row_bytes + pad) * h as usize;
+    let file_size = 54 + pixel_bytes;
+    let mut b = Vec::with_capacity(file_size);
+    b.extend_from_slice(b"BM");
+    b.extend_from_slice(&(file_size as u32).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&54u32.to_le_bytes());
+    b.extend_from_slice(&40u32.to_le_bytes());
+    b.extend_from_slice(&(w as i32).to_le_bytes());
+    b.extend_from_slice(&(h as i32).to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&24u16.to_le_bytes());
+    b.extend_from_slice(&[0u8; 24]);
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x * 23 + y * 11 + salt * 37) % 251) as u8;
+            let g = ((x * 7 + y * 31 + salt * 13) % 251) as u8;
+            let bl = ((x * 19 + y * 17 + salt * 53) % 251) as u8;
+            b.extend_from_slice(&[bl, g, r]);
+        }
+        b.resize(b.len() + pad, 0);
+    }
+    b
+}
+
+fn b64_bytes(bytes: &[u8]) -> String {
+    const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        for s in [18, 12, 6, 0] {
+            out.push(LUT[((n >> s) & 63) as usize] as char);
+        }
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = (bytes[i] as u32) << 16;
+        out.push(LUT[((n >> 18) & 63) as usize] as char);
+        out.push(LUT[((n >> 12) & 63) as usize] as char);
+        out.push_str("==");
+    } else if rem == 2 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+        out.push(LUT[((n >> 18) & 63) as usize] as char);
+        out.push(LUT[((n >> 12) & 63) as usize] as char);
+        out.push(LUT[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+fn write_tiny_1kernel_vis_gguf(path: &std::path::Path, proj_dim: usize) {
+    use rustymetal::gguf::{ArrayValue, GgmlType, Value};
+    use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+    let (e, heads, ff, p, side) = (16usize, 2usize, 32usize, 4usize, 2usize);
+    let ts: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
+        ("v.patch_embd.weight", vec![p, p, 3, e], det_vec(p * p * 3 * e, 0.1, 0.15)),
+        ("v.patch_embd.bias", vec![e], det_vec(e, 0.2, 0.1)),
+        ("v.position_embd.weight", vec![e, side * side], det_vec(e * side * side, 0.3, 0.2)),
+        ("v.blk.0.ln1.weight", vec![e], vec![1.0; e]),
+        ("v.blk.0.ln1.bias", vec![e], det_vec(e, 0.4, 0.05)),
+        ("v.blk.0.attn_qkv.weight", vec![e, 3 * e], det_vec(e * 3 * e, 0.5, 0.15)),
+        ("v.blk.0.attn_qkv.bias", vec![3 * e], det_vec(3 * e, 0.6, 0.05)),
+        ("v.blk.0.attn_out.weight", vec![e, e], det_vec(e * e, 0.7, 0.15)),
+        ("v.blk.0.attn_out.bias", vec![e], det_vec(e, 0.8, 0.05)),
+        ("v.blk.0.ln2.weight", vec![e], vec![1.0; e]),
+        ("v.blk.0.ln2.bias", vec![e], det_vec(e, 0.9, 0.05)),
+        ("v.blk.0.ffn_up.weight", vec![e, ff], det_vec(e * ff, 1.0, 0.15)),
+        ("v.blk.0.ffn_up.bias", vec![ff], det_vec(ff, 1.1, 0.05)),
+        ("v.blk.0.ffn_down.weight", vec![ff, e], det_vec(ff * e, 1.2, 0.15)),
+        ("v.blk.0.ffn_down.bias", vec![e], det_vec(e, 1.3, 0.05)),
+        ("v.post_ln.weight", vec![e], vec![1.0; e]),
+        ("v.post_ln.bias", vec![e], det_vec(e, 1.4, 0.05)),
+        ("mm.0.weight", vec![4 * e, 4 * e], det_vec(4 * e * 4 * e, 1.5, 0.15)),
+        ("mm.0.bias", vec![4 * e], det_vec(4 * e, 1.6, 0.05)),
+        ("mm.2.weight", vec![4 * e, proj_dim], det_vec(4 * e * proj_dim, 1.7, 0.15)),
+        ("mm.2.bias", vec![proj_dim], det_vec(proj_dim, 1.8, 0.05)),
+    ];
+    let md = vec![
+        ("general.architecture".into(), Value::String("clip".into())),
+        ("general.basename".into(), Value::String("jina-embeddings-v5.1-omni-small-retrieval-vision".into())),
+        ("clip.has_vision_encoder".into(), Value::Bool(true)),
+        ("clip.vision.projector_type".into(), Value::String("qwen3vl_merger".into())),
+        ("clip.vision.patch_size".into(), Value::U32(p as u32)),
+        ("clip.vision.embedding_length".into(), Value::U32(e as u32)),
+        ("clip.vision.feed_forward_length".into(), Value::U32(ff as u32)),
+        ("clip.vision.block_count".into(), Value::U32(1)),
+        ("clip.vision.attention.head_count".into(), Value::U32(heads as u32)),
+        ("clip.vision.projection_dim".into(), Value::U32(proj_dim as u32)),
+        ("clip.vision.attention.layer_norm_epsilon".into(), Value::F32(1e-6)),
+        ("clip.vision.image_mean".into(), Value::Array(ArrayValue::F32(vec![0.5; 3]))),
+        ("clip.vision.image_std".into(), Value::Array(ArrayValue::F32(vec![0.5; 3]))),
+        ("clip.vision.spatial_merge_size".into(), Value::U32(2)),
+        ("clip.vision.image_min_pixels".into(), Value::U32(4 * 64)),
+        ("clip.vision.image_max_pixels".into(), Value::U32(16 * 64)),
+        ("clip.use_gelu_erf".into(), Value::Bool(true)),
+    ];
+    let specs: Vec<TensorSpec> = ts.iter().map(|(n, d, _)| TensorSpec { name: (*n).into(), ty: GgmlType::F32, dims: d.clone() }).collect();
+    let f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    let mut w = GgufWriter::new(f, &md, specs).unwrap();
+    for (_, _, vals) in &ts {
+        let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+        w.write_tensor(&bytes).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+fn parse_first_openai_embedding(body: &str) -> Vec<f32> {
+    let root = rustymetal::json::parse_bytes(body.as_bytes()).unwrap();
+    root.get("data").unwrap().as_array().unwrap()[0]
+        .get("embedding").unwrap().as_array().unwrap()
+        .iter().map(|v| v.as_f64().unwrap() as f32).collect()
+}
+
+#[test]
+fn qwen3vl_decoupled_attach_1d_rope_dual_mmproj_video_and_http_vision_0ulp() {
+    use rustymetal::ExecMode;
+    use rustymetal::embed::{concat_frame_embeds, expand_vision_placeholders};
+    use rustymetal::gguf::Value;
+    use rustymetal::gguf_write::GgufWriter;
+    use rustymetal::mmproj::{ModelMetadata, classify_and_validate};
+    use rustymetal::serve::serve_encoder_with_vision;
+
+    let dir = crate::tmp_path::TmpPath::dir("mm_embed_s2", "e2e");
+    std::fs::create_dir_all(&dir).unwrap();
+    let vis_path = dir.join("vis.gguf");
+    let aud_path = dir.join("aud.gguf");
+    write_tiny_1kernel_vis_gguf(&vis_path, 16);
+    {
+        let f = std::fs::File::create(&aud_path).unwrap();
+        let md = vec![
+            ("general.architecture".into(), Value::String("clip".into())),
+            ("general.basename".into(), Value::String("jina-embeddings-v5.1-omni-small-retrieval-audio".into())),
+            ("clip.has_audio_encoder".into(), Value::Bool(true)),
+            ("clip.audio.projector_type".into(), Value::String("qwen2.5o".into())),
+            ("clip.audio.projection_dim".into(), Value::U32(16)),
+        ];
+        GgufWriter::new(f, &md, vec![]).unwrap().finish().unwrap();
+    }
+
+    let tok = build_vision_tokenizer();
+    let meta = ModelMetadata { basename: Some("jina-embeddings-v5.1-omni-small-retrieval".into()), name: None, hidden_size: 16 };
+    let single_cls = classify_and_validate(std::slice::from_ref(&vis_path), &meta, false).unwrap();
+    let dual_cls = classify_and_validate(&[vis_path.clone(), aud_path.clone()], &meta, false).unwrap();
+    assert_eq!((single_cls.modality_count(), dual_cls.modality_count()), (1, 2));
+
+    let bmp0 = encode_24bit_bmp(16, 16, 1);
+    let bmp1 = encode_24bit_bmp(16, 16, 2);
+    let bmp2 = encode_24bit_bmp(16, 16, 3);
+    let uri0 = format!("data:image/bmp;base64,{}", b64_bytes(&bmp0));
+    let uri1 = format!("data:image/bmp;base64,{}", b64_bytes(&bmp1));
+
+    // 1. Decoupled Qwen3Vl attach on standard causal LlamaModel (qwen4 == None, 1D RoPE)
+    //    + single- vs dual-mmproj 0-ULP + per-frame video 0-ULP + GPU == CPU 0-ULP
+    let mut c_cpu = build_tiny_causal(Device::Cpu, Some(64));
+    let mut c_gpu = build_tiny_causal(Device::Gpu, Some(64));
+    let mut c_dual = build_tiny_causal(Device::Cpu, Some(64));
+    let s_cpu = rustymetal::vision::attach(&mut c_cpu, &tok, &single_cls.vision.as_ref().unwrap().path, ExecMode::Exact, (None, None)).unwrap();
+    let s_gpu = rustymetal::vision::attach(&mut c_gpu, &tok, &single_cls.vision.as_ref().unwrap().path, ExecMode::Exact, (None, None)).unwrap();
+    let s_dual = rustymetal::vision::attach(&mut c_dual, &tok, &dual_cls.vision.as_ref().unwrap().path, ExecMode::Exact, (None, None)).unwrap();
+
+    let raw = tok.encode("hello <|vision_start|><|image_pad|><|vision_end|>", true).unwrap();
+    let n0 = s_cpu.plan(&bmp0).unwrap();
+    let (toks_img, spans_img) = expand_vision_placeholders(&raw, s_cpu.marker_ids(), &[n0], 64).unwrap();
+    let mut p0_c = s_cpu.prepare(&bmp0).unwrap().0;
+    let mut p0_g = s_gpu.prepare(&bmp0).unwrap().0;
+    let mut p0_d = s_dual.prepare(&bmp0).unwrap().0;
+    s_cpu.ensure(&mut p0_c).unwrap();
+    s_gpu.ensure(&mut p0_g).unwrap();
+    s_dual.ensure(&mut p0_d).unwrap();
+    let opts = EmbedOptions { pooling: EmbedPooling::Last, dimensions: None, normalize: true };
+    let v_cpu = embed_inputs_embeds(&c_cpu, &toks_img, &[MediaSpan { modality: Modality::Vision, start: spans_img[0].0, end: spans_img[0].1, embeds: &p0_c.entry.as_ref().unwrap().embeds }], opts).unwrap();
+    let v_gpu = embed_inputs_embeds(&c_gpu, &toks_img, &[MediaSpan { modality: Modality::Vision, start: spans_img[0].0, end: spans_img[0].1, embeds: &p0_g.entry.as_ref().unwrap().embeds }], opts).unwrap();
+    let v_dual = embed_inputs_embeds(&c_dual, &toks_img, &[MediaSpan { modality: Modality::Vision, start: spans_img[0].0, end: spans_img[0].1, embeds: &p0_d.entry.as_ref().unwrap().embeds }], opts).unwrap();
+    assert_eq!(bits(&v_cpu), bits(&v_gpu), "causal decoupled Qwen3Vl GPU == CPU must be 0-ULP");
+    assert_eq!(bits(&v_cpu), bits(&v_dual), "single- vs dual-mmproj image-only must be 0-ULP");
+
+    // 3-frame video: per-frame slices bit-identical to single image + 0-ULP GPU == CPU
+    let mut p1_c = s_cpu.prepare(&bmp1).unwrap().0;
+    let mut p2_c = s_cpu.prepare(&bmp2).unwrap().0;
+    let mut p1_g = s_gpu.prepare(&bmp1).unwrap().0;
+    let mut p2_g = s_gpu.prepare(&bmp2).unwrap().0;
+    for (st, p) in [(&s_cpu, &mut p1_c), (&s_cpu, &mut p2_c), (&s_gpu, &mut p1_g), (&s_gpu, &mut p2_g)] {
+        st.ensure(p).unwrap();
+    }
+    let vid_c = concat_frame_embeds(&[&p0_c.entry.as_ref().unwrap().embeds, &p1_c.entry.as_ref().unwrap().embeds, &p2_c.entry.as_ref().unwrap().embeds]).unwrap();
+    let vid_g = concat_frame_embeds(&[&p0_g.entry.as_ref().unwrap().embeds, &p1_g.entry.as_ref().unwrap().embeds, &p2_g.entry.as_ref().unwrap().embeds]).unwrap();
+    let f0_slice = vid_c.try_slice(0, 0, n0).unwrap().to_vec().unwrap();
+    let f0_single = p0_c.entry.as_ref().unwrap().embeds.to_vec().unwrap();
+    assert_eq!(bits(&f0_slice), bits(&f0_single), "per-frame video ViT must be 0-ULP identical to single image");
+    let (toks_vid, spans_vid) = expand_vision_placeholders(&raw, s_cpu.marker_ids(), &[n0 * 3], 64).unwrap();
+    let vv_c = embed_inputs_embeds(&c_cpu, &toks_vid, &[MediaSpan { modality: Modality::Vision, start: spans_vid[0].0, end: spans_vid[0].1, embeds: &vid_c }], opts).unwrap();
+    let vv_g = embed_inputs_embeds(&c_gpu, &toks_vid, &[MediaSpan { modality: Modality::Vision, start: spans_vid[0].0, end: spans_vid[0].1, embeds: &vid_g }], opts).unwrap();
+    assert_eq!(bits(&vv_c), bits(&vv_g), "3-frame causal video GPU == CPU must be 0-ULP");
+
+    // 2. Causal zero-KV HTTP /v1/embeddings with image_url, input_image, video_frames & guards
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let cfg = ServeConfig { host: "127.0.0.1".into(), port: 0, slots: 0, ctx_size: 64, alias: "omni-s2-causal".into(), embeddings_only: true, default_pooling: Some(Pooling::Last), ..ServeConfig::default() };
+    let tok_srv = build_vision_tokenizer();
+    let handle = std::thread::spawn(move || { let _ = serve_with_listener(listener, &c_cpu, &tok_srv, cfg, Some(tx)).unwrap(); });
+    let sh = rx.recv().unwrap();
+    let addr = sh.local_addr();
+
+    let (code, body) = http_req(addr, "POST", "/v1/embeddings", &format!(r#"{{"input":[{{"type":"text","text":"hello "}},{{"type":"image_url","image_url":{{"url":"{uri0}"}}}}]}}"#));
+    assert_eq!(code, 200, "{body}");
+    let http_img = parse_first_openai_embedding(&body);
+    assert_eq!(bits(&http_img), bits(&v_cpu), "HTTP image_url must match direct embed_inputs_embeds 0-ULP");
+
+    let (code, body) = http_req(addr, "POST", "/v1/embeddings", &format!(r#"{{"input":{{"text":"hello ","input_image":"{uri0}"}}}}"#));
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(bits(&parse_first_openai_embedding(&body)), bits(&http_img));
+
+    let (code, body) = http_req(addr, "POST", "/v1/embeddings", &format!(r#"{{"input":{{"text":"hello ","video_frames":["{uri0}"]}}}}"#));
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(bits(&parse_first_openai_embedding(&body)), bits(&http_img), "1-frame video must be 0-ULP identical to single image");
+
+    let (code, body) = http_req(addr, "POST", "/v1/embeddings", &format!(r#"{{"input":{{"text":"hello ","video_frames":["{uri0}","{uri1}"]}}}}"#));
+    assert_eq!(code, 200, "{body}");
+    assert_ne!(bits(&parse_first_openai_embedding(&body)), bits(&http_img));
+
+    let (code, body) = http_req(addr, "POST", "/v1/embeddings", r#"{"input":{"image_url":"https://example.com/x.png"}}"#);
+    assert_eq!(code, 400);
+    assert!(body.contains("remote image URLs are not supported"), "{body}");
+
+    sh.shutdown();
+    handle.join().unwrap();
+
+    // 3. Bidirectional EuroBERT encoder HTTP /v1/embeddings with attached vision store (0-ULP GPU == CPU)
+    let eb_cpu = build_tiny_eurobert(Device::Cpu, 64, false);
+    let eb_gpu = build_tiny_eurobert(Device::Gpu, 64, false);
+    let enc_store_c = rustymetal::vision::load_store_for_encoder(&vis_path, Device::Cpu, ExecMode::Exact, (None, None), 16, &tok).unwrap();
+    let enc_store_g = rustymetal::vision::load_store_for_encoder(&vis_path, Device::Gpu, ExecMode::Exact, (None, None), 16, &tok).unwrap();
+    let mut pe_c = enc_store_c.prepare(&bmp0).unwrap().0;
+    let mut pe_g = enc_store_g.prepare(&bmp0).unwrap().0;
+    enc_store_c.ensure(&mut pe_c).unwrap();
+    enc_store_g.ensure(&mut pe_g).unwrap();
+    let ev_c = eb_cpu.embed_inputs_embeds(&toks_img, &[MediaSpan { modality: Modality::Vision, start: spans_img[0].0, end: spans_img[0].1, embeds: &pe_c.entry.as_ref().unwrap().embeds }], Some(Pooling::Last), None, true).unwrap().to_vec().unwrap();
+    let ev_g = eb_gpu.embed_inputs_embeds(&toks_img, &[MediaSpan { modality: Modality::Vision, start: spans_img[0].0, end: spans_img[0].1, embeds: &pe_g.entry.as_ref().unwrap().embeds }], Some(Pooling::Last), None, true).unwrap().to_vec().unwrap();
+    assert_eq!(bits(&ev_c), bits(&ev_g), "EuroBERT attached vision GPU == CPU must be 0-ULP");
+
+    let elistener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let eaddr = elistener.local_addr().unwrap();
+    let eshutdown = Arc::new(AtomicBool::new(false));
+    let esd = Arc::clone(&eshutdown);
+    let ecfg = ServeConfig { alias: "omni-s2-eurobert".into(), default_pooling: Some(Pooling::Last), ..ServeConfig::default() };
+    let ehandle = std::thread::spawn(move || {
+        serve_encoder_with_vision(EncoderModel::Bert(eb_cpu), build_vision_tokenizer(), ecfg, Some(enc_store_c), elistener, esd).unwrap();
+    });
+    assert_eq!(http_req(eaddr, "GET", "/health", "").0, 200);
+    let (code, body) = http_req(eaddr, "POST", "/v1/embeddings", &format!(r#"{{"input":{{"text":"hello ","image_url":"{uri0}"}}}}"#));
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(bits(&parse_first_openai_embedding(&body)), bits(&ev_c), "encoder HTTP vision must match direct EuroBERT 0-ULP");
+    let (code, body) = http_req(eaddr, "POST", "/v1/embeddings", r#"{"input":"hello","encoding_format":"int8"}"#);
+    assert_eq!(code, 400);
+    assert!(body.contains("unsupported \\\"encoding_format\\\" \\\"int8\\\""), "{body}");
+
+    eshutdown.store(true, Ordering::Release);
+    let _ = TcpStream::connect(eaddr);
+    ehandle.join().unwrap();
+}

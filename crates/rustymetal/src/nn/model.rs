@@ -509,7 +509,12 @@ impl LlamaModel {
         if let Some(out) = self.dispatch_arch_hidden(tokens, b, &mut cache, rope_len, pad_mask)? {
             return Ok(out);
         }
-        let x = self.embed.forward(tokens, self.device)?.try_reshape(&[b, t, c.hidden_size])?;
+        let emb = if self.media.is_some() {
+            crate::qwen4::mm::embed(self, tokens, self.device)?
+        } else {
+            self.embed.forward(tokens, self.device)?
+        };
+        let x = emb.try_reshape(&[b, t, c.hidden_size])?;
         self.hidden_after_embed(x, b, t, cache, rope_len)
     }
 

@@ -4,7 +4,7 @@ use rustymetal::serve::ServeConfig;
 use rustymetal::serve::http::{read_request, write_error};
 use rustymetal::{AttnImpl, Device, Error, ExecMode, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -62,10 +62,12 @@ impl LoadingResponder {
     }
 }
 
-/// Decoder-only flags checked before starting the bidirectional encoder server.
+/// Decoder-only flags and multimodal projector options for the bidirectional encoder server.
 pub struct EncoderFlags<'a> {
     pub has_draft: bool,
-    pub has_mmproj: bool,
+    pub mmproj: &'a [PathBuf],
+    pub image_tokens: (Option<usize>, Option<usize>),
+    pub allow_mmproj_mismatch: bool,
     pub has_cvecs: bool,
     pub f32_residual: bool,
     pub attn: Option<AttnImpl>,
@@ -87,7 +89,6 @@ pub fn run_encoder_serve(
 ) -> Result<()> {
     for (set, flag) in [
         (flags.has_draft, "--draft-model"),
-        (flags.has_mmproj, "--mmproj"),
         (flags.has_cvecs, "--control-vector"),
         (flags.f32_residual, "--f32-residual"),
         (flags.attn == Some(AttnImpl::Flash), "--attn flash"),
@@ -101,7 +102,37 @@ pub fn run_encoder_serve(
     }
     rustymetal::serve::refuse_decoder_options(&cfg)?;
     let (mut enc_model, tok) = rustymetal::encoder::EncoderModel::load_with_tokenizer(path, device)?;
-    enc_model.set_exec_mode(if cpu || exact_t2 { ExecMode::Exact } else { ExecMode::Fast });
+    let exec_mode = if cpu || exact_t2 { ExecMode::Exact } else { ExecMode::Fast };
+    enc_model.set_exec_mode(exec_mode);
+    let mut vision_store = None;
+    if !flags.mmproj.is_empty() {
+        rustymetal::mmproj::validate_image_token_limits(flags.image_tokens.0, flags.image_tokens.1)?;
+        let meta = rustymetal::mmproj::read_model_metadata(path, enc_model.hidden_size());
+        let classified = rustymetal::mmproj::classify_and_validate(flags.mmproj, &meta, flags.allow_mmproj_mismatch)?;
+        if let Some(vis) = classified.vision {
+            let tm = Instant::now();
+            let store = rustymetal::vision::load_store_for_encoder(
+                &vis.path,
+                enc_model.device(),
+                exec_mode,
+                flags.image_tokens,
+                enc_model.hidden_size(),
+                &tok,
+            )?;
+            if let Some(vc) = store.config() {
+                eprintln!(
+                    "loaded vision projector {} ({:?}, {} layers) in {:.2?}",
+                    vis.path.display(),
+                    vc.kind,
+                    vc.n_layer,
+                    tm.elapsed()
+                );
+            }
+            vision_store = Some(store);
+        }
+    } else if flags.image_tokens.0.is_some() || flags.image_tokens.1.is_some() {
+        return Err(Error::InvalidArgument("--image-min-tokens / --image-max-tokens need --mmproj".into()));
+    }
     eprintln!(
         "loaded encoder {} in {:.2?} (arch={}, {:?}, dim={}, max_seq={}, kv 0.0 GiB (embeddings-only))",
         path.display(),
@@ -120,5 +151,5 @@ pub fn run_encoder_serve(
         enc_model.max_seq_len(),
     );
     let shutdown = Arc::new(AtomicBool::new(false));
-    rustymetal::serve::serve_encoder_with_listener(enc_model, tok, cfg, listener, shutdown)
+    rustymetal::serve::serve_encoder_with_vision(enc_model, tok, cfg, vision_store, listener, shutdown)
 }

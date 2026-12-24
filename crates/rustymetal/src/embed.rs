@@ -192,6 +192,92 @@ pub fn validate_placeholder_count(
     Ok(())
 }
 
+/// Expanded multimodal token sequence plus `(start, end)` delimiter indices for each media span.
+pub type ExpandedPrompt = (Vec<u32>, Vec<(usize, usize)>);
+
+/// Expand each single vision placeholder token in `raw_tokens` (`beg_id`, `pad_id`, `end_id`)
+/// into `n` interior placeholder tokens (`planned_counts[i]`), validating placeholder count,
+/// opening/closing delimiter framing, and post-splice `expanded_len <= max_seq` BEFORE any
+/// pixel decode or embedding allocation.
+///
+/// Returns `(expanded_tokens, spans)` where each `(start, end)` indexes the retained opening
+/// (`beg_id`) and closing (`end_id`) delimiters with `end - start - 1 == planned_counts[i]`.
+pub fn expand_vision_placeholders(
+    raw_tokens: &[u32],
+    markers: (Option<u32>, u32, Option<u32>),
+    planned_counts: &[usize],
+    max_seq: usize,
+) -> Result<ExpandedPrompt> {
+    let (beg_opt, pad_id, end_opt) = markers;
+    validate_placeholder_count(raw_tokens, pad_id, planned_counts.len(), Modality::Vision)?;
+    if planned_counts.is_empty() {
+        if raw_tokens.len() > max_seq {
+            return Err(Error::InvalidArgument(format!(
+                "multimodal sequence length {} exceeds max_position_embeddings {max_seq}",
+                raw_tokens.len()
+            )));
+        }
+        return Ok((raw_tokens.to_vec(), Vec::new()));
+    }
+    let (Some(beg_id), Some(end_id)) = (beg_opt, end_opt) else {
+        return Err(Error::Unsupported(
+            "multimodal embedding splicing requires opening and closing vision delimiter tokens".into(),
+        ));
+    };
+    DelimiterIds { vis_start: Some(beg_id), vis_end: Some(end_id), aud_start: None, aud_end: None }
+        .validate_distinct()?;
+    let mut media_total: usize = 0;
+    for &n in planned_counts {
+        if n == 0 {
+            return Err(Error::InvalidArgument("vision input produced 0 media tokens".into()));
+        }
+        media_total = media_total
+            .checked_add(n)
+            .ok_or_else(|| Error::InvalidArgument("multimodal token count overflow".into()))?;
+    }
+    let expanded_len = raw_tokens
+        .len()
+        .saturating_sub(planned_counts.len())
+        .checked_add(media_total)
+        .ok_or_else(|| Error::InvalidArgument("multimodal token count overflow".into()))?;
+    if expanded_len > max_seq {
+        return Err(Error::InvalidArgument(format!(
+            "multimodal sequence length {expanded_len} exceeds max_position_embeddings {max_seq}"
+        )));
+    }
+    let mut out = Vec::with_capacity(expanded_len);
+    let mut spans = Vec::with_capacity(planned_counts.len());
+    let mut media_idx = 0usize;
+    for (i, &tok) in raw_tokens.iter().enumerate() {
+        if tok == pad_id {
+            if i == 0 || raw_tokens[i - 1] != beg_id || i + 1 >= raw_tokens.len() || raw_tokens[i + 1] != end_id {
+                return Err(Error::InvalidArgument(
+                    "embed: vision placeholder token must be framed by opening and closing vision delimiters".into(),
+                ));
+            }
+            let n = planned_counts[media_idx];
+            media_idx += 1;
+            let start = out.len() - 1;
+            out.extend(std::iter::repeat_n(pad_id, n));
+            let end = out.len();
+            spans.push((start, end));
+        } else {
+            out.push(tok);
+        }
+    }
+    Ok((out, spans))
+}
+
+/// Concatenate per-frame projector outputs `[n_i, D]` along axis 0 into one span tensor
+/// (`frames.len() == 1` clones zero-copy so 1-frame video is 0-ULP bit-identical to single image).
+pub fn concat_frame_embeds(frames: &[&Array]) -> Result<Array> {
+    match frames {
+        [] => Err(Error::InvalidArgument("video input must contain at least 1 frame".into())),
+        [only] => Ok((*only).clone()),
+        many => Array::try_concatenate(many, 0),
+    }
+}
+
 /// Splice projector rows into the interior `(start + 1)..end` of each [`MediaSpan`] while retaining
 /// the trained opening (`start`) and closing (`end`) delimiter rows from `base` (`[T, D]`).
 ///

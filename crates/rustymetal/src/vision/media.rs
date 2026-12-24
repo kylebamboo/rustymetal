@@ -192,6 +192,8 @@ pub struct PendingImage {
 pub struct MediaStore {
     inner: Mutex<Inner>,
     placeholder: u32,
+    vis_start: Option<u32>,
+    vis_end: Option<u32>,
     budget: usize,
     encoder: Option<Mutex<VisionModel>>,
     config: Option<VisionConfig>,
@@ -202,7 +204,28 @@ impl MediaStore {
     /// `budget_bytes`: projector rows kept for reuse.
     pub fn new(placeholder: u32, budget_bytes: usize) -> MediaStore {
         let inner = Inner { by_hash: HashMap::new(), entries: HashMap::new(), next: 0, clock: 0, bytes: 0 };
-        MediaStore { inner: Mutex::new(inner), placeholder, budget: budget_bytes, encoder: None, config: None }
+        MediaStore {
+            inner: Mutex::new(inner),
+            placeholder,
+            vis_start: None,
+            vis_end: None,
+            budget: budget_bytes,
+            encoder: None,
+            config: None,
+        }
+    }
+
+    /// Record the opening and closing vision delimiter token IDs (e.g. `<|vision_start|>` /
+    /// `<|vision_end|>`) alongside [`Self::placeholder`].
+    pub fn with_marker_ids(mut self, vis_start: Option<u32>, vis_end: Option<u32>) -> MediaStore {
+        self.vis_start = vis_start;
+        self.vis_end = vis_end;
+        self
+    }
+
+    /// Configured `(vis_start, placeholder, vis_end)` token IDs.
+    pub fn marker_ids(&self) -> (Option<u32>, u32, Option<u32>) {
+        (self.vis_start, self.placeholder, self.vis_end)
     }
 
     /// A store that sizes and prepares images for `config` but has no encoder ([`MediaStore::ensure`]

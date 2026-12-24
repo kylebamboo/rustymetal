@@ -301,13 +301,13 @@ fn pop_tick_work(sched: &SharedScheduler, slots: &[EngineSlot]) -> Result<Option
 
 /// Phase 3: embed each popped embedding job and reply with the vectors or the first error.
 fn run_embed_jobs(model: &LlamaModel, embed_jobs: Vec<EmbedJob>) {
-    for ej in embed_jobs {
+    for mut ej in embed_jobs {
         let mut out_vecs = Vec::with_capacity(ej.inputs.len());
         let mut err_out: Option<(u16, String)> = None;
-        for toks in &ej.inputs {
-            match crate::embed::embed_tokens(model, toks, ej.opts) {
+        for item in &mut ej.inputs {
+            match crate::serve::embed::run_causal_embed_item(model, item, ej.opts) {
                 Ok(v) => out_vecs.push(v),
-                Err(Error::InvalidArgument(m)) => {
+                Err(Error::InvalidArgument(m)) | Err(Error::Unsupported(m)) => {
                     err_out = Some((400, m));
                     break;
                 }

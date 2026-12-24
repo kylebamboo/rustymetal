@@ -690,7 +690,7 @@ pub fn handle_embed(
             ));
         }
         total_toks = total_toks.saturating_add(ids.len());
-        encoded.push(ids);
+        encoded.push(super::embed_parse::ParsedEmbedInput::text_only(ids));
     }
 
     let req_id = sched.alloc_req_id();

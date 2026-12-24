@@ -222,6 +222,8 @@ pub struct SharedScheduler {
     sampling: std::sync::OnceLock<super::sampling::ResolvedSamplingConfig>,
     /// Causal zero-KV embeddings-only mode (`--embeddings`).
     embeddings_only: AtomicBool,
+    /// Optional model `max_position_embeddings` used to bound `/v1/embeddings` pre-decode (`min(max_pos, ctx_size)`).
+    max_pos: std::sync::OnceLock<usize>,
     /// Default causal pooling mode (`--pooling` or GGUF `{arch}.pooling_type`).
     default_embed_pooling: std::sync::OnceLock<crate::embed::EmbedPooling>,
     /// Resolved KV quantisation label reported by `GET /props` (`"none"`, `"q8"`, `"q4"`, `"tq4"`, `"tq-k8v4"`).
@@ -285,6 +287,7 @@ impl SharedScheduler {
             vision: std::sync::OnceLock::new(),
             sampling: std::sync::OnceLock::new(),
             embeddings_only: AtomicBool::new(false),
+            max_pos: std::sync::OnceLock::new(),
             default_embed_pooling: std::sync::OnceLock::new(),
             kv_quant: std::sync::OnceLock::new(),
             profile: std::sync::OnceLock::new(),
@@ -305,6 +308,18 @@ impl SharedScheduler {
     /// Whether the server runs in causal zero-KV `--embeddings` mode.
     pub fn embeddings_only(&self) -> bool {
         self.embeddings_only.load(Ordering::Acquire)
+    }
+
+    /// Record the model's `max_position_embeddings` (first call wins) for `/v1/embeddings` bounds.
+    pub fn set_max_position_embeddings(&self, max_pos: Option<usize>) {
+        if let Some(m) = max_pos {
+            let _ = self.max_pos.set(m);
+        }
+    }
+
+    /// Effective token limit for `/v1/embeddings`: `min(max_position_embeddings, ctx_size)`.
+    pub fn effective_embed_max_seq(&self) -> usize {
+        self.max_pos.get().copied().map_or(self.ctx_size, |m| m.min(self.ctx_size))
     }
 
     /// Set the default causal embedding pooling mode (first call wins).
