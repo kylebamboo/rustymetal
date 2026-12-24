@@ -521,16 +521,38 @@ struct CappedTracker {
     live: usize,
     peak: usize,
     cap: usize,
+    fail_on: Option<(usize, usize)>,
+    fired: bool,
+    reserves: Vec<(usize, usize)>,
 }
 
 impl CappedTracker {
     fn new(cap: usize) -> Self {
-        Self { live: 0, peak: 0, cap }
+        Self { live: 0, peak: 0, cap, fail_on: None, fired: false, reserves: Vec::new() }
+    }
+
+    fn fail_once_at(cap: usize, live_before: usize, req_bytes: usize) -> Self {
+        Self {
+            live: 0,
+            peak: 0,
+            cap,
+            fail_on: Some((live_before, req_bytes)),
+            fired: false,
+            reserves: Vec::new(),
+        }
     }
 }
 
 impl HostBudgetTracker for CappedTracker {
     fn reserve_transient(&mut self, bytes: usize) -> Result<()> {
+        self.reserves.push((self.live, bytes));
+        if !self.fired && self.fail_on == Some((self.live, bytes)) {
+            self.fired = true;
+            return Err(Error::InvalidArgument(format!(
+                "injected refusal at live={}, req={bytes}",
+                self.live
+            )));
+        }
         let next = self.live.saturating_add(bytes);
         if next >= self.cap {
             return Err(Error::InvalidArgument(format!(
@@ -631,15 +653,24 @@ fn phase2_s_weights_and_lam_pos_budget_charge_error_release_and_0ulp_parity() {
     assert!(tr_ok.peak <= want_preflight_p2, "runtime peak {} > preflight {want_preflight_p2}", tr_ok.peak);
     assert_eq!(tr_ok.live, v_cols.len() * in_dim * 8);
 
-    // 2. Cap failure AT s_weights reservation releases strictly to live == 0.
-    let mut tr_at_sw = CappedTracker::new(mu_b + r_b + s_weights_b);
+    // 2. Single-shot refusal AT exact s_weights reservation (after Phase 1 completes)
+    //    propagates InvalidArgument and releases mu_b + r_mat cleanly to live == 0.
+    let mut tr_at_sw = CappedTracker::fail_once_at(MAX_DISCOVER_ACCUM_BYTES, mu_b + r_b, s_weights_b);
     let err_sw = solve_gram_contrastive_t0(&batch, &lin_cpu, out_dim, rank, true, Device::Cpu, &mut tr_at_sw);
+    assert!(
+        tr_at_sw.fired,
+        "must inject refusal at exact s_weights reservation (live == mu_b + r_b, req == n * 8)"
+    );
     assert!(matches!(err_sw, Err(Error::InvalidArgument(_))));
     assert_eq!(tr_at_sw.live, 0, "transient bytes must return to 0 when s_weights reserve fails");
 
     // 3. Cap failure INSIDE Phase 2 while s_weights is live releases s_weights + mu_b + r_mat to 0.
     let mut tr_in_p2 = CappedTracker::new(exact_runtime_p2_peak);
     let err_p2 = solve_gram_contrastive_t0(&batch, &lin_cpu, out_dim, rank, true, Device::Cpu, &mut tr_in_p2);
+    assert!(
+        tr_in_p2.reserves.contains(&(mu_b + r_b, s_weights_b)),
+        "Phase 2 cap test must reach s_weights reservation before tripping Phase 2 peak"
+    );
     assert!(matches!(err_p2, Err(Error::InvalidArgument(_))));
     assert_eq!(tr_in_p2.live, 0, "transient bytes must return to 0 when Phase 2 fails with s_weights live");
 
@@ -656,7 +687,11 @@ fn phase2_s_weights_and_lam_pos_budget_charge_error_release_and_0ulp_parity() {
     assert_eq!(tr_eq.peak, exact_runtime_p2_peak);
     assert_eq!(tr_eq.live, 0, "p == 0 early return must release s_weights, mu_b, and r_mat to 0");
 
-    // 5. Pass-1 (!is_final_visit, p > rank) tracks lam_pos (p * 8) alongside e_pos and stays <= preflight.
+    // 5. Pass-1 (!is_final_visit, p > rank) locks exact runtime lam_pos (p * 8) reservation
+    //    alongside a_pos + e_pos, exact live bytes at Phase 3 C_full boundary, and carry-only exit.
+    const EXPECTED_P: usize = 24;
+    assert!(EXPECTED_P > rank);
+    let want_pos_bytes = EXPECTED_P * n * 8 + EXPECTED_P * in_dim * 8 + EXPECTED_P * 8;
     let mut tr_p1 = CappedTracker::new(MAX_DISCOVER_ACCUM_BYTES);
     let GramSolveOutcome::Carry { carry_cols: c_cols } =
         solve_gram_contrastive_t0(&batch, &lin_cpu, out_dim, rank, false, Device::Cpu, &mut tr_p1).unwrap()
@@ -664,6 +699,22 @@ fn phase2_s_weights_and_lam_pos_budget_charge_error_release_and_0ulp_parity() {
         panic!("expected Carry outcome");
     };
     assert_eq!(c_cols.len(), rank);
+    let Some(pos_idx) = tr_p1
+        .reserves
+        .iter()
+        .position(|&(live, _)| live == mu_b + r_b + s_weights_b + eigh_b)
+    else {
+        panic!("Pass-1 must emit positive-mode reservation after Jacobi eigh");
+    };
+    assert_eq!(
+        tr_p1.reserves[pos_idx].1, want_pos_bytes,
+        "Pass-1 positive-mode reservation must equal p*n*8 + p*m*8 + p*8 (incl. lam_pos)"
+    );
+    assert_eq!(
+        tr_p1.reserves[pos_idx + 1],
+        (mu_b + r_b + want_pos_bytes, EXPECTED_P * out_dim * 4),
+        "Phase 3 C_full boundary reservation must see exact live = mu_b + r_b + a_pos + e_pos + lam_pos"
+    );
     assert!(tr_p1.peak <= want_preflight_p2, "Pass-1 peak {} > preflight {want_preflight_p2}", tr_p1.peak);
     assert_eq!(tr_p1.live, c_cols.len() * in_dim * 8);
 
