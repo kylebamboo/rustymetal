@@ -285,6 +285,7 @@ fn column_sparse_principal_submatrix_and_woodbury_0ulp_proof() {
     // 4. Apply column-sparse `AddLowRank`: verify j ∉ C stays 0-ULP bit-identical,
     //    `weights_edited_pct == rows * |C| * 100 / total`, and `undo_slice_bytes == 0`.
     let before = dense_down_bits(&model, 0);
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
     let mut sess = WeightEditSession::new(&model).unwrap();
     sess.snapshot();
     let op = EditOp::AddLowRank {
@@ -329,6 +330,7 @@ fn single_rdt_add_low_rank_edits_v3_replay_and_lifo_rollback() {
     write_moe_bf16(&model_dir, 2, 16, 12, 4, 2, 0x3333_4444_5555_6666);
 
     let mut m1 = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m1).unwrap();
     let orig_bits = moe_down_bits(&m1, 0);
 
     // Full-width opt-in `cols: None` (`--dense-nullspace`) on MoE expert 1 using RawSliceBits.
@@ -347,6 +349,7 @@ fn single_rdt_add_low_rank_edits_v3_replay_and_lifo_rollback() {
 
     // 1. Test 8 GiB undo cap refusal (via test hook cap = 16 bytes).
     let mut sess_cap = WeightEditSession::new(&m1).unwrap();
+    sess_cap.set_allow_routed_experts(true);
     sess_cap.set_undo_slice_cap_for_test(16);
     sess_cap.snapshot();
     let cap_err = crate::err_msg(sess_cap.apply(&mut m1, &op_exp).unwrap_err());
@@ -360,6 +363,7 @@ fn single_rdt_add_low_rank_edits_v3_replay_and_lifo_rollback() {
 
     // 3. Apply mixed saved_cols + RawSliceBits + committed_keys inside snapshot, rollback 0-ULP!
     let mut sess = WeightEditSession::new(&m1).unwrap();
+    sess.set_allow_routed_experts(true);
     let key = TargetKey::MoeDown(0, 1);
     sess.snapshot();
     sess.apply(
@@ -391,7 +395,8 @@ fn single_rdt_add_low_rank_edits_v3_replay_and_lifo_rollback() {
     assert!(edits_v3.contains("\"schema_version\":3"), "expected v3: {edits_v3}");
 
     let mut m2 = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
-    let _ = replay_edits_json(&mut m2, Some(&model_dir), &edits_v3).unwrap();
+    assert!(matches!(replay_edits_json(&mut m2, Some(&model_dir), &edits_v3), Err(rustymetal::Error::Unsupported(_))));
+    let _ = WeightEditSession::replay_edits_json_with_routed_experts(&mut m2, Some(&model_dir), &edits_v3, true).unwrap();
     assert_eq!(moe_down_bits(&m1, 0), moe_down_bits(&m2, 0), "edits.json v3 replay 0-ULP");
 
     // 5. Verify schema_version 2 refuses add_low_rank / add_expert_low_rank verbatim.
@@ -422,6 +427,7 @@ fn multi_round_k1_session_persistence_and_pinned_errors() {
 
     // Contiguous in-process 2-round session.
     let mut m_cont = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_cont).unwrap();
     let mut s_cont = WeightEditSession::new(&m_cont).unwrap();
     let c0_1 = prepare_and_factor_c0_t0(&gram, Some(&cols_c), s_cont.committed_keys(key), &hp, 1).unwrap();
     let f1 = solve_regime2_woodbury_t0(&c0_1, None, &k_round1, &v_delta1, Some(&cols_c), d_model, d_ff, 1, 1).unwrap();
@@ -442,6 +448,7 @@ fn multi_round_k1_session_persistence_and_pinned_errors() {
 
     // Split across save_state -> load_state!
     let mut m_r1 = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_r1).unwrap();
     let mut s_r1 = WeightEditSession::new(&m_r1).unwrap();
     s_r1.apply(&mut m_r1, &op1).unwrap();
     s_r1.push_committed_keys(key, vec![k_round1.clone()]).unwrap();
@@ -532,6 +539,7 @@ fn write_slice_mid_chunk_error_restores_weights_and_preserves_rollback_on_restor
     let model_dir = work.join("moe");
     write_moe_bf16(&model_dir, 1, 16, 12, 2, 1, 0x7171_8282);
     let mut model = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
     let orig_bits = moe_down_bits(&model, 0);
 
     let (rows, cols, rank) = (16usize, 12usize, 2usize);
@@ -550,6 +558,7 @@ fn write_slice_mid_chunk_error_restores_weights_and_preserves_rollback_on_restor
     // Case A: chunk 0 (64 elems) commits, chunk 1 fails, immediate restore succeeds ->
     // weights bit-exact original, zero ops logged, staged undo cleaned up.
     let mut sess = WeightEditSession::new(&model).unwrap();
+    sess.set_allow_routed_experts(true);
     sess.snapshot();
     set_write_slice_test_hook_for_test(Some(64), Some(1), false);
     let err_a = sess.apply(&mut model, &op).unwrap_err();

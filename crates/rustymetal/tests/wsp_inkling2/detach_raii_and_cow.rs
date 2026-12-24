@@ -443,3 +443,118 @@ fn cow_gguf_export_fault_matrix() {
         "expected #5, got {err5:?}"
     );
 }
+
+#[test]
+fn non_inkling2_mapped_refusal_detach_0ulp_and_zero_leak_post_drop() {
+    let _exclusive = super::GLOBAL_COUNTERS_LOCK.write().unwrap();
+    let dir = TmpPath::dir("wsp-non-ink2-mapped", "work");
+    let (d, f, v, h, hkv) = (16usize, 12usize, 32usize, 2usize, 1usize);
+    let hd = d / h;
+    std::fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":2,"num_attention_heads":{h},
+            "num_key_value_heads":{hkv},"head_dim":{hd},"intermediate_size":{f},"vocab_size":{v},
+            "rms_norm_eps":1e-06,"rope_theta":1000000.0,"tie_word_embeddings":true}}"#
+        ),
+    )
+    .unwrap();
+    let mut arrs: Vec<(String, Array)> = Vec::new();
+    let mut add = |name: &str, shape: &[usize], val: f32| {
+        let n: usize = shape.iter().product();
+        arrs.push((
+            name.to_string(),
+            Array::from_slice(&vec![val; n], shape, Device::Cpu).unwrap().astype(rustymetal::Dtype::BF16),
+        ));
+    };
+    add("model.embed_tokens.weight", &[v, d], 0.1);
+    for l in 0..2 {
+        let lp = format!("model.layers.{l}");
+        add(&format!("{lp}.self_attn.q_proj.weight"), &[h * hd, d], 0.1);
+        add(&format!("{lp}.self_attn.k_proj.weight"), &[hkv * hd, d], 0.1);
+        add(&format!("{lp}.self_attn.v_proj.weight"), &[hkv * hd, d], 0.1);
+        add(&format!("{lp}.self_attn.o_proj.weight"), &[d, h * hd], 0.25);
+        add(&format!("{lp}.self_attn.q_norm.weight"), &[hd], 1.0);
+        add(&format!("{lp}.self_attn.k_norm.weight"), &[hd], 1.0);
+        add(&format!("{lp}.mlp.gate_proj.weight"), &[f, d], 0.1);
+        add(&format!("{lp}.mlp.up_proj.weight"), &[f, d], 0.1);
+        add(&format!("{lp}.mlp.down_proj.weight"), &[d, f], 0.5);
+        add(&format!("{lp}.input_layernorm.weight"), &[d], 1.0);
+        add(&format!("{lp}.post_attention_layernorm.weight"), &[d], 1.0);
+    }
+    add("model.norm.weight", &[d], 1.0);
+    let refs: Vec<(&str, &Array)> = arrs.iter().map(|(n, a)| (n.as_str(), a)).collect();
+    rustymetal::safetensors::save(dir.join("model.safetensors"), &refs, &[("format", "pt")]).unwrap();
+    drop(arrs);
+
+    rustymetal::alloc::clear_cache();
+    let base_live = rustymetal::alloc::live_bytes();
+    let base_mapped = rustymetal::alloc::mapped_bytes();
+
+    {
+        let mut model = rustymetal::nn::LlamaModel::load(&dir, Device::Cpu).unwrap();
+        assert!(model.inkling2.is_none());
+        let get_down = |m: &rustymetal::nn::LlamaModel| -> (bool, Vec<u32>) {
+            let rustymetal::nn::FeedForward::Dense(mlp) = &m.layers[0].mlp else { panic!() };
+            let Linear::Dense { w, .. } = &mlp.down else { panic!() };
+            (w.is_mapped_weight(), w.to_bits().unwrap())
+        };
+        let (mapped0, orig_bits) = get_down(&model);
+        assert!(mapped0, "non-Inkling2 safetensors target must start file-mapped");
+
+        let mapped_before = rustymetal::alloc::mapped_bytes();
+        let owned_before = rustymetal::alloc::owned_bytes();
+        let mut pre = WeightEditSession::new(&model).unwrap();
+        let err = pre
+            .apply(
+                &mut model,
+                &EditOp::ScaleColumns {
+                    layer: 0,
+                    target: ColumnTarget::DenseMlp,
+                    cols: vec![0],
+                    scale: 0.5,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported(ref s) if s == "WSP in-place edit refused: weight Storage is file-mapped (call detach_mapped_float_wsp_targets before WeightEditSession::new)"),
+            "expected verbatim mapped refusal, got {err:?}"
+        );
+        drop(pre);
+
+        let detached = detach_mapped_float_wsp_targets(&mut model).unwrap();
+        assert!(detached > 0);
+        let (mapped1, after_bits) = get_down(&model);
+        assert!(!mapped1, "detached target must not be mapped");
+        assert_eq!(after_bits, orig_bits, "detach must be 0-ULP");
+        assert_eq!(
+            rustymetal::alloc::mapped_bytes(),
+            mapped_before,
+            "mapped_bytes must stay invariant while non-target tensors remain mapped"
+        );
+        assert!(
+            rustymetal::alloc::owned_bytes() > owned_before,
+            "detached targets must move into owned storage"
+        );
+
+        let mut sess = WeightEditSession::new(&model).unwrap();
+        sess.snapshot();
+        sess.apply(
+            &mut model,
+            &EditOp::ScaleColumns {
+                layer: 0,
+                target: ColumnTarget::DenseMlp,
+                cols: vec![0, 1],
+                scale: 0.5,
+            },
+        )
+        .unwrap();
+        assert_ne!(get_down(&model).1, orig_bits);
+        sess.rollback(&mut model).unwrap();
+        assert_eq!(get_down(&model).1, orig_bits, "rollback must be 0-ULP");
+    }
+
+    rustymetal::alloc::clear_cache();
+    assert_eq!(rustymetal::alloc::live_bytes(), base_live, "live_bytes must return to baseline");
+    assert_eq!(rustymetal::alloc::mapped_bytes(), base_mapped, "mapped_bytes must return to baseline");
+}

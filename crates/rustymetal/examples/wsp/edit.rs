@@ -68,6 +68,24 @@ pub fn run(args: &EditArgs) -> Result<()> {
         resolve_target_and_top_cols(&model, args.target, args.top_cols)?;
     let target_layer = resolve_target_layer(&model, args.layer, eff_target)?;
     let _ = scoped_detach_for_target(&mut model, target_layer, eff_target)?;
+    if !args.kv_axiom_records.is_empty() {
+        let mut kv_layers: Vec<usize> = args
+            .kv_axiom_records
+            .iter()
+            .map(|r| r.layer)
+            .filter(|&l| l < num_layers)
+            .collect();
+        kv_layers.sort_unstable();
+        kv_layers.dedup();
+        if !kv_layers.is_empty() {
+            let _ = rustymetal::wsp::detach_mapped_float_wsp_targets_for(
+                &mut model,
+                Some(&kv_layers),
+                false,
+                true,
+            )?;
+        }
+    }
 
     let v_eff = effective_vocab_size(&model);
     validate_token_vocab(&args.contrastive_records, v_eff)?;
@@ -130,16 +148,26 @@ pub fn run(args: &EditArgs) -> Result<()> {
         &mut budget,
     )?;
 
+    let allow_routed = eff_target == TargetKind::Moe
+        || args.kv_axiom_records.iter().any(|r| r.expert.is_some());
     let mut session = if let Some(patch_path) = args.wsp_patch.as_deref() {
-        let _ = rustymetal::wsp::apply_wsp_patch_file(&mut model, &args.model, patch_path)?;
+        let _ = rustymetal::wsp::patch::apply_wsp_patch_file_with_routed_experts(
+            &mut model,
+            &args.model,
+            patch_path,
+            allow_routed,
+        )?;
         WeightEditSession::new(&model)?
     } else if let Some(sp) = args.session_state.as_deref()
         && sp.exists()
     {
-        WeightEditSession::load_state(&mut model, sp)?
+        WeightEditSession::load_state_with_routed_experts(&mut model, sp, allow_routed)?
     } else {
         WeightEditSession::new(&model)?
     };
+    if allow_routed {
+        session.set_allow_routed_experts(true);
+    }
 
     let mut protected_seeded = 0usize;
     let mut protect_records_used = 0usize;

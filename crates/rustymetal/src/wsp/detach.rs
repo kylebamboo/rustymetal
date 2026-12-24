@@ -6,6 +6,33 @@ use crate::{Array, Error, Result};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// Infer MoE tensor layout (`FusedV5` vs `PerExpert`) from `model.w0_identity` (or `source_dir`
+/// headers when `w0_identity` is absent) instead of `is_mapped_weight()`, so detached fused 3-D
+/// weights are never misclassified as `PerExpert`.
+pub(crate) fn infer_session_moe_layout(model: &LlamaModel) -> super::report::MoeTensorLayout {
+    if model.inkling2.is_some() || model.gemma4.is_some() {
+        return super::report::MoeTensorLayout::FusedV5;
+    }
+    if let Some(id) = model.w0_identity() {
+        return if id.moe_layout == "per_expert" {
+            super::report::MoeTensorLayout::PerExpert
+        } else {
+            super::report::MoeTensorLayout::FusedV5
+        };
+    }
+    if let Some(dir) = model.source_dir.as_deref()
+        && let Ok(names) = crate::finetune::export::read_patched_source_tensor_names(dir)
+        && names.iter().any(|n| {
+            n.contains(".experts.")
+                && (n.ends_with(".down_proj.weight") || n.ends_with(".w2.weight"))
+                && !n.ends_with(".experts.down_proj.weight")
+        })
+    {
+        return super::report::MoeTensorLayout::PerExpert;
+    }
+    super::report::MoeTensorLayout::FusedV5
+}
+
 /// Returns `true` iff `model` has at least one dense float (`F32`/`F16`/`BF16`) MoE down-projection
 /// target (`Experts::Dense`), inspected strictly per layer.
 pub fn has_any_float_moe_target(model: &LlamaModel) -> bool {

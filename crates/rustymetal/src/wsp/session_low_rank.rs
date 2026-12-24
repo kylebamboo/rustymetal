@@ -52,13 +52,29 @@ pub(super) fn patch_saved_cols_into_slice(
 impl WeightEditSession {
     /// Enable or disable fail-closed `--targets routed-experts` mode (forbids `AttnOut`,
     /// `DenseMlp`, `SharedExpert`, `ScaleAttentionHead`; permits only `MoeDown` / `Gemma4MoeDown`
-    /// and `DampPleRows`).
+    /// and `DampPleRows`, and implies `allow_routed_experts = true` while enabled).
     pub fn set_routed_experts_only(&mut self, enabled: bool) {
         self.routed_experts_only = enabled;
     }
 
     pub fn routed_experts_only(&self) -> bool {
         self.routed_experts_only
+    }
+
+    /// Explicitly opt in or out of editing routed MoE expert weights (`MoeDown` / `Gemma4MoeDown`).
+    /// Disabled by default (`false`) under the safe-target policy; `set_routed_experts_only(true)`
+    /// implies `allow_routed_experts() == true`.
+    pub fn set_allow_routed_experts(&mut self, enabled: bool) {
+        self.allow_routed_experts = enabled;
+    }
+
+    pub fn allow_routed_experts(&self) -> bool {
+        self.allow_routed_experts || self.routed_experts_only
+    }
+
+    /// MoE tensor layout inferred from `w0_identity` / checkpoint headers at session creation.
+    pub fn moe_layout(&self) -> super::super::report::MoeTensorLayout {
+        self.moe_layout
     }
 
     /// Current total uncommitted `RawSliceBits` undo bytes across all open snapshot frames.
@@ -121,6 +137,7 @@ impl WeightEditSession {
     }
 
     pub(super) fn check_routed_experts_allowed(&self, op: &EditOp) -> Result<()> {
+        super::super::ops::check_safe_edit_op(op, self.allow_routed_experts())?;
         if !self.routed_experts_only {
             return Ok(());
         }

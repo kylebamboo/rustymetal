@@ -115,18 +115,15 @@ pub fn load_wsp_model(
     Ok((model, tok))
 }
 
-/// Detach ONLY the targeted Inkling 2 float tensor (`o_proj` or `moe.down`) on `target_layer`,
-/// keeping untouched layers and targets zero-copy file-mapped.
+/// Detach ONLY the targeted float WSP tensor (`o_proj`, `mlp.down`, `moe.down`, or
+/// `down_exps_scale`) on `target_layer`, keeping untouched layers and targets zero-copy mapped.
 pub fn scoped_detach_for_target(
     model: &mut LlamaModel,
     target_layer: usize,
     eff_target: TargetKind,
 ) -> Result<usize> {
-    if model.inkling2.is_none() {
-        return Ok(0);
-    }
     let attn = eff_target == TargetKind::Attention;
-    let moe = eff_target == TargetKind::Moe;
+    let moe = matches!(eff_target, TargetKind::Moe | TargetKind::Dense);
     detach_mapped_float_wsp_targets_for(model, Some(&[target_layer]), attn, moe)
 }
 

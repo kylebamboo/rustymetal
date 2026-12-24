@@ -112,9 +112,7 @@ pub fn apply_wsp_patch_file_with_scale(
     }
     if is_safetensors_ext(patch_path) {
         let bundle = parse_edit_bundle_safetensors(patch_path)?;
-        if model.inkling2.is_some() {
-            detach_mapped_float_wsp_targets(model)?;
-        }
+        detach_mapped_float_wsp_targets(model)?;
         let prev_mutated = model.wsp_mutated;
         let prev_digest = model.wsp_patch_digest;
         let mut session = WeightEditSession::new(model)?;
@@ -158,11 +156,40 @@ pub fn apply_wsp_patch_file_with_scale(
     apply_wsp_patch_str(model, Some(model_path), &text)
 }
 
-/// Like [`apply_wsp_patch_file`], operating on an in-memory JSON string.
+/// Like [`apply_wsp_patch_file`], with explicit opt-in for routed MoE expert targets
+/// (`MoeDown` / `Gemma4MoeDown`) when replaying JSON `edits.json` / `session.json` patches.
+pub fn apply_wsp_patch_file_with_routed_experts(
+    model: &mut LlamaModel,
+    model_path: &Path,
+    patch_path: &Path,
+    allow_routed_experts: bool,
+) -> Result<WspPatchReport> {
+    if is_safetensors_ext(patch_path) {
+        return apply_wsp_patch_file(model, model_path, patch_path);
+    }
+    check_wsp_patch_model_path(model_path)?;
+    if model.inkling2.is_none() && model.config.quantization.is_some() {
+        return Err(Error::Unsupported(WSP_PATCH_UNSUPPORTED_MODEL_ERR.into()));
+    }
+    let text = read_bounded_utf8(patch_path, MAX_WSP_JSON_BYTES)?;
+    apply_wsp_patch_str_with_routed_experts(model, Some(model_path), &text, allow_routed_experts)
+}
+
+/// Like [`apply_wsp_patch_file`], operating on an in-memory JSON string (`allow_routed_experts = false`).
 pub fn apply_wsp_patch_str(
     model: &mut LlamaModel,
     src_dir: Option<&Path>,
     text: &str,
+) -> Result<WspPatchReport> {
+    apply_wsp_patch_str_with_routed_experts(model, src_dir, text, false)
+}
+
+/// Like [`apply_wsp_patch_str`], with explicit opt-in for routed MoE expert targets.
+pub fn apply_wsp_patch_str_with_routed_experts(
+    model: &mut LlamaModel,
+    src_dir: Option<&Path>,
+    text: &str,
+    allow_routed_experts: bool,
 ) -> Result<WspPatchReport> {
     let root = json::parse(text)?;
     let (parsed_ops, collinearity_floor, from_session_state): (
@@ -179,7 +206,13 @@ pub fn apply_wsp_patch_str(
 
     let prev_mutated = model.wsp_mutated;
     let prev_digest = model.wsp_patch_digest;
-    let session = match replay_parsed_ops(model, src_dir, &parsed_ops, collinearity_floor) {
+    let session = match replay_parsed_ops(
+        model,
+        src_dir,
+        &parsed_ops,
+        collinearity_floor,
+        allow_routed_experts,
+    ) {
         Ok(s) => s,
         Err(e) => {
             // Preserve dirty/poisoned state if rollback failed inside `replay_parsed_ops`;

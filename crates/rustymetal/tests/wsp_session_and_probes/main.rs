@@ -383,6 +383,7 @@ fn test_4_scale_expert_scalar_lifo_bit_exact_and_uniform_guard() {
     };
     write_gemma4_gguf(&path, &sp);
     let mut model = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
     let mut session = WeightEditSession::new(&model).unwrap();
 
     let read_scale_bits = |m: &LlamaModel| -> Vec<u32> {
@@ -468,6 +469,28 @@ fn storage_kind_mapped_gpu_cpu_zero_ulp_coherence_unchanged_disk_and_rollback() 
             w.to_bits().unwrap()
         };
         let down_bits_before = read_down(&mg);
+
+        // Universal mapped-storage refusal before `detach_mapped_float_wsp_targets`.
+        {
+            let mut pre = WeightEditSession::new(&mg).unwrap();
+            let err = pre
+                .apply(
+                    &mut mg,
+                    &EditOp::ScaleColumns {
+                        layer: 1,
+                        target: ColumnTarget::DenseMlp,
+                        cols: vec![0],
+                        scale: 0.5,
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Unsupported(ref s) if s == "WSP in-place edit refused: weight Storage is file-mapped (call detach_mapped_float_wsp_targets before WeightEditSession::new)"),
+                "{dt:?}: expected universal mapped refusal, got {err:?}"
+            );
+        }
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut mg).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut mc).unwrap();
 
         let mut sg = WeightEditSession::new(&mg).unwrap();
         let mut sc = WeightEditSession::new(&mc).unwrap();

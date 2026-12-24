@@ -136,6 +136,7 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
     };
     assert_eq!((orig_down_bits[0], orig_down_bits[1], orig_down_bits[2]), (0x8000, 0x7fc5, 0x0001));
 
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
     let mut session = WeightEditSession::new(&model).unwrap();
     session.snapshot();
     session
@@ -180,7 +181,9 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
     let clean_src = work.join("g4_clean");
     write_two_shard_fixture(&clean_src);
     let mut m_live = LlamaModel::load(&clean_src, Device::Gpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_live).unwrap();
     let mut s_live = WeightEditSession::new(&m_live).unwrap();
+    s_live.set_allow_routed_experts(true);
 
     // Include `-0.0` and subnormals inside `dir_f32` to verify `u32` bit encoding beats JSON float drift.
     let mut dir: Vec<f32> = (0..g4st::D).map(|i| 0.1 * ((i as f32) - 8.0)).collect();
@@ -260,21 +263,24 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
     let edits_path = work.join("edits_v2.json");
     std::fs::write(&edits_path, &edits_str).unwrap();
 
+    // Default `wsp apply-edits` / `replay_edits_json` enforces safe-target policy (refuses Gemma4MoeDown).
     let replay_out = work.join("g4_replayed");
-    let cli_out = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
+    let cli_refused = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
         .args(["wsp", "apply-edits", "--model", clean_src.to_str().unwrap(), "--edits", edits_path.to_str().unwrap(), "--out", replay_out.to_str().unwrap(), "--low-mem"])
         .output()
         .unwrap();
-    assert!(
-        cli_out.status.success(),
-        "wsp apply-edits failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&cli_out.stdout),
-        String::from_utf8_lossy(&cli_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&cli_out.stdout).trim(),
-        replay_out.display().to_string()
-    );
+    assert!(!cli_refused.status.success(), "default apply-edits must refuse routed experts");
+    assert!(String::from_utf8_lossy(&cli_refused.stderr).contains("frozen by default safe-target policy"));
+
+    // Explicit opt-in replay reproduces all 7 ops (incl. Gemma4MoeDown) at 0-ULP GPU/CPU & shards.
+    let mut m_rep = LlamaModel::load(&clean_src, Device::Cpu).unwrap();
+    let s_rep = WeightEditSession::replay_edits_json_with_routed_experts(&mut m_rep, Some(&clean_src), &edits_str, true).unwrap();
+    let rep_patches = collect_patched_tensors(&m_rep, &clean_src, &s_rep).unwrap();
+    let rep_dh = rustymetal::sha256::format_hex(&s_rep.ops_digest());
+    rustymetal::finetune::save_patched_safetensors_with_metadata(
+        &clean_src, &replay_out, &rep_patches, &rustymetal::finetune::PatchOpts::default(),
+        &[(rustymetal::wsp::WSP_EXPORT_METADATA_KEY, rep_dh.as_str())],
+    ).unwrap();
 
     let m_reloaded_gpu = LlamaModel::load(&replay_out, Device::Gpu).unwrap();
     let m_reloaded_cpu = LlamaModel::load(&replay_out, Device::Cpu).unwrap();
@@ -420,7 +426,9 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
     safetensors::save(moe_src.join("model.safetensors"), &moe_refs, &[("format", "pt")]).unwrap();
 
     let mut m_moe = LlamaModel::load(&moe_src, Device::Gpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_moe).unwrap();
     let mut s_moe = WeightEditSession::new(&m_moe).unwrap();
+    s_moe.set_allow_routed_experts(true);
     let moe_dir_v: Vec<f32> = (0..md).map(|i| 0.1 * (i as f32 + 1.0)).collect();
     s_moe
         .apply(
@@ -436,25 +444,13 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
             },
         )
         .unwrap();
-    let moe_edits_path = work.join("moe_edits.json");
-    std::fs::write(&moe_edits_path, s_moe.edits_json()).unwrap();
+    let moe_edits_str = s_moe.edits_json();
     let moe_out = work.join("moe_2d_out");
-    let moe_cli = Command::new(env!("CARGO_BIN_EXE_rustymetal"))
-        .args([
-            "wsp",
-            "apply-edits",
-            "--model",
-            moe_src.to_str().unwrap(),
-            "--edits",
-            moe_edits_path.to_str().unwrap(),
-            "--out",
-            moe_out.to_str().unwrap(),
-            "--copy-shards",
-            "--cpu",
-        ])
-        .output()
-        .unwrap();
-    assert!(moe_cli.status.success(), "stderr: {}", String::from_utf8_lossy(&moe_cli.stderr));
+    let mut m_moe_rep = LlamaModel::load(&moe_src, Device::Cpu).unwrap();
+    assert!(matches!(replay_edits_json(&mut m_moe_rep, Some(&moe_src), &moe_edits_str), Err(Error::Unsupported(_))));
+    let s_moe_rep = WeightEditSession::replay_edits_json_with_routed_experts(&mut m_moe_rep, Some(&moe_src), &moe_edits_str, true).unwrap();
+    let moe_patches = collect_patched_tensors(&m_moe_rep, &moe_src, &s_moe_rep).unwrap();
+    rustymetal::finetune::save_patched_safetensors(&moe_src, &moe_out, &moe_patches, &rustymetal::finetune::PatchOpts { copy_shards: true }).unwrap();
     let m_moe_rel = LlamaModel::load(&moe_out, Device::Gpu).unwrap();
     let m_toks = [1u32, 5, 9, 12];
     assert_eq!(
@@ -499,6 +495,8 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
 
     let mut m_v5_live = LlamaModel::load(&v5_src, Device::Cpu).unwrap();
     let mut s_v5_live = WeightEditSession::new(&m_v5_live).unwrap();
+    assert_eq!(s_v5_live.moe_layout(), MoeTensorLayout::FusedV5);
+    s_v5_live.set_allow_routed_experts(true);
     s_v5_live
         .apply(
             &mut m_v5_live,
@@ -514,7 +512,7 @@ fn edits_json_v2_golden_0_ulp_replay_all_ops_eager_bf16_scale_and_special_rollba
     let v5_edits_json = s_v5_live.edits_json();
 
     let mut m_v5_rep = LlamaModel::load(&v5_src, Device::Cpu).unwrap();
-    let s_v5_rep = replay_edits_json(&mut m_v5_rep, Some(&v5_src), &v5_edits_json).unwrap();
+    let s_v5_rep = WeightEditSession::replay_edits_json_with_routed_experts(&mut m_v5_rep, Some(&v5_src), &v5_edits_json, true).unwrap();
     let v5_patches = collect_patched_tensors(&m_v5_rep, &v5_src, &s_v5_rep).unwrap();
     let v5_out = work.join("moe_v5_out");
     rustymetal::finetune::save_patched_safetensors(
@@ -581,6 +579,7 @@ fn gemma4_scalar_export_narrows_bf16_and_f16_gpu_cpu_no_mmap_0_ulp() {
         // Apply BOTH ScaleExpertScalar (Case B-scalar `0x3f70_0000`) and ScaleExpertScalarsBatch
         // (including exact IEEE-754 RNE tie-to-even and tie-from-odd multipliers + duplicate expert).
         let mut m_author = LlamaModel::load(&src_dir, Device::Gpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_author).unwrap();
         let mut s_author = WeightEditSession::new(&m_author).unwrap();
         let op_single =
             EditOp::ScaleExpertScalar { layer: 0, expert: 2, scale: f32::from_bits(0x3f70_0000) };
@@ -686,6 +685,7 @@ fn gemma4_scalar_export_f32_passthrough_and_unsupported_dtype_fails_closed() {
     let f32_src = work.join("f32_src");
     g4st::write_single(&f32_src, &g4st::config_json(), &g4st::tensors());
     let mut m_f32 = LlamaModel::load(&f32_src, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_f32).unwrap();
     let mut s_f32 = WeightEditSession::new(&m_f32).unwrap();
     s_f32
         .apply(&mut m_f32, &EditOp::ScaleExpertScalar { layer: 0, expert: 0, scale: f32::from_bits(0x3f70_1234) })

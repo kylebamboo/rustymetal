@@ -222,12 +222,14 @@ fn moe_and_gemma4_dense_moe_snapshot_rollback_and_post_norm_pullback() {
     let dir = TmpPath::dir("wsp-edit", "std-moe");
     write_dense_moe_sized(&dir, Dtype::BF16, 4, 32, 24, 222);
     let mut moe_m = LlamaModel::load(&dir, Device::Gpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut moe_m).unwrap();
     let exp_bits_before = {
         let FeedForward::Moe(m) = &moe_m.layers[0].mlp else { panic!() };
         let Experts::Dense { w } = &m.down else { panic!() };
         w.to_bits().unwrap()
     };
     let mut ms = WeightEditSession::new(&moe_m).unwrap();
+    ms.set_allow_routed_experts(true);
     ms.snapshot();
     ms.apply(
         &mut moe_m,
@@ -299,7 +301,9 @@ fn moe_and_gemma4_dense_moe_snapshot_rollback_and_post_norm_pullback() {
     };
     write_gemma4_gguf(&p_moe, &sp);
     let mut g4 = Gguf::open(&p_moe, Device::Gpu).unwrap().load_model().unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut g4).unwrap();
     let mut gs = WeightEditSession::new(&g4).unwrap();
+    gs.set_allow_routed_experts(true);
 
     // Uniform positive scaling across all columns on post-normed Gemma 4 dense matrix is refused.
     assert!(matches!(
@@ -401,6 +405,7 @@ fn moe_and_gemma4_dense_moe_snapshot_rollback_and_post_norm_pullback() {
     };
     write_gemma4_gguf(&p_dense, &sp_dense);
     let mut g4d = Gguf::open(&p_dense, Device::Gpu).unwrap().load_model().unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut g4d).unwrap();
     let mut gds = WeightEditSession::new(&g4d).unwrap();
     let d_res2: Vec<f32> = (0..d).map(|i| if i % 3 == 0 { 1.0 } else { 0.5 }).collect();
     gds.snapshot();
@@ -428,12 +433,29 @@ fn exclusivity_fingerprint_and_architecture_refusals() {
     let dir = TmpPath::dir("wsp-edit", "refusals");
     write_dense_qwen3(&dir, Dtype::F32, 2, 333);
 
-    // 1. External `Weights` still alive -> `Storage` strong_count > internal_refs -> Unsupported.
+    // 1. Mapped storage refused universally; after detach, external zero-copy view of owned
+    //    `Storage` (`strong_count > internal_refs`) -> Unsupported ("shared externally").
     let text = std::fs::read(dir.join("config.json")).unwrap();
     let cfg = Config::from_json(&json::parse_bytes(&text).unwrap()).unwrap();
     let weights_alive = Weights::open_dir(&dir, Device::Gpu).unwrap();
     let mut model_shared = LlamaModel::from_weights(cfg, &weights_alive, Device::Gpu).unwrap();
     let mut sess_shared = WeightEditSession::new(&model_shared).unwrap();
+    let err_mapped = sess_shared
+        .apply(
+            &mut model_shared,
+            &EditOp::ScaleColumns { layer: 0, target: ColumnTarget::DenseMlp, cols: vec![0], scale: 0.5 },
+        )
+        .unwrap_err();
+    assert!(matches!(err_mapped, Error::Unsupported(ref s) if s.contains("file-mapped")), "got {err_mapped:?}");
+    drop(sess_shared);
+    drop(weights_alive);
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model_shared).unwrap();
+    let mut sess_shared = WeightEditSession::new(&model_shared).unwrap();
+    let leaked_storage_view = {
+        let FeedForward::Dense(mlp) = &model_shared.layers[0].mlp else { panic!() };
+        let Linear::Dense { w, .. } = &mlp.down else { panic!() };
+        w.try_slice(0, 0, 1).unwrap()
+    };
     let err = sess_shared
         .apply(
             &mut model_shared,
@@ -441,8 +463,8 @@ fn exclusivity_fingerprint_and_architecture_refusals() {
         )
         .unwrap_err();
     assert!(matches!(err, Error::Unsupported(ref s) if s.contains("shared externally")), "got {err:?}");
-    drop(weights_alive);
-    // Dropping `weights_alive` restores exclusivity!
+    drop(leaked_storage_view);
+    // Dropping `leaked_storage_view` restores exclusivity!
     sess_shared
         .apply(
             &mut model_shared,
@@ -567,7 +589,9 @@ fn moe_64_col_edit_owned_bytes_under_2mb_and_edits_json_dedup() {
     // 16 experts x [64, 128] BF16 -> 256 KiB total experts; 64 cols edited across 4 experts = 8 KiB staging.
     write_dense_moe_sized(&dir, Dtype::BF16, 16, 64, 128, 606);
     let mut model = LlamaModel::load(&dir, Device::Gpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
     let mut session = WeightEditSession::new(&model).unwrap();
+    session.set_allow_routed_experts(true);
 
     let before_owned = alloc::owned_bytes();
     session.snapshot();

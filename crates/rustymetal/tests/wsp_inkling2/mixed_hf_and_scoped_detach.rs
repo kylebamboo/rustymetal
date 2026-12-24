@@ -538,6 +538,8 @@ fn scoped_detach_on_bf16_gguf_and_replay_edits_json() {
         .unwrap_err();
     assert!(matches!(err_l0, Error::Unsupported(ref s) if s.contains("is file-mapped")));
 
+    // Opt in to routed experts so `check_exclusivity` (not safe-target policy) refuses mapped moe.down.
+    sess.set_allow_routed_experts(true);
     let err_moe = sess
         .apply(
             &mut model,

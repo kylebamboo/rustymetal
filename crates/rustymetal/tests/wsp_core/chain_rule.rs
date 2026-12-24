@@ -47,6 +47,7 @@ fn standard_dense_l1_hidden_states_and_directional_slope() {
     // is invariant to layer 1's MLP weights.
     let pre_before = model.pre_mlp_states_at(&toks, &[1]).unwrap()[0].to_bits().unwrap();
     let hid_before = model.hidden_states_at(&toks, &[1]).unwrap()[0].to_bits().unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
     let mut sess = WeightEditSession::new(&model).unwrap();
     sess.snapshot();
     sess.apply(&mut model, &EditOp::ScaleColumns { layer: 1, target: ColumnTarget::DenseMlp, cols: vec![0, 1, 2], scale: 3.0 }).unwrap();
@@ -117,7 +118,9 @@ fn standard_moe_directional_slope_and_l9_sigmoid_pre_input_refusal() {
     let exp = top.expert.unwrap();
 
     let eps = 1e-3_f32;
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
     let mut sess = WeightEditSession::new(&model).unwrap();
+    sess.set_allow_routed_experts(true);
     let base_diff = dot_f64(&d_unit, &contrast_dir_f64(&z_base, &neg, &pos, D));
     sess.snapshot();
     sess.apply(&mut model, &EditOp::ScaleExpertColumns { layer: 1, target: ExpertTarget::MoeDown, expert: exp, cols: vec![top.col], scale: 1.0 + eps }).unwrap();
@@ -179,6 +182,7 @@ fn gated_shared_expert_l5_attribution_and_slope_match() {
     let top = locate_down_proj_columns(&mg, 1, ColumnTarget::SharedExpert, &d_unit, Some(&mean_neg_g), Some(&mean_pos_g), 4).unwrap()[0];
 
     let eps = 1e-3_f32;
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut mg).unwrap();
     let mut sess = WeightEditSession::new(&mg).unwrap();
     let base_diff = dot_f64(&d_unit, &contrast_dir_f64(&z_base, &neg, &pos, D));
     sess.snapshot();
@@ -302,6 +306,7 @@ fn attention_output_gate_l6_and_gemma4_swa_key_offset_l3() {
 
     // FD directional-slope match on head 2.
     let eps = 1e-3_f32;
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut mg).unwrap();
     let mut sess = WeightEditSession::new(&mg).unwrap();
     let base_diff = dot_f64(&d_unit, &contrast_dir_f64(&z0, &neg, &pos, D));
     sess.snapshot();
@@ -390,6 +395,7 @@ fn gemma4_l4_layer_output_scale_and_l2_pullback_mgs() {
     let scored = locate_down_proj_columns(&g4, 0, ColumnTarget::DenseMlp, &d_res, Some(&mn), Some(&mp), 8).unwrap();
     assert!(!scored.is_empty(), "L4 negative layer_output_scale must locate positive columns");
 
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut g4).unwrap();
     let mut sess = WeightEditSession::new(&g4).unwrap();
     let eps = 1e-3_f32;
     let base_diff = dot_f64(&d_res, &contrast_dir_f64(&z0, &neg, &pos, D));
@@ -467,8 +473,12 @@ fn guards_and_rounding_l7_l8_l10_l11() {
     write_gemma4_gguf(&g4_k2_path, &mk_sp(2));
     let mut g4_k1 = Gguf::open(&g4_k1_path, Device::Gpu).unwrap().load_model().unwrap();
     let mut g4_k2 = Gguf::open(&g4_k2_path, Device::Gpu).unwrap().load_model().unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut g4_k1).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut g4_k2).unwrap();
     let mut s1 = WeightEditSession::new(&g4_k1).unwrap();
     let mut s2 = WeightEditSession::new(&g4_k2).unwrap();
+    s1.set_allow_routed_experts(true);
+    s2.set_allow_routed_experts(true);
 
     // L7: AddRank1 refused on Gemma 4 with exact pinned string.
     let r1_err = s2.apply(&mut g4_k2, &EditOp::AddRank1 {
@@ -506,6 +516,7 @@ fn guards_and_rounding_l7_l8_l10_l11() {
     let dense_dir = tmp.join("dense_bias");
     write_dense_model(&dense_dir, Dtype::BF16, 505);
     let mut dm = LlamaModel::load(&dense_dir, Device::Gpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut dm).unwrap();
     let mut ds = WeightEditSession::new(&dm).unwrap();
     if let FeedForward::Dense(mlp) = &mut dm.layers[0].mlp
         && let Linear::Dense { bias, .. } = &mut mlp.down
@@ -546,6 +557,7 @@ fn guards_and_rounding_l7_l8_l10_l11() {
         }
         g4st::write_single(&src_dir, &g4st::config_json(), &ts);
         let mut gm = LlamaModel::load(&src_dir, Device::Gpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut gm).unwrap();
         let mut gs = WeightEditSession::new(&gm).unwrap();
         gs.apply(&mut gm, &EditOp::ScaleExpertScalar { layer: 0, expert: 1, scale: 0.731_f32 }).unwrap();
         let in_mem_bits = gm.gemma4.as_ref().unwrap().layers[0].moe.as_ref().unwrap().down_exps_scale.as_ref().unwrap().to_bits().unwrap();

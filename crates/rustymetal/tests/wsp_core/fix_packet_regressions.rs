@@ -670,7 +670,9 @@ fn write_slice_post_submit_error_restores_active_chunk_0_and_later_chunk() {
         v_f64,
     };
 
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut model).unwrap();
     let mut sess = WeightEditSession::new(&model).unwrap();
+    sess.set_allow_routed_experts(true);
     for fail_chunk in [0usize, 1usize] {
         // Subcase 1: post-submit failure on `fail_chunk`, immediate restore succeeds.
         sess.snapshot();

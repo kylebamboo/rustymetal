@@ -95,6 +95,7 @@ fn t6_wsp_overlapping_sessions_epoch_and_lineage_isolation() {
     // Case 1: Two overlapping sessions created on clean W0 editing disjoint layers (layer 0 vs layer 1).
     {
         let mut m = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m).unwrap();
         let orig_l0 = down_proj_bits(&m, 0);
         let orig_l1 = down_proj_bits(&m, 1);
 
@@ -137,6 +138,7 @@ fn t6_wsp_overlapping_sessions_epoch_and_lineage_isolation() {
     // Case 2: Intervening apply_wsp_patch_file between session creation and session apply/rollback.
     {
         let mut m = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m).unwrap();
         let orig_l0 = down_proj_bits(&m, 0);
         let orig_l1 = down_proj_bits(&m, 1);
 
@@ -159,6 +161,7 @@ fn t6_wsp_overlapping_sessions_epoch_and_lineage_isolation() {
     // Case 3: Bookkeeping-only no-op rollback must NOT bump epoch or disturb another session's digest.
     {
         let mut m = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m).unwrap();
         let mut s_book = WeightEditSession::new(&m).unwrap();
         let mut s_edit = WeightEditSession::new(&m).unwrap();
 
@@ -217,6 +220,7 @@ fn t6_wsp_direct_apply_dirty_write_refusals_and_clean_recovery() {
     // pristine `(false, None)` provenance and exact W0 bits.
     {
         let mut m = LlamaModel::load(&model_dir, Device::Gpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m).unwrap();
         let orig_l0 = down_proj_bits(&m, 0);
         let mut s = WeightEditSession::new(&m).unwrap();
         s.snapshot();
@@ -236,6 +240,7 @@ fn t6_wsp_direct_apply_dirty_write_refusals_and_clean_recovery() {
     // `apply()` and inner-frame rollback, and 0-ULP + provenance recovery after clean `rollback()`.
     {
         let mut m = LlamaModel::load(&model_dir, Device::Gpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m).unwrap();
         let orig_l0 = down_proj_bits(&m, 0);
         let orig_l1 = down_proj_bits(&m, 1);
         let mut s = WeightEditSession::new(&m).unwrap();
@@ -272,6 +277,7 @@ fn t6_wsp_direct_apply_dirty_write_refusals_and_clean_recovery() {
     // even after a later snapshot + apply + rollback (no backup existed for the dirty write).
     {
         let mut m = LlamaModel::load(&model_dir, Device::Gpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m).unwrap();
         let orig_l0 = down_proj_bits(&m, 0);
         let mut s = WeightEditSession::new(&m).unwrap();
         set_write_slice_test_hook_for_test(Some(64), Some(1), true);

@@ -210,13 +210,36 @@ pub fn run(args: &ImplantArgs) -> Result<()> {
         args.load_cov.as_path(),
         out_path.as_path(),
     ];
+    let mut axiom_layers: Vec<usize> = args
+        .axioms
+        .iter()
+        .map(|ax| ax.layer)
+        .filter(|&l| l < model.layers.len())
+        .collect();
+    axiom_layers.sort_unstable();
+    axiom_layers.dedup();
+    let allow_routed = args.routed_experts_only
+        || args.target == TargetKind::Moe
+        || args.axioms.iter().any(|ax| ax.expert.is_some())
+        || axiom_layers.iter().any(|&l| matches!(model.layers[l].mlp, FeedForward::Moe(_)));
+    if !axiom_layers.is_empty() {
+        let _ = rustymetal::wsp::detach_mapped_float_wsp_targets_for(
+            &mut model,
+            Some(&axiom_layers),
+            false,
+            true,
+        )?;
+    }
     let mut session = if let Some(sp) = args.session_state.as_deref()
         && sp.exists()
     {
-        WeightEditSession::load_state(&mut model, sp)?
+        WeightEditSession::load_state_with_routed_experts(&mut model, sp, allow_routed)?
     } else {
         WeightEditSession::new(&model)?
     };
+    if allow_routed {
+        session.set_allow_routed_experts(true);
+    }
     if args.routed_experts_only {
         session.set_routed_experts_only(true);
     }

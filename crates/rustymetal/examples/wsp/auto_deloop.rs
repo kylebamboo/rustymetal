@@ -115,6 +115,9 @@ pub fn run(args: &AutoDeloopArgs) -> Result<()> {
     };
 
     let mut session = WeightEditSession::new(&model)?;
+    if eff_target == TargetKind::Moe {
+        session.set_allow_routed_experts(true);
+    }
     let mut last_kl = 0.0_f64;
     let mut last_ppl_rel: Option<f64> = None;
     let mut last_nll_drift: Option<f64> = None;

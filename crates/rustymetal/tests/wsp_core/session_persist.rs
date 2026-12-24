@@ -171,6 +171,7 @@ fn w0_identity_determinism_symlinks_export_collision_and_missing_refusal() {
     // 3. Export collision guard: `wsp apply-edits` stamps `__metadata__["rustymetal.wsp_patch_sha256"]`
     //    so loading W0's `session.json` onto the exported patched checkpoint fails closed with W0 mismatch!
     let mut m_edit = LlamaModel::load(&src, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_edit).unwrap();
     let mut sess = WeightEditSession::new(&m_edit).unwrap();
     sess.apply(
         &mut m_edit,
@@ -253,6 +254,7 @@ fn session_state_0ulp_2round_parity_special_bits_gemma4_and_guard_reject() {
     let d2: Vec<f64> = (0..16).map(|i| if i % 3 == 0 { 0.9 } else { 0.15 }).collect();
 
     let mut m_inproc = LlamaModel::load(&model_dir, Device::Gpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m_inproc).unwrap();
     let mut s_inproc = WeightEditSession::new(&m_inproc).unwrap();
     s_inproc.seed_protected_ffn_direction(1, &d_prot).unwrap();
     let u1_in = s_inproc.commit_direction(1, TensorTarget::SharedDown, &d1).unwrap();
@@ -280,6 +282,7 @@ fn session_state_0ulp_2round_parity_special_bits_gemma4_and_guard_reject() {
     let state_path = work.join("round1.session.json");
     {
         let mut m1 = LlamaModel::load(&model_dir, Device::Gpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m1).unwrap();
         let mut s1 = WeightEditSession::new(&m1).unwrap();
         s1.seed_protected_ffn_direction(1, &d_prot).unwrap();
         let u1 = s1.commit_direction(1, TensorTarget::SharedDown, &d1).unwrap();
@@ -351,6 +354,7 @@ fn session_state_0ulp_2round_parity_special_bits_gemma4_and_guard_reject() {
     let g4_state = work.join("g4.session.json");
     {
         let mut g4 = LlamaModel::load(&g4_dir, Device::Cpu).unwrap();
+        rustymetal::wsp::detach_mapped_float_wsp_targets(&mut g4).unwrap();
         let mut gs = WeightEditSession::new(&g4).unwrap();
         let d_g4: Vec<f64> = (0..g4.config.hidden_size).map(|i| if i % 2 == 0 { 1.0 } else { -0.3 }).collect();
         let u_g4 = gs.commit_direction(0, TensorTarget::SharedDown, &d_g4).unwrap();
@@ -430,6 +434,7 @@ fn session_state_validation_and_atomic_io_all_pinned_strings() {
     write_dense_bf16(&model_dir, 0x5555_6666_7777_8888);
 
     let mut m = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m).unwrap();
     let mut sess = WeightEditSession::new(&m).unwrap();
     let state_path = work.join("ok.session.json");
 
@@ -563,6 +568,7 @@ fn wsp_patch_cli_refusals_generate_lora_train_and_serve_kv_rejection() {
 
     // Produce both `edits.json` and `session.json` for testing `--wsp-patch` auto-detection.
     let mut m = LlamaModel::load(&model_dir, Device::Cpu).unwrap();
+    rustymetal::wsp::detach_mapped_float_wsp_targets(&mut m).unwrap();
     let mut sess = WeightEditSession::new(&m).unwrap();
     sess.apply(
         &mut m,
