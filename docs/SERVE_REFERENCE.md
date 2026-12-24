@@ -60,18 +60,33 @@ is applied. Startup sets the process-wide grammar LRU capacity to 32 (initially 
 attempts to prewarm the built-in `json_object` grammar. The drafting paths use their usual
 configuration for every profile.
 
+### Shared radix KV trunks
+
+For eligible uniform GQA models with a full, unquantised native-F16 KV cache, a reusable
+radix prefix of at least 128 tokens can occupy one shared allocation per K/V plane, with
+new K/V rows in each slot's private tail. On the Fast GPU path, a group of 2 to 16 slots with
+the same trunk view can use split-K MMA at head dimensions 64, 128, and 256 and at least 16
+query rows per KV head across the group, including GQA expansion. For an F32 activation
+model whose cache otherwise defaults to BF16, `--kv-dtype f16` selects the eligible store
+dtype. [Cache layout](fp-contract/kvcache.md#shared-radix-kv-trunk) · [Attention contract](fp-contract/attention.md#fast-split-k-radix-trunk-mma-radix_trunk_t1metal-t1-only)
+
 ### Prefill and decode metrics
 
-With `--metrics`, `GET /metrics` exposes these `rustymetal:` counters.
+With `--metrics`, `GET /metrics` exposes these `rustymetal:` series.
 
-| Counter | Counts |
-|---|---|
-| `piggyback_steps_total` | Batched forward attempts that include a prefill chunk. |
-| `piggyback_prefill_tokens_total` | Prompt tokens submitted in those chunks. |
-| `piggyback_tile_capped_total` | Chunks shortened by tile-slack sizing after slot and prompt-boundary limits. |
-| `decode_stalls_gt30ms_total`, `decode_stalls_gt50ms_total` | Verified token intervals strictly above 30 ms or 50 ms, respectively. The first token initializes the timer and stop tokens do not contribute. An interval over 50 ms increments both counters. |
+| Series | Type | Meaning |
+|---|---|---|
+| `piggyback_steps_total` | Counter | Batched forward attempts that include a prefill chunk. |
+| `piggyback_prefill_tokens_total` | Counter | Prompt tokens submitted in those chunks. |
+| `piggyback_tile_capped_total` | Counter | Chunks shortened by tile-slack sizing after slot and prompt-boundary limits. |
+| `decode_stalls_gt30ms_total`, `decode_stalls_gt50ms_total` | Counter | Verified token intervals strictly above 30 ms or 50 ms, respectively. The first token initializes the timer and stop tokens do not contribute. An interval over 50 ms increments both counters. |
+| `radix_trunk_mma_dispatches_total` | Counter | One increment per encoded Radix-Trunk MMA attention operation. |
+| `radix_trunk_queries_batched_total` | Counter | Sum of query rows per KV head after GQA expansion, `sum_s query_rows_s × gqa_ratio` per MMA operation. |
+| `radix_trunk_kv_bytes_saved_total` | Counter | Estimated avoided K/V reads in bytes, `(slots - 1) × 2 × kv_heads × trunk_tokens × head_dim × 2`. The factors of two account for K and V and for F16 bytes per element. |
+| `radix_trunk_resident_bytes` | Gauge | Deduplicated backing-buffer bytes for live shared trunks. |
 
-The [router](SERVE_ROUTER.md) exports the corresponding per-model counters.
+The unlabelled radix-trunk series are process-wide. The router also exports the
+corresponding series for each loaded model's scheduler. [Router metrics](SERVE_ROUTER.md#telemetry)
 
 ## Chat template limits
 

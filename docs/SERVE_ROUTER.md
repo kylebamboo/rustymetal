@@ -166,8 +166,11 @@ Resolution: the exact alias; with no model given, `default_model`, else the only
   `requests_rejected_429_total`, `failures_total`, `mtp_avg_accept_len`,
   `rewind_ring_hits_total`, `rewind_ring_misses_total`, `rewind_ring_evictions_total`,
   `rewind_ring_bytes`, `piggyback_steps_total`, `piggyback_prefill_tokens_total`,
-  `piggyback_tile_capped_total`, `decode_stalls_gt30ms_total`, and `decode_stalls_gt50ms_total`.
-  See [counter definitions](SERVE_REFERENCE.md#prefill-and-decode-metrics). With exactly one configured model, loaded,
+  `piggyback_tile_capped_total`, `decode_stalls_gt30ms_total`, `decode_stalls_gt50ms_total`,
+  `radix_trunk_mma_dispatches_total`, `radix_trunk_queries_batched_total`,
+  `radix_trunk_kv_bytes_saved_total`, and `radix_trunk_resident_bytes`. The radix-trunk series are
+  scoped to the loaded model's scheduler, including trunks from disk prompt-cache promotion.
+  See [metric definitions](SERVE_REFERENCE.md#prefill-and-decode-metrics). With exactly one configured model, loaded,
   the single-model unlabelled `rustymetal:` / `llamacpp:` series come first.
 
 ## Persisted KV per model

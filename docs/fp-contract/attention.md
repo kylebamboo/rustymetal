@@ -144,14 +144,17 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
 
 - **Scope (`Slice 3a`).** Applies only to `ExecMode::Fast` on GPU for full-history native-`F16` GQA
   caches (`window == 0`, `k_start == 0 && k_end >= trunk_len`, `D in {64, 128, 256}`, `Q in {F16, F32}`,
-  `trunk_len >= 128`, `B >= 2` slots sharing one immutable `SharedKvTrunk` with `sum_s m_s * gqa_ratio >= 16`).
-  `ExecMode::Exact` (T2) never runs trunk/tail softmax merging: it raw-bit reassembles `[trunk, tail]`
-  in absolute key order and passes it to the unchanged `Exact` operator (`0-ULP` bit-exact at unaligned
-  seams such as `trunk_len = 513`). Single-slot or low-`G` (`sum_s m_s * gqa_ratio < 16`) decode and
-  speculative verification spans up to `t <= 32` query rows route to the zero-copy 2-segment `T1` Split-K
-  fallback (`t1_attn_radix_trunk_seg` + `t1_attn_radix_trunk_merge`) with zero trunk copying and
-  `radix_trunk_mma_dispatches_total == 0`; longer prefill spans (`t > 32`) materialize `[trunk, tail]`
-  for tiled `T1` flash prefill.
+  `trunk_len >= 128`, `2 <= B <= 16` slots with the same trunk view, including its logical length,
+  and `G = sum_s m_s * gqa_ratio >= 16`). This grouped path builds
+  `Prim::FastRadixTrunkDecodeBatch` with `use_mma = true`. Eligible spans routed through per-slot
+  attention use the two-segment fallback (`use_mma = false`) for `t <= 32`, which reads the trunk
+  in place and does not increment `radix_trunk_mma_dispatches_total`. Longer spans on that per-slot
+  path materialize `[trunk, tail]` for tiled T1 flash prefill. T2 reassembles the raw bits in
+  absolute key order and runs the configured full-cache attention (0-ULP in the Exact test at
+  `trunk_len = 513`).
+- **Split count.** With `g_tiles = ceil(G / 16)` and `base = max(1, H_kv * g_tiles)`, the MMA
+  trunk split count is `min(max(clamp(ceil(64 / base), 1, 16), min_splits), clamp(ceil(trunk_len / 32), 1, 32))`,
+  where `min_splits = 2` at `trunk_len >= 512` and `1` otherwise. Trunk splits precede tail splits.
 - **Range preservation & staging.** `t1_attn_radix_trunk_mm` stages `Q` in its native dtype (`half` for
   `f16`, `float` for `f32_kvf16` so `F32` queries are never narrowed to `half`), `K` and `V` in native
   `half`, and probabilities `P` in `float` through `alignas(16)` bounds-checked threadgroup SRAM
@@ -166,18 +169,19 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   entries (`(bits & 0x7f800000) == 0x7f800000`, including on visible `-inf`-score keys) poison only their
   own output column without altering split-wide `(m, l)` or finite sibling columns.
   `t1_attn_radix_trunk_merge` folds splits `0 .. splits_total - 1` in deterministic ascending order:
-  1. Check poison (`m` or `l` NaN, `+inf` max, or `l < 0`) before checking empty state.
+  1. Check `m` and `l` for NaN.
   2. Skip truly empty splits (`m == -inf && bits(l) == 0x00000000`) without reading `O`; for non-empty
      all-`-inf`-score splits (`m == -inf && bits(l) == 0x80000000`), check `O[d]` for raw-bit
      non-finiteness before skipping.
-  3. Check `O[d]` for raw-bit non-finiteness (`(bits & 0x7f800000) == 0x7f800000`) before accumulating;
-     update `m_new = (ms > m_acc) ? ms : m_acc`,
+  3. Reject `m == +inf`, `l < 0`, or raw-bit non-finite `O[d]`. Initialise `(m_acc, l_acc, o_acc)`
+     directly from the first usable partial. For subsequent partials, update
+     `m_new = (ms > m_acc) ? ms : m_acc`,
      `alpha = (m_acc == m_new) ? 1.0 : fast::exp(m_acc - m_new)`,
      `beta = (ms == m_new) ? 1.0 : fast::exp(ms - m_new)`,
      `l_acc = fma(l_acc, alpha, ls * beta)`, `o_acc = fma(o_acc, alpha, os * beta)`.
-  4. Emit canonical `qNaN` (`0x7fc00000` / `0x7e00`) on poison, all-empty, `l_acc <= 0`, or raw-bit
-     non-finite quotient (`(bits & 0x7f800000) == 0x7f800000`); otherwise store `o_acc / l_acc` via one
-     `t1_store_exact<QT>` conversion.
+  4. Emit canonical `qNaN` (`0x7fc00000` / `0x7e00`) on poison, no usable partial, non-positive
+     `l_acc`, or raw-bit non-finite `l_acc`, `o_acc`, or `o_acc / l_acc`. Otherwise store the
+     quotient via one `t1_store_exact<QT>` conversion.
 - **Evidence.** [`fast_t1_radix_trunk/main.rs`](../../crates/rustymetal/tests/fast_t1_radix_trunk/main.rs) &
   [`fast_t1_radix_trunk/edge_cases.rs`](../../crates/rustymetal/tests/fast_t1_radix_trunk/edge_cases.rs)
   (`check_close` `4e-3` abs/rel vs Exact & unshared T1 across `B in {2,4,8,16}`, `trunk_len in {128,513,2048}`,

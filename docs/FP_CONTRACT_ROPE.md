@@ -166,26 +166,29 @@ inverse frequencies themselves:
   `attn_factor` (multiplied in) or `yarn_log_multiplier` (then `g(factor, 1) / g(factor, m)`); `deepseek2` and
   `glm5next` use `1.0` ([moe.md](moe.md)). Combined scaling on these files stays refused: a `rope.scale_linear`
   other than 1, a `rope_freqs.weight` / per-layer frequency tensor, or any other `rope.scaling.type`.
-- **GLM-5.4 DSA indexer (`glm5::mix`, `glm5::kpool`, `glm5::model`).**
+- **GLM-5.4 DSA indexer (`glm5::mix`, `glm5::kpool`, `glm5::model`).** See the
+  [GLM-5 indexer contract](FP_CONTRACT_GLM5.md) for query inputs, scoring, and sharing.
   - *Head weights and `k_norm`:* When `weights_scale != 1.0`, `head_weights` is multiplied by
     `weights_scale` in `F32` before scoring (`weights_scale == 1.0` omits the multiply for 0-ULP
     GLM-5.3 parity). `Glm5IdxNorm::Layer` casts `x`, `weight`, and `bias` to `F32` and runs the T2
     `try_layer_norm` schedule (`0-ULP` GPU == CPU == `reference::norm::layer_norm_row`);
     `Glm5IdxNorm::Rms` widens non-`F32` weights to `F32` before `try_rms_norm`.
-  - *Partial / interleaved RoPE (`apply_indexer_rope_4d`):* `rope_dim` must be even in `1..=D` and
-    both `cos` and `sin` must be 2-D `[T, rope_dim / 2]` (`Error::InvalidArgument` otherwise).
+  - *Partial / interleaved RoPE (`apply_indexer_rope_4d`):* The input has shape `[B, H, T, D]`
+    and `rope_dim` must be even in `1..=D`. Both tables must be `F32` `[T, rope_dim / 2]` on the
+    input device (`Error::InvalidArgument` otherwise).
     `rope_dim == D` dispatches directly to `try_rope(cos, sin, traditional)` (preserving GLM-5.3);
     `rope_dim < D` rotates `[0..rope_dim]` (`!rope_at_tail`) or `[D - rope_dim..D]` (`rope_at_tail`)
     and concatenates the complementary channels bit-exact unrotated.
-  - *Stationary-scaling invariant & long-row selection:* For `kpool == 1`, keys are normalized and
-    rotated once on write (`[B, cap, D]` `F32` in `qwen4_idx_k` / `Glm5MtpState::idx_k`,
-    `idx_pool = None`), so length-dependent `Scaling::Dynamic` is refused with `Error::Unsupported`;
-    `kpool > 1` (GLM-5.3) retains the raw-key pool compression and full-prefix re-rotation path.
-    Pool/key top-k delegates to `try_top_k` for `n_pool <= 4096` and to architecture-neutral
-    `try_top_k_long` (`Prim::QsaSelect`, `desc_key` with ties to lower index, ascending key output)
-    for `n_pool > 4096` (`0-ULP` GPU == CPU). Evidence: `tests/glm54_dsa_indexer` (`LayerNorm`,
+  - *Stationary scaling and long-row selection:* For `kpool == 1`, each new key is normalized when
+    configured, then rotated with the query's table at the same absolute position. Only the new
+    keys undergo this work. `Scaling::Dynamic` is refused with `Error::Unsupported` because the
+    stored keys retain their rotation across appends. `kpool > 1` recomputes and rotates compressed
+    pools from the raw prefix. `try_top_k_long` delegates to `try_top_k` for `n_pool <= 4096` and
+    uses `Prim::QsaSelect` above that width. The long-row path scores at most 64 query rows per tile
+    with the tile's absolute offset. Selection uses `desc_key` with ties to lower index and emits
+    ascending indices (`0-ULP` GPU == CPU). Evidence in `tests/glm54_dsa_indexer` covers `LayerNorm`,
     partial/interleaved RoPE, signed `weights_scale`, `4096`/`4097` long-row oracle, `Dynamic`
-    refusal, `Yarn` crossing, MTP rewind capacity, and legacy cache rejection).
+    refusal, `Yarn` crossing, MTP rewind capacity, and legacy cache rejection.
 
 ## Evidence
 

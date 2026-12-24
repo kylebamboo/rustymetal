@@ -238,6 +238,10 @@ Exact GQA scaled dot-product attention, causal skip, and bounded decode scratch 
 Exact CPU latent KV views and Fast split-K NaN propagation through the vector and scalar loops and shared reducer are covered under
 [Multi-head latent attention (MLA)](fp-contract/attention.md#multi-head-latent-attention-mla).
 
+[Fast split-K Radix-Trunk MMA](fp-contract/attention.md#fast-split-k-radix-trunk-mma-radix_trunk_t1metal-t1-only)
+covers T1 dispatch, the trunk and tail partials, and the ordered merge. [GLM-5 DSA indexer and MTP](FP_CONTRACT_GLM5.md)
+covers GGUF routing, query-LoRA inputs, causal top-k, and index sharing.
+
 ## Flash attention (opt-in; `reference::flash_attention` ↔ `flash_attention.metal`)
 
 Online softmax over 32-key blocks and 128-key segments (`AttnImpl::Flash`; window/quantised KV combinations in [FP_CONTRACT_FLASH_KV.md](FP_CONTRACT_FLASH_KV.md)): [fp-contract/attention.md](fp-contract/attention.md).
@@ -297,6 +301,9 @@ and shared GPU bucketing (`moe_bucket_sram` through 512 experts, `moe_bucket` ab
 ## KV cache modes (`reference::kvcache` ↔ `kvcache.metal`; `rustymetal::kvcache`)
 
 Full, sliding-window + sinks (no-hole ring), 8-bit quantised, 16-bit store-dtype ([FP_CONTRACT_KV_DTYPE.md](FP_CONTRACT_KV_DTYPE.md)) caches, Block-H64 Stage-1 TurboQuant ([FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md)), atomic chunked prefill, turn-boundary rewind matching, bit-preserving `KvCache::shrink_to_fit` / `shrink_to`, and speculative state capture with last-row logit selection: [fp-contract/kvcache.md](fp-contract/kvcache.md).
+
+[Shared radix KV trunk](fp-contract/kvcache.md#shared-radix-kv-trunk) covers the native-F16 shared prefix and slot-private tails.
+[Persisted GLM-5 DSA indexer keys](fp-contract/kvcache.md#persisted-glm-5-dsa-indexer-keys) covers the `kpool == 1` layout and hydration checks.
 Saved-slot and disk-cache layout and restore checks are in [KV persistence](SERVE_PERSISTENCE.md#file-format-and-fingerprint). The [context-shift reference](SERVE_PERSISTENCE.md#context-shift---context-shift---keep-n-default-off) lists the model and cache eligibility checks for key re-rotation.
 
 ## Linear attention (gated delta rule)
