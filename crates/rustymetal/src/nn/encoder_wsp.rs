@@ -2,7 +2,7 @@
 //! `wsp` decoupled from concrete encoder modules (zero new module edges / zero SCC growth).
 
 use super::{Linear, Projections};
-use crate::gguf::{Gguf, Value};
+use crate::gguf::{Gguf, Header, Value};
 use crate::{Array, Dtype, Result};
 
 /// Encoder family classification for WSP admission, pullback, and GGUF export.
@@ -39,8 +39,7 @@ pub trait EncoderWspModel {
 
 /// Stream a canonical, zero-`mmap` header-only GGUF provenance preimage (metadata + sorted
 /// `(name, ggml_type_id, dims, offset, nbytes)` table + `data_start`) into `feed`.
-pub(crate) fn feed_gguf_provenance(g: &Gguf, mut feed: impl FnMut(&[u8])) {
-    let hdr = g.header();
+pub(crate) fn feed_gguf_header_provenance(hdr: &Header, mut feed: impl FnMut(&[u8])) {
     feed(b"rustymetal-enc-gguf-v1\0");
     feed(&(hdr.data_start as u64).to_le_bytes());
     let mut meta: Vec<(&str, &Value)> = hdr.metadata.iter().map(|(k, v)| (k.as_str(), v)).collect();
@@ -68,6 +67,7 @@ pub(crate) fn feed_gguf_provenance(g: &Gguf, mut feed: impl FnMut(&[u8])) {
         feed(&(t.nbytes as u64).to_le_bytes());
     }
 }
+pub(crate) fn feed_gguf_provenance(g: &Gguf, feed: impl FnMut(&[u8])) { feed_gguf_header_provenance(g.header(), feed); }
 
 pub(crate) fn push_linear_arrays(lin: &Linear, out: &mut Vec<Array>) {
     match lin {

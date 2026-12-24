@@ -713,24 +713,11 @@ fn t5_f16_narrow_back_rne_ties_signed_zero_and_exact_overflow_boundary() {
     u_col0[0] = 2.0_f64.powi(-11); // 1.0 + 2^-11 -> even mantissa tie -> 0x3c00
     u_col0[1] = 3.0 * 2.0_f64.powi(-11); // 1.0 + 3*2^-11 -> odd mantissa tie -> 0x3c02
     u_col0[2] = 65518.0; // 1.0 + 65518.0 = 65519.0 -> exact finite RNE max 0x7bff (65504.0)
-    sess.apply(
-        &mut m,
-        &EditOp::AddLowRank {
-            layer: 0,
-            target: ColumnTarget::AttnOut,
-            cols: Some(vec![0]),
-            rank: 1,
-            u_f64: u_col0,
-            v_f64: vec![1.0],
-        },
-    )
-    .unwrap();
+    sess.apply(&mut m, &EditOp::AddLowRank {
+        layer: 0, target: ColumnTarget::AttnOut, cols: Some(vec![0]), rank: 1, u_f64: u_col0, v_f64: vec![1.0],
+    }).unwrap();
     // Scale +1.0 in column 1 by -0.0 to produce signed zero -0.0 -> 0x8000.
-    sess.apply(
-        &mut m,
-        &EditOp::ScaleColumns { layer: 0, target: ColumnTarget::AttnOut, cols: vec![1], scale: -0.0 },
-    )
-    .unwrap();
+    sess.apply(&mut m, &EditOp::ScaleColumns { layer: 0, target: ColumnTarget::AttnOut, cols: vec![1], scale: -0.0 }).unwrap();
 
     let out_ok = dir.join("t5_rne_ok.gguf");
     save_patched_encoder_gguf_cow(&gpath, &out_ok, &m, &sess).unwrap();
@@ -739,10 +726,7 @@ fn t5_f16_narrow_back_rne_ties_signed_zero_and_exact_overflow_boundary() {
     assert_eq!(info.ty, GgmlType::F16);
     let raw = std::fs::read(&out_ok).unwrap();
     let start = hdr.header().data_start + info.offset;
-    let read_u16 = |row: usize, col: usize| -> u16 {
-        let off = start + (row * d + col) * 2;
-        u16::from_le_bytes([raw[off], raw[off + 1]])
-    };
+    let read_u16 = |row: usize, col: usize| u16::from_le_bytes([raw[start + (row * d + col) * 2], raw[start + (row * d + col) * 2 + 1]]);
     assert_eq!(read_u16(0, 0), 0x3c00, "even mantissa tie 1.0 + 2^-11 must round to 0x3c00");
     assert_eq!(read_u16(1, 0), 0x3c02, "odd mantissa tie 1.0 + 3*2^-11 must round to 0x3c02");
     assert_eq!(read_u16(2, 0), 0x7bff, "65519.0 must round to max finite F16 0x7bff");
@@ -751,21 +735,54 @@ fn t5_f16_narrow_back_rne_ties_signed_zero_and_exact_overflow_boundary() {
     // Step (2, 0) from 65519.0 to 65520.0 (exact RNE overflow boundary -> +inf 0x7c00) and verify refusal.
     let mut u_step = vec![0.0f64; d];
     u_step[2] = 1.0;
-    sess.apply(
-        &mut m,
-        &EditOp::AddLowRank {
-            layer: 0,
-            target: ColumnTarget::AttnOut,
-            cols: Some(vec![0]),
-            rank: 1,
-            u_f64: u_step,
-            v_f64: vec![1.0],
-        },
-    )
-    .unwrap();
+    sess.apply(&mut m, &EditOp::AddLowRank {
+        layer: 0, target: ColumnTarget::AttnOut, cols: Some(vec![0]), rank: 1, u_f64: u_step, v_f64: vec![1.0],
+    }).unwrap();
     let out_ovf = dir.join("t5_rne_ovf_65520.gguf");
     let err = save_patched_encoder_gguf_cow(&gpath, &out_ovf, &m, &sess).unwrap_err();
     assert!(matches!(err, Error::Format(ref msg) if msg.contains("overflows F16 range")));
     assert!(!out_ovf.exists(), "65520.0 overflow refusal must never publish output GGUF");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encoder_gguf_export_single_fd_resists_post_validation_atomic_rename() {
+    use rustymetal::wsp::encoder::encoder_export::save_patched_encoder_gguf_cow_with_hook;
+    let dir = temp_dir("wsp-enc-single-fd-toctou");
+    let toks = [1u32, 3, 5, 7, 9];
+    let file_a = write_t5_f16_gguf_fixture(&dir, true); // GeGLU checkpoint A (loaded)
+    let file_b = write_t5_f16_gguf_fixture(&dir, false); // ReLU checkpoint B (atomic swap target)
+    let mut m = EncoderModel::load(&file_a, Device::Cpu).unwrap();
+    detach_mapped_float_encoder_targets(&mut m).unwrap();
+    let mut sess = EncoderEditSession::new(&m).unwrap();
+    sess.apply(&mut m, &EditOp::ScaleAttentionHead { layer: 0, head: 1, scale: 0.5 }).unwrap();
+    let expected_bits = m.forward(&toks).unwrap().to_bits().unwrap();
+    let orig_a = std::fs::read(&file_a).unwrap();
+
+    for force_fallback in [false, true] {
+        let swap_path = dir.join(format!("swap_{force_fallback}.gguf"));
+        let repl_path = dir.join(format!("repl_{force_fallback}.gguf"));
+        let out_path = dir.join(format!("out_{force_fallback}.gguf"));
+        std::fs::copy(&file_a, &swap_path).unwrap();
+        std::fs::copy(&file_b, &repl_path).unwrap();
+        let mut swapped = false;
+        let summary = save_patched_encoder_gguf_cow_with_hook(
+            &swap_path, &out_path, &m, &sess, force_fallback,
+            Some(&mut || { std::fs::rename(&repl_path, &swap_path).unwrap(); swapped = true; Ok(()) }),
+        ).unwrap();
+        assert!(swapped);
+        assert_eq!(summary.tensors_patched, 1);
+        if force_fallback { assert!(!summary.used_cow); }
+        // Exported bytes must match validated inode A (0-ULP reload & identical length), never file B.
+        let out_bytes = std::fs::read(&out_path).unwrap();
+        assert_eq!(out_bytes.len(), orig_a.len());
+        let rel = EncoderModel::load(&out_path, Device::Cpu).unwrap();
+        assert_eq!(rel.forward(&toks).unwrap().to_bits().unwrap(), expected_bits, "fallback={force_fallback} 0-ULP");
+        // Subsequent open of swap_path now sees file B and refuses before staging.
+        let out_after = dir.join(format!("after_{force_fallback}.gguf"));
+        let err = save_patched_encoder_gguf_cow(&swap_path, &out_after, &m, &sess).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(ref msg) if msg.contains("provenance does not match")));
+        assert!(!out_after.exists());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
