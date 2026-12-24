@@ -4,7 +4,7 @@
 //! Specification: `docs/FP_CONTRACT_EMBED_RERANK.md`.
 
 use super::chat::json_quote;
-use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs_causal, parse_encoding_format};
+use super::embed_parse::{CausalEmbedGuards, ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs_causal, parse_encoding_format};
 use super::engine::SharedScheduler;
 use super::http::{HttpRequest, write_json};
 use super::parse_json_body;
@@ -38,6 +38,11 @@ pub struct EmbedJob {
     pub inputs: Vec<ParsedEmbedInput>,
     pub opts: EmbedOptions,
     pub tx: mpsc::Sender<EmbedReply>,
+}
+
+/// Pre-decode causal host-admission refusal message for `SharedScheduler` setup.
+pub(super) fn causal_embed_inputs_refusal(model: &LlamaModel) -> Option<String> {
+    check_causal_embed_inputs_supported(model).err().map(|e| e.to_string())
 }
 
 /// Evaluate one parsed causal embedding item (text-only or multimodal vision/video) on the GPU thread.
@@ -94,11 +99,14 @@ pub fn handle_embeddings(
     let inputs = parse_embed_inputs_causal(
         input_val,
         tok,
-        sched.effective_embed_max_seq(),
+        CausalEmbedGuards {
+            max_seq: sched.effective_embed_max_seq(),
+            host_refusal: sched.causal_embed_inputs_err(),
+            missing_model_max_pos: !sched.has_max_position_embeddings(),
+        },
         add_special,
         sched.vision(),
         sched.audio(),
-        !sched.has_max_position_embeddings(),
     )?;
     let encoding_format = parse_encoding_format(&root)?;
 
