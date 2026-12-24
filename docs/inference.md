@@ -41,6 +41,7 @@ cargo run --release -p rustymetal --example generate -- <model-dir-or.gguf> "<pr
 | `--fuse-adapter DIR` | load a LoRA adapter and merge it into the dense float weights at load (`load_into` then `merge_attached`, each weight keeps its dtype; refuses quantised bases; not with `--adapter` or `--mtp K > 0`) |
 | `--mtp-min-accept P` | rolling acceptance threshold in `[0, 1]` (default `0.12`) for DeepSeek2/GLM-5 MTP generation |
 | `--attn flash` | opt-in flash attention (default `--attn exact`); see below |
+| `--no-tune-profile` | reset to the static T1 dispatch thresholds while preserving the selected execution mode |
 | `--cpu` | run on the CPU reference stream |
 
 In code, `LlamaModel::generate_greedy(prompt, max_new, stop, on_token)` and

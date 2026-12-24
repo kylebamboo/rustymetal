@@ -113,18 +113,21 @@ from the new session. To replay with a saved nondefault collinearity floor, pass
 
 ### Step and cumulative acceptance guards
 
-`wsp edit` checks each candidate against the post-replay baseline and against the stock model
+`wsp edit` checks each candidate against a step baseline and against the stock model
 (`W0`). This applies to dense and MoE contrastive edits, Inkling 2, and [`--kv-axioms`](#edit-with-a-covariance-cache).
 The KL ceilings are inclusive. Both comparisons also use the same NLL drift, corpus PPL, and
 router drift thresholds when those metrics are available. See the [WSP guard contract](FP_CONTRACT_WSP.md#61-step-and-stock-w0-guards-in-wsp-edit).
 
 With an existing `--session-state` or `--wsp-patch`, the command spends part of the forward budget
 capturing stock baselines before replay. Each candidate evaluation supplies the edited values for both
-comparisons. A fresh invocation reuses the same baseline values for the two comparisons and applies
-both KL ceilings. In `--kv-axioms`, KL, NLL, and PPL baselines are fixed for the invocation,
-and the step router baseline is captured per group. If the budget runs out during stock capture,
-the command still loads the prior session or patch, skips new candidates, and reports
-`guards.accepted: false`.
+comparisons. A fresh contrastive run or a fresh single-group `--kv-axioms` run shares the
+baselines and applies both KL ceilings. A fresh multi-group `--kv-axioms` run captures stock
+baselines before its first group, including router taps for MoE groups. After each accepted group,
+if another group remains, it refreshes the step KL, NLL, and active corpus PPL baselines.
+Each group's pre-edit taps provide its step router baseline. If the budget runs out during stock
+capture, the command still loads any prior session or patch, skips new candidates, and reports
+`guards.accepted: false`. If a step refresh exceeds the remaining budget, the sweep ends with
+accepted edits still committed.
 
 For Inkling 2, after baseline evaluations, each probe phase reserves
 `min(alphas.len() * (1 + is_paired + has_corpus), remaining.saturating_sub(2))` forwards

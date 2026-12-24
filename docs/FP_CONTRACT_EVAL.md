@@ -14,6 +14,7 @@ Rust <-> Python golden vectors for `rustymetal bench --eval [--share]` and `site
      long-context decode when `--ctx >= 32768`) defaults to `ExecMode::Fast` (Tier T1 hardware
      `simdgroup_matrix`; T0 per chip+OS, not promised identical across GPU generations or batch shapes).
      Passing `--exact` or `--t2` runs timing in `ExecMode::Exact` (Tier T2 `0-ULP GPU == CPU`).
+     `--no-tune-profile` resets timing to the [static T1 thresholds](FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact).
      The timing execution mode is recorded in `engine.exec_mode` (`"fast"`, `"exact"`, or `"t2"`).
    - **All 4 `eval-v1` correctness gates MUST ALWAYS run in `ExecMode::Exact`** (Tier T2 `0-ULP GPU == CPU`,
      `AttnImpl::Exact`, `MatmulImpl::Exact`), strictly sequential (`batch = 1`, `tq = 1`, `mtp = 0`,

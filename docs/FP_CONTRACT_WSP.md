@@ -258,13 +258,22 @@ platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_
   `len / 2` and apply the signed late-minus-early drift in §6 to each baseline with the same
   inclusive `0.35` nats ceiling. When corpus means are available, both relative PPL deltas must
   be at most `0.01`. Applicable router comparisons use the §6 defaults on each baseline.
-- Without a prior session or patch, cumulative metrics reuse the step metrics and still apply the
-  cumulative KL ceiling independently. For `--kv-axioms`, the KL/NLL and corpus PPL step
-  baselines are captured once after replay and reused across all groups in the invocation. Router
-  step baselines come from the current model before each group. On a fresh invocation, the
-  cumulative router result mirrors that group-local comparison, including after earlier groups commit.
-- If stock capture cannot finish within budget, the command loads the prior state or patch but
-  skips all new candidates. In a sweep, a candidate that fails either comparison is rolled back.
+- A fresh contrastive edit or single-group `--kv-axioms` run shares the step and stock
+  baselines and applies the cumulative KL ceiling independently. A fresh multi-group
+  `--kv-axioms` run saves the initial step KL/NLL and optional corpus mean NLL as stock
+  baselines and separately captures the deduplicated stock MoE router taps before group 0.
+- `--kv-axioms` processes groups in ascending `(layer, Option<expert>)` order, with
+  `None` before any expert ID. Step KL/NLL covers every distinct anchor in the invocation.
+  After a group commits, the command refreshes those anchors and any corpus mean NLL from
+  the committed weights if another group remains. Step router baselines come from each
+  group's pre-edit taps. Candidate router taps are checked against those taps and the
+  matching stock taps when a separate stock baseline exists. A missing stock entry for a
+  candidate router tap with a step baseline returns an internal error and rolls back the group.
+- If stock capture cannot finish within budget, the command loads any prior state or patch
+  and skips new candidates. A candidate that fails either comparison is rolled back.
+  Refreshing the step baselines costs one forward per distinct KL/NLL anchor plus one for an
+  active corpus guard. If that refresh does not fit the budget, the sweep stops with the
+  accepted group still committed.
   `edits.json` adds the cumulative values to `guards` and keeps the session's edit schema
   version. Guard metrics are updated as checks run, and `accepted` records whether any candidate
   committed during the invocation.

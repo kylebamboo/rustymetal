@@ -149,6 +149,17 @@ See [the validator and encoder](../../crates/rustymetal/src/eval/fast_qkv_rope.r
   bit repeats, strided views, FTZ squares, and special-value isolation.
   [QKV fusion tests](../../crates/rustymetal/tests/fast_qkv_rmsnorm_rope.rs)
 
+## Fast flash decode split count
+
+The single-query-per-group path in `fast_attn::encode_flash_decode` uses
+`rows = B * H * Tq` and `vis_est = min(Tk, window)` for a positive window, or `Tk`
+otherwise. The multi-query path can take precedence. The split-count helper uses
+`min_keys = 16` for `D == 512 && rows <= 16` and `64` otherwise.
+The count is `clamp(vis_est / min_keys, 1, clamp(ceil(target_tgs / max(rows, 1)), 2, 32))`,
+with integer division for `vis_est / min_keys`. The active
+`flash_decode_splitk_target_tgs` is 256 by default and accepts 128–512 inclusive.
+See the [Fast dispatch thresholds](../FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact).
+
 ## Fast multi-query flash decode
 
 - `Prim::FastFlashAttention` can dispatch `t1_attn_flash_decode_mq_d{D}_{dt}` for

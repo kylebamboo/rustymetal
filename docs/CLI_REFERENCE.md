@@ -59,6 +59,7 @@ rustymetal generate [FLAGS] [--] <model-dir-or.gguf> <prompt> [max-tokens]
 | `--engram PATH` | none | GGUF path, repeatable | `OffloadOptions.push_engram_shard` | External GGUF shard supplying Engram lookup tables (`engram.token_embd.weight`); refused when the model has no Engram layers or the shard has no Engram table. |
 | `--low-mem` | Off | Flag | `alloc::set_max_cached_bytes(256 << 20)` + `KvCacheConfig` | Caps the idle Metal buffer pool at `256 MiB`; sets `prefill_chunk = 512` unless `--prefill-chunk` is given; picks `--attn flash` when `--attn` is not given and the model is not Qwen4, Inkling 2, Llama 4 or Gemma 4 and `head_dim <= 512` (`LlamaModel::low_mem_flash`); picks `--kv-quant q8` when neither `--kv-quant` nor `--kv-dtype` is given, the cache is not flash + `--kv-window`, and the model accepts a Q8 cache. |
 | `--exact`, `--t2` | Off (`Fast`) | Flag *(identical)* | `model.exec_mode = ExecMode::Exact` | Forces `0-ULP` GPU == CPU bit-exact T2 kernels (~1.4–2.5× slower on prefill; also on `serve`, `bench-*`, `eval-ppl`, `long-context`). |
+| `--no-tune-profile` | Off | Flag | `reset_active_t1_thresholds()` | Reset to the static T1 dispatch thresholds while preserving the selected execution mode. |
 | `--cpu` | Off (`Gpu`) | Flag | `Device::Cpu` | Pure-Rust CPU reference (`GPU == CPU` bit-for-bit, implies `--exact`) for small-model verification and debugging. |
 | `RX_STATS=1` *(env)* | Unset | Any value | `model.kv_estimate` + `fusion_cache_stats()` | Prints KV & scratch memory estimates (`bytes/tok`, `peak_bytes`), Metal fusion cache hit rates, and the allocator's owned (and peak), mapped-weight-file and idle pooled bytes. On a GGUF model it also prints the offload plan line `offload: plan {Rung} budget_mib {b} resident_moe_layers {r}/{m} moe_cache_mib {c} engram_cache_mib {e}` (`offload::OffloadReport::format_stats_line`). If Rung 2 lookahead dispatched any prediction, runtime drop also prints `offload: lookahead dispatched {d} hits {h} misses {m} hidden_cold_misses {c} abandoned {a}`. |
 | `RX_MOE_LOOKAHEAD=0` *(env)* | Unset (lookahead on) | `0` disables | `moe_store::attach_model_lookahead` | Skips attaching speculative cross-layer MoE router lookahead. Any other value, including unset, leaves the default: Rung 2 `HybridMoePool` decode (`T ∈ 1..=4`) with at least one offloaded layer. No effect on Rung 0/1/3. Contract: [FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) §7. |
@@ -527,7 +528,7 @@ rustymetal status [--host <HOST>] [--port <PORT>] [--api-key <KEY>] [--pid <PID>
 Consumer ScoreCard (`PublicScoreCard` + `FeelTier`), Apple Silicon throughput telemetry, deterministic `ExecMode::Exact` `eval-v1` correctness gates, and opt-in zero-PII `rustymetal-lb-v1` leaderboard sharing ([FP_CONTRACT_EVAL.md](FP_CONTRACT_EVAL.md)).
 
 ```sh
-rustymetal bench <model> [--ctx <N>] [--pp <N>] [--steps <N>] [--exact|--t2] [--cpu] \
+rustymetal bench <model> [--ctx <N>] [--pp <N>] [--steps <N>] [--exact|--t2] [--cpu] [--no-tune-profile] \
   [--attn exact|flash] [--kv-quant none|q8|q4|tq4|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype default|bf16|f16|f32] \
   [--offload auto|none|engram|moe|layer] [--models-dir <DIR>] \
   [--eval] [--share [--dry-run] [--yes]] [--json | --markdown]
@@ -540,6 +541,7 @@ rustymetal bench <model> [--ctx <N>] [--pp <N>] [--steps <N>] [--exact|--t2] [--
 | `--ctx`, `--ctx-size <N>` | `8192` | Context length; pass `32768` to run 32K long-context decode (`Full` ScoreCard stamina mode; otherwise `Quick` mode with `Long-Project Stamina: N/A (quick mode — run with --ctx 32768)`). |
 | `--pp <N>`, `--steps <N>` | `512`, `64` | Prefill prompt token count and sequential decode steps. |
 | `--exact`, `--t2`, `--cpu` | Off (`Fast` timing) | Run timing phase in `ExecMode::Exact` (`--cpu` implies `--exact`). Recorded in `engine.exec_mode`. |
+| `--no-tune-profile` | Off | Reset to the static T1 dispatch thresholds for timing. |
 | `--attn exact\|flash`, `--kv-quant none\|q8\|q4\|tq4\|tq-k8v4`, `--[no-]kv-tq4-protect-boundaries`, `--kv-dtype default\|bf16\|f16\|f32` | `exact`, `none`, on, `default` | Timing-phase attention kernel, KV quantisation, and KV store dtype (eval phase always resets to `ExecMode::Exact` + `AttnImpl::Exact` + `MatmulImpl::Exact` + fresh unquantized cache). |
 | `--offload auto\|none\|engram\|moe\|layer` | `auto` | Local NVMe SSD offload mode (also accepts `--mem-budget-mib`, `--moe-cache-mib`, `--pin-moe-layers`, `--ple`, `--engram`; validated upfront against `--cpu` via `offload::cli::validate_cli_combinations`, local-only and never sent to `rustymetal-lb-v1`). |
 | `--eval` | Off | Run all 4 `eval-v1` gates (`code`, `math`, `niah`, `tool_call`) strictly in `ExecMode::Exact` + `AttnImpl::Exact` + `MatmulImpl::Exact`, sequential (`batch=1, tq=1, mtp=0`), neutral greedy sampling (`temperature=0, seed=0, enable_thinking=false`, `strftime_now` pinned to `2026-01-01T00:00:00Z`). Fails closed if `niah` exceeds `--ctx`. |
