@@ -15,14 +15,14 @@ use rustymetal::{Array, Device, Dtype, Error, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-fn tmp_dir(tag: &str) -> Result<std::path::PathBuf> {
+pub(crate) fn tmp_dir(tag: &str) -> Result<std::path::PathBuf> {
     let p = std::env::temp_dir().join(format!("rmx-glm54-loop-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).map_err(|e| Error::Io(e.to_string()))?;
     Ok(p)
 }
 
-fn write_raw_safetensors(path: &Path, tensors: &[(&str, &str, &[usize], Vec<u8>)]) -> Result<()> {
+pub(crate) fn write_raw_safetensors(path: &Path, tensors: &[(&str, &str, &[usize], Vec<u8>)]) -> Result<()> {
     let mut header = String::from("{");
     let mut offset = 0usize;
     let mut body = Vec::new();
@@ -287,7 +287,7 @@ fn glm54_loop_hf_to_gguf_roundtrip_all_6_aliases_and_mtp() -> Result<()> {
 }
 
 /// Write a tiny 2-layer `glm_loop` (or `glm_moe_dsa`) GGUF to exercise loader routing and refusals.
-fn write_minimal_glm_loop_gguf(
+pub(crate) fn write_minimal_glm_loop_gguf(
     path: &Path,
     arch: &str,
     extra_md: &[(&str, Value)],

@@ -369,6 +369,21 @@ impl Gguf {
             };
             let has_kn_w = self.info(&format!("{p}.indexer_k_norm.weight")).is_some();
             let has_kn_b = self.info(&format!("{p}.indexer_k_norm.bias")).is_some();
+            let is_glm_loop = g5_cfg.loop_cfg.is_some()
+                || self.get("general.architecture").and_then(super::super::Value::as_str) == Some("glm_loop");
+            if is_glm_loop {
+                if g5_cfg.index_kpool != 1 {
+                    return Err(Error::Unsupported(format!(
+                        "glm_loop: index_kpool must be 1, got {}",
+                        g5_cfg.index_kpool
+                    )));
+                }
+                if !has_kn_w || !has_kn_b {
+                    return Err(Error::Format(format!(
+                        "glm_loop: {p}.indexer_k_norm requires both weight and bias (biased LayerNorm)"
+                    )));
+                }
+            }
             if has_kn_b && !has_kn_w {
                 return Err(Error::InvalidArgument(format!(
                     "{p}.indexer_k_norm.bias present without {p}.indexer_k_norm.weight"

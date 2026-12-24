@@ -11,6 +11,7 @@
 //! 4. Loader / `hf_to_gguf` round-trip (all 6 gate aliases, MXFP8 unstacked experts, `model.visual.*`
 //!    skipped, MTP, `glm_moe_dsa` routing) & every pinned fail-closed refusal (`loader.rs`).
 
+mod fixes;
 mod loader;
 
 use reference::rng::Rng;
@@ -555,8 +556,8 @@ fn glm54_loop_chunked_prefill_403_topk_crossing_and_rewind_0ulp() -> Result<()> 
     }
     assert_eq!(cross_bits[0], cross_bits[1], "mid-chunk top_k=16 crossing GPU == CPU 0-ULP");
 
-    // 3. Real `top_k = 2048` crossing (`1900 + 300 == 2200`) at operator level (verifies H-broadcast
-    //    OOM fix stays fast & bounded at T_q=300, K1=2048, W=128!).
+    // 3. Real `top_k = 2048` crossing (`1900 + 300 == 2200`) at operator level on BOTH GPU and CPU
+    //    (verifies chunked == one-shot AND GPU == CPU 0-ULP across the 2048 cutoff).
     let (h, dk, dv, swa_w) = (8usize, 16, 12, 128);
     let mut rng = Rng::new(2048);
     let q_all_v = rand_f32(&mut rng, h * 2200 * dk, 0.2, 0.0);
@@ -566,28 +567,36 @@ fn glm54_loop_chunked_prefill_403_topk_crossing_and_rewind_0ulp() -> Result<()> 
     let idx_k_v = rand_f32(&mut rng, 2200 * 8, 0.2, 0.0);
     let idx_hw_v = rand_f32(&mut rng, 2 * 2200, 0.2, 0.5);
     let scale = 1.0f32 / (dk as f32).sqrt();
-    let dev = Device::Gpu;
-    let q_all = Array::from_slice(&q_all_v, &[1, h, 2200, dk], dev)?;
-    let kv1 = Array::from_slice(&kv1_v, &[1, 1, 2200, dk], dev)?;
-    let kv2 = Array::from_slice(&kv2_v, &[1, 1, 2200, dk], dev)?;
-    let iq = Array::from_slice(&idx_q_v, &[1, 2, 2200, 8], dev)?;
-    let ik = Array::from_slice(&idx_k_v, &[1, 1, 2200, 8], dev)?;
-    let ihw = Array::from_slice(&idx_hw_v, &[1, 2, 2200, 1], dev)?;
-    // Compare tail chunk [1900..2200] directly against slice [1900..2200] of single-pass [0..2200].
-    let ti_full = dsa_select_topk_kpool(&iq, Some(&ik), &ihw, 2200, 1, 2048, false, 0, true)?;
-    let o_full = dsa_two_bank_sparse_mla(&q_all, &kv1, &ti_full, &kv2, 0, swa_w, dv, scale, 0)?;
-    let ti_c2 = dsa_select_topk_kpool(
-        &iq.try_slice(2, 1900, 2200)?, Some(&ik), &ihw.try_slice(2, 1900, 2200)?, 2200, 1, 2048, false, 1900, true,
-    )?;
     let swa_lo = 1900usize.saturating_sub(swa_w - 1);
-    let o_c2 = dsa_two_bank_sparse_mla(
-        &q_all.try_slice(2, 1900, 2200)?, &kv1, &ti_c2, &kv2.try_slice(2, swa_lo, 2200)?, swa_lo, swa_w, dv, scale, 1900,
-    )?;
-    assert_eq!(
-        o_c2.to_bits()?,
-        o_full.try_slice(2, 1900, 2200)?.to_bits()?,
-        "mid-chunk real top_k=2048 crossing (1900+300 == 2200) must be 0-ULP"
-    );
+    let mut c2_dev_bits = Vec::new();
+    for dev in [Device::Gpu, Device::Cpu] {
+        let q_all = Array::from_slice(&q_all_v, &[1, h, 2200, dk], dev)?;
+        let kv1 = Array::from_slice(&kv1_v, &[1, 1, 2200, dk], dev)?;
+        let kv2 = Array::from_slice(&kv2_v, &[1, 1, 2200, dk], dev)?;
+        let iq = Array::from_slice(&idx_q_v, &[1, 2, 2200, 8], dev)?;
+        let ik = Array::from_slice(&idx_k_v, &[1, 1, 2200, 8], dev)?;
+        let ihw = Array::from_slice(&idx_hw_v, &[1, 2, 2200, 1], dev)?;
+        let ti_c2 = dsa_select_topk_kpool(
+            &iq.try_slice(2, 1900, 2200)?, Some(&ik), &ihw.try_slice(2, 1900, 2200)?, 2200, 1, 2048, false, 1900, true,
+        )?;
+        let o_c2 = dsa_two_bank_sparse_mla(
+            &q_all.try_slice(2, 1900, 2200)?, &kv1, &ti_c2, &kv2.try_slice(2, swa_lo, 2200)?, swa_lo, swa_w, dv, scale, 1900,
+        )?;
+        let b_c2 = o_c2.to_bits()?;
+        if dev == Device::Gpu {
+            // Compare tail chunk [1900..2200] directly against slice [1900..2200] of single-pass [0..2200].
+            let ti_full = dsa_select_topk_kpool(&iq, Some(&ik), &ihw, 2200, 1, 2048, false, 0, true)?;
+            let o_full = dsa_two_bank_sparse_mla(&q_all, &kv1, &ti_full, &kv2, 0, swa_w, dv, scale, 0)?;
+            assert_eq!(
+                b_c2,
+                o_full.try_slice(2, 1900, 2200)?.to_bits()?,
+                "mid-chunk real top_k=2048 crossing (1900+300 == 2200) must be 0-ULP"
+            );
+        }
+        c2_dev_bits.push((ti_c2.to_bits()?, b_c2));
+    }
+    assert_eq!(c2_dev_bits[0].0, c2_dev_bits[1].0, "top_k=2048 crossing topk_idx GPU == CPU 0-ULP");
+    assert_eq!(c2_dev_bits[0].1, c2_dev_bits[1].1, "top_k=2048 crossing Two-Bank output GPU == CPU 0-ULP");
     Ok(())
 }
 

@@ -184,7 +184,7 @@ pub fn dsa_sparse_mla(
     }
     let dt = q_lat.dtype();
     let dev = q_lat.device();
-    let q_chunk = crate::mla::two_bank::sparse_mla_q_chunk(tq, h, k_sel, dk)?;
+    let q_chunk = crate::mla::two_bank::sparse_mla_q_chunk(tq, h, k_sel, dk, dv, false)?;
     let mut batch_outs = Vec::with_capacity(b);
     let scale_a = Array::from_slice(&[scale], &[1], dev)?.try_astype(Dtype::F32)?;
     // Table of key positions [0..tk] with row `tk` = +inf so padded/invalid tail indices (`== tk`)
