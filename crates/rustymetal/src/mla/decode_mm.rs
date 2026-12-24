@@ -57,7 +57,7 @@ fn knobs() -> &'static Knobs {
     })
 }
 
-/// `[b, h, tq = 1, dk]` query against `[b, 1, tk, dk]` latent, value width `dv`.
+/// `[b, h, tq (1..=4), dk]` query against `[b, 1, tk, dk]` latent, value width `dv`.
 pub(super) struct Shape {
     pub b: usize,
     pub h: usize,
@@ -79,8 +79,9 @@ pub(super) struct Words {
     pub kv_off: u64,
 }
 
-/// Whether the shape and hardware allow the kernel: single-query decode, `dk` and `dv` multiples of 64 (`dk <= 576`),
-/// an f16 latent (f16 / bf16 / f32 queries) or a bf16 latent on a native-bfloat-matrix GPU, a 16-byte aligned latent.
+/// Whether the shape and hardware allow the kernel: decode/verify `tq in 1..=4`, `dk` and `dv` multiples of 64
+/// (`dk <= 576`), an f16 latent (f16 / bf16 / f32 queries) or a bf16 latent on a native-bfloat-matrix GPU, and a
+/// 16-byte aligned latent.
 fn applies(caps: &kernels::GpuCaps, tq: u32, s: &Shape, (q_dt, kv_dt): (Dtype, Dtype), kv_off: u64) -> bool {
     let kv_ok = match kv_dt {
         Dtype::F16 => true,
@@ -88,7 +89,7 @@ fn applies(caps: &kernels::GpuCaps, tq: u32, s: &Shape, (q_dt, kv_dt): (Dtype, D
         _ => false,
     };
     !knobs().scalar
-        && tq == 1
+        && (1..=crate::eval::params::ATTN_DECODE_MAX_TQ as u32).contains(&tq)
         && caps.simdgroup_f16_f32
         && kv_ok
         && matches!(q_dt, Dtype::F16 | Dtype::BF16 | Dtype::F32)
@@ -103,17 +104,19 @@ fn split_count(k_end: usize) -> usize {
     k_end.div_ceil(KEYS_PER_SPLIT).clamp(1, MLA_MAX_SPLITS)
 }
 
-/// How the `b * h` rows share the scratch: `None` when all fit in one dispatch pair, otherwise `Some(heads)`, the heads
-/// per dispatch pair (a multiple of 8 unless `h` is smaller, one batch element per pair). Also returns the scratch bytes.
-fn plan(b: usize, h: usize, per_row_bytes: usize) -> Result<(Option<usize>, usize)> {
+/// How the `b * h * tq` rows share the scratch: `None` when all fit in one dispatch pair, otherwise `Some(heads)`, the
+/// whole heads per dispatch pair (so `qi == 0` at every chunk start; 8-aligned when `>= 8`, else `>= 1`, one batch
+/// element per pair). Also returns the scratch bytes.
+fn plan(b: usize, h: usize, tq: usize, per_row_bytes: usize) -> Result<(Option<usize>, usize)> {
     let too_big = || Error::Unsupported("FastMlaAttention scratch size overflow".into());
-    let rows = b.checked_mul(h).ok_or_else(too_big)?;
-    let total = rows.checked_mul(per_row_bytes).ok_or_else(too_big)?;
+    let per_head = tq.checked_mul(per_row_bytes).ok_or_else(too_big)?;
+    let total = b.checked_mul(h).and_then(|bh| bh.checked_mul(per_head)).ok_or_else(too_big)?;
     if total <= MLA_SCRATCH_CAP_BYTES {
         return Ok((None, total.max(4)));
     }
-    let heads = ((MLA_SCRATCH_CAP_BYTES / per_row_bytes.max(1)) & !7).max(8).min(h);
-    Ok((Some(heads), heads.checked_mul(per_row_bytes).ok_or_else(too_big)?))
+    let max_heads = MLA_SCRATCH_CAP_BYTES / per_head.max(1);
+    let heads = if max_heads >= 8 { max_heads & !7 } else { max_heads.max(1) }.min(h);
+    Ok((Some(heads), heads.checked_mul(per_head).ok_or_else(too_big)?.max(4)))
 }
 
 /// The 64-byte `T1MlaParams` block (`splits` is the 9th `u32`).
@@ -139,7 +142,8 @@ pub(super) fn encode(
     (ptag, qtag): (&str, &str),
     (ins, out, scratch): (&[Arc<Storage>], &Storage, &mut Vec<Arc<Storage>>),
 ) -> Result<Option<usize>> {
-    let k_end = if w.causal { s.tk.min(w.offset as usize + 1) } else { s.tk };
+    let tq = w.tq as usize;
+    let k_end = if w.causal { s.tk.min((w.offset as usize).saturating_add(tq)) } else { s.tk };
     if k_end < knobs().min_keys || !applies(&ctx.caps, w.tq, &s, (q_dt, kv_dt), w.kv_off) {
         return Ok(None);
     }
@@ -155,24 +159,31 @@ pub(super) fn encode(
         .checked_mul(s.dv + 2)
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(|| Error::Unsupported("FastMlaAttention scratch size overflow".into()))?;
-    let (chunk_heads, bytes) = plan(s.b, s.h, per_row)?;
+    let (chunk_heads, bytes) = plan(s.b, s.h, tq, per_row)?;
     let partials = Arc::new(Storage::alloc(bytes)?);
     let kv_bs = (s.tk * s.dk) as u64;
     let q_elem = q_dt.size();
 
     let run = |cb: usize, ch: usize, q_off: u64, kv_off: u64, o_byte_off: usize| -> Result<()> {
         let pb = params(&w, (cb, ch), splits, kv_bs, (q_off, kv_off))?;
+        let chunk_rows = cb
+            .checked_mul(ch)
+            .and_then(|v| v.checked_mul(tq))
+            .ok_or_else(|| Error::Unsupported("FastMlaAttention row count overflow".into()))?;
+        let head_rows = ch
+            .checked_mul(tq)
+            .ok_or_else(|| Error::Unsupported("FastMlaAttention row count overflow".into()))?;
         enc.set_pipeline(&mm_pso);
         enc.set_buffer(0, ins[0].buffer(), 0);
         enc.set_buffer(1, ins[1].buffer(), 0);
         enc.set_buffer(2, partials.buffer(), 0);
         enc.set_bytes(3, &pb);
-        enc.dispatch_threadgroups(MTLSize::new(splits, ch.div_ceil(8), cb), MTLSize::x(threads));
+        enc.dispatch_threadgroups(MTLSize::new(head_rows.div_ceil(8), splits, cb), MTLSize::x(threads));
         enc.set_pipeline(&red_pso);
         enc.set_buffer(0, partials.buffer(), 0);
         enc.set_buffer(1, out.buffer(), o_byte_off);
         enc.set_bytes(2, &pb);
-        enc.dispatch_threadgroups(MTLSize::new(s.dv.div_ceil(32), cb * ch, 1), MTLSize::x(256));
+        enc.dispatch_threadgroups(MTLSize::new(s.dv.div_ceil(32), chunk_rows, 1), MTLSize::x(256));
         Ok(())
     };
     let dispatches = match chunk_heads {
@@ -186,7 +197,7 @@ pub(super) fn encode(
                 let mut h0 = 0;
                 while h0 < s.h {
                     let ch = (s.h - h0).min(step);
-                    let row = bi * s.h + h0;
+                    let row = (bi * s.h + h0) * tq;
                     run(1, ch, w.q_off + (row * s.dk) as u64, w.kv_off + (bi * s.tk * s.dk) as u64, row * s.dv * q_elem)?;
                     n += 2;
                     h0 += ch;
@@ -217,17 +228,52 @@ mod tests {
 
     #[test]
     fn scratch_plan_is_capped() -> Result<()> {
-        // GLM-sized batch 1 fits in one dispatch pair
+        // GLM-sized batch 1 fits in one dispatch pair for both tq=1 and tq=4
         let row = split_count(32768) * 514 * 4;
-        assert_eq!(plan(1, 20, row)?.0, None);
-        // batch 8, 128 heads, 32k keys: 270 MB in one go, so chunks of whole 8-head groups under the cap
-        let (chunk, bytes) = plan(8, 128, row)?;
+        assert_eq!(plan(1, 20, 1, row)?.0, None);
+        assert_eq!(plan(1, 20, 4, row)?.0, None);
+        // batch 8, 128 heads, 32k keys: chunks of whole 8-head groups under the cap
+        let (chunk, bytes) = plan(8, 128, 1, row)?;
         let step = chunk.ok_or(Error::Internal("expected chunking".into()))?;
         assert!(step % 8 == 0 && (8..=128).contains(&step));
         assert!(bytes <= MLA_SCRATCH_CAP_BYTES, "{bytes}");
-        assert!(plan(usize::MAX, 2, 4).is_err());
-        // fewer than 8 heads with a huge row still returns a usable chunk
-        assert_eq!(plan(1, 3, MLA_SCRATCH_CAP_BYTES + 1)?.0, Some(3));
+        // Multi-query tq=4 chunks in whole heads so qi==0 at every chunk start
+        let (chunk4, bytes4) = plan(8, 128, 4, row)?;
+        let step4 = chunk4.ok_or(Error::Internal("expected tq=4 chunking".into()))?;
+        assert!(step4 % 8 == 0 && (8..=128).contains(&step4));
+        assert!(bytes4 <= MLA_SCRATCH_CAP_BYTES, "{bytes4}");
+        // When max_heads < 8 (e.g. per_head = cap / 3), plan returns whole heads < 8 without exceeding cap
+        let (chunk_sm, bytes_sm) = plan(1, 16, 4, MLA_SCRATCH_CAP_BYTES / 12)?;
+        assert_eq!(chunk_sm, Some(3));
+        assert!(bytes_sm <= MLA_SCRATCH_CAP_BYTES, "{bytes_sm}");
+        assert!(plan(usize::MAX, 2, 1, 4).is_err());
+        assert!(plan(1, 2, usize::MAX, 4).is_err());
+        // Huge single-head row still returns a usable 1-head chunk
+        assert_eq!(plan(1, 3, 1, MLA_SCRATCH_CAP_BYTES + 1)?.0, Some(1));
+        assert_eq!(plan(1, 3, 4, MLA_SCRATCH_CAP_BYTES + 1)?.0, Some(1));
         Ok(())
+    }
+
+    #[test]
+    fn applies_accepts_tq_1_to_4_and_rejects_out_of_range() {
+        let caps = kernels::GpuCaps {
+            simdgroup_f16_f32: true,
+            simdgroup_bf16: true,
+            ..Default::default()
+        };
+        let s = Shape { b: 1, h: 20, tk: 4096, dk: 576, dv: 512 };
+        assert!(!applies(&caps, 0, &s, (Dtype::F16, Dtype::F16), 0));
+        for tq in 1u32..=4 {
+            assert!(applies(&caps, tq, &s, (Dtype::F16, Dtype::F16), 0), "tq={tq} f16");
+            assert!(applies(&caps, tq, &s, (Dtype::F32, Dtype::F16), 0), "tq={tq} f32/f16");
+            assert!(applies(&caps, tq, &s, (Dtype::BF16, Dtype::BF16), 0), "tq={tq} bf16");
+            assert!(!applies(&caps, tq, &s, (Dtype::F32, Dtype::F32), 0), "tq={tq} f32 latent refused");
+            assert!(!applies(&caps, tq, &s, (Dtype::F16, Dtype::F16), 4), "tq={tq} unaligned kv_off refused");
+        }
+        assert!(!applies(&caps, 5, &s, (Dtype::F16, Dtype::F16), 0));
+        assert!(!applies(&caps, 16, &s, (Dtype::F16, Dtype::F16), 0));
+        let no_bf16 = kernels::GpuCaps { simdgroup_f16_f32: true, simdgroup_bf16: false, ..Default::default() };
+        assert!(!applies(&no_bf16, 4, &s, (Dtype::BF16, Dtype::BF16), 0));
+        assert!(applies(&no_bf16, 4, &s, (Dtype::BF16, Dtype::F16), 0));
     }
 }

@@ -95,29 +95,29 @@ impl T1FlashAttnAsymParams {
     }
 }
 
-struct T1FlashDecodeParams {
-    b: u32,
-    h: u32,
-    hkv: u32,
-    tq: u32,
-    tk: u32,
-    d: u32,
-    offset: u32,
-    window: u32,
-    causal: u32,
-    splits: u32,
-    row_words: u32,
-    group: u32,
-    scale: f32,
-    direct_out: u32,
-    kv_hs: u64,
-    k_off: u64,
-    v_off: u64,
-    q_off: u64,
+pub(super) struct T1FlashDecodeParams {
+    pub(super) b: u32,
+    pub(super) h: u32,
+    pub(super) hkv: u32,
+    pub(super) tq: u32,
+    pub(super) tk: u32,
+    pub(super) d: u32,
+    pub(super) offset: u32,
+    pub(super) window: u32,
+    pub(super) causal: u32,
+    pub(super) splits: u32,
+    pub(super) row_words: u32,
+    pub(super) group: u32,
+    pub(super) scale: f32,
+    pub(super) direct_out: u32,
+    pub(super) kv_hs: u64,
+    pub(super) k_off: u64,
+    pub(super) v_off: u64,
+    pub(super) q_off: u64,
 }
 
 impl T1FlashDecodeParams {
-    fn to_bytes(&self) -> [u8; 88] {
+    pub(super) fn to_bytes(&self) -> [u8; 88] {
         let mut out = [0u8; 88];
         out[0..4].copy_from_slice(&self.b.to_ne_bytes());
         out[4..8].copy_from_slice(&self.h.to_ne_bytes());
@@ -193,6 +193,11 @@ fn encode_flash_decode(
         AttnMask::Causal { offset, window } => (1u32, offset, window),
         AttnMask::BidirectionalWindow { .. } => return Err(bidirectional_refused()),
     };
+    if let Some(n) = super::fast_attn_mq::try_encode_flash_decode_mq(
+        ctx, enc, scale_bits, (causal, offset, window), node, inputs, ins, out, scratch, kv_hs, gated,
+    )? {
+        return Ok(n);
+    }
     let rows = b * h * tq;
     let vis_est = if window > 0 { tk.min(window as usize) } else { tk };
     let splits = flash_decode_splits(vis_est, rows, d);

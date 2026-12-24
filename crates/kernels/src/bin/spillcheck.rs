@@ -316,10 +316,11 @@ fn decode_kernel_names(simdgroup_bf16: bool) -> Vec<String> {
         names.push(format!("t1_moe_combine_sigmoid_add_{ltag}_{dtag}"));
         names.push(format!("t1_moe_route_softmax_{ltag}_{dtag}"));
     }
-    // flash_decode_t1.metal: decode + batch (5 KV dtags x 4 D), q8 (3 x 4), reduce/gated (3)
+    // flash_decode_t1.metal + flash_decode_mq_t1.metal: decode + mq + batch (5 KV dtags x 4 D), q8 (3 x 4), reduce/gated (3)
     for dt in KV_DTYPES {
         for d in FLASH_DECODE_D {
             names.push(format!("t1_attn_flash_decode_d{d}_{dt}"));
+            names.push(format!("t1_attn_flash_decode_mq_d{d}_{dt}"));
             names.push(format!("t1_attn_flash_decode_batch_d{d}_{dt}"));
         }
     }
@@ -471,6 +472,7 @@ mod tests {
             "t1_moe_gguf_bucket_qmv_q6_k_f32",
             "t1_moe_gguf_bucket_qmv_act_mxfp4_bf16",
             "t1_attn_flash_decode_d64_f32",
+            "t1_attn_flash_decode_mq_d128_f16",
             "t1_attn_flash_decode_q8_d512_bf16",
             "t1_attn_flash_decode_reduce_f32",
             "t1_attn_flash_decode_reduce_gated_bf16",
@@ -567,7 +569,7 @@ mod tests {
         assert_eq!(count("t1_moe_gguf_bucket_qmv_"), 132);
         assert_eq!(count("t1_moe_gguf_q40_"), 12);
         assert_eq!(count("t1_moe_gguf_q4k_"), 9);
-        assert_eq!(count("t1_attn_flash_decode_"), 58);
+        assert_eq!(count("t1_attn_flash_decode_"), 78);
         assert_eq!(count("t1_attn_radix_trunk_"), 14);
         assert_eq!(count("t1_attn_pv_"), 8);
         assert_eq!(count("t1_attn_mla_decode_mm_"), 4);
@@ -582,10 +584,10 @@ mod tests {
         assert_eq!(count("t1_moe_route_v3_topk_"), 3);
         assert_eq!(count("t1_moe_route_softmax_"), 5);
         assert_eq!(count("t1_moe_combine_sigmoid_"), 10);
-        assert_eq!(names.len(), 742);
+        assert_eq!(names.len(), 762);
 
         let no_bf16 = decode_kernel_names(false);
-        assert_eq!(no_bf16.len(), 740);
+        assert_eq!(no_bf16.len(), 760);
         assert!(!no_bf16.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16" || n == "t1_attn_mla_decode_mm_f32_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_bf16"));
         assert!(names.iter().any(|n| n == "t1_attn_mla_decode_mm_f32_bf16"));
