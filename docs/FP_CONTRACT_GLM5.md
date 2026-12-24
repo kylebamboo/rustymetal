@@ -3,7 +3,9 @@
 The hybrid GLM-5 loader handles the `glm5next`, `glm5-next`, and `glm_loop` GGUF architecture tags.
 `glm_moe_dsa` uses DeepSeek2 unless it has indexer head-count or type metadata, or an
 `.indexer_q.weight` tensor. Those markers select the hybrid loader. The rules below cover
-that loader’s main and MTP DSA blocks.
+that loader’s main and MTP DSA blocks. The [MTP serving contract](FP_CONTRACT_SAMPLING_EXT.md#4-mtp-depth-and-draft-head-in-serve)
+covers adaptive depth and the optional draft projection gathered from the first MTP block's
+head projection, with the main LM head as fallback.
 [Architecture tags](../crates/rustymetal/src/gguf/config.rs) · [Loader dispatch](../crates/rustymetal/src/gguf/model.rs)
 
 ## Projections and key preprocessing

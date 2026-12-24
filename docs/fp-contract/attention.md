@@ -137,10 +137,12 @@ See [the validator and encoder](../../crates/rustymetal/src/eval/fast_qkv_rope.r
   uses `t1_store_exact`. V with unit RMSNorm uses weight one and skips rotation. Raw V uses a
   bit-copy transpose, preserving signed zeros and special-value payloads.
   [Metal implementation](../../crates/kernels/src/msl/fast/qkv_norm_rope_t1.metal)
-- Model dispatch requires Fast GPU execution, enabled Fast fusion, and eligible inputs. The
-  generic attention path also requires Q and K norms, no output gate, and no query temperature.
-  Gemma 4 disables this fusion for pre-MLP probes. Its shared-KV layers fuse Q only, and its
-  non-shared layers fuse Q/K plus unit V RMSNorm.
+- Model dispatch requires Fast GPU execution, enabled Fast fusion, eligible inputs, and
+  `T >= T1_QKV_NORM_ROPE_MIN_T` (`2`). Shorter sequences use the unfused preparation path.
+  The direct `Array::try_fast_qkv_rms_norm_rope` builder accepts `T = 1` for otherwise
+  eligible inputs. The generic attention path also requires Q and K norms, no output gate,
+  and no query temperature. Gemma 4 disables this fusion for pre-MLP probes. Its shared-KV
+  layers fuse Q only, and its non-shared layers fuse Q/K plus unit V RMSNorm.
   [Generic model](../../crates/rustymetal/src/nn/model.rs) · [Gemma 4](../../crates/rustymetal/src/gemma4.rs)
 - The finite-value parity tests use `abs(got - ref) <= tol + tol * abs(ref)` with `tol`
   equal to `1e-4` for F32, `3e-3` for F16, and `1.5e-2` for BF16. They also check same-schedule

@@ -61,6 +61,7 @@ Vision: `rustymetal serve --mmproj mmproj-BF16.gguf gemma-4-26B-A4B-it-Q4_0.gguf
 | Tool calling | Qwen/Hermes JSON, Qwen XML, Llama, Gemma 4, DeepSeek, Kimi, GLM, Mistral (all variants), Muse, Inkling 2, gpt-oss Harmony, MiniCPM5, LFM2, plus a Generic polyfill (14 `ToolFamily` variants) |
 | APIs | OpenAI (chat, completions, responses, embeddings, rerank), Anthropic messages, Ollama; JSON schema / GBNF grammars; multi-model router |
 | Training | LoRA, QLoRA, DoRA, LoRA+, IA3, DPO/SimPO/ORPO, full fine-tune, imatrix, steering, abliteration |
+| Speculative serving | Adaptive NextN/MTP depth and optional reduced-vocabulary greedy drafts for supported heads. [Serving reference](docs/SERVE_REFERENCE.md#speculative-decoding) |
 
 ### Known limitations
 

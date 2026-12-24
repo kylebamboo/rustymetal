@@ -8,7 +8,7 @@ hybrid + `SparseMoe` decoder:
 2. **Lightning-Indexer Sparse Attention (QSA)** (`indexer.*`, pooled block scoring + deterministic `top_k` key mask).
 3. **N-gram Hashed Per-Layer Embeddings (PLE)** (`ple_*` + sliced memory-mapped `per_layer_token_embd`).
 
-Every operation below is a fixed composition of existing T2 primitives (`reference::qwen4` / `Array`),
+In Exact mode, these paths are fixed compositions of existing T2 primitives (`reference::qwen4` / `Array`),
 so `Device::Gpu` and `Device::Cpu` produce identical bits on every run, and reverse-mode autodiff
 (`value_and_grad` / `LoraTrainer`) differentiates through the continuous paths automatically.
 Dedicated schedules of those bits: T2 `Prim::HcReduce` / `Prim::HcCombine` (`rx_hc_reduce` /
@@ -227,18 +227,24 @@ Multi-Token Prediction (MTP) draft head predicting token $t_{p+2}$ from main-dec
      $K \ge 2$ autoregressive MTP draft steps.
 3. **MTP Output Mixer and Shared LM Head:**
    - `(h_mtp, _) = hc_mix(res_mtp, nextn.hc_head_norm, nextn.hc_head_down, nextn.hc_head_up)` (`[B, T, D]`).
-   - `draft_logits = lm_head(h_mtp)` (`[B, T, V]`, sharing the main decoder's `output.weight` / tied embeddings).
-4. **0-ULP Lossless Speculative Verification:**
-   - Every operation in steps 1–3 is a fixed composition of Tier T2 primitives (`Device::Gpu == Device::Cpu` 0-ULP).
+   - The full projection is `draft_logits = lm_head(h_mtp)` (`[B, T, V]`, sharing the main decoder's
+     `output.weight` / tied embeddings). With a pruned draft head, eligible serving rows
+     project into the RMVF subset and remap argmax to a vocabulary ID before verification.
+     [Draft projection contract](FP_CONTRACT_SAMPLING_EXT.md#rmvf-v1-and-draft-projection)
+4. **MTP execution modes and speculative verification**
+   - In Exact mode, steps 1–3 are a fixed composition of Tier T2 primitives
+     (`Device::Gpu == Device::Cpu` at 0 ULP). Both the full and RMVF draft projections use
+     the model's effective matmul. In Fast mode, this selects `MatmulImpl::Fast`, and the
+     single-slot and batched MTP decoder paths enable eligible Fast attention.
    - During prompt prefill and post-verify KV advances (`Qwen4MtpHead::populate_state_only`), only the
      1-layer indexer (`QsaIndexer::record_keys_only`) and attention K/V weight rows (`Projections::forward_from(1)`)
      are evaluated (`0-ULP` identical cache state to `forward_step`), skipping `yq`/`gate`, `QsaSelect`,
      `QsaAttention`, `o_proj`, and `blk.N`'s `SparseMoe` FFN.
-   - During generation (`rustymetal serve`, `generate --mtp`), MTP draft tokens $[d_1, \dots, d_K]$
-     (optionally constrained via zero-allocation `GrammarDraftProbe` + deterministic forced-token
-     lookahead in `Qwen4MtpHead::propose_draft_with_grammar`) are verified in one batched main-decoder
-     call `cache.forward_speculative(model, &[t_L, d_1, ...])` using the exact target sampler
-     (`sample_chain` + committed `GrammarSession`) at each row $i$ and zero-reforward O(1)
-     `truncate_speculative` / `Qwen4MtpState::truncate` rollback on mismatch. By Tier T2 `M`-invariance
-     and causal masking, accepted tokens and sampler states are **0-ULP bit-identical** to single-token
-     non-speculative decoding.
+   - Single-slot serving and `generate --mtp` verify drafts with
+     `cache.forward_speculative(model, &[t_L, d_1, ...])`. Batched serving uses a ragged
+     main-decoder pass through `forward_batch_by_adapter` and verifies each slot's draft
+     against its own logit rows. Both paths use the target sampler at each verification
+     position, including the committed grammar state when active in serving. On mismatch,
+     the target cache truncates to the verified prefix and MTP state follows the accepted tokens.
+   - In Exact mode, Tier T2 `M`-invariance and causal masking give bit-identical tokens and
+     sampler states against single-token non-speculative decoding.

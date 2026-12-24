@@ -119,7 +119,8 @@ $$x^{(0)} = R_{\mathrm{dt}}\!\bigl(\text{f32}(\mathrm{embed}(\text{tokens})) \cd
 
 ### 2.3 Per-Layer Attention, `k_eq_v`, Parameterless V-Norm, and `scale = 1.0`
 
-Eligible Fast GPU layers fuse per-head normalization, RoPE, and the head-major transpose.
+Eligible Fast GPU layers fuse per-head normalization, RoPE, and the head-major transpose at `T >= 2`.
+Single-token forwards use the unfused preparation path.
 Non-shared layers run the Q/K/V variant with parameterless V RMSNorm, including when the raw K
 projection also supplies V. Shared-KV layers run the Q-only variant and read K/V from their donor.
 Pre-MLP probes use the unfused preparation path.
