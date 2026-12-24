@@ -352,8 +352,9 @@ fn lfm2_fast_decode_fuses_shortconv_add_norm_and_moe_and_drops_dispatches() {
     );
 
     // Prefill (T = 65 > 1) evaluates block-by-block inside `forward_hidden`, so inspect the real
-    // GPU kernel profile: all 18 ShortConv layers fuse and drop dispatches/barriers cleanly.
-    let measure_prefill = |unfused: bool| -> (usize, usize, usize) {
+    // GPU kernel profile: all 18 ShortConv layers fuse, drop dispatches cleanly, and keep O(1)
+    // detached `LinearState::conv` storage (matching unfused `cache.bytes()`).
+    let measure_prefill = |unfused: bool| -> (usize, usize, usize, usize) {
         let _guard = unfused.then(NoFastFusionGuard::enable);
         let mut cache = m8.new_cache();
         let toks: Vec<u32> = (0..65u32).collect();
@@ -370,14 +371,18 @@ fn lfm2_fast_decode_fuses_shortconv_add_norm_and_moe_and_drops_dispatches() {
             .into_iter()
             .find(|(n, _, _)| n == "t1_lfm2_shortconv")
             .map_or(0, |(_, c, _)| c);
-        (dispatches, barriers, sc_count)
+        (dispatches, barriers, sc_count, cache.bytes())
     };
-    let (pd_unfused, pb_unfused, psc_unfused) = measure_prefill(true);
-    let (pd_fused, pb_fused, psc_fused) = measure_prefill(false);
+    let (pd_unfused, pb_unfused, psc_unfused, pbytes_unfused) = measure_prefill(true);
+    let (pd_fused, pb_fused, psc_fused, pbytes_fused) = measure_prefill(false);
     assert_eq!(psc_unfused, 0, "force_no_fast_fusion(true) must emit 0 t1_lfm2_shortconv prefill dispatches");
     assert_eq!(psc_fused, 18, "48-block LFM2-8B-A1B T=65 prefill must fuse all 18 ShortConv layers");
+    assert_eq!(
+        pbytes_fused, pbytes_unfused,
+        "48-block LFM2-8B-A1B T=65 prefill cache.bytes() must stay O(1) detached (fused={pbytes_fused} vs unfused={pbytes_unfused})"
+    );
     assert!(
-        pd_fused + 50 <= pd_unfused,
+        pd_fused + 35 <= pd_unfused,
         "48-block LFM2-8B-A1B T=65 prefill dispatches: unfused={pd_unfused} -> fused={pd_fused} (barriers: {pb_unfused} -> {pb_fused})"
     );
 }

@@ -94,6 +94,7 @@ impl ShortConv {
                 .is_some_and(|n| u32::try_from(n).is_ok())
         {
             let (y, next) = crate::eval::fast_shortconv::try_fast_lfm2_shortconv(&proj, &st.conv, &self.conv_w, b, k, d)?;
+            let next = if t > 1 { next.try_copy()? } else { next };
             let out = self.out_proj.forward_with(&y.try_astype(h.dtype())?, mm)?;
             return Ok((out, LinearState { conv: next, s: st.s.clone() }));
         }

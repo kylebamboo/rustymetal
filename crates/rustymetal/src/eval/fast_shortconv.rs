@@ -89,6 +89,11 @@ pub(crate) fn encode_lfm2_shortconv_gpu(
             "FastLfm2ShortConv requires 2-D packed output [B*(T+K-1), D]".into(),
         ));
     };
+    if k < 2 || inputs.len() < 3 || ins.len() < 3 {
+        return Err(Error::Internal(
+            "FastLfm2ShortConv requires k >= 2 and 3 input buffers".into(),
+        ));
+    }
     if total_rows == 0 || d == 0 || b == 0 || t == 0 {
         return Ok(0);
     }
