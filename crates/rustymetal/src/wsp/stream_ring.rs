@@ -459,7 +459,16 @@ impl StreamRing {
                     }
                     let mut load_err: Option<Error> = None;
                     for t in &plan.tensors {
-                        let shard = &cat.shards[t.shard_idx];
+                        let Some(shard) = cat.shards.get(t.shard_idx) else {
+                            load_err = Some(Error::InvalidArgument(format!(
+                                "wsp: layer {} tensor {:?} shard_idx {} out of range ({})",
+                                plan.layer_idx,
+                                t.name,
+                                t.shard_idx,
+                                cat.shards.len()
+                            )));
+                            break;
+                        };
                         if let Err(e) = storage.read_exact_from_file_at(t.dst_offset, &shard.file, t.file_offset, t.byte_len) {
                             load_err = Some(map_pread_error(e, &shard.path, t.file_offset, t.byte_len));
                             break;
@@ -497,6 +506,27 @@ impl StreamRing {
                 "wsp: layer {} requires {} bytes, exceeding ring slot capacity {}",
                 plan.layer_idx, plan.total_bytes, self.slot_bytes
             )));
+        }
+        let n_shards = self.catalog.shard_count();
+        for t in &plan.tensors {
+            if t.shard_idx >= n_shards {
+                return Err(Error::InvalidArgument(format!(
+                    "wsp: layer {} tensor {:?} shard_idx {} out of range ({n_shards})",
+                    plan.layer_idx, t.name, t.shard_idx
+                )));
+            }
+            if t.dst_offset.checked_add(t.byte_len).is_none_or(|end| end > self.slot_bytes) {
+                return Err(Error::InvalidArgument(format!(
+                    "wsp: layer {} tensor {:?} range [{}, +{}) exceeds ring slot capacity {}",
+                    plan.layer_idx, t.name, t.dst_offset, t.byte_len, self.slot_bytes
+                )));
+            }
+            if t.file_offset.checked_add(t.byte_len as u64).is_none() {
+                return Err(Error::InvalidArgument(format!(
+                    "wsp: layer {} tensor {:?} file offset {} + {} overflows u64",
+                    plan.layer_idx, t.name, t.file_offset, t.byte_len
+                )));
+            }
         }
         let mut st = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         if st.worker_panicked || !st.worker_alive {

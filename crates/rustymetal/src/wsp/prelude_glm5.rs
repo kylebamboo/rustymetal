@@ -53,6 +53,9 @@ struct GlmLoopPreludeCfg {
     idx_topk: usize,
     idx_k_norm_eps: f32,
     share_groups: Vec<Option<usize>>,
+    indexer_is_full: Vec<bool>,
+    loop_start: usize,
+    hc_mult: usize,
 }
 
 fn parse_glm_loop_cfg(root: &Json, num_layers: usize) -> Result<GlmLoopPreludeCfg> {
@@ -131,14 +134,22 @@ fn parse_glm_loop_cfg(root: &Json, num_layers: usize) -> Result<GlmLoopPreludeCf
     let idx_k_norm_eps = get_f("index_k_norm_eps").unwrap_or(1e-6) as f32;
 
     let mut share_groups = vec![None; num_layers];
+    let mut indexer_is_full = vec![false; num_layers];
     if let Some(arr) = cfg.get("indexer_types").and_then(Json::as_array) {
+        if arr.len() != num_layers {
+            return Err(Error::Format(format!(
+                "glm_loop: indexer_types length {} != num_hidden_layers {num_layers}",
+                arr.len()
+            )));
+        }
         let mut cur_gid: Option<usize> = None;
         let mut next_gid = 0usize;
-        for (i, v) in arr.iter().take(num_layers).enumerate() {
+        for (i, v) in arr.iter().enumerate() {
             match v.as_str() {
                 Some("full") => {
                     cur_gid = Some(next_gid);
                     share_groups[i] = cur_gid;
+                    indexer_is_full[i] = true;
                     next_gid += 1;
                 }
                 Some("shared") => {
@@ -149,10 +160,42 @@ fn parse_glm_loop_cfg(root: &Json, num_layers: usize) -> Result<GlmLoopPreludeCf
                     })?;
                     share_groups[i] = Some(g);
                 }
-                _ => {}
+                Some("none" | "" | "dense") => {}
+                Some(other) => {
+                    return Err(Error::Format(format!("glm_loop: unknown indexer_type {other:?}")));
+                }
+                None => {
+                    return Err(Error::Format("glm_loop: indexer_types entry not a string".into()));
+                }
             }
         }
     }
+
+    let hc_mult = get_u("hc_mult").unwrap_or(1);
+    if hc_mult == 0 {
+        return Err(Error::InvalidArgument("Glm5LoopConfig: looped execution requires hc_mult == 1, got 0".into()));
+    }
+    let loop_start = get_u("loop_start")
+        .or_else(|| get_u("loop_region_start"))
+        .unwrap_or(if num_layers == 78 { 26 } else { 0 });
+    let loop_end = get_u("loop_end")
+        .or_else(|| get_u("loop_region_end"))
+        .unwrap_or(if num_layers == 78 { 54 } else { 0 });
+    let loop_cycles = get_u("loop_cycles").or_else(|| get_u("num_loop_cycles")).unwrap_or(2);
+    let loop_swa_window = get_u("loop_swa_window").or_else(|| get_u("sliding_window")).unwrap_or(128);
+    if hc_mult > 1 {
+        return Err(Error::Unsupported(format!(
+            "wsp prelude: streamed glm_loop prelude does not support hc_mult={hc_mult} > 1 in Slice 2"
+        )));
+    }
+    let loop_cfg = crate::glm5::Glm5LoopConfig {
+        loop_start,
+        loop_end,
+        loop_cycles,
+        loop_swa_window,
+        loop_gate_norm_cast_bf16: true,
+    };
+    loop_cfg.validate(num_layers, hc_mult, None)?;
 
     Ok(GlmLoopPreludeCfg {
         hidden,
@@ -173,6 +216,9 @@ fn parse_glm_loop_cfg(root: &Json, num_layers: usize) -> Result<GlmLoopPreludeCf
         idx_topk,
         idx_k_norm_eps,
         share_groups,
+        indexer_is_full,
+        loop_start,
+        hc_mult,
     })
 }
 
@@ -208,6 +254,9 @@ fn load_expert_stack(
     n_experts: usize,
     device: Device,
 ) -> Result<Experts> {
+    if n_experts == 0 {
+        return Err(Error::Format(format!("wsp prelude: {lp}.{proj} n_experts must be >= 1")));
+    }
     let stacked = format!("{lp}.mlp.experts.{proj}.weight");
     if lease.contains(&stacked) {
         return Ok(Experts::Dense { w: lease.array(&stacked)? });
@@ -217,20 +266,39 @@ fn load_expert_stack(
         .info(&first)
         .ok_or_else(|| Error::Format(format!("wsp prelude: missing expert tensor {first:?}")))?;
     let (out_f, in_f) = match first_info.shape.as_slice() {
-        &[o, i] => (o, i),
+        &[o, i] if o > 0 && i > 0 => (o, i),
         other => {
             return Err(Error::Format(format!(
-                "wsp prelude: expert {first:?} expected 2-D shape, got {other:?}"
+                "wsp prelude: expert {first:?} expected non-empty 2-D shape, got {other:?}"
             )));
         }
     };
+    let expected_w_bytes = out_f
+        .checked_mul(in_f)
+        .ok_or_else(|| Error::Format(format!("wsp prelude: expert {first:?} shape overflows usize")))?;
+    let total_elems = n_experts
+        .checked_mul(expected_w_bytes)
+        .ok_or_else(|| Error::Format(format!("wsp prelude: stacked expert {lp}.{proj} size overflows usize")))?;
+
     if first_info.dtype == "F8_E4M3" {
-        let mut all_bf16 = Vec::with_capacity(n_experts * out_f * in_f);
+        const COLS_PER_BLK: usize = 32;
+        if !in_f.is_multiple_of(COLS_PER_BLK) {
+            return Err(Error::Format(format!("wsp prelude: MXFP8 {first:?} in_f={in_f} not divisible by 32")));
+        }
+        let sb_cols = in_f / COLS_PER_BLK;
+        let mut all_bf16 = Vec::with_capacity(total_elems);
         for e in 0..n_experts {
             let wn = format!("{lp}.mlp.experts.{e}.{proj}.weight");
             let sn = format!("{lp}.mlp.experts.{e}.{proj}.weight_scale_inv");
-            let w_raw = lease.raw_bytes(&wn)?;
-            let s_raw = lease.raw_bytes(&sn)?;
+            let w_info = lease
+                .info(&wn)
+                .ok_or_else(|| Error::Format(format!("wsp prelude: missing expert tensor {wn:?}")))?;
+            if w_info.dtype != "F8_E4M3" || w_info.shape != [out_f, in_f] {
+                return Err(Error::Format(format!(
+                    "wsp prelude: expert {wn:?} dtype/shape ({}, {:?}) mismatches expected (F8_E4M3, [{out_f}, {in_f}])",
+                    w_info.dtype, w_info.shape
+                )));
+            }
             let s_info = lease
                 .info(&sn)
                 .ok_or_else(|| Error::Format(format!("wsp prelude: missing MXFP8 scale {sn:?}")))?;
@@ -240,11 +308,6 @@ fn load_expert_stack(
                     s_info.dtype
                 )));
             }
-            let cols_per_blk = 32usize;
-            if !in_f.is_multiple_of(cols_per_blk) {
-                return Err(Error::Format(format!("wsp prelude: MXFP8 {wn:?} in_f={in_f} not divisible by 32")));
-            }
-            let sb_cols = in_f / cols_per_blk;
             let row_div = if s_info.shape == [out_f, sb_cols] {
                 1usize
             } else if out_f.is_multiple_of(32) && s_info.shape == [out_f / 32, sb_cols] {
@@ -255,12 +318,42 @@ fn load_expert_stack(
                     s_info.shape
                 )));
             };
+            let expected_s_bytes = (out_f / row_div)
+                .checked_mul(sb_cols)
+                .ok_or_else(|| Error::Format(format!("wsp prelude: MXFP8 scale {sn:?} size overflow")))?;
+            let w_raw = lease.raw_bytes(&wn)?;
+            let s_raw = lease.raw_bytes(&sn)?;
+            if w_raw.len() != expected_w_bytes {
+                return Err(Error::Format(format!(
+                    "wsp prelude: expert {wn:?} byte length {} != expected {expected_w_bytes}",
+                    w_raw.len()
+                )));
+            }
+            if s_raw.len() != expected_s_bytes {
+                return Err(Error::Format(format!(
+                    "wsp prelude: MXFP8 scale {sn:?} byte length {} != expected {expected_s_bytes}",
+                    s_raw.len()
+                )));
+            }
+            if s_raw.contains(&0xff) {
+                return Err(Error::Format(format!(
+                    "glm_loop hf: {sn:?} contains UE8M0 NaN scale 0xff"
+                )));
+            }
             for r in 0..out_f {
-                let sr = r / row_div;
-                for c in 0..in_f {
-                    let q = w_raw[r * in_f + c];
-                    let sc = s_raw[sr * sb_cols + (c / cols_per_blk)];
-                    all_bf16.push(reference::fp::f32_to_bf16(mxfp8_dequant(q, sc)));
+                let w_row = &w_raw[r * in_f..(r + 1) * in_f];
+                let s_row = &s_raw[(r / row_div) * sb_cols..(r / row_div + 1) * sb_cols];
+                for (blk, &eb) in s_row.iter().enumerate() {
+                    let base = blk * COLS_PER_BLK;
+                    for &q in &w_row[base..base + COLS_PER_BLK] {
+                        let v = mxfp8_dequant(q, eb);
+                        if !v.is_finite() {
+                            return Err(Error::Unsupported(format!(
+                                "tensor {wn:?} non-finite MXFP8 element"
+                            )));
+                        }
+                        all_bf16.push(reference::fp::f32_to_bf16(v));
+                    }
                 }
             }
         }
@@ -270,9 +363,17 @@ fn load_expert_stack(
     }
     let mut parts = Vec::with_capacity(n_experts);
     for e in 0..n_experts {
-        let a = lease
-            .array(&format!("{lp}.mlp.experts.{e}.{proj}.weight"))?
-            .try_reshape(&[1, out_f, in_f])?;
+        let wn = format!("{lp}.mlp.experts.{e}.{proj}.weight");
+        let w_info = lease
+            .info(&wn)
+            .ok_or_else(|| Error::Format(format!("wsp prelude: missing expert tensor {wn:?}")))?;
+        if w_info.dtype != first_info.dtype || w_info.shape != [out_f, in_f] {
+            return Err(Error::Format(format!(
+                "wsp prelude: expert {wn:?} dtype/shape ({}, {:?}) mismatches expected ({}, [{out_f}, {in_f}])",
+                w_info.dtype, w_info.shape, first_info.dtype
+            )));
+        }
+        let a = lease.array(&wn)?.try_reshape(&[1, out_f, in_f])?;
         parts.push(a);
     }
     let refs: Vec<&Array> = parts.iter().collect();
@@ -284,8 +385,10 @@ fn load_expert_stack(
 fn load_glm_loop_dsa(
     lease: &RingLease,
     lp: &str,
+    layer_idx: usize,
     cfg: &GlmLoopPreludeCfg,
     share_group: Option<usize>,
+    require_full_indexer: bool,
 ) -> Result<Glm5DsaBlock> {
     let dc = &cfg.mla;
     let q_proj = if dc.q_lora_rank.is_some() {
@@ -366,6 +469,10 @@ fn load_glm_loop_dsa(
             rope_traditional: true,
             rope_at_tail: false,
         })
+    } else if require_full_indexer {
+        return Err(Error::Format(format!(
+            "glm_loop: layer {layer_idx} declared \"full\" indexer_type but DSA indexer weights or index_n_heads are missing"
+        )));
     } else {
         None
     };
@@ -444,6 +551,12 @@ pub(super) fn run_streaming_glm_loop_prelude(
     prefix: &str,
 ) -> Result<CachePreludeReport> {
     let gcfg = parse_glm_loop_cfg(cfg_root, spec.num_layers)?;
+    if slot > gcfg.loop_start {
+        return Err(Error::Unsupported(format!(
+            "wsp prelude: streamed glm_loop slot {slot} exceeds pre-loop boundary loop_start {}",
+            gcfg.loop_start
+        )));
+    }
     let dc = &gcfg.mla;
     let mut plans: Vec<LayerLoadPlan> = Vec::with_capacity(slot);
     for i in 0..slot {
@@ -499,7 +612,7 @@ pub(super) fn run_streaming_glm_loop_prelude(
             let input_norm = load_norm(&lease, &format!("{lp}.input_layernorm"), gcfg.rms_eps)?;
             let post_attn_norm =
                 load_norm(&lease, &format!("{lp}.post_attention_layernorm"), gcfg.rms_eps)?;
-            let dsa = load_glm_loop_dsa(&lease, &lp, &gcfg, gcfg.share_groups[i])?;
+            let dsa = load_glm_loop_dsa(&lease, &lp, i, &gcfg, gcfg.share_groups[i], gcfg.indexer_is_full[i])?;
             let mlp = load_glm_loop_ffn(&lease, &lp, i, &gcfg, opts.device)?;
 
             let h_in = input_norm.forward(&x)?;
@@ -541,6 +654,11 @@ pub(super) fn run_streaming_glm_loop_prelude(
                     }
                     dsa_sparse_mla(&q_lat, &kv_active, &ti, d_c, dc.attn_scale, 0, true)?
                 }
+                (None, None) if dsa.share_group.is_some() => {
+                    return Err(Error::InvalidArgument(
+                        "DSA shared layer executed before its share_group producer populated indices".into(),
+                    ));
+                }
                 (None, None) => q_lat.try_mla_attention(&kv_active, d_c, dc.attn_scale, 0, true)?,
             };
             let o_h = MatmulImpl::Exact.matmul(&o_lat, &dsa.w_uv.try_reshape(&[1, h, d_c, d_v])?)?;
@@ -579,7 +697,7 @@ pub(super) fn run_streaming_glm_loop_prelude(
         seq_len: opts.seq_len,
         loop_swa_window: spec.loop_swa_window,
         exec_mode: PRELUDE_EXEC_MODE.to_string(),
-        hc_mult: spec.hc_mult,
+        hc_mult: gcfg.hc_mult,
     };
     let bundle = PreludeBundle {
         meta: meta.clone(),
