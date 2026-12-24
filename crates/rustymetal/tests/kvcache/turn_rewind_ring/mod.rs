@@ -12,7 +12,7 @@
 
 #[allow(unused_imports)]
 pub(crate) use crate::tmp_path;
-mod models_exact;
+pub(crate) mod models_exact;
 
 use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, Header, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};

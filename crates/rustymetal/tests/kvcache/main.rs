@@ -398,6 +398,7 @@ fn quantised_attention_is_attention_over_the_dequantised_copy() {
     }
 }
 
+mod masked_tq4_persistence;
 mod models;
 
 mod paged_batch_decode;

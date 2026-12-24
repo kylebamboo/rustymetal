@@ -67,8 +67,9 @@ fn assert_recurrent_rewind_0ulp(
     assert_eq!(rw_bits, fresh_bits, "{label}: 0-ULP mismatch after host-blob rewind");
 }
 
-fn write_lfm2_gguf(path: &Path, layers: &str) {
-    let (d, nh, nkv, hd, k, ff, v) = (32usize, 4usize, 2usize, 8usize, 3usize, 48usize, 64usize);
+pub(crate) fn write_lfm2_gguf(path: &Path, layers: &str, hd: usize) {
+    let (nh, nkv, k, ff, v) = (4usize, 2usize, 3usize, 48usize, 64usize);
+    let d = nh * hd;
     let kv: Vec<u32> = layers.chars().map(|c| if c == 'A' { nkv as u32 } else { 0 }).collect();
     let md = vec![
         ("general.architecture".into(), Value::String("lfm2".into())),
@@ -129,14 +130,14 @@ fn lfm2_shortconv_allconv_hybrid_and_batched_decode_0ulp() {
     // 1. Heavy-conv + balanced-hybrid 0-ULP rewind (LFM2 requires at least one attention layer).
     for (tag, pat) in [("heavy_conv", "CCCA"), ("hybrid", "CACA")] {
         let p = TmpPath::new("rmx-rw-lfm2", &format!("{tag}.gguf"));
-        write_lfm2_gguf(&p, pat);
+        write_lfm2_gguf(&p, pat, 8);
         let mut model = Gguf::open(&p, Device::Gpu).unwrap().load_model().unwrap();
         assert_recurrent_rewind_0ulp(&mut model, &[2, 5, 9, 13, 17], &[21, 25, 29], &[31, 35, 39], tag);
     }
 
     // 2. Post-batched-decode slice-view capture eliminates oversized-parent aliasing and restores 0-ULP!
     let p = TmpPath::new("rmx-rw-lfm2", "batch.gguf");
-    write_lfm2_gguf(&p, "CACA");
+    write_lfm2_gguf(&p, "CACA", 8);
     let mut model = Gguf::open(&p, Device::Gpu).unwrap().load_model().unwrap();
     model.exec_mode = ExecMode::Exact;
     let kv_cfg = KvCacheConfig::default();
