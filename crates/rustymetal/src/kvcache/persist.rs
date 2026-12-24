@@ -20,6 +20,7 @@ pub(crate) const DEFAULT_MAX_ARRAY_BYTES: u64 = 4 << 30;
 /// Largest token / u32 list accepted on read.
 const MAX_U32S: u64 = 1 << 28;
 const NO_TRIM: u8 = u8::MAX;
+const SWA_RING_PLANE: u8 = 2;
 
 /// Streaming 64-bit checksum (word-wise multiply-rotate mix; chunking-independent).
 #[derive(Clone)]
@@ -414,12 +415,20 @@ impl KvCache {
                 }
             }
         } else {
-            for l in &self.layers {
+            for (i, l) in self.layers.iter().enumerate() {
                 match (len, l) {
                     (1.., Some((KvPlane::Single(k), KvPlane::Single(v)))) => {
-                        w.u8(1)?;
-                        w.array(Some(k), pos)?;
-                        w.array(Some(v), pos)?;
+                        let limit = self.layer_max_rows(i);
+                        if limit != usize::MAX {
+                            w.u8(SWA_RING_PLANE)?;
+                            w.usize(limit)?;
+                            w.usize(self.ring_end())?;
+                        } else {
+                            w.u8(1)?;
+                        }
+                        let keep = Some((2, len.min(limit)));
+                        w.array(Some(k), keep)?;
+                        w.array(Some(v), keep)?;
                     }
                     (1.., Some(_)) => {
                         return Err(Error::Internal("legacy v1 write_state encountered TQ4 plane".into()));
@@ -487,20 +496,55 @@ impl KvCache {
                 "KV state file version {version} cannot hydrate TQ4 KV cache (expected version 2)"
             )));
         }
+        let mut ring_highwater = len;
         let (layers, legacy_boundary_matched) = if version == 2 {
             super::tq4::persist::read_layers_v2(self, r, n, len, device, expected_dims, legacy_tq4)?
         } else {
-            let trim_len = (len > 0).then_some(len);
             let mut v = Vec::with_capacity(n);
             for i in 0..n {
                 match r.u8()? {
+                    0 if len > 0 && self.slot_layout(i).ring > 0 => {
+                        return Err(Error::Format("KV state: missing SWA ring plane".into()));
+                    }
                     0 => v.push(None),
-                    1 => {
-                        let k = r.kv_array(device, trim_len)?.ok_or_else(|| Error::Format("KV state: missing K".into()))?;
-                        let val = r.kv_array(device, trim_len)?.ok_or_else(|| Error::Format("KV state: missing V".into()))?;
-                        if k.ndim() != 4 || val.ndim() != 4 || k.shape()[2] < len || val.shape()[2] < len {
-                            return Err(Error::Format("KV state: K/V store shorter than its length".into()));
-                        }
+                    tag @ (1 | SWA_RING_PLANE) => {
+                        let limit = self.layer_max_rows(i);
+                        let rows = if tag == SWA_RING_PLANE {
+                            let saved_ring = r.usize()?;
+                            let end = r.usize()?;
+                            let window = self.slot_layout(i).window as usize;
+                            if limit == usize::MAX || saved_ring != limit || end < len
+                                || end.saturating_sub(limit) > len.saturating_add(1).saturating_sub(window)
+                            {
+                                return Err(Error::Format("KV state: incompatible SWA ring geometry or cursor".into()));
+                            }
+                            ring_highwater = ring_highwater.max(end);
+                            len.min(limit)
+                        } else {
+                            len
+                        };
+                        let trim = (rows > 0).then_some(rows);
+                        let read = |r: &mut StateReader<R>, what: &str| -> Result<Array> {
+                            let a = r.kv_array(device, trim)?.ok_or_else(|| Error::Format(format!("KV state: missing {what}")))?;
+                            if a.ndim() != 4 || a.shape()[2] < rows {
+                                return Err(Error::Format("KV state: K/V store shorter than its length".into()));
+                            }
+                            if tag == SWA_RING_PLANE && a.shape()[2] > limit {
+                                return Err(Error::Format("KV state: SWA store has excess physical rows".into()));
+                            }
+                            if tag == 1 && a.shape()[2] > limit {
+                                if len <= limit {
+                                    return a.try_slice(2, 0, len.min(limit))?.try_copy();
+                                }
+                                let cut = len % limit;
+                                let low = a.try_slice(2, len - cut, len)?;
+                                let high = a.try_slice(2, len - limit, len - cut)?;
+                                return if cut == 0 { high.try_copy() } else { Array::try_concatenate(&[&low, &high], 2) };
+                            }
+                            Ok(a)
+                        };
+                        let k = read(r, "K")?;
+                        let val = read(r, "V")?;
                         v.push(Some((KvPlane::Single(k), KvPlane::Single(val))));
                     }
                     tag => return Err(Error::Format(format!("KV state: unknown plane tag {tag} at layer {i}"))),
@@ -558,6 +602,7 @@ impl KvCache {
         self.capture_spec_steps = false;
         self.poisoned = false;
         self.len = len;
+        self.ring_highwater = if self.has_swa_rings() { ring_highwater } else { 0 };
         self.mm_pos = Default::default();
         Ok(legacy_boundary_matched)
     }
@@ -590,6 +635,8 @@ impl KvCache {
             .collect::<Result<_>>()?;
         let out = KvCache {
             config: self.config,
+            layer_layouts: self.layer_layouts.clone(),
+            ring_highwater: self.ring_highwater,
             layers,
             shared_trunk: None,
             trunk_len: 0,

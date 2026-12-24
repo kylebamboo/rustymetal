@@ -10,6 +10,8 @@ use reference::elementwise::{BinaryOp, UnaryOp};
 /// Query rows per head up to which attention uses the decode schedule (wide parallelism over keys)
 /// instead of prefill tiling. Shared across T2 attention, T2 flash, and T1 split-K decode.
 pub(crate) const ATTN_DECODE_MAX_TQ: usize = 4;
+/// Dense and Q8 T1 split-K verify cap. Row 16 can also use T1 prefill.
+pub(crate) const T1_DECODE_SPLITK_MAX_TQ: usize = 15;
 
 /// Minimum query sequence length (`Tq`) for T1 `simdgroup_matrix` prefill (Flash, QSA, RelSink, MLA).
 pub(crate) const T1_FLASH_MIN_TQ: usize = 16;
@@ -81,15 +83,15 @@ pub(crate) fn use_t1_gemm_mm64(m: u32) -> bool {
 }
 
 #[inline]
-/// T1 split-K flash decode applies to any non-empty cache (at 64 keys it takes 17 us per call against
-/// 46 us for the T2 flash decode) with at most `ATTN_DECODE_MAX_TQ` query rows.
+/// T1 split-K flash decode handles speculative verification through `T1_DECODE_SPLITK_MAX_TQ`.
+/// At 64 keys, the single-row decode takes 17 us versus 46 us for T2 flash decode.
 pub(crate) const fn use_t1_flash_decode(tq: usize, tk: usize, is_q8: bool) -> bool {
-    tq >= 1 && tq <= ATTN_DECODE_MAX_TQ && (is_q8 || tk > 0)
+    tq >= 1 && tq <= T1_DECODE_SPLITK_MAX_TQ && (is_q8 || tk > 0)
 }
 
 #[inline]
 /// T1 multi-query Split-K flash decode (`t1_attn_flash_decode_mq_d{D}_{dt}`): dense ungated
-/// speculative verify (`tq in 2..=4`) sharing one K/V read across `RT` contiguous `(g, qi)` rows.
+/// speculative verify (`tq in 2..=15`) sharing one K/V read across `RT` contiguous `(g, qi)` rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) const fn use_t1_flash_decode_mq(
     gated: bool,
@@ -104,7 +106,7 @@ pub(crate) const fn use_t1_flash_decode_mq(
     !gated
         && !is_q8
         && tq >= 2
-        && tq <= ATTN_DECODE_MAX_TQ
+        && tq <= T1_DECODE_SPLITK_MAX_TQ
         && tk > 0
         && matches!(d, 64 | 128 | 256 | 512)
         && b > 0
@@ -217,5 +219,47 @@ pub(super) fn unary_kernel(prim: Prim, input: Dtype, out: Dtype) -> Result<Strin
         Prim::Copy => Ok(format!("copy_strided_b{}", out.size() * 8)),
         Prim::Cast => Ok(format!("cast_strided_{}_{}", input.name(), out.name())),
         p => Err(Error::Internal(format!("{p:?} is not a one-input elementwise kernel"))),
+    }
+}
+
+pub(super) struct T1FlashAttnParams {
+    pub(super) b: u32,
+    pub(super) h: u32,
+    pub(super) hkv: u32,
+    pub(super) tq: u32,
+    pub(super) tk: u32,
+    pub(super) d: u32,
+    pub(super) offset: u32,
+    pub(super) window: u32,
+    /// 0 = None, 1 = Causal (optional window), 2 = BidirectionalWindow (`|i - j| <= window`).
+    pub(super) mask_mode: u32,
+    /// 1 when the Q/K/V element offsets and the head stride are 4-element aligned (vec4 loads).
+    pub(super) vec4: u32,
+    pub(super) scale: f32,
+    pub(super) ring: u32,
+    pub(super) kv_hs: u64,
+    pub(super) k_off: u64,
+    pub(super) v_off: u64,
+}
+
+impl T1FlashAttnParams {
+    pub(super) fn to_bytes(&self) -> [u8; 72] {
+        let mut out = [0u8; 72];
+        out[0..4].copy_from_slice(&self.b.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.h.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.hkv.to_ne_bytes());
+        out[12..16].copy_from_slice(&self.tq.to_ne_bytes());
+        out[16..20].copy_from_slice(&self.tk.to_ne_bytes());
+        out[20..24].copy_from_slice(&self.d.to_ne_bytes());
+        out[24..28].copy_from_slice(&self.offset.to_ne_bytes());
+        out[28..32].copy_from_slice(&self.window.to_ne_bytes());
+        out[32..36].copy_from_slice(&self.mask_mode.to_ne_bytes());
+        out[36..40].copy_from_slice(&self.vec4.to_ne_bytes());
+        out[40..44].copy_from_slice(&self.scale.to_ne_bytes());
+        out[44..48].copy_from_slice(&self.ring.to_ne_bytes());
+        out[48..56].copy_from_slice(&self.kv_hs.to_ne_bytes());
+        out[56..64].copy_from_slice(&self.k_off.to_ne_bytes());
+        out[64..72].copy_from_slice(&self.v_off.to_ne_bytes());
+        out
     }
 }

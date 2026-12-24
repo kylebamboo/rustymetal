@@ -11,7 +11,7 @@ struct T1FlashAttnParams {
     uint tk, d, offset, window;
     uint mask_mode, vec4; // mask_mode: 0 = None, 1 = Causal, 2 = BidirectionalWindow (|i - j| <= window); vec4: 1 when Q/K/V offsets and kv_hs allow vec4 loads
     float scale;
-    float _pad2;
+    uint ring;
     ulong kv_hs;
     ulong k_off;
     ulong v_off;
@@ -51,21 +51,22 @@ inline ushort2 t1_fa_frag_coord(ushort lane) {
 
 // Stage a [ROWS, D] tile (rows >= `rows_valid` zero) as half; `vec4` is uniform across the grid.
 template <typename T, uint D, uint ROWS>
-inline void t1_fa_stage_tile(threadgroup half (*dst)[D + 8], device const T* src, uint k0, uint rows_valid, uint tid, bool vec4) {
+inline void t1_fa_stage_tile(threadgroup half (*dst)[D + 8], device const T* src, uint k0, uint rows_valid, uint tid, bool vec4, uint ring) {
     constexpr uint D4 = D / 4;
+    const uint first = ring != 0u && rows_valid > ring ? rows_valid - ring : 0u;
     if (vec4) {
         _Pragma("unroll") for (uint idx = tid; idx < ROWS * D4; idx += 128u) {
             const uint r = idx / D4;
             const uint c = (idx % D4) << 2;
-            *(threadgroup half4*)&dst[r][c] = (k0 + r < rows_valid) ? t1_fa_load_half4<T>(src + ulong(k0 + r) * D + c) : half4(0.0h);
+            *(threadgroup half4*)&dst[r][c] = (k0 + r >= first && k0 + r < rows_valid) ? t1_fa_load_half4<T>(src + ulong(ring == 0u ? k0 + r : (k0 + r) % ring) * D + c) : half4(0.0h);
         }
     } else {
         _Pragma("unroll") for (uint idx = tid; idx < ROWS * D4; idx += 128u) {
             const uint r = idx / D4;
             const uint c = (idx % D4) << 2;
             half4 v = half4(0.0h);
-            if (k0 + r < rows_valid) {
-                device const T* p = src + ulong(k0 + r) * D + c;
+            if (k0 + r >= first && k0 + r < rows_valid) {
+                device const T* p = src + ulong(ring == 0u ? k0 + r : (k0 + r) % ring) * D + c;
                 v = half4(half(t1_to_f32(p[0])), half(t1_to_f32(p[1])), half(t1_to_f32(p[2])), half(t1_to_f32(p[3])));
             }
             *(threadgroup half4*)&dst[r][c] = v;
@@ -116,7 +117,7 @@ template <typename QT, typename KVT, uint D>
     alignas(16) threadgroup half Qs[BR][STRIDE];
     alignas(16) threadgroup half KVs[BC][STRIDE];
 
-    t1_fa_stage_tile<QT, D, BR>(Qs, Q + q_base, q0, P.tq, tid, vec4);
+    t1_fa_stage_tile<QT, D, BR>(Qs, Q + q_base, q0, P.tq, tid, vec4, 0u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint sg_r0 = sg_id * 8u;
@@ -150,7 +151,7 @@ template <typename QT, typename KVT, uint D>
 
     for (uint k0 = k_start; k0 < k_end; k0 += BC) {
         threadgroup_barrier(mem_flags::mem_threadgroup); // previous tile (or Q stage) consumed
-        t1_fa_stage_tile<KVT, D, BC>(KVs, K + k_base, k0, P.tk, tid, vec4);
+        t1_fa_stage_tile<KVT, D, BC>(KVs, K + k_base, k0, P.tk, tid, vec4, P.ring);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 s_acc[KB];
@@ -231,7 +232,7 @@ template <typename QT, typename KVT, uint D>
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup); // every simdgroup is done with the K tile
-        t1_fa_stage_tile<KVT, D, BC>(KVs, V + v_base, k0, P.tk, tid, vec4);
+        t1_fa_stage_tile<KVT, D, BC>(KVs, V + v_base, k0, P.tk, tid, vec4, P.ring);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         _Pragma("unroll") for (uint j = 0; j < KB; ++j) {

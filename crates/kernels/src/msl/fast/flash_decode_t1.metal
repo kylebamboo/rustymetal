@@ -1,4 +1,4 @@
-// Tier T1 register-resident Split-K FlashDecoding (`ExecMode::Fast`, `Tq <= 4`, `D in {64,128,256,512}`):
+// Tier T1 register-resident Split-K FlashDecoding (`ExecMode::Fast`, `Tq <= 15`, `D in {64,128,256,512}`):
 //   - Pass 1: `t1_attn_flash_decode_d{D}_{dt}` (dense KV) and `t1_attn_flash_decode_q8_d{D}_{dt}`
 //     (packed KvQuant::Q8 U32 rows dequantized directly in registers — zero kv_dequantize copy!)
 //   - Pass 2: `t1_attn_flash_decode_reduce_{dt}` (deterministic ascending log-sum-exp merge)
@@ -15,6 +15,11 @@ struct T1FlashDecodeParams {
     ulong v_off;
     ulong q_off;
 };
+
+// The dense decode ABI reuses the packed Q8 group field for the ring size.
+inline uint t1_decode_kv_row(uint kp, uint ring) {
+    return ring == 0u ? kp : kp % ring;
+}
 
 template <typename QT>
 static inline void t1_q8_sb(device const uint* row, uint vw, uint g, thread float& s, thread float& b);
@@ -135,9 +140,9 @@ template <typename QT, typename KVT, uint D, bool IS_Q8>
         }
         for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
             device const vec<KVT, 4>* k4 =
-                reinterpret_cast<device const vec<KVT, 4>*>(K + k_base + ulong(kp) * D);
+                reinterpret_cast<device const vec<KVT, 4>*>(K + k_base + ulong(t1_decode_kv_row(kp, IS_Q8 ? 0u : P.group)) * D);
             device const vec<KVT, 4>* v4 =
-                reinterpret_cast<device const vec<KVT, 4>*>(V + v_base + ulong(kp) * D);
+                reinterpret_cast<device const vec<KVT, 4>*>(V + v_base + ulong(t1_decode_kv_row(kp, IS_Q8 ? 0u : P.group)) * D);
             vec<KVT, 4> kr[V4];
             _Pragma("unroll") for (uint i = 0; i < V4; ++i) kr[i] = k4[lane + i * 32u];
             float d = 0.0f;
@@ -167,8 +172,8 @@ template <typename QT, typename KVT, uint D, bool IS_Q8>
             o_sg[i] = 0.0f;
         }
         for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
-            const ulong k_row = k_base + ulong(kp) * row_stride;
-            const ulong v_row = v_base + ulong(kp) * row_stride;
+            const ulong k_row = k_base + ulong(t1_decode_kv_row(kp, IS_Q8 ? 0u : P.group)) * row_stride;
+            const ulong v_row = v_base + ulong(t1_decode_kv_row(kp, IS_Q8 ? 0u : P.group)) * row_stride;
             float dot_v = 0.0f;
             _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
                 const uint dd = lane + i * 32u;
@@ -508,9 +513,9 @@ template <typename QT, typename KVT, uint D>
         }
         for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
             device const vec<KVT, 4>* k4 =
-                reinterpret_cast<device const vec<KVT, 4>*>(K + k_base + ulong(kp) * D);
+                reinterpret_cast<device const vec<KVT, 4>*>(K + k_base + ulong(t1_decode_kv_row(kp, m.y)) * D);
             device const vec<KVT, 4>* v4 =
-                reinterpret_cast<device const vec<KVT, 4>*>(V + v_base + ulong(kp) * D);
+                reinterpret_cast<device const vec<KVT, 4>*>(V + v_base + ulong(t1_decode_kv_row(kp, m.y)) * D);
             vec<KVT, 4> kr[V4];
             _Pragma("unroll") for (uint i = 0; i < V4; ++i) kr[i] = k4[lane + i * 32u];
             float d = 0.0f;
@@ -540,8 +545,8 @@ template <typename QT, typename KVT, uint D>
             o_sg[i] = 0.0f;
         }
         for (uint kp = k_lo + sg_id; kp < k_hi; kp += 4u) {
-            const ulong k_row = k_base + ulong(kp) * D;
-            const ulong v_row = v_base + ulong(kp) * D;
+            const ulong k_row = k_base + ulong(t1_decode_kv_row(kp, m.y)) * D;
+            const ulong v_row = v_base + ulong(t1_decode_kv_row(kp, m.y)) * D;
             float dot_v = 0.0f;
             _Pragma("unroll") for (uint i = 0; i < EPT; ++i) {
                 dot_v = fma(qv[i], t1_to_f32(K[k_row + lane + i * 32u]), dot_v);

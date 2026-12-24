@@ -503,8 +503,8 @@ pub(super) fn encode_gpu(
             let p = attn_params(&inputs[0], &inputs[1], node.dtype(), scale_bits, mask)?;
             dispatches = crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch)?;
         }
-        Prim::FastFlashAttention { scale_bits, mask } => {
-            dispatches = super::fast_attn::encode_gpu(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch)?;
+        Prim::FastFlashAttention { scale_bits, mask, ring } => {
+            dispatches = super::fast_attn::encode_gpu(ctx, enc, scale_bits, (mask, ring), node, inputs, ins, out, scratch)?;
         }
         Prim::FastFlashDecodeBatch { scale_bits, num_slots, max_vis } => {
             dispatches = super::fast_attn_batch::encode_flash_decode_batch_gpu(
@@ -546,8 +546,8 @@ pub(super) fn encode_gpu(
         Prim::FastRelSinkAttention { tk, offset, window, extent } => {
             dispatches = super::fast_rel_sink::encode_rel_sink_gpu(ctx, enc, (tk, offset, window, extent), node, inputs, ins, out, scratch)?;
         }
-        Prim::FastFlashDecodeGated { scale_bits, mask } => {
-            dispatches = super::fast_attn::encode_flash_decode_gated(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch)?;
+        Prim::FastFlashDecodeGated { scale_bits, mask, ring } => {
+            dispatches = super::fast_attn::encode_flash_decode_gated(ctx, enc, scale_bits, (mask, ring), node, inputs, ins, out, scratch)?;
         }
         Prim::FastNormAddNorm { eps1_bits, eps2_bits } => {
             dispatches = super::fast_norm::encode_norm_add_norm_gpu(ctx, enc, (eps1_bits, eps2_bits), node, inputs, ins, out)?;

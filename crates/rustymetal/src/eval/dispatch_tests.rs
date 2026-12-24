@@ -36,7 +36,7 @@ fn gdn_fused_decode_threshold_locked_to_decode_and_mtp_verify() {
 #[test]
 fn attention_and_mla_decode_prefill_thresholds_disjoint_and_locked() {
     assert_eq!(ATTN_DECODE_MAX_TQ, 4);
-    assert_eq!(T1_DECODE_SPLITK_MAX_TQ, ATTN_DECODE_MAX_TQ);
+    assert_eq!(T1_DECODE_SPLITK_MAX_TQ, 15);
     assert_eq!(T1_FLASH_MIN_TQ, 16);
 
     assert!(use_t1_flash_decode(1, 256, false));
@@ -44,7 +44,10 @@ fn attention_and_mla_decode_prefill_thresholds_disjoint_and_locked() {
     assert!(use_t1_flash_decode(1, 128, false));
     assert!(!use_t1_flash_decode(1, 0, false));
     assert!(use_t1_flash_decode(1, 64, true));
-    assert!(!use_t1_flash_decode(5, 1024, false));
+    for tq in 5..=15 {
+        assert!(use_t1_flash_decode(tq, 1024, false));
+        assert!(use_t1_flash_decode(tq, 1024, true));
+    }
 
     for tq in [1usize, 4, 8, 15] {
         assert!(!use_t1_flash_prefill(tq));
@@ -57,18 +60,17 @@ fn attention_and_mla_decode_prefill_thresholds_disjoint_and_locked() {
     }
     assert!(!use_t1_mla_prefill(64, 640));
 
-    // Multi-query Split-K flash decode (`t1_attn_flash_decode_mq_d{D}_{dt}`): dense ungated `tq in 2..=4`.
+    // Multi-query Split-K flash decode (`t1_attn_flash_decode_mq_d{D}_{dt}`): dense ungated `tq in 2..=15`.
     for d in [64usize, 128, 256, 512] {
         assert_eq!(mq_row_tile(d), if d == 512 { 2 } else { 4 });
         assert!(!use_t1_flash_decode_mq(false, false, 1, 128, d, 1, 32, 8), "tq=1 must stay on single-row decode");
-        for tq in 2usize..=4 {
+        for tq in 2usize..=15 {
             assert!(use_t1_flash_decode_mq(false, false, tq, 1, d, 1, 32, 8), "d={d} tq={tq}");
             assert!(use_t1_flash_decode_mq(false, false, tq, 512, d, 2, 16, 2), "d={d} tq={tq} b=2");
             assert!(!use_t1_flash_decode_mq(true, false, tq, 512, d, 1, 32, 8), "gated refused");
             assert!(!use_t1_flash_decode_mq(false, true, tq, 512, d, 1, 32, 8), "Q8 refused");
             assert!(!use_t1_flash_decode_mq(false, false, tq, 0, d, 1, 32, 8), "tk=0 refused");
         }
-        assert!(!use_t1_flash_decode_mq(false, false, 5, 512, d, 1, 32, 8), "tq=5 refused");
         assert!(!use_t1_flash_decode_mq(false, false, 16, 512, d, 1, 32, 8), "tq=16 refused");
     }
     assert!(!use_t1_flash_decode_mq(false, false, 4, 512, 96, 1, 32, 8));

@@ -64,7 +64,7 @@ pub use tq4::KvPlane;
 pub(crate) use tq4::{KvLayer, encode_gpu as encode_gpu_tq4, run_cpu as run_cpu_tq4};
 pub use estimate::{
     KvDims, KvEstimate, KvUse, ShrinkEstimate, WORKING_SET_FRACTION, check_memory, estimate,
-    estimate_reserved, shrink_estimate, shrink_peak_bytes,
+    estimate_reserved, shrink_estimate, shrink_peak_bytes, swa_ring_rows,
 };
 
 /// Smallest cache capacity, in tokens.
@@ -161,6 +161,13 @@ fn prefill_block_rows(row_bytes: usize, t: usize) -> usize {
     }
 }
 
+/// The storage layout of a model-defined cache slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayerLayout {
+    Full,
+    SwaRing { window: u32, ring: u32 },
+}
+
 /// How a [`KvCache`] stores and exposes keys and values.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct KvCacheConfig {
@@ -200,6 +207,9 @@ impl Default for KvCacheConfig {
 /// affine Q8/Q4, or SoA `(qs: U32, meta: F16)` planes for TQ4).
 pub struct KvCache {
     config: KvCacheConfig,
+    layer_layouts: Vec<LayerLayout>,
+    // Highest pre-rewind cursor whose writes may still have evicted ring rows.
+    ring_highwater: usize,
     layers: Vec<Option<KvLayer>>,
     shared_trunk: Option<std::sync::Arc<SharedKvTrunk>>,
     trunk_len: usize,
@@ -266,6 +276,8 @@ impl KvCache {
     pub(crate) fn new(layers: usize, config: KvCacheConfig) -> KvCache {
         KvCache {
             config,
+            layer_layouts: vec![LayerLayout::Full; layers],
+            ring_highwater: 0,
             layers: (0..layers).map(|_| None).collect(),
             shared_trunk: None,
             trunk_len: 0,
@@ -469,72 +481,6 @@ impl KvCache {
         self.attend_window_mode(i, q, k, v, scale, layer_window, attn, false)
     }
 
-    /// Append new K/V rows (`[1, Hkv, T, D]`) into single-plane layer `i` (dense / affine Q8/Q4).
-    pub(crate) fn append_kv_raw(&self, i: usize, k: &Array, v: &Array) -> Result<(Array, Array)> {
-        let cfg = &self.config;
-        let lq = self.effective_layer_quant(i);
-        let (offset, t) = (self.len.saturating_sub(self.trunk_len), k.shape()[2]);
-        let (need, hkv) = (offset + t, k.shape()[1]);
-        let layout = cfg.layout();
-        let (kn, vn) = match lq {
-            Some(qz) => (k.try_kv_quantize(qz)?, v.try_kv_quantize(qz)?),
-            None => (self.store_rows(k)?, self.store_rows(v)?),
-        };
-        let target = if self.shared_trunk.is_some() {
-            cfg.rows_at(need.max(self.reserve.saturating_sub(self.trunk_len)))
-        } else {
-            self.rows_at(need)
-        };
-        let fit = match cfg.max_rows() {
-            Some(mr) => need.min(mr),
-            None => need,
-        };
-        let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
-            let mut store = match buf {
-                Some(b) if b.shape()[2] >= fit && (self.reserve == 0 || b.shape()[2] >= target) && (layout.ring > 0 || b.shape()[2] <= target || !b.is_shared_beyond(2)) => b.clone(),
-                _ => {
-                    let w = new.shape()[3];
-                    let zero = if new.dtype() == Dtype::U32 {
-                        Array::from_indices(&[0], &[1, 1, 1, 1], new.device())?
-                    } else {
-                        Array::scalar(0.0, new.device())?.try_astype(new.dtype())?
-                    };
-                    let (s, r) = (layout.sinks as usize, layout.ring as usize);
-                    let old = buf.map_or(0, |b| offset.min(b.shape()[2]));
-                    if old == offset && (r == 0 || need <= s + r) {
-                        let mut parts = vec![];
-                        if let Some(b) = buf.filter(|_| old > 0) {
-                            parts.push(b.try_slice(2, 0, old)?);
-                        }
-                        parts.push(new.clone());
-                        if target > need {
-                            parts.push(zero.try_broadcast_to(&[1, hkv, target - need, w])?);
-                        }
-                        let refs: Vec<&Array> = parts.iter().collect();
-                        return Array::try_concatenate(&refs, 2);
-                    }
-                    let zeros = zero.try_broadcast_to(&[1, hkv, target, w])?.try_contiguous()?;
-                    match buf {
-                        Some(b) if offset > 0 => Array::try_write_slice(&zeros, &b.try_slice(2, 0, offset.min(b.shape()[2]))?, 2, 0)?,
-                        _ => zeros,
-                    }
-                }
-            };
-            let mut src = 0;
-            for (row, n) in row_runs(layout, offset, need) {
-                store = Array::try_write_slice(&store, &new.try_slice(2, src, src + n)?, 2, row)?;
-                src += n;
-            }
-            Ok(store)
-        };
-        let (pk, pv) = match &self.layers[i] {
-            Some((KvPlane::Single(a), KvPlane::Single(b))) => (Some(a), Some(b)),
-            None => (None, None),
-            Some(_) => return Err(Error::Internal("append_kv_raw called on TQ4 layer".into())),
-        };
-        Ok((append(pk, &kn)?, append(pv, &vn)?))
-    }
-
     pub(crate) fn append_kv_layer(&self, i: usize, k: &Array, v: &Array) -> Result<KvLayer> {
         if let Some(q) = self.effective_layer_quant(i)
             && q.is_tq4()
@@ -565,13 +511,21 @@ impl KvCache {
         Self::release_prefill_scratch(t);
         let need = offset + t;
         let (kb, vb) = self.append_kv_raw(i, k, v)?;
+        let ring = self.slot_layout(i).ring;
+        if ring > 0 && need > ring as usize {
+            let mask = AttnMask::Causal { offset: u32_of(offset, "context")?, window: layer_window };
+            let o = Array::try_fast_flash_decode_gated_ring(q, &kb, &vb, gate, scale, mask, ring)?;
+            return Ok(Some((o, (KvPlane::Single(kb), KvPlane::Single(vb)))));
+        }
         let w0 = match (layer_window as usize, attn) {
             (w, crate::AttnImpl::Exact) if w > 0 => (offset + 1).saturating_sub(w) & !255,
             (w, crate::AttnImpl::Flash) if w > 0 => (offset + 1).saturating_sub(w) & !127,
             _ => 0,
         };
         let mask = AttnMask::Causal { offset: u32_of(offset - w0, "context")?, window: layer_window };
-        let o = Array::try_fast_flash_decode_gated(q, &kb.try_slice(2, w0, need)?, &vb.try_slice(2, w0, need)?, gate, scale, mask)?;
+        let ks = self.layer_rows(i, &kb, w0, need)?;
+        let vs = self.layer_rows(i, &vb, w0, need)?;
+        let o = Array::try_fast_flash_decode_gated(q, &ks, &vs, gate, scale, mask)?;
         Ok(Some((o, (KvPlane::Single(kb), KvPlane::Single(vb)))))
     }
 
@@ -626,7 +580,7 @@ impl KvCache {
         }
         let (cfg, offset) = (&self.config, self.len);
         let lq = self.effective_layer_quant(kv_source_layer as usize);
-        let (need, hkv, layout) = (offset + t, kb.shape()[1], cfg.layout());
+        let (need, hkv, layout) = (offset + t, kb.shape()[1], self.slot_layout(kv_source_layer as usize));
         let d = q.shape()[3];
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let o = match (cfg.window, lq) {
@@ -634,14 +588,23 @@ impl KvCache {
                 let use_t1_prefill = fast_attn && t >= crate::eval::fast_attn::T1_FLASH_MIN_TQ && matches!(d, 64 | 128 | 256 | 512);
                 let use_t1_decode_splitk = fast_attn && t <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ && matches!(d, 64 | 128 | 256 | 512);
                 let use_t1 = use_t1_prefill || use_t1_decode_splitk;
+                if use_t1 && q.device() == crate::Device::Gpu && layout.ring > 0 && need > layout.ring as usize {
+                    let mask = AttnMask::Causal { offset: off32, window: layer_window };
+                    return Array::try_fast_flash_attention_ring(q, kb, vb, scale, mask, layout.ring);
+                }
+                if layout.ring > 0 && need > layout.ring as usize
+                    && (attn == crate::AttnImpl::Flash || (!use_t1 && t <= crate::eval::params::ATTN_DECODE_MAX_TQ))
+                {
+                    return Array::try_kv_attention_with(q, kb, vb, scale, off32, layout, None, attn);
+                }
                 let w0 = match (layer_window as usize, attn) {
                     (w, crate::AttnImpl::Exact) if w > 0 => (offset + 1).saturating_sub(w) & !255,
                     (w, crate::AttnImpl::Flash) if w > 0 => (offset + 1).saturating_sub(w) & !127,
                     _ => 0,
                 };
                 let sub_off = u32_of(offset - w0, "context")?;
-                let ks = kb.try_slice(2, w0, need)?;
-                let vs = vb.try_slice(2, w0, need)?;
+                let ks = self.layer_rows(kv_source_layer as usize, kb, w0, need)?;
+                let vs = self.layer_rows(kv_source_layer as usize, vb, w0, need)?;
                 let mask = AttnMask::Causal { offset: sub_off, window: layer_window };
                 if use_t1 {
                     Array::try_fast_flash_attention(q, &ks, &vs, scale, mask)?

@@ -130,9 +130,13 @@ impl Array {
 
     /// Tier T1 fast `simdgroup_matrix` flash attention (`ExecMode::Fast`, prefill `Tq >= 16` for
     /// `D in {64, 128, 256, 512}` supporting full bidirectional, causal, and symmetric
-    /// `AttnMask::BidirectionalWindow`, plus split-K decode P·V for `Tq <= 4`). Falls back to
+    /// `AttnMask::BidirectionalWindow`, plus split-K decode P·V for `Tq <= 15`). Falls back to
     /// T2 exact/flash attention when `Tq < 16` or `D` is outside `{64, 128, 256, 512}`.
     pub fn try_fast_flash_attention(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
+        Self::try_fast_flash_attention_ring(q, k, v, scale, mask, 0)
+    }
+
+    pub(crate) fn try_fast_flash_attention_ring(q: &Array, k: &Array, v: &Array, scale: f32, mask: AttnMask, ring: u32) -> Result<Array> {
         q.require_float("fast flash attention")?;
         let same = |a: &Array| crate::kvcache::operand_ok(q, k, a);
         if q.ndim() != 4 || !same(k) || !same(v) {
@@ -161,12 +165,20 @@ impl Array {
         {
             return Err(invalid(format!("fast flash attention mask offset {offset} + Tq {tq} exceeds 2^32-1")));
         }
+        if ring > 0 && (!matches!(mask, AttnMask::Causal { window, .. }
+            if window > 0 && window as usize + tq.saturating_sub(1) <= ring as usize)
+            || dv != d || ks[2] != ring as usize || q.device() != crate::Device::Gpu)
+        {
+            return Err(invalid("fast flash attention requires a dense GPU SWA ring with capacity for the query window".into()));
+        }
         let hs = |a: &Array| kv_head_stride(a.shape(), a.strides());
         let align4 = |a: &Array| -> Result<Array> {
             let c = a.try_contiguous()?;
             if (c.offset() & 3) == 0 { Ok(c) } else { Array::try_concatenate(&[&c], 0) }
         };
-        let (q_in, k, v) = if dv != d {
+        let (q_in, k, v) = if ring > 0 {
+            (q.try_contiguous()?, k.try_contiguous()?, v.try_contiguous()?)
+        } else if dv != d {
             (align4(q)?, align4(k)?, align4(v)?)
         } else {
             let (k, v) = match (hs(k), hs(v)) {
@@ -176,7 +188,7 @@ impl Array {
             (q.try_contiguous()?, k, v)
         };
         Array::op(
-            Prim::FastFlashAttention { scale_bits: scale.to_bits(), mask },
+            Prim::FastFlashAttention { scale_bits: scale.to_bits(), mask, ring },
             q.dtype(),
             vec![b, h, tq, dv],
             q.device(),
@@ -190,11 +202,15 @@ impl Array {
     /// (`Prim::FastFlashDecodeGated`, one dispatch fewer); every other input composes the unfused ops, which give
     /// the same values up to the reduce's own `exp` rounding. `gate` is `[B, Tq, H * D]` (the folded form takes `Tq = 1`).
     pub fn try_fast_flash_decode_gated(q: &Array, k: &Array, v: &Array, gate: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
+        Self::try_fast_flash_decode_gated_ring(q, k, v, gate, scale, mask, 0)
+    }
+
+    pub(crate) fn try_fast_flash_decode_gated_ring(q: &Array, k: &Array, v: &Array, gate: &Array, scale: f32, mask: AttnMask, ring: u32) -> Result<Array> {
         let (b, h, tq, d) = if q.ndim() == 4 { (q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]) } else { (0, 0, 0, 0) };
         if gate.shape() != [b, tq, h * d] || gate.dtype() != q.dtype() || gate.device() != q.device() {
             return Err(invalid(format!("gated decode attention: q {:?}, gate {:?} {:?}", q.shape(), gate.shape(), gate.dtype())));
         }
-        let o = Self::try_fast_flash_attention(q, k, v, scale, mask)?;
+        let o = Self::try_fast_flash_attention_ring(q, k, v, scale, mask, ring)?;
         let foldable = tq == 1
             && q.device() == crate::Device::Gpu
             && matches!(d, 64 | 128 | 256 | 512)
@@ -203,12 +219,12 @@ impl Array {
             && o.shape() == [b, h, 1, d];
         // everything the encoder needs, decided here: fast decode fusion enabled and head-strided K/V
         let strided = |ins: &[Array]| matches!((kv_head_stride(ins[1].shape(), ins[1].strides()), kv_head_stride(ins[2].shape(), ins[2].strides())), (Some(a), Some(b)) if a == b);
-        if let (true, Some((Prim::FastFlashAttention { scale_bits, mask }, ins))) = (foldable && crate::eval::fast_norm::fast_fusion_caps().0, o.pending())
+        if let (true, Some((Prim::FastFlashAttention { scale_bits, mask, ring }, ins))) = (foldable && crate::eval::fast_norm::fast_fusion_caps().0, o.pending())
             && strided(&ins)
         {
             let mut ins = ins;
             ins.push(gate.try_contiguous()?);
-            return Array::op(Prim::FastFlashDecodeGated { scale_bits, mask }, q.dtype(), vec![b, 1, h * d], q.device(), ins);
+            return Array::op(Prim::FastFlashDecodeGated { scale_bits, mask, ring }, q.dtype(), vec![b, 1, h * d], q.device(), ins);
         }
         let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, tq, h * d])?;
         let g = crate::linear::sigmoid_f32(&gate.try_astype(Dtype::F32)?)?.try_astype(q.dtype())?;
@@ -216,7 +232,7 @@ impl Array {
     }
 
     /// Tier T1 register-resident Split-K FlashDecoding directly over packed `KvQuant::Q8` `U32`
-    /// K/V stores (`ExecMode::Fast`, `Tq <= 4`, `D in {64, 128, 256, 512}`).
+    /// K/V stores (`ExecMode::Fast`, `Tq <= 15`, `D in {64, 128, 256, 512}`).
     pub fn try_fast_flash_attention_q8(q: &Array, k_q8: &Array, v_q8: &Array, scale: f32, mask: AttnMask) -> Result<Array> {
         if q.device() != crate::Device::Gpu || k_q8.device() != crate::Device::Gpu || v_q8.device() != crate::Device::Gpu {
             return Err(invalid("fast Q8 flash decode requires Device::Gpu inputs".into()));
@@ -234,8 +250,8 @@ impl Array {
         if ks[3] != expected_words {
             return Err(invalid(format!("fast Q8 flash decode row_words {} != expected {expected_words}", ks[3])));
         }
-        if tq > 4 {
-            return Err(invalid("fast Q8 flash decode requires Tq <= 4".into()));
+        if tq > crate::eval::params::T1_DECODE_SPLITK_MAX_TQ {
+            return Err(invalid("fast Q8 flash decode requires Tq <= 15".into()));
         }
         refuse_bidirectional_window("fast Q8 flash decode", mask)?;
         if let AttnMask::Causal { offset, .. } = mask
@@ -249,7 +265,7 @@ impl Array {
             _ => (k_q8.try_contiguous()?, v_q8.try_contiguous()?),
         };
         Array::op(
-            Prim::FastFlashAttention { scale_bits: scale.to_bits(), mask },
+            Prim::FastFlashAttention { scale_bits: scale.to_bits(), mask, ring: 0 },
             q.dtype(),
             qs.to_vec(),
             q.device(),
@@ -258,7 +274,7 @@ impl Array {
     }
 
     /// Pointer-array batched Split-K FlashDecoding across `B <= MAX_FLASH_DECODE_BATCH` slots.
-    /// `q` is `[1, H, M_tot, D]` contiguous; `meta` is `[M_tot, 4]` U32 `(slot_idx, 0, k_start, k_end)`;
+    /// `q` is `[1, H, M_tot, D]` contiguous; `meta` is `[M_tot, 4]` U32 `(slot_idx, ring, k_start, k_end)`;
     /// `ks` and `vs` are per-slot head-strided `[1, Hkv, cap_s, D]` KV caches. Returns `[1, M_tot, H * D]`.
     pub(crate) fn try_fast_flash_decode_batch(
         q: &Array,

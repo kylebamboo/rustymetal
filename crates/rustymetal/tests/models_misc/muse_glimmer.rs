@@ -780,3 +780,6 @@ fn muse_and_llama_grad_checkpoint_zero_ulp() {
         }
     }
 }
+
+#[path = "muse_swa_wrap.rs"]
+mod swa_wrap;

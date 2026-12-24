@@ -537,7 +537,10 @@ fn tq4_static_dispatch_and_refusal_strings() -> Result<()> {
     // 1. Static dispatch rule lock.
     assert_eq!(select_tq4_dispatch(true, Device::Gpu, AttnImpl::Flash, 1, 128), Tq4Dispatch::T1FlashDecode);
     assert_eq!(select_tq4_dispatch(true, Device::Gpu, AttnImpl::Exact, 4, 512), Tq4Dispatch::T1FlashDecode);
-    assert_eq!(select_tq4_dispatch(true, Device::Gpu, AttnImpl::Flash, 16, 128), Tq4Dispatch::T1FlashPrefillDecoded);
+    for t in 5..=16 {
+        assert_eq!(select_tq4_dispatch(true, Device::Gpu, AttnImpl::Flash, t, 128), Tq4Dispatch::T1FlashDecode);
+    }
+    assert_eq!(select_tq4_dispatch(true, Device::Gpu, AttnImpl::Flash, 17, 128), Tq4Dispatch::T1FlashPrefillDecoded);
     assert_eq!(select_tq4_dispatch(false, Device::Gpu, AttnImpl::Flash, 8, 128), Tq4Dispatch::T2FlashPrefillDecoded);
     assert_eq!(select_tq4_dispatch(false, Device::Gpu, AttnImpl::Exact, 1, 128), Tq4Dispatch::T2Exact);
     assert_eq!(select_tq4_dispatch(false, Device::Gpu, AttnImpl::Exact, 64, 128), Tq4Dispatch::T2Exact);
@@ -613,12 +616,12 @@ fn tq4_static_dispatch_and_refusal_strings() -> Result<()> {
 }
 
 /// Pins `T2FlashPrefillDecoded` (`AttnImpl::Flash`, `fast_attn = false`, `t = 8`) at `0-ULP`
-/// GPU == CPU for both `Tq4` and `TqK8V4`, plus `T1FlashPrefillDecoded` (`t = 16`, fast GPU)
+/// GPU == CPU for both `Tq4` and `TqK8V4`, plus `T1FlashPrefillDecoded` (`t = 17`, fast GPU)
 /// run-to-run determinism (`docs/FP_CONTRACT_TQ4.md` §5, `docs/FP_CONTRACT_FLASH_KV.md`).
 #[test]
 fn tq4_t2_flash_prefill_0ulp_and_t1_prefill_determinism() -> Result<()> {
     let mut rng = Rng::new(0x7049);
-    let (h, hkv, d, t2_t, t1_t) = (4usize, 2usize, 64usize, 8usize, 16usize);
+    let (h, hkv, d, t2_t, t1_t) = (4usize, 2usize, 64usize, 8usize, 17usize);
     let scale = 1.0 / (d as f32).sqrt();
     let q_vals = rand_vec(&mut rng, h * t1_t * d);
     let k_vals = rand_vec(&mut rng, hkv * t1_t * d);

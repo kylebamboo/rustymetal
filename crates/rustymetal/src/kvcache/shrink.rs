@@ -102,24 +102,14 @@ impl KvCache {
                 "KV shrink: MLA latent KV cache (mla_kv) is not shrunk; shrink applies only to standard K/V stores in KvCache::layers".into(),
             ));
         }
-        let min_keep = if self.shared_trunk.is_some() {
-            self.len.saturating_sub(self.trunk_len)
-        } else {
-            match self.config.max_rows() {
-                Some(max_r) => self.len.min(max_r),
-                None => self.len,
-            }
-        };
-        let want = if self.shared_trunk.is_some() {
-            rows.saturating_sub(self.trunk_len).max(min_keep)
-        } else {
-            rows.max(min_keep)
-        };
+        let live = self.len.saturating_sub(self.trunk_len);
+        let want = rows.saturating_sub(self.trunk_len).max(live);
         self.invalidate_logical_views();
         let mut released: usize = 0;
         let mut cached_idx: Option<((usize, usize, usize, Device), BypassArray)> = None;
 
         for i in 0..self.layers.len() {
+            let want = want.min(self.layer_max_rows(i));
             let Some((k_plane, v_plane)) = &self.layers[i] else { continue };
             let (Some(k_ref), Some(v_ref)) = (k_plane.as_single(), v_plane.as_single()) else {
                 return Err(Error::Unsupported("kv_tq4: shrink_to is not supported in Slice 1".into()));
@@ -219,6 +209,75 @@ mod tests {
     use crate::nn::{Config, LlamaModel, Weights};
     use reference::dtype::Dtype;
     use reference::rng::Rng;
+
+    #[test]
+    fn swa_ring_state_roundtrips_wrapped_and_legacy_flat_rows() -> Result<()> {
+        use crate::kvcache::{KvCacheConfig, KvPlane, LayerLayout, persist::{StateReader, StateWriter}, swa_ring_rows};
+
+        let (len, ring, window) = (2203, 1088, 4);
+        assert_eq!(swa_ring_rows(window, None), ring);
+        assert_eq!(swa_ring_rows(2048, Some(2049)), 4160);
+        for dtype in [Dtype::F16, Dtype::BF16] {
+            let cfg = KvCacheConfig { store_dtype: Some(dtype), ..Default::default() };
+            let device = Device::Cpu;
+            let mut flat = KvCache::new(1, cfg);
+            let mut wrapped = KvCache::new(1, cfg);
+            wrapped.layer_layouts[0] = LayerLayout::SwaRing { window: window as u32, ring: ring as u32 };
+            let keys: Vec<_> = (0..len).map(|j| (j % 251) as f32).collect();
+            let vals: Vec<_> = (0..len).map(|j| (j % 127) as f32).collect();
+            let k = Array::from_slice(&keys, &[1, 1, len, 1], device)?;
+            let v = Array::from_slice(&vals, &[1, 1, len, 1], device)?;
+            flat.layers[0] = Some((KvPlane::Single(k.try_astype(dtype)?), KvPlane::Single(v.try_astype(dtype)?)));
+            flat.len = len;
+            let mut writer = StateWriter::new(Vec::new());
+            flat.write_state(&mut writer)?;
+            let mut reader = StateReader::new(std::io::Cursor::new(writer.finish()?.0));
+            wrapped.read_state(&mut reader, device)?;
+            reader.finish()?;
+            let mut writer = StateWriter::new(Vec::new());
+            wrapped.write_state(&mut writer)?;
+            let mut reader = StateReader::new(std::io::Cursor::new(writer.finish()?.0));
+            wrapped.read_state(&mut reader, device)?;
+            reader.finish()?;
+            let (got_k, got_v) = wrapped.stores(0).ok_or_else(|| Error::Internal("missing restored SWA test stores".into()))?;
+            assert_eq!(got_k.shape()[2], ring);
+            assert_eq!(wrapped.layer_rows(0, got_k, len - ring, len)?.to_bits()?, k.try_astype(dtype)?.try_slice(2, len - ring, len)?.to_bits()?);
+            assert_eq!(wrapped.layer_rows(0, got_v, len - ring, len)?.to_bits()?, v.try_astype(dtype)?.try_slice(2, len - ring, len)?.to_bits()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn swa_ring_refuses_oversize_calls_and_malformed_saved_planes() -> Result<()> {
+        use crate::kvcache::{LayerLayout, persist::{StateReader, StateWriter}};
+
+        let mut cache = KvCache::new(1, Default::default());
+        cache.layer_layouts[0] = LayerLayout::SwaRing { window: 4, ring: 8 };
+        let new = Array::from_slice(&[0.0; 6], &[1, 1, 6, 1], Device::Cpu)?;
+        assert!(matches!(cache.append_kv_raw(0, &new, &new), Err(Error::InvalidArgument(msg))
+            if msg == "SWA ring of 8 rows cannot serve 6 query rows with window 4"));
+
+        let oversized = Array::from_slice(&[0.0; 9], &[1, 1, 9, 1], Device::Cpu)?;
+        for (tag, ring, msg) in [
+            (0, 8, "KV state: missing SWA ring plane"),
+            (2, 9, "KV state: incompatible SWA ring geometry or cursor"),
+            (2, 8, "KV state: SWA store has excess physical rows"),
+        ] {
+            let mut writer = StateWriter::new(Vec::new());
+            writer.usize(5)?;
+            writer.usize(1)?;
+            writer.u8(tag)?;
+            if tag == 2 {
+                writer.usize(ring)?;
+                writer.usize(5)?;
+                writer.array(Some(&oversized), Some((2, 5)))?;
+            }
+            let mut reader = StateReader::new(std::io::Cursor::new(writer.finish()?.0));
+            assert!(matches!(cache.read_state(&mut reader, Device::Cpu), Err(Error::Format(actual)) if actual == msg));
+            assert_eq!(cache.len(), 0);
+        }
+        Ok(())
+    }
 
     fn tiny_model(layers: usize, dev: Device) -> LlamaModel {
         let (v, d, h, hkv, hd, f) = (48, 32, 4, 2, 64, 64);

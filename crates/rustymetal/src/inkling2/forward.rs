@@ -4,13 +4,12 @@
 
 use super::{
     Inkling2AttnKind, Inkling2Config, Inkling2Extra, Inkling2Layer, Inkling2LoopLayer,
-    depth_mix_normed, l2_clip_f32, loop_control, norm_depth_block, shortconv_mode, tau_table,
+    depth_mix_normed, l2_clip_f32, loop_control, norm_depth_block, tau_table,
     try_fast_rel_sink_attention, try_rel_sink_attention,
 };
 use crate::kvcache::KvCache;
 use crate::linear::sigmoid_f32;
 use crate::nn::LlamaModel;
-use crate::qwen4::append_kv_4d;
 use crate::{Array, BinaryOp, Dtype, Error, Result};
 
 struct SlotState<'a> {
@@ -160,8 +159,9 @@ fn run_layer_attn(
     let k_lin = crate::lora::linear_adapted(&layer.k_proj, &inputs[1], lora(M::K), mm)?;
     let v_lin = crate::lora::linear_adapted(&layer.v_proj, &inputs[2], lora(M::V), mm)?;
     let fast_sc = !probe_exact && model.exec_mode == crate::ExecMode::Fast;
-    let (k_conv, next_k) = shortconv_mode(&past_k, &k_lin, &layer.k_conv, dyn_k.as_ref(), fast_sc)?;
-    let (v_conv, next_v) = shortconv_mode(&past_v, &v_lin, &layer.v_conv, dyn_v.as_ref(), fast_sc)?;
+    let capture = state.as_deref().is_some_and(|s| s.cache.is_some_and(|ca| ca.capture_spec_steps));
+    let (k_conv, next_k) = super::shortconv_capture(&past_k, &k_lin, &layer.k_conv, dyn_k.as_ref(), fast_sc, capture)?;
+    let (v_conv, next_v) = super::shortconv_capture(&past_v, &v_lin, &layer.v_conv, dyn_v.as_ref(), fast_sc, capture)?;
 
     let mut q32 = l2_clip_f32(
         &q_raw.try_reshape(&[b, t, c.num_heads, c.head_dim])?.try_astype(Dtype::F32)?,
@@ -218,15 +218,12 @@ fn run_layer_attn(
         }
         Some((ca, new_kv)) => {
             let need = offset + t;
-            let target = ca.rows_at(need);
-            let (kn, vn) = (ca.store_rows(&k_heads)?, ca.store_rows(&v_heads)?);
-            let (pk, pv) = ca.stores(il).map_or((None, None), |(ak, av)| (Some(ak), Some(av)));
-            let (kb, vb) = (append_kv_4d(pk, &kn, offset, target)?, append_kv_4d(pv, &vn, offset, target)?);
-            let o = if use_fast_rel {
-                try_fast_rel_sink_attention(&q_heads, &kb, &vb, &rel_table, need, off32, window, extent)?
-            } else {
-                try_rel_sink_attention(&q_heads, &kb, &vb, &rel_table, need, off32, window, extent)?
-            };
+            let (kb, vb) = ca.append_kv_raw(il, &k_heads, &v_heads)?;
+            let ring = ca.slot_layout(il).ring;
+            let o = super::rel_attn::build_rel_sink_attention(
+                &q_heads, &kb, &vb, &rel_table, need, off32, window, extent,
+                use_fast_rel, if need > ring as usize { ring } else { 0 },
+            )?;
             new_kv[il] = Some((kb, vb));
             o
         }
@@ -239,7 +236,7 @@ fn run_layer_attn(
         super::wsp_probe::tap_pre_o_proj(&gated_attn)?;
     }
     let o_lin = crate::lora::linear_adapted(&layer.o_proj, &gated_attn, lora(M::O), mm)?;
-    let (attn_out, next_ap) = shortconv_mode(&past_ap, &o_lin, &layer.attn_post_conv, None, fast_sc)?;
+    let (attn_out, next_ap) = super::shortconv_capture(&past_ap, &o_lin, &layer.attn_post_conv, None, fast_sc, capture)?;
 
     // Block attention residual boundary vs intra-block residual (`inkling2.cpp:405-410`).
     let ffn_inp = if ip.is_multiple_of(cfg.attn_res_block_size) {
@@ -300,7 +297,8 @@ fn run_layer_ffn(
     let _reap_ink = crate::prune::reap_collect::enter_inkling2_ffn(ip, cfg.loop_cfg.is_some(), &h_ffn);
     let h_ffn = layer.ffn_norm.forward(&h_ffn)?;
     let moe_out = layer.moe.forward_adapted_with(&h_ffn, [lora(M::Gate), lora(M::Up), lora(M::Down)], mm)?;
-    let (ffn_out, next_fp) = shortconv_mode(&past_fp, &moe_out, &layer.ffn_post_conv, None, fast_sc)?;
+    let capture = state.is_some_and(|s| s.cache.is_some_and(|ca| ca.capture_spec_steps));
+    let (ffn_out, next_fp) = super::shortconv_capture(&past_fp, &moe_out, &layer.ffn_post_conv, None, fast_sc, capture)?;
     if probe_exact {
         super::wsp_probe::tap_moe_contrast(&ffn_out)?;
     }
@@ -704,7 +702,11 @@ pub fn forward_hidden(
         .try_reshape(&[b * t, c.hidden_size])?;
     let SlotState { new_kv, new_conv, .. } = state;
     if let Some(ca) = cache {
-        ca.commit_inkling2(new_kv, new_conv, t);
+        if ca.capture_spec_steps {
+            super::commit_speculative(ca, new_kv, new_conv, t, cfg.shortconv_l_cache - 1)?;
+        } else {
+            ca.commit_inkling2(new_kv, new_conv, t);
+        }
     }
     Ok(out)
 }

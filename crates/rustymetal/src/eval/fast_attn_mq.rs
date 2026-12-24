@@ -1,5 +1,5 @@
 //! Host dispatch for multi-query Split-K FlashDecoding (`t1_attn_flash_decode_mq_d{D}_{dt}`,
-//! `flash_decode_mq_t1.metal`): dense ungated `tq in 2..=4` speculative verify sharing one K/V
+//! `flash_decode_mq_t1.metal`): dense ungated `tq in 2..=15` speculative verify sharing one K/V
 //! read across `RT` contiguous `(g, qi)` query rows per KV head (`RT = 4` for `D in {64, 128, 256}`,
 //! `RT = 2` for `D = 512`). Any ineligibility returns `Ok(None)` before encoding any command so the
 //! caller falls back cleanly to `encode_flash_decode`.
@@ -40,7 +40,7 @@ pub(super) fn try_encode_flash_decode_mq(
     ctx: &kernels::Context,
     enc: &NodeEncoder<'_>,
     scale_bits: u32,
-    (causal, offset, window): (u32, u32, u32),
+    (causal, offset, window, ring): (u32, u32, u32, u32),
     node: &Array,
     inputs: &[Array],
     ins: &[Arc<Storage>],
@@ -52,7 +52,8 @@ pub(super) fn try_encode_flash_decode_mq(
     let (q, k, v) = (&inputs[0], &inputs[1], &inputs[2]);
     let (qs, ks) = (q.shape(), k.shape());
     let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
-    let (hkv, tk) = (ks[1], ks[2]);
+    let hkv = ks[1];
+    let tk = if ring == 0 { ks[2] } else { offset as usize + tq };
     let is_q8 = k.dtype() == crate::Dtype::U32;
     if !use_t1_flash_decode_mq(gated, is_q8, tq, tk, d, b, h, hkv) {
         return Ok(None);
@@ -91,7 +92,7 @@ pub(super) fn try_encode_flash_decode_mq(
         causal,
         splits: splits as u32,
         row_words: d as u32,
-        group: 0,
+        group: ring,
         scale: f32::from_bits(scale_bits),
         direct_out: u32::from(direct_out),
         kv_hs: kv_hs as u64,

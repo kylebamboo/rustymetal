@@ -82,7 +82,7 @@ impl HostTensorBlob {
     }
 }
 
-/// Pageable host-memory snapshot of one linear-attention layer's `(conv, s)` state.
+/// Pageable host-memory tensor pair for one linear-attention or SWA slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinearBlob {
     pub conv: HostTensorBlob,
@@ -195,7 +195,7 @@ impl RestoreRejectReason {
 }
 
 /// Pageable host-memory checkpoint of a recurrent [`KvCache`] at an exact token prefix boundary.
-/// Holds `0` KV or `MtpState` KV handles.
+/// Owns any SWA rows as pageable bytes and holds no device KV handles.
 #[derive(Clone, Debug)]
 pub struct TurnCheckpoint {
     pub arch_fingerprint: u64,
@@ -207,6 +207,7 @@ pub struct TurnCheckpoint {
     pub prefix_hash: u64,
     pub tokens: Arc<[u32]>,
     pub host_bytes: usize,
+    /// Per-slot tensor pair: recurrent conv/state on linear slots, or K/V rows on SWA slots.
     pub linear: Vec<Option<LinearBlob>>,
     pub qwen4_ple_conv: Vec<Option<HostTensorBlob>>,
     pub qwen4_prev_tokens: Vec<u32>,
@@ -232,7 +233,7 @@ impl TurnCheckpoint {
 }
 
 /// Capture a pageable host [`TurnCheckpoint`] at `cache.len()` (`tokens.len() == cache.len()`).
-/// Holds zero KV or MTP KV handles and eliminates all oversized-parent buffer aliases.
+/// Copies SWA rows and recurrent state without retaining oversized parent buffers.
 pub fn capture_turn_checkpoint(
     cache: &KvCache,
     tokens: &[u32],
@@ -240,7 +241,7 @@ pub fn capture_turn_checkpoint(
     arch_fingerprint: u64,
     expected_kv_quant_tag: u8,
 ) -> Result<TurnCheckpoint> {
-    if !cache.has_recurrent_state() {
+    if !cache.has_recurrent_state() && !cache.has_swa_rings() {
         return Err(Error::Unsupported("turn rewind checkpoint requires a cache with recurrent state".into()));
     }
     if tokens.len() != cache.len {
@@ -271,7 +272,7 @@ pub fn capture_turn_checkpoint(
         }
     }
 
-    let linear: Vec<Option<LinearBlob>> = lin_contig
+    let mut linear: Vec<Option<LinearBlob>> = lin_contig
         .iter()
         .map(|p| {
             p.as_ref()
@@ -282,6 +283,11 @@ pub fn capture_turn_checkpoint(
                 .transpose()
         })
         .collect::<Result<_>>()?;
+    for (i, blob) in linear.iter_mut().enumerate() {
+        if cache.slot_layout(i).ring > 0 && cache.len > 0 {
+            *blob = Some(cache.capture_swa_pair(i)?);
+        }
+    }
     let qwen4_ple_conv: Vec<Option<HostTensorBlob>> =
         ple_contig.iter().map(|a| a.as_ref().map(HostTensorBlob::from_evaluated_contiguous).transpose()).collect::<Result<_>>()?;
     let inkling2_conv: Vec<Option<HostTensorBlob>> =
@@ -323,7 +329,7 @@ pub fn restore_checkpoint_into_cache(
     if cp.kv_quant_tag != expected_kv_quant_tag || kv_quant_tag(&cache.config) != expected_kv_quant_tag {
         return Err(RestoreRejectReason::KvQuantTagMismatch);
     }
-    if cache.poisoned || cache.config.window.is_some() || cp.token_len > cache.len || cache.verify_prefix_stores(cp.token_len).is_err() {
+    if cache.poisoned || cache.config.window.is_some() || cp.token_len > cache.len || cache.verify_prefix_stores_with_ring_restore(cp.token_len, true).is_err() {
         return Err(RestoreRejectReason::CachePoisonedOrShorter);
     }
     let n = cache.layers.len();
@@ -334,11 +340,13 @@ pub fn restore_checkpoint_into_cache(
         return Err(RestoreRejectReason::PartialLayerOrShapeMismatch);
     }
     for i in 0..n {
-        let lin_ok = match (&cache.linear[i], &cp.linear[i]) {
+        let lin_ok = if cache.slot_layout(i).ring > 0 && cp.token_len > 0 {
+            cache.valid_swa_pair(i, cp.token_len, cp.linear[i].as_ref())
+        } else { match (&cache.linear[i], &cp.linear[i]) {
             (Some(cur), Some(b)) => b.conv.validate_against(cur.conv.dtype(), cur.conv.shape()) && b.s.validate_against(cur.s.dtype(), cur.s.shape()),
             (None, None) => true,
             _ => false,
-        };
+        } };
         let ple_ok = match (&cache.qwen4_ple_conv[i], &cp.qwen4_ple_conv[i]) {
             (Some(cur), Some(b)) => b.validate_against(cur.dtype(), cur.shape()),
             (None, None) => true,
@@ -366,13 +374,14 @@ pub fn restore_checkpoint_into_cache(
     let map_err = |_| RestoreRejectReason::PartialLayerOrShapeMismatch;
     let new_linear: Vec<Option<LinearState>> = cp
         .linear
-        .iter()
-        .map(|o| o.as_ref().map(|b| Ok(LinearState { conv: b.conv.restore(device).map_err(map_err)?, s: b.s.restore(device).map_err(map_err)? })).transpose())
+        .iter().enumerate().map(|(i, o)| if cache.slot_layout(i).ring > 0 { None } else { o.as_ref() })
+        .map(|o| o.map(|b| Ok(LinearState { conv: b.conv.restore(device).map_err(map_err)?, s: b.s.restore(device).map_err(map_err)? })).transpose())
         .collect::<std::result::Result<_, _>>()?;
     let new_ple: Vec<Option<Array>> = cp.qwen4_ple_conv.iter().map(|o| o.as_ref().map(|b| b.restore(device).map_err(map_err)).transpose()).collect::<std::result::Result<_, _>>()?;
     let new_ink: Vec<Option<Array>> = cp.inkling2_conv.iter().map(|o| o.as_ref().map(|b| b.restore(device).map_err(map_err)).transpose()).collect::<std::result::Result<_, _>>()?;
     let new_mtp_hc = cp.mtp_last_hc.as_ref().map(|b| b.restore(device).map_err(map_err)).transpose()?;
 
+    let (swa_layers, ring_highwater) = cache.restore_swa_pairs(cp.token_len, &cp.linear, device).map_err(map_err)?;
     cache.rewind_shared_trunk(cp.token_len);
     if cp.token_len == 0 {
         cache.reserve = 0;
@@ -381,6 +390,10 @@ pub fn restore_checkpoint_into_cache(
         cache.qwen4_idx_pool.iter_mut().for_each(|l| *l = None);
         cache.mla_kv.iter_mut().for_each(|l| *l = None);
     }
+    for (i, layer) in swa_layers {
+        cache.layers[i] = Some(layer);
+    }
+    cache.ring_highwater = ring_highwater;
     cache.linear = new_linear;
     cache.qwen4_ple_conv = new_ple;
     cache.qwen4_prev_tokens = cp.qwen4_prev_tokens.clone();

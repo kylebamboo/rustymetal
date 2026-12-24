@@ -511,10 +511,11 @@ pub struct RelSinkAttnParams {
     pub g0: u32,
     pub gc: u32,
     pub scale_bits: u32,
+    pub ring: u32,
 }
 
 impl RelSinkAttnParams {
-    pub const MSL_SIZE: usize = 68;
+    pub const MSL_SIZE: usize = 72;
     pub fn to_bytes(&self) -> Vec<u8> {
         Bytes(Vec::with_capacity(Self::MSL_SIZE))
             .u32s(&[
@@ -535,6 +536,7 @@ impl RelSinkAttnParams {
                 self.g0,
                 self.gc,
                 self.scale_bits,
+                self.ring,
             ])
             .0
     }

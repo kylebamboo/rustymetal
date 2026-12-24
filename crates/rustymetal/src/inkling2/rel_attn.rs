@@ -89,7 +89,7 @@ pub fn try_rel_sink_attention(
     window: u32,
     extent: usize,
 ) -> Result<Array> {
-    build_rel_sink_attention(q, k_store, v_store, rel_table, tk, offset, window, extent, false)
+    build_rel_sink_attention(q, k_store, v_store, rel_table, tk, offset, window, extent, false, 0)
 }
 
 /// Construct a Tier T1 `simdgroup_matrix` [`Prim::FastRelSinkAttention`] node (`ExecMode::Fast`).
@@ -104,11 +104,11 @@ pub fn try_fast_rel_sink_attention(
     window: u32,
     extent: usize,
 ) -> Result<Array> {
-    build_rel_sink_attention(q, k_store, v_store, rel_table, tk, offset, window, extent, true)
+    build_rel_sink_attention(q, k_store, v_store, rel_table, tk, offset, window, extent, true, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_rel_sink_attention(
+pub(super) fn build_rel_sink_attention(
     q: &Array,
     k_store: &Array,
     v_store: &Array,
@@ -118,6 +118,7 @@ fn build_rel_sink_attention(
     window: u32,
     extent: usize,
     fast: bool,
+    ring: u32,
 ) -> Result<Array> {
     let (&[b, h, tq, d], &[bk, hkv, cap, dk]) = (q.shape(), k_store.shape()) else {
         return Err(Error::InvalidArgument(format!(
@@ -136,7 +137,8 @@ fn build_rel_sink_attention(
         || !h.is_multiple_of(hkv)
         || d == 0
         || d > REL_SINK_ATTN_MAX_D
-        || tk > cap
+        || (ring == 0 && tk > cap)
+        || (ring > 0 && (ring as usize != cap || window == 0 || window as usize + tq.saturating_sub(1) > cap))
         || extent == 0
     {
         return Err(Error::InvalidArgument(format!(
@@ -197,6 +199,10 @@ fn build_rel_sink_attention(
     }
     let rtc = rel_table.try_contiguous()?;
     Array::op(prim, dt, vec![b, h, tq, d], dev, vec![qc, kc, vc, rtc])
+}
+
+pub(crate) fn rel_sink_ring(tk: u32, k: &Array) -> u32 {
+    if tk as usize > k.shape()[2] { k.shape()[2] as u32 } else { 0 }
 }
 
 /// GPU Metal encoder for [`Prim::RelSinkAttention`].
@@ -278,6 +284,7 @@ pub(crate) fn encode_gpu(
         g0: 0,
         gc: 0,
         scale_bits,
+        ring: rel_sink_ring(tk, k),
     };
 
     let g_total = h / hkv;
@@ -390,6 +397,7 @@ pub(crate) fn run_cpu(
         return Err(Error::Internal("RelSinkAttention K is not 4-D".into()));
     };
     let (tk, offset, window, extent) = (tk32 as usize, offset32 as usize, window32 as usize, extent32 as usize);
+    let physical_rows = tk.min(k.shape()[2]);
     let max_vis = max_visible_keys(tq, tk, offset, window);
     kernels::row_len(max_vis)?;
 
@@ -405,15 +413,15 @@ pub(crate) fn run_cpu(
     let g_total = h / hkv;
     let rt_w = extent + 1;
 
-    // Pre-widen only the `[0..tk)` key/value rows per `(b, hk)` head once across query heads/tokens.
-    let mut k_f32 = vec![0.0f32; b * hkv * tk * d];
-    let mut v_f32 = vec![0.0f32; b * hkv * tk * d];
+    // Pre-widen only the physical key/value rows per `(b, hk)` head once across query heads/tokens.
+    let mut k_f32 = vec![0.0f32; b * hkv * physical_rows * d];
+    let mut v_f32 = vec![0.0f32; b * hkv * physical_rows * d];
     for bb in 0..b {
         for hk in 0..hkv {
             let k_src = k.offset() + (bb * hkv + hk) * khs;
             let v_src = v.offset() + (bb * hkv + hk) * vhs;
-            let dst = (bb * hkv + hk) * tk * d;
-            for j in 0..tk {
+            let dst = (bb * hkv + hk) * physical_rows * d;
+            for j in 0..physical_rows {
                 for dd in 0..d {
                     k_f32[dst + j * d + dd] = kv_dt.load(kb[k_src + j * d + dd]);
                     v_f32[dst + j * d + dd] = kv_dt.load(vb[v_src + j * d + dd]);
@@ -429,8 +437,9 @@ pub(crate) fn run_cpu(
         let hk = hh / g_total;
         let q_base = q.offset() + row * d;
         let rt_base = rel_table.offset() + row * rt_w;
-        let kv_base = (bb * hkv + hk) * tk * d;
+        let kv_base = (bb * hkv + hk) * physical_rows * d;
 
+        let kv_index = |pk: usize| kv_base + (pk % physical_rows) * d;
         let q_vec: Vec<f32> = (0..d).map(|dd| odt.load(qb[q_base + dd])).collect();
         let rel_row: Vec<f32> = (0..rt_w).map(|c| Dtype::F32.load(rtb[rt_base + c])).collect();
         let out_f32 = reference::inkling2::rel_sink_attention_row(
@@ -441,8 +450,8 @@ pub(crate) fn run_cpu(
             extent,
             &rel_row,
             odt,
-            |pk| &k_f32[kv_base + pk * d..kv_base + (pk + 1) * d],
-            |pk| &v_f32[kv_base + pk * d..kv_base + (pk + 1) * d],
+            |pk| &k_f32[kv_index(pk)..kv_index(pk) + d],
+            |pk| &v_f32[kv_index(pk)..kv_index(pk) + d],
         );
         out_f32.into_iter().map(|v| odt.store(v)).collect()
     })?;

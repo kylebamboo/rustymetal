@@ -46,7 +46,9 @@ pub(crate) fn adjust_kv_estimate(
     let e_swa = crate::kvcache::estimate_reserved(&swa_dims, prompt, context, reserve, config, usage);
     let swa_scratch = if device == Device::Gpu && g4.config.sliding_window > 0 && config.window.is_none() && config.quant.is_none() {
         let align_pad = if attn == AttnImpl::Flash { 127 } else { 255 };
-        let call_max = config.chunk().unwrap_or(if usage == KvUse::PromptThenDecode { prompt } else { context }).max(1);
+        let ring = crate::kvcache::swa_ring_rows(g4.config.sliding_window, config.prefill_chunk);
+        let ring_chunk = ring.saturating_sub(g4.config.sliding_window).saturating_add(1);
+        let call_max = config.chunk().unwrap_or(ring_chunk).min(ring_chunk).max(1);
         let swa_ctx = context.min(g4.config.sliding_window.saturating_add(align_pad).saturating_add(call_max));
         let swa_usage = if prompt > swa_ctx { KvUse::MultiTurn } else { usage };
         crate::kvcache::estimate(&swa_dims, prompt.min(swa_ctx), swa_ctx, config, swa_usage).attention_scratch_bytes

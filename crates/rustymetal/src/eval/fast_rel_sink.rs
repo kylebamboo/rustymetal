@@ -84,6 +84,7 @@ struct T1RelSinkParams {
     offset: u32,
     window: u32,
     extent: u32,
+    ring: u32,
     scale: f32,
     kv_hs: u64,
     k_off: u64,
@@ -103,7 +104,7 @@ impl T1RelSinkParams {
         out[24..28].copy_from_slice(&self.offset.to_ne_bytes());
         out[28..32].copy_from_slice(&self.window.to_ne_bytes());
         out[32..36].copy_from_slice(&self.extent.to_ne_bytes());
-        // 36..40: _pad0
+        out[36..40].copy_from_slice(&self.ring.to_ne_bytes());
         out[40..44].copy_from_slice(&self.scale.to_ne_bytes());
         // 44..48: _pad1
         out[48..56].copy_from_slice(&self.kv_hs.to_ne_bytes());
@@ -184,6 +185,7 @@ pub(crate) fn encode_rel_sink_gpu(
         offset,
         window,
         extent,
+        ring: crate::inkling2::rel_sink_ring(tk, k),
         scale: reference::ops::rsqrt(d as f32),
         kv_hs,
         k_off: k.offset() as u64,

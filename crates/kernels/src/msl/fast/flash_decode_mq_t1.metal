@@ -1,5 +1,5 @@
 // Tier T1 register-resident multi-query Split-K FlashDecoding (`ExecMode::Fast`, dense KV,
-// `tq in 2..=4`, `D in {64, 128, 256, 512}`): shares one K/V read across `RT` contiguous
+// `tq in 2..=15`, `D in {64, 128, 256, 512}`): shares one K/V read across `RT` contiguous
 // `(g, qi)` query rows per KV head (`RT = 4` for `D in {64, 128, 256}`, `RT = 2` for `D = 512`),
 // aliasing `Smem[4][D]` across Q staging and 4-SG output merge (0 B added SRAM vs `flash_decode_t1.metal`).
 // Depends on `struct T1FlashDecodeParams` declared earlier in `flash_decode_t1.metal` (`Domain::FastAttn`)
@@ -285,7 +285,7 @@ template <typename QT, typename KVT, uint D, uint RT>
         }
 
         for (uint kp = as_type<uint>(M_s[1]) + sg_id; kp < as_type<uint>(M_s[2]); kp += 4u) {
-            device const KVT* kr_p = K_head + ulong(kp) * ulong(D);
+            device const KVT* kr_p = K_head + ulong(t1_decode_kv_row(kp, P.group)) * ulong(D);
             float p_r[RT];
             RX_FDMQ_V4_SCORE_ROW(0u, o0);
             RX_FDMQ_V4_SCORE_ROW(1u, o1);
@@ -293,7 +293,7 @@ template <typename QT, typename KVT, uint D, uint RT>
                 RX_FDMQ_V4_SCORE_ROW(2u, o2);
                 RX_FDMQ_V4_SCORE_ROW(3u, o3);
             }
-            device const KVT* vr_p = V_head + ulong(kp) * ulong(D);
+            device const KVT* vr_p = V_head + ulong(t1_decode_kv_row(kp, P.group)) * ulong(D);
             _Pragma("clang loop unroll(disable)") for (uint i = 0u; i < V4; ++i) {
                 const float4 vv = t1_fdmq_load4(vr_p, lane + i * 32u, vec4_ok);
                 o0[i] = fma(float4(p_r[0]), vv, o0[i]);
@@ -311,7 +311,7 @@ template <typename QT, typename KVT, uint D, uint RT>
             for (uint kp = b_lo + sg_id; kp < b_hi; kp += 4u) {
                 const uint tr0_b = tg.x * RT;
                 const uint nr_b = min(RT, (P.h / P.hkv) * P.tq - tr0_b);
-                device const KVT* kr_p = K_head + ulong(kp) * ulong(D);
+                device const KVT* kr_p = K_head + ulong(t1_decode_kv_row(kp, P.group)) * ulong(D);
                 float p_r[RT];
                 uint vis_mask = 0u;
                 if (t1_fdmq_row_vis(kp, 0u, nr_b, tr0_b, P)) { vis_mask |= 1u; RX_FDMQ_V4_SCORE_ROW(0u, o0); }
@@ -320,7 +320,7 @@ template <typename QT, typename KVT, uint D, uint RT>
                     if (t1_fdmq_row_vis(kp, 2u, nr_b, tr0_b, P)) { vis_mask |= 4u; RX_FDMQ_V4_SCORE_ROW(2u, o2); }
                     if (t1_fdmq_row_vis(kp, 3u, nr_b, tr0_b, P)) { vis_mask |= 8u; RX_FDMQ_V4_SCORE_ROW(3u, o3); }
                 }
-                device const KVT* vr_p = V_head + ulong(kp) * ulong(D);
+                device const KVT* vr_p = V_head + ulong(t1_decode_kv_row(kp, P.group)) * ulong(D);
                 _Pragma("clang loop unroll(disable)") for (uint i = 0u; i < V4; ++i) {
                     const float4 vv = t1_fdmq_load4(vr_p, lane + i * 32u, vec4_ok);
                     if ((vis_mask & 1u) != 0u) o0[i] = fma(float4(p_r[0]), vv, o0[i]);
@@ -344,8 +344,8 @@ template <typename QT, typename KVT, uint D, uint RT>
         // D == 64 (EPT == 2, RT == 4)
         float2 o_s[4] = {float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f)};
         for (uint kp = core_lo + sg_id; kp < core_hi; kp += 4u) {
-            device const KVT* kr_p = K_head + ulong(kp) * ulong(D);
-            device const KVT* vr_p = V_head + ulong(kp) * ulong(D);
+            device const KVT* kr_p = K_head + ulong(t1_decode_kv_row(kp, P.group)) * ulong(D);
+            device const KVT* vr_p = V_head + ulong(t1_decode_kv_row(kp, P.group)) * ulong(D);
             const float2 kv = float2(t1_to_f32(kr_p[lane]), t1_to_f32(kr_p[lane + 32u]));
             float p_r[4];
             _Pragma("unroll") for (uint r = 0u; r < 4u; ++r) {
@@ -368,8 +368,8 @@ template <typename QT, typename KVT, uint D, uint RT>
             const uint b_lo = (z == 0u) ? k_lo : core_hi;
             const uint b_hi = (z == 0u) ? core_lo : k_hi;
             for (uint kp = b_lo + sg_id; kp < b_hi; kp += 4u) {
-                device const KVT* kr_p = K_head + ulong(kp) * ulong(D);
-                device const KVT* vr_p = V_head + ulong(kp) * ulong(D);
+                device const KVT* kr_p = K_head + ulong(t1_decode_kv_row(kp, P.group)) * ulong(D);
+                device const KVT* vr_p = V_head + ulong(t1_decode_kv_row(kp, P.group)) * ulong(D);
                 const float2 kv = float2(t1_to_f32(kr_p[lane]), t1_to_f32(kr_p[lane + 32u]));
                 float p_r[4];
                 uint vis_mask = 0u;

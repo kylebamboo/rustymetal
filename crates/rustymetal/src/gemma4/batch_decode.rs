@@ -232,7 +232,7 @@ pub(crate) fn forward_batch_tokens_selected(
                     let k_end = (off + q_i + 1) as u32;
                     let k_start = if window > 0 && k_end > window { k_end - window } else { 0 };
                     max_vis = max_vis.max(k_end - k_start);
-                    meta_u32.extend_from_slice(&[s as u32, 0, k_start, k_end]);
+                    meta_u32.extend_from_slice(&[s as u32, ca.slot_layout(i).ring, k_start, k_end]);
                 }
                 new_kv[s].push(Some((crate::kvcache::KvPlane::Single(kb.clone()), crate::kvcache::KvPlane::Single(vb.clone()))));
                 ks.push(kb);
@@ -308,6 +308,14 @@ pub(crate) fn forward_batch_tokens_selected(
     // Compute final norm + lm_head + final_logit_softcapping BEFORE committing any cache (atomic).
     // When `all_rows_per_slot` is provided, slice to only the requested rows before `lm_head`
     // (saves ~1 GiB of unused 262k-vocab logits when piggybacking a prefill chunk!).
+    let captures = caches.iter().zip(&slots).map(|(ca, sl)| {
+        if ca.mtp_capture_enabled() {
+            let h = x.try_slice(1, sl.lo, sl.hi)?.try_reshape(&[sl.m, c.hidden_size])?;
+            Ok(Some(model.norm_hidden_for_logits(&h)?))
+        } else {
+            Ok(None)
+        }
+    }).collect::<Result<Vec<_>>>()?;
     let (head_in, logits_rows) = match all_rows_per_slot {
         Some(flags) => {
             if flags.len() != b {
@@ -337,8 +345,11 @@ pub(crate) fn forward_batch_tokens_selected(
         None => (x, m_tot),
     };
     let logits = model.logits_from_hidden(&head_in.try_reshape(&[logits_rows, c.hidden_size])?)?;
-    for ((ca, kv), sl) in caches.iter_mut().zip(new_kv).zip(&slots) {
+    for (((ca, kv), sl), capture) in caches.iter_mut().zip(new_kv).zip(&slots).zip(captures) {
         ca.commit(kv, vec![None; model.cache_layers()], sl.m);
+        if let Some(h) = capture {
+            ca.set_mtp_hidden(h);
+        }
     }
     Ok(logits)
 }

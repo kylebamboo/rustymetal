@@ -19,6 +19,11 @@ use kernels::metal::PAGE_SIZE;
 /// buffers later than a single-limit count says.
 const EVAL_FLUSH_BYTES: usize = 2 * (256 << 20);
 
+/// Physical rows of a model-defined SWA ring, including rollback slack and 64-row alignment.
+pub fn swa_ring_rows(window: usize, prefill_chunk: Option<usize>) -> usize {
+    window.saturating_add(prefill_chunk.unwrap_or(0).max(1024)).saturating_add(63) & !63
+}
+
 /// The model dimensions a KV estimate needs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct KvDims {

@@ -383,3 +383,25 @@ fn draft_constructor_guards_and_serve_props_wiring() {
         });
     }
 }
+
+#[test]
+fn tq4_verify_five_through_sixteen_uses_packed_t1_decode() {
+    let _guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut model = build_gqa_model_64(Device::Gpu, 72, 2);
+    model.exec_mode = rustymetal::ExecMode::Fast;
+    model.attn_impl = rustymetal::AttnImpl::Flash;
+    for quant in [KvQuant::Tq4, KvQuant::TqK8V4, KvQuant::Q8] {
+        let cfg = KvCacheConfig { quant: Some(quant), tq4_protect_boundaries: false, ..Default::default() };
+        let mut cache = model.new_cache_with(cfg).unwrap();
+        model.forward(&[7; 96], &mut cache, true).unwrap().eval().unwrap();
+        let prefix = cache.len();
+        let max_t = if quant == KvQuant::Q8 { 15 } else { 16 };
+        let expected = if quant == KvQuant::Q8 { "FastFlashAttention" } else { "FastTq4FlashDecode" };
+        for t in 5..=max_t {
+            let logits = cache.forward_speculative(&model, &[9; 16][..t]).unwrap();
+            assert!(rustymetal::graph_stats(&[&logits]).iter().any(|(name, _)| name == expected), "{quant:?} Tq={t}");
+            assert!(logits.to_vec().unwrap().iter().all(|v| v.is_finite()));
+            cache.truncate_speculative(prefix).unwrap();
+        }
+    }
+}
