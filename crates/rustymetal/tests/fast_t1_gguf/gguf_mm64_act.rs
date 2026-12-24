@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Tier T1 fused `t1_gguf_mm64_act` (`BM=64, BN=32` gate+up, `BK=32, NSG=8`, `10,240 B` SRAM,
-//! 2-pass `c_sg.{g,u}[8][8][20]`): all-22 format parity/tails/determinism, directed bit-exact
+//! Tier T1 fused `t1_gguf_mm64_act` (`BM=64, BN=32` gate+up, `BK=32, NSG=4`, `10,240 B` SRAM,
+//! 2-pass `c_sg.{g,u}[4][8][36]`): all-22 format parity/tails/determinism, directed bit-exact
 //! single-store F32-retention regressions, special-value & `-80.0` threshold boundary locks,
 //! error/autodiff refusals, and real `nn::Mlp` prefill fusion.
 
@@ -151,7 +151,7 @@ fn t1_gguf_mm32_and_mm64_all_22_formats_match_t2_exact() {
     }
 }
 
-/// Fused `t1_gguf_mm64_act` (`BM=64, BN=32`, `BK=32, NSG=8`, `10,240 B` SRAM) across all 22 T1
+/// Fused `t1_gguf_mm64_act` (`BM=64, BN=32`, `BK=32, NSG=4`, `10,240 B` SRAM) across all 22 T1
 /// GGUF formats, `F32`/`F16`/`BF16`, SwiGLU & GeGLU, aligned (`N=64` vec4) & unaligned (`N=37`
 /// scalar) epilogues, all Lock 2 tail shapes `M in {4, 5, 16, 17, 31, 32, 63, 64, 65, 512}`,
 /// `NaN`-poisoned guard bands, `0-ULP` repeat determinism, and error/autodiff refusals.

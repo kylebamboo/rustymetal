@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Tier T1 `t1_gguf_mm64` (`BM=64, BN=64, BK=32, NSG=8`, `10,240 B` SRAM, 2-pass `Cs_sg[8][8][36]`),
+//! Tier T1 `t1_gguf_mm64` (`BM=64, BN=64, BK=32, NSG=4`, `10,240 B` SRAM, 2-pass `Cs_sg[4][16][36]`),
 //! `T1DeqTile<T1GgufQ4K, 32u|64u>` (exact-f32 `d*sc`/`dmin*m` FMA with single `half4` narrowing),
 //! and vectorized `T1GgufQ4_0` parity, tail, and extreme scale/min tests.
 //! Fused `t1_gguf_mm64_act` tests live in `fast_t1_gguf_mm64_act.rs`.
@@ -59,7 +59,7 @@ fn make_q4k_block(d_bits: u16, dmin_bits: u16, sc: [u8; 8], mn: [u8; 8], qs: [u8
     blk
 }
 
-/// Prefill `M = 512` (`t1_gguf_mm64` `BK=32, NSG=8` + 2-pass `Cs_sg[8][8][36]`) parity and `0-ULP`
+/// Prefill `M = 512` (`t1_gguf_mm64` `BK=32, NSG=4` + 2-pass `Cs_sg[4][16][36]`) parity and `0-ULP`
 /// repeat determinism across `Q4_K`, `Q4_0`, `Q6_K`, `Q8_0` in `F32`, `F16`, `BF16` vs T2 Exact.
 #[test]
 fn t1_gguf_mm64_m512_parity_and_determinism_q4k_q40_q6k_q80() {
@@ -115,7 +115,7 @@ fn t1_gguf_mm64_m512_parity_and_determinism_q4k_q40_q6k_q80() {
     }
 }
 
-/// `t1_gguf_mm64` (`BK=32, NSG=8`, 2-pass `Cs_sg[8][8][36]`) edge shapes: non-multiple `M`/`N`,
+/// `t1_gguf_mm64` (`BK=32, NSG=4`, 2-pass `Cs_sg[4][16][36]`) edge shapes: non-multiple `M`/`N`,
 /// misaligned `c_off`, non-contiguous `a_cs != 1`, `NaN`-poisoned guard bands, batched 3D `[2, 65, K]`,
 /// and `T2` Exact `0-ULP` GPU==CPU preservation.
 #[test]
@@ -152,7 +152,7 @@ fn t1_gguf_mm64_tails_batched_strided_and_nan_guards() {
                 let raw = rustymetal::gguf_quantize::encode(ty, &wv[..n * k], k, 1, None).unwrap();
                 let wg = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();
                 for m in [32usize, 33, 63, 64, 65] {
-                    // Alternate aligned (`a_vec4`) and misaligned (`c_off = 1`, scalar `As` path across `NSG=8`).
+                    // Alternate aligned (`a_vec4`) and misaligned (`c_off = 1`, scalar `As` path across `NSG=4`).
                     let c_off = usize::from((m + n) % 2 == 1);
                     let x = x_f16(m, k, c_off);
                     let got = x
@@ -229,8 +229,8 @@ fn t1_gguf_mm64_tails_batched_strided_and_nan_guards() {
 
 /// Adversarial `Q4_K` scale/min edge cases verifying exact-f32 `d*sc`/`dmin*m` FMA with single
 /// `half4` narrowing (`t1_q4k_store_half4`) across `T1DeqTile<T1GgufQ4K, 64u>` (`mm16`, `mm16_sk`,
-/// `mm16_act`, and `t1_moe_gguf_mm64`) and `BK=32` (`mm32`, dense `mm64` `BK=32, NSG=8`, and
-/// `mm64_act` `BK=32, NSG=8`):
+/// `mm16_act`, and `t1_moe_gguf_mm64`) and `BK=32` (`mm32`, dense `mm64` `BK=32, NSG=4`, and
+/// `mm64_act` `BK=32, NSG=4`):
 /// - FP16 overflow cancellation (`d1 = 80000 > 65504, m1 = 80000 > 65504, q = 1 -> w = 0`, would NaN if pre-narrowed to FP16)
 /// - FP16 overflow with `q = 0` (`d1 = 80000, m1 = 0, q = 0 -> w = 0`, would `0 * inf = NaN` if pre-narrowed to FP16)
 /// - Intermediate-product overflow boundary (`d1 = 5000 > 2048, m1 = 50000 > 32768, q = 10 -> w = 0`)
@@ -308,7 +308,7 @@ fn t1_gguf_q4k_extreme_scale_min_overflow_and_subnormal_guard() {
     // - M = 8  -> t1_gguf_mm16_sk (`K=1024`, `BK=64`)
     // - M = 17 -> t1_gguf_mm16_sk (`base_tgs = 2 * 2 = 4 < 128`, `BK=64`)
     // - M = 32 -> t1_gguf_mm16_sk (`BK=64`)
-    // - M = 64 -> t1_gguf_mm64 (`BK=32, NSG=8`, `few_tiles = false` since `K < 4096`)
+    // - M = 64 -> t1_gguf_mm64 (`BK=32, NSG=4`, `few_tiles = false` since `K < 4096`)
     for m in [8usize, 17, 32, 64] {
         let x = Array::from_slice(&x_base[..m * k], &[m, k], Device::Gpu).unwrap();
         let fast = x.try_fast_gguf_matmul(&wg).unwrap().to_vec().unwrap();
@@ -335,7 +335,7 @@ fn t1_gguf_q4k_extreme_scale_min_overflow_and_subnormal_guard() {
     }
 
     // Also test K = 256 (disables mm16_sk so M=8 hits `t1_gguf_mm16` BK=64, M=17 hits `t1_gguf_mm32` BK=32,
-    // M=32 and M=64 hit `t1_gguf_mm64` BK=32, NSG=8, and M=8 `try_fast_gguf_act` hits `t1_gguf_mm16_act` BK=64!).
+    // M=32 and M=64 hit `t1_gguf_mm64` BK=32, NSG=4, and M=8 `try_fast_gguf_act` hits `t1_gguf_mm16_act` BK=64!).
     let k256 = 256usize;
     let mut raw256 = Vec::with_capacity(n * 144);
     for row in 0..n {
