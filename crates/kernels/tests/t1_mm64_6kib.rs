@@ -1,9 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Locks flat bank-conflict-free (`STRIDE = BK + 8u`) unioned static threadgroup SRAM byte
-//! budgets across `t1_gguf_mm64` / `t1_gguf_mm64_act` (`BK=32, NSG=4, 128T`, `10,240 B` SRAM =
-//! 3 TGs/core, unioned with warp-local `9,216 B` 2-pass epilogue), `t1_dense_mm64` /
-//! `t1_moe_*_mm64` (`NSG=8, 256T`), `mm32` (`8,192 B` SRAM), and `mm16` (`6,912 B` SRAM),
-//! plus `kernelRegisterSpill == 0` across all 132 `t1_gguf_mm64[_act]_*` pipelines.
+//! Locks the static SRAM budgets for tiled T1 kernels and zero register spills across
+//! all 132 t1_gguf_mm64 and t1_gguf_mm64_act pipelines (8 simdgroups, 10,240 B).
 
 use kernels::{Context, MatmulParams};
 
@@ -17,7 +14,7 @@ const DTYPES: [&str; 3] = ["f32", "f16", "bf16"];
 fn t1_mm64_6kib_static_threadgroup_memory_and_zero_register_spill() {
     assert_eq!(MatmulParams::T1_MM64_BN, 64);
     assert_eq!(MatmulParams::T1_MM64_THREADS, 256);
-    assert_eq!(MatmulParams::T1_GGUF_MM64_THREADS, 128);
+    assert_eq!(MatmulParams::T1_GGUF_MM64_THREADS, 256);
     assert_eq!(MatmulParams::T1_GGUF_MM64_ACT_BN, 32);
     let ctx = Context::new().unwrap();
     for (name, exact_bytes) in [
@@ -37,9 +34,9 @@ fn t1_mm64_6kib_static_threadgroup_memory_and_zero_register_spill() {
         ("t1_moe_gguf_mm64_q8_0_f16", 18944),
         ("t1_moe_dense_mm64_f16", 10752),
         ("t1_moe_dense_mm64_f32", 10752),
-        ("t1_gguf_mm32_q4_k_f16", 8192),
-        ("t1_gguf_mm32_q6_k_f16", 8192),
-        ("t1_gguf_mm32_q8_0_f16", 8192),
+        ("t1_gguf_mm32_q4_k_f16", 7680),
+        ("t1_gguf_mm32_q6_k_f16", 7680),
+        ("t1_gguf_mm32_q8_0_f16", 7680),
         ("t1_gguf_mm16_q8_0_f16", 6912),
         ("t1_gguf_mm16_sk_q8_0_f16", 6912),
         ("t1_dense_mm32_f16", 7168),
@@ -66,6 +63,11 @@ fn t1_gguf_mm64_and_mm64_act_all_132_pipelines_zero_spill_and_10kib_sram() {
                 let name = format!("{kind}_{fmt}_{dt}");
                 let func = lib.function(&name).unwrap();
                 let pso = ctx.device.new_compute_pipeline(&func).unwrap();
+                assert_eq!(pso.thread_execution_width(), 32, "{name} SIMD width");
+                assert!(
+                    pso.max_total_threads_per_threadgroup() >= MatmulParams::T1_GGUF_MM64_THREADS,
+                    "{name} must accept a 256-thread launch"
+                );
                 assert_eq!(pso.static_threadgroup_memory_length(), 10240, "{name} SRAM bytes");
                 let flags = ctx.device.compute_pipeline_spill_flags(&func).unwrap();
                 assert!(!flags.register_spill, "{name} must have kernelRegisterSpill=0");
