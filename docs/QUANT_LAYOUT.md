@@ -205,9 +205,11 @@ rows through `t1_moe_gguf_qmv` and the bucketed kernels): Q4_0, Q5_0, Q8_0, IQ4_
 are within +-2% on every shape (single outliers of +30 to +60% in one of two rounds were load from other processes,
 absent in the repeat); no format is gated.
 
-## Types not ported
+## Formats with separate scale and quant planes
 
-Q8_0 keeps its existing `QS: U32 [N, K/4]` and `MT: F16 [N, K/32]` planes (zero repack/T2 change) and adds a dedicated Fast-tier `M == 1` `il_kernel` (`msl/fast/gguf_q80_t1.metal`, `t1_gguf_q80_{qmv,qmv_add,act}_nr{NR}_sg{NSG}_{f32,f16,bf16}`, `k_unit = 32`, `q80_schedule`: `act -> (2, 4)`, `n >= 65536 -> (3, 4)`, `n >= 4096 -> (4, 2)`, else `(2, 2)`): each lane streams 16-weight `float4 x[4]` halves into registers and reuses them across `NR` rows (`2 * NR` in `act`), pre-scaling `float4(as_type<char4>(q.i)) * d` in `math_mode(safe)` before `dot` with `x` so large finite activations never overflow on unscaled `q * x` (`0` B SRAM, `0` barriers, `0` register spills).
+Q8_0 uses `QS: U32 [N, K/4]` and `MT: F16 [N, K/32]`. Its dedicated Fast matvec,
+residual-add, and gated activation kernels read these planes directly and multiply by the block
+scale before the activation dot. See [dispatch and rounding](fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs).
 
 Q5_0, IQ4_NL, IQ4_XS: at parity with the reference kernel on the same shapes (Q5_0 Muse qkv 478 vs 472, down 498 vs
 503, lm_head 589 vs 585; IQ4_NL 501 vs 494, 501 vs 511, 647 vs 602; IQ4_XS 469 vs 466, 472 vs 493, 608 vs 575) and
@@ -255,7 +257,7 @@ packed byte values against Exact in isolated unpack cases, checks `(3, 4)` again
 and odd block count in F32, F16 and BF16, and checks fused `qmv_add` against the unfused Fast sequence.
 `tests/fast_t1_gguf/gguf_core.rs` covers the original Fast Q4_0 paths.
 
-## NVFP4, Q1_0, Q2_0 and PTQ1_0 (planar, no interleaving yet)
+## NVFP4, Q1_0, Q2_0 and PTQ1_0 planar layouts
 
 Four types added after the layouts above, all on the generic planar `qs` / `meta` planes of `reference::gguf::repack`
 (the 16-element-segment policies of `gguf_fp4.metal`, `gguf_iq1.metal`, `fast/gguf_fp4_t1.metal` and
@@ -268,21 +270,27 @@ Four types added after the layouts above, all on the generic planar `qs` / `meta
 | Q2_0 (42) | 64 weights, 18 B: f16 `d`, 16 B of 2-bit `q` | `qs`: 4 words (the file's bytes); `meta`: f16 `d` | 2.25 / 2.25 |
 | PTQ1_0 (143) | 128 weights, 28 B: `qs[24]`, `qh[2]` base-3 digits, f16 `d` | `qs`: 8 words of 2-bit codes (the digits decoded at repack); `meta`: f16 `d` | 1.75 / 2.125 |
 
-NVFP4 computes `kvalues_mxfp4[q] * scale` in f32, where the stored `scale` includes the tensor-scale product.
+NVFP4 computes `kvalues_mxfp4[q] * scale` in f32, where `scale = ue4m3_to_f32(d) * row_scale_2` is computed from the two fields in `meta`.
 Both products can round. For the other three formats, `(c - 1) * d` is exact in f32 for finite `d`.
 The block tests pin agreement with ggml 1.3.0 using FNV hashes in `reference/src/gguf/tests.rs`
 and `tests/gguf_quant/synthetic.rs`. See [the GGUF contract](fp-contract/quant.md).
 
-**The NVFP4 tensor scale and compact `META` (`4.508 bpw`, `-24.9%` DRAM).** An NVFP4 GGUF tensor needs the F32 tensor `<name>.scale` next to it (a scalar, one value per row or
-one per expert; the reference refuses a tensor without it, and so does the loader). `meta` has shape `U32 [N, 1 + K/64]`: word `0` of each row holds `row_scale_2.to_bits()` (`1.0f32` default, multiplied in place by `apply_nvfp4_scales` at load), and words `1 .. 1 + K/64` hold the 4 raw `u8` `UE4M3` block scales packed little-endian per 64-weight block. This preserves exact per-row/stacked (`Linear::stack` QKV/gate-up) and 3-D MoE slicing without FP16 scale underflow while shrinking memory from `6.00 bpw` to `4.508 bpw` at `K = 4096`. `RxGgufNVFP4::meta` (T2 `Exact`), `T1GgufNVFP4::seg`, `T1DeqTile<T1GgufNVFP4, 32u|64u>`, and the dedicated Fast-tier `M == 1` `il_kernel` (`msl/fast/gguf_nvfp4_t1.metal`, `t1_gguf_nvfp4_{qmv,qmv_add,act}`, `k_unit = 64`, `nvfp4_schedule`, streaming 16-weight `float4 x[4]` halves, forming `sc = t1_ue4m3_to_f32_half(d) * row_scale_2` with FTZ, and pre-scaling `t1_nvfp4_x4(q) * sc` in `math_mode(safe)` before `dot` with `x`) all decode `UE4M3` bit-identically (`0-ULP` across all 256 bytes) to `reference::gguf::nvfp4::ue4m3_to_f32`. `<name>.input_scale` (the W4A4
-activation scale) is not needed: without activation quantisation it cancels, so `y = (w x) s` is the same as the reference's
-`(w (x / i)) i s` up to the activation rounding the reference adds. Loaders that rebuild expert stacks from raw rows (fused
+**NVFP4 tensor scales.** The GGUF loader requires the F32 tensor `<name>.scale` (one scalar,
+one value per row, or one per expert). Repacking initializes word 0 of each row to the bits of
+`1.0f32` and `apply_nvfp4_scales` multiplies that word by the applicable scale. The remaining
+words store four raw UE4M3 bytes per 64-weight block in little-endian order. Each row occupies
+`(4.5 * K + 32)` bits across both planes, or about 4.508 bits per weight at `K = 4096`.
+Both Exact and Fast read these planes directly. The dedicated Fast matvec also applies the scale
+before the activation dot. See [dispatch and rounding](fp-contract/quant.md#dedicated-q8_0-and-nvfp4-fast-matvecs).
+The runtime does not read `<name>.input_scale`.
+Loaders that rebuild expert stacks from raw rows (fused
 `gate_up`, split experts, MiniCPM5's `attn_q` + `attn_gate`) refuse an NVFP4 tensor instead of dropping its scale; a per-row scale vector on rows the loader reorders (Llama / Nanbeige un-permuted `attn_q` / `attn_k`, Qwen3.5 un-tiled rows, pieces of a stacked tensor) is refused too (a scalar is fine), and so is an NVFP4 Gemma 4 `ffn_down_exps` (its own `.scale` is the model's down-projection scale).
 
-**Not done: interleaved rows.** These formats do not use the interleaved layout of Q4_0 / Q4_K, so their decode matvec still reads
-two address streams, and Q1_0 stores 2-bit codes (a 1-bit plane needs a half-word segment in the 16-element kernels). Decode matvec,
-`bench_muse_decode 80 qwen3 FMT` (Qwen3-8B shapes, Fast tier, f32 `x`, cold weights, min GPU us over 80 reps, M3 Ultra shared with other
-jobs, 2026-12-20; compare rows of one column, not absolute values):
+**Separate decode planes.** These formats use two address streams. Q1_0 stores 2-bit codes
+to fit the 16-element kernels. The following decode measurements predate compact NVFP4 metadata
+and its dedicated matvec. The 2026-12-20 run of `bench_muse_decode 80 qwen3 FMT` used Qwen3-8B
+shapes, Fast tier, F32 activations, and cold weights. The table reports minimum GPU microseconds
+over 80 repetitions on a shared M3 Ultra.
 
 | format | qkv 6144x4096 | o 4096x4096 | gate/up+act 2x12288x4096 | down 4096x12288 | lm_head 151936x4096 |
 |---|---|---|---|---|---|
@@ -293,10 +301,7 @@ jobs, 2026-12-20; compare rows of one column, not absolute values):
 | Q1_0 | 59.1 | 25.5 | 113.5 | 67.0 | 610.4 |
 | PTQ1_0 | 58.3 | 44.5 | 113.0 | 67.1 | 610.7 |
 
-NVFP4 decodes like MXFP4 (about 1.3x the bytes, the same time), but 1.3 to 1.8x slower than Q4_0, which reads 4.5 bits per
-weight from one stream: an interleaved NVFP4 row (scales then nibbles per 64 weights) is the next step; the 2-bit formats are
-limited by the segment loop, not bandwidth (Q2_0 reads a third of Q4_0's bytes in the same time on `qkv`, and is slower on
-`o` / `down`). Prefill goes through the fused `simdgroup_matrix` GEMM (`t1_gguf_mm*_{nvfp4,q1_0,q2_0,ptq1_0}`), within the
+Prefill goes through the fused `simdgroup_matrix` GEMM (`t1_gguf_mm*_{nvfp4,q1_0,q2_0,ptq1_0}`), within the
 tolerance of the exact tier (`tests/fast_t1_gguf/gguf_core.rs`); the decode kernels do not regroup `sum(q x) - c sum(x)`, so a
 massive activation does not cancel (`t1_new_formats_decode_does_not_cancel_on_a_massive_activation`).
 

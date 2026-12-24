@@ -267,10 +267,17 @@ scale:
    - Packed `U8 [E, N, K/2]` uses adjacent nibble order (`lo = byte & 0xf` is element `2j`,
      `hi = byte >> 4` is element `2j + 1`), mapping directly to little-endian `U32` `qs [E*N, K/8]`.
    - Companion `F32` `amax` and `outer_scale_denominator` scales must be finite and strictly positive
-     (`!val.is_finite() || val <= 0.0` is refused fail-closed).
-   - Per-16 `F8_E4M3` block scale `d` (`d` must be non-NaN and non-negative, and `mul(mul(0.5_f32, f8_e4m3_to_f32(d)), div(amax[e], denom))` must be finite and positive for `d != 0`) is validated at load and stored in compact `meta` `U32 [E*N, 1 + K/64]` (word `0` = `div(amax[e], denom).to_bits()`, words `1..` = packed 4-per-`u32` LE `u8` `d` bytes).
-   - Dequantization and Exact T2 matmul match `reference::gguf::nvfp4_value(scale_bits, KVALUES_MXFP4[q])`
-     at `0-ULP` (`to_bits()`, `GPU == CPU`). Fast T1 matmul stays bounded by `eval/fast_quant.rs`.
+     (`!val.is_finite() || val <= 0.0` is refused fail-closed). The quotient
+     `s_outer = div(amax_for_expert, denom_for_expert)` must pass the same check.
+   - The per-16 `F8_E4M3` scale byte `d` is rejected if its sign bit is set (including
+     `0x80`, negative zero) or if it is `0x7f`. The product
+     `scale = mul(mul(0.5_f32, f8_e4m3_to_f32(d)), s_outer)` must be finite and must be
+     positive when `d != 0`. Compact `meta` is `U32 [E*N, 1 + K/64]`, with
+     `s_outer.to_bits()` in word 0 and four little-endian `d` bytes in each following word.
+     [Scale validation and repack](../crates/rustymetal/src/inkling2/safetensors/quant.rs)
+   - Dequantization and Exact T2 matmul use the weight defined by
+     `reference::gguf::nvfp4_value(scale.to_bits(), KVALUES_MXFP4[q])`. Fast dispatch and
+     staging are covered by the [GGUF quantization contract](fp-contract/quant.md#t1-gguf-tile-staging).
 3. **`MXFP8` experts (`Experts::Dense { w: BF16 }` at load):**
    - `F8_E4M3 [E, N, K]` with OCP `ue8m0` `U8` scale (`[E, N, K/32]` or `[E, N/32, K/32]`; `0xff`
      NaN or any other shape is refused fail-closed).

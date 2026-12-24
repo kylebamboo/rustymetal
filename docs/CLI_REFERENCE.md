@@ -284,6 +284,8 @@ rustymetal eval-ppl -m candidate.gguf -f wikitext-2-raw/wiki.test.raw -c 8192 --
 
 Moved to [CLI_STEER.md](CLI_STEER.md) to keep this file under the size cap: `rustymetal steer` (orthogonal Procrustes residual-stream steering; flag table, `ProcrustesConfig` defaults, Rust API, when to steer) and `rustymetal abliterate` (refusal-direction probing, steering, LoRA export, weight excision and verification; flag table and Rust API).
 See the [WSP CLI reference](CLI_WSP.md) for `rustymetal wsp auto-deloop`, `edit`, `build-cov`, `unlearn`, `probe-depth`, `implant`, `apply-edits`, `export`, `verify-quant`, and the C11/Python `WeightEditSession` API.
+For the `wsp edit --max-cum-kl` flag and cumulative metrics in `edits.json`, see
+[step and cumulative acceptance guards](CLI_WSP.md#step-and-cumulative-acceptance-guards).
 
 ---
 

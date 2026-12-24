@@ -382,9 +382,29 @@ Dense and MoE T1 tiled GGUF matmuls stage 16 weight elements per thread in the t
 | Q8_0 | Convert signed byte quants to half and multiply by the half block scale. The 32-wide tile caches the second scale when there are two blocks and loads one scale for a trailing single block. |
 | Q4_0 | Unpack unsigned nibbles, subtract 8 in half and multiply by the half block scale. The 32-wide tile caches the second scale from the paired header. Segments beyond a trailing 32-weight block are zero-filled. |
 | MXFP4 | Read twice E2M1 from the 16-entry `T1_MXFP4` lookup table. Multiply in f32 by `+0.0f` for exponent byte `e < 2` or by `2^(e - 128)` for `e >= 2`, then narrow once to half. Codes `0x0` and `0x8` stage as `0x0000` for every exponent. For `e < 2`, positive entries also stage as `0x0000` and negative entries as `0x8000`. The 32-wide tile caches the second exponent when there are two blocks. |
-| NVFP4 | Use the same nibble decoder. Cache the row's word-0 `f32` `row_scale_2` (and, for `BK = 32`, the 4-byte `d4` word across the two 32-weight halves of each 64-weight block), compute `s = t1_ue4m3_to_f32_half(d_byte) * row_scale_2` in f32 (`0-ULP` bit-identical to `reference::gguf::ue4m3_to_f32`), multiply in f32, then narrow once to half. |
+| NVFP4 | Use the same nibble decoder. Reload the row's word-0 `f32` `row_scale_2` when `k0 % 256 == 0`. The 32-wide tile caches each 4-byte scale word across both halves of its 64-weight block. Decode the selected byte with `t1_ue4m3_to_f32_half`, multiply by `row_scale_2` in f32, multiply the decoded nibble value by that result in f32, then narrow once to half. |
 
-For `M == 1` Fast decode (`ExecMode::Fast`, contiguous 4-aligned activations), `gguf_q80_t1.metal` (`K % 32 == 0`) and `gguf_nvfp4_t1.metal` (`K % 64 == 0`) stream 16-weight `float4 x[4]` halves across `NR` rows (`2 * NR` in `act`) with zero threadgroup SRAM and zero register spills (`q80_schedule` / `nvfp4_schedule`). Both helpers compute pre-scaled weights in `#pragma METAL fp math_mode(safe)` before `dot(x[i], w)` — `float4(as_type<char4>(q.i)) * d` for `Q8_0`, and `t1_nvfp4_x4(q) * sc` with FTZ-guarded `sc = t1_ue4m3_to_f32_half(d) * row_scale_2` for `NVFP4` — preserving T2 FTZ and finite overflow range across `qmv`, `qmv_add`, and `act` (`tests/nvfp4_u8meta_and_q8_il.rs`).
+### Dedicated Q8_0 and NVFP4 Fast matvecs
+
+The dedicated `qmv` and `qmv_add` paths serve `M == 1`, and the dedicated fused `act` path
+serves 1–4 activation rows. Dispatch requires `K % 32 == 0` for Q8_0 or `K % 64 == 0` for
+NVFP4, unit activation column stride, and a four-element-aligned activation offset and batch
+stride (batch stride is only checked for multiple batches). An eligible QMV schedule with
+incompatible alignment uses the generic QMV kernel. The dedicated kernels reuse 16-weight
+`float4 x[4]` chunks across `NR` rows (`2 * NR` for gate/up in `act`) without threadgroup SRAM.
+Both formats use `(NR, NSG) = (2, 4)` for `act`. For `qmv` and `qmv_add` the schedule is
+`(3, 4)` at `N >= 65536`, `(4, 2)` at `4096 <= N < 65536`, and `(2, 2)` below that.
+[Dispatch](../../crates/rustymetal/src/eval/fast_quant.rs)
+
+In safe math, Q8_0 multiplies the widened signed byte by the f16 block scale widened to f32 before
+the activation dot. NVFP4 forms `sc_raw = t1_ue4m3_to_f32_half(d) * row_scale_2` and converts
+exponent-zero results to signed zero before multiplying the decoded nibbles by that scale.
+The activation dot consumes these pre-scaled weights. The directed F32 regressions cover scale
+underflow for NVFP4 and unscaled-product overflow for both formats across `qmv`, `qmv_add`,
+and `act`. General Fast to Exact comparisons use tolerances.
+[Q8_0 shader](../../crates/kernels/src/msl/fast/gguf_q80_t1.metal) · [NVFP4 shader](../../crates/kernels/src/msl/fast/gguf_nvfp4_t1.metal) · [Regression tests](../../crates/rustymetal/tests/nvfp4_u8meta_and_q8_il.rs)
+
+### Tile staging and spill evidence
 
 The generic `T1GgufLowBit::deq_word_half4` used for Q1_0, Q2_0 and PTQ1_0 extracts four codes
 with a single shift and mask, converts them to half, subtracts one and multiplies by the half scale.
@@ -396,7 +416,8 @@ exercises the cached second exponent and an odd 32-weight tail. The raw FP4 stag
 codes `0x0` and `0x8` to `0x0000` for its test scales. The dense identity-matmul tests include both tile
 widths and compare every element of two Q5_K super-blocks. The spill regression requires
 `kernelRegisterSpill = 0` for 168 pipelines (five dense and two MoE variants, eight formats,
-three dtypes). [Staging and spill tests](../../crates/kernels/tests/t1_deq_tiles_spill.rs),
+three dtypes) and the dedicated Q8_0 and NVFP4 QMV, add, and activation pipelines.
+[Staging and spill tests](../../crates/kernels/tests/t1_deq_tiles_spill.rs),
 [dense tests](../../crates/rustymetal/tests/fast_t1_gguf/deq_tiles.rs)
 
 ### T1 dense GGUF `mm64` and fused `mm64_act` prefill

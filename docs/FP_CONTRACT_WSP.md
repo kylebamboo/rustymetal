@@ -241,6 +241,34 @@ platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_
     (`passes_default_guard` / `passes`). It does **not** gate `js_distance()` / deprecated
     `js_distance_nats()`. Comparing that square root to `0.015` does not match the guard.
 
+### 6.1 Step and Stock W0 Guards in `wsp edit`
+
+- `capture_w0_baseline_if_prior` captures stock `W0` before replaying an existing session or patch,
+  using the same forward budget as candidate evaluation. Contrastive edits capture KL logits and
+  per-token NLLs on the first record's positive sequence at its KL anchor, optional corpus mean NLL,
+  and applicable router taps on the negative sequence. For Inkling 2, stock capture also tries the
+  first domain round-robin selection when it differs from record 0, deduplicating by negative token
+  sequence and query positions. The sweep checks the worst slot at the first probed record's router
+  anchor. For `--kv-axioms`, stock KL/NLL anchors are deduplicated by `(prompt_tokens, key_pos)`
+  and MoE router taps by `(layer, prompt_tokens, key_pos)`.
+- The same candidate logits and NLLs feed both T0 comparisons. KL is
+  `KL(P_baseline || Q_candidate)` in nats. The step ceiling is `--max-kl` and the stock ceiling
+  is `--max-cum-kl`, which defaults to `max(0.06, max_kl)`. Both ceilings are finite and
+  nonnegative, and equality passes. When NLL slices have equal lengths of at least two, split at
+  `len / 2` and apply the signed late-minus-early drift in §6 to each baseline with the same
+  inclusive `0.35` nats ceiling. When corpus means are available, both relative PPL deltas must
+  be at most `0.01`. Applicable router comparisons use the §6 defaults on each baseline.
+- Without a prior session or patch, cumulative metrics reuse the step metrics and still apply the
+  cumulative KL ceiling independently. For `--kv-axioms`, the KL/NLL and corpus PPL step
+  baselines are captured once after replay and reused across all groups in the invocation. Router
+  step baselines come from the current model before each group. On a fresh invocation, the
+  cumulative router result mirrors that group-local comparison, including after earlier groups commit.
+- If stock capture cannot finish within budget, the command loads the prior state or patch but
+  skips all new candidates. In a sweep, a candidate that fails either comparison is rolled back.
+  `edits.json` adds the cumulative values to `guards` and keeps the session's edit schema
+  version. Guard metrics are updated as checks run, and `accepted` records whether any candidate
+  committed during the invocation.
+
 ## 7. Verification & Test Suite
 
 Locked by `crates/rustymetal/tests/wsp_session_and_probes/probes/` and `crates/rustymetal/tests/wsp_core/loop_detect.rs`:

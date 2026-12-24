@@ -69,7 +69,8 @@ alternative `--kv-axioms` input.
 | `--min-domain-consistency <f>` | `0.80` when `domain_bucket` set | Finite fraction in `[0.0, 1.0]` (`--min-domain-consistency must be finite in [0.0, 1.0], got {raw:?}`, `exit(2)`). Refused if contrastive records lack `domain_bucket` (`--min-domain-consistency requires domain_bucket on contrastive records`, `exit(2)`). Requires `(yes_buckets as f64) >= min_c * 5.0` across the 5 canonical buckets (`0.80` => 4-of-5 passes, 3-of-5 fails; `0.0` disables only the fraction while still validating all 5 buckets). Currently supported only on Inkling 2 models; non-Inkling-2 models fail closed before running forwards (`wsp edit: domain_bucket / --min-domain-consistency filtering is currently supported only on Inkling 2 models`). |
 | `--budget <10..=2000>` | `25` | Hard forward-pass budget in `10..=2000` (`--budget must be in 10..=2000, got {raw:?}`, `exit(2)`). On Inkling 2, the budget reserves forwards for candidate guards and may limit the number of records probed. See the allocation below. |
 | `--top-cols <n>` | `64` (`24` on Inkling 2 attention) | Same default rule as `auto-deloop`. |
-| `--max-kl <f>` | `0.08` | T0 `f64` KL guard ceiling `KL(base \|\| edited) <= max_kl` (finite `>= 0.0`). Same Inkling 2 `o_proj` guidance as `auto-deloop` (not a hard cap). |
+| `--max-kl <f>` | `0.08` | T0 `f64` ceiling for KL from the post-replay baseline to the candidate (finite `>= 0.0`). The Inkling 2 `o_proj` guidance from `auto-deloop` also applies. |
+| `--max-cum-kl <f>` | `max(0.06, max_kl)` | T0 `f64` ceiling for KL from the stock model to the candidate (finite `>= 0.0`, invalid values exit with status 2). |
 | `--edit-kind <k>` | `project` | `project` or `scale` column ops. |
 | `--target <t>` | `auto` | Same resolution and refusal strings as `auto-deloop`. |
 | `--layer-chunk <n>` | `2` | Layers tapped per probe pass (`1..=num_layers`; out-of-range refused after load). |
@@ -95,6 +96,21 @@ An overlay seeds the model weights for a new `wsp edit` session. Its output repo
 from the new session. To replay with a saved nondefault collinearity floor, pass the
 `session.json` file as the overlay. An `edits.json` overlay uses the default floor.
 
+### Step and cumulative acceptance guards
+
+`wsp edit` checks each candidate against the post-replay baseline and against the stock model
+(`W0`). This applies to dense and MoE contrastive edits, Inkling 2, and [`--kv-axioms`](#edit-with-a-covariance-cache).
+The KL ceilings are inclusive. Both comparisons also use the same NLL drift, corpus PPL, and
+router drift thresholds when those metrics are available. See the [WSP guard contract](FP_CONTRACT_WSP.md#61-step-and-stock-w0-guards-in-wsp-edit).
+
+With an existing `--session-state` or `--wsp-patch`, the command spends part of the forward budget
+capturing stock baselines before replay. Each candidate evaluation supplies the edited values for both
+comparisons. A fresh invocation reuses the same baseline values for the two comparisons and applies
+both KL ceilings. In `--kv-axioms`, KL, NLL, and PPL baselines are fixed for the invocation,
+and the step router baseline is captured per group. If the budget runs out during stock capture,
+the command still loads the prior session or patch, skips new candidates, and reports
+`guards.accepted: false`.
+
 For Inkling 2, after baseline evaluations, each probe phase reserves
 `min(alphas.len() * (1 + is_paired + has_corpus), remaining.saturating_sub(2))` forwards
 for candidate guards. `available` is the remaining balance after this reservation. With at
@@ -117,10 +133,15 @@ The parser (`wsp::miner::parse_contrastive_spans_jsonl`) names the flag, path, a
 (or `null`), `target_layer`, `contrastive_records_used`, `contrastive_records_total`,
 `protect_records_used`, `protect_records_total`, `domain_buckets_evaluated`,
 `min_domain_consistency`, `protected_directions_seeded`, `budget`, `forwards_used`, `top_cols`,
-`max_kl`, `max_nll_drift`, `guards` (`kl`, `max_kl`, `ppl_rel`, `router_passed`, `base_nll_drift`,
-`accepted`), `targets`, `applied`, the ordered `ops[]` log (emitting `{lp}.attn.wo_ud.weight` /
+`max_kl`, `max_cum_kl`, `max_nll_drift`, `guards`, `targets`, `applied`, the ordered
+`ops[]` log (emitting `{lp}.attn.wo_ud.weight` /
 `{lp}.mlp.experts.w2_weight` for Inkling 2 via `TargetKey::hf_tensor_name_for`) and the nested
 `session` report — so `rustymetal wsp apply-edits` replays it bit-exactly.
+
+The `guards` object includes `kl`, `max_kl`, `ppl_rel`, `router_passed`,
+`base_nll_drift`, `accepted`, and the added fields `cum_w0_kl`, `max_cum_kl`,
+`cum_w0_ppl_rel`, `cum_w0_router_passed`, and `cum_w0_nll_drift`. Unevaluated PPL and
+NLL metrics are `"skipped"`, and an unevaluated router result is `null`.
 
 ## 3. CLI `rustymetal wsp apply-edits` & `rustymetal wsp export`
 
