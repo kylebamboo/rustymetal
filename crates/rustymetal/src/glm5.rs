@@ -11,7 +11,7 @@
 pub mod kpool;
 pub mod loop_core;
 pub mod mhc_t1;
-mod mix;
+pub(crate) mod mix;
 pub mod model;
 pub mod mtp;
 mod batch_decode;

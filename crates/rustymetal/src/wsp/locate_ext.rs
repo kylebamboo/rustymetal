@@ -4,7 +4,7 @@
 use super::locate::HeadScore;
 use super::mutate::{check_wsp_supported, read_matrix_f32_slice};
 use super::ops::{ColumnTarget, effective_dir_f64, norm_f64, resolve_column_target};
-use crate::nn::{LlamaModel, Mixer};
+use crate::nn::LlamaModel;
 use crate::steer::{AttentionOInputTap, MlpActivationKind, MlpActivationTap};
 use crate::{Dtype, Error, Result};
 
@@ -125,35 +125,7 @@ pub fn locate_attention_heads_differential(
             neg_tap.layer, pos_tap.layer
         )));
     }
-    if let Some(ink) = &model.inkling2 {
-        if layer >= ink.layers.len() {
-            return Err(Error::InvalidArgument(format!(
-                "layer {layer} out of range for model with {} layers",
-                ink.layers.len()
-            )));
-        }
-    } else {
-        let blk = model.layers.get(layer).ok_or_else(|| {
-            Error::InvalidArgument(format!(
-                "layer {layer} out of range for model with {} layers",
-                model.layers.len()
-            ))
-        })?;
-        if !matches!(blk.mixer, Mixer::Attention(_)) {
-            return Err(Error::Unsupported(format!(
-                "locate_attention_heads_differential: layer {layer} is Mixer::Linear (no attention heads)"
-            )));
-        }
-    }
-    let num_heads = model.config.num_heads;
-    let hd = match &model.gemma4 {
-        Some(g4) => g4
-            .layers
-            .get(layer)
-            .ok_or_else(|| Error::InvalidArgument(format!("Gemma 4 layer {layer} out of range")))?
-            .head_dim,
-        None => model.config.head_dim,
-    };
+    let (num_heads, hd) = super::detach::wsp_attn_head_geometry(model, layer)?;
     let (w, d_model, in_features, _, pb) = resolve_column_target(model, layer, ColumnTarget::AttnOut)?;
     if in_features != num_heads * hd {
         return Err(Error::Internal(format!(

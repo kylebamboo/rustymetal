@@ -7,6 +7,7 @@ use super::ops::{
 use super::report::{MoeTensorLayout, ParsedReplayOp, parse_edits_json_v2};
 use super::session::WeightEditSession;
 use crate::finetune::{PatchSource, PatchTensor};
+use crate::glm5::model::Glm5Mixer;
 use crate::nn::{FeedForward, LlamaModel, Mixer};
 use crate::{Array, Dtype, Error, Result};
 use std::collections::{BTreeSet, HashSet};
@@ -60,6 +61,20 @@ fn check_op_target_in_model(
                     );
                     (st_name == a || st_name == b) && (names.contains(&a) || names.contains(&b))
                 }
+                EditOp::ProjectColumns { layer, target: ColumnTarget::LinearAttnOut, .. }
+                | EditOp::ScaleColumns { layer, target: ColumnTarget::LinearAttnOut, .. }
+                | EditOp::AddRank1 { layer, target: ColumnTarget::LinearAttnOut, .. }
+                | EditOp::AddLowRank { layer, target: ColumnTarget::LinearAttnOut, .. } => {
+                    let lp = format!("{}layers.{layer}", model.decoder_prefix);
+                    let cands = [
+                        format!("{lp}.linear_attn.out_proj.weight"),
+                        format!("{lp}.linear_attn.o_proj.weight"),
+                        format!("{lp}.kda.o_proj.weight"),
+                        format!("{lp}.self_attn.o_proj.weight"),
+                        format!("{lp}.kda_out.weight"),
+                    ];
+                    cands.iter().any(|c| c == st_name) && cands.iter().any(|c| names.contains(c))
+                }
                 EditOp::ProjectExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. }
                 | EditOp::ScaleExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. }
                 | EditOp::AddExpertLowRank { layer, target: ExpertTarget::MoeDown, expert, .. } => {
@@ -110,6 +125,17 @@ fn check_op_target_in_model(
                 if *layer >= ink.layers.len() {
                     return Err(not_found());
                 }
+            } else if let Some(ds) = &model.deepseek2 {
+                if *layer >= ds.layers.len() {
+                    return Err(not_found());
+                }
+            } else if let Some(g5) = &model.glm5 {
+                let Some(blk) = g5.layers.get(*layer) else {
+                    return Err(not_found());
+                };
+                if !matches!(blk.mixer, Glm5Mixer::Dsa(_)) {
+                    return Err(not_found());
+                }
             } else {
                 let Some(blk) = model.layers.get(*layer) else {
                     return Err(not_found());
@@ -128,10 +154,10 @@ fn check_op_target_in_model(
                         return Err(not_found());
                     }
                 } else {
-                    let Some(blk) = model.layers.get(*layer) else {
+                    let Some(ffn) = super::detach::wsp_layer_ffn(model, *layer) else {
                         return Err(not_found());
                     };
-                    if !matches!(blk.mlp, FeedForward::Moe(_)) {
+                    if !matches!(ffn, FeedForward::Moe(_)) {
                         return Err(not_found());
                     }
                 }
@@ -314,12 +340,25 @@ pub fn collect_patched_tensors(
         let (w, expert_base, rows, in_f) = resolve_target_slice(model, key)?;
         let lp = format!("{p}layers.{}", key.layer());
         let (name, source) = match key {
-            TargetKey::AttnOut(_)
-            | TargetKey::LinearAttnOut(_)
-            | TargetKey::DenseMlp(_) => (
+            TargetKey::AttnOut(_) | TargetKey::DenseMlp(_) => (
                 key.hf_tensor_name_for(p, session.moe_layout, is_inkling2),
                 PatchSource::Whole(w.clone()),
             ),
+            TargetKey::LinearAttnOut(_) => {
+                let cands = [
+                    format!("{lp}.linear_attn.out_proj.weight"),
+                    format!("{lp}.linear_attn.o_proj.weight"),
+                    format!("{lp}.kda.o_proj.weight"),
+                    format!("{lp}.self_attn.o_proj.weight"),
+                    format!("{lp}.kda_out.weight"),
+                ];
+                let chosen = cands
+                    .iter()
+                    .find(|c| src_names.contains(*c))
+                    .cloned()
+                    .unwrap_or_else(|| key.hf_tensor_name_for(p, session.moe_layout, is_inkling2));
+                (chosen, PatchSource::Whole(w.clone()))
+            }
             TargetKey::SharedExpert(l) => {
                 let sing = format!("{lp}.mlp.shared_expert.down_proj.weight");
                 let plur = format!("{lp}.mlp.shared_experts.down_proj.weight");

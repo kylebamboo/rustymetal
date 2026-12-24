@@ -543,12 +543,7 @@ impl WeightEditSession {
                 "apply_edit_bundle: edit bundle contains no entries".into(),
             ));
         }
-        let num_layers = model
-            .inkling2
-            .as_ref()
-            .map(|ink| ink.layers.len())
-            .or_else(|| model.gemma4.as_ref().map(|g4| g4.layers.len()))
-            .unwrap_or(model.layers.len());
+        let num_layers = super::detach::wsp_num_layers(model);
         self.snapshot();
         let mut applied = 0usize;
         let res: Result<()> = (|| {

@@ -454,7 +454,7 @@ impl Gguf {
             exec_mode: crate::ExecMode::Exact,
             install_in_progress: false,
             steer: None,
-            decoder_prefix: "model".into(),
+            decoder_prefix: "model.".into(),
             lm_head_prefix: "lm_head".into(),
             qwen4: None,
             llama4: None,

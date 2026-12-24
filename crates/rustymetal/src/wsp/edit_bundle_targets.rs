@@ -66,7 +66,7 @@ impl EditModule {
             EditModule::AttnOut => Some(ColumnTarget::AttnOut),
             EditModule::SharedExpert => Some(ColumnTarget::SharedExpert),
             EditModule::DenseMlp => Some(ColumnTarget::DenseMlp),
-            EditModule::SsmOut | EditModule::KdaOut => None,
+            EditModule::SsmOut | EditModule::KdaOut => Some(ColumnTarget::LinearAttnOut),
         }
     }
 
@@ -169,11 +169,23 @@ pub fn classify_edit_target(name: &str) -> SafeTargetClass {
                 | "dt_bias"
                 | "beta_proj"
                 | "conv_weight"
+                | "conv_w"
                 | "conv1d"
                 | "ssm_a"
                 | "ssm_dt"
                 | "ssm_beta"
                 | "ssm_conv1d"
+                | "ssm_conv1d_q"
+                | "ssm_conv1d_k"
+                | "ssm_conv1d_v"
+                | "kda_a_log"
+                | "kda_dt_bias"
+                | "kda_beta"
+                | "kda_conv1d"
+                | "kda_f_a"
+                | "kda_f_b"
+                | "kda_g_a"
+                | "kda_g_b"
                 | "in_proj_a"
                 | "in_proj_b"
                 | "f_a_proj"
@@ -185,6 +197,7 @@ pub fn classify_edit_target(name: &str) -> SafeTargetClass {
         || lower.contains("dt_bias")
         || lower.contains("beta_proj")
         || lower.contains("conv_weight")
+        || lower.contains("conv_w")
     {
         return SafeTargetClass::RefusedRecurrentDecayOrConv;
     }
@@ -196,18 +209,24 @@ pub fn classify_edit_target(name: &str) -> SafeTargetClass {
             "kv_a"
                 | "q_a"
                 | "w_uk"
+                | "w_uv"
                 | "indexer"
                 | "kv_a_proj_with_mqa"
                 | "q_a_proj"
                 | "attn_kv_a"
                 | "attn_q_a"
+                | "attn_k_b"
+                | "attn_v_b"
+                | "attn_kv_b"
                 | "kv_a_layernorm"
                 | "q_a_layernorm"
         )
     }) || lower.contains("indexer.")
+        || lower.contains("indexer_")
         || lower.contains("kv_a")
         || lower.contains("q_a")
         || lower.contains("w_uk")
+        || lower.contains("w_uv")
     {
         return SafeTargetClass::RefusedMlaOrDsaBottleneck;
     }
@@ -218,6 +237,7 @@ pub fn classify_edit_target(name: &str) -> SafeTargetClass {
     }) || lower.contains("b_pre")
         || lower.contains("b_post")
         || lower.contains("b_res")
+        || lower.contains("_mhc_")
     {
         return SafeTargetClass::RefusedMhcSinkhornBias;
     }

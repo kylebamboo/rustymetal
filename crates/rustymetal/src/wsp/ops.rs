@@ -1,6 +1,9 @@
 //! Surgical WSP [`EditOp`] definitions, T0 `f64` vector helpers, Gemma 4 post-norm pullback,
 //! and exact single-`R_dt` host column rounding.
 
+#[path = "ops_spine.rs"]
+mod ops_spine;
+
 use super::mutate::RawColumnBits;
 use crate::moe::Experts;
 use crate::nn::{FeedForward, Linear, LlamaModel, Mixer};
@@ -459,6 +462,8 @@ pub(crate) fn resolve_column_target(
             ColumnTarget::DenseMlp => return Err(Error::InvalidArgument("--target dense refused: Inkling 2 has no FeedForward::Dense layers".into())),
             ColumnTarget::SharedExpert => return Err(Error::InvalidArgument(format!("layer {layer} Inkling 2 has no shared_expert"))),
         }
+    } else if let Some(res) = ops_spine::resolve_specialized_column_target(model, layer, target) {
+        res?
     } else {
         let blk = model.layers.get(layer).ok_or_else(|| {
             Error::InvalidArgument(format!("layer {layer} out of range for model with {} layers", model.layers.len()))
@@ -543,16 +548,14 @@ pub(crate) fn resolve_expert_target(
                 }
                 (&il.moe.down, TargetKey::MoeDown(layer, expert), PullbackKind::StandardMoeDown)
             } else {
-                let blk = model.layers.get(layer).ok_or_else(|| {
+                let ffn = super::detach::wsp_layer_ffn(model, layer).ok_or_else(|| {
                     Error::InvalidArgument(format!(
                         "layer {layer} out of range for model with {} layers",
-                        model.layers.len()
+                        super::detach::wsp_num_layers(model)
                     ))
                 })?;
-                let FeedForward::Moe(moe) = &blk.mlp else {
-                    return Err(Error::InvalidArgument(format!(
-                        "layer {layer} is not FeedForward::Moe"
-                    )));
+                let FeedForward::Moe(moe) = ffn else {
+                    return Err(Error::InvalidArgument(format!("layer {layer} is not FeedForward::Moe")));
                 };
                 (&moe.down, TargetKey::MoeDown(layer, expert), PullbackKind::StandardMoeDown)
             }

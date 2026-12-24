@@ -316,28 +316,12 @@ impl WeightEditSession {
                 if !scale.is_finite() {
                     return Err(Error::InvalidArgument(format!("scale must be finite, got {scale}")));
                 }
-                let num_heads = model.config.num_heads;
+                let (num_heads, hd) = super::detach::wsp_attn_head_geometry(model, *layer)?;
                 if *head >= num_heads {
                     return Err(Error::InvalidArgument(format!(
                         "head {head} out of range for num_heads = {num_heads}"
                     )));
                 }
-                if let Some(ink) = &model.inkling2
-                    && *layer >= ink.layers.len()
-                {
-                    return Err(Error::InvalidArgument(format!(
-                        "layer {layer} out of range for model with {} layers",
-                        ink.layers.len()
-                    )));
-                }
-                let hd = match &model.gemma4 {
-                    Some(g4) => g4
-                        .layers
-                        .get(*layer)
-                        .ok_or_else(|| Error::InvalidArgument(format!("layer {layer} out of range")))?
-                        .head_dim,
-                    None => model.config.head_dim,
-                };
                 let cols: Vec<usize> = (*head * hd..(*head + 1) * hd).collect();
                 let (w, rows, in_f, key, _) = resolve_column_target(model, *layer, ColumnTarget::AttnOut)?;
                 validate_cols(&cols, in_f)?;

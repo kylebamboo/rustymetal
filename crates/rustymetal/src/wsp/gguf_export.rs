@@ -345,16 +345,14 @@ where
         if same_file(&base_md, &out_md) {
             return Err(Error::InvalidArgument(format!(
                 "save_patched_gguf_cow: refusing in-place overwrite: out_gguf ({}) resolves to base_gguf ({})",
-                out_gguf.display(),
-                base_gguf.display()
+                out_gguf.display(), base_gguf.display()
             )));
         }
     }
     if out_resolved == base_canon {
         return Err(Error::InvalidArgument(format!(
             "save_patched_gguf_cow: refusing in-place overwrite: out_gguf ({}) resolves to base_gguf ({})",
-            out_gguf.display(),
-            base_gguf.display()
+            out_gguf.display(), base_gguf.display()
         )));
     }
 
@@ -393,23 +391,32 @@ where
                 "save_patched_gguf_cow: host-only PleTable({id}) cannot be exported into GGUF"
             )));
         }
-        let ssm_cfg = if let TargetKey::LinearAttnOut(l) = key {
-            let Some(Mixer::Linear(la)) = model.layers.get(l).map(|b| &b.mixer) else {
-                return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
-            };
-            let (d, hk, hv, dv) =
-                (model.config.hidden_size, la.cfg.num_k_heads, la.cfg.num_v_heads, la.cfg.v_head_dim);
-            let Some(hv_dv) = hv.checked_mul(dv) else {
-                return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
-            };
-            if la.out_tiled.is_some() || d == 0 || hk == 0 || hv == 0 || dv == 0 || !hv.is_multiple_of(hk) {
-                return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
+        let (name, ssm_cfg) = if let TargetKey::LinearAttnOut(l) = key {
+            if let Some(g5) = &model.glm5 {
+                if !matches!(g5.layers.get(l).map(|b| &b.mixer), Some(crate::glm5::model::Glm5Mixer::Kda(_))) {
+                    return Err(Error::Unsupported(format!("save_patched_gguf_cow: layer {l} is not a KDA layer")));
+                }
+                let n = if g5.config.mla_nope {
+                    format!("blk.{l}.attn_output.weight")
+                } else {
+                    let kda_n = format!("blk.{l}.kda_out.weight");
+                    if gguf.info(&kda_n).is_some() { kda_n } else { format!("blk.{l}.ssm_out.weight") }
+                };
+                (n, None)
+            } else {
+                let Some(Mixer::Linear(la)) = model.layers.get(l).map(|b| &b.mixer) else {
+                    return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
+                };
+                let (d, hk, hv, dv) = (model.config.hidden_size, la.cfg.num_k_heads, la.cfg.num_v_heads, la.cfg.v_head_dim);
+                let Some(hv_dv) = hv.checked_mul(dv) else { return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into())); };
+                if la.out_tiled.is_some() || d == 0 || hk == 0 || hv == 0 || dv == 0 || !hv.is_multiple_of(hk) {
+                    return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
+                }
+                (key.gguf_tensor_name(), Some((d, hk, hv, dv, hv_dv)))
             }
-            Some((d, hk, hv, dv, hv_dv))
         } else {
-            None
+            (key.gguf_tensor_name(), None)
         };
-        let name = key.gguf_tensor_name();
         let (w, expert_base, rows, in_f) = resolve_target_slice(model, key)?;
         let t = gguf.info(&name).ok_or_else(|| {
             Error::Format(format!("save_patched_gguf_cow: tensor {name:?} not found in GGUF"))
@@ -470,14 +477,10 @@ where
         let tensor_file_start = data_start
             .checked_add(t.offset)
             .and_then(|v| u64::try_from(v).ok())
-            .ok_or_else(|| {
-                Error::Format(format!("save_patched_gguf_cow: tensor {name:?} offset overflow"))
-            })?;
+            .ok_or_else(|| Error::Format(format!("save_patched_gguf_cow: tensor {name:?} offset overflow")))?;
         let tensor_file_end = tensor_file_start
             .checked_add(t.nbytes as u64)
-            .ok_or_else(|| {
-                Error::Format(format!("save_patched_gguf_cow: tensor {name:?} end overflow"))
-            })?;
+            .ok_or_else(|| Error::Format(format!("save_patched_gguf_cow: tensor {name:?} end overflow")))?;
         if tensor_file_end > src_len {
             return Err(Error::Format(format!(
                 "save_patched_gguf_cow: tensor {name:?} range [{tensor_file_start}..{tensor_file_end}) exceeds file length {src_len}"
@@ -487,43 +490,25 @@ where
         let (elem_off, span_elems) = match key {
             TargetKey::MoeDown(_, _) | TargetKey::Gemma4MoeDown(_, _) => (
                 expert_base,
-                rows.checked_mul(in_f).ok_or_else(|| {
-                    Error::Format(format!("save_patched_gguf_cow: expert slice overflow for {name:?}"))
-                })?,
+                rows.checked_mul(in_f).ok_or_else(|| Error::Format(format!("save_patched_gguf_cow: expert slice overflow for {name:?}")))?,
             ),
             _ => (0usize, w.size()),
         };
-        let span_bytes = span_elems.checked_mul(dt.size()).ok_or_else(|| {
-            Error::Format(format!("save_patched_gguf_cow: span byte overflow for {name:?}"))
-        })?;
-        let slice_byte_off = elem_off.checked_mul(dt.size()).ok_or_else(|| {
-            Error::Format(format!("save_patched_gguf_cow: slice byte offset overflow for {name:?}"))
-        })?;
-        let file_off = tensor_file_start
-            .checked_add(slice_byte_off as u64)
-            .ok_or_else(|| {
-                Error::Format(format!("save_patched_gguf_cow: file offset overflow for {name:?}"))
-            })?;
-        if file_off
-            .checked_add(span_bytes as u64)
-            .is_none_or(|end| end > src_len)
-        {
+        let span_bytes = span_elems.checked_mul(dt.size())
+            .ok_or_else(|| Error::Format(format!("save_patched_gguf_cow: span byte overflow for {name:?}")))?;
+        let slice_byte_off = elem_off.checked_mul(dt.size())
+            .ok_or_else(|| Error::Format(format!("save_patched_gguf_cow: slice byte offset overflow for {name:?}")))?;
+        let file_off = tensor_file_start.checked_add(slice_byte_off as u64)
+            .ok_or_else(|| Error::Format(format!("save_patched_gguf_cow: file offset overflow for {name:?}")))?;
+        if file_off.checked_add(span_bytes as u64).is_none_or(|end| end > src_len) {
             return Err(Error::Format(format!(
                 "save_patched_gguf_cow: patch span for {name:?} exceeds file length {src_len}"
             )));
         }
-        let w_byte_off = w
-            .offset()
-            .checked_add(elem_off)
-            .and_then(|e| e.checked_mul(dt.size()))
-            .ok_or_else(|| {
-                Error::Format(format!("save_patched_gguf_cow: weight buffer offset overflow for {name:?}"))
-            })?;
+        let w_byte_off = w.offset().checked_add(elem_off).and_then(|e| e.checked_mul(dt.size()))
+            .ok_or_else(|| Error::Format(format!("save_patched_gguf_cow: weight buffer offset overflow for {name:?}")))?;
         let buf_len = storage.buffer().len();
-        if w_byte_off
-            .checked_add(span_bytes)
-            .is_none_or(|end| end > buf_len)
-        {
+        if w_byte_off.checked_add(span_bytes).is_none_or(|end| end > buf_len) {
             return Err(Error::Format(format!(
                 "save_patched_gguf_cow: weight buffer span [{w_byte_off}..+{span_bytes}) exceeds buffer len {buf_len}"
             )));
