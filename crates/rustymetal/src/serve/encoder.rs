@@ -9,7 +9,7 @@
 
 use super::chat::json_quote;
 use super::embed::EmbedEncodingFormat;
-use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs, parse_encoding_format};
+use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs_with_check, parse_encoding_format};
 use super::engine::VisionFront;
 use super::http::{DEFAULT_REQUEST_READ_TIMEOUT, HttpRequest, write_error, write_json};
 use super::ingress::{self, IngressHandler, IngressSizing, IngressSpec, Lane};
@@ -141,7 +141,8 @@ pub fn serve_encoder_with_limits(
     serve_encoder_with_limits_and_vision(model, tok, cfg, None, listener, shutdown, limits)
 }
 
-fn serve_encoder_with_limits_and_vision(
+/// [`serve_encoder_with_vision`] with explicit [`EncoderLimits`].
+pub fn serve_encoder_with_limits_and_vision(
     model: EncoderModel,
     tok: Tokenizer,
     cfg: ServeConfig,
@@ -415,11 +416,6 @@ fn check_request_size(inputs: &[Vec<u32>], ctx: &ConnCtx) -> std::result::Result
     check_request_lengths(&lens, ctx)
 }
 
-fn check_embed_request_size(inputs: &[ParsedEmbedInput], ctx: &ConnCtx) -> std::result::Result<(), (u16, &'static str, String)> {
-    let lens: Vec<usize> = inputs.iter().map(|it| it.tokens.len()).collect();
-    check_request_lengths(&lens, ctx)
-}
-
 fn handle_encoder_control(stream: &mut TcpStream, req: &HttpRequest, ctx: &ConnCtx) {
     let path = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path) {
@@ -480,14 +476,14 @@ fn handle_openai_embeddings(
     let bad = |m: String| (400u16, "invalid_request_error", m);
     let root = parse_json_body(req)?;
     let add_special = root.get("add_special").and_then(Json::as_bool).unwrap_or(true);
-    let inputs = parse_embed_inputs(
+    let inputs = parse_embed_inputs_with_check(
         root.get("input").or_else(|| root.get("content")),
         &ctx.tok,
         ctx.max_seq,
         add_special,
         ctx.vision.as_ref(),
+        |lens| check_request_lengths(lens, ctx),
     )?;
-    check_embed_request_size(&inputs, ctx)?;
     let encoding_format = parse_encoding_format(&root)?;
     let pooling = match root.get("pooling_type").or_else(|| root.get("pooling")).filter(|v| !v.is_null()) {
         None => ctx.default_pooling,
@@ -551,8 +547,14 @@ fn handle_ollama_embed(
     ctx: &ConnCtx,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
-    let inputs = parse_embed_inputs(root.get("input"), &ctx.tok, ctx.max_seq, true, ctx.vision.as_ref())?;
-    check_embed_request_size(&inputs, ctx)?;
+    let inputs = parse_embed_inputs_with_check(
+        root.get("input"),
+        &ctx.tok,
+        ctx.max_seq,
+        true,
+        ctx.vision.as_ref(),
+        |lens| check_request_lengths(lens, ctx),
+    )?;
     let (tx, rx) = mpsc::channel();
     job_tx
         .send(EncoderWork::Embed(EncoderJob { inputs, pooling: ctx.default_pooling, dimensions: None, normalize: None, tx }))

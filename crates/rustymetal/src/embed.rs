@@ -356,6 +356,27 @@ pub fn splice_inputs_embeds(base: &Array, spans: &[MediaSpan<'_>]) -> Result<Arr
     }
 }
 
+/// Verify that `model` supports causal `hidden_from_embeds` splicing before running any vision
+/// projector work (`qwen4`/`gemma4`/non-standard decoder stacks fail closed).
+pub fn check_causal_embed_inputs_supported(model: &LlamaModel) -> Result<()> {
+    if model.qwen4.is_some()
+        || model.llama4.is_some()
+        || model.inkling2.is_some()
+        || model.muse.is_some()
+        || model.gemma4.is_some()
+        || model.deepseek2.is_some()
+        || model.glm5.is_some()
+        || model.gpt_oss.is_some()
+        || model.nemotron_h.is_some()
+        || model.nemochonk.is_some()
+    {
+        return Err(Error::Unsupported(
+            "hidden_from_embeds is only supported on standard Llama/Qwen decoder stacks in Slice 1".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Compute one causal `f32` embedding from `tokens` plus zero or more interior [`MediaSpan`]
 /// projector splices (zero KV cache, 1D sequential RoPE `0..expanded_seq_len`, post-splice
 /// pooling -> Matryoshka -> `l2_normalize_f32`).
@@ -365,6 +386,7 @@ pub fn embed_inputs_embeds(
     spans: &[MediaSpan<'_>],
     opts: EmbedOptions,
 ) -> Result<Vec<f32>> {
+    check_causal_embed_inputs_supported(model)?;
     if tokens.is_empty() {
         return Err(Error::InvalidArgument(
             "embedding input encoded to 0 tokens".into(),

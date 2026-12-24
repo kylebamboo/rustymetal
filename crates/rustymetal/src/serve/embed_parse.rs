@@ -124,24 +124,16 @@ fn parse_typed_part(part: &Json, out: &mut Vec<RawPart>) -> std::result::Result<
 
 fn parse_typed_parts(items: &[Json]) -> std::result::Result<Vec<RawPart>, HttpErr> {
     let mut parts = Vec::with_capacity(items.len());
-    for p in items {
-        parse_typed_part(p, &mut parts)?;
-    }
+    for p in items { parse_typed_part(p, &mut parts)?; }
     Ok(parts)
 }
 
 fn parse_object_parts(obj: &Json) -> std::result::Result<Vec<RawPart>, HttpErr> {
-    if obj.get("type").and_then(Json::as_str).is_some() {
-        return parse_typed_parts(std::slice::from_ref(obj));
-    }
-    if obj.get("input_audio").is_some() || obj.get("audio_url").is_some() {
-        return Err(bad(NO_AUDIO_PROJECTOR));
-    }
+    if obj.get("type").and_then(Json::as_str).is_some() { return parse_typed_parts(std::slice::from_ref(obj)); }
+    if obj.get("input_audio").is_some() || obj.get("audio_url").is_some() { return Err(bad(NO_AUDIO_PROJECTOR)); }
     if let Some(content) = obj.get("content") {
         if let Some(arr) = content.as_array() {
-            if arr.is_empty() {
-                return Err(bad("\"content\" array must not be empty"));
-            }
+            if arr.is_empty() { return Err(bad("\"content\" array must not be empty")); }
             return parse_typed_parts(arr);
         }
         return content.as_str().map(|s| vec![RawPart::Text(s.to_string())])
@@ -168,20 +160,13 @@ fn parse_object_parts(obj: &Json) -> std::result::Result<Vec<RawPart>, HttpErr> 
 }
 
 fn parse_token_array(arr: &[Json], vocab: usize) -> std::result::Result<Vec<u32>, String> {
-    if arr.is_empty() {
-        return Err("token array input must not be empty".into());
-    }
-    arr.iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let u = item.as_u64().ok_or_else(|| format!("token array element [{i}] must be a non-negative integer"))?;
-            let id = u32::try_from(u).map_err(|_| format!("token ID {u} overflows u32"))?;
-            if (id as usize) >= vocab {
-                return Err(format!("token ID {id} out of vocabulary range 0..{vocab}"));
-            }
-            Ok(id)
-        })
-        .collect()
+    if arr.is_empty() { return Err("token array input must not be empty".into()); }
+    arr.iter().enumerate().map(|(i, item)| {
+        let u = item.as_u64().ok_or_else(|| format!("token array element [{i}] must be a non-negative integer"))?;
+        let id = u32::try_from(u).map_err(|_| format!("token ID {u} overflows u32"))?;
+        if (id as usize) >= vocab { return Err(format!("token ID {id} out of vocabulary range 0..{vocab}")); }
+        Ok(id)
+    }).collect()
 }
 
 enum RawItem { Text(String), Ids(Vec<u32>), Parts(Vec<RawPart>) }
@@ -231,6 +216,17 @@ fn plan_parts_item(
 pub fn parse_embed_inputs(
     val: Option<&Json>, tok: &Tokenizer, max_seq: usize, add_special: bool, vision: Option<&VisionFront>,
 ) -> std::result::Result<Vec<ParsedEmbedInput>, HttpErr> {
+    parse_embed_inputs_with_check(val, tok, max_seq, add_special, vision, |_| Ok(()))
+}
+
+/// Like [`parse_embed_inputs`], invoking `check_lens` on the planned post-expansion token lengths
+/// strictly between Phase 2 (`MediaStore::plan`) and Phase 3 (`MediaStore::prepare` pixel decode).
+pub fn parse_embed_inputs_with_check<F>(
+    val: Option<&Json>, tok: &Tokenizer, max_seq: usize, add_special: bool, vision: Option<&VisionFront>, check_lens: F,
+) -> std::result::Result<Vec<ParsedEmbedInput>, HttpErr>
+where
+    F: FnOnce(&[usize]) -> std::result::Result<(), HttpErr>,
+{
     let Some(v) = val.filter(|x| !x.is_null()) else { return Err(bad("missing \"input\" field")); };
     let vocab = tok.vocab_size().max(1);
     let raw_items: Vec<RawItem> = match v {
@@ -257,14 +253,27 @@ pub fn parse_embed_inputs(
         }
         _ => return Err(bad("\"input\" must be a string, multimodal object, array of items, or array of token IDs")),
     };
-    let standalone_images: usize = raw_items
-        .iter()
-        .filter_map(|it| match it { RawItem::Parts(ps) => Some(ps), _ => None })
-        .flat_map(|ps| ps.iter())
-        .filter(|p| matches!(p, RawPart::Image(_)))
-        .count();
+    let (mut standalone_images, mut total_video_frames) = (0usize, 0usize);
+    for it in &raw_items {
+        if let RawItem::Parts(ps) = it {
+            for p in ps {
+                match p {
+                    RawPart::Image(_) => standalone_images = standalone_images.saturating_add(1),
+                    RawPart::Video(fs) => total_video_frames = total_video_frames.saturating_add(fs.len()),
+                    RawPart::Text(_) => {}
+                }
+            }
+        }
+    }
     if standalone_images > MAX_IMAGES_PER_REQUEST {
         return Err(bad(format!("{standalone_images} images in one request (at most {MAX_IMAGES_PER_REQUEST})")));
+    }
+    if total_video_frames > MAX_VIDEO_FRAMES {
+        return Err(bad(format!("video input has {total_video_frames} frames (at most {MAX_VIDEO_FRAMES})")));
+    }
+    let total_media = standalone_images.saturating_add(total_video_frames);
+    if total_media > MAX_VIDEO_FRAMES {
+        return Err(bad(format!("{total_media} media frames in one request (at most {MAX_VIDEO_FRAMES})")));
     }
     let mut planned = Vec::with_capacity(raw_items.len());
     for item in raw_items {
@@ -282,6 +291,10 @@ pub fn parse_embed_inputs(
             RawItem::Parts(parts) => planned.push(plan_parts_item(parts, tok, max_seq, add_special, vision)?),
         }
     }
+    let lens: Vec<usize> = planned.iter().map(|it| match it {
+        PlannedItem::TextOnly(t) | PlannedItem::Media { tokens: t, .. } => t.len(),
+    }).collect();
+    check_lens(&lens)?;
     let mut out = Vec::with_capacity(planned.len());
     for item in planned {
         match item {
@@ -290,9 +303,7 @@ pub fn parse_embed_inputs(
                 let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
                 let mut spans = Vec::with_capacity(media_blobs.len());
                 for (frames_bytes, (start, end)) in media_blobs.into_iter().zip(span_bounds) {
-                    let prepared = frames_bytes
-                        .iter()
-                        .map(|fb| vis.store.prepare(fb).map(|(p, _)| p).map_err(|e| bad(e.to_string())))
+                    let prepared = frames_bytes.iter().map(|fb| vis.store.prepare(fb).map(|(p, _)| p).map_err(|e| bad(e.to_string())))
                         .collect::<std::result::Result<Vec<_>, _>>()?;
                     spans.push(PendingMediaSpan { modality: Modality::Vision, start, end, frames: prepared });
                 }

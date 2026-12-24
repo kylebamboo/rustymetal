@@ -100,7 +100,9 @@ impl ProjectorKind {
 pub const DEFAULT_MEDIA_BUDGET: usize = 256 << 20;
 
 fn is_standard_causal(model: &crate::nn::LlamaModel) -> bool {
-    model.llama4.is_none()
+    model.qwen4.is_none()
+        && model.gemma4.is_none()
+        && model.llama4.is_none()
         && model.inkling2.is_none()
         && model.muse.is_none()
         && model.deepseek2.is_none()
@@ -171,7 +173,7 @@ pub fn load_store_for_encoder(
 /// Load the mmproj at `path` and give `model` image input (`model.media`): checks that the
 /// projector fits the language model (kind and width) and that the tokenizer has its tokens.
 /// 3D M-RoPE (`qwen4::mm::check_sections`) is gated strictly on `model.qwen4.is_some()`;
-/// `Qwen3`/`Llama`/`Gemma 4` hosts use 1D sequential RoPE.
+/// standard `Qwen3`/`Llama` hosts use 1D sequential RoPE (`Gemma 4` uses `Gemma4V`).
 pub fn attach(
     model: &mut crate::nn::LlamaModel,
     tok: &crate::tokenizer::Tokenizer,
@@ -192,7 +194,7 @@ pub fn attach(
     vm.set_token_limits(limits.0, limits.1)?;
     let c = &vm.config;
     let fits = match c.kind {
-        ProjectorKind::Qwen3Vl => model.qwen4.is_some() || model.gemma4.is_some() || is_standard_causal(model),
+        ProjectorKind::Qwen3Vl => model.qwen4.is_some() || is_standard_causal(model),
         ProjectorKind::Gemma4V => model.gemma4.is_some(),
         ProjectorKind::MuseGlimmer15 => model.muse.is_some(),
         ProjectorKind::Pixtral => model.deepseek2.as_ref().is_some_and(|d| d.config.mistral4),

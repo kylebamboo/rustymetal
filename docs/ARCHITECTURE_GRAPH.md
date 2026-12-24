@@ -182,7 +182,7 @@ flowchart TD
 | `upward` | `random` -> `tokenizer` | `crates/rustymetal/src/random/chain.rs:4` |
 | `upward` | `rope` -> `nn` | `crates/rustymetal/src/rope.rs:10` |
 | `upward` | `vision` -> `gemma4` | `crates/rustymetal/src/vision/gemma.rs:167` |
-| `upward` | `vision` -> `qwen4` | `crates/rustymetal/src/vision.rs:204` |
+| `upward` | `vision` -> `qwen4` | `crates/rustymetal/src/vision.rs:206` |
 | `peer` | `abliterate` -> `finetune` | `crates/rustymetal/src/abliterate/project.rs:6` |
 | `peer` | `abliterate` -> `steer` | `crates/rustymetal/src/abliterate.rs:47` |
 | `peer` | `bert` -> `gemma4` | `crates/rustymetal/src/bert/ops.rs:59` |

@@ -93,11 +93,15 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "--video-frames" => {
                 i += 1;
                 let s = args.get(i).ok_or_else(|| Error::InvalidArgument("--video-frames needs one or more paths".into()))?;
+                if s.trim().is_empty() {
+                    return Err(Error::InvalidArgument("--video-frames contains an empty frame path".into()));
+                }
                 for part in s.split(',') {
                     let trimmed = part.trim();
-                    if !trimmed.is_empty() {
-                        video_frames.push(PathBuf::from(trimmed));
+                    if trimmed.is_empty() {
+                        return Err(Error::InvalidArgument("--video-frames contains an empty frame path".into()));
                     }
+                    video_frames.push(PathBuf::from(trimmed));
                 }
             }
             "--embeddings" | "--embedding" => {}
@@ -204,6 +208,12 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             let meta = rustymetal::mmproj::read_model_metadata(path, model.hidden_size());
             let classified = rustymetal::mmproj::classify_and_validate(&mmproj, &meta, allow_mmproj_mismatch)?;
             if let Some(vis) = classified.vision {
+                if !matches!(model, EncoderModel::Bert(_)) {
+                    return Err(Error::Unsupported(format!(
+                        "--mmproj vision input is not supported on {} encoder models",
+                        model.arch_name()
+                    )));
+                }
                 vision_store = Some(rustymetal::vision::load_store_for_encoder(
                     &vis.path,
                     model.device(),
@@ -272,6 +282,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let opts = EmbedOptions { pooling: causal_pool, dimensions, normalize: normalize.unwrap_or(true) };
         let t1 = Instant::now();
         let rows = if has_media {
+            rustymetal::embed::check_causal_embed_inputs_supported(&model)?;
             let store = model.media.as_deref().ok_or_else(|| Error::InvalidArgument(NO_PROJECTOR.into()))?;
             let max_seq = model.max_position_embeddings.unwrap_or(usize::MAX);
             let prepared = prepare_cli_media_items(store, &tok, &texts, &images, &video_frames, max_seq, add_special)?;

@@ -28,8 +28,8 @@ pub mod embed;
 pub mod embed_parse;
 pub mod encoder;
 pub use encoder::{
-    EncoderLimits, refuse_decoder_options, serve_encoder_with_limits, serve_encoder_with_listener,
-    serve_encoder_with_vision,
+    EncoderLimits, refuse_decoder_options, serve_encoder_with_limits,
+    serve_encoder_with_limits_and_vision, serve_encoder_with_listener, serve_encoder_with_vision,
 };
 pub mod engine;
 pub mod http;

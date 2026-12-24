@@ -110,6 +110,12 @@ pub fn run_encoder_serve(
         let meta = rustymetal::mmproj::read_model_metadata(path, enc_model.hidden_size());
         let classified = rustymetal::mmproj::classify_and_validate(flags.mmproj, &meta, flags.allow_mmproj_mismatch)?;
         if let Some(vis) = classified.vision {
+            if !matches!(enc_model, rustymetal::encoder::EncoderModel::Bert(_)) {
+                return Err(Error::Unsupported(format!(
+                    "--mmproj vision input is not supported on {} encoder models",
+                    enc_model.arch_name()
+                )));
+            }
             let tm = Instant::now();
             let store = rustymetal::vision::load_store_for_encoder(
                 &vis.path,
