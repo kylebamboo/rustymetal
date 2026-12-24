@@ -784,5 +784,16 @@ fn encoder_gguf_export_single_fd_resists_post_validation_atomic_rename() {
         assert!(matches!(err, Error::InvalidArgument(ref msg) if msg.contains("provenance does not match")));
         assert!(!out_after.exists());
     }
+    // Split-header overflow boundary: split.no = u64::MAX refuses pre-staging without arithmetic overflow.
+    for (tag, md, is_fmt, want) in [
+        ("count1_max", vec![("split.count".into(), Value::U32(1)), ("split.no".into(), Value::U64(u64::MAX))], true, ">= split.count 1"),
+        ("no_count_max", vec![("split.no".into(), Value::U64(u64::MAX))], false, "multi-shard split GGUF (split.no"),
+    ] {
+        let (bad_split, out_split) = (dir.join(format!("split_{tag}.gguf")), dir.join(format!("out_split_{tag}.gguf")));
+        GgufWriter::new(std::fs::File::create(&bad_split).unwrap(), &md, Vec::new()).unwrap().finish().unwrap();
+        let err = save_patched_encoder_gguf_cow(&bad_split, &out_split, &m, &sess).unwrap_err();
+        assert!((is_fmt && matches!(err, Error::Format(ref s) if s.contains(want))) || (!is_fmt && matches!(err, Error::Unsupported(ref s) if s.contains(want))), "{tag}: {err}");
+        assert!(!out_split.exists(), "{tag}: split refusal must never publish output GGUF");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

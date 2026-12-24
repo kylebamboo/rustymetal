@@ -205,11 +205,14 @@ fn collect_encoder_spans<M: EncoderWspModel>(
     if split_count == Some(0) {
         return Err(Error::Format("GGUF metadata: split.count must be positive".into()));
     }
+    if let (Some(no), Some(c)) = (split_no, split_count) && no >= c {
+        return Err(Error::Format(format!("GGUF metadata: split.no {no} >= split.count {c}")));
+    }
     if let Some(c) = split_count.filter(|&c| c > 1) {
         return Err(Error::Unsupported(format!("save_patched_encoder_gguf_cow: multi-shard split GGUF ({c} shards) is not supported")));
     }
     if let Some(no) = split_no.filter(|&n| n > 0) {
-        return Err(Error::Unsupported(format!("save_patched_encoder_gguf_cow: multi-shard split GGUF (shard {}) is not supported", no + 1)));
+        return Err(Error::Unsupported(format!("save_patched_encoder_gguf_cow: multi-shard split GGUF (split.no {no}) is not supported")));
     }
     check_encoder_gguf_arch(model, header)?;
     let expected_prov = model.wsp_gguf_provenance().ok_or_else(|| {
