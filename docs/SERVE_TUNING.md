@@ -49,6 +49,57 @@ on stderr. `--no-tune-profile` selects static T1 thresholds without changing the
 `--exact` / `--t2` and `--cpu` skip the profile. Router and bidirectional encoder CLI paths
 also use the static thresholds.
 
+### Generating a tune profile
+
+Run `rustymetal tune --model PATH` explicitly to measure candidates. Start with
+`--dry-run` to see the header-derived candidate count and destination before loading
+weights. See the [tune flags](CLI_REFERENCE.md#99-rustymetal-tune).
+
+The live evaluator tries one knob change at a time against the current configuration.
+The timed panel uses matched prefixes of 6, 12, and 40 tokens and a long prefix of up to
+1,280 tokens. The long length is capped at `ctx_len - (decode_steps + 8)` with saturating
+arithmetic and a 40-token floor. The six-token prompt targets the eligible GGUF QMV/GEMM
+boundary, so the GGUF search uses `t1_gemm_min_m` candidates `5` and `8`. The
+non-GGUF candidates are `5`, `8`, `12`, and `16`. The two mm64 thresholds each use
+`24`, `32`, `48`, and `64`. The flash decode split-K target uses `128`, `256`,
+and `512`. The SLC strip budget stays at zero.
+
+The harness tries eligible KV choices `none` and `tq4`, slots `1`, `2`, and `4`
+within the slot cap, and prefill chunks `64`, `128`, `256`, `512`, and `1024`.
+It preallocates a KV cache per active slot, prefills the long prompt in each slot, and
+steps the slots in sequence. Gemma 4 with PLE or KV sharing is pinned to one slot.
+The live harness rejects speculative `spec_k` and `pruned_draft_head` candidates with
+`unwired_live_harness`. The profile records the final `serve_knobs` as tuning metadata.
+Startup profile loading applies `t1_thresholds` only.
+
+Each candidate must pass the following checks before promotion.
+
+- **Paired throughput.** Run at least six complete A–B–A triplets. Discard triplets with
+  invalid arm metrics, a thermal or power state change within the triplet or across the
+  block, or control drift above 3% on either metric. Drift is
+  `abs(A2 - A1) / max(A1, A2)`. Bootstrap complete valid triplets together using 1,024
+  resamples and the configured seed. The 2.5th-percentile geometric mean ratios for
+  primary throughput must both exceed 1.0. The secondary geometric mean ratios must
+  both be at least 0.97.
+- **Held-out recheck.** Run two fresh triplets. Both geometric mean primary ratios must
+  exceed 1.0 and both secondary ratios must be at least 0.97. Any invalid held-out
+  triplet fails the recheck.
+- **Quality and watchdog.** On the greedy rollout, reject a detected shingle loop or a
+  first-divergence baseline log-probability gap above 0.025 nats. The candidate must
+  recall the passkey at 10%, 50%, and 90% placement. The one-second watchdog checks
+  Metal allocation, process physical footprint, and system wired memory when the
+  relevant counters and limits are available. Reported serious or critical thermal
+  state is refused, as is reported battery power unless `--allow-battery` is set.
+  An unavailable thermal or power reading alone does not cause refusal.
+
+Before live model load, the CLI checks both output paths. Existing symlink or
+non-regular targets are refused. For each path, the nearest existing ancestor of its
+parent must be a real directory. The check creates no directories. Candidate decisions
+are appended to the ledger as JSONL. On success the command replaces the matching
+schema-v1 entry using a synced sibling temporary file and rename. Other entries from
+a readable, in-limit schema-v1 profile are preserved, and the new profile must fit
+within 4 MiB.
+
 ## Header-only memory sizing API
 
 `rustymetal::preflight::autotune::ModelByteInventory::from_path` reads GGUF and

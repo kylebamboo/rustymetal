@@ -94,6 +94,15 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   In the eligible dense tiled path, `M` must reach `t1_gemm_min_m`. The path selects
   `t1_dense_mm16` through 16 rows, `t1_dense_mm32` below `t1_gemm_mm64_min_m`, and
   `t1_dense_mm64` from that threshold. Earlier matvec and split-K paths have their own gates.
+
+  For eligible GGUF dispatch, the GEMM predicate is `M >= t1_gemm_min_m || M > 7`.
+  The explicit [tuning command](SERVE_TUNING.md#generating-a-tune-profile) includes a
+  six-token prefill and considers `t1_gemm_min_m` values `5` and `8` for GGUF.
+  It compares each candidate with the current configuration in matched A–B–A triplets.
+  Both primary throughput ratios must have 2.5th-percentile bootstrap bounds strictly
+  above 1.0, with secondary geometric mean ratios at least 0.97 against both controls.
+  Held-out triplets and quality gates precede promotion. The first greedy divergence is
+  gated at an inclusive 0.025 nats using the T0 host-`f64` log-probability gap on baseline logits.
 - **Fast Q4_K decode:** Single-token decode (dense `gguf_q4k_t1.metal` and MoE `moe_q4k_t1.metal`) uses the 8-lanes/SB
   (`sb = lane >> 3; sb += 4u`) localized per-super-block regrouped sequence
   (`d*(sc0*dot_lo + sc1*dot_hi) - dmin*(m0*x_sum_lo + m1*x_sum_hi)` in `f32`, pairwise 16-elem dots/sums,
@@ -374,6 +383,9 @@ T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8
 [FP_CONTRACT_SSD_OFFLOAD.md](FP_CONTRACT_SSD_OFFLOAD.md) (§6 MoE placement, §7 lookahead). The numerical statements live in that file.
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
+
+The [plain-text contrastive pair contract](FP_CONTRACT_WSP.md#62-plain-text-contrastive-pairs)
+defines full-string tokenization, divergence spans, the KL anchor, and bundled protect records.
 
 The [step and stock W0 guard contract](FP_CONTRACT_WSP.md#61-step-and-stock-w0-guards-in-wsp-edit)
 covers dual T0 checks in `wsp edit`, including resumed sessions, in-memory overlays, and

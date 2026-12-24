@@ -7,6 +7,8 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- `rustymetal tune` explicitly measures bounded Fast T1 dispatch and eligible serving knobs. It uses matched A–B–A triplets, including six-token GGUF prefill, and writes a tune profile and candidate ledger. [Tune CLI](docs/CLI_REFERENCE.md#99-rustymetal-tune)
+- `wsp edit --contrastive-pairs` accepts plain-text JSONL and derives paired spans by comparing the full token sequences. It loads bundled protect anchors by default unless an explicit protect file or `--no-default-protect-spans` is supplied. [WSP CLI](docs/CLI_WSP.md#plain-text-pair-input)
 - Qwen3.5 WSP supports Exact Gated DeltaNet readout taps and Rust `LinearAttnOut` column edits, with JSON replay and float checkpoint writeback. CoW GGUF checkpoint export restores the on-disk `ssm_out` head order. Portable export from a GGUF base refuses readout JSON ops, and `wsp verify-quant` refuses readout targets. [WSP CLI](docs/CLI_WSP.md#qwen35-linear-attention-readout)
 - `wsp cache-prelude` streams Exact-mode layers from supported HF safetensors directories through a two-slot ring, without mapping weights, and writes a `wsp-prelude-v1` activation file. [WSP CLI](docs/CLI_WSP.md#7-cli-rustymetal-wsp-cache-prelude)
 - WSP mutation refuses file-mapped storage across supported architectures. C11/Python session creation and restoration detach mapped float targets. Routed-expert column edits and JSON replay require opt-in. [WSP contract](docs/FP_CONTRACT_WSP.md#84-editop-rounding-special-value-rules--rollback-wspops-wspsession-wspmutate)
