@@ -138,13 +138,16 @@ fn t1_gguf_mm64_tails_batched_strided_and_nan_guards() {
         (GgufFormat::Q6K, GgmlType::Q6_K),
         (GgufFormat::Q8_0, GgmlType::Q8_0),
     ] {
-        // `mm_6kib` already sweeps `n in {1, 31, 33, 65}` across `m in {32, 33, 63, 64, 65}`;
-        // cover the exact `n = 64` tile boundary and `k = 512` `n = 63` complement here with hoisted `x`.
-        let ns: &[usize] = match fmt {
-            GgufFormat::Q4K | GgufFormat::Q4_0 => &[63, 64, 65],
-            _ => &[64],
-        };
         for k in [256usize, 512] {
+            // `mm_6kib` covers `Q6_K`/`Q8_0` at `k in {256, 512}` for `n in {1, 31, 63, 65}`
+            // and `Q4_K`/`Q4_0` at `k = 256` for `n in {1, 31, 65}`. Cover the remaining
+            // non-overlapping `(fmt, k, n)` cases here with hoisted `x`, including the
+            // exact `n = 64` tile boundary and `Q4_K`/`Q4_0` `k = 512` `n in {1, 31, 63, 64, 65}`.
+            let ns: &[usize] = match (fmt, k) {
+                (GgufFormat::Q4K | GgufFormat::Q4_0, 512) => &[1, 31, 63, 64, 65],
+                (GgufFormat::Q4K | GgufFormat::Q4_0, _) => &[63, 64, 65],
+                _ => &[64],
+            };
             for &n in ns {
                 let raw = rustymetal::gguf_quantize::encode(ty, &wv[..n * k], k, 1, None).unwrap();
                 let wg = GgufWeight::from_blocks(&raw, fmt, &[n, k], Device::Gpu).unwrap();

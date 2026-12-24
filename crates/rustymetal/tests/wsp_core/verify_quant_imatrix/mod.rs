@@ -132,6 +132,7 @@ pub(crate) fn write_raw_gguf_imatrix(path: &Path, name: &str, cols: usize, mats:
 
 #[test]
 fn verify_quant_cli_flag_and_refusal_strings_verbatim() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cases: &[(&[&str], &str)] = &[
         (
             &["--base-bf16", "a", "--base-float-gguf", "b.gguf", "--edited-bf16", "c", "--edits", "e.json", "--base-gguf", "g1.gguf", "--edited-gguf", "g2.gguf"],
@@ -185,6 +186,7 @@ fn verify_quant_cli_flag_and_refusal_strings_verbatim() {
 
 #[test]
 fn verify_quant_float_gguf_refs_and_non_float_refusal() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-vq-fgguf", "work");
     let (d_model, d_ff) = (16usize, 64usize);
     let mut w_base = vec![0.0_f32; d_model * d_ff];
@@ -276,6 +278,7 @@ fn verify_quant_float_gguf_refs_and_non_float_refusal() {
 
 #[test]
 fn verify_quant_inkling2_hf_key_mapping() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-vq-ink2", "work");
     let (d_model, d_in, d_ff, n_exp) = (16usize, 64usize, 64usize, 2usize);
 
@@ -361,6 +364,7 @@ fn verify_quant_inkling2_hf_key_mapping() {
 
 #[test]
 fn verify_quant_cli_imatrix_gguf_legacy_boundary_and_refusals() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-vq-imatrix", "work");
     let (d_model, d_ff) = (16usize, 64usize);
 

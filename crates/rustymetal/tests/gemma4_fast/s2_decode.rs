@@ -13,11 +13,10 @@
 //!    `Exact` 0-ULP `GPU == CPU`, `rows = 1..=16` vs `17`, batched `B = 2`, `force_no_fast_fusion`).
 
 use crate::{
-    TELEMETRY_LOCK, encode_q40_bytes, prof_count, shared_gemma4_2layer_gguf, stat_count,
-    synth_vals, ulp_distance,
+    KernelProfileGuard, NoFastFusionGuard, TELEMETRY_LOCK, encode_q40_bytes, prof_count,
+    shared_gemma4_2layer_gguf, stat_count, synth_vals, ulp_distance,
 };
 use reference::gguf::GgufFormat;
-use rustymetal::alloc::{kernel_profile, set_kernel_profile};
 use rustymetal::gguf::Gguf;
 use rustymetal::{Array, AttnMask, BinaryOp, Device, Dtype, ExecMode, GgufWeight};
 
@@ -43,12 +42,10 @@ fn t1_moe_q40_qmv_sg4_parity_bias_nan_and_determinism() {
             let x = Array::from_slice(&xv, &[t, kk, k], Device::Gpu).unwrap().try_astype(dt).unwrap();
             let want = x.try_gather_gguf_matmul(&idx, &gw).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
 
-            set_kernel_profile(true);
-            let _ = kernel_profile();
+            let kp = KernelProfileGuard::start();
             let y1 = x.try_fast_gather_gguf_matmul(&idx, &gw).unwrap();
             let b1 = y1.to_bits().unwrap();
-            let prof = kernel_profile();
-            set_kernel_profile(false);
+            let prof = kp.finish();
             assert_eq!(prof_count(&prof, "t1_moe_gguf_q40_qmv"), 1, "({n},{k}) {dt:?}");
 
             let y2 = x.try_fast_gather_gguf_matmul(&idx, &gw).unwrap();
@@ -173,9 +170,10 @@ fn fast_gemma4_post_ffn_norms_parity_modes_determinism_and_fallbacks() {
     check_unfused(4097, 64, Device::Gpu);
     check_unfused(1, 4128, Device::Gpu);
     check_unfused(1, 64, Device::Cpu);
-    rustymetal::force_no_fast_fusion(true);
-    check_unfused(1, 64, Device::Gpu);
-    rustymetal::force_no_fast_fusion(false);
+    {
+        let _nf = NoFastFusionGuard::enable();
+        check_unfused(1, 64, Device::Gpu);
+    }
 }
 
 /// Sprint C1 (3): `Prim::FastMoeRouteSoftmax` & 2-layer Gemma 4 MoE dispatch-lock (`Fast` vs `Exact`,
@@ -196,8 +194,8 @@ fn fast_moe_route_softmax_parity_ties_nan_determinism_and_fallbacks() {
     let path = shared_gemma4_2layer_gguf();
 
     // (a) T2 Exact: 0-ULP GPU == CPU, zero Fast prims
-    let mut m_gpu = Gguf::open(path, Device::Gpu).unwrap().load_model().unwrap();
-    let m_exact_cpu = Gguf::open(path, Device::Cpu).unwrap().load_model().unwrap();
+    let mut m_gpu = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+    let m_exact_cpu = Gguf::open(&path, Device::Cpu).unwrap().load_model().unwrap();
     let mut cg = m_gpu.new_cache();
     let mut cc = m_exact_cpu.new_cache();
     let exact_node = m_gpu.forward(&[4, 9, 15], &mut cg, true).unwrap();
@@ -222,11 +220,9 @@ fn fast_moe_route_softmax_parity_ties_nan_determinism_and_fallbacks() {
         assert_eq!(stat_count(&[&logits], "FastMoeRouteSoftmax"), 2, "rows={rows} E=16<=512 fuses route");
         // Cross-layer input_norm chaining: layer 1's input_norm is absorbed by layer 0's FastGemma4PostFfnNorms.
 
-        set_kernel_profile(true);
-        let _ = kernel_profile();
+        let kp = KernelProfileGuard::start();
         let fast_vals = logits.to_vec().unwrap();
-        let prof = kernel_profile();
-        set_kernel_profile(false);
+        let prof = kp.finish();
         assert_eq!(prof_count(&prof, "t1_gemma4_post_attn_norms"), 2, "rows={rows}");
         assert_eq!(prof_count(&prof, "t1_gemma4_post_ffn_norms"), 2, "rows={rows}");
         assert_eq!(prof_count(&prof, "t1_moe_combine_rms_norm"), 0, "rows={rows}");
@@ -292,14 +288,15 @@ fn fast_moe_route_softmax_parity_ties_nan_determinism_and_fallbacks() {
 
     // (e) `force_no_fast_fusion(true)` silently bypasses all Sprint C1 fusions.
     m_gpu.exec_mode = ExecMode::Fast;
-    rustymetal::force_no_fast_fusion(true);
-    let mut c_nf = m_gpu.new_cache();
-    let nf_logits = m_gpu.forward(&[7], &mut c_nf, true).unwrap();
-    for p in ["FastGemma4PostAttnNorms", "FastGemma4PostFfnNorms", "FastMoeRouteSoftmax", "FastMoeCombineRmsNorm"] {
-        assert_eq!(stat_count(&[&nf_logits], p), 0, "force_no_fast_fusion must bypass {p}");
-    }
-    let nf_vals = nf_logits.to_vec().unwrap();
-    rustymetal::force_no_fast_fusion(false);
+    let nf_vals = {
+        let _nf = NoFastFusionGuard::enable();
+        let mut c_nf = m_gpu.new_cache();
+        let nf_logits = m_gpu.forward(&[7], &mut c_nf, true).unwrap();
+        for p in ["FastGemma4PostAttnNorms", "FastGemma4PostFfnNorms", "FastMoeRouteSoftmax", "FastMoeCombineRmsNorm"] {
+            assert_eq!(stat_count(&[&nf_logits], p), 0, "force_no_fast_fusion must bypass {p}");
+        }
+        nf_logits.to_vec().unwrap()
+    };
     assert_eq!(nf_vals.len(), m_gpu.config.vocab_size);
     m_gpu.exec_mode = ExecMode::Exact;
     let nf_exact = m_gpu.forward(&[7], &mut m_gpu.new_cache(), true).unwrap().to_vec().unwrap();

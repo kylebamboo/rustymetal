@@ -149,6 +149,7 @@ fn scalar_solve_woodbury_same_schedule(
 
 #[test]
 fn column_sparse_principal_submatrix_and_woodbury_0ulp_proof() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-colsparse", "work");
     let model_dir = work.join("dense");
     write_dense_bf16(&model_dir, 2, 16, 32, 0x2026_0001_0002_0003);
@@ -322,6 +323,7 @@ fn column_sparse_principal_submatrix_and_woodbury_0ulp_proof() {
 
 #[test]
 fn single_rdt_add_low_rank_edits_v3_replay_and_lifo_rollback() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-v3-replay", "work");
     let model_dir = work.join("moe");
     write_moe_bf16(&model_dir, 2, 16, 12, 4, 2, 0x3333_4444_5555_6666);
@@ -400,6 +402,7 @@ fn single_rdt_add_low_rank_edits_v3_replay_and_lifo_rollback() {
 
 #[test]
 fn multi_round_k1_session_persistence_and_pinned_errors() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-k1-persist", "work");
     let model_dir = work.join("dense");
     write_dense_bf16(&model_dir, 2, 16, 24, 0x7777_8888_9999_aaaa);
@@ -524,6 +527,7 @@ fn multi_round_k1_session_persistence_and_pinned_errors() {
 
 #[test]
 fn write_slice_mid_chunk_error_restores_weights_and_preserves_rollback_on_restore_fail() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-chunk-err", "work");
     let model_dir = work.join("moe");
     write_moe_bf16(&model_dir, 1, 16, 12, 2, 1, 0x7171_8282);
@@ -572,6 +576,7 @@ fn write_slice_mid_chunk_error_restores_weights_and_preserves_rollback_on_restor
 
 #[test]
 fn regime1_pullback_mgs_protects_direction_on_nonuniform_gemma4_gains() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-g4-pullback", "work");
     let g4_dir = work.join("gemma4");
     crate::gemma4_safetensors::write_checkpoint(&g4_dir);

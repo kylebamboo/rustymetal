@@ -210,6 +210,7 @@ const TOKENS: [u32; 9] = [4, 17, 29, 8, 30, 13, 2, 21, 9];
 
 #[test]
 fn mistral_swa_exact_path_matches_reference_and_every_cache_schedule() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let g = Geo { layers: 2, d: 32, h: 4, kv: 2, hd: 8, inter: 48, vocab: 32, experts: 0 };
     let dir = write_model("exact", g, Some(W));
     let (mg, mc) = (LlamaModel::load(&dir, Device::Gpu).unwrap(), LlamaModel::load(&dir, Device::Cpu).unwrap());
@@ -321,6 +322,7 @@ fn receptive_field(m: &LlamaModel, w: usize, t: usize, prefill: usize) {
 
 #[test]
 fn mistral_swa_receptive_field_on_exact_flash_and_fast_paths() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // head_dim 64 so ExecMode::Fast takes the T1 flash prefill (T >= 16) and split-K decode
     let g = Geo { layers: 1, d: 64, h: 2, kv: 1, hd: 64, inter: 96, vocab: 32, experts: 0 };
     for (w, t, prefill) in [(5usize, 24usize, 24usize), (5, 24, 12), (300, 520, 519)] {
@@ -366,6 +368,7 @@ fn mistral_swa_receptive_field_on_exact_flash_and_fast_paths() {
 
 #[test]
 fn mixtral_swa_gpu_eq_cpu_and_decode_eq_cacheless() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let g = Geo { layers: 2, d: 32, h: 4, kv: 2, hd: 8, inter: 24, vocab: 32, experts: 4 };
     let dir = write_model("mixtral", g, Some(W));
     let (mg, mc) = (LlamaModel::load(&dir, Device::Gpu).unwrap(), LlamaModel::load(&dir, Device::Cpu).unwrap());
@@ -389,6 +392,7 @@ fn mixtral_swa_gpu_eq_cpu_and_decode_eq_cacheless() {
 /// statistics == the column sums of squares of the tapped layer-0 residual, normed).
 #[test]
 fn attn_temp_scale_reaches_residual_taps_and_imatrix() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use rustymetal::imatrix::{CollectOptions, ImatrixCollector};
     let g = Geo { layers: 2, d: 32, h: 4, kv: 2, hd: 8, inter: 48, vocab: 32, experts: 0 };
     let dir = write_model("temp", g, None);
@@ -490,6 +494,7 @@ fn write_gguf(dir: &std::path::Path, arch: &str, g: Geo, window: Option<usize>, 
 /// (`model_type = "phi3"`, HF's same mask) with the same weights and window gives the same bits.
 #[test]
 fn gguf_and_phi3_sliding_window_take_the_uniform_path() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use rustymetal::gguf::{ArrayValue, Gguf, Value};
     let g = Geo { layers: 2, d: 32, h: 4, kv: 2, hd: 8, inter: 48, vocab: 32, experts: 0 };
     let dir = write_model("gguf", g, Some(W));
@@ -540,6 +545,7 @@ fn gguf_and_phi3_sliding_window_take_the_uniform_path() {
 /// just outside its `L * (W - 1)` receptive field while a token just inside changes it.
 #[test]
 fn mistral_swa_lora_training_gpu_eq_cpu_and_honours_the_window() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use rustymetal::grad::value_and_grad;
     use rustymetal::lora::{self, LoraAdapter, LoraConfig, LoraTrainer};
     let g = Geo { layers: 2, d: 32, h: 4, kv: 2, hd: 8, inter: 48, vocab: 32, experts: 0 };

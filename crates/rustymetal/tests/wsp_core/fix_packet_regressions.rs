@@ -21,6 +21,7 @@ use std::process::Command;
 
 #[test]
 fn ple_streamed_vs_hostmap_cross_dtype_single_rdt_fractional_parity() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Regression for Fix Packet #6: F32 source 1.0029296875 * damp 0.75 -> BF16 must be 0x3f41
     // (single-R_dt), NOT 0x3f40 (double-rounded BF16 intermediate), matching HostMap bit-for-bit
     // on both cold miss and 2Q cache hit, and rolling back 0-ULP.
@@ -99,6 +100,7 @@ fn ple_streamed_vs_hostmap_cross_dtype_single_rdt_fractional_parity() {
 
 #[test]
 fn apply_damp_ple_rows_fails_closed_when_shard_sha_is_none() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Regression for Fix Packet #5: non-empty ple_shard_sha256 with loaded shard_header_sha256 == None
     // must fail closed with `got none`.
     let work = TmpPath::dir("wsp-ple-none-sha", "work");
@@ -156,6 +158,7 @@ fn apply_damp_ple_rows_fails_closed_when_shard_sha_is_none() {
 
 #[test]
 fn cli_fix_packet_refusals_kv_axioms_unlearn_implant_and_slice3_flags() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-cli-fp", "work");
     let moe_dir = work.join("moe");
     write_moe_bf16(&moe_dir, 2, 16, 12, 4, 2, 0x1357_2468_9abc_def0);
@@ -560,6 +563,7 @@ fn cli_fix_packet_refusals_kv_axioms_unlearn_implant_and_slice3_flags() {
 
 #[test]
 fn ple_streamed_pending_step_overlay_change_excludes_stale_cache() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Regression for Fix Packet round 2 #1: submit -> apply_overlay / restore_overlay -> finish -> next gather.
     // Verifies BF16 single-R_dt values (undamped 0x3f80 vs damp=0.75 -> 0x3f41) and zero stale 2Q poisoning.
     let work = TmpPath::dir("wsp-ple-pending", "work");
@@ -635,6 +639,7 @@ fn ple_streamed_pending_step_overlay_change_excludes_stale_cache() {
 
 #[test]
 fn write_slice_post_submit_error_restores_active_chunk_0_and_later_chunk() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Regression for Fix Packet round 2 #2: post-submit device errors on chunk 0 and chunk 1
     // (after the active chunk was already written to Metal) must restore 0..pos+chunk_len,
     // retain staged undo when restoration fails, and leave edit log empty.

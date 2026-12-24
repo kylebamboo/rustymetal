@@ -42,6 +42,7 @@ fn adversarial_rows(r: &mut Rng, rows: usize, e: usize) -> Vec<f32> {
 
 #[test]
 fn top_k_matches_oracle_on_both_streams() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(901);
     for (e, k) in [(1, 1), (4, 2), (8, 2), (8, 8), (60, 4), (128, 8), (257, 9), (300, 300)] {
         let rows = 23;
@@ -75,6 +76,7 @@ fn top_k_matches_oracle_on_both_streams() {
 /// oracle on both streams and on every run.
 #[test]
 fn top_k_tie_storm_is_reproducible() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(902);
     let (rows, e, k) = (512, 128, 8);
     let x: Vec<f32> = (0..rows * e).map(|_| if r.uniform(0.0, 1.0) < 0.5 { 0.75 } else { r.uniform(-1.0, 1.0) }).collect();
@@ -128,6 +130,7 @@ fn per_row(x: &Array, idx: &[u32], e: usize, f: impl Fn(&Array, usize) -> Array)
 
 #[test]
 fn gathered_quantized_matmul_equals_per_row_quantized_matmul() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(903);
     // (E, N, K, group, bits, T, slots): decode (rows <= 32: matrix-vector), prefill with 32-row
     // tiles (<= 48 rows per expert) and with 64-row tiles (the 2-expert cases); K below, at and
@@ -168,6 +171,7 @@ fn gathered_quantized_matmul_equals_per_row_quantized_matmul() {
 
 #[test]
 fn gathered_dense_matmul_and_transposed_views() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(904);
     for (e, n, k, t, s) in [(4, 24, 40, 1, 2), (5, 70, 33, 50, 3), (2, 64, 64, 64, 2)] {
         let p = packed(&mut r, e, n, k);
@@ -199,6 +203,7 @@ fn gathered_dense_matmul_and_transposed_views() {
 /// Indices >= E give canonical-NaN rows (both schedules); the other rows are unaffected.
 #[test]
 fn out_of_range_expert_rows_are_nan() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(905);
     let (e, n, k) = (4, 64, 64);
     let p = packed(&mut r, e, n, k);
@@ -239,6 +244,7 @@ fn out_of_range_expert_rows_are_nan() {
 /// counter is process-wide, so concurrent tests make it unusable here).
 #[test]
 fn empty_batch() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(906);
     let p = packed(&mut r, 4, 32, 64);
     for d in [Device::Gpu, Device::Cpu] {
@@ -257,6 +263,7 @@ fn empty_batch() {
 /// the same binding count (the API exposes the constant the encoder uses).
 #[test]
 fn binding_count_does_not_scale_with_experts() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(907);
     for e in [4, 128] {
         let p = packed(&mut r, e, 32, 64);
@@ -281,6 +288,7 @@ fn binding_count_does_not_scale_with_experts() {
 /// division each, one rounding to the dtype.
 #[test]
 fn route_matches_reference_definition() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(908);
     for (t, e, k) in [(33, 8, 3), (20, 128, 8), (7, 60, 6), (5, 4, 1)] {
         let raw: Vec<f32> = (0..t * e).map(|i| if i % 5 == 0 { 0.5 } else { r.uniform(-4.0, 4.0) }).collect();
@@ -313,6 +321,7 @@ fn route_matches_reference_definition() {
 /// views: nothing is allocated.
 #[test]
 fn experts_past_the_index_bound_are_refused() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let x = Array::from_slice(&[1.0], &[1, 1, 1], Device::Gpu).unwrap();
     let ix = Array::from_indices(&[0], &[1, 1], Device::Gpu).unwrap();
     let w = |e: usize| Array::scalar(1.0, Device::Gpu).unwrap().try_broadcast_to(&[e, 1, 1]).unwrap();
@@ -327,6 +336,7 @@ fn experts_past_the_index_bound_are_refused() {
 /// dtype, E past one threadgroup (strided loops) and k past one threadgroup.
 #[test]
 fn fused_route_equals_separate_ops() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(910);
     for (t, e, k) in [(23, 128, 8), (11, 8, 3), (7, 300, 9), (3, 600, 300), (5, 4, 4), (0, 16, 2)] {
         let x = adversarial_rows(&mut r, t, e);
@@ -357,6 +367,7 @@ fn fused_route_equals_separate_ops() {
 /// selection node), on both streams.
 #[test]
 fn fused_route_gradient_equals_separate_ops() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(911);
     let (t, e, k) = (6, 16, 4);
     let x: Vec<f32> = (0..t * e).map(|_| r.uniform(-2.0, 2.0)).collect();
@@ -383,6 +394,7 @@ fn fused_route_gradient_equals_separate_ops() {
 /// are computed independently, so GPU == CPU checks every row reached its slot.
 #[test]
 fn bucketing_many_rows_and_experts() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(912);
     for (e, t, s) in [(300, 400, 6), (8, 700, 4), (3, 37, 1)] {
         let (n, k) = (8, 16);
@@ -405,6 +417,7 @@ fn bucketing_many_rows_and_experts() {
 /// for 3 gathered matmuls over one `idx` instead of 6).
 #[test]
 fn gather_q_swiglu_and_shared_moe_bucket() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(913);
     let (e, n, k) = (4usize, 64usize, 64usize);
     let pg = packed(&mut r, e, n, k);

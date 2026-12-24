@@ -64,6 +64,7 @@ fn f32_squares_for_db(target_db: f64) -> ([f32; 4], f64) {
 
 #[test]
 fn verify_quant_imatrix_t0_f64_unit_formula_boundaries_and_errors() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Exact T0 f64 division (NOT f32 quant_weights division): 1.0_f32 / 3_i64 in f64 vs f32.
     let h_gguf = imatrix_column_weight_t0(
         true,
@@ -207,6 +208,7 @@ fn verify_quant_imatrix_t0_f64_unit_formula_boundaries_and_errors() {
 
 #[test]
 fn verify_quant_cli_t0_nonassociative_ordering_and_default_18db_gate() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-vq-t0-order-gate", "work");
     let (d_model, d_ff, n_exp) = (16usize, 64usize, 17usize);
 

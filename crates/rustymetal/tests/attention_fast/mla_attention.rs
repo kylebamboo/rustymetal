@@ -19,6 +19,7 @@ fn rand_vec(seed: u64, n: usize, scale: f32) -> Vec<f32> {
 
 #[test]
 fn mla_attention_gpu_cpu_0ulp_all_dtypes() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [
         // (b, h, tq, tk, dk, dv, offset, causal, q_dt, kv_dt)
         (1usize, 4usize, 7usize, 13usize, 576usize, 512usize, 6usize, true, Dtype::F32, Dtype::F32),
@@ -53,6 +54,7 @@ fn mla_attention_gpu_cpu_0ulp_all_dtypes() -> Result<()> {
 
 #[test]
 fn mla_attention_nonzero_offset_batch_slices_match_materialized() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [
         // (h, tq, tk, dk, dv, offset, causal, q_dt, kv_dt, fast_tol)
         (4usize, 5usize, 11usize, 96usize, 64usize, 6usize, true, Dtype::F32, Dtype::F32, 1e-4f32),
@@ -125,6 +127,7 @@ fn mla_attention_nonzero_offset_batch_slices_match_materialized() -> Result<()> 
 
 #[test]
 fn mla_absorbed_matches_expanded_mha() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dev = Device::Gpu;
     let (h, t, dc, dr, dnope, dv) = (4usize, 12usize, 64usize, 32usize, 32usize, 32usize);
     let dk_exp = dnope + dr;
@@ -175,6 +178,7 @@ fn mla_absorbed_matches_expanded_mha() -> Result<()> {
 
 #[test]
 fn mla_latent_kv_cache_chunked_decode_and_truncate() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dev = Device::Gpu;
     let (h, t, dk, dv) = (4usize, 16usize, 96usize, 64usize);
     let scale = 1.0 / (dk as f32).sqrt();
@@ -220,6 +224,7 @@ fn mla_latent_kv_cache_chunked_decode_and_truncate() -> Result<()> {
 
 #[test]
 fn v3_moe_routing_gpu_cpu_0ulp_and_group_mask() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (t, e, k, d, inter) = (5usize, 32usize, 4usize, 32usize, 16usize);
     let cfg = V3RoutingConfig {
         sigmoid_routing: true,
@@ -278,6 +283,7 @@ fn v3_moe_routing_gpu_cpu_0ulp_and_group_mask() -> Result<()> {
 
 #[test]
 fn t1_flash_prefill_asym_dk192_dv128_and_wide_d256_d512_match_cpu() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use rustymetal::AttnMask;
 
     // 1. Asymmetric DK=192, DV=128 (non-absorbed DeepSeek-V2/V3/R1 MLA prefill, global + SWA)

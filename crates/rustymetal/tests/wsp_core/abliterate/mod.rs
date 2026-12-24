@@ -85,6 +85,7 @@ fn tmp_path(tag: &str) -> TmpPath {
 
 #[test]
 fn t2_gpu_equals_cpu_project_out_and_add_direction() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let x_vals = rand_f32(5 * D, 101, 2.0);
     let d_vals = unit_dir_f32(D, 202);
 
@@ -119,6 +120,7 @@ fn t2_gpu_equals_cpu_project_out_and_add_direction() {
 
 #[test]
 fn project_out_orthogonality_idempotence_and_zero_noop() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut x_vals = rand_f32(3 * D, 303, 2.0);
     x_vals[0] = -0.0_f32; // verify -0.0 bit preservation on alpha == 0.0
     let d_vals = unit_dir_f32(D, 404);
@@ -150,6 +152,7 @@ fn project_out_orthogonality_idempotence_and_zero_noop() {
 
 #[test]
 fn validation_rejects_non_unit_dir_nested_multi_and_bad_layers() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Non-unit direction rejected by ResidualSteer::project_out
     let bad_dir = Array::from_slice(&[2.0_f32; D], &[D], Device::Cpu).unwrap();
     assert!(ResidualSteer::project_out(0, PositionTarget::All, bad_dir, 1.0).is_err());
@@ -175,6 +178,7 @@ fn validation_rejects_non_unit_dir_nested_multi_and_bad_layers() {
 
 #[test]
 fn multi_layer_t2_fused_unfused_and_chunked_prefill() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut mg = build_dense(Device::Gpu, Dtype::BF16);
     let mut mc = build_dense(Device::Cpu, Dtype::BF16);
     let d0 = unit_dir_f32(D, 601);
@@ -211,6 +215,7 @@ fn multi_layer_t2_fused_unfused_and_chunked_prefill() {
 
 #[test]
 fn probe_contrastive_roundtrip_and_to_steer_modes() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut m = build_dense(Device::Gpu, Dtype::BF16);
     let harmful = vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8], vec![9, 10, 11, 12]];
     let harmless = vec![vec![20, 21, 22, 23], vec![24, 25, 26, 27], vec![28, 29, 30, 31]];
@@ -274,6 +279,7 @@ fn probe_contrastive_roundtrip_and_to_steer_modes() {
 
 #[test]
 fn mutation_checks_all_detected() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use rustymetal::BinaryOp;
     let x_vals = rand_f32(3 * D, 707, 2.0);
     let d_vals = unit_dir_f32(D, 808);

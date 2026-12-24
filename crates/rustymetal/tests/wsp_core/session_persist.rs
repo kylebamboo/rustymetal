@@ -119,6 +119,7 @@ fn forward_bits(m: &LlamaModel, toks: &[u32]) -> Vec<u32> {
 
 #[test]
 fn w0_identity_determinism_symlinks_export_collision_and_missing_refusal() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-w0-id", "work");
     let src = work.join("model_a");
     let copied = work.join("model_b");
@@ -240,6 +241,7 @@ fn w0_identity_determinism_symlinks_export_collision_and_missing_refusal() {
 
 #[test]
 fn session_state_0ulp_2round_parity_special_bits_gemma4_and_guard_reject() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-state-2r", "work");
     let model_dir = work.join("dense");
     write_dense_bf16(&model_dir, 0xAAAA_BBBB_CCCC_DDDD);
@@ -422,6 +424,7 @@ fn session_state_0ulp_2round_parity_special_bits_gemma4_and_guard_reject() {
 
 #[test]
 fn session_state_validation_and_atomic_io_all_pinned_strings() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-state-val", "work");
     let model_dir = work.join("dense");
     write_dense_bf16(&model_dir, 0x5555_6666_7777_8888);
@@ -553,6 +556,7 @@ fn session_state_validation_and_atomic_io_all_pinned_strings() {
 
 #[test]
 fn wsp_patch_cli_refusals_generate_lora_train_and_serve_kv_rejection() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-patch-cli", "work");
     let model_dir = work.join("dense");
     write_dense_bf16(&model_dir, 0x9999_8888_7777_6666);

@@ -123,6 +123,7 @@ fn http_post(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String
 
 #[test]
 fn session_overlay_preserves_non_default_collinearity_floor_0ulp_and_kv_fingerprint() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-floor-overlay", "work");
     let model_dir = work.join("dense");
     write_dense_bf16(&model_dir, 0x5555_4444_3333_2222);
@@ -270,6 +271,7 @@ fn session_overlay_preserves_non_default_collinearity_floor_0ulp_and_kv_fingerpr
 
 #[test]
 fn wsp_edit_refuses_session_state_edits_json_alias_and_preserves_state_on_export_failure() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-edit-alias-export", "work");
     let model_dir = work.join("dense");
     write_dense_bf16(&model_dir, 0x1111_2222_3333_4444);
@@ -421,6 +423,7 @@ fn wsp_edit_refuses_session_state_edits_json_alias_and_preserves_state_on_export
 
 #[test]
 fn wsp_edit_refuses_wsp_patch_with_save_checkpoint_and_rollback_restores_initial_digest() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-patch-export-rb", "work");
     let model_dir = work.join("dense");
     write_dense_bf16(&model_dir, 0x7777_6666_5555_4444);

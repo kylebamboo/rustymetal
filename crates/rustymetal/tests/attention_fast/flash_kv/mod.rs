@@ -23,9 +23,8 @@ use reference::ops::{add, div, fma, mul, sub};
 use reference::rng::Rng;
 use rustymetal::kvcache::{KvCacheConfig, KvLayout, KvQuant};
 use rustymetal::{Array, AttnImpl, AttnMask, Device};
-use std::sync::Mutex;
 
-static SERIAL: Mutex<()> = Mutex::new(());
+use crate::TELEMETRY_LOCK as SERIAL;
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }

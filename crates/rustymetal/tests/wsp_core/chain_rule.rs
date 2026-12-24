@@ -33,6 +33,7 @@ use tmp_path::TmpPath;
 
 #[test]
 fn standard_dense_l1_hidden_states_and_directional_slope() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("wsp-cr", "dense");
     write_dense_model(&dir, Dtype::F32, 101);
     let mut model = LlamaModel::load(&dir, Device::Gpu).unwrap();
@@ -99,6 +100,7 @@ fn standard_dense_l1_hidden_states_and_directional_slope() {
 
 #[test]
 fn standard_moe_directional_slope_and_l9_sigmoid_pre_input_refusal() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("wsp-cr", "moe");
     write_qwen2_moe(&dir, Dtype::F32, 202, None);
     let mut model = LlamaModel::load(&dir, Device::Gpu).unwrap();
@@ -140,6 +142,7 @@ fn standard_moe_directional_slope_and_l9_sigmoid_pre_input_refusal() {
 
 #[test]
 fn gated_shared_expert_l5_attribution_and_slope_match() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = TmpPath::dir("wsp-cr", "sh-gate");
     // Strong shared-expert gate weight so `σ(w_gate^T h_t)` varies sharply across tokens.
     let gate_w: Vec<f32> = (0..D).map(|i| if i % 2 == 0 { 2.5 } else { -2.5 }).collect();
@@ -200,6 +203,7 @@ fn gated_shared_expert_l5_attribution_and_slope_match() {
 
 #[test]
 fn attention_output_gate_l6_and_gemma4_swa_key_offset_l3() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Part A (L6): Qwen3.5 full-attention model with `attn_output_gate = true`.
     // Head 0 is gated OFF (`σ(gate_0) ≈ 0`); head 2 is gate-driven (`σ(gate_2)` high on neg, low on pos).
     let dir = TmpPath::dir("wsp-cr", "q35-gate");
@@ -341,6 +345,7 @@ fn attention_output_gate_l6_and_gemma4_swa_key_offset_l3() {
 
 #[test]
 fn gemma4_l4_layer_output_scale_and_l2_pullback_mgs() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let g4_dir = TmpPath::dir("wsp-cr", "g4-l2-l4");
     let g4_path = g4_dir.join("g4.gguf");
     let post_attn: Vec<f32> = (0..D).map(|i| if i % 2 == 0 { 3.5 } else { 0.3 }).collect();
@@ -443,6 +448,7 @@ fn gemma4_l4_layer_output_scale_and_l2_pullback_mgs() {
 
 #[test]
 fn guards_and_rounding_l7_l8_l10_l11() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // --- L7 + L8 on Gemma 4 (`top_k = 1` vs `top_k = 2`) ---
     let tmp = TmpPath::dir("wsp-cr", "guards");
     let g4_k1_path = tmp.join("g4_k1.gguf");

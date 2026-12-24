@@ -11,11 +11,45 @@ pub(crate) mod tmp_path;
 use rustymetal::gguf::{ArrayValue, GgmlType, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
 use rustymetal::{Array, Dtype};
-use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use tmp_path::TmpPath;
 
 pub(crate) static TELEMETRY_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) struct KernelProfileGuard;
+
+impl KernelProfileGuard {
+    pub(crate) fn start() -> Self {
+        rustymetal::alloc::set_kernel_profile(true);
+        let _ = rustymetal::alloc::kernel_profile();
+        Self
+    }
+
+    pub(crate) fn finish(self) -> Vec<(String, usize, f64)> {
+        rustymetal::alloc::kernel_profile()
+    }
+}
+
+impl Drop for KernelProfileGuard {
+    fn drop(&mut self) {
+        rustymetal::alloc::set_kernel_profile(false);
+    }
+}
+
+pub(crate) struct NoFastFusionGuard;
+
+impl NoFastFusionGuard {
+    pub(crate) fn enable() -> Self {
+        rustymetal::force_no_fast_fusion(true);
+        Self
+    }
+}
+
+impl Drop for NoFastFusionGuard {
+    fn drop(&mut self) {
+        rustymetal::force_no_fast_fusion(false);
+    }
+}
 
 pub(crate) fn stat_count(roots: &[&Array], name: &str) -> usize {
     rustymetal::graph_stats(roots)
@@ -97,23 +131,20 @@ pub(crate) fn encode_q80_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Shared `OnceLock` 2-layer Gemma 4 Q4_0 MoE GGUF (layer 0 SWA `D = 256`, layer 1 global
-/// `k_eq_v` `D = 512`, hidden `D = 2816` >= 2048, compact `eff = 128`, `E = 16`, `top_k = 8`).
+/// Shared `OnceLock` encoded bytes of a 2-layer Gemma 4 Q4_0 MoE GGUF (layer 0 SWA `D = 256`,
+/// layer 1 global `k_eq_v` `D = 512`, hidden `D = 2816` >= 2048, compact `eff = 128`, `E = 16`,
+/// `top_k = 8`), materialized into a caller-owned `TmpPath` so no temp directory leaks on exit.
 /// Reused across S1 and S2 dispatch-lock tests; full `N >= 2048` / `d_ff = 704` kernel unit
 /// coverage remains in `s1_decode` & `s2_decode`.
-pub(crate) fn shared_gemma4_2layer_gguf() -> &'static Path {
-    static FIXTURE: OnceLock<(TmpPath, PathBuf)> = OnceLock::new();
-    &FIXTURE
-        .get_or_init(|| {
-            let tmp = TmpPath::dir("rustymetal_g4_fast_shared", "e2e");
-            let path = tmp.join("gemma4_2layer_shared.gguf");
-            write_gemma4_2layer_gguf(&path);
-            (tmp, path)
-        })
-        .1
+pub(crate) fn shared_gemma4_2layer_gguf() -> TmpPath {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = BYTES.get_or_init(build_gemma4_2layer_gguf_bytes);
+    let tmp = TmpPath::new("rustymetal_g4_fast_shared", "gemma4_2layer_shared.gguf");
+    std::fs::write(&tmp, bytes).unwrap();
+    tmp
 }
 
-fn write_gemma4_2layer_gguf(path: &Path) {
+fn build_gemma4_2layer_gguf_bytes() -> Vec<u8> {
     let arch = "gemma4";
     let (d, im, h, hkv_swa, hkv_glo, hd_swa, hd_glo, swa_w, vocab) =
         (2816usize, 256usize, 4usize, 2usize, 1usize, 256usize, 512usize, 32usize, 64usize);
@@ -226,12 +257,11 @@ fn write_gemma4_2layer_gguf(path: &Path) {
     }
 
     let specs: Vec<TensorSpec> = entries.iter().map(|(s, _)| s.clone()).collect();
-    let file = std::fs::File::create(path).unwrap();
-    let mut w = GgufWriter::new(file, &md, specs).unwrap();
+    let mut w = GgufWriter::new(Vec::new(), &md, specs).unwrap();
     for (_, bytes) in &entries {
         w.write_tensor(bytes).unwrap();
     }
-    w.finish().unwrap();
+    w.finish().unwrap()
 }
 
 mod fast_norms;

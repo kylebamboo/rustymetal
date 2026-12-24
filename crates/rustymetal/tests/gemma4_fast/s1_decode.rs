@@ -5,11 +5,10 @@
 //! quiet NaN (`0x7fc00000u`) propagation, and silent deterministic fallback tests.
 
 use crate::{
-    TELEMETRY_LOCK, encode_q40_bytes, encode_q80_bytes, prof_count, shared_gemma4_2layer_gguf,
-    stat_count, synth_vals, ulp_distance,
+    KernelProfileGuard, NoFastFusionGuard, TELEMETRY_LOCK, encode_q40_bytes, encode_q80_bytes,
+    prof_count, shared_gemma4_2layer_gguf, stat_count, synth_vals, ulp_distance,
 };
 use reference::gguf::GgufFormat;
-use rustymetal::alloc::{kernel_profile, set_kernel_profile};
 use rustymetal::gguf::Gguf;
 use rustymetal::{Array, BinaryOp, Device, Dtype, ExecMode, GgufWeight, MatmulImpl};
 
@@ -22,18 +21,16 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
     let path = shared_gemma4_2layer_gguf();
 
     // 1. T2 Exact: 0-ULP bit-identity GPU == CPU, and 0 Fast fused/Q4_0 MoE dispatches.
-    let mut m_gpu = Gguf::open(path, Device::Gpu).unwrap().load_model().unwrap();
-    let m_exact_cpu = Gguf::open(path, Device::Cpu).unwrap().load_model().unwrap();
+    let mut m_gpu = Gguf::open(&path, Device::Gpu).unwrap().load_model().unwrap();
+    let m_exact_cpu = Gguf::open(&path, Device::Cpu).unwrap().load_model().unwrap();
     let mut cg = m_gpu.new_cache();
     let mut cc = m_exact_cpu.new_cache();
     let exact_node = m_gpu.forward(&[4, 7, 11], &mut cg, true).unwrap();
     assert_eq!(stat_count(&[&exact_node], "FastGemma4PostAttnNorms"), 0);
     assert_eq!(stat_count(&[&exact_node], "FastMoeCombineRmsNorm"), 0);
-    set_kernel_profile(true);
-    let _ = kernel_profile();
+    let kp = KernelProfileGuard::start();
     let exact_bits_gpu = exact_node.to_bits().unwrap();
-    let exact_prof = kernel_profile();
-    set_kernel_profile(false);
+    let exact_prof = kp.finish();
     for k in [
         "t1_gemma4_post_attn_norms",
         "t1_moe_combine_rms_norm",
@@ -69,11 +66,9 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
             "rows={rows}: FastMoeCombineRmsNorm absorbed into FastGemma4PostFfnNorms"
         );
 
-        set_kernel_profile(true);
-        let _ = kernel_profile();
+        let kp = KernelProfileGuard::start();
         let fast_vals = logits.to_vec().unwrap();
-        let prof = kernel_profile();
-        set_kernel_profile(false);
+        let prof = kp.finish();
 
         assert_eq!(prof_count(&prof, "t1_gemma4_post_attn_norms"), 2, "rows={rows}");
         assert_eq!(prof_count(&prof, "t1_gemma4_post_ffn_norms"), 2, "rows={rows}");
@@ -104,11 +99,9 @@ fn gemma4_slice1_dispatch_lock_fast_vs_exact_and_row_cap() {
     assert_eq!(stat_count(&[&b_logits], "FastGemma4PostAttnNorms"), 2, "batched FastGemma4PostAttnNorms");
     assert_eq!(stat_count(&[&b_logits], "FastGemma4PostFfnNorms"), 2, "batched FastGemma4PostFfnNorms");
     assert_eq!(stat_count(&[&b_logits], "FastMoeCombineRmsNorm"), 0, "batched combine absorbed");
-    set_kernel_profile(true);
-    let _ = kernel_profile();
+    let kp = KernelProfileGuard::start();
     let b_vals = b_logits.to_vec().unwrap();
-    let b_prof = kernel_profile();
-    set_kernel_profile(false);
+    let b_prof = kp.finish();
     assert_eq!(b_vals.len(), 3 * m_gpu.config.vocab_size);
     m_gpu.exec_mode = ExecMode::Exact;
     let mut be_caches: Vec<_> = (0..3).map(|_| m_gpu.new_cache()).collect();
@@ -175,11 +168,9 @@ fn t1_moe_q40_qmv_and_act_parity_bias_nan_and_fallbacks() {
             let x_bcast = x.try_slice(1, 0, 1).unwrap().try_broadcast_to(&[t, kk, k]).unwrap();
             for x_in in [&x, &x_bcast] {
                 let want = x_in.try_gather_gguf_matmul(&idx, &gw).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-                set_kernel_profile(true);
-                let _ = kernel_profile();
+                let kp = KernelProfileGuard::start();
                 let got = x_in.try_fast_gather_gguf_matmul(&idx, &gw).unwrap().try_astype(Dtype::F32).unwrap().to_vec().unwrap();
-                let prof = kernel_profile();
-                set_kernel_profile(false);
+                let prof = kp.finish();
                 assert_eq!(prof_count(&prof, "t1_moe_gguf_q40_qmv"), 1, "expected q40_qmv for ({n},{k}) {dt:?}");
                 let scale = reference::check::max_finite_f32(want.iter().map(|v| v.abs())).max(1e-3);
                 reference::check::assert_max_diff_le(&got, &want, tol_qmv * scale, &format!("qmv ({n},{k}) {dt:?}"));
@@ -197,8 +188,7 @@ fn t1_moe_q40_qmv_and_act_parity_bias_nan_and_fallbacks() {
                 .to_vec()
                 .unwrap();
 
-                set_kernel_profile(true);
-                let _ = kernel_profile();
+                let kp = KernelProfileGuard::start();
                 let got = if is_geglu {
                     x.try_gather_gguf_geglu(&idx, &gw, &uw, MatmulImpl::Fast).unwrap()
                 } else {
@@ -208,8 +198,7 @@ fn t1_moe_q40_qmv_and_act_parity_bias_nan_and_fallbacks() {
                 .unwrap()
                 .to_vec()
                 .unwrap();
-                let prof = kernel_profile();
-                set_kernel_profile(false);
+                let prof = kp.finish();
                 assert_eq!(prof_count(&prof, "t1_moe_gguf_q40_act"), 1, "expected q40_act geglu={is_geglu}");
                 let scale = reference::check::max_finite_f32(want.iter().map(|v| v.abs())).max(1e-3);
                 reference::check::assert_max_diff_le(
@@ -249,16 +238,14 @@ fn t1_moe_q40_qmv_and_act_parity_bias_nan_and_fallbacks() {
         .try_slice(2, 1, k + 1)
         .unwrap(); // offset = 1, x_js = k + 1 = 97 (unaligned)
     let ok_idx = Array::from_indices(&[0u32, 2], &[1, 2], Device::Gpu).unwrap();
-    set_kernel_profile(true);
-    let _ = kernel_profile();
+    let kp = KernelProfileGuard::start();
     let got_unaligned = x_unaligned.try_fast_gather_gguf_matmul(&ok_idx, &gw).unwrap().to_vec().unwrap();
     let got_act_unaligned = x_unaligned
         .try_gather_gguf_geglu(&ok_idx, &gw, &uw, MatmulImpl::Fast)
         .unwrap()
         .to_vec()
         .unwrap();
-    let prof_unaligned = kernel_profile();
-    set_kernel_profile(false);
+    let prof_unaligned = kp.finish();
     assert_eq!(prof_count(&prof_unaligned, "t1_moe_gguf_q40_qmv"), 0, "unaligned x must fall back");
     assert_eq!(prof_count(&prof_unaligned, "t1_moe_gguf_q40_act"), 0, "unaligned x act must fall back");
     let want_unaligned = x_unaligned.try_gather_gguf_matmul(&ok_idx, &gw).unwrap().to_vec().unwrap();
@@ -279,12 +266,10 @@ fn t1_moe_q40_qmv_and_act_parity_bias_nan_and_fallbacks() {
     let gb = Array::from_slice(&synth_vals(e * n, 88, 0.2), &[e, n], Device::Gpu).unwrap();
     let ub = Array::from_slice(&synth_vals(e * n, 89, 0.2), &[e, n], Device::Gpu).unwrap();
     let gw_q8 = GgufWeight::from_blocks(&encode_q80_bytes(&wv), GgufFormat::Q8_0, &[e, n, k], Device::Gpu).unwrap();
-    set_kernel_profile(true);
-    let _ = kernel_profile();
+    let kp = KernelProfileGuard::start();
     let _ = x_aligned.try_fast_gather_gguf_swiglu_oai(&ok_idx, &gw, &uw, &gb, &ub, 1.702, 7.0).unwrap().to_vec().unwrap();
     let _ = x_aligned.try_fast_gather_gguf_matmul(&ok_idx, &gw_q8).unwrap().to_vec().unwrap();
-    let prof_other = kernel_profile();
-    set_kernel_profile(false);
+    let prof_other = kp.finish();
     assert_eq!(prof_count(&prof_other, "t1_moe_gguf_q40_act"), 0, "OAI must not use q40_act");
     assert_eq!(prof_count(&prof_other, "t1_moe_gguf_q40_qmv"), 0, "Q8_0 must not use q40_qmv");
 }
@@ -316,12 +301,10 @@ fn t1_moe_q40_decode_does_not_cancel_on_a_massive_activation() {
 
         let wd = gw.try_dequantize(Dtype::F32).unwrap().to_vec().unwrap();
         let want_qmv = x.try_gather_gguf_matmul(&idx, &gw).unwrap().to_vec().unwrap();
-        set_kernel_profile(true);
-        let _ = kernel_profile();
+        let kp = KernelProfileGuard::start();
         let got_qmv = x.try_fast_gather_gguf_matmul(&idx, &gw).unwrap().to_vec().unwrap();
         let got_act = x.try_gather_gguf_geglu(&idx, &gw, &uw, MatmulImpl::Fast).unwrap().to_vec().unwrap();
-        let prof = kernel_profile();
-        set_kernel_profile(false);
+        let prof = kp.finish();
         assert_eq!(prof_count(&prof, "t1_moe_gguf_q40_qmv"), 1);
         assert_eq!(prof_count(&prof, "t1_moe_gguf_q40_act"), 1);
 
@@ -558,12 +541,13 @@ fn fast_moe_combine_rms_norm_and_post_attn_norms_within_3_ulp_nan_and_fallbacks(
         assert!(r_in.to_vec().unwrap().iter().all(|v| v.is_finite()));
     }
 
-    rustymetal::force_no_fast_fusion(true);
-    check_unfused_combine(1, 4, 64, Device::Gpu);
-    let yo = Array::from_slice(&[1.0f32; 64], &[1, 64], Device::Gpu).unwrap();
-    let x = Array::from_slice(&[2.0f32; 64], &[1, 64], Device::Gpu).unwrap();
-    let w = Array::from_slice(&[1.0f32; 64], &[64], Device::Gpu).unwrap();
-    let (u, h1, h2, r_in) = yo.try_fast_gemma4_post_attn_norms(&w, &x, &w, &w, &w, 1e-6, 1e-6).unwrap();
-    assert_eq!(stat_count(&[&u, &h1, &h2, &r_in], "FastGemma4PostAttnNorms"), 0);
-    rustymetal::force_no_fast_fusion(false);
+    {
+        let _nf = NoFastFusionGuard::enable();
+        check_unfused_combine(1, 4, 64, Device::Gpu);
+        let yo = Array::from_slice(&[1.0f32; 64], &[1, 64], Device::Gpu).unwrap();
+        let x = Array::from_slice(&[2.0f32; 64], &[1, 64], Device::Gpu).unwrap();
+        let w = Array::from_slice(&[1.0f32; 64], &[64], Device::Gpu).unwrap();
+        let (u, h1, h2, r_in) = yo.try_fast_gemma4_post_attn_norms(&w, &x, &w, &w, &w, 1e-6, 1e-6).unwrap();
+        assert_eq!(stat_count(&[&u, &h1, &h2, &r_in], "FastGemma4PostAttnNorms"), 0);
+    }
 }

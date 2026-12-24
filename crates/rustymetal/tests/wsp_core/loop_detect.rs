@@ -61,6 +61,7 @@ fn make_rollout(tokens: Vec<u32>, max_new: Option<usize>) -> Result<Rollout> {
 
 #[test]
 fn loop_detect_config_validation() {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_invalid_arg(
         detect_loop(&[1, 2, 3], None, &LoopConfig { min_period: 0, max_period: 4, min_repeats: 3 }),
         "min_period must be >= 1",
@@ -84,6 +85,7 @@ fn loop_detect_config_validation() {
 
 #[test]
 fn loop_detect_equivalence_10k_lcg_and_superset() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixed4 = LoopConfig { min_period: 4, max_period: 4, min_repeats: 3 };
     let default_cfg = LoopConfig::default();
 
@@ -142,6 +144,7 @@ fn loop_detect_equivalence_10k_lcg_and_superset() -> Result<()> {
 
 #[test]
 fn loop_detect_onset_tiebreak_and_token_limit_separation() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = LoopConfig::default();
 
     // Spec-pinned onset case: no period-1 prefix at index 0.
@@ -191,6 +194,7 @@ fn loop_detect_onset_tiebreak_and_token_limit_separation() -> Result<()> {
 
 #[test]
 fn miner_contrastive_spans_refusals_bounds_and_determinism() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pinned_err = "contrastive mining requires at least one loop-onset and one clean span";
     let cfg = MineConfig::default();
 
@@ -289,6 +293,7 @@ fn miner_contrastive_spans_refusals_bounds_and_determinism() -> Result<()> {
 
 #[test]
 fn kl_t0_differential_agreement_repeatability_and_boundaries() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(DEFAULT_MAX_KL, 0.08);
     let mut rng = Lcg(0xDEAD_BEEF_CAFE_0001);
     for &len in &[1usize, 8, 64, 512] {
@@ -329,6 +334,7 @@ fn kl_t0_differential_agreement_repeatability_and_boundaries() -> Result<()> {
 
 #[test]
 fn ppl_t0_loop_rate_guard_and_forward_accounting() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(DEFAULT_MAX_PPL_REL_CHANGE, 0.01);
     let p = ppl_from_mean_nll_t0(2.0)?;
     assert_eq!(p.to_bits(), exp_f64(2.0).to_bits());
@@ -441,6 +447,7 @@ fn ppl_t0_loop_rate_guard_and_forward_accounting() -> Result<()> {
 /// against `wsp::guards::moe_router_drift_t0`.
 #[test]
 fn test_2_sparse_router_js_tv_jaccard_and_postscale_simplex() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dyadic = [16_u16, 12, 10, 8, 7, 6, 4, 1].map(|n| (n as f32) / 64.0_f32);
     let tok0_base: Vec<(u16, f32)> = (0..8).map(|i| (i as u16, dyadic[i])).collect();
     let tok0_new = tok0_base.clone();
@@ -564,6 +571,7 @@ fn test_2_sparse_router_js_tv_jaccard_and_postscale_simplex() -> Result<()> {
 /// Ported T0 contract fixture `test_5` (`base_nll_drift_t0`) from `reference_wsp_t0_contracts.rs`.
 #[test]
 fn test_5_double_diff_base_nll_drift_t0() -> Result<()> {
+    let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(DEFAULT_MAX_NLL_DRIFT, 0.35);
 
     let bad = base_nll_drift_t0(2.40, 2.10, 2.42, 2.52, DEFAULT_MAX_NLL_DRIFT)?;
