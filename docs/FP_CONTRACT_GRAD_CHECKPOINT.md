@@ -256,9 +256,14 @@ input, including large `|x|` where `tanh` saturates to `±1`: there the defining
 derivative (`0.5 * (1 + tanh) + ...` from the `tanh` chain) is what the rule reproduces, not a
 hand-simplified formula. Because `inkling2::tanh_f32` feeds its inactive polynomial branch with
 selector-guarded `x_small = select(|x| < 0.625_f32, x, +0.0_f32)` ([FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md) §1),
-saturated `geglu` cotangents stay finite across all finite `F32`/`BF16` gates (including `|gate| >= 70`
-where the unguarded polynomial overflowed `z * p` to `-inf` and produced `0 * (-inf) = NaN` in `Mul` VJP)
-for both unit and zero incoming cotangents. `geglu_graph` is the non-registering forward used inside
+this eliminates the `tanh_f32` polynomial-branch overflow failure (where `|gate| >= 70` previously
+overflowed inactive `z * p` to `-inf` and produced `0 * (-inf) = NaN` in `Mul` VJP): `geglu`
+cotangents stay finite across the tested `F32`/`BF16` saturation regime (up to `|gate| = 1000`,
+including `{69, 70, -72, +-88, +-384, +-1000}`) for both unit and zero incoming cotangents. At
+extreme representable gate magnitudes where the GELU cubic factor itself overflows `x * x -> +inf`
+(e.g. `|gate| = 2^65`), `gelu_tanh_f32`'s argument multiply still evaluates `0 * +inf = NaN` in
+reverse mode, matching the defining graph bit-for-bit; trainer commit guards refuse any resulting
+non-finite loss or `grad_norm`. `geglu_graph` is the non-registering forward used inside
 recomputation so the inner `vjp` does not re-enter registration.
 
 ## 4. Sequential DPO Pair Backward
