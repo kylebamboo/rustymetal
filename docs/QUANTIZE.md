@@ -269,7 +269,9 @@ function; their rules are in [FP_CONTRACT_GGUF_QUANT_EXT.md](FP_CONTRACT_GGUF_QU
   - `general.quantization_version = 2` (u32) and `general.file_type` (u32) are set:
     7 Q8_0, 15 Q4_K_M, 18 Q6_K (the other types write the reference's `LLAMA_FTYPE_*` value,
     e.g. 38 MXFP4_MOE). `q4_k` is an alias of `q4_k_m` (as in llama-quantize); our `q4_k_pure` (every tensor Q4_K) writes 15, as `--pure ... Q4_K_M` does.
-  - The `split.*` keys are not handled; split files are not supported.
+  - For split GGUF input, pass shard 1. The quantizer reads tensors from their
+    owning shards and writes a single GGUF, dropping `split.no`, `split.count`,
+    and `split.tensors.count` from the output metadata.
 - **Required keys.** We refuse an input that lacks `general.architecture`, `{arch}.block_count`,
   `.context_length`, `.embedding_length`, `.attention.head_count` or `tokenizer.ggml.model`.
 

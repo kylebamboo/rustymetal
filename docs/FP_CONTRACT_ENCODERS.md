@@ -116,9 +116,12 @@ require a two-dimensional dense float target with an absent or all-zero bias.
   accepts ranks `1..=32`. It sums factor products in rank order in `f64`,
   adds the widened old weight in `f64`, casts the result to `f32`, then calls
   `Dtype::store` once. It refuses non-finite results at the sum, cast, or
-  stored-value reload. `snapshot()` opens a frame, `commit()` keeps the edits and
-  merges undo data into any parent frame, and a successful `rollback()`
-  restores the latest frame's raw column or slice bits.
+  stored-value reload. `snapshot()` opens a frame, and `commit()` keeps the
+  edits and merges undo data into any parent frame. When the child contributes
+  a full-slice backup, the merge overlays any earlier parent column backups
+  onto that slice. If the parent already has a full-slice backup, it keeps it.
+  A successful `rollback()` restores the frame's raw bits, truncates both edit
+  logs, and removes the unique-column entries first recorded in the frame.
 - `probe_encoder_layer_exact` evaluates layers through the selected layer in
   Exact mode (T2, `0`-ULP GPU == CPU). It returns the inputs to the attention
   output and FFN down projections, plus the residuals after each branch's
@@ -129,15 +132,19 @@ require a two-dimensional dense float target with an absent or all-zero bias.
 - `save_patched_encoder_gguf_cow` accepts GGUF-loaded EmbeddingGemma
   (`gemma-embedding`) and T5 (`t5encoder` or `t5`). `split.count` may be
   absent or `1`. `split.no` may be absent or `0`. Present values must parse
-  as nonnegative integers fitting `usize`. If both fields are present, the
-  exporter checks `split.no < split.count` directly before staging.
+  as nonnegative integers fitting `usize`. The exporter returns `Error::Format`
+  for invalid values, a zero count, or `split.no >= split.count` when both
+  fields are present. A count greater than `1` or a positive index that passes
+  those checks returns `Error::Unsupported`. These checks run before staging.
 - The exporter matches the load-time header-only SHA-256 digest over metadata,
   the sorted tensor table, and `data_start`. It checks each touched tensor's
-  original GGUF type, shape, and byte span. Preflight refuses an output symlink
-  or an output alias of the source. The device and inode check, header parse,
-  APFS CoW clone, and `8 MiB` streaming-copy fallback use the same open
-  source descriptor. The exporter patches the touched tensor spans in the
-  staged file and publishes it by rename.
+  original GGUF type, shape, and byte span. A header mismatch is refused before
+  staging even when the tensor layout matches. Patch targets come from the
+  edit log after any rollbacks. Preflight refuses an output symlink or an
+  output alias of the source, including a hard link. The device and inode
+  check, header parse, APFS CoW clone, and `8 MiB` streaming-copy fallback use
+  the same open source descriptor. The exporter patches the touched tensor
+  spans in the staged file and publishes it by rename.
 - T5 records the source dtype and GGUF type of each editable projection.
   When an on-disk `F16` target is held as `F32`, export narrows with
   `reference::fp::f32_to_f16` (round-to-nearest, ties-to-even) and refuses
@@ -151,3 +158,5 @@ require a two-dimensional dense float target with an absent or all-zero bias.
 - `crates/rustymetal/tests/encoders_suite/encoder_tokenizers.rs` (Metaspace prefixing, the Viterbi unknown candidate, GGUF `"t5"`) and `crates/rustymetal/tests/serve_tools_and_spec/encoder_serve.rs` (option refusals, connection bound, input and attention budgets).
 - `crates/rustymetal/tests/encoders_suite/cross_encoder_rerank.rs` (the one-label `ClassHead` and its `sigmoid_f32` score, GGUF `cls` head, the `num_labels != 1` refusals, and the encoder `POST /v1/rerank` routes) and `crates/rustymetal/tests/encoders_suite/encode_pair.rs` (`BertProcessing` / `RobertaProcessing` / `TemplateProcessing` / GGUF pair layouts).
 - `crates/rustymetal/tests/encoders_suite/wsp_encoders.rs` (`EncoderEditSession` fail-closed `BERT` refusal, mapped-weight refusal & detach, external clone exclusivity & fingerprint mismatch, Gemma `ProjectColumns`/`AddRank1` refusal & uniform-scale guard, single-fd post-validation rename TOCTOU resistance (default CoW clone attempt + forced `8 MiB` streaming fallback) + `split.no = u64::MAX` pre-staging refusal, T5 `F16` RNE narrow-back CoW GGUF export + exact `65519`/`65520` overflow boundary, `AddLowRank`, `0-ULP` LIFO rollback, GPU == CPU `Exact` parity, and post-`Drop` zero-leak verification).
+- `crates/rustymetal/tests/encoders_suite/wsp_encoder_boundaries.rs` (nested rollback and export of surviving edits for EmbeddingGemma and T5, split metadata and provenance refusals before staging, hard-link refusal, and BERT refusal on apply, rollback, and export).
+- `crates/rustymetal/tests/encoders_suite/gguf.rs` (one-based non-first-shard diagnostics during encoder loading, including an absent count and `split.no = usize::MAX`).

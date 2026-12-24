@@ -87,6 +87,15 @@ must be in `1..=1024` and agree with the total encoded in a recognised shard-1 f
 including when the declared count is 1. A positive `split.no` is refused. When the count is
 absent and shard 1 has no tensors, inventory can infer the count from its filename if shard 2 exists.
 
+## Opening split GGUF
+
+Pass shard 1 (`*-00001-of-NNNNN.gguf`) to `Gguf::open`. A positive `split.no`
+with no declared count, or with `split.no < split.count`, returns
+`Error::InvalidArgument` and directs you to shard 1. The loader prints the
+one-based shard number by adding 1 in `u128`, including when the index is
+`usize::MAX` and the count is absent. A zero count or an index at or beyond
+a declared count returns `Error::Format`.
+
 ## Loading flags
 
 | Flag | Effect |

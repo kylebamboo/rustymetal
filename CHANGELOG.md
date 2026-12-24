@@ -207,6 +207,7 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Fixed
 
+- GGUF loading reports the one-based shard number without overflow when `split.no` is `usize::MAX` and `split.count` is absent. [Split GGUF loading](docs/MAPPED_WEIGHTS.md#opening-split-gguf)
 - WSP Safetensors checkpoint export refuses sessions with host-only `PleTable` edits. Discovery preflight and runtime account for Phase 2 signed weights and the retained Pass 1 eigenvalues. [WSP contract](docs/FP_CONTRACT_WSP.md)
 
 - MLA, Fast FlashDecoding, and KV rewind (`56fd8c11`). Exact CPU MLA reads the correct range for nonzero-offset views. Fast scalar split-K MLA propagates canonical NaNs. Fast FlashDecoding computes causal bounds in 64 bits, and its packed-Q8 API rejects non-floating queries and `offset + Tq` overflow. Turn rewind skips checkpoints longer than the prompt before hashing. [Attention contract](docs/fp-contract/attention.md) · [Flash and KV contract](docs/FP_CONTRACT_FLASH_KV.md) · [KV cache contract](docs/fp-contract/kvcache.md)
