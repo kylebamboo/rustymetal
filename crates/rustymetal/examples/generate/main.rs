@@ -113,37 +113,53 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     );
     let weight_bytes = model.weight_bytes();
 
-    // image input: the projector, the images' placeholders before the prompt text
+    // image & audio input: the projector(s), placeholders before the prompt text
     let store = if !parsed.mmproj.is_empty() {
         rustymetal::mmproj::validate_image_token_limits(parsed.img_min, parsed.img_max)?;
         let mm_paths: Vec<std::path::PathBuf> = parsed.mmproj.iter().map(std::path::PathBuf::from).collect();
         let meta = rustymetal::mmproj::read_model_metadata(dir, model.config.hidden_size);
         let classified = rustymetal::mmproj::classify_and_validate(&mm_paths, &meta, parsed.allow_mmproj_mismatch)?;
-        if let Some(vis) = classified.vision {
+        let exec = model.exec_mode;
+        let mut s = if let Some(vis) = classified.vision {
             let tm = Instant::now();
-            let exec = model.exec_mode;
-            let s = rustymetal::vision::attach(&mut model, &tok, &vis.path, exec, (parsed.img_min, parsed.img_max))?;
+            let st = rustymetal::vision::attach(&mut model, &tok, &vis.path, exec, (parsed.img_min, parsed.img_max))?;
             eprintln!("loaded vision projector in {:.2?}", tm.elapsed());
-            Some(s)
+            Some(st)
         } else if !parsed.images.is_empty() {
             return Err(Error::InvalidArgument("--image needs a vision --mmproj".into()));
         } else {
             None
+        };
+        if let Some(aud) = classified.audio {
+            let tm = Instant::now();
+            let st = rustymetal::audio::attach(&mut model, &tok, &aud.path, exec)?;
+            eprintln!("loaded audio projector in {:.2?}", tm.elapsed());
+            s = Some(st);
+        } else if !parsed.audio.is_empty() {
+            return Err(Error::InvalidArgument("--audio needs an audio --mmproj".into()));
         }
+        s
     } else if !parsed.images.is_empty() {
         return Err(Error::InvalidArgument("--image needs --mmproj".into()));
+    } else if !parsed.audio.is_empty() {
+        return Err(Error::InvalidArgument("--audio needs an audio --mmproj".into()));
     } else if parsed.img_min.is_some() || parsed.img_max.is_some() {
         return Err(Error::InvalidArgument("--image-min-tokens / --image-max-tokens need --mmproj".into()));
     } else {
         None
     };
     let mut pending = Vec::new();
-    let marker = match store.as_ref().and_then(|s| s.config()) {
+    let mut pending_audio = Vec::new();
+    let img_marker = match store.as_ref().and_then(|s| s.config()) {
         Some(c) if !parsed.images.is_empty() => c.kind.prompt_marker(),
         _ => String::new(),
     };
-    let with_images = marker.repeat(parsed.images.len()) + &parsed.prompt;
-    let prompt: &str = &with_images;
+    let aud_marker = match store.as_ref().and_then(|s| s.audio_prompt_marker()) {
+        Some(m) if !parsed.audio.is_empty() => m.to_string(),
+        _ => String::new(),
+    };
+    let with_media = img_marker.repeat(parsed.images.len()) + &aud_marker.repeat(parsed.audio.len()) + &parsed.prompt;
+    let prompt: &str = &with_media;
 
     let is_raw = parsed.flags.iter().any(|a| a == "--raw");
     let add_special = parsed.flags.iter().any(|a| a == "--add-special");
@@ -188,6 +204,22 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         rustymetal::serve::media::splice(&mut ids, pad, &img_ids, &mut [])?;
         eprintln!("encoded {} image(s) in {:.2?}", parsed.images.len(), te.elapsed());
     }
+    if let Some(st) = store.as_ref().filter(|_| !parsed.audio.is_empty()) {
+        let te = Instant::now();
+        let mut aud_ids = Vec::new();
+        for f in &parsed.audio {
+            let bytes = std::fs::read(f).map_err(|e| Error::Io(format!("--audio {f}: {e}")))?;
+            let (mut p, t) = st.prepare_audio(&bytes)?;
+            st.ensure_audio(&mut p)?;
+            eprintln!("audio {f}: {} samples -> {} tokens", p.pcm.len(), t.len());
+            pending_audio.push(p);
+            aud_ids.push(t);
+        }
+        let (_, pad, _) = st.audio_marker_ids().ok_or_else(|| Error::InvalidArgument("--audio needs an audio --mmproj".into()))?;
+        rustymetal::serve::media::splice(&mut ids, pad, &aud_ids, &mut [])?;
+        eprintln!("encoded {} audio clip(s) in {:.2?}", parsed.audio.len(), te.elapsed());
+    }
+    let _keep_media = (&pending, &pending_audio);
     let stop = collect_stop_ids(&tok);
 
     let mut cache = rustymetal::offload::cli::reserve_and_check_generate_kv(

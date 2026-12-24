@@ -218,6 +218,8 @@ pub struct SharedScheduler {
     pub(crate) lora: super::lora_set::LoraBank,
     /// Image input (`--mmproj`): the model's media store, set once at load.
     vision: std::sync::OnceLock<VisionFront>,
+    /// Audio input (`--mmproj` with `clip.has_audio_encoder`): shared `MediaStore`, set once at load.
+    audio: std::sync::OnceLock<AudioFront>,
     /// Server-level resolved sampling defaults (`L2` CLI/config, `L3` HF `generation_config.json`, `L4` arch table).
     sampling: std::sync::OnceLock<super::sampling::ResolvedSamplingConfig>,
     /// Causal zero-KV embeddings-only mode (`--embeddings`).
@@ -237,6 +239,14 @@ pub struct SharedScheduler {
 /// What request threads need for image input: the store (decode, hash, token grid, handles),
 /// the placeholder text each image part becomes, and that text's token id.
 pub struct VisionFront {
+    pub store: Arc<crate::vision::media::MediaStore>,
+    pub marker: String,
+    pub pad_id: u32,
+}
+
+/// What request threads need for audio input: the shared `MediaStore` (WAV header plan/decode,
+/// `AUDIO_BIT` handles), the audio placeholder text, and its pad token id.
+pub struct AudioFront {
     pub store: Arc<crate::vision::media::MediaStore>,
     pub marker: String,
     pub pad_id: u32,
@@ -285,6 +295,7 @@ impl SharedScheduler {
             rewind_options: std::sync::OnceLock::new(),
             lora: super::lora_set::LoraBank::default(),
             vision: std::sync::OnceLock::new(),
+            audio: std::sync::OnceLock::new(),
             sampling: std::sync::OnceLock::new(),
             embeddings_only: AtomicBool::new(false),
             max_pos: std::sync::OnceLock::new(),
@@ -366,6 +377,16 @@ impl SharedScheduler {
     /// The image input front, when a vision projector is loaded.
     pub fn vision(&self) -> Option<&VisionFront> {
         self.vision.get()
+    }
+
+    /// Enable audio input (first call wins).
+    pub fn set_audio(&self, a: AudioFront) {
+        let _ = self.audio.set(a);
+    }
+
+    /// The audio input front, when an audio projector is loaded.
+    pub fn audio(&self) -> Option<&AudioFront> {
+        self.audio.get()
     }
 
     /// Install the persistence options (first call wins).

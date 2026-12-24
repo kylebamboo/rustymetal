@@ -92,6 +92,54 @@ pub fn synth_fixture_image(idx: usize, frame: usize, w: u32, h: u32) -> RgbImage
     RgbImage { width: w, height: h, pixels }
 }
 
+/// Pure Apache-2.0 deterministic 16 kHz mono PCM generator matching `aud-0..aud-7` descriptions
+/// (zero libm: uses `reference::rope::{sin_cos_f64, PI}`).
+pub fn synth_fixture_audio(idx: usize, duration_secs: usize) -> Vec<f32> {
+    let sr = 16_000usize;
+    let n = duration_secs.saturating_mul(sr).clamp(160, rustymetal::audio::MAX_SAMPLES);
+    let two_pi = 2.0 * reference::rope::PI;
+    let mut pcm = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = (i as f64) / (sr as f64);
+        let v = match idx % 8 {
+            0 => 0.5 * reference::rope::sin_cos_f64(two_pi * 440.0 * t).0,
+            1 => {
+                let s1 = reference::rope::sin_cos_f64(two_pi * 880.0 * t).0;
+                let s2 = reference::rope::sin_cos_f64(two_pi * 1320.0 * t).0;
+                0.35 * (s1 + 0.7 * s2)
+            }
+            2 => {
+                let dur = (n as f64) / (sr as f64);
+                let phase = two_pi * (200.0 * t + 0.5 * (1800.0 / dur) * t * t);
+                0.45 * reference::rope::sin_cos_f64(phase).0
+            }
+            3 => if i.is_multiple_of(1600) { 0.9 } else { 0.0 },
+            4 => {
+                let s1 = reference::rope::sin_cos_f64(two_pi * 300.0 * t).0;
+                let s3 = reference::rope::sin_cos_f64(two_pi * 900.0 * t).0 / 3.0;
+                let s5 = reference::rope::sin_cos_f64(two_pi * 1500.0 * t).0 / 5.0;
+                0.5 * (s1 + s3 + s5)
+            }
+            5 => {
+                if (i / 4000).is_multiple_of(2) {
+                    let a = reference::rope::sin_cos_f64(two_pi * 697.0 * t).0;
+                    let b = reference::rope::sin_cos_f64(two_pi * 1209.0 * t).0;
+                    0.35 * (a + b)
+                } else { 0.0 }
+            }
+            6 => {
+                let env = 0.5 + 0.5 * reference::rope::sin_cos_f64(two_pi * 5.0 * t).0;
+                0.5 * env * reference::rope::sin_cos_f64(two_pi * 1000.0 * t).0
+            }
+            _ => {
+                if i < 4000 { 0.01 * reference::rope::sin_cos_f64(two_pi * 600.0 * t).0 } else { 0.0 }
+            }
+        };
+        pcm.push(reference::fp::flush(v as f32));
+    }
+    pcm
+}
+
 /// Deterministic RGB8 video frame generator matching `vid-0..vid-3` descriptions.
 pub fn synth_video_frame(idx: usize, frame: usize, w: u32, h: u32) -> RgbImage {
     let mut pixels = Vec::with_capacity((w * h * 3) as usize);

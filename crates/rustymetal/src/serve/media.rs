@@ -213,13 +213,17 @@ fn flatten_message(m: &Json, marker: &str) -> Json {
     )
 }
 
-/// Give request threads image input when `model` has a vision projector (`--mmproj`).
+/// Give request threads image and/or audio input when `model` has multimodal projector(s) (`--mmproj`).
 pub(crate) fn attach_front(sched: &super::engine::SharedScheduler, model: &crate::nn::LlamaModel, tok: &crate::tokenizer::Tokenizer) -> Result<()> {
     let Some(store) = &model.media else { return Ok(()) };
-    let cfg = store.config().ok_or_else(|| Error::Internal("media store without a projector".into()))?;
-    let (_, pad, _) = cfg.kind.marker_parts();
-    let pad_id = tok.token_to_id(pad).ok_or_else(|| Error::Format(format!("the tokenizer has no {pad} token")))?;
-    sched.set_vision(super::engine::VisionFront { store: store.clone(), marker: cfg.kind.prompt_marker(), pad_id });
+    if let Some(cfg) = store.config() {
+        let (_, pad, _) = cfg.kind.marker_parts();
+        let pad_id = tok.token_to_id(pad).ok_or_else(|| Error::Format(format!("the tokenizer has no {pad} token")))?;
+        sched.set_vision(super::engine::VisionFront { store: store.clone(), marker: cfg.kind.prompt_marker(), pad_id });
+    }
+    if let (Some(marker), Some((_, pad_id, _))) = (store.audio_prompt_marker(), store.audio_marker_ids()) {
+        sched.set_audio(super::engine::AudioFront { store: store.clone(), marker: marker.to_string(), pad_id });
+    }
     Ok(())
 }
 

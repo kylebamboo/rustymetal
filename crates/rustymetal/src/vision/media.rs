@@ -16,50 +16,68 @@ use super::{ImageEmbedding, VisionConfig, VisionModel};
 use crate::image::RgbImage;
 use crate::{Array, Error, Result};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const MEDIA_BIT: u32 = 1 << 31;
 const START_BIT: u32 = 1 << 30;
+/// Bit carving audio media token IDs and handles (`536M` distinct handles per modality, 0 collision).
+pub const AUDIO_BIT: u32 = 1 << 29;
+const HANDLE_MASK: u32 = AUDIO_BIT - 1;
 /// The error text when images arrive and no projector is loaded (the reference server's wording).
 pub const NO_PROJECTOR: &str = "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj";
+/// The error text when audio arrives and no audio projector is loaded.
+pub const NO_AUDIO_PROJECTOR: &str = "audio input is not supported - hint: if this is unexpected, you may need to provide an audio --mmproj";
 /// Most tokens one image may occupy.
 pub const MAX_MEDIA_TOKENS: usize = 1 << 13;
-const MAX_HANDLES: u32 = 1 << 30;
-/// Most image contents (SHA-256 keys) whose handle the store remembers. Beyond it the least
+/// Most tokens one audio clip may occupy (`<= 30 s` at 16 kHz).
+pub const MAX_AUDIO_TOKENS: usize = 1500;
+const MAX_HANDLES: u32 = AUDIO_BIT;
+/// Most image/audio contents (SHA-256 keys) whose handle the store remembers. Beyond it the least
 /// recently used keys without a held entry are forgotten (about 100 bytes each, so a few hundred
-/// KiB at most); an image seen again after that gets a fresh handle, so only its KV reuse is lost.
+/// KiB at most); a media item seen again after that gets a fresh handle, so only its KV reuse is lost.
 pub const MAX_REMEMBERED_IMAGES: usize = 4096;
 
-/// Whether `id` is a media token id.
+/// Whether `id` is a media token id (vision or audio).
 pub fn is_media(id: u32) -> bool {
     id & MEDIA_BIT != 0
 }
 
-/// The handle of an image's start id, `None` for any other id.
+/// Whether `id` is an audio media token id (`MEDIA_BIT | AUDIO_BIT`).
+pub fn is_audio(id: u32) -> bool {
+    id & (MEDIA_BIT | AUDIO_BIT) == MEDIA_BIT | AUDIO_BIT
+}
+
+/// Whether a reserved handle belongs to audio (`AUDIO_BIT` set).
+pub fn is_audio_handle(handle: u32) -> bool {
+    handle & AUDIO_BIT != 0
+}
+
+/// The handle of a media item's start id (preserves [`AUDIO_BIT`] for audio), `None` for any other id.
 pub fn start_handle(id: u32) -> Option<u32> {
     (id & (MEDIA_BIT | START_BIT) == MEDIA_BIT | START_BIT).then_some(id & (START_BIT - 1))
 }
 
-/// The index `k >= 1` of an image's continuation id, `None` for any other id.
+/// The index `k >= 1` of a media item's continuation id, `None` for any other id.
 pub fn cont_index(id: u32) -> Option<usize> {
-    (id & (MEDIA_BIT | START_BIT) == MEDIA_BIT).then_some((id & (START_BIT - 1)) as usize)
+    (id & (MEDIA_BIT | START_BIT) == MEDIA_BIT).then_some((id & HANDLE_MASK) as usize)
 }
 
-/// The start id of image `handle`.
+/// The start id of media `handle`.
 pub fn start_id(handle: u32) -> u32 {
     MEDIA_BIT | START_BIT | handle
 }
 
-/// `(start, end, handle)` of each image in `toks`: a start id followed by the continuation ids
-/// `1, 2, ..` (an image need not be complete here; callers check `end - start` against its size).
-/// A continuation id without its start id in `toks` is an error: an image was split.
+/// `(start, end, handle)` of each image/audio run in `toks`: a start id followed by the continuation ids
+/// `1, 2, ..` of the same modality (an item need not be complete here; callers check `end - start` against its size).
+/// A continuation id without its start id in `toks` is an error: a media item was split.
 pub fn image_runs(toks: &[u32]) -> Result<Vec<(usize, usize, u32)>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
         if let Some(h) = start_handle(toks[i]) {
+            let aud = is_audio_handle(h);
             let mut end = i + 1;
-            while end < toks.len() && cont_index(toks[end]) == Some(end - i) {
+            while end < toks.len() && cont_index(toks[end]) == Some(end - i) && is_audio(toks[end]) == aud {
                 end += 1;
             }
             out.push((i, end, h));
@@ -123,9 +141,10 @@ pub fn draft_placeholder(target: &crate::nn::LlamaModel, draft: Option<&crate::n
     draft.filter(|d| (ph as usize) < d.config.vocab_size).map(|_| ph)
 }
 
-/// The `n` media ids of image `handle`.
+/// The `n` media ids of vision or audio `handle`.
 pub fn token_ids(handle: u32, n: usize) -> Vec<u32> {
-    std::iter::once(start_id(handle)).chain((1..n as u32).map(|k| MEDIA_BIT | k)).collect()
+    let cont_flags = if is_audio_handle(handle) { MEDIA_BIT | AUDIO_BIT } else { MEDIA_BIT };
+    std::iter::once(start_id(handle)).chain((1..n as u32).map(|k| cont_flags | k)).collect()
 }
 
 /// One registered image: its projector rows and token grid.
@@ -155,7 +174,7 @@ impl Inner {
         if self.by_hash.len() <= MAX_REMEMBERED_IMAGES {
             return;
         }
-        let mut idle: Vec<(u64, [u8; 32])> =
+        let mut idle: Vec<(u64, (bool, [u8; 32]))> =
             self.by_hash.iter().filter(|(_, (h, _))| !self.entries.contains_key(h)).map(|(k, (_, t))| (*t, *k)).collect();
         idle.sort_unstable_by_key(|(t, _)| *t);
         let excess = self.by_hash.len() - MAX_REMEMBERED_IMAGES * 3 / 4;
@@ -166,12 +185,41 @@ impl Inner {
 }
 
 struct Inner {
-    /// content hash -> (handle, last use on `clock`)
-    by_hash: HashMap<[u8; 32], (u32, u64)>,
+    /// (is_audio, content hash) -> (handle, last use on `clock`)
+    by_hash: HashMap<(bool, [u8; 32]), (u32, u64)>,
     entries: HashMap<u32, (Arc<MediaEntry>, u64)>,
-    next: u32,
+    next_vision: u32,
+    next_audio: u32,
     clock: u64,
     bytes: usize,
+}
+
+/// Object-safe audio encoder backend attached to [`MediaStore`] (implemented by `crate::audio`).
+pub trait AudioBackend: Send + Sync {
+    fn plan_wav(&self, bytes: &[u8]) -> Result<usize>;
+    fn decode_wav(&self, bytes: &[u8]) -> Result<Vec<f32>>;
+    fn encode_pcm(&self, pcm: &[f32]) -> Result<Array>;
+    fn projection_dim(&self) -> usize;
+    fn n_layer(&self) -> usize;
+    fn prompt_marker(&self) -> String;
+    fn pad_str(&self) -> &'static str;
+}
+
+struct AudioSlot {
+    encoder: Mutex<Box<dyn AudioBackend>>,
+    markers: (Option<u32>, u32, Option<u32>),
+    prompt_marker: String,
+    pad_str: &'static str,
+    n_layer: usize,
+}
+
+/// An audio clip of a request, decoded to 16 kHz mono PCM and given its `AUDIO_BIT` handle.
+pub struct PendingAudio {
+    pub key: [u8; 32],
+    pub handle: u32,
+    pub pcm: Vec<f32>,
+    pub n_tokens: usize,
+    pub entry: Option<Arc<MediaEntry>>,
 }
 
 /// An image of a request, decoded and given its handle and token ids, whose projector rows may
@@ -197,13 +245,14 @@ pub struct MediaStore {
     budget: usize,
     encoder: Option<Mutex<VisionModel>>,
     config: Option<VisionConfig>,
+    audio: OnceLock<AudioSlot>,
 }
 
 impl MediaStore {
     /// `placeholder`: the vocabulary id an image position stands for (e.g. `<|image_pad|>`);
-    /// `budget_bytes`: projector rows kept for reuse.
+    /// `budget_bytes`: projector rows kept for reuse (shared across vision and audio).
     pub fn new(placeholder: u32, budget_bytes: usize) -> MediaStore {
-        let inner = Inner { by_hash: HashMap::new(), entries: HashMap::new(), next: 0, clock: 0, bytes: 0 };
+        let inner = Inner { by_hash: HashMap::new(), entries: HashMap::new(), next_vision: 0, next_audio: 0, clock: 0, bytes: 0 };
         MediaStore {
             inner: Mutex::new(inner),
             placeholder,
@@ -212,6 +261,44 @@ impl MediaStore {
             budget: budget_bytes,
             encoder: None,
             config: None,
+            audio: OnceLock::new(),
+        }
+    }
+
+    /// A store created for an audio-only projector (shares the same `budget_bytes` LRU).
+    pub fn with_audio(budget_bytes: usize, backend: Box<dyn AudioBackend>, markers: (Option<u32>, u32, Option<u32>)) -> MediaStore {
+        let store = MediaStore::new(markers.1, budget_bytes);
+        let _ = store.attach_audio(backend, markers);
+        store
+    }
+
+    /// Attach an audio encoder backend onto this store (sharing the `256 MiB` LRU with vision).
+    pub fn attach_audio(&self, backend: Box<dyn AudioBackend>, markers: (Option<u32>, u32, Option<u32>)) -> Result<()> {
+        let slot = AudioSlot {
+            prompt_marker: backend.prompt_marker(),
+            pad_str: backend.pad_str(),
+            n_layer: backend.n_layer(),
+            encoder: Mutex::new(backend),
+            markers,
+        };
+        self.audio
+            .set(slot)
+            .map_err(|_| Error::InvalidArgument("--mmproj: duplicate audio projector attached to MediaStore".into()))
+    }
+
+    pub fn has_vision(&self) -> bool { self.encoder.is_some() }
+    pub fn has_audio(&self) -> bool { self.audio.get().is_some() }
+    pub fn audio_marker_ids(&self) -> Option<(Option<u32>, u32, Option<u32>)> { self.audio.get().map(|a| a.markers) }
+    pub fn audio_prompt_marker(&self) -> Option<&str> { self.audio.get().map(|a| a.prompt_marker.as_str()) }
+    pub fn audio_pad_str(&self) -> Option<&'static str> { self.audio.get().map(|a| a.pad_str) }
+    pub fn audio_layers(&self) -> Option<usize> { self.audio.get().map(|a| a.n_layer) }
+
+    /// Placeholder vocabulary ID corresponding to media token `tok` (audio vs vision).
+    pub fn placeholder_for(&self, tok: u32) -> u32 {
+        if is_audio(tok) {
+            self.audio.get().map_or(self.placeholder, |a| a.markers.1)
+        } else {
+            self.placeholder
         }
     }
 
@@ -253,34 +340,94 @@ impl MediaStore {
         vm.encode(img)
     }
 
-    /// The handle of content `key` (assigned on first sight, never reused).
+    /// The handle of vision content `key` (assigned on first sight, never reused).
     pub fn reserve(&self, key: [u8; 32]) -> Result<u32> {
+        self.reserve_kind(false, key)
+    }
+
+    /// The `AUDIO_BIT`-tagged handle of audio content `key` (never collides with vision handles).
+    pub fn reserve_audio(&self, key: [u8; 32]) -> Result<u32> {
+        self.reserve_kind(true, key)
+    }
+
+    fn reserve_kind(&self, is_audio: bool, key: [u8; 32]) -> Result<u32> {
         let mut g = self.lock()?;
         g.clock += 1;
         let now = g.clock;
-        if let Some((h, t)) = g.by_hash.get_mut(&key) {
+        if let Some((h, t)) = g.by_hash.get_mut(&(is_audio, key)) {
             *t = now;
             return Ok(*h);
         }
-        if g.next >= MAX_HANDLES {
-            return Err(Error::Unsupported(format!("more than {MAX_HANDLES} distinct images in one server run")));
+        let next = if is_audio { &mut g.next_audio } else { &mut g.next_vision };
+        if *next >= MAX_HANDLES {
+            let kind = if is_audio { "audio clips" } else { "images" };
+            return Err(Error::Unsupported(format!("more than {MAX_HANDLES} distinct {kind} in one server run")));
         }
-        let h = g.next;
-        g.next += 1;
-        g.by_hash.insert(key, (h, now));
+        let raw = *next;
+        *next += 1;
+        let h = if is_audio { AUDIO_BIT | raw } else { raw };
+        g.by_hash.insert((is_audio, key), (h, now));
         g.forget_oldest_keys();
         Ok(h)
     }
 
     /// Record that `key` has `handle` if it has none (its key was forgotten while a request still
-    /// held the handle). Handles are never reused, so this cannot clash with another image.
-    fn rebind(&self, key: [u8; 32], handle: u32) -> Result<()> {
+    /// held the handle). Handles are never reused, so this cannot clash with another media item.
+    fn rebind(&self, is_audio: bool, key: [u8; 32], handle: u32) -> Result<()> {
         let mut g = self.lock()?;
         g.clock += 1;
         let now = g.clock;
-        g.by_hash.entry(key).or_insert((handle, now));
+        g.by_hash.entry((is_audio, key)).or_insert((handle, now));
         g.forget_oldest_keys();
         Ok(())
+    }
+
+    /// Header-only token count of a WAV clip (0 PCM allocation).
+    pub fn plan_audio(&self, bytes: &[u8]) -> Result<usize> {
+        let slot = self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
+        let enc = slot.encoder.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
+        enc.plan_wav(bytes)
+    }
+
+    /// Decode a WAV clip, hash it and reserve its `AUDIO_BIT` handle + token IDs (safe on request threads).
+    pub fn prepare_audio(&self, bytes: &[u8]) -> Result<(PendingAudio, Vec<u32>)> {
+        let slot = self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
+        let (n_tokens, pcm) = {
+            let enc = slot.encoder.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
+            let n = enc.plan_wav(bytes)?;
+            let pcm = enc.decode_wav(bytes)?;
+            (n, pcm)
+        };
+        let key = crate::sha256::sha256(bytes);
+        let handle = self.reserve_audio(key)?;
+        let ids = token_ids(handle, n_tokens);
+        Ok((PendingAudio { key, handle, pcm, n_tokens, entry: None }, ids))
+    }
+
+    /// Encode `p`'s PCM through the attached audio encoder (reusing the shared `256 MiB` LRU) and pin it to `p`.
+    pub fn ensure_audio(&self, p: &mut PendingAudio) -> Result<()> {
+        if p.entry.is_some() {
+            return Ok(());
+        }
+        let slot = self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
+        let e = self.get_or_encode_kind(true, p.key, Some(p.handle), MAX_AUDIO_TOKENS, || {
+            let enc = slot.encoder.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
+            let embeds = enc.encode_pcm(&p.pcm)?;
+            let n = embeds.shape().first().copied().unwrap_or(0);
+            Ok(ImageEmbedding { embeds, nx: n, ny: 1 })
+        })?;
+        if e.handle != p.handle || e.n_tokens() != p.n_tokens {
+            return Err(Error::Internal("audio handle or token count changed between prepare and encode".into()));
+        }
+        p.entry = Some(e);
+        Ok(())
+    }
+
+    /// Encode 16 kHz mono PCM directly through the attached audio encoder without touching the LRU cache.
+    pub fn encode_audio_pcm(&self, pcm: &[f32]) -> Result<Array> {
+        let slot = self.audio.get().ok_or_else(|| Error::Unsupported(NO_AUDIO_PROJECTOR.into()))?;
+        let enc = slot.encoder.lock().map_err(|_| Error::Internal("audio encoder lock poisoned".into()))?;
+        enc.encode_pcm(pcm)
     }
 
     /// The token count of an image file from its header alone (no pixels decoded).
@@ -352,21 +499,23 @@ impl MediaStore {
     /// `prepare`): the rows are held under that handle even if the key was forgotten meanwhile and
     /// another request reserved a new one, so the request's media ids stay valid.
     fn get_or_encode_as(&self, key: [u8; 32], handle: Option<u32>, encode: impl FnOnce() -> Result<ImageEmbedding>) -> Result<Arc<MediaEntry>> {
+        self.get_or_encode_kind(false, key, handle, MAX_MEDIA_TOKENS, encode)
+    }
+
+    fn get_or_encode_kind(&self, is_audio: bool, key: [u8; 32], handle: Option<u32>, max_toks: usize, encode: impl FnOnce() -> Result<ImageEmbedding>) -> Result<Arc<MediaEntry>> {
         {
             let mut g = self.lock()?;
             g.clock += 1;
             let now = g.clock;
-            let known = handle.or_else(|| g.by_hash.get(&key).map(|&(h, _)| h));
+            let known = handle.or_else(|| g.by_hash.get(&(is_audio, key)).map(|&(h, _)| h));
             if let Some(h) = known
                 && let Some((e, t)) = g.entries.get_mut(&h)
             {
                 *t = now;
                 return Ok(e.clone());
             }
-            // The request's handle `h1` has no entry, but its key was forgotten and re-reserved
-            // as `h2`, which has one: share h2's rows under `h1` instead of encoding the image again.
             if let Some(h1) = handle
-                && let Some(&(h2, _)) = g.by_hash.get(&key)
+                && let Some(&(h2, _)) = g.by_hash.get(&(is_audio, key))
                 && h2 != h1
                 && let Some((e2, _)) = g.entries.get(&h2)
             {
@@ -375,16 +524,17 @@ impl MediaStore {
             }
         }
         let emb = encode()?;
-        if emb.n_tokens() == 0 || emb.n_tokens() > MAX_MEDIA_TOKENS {
-            return Err(Error::InvalidArgument(format!("an image of {} tokens (at most {MAX_MEDIA_TOKENS})", emb.n_tokens())));
+        if emb.n_tokens() == 0 || emb.n_tokens() > max_toks {
+            let kind = if is_audio { "audio clip" } else { "image" };
+            return Err(Error::InvalidArgument(format!("a {kind} of {} tokens (at most {max_toks})", emb.n_tokens())));
         }
         crate::eval(&[&emb.embeds])?;
         let handle = match handle {
             Some(h) => {
-                self.rebind(key, h)?;
+                self.rebind(is_audio, key, h)?;
                 h
             }
-            None => self.reserve(key)?,
+            None => self.reserve_kind(is_audio, key)?,
         };
         let mut g = self.lock()?;
         if let Some((e, _)) = g.entries.get(&handle) {

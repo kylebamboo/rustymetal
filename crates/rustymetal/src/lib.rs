@@ -16,6 +16,7 @@
 pub mod abliterate;
 pub mod alloc;
 mod array;
+pub mod audio;
 pub mod bert;
 mod checkpoint;
 pub mod deepseek2;

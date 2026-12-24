@@ -194,78 +194,97 @@ pub fn validate_placeholder_count(
 
 /// Expanded multimodal token sequence plus `(start, end)` delimiter indices for each media span.
 pub type ExpandedPrompt = (Vec<u32>, Vec<(usize, usize)>);
+/// Expanded multimodal token sequence plus `(modality, start, end)` delimiter indices for each span.
+pub type ExpandedMediaPrompt = (Vec<u32>, Vec<(Modality, usize, usize)>);
+
+/// Expand single vision and/or audio placeholder tokens in `raw_tokens` into `planned` interior
+/// placeholder runs (`(modality, n)`), validating placeholder counts, delimiter framing, distinct
+/// delimiter IDs, and post-splice `expanded_len <= max_seq` BEFORE any pixel/PCM decode.
+pub fn expand_media_placeholders(
+    raw_tokens: &[u32],
+    vis_markers: Option<(Option<u32>, u32, Option<u32>)>,
+    aud_markers: Option<(Option<u32>, u32, Option<u32>)>,
+    planned: &[(Modality, usize)],
+    max_seq: usize,
+) -> Result<ExpandedMediaPrompt> {
+    let want_vis = planned.iter().filter(|(m, _)| *m == Modality::Vision).count();
+    let want_aud = planned.iter().filter(|(m, _)| *m == Modality::Audio).count();
+    if let Some((_, vpad, _)) = vis_markers {
+        validate_placeholder_count(raw_tokens, vpad, want_vis, Modality::Vision)?;
+    } else if want_vis > 0 {
+        return Err(Error::Unsupported("multimodal embedding splicing requires vision delimiter tokens".into()));
+    }
+    if let Some((_, apad, _)) = aud_markers {
+        validate_placeholder_count(raw_tokens, apad, want_aud, Modality::Audio)?;
+    } else if want_aud > 0 {
+        return Err(Error::Unsupported("multimodal embedding splicing requires audio delimiter tokens".into()));
+    }
+    if planned.is_empty() {
+        if raw_tokens.len() > max_seq {
+            return Err(Error::InvalidArgument(format!("multimodal sequence length {} exceeds max_position_embeddings {max_seq}", raw_tokens.len())));
+        }
+        return Ok((raw_tokens.to_vec(), Vec::new()));
+    }
+    let vis_d = if want_vis > 0 {
+        let Some((Some(b), p, Some(e))) = vis_markers else {
+            return Err(Error::Unsupported("multimodal embedding splicing requires opening and closing vision delimiter tokens".into()));
+        };
+        Some((b, p, e))
+    } else { None };
+    let aud_d = if want_aud > 0 {
+        let Some((Some(b), p, Some(e))) = aud_markers else {
+            return Err(Error::Unsupported("multimodal embedding splicing requires opening and closing audio delimiter tokens".into()));
+        };
+        Some((b, p, e))
+    } else { None };
+    DelimiterIds {
+        vis_start: vis_d.map(|x| x.0), vis_end: vis_d.map(|x| x.2),
+        aud_start: aud_d.map(|x| x.0), aud_end: aud_d.map(|x| x.2),
+    }.validate_distinct()?;
+    let mut media_total = 0usize;
+    for &(m, n) in planned {
+        if n == 0 { return Err(Error::InvalidArgument(format!("{} input produced 0 media tokens", m.as_str()))); }
+        media_total = media_total.checked_add(n).ok_or_else(|| Error::InvalidArgument("multimodal token count overflow".into()))?;
+    }
+    let expanded_len = raw_tokens.len().saturating_sub(planned.len()).checked_add(media_total)
+        .ok_or_else(|| Error::InvalidArgument("multimodal token count overflow".into()))?;
+    if expanded_len > max_seq {
+        return Err(Error::InvalidArgument(format!("multimodal sequence length {expanded_len} exceeds max_position_embeddings {max_seq}")));
+    }
+    let (mut out, mut spans, mut idx) = (Vec::with_capacity(expanded_len), Vec::with_capacity(planned.len()), 0usize);
+    for (i, &tok) in raw_tokens.iter().enumerate() {
+        let matched = vis_d.filter(|d| tok == d.1).map(|d| (Modality::Vision, d))
+            .or_else(|| aud_d.filter(|d| tok == d.1).map(|d| (Modality::Audio, d)));
+        if let Some((m, (beg_id, pad_id, end_id))) = matched {
+            if i == 0 || raw_tokens[i - 1] != beg_id || i + 1 >= raw_tokens.len() || raw_tokens[i + 1] != end_id {
+                return Err(Error::InvalidArgument(format!("embed: {} placeholder token must be framed by opening and closing {} delimiters", m.as_str(), m.as_str())));
+            }
+            let (pm, n) = planned.get(idx).copied().ok_or_else(|| Error::InvalidArgument("embed: media placeholder order mismatch".into()))?;
+            if pm != m { return Err(Error::InvalidArgument("embed: media placeholder modality order mismatch".into())); }
+            idx += 1;
+            let start = out.len() - 1;
+            out.extend(std::iter::repeat_n(pad_id, n));
+            spans.push((m, start, out.len()));
+        } else {
+            out.push(tok);
+        }
+    }
+    Ok((out, spans))
+}
 
 /// Expand each single vision placeholder token in `raw_tokens` (`beg_id`, `pad_id`, `end_id`)
 /// into `n` interior placeholder tokens (`planned_counts[i]`), validating placeholder count,
 /// opening/closing delimiter framing, and post-splice `expanded_len <= max_seq` BEFORE any
 /// pixel decode or embedding allocation.
-///
-/// Returns `(expanded_tokens, spans)` where each `(start, end)` indexes the retained opening
-/// (`beg_id`) and closing (`end_id`) delimiters with `end - start - 1 == planned_counts[i]`.
 pub fn expand_vision_placeholders(
     raw_tokens: &[u32],
     markers: (Option<u32>, u32, Option<u32>),
     planned_counts: &[usize],
     max_seq: usize,
 ) -> Result<ExpandedPrompt> {
-    let (beg_opt, pad_id, end_opt) = markers;
-    validate_placeholder_count(raw_tokens, pad_id, planned_counts.len(), Modality::Vision)?;
-    if planned_counts.is_empty() {
-        if raw_tokens.len() > max_seq {
-            return Err(Error::InvalidArgument(format!(
-                "multimodal sequence length {} exceeds max_position_embeddings {max_seq}",
-                raw_tokens.len()
-            )));
-        }
-        return Ok((raw_tokens.to_vec(), Vec::new()));
-    }
-    let (Some(beg_id), Some(end_id)) = (beg_opt, end_opt) else {
-        return Err(Error::Unsupported(
-            "multimodal embedding splicing requires opening and closing vision delimiter tokens".into(),
-        ));
-    };
-    DelimiterIds { vis_start: Some(beg_id), vis_end: Some(end_id), aud_start: None, aud_end: None }
-        .validate_distinct()?;
-    let mut media_total: usize = 0;
-    for &n in planned_counts {
-        if n == 0 {
-            return Err(Error::InvalidArgument("vision input produced 0 media tokens".into()));
-        }
-        media_total = media_total
-            .checked_add(n)
-            .ok_or_else(|| Error::InvalidArgument("multimodal token count overflow".into()))?;
-    }
-    let expanded_len = raw_tokens
-        .len()
-        .saturating_sub(planned_counts.len())
-        .checked_add(media_total)
-        .ok_or_else(|| Error::InvalidArgument("multimodal token count overflow".into()))?;
-    if expanded_len > max_seq {
-        return Err(Error::InvalidArgument(format!(
-            "multimodal sequence length {expanded_len} exceeds max_position_embeddings {max_seq}"
-        )));
-    }
-    let mut out = Vec::with_capacity(expanded_len);
-    let mut spans = Vec::with_capacity(planned_counts.len());
-    let mut media_idx = 0usize;
-    for (i, &tok) in raw_tokens.iter().enumerate() {
-        if tok == pad_id {
-            if i == 0 || raw_tokens[i - 1] != beg_id || i + 1 >= raw_tokens.len() || raw_tokens[i + 1] != end_id {
-                return Err(Error::InvalidArgument(
-                    "embed: vision placeholder token must be framed by opening and closing vision delimiters".into(),
-                ));
-            }
-            let n = planned_counts[media_idx];
-            media_idx += 1;
-            let start = out.len() - 1;
-            out.extend(std::iter::repeat_n(pad_id, n));
-            let end = out.len();
-            spans.push((start, end));
-        } else {
-            out.push(tok);
-        }
-    }
-    Ok((out, spans))
+    let planned: Vec<(Modality, usize)> = planned_counts.iter().map(|&n| (Modality::Vision, n)).collect();
+    let (toks, spans) = expand_media_placeholders(raw_tokens, Some(markers), None, &planned, max_seq)?;
+    Ok((toks, spans.into_iter().map(|(_, s, e)| (s, e)).collect()))
 }
 
 /// Concatenate per-frame projector outputs `[n_i, D]` along axis 0 into one span tensor

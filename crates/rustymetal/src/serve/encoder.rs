@@ -9,8 +9,8 @@
 
 use super::chat::json_quote;
 use super::embed::EmbedEncodingFormat;
-use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs_with_check, parse_encoding_format};
-use super::engine::VisionFront;
+use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs_media_with_check, parse_encoding_format};
+use super::engine::{AudioFront, VisionFront};
 use super::http::{DEFAULT_REQUEST_READ_TIMEOUT, HttpRequest, write_error, write_json};
 use super::ingress::{self, IngressHandler, IngressSizing, IngressSpec, Lane};
 use super::{ServeConfig, check_auth, parse_json_body};
@@ -161,12 +161,19 @@ pub fn serve_encoder_with_limits_and_vision(
         return Err(Error::InvalidArgument("encoder server limits must be >= 1".into()));
     }
     let vision = match &vision_store {
-        Some(store) => {
+        Some(store) if store.config().is_some() => {
             let cfg = store.config().ok_or_else(|| Error::Internal("media store without a projector".into()))?;
             let (_, pad, _) = cfg.kind.marker_parts();
             let pad_id = tok.token_to_id(pad).ok_or_else(|| Error::Format(format!("the tokenizer has no {pad} token")))?;
             Some(VisionFront { store: store.clone(), marker: cfg.kind.prompt_marker(), pad_id })
         }
+        _ => None,
+    };
+    let audio = match &vision_store {
+        Some(store) => match (store.audio_prompt_marker(), store.audio_marker_ids()) {
+            (Some(marker), Some((_, pad_id, _))) => Some(AudioFront { store: store.clone(), marker: marker.to_string(), pad_id }),
+            _ => None,
+        },
         None => None,
     };
     let addr = listener.local_addr().map_err(|e| Error::Io(format!("local_addr: {e}")))?;
@@ -181,6 +188,7 @@ pub fn serve_encoder_with_limits_and_vision(
         always_unfused: model.attention_always_unfused(),
         default_pooling: cfg.default_pooling,
         vision,
+        audio,
     };
     let read_timeout = cfg.request_read_timeout.unwrap_or(DEFAULT_REQUEST_READ_TIMEOUT);
     let spec = IngressSpec {
@@ -283,6 +291,7 @@ struct ConnCtx {
     always_unfused: bool,
     default_pooling: Option<Pooling>,
     vision: Option<VisionFront>,
+    audio: Option<AudioFront>,
 }
 
 /// `F32` attention-score bytes one forward over `b` sequences padded to `t` materialises
@@ -476,12 +485,13 @@ fn handle_openai_embeddings(
     let bad = |m: String| (400u16, "invalid_request_error", m);
     let root = parse_json_body(req)?;
     let add_special = root.get("add_special").and_then(Json::as_bool).unwrap_or(true);
-    let inputs = parse_embed_inputs_with_check(
+    let inputs = parse_embed_inputs_media_with_check(
         root.get("input").or_else(|| root.get("content")),
         &ctx.tok,
         ctx.max_seq,
         add_special,
         ctx.vision.as_ref(),
+        ctx.audio.as_ref(),
         |lens| check_request_lengths(lens, ctx),
     )?;
     let encoding_format = parse_encoding_format(&root)?;
@@ -547,12 +557,13 @@ fn handle_ollama_embed(
     ctx: &ConnCtx,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
     let root = parse_json_body(req)?;
-    let inputs = parse_embed_inputs_with_check(
+    let inputs = parse_embed_inputs_media_with_check(
         root.get("input"),
         &ctx.tok,
         ctx.max_seq,
         true,
         ctx.vision.as_ref(),
+        ctx.audio.as_ref(),
         |lens| check_request_lengths(lens, ctx),
     )?;
     let (tx, rx) = mpsc::channel();

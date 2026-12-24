@@ -614,13 +614,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
                 rustymetal::preflight::estimate_weight_bytes_with(p, rustymetal::map_weight_files())?,
             );
         }
+        let exec = model.exec_mode;
         if let Some(vis) = classified.vision {
             let tm = Instant::now();
-            let exec = model.exec_mode;
             let store = rustymetal::vision::attach(&mut model, &tok, &vis.path, exec, (img_min, img_max))?;
-            if let Some(vc) = store.config() {
-                eprintln!("loaded vision projector {} ({:?}, {} layers) in {:.2?}", vis.path.display(), vc.kind, vc.n_layer, tm.elapsed());
-            }
+            if let Some(vc) = store.config() { eprintln!("loaded vision projector {} ({:?}, {} layers) in {:.2?}", vis.path.display(), vc.kind, vc.n_layer, tm.elapsed()); }
+        }
+        if let Some(aud) = classified.audio {
+            let tm = Instant::now();
+            let store = rustymetal::audio::attach(&mut model, &tok, &aud.path, exec)?;
+            if let Some(nl) = store.audio_layers() { eprintln!("loaded audio projector {} (qwen2.5o, {} layers) in {:.2?}", aud.path.display(), nl, tm.elapsed()); }
         }
     } else if img_min.is_some() || img_max.is_some() {
         return Err(Error::InvalidArgument("--image-min-tokens / --image-max-tokens need --mmproj".into()));

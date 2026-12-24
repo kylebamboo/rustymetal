@@ -3,26 +3,27 @@
 //! bidirectional encoder ([`super::encoder`]) servers.
 
 use super::embed::EmbedEncodingFormat;
-use super::engine::VisionFront;
+use super::engine::{AudioFront, VisionFront};
 use super::media::{MAX_IMAGES_PER_REQUEST, MAX_VIDEO_FRAMES, image_bytes_from_url};
-use crate::embed::{MediaSpan, concat_frame_embeds, expand_vision_placeholders};
+use crate::audio::{MAX_AUDIO_CLIPS_PER_REQUEST, audio_bytes_from_data_uri, audio_bytes_from_input_audio};
+use crate::embed::{MediaSpan, concat_frame_embeds, expand_media_placeholders};
 use crate::json::Json;
 use crate::mmproj::Modality;
 use crate::tokenizer::Tokenizer;
-use crate::vision::media::{MediaStore, NO_PROJECTOR, PendingImage};
+use crate::vision::media::{MediaStore, NO_AUDIO_PROJECTOR as MEDIA_NO_AUDIO, NO_PROJECTOR, PendingAudio, PendingImage};
 use crate::{Array, Error, Result};
 
 /// HTTP error tuple `(status, error_type, message)` and audio refusal string.
 pub type HttpErr = (u16, &'static str, String);
-pub const NO_AUDIO_PROJECTOR: &str =
-    "audio input is not supported - hint: if this is unexpected, you may need to provide an audio --mmproj";
+pub const NO_AUDIO_PROJECTOR: &str = MEDIA_NO_AUDIO;
 
-/// One prepared vision/video span inside an embedding request item.
+/// One prepared vision/video or audio span inside an embedding request item.
 pub struct PendingMediaSpan {
     pub modality: Modality,
     pub start: usize,
     pub end: usize,
     pub frames: Vec<PendingImage>,
+    pub audio: Option<PendingAudio>,
 }
 
 /// One parsed embedding request item ready to execute on the model owner thread.
@@ -71,10 +72,20 @@ pub fn image_bytes_from_data_uri(url: &str) -> Result<Vec<u8>> {
     image_bytes_from_url(trimmed)
 }
 
-enum RawPart { Text(String), Image(Vec<u8>), Video(Vec<Vec<u8>>) }
+enum RawPart { Text(String), Image(Vec<u8>), Video(Vec<Vec<u8>>), Audio(Vec<u8>) }
+enum MediaBlob { Vision(Vec<Vec<u8>>), Audio(Vec<u8>) }
 
 fn extract_url_field(v: &Json) -> Option<&str> {
     match v { Json::String(s) => Some(s.as_str()), Json::Object(_) => v.get("url").and_then(Json::as_str), _ => None }
+}
+
+fn parse_input_audio_value(v: &Json) -> std::result::Result<Vec<u8>, HttpErr> {
+    let obj = v.as_object().ok_or_else(|| bad("input_audio must be an object {\"data\": \"<base64>\", \"format\": \"wav\"}"))?;
+    let data = obj.iter().find(|(k, _)| k == "data").and_then(|(_, x)| x.as_str())
+        .ok_or_else(|| bad("input_audio requires string \"data\""))?;
+    let format = obj.iter().find(|(k, _)| k == "format").and_then(|(_, x)| x.as_str())
+        .ok_or_else(|| bad("input_audio requires string \"format\""))?;
+    audio_bytes_from_input_audio(data, format).map_err(|e| bad(e.to_string()))
 }
 
 fn parse_video_frames_array(arr: &[Json]) -> std::result::Result<Vec<Vec<u8>>, HttpErr> {
@@ -116,7 +127,15 @@ fn parse_typed_part(part: &Json, out: &mut Vec<RawPart>) -> std::result::Result<
                 .ok_or_else(|| bad("video_frames part requires array \"video_frames\""))?;
             out.push(RawPart::Video(parse_video_frames_array(arr)?));
         }
-        "input_audio" | "audio_url" => return Err(bad(NO_AUDIO_PROJECTOR)),
+        "input_audio" => {
+            let val = part.get("input_audio").unwrap_or(part);
+            out.push(RawPart::Audio(parse_input_audio_value(val)?));
+        }
+        "audio_url" => {
+            let url = part.get("audio_url").and_then(extract_url_field).or_else(|| part.get("url").and_then(Json::as_str))
+                .ok_or_else(|| bad("audio_url part requires \"audio_url\" string or {\"url\": ...}"))?;
+            out.push(RawPart::Audio(audio_bytes_from_data_uri(url).map_err(|e| bad(e.to_string()))?));
+        }
         other => return Err(bad(format!("unsupported embedding input part type {other:?}"))),
     }
     Ok(())
@@ -130,7 +149,6 @@ fn parse_typed_parts(items: &[Json]) -> std::result::Result<Vec<RawPart>, HttpEr
 
 fn parse_object_parts(obj: &Json) -> std::result::Result<Vec<RawPart>, HttpErr> {
     if obj.get("type").and_then(Json::as_str).is_some() { return parse_typed_parts(std::slice::from_ref(obj)); }
-    if obj.get("input_audio").is_some() || obj.get("audio_url").is_some() { return Err(bad(NO_AUDIO_PROJECTOR)); }
     if let Some(content) = obj.get("content") {
         if let Some(arr) = content.as_array() {
             if arr.is_empty() { return Err(bad("\"content\" array must not be empty")); }
@@ -153,8 +171,15 @@ fn parse_object_parts(obj: &Json) -> std::result::Result<Vec<RawPart>, HttpErr> 
         let arr = v.as_array().ok_or_else(|| bad("\"video_frames\" must be an array"))?;
         parts.push(RawPart::Video(parse_video_frames_array(arr)?));
     }
+    if let Some(v) = obj.get("input_audio").filter(|v| !v.is_null()) {
+        parts.push(RawPart::Audio(parse_input_audio_value(v)?));
+    }
+    if let Some(v) = obj.get("audio_url").filter(|v| !v.is_null()) {
+        let url = extract_url_field(v).ok_or_else(|| bad("\"audio_url\" must be a data: URI string or {\"url\": ...}"))?;
+        parts.push(RawPart::Audio(audio_bytes_from_data_uri(url).map_err(|e| bad(e.to_string()))?));
+    }
     if parts.is_empty() {
-        return Err(bad("embedding input object must contain \"text\", \"image_url\", \"input_image\", \"video_frames\", or \"content\""));
+        return Err(bad("embedding input object must contain \"text\", \"image_url\", \"input_image\", \"video_frames\", \"input_audio\", \"audio_url\", or \"content\""));
     }
     Ok(parts)
 }
@@ -170,14 +195,14 @@ fn parse_token_array(arr: &[Json], vocab: usize) -> std::result::Result<Vec<u32>
 }
 
 enum RawItem { Text(String), Ids(Vec<u32>), Parts(Vec<RawPart>) }
-
 enum PlannedItem {
     TextOnly(Vec<u32>),
-    Media { tokens: Vec<u32>, span_bounds: Vec<(usize, usize)>, media_blobs: Vec<Vec<Vec<u8>>> },
+    Media { tokens: Vec<u32>, span_bounds: Vec<(Modality, usize, usize)>, media_blobs: Vec<MediaBlob> },
 }
 
 fn plan_parts_item(
-    parts: Vec<RawPart>, tok: &Tokenizer, max_seq: usize, add_special: bool, vision: Option<&VisionFront>,
+    parts: Vec<RawPart>, tok: &Tokenizer, max_seq: usize, add_special: bool,
+    vision: Option<&VisionFront>, audio: Option<&AudioFront>,
 ) -> std::result::Result<PlannedItem, HttpErr> {
     if parts.iter().all(|p| matches!(p, RawPart::Text(_))) {
         let text: String = parts.into_iter().filter_map(|p| match p { RawPart::Text(s) => Some(s), _ => None }).collect();
@@ -185,44 +210,71 @@ fn plan_parts_item(
         if ids.is_empty() { return Err(bad("embedding \"input\" string encoded to 0 tokens")); }
         return if ids.len() > max_seq { Err(ctx_err(ids.len(), max_seq)) } else { Ok(PlannedItem::TextOnly(ids)) };
     }
-    let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
-    let mut prompt = String::new();
-    let mut media_blobs: Vec<Vec<Vec<u8>>> = Vec::new();
+    let has_vis = parts.iter().any(|p| matches!(p, RawPart::Image(_) | RawPart::Video(_)));
+    let has_aud = parts.iter().any(|p| matches!(p, RawPart::Audio(_)));
+    if has_vis && vision.is_none() { return Err(bad(NO_PROJECTOR)); }
+    if has_aud && audio.is_none() { return Err(bad(NO_AUDIO_PROJECTOR)); }
+    let (mut prompt, mut media_blobs, mut planned) = (String::new(), Vec::new(), Vec::new());
     for p in parts {
         match p {
             RawPart::Text(s) => prompt.push_str(&s),
-            RawPart::Image(b) => { prompt.push_str(&vis.marker); media_blobs.push(vec![b]); }
-            RawPart::Video(frames) => { prompt.push_str(&vis.marker); media_blobs.push(frames); }
+            RawPart::Image(b) => {
+                let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
+                let n = vis.store.plan(&b).map_err(|e| bad(e.to_string()))?;
+                prompt.push_str(&vis.marker);
+                media_blobs.push(MediaBlob::Vision(vec![b]));
+                planned.push((Modality::Vision, n));
+            }
+            RawPart::Video(frames) => {
+                let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
+                let mut span_toks = 0usize;
+                for f in &frames {
+                    let n = vis.store.plan(f).map_err(|e| bad(e.to_string()))?;
+                    span_toks = span_toks.checked_add(n).ok_or_else(|| bad("multimodal token count overflow"))?;
+                }
+                prompt.push_str(&vis.marker);
+                media_blobs.push(MediaBlob::Vision(frames));
+                planned.push((Modality::Vision, span_toks));
+            }
+            RawPart::Audio(b) => {
+                let aud = audio.ok_or_else(|| bad(NO_AUDIO_PROJECTOR))?;
+                let n = aud.store.plan_audio(&b).map_err(|e| bad(e.to_string()))?;
+                prompt.push_str(&aud.marker);
+                media_blobs.push(MediaBlob::Audio(b));
+                planned.push((Modality::Audio, n));
+            }
         }
-    }
-    let mut planned = Vec::with_capacity(media_blobs.len());
-    for frames in &media_blobs {
-        let mut span_toks = 0usize;
-        for f in frames {
-            let n = vis.store.plan(f).map_err(|e| bad(e.to_string()))?;
-            span_toks = span_toks.checked_add(n).ok_or_else(|| bad("multimodal token count overflow"))?;
-        }
-        planned.push(span_toks);
     }
     let raw_tokens = tok.encode(&prompt, add_special).map_err(|e| bad(e.to_string()))?;
-    let (tokens, span_bounds) = expand_vision_placeholders(&raw_tokens, vis.store.marker_ids(), &planned, max_seq)
+    let vis_m = vision.map(|v| v.store.marker_ids());
+    let aud_m = audio.and_then(|a| a.store.audio_marker_ids());
+    let (tokens, span_bounds) = expand_media_placeholders(&raw_tokens, vis_m, aud_m, &planned, max_seq)
         .map_err(|e| { let m = e.to_string(); if m.contains("exceeds max_position_embeddings") { (400, "context_length_exceeded", m) } else { bad(m) } })?;
     Ok(PlannedItem::Media { tokens, span_bounds, media_blobs })
 }
 
-/// Parse OpenAI / Jina multimodal `"input"` into prepared embedding items, checking image/frame
-/// caps and `MediaStore::plan` token budgets against `max_seq` (`min(max_pos, ctx_size)`) before
-/// decoding any pixels.
+/// Parse OpenAI / Jina multimodal `"input"` (vision-only front compatibility wrapper).
 pub fn parse_embed_inputs(
     val: Option<&Json>, tok: &Tokenizer, max_seq: usize, add_special: bool, vision: Option<&VisionFront>,
 ) -> std::result::Result<Vec<ParsedEmbedInput>, HttpErr> {
-    parse_embed_inputs_with_check(val, tok, max_seq, add_special, vision, |_| Ok(()))
+    parse_embed_inputs_media_with_check(val, tok, max_seq, add_special, vision, None, |_| Ok(()))
 }
 
-/// Like [`parse_embed_inputs`], invoking `check_lens` on the planned post-expansion token lengths
-/// strictly between Phase 2 (`MediaStore::plan`) and Phase 3 (`MediaStore::prepare` pixel decode).
+/// Like [`parse_embed_inputs`], invoking `check_lens` strictly between Phase 2 (`plan`) and Phase 3 (`prepare`).
 pub fn parse_embed_inputs_with_check<F>(
     val: Option<&Json>, tok: &Tokenizer, max_seq: usize, add_special: bool, vision: Option<&VisionFront>, check_lens: F,
+) -> std::result::Result<Vec<ParsedEmbedInput>, HttpErr>
+where
+    F: FnOnce(&[usize]) -> std::result::Result<(), HttpErr>,
+{
+    parse_embed_inputs_media_with_check(val, tok, max_seq, add_special, vision, None, check_lens)
+}
+
+/// Parse multimodal `/v1/embeddings` `"input"` supporting text, images, video frames, and WAV audio,
+/// checking request-wide media caps, header-only token budgets, and `check_lens` BEFORE decoding.
+pub fn parse_embed_inputs_media_with_check<F>(
+    val: Option<&Json>, tok: &Tokenizer, max_seq: usize, add_special: bool,
+    vision: Option<&VisionFront>, audio: Option<&AudioFront>, check_lens: F,
 ) -> std::result::Result<Vec<ParsedEmbedInput>, HttpErr>
 where
     F: FnOnce(&[usize]) -> std::result::Result<(), HttpErr>,
@@ -253,13 +305,14 @@ where
         }
         _ => return Err(bad("\"input\" must be a string, multimodal object, array of items, or array of token IDs")),
     };
-    let (mut standalone_images, mut total_video_frames) = (0usize, 0usize);
+    let (mut standalone_images, mut total_video_frames, mut total_audio) = (0usize, 0usize, 0usize);
     for it in &raw_items {
         if let RawItem::Parts(ps) = it {
             for p in ps {
                 match p {
                     RawPart::Image(_) => standalone_images = standalone_images.saturating_add(1),
                     RawPart::Video(fs) => total_video_frames = total_video_frames.saturating_add(fs.len()),
+                    RawPart::Audio(_) => total_audio = total_audio.saturating_add(1),
                     RawPart::Text(_) => {}
                 }
             }
@@ -275,6 +328,9 @@ where
     if total_media > MAX_VIDEO_FRAMES {
         return Err(bad(format!("{total_media} media frames in one request (at most {MAX_VIDEO_FRAMES})")));
     }
+    if total_audio > MAX_AUDIO_CLIPS_PER_REQUEST {
+        return Err(bad(format!("{total_audio} audio clips in one request (at most {MAX_AUDIO_CLIPS_PER_REQUEST})")));
+    }
     let mut planned = Vec::with_capacity(raw_items.len());
     for item in raw_items {
         match item {
@@ -288,7 +344,7 @@ where
                 if ids.len() > max_seq { return Err(ctx_err(ids.len(), max_seq)); }
                 planned.push(PlannedItem::TextOnly(ids));
             }
-            RawItem::Parts(parts) => planned.push(plan_parts_item(parts, tok, max_seq, add_special, vision)?),
+            RawItem::Parts(parts) => planned.push(plan_parts_item(parts, tok, max_seq, add_special, vision, audio)?),
         }
     }
     let lens: Vec<usize> = planned.iter().map(|it| match it {
@@ -300,12 +356,21 @@ where
         match item {
             PlannedItem::TextOnly(tokens) => out.push(ParsedEmbedInput::text_only(tokens)),
             PlannedItem::Media { tokens, span_bounds, media_blobs } => {
-                let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
                 let mut spans = Vec::with_capacity(media_blobs.len());
-                for (frames_bytes, (start, end)) in media_blobs.into_iter().zip(span_bounds) {
-                    let prepared = frames_bytes.iter().map(|fb| vis.store.prepare(fb).map(|(p, _)| p).map_err(|e| bad(e.to_string())))
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    spans.push(PendingMediaSpan { modality: Modality::Vision, start, end, frames: prepared });
+                for (blob, (modality, start, end)) in media_blobs.into_iter().zip(span_bounds) {
+                    match blob {
+                        MediaBlob::Vision(frames_bytes) => {
+                            let vis = vision.ok_or_else(|| bad(NO_PROJECTOR))?;
+                            let prepared = frames_bytes.iter().map(|fb| vis.store.prepare(fb).map(|(p, _)| p).map_err(|e| bad(e.to_string())))
+                                .collect::<std::result::Result<Vec<_>, _>>()?;
+                            spans.push(PendingMediaSpan { modality, start, end, frames: prepared, audio: None });
+                        }
+                        MediaBlob::Audio(ab) => {
+                            let aud = audio.ok_or_else(|| bad(NO_AUDIO_PROJECTOR))?;
+                            let (p, _) = aud.store.prepare_audio(&ab).map_err(|e| bad(e.to_string()))?;
+                            spans.push(PendingMediaSpan { modality, start, end, frames: Vec::new(), audio: Some(p) });
+                        }
+                    }
                 }
                 out.push(ParsedEmbedInput { tokens, spans });
             }
@@ -314,14 +379,20 @@ where
     Ok(out)
 }
 
-/// One materialized vision/video span tuple `(modality, start, end, embeds)`.
+/// One materialized vision/video/audio span tuple `(modality, start, end, embeds)`.
 pub type MaterializedSpan = (Modality, usize, usize, Array);
 
-/// Ensure all prepared frames in `spans` are encoded on the model thread and return one
-/// `[span_tokens, hidden_size]` `Array` per span (bit-identical per frame to single-image encode).
+/// Ensure all prepared vision/audio spans are encoded on the model thread and return one
+/// `[span_tokens, hidden_size]` `Array` per span.
 pub fn materialize_span_arrays(store: &MediaStore, spans: &mut [PendingMediaSpan]) -> Result<Vec<MaterializedSpan>> {
     let mut out = Vec::with_capacity(spans.len());
     for sp in spans {
+        if let Some(aud) = sp.audio.as_mut() {
+            store.ensure_audio(aud)?;
+            let e = aud.entry.as_ref().ok_or_else(|| Error::Internal("prepared audio missing MediaEntry after ensure".into()))?;
+            out.push((sp.modality, sp.start, sp.end, e.embeds.clone()));
+            continue;
+        }
         for frame in &mut sp.frames {
             store.ensure(frame)?;
         }

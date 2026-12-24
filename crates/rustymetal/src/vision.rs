@@ -13,7 +13,7 @@ mod pixtral;
 pub mod media;
 pub mod preprocess;
 mod qwen;
-mod weights;
+pub(crate) mod weights;
 
 use crate::gguf::Gguf;
 use crate::image::RgbImage;
