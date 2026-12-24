@@ -13,7 +13,8 @@ use super::profile_io::{
     LedgerEntry, ServeKnobs, TuneProfileEntry, append_ledger_entry, write_tune_profile_atomic,
 };
 use super::runner::{
-    PANEL_LONG_TOKS, PANEL_MEDIUM_TOKS, PANEL_SHORT_TOKS, build_multi_length_panel,
+    PANEL_LONG_TOKS, PANEL_MEDIUM_TOKS, PANEL_MICRO_TOKS, PANEL_SHORT_TOKS,
+    build_multi_length_panel,
 };
 use super::stats::{
     AbaBootstrapConfig, AbaDecision, ArmMetrics, EnvSnapshot, TripletSample,
@@ -563,7 +564,7 @@ fn closed_candidate_space_bootstrap_determinism_and_profile_upsert() {
             t1: T1Thresholds::DEFAULT,
             serve: ServeKnobs { spec_k: 2, ..ServeKnobs::default() },
         },
-        ModelKnobBounds { has_mtp: true, has_rmvf_table: true, is_mla: false, max_slots: 2 },
+        ModelKnobBounds { has_mtp: true, has_rmvf_table: true, is_mla: false, is_gguf: false, max_slots: 2 },
     );
     for c in &cands_mtp {
         assert!(c.config.t1.validate().is_ok(), "invalid candidate {c:?}");
@@ -716,10 +717,15 @@ fn multi_length_panel_covers_all_t1_regimes_and_unwired_levers_fail_closed() {
     let base: Vec<u32> = (10..90).collect();
     let p1 = build_multi_length_panel(&base, &[101, 102, 103], 4096, 32, 256);
     let p2 = build_multi_length_panel(&base, &[201, 202, 203], 4096, 32, 256);
+    assert_eq!(p1.micro.len(), PANEL_MICRO_TOKS); // 6 in 5..=7 (GGUF QMV vs GEMM)
     assert_eq!(p1.short.len(), PANEL_SHORT_TOKS); // 12 in 5..=16 (t1_gemm_min_m)
     assert_eq!(p1.medium.len(), PANEL_MEDIUM_TOKS); // 40 in 24..=64 (mm64 thresholds)
     assert_eq!(p1.long.len(), PANEL_LONG_TOKS); // 1280 >= 1024 (prefill_chunk & split-K)
-    assert_eq!((p1.short.len(), p1.medium.len(), p1.long.len()), (p2.short.len(), p2.medium.len(), p2.long.len()));
+    assert_eq!(
+        (p1.micro.len(), p1.short.len(), p1.medium.len(), p1.long.len()),
+        (p2.micro.len(), p2.short.len(), p2.medium.len(), p2.long.len())
+    );
+    assert_ne!(p1.micro, p2.micro);
     assert_ne!(p1.short, p2.short);
     assert_ne!(p1.long, p2.long);
     let clamped = build_multi_length_panel(&base, &[101], 512, 32, 256);
@@ -749,7 +755,7 @@ fn multi_length_panel_covers_all_t1_regimes_and_unwired_levers_fail_closed() {
     let ledger = dir.0.join("ledger.jsonl");
     let mut mock = UnwiredGuardMock { aba_calls: 0 };
     let init = TuneConfig { t1: T1Thresholds::DEFAULT, serve: ServeKnobs { spec_k: 1, ..ServeKnobs::default() } };
-    let bounds = ModelKnobBounds { has_mtp: true, has_rmvf_table: true, is_mla: false, max_slots: 2 };
+    let bounds = ModelKnobBounds { has_mtp: true, has_rmvf_table: true, is_mla: false, is_gguf: false, max_slots: 2 };
     let out = run_hill_climb(&mut mock, init, bounds, &sample_key("glm5"), &AbaBootstrapConfig::default(), &ledger, "rustymetal tune")
         .unwrap_or_else(|e| panic!("unwired hill climb: {e}"));
     let unwired_msgs: Vec<&String> = out.rejected_messages.iter().filter(|m| m.contains(": unwired_live_harness (")).collect();
@@ -757,3 +763,6 @@ fn multi_length_panel_covers_all_t1_regimes_and_unwired_levers_fail_closed() {
     assert!(unwired_msgs.iter().any(|m| m.contains("lever pruned_draft_head=")));
     assert_eq!(mock.aba_calls + unwired_msgs.len(), out.evaluated_count);
 }
+
+#[path = "tests_panel.rs"]
+mod tests_panel;

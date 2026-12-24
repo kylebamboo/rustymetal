@@ -27,9 +27,12 @@ use crate::cli::models;
 use gates::format_rejection;
 use profile_io::{
     LedgerEntry, ServeKnobs, TuneProfileEntry, append_ledger_entry, default_ledger_path,
-    write_tune_profile_atomic,
+    validate_output_paths, write_tune_profile_atomic,
 };
-use runner::{LiveModelEvaluator, compute_roofline_seed, probe_host_facts, serve_knobs_from_roofline};
+use runner::{
+    LiveModelEvaluator, compute_roofline_seed, is_gguf_model_path, probe_host_facts,
+    serve_knobs_from_roofline,
+};
 use rustymetal::preflight::autotune::{
     PREFILL_CHUNK_BUCKETS, TuneProfileKey, current_tune_profile_key, default_tune_profile_path,
 };
@@ -95,12 +98,13 @@ pub struct ModelKnobBounds {
     pub has_mtp: bool,
     pub has_rmvf_table: bool,
     pub is_mla: bool,
+    pub is_gguf: bool,
     pub max_slots: usize,
 }
 
 impl Default for ModelKnobBounds {
     fn default() -> Self {
-        Self { has_mtp: false, has_rmvf_table: false, is_mla: false, max_slots: 4 }
+        Self { has_mtp: false, has_rmvf_table: false, is_mla: false, is_gguf: false, max_slots: 4 }
     }
 }
 
@@ -118,7 +122,10 @@ pub fn closed_lever_candidates(
     bounds: ModelKnobBounds,
 ) -> Vec<LeverCandidate> {
     let mut out = Vec::new();
-    for &v in &T1_GEMM_MIN_M_CANDIDATES {
+    // On GGUF models, rows M > 7 always take fused T1 GEMM (`T1_GGUF_QMV_MAX_M = 7`), so
+    // `t1_gemm_min_m` values >= 8 are dispatch-equivalent; omit 12 and 16 to avoid noise promotion.
+    let gemm_min_m_cands: &[u32] = if bounds.is_gguf { &[5, 8] } else { &T1_GEMM_MIN_M_CANDIDATES };
+    for &v in gemm_min_m_cands {
         if v != current.t1.t1_gemm_min_m {
             let mut next = current.clone();
             next.t1.t1_gemm_min_m = v;
@@ -645,6 +652,7 @@ pub fn run_cli(args: Vec<String>) {
         has_mtp: seed.inventory.has_mtp,
         has_rmvf_table: seed.has_rmvf_table,
         is_mla: seed.inventory.is_mla,
+        is_gguf: is_gguf_model_path(&model_path),
         max_slots: seed.solved.as_ref().map_or(2, |s| s.slots.clamp(1, 4)),
     };
     let out_path = cfg
@@ -669,6 +677,10 @@ pub fn run_cli(args: Vec<String>) {
             out_path.display()
         );
         return;
+    }
+    if let Err(e) = validate_output_paths(&out_path, &ledger_path) {
+        eprintln!("{e}");
+        std::process::exit(1);
     }
 
     if let Err(reason) = EnvSnapshot::capture().check_acceptable(cfg.allow_battery) {
