@@ -21,7 +21,7 @@ use std::time::Duration;
 const LAYERS: usize = 2;
 const HD: usize = 64;
 
-fn tokenizer() -> Tokenizer {
+pub(super) fn tokenizer() -> Tokenizer {
     let vocab = (0..64)
         .map(|id| {
             let token = if id == 0 {
@@ -71,7 +71,7 @@ fn entry(alias: &str, kv: KvCacheConfig, persist: PersistConfig) -> PreloadedMod
     }
 }
 
-fn run_router<T>(models: Vec<PreloadedModel>, run: impl FnOnce(SocketAddr) -> T) -> T {
+pub(super) fn run_router<T>(models: Vec<PreloadedModel>, run: impl FnOnce(SocketAddr) -> T) -> T {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let (tx, rx) = mpsc::channel();
     let thread = std::thread::spawn(move || {
@@ -119,12 +119,12 @@ fn http(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String)
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Completion {
+pub(super) struct Completion {
     cached: u64,
     text: String,
 }
 
-fn complete(addr: SocketAddr, prompt: &str) -> Completion {
+pub(super) fn complete(addr: SocketAddr, prompt: &str) -> Completion {
     let body = format!(
         r#"{{"model":"alpha","prompt":{},"max_tokens":1,"temperature":0,"cache_prompt":true}}"#,
         Json::String(prompt.into()).to_json(),
@@ -150,7 +150,7 @@ fn complete(addr: SocketAddr, prompt: &str) -> Completion {
     Completion { cached, text }
 }
 
-fn slot(addr: SocketAddr, action: &str, filename: &str) -> (u16, Json) {
+pub(super) fn slot(addr: SocketAddr, action: &str, filename: &str) -> (u16, Json) {
     let (status, body) = http(
         addr,
         "POST",
@@ -160,7 +160,7 @@ fn slot(addr: SocketAddr, action: &str, filename: &str) -> (u16, Json) {
     (status, parse(&body).unwrap())
 }
 
-fn saved(addr: SocketAddr, dir: &Path, filename: &str, n: u64) -> Vec<u8> {
+pub(super) fn saved(addr: SocketAddr, dir: &Path, filename: &str, n: u64) -> Vec<u8> {
     let (status, reply) = slot(addr, "save", filename);
     assert_eq!(status, 200, "{reply:?}");
     assert_eq!(
@@ -171,14 +171,14 @@ fn saved(addr: SocketAddr, dir: &Path, filename: &str, n: u64) -> Vec<u8> {
     fs::read(dir.join(filename)).unwrap()
 }
 
-fn read_u64(bytes: &[u8], offset: &mut usize) -> usize {
+pub(super) fn read_u64(bytes: &[u8], offset: &mut usize) -> usize {
     let end = *offset + 8;
     let value = u64::from_le_bytes(bytes[*offset..end].try_into().unwrap());
     *offset = end;
     usize::try_from(value).unwrap()
 }
 
-fn field(bytes: &[u8], offset: &mut usize) -> Range<usize> {
+pub(super) fn field(bytes: &[u8], offset: &mut usize) -> Range<usize> {
     let len = read_u64(bytes, offset);
     let field = *offset..*offset + len;
     *offset = field.end;

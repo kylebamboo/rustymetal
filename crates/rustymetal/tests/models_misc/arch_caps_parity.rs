@@ -21,7 +21,7 @@ fn pattern_f32(n: usize, seed: u64, scale: f32, bias: f32) -> Vec<f32> {
     (0..n).map(|_| r.uniform(-scale, scale) + bias).collect()
 }
 
-fn write_header_only_gguf(
+pub(super) fn write_header_only_gguf(
     path: &std::path::Path,
     arch: &str,
     extra_meta: Vec<(String, Value)>,
@@ -51,13 +51,7 @@ fn write_header_only_gguf(
     }
     let mut specs = vec![TensorSpec { name: "token_embd.weight".into(), ty: GgmlType::F32, dims: vec![d, v] }];
     specs.extend(extra_tensors);
-    let blobs: Vec<Vec<u8>> = specs
-        .iter()
-        .map(|s| {
-            let elems: usize = s.dims.iter().product();
-            vec![0u8; elems * 4]
-        })
-        .collect();
+    let blobs: Vec<Vec<u8>> = specs.iter().map(|s| vec![0u8; s.nbytes().unwrap()]).collect();
     let mut w = GgufWriter::new(File::create(path).unwrap(), &md, specs).unwrap();
     for b in &blobs {
         w.write_tensor(b).unwrap();

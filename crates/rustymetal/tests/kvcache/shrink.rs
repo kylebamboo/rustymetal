@@ -93,7 +93,7 @@ pub(super) fn dense_model_with_dtype(
     LlamaModel::from_weights(config, &Weights::from_arrays(w), dev).unwrap()
 }
 
-fn hybrid_qwen35_model(dev: Device) -> LlamaModel {
+pub(super) fn hybrid_qwen35_model(dev: Device) -> LlamaModel {
     let (d, f) = (32usize, 64usize);
     let cfg_json = format!(
         r#"{{
