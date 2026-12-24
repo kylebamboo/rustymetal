@@ -380,14 +380,25 @@ impl LlamaModel {
     /// pending rows: evaluate them again or discard the cache. (A hybrid's multi-token call
     /// evaluates here, with its linear states, and is atomic.)
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool) -> Result<Array> {
-        self.forward_in(tokens, cache, last_only, Call::Own)
+        if !cache.mtp_capture_enabled() {
+            return self.forward_in(tokens, cache, last_only, Call::Own);
+        }
+        let previous = cache.take_mtp_hidden();
+        let out = self.forward_in(tokens, cache, last_only, Call::Own);
+        if out.is_err() {
+            let _ = cache.take_mtp_hidden();
+            if let Some(previous) = previous {
+                cache.set_mtp_hidden(previous);
+            }
+        }
+        out
     }
 
     /// `forward`, as a call of its own or as one chunk of a chunked call ([`Call`]).
     fn forward_in(&self, tokens: &[u32], cache: &mut KvCache, last_only: bool, call: Call) -> Result<Array> {
         let t = tokens.len();
         // a chunk is never re-chunked (one that keeps an image whole may exceed the chunk size)
-        if let Some(c) = cache.config().chunk()
+        if let Some(c) = cache.forward_chunk()
             && t > c
             && matches!(call, Call::Own)
         {
@@ -395,6 +406,7 @@ impl LlamaModel {
             let mut ck = cache.checkpoint()?;
             let mut chunks = |cache: &mut KvCache| -> Result<Array> {
                 let mut rows = vec![];
+                let mut captures = vec![];
                 let mut bounds = vec![0usize];
                 while let Some(&s) = bounds.last().filter(|&&s| s < t) {
                     let e = (s + c).min(t);
@@ -404,17 +416,27 @@ impl LlamaModel {
                     let part = &tokens[s..e];
                     cache.begin_chunk(&mut ck, part.len())?;
                     let last = e >= t;
-                    if last || !last_only {
-                        let y = self.forward_in(part, cache, last_only, Call::Chunk { rope_end: end })?;
-                        let mut roots = cache.arrays();
-                        roots.push(&y);
-                        crate::eval(&roots)?;
-                        rows.push(y);
+                    let logits = if last || !last_only {
+                        Some(self.forward_in(part, cache, last_only, Call::Chunk { rope_end: end })?)
                     } else {
-                        // only the cache is needed from this chunk
-                        self.hidden(part, 1, Some(cache), Some(end))?;
-                        crate::eval(&cache.arrays())?;
+                        self.hidden_with_mtp_capture(part, cache, Some(end))?;
+                        None
+                    };
+                    let mut roots = cache.arrays();
+                    roots.extend(logits.iter());
+                    if cache.mtp_capture_enabled() {
+                        roots.extend(cache.qwen4_last_res_hc.iter());
                     }
+                    crate::eval(&roots)?;
+                    rows.extend(logits);
+                    if cache.mtp_capture_enabled() && let Some(hidden) = cache.take_mtp_hidden() {
+                        captures.push(hidden);
+                    }
+                }
+                if let Some(first) = captures.first() {
+                    let axis = usize::from(first.ndim() == 4);
+                    let refs: Vec<&Array> = captures.iter().collect();
+                    cache.set_mtp_hidden(Array::try_concatenate(&refs, axis as isize)?);
                 }
                 let refs: Vec<&Array> = rows.iter().collect();
                 if refs.len() == 1 { Ok(rows.swap_remove(0)) } else { Array::try_concatenate(&refs, 0) }
@@ -428,19 +450,27 @@ impl LlamaModel {
         let atomic = t > 1 && self.requires_atomic_multi_token_forward() && matches!(call, Call::Own);
         if atomic {
             return crate::linear::atomic_call(cache, Some(t), |cache| {
-                let x = self.hidden(tokens, 1, Some(cache), call.rope_len())?;
+                let x = self.hidden_with_mtp_capture(tokens, cache, call.rope_len())?;
                 self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })
             });
         }
         let undo = cache.graph_undo();
         let res = (|| {
-            let x = self.hidden(tokens, 1, Some(cache), call.rope_len())?;
+            let x = self.hidden_with_mtp_capture(tokens, cache, call.rope_len())?;
             self.logits_from_hidden(&if last_only { x.try_slice(0, t - 1, t)? } else { x })
         })();
         if res.is_err() {
             cache.restore_graph_undo(undo);
         }
         res
+    }
+
+    fn hidden_with_mtp_capture(&self, tokens: &[u32], cache: &mut KvCache, rope_len: Option<u64>) -> Result<Array> {
+        let x = self.hidden(tokens, 1, Some(cache), rope_len)?;
+        if cache.mtp_capture_enabled() && cache.qwen4_last_res_hc.is_none() {
+            cache.set_mtp_hidden(self.norm_hidden_for_logits(&x)?);
+        }
+        Ok(x)
     }
 
     /// Hidden states [T, hidden] (before the final norm) of `tokens` from position 0,

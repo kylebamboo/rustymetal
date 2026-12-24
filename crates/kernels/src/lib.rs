@@ -575,15 +575,15 @@ mod tests {
         let rs = RelSinkAttnParams {
             b: 2, h: 24, hkv: 4, tq: 8, tk: 14300, d: 128, offset: 14292, window: 512,
             extent: 4096, max_vis: 512, kv_bs: 65536, kv_hs: 16384, q_i0: 3, q_c: 5,
-            g0: 0, gc: 6, scale_bits: 0.08838835f32.to_bits(),
+            g0: 0, gc: 6, scale_bits: 0.08838835f32.to_bits(), ring: 1536,
         };
         assert_eq!(rs.to_bytes().len(), RelSinkAttnParams::MSL_SIZE);
         assert_eq!(
-            echo(&ctx, "rel_sink_attn_params_layout", &rs.to_bytes(), 17),
+            echo(&ctx, "rel_sink_attn_params_layout", &rs.to_bytes(), 18),
             vec![
                 RelSinkAttnParams::MSL_SIZE as u32,
                 2, 24, 4, 8, 14300, 128, 14292, 512, 4096, 512, 65536, 16384, 3, 5, 0, 6,
-                0.08838835f32.to_bits()
+                0.08838835f32.to_bits(), 1536
             ]
         );
     }

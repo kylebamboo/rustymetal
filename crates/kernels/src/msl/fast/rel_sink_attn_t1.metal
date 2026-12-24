@@ -7,13 +7,18 @@
 struct T1RelSinkParams {
     uint b, h, hkv, tq;
     uint tk, d, offset, window;
-    uint extent, _pad0;
+    uint extent, ring;
     float scale, _pad1;
     ulong kv_hs;
     ulong k_off;
     ulong v_off;
     ulong rt_off;
 };
+
+inline uint t1_rel_sink_row(uint pos, uint ring) {
+    return ring == 0u ? pos : pos % ring;
+}
+
 
 template <typename QT, typename KVT, uint D>
 [[kernel]] void t1_attn_rel_sink_prefill(
@@ -85,6 +90,7 @@ template <typename QT, typename KVT, uint D>
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const uint first = P.ring != 0u && P.tk > P.ring ? P.tk - P.ring : 0u;
     for (uint k0 = k_start; k0 < k_end; k0 += BC) {
         simdgroup_float8x8 s_acc[4];
         _Pragma("unroll") for (uint j = 0; j < 4u; ++j) {
@@ -96,7 +102,7 @@ template <typename QT, typename KVT, uint D>
                 const uint r = idx / DC;
                 const uint c = idx % DC;
                 const uint gk = k0 + r;
-                KVs[r][c] = (gk < P.tk) ? half(t1_to_f32(K[k_base + ulong(gk) * D + d0 + c])) : half(0.0h);
+                KVs[r][c] = (gk >= first && gk < P.tk) ? half(t1_to_f32(K[k_base + ulong(t1_rel_sink_row(gk, P.ring)) * D + d0 + c])) : half(0.0h);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -180,7 +186,7 @@ template <typename QT, typename KVT, uint D>
                 const uint r = idx / DC;
                 const uint c = idx % DC;
                 const uint gk = k0 + r;
-                KVs[r][c] = (gk < P.tk) ? half(t1_to_f32(V[v_base + ulong(gk) * D + d0 + c])) : half(0.0h);
+                KVs[r][c] = (gk >= first && gk < P.tk) ? half(t1_to_f32(V[v_base + ulong(t1_rel_sink_row(gk, P.ring)) * D + d0 + c])) : half(0.0h);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -317,8 +323,8 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
 
     uint kp = k_lo + sg_id * 2u;
     for (; kp + 1u < k_hi; kp += 8u) {
-        const vec<KVT, EPT> k0 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(kp) * D)[lane];
-        const vec<KVT, EPT> k1 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(kp + 1u) * D)[lane];
+        const vec<KVT, EPT> k0 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
+        const vec<KVT, EPT> k1 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp + 1u, P.ring)) * D)[lane];
         const uint dist0 = q_abs - kp;
         const uint dist1 = dist0 - 1u;
 
@@ -366,8 +372,8 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
             }
         }
 
-        const vec<KVT, EPT> v0 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(kp) * D)[lane];
-        const vec<KVT, EPT> v1 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(kp + 1u) * D)[lane];
+        const vec<KVT, EPT> v0 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
+        const vec<KVT, EPT> v1 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp + 1u, P.ring)) * D)[lane];
 
         _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
             if (g < nh) {
@@ -388,7 +394,7 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
     }
 
     if (kp < k_hi) {
-        const vec<KVT, EPT> kr = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(kp) * D)[lane];
+        const vec<KVT, EPT> kr = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
         const uint dist = q_abs - kp;
         float my_sc = NEG_LARGE;
         _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
@@ -421,7 +427,7 @@ template <typename QT, typename KVT, uint D, uint G_BLK>
                 my_m = new_m;
             }
         }
-        const vec<KVT, EPT> vr = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(kp) * D)[lane];
+        const vec<KVT, EPT> vr = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
         _Pragma("unroll") for (uint g = 0u; g < G_BLK; ++g) {
             if (g < nh) {
                 const float p = simd_shuffle(my_p, ushort(g));

@@ -95,7 +95,9 @@ impl LlamaModel {
                     "Gemma 4 PLE / KV-sharing model does not support batched decode (B > 1) in this build: use B = 1".into(),
                 ));
             }
-            if self.steer.is_none() {
+            if self.steer.is_none()
+                && slot_tokens.iter().zip(caches.iter()).all(|(tokens, ca)| ca.ring_chunk_cap().is_none_or(|cap| tokens.len() <= cap))
+            {
                 return crate::gemma4::forward_batch_tokens_selected(
                     self, g4, slot_tokens, caches, all_rows_per_slot,
                 );
@@ -275,6 +277,14 @@ impl LlamaModel {
             x = add(&x, &yd)?;
         }
 
+        let captures = caches.iter().zip(&spans).map(|(ca, &(lo, hi, m))| {
+            if ca.mtp_capture_enabled() {
+                let h = x.try_slice(1, lo, hi)?.try_reshape(&[m, c.hidden_size])?;
+                Ok(Some(self.norm_hidden_for_logits(&h)?))
+            } else {
+                Ok(None)
+            }
+        }).collect::<Result<Vec<_>>>()?;
         // Build final norm + lm_head before committing caches so any error leaves caches untouched.
         let (head_in, logits_rows) = match all_rows_per_slot {
             Some(flags) if flags.iter().zip(&spans).any(|(&all, &(_, _, m))| !all && m > 1) => {
@@ -300,8 +310,11 @@ impl LlamaModel {
             Some(head) => head.forward_with(&normed, mm)?,
             None => self.embed.linear().forward_with(&normed, mm)?,
         };
-        for (((ca, kv), lin), &(_, _, m)) in caches.iter_mut().zip(new_kv).zip(new_lin).zip(&spans) {
+        for ((((ca, kv), lin), &(_, _, m)), capture) in caches.iter_mut().zip(new_kv).zip(new_lin).zip(&spans).zip(captures) {
             ca.commit(kv, lin, m);
+            if let Some(h) = capture {
+                ca.set_mtp_hidden(h);
+            }
         }
         Ok(logits)
     }

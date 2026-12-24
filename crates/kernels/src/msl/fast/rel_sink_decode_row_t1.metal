@@ -74,8 +74,8 @@ template <typename QT, typename KVT, uint D>
 
     uint kp = k_lo + sg_id * 2u;
     for (; kp + 1u < k_hi; kp += 8u) {
-        const vec<KVT, EPT> k0 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(kp) * D)[lane];
-        const vec<KVT, EPT> k1 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(kp + 1u) * D)[lane];
+        const vec<KVT, EPT> k0 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
+        const vec<KVT, EPT> k1 = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp + 1u, P.ring)) * D)[lane];
         float d0 = 0.0f;
         float d1 = 0.0f;
         _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
@@ -89,8 +89,8 @@ template <typename QT, typename KVT, uint D>
         const float s0 = simd_sum(d0) * P.scale + b0;
         const float s1 = simd_sum(d1) * P.scale + b1;
 
-        const vec<KVT, EPT> v0 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(kp) * D)[lane];
-        const vec<KVT, EPT> v1 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(kp + 1u) * D)[lane];
+        const vec<KVT, EPT> v0 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
+        const vec<KVT, EPT> v1 = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp + 1u, P.ring)) * D)[lane];
 
         const float m_tile = max(s0, s1);
         if (l_sg > 0.0f && m_tile <= m_sg) {
@@ -114,7 +114,7 @@ template <typename QT, typename KVT, uint D>
     }
 
     if (kp < k_hi) {
-        const vec<KVT, EPT> kr = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(kp) * D)[lane];
+        const vec<KVT, EPT> kr = reinterpret_cast<device const vec<KVT, EPT>*>(K + k_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
         float d = 0.0f;
         _Pragma("unroll") for (uint i = 0u; i < EPT; ++i) {
             d = fma(qv[i], float(kr[i]), d);
@@ -123,7 +123,7 @@ template <typename QT, typename KVT, uint D>
         const float bias = (dist < P.extent) ? RT[rt_base + dist] : rt_tail;
         const float sc = simd_sum(d) * P.scale + bias;
 
-        const vec<KVT, EPT> vr = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(kp) * D)[lane];
+        const vec<KVT, EPT> vr = reinterpret_cast<device const vec<KVT, EPT>*>(V + v_base + ulong(t1_rel_sink_row(kp, P.ring)) * D)[lane];
 
         if (l_sg > 0.0f && sc <= m_sg) {
             const float p = fast::exp2((sc - m_sg) * LOG2E);

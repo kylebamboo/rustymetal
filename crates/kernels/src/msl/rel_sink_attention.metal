@@ -16,8 +16,12 @@ struct RxRelSinkAttnParams {
     uint kv_bs, kv_hs;
     uint q_i0, q_c;
     uint g0, gc;
-    uint scale_bits;
+    uint scale_bits, ring;
 };
+
+inline uint rx_rel_sink_row(uint pos, uint ring) {
+    return ring == 0u ? pos : pos % ring;
+}
 
 struct RxRelSinkVis {
     uint pq, w0, n_vis;
@@ -89,7 +93,7 @@ template <typename T, typename KV>
             const uint k1 = simd_shuffle(pk, ushort(2u * step + 1u));
             const uint k_idx = sub_k == 0u ? k0 : k1;
             kt[sg][2u * step + sub_k][sub_d] = (k_idx < P.tk && sub_d < d_chunk)
-                ? k_base[ulong(k_idx) * P.d + dd0 + sub_d]
+                ? k_base[ulong(rx_rel_sink_row(k_idx, P.ring)) * P.d + dd0 + sub_d]
                 : typename KV::bits(0);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -200,7 +204,7 @@ template <typename T, typename KV>
         }
         return;
     }
-    device const typename KV::bits* v_win = V + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs + ulong(vis.w0) * P.d;
+    device const typename KV::bits* v_win = V + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs;
     const ulong p_stride = ulong(P.q_c) * P.max_vis;
     device const float* p0 = S + ((ulong(b) * P.h + hk * G + g_base) * P.q_c + il) * P.max_vis;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -217,9 +221,9 @@ template <typename T, typename KV>
                     }
                     if (dd < P.d) {
                         float vv_b[16];
-                        const ulong base_row = ulong(l0 + half_c * 16u);
+                        const uint base_row = vis.w0 + l0 + half_c * 16u;
                         _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
-                            vv_b[u] = KV::load(v_win[(base_row + u) * P.d + dd]);
+                            vv_b[u] = KV::load(v_win[ulong(rx_rel_sink_row(base_row + u, P.ring)) * P.d + dd]);
                         }
                         _Pragma("unroll") for (uint u = 0u; u < 16u; ++u) {
                             acc[0] = fma(p_b[u], vv_b[u], acc[0]);
@@ -230,7 +234,7 @@ template <typename T, typename KV>
                 for (uint u = 0u; u < chunk; ++u) {
                     const float p0_u = simd_shuffle(p0_lane, ushort(u));
                     if (dd < P.d) {
-                        const float vv = KV::load(v_win[ulong(l0 + u) * P.d + dd]);
+                        const float vv = KV::load(v_win[ulong(rx_rel_sink_row(vis.w0 + l0 + u, P.ring)) * P.d + dd]);
                         acc[0] = fma(p0_u, vv, acc[0]);
                     }
                 }
@@ -250,9 +254,9 @@ template <typename T, typename KV>
                 _Pragma("unroll") for (uint batch = 0u; batch < 4u; ++batch) {
                     float vv_b[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
                     if (dd < P.d) {
-                        const ulong base_row = ulong(l0 + batch * 8u);
+                        const uint base_row = vis.w0 + l0 + batch * 8u;
                         _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
-                            vv_b[u] = KV::load(v_win[(base_row + u) * P.d + dd]);
+                            vv_b[u] = KV::load(v_win[ulong(rx_rel_sink_row(base_row + u, P.ring)) * P.d + dd]);
                         }
                     }
                     _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
@@ -270,7 +274,7 @@ template <typename T, typename KV>
                         p_u[g] = g < gc_cur ? simd_shuffle(p_lane[g], ushort(u)) : 0.0f;
                     }
                     if (dd < P.d) {
-                        const float vv = KV::load(v_win[ulong(l0 + u) * P.d + dd]);
+                        const float vv = KV::load(v_win[ulong(rx_rel_sink_row(vis.w0 + l0 + u, P.ring)) * P.d + dd]);
                         _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
                             if (g < gc_cur) acc[g] = fma(p_u[g], vv, acc[g]);
                         }
@@ -315,7 +319,7 @@ template <typename T, typename KV>
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (l >= vis.n_vis) return;
     const uint pk = vis.w0 + l;
-    device const typename KV::bits* k_row = K + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs + ulong(pk) * P.d;
+    device const typename KV::bits* k_row = K + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs + ulong(rx_rel_sink_row(pk, P.ring)) * P.d;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint dd = 0u; dd < P.d; ++dd) {
         const float kv = KV::load(k_row[dd]);
@@ -362,7 +366,7 @@ template <typename T, typename KV>
         }
         return;
     }
-    device const typename KV::bits* v_win = V + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs + ulong(vis.w0) * P.d;
+    device const typename KV::bits* v_win = V + ulong(b) * P.kv_bs + ulong(hk) * P.kv_hs;
     const ulong p_stride = ulong(P.q_c) * P.max_vis;
     device const float* p0 = S + ((ulong(b) * P.h + hk * G + g_base) * P.q_c + il) * P.max_vis;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -375,9 +379,9 @@ template <typename T, typename KV>
             if (chunk == RX_SIMD) {
                 _Pragma("unroll") for (uint batch = 0u; batch < 4u; ++batch) {
                     float vv_b[8];
-                    const ulong base_row = ulong(l0 + batch * 8u);
+                    const uint base_row = vis.w0 + l0 + batch * 8u;
                     _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
-                        vv_b[u] = KV::load(v_win[(base_row + u) * P.d + dd]);
+                        vv_b[u] = KV::load(v_win[ulong(rx_rel_sink_row(base_row + u, P.ring)) * P.d + dd]);
                     }
                     _Pragma("unroll") for (uint u = 0u; u < 8u; ++u) {
                         const uint mu = batch * 8u + u;
@@ -388,7 +392,7 @@ template <typename T, typename KV>
                 }
             } else {
                 for (uint u = 0u; u < chunk; ++u) {
-                    const float vv = KV::load(v_win[ulong(l0 + u) * P.d + dd]);
+                    const float vv = KV::load(v_win[ulong(rx_rel_sink_row(vis.w0 + l0 + u, P.ring)) * P.d + dd]);
                     _Pragma("unroll") for (uint g = 0u; g < 8u; ++g) {
                         if (g < gc_cur) acc[g] = fma(p_s[g][u], vv, acc[g]);
                     }
@@ -430,6 +434,6 @@ kernel void rel_sink_attn_params_layout(constant RxRelSinkAttnParams& P [[buffer
         y[1] = P.b; y[2] = P.h; y[3] = P.hkv; y[4] = P.tq; y[5] = P.tk; y[6] = P.d;
         y[7] = P.offset; y[8] = P.window; y[9] = P.extent; y[10] = P.max_vis;
         y[11] = P.kv_bs; y[12] = P.kv_hs; y[13] = P.q_i0; y[14] = P.q_c;
-        y[15] = P.g0; y[16] = P.gc; y[17] = P.scale_bits;
+        y[15] = P.g0; y[16] = P.gc; y[17] = P.scale_bits; y[18] = P.ring;
     }
 }

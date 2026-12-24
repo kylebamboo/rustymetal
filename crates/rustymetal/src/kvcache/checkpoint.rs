@@ -22,6 +22,7 @@ use std::sync::{Arc, OnceLock};
 /// What [`KvCache::rollback`] needs to undo a chunked forward.
 pub(crate) struct Checkpoint {
     len: usize,
+    ring_highwater: usize,
     shared_trunk: Option<Arc<SharedKvTrunk>>,
     trunk_len: usize,
     /// Per layer: no stores at the checkpoint (a fresh cache); rollback empties it again.
@@ -59,10 +60,10 @@ pub(crate) struct KvPrefixSnapshot {
     pub(super) len: usize,
     /// multi-axis RoPE positions of rows `0 .. len` (empty: text-only)
     pub(super) mm_pos: std::sync::Arc<Vec<[u32; 3]>>,
-    linear: super::NewLinear,
-    qwen4_ple_conv: Vec<Option<Array>>,
-    qwen4_prev_tokens: Vec<u32>,
-    inkling2_conv: Vec<Option<Array>>,
+    pub(super) linear: super::NewLinear,
+    pub(super) qwen4_ple_conv: Vec<Option<Array>>,
+    pub(super) qwen4_prev_tokens: Vec<u32>,
+    pub(super) inkling2_conv: Vec<Option<Array>>,
 }
 
 /// Intermediate per-position recurrent states captured during a `T = M` (`2 <= M <= 4`)
@@ -86,12 +87,14 @@ pub(crate) struct KvSpecSteps {
 #[doc(hidden)]
 pub struct KvSharedPrefix {
     pub(super) layers: super::NewKv,
+    pub(super) layer_layouts: Vec<super::LayerLayout>,
+    pub(super) ring_highwater: usize,
     pub(super) qwen4_idx_k: Vec<Option<Array>>,
     pub(super) qwen4_idx_pool: Vec<Option<Array>>,
     pub(super) mla_kv: Vec<Option<Array>>,
-    snap: KvPrefixSnapshot,
-    owner_id: u64,
-    shared_trunk: Arc<OnceLock<Option<Arc<SharedKvTrunk>>>>,
+    pub(super) snap: KvPrefixSnapshot,
+    pub(super) owner_id: u64,
+    pub(super) shared_trunk: Arc<OnceLock<Option<Arc<SharedKvTrunk>>>>,
 }
 
 impl KvSharedPrefix {
@@ -119,6 +122,11 @@ impl KvSharedPrefix {
     /// Return a pure-attention CoW prefix view truncated to `1 <= prefix_len <= self.snap.len`.
     pub(crate) fn slice_stateless(&self, prefix_len: usize) -> Option<Self> {
         if self.has_recurrent_state() || prefix_len == 0 || prefix_len > self.snap.len {
+            return None;
+        }
+        if self.layer_layouts.iter().any(|layout| matches!(*layout, super::LayerLayout::SwaRing { window, ring }
+            if (prefix_len + 1).saturating_sub(window as usize) < self.ring_highwater.saturating_sub(ring as usize)))
+        {
             return None;
         }
         let mut out = self.clone();
@@ -187,10 +195,12 @@ impl KvCache {
         TAKEN.set(TAKEN.get() + 1);
         crate::eval(&self.arrays())?;
         let n = self.layers.len();
-        let cpu = |l: &&KvLayer| self.config.window.is_some() && l.0.device() == Device::Cpu;
-        let whole = self.layers.iter().map(|l| l.as_ref().filter(cpu).cloned()).collect();
+        let whole = self.layers.iter().enumerate().map(|(i, layer)| {
+            layer.as_ref().filter(|l| self.slot_layout(i).ring > 0 && l.0.device() == Device::Cpu).cloned()
+        }).collect();
         Ok(Checkpoint {
             len: self.len,
+            ring_highwater: self.ring_highwater,
             shared_trunk: self.shared_trunk.clone(),
             trunk_len: self.trunk_len,
             empty: self.layers.iter().map(Option::is_none).collect(),
@@ -230,19 +240,24 @@ impl KvCache {
         ck.qwen4_idx_pre = self.qwen4_idx_k.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
         ck.qwen4_pool_pre = self.qwen4_idx_pool.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
         ck.mla_kv_pre = self.mla_kv.iter().map(|l| l.as_ref().and_then(Pre::of)).collect();
-        let layout = self.config.layout();
-        let (s, w, r) = (layout.sinks as usize, layout.window as usize, layout.ring as usize);
-        let a = s.max((ck.len + 1).saturating_sub(w)).max(self.len.saturating_sub(r));
-        let b = ck.len.min((self.len + t).saturating_sub(r));
-        if r == 0 || a >= b {
-            return Ok(());
-        }
-        // real copies (a concatenation, even of one run): a slice would be a view of the
-        // buffer the chunk overwrites in place
-        let runs = row_runs(layout, a, b);
         let mut new: Vec<Vec<Saved>> = vec![vec![]; self.layers.len()];
-        for ((keep, layer), whole) in new.iter_mut().zip(&self.layers).zip(&ck.whole) {
+        for (i, ((keep, layer), whole)) in new.iter_mut().zip(&self.layers).zip(&ck.whole).enumerate() {
+            let layout = self.slot_layout(i);
+            let (s, w, r) = (layout.sinks as usize, layout.window as usize, layout.ring as usize);
+            // Preserve the entire retained history for model rings, including rewind slack.
+            let oldest = if self.config.window.is_some() {
+                (ck.len + 1).saturating_sub(w)
+            } else {
+                ck.len.max(ck.ring_highwater).saturating_sub(r)
+            };
+            let a = s.max(oldest).max(self.len.saturating_sub(r));
+            let b = ck.len.min((self.len + t).saturating_sub(r));
+            if r == 0 || a >= b {
+                continue;
+            }
             if let (Some((KvPlane::Single(k), KvPlane::Single(v))), None) = (layer, whole) {
+                let runs = row_runs(layout, a, b);
+                // Make an evaluated copy before the append can overwrite the source.
                 let parts = [k, v].iter().flat_map(|x| runs.iter().map(|&(row, n)| x.try_slice(2, row, row + n))).collect::<Result<Vec<_>>>()?;
                 keep.push((runs.clone(), Array::try_concatenate(&parts.iter().collect::<Vec<_>>(), 2)?));
             }
@@ -267,6 +282,7 @@ impl KvCache {
     pub(crate) fn rollback(&mut self, ck: Checkpoint) {
         self.invalidate_logical_views();
         self.len = ck.len;
+        self.ring_highwater = ck.ring_highwater;
         self.shared_trunk = ck.shared_trunk;
         self.trunk_len = ck.trunk_len;
         self.mm_trim();
@@ -411,6 +427,10 @@ impl KvCache {
     }
 
     pub(super) fn verify_prefix_stores(&self, prefix_len: usize) -> Result<()> {
+        self.verify_prefix_stores_with_ring_restore(prefix_len, false)
+    }
+
+    pub(super) fn verify_prefix_stores_with_ring_restore(&self, prefix_len: usize, restoring_rings: bool) -> Result<()> {
         if self.poisoned {
             return Err(Error::Unsupported("cannot rewind a poisoned KV cache".into()));
         }
@@ -423,9 +443,21 @@ impl KvCache {
         if self.shared_trunk.is_some() {
             return self.verify_shared_trunk_stores(prefix_len);
         }
-        for (k, v) in self.layers.iter().flatten() {
-            k.verify_rows(prefix_len)?;
-            v.verify_rows(prefix_len)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let Some((k, v)) = layer else { continue };
+            let layout = self.slot_layout(i);
+            if layout.ring > 0 && restoring_rings {
+                continue;
+            }
+            if layout.ring > 0 && prefix_len != 0 && prefix_len != self.len
+                && (prefix_len + 1).saturating_sub(layout.window as usize)
+                    < self.ring_end().saturating_sub(layout.ring as usize)
+            {
+                return Err(Error::Unsupported("prefix rewind target precedes retained SWA ring history".into()));
+            }
+            let rows = prefix_len.min(self.layer_max_rows(i));
+            k.verify_rows(rows)?;
+            v.verify_rows(rows)?;
         }
         for ik in self.qwen4_idx_k.iter().flatten() {
             if ik.shape()[1] < prefix_len {
@@ -459,11 +491,12 @@ impl KvCache {
         self.poisoned = false;
         self.reserve = 0;
         self.len = 0;
+        self.ring_highwater = 0;
         self.mm_trim();
         Ok(())
     }
 
-    /// Rewind a pure-attention full-mode [`KvCache`] to an arbitrary `prefix_len <= self.len` in O(1).
+    /// Rewind a pure-attention cache to a retained prefix in O(1) with respect to sequence length.
     pub fn truncate_stateless(&mut self, prefix_len: usize) -> Result<()> {
         if self.has_recurrent_state() {
             return Err(Error::Unsupported("truncate_stateless requires a pure-attention cache without recurrent state".into()));
@@ -481,6 +514,7 @@ impl KvCache {
         self.spec_steps = None;
         self.capture_spec_steps = false;
         self.qwen4_last_res_hc = None;
+        self.ring_highwater = if prefix_len == 0 || !self.has_swa_rings() { 0 } else { self.ring_end() };
         self.len = prefix_len;
         self.mm_trim();
         Ok(())
@@ -518,7 +552,7 @@ impl KvCache {
         if model.nemotron_h.is_some() {
             return Err(Error::Unsupported(format!("speculative verification is not supported on {} models (no per-step recurrent state snapshots)", model.nh_label())));
         }
-        if let Some(c) = self.config.chunk()
+        if let Some(c) = self.forward_chunk()
             && tokens.len() > c
         {
             return Err(Error::InvalidArgument(format!(
@@ -530,7 +564,8 @@ impl KvCache {
             && (model.config.hybrid.is_some()
                 || model.qwen4.is_some()
                 || model.glm5.is_some()
-                || model.nemochonk.is_some());
+                || model.nemochonk.is_some())
+            || model.inkling2.is_some();
         let res = model.forward(tokens, self, last_only);
         self.capture_spec_steps = false;
         res
@@ -559,9 +594,7 @@ impl KvCache {
             return Ok(());
         }
         if self.inkling2_conv.iter().any(Option::is_some) {
-            return Err(Error::Unsupported(
-                "truncate_speculative is not supported on Inkling2 shortconv caches".into(),
-            ));
+            return self.truncate_inkling2_speculative(keep);
         }
         let steps = self.spec_steps.take().ok_or_else(|| {
             Error::InvalidArgument(
@@ -583,6 +616,33 @@ impl KvCache {
             self.qwen4_ple_conv = steps.qwen4_ple_conv[idx].clone();
             self.qwen4_prev_tokens = steps.qwen4_prev_tokens[idx].clone();
         }
+        self.ring_highwater = if keep == 0 || !self.has_swa_rings() { 0 } else { self.ring_end() };
+        self.len = keep;
+        self.mm_trim();
+        Ok(())
+    }
+
+    fn truncate_inkling2_speculative(&mut self, keep: usize) -> Result<()> {
+        let spec = self.spec_steps.as_ref().ok_or_else(|| {
+            Error::InvalidArgument("truncate_speculative requires a preceding Inkling 2 forward_speculative capture".into())
+        })?;
+        let steps = self.len - spec.base_len;
+        let accepted = keep.checked_sub(spec.base_len).ok_or_else(|| {
+            Error::InvalidArgument(format!("truncate_speculative target {keep} outside captured range {}..{}", spec.base_len, self.len))
+        })?;
+        let conv = spec.lazy_keep.iter().map(|a| {
+            let history = a.shape()[1] - steps;
+            a.try_slice(1, accepted, accepted + history)?.try_copy().map(Some)
+        }).collect::<Result<Vec<_>>>()?;
+        if keep == 0 {
+            self.layers.fill(None);
+            self.inkling2_conv.fill(None);
+            self.ring_highwater = 0;
+        } else {
+            self.inkling2_conv = conv;
+            self.ring_highwater = self.ring_end();
+        }
+        self.spec_steps = None;
         self.len = keep;
         self.mm_trim();
         Ok(())
@@ -628,106 +688,14 @@ impl KvCache {
         self.spec_steps = None;
         self.capture_spec_steps = false;
         self.qwen4_last_res_hc = None;
+        self.ring_highwater = if snap.len == 0 || !self.has_swa_rings() { 0 } else { self.ring_end() };
         self.len = snap.len;
         self.mm_pos = snap.mm_pos.clone();
         self.mm_trim();
         Ok(())
     }
 
-    /// Export a shareable Copy-on-Write [`KvSharedPrefix`] at the current `self.len` boundary.
-    pub(crate) fn export_shared_prefix(&self) -> Result<KvSharedPrefix> {
-        let snap = self.snapshot_prefix()?;
-        let layers = self.export_shared_layers_at(snap.len)?;
-        Ok(KvSharedPrefix {
-            layers,
-            qwen4_idx_k: self.qwen4_idx_k.clone(),
-            qwen4_idx_pool: self.qwen4_idx_pool.clone(),
-            mla_kv: self.mla_kv.clone(),
-            snap,
-            owner_id: self.radix_owner_id,
-            shared_trunk: Arc::new(OnceLock::new()),
-        })
-    }
 
-    /// Export a shareable Copy-on-Write [`KvSharedPrefix`] from an earlier [`KvPrefixSnapshot`]
-    /// (`snap.len <= self.len`) whose KV rows `0..snap.len` remain intact in `self`.
-    pub(crate) fn export_shared_from_snapshot(&self, snap: &KvPrefixSnapshot) -> Result<KvSharedPrefix> {
-        let n = self.layers.len();
-        if snap.linear.len() != n || snap.qwen4_ple_conv.len() != n || snap.inkling2_conv.len() != n {
-            return Err(Error::InvalidArgument("KvPrefixSnapshot layer count mismatch".into()));
-        }
-        self.verify_prefix_stores(snap.len)?;
-        crate::eval(&self.arrays())?;
-        let layers = self.export_shared_layers_at(snap.len)?;
-        Ok(KvSharedPrefix {
-            layers,
-            qwen4_idx_k: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
-            qwen4_idx_pool: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
-            mla_kv: if snap.len == 0 { vec![None; n] } else { self.mla_kv.clone() },
-            snap: snap.clone(),
-            owner_id: self.radix_owner_id,
-            shared_trunk: Arc::new(OnceLock::new()),
-        })
-    }
-
-    /// Export a shareable Copy-on-Write [`KvSharedPrefix`] at `prefix_len <= self.len` on a
-    /// pure-attention cache (`!self.has_recurrent_state()`).
-    pub(crate) fn export_shared_stateless_at(&self, prefix_len: usize) -> Result<KvSharedPrefix> {
-        if self.has_recurrent_state() {
-            return Err(Error::Unsupported("export_shared_stateless_at requires a pure-attention cache".into()));
-        }
-        self.verify_prefix_stores(prefix_len)?;
-        crate::eval(&self.arrays())?;
-        let n = self.layers.len();
-        let layers = self.export_shared_layers_at(prefix_len)?;
-        Ok(KvSharedPrefix {
-            layers,
-            qwen4_idx_k: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
-            qwen4_idx_pool: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
-            mla_kv: if prefix_len == 0 { vec![None; n] } else { self.mla_kv.clone() },
-            snap: KvPrefixSnapshot {
-                len: prefix_len,
-                mm_pos: self.mm_prefix(prefix_len),
-                linear: vec![None; n],
-                qwen4_ple_conv: vec![None; n],
-                qwen4_prev_tokens: Vec::new(),
-                inkling2_conv: vec![None; n],
-            },
-            owner_id: self.radix_owner_id,
-            shared_trunk: Arc::new(OnceLock::new()),
-        })
-    }
-
-    /// Adopt a cross-slot Copy-on-Write [`KvSharedPrefix`] in O(layers) with zero buffer copies.
-    pub(crate) fn import_shared_prefix(&mut self, shared: &KvSharedPrefix) -> Result<()> {
-        if self.config.window.is_some() {
-            return Err(Error::Unsupported("shared prefix import is not supported on sliding-window KV caches".into()));
-        }
-        let n = self.layers.len();
-        if shared.layers.len() != n || shared.mla_kv.len() != n || shared.snap.linear.len() != n {
-            return Err(Error::InvalidArgument("KvSharedPrefix layer count mismatch".into()));
-        }
-        if self.try_adopt_shared_trunk(shared) {
-            return Ok(());
-        }
-        self.clear_shared_trunk();
-        self.poisoned = false;
-        self.reserve = 0;
-        self.layers = shared.layers.clone();
-        self.qwen4_idx_k = shared.qwen4_idx_k.clone();
-        self.qwen4_idx_pool = shared.qwen4_idx_pool.clone();
-        self.mla_kv = shared.mla_kv.clone();
-        self.linear = shared.snap.linear.clone();
-        self.qwen4_ple_conv = shared.snap.qwen4_ple_conv.clone();
-        self.qwen4_prev_tokens = shared.snap.qwen4_prev_tokens.clone();
-        self.inkling2_conv = shared.snap.inkling2_conv.clone();
-        self.spec_steps = None;
-        self.capture_spec_steps = false;
-        self.len = shared.snap.len;
-        self.mm_pos = shared.snap.mm_pos.clone();
-        self.mm_trim();
-        Ok(())
-    }
 }
 
 /// Canonical recurrent-state predicate shared by [`KvCache`] and [`KvSharedPrefix`].

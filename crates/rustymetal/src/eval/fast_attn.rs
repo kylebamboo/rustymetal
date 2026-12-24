@@ -1,8 +1,8 @@
 //! Tier T1 `simdgroup_matrix` Flash Attention prefill (`D in {64, 72, 128, 256, 512}`) and
-//! split-K decode P·V (`Tq <= 4`, or `Tq <= 16` when prefill grid `< 64` TGs) dispatch (`ExecMode::Fast`).
+//! split-K decode P·V (`Tq <= 15`, or `Tq <= 16` when prefill grid `< 64` TGs) dispatch (`ExecMode::Fast`).
 
 use super::NodeEncoder;
-use super::params::{ATTN_DECODE_MAX_TQ, T1_FLASH_MIN_TQ as PARAMS_FLASH_MIN_TQ};
+use super::params::{T1_FLASH_MIN_TQ as PARAMS_FLASH_MIN_TQ, T1FlashAttnParams};
 use crate::alloc::Storage;
 use crate::array::{Array, AttnMask};
 use crate::layout::kv_head_stride;
@@ -13,47 +13,7 @@ use std::sync::Arc;
 /// Minimum query sequence length (`Tq`) for T1 `simdgroup_matrix` flash prefill.
 pub(crate) const T1_FLASH_MIN_TQ: usize = PARAMS_FLASH_MIN_TQ;
 /// Maximum query sequence length (`Tq`) for T1 split-K decode P·V.
-pub(crate) const T1_DECODE_SPLITK_MAX_TQ: usize = ATTN_DECODE_MAX_TQ;
-
-struct T1FlashAttnParams {
-    b: u32,
-    h: u32,
-    hkv: u32,
-    tq: u32,
-    tk: u32,
-    d: u32,
-    offset: u32,
-    window: u32,
-    /// 0 = None, 1 = Causal (optional window), 2 = BidirectionalWindow (`|i - j| <= window`).
-    mask_mode: u32,
-    /// 1 when the Q/K/V element offsets and the head stride are 4-element aligned (vec4 loads).
-    vec4: u32,
-    scale: f32,
-    kv_hs: u64,
-    k_off: u64,
-    v_off: u64,
-}
-
-impl T1FlashAttnParams {
-    fn to_bytes(&self) -> [u8; 72] {
-        let mut out = [0u8; 72];
-        out[0..4].copy_from_slice(&self.b.to_ne_bytes());
-        out[4..8].copy_from_slice(&self.h.to_ne_bytes());
-        out[8..12].copy_from_slice(&self.hkv.to_ne_bytes());
-        out[12..16].copy_from_slice(&self.tq.to_ne_bytes());
-        out[16..20].copy_from_slice(&self.tk.to_ne_bytes());
-        out[20..24].copy_from_slice(&self.d.to_ne_bytes());
-        out[24..28].copy_from_slice(&self.offset.to_ne_bytes());
-        out[28..32].copy_from_slice(&self.window.to_ne_bytes());
-        out[32..36].copy_from_slice(&self.mask_mode.to_ne_bytes());
-        out[36..40].copy_from_slice(&self.vec4.to_ne_bytes());
-        out[40..44].copy_from_slice(&self.scale.to_ne_bytes());
-        out[48..56].copy_from_slice(&self.kv_hs.to_ne_bytes());
-        out[56..64].copy_from_slice(&self.k_off.to_ne_bytes());
-        out[64..72].copy_from_slice(&self.v_off.to_ne_bytes());
-        out
-    }
-}
+pub(crate) use super::params::T1_DECODE_SPLITK_MAX_TQ;
 
 struct T1FlashAttnAsymParams {
     b: u32,
@@ -149,11 +109,11 @@ fn bidirectional_refused() -> Error {
 
 /// Deterministic Split-K split count for `t1_attn_flash_decode*` given a target TG count
 /// (`[128..=512]`, default `256`): retains at least `min_keys` keys/split (`16` when
-/// `d == 512 && rows <= 16`, `64` otherwise) and split cap `2..=32`.
+/// `d == 512 && rows <= 16`, `64` otherwise) and split cap `1..=32`.
 #[inline]
 pub(crate) fn flash_decode_splits_with(vis_est: usize, rows: usize, d: usize, target_tgs: usize) -> usize {
     let min_keys = if d == 512 && rows <= 16 { 16 } else { 64 };
-    (vis_est / min_keys).clamp(1, (target_tgs.div_ceil(rows.max(1))).clamp(2, 32))
+    (vis_est / min_keys).clamp(1, target_tgs.div_ceil(rows.max(1)).clamp(1, 32))
 }
 
 /// Deterministic Split-K split count for `t1_attn_flash_decode*` using active Tier T1 thresholds.
@@ -175,7 +135,7 @@ fn encode_flash_decode(
     ctx: &kernels::Context,
     enc: &NodeEncoder<'_>,
     scale_bits: u32,
-    mask: AttnMask,
+    (mask, ring): (AttnMask, u32),
     node: &Array,
     inputs: &[Array],
     ins: &[Arc<Storage>],
@@ -205,8 +165,9 @@ fn encode_flash_decode(
         AttnMask::Causal { offset, window } => (1u32, offset, window),
         AttnMask::BidirectionalWindow { .. } => return Err(bidirectional_refused()),
     };
+    let tk = if ring == 0 { tk } else { offset as usize + tq };
     if let Some(n) = super::fast_attn_mq::try_encode_flash_decode_mq(
-        ctx, enc, scale_bits, (causal, offset, window), node, inputs, ins, out, scratch, kv_hs, gated,
+        ctx, enc, scale_bits, (causal, offset, window, ring), node, inputs, ins, out, scratch, kv_hs, gated,
     )? {
         return Ok(n);
     }
@@ -224,7 +185,7 @@ fn encode_flash_decode(
         )
     } else {
         let dt = crate::kvcache::kernel_dt(node.dtype(), k.dtype());
-        (d as u32, 0u32, format!("t1_attn_flash_decode_d{d}_{dt}"))
+        (d as u32, ring, format!("t1_attn_flash_decode_d{d}_{dt}"))
     };
 
     let fp = T1FlashDecodeParams {
@@ -295,9 +256,17 @@ fn record_fallback(fell_back: bool) { LAST_FAST_ATTN_FALLBACK.with(|c| c.set(fel
 /// Whether the most recent `fast_attn::encode_gpu` call on this thread fell back to Tier-2.
 pub(super) fn take_last_fallback() -> bool { LAST_FAST_ATTN_FALLBACK.with(|c| c.replace(false)) }
 
+pub(super) fn flash_ring_prim(scale_bits: u32, mask: AttnMask, ring: u32) -> Result<crate::array::Prim> {
+    let AttnMask::Causal { offset, window } = mask else {
+        return Err(Error::Internal("FastFlashAttention ring requires a causal window".into()));
+    };
+    let layout = crate::kvcache::KvLayout { sinks: 0, window, ring };
+    Ok(crate::array::Prim::KvAttention { scale_bits, offset, layout, quant: None, flash: true })
+}
+
 /// Encode `Prim::FastFlashAttention` on GPU:
 /// - Prefill (`Tq >= 16`, `D in {64, 72, 128, 256, 512}`): `t1_attn_flash_prefill_d{D}_{dt}`
-/// - Decode (`Tq <= 4`, or `Tq <= 16` with prefill grid `< 64` TGs, `D in {64, 128, 256, 512}`,
+/// - Decode (`Tq <= 15`, or `Tq <= 16` with prefill grid `< 64` TGs, `D in {64, 128, 256, 512}`,
 ///   dense `Tk >= 1` or packed `KvQuant::Q8`):
 ///   2-dispatch register-resident `t1_attn_flash_decode` + `t1_attn_flash_decode_reduce`
 /// - Otherwise falls back cleanly to T2 `flash::encode_gpu` (`D <= 512`, every D this node takes: the
@@ -307,7 +276,7 @@ pub(crate) fn encode_gpu(
     ctx: &kernels::Context,
     enc: &NodeEncoder<'_>,
     scale_bits: u32,
-    mask: AttnMask,
+    (mask, ring): (AttnMask, u32),
     node: &Array,
     inputs: &[Array],
     ins: &[Arc<Storage>],
@@ -379,7 +348,7 @@ pub(crate) fn encode_gpu(
         && (super::params::use_t1_flash_decode(tq, tk, is_q8) || small_tq_decode)
         && matches!(d, 64 | 128 | 256 | 512)
     {
-        return encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch, false);
+        return encode_flash_decode(ctx, enc, scale_bits, (mask, ring), node, inputs, ins, out, scratch, false);
     }
 
     // Exact bidirectional attention returns positive zero for an empty key sequence.
@@ -389,6 +358,9 @@ pub(crate) fn encode_gpu(
         || !matches!(d, 64 | 72 | 128 | 256 | 512)
     {
         record_fallback(true);
+        if ring > 0 {
+            return crate::kvcache::encode_gpu((ctx, enc), flash_ring_prim(scale_bits, mask, ring)?, node, inputs, ins, out, scratch);
+        }
         if !is_bi_window && d <= crate::flash::MAX_D {
             let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
             return crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch);
@@ -419,13 +391,14 @@ pub(crate) fn encode_gpu(
         h: h as u32,
         hkv: hkv as u32,
         tq: tq as u32,
-        tk: tk as u32,
+        tk: if ring == 0 { tk as u32 } else { offset + tq as u32 },
         d: d as u32,
         offset,
         window,
         mask_mode,
         vec4: u32::from(((q.offset() | k.offset() | v.offset() | kv_hs as usize) & 3) == 0),
         scale: f32::from_bits(scale_bits),
+        ring,
         kv_hs,
         k_off: k.offset() as u64,
         v_off: v.offset() as u64,
@@ -661,7 +634,7 @@ pub(crate) fn encode_flash_decode_gated(
     ctx: &kernels::Context,
     enc: &NodeEncoder<'_>,
     scale_bits: u32,
-    mask: AttnMask,
+    (mask, ring): (AttnMask, u32),
     node: &Array,
     inputs: &[Array],
     ins: &[Arc<Storage>],
@@ -671,7 +644,7 @@ pub(crate) fn encode_flash_decode_gated(
     if inputs.len() != 4 || inputs[0].shape()[2] != 1 || !matches!(inputs[0].shape()[3], 64 | 128 | 256 | 512) || inputs[1].dtype() == crate::Dtype::U32 {
         return Err(Error::Unsupported("gated decode attention needs one query row, D in {64, 128, 256, 512} and dense K/V".into()));
     }
-    encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch, true)
+    encode_flash_decode(ctx, enc, scale_bits, (mask, ring), node, inputs, ins, out, scratch, true)
 }
 
 #[cfg(test)]
@@ -692,32 +665,32 @@ mod tests {
         let want_gated_err = "gated decode attention needs one query row, D in {64, 128, 256, 512} and dense K/V";
         let q_tq2 = Array::from_slice(&[0.25f32; 4 * 64], &[1, 2, 2, 64], Device::Gpu).unwrap();
         let g_tq2 = Array::from_slice(&[0.3f32; 4 * 64], &[1, 2, 128], Device::Gpu).unwrap();
-        let bad_tq = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask }, Dtype::F32, vec![1, 2, 128], Device::Gpu, vec![q_tq2, k1.clone(), v1.clone(), g_tq2]).unwrap();
+        let bad_tq = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask, ring: 0 }, Dtype::F32, vec![1, 2, 128], Device::Gpu, vec![q_tq2, k1.clone(), v1.clone(), g_tq2]).unwrap();
         assert!(matches!(bad_tq.to_vec(), Err(Error::Unsupported(m)) if m == want_gated_err));
 
         let q_d32 = Array::from_slice(&[0.25f32; 2 * 32], &[1, 2, 1, 32], Device::Gpu).unwrap();
         let k_d32 = Array::from_slice(&[0.125f32; 16 * 32], &[1, 1, 16, 32], Device::Gpu).unwrap();
         let g_d32 = Array::from_slice(&[0.3f32; 2 * 32], &[1, 1, 64], Device::Gpu).unwrap();
-        let bad_d = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask }, Dtype::F32, vec![1, 1, 64], Device::Gpu, vec![q_d32, k_d32.clone(), k_d32, g_d32]).unwrap();
+        let bad_d = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask, ring: 0 }, Dtype::F32, vec![1, 1, 64], Device::Gpu, vec![q_d32, k_d32.clone(), k_d32, g_d32]).unwrap();
         assert!(matches!(bad_d.to_vec(), Err(Error::Unsupported(m)) if m == want_gated_err));
 
         let k_u32 = Array::from_indices(&[0u32; 16 * 64], &[1, 1, 16, 64], Device::Gpu).unwrap();
-        let bad_u32 = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask }, Dtype::F32, vec![1, 1, 128], Device::Gpu, vec![q1.clone(), k_u32.clone(), k_u32, g1.clone()]).unwrap();
+        let bad_u32 = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask, ring: 0 }, Dtype::F32, vec![1, 1, 128], Device::Gpu, vec![q1.clone(), k_u32.clone(), k_u32, g1.clone()]).unwrap();
         assert!(matches!(bad_u32.to_vec(), Err(Error::Unsupported(m)) if m == want_gated_err));
 
         let k_unstrided = Array::from_slice(&[0.125f32; 16 * 64], &[1, 1, 64, 16], Device::Gpu).unwrap().try_transpose(&[0, 1, 3, 2]).unwrap();
-        let bad_hs = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask }, Dtype::F32, vec![1, 1, 128], Device::Gpu, vec![q1.clone(), k_unstrided, v1.clone(), g1.clone()]).unwrap();
+        let bad_hs = Array::op(Prim::FastFlashDecodeGated { scale_bits, mask, ring: 0 }, Dtype::F32, vec![1, 1, 128], Device::Gpu, vec![q1.clone(), k_unstrided, v1.clone(), g1.clone()]).unwrap();
         assert!(matches!(bad_hs.to_vec(), Err(Error::Internal(m)) if m == "gated decode attention needs head-strided K/V (refused at op construction)"));
 
         let q_asym_bad = Array::from_slice(&[0.1f32; 128], &[1, 1, 1, 128], Device::Gpu).unwrap();
         let v_asym_bad = Array::from_slice(&[0.1f32; 64], &[1, 1, 1, 64], Device::Gpu).unwrap();
-        let bad_asym = Array::op(Prim::FastFlashAttention { scale_bits, mask: AttnMask::None }, Dtype::F32, vec![1, 1, 1, 64], Device::Gpu, vec![q_asym_bad.clone(), q_asym_bad, v_asym_bad]).unwrap();
+        let bad_asym = Array::op(Prim::FastFlashAttention { scale_bits, mask: AttnMask::None, ring: 0 }, Dtype::F32, vec![1, 1, 1, 64], Device::Gpu, vec![q_asym_bad.clone(), q_asym_bad, v_asym_bad]).unwrap();
         assert!(matches!(bad_asym.to_vec(), Err(Error::Unsupported(m)) if m == "asymmetric FastFlashAttention requires simdgroup_f16_f32 and DK=192, DV=128, got DK=128, DV=64"));
 
         let q_mis = Array::from_slice(&[0.1f32; 193], &[193], Device::Gpu).unwrap().try_slice(0, 1, 193).unwrap().try_reshape(&[1, 1, 1, 192]).unwrap();
         let k_192 = Array::from_slice(&[0.1f32; 192], &[1, 1, 1, 192], Device::Gpu).unwrap();
         let v_128 = Array::from_slice(&[0.1f32; 128], &[1, 1, 1, 128], Device::Gpu).unwrap();
-        let bad_align = Array::op(Prim::FastFlashAttention { scale_bits, mask: AttnMask::None }, Dtype::F32, vec![1, 1, 1, 128], Device::Gpu, vec![q_mis, k_192, v_128]).unwrap();
+        let bad_align = Array::op(Prim::FastFlashAttention { scale_bits, mask: AttnMask::None, ring: 0 }, Dtype::F32, vec![1, 1, 1, 128], Device::Gpu, vec![q_mis, k_192, v_128]).unwrap();
         assert!(matches!(bad_align.to_vec(), Err(Error::Unsupported(m)) if m == "asymmetric FastFlashAttention requires 4-element aligned Q/K/V offsets and head strides"));
 
         let dec1 = Array::try_fast_flash_attention(&q1, &k1, &v1, 0.125, mask).unwrap();
@@ -727,6 +700,13 @@ mod tests {
         let fg1 = Array::try_fast_flash_decode_gated(&q1, &k1, &v1, &g1, 0.125, mask).unwrap();
         let fg2 = Array::try_fast_flash_decode_gated(&q1, &k1, &v1, &g1, 0.125, mask).unwrap();
         assert_eq!(fg1.to_bits().unwrap(), fg2.to_bits().unwrap());
+    }
+
+    #[test]
+    fn flash_decode_splits_writes_directly_at_target_occupancy() {
+        assert_eq!(super::flash_decode_splits_with(4096, 255, 128, 256), 2);
+        assert_eq!(super::flash_decode_splits_with(4096, 256, 128, 256), 1);
+        assert_eq!(super::flash_decode_splits_with(4096, 257, 128, 256), 1);
     }
 
     #[test]

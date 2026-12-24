@@ -8,6 +8,8 @@
 use super::{KvCache, KvLayer, KvPlane, NewKv};
 use crate::array::Array;
 use crate::layout::kv_head_stride;
+use super::checkpoint::{KvPrefixSnapshot, KvSharedPrefix};
+use std::sync::OnceLock;
 use crate::{Dtype, Error, Result};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -619,3 +621,107 @@ impl KvCache {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "shared_trunk_tests.rs"]
 mod tests;
+
+impl KvCache {
+    /// Export a shareable Copy-on-Write [`KvSharedPrefix`] at the current `self.len` boundary.
+    pub(crate) fn export_shared_prefix(&self) -> Result<KvSharedPrefix> {
+        let snap = self.snapshot_prefix()?;
+        let layers = self.export_shared_layers_at(snap.len)?;
+        Ok(KvSharedPrefix {
+            layers,
+            layer_layouts: self.layer_layouts.clone(),
+            ring_highwater: self.ring_end(),
+            qwen4_idx_k: self.qwen4_idx_k.clone(),
+            qwen4_idx_pool: self.qwen4_idx_pool.clone(),
+            mla_kv: self.mla_kv.clone(),
+            snap,
+            owner_id: self.radix_owner_id,
+            shared_trunk: Arc::new(OnceLock::new()),
+        })
+    }
+
+    /// Export a shareable Copy-on-Write [`KvSharedPrefix`] from an earlier [`KvPrefixSnapshot`]
+    /// (`snap.len <= self.len`) whose KV rows `0..snap.len` remain intact in `self`.
+    pub(crate) fn export_shared_from_snapshot(&self, snap: &KvPrefixSnapshot) -> Result<KvSharedPrefix> {
+        let n = self.layers.len();
+        if snap.linear.len() != n || snap.qwen4_ple_conv.len() != n || snap.inkling2_conv.len() != n {
+            return Err(Error::InvalidArgument("KvPrefixSnapshot layer count mismatch".into()));
+        }
+        self.verify_prefix_stores(snap.len)?;
+        crate::eval(&self.arrays())?;
+        let layers = self.export_shared_layers_at(snap.len)?;
+        Ok(KvSharedPrefix {
+            layers,
+            layer_layouts: self.layer_layouts.clone(),
+            ring_highwater: self.ring_end(),
+            qwen4_idx_k: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
+            qwen4_idx_pool: if snap.len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
+            mla_kv: if snap.len == 0 { vec![None; n] } else { self.mla_kv.clone() },
+            snap: snap.clone(),
+            owner_id: self.radix_owner_id,
+            shared_trunk: Arc::new(OnceLock::new()),
+        })
+    }
+
+    /// Export a shareable Copy-on-Write [`KvSharedPrefix`] at `prefix_len <= self.len` on a
+    /// pure-attention cache (`!self.has_recurrent_state()`).
+    pub(crate) fn export_shared_stateless_at(&self, prefix_len: usize) -> Result<KvSharedPrefix> {
+        if self.has_recurrent_state() {
+            return Err(Error::Unsupported("export_shared_stateless_at requires a pure-attention cache".into()));
+        }
+        self.verify_prefix_stores(prefix_len)?;
+        crate::eval(&self.arrays())?;
+        let n = self.layers.len();
+        let layers = self.export_shared_layers_at(prefix_len)?;
+        Ok(KvSharedPrefix {
+            layers,
+            layer_layouts: self.layer_layouts.clone(),
+            ring_highwater: self.ring_end(),
+            qwen4_idx_k: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_k.clone() },
+            qwen4_idx_pool: if prefix_len == 0 { vec![None; n] } else { self.qwen4_idx_pool.clone() },
+            mla_kv: if prefix_len == 0 { vec![None; n] } else { self.mla_kv.clone() },
+            snap: KvPrefixSnapshot {
+                len: prefix_len,
+                mm_pos: self.mm_prefix(prefix_len),
+                linear: vec![None; n],
+                qwen4_ple_conv: vec![None; n],
+                qwen4_prev_tokens: Vec::new(),
+                inkling2_conv: vec![None; n],
+            },
+            owner_id: self.radix_owner_id,
+            shared_trunk: Arc::new(OnceLock::new()),
+        })
+    }
+
+    /// Adopt a cross-slot Copy-on-Write [`KvSharedPrefix`] in O(layers) with zero buffer copies.
+    pub(crate) fn import_shared_prefix(&mut self, shared: &KvSharedPrefix) -> Result<()> {
+        if self.config.window.is_some() {
+            return Err(Error::Unsupported("shared prefix import is not supported on sliding-window KV caches".into()));
+        }
+        let n = self.layers.len();
+        if shared.layer_layouts != self.layer_layouts || shared.layers.len() != n || shared.mla_kv.len() != n || shared.snap.linear.len() != n {
+            return Err(Error::InvalidArgument("KvSharedPrefix layer count mismatch".into()));
+        }
+        if self.try_adopt_shared_trunk(shared) {
+            return Ok(());
+        }
+        self.clear_shared_trunk();
+        self.poisoned = false;
+        self.reserve = 0;
+        self.layers = shared.layers.clone();
+        self.qwen4_idx_k = shared.qwen4_idx_k.clone();
+        self.qwen4_idx_pool = shared.qwen4_idx_pool.clone();
+        self.mla_kv = shared.mla_kv.clone();
+        self.linear = shared.snap.linear.clone();
+        self.qwen4_ple_conv = shared.snap.qwen4_ple_conv.clone();
+        self.qwen4_prev_tokens = shared.snap.qwen4_prev_tokens.clone();
+        self.inkling2_conv = shared.snap.inkling2_conv.clone();
+        self.spec_steps = None;
+        self.capture_spec_steps = false;
+        self.len = shared.snap.len;
+        self.ring_highwater = if self.len > 0 && self.has_swa_rings() { shared.ring_highwater } else { 0 };
+        self.mm_pos = shared.snap.mm_pos.clone();
+        self.mm_trim();
+        Ok(())
+    }
+}

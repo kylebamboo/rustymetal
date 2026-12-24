@@ -201,9 +201,9 @@ pub(crate) fn check_mask(mask: AttnMask) -> Result<(bool, u32)> {
 /// Static, deterministic dispatch target for contiguous TQ4 / TqK8V4 attention.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Tq4Dispatch {
-    /// Tier T1 Split-K FlashDecode (`msl/fast/flash_decode_tq4_t1.metal`, GPU `t <= 4`).
+    /// Tier T1 Split-K FlashDecode (`msl/fast/flash_decode_tq4_t1.metal`, GPU `t <= 16`).
     T1FlashDecode,
-    /// Decode + T1 `simdgroup_matrix` Flash Prefill + `R_V^T` (`GPU`, `fast_attn`, `t >= 16`).
+    /// Decode + T1 `simdgroup_matrix` Flash Prefill + `R_V^T` (`GPU`, `fast_attn`, `t >= 17`).
     T1FlashPrefillDecoded,
     /// Decode + T2 Flash Prefill + `R_V^T` (`AttnImpl::Flash`, `t > 4`, zero score scratch).
     T2FlashPrefillDecoded,
@@ -221,7 +221,7 @@ pub(crate) fn select_tq4_dispatch(
 ) -> Tq4Dispatch {
     if fast_attn
         && device == Device::Gpu
-        && t <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ
+        && t <= 16
         && matches!(d, 64 | 128 | 256 | 512)
     {
         Tq4Dispatch::T1FlashDecode
@@ -231,7 +231,7 @@ pub(crate) fn select_tq4_dispatch(
         && matches!(d, 64 | 128 | 256 | 512)
     {
         Tq4Dispatch::T1FlashPrefillDecoded
-    } else if attn == AttnImpl::Flash && t > crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ {
+    } else if attn == AttnImpl::Flash && t > crate::eval::params::ATTN_DECODE_MAX_TQ {
         Tq4Dispatch::T2FlashPrefillDecoded
     } else {
         Tq4Dispatch::T2Exact
@@ -570,7 +570,7 @@ pub(crate) fn paged_attention_layer_tq4(
         (KvPlane::Tq4 { qs: k_qs, meta: k_meta }, KvPlane::Tq4 { qs: v_qs, meta: v_meta }) => {
             if attn == AttnImpl::Flash
                 && q.device() == Device::Gpu
-                && q.shape()[2] <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ
+                && q.shape()[2] <= crate::eval::params::ATTN_DECODE_MAX_TQ
             {
                 Array::try_fast_tq4_flash_decode_paged(
                     q, k_qs, Some(k_meta), v_qs, v_meta, block_table, seq_lens, offsets, scale, block_size, layer_u32, false,
@@ -584,7 +584,7 @@ pub(crate) fn paged_attention_layer_tq4(
         (KvPlane::Single(k_q8), KvPlane::Tq4 { qs: v_qs, meta: v_meta }) => {
             if attn == AttnImpl::Flash
                 && q.device() == Device::Gpu
-                && q.shape()[2] <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ
+                && q.shape()[2] <= crate::eval::params::ATTN_DECODE_MAX_TQ
             {
                 Array::try_fast_tq4_flash_decode_paged(
                     q, k_q8, None, v_qs, v_meta, block_table, seq_lens, offsets, scale, block_size, layer_u32, true,
@@ -616,7 +616,7 @@ pub(crate) fn paged_attention_layer_tq4(
                 let qs = q.try_slice(0, s, s + 1)?;
                 let o = if attn == AttnImpl::Flash
                     && q.device() == Device::Gpu
-                    && qs.shape()[2] <= crate::eval::fast_attn::T1_DECODE_SPLITK_MAX_TQ
+                    && qs.shape()[2] <= crate::eval::params::ATTN_DECODE_MAX_TQ
                 {
                     Array::try_fast_flash_attention_q8(&qs, &ks, &vs, scale, AttnMask::Causal { offset: off, window: 0 })?
                 } else {

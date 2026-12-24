@@ -30,7 +30,7 @@ pub use wsp_probe::{
     check_inkling2_router_drift_worst_slot, probe_inkling2_accum_only,
     probe_inkling2_accum_only_with_router, probe_inkling2_router_only, probe_inkling2_step,
 };
-pub(crate) use rel_attn::{encode_gpu as encode_rel_sink_gpu, run_cpu as run_rel_sink_cpu};
+pub(crate) use rel_attn::{encode_gpu as encode_rel_sink_gpu, run_cpu as run_rel_sink_cpu, rel_sink_ring};
 
 const TANH_SPLIT: f32 = 0.625;
 const TANH_P0: f32 = -3.333_328e-1;
@@ -79,6 +79,19 @@ impl Inkling2Config {
             None => n_phys,
             Some(l) => n_phys + (l.num_passes - 1) * (l.core_end - l.core_start),
         }
+    }
+
+    pub(crate) fn slot_is_swa(&self, slot: usize) -> bool {
+        let physical = if slot < self.is_swa.len() {
+            slot
+        } else if let Some(lp) = &self.loop_cfg {
+            let core_len = lp.core_end.saturating_sub(lp.core_start);
+            let Some(index) = (slot - self.is_swa.len()).checked_rem(core_len) else { return false };
+            lp.core_start + index
+        } else {
+            return false;
+        };
+        self.is_swa.get(physical).copied().unwrap_or(false)
     }
 
     /// Concatenated shortconv channel width per logical slot: `2 * (H_kv * D_h) + 2 * D`.
@@ -403,6 +416,44 @@ pub fn shortconv(
     dynamic: Option<&Array>,
 ) -> Result<(Array, Array)> {
     shortconv_mode(past, cur, w, dynamic, false)
+}
+
+/// Speculative verify keeps the concatenated convolution inputs so rollback can select a
+/// boundary by slicing the already evaluated history once per virtual slot.
+fn shortconv_capture(
+    past: &Array, cur: &Array, w: &ShortConvWeight, dynamic: Option<&Array>, fast: bool, capture: bool,
+) -> Result<(Array, Array)> {
+    let (out, next) = shortconv_mode(past, cur, w, dynamic, fast)?;
+    if capture {
+        let history = Array::try_concatenate(&[past, &cur.try_astype(Dtype::F32)?], 1)?;
+        Ok((out, history))
+    } else {
+        Ok((out, next))
+    }
+}
+
+type KvPairs = Vec<Option<(Array, Array)>>;
+
+fn commit_speculative(
+    ca: &mut crate::kvcache::KvCache, kv: KvPairs, conv: Vec<Option<Array>>, t: usize, history: usize,
+) -> Result<()> {
+    let base_len = ca.len();
+    let live = conv.iter().map(|slot| {
+        slot.as_ref().map(|a| a.try_slice(1, t, t + history)?.try_copy()).transpose()
+    }).collect::<Result<_>>()?;
+    let mut lazy_keep = Vec::with_capacity(conv.len());
+    for slot in conv {
+        lazy_keep.push(slot.ok_or_else(|| Error::Internal("missing Inkling 2 speculative shortconv history".into()))?);
+    }
+    ca.commit_inkling2(kv, live, t);
+    ca.spec_steps = Some(crate::kvcache::KvSpecSteps {
+        base_len,
+        linear: Vec::new(),
+        lazy_keep,
+        qwen4_ple_conv: Vec::new(),
+        qwen4_prev_tokens: Vec::new(),
+    });
+    Ok(())
 }
 
 /// As [`shortconv`], optionally using the fused Tier T1 Metal kernel (`fast = true` on GPU).

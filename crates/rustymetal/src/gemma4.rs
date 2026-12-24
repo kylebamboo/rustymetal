@@ -512,7 +512,7 @@ fn gemma4_layer(
             None => { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_noncausal(AttnImpl::Exact.attend(&q, ka, va, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, ka, va, &env.img_spans, offset, window)? }
             Some(ca) => {
                 let o = ca.attend_readonly(donor as u32, &q, kb, vb, t, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
-                if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_noncausal(o, &q, &ka.try_slice(2, 0, env.need)?, &va.try_slice(2, 0, env.need)?, &env.img_spans, offset, window)? }
+                if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(kb, vb)?; image_rows_from_cache(o, &q, ka, va, ca, donor, env, window)? }
             }
         }
     } else {
@@ -536,7 +536,7 @@ fn gemma4_layer(
             }
             Some(ca) => {
                 let (o, kv) = ca.attend_window_mode(i, &q, &k, &v, 1.0, window, model.attn_impl, model.exec_mode == crate::ExecMode::Fast)?;
-                let o = if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(&kv.0, &kv.1)?; image_rows_noncausal(o, &q, &ka.try_slice(2, 0, env.need)?, &va.try_slice(2, 0, env.need)?, &env.img_spans, offset, window)? };
+                let o = if env.img_spans.is_empty() { o } else { let (ka, va) = crate::kvcache::tq4::single_planes_for_vision(&kv.0, &kv.1)?; image_rows_from_cache(o, &q, ka, va, ca, i, env, window)? };
                 new_kv.push(Some(kv));
                 o
             }
@@ -634,6 +634,15 @@ pub(super) fn image_spans(model: &LlamaModel, tokens: &[u32]) -> Result<Vec<(usi
         v.push((a, e));
     }
     Ok(v)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn image_rows_from_cache(o: Array, q: &Array, k: &Array, v: &Array, ca: &KvCache, slot: usize, env: &Gemma4Env, window: u32) -> Result<Array> {
+    let offset = ca.len();
+    let start = if window == 0 { 0 } else { (offset + 1).saturating_sub(window as usize) & !255 };
+    let k = ca.layer_rows(slot, k, start, env.need)?;
+    let v = ca.layer_rows(slot, v, start, env.need)?;
+    image_rows_noncausal(o, q, &k, &v, &env.img_spans, offset - start, window)
 }
 
 /// Recompute the attention rows of each image span with the image block visible in both

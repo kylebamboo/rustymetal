@@ -112,7 +112,7 @@ pub(crate) enum Prim {
     /// Tier T1 fast gathered GGUF matmul (`ExecMode::Fast`, `simdgroup_matrix`).
     FastGatherGgufMatmul(reference::gguf::GgufFormat),
     /// Tier T1 fast `simdgroup_matrix` flash attention (`ExecMode::Fast`, prefill `Tq >= 16`).
-    FastFlashAttention { scale_bits: u32, mask: AttnMask },
+    FastFlashAttention { scale_bits: u32, mask: AttnMask, ring: u32 },
     /// Tier T1 pointer-array batched Split-K FlashDecoding across `B` slots (`[1, M_tot, H * D]`).
     FastFlashDecodeBatch { scale_bits: u32, num_slots: u16, max_vis: u32 },
     /// Tier T1 Split-K Radix-Trunk MMA / 2-segment decode over a shared native-`F16` KV trunk
@@ -284,7 +284,7 @@ pub(crate) enum Prim {
     /// Tier T1 split-K decode attention of one query row with the pre-`o_proj` gate folded into the reduce
     /// (`ExecMode::Fast`): inputs `[q, k, v, gate [B, 1, H * D]]` as `FastFlashAttention` plus the gate; output
     /// `[B, 1, H * D]` = `R(R(o) * R(sigmoid(gate)))`. Built only by `Array::try_fast_flash_decode_gated`.
-    FastFlashDecodeGated { scale_bits: u32, mask: AttnMask },
+    FastFlashDecodeGated { scale_bits: u32, mask: AttnMask, ring: u32 },
     /// Tier T2 exact Multi-head Latent Attention (MLA) over compressed single-head latent KV cache
     /// (`Q: [B, H, Tq, Dk]`, `kv_lat: [B, 1, Tk, Dk]`, `V = kv_lat[..., :dv]`).
     MlaAttention { dv: u32, scale_bits: u32, offset: u32, causal: bool },

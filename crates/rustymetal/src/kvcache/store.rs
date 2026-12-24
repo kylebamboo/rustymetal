@@ -5,9 +5,10 @@
 //! f32 queries: each is defined as the f32 op over `k.astype(F32)`, `v.astype(F32)`, and its
 //! kernels read the 16-bit rows in place (pipeline names from [`kernel_dt`]).
 
-use super::{DEFAULT_WINDOW_CHUNK, KV_GROWTH_STEP, KV_MIN_CAPACITY, KvCache, KvCacheConfig, KvLayout, KvQuant, tq4};
+use super::{DEFAULT_WINDOW_CHUNK, KV_GROWTH_STEP, KV_MIN_CAPACITY, KvCache, KvCacheConfig, KvLayer, KvLayout, KvPlane, KvQuant, tq4};
 use crate::array::{Array, invalid};
-use crate::{Dtype, Error, Result};
+use crate::{Device, Dtype, Error, Result};
+use super::rewind::{HostTensorBlob, LinearBlob};
 
 /// Parse a KV storage dtype as the `generate` CLI takes it (`--kv-dtype`): `bf16` or `f16` (or
 /// `fp16`, `half`; a 16-bit store, f32 activations only), `f32` (or `fp32`: the f32 cache of an
@@ -317,6 +318,189 @@ impl crate::nn::LlamaModel {
 }
 
 impl KvCache {
+    pub(crate) fn slot_layout(&self, i: usize) -> KvLayout {
+        match self.layer_layouts[i] {
+            super::LayerLayout::Full => self.config.layout(),
+            super::LayerLayout::SwaRing { window, ring } => KvLayout { sinks: 0, window, ring },
+        }
+    }
+
+    pub(crate) fn layer_max_rows(&self, i: usize) -> usize {
+        let layout = self.slot_layout(i);
+        if layout.ring > 0 { layout.sinks as usize + layout.ring as usize } else { usize::MAX }
+    }
+
+    pub(crate) fn has_swa_rings(&self) -> bool {
+        self.layer_layouts.iter().any(|layout| matches!(layout, super::LayerLayout::SwaRing { .. }))
+    }
+
+    pub(crate) fn ring_chunk_cap(&self) -> Option<usize> {
+        self.layer_layouts.iter().filter_map(|layout| match *layout {
+            super::LayerLayout::Full => None,
+            super::LayerLayout::SwaRing { window, ring } => Some((ring - window) as usize + 1),
+        }).min()
+    }
+
+    pub(crate) fn forward_chunk(&self) -> Option<usize> {
+        self.config.chunk().into_iter().chain(self.ring_chunk_cap()).min()
+    }
+
+    fn check_slot_chunk(&self, i: usize, t: usize) -> Result<()> {
+        if let super::LayerLayout::SwaRing { window, ring } = self.layer_layouts[i]
+            && t > (ring - window) as usize + 1
+        {
+            return Err(invalid(format!("SWA ring of {ring} rows cannot serve {t} query rows with window {window}")));
+        }
+        Ok(())
+    }
+
+    /// Oldest position potentially evicted by appends, including rejected rows.
+    pub(crate) fn ring_end(&self) -> usize {
+        self.len.max(self.ring_highwater)
+    }
+
+    /// Gather a logical key interval in row order. Any evicted leading rows are masked by the
+    /// caller; zero-fill them to preserve the attention schedule's alignment.
+    pub(crate) fn layer_rows(&self, i: usize, store: &Array, start: usize, end: usize) -> Result<Array> {
+        let layout = self.slot_layout(i);
+        if layout.ring == 0 || end.max(self.ring_end()) <= layout.ring as usize {
+            return store.try_slice(2, start, end);
+        }
+        let retained = start.max(end.max(self.ring_end()).saturating_sub(layout.ring as usize));
+        let mut parts = Vec::new();
+        if retained > start {
+            let sh = store.shape();
+            parts.push(Array::scalar(0.0, store.device())?.try_astype(store.dtype())?
+                .try_broadcast_to(&[sh[0], sh[1], retained - start, sh[3]])?);
+        }
+        for (row, len) in super::row_runs(layout, retained, end) {
+            parts.push(store.try_slice(2, row, row + len)?);
+        }
+        if parts.len() == 1 {
+            Ok(parts.swap_remove(0))
+        } else {
+            Array::try_concatenate(&parts.iter().collect::<Vec<_>>(), 2)
+        }
+    }
+
+    /// Append new K/V rows (`[1, Hkv, T, D]`) into single-plane layer `i` (dense / affine Q8/Q4).
+    pub(crate) fn append_kv_raw(&self, i: usize, k: &Array, v: &Array) -> Result<(Array, Array)> {
+        let cfg = &self.config;
+        let lq = self.effective_layer_quant(i);
+        let (offset, t) = (self.len.saturating_sub(self.trunk_len), k.shape()[2]);
+        let (need, hkv) = (offset + t, k.shape()[1]);
+        let layout = self.slot_layout(i);
+        self.check_slot_chunk(i, t)?;
+        let (kn, vn) = match lq {
+            Some(qz) => (k.try_kv_quantize(qz)?, v.try_kv_quantize(qz)?),
+            None => (self.store_rows(k)?, self.store_rows(v)?),
+        };
+        let target = if self.shared_trunk.is_some() {
+            cfg.rows_at(need.max(self.reserve.saturating_sub(self.trunk_len)))
+        } else {
+            self.rows_at(need).min(self.layer_max_rows(i))
+        };
+        let fit = need.min(self.layer_max_rows(i));
+        let append = |buf: Option<&Array>, new: &Array| -> Result<Array> {
+            let mut store = match buf {
+                Some(b) if b.shape()[2] >= fit && (self.reserve == 0 || b.shape()[2] >= target) && (layout.ring > 0 || b.shape()[2] <= target || !b.is_shared_beyond(2)) => b.clone(),
+                _ => {
+                    let w = new.shape()[3];
+                    let zero = if new.dtype() == Dtype::U32 {
+                        Array::from_indices(&[0], &[1, 1, 1, 1], new.device())?
+                    } else {
+                        Array::scalar(0.0, new.device())?.try_astype(new.dtype())?
+                    };
+                    let (s, r) = (layout.sinks as usize, layout.ring as usize);
+                    let old = buf.map_or(0, |b| offset.min(b.shape()[2]));
+                    if old == offset && (r == 0 || need <= s + r) {
+                        let mut parts = vec![];
+                        if let Some(b) = buf.filter(|_| old > 0) {
+                            parts.push(b.try_slice(2, 0, old)?);
+                        }
+                        parts.push(new.clone());
+                        if target > need {
+                            parts.push(zero.try_broadcast_to(&[1, hkv, target - need, w])?);
+                        }
+                        let refs: Vec<&Array> = parts.iter().collect();
+                        return Array::try_concatenate(&refs, 2);
+                    }
+                    let zeros = zero.try_broadcast_to(&[1, hkv, target, w])?.try_contiguous()?;
+                    match buf {
+                        Some(b) if offset > 0 => Array::try_write_slice(&zeros, &b.try_slice(2, 0, offset.min(b.shape()[2]))?, 2, 0)?,
+                        _ => zeros,
+                    }
+                }
+            };
+            let mut src = 0;
+            for (row, n) in super::row_runs(layout, offset, need) {
+                store = Array::try_write_slice(&store, &new.try_slice(2, src, src + n)?, 2, row)?;
+                src += n;
+            }
+            Ok(store)
+        };
+        let (pk, pv) = match &self.layers[i] {
+            Some((KvPlane::Single(a), KvPlane::Single(b))) => (Some(a), Some(b)),
+            None => (None, None),
+            Some(_) => return Err(Error::Internal("append_kv_raw called on TQ4 layer".into())),
+        };
+        Ok((append(pk, &kn)?, append(pv, &vn)?))
+    }
+
+    pub(super) fn capture_swa_pair(&self, i: usize) -> Result<LinearBlob> {
+        let (k, v) = self.stores(i).ok_or_else(|| Error::Internal("missing SWA ring at checkpoint".into()))?;
+        let layout = self.slot_layout(i);
+        let start = self.len.saturating_sub(layout.window as usize)
+            .max(self.ring_end().saturating_sub(layout.ring as usize));
+        Ok(LinearBlob {
+            conv: HostTensorBlob::capture(&self.layer_rows(i, k, start, self.len)?)?,
+            s: HostTensorBlob::capture(&self.layer_rows(i, v, start, self.len)?)?,
+        })
+    }
+
+    pub(super) fn valid_swa_pair(&self, i: usize, len: usize, pair: Option<&LinearBlob>) -> bool {
+        let (Some((k, v)), Some(pair)) = (self.stores(i), pair) else { return false };
+        let layout = self.slot_layout(i);
+        let valid = |store: &Array, blob: &HostTensorBlob| match blob.shape.as_slice() {
+            [_, _, rows, _] => *rows >= len.min(layout.window.saturating_sub(1) as usize)
+                && *rows <= len.min(layout.ring as usize)
+                && blob.validate_against(store.dtype(), &[store.shape()[0], store.shape()[1], *rows, store.shape()[3]]),
+            _ => false,
+        };
+        valid(k, &pair.conv) && valid(v, &pair.s) && pair.conv.shape[2] == pair.s.shape[2]
+    }
+
+    pub(super) fn restore_swa_pairs(&self, len: usize, pairs: &[Option<LinearBlob>], device: Device) -> Result<(Vec<(usize, KvLayer)>, usize)> {
+        let mut layers = Vec::new();
+        let mut highwater = 0;
+        for (i, pair) in pairs.iter().enumerate() {
+            let (layout, Some(pair)) = (self.slot_layout(i), pair) else { continue };
+            if layout.ring == 0 {
+                continue;
+            }
+            let ring = layout.ring as usize;
+            let start = len - pair.conv.shape[2];
+            let restore = |blob: &HostTensorBlob| -> Result<KvPlane> {
+                let source = blob.restore(device)?;
+                let sh = source.shape();
+                let zero = Array::scalar(0.0, device)?.try_astype(source.dtype())?;
+                let mut dest = zero.try_broadcast_to(&[sh[0], sh[1], len.min(ring), sh[3]])?.try_contiguous()?;
+                let mut at = 0;
+                for (row, rows) in super::row_runs(layout, start, len) {
+                    dest = Array::try_write_slice(&dest, &source.try_slice(2, at, at + rows)?, 2, row)?;
+                    at += rows;
+                }
+                dest.eval()?;
+                Ok(KvPlane::Single(dest))
+            };
+            if start > 0 {
+                highwater = highwater.max(start + ring);
+            }
+            layers.push((i, (restore(&pair.conv)?, restore(&pair.s)?)));
+        }
+        Ok((layers, highwater))
+    }
+
     /// An empty cache for model `m` in mode `config` (`LlamaModel::new_cache_with`): the mode
     /// validated against the model's head dim and activation dtype.
     pub(crate) fn for_model(m: &crate::nn::LlamaModel, config: KvCacheConfig) -> Result<KvCache> {
@@ -367,15 +551,41 @@ impl KvCache {
         }
         config.validate(m.config.head_dim)?;
         config.check_activation(m.activation_dtype())?;
+        let (cache, valid) = Self::init_model_layout(m, config);
+        if !valid {
+            return Err(Error::Unsupported("SWA ring exceeds 2^32-1 rows".into()));
+        }
+        Ok(cache)
+    }
+
+    pub(crate) fn init_model_layout(m: &crate::nn::LlamaModel, config: KvCacheConfig) -> (KvCache, bool) {
         let mut cache = KvCache::new(m.cache_layers(), config);
-        cache.allow_shared_trunk = m.supports_shared_kv_trunk()
+        let mut valid = true;
+        for (i, slot) in cache.layer_layouts.iter_mut().enumerate() {
+            let window = if let Some(g4) = &m.gemma4 {
+                g4.config.is_swa.get(i).copied().unwrap_or(false).then_some(g4.config.sliding_window)
+            } else if let Some(mu) = &m.muse {
+                mu.config.is_swa.get(i).copied().unwrap_or(false).then_some(mu.config.sliding_window)
+            } else if let Some(ink) = &m.inkling2 {
+                ink.config.slot_is_swa(i).then_some(ink.config.sliding_window)
+            } else {
+                None
+            };
+            if let Some(window) = window.filter(|&w| w != 0) {
+                match (u32::try_from(window), u32::try_from(super::swa_ring_rows(window, config.prefill_chunk))) {
+                    (Ok(window), Ok(ring)) => *slot = super::LayerLayout::SwaRing { window, ring },
+                    _ => valid = false,
+                }
+            }
+        }
+        cache.allow_shared_trunk = !cache.has_swa_rings() && m.supports_shared_kv_trunk()
             && config.window.is_none()
             && config.quant.is_none()
             && config.store_dt(m.activation_dtype()) == Dtype::F16;
         if let Some(boundary) = m.tq4_boundary() {
             cache.tq4_boundary = boundary;
         }
-        Ok(cache)
+        (cache, valid)
     }
 
     /// A call's new K or V rows as the cache stores them: rounded to a 16-bit store dtype

@@ -258,20 +258,20 @@ fn nemotron_h_mamba2_0ulp_and_spec_refusal() {
     assert!(matches!(err, Error::Unsupported(ref m) if m.contains("speculative verification is not supported on") && m.contains("models (no per-step recurrent state snapshots)")), "{err:?}");
 }
 
-#[test]
-fn gemma4_swa_donor_kv_0ulp_and_window_refusal() {
-    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _g = super::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let p = TmpPath::new("rmx-rw-g4", "g4.gguf");
-    let (d, im, h, hd_swa, hd_glo, n_layers, shared, d_ple, vocab) = (32, 32, 2, 8, 16, 4, 2, 8, 32);
+#[path = "swa_wrap.rs"]
+mod swa_wrap;
+
+fn write_gemma4_ring_fixture(p: &Path, with_shared: bool) {
+    let (d, im, h, hd_swa, hd_glo, n_layers, vocab) = (32, 32, 2, 64, 64, 4, 32);
+    let (shared, d_ple) = if with_shared { (2, 8) } else { (0, 0) };
     let is_swa = vec![true, false, true, false];
-    let hkv = vec![2u32, 1, 0, 0];
-    let md = vec![
+    let hkv = if with_shared { vec![2u32, 1, 0, 0] } else { vec![2u32, 1, 2, 1] };
+    let mut md = vec![
         ("general.architecture".into(), Value::String("gemma4".into())),
         ("gemma4.block_count".into(), Value::U32(n_layers as u32)),
-        ("gemma4.context_length".into(), Value::U32(128)),
+        ("gemma4.context_length".into(), Value::U32(4096)),
         ("gemma4.embedding_length".into(), Value::U32(d as u32)),
-        ("gemma4.feed_forward_length".into(), Value::Array(ArrayValue::I32(vec![im as i32, im as i32, (2 * im) as i32, (2 * im) as i32]))),
+        ("gemma4.feed_forward_length".into(), Value::Array(ArrayValue::I32((0..n_layers).map(|i| if i < n_layers - shared { im as i32 } else { (2 * im) as i32 }).collect()))),
         ("gemma4.attention.head_count".into(), Value::U32(h as u32)),
         ("gemma4.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(hkv.clone()))),
         ("gemma4.attention.key_length".into(), Value::U32(hd_glo as u32)),
@@ -289,6 +289,9 @@ fn gemma4_swa_donor_kv_0ulp_and_window_refusal() {
         ("gemma4.vocab_size".into(), Value::U32(vocab as u32)),
         ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String((0..vocab).map(|i| format!("t{i}")).collect()))),
     ];
+    if !with_shared {
+        md.retain(|(key, _)| key != "gemma4.embedding_length_per_layer_input");
+    }
     let mut r = Rng::new(501);
     let mut specs = Vec::new();
     let mut blobs = Vec::new();
@@ -299,16 +302,18 @@ fn gemma4_swa_donor_kv_0ulp_and_window_refusal() {
     };
     push("token_embd.weight".into(), vec![d, vocab], 0.0);
     push("output_norm.weight".into(), vec![d], 1.0);
-    push("per_layer_token_embd.weight".into(), vec![n_layers * d_ple, vocab], 0.0);
-    push("per_layer_model_proj.weight".into(), vec![d, n_layers * d_ple], 0.0);
-    push("per_layer_proj_norm.weight".into(), vec![d_ple], 1.0);
+    if with_shared {
+        push("per_layer_token_embd.weight".into(), vec![n_layers * d_ple, vocab], 0.0);
+        push("per_layer_model_proj.weight".into(), vec![d, n_layers * d_ple], 0.0);
+        push("per_layer_proj_norm.weight".into(), vec![d_ple], 1.0);
+    }
     for i in 0..n_layers {
         let nm = |s: &str| format!("blk.{i}.{s}");
         let hd = if is_swa[i] { hd_swa } else { hd_glo };
-        let fi = if i < 2 { im } else { 2 * im };
+        let fi = if i < n_layers - shared { im } else { 2 * im };
         push(nm("attn_norm.weight"), vec![d], 1.0);
         push(nm("attn_q.weight"), vec![d, h * hd], 0.0);
-        if i < 2 {
+        if i < n_layers - shared {
             let hk = hkv[i] as usize;
             push(nm("attn_k.weight"), vec![d, hk * hd], 0.0);
             push(nm("attn_v.weight"), vec![d, hk * hd], 0.0);
@@ -322,17 +327,26 @@ fn gemma4_swa_donor_kv_0ulp_and_window_refusal() {
         push(nm("ffn_up.weight"), vec![d, fi], 0.0);
         push(nm("ffn_down.weight"), vec![fi, d], 0.0);
         push(nm("post_ffw_norm.weight"), vec![d], 1.0);
-        push(nm("inp_gate.weight"), vec![d, d_ple], 0.0);
-        push(nm("proj.weight"), vec![d_ple, d], 0.0);
-        push(nm("post_norm.weight"), vec![d], 1.0);
+        if with_shared {
+            push(nm("inp_gate.weight"), vec![d, d_ple], 0.0);
+            push(nm("proj.weight"), vec![d_ple, d], 0.0);
+            push(nm("post_norm.weight"), vec![d], 1.0);
+        }
         push(nm("layer_output_scale.weight"), vec![1], 0.9);
     }
-    let mut w = GgufWriter::new(std::fs::File::create(&p).unwrap(), &md, specs).unwrap();
+    let mut w = GgufWriter::new(std::fs::File::create(p).unwrap(), &md, specs).unwrap();
     for b in &blobs {
         w.write_tensor(b).unwrap();
     }
     w.finish().unwrap();
+}
 
+#[test]
+fn gemma4_swa_donor_kv_0ulp_and_window_refusal() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = super::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let p = TmpPath::new("rmx-rw-g4", "g4.gguf");
+    write_gemma4_ring_fixture(&p, true);
     let mut model = Gguf::open(&p, Device::Gpu).unwrap().load_model().unwrap();
     model.exec_mode = ExecMode::Exact;
     // Prefix length 6 > SWA window W=4, rewind to 6, continue past W!
@@ -596,49 +610,51 @@ fn glm5_kda_mla_dsa_0ulp_rewind() {
     assert_recurrent_rewind_0ulp(&mut model, &[2, 6, 10, 14, 18], &[22, 26, 30], &[34, 38, 42], "glm5-kda-mla-dsa");
 }
 
-#[test]
-fn inkling2_conv_0ulp_rewind() {
-    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _g = super::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let p = TmpPath::new("rmx-rw-ink2", "ink2.gguf");
-    let (d, h, hkv, hd, d_rel, rel_ext, swa_w) = (32, 4, 2, 8, 4, 8, 4);
-    let (n_layers, res_blk, k_conv, n_exp, top_k, im, v_pad, v_unpad) = (6, 2, 4, 4, 2, 32, 64, 50);
-    let is_swa = vec![true, false, true, false, true, false];
-    let md = vec![
-        ("general.architecture".into(), Value::String("inkling2".into())),
-        ("inkling2.block_count".into(), Value::U32(n_layers as u32)),
-        ("inkling2.context_length".into(), Value::U32(128)),
-        ("inkling2.embedding_length".into(), Value::U32(d as u32)),
-        ("inkling2.feed_forward_length".into(), Value::U32(im as u32)),
-        ("inkling2.attention.head_count".into(), Value::Array(ArrayValue::U32(vec![h as u32; n_layers]))),
-        ("inkling2.attention.head_count_kv".into(), Value::Array(ArrayValue::U32(vec![hkv as u32; n_layers]))),
-        ("inkling2.attention.key_length".into(), Value::U32(hd as u32)),
-        ("inkling2.attention.value_length".into(), Value::U32(hd as u32)),
-        ("inkling2.attention.key_length_swa".into(), Value::U32(hd as u32)),
-        ("inkling2.attention.value_length_swa".into(), Value::U32(hd as u32)),
-        ("inkling2.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
-        ("inkling2.rope.dimension_count".into(), Value::U32(0)),
-        ("inkling2.vocab_size".into(), Value::U32(v_pad as u32)),
-        ("inkling2.vocab_size_unpadded".into(), Value::U32(v_unpad as u32)),
-        ("inkling2.expert_count".into(), Value::U32(n_exp as u32)),
-        ("inkling2.expert_used_count".into(), Value::U32(top_k as u32)),
-        ("inkling2.expert_feed_forward_length".into(), Value::U32(im as u32)),
-        ("inkling2.expert_weights_scale".into(), Value::F32(8.0)),
-        ("inkling2.activation.situ_beta".into(), Value::F32(4.0)),
-        ("inkling2.activation.situ_linear_beta".into(), Value::F32(25.0)),
-        ("inkling2.attn_res.block_size".into(), Value::U32(res_blk as u32)),
-        ("inkling2.shortconv.l_cache".into(), Value::U32(k_conv as u32)),
-        ("inkling2.final_logit_softcapping".into(), Value::F32(30.0)),
-        ("inkling2.attention.sliding_window".into(), Value::U32(swa_w as u32)),
-        ("inkling2.attention.sliding_window_pattern".into(), Value::Array(ArrayValue::Bool(is_swa.clone()))),
-        ("inkling2.attention.relative_length".into(), Value::U32(d_rel as u32)),
-        ("inkling2.attention.relative_extent".into(), Value::U32(rel_ext as u32)),
-        ("inkling2.attention.qk_clip".into(), Value::F32(6.0)),
-        ("inkling2.attention.relative_clip".into(), Value::F32(3.0)),
-        ("inkling2.attention.log_scale_floor".into(), Value::U32(3)),
-        ("inkling2.attention.log_scale_alpha".into(), Value::F32(0.25)),
+fn write_inkling2_ring_fixture(p: &Path, hd: usize, looped: bool) {
+    let (d, h, hkv, d_rel, rel_ext, swa_w) = (32, 4, 2, 4, 8, 4);
+    let (n_layers, res_blk, k_conv, n_exp, top_k, im, v_pad, v_unpad) = (if looped { 12 } else { 6 }, 2, 4, 4, 2, 32, 64, 50);
+    let is_swa: Vec<_> = (0..n_layers).map(|i| if looped { (2..6).contains(&i) } else { i % 2 == 0 }).collect();
+    let arch = if looped { "inkling2_loop" } else { "inkling2" };
+    let key = |s: &str| format!("{arch}.{s}");
+    let mut md = vec![
+        ("general.architecture".into(), Value::String(arch.into())),
+        (key("block_count"), Value::U32(n_layers as u32)),
+        (key("context_length"), Value::U32(4096)),
+        (key("embedding_length"), Value::U32(d as u32)),
+        (key("feed_forward_length"), Value::U32(im as u32)),
+        (key("attention.head_count"), Value::Array(ArrayValue::U32(vec![h as u32; n_layers]))),
+        (key("attention.head_count_kv"), Value::Array(ArrayValue::U32(vec![hkv as u32; n_layers]))),
+        (key("attention.key_length"), Value::U32(hd as u32)),
+        (key("attention.value_length"), Value::U32(hd as u32)),
+        (key("attention.key_length_swa"), Value::U32(hd as u32)),
+        (key("attention.value_length_swa"), Value::U32(hd as u32)),
+        (key("attention.layer_norm_rms_epsilon"), Value::F32(1e-6)),
+        (key("rope.dimension_count"), Value::U32(0)),
+        (key("vocab_size"), Value::U32(v_pad as u32)),
+        (key("vocab_size_unpadded"), Value::U32(v_unpad as u32)),
+        (key("expert_count"), Value::U32(n_exp as u32)),
+        (key("expert_used_count"), Value::U32(top_k as u32)),
+        (key("expert_feed_forward_length"), Value::U32(im as u32)),
+        (key("expert_weights_scale"), Value::F32(8.0)),
+        (key("activation.situ_beta"), Value::F32(4.0)),
+        (key("activation.situ_linear_beta"), Value::F32(25.0)),
+        (key("attn_res.block_size"), Value::U32(res_blk as u32)),
+        (key("shortconv.l_cache"), Value::U32(k_conv as u32)),
+        (key("final_logit_softcapping"), Value::F32(30.0)),
+        (key("attention.sliding_window"), Value::U32(swa_w as u32)),
+        (key("attention.sliding_window_pattern"), Value::Array(ArrayValue::Bool(is_swa.clone()))),
+        (key("attention.relative_length"), Value::U32(d_rel as u32)),
+        (key("attention.relative_extent"), Value::U32(rel_ext as u32)),
+        (key("attention.qk_clip"), Value::F32(6.0)),
+        (key("attention.relative_clip"), Value::F32(3.0)),
+        (key("attention.log_scale_floor"), Value::U32(3)),
+        (key("attention.log_scale_alpha"), Value::F32(0.25)),
         ("tokenizer.ggml.tokens".into(), Value::Array(ArrayValue::String((0..v_unpad).map(|i| format!("t{i}")).collect()))),
     ];
+    if looped {
+        md.extend([("loop.start", 2), ("loop.end", 6), ("loop.count", 10), ("loop.gate_rank", 4)]
+            .map(|(name, value)| (key(name), Value::U32(value))));
+    }
     let mut r = Rng::new(801);
     let mut specs = Vec::new();
     let mut blobs = Vec::new();
@@ -689,12 +705,30 @@ fn inkling2_conv_0ulp_rewind() {
         add(nm("ffn_gate_up_exps.weight"), vec![d, 2 * im, n_exp], 0.3);
         add(nm("ffn_down_exps.weight"), vec![im, d, n_exp], 0.3);
     }
-    let mut w = GgufWriter::new(std::fs::File::create(&p).unwrap(), &md, specs).unwrap();
+    if looped {
+        for i in 2..6 {
+            add(format!("blk.{i}.loop_msg_query.weight"), vec![d, 4], 0.3);
+            for branch in ["q", "k", "v", "ffn"] {
+                let name = |part| format!("blk.{i}.loop_{branch}_ctrl_{part}.weight");
+                add(name("down"), vec![2 * d, 4], 0.3);
+                add(name("gain"), vec![4, d], 0.3);
+                add(name("forget"), vec![4, d], 0.3);
+            }
+        }
+    }
+    let mut w = GgufWriter::new(std::fs::File::create(p).unwrap(), &md, specs).unwrap();
     for b in &blobs {
         w.write_tensor(b).unwrap();
     }
     w.finish().unwrap();
+}
 
+#[test]
+fn inkling2_conv_0ulp_rewind() {
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = super::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let p = TmpPath::new("rmx-rw-ink2", "ink2.gguf");
+    write_inkling2_ring_fixture(&p, 8, false);
     let mut model = Gguf::open(&p, Device::Gpu).unwrap().load_model().unwrap();
     assert_recurrent_rewind_0ulp(&mut model, &[1, 5, 9, 13, 17, 21], &[25, 29, 33], &[35, 39, 43], "inkling2");
 }
