@@ -7,6 +7,8 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- `wsp cache-prelude` streams Exact-mode layers from supported HF safetensors directories through a two-slot ring, without mapping weights, and writes a `wsp-prelude-v1` activation file. [WSP CLI](docs/CLI_WSP.md#7-cli-rustymetal-wsp-cache-prelude)
+- WSP mutation refuses file-mapped storage across supported architectures. C11/Python session creation and restoration detach mapped float targets. Routed-expert column edits and JSON replay require opt-in. [WSP contract](docs/FP_CONTRACT_WSP.md#84-editop-rounding-special-value-rules--rollback-wspops-wspsession-wspmutate)
 - `serve` uses a per-request MTP depth controller in single-slot and batched decode, with caps for context length and live concurrency. `--pruned-draft-head` optionally loads an RMVF table to narrow eligible greedy draft projections. Target verification keeps the full vocabulary. [Serving reference](docs/SERVE_REFERENCE.md#speculative-decoding)
 - `wsp edit` checks candidates against both the post-replay baseline and the stock model. `--max-cum-kl` sets the stock KL ceiling, and `edits.json` reports cumulative guard metrics. [WSP CLI](docs/CLI_WSP.md#step-and-cumulative-acceptance-guards)
 - Fast GPU attention fuses Q/K RMSNorm, RoPE, and the head transpose on eligible layers at sequence lengths of at least two. Gemma 4 also fuses unit V RMSNorm on non-shared layers and uses a Q-only variant on shared-KV layers. [Attention contract](docs/fp-contract/attention.md#fast-qkv-rmsnorm-rope-and-transpose)

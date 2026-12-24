@@ -143,6 +143,13 @@ continues). Streaming needs mapped weights: `--no-mmap` cannot be combined with 
 (exit `2`) and exits `1` if `--offload auto` planned `StreamEngramOnly`; `--prefetch` applies to resident
 mapped weights only and prints a note when a table is streamed.
 
+### Streaming WSP calibration
+
+`wsp cache-prelude` reads HF shards without mapping them. It uses dedicated handles,
+attempts Darwin `F_NOCACHE`, and streams the requested layers through two unpooled
+slots. For in-memory WSP mutation, mapped float targets must be detached before the
+edit session captures them. [WSP CLI](CLI_WSP.md#7-cli-rustymetal-wsp-cache-prelude)
+
 ## Safety
 
 - The mapping is `MAP_PRIVATE`: a write by the process would land in an anonymous copy-on-write page and never reach

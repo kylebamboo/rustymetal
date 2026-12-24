@@ -43,7 +43,7 @@ Refused at load: sliding-window attention (`attention.sliding_window`), the deci
 (`decision_block_count`), any other gating function, attention layers of different head counts, partial RoPE
 (`rope.dimension_count` below the head size), an unknown tensor name. Not supported on the loaded model (an
 `Unsupported` error naming "LFM2"): LoRA / IA3 adapters and fine-tuning, residual steering and tapping, `excise`,
-speculative decoding (`--draft-model`, n-gram lookup) and context shift (the conv state keeps no per-step snapshots).
+WSP weight editing, speculative decoding (`--draft-model`, n-gram lookup) and context shift (the conv state keeps no per-step snapshots).
 `lfm2` (dense) is tested on a synthetic file only; no real dense LFM2 file has been run.
 
 ## 2. Tokenizer and chat template

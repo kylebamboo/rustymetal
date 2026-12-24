@@ -122,3 +122,30 @@ on float unstacked experts are refused. The destination is replaced after the wr
 finishes successfully.
 [Converter](../crates/rustymetal/src/hf_to_gguf/glm_loop/mod.rs) ·
 [Expert decoding and streaming](../crates/rustymetal/src/hf_to_gguf/glm_loop/io.rs)
+
+### Streamed WSP prelude
+
+The HF GLM Loop prelude accepts `1 <= slot <= loop_start` within
+the physical layer count and requires `hc_mult == 1`. It runs Exact MLA and, when
+configured, DSA with `index_kpool == 1`. A shared DSA layer requires a preceding
+`full` producer and a populated index entry for that group at execution. The cached
+output is the residual after layer `slot - 1`, rounded to BF16 if necessary.
+[Prelude cache schema](FP_CONTRACT_WSP.md#13-streamed-exact-prelude-cache)
+
+For routed layers the planner checks the router shape `[n_routed_experts, hidden_size]`,
+the optional correction-bias shape `[n_routed_experts]`, and each gate/up/down projection's
+expert count and coverage. A stacked projection must have that leading dimension.
+An unstacked projection needs every numbered expert from 0 through `n_routed_experts - 1`.
+
+For unstacked MXFP8, each E4M3 weight uses an `F8_E8M0` or `U8` scale per 32 input
+columns, with scale rows either per output row or per 32 output rows. The input width
+must be divisible by 32. The loader checks shape and byte lengths and rejects `0xff`
+scale bytes and non-finite decoded elements. For scale exponents `e = 0, 1` it
+multiplies the decoded value by `2^-64` then `2^(e-63)` using reference F32 multiply,
+so a subnormal scale operand never enters the DAZ path. For `e >= 2` it multiplies
+once by the F32 scale `2^(e-127)`. Each multiply follows the
+[T2 F32 rules](FP_CONTRACT.md#f32-arithmetic-semantics-referenceops), treating
+subnormal inputs as signed zero (DAZ) and flushing tiny results to signed zero
+before rounding (FTZ). The loader narrows each finite result to BF16 with
+[round-to-nearest-even](FP_CONTRACT.md#conversions) before creating the dense expert
+stack. [GLM-5.4 prelude executor](../crates/rustymetal/src/wsp/prelude_glm5.rs)

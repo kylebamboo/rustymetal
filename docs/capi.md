@@ -240,7 +240,11 @@ Python: `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwa
 `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`,
 `edits_json() -> dict`, `seed_protected_direction(layer, target, dir_f64)` and
 `scale_expert_scalar(layer, expert, scale)`; `WspSession` aliases `WeightEditSession`.
-`rx_wsp_session_new` calls `check_wsp_supported` and, when the model is Inkling 2, `detach_mapped_float_wsp_targets` before `WeightEditSession::new`.
+Both `rx_wsp_session_new` and `rx_wsp_session_load_state` check WSP support and detach mapped
+float WSP targets before constructing or restoring the session. The C11 and Python bindings
+use the default routed-expert guard. Routed-expert column apply calls and state replay
+containing those operations return `RX_ERR_UNSUPPORTED`. Gemma 4 expert-scalar edits are
+governed by the scalar validation above.
 Full flag/ABI notes: [CLI_WSP.md](CLI_WSP.md).
 
 ### Execution mode
