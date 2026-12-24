@@ -43,6 +43,7 @@ sampling & prompt options:
   --allow-mmproj-mismatch          Override non-structural --mmproj task/name-tag mismatch warning
   --image FILE                     Image for the prompt (repeatable; JPEG/PNG/GIF/BMP/WebP; needs --mmproj):
                                    each image goes before the prompt text, as the reference CLI does
+  --audio FILE                     16 kHz WAV audio clip for the prompt (repeatable; needs an audio --mmproj)
   --raw                            Skip automatic chat template wrapping
   --add-special                    Prepend configured BOS/special tokens (requires --raw)
 
@@ -115,6 +116,7 @@ pub struct GenerateArgs {
     pub img_max: Option<usize>,
     pub allow_mmproj_mismatch: bool,
     pub images: Vec<String>,
+    pub audio: Vec<String>,
     pub offload: rustymetal::offload::OffloadOptions,
     pub low_mem: bool,
     pub dir: String,
@@ -155,6 +157,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
     let mut img_max: Option<usize> = None;
     let mut allow_mmproj_mismatch = false;
     let mut images: Vec<String> = Vec::new();
+    let mut audio: Vec<String> = Vec::new();
     let mut offload = rustymetal::offload::OffloadOptions::default();
     let mut low_mem = false;
     let mut only_pos = false;
@@ -273,6 +276,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
                 "--image-min-tokens" => img_min = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
                 "--image-max-tokens" => img_max = Some(value.parse().unwrap_or_else(|_| bad("a positive integer"))),
                 "--image" => images.push(value),
+                "--audio" => audio.push(value),
                 _ if rustymetal::offload::cli::is_offload_flag(name.as_str()) => {
                     rustymetal::offload::cli::parse_offload_flag(name.as_str(), &value, &mut offload)
                         .unwrap_or_else(|what| bad(what));
@@ -357,6 +361,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
         img_max,
         allow_mmproj_mismatch,
         images,
+        audio,
         offload,
         low_mem,
         dir,

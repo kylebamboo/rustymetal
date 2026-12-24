@@ -4,7 +4,7 @@
 //! Specification: `docs/FP_CONTRACT_EMBED_RERANK.md`.
 
 use super::chat::json_quote;
-use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs, parse_encoding_format};
+use super::embed_parse::{ParsedEmbedInput, as_media_spans, materialize_span_arrays, parse_embed_inputs_media_with_check, parse_encoding_format};
 use super::engine::SharedScheduler;
 use super::http::{HttpRequest, write_json};
 use super::parse_json_body;
@@ -15,7 +15,7 @@ use crate::embed::{
 use crate::json::Json;
 use crate::nn::LlamaModel;
 use crate::tokenizer::Tokenizer;
-use crate::vision::media::NO_PROJECTOR;
+use crate::vision::media::{NO_AUDIO_PROJECTOR, NO_PROJECTOR};
 use crate::{Error, Result};
 use std::fmt::Write as _;
 use std::net::TcpStream;
@@ -50,10 +50,14 @@ pub(crate) fn run_causal_embed_item(
         return embed_tokens(model, &item.tokens, opts);
     }
     check_causal_embed_inputs_supported(model)?;
-    let store = model
-        .media
-        .as_deref()
-        .ok_or_else(|| Error::InvalidArgument(NO_PROJECTOR.into()))?;
+    let store = model.media.as_deref().ok_or_else(|| {
+        let msg = if item.spans.iter().any(|s| s.modality == crate::mmproj::Modality::Audio) {
+            NO_AUDIO_PROJECTOR
+        } else {
+            NO_PROJECTOR
+        };
+        Error::InvalidArgument(msg.into())
+    })?;
     let mats = materialize_span_arrays(store, &mut item.spans)?;
     let spans = as_media_spans(&mats);
     embed_inputs_embeds(model, &item.tokens, &spans, opts)
@@ -80,7 +84,15 @@ pub fn handle_embeddings(
     let root = parse_json_body(req)?;
     let add_special = root.get("add_special").and_then(Json::as_bool).unwrap_or(true);
     let input_val = root.get("input").or_else(|| root.get("content"));
-    let inputs = parse_embed_inputs(input_val, tok, sched.effective_embed_max_seq(), add_special, sched.vision())?;
+    let inputs = parse_embed_inputs_media_with_check(
+        input_val,
+        tok,
+        sched.effective_embed_max_seq(),
+        add_special,
+        sched.vision(),
+        sched.audio(),
+        |_| Ok(()),
+    )?;
     let encoding_format = parse_encoding_format(&root)?;
 
     let pooling = match root.get("pooling_type").or_else(|| root.get("pooling")).filter(|v| !v.is_null()) {

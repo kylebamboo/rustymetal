@@ -4,7 +4,7 @@ This document pins the numerical semantics for host-side audio preprocessing (Ti
 
 The Exact path composes existing contracted Tier T2 primitives. Fast vision attention can dispatch T1 kernels or fall back to T2 online-softmax attention.
 
-`serve` and `generate` classify a repeatable `--mmproj` and call `vision::attach` only for the vision projector. A `qwen2.5o` audio header is dimension-checked (`audio projection_dim == hidden_size`) and counted in the media byte budget. `log_mel_spectrogram` is this host library (`tests/multimodal/audio_mel.rs`); serve and generate do not call it, and chat audio input is not wired. The embedding endpoint also refuses audio parts.
+`serve`, `embed`, and `generate` classify repeatable `--mmproj` files and attach vision (`vision::attach`) and/or `qwen2.5o` Whisper audio (`audio::attach`) projectors onto a unified [`MediaStore`](../crates/rustymetal/src/vision/media.rs) sharing a single `256 MiB` LRU cache (`AUDIO_BIT = 1 << 29`, zero KV persistence with media handles). Audio inputs are accepted via `--audio <WAV>` (`embed` / `generate`) and `input_audio` / `audio_url` (`data:audio/wav;base64,...`) on `/v1/embeddings` (`<= 4` clips/req, `<= 1500` tokens/clip).
 
 ---
 
@@ -55,6 +55,22 @@ The Exact path composes existing contracted Tier T2 primitives. Fast vision atte
    - `M = max_{t, m} L[t, m]` (global max over the entire chunk)
    - `C[t, m] = max(L[t, m], M - 8.0)` (strictly `max(L, M - 8.0)`, never `max(L, M) - 8.0`)
    - `out[t * 128 + m] = flush(f32((C[t, m] + 4.0) / 4.0))` — row-major `F32` `[T_frames, 128]`.
+
+---
+
+## 2.4 Zero-Crate WAV Decoder & `qwen2.5o` Whisper Audio Tower (`src/audio/`)
+
+1. **Header-before-alloc WAV validation (`audio/wav.rs`):**
+   - `MAX_WAV_BYTES = 16 MiB` (`16_777_216`), `<= 64` RIFF chunks with checked offsets and even RIFF padding, `1..=2` channels, exact `16_000` Hz (no resampling), `data_len % block_align == 0`, `1..=480_000` samples (`<= 30 s`), format tags `0x0001` (PCM 16-bit via `reference::audio::pcm16_to_f32`) and `0x0003` (IEEE float 32-bit, rejecting non-finite samples with index). Stereo channels average to mono via `reference::ops::flush(((l as f64 + r as f64) * 0.5) as f32)`.
+   - `plan_wav` validates all headers and returns the exact token budget with zero PCM heap allocation.
+2. **Conv1D Stem & Single-FMA-Chain im2col (`audio/mel.rs`, `audio/whisper.rs`):**
+   - Dense 3-D `a.conv1d.{0,1}.weight` (`F32`/`F16`/`BF16`, shape `[C_out, C_in, 3]`) are transposed once at load time into tap-major `[C_out, 3 * C_in]` (`[tap0, tap1, tap2]`).
+   - **Conv1 (`128 -> C, k=3, s=1, p=1`):** host im2col `[T_in, 384]` -> one `Linear::forward_with` + GELU (`clip.use_gelu_erf` -> `Erf`, `clip.use_gelu=true`/absent -> `Tanh`, `clip.use_silu=true` and `clip.use_gelu=false` refused fail-closed).
+   - **Conv2 (`C -> C, k=3, s=2, p=1`):** `Prim::Concat` zero-pad (`1` left, `1 + (T_in & 1)` right) + 3 zero-copy stride-2 `Prim::View` taps + `Prim::Concat` (`[T_out, 3 * C]`, `T_out = ceil(T_in / 2)`) -> one `Linear::forward_with` + GELU (single FMA chain; per-tap partial sums are forbidden).
+3. **Chunked Bidirectional Encoder, `AvgPool1d(k=2, s=2)` & Projector:**
+   - Positional table (`a.position_embd.weight`, or host T0 `f64` Whisper sinusoidal fallback) added once after Conv2 + GELU.
+   - Pre-LN bidirectional transformer layers (`optional a.blk.{i}.attn_k.bias`) run chunked attention (`W = clip.audio.n_window / 2`, positive & even, default `100` -> `W = 50`): full chunks batched `[num_chunks, H, W, D]` + tail chunk `[1, H, T_rem, D]` concatenated along time via `nn::activations::bidirectional_attention_unbiased` (`T1` flash in `Fast`, `0-ULP` `Prim::Attention` in `Exact`).
+   - `a.post_ln` -> `AvgPool1d(k=2, s=2)` via zero-copy `(x_even + x_odd) * 0.5` in `F32` (refusing `t < 2` verbatim `"audio avg_pool1d: input length {t} < 2"`) -> `fc_audio` (`mm.a.mlp.{0,2}`, `mm.a.{0,2}`, `mm.a.0`, or `a.proj`) via `Linear::forward_with` -> `F32`.
 
 ---
 

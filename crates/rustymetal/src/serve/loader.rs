@@ -351,6 +351,9 @@ pub(crate) fn load_model_bundle(
         if let Some(vis) = classified.vision {
             crate::vision::attach(&mut model, &tok, &vis.path, cfg.exec_mode, cfg.image_tokens)?;
         }
+        if let Some(aud) = classified.audio {
+            crate::audio::attach(&mut model, &tok, &aud.path, cfg.exec_mode)?;
+        }
     }
     let draft = match cfg.draft_path.as_deref() {
         Some(dp) => {
@@ -502,8 +505,8 @@ pub(crate) fn build_loaded_bundle(
     }
     let media_modalities = if !cfg.mmproj.is_empty() {
         mmproj_modality_count(&cfg.mmproj) as u64
-    } else if model.media.is_some() {
-        1
+    } else if let Some(s) = model.media.as_deref() {
+        (usize::from(s.has_vision()) + usize::from(s.has_audio())).max(1) as u64
     } else {
         0
     };

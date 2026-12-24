@@ -15,13 +15,13 @@ fn store(model: &LlamaModel) -> Result<&crate::vision::media::MediaStore> {
     model.media.as_deref().ok_or_else(|| Error::InvalidArgument("image tokens in the prompt, but no vision projector (--mmproj) is loaded".into()))
 }
 
-/// `toks` with every media id replaced by the image placeholder token.
+/// `toks` with every media id replaced by its modality's placeholder token.
 pub(crate) fn model_tokens<'a>(model: &LlamaModel, toks: &'a [u32]) -> Result<Cow<'a, [u32]>> {
     if !toks.iter().any(|&t| media::is_media(t)) {
         return Ok(Cow::Borrowed(toks));
     }
-    let ph = store(model)?.placeholder();
-    Ok(Cow::Owned(toks.iter().map(|&t| if media::is_media(t) { ph } else { t }).collect()))
+    let st = store(model)?;
+    Ok(Cow::Owned(toks.iter().map(|&t| if media::is_media(t) { st.placeholder_for(t) } else { t }).collect()))
 }
 
 struct Entries<'m>(&'m LlamaModel, HashMap<u32, Arc<MediaEntry>>);

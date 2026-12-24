@@ -6,10 +6,11 @@
 //! Supports multimodal vision (`--image`) and multi-frame video (`--video-frames`, `<= 32` frames,
 //! per-frame ViT bit-identical to single-image) via repeatable `--mmproj`.
 
+use rustymetal::audio::MAX_AUDIO_CLIPS_PER_REQUEST;
 use rustymetal::bert::Pooling;
 use rustymetal::embed::{
     EmbedOptions, EmbedPooling, MediaSpan, concat_frame_embeds, embed_inputs_embeds, embed_tokens,
-    expand_vision_placeholders,
+    expand_media_placeholders, expand_vision_placeholders,
 };
 use rustymetal::encoder::{EncoderModel, is_encoder_path};
 use rustymetal::mmproj::Modality;
@@ -30,12 +31,14 @@ usage:
   rustymetal embed [OPTIONS] <model-dir-or.gguf> --batch-file <FILE>
   rustymetal embed [OPTIONS] <model-dir-or.gguf> --mmproj <VIS.gguf> [--text <PREFIX>] --image <IMG>
   rustymetal embed [OPTIONS] <model-dir-or.gguf> --mmproj <VIS.gguf> [--text <PREFIX>] --video-frames <F1,F2,...>
+  rustymetal embed [OPTIONS] <model-dir-or.gguf> --mmproj <AUD.gguf> [--text <PREFIX>] --audio <WAV>
 
 options:
   -t, --text TEXT               Input text to embed (repeatable for batched encoding, or prefix for media)
   -f, --batch-file FILE         Read one input text per non-empty line from FILE
   --image PATH                  Image file to embed (repeatable up to 16; requires vision --mmproj)
   --video-frames PATH[,PATH..]  Ordered video frame image(s) (repeatable or comma-separated, up to 32)
+  --audio PATH                  16 kHz WAV audio clip to embed (repeatable up to 4; requires audio --mmproj)
   --embeddings, --embedding     Embeddings mode (default for embed; accepted for CLI parity)
   --pooling MODE                Pooling mode: auto|mean|cls|last|none (default: auto from config)
   --dimensions N                Optional Matryoshka truncation width (1..=embedding_dim)
@@ -56,6 +59,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
     let mut batch_file: Option<String> = None;
     let mut images: Vec<PathBuf> = Vec::new();
     let mut video_frames: Vec<PathBuf> = Vec::new();
+    let mut audio_files: Vec<PathBuf> = Vec::new();
     let mut pooling: Option<Pooling> = None;
     let mut dimensions: Option<usize> = None;
     let mut normalize: Option<bool> = None;
@@ -103,6 +107,11 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
                     }
                     video_frames.push(PathBuf::from(trimmed));
                 }
+            }
+            "--audio" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| Error::InvalidArgument("--audio needs a path".into()))?;
+                audio_files.push(PathBuf::from(s));
             }
             "--embeddings" | "--embedding" => {}
             "--allow-mmproj-mismatch" => allow_mmproj_mismatch = true,
@@ -177,6 +186,17 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             "pass either --image or --video-frames per embed invocation, not both".into(),
         ));
     }
+    if audio_files.len() > MAX_AUDIO_CLIPS_PER_REQUEST {
+        return Err(Error::InvalidArgument(format!(
+            "{} audio clips in one request (at most {MAX_AUDIO_CLIPS_PER_REQUEST})",
+            audio_files.len()
+        )));
+    }
+    if (!images.is_empty() || !video_frames.is_empty()) && !audio_files.is_empty() {
+        return Err(Error::InvalidArgument(
+            "pass either --image/--video-frames or --audio per embed invocation, not both".into(),
+        ));
+    }
     if let Some(bf) = batch_file {
         let content = std::fs::read_to_string(&bf).map_err(|e| Error::Io(format!("{bf}: {e}")))?;
         for line in content.lines() {
@@ -185,14 +205,19 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             }
         }
     }
-    let has_media = !images.is_empty() || !video_frames.is_empty();
+    let has_vision_in = !images.is_empty() || !video_frames.is_empty();
+    let has_audio_in = !audio_files.is_empty();
+    let has_media = has_vision_in || has_audio_in;
     if texts.is_empty() && !has_media {
         return Err(Error::InvalidArgument(
-            "provide at least one --text, --batch-file, --image, or --video-frames".into(),
+            "provide at least one --text, --batch-file, --image, --video-frames, or --audio".into(),
         ));
     }
-    if has_media && mmproj.is_empty() {
+    if has_vision_in && mmproj.is_empty() {
         return Err(Error::InvalidArgument(NO_PROJECTOR.into()));
+    }
+    if has_audio_in && mmproj.is_empty() {
+        return Err(Error::InvalidArgument("--audio needs an audio --mmproj".into()));
     }
 
     let path = Path::new(&path_str);
@@ -223,16 +248,38 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
                     &tok,
                 )?);
             }
+            if let Some(aud) = classified.audio {
+                if !matches!(model, EncoderModel::Bert(_)) {
+                    return Err(Error::Unsupported(format!(
+                        "--mmproj audio input is not supported on {} encoder models",
+                        model.arch_name()
+                    )));
+                }
+                vision_store = Some(rustymetal::audio::load_store_for_encoder(
+                    vision_store.as_ref(),
+                    &aud.path,
+                    model.device(),
+                    exec_mode,
+                    model.hidden_size(),
+                    &tok,
+                )?);
+            }
         }
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = Instant::now();
         let (rows, dim) = if has_media {
-            let store = vision_store.as_deref().ok_or_else(|| Error::InvalidArgument(NO_PROJECTOR.into()))?;
-            let prepared = prepare_cli_media_items(store, &tok, &texts, &images, &video_frames, model.max_seq_len(), add_special)?;
+            let store = vision_store.as_deref().ok_or_else(|| {
+                Error::InvalidArgument(if has_audio_in { "--audio needs an audio --mmproj" } else { NO_PROJECTOR }.into())
+            })?;
+            let (modality, prepared) = if has_audio_in {
+                (Modality::Audio, prepare_cli_audio_items(store, &tok, &texts, &audio_files, model.max_seq_len(), add_special)?)
+            } else {
+                (Modality::Vision, prepare_cli_media_items(store, &tok, &texts, &images, &video_frames, model.max_seq_len(), add_special)?)
+            };
             let mut out_rows = Vec::with_capacity(prepared.len());
             let mut out_dim = model.embedding_dim();
             for (toks, start, end, arr) in &prepared {
-                let span = [MediaSpan { modality: Modality::Vision, start: *start, end: *end, embeds: arr }];
+                let span = [MediaSpan { modality, start: *start, end: *end, embeds: arr }];
                 let vec_arr = model.embed_inputs_embeds(toks, &span, pooling, dimensions, normalize)?;
                 let shape = vec_arr.shape().to_vec();
                 let vals = vec_arr.to_vec()?;
@@ -276,6 +323,9 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
             if let Some(vis) = classified.vision {
                 let _ = rustymetal::vision::attach(&mut model, &tok, &vis.path, exec_mode, (img_min, img_max))?;
             }
+            if let Some(aud) = classified.audio {
+                let _ = rustymetal::audio::attach(&mut model, &tok, &aud.path, exec_mode)?;
+            }
         }
         let causal_pool = resolve_causal_pooling(pooling, model.pooling_type)?;
         let load_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -283,12 +333,18 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let t1 = Instant::now();
         let rows = if has_media {
             rustymetal::embed::check_causal_embed_inputs_supported(&model)?;
-            let store = model.media.as_deref().ok_or_else(|| Error::InvalidArgument(NO_PROJECTOR.into()))?;
+            let store = model.media.as_deref().ok_or_else(|| {
+                Error::InvalidArgument(if has_audio_in { "--audio needs an audio --mmproj" } else { NO_PROJECTOR }.into())
+            })?;
             let max_seq = model.max_position_embeddings.unwrap_or(usize::MAX);
-            let prepared = prepare_cli_media_items(store, &tok, &texts, &images, &video_frames, max_seq, add_special)?;
+            let (modality, prepared) = if has_audio_in {
+                (Modality::Audio, prepare_cli_audio_items(store, &tok, &texts, &audio_files, max_seq, add_special)?)
+            } else {
+                (Modality::Vision, prepare_cli_media_items(store, &tok, &texts, &images, &video_frames, max_seq, add_special)?)
+            };
             let mut out = Vec::with_capacity(prepared.len());
             for (toks, start, end, arr) in &prepared {
-                let span = [MediaSpan { modality: Modality::Vision, start: *start, end: *end, embeds: arr }];
+                let span = [MediaSpan { modality, start: *start, end: *end, embeds: arr }];
                 out.push(embed_inputs_embeds(&model, toks, &span, opts)?);
             }
             out
@@ -374,6 +430,47 @@ fn prepare_cli_media_items(
             refs.push(&e.embeds);
         }
         out.push((tokens, start, end, concat_frame_embeds(&refs)?));
+    }
+    Ok(out)
+}
+
+/// Build `(expanded_tokens, span_start, span_end, projector_array)` for each `--audio` WAV file.
+/// Validates `MediaStore::plan_audio` token budgets before decoding any PCM samples.
+fn prepare_cli_audio_items(
+    store: &MediaStore,
+    tok: &Tokenizer,
+    texts: &[String],
+    audio_files: &[PathBuf],
+    max_seq: usize,
+    add_special: bool,
+) -> Result<Vec<PreparedCliMedia>> {
+    let (Some(marker), Some(pad_str), Some(aud_markers)) = (
+        store.audio_prompt_marker(),
+        store.audio_pad_str(),
+        store.audio_marker_ids(),
+    ) else {
+        return Err(Error::InvalidArgument("--audio needs an audio --mmproj".into()));
+    };
+    if !texts.is_empty() && texts.len() != 1 && texts.len() != audio_files.len() {
+        return Err(Error::InvalidArgument(format!(
+            "got {} --text values for {} audio inputs (pass 0, 1, or one per audio clip)",
+            texts.len(),
+            audio_files.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(audio_files.len());
+    for (ai, path) in audio_files.iter().enumerate() {
+        let bytes = std::fs::read(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        let n_tokens = store.plan_audio(&bytes)?;
+        let prefix = texts.get(ai).or_else(|| texts.first()).map(String::as_str).unwrap_or("");
+        let prompt = if prefix.contains(pad_str) { prefix.to_string() } else { format!("{prefix}{marker}") };
+        let raw = tok.encode(&prompt, add_special)?;
+        let (tokens, spans) = expand_media_placeholders(&raw, None, Some(aud_markers), &[(Modality::Audio, n_tokens)], max_seq)?;
+        let (_, start, end) = spans[0];
+        let (mut p, _) = store.prepare_audio(&bytes)?;
+        store.ensure_audio(&mut p)?;
+        let e = p.entry.as_ref().ok_or_else(|| Error::Internal("missing MediaEntry after ensure_audio".into()))?;
+        out.push((tokens, start, end, e.embeds.clone()));
     }
     Ok(out)
 }

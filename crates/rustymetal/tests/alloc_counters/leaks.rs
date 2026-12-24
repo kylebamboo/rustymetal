@@ -194,3 +194,202 @@ fn graphs_buffers_and_host_memory_are_released() {
     assert_eq!(kernels::metal::HOSTMEM_LIVE.load(std::sync::atomic::Ordering::Relaxed), 0, "zero-copy host memory leaked");
     assert_eq!(kernels::metal::HOSTMEM_MAPPED_LIVE.load(std::sync::atomic::Ordering::Relaxed), 0, "mapped host memory leaked");
 }
+
+#[test]
+fn multimodal_text_video_audio_20_rounds_zero_leak_and_zero_kv() {
+    use rustymetal::audio::{MAX_SAMPLES, encode_pcm16_wav_16k};
+    use rustymetal::embed::{
+        EmbedOptions, EmbedPooling, MediaSpan, concat_frame_embeds, embed_inputs_embeds,
+        embed_tokens, expand_media_placeholders,
+    };
+    use rustymetal::gguf::{ArrayValue, GgmlType, Value};
+    use rustymetal::gguf_write::{GgufWriter, TensorSpec};
+    use rustymetal::mmproj::Modality;
+    use rustymetal::nn::{Config, LlamaModel, Weights};
+    use rustymetal::tokenizer::Tokenizer;
+    use rustymetal::ExecMode;
+    use std::collections::HashMap;
+
+    let _telemetry_guard = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base_live_bytes = alloc::live_bytes();
+    let dir = std::env::temp_dir().join(format!("rustymetal-mm-leaks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vis_path = dir.join("vis.gguf");
+    let aud_path = dir.join("aud.gguf");
+    let pack = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let det = |n: usize, s: f32| -> Vec<f32> { (0..n).map(|k| ((k as f32) * 0.13 + s).sin() * 0.1).collect() };
+
+    {
+        let (e, ff, p) = (16usize, 32usize, 4usize);
+        let ts: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
+            ("v.patch_embd.weight", vec![p, p, 3, e], det(p * p * 3 * e, 0.1)),
+            ("v.patch_embd.bias", vec![e], det(e, 0.2)),
+            ("v.position_embd.weight", vec![e, 4], det(e * 4, 0.3)),
+            ("v.blk.0.ln1.weight", vec![e], vec![1.0; e]),
+            ("v.blk.0.ln1.bias", vec![e], vec![0.0; e]),
+            ("v.blk.0.attn_qkv.weight", vec![e, 3 * e], det(e * 3 * e, 0.4)),
+            ("v.blk.0.attn_qkv.bias", vec![3 * e], vec![0.0; 3 * e]),
+            ("v.blk.0.attn_out.weight", vec![e, e], det(e * e, 0.5)),
+            ("v.blk.0.attn_out.bias", vec![e], vec![0.0; e]),
+            ("v.blk.0.ln2.weight", vec![e], vec![1.0; e]),
+            ("v.blk.0.ln2.bias", vec![e], vec![0.0; e]),
+            ("v.blk.0.ffn_up.weight", vec![e, ff], det(e * ff, 0.6)),
+            ("v.blk.0.ffn_up.bias", vec![ff], vec![0.0; ff]),
+            ("v.blk.0.ffn_down.weight", vec![ff, e], det(ff * e, 0.7)),
+            ("v.blk.0.ffn_down.bias", vec![e], vec![0.0; e]),
+            ("v.post_ln.weight", vec![e], vec![1.0; e]),
+            ("v.post_ln.bias", vec![e], vec![0.0; e]),
+            ("mm.0.weight", vec![4 * e, 4 * e], det(16 * e * e, 0.8)),
+            ("mm.0.bias", vec![4 * e], vec![0.0; 4 * e]),
+            ("mm.2.weight", vec![4 * e, e], det(4 * e * e, 0.9)),
+            ("mm.2.bias", vec![e], vec![0.0; e]),
+        ];
+        let md = vec![
+            ("general.architecture".into(), Value::String("clip".into())),
+            ("clip.has_vision_encoder".into(), Value::Bool(true)),
+            ("clip.vision.projector_type".into(), Value::String("qwen3vl_merger".into())),
+            ("clip.vision.patch_size".into(), Value::U32(p as u32)),
+            ("clip.vision.embedding_length".into(), Value::U32(e as u32)),
+            ("clip.vision.feed_forward_length".into(), Value::U32(ff as u32)),
+            ("clip.vision.block_count".into(), Value::U32(1)),
+            ("clip.vision.attention.head_count".into(), Value::U32(2)),
+            ("clip.vision.projection_dim".into(), Value::U32(e as u32)),
+            ("clip.vision.image_mean".into(), Value::Array(ArrayValue::F32(vec![0.5; 3]))),
+            ("clip.vision.image_std".into(), Value::Array(ArrayValue::F32(vec![0.5; 3]))),
+            ("clip.vision.image_min_pixels".into(), Value::U32(64)),
+            ("clip.vision.image_max_pixels".into(), Value::U32(64)),
+        ];
+        let specs: Vec<TensorSpec> = ts.iter().map(|(n, d, _)| TensorSpec { name: (*n).into(), ty: GgmlType::F32, dims: d.clone() }).collect();
+        let mut w = GgufWriter::new(std::fs::File::create(&vis_path).unwrap(), &md, specs).unwrap();
+        for (_, _, vals) in &ts { w.write_tensor(&pack(vals)).unwrap(); }
+        w.finish().unwrap();
+    }
+    {
+        let (e, ff) = (16usize, 32usize);
+        let ts: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
+            ("a.conv1d.0.weight", vec![3, 128, e], det(e * 128 * 3, 0.1)),
+            ("a.conv1d.0.bias", vec![e], vec![0.0; e]),
+            ("a.conv1d.1.weight", vec![3, e, e], det(e * e * 3, 0.2)),
+            ("a.conv1d.1.bias", vec![e], vec![0.0; e]),
+            ("a.blk.0.ln1.weight", vec![e], vec![1.0; e]),
+            ("a.blk.0.ln1.bias", vec![e], vec![0.0; e]),
+            ("a.blk.0.attn_q.weight", vec![e, e], det(e * e, 0.3)),
+            ("a.blk.0.attn_q.bias", vec![e], vec![0.0; e]),
+            ("a.blk.0.attn_k.weight", vec![e, e], det(e * e, 0.4)),
+            ("a.blk.0.attn_v.weight", vec![e, e], det(e * e, 0.5)),
+            ("a.blk.0.attn_v.bias", vec![e], vec![0.0; e]),
+            ("a.blk.0.attn_out.weight", vec![e, e], det(e * e, 0.6)),
+            ("a.blk.0.attn_out.bias", vec![e], vec![0.0; e]),
+            ("a.blk.0.ln2.weight", vec![e], vec![1.0; e]),
+            ("a.blk.0.ln2.bias", vec![e], vec![0.0; e]),
+            ("a.blk.0.ffn_up.weight", vec![e, ff], det(e * ff, 0.7)),
+            ("a.blk.0.ffn_up.bias", vec![ff], vec![0.0; ff]),
+            ("a.blk.0.ffn_down.weight", vec![ff, e], det(ff * e, 0.8)),
+            ("a.blk.0.ffn_down.bias", vec![e], vec![0.0; e]),
+            ("a.post_ln.weight", vec![e], vec![1.0; e]),
+            ("a.post_ln.bias", vec![e], vec![0.0; e]),
+            ("mm.a.0.weight", vec![e, e], det(e * e, 0.9)),
+            ("mm.a.0.bias", vec![e], vec![0.0; e]),
+        ];
+        let md = vec![
+            ("general.architecture".into(), Value::String("clip".into())),
+            ("clip.has_audio_encoder".into(), Value::Bool(true)),
+            ("clip.audio.projector_type".into(), Value::String("qwen2.5o".into())),
+            ("clip.audio.embedding_length".into(), Value::U32(e as u32)),
+            ("clip.audio.attention.head_count".into(), Value::U32(2)),
+            ("clip.audio.feed_forward_length".into(), Value::U32(ff as u32)),
+            ("clip.audio.block_count".into(), Value::U32(1)),
+            ("clip.audio.projection_dim".into(), Value::U32(e as u32)),
+            ("clip.audio.num_mel_bins".into(), Value::U32(128)),
+            ("clip.audio.n_window".into(), Value::U32(100)),
+            ("clip.audio.stack_factor".into(), Value::U32(2)),
+        ];
+        let specs: Vec<TensorSpec> = ts.iter().map(|(n, d, _)| TensorSpec { name: (*n).into(), ty: GgmlType::F32, dims: d.clone() }).collect();
+        let mut w = GgufWriter::new(std::fs::File::create(&aud_path).unwrap(), &md, specs).unwrap();
+        for (_, _, vals) in &ts { w.write_tensor(&pack(vals)).unwrap(); }
+        w.finish().unwrap();
+    }
+
+    let tok_json = r###"{"version":"1.0","added_tokens":[{"id":10,"content":"<|vision_start|>","special":true},{"id":11,"content":"<|image_pad|>","special":true},{"id":12,"content":"<|vision_end|>","special":true},{"id":13,"content":"<|audio_bos|>","special":true},{"id":14,"content":"<|AUDIO|>","special":true},{"id":15,"content":"<|audio_eos|>","special":true}],"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[PAD]":0,"[CLS]":1,"[SEP]":2,"[UNK]":3,"hi":4,"<|vision_start|>":10,"<|image_pad|>":11,"<|vision_end|>":12,"<|audio_bos|>":13,"<|AUDIO|>":14,"<|audio_eos|>":15}}}"###;
+    let tok = Tokenizer::from_json(&rustymetal::json::parse_bytes(tok_json.as_bytes()).unwrap()).unwrap();
+    // 8x8 24-bit BMP (1 merged token per frame) & full 30s WAV (480,000 samples -> 750 tokens) + 100 ms WAV
+    let mut bmp = vec![0u8; 54 + 8 * 8 * 3];
+    let bmp_len = bmp.len() as u32;
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&bmp_len.to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&8i32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&8i32.to_le_bytes());
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    let wav_30s = encode_pcm16_wav_16k(&vec![0.0f32; MAX_SAMPLES]);
+    let wav_short = encode_pcm16_wav_16k(&vec![0.05f32; 1600]);
+
+    for dev in [Device::Gpu, Device::Cpu] {
+        let (v, d, h, hd, inter) = (32usize, 16usize, 2usize, 8usize, 32usize);
+        let mut map = HashMap::new();
+        let arr = |vals: Vec<f32>, shape: &[usize]| Array::from_slice(&vals, shape, dev).unwrap();
+        map.insert("model.embed_tokens.weight".into(), arr(det(v * d, 0.1), &[v, d]));
+        map.insert("model.norm.weight".into(), arr(vec![1.0; d], &[d]));
+        map.insert("model.layers.0.input_layernorm.weight".into(), arr(vec![1.0; d], &[d]));
+        map.insert("model.layers.0.post_attention_layernorm.weight".into(), arr(vec![1.0; d], &[d]));
+        for (k, s) in [("q", 0.2), ("k", 0.3), ("v", 0.4), ("o", 0.5)] {
+            map.insert(format!("model.layers.0.self_attn.{k}_proj.weight"), arr(det(d * d, s), &[d, d]));
+        }
+        map.insert("model.layers.0.mlp.gate_proj.weight".into(), arr(det(inter * d, 0.6), &[inter, d]));
+        map.insert("model.layers.0.mlp.up_proj.weight".into(), arr(det(inter * d, 0.7), &[inter, d]));
+        map.insert("model.layers.0.mlp.down_proj.weight".into(), arr(det(d * inter, 0.8), &[d, inter]));
+        let cfg = Config {
+            hidden_size: d, num_layers: 1, num_heads: h, num_kv_heads: h, head_dim: hd,
+            intermediate_size: inter, vocab_size: v, rms_norm_eps: 1e-6, rope_theta: 1_000_000.0,
+            rope_scaling: rustymetal::rope::Scaling::None, tie_word_embeddings: Some(true),
+            quantization: None, moe: None, hybrid: None, language_model_prefix: false,
+            layer_attn: None, attn_temp_scale: None, sliding_window: None,
+        };
+        let mut model = LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev).unwrap();
+        model.max_position_embeddings = Some(1024);
+        let _ = rustymetal::vision::attach(&mut model, &tok, &vis_path, ExecMode::Exact, (None, None)).unwrap();
+        let store = rustymetal::audio::attach(&mut model, &tok, &aud_path, ExecMode::Exact).unwrap();
+        let opts = EmbedOptions { pooling: EmbedPooling::Last, dimensions: None, normalize: true };
+        let raw_mm = tok.encode("hi <|vision_start|><|image_pad|><|vision_end|> <|audio_bos|><|AUDIO|><|audio_eos|>", true).unwrap();
+
+        for round in 0..20usize {
+            // 1. Text-only zero-KV embed
+            let vt = embed_tokens(&model, &[4, 4, 4], opts).unwrap();
+            assert_eq!(vt.len(), d);
+            // 2. 32-frame video + audio (full 30s WAV on rounds 0 & 19; 100 ms WAV on intermediate rounds)
+            let wav = if round == 0 || round == 19 { &wav_30s } else { &wav_short };
+            let n_aud = store.plan_audio(wav).unwrap();
+            let (toks, sp) = expand_media_placeholders(
+                &raw_mm, Some(store.marker_ids()), store.audio_marker_ids(),
+                &[(Modality::Vision, 32), (Modality::Audio, n_aud)], 1024,
+            ).unwrap();
+            let mut frames = Vec::with_capacity(32);
+            for _ in 0..32 {
+                let (mut p, _) = store.prepare(&bmp).unwrap();
+                store.ensure(&mut p).unwrap();
+                frames.push(p);
+            }
+            let frefs: Vec<&Array> = frames.iter().map(|f| &f.entry.as_ref().unwrap().embeds).collect();
+            let vid = concat_frame_embeds(&frefs).unwrap();
+            let (mut pa, _) = store.prepare_audio(wav).unwrap();
+            store.ensure_audio(&mut pa).unwrap();
+            let aud = &pa.entry.as_ref().unwrap().embeds;
+            let vm = embed_inputs_embeds(&model, &toks, &[
+                MediaSpan { modality: Modality::Vision, start: sp[0].1, end: sp[0].2, embeds: &vid },
+                MediaSpan { modality: Modality::Audio, start: sp[1].1, end: sp[1].2, embeds: aud },
+            ], opts).unwrap();
+            assert_eq!(vm.len(), d);
+        }
+        drop((store, model));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(live_nodes(), 0, "multimodal graph nodes leaked");
+    assert_eq!(alloc::live_buffers(), 0, "multimodal array storage leaked");
+    assert_eq!(alloc::live_bytes(), base_live_bytes, "multimodal live_bytes delta != 0");
+    alloc::clear_cache();
+    assert_eq!(alloc::cached_bytes(), 0, "multimodal pooled cache not drained");
+    assert_eq!(kernels::metal::HOSTMEM_LIVE.load(std::sync::atomic::Ordering::Relaxed), 0, "multimodal HostMem leaked");
+    assert_eq!(kernels::metal::HOSTMEM_MAPPED_LIVE.load(std::sync::atomic::Ordering::Relaxed), 0, "multimodal mapped HostMem leaked");
+}

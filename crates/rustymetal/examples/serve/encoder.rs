@@ -136,6 +136,32 @@ pub fn run_encoder_serve(
             }
             vision_store = Some(store);
         }
+        if let Some(aud) = classified.audio {
+            if !matches!(enc_model, rustymetal::encoder::EncoderModel::Bert(_)) {
+                return Err(Error::Unsupported(format!(
+                    "--mmproj audio input is not supported on {} encoder models",
+                    enc_model.arch_name()
+                )));
+            }
+            let tm = Instant::now();
+            let store = rustymetal::audio::load_store_for_encoder(
+                vision_store.as_ref(),
+                &aud.path,
+                enc_model.device(),
+                exec_mode,
+                enc_model.hidden_size(),
+                &tok,
+            )?;
+            if let Some(nl) = store.audio_layers() {
+                eprintln!(
+                    "loaded audio projector {} (qwen2.5o, {} layers) in {:.2?}",
+                    aud.path.display(),
+                    nl,
+                    tm.elapsed()
+                );
+            }
+            vision_store = Some(store);
+        }
     } else if flags.image_tokens.0.is_some() || flags.image_tokens.1.is_some() {
         return Err(Error::InvalidArgument("--image-min-tokens / --image-max-tokens need --mmproj".into()));
     }

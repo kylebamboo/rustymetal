@@ -16,12 +16,13 @@ mod fixtures;
 use fixtures::{
     FIXTURE_32, FixtureRow, Track4Set, apply_task_prefix, check_finite_and_width,
     compare_map_subset, cosine_and_max_abs, eval_f16_baseline, eval_retrieval_metrics,
-    load_embedding_json_map, synth_fixture_image, synth_video_frame,
+    load_embedding_json_map, synth_fixture_audio, synth_fixture_image, synth_video_frame,
 };
 use rustymetal::bert::Pooling;
 use rustymetal::embed::{
     EmbedOptions, EmbedPooling, MediaSpan, check_causal_embed_inputs_supported,
-    concat_frame_embeds, embed_inputs_embeds, embed_tokens, expand_vision_placeholders,
+    concat_frame_embeds, embed_inputs_embeds, embed_tokens, expand_media_placeholders,
+    expand_vision_placeholders,
 };
 use rustymetal::encoder::{EncoderModel, is_encoder_path};
 use rustymetal::image::RgbImage;
@@ -81,6 +82,22 @@ impl LoadedTarget {
         Ok(())
     }
 
+    fn attach_audio(&mut self, tok: &Tokenizer, path: &Path, exec: ExecMode) -> Result<()> {
+        match self {
+            Self::Encoder(m, slot) => {
+                if !matches!(m.as_ref(), EncoderModel::Bert(_)) {
+                    return Err(Error::Unsupported(format!("--mmproj audio input is not supported on {} encoder models", m.arch_name())));
+                }
+                *slot = Some(rustymetal::audio::load_store_for_encoder(slot.as_ref(), path, m.device(), exec, m.hidden_size(), tok)?);
+            }
+            Self::Causal(m) => {
+                check_causal_embed_inputs_supported(m)?;
+                let _ = rustymetal::audio::attach(m, tok, path, exec)?;
+            }
+        }
+        Ok(())
+    }
+
     fn embed_batch_ids(&self, seqs: &[&[u32]], pooling: Option<Pooling>, dim: Option<usize>) -> Result<Vec<Vec<f32>>> {
         match self {
             Self::Encoder(m, _) => {
@@ -96,11 +113,11 @@ impl LoadedTarget {
         }
     }
 
-    fn embed_with_span(&self, tokens: &[u32], start: usize, end: usize, embeds: &Array, pooling: Option<Pooling>, dim: Option<usize>) -> Result<Vec<f32>> {
-        let span = [MediaSpan { modality: Modality::Vision, start, end, embeds }];
+    fn embed_with_span(&self, tokens: &[u32], span: MediaSpan<'_>, pooling: Option<Pooling>, dim: Option<usize>) -> Result<Vec<f32>> {
+        let spans = [span];
         match self {
-            Self::Encoder(m, _) => m.embed_inputs_embeds(tokens, &span, pooling, dim, Some(true))?.to_vec(),
-            Self::Causal(m) => embed_inputs_embeds(m, tokens, &span, causal_opts(m, pooling, dim)?),
+            Self::Encoder(m, _) => m.embed_inputs_embeds(tokens, &spans, pooling, dim, Some(true))?.to_vec(),
+            Self::Causal(m) => embed_inputs_embeds(m, tokens, &spans, causal_opts(m, pooling, dim)?),
         }
     }
 }
@@ -159,8 +176,23 @@ fn encode_frames_and_embed(
     let (tokens, spans) = expand_vision_placeholders(&raw, store.marker_ids(), &[total_media], target.max_seq_len())?;
     let refs: Vec<&Array> = frame_arrs.iter().collect();
     let combined = concat_frame_embeds(&refs)?;
-    let vec = target.embed_with_span(&tokens, spans[0].0, spans[0].1, &combined, pooling, dim)?;
+    let vec = target.embed_with_span(&tokens, MediaSpan { modality: Modality::Vision, start: spans[0].0, end: spans[0].1, embeds: &combined }, pooling, dim)?;
     Ok((vec, tokens.len(), combined, frame_counts))
+}
+
+fn encode_audio_and_embed(
+    target: &LoadedTarget, tok: &Tokenizer, prefix: &str, pcm: &[f32], pooling: Option<Pooling>, dim: Option<usize>,
+) -> Result<(Vec<f32>, usize, Array)> {
+    let store = target.media().ok_or_else(|| Error::InvalidArgument("audio projector not attached".into()))?;
+    let marker = store.audio_prompt_marker().ok_or_else(|| Error::InvalidArgument("audio projector not attached".into()))?;
+    let markers = store.audio_marker_ids().ok_or_else(|| Error::InvalidArgument("audio projector not attached".into()))?;
+    let raw = tok.encode(&format!("{prefix}{marker}"), true)?;
+    let embeds = store.encode_audio_pcm(pcm)?;
+    let n_aud = embeds.shape().first().copied().unwrap_or(0);
+    let (tokens, spans) = expand_media_placeholders(&raw, None, Some(markers), &[(Modality::Audio, n_aud)], target.max_seq_len())?;
+    let (_, start, end) = spans[0];
+    let vec = target.embed_with_span(&tokens, MediaSpan { modality: Modality::Audio, start, end, embeds: &embeds }, pooling, dim)?;
+    Ok((vec, tokens.len(), embeds))
 }
 
 fn main() -> Result<()> {
@@ -256,13 +288,18 @@ fn main() -> Result<()> {
         if let Some(vis) = classified.vision {
             target.attach_vision(&tok, &vis.path, exec_mode, (img_min, img_max))?;
         }
+        if let Some(aud) = classified.audio {
+            target.attach_audio(&tok, &aud.path, exec_mode)?;
+        }
     }
 
-    let has_vision = target.media().is_some();
-    if let Some(t) = track.as_deref() && matches!(t, "2" | "3" | "4") && !has_vision {
-        return Err(Error::InvalidArgument(format!("--track {t} requires a vision --mmproj")));
+    let has_vision = target.media().is_some_and(|s| s.has_vision());
+    let has_audio = target.media().is_some_and(|s| s.has_audio());
+    let has_any_media = has_vision || has_audio;
+    if let Some(t) = track.as_deref() && matches!(t, "2" | "3" | "4") && !has_any_media {
+        return Err(Error::InvalidArgument(format!("--track {t} requires a vision or audio --mmproj")));
     }
-    let track_sel = track.as_deref().unwrap_or(if has_vision { "all" } else { "1" });
+    let track_sel = track.as_deref().unwrap_or(if has_any_media { "all" } else { "1" });
     let run_t = |n: &str| track_sel == "all" || track_sel == n;
     let mut records = Vec::new();
     let model_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
@@ -403,6 +440,82 @@ fn main() -> Result<()> {
             records.push(format!(
                 "{{\"bench_kind\":\"embedding_omni\",\"track\":4,\"modality\":\"vision_video\",\"model\":{model_name:?},\"mode\":{:?},\"img_recall_at_1\":{:.4},\"img_diag_margin\":{:.6},\"img_shuffled_recall_at_1\":{:.4},\"img_min_omission_delta\":{:.6},\"img_max_omission_delta\":{:.6},\"vid_recall_at_1\":{:.4},\"vid_diag_margin\":{:.6},\"vid_shuffled_recall_at_1\":{:.4},\"vid_min_omission_delta\":{:.6},\"vid_max_omission_delta\":{:.6}{f16_suffix}}}",
                 format!("{exec_mode:?}"), im.r1, im.margin, im.shuf, im.min_omit, im.max_omit, vd.r1, vd.margin, vd.shuf, vd.min_omit, vd.max_omit
+            ));
+        }
+    }
+
+    if has_audio {
+        let aud_items: Vec<&FixtureRow> = FIXTURE_32.iter().filter(|it| it.1 == "audio").collect();
+        if run_t("2") {
+            for secs in [10usize, 30] {
+                let pcm = synth_fixture_audio(0, secs);
+                for _ in 0..warmup { let _ = encode_audio_and_embed(&target, &tok, "Document: ", &pcm, pooling, dimensions)?; }
+                let (mut times, mut a_toks) = (Vec::with_capacity(iters), 0usize);
+                for _ in 0..iters {
+                    let t0 = Instant::now();
+                    a_toks = encode_audio_and_embed(&target, &tok, "Document: ", &pcm, pooling, dimensions)?.1;
+                    times.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                times.sort_by(f64::total_cmp);
+                let med = times[times.len() / 2];
+                let rtfx = (secs as f64) / (med / 1e3).max(1e-9);
+                println!("  [T2] audio ({secs}s 16kHz, {a_toks} toks): {med:7.2} ms/clip (RTFx={rtfx:.1}x)");
+                records.push(format!(
+                    "{{\"bench_kind\":\"embedding_omni\",\"track\":2,\"modality\":\"audio\",\"duration_s\":{secs},\"model\":{model_name:?},\"arch\":{:?},\"mode\":{:?},\"tokens\":{a_toks},\"ms_per_item\":{med:.3},\"rtfx\":{rtfx:.2}}}",
+                    target.arch_name(), format!("{exec_mode:?}")
+                ));
+            }
+        }
+        if run_t("3") {
+            let pcm_1s = synth_fixture_audio(0, 1);
+            let wav_bytes = rustymetal::audio::encode_pcm16_wav_16k(&pcm_1s);
+            let dec_pcm = rustymetal::audio::decode_wav_mono_16k(&wav_bytes)?;
+            let (v_a, _, ea) = encode_audio_and_embed(&target, &tok, "Document: ", &dec_pcm, pooling, dimensions)?;
+            let (v_b, _, eb) = encode_audio_and_embed(&target, &tok, "Document: ", &dec_pcm, pooling, dimensions)?;
+            let _ = check_finite_and_width("track3_audio", &[v_a.clone(), v_b.clone()])?;
+            let (sa, sb) = (ea.to_vec()?, eb.to_vec()?);
+            let diff_bits = sa.iter().zip(&sb).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            if exec_mode == ExecMode::Exact && diff_bits != 0 {
+                return Err(Error::Internal(format!("Track 3 Exact audio parity failed: {diff_bits} differing bits")));
+            }
+            let raw_bytes: Vec<u8> = v_a.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let digest = rustymetal::sha256::format_hex(&rustymetal::sha256::sha256(&raw_bytes));
+            let mut ref_suffix = String::new();
+            if let Some(rp) = ref_embs_path.as_deref() {
+                let ref_map = load_embedding_json_map(rp)?;
+                if ref_map.contains_key("track3-aud-0") {
+                    let (matched, min_cos, ref_ma) = compare_map_subset("track3_aud_ref", &[("track3-aud-0", &v_a)], &ref_map)?;
+                    ref_suffix = format!(",\"ref_matched\":{matched},\"ref_min_cosine\":{min_cos:.6},\"ref_max_abs\":{ref_ma:.6}");
+                }
+            }
+            println!("  [T3] audio 1s WAV parity (track3-aud-0): diff_bits={diff_bits} aud0_sha256={digest}");
+            records.push(format!(
+                "{{\"bench_kind\":\"embedding_omni\",\"track\":3,\"fixture_id\":\"track3-aud-0\",\"modality\":\"audio\",\"model\":{model_name:?},\"mode\":{:?},\"diff_bits\":{diff_bits},\"aud0_sha256\":{digest:?}{ref_suffix}}}",
+                format!("{exec_mode:?}")
+            ));
+        }
+        if run_t("4") {
+            let doc_only_ids = tok.encode("Document: ", true)?;
+            let doc_only = target.embed_batch_ids(&[doc_only_ids.as_slice()], pooling, dimensions)?.swap_remove(0);
+            let (mut cands, mut queries) = (Vec::with_capacity(aud_items.len()), Vec::with_capacity(aud_items.len()));
+            for (idx, it) in aud_items.iter().enumerate() {
+                let pcm = synth_fixture_audio(idx, 1);
+                cands.push(encode_audio_and_embed(&target, &tok, "Document: ", &pcm, pooling, dimensions)?.0);
+                let q_ids = tok.encode(&format!("Query: {}", it.3), true)?;
+                queries.push(target.embed_batch_ids(&[q_ids.as_slice()], pooling, dimensions)?.swap_remove(0));
+            }
+            let _ = check_finite_and_width("t4_aud_cand", &cands)?;
+            let (mut min_omit, mut max_omit) = (f32::INFINITY, 0.0f32);
+            for (ci, c) in cands.iter().enumerate() {
+                let (_, d) = cosine_and_max_abs(c, &doc_only, &format!("t4_aud_omit[{ci}]"))?;
+                min_omit = min_omit.min(d);
+                max_omit = max_omit.max(d);
+            }
+            let (r1, hits, margin, shuf) = eval_retrieval_metrics(&queries, &cands)?;
+            println!("  [T4] leak-free audio R@1={r1:.3} ({hits}/{}) margin={margin:+.4} shuf={shuf:.3} omit=[{min_omit:.3e},{max_omit:.3e}]", aud_items.len());
+            records.push(format!(
+                "{{\"bench_kind\":\"embedding_omni\",\"track\":4,\"modality\":\"audio\",\"model\":{model_name:?},\"mode\":{:?},\"aud_recall_at_1\":{r1:.4},\"aud_diag_margin\":{margin:.6},\"aud_shuffled_recall_at_1\":{shuf:.4},\"aud_min_omission_delta\":{min_omit:.6},\"aud_max_omission_delta\":{max_omit:.6}}}",
+                format!("{exec_mode:?}")
             ));
         }
     }

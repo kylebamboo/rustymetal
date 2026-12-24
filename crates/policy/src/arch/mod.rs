@@ -41,7 +41,7 @@ pub const MODULE_LAYERS: &[LayerDef] = &[
     LayerDef { id: 0, code: "M0", name: "Host & Memory Substrate", peers: PeerPolicy::Shared, members: &["alloc", "filemap", "json", "layout", "sha256"] },
     LayerDef { id: 1, code: "M1", name: "Tensor IR, GPU Ops & Scheduler", peers: PeerPolicy::Shared, members: &["array", "eval", "flash", "fuse", "gguf_quant", "linear", "mamba2", "mhc", "mla", "moe", "ple", "random", "rope"] },
     LayerDef { id: 2, code: "M2", name: "Formats, Caches, Autodiff & Codecs", peers: PeerPolicy::Shared, members: &["gguf", "gguf_write", "grad", "grad_attention", "grammar", "image", "kvcache", "moe_store", "offload", "ple_store", "safetensors", "tokenizer"] },
-    LayerDef { id: 3, code: "M3", name: "Shared NN Blocks & Sub-Towers", peers: PeerPolicy::Shared, members: &["mmproj", "mtp", "nn", "nn_config_checks", "vision"] },
+    LayerDef { id: 3, code: "M3", name: "Shared NN Blocks & Sub-Towers", peers: PeerPolicy::Shared, members: &["audio", "mmproj", "mtp", "nn", "nn_config_checks", "vision"] },
     LayerDef { id: 4, code: "M4", name: "Model Architectures", peers: PeerPolicy::Isolated, members: &["bert", "deepseek2", "gemma4", "glm5", "gpt_oss", "inkling2", "lfm2", "llama4", "muse", "nanbeige", "nemochonk", "nemotron_h", "qwen4", "t5"] },
     LayerDef { id: 5, code: "M5", name: "Composite Runners, Checkpointing & Adapters", peers: PeerPolicy::Shared, members: &["checkpoint", "embed", "encoder", "gemma_embed", "lora", "optim", "preflight", "spec"] },
     LayerDef { id: 6, code: "M6", name: "Offline Training, Surgery & Conversion", peers: PeerPolicy::Isolated, members: &["abliterate", "dpo", "finetune", "gguf_quantize", "hf_to_gguf", "imatrix", "prune", "steer", "wsp"] },

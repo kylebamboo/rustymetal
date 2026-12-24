@@ -4,7 +4,9 @@
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;
 
+mod audio_encoder;
 mod audio_mel;
+mod audio_wav_safety;
 mod image_decode;
 mod image_webp;
 mod mmproj_safety;
