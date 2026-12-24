@@ -516,3 +516,177 @@ fn preflight_and_full_width_2x128tok_bf16_f32_28layer_accumulator_path_stay_unde
     }
     assert_eq!(pq_by_dev[0], pq_by_dev[1], "full-width BF16 banded P & Q must be 0-ULP GPU == CPU");
 }
+
+struct CappedTracker {
+    live: usize,
+    peak: usize,
+    cap: usize,
+}
+
+impl CappedTracker {
+    fn new(cap: usize) -> Self {
+        Self { live: 0, peak: 0, cap }
+    }
+}
+
+impl HostBudgetTracker for CappedTracker {
+    fn reserve_transient(&mut self, bytes: usize) -> Result<()> {
+        let next = self.live.saturating_add(bytes);
+        if next >= self.cap {
+            return Err(Error::InvalidArgument(format!(
+                "capped tracker exceeded: {next} >= {}",
+                self.cap
+            )));
+        }
+        self.live = next;
+        self.peak = self.peak.max(self.live);
+        Ok(())
+    }
+
+    fn release_transient(&mut self, bytes: usize) {
+        assert!(
+            bytes <= self.live,
+            "double or over-release detected: release {bytes} > live {}",
+            self.live
+        );
+        self.live -= bytes;
+    }
+}
+
+#[test]
+fn phase2_s_weights_and_lam_pos_budget_charge_error_release_and_0ulp_parity() {
+    use crate::wsp::discover_format::DiscoverRegion;
+    use crate::wsp::discover_pass::{AccumBudget, accumulate_or_finalize_target};
+    use crate::wsp::edit_bundle::EditModule;
+
+    // Geometry where Phase 2 is strictly the global transient peak:
+    // in_dim = 64, out_dim = 4, rank = 1, bh = 32, bb = 32, seq_len = 1 (n_max = 65, m_max = 64, p_max = 33).
+    let (in_dim, out_dim, rank, bh, bb) = (64usize, 4usize, 1usize, 32usize, 32usize);
+    let n_max = bh + bb + rank;
+    let m_max = in_dim.min(n_max);
+    let p_max = bh + rank;
+    let want_preflight_p2 = (in_dim * 8)
+        + (m_max * n_max * 8)
+        + (n_max * 8)
+        + eigh_work_bytes(m_max).unwrap()
+        + (m_max * m_max * 8).max(p_max * n_max * 8 + p_max * (m_max + 1) * 8);
+    assert_eq!(
+        gram_transient_peak_bytes(in_dim, out_dim, rank, bh, bb, 1).unwrap(),
+        want_preflight_p2,
+        "gram_transient_peak_bytes must include Phase 2 s_weights (n_max * 8) and lam_pos (p_max * 8)"
+    );
+
+    // Also verify the c_diff-dominant Phase 2 branch (bh = 16, bb = 48 -> c_diff > a_pos + e_pos + lam_pos).
+    let want_cdiff_p2 = (in_dim * 8)
+        + (m_max * n_max * 8)
+        + (n_max * 8)
+        + eigh_work_bytes(m_max).unwrap()
+        + (m_max * m_max * 8);
+    assert_eq!(
+        gram_transient_peak_bytes(in_dim, out_dim, rank, 16, 48, 1).unwrap(),
+        want_cdiff_p2,
+        "c_diff-dominant Phase 2 preflight must include s_weights (n_max * 8)"
+    );
+
+    let mut h_vals = vec![0.0_f32; bh * in_dim];
+    let mut b_vals = vec![0.0_f32; bb * in_dim];
+    for i in 0..bh {
+        h_vals[i * in_dim + (i % 16)] = 2.0_f32 + (i as f32) * 0.05;
+        h_vals[i * in_dim + 32 + (i % 8)] = -0.5_f32;
+    }
+    for i in 0..bb {
+        b_vals[i * in_dim + 16 + (i % 16)] = 0.25_f32;
+    }
+    let mut w_vals = vec![0.0_f32; out_dim * in_dim];
+    for r in 0..out_dim {
+        w_vals[r * in_dim + r] = 1.5_f32 + (r as f32) * 0.25;
+        w_vals[r * in_dim + 32 + r] = -1.0_f32;
+    }
+    let lens_h = vec![1u32; bh];
+    let lens_b = vec![1u32; bb];
+    let act_h_cpu = Array::from_slice(&h_vals, &[bh, 1, in_dim], Device::Cpu).unwrap();
+    let act_b_cpu = Array::from_slice(&b_vals, &[bb, 1, in_dim], Device::Cpu).unwrap();
+    let lin_cpu = Linear::Dense {
+        w: Array::from_slice(&w_vals, &[out_dim, in_dim], Device::Cpu).unwrap(),
+        bias: None,
+    };
+    let (batch, _) =
+        StripBatch::from_arrays(&act_h_cpu, &lens_h, &act_b_cpu, &lens_b, None, in_dim, rank).unwrap();
+    let n = bh + bb;
+    let mu_b = in_dim * 8;
+    let r_b = in_dim * n * 8;
+    let s_weights_b = n * 8;
+    let c_diff_b = in_dim * in_dim * 8;
+    let eigh_b = eigh_work_bytes(in_dim).unwrap();
+    let exact_runtime_p2_peak = mu_b + r_b + s_weights_b + c_diff_b + eigh_b;
+
+    // 1. Runtime peak on Phase 2 strictly charges s_weights (n * 8) and stays <= preflight bound.
+    let mut tr_ok = CappedTracker::new(MAX_DISCOVER_ACCUM_BYTES);
+    let GramSolveOutcome::Final { v_cols, .. } =
+        solve_gram_contrastive_t0(&batch, &lin_cpu, out_dim, rank, true, Device::Cpu, &mut tr_ok).unwrap()
+    else {
+        panic!("expected Final outcome");
+    };
+    assert_eq!(tr_ok.peak, exact_runtime_p2_peak, "runtime Phase 2 peak must include exact s_weights n*8");
+    assert!(tr_ok.peak <= want_preflight_p2, "runtime peak {} > preflight {want_preflight_p2}", tr_ok.peak);
+    assert_eq!(tr_ok.live, v_cols.len() * in_dim * 8);
+
+    // 2. Cap failure AT s_weights reservation releases strictly to live == 0.
+    let mut tr_at_sw = CappedTracker::new(mu_b + r_b + s_weights_b);
+    let err_sw = solve_gram_contrastive_t0(&batch, &lin_cpu, out_dim, rank, true, Device::Cpu, &mut tr_at_sw);
+    assert!(matches!(err_sw, Err(Error::InvalidArgument(_))));
+    assert_eq!(tr_at_sw.live, 0, "transient bytes must return to 0 when s_weights reserve fails");
+
+    // 3. Cap failure INSIDE Phase 2 while s_weights is live releases s_weights + mu_b + r_mat to 0.
+    let mut tr_in_p2 = CappedTracker::new(exact_runtime_p2_peak);
+    let err_p2 = solve_gram_contrastive_t0(&batch, &lin_cpu, out_dim, rank, true, Device::Cpu, &mut tr_in_p2);
+    assert!(matches!(err_p2, Err(Error::InvalidArgument(_))));
+    assert_eq!(tr_in_p2.live, 0, "transient bytes must return to 0 when Phase 2 fails with s_weights live");
+
+    // 4. Early-return p == 0 (identical cohorts) releases s_weights cleanly (live == 0 on Carry).
+    let (batch_eq, _) =
+        StripBatch::from_arrays(&act_h_cpu, &lens_h, &act_h_cpu, &lens_h, None, in_dim, rank).unwrap();
+    let mut tr_eq = CappedTracker::new(MAX_DISCOVER_ACCUM_BYTES);
+    let GramSolveOutcome::Carry { carry_cols } =
+        solve_gram_contrastive_t0(&batch_eq, &lin_cpu, out_dim, rank, false, Device::Cpu, &mut tr_eq).unwrap()
+    else {
+        panic!("expected Carry outcome");
+    };
+    assert!(carry_cols.is_empty());
+    assert_eq!(tr_eq.peak, exact_runtime_p2_peak);
+    assert_eq!(tr_eq.live, 0, "p == 0 early return must release s_weights, mu_b, and r_mat to 0");
+
+    // 5. Pass-1 (!is_final_visit, p > rank) tracks lam_pos (p * 8) alongside e_pos and stays <= preflight.
+    let mut tr_p1 = CappedTracker::new(MAX_DISCOVER_ACCUM_BYTES);
+    let GramSolveOutcome::Carry { carry_cols: c_cols } =
+        solve_gram_contrastive_t0(&batch, &lin_cpu, out_dim, rank, false, Device::Cpu, &mut tr_p1).unwrap()
+    else {
+        panic!("expected Carry outcome");
+    };
+    assert_eq!(c_cols.len(), rank);
+    assert!(tr_p1.peak <= want_preflight_p2, "Pass-1 peak {} > preflight {want_preflight_p2}", tr_p1.peak);
+    assert_eq!(tr_p1.live, c_cols.len() * in_dim * 8);
+
+    // 6. AccumBudget end-to-end peak matches exact_runtime_p2_peak, returns to 0, and is 0-ULP GPU == CPU.
+    let mut pq_bits = Vec::new();
+    for dev in [Device::Cpu, Device::Gpu] {
+        let act_h = Array::from_slice(&h_vals, &[bh, 1, in_dim], dev).unwrap();
+        let act_b = Array::from_slice(&b_vals, &[bb, 1, in_dim], dev).unwrap();
+        let lin = Linear::Dense { w: Array::from_slice(&w_vals, &[out_dim, in_dim], dev).unwrap(), bias: None };
+        let mut budget = AccumBudget::new();
+        let mut out = Vec::new();
+        accumulate_or_finalize_target(
+            &mut budget, &mut out, 0, EditModule::AttnOut, DiscoverRegion::Coda, true,
+            &lin, &act_h, &lens_h, &act_b, &lens_b, rank, dev,
+        )
+        .unwrap();
+        assert_eq!(budget.transient_bytes, 0);
+        assert_eq!(budget.peak_bytes, exact_runtime_p2_peak);
+        assert!(budget.peak_bytes <= want_preflight_p2);
+        pq_bits.push((
+            out[0].p_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out[0].q_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        ));
+    }
+    assert_eq!(pq_bits[0], pq_bits[1], "Phase 2 budget fix must preserve 0-ULP GPU == CPU parity");
+}
