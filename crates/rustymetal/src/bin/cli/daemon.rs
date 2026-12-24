@@ -177,15 +177,17 @@ pub fn build_serve_spawn_spec(
     let env_api_key = api_key.filter(|k| !k.is_empty());
     check_bind_policy(host, env_api_key.as_deref(), allow_unauthenticated_bind)?;
     for arg in extra_args {
-        if arg == "--api-key" || arg.starts_with("--api-key=") {
-            return Err("daemon: REFUSED: do not pass --api-key after '--' (kept off argv)".into());
-        }
-        if arg == "--host" || arg.starts_with("--host=")
-            || arg == "-p" || arg == "--port" || arg.starts_with("--port=")
-        {
-            return Err(format!(
-                "daemon: REFUSED: pass '{arg}' before '--' so bind policy and state stay enforced"
-            ));
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(f, _)| f);
+        match flag {
+            "--api-key" => return Err("daemon: REFUSED: do not pass --api-key after '--' (kept off argv)".into()),
+            "--models-config" => {
+                return Err("daemon: REFUSED: --models-config is not supported in single-model daemon mode".into());
+            }
+            "--host" | "-p" | "--port" | "--alias" | "--ctx-size" | "-c" | "--slots" | "-np"
+            | "--parallel" | "-m" | "--model" => {
+                return Err(format!("daemon: REFUSED: pass '{arg}' before '--' so bind policy and state stay enforced"));
+            }
+            _ => {}
         }
     }
     let mut args = vec![

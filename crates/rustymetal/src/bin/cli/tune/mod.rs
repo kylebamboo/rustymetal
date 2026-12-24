@@ -11,8 +11,9 @@
 //! keyed by `(chip_name, macos_build, rustymetal_git_sha, model_arch)`) and appends every
 //! candidate evaluation to `ledger.jsonl`.
 //!
-//! `ExecMode::Exact` (`--exact`/`--t2`), `--cpu`, and `--no-tune-profile` silently skip
-//! `tune_profile.json` and force `T1Thresholds::DEFAULT`.
+//! `--exact`/`--t2` and `--cpu` are refused (exit `2`: Tier T2 schedule is fixed);
+//! `--no-tune-profile` ignores existing `tune_profile.json`, seeds from `T1Thresholds::DEFAULT`,
+//! and proceeds with tuning.
 
 pub mod gates;
 pub mod profile_io;
@@ -60,6 +61,8 @@ pub const PROFILE_CANDIDATES: [&str; 3] = ["latency", "balanced", "throughput"];
 pub const PRUNED_DRAFT_HEAD_CANDIDATES: [&str; 4] = ["off", "256", "512", "auto"];
 
 const USAGE: &str = "usage: tune --model <PATH|NAME> [OPTIONS]";
+pub const TUNE_EXACT_REFUSAL: &str = "tune: cannot tune under --exact, --t2, or --cpu (Tier T2 schedule is fixed)";
+pub const NO_TUNE_PROFILE_NOTE: &str = "tune: ignoring existing tune_profile.json; seeding from static T1 defaults";
 
 const HELP: &str = "\
 rustymetal tune — Opt-in bounded T1 & serve knob hill-climber with A-B-A bootstrap and safety gates
@@ -77,9 +80,9 @@ options:
   --out <PATH>               Override tune_profile.json output path (default: $XDG_CACHE_HOME/rustymetal/tune_profile.json)
   --ledger <PATH>            Override ledger.jsonl path (default: sibling of --out)
   --allow-battery            Allow tuning while on battery power (default: AC required)
-  --no-tune-profile          Silently skip tune_profile.json and pin T1Thresholds::DEFAULT
-  --exact, --t2              Pin ExecMode::Exact (T2); silently skip tune_profile.json and force T1Thresholds::DEFAULT
-  --cpu                      CPU mode (implies --exact; silently skip tune_profile.json)
+  --no-tune-profile          Ignore existing tune_profile.json, seed from static T1 defaults, and tune
+  --exact, --t2              Refused (exit 2): Tier T2 schedule is fixed and cannot be tuned
+  --cpu                      Refused (exit 2): CPU mode implies --exact (Tier T2 schedule is fixed)
   --dry-run                  Print resolved closed search space & roofline seed without running GPU probes
   --json                     Emit summary JSON to stdout
   --models-dir <DIR>         Override local models directory
@@ -544,10 +547,7 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
             "--allow-battery" if inline.is_none() => cfg.allow_battery = true,
             "--no-tune-profile" if inline.is_none() => cfg.no_tune_profile = true,
             "--exact" | "--t2" if inline.is_none() => cfg.exact = true,
-            "--cpu" if inline.is_none() => {
-                cfg.cpu = true;
-                cfg.exact = true;
-            }
+            "--cpu" if inline.is_none() => { cfg.cpu = true; cfg.exact = true; }
             "--dry-run" if inline.is_none() => cfg.dry_run = true,
             "--json" if inline.is_none() => cfg.as_json = true,
             "-m" | "--model" => cfg.model = Some(next_val(inline)?),
@@ -592,26 +592,19 @@ pub fn parse_args(args: &[String]) -> Result<TuneArgs, String> {
             _ => return Err(USAGE.into()),
         }
     }
+    if cfg.exact || cfg.cpu { return Err(TUNE_EXACT_REFUSAL.into()); }
     Ok(cfg)
+}
+
+pub(crate) fn apply_no_tune_profile(no_tune_profile: bool) -> Option<&'static str> {
+    no_tune_profile.then(|| { reset_active_t1_thresholds(); NO_TUNE_PROFILE_NOTE })
 }
 
 /// Entry point for `rustymetal tune`.
 pub fn run_cli(args: Vec<String>) {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{HELP}");
-        return;
-    }
-    let cfg = match parse_args(&args) {
-        Ok(c) => c,
-        Err(msg) => {
-            eprintln!("{msg}");
-            std::process::exit(2);
-        }
-    };
-    if cfg.no_tune_profile || cfg.exact || cfg.cpu {
-        reset_active_t1_thresholds();
-        return;
-    }
+    if args.iter().any(|a| a == "-h" || a == "--help") { println!("{HELP}"); return; }
+    let cfg = parse_args(&args).unwrap_or_else(|msg| { eprintln!("{msg}"); std::process::exit(2); });
+    if let Some(note) = apply_no_tune_profile(cfg.no_tune_profile) { eprintln!("{note}"); }
 
     let resolved_cfg = config::load_resolved(&CliOverrides {
         models_dir: cfg.models_dir.clone(),

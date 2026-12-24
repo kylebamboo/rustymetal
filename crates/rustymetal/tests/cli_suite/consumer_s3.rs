@@ -690,3 +690,63 @@ fn cli_setup_dry_run_non_tty_refusal_and_yes_apply() {
     let saved = json::parse(&fs::read_to_string(&cfg_file).unwrap()).unwrap();
     assert_eq!(saved.get("default_model").and_then(Json::as_str), Some("qwen3-8b"));
 }
+
+#[test]
+fn cli_tune_generate_and_daemon_traps_fail_closed_with_exit_2() {
+    let td = TempDir::new("cli-traps");
+    let xdg_cfg = td.0.join("xdg-cfg");
+    let models = td.0.join("models");
+    fs::create_dir_all(&models).unwrap();
+
+    // 1. `tune --exact` / `--t2` / `--cpu` exit 2 with verbatim refusal (not silent exit 0).
+    let want_tune_err = "tune: cannot tune under --exact, --t2, or --cpu (Tier T2 schedule is fixed)";
+    for flag in ["--exact", "--t2", "--cpu"] {
+        let out = Command::new(bin())
+            .args(["tune", flag])
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "tune {flag} must exit 2");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(want_tune_err), "tune {flag}");
+    }
+
+    // 2. `tune --no-tune-profile` emits provenance note and proceeds (does NOT silently exit 0).
+    let no_prof = Command::new(bin())
+        .args(["tune", "--no-tune-profile", "--dry-run", "--models-dir"])
+        .arg(&models)
+        .args(["--model", "/nonexistent-tune-model.gguf"])
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .output()
+        .unwrap();
+    assert_eq!(no_prof.status.code(), Some(1), "must proceed to model resolution, not exit 0");
+    let no_prof_err = String::from_utf8_lossy(&no_prof.stderr);
+    assert!(no_prof_err.contains("tune: ignoring existing tune_profile.json; seeding from static T1 defaults"));
+    assert!(no_prof_err.contains("not found"));
+
+    // 3. `generate` unknown single-dash flag and duplicate model exit 2 before any model load.
+    let gen_unk = Command::new(bin()).args(["generate", "-z", "/tmp/m", "hi"]).output().unwrap();
+    assert_eq!(gen_unk.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&gen_unk.stderr).contains("unknown flag -z"));
+    let gen_dup = Command::new(bin()).args(["generate", "-m", "/tmp/a", "/tmp/b", "hi"]).output().unwrap();
+    assert_eq!(gen_dup.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&gen_dup.stderr).contains("duplicate model"));
+
+    // 4. `daemon start -- <managed>` refuses with exit 2 before spawning.
+    for (extra, want) in [
+        (&["--alias", "foo"][..], "daemon: REFUSED: pass '--alias' before '--' so bind policy and state stay enforced"),
+        (&["-c=4096"][..], "daemon: REFUSED: pass '-c=4096' before '--' so bind policy and state stay enforced"),
+        (&["--parallel", "2"][..], "daemon: REFUSED: pass '--parallel' before '--' so bind policy and state stay enforced"),
+        (&["-m", "/tmp/other.gguf"][..], "daemon: REFUSED: pass '-m' before '--' so bind policy and state stay enforced"),
+        (&["--models-config=/tmp/m.json"][..], "daemon: REFUSED: --models-config is not supported in single-model daemon mode"),
+    ] {
+        let mut cmd = Command::new(bin());
+        cmd.args(["daemon", "start", "qwen3-8b", "--dry-run", "--models-dir"])
+            .arg(&models)
+            .arg("--")
+            .args(extra)
+            .env("XDG_CONFIG_HOME", &xdg_cfg);
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "daemon extra {extra:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(want), "daemon extra {extra:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
