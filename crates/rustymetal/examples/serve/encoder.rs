@@ -185,3 +185,48 @@ pub fn run_encoder_serve(
     let shutdown = Arc::new(AtomicBool::new(false));
     rustymetal::serve::serve_encoder_with_vision(enc_model, tok, cfg, vision_store, listener, shutdown)
 }
+
+/// Classify and attach repeatable vision/audio `--mmproj` projectors onto a causal [`LlamaModel`],
+/// returning `(mmproj_weight_bytes, modality_count)`.
+pub fn attach_causal_mmproj(
+    model: &mut rustymetal::nn::LlamaModel,
+    tok: &rustymetal::tokenizer::Tokenizer,
+    path: &Path,
+    mmproj: &[PathBuf],
+    image_tokens: (Option<usize>, Option<usize>),
+    allow_mmproj_mismatch: bool,
+) -> Result<(u64, usize)> {
+    let (img_min, img_max) = image_tokens;
+    if mmproj.is_empty() {
+        if img_min.is_some() || img_max.is_some() {
+            return Err(Error::InvalidArgument("--image-min-tokens / --image-max-tokens need --mmproj".into()));
+        }
+        return Ok((0, 0));
+    }
+    rustymetal::mmproj::validate_image_token_limits(img_min, img_max)?;
+    let meta = rustymetal::mmproj::read_model_metadata(path, model.config.hidden_size);
+    let classified = rustymetal::mmproj::classify_and_validate(mmproj, &meta, allow_mmproj_mismatch)?;
+    let modalities = classified.modality_count();
+    let mut weight_bytes: u64 = 0;
+    for p in mmproj {
+        weight_bytes = weight_bytes.saturating_add(
+            rustymetal::preflight::estimate_weight_bytes_with(p, rustymetal::map_weight_files())?,
+        );
+    }
+    let exec = model.exec_mode;
+    if let Some(vis) = classified.vision {
+        let tm = Instant::now();
+        let store = rustymetal::vision::attach(model, tok, &vis.path, exec, (img_min, img_max))?;
+        if let Some(vc) = store.config() {
+            eprintln!("loaded vision projector {} ({:?}, {} layers) in {:.2?}", vis.path.display(), vc.kind, vc.n_layer, tm.elapsed());
+        }
+    }
+    if let Some(aud) = classified.audio {
+        let tm = Instant::now();
+        let store = rustymetal::audio::attach(model, tok, &aud.path, exec)?;
+        if let Some(nl) = store.audio_layers() {
+            eprintln!("loaded audio projector {} (qwen2.5o, {} layers) in {:.2?}", aud.path.display(), nl, tm.elapsed());
+        }
+    }
+    Ok((weight_bytes, modalities))
+}

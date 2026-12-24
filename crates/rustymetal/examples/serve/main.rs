@@ -602,32 +602,9 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         if let Some(msg) = warn { eprintln!("{msg}"); }
     }
 
-    let mut mmproj_weight_bytes: u64 = 0;
-    let mut mmproj_modalities: usize = 0;
-    if !mmproj.is_empty() {
-        rustymetal::mmproj::validate_image_token_limits(img_min, img_max)?;
-        let meta = rustymetal::mmproj::read_model_metadata(path, model.config.hidden_size);
-        let classified = rustymetal::mmproj::classify_and_validate(&mmproj, &meta, allow_mmproj_mismatch)?;
-        mmproj_modalities = classified.modality_count();
-        for p in &mmproj {
-            mmproj_weight_bytes = mmproj_weight_bytes.saturating_add(
-                rustymetal::preflight::estimate_weight_bytes_with(p, rustymetal::map_weight_files())?,
-            );
-        }
-        let exec = model.exec_mode;
-        if let Some(vis) = classified.vision {
-            let tm = Instant::now();
-            let store = rustymetal::vision::attach(&mut model, &tok, &vis.path, exec, (img_min, img_max))?;
-            if let Some(vc) = store.config() { eprintln!("loaded vision projector {} ({:?}, {} layers) in {:.2?}", vis.path.display(), vc.kind, vc.n_layer, tm.elapsed()); }
-        }
-        if let Some(aud) = classified.audio {
-            let tm = Instant::now();
-            let store = rustymetal::audio::attach(&mut model, &tok, &aud.path, exec)?;
-            if let Some(nl) = store.audio_layers() { eprintln!("loaded audio projector {} (qwen2.5o, {} layers) in {:.2?}", aud.path.display(), nl, tm.elapsed()); }
-        }
-    } else if img_min.is_some() || img_max.is_some() {
-        return Err(Error::InvalidArgument("--image-min-tokens / --image-max-tokens need --mmproj".into()));
-    }
+    let (mmproj_weight_bytes, mmproj_modalities) = encoder::attach_causal_mmproj(
+        &mut model, &tok, path, &mmproj, (img_min, img_max), allow_mmproj_mismatch,
+    )?;
 
     let draft = if cfg.embeddings_only {
         if draft_path.is_some() {
