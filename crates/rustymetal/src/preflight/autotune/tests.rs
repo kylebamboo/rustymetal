@@ -528,8 +528,10 @@ fn headers_reject_bad_split_overflow_missing_config_fifo_and_classify_mlx_ple_en
         ("huge-00001-of-00002.gguf", vec![("split.count".into(), Value::U64(1_000_000_000))]),
         ("zero-00001-of-00002.gguf", vec![("split.count".into(), Value::U32(0))]),
         ("mismatch-00001-of-00003.gguf", vec![("split.count".into(), Value::U32(2))]),
+        ("count1-mismatch-00001-of-00002.gguf", vec![("split.count".into(), Value::U32(1))]),
         ("nonsplit.gguf", vec![("split.count".into(), Value::U32(2))]),
         ("shard2-00002-of-00002.gguf", vec![("split.no".into(), Value::U32(1)), ("split.count".into(), Value::U32(2))]),
+        ("max-split-no-00002-of-00002.gguf", vec![("split.no".into(), Value::U64(u64::MAX))]),
     ] {
         let p = TmpPath::new("autotune_split_bad", name);
         let mut md = base_meta();

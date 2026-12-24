@@ -148,19 +148,15 @@ fn gguf_str<'a>(md: &'a [(String, GgufValue)], key: &str) -> Option<&'a str> {
     md.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.as_str())
 }
 
-fn gguf_usize_key(md: &[(String, GgufValue)], key: &str) -> Result<Option<usize>> {
+fn gguf_u64_key(md: &[(String, GgufValue)], key: &str) -> Result<Option<u64>> {
     match md.iter().find(|(k, _)| k == key) {
         None => Ok(None),
-        Some((_, v)) => v
-            .as_u64()
-            .and_then(|x| usize::try_from(x).ok())
-            .map(Some)
-            .ok_or_else(|| {
-                Error::Format(format!(
-                    "GGUF metadata: {key} must be a non-negative integer fitting usize, got {}",
-                    v.type_name()
-                ))
-            }),
+        Some((_, v)) => v.as_u64().map(Some).ok_or_else(|| {
+            Error::Format(format!(
+                "GGUF metadata: {key} must be a non-negative integer, got {}",
+                v.type_name()
+            ))
+        }),
     }
 }
 
@@ -182,23 +178,33 @@ fn validate_gguf_split_meta(
     md: &[(String, GgufValue)],
     shard0_empty: bool,
 ) -> Result<usize> {
-    let split_no = gguf_usize_key(md, "split.no")?;
-    let mut split_count = gguf_usize_key(md, "split.count")?;
-    if split_count == Some(0) {
-        return Err(Error::Format("GGUF metadata: split.count must be positive".into()));
-    }
-    if let Some(c) = split_count
-        && c > MAX_GGUF_SPLIT_SHARDS
-    {
-        return Err(Error::Format(format!(
-            "GGUF metadata: split.count {c} exceeds {MAX_GGUF_SPLIT_SHARDS} shard limit"
-        )));
-    }
+    let split_no = gguf_u64_key(md, "split.no")?;
+    let mut split_count = match gguf_u64_key(md, "split.count")? {
+        None => None,
+        Some(0) => return Err(Error::Format("GGUF metadata: split.count must be positive".into())),
+        Some(c) if c > MAX_GGUF_SPLIT_SHARDS as u64 => {
+            return Err(Error::Format(format!(
+                "GGUF metadata: split.count {c} exceeds {MAX_GGUF_SPLIT_SHARDS} shard limit"
+            )));
+        }
+        Some(c) => Some(c as usize),
+    };
     if let Some(no) = split_no.filter(|&n| n > 0) {
         return Err(Error::Format(format!(
-            "GGUF split shard {}: open shard 1 instead",
-            no + 1
+            "GGUF split shard {} (split.no={no}): open shard 1 instead",
+            u128::from(no) + 1
         )));
+    }
+    if let Some(c) = split_count {
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if let Some((_, _, fname_total)) = split_gguf_ci(fname)
+            && fname_total != c
+        {
+            return Err(Error::Format(format!(
+                "GGUF split.count ({c}) mismatches filename shard total ({fname_total}): {}",
+                path.display()
+            )));
+        }
     }
     if split_count.is_none() && shard0_empty {
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
