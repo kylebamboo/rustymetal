@@ -92,7 +92,7 @@ fn t1_gemm_and_act_thresholds_locked() {
     assert_eq!(T1_GGUF_ACT_QMV_MAX_ROWS, 4);
     assert_eq!(T1_GGUF_ACT_MM64_MIN_ROWS, 32);
     assert_eq!(MatmulParams::T1_MM64_THREADS, 256);
-    assert_eq!(MatmulParams::T1_GGUF_MM64_THREADS, 256);
+    assert_eq!(MatmulParams::T1_GGUF_MM64_THREADS, 128);
     assert_eq!(MatmulParams::T1_GGUF_MM64_ACT_BN, 32);
 
     // `FastGgufAct` deterministic routing across all 4 regimes + `!simdgroup_f16_f32` guard.

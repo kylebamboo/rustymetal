@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Locks the static SRAM budgets for tiled T1 kernels and zero register spills across
-//! all 132 t1_gguf_mm64 and t1_gguf_mm64_act pipelines (8 simdgroups, 10,240 B).
+//! all 132 t1_gguf_mm64 and t1_gguf_mm64_act pipelines (4 simdgroups, 10,240 B).
 
 use kernels::{Context, MatmulParams};
 
@@ -14,7 +14,7 @@ const DTYPES: [&str; 3] = ["f32", "f16", "bf16"];
 fn t1_mm64_6kib_static_threadgroup_memory_and_zero_register_spill() {
     assert_eq!(MatmulParams::T1_MM64_BN, 64);
     assert_eq!(MatmulParams::T1_MM64_THREADS, 256);
-    assert_eq!(MatmulParams::T1_GGUF_MM64_THREADS, 256);
+    assert_eq!(MatmulParams::T1_GGUF_MM64_THREADS, 128);
     assert_eq!(MatmulParams::T1_GGUF_MM64_ACT_BN, 32);
     let ctx = Context::new().unwrap();
     for (name, exact_bytes) in [
@@ -66,7 +66,7 @@ fn t1_gguf_mm64_and_mm64_act_all_132_pipelines_zero_spill_and_10kib_sram() {
                 assert_eq!(pso.thread_execution_width(), 32, "{name} SIMD width");
                 assert!(
                     pso.max_total_threads_per_threadgroup() >= MatmulParams::T1_GGUF_MM64_THREADS,
-                    "{name} must accept a 256-thread launch"
+                    "{name} must accept a 128-thread launch"
                 );
                 assert_eq!(pso.static_threadgroup_memory_length(), 10240, "{name} SRAM bytes");
                 let flags = ctx.device.compute_pipeline_spill_flags(&func).unwrap();

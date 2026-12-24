@@ -1,7 +1,7 @@
 // Tier T1 fused GGUF simdgroup_matrix GEMM (`ExecMode::Fast`).
 // Computes `C [batch, M, N] = A [batch, M, K] @ dequant(W [N, K])^T` in one pass with zero
 // intermediate global-memory dequantization buffer:
-//   - `mm64` / `mm64_act`: see `gguf_mm64_t1.metal` (256T, `BK = 32`, `10,240 B` SRAM)
+//   - `mm64` / `mm64_act`: see `gguf_mm64_t1.metal` (128T, `BK = 32`, `10,240 B` SRAM)
 //   - `mm32`: 128 threads (4 simdgroups, 2x2 layout), BM = 32, BN = 64, BK = 32 (`7,680 B` SRAM)
 //   - `mm16`: 128 threads (4 simdgroups, 2x2 layout), BM = 16, BN = 32, BK = 64 (`6,912 B` SRAM)
 //   - Flat bank-conflict-free padded SRAM (`As[BM][BK+8]`, `Bs[BN][BK+8]`) unioned with
@@ -225,6 +225,7 @@ template <typename T, typename F, uint BM, uint BN, uint BK, uint NSG>
     }
 
     if constexpr (BM == 32u) {
+        static_assert(TN == 4u, "t1_gguf_mm: mm32 epilogue requires TN == 4");
         // Two 8x32 strips per SG. The 4,608 B scratch fits inside the 7,680 B As/Bs union.
         const uint col_base = n0 + sg_n;
         if (col_base >= p.n) return;
