@@ -393,8 +393,8 @@ pub(super) struct TsqrPositiveModes {
 /// Exact TSQR positive-contrast coordinates: forms `C_diff = R S R^T` (`m x m`, ZERO unsigned Gram
 /// cutoff), eigendecomposes `C_diff = E diag(lambda) E^T`, and returns `(a_pos, e_pos, lam_pos)`
 /// where `a_k = (1 / sqrt(lambda_k)) * S * R^T * e_k` (`X a_k = sqrt(lambda_k) Q e_k`).
-/// Reserves `a_pos` (`p * n * 8`) and optional `e_pos` (`p * m * 8`) BEFORE allocation; caller owns
-/// releasing those reservations when dropped.
+/// Reserves `a_pos` (`p * n * 8`) and optional `e_pos` (`p * m * 8`) + `lam_pos` (`p * 8`)
+/// BEFORE allocation; caller owns releasing those reservations when dropped.
 pub(super) fn tsqr_positive_contrast_coords_t0(
     r_mat: &[f64],
     m: usize,
