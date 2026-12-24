@@ -10,7 +10,11 @@ use crate::bert::{
 };
 use crate::gguf::{Gguf, SUPPORTED_QUANT, Value};
 use crate::json::{self, Json};
-use crate::nn::{Embedding, Linear, Projections, Quantization, Weights};
+use crate::nn::encoder_wsp::{push_linear_arrays, push_proj_arrays};
+use crate::nn::{
+    Embedding, EncoderWspArch, EncoderWspModel, EncoderWspTargetKind, Linear, Projections,
+    Quantization, Weights,
+};
 use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, GgufFormat, GgufWeight, MatmulImpl, Result};
 use std::collections::HashMap;
 use std::path::Path;
@@ -46,8 +50,12 @@ pub struct T5EncoderLayer {
     pub attn_norm: Array,
     pub qkv: Projections,
     pub o: Linear,
+    /// Original on-disk dtype of `o.weight` prior to `F16 -> F32` activation-safety promotion.
+    pub o_src_dtype: Option<Dtype>,
     pub ffn_norm: Array,
     pub ffn: T5Ffn,
+    /// Original on-disk dtype of `wo.weight` prior to `F16 -> F32` activation-safety promotion.
+    pub wo_src_dtype: Option<Dtype>,
 }
 
 /// T5 bidirectional encoder model.
@@ -59,6 +67,7 @@ pub struct T5EncoderModel {
     pub layers: Vec<T5EncoderLayer>,
     pub final_norm: Array,
     pub dense_head: Vec<Linear>,
+    pub encoder_prefix: String,
     pub device: Device,
     pub matmul_impl: MatmulImpl,
     pub exec_mode: ExecMode,
@@ -176,7 +185,7 @@ impl T5EncoderModel {
             quantization,
         };
         let w = Weights::open_dir(dir, device)?;
-        let mut model = Self::from_weights(config, &w, device)?;
+        let mut model = Self::from_weights_with_src_dtypes(config, &w, &HashMap::new(), device)?;
         if model.dense_head.is_empty() {
             model.dense_head = dense_head;
         }
@@ -237,6 +246,7 @@ impl T5EncoderModel {
         let act = emb_info.ty.dtype().unwrap_or(Dtype::F32);
         let mut arrays: HashMap<String, Array> = HashMap::new();
         let mut quantised: HashMap<String, GgufWeight> = HashMap::new();
+        let mut src_dtypes: HashMap<String, Dtype> = HashMap::new();
         for t in g.tensors() {
             if t.name.starts_with("dec.") || t.name == "output.weight" {
                 continue;
@@ -244,6 +254,9 @@ impl T5EncoderModel {
             let Some(hf) = gguf_t5_enc_name(&t.name, num_layers, is_gated_act) else {
                 continue;
             };
+            if let Some(orig_dt) = t.ty.dtype() {
+                src_dtypes.insert(hf.clone(), orig_dt);
+            }
             if t.ty.dtype().is_none() {
                 let fmt = GgufFormat::from_ggml_type(t.ty.id()).ok_or_else(|| {
                     Error::Unsupported(format!(
@@ -292,27 +305,45 @@ impl T5EncoderModel {
             normalize_by_default: true,
             quantization: None,
         };
-        Self::from_weights(config, &Weights::from_parts(arrays, quantised), g.device())
+        Self::from_weights_with_src_dtypes(
+            config,
+            &Weights::from_parts(arrays, quantised),
+            &src_dtypes,
+            g.device(),
+        )
     }
 
-    fn from_weights(config: T5Config, w: &Weights, device: Device) -> Result<T5EncoderModel> {
+    fn from_weights_with_src_dtypes(
+        config: T5Config,
+        w: &Weights,
+        src_dtypes: &HashMap<String, Dtype>,
+        device: Device,
+    ) -> Result<T5EncoderModel> {
         let g = config.quantization.as_ref();
         // T5 hidden activations routinely exceed FP16 max (65504); promote F16 weights to F32.
         let promote_f16 = |a: Array| -> Result<Array> {
             if a.dtype() == Dtype::F16 { a.try_astype(Dtype::F32) } else { Ok(a) }
         };
-        let lin = |name: &str| -> Result<Linear> {
+        let lin_with_src = |name: &str| -> Result<(Linear, Option<Dtype>)> {
+            let weight_key = format!("{name}.weight");
             match Linear::load(w, name, g)? {
-                Linear::Dense { w: wt, bias } => Ok(Linear::Dense {
-                    w: promote_f16(wt)?,
-                    bias: match bias {
-                        Some(b) => Some(promote_f16(b)?),
-                        None => None,
-                    },
-                }),
-                other => Ok(other),
+                Linear::Dense { w: wt, bias } => {
+                    let src_dt = src_dtypes.get(&weight_key).copied().or(Some(wt.dtype()));
+                    Ok((
+                        Linear::Dense {
+                            w: promote_f16(wt)?,
+                            bias: match bias {
+                                Some(b) => Some(promote_f16(b)?),
+                                None => None,
+                            },
+                        },
+                        src_dt,
+                    ))
+                }
+                other => Ok((other, None)),
             }
         };
+        let lin = |name: &str| -> Result<Linear> { Ok(lin_with_src(name)?.0) };
         let get_arr = |name: &str| -> Result<Array> { promote_f16(w.get(name)?) };
         let p = if w.contains("encoder.block.0.layer.0.SelfAttention.q.weight") {
             "encoder."
@@ -339,24 +370,25 @@ impl T5EncoderModel {
                 lin(&format!("{lp}.layer.0.SelfAttention.k"))?,
                 lin(&format!("{lp}.layer.0.SelfAttention.v"))?,
             ])?;
+            let (wo, wo_src_dtype) = lin_with_src(&format!("{lp}.layer.1.DenseReluDense.wo"))?;
             let ffn = if config.is_gated_act {
                 T5Ffn::GeGlu {
                     wi_0: lin(&format!("{lp}.layer.1.DenseReluDense.wi_0"))?,
                     wi_1: lin(&format!("{lp}.layer.1.DenseReluDense.wi_1"))?,
-                    wo: lin(&format!("{lp}.layer.1.DenseReluDense.wo"))?,
+                    wo,
                 }
             } else {
-                T5Ffn::Relu {
-                    wi: lin(&format!("{lp}.layer.1.DenseReluDense.wi"))?,
-                    wo: lin(&format!("{lp}.layer.1.DenseReluDense.wo"))?,
-                }
+                T5Ffn::Relu { wi: lin(&format!("{lp}.layer.1.DenseReluDense.wi"))?, wo }
             };
+            let (o, o_src_dtype) = lin_with_src(&format!("{lp}.layer.0.SelfAttention.o"))?;
             layers.push(T5EncoderLayer {
                 attn_norm: get_arr(&format!("{lp}.layer.0.layer_norm.weight"))?,
                 qkv,
-                o: lin(&format!("{lp}.layer.0.SelfAttention.o"))?,
+                o,
+                o_src_dtype,
                 ffn_norm: get_arr(&format!("{lp}.layer.1.layer_norm.weight"))?,
                 ffn,
+                wo_src_dtype,
             });
         }
         let final_norm = get_arr(&format!("{p}final_layer_norm.weight"))?;
@@ -374,6 +406,7 @@ impl T5EncoderModel {
             layers,
             final_norm,
             dense_head,
+            encoder_prefix: p.to_string(),
             device,
             matmul_impl: MatmulImpl::Exact,
             exec_mode: ExecMode::Exact,
@@ -509,6 +542,162 @@ impl T5EncoderModel {
         }
 
         x.try_rms_norm(&self.final_norm, c.layer_norm_eps)
+    }
+
+    /// Run layers `0..=target_layer` strictly under `ExecMode::Exact` (`MatmulImpl::Exact`),
+    /// returning `(attn_o_in, ffn_down_in, residual_after_attn, residual_after_ffn)` at
+    /// `target_layer` with `0-ULP` GPU == CPU parity.
+    pub(crate) fn probe_layer_exact(
+        &self,
+        tokens: &[u32],
+        target_layer: usize,
+    ) -> Result<(Array, Array, Array, Array)> {
+        if tokens.is_empty() {
+            return Err(Error::InvalidArgument(
+                "T5EncoderModel::probe_layer_exact needs at least one token".into(),
+            ));
+        }
+        if target_layer >= self.layers.len() {
+            return Err(Error::InvalidArgument(format!(
+                "layer {target_layer} out of range for model with {} layers",
+                self.layers.len()
+            )));
+        }
+        let c = &self.config;
+        let t = tokens.len();
+        let dev = self.device;
+        let mm = MatmulImpl::Exact;
+
+        let mut x = self.word_embeddings.forward(tokens, dev)?.try_reshape(&[1, t, c.d_model])?;
+        let rel_bias = build_t5_rel_bias(
+            &self.rel_attn_bias,
+            t,
+            c.relative_attention_num_buckets,
+            c.relative_attention_max_distance,
+            c.num_heads,
+            dev,
+        )?;
+        let zero = Array::scalar(0.0_f32, dev)?.try_astype(x.dtype())?;
+
+        for (i, layer) in self.layers.iter().enumerate().take(target_layer + 1) {
+            let h = x.try_rms_norm(&layer.attn_norm, c.layer_norm_eps)?;
+            let qkv = layer.qkv.forward_with(&h, mm)?;
+            let [yq, yk, yv] = qkv.as_slice() else {
+                return Err(Error::Internal("T5EncoderLayer qkv must yield 3 projections".into()));
+            };
+            let q = yq.try_reshape(&[1, t, c.num_heads, c.d_kv])?.try_transpose(&[0, 2, 1, 3])?;
+            let k = yk.try_reshape(&[1, t, c.num_heads, c.d_kv])?.try_transpose(&[0, 2, 1, 3])?;
+            let v = yv.try_reshape(&[1, t, c.num_heads, c.d_kv])?.try_transpose(&[0, 2, 1, 3])?;
+            let attn_out = bidirectional_attention(&q, &k, &v, 1.0, AttnMask::None, Some(&rel_bias), None)?;
+            let merged = attn_out
+                .try_transpose(&[0, 2, 1, 3])?
+                .try_reshape(&[1, t, c.num_heads * c.d_kv])?;
+            let proj_o = layer.o.forward_with(&merged, mm)?;
+            let u = x.try_binary(&proj_o, BinaryOp::Add)?;
+
+            let fh = u.try_rms_norm(&layer.ffn_norm, c.layer_norm_eps)?;
+            let (act, ffn_out) = match &layer.ffn {
+                T5Ffn::Relu { wi, wo } => {
+                    let act = wi.forward_with(&fh, mm)?.try_maximum(&zero)?;
+                    let out = wo.forward_with(&act, mm)?;
+                    (act, out)
+                }
+                T5Ffn::GeGlu { wi_0, wi_1, wo } => {
+                    let g = wi_0.forward_with(&fh, mm)?;
+                    let up = wi_1.forward_with(&fh, mm)?;
+                    let act = crate::gemma4::geglu(&g, &up)?;
+                    let out = wo.forward_with(&act, mm)?;
+                    (act, out)
+                }
+            };
+            let next_x = u.try_binary(&ffn_out, BinaryOp::Add)?;
+            if i == target_layer {
+                let attn_in = merged.try_reshape(&[t, c.num_heads * c.d_kv])?;
+                let ffn_in = act.try_reshape(&[t, c.d_ff])?;
+                let res_attn = u.try_reshape(&[t, c.d_model])?;
+                let res_ffn = next_x.try_reshape(&[t, c.d_model])?;
+                crate::eval(&[&attn_in, &ffn_in, &res_attn, &res_ffn])?;
+                return Ok((attn_in, ffn_in, res_attn, res_ffn));
+            }
+            x = next_x;
+        }
+        Err(Error::Internal("T5EncoderModel::probe_layer_exact reached unreachable end".into()))
+    }
+}
+
+impl EncoderWspModel for T5EncoderModel {
+    fn wsp_arch(&self) -> EncoderWspArch { EncoderWspArch::T5 }
+    fn wsp_arch_name(&self) -> &'static str { "t5-encoder" }
+    fn wsp_num_layers(&self) -> usize { self.layers.len() }
+    fn wsp_hidden_size(&self) -> usize { self.config.d_model }
+    fn wsp_num_heads(&self) -> usize { self.config.num_heads }
+    fn wsp_head_dim(&self) -> usize { self.config.d_kv }
+
+    fn wsp_target_linear(&self, layer: usize, kind: EncoderWspTargetKind) -> Result<(&Linear, Option<Dtype>)> {
+        let l = self.layers.get(layer).ok_or_else(|| {
+            Error::InvalidArgument(format!("layer {layer} out of range for model with {} layers", self.layers.len()))
+        })?;
+        match kind {
+            EncoderWspTargetKind::AttnOut => Ok((&l.o, l.o_src_dtype)),
+            EncoderWspTargetKind::DenseMlp => {
+                let wo = match &l.ffn { T5Ffn::Relu { wo, .. } | T5Ffn::GeGlu { wo, .. } => wo };
+                Ok((wo, l.wo_src_dtype))
+            }
+        }
+    }
+
+    fn wsp_target_weight_mut(&mut self, layer: usize, kind: EncoderWspTargetKind) -> Option<&mut Array> {
+        let l = self.layers.get_mut(layer)?;
+        let lin = match kind {
+            EncoderWspTargetKind::AttnOut => &mut l.o,
+            EncoderWspTargetKind::DenseMlp => match &mut l.ffn {
+                T5Ffn::Relu { wo, .. } | T5Ffn::GeGlu { wo, .. } => wo,
+            },
+        };
+        match lin {
+            Linear::Dense { w, .. } => Some(w),
+            _ => None,
+        }
+    }
+
+    fn wsp_post_norm(&self, layer: usize, _kind: EncoderWspTargetKind) -> Result<Option<&Array>> {
+        if layer >= self.layers.len() {
+            return Err(Error::InvalidArgument(format!(
+                "layer {layer} out of range for model with {} layers",
+                self.layers.len()
+            )));
+        }
+        Ok(None)
+    }
+
+    fn wsp_collect_arrays(&self, out: &mut Vec<Array>) {
+        push_linear_arrays(&self.word_embeddings.0, out);
+        out.push(self.rel_attn_bias.clone());
+        for l in &self.layers {
+            out.push(l.attn_norm.clone());
+            push_proj_arrays(&l.qkv, out);
+            push_linear_arrays(&l.o, out);
+            out.push(l.ffn_norm.clone());
+            match &l.ffn {
+                T5Ffn::Relu { wi, wo } => {
+                    push_linear_arrays(wi, out);
+                    push_linear_arrays(wo, out);
+                }
+                T5Ffn::GeGlu { wi_0, wi_1, wo } => {
+                    push_linear_arrays(wi_0, out);
+                    push_linear_arrays(wi_1, out);
+                    push_linear_arrays(wo, out);
+                }
+            }
+        }
+        out.push(self.final_norm.clone());
+        for lin in &self.dense_head {
+            push_linear_arrays(lin, out);
+        }
+    }
+
+    fn wsp_probe_layer_exact(&self, tokens: &[u32], layer: usize) -> Result<(Array, Array, Array, Array)> {
+        self.probe_layer_exact(tokens, layer)
     }
 }
 

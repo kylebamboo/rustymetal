@@ -9,12 +9,14 @@
 //! `rustymetal embed` CLI and `rustymetal serve` (`/v1/embeddings`).
 
 use crate::bert::{BertModel, Pooling};
-use crate::gemma_embed::GemmaEncoderModel;
+use crate::gemma_embed::{
+    EncoderWspArch, EncoderWspModel, EncoderWspTargetKind, GemmaEncoderModel, Linear,
+};
 use crate::gguf::{Gguf, Value};
 use crate::json::{self, Json};
 use crate::t5::T5EncoderModel;
 use crate::tokenizer::Tokenizer;
-use crate::{Array, Device, Error, ExecMode, Result};
+use crate::{Array, Device, Dtype, Error, ExecMode, Result};
 use std::path::Path;
 
 /// Architecture-agnostic bidirectional encoder model.
@@ -189,6 +191,15 @@ impl EncoderModel {
         }
     }
 
+    /// Number of transformer layers.
+    pub fn num_layers(&self) -> usize {
+        match self {
+            EncoderModel::Bert(m) => m.layers.len(),
+            EncoderModel::Gemma(m) => m.layers.len(),
+            EncoderModel::T5(m) => m.layers.len(),
+        }
+    }
+
     /// Attention heads per layer.
     pub fn num_heads(&self) -> usize {
         match self {
@@ -345,6 +356,80 @@ impl EncoderModel {
             EncoderModel::Bert(m) => m.relevance_score(tokens, token_type_ids),
             EncoderModel::Gemma(_) => Err(Error::Unsupported("gemma encoder has no cross-encoder head".into())),
             EncoderModel::T5(_) => Err(Error::Unsupported("t5 encoder has no cross-encoder head".into())),
+        }
+    }
+}
+
+impl EncoderWspModel for EncoderModel {
+    fn wsp_arch(&self) -> EncoderWspArch {
+        match self {
+            EncoderModel::Bert(_) => EncoderWspArch::Bert,
+            EncoderModel::Gemma(_) => EncoderWspArch::Gemma,
+            EncoderModel::T5(_) => EncoderWspArch::T5,
+        }
+    }
+    fn wsp_arch_name(&self) -> &'static str { self.arch_name() }
+    fn wsp_num_layers(&self) -> usize { self.num_layers() }
+    fn wsp_hidden_size(&self) -> usize { self.hidden_size() }
+    fn wsp_num_heads(&self) -> usize { self.num_heads() }
+    fn wsp_head_dim(&self) -> usize {
+        match self {
+            EncoderModel::Bert(m) => m.config.head_dim,
+            EncoderModel::Gemma(m) => m.wsp_head_dim(),
+            EncoderModel::T5(m) => m.wsp_head_dim(),
+        }
+    }
+
+    fn wsp_target_linear(
+        &self,
+        layer: usize,
+        kind: EncoderWspTargetKind,
+    ) -> Result<(&Linear, Option<Dtype>)> {
+        match self {
+            EncoderModel::Bert(_) => Err(Error::Unsupported(format!(
+                "wsp-encoder: post-LayerNorm encoder ({}) is refused (residual stream is not linear)",
+                self.arch_name()
+            ))),
+            EncoderModel::Gemma(m) => m.wsp_target_linear(layer, kind),
+            EncoderModel::T5(m) => m.wsp_target_linear(layer, kind),
+        }
+    }
+
+    fn wsp_target_weight_mut(&mut self, layer: usize, kind: EncoderWspTargetKind) -> Option<&mut Array> {
+        match self {
+            EncoderModel::Bert(_) => None,
+            EncoderModel::Gemma(m) => m.wsp_target_weight_mut(layer, kind),
+            EncoderModel::T5(m) => m.wsp_target_weight_mut(layer, kind),
+        }
+    }
+
+    fn wsp_post_norm(&self, layer: usize, kind: EncoderWspTargetKind) -> Result<Option<&Array>> {
+        match self {
+            EncoderModel::Bert(_) => Err(Error::Unsupported(format!(
+                "wsp-encoder: post-LayerNorm encoder ({}) is refused (residual stream is not linear)",
+                self.arch_name()
+            ))),
+            EncoderModel::Gemma(m) => m.wsp_post_norm(layer, kind),
+            EncoderModel::T5(m) => m.wsp_post_norm(layer, kind),
+        }
+    }
+
+    fn wsp_collect_arrays(&self, out: &mut Vec<Array>) {
+        match self {
+            EncoderModel::Bert(_) => {}
+            EncoderModel::Gemma(m) => m.wsp_collect_arrays(out),
+            EncoderModel::T5(m) => m.wsp_collect_arrays(out),
+        }
+    }
+
+    fn wsp_probe_layer_exact(&self, tokens: &[u32], layer: usize) -> Result<(Array, Array, Array, Array)> {
+        match self {
+            EncoderModel::Bert(_) => Err(Error::Unsupported(format!(
+                "wsp-encoder: post-LayerNorm encoder ({}) is refused (residual stream is not linear)",
+                self.arch_name()
+            ))),
+            EncoderModel::Gemma(m) => m.wsp_probe_layer_exact(tokens, layer),
+            EncoderModel::T5(m) => m.wsp_probe_layer_exact(tokens, layer),
         }
     }
 }
