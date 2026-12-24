@@ -106,13 +106,18 @@ single cast to query dtype (`0-ULP` GPU == CPU; chunked prefill `200+200+1+1+1 =
 `batch_decode == forward` `0-ULP`).
 
 **Chunk scratch vs full-prefix staging budget (`sparse_mla_q_chunk`):**
-`q_c = (32 MiB / bytes_per_q).clamp(1, T_q)` budgets all simultaneously live per-chunk `F32`
-buffers: Bank-1/Bank-2 gathers + `Concat` output (`2 * K_tot * D_k`, or `1 * K_sel * D_k` for
-single-bank `dsa_sparse_mla`), masked `V` (`K_tot * D_v`), score/prob buffers (`4 * H * K_tot`),
-and chunk `Q`/`O` (`H * (D_k + D_v)`). At full GLM-5.4 width (`H=64, Dk=576, Dv=512, W=128,
-K1=2048 -> K_tot=2176`), `bytes_per_q = 16.20 MiB` gives `q_c = 1` (`16.20 MiB <= 32 MiB` live
-chunk scratch). Full-prefix Pass-1 `F32` staging (`kv1_pad: [T_kv + 1, D_k]`, `~2.25 KiB/token`,
-e.g. `~4.5 MiB` at `T_kv = 2048`) is allocated once per sequence outside the chunk loop.
+`q_c = (32 MiB / bytes_per_q).clamp(1, T_q)` uses `32 MiB` as the per-chunk sizing target with a
+`q_c >= 1` single-query floor (so valid extreme shapes such as `W = 8192` execute at `q_c = 1`
+rather than refusing). It budgets all simultaneously live per-chunk `F32` buffers: Bank-1/Bank-2
+gathers + `Concat` output (`2 * K_tot * D_k`, or `1 * K_sel * D_k` for single-bank `dsa_sparse_mla`),
+masked `V` (`K_tot * D_v`), score/prob buffers (`4 * H * K_tot`), and chunk `Q`/`O` (`H * (D_k +
+2 * D_v)` for Two-Bank including the `+0.0f32` canonicalization output, `H * (D_k + D_v)` for
+single-bank). At full GLM-5.4 width (`H=64, Dk=576, Dv=512, W=128, K1=2048 -> K_tot=2176`),
+`bytes_per_q = 16.33 MiB` gives `q_c = 1` (`16.33 MiB <= 32 MiB` live chunk scratch). Multi-chunk
+loops (`T_q > q_c`) realize each chunk output (`o_c.eval()`) at the chunk boundary so per-chunk
+scratch is freed between chunks rather than accumulating across lazy chunks. Full-prefix Pass-1
+`F32` staging (`kv1_pad: [T_kv + 1, D_k]`, `~2.25 KiB/token`, e.g. `~4.5 MiB` at `T_kv = 2048`) is
+allocated once per sequence outside the chunk loop and accounted separately.
 [Two-Bank Sparse MLA](../../crates/rustymetal/src/mla/two_bank.rs) · Evidence: `tests/glm54_loop`.
 
 ### Window-mode visible keys

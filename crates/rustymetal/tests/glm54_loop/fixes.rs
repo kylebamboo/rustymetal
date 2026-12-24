@@ -351,12 +351,13 @@ fn glm54_full_width_two_bank_operator_fixture() -> Result<()> {
     }
     let ti4_g = Array::from_indices(&ti_v, &[1, 4, k1], Device::Gpu)?;
 
-    // Multi-chunk (`T_q = 4`, `q_c = 1` -> 4 chunks) on GPU + `F32` `W_UV` up-projection to BF16.
+    // Multi-chunk (`T_q = 4`, `q_c = 1` -> 4 chunks) on GPU + realized `F32` `W_UV` up-projection to BF16.
     let o4_g = dsa_two_bank_sparse_mla(&q4_g, &kv1_g, &ti4_g, &kv2_g, swa_lo, swa_w, dv, scale, offset)?;
     let up4_g = up_project_f32_to_dt(&o4_g, &w_uv_g, Dtype::BF16)?;
     assert_eq!(up4_g.shape(), &[1, h, 4, d_v_out]);
+    up4_g.eval()?;
 
-    // Compare row 0 of the 4-chunk GPU pass against single-query GPU AND CPU (`0-ULP`).
+    // Compare row 0 of both latent output and realized BF16 `W_UV` up-projection against single-query GPU (`0-ULP`).
     let o1_g = dsa_two_bank_sparse_mla(
         &q4_g.try_slice(2, 0, 1)?,
         &kv1_g,
@@ -368,10 +369,16 @@ fn glm54_full_width_two_bank_operator_fixture() -> Result<()> {
         scale,
         offset,
     )?;
+    let up1_g = up_project_f32_to_dt(&o1_g, &w_uv_g, Dtype::BF16)?;
     assert_eq!(
         o4_g.try_slice(2, 0, 1)?.to_bits()?,
         o1_g.to_bits()?,
         "full-width multi-chunk T_q=4 row 0 must match single-query T_q=1 0-ULP"
+    );
+    assert_eq!(
+        up4_g.try_slice(2, 0, 1)?.to_bits()?,
+        up1_g.to_bits()?,
+        "full-width multi-chunk T_q=4 BF16 W_UV row 0 must match single-query T_q=1 0-ULP"
     );
 
     let q1_c = det_arr(7001, &[1, h, 4, dk], 0.08, 0.0, Dtype::BF16, Device::Cpu)?.try_slice(2, 0, 1)?;
@@ -583,6 +590,41 @@ fn glm54_loop_strict_k_norm_kpool_rope_type_hc_mult_and_spurious_scale_refusals(
         Err(e) => e,
     };
     assert!(matches!(err_spur, Error::Format(_)), "expected Error::Format, got {err_spur:?}");
+
+    // 6. `hf_to_gguf` missing `indexer.k_norm.bias` on main or MTP producer MUST fail closed
+    //    before streaming (`Error::Format`) instead of writing an unloadable GGUF.
+    let bf_iq: Vec<u8> = vec![0u16; 16 * 16].into_iter().flat_map(u16::to_le_bytes).collect();
+    let bf_kn: Vec<u8> = vec![0u16; 8].into_iter().flat_map(u16::to_le_bytes).collect();
+    let gw: Vec<u8> = vec![0u16; 32].into_iter().flat_map(u16::to_le_bytes).collect();
+    let gb: Vec<u8> = vec![0u16; 1].into_iter().flat_map(u16::to_le_bytes).collect();
+    for (tag, extra_json, layer_idx) in [
+        ("hf-idx-no-bias", r#", "index_n_heads": 2, "index_head_dim": 8, "index_rope_dim": 4"#, 0usize),
+        (
+            "hf-mtp-idx-no-bias",
+            r#", "num_nextn_predict_layers": 1, "index_n_heads": 2, "index_head_dim": 8, "index_rope_dim": 4"#,
+            2usize,
+        ),
+    ] {
+        let hf_nb = write_hf_cfg(tag, extra_json)?;
+        let iq_name = format!("model.layers.{layer_idx}.self_attn.indexer.wq_b.weight");
+        let kn_name = format!("model.layers.{layer_idx}.self_attn.indexer.k_norm.weight");
+        write_raw_safetensors(
+            &hf_nb.join("model.safetensors"),
+            &[
+                ("loop_region_gate_1_0.weight", "BF16", &[1, 32], gw.clone()),
+                ("loop_region_gate_1_0.bias", "BF16", &[1], gb.clone()),
+                ("loop_region_gate_1_1.weight", "BF16", &[1, 32], gw.clone()),
+                ("loop_region_gate_1_1.bias", "BF16", &[1], gb.clone()),
+                (iq_name.as_str(), "BF16", &[16, 16], bf_iq.clone()),
+                (kn_name.as_str(), "BF16", &[8], bf_kn.clone()),
+            ],
+        )?;
+        let err_nb = match convert_hf_dir(&hf_nb, &dir.join(format!("{tag}.gguf")), &ConvertOptions::new(GgmlType::BF16)) {
+            Ok(_) => panic!("expected HF missing indexer_k_norm.bias Format refusal for {tag}"),
+            Err(e) => e,
+        };
+        assert!(matches!(err_nb, Error::Format(_)), "{tag}: expected Error::Format, got {err_nb:?}");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

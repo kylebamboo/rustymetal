@@ -257,7 +257,7 @@ impl Gguf {
             )));
         }
         let index_kpool = raw_kpool
-            .unwrap_or(if is_glm_loop { 1 } else { GLM5_DEFAULT_INDEX_KPOOL })
+            .unwrap_or(if is_glm_loop || loop_cfg.is_some() { 1 } else { GLM5_DEFAULT_INDEX_KPOOL })
             .max(1);
         let index_kpool_always_select_tail = self
             .bool_key(&k("attention.index_kpool_always_select_tail"))?
