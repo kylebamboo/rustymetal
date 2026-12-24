@@ -4,7 +4,8 @@
 mod detach_spine;
 
 pub(crate) use detach_spine::{
-    has_sigmoid_pre_input_moe, wsp_attn_head_geometry, wsp_layer_ffn, wsp_num_layers,
+    has_sigmoid_pre_input_moe, wsp_attn_head_geometry, wsp_layer_ffn, wsp_num_experts_at_layer,
+    wsp_num_layers,
 };
 
 use crate::glm5::model::Glm5Mixer;
@@ -82,6 +83,9 @@ pub fn has_any_float_moe_target(model: &LlamaModel) -> bool {
     if let Some(g5) = &model.glm5 {
         return g5.layers.iter().any(|b| matches!(&b.mlp, FeedForward::Moe(m) if is_float_exp(&m.down)));
     }
+    if let Some(has) = crate::nn::probes_nh::nh_has_any_float_moe_target(model) {
+        return has;
+    }
     model
         .layers
         .iter()
@@ -104,6 +108,7 @@ pub(crate) fn has_any_offloaded_moe(model: &LlamaModel) -> bool {
             .inkling2
             .as_ref()
             .is_some_and(|ink| ink.layers.iter().any(|l| matches!(&l.moe.down, Experts::Offloaded(_))))
+        || crate::nn::probes_nh::nh_has_any_offloaded_moe(model)
 }
 
 /// Returns `true` iff `model` has at least one editable float (`F32`/`F16`/`BF16`) WSP target
@@ -132,6 +137,9 @@ pub fn has_any_float_wsp_target(model: &LlamaModel) -> bool {
             };
             mix_ok || ffn_has_float(&b.mlp)
         });
+    }
+    if let Some(has) = crate::nn::probes_nh::nh_has_any_float_wsp_target(model) {
+        return has;
     }
     for blk in &model.layers {
         match &blk.mixer {
@@ -202,6 +210,9 @@ pub fn detach_mapped_float_wsp_targets_for(
 ) -> Result<usize> {
     if !attn && !moe {
         return Ok(0);
+    }
+    if model.nemotron_h.is_some() {
+        return crate::nn::probes_nh::detach_nh_mapped_float_wsp_targets_for(model, layers, attn, moe);
     }
     let layer_ok = |l: usize| layers.is_none_or(|ls| ls.contains(&l));
     let mut staged: Vec<(DetachSlot, Array)> = Vec::new();

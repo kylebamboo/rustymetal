@@ -130,9 +130,9 @@ impl Mamba2Layer {
         Ok(LinearState { conv: zeros(&[b, c.conv_kernel - 1, c.conv_dim()])?, s: zeros(&[b, c.heads, c.head_dim, c.state])? })
     }
 
-    /// The layer on `h` `[B, T, D]` after `state` (`None`: from the start): the output `[B, T, D]`
-    /// (in `h`'s dtype) and the state after the T tokens.
-    pub fn forward(&self, h: &Array, state: Option<&LinearState>, mm: crate::MatmulImpl) -> Result<(Array, LinearState)> {
+    /// Compute the pre-`out_proj` activation `[B, T, inner]` (in `h`'s dtype) and next recurrent
+    /// state after `state` (`None`: zero state) under `mm`.
+    fn pre_out(&self, h: &Array, state: Option<&LinearState>, mm: crate::MatmulImpl) -> Result<(Array, LinearState)> {
         let cfg = &self.cfg;
         let (b, t) = (h.shape()[0], h.shape()[1]);
         let (di, g, n, hh, p, kk) = (cfg.inner(), cfg.groups, cfg.state, cfg.heads, cfg.head_dim, cfg.conv_kernel);
@@ -165,7 +165,20 @@ impl Mamba2Layer {
         // gate first (SiLU(z) * y), then the RMSNorm of each of the G groups
         let gated = y.try_reshape(&[b, t, di])?.try_binary(&silu_f32(&z)?, BinaryOp::Mul)?;
         let normed = gated.try_reshape(&[b, t, g, di / g])?.try_rms_norm(&self.ones, cfg.eps)?.try_binary(&self.norm_w, BinaryOp::Mul)?;
-        let out = self.out_proj.forward_with(&normed.try_reshape(&[b, t, di])?.try_astype(dt_in)?, mm)?;
-        Ok((out, LinearState { conv: conv_next, s: s1 }))
+        let o_in = normed.try_reshape(&[b, t, di])?.try_astype(dt_in)?;
+        Ok((o_in, LinearState { conv: conv_next, s: s1 }))
+    }
+
+    /// Cacheless Exact-tier activation `[B, T, inner]` immediately before `out_proj` (zero state).
+    pub(crate) fn out_input_exact(&self, h: &Array) -> Result<Array> {
+        Ok(self.pre_out(h, None, crate::MatmulImpl::Exact)?.0)
+    }
+
+    /// The layer on `h` `[B, T, D]` after `state` (`None`: from the start): the output `[B, T, D]`
+    /// (in `h`'s dtype) and the state after the T tokens.
+    pub fn forward(&self, h: &Array, state: Option<&LinearState>, mm: crate::MatmulImpl) -> Result<(Array, LinearState)> {
+        let (o_in, st) = self.pre_out(h, state, mm)?;
+        let out = self.out_proj.forward_with(&o_in, mm)?;
+        Ok((out, st))
     }
 }

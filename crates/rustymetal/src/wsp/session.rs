@@ -715,6 +715,7 @@ impl WeightEditSession {
         if self.total_model_params == 0 { 0.0 } else { (self.unique_weights_edited() as f64) * 100.0 / (self.total_model_params as f64) }
     }
     pub(crate) fn is_inkling2(&self) -> bool { self.fingerprint.is_inkling2 }
+    pub(crate) fn is_lfm2(&self) -> bool { self.fingerprint.is_lfm2 }
     pub(crate) fn has_committed_basis(&self, layer: usize, target: TensorTarget) -> bool {
         self.committed_basis.get(&(layer, target)).is_some_and(|v| !v.is_empty())
     }

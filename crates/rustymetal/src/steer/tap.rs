@@ -66,6 +66,9 @@ impl LlamaModel {
     /// MLP add (and [`LlamaModel::steer`] hook), before block `i + 1`'s pre-norm and before the model's
     /// final RMSNorm** (even when `i == num_layers - 1`), matching [`super::ResidualSteer::apply_to_block`].
     pub fn hidden_states_at(&self, tokens: &[u32], layers: &[usize]) -> Result<Vec<Array>> {
+        if self.nemotron_h.is_some() {
+            return crate::nn::probes_nh::tap_nh_hidden_states(self, tokens, layers, false);
+        }
         self.check_tappable()?;
         if tokens.is_empty() { return Err(inv("hidden_states_at needs at least one token")); }
         if layers.is_empty() { return Ok(vec![]); }
@@ -84,6 +87,9 @@ impl LlamaModel {
     /// Cacheless Exact-tier post-block activation collection at `layers` (`[T, hidden]`),
     /// forcing `MatmulImpl::Exact` regardless of `self.exec_mode` (used by `wsp probe-depth`).
     pub fn hidden_states_at_exact(&self, tokens: &[u32], layers: &[usize]) -> Result<Vec<Array>> {
+        if self.nemotron_h.is_some() {
+            return crate::nn::probes_nh::tap_nh_hidden_states(self, tokens, layers, true);
+        }
         self.check_tappable()?;
         if tokens.is_empty() { return Err(inv("hidden_states_at_exact needs at least one token")); }
         if layers.is_empty() { return Ok(vec![]); }

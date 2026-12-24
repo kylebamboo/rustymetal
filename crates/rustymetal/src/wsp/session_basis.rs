@@ -92,6 +92,8 @@ pub(super) struct ModelFingerprint {
     is_deepseek2: bool,
     is_glm5: bool,
     is_glm5_mhc: bool,
+    is_nemotron_h: bool,
+    pub(super) is_lfm2: bool,
 }
 
 impl ModelFingerprint {
@@ -213,6 +215,7 @@ impl ModelFingerprint {
                 }
             }
         }
+        crate::nn::probes_nh::push_nh_fingerprint_arrays(model, &mut arrays);
         let mut ple_overlay_ids = Vec::new();
         if let Some(g4) = &model.gemma4
             && let Some(ple) = &g4.ple
@@ -240,6 +243,8 @@ impl ModelFingerprint {
             is_deepseek2: model.deepseek2.is_some(),
             is_glm5: model.glm5.is_some(),
             is_glm5_mhc: super::super::ops::has_glm5_mhc(model),
+            is_nemotron_h: model.nemotron_h.is_some(),
+            is_lfm2: crate::nn::probes_nh::nh_is_lfm2(model),
         }
     }
 
@@ -253,6 +258,8 @@ impl ModelFingerprint {
             && self.is_deepseek2 == cur.is_deepseek2
             && self.is_glm5 == cur.is_glm5
             && self.is_glm5_mhc == cur.is_glm5_mhc
+            && self.is_nemotron_h == cur.is_nemotron_h
+            && self.is_lfm2 == cur.is_lfm2
             && self.node_ids == cur.node_ids
             && self.ple_overlay_ids == cur.ple_overlay_ids
     }

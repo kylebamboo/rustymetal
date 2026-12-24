@@ -45,41 +45,90 @@ fn check_op_target_in_model(
             entry.target_label
         ))
     };
+    let is_lfm2 = crate::nn::probes_nh::nh_is_lfm2(model);
     if let (Some(names), Some(st_name)) = (src_names, entry.safetensors_tensor_name.as_deref()) {
         let st_ok = if names.contains(st_name) {
             true
         } else {
             match &entry.op {
+                EditOp::ProjectColumns { layer, target: ColumnTarget::AttnOut, .. }
+                | EditOp::ScaleColumns { layer, target: ColumnTarget::AttnOut, .. }
+                | EditOp::AddRank1 { layer, target: ColumnTarget::AttnOut, .. }
+                | EditOp::AddLowRank { layer, target: ColumnTarget::AttnOut, .. }
+                | EditOp::ScaleAttentionHead { layer, .. } => {
+                    let phys = if is_lfm2 { *layer / 2 } else { *layer };
+                    let lp = format!("{}layers.{phys}", model.decoder_prefix);
+                    let lp_log = format!("{}layers.{layer}", model.decoder_prefix);
+                    let cands = [
+                        format!("{lp_log}.self_attn.o_proj.weight"),
+                        format!("{lp}.self_attn.o_proj.weight"),
+                        format!("{lp}.mixer.o_proj.weight"),
+                        format!("backbone.layers.{phys}.mixer.o_proj.weight"),
+                    ];
+                    cands.iter().any(|c| c == st_name) && cands.iter().any(|c| names.contains(c))
+                }
+                EditOp::ProjectColumns { layer, target: ColumnTarget::DenseMlp, .. }
+                | EditOp::ScaleColumns { layer, target: ColumnTarget::DenseMlp, .. }
+                | EditOp::AddRank1 { layer, target: ColumnTarget::DenseMlp, .. }
+                | EditOp::AddLowRank { layer, target: ColumnTarget::DenseMlp, .. } => {
+                    let phys = if is_lfm2 { *layer / 2 } else { *layer };
+                    let lp = format!("{}layers.{phys}", model.decoder_prefix);
+                    let lp_log = format!("{}layers.{layer}", model.decoder_prefix);
+                    let cands = [
+                        format!("{lp_log}.mlp.down_proj.weight"),
+                        format!("{lp}.mlp.down_proj.weight"),
+                        format!("{lp}.mixer.down_proj.weight"),
+                        format!("{lp}.feed_forward.w2.weight"),
+                        format!("backbone.layers.{phys}.mixer.down_proj.weight"),
+                    ];
+                    cands.iter().any(|c| c == st_name) && cands.iter().any(|c| names.contains(c))
+                }
                 EditOp::ProjectColumns { layer, target: ColumnTarget::SharedExpert, .. }
                 | EditOp::ScaleColumns { layer, target: ColumnTarget::SharedExpert, .. }
                 | EditOp::AddRank1 { layer, target: ColumnTarget::SharedExpert, .. }
                 | EditOp::AddLowRank { layer, target: ColumnTarget::SharedExpert, .. } => {
-                    let lp = format!("{}layers.{layer}", model.decoder_prefix);
-                    let (a, b) = (
+                    let phys = if is_lfm2 { *layer / 2 } else { *layer };
+                    let lp = format!("{}layers.{phys}", model.decoder_prefix);
+                    let lp_log = format!("{}layers.{layer}", model.decoder_prefix);
+                    let cands = [
+                        format!("{lp_log}.mlp.shared_expert.down_proj.weight"),
+                        format!("{lp_log}.mlp.shared_experts.down_proj.weight"),
                         format!("{lp}.mlp.shared_expert.down_proj.weight"),
                         format!("{lp}.mlp.shared_experts.down_proj.weight"),
-                    );
-                    (st_name == a || st_name == b) && (names.contains(&a) || names.contains(&b))
+                        format!("{lp}.mixer.shared_experts.down_proj.weight"),
+                        format!("backbone.layers.{phys}.mixer.shared_experts.down_proj.weight"),
+                    ];
+                    cands.iter().any(|c| c == st_name) && cands.iter().any(|c| names.contains(c))
                 }
                 EditOp::ProjectColumns { layer, target: ColumnTarget::LinearAttnOut, .. }
                 | EditOp::ScaleColumns { layer, target: ColumnTarget::LinearAttnOut, .. }
                 | EditOp::AddRank1 { layer, target: ColumnTarget::LinearAttnOut, .. }
                 | EditOp::AddLowRank { layer, target: ColumnTarget::LinearAttnOut, .. } => {
-                    let lp = format!("{}layers.{layer}", model.decoder_prefix);
+                    let phys = if is_lfm2 { *layer / 2 } else { *layer };
+                    let lp = format!("{}layers.{phys}", model.decoder_prefix);
+                    let lp_log = format!("{}layers.{layer}", model.decoder_prefix);
                     let cands = [
+                        format!("{lp_log}.linear_attn.out_proj.weight"),
                         format!("{lp}.linear_attn.out_proj.weight"),
                         format!("{lp}.linear_attn.o_proj.weight"),
                         format!("{lp}.kda.o_proj.weight"),
                         format!("{lp}.self_attn.o_proj.weight"),
                         format!("{lp}.kda_out.weight"),
+                        format!("{lp}.mixer.out_proj.weight"),
+                        format!("{lp}.mamba.out_proj.weight"),
+                        format!("{lp}.shortconv.out_proj.weight"),
+                        format!("{lp}.conv.out_proj.weight"),
+                        format!("backbone.layers.{phys}.mixer.out_proj.weight"),
                     ];
                     cands.iter().any(|c| c == st_name) && cands.iter().any(|c| names.contains(c))
                 }
                 EditOp::ProjectExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. }
                 | EditOp::ScaleExpertColumns { layer, target: ExpertTarget::MoeDown, expert, .. }
                 | EditOp::AddExpertLowRank { layer, target: ExpertTarget::MoeDown, expert, .. } => {
-                    let (w, s) = moe_down_candidates(&model.decoder_prefix, *layer, *expert);
-                    w.iter().chain(s.iter()).any(|c| c == st_name)
+                    let phys = if is_lfm2 { *layer / 2 } else { *layer };
+                    let (w, s) = moe_down_candidates(&model.decoder_prefix, phys, *expert);
+                    let (wl, sl) = moe_down_candidates(&model.decoder_prefix, *layer, *expert);
+                    wl.iter().chain(sl.iter()).chain(w.iter()).chain(s.iter()).any(|c| c == st_name)
                         && w.iter().chain(s.iter()).any(|c| names.contains(c))
                 }
                 EditOp::ProjectExpertColumns { layer, target: ExpertTarget::Gemma4MoeDown, .. }
@@ -136,6 +185,10 @@ fn check_op_target_in_model(
                 if !matches!(blk.mixer, Glm5Mixer::Dsa(_)) {
                     return Err(not_found());
                 }
+            } else if model.nemotron_h.is_some() {
+                if !crate::nn::probes_nh::nh_is_attention_layer(model, *layer) {
+                    return Err(not_found());
+                }
             } else {
                 let Some(blk) = model.layers.get(*layer) else {
                     return Err(not_found());
@@ -151,6 +204,16 @@ fn check_op_target_in_model(
             ExpertTarget::MoeDown => {
                 if let Some(ink) = &model.inkling2 {
                     if *layer >= ink.layers.len() {
+                        return Err(not_found());
+                    }
+                } else if model.nemotron_h.is_some() {
+                    if !is_lfm2 {
+                        return Err(Error::Unsupported(crate::nn::probes_nh::NH_ROUTED_EXPERT_ERR.into()));
+                    }
+                    let Some(ffn) = super::detach::wsp_layer_ffn(model, *layer) else {
+                        return Err(not_found());
+                    };
+                    if !matches!(ffn, FeedForward::Moe(_)) {
                         return Err(not_found());
                     }
                 } else {
@@ -332,18 +395,47 @@ pub fn collect_patched_tensors(
     let src_names = crate::finetune::export::read_patched_source_tensor_names(src_dir)?;
     let p = &model.decoder_prefix;
     let is_inkling2 = session.is_inkling2();
+    let is_lfm2 = session.is_lfm2();
     let mut seen_names = HashSet::new();
     let mut patches = Vec::new();
 
     for edit in session.applied_edits() {
         let key = edit.target;
         let (w, expert_base, rows, in_f) = resolve_target_slice(model, key)?;
-        let lp = format!("{p}layers.{}", key.layer());
+        let phys = if is_lfm2 { key.layer() / 2 } else { key.layer() };
+        let lp = format!("{p}layers.{phys}");
         let (name, source) = match key {
-            TargetKey::AttnOut(_) | TargetKey::DenseMlp(_) => (
-                key.hf_tensor_name_for(p, session.moe_layout, is_inkling2),
-                PatchSource::Whole(w.clone()),
-            ),
+            TargetKey::AttnOut(_) => {
+                let chosen = if is_inkling2 {
+                    key.hf_tensor_name_for(p, session.moe_layout, true)
+                } else {
+                    let cands = [
+                        format!("{lp}.self_attn.o_proj.weight"),
+                        format!("{lp}.mixer.o_proj.weight"),
+                        format!("backbone.layers.{phys}.mixer.o_proj.weight"),
+                    ];
+                    cands
+                        .iter()
+                        .find(|c| src_names.contains(*c))
+                        .cloned()
+                        .unwrap_or_else(|| key.hf_tensor_name_for(p, session.moe_layout, false))
+                };
+                (chosen, PatchSource::Whole(w.clone()))
+            }
+            TargetKey::DenseMlp(_) => {
+                let cands = [
+                    format!("{lp}.mlp.down_proj.weight"),
+                    format!("{lp}.mixer.down_proj.weight"),
+                    format!("{lp}.feed_forward.w2.weight"),
+                    format!("backbone.layers.{phys}.mixer.down_proj.weight"),
+                ];
+                let chosen = cands
+                    .iter()
+                    .find(|c| src_names.contains(*c))
+                    .cloned()
+                    .unwrap_or_else(|| key.hf_tensor_name_for(p, session.moe_layout, is_inkling2));
+                (chosen, PatchSource::Whole(w.clone()))
+            }
             TargetKey::LinearAttnOut(_) => {
                 let cands = [
                     format!("{lp}.linear_attn.out_proj.weight"),
@@ -351,6 +443,11 @@ pub fn collect_patched_tensors(
                     format!("{lp}.kda.o_proj.weight"),
                     format!("{lp}.self_attn.o_proj.weight"),
                     format!("{lp}.kda_out.weight"),
+                    format!("{lp}.mixer.out_proj.weight"),
+                    format!("{lp}.mamba.out_proj.weight"),
+                    format!("{lp}.shortconv.out_proj.weight"),
+                    format!("{lp}.conv.out_proj.weight"),
+                    format!("backbone.layers.{phys}.mixer.out_proj.weight"),
                 ];
                 let chosen = cands
                     .iter()
@@ -362,9 +459,17 @@ pub fn collect_patched_tensors(
             TargetKey::SharedExpert(l) => {
                 let sing = format!("{lp}.mlp.shared_expert.down_proj.weight");
                 let plur = format!("{lp}.mlp.shared_experts.down_proj.weight");
+                let mix_sh = format!("{lp}.mixer.shared_experts.down_proj.weight");
+                let bb_sh = format!("backbone.layers.{phys}.mixer.shared_experts.down_proj.weight");
                 let chosen = if src_names.contains(&sing) {
                     sing
-                } else if src_names.contains(&plur) || session.shared_expert_plural_layers.contains(&l) {
+                } else if src_names.contains(&plur) {
+                    plur
+                } else if src_names.contains(&mix_sh) {
+                    mix_sh
+                } else if src_names.contains(&bb_sh) {
+                    bb_sh
+                } else if session.shared_expert_plural_layers.contains(&l) {
                     plur
                 } else {
                     sing
@@ -420,8 +525,8 @@ pub fn collect_patched_tensors(
                 };
                 (chosen, PatchSource::Whole(w.clone()))
             }
-            TargetKey::MoeDown(l, e) => {
-                let (whole_cands, slice_cands) = moe_down_candidates(p, l, e);
+            TargetKey::MoeDown(_, e) => {
+                let (whole_cands, slice_cands) = moe_down_candidates(p, phys, e);
                 if let Some(found) = whole_cands.iter().find(|c| src_names.contains(*c)) {
                     (found.clone(), PatchSource::Whole(w.clone()))
                 } else if let Some(found) = slice_cands.iter().find(|c| src_names.contains(*c)) {

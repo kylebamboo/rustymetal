@@ -112,17 +112,19 @@ impl EditModule {
     pub fn from_bundle_name(s: &str) -> Option<Self> {
         let trimmed = strip_layer_and_weight_wrapper(s);
         match trimmed {
-            "self_attn.o_proj" | "attn_output" | "o_proj" => Some(EditModule::AttnOut),
+            "self_attn.o_proj" | "attn_output" | "o_proj" | "mixer.o_proj" => Some(EditModule::AttnOut),
             "mlp.shared_experts.down_proj"
             | "mlp.shared_expert.down_proj"
             | "shared_experts.down_proj"
             | "shared_expert.down_proj"
+            | "mixer.shared_experts.down_proj"
             | "ffn_down_shexp" => Some(EditModule::SharedExpert),
-            "mlp.down_proj" | "down_proj" | "ffn_down" => Some(EditModule::DenseMlp),
+            "mlp.down_proj" | "down_proj" | "ffn_down" | "mixer.down_proj" | "feed_forward.w2" => Some(EditModule::DenseMlp),
             "ssm_out"
             | "linear_attn.out_proj"
             | "mixer.out_proj"
             | "shortconv.out_proj"
+            | "conv.out_proj"
             | "mamba.out_proj" => Some(EditModule::SsmOut),
             "kda_out" | "linear_attn.o_proj" | "kda.o_proj" => Some(EditModule::KdaOut),
             _ => None,
@@ -135,7 +137,7 @@ fn strip_layer_and_weight_wrapper(raw: &str) -> &str {
     if let Some(stripped) = s.strip_suffix(".weight") {
         s = stripped;
     }
-    for prefix in ["model.language_model.layers.", "model.layers.", "blk."] {
+    for prefix in ["model.language_model.layers.", "model.layers.", "backbone.layers.", "blk."] {
         if let Some(after) = s.strip_prefix(prefix)
             && let Some((num, rest)) = after.split_once('.')
             && !num.is_empty()
@@ -172,12 +174,16 @@ pub fn classify_edit_target(name: &str) -> SafeTargetClass {
                 | "conv_w"
                 | "conv1d"
                 | "ssm_a"
+                | "ssm_d"
+                | "ssm_in"
+                | "ssm_norm"
                 | "ssm_dt"
                 | "ssm_beta"
                 | "ssm_conv1d"
                 | "ssm_conv1d_q"
                 | "ssm_conv1d_k"
                 | "ssm_conv1d_v"
+                | "in_proj"
                 | "kda_a_log"
                 | "kda_dt_bias"
                 | "kda_beta"
@@ -193,7 +199,9 @@ pub fn classify_edit_target(name: &str) -> SafeTargetClass {
                 | "g_a_proj"
                 | "g_b_proj"
         )
-    }) || lower.contains("a_log")
+    }) || segments.last() == Some(&"conv")
+        || (segments.last() == Some(&"d") && matches!(segments.first(), Some(&"mamba" | &"mixer")))
+        || lower.contains("a_log")
         || lower.contains("dt_bias")
         || lower.contains("beta_proj")
         || lower.contains("conv_weight")
@@ -220,6 +228,10 @@ pub fn classify_edit_target(name: &str) -> SafeTargetClass {
                 | "attn_kv_b"
                 | "kv_a_layernorm"
                 | "q_a_layernorm"
+                | "ffn_latent_down"
+                | "ffn_latent_up"
+                | "fc1_latent_proj"
+                | "fc2_latent_proj"
         )
     }) || lower.contains("indexer.")
         || lower.contains("indexer_")
