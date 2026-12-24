@@ -13,7 +13,7 @@ use rustymetal::{Array, Device, Dtype, safetensors};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn write_synth_dense(dir: &Path) {
+pub(super) fn write_synth_dense(dir: &Path) {
     let (v, d, h, hkv, hd, f) = (16usize, 16usize, 2usize, 1usize, 8usize, 24usize);
     let cfg = format!(
         r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":1,"num_attention_heads":{h},
@@ -55,7 +55,7 @@ fn write_synth_dense(dir: &Path) {
 /// Write a 2-layer synthetic BF16 Gemma 4 checkpoint where layer 0 `router.per_expert_scale` holds
 /// F32 special values (`-0.0` + subnormal `0x0000_0001` + normal values) and layer 1
 /// `router.per_expert_scale` is stored on disk as `BF16` (exercising eager `eval` on fresh load).
-fn write_synth_gemma4_bf16(dir: &Path) {
+pub(super) fn write_synth_gemma4_bf16(dir: &Path) {
     let mut ts = g4st::tensors();
     let l0_scale = format!("{}layers.0.router.per_expert_scale", g4st::PREFIX);
     let l1_scale = format!("{}layers.1.router.per_expert_scale", g4st::PREFIX);
