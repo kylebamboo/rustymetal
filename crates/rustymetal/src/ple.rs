@@ -107,7 +107,7 @@ pub struct PleTable {
     rows: usize,
     cols: usize,
     overlay_id: u64,
-    overlay: Arc<Mutex<BTreeMap<RowKey, f32>>>,
+    overlay: Arc<Mutex<(u64, BTreeMap<RowKey, f32>)>>,
     shard_header_sha256: Option<String>,
 }
 
@@ -251,7 +251,7 @@ impl PleTable {
             rows,
             cols,
             overlay_id: next_overlay_id(),
-            overlay: Arc::new(Mutex::new(BTreeMap::new())),
+            overlay: Arc::new(Mutex::new((0, BTreeMap::new()))),
             shard_header_sha256,
         })
     }
@@ -305,7 +305,7 @@ impl PleTable {
             rows,
             cols,
             overlay_id: next_overlay_id(),
-            overlay: Arc::new(Mutex::new(BTreeMap::new())),
+            overlay: Arc::new(Mutex::new((0, BTreeMap::new()))),
             shard_header_sha256,
         })
     }
@@ -394,7 +394,7 @@ impl PleTable {
             rows,
             cols,
             overlay_id: next_overlay_id(),
-            overlay: Arc::new(Mutex::new(BTreeMap::new())),
+            overlay: Arc::new(Mutex::new((0, BTreeMap::new()))),
             shard_header_sha256,
         })
     }
@@ -412,7 +412,7 @@ impl PleTable {
             rows,
             cols,
             overlay_id: next_overlay_id(),
-            overlay: Arc::new(Mutex::new(BTreeMap::new())),
+            overlay: Arc::new(Mutex::new((0, BTreeMap::new()))),
             shard_header_sha256: None,
         })
     }
