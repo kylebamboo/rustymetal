@@ -16,6 +16,8 @@ pub const NORM_PRESERVE_MAX_RATIO: f32 = 2.0;
 pub enum ColumnTarget {
     /// Attention output projection `self_attn.o_proj` (`[D, H * head_dim]`).
     AttnOut,
+    /// Gated DeltaNet linear-attention output projection `linear_attn.out_proj` (`[D, Hv * Dv]`).
+    LinearAttnOut,
     /// Dense MLP down projection `mlp.down_proj` (`[D, I]`).
     DenseMlp,
     /// MoE shared-expert down projection `mlp.shared_expert.down_proj` (`[D, I_s]`).
@@ -35,6 +37,7 @@ pub enum ExpertTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TargetKey {
     AttnOut(usize),
+    LinearAttnOut(usize),
     DenseMlp(usize),
     SharedExpert(usize),
     MoeDown(usize, usize),
@@ -47,6 +50,7 @@ impl TargetKey {
     pub fn layer(self) -> usize {
         match self {
             TargetKey::AttnOut(l)
+            | TargetKey::LinearAttnOut(l)
             | TargetKey::DenseMlp(l)
             | TargetKey::SharedExpert(l)
             | TargetKey::MoeDown(l, _)
@@ -66,6 +70,7 @@ impl TargetKey {
     pub fn kind_name(self) -> &'static str {
         match self {
             TargetKey::AttnOut(_) => "attn_out",
+            TargetKey::LinearAttnOut(_) => "linear_attn_out",
             TargetKey::DenseMlp(_) => "dense_mlp",
             TargetKey::SharedExpert(_) => "shared_expert",
             TargetKey::MoeDown(_, _) => "moe_down",
@@ -79,11 +84,10 @@ impl TargetKey {
     pub fn gguf_tensor_name(self) -> String {
         match self {
             TargetKey::AttnOut(l) => format!("blk.{l}.attn_output.weight"),
+            TargetKey::LinearAttnOut(l) => format!("blk.{l}.ssm_out.weight"),
             TargetKey::DenseMlp(l) => format!("blk.{l}.ffn_down.weight"),
             TargetKey::SharedExpert(l) => format!("blk.{l}.ffn_down_shexp.weight"),
-            TargetKey::MoeDown(l, _) | TargetKey::Gemma4MoeDown(l, _) => {
-                format!("blk.{l}.ffn_down_exps.weight")
-            }
+            TargetKey::MoeDown(l, _) | TargetKey::Gemma4MoeDown(l, _) => format!("blk.{l}.ffn_down_exps.weight"),
             TargetKey::Gemma4DownExpsScale(l) => format!("blk.{l}.ffn_down_exps.scale"),
             TargetKey::PleTable(0) => "per_layer_token_embd.weight".to_string(),
             TargetKey::PleTable(id) => format!("blk.{id}.per_layer_token_embd.weight"),
@@ -442,46 +446,41 @@ pub(crate) fn resolve_column_target(
         })?;
         match target {
             ColumnTarget::AttnOut => (&il.o_proj, TargetKey::AttnOut(layer), PullbackKind::AttnOut),
-            ColumnTarget::DenseMlp => {
-                return Err(Error::InvalidArgument(
-                    "--target dense refused: Inkling 2 has no FeedForward::Dense layers".into(),
-                ));
-            }
-            ColumnTarget::SharedExpert => {
-                return Err(Error::InvalidArgument(format!(
-                    "layer {layer} Inkling 2 has no shared_expert"
-                )));
-            }
+            ColumnTarget::LinearAttnOut => return Err(Error::InvalidArgument(format!("layer {layer} Inkling 2 has no linear_attn.out_proj"))),
+            ColumnTarget::DenseMlp => return Err(Error::InvalidArgument("--target dense refused: Inkling 2 has no FeedForward::Dense layers".into())),
+            ColumnTarget::SharedExpert => return Err(Error::InvalidArgument(format!("layer {layer} Inkling 2 has no shared_expert"))),
         }
     } else {
         let blk = model.layers.get(layer).ok_or_else(|| {
-            Error::InvalidArgument(format!(
-                "layer {layer} out of range for model with {} layers",
-                model.layers.len()
-            ))
+            Error::InvalidArgument(format!("layer {layer} out of range for model with {} layers", model.layers.len()))
         })?;
         match target {
             ColumnTarget::AttnOut => {
                 let Mixer::Attention(a) = &blk.mixer else {
-                    return Err(Error::Unsupported(format!(
-                        "layer {layer} is Mixer::Linear (no AttnOut o_proj)"
-                    )));
+                    return Err(Error::Unsupported(format!("layer {layer} is Mixer::Linear (no AttnOut o_proj)")));
                 };
                 (&a.o, TargetKey::AttnOut(layer), PullbackKind::AttnOut)
             }
+            ColumnTarget::LinearAttnOut => {
+                let Mixer::Linear(gdn) = &blk.mixer else {
+                    return Err(Error::Unsupported(format!("layer {layer} is Mixer::Attention (no linear_attn.out_proj)")));
+                };
+                if gdn.out_tiled.is_some() {
+                    return Err(Error::Unsupported(format!(
+                        "wsp: linear_attn.out_proj on tiled GGUF layout (layer {layer}) is unsupported; requires untiled HF column order"
+                    )));
+                }
+                (&gdn.out, TargetKey::LinearAttnOut(layer), PullbackKind::AttnOut)
+            }
             ColumnTarget::DenseMlp => {
                 let FeedForward::Dense(mlp) = &blk.mlp else {
-                    return Err(Error::InvalidArgument(format!(
-                        "layer {layer} is not FeedForward::Dense"
-                    )));
+                    return Err(Error::InvalidArgument(format!("layer {layer} is not FeedForward::Dense")));
                 };
                 (&mlp.down, TargetKey::DenseMlp(layer), PullbackKind::DenseMlp)
             }
             ColumnTarget::SharedExpert => {
                 let FeedForward::Moe(moe) = &blk.mlp else {
-                    return Err(Error::InvalidArgument(format!(
-                        "layer {layer} is not FeedForward::Moe"
-                    )));
+                    return Err(Error::InvalidArgument(format!("layer {layer} is not FeedForward::Moe")));
                 };
                 let sh = moe.shared.as_ref().ok_or_else(|| {
                     Error::InvalidArgument(format!("layer {layer} MoE has no shared_expert"))
@@ -616,6 +615,7 @@ pub(crate) fn resolve_target_slice(
 ) -> Result<(&Array, usize, usize, usize)> {
     match key {
         TargetKey::AttnOut(l) => { let (w, r, c, _, _) = resolve_column_target(model, l, ColumnTarget::AttnOut)?; Ok((w, 0, r, c)) }
+        TargetKey::LinearAttnOut(l) => { let (w, r, c, _, _) = resolve_column_target(model, l, ColumnTarget::LinearAttnOut)?; Ok((w, 0, r, c)) }
         TargetKey::DenseMlp(l) => { let (w, r, c, _, _) = resolve_column_target(model, l, ColumnTarget::DenseMlp)?; Ok((w, 0, r, c)) }
         TargetKey::SharedExpert(l) => { let (w, r, c, _, _) = resolve_column_target(model, l, ColumnTarget::SharedExpert)?; Ok((w, 0, r, c)) }
         TargetKey::MoeDown(l, e) => { let (w, _, r, c, _, _) = resolve_expert_target(model, l, ExpertTarget::MoeDown, e)?; Ok((w, e * r * c, r, c)) }

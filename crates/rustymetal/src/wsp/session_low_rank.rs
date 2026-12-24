@@ -147,6 +147,7 @@ impl WeightEditSession {
             | EditOp::AddRank1 { target, .. }
             | EditOp::AddLowRank { target, .. } => Some(match target {
                 ColumnTarget::AttnOut => "AttnOut",
+                ColumnTarget::LinearAttnOut => "LinearAttnOut",
                 ColumnTarget::DenseMlp => "DenseMlp",
                 ColumnTarget::SharedExpert => "SharedExpert",
             }),

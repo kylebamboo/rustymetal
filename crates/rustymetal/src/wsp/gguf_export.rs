@@ -13,7 +13,7 @@ use super::ops::{TargetKey, resolve_target_slice};
 use super::session::WeightEditSession;
 use crate::alloc::Storage;
 use crate::gguf::Gguf;
-use crate::nn::LlamaModel;
+use crate::nn::{LlamaModel, Mixer};
 use crate::{Device, Error, Result};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsString};
@@ -184,11 +184,82 @@ fn resolve_out_path(path: &Path) -> Result<PathBuf> {
     Ok(cur)
 }
 
+const SSM_OUT_RETILE_ERR: &str =
+    "save_patched_gguf_cow: GGUF ssm_out re-tiling requires un-tiled linear_attn.out_proj shape [D, Hv*Dv]";
+
+#[derive(Clone, Copy)]
+struct SsmOutRetile {
+    rows: usize,
+    hk: usize,
+    hv: usize,
+    dv: usize,
+    elem_bytes: usize,
+}
+
 struct PatchSpan {
     file_off: u64,
     w_byte_off: usize,
     span_bytes: usize,
     storage: Arc<Storage>,
+    retile: Option<SsmOutRetile>,
+}
+
+fn retile_ssm_out_rows(src: &[u8], dst: &mut [u8], chunk_rows: usize, rt: SsmOutRetile) {
+    let head_bytes = rt.dv * rt.elem_bytes;
+    let row_bytes = rt.hv * head_bytes;
+    let r = rt.hv / rt.hk;
+    for rr in 0..chunk_rows {
+        let srow = &src[rr * row_bytes..(rr + 1) * row_bytes];
+        let drow = &mut dst[rr * row_bytes..(rr + 1) * row_bytes];
+        for h in 0..rt.hv {
+            let dst_h = (h % r) * rt.hk + (h / r);
+            drow[dst_h * head_bytes..(dst_h + 1) * head_bytes]
+                .copy_from_slice(&srow[h * head_bytes..(h + 1) * head_bytes]);
+        }
+    }
+}
+
+fn write_retiled_ssm_out(
+    file: &File,
+    sp: &PatchSpan,
+    rt: SsmOutRetile,
+    scratch: &mut [u8],
+    io_staged: impl Fn(std::io::Error) -> Error,
+) -> Result<u64> {
+    let row_bytes = rt.hv * rt.dv * rt.elem_bytes;
+    let half = scratch.len() / 2;
+    let mut row_done = 0usize;
+    let mut w_off = sp.w_byte_off;
+    let mut f_off = sp.file_off;
+    let mut written = 0u64;
+    if row_bytes <= half {
+        let rows_per_chunk = half / row_bytes;
+        let (raw_buf, tiled_buf) = scratch.split_at_mut(half);
+        while row_done < rt.rows {
+            let chunk_rows = (rt.rows - row_done).min(rows_per_chunk);
+            let chunk_bytes = chunk_rows * row_bytes;
+            sp.storage.buffer().read::<u8>(w_off, &mut raw_buf[..chunk_bytes])?;
+            retile_ssm_out_rows(&raw_buf[..chunk_bytes], &mut tiled_buf[..chunk_bytes], chunk_rows, rt);
+            file.write_all_at(&tiled_buf[..chunk_bytes], f_off).map_err(&io_staged)?;
+            w_off += chunk_bytes;
+            f_off += chunk_bytes as u64;
+            row_done += chunk_rows;
+            written += chunk_bytes as u64;
+        }
+    } else {
+        let mut raw_row = vec![0u8; row_bytes];
+        let mut tiled_row = vec![0u8; row_bytes];
+        while row_done < rt.rows {
+            sp.storage.buffer().read::<u8>(w_off, &mut raw_row)?;
+            retile_ssm_out_rows(&raw_row, &mut tiled_row, 1, rt);
+            file.write_all_at(&tiled_row, f_off).map_err(&io_staged)?;
+            w_off += row_bytes;
+            f_off += row_bytes as u64;
+            row_done += 1;
+            written += row_bytes as u64;
+        }
+    }
+    Ok(written)
 }
 
 fn is_cow_fallback_errno(err: &std::io::Error) -> bool {
@@ -322,6 +393,22 @@ where
                 "save_patched_gguf_cow: host-only PleTable({id}) cannot be exported into GGUF"
             )));
         }
+        let ssm_cfg = if let TargetKey::LinearAttnOut(l) = key {
+            let Some(Mixer::Linear(la)) = model.layers.get(l).map(|b| &b.mixer) else {
+                return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
+            };
+            let (d, hk, hv, dv) =
+                (model.config.hidden_size, la.cfg.num_k_heads, la.cfg.num_v_heads, la.cfg.v_head_dim);
+            let Some(hv_dv) = hv.checked_mul(dv) else {
+                return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
+            };
+            if la.out_tiled.is_some() || d == 0 || hk == 0 || hv == 0 || dv == 0 || !hv.is_multiple_of(hk) {
+                return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
+            }
+            Some((d, hk, hv, dv, hv_dv))
+        } else {
+            None
+        };
         let name = key.gguf_tensor_name();
         let (w, expert_base, rows, in_f) = resolve_target_slice(model, key)?;
         let t = gguf.info(&name).ok_or_else(|| {
@@ -334,6 +421,25 @@ where
                 t.ty.name()
             )));
         }
+        let retile = if let Some((d, hk, hv, dv, hv_dv)) = ssm_cfg {
+            if w.shape() != [d, hv_dv] || t.shape() != [d, hv_dv] {
+                return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
+            }
+            if let Some(arch) = gguf.get("general.architecture").and_then(|v| v.as_str()) {
+                let g_hk = gguf.get(&format!("{arch}.ssm.group_count")).and_then(|v| v.as_u64());
+                let g_hv = gguf.get(&format!("{arch}.ssm.time_step_rank")).and_then(|v| v.as_u64());
+                let g_in = gguf.get(&format!("{arch}.ssm.inner_size")).and_then(|v| v.as_u64());
+                if g_hk.is_some_and(|v| v != hk as u64)
+                    || g_hv.is_some_and(|v| v != hv as u64)
+                    || g_in.is_some_and(|v| v != hv_dv as u64)
+                {
+                    return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
+                }
+            }
+            (hk < hv).then_some(SsmOutRetile { rows: d, hk, hv, dv, elem_bytes: dt.size() })
+        } else {
+            None
+        };
         if t.shape() != w.shape() {
             return Err(Error::Format(format!(
                 "save_patched_gguf_cow: GGUF tensor {name:?} shape {:?} != weight shape {:?}",
@@ -423,7 +529,7 @@ where
         }
 
         patched_tensor_names.insert(name);
-        spans.push(PatchSpan { file_off, w_byte_off, span_bytes, storage });
+        spans.push(PatchSpan { file_off, w_byte_off, span_bytes, storage, retile });
     }
     drop(gguf);
 
@@ -554,6 +660,10 @@ where
 
     let mut bytes_written = 0u64;
     for sp in &spans {
+        if let Some(rt) = sp.retile {
+            bytes_written += write_retiled_ssm_out(&file, sp, rt, &mut scratch, io_staged)?;
+            continue;
+        }
         let mut rem = sp.span_bytes;
         let mut w_off = sp.w_byte_off;
         let mut f_off = sp.file_off;

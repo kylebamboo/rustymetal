@@ -179,6 +179,7 @@ mod chain_rule;
 mod edit_cli;
 mod edits_replay;
 mod harness;
+mod hybrid_gdn_readout;
 mod loop_detect;
 mod safety_guards;
 mod session_persist;

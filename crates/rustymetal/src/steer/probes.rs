@@ -254,6 +254,97 @@ pub(crate) fn push_mlp_tap_arrays<'a>(tap: &'a MlpActivationTap, out: &mut Vec<&
     }
 }
 
+fn attn_gated_out(q: &Array, k: &Array, v: &Array, gate: Option<&Array>, scale: f32, mask: AttnMask) -> Result<Array> {
+    let (t, width) = (q.shape()[2], q.shape()[1] * q.shape()[3]);
+    let o = AttnImpl::Exact.attend(q, k, v, scale, mask)?.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, t, width])?;
+    match gate {
+        Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul),
+        None => Ok(o),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attn_qkv_rope(
+    a: &crate::nn::Attention,
+    h: &Array,
+    c: &crate::nn::Config,
+    t: usize,
+    cos: &Array,
+    sin: &Array,
+    q_temp: Option<&Array>,
+    lora_qkv: &[Option<&crate::lora::LoraLayer>; 3],
+) -> Result<(Array, Array, Array, Option<Array>)> {
+    let qkv = crate::lora::adapt_all(a.qkv.forward_with(h, MatmulImpl::Exact)?, h, lora_qkv)?;
+    let [yq, yk, yv] = qkv.as_slice() else {
+        return Err(Error::Internal("qkv yields three outputs".into()));
+    };
+    let (yq, gate) = if a.output_gate {
+        let qg = yq.try_reshape(&[1, t, c.num_heads, 2 * c.head_dim])?;
+        (
+            qg.try_slice(-1, 0, c.head_dim)?,
+            Some(qg.try_slice(-1, c.head_dim, 2 * c.head_dim)?.try_reshape(&[1, t, c.num_heads * c.head_dim])?),
+        )
+    } else {
+        (yq.clone(), None)
+    };
+    let heads = |y: &Array, nh: usize, nm: &Option<RmsNorm>| -> Result<Array> {
+        let y = y.try_reshape(&[1, t, nh, c.head_dim])?;
+        match nm { Some(nm) => nm.forward(&y)?, None => y }.try_transpose(&[0, 2, 1, 3])
+    };
+    let q = heads(&yq, c.num_heads, &a.q_norm)?.try_rope(cos, sin, false)?;
+    let q = match q_temp { Some(ts) => q.try_binary(ts, BinaryOp::Mul)?, None => q };
+    let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(cos, sin, false)?;
+    let v = heads(yv, c.num_kv_heads, &None)?;
+    Ok((q, k, v, gate))
+}
+
+fn gdn_out_input_exact(
+    la: &crate::linear::GatedDeltaNet,
+    h: &Array,
+    lora: &[Option<&crate::lora::LoraLayer>; 5],
+    mm: MatmulImpl,
+) -> Result<Array> {
+    let (cfg, t, dt, dev) = (&la.cfg, h.shape()[1], h.dtype(), h.device());
+    let (hk, hv, dk, dv, kk) = (cfg.num_k_heads, cfg.num_v_heads, cfg.k_head_dim, cfg.v_head_dim, cfg.conv_kernel);
+    let (nk, nv) = (hk * dk, hv * dv);
+    let ys = crate::lora::adapt_all(la.proj.forward_with(h, mm)?, h, &lora[..4])?;
+    let [qkv, z, bl, al] = ys.as_slice() else {
+        return Err(Error::Internal("linear attention projections yield four outputs".into()));
+    };
+    let st = la.zero_state(1, dt, dev)?;
+    let xp = Array::try_concatenate(&[&st.conv, qkv], 1)?;
+    let rows = (0..kk).map(|j| xp.try_slice(1, j, j + t)).collect::<Result<Vec<_>>>()?;
+    let u = crate::linear::silu_f32(&crate::linear::conv_of_rows(&rows, &la.conv_taps, dt)?.try_astype(Dtype::F32)?)?.try_astype(dt)?;
+    let split = |lo, n, heads, hd| u.try_slice(-1, lo, lo + n)?.try_reshape(&[1, t, heads, hd]);
+    let (q, k) = if t == 1 {
+        let qk = crate::linear::l2_normalize_f32(&split(0, 2 * nk, 2 * hk, dk)?.try_astype(Dtype::F32)?, 1e-6)?
+            .try_binary(&la.qk_scale.on(dev), BinaryOp::Mul)?;
+        (qk.try_slice(2, 0, hk)?, qk.try_slice(2, hk, 2 * hk)?)
+    } else {
+        let q = crate::linear::l2_normalize_f32(&split(0, nk, hk, dk)?.try_astype(Dtype::F32)?, 1e-6)?
+            .try_binary(&Array::scalar(reference::ops::rsqrt(dk as f32), dev)?, BinaryOp::Mul)?;
+        (q, crate::linear::l2_normalize_f32(&split(nk, nk, hk, dk)?.try_astype(Dtype::F32)?, 1e-6)?)
+    };
+    let v = split(2 * nk, nv, hv, dv)?.try_astype(Dtype::F32)?;
+    let beta = crate::linear::sigmoid_f32(&bl.try_astype(Dtype::F32)?)?.try_astype(dt)?.try_astype(Dtype::F32)?;
+    let alpha = la.neg_a
+        .try_binary(&crate::linear::softplus_f32(&al.try_astype(Dtype::F32)?.try_binary(&la.dt_bias, BinaryOp::Add)?)?, BinaryOp::Mul)?
+        .try_exp()?;
+    let (_, y) = Array::try_gated_delta_rule(&q, &k, &v, &alpha, &beta, &st.s)?;
+    let o = y.try_astype(dt)?;
+    let ones = if la.ones.dtype() == dt { la.ones.clone() } else { Array::scalar(1.0, dev)?.try_astype(dt)?.try_broadcast_to(&[dv])? };
+    let n = o.try_rms_norm(&ones, la.eps)?;
+    let m = if la.norm_w.dtype() == Dtype::F32 {
+        n.try_astype(Dtype::F32)?.try_binary(&la.norm_w, BinaryOp::Mul)?
+    } else {
+        n.try_binary(&la.norm_w, BinaryOp::Mul)?.try_astype(Dtype::F32)?
+    };
+    let zf = z.try_reshape(&[1, t, hv, dv])?.try_astype(Dtype::F32)?;
+    let gate = if la.sigmoid_gate { crate::linear::sigmoid_f32(&zf)? } else { crate::linear::silu_f32(&zf)? };
+    let g = m.try_binary(&gate, BinaryOp::Mul)?.try_astype(dt)?.try_reshape(&[1, t, nv])?;
+    crate::lora::scale_input(&g, lora[4])
+}
+
 impl LlamaModel {
     /// Cacheless Exact-tier post-softmax attention weights at `layers` for `query_positions`,
     /// returned in `layers` order (`None` at `Mixer::Linear` slots).
@@ -338,26 +429,7 @@ impl LlamaModel {
                     add(&x, &yd.ok_or_else(|| Error::Internal("missing FFN output".into()))?)?
                 }
                 Mixer::Attention(a) => {
-                    let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, mm)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
-                    let [yq, yk, yv] = qkv.as_slice() else {
-                        return Err(Error::Internal("qkv yields three outputs".into()));
-                    };
-                    let (yq, gate) = if a.output_gate {
-                        let qg = yq.try_reshape(&[1, t, c.num_heads, 2 * c.head_dim])?;
-                        (
-                            qg.try_slice(-1, 0, c.head_dim)?,
-                            Some(qg.try_slice(-1, c.head_dim, 2 * c.head_dim)?.try_reshape(&[1, t, c.num_heads * c.head_dim])?),
-                        )
-                    } else {
-                        (yq.clone(), None)
-                    };
-                    let heads = |y: &Array, nh: usize, nm: &Option<RmsNorm>| -> Result<Array> {
-                        let y = y.try_reshape(&[1, t, nh, c.head_dim])?;
-                        match nm { Some(nm) => nm.forward(&y)?, None => y }.try_transpose(&[0, 2, 1, 3])
-                    };
-                    let q = heads(&yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
-                    let q = match &q_temp { Some(ts) => q.try_binary(ts, BinaryOp::Mul)?, None => q };
-                    let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
+                    let (q, k, v, gate) = attn_qkv_rope(a, &h, c, t, &cos, &sin, q_temp.as_ref(), &[lora(M::Q), lora(M::K), lora(M::V)])?;
                     if tap_mask[i] {
                         captured[i] = Some(exact_attention_weights(&q, &k, c.head_dim, c.num_kv_heads, scale, window as usize, query_positions, i)?);
                         pending.push(i);
@@ -365,13 +437,7 @@ impl LlamaModel {
                     if i == stop_at {
                         break;
                     }
-                    let v = heads(yv, c.num_kv_heads, &None)?;
-                    let o = AttnImpl::Exact.attend(&q, &k, &v, scale, mask)?;
-                    let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, t, c.num_heads * c.head_dim])?;
-                    let o = match &gate {
-                        Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
-                        None => o,
-                    };
+                    let o = attn_gated_out(&q, &k, &v, gate.as_ref(), scale, mask)?;
                     let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
                     let x = add(&x, &yo)?;
                     let hm = layer.post_attn_norm.forward(&x)?;
@@ -382,32 +448,24 @@ impl LlamaModel {
             x = hook(&self.steer, i, x, 0, t)?;
             since_flush += 1;
             if since_flush >= max_layers_per_pass {
-                let mut roots: Vec<&Array> = Vec::with_capacity(1 + pending.len());
-                roots.push(&x);
-                for &idx in &pending {
-                    if let Some(tap) = &captured[idx] {
-                        roots.push(&tap.weights);
-                    }
-                }
+                let roots: Vec<&Array> = std::iter::once(&x)
+                    .chain(pending.iter().filter_map(|&idx| captured[idx].as_ref().map(|tap| &tap.weights)))
+                    .collect();
                 crate::eval(&roots)?;
                 pending.clear();
                 since_flush = 0;
             }
         }
         if !pending.is_empty() {
-            let mut roots: Vec<&Array> = Vec::with_capacity(pending.len());
-            for &idx in &pending {
-                if let Some(tap) = &captured[idx] {
-                    roots.push(&tap.weights);
-                }
-            }
+            let roots: Vec<&Array> = pending.iter().filter_map(|&idx| captured[idx].as_ref().map(|tap| &tap.weights)).collect();
             crate::eval(&roots)?;
         }
         Ok(layers.iter().map(|&l| captured[l].clone()).collect())
     }
 
-    /// Cacheless Exact-tier pre-`o_proj` attention inputs (`o_gated = o ⊙ σ(gate)`) at `layers`
-    /// (`[Q, H * head_dim]`), optionally gathered at `token_positions` (`None` at `Mixer::Linear` slots).
+    /// Cacheless Exact-tier pre-`o_proj` / pre-`linear_attn.out_proj` mixer inputs at `layers`
+    /// (`[Q, H * head_dim]` for `Mixer::Attention`; `[Q, Hv * Dv]` for untiled `Mixer::Linear`),
+    /// optionally gathered at `token_positions`. Refuses tiled GGUF `Mixer::Linear` (`out_tiled.is_some()`).
     ///
     /// Forces `MatmulImpl::Exact` and `AttnImpl::Exact` independent of `self.exec_mode`, flushes
     /// every `max_layers_per_pass` layers, and exits early right after capturing `max(layers)`.
@@ -450,10 +508,22 @@ impl LlamaModel {
         let mut tap_mask = vec![false; n];
         let mut stop_at: Option<usize> = None;
         for &l in layers {
-            if matches!(self.layers[l].mixer, Mixer::Attention(_)) {
-                check_attn_o_probe_cap(l, q_len, width, dt)?;
-                tap_mask[l] = true;
-                stop_at = Some(stop_at.map_or(l, |s| s.max(l)));
+            match &self.layers[l].mixer {
+                Mixer::Attention(_) => {
+                    check_attn_o_probe_cap(l, q_len, width, dt)?;
+                    tap_mask[l] = true;
+                    stop_at = Some(stop_at.map_or(l, |s| s.max(l)));
+                }
+                Mixer::Linear(la) => {
+                    if la.out_tiled.is_some() {
+                        return Err(Error::Unsupported(format!(
+                            "wsp: linear_attn.out_proj on tiled GGUF layout (layer {l}) is unsupported; requires untiled HF column order"
+                        )));
+                    }
+                    check_attn_o_probe_cap(l, q_len, la.cfg.num_v_heads * la.cfg.v_head_dim, dt)?;
+                    tap_mask[l] = true;
+                    stop_at = Some(stop_at.map_or(l, |s| s.max(l)));
+                }
             }
         }
         let Some(stop_at) = stop_at else {
@@ -483,61 +553,50 @@ impl LlamaModel {
             x = match &layer.mixer {
                 Mixer::Linear(la) => {
                     let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
-                    let (y, _) = la.forward_adapted_with(&h, None, &ads, mm)?;
+                    let y = if tap_mask[i] {
+                        let g_in = gdn_out_input_exact(la, &h, &ads, mm)?;
+                        let nv = la.cfg.num_v_heads * la.cfg.v_head_dim;
+                        let o_input = gather_leading_rows(&g_in.try_reshape(&[t, nv])?, token_positions)?;
+                        captured[i] = Some(AttentionOInputTap {
+                            layer: i,
+                            num_heads: la.cfg.num_v_heads,
+                            head_dim: la.cfg.v_head_dim,
+                            o_input,
+                        });
+                        pending.push(i);
+                        if i == stop_at {
+                            break;
+                        }
+                        match ads[4] {
+                            Some(l) => {
+                                let yo = la.out.forward_with(&g_in, mm)?;
+                                l.apply(&g_in.try_astype(Dtype::F32)?, &yo)?
+                            }
+                            None => la.out.forward_with(&g_in, mm)?,
+                        }
+                    } else {
+                        la.forward_adapted_with(&h, None, &ads, mm)?.0
+                    };
                     let x = add(&x, &y)?;
                     let hm = layer.post_attn_norm.forward(&x)?;
                     let (yd, _) = crate::lora::feed_forward_probed(self, i, layer, &hm, false, false, None)?;
                     add(&x, &yd.ok_or_else(|| Error::Internal("missing FFN output".into()))?)?
                 }
                 Mixer::Attention(a) => {
-                    let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, mm)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
-                    let [yq, yk, yv] = qkv.as_slice() else {
-                        return Err(Error::Internal("qkv yields three outputs".into()));
-                    };
-                    let (yq, gate) = if a.output_gate {
-                        let qg = yq.try_reshape(&[1, t, c.num_heads, 2 * c.head_dim])?;
-                        (
-                            qg.try_slice(-1, 0, c.head_dim)?,
-                            Some(qg.try_slice(-1, c.head_dim, 2 * c.head_dim)?.try_reshape(&[1, t, width])?),
-                        )
-                    } else {
-                        (yq.clone(), None)
-                    };
-                    let heads = |y: &Array, nh: usize, nm: &Option<RmsNorm>| -> Result<Array> {
-                        let y = y.try_reshape(&[1, t, nh, c.head_dim])?;
-                        match nm { Some(nm) => nm.forward(&y)?, None => y }.try_transpose(&[0, 2, 1, 3])
-                    };
-                    let q = heads(&yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
-                    let q = match &q_temp { Some(ts) => q.try_binary(ts, BinaryOp::Mul)?, None => q };
-                    let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
-                    let v = heads(yv, c.num_kv_heads, &None)?;
-                    let o = AttnImpl::Exact.attend(&q, &k, &v, scale, mask)?;
-                    let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, t, width])?;
-                    let o = match &gate {
-                        Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
-                        None => o,
-                    };
+                    let (q, k, v, gate) = attn_qkv_rope(a, &h, c, t, &cos, &sin, q_temp.as_ref(), &[lora(M::Q), lora(M::K), lora(M::V)])?;
+                    let o = attn_gated_out(&q, &k, &v, gate.as_ref(), scale, mask)?;
                     let o_l = lora(M::O);
                     let o_in = crate::lora::scale_input(&o, o_l)?;
                     if tap_mask[i] {
-                        let o_2d = o_in.try_reshape(&[t, width])?;
-                        let o_input = gather_leading_rows(&o_2d, token_positions)?;
-                        captured[i] = Some(AttentionOInputTap {
-                            layer: i,
-                            num_heads: c.num_heads,
-                            head_dim: c.head_dim,
-                            o_input,
-                        });
+                        let o_input = gather_leading_rows(&o_in.try_reshape(&[t, width])?, token_positions)?;
+                        captured[i] = Some(AttentionOInputTap { layer: i, num_heads: c.num_heads, head_dim: c.head_dim, o_input });
                         pending.push(i);
                     }
                     if i == stop_at {
                         break;
                     }
                     let yo = match o_l {
-                        Some(l) => {
-                            let y = a.o.forward_with(&o_in, mm)?;
-                            l.apply(&o_in.try_astype(Dtype::F32)?, &y)?
-                        }
+                        Some(l) => { let y = a.o.forward_with(&o_in, mm)?; l.apply(&o_in.try_astype(Dtype::F32)?, &y)? }
                         None => a.o.forward_with(&o_in, mm)?,
                     };
                     let x = add(&x, &yo)?;
@@ -549,25 +608,16 @@ impl LlamaModel {
             x = hook(&self.steer, i, x, 0, t)?;
             since_flush += 1;
             if since_flush >= max_layers_per_pass {
-                let mut roots: Vec<&Array> = Vec::with_capacity(1 + pending.len());
-                roots.push(&x);
-                for &idx in &pending {
-                    if let Some(tap) = &captured[idx] {
-                        roots.push(&tap.o_input);
-                    }
-                }
+                let roots: Vec<&Array> = std::iter::once(&x)
+                    .chain(pending.iter().filter_map(|&idx| captured[idx].as_ref().map(|tap| &tap.o_input)))
+                    .collect();
                 crate::eval(&roots)?;
                 pending.clear();
                 since_flush = 0;
             }
         }
         if !pending.is_empty() {
-            let mut roots: Vec<&Array> = Vec::with_capacity(pending.len());
-            for &idx in &pending {
-                if let Some(tap) = &captured[idx] {
-                    roots.push(&tap.o_input);
-                }
-            }
+            let roots: Vec<&Array> = pending.iter().filter_map(|&idx| captured[idx].as_ref().map(|tap| &tap.o_input)).collect();
             crate::eval(&roots)?;
         }
         Ok(layers.iter().map(|&l| captured[l].clone()).collect())
@@ -641,33 +691,8 @@ impl LlamaModel {
                     add(&x, &y)?
                 }
                 Mixer::Attention(a) => {
-                    let qkv = crate::lora::adapt_all(a.qkv.forward_with(&h, mm)?, &h, &[lora(M::Q), lora(M::K), lora(M::V)])?;
-                    let [yq, yk, yv] = qkv.as_slice() else {
-                        return Err(Error::Internal("qkv yields three outputs".into()));
-                    };
-                    let (yq, gate) = if a.output_gate {
-                        let qg = yq.try_reshape(&[1, t, c.num_heads, 2 * c.head_dim])?;
-                        (
-                            qg.try_slice(-1, 0, c.head_dim)?,
-                            Some(qg.try_slice(-1, c.head_dim, 2 * c.head_dim)?.try_reshape(&[1, t, c.num_heads * c.head_dim])?),
-                        )
-                    } else {
-                        (yq.clone(), None)
-                    };
-                    let heads = |y: &Array, nh: usize, nm: &Option<RmsNorm>| -> Result<Array> {
-                        let y = y.try_reshape(&[1, t, nh, c.head_dim])?;
-                        match nm { Some(nm) => nm.forward(&y)?, None => y }.try_transpose(&[0, 2, 1, 3])
-                    };
-                    let q = heads(&yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
-                    let q = match &q_temp { Some(ts) => q.try_binary(ts, BinaryOp::Mul)?, None => q };
-                    let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
-                    let v = heads(yv, c.num_kv_heads, &None)?;
-                    let o = AttnImpl::Exact.attend(&q, &k, &v, scale, mask)?;
-                    let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[1, t, c.num_heads * c.head_dim])?;
-                    let o = match &gate {
-                        Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(Dtype::F32)?)?.try_astype(o.dtype())?, BinaryOp::Mul)?,
-                        None => o,
-                    };
+                    let (q, k, v, gate) = attn_qkv_rope(a, &h, c, t, &cos, &sin, q_temp.as_ref(), &[lora(M::Q), lora(M::K), lora(M::V)])?;
+                    let o = attn_gated_out(&q, &k, &v, gate.as_ref(), scale, mask)?;
                     let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), mm)?;
                     add(&x, &yo)?
                 }

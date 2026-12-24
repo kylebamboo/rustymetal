@@ -24,6 +24,12 @@ pub(crate) fn parse_target_key_fields(
             }
             Ok(TargetKey::AttnOut(layer))
         }
+        "linear_attn_out" => {
+            if expert.is_some() {
+                return Err(Error::Format(format!("{label}: linear_attn_out must have null expert")));
+            }
+            Ok(TargetKey::LinearAttnOut(layer))
+        }
         "dense_mlp" => {
             if expert.is_some() {
                 return Err(Error::Format(format!("{label}: dense_mlp must have null expert")));

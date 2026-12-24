@@ -73,6 +73,7 @@ pub(crate) fn hash_v3_op(h: &mut Sha256, op: &EditOp) -> bool {
                 ColumnTarget::AttnOut => 0,
                 ColumnTarget::DenseMlp => 1,
                 ColumnTarget::SharedExpert => 2,
+                ColumnTarget::LinearAttnOut => 3,
             };
             h.update(&[9]);
             h.update_u64_le(*layer as u64);
