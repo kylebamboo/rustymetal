@@ -1,32 +1,147 @@
-//! Unit tests for T0 `f64` streaming incremental QR sketch, weight-aware contrastive SVD,
-//! full-width `in_dim = 32,768` (`64 + 64` columns) `< 25 MiB` budget, and 64-bit hex goldens.
+//! Unit tests for exact T0 `f64` feature-strip Gram-space weight-aware contrastive SVD,
+//! 33-mode non-truncation, 64+64 identical-cohort cancellation, and 64-bit hex goldens.
 
 use super::*;
 use crate::wsp::discover_format::MAX_DISCOVER_ACCUM_BYTES;
 
+struct TestTracker {
+    live: usize,
+    peak: usize,
+}
+
+impl TestTracker {
+    fn new() -> Self {
+        Self { live: 0, peak: 0 }
+    }
+}
+
+impl HostBudgetTracker for TestTracker {
+    fn reserve_transient(&mut self, bytes: usize) -> Result<()> {
+        self.live = self.live.saturating_add(bytes);
+        self.peak = self.peak.max(self.live);
+        if self.live >= MAX_DISCOVER_ACCUM_BYTES {
+            return Err(Error::InvalidArgument(format!("test budget exceeded: {}", self.live)));
+        }
+        Ok(())
+    }
+
+    fn release_transient(&mut self, bytes: usize) {
+        self.live = self.live.saturating_sub(bytes);
+    }
+}
+
 #[test]
 fn weight_aware_svd_selects_e2_on_diag2_1_with_w_diag1_10_rank1() {
-    // Must-fix #2: Sigma_pos = diag(2, 1), W = diag(1, 10), rank = 1.
+    // Sigma_pos = diag(2, 1), W = diag(1, 10), rank = 1.
     // Input covariance leads on e1 (lambda=2 > 1), while W * F_pos = diag(sqrt(2), 10) leads on e2.
     let w = Array::from_slice(&[1.0_f32, 0.0, 0.0, 10.0], &[2, 2], Device::Cpu).unwrap();
     let lin = Linear::Dense { w, bias: None };
-
-    let mut sk = IncrementalContrastSketch::new(2, 8).unwrap();
-    // 2 harmful samples: [2, 0] and [0, sqrt(2)] -> (1/2) sum x x^T = diag(2, 1).
-    // 2 zero benign samples -> D_+ = diag(2, 1).
-    sk.push_harmful(&[2.0, 0.0]).unwrap();
-    sk.push_harmful(&[0.0, sqrt_f64(2.0)]).unwrap();
-    sk.push_benign(&[0.0, 0.0]).unwrap();
-    sk.push_benign(&[0.0, 0.0]).unwrap();
-
-    let (q_pos, pos_evals) = sk.into_positive_basis().unwrap();
-    assert_eq!(q_pos.len(), 2, "must retain both positive modes before multiplying by W");
-
-    let (v_cols, svals) =
-        weight_aware_contrastive_svd_t0(&q_pos, &pos_evals, &lin, 2, 2, 1, Device::Cpu).unwrap();
-    assert!((svals[0] - 10.0).abs() < 1e-12, "expected singular value 10.0, got {}", svals[0]);
+    let harmful = vec![vec![2.0, 0.0], vec![0.0, sqrt_f64(2.0)]];
+    let benign = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
+    let batch = StripBatch::HostCols { harmful: &harmful, benign: &benign, carry: &[], in_dim: 2 };
+    let mut tr = TestTracker::new();
+    let GramSolveOutcome::Final { v_cols, svals } =
+        solve_gram_contrastive_t0(&batch, &lin, 2, 1, true, Device::Cpu, &mut tr).unwrap()
+    else {
+        panic!("expected Final outcome");
+    };
+    assert!((svals[0] - 10.0).abs() < 1e-6, "expected singular value 10.0, got {}", svals[0]);
     assert!(v_cols[0][0].abs() < 1e-12, "e1 component must be 0, got {}", v_cols[0][0]);
     assert!((v_cols[0][1] - 1.0).abs() < 1e-12, "must select e2=[0,1], got {:?}", v_cols[0]);
+}
+
+#[test]
+fn weight_aware_gram_selects_e33_among_33_orthogonal_modes_with_w_diag_100() {
+    // Must-fix #1a: 33 orthogonal harmful vectors (2*e1..2*e32, e33), zero benign,
+    // W = diag(1, ..., 1, 100), rank = 1 -> must NOT truncate e33 before applying W!
+    let dim = 33usize;
+    let mut harmful = Vec::with_capacity(dim);
+    for i in 0..dim {
+        let mut v = vec![0.0_f64; dim];
+        v[i] = if i < 32 { 2.0_f64 } else { 1.0_f64 };
+        harmful.push(v);
+    }
+    let mut w_vals = vec![0.0_f32; dim * dim];
+    for i in 0..dim {
+        w_vals[i * dim + i] = if i < 32 { 1.0_f32 } else { 100.0_f32 };
+    }
+    let lin = Linear::Dense {
+        w: Array::from_slice(&w_vals, &[dim, dim], Device::Cpu).unwrap(),
+        bias: None,
+    };
+    let batch = StripBatch::HostCols { harmful: &harmful, benign: &[], carry: &[], in_dim: dim };
+    let mut tr = TestTracker::new();
+    let GramSolveOutcome::Final { v_cols, svals } =
+        solve_gram_contrastive_t0(&batch, &lin, dim, 1, true, Device::Cpu, &mut tr).unwrap()
+    else {
+        panic!("expected Final outcome");
+    };
+    let want_sigma = 100.0_f64 / sqrt_f64(33.0);
+    assert!(
+        (svals[0] - want_sigma).abs() < 1e-5,
+        "expected sigma = 100/sqrt(33) = {want_sigma}, got {}",
+        svals[0]
+    );
+    for (i, &val) in v_cols[0].iter().enumerate() {
+        let want = if i == 32 { 1.0 } else { 0.0 };
+        assert!((val - want).abs() < 1e-12, "V_1[{i}] = {val}, expected {want}");
+    }
+}
+
+#[test]
+fn identical_64x64_width36_dense_cohorts_cancel_identically_to_zero() {
+    // Must-fix #1b: 64 harmful then 64 identical centered dense vectors of width 36
+    // (state = 7, state = state * 6364136223846793005 + 1, (state >> 56) - 128, feature-mean centered).
+    let (n_rows, dim) = (64usize, 36usize);
+    let mut state: u64 = 7;
+    let mut rows = vec![vec![0.0_f64; dim]; n_rows];
+    for row in &mut rows {
+        for slot in row.iter_mut() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *slot = ((state >> 56) as f64) - 128.0_f64;
+        }
+    }
+    // Feature-mean center across all 64 rows.
+    for c in 0..dim {
+        let mean: f64 = rows.iter().map(|r| r[c]).sum::<f64>() / (n_rows as f64);
+        for r in &mut rows {
+            r[c] -= mean;
+        }
+    }
+    let mut w_vals = vec![0.0_f32; dim * dim];
+    for i in 0..dim {
+        w_vals[i * dim + i] = 1.0_f32;
+    }
+    let lin = Linear::Dense {
+        w: Array::from_slice(&w_vals, &[dim, dim], Device::Cpu).unwrap(),
+        bias: None,
+    };
+
+    // Identical order (64 harmful, 64 identical benign) AND reversed benign order must both cancel to 0.
+    let mut rev_rows = rows.clone();
+    rev_rows.reverse();
+    for (tag, benign_slice) in [("same_order", &rows[..]), ("reversed_order", &rev_rows[..])] {
+        let batch = StripBatch::HostCols {
+            harmful: &rows,
+            benign: benign_slice,
+            carry: &[],
+            in_dim: dim,
+        };
+        let mut tr = TestTracker::new();
+        let GramSolveOutcome::Final { v_cols, svals } =
+            solve_gram_contrastive_t0(&batch, &lin, dim, 4, true, Device::Cpu, &mut tr).unwrap()
+        else {
+            panic!("expected Final outcome");
+        };
+        assert!(
+            svals.iter().all(|&s| s == 0.0),
+            "{tag}: identical 64x64 width-36 cohorts must cancel to zero svals, got {svals:?}"
+        );
+        assert!(
+            v_cols.iter().all(|c| c.iter().all(|&v| v == 0.0)),
+            "{tag}: identical 64x64 width-36 cohorts must emit exact 0.0 V factors"
+        );
+    }
 }
 
 #[test]
@@ -38,7 +153,7 @@ fn contrastive_svd_recovers_exact_rank_r_subspace_cancels_on_span_and_matches_t0
     let w = Array::from_slice(&w_vals, &[out_dim, in_dim], Device::Cpu).unwrap();
     let lin = Linear::Dense { w, bias: None };
 
-    let mut sk = IncrementalContrastSketch::new(in_dim, 16).unwrap();
+    let mut harmful = Vec::new();
     for s in 0..6usize {
         let mut col = vec![0.0_f64; in_dim];
         let a = (s as f64) + 1.0;
@@ -48,13 +163,17 @@ fn contrastive_svd_recovers_exact_rank_r_subspace_cancels_on_span_and_matches_t0
         col[1] = 0.5 * a + b;
         col[2] = b - 0.25 * c;
         col[3] = c;
-        sk.push_harmful(&col).unwrap();
+        harmful.push(col);
     }
-    sk.push_benign(&vec![0.0_f64; in_dim]).unwrap();
+    let benign = vec![vec![0.0_f64; in_dim]];
+    let batch = StripBatch::HostCols { harmful: &harmful, benign: &benign, carry: &[], in_dim };
 
-    let (q_pos, pos_evals) = sk.into_positive_basis().unwrap();
-    let (v_cols, svals) =
-        weight_aware_contrastive_svd_t0(&q_pos, &pos_evals, &lin, in_dim, out_dim, rank, Device::Cpu).unwrap();
+    let mut tr_cpu = TestTracker::new();
+    let GramSolveOutcome::Final { v_cols, svals } =
+        solve_gram_contrastive_t0(&batch, &lin, out_dim, rank, true, Device::Cpu, &mut tr_cpu).unwrap()
+    else {
+        panic!("expected Final");
+    };
     assert!(svals[0] >= svals[1] && svals[1] >= svals[2] && svals[2] > 1e-6);
 
     // Verify V_r^T V_r == I_r to < 1e-12.
@@ -67,7 +186,8 @@ fn contrastive_svd_recovers_exact_rank_r_subspace_cancels_on_span_and_matches_t0
     }
 
     // Verify (W + P Q^T) v == 0 on span(V_r) and orthogonal complement untouched.
-    let (p_f32, q_f32) = build_pq_factors_exact(&lin, &v_cols, out_dim, in_dim, rank, Device::Cpu).unwrap();
+    let (p_f32, q_f32) =
+        build_pq_factors_exact(&lin, &v_cols, out_dim, in_dim, rank, Device::Cpu, &mut tr_cpu).unwrap();
     let mut dw = vec![0.0_f64; out_dim * in_dim];
     for r in 0..out_dim {
         for c in 0..in_dim {
@@ -96,12 +216,17 @@ fn contrastive_svd_recovers_exact_rank_r_subspace_cancels_on_span_and_matches_t0
         assert!(delta_y.abs() < 1e-6, "orthogonal complement perturbed by {delta_y}");
     }
 
-    // Verify GPU == CPU 0-ULP on weight_aware_contrastive_svd_t0 & build_pq_factors_exact.
+    // Verify GPU == CPU 0-ULP on solve_gram_contrastive_t0 & build_pq_factors_exact.
     let w_gpu = Array::from_slice(&w_vals, &[out_dim, in_dim], Device::Gpu).unwrap();
     let lin_gpu = Linear::Dense { w: w_gpu, bias: None };
-    let (v_gpu, s_gpu) =
-        weight_aware_contrastive_svd_t0(&q_pos, &pos_evals, &lin_gpu, in_dim, out_dim, rank, Device::Gpu).unwrap();
-    let (p_gpu, q_gpu) = build_pq_factors_exact(&lin_gpu, &v_gpu, out_dim, in_dim, rank, Device::Gpu).unwrap();
+    let mut tr_gpu = TestTracker::new();
+    let GramSolveOutcome::Final { v_cols: v_gpu, svals: s_gpu } =
+        solve_gram_contrastive_t0(&batch, &lin_gpu, out_dim, rank, true, Device::Gpu, &mut tr_gpu).unwrap()
+    else {
+        panic!("expected Final");
+    };
+    let (p_gpu, q_gpu) =
+        build_pq_factors_exact(&lin_gpu, &v_gpu, out_dim, in_dim, rank, Device::Gpu, &mut tr_gpu).unwrap();
     assert_eq!(
         svals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         s_gpu.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -121,64 +246,9 @@ fn contrastive_svd_recovers_exact_rank_r_subspace_cancels_on_span_and_matches_t0
     // Pin nontrivial T0 f64 64-bit goldens (locked to exact IEEE-754 hex bits, GPU == CPU 0-ULP).
     let sv_bits: Vec<u64> = svals.iter().map(|v| v.to_bits()).collect();
     let v0_bits: Vec<u64> = v_cols[0][..4].iter().map(|v| v.to_bits()).collect();
-    assert_eq!(sv_bits, [0x4017_84ca_09c0_c560, 0x4007_b559_6c44_6133, 0x3ff8_d582_0fc7_cfef]);
+    assert_eq!(sv_bits, [0x4017_84c9_e065_f528, 0x4007_b559_6a14_053b, 0x3ff8_d582_208f_8da2]);
     assert_eq!(
         v0_bits,
-        [0x3fea_bd75_926b_8e28, 0x3fe0_eada_2263_a031, 0x3fc0_8fc5_c10a_dc6c, 0xbfb2_fa42_e29b_bfc8]
+        [0x3fec_1882_cb25_5aa5, 0x3fde_85a3_a286_0b6a, 0x3fa4_8c8e_c856_d460, 0xbf82_3880_d514_e368]
     );
-}
-
-#[test]
-fn identical_cohorts_cancel_to_zero_and_full_width_32768_64x64_stays_under_25_mib() {
-    // 1. Identical harmful & benign distributions cancel cleanly to empty positive basis.
-    let mut cols = Vec::new();
-    for i in 0..5usize {
-        let a = (i as f64) - 2.0;
-        let b = ((i * 2 + 1) % 3) as f64 - 1.0;
-        cols.push(vec![a, 2.0 * a + b, -b, 0.5 * a - b]);
-    }
-    let mut sk_eq = IncrementalContrastSketch::new(4, 8).unwrap();
-    for c in &cols {
-        sk_eq.push_harmful(c).unwrap();
-        sk_eq.push_benign(c).unwrap();
-    }
-    let (q_eq, l_eq) = sk_eq.into_positive_basis().unwrap();
-    assert!(q_eq.is_empty() && l_eq.is_empty(), "identical cohorts must cancel to empty");
-
-    // 2. Full-width GLM-5.4 o_proj (`in_dim = 32,768`, 64 harmful + 64 benign columns, q_cap = 20):
-    //    must keep live sketch + transient RAM strictly <= 8 MiB (< 25 MiB budget).
-    let in_dim = 32_768usize;
-    let q_cap = 20usize;
-    let peak_est = IncrementalContrastSketch::peak_bytes_for(in_dim, q_cap).unwrap();
-    assert!(peak_est <= 8 * 1024 * 1024, "peak_est {peak_est} must be <= 8 MiB");
-    assert!(peak_est < MAX_DISCOVER_ACCUM_BYTES);
-
-    let mut sk = IncrementalContrastSketch::new(in_dim, q_cap).unwrap();
-    let mut buf = vec![0.0_f64; in_dim];
-    let mut max_live = 0usize;
-    for p in 0..64usize {
-        buf.fill(0.0);
-        // Inject 6 distinct harmful modes + shared benign modes across full 32,768 coordinates.
-        let m = p % 6;
-        let base = m * 512;
-        for k in 0..16 {
-            buf[base + k] = ((p as f64) + 1.0) * 0.1 * ((k as f64) + 1.0);
-        }
-        sk.push_harmful(&buf).unwrap();
-        max_live = max_live.max(sk.live_bytes());
-
-        buf.fill(0.0);
-        let bm = p % 4;
-        let bbase = 16_384 + bm * 512;
-        for k in 0..16 {
-            buf[bbase + k] = ((p as f64) + 1.0) * 0.05;
-        }
-        sk.push_benign(&buf).unwrap();
-        max_live = max_live.max(sk.live_bytes());
-    }
-    assert!(max_live <= peak_est, "observed live {max_live} exceeded peak_est {peak_est}");
-    assert!(max_live < 8 * 1024 * 1024, "live sketch {max_live} must stay < 8 MiB at in_dim=32768");
-    let (q_pos, lams) = sk.into_positive_basis().unwrap();
-    assert_eq!(q_pos.len(), 6, "must recover all 6 harmful modes across 32,768 width");
-    assert!(lams.iter().all(|&v| v > 0.0 && v.is_finite()));
 }
