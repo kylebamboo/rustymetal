@@ -198,8 +198,8 @@ rustymetal full-train --lr 1e-5 --lr-schedule cosine --warmup-steps 5 --weight-d
 ### Dual-Mode Execution (`Fast / T1` default vs `--exact` / `--t2`)
 
 Single-model Fast decoder serving can load a [matched tune profile](docs/SERVE_TUNING.md#tier-t1-tune-profile).
-Pass `--no-tune-profile` to use the static T1 dispatch thresholds.
-Generate a profile with the opt-in [`rustymetal tune` command](docs/CLI_REFERENCE.md#99-rustymetal-tune).
+Pass `serve --no-tune-profile` to use the static T1 dispatch thresholds.
+Generate a profile with the opt-in [`rustymetal tune` command](docs/CLI_REFERENCE.md#99-rustymetal-tune), which measures Fast-tier schedules.
 
 Production inference CLIs (`serve`, `generate`, `bench-*`, `eval-ppl`, `long-context`) default to **`ExecMode::Fast`** (Apple Silicon `simdgroup_matrix` 8×8 dense/GGUF/MoE/Flash-Attention prefill kernels isolated under `crates/kernels/src/msl/fast/`). Pass **`--exact`** or **`--t2`** (identical code path) for `0-ULP` `GPU == CPU` bit-identity (`2–3×` slower on GEMM-heavy prefill). Library APIs, training (`lora-train`, `dpo-train`, `full-train`, `imatrix`), autodiff, and all 95+ T2 tests remain **`ExecMode::Exact`** by default.
 
@@ -245,7 +245,7 @@ Every subcommand runs via the single `rustymetal` binary (full flag tables, Rust
 
 **Flags added since v0.3.1** (none removed or renamed; all in `--help`; full tables in [CLI_REFERENCE.md](docs/CLI_REFERENCE.md), [SERVE_REFERENCE.md](docs/SERVE_REFERENCE.md) and [CLI_QUANTIZE.md](docs/CLI_QUANTIZE.md)):
 
-- **`generate`:** `-mm` / `--mmproj PATH` (repeatable), `--allow-mmproj-mismatch`, `--image FILE` (repeatable), `--audio FILE` (up to four 16 kHz WAV clips), `--prefetch`, `--no-mmap`.
+- **`generate`:** `-m` / `--model PATH` (alternative to the positional model), `-mm` / `--mmproj PATH` (repeatable), `--allow-mmproj-mismatch`, `--image FILE` (repeatable), `--audio FILE` (up to four 16 kHz WAV clips), `--prefetch`, `--no-mmap`.
 - **`serve`:** `-mm` / `--mmproj PATH` (repeatable; per model in the router: `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`), `--allow-mmproj-mismatch`, `--embeddings` / `--embedding`, `--pooling auto|mean|cls|last|none`, `--image-min-tokens N` / `--image-max-tokens N` (cap 8192), `--prefetch`, `--no-mmap`, `--slots auto`, `--profile auto|interactive|code|desktop|team|batch`, `--coop-prefill-chunk N`, `--models-config FILE`, `--memory-budget BYTES`, `--prefill-time-budget-ms MS` (router only), `--lora-scaled PATH:SCALE`, `--cache-disk DIR` (+ `-max-size`, `-min-tokens`), `--context-shift` / `--keep N`, `--metrics`, `--rewind-slots N`, `--rewind-budget-mib MIB`, `--no-arch-sampling-defaults`, `--temp` / `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty` / `--pres-penalty` ([sampling defaults](docs/SERVE_REFERENCE.md#sampling-defaults)). `rustymetal embed` takes repeatable `--mmproj`, `--pooling`, and one of `--image`, `--video-frames`, or `--audio`.
 - **`doctor` / `models` / `config` / `status` / `bench` / `daemon` / `launch` / `setup`:** `rustymetal doctor [--json] [--models-dir DIR]`, `rustymetal models list|pull|use|info|rm`, `rustymetal config show|path|get|set|unset`, `rustymetal status [--watch] [--json]`, `rustymetal bench <model> [--eval] [--share]`, `rustymetal daemon start|stop|status|restart|logs` (`up` / `down`), `rustymetal launch` / `disconnect`, `rustymetal setup [--dry-run|--yes]` ([CLI_REFERENCE.md](docs/CLI_REFERENCE.md) §9).
 - **`quantize`:** `--tensor-type NAME=TYPE`, `--tensor-type-file FILE`, `--leave-output-tensor`, `--output-tensor-type T`, `--token-embedding-type T`; new types `q4_1`, `q4_k_s`, `q3_k_l`, `mxfp4_moe`.

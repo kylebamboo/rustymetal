@@ -55,6 +55,12 @@ Run `rustymetal tune --model PATH` explicitly to measure candidates. Start with
 `--dry-run` to see the header-derived candidate count and destination before loading
 weights. See the [tune flags](CLI_REFERENCE.md#99-rustymetal-tune).
 
+`tune` measures Fast-tier schedules. It exits with status `2` for `--exact`,
+`--t2`, or `--cpu` because the T2 schedule is fixed. With `--no-tune-profile`,
+it prints a note on stderr, resets the active thresholds to the static T1
+defaults, and continues with the dry run or live tuning. The live run still
+writes its results and preserves other valid entries when updating the output profile.
+
 The live evaluator tries one knob change at a time against the current configuration.
 The timed panel uses matched prefixes of 6, 12, and 40 tokens and a long prefix of up to
 1,280 tokens. The long length is capped at `ctx_len - (decode_steps + 8)` with saturating

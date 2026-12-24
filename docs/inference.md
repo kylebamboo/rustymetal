@@ -28,7 +28,12 @@ The `generate` example is the quickest way in:
 
 ```sh
 cargo run --release -p rustymetal --example generate -- <model-dir-or.gguf> "<prompt>" [max-tokens]
+cargo run --release -p rustymetal --example generate -- --model ./model.gguf "Explain Rust ownership" 128
 ```
+
+With `-m` or `--model`, pass only the prompt and optional token limit as
+positional arguments. To pass a prompt that begins with a dash, add `--` before
+it in the generate arguments. See the [generate CLI reference](CLI_REFERENCE.md#11-rustymetal-generate-cli-reference).
 
 | Flag | Effect |
 |---|---|
