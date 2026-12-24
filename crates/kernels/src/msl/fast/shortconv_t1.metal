@@ -70,15 +70,16 @@ RX_T1_SHORTCONV_INST(f32, float)
 RX_T1_SHORTCONV_INST(f16, half)
 RX_T1_SHORTCONV_INST(bf16, bfloat)
 
-// Tier T1 fused single-token (`T == 1`) LFM2 / LFM2-MoE gated short-convolution decode (`ExecMode::Fast`,
+// Tier T1 fused LFM2 / LFM2-MoE gated short-convolution (`ExecMode::Fast`,
 // `docs/FP_CONTRACT_LFM2.md` §5.1; distinct from Inkling 2 `t1_attn_shortconv` above).
-// Inputs: `PROJ [B, 1, 3*D]` (`[b | c | x]`, F32), `PAST [B, K-1, D]` (F32), `CONV_W [D, K]` (F32).
-// Packed single output `OUT [B * K, D]` (F32): rows `0..B` = `y [B, 1, D]`, rows `B..B*K` = `next [B, K-1, D]`.
+// Inputs: `PROJ [B, T, 3*D]` (`[b | c | x]`, F32), `PAST [B, K-1, D]` (F32), `CONV_W [D, K]` (F32).
+// Packed single output `OUT [B * (T + K - 1), D]` (F32):
+//   rows `0..B*T` = `y [B, T, D]`, rows `B*T..B*(T+K-1)` = `next [B, K-1, D]`.
 struct T1Lfm2ShortConvParams {
     uint b;
     uint d;
     uint k;
-    uint _pad;
+    uint t;
 };
 
 static inline float t1_lfm2_canon_f32(float x) {
@@ -128,4 +129,130 @@ static inline float t1_lfm2_canon_f32(float x) {
     }
     acc += bx * CONV_W[w_base + ulong(km1)];
     OUT[ulong(b_idx) * ulong(p.d) + ulong(d_idx)] = t1_lfm2_canon_f32(c_val * acc);
+}
+
+// Tier T1 fused multi-token (`T >= 2`) LFM2 / LFM2-MoE gated short-convolution prefill (`ExecMode::Fast`,
+// `docs/FP_CONTRACT_LFM2.md` §5.1).
+// Grid: `(ceil(D / 32), ceil(T / 64), B)`, threadgroup `(32, 8, 1)` = 256 threads.
+[[kernel]] void t1_lfm2_shortconv_prefill(
+    device const float*             PROJ   [[buffer(0)]],
+    device const float*             PAST   [[buffer(1)]],
+    device const float*             CONV_W [[buffer(2)]],
+    device float*                   OUT    [[buffer(3)]],
+    constant T1Lfm2ShortConvParams& p      [[buffer(4)]],
+    uint3                           tg_id  [[threadgroup_position_in_grid]],
+    uint3                           tid    [[thread_position_in_threadgroup]]
+) {
+    constexpr uint C_TILE = 32u;
+    constexpr uint T_CHUNK = 64u;
+    constexpr uint MAX_K_LOCAL = 8u;
+    constexpr uint TY = 8u;
+
+    const uint bi = tg_id.z;
+    const uint t0 = tg_id.y * T_CHUNK;
+    if (bi >= p.b || t0 >= p.t) return;
+
+    const uint lx = tid.x;
+    const uint ly = tid.y;
+    const uint d_idx = tg_id.x * C_TILE + lx;
+    const uint km1 = p.k - 1u;
+    const uint n_t = min(T_CHUNK, p.t - t0);
+    const bool is_last_chunk = (p.t - t0) <= T_CHUNK;
+
+    const ulong d_ul = ulong(p.d);
+    const ulong proj_stride = 3ul * d_ul;
+    const ulong b_t_base = ulong(bi) * ulong(p.t);
+    const ulong b_past_base = ulong(bi) * ulong(km1);
+    const ulong bt_elems = ulong(p.b) * ulong(p.t) * d_ul;
+
+    device const uint* past_u32 = reinterpret_cast<device const uint*>(PAST);
+    device uint* out_u32 = reinterpret_cast<device uint*>(OUT);
+
+    threadgroup float s_bx[T_CHUNK + MAX_K_LOCAL - 1u][C_TILE];
+    threadgroup float s_w[MAX_K_LOCAL][C_TILE];
+
+    if (p.k <= MAX_K_LOCAL) {
+        if (d_idx < p.d) {
+            if (ly < p.k) {
+                s_w[ly][lx] = CONV_W[ulong(d_idx) * ulong(p.k) + ulong(ly)];
+            }
+            const uint stage_len = n_t + km1;
+            for (uint s = ly; s < stage_len; s += TY) {
+                const uint xp_pos = t0 + s;
+                float v;
+                if (xp_pos < km1) {
+                    v = PAST[(b_past_base + ulong(xp_pos)) * d_ul + ulong(d_idx)];
+                } else {
+                    const ulong prow = (b_t_base + ulong(xp_pos - km1)) * proj_stride;
+                    v = t1_lfm2_canon_f32(PROJ[prow + ulong(d_idx)] * PROJ[prow + 2ul * d_ul + ulong(d_idx)]);
+                }
+                s_bx[s][lx] = v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (d_idx < p.d) {
+            const float w0 = s_w[0][lx];
+            for (uint r = ly; r < n_t; r += TY) {
+                float acc = s_bx[r][lx] * w0;
+                for (uint j = 1u; j < p.k; ++j) {
+                    acc += s_bx[r + j][lx] * s_w[j][lx];
+                }
+                const ulong row_idx = b_t_base + ulong(t0 + r);
+                const float cv = PROJ[row_idx * proj_stride + d_ul + ulong(d_idx)];
+                OUT[row_idx * d_ul + ulong(d_idx)] = t1_lfm2_canon_f32(cv * acc);
+            }
+            if (is_last_chunk && ly < km1) {
+                const ulong next_idx = bt_elems + (b_past_base + ulong(ly)) * d_ul + ulong(d_idx);
+                if (p.t + ly < km1) {
+                    const ulong past_idx = (b_past_base + ulong(p.t + ly)) * d_ul + ulong(d_idx);
+                    out_u32[next_idx] = past_u32[past_idx];
+                } else {
+                    OUT[next_idx] = s_bx[n_t + ly][lx];
+                }
+            }
+        }
+        return;
+    }
+
+    // Generic global fallback for K > MAX_K_LOCAL (same ascending tap order j = 0..K-1).
+    if (d_idx >= p.d) return;
+    const ulong w_base = ulong(d_idx) * ulong(p.k);
+    for (uint r = ly; r < n_t; r += TY) {
+        const uint ti = t0 + r;
+        float tap0;
+        if (ti < km1) {
+            tap0 = PAST[(b_past_base + ulong(ti)) * d_ul + ulong(d_idx)];
+        } else {
+            const ulong prow = (b_t_base + ulong(ti - km1)) * proj_stride;
+            tap0 = t1_lfm2_canon_f32(PROJ[prow + ulong(d_idx)] * PROJ[prow + 2ul * d_ul + ulong(d_idx)]);
+        }
+        float acc = tap0 * CONV_W[w_base];
+        for (uint j = 1u; j < p.k; ++j) {
+            const uint pos = ti + j;
+            float tap;
+            if (pos < km1) {
+                tap = PAST[(b_past_base + ulong(pos)) * d_ul + ulong(d_idx)];
+            } else {
+                const ulong prow = (b_t_base + ulong(pos - km1)) * proj_stride;
+                tap = t1_lfm2_canon_f32(PROJ[prow + ulong(d_idx)] * PROJ[prow + 2ul * d_ul + ulong(d_idx)]);
+            }
+            acc += tap * CONV_W[w_base + ulong(j)];
+        }
+        const ulong row_idx = b_t_base + ulong(ti);
+        const float cv = PROJ[row_idx * proj_stride + d_ul + ulong(d_idx)];
+        OUT[row_idx * d_ul + ulong(d_idx)] = t1_lfm2_canon_f32(cv * acc);
+    }
+    if (is_last_chunk) {
+        for (uint r = ly; r < km1; r += TY) {
+            const ulong next_idx = bt_elems + (b_past_base + ulong(r)) * d_ul + ulong(d_idx);
+            if (p.t + r < km1) {
+                const ulong past_idx = (b_past_base + ulong(p.t + r)) * d_ul + ulong(d_idx);
+                out_u32[next_idx] = past_u32[past_idx];
+            } else {
+                const ulong prow = (b_t_base + ulong(p.t + r - km1)) * proj_stride;
+                OUT[next_idx] = t1_lfm2_canon_f32(PROJ[prow + ulong(d_idx)] * PROJ[prow + 2ul * d_ul + ulong(d_idx)]);
+            }
+        }
+    }
 }
