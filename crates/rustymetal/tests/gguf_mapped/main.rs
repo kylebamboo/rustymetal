@@ -9,6 +9,7 @@ pub(crate) use gguf_writer::tmp_path;
 
 pub(crate) static TELEMETRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+mod file_format_boundaries;
 mod mapped_q4k;
 mod mapped_window_pin;
 mod patched_safetensors_cow;
