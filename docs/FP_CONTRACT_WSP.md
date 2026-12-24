@@ -810,6 +810,10 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `canonical_patch_digest` equals `canonical_ops_digest(ops)` when
   `floor.to_bits() == DEFAULT_COLLINEARITY_FLOOR.to_bits()` and domain-separates
   `(ops_digest, floor.to_bits())` otherwise.
+- For a case-insensitive `.safetensors` extension, the loader validates a bundle and applies its
+  supported entries as ordered `AddLowRank` ops. The CLI uses unit gains and skips MTP. On a
+  pristine model the digest is derived from the applied ops and session floor, so serving and
+  LoRA resume use the same provenance path as JSON replay.
 - Successful applies and weight or op rollbacks advance `wsp_edit_epoch` using wrapping addition.
   A possibly dirty write failure invalidates the digest and also advances the epoch. Recovery
   restores the session's starting provenance only after unwinding all its edits, recovering any
@@ -1005,18 +1009,125 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   - `encode_e4m3fn_rne(val: f32)` performs bit-level IEEE-754 round-to-nearest-ties-to-even (RNE) onto the finite `E4M3FN` lattice, rejecting `NaN`, `±Inf`, and finite magnitudes `> 448.0` with `Err` and never emitting `0x7f` or `0xff`. `encode_e4m3fn_rne_saturating(val: f32)` rejects `NaN`/`±Inf` and saturates finite `|val| > 448.0` to `±448.0` (`0x7e`/`0xfe`).
   - `decode_ue8m0(exp_byte: u8) -> Result<f32, &'static str>` rejects `0xff` with `Err("UE8M0 NaN scale 0xff")`, maps `e == 0` to the exact IEEE `f32` subnormal `f32::from_bits(0x0040_0000)` (`2^-127`), and maps `e in 1..=254` to `f32::from_bits((e as u32) << 23)` (`2^(e - 127)`).
   - `decode_mxfp8_block32` decodes 32-element blocks in `f64` (`f64::from(decode_e4m3fn(w)) * f64::from(decode_ue8m0(e))`) before narrowing to `f32`, rejecting `0xff` scales and `0x7f`/`0xff` weight bytes fail-closed.
-- **T0 `f64` 2-pass MGS & row-by-row 4-round frozen-scale subspace error feedback:**
-  - All arithmetic uses plain IEEE-754 `f64` (`+ - * /`, zero FMA) and `reference::ops::sqrt_f64` (zero platform `libm`).
-  - Given `ΔW = P Q^T` (`P: [m, r]`, `Q: [n, r]`, `1 <= r <= 32`, finite), 2-pass Modified Gram-Schmidt factors `Q = Q_orth R` (`Q_orth^T Q_orth = I_r`, rejecting columns with `||q_a||_2 <= 1e-12`) and folds `R^T` into `P_orth = P R^T`.
-  - **MXFP8 (`patch_mxfp8_in_place` / `apply_mxfp8_low_rank_feedback_t0`, `n % 32 == 0`):** Strictly row-by-row (`O(n)` working buffer). Each row initializes `p_cur = p_orth[i, :]` and runs `rounds` (`1..=16`, default `4`) against each block's frozen `UE8M0` exponent `e_orig`, bumping `e += 1` up to `max_scale_bump` (default `1`, max `254`; error on `e == 254` overflow) only if `max_j |w_target[j]| > 448.0 * scale(e)`. After encoding with `encode_e4m3fn_rne_saturating` and decoding `w_hat`, accumulates `eff_p[a] = sum_j (w_hat[j] - w_orig[j]) * q_orth[j, a]` in `f64` and updates `p_cur[a] += p_orth[i, a] - eff_p[a]` on rounds `< rounds - 1`.
-  - **FP8 + `F32`/`BF16` 2-D/per-row block scales (`patch_fp8_f32scale_in_place` / `patch_fp8_bf16scale_in_place`):** Snapshots `orig_scales = scales.to_vec()` before the upfront tile-bump pre-pass; decodes `w_orig` strictly from `orig_scales` in both pre-pass and feedback rounds (never from mutating `scales`); counts `blocks_bumped` once against `orig_scales`; and always re-encodes zero-edit rows inside any bumped `block_m > 1` tile against the bumped tile scale. For `BF16` sidecar scales, `patch_fp8_bf16scale_in_place` quantizes each bumped tile scale to its final finite `BF16`-representable value BEFORE freezing the tile and uses that widened `f32` scale for every encode, zero-edit row re-encode, and audit calculation so stored bytes never diverge from reported gain or `blocks_bumped`. 2-D block-scale grids (`1 < grid_m < m` or `1 < grid_n < n`) require explicit `quantization_config.weight_block_size` in `config.json` matching `[ceil(m/bm), ceil(n/bn)]` (fail-closed otherwise).
-  - **BF16 / F16 / F32 native float spines:** `patch_bf16_in_place` with `rounds == 1` (and offline streaming native-float shard patching in `wsp::edit_bundle`) applies exact `(f64::from(w_old) + delta_f64) as f32` -> single `Dtype::store` (`0-ULP` identical to `EditOp::AddLowRank`); `rounds >= 2` runs multi-round BF16 subspace error feedback.
-- **`edit.safetensors` interchange, safe-target policy & transactional warm-start (`wsp::edit_bundle`):**
-  - Default safe-target allowlist (`check_safe_edit_target`, fail-closed unless explicitly overridden): allows `self_attn.o_proj` / `attn_output` / `o_proj`, `mlp.down_proj` / `ffn_down`, `mlp.shared_experts.down_proj` / `mlp.shared_expert.down_proj` / `ffn_down_shexp`, and post-gate SSM/KDA/GDN readout (`ssm_out` / `linear_attn.out_proj`, `kda_out` / `linear_attn.o_proj`); explicitly refuses recurrent decay/conv gates (`a_log`, `dt_bias`, `beta_proj`, `conv_weight`), MLA/DSA compression bottlenecks (`kv_a`, `q_a`, `w_uk`, `indexer.*`), `mHC` Sinkhorn biases (`b_pre`, `b_post`, `b_res`), and any non-allowlisted target with `Error::Unsupported`.
-  - Strictly validates paired `layer<N>.<module>.{P,Q}` tensors (`F32`/`BF16`, `1 <= r <= MAX_LOW_RANK`, finite, optional MTP `layer >= num_hidden_layers`), checking rank validity on both axes (supporting square `[r, dim]` transposed factors when `dim > MAX_LOW_RANK`, always emitting `__metadata__.factor_layout = "dim_by_r"` in the writer and rejecting contradictory caller layout metadata, and failing closed on unlabelled inputs where both shared axes lie in `1..=MAX_LOW_RANK`).
-  - `WeightEditSession::apply_edit_bundle` resolves `num_layers` across both standard (`model.layers`) and Inkling 2 (`model.inkling2.layers`) models, wraps all scaled `EditOp::AddLowRank` applications in a nested snapshot frame so any error unwinds atomically (escalating rollback failures to `Error::Internal` while tainting `wsp_mutated = true`, clearing `wsp_patch_digest`, and advancing `wsp_edit_epoch`), and outer-frame `rollback()` restores exact `0-ULP` pre-edit weights while preserving `wsp_patch_digest` provenance and `routed_experts_only` / `MAX_UNDO_SLICE_BYTES` guards.
-  - `apply_wsp_patch_file` / `apply_wsp_patch_file_with_scale` extend existing `--wsp-patch` (never `--lowrank-edit`) to accept `.safetensors` edit bundles alongside `edits.json` and `session.json`.
-  - `patch_safetensors_dir_from_edit_bundle` refuses `src_dir == out_dir`, streams one modified tensor at a time via unmapped file I/O (`"F8_E8M0"` supported in `safetensors`), clones untouched and touched shards via `kernels::metal::sys::clone_file_exclusive` on canonicalized `out_dir` / resolved `src_file` paths (streaming copy fallback on `ENOSYS`/`EXDEV`, or forced streaming copy under `--copy-shards`), computes a deterministic SHA-256 `wsp_patch_digest`, supports `--dirty-shards-only` (skipping untouched shards/aux files and emitting `patch_manifest.json`), and commits atomically via staged renames.
-  - Unified `rustymetal wsp apply-edits` auto-detects HF dir vs `.gguf` and `edits.json` vs `session_state.json` vs `edit.safetensors` (`--scale`, `--loop-scale`, `--coda-scale`, `--mtp-scale`, `--feedback-rounds`, `--copy-shards`, `--dirty-shards-only`; zero GPU init for `.safetensors` on HF dir).
-  - Header-only, zero-GPU `rustymetal wsp export` (`export_edits_to_adapter`) preflights destination aliasing (`check_write_destination` + refusing paths inside `--model` dir), mirrors the live §8.4 gauge-cancellation preflight for `ScaleColumns` and `ScaleAttentionHead` (refusing full-column positive non-unit scaling on post-normed Gemma 4 matrices and Inkling 2 block-boundary `o_proj`), applies exact `effective_dir_f64` weight-space pullback for `ProjectColumns` (Gemma 4 post-norm + `layer_output_scale` and Inkling 2 short-conv gains; failing closed with `Error::Unsupported` on looped checkpoints with `model_type` in `{"glm_loop", "glm_loop_text"}`, `loop_cycles > 1`, or any `loop_region_gate_*` header tensor, and on any unverified architecture carrying attention or FFN post-norm / scale / short-conv pullback tensors, while keeping precomputed `AddLowRank` factor interchange intact), resolves per-layer `head_dim` (`layer_types` / `sliding_window_pattern` + `head_dim` / `global_head_dim`) for `ScaleAttentionHead`, and exports `edits.json`, `session_state.json`, or `edit.safetensors` to `peft` (`adapter_model.safetensors` + `adapter_config.json`, `lora_alpha = r`, `rank_pattern`/`alpha_pattern` for heterogeneous ranks), `gguf-lora` (`llama.cpp`-compatible LoRA `.gguf` via `GgufWriter` with `adapter.lora.alpha = max_r` and exact `r_i / alpha` scaling on `lora_b`), or `edit-safetensors` (`F32` or `BF16`, optional `--include-mtp`).
-  - **Float-adapter export approximation contract (`wsp export`):** `wsp export` (`peft`, `gguf-lora`, `edit-safetensors`) folds column ops (`ScaleColumns` / `ProjectColumns` / `ScaleAttentionHead`) and overlapping additive ops using the live per-op typed schedule (`RawColumnBits` via `compute_low_rank_col` / `compute_rank1_col` / `compute_scaled_col` / `compute_projected_col` with per-op target-dtype rounding, `ParsedSessionState.collinearity_floor`, per-layer `head_dim`, and pullback, failing closed on quantized targets in mixed replay), concatenates non-overlapping `AddLowRank` / `AddRank1` factors into a single merged low-rank sum `[P_1 || P_2]` / `[Q_1 || Q_2]`, and emits a single float factor delta (`F32` / `BF16`). Because a single float factor delta cannot encode multi-step intermediate rounding on non-overlapped columns or sub-mantissa cancellation when subtracting `n - o`, `wsp export` does **not** promise `0-ULP` bit-exact equivalence for sub-`2^-24` scale deltas (e.g. `1.0 -> 2^-30` where `f32(2^-30 - 1.0) == -1.0`) or repeated sub-ULP additive ties on non-overlapped columns; exact multi-op replay lives in `session_state.json` / `apply-edits`.
+- **T0 factor preparation.** For `ΔW = P Q^T` with finite factors `P: [m, r]`,
+  `Q: [n, r]` and `1 <= r <= 32`, two-pass modified Gram–Schmidt visits earlier
+  columns in ascending order on each pass. It adds each pass's dot product to the same
+  `R[j, k]`, subtracts that projection, then refuses a non-finite residual norm or one
+  at most `1e-12`. It normalizes the residual and folds `R^T` into `P_orth = P R^T` using
+  ascending rank order. Arithmetic uses separate `f64` operations and `reference::ops::sqrt_f64`.
+- **MXFP8 feedback.** `n` must be divisible by 32. The shard path requires a scale of shape
+  `[m, n / 32]` with dtype `F8_E8M0` or `U8`. Each row starts from its `P_orth` row.
+  In each round, each block restarts from its original exponent and increments it while
+  the target magnitude exceeds `448 * scale`, the bump budget permits it, and the exponent
+  is below 254. If the target still exceeds the range at exponent 254, the operation fails.
+  Each target is multiplied by the inverse scale in `f64`, narrowed to `f32` and passed to
+  `encode_e4m3fn_rne_saturating`. With `w_hat` decoded at the candidate scale, each
+  effective coefficient is `eff_p[a] = sum_j ((w_hat[j] - w_orig[j]) * q_orth[j, a])`.
+  Between rounds the update is `p_cur[a] += p_orth[i, a] - eff_p[a]`. Only the final
+  round's bytes and exponents are written for that row. The default is four rounds
+  (allowed range `1..=16`) and one exponent step.
+- **FP8 with F32/BF16 block scales.** The sidecar must have finite positive scales.
+  A configured `weight_block_size = [bm, bn]` must contain positive integers and yield
+  grid shape `[ceil(m / bm), ceil(n / bn)]`. The loader checks `quantization_config` or
+  `quantization` in `text_config` first, then at the root of `config.json`. Without a
+  block size it accepts only per-row `[m, 1]` (also `[m]`), per-column `[1, n]`,
+  per-tensor `[1, 1]` or per-element `[m, n]` scales.
+  The pre-pass uses the initial `P_orth` target and snapshots the original scales for
+  every base-weight decode. With a nonzero bump budget the candidate is
+  `min(max_abs_target / 448, original_scale * 2^max_scale_bump)` (the cap is infinite
+  for a budget of 63 or more). The candidate is rounded to its stored scale dtype and
+  advanced by one representable step if it rounded below the candidate. Non-finite
+  candidates are refused. The selected tile scales stay fixed for feedback, including
+  when zero-edit rows in bumped tiles are re-encoded. `blocks_bumped` compares the
+  final stored scales with the originals.
+- **Native float spines.** Offline `BF16` uses `patch_bf16_in_place(..., 1)` and runs
+  MGS for validation and audit even in that mode. The actual one-round update uses
+  the original factors, a separate `f64` product and sum in ascending rank order,
+  then `(f64::from(w_old) + delta) as f32` followed by a BF16 store. Offline
+  `F16` / `F32` use the same weight-write schedule with their own `Dtype::store` and
+  refuse non-finite input, update or reload. Only the standalone BF16 reference API
+  uses BF16 feedback for `rounds >= 2`.
+
+#### Feedback report metrics
+
+- Let `D = W_hat - W_orig`, `E = D Q_orth`, and `P* = P_orth`. For feedback formats
+  and BF16, the gain range spans `dot(E[:, a], P*[:, a]) / sum_i P*[i, a]^2` over
+  modes with a positive denominator. `gain_ratio` sums the numerators and denominators
+  across modes before dividing. `subspace_rel_err = ||E - P*||_F / ||P*||_F`.
+  An all-zero target reports unit gains and zero relative subspace error.
+- `orth_rms_delta` is the square root of
+  `sum_i max(||D[i, :]||² - ||E[i, :]||², 0) / (m * n)`, in weight units.
+  `orth_noise_rel_rms` divides it by RMS of the original weights, or returns zero
+  for zero original RMS. Native F16 and F32 instead report one full-matrix gain,
+  the relative full-delta error, and the RMS of the full-delta error in those fields.
+- The v1 `wsp_patch_report.json` serializes `blocks_bumped` as `raised_blocks`.
+  The v1 `patch_manifest.json` identifies the format as
+  `rustymetal.wsp.dirty_shard_overlay/1` and lists dirty and untouched shards.
+
+#### Bundle parsing and application
+
+- Bundles carry paired finite, non-empty 2-D `layer<N>.<module>.{P,Q}` tensors in
+  `F32` or `BF16`, with a shared rank in `1..=32`. The reader accepts
+  `__metadata__.factor_layout = "dim_by_r"` or `"r_by_dim"`; without a hint, exactly
+  one candidate rank axis must match. The writer emits `"dim_by_r"` and refuses
+  contradictory layout metadata.
+- The bundle parser enforces the safe-target allowlist. It accepts attention output,
+  dense and shared-expert down projections, and post-gate SSM / KDA / GDN readouts.
+  Recurrent decay and convolution gates, MLA/DSA compression bottlenecks, mHC
+  Sinkhorn biases, and unlisted targets are refused. Loaded-model application
+  reaches `EditOp::AddLowRank` only for attention output, dense down, and shared-expert
+  down. It skips out-of-range layers when MTP is excluded and otherwise refuses them.
+- `WeightEditSession::apply_edit_bundle` uses the standard or Inkling 2 layer count
+  and opens a nested snapshot. On an error it rolls back that frame; if rollback
+  fails, it returns `Error::Internal`, marks the model mutated, clears the digest and
+  advances `wsp_edit_epoch`. A successful apply inside an outer snapshot can still
+  be rolled back through the normal session rules in §8.4.
+- The HF patcher refuses a source-aliasing output directory. It reads target bytes
+  without mmap (including raw one-byte `F8_E8M0`) and patches staged CoW shards.
+  Copy fallback covers `EPERM`, `EACCES`, `EXDEV`, `EINVAL`, `ENOTSUP` and `ENOSYS`;
+  `--copy-shards` forces streaming copies. It stages shard and auxiliary data before
+  publishing files through individual renames. An error during publication can leave
+  files already renamed in place. The CLI writes the report and optional dirty-shard
+  manifest after shard publication. HF patching still processes zero-gain entries.
+  Dirty-only output omits untouched shards and
+  auxiliary files. See the [WSP CLI](CLI_WSP.md#rustymetal-wsp-apply-edits) for flag scope.
+
+#### Portable adapter export
+
+- `export_edits_to_adapter` uses checkpoint metadata and reads selected base columns
+  and pullback tensors with no GPU initialization. It guards the destination against
+  aliasing the base or edit input and against being inside an HF base directory.
+  For session JSON it parses the saved ops and `collinearity_floor`; session identity
+  validation belongs to session load and overlay replay.
+- Full-coverage positive non-unit `ScaleColumns` or `ScaleAttentionHead` is refused
+  for Gemma 4 post-normed targets and Inkling 2 block-boundary attention output.
+  The Inkling 2 check requires a valid residual block size. Head scaling resolves
+  per-layer head dimensions and checks the affected column range.
+- `ProjectColumns` refuses loop-marked checkpoints before architecture-specific
+  pullback. For HF, either config level may have `model_type = "glm_loop"` or
+  `"glm_loop_text"` or integer `loop_cycles > 1`. Any tensor name containing
+  `loop_region_gate` also triggers this guard. GGUF checks the same architecture
+  tags and tensor substring, plus `<arch>.loop_cycles` and `glm_loop.loop_cycles`.
+  Loop detection is independent of the architecture classification used for scale
+  checks and leaves precomputed low-rank interchange available.
+- Gemma 4 pullback uses post-norm gains and the applicable layer output scale.
+  Inkling 2 supports attention output pullback with the per-channel `1 + tap_last`
+  short-conv gain. For other architectures export refuses recognized FFN post-norm,
+  scale and short-conv markers. It also refuses attention post-norm markers on
+  unverified architectures.
+- General replay uses `RawColumnBits` and target-dtype rounding after each operation
+  on columns touched by `ScaleColumns`, `ScaleAttentionHead` or `ProjectColumns`,
+  folding in additive ops that touch those columns. This path requires
+  `F32` / `F16` / `BF16` base weights. An isolated non-norm-preserving projection
+  with distinct columns uses a rank-one factorization with an ordered `f32` dot.
+  Additive components outside typed replay are concatenated as a single low-rank sum,
+  even when additive ops share those columns.
+- The result is one float factor delta. Region gains scale that delta. Sub-ULP
+  additive ties, cancellation in the final subtraction (for example
+  `f32(2^-30 - 1.0) == -1.0`), projection factorization and factor storage can all
+  differ from ordered weight replay. Use session replay for per-op rounding.
+- PEFT emits `lora_alpha = r` by default and rank/alpha patterns for heterogeneous
+  ranks. GGUF LoRA sets `adapter.lora.alpha` to the maximum rank and multiplies each
+  `lora_b` by `r_i / max_r` in `f64` before storage. The `edit-safetensors` writer
+  requires the combined rank to fit its bundle rank limit. All three formats accept
+  `F32` or `BF16` storage.

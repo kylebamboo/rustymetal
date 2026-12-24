@@ -50,7 +50,7 @@ optional streaming `--save-checkpoint`:
 ```bash
 rustymetal wsp edit --model <dir|file.gguf> --contrastive-spans <spans.jsonl> \
   [--protect-spans <spans.jsonl>] [--layer <n>] [--min-domain-consistency <f>] \
-  [--session-state <session.json> | --wsp-patch <edits.json|session.json>] \
+  [--session-state <session.json> | --wsp-patch <edits.json|session.json|edit.safetensors>] \
   [--budget <10..=2000>] [--top-cols 64] [--max-kl 0.08] \
   [--edit-kind project|scale] [--target dense|attention|moe|auto] [--layer-chunk 2] \
   [--corpus <corpus.txt>] [--seed 0] [--out <dir>] \
@@ -130,11 +130,12 @@ Unified checkpoint patcher auto-detecting `--model` (HF safetensors directory vs
 `--edits` (`edits.json` v2/v3, `session_state.json` v1, or `edit.safetensors` low-rank bundle):
 
 - **`edit.safetensors` onto an HF safetensors directory (zero GPU init):** Streams one modified
-  spine tensor at a time across `MXFP8` (`F8_E4M3` + `F8_E8M0`/`U8`), `FP8 + F32/BF16` block
-  scales (requiring explicit `quantization_config.weight_block_size` for 2-D tile grids), and
+  target weight tensor and its companion scale at a time across `MXFP8` (`F8_E4M3` + `F8_E8M0`/`U8`), `FP8 + F32/BF16` block
+  scales (requiring explicit `weight_block_size` unless the grid is per row, per column, per tensor, or per element), and
   native `BF16`/`F16`/`F32` spines via APFS CoW `clone_file_exclusive` (or `--copy-shards`),
   writing `wsp_patch_report.json` (`wsp_patch_digest` + per-tensor `Mxfp8FeedbackAudit`) and
   `patch_manifest.json` when `--dirty-shards-only` is set.
+- **`edit.safetensors` onto a mixed-float GGUF:** Applies the bundle in memory to supported float targets, then writes a single-file CoW checkpoint. This path accepts the feedback flags but uses the normal low-rank weight update.
 - **`edits.json` (v2/v3) or `session_state.json` (v1):** Replays ordered `ops[]` deterministically
   onto dense/mixed-float checkpoints (`save_patched_safetensors_with_metadata` or
   `save_patched_gguf_cow`). `session_state.json` onto `.gguf` fails closed before model load, and
@@ -151,46 +152,23 @@ rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json|sessi
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--model <src-dir\|file.gguf>` | required | For `edit.safetensors`: any HF safetensors directory (including quantized `MXFP8` / `FP8` / mixed checkpoints, zero GPU init) or `.gguf`. For JSON `--edits`: dense `F32`/`F16`/`BF16` safetensors directory or single-file mixed-float `.gguf` (quantized/mixed HF dirs fail closed `exit(2)` with the `--save-checkpoint` refusal). |
+| `--model <src-dir\|file.gguf>` | required | For `edit.safetensors`: HF safetensors with supported target dtypes and shapes (including `MXFP8` and `FP8` spines in mixed checkpoints, zero GPU init) or single-file mixed-float `.gguf` with supported in-memory targets. For JSON `--edits`: dense `F32`/`F16`/`BF16` safetensors directory or single-file mixed-float `.gguf` (quantized/mixed HF dirs fail closed `exit(2)` with the `--save-checkpoint` refusal). |
 | `--edits <path>` | required | `edits.json` (`schema_version: 2` or `3`), `session_state.json` (`schema_version: 1`, safetensors `--model` only), or `edit.safetensors` (`layer<N>.<module>.{P,Q}`, safe-target allowlisted). Validated before model load. |
 | `--out <dir\|file.gguf>` | required | Safetensors `--model`: patched directory (in-place / source-aliasing `out_dir` refused). `.gguf` `--model`: CoW output path (`save_patched_gguf_cow`). |
-| `--scale` / `--loop-scale` / `--coda-scale` / `--mtp-scale` / `--loop-layers` | `1.0` / auto | Bundle-only loop-aware region gain schedule (`exit(2)` on JSON `--edits`). |
-| `--feedback-rounds` / `--max-scale-bump` | `4` / `1` | Bundle-only T0 frozen-scale feedback rounds (`1..=16`) and max scale bump (`u8`; `exit(2)` on JSON `--edits`). |
-| `--no-mtp` | off | Bundle-only: skip MTP layers (`layer >= num_hidden_layers`; `exit(2)` on JSON `--edits`). |
+| `--scale` / `--loop-scale` / `--coda-scale` / `--mtp-scale` / `--loop-layers` | `1.0` / auto | Bundle-only region gains. Each omitted region gain inherits `--scale`. `--loop-layers START..END` is half-open and can be inferred from HF config. MTP takes precedence, followed by loop, coda (layers at or above `END`), and the default gain. Zero gain skips in-memory GGUF edits. HF bundle application still processes the target at zero gain. |
+| `--feedback-rounds` / `--max-scale-bump` | `4` / `1` | T0 feedback rounds (`1..=16`) and max scale bump (`u8`) for an FP8 target on the safetensors bundle path. Native float targets use one update. JSON input rejects both flags. |
+| `--no-mtp` | off | Skip MTP layers (`layer >= num_hidden_layers`). Bundle application includes MTP by default where the checkpoint exposes those targets. The loaded GGUF path refuses an out-of-range layer unless `--no-mtp` skips it. JSON input rejects the flag. |
 | `--dirty-shards-only` | off | Bundle-only on safetensors `--model`: write only modified shards + `wsp_patch_report.json` + `patch_manifest.json` (`exit(2)` on `.gguf` or JSON `--edits`). |
-| `--copy-shards` | off | Stream-copy untouched shards instead of APFS CoW cloning / symlinking them. |
+| `--copy-shards` | off | On the HF bundle path, force a streaming copy of each staged shard and auxiliary file. On the HF JSON path, stream-copy untouched shards instead of symlinking them. |
 | `--low-mem` | off | Cap the Metal buffer pool at 256 MiB and flush before streaming export (ignored on zero-GPU bundle path). |
 | `--cpu` | off | Run on the CPU reference stream instead of Metal GPU (ignored on zero-GPU bundle path). |
 
-### `rustymetal wsp export`
-
-Header-only, zero-GPU portable adapter exporter converting `edits.json` (v2/v3),
-`session_state.json` (v1), or `edit.safetensors` against a base HF safetensors directory or `.gguf`
-file into `peft` (`adapter_model.safetensors` + `adapter_config.json`), `gguf-lora`
-(`llama.cpp`-compatible LoRA `.gguf`), or `edit-safetensors` (`layer<N>.<module>.{P,Q}`):
-
-```bash
-rustymetal wsp export --edits <edits.json|session_state.json|edit.safetensors> \
-  --model <src-dir|file.gguf> --format <peft|gguf-lora|edit-safetensors> --out <dir|file> \
-  [--dtype <f32|bf16>] [--scale <f>] [--loop-scale <f>] [--coda-scale <f>] \
-  [--mtp-scale <f>] [--loop-layers <START..END>] [--include-mtp]
-```
-
-| Flag | Default | Validation / Behavior |
-|---|---|---|
-| `--edits <path>` | required | `edits.json` (v2/v3), `session_state.json` (v1), or `edit.safetensors`. Enforces the default safe-target allowlist, exact source-order op composition on shared columns, and weight-space pullback (`effective_dir_f64`) for `ProjectColumns` on Gemma 4 and Inkling 2 (failing closed on unrecognized pullback tensors). |
-| `--model <src-dir\|file.gguf>` | required | Base HF safetensors directory or `.gguf` inspected header-only (streaming column reads only for column ops; zero GPU init). |
-| `--format <fmt>` | required | `peft` (output directory), `gguf-lora` (output `.gguf` file), or `edit-safetensors` (output `.safetensors` file). Refuses in-place overwrite of `--model`, `--edits`, or paths inside a `--model` directory. |
-| `--dtype <f32\|bf16>` | `f32` | Exported adapter tensor dtype (`exit(2)` on unsupported dtypes). |
-| `--scale` / `--loop-scale` / `--coda-scale` / `--mtp-scale` / `--loop-layers` | `1.0` / auto | Loop-aware region gain schedule applied before export. |
-| `--include-mtp` | off | Include MTP layers (`layer >= num_hidden_layers`) when present. |
-
-The ordered `ops[]` are replayed through a fresh `WeightEditSession` with snapshot/rollback on any
+For JSON input, the ordered `ops[]` are replayed through a fresh `WeightEditSession` with snapshot/rollback on any
 failing op. `add_rank1` is `Error::Unsupported` on Gemma 4
 (`EditOp::AddRank1 is not supported on post-normed Gemma 4 models`) and on Inkling 2
 (`EditOp::AddRank1 is not supported on post-shortconv Inkling 2 models`). A `.gguf` `--model` then calls `save_patched_gguf_cow` and prints the output path.
 A safetensors `--model` collects the patched tensors (`collect_patched_tensors`) and streams them
-with `save_patched_safetensors` (APFS CoW: each touched shard is `fclonefileat(..., CLONE_NOFOLLOW_ANY)`
+with `save_patched_safetensors_with_metadata` (APFS CoW: each touched shard is `fclonefileat(..., CLONE_NOFOLLOW_ANY)`
 cloned and only the modified tensor spans are written in 8 MiB `write_all_at` chunks + `sync_all()`;
 on `EPERM | EACCES | EXDEV | EINVAL | ENOTSUP | ENOSYS` it silently falls back to the `<= 32 MiB`
 streaming rewrite — 8 MiB chunk buffer + 1 MiB `BufWriter` — so either path carries resident pages of
@@ -206,6 +184,35 @@ source shard's dtype, `F32` stays zero-copy, and any other source dtype is left 
 `save_patched_safetensors`. The source dtype is read header-only
 (`finetune::export::patched::header::read_patched_source_tensor_dtype`: index `weight_map` + the
 owning shard's JSON header, zero `Weights::open_dir`, zero mmap).
+
+### `rustymetal wsp export`
+
+Portable adapter export without GPU initialization converts `edits.json` (v2/v3),
+`session_state.json` (v1), or `edit.safetensors` against a base HF safetensors directory or `.gguf`
+file into `peft` (`adapter_model.safetensors` + `adapter_config.json`), `gguf-lora`
+(`llama.cpp`-compatible LoRA `.gguf`), or `edit-safetensors` (`layer<N>.<module>.{P,Q}`):
+
+```bash
+rustymetal wsp export --edits <edits.json|session_state.json|edit.safetensors> \
+  --model <src-dir|file.gguf> --format <peft|gguf-lora|edit-safetensors> --out <dir|file> \
+  [--dtype <f32|bf16>] [--scale <f>] [--loop-scale <f>] [--coda-scale <f>] \
+  [--mtp-scale <f>] [--loop-layers <START..END>] [--include-mtp]
+```
+
+| Flag | Default | Validation / Behavior |
+|---|---|---|
+| `--edits <path>` | required | `edits.json` (v2/v3), `session_state.json` (v1), or `edit.safetensors`. Enforces the default safe-target allowlist, typed replay for general column edits and weight-space pullback for supported `ProjectColumns` inputs. See the rounding rules below. |
+| `--model <src-dir\|file.gguf>` | required | Base HF safetensors directory or `.gguf` read through metadata and selected weight reads (zero GPU init). |
+| `--format <fmt>` | required | `peft` (output directory), `gguf-lora` (output `.gguf` file), or `edit-safetensors` (output `.safetensors` file). Refuses in-place overwrite of `--model`, `--edits`, or paths inside a `--model` directory. |
+| `--dtype <f32\|bf16>` | `f32` | Exported adapter tensor dtype (`exit(2)` on unsupported dtypes). |
+| `--scale` / `--loop-scale` / `--coda-scale` / `--mtp-scale` / `--loop-layers` | `1.0` / auto | Same region gain precedence as bundle application. Export scales the resulting delta. |
+| `--include-mtp` | off | Include MTP layers (`layer >= num_hidden_layers`) when present. |
+
+Column ops may stream selected base columns and pullback tensors. Portable adapters store a
+single float factor delta and can differ from ordered replay. For loop-marked checkpoints,
+`ProjectColumns` pullback is refused. Export accepts precomputed low-rank factors on that path.
+Routed-expert ops and PLE overlays are outside portable export. For typed replay and rounding,
+see [bundle and export contract](FP_CONTRACT_WSP.md#126-t0-mxfp8--fp8--bf16-frozen-scale-subspace-error-feedback--editsafetensors-interchange-referencemxfp8-wspedit_bundle).
 
 ## 4. CLI `rustymetal wsp verify-quant`
 

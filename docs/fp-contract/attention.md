@@ -114,6 +114,28 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
   are each detected. Flash vs default attention is checked for closeness
   only.
 
+## Fast multi-query flash decode
+
+- `Prim::FastFlashAttention` can dispatch `t1_attn_flash_decode_mq_d{D}_{dt}` for
+  dense ungated symmetric decode with `Tq in 2..=4`, `Tk > 0`, a common K/V head
+  stride, `D in {64, 128, 256, 512}`, nonzero `B`, `H` and `Hkv`, `H % Hkv == 0`,
+  and `B * Hkv <= 65535`. A missing pipeline or one unable to run 128 threads
+  within 32 KiB of threadgroup memory falls back to the existing decode schedule.
+- Each threadgroup owns one KV head, one key split, and up to four contiguous
+  `(query head within the GQA group, query index)` rows (two for `D = 512`).
+  The core window is visible to every active row. At the boundaries, each row
+  admits its own visible keys before score or value accumulation. A NaN in a
+  masked key or value cannot affect that row.
+- One split writes the normalized output directly. Multiple splits write
+  `f32 (m, l, O[0..D])` and use `t1_attn_flash_decode_reduce`. The reducer checks
+  raw f32 bits for NaNs in the split max and normalizer before testing `l > 0`.
+  An empty row or a poisoned score yields a row of canonical quiet NaNs.
+  A visible NaN confined to one value column poisons that output element.
+  Canonical stores use `t1_store_exact` (`F32 0x7fc00000`, `F16 0x7e00`, `BF16 0x7fc0`).
+- [Single-pass verify tests](../../crates/rustymetal/tests/single_pass_verify_kv.rs)
+  cover tolerance against Exact, repeat determinism, unaligned views, causal and
+  sliding-window NaN isolation, and direct and multi-split empty windows.
+
 ## Multi-head latent attention (MLA)
 
 - **Exact CPU views.** `run_mla_cpu` reads the half-open element range `[offset, offset + size)`
@@ -139,6 +161,16 @@ Kernels (each evaluates exactly the ops above, in the same order per row):
 - **Regression coverage.** [`mla_decode_splitk.rs`](../../crates/rustymetal/tests/attention_fast/mla_decode_splitk.rs)
   checks a negative NaN in the RoPE tail followed by finite keys in both paths, canonical F16 and
   BF16 output bits in both paths, and a finite control with the NaN beyond the causal bound.
+
+- **Fast matrix decode (`t1_attn_mla_decode_mm_*`).** Eligible `Tq in 1..=4` calls
+  tile eight flattened `(head, query index)` rows per key split. Under a causal mask,
+  Phase A processes keys common to all query rows through the exclusive bound
+  `min(k_hi, offset + 1)`. Phase B handles at most three diagonal keys and uses a
+  separate causal bound for each row. A device and threadgroup memory barrier orders
+  Phase A's partial stores before Phase B reads them. The shared `t1_attn_mla_reduce`
+  combines splits. [Single-pass verify tests](../../crates/rustymetal/tests/single_pass_verify_kv.rs)
+  cover Phase A empty at a split boundary and causal isolation for NaNs in both
+  value columns and the RoPE tail. See [Fast-mode eligibility](../FP_CONTRACT.md#dual-mode-execution-policy-execmodefast-vs-execmodeexact).
 
 ## Fast Split-K Radix-Trunk MMA (`radix_trunk_t1.metal`, T1 only)
 

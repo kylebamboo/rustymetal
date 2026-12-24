@@ -381,10 +381,11 @@ with 16-byte lane loads, restages it (as half for an f16 latent, bfloat for a bf
 scores (a partial `[8 keys x 8 heads]` tile per slice, summed across simdgroups in threadgroup memory) and as V for
 `P V` (simdgroup `s < dv / 64` owns columns `64 s .. 64 s + 63`, 8 `float` accumulator tiles). The softmax runs per head
 on 32-key blocks with a diagonal-matrix rescale of the accumulators only when a running maximum moved; the partials have
-the scalar kernel's layout and use the shared `t1_attn_mla_reduce`. Scope: `tq == 1`, f16 latent, or bf16 latent on Apple9+ (f16 / bf16 / f32
+the scalar kernel's layout and use the shared `t1_attn_mla_reduce`. Measured scope: `tq == 1`, f16 latent, or bf16 latent on Apple9+ (f16 / bf16 / f32
 queries), `dk` and `dv` multiples of 64 with `dk <= 576` (GLM-4.7-Flash, Mistral Small 4, DeepSeek-V2/V3/R1 and Kimi
 shapes), chosen at encode time from the shape and `GpuCaps::simdgroup_f16_f32` (Apple7+). Fast MLA decode with an f32 latent
-and Fast MLA queries with `2 <= tq < 16` use `t1_attn_mla_splitk`. From `tq == 16`, eligible shapes use Q-tiled MLA prefill
+and Fast MLA queries with `5 <= tq < 16` use `t1_attn_mla_splitk`. The matrix path now tiles
+eight flattened `(head, query index)` rows for eligible `tq in 1..=4` calls. From `tq == 16`, eligible shapes use Q-tiled MLA prefill
 ([contract](FP_CONTRACT.md)). Q is float, the staged latent keeps its type (never narrowed to half), scores and the output
 accumulate in float. The split scratch is capped at 32 MiB like the scalar path (batches and head groups are dispatched in chunks), and
 the pipeline's thread count and threadgroup memory (31.4 KB at `dk = 576`) are checked before encoding, falling back to the scalar kernel.
