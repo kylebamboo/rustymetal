@@ -85,7 +85,13 @@ fn edit_bundle_safetensors_roundtrip_region_scaling_and_refusals() {
 
     save_edit_bundle_safetensors(&bundle_path, &entries, &[("source", "wsp-test")]).unwrap();
     let parsed = parse_edit_bundle_safetensors(&bundle_path).unwrap();
-    assert_eq!(parsed.metadata, vec![("source".to_string(), "wsp-test".to_string())]);
+    assert_eq!(
+        parsed.metadata,
+        vec![
+            ("source".to_string(), "wsp-test".to_string()),
+            ("factor_layout".to_string(), "dim_by_r".to_string()),
+        ]
+    );
     assert_eq!(parsed.entries.len(), 3);
     for (got, want) in parsed.entries.iter().zip(&entries) {
         assert_eq!(got.layer, want.layer);
@@ -207,12 +213,19 @@ fn edit_bundle_safetensors_roundtrip_region_scaling_and_refusals() {
             assert_eq!(sq.entries[0].q_f64[d * 4 + r], f64::from(sq_q_vals[r * 64 + d]));
         }
     }
+    // Unlabelled [2, 16] has both axes in 1..=MAX_LOW_RANK -> refuses fail-closed; explicit layout resolves.
     let tiny_sq_path = tmp.0.join("square-transposed-2x16.safetensors");
     std::fs::write(&tiny_sq_path, encode_raw_safetensors(&[
         ("layer2.self_attn.o_proj.P", "F32", &[2, 16], &f32_bytes(&[0.5; 32])),
         ("layer2.self_attn.o_proj.Q", "F32", &[2, 16], &f32_bytes(&[0.25; 32])),
     ], &[]).unwrap()).unwrap();
-    let tsq = parse_edit_bundle_safetensors(&tiny_sq_path).unwrap();
+    assert!(parse_edit_bundle_safetensors(&tiny_sq_path).is_err());
+    let tiny_sq_lbl = tmp.0.join("square-transposed-2x16-labeled.safetensors");
+    std::fs::write(&tiny_sq_lbl, encode_raw_safetensors(&[
+        ("layer2.self_attn.o_proj.P", "F32", &[2, 16], &f32_bytes(&[0.5; 32])),
+        ("layer2.self_attn.o_proj.Q", "F32", &[2, 16], &f32_bytes(&[0.25; 32])),
+    ], &[("factor_layout", "r_by_dim")]).unwrap()).unwrap();
+    let tsq = parse_edit_bundle_safetensors(&tiny_sq_lbl).unwrap();
     assert_eq!((tsq.entries[0].out_features, tsq.entries[0].in_features, tsq.entries[0].rank), (16, 16, 2));
     // Ambiguous equal-axis [4, 4] refuses without factor_layout; explicit metadata resolves.
     let amb_vals: Vec<f32> = (0..16).map(|k| k as f32).collect();
