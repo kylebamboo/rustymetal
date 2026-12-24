@@ -307,3 +307,25 @@ fn rewind_ring_config() {
         "{err}"
     );
 }
+
+#[test]
+fn no_tune_profile_flag_and_json_config() {
+    assert!(!ServeConfig::default().no_tune_profile);
+    let cfg = parse_router_config_json(
+        r#"{
+            "defaults": { "no_tune_profile": true },
+            "models": [
+                { "alias": "a", "path": "/tmp/a.gguf" },
+                { "alias": "b", "path": "/tmp/b.gguf", "no_tune_profile": false }
+            ]
+        }"#,
+    )
+    .unwrap();
+    assert!(cfg.models[0].serve.no_tune_profile);
+    assert!(!cfg.models[1].serve.no_tune_profile);
+    let err = check_models_config_cli_flags(["--no-tune-profile"]).unwrap_err().to_string();
+    assert!(
+        err.contains("--no-tune-profile (set \"no_tune_profile\" in the file, per model or under \"defaults\")"),
+        "{err}"
+    );
+}

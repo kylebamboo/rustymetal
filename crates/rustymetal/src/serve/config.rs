@@ -178,6 +178,7 @@ fn models_config_field(flag: &str) -> Option<&'static str> {
         "--attn" => "attn",
         "--matmul" => "matmul",
         "--exact" | "--t2" => "exact",
+        "--no-tune-profile" => "no_tune_profile",
         "--cpu" => "cpu",
         "--f32-residual" => "f32_residual",
         "--mtp" | "--no-mtp" => "mtp_draft_k",
@@ -377,6 +378,9 @@ fn apply_model_fields(entry: &mut ModelEntryConfig, obj: &Json, tq4_protect_expl
     }
     if let Some(v) = opt_bool(obj, "exact")? {
         entry.exec_mode = if v { ExecMode::Exact } else { ExecMode::Fast };
+    }
+    if let Some(v) = opt_bool(obj, "no_tune_profile")? {
+        entry.serve.no_tune_profile = v;
     }
     if let Some(v) = opt_bool(obj, "cpu")?
         && v

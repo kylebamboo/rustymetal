@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// Minimum collapsed row count (`M`) for fused T1 `simdgroup_matrix` GGUF GEMM.
 /// Below `8` rows (single-token decode and small MTP drafts), the streaming `gguf_qmatvec`
 /// kernels are memory-bandwidth bound and faster.
-pub(crate) const T1_GGUF_MIN_M: u32 = super::params::T1_GEMM_MIN_M;
+#[cfg(test)] pub(crate) const T1_GGUF_MIN_M: u32 = super::params::T1_GEMM_MIN_M;
 
 /// Formats backed by fused `t1_gguf_mm{32,64}_<fmt>_<dt>` shaders in `gguf_mm_t1.metal`.
 pub(crate) const fn supports_t1_fused_gguf(fmt: GgufFormat) -> bool {
@@ -162,7 +162,7 @@ pub(crate) fn try_encode_gpu(
     if !supports_t1_fused_gguf(fmt)
         || p.m == 0
         || p.k == 0
-        || (p.m >= T1_GGUF_MIN_M && !ctx.caps.simdgroup_f16_f32)
+        || (super::params::use_t1_gemm(p.m) && !ctx.caps.simdgroup_f16_f32)
     {
         return Ok(0);
     }
@@ -176,8 +176,8 @@ pub(crate) fn try_encode_gpu(
         a_cs: p.a_cs,
         a_off: p.a_off,
     };
-    if p.m < T1_GGUF_MIN_M {
-        if !p.k.is_multiple_of(32) {
+    if !super::params::use_t1_gemm(p.m) {
+        if p.m > 7 || !p.k.is_multiple_of(32) {
             return Ok(0);
         }
         if let Some(il) = il_kernel(fmt).filter(|il| p.m == 1 && p.k.is_multiple_of(il.k_unit as u32) && il_x_ok(&gp)) {
@@ -310,14 +310,14 @@ pub(crate) enum FastGgufActSchedule {
 }
 
 #[inline]
-pub(crate) const fn fast_gguf_act_schedule(rows: usize, has_simdgroup_f16: bool) -> Option<FastGgufActSchedule> {
+pub(crate) fn fast_gguf_act_schedule(rows: usize, has_simdgroup_f16: bool) -> Option<FastGgufActSchedule> {
     if rows == 0 {
         None
     } else if rows <= super::params::T1_GGUF_ACT_QMV_MAX_ROWS {
         Some(FastGgufActSchedule::Qmv)
     } else if !has_simdgroup_f16 {
         None
-    } else if rows < super::params::T1_GGUF_ACT_MM64_MIN_ROWS {
+    } else if rows < super::params::t1_gguf_act_mm64_min_rows() {
         Some(FastGgufActSchedule::Mm16)
     } else {
         Some(FastGgufActSchedule::Mm64)
@@ -684,6 +684,7 @@ mod tests {
 
     #[test]
     fn fast_gguf_qmv_and_mm_determinism_tolerances_and_t2_fallback() {
+        let _t1 = crate::eval::t1_thresholds::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut rng = reference::rng::Rng::new(0x9a17);
         let (n, k) = (16usize, 64usize);
         let n_blocks = n * (k / 32);

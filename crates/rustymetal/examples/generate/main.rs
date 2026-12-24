@@ -89,11 +89,15 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     model.attn_impl = resolved_attn;
     model.matmul_impl = parsed.matmul;
     let exact_t2 = device == Device::Cpu || parsed.flags.iter().any(|a| a == "--exact" || a == "--t2");
+    let no_tune_profile = parsed.flags.iter().any(|a| a == "--no-tune-profile");
     model.exec_mode = if exact_t2 {
         rustymetal::ExecMode::Exact
     } else {
         rustymetal::ExecMode::Fast
     };
+    if exact_t2 || no_tune_profile {
+        rustymetal::reset_active_t1_thresholds();
+    }
     eprintln!(
         "loaded in {:.2?} ({} layers, {:?}{}{})",
         t0.elapsed(),

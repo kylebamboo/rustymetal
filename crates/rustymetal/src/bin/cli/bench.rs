@@ -43,6 +43,7 @@ options:
   --pp <N>                   Prefill prompt tokens (default: 512)
   --steps <N>                Decode steps (default: 64)
   --exact, --t2              Run timing phase in ExecMode::Exact (default: Fast; eval-v1 is ALWAYS Exact)
+  --no-tune-profile          Ignore tune_profile.json and force default static Tier T1 thresholds
   --cpu                      Run on pure-Rust CPU reference stream (implies --exact)
   --attn exact|flash         Attention kernel for timing phase (default: exact)
   --kv-quant none|q8|q4|tq4|tq-k8v4  KV cache quantisation for timing phase (default: none)
@@ -67,6 +68,7 @@ struct BenchArgs {
     steps: usize,
     exec_label: &'static str,
     exact: bool,
+    no_tune_profile: bool,
     cpu: bool,
     attn: AttnImpl,
     kv_quant: Option<KvQuant>,
@@ -87,7 +89,7 @@ impl Default for BenchArgs {
     fn default() -> Self {
         Self {
             model: None, ctx_len: 8192, pp_tokens: 512, steps: 64,
-            exec_label: "fast", exact: false, cpu: false, attn: AttnImpl::Exact,
+            exec_label: "fast", exact: false, no_tune_profile: false, cpu: false, attn: AttnImpl::Exact,
             kv_quant: None, kv_tq4_protect: true, kv_tq4_protect_explicit: false, kv_dtype: None,
             offload: OffloadOptions::default(), run_eval: false, share: false,
             dry_run: false, assume_yes: false, as_json: false, as_markdown: false,
@@ -124,6 +126,7 @@ fn parse_args(args: Vec<String>) -> BenchArgs {
         match flag.as_str() {
             "--exact" if inline.is_none() => { cfg.exact = true; cfg.exec_label = "exact"; }
             "--t2" if inline.is_none() => { cfg.exact = true; cfg.exec_label = "t2"; }
+            "--no-tune-profile" if inline.is_none() => cfg.no_tune_profile = true,
             "--cpu" if inline.is_none() => { cfg.cpu = true; cfg.exact = true; cfg.exec_label = "exact"; }
             "--eval" if inline.is_none() => cfg.run_eval = true,
             "--share" if inline.is_none() => cfg.share = true,
@@ -503,6 +506,9 @@ pub fn run_cli(args: Vec<String>) {
         load_model_and_meta(&model_path, device, &cfg.offload).unwrap_or_else(|e| fail_code(&e, 1));
     model.attn_impl = cfg.attn;
     model.exec_mode = if cfg.exact || cfg.cpu { ExecMode::Exact } else { ExecMode::Fast };
+    if cfg.exact || cfg.cpu || cfg.no_tune_profile {
+        rustymetal::reset_active_t1_thresholds();
+    }
 
     let kv_cfg = rustymetal::kvcache::resolve_kv_config_with_notice(
         &model,

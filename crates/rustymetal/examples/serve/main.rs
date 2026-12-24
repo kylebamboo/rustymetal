@@ -86,6 +86,8 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             cpu = true;
         } else if a == "--exact" || a == "--t2" {
             exact_t2 = true;
+        } else if a == "--no-tune-profile" {
+            cfg.no_tune_profile = true;
         } else if a == "--f32-residual" {
             f32_residual = true;
         } else if a == "--prefetch" {
@@ -368,6 +370,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         if let Some(ms) = prefill_time_budget_ms {
             loaded.router.prefill_time_budget_ms = Some(ms);
         }
+        rustymetal::reset_active_t1_thresholds();
         return serve_router_blocking(loaded.router, loaded.models);
     }
 
@@ -439,6 +442,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
             router_cfg.single_model_compat = true;
             router_cfg.default_model = Some(entries[0].alias.clone());
         }
+        rustymetal::reset_active_t1_thresholds();
         return serve_router_blocking(router_cfg, entries);
     }
 
@@ -475,6 +479,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
 
     let t0 = Instant::now();
     if rustymetal::encoder::is_encoder_path(path) {
+        rustymetal::reset_active_t1_thresholds();
         if wsp_patch.is_some() {
             eprintln!("error: {}", rustymetal::wsp::WSP_PATCH_UNSUPPORTED_MODEL_ERR);
             std::process::exit(2);
@@ -583,6 +588,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     } else {
         rustymetal::ExecMode::Fast
     };
+    if cpu || exact_t2 || cfg.no_tune_profile {
+        rustymetal::reset_active_t1_thresholds();
+    } else if let Some(arch) = rustymetal::preflight::autotune::detect_model_arch(path) {
+        let key = rustymetal::preflight::autotune::current_tune_profile_key(arch);
+        let (_, warn) = rustymetal::preflight::autotune::apply_serve_tune_profile(
+            rustymetal::preflight::autotune::default_tune_profile_path().as_deref(),
+            &key, model.exec_mode, cpu, cfg.no_tune_profile,
+        );
+        if let Some(msg) = warn { eprintln!("{msg}"); }
+    }
 
     let mut mmproj_weight_bytes: u64 = 0;
     let mut mmproj_modalities: usize = 0;

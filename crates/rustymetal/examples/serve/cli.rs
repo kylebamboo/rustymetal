@@ -103,6 +103,7 @@ adapter, attention & KV cache options:
                                    anonymous memory, nothing read from the file after loading): for a network or
                                    removable volume, where a vanishing mapped file raises SIGBUS
   --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
+  --no-tune-profile                Ignore tune_profile.json and force default static Tier T1 thresholds
   --cpu                            Run on pure-Rust CPU reference stream (implies --exact)
   -h, --help                       Print this help and exit
 

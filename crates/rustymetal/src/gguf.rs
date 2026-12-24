@@ -409,6 +409,45 @@ pub fn parse_header(file: &[u8]) -> Result<Header> {
     parse(file).map_err(Error::Format)
 }
 
+/// Parse only the GGUF header of `path` using plain [`std::fs::File`] reads (zero `mmap`,
+/// zero Metal device/context initialisation, bounded by `64 MiB`).
+pub(crate) fn parse_header_from_file(path: &Path) -> Result<Header> {
+    use std::io::Read as _;
+    const MAX_GGUF_HEADER_BYTES: usize = 64 << 20;
+    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+    let mut f = std::fs::File::open(path).map_err(io)?;
+    let meta = f.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err(Error::Format(format!("{}: expected a regular GGUF file", path.display())));
+    }
+    let total = usize::try_from(meta.len())
+        .map_err(|_| Error::Format(format!("{}: file length overflows usize", path.display())))?;
+    let cap = total.min(MAX_GGUF_HEADER_BYTES);
+    let mut want = (1usize << 20).min(cap).max(1);
+    let mut buf = Vec::new();
+    loop {
+        let need = want.saturating_sub(buf.len());
+        if need > 0 {
+            let before = buf.len();
+            (&mut f).take(need as u64).read_to_end(&mut buf).map_err(io)?;
+            if buf.len() == before && buf.len() < want {
+                // File shrunk or EOF reached early; let parser report exact truncation error.
+                return parse::parse_with(&buf, total)
+                    .map_err(|m| Error::Format(format!("{}: {m}", path.display())));
+            }
+        }
+        match parse::parse_with(&buf, total) {
+            Ok(h) => return Ok(h),
+            Err(m) if buf.len() >= cap => {
+                return Err(Error::Format(format!("{}: {m}", path.display())));
+            }
+            Err(_) => {
+                want = want.saturating_mul(4).min(cap);
+            }
+        }
+    }
+}
+
 fn header_usize(h: &Header, key: &str) -> Result<Option<usize>> {
     match h.metadata.iter().find(|(k, _)| k == key) {
         None => Ok(None),

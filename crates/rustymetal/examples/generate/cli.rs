@@ -81,6 +81,7 @@ adapter, attention & long-context KV options:
                                    anonymous memory, nothing read from the file after loading): for a network or
                                    removable volume, where a vanishing mapped file raises SIGBUS
   --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
+  --no-tune-profile                Ignore tune_profile.json and force default static Tier T1 thresholds
   --cpu                            Run on pure-Rust CPU reference stream (implies --exact)
   -h, --help                       Print this help and exit
 
@@ -163,7 +164,7 @@ pub fn parse_args(raw_args: Vec<String>) -> Result<Option<GenerateArgs>> {
             pos.push(a);
         } else if a == "--" {
             only_pos = true;
-        } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" || a == "--exact" || a == "--t2" || a == "--prefetch" || a == "--no-mmap" {
+        } else if a == "--cpu" || a == "--raw" || a == "--add-special" || a == "--f32-residual" || a == "--exact" || a == "--t2" || a == "--no-tune-profile" || a == "--prefetch" || a == "--no-mmap" {
             flags.push(a);
         } else if a == "--low-mem" {
             low_mem = true;

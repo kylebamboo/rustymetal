@@ -61,6 +61,7 @@ mod region;
 #[cfg(test)]
 mod region_tests;
 mod schedule;
+pub(crate) mod t1_thresholds;
 pub(crate) mod timeline;
 
 pub(crate) use attention::{
@@ -76,6 +77,10 @@ use params::{ATTN_DECODE_MAX_TQ, ATTN_PREFILL_MIN_TK};
 use plan::{ReadyRegion, RegionRun, RegionSpec};
 pub(crate) use plan::clear_plan_cache;
 pub use plan::{plan_cache_stats, plan_cache_thread_stats};
+pub use t1_thresholds::{
+    T1Thresholds, active_t1_thresholds, reset_active_t1_thresholds, set_active_t1_thresholds,
+    thresholds_for_mode,
+};
 use profile::{profile_flush, profile_on};
 pub(crate) use quant::{is_qmm_t_small, qmv_threads};
 use region::run_region;

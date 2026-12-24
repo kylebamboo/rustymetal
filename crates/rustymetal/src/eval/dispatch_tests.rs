@@ -84,6 +84,8 @@ fn attention_and_mla_decode_prefill_thresholds_disjoint_and_locked() {
 
 #[test]
 fn t1_gemm_and_act_thresholds_locked() {
+    let _lock = super::t1_thresholds::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    super::t1_thresholds::reset_active_t1_thresholds();
     assert_eq!(T1_GEMM_MIN_M, 8);
     assert_eq!(T1_GGUF_MIN_M, T1_GEMM_MIN_M);
     assert_eq!(T1_GEMM_MM64_MIN_M, 32);
