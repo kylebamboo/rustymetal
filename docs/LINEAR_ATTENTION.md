@@ -344,6 +344,9 @@ difference from the checkpoint (quantised files have no checkpoint to equal anyw
 conv keep their stored f32 (the safetensors path computes the norms in f32 too); matrices take the
 embedding's dtype.
 
+WSP probes and Rust column edits use the untiled float readout. The CoW GGUF checkpoint writer
+restores disk head order when writing a touched float `ssm_out` tensor. [WSP writeback contract](FP_CONTRACT_WSP.md#95-apfs-cow-float-patch-gguf-export-wspgguf_export)
+
 Results (Qwen3.5-0.8B, Hk = Hv = 16, converted with llama.cpp 1579b02's converter, which writes the
 stacked layout and the MTP block):
 - **BF16 file == the safetensors checkpoint, bit for bit, GPU and CPU**, once A is the same: llama.cpp's

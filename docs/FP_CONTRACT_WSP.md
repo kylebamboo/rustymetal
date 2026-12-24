@@ -115,13 +115,16 @@ Captures the exact Exact-tier pre-projection mixer wire `o_input` gathered along
 `token_positions` (`[T, W]` when `None`):
 
 - **`Mixer::Attention`:** `o_input: dt [Q, H * head_dim]` — post-`P @ V`, post-`output_gate`
-  `o ⊙ σ(gate)` when `a.output_gate == true`, and post-`o_proj` IA³ `scale_input` when attached (on
+  `o ⊙ σ(gate)` when `a.output_gate == true`, with any IA³ input scaling applied before `o_proj` (on
   Gemma 4 using per-layer `gl.head_dim`, unit-weight V-norm, and SWA/global mask).
 - **`Mixer::Linear` (Qwen3.5 Gated DeltaNet):** `o_input: dt [Q, Hv * Dv]` (`num_heads = Hv`,
-  `head_dim = Dv`) — exact post-gated-RMSNorm wire (`norm_w * rms_norm(y) * gate(z)` rounded to
-  activation dtype `dt`, then optionally `out_proj` IA³ `scale_input`) in Hugging Face value-head
-  order, matching `docs/FP_CONTRACT_LINEAR_ATTENTION.md` (including both `T = 1` and `T > 1` Q/K
-  normalization branches). Fails closed with `Error::Unsupported` (`"wsp: linear_attn.out_proj on
+  `head_dim = Dv`) in Hugging Face value-head order. The cacheless probe starts with zero
+  convolution and recurrence state and uses the `T = 1` or `T > 1` Q/K normalization branch of
+  the [Gated DeltaNet forward](FP_CONTRACT_LINEAR_ATTENTION.md). After the recurrence, cast `y` to
+  `dt` and apply unit-weight RMSNorm. Multiply by `norm_w` in `f32` when `norm_w` is `F32` and in
+  the RMSNorm output dtype otherwise. Widen the product to `f32`, multiply by SiLU of `f32(z)`
+  (sigmoid when `sigmoid_gate` is set), cast to `dt`, and apply any `out_proj` IA³ input scaling
+  before gathering rows. The probe returns `Error::Unsupported` (`"wsp: linear_attn.out_proj on
   tiled GGUF layout (layer {layer}) is unsupported; requires untiled HF column order"`) if
   `la.out_tiled.is_some()`.
 
@@ -204,7 +207,8 @@ combine, post-FFN norms, remaining layers, and `lm_head`). `Mixer::Linear` layer
     non-empty `image_spans`.
   - `Error::InvalidArgument`: empty `tokens`, `max_layers_per_pass == 0`, any `layer >= num_layers`,
     empty / unsorted / duplicate / `>= T` `query_positions` or `token_positions`, or any requested
-    attention layer exceeding `ATTN_PROBE_MAX_BYTES` (512 MiB).
+    attention tap exceeding `ATTN_PROBE_MAX_BYTES` (512 MiB). For `attention_o_inputs_at`, the
+    cap is checked per requested layer on `Q * width * sizeof(dt)`, using `Hv * Dv` for a linear layer.
 
 ## 6. Landed `wsp::guards` T0 Acceptance Guards (`80a7659db3e6`)
 
@@ -299,6 +303,10 @@ Locked by `crates/rustymetal/tests/wsp_session_and_probes/probes/` and `crates/r
 - 0-ULP `Fast`-loaded == `Exact`-loaded probes; 0-ULP `max_layers_per_pass = 1` == `L`; early-exit
   skip proof; LoRA & IA³ `scale_input` / `scale_input_gathered` equivalence; Gemma 4
   `pre_mlp_states_at` (`h_mlp` vs `u`) & `Gemma4MoeBranch::route_tokens`; fail-closed refusal matrix.
+- `tests/wsp_core/hybrid_gdn_readout.rs` covers the Gated DeltaNet tap, detach, rollback, replay,
+  and checkpoint export. `tests/wsp_core/hybrid_gdn_round1_fixes.rs` covers the JSON portable-export
+  and `verify-quant` refusals and checks the readout projection against the measured directional
+  change of the post-Gated DeltaNet residual.
 
 ## 8. `WeightEditSession`, `EditOp`s & T0 Locators
 
@@ -322,11 +330,17 @@ fire. It does not itself inspect dtypes or `Experts` variants.
   All-zero `bias: Some(0)` is permitted.
 
 `ModelFingerprint` stores process-local `NodeIds` (`Weak::ptr_eq` on the collected weight nodes),
-`num_layers`, `hidden_size`, and `is_gemma4`. The nodes are each layer's attention `o` `Linear::Dense`
-weight, dense `down` `Linear::Dense` weight, MoE `down` `Experts::Dense` weight and shared-expert
-`down` `Linear::Dense` weight when present, plus Gemma 4 `down_exps` `Experts::Dense` and
+`num_layers`, `hidden_size`, and `is_gemma4`. The nodes are each layer's `Linear::Dense` attention
+`o` or Gated DeltaNet `out` weight, dense `down` `Linear::Dense` weight, MoE `down` `Experts::Dense`
+weight and shared-expert `down` `Linear::Dense` weight when present, plus Gemma 4 `down_exps` `Experts::Dense` and
 `down_exps_scale` when present. `matches` requires all four fields. A mismatch is
 `Error::InvalidArgument` (`"WeightEditSession model fingerprint mismatch ..."`).
+
+`ColumnTarget::LinearAttnOut` resolves to `TargetKey::LinearAttnOut(layer)` on an untiled
+`Mixer::Linear` with a `Linear::Dense` output. The bias and float storage checks apply to this target.
+It uses `PullbackKind::AttnOut`, which is the identity pullback on Qwen3.5. The attention family
+in `detach_mapped_float_wsp_targets_for` includes the untiled linear readout. The head-specific
+locators and `ScaleAttentionHead` still require full attention.
 
 `check_exclusivity` (before any in-place write) requires a float dtype, row-major layout,
 `w.ref_count() == 1`, and `State::Ready` storage. It walks `base_arrays` plus Gemma 4 `zc_raw` on
@@ -615,6 +629,10 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   is a JSON bool, not a bit. Root siblings of the two arrays are `edit_count`,
   `unique_weights_edited`, `total_model_params`, `weights_edited_pct` (`Json::from_f64`),
   `per_layer_counts`, and `targets`.
+- **Linear readout identifiers:** JSON uses `target_kind: "linear_attn_out"`, safetensors
+  `<decoder-prefix>layers.<layer>.linear_attn.out_proj.weight`, and GGUF `blk.<layer>.ssm_out.weight`.
+  `canonical_ops_digest` encodes this column target as byte `3` for v2 column ops and the v3
+  `AddLowRank` op. Safetensors checkpoint replay exports the whole edited readout tensor.
 - **`total_model_params`** (`wsp::detach::count_model_params`): float tensors once per `Node` id,
   plus the logical `shape` product of each `Linear::Gguf` / `Quantized` and
   `Experts::Gguf` / `Quantized` / `Offloaded` weight. Packed GGUF and quant planes are skipped
@@ -765,14 +783,17 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   logits match the edited in-memory model **0-ULP** (`to_bits()`). A touched host-only
   `PleTable(id)` is refused by this exporter.
 - **Qwen3.5 `blk.{l}.ssm_out.weight` (`TargetKey::LinearAttnOut(l)`) Inverse Byte Re-Tiling:**
-  Validates upfront before staging that `general.architecture` is `"qwen35"` or `"qwen35moe"`, that
-  `{arch}.ssm.{group_count,time_step_rank,inner_size}` are all present non-negative integers matching
-  `(Hk, Hv, Hv * Dv)` with `Hv % Hk == 0`, that `la.out_tiled.is_none()`, and that both in-memory
-  and GGUF shapes equal `[D, Hv * Dv]` (refusing otherwise with `Error::Unsupported` and creating no
-  output file). When `Hk < Hv` (`R = Hv / Hk`), re-tiles raw row bytes (zero float decode/re-encode,
-  preserving `-0.0`, subnormals, and NaN payloads verbatim across `F32`/`F16`/`BF16`) placing
-  Hugging Face head `h` at disk head slot `dst_h = (h % R) * Hk + (h / R)` — the exact inverse of
-  `gguf/hybrid.rs::untile`. When `Hk == Hv`, writes raw row bytes verbatim.
+  Before staging, requires an untiled `Mixer::Linear` with positive `D`, `Hk`, `Hv`, and `Dv`,
+  `Hv % Hk == 0`, and `Hv * Dv` fitting in `usize`. The in-memory and GGUF tensors must both
+  have logical shape `[D, Hv * Dv]` and matching float dtype. `general.architecture` must be
+  `"qwen35"` or `"qwen35moe"`. The corresponding `{arch}.ssm.{group_count,time_step_rank,inner_size}`
+  values must be non-negative integers matching `(Hk, Hv, Hv * Dv)`, even for `Hk == Hv`. Layout,
+  dtype, and metadata refusals return `Error::Unsupported`. A missing GGUF tensor returns
+  `Error::Format`. When `Hk < Hv`, let `R = Hv / Hk`. For each row, move the `Dv` contiguous
+  elements of HF head `h` to disk slot `(h % R) * Hk + (h / R)`, the inverse of
+  `gguf/hybrid.rs::untile`. For `(Hk, Hv) = (2, 6)`, the disk slots contain HF heads
+  `[0, 3, 1, 4, 2, 5]`. The byte copy preserves `-0.0`, subnormals, and NaN payloads across
+  `F32`/`F16`/`BF16`. Equal head counts use the verbatim row bytes.
 
 ## 10. General Chain-Rule Invariants (All WSP-Enabled Architectures)
 
@@ -833,6 +854,8 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `-0.0` and subnormals **0-ULP** without decimal rounding or JSON integer precision loss.
 - `ops[]` retains exact `f32::to_bits()` (`u32`) for the original edit types and accepts the v3
   low-rank and PLE operation fields described in §12.3. The session schema remains v1.
+- For a linear readout committed basis key, `target_kind` is `"linear_attn_out"` and `expert`
+  must be null or absent.
 - **Load validation (zero re-MGS):**
   - Verifies `is_file()` + bounded `take(256 MiB + 1)`, `schema_version == 1`, exact `W0Identity`
     match (zero math on mismatch), finite `collinearity_floor` in `(0.0, 1.0]`, and `committed_keys`
@@ -1022,6 +1045,13 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
 
 ### 12.5 Post-Edit Quantisation Verification: Float GGUF References & Activation-Weighted Pooled SNR (`wsp::verify_quant`)
 
+- **Linear readout refusal:** Before building column work items, `verify-quant` returns
+  `Error::Unsupported` for any target with `target_kind == "linear_attn_out"`, a
+  `gguf_tensor_name` containing `.ssm_out`, or a `safetensors_tensor_name` ending in
+  `.linear_attn.out_proj.weight`. This applies with or without `--imatrix` and with float or
+  quantised GGUF tensors. Report column indices for this readout use HF order, while GGUF and
+  [its imatrix](FP_CONTRACT_IMATRIX.md#4-gguf-tensor-naming--qwen35-value-head-tiling) use disk order
+  with tiling when `Hk < Hv`.
 - **Float GGUF reference columns (`read_float_gguf_column_streaming`):** `--base-float-gguf` and
   `--edited-float-gguf` accept only float GGUF reference tensors (`GgmlType::{F32, F16, BF16}`,
   verified via `info.ty.dtype().is_some()`), refusing quantised reference tensors fail-closed with
@@ -1189,6 +1219,10 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   aliasing the base or edit input and against being inside an HF base directory.
   For session JSON it parses the saved ops and `collinearity_floor`; session identity
   validation belongs to session load and overlay replay.
+- JSON `LinearAttnOut` ops resolve to `EditModule::SsmOut`. With a GGUF base, these ops return
+  `Error::Unsupported` before layer filtering or gain scaling for every portable output format.
+  Precomputed `edit.safetensors` inputs take the factor export path, where the JSON-op guard
+  does not run and the writer does not re-tile `ssm_out` factors.
 - Full-coverage positive non-unit `ScaleColumns` or `ScaleAttentionHead` is refused
   for Gemma 4 post-normed targets and Inkling 2 block-boundary attention output.
   The Inkling 2 check requires a valid residual block size. Head scaling resolves

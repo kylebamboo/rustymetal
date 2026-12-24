@@ -41,6 +41,7 @@ Details in [CHANGELOG.md](../CHANGELOG.md); numbers in [PERFORMANCE_MATRIX.md](P
 
 ## Shipped since 0.4.0 (on `main`)
 
+- **Qwen3.5 WSP readout:** Exact Gated DeltaNet probes and Rust column edits support untiled float `out_proj` weights. Ordered JSON edits replay to safetensors or eligible float GGUF targets, with disk-order writeback for `ssm_out`. [WSP CLI](CLI_WSP.md#qwen35-linear-attention-readout)
 - **WSP cumulative guards:** `wsp edit` checks step and stock-model baselines. Multi-group `--kv-axioms` holds stock baselines fixed and refreshes the step baseline after each commit when another group remains. [WSP contract](FP_CONTRACT_WSP.md#61-step-and-stock-w0-guards-in-wsp-edit)
 - **Serving tuning:** Single-model Fast decoder serving can load bounded dispatch thresholds. Header-only byte inventory and a static serving-size solver are available in `preflight::autotune`. [Serving tuning](SERVE_TUNING.md#tier-t1-tune-profile)
 - **Fast QKV preparation:** Eligible Gemma 4 and generic Q/K-normalized attention use one GPU kernel for normalization, RoPE, and head-major output preparation. [Attention contract](fp-contract/attention.md#fast-qkv-rmsnorm-rope-and-transpose)

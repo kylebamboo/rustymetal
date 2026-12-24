@@ -379,6 +379,11 @@ The [step and stock W0 guard contract](FP_CONTRACT_WSP.md#61-step-and-stock-w0-g
 covers dual T0 checks in `wsp edit`, including resumed sessions, in-memory overlays, and
 per-group step refreshes against fixed stock baselines in `--kv-axioms`.
 
+The [Exact mixer readout probe](FP_CONTRACT_WSP.md#23-llamamodelattention_o_inputs_at) captures
+the Qwen3.5 Gated DeltaNet `out_proj` input in Hugging Face value-head order. The
+[CoW GGUF export contract](FP_CONTRACT_WSP.md#95-apfs-cow-float-patch-gguf-export-wspgguf_export)
+specifies metadata validation and byte re-tiling for `ssm_out` checkpoint writeback.
+
 See [WSP edit and rollback failure behavior](FP_CONTRACT_WSP.md#84-editop-rounding-special-value-rules--rollback-wspops-wspsession-wspmutate)
 for dirty weight provenance and C ABI KV-cache invalidation.
 
