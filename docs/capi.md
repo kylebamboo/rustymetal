@@ -231,10 +231,13 @@ layer, expert, scale)` multiplies one Gemma 4 `router.per_expert_scale[expert]` 
 (`scale == 1.0f` is a raw-bit no-op, uniform scaling across experts is refused), records pre-op raw
 `u32` bits in any open snapshot frame and bumps the KV-cache epoch (0 forward budget consumed).
 To persist a session, call `rx_wsp_session_save_state(session, path)` with zero open snapshots.
-To restore it, call `rx_wsp_session_load_state(model, max_forwards, path, &session)` with a
-freshly loaded model matching the saved `W0Identity` and `max_forwards >= 1`. Load restores the
-ordered edits and saved basis vectors and starts a new forward budget. The Python methods are
-`session.save_state(path)` and `rx.WeightEditSession.load_state(model, path, max_forwards=25)`.
+To restore it, call `rx_wsp_session_load_state(model, max_forwards, path, &session)` with an
+unedited model matching the saved `W0Identity`, no active session, and `max_forwards >= 1`.
+A full rollback to the unedited baseline followed by session close allows replay on the same
+model handle. If edits remain applied after close, replay returns `RX_ERR_INVALID_ARGUMENT`.
+Load restores the ordered edits and saved basis vectors and starts a new forward budget.
+The Python methods are `session.save_state(path)` and
+`rx.WeightEditSession.load_state(model, path, max_forwards=25)`.
 
 Python: `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwards_remaining`,
 `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`,
