@@ -2,6 +2,10 @@
 
 Complete flag tables, examples, and Rust API snippets for every `rustymetal` subcommand (extracted from [../README.md](../README.md)).
 
+`rustymetal --help` groups commands under Run & Serve, Models & Setup, Fine-Tune &
+Steering, Quantize & Prune, and Bench & Diagnostics. `generate --help` and `serve --help`
+group everyday options, chat/sampling/multimodal options, and advanced options.
+
 ---
 
 ## 1. Inference & long-context parameters
@@ -44,7 +48,7 @@ A bare `-` is positional even before `--`. Valued long flags accept
 | `-mm` / `--mmproj`, `--allow-mmproj-mismatch`, `--image` | none | mmproj `.gguf` (repeatable); flag; image file (repeatable) | `mmproj::classify_and_validate`, then `vision::attach` or `audio::attach` for the matching modality | Image input ([VISION.md](VISION.md)): Qwen4 + `qwen3vl_merger`, Gemma 4 + `gemma4v`, Mistral Small 4 (`mistral4`) + `pixtral`, Muse Glimmer 1.5 + `muse-glimmer-1.5`. `--image` without a vision projector is `"--image needs a vision --mmproj"` or `"--image needs --mmproj"`. JPEG / PNG / GIF / BMP / WebP (lossy + lossless, alpha dropped; animated WebP, TGA, PSD, HDR, PIC, PNM refused). Each image goes before the prompt text. `--allow-mmproj-mismatch` overrides only a non-structural task/name-tag mismatch. |
 | `--audio FILE` | none | 16 kHz WAV file (repeatable, up to four clips) | `audio::attach`, then WAV preparation and media-token expansion | Requires a compatible `qwen2.5o` audio `--mmproj`. Images precede audio clips, then prompt text. See [audio formats and limits](SERVE_REFERENCE.md#multimodal-embeddings). |
 | `--raw` | Off | Flag | Skip chat template | Raw completion, pre-formatted transcripts, FIM code completion, or non-instruct base models. |
-| `--add-special` | Off | Flag *(requires `--raw`)* | `tok.encode(prompt, true)` | Prepends configured BOS in `--raw` mode (refused without `--raw` to prevent double-BOS). |
+| `--add-special` | Off | Flag *(requires `--raw`)* | `tok.encode(prompt, true)` | Prepends configured BOS in `--raw` mode. Without `--raw`, argument parsing exits with status `2` before model loading. |
 | `--wsp-patch PATH` | None | WSP `edits.json` v2/v3, `session.json` v1 or `edit.safetensors` | `wsp::apply_wsp_patch_file_with_routed_experts` | Applies an in-memory overlay to a supported safetensors model at load, before adapter attachment or merge. |
 | `--allow-routed-experts` | Off | switch | WSP replay policy | Allows supported routed-expert operations in JSON replay. Requires `--wsp-patch`. See [WSP replay](CLI_WSP.md#routed-expert-edits-and-replay). |
 | `--adapter`, `--lora` | `None` | Path to adapter dir | `LoraAdapter::load_into` | Hot-attaches a `rustymetal`, PEFT, or Unsloth LoRA/DoRA/IA³ adapter for training checks or temporary use. |
@@ -56,9 +60,9 @@ A bare `-` is positional even before `--`. Valued long flags accept
 | `--no-mmap` | Off (mapped) | Flag *(GGUF)* | `rustymetal::set_map_weight_files(false)` | Reads weight files into memory and copies or repacks every tensor instead of using Q4_K tensors in place from a mapping: nothing reads the file after loading, so a network or removable volume that disappears cannot raise `SIGBUS` mid-run. Costs the weights in anonymous memory and about twice the file at load. The Qwen4 `per_layer_token_embd.weight` table is slice-read too, only its own `table_bytes`, never the whole shard ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)). Also on `serve`, `eval-ppl`. |
 | `--kv-dtype` | `default` | `default`, `bf16`, `f16`, `f32` | `KvCacheConfig.store_dtype` | `default` uses `bf16` KV on `f32` GGUFs (50% less KV RAM, faster decode) and activation dtype on safetensors; `f32` for strict `f32` KV. |
 | `--kv-quant` | `none` | `none`, `q8` *(exp. `q4`)*, `tq4`, `tq-k8v4` | `KvCacheConfig.quant` (`KvQuant`) | Group-64 affine KV quantisation (`q8`/`q4`) or Block-H64 Stage-1 TurboQuant (`tq4`/`tq-k8v4`; [FP_CONTRACT_TQ4.md](FP_CONTRACT_TQ4.md) §7). Pair `q8`/`tq4`/`tq-k8v4` with `--attn flash` at `16k–128k` (`< 0.01` KLD for `q8`). Refused (with `--kv-window`) on Qwen4 (QSA), chunked-iRoPE Llama 4, Inkling 2, Gemma 4 and Muse-Glimmer with per-layer SWA. Unknown value: `KV storage "{s}": expected none, q8, q4, tq4 or tq-k8v4`. On `DeepSeek2`/`GLM-5` MLA models `tq4`/`tq-k8v4` is auto-bypassed (keeps `store_dt`, `stderr` notice); draft/MTP caches stay unquantised (`for_draft()`). |
-| `--[no-]kv-tq4-protect-boundaries` | on (`tq4`/`tq-k8v4`) | Flag | `KvCacheConfig.tq4_protect_boundaries` | Under `tq4`/`tq-k8v4`, keep layer 0 and layer `num_layers - 1` in `Q8` (`layer_quant`); every other layer uses the TQ4 mode. Explicitly passed without `--kv-quant tq4` or `tq-k8v4`: `--kv-tq4-protect-boundaries requires --kv-quant tq4 or tq-k8v4` (exit 2). Also on `serve` (models-config key `kv_tq4_protect_boundaries`), `bench`, `bench-decode`/`bench-long`. |
+| `--[no-]kv-tq4-protect-boundaries` | on (`tq4`/`tq-k8v4`) | Flag | `KvCacheConfig.tq4_protect_boundaries` | Under `tq4`/`tq-k8v4`, keep the first and last attention slots in `Q8`. Other attention slots use the configured TQ4 mode. [Boundary rules](FP_CONTRACT_TQ4.md#7-slice-3-cli--serve-wiring-mla-auto-bypass--draftmtp-isolation) Explicitly passed without `--kv-quant tq4` or `tq-k8v4`: `--kv-tq4-protect-boundaries requires --kv-quant tq4 or tq-k8v4` (exit 2). Also on `serve` (models-config key `kv_tq4_protect_boundaries`), `bench`, `bench-decode`/`bench-long`. |
 | `--kv-window` | `None` (full) | `usize >= 1` | `KvCacheConfig.window` | Sliding-window ring KV (`O(window)` RAM); pair `2048–8192` with `--kv-sinks 4` (refused on the same architectures as `--kv-quant`). On a model with its own uniform `sliding_window` W (Mistral / Mixtral v0.1, Phi-3, `llama` / `phi3` GGUF `attention.sliding_window`; Qwen GGUFs ignore that key; [inference.md](inference.md#troubleshooting)) only `N <= W` without sinks is accepted, and `--kv-quant` needs such a window. |
-| `--kv-sinks` | `0` | `usize >= 0` *(needs `--kv-window`)* | `KvCacheConfig.sinks` | Anchors first `S` prompt tokens before the ring (`--kv-sinks 4` prevents perplexity collapse after wrap-around). |
+| `--kv-sinks` | `0` | `usize >= 0` | `KvCacheConfig.sinks` | Anchors the first `S` prompt tokens before the ring. Positive `S` without `--kv-window` exits with status `2`. A value of `0` needs no window. |
 | `--prefill-chunk` | `None` (`512` windowed) | `usize >= 1` | `KvCacheConfig.prefill_chunk` | Splits long prompts into `N`-token chunks (atomic rollback on error); use `1024–2048` on `8k–128k` (`512` under tight RAM). |
 | `--mtp-min-accept P` | `0.12` | `P` in `[0, 1]` | `MtpHeadRef::generate_with_sampler_min_accept_in` | Rolling acceptance threshold for adaptive depth on DeepSeek2/GLM-5 `generate --mtp`. See the [serving reference](SERVE_REFERENCE.md#speculative-decoding) for the serving policy. |
 | `--mtp[=K]`, `--mtp K` / `--no-mtp` | Off | `K` in `0..=3` (bare `--mtp` = `3`) | `MtpHeadRef::generate_with_sampler_in` | NextN/MTP lossless speculative decoding with the checkpoint's own head: Qwen4 `blk.40`, DeepSeek-V3 / R1 / Kimi K2 (`deepseek2`), GLM-4.7 (`glm4_moe_lite`), GLM-5 (`glm_moe_dsa`, `glm5next` / `glm5-next`, `glm_loop`). `K > 0` is refused with `--adapter`, `--fuse-adapter` or `--draft-model`; the DeepSeek2 / GLM / GLM-5 MTP blocks are loaded only when it runs. Adaptive depth and fallbacks: [inference.md](inference.md#multi-token-prediction-mtp-speculative-decoding). |
@@ -121,6 +125,9 @@ let sampling = SamplingParams { temperature: 0.7, top_k: 40, top_p: 0.9 };
 let out = model.generate_sampled_in(&mut cache, &prompt_ids, 256, &eos_ids, &sampling, Key::new(42), |_| {})?;
 ```
 
+gpt-oss rejects `--kv-window` and any `--kv-quant` other than `none` at cache
+construction. Its attention uses the checkpoint's sink and window layout.
+
 ### 1.2 `rustymetal long-context` harness & 1.3 `rustymetal serve` HTTP daemon
 
 - **`rustymetal long-context`** (`examples/long_context.rs`) stress-tests and profiles `32k–128k+` contexts (`bench`, `needle`, `exact`, `profile`; `--window N`, `--sinks S`, `--chunk N`, `--quant q8|q4`, `--attn exact|flash`, `--yarn F`, `--yarn-orig N`, `--depth F`, `--no-cpu`):
@@ -168,6 +175,8 @@ let out = model.generate_sampled_in(&mut cache, &prompt_ids, 256, &eos_ids, &sam
 *(Refused fail-closed: `"PREFIX_TUNING"` — virtual past-KV prefixes conflict with recurrent `GatedDeltaNet` states, Qwen4 QSA/PLE caches, and looped Inkling 2 KV slots; use LoRA, DoRA, or IA³.)*
 
 ### 2.2 `rustymetal lora-train` & `rustymetal dpo-train` CLI flags
+
+Both trainers exit with status `2` for an unknown option beginning with `-`.
 
 ```sh
 rustymetal lora-train [FLAGS] --out <adapter-dir> <model-dir-or.gguf>
@@ -606,7 +615,7 @@ printed. Use `--share --dry-run` to inspect the payload locally.
 Managed background `rustymetal serve` lifecycle with `0700` state directory (`$XDG_STATE_HOME/rustymetal`, fallback `$HOME/.local/state/rustymetal`), `0600` state/log files (`serve.pid`, `serve.json`, `serve.log`), env-only `RUSTYMETAL_API_KEY` delivery, loopback-by-default bind policy, and Darwin PID-reuse verification (`start_abstime` + `proc_name == "rustymetal"`).
 
 ```sh
-rustymetal daemon start [<model>] [--host <HOST>] [--port <PORT>] [--alias <NAME>] [--ctx-size <N>] [--slots <N|auto>] [--api-key <KEY>] [--allow-unauthenticated-bind] [--models-dir <DIR>] [--dry-run] [--json] [-- <serve-args...>]
+rustymetal daemon start [<model>] [--host <HOST>] [-p|--port <PORT>] [--alias <NAME>] [--ctx-size <N>] [--slots <N|auto>] [--api-key <KEY>] [--allow-unauthenticated-bind] [--models-dir <DIR>] [--dry-run] [--json] [-- <serve-args...>]
 rustymetal daemon stop [--timeout-ms <MS>] [--json]
 rustymetal daemon status [--json]
 rustymetal daemon restart [<model>] [start-options...]
@@ -630,7 +639,7 @@ Connect coding agents to a local `rustymetal serve` instance with reversible, ha
 
 ```sh
 rustymetal launch list [--json]
-rustymetal launch <claude|aider|opencode|cline|open-webui|editor> [--host <HOST>] [--port <PORT>] [--model <ALIAS>] [--api-key <KEY>] [--config-dir <DIR>] [--dry-run] [--json] [-- <tool-args...>]
+rustymetal launch <claude|aider|opencode|cline|open-webui|editor> [--host <HOST>] [-p|--port <PORT>] [--model <ALIAS>] [--api-key <KEY>] [--config-dir <DIR>] [--dry-run] [--json] [-- <tool-args...>]
 rustymetal disconnect [<tool> | --all] [--force] [--json]
 ```
 

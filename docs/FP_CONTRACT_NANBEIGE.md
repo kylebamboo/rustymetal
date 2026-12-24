@@ -21,6 +21,10 @@ The loop (`modeling_nanbeige.py`, `NanbeigeModel.forward`; the reference's `buil
 - After every loop but the last the residual passes through the final RMSNorm (`output_norm`) again, unless
   `{arch}.skip_loop_final_norm` is true. After the last loop the final norm runs once, as for any model, before
   the LM head (the Hugging Face code applies it after each loop, including the last; same result).
+  Uncached forward applies the same inter-pass norm for attention blocks.
+  [Uncached loop](../crates/rustymetal/src/checkpoint.rs)
+- With TQ4 boundary protection, Q8 covers the first and last logical KV slots, including
+  the final pass. [TurboQuant persistence and boundary rules](FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts)
 - Both keys are read as the reference reads them (a non-bool `skip_loop_final_norm` or `num_loops` 0 is
   refused); a looped file that omits them is a single pass.
 

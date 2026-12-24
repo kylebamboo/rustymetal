@@ -36,7 +36,9 @@ Block-H64 Stage-1 TurboQuant (`KvQuant::Tq4`, `KvQuant::TqK8V4`) is not this aff
 The affine flash encoder in `flash.rs` `encode_with` still returns
 `Error::Unsupported("flash attention over TQ4 KV cache is not wired in Slice 1")`. The working full-cache
 flash schedule is `T2FlashPrefillDecoded` in [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §5 (its own T2
-definition, not 0-ULP equal to `T2Exact`). `--kv-quant` accepts `tq4` and `tq-k8v4` (Slice 3, [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §7): boundary layers 0 and `num_layers - 1` use `Q8` when `--kv-tq4-protect-boundaries` is on (default), draft/MTP caches strip TQ4 (`for_draft()`), and `DeepSeek2` / `GLM-5` MLA caches auto-bypass TQ4 with a `stderr` notice (`resolve_kv_config`).
+definition, not 0-ULP equal to `T2Exact`). `--kv-quant` accepts `tq4` and `tq-k8v4` (Slice 3, [FP_CONTRACT_TQ4.md](../FP_CONTRACT_TQ4.md) §7): the first and last attention slots use `Q8` when `--kv-tq4-protect-boundaries` is on (default), draft/MTP caches strip TQ4 (`for_draft()`), and `DeepSeek2` / `GLM-5` MLA caches auto-bypass TQ4 with a `stderr` notice (`resolve_kv_config`).
+See [legacy v2 boundary layouts](../FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts) for
+the validation and replay rules for older protected states.
 
 **Positions and RoPE.** A key is rotated once, at write, with its own absolute position, and is never
 re-rotated: a key keeps its original RoPE position however far the window has moved. This is the classic

@@ -67,6 +67,13 @@ its scale; the multi-model router sets it the same way per model). Any differenc
 restore (400, naming the differing fields). Files written before the steering digest was added
 no longer match (cache misses).
 
+For protected TQ4 v2 files, restore can recognise older boundary layouts for looped
+Nanbeige, Nemotron-H, and LFM2 when the old and current protected slot pairs differ.
+A populated cache must contain both K and V at each required attention slot. When
+only the legacy layout validates, restore releases the legacy buffers and, after
+file validation, replays the saved tokens into a fresh cache in bounded chunks.
+[Legacy v2 boundary layouts](FP_CONTRACT_TQ4.md#legacy-v2-boundary-layouts)
+
 When a loaded GLM-5 main or MTP DSA indexer uses `kpool == 1`, the fingerprint includes
 `;glm5_idx_k=rot_v1`. Slot saves with an older fingerprint are refused, and disk entries with
 that fingerprint miss the lookup. With a matching fingerprint, hydration still checks legacy

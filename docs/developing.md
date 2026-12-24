@@ -79,6 +79,10 @@ and reference math only through `ops`.
   exits for missing test fixtures, and hard-coded home-directory paths in Rust source.
 - **Explicit graph and devices:** `eval()` is explicit and devices are explicit, with no hidden
   default-device state.
+- **CLI hygiene.** The `cli_hygiene` policy scans selected CLI parsers for flags
+  missing from help, checks serve CLI mappings against router JSON, and caps
+  duplicated offload/WSP parsing while guarding against new parallel knobs.
+  [Policy test](../crates/policy/tests/cli_hygiene/main.rs)
 - **Architecture dependencies** are checked by `cargo test -p policy`. Run `make arch-graph`
   to regenerate the [architecture graph](ARCHITECTURE_GRAPH.md) and `make arch-graph-check`
   to verify its freshness and reject stale ratchet entries. Imports from lower layers into
@@ -109,12 +113,23 @@ make mutants        # print the quantised matmul merge-step kill matrix (docs/MU
 make all            # + whole workspace in the test profile (`make test-debug-full`), fpcheck --full,
                     # 2^32 sweeps, AddressSanitizer, leaks: run after macOS/Xcode updates
 cargo run --release -p rustymetal-kernels --bin fpcheck -- --full   # FP contract check on this machine
-cargo run --release -p rustymetal-kernels --bin spillcheck          # Audit T1 decode kernel register spills
+cargo run --release -p rustymetal-kernels --bin spillcheck          # Audit T1 decode and D=72 flash prefill register spills
 cargo run --release -p rustymetal-kernels --bin spillcheck -- --include-gemm  # Include tiled GEMM
 cargo test --release -- --ignored                        # real-model tests (set the env vars they name)
 ```
 
 `spillcheck` exits 1 if reflection reports either register spill flag on any audited kernel.
+
+## Architecture capabilities
+
+`LlamaModel::arch_id()` identifies the loaded decoder. `arch_caps()` starts from
+`ArchId::base_caps()` and refines the KV, FFN, depth, speculation, and surgery axes
+using the loaded model's configuration. For example, Gemma 4 with PLE or KV sharing
+requires a single serving slot, and Qwen4 with flash attention falls back to per-slot
+decode. Kimi-Linear shares `ArchId::Glm5` with the GLM-5 decoder.
+
+[Capability types](../crates/rustymetal/src/nn/arch.rs) ·
+[Instance dispatch](../crates/rustymetal/src/nn/arch_dispatch.rs)
 Its decode list has 728 entries, or 726 without simdgroup BF16 support. The list includes
 36 dense Q4_0 and 12 MoE Q4_0 pipelines.
 

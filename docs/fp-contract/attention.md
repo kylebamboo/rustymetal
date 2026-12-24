@@ -143,11 +143,53 @@ See [the validator and encoder](../../crates/rustymetal/src/eval/fast_qkv_rope.r
   eligible inputs. The generic attention path also requires Q and K norms, no output gate,
   and no query temperature. Gemma 4 disables this fusion for pre-MLP probes. Its shared-KV
   layers fuse Q only, and its non-shared layers fuse Q/K plus unit V RMSNorm.
+  The uncached generic decoder also uses eligible Fast QKV preparation and residual
+  fusions. Its attention still calls `AttnImpl::Exact`. Generic activation checkpoint
+  replay disables those Fast fusions.
+  [Uncached decoder and replay](../../crates/rustymetal/src/checkpoint.rs) ·
   [Generic model](../../crates/rustymetal/src/nn/model.rs) · [Gemma 4](../../crates/rustymetal/src/gemma4.rs)
 - The finite-value parity tests use `abs(got - ref) <= tol + tol * abs(ref)` with `tol`
   equal to `1e-4` for F32, `3e-3` for F16, and `1.5e-2` for BF16. They also check same-schedule
   bit repeats, strided views, FTZ squares, and special-value isolation.
   [QKV fusion tests](../../crates/rustymetal/tests/fast_qkv_rmsnorm_rope.rs)
+
+## Fast flash prefill at D = 72
+
+Symmetric Fast flash prefill supports head dimensions `64, 72, 128, 256, 512` on eligible
+GPU inputs with `Tq >= 16` and `simdgroup_f16_f32`. The D = 72 specialization uses
+`t1_attn_flash_prefill_d72_{f32,f16,bf16,f32_kvf16,f32_kvbf16}`. Each threadgroup uses
+128 threads, 32 query rows, and 16 key/value rows. Q and the shared K/V tile have an
+80-half row stride and occupy 7,680 bytes together. Each head row spans nine 8-wide
+matrix fragments. The kernel reuses the K/V tile for F32 epilogue scratch after all
+simdgroups finish reading V. The T1 split-K decode path supports dimensions
+`64, 128, 256, 512`.
+
+The T1 schedule stages Q, K, and V in `half`. It visits 16-key tiles in ascending
+key order and accumulates each tile's Q·K scores in F32 across the nine head
+fragments in order. It scales visible scores by `scale * log2(e)` and runs F32
+online softmax with `fast::exp2`. When the running maximum changes, the kernel
+rescales the normalizer and the output accumulator to the new maximum. Masked
+entries contribute zero probability. Each probability contributes to the F32
+normalizer before rounding to `half` for the P·V MMA, whose output accumulator
+stays in F32. The epilogue reduces the row normalizer across four lanes, divides
+the output accumulator by it when positive, and stores in the query dtype. A
+fully masked row in the T1 kernel stores the F32 qNaN sentinel `0x7fc00000`
+converted to the query dtype. With a bidirectional window and zero key rows,
+dispatch uses Exact attention, which writes positive zero.
+
+The finite-value regressions against Exact attention use
+`abs(got - ref) <= tol + tol * abs(ref)`, with `tol` equal to `3e-3`, `4e-3`,
+and `2e-2` for the tested F32, F16, and BF16 KV cases, respectively. The
+padded-KV bidirectional-window test checks `3e-3` maximum absolute error on
+visible rows and NaN on fully masked rows. That test also checks 0-ULP repeats
+of the same T1 dispatch. The short-query tests check bit identity with the
+selected T2 fallback (Flash for unmasked or causal, Exact for bidirectional
+windows). The empty bidirectional-key test checks bit identity with Exact and
+pins positive-zero bits.
+
+[GPU dispatch](../../crates/rustymetal/src/eval/fast_attn.rs) ·
+[Metal kernel](../../crates/kernels/src/msl/fast/flash_attn_t1.metal) ·
+[Regression tests](../../crates/rustymetal/tests/attention_fast/flash_d72.rs)
 
 ## Fast flash decode split count
 
