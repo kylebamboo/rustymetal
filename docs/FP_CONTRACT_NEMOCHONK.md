@@ -110,13 +110,20 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
    - **T2 `Prim::GatedDeltaProduct` (`crates/kernels/src/msl/gdp.metal`, `Domain::LinearAttn`,
      CPU twin `reference::linear_attention::gated_delta_product`):** Runs all `R` Householder steps
      per token in registers (`s_t` multiplied by `alpha_0` on `r == 0` only, then `R` rank-1 updates
-     with `(k_hat[t, r], v[t, r], beta[t, r])`, and **one** query readout `dot_chain(q_hat[t], s_t)`
-     per token), bit-identical (`0-ULP`) to GPU, CPU, and Slice 1 flattened `GatedDeltaRule`.
+     with `(k_hat[t, r], v[t, r], beta[t, r])` using stride-32 per-lane FMA chains `i = lane + 32*e`
+     and butterfly xor `16, 8, 4, 2, 1` reduction `rx_butterfly_sum` / `lane_sum`, followed by
+     **one** query readout in the same stride-32 FMA + xor `16, 8, 4, 2, 1` order per token),
+     bit-identical (`0-ULP`) across GPU, CPU, `crates/reference`, and Slice 1 flattened
+     `GatedDeltaRule`.
    - **T1 `Prim::FastGatedDeltaProduct` (`crates/kernels/src/msl/fast/gdp_t1.metal`,
      `Domain::FastGdp`, `t1_gdp_` prefix, `0` SRAM, `0` register spills):** Vectorized `float4`
-     state registers (`NE4 = 1` for `Dk <= 128`, `1` col/SG for `T <= 4` and `CPS = 2` for `T > 4`;
-     scalar fallback for `Dk % 4 != 0`) using `simd_sum` + hardware FMA within each `r` step and
-     one `q` readout per token. Strictly T1 (`ExecMode::Fast` on GPU only).
+     state registers (`NE4 = 1` for `Dk <= 128`, `1` col/SG for `T <= 4` and `CPS = 2` for `T > 4`,
+     gated on `Dk % 4 == 0` and 16-byte offset alignment on `q`, `k`, `s_in`; scalar `t1_gdp_f32_e*`
+     fallback otherwise) using `simd_sum` + hardware FMA within each `r` step and one `q` readout
+     per token. Strictly T1 (`ExecMode::Fast` on GPU only).
+   - **Autodiff / VJP:** `Prim::GatedDeltaProduct`, `Prim::FastGatedDeltaProduct`, and
+     `Prim::FastGatherGgufClampedRelu2` are inference-only; `grad.rs` refuses backward fail-closed
+     with `Error::Unsupported`.
    - `s_next` is detached (`s1.try_copy()?`) when snapshotted so `[state | y]` is never pinned.
    - Speculative prefix slicing slices axis 1 `0..m` (`m = 1..T-1`) in `gdp_with_steps`.
 6. **Pad-token bitwise invariance:**
@@ -126,7 +133,9 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
      - Both T2 `gdp.metal`, CPU `gated_delta_product`, and T1 `gdp_t1.metal` check `pad_mask`
        natively inside the token loop: padded tokens skip reading `q/k/v/alpha/beta` completely
        (so non-finite padded `k/v` cannot leak `NaN`), leave recurrent state `S` bit-identical
-       (preserving `-0.0`), and write `+0.0` to `y`.
+       (all-pad `(b, h)` rows raw-copy `u32` bits of `s_in` verbatim, preserving NaN payloads,
+       `-0.0`, and subnormals; active rows canonicalize NaN and flush subnormals on store), and
+       write `+0.0` to `y`.
      - Pad rows emit `+0.0` for mixer output.
 7. **Post-recurrence gated group norm:**
    - Gate BEFORE norm: `g_y = mul(y, silu_f32(gate))` reshaped `[B, T, H, Dv]` (`num_groups == H`).
@@ -145,14 +154,17 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
     exact), `r = maximum(t, +0.0)` (`relu`, canonical NaN on NaN), `out = mul(r, r)`, rounded to
     activation dtype.
   - Boundary values: `+inf -> 256.0`, `-inf -> +0.0`, `-0.0 -> +0.0`, `NaN -> canonical 0x7fc00000`.
-  - T1 fused 2-matrix GGUF `ClampedReLU2(c)` (`Prim::FastGatherGgufClampedRelu2`, strictly outside
-    T2 `ExecMode::Exact`): reuses existing 1-matrix `t1_moe_gguf_qmv`, `t1_moe_gguf_bucket_qmv`,
-    `t1_moe_gguf_mm16`, and `t1_moe_gguf_mm{32,64}` kernels (`0` new PSOs) via `P.aux == 2u` and
-    `c = as_type<float>(uint(P.w_ns))`, applying NaN-safe
-    `isnan(s) ? qNaN : (s <= 0 ? +0.0 : sq(c * fast::tanh(s / c > 15 ? 15 : s / c)))`
-    (`+inf -> c^2 = 256.0`, `-inf/-0 -> +0.0`, `NaN -> 0x7fc00000`). Interleaved Q4_0/Q4_K
-    fast paths (`use_moe_q40_il`/`use_moe_q4k_il`) remain gated to `P.aux <= 1u`. Output bound
-    `<= 256.0` guarantees `down_proj` `half` `As` tiles cannot overflow.
+  - T1 fused 2-matrix GGUF `ClampedReLU2(16.0)` (`Prim::FastGatherGgufClampedRelu2`, strictly
+    outside T2 `ExecMode::Exact` and gated strictly to `c == 16.0_f32`; other finite positive clamps
+    fall back to unfused `softcap_f32` + `relu` + `mul`): reuses existing 1-matrix
+    `t1_moe_gguf_qmv`, `t1_moe_gguf_bucket_qmv`, `t1_moe_gguf_mm16`, and `t1_moe_gguf_mm{32,64}`
+    kernels (`0` new PSOs) via `P.aux == 2u` and `c = as_type<float>(uint(P.w_ns))`. Uses a
+    fast-math-safe raw-bit NaN guard `(as_type<uint>(s) & 0x7fffffffu) > 0x7f800000u -> 0x7fc00000`,
+    `s <= 0 -> +0.0`, and for `x = s / c > 0` evaluates the 5-term minimax polynomial on `x < 0.625`
+    and `fast::tanh(clamp(x, -15.0f, 15.0f))` on `x >= 0.625`, squaring `c * th` in `F32` and
+    rounding **once** to activation dtype (`+inf -> 256.0`, `-inf/-0 -> +0.0`, `NaN -> 0x7fc00000`).
+    Interleaved Q4_0/Q4_K fast paths (`use_moe_q40_il`/`use_moe_q4k_il`) remain gated to
+    `P.aux <= 1u`. Output bound `<= 256.0` guarantees `down_proj` `half` `As` tiles cannot overflow.
   - Used by routed experts, shared experts, and dense MLP blocks.
 - **Router (`router_bias_space = "score"` pinned):**
   - Refuse any `router_bias_space != "score"` fail-closed with
@@ -232,7 +244,9 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
   - `Prim::FastGatedDeltaProduct`: bounded FP32 (`simd_sum` + FMA) against T2 `GatedDeltaProduct`,
     with exact bitwise pad invariance (`S_new == S_old`, `y == +0.0`, non-finite pad `k/v` isolated)
     and `0` spills / `0` SRAM in `spillcheck`.
-  - `Prim::FastGatherGgufClampedRelu2` (`P.aux == 2u`, strictly outside T2): `<= 8 ULP` (`F32`),
-    `<= 3 * 2^-8` (`BF16`), `<= 3 * 2^-11 + 2 * 2^-24` (`F16`) for the fused `ClampedReLU2`
-    epilogue, `0` spills in `spillcheck`.
+  - `Prim::FastGatherGgufClampedRelu2` (`P.aux == 2u`, `c == 16.0_f32` only, strictly outside T2):
+    single-rounded `F32 -> dt` epilogue within `<= 8 ULP` (`F32`),
+    `<= 3 * 2^-8 * max(|v|, |v_ref|)` (`BF16`), and
+    `<= 3 * 2^-11 * max(|v|, |v_ref|) + 2 * 2^-24` (`F16`, with `2 * 2^-24` F16 subnormal floor),
+    `0` spills in `spillcheck`.
   - T1 FP32 DSA decode (`t1_dense_mv_kc_{m4,m8}_f32`): 100% FP32 accumulation (`0` `half`).

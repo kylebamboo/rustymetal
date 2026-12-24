@@ -103,16 +103,27 @@ fn validate_and_build_gdp(
         inputs.push(mask_u32);
     }
 
-    let d = GdpDims { b, t, r, hk, hv, dk, dv };
-    let (sn, yn) = (d.state_len(), d.y_len());
+    let sn = b
+        .checked_mul(hv)
+        .and_then(|x| x.checked_mul(dv))
+        .and_then(|x| x.checked_mul(dk))
+        .ok_or_else(|| Error::Unsupported("gdp: output size overflow".into()))?;
+    let yn = b
+        .checked_mul(t)
+        .and_then(|x| x.checked_mul(hv))
+        .and_then(|x| x.checked_mul(dv))
+        .ok_or_else(|| Error::Unsupported("gdp: output size overflow".into()))?;
+    let total = sn
+        .checked_add(yn)
+        .ok_or_else(|| Error::Unsupported("gdp: output size overflow".into()))?;
     let eff_prim = if prim == Prim::FastGatedDeltaProduct && dev != Device::Gpu {
         Prim::GatedDeltaProduct
     } else {
         prim
     };
-    let packed = Array::op(eff_prim, Dtype::F32, vec![sn + yn], dev, inputs)?;
+    let packed = Array::op(eff_prim, Dtype::F32, vec![total], dev, inputs)?;
     let s1 = packed.try_slice(0, 0, sn)?.try_reshape(&[b, hv, dv, dk])?;
-    let y = packed.try_slice(0, sn, sn + yn)?.try_reshape(&[b, t, hv, dv])?;
+    let y = packed.try_slice(0, sn, total)?.try_reshape(&[b, t, hv, dv])?;
     Ok((s1, y))
 }
 
@@ -166,6 +177,30 @@ fn u32_of(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::Unsupported(format!("gdp: {what} beyond 2^32-1")))
 }
 
+/// Pure GPU kernel-schedule selector for `Prim::GatedDeltaProduct` (T2) and
+/// `Prim::FastGatedDeltaProduct` (T1). `t1_gdp_f32_vec4` binds `q`, `k`, and `s_in` as
+/// `device const float4*`, so it requires both `dk % 4 == 0` and 16-byte offset alignment
+/// (`offset % 4 == 0` on inputs `[0, 1, 5]`), falling back to scalar `t1_gdp_f32_e{ne}` otherwise.
+pub(crate) fn gdp_gpu_schedule(prim: Prim, dk: usize, t: usize, vec4_aligned: bool) -> (String, usize) {
+    if prim == Prim::FastGatedDeltaProduct {
+        if dk.is_multiple_of(4) && vec4_aligned {
+            let ne4 = (dk / 4).div_ceil(LANES);
+            let cps = if t <= 4 { 1usize } else { 2usize };
+            (format!("t1_gdp_f32_vec4_c{cps}_e{ne4}"), cps)
+        } else {
+            let ne = dk.div_ceil(LANES);
+            (format!("t1_gdp_f32_e{ne}"), 1usize)
+        }
+    } else {
+        let ne = dk.div_ceil(LANES);
+        if t == 1 {
+            (format!("gdp_t1_f32_e{ne}"), 1usize)
+        } else {
+            (format!("gdp_f32_e{ne}"), GDP_T2_CPS)
+        }
+    }
+}
+
 /// GPU stream of `Prim::GatedDeltaProduct` (T2) and `Prim::FastGatedDeltaProduct` (T1).
 pub(crate) fn encode_gdp_gpu(
     (ctx, enc): (&kernels::Context, &crate::eval::NodeEncoder),
@@ -176,23 +211,8 @@ pub(crate) fn encode_gdp_gpu(
 ) -> Result<usize> {
     let d = gdp_dims_of(inputs);
     let has_pad = inputs.len() == 7;
-    let (kname, per_sg) = if prim == Prim::FastGatedDeltaProduct {
-        if d.dk.is_multiple_of(4) {
-            let ne4 = (d.dk / 4).div_ceil(LANES);
-            let cps = if d.t <= 4 { 1usize } else { 2usize };
-            (format!("t1_gdp_f32_vec4_c{cps}_e{ne4}"), cps)
-        } else {
-            let ne = d.dk.div_ceil(LANES);
-            (format!("t1_gdp_f32_e{ne}"), 1usize)
-        }
-    } else {
-        let ne = d.dk.div_ceil(LANES);
-        if d.t == 1 {
-            (format!("gdp_t1_f32_e{ne}"), 1usize)
-        } else {
-            (format!("gdp_f32_e{ne}"), GDP_T2_CPS)
-        }
-    };
+    let vec4_aligned = [0usize, 1, 5].iter().all(|&i| inputs[i].offset().is_multiple_of(4));
+    let (kname, per_sg) = gdp_gpu_schedule(prim, d.dk, d.t, vec4_aligned);
 
     enc.set_pipeline(&*ctx.pipeline(&kname)?);
     for (j, (a, s)) in inputs[..6].iter().zip(&ins[..6]).enumerate() {
@@ -241,6 +261,7 @@ pub(crate) fn run_gdp_cpu(inputs: &[Array], ins: &[Arc<Storage>]) -> Result<Vec<
         .zip(&ins[..6])
         .map(|(a, s)| super::values(s, a))
         .collect::<Result<Vec<_>>>()?;
+    let raw_state_bits = u32_values(&ins[5], &inputs[5])?;
     let pad_vec = if inputs.len() == 7 {
         Some(u32_values(&ins[6], &inputs[6])?)
     } else {
@@ -251,8 +272,14 @@ pub(crate) fn run_gdp_cpu(inputs: &[Array], ins: &[Arc<Storage>]) -> Result<Vec<
     };
     let cols = d.b * d.hv * d.dv;
     let pad_ref = pad_vec.as_deref();
+    let row_active: Vec<bool> = (0..d.b)
+        .map(|bi| pad_ref.is_none_or(|pm| (0..d.t).any(|ti| pm[bi * d.t + ti] == 0)))
+        .collect();
     let per_col: Vec<(Vec<f32>, Vec<f32>)> = crate::moe::par_map(cols, |c| {
         let (b, h, j) = (c / (d.hv * d.dv), (c / d.dv) % d.hv, c % d.dv);
+        if !row_active[b] {
+            return (Vec::new(), vec![0.0f32; d.t]);
+        }
         let mut s = state[c * d.dk..(c + 1) * d.dk].to_vec();
         let y = reference::linear_attention::gdp_column(&d, q, k, v, alpha, beta, pad_ref, b, h, j, &mut s);
         (s, y)
@@ -261,13 +288,76 @@ pub(crate) fn run_gdp_cpu(inputs: &[Array], ins: &[Arc<Storage>]) -> Result<Vec<
     let mut out = vec![0u32; d.state_len() + d.y_len()];
     let (so, yo) = out.split_at_mut(d.state_len());
     for (c, (s, y)) in per_col.iter().enumerate() {
-        for (i, &x) in s.iter().enumerate() {
-            so[c * d.dk + i] = f.store(x);
-        }
         let (b, h, j) = (c / (d.hv * d.dv), (c / d.dv) % d.hv, c % d.dv);
+        if !row_active[b] {
+            // All-pad row: copy raw u32 bits verbatim (preserving NaN payloads, -0.0, subnormals).
+            so[c * d.dk..(c + 1) * d.dk].copy_from_slice(&raw_state_bits[c * d.dk..(c + 1) * d.dk]);
+        } else {
+            for (i, &x) in s.iter().enumerate() {
+                so[c * d.dk + i] = f.store(x);
+            }
+        }
         for (t, &x) in y.iter().enumerate() {
             yo[((b * d.t + t) * d.hv + h) * d.dv + j] = f.store(x);
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gdp_gpu_schedule_gates_vec4_on_16b_alignment_and_runs_unaligned_and_broadcast_views() -> Result<()> {
+        assert_eq!(gdp_gpu_schedule(Prim::FastGatedDeltaProduct, 128, 4, true), ("t1_gdp_f32_vec4_c1_e1".into(), 1));
+        assert_eq!(gdp_gpu_schedule(Prim::FastGatedDeltaProduct, 128, 5, true), ("t1_gdp_f32_vec4_c2_e1".into(), 2));
+        assert_eq!(gdp_gpu_schedule(Prim::FastGatedDeltaProduct, 128, 4, false), ("t1_gdp_f32_e4".into(), 1));
+        assert_eq!(gdp_gpu_schedule(Prim::FastGatedDeltaProduct, 66, 2, true), ("t1_gdp_f32_e3".into(), 1));
+        assert_eq!(gdp_gpu_schedule(Prim::GatedDeltaProduct, 128, 1, false), ("gdp_t1_f32_e4".into(), 1));
+        assert_eq!(gdp_gpu_schedule(Prim::GatedDeltaProduct, 128, 4, false), ("gdp_f32_e4".into(), 4));
+
+        // Contiguous sliced views with offset == 1 (non-16B-aligned) for q, k, and s_in (Dk = 128).
+        let (b, t, r, hk, hv, dk, dv) = (1usize, 2usize, 3usize, 1usize, 1usize, 128usize, 4usize);
+        let mk_off1 = |len: usize, sh: &[usize], seed: f32| -> Result<Array> {
+            let mut v = vec![99.0f32; len + 2];
+            for i in 0..len {
+                v[i + 1] = (((i * 13 + 7) % 29) as f32 - 14.0) * seed;
+            }
+            v[1] = 0.375;
+            v[len] = -0.625;
+            let a = Array::from_slice(&v, &[len + 2], Device::Gpu)?
+                .try_slice(0, 1, len + 1)?
+                .try_reshape(sh)?;
+            assert_eq!(a.offset(), 1, "contiguous slice must preserve offset == 1");
+            Ok(a)
+        };
+        let q = mk_off1(b * t * hk * dk, &[b, t, hk, dk], 0.01)?;
+        let k = mk_off1(b * t * r * hk * dk, &[b, t, r, hk, dk], 0.01)?;
+        let v = Array::from_slice(&vec![0.15f32; b * t * r * hv * dv], &[b, t, r, hv, dv], Device::Gpu)?;
+        let alpha = Array::from_slice(&vec![0.8f32; b * t * hv], &[b, t, hv], Device::Gpu)?;
+        let beta = Array::from_slice(&vec![0.25f32; b * t * r * hv], &[b, t, r, hv], Device::Gpu)?;
+        let s0 = mk_off1(b * hv * dv * dk, &[b, hv, dv, dk], 0.02)?;
+
+        let (s_t1, y_t1) = Array::try_fast_gated_delta_product(&q, &k, &v, &alpha, &beta, &s0, None)?;
+        let (s_t2, y_t2) = Array::try_gated_delta_product(&q, &k, &v, &alpha, &beta, &s0, None)?;
+        for (got, want) in [(&s_t1.to_vec()?, &s_t2.to_vec()?), (&y_t1.to_vec()?, &y_t2.to_vec()?)] {
+            for (&g, &w) in got.iter().zip(want) {
+                assert!((g - w).abs() <= 2e-5, "offset=1 scalar fallback mismatch: got={g} want={w}");
+            }
+        }
+
+        // Broadcast / non-row-major views materialize cleanly in validate_and_build_gdp.
+        let q_bc = Array::from_slice(&(0..dk).map(|i| (i as f32 - 64.0) * 0.005).collect::<Vec<_>>(), &[1, 1, 1, dk], Device::Gpu)?
+            .try_broadcast_to(&[b, t, hk, dk])?;
+        let k_tr = k.try_transpose(&[0, 1, 2, 4, 3])?.try_transpose(&[0, 1, 2, 4, 3])?;
+        let (sb1, yb1) = Array::try_fast_gated_delta_product(&q_bc, &k_tr, &v, &alpha, &beta, &s0, None)?;
+        let (sb2, yb2) = Array::try_gated_delta_product(&q_bc, &k_tr, &v, &alpha, &beta, &s0, None)?;
+        for (got, want) in [(&sb1.to_vec()?, &sb2.to_vec()?), (&yb1.to_vec()?, &yb2.to_vec()?)] {
+            for (&g, &w) in got.iter().zip(want) {
+                assert!((g - w).abs() <= 2e-5, "broadcast/transposed view mismatch: got={g} want={w}");
+            }
+        }
+        Ok(())
+    }
 }

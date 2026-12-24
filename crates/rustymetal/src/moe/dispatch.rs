@@ -470,14 +470,21 @@ pub(crate) fn encode_gpu(
     }
 }
 
-/// Build a `Prim::FastGatherGgufClampedRelu2` node when the fused T1 GPU path is eligible,
-/// returning `Ok(None)` when the caller should fall back to unfused matmul + `clamped_relu2`.
+/// Contract-verified clamp value (`16.0`) eligible for fused T1 `P.aux == 2u` `ClampedReLU2`.
+const FUSED_CLAMPED_RELU2_CLAMP: f32 = 16.0;
+
+/// Build a `Prim::FastGatherGgufClampedRelu2` node when the fused T1 GPU path is eligible
+/// (strictly `clamp == 16.0_f32`), returning `Ok(None)` when the caller should fall back to
+/// unfused matmul + `clamped_relu2`.
 pub(crate) fn try_fast_gather_gguf_clamped_relu2_op(
     x: &Array,
     idx: &Array,
     w: &crate::GgufWeight,
     clamp: f32,
 ) -> Result<Option<Array>> {
+    if clamp != FUSED_CLAMPED_RELU2_CLAMP {
+        return Ok(None);
+    }
     let (ins, shape) = x.gguf_gather_inputs(idx, w)?;
     let (e, k) = (w.shape()[0], x.shape()[2]);
     let rows = shape[0] * shape[1];
