@@ -229,7 +229,12 @@ Inkling 2 and `inkling2_loop` are accepted by `check_wsp_supported`. The 48-slot
 shortconv cotangent, pullback-space two-pass MGS, signed multi-record locator with optional
 five-bucket filtering, scoped float-target detachment, and single-file APFS CoW GGUF export are
 covered in [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §9. The CLI can edit float targets on supported
-mixed Hugging Face checkpoints and write `edits.json`. See [CLI_WSP.md](CLI_WSP.md) for export options.
+mixed Hugging Face checkpoints and write `edits.json`. For `wsp build-cov`, an Exact
+cacheless hidden forward captures expert indices, effective router weights, and raw
+pre-down activations. The builder visits virtual slots in ascending order and folds
+them into the Gram matrices of their selected physical layers. The MoE down weights
+must be float `Experts::Dense`, and the taps are capped at 512 MiB per probe.
+[Covariance CLI](CLI_WSP.md#build-a-covariance-cache)
 
 ---
 

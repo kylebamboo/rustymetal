@@ -22,7 +22,9 @@ reduction order.
 For WSP copy-on-read damping, a pending PLE step uses the overlay factors it saw at submission.
 An apply or rollback preserves affected pending cache hits before invalidating them. If the overlay
 version changes, that step’s fetched rows are excluded from cache insertion. See
-[the WSP contract](FP_CONTRACT_WSP.md) §12.4.
+[the WSP contract](FP_CONTRACT_WSP.md) §12.4. The covariance builder samples
+the clone-shared `PleTable` overlay generation at entry and before writing the final
+cache, which detects apply-and-restore cycles between the samples (§12.1).
 
 ## 2. Parity Lemmas
 

@@ -256,6 +256,8 @@ Every subcommand runs via the single `rustymetal` binary (full flag tables, Rust
 For embeddings from images or ordered video frame images, see
 [`rustymetal embed`](docs/CLI_REFERENCE.md#rustymetal-embed) and
 [the HTTP input formats](docs/SERVE_REFERENCE.md#multimodal-embeddings).
+For Gemma 4 E2B/E4B Exact probes and non-directional edits or Inkling 2 MoE covariance,
+see the [WSP model and command support](docs/CLI_WSP.md).
 For streamed GLM-5.4 low-rank discovery, see [`wsp discover`](docs/CLI_WSP.md#8-cli-rustymetal-wsp-discover).
 
 ## Runtime, memory pool & profiling API (`rustymetal` & `rustymetal::alloc`)

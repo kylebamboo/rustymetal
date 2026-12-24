@@ -384,6 +384,12 @@ T5 encoders, bidirectional sliding-window attention, and Unigram tokenizer UTF-8
 
 ## Residual-stream steering, abliteration, WSP & structural pruning (`reference::procrustes`, `reference::abliterate` ↔ `rustymetal::steer`, `rustymetal::abliterate`, `rustymetal::wsp`, `rustymetal::prune`)
 
+See the [Gemma 4 Exact text probes](FP_CONTRACT_GEMMA4.md#354-exact-text-probes)
+for PLE and donor KV reuse, and the [WSP session contract](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators)
+for the PLE directional-edit boundary and per-layer shared-expert aliases.
+The [Inkling 2 contract](FP_CONTRACT_INKLING2.md) covers physical-layer covariance
+from Exact virtual-slot taps.
+
 [Streaming WSP discovery](FP_CONTRACT_WSP.md#14-streaming-contrastive-discovery-wsp-discover)
 covers Exact GLM Loop taps, host F64 contrastive statistics, banded Exact factor
 construction, and the `wsp-lowrank-edit-v1` schema.

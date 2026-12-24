@@ -334,7 +334,8 @@ Locked by `crates/rustymetal/tests/wsp_session_and_probes/probes/` and `crates/r
 
 `WeightEditSession::verify_model` calls `check_wsp_supported` (`mutate.rs`) and then
 `ModelFingerprint::matches`. `check_wsp_supported` returns `Ok` when none of the refusals below
-fire. It does not itself inspect dtypes or `Experts` variants.
+fire. After the architecture checks it requires a float WSP target, offloaded MoE,
+or a Gemma 4 PLE table. Individual operations also validate their target storage.
 
 - `Error::Unsupported` if `model.adapter` is set (LoRA/IA³), `model.steer` is set (`ResidualSteer`),
   or `model.is_f32_residual()` (`--f32-residual`).
@@ -355,7 +356,9 @@ fire. It does not itself inspect dtypes or `Experts` variants.
   (`seed_protected_ffn_direction`, `project_candidate`, `commit_direction`) fail closed with
   `Error::Unsupported`:
   `"wsp: residual-direction projection and MGS basis on Gemma 4 PLE models require Stage B Jacobian pullback (use DampPleRows, ScaleColumns, ScaleAttentionHead, or AddLowRank)"`.
-  Host-only `PleTable(id)` overlays remain refused by CoW GGUF export (§9.5).
+  Persisted directional bases are subject to the same refusal (§11.2).
+  Safetensors checkpoint export skips host-only `PleTable(id)` overlays during tensor
+  collection. CoW GGUF export refuses them (§9.5).
 - `resolve_column_target` refuses any `Linear::Dense { bias: Some(b), .. }` containing any non-zero
   element (`v != 0.0`) with `Error::Unsupported`:
   `"WSP edit on layer {layer} {target:?} refused: non-zero Linear::Dense.bias is not yet supported"`.
@@ -381,6 +384,13 @@ locators and `ScaleAttentionHead` still require full attention.
 `post_attn_norm`, `post_ffn_norm`, optional PLE `projection_norm` / per-layer `post_norm`, and
 (when present) `pre_ffw_norm_2`, `post_ffw_norm_1`, and `post_ffw_norm_2`, and refuses unless
 `Arc::strong_count(storage) == internal_refs + 1`.
+
+For shared-expert edits, reports and session state use each layer's HF
+`mlp.shared_expert.down_proj.weight` or `mlp.shared_experts.down_proj.weight`
+spelling. Replay accepts either spelling as a shared-expert alias for the same
+layer. Safetensors export resolves the spelling against the source checkpoint.
+[Name inference](../crates/rustymetal/src/wsp/detach.rs) ·
+[Replay and export](../crates/rustymetal/src/wsp/report_replay.rs)
 
 ### 8.1 T0 Host `f64` Vector Primitives & Two-Pass MGS Basis (`wsp::ops`, `wsp::session`)
 
@@ -855,7 +865,7 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
    or block-boundary `o_proj` on Inkling 2; never `scale <= 0.0`).
 6. **Fail-Closed Gates in `check_wsp_supported` & `resolve_column_target`:** Explicitly refuses
    `SparseMoe.sigmoid_pre_input == true`, non-zero `Linear::Dense.bias`, `AddRank1` on non-identity
-   pullback models, and un-audited weight-aliased/shared-KV/PLE architectures.
+   pullback models, and residual-direction projection or MGS on Gemma 4 PLE (§8).
 
 ## 11. Session Persistence (`session.json` v1), Deterministic `W0Identity` & `--wsp-patch`
 
@@ -900,6 +910,8 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
     `|dot(v_i, v_j)| > 1e-9` under the model's exact MGS inner product: Euclidean for
     `protected_ffn_basis` and linear-residual `committed_basis`, `g^2`-weighted pullback inner
     product for Gemma 4 / Inkling 2 `committed_basis`).
+  - On Gemma 4 with model-level or per-layer PLE, refuses nonempty `protected_ffn_basis`
+    or `committed_basis` before detaching edit targets or replaying operations.
   - Validates that committed basis components are zero in pullback coordinates with zero gain.
   - Replays `ops[]` inside a `snapshot()` frame, then installs exact `f64::from_bits` basis maps
     in `BTreeMap` order without re-running MGS. If replay fails, a successful rollback restores
@@ -971,9 +983,20 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   remain `+0.0` (factoring cleanly with `λ₂ I`). On Inkling 2 / Inkling 2 Loop (where
   `model.layers` is empty), plans over physical `ink.layers.len()` and captures Exact-pinned raw
   `(idx, w_eff, act)` taps via `inkling2::wsp_probe::probe_inkling2_moe_cov_taps` (`512 MiB` tap
-  cap) across all virtual slots `il in 0..N_slot` in ascending virtual-slot order. Base-`W0`
-  covariance admission refuses both `model.adapter.is_some()` and any active thread-local adapter
-  override (`model.active_adapter().is_some()`).
+  cap). For each corpus microbatch, all virtual slots are visited in ascending order
+  and the token-then-routing-slot sums go to the corresponding physical-layer Gram.
+  Inkling 2 refuses `--target dense` and requires float `Experts::Dense` down weights
+  at each selected layer.
+- **Base-`W0` covariance admission:** Requires a loaded `W0Identity`. At entry and before
+  finalizing the cache, the builder refuses an effective LoRA/IA³ adapter (including
+  a thread-local override), `model.wsp_mutated`, a recorded WSP patch digest, or a
+  nonempty PLE damping overlay. It also checks the effective adapter before each
+  microbatch. The builder compares the initial and final PLE overlay generations
+  sampled with their entry counts under lock. Clones share the generation. An apply
+  or restore with nonempty undo entries increments it. An apply followed by a restore
+  between those samples aborts publication even when the final overlay is empty.
+  [Builder](../crates/rustymetal/src/wsp/cov_build.rs) ·
+  [PLE overlay state](../crates/rustymetal/src/ple_overlay.rs)
 - **Non-finite abort:** A non-finite accumulation input or result aborts the build before
   publishing the final cache. The writer can stage entries before a later layer fails.
 - **Binary format (`RMXWCOV\0` v1, little-endian):**
@@ -1346,14 +1369,17 @@ prompts file and `tokenizer.json`, and `model_arch`, `slot`, `num_layers`,
 `hidden_size`, `batch_size`, `seq_len`, `loop_swa_window`, and `hc_mult`.
 
 For GLM Loop configs (`model_type` of `glm_loop` or `glm_loop_text` on `text_config` or
-the root config, or `architectures[0]` of `GlmLoopForConditionalGeneration` or
+the root config, or root `architectures[0]` of `GlmLoopForConditionalGeneration` or
 `GlmLoopForCausalLM`), the header-only model spec takes `model_arch` from the first
 non-empty `model_type` on `text_config` or the root config, defaulting to `"glm_loop"`,
 and takes `loop_swa_window` from the first valid integer `loop_swa_window` or
 `sliding_window` on the selected config, defaulting to `128` to match GLM execution
 dispatch. For other configs it preserves the existing lookup: `model_type` from
-`text_config` if present else root (defaulting to `"llama"` when absent or empty) and
-`loop_swa_window` if present else `sliding_window` (defaulting to `0`).
+the selected config if the key is present, then the root if the key is absent
+(defaulting to `"llama"` for an absent, empty, or non-string result). It takes
+`loop_swa_window` if present, otherwise `sliding_window`, on the selected config
+(defaulting to `0` for an absent or invalid result). The selected config is
+non-null `text_config` when available and the root otherwise.
 [Header-only model spec](../crates/rustymetal/src/wsp/prelude.rs) ·
 [GLM executor](../crates/rustymetal/src/wsp/prelude_glm5.rs)
 
