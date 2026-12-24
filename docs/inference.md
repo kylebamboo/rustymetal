@@ -36,7 +36,8 @@ cargo run --release -p rustymetal --example generate -- <model-dir-or.gguf> "<pr
 | `--raw` | feed the prompt as is, without the chat wrapper |
 | `--add-special` | with `--raw`: apply the tokenizer's BOS/EOS rules, as llama.cpp's `llama-simple` does (needed to compare with it on files that set `add_eos_token`) |
 | `--temperature T --top-k K --top-p P --seed N` | seeded sampling; the same seed gives the same text on every run and on `--cpu` |
-| `--wsp-patch PATH` | apply a WSP `edits.json` v2/v3, `session.json` v1 or `edit.safetensors` overlay in memory at load, before LoRA, on a supported safetensors base. JSON replay uses the [default routed-expert guard](CLI_WSP.md#routed-expert-edits-and-replay). |
+| `--wsp-patch PATH` | apply a WSP `edits.json` v2/v3, `session.json` v1 or `edit.safetensors` overlay in memory at load, before LoRA, on a supported safetensors base. |
+| `--allow-routed-experts` | opt in to routed-expert operations in JSON replay. Requires `--wsp-patch`. See [WSP replay](CLI_WSP.md#routed-expert-edits-and-replay). |
 | `--adapter DIR` | apply a LoRA adapter saved in PEFT's layout (see [lora.md](lora.md)) |
 | `--fuse-adapter DIR` | load a LoRA adapter and merge it into the dense float weights at load (`load_into` then `merge_attached`, each weight keeps its dtype; refuses quantised bases; not with `--adapter` or `--mtp K > 0`) |
 | `--mtp-min-accept P` | rolling acceptance threshold in `[0, 1]` (default `0.12`) for DeepSeek2/GLM-5 MTP generation |

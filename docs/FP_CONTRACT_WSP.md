@@ -606,11 +606,14 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
   The apply guard covers `ProjectExpertColumns`, `ScaleExpertColumns`, and
   `AddExpertLowRank` on `MoeDown` and `Gemma4MoeDown`. Use
   `set_allow_routed_experts(true)` or `set_routed_experts_only(true)` to enable those
-  operations. Gemma 4 expert-scalar operations have separate validation. JSON report
-  and state replay precheck this guard. Their default entry points, including the C11
-  API and ordinary `--wsp-patch`, refuse those ops. The Rust
-  `*_with_routed_experts` entry points take an explicit opt-in. The safetensors
-  bundle path retains its own allowlist (§12.6).
+  operations. Gemma 4 expert-scalar operations have separate validation. Rust report
+  replay and state replay check this guard before their own scoped detach and edit
+  application. Rust `*_with_routed_experts` entry points and the
+  [CLI replay opt-in](CLI_WSP.md#routed-expert-edits-and-replay) permit these ops.
+  C11/Python expose a live-session setter for projection and scaling. During
+  restoration, the C11 entry point used by both bindings can detach mapped weights
+  before invoking Rust state replay. That replay enforces the default guard before
+  applying edits. Safetensors bundles are governed by their spine allowlist (§12.6).
 - **In-place `copy_into_b{16,32}` scatter and rollback failure behavior**
   - Mutations stage only touched slices and dispatch `copy_into_b16` / `copy_into_b32` in one
     synchronous command buffer (`commit_and_wait`) on exclusive, materialized, unmapped float
@@ -953,8 +956,11 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `floor.to_bits() == DEFAULT_COLLINEARITY_FLOOR.to_bits()` and domain-separates
   `(ops_digest, floor.to_bits())` otherwise.
 - For a case-insensitive `.safetensors` extension, the loader validates a bundle and applies its
-  supported entries as ordered `AddLowRank` ops after detaching mapped float targets. The CLI
-  uses unit gains and skips MTP. On a pristine model the digest is derived from the applied ops
+  supported entries as ordered `AddLowRank` ops. The loader detaches mapped float targets
+  by entry kind and layer. Attention readout entries request attention detach, dense and
+  shared-expert down projections request FFN detach, and entries without an in-memory
+  column target request both before application validates their support. The CLI uses
+  unit gains and skips MTP. On a pristine model the digest is derived from the applied ops
   and session floor, so serving and LoRA resume use the same provenance path as JSON replay.
 - Successful applies and weight or op rollbacks advance `wsp_edit_epoch` using wrapping addition.
   A possibly dirty write failure invalidates the digest and also advances the epoch. Recovery

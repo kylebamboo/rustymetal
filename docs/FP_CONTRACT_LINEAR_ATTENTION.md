@@ -100,6 +100,10 @@ changes that attention output: its states then differ from the default cache's. 
 different model (as for any layer after attention), not a state difference; linear layers before the first
 attention layer have bit-identical states in every mode.
 
+NemoChonk runs native GDP-R, with one query readout after all Householder steps.
+See the [GDP-3 contract](FP_CONTRACT_NEMOCHONK.md#3-gated-deltaproduct-gdp-3--native-gateddeltaproduct--fastgateddeltaproduct)
+for its inference-only Exact and Fast primitives, padding and state stores.
+
 **Gradients.** `Prim::GatedDeltaRule` has a pinned VJP, and LoRA runs on hybrid models (linear-attention
 projections included): [FP_CONTRACT_LINEAR_ATTENTION_GRAD.md](FP_CONTRACT_LINEAR_ATTENTION_GRAD.md). The conv,
 gates and norms are differentiable graphs. Qwen3.5-MoE hybrids (`qwen3_5_moe_text`, `qwen35moe`) load with a sparse MoE in place of the MLP; Qwen3-Next (`qwen3_next`) is refused at load.

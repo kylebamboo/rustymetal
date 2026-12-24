@@ -204,6 +204,14 @@ path.
   each `rows40` hash covers the combined `mm16 + mm16_act` schedule). Cross-tier checks (`T1 Fast`
   vs `T2 Exact`) are tolerance-bounded (`tests/fast_t1_moe/mm16_act.rs`).
 
+### Fast GGUF ClampedReLU2
+
+The NemoChonk GGUF routed up projection can use `Prim::FastGatherGgufClampedRelu2`
+with `P.aux == 2u`. The fused epilogue applies ClampedReLU2 at clamp `16.0_f32`
+to the FP32 sum before rounding to the activation dtype. Q4_0 and Q4_K use the generic
+dispatch for this epilogue. See the [NemoChonk contract](../FP_CONTRACT_NEMOCHONK.md)
+for the operation order, fallback rules, and tolerances.
+
 ### Fast permuted `X_perm` -> `A_perm` -> `Y_perm` -> `inv_perm` combine (T1-only)
 
 `moe_perm_t1.metal` (`Prim::FastMoePermGguf`, `crates/rustymetal/src/moe/fast_perm.rs`) adds a

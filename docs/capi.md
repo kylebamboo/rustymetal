@@ -241,10 +241,14 @@ Python: `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwa
 `edits_json() -> dict`, `seed_protected_direction(layer, target, dir_f64)` and
 `scale_expert_scalar(layer, expert, scale)`; `WspSession` aliases `WeightEditSession`.
 Both `rx_wsp_session_new` and `rx_wsp_session_load_state` check WSP support and detach mapped
-float WSP targets before constructing or restoring the session. The C11 and Python bindings
-use the default routed-expert guard. Routed-expert column apply calls and state replay
-containing those operations return `RX_ERR_UNSUPPORTED`. Gemma 4 expert-scalar edits are
-governed by the scalar validation above.
+float WSP targets before constructing or restoring the session. To enable routed-expert column
+projection and scaling on a live session, call `rx_wsp_set_allow_routed_experts(session, 1)`
+(any nonzero value enables it) or `session.set_allow_routed_experts(True)` in Python. Pass
+`0` or `False` to disable it. The setter checks the session handle, model lock poison state,
+and model epoch. Routed-expert column apply calls without the opt-in return
+`RX_ERR_UNSUPPORTED`. Session restoration always applies the default guard to saved
+operations. Gemma 4 expert-scalar edits use the
+scalar validation above.
 Direct column edit calls accept attention output, dense MLP, and shared-expert targets.
 On Gemma 4 PLE, residual-direction projection, protected-direction seeding, and
 loading a session with saved directional bases return `RX_ERR_UNSUPPORTED`.

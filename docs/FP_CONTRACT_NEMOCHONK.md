@@ -19,7 +19,8 @@ documented in §3–§5 and §7.
   `output.weight`, `tie_word_embeddings = false`).
 - **Positional encoding:** Pure `NoPE` (`rope::DEFAULT_PARTIAL_FACTORS = 0.0` for `"nemochonk"`
   and `"nemotron_shortcut"`). Zero RoPE dispatches on attention or DSA indexer.
-- **Header-driven per-block schedule:** Each trunk block `i in 0..block_count` has:
+- **Header-driven per-block schedule:** The GGUF loader sets `layers = block_count - nextn_predict_layers`
+  and requires `layers > 0`. Each trunk block `i in 0..layers` has:
   - Mixer kind: `Gdp` iff `head_count_kv[i] == 0`, else `SparseMqa` (`head_count_kv[i] == 1`,
     uniform `head_count[i] == num_heads`).
   - Optional FFN (`Option<NemoChonkFfnKind>`):
@@ -28,8 +29,7 @@ documented in §3–§5 and §7.
     - `Some(Moe(ff_exp))` when `feed_forward_length[i] == 0 && expert_feed_forward_length[i] > 0`.
     - Both non-zero in the same block is refused fail-closed with
       `"nemochonk: block {i} invalid FFN schedule: {reason}"`.
-  - Inline MTP blocks `blk.{block_count..block_count + nextn_predict_layers}` are skipped in
-    Slice 1 (loaded in Slice 2).
+  - Inline MTP blocks `blk.{layers..block_count}` are skipped.
 
 ---
 
@@ -104,38 +104,51 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
 5. **Native `Prim::GatedDeltaProduct` (T2) & `Prim::FastGatedDeltaProduct` (T1):**
    - Recurrent state `S` has shape `[B, H, Dv=64, Dk=128]` (`F32`, `24.0 MiB` Nano / `50.0 MiB`
      Flash across all GDP layers; never triplicated).
-   - Validates `Dk <= 256` (`"gdp: k_head_dim {dk} exceeds MAX_DK (256)"`), `R >= 1`
-     (`"gdp: num_householder ({nh}) must be >= 1"`), and `pad_mask` shape
-     (`"gdp: pad_mask shape {got:?} must match [{b}, {t}]"`).
+   - The primitive requires six `F32` inputs on one device with shapes `q [B,T,Hk,Dk]`,
+     `k [B,T,R,Hk,Dk]`, `v [B,T,R,Hv,Dv]`, `alpha [B,T,Hv]`, `beta [B,T,R,Hv]`,
+     and `state [B,Hv,Dv,Dk]`. It requires positive dimensions, `Hv % Hk == 0`,
+     and `Dk <= 256`. Value head `h` reads Q/K head `h / (Hv / Hk)`. The optional
+     mask must be on the same device with shape `[B,T]`. U32 masks are used directly;
+     other masks are cast to F32 and compared with zero.
    - **T2 `Prim::GatedDeltaProduct` (`crates/kernels/src/msl/gdp.metal`, `Domain::LinearAttn`,
-     CPU twin `reference::linear_attention::gated_delta_product`):** Runs all `R` Householder steps
+     CPU and whole-tensor reference share `reference::linear_attention::gdp_column`):** Runs all `R` Householder steps
      per token in registers (`s_t` multiplied by `alpha_0` on `r == 0` only, then `R` rank-1 updates
      with `(k_hat[t, r], v[t, r], beta[t, r])` using stride-32 per-lane FMA chains `i = lane + 32*e`
      and butterfly xor `16, 8, 4, 2, 1` reduction `rx_butterfly_sum` / `lane_sum`, followed by
-     **one** query readout in the same stride-32 FMA + xor `16, 8, 4, 2, 1` order per token),
-     bit-identical (`0-ULP`) across GPU, CPU, `crates/reference`, and Slice 1 flattened
-     `GatedDeltaRule`.
+     **one** query readout in the same stride-32 FMA + xor `16, 8, 4, 2, 1` order per token).
+     Each update uses `delta = mul(sub(v, dot(S, k)), beta)` and `S_i = fma(k_i, delta, S_i)`.
+     GPU uses `gdp_t1_f32_e*` for a single token and `gdp_f32_e*` for longer chunks.
+     For the same inputs, mask, and ordered recurrence, Exact returns bit-identical
+     (`0-ULP`) state and readout across GPU, CPU, and `crates/reference`, comparing
+     reference results with the corresponding F32 store semantics in §3.6.
+     The finite-input parity fixture also checks the earlier flattened `GatedDeltaRule`.
    - **T1 `Prim::FastGatedDeltaProduct` (`crates/kernels/src/msl/fast/gdp_t1.metal`,
-     `Domain::FastGdp`, `t1_gdp_` prefix, `0` SRAM, `0` register spills):** Vectorized `float4`
-     state registers (`NE4 = 1` for `Dk <= 128`, `1` col/SG for `T <= 4` and `CPS = 2` for `T > 4`,
-     gated on `Dk % 4 == 0` and 16-byte offset alignment on `q`, `k`, `s_in`; scalar `t1_gdp_f32_e*`
-     fallback otherwise) using `simd_sum` + hardware FMA within each `r` step and one `q` readout
-     per token. Strictly T1 (`ExecMode::Fast` on GPU only).
+     `Domain::FastGdp`):** Uses `t1_gdp_f32_vec4_c{CPS}_e{NE4}` when `Dk % 4 == 0`
+     and `q`, `k`, and `s_in` have 16-byte-aligned offsets. `NE4 = ceil(Dk / 128)`;
+     each simdgroup handles one value column for `T <= 4` and two for `T > 4`. The
+     scalar fallback uses `t1_gdp_f32_e{ceil(Dk / 32)}` with one value column. Both
+     use `simd_sum` and FMA rank-1 state updates. Each lane accumulates `float4` dot
+     products on the vector path and a scalar FMA chain on the scalar path. The Fast
+     entry point on CPU uses the T2 primitive.
    - **Autodiff / VJP:** `Prim::GatedDeltaProduct`, `Prim::FastGatedDeltaProduct`, and
      `Prim::FastGatherGgufClampedRelu2` are inference-only; `grad.rs` refuses backward fail-closed
      with `Error::Unsupported`.
    - `s_next` is detached (`s1.try_copy()?`) when snapshotted so `[state | y]` is never pinned.
-   - Speculative prefix slicing slices axis 1 `0..m` (`m = 1..T-1`) in `gdp_with_steps`.
+   - When step capture is requested without a pad mask, `gdp_with_steps` reruns GDP on
+     axis-1 prefixes `0..m` for `m = 1..T-1`. Masked calls return no prefix states.
 6. **Pad-token bitwise invariance:**
    - When `pad_mask` (`[B, T]`, non-zero = pad, `0` = real; shape mismatch returns
      `"gdp: pad_mask shape {got:?} must match [{b}, {t}]"`) is supplied:
      - `conv` window freezes across pad rows (carrying pre-pad `K-1` rows bit-identically).
-     - Both T2 `gdp.metal`, CPU `gated_delta_product`, and T1 `gdp_t1.metal` check `pad_mask`
-       natively inside the token loop: padded tokens skip reading `q/k/v/alpha/beta` completely
-       (so non-finite padded `k/v` cannot leak `NaN`), leave recurrent state `S` bit-identical
-       (all-pad `(b, h)` rows raw-copy `u32` bits of `s_in` verbatim, preserving NaN payloads,
-       `-0.0`, and subnormals; active rows canonicalize NaN and flush subnormals on store), and
-       write `+0.0` to `y`.
+     - Both tiers skip the padded token's `q/k/v/alpha/beta` in the recurrence, bypass
+       state arithmetic, and write `+0.0` to `y`.
+     - On an all-pad batch row, T2 CPU and GPU copy `s_in` as raw `u32` bits, preserving
+       NaN payloads, `-0.0`, and subnormals. On active T2 rows the recurrence arithmetic
+       treats subnormal operands as signed zero (DAZ) and flushes tiny results (FTZ).
+       T2 F32 stores on active rows canonicalize NaNs. T1 GPU carries state through
+       `float4` or `float` registers and uses floating-point stores for all rows.
+       The T1 vec4 c1/c2 pad fixtures check bitwise carry of finite all-pad state,
+       including `-0.0`.
      - Pad rows emit `+0.0` for mixer output.
 7. **Post-recurrence gated group norm:**
    - Gate BEFORE norm: `g_y = mul(y, silu_f32(gate))` reshaped `[B, T, H, Dv]` (`num_groups == H`).
@@ -163,8 +176,10 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
     `s <= 0 -> +0.0`, and for `x = s / c > 0` evaluates the 5-term minimax polynomial on `x < 0.625`
     and `fast::tanh(clamp(x, -15.0f, 15.0f))` on `x >= 0.625`, squaring `c * th` in `F32` and
     rounding **once** to activation dtype (`+inf -> 256.0`, `-inf/-0 -> +0.0`, `NaN -> 0x7fc00000`).
-    Interleaved Q4_0/Q4_K fast paths (`use_moe_q40_il`/`use_moe_q4k_il`) remain gated to
-    `P.aux <= 1u`. Output bound `<= 256.0` guarantees `down_proj` `half` `As` tiles cannot overflow.
+    Fusion requires GPU Fast capabilities, a supported T1 GGUF format, positive `K` divisible
+    by 32, and `ceil(rows / 16) + E < 65535` when bucketed. Interleaved Q4_0/Q4_K
+    dispatch (`use_moe_q40_il`/`use_moe_q4k_il`) requires `P.aux <= 1u`. The finite
+    output range `[0, 256]` fits the down projection's `half` input tiles.
   - Used by routed experts, shared experts, and dense MLP blocks.
 - **Router (`router_bias_space = "score"` pinned):**
   - Refuse any `router_bias_space != "score"` fail-closed with
@@ -201,8 +216,9 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
         (left fold over `h = 0..H_idx - 1`).
       - **T1 decode fast path (`T_q == 1`, `ExecMode::Fast`):** reshapes `[B, H_idx, D_idx]` @
         `[B, D_idx, T_k]` (`b_rs == 1`, zero-copy transpose of `k_vis`) through `FastMatmul`,
-        dispatching existing `t1_dense_mv_kc_{m4,m8}_f32` (`100%` FP32, `0` `half`, `0` new MSL,
-        single `k_idx` read; `q_idx`/`k_idx` are never cast to `F16`/`BF16`).
+        selecting `t1_dense_mv_kc_m4_f32` for four index heads and `t1_dense_mv_kc_m8_f32`
+        for eight when GPU GEMV layout and alignment requirements are met. Q, K and
+        accumulation stay in F32.
       - Tiling: when `t_k > 4096` and `t_q > 64`, tile `t_q` into chunks of `<= 64` rows for
         `Prim::QsaSelect` (`r = 1`, `b_top = top_k`) to bound bitonic scratch memory.
       - Selection: top-`top_k` over causal-visible keys (`0..=offset + i`), ties lowest key index,
@@ -241,12 +257,24 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
   `Device::Cpu`, and `crates/reference` for every NemoChonk primitive, pad-mask invariance, and
   `hf_to_gguf` BF16 trunk copy.
 - **Tier T1 (`ExecMode::Fast`, Slice 2):** Bounded, never cross-tier `0-ULP` tested against T2:
-  - `Prim::FastGatedDeltaProduct`: bounded FP32 (`simd_sum` + FMA) against T2 `GatedDeltaProduct`,
-    with exact bitwise pad invariance (`S_new == S_old`, `y == +0.0`, non-finite pad `k/v` isolated)
-    and `0` spills / `0` SRAM in `spillcheck`.
+  - `Prim::FastGatedDeltaProduct`: the finite-input fixtures compare state and output against
+    T2 using `abs(got - ref) <= 2e-5 + 2e-5 * abs(ref)`. The vec4 c1/c2 pad fixtures test
+    state carry and `y == +0.0` with non-finite padded inputs. GDP keeps state in
+    registers and requires zero threadgroup scratch, with no threadgroup allocation
+    or binding. All 12 GPU pipelines require `kernelRegisterSpill=0`.
   - `Prim::FastGatherGgufClampedRelu2` (`P.aux == 2u`, `c == 16.0_f32` only, strictly outside T2):
-    single-rounded `F32 -> dt` epilogue within `<= 8 ULP` (`F32`),
+    MXFP4 fixtures compare the single-rounded `F32 -> dt` epilogue against the unfused
+    activation on F32 T1 matmul sums. The thresholds are `<= 8 ULP` (`F32`),
     `<= 3 * 2^-8 * max(|v|, |v_ref|)` (`BF16`), and
-    `<= 3 * 2^-11 * max(|v|, |v_ref|) + 2 * 2^-24` (`F16`, with `2 * 2^-24` F16 subnormal floor),
-    `0` spills in `spillcheck`.
+    `<= 3 * 2^-11 * max(|v|, |v_ref|) + 2 * 2^-24` (`F16`).
+    For each affected existing pipeline, compare the ordinary and thread-invariant
+    register-spill flags separately against the same-named baseline pipeline. Neither
+    flag may change from 0 to 1.
   - T1 FP32 DSA decode (`t1_dense_mv_kc_{m4,m8}_f32`): 100% FP32 accumulation (`0` `half`).
+
+`spillcheck` reports `kernelRegisterSpill` and `kernelThreadInvariantRegisterSpill`
+separately and exits with status 1 if either flag is set on any audited pipeline.
+It does not measure SRAM usage. The prior M3 Ultra reflection check (macOS build
+`26C62`, candidate `219ebcf0`, baseline `1668c64d`) recorded ordinary/thread-invariant
+flags `0/1` for all 12 GDP pipelines. All three existing MXFP4 bucket-QMV act
+variants recorded `1/1` on both builds, and no shared pipeline gained either flag.
