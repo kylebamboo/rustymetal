@@ -61,7 +61,7 @@ The Exact path composes existing contracted Tier T2 primitives. Fast vision atte
 ## 2.4 Zero-Crate WAV Decoder & `qwen2.5o` Whisper Audio Tower (`src/audio/`)
 
 1. **Header-before-alloc WAV validation (`audio/wav.rs`):**
-   - `MAX_WAV_BYTES = 16 MiB` (`16_777_216`), `<= 64` RIFF chunks with checked offsets and even RIFF padding, `1..=2` channels, exact `16_000` Hz (no resampling), `data_len % block_align == 0`, `1..=480_000` samples (`<= 30 s`), format tags `0x0001` (PCM 16-bit via `reference::audio::pcm16_to_f32`) and `0x0003` (IEEE float 32-bit, rejecting non-finite samples with index). Stereo channels average to mono via `reference::ops::flush(((l as f64 + r as f64) * 0.5) as f32)`.
+   - `MAX_WAV_BYTES = 16 MiB` (`16_777_216`), `<= 64` RIFF chunks with checked offsets and even RIFF padding, `1..=2` channels, exact `16_000` Hz (no resampling), `data_len % block_align == 0`, `1..=480_000` samples (`<= 30 s`), format tags `0x0001` (PCM 16-bit via `reference::audio::pcm16_to_f32`) and `0x0003` (IEEE float 32-bit, rejecting non-finite samples with index). Stereo channels average to mono via `reference::fp::flush(((l as f64 + r as f64) * 0.5) as f32)`.
    - `plan_wav` validates all headers and returns the exact token budget with zero PCM heap allocation.
 2. **Conv1D Stem & Single-FMA-Chain im2col (`audio/mel.rs`, `audio/whisper.rs`):**
    - Dense 3-D `a.conv1d.{0,1}.weight` (`F32`/`F16`/`BF16`, shape `[C_out, C_in, 3]`) are transposed once at load time into tap-major `[C_out, 3 * C_in]` (`[tap0, tap1, tap2]`).
@@ -69,7 +69,7 @@ The Exact path composes existing contracted Tier T2 primitives. Fast vision atte
    - **Conv2 (`C -> C, k=3, s=2, p=1`):** `Prim::Concat` zero-pad (`1` left, `1 + (T_in & 1)` right) + 3 zero-copy stride-2 `Prim::View` taps + `Prim::Concat` (`[T_out, 3 * C]`, `T_out = ceil(T_in / 2)`) -> one `Linear::forward_with` + GELU (single FMA chain; per-tap partial sums are forbidden).
 3. **Chunked Bidirectional Encoder, `AvgPool1d(k=2, s=2)` & Projector:**
    - Positional table (`a.position_embd.weight`, or host T0 `f64` Whisper sinusoidal fallback) added once after Conv2 + GELU.
-   - Pre-LN bidirectional transformer layers (`optional a.blk.{i}.attn_k.bias`) run chunked attention (`W = clip.audio.n_window / 2`, positive & even, default `100` -> `W = 50`): full chunks batched `[num_chunks, H, W, D]` + tail chunk `[1, H, T_rem, D]` concatenated along time via `nn::activations::bidirectional_attention_unbiased` (`T1` flash in `Fast`, `0-ULP` `Prim::Attention` in `Exact`).
+   - Pre-LN bidirectional transformer layers (`optional a.blk.{i}.attn_k.bias`) run chunked attention (`W = clip.audio.n_window / 2`, positive & even, default `100` -> `W = 50`): full chunks batched `[num_chunks, H, W, D]` + tail chunk `[1, H, T_rem, D]` concatenated along time via `nn::activations::bidirectional_attention_unbiased` (`T1` flash in `Fast`, where `t1_attn_flash_prefill_d64_f32` stages `Q`/`K`/`V` in `half` for hardware `simdgroup_half8x8` + `fast::exp2` online softmax yielding `< 1e-4` synthetic `Fast` vs `Exact` rel. RMS; `0-ULP` `Prim::Attention` in `Exact`).
    - `a.post_ln` -> `AvgPool1d(k=2, s=2)` via zero-copy `(x_even + x_odd) * 0.5` in `F32` (refusing `t < 2` verbatim `"audio avg_pool1d: input length {t} < 2"`) -> `fc_audio` (`mm.a.mlp.{0,2}`, `mm.a.{0,2}`, `mm.a.0`, or `a.proj`) via `Linear::forward_with` -> `F32`.
 
 ---

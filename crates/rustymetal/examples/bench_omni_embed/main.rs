@@ -11,18 +11,19 @@
 //! - Track 4: leak-free synthetic image & video retrieval smoke (`Recall@1`, diagonal cosine margin,
 //!   media-omission/shuffle control across all candidates, and `--f16-baseline <json>` recall delta).
 
+mod audio_tracks;
 mod fixtures;
 
+use audio_tracks::{AudioTrackArgs, run_audio_tracks};
 use fixtures::{
     FIXTURE_32, FixtureRow, Track4Set, apply_task_prefix, check_finite_and_width,
-    compare_map_subset, cosine_and_max_abs, eval_f16_baseline, eval_retrieval_metrics,
-    load_embedding_json_map, synth_fixture_audio, synth_fixture_image, synth_video_frame,
+    cosine_and_max_abs, eval_f16_baseline, eval_retrieval_metrics, eval_track3_ref_coverage,
+    load_embedding_json_map, synth_fixture_image, synth_video_frame,
 };
 use rustymetal::bert::Pooling;
 use rustymetal::embed::{
     EmbedOptions, EmbedPooling, MediaSpan, check_causal_embed_inputs_supported,
-    concat_frame_embeds, embed_inputs_embeds, embed_tokens, expand_media_placeholders,
-    expand_vision_placeholders,
+    concat_frame_embeds, embed_inputs_embeds, embed_tokens, expand_vision_placeholders,
 };
 use rustymetal::encoder::{EncoderModel, is_encoder_path};
 use rustymetal::image::RgbImage;
@@ -55,16 +56,16 @@ options:
   --exact, --t2 / --cpu       Tier T2 bit-exact mode (0-ULP GPU == CPU) / CPU reference
   --dump-fixture / -h, --help Print the 32-item Apache-2.0 fixture summary or this help";
 
-enum LoadedTarget {
+pub(crate) enum LoadedTarget {
     Encoder(Box<EncoderModel>, Option<std::sync::Arc<MediaStore>>),
     Causal(Box<LlamaModel>),
 }
 
 impl LoadedTarget {
     fn hidden_size(&self) -> usize { match self { Self::Encoder(m, _) => m.hidden_size(), Self::Causal(m) => m.config.hidden_size } }
-    fn max_seq_len(&self) -> usize { match self { Self::Encoder(m, _) => m.max_seq_len(), Self::Causal(m) => m.max_position_embeddings.unwrap_or(usize::MAX) } }
-    fn arch_name(&self) -> &str { match self { Self::Encoder(m, _) => m.arch_name(), Self::Causal(_) => "causal" } }
-    fn media(&self) -> Option<&std::sync::Arc<MediaStore>> { match self { Self::Encoder(_, s) => s.as_ref(), Self::Causal(m) => m.media.as_ref() } }
+    pub(crate) fn max_seq_len(&self) -> usize { match self { Self::Encoder(m, _) => m.max_seq_len(), Self::Causal(m) => m.max_position_embeddings.unwrap_or(usize::MAX) } }
+    pub(crate) fn arch_name(&self) -> &str { match self { Self::Encoder(m, _) => m.arch_name(), Self::Causal(_) => "causal" } }
+    pub(crate) fn media(&self) -> Option<&std::sync::Arc<MediaStore>> { match self { Self::Encoder(_, s) => s.as_ref(), Self::Causal(m) => m.media.as_ref() } }
 
     fn attach_vision(&mut self, tok: &Tokenizer, path: &Path, exec: ExecMode, limits: (Option<usize>, Option<usize>)) -> Result<()> {
         match self {
@@ -98,7 +99,7 @@ impl LoadedTarget {
         Ok(())
     }
 
-    fn embed_batch_ids(&self, seqs: &[&[u32]], pooling: Option<Pooling>, dim: Option<usize>) -> Result<Vec<Vec<f32>>> {
+    pub(crate) fn embed_batch_ids(&self, seqs: &[&[u32]], pooling: Option<Pooling>, dim: Option<usize>) -> Result<Vec<Vec<f32>>> {
         match self {
             Self::Encoder(m, _) => {
                 let arr = if seqs.len() == 1 { m.embed(seqs[0], pooling, dim, Some(true))? } else { m.embed_batch(seqs, pooling, dim, Some(true))? };
@@ -113,7 +114,7 @@ impl LoadedTarget {
         }
     }
 
-    fn embed_with_span(&self, tokens: &[u32], span: MediaSpan<'_>, pooling: Option<Pooling>, dim: Option<usize>) -> Result<Vec<f32>> {
+    pub(crate) fn embed_with_span(&self, tokens: &[u32], span: MediaSpan<'_>, pooling: Option<Pooling>, dim: Option<usize>) -> Result<Vec<f32>> {
         let spans = [span];
         match self {
             Self::Encoder(m, _) => m.embed_inputs_embeds(tokens, &spans, pooling, dim, Some(true))?.to_vec(),
@@ -178,21 +179,6 @@ fn encode_frames_and_embed(
     let combined = concat_frame_embeds(&refs)?;
     let vec = target.embed_with_span(&tokens, MediaSpan { modality: Modality::Vision, start: spans[0].0, end: spans[0].1, embeds: &combined }, pooling, dim)?;
     Ok((vec, tokens.len(), combined, frame_counts))
-}
-
-fn encode_audio_and_embed(
-    target: &LoadedTarget, tok: &Tokenizer, prefix: &str, pcm: &[f32], pooling: Option<Pooling>, dim: Option<usize>,
-) -> Result<(Vec<f32>, usize, Array)> {
-    let store = target.media().ok_or_else(|| Error::InvalidArgument("audio projector not attached".into()))?;
-    let marker = store.audio_prompt_marker().ok_or_else(|| Error::InvalidArgument("audio projector not attached".into()))?;
-    let markers = store.audio_marker_ids().ok_or_else(|| Error::InvalidArgument("audio projector not attached".into()))?;
-    let raw = tok.encode(&format!("{prefix}{marker}"), true)?;
-    let embeds = store.encode_audio_pcm(pcm)?;
-    let n_aud = embeds.shape().first().copied().unwrap_or(0);
-    let (tokens, spans) = expand_media_placeholders(&raw, None, Some(markers), &[(Modality::Audio, n_aud)], target.max_seq_len())?;
-    let (_, start, end) = spans[0];
-    let vec = target.embed_with_span(&tokens, MediaSpan { modality: Modality::Audio, start, end, embeds: &embeds }, pooling, dim)?;
-    Ok((vec, tokens.len(), embeds))
 }
 
 fn main() -> Result<()> {
@@ -302,6 +288,7 @@ fn main() -> Result<()> {
     let track_sel = track.as_deref().unwrap_or(if has_any_media { "all" } else { "1" });
     let run_t = |n: &str| track_sel == "all" || track_sel == n;
     let mut records = Vec::new();
+    let mut track3_produced: Vec<(&'static str, Vec<f32>)> = Vec::new();
     let model_name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
     println!("bench_omni_embed: model={model_name} arch={} device={device:?} mode={exec_mode:?} task={task} track={track_sel}", target.arch_name());
 
@@ -382,16 +369,11 @@ fn main() -> Result<()> {
             }
             let raw_bytes: Vec<u8> = v_img.iter().flat_map(|x| x.to_le_bytes()).collect();
             let digest = rustymetal::sha256::format_hex(&rustymetal::sha256::sha256(&raw_bytes));
-            let mut ref_suffix = String::new();
-            if let Some(rp) = ref_embs_path.as_deref() {
-                let ref_map = load_embedding_json_map(rp)?;
-                let (matched, min_cos, ref_ma) = compare_map_subset("track3_ref", &[("track3-img-0", &v_img), ("track3-vid-0", &v_vid)], &ref_map)?;
-                ref_suffix = format!(",\"ref_matched\":{matched},\"ref_min_cosine\":{min_cos:.6},\"ref_max_abs\":{ref_ma:.6}");
-                println!("  [T3] reference comparison ({matched} items): min_cosine={min_cos:.6} max_abs={ref_ma:.3e}");
-            }
+            track3_produced.push(("track3-img-0", v_img));
+            track3_produced.push(("track3-vid-0", v_vid));
             println!("  [T3] video 3-frame concat parity (track3-vid-0): diff_bits={total_diff_bits} max_abs={max_abs:.3e} img0_sha256={digest}");
             records.push(format!(
-                "{{\"bench_kind\":\"embedding_omni\",\"track\":3,\"fixture_id\":\"track3-vid-0\",\"modality\":\"video\",\"frames\":3,\"model\":{model_name:?},\"mode\":{:?},\"all_frames_diff_bits\":{total_diff_bits},\"max_abs\":{max_abs:.6},\"img0_sha256\":{digest:?}{ref_suffix}}}",
+                "{{\"bench_kind\":\"embedding_omni\",\"track\":3,\"fixture_id\":\"track3-vid-0\",\"modality\":\"video\",\"frames\":3,\"model\":{model_name:?},\"mode\":{:?},\"all_frames_diff_bits\":{total_diff_bits},\"max_abs\":{max_abs:.6},\"img0_sha256\":{digest:?}}}",
                 format!("{exec_mode:?}")
             ));
         }
@@ -445,79 +427,37 @@ fn main() -> Result<()> {
     }
 
     if has_audio {
-        let aud_items: Vec<&FixtureRow> = FIXTURE_32.iter().filter(|it| it.1 == "audio").collect();
-        if run_t("2") {
-            for secs in [10usize, 30] {
-                let pcm = synth_fixture_audio(0, secs);
-                for _ in 0..warmup { let _ = encode_audio_and_embed(&target, &tok, "Document: ", &pcm, pooling, dimensions)?; }
-                let (mut times, mut a_toks) = (Vec::with_capacity(iters), 0usize);
-                for _ in 0..iters {
-                    let t0 = Instant::now();
-                    a_toks = encode_audio_and_embed(&target, &tok, "Document: ", &pcm, pooling, dimensions)?.1;
-                    times.push(t0.elapsed().as_secs_f64() * 1e3);
-                }
-                times.sort_by(f64::total_cmp);
-                let med = times[times.len() / 2];
-                let rtfx = (secs as f64) / (med / 1e3).max(1e-9);
-                println!("  [T2] audio ({secs}s 16kHz, {a_toks} toks): {med:7.2} ms/clip (RTFx={rtfx:.1}x)");
-                records.push(format!(
-                    "{{\"bench_kind\":\"embedding_omni\",\"track\":2,\"modality\":\"audio\",\"duration_s\":{secs},\"model\":{model_name:?},\"arch\":{:?},\"mode\":{:?},\"tokens\":{a_toks},\"ms_per_item\":{med:.3},\"rtfx\":{rtfx:.2}}}",
-                    target.arch_name(), format!("{exec_mode:?}")
-                ));
-            }
-        }
-        if run_t("3") {
-            let pcm_1s = synth_fixture_audio(0, 1);
-            let wav_bytes = rustymetal::audio::encode_pcm16_wav_16k(&pcm_1s);
-            let dec_pcm = rustymetal::audio::decode_wav_mono_16k(&wav_bytes)?;
-            let (v_a, _, ea) = encode_audio_and_embed(&target, &tok, "Document: ", &dec_pcm, pooling, dimensions)?;
-            let (v_b, _, eb) = encode_audio_and_embed(&target, &tok, "Document: ", &dec_pcm, pooling, dimensions)?;
-            let _ = check_finite_and_width("track3_audio", &[v_a.clone(), v_b.clone()])?;
-            let (sa, sb) = (ea.to_vec()?, eb.to_vec()?);
-            let diff_bits = sa.iter().zip(&sb).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-            if exec_mode == ExecMode::Exact && diff_bits != 0 {
-                return Err(Error::Internal(format!("Track 3 Exact audio parity failed: {diff_bits} differing bits")));
-            }
-            let raw_bytes: Vec<u8> = v_a.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let digest = rustymetal::sha256::format_hex(&rustymetal::sha256::sha256(&raw_bytes));
-            let mut ref_suffix = String::new();
-            if let Some(rp) = ref_embs_path.as_deref() {
-                let ref_map = load_embedding_json_map(rp)?;
-                if ref_map.contains_key("track3-aud-0") {
-                    let (matched, min_cos, ref_ma) = compare_map_subset("track3_aud_ref", &[("track3-aud-0", &v_a)], &ref_map)?;
-                    ref_suffix = format!(",\"ref_matched\":{matched},\"ref_min_cosine\":{min_cos:.6},\"ref_max_abs\":{ref_ma:.6}");
-                }
-            }
-            println!("  [T3] audio 1s WAV parity (track3-aud-0): diff_bits={diff_bits} aud0_sha256={digest}");
-            records.push(format!(
-                "{{\"bench_kind\":\"embedding_omni\",\"track\":3,\"fixture_id\":\"track3-aud-0\",\"modality\":\"audio\",\"model\":{model_name:?},\"mode\":{:?},\"diff_bits\":{diff_bits},\"aud0_sha256\":{digest:?}{ref_suffix}}}",
-                format!("{exec_mode:?}")
-            ));
-        }
-        if run_t("4") {
-            let doc_only_ids = tok.encode("Document: ", true)?;
-            let doc_only = target.embed_batch_ids(&[doc_only_ids.as_slice()], pooling, dimensions)?.swap_remove(0);
-            let (mut cands, mut queries) = (Vec::with_capacity(aud_items.len()), Vec::with_capacity(aud_items.len()));
-            for (idx, it) in aud_items.iter().enumerate() {
-                let pcm = synth_fixture_audio(idx, 1);
-                cands.push(encode_audio_and_embed(&target, &tok, "Document: ", &pcm, pooling, dimensions)?.0);
-                let q_ids = tok.encode(&format!("Query: {}", it.3), true)?;
-                queries.push(target.embed_batch_ids(&[q_ids.as_slice()], pooling, dimensions)?.swap_remove(0));
-            }
-            let _ = check_finite_and_width("t4_aud_cand", &cands)?;
-            let (mut min_omit, mut max_omit) = (f32::INFINITY, 0.0f32);
-            for (ci, c) in cands.iter().enumerate() {
-                let (_, d) = cosine_and_max_abs(c, &doc_only, &format!("t4_aud_omit[{ci}]"))?;
-                min_omit = min_omit.min(d);
-                max_omit = max_omit.max(d);
-            }
-            let (r1, hits, margin, shuf) = eval_retrieval_metrics(&queries, &cands)?;
-            println!("  [T4] leak-free audio R@1={r1:.3} ({hits}/{}) margin={margin:+.4} shuf={shuf:.3} omit=[{min_omit:.3e},{max_omit:.3e}]", aud_items.len());
-            records.push(format!(
-                "{{\"bench_kind\":\"embedding_omni\",\"track\":4,\"modality\":\"audio\",\"model\":{model_name:?},\"mode\":{:?},\"aud_recall_at_1\":{r1:.4},\"aud_diag_margin\":{margin:.6},\"aud_shuffled_recall_at_1\":{shuf:.4},\"aud_min_omission_delta\":{min_omit:.6},\"aud_max_omission_delta\":{max_omit:.6}}}",
-                format!("{exec_mode:?}")
-            ));
-        }
+        run_audio_tracks(
+            &AudioTrackArgs {
+                target: &target,
+                tok: &tok,
+                model_name,
+                exec_mode,
+                pooling,
+                dimensions,
+                warmup,
+                iters,
+                track_sel,
+                f16_base_path: f16_base_path.as_deref(),
+            },
+            &mut records,
+            &mut track3_produced,
+        )?;
+    }
+
+    if run_t("3") && !track3_produced.is_empty() && let Some(rp) = ref_embs_path.as_deref() {
+        let ref_map = load_embedding_json_map(rp)?;
+        let pairs: Vec<(&str, &Vec<f32>)> = track3_produced.iter().map(|(id, v)| (*id, v)).collect();
+        let cov = eval_track3_ref_coverage("track3_ref", &pairs, &ref_map)?;
+        let missing_json: Vec<String> = cov.missing.iter().map(|k| format!("{k:?}")).collect();
+        println!(
+            "  [T3] reference coverage ({}/{} active items, missing={:?}): min_cosine={:.6} max_abs={:.3e}",
+            cov.matched, pairs.len(), cov.missing, cov.min_cos, cov.max_abs
+        );
+        records.push(format!(
+            "{{\"bench_kind\":\"embedding_omni\",\"track\":3,\"modality\":\"reference_coverage\",\"model\":{model_name:?},\"mode\":{:?},\"ref_matched\":{},\"ref_total\":{},\"ref_missing\":[{}],\"ref_min_cosine\":{:.6},\"ref_max_abs\":{:.6}}}",
+            format!("{exec_mode:?}"), cov.matched, pairs.len(), missing_json.join(","), cov.min_cos, cov.max_abs
+        ));
     }
 
     if let Some(lp) = log_path {

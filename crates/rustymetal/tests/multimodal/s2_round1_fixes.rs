@@ -10,7 +10,7 @@
 //!   and multi-frame HTTP `/v1/embeddings` `0-ULP` parity on both causal and EuroBERT hosts.
 
 use crate::tmp_path::TmpPath;
-use rustymetal::alloc::{kernel_profile, set_kernel_profile};
+use crate::{KernelProfileGuard, PROFILE_LOCK};
 use rustymetal::bert::{BertArch, BertConfig, BertModel, GeluKind, Pooling};
 use rustymetal::embed::{
     EmbedOptions, EmbedPooling, MediaSpan, check_causal_embed_inputs_supported, concat_frame_embeds,
@@ -40,31 +40,10 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 
-#[path = "../support/gemma4_safetensors.rs"]
-mod gemma4_safetensors;
+use crate::gemma4_safetensors;
 use crate::qwen4_vision::tiny_qwen4;
-
-static PROFILE_LOCK: Mutex<()> = Mutex::new(());
-
-struct KernelProfileGuard;
-impl KernelProfileGuard {
-    fn on() -> Self {
-        set_kernel_profile(true);
-        let _ = kernel_profile();
-        Self
-    }
-    fn drain(&self) -> Vec<(String, usize, f64)> {
-        kernel_profile()
-    }
-}
-impl Drop for KernelProfileGuard {
-    fn drop(&mut self) {
-        let _ = kernel_profile();
-        set_kernel_profile(false);
-    }
-}
 
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()

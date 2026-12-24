@@ -191,12 +191,13 @@ fn load_conv1d_linear(g: &Gguf, name: &str, c_out: usize, c_in: usize) -> Result
         .try_transpose(&[0, 2, 1])?
         .try_contiguous()?
         .try_reshape(&[c_out, 3 * c_in])?;
+    w_flat.eval()?;
     let bias = Some(tensor_f32(g, &format!("{name}.bias"))?);
     Ok(Linear::Dense { w: w_flat, bias })
 }
 
 /// Host T0 Whisper sinusoidal positional embedding table `[max_pos, n_embd]` (zero libm / FMA).
-fn sinusoidal_pos_table(max_pos: usize, n_embd: usize, dev: Device) -> Result<Array> {
+pub fn sinusoidal_pos_table(max_pos: usize, n_embd: usize, dev: Device) -> Result<Array> {
     let half = n_embd / 2;
     let mut vals = vec![0.0f32; max_pos * n_embd];
     let denom = if half > 1 { (half - 1) as f64 } else { 1.0 };
@@ -377,6 +378,43 @@ impl WhisperAudio {
         Ok(WhisperAudio { conv1, conv2, pos_embd, gelu, layers, post_ln, proj })
     }
 
+    /// Validate mel frame count against the `<= 1500` output-token cap, `AvgPool1d` minimum length,
+    /// and positional embedding table rows BEFORE allocating any Conv1 buffers.
+    pub(super) fn plan_mel_frames(&self, c: &AudioConfig, t_in: usize) -> Result<usize> {
+        let n_tokens = super::wav::audio_tokens_for_mel_frames(t_in, c.stack_factor)?;
+        let t_out = t_in.div_ceil(2);
+        let max_pos = self.pos_embd.shape()[0];
+        if t_out > max_pos {
+            return Err(Error::InvalidArgument(format!(
+                "audio sequence length {t_out} exceeds position table length {max_pos}"
+            )));
+        }
+        Ok(n_tokens)
+    }
+
+    /// Execute the validated Conv1 (host im2col) + Conv2 (device stride-2 im2col) stem, returning
+    /// `(conv1_pre_gelu, conv2_pre_gelu, conv2_post_gelu)`.
+    pub(super) fn forward_stem(
+        &self,
+        c: &AudioConfig,
+        mel_data: &[f32],
+        t_in: usize,
+        dev: Device,
+        mm: MatmulImpl,
+    ) -> Result<(Array, Array, Array)> {
+        let _ = self.plan_mel_frames(c, t_in)?;
+        // 1. Conv1 (128 -> n_embd, k=3, s=1, p=1): host im2col [T_in, 384] -> 1 Linear::forward_with + GELU.
+        let col1 = mel::im2col_conv1_k3_s1_p1(mel_data, t_in, c.num_mel_bins)?;
+        let x_col1 = Array::from_slice(&col1, &[t_in, 3 * c.num_mel_bins], dev)?;
+        let c1 = self.conv1.forward_with(&x_col1, mm)?;
+        let c1_act = apply_gelu_variant(&c1, self.gelu)?;
+
+        // 2. Conv2 (n_embd -> n_embd, k=3, s=2, p=1): GPU Concat + stride-2 Views + Linear::forward_with + GELU.
+        let c2 = conv1d_checked(&c1_act, &self.conv2, 3, 2, mm)?;
+        let c2_act = apply_gelu_variant(&c2, self.gelu)?;
+        Ok((c1, c2, c2_act))
+    }
+
     /// Encode row-major `F32 [t_in, 128]` log-mel spectrogram into `F32 [n_tokens, projection_dim]`.
     pub(super) fn forward(
         &self,
@@ -390,24 +428,10 @@ impl WhisperAudio {
             ExecMode::Fast => MatmulImpl::Fast,
             _ => MatmulImpl::Exact,
         };
-        // 1. Conv1 (128 -> n_embd, k=3, s=1, p=1): host im2col [T_in, 384] -> 1 Linear::forward_with + GELU.
-        let col1 = mel::im2col_conv1_k3_s1_p1(mel_data, t_in, c.num_mel_bins)?;
-        let x_col1 = Array::from_slice(&col1, &[t_in, 3 * c.num_mel_bins], dev)?;
-        let x = self.conv1.forward_with(&x_col1, mm)?;
-        let x = apply_gelu_variant(&x, self.gelu)?;
-
-        // 2. Conv2 (n_embd -> n_embd, k=3, s=2, p=1): GPU Concat + stride-2 Views + Linear::forward_with + GELU.
-        let x = conv1d_checked(&x, &self.conv2, 3, 2, mm)?;
-        let mut x = apply_gelu_variant(&x, self.gelu)?;
+        let (_, _, mut x) = self.forward_stem(c, mel_data, t_in, dev, mm)?;
         let t_out = x.shape()[0];
 
-        // 3. Add positional embeddings once after Conv2 + GELU.
-        let max_pos = self.pos_embd.shape()[0];
-        if t_out > max_pos {
-            return Err(Error::InvalidArgument(format!(
-                "audio sequence length {t_out} exceeds position table length {max_pos}"
-            )));
-        }
+        // 3. Add positional embeddings once after Conv2 + GELU (bounds checked in `plan_mel_frames`).
         let pos = self.pos_embd.try_slice(0, 0, t_out)?;
         let pos = if pos.dtype() == x.dtype() { pos } else { pos.try_astype(x.dtype())? };
         x = x.try_binary(&pos, BinaryOp::Add)?;

@@ -113,6 +113,13 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     );
     let weight_bytes = model.weight_bytes();
 
+    if parsed.audio.len() > rustymetal::audio::MAX_AUDIO_CLIPS_PER_REQUEST {
+        return Err(Error::InvalidArgument(format!(
+            "{} audio clips in one request (at most {})",
+            parsed.audio.len(),
+            rustymetal::audio::MAX_AUDIO_CLIPS_PER_REQUEST
+        )));
+    }
     // image & audio input: the projector(s), placeholders before the prompt text
     let store = if !parsed.mmproj.is_empty() {
         rustymetal::mmproj::validate_image_token_limits(parsed.img_min, parsed.img_max)?;

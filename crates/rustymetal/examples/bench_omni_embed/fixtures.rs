@@ -250,20 +250,91 @@ pub fn eval_retrieval_metrics(queries: &[Vec<f32>], candidates: &[Vec<f32>]) -> 
     Ok((hits as f64 / n.max(1) as f64, hits, margin, shuf_hits as f64 / n.max(1) as f64))
 }
 
-pub fn compare_map_subset(label: &str, produced: &[(&str, &Vec<f32>)], ref_map: &HashMap<String, Vec<f32>>) -> Result<(usize, f64, f32)> {
+pub struct Track3RefCoverage {
+    pub matched: usize,
+    pub missing: Vec<String>,
+    pub min_cos: f64,
+    pub max_abs: f32,
+}
+
+/// Evaluate `--reference-embeddings` across all active Track 3 fixture IDs, surfacing any missing
+/// keys explicitly instead of silently omitting them (fails closed if 0 active keys match).
+pub fn eval_track3_ref_coverage(
+    label: &str,
+    produced: &[(&str, &Vec<f32>)],
+    ref_map: &HashMap<String, Vec<f32>>,
+) -> Result<Track3RefCoverage> {
     let (mut matched, mut min_cos, mut max_abs) = (0usize, 1.0f64, 0.0f32);
+    let mut missing = Vec::new();
     for &(id, vec) in produced {
         if let Some(rv) = ref_map.get(id) {
             let (cos, ma) = cosine_and_max_abs(vec, rv, &format!("{label}:{id}"))?;
             min_cos = min_cos.min(cos);
             max_abs = max_abs.max(ma);
             matched += 1;
+        } else {
+            missing.push(id.to_string());
         }
     }
     if matched == 0 {
         return Err(Error::InvalidArgument(format!("{label}: no matching fixture IDs found in reference JSON")));
     }
-    Ok((matched, min_cos, max_abs))
+    Ok(Track3RefCoverage { matched, missing, min_cos, max_abs })
+}
+
+pub fn compare_map_subset(label: &str, produced: &[(&str, &Vec<f32>)], ref_map: &HashMap<String, Vec<f32>>) -> Result<(usize, f64, f32)> {
+    let cov = eval_track3_ref_coverage(label, produced, ref_map)?;
+    Ok((cov.matched, cov.min_cos, cov.max_abs))
+}
+
+pub struct F16AudioBaselineResult {
+    pub aud_r1: f64,
+    pub vec_stats: Option<(f64, f32)>,
+}
+
+/// Validate a complete Track 4 F16 audio baseline (either `{queries, candidates}` vectors covering
+/// every scored `aud-*` ID, or a report `{fixture_ids, audio_recall_at_1}`). Refuses partial baselines.
+pub fn eval_f16_audio_baseline(
+    path: &Path,
+    aud_ids: &[&str],
+    aud_cands: &[Vec<f32>],
+) -> Result<F16AudioBaselineResult> {
+    let text = std::fs::read_to_string(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+    let root = rustymetal::json::parse(&text).map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
+    if root.as_object().is_none() {
+        return Err(Error::InvalidArgument("track4_f16_aud: baseline JSON must be an object".into()));
+    }
+    if let (Some(qs), Some(cs)) = (root.get("queries").and_then(|v| v.as_object()), root.get("candidates").and_then(|v| v.as_object())) {
+        let qm = parse_vec_map_obj(qs, "f16_aud_queries")?;
+        let cm = parse_vec_map_obj(cs, "f16_aud_candidates")?;
+        let (mut qv, mut cv) = (Vec::with_capacity(aud_ids.len()), Vec::with_capacity(aud_ids.len()));
+        for &id in aud_ids {
+            qv.push(qm.get(id).ok_or_else(|| Error::InvalidArgument(format!("track4_f16_aud: missing audio query {id:?}")))?.clone());
+            cv.push(cm.get(id).ok_or_else(|| Error::InvalidArgument(format!("track4_f16_aud: missing audio candidate {id:?}")))?.clone());
+        }
+        let (aud_r1, _, _, _) = eval_retrieval_metrics(&qv, &cv)?;
+        let pairs: Vec<(&str, &Vec<f32>)> = aud_ids.iter().copied().zip(aud_cands).collect();
+        let (_, min_cos, max_abs) = compare_map_subset("track4_f16_aud", &pairs, &cm)?;
+        return Ok(F16AudioBaselineResult { aud_r1, vec_stats: Some((min_cos, max_abs)) });
+    }
+    if let (Some(aud_r1), Some(ids_arr)) = (
+        root.get("audio_recall_at_1").and_then(|v| v.as_f64()),
+        root.get("fixture_ids").and_then(|v| v.as_array()),
+    ) {
+        if !aud_r1.is_finite() || !(0.0..=1.0).contains(&aud_r1) {
+            return Err(Error::InvalidArgument("track4_f16_aud: audio_recall_at_1 must be in 0..=1".into()));
+        }
+        let present: HashSet<&str> = ids_arr.iter().filter_map(|v| v.as_str()).collect();
+        for &id in aud_ids {
+            if !present.contains(id) {
+                return Err(Error::InvalidArgument(format!("track4_f16_aud: baseline report missing fixture_id {id:?}")));
+            }
+        }
+        return Ok(F16AudioBaselineResult { aud_r1, vec_stats: None });
+    }
+    Err(Error::InvalidArgument(
+        "track4_f16_aud: baseline JSON must contain complete {queries, candidates} or {fixture_ids, audio_recall_at_1}".into(),
+    ))
 }
 
 pub struct F16BaselineResult {

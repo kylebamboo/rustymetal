@@ -1,11 +1,42 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Consolidated vision, audio, image, and multimodal embedding suite.
 
+use rustymetal::alloc::{kernel_profile, set_kernel_profile};
+use std::sync::Mutex;
+
+/// Process-global guard serializing all `ExecMode::Fast` GPU runs & kernel-profile captures across
+/// tests in this binary (prevents concurrent `--test-threads` interference in `PROFILE_TABLE`).
+pub(crate) static PROFILE_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) struct KernelProfileGuard;
+
+impl KernelProfileGuard {
+    pub(crate) fn on() -> Self {
+        set_kernel_profile(true);
+        let _ = kernel_profile();
+        Self
+    }
+
+    pub(crate) fn drain(&self) -> Vec<(String, usize, f64)> {
+        kernel_profile()
+    }
+}
+
+impl Drop for KernelProfileGuard {
+    fn drop(&mut self) {
+        let _ = kernel_profile();
+        set_kernel_profile(false);
+    }
+}
+
+#[path = "../support/gemma4_safetensors.rs"]
+pub(crate) mod gemma4_safetensors;
 #[path = "../support/tmp_path.rs"]
 pub(crate) mod tmp_path;
 
 mod audio_encoder;
 mod audio_mel;
+mod audio_round1_fixes;
 mod audio_wav_safety;
 mod image_decode;
 mod image_webp;
