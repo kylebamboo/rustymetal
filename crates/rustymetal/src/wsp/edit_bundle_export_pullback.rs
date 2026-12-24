@@ -3,8 +3,8 @@
 //! Gemma 4 post-norm + `layer_output_scale` gains and Inkling 2 short-conv gains without GPU init,
 //! and fails closed (`Error::Unsupported`) when unrecognized pullback tensors are present.
 
-use super::ops_extract::BaseModelHeaders;
 use super::super::targets::EditModule;
+use super::headers::BaseModelHeaders;
 use crate::gguf::{GgmlType, Gguf, Value};
 use crate::json::Json;
 use crate::safetensors::{parse_header_from_file, read_tensor_bytes_unmapped};

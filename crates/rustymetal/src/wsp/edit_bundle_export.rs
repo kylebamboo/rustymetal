@@ -4,6 +4,8 @@
 //! - `gguf-lora`: `llama.cpp`-compatible LoRA `.gguf` (`GgufWriter`)
 //! - `edit-safetensors`: `layer<N>.<module>.{P,Q}` low-rank bundle (`F32` or `BF16`)
 
+#[path = "edit_bundle_export_headers.rs"]
+mod headers;
 #[path = "edit_bundle_export_ops.rs"]
 mod ops_extract;
 #[path = "edit_bundle_export_pullback.rs"]
@@ -25,7 +27,8 @@ use crate::wsp::report::{ParsedReplayOp, parse_edits_json_v2};
 use crate::wsp::session::DEFAULT_COLLINEARITY_FLOOR;
 use crate::wsp::state::{ParsedSessionState, SESSION_JSON_FORMAT};
 use crate::{Error, Result};
-use ops_extract::{open_base_headers, ops_to_scaled_entries};
+use headers::open_base_headers;
+use ops_extract::ops_to_scaled_entries;
 use reference::fp::f32_to_bf16;
 use std::path::{Path, PathBuf};
 
