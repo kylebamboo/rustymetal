@@ -16,7 +16,7 @@ use rustymetal::serve::{
     fail_draft_picks_after_token_for_tests, fail_next_draft_cache_resets_for_tests, fail_next_lone_draft_steps_for_tests, serve_with_listener_spec,
 };
 use rustymetal::tokenizer::Tokenizer;
-use rustymetal::{Array, Device, Dtype};
+use rustymetal::{Array, Device, Dtype, Error};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -254,6 +254,31 @@ fn no_spec() -> SpecConfig {
 
 fn eager_draft() -> SpecConfig {
     SpecConfig { draft_p_min: 0.0, draft_max: 5, ..no_spec() }
+}
+
+#[test]
+fn draft_model_refuses_explicit_positive_mtp_depth() {
+    let model = build_tiny_model(Device::Cpu, TARGET_SEED, V);
+    let tok = build_chatml_tokenizer();
+    let start = |mtp_draft_k| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Stop at draft validation if the MTP check accepts the configuration.
+        let kv_config = KvCacheConfig { window: Some(128), ..Default::default() };
+        let cfg = ServeConfig { mtp_draft_k, kv_config, ..ServeConfig::default() };
+        serve_with_listener_spec(listener, &model, Some(&model), &tok, cfg, None)
+    };
+    assert!(matches!(
+        start(Some(2)),
+        Err(Error::InvalidArgument(ref message))
+            if message == "--mtp cannot be combined with --draft-model (choose one speculative decoder)"
+    ));
+    for k in [None, Some(0)] {
+        assert!(matches!(
+            start(k),
+            Err(Error::Unsupported(ref message))
+                if message == "--draft-model is not supported with --kv-window (ring KV cannot rewind)"
+        ));
+    }
 }
 
 #[test]
