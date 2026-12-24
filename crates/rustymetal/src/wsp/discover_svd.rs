@@ -27,18 +27,39 @@ pub(super) const CONTRAST_ENERGY_TOL: f64 = 1e-12;
 
 /// Maximum contrastive prompts / sample vectors per cohort (`<= 64`).
 pub(crate) const MAX_CONTRASTIVE_SAMPLES: usize = 64;
-/// Feature strip width `C` (`<= 256` features per strip).
+/// Feature strip width `C` (`<= 256` features per strip; per-token readback scratch `<= 1.5 KiB`).
 pub(super) const STRIP_WIDTH: usize = 256;
-/// Hard cap on any single host `Array::to_vec()` readback (`65,536 f32s = 256 KiB`).
-pub(super) const MAX_READBACK_ELEMS: usize = 65_536;
 /// Micro-batch column count when materializing `F_pos = X A_pos` for `W * F_pos` (`<= 512 KiB`).
 pub(super) const F_POS_MICRO_BATCH: usize = 4;
-/// Output-row band cap for `BF16/F16 -> F32` weight casts during Exact projections (`1 MiB`).
-pub(super) const MAX_WEIGHT_BAND_BYTES: usize = 1024 * 1024;
-/// Exact host reservation for `symmetric_jacobi_eigh_t0` of size `m x m` (`a` + `v` + Vec headers).
+/// Output-row band cap for `BF16/F16 -> F32` weight casts during Exact projections (`256 KiB`).
+pub(super) const MAX_WEIGHT_BAND_BYTES: usize = 256 * 1024;
+/// Exact host reservation for `symmetric_jacobi_eigh_t0` of size `m x m`
+/// (`a` + `v` = `2 * m^2 * 8`, plus `v`/`evecs` Vec headers + sort `pairs` + `evals` = `m * 72`).
 #[inline]
 pub(super) fn eigh_work_bytes(m: usize) -> Option<usize> {
-    m.checked_mul(m)?.checked_mul(16)?.checked_add(m.checked_mul(24)?)
+    m.checked_mul(m)?.checked_mul(16)?.checked_add(m.checked_mul(72)?)
+}
+
+/// Full simultaneous CPU evaluator staging bytes for one output-row band of `W * rhs`:
+/// `cast_stage = 3 * w_band_bytes` (input `bits_of` + `Vec<u32>` + `w_band_f32` when `dtype != F32`),
+/// `matmul_stage = 2 * w_band_bytes + rhs_bytes + 2 * y_band_bytes` (`w_band_f32` + CPU `a_bits`/`b_bits`
+/// + output `Array` + reused `read_f32_with_scratch` host buffer).
+#[inline]
+pub(super) fn weight_band_stage_bytes(
+    rows: usize,
+    in_dim: usize,
+    cols: usize,
+    needs_cast: bool,
+) -> Option<usize> {
+    let w_band_bytes = rows.checked_mul(in_dim)?.checked_mul(4)?;
+    let rhs_bytes = in_dim.checked_mul(cols)?.checked_mul(4)?;
+    let y_band_bytes = rows.checked_mul(cols)?.checked_mul(4)?;
+    let cast_stage = if needs_cast { w_band_bytes.checked_mul(3)? } else { 0 };
+    let matmul_stage = w_band_bytes
+        .checked_mul(2)?
+        .checked_add(rhs_bytes)?
+        .checked_add(y_band_bytes.checked_mul(2)?)?;
+    Some(cast_stage.max(matmul_stage))
 }
 
 /// Per-target Pass-1 -> Pass-2 carry columns stored in `F64` or compacted column-by-column to `F32`.
@@ -154,12 +175,9 @@ pub(crate) fn gram_transient_peak_bytes(
     let m_max = in_dim.min(n_max);
     let p_max = max_nh.checked_add(rank)?.min(m_max);
     let strip_w = in_dim.clamp(1, STRIP_WIDTH);
-    let max_b = bh.max(bb).max(1);
-    let read_elems = max_b
-        .checked_mul(seq_len.max(1))
-        .and_then(|v| v.checked_mul(strip_w))
-        .map_or(MAX_READBACK_ELEMS, |v| v.min(MAX_READBACK_ELEMS));
-    let readback_b = read_elems.checked_mul(4)?;
+    // Per-token contiguous `[1, 1, w]` readback via `read_f32_with_scratch`: `w * 4 + w * 2 = w * 6`.
+    let readback_b = strip_w.checked_mul(6)?;
+    let mu_dummy_b = strip_w.checked_mul(8)?;
     let mu_b = in_dim.checked_mul(8)?;
     let r_bytes = m_max.checked_mul(n_max)?.checked_mul(8)?;
     let strip_x = n_max.checked_mul(strip_w)?.checked_mul(8)?;
@@ -167,9 +185,10 @@ pub(crate) fn gram_transient_peak_bytes(
     let e_pos = p_max.checked_mul(m_max)?.checked_mul(8)?;
     let mb = p_max.clamp(1, F_POS_MICRO_BATCH);
     let band_rows = (MAX_WEIGHT_BAND_BYTES / (in_dim.max(1).checked_mul(4)?)).clamp(1, out_dim.max(1));
-    let w_band_cast = band_rows.checked_mul(in_dim)?.checked_mul(4)?;
+    let p3_band_stage = weight_band_stage_bytes(band_rows, in_dim, mb, true)?;
+    let p4_band_stage = weight_band_stage_bytes(band_rows, in_dim, rank, true)?;
 
-    // Phase 1: TSQR stack + v_buf + strip_x + readback, or stack + r_mat extraction.
+    // Phase 1: TSQR stack + v_buf + strip_x + per-token readback, or stack + r_mat extraction.
     let tsqr_rows = m_max.checked_add(strip_w)?;
     let tsqr_stack = tsqr_rows.checked_mul(n_max)?.checked_mul(8)?;
     let v_buf = tsqr_rows.checked_mul(8)?;
@@ -189,23 +208,19 @@ pub(crate) fn gram_transient_peak_bytes(
         .checked_add(eigh_m)?
         .checked_add(c_diff.max(a_pos.checked_add(e_pos)?))?;
 
-    // Phase 3: banded W * F_pos -> c_full -> g_pos_w -> eigh(p) -> b_r.
+    // Phase 3: banded W * F_pos (full CPU evaluator staging) -> c_full -> g_pos_w -> eigh(p) -> b_r.
     let c_full = p_max.checked_mul(out_dim)?.checked_mul(4)?;
     let f_mb = in_dim.checked_mul(mb)?.checked_mul(4)?;
-    let y_band_p3 = band_rows.checked_mul(mb)?.checked_mul(4)?;
     let g_pw = p_max.checked_mul(p_max)?.checked_mul(8)?;
     let base_p3 = mu_b.checked_add(r_bytes)?.checked_add(e_pos)?.checked_add(a_pos)?;
     let p3_fill = base_p3
         .checked_add(c_full)?
         .checked_add(f_mb)?
         .checked_add(strip_x)?
+        .checked_add(mu_dummy_b)?
         .checked_add(readback_b)?;
     let p3_copy = base_p3.checked_add(c_full)?.checked_add(f_mb.checked_mul(2)?)?;
-    let p3_band = base_p3
-        .checked_add(c_full)?
-        .checked_add(f_mb)?
-        .checked_add(w_band_cast)?
-        .checked_add(y_band_p3)?;
+    let p3_band = base_p3.checked_add(c_full)?.checked_add(f_mb)?.checked_add(p3_band_stage)?;
     let p3_gram = base_p3.checked_add(c_full)?.checked_add(g_pw)?;
     let b_r = rank.checked_mul(n_max)?.checked_mul(8)?;
     let p3_eigh = base_p3
@@ -220,15 +235,14 @@ pub(crate) fn gram_transient_peak_bytes(
         .checked_add(b_r)?
         .checked_add(v_cols)?
         .checked_add(strip_x)?
+        .checked_add(mu_dummy_b)?
         .checked_add(readback_b)?;
     let q_f32 = rank.checked_mul(in_dim)?.checked_mul(4)?;
     let p_f32 = rank.checked_mul(out_dim)?.checked_mul(4)?;
-    let y_band_p4 = band_rows.checked_mul(rank)?.checked_mul(4)?;
     let p4b = v_cols
         .checked_add(q_f32.checked_mul(2)?)?
         .checked_add(p_f32)?
-        .checked_add(w_band_cast)?
-        .checked_add(y_band_p4)?;
+        .checked_add(p4_band_stage)?;
     let comp_scratch = in_dim.checked_mul(4)?;
 
     Some(p1.max(p2).max(p3).max(p4a).max(p4b).max(comp_scratch))
@@ -521,25 +535,31 @@ pub(super) fn project_weight_banded_exact(
         .checked_mul(4)
         .ok_or_else(|| Error::Format("wsp discover: weight row byte overflow".into()))?;
     let band_rows = (MAX_WEIGHT_BAND_BYTES / row_bytes).clamp(1, out_dim.max(1));
+    let mut y_buf = Vec::new();
+    let mut y_u16 = Vec::new();
     let mut r0 = 0usize;
     while r0 < out_dim {
         let r1 = (r0 + band_rows).min(out_dim);
         let rows = r1 - r0;
-        let cast_bytes = if needs_cast { rows * in_dim * 4 } else { 0 };
-        let y_bytes = rows * cols * 4;
-        tracker.reserve_transient(cast_bytes + y_bytes)?;
+        let stage_bytes = weight_band_stage_bytes(rows, in_dim, cols, needs_cast)
+            .ok_or_else(|| Error::Format("wsp discover: weight band staging size overflow".into()))?;
+        tracker.reserve_transient(stage_bytes)?;
         let res = (|| -> Result<()> {
             let w_band = if r0 == 0 && r1 == out_dim { w_arr.clone() } else { w_arr.try_slice(0, r0, r1)? };
             let w_band_f32 = if needs_cast { w_band.try_astype(Dtype::F32)? } else { w_band };
             let y_band = MatmulImpl::Exact.matmul(&w_band_f32, rhs_arr)?;
             crate::eval(&[&y_band])?;
-            let y_flat = y_band.to_vec()?;
-            if y_flat.len() != rows * cols || y_flat.iter().any(|v| !v.is_finite()) {
+            y_band.read_f32_with_scratch(&mut y_buf, &mut y_u16)?;
+            drop(y_band);
+            drop(w_band_f32);
+            if y_buf.len() != rows * cols || y_buf.iter().any(|v| !v.is_finite()) {
                 return Err(Error::Format("wsp discover: non-finite or misshaped Exact projection output".into()));
             }
-            on_band(r0, r1, &y_flat)
+            on_band(r0, r1, &y_buf)
         })();
-        tracker.release_transient(cast_bytes + y_bytes);
+        y_buf.clear();
+        y_buf.shrink_to_fit();
+        tracker.release_transient(stage_bytes);
         res?;
         r0 = r1;
     }

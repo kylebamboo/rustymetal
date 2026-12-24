@@ -210,10 +210,11 @@ fn compute_weight_aware_gram_t0(
             tracker.reserve_transient(f_mb_bytes)?;
             let f_mb_res = (|| -> Result<Vec<f32>> {
                 let mut f_mb = try_vec_f32(in_dim * mb, "f_mb_f32")?;
-                tracker.reserve_transient(strip_bytes)?;
+                let fill_bytes = strip_bytes + strip_w * 8;
+                tracker.reserve_transient(fill_bytes)?;
                 let strip_res = (|| -> Result<()> {
                     let mut strip_x = try_vec_f64(n * strip_w, "f_mb_strip")?;
-                    let mut mu_dummy = vec![0.0_f64; strip_w];
+                    let mut mu_dummy = try_vec_f64(strip_w, "f_mb_mu_dummy")?;
                     let mut c0 = 0usize;
                     while c0 < in_dim {
                         let c1 = (c0 + STRIP_WIDTH).min(in_dim);
@@ -242,7 +243,7 @@ fn compute_weight_aware_gram_t0(
                     }
                     Ok(())
                 })();
-                tracker.release_transient(strip_bytes);
+                tracker.release_transient(fill_bytes);
                 strip_res?;
                 Ok(f_mb)
             })();
@@ -384,12 +385,19 @@ pub(crate) fn solve_gram_contrastive_t0(
     ) {
         Ok(modes) => modes,
         Err(e) => {
+            drop(r_mat);
+            drop(mu_b);
             tracker.release_transient(mu_bytes + r_bytes);
             return Err(e);
         }
     };
     let p = a_pos.len();
     if p == 0 {
+        drop(a_pos);
+        drop(e_pos);
+        drop(lam_pos);
+        drop(r_mat);
+        drop(mu_b);
         tracker.release_transient(mu_bytes + r_bytes);
         return empty_outcome(tracker);
     }
@@ -465,6 +473,11 @@ pub(crate) fn solve_gram_contrastive_t0(
     if keep == 0 {
         drop(z_vecs);
         drop(w_evals);
+        drop(a_pos);
+        drop(e_pos);
+        drop(lam_pos);
+        drop(r_opt);
+        drop(mu_b);
         tracker.release_transient(gw_eigh_bytes + a_pos_bytes + e_pos_bytes + mu_bytes + r_bytes);
         return empty_outcome(tracker);
     }

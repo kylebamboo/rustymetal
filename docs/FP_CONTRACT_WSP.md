@@ -1350,8 +1350,11 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   invariant across prompt ordering so identical cohorts in any order cancel identically
   to zero. Host statistics use plain IEEE-754 `f64` `+ - * /` and
   `reference::ops::sqrt_f64` (zero platform libm, zero FMA) over feature strips of width
-  `C <= 256` (`STRIP_WIDTH`), bounding every `Array::to_vec()` host readback strictly to
-  `<= 65,536 f32s` (`256 KiB`). Across all `n = n_h + n_b + n_c` columns (`n_h, n_b <= 64`
+  `C <= 256` (`STRIP_WIDTH`), reading each token's contiguous `[1, 1, w]` slice directly
+  via `Array::read_f32_with_scratch` into reused `w * 4` (`f32`) + `w * 2` (`u16`) host
+  scratch (`<= 1.5 KiB` total, zero `try_astype` / strided backing-span copy; non-row-major
+  or `U32` activations fail closed with `Error::Format`). Across all `n = n_h + n_b + n_c`
+  columns (`n_h, n_b <= 64`
   centered by the exact global benign token mean `mu_b`, plus optional Pass-1 carry
   columns `n_c`), Phase 1 streams feature strips through T0 `f64` Householder QR (TSQR,
   Golub-Van Loan sign choice `alpha = -sign(x0) * norm`, `m = min(in_dim, n)`; direct
@@ -1367,13 +1370,17 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   `energy_ref = max(tr_h * w_cur / n_h, tr_b * w_cur / n_b) + tr_carry * w_carry`, and
   forms exact coordinates `a_k = (1 / sqrt(lambda_k)) * S * R^T * e_k`
   (`X a_k = sqrt(lambda_k) Q e_k`).
-- **Banded `<= 1 MiB` `MatmulImpl::Exact` projection and T0 `f64` reconstruction.**
+- **Banded `<= 256 KiB` `MatmulImpl::Exact` projection and T0 `f64` reconstruction.**
   Phase 3 materializes `F_pos = X A_pos` in `<= 4`-column micro-batches
   (`F_POS_MICRO_BATCH = 4`, rounded once to `F32` per micro-batch) and projects each
-  micro-batch through output-row bands of `W` (`MAX_WEIGHT_BAND_BYTES = 1 MiB`,
-  `band_rows = (1 MiB / (in_dim * 4)).clamp(1, out_dim)`, slicing `W[r0..r1, :]` and
-  casting only that `<= 1 MiB` band to `F32` before `MatmulImpl::Exact`, keeping full
-  `K = in_dim` reduction `0-ULP` identical to unbanded `Exact` matmul on CPU and GPU).
+  micro-batch through output-row bands of `W` (`MAX_WEIGHT_BAND_BYTES = 256 KiB`,
+  `band_rows = (256 KiB / (in_dim * 4)).clamp(1, out_dim)`, slicing `W[r0..r1, :]` and
+  casting only that `<= 256 KiB` band to `F32` before `MatmulImpl::Exact` and reading
+  output via `read_f32_with_scratch`, keeping full `K = in_dim` reduction `0-ULP`
+  identical to unbanded `Exact` matmul on CPU and GPU). Each band reserves full
+  simultaneous CPU evaluator staging `max(cast_stage, matmul_stage)` where
+  `cast_stage = 3 * w_band_bytes` (when `dtype != F32`) and
+  `matmul_stage = 2 * w_band_bytes + rhs_bytes + 2 * y_band_bytes`.
   `C_full` (`[p, out_dim]` `F32`) accumulates into T0 `f64` `G_pos_W = C_full^T C_full`,
   eigendecomposes `G_pos_W = Z diag(sigma^2) Z^T`, keeps up to `rank` modes with
   `sigma_k^2 > 1e-12 * sigma_0^2`, and forms `B_r = A_pos Z_r diag(sigma_r^{-1})`.
@@ -1390,16 +1397,17 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   `preflight_discover_accum_budget` checks minimum `F32` loop-carry bytes across all
   looped targets plus exact worst-case simultaneous TSQR / banded-projection workspace
   (`gram_transient_peak_bytes`, using the exact uniform-split span bound over
-  `1..=b.min(64)` and accounting for `seq_len` / strip readback, `mu_b`, TSQR stack,
-  Jacobi `2 * m^2 * 8 + m * 24` workspace, `A_pos`/`E_pos`/`B_r`, `F_pos` micro-batch +
-  CPU `Array` copy, `<= 1 MiB` banded weight cast, `C_full`, `V_r`/`P`/`Q` + CPU `Array`
-  copy, and column-by-column carry compaction scratch) against the hard `25 MiB` cap
+  `1..=b.min(64)` and accounting for per-token `1.5 KiB` readback scratch, `mu_b` &
+  strip `mu_dummy`, TSQR stack, Jacobi `2 * m^2 * 8 + m * 72` workspace,
+  `A_pos`/`E_pos`/`B_r`, `F_pos` micro-batch + CPU `Array` copy, `<= 256 KiB` banded
+  weight CPU cast/matmul staging, `C_full`, `V_r`/`P`/`Q` + CPU `Array` copy, and
+  column-by-column carry compaction scratch) against the hard `25 MiB` cap
   (`MAX_DISCOVER_ACCUM_BYTES`), refusing infeasible `(rank, width)` configurations with
   `Error::InvalidArgument`. During streaming, `AccumBudget` enforces `< 25 MiB` BEFORE
   every allocation (including fallible column-by-column `CarrySketch::F64 -> F32`
   compaction and active Pass-2 carry consumed by value and released before factor build).
   Final factors `Q = V_r` (`[in, r]`) and `P = -W V_r` (`[out, r]`, computed through the
-  same `<= 1 MiB` output-row banded `MatmulImpl::Exact` path with `-0.0` normalized to
+  same `<= 256 KiB` output-row banded `MatmulImpl::Exact` path with `-0.0` normalized to
   `+0.0`) round once to `F32` and write atomically with required metadata
   `rustymetal.format = "wsp-lowrank-edit-v1"`, `factor_layout = "dim_by_r"`,
   `exec_mode = "exact"`, lowercase 64-hex `w0_sha256`, `rank`, and JSON `targets`
