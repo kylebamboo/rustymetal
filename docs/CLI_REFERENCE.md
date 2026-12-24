@@ -31,7 +31,8 @@ rustymetal generate [FLAGS] [--] <model-dir-or.gguf> <prompt> [max-tokens]
 | `--jinja` / `--no-jinja` | `--jinja` (on) | Flag | `ChatRenderConfig` (`tokenizer::jinja`) | Renders embedded GGUF `tokenizer.chat_template` / HF `chat_template.jinja` (`--no-jinja` opts out). |
 | `--chat-template`, `--chat-template-file`, `--chat-template-kwargs` | `None` | Preset/Jinja, path, JSON object | `ChatRenderConfig::build` | Override the template with inline Jinja or one of 15 presets (`resolve_preset`): `chatml`, `qwen3` (`qwen`, `qwen2`, `qwen2.5`, `qwen3.5`), `qwen4`, `llama3`, `llama4`, `gemma` (Gemma 2/3), `gemma4`, `deepseek-r1` (`deepseek`, `deepseek-v3`), `inkling2`, `muse` (`atem`), `mistral-v3` (`mistral`), `mistral-v7-tekken` (`mistral3`, `ministral3`), `phi3`, `phi4`, `zephyr`; all but `zephyr` are also auto-detected from special tokens when no template is embedded. Kwargs are a JSON object (`{"enable_thinking":false}`). |
 | `--system` | `None` | UTF-8 string | `encode_cli_chat_prompt` | Prepends a `"system"` message in chat mode before `<prompt>`. |
-| `-mm` / `--mmproj`, `--allow-mmproj-mismatch`, `--image` | none | mmproj `.gguf` (repeatable); flag; image file (repeatable) | `mmproj::classify_and_validate`, then `vision::attach` for the vision file only | Image input ([VISION.md](VISION.md)): Qwen4 + `qwen3vl_merger`, Gemma 4 + `gemma4v`, Mistral Small 4 (`mistral4`) + `pixtral`, Muse Glimmer 1.5 + `muse-glimmer-1.5`. A repeatable audio projector (`qwen2.5o`) is header-checked and not attached. `--image` without a vision projector is `"--image needs a vision --mmproj"` or `"--image needs --mmproj"`. JPEG / PNG / GIF / BMP / WebP (lossy + lossless, alpha dropped; animated WebP, TGA, PSD, HDR, PIC, PNM refused). Each image goes before the prompt text. `--allow-mmproj-mismatch` overrides only a non-structural task/name-tag mismatch. |
+| `-mm` / `--mmproj`, `--allow-mmproj-mismatch`, `--image` | none | mmproj `.gguf` (repeatable); flag; image file (repeatable) | `mmproj::classify_and_validate`, then `vision::attach` or `audio::attach` for the matching modality | Image input ([VISION.md](VISION.md)): Qwen4 + `qwen3vl_merger`, Gemma 4 + `gemma4v`, Mistral Small 4 (`mistral4`) + `pixtral`, Muse Glimmer 1.5 + `muse-glimmer-1.5`. `--image` without a vision projector is `"--image needs a vision --mmproj"` or `"--image needs --mmproj"`. JPEG / PNG / GIF / BMP / WebP (lossy + lossless, alpha dropped; animated WebP, TGA, PSD, HDR, PIC, PNM refused). Each image goes before the prompt text. `--allow-mmproj-mismatch` overrides only a non-structural task/name-tag mismatch. |
+| `--audio FILE` | none | 16 kHz WAV file (repeatable, up to four clips) | `audio::attach`, then WAV preparation and media-token expansion | Requires a compatible `qwen2.5o` audio `--mmproj`. Images precede audio clips, then prompt text. See [audio formats and limits](SERVE_REFERENCE.md#multimodal-embeddings). |
 | `--raw` | Off | Flag | Skip chat template | Raw completion, pre-formatted transcripts, FIM code completion, or non-instruct base models. |
 | `--add-special` | Off | Flag *(requires `--raw`)* | `tok.encode(prompt, true)` | Prepends configured BOS in `--raw` mode (refused without `--raw` to prevent double-BOS). |
 | `--wsp-patch PATH` | None | WSP `edits.json` v2/v3, `session.json` v1 or `edit.safetensors` | `wsp::apply_wsp_patch_file_with_routed_experts` | Applies an in-memory overlay to a supported safetensors model at load, before adapter attachment or merge. |
@@ -315,6 +316,7 @@ For the `wsp edit --max-cum-kl` flag and cumulative metrics in `edits.json`, see
 rustymetal embed model.gguf --text "A short example" --json
 rustymetal embed model.gguf --mmproj projector.gguf --text "Describe the scene" \
   --video-frames frame-01.png,frame-02.png --json
+rustymetal embed model.gguf --mmproj audio-projector.gguf --audio clip.wav --json
 ```
 
 The CLI accepts a model directory or GGUF. It runs on GPU in Fast mode by default.
@@ -323,9 +325,11 @@ Use `--text` (repeatable) or `--batch-file` (one input per non-empty line) for t
 
 With media, `--image PATH` can be repeated up to 16 times and produces one embedding
 per image. `--video-frames PATH[,PATH...]` accepts up to 32 ordered image paths across
-all occurrences and produces one embedding for the frame sequence. Choose one media
-flag per invocation. Supply no text prefix, one shared prefix, or one prefix per media
-item. Media requires a compatible vision `--mmproj`. The `--image-min-tokens` and
+all occurrences and produces one embedding for the frame sequence. `--audio PATH`
+can be repeated up to four times and yields one embedding per WAV clip. Choose one
+media flag per invocation. Supply no text prefix, one shared prefix, or one prefix per
+media item. Images and frames require a compatible vision projector. WAV requires a
+compatible `qwen2.5o` projector. The `--image-min-tokens` and
 `--image-max-tokens` overrides apply per frame or image. They require `--mmproj`
 and the maximum has a hard cap of 8192.
 

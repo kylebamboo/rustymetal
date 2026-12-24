@@ -357,8 +357,11 @@ or a Gemma 4 PLE table. Individual operations also validate their target storage
   `Error::Unsupported`:
   `"wsp: residual-direction projection and MGS basis on Gemma 4 PLE models require Stage B Jacobian pullback (use DampPleRows, ScaleColumns, ScaleAttentionHead, or AddLowRank)"`.
   Persisted directional bases are subject to the same refusal (§11.2).
-  Safetensors checkpoint export skips host-only `PleTable(id)` overlays during tensor
-  collection. CoW GGUF export refuses them (§9.5).
+  Safetensors checkpoint export refuses any applied edit targeting a host-only
+  `PleTable(id)` before reading the source tensor headers. `collect_patched_tensors`
+  returns `Error::Unsupported` with
+  `"collect_patched_tensors: host-only PleTable({id}) cannot be exported into safetensors"`.
+  CoW GGUF export also refuses these overlays (§9.5).
 - `resolve_column_target` refuses any `Linear::Dense { bias: Some(b), .. }` containing any non-zero
   element (`v != 0.0`) with `Error::Unsupported`:
   `"WSP edit on layer {layer} {target:?} refused: non-zero Linear::Dense.bias is not yet supported"`.
@@ -1488,7 +1491,8 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   (`gram_transient_peak_bytes`, using the exact uniform-split span bound over
   `1..=b.min(64)` and accounting for per-token `1.5 KiB` readback scratch, `mu_b` &
   strip `mu_dummy`, TSQR stack, Jacobi `2 * m^2 * 8 + m * 72` workspace,
-  `A_pos`/`E_pos`/`B_r`, `F_pos` micro-batch + CPU `Array` copy, computed banded
+  `s_weights`, `A_pos`/`E_pos`/`lam_pos`/`B_r`,
+  `F_pos` micro-batch + CPU `Array` copy, computed banded
   weight CPU cast/matmul staging, `C_full`, `V_r`/`P`/`Q` + CPU `Array` copy, and
   column-by-column carry compaction scratch) against the hard `25 MiB` cap
   (`MAX_DISCOVER_ACCUM_BYTES`), refusing infeasible `(rank, width)` configurations with
@@ -1496,8 +1500,13 @@ spec compares the weight identity and model geometry. [Bundle implementation](..
   `25 MiB` (`MAX_DISCOVER_ACCUM_BYTES`). `AccumBudget` checks the bound before
   reservations, including column-by-column `CarrySketch::F64 -> F32` compaction.
   Active Pass-2 carry is consumed by value and released before factor build.
-  The Phase 2 signed-weight vector occupies `n * 8` bytes of solver workspace.
-  Its missing budget charge is tracked in `wsp-discover-phase2-budget`.
+  Phase 2 reserves `n * 8` bytes for the signed-weight vector `s_weights` before
+  allocation and releases the charge after the positive-mode solve, including on
+  error. For `p` retained modes, it reserves `p * n * 8` bytes for `A_pos`. On a
+  nonfinal visit it also reserves `p * m * 8` bytes for `E_pos` and `p * 8` bytes
+  for `lam_pos` through carry reconstruction. The final visit omits both. The
+  Phase 2 preflight includes `mu_b + R + s_weights + eigh(m) + max(C_diff, A_pos + E_pos + lam_pos)`,
+  with matrix and vector terms measured in bytes at their maximum planned sizes.
   Retained output factors, including directly emitted zero-result factors, their
   writer-side clone, and the serialized bundle are outside the accumulator budget.
   Each entry of `Q` (`[in, r]`) is rounded from `V_r` to `F32` before computing

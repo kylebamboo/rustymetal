@@ -4,7 +4,15 @@ This document pins the numerical semantics for host-side audio preprocessing (Ti
 
 The Exact path composes existing contracted Tier T2 primitives. Fast vision attention can dispatch T1 kernels or fall back to T2 online-softmax attention.
 
-`serve`, `embed`, and `generate` classify repeatable `--mmproj` files and attach vision (`vision::attach`) and/or `qwen2.5o` Whisper audio (`audio::attach`) projectors onto a unified [`MediaStore`](../crates/rustymetal/src/vision/media.rs) sharing a single `256 MiB` LRU cache (`AUDIO_BIT = 1 << 29`, zero KV persistence with media handles). Audio inputs are accepted via `--audio <WAV>` (`embed` / `generate`) and `input_audio` / `audio_url` (`data:audio/wav;base64,...`) on `/v1/embeddings` (`<= 4` clips/req, `<= 1500` tokens/clip).
+`serve`, `embed`, and `generate` classify repeatable `--mmproj` files. Causal audio
+attachment uses `audio::attach` on compatible standard stacks. BERT-family
+encoder embeddings use `audio::load_store_for_encoder`. Both towers share a
+[`MediaStore`](../crates/rustymetal/src/vision/media.rs) with one 256 MiB
+projector-output LRU. Audio handles and continuation IDs carry
+`AUDIO_BIT = 1 << 29`. KV state with media handles is in-memory only.
+`embed` and `generate` accept `--audio FILE`. `/v1/embeddings` accepts
+`input_audio` and `audio_url`. Each request admits up to 4 clips and each clip
+produces up to 1500 projector tokens. [HTTP input formats](SERVE_REFERENCE.md#multimodal-embeddings)
 
 ---
 
@@ -58,19 +66,20 @@ The Exact path composes existing contracted Tier T2 primitives. Fast vision atte
 
 ---
 
-## 2.4 Zero-Crate WAV Decoder & `qwen2.5o` Whisper Audio Tower (`src/audio/`)
+### 2.4 Zero-Crate WAV Decoder & `qwen2.5o` Whisper Audio Tower (`src/audio/`)
 
 1. **Header-before-alloc WAV validation (`audio/wav.rs`):**
-   - `MAX_WAV_BYTES = 16 MiB` (`16_777_216`), `<= 64` RIFF chunks with checked offsets and even RIFF padding, `1..=2` channels, exact `16_000` Hz (no resampling), `data_len % block_align == 0`, `1..=480_000` samples (`<= 30 s`), format tags `0x0001` (PCM 16-bit via `reference::audio::pcm16_to_f32`) and `0x0003` (IEEE float 32-bit, rejecting non-finite samples with index). Stereo channels average to mono via `reference::fp::flush(((l as f64 + r as f64) * 0.5) as f32)`.
-   - `plan_wav` validates all headers and returns the exact token budget with zero PCM heap allocation.
+   - The RIFF/WAVE buffer is at most 16 MiB (`16_777_216` bytes), with at most 64 chunks and exactly one `fmt ` and one `data` chunk within the declared RIFF extent. Unknown chunks are skipped. The next chunk offset is `data_end + (size & 1)` with checked addition. The parser accepts bytes beyond the declared RIFF extent and accepts a final odd-sized chunk whose payload ends at that extent without a pad byte.
+   - The format permits one or two channels at exactly 16,000 Hz, using little-endian PCM16 (tag `0x0001`) or IEEE float32 (tag `0x0003`). `block_align` must equal channels times bytes per sample, and `data_len` must be its multiple. There must be 1 to 480,000 sample frames. PCM16 uses `reference::audio::pcm16_to_f32`. Float32 finiteness is checked during decoding, with stereo error indices in interleaved channel order. Stereo averages to mono via `reference::fp::flush(((l as f64 + r as f64) * 0.5) as f32)`.
+   - `wav::plan_wav` validates headers and computes `T_mel = max(1, floor(n_samples / 160))` without allocating PCM. `AudioModel::plan_wav` then computes `T_conv = ceil(T_mel / 2)` and checks `T_conv <= position_table_rows`. `clip.audio.stack_factor` defaults to 2 and accepts 1 or 2. Factor 1 emits `T_conv` tokens. Factor 2 emits `floor(T_conv / 2)` tokens and refuses `T_conv < 2`. Both paths enforce 1 to 1500 output tokens before convolution allocation. [WAV planner](../crates/rustymetal/src/audio/wav.rs) · [Tower planner](../crates/rustymetal/src/audio/whisper.rs)
 2. **Conv1D Stem & Single-FMA-Chain im2col (`audio/mel.rs`, `audio/whisper.rs`):**
    - Dense 3-D `a.conv1d.{0,1}.weight` (`F32`/`F16`/`BF16`, shape `[C_out, C_in, 3]`) are transposed once at load time into tap-major `[C_out, 3 * C_in]` (`[tap0, tap1, tap2]`).
-   - **Conv1 (`128 -> C, k=3, s=1, p=1`):** host im2col `[T_in, 384]` -> one `Linear::forward_with` + GELU (`clip.use_gelu_erf` -> `Erf`, `clip.use_gelu=true`/absent -> `Tanh`, `clip.use_silu=true` and `clip.use_gelu=false` refused fail-closed).
+   - **Conv1 (`128 -> C, k=3, s=1, p=1`):** host im2col `[T_in, 384]` -> one `Linear::forward_with` + GELU. The loader first refuses `clip.use_silu=true`. It then selects `Erf` for `clip.use_gelu_erf=true`. Otherwise `clip.use_gelu=false` is refused and the default is `Tanh`.
    - **Conv2 (`C -> C, k=3, s=2, p=1`):** `Prim::Concat` zero-pad (`1` left, `1 + (T_in & 1)` right) + 3 zero-copy stride-2 `Prim::View` taps + `Prim::Concat` (`[T_out, 3 * C]`, `T_out = ceil(T_in / 2)`) -> one `Linear::forward_with` + GELU (single FMA chain; per-tap partial sums are forbidden).
 3. **Chunked Bidirectional Encoder, `AvgPool1d(k=2, s=2)` & Projector:**
-   - Positional table (`a.position_embd.weight`, or host T0 `f64` Whisper sinusoidal fallback) added once after Conv2 + GELU.
+   - The positional table is added once after Conv2 + GELU. The fallback for absent `a.position_embd.weight` uses 1500 positions. For `h = floor(n_embd / 2)`, let `g = ln_f64(10000) / d`, where `d = h - 1` for `h > 1` and `d = 1` otherwise. At position `p`, evaluate `sin_cos_f64(p * exp_f64(-g * i))` for `i = 0..h`. Store sine at `i` and cosine at `h + i`, each with one `f32` cast and subnormal flush. An unpaired trailing channel stays `+0.0`.
    - Pre-LN bidirectional transformer layers (`optional a.blk.{i}.attn_k.bias`) run chunked attention (`W = clip.audio.n_window / 2`, positive & even, default `100` -> `W = 50`): full chunks batched `[num_chunks, H, W, D]` + tail chunk `[1, H, T_rem, D]` concatenated along time via `nn::activations::bidirectional_attention_unbiased` (`T1` flash in `Fast`, where `t1_attn_flash_prefill_d64_f32` stages `Q`/`K`/`V` in `half` for hardware `simdgroup_half8x8` + `fast::exp2` online softmax yielding `< 1e-4` synthetic `Fast` vs `Exact` rel. RMS; `0-ULP` `Prim::Attention` in `Exact`).
-   - `a.post_ln` -> `AvgPool1d(k=2, s=2)` via zero-copy `(x_even + x_odd) * 0.5` in `F32` (refusing `t < 2` verbatim `"audio avg_pool1d: input length {t} < 2"`) -> `fc_audio` (`mm.a.mlp.{0,2}`, `mm.a.{0,2}`, `mm.a.0`, or `a.proj`) via `Linear::forward_with` -> `F32`.
+   - After `a.post_ln`, factor 2 applies `AvgPool1d(k=2, s=2)` using strided views and `(x_even + x_odd) * 0.5` in `F32`, discarding an unpaired trailing row. The refusal for `t < 2` is `"audio avg_pool1d: input length {t} < 2"`. Factor 1 passes the normalized rows directly to the projector. The loader tries `mm.a.mlp.{0,2}`, `mm.a.{0,2}`, `mm.a.0`, then `a.proj`. Two-layer projectors apply the selected GELU between linear layers. Output is cast to `F32` when needed.
 
 ---
 
@@ -91,6 +100,16 @@ See [expansion and concatenation](../crates/rustymetal/src/embed.rs),
 [HTTP planning](../crates/rustymetal/src/serve/embed_parse.rs), and
 [parity tests](../crates/rustymetal/tests/multimodal/multimodal_embed.rs).
 
+**Audio planning and mixed inputs.** One clip contributes one audio placeholder.
+The tokenizer resolves `<|audio_bos|>/<|AUDIO|>/<|audio_eos|>` first, then
+`<|audio_start|>/<|audio_pad|>/<|audio_end|>`. Expansion validates the placeholder
+count and modality order, adjacency to the delimiters, and distinct delimiter
+IDs across active modalities. HTTP plans the full expanded input before PCM
+decode. The model thread materializes projector rows and splices them into the
+corresponding audio span. [Marker resolution](../crates/rustymetal/src/audio/mod.rs) ·
+[Expansion](../crates/rustymetal/src/embed.rs) ·
+[HTTP planning](../crates/rustymetal/src/serve/embed_parse.rs)
+
 1. **Delimiter retention & interior splicing (`embed::splice_inputs_embeds`):**
    - Trained boundary tokens (`vis_start`, `vis_end`, `aud_start`, `aud_end`) are looked up from the text token embedding table and **retained** untouched.
    - Each `MediaSpan { modality, start, end, embeds }` splices **only interior rows** `(start + 1)..end` (`len == end - start - 1 == embeds.shape()[0]`) with a single RNE cast (`try_astype`) to the base activation dtype followed by `Prim::Concat`.
@@ -102,21 +121,20 @@ See [expansion and concatenation](../crates/rustymetal/src/embed.rs),
    - Both `Qwen3` (`LlamaModel::hidden_from_embeds`) and `EuroBert` (`BertModel::encode_inputs_embeds`) apply 1D sequential RoPE over positions `0..expanded_seq_len` (no 3D M-RoPE on text embedding backbones).
    - The embedding forward entry points must unconditionally enforce a finite context
      bound on each expanded sequence before RoPE or attention allocation. The length
-     `T` must satisfy `1 <= T <= max_position_embeddings`, with BERT's position-ID
-     offset included in the upper-bound check.
-   - HTTP planning checks the expanded length before pixel decoding against
+     `T` must satisfy `1 <= T <= max_position_embeddings`. For BERT the upper-bound
+     check uses `T + pos_id_offset <= max_position_embeddings`.
+   - HTTP planning checks the expanded length before pixel or PCM decoding against
      `min(configured model limit, ctx_size)`, or `ctx_size` for a causal model without
      limit metadata. For BERT the model limit used in planning deducts `pos_id_offset`
      with saturating subtraction, and the encoder HTTP limit has a floor of 1.
      An input over the effective limit is refused with HTTP 400
      `context_length_exceeded` and a message containing
      `multimodal sequence length {expanded} exceeds max_position_embeddings {max_pos}`.
-   - Single-sequence and batched BERT forward entry points check
-     `T + pos_id_offset <= max_position_embeddings` per row when the configured limit
-     is positive. Causal direct readout checks the upper bound when the metadata is
-     present. Causal CLI planning falls back to `usize::MAX` when metadata is absent.
-     The missing-metadata gap in causal CLI planning and direct readout, and the
-     zero-limit gap in BERT direct readout, are tracked in `mmproj-context-bound-hardening`.
+   - `mmproj-context-bound-hardening` tracks the current implementation gaps.
+     With absent position-limit metadata, causal direct readout skips the upper-bound
+     check and causal CLI planning falls back to `usize::MAX`. Single-sequence and
+     batched BERT forward entry points skip the upper-bound check when the configured
+     limit is zero.
    - Causal `LlamaModel::hidden_from_embeds` runs with `cache: None` (zero KV cache allocation, zero `lm_head` evaluation).
 3. **Post-Splice Pooling, Dense Head, Matryoshka & L2 Norm:**
    - `Pooling::Last` selects index `expanded_seq_len - 1` (per-row `len - 1` in a ragged batch). Causal `embed_inputs_embeds` passes the original token length `t` into the readout: splicing replaces interior rows and does not change length (`embed.rs`).

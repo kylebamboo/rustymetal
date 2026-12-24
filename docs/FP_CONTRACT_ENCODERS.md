@@ -64,9 +64,10 @@ error naming the index.
   `multimodal sequence length {len} exceeds max_position_embeddings {limit}`
   for text and token IDs as well as expanded media.
 - Decoder-only options are refused at startup rather than ignored: `--lora`, `--mtp`, `--slot-save-path`, `--cache-disk`, `--context-shift`, `--rewind-*`, `--no-arch-sampling-defaults`, sampling defaults (`--temp` / `--top-p` / `--top-k` / `--min-p` / `--presence-penalty`), KV-cache options (`--kv-*`), and in the CLI `--draft-model`, `--control-vector`, `--f32-residual` and `--attn flash`.
-- A compatible `qwen3vl_merger` projector can attach to `EncoderModel::Bert`.
-  Before preparing frame pixels, the HTTP worker checks post-expansion sequence
-  lengths against the encoder and server context, then checks request and
+- Compatible `qwen3vl_merger` vision and `qwen2.5o` audio projectors can attach to
+  `EncoderModel::Bert`. Before preparing frame pixels or WAV samples, the HTTP
+  worker checks post-expansion sequence lengths against the encoder and server
+  context, then checks request and
   attention budgets. A micro-batch containing media materializes projector
   rows on the model thread and uses the splice-aware embedding entry point.
   [Encoder server](../crates/rustymetal/src/serve/encoder.rs) ·

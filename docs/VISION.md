@@ -381,7 +381,7 @@ prefix past it. The model sees the placeholder id (PLE) and the projector rows.
 The embedding interfaces accept video as ordered still image frames. The caller
 extracts the frames before submission. See [embedding formats](SERVE_REFERENCE.md#multimodal-embeddings)
 and the [FP contract](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2).
-Audio input and remote URL download remain out of scope for these vision paths.
+Vision uses local files or inline data. The `qwen2.5o` WAV tower can share the same media store on compatible hosts. See [audio inputs and formats](SERVE_REFERENCE.md#multimodal-embeddings).
 `--image-min-tokens` and `--image-max-tokens` are available in `serve` and `embed`
 with `--mmproj`. The router configures them per model.
 
