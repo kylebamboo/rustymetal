@@ -180,6 +180,7 @@ mod edit_cli;
 mod edits_replay;
 mod harness;
 mod hybrid_gdn_readout;
+mod hybrid_gdn_round1_fixes;
 mod loop_detect;
 mod safety_guards;
 mod session_persist;

@@ -518,6 +518,11 @@ pub(super) fn ops_to_scaled_entries(
                 )));
             }
         };
+        if module == EditModule::SsmOut && matches!(headers, BaseModelHeaders::GgufFile { .. }) {
+            return Err(Error::Unsupported(
+                "wsp export: LinearAttnOut portable export from GGUF-backed models is unsupported (on-disk ssm_out is tiled)".into(),
+            ));
+        }
         if num_layers.is_some_and(|n| layer >= n) && !include_mtp {
             continue;
         }

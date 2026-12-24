@@ -111,14 +111,24 @@ pub fn attention_o_inputs_at(
 ) -> Result<Vec<Option<AttentionOInputTap>>>
 ```
 
-Captures the exact Exact-tier pre-`o_proj` tensor `o_input: dt [Q, H * head_dim]` (post-`P @ V`,
-post-`output_gate` `o ⊙ σ(gate)` when `a.output_gate == true`, and post-`o_proj` IA³
-`scale_input` when attached; on Gemma 4 using per-layer `gl.head_dim`, unit-weight V-norm, and
-SWA/global mask) gathered along the token axis at `token_positions` (`[T, H * head_dim]` when
-`None`). `Mixer::Linear` layers return `None`. At `i == stop_at` (the maximum requested
-`Mixer::Attention` layer), the loop breaks immediately after capturing `o_input` (skipping
-`o_proj`, post-attention norm, MLP/MoE, remaining layers, and `lm_head`). Output is **0-ULP GPU ==
-CPU** independent of `model.exec_mode`.
+Captures the exact Exact-tier pre-projection mixer wire `o_input` gathered along the token axis at
+`token_positions` (`[T, W]` when `None`):
+
+- **`Mixer::Attention`:** `o_input: dt [Q, H * head_dim]` — post-`P @ V`, post-`output_gate`
+  `o ⊙ σ(gate)` when `a.output_gate == true`, and post-`o_proj` IA³ `scale_input` when attached (on
+  Gemma 4 using per-layer `gl.head_dim`, unit-weight V-norm, and SWA/global mask).
+- **`Mixer::Linear` (Qwen3.5 Gated DeltaNet):** `o_input: dt [Q, Hv * Dv]` (`num_heads = Hv`,
+  `head_dim = Dv`) — exact post-gated-RMSNorm wire (`norm_w * rms_norm(y) * gate(z)` rounded to
+  activation dtype `dt`, then optionally `out_proj` IA³ `scale_input`) in Hugging Face value-head
+  order, matching `docs/FP_CONTRACT_LINEAR_ATTENTION.md` (including both `T = 1` and `T > 1` Q/K
+  normalization branches). Fails closed with `Error::Unsupported` (`"wsp: linear_attn.out_proj on
+  tiled GGUF layout (layer {layer}) is unsupported; requires untiled HF column order"`) if
+  `la.out_tiled.is_some()`.
+
+At `i == stop_at` (the maximum requested `Mixer::Attention` or `Mixer::Linear` layer), the loop
+breaks immediately after capturing `o_input` (skipping `o_proj`/`out_proj`, post-attention norm,
+MLP/MoE, remaining layers, and `lm_head`). Output is **0-ULP GPU == CPU** independent of
+`model.exec_mode`.
 
 ## 3. `LlamaModel::mlp_activations_at`
 
@@ -754,6 +764,15 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   verifies `still_ours()`, and commits via atomic `fs::rename`. Reloaded weights and Exact forward
   logits match the edited in-memory model **0-ULP** (`to_bits()`). A touched host-only
   `PleTable(id)` is refused by this exporter.
+- **Qwen3.5 `blk.{l}.ssm_out.weight` (`TargetKey::LinearAttnOut(l)`) Inverse Byte Re-Tiling:**
+  Validates upfront before staging that `general.architecture` is `"qwen35"` or `"qwen35moe"`, that
+  `{arch}.ssm.{group_count,time_step_rank,inner_size}` are all present non-negative integers matching
+  `(Hk, Hv, Hv * Dv)` with `Hv % Hk == 0`, that `la.out_tiled.is_none()`, and that both in-memory
+  and GGUF shapes equal `[D, Hv * Dv]` (refusing otherwise with `Error::Unsupported` and creating no
+  output file). When `Hk < Hv` (`R = Hv / Hk`), re-tiles raw row bytes (zero float decode/re-encode,
+  preserving `-0.0`, subnormals, and NaN payloads verbatim across `F32`/`F16`/`BF16`) placing
+  Hugging Face head `h` at disk head slot `dst_h = (h % R) * Hk + (h / R)` — the exact inverse of
+  `gguf/hybrid.rs::untile`. When `Hk == Hv`, writes raw row bytes verbatim.
 
 ## 10. General Chain-Rule Invariants (All WSP-Enabled Architectures)
 

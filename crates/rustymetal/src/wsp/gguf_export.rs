@@ -425,16 +425,17 @@ where
             if w.shape() != [d, hv_dv] || t.shape() != [d, hv_dv] {
                 return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
             }
-            if let Some(arch) = gguf.get("general.architecture").and_then(|v| v.as_str()) {
-                let g_hk = gguf.get(&format!("{arch}.ssm.group_count")).and_then(|v| v.as_u64());
-                let g_hv = gguf.get(&format!("{arch}.ssm.time_step_rank")).and_then(|v| v.as_u64());
-                let g_in = gguf.get(&format!("{arch}.ssm.inner_size")).and_then(|v| v.as_u64());
-                if g_hk.is_some_and(|v| v != hk as u64)
-                    || g_hv.is_some_and(|v| v != hv as u64)
-                    || g_in.is_some_and(|v| v != hv_dv as u64)
-                {
-                    return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
-                }
+            let Some(arch) = gguf.get("general.architecture").and_then(|v| v.as_str()) else {
+                return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
+            };
+            if !matches!(arch, "qwen35" | "qwen35moe") {
+                return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
+            }
+            let g_hk = gguf.get(&format!("{arch}.ssm.group_count")).and_then(|v| v.as_u64());
+            let g_hv = gguf.get(&format!("{arch}.ssm.time_step_rank")).and_then(|v| v.as_u64());
+            let g_in = gguf.get(&format!("{arch}.ssm.inner_size")).and_then(|v| v.as_u64());
+            if g_hk != Some(hk as u64) || g_hv != Some(hv as u64) || g_in != Some(hv_dv as u64) {
+                return Err(Error::Unsupported(SSM_OUT_RETILE_ERR.into()));
             }
             (hk < hv).then_some(SsmOutRetile { rows: d, hk, hv, dv, elem_bytes: dt.size() })
         } else {
@@ -700,4 +701,47 @@ where
         bytes_written,
         tensors_patched: patched_tensor_names.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SsmOutRetile, retile_ssm_out_rows};
+
+    #[test]
+    fn retile_ssm_out_rows_preserves_special_bits_and_non_involutory_2x6_order() {
+        // (Hk=2, Hv=6, R=3): HF head h -> disk slot (h%3)*2 + h/3 => disk slots hold HF [0, 3, 1, 4, 2, 5].
+        let expected_hf_at_disk = [0usize, 3, 1, 4, 2, 5];
+        for (elem_bytes, specials) in [
+            (4usize, [0x8000_0000u32, 0x0000_0001, 0x8000_0007, 0x7fc0_1234, 0xffc0_5678, 0x7f80_0001]),
+            (2usize, [0x8000u32, 0x0001, 0x8005, 0x7e01, 0xfe23, 0x7fc5]),
+        ] {
+            let (rows, dv) = (2usize, 2usize);
+            let head_bytes = dv * elem_bytes;
+            let row_bytes = 6 * head_bytes;
+            let mut src = vec![0u8; rows * row_bytes];
+            for r in 0..rows {
+                for (h, &sp) in specials.iter().enumerate() {
+                    let base = r * row_bytes + h * head_bytes;
+                    let w0 = sp ^ ((r as u32) << 4);
+                    let w1 = (sp ^ 0x0000_00aa) ^ ((r as u32) << 4);
+                    if elem_bytes == 4 {
+                        src[base..base + 4].copy_from_slice(&w0.to_le_bytes());
+                        src[base + 4..base + 8].copy_from_slice(&w1.to_le_bytes());
+                    } else {
+                        src[base..base + 2].copy_from_slice(&(w0 as u16).to_le_bytes());
+                        src[base + 2..base + 4].copy_from_slice(&(w1 as u16).to_le_bytes());
+                    }
+                }
+            }
+            let mut dst = vec![0u8; src.len()];
+            retile_ssm_out_rows(&src, &mut dst, rows, SsmOutRetile { rows, hk: 2, hv: 6, dv, elem_bytes });
+            for r in 0..rows {
+                for (disk_h, &hf_h) in expected_hf_at_disk.iter().enumerate() {
+                    let s_lo = r * row_bytes + hf_h * head_bytes;
+                    let d_lo = r * row_bytes + disk_h * head_bytes;
+                    assert_eq!(&dst[d_lo..d_lo + head_bytes], &src[s_lo..s_lo + head_bytes]);
+                }
+            }
+        }
+    }
 }

@@ -204,6 +204,17 @@ pub fn run(args: &VerifyQuantArgs) -> Result<()> {
             .get("gguf_tensor_name")
             .and_then(|v| v.as_str())
             .ok_or_else(|| Error::Format("target entry missing gguf_tensor_name".into()))?;
+        let target_kind = target.get("target_kind").and_then(|v| v.as_str());
+        let st_name = target.get("safetensors_tensor_name").and_then(|v| v.as_str());
+        if target_kind == Some("linear_attn_out")
+            || gguf_name.ends_with(".ssm_out.weight")
+            || gguf_name.contains(".ssm_out")
+            || st_name.is_some_and(|s| s.ends_with(".linear_attn.out_proj.weight"))
+        {
+            return Err(Error::Unsupported(format!(
+                "verify-quant: LinearAttnOut / ssm_out target ({gguf_name}) is unsupported (on-disk GGUF ssm_out and imatrix are tiled)"
+            )));
+        }
         if gguf_name.ends_with(".scale") {
             continue;
         }
