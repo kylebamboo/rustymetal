@@ -217,11 +217,15 @@ fn encoder_nested_slice_commit_restores_parent_columns_and_exports_surviving_edi
         assert_eq!(tensor.ty, GgmlType::F32);
         let start = header.data_start + tensor.offset;
         let mut expected_file = base.clone();
-        for (bytes, bits) in expected_file[start..start + tensor.nbytes]
-            .chunks_exact_mut(4)
-            .zip(expected)
-        {
-            bytes.copy_from_slice(&bits.to_le_bytes());
+        let (words, remainder) = expected_file[start..start + tensor.nbytes].as_chunks_mut::<4>();
+        assert!(remainder.is_empty(), "{label}: unaligned F32 tensor span");
+        assert_eq!(
+            words.len(),
+            expected.len(),
+            "{label}: F32 tensor element count"
+        );
+        for (word, bits) in words.iter_mut().zip(expected) {
+            *word = bits.to_le_bytes();
         }
         for fallback in [false, true] {
             let output = dir.join(format!("{label}-patched-{fallback}.gguf"));
