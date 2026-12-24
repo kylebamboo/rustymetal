@@ -486,10 +486,15 @@ fn plan_cov_layers(model: &LlamaModel, mode: CovTargetMode, layers: Option<&[usi
     Ok(plans)
 }
 
+const COV_ADAPTER_ERR: &str =
+    "wsp cov-build: active LoRA/IA³ adapter override is unsupported for base-W0 covariance cache";
 const COV_MUTATED_ERR: &str =
     "wsp cov-build: WSP-mutated weights or active PLE damping overlay are unsupported for base-W0 covariance cache";
 
 fn capture_clean_ple_overlay_gens(model: &LlamaModel) -> Result<(Option<u64>, Option<u64>)> {
+    if model.active_adapter().is_some() {
+        return Err(Error::Unsupported(COV_ADAPTER_ERR.into()));
+    }
     if model.wsp_mutated || model.wsp_patch_digest.is_some() {
         return Err(Error::Unsupported(COV_MUTATED_ERR.into()));
     }
@@ -516,11 +521,6 @@ pub fn build_cov_cache_with_hook(
     mut on_after_batch: Option<&mut dyn FnMut(usize)>,
 ) -> Result<CovBuildReport> {
     check_wsp_supported(model)?;
-    if model.active_adapter().is_some() {
-        return Err(Error::Unsupported(
-            "wsp cov-build: active LoRA/IA³ adapter override is unsupported for base-W0 covariance cache".into(),
-        ));
-    }
     let start_ple_gens = capture_clean_ple_overlay_gens(model)?;
     if tokens.is_empty() {
         return Err(Error::InvalidArgument("wsp build-cov: corpus produced 0 tokens".into()));
@@ -620,6 +620,9 @@ pub fn build_cov_cache_with_hook(
         }
 
         for (batch_idx, batch) in eff_tokens.chunks(step_len).enumerate() {
+            if model.active_adapter().is_some() {
+                return Err(Error::Unsupported(COV_ADAPTER_ERR.into()));
+            }
             if model.inkling2.is_some() {
                 let slot_taps = crate::inkling2::wsp_probe::probe_inkling2_moe_cov_taps(
                     model,
