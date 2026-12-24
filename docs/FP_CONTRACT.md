@@ -84,14 +84,20 @@ gates (timing stays Fast unless `--exact`, `--t2`, or `--cpu`).
   `|Δ_row| <= 8 * 2^-23 * ΣM_g` and 0-ULP schedule/batch/slice/dense-vs-MoE invariance:
   [fp-contract/fast_q4k.md](fp-contract/fast_q4k.md).
   Fast `M == 1` GGUF matmul+residual fusion (`Prim::FastGgufMatmulAdd`, strict 0-ULP vs unfused Fast via explicit
-  `R_dt(acc)` boundary + `rx_f32_to_bf16` final BF16 store), MLA latent KV prep (`Prim::FastMlaKvPrep`), and MoE
+  `R_dt(acc)` boundary + `rx_f32_to_bf16` final BF16 store), MLA latent KV prep (`Prim::FastMlaKvPrep`), MoE
   sigmoid combine+shared+residual (`Prim::FastMoeCombineSigmoid` `has_sh`/`has_res`, `t1_moe_combine_sigmoid_add`,
-  strict 0-ULP vs unfused `FastMoeCombineSigmoid` + `Add`): [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
+  strict 0-ULP vs unfused `FastMoeCombineSigmoid` + `Add`), and zero-SRAM fused per-head QK-RMSNorm (+ optional
+  weightless unit V-RMSNorm) + RoPE + `[B, T, H, D] -> [B, H, T, D]` transpose (`Prim::FastQkvRmsNormRope`,
+  `t1_qkv_rms_norm_rope_<dt>_<wt>` in `qkv_norm_rope_t1.metal`, `(dt, wt) in {f32, f16, bf16}^2`, even `D <= 512`,
+  partial `rope_dim <= D`, split-half or interleaved pairs in-register with `f32` `simd_sum` + `rsqrt`, explicit
+  `R_dt(rms_norm)` boundary (`t1_store_exact<QT>`) before rotation, and `t1_store_exact<QT>` output store; raw V
+  transpose without `v_unit_norm` is `0-ULP` bit-exact; gated behind `ExecMode::Fast && Device::Gpu && !force_no_fast_fusion`
+  in `nn/model.rs` and `gemma4.rs`): [fp-contract/fast_matmul_add_and_glm4.md](fp-contract/fast_matmul_add_and_glm4.md).
 - **Mechanical shader & archive isolation:** All T1 shaders live under
   `crates/kernels/src/msl/fast/` (`prelude_t1.metal`, `dense_matmul_t1.metal`,
   `gguf_policies_t1.metal`, `gguf_deq_tile_t1.metal`, `gguf_mm_t1.metal`, `gguf_mm64_t1.metal`, `gguf_q4k_t1.metal`,
   `moe_mm_t1.metal`, `moe_mm16_t1.metal`, `moe_perm_t1.metal`, `moe_q4k_t1.metal`, `flash_attn_t1.metal`, `flash_attn_wide_t1.metal`, `flash_attn_mla_t1.metal`,
-  `flash_decode_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, and the other attention shaders),
+  `flash_decode_t1.metal`, `flash_decode_mq_t1.metal`, `radix_trunk_t1.metal`, `flash_decode_tq4_t1.metal`, `decode_pv_splitk_t1.metal`, `rel_sink_attn_t1.metal`, `rel_sink_decode_row_t1.metal`, `qkv_norm_rope_t1.metal`, and the other attention shaders),
   compile with `CompileOptions::fast_t1()` into isolated `.metallib` archives tagged
   `|v3.2-fast-t1-s8|`, and are mechanically barred from T2 sources by
   `crates/policy/tests/t1_isolation.rs` (`t1_t2_msl_isolation`).

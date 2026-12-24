@@ -572,10 +572,11 @@ fn gemma4_layer(
     let q_norm = a.q_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing q_norm".into()))?;
     let is_shared = i >= g4.topology.cache_layers;
 
+    let fast_qkv = !env.pre_mlp && model.exec_mode == crate::ExecMode::Fast;
     let o = if is_shared {
         let q_only = crate::lora::adapt_all(a.qkv.forward_with(&h_in, mm)?, &h_in, &[lora(M::Q)])?;
         let [yq] = q_only.as_slice() else { return Err(Error::Internal("shared-KV q yields one output".into())) };
-        let q = q_norm.forward(&yq.try_reshape(&[b, t, c.num_heads, hd])?)?.try_transpose(&[0, 2, 1, 3])?.try_rope(cos, sin, false)?;
+        let q = yq.try_gemma4_q_norm_rope(fast_qkv, &q_norm.weight, q_norm.eps, cos, sin, b, t, c.num_heads, hd)?;
         let donor = g4.topology.kv_slot[i];
         let (kb, vb) = new_kv.get(donor).and_then(Option::as_ref).ok_or_else(|| Error::Internal(format!("Gemma 4 missing donor KV slot {donor} for shared layer {i}")))?;
         match cache {
@@ -596,10 +597,8 @@ fn gemma4_layer(
             (yq.clone(), yk.clone(), yk.clone())
         };
         let k_norm = a.k_norm.as_ref().ok_or_else(|| Error::Internal("Gemma 4 missing k_norm".into()))?;
-        let q = q_norm.forward(&yq.try_reshape(&[b, t, c.num_heads, hd])?)?.try_transpose(&[0, 2, 1, 3])?.try_rope(cos, sin, false)?;
-        let k = k_norm.forward(&yk.try_reshape(&[b, t, hkv, hd])?)?.try_transpose(&[0, 2, 1, 3])?.try_rope(cos, sin, false)?;
         let unit_v = if is_swa { &env.unit_v_swa } else { &env.unit_v_glo };
-        let v = yv.try_reshape(&[b, t, hkv, hd])?.try_rms_norm(unit_v, c.rms_norm_eps)?.try_transpose(&[0, 2, 1, 3])?;
+        let (q, k, v) = yq.try_gemma4_qkv_norm_rope(fast_qkv, &yk, &yv, &q_norm.weight, &k_norm.weight, unit_v, cos, sin, (b, t, c.num_heads, hkv, hd), (q_norm.eps, k_norm.eps, c.rms_norm_eps))?;
         match cache {
             None => {
                 let o = image_rows_noncausal(AttnImpl::Exact.attend(&q, &k, &v, 1.0, AttnMask::Causal { offset: env.off32, window })?, &q, &k, &v, &env.img_spans, offset, window)?;

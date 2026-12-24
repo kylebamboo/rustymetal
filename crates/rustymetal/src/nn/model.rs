@@ -611,20 +611,43 @@ impl LlamaModel {
                 (yq.clone(), None)
             };
             let yq = &yq;
-            let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
-                let y = y.try_reshape(&[b, t, n, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?; // [1, n, T, hd]
-                match norm {
-                    Some(nm) => nm.forward(&y),
-                    None => Ok(y),
-                }
+            let (q, k, v) = if self.exec_mode == crate::ExecMode::Fast
+                && dev == Device::Gpu
+                && !a.output_gate
+                && q_temp.is_none()
+                && let (Some(qn), Some(kn)) = (&a.q_norm, &a.k_norm)
+                && let Some(qkv_out) = yq.try_fast_qkv_rms_norm_rope_if_eligible(
+                    true,
+                    yk,
+                    yv,
+                    &qn.weight,
+                    &kn.weight,
+                    &cos,
+                    &sin,
+                    c.head_dim,
+                    (qn.eps, kn.eps, 0.0),
+                    false,
+                    false,
+                )?
+            {
+                qkv_out
+            } else {
+                let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
+                    let y = y.try_reshape(&[b, t, n, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?; // [1, n, T, hd]
+                    match norm {
+                        Some(nm) => nm.forward(&y),
+                        None => Ok(y),
+                    }
+                };
+                let q = heads(yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
+                let q = match &q_temp {
+                    Some(ts) => q.try_binary(ts, crate::BinaryOp::Mul)?,
+                    None => q,
+                };
+                let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
+                let v = heads(yv, c.num_kv_heads, &None)?;
+                (q, k, v)
             };
-            let q = heads(yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
-            let q = match &q_temp {
-                Some(ts) => q.try_binary(ts, crate::BinaryOp::Mul)?,
-                None => q,
-            };
-            let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
-            let v = heads(yv, c.num_kv_heads, &None)?;
             let o = match cache.as_deref() {
                 // without a cache: the training/loss path, always the default (exact, differentiable)
                 // attention whatever `attn_impl` says; flash is for cached generation
