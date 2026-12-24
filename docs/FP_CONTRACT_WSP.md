@@ -292,6 +292,28 @@ platform `libm`, zero FMA, all transcendentals via owned `reference::rope::{exp_
   version. Guard metrics are updated as checks run, and `accepted` records whether any candidate
   committed during the invocation.
 
+### 6.2 Plain-text contrastive pairs
+
+`--contrastive-pairs` converts JSONL records to the paired `LabeledContrastiveSpan`
+representation. For each record, independently encode `shared_prefix + positive` and
+`shared_prefix + negative` using the loaded model's `Tokenizer::encode(text, true)`.
+Concatenation preserves the strings' bytes and inserts no separator. Computing the longest
+common prefix `lcp` on the full token sequences accounts for tokenizer merges at the text
+boundary. Refuse a record if `lcp >= pos_tokens.len()` or `lcp >= neg_tokens.len()`.
+Otherwise store the positive sequence as `pos_tokens` and the negative sequence as
+`prompt_tokens`, with half-open spans `[lcp, pos_tokens.len())` and
+`[lcp, neg_tokens.len())` respectively. Set `kl_anchor_pos = lcp.saturating_sub(1)`
+and carry `domain_bucket` through unchanged. The positive sequence supplies the KL/NLL
+input at that anchor. Router drift uses the negative sequence where applicable.
+
+With `--contrastive-pairs`, the five entries of `DEFAULT_PROTECT_TEXT_PAIRS` in
+`wsp::miner` use the same conversion in constant order when both `--protect-spans` and
+`--no-default-protect-spans` are absent. An explicit protect file supplies the protect
+records whenever present. Bundled records have no domain bucket and enter the same protect
+stage and forward budget as explicit protect records. The report counts the bundled records
+in `protect_records_total` and leaves `protect_spans` null. Text-pair runs also leave
+`contrastive_spans` null and record the converted pair count in `contrastive_records_total`.
+
 ## 7. Verification & Test Suite
 
 Locked by `crates/rustymetal/tests/wsp_session_and_probes/probes/` and `crates/rustymetal/tests/wsp_core/loop_detect.rs`:

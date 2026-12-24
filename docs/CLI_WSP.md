@@ -66,14 +66,17 @@ by `rustymetal wsp apply-edits`. `schema_version: 1` has no ordered ops log and 
 
 ## 2. CLI `rustymetal wsp edit`
 
-General non-loop contrastive-span editing: mine labeled token-ID spans → optional protected FFN
-direction seed → chunked probes → MGS basis projection → T0 `f64` differential locate →
-transactional `WeightEditSession` sweep under T0 guards → `edits.json` and
-optional streaming `--save-checkpoint`:
+General non-loop contrastive editing starts with labeled token-ID spans or plain-text pairs.
+It mines spans, optionally seeds a protected FFN direction, and uses chunked probes, MGS
+basis projection, and a T0 `f64` differential locator. A transactional
+`WeightEditSession` sweep applies the T0 guards and writes `edits.json`, with optional
+streaming export via `--save-checkpoint`.
 
 ```bash
-rustymetal wsp edit --model <dir|file.gguf> --contrastive-spans <spans.jsonl> \
-  [--protect-spans <spans.jsonl>] [--layer <n>] [--min-domain-consistency <f>] \
+rustymetal wsp edit --model <dir|file.gguf> \
+  (--contrastive-spans <spans.jsonl> | --contrastive-pairs <pairs.jsonl>) \
+  [--protect-spans <spans.jsonl>] [--no-default-protect-spans] \
+  [--layer <n>] [--min-domain-consistency <f>] \
   [--session-state <session.json> | --wsp-patch <edits.json|session.json|edit.safetensors>] \
   [--budget <10..=2000>] [--top-cols 64] [--max-kl 0.08] \
   [--edit-kind project|scale] [--target dense|attention|moe|auto] [--layer-chunk 2] \
@@ -82,13 +85,16 @@ rustymetal wsp edit --model <dir|file.gguf> --contrastive-spans <spans.jsonl> \
 ```
 
 See [covariance-backed edits](#6-covariance-backed-edits-and-probes) for `--load-cov` and the
-alternative `--kv-axioms` input.
+alternative `--kv-axioms` input. Supply exactly one of `--contrastive-spans`,
+`--contrastive-pairs`, or `--kv-axioms`.
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
 | `--model <dir\|file.gguf>` | required | Same inputs and refusals as `auto-deloop` (dense float or mixed HF Inkling 2 safetensors directory, or single-file mixed-float `.gguf`). |
-| `--contrastive-spans <jsonl>` | required | Labeled token-ID spans JSONL (legacy or paired schema, see below); parsed and validated before any model load (`exit(2)` on malformed JSON, mixed schemas, bad token type, bad span bounds, bad `kl_anchor_pos`, bad `domain_bucket`, or empty file). |
-| `--protect-spans <jsonl>` | none | Optional token-ID spans JSONL whose mined residual direction (T0 input-order mean, no bucket vote) is seeded once as a layer-level protected FFN basis via `WeightEditSession::seed_protected_ffn_direction` before locating; candidate directions are orthogonalized against it. |
+| `--contrastive-spans <jsonl>` | none | Labeled token-ID spans JSONL (legacy or paired schema, see below); parsed and validated before any model load (`exit(2)` on malformed JSON, mixed schemas, bad token type, bad span bounds, bad `kl_anchor_pos`, bad `domain_bucket`, or empty file). |
+| `--contrastive-pairs <jsonl>` | none | Plain-text pairs in a UTF-8 JSONL file of at most 256 MiB. The CLI validates the records before model load and converts them to paired spans using the model tokenizer. |
+| `--protect-spans <jsonl>` | five bundled text anchors with `--contrastive-pairs`, otherwise none | An explicit token-ID spans file replaces the bundled anchors. The protect stage uses the mined residual direction (T0 input-order mean, no bucket vote) to seed a layer-level protected FFN basis via `WeightEditSession::seed_protected_ffn_direction` before locating. Candidate directions are orthogonalized against it. |
+| `--no-default-protect-spans` | off | Disables the bundled anchors for `--contrastive-pairs`. An explicit `--protect-spans` file still applies. |
 | `--layer <n>` | auto (`select_target_layer`) | Optional physical target layer (`--layer must be a non-negative integer, got {raw:?}` at `exit(2)`; `--layer {layer} out of range (model has {num_layers} physical layers)` at `exit(1)`). When targeting MoE, refuses quantized/offloaded layers (`--layer {layer} has quantized or offloaded MoE down_proj (not float Experts::Dense)`, `exit(1)`). |
 | `--min-domain-consistency <f>` | `0.80` when `domain_bucket` set | Finite fraction in `[0.0, 1.0]` (`--min-domain-consistency must be finite in [0.0, 1.0], got {raw:?}`, `exit(2)`). Refused if contrastive records lack `domain_bucket` (`--min-domain-consistency requires domain_bucket on contrastive records`, `exit(2)`). Requires `(yes_buckets as f64) >= min_c * 5.0` across the 5 canonical buckets (`0.80` => 4-of-5 passes, 3-of-5 fails; `0.0` disables only the fraction while still validating all 5 buckets). Currently supported only on Inkling 2 models; non-Inkling-2 models fail closed before running forwards (`wsp edit: domain_bucket / --min-domain-consistency filtering is currently supported only on Inkling 2 models`). |
 | `--budget <10..=2000>` | `25` | Hard forward-pass budget in `10..=2000` (`--budget must be in 10..=2000, got {raw:?}`, `exit(2)`). On Inkling 2, the budget reserves forwards for candidate guards and may limit the number of records probed. See the allocation below. |
@@ -109,9 +115,9 @@ alternative `--kv-axioms` input.
 | `--cpu` | off | Run on the CPU reference stream instead of the Metal GPU. |
 
 With `--session-state`, the state destination must be a regular file or a new path. It must
-differ from the contrastive and protected span files, axiom file, covariance cache, corpus,
-`<out>/edits.json`, and requested
-checkpoint or GGUF export paths. Hard links and symlinks resolving to the state path count as
+differ from the text pairs file, contrastive and protected span files, axiom file, covariance
+cache, corpus, `<out>/edits.json`, and requested checkpoint or GGUF export paths.
+Hard links and symlinks resolving to the state path count as
 aliases, including when the symlink target is missing. A symlink at `<out>/edits.json` is refused.
 The CLI reports these refusals before loading the model. See [§11.2 of the WSP contract](FP_CONTRACT_WSP.md)
 for directory-sync errors after the atomic rename.
@@ -154,11 +160,41 @@ The spans JSONL takes one JSON object per non-empty line and uses one schema per
 - **Legacy:** `{"prompt_tokens":[<u32>,...],"neg_span":[<start>,<end>],"pos_span":[<start>,<end>],"domain_bucket"?:<str>}` — `prompt_tokens` must be a non-empty array of `u32`, and each span `[start, end)` satisfies `0 <= start < end <= prompt_tokens.len()`.
 - **Paired:** `{"pos_tokens":[<u32>,...],"pos_span":[<start>,<end>],"neg_tokens":[<u32>,...],"neg_span":[<start>,<end>],"kl_anchor_pos"?:<usize>,"domain_bucket"?:<str>}` — `pos_tokens` and `neg_tokens` must be non-empty arrays of `u32` (mixing `prompt_tokens` with `pos_tokens`/`neg_tokens` is refused), each span satisfies `0 <= start < end <= sequence len`, optional `kl_anchor_pos` is `< min(neg_tokens.len(), pos_tokens.len())`, and optional `domain_bucket` is a non-empty string. On paired `ref_rec`, KL + NLL guards evaluate on `pos_tokens` at `kl_anchor_pos` (default `min(pos_span.0, neg_span.0)`) and 48-slot router drift evaluates on `neg_tokens`.
 - **Canonical domain buckets (UTF-8 order):** `cli_devops`, `code_refactoring`, `multi_agent_coordination`, `osworld_gui`, `sql_api_data`. Either every contrastive record sets a valid canonical `domain_bucket` (with all 5 buckets non-empty) or none sets it. Multi-record 5-bucket filtering (`domain_bucket` / `--min-domain-consistency`) is currently supported only on Inkling 2 models and fails closed on non-Inkling-2 models (`wsp edit: domain_bucket / --min-domain-consistency filtering is currently supported only on Inkling 2 models`).
-The parser (`wsp::miner::parse_contrastive_spans_jsonl`) names the flag, path, and 1-based line in every refusal. `wsp::miner::mine_labeled_contrastive_spans` validates both `neg_tokens` and `pos_tokens` bounds and turns records into bounded `ContrastiveSpans` with the same 256K-safe query sampler as the loop miner (`MineConfig` defaults apply; empty input is refused with `EMPTY_CONTRAST_CLASS_ERR`).
 
-`edits.json` for `wsp edit` includes `contrastive_spans`, `protect_spans`
-(or `null`), `target_layer`, `contrastive_records_used`, `contrastive_records_total`,
-`protect_records_used`, `protect_records_total`, `domain_buckets_evaluated`,
+The parser (`wsp::miner::parse_contrastive_spans_jsonl`) reports the flag and path, plus
+the 1-based line for record-level errors. `wsp::miner::mine_labeled_contrastive_spans`
+validates both `neg_tokens` and `pos_tokens` bounds and turns records into bounded
+`ContrastiveSpans` with the same 256K-safe query sampler as the loop miner
+(`MineConfig` defaults apply; empty input is refused with `EMPTY_CONTRAST_CLASS_ERR`).
+
+### Plain-text pair input
+
+Each nonblank line contains one JSON object. For example, save this line to `pairs.jsonl`.
+
+```json
+{"shared_prefix":"The opposite of open is ","positive":"closed.","negative":"wide."}
+```
+
+```sh
+rustymetal wsp edit --model ./model --contrastive-pairs pairs.jsonl --out ./edits
+```
+
+`shared_prefix` can be empty. `positive` and `negative` must be distinct, nonempty
+strings. An optional `domain_bucket` follows the same rules as for token-ID spans.
+Blank lines are skipped and a file with no pairs is refused.
+The CLI preserves whitespace within the strings and adds no separator between the prefix
+and either completion. It tokenizes each full string, so the common token prefix can end
+inside the supplied text prefix. If either sequence has no tokens left after the common
+prefix, the command refuses the pair. See the [text-pair contract](FP_CONTRACT_WSP.md#62-plain-text-contrastive-pairs).
+
+### Edit report
+
+`edits.json` for `wsp edit` includes `contrastive_spans` and `protect_spans`
+for the explicitly supplied token-ID files (otherwise `null`). For text-pair runs,
+`contrastive_records_total` counts the converted pairs and `protect_records_total` counts
+the bundled anchors when active. The text-pair input path has no field in this report.
+The report also includes
+`target_layer`, `contrastive_records_used`, `protect_records_used`, `domain_buckets_evaluated`,
 `min_domain_consistency`, `protected_directions_seeded`, `budget`, `forwards_used`, `top_cols`,
 `max_kl`, `max_cum_kl`, `max_nll_drift`, `guards`, `targets`, `applied`, the ordered
 `ops[]` log (emitting `{lp}.attn.wo_ud.weight` /

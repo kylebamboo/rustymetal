@@ -92,7 +92,12 @@ and reference math only through `ops`.
   - `fpcheck --full` for any FP or compiler-flag change;
   - AddressSanitizer on the host side.
 - **New semantics go into [FP_CONTRACT.md](FP_CONTRACT.md) (the index, or the `docs/fp-contract/` / `docs/FP_CONTRACT_*.md` area file it links to) before code.**
-- **Deterministic kernel selection (`T2` fixed; `T1` opt-in bounded tuning).** Under `ExecMode::Exact` (`T2`), kernel/fusion selection is a pure function of graph, shapes and source—never tuned, zero probes, zero caches—preserving `0-ULP` GPU == CPU. Under `ExecMode::Fast` (`T1`) and `serve` knobs, normal runs stay zero-probe and deterministic (`--no-tune-profile` reproduces static `T1`). Per-machine tuning is allowed **only** via explicit `rustymetal tune --model <path>` over a closed `make test`+`fpcheck`-covered space, keyed by `(chip_name, macos_build, rustymetal_git_sha, model_arch)` and gated by `A-B-A` 95% CI `>1.0`, `<=0.025`-nat divergence, shingle-loop, and wired-memory checks.
+- **Deterministic kernel selection.** `ExecMode::Exact` (T2) uses fixed schedules and
+  bypasses the T1 tune-profile cache. Normal Fast startup can load validated thresholds
+  from a matching entry without running candidate measurements. `--no-tune-profile`
+  selects static T1 thresholds. Keep dispatch tests explicit about the selected tuple and
+  boundary. Run [`rustymetal tune`](SERVE_TUNING.md#generating-a-tune-profile) explicitly
+  to measure a bounded search space with paired throughput and quality gates.
 
 ## Checks
 

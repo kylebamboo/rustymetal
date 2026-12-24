@@ -277,6 +277,7 @@ rustymetal eval-ppl -m candidate.gguf -f wikitext-2-raw/wiki.test.raw -c 8192 --
 | `bench-long` | `<model> <context> [steps=32] [--exact\|--t2] [--window N] [--sinks S] [--quant none\|q8\|q4\|tq4\|tq-k8v4] [--[no-]kv-tq4-protect-boundaries] [--kv-dtype bf16\|f16\|f32] [--chunk N=2048] [--attn exact\|flash] [--matmul exact\|split-k] [--yarn F] [--f32-residual]` | End-to-end 32k–128k+ prefill + decode benchmark (`BENCH_PROFILE=1` kernel breakdown, `BENCH_PER_CHUNK=1` per-chunk timing). |
 | `peft_logits` / quality checks | `peft_logits [--cpu] <dir> <tok,...> [out.json]` · `flash_quality <model> [n=100]` · `kv_quality <dir> <txt> [tokens=4096] [...]` · `qmm_quality <mlx-dir>` | Raw logits dump for `scripts/peft_reference.py`, plus teacher-forced KLD & greedy agreement checks. |
 | `bench` | see [§9.5](#95-rustymetal-bench) | Consumer ScoreCard, throughput, optional `eval-v1` gates, and leaderboard `--share`. Distinct from `bench-decode`, `bench-prefill`, and `bench-long`. |
+| `tune` | see [§9.9](#99-rustymetal-tune) | Opt-in GPU measurements for a bounded T1 tune profile and a JSONL candidate ledger. |
 | Kernel micro-benches | `bench_flash` (`--tq=N`, `BENCH_HASH=1`) · `bench_attn_stages` · `bench_kv_attention` · `bench_matvec` · `bench_qmatvec` · `bench_matmul` · `bench_gguf` · `bench_mla` (`--tq=N`, one MLA attention call, Exact vs Fast) · `bench_matrix` (one model, pp/tg matrix; driven by `scripts/bench_matrix.py`) · `phase1` | Isolated Metal kernel throughput, dispatch-rule verification, and `GPU == CPU` smoke tests. |
 
 ---
@@ -610,5 +611,33 @@ RAM tier is `preflight::probe().physical_memory >> 30` (missing memory is `0`): 
 - Non-TTY invocations without `--yes` or `--dry-run` exit `2` cleanly without hanging (`setup: non-interactive stdin requires --yes or --dry-run`).
 - On a TTY, the first prompt is `Choose preset [1-N] (Enter for <id>)`. Enter keeps the default. A number in range picks that recommendation. Any other catalog id or filename is accepted. Anything else exits `1` (`setup: invalid selection "<text>"`). The second prompt is `Write defaults ...? [Y/n]`. `y`, `yes`, or an empty line applies. Any other answer prints `setup: cancelled (no changes written)`.
 - `--yes` (`-y`) skips both prompts. It creates `models_dir` when it is absent and atomically saves `host`, `port`, `models_dir`, and `default_model` in `config.json` (`0700` / `0600`). A symlink or non-directory is refused (`setup: refusing non-directory or symlink models_dir <path>`).
+
+### 9.9 `rustymetal tune`
+
+```sh
+rustymetal tune --model ./model.gguf --dry-run
+rustymetal tune --model ./model.gguf
+```
+
+The command starts from static T1 thresholds and seeds serving knobs from model metadata
+and host facts. It measures bounded candidate changes on the GPU and writes a matching
+profile entry. See the [measurement and output rules](SERVE_TUNING.md#generating-a-tune-profile).
+
+| Option | Default | Behavior |
+|---|---|---|
+| `-m`, `--model PATH_OR_NAME` | configured `default_model` | Resolve a local model path, name, or catalog slug. A positional model argument is also accepted. |
+| `--models-dir DIR` | resolved config | Override the local models directory. |
+| `--ctx N`, `--ctx-size N` | `4096` | Context length for the panel and passkey checks. Minimum `512`. |
+| `--steps N` | `32` | Decode steps per slot in each timed arm. Minimum `8`. |
+| `--triplets N` | `6` | Number of primary A–B–A triplets to run and the number that must be valid. Minimum `6`. |
+| `--seed U64` | `0x524D5854554E4501` | Bootstrap PRNG seed. Pass an unsigned decimal integer on the command line. |
+| `--profile NAME` | `balanced` | `latency` uses prefill tok/s as primary and decode tok/s as secondary. `balanced` and `throughput` use decode tok/s as primary and prefill tok/s as secondary. |
+| `--out PATH` | [default cache path](SERVE_TUNING.md#tier-t1-tune-profile) | Destination for the schema-v1 profile. |
+| `--ledger PATH` | sibling `ledger.jsonl` | Destination for candidate decisions. |
+| `--allow-battery` | off | Permit reported battery power. Thermal and power changes still invalidate measurements. |
+| `--no-tune-profile`, `--exact`, `--t2`, `--cpu` | off | Reset to static T1 thresholds and exit silently before model resolution or tuning. |
+| `--dry-run` | off | Read model headers and print architecture, chip, OS, build SHA prefix, candidate count, and profile path. Skips live evaluation, output validation, and writes. |
+| `--json` | off | Print the saved profile entry JSON on a successful live run. Dry runs print the text summary. |
+| `-h`, `--help` | off | Print command help and exit. |
 
 ---
