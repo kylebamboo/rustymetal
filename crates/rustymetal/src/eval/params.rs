@@ -47,13 +47,28 @@ pub(crate) const fn use_gdn_fused_decode(b: usize, t: usize) -> bool {
 }
 
 #[inline]
-pub(crate) const fn use_t1_gemm(m: u32) -> bool {
-    m >= T1_GEMM_MIN_M
+pub(crate) fn t1_gemm_min_m() -> u32 {
+    super::t1_thresholds::active_t1_thresholds().t1_gemm_min_m
 }
 
 #[inline]
-pub(crate) const fn use_t1_gemm_mm64(m: u32) -> bool {
-    m >= T1_GEMM_MM64_MIN_M
+pub(crate) fn t1_gemm_mm64_min_m() -> u32 {
+    super::t1_thresholds::active_t1_thresholds().t1_gemm_mm64_min_m
+}
+
+#[inline]
+pub(crate) fn t1_gguf_act_mm64_min_rows() -> usize {
+    super::t1_thresholds::active_t1_thresholds().t1_gguf_act_mm64_min_rows
+}
+
+#[inline]
+pub(crate) fn use_t1_gemm(m: u32) -> bool {
+    m >= t1_gemm_min_m()
+}
+
+#[inline]
+pub(crate) fn use_t1_gemm_mm64(m: u32) -> bool {
+    m >= t1_gemm_mm64_min_m()
 }
 
 #[inline]

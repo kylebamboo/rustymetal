@@ -147,14 +147,24 @@ fn bidirectional_refused() -> Error {
     Error::Internal("FastFlashAttention decode/asymmetric kernel got AttnMask::BidirectionalWindow".into())
 }
 
-/// Deterministic Split-K split count for `t1_attn_flash_decode*`:
-/// targets >= 256 TGs on 80-core M3 Ultra while keeping at least `min_keys` keys/split
-/// (`16` when `d == 512 && rows <= 16` so low-head global-512 layers saturate cores at moderate
-/// contexts, `64` otherwise).
+/// Deterministic Split-K split count for `t1_attn_flash_decode*` given a target TG count
+/// (`[128..=512]`, default `256`): retains at least `min_keys` keys/split (`16` when
+/// `d == 512 && rows <= 16`, `64` otherwise) and split cap `2..=32`.
+#[inline]
+pub(crate) fn flash_decode_splits_with(vis_est: usize, rows: usize, d: usize, target_tgs: usize) -> usize {
+    let min_keys = if d == 512 && rows <= 16 { 16 } else { 64 };
+    (vis_est / min_keys).clamp(1, (target_tgs.div_ceil(rows.max(1))).clamp(2, 32))
+}
+
+/// Deterministic Split-K split count for `t1_attn_flash_decode*` using active Tier T1 thresholds.
 #[inline]
 pub(crate) fn flash_decode_splits(vis_est: usize, rows: usize, d: usize) -> usize {
-    let min_keys = if d == 512 && rows <= 16 { 16 } else { 64 };
-    (vis_est / min_keys).clamp(1, (256usize.div_ceil(rows.max(1))).clamp(2, 32))
+    flash_decode_splits_with(
+        vis_est,
+        rows,
+        d,
+        super::t1_thresholds::active_t1_thresholds().flash_decode_splitk_target_tgs,
+    )
 }
 
 /// 1- or 2-dispatch register-resident Split-K FlashDecoding for both dense KV (`BF16`/`F16`/`F32`)
@@ -704,6 +714,8 @@ mod tests {
 
     #[test]
     fn flash_decode_splits_uses_16_floor_only_for_d512_and_rows_le_16() {
+        let _lock = crate::eval::t1_thresholds::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::eval::t1_thresholds::reset_active_t1_thresholds();
         assert_eq!(super::flash_decode_splits(15, 8, 512), 1);
         assert_eq!(super::flash_decode_splits(16, 8, 512), 1);
         assert_eq!(super::flash_decode_splits(31, 8, 512), 1);

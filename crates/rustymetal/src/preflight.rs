@@ -13,6 +13,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub mod autotune;
+
 /// Verbatim note emitted on stderr when the peer-process scan is refused with `EPERM`.
 pub const EPERM_NOTE: &str = "preflight: note: peer-process memory scan unavailable (EPERM); check other GPU processes manually (e.g. llama-server, ollama)";
 
@@ -390,7 +392,7 @@ pub fn probe_cpu() -> Facts {
     }
 }
 
-fn is_skipped_multimodal_safetensor(name: &str) -> bool {
+pub(crate) fn is_skipped_multimodal_safetensor(name: &str) -> bool {
     const PREFIXES: [&str; 5] = [
         "audio_tower.",
         "embed_audio.",

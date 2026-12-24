@@ -158,6 +158,8 @@ pub struct ServeConfig {
     pub embeddings_only: bool,
     /// Optional server default pooling mode (`--pooling auto|mean|cls|last|none`; `None` = auto).
     pub default_pooling: Option<crate::bert::Pooling>,
+    /// Skip `tune_profile.json` and force [`crate::T1Thresholds::DEFAULT`] (`--no-tune-profile`).
+    pub no_tune_profile: bool,
 }
 
 impl Default for ServeConfig {
@@ -196,6 +198,7 @@ impl Default for ServeConfig {
             sampling_defaults: SamplingDefaults::default(),
             embeddings_only: false,
             default_pooling: None,
+            no_tune_profile: false,
         }
     }
 }
@@ -262,6 +265,9 @@ impl ShutdownHandle {
 /// Bind `cfg.host:cfg.port` and run the multi-slot server on the calling thread until shutdown.
 pub fn serve_blocking(model: &LlamaModel, tok: &Tokenizer, cfg: ServeConfig) -> Result<()> {
     cfg.validate()?;
+    if cfg.no_tune_profile {
+        crate::eval::t1_thresholds::reset_active_t1_thresholds();
+    }
     let effective_slots = if cfg.embeddings_only { 0 } else { cfg.slots };
     if effective_slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
         return Err(Error::Unsupported(
@@ -303,6 +309,9 @@ pub fn serve_with_listener_spec(
     on_ready: Option<mpsc::Sender<ShutdownHandle>>,
 ) -> Result<(ShutdownHandle, Result<()>)> {
     cfg.validate()?;
+    if cfg.no_tune_profile {
+        crate::eval::t1_thresholds::reset_active_t1_thresholds();
+    }
     if cfg.embeddings_only && draft.is_some() {
         return Err(Error::InvalidArgument(
             "--embeddings cannot be combined with --draft-model".into(),
