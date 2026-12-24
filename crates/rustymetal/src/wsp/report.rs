@@ -231,7 +231,7 @@ pub(crate) fn edits_json(session: &WeightEditSession) -> String {
                 &session.decoder_prefix,
                 session.moe_layout,
                 is_inkling2,
-                session.shared_expert_plural,
+                session.shared_expert_plural_layers.contains(&a.target.layer()),
             )
         })
         .collect();

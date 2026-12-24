@@ -9,10 +9,10 @@
 //! 4. Gemma 4 E2B/E4B `DampPleRows` + `DenseMlp` edit/rollback/replay `0-ULP` parity and verbatim
 //!    `PleTable(0)` CoW GGUF export refusal.
 
+use crate::arch_hygiene_round1_fixes::write_tiny_inkling2_loop_hf;
 use crate::tmp_path::TmpPath;
 use crate::{err_msg, write_tiny_tokenizer};
 use reference::cholesky::PackedTileCholesky;
-use reference::fp::f32_to_bf16;
 use rustymetal::finetune::{PatchOpts, save_patched_safetensors};
 use rustymetal::gguf::{ArrayValue, GgmlType, Gguf, GgufLoadOptions, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
@@ -22,8 +22,9 @@ use rustymetal::vision::ImageEmbedding;
 use rustymetal::vision::media::MediaStore;
 use rustymetal::wsp::report::{collect_patched_tensors, parse_edits_json_v2, replay_edits_json};
 use rustymetal::wsp::{
-    ColumnTarget, CovBuildConfig, CovCacheReader, CovTargetMode, EditOp, WeightEditSession,
-    build_cov_cache, cov_corpus_sha256, detach_mapped_float_wsp_targets, save_patched_gguf_cow,
+    ColumnTarget, CovBuildConfig, CovCacheReader, CovTargetMode, EditOp, TensorTarget,
+    WeightEditSession, build_cov_cache, cov_corpus_sha256, detach_mapped_float_wsp_targets,
+    save_patched_gguf_cow,
 };
 use rustymetal::{Array, Device, Dtype, Error, ExecMode, safetensors};
 use std::path::Path;
@@ -208,125 +209,12 @@ fn plural_shared_experts_load_edit_replay_session_and_safetensors_0ulp() {
     );
 }
 
-fn write_tiny_inkling2_loop_hf(dir: &Path) {
-    std::fs::create_dir_all(dir).unwrap();
-    let (d, h, hkv, hd, d_rel, rel_ext, swa_w, k_conv) = (32, 2, 1, 16, 4, 8, 8, 4);
-    let (q_dim, kv_dim, rel_dim) = (h * hd, hkv * hd, h * d_rel);
-    let (e, im, vocab, vocab_unpad, gate_rank) = (2, 16, 32, 28, 4);
-    let cfg = format!(
-        r#"{{
-  "model_type": "inkling2_loop",
-  "architectures": ["Inkling2LoopForConditionalGeneration"],
-  "text_config": {{
-    "model_type": "inkling2_loop_text",
-    "model_max_length": 1024,
-    "hidden_size": {d}, "num_hidden_layers": 2,
-    "vocab_size": {vocab}, "unpadded_vocab_size": {vocab_unpad},
-    "num_attention_heads": {h}, "num_key_value_heads": {hkv}, "head_dim": {hd},
-    "swa_head_dim": {hd}, "swa_num_attention_heads": {h}, "swa_num_key_value_heads": {hkv},
-    "d_rel": {d_rel}, "rel_extent": {rel_ext}, "sliding_window_size": {swa_w},
-    "q_bias": false, "o_bias": false,
-    "log_scaling_n_floor": 16, "log_scaling_alpha": 0.1, "rms_norm_eps": 1e-6,
-    "use_value_norm_no_gamma": true, "qk_l2_clip_threshold": 16.0, "rel_l2_clip_threshold": 8.0,
-    "local_layer_ids": [0], "sconv_kernel_size": {k_conv}, "final_logit_softcapping": 30.0,
-    "n_layers_per_attn_res_block": 1, "attn_res_normalize_values": true,
-    "n_routed_experts": {e}, "num_experts_per_tok": 1, "n_shared_experts": 0,
-    "intermediate_size": {im}, "mlp_gate_softcap": 4.0, "mlp_up_softcap": 25.0, "route_scale": 1.0,
-    "loop_config": {{"core_start": 1, "core_end": 2, "num_passes": 2, "gate_rank": {gate_rank}, "is_varloop": false}}
-  }}
-}}"#
-    );
-    std::fs::write(dir.join("config.json"), cfg).unwrap();
-    write_tiny_tokenizer(dir, vocab);
-    let bf16_t = |name: String, shape: Vec<usize>, seed: u32| -> (String, &'static str, Vec<usize>, Vec<u8>) {
-        let n: usize = shape.iter().product();
-        let mut bytes = Vec::with_capacity(n * 2);
-        for i in 0..n {
-            let x = ((i as u32).wrapping_mul(2654435761) ^ seed) as f32 / (u32::MAX as f32) - 0.5;
-            bytes.extend_from_slice(&f32_to_bf16(x * 0.25).to_le_bytes());
-        }
-        (name, "BF16", shape, bytes)
-    };
-    let f32_t = |name: String, shape: Vec<usize>, seed: u32| -> (String, &'static str, Vec<usize>, Vec<u8>) {
-        let n: usize = shape.iter().product();
-        let mut bytes = Vec::with_capacity(n * 4);
-        for i in 0..n {
-            let x = ((i as u32).wrapping_mul(2246822519) ^ seed) as f32 / (u32::MAX as f32) - 0.5;
-            bytes.extend_from_slice(&(x * 0.2).to_le_bytes());
-        }
-        (name, "F32", shape, bytes)
-    };
-    let p = "model.llm.";
-    let mut ts = vec![
-        bf16_t(format!("{p}embed.weight"), vec![vocab, d], 1),
-        f32_t(format!("{p}embed_norm.weight"), vec![d], 2),
-        f32_t(format!("{p}norm.weight"), vec![d], 3),
-        f32_t(format!("{p}attn_res.output_query"), vec![1, d], 4),
-        bf16_t(format!("{p}unembed.weight"), vec![vocab, d], 5),
-    ];
-    for i in 0..2usize {
-        let lp = format!("{p}layers.{i}");
-        let is_swa = i == 0;
-        let e_layer = if is_swa { swa_w } else { rel_ext };
-        let seed = (i as u32 + 1) * 100;
-        ts.push(bf16_t(format!("{lp}.attn.wq_du.weight"), vec![q_dim, d], seed + 1));
-        ts.push(bf16_t(format!("{lp}.attn.wk_dv.weight"), vec![kv_dim, d], seed + 2));
-        ts.push(bf16_t(format!("{lp}.attn.wv_dv.weight"), vec![kv_dim, d], seed + 3));
-        ts.push(bf16_t(format!("{lp}.attn.wo_ud.weight"), vec![d, q_dim], seed + 4));
-        ts.push(bf16_t(format!("{lp}.attn.gate_attn.weight"), vec![q_dim, d], seed + 5));
-        ts.push(bf16_t(format!("{lp}.attn.wr_du.weight"), vec![rel_dim, d], seed + 6));
-        ts.push(bf16_t(format!("{lp}.attn.attn_sink_proj.weight"), vec![h, d], seed + 7));
-        ts.push(f32_t(format!("{lp}.attn.q_l2_clip.scale"), vec![h, hd], seed + 8));
-        ts.push(f32_t(format!("{lp}.attn.rel_l2_clip.scale"), vec![h, d_rel], seed + 9));
-        ts.push(f32_t(format!("{lp}.attn.rel_logits_proj.proj"), vec![d_rel, e_layer], seed + 10));
-        if is_swa {
-            ts.push(f32_t(format!("{lp}.attn_norm.weight"), vec![d], seed + 11));
-            ts.push(f32_t(format!("{lp}.attn.k_sconv.weight"), vec![kv_dim, k_conv], seed + 12));
-            ts.push(f32_t(format!("{lp}.attn.v_sconv.weight"), vec![kv_dim, k_conv], seed + 13));
-        } else {
-            ts.push(f32_t(format!("{lp}.q_input_norm.weight"), vec![d], seed + 11));
-            ts.push(f32_t(format!("{lp}.k_input_norm.weight"), vec![d], seed + 12));
-            ts.push(f32_t(format!("{lp}.v_input_norm.weight"), vec![d], seed + 13));
-            ts.push(bf16_t(format!("{lp}.attn.k_sconv.weight_proj"), vec![k_conv * hkv, d], seed + 14));
-            ts.push(bf16_t(format!("{lp}.attn.v_sconv.weight_proj"), vec![k_conv * hkv, d], seed + 15));
-            ts.push(f32_t(format!("{lp}.attn.k_sconv.static_w"), vec![k_conv, kv_dim], seed + 16));
-            ts.push(f32_t(format!("{lp}.attn.v_sconv.static_w"), vec![k_conv, kv_dim], seed + 17));
-        }
-        ts.push(f32_t(format!("{lp}.attn_sconv.weight"), vec![d, k_conv], seed + 18));
-        ts.push(f32_t(format!("{lp}.mlp_sconv.weight"), vec![d, k_conv], seed + 19));
-        if i > 0 {
-            ts.push(f32_t(format!("{p}attn_res.attn_queries.{}", i - 1), vec![3, d], seed + 20));
-        }
-        ts.push(f32_t(format!("{p}attn_res.mlp_queries.{i}"), vec![1, d], seed + 21));
-        ts.push(f32_t(format!("{lp}.mlp_norm.weight"), vec![d], seed + 22));
-        ts.push(bf16_t(format!("{lp}.mlp.gate.weight"), vec![e, d], seed + 23));
-        ts.push(bf16_t(format!("{lp}.mlp.experts.w13_weight"), vec![e, 2 * im, d], seed + 24));
-        ts.push(bf16_t(format!("{lp}.mlp.experts.w2_weight"), vec![e, d, im], seed + 25));
-    }
-    ts.push(f32_t(format!("{p}middle_cycle_cross_pass_queries"), vec![2, d], 900));
-    ts.push(f32_t(format!("{p}middle_cycle_cross_pass_kv_queries"), vec![2, d], 901));
-    for (ci, name) in ["attn", "k", "v", "mlp"].iter().enumerate() {
-        let base = 910 + (ci as u32) * 10;
-        let cp = format!("{p}layers.1.controllers.{name}");
-        ts.push(bf16_t(format!("{cp}.down_weight"), vec![gate_rank, 2 * d], base));
-        ts.push(bf16_t(format!("{cp}.gain_weight"), vec![d, gate_rank], base + 1));
-        ts.push(bf16_t(format!("{cp}.forget_weight"), vec![d, gate_rank], base + 2));
-    }
-    let raw: Vec<(&str, &str, &[usize], &[u8])> =
-        ts.iter().map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.as_slice(), b.as_slice())).collect();
-    std::fs::write(
-        dir.join("model.safetensors"),
-        safetensors::encode_raw_safetensors(&raw, &[("format", "pt")]).unwrap(),
-    )
-    .unwrap();
-}
-
 #[test]
 fn inkling2_loop_cov_build_exact_0ulp_parity_and_refusals() {
     let _g = crate::TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let work = TmpPath::dir("wsp-ink2-cov", "work");
     let ink_dir = work.join("ink2");
-    write_tiny_inkling2_loop_hf(&ink_dir);
+    write_tiny_inkling2_loop_hf(&ink_dir, 2, 1);
 
     let m_cpu = LlamaModel::load(&ink_dir, Device::Cpu).unwrap();
     let m_gpu = LlamaModel::load(&ink_dir, Device::Gpu).unwrap();
@@ -658,6 +546,8 @@ fn gemma4_e2b_ple_damp_ple_rows_edit_rollback_replay_and_gguf_refusal_0ulp() {
     let base_g = mg.logits_from_hidden(&mg.hidden_states(&toks).unwrap()).unwrap().to_bits().unwrap();
     let base_c = mc.logits_from_hidden(&mc.hidden_states(&toks).unwrap()).unwrap().to_bits().unwrap();
     assert_eq!(base_g, base_c);
+    let MlpActivationKind::Dense { act: base_act_g } = &mg.mlp_activations_at(&toks, &[3], None, 1).unwrap()[0].kind else { unreachable!() };
+    let base_act_bits = base_act_g.to_bits().unwrap();
 
     detach_mapped_float_wsp_targets(&mut mg).unwrap();
     detach_mapped_float_wsp_targets(&mut mc).unwrap();
@@ -666,6 +556,21 @@ fn gemma4_e2b_ple_damp_ple_rows_edit_rollback_replay_and_gguf_refusal_0ulp() {
     sg.snapshot();
     sc.snapshot();
 
+    // Residual-direction projection and MGS basis fail closed verbatim on Gemma 4 PLE models.
+    let ple_dir_err = "wsp: residual-direction projection and MGS basis on Gemma 4 PLE models require Stage B Jacobian pullback (use DampPleRows, ScaleColumns, ScaleAttentionHead, or AddLowRank)";
+    let proj_op = EditOp::ProjectColumns {
+        layer: 3,
+        target: ColumnTarget::DenseMlp,
+        cols: vec![0, 35, 63],
+        dir_f32: prng_vals(32, 777, 0.5, 0.0),
+        alpha: 0.5,
+        norm_preserving: true,
+    };
+    assert_eq!(err_msg(sg.apply(&mut mg, &proj_op).unwrap_err()), ple_dir_err);
+    assert_eq!(err_msg(sg.seed_protected_ffn_direction(0, &[1.0; 32]).unwrap_err()), ple_dir_err);
+    assert_eq!(err_msg(sg.project_candidate(0, TensorTarget::SharedDown, &[1.0; 32]).unwrap_err()), ple_dir_err);
+    assert_eq!(err_msg(sg.commit_direction(0, TensorTarget::SharedDown, &[1.0; 32]).unwrap_err()), ple_dir_err);
+
     let sha = mg.gemma4.as_ref().unwrap().ple.as_ref().unwrap().table.shard_header_sha256().unwrap_or("").to_string();
     let damp_op = EditOp::DampPleRows {
         table_id: 0,
@@ -673,13 +578,20 @@ fn gemma4_e2b_ple_damp_ple_rows_edit_rollback_replay_and_gguf_refusal_0ulp() {
         scale_f32_bits: 0.25_f32.to_bits(),
         ple_shard_sha256: sha,
     };
-    let mlp_op = EditOp::ProjectColumns {
+    let scale_op = EditOp::ScaleColumns {
         layer: 3, // shared-KV double-wide layer
         target: ColumnTarget::DenseMlp,
         cols: vec![0, 35, 63],
-        dir_f32: prng_vals(32, 777, 0.5, 0.0),
-        alpha: 0.5,
-        norm_preserving: true,
+        scale: 0.5,
+    };
+    let head_op = EditOp::ScaleAttentionHead { layer: 3, head: 1, scale: 0.75 };
+    let lr_op = EditOp::AddLowRank {
+        layer: 3,
+        target: ColumnTarget::DenseMlp,
+        cols: Some(vec![1, 2]),
+        rank: 1,
+        u_f64: prng_vals(32, 888, 0.05, 0.0).into_iter().map(f64::from).collect(),
+        v_f64: vec![0.25_f64, -0.5_f64],
     };
     sg.apply(&mut mg, &damp_op).unwrap();
     sc.apply(&mut mc, &damp_op).unwrap();
@@ -688,16 +600,21 @@ fn gemma4_e2b_ple_damp_ple_rows_edit_rollback_replay_and_gguf_refusal_0ulp() {
     assert_eq!(after_ple_g, after_ple_c, "DampPleRows GPU == CPU 0-ULP");
     assert_ne!(after_ple_g, base_g, "DampPleRows must change logits on damped tokens");
 
-    // Probe reflects damped PLE overlay 0-ULP GPU == CPU.
+    // Probe reflects damped PLE overlay BEFORE any matrix edit: differs from undamped baseline AND 0-ULP GPU == CPU.
     let MlpActivationKind::Dense { act: act_g } = &mg.mlp_activations_at(&toks, &[3], None, 1).unwrap()[0].kind else { unreachable!() };
     let MlpActivationKind::Dense { act: act_c } = &mc.mlp_activations_at(&toks, &[3], None, 1).unwrap()[0].kind else { unreachable!() };
-    assert_eq!(act_g.to_bits().unwrap(), act_c.to_bits().unwrap(), "post-DampPleRows probe GPU == CPU 0-ULP");
+    let damped_act_bits = act_g.to_bits().unwrap();
+    assert_ne!(damped_act_bits, base_act_bits, "damped PLE probe must differ from undamped baseline before matrix edit");
+    assert_eq!(damped_act_bits, act_c.to_bits().unwrap(), "post-DampPleRows probe GPU == CPU 0-ULP");
 
-    sg.apply(&mut mg, &mlp_op).unwrap();
-    sc.apply(&mut mc, &mlp_op).unwrap();
+    for op in [&scale_op, &head_op, &lr_op] {
+        sg.apply(&mut mg, op).unwrap();
+        sc.apply(&mut mc, op).unwrap();
+    }
     let ed_g = mg.logits_from_hidden(&mg.hidden_states(&toks).unwrap()).unwrap().to_bits().unwrap();
     let ed_c = mc.logits_from_hidden(&mc.hidden_states(&toks).unwrap()).unwrap().to_bits().unwrap();
-    assert_eq!(ed_g, ed_c, "DampPleRows + shared-KV DenseMlp GPU == CPU 0-ULP");
+    assert_eq!(ed_g, ed_c, "DampPleRows + non-directional shared-KV edits GPU == CPU 0-ULP");
+    assert_ne!(ed_g, after_ple_g, "non-directional edits must further alter logits");
 
     // edits.json v3 replay onto a fresh Gemma 4 E2B model matches 0-ULP.
     let edits_v3 = sg.edits_json();
@@ -707,7 +624,7 @@ fn gemma4_e2b_ple_damp_ple_rows_edit_rollback_replay_and_gguf_refusal_0ulp() {
     assert_eq!(
         m_rep.logits_from_hidden(&m_rep.hidden_states(&toks).unwrap()).unwrap().to_bits().unwrap(),
         ed_g,
-        "Gemma 4 E2B DampPleRows + DenseMlp replay 0-ULP"
+        "Gemma 4 E2B DampPleRows + Scale/AddLowRank replay 0-ULP"
     );
 
     // LIFO rollback restores exact 0-ULP base logits (unwinding both DenseMlp and PleTable overlay).

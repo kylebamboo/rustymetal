@@ -343,20 +343,32 @@ fire. It does not itself inspect dtypes or `Experts` variants.
   `muse` (Muse), `gpt_oss` (gpt-oss), `llama4` (Llama 4), `nemochonk` (NemoChonk).
 - `Error::Unsupported` when any `FeedForward::Moe(m)` layer has `m.sigmoid_pre_input == true`:
   `"WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input"`.
-- `Error::Unsupported` when `model.gemma4` is set and `Gemma4Config::has_ple_or_kv_sharing`
-  (`hidden_size_per_layer_input > 0` or `num_kv_shared_layers > 0`):
-  `"Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)"`.
+- **Gemma 4 PLE / shared-KV boundary (`g4.ple.is_some()` or `num_kv_shared_layers > 0`):**
+  Gemma 4 E2B/E4B models are admitted by `check_wsp_supported` (including all-quantized GGUF
+  checkpoints that carry a host-only `PleTable`), Exact probes (`attention_weights_at`,
+  `attention_o_inputs_at`, `mlp_activations_at` — matching `gemma4.rs` Exact forward `0-ULP` with
+  Stage A/B PLE and donor-to-shared KV reuse, while keeping the image-token probe refusal verbatim),
+  and non-directional edits (`DampPleRows`, `ScaleColumns`, `ScaleAttentionHead`, `AddLowRank`).
+  Shared-KV-without-PLE models (`g4.ple.is_none()`) also permit directional edits. When
+  `g4.ple.is_some()` (or any layer has `gl.ple.is_some()`), residual-direction projection
+  (`EditOp::ProjectColumns` / `effective_dir_f64`) and MGS basis methods
+  (`seed_protected_ffn_direction`, `project_candidate`, `commit_direction`) fail closed with
+  `Error::Unsupported`:
+  `"wsp: residual-direction projection and MGS basis on Gemma 4 PLE models require Stage B Jacobian pullback (use DampPleRows, ScaleColumns, ScaleAttentionHead, or AddLowRank)"`.
+  Host-only `PleTable(id)` overlays remain refused by CoW GGUF export (§9.5).
 - `resolve_column_target` refuses any `Linear::Dense { bias: Some(b), .. }` containing any non-zero
   element (`v != 0.0`) with `Error::Unsupported`:
   `"WSP edit on layer {layer} {target:?} refused: non-zero Linear::Dense.bias is not yet supported"`.
   All-zero `bias: Some(0)` is permitted.
 
 `ModelFingerprint` stores process-local `NodeIds` (`Weak::ptr_eq` on the collected weight nodes),
-`num_layers`, `hidden_size`, and `is_gemma4`. The nodes are each layer's `Linear::Dense` attention
+monotonic per-table `ple_overlay_ids` (`PleTable::overlay_id`, shared across clones and strictly
+distinct across independent loads or table replacement), `num_layers`, `hidden_size`, `is_gemma4`,
+`is_gemma4_ple`, and `is_inkling2`. The weight nodes are each layer's `Linear::Dense` attention
 `o` or Gated DeltaNet `out` weight, dense `down` `Linear::Dense` weight, MoE `down` `Experts::Dense`
-weight and shared-expert `down` `Linear::Dense` weight when present, plus Gemma 4 `down_exps` `Experts::Dense` and
-`down_exps_scale` when present. `matches` requires all four fields. A mismatch is
-`Error::InvalidArgument` (`"WeightEditSession model fingerprint mismatch ..."`).
+weight and shared-expert `down` `Linear::Dense` weight when present, plus Gemma 4 `down_exps`
+`Experts::Dense` and `down_exps_scale` when present. `matches` requires all fields on both `apply`
+and `rollback`. A mismatch is `Error::InvalidArgument` (`"WeightEditSession model fingerprint mismatch ..."`).
 
 `ColumnTarget::LinearAttnOut` resolves to `TargetKey::LinearAttnOut(layer)` on an untiled
 `Mixer::Linear` with a `Linear::Dense` output. The bias and float storage checks apply to this target.
@@ -366,8 +378,9 @@ locators and `ScaleAttentionHead` still require full attention.
 
 `check_exclusivity` (before any in-place write) requires a float dtype, row-major layout,
 `w.ref_count() == 1`, and `State::Ready` storage. It walks `base_arrays` plus Gemma 4 `zc_raw` on
-`post_attn_norm`, `post_ffn_norm`, and (when present) `pre_ffw_norm_2`, `post_ffw_norm_1`, and
-`post_ffw_norm_2`, and refuses unless `Arc::strong_count(storage) == internal_refs + 1`.
+`post_attn_norm`, `post_ffn_norm`, optional PLE `projection_norm` / per-layer `post_norm`, and
+(when present) `pre_ffw_norm_2`, `post_ffw_norm_1`, and `post_ffw_norm_2`, and refuses unless
+`Arc::strong_count(storage) == internal_refs + 1`.
 
 ### 8.1 T0 Host `f64` Vector Primitives & Two-Pass MGS Basis (`wsp::ops`, `wsp::session`)
 
@@ -955,7 +968,12 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `r_eff = 1.0` when `moe.sigmoid_pre_input == true` (never double-weights), else
   `f64::from(router_weight)`. When `r_eff > 0.0`, accumulates `G[i, j] += r_eff * (f64::from(ki) *
   f64::from(kj))` (`i >= j`). Finite nonpositive effective weights are skipped. Zero-fire experts
-  remain `+0.0` (factoring cleanly with `λ₂ I`).
+  remain `+0.0` (factoring cleanly with `λ₂ I`). On Inkling 2 / Inkling 2 Loop (where
+  `model.layers` is empty), plans over physical `ink.layers.len()` and captures Exact-pinned raw
+  `(idx, w_eff, act)` taps via `inkling2::wsp_probe::probe_inkling2_moe_cov_taps` (`512 MiB` tap
+  cap) across all virtual slots `il in 0..N_slot` in ascending virtual-slot order. Base-`W0`
+  covariance admission refuses both `model.adapter.is_some()` and any active thread-local adapter
+  override (`model.active_adapter().is_some()`).
 - **Non-finite abort:** A non-finite accumulation input or result aborts the build before
   publishing the final cache. The writer can stage entries before a later layer fails.
 - **Binary format (`RMXWCOV\0` v1, little-endian):**

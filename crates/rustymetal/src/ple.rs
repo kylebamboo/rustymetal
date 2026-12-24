@@ -21,8 +21,14 @@ use kernels::metal::ReadOnlyMap;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+static NEXT_PLE_OVERLAY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_overlay_id() -> u64 {
+    NEXT_PLE_OVERLAY_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Minimum gathered rows to fan out across host worker threads.
 const PAR_PLE_MIN_ROWS: usize = 16;
@@ -100,6 +106,7 @@ pub struct PleTable {
     backing: PleBacking,
     rows: usize,
     cols: usize,
+    overlay_id: u64,
     overlay: Arc<Mutex<BTreeMap<RowKey, f32>>>,
     shard_header_sha256: Option<String>,
 }
@@ -243,6 +250,7 @@ impl PleTable {
             backing: PleBacking::HostMap { data, offset: stored_offset, fmt, scale, warm_done },
             rows,
             cols,
+            overlay_id: next_overlay_id(),
             overlay: Arc::new(Mutex::new(BTreeMap::new())),
             shard_header_sha256,
         })
@@ -296,6 +304,7 @@ impl PleTable {
             backing: PleBacking::Streamed(Arc::new(Mutex::new(store))),
             rows,
             cols,
+            overlay_id: next_overlay_id(),
             overlay: Arc::new(Mutex::new(BTreeMap::new())),
             shard_header_sha256,
         })
@@ -384,6 +393,7 @@ impl PleTable {
             backing: PleBacking::HostMap { data, offset: stored_offset, fmt, scale, warm_done },
             rows,
             cols,
+            overlay_id: next_overlay_id(),
             overlay: Arc::new(Mutex::new(BTreeMap::new())),
             shard_header_sha256,
         })
@@ -401,9 +411,16 @@ impl PleTable {
             backing: PleBacking::Dense(Arc::<[f32]>::from(data)),
             rows,
             cols,
+            overlay_id: next_overlay_id(),
             overlay: Arc::new(Mutex::new(BTreeMap::new())),
             shard_header_sha256: None,
         })
+    }
+
+    /// Process-unique monotonic identifier of this table's Copy-on-Read overlay (preserved across
+    /// `PleTable::clone` since clones share the same overlay, distinct across independent loads).
+    pub(crate) fn overlay_id(&self) -> u64 {
+        self.overlay_id
     }
 
     pub fn rows(&self) -> usize {

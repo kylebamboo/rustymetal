@@ -122,9 +122,8 @@ fn apply_damp_ple_rows_fails_closed_when_shard_sha_is_none() {
     crate::gemma4_safetensors::write_checkpoint(&g4_dir);
     let mut g4_model = LlamaModel::load(&g4_dir, Device::Cpu).unwrap();
     rustymetal::wsp::detach_mapped_float_wsp_targets(&mut g4_model).unwrap();
-    let mut sess = WeightEditSession::new(&g4_model).unwrap();
     let fake_sha = "cd".repeat(32);
-    // Attach synthetic in-memory PLE table onto g4_model.gemma4.ple.
+    // Attach synthetic in-memory PLE table onto g4_model.gemma4.ple before creating the session.
     g4_model.gemma4.as_mut().unwrap().ple = Some(rustymetal::gemma4::Gemma4Ple {
         dim: 1,
         table: mem_tbl,
@@ -140,6 +139,7 @@ fn apply_damp_ple_rows_fails_closed_when_shard_sha_is_none() {
         s_ctx: 1.0,
         s_comb: 1.0,
     });
+    let mut sess = WeightEditSession::new(&g4_model).unwrap();
     let err = crate::err_msg(
         sess.apply(
             &mut g4_model,

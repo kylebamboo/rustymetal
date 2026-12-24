@@ -395,7 +395,11 @@ fn gemma4_topology_and_lora_isolation() {
     };
     assert_unsup(serve_with_listener(TcpListener::bind("127.0.0.1:0").unwrap(), &mg, &tok, sc, None).err(), "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet");
     let r15 = |tool: &str| format!("Gemma 4 PLE / shared-KV models are not yet supported by {tool} (deferred to Slice 2)");
-    assert!(WeightEditSession::new(&mg).is_ok());
+    let mut sess_g = WeightEditSession::new(&mg).unwrap();
+    assert_unsup(
+        sess_g.seed_protected_ffn_direction(0, &[1.0; 32]).err(),
+        "wsp: residual-direction projection and MGS basis on Gemma 4 PLE models require Stage B Jacobian pullback (use DampPleRows, ScaleColumns, ScaleAttentionHead, or AddLowRank)",
+    );
     let aw_g = mg.attention_weights_at(&[2, 5], &[0, 3], &[0, 1], 1).unwrap();
     let aw_c = mc.attention_weights_at(&[2, 5], &[0, 3], &[0, 1], 1).unwrap();
     for (g, c) in aw_g.iter().zip(&aw_c) {

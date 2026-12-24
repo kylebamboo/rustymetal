@@ -79,7 +79,7 @@ pub struct WeightEditSession {
     pub(crate) applied_ops: Vec<EditOp>,
     pub(crate) decoder_prefix: String,
     pub(crate) moe_layout: report::MoeTensorLayout,
-    pub(crate) shared_expert_plural: bool,
+    pub(crate) shared_expert_plural_layers: std::collections::BTreeSet<usize>,
     /// Deduplicated `(TargetKey, col_or_expert_idx) -> element_count` so repeat edits never double-count.
     pub(crate) unique_edited: BTreeMap<(TargetKey, usize), u64>,
     pub(crate) total_model_params: u64,
@@ -117,7 +117,7 @@ impl WeightEditSession {
             )));
         }
         let moe_layout = super::detach::infer_session_moe_layout(model);
-        let shared_expert_plural = super::detach::infer_shared_expert_plural(model);
+        let shared_expert_plural_layers = super::detach::infer_shared_expert_plural_layers(model);
         let pullback_gains = build_pullback_gains(model)?;
         Ok(Self {
             fingerprint: ModelFingerprint::of(model),
@@ -127,7 +127,7 @@ impl WeightEditSession {
             applied_ops: Vec::new(),
             decoder_prefix: model.decoder_prefix.clone(),
             moe_layout,
-            shared_expert_plural,
+            shared_expert_plural_layers,
             unique_edited: BTreeMap::new(),
             total_model_params: count_model_params(model),
             protected_ffn_basis: BTreeMap::new(),
@@ -262,6 +262,13 @@ impl WeightEditSession {
         let res: Result<()> = (|| {
             match op {
             EditOp::ProjectColumns { layer, target, cols, dir_f32, alpha, norm_preserving } => {
+                if model
+                    .gemma4
+                    .as_ref()
+                    .is_some_and(|g4| g4.ple.is_some() || g4.layers.iter().any(|l| l.ple.is_some()))
+                {
+                    return Err(Error::Unsupported(super::ops::GEMMA4_PLE_DIRECTIONAL_ERR.into()));
+                }
                 if !alpha.is_finite() {
                     return Err(Error::InvalidArgument(format!("alpha must be finite, got {alpha}")));
                 }
