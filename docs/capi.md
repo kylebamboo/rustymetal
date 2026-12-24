@@ -246,6 +246,9 @@ use the default routed-expert guard. Routed-expert column apply calls and state 
 containing those operations return `RX_ERR_UNSUPPORTED`. Gemma 4 expert-scalar edits are
 governed by the scalar validation above.
 Direct column edit calls accept attention output, dense MLP, and shared-expert targets.
+On Gemma 4 PLE, residual-direction projection, protected-direction seeding, and
+loading a session with saved directional bases return `RX_ERR_UNSUPPORTED`.
+[WSP contract](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators)
 The Qwen3.5 `LinearAttnOut` target is exposed by the Rust column edit API.
 Full flag/ABI notes: [CLI_WSP.md](CLI_WSP.md).
 

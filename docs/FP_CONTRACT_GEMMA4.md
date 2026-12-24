@@ -411,6 +411,18 @@ Given post-FFN residual $z = R_{\mathrm{dt}}(u + y_{\mathrm{comb}})$:
   `gguf_quantize`, `>= Q5_K` (`BF16`/`F16`/`Q8_0` preferred) on `per_layer_token_embd.weight` via
   `--tensor-type` is recommended.
 
+#### 3.5.4 Exact Text Probes
+
+`attention_weights_at`, `attention_o_inputs_at`, and `mlp_activations_at` run Exact
+matmul and attention. The probes build Stage A from the scaled text embeddings and
+the token rows gathered through `PleTable`. Shared layers project and rotate Q
+and read the donor's post-RoPE K and normalized V from the topology's `kv_slot`.
+At each layer flush the probe evaluates newly retained donor K/V alongside the
+residual and captured outputs. Stage B injects the normalized PLE contribution
+after the FFN residual addition and before `layer_output_scale`.
+Prompts with image spans return `Error::Unsupported`.
+[Probe implementation](../crates/rustymetal/src/gemma4/probes.rs)
+
 ---
 
 ## 4. Gemma 4 SPM-Style Raw-UTF-8 BPE Tokenizer (`tokenizer.ggml.model = "gemma4"`)
@@ -459,15 +471,17 @@ Given post-FFN residual $z = R_{\mathrm{dt}}(u + y_{\mathrm{comb}})$:
   `per_layer_input_gate`, `per_layer_projection`) do not take LoRA adapters (**R14**), and
   `merge_into(..., Some(target_dtype))` is refused on PLE models (**R14**; same-dtype
   `merge_into(..., None)` is supported on dense float PLE models). Slice 1 refuses `B > 1` batched
-  decode (**R10**), `serve --slots > 1` (**R11**), and `wsp` / `probes` / `imatrix` (**R15**) on
-  PLE / shared-KV models.
+  decode (**R10**) and `serve --slots > 1` (**R11**) on PLE / shared-KV models.
+  Exact text probes and eligible non-directional WSP edits support these checkpoints.
+  Gemma 4 PLE residual-direction projection and MGS bases require a Stage B Jacobian pullback
+  and are refused by the [WSP contract](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
 - `--targets` that name MoE experts or a shared expert (`experts`, `attn+experts`, `shared-expert`,
   ...) are refused: the 128 routed experts take no adapters, and Gemma 4 has no `shared_expert`
   (its always-on branch is the dense `mlp.*` above, adapted by `mlp` / `attn+mlp` / `all-linear`).
   `merge_into` / safetensors export, norm `modules_to_save`, and `FullTrainer` are refused
   on Gemma 4 **GGUF** (block-quantised) models; deploy an adapter with `--adapter` or `serve --lora`.
   `imatrix` runs on dense and MoE `gemma4` GGUF (`imatrix::collect::gemma4`) and refuses PLE / shared-KV
-  variants (`Error::Unsupported`).
+  variants (**R15**, `Error::Unsupported`).
   Dense floating-point Gemma 4 checkpoints — including the multi-shard BF16 Hugging Face safetensors
   loader (§2.4) — satisfy `is_dense_float()`, are reported as `weight_kind_summary() == "bf16 dense"`
   (or `"f32 dense"`), and **are** accepted by `merge_into` / `merge_attached` and safetensors export

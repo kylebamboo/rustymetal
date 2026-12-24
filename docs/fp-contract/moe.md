@@ -60,6 +60,13 @@ routing values (routing is data: one gathered-matmul node per projection, never 
    `expert_output + F.sigmoid(shared_expert_gate(x)) * shared_expert(x)`.)
 8. The decoder block is the dense one with the MLP replaced: `x = x + moe(post_attention_norm(x))`.
 
+For Hugging Face weights, `SparseMoe` resolves the shared MLP stem per layer as
+either `shared_expert` or `shared_experts`. Either `shared_expert_gate.weight` or
+`shared_experts_gate.weight` can supply the optional scalar gate independently
+of the MLP stem. Both MLP stems in one layer or both gate aliases in one layer
+raise `Error::Format`. A complete shared MLP without a scalar gate contributes
+`se` directly. [Layer implementation](../../crates/rustymetal/src/moe/layer.rs)
+
 - **Dense equivalence.** With E = 1, k = 1, no shared expert: `p = exp(0)/exp(0) = 1` for finite logits, the
   weight is 1 (renormalised or not), the gathered matmuls equal the dense (or quantised) MLP's matmuls, and `fma(1, y, +0) = y` for
   every y except y = -0 (gives +0; y is a stored chain result, so never subnormal). So the layer equals the
