@@ -55,7 +55,10 @@ pub(crate) fn run_causal_embed_item(
         return embed_tokens(model, &item.tokens, opts);
     }
     check_causal_embed_inputs_supported(model)?;
-    let max_pos = crate::embed::require_causal_multimodal_max_pos(model.max_position_embeddings)?;
+    let max_pos = match model.max_position_embeddings {
+        Some(0) => 0,
+        other => crate::embed::require_causal_multimodal_max_pos(other)?,
+    };
     if max_pos == 0 || item.tokens.len() > max_pos {
         return Err(Error::InvalidArgument(format!(
             "multimodal sequence length {} exceeds max_position_embeddings {max_pos}",

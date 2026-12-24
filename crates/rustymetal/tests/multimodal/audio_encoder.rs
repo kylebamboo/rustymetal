@@ -453,8 +453,7 @@ fn audio_metadata_conv1d_shape_and_pool_refusals_verbatim() {
     }
 }
 
-pub(crate) fn build_omni_tokenizer() -> Tokenizer {
-    let tok_json = r###"{
+const OMNI_TOK_JSON: &str = r###"{
       "version": "1.0",
       "added_tokens": [
         { "id": 10, "content": "<|vision_start|>", "special": true },
@@ -480,11 +479,13 @@ pub(crate) fn build_omni_tokenizer() -> Tokenizer {
         }
       }
     }"###;
-    Tokenizer::from_json(&rustymetal::json::parse_bytes(tok_json.as_bytes()).unwrap()).unwrap()
+
+pub(crate) fn build_omni_tokenizer() -> Tokenizer {
+    Tokenizer::from_json(&rustymetal::json::parse_bytes(OMNI_TOK_JSON.as_bytes()).unwrap()).unwrap()
 }
 
-pub(crate) fn build_tiny_causal(dev: Device, max_pos: Option<usize>) -> LlamaModel {
-    let (v, d, h, hkv, hd, inter) = (32usize, 16usize, 2usize, 2usize, 8usize, 32usize);
+fn tiny_causal_weight_map(dev: Device) -> HashMap<String, Array> {
+    let (v, d, inter) = (32usize, 16usize, 32usize);
     let mut map = HashMap::new();
     let arr = |vals: Vec<f32>, shape: &[usize]| Array::from_slice(&vals, shape, dev).unwrap();
     map.insert("model.embed_tokens.weight".into(), arr(det_vec(v * d, 0.1, 0.3), &[v, d]));
@@ -497,16 +498,33 @@ pub(crate) fn build_tiny_causal(dev: Device, max_pos: Option<usize>) -> LlamaMod
     map.insert("model.layers.0.mlp.gate_proj.weight".into(), arr(det_vec(inter * d, 0.6, 0.2), &[inter, d]));
     map.insert("model.layers.0.mlp.up_proj.weight".into(), arr(det_vec(inter * d, 0.7, 0.2), &[inter, d]));
     map.insert("model.layers.0.mlp.down_proj.weight".into(), arr(det_vec(d * inter, 0.8, 0.2), &[d, inter]));
+    map
+}
+
+pub(crate) fn build_tiny_causal(dev: Device, max_pos: Option<usize>) -> LlamaModel {
     let cfg = Config {
-        hidden_size: d, num_layers: 1, num_heads: h, num_kv_heads: hkv, head_dim: hd,
-        intermediate_size: inter, vocab_size: v, rms_norm_eps: 1e-6, rope_theta: 1_000_000.0,
+        hidden_size: 16, num_layers: 1, num_heads: 2, num_kv_heads: 2, head_dim: 8,
+        intermediate_size: 32, vocab_size: 32, rms_norm_eps: 1e-6, rope_theta: 1_000_000.0,
         rope_scaling: rustymetal::rope::Scaling::None, tie_word_embeddings: Some(true),
         quantization: None, moe: None, hybrid: None, language_model_prefix: false,
         layer_attn: None, attn_temp_scale: None, sliding_window: None,
     };
-    let mut m = LlamaModel::from_weights(cfg, &Weights::from_arrays(map), dev).unwrap();
+    let mut m = LlamaModel::from_weights(cfg, &Weights::from_arrays(tiny_causal_weight_map(dev)), dev).unwrap();
     m.max_position_embeddings = max_pos;
     m
+}
+
+pub(crate) fn write_tiny_causal_safetensors(dir: &Path, max_pos: Option<usize>) {
+    std::fs::create_dir_all(dir).unwrap();
+    let max_pos_field = max_pos.map_or(String::new(), |n| format!(r#","max_position_embeddings":{n}"#));
+    let cfg = format!(
+        r#"{{"model_type":"llama","hidden_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"intermediate_size":32,"vocab_size":32,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"tie_word_embeddings":true{max_pos_field}}}"#
+    );
+    std::fs::write(dir.join("config.json"), cfg).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), OMNI_TOK_JSON).unwrap();
+    let map = tiny_causal_weight_map(Device::Cpu);
+    let refs: Vec<(&str, &Array)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    rustymetal::safetensors::save(dir.join("model.safetensors"), &refs, &[("format", "pt")]).unwrap();
 }
 
 pub(crate) fn build_tiny_eurobert(dev: Device, max_pos: usize) -> BertModel {

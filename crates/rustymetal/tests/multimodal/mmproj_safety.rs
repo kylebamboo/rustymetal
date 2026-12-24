@@ -704,13 +704,9 @@ fn encode_bytes_b64(bytes: &[u8]) -> String {
 
 #[test]
 fn multimodal_context_bound_hardening_bert_causal_http_and_cli() {
-    use crate::audio_encoder::{build_omni_tokenizer, build_tiny_causal, build_tiny_eurobert, http_req};
-    use rustymetal::Array;
-    use rustymetal::embed::{EmbedOptions, embed_inputs_embeds, embed_tokens, expand_vision_placeholders, require_causal_multimodal_max_pos};
-    use rustymetal::serve::{ServeConfig, serve_encoder_with_vision, serve_with_listener};
-    use rustymetal::vision::{VisionModel, media::MediaStore};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+    use crate::audio_encoder::{build_omni_tokenizer, build_tiny_causal, build_tiny_eurobert, http_req, write_tiny_causal_safetensors};
+    use rustymetal::{Array, embed::{EmbedOptions, MediaSpan, embed_inputs_embeds, embed_tokens, require_causal_multimodal_max_pos}, mmproj::Modality, serve::{ServeConfig, serve_encoder_with_vision, serve_with_listener}, vision::{VisionModel, media::MediaStore}};
+    use std::{net::{TcpListener, TcpStream}, process::Command, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}};
 
     const NEED_POS: &str = "multimodal causal embedding requires positive max_position_embeddings metadata";
     let assert_ia = |res: rustymetal::Result<()>, want: &str| {
@@ -732,7 +728,9 @@ fn multimodal_context_bound_hardening_bert_causal_http_and_cli() {
         }
         b0.config.max_position_embeddings = 4;
         b0.config.pos_id_offset = 0;
-        assert_ia(b0.embed_batch_inputs_embeds(&[(&[1, 2], &[]), (&[1, 2, 3, 4, 5], &[])], 0, Some(Pooling::Last), None, true).map(|_| ()), "multimodal sequence length 5 exceeds max_position_embeddings 4");
+        let bad_emb = Array::from_slice(&[0.0f32; 16], &[1, 16], dev).unwrap();
+        let bad_span = [MediaSpan { modality: Modality::Vision, start: 9, end: 10, embeds: &bad_emb }];
+        assert_ia(b0.embed_batch_inputs_embeds(&[(&[1, 2], &bad_span), (&[1, 2, 3, 4, 5], &[])], 0, Some(Pooling::Last), None, true).map(|_| ()), "multimodal sequence length 5 exceeds max_position_embeddings 4");
     }
 
     // 2. Causal direct: hidden_from_embeds & embed_inputs_embeds fail closed on None & Some(0); embed_tokens keeps None compat
@@ -749,21 +747,23 @@ fn multimodal_context_bound_hardening_bert_causal_http_and_cli() {
         assert_ia(embed_tokens(&m_zero, &[1, 2, 3], opts).map(|_| ()), "multimodal sequence length 3 exceeds max_position_embeddings 0");
     }
 
-    // 3. CLI causal media planning: None refuses before reading/decoding; Some(0) refuses pre-decode after header plan
-    let hdr_bmp = truncated_32x32_bmp();
-    let bad_uri = format!("data:image/bmp;base64,{}", encode_bytes_b64(&hdr_bmp));
+    // 3. CLI causal media admission: None & Some(0) fail closed strictly BEFORE std::fs::read on media paths
+    let bad_uri = format!("data:image/bmp;base64,{}", encode_bytes_b64(&truncated_32x32_bmp()));
     let dir = TmpPath::dir("mmproj_safety", "ctx_hardening");
     std::fs::create_dir_all(&dir).unwrap();
     let vis_path = dir.join("vis.gguf");
     write_qwen_vit_fixture(&vis_path, (16, 2, 32, 4, 2, 16), false, vec![], None);
     let store = Arc::new(MediaStore::with_encoder(11, 1 << 20, VisionModel::load(&vis_path, Device::Cpu).unwrap()).with_marker_ids(Some(10), Some(12)));
-    let tok = build_omni_tokenizer();
     assert_ia(require_causal_multimodal_max_pos(None).map(|_| ()), NEED_POS);
-    let max0 = require_causal_multimodal_max_pos(Some(0)).unwrap();
-    let n_planned = store.plan(&hdr_bmp).unwrap();
-    let raw = tok.encode("<|vision_start|><|image_pad|><|vision_end|>", true).unwrap();
-    let want0 = format!("multimodal sequence length {} exceeds max_position_embeddings 0", raw.len() - 1 + n_planned);
-    assert_ia(expand_vision_placeholders(&raw, store.marker_ids(), &[n_planned], max0).map(|_| ()), &want0);
+    assert_ia(require_causal_multimodal_max_pos(Some(0)).map(|_| ()), NEED_POS);
+    let missing_img = dir.join("must_not_be_read.bmp");
+    for (tag, mp, want_err) in [("none", None, NEED_POS), ("zero", Some(0), "max_position_embeddings 0 must be a positive integer")] {
+        let mdir = dir.join(format!("causal_{tag}"));
+        write_tiny_causal_safetensors(&mdir, mp);
+        let out = Command::new(env!("CARGO_BIN_EXE_rustymetal")).args(["embed", "--cpu", "--mmproj"]).arg(&vis_path).args(["--allow-mmproj-mismatch", "--image"]).arg(&missing_img).arg(&mdir).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(want_err) && !err.contains("must_not_be_read.bmp"), "{tag}: {err}");
+    }
 
     // 4. Encoder HTTP server with max_position_embeddings == 0 drops .max(1) floor and refuses pre-decode with 400 context_length_exceeded
     let (el, esd) = (TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(AtomicBool::new(false)));

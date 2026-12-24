@@ -332,16 +332,7 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
         let opts = EmbedOptions { pooling: causal_pool, dimensions, normalize: normalize.unwrap_or(true) };
         let t1 = Instant::now();
         let rows = if has_media {
-            rustymetal::embed::check_causal_embed_inputs_supported(&model)?;
-            let store = model.media.as_deref().ok_or_else(|| {
-                Error::InvalidArgument(if has_audio_in { "--audio needs an audio --mmproj" } else { NO_PROJECTOR }.into())
-            })?;
-            let max_seq = rustymetal::embed::require_causal_multimodal_max_pos(model.max_position_embeddings)?;
-            let (modality, prepared) = if has_audio_in {
-                (Modality::Audio, prepare_cli_audio_items(store, &tok, &texts, &audio_files, max_seq, add_special)?)
-            } else {
-                (Modality::Vision, prepare_cli_media_items(store, &tok, &texts, &images, &video_frames, max_seq, add_special)?)
-            };
+            let (modality, prepared) = prepare_causal_cli_media(&model, &tok, &texts, &images, &video_frames, &audio_files, add_special)?;
             let mut out = Vec::with_capacity(prepared.len());
             for (toks, start, end, arr) in &prepared {
                 let span = [MediaSpan { modality, start: *start, end: *end, embeds: arr }];
@@ -370,6 +361,30 @@ pub fn run_cli(args: Vec<String>) -> Result<()> {
 }
 
 type PreparedCliMedia = (Vec<u32>, usize, usize, Array);
+
+/// Enforce causal host admission, projector presence, and positive `max_position_embeddings`
+/// strictly before reading any CLI `--image`, `--video-frames`, or `--audio` files from disk.
+fn prepare_causal_cli_media(
+    model: &LlamaModel,
+    tok: &Tokenizer,
+    texts: &[String],
+    images: &[PathBuf],
+    video_frames: &[PathBuf],
+    audio_files: &[PathBuf],
+    add_special: bool,
+) -> Result<(Modality, Vec<PreparedCliMedia>)> {
+    rustymetal::embed::check_causal_embed_inputs_supported(model)?;
+    let has_audio_in = !audio_files.is_empty();
+    let store = model.media.as_deref().ok_or_else(|| {
+        Error::InvalidArgument(if has_audio_in { "--audio needs an audio --mmproj" } else { NO_PROJECTOR }.into())
+    })?;
+    let max_seq = rustymetal::embed::require_causal_multimodal_max_pos(model.max_position_embeddings)?;
+    if has_audio_in {
+        Ok((Modality::Audio, prepare_cli_audio_items(store, tok, texts, audio_files, max_seq, add_special)?))
+    } else {
+        Ok((Modality::Vision, prepare_cli_media_items(store, tok, texts, images, video_frames, max_seq, add_special)?))
+    }
+}
 
 /// Build `(expanded_tokens, span_start, span_end, projector_array)` for each `--image` or the
 /// single `--video-frames` sequence. Validates `MediaStore::plan` token budgets before decoding.
@@ -549,4 +564,62 @@ fn emit_output(rows: &[Vec<f32>], dim: usize, as_json: bool) {
 #[allow(dead_code)]
 fn main() -> Result<()> {
     run_cli(std::env::args().skip(1).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare_causal_cli_media;
+    use rustymetal::nn::{Config, LlamaModel, Weights};
+    use rustymetal::tokenizer::Tokenizer;
+    use rustymetal::vision::media::MediaStore;
+    use rustymetal::vision::preprocess::{Filter, SizeRule};
+    use rustymetal::vision::{ProjectorKind, VisionConfig};
+    use rustymetal::{Array, Device, Error, Result};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    #[test]
+    fn causal_cli_media_refuses_none_and_zero_max_pos_before_file_read() -> Result<()> {
+        let (v, d, inter) = (16usize, 8usize, 16usize);
+        let mut map = HashMap::new();
+        map.insert("model.embed_tokens.weight".into(), Array::from_slice(&vec![0.1f32; v * d], &[v, d], Device::Cpu)?);
+        map.insert("model.norm.weight".into(), Array::from_slice(&vec![1.0f32; d], &[d], Device::Cpu)?);
+        map.insert("model.layers.0.input_layernorm.weight".into(), Array::from_slice(&vec![1.0f32; d], &[d], Device::Cpu)?);
+        map.insert("model.layers.0.post_attention_layernorm.weight".into(), Array::from_slice(&vec![1.0f32; d], &[d], Device::Cpu)?);
+        for k in ["q", "k", "v", "o"] {
+            map.insert(format!("model.layers.0.self_attn.{k}_proj.weight"), Array::from_slice(&vec![0.1f32; d * d], &[d, d], Device::Cpu)?);
+        }
+        map.insert("model.layers.0.mlp.gate_proj.weight".into(), Array::from_slice(&vec![0.1f32; inter * d], &[inter, d], Device::Cpu)?);
+        map.insert("model.layers.0.mlp.up_proj.weight".into(), Array::from_slice(&vec![0.1f32; inter * d], &[inter, d], Device::Cpu)?);
+        map.insert("model.layers.0.mlp.down_proj.weight".into(), Array::from_slice(&vec![0.1f32; d * inter], &[d, inter], Device::Cpu)?);
+        let cfg = Config {
+            hidden_size: d, num_layers: 1, num_heads: 2, num_kv_heads: 2, head_dim: 4,
+            intermediate_size: inter, vocab_size: v, rms_norm_eps: 1e-6, rope_theta: 10_000.0,
+            rope_scaling: rustymetal::rope::Scaling::None, tie_word_embeddings: Some(true),
+            quantization: None, moe: None, hybrid: None, language_model_prefix: false,
+            layer_attn: None, attn_temp_scale: None, sliding_window: None,
+        };
+        let mut model = LlamaModel::from_weights(cfg, &Weights::from_arrays(map), Device::Cpu)?;
+        let vcfg = VisionConfig {
+            kind: ProjectorKind::Qwen3Vl, patch_size: 4, n_embd: 8, n_head: 2, n_ff: 16, n_layer: 1,
+            eps: 1e-6, projection_dim: d, mean: [0.5; 3], std: [0.5; 3], n_merge: 2, rope_theta: 10_000.0,
+            size: SizeRule { align: 8, min_pixels: 64, max_pixels: 4096, round_half_even: true },
+            filter: Filter::Bicubic,
+        };
+        model.media = Some(Arc::new(MediaStore::with_config(11, 1 << 20, vcfg)));
+        let tok_json = br###"{"version":"1.0","model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[UNK]":0,"hello":1}}}"###;
+        let tok = Tokenizer::from_json(&rustymetal::json::parse_bytes(tok_json)?)?;
+        let missing_img = [PathBuf::from("/nonexistent/must_not_read_img.bmp")];
+        let missing_aud = [PathBuf::from("/nonexistent/must_not_read_aud.wav")];
+        let want = "multimodal causal embedding requires positive max_position_embeddings metadata";
+        for max_pos in [None, Some(0)] {
+            model.max_position_embeddings = max_pos;
+            let err_img = prepare_causal_cli_media(&model, &tok, &[], &missing_img, &[], &[], true);
+            assert!(matches!(err_img, Err(Error::InvalidArgument(ref m)) if m == want), "img {max_pos:?}: {err_img:?}");
+            let err_aud = prepare_causal_cli_media(&model, &tok, &[], &[], &[], &missing_aud, true);
+            assert!(matches!(err_aud, Err(Error::InvalidArgument(ref m)) if m == want), "aud {max_pos:?}: {err_aud:?}");
+        }
+        Ok(())
+    }
 }
