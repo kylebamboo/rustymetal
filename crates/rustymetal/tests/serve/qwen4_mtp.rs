@@ -13,9 +13,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-#[path = "../support/tmp_path.rs"]
-mod tmp_path;
-use tmp_path::TmpPath;
+use crate::tmp_path::TmpPath;
 
 const V: usize = 264;
 

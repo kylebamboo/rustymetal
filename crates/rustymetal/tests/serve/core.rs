@@ -37,7 +37,7 @@ fn gpt2_byte_char(b: u8) -> char {
     }
 }
 
-fn build_chatml_tokenizer() -> Tokenizer {
+pub(super) fn build_chatml_tokenizer() -> Tokenizer {
     let mut tokens: Vec<String> = (0u8..=255).map(|b| gpt2_byte_char(b).to_string()).collect();
     let mut types = vec![1i32; 256];
     for sp in ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|endoftext|>", "<pad>", "<extra0>", "<extra1>"] {
@@ -62,7 +62,7 @@ fn build_chatml_tokenizer() -> Tokenizer {
     Tokenizer::from_gguf_header(&h).unwrap()
 }
 
-fn build_tiny_model(dev: Device) -> LlamaModel {
+pub(super) fn build_tiny_model(dev: Device) -> LlamaModel {
     let cfg_json = format!(
         r#"{{
             "architectures": ["Qwen3ForCausalLM"],
