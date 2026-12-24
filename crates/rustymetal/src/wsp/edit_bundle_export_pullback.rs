@@ -8,10 +8,10 @@ use super::super::targets::EditModule;
 use crate::gguf::{GgmlType, Gguf, Value};
 use crate::json::Json;
 use crate::safetensors::{parse_header_from_file, read_tensor_bytes_unmapped};
-use crate::wsp::ops::normalize_f64;
+use crate::wsp::ops::{EditOp, normalize_f64};
 use crate::{Error, Result};
 use reference::fp::{bf16_to_f32, f16_to_f32};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
@@ -23,11 +23,127 @@ pub(super) enum PullbackArch {
     /// Inkling 2 static post-shortconv `(1 + tap_last)`.
     Inkling2,
     /// Explicitly verified pre-norm linear-residual architectures (`llama`, `qwen2*`, `qwen3*`,
-    /// `mistral*`, `glm4*`, `glm5`, `glm_loop`, `deepseek_v2/v3`).
+    /// `mistral*`, `glm4*`, `glm5`, `deepseek_v2/v3`).
     VerifiedLinearResidual,
+    /// Looped / shared-weight architecture (`glm_loop`, `glm_loop_text`, `loop_cycles > 1`, or
+    /// `loop_region_gate_*` tensors): refuses residual-derived `ProjectColumns` pullback fail-closed
+    /// while keeping precomputed `AddLowRank` factor interchange intact.
+    LoopedUnsupported,
     /// Unverified or unknown architecture: fails closed if ANY post-norm/scale/conv pullback
     /// tensor (including attention post-norm) is present on the target layer.
     Unknown,
+}
+
+pub(super) fn parse_attn_res_block_size_hf(j: &Json) -> Option<usize> {
+    let root = j.get("text_config").unwrap_or(j);
+    root.get("n_layers_per_attn_res_block")
+        .or_else(|| j.get("n_layers_per_attn_res_block"))
+        .and_then(Json::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+}
+
+pub(super) fn parse_attn_res_block_size_gguf(gguf: &Gguf, arch_str: &str) -> Option<usize> {
+    gguf.get(&format!("{arch_str}.attn_res.block_size"))
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+}
+
+pub(super) fn is_looped_hf_checkpoint(
+    j: Option<&Json>,
+    weight_map: &HashMap<String, String>,
+) -> bool {
+    if weight_map.keys().any(|k| k.contains("loop_region_gate")) {
+        return true;
+    }
+    j.is_some_and(|j| {
+        let root = j.get("text_config").unwrap_or(j);
+        root.get("loop_cycles")
+            .or_else(|| j.get("loop_cycles"))
+            .and_then(Json::as_u64)
+            .is_some_and(|v| v > 1)
+    })
+}
+
+pub(super) fn is_looped_gguf_checkpoint(gguf: &Gguf, arch_str: &str) -> bool {
+    if gguf.tensors().iter().any(|t| t.name.contains("loop_region_gate")) {
+        return true;
+    }
+    gguf.get(&format!("{arch_str}.loop_cycles"))
+        .or_else(|| gguf.get("glm_loop.loop_cycles"))
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v > 1)
+}
+
+/// Mirror `WeightEditSession::apply` gauge-cancellation preflight (`wsp/session.rs:285-358`) for
+/// `ScaleColumns` and `ScaleAttentionHead` on post-normed Gemma 4 and Inkling 2 block-boundary `o_proj`.
+pub(super) fn check_scale_gauge_cancellation(
+    headers: &BaseModelHeaders,
+    layer: usize,
+    module: EditModule,
+    in_f: usize,
+    op: &EditOp,
+    head_dim: Option<usize>,
+) -> Result<()> {
+    let pb = headers.pullback_arch();
+    match op {
+        EditOp::ScaleColumns { cols, scale, .. } => {
+            if !scale.is_finite() {
+                return Err(Error::InvalidArgument(format!("scale must be finite, got {scale}")));
+            }
+            let unique_cols: BTreeSet<usize> = cols.iter().copied().collect();
+            if unique_cols.len() == in_f && *scale > 0.0 && *scale != 1.0 {
+                if pb == PullbackArch::Gemma4 {
+                    return Err(Error::InvalidArgument(
+                        "uniform scaling across all columns on post-normed Gemma 4 matrix cancels in RMSNorm".into(),
+                    ));
+                }
+                if pb == PullbackArch::Inkling2 && module == EditModule::AttnOut {
+                    match headers.attn_res_block_size() {
+                        Some(blk) if blk > 0 && layer.is_multiple_of(blk) => {
+                            return Err(Error::InvalidArgument(
+                                "uniform scaling across all columns on Inkling 2 block-boundary o_proj cancels in norm_depth_block".into(),
+                            ));
+                        }
+                        None | Some(0) => {
+                            return Err(Error::InvalidArgument(
+                                "wsp export: Inkling 2 checkpoint missing valid attn_res_block_size for full-column o_proj ScaleColumns gauge check".into(),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        EditOp::ScaleAttentionHead { scale, .. } => {
+            if !scale.is_finite() {
+                return Err(Error::InvalidArgument(format!("scale must be finite, got {scale}")));
+            }
+            if head_dim == Some(in_f) && *scale > 0.0 && *scale != 1.0 {
+                if pb == PullbackArch::Gemma4 {
+                    return Err(Error::InvalidArgument(
+                        "uniform scaling across all attention heads on post-normed Gemma 4 matrix cancels in RMSNorm".into(),
+                    ));
+                }
+                if pb == PullbackArch::Inkling2 {
+                    match headers.attn_res_block_size() {
+                        Some(blk) if blk > 0 && layer.is_multiple_of(blk) => {
+                            return Err(Error::InvalidArgument(
+                                "uniform scaling across all attention heads on Inkling 2 block-boundary o_proj cancels in norm_depth_block".into(),
+                            ));
+                        }
+                        None | Some(0) => {
+                            return Err(Error::InvalidArgument(
+                                "wsp export: Inkling 2 checkpoint missing valid attn_res_block_size for ScaleAttentionHead gauge check".into(),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Per-layer `head_dim` layout for `ScaleAttentionHead` column selection.
@@ -397,6 +513,12 @@ pub(super) fn effective_dir_f64_header_only(
     } else {
         format!("{}layers.{layer}", headers.decoder_prefix())
     };
+
+    if pb_arch == PullbackArch::LoopedUnsupported {
+        return Err(Error::Unsupported(format!(
+            "wsp export: ProjectColumns pullback is unsupported on looped checkpoint (layer {layer}, arch {arch:?}); export precomputed AddLowRank factors instead"
+        )));
+    }
 
     if pb_arch == PullbackArch::Gemma4 {
         if matches!(module, EditModule::SharedExpert) {
