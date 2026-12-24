@@ -16,7 +16,7 @@ fn tmp(name: &str) -> TmpPath {
     TmpPath::dir("rustymetal-hf2gguf", name)
 }
 
-fn metadata_gguf(dir: &Path, md: &[(String, Value)]) -> Gguf {
+pub(super) fn metadata_gguf(dir: &Path, md: &[(String, Value)]) -> Gguf {
     let path = dir.join("tok.gguf");
     let f = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
     rustymetal::gguf_write::GgufWriter::new(f, md, vec![]).unwrap().finish().unwrap();
