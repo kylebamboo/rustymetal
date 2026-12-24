@@ -303,7 +303,8 @@ pub fn serve_with_listener(
 }
 
 /// [`serve_with_listener`] with an optional `--draft-model` for speculative decoding (checked with
-/// [`check_draft_arch`]; vocab checks are the caller's ([`check_draft_model`]); disables Qwen4 MTP, which is mutually exclusive with a draft model).
+/// [`check_draft_arch`]; vocab checks are the caller's ([`check_draft_model`])). A draft model
+/// disables automatic MTP and is incompatible with a positive `cfg.mtp_draft_k`.
 pub fn serve_with_listener_spec(
     listener: TcpListener,
     model: &LlamaModel,
@@ -319,6 +320,11 @@ pub fn serve_with_listener_spec(
     if cfg.embeddings_only && draft.is_some() {
         return Err(Error::InvalidArgument(
             "--embeddings cannot be combined with --draft-model".into(),
+        ));
+    }
+    if cfg.mtp_draft_k.is_some_and(|k| k > 0) && draft.is_some() {
+        return Err(Error::InvalidArgument(
+            "--mtp cannot be combined with --draft-model (choose one speculative decoder)".into(),
         ));
     }
     let effective_slots = if cfg.embeddings_only { 0 } else { cfg.slots };

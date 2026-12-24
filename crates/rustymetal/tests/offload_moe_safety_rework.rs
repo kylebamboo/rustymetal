@@ -26,6 +26,9 @@ use rustymetal::moe_store::{
 use rustymetal::nn::{Attention, Block, Config, FeedForward, Linear, LlamaModel, Mixer, Mlp, Projections, Weights};
 use rustymetal::offload::{OffloadMode, OffloadOptions, OffloadRung, OffloadWeightFormat};
 use rustymetal::ple_store::{PreadFile, RandomAccessBlob};
+use rustymetal::preflight::autotune::TunedServeKnobs;
+use rustymetal::serve::ServeConfig;
+use rustymetal::serve::profile::{ExplicitServeFlags, ServeModelCapabilities, apply_tuned_serve_knobs};
 use rustymetal::steer::MlpActivationKind;
 use rustymetal::{Array, Device, Dtype, Error, GgufFormat, MatmulImpl, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -417,6 +420,14 @@ fn deepseek2_and_glm5_moe_offload_info_gates_auto_mtp() {
     assert_eq!(m_g5.moe_offload_info(), (OffloadRung::HybridMoePool, 1));
     assert_eq!(m_g5.effective_mtp_draft_k(None), 0);
     assert_eq!(m_g5.effective_mtp_draft_k(Some(2)), 2);
+
+    let knobs = TunedServeKnobs { spec_k: Some(2), ..Default::default() };
+    for model in [&m_ds, &m_g5] {
+        let mut cfg = ServeConfig::default();
+        let caps = ServeModelCapabilities::for_model(model, std::path::Path::new("model.gguf"), &cfg);
+        assert!(apply_tuned_serve_knobs(&mut cfg, &knobs, ExplicitServeFlags::default(), caps).is_empty());
+        assert_eq!(cfg.mtp_draft_k, None);
+    }
 }
 
 // ============================================================================
