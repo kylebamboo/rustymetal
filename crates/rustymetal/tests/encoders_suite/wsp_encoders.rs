@@ -47,7 +47,7 @@ fn write_gguf_typed(
     w.finish().unwrap();
 }
 
-fn write_bert_dir(dir: &Path, model_type: &str) {
+pub(super) fn write_bert_dir(dir: &Path, model_type: &str) {
     let (v, d, h, ff) = (16, 16, 4, 24);
     std::fs::write(
         dir.join("config.json"),
@@ -109,7 +109,7 @@ fn bert_refused_fail_closed_across_all_wsp_encoder_entry_points() {
     }
 }
 
-fn write_gemma_encoder_fixture(dir: &Path, num_layers: usize, num_heads: usize) -> std::path::PathBuf {
+pub(super) fn write_gemma_encoder_fixture(dir: &Path, num_layers: usize, num_heads: usize) -> std::path::PathBuf {
     let (v, d, hkv, hd, inter) = (16usize, 16, num_heads, 16 / num_heads, 24);
     std::fs::write(
         dir.join("config.json"),
@@ -398,7 +398,7 @@ fn gemma_encoder_detach_exclusivity_fingerprint_pullback_guard_low_rank_rollback
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn write_t5_gguf_fixture_typed(dir: &Path, gated: bool, ty: GgmlType) -> std::path::PathBuf {
+pub(super) fn write_t5_gguf_fixture_typed(dir: &Path, gated: bool, ty: GgmlType) -> std::path::PathBuf {
     let (v, d, h, dkv, ff, nb, num_layers) = (16usize, 16, 4, 4, 24, 8, 2);
     let mut t = Tensors::default();
     let mut names = Vec::new();
