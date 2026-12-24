@@ -40,24 +40,27 @@ const QUALITY_STEPS: usize = 32;
 const PASSKEY_MAX_TOKENS: usize = 24;
 const PASSKEY_NOTES: usize = 18;
 
-/// Target prompt lengths for the fixed 3-regime multi-length panel:
-/// - `short` (12 tok): exercises `t1_gemm_min_m ∈ {5, 8, 12, 16}`
+/// Target prompt lengths for the fixed 4-regime multi-length panel:
+/// - `micro` (6 tok): exercises GGUF `t1_gemm_min_m` QMV vs GEMM boundary (`M ∈ 5..=7`, `T1_GGUF_QMV_MAX_M = 7`)
+/// - `short` (12 tok): exercises dense float `t1_gemm_min_m ∈ {5, 8, 12, 16}`
 /// - `medium` (40 tok): exercises `t1_gemm_mm64_min_m` & `t1_gguf_act_mm64_min_rows ∈ {24, 32, 48, 64}`
 /// - `long` (1280 tok, clamped to `ctx_len - decode_steps - 8`): exercises `prefill_chunk ∈ {64..1024}`
 ///   and `flash_decode_splitk_target_tgs ∈ {128, 256, 512}` at `vis_est >= 1024`.
+pub const PANEL_MICRO_TOKS: usize = 6;
 pub const PANEL_SHORT_TOKS: usize = 12;
 pub const PANEL_MEDIUM_TOKS: usize = 40;
 pub const PANEL_LONG_TOKS: usize = 1280;
 
-/// Fixed 3-regime code/prose token panel with matched lengths and per-triplet cold nonce prefix.
+/// Fixed 4-regime code/prose token panel with matched lengths and per-triplet cold nonce prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultiLengthPanel {
+    pub micro: Vec<u32>,
     pub short: Vec<u32>,
     pub medium: Vec<u32>,
     pub long: Vec<u32>,
 }
 
-/// Build a deterministic 3-regime panel `(short=12, medium=40, long=min(1280, ctx-steps-8))`
+/// Build a deterministic 4-regime panel `(micro=6, short=12, medium=40, long=min(1280, ctx-steps-8))`
 /// prefixed with `nonce_tokens` (capped so the nonce never crowds out the regime length).
 pub fn build_multi_length_panel(
     base_tokens: &[u32],
@@ -89,10 +92,19 @@ pub fn build_multi_length_panel(
     let max_long = ctx_len.saturating_sub(decode_steps.saturating_add(8)).max(PANEL_MEDIUM_TOKS);
     let long_target = PANEL_LONG_TOKS.min(max_long);
     MultiLengthPanel {
+        micro: make_len(PANEL_MICRO_TOKS.min(max_long)),
         short: make_len(PANEL_SHORT_TOKS.min(max_long)),
         medium: make_len(PANEL_MEDIUM_TOKS.min(max_long)),
         long: make_len(long_target),
     }
+}
+
+/// Returns `true` when `model_path` points to a `.gguf` file (case-insensitive).
+pub fn is_gguf_model_path(model_path: &Path) -> bool {
+    model_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
 }
 
 /// Header-only roofline seed computed before loading model weights.
@@ -159,7 +171,7 @@ impl LiveModelEvaluator {
         watchdog_limits: WatchdogLimits,
     ) -> Result<Self, String> {
         let offload = OffloadOptions::default();
-        let (mut model, tok) = if model_path.extension().and_then(|e| e.to_str()) == Some("gguf") {
+        let (mut model, tok) = if is_gguf_model_path(model_path) {
             let g = Gguf::open_with_offload(model_path, Device::Gpu, &offload)
                 .map_err(|e| format!("tune: failed opening GGUF {}: {e}", model_path.display()))?;
             let tok = Tokenizer::from_gguf(&g)
@@ -257,8 +269,9 @@ impl LiveModelEvaluator {
 
         let mut pp_toks = 0usize;
         let t_pp = Instant::now();
-        // Short (~12 tok) + medium (~40 tok) prefills exercise t1_gemm_min_m & mm64 thresholds.
-        for prompt in [&panel.short, &panel.medium] {
+        // Micro (6 tok, inside 5..=7) exercises GGUF QMV vs GEMM; short (12 tok) exercises dense
+        // float t1_gemm_min_m; medium (40 tok) exercises mm64 thresholds.
+        for prompt in [&panel.micro, &panel.short, &panel.medium] {
             let mut probe_cache = self
                 .model
                 .new_cache_with(kv_cfg)

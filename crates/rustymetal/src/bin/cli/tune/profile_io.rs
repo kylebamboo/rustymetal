@@ -170,19 +170,40 @@ fn reject_non_regular_target(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_private_parent(path: &Path) -> Result<&Path, String> {
+fn check_parent_dir(path: &Path) -> Result<&Path, String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if let Ok(md) = fs::symlink_metadata(parent) {
-        if md.file_type().is_symlink() || !md.is_dir() {
-            return Err(format!(
-                "tune: unsafe non-directory or symlink parent {}",
-                parent.display()
-            ));
+    // Inspect up to the nearest existing ancestor so nonexistent nested directories under a
+    // symlink or non-directory parent (e.g. `/tmp/new-dir/out.json` or `file/sub/out.json`)
+    // fail closed without creating any directories on disk.
+    for anc in parent.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
         }
-    } else {
+        match fs::symlink_metadata(anc) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(format!(
+                        "tune: unsafe non-directory or symlink parent {}",
+                        anc.display()
+                    ));
+                }
+                return Ok(parent);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!("tune: cannot inspect parent {}: {e}", anc.display()));
+            }
+        }
+    }
+    Ok(parent)
+}
+
+fn ensure_private_parent(path: &Path) -> Result<&Path, String> {
+    let parent = check_parent_dir(path)?;
+    if fs::symlink_metadata(parent).is_err() {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -190,6 +211,19 @@ fn ensure_private_parent(path: &Path) -> Result<&Path, String> {
             .map_err(|e| format!("tune: failed creating {}: {e}", parent.display()))?;
     }
     Ok(parent)
+}
+
+/// Validate both `--out` (`tune_profile.json`) and `--ledger` (`ledger.jsonl`) paths upfront
+/// without creating any files or directories.
+///
+/// Rejects existing symlink/non-regular targets and unsafe symlink or non-directory parents
+/// (such as macOS `/tmp -> private/tmp`) so invalid output paths fail fast before model load.
+pub fn validate_output_paths(out_path: &Path, ledger_path: &Path) -> Result<(), String> {
+    for path in [out_path, ledger_path] {
+        reject_non_regular_target(path)?;
+        let _ = check_parent_dir(path)?;
+    }
+    Ok(())
 }
 
 fn entry_matches_key(existing: &Json, key: &TuneProfileKey) -> bool {
