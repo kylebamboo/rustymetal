@@ -100,8 +100,10 @@ pub fn synth_video_frame(idx: usize, frame: usize, w: u32, h: u32) -> RgbImage {
         for x in 0..w {
             let (r, g, b) = match idx % 4 {
                 0 => {
-                    let sx = (f * w / 5) + w / 10;
-                    let on = x >= sx && x < sx + w / 5 && y >= h / 3 && y < h * 2 / 3;
+                    let side = w.min(h) / 5;
+                    let sx = (f * w.saturating_sub(side)) / 4;
+                    let sy = h.saturating_sub(side) / 2;
+                    let on = x >= sx && x < sx + side && y >= sy && y < sy + side;
                     if on { (245, 245, 245) } else { (20, 20, 25) }
                 }
                 1 => {

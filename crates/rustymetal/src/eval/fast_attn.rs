@@ -183,6 +183,7 @@ fn encode_flash_decode(
     scratch: &mut Vec<Arc<Storage>>,
     gated: bool,
 ) -> Result<usize> {
+    record_fallback(false);
     let (q, k, v) = (&inputs[0], &inputs[1], &inputs[2]);
     let (qs, ks) = (q.shape(), k.shape());
     let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
@@ -196,6 +197,7 @@ fn encode_flash_decode(
         if gated {
             return Err(Error::Internal("gated decode attention needs head-strided K/V (refused at op construction)".into()));
         }
+        record_fallback(true);
         return super::attention::encode_decode((ctx, enc), node, inputs, ins, out, scratch, scale_bits, mask);
     };
     let (causal, offset, window) = match mask {
@@ -286,20 +288,12 @@ fn encode_flash_decode(
     Ok(2)
 }
 
-/// Whether `encode_gpu` dispatches a Tier-1 Metal flash-attention kernel (vs T2 fallback).
-pub(super) fn uses_t1_kernel(ctx: &kernels::Context, mask: AttnMask, inputs: &[Array]) -> bool {
-    let ((q, k, v), is_q8) = ((&inputs[0], &inputs[1], &inputs[2]), inputs[1].dtype() == crate::Dtype::U32);
-    let ((b, h, tq, d), (tk, dv)) = ((q.shape()[0], q.shape()[1], q.shape()[2], q.shape()[3]), (k.shape()[2], v.shape()[3]));
-    if !is_q8 && dv != d { return ctx.caps.simdgroup_f16_f32 && d == 192 && dv == 128; }
-    if !matches!(d, 64 | 128 | 256 | 512) { return false; }
-    let bi_win = matches!(mask, AttnMask::BidirectionalWindow { .. });
-    let tgs = tq.div_ceil(if d >= 256 { 16 } else { 32 }).saturating_mul(b).saturating_mul(h);
-    if !bi_win && (super::params::use_t1_flash_decode(tq, tk, is_q8) || ((1..=T1_FLASH_MIN_TQ).contains(&tq) && (is_q8 || tk > 0) && tgs < 64)) {
-        return true;
-    }
-    ctx.caps.simdgroup_f16_f32 && super::params::use_t1_flash_prefill(tq)
-        && matches!((kv_head_stride(k.shape(), k.strides()), kv_head_stride(v.shape(), v.strides())), (Some(a), Some(b)) if a == b)
+thread_local! {
+    static LAST_FAST_ATTN_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+fn record_fallback(fell_back: bool) { LAST_FAST_ATTN_FALLBACK.with(|c| c.set(fell_back)); }
+/// Whether the most recent `fast_attn::encode_gpu` call on this thread fell back to Tier-2.
+pub(super) fn take_last_fallback() -> bool { LAST_FAST_ATTN_FALLBACK.with(|c| c.replace(false)) }
 
 /// Encode `Prim::FastFlashAttention` on GPU:
 /// - Prefill (`Tq >= 16`, `D in {64, 128, 256, 512}`): `t1_attn_flash_prefill_d{D}_{dt}`
@@ -320,6 +314,7 @@ pub(crate) fn encode_gpu(
     out: &Storage,
     scratch: &mut Vec<Arc<Storage>>,
 ) -> Result<usize> {
+    record_fallback(false);
     let (q, k, v) = (&inputs[0], &inputs[1], &inputs[2]);
     let (qs, ks, vs) = (q.shape(), k.shape(), v.shape());
     let (b, h, tq, d) = (qs[0], qs[1], qs[2], qs[3]);
@@ -388,6 +383,7 @@ pub(crate) fn encode_gpu(
     }
 
     if !ctx.caps.simdgroup_f16_f32 || !super::params::use_t1_flash_prefill(tq) || !matches!(d, 64 | 128 | 256 | 512) {
+        record_fallback(true);
         if !is_bi_window && d <= crate::flash::MAX_D {
             let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
             return crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch);
@@ -400,6 +396,7 @@ pub(crate) fn encode_gpu(
             ks as u64
         }
         _ => {
+            record_fallback(true);
             if !is_bi_window && d <= crate::flash::MAX_D {
                 let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
                 return crate::flash::encode_gpu((ctx, enc), &p, node, inputs, ins, out, scratch);
