@@ -34,8 +34,11 @@ and the generic `LlamaModel::hidden` path (`nn/model.rs`). It is active only whe
   for the generic loop: no `nanbeige` loop and `n == self.layers.len()`.
 
 Gemma 4 evaluates the checkpoint predicate (positive interval, traced forward, installed
-adapter, and no shared override) before checking the tap or KV cache. If the predicate is
-true on a PLE or KV-sharing variant, the forward returns `Error::Unsupported`.
+adapter, and no shared override) before checking the tap or KV cache. When the predicate
+is true, either `hidden_size_per_layer_input > 0` or `num_kv_shared_layers > 0` makes
+the forward return `Error::Unsupported`. A positive interval is inert in an untraced
+forward. In `LoraTrainer::accumulate`, the refusal propagates before the trainer
+replaces its pending gradients, NLL sum, or micro-batch and target counts.
 Pass `--checkpoint-every 0` to train uncheckpointed, including when `--low-mem`
 would otherwise request checkpointing.
 

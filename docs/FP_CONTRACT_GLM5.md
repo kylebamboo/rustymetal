@@ -131,9 +131,11 @@ support [transactional edits and checkpoint writeback](FP_CONTRACT_WSP.md#8-weig
 Multi-stream mHC refuses directional locators, projections, rank-one edits,
 and MGS because the token-dependent `H_post` gain changes the pullback.
 Session restore refuses a nonempty protected FFN or committed basis before
-replaying edits. [Portable adapter export](FP_CONTRACT_WSP.md#portable-adapter-export)
-also refuses `ProjectColumns` pullback on multistream GLM headers, including hybrid
-GLM tags, and can export precomputed low-rank factors.
+detaching targets or replaying edits.
+[Portable adapter export](FP_CONTRACT_WSP.md#portable-adapter-export) also refuses
+`ProjectColumns` pullback when GLM stream metadata or a recognized mHC tensor in
+any layer indicates multistream mixing. The refusal precedes output writes in all
+three formats. Export can use precomputed low-rank factors.
 Looped GLM-5 remains outside the live probe and edit-session gate.
 
 ### Streamed WSP prelude

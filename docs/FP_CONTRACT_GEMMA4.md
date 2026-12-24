@@ -478,9 +478,10 @@ Prompts with image spans return `Error::Unsupported`.
   `merge_into(..., None)` is supported on dense float PLE models). Slice 1 refuses `B > 1` batched
   decode (**R10**) and `serve --slots > 1` (**R11**) on PLE / shared-KV models.
   Exact text probes and eligible non-directional WSP edits support these checkpoints.
-  The traced forward refuses activation checkpointing on PLE or KV-sharing variants when
-  a model-owned adapter is active and the checkpoint interval is positive. Use
-  `--checkpoint-every 0` for uncheckpointed training.
+  With a positive checkpoint interval and a model-owned adapter active, the traced
+  forward refuses activation checkpointing if `hidden_size_per_layer_input > 0` or
+  `num_kv_shared_layers > 0`. PLE alone triggers the refusal. Use `--checkpoint-every 0`
+  for uncheckpointed training.
   [Activation checkpointing contract](FP_CONTRACT_GRAD_CHECKPOINT.md#1-activation-checkpointing)
   Gemma 4 PLE residual-direction projection and MGS bases require a Stage B Jacobian pullback
   and are refused by the [WSP contract](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
