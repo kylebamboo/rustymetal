@@ -685,6 +685,21 @@ fn gemma4_e2b_ple_damp_ple_rows_edit_rollback_replay_and_gguf_refusal_0ulp() {
     assert_eq!(std::fs::read(&cov_prior).unwrap(), b"prior-cov-sentinel");
     assert!(!cov_absent.exists());
 
+    // Mid-build TLS AdapterOverrideGuard after batch 0 fails closed before batch 1 and preserves sentinel.
+    let ia3 = Arc::new(rustymetal::lora::LoraAdapter::new_ia3(&mg, rustymetal::lora::Ia3Config::for_model(&mg.config)).unwrap());
+    let (mut ad_guard, mut batch1_ran) = (None, false);
+    {
+        let mut hook = |bi: usize| {
+            if bi == 0 { ad_guard = Some(rustymetal::lora::override_adapter(Some(ia3.clone()))); } else { batch1_ran = true; }
+        };
+        let err = rustymetal::wsp::cov_build::build_cov_cache_with_hook(
+            &mg, &toks, Some(&st_dir), &cov_prior, &[], &two_batch_cfg, Some(&mut hook),
+        ).unwrap_err();
+        assert_eq!(err_msg(err), "wsp cov-build: active LoRA/IA³ adapter override is unsupported for base-W0 covariance cache");
+    }
+    drop(ad_guard);
+    assert!(!batch1_ran && std::fs::read(&cov_prior).unwrap() == b"prior-cov-sentinel");
+
     // Persisted session.json preserves committed_keys (low-rank) while refusing nonempty directional basis maps on PLE.
     let mut sess_ple = WeightEditSession::new(&mg).unwrap();
     sess_ple.apply(&mut mg, &damp_op).unwrap();
