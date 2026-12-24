@@ -100,6 +100,7 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
             entry.serve.kv_config.tq4_protect_boundaries = true;
         }
         let own_limits = ["image_min_tokens", "image_max_tokens"].iter().any(|k| item.get(k).is_some_and(|v| !v.is_null()));
+        let own_wsp_routed = item.get("wsp_allow_routed_experts").is_some_and(|v| !v.is_null());
         let path_str = opt_str(item, "path")?.ok_or_else(|| {
             Error::InvalidArgument(format!("models[{idx}] is missing required string \"path\""))
         })?;
@@ -123,10 +124,14 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
         } else {
             crate::mmproj::validate_image_token_limits(entry.image_tokens.0, entry.image_tokens.1)?;
         }
-        if entry.wsp_allow_routed_experts && entry.wsp_patch.is_none() {
-            return Err(Error::InvalidArgument(format!(
-                "models[{idx}]: \"wsp_allow_routed_experts\" requires \"wsp_patch\""
-            )));
+        if entry.wsp_patch.is_none() {
+            if own_wsp_routed && entry.wsp_allow_routed_experts {
+                return Err(Error::InvalidArgument(format!(
+                    "models[{idx}]: \"wsp_allow_routed_experts\" requires \"wsp_patch\""
+                )));
+            }
+            // opt-in inherited from "defaults" only applies to models that have a wsp_patch
+            entry.wsp_allow_routed_experts = false;
         }
         if entry.serve.embeddings_only && entry.draft_path.is_some() {
             return Err(Error::InvalidArgument(format!(

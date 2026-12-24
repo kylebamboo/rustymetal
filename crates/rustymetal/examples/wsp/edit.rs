@@ -163,7 +163,8 @@ pub fn run(args: &mut EditArgs) -> Result<()> {
         &mut budget,
     )?;
 
-    let allow_routed = eff_target == TargetKind::Moe
+    let allow_routed = args.allow_routed_experts
+        || eff_target == TargetKind::Moe
         || args.kv_axiom_records.iter().any(|r| r.expert.is_some());
     let mut session = if let Some(patch_path) = args.wsp_patch.as_deref() {
         let _ = rustymetal::wsp::patch::apply_wsp_patch_file_with_routed_experts(

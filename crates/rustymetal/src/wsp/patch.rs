@@ -145,24 +145,35 @@ pub fn apply_wsp_patch_file_with_opts(
     }
     if is_safetensors_ext(patch_path) {
         let bundle = parse_edit_bundle_safetensors(patch_path)?;
-        let mut layers: Vec<usize> = Vec::new();
-        let mut detach_attn = false;
-        let mut detach_moe = false;
+        let mut attn_layers: Vec<usize> = Vec::new();
+        let mut moe_layers: Vec<usize> = Vec::new();
         for entry in &bundle.entries {
-            if !layers.contains(&entry.layer) {
-                layers.push(entry.layer);
-            }
             match entry.module.column_target() {
-                Some(ColumnTarget::AttnOut | ColumnTarget::LinearAttnOut) => detach_attn = true,
-                Some(ColumnTarget::DenseMlp | ColumnTarget::SharedExpert) => detach_moe = true,
+                Some(ColumnTarget::AttnOut | ColumnTarget::LinearAttnOut) => {
+                    if !attn_layers.contains(&entry.layer) {
+                        attn_layers.push(entry.layer);
+                    }
+                }
+                Some(ColumnTarget::DenseMlp | ColumnTarget::SharedExpert) => {
+                    if !moe_layers.contains(&entry.layer) {
+                        moe_layers.push(entry.layer);
+                    }
+                }
                 None => {
-                    detach_attn = true;
-                    detach_moe = true;
+                    if !attn_layers.contains(&entry.layer) {
+                        attn_layers.push(entry.layer);
+                    }
+                    if !moe_layers.contains(&entry.layer) {
+                        moe_layers.push(entry.layer);
+                    }
                 }
             }
         }
-        if !layers.is_empty() {
-            detach_mapped_float_wsp_targets_for(model, Some(&layers), detach_attn, detach_moe)?;
+        if !attn_layers.is_empty() {
+            detach_mapped_float_wsp_targets_for(model, Some(&attn_layers), true, false)?;
+        }
+        if !moe_layers.is_empty() {
+            detach_mapped_float_wsp_targets_for(model, Some(&moe_layers), false, true)?;
         }
         let prev_mutated = model.wsp_mutated;
         let prev_digest = model.wsp_patch_digest;

@@ -340,10 +340,17 @@ fn wsp_allow_routed_experts_requires_wsp_patch_and_cli_rejection() {
     );
 
     let ok = parse_router_config_json(
-        r#"{ "models": [ { "alias": "a", "path": "/tmp/a", "wsp_patch": "/tmp/edits.json", "wsp_allow_routed_experts": true } ] }"#,
+        r#"{
+            "defaults": { "wsp_allow_routed_experts": true },
+            "models": [
+                { "alias": "a", "path": "/tmp/a", "wsp_patch": "/tmp/edits.json" },
+                { "alias": "b", "path": "/tmp/b" }
+            ]
+        }"#,
     )
     .unwrap();
     assert!(ok.models[0].wsp_allow_routed_experts);
+    assert!(!ok.models[1].wsp_allow_routed_experts);
 
     let err = check_models_config_cli_flags(["--allow-routed-experts"]).unwrap_err().to_string();
     assert!(

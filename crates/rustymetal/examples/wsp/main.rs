@@ -98,6 +98,7 @@ pub struct EditArgs {
     pub save_checkpoint: Option<PathBuf>,
     pub session_state: Option<PathBuf>,
     pub wsp_patch: Option<PathBuf>,
+    pub allow_routed_experts: bool,
     pub save_gguf: Option<PathBuf>,
     pub copy_shards: bool,
     pub low_mem: bool,
@@ -340,6 +341,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
     let mut save_checkpoint: Option<PathBuf> = None;
     let mut session_state: Option<PathBuf> = None;
     let mut wsp_patch: Option<PathBuf> = None;
+    let mut allow_routed_experts = false;
     let mut save_gguf: Option<PathBuf> = None;
     let mut copy_shards = false;
     let mut low_mem = false;
@@ -489,6 +491,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
             "--wsp-patch" => {
                 wsp_patch = Some(PathBuf::from(next_val(&mut it, "--wsp-patch")));
             }
+            "--allow-routed-experts" => allow_routed_experts = true,
             "--save-gguf" => {
                 save_gguf = Some(PathBuf::from(next_val(&mut it, "--save-gguf")));
             }
@@ -653,6 +656,7 @@ fn parse_edit(args: &[String]) -> EditArgs {
         save_checkpoint,
         session_state,
         wsp_patch,
+        allow_routed_experts,
         save_gguf,
         copy_shards,
         low_mem,
