@@ -17,7 +17,7 @@ use rustymetal::vision::media::{
     AUDIO_BIT, AudioBackend, MEDIA_BIT, MediaStore, cont_index, image_runs, is_audio,
     is_audio_handle, is_media, start_handle, token_ids,
 };
-use rustymetal::{Array, Device, Result};
+use rustymetal::{Array, Device, Error, Result};
 use std::sync::Arc;
 
 fn b64(bytes: &[u8]) -> String {
@@ -69,11 +69,51 @@ fn build_wav(tag: u16, ch: u16, sr: u32, bits: u16, block_align: u16, extra_chun
     body.extend_from_slice(b"data");
     body.extend_from_slice(&(data.len() as u32).to_le_bytes());
     body.extend_from_slice(data);
+    if data.len() & 1 == 1 {
+        body.push(0);
+    }
     let mut out = Vec::with_capacity(8 + body.len());
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&body);
     out
+}
+
+fn wav_with_padded_terminal_junk() -> Vec<u8> {
+    let mut wav = build_wav(1, 1, SAMPLE_RATE, 16, 2, &[], &[0, 0]);
+    wav.extend_from_slice(b"JUNK\x03\x00\x00\x00odd\x00");
+    let riff_size = (wav.len() - 8) as u32;
+    wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    wav
+}
+
+#[test]
+fn wav_rejects_odd_terminal_chunk_without_pad_inside_riff() {
+    let mut wav = wav_with_padded_terminal_junk();
+    let pad = wav.pop().unwrap();
+    let riff_size = (wav.len() - 8) as u32;
+    wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    assert!(matches!(
+        plan_wav(&wav),
+        Err(Error::Format(msg)) if msg == "wav: truncated chunk"
+    ));
+
+    // A byte physically present after the declared RIFF extent cannot supply the pad.
+    wav.push(pad);
+    assert!(matches!(
+        plan_wav(&wav),
+        Err(Error::Format(msg)) if msg == "wav: truncated chunk"
+    ));
+}
+
+#[test]
+fn wav_accepts_odd_terminal_chunk_with_pad_inside_riff_and_trailing_bytes() {
+    let mut wav = wav_with_padded_terminal_junk();
+    let plan = plan_wav(&wav).unwrap();
+    assert_eq!(plan.n_samples, 1);
+
+    wav.extend_from_slice(b"trailing bytes");
+    assert_eq!(plan_wav(&wav).unwrap(), plan);
 }
 
 #[test]
