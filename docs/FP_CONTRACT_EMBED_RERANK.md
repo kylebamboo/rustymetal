@@ -47,7 +47,7 @@ Let `H_32 = f32(H)` (`Array::try_astype(Dtype::F32)`) of shape `[T, D]`:
 
 ## 4. Wire Encoding (`encoding_format`)
 
-The embedding endpoint can splice frame or image projector rows into a compatible
+The embedding endpoint can splice image, ordered frame, and audio projector rows into a compatible
 standard causal stack. The readout still runs without a KV cache. See the
 [multimodal contract](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2)
 for the expanded sequence and the

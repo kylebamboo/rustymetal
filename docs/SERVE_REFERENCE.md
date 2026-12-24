@@ -102,7 +102,7 @@ or prefix at 1,024 spaces or bytes respectively, and `tojson` caps indentation a
 
 ## Image input (`--mmproj`)
 
-`-mm` / `--mmproj PATH` is repeatable. Each file is classified (`mmproj::classify_and_validate`). Supported vision projectors are `qwen3vl_merger` (Qwen4 / `qwen4exp`, compatible standard causal stacks, and compatible BERT-family encoder embeddings), `gemma4v` (Gemma 4), `muse-glimmer-1.5` (Muse Glimmer 1.5), and `pixtral` (Mistral Small 4 / `mistral4`). The only supported audio projector type is `qwen2.5o`. Any other projector type, or a projection width that is not the model `hidden_size`, is refused at startup. Startup attaches only the vision file: an audio file is header-checked (`audio projection_dim` must equal `hidden_size`) and counted in the byte budget, and it does not start an audio chat encoder. `--allow-mmproj-mismatch` overrides only a non-structural task / name-tag mismatch; a structural mismatch stays an error. `--image-min-tokens N` / `--image-max-tokens N` override the per-image token budget (defaults as the reference: Qwen 8..2116 merged tokens, Gemma 4 70..280; hard cap `MAX_MEDIA_TOKENS = 8192`, `"--image-max-tokens ({max}) exceeds hard cap (8192)"`). In the multi-model router the projectors are per model: `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`, or JSON `"mmproj"` as a string or an array of strings, plus `"allow_mmproj_mismatch"`, `"image_min_tokens"` / `"image_max_tokens"` ([SERVE_ROUTER.md](SERVE_ROUTER.md)); the global `--mmproj`, `--image-min-tokens` and `--image-max-tokens` flags are refused there. `"mmproj"` is refused under `defaults`. Each routed model has its own media store, projector and image limits; a model without a vision projector still answers image parts with the 400 below. The idle media budget is `vision::DEFAULT_MEDIA_BUDGET` (256 MiB) times the modality count, plus the projector file bytes.
+`-mm` / `--mmproj PATH` is repeatable. Each file is classified (`mmproj::classify_and_validate`). Supported vision projectors are `qwen3vl_merger` (Qwen4 / `qwen4exp`, compatible standard causal stacks, and compatible BERT-family encoder embeddings), `gemma4v` (Gemma 4), `muse-glimmer-1.5` (Muse Glimmer 1.5), and `pixtral` (Mistral Small 4 / `mistral4`). The only supported audio projector type is `qwen2.5o`. Any other projector type, or a projection width that is not the model `hidden_size`, is refused at startup. On compatible hosts, startup attaches the configured vision and audio towers. The audio tower feeds the [multimodal embeddings endpoint](#multimodal-embeddings). `--allow-mmproj-mismatch` overrides only a non-structural task / name-tag mismatch; a structural mismatch stays an error. `--image-min-tokens N` / `--image-max-tokens N` override the per-image token budget (defaults as the reference: Qwen 8..2116 merged tokens, Gemma 4 70..280; hard cap `MAX_MEDIA_TOKENS = 8192`, `"--image-max-tokens ({max}) exceeds hard cap (8192)"`). In the multi-model router the projectors are per model: `-m ALIAS=PATH,mmproj=PATH,mmproj=PATH`, or JSON `"mmproj"` as a string or an array of strings, plus `"allow_mmproj_mismatch"`, `"image_min_tokens"` / `"image_max_tokens"` ([SERVE_ROUTER.md](SERVE_ROUTER.md)); the global `--mmproj`, `--image-min-tokens` and `--image-max-tokens` flags are refused there. `"mmproj"` is refused under `defaults`. Each routed model has its own media store, projector and image limits; a model without a vision projector still answers image parts with the 400 below. The router estimates idle memory using the projector file bytes plus 256 MiB per modality. At runtime the towers share one 256 MiB projector-output LRU per model.
 
 - **OpenAI** `/v1/chat/completions`: content parts `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`
   (also bare base64 and `"input_image"`). Remote `http(s)://` and `file://` URLs are refused (the server never
@@ -276,12 +276,12 @@ Streamed calls are emitted as OpenAI `tool_calls` deltas (one delta with `id` + 
 
 ## Multimodal embeddings
 
-`POST /v1/embeddings` (also `/embeddings`) accepts text, token IDs, images,
-and ordered video frame images. Attach a compatible vision projector using
-`--mmproj`. A `qwen3vl_merger` projector can be used with compatible standard
-Llama/Qwen causal stacks or a BERT-family encoder such as EuroBERT. Attachment
-checks the projector width and tokenizer markers. Qwen4 and Gemma 4 chat
-vision have a separate execution path.
+`POST /v1/embeddings` (also `/embeddings`) accepts text, token IDs, images, ordered
+video frame images, and WAV audio. Attach the projector for each modality with
+`--mmproj`. Compatible standard causal stacks and BERT-family encoders such as
+EuroBERT can use the `qwen3vl_merger` vision and `qwen2.5o` Whisper audio projectors.
+Attachment checks projector width and tokenizer markers. Audio HTTP input uses
+the embeddings endpoint.
 
 ```json
 {
@@ -293,6 +293,10 @@ vision have a separate execution path.
         "data:image/png;base64,...",
         {"url": "data:image/png;base64,..."}
       ]}
+    ]},
+    {"content": [
+      {"type": "input_text", "text": "An audio clip"},
+      {"type": "input_audio", "input_audio": {"format": "wav", "data": "BASE64_WAV"}}
     ]}
   ]
 }
@@ -300,7 +304,8 @@ vision have a separate execution path.
 
 Each item yields one embedding. An item may be a single typed part, an object
 with `content` (a string or ordered typed parts), or a shorthand object with
-`text`, `image_url` or `input_image`, and/or `video_frames`. A top-level array
+`text`, `image_url`, `input_image`, `video_frames`, `input_audio`, or `audio_url`.
+An item can mix media modalities. A top-level array
 consisting entirely of typed parts describes one input. Wrap each part sequence
 in its own `content` object or nested array for a batch. Typed text parts accept
 `text` or `input_text` as the type. Typed `video_frames` parts also accept the
@@ -308,10 +313,16 @@ in its own `content` object or nested array for a batch. Typed text parts accept
 
 Each image or frame requires an image base64 data URI. Each video needs at least
 one frame. A request can contain at most 16 standalone images and at most 32
-image-plus-frame entries in total. Invalid media, remote URLs, `file://` URLs,
-and audio parts receive HTTP 400. The server checks the expanded token count
-against the server context and model limit before decoding pixels. The usage
-token counts include expanded media positions.
+image-plus-frame entries in total. A separate limit allows four audio clips across
+the request. `input_audio` takes `{"format":"wav","data":"BASE64_WAV"}` (the format
+is case-insensitive). `audio_url` takes a `data:audio/wav;base64,...` URI string or
+a `{"url":"..."}` object. The URI also accepts `audio/x-wav` and `audio/wave`.
+
+Each WAV must be 16 kHz, mono or stereo, with PCM16 or IEEE float32 samples, up
+to 30 seconds and 16 MiB. Each projector output is capped at 1500 tokens. Invalid
+media, missing projectors, remote URLs, and `file://` URLs receive HTTP 400.
+The server checks expanded token counts against the server context and model
+limit before pixel or PCM decoding. Usage counts include expanded media positions.
 
 See [multimodal splicing and pooling](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2).
 

@@ -41,7 +41,7 @@ targets require a direction from the session's MGS basis. On Gemma 4 PLE this st
 the direction, so these searches produce no candidates even with `--edit-kind scale`.
 Direct Rust session edits and ordered JSON replay can apply `DampPleRows` and eligible
 `ScaleColumns`, `ScaleAttentionHead`, and `AddLowRank` ops. Weight edits require eligible
-float targets. Safetensors checkpoint export skips the host-only PLE overlay.
+float targets. Safetensors checkpoint export refuses an applied host-only PLE overlay.
 CoW GGUF export refuses it.
 See the [Gemma 4 WSP contract](FP_CONTRACT_WSP.md#8-weighteditsession-editops--t0-locators).
 
@@ -72,7 +72,7 @@ rustymetal wsp auto-deloop \
 | `--max-new-tokens <n>` | `128` | Greedy rollout length per prompt (`>= 1`). |
 | `--cpu` | off | Run on the CPU reference stream instead of the Metal GPU. |
 | `--seed <u64>` / `--out <dir>` | `0` / `.` | Deterministic seed echo; writes `<out>/edits.json` (`schema_version: 2`; no weight tensors). |
-| `--save-checkpoint <dir>` | none | After the run, export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, `<= 32 MiB` streaming writer scratch buffers plus resident pages of the patched tensors). Preflight refuses in-place/aliasing `out_dir` before the run, and fails closed (`exit(2)`) on quantized/mixed HF checkpoints with a diagnostic beginning `--save-checkpoint is not supported on quantized/mixed HF checkpoints`. For a patched GGUF, first convert the source with `hf-to-gguf --outtype bf16 --text-only`, then rerun the edit on the GGUF with `--save-gguf`. Pure-BF16 HF checkpoints retain `--save-checkpoint`. |
+| `--save-checkpoint <dir>` | none | After the run, export a patched safetensors checkpoint directory from the accepted edits (`save_patched_safetensors`, `<= 32 MiB` streaming writer scratch buffers plus resident pages of the patched tensors). Preflight refuses in-place/aliasing `out_dir` before the run, and fails closed (`exit(2)`) on quantized/mixed HF checkpoints with a diagnostic beginning `--save-checkpoint is not supported on quantized/mixed HF checkpoints`. For a patched GGUF, first convert the source with `hf-to-gguf --outtype bf16 --text-only`, then rerun the edit on the GGUF with `--save-gguf`. Pure-BF16 HF checkpoints retain `--save-checkpoint`. Export refuses sessions with applied host-only PLE edits. |
 | `--save-gguf <file>` | none | After an accepted edit of a `.gguf` `--model`, export an APFS CoW float-patched single-file GGUF (`save_patched_gguf_cow`; [FP_CONTRACT_WSP.md](FP_CONTRACT_WSP.md) §9.5). `exit(2)` if combined with `--save-checkpoint` or `--copy-shards` (`--save-gguf cannot be combined with --save-checkpoint or --copy-shards`) or if `--model` is not `.gguf` (`--save-gguf requires a .gguf --model input`). Multi-shard inputs fail at export: `save_patched_gguf_cow: multi-shard split GGUF ({n} shards) is not supported (deferred)`. |
 | `--copy-shards` | off | Stream-copy untouched shards into `--save-checkpoint` instead of symlinking them. |
 | `--low-mem` | off | Cap the idle Metal buffer pool at `256 MiB` before model load. |
@@ -289,8 +289,9 @@ the patched tensors, zero untouched-shard RSS spike; untouched shards symlinked 
 `--copy-shards`, metadata symlink-aliasing guarded, atomic staged commit). `PatchedReport::bytes_written`
 is the physical payload written (`sum(patched_tensor_bytes)` on CoW range-patched shards, full shard
 bytes on streaming fallback / `--copy-shards`). A replayed `DampPleRows` op updates
-the in-memory overlay, which the safetensors writer skips. Retain the JSON and
-replay it against the original base to restore that overlay.
+the in-memory overlay. When any applied edit targets a host-only `PleTable(id)`,
+Safetensors export refuses the session before reading source tensor headers.
+Retain the JSON and replay it against the original base to restore the overlay.
 
 `collect_patched_tensors` narrows a runtime `F32` Gemma 4 `router.per_expert_scale` back to the
 checkpoint's on-disk dtype: `BF16`/`F16` shards get the runtime values re-encoded via
@@ -544,6 +545,9 @@ right-pads each row. Padding is excluded from discovery statistics.
 | `--cpu` | off | Use the CPU reference. |
 | `--skip-preflight` | off | Override the Metal wired-memory preflight. The accumulator checks still apply. |
 | `--trace-peak-mem` | off | Print a peak-memory trace summary to stderr on success. |
+
+The strict 25 MiB accumulator bound accounts for Phase 2 signed weights and
+the eigenvalues retained for nonfinal visits.
 
 Successful runs print JSON with the format, output path, rank, target count,
 `w0_sha256`, execution mode, slot bytes, and peak tracked accumulator bytes.

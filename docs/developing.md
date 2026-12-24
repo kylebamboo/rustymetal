@@ -140,7 +140,7 @@ cargo run --release --example bench_omni_embed -- \
   model.gguf --mmproj projector.gguf --track all --no-log
 ```
 
-With an attached vision projector the default is all four tracks. Otherwise
+With an attached vision or audio projector the default is all four tracks. Otherwise
 the default is Track 1 (text). Track 2 times a 224×224 image and full ordered
 sequences of 8 and 16 synthetic 112×112 frames. Track 3 checks the three-frame
 projector concatenation against independent image encodes, and Exact mode
@@ -150,6 +150,13 @@ effect of omitting media. Its optional `--f16-baseline` accepts complete
 `queries` and `candidates` maps keyed by fixture ID, or `fixture_ids` with both
 `image_recall_at_1` and `video_recall_at_1` in `[0, 1]`. Both formats require every
 evaluated fixture.
+
+With an audio projector, Track 2 times end-to-end embedding for 10- and 30-second
+WAV clips. Track 3 checks repeated-run parity separately for precomputed mel and
+full WAV inputs (`track3-aud-mel-0` and `track3-aud-wav-0`).
+`--reference-embeddings` requires all Track 3 IDs for the attached modalities.
+Track 4 reports audio retrieval. The audio F16 report form uses `fixture_ids` and `audio_recall_at_1` in `[0, 1]`.
+A vector baseline must cover every evaluated audio fixture.
 
 Records append to `benchmarks/embeddings-history.jsonl` unless `--log PATH` or
 `--no-log` is supplied. The example's `[T2]` prefix identifies benchmark
