@@ -81,7 +81,16 @@ fn check_op_target_in_model(
         | EditOp::ScaleColumns { layer, target, .. }
         | EditOp::AddRank1 { layer, target, .. }
         | EditOp::AddLowRank { layer, target, .. } => {
-            if resolve_column_target(model, *layer, *target).is_err() {
+            if let Err(e) = resolve_column_target(model, *layer, *target) {
+                if matches!(target, ColumnTarget::LinearAttnOut)
+                    && matches!(&e, Error::Unsupported(_))
+                    && matches!(
+                        model.layers.get(*layer).map(|b| &b.mixer),
+                        Some(Mixer::Linear(gdn)) if gdn.out_tiled.is_some()
+                    )
+                {
+                    return Err(e);
+                }
                 return Err(not_found());
             }
         }
@@ -170,7 +179,7 @@ pub(crate) fn prevalidate_and_detach_ops(
             | EditOp::AddLowRank { layer, target, .. } => {
                 touched_layers.insert(*layer);
                 match target {
-                    ColumnTarget::AttnOut => need_attn = true,
+                    ColumnTarget::AttnOut | ColumnTarget::LinearAttnOut => need_attn = true,
                     ColumnTarget::DenseMlp | ColumnTarget::SharedExpert => need_moe = true,
                 }
             }
@@ -287,7 +296,10 @@ pub fn collect_patched_tensors(
         let (w, expert_base, rows, in_f) = resolve_target_slice(model, key)?;
         let lp = format!("{p}layers.{}", key.layer());
         let (name, source) = match key {
-            TargetKey::AttnOut(_) | TargetKey::DenseMlp(_) | TargetKey::SharedExpert(_) => (
+            TargetKey::AttnOut(_)
+            | TargetKey::LinearAttnOut(_)
+            | TargetKey::DenseMlp(_)
+            | TargetKey::SharedExpert(_) => (
                 key.hf_tensor_name_for(p, session.moe_layout, is_inkling2),
                 PatchSource::Whole(w.clone()),
             ),

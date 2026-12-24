@@ -74,6 +74,7 @@ impl EditModule {
     pub const fn from_column_target(target: ColumnTarget) -> Self {
         match target {
             ColumnTarget::AttnOut => EditModule::AttnOut,
+            ColumnTarget::LinearAttnOut => EditModule::SsmOut,
             ColumnTarget::SharedExpert => EditModule::SharedExpert,
             ColumnTarget::DenseMlp => EditModule::DenseMlp,
         }

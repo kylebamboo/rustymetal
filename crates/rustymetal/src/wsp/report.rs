@@ -46,6 +46,7 @@ impl TargetKey {
                     format!("{lp}.self_attn.o_proj.weight")
                 }
             }
+            TargetKey::LinearAttnOut(_) => format!("{lp}.linear_attn.out_proj.weight"),
             TargetKey::DenseMlp(_) => format!("{lp}.mlp.down_proj.weight"),
             TargetKey::SharedExpert(_) => format!("{lp}.mlp.shared_expert.down_proj.weight"),
             TargetKey::Gemma4MoeDown(_, _) => format!("{lp}.experts.down_proj"),
@@ -328,6 +329,7 @@ pub fn canonical_ops_digest(ops: &[EditOp]) -> [u8; 32] {
             ColumnTarget::AttnOut => 0,
             ColumnTarget::DenseMlp => 1,
             ColumnTarget::SharedExpert => 2,
+            ColumnTarget::LinearAttnOut => 3,
         };
         h.update(&[code]);
     };
@@ -560,6 +562,7 @@ pub(crate) fn parse_ops_array(
             })?;
             match tk {
                 "attn_out" => Ok(ColumnTarget::AttnOut),
+                "linear_attn_out" => Ok(ColumnTarget::LinearAttnOut),
                 "dense_mlp" => Ok(ColumnTarget::DenseMlp),
                 "shared_expert" => Ok(ColumnTarget::SharedExpert),
                 other => Err(Error::InvalidArgument(format!(

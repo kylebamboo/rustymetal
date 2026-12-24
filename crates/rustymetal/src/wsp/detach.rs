@@ -82,10 +82,10 @@ pub fn has_any_float_wsp_target(model: &LlamaModel) -> bool {
             .any(|l| is_float_lin(&l.o_proj) || is_float_exp(&l.moe.down));
     }
     for blk in &model.layers {
-        if let Mixer::Attention(a) = &blk.mixer
-            && is_float_lin(&a.o)
-        {
-            return true;
+        match &blk.mixer {
+            Mixer::Attention(a) if is_float_lin(&a.o) => return true,
+            Mixer::Linear(gdn) if gdn.out_tiled.is_none() && is_float_lin(&gdn.out) => return true,
+            _ => {}
         }
         match &blk.mlp {
             FeedForward::Dense(mlp) if is_float_lin(&mlp.down) => return true,
@@ -118,6 +118,7 @@ enum DetachSlot {
     InkOProj(usize),
     InkMoeDown(usize),
     StdOProj(usize),
+    StdLinearOut(usize),
     StdDenseDown(usize),
     StdMoeDown(usize),
     StdSharedDown(usize),
@@ -192,11 +193,21 @@ pub fn detach_mapped_float_wsp_targets_for(
         if !layer_ok(i) {
             continue;
         }
-        if attn
-            && let Mixer::Attention(a) = &blk.mixer
-            && let Linear::Dense { w, .. } = &a.o
-        {
-            consider(DetachSlot::StdOProj(i), w)?;
+        if attn {
+            match &blk.mixer {
+                Mixer::Attention(a) => {
+                    if let Linear::Dense { w, .. } = &a.o {
+                        consider(DetachSlot::StdOProj(i), w)?;
+                    }
+                }
+                Mixer::Linear(gdn) => {
+                    if gdn.out_tiled.is_none()
+                        && let Linear::Dense { w, .. } = &gdn.out
+                    {
+                        consider(DetachSlot::StdLinearOut(i), w)?;
+                    }
+                }
+            }
         }
         if moe {
             match &blk.mlp {
@@ -262,6 +273,13 @@ pub fn detach_mapped_float_wsp_targets_for(
             DetachSlot::StdOProj(i) => {
                 if let Mixer::Attention(a) = &mut model.layers[i].mixer
                     && let Linear::Dense { w, .. } = &mut a.o
+                {
+                    *w = cp;
+                }
+            }
+            DetachSlot::StdLinearOut(i) => {
+                if let Mixer::Linear(gdn) = &mut model.layers[i].mixer
+                    && let Linear::Dense { w, .. } = &mut gdn.out
                 {
                     *w = cp;
                 }

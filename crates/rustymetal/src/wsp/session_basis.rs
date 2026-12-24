@@ -87,10 +87,17 @@ impl ModelFingerprint {
     pub(super) fn of(model: &LlamaModel) -> Self {
         let mut arrays = Vec::new();
         for blk in &model.layers {
-            if let Mixer::Attention(a) = &blk.mixer
-                && let Linear::Dense { w, .. } = &a.o
-            {
-                arrays.push(w);
+            match &blk.mixer {
+                Mixer::Attention(a) => {
+                    if let Linear::Dense { w, .. } = &a.o {
+                        arrays.push(w);
+                    }
+                }
+                Mixer::Linear(gdn) => {
+                    if let Linear::Dense { w, .. } = &gdn.out {
+                        arrays.push(w);
+                    }
+                }
             }
             match &blk.mlp {
                 FeedForward::Dense(mlp) => {
