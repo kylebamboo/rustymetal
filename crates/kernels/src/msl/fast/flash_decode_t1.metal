@@ -248,6 +248,10 @@ template <typename QT, typename KVT, uint D, bool IS_Q8>
     }
 }
 
+static inline bool t1_fd_is_nan(float x) {
+    return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+
 template <typename QT>
 [[kernel]] void t1_attn_flash_decode_reduce(
     device const float*           partials [[buffer(0)]],
@@ -258,6 +262,7 @@ template <typename QT>
 ) {
     constexpr float LOG2E = 1.4426950408889634f;
     constexpr float NEG_LARGE = -3.402823466e+38f;
+    const float qnan = as_type<float>(0x7fc00000u);
 
     const uint d_idx = tg.x * 32u + lane;
     const uint row = tg.y;
@@ -272,8 +277,8 @@ template <typename QT>
         const ulong po = base + ulong(s) * part_stride;
         const float ms = partials[po];
         const float ls = partials[po + 1ul];
-        if (isnan(ms) || isnan(ls)) {
-            O[ulong(row) * P.d + d_idx] = t1_from_f32<QT>(as_type<float>(0x7fc00000u));
+        if (t1_fd_is_nan(ms) || t1_fd_is_nan(ls)) {
+            O[ulong(row) * P.d + d_idx] = t1_store_exact<QT>(qnan);
             return;
         }
         if (ls > 0.0f) {
@@ -282,16 +287,27 @@ template <typename QT>
     }
     float l_tot = 0.0f;
     float o_tot = 0.0f;
+    bool o_nan = false;
     for (uint s = 0; s < P.splits; ++s) {
         const ulong po = base + ulong(s) * part_stride;
         const float ls = partials[po + 1ul];
         if (ls > 0.0f) {
             const float w = fast::exp2((partials[po] - m_tot) * LOG2E);
+            const float os = partials[po + 2ul + d_idx];
+            if (t1_fd_is_nan(w) || t1_fd_is_nan(os)) o_nan = true;
             l_tot += ls * w;
-            o_tot = fma(w, partials[po + 2ul + d_idx], o_tot);
+            o_tot = fma(w, os, o_tot);
         }
     }
-    const float out_v = (l_tot > 0.0f) ? (o_tot / l_tot) : as_type<float>(0x7fc00000u);
+    if (o_nan || t1_fd_is_nan(l_tot) || !(l_tot > 0.0f) || t1_fd_is_nan(o_tot)) {
+        O[ulong(row) * P.d + d_idx] = t1_store_exact<QT>(qnan);
+        return;
+    }
+    const float out_v = o_tot / l_tot;
+    if (t1_fd_is_nan(out_v)) {
+        O[ulong(row) * P.d + d_idx] = t1_store_exact<QT>(qnan);
+        return;
+    }
     O[ulong(row) * P.d + d_idx] = t1_from_f32<QT>(out_v);
 }
 

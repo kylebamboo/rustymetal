@@ -214,7 +214,9 @@ template <typename QT, typename KVT>
     if (k_diag_lo < k_hi) {
         const float qnan = as_type<float>(0x7fc00000u);
         const ulong kv_base = P.kv_off + ulong(b) * P.kv_bs + ulong(sg_id) * 64ul;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Phase A stored o_acc to device `partials` under the 8x8 MMA lane map; Phase B reads
+        // those slots from different lanes, so fence both device and threadgroup memory (MSL §6.9).
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         if (sg_id == 0u && lane < nr) {
             Dm[1][lane] = (!first) ? 1.0f : 0.0f;
         }

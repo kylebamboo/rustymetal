@@ -231,6 +231,41 @@ fn flash_decode_mq_causal_window_nan_isolation_and_empty_window_qnan() {
                 }
             }
 
+            // Single-column (`dd == 0`) V[offset + 1] NaN: qi==0 is 0-ULP clean across all columns,
+            // qi>=1 poisons ONLY `dd == 0` to canonical qNaN while sibling columns `1..d` stay 0-ULP finite.
+            if window == 0 {
+                let mut kv_v_col0 = v_clean_v.clone();
+                let poison_k = (offset + 1) as usize;
+                for hh in 0..hkv {
+                    kv_v_col0[(hh * tk + poison_k) * d] = f32::NAN;
+                }
+                let vp_col0 = Array::from_slice(&kv_v_col0, &[b, hkv, tk, d], Device::Gpu).unwrap().try_astype(dt).unwrap().try_contiguous().unwrap();
+                let bits = Array::try_fast_flash_attention(&q, &k_clean, &vp_col0, scale, mask).unwrap().to_bits().unwrap();
+                for hh in 0..h {
+                    for qi in 0..tq {
+                        let off = (hh * tq + qi) * d;
+                        if qi == 0 {
+                            assert_eq!(
+                                &bits[off..off + d],
+                                &clean_ref[off..off + d],
+                                "col0-V NaN dt={dt:?} d={d} tk={tk} h={hh} qi=0 must be 0-ULP clean"
+                            );
+                        } else {
+                            assert_eq!(
+                                bits[off], qnan,
+                                "col0-V NaN dt={dt:?} d={d} tk={tk} h={hh} qi={qi} col 0 must be canonical qNaN ({qnan:#x}), got {:#x}",
+                                bits[off]
+                            );
+                            assert_eq!(
+                                &bits[off + 1..off + d],
+                                &clean_ref[off + 1..off + d],
+                                "col0-V NaN dt={dt:?} d={d} tk={tk} h={hh} qi={qi} sibling cols 1..{d} must remain 0-ULP finite"
+                            );
+                        }
+                    }
+                }
+            }
+
             // Empty visible window (`offset + 1 - window >= tk`): all rows canonical qNaN (`direct_out` & multi-split)
             let empty_mask = AttnMask::Causal { offset: (tk + 20) as u32, window: 4 };
             let empty_bits = Array::try_fast_flash_attention(&q, &k_clean, &v_clean, scale, empty_mask)
@@ -256,6 +291,57 @@ fn flash_decode_mq_causal_window_nan_isolation_and_empty_window_qnan() {
                     assert!(
                         mixed_bits[off..off + d].iter().all(|&b| b == qnan),
                         "mixed qi={qi} empty row must be canonical qNaN ({qnan:#x})"
+                    );
+                }
+            }
+        }
+
+        // Multi-split (`tk = 2048, window = 1024`, `vis_est = 1024 -> splits = 16 -> direct_out == false`)
+        // forces `t1_attn_flash_decode_reduce` on both an all-empty window (`offset = 4096`) and a
+        // mixed-tile finite/empty control (`offset = 3070`: qi=0 sees key 2047, qi=1..3 empty).
+        {
+            let tk = 2048usize;
+            let q = make_tensor(&mut rng, &[b, h, tq, d], dt, Device::Gpu);
+            let k = make_tensor(&mut rng, &[b, hkv, tk, d], dt, Device::Gpu);
+            let v = make_tensor(&mut rng, &[b, hkv, tk, d], dt, Device::Gpu);
+            let all_empty_mask = AttnMask::Causal { offset: 4096, window: 1024 };
+            let all_empty_bits = Array::try_fast_flash_attention(&q, &k, &v, scale, all_empty_mask)
+                .unwrap()
+                .to_bits()
+                .unwrap();
+            assert!(
+                all_empty_bits.iter().all(|&b| b == qnan),
+                "multi-split all-empty window dt={dt:?} d={d} must emit canonical qNaN ({qnan:#x})"
+            );
+
+            let mixed_ms_mask = AttnMask::Causal { offset: 3070, window: 1024 };
+            let mixed_ms = Array::try_fast_flash_attention(&q, &k, &v, scale, mixed_ms_mask).unwrap();
+            let mixed_ms_bits = mixed_ms.to_bits().unwrap();
+            let mixed_ms_f32 = mixed_ms.try_astype(Dtype::F32).unwrap().to_vec().unwrap();
+            let exact_ms_f32 = Array::attention(&q, &k, &v, scale, mixed_ms_mask)
+                .try_astype(Dtype::F32)
+                .unwrap()
+                .to_vec()
+                .unwrap();
+            for hh in 0..h {
+                let off0 = (hh * tq) * d;
+                assert!(
+                    mixed_ms_f32[off0..off0 + d].iter().all(|x| x.is_finite()),
+                    "multi-split mixed control dt={dt:?} d={d} h={hh} qi=0 must be finite"
+                );
+                let tol = if dt == Dtype::BF16 { 2.5e-2 } else if dt == Dtype::F16 { 8e-3 } else { 2e-3 };
+                check_close(
+                    &mixed_ms_f32[off0..off0 + d],
+                    &exact_ms_f32[off0..off0 + d],
+                    tol,
+                    tol,
+                    &format!("multi-split mixed control dt={dt:?} d={d} h={hh} qi=0"),
+                );
+                for qi in 1..tq {
+                    let off = (hh * tq + qi) * d;
+                    assert!(
+                        mixed_ms_bits[off..off + d].iter().all(|&b| b == qnan),
+                        "multi-split mixed control dt={dt:?} d={d} h={hh} qi={qi} must be canonical qNaN ({qnan:#x})"
                     );
                 }
             }
