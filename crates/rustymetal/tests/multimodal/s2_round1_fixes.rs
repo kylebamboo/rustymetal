@@ -532,20 +532,17 @@ fn legacy_qwen4_d72_exact_0ulp_oracle_and_fast_flash_d64_d128_d72_dispatch() {
     assert_eq!(bits(&exact_gpu), bits(&oracle_gpu), "D=72 Exact GPU must match legacy Qwen4 oracle 0-ULP");
     assert_eq!(bits(&exact_cpu), bits(&exact_gpu), "D=72 Exact GPU == CPU must be 0-ULP");
 
-    // (b) D=72 Fast on GPU hits `t1_flash_attn_t2_fallback >= 1` (`t1_flash_attn == 0`), matches
-    //     independent `Array::try_flash_attention` (`Prim::FlashAttention` -> T2 `flash::encode_gpu`)
-    //     0-ULP, and stays within < 1e-2 of Exact.
+    // (b) D=72 Fast at 16 patches dispatches T1 prefill and stays within < 1e-2 of Exact.
     let _lock = PROFILE_LOCK.lock().unwrap();
     vm_gpu.set_exec_mode(ExecMode::Fast);
     let guard72 = KernelProfileGuard::on();
     let fast72_gpu = vm_gpu.encode(&img).unwrap().embeds.to_vec().unwrap();
     let prof72 = guard72.drain();
+    drop(guard72);
     let t1_72: usize = prof72.iter().filter(|(k, _, _)| k == "t1_flash_attn").map(|(_, c, _)| *c).sum();
     let t2_72: usize = prof72.iter().filter(|(k, _, _)| k == "t1_flash_attn_t2_fallback").map(|(_, c, _)| *c).sum();
-    assert_eq!(t1_72, 0, "D=72 Fast must not report t1_flash_attn, got {prof72:?}");
-    assert!(t2_72 >= 1, "D=72 Fast must report t1_flash_attn_t2_fallback >= 1, got {prof72:?}");
-    let flash72_gpu = independent_qwen4_graph(&raw72, (144, 2, 288, 4, 32), &img, Device::Gpu, true);
-    assert_eq!(bits(&fast72_gpu), bits(&flash72_gpu), "D=72 Fast GPU must match independent Array::try_flash_attention 0-ULP");
+    assert!(t1_72 >= 1, "D=72 Fast must report t1_flash_attn >= 1, got {prof72:?}");
+    assert_eq!(t2_72, 0, "D=72 Fast must report zero t1_flash_attn_t2_fallback dispatches, got {prof72:?}");
     let diff72 = reference::check::max_abs_diff(&fast72_gpu, &exact_gpu);
     assert!(diff72 < 1e-2, "D=72 Fast vs Exact max_abs={diff72}");
 
@@ -568,6 +565,22 @@ fn legacy_qwen4_d72_exact_0ulp_oracle_and_fast_flash_d64_d128_d72_dispatch() {
         let diff = reference::check::max_abs_diff(&fa, &ex);
         assert!(diff < 1e-2, "{name}: Fast vs Exact max_abs={diff}");
     }
+
+    // (d) D=48 uses T2 flash fallback and matches the independent flash graph at 0 ULP.
+    let d48_path = dir.join("qwen4_d48.gguf");
+    let raw48 = write_qwen_vit_gguf(&d48_path, (96, 2, 192, 4, 4, 32), true, 0.7);
+    let mut vm48 = VisionModel::load(&d48_path, Device::Gpu).unwrap();
+    vm48.set_exec_mode(ExecMode::Fast);
+    let guard48 = KernelProfileGuard::on();
+    let fast48 = vm48.encode(&img).unwrap().embeds.to_vec().unwrap();
+    let prof48 = guard48.drain();
+    drop(guard48);
+    let t1_48: usize = prof48.iter().filter(|(k, _, _)| k == "t1_flash_attn").map(|(_, c, _)| *c).sum();
+    let t2_48: usize = prof48.iter().filter(|(k, _, _)| k == "t1_flash_attn_t2_fallback").map(|(_, c, _)| *c).sum();
+    assert_eq!(t1_48, 0, "D=48 Fast must report zero t1_flash_attn dispatches, got {prof48:?}");
+    assert!(t2_48 >= 1, "D=48 Fast must report t1_flash_attn_t2_fallback >= 1, got {prof48:?}");
+    let flash48 = independent_qwen4_graph(&raw48, (96, 2, 192, 4, 32), &img, Device::Gpu, true);
+    assert_eq!(bits(&fast48), bits(&flash48), "D=48 Fast GPU must match independent Array::try_flash_attention 0-ULP");
 }
 
 #[test]

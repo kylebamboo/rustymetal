@@ -296,7 +296,7 @@ fn record_fallback(fell_back: bool) { LAST_FAST_ATTN_FALLBACK.with(|c| c.set(fel
 pub(super) fn take_last_fallback() -> bool { LAST_FAST_ATTN_FALLBACK.with(|c| c.replace(false)) }
 
 /// Encode `Prim::FastFlashAttention` on GPU:
-/// - Prefill (`Tq >= 16`, `D in {64, 128, 256, 512}`): `t1_attn_flash_prefill_d{D}_{dt}`
+/// - Prefill (`Tq >= 16`, `D in {64, 72, 128, 256, 512}`): `t1_attn_flash_prefill_d{D}_{dt}`
 /// - Decode (`Tq <= 4`, or `Tq <= 16` with prefill grid `< 64` TGs, `D in {64, 128, 256, 512}`,
 ///   dense `Tk >= 1` or packed `KvQuant::Q8`):
 ///   2-dispatch register-resident `t1_attn_flash_decode` + `t1_attn_flash_decode_reduce`
@@ -382,7 +382,7 @@ pub(crate) fn encode_gpu(
         return encode_flash_decode(ctx, enc, scale_bits, mask, node, inputs, ins, out, scratch, false);
     }
 
-    if !ctx.caps.simdgroup_f16_f32 || !super::params::use_t1_flash_prefill(tq) || !matches!(d, 64 | 128 | 256 | 512) {
+    if !ctx.caps.simdgroup_f16_f32 || !super::params::use_t1_flash_prefill(tq) || !matches!(d, 64 | 72 | 128 | 256 | 512) {
         record_fallback(true);
         if !is_bi_window && d <= crate::flash::MAX_D {
             let p = super::attn_params(q, k, node.dtype(), scale_bits, mask)?;
