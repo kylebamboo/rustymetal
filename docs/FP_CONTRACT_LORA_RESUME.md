@@ -32,7 +32,7 @@ state (failed rollback, stacked edits/sessions onto an already-mutated model, or
 in-memory WSP mutation) fails closed on both save and resume. Legacy `version: 1` checkpoints that
 omit the `wsp_patch_digest` key resume onto a pristine unpatched base with a one-time stderr
 warning and refuse resume onto a WSP-patched model. Use `--init-adapter` to warm-start weights
-across different WSP overlays.
+across different WSP overlays. The CLI uses the [default WSP replay policy](CLI_WSP.md#routed-expert-edits-and-replay) and rejects JSON overlays with routed-expert column or low-rank edits.
 
 Use the same activation checkpoint interval across invocations. The CLI resolves
 `--checkpoint-every`, `--grad-checkpoint`, and `--low-mem` on each run and does not store the

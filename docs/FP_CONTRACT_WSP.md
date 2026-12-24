@@ -524,10 +524,19 @@ and streaming 1 expert `[D, I_e]` slice at a time on 3-D MoE tensors:
       - `top_k == 1` and any expert has `m > 0.0 && (m - 1.0_f32).abs() > 1e-7`; or
       - `per_expert.len() == num_e`, `first > 0.0`, `(first - 1.0_f32).abs() > 1e-7`, and all
         entries satisfy `(v - first).abs() <= 1e-6`. Earlier `apply` calls are not consulted.
+- **Safe-target guard:** Sessions start with routed-expert column edits disabled.
+  The apply guard covers `ProjectExpertColumns`, `ScaleExpertColumns`, and
+  `AddExpertLowRank` on `MoeDown` and `Gemma4MoeDown`. Use
+  `set_allow_routed_experts(true)` or `set_routed_experts_only(true)` to enable those
+  operations. Gemma 4 expert-scalar operations have separate validation. JSON report
+  and state replay precheck this guard. Their default entry points, including the C11
+  API and ordinary `--wsp-patch`, refuse those ops. The Rust
+  `*_with_routed_experts` entry points take an explicit opt-in. The safetensors
+  bundle path retains its own allowlist (§12.6).
 - **In-place `copy_into_b{16,32}` scatter and rollback failure behavior**
   - Mutations stage only touched slices and dispatch `copy_into_b16` / `copy_into_b32` in one
-    synchronous command buffer (`commit_and_wait`), preserving **0-ULP GPU == CPU** coherence on
-    both `StorageKind::Owned` and `StorageKind::Mapped` (`MAP_PRIVATE`).
+    synchronous command buffer (`commit_and_wait`) on exclusive, materialized, unmapped float
+    storage, preserving **0-ULP GPU == CPU** coherence.
   - `rollback()` prevalidates column, full-slice, PLE-overlay, and scalar restore targets
     before writing. It restores saved pre-frame values using their raw bits and pops the
     frame after all restores succeed. A restore-phase error can leave a partial unwind.
@@ -598,21 +607,25 @@ JSON integers; `applied[]` is a summary and is not the replay source.
 
 ## 9. Inkling 2 / Inkling 2 Loop WSP Probes, Pullback, Multi-Pass Locator & CoW GGUF Export
 
-### 9.1 Ownership Detach & Exclusivity (`wsp::mutate`, `wsp::session_basis`)
+### 9.1 Ownership Detach & Exclusivity (`wsp::detach`, `wsp::mutate`)
 
-- **`detach_mapped_float_wsp_targets(&mut LlamaModel)` & `detach_mapped_float_wsp_targets_for(&mut LlamaModel, layers: Option<&[usize]>, attn: bool, moe: bool)`:**
-  Detaches editable float targets (`ink.layers[ip].o_proj` when `attn` and `Linear::Dense`,
-  `ink.layers[ip].moe.down` when `moe` and `Experts::Dense`, filtered to `layers` when `Some`,
-  plus dense `model.layers` / Gemma 4 targets when explicitly called) into dedicated `Pooled`
-  buffers (`offset == 0`, `ref_count == 1`, `strong_count == 1`, `!is_mapped_file()`) in a single
-  batched `eval`, leaving untouched layers, `Experts::Gguf`, and `Experts::Offloaded` zero-copy
-  `mmap`-ed. `detach_mapped_float_wsp_targets(model)` delegates to
-  `detach_mapped_float_wsp_targets_for(model, None, true, true)`. `replay_edits_json` pre-scans
-  `parsed_ops` to detach only touched layers/targets. Runs before `WeightEditSession::new` so
-  `ModelFingerprint` captures the detached `NodeId`s.
-- **Scoped mapped-file refusal:** On Inkling 2 (`model.inkling2.is_some()`), `check_exclusivity`
-  refuses any target whose `Storage` is still file-mapped (`is_mapped_file()`). Non-Inkling-2
-  models retain the §8.4 `StorageKind::Mapped` (`MAP_PRIVATE`) zero-copy contract.
+- **Detachment:** `detach_mapped_float_wsp_targets(model)` calls
+  `detach_mapped_float_wsp_targets_for(model, None, true, true)`. The scoped helper selects
+  physical layers and attention output or FFN families. FFN candidates include dense and
+  shared down projections, dense routed expert stacks, and Gemma 4 expert scales. Inkling 2
+  candidates are float attention output and dense expert down projections. The helper
+  stages copies of mapped, offset, unmaterialized, or storage-shared eligible arrays, evaluates
+  them together, then replaces the targets. Call it before creating a session so
+  `ModelFingerprint` captures the new node IDs.
+- **Mutation guard:** `check_exclusivity` requires float, row-major, materialized weights with
+  a single array reference. It refuses file-mapped storage for every model and checks the
+  storage reference count against the distinct nodes inside the model. Read-only locators
+  can read slices of mapped weights.
+- **Replay and layout:** JSON replay collects touched layers and whether attention or FFN
+  detachment is needed before opening the session. Inkling 2 and Gemma 4 use fused-v5 MoE
+  layout. Other sessions use the saved `W0Identity` layout, then source tensor names when
+  identity is absent, with fused-v5 as the fallback. Detaching a fused 3-D weight therefore
+  preserves its layout.
 - **Per-layer `Experts::Dense` boundary:** `wsp::mutate`, `inkling2::wsp_probe`, and
   `ModelFingerprint` inspect `Experts::Dense` vs `Experts::Gguf`/`Offloaded` strictly per physical
   layer (supporting mixed-precision Inkling 2 checkpoints and selective per-layer BF16 upcast).
@@ -730,7 +743,8 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   copy with a stderr warning on `EPERM`, `EACCES`, `EXDEV`, `EINVAL`, `ENOTSUP`, or `ENOSYS`).
   It patches only touched float tensor byte spans (`F32`/`F16`/`BF16`, `w.dtype() == src_dt`) via `FileExt::write_all_at`, `sync_all()`,
   verifies `still_ours()`, and commits via atomic `fs::rename`. Reloaded weights and Exact forward
-  logits match the edited in-memory model **0-ULP** (`to_bits()`).
+  logits match the edited in-memory model **0-ULP** (`to_bits()`). A touched host-only
+  `PleTable(id)` is refused by this exporter.
 
 ## 10. General Chain-Rule Invariants (All WSP-Enabled Architectures)
 
@@ -780,7 +794,9 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `wsp auto-deloop --save-checkpoint`, `wsp apply-edits`) with a nonempty edit log stamp
   `__metadata__["rustymetal.wsp_patch_sha256"]` into modified shard headers. The value is
   the hex encoding of `canonical_patch_digest(ops, collinearity_floor)` (§11.3). The identity
-  includes this metadata when the exported checkpoint is loaded.
+  includes this metadata when the exported checkpoint is loaded. The header-only
+  `W0Identity::from_safetensors_dir_header_only` used by prelude creation derives the
+  structural inputs from config and tensor names without loading a model.
 
 ### 11.2 `session.json` (`schema_version: 1`) 0-ULP Bit Semantics & Atomic I/O (`wsp::state`, `wsp::atomic_io`)
 
@@ -823,15 +839,15 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   requires an accepted edit and zero open snapshots. Guard rejection or an export failure
   leaves prior session-state bytes intact. The C11 save requires zero open snapshots and
   an available `W0Identity`. The C11 load checks identity and WSP support and detaches mapped
-  float targets on Inkling 2 before state replay. A nonempty replay or a failed rollback marks
-  the C11 slot dirty and advances its KV-cache epoch.
+  float targets on every supported model before state replay. A nonempty replay or a failed
+  rollback marks the C11 slot dirty and advances its KV-cache epoch.
 
 ### 11.3 `--wsp-patch` In-Memory Overlay & KV-Cache Fingerprint (`wsp::patch`, `serve::slot_store`)
 
 - Auto-detects `edits.json` (schema v2/v3) and `session.json` (`schema_version: 1`), replays
-  `ops[]` once onto `W0` in memory via `copy_into_b{16,32}` (dirtying only `MAP_PRIVATE` COW pages;
-  scoped detach on Inkling 2; zero shard clones; zero normal-forward overhead; installs no MGS
-  basis; uses the saved `collinearity_floor` for `session.json` and the default for `edits.json`),
+  `ops[]` once onto `W0` in memory via `copy_into_b{16,32}` after scoped detachment of mapped
+  float targets. This path uses the saved `collinearity_floor` for `session.json` and the
+  default for `edits.json`. It skips installation of saved MGS bases and shard cloning,
   and preserves model provenance on empty replay. A successful nonempty replay on a pristine
   model records `wsp_mutated = true` and `wsp_patch_digest = Some(canonical_patch_digest(ops, floor))`.
   A nonempty replay on a previously mutated model leaves `wsp_mutated = true` and clears the digest.
@@ -839,9 +855,9 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `floor.to_bits() == DEFAULT_COLLINEARITY_FLOOR.to_bits()` and domain-separates
   `(ops_digest, floor.to_bits())` otherwise.
 - For a case-insensitive `.safetensors` extension, the loader validates a bundle and applies its
-  supported entries as ordered `AddLowRank` ops. The CLI uses unit gains and skips MTP. On a
-  pristine model the digest is derived from the applied ops and session floor, so serving and
-  LoRA resume use the same provenance path as JSON replay.
+  supported entries as ordered `AddLowRank` ops after detaching mapped float targets. The CLI
+  uses unit gains and skips MTP. On a pristine model the digest is derived from the applied ops
+  and session floor, so serving and LoRA resume use the same provenance path as JSON replay.
 - Successful applies and weight or op rollbacks advance `wsp_edit_epoch` using wrapping addition.
   A possibly dirty write failure invalidates the digest and also advances the epoch. Recovery
   restores the session's starting provenance only after unwinding all its edits, recovering any
@@ -1181,3 +1197,65 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `lora_b` by `r_i / max_r` in `f64` before storage. The `edit-safetensors` writer
   requires the combined rank to fit its bundle rank limit. All three formats accept
   `F32` or `BF16` storage.
+
+## 13. Streamed Exact prelude cache
+
+`wsp cache-prelude` runs the embedding and the first `slot` physical layers, keeping
+batch rows separate in the `[B, S, D]` residual. At the cache boundary it retains
+existing BF16 bits or casts the residual once using the
+[T2 conversion rules](FP_CONTRACT.md#conversions). The dense path uses Exact matmul
+and attention, applies attention temperature to Q after RoPE, and passes the configured
+uniform sliding window into the causal mask. The GLM-5.4 path runs only pre-loop layers
+with `hc_mult == 1`. The separate `run_model_prelude_exact` Rust API can return both
+the collapsed residual and the BF16 residual streams of a loaded GLM model at an
+Exact logical slot boundary. [Dense executor](../crates/rustymetal/src/wsp/prelude_exec.rs) ·
+[GLM-5.4 prelude contract](FP_CONTRACT_GLM5.md#streamed-wsp-prelude)
+
+`ShardCatalog` reads headers and tensor bytes through dedicated regular-file handles
+without mapping them. It checks each tensor end against shard length and rejects
+duplicate names. If Darwin `F_NOCACHE` is unavailable, the ring prints one warning,
+`warning: wsp: F_NOCACHE unavailable for <path> (<reason>); continuing with OS page cache`,
+and uses ordinary positioned reads. `StreamRing` uses two unpooled slots with tensor
+starts aligned to 64 bytes. It checks the slot size against the buffer limit and runs
+memory preflight before allocating the ring. `--skip-preflight` overrides a memory
+refusal while slot bounds still apply. The worker reads layers in submission order.
+Submission rejects out-of-range shard indices, destination spans outside the slot, and
+overflowing file spans. The executor evaluates each layer and releases its views before
+recycling storage. Recycling requires unique ownership. [Ring implementation](../crates/rustymetal/src/wsp/stream_ring.rs)
+
+### Safetensors schema and validation
+
+| Tensor | Dtype | Shape |
+|---|---|---|
+| `x0` | BF16 | `[B, S, D]` |
+| `token_ids` | U32 | `[B, S]` |
+| `seq_lens` | U32 | `[B]` |
+| `x0_streams` | BF16 | `[B, S, hc_mult, D]`, required for `hc_mult > 1` |
+
+`B` is the number of prompts retained up to the requested batch limit, `S` is the
+requested row length, and `D` is the model hidden size. `seq_lens` records the
+truncated token counts before right-padding. Padding uses the configured
+`pad_token_id`, or `eos_token_id` when that key is absent, and defaults to 0 if
+the selected value is unusable. Both streaming executors write a single residual stream.
+
+The writer sets `rustymetal.format = "wsp-prelude-v1"` and `exec_mode = "exact"`.
+Metadata includes the header-only `w0_sha256`, the SHA-256 digests of the original
+prompts file and `tokenizer.json`, and `model_arch`, `slot`, `num_layers`,
+`hidden_size`, `batch_size`, `seq_len`, `loop_swa_window`, and `hc_mult`.
+
+The header-only model spec takes `model_arch` from `model_type`, defaulting to
+`"llama"` when absent. Its window uses `loop_swa_window` or `sliding_window` from
+the selected config. Without either value it defaults to `128` for `glm_loop` or
+`glm_loop_text` and `0` otherwise. GLM execution also recognizes a GLM Loop
+`architectures[0]` entry. When that entry is the only architecture identifier and
+neither window key nor `model_type` is present, the cache records
+`model_arch = "llama"` and `loop_swa_window = 0` while the GLM executor resolves
+the loop window to `128`. [Header-only model spec](../crates/rustymetal/src/wsp/prelude.rs) ·
+[GLM executor](../crates/rustymetal/src/wsp/prelude_glm5.rs)
+
+The writer publishes through the atomic file helper. `load_prelude` checks metadata
+and geometry before reading tensor payloads, including the model digest, architecture,
+layer count, hidden size, loop window, stream count, slot range, and tensor shapes
+and dtypes. After reading `seq_lens` it rejects values greater than `S`. Prompt and
+tokenizer digests are syntax-checked provenance fields. The loader's expected model
+spec compares the weight identity and model geometry. [Bundle implementation](../crates/rustymetal/src/wsp/prelude.rs)

@@ -2,6 +2,21 @@
 
 Forward-only weight-space localization and transactional surgical column/scalar editing with LIFO rollback that restores raw bits on success. Covariance-backed edits default to sparse low-rank updates. [Floating-point contract](FP_CONTRACT_WSP.md)
 
+### Routed-expert edits and replay
+
+Sessions refuse routed-expert column projection, scaling, and low-rank updates by default.
+The C11/Python API, standalone `wsp apply-edits` JSON replay, and inference
+`--wsp-patch` use that default. The Gemma 4 expert-scalar operation has its own
+validation. The portable `edit.safetensors` allowlist also excludes routed-expert tensors.
+
+`auto-deloop` and `edit` opt in when the resolved target is MoE. `edit` also opts in
+when any `--kv-axioms` record names an expert, and applies the same policy to its JSON
+patch and session-state inputs. `unlearn` opts in for routed-experts-only or a resolved
+MoE target. `implant` opts in for routed-experts-only, an explicit MoE target, an
+expert-naming axiom, or an axiom targeting a standard MoE layer. In Rust, use
+`WeightEditSession::set_allow_routed_experts(true)` for live edits and the
+`*_with_routed_experts` APIs for JSON replay and session restoration.
+
 ## 1. CLI `rustymetal wsp auto-deloop`
 
 ```bash
@@ -17,7 +32,7 @@ rustymetal wsp auto-deloop \
 
 | Flag | Default | Validation / Behavior |
 |---|---|---|
-| `--model <dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory (Dense, `FeedForward::Moe`, Gemma 4 Dense + Parallel MoE), mixed-precision Inkling 2 HF safetensors directory (`inkling2{,_loop,_text,_loop_text}` / `Inkling2{,Loop}For*`, exempted on load; `--save-checkpoint` fails closed on mixed/quantized HF), or a single-file mixed-float `.gguf` (`is_gguf_path`: extension `gguf`, ASCII case-insensitive). Non-Inkling-2 safetensors with `quantization` or `quantization_config` (including under `text_config`) are refused: `WSP requires dense float F32/F16/BF16 safetensors; quantized checkpoints are not supported`. Attached LoRA / IA³, a residual-steer hook, `--f32-residual`, and `check_wsp_supported` architectures (Nemotron-H, DeepSeek2, GLM-5, Nanbeige, Qwen4, Muse, gpt-oss, Llama 4, NemoChonk) are refused (`WSP weight editing is not supported on {arch} models`, or the matching adapter / steer / f32-residual string). Gemma 4 PLE / shared-KV models (`E4B` / `E2B`) stay refused (`Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)`; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5 R15). A GGUF with no float `F32`/`F16`/`BF16` target and no offloaded MoE is refused: `WSP requires at least one float F32/F16/BF16 target tensor; all-quantized GGUF models are not supported`. `SparseMoe` with `sigmoid_pre_input` is refused (`WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input`). A resolved column whose `Linear::Dense` bias has any non-zero element is refused (`WSP edit on layer {layer} {target:?} refused: non-zero Linear::Dense.bias is not yet supported`); an all-zero bias is kept. Inkling 2 performs scoped detach (`detach_mapped_float_wsp_targets_for`) on only the targeted layer/family before the session. The shared WSP loader lowers the idle Metal buffer pool cap to `512 MiB` on GPU when known wired headroom is below `20 GiB` and the existing cap exceeds `512 MiB`. |
+| `--model <dir\|file.gguf>` | required | Dense `F32`/`F16`/`BF16` safetensors directory (Dense, `FeedForward::Moe`, Gemma 4 Dense + Parallel MoE), mixed-precision Inkling 2 HF safetensors directory (`inkling2{,_loop,_text,_loop_text}` / `Inkling2{,Loop}For*`, exempted on load; `--save-checkpoint` fails closed on mixed/quantized HF), or a single-file mixed-float `.gguf` (`is_gguf_path`: extension `gguf`, ASCII case-insensitive). Non-Inkling-2 safetensors with `quantization` or `quantization_config` (including under `text_config`) are refused: `WSP requires dense float F32/F16/BF16 safetensors; quantized checkpoints are not supported`. Attached LoRA / IA³, a residual-steer hook, `--f32-residual`, and `check_wsp_supported` architectures (Nemotron-H / LFM2, DeepSeek2, GLM-5, Nanbeige, Qwen4, Muse, gpt-oss, Llama 4, NemoChonk) are refused (`WSP weight editing is not supported on {arch} models`, or the matching adapter / steer / f32-residual string). Gemma 4 PLE / shared-KV models (`E4B` / `E2B`) stay refused (`Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)`; [FP_CONTRACT_GEMMA4.md](FP_CONTRACT_GEMMA4.md) §5 R15). A GGUF with no float `F32`/`F16`/`BF16` target and no offloaded MoE is refused: `WSP requires at least one float F32/F16/BF16 target tensor; all-quantized GGUF models are not supported`. `SparseMoe` with `sigmoid_pre_input` is refused (`WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input`). A resolved column whose `Linear::Dense` bias has any non-zero element is refused (`WSP edit on layer {layer} {target:?} refused: non-zero Linear::Dense.bias is not yet supported`); an all-zero bias is kept. Before editing, the CLI detaches mapped float targets in the selected layer and family for every supported model. The shared WSP loader lowers the idle Metal buffer pool cap to `512 MiB` on GPU when known wired headroom is below `20 GiB` and the existing cap exceeds `512 MiB`. |
 | `--prompts <file>` | required | One prompt per non-empty line; empty file refused pre-load. |
 | `--budget <10\|25\|50>` | required | Hard forward-pass budget (`10`, `25`, or `50` only); any other value refused pre-load (`exit(2)`). |
 | `--top-cols <n>` | `64` (`24` on Inkling 2 attention) | Top strictly-positive (`score > 0.0`) differential columns per candidate (`>= 1`). Omitted on Inkling 2 `--target attention`, and on `--target auto` that falls through to float `o_proj`, uses `24` (`INKLING2_ATTN_DEFAULT_TOP_COLS`). An explicit `n` always wins. |
@@ -165,7 +180,7 @@ Unified checkpoint patcher auto-detecting `--model` (HF safetensors directory vs
   `save_patched_gguf_cow`). `session_state.json` onto `.gguf` fails closed before model load, and
   bundle-only flags (`--dirty-shards-only`, `--scale`, `--loop-scale`, `--coda-scale`,
   `--mtp-scale`, `--loop-layers`, `--no-mtp`, `--feedback-rounds`, `--max-scale-bump`) exit `2`
-  on JSON `--edits`.
+  on JSON `--edits`. JSON replay uses the [default routed-expert guard](#routed-expert-edits-and-replay).
 
 ```bash
 rustymetal wsp apply-edits --model <src-dir|file.gguf> --edits <edits.json|session_state.json|edit.safetensors> \
@@ -284,7 +299,7 @@ A completed report with `"passed": false` still exits successfully.
 - **`rx_wsp_scale_expert_scalar(handle, layer, expert, scale)`:** multiplies one Gemma 4 `router.per_expert_scale[expert]` entry in-place (`scale == 1.0f` is a raw-bit no-op; uniform scaling across all experts is refused), recording pre-op raw `u32` bits in any open snapshot frame for bit-exact LIFO rollback and bumping the model KV-cache epoch (0 forward budget consumed).
 - **Session rules.** One active session per model (`RX_ERR_UNSUPPORTED` on a second session or concurrent LoRA load/detach), with lock order `wsp_sessions -> WspSessionSlot -> ModelSlot::lock`. The forward budget is enforced before dispatch (`rx_wsp_generate_greedy` costs 1 forward and `rx_wsp_locate_moe_expert_columns` costs 2). `rx_wsp_session_free` attempts poison-safe rollback of open snapshots. Edits applied outside a snapshot are retained.
 - **KV-cache handles.** Successful applies, successful rollbacks that pop a snapshot, dirty apply or rollback errors, and session free invalidate older handles. State load also invalidates older handles after a successful nonempty replay or a replay error that leaves the model dirty. Clean validation errors and no-frame rollbacks leave the epoch unchanged. See [C ABI weight-edit sessions](capi.md#weight-edit-sessions-weighteditsession-rx_wsp_).
-- **Python (`crates/capi/python/rustymetal`):** `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json() -> dict`, `seed_protected_direction(layer, target, dir_f64)`, `scale_expert_scalar(layer, expert, scale)`, `save_state(path)`, and `@classmethod WeightEditSession.load_state(model, path, max_forwards=25)`; `WspSession` is an alias for `WeightEditSession`. `rx_wsp_session_new` and `rx_wsp_session_load_state` run `check_wsp_supported` and, when `model.inkling2` is set, `detach_mapped_float_wsp_targets` before constructing or restoring the session, respectively.
+- **Python (`crates/capi/python/rustymetal`):** `with rx.WeightEditSession(model, max_forwards=25) as s:` exposes `forwards_remaining`, `snapshot()`, `locate_*()`, `apply_*()`, `rollback()`, `commit()`, `generate_greedy()`, `edits_json() -> dict`, `seed_protected_direction(layer, target, dir_f64)`, `scale_expert_scalar(layer, expert, scale)`, `save_state(path)`, and `@classmethod WeightEditSession.load_state(model, path, max_forwards=25)`; `WspSession` is an alias for `WeightEditSession`. `rx_wsp_session_new` and `rx_wsp_session_load_state` run `check_wsp_supported` and `detach_mapped_float_wsp_targets` before constructing or restoring the session for every supported model.
 
 ## 6. Covariance-backed edits and probes
 
@@ -373,3 +388,38 @@ for the Woodbury solve and routing guards.
 These commands share the WSP model loader. The `unlearn`, `probe-depth`, and `implant`
 parsers refuse `--ple` and `--offload`. Although `unlearn` parses `--ple-damp`, its damping
 path requires a Qwen4 PLE table and the shared loader currently refuses Qwen4.
+
+## 7. CLI `rustymetal wsp cache-prelude`
+
+```bash
+rustymetal wsp cache-prelude --model DIR --prompts FILE --out FILE \
+  [--slot N] [--batch-size B] [--seq-len S] [--cpu] [--skip-preflight] [--trace-peak-mem]
+```
+
+The command runs layers `0..slot` (exclusive upper bound) in Exact mode and atomically
+writes a `wsp-prelude-v1` safetensors file. It reads weights without memory mapping.
+Darwin `F_NOCACHE` is attempted on the shard handles. If unavailable, the command warns
+once and continues with ordinary positioned reads.
+
+| Option | Default | Behavior |
+|---|---|---|
+| `--model DIR` | required | HF safetensors model directory with `config.json` and `tokenizer.json`. Dense float `llama`, `qwen2`, `qwen3`, and `mistral` support uniform sliding-window attention. Quantized, hybrid, MoE, and per-layer attention configs are refused by the dense path. GLM-5.4 supports pre-loop layers with dense FFNs or float/MXFP8 routed experts and requires `hc_mult == 1`. |
+| `--prompts FILE` | required | UTF-8, one plain-text prompt, JSON string, or JSON object with `prompt`, `text`, or `input` per nonblank line. |
+| `--out FILE` | required | Atomic safetensors destination, distinct from inputs. |
+| `--slot N` | `loop_start` or `loop_region_start` from config, otherwise `26` | Number of physical layers to run, from `1` through `num_hidden_layers`. GLM-5.4 additionally caps it at `loop_start`. |
+| `--batch-size B` | `64` | Maximum number of prompts, at least one. |
+| `--seq-len S` | `128` | Tokens per row, at least one. Encoded prompts are truncated and then right-padded as needed. |
+| `--cpu` | off | Runs the CPU reference path. The command defaults to GPU. |
+| `--skip-preflight` | off | Overrides a memory preflight refusal. Ring slot bounds still apply. |
+| `--trace-peak-mem` | off | Prints a peak-memory summary to stderr on success. |
+
+The GLM Loop executor accepts `model_type` of `glm_loop` or `glm_loop_text` or
+`architectures[0]` of `GlmLoopForConditionalGeneration` or `GlmLoopForCausalLM`.
+If the config identifies GLM Loop only through `architectures[0]` and omits
+`model_type`, the cache header records `model_arch = "llama"`. When that config
+also omits `loop_swa_window` and `sliding_window`, the header records
+`loop_swa_window = 0` while the GLM executor resolves the loop window to `128`.
+
+On success stdout contains JSON with `format`, `out`, `slot`, `shape`, `w0_sha256`,
+`exec_mode`, and `slot_bytes`. See the [prelude contract](FP_CONTRACT_WSP.md#13-streamed-exact-prelude-cache)
+for tensor shapes, provenance, and validation.

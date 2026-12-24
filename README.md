@@ -269,7 +269,7 @@ Every subcommand runs via the single `rustymetal` binary (full flag tables, Rust
 - [Quantize & imatrix reference](docs/CLI_QUANTIZE.md) — flags and Rust API for `rustymetal imatrix` and `rustymetal quantize`
 - [Server reference](docs/SERVE_REFERENCE.md), [multi-model router](docs/SERVE_ROUTER.md) & [KV persistence](docs/SERVE_PERSISTENCE.md) — `rustymetal serve` flags, endpoints, tool calling ([vs llama-server, Goose / Open WebUI](docs/SERVE_TOOLS.md)), `-m ALIAS=PATH` / `--models-config`
 - [Steering & abliteration CLI](docs/CLI_STEER.md) — `rustymetal steer` and `rustymetal abliterate` flag tables and Rust API
-- [Weight-space patching](docs/CLI_WSP.md) — `rustymetal wsp auto-deloop`, `edit`, `apply-edits`, `export` and `verify-quant`, persistent sessions, in-memory overlays, and the C11/Python `WeightEditSession` ABI ([contract](docs/FP_CONTRACT_WSP.md))
+- [Weight-space patching](docs/CLI_WSP.md) — `rustymetal wsp auto-deloop`, `edit`, `apply-edits`, `export`, `verify-quant`, and [`cache-prelude`](docs/CLI_WSP.md#7-cli-rustymetal-wsp-cache-prelude), persistent sessions, in-memory overlays, and the C11/Python `WeightEditSession` ABI ([contract](docs/FP_CONTRACT_WSP.md))
 - [C11 ABI & Python bindings](docs/capi.md) — `librustymetal_capi`, `include/rustymetal.h`, and zero-dependency Python `ctypes` usage
 - [Vision input (`--mmproj`)](docs/VISION.md) — image decoding, projector encoders, how image embeddings enter Qwen4 and Gemma 4, parity numbers
 - [Performance matrix vs llama.cpp](docs/PERFORMANCE_MATRIX.md) — repeatable prefill / decode matrix on the local models (`scripts/bench_matrix.py`), baseline and MLA decode profile
