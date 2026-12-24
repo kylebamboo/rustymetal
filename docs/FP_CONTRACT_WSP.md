@@ -1118,12 +1118,15 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   `ENOSYS`; `--copy-shards` forces streaming copies. It stages all modified and
   untouched shards, auxiliary files, and CLI sidecars (`wsp_patch_report.json` and
   optional `patch_manifest.json`) into the staging directory, calls `sync_all` on
-  every staged file and `fsync` on the staging directory, and publishes the complete
-  generation in a single directory `rename` commit point followed by parent directory
-  `fsync`. An error before the directory rename leaves the output directory
-  unpublished (or untouched if empty) and removes the staging directory. HF patching
-  still processes zero-gain entries. Dirty-only output omits untouched shards and
-  auxiliary files. See the [WSP CLI](CLI_WSP.md#rustymetal-wsp-apply-edits) for flag scope.
+  every staged file and `fsync` directly on the held staging directory descriptor
+  (propagating any stage-sync error fail-closed before `rename`), and publishes
+  the complete generation in a single directory `rename` commit point followed by
+  parent directory `fsync`. An error before the directory rename leaves the output
+  directory unpublished (or untouched if empty) and removes the staging directory;
+  a post-rename parent-directory `fsync` error affects durability confirmation and
+  the return status after the complete output directory is already visible. HF
+  patching still processes zero-gain entries. Dirty-only output omits untouched
+  shards and auxiliary files. See the [WSP CLI](CLI_WSP.md#rustymetal-wsp-apply-edits) for flag scope.
 
 #### Portable adapter export
 
