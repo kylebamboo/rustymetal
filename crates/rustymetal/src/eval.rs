@@ -78,7 +78,7 @@ use plan::{ReadyRegion, RegionRun, RegionSpec};
 pub(crate) use plan::clear_plan_cache;
 pub use plan::{plan_cache_stats, plan_cache_thread_stats};
 pub use t1_thresholds::{
-    T1Thresholds, active_t1_thresholds, reset_active_t1_thresholds, set_active_t1_thresholds,
+    T1Thresholds, T1ThresholdsGuard, active_t1_thresholds, reset_active_t1_thresholds, set_active_t1_thresholds,
     thresholds_for_mode,
 };
 use profile::{profile_flush, profile_on};

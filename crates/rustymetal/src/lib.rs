@@ -101,7 +101,7 @@ pub fn force_no_fast_fusion(off: bool) {
 pub use filemap::{map_weight_files, set_map_weight_files, set_prefetch_weight_files};
 pub use gguf_quant::{GgufFormat, GgufWeight};
 pub use eval::{
-    EvalOptions, T1Thresholds, active_t1_thresholds, eval, eval_with, graph_stats,
+    EvalOptions, T1Thresholds, T1ThresholdsGuard, active_t1_thresholds, eval, eval_with, graph_stats,
     plan_cache_stats, plan_cache_thread_stats, reset_active_t1_thresholds,
     set_active_t1_thresholds, thresholds_for_mode,
 };

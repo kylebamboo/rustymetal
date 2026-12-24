@@ -12,7 +12,7 @@ use crate::{TmpPath, run_code, write_tiny_model};
 use rustymetal::T1Thresholds;
 use rustymetal::gguf::GgmlType;
 use rustymetal::json;
-use rustymetal::preflight::autotune::{ServeProfile, current_tune_profile_key};
+use rustymetal::preflight::autotune::{ServeProfile, TuneProfileKey};
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
 use std::path::Path;
@@ -127,7 +127,7 @@ fn tune_cli_refuses_unsafe_outputs_before_loading_weights() {
 fn tune_profile_and_ledger_reject_dangling_links_and_preserve_valid_entries() {
     let root = TmpPath::dir("rmx_cli_boundaries", "profile-io");
     let entry = TuneProfileEntry {
-        key: current_tune_profile_key("llama"),
+        key: TuneProfileKey { topology_key: "llama".into(), ..Default::default() },
         t1_thresholds: T1Thresholds::DEFAULT,
         serve_knobs: ServeKnobs::default(),
         updated_unix_secs: 1,
@@ -173,7 +173,7 @@ fn tune_profile_and_ledger_reject_dangling_links_and_preserve_valid_entries() {
     );
     assert_eq!(fs::read(&out).unwrap(), before);
     let mut other = entry.clone();
-    other.key.model_arch = "qwen3".into();
+    other.key.topology_key = "qwen3".into();
     write_tune_profile_atomic(&out, &other).unwrap();
     let mut revised = entry;
     revised.serve_knobs.slots = 1;
@@ -204,7 +204,7 @@ fn tune_live_admission_refuses_unwired_levers_and_search_respects_slot_cap() {
     let initial = TuneConfig {
         serve: ServeKnobs {
             slots: 1,
-            spec_k: 1,
+            spec_k: 3,
             ..ServeKnobs::default()
         },
         ..TuneConfig::default()
@@ -223,7 +223,7 @@ fn tune_live_admission_refuses_unwired_levers_and_search_respects_slot_cap() {
             match candidate.lever {
                 "slots" => {
                     evaluator.check_lever_wired("slots").unwrap();
-                    assert_eq!(candidate.config.serve.spec_k, 1);
+                    assert_eq!(candidate.config.serve.spec_k, 3);
                     slots.push(candidate.config.serve.slots);
                 }
                 lever @ ("spec_k" | "pruned_draft_head") => {
@@ -237,8 +237,18 @@ fn tune_live_admission_refuses_unwired_levers_and_search_respects_slot_cap() {
             }
         }
         assert_eq!(slots, expected_slots, "slot cap {cap}");
-        assert_eq!(unwired.iter().filter(|&&lever| lever == "spec_k").count(), 4);
-        assert_eq!(unwired.iter().filter(|&&lever| lever == "pruned_draft_head").count(), 3);
+        assert!(unwired.is_empty());
+    }
+}
+
+#[test]
+fn tune_candidate_space_excludes_gguf_and_tq4_levers_when_unsupported() {
+    let current = TuneConfig::default();
+    for (is_gguf, tq4_supported) in [(false, false), (false, true), (true, false), (true, true)] {
+        let bounds = ModelKnobBounds { is_gguf, tq4_supported, ..Default::default() };
+        let candidates = closed_lever_candidates(&current, bounds);
+        assert_eq!(candidates.iter().any(|c| c.lever == "t1_gguf_act_mm64_min_rows"), is_gguf);
+        assert_eq!(candidates.iter().any(|c| c.lever == "kv_quant" && c.value_label == "tq4"), tq4_supported);
     }
 }
 
@@ -448,4 +458,51 @@ fn share_diagnostics_distinguish_http_boundaries_from_transport_failures() {
             "{message}"
         );
     }
+}
+
+#[test]
+fn generate_with_additive_lora_skips_cached_inline_mtp_depth() {
+    use rustymetal::preflight::autotune::{ModelByteInventory, current_tune_profile_key};
+    use rustymetal::{Device, lora::{LoraAdapter, LoraConfig}, nn::LlamaModel};
+    let root = TmpPath::dir("rmx_cli_boundaries", "generate-tune");
+    let model_path = root.join("model");
+    let adapter_path = root.join("adapter");
+    write_tiny_model(&model_path);
+    let model = LlamaModel::load(&model_path, Device::Cpu).unwrap();
+    LoraAdapter::new(&model, LoraConfig::default()).unwrap().save(&adapter_path).unwrap();
+    let inventory = ModelByteInventory::from_path(&model_path).unwrap();
+    let profile = root.join("cache/rustymetal/tune_profile.json");
+    write_tune_profile_atomic(&profile, &TuneProfileEntry {
+        key: current_tune_profile_key(&inventory, ServeProfile::Auto),
+        t1_thresholds: T1Thresholds { t1_gemm_min_m: 12, ..T1Thresholds::DEFAULT },
+        serve_knobs: ServeKnobs { spec_k: 3, prefill_chunk: 64, ..Default::default() },
+        updated_unix_secs: 1,
+    }).unwrap();
+    for (overrides, notice) in [
+        (&[][..], "generate: applied tune_profile.json (t1=custom; serve_knobs: spec_k skipped (adapter or draft model active), prefill_chunk=64, kv_quant=none)"),
+        (&["--no-mtp", "--prefill-chunk=128", "--kv-quant=none"][..],
+            "generate: applied tune_profile.json (t1=custom; serve_knobs: none)"),
+        (&["--no-tune-profile"][..], "serve: skipping tune_profile.json (--no-tune-profile); using default static T1"),
+    ] {
+        let result = isolated_cli(&root)
+            .args(["generate", "--raw", "--adapter"]).arg(&adapter_path).args(overrides)
+            .arg(&model_path).args(["hi", "1"]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert!(stderr.contains(notice), "{stderr}");
+    }
+}
+
+#[test]
+fn serve_cli_slots_override_models_config_before_validation() {
+    let root = TmpPath::dir("rmx_cli_boundaries", "serve-tune");
+    let models = root.join("models.json");
+    let run = |file_slots, cli_slots: &str| {
+        fs::write(&models, format!(r#"{{"defaults":{{"slots":{file_slots}}},"models":[{{"path":"missing.gguf"}}]}}"#)).unwrap();
+        let result = isolated_cli(&root).args(["serve", "--port", "0", "--models-config"]).arg(&models)
+            .args(["--slots", cli_slots]).output().unwrap();
+        String::from_utf8(result.stderr).unwrap()
+    };
+    assert!(run(1, "0").contains("--slots must be >= 1"));
+    assert!(run(0, "1").contains("missing.gguf"));
 }

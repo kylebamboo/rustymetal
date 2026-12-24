@@ -60,17 +60,21 @@ struct ModelRuntime {
     sched: Arc<SharedScheduler>,
     meta: RuntimeStatic,
     state: EngineState,
+    t1_thresholds: crate::T1Thresholds,
 }
 
 impl ModelRuntime {
-    fn from_bundle(bundle: LoadedBundle, cfg: &super::router::ModelEntryConfig) -> Result<Self> {
+    fn from_bundle(bundle: LoadedBundle) -> Result<Self> {
+        let cfg = &bundle.serve_config;
+        let t1_thresholds = cfg.t1_thresholds;
+        let _thresholds = crate::T1ThresholdsGuard::new(t1_thresholds)?;
         let mut kv_cfg = bundle.kv_config;
-        let prefill_chunk = cfg.serve.prefill_chunk.max(1);
+        let prefill_chunk = cfg.prefill_chunk.max(1);
         kv_cfg.prefill_chunk = kv_cfg.prefill_chunk.or(Some(prefill_chunk));
         let mtp_draft_k = if bundle.draft.is_some() {
             0
         } else {
-            bundle.model.effective_mtp_draft_k(cfg.serve.mtp_draft_k)
+            bundle.model.effective_mtp_draft_k(cfg.mtp_draft_k)
         };
         let (chunk_policy, profile_policy) = CoopChunkPolicy::for_model(
             &bundle.model,
@@ -78,8 +82,8 @@ impl ModelRuntime {
             bundle.sched.ctx_size,
             kv_cfg,
             prefill_chunk,
-            cfg.serve.profile,
-            cfg.serve.coop_prefill_chunk,
+            cfg.profile,
+            cfg.coop_prefill_chunk,
         );
         let stop_ids = default_stop_token_ids(&bundle.tok);
         let default_breakers = dry_breakers_from_tokenizer(&bundle.tok, &default_dry_breakers())?;
@@ -103,10 +107,10 @@ impl ModelRuntime {
             is_recurrent_model,
             rewind_ring,
             mtp_draft_k,
-            mtp_draft_p_min: cfg.serve.mtp_draft_p_min,
-            mtp_min_accept: cfg.serve.mtp_min_accept,
+            mtp_draft_p_min: cfg.mtp_draft_p_min,
+            mtp_min_accept: cfg.mtp_min_accept,
             pruned_draft_head: bundle.pruned_draft_head,
-            spec_cfg: cfg.serve.spec,
+            spec_cfg: cfg.spec,
         };
         let state = {
             let ctx = build_ctx(&bundle.model, bundle.draft.as_ref(), &bundle.tok, &bundle.sched, &meta);
@@ -119,6 +123,7 @@ impl ModelRuntime {
             sched: bundle.sched,
             meta,
             state,
+            t1_thresholds,
         })
     }
 }
@@ -212,15 +217,16 @@ fn panic_payload_msg(payload: Box<dyn std::any::Any + Send>) -> String {
 fn isolate_step(router: &Router, slot: &mut CoordSlot, f: impl FnOnce(&mut ModelRuntime)) -> bool {
     let alias = slot.handle.alias().to_string();
     let res = catch_unwind(AssertUnwindSafe(|| {
+        let Some(rt) = slot.runtime.as_mut() else { return Ok(()); };
+        let _thresholds = crate::T1ThresholdsGuard::new(rt.t1_thresholds)?;
         router.run_step_hook(&alias);
-        if let Some(rt) = slot.runtime.as_mut() {
-            f(rt);
-        }
+        f(rt);
+        Ok::<(), crate::Error>(())
     }));
+    let res = res.map_err(panic_payload_msg).and_then(|step| step.map_err(|error| error.to_string()));
     match res {
         Ok(()) => true,
-        Err(payload) => {
-            let reason = panic_payload_msg(payload);
+        Err(reason) => {
             eprintln!("rustymetal router: isolating failure in model {alias:?}: {reason}");
             let msg = format!("model {alias:?} became unhealthy: {reason}");
             if let Some(mut rt) = slot.runtime.take() {
@@ -501,7 +507,7 @@ fn attach_bundle(slot: &mut CoordSlot, bundle: LoadedBundle, ticket: Option<u64>
         sched: Arc::clone(&bundle.sched),
         tok: Arc::clone(&bundle.tok),
     };
-    let rt = ModelRuntime::from_bundle(bundle, &slot.handle.cfg)?;
+    let rt = ModelRuntime::from_bundle(bundle)?;
     let attached = match ticket {
         Some(t) => slot.handle.try_set_ready(t, lh, mem),
         None => {

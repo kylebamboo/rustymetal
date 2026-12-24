@@ -11,10 +11,10 @@ use cli::{HELP, default_alias, has_modules_to_save};
 use encoder::{EncoderFlags, LoadingResponder, run_encoder_serve};
 use rustymetal::nn::LlamaModel;
 use rustymetal::preflight::autotune::parse_byte_size;
+use rustymetal::serve::config::{ExplicitServeOverrides, load_router_config_file_with};
 use rustymetal::serve::profile::{ExplicitServeFlags, apply_serve_tune_profile_for_model};
 use rustymetal::serve::{
-    LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile, load_router_config_file,
-    serve_router_blocking, serve_with_listener_spec,
+    LoraSpec, ModelEntryConfig, RouterConfig, ServeConfig, ServeProfile, serve_router_blocking, serve_with_listener_spec,
 };
 use rustymetal::tokenizer::Tokenizer;
 use rustymetal::{AttnImpl, Device, Error, MatmulImpl, Result};
@@ -70,7 +70,11 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     let mut args = raw_args.into_iter().peekable();
     while let Some(a) = args.next() {
         if !only_pos && a.starts_with('-') && a != "--" {
-            seen_flags.push(a.split_once('=').map_or(a.as_str(), |(n, _)| n).to_string());
+            let name = a.split_once('=').map_or(a.as_str(), |(n, _)| n);
+            seen_flags.push(name.to_string());
+            if let Some(flag) = cli::serve_override_flag(name) {
+                cfg.explicit_tune_overrides.insert(flag);
+            }
         }
         if !only_pos && (a == "-h" || a == "--help") {
             println!("{HELP}");
@@ -345,8 +349,16 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         if model_opt.is_some() {
             return Err(Error::InvalidArgument("with --models-config, list the models in the file's \"models\" array".into()));
         }
-        rustymetal::serve::check_models_config_cli_flags(seen_flags.iter().map(String::as_str))?;
-        let mut loaded = match load_router_config_file(Path::new(&cfg_path)) {
+        rustymetal::serve::check_models_config_cli_flags(seen_flags.iter().map(String::as_str).filter(|name| {
+            match cli::serve_override_flag(name) {
+                Some(ExplicitServeOverrides::SLOTS) => explicit.slots_auto,
+                Some(_) => false,
+                None => true,
+            }
+        }))?;
+        let mut loaded = match load_router_config_file_with(Path::new(&cfg_path), |entry| {
+            cli::apply_model_cli_overrides(entry, &cfg, explicit, attn);
+        }) {
             Ok(loaded) => loaded,
             Err(Error::InvalidArgument(msg)) => {
                 eprintln!("{msg}");
@@ -574,6 +586,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
         let prelim_attn = attn.unwrap_or(AttnImpl::Exact);
         if cfg.kv_config.quant.is_none()
             && cfg.kv_config.store_dtype.is_none()
+            && !cfg.explicit_tune_overrides.contains(ExplicitServeOverrides::KV_QUANT)
             && !(prelim_attn == AttnImpl::Flash && cfg.kv_config.window.is_some())
         {
             let probe = rustymetal::kvcache::KvCacheConfig {
@@ -592,6 +605,7 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
     if let Some(msg) = apply_serve_tune_profile_for_model(prof_path.as_deref(), path, &model, &mut cfg, explicit, model.exec_mode, cpu) {
         eprintln!("{msg}");
     }
+    let _thresholds = rustymetal::T1ThresholdsGuard::new(cfg.t1_thresholds)?;
     cfg.kv_config.prefill_chunk = Some(cfg.prefill_chunk);
     cfg.kv_config = rustymetal::kvcache::resolve_kv_config_with_notice(&model, cfg.kv_config);
 

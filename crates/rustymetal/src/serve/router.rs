@@ -159,6 +159,7 @@ pub(super) struct LoadedBundle {
     pub(super) tok: Arc<Tokenizer>,
     pub(super) sched: Arc<SharedScheduler>,
     pub(super) kv_config: crate::kvcache::KvCacheConfig,
+    pub(super) serve_config: super::ServeConfig,
     pub(super) memory_bytes: u64,
     pub(super) norm_fixes: Vec<(usize, crate::Array)>,
     pub(super) pruned_draft_head: Option<Arc<crate::mtp::PrunedDraftHead>>,

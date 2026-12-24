@@ -6,6 +6,9 @@
 //! always execute the fixed `0-ULP` `GPU == CPU` schedules.
 
 use crate::{Error, ExecMode, Result};
+use std::cell::Cell;
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Tested inclusive bounds for [`T1Thresholds::t1_gemm_min_m`] (never `<= 4` so `M = 1..=4`
@@ -115,10 +118,41 @@ fn check_usize(field: &str, val: usize, (lo, hi): (usize, usize)) -> Result<()> 
 /// tuple). Only read on `ExecMode::Fast` GPU dispatch paths.
 static ACTIVE_T1_THRESHOLDS: AtomicU64 = AtomicU64::new(T1Thresholds::DEFAULT.pack());
 
+thread_local! {
+    static SCOPED_T1_THRESHOLDS: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Temporarily bind validated dispatch thresholds to the calling thread.
+/// Drop nested guards in reverse order to restore the enclosing scope.
+#[must_use]
+pub struct T1ThresholdsGuard {
+    previous: Option<u64>,
+    thread_bound: PhantomData<Rc<()>>,
+}
+
+impl T1ThresholdsGuard {
+    pub fn new(thresholds: T1Thresholds) -> Result<Self> {
+        thresholds.validate()?;
+        Ok(Self {
+            previous: SCOPED_T1_THRESHOLDS.with(|active| active.replace(Some(thresholds.pack()))),
+            thread_bound: PhantomData,
+        })
+    }
+}
+
+impl Drop for T1ThresholdsGuard {
+    fn drop(&mut self) {
+        SCOPED_T1_THRESHOLDS.with(|active| active.set(self.previous));
+    }
+}
+
 /// Read the active [`T1Thresholds`] for `ExecMode::Fast` GPU dispatch.
 #[inline]
 pub fn active_t1_thresholds() -> T1Thresholds {
-    T1Thresholds::unpack(ACTIVE_T1_THRESHOLDS.load(Ordering::Acquire))
+    T1Thresholds::unpack(
+        SCOPED_T1_THRESHOLDS.with(Cell::get)
+            .unwrap_or_else(|| ACTIVE_T1_THRESHOLDS.load(Ordering::Acquire)),
+    )
 }
 
 /// Validate and install `thresholds` as the active Tier T1 thresholds.

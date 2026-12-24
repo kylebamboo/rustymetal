@@ -7,7 +7,7 @@
 //! and memory gates (`<= 0.025`-nat first greedy divergence in T0 `f64`, zero shingle loops,
 //! 3-depth passkey, 1s wired/`phys_footprint`/Metal allocation watchdog).
 //!
-//! Atomically persists `$XDG_CACHE_HOME/rustymetal/tune_profile.json` (`schema_version: 1`,
+//! Atomically persists `$XDG_CACHE_HOME/rustymetal/tune_profile.json` (`schema_version: 2`,
 //! keyed by `(chip_name, macos_build, rustymetal_git_sha, model_arch)`) and appends every
 //! candidate evaluation to `ledger.jsonl`.
 //!
@@ -15,6 +15,10 @@
 //! `--no-tune-profile` ignores existing `tune_profile.json`, seeds from `T1Thresholds::DEFAULT`,
 //! and proceeds with tuning.
 
+mod candidates;
+pub use candidates::{LeverCandidate, ModelKnobBounds, closed_lever_candidates};
+#[cfg(test)]
+use candidates::*;
 pub mod gates;
 pub mod profile_io;
 pub mod runner;
@@ -31,11 +35,11 @@ use profile_io::{
     validate_output_paths, write_tune_profile_atomic,
 };
 use runner::{
-    LiveModelEvaluator, compute_roofline_seed, is_gguf_model_path, probe_host_facts,
+    LiveModelEvaluator, compute_roofline_seed, probe_host_facts,
     serve_knobs_from_roofline,
 };
 use rustymetal::preflight::autotune::{
-    PREFILL_CHUNK_BUCKETS, ServeProfile, TuneProfileKey, current_tune_profile_key,
+    ServeProfile, TuneProfileKey, current_tune_profile_key,
     default_tune_profile_path,
 };
 use rustymetal::{T1Thresholds, reset_active_t1_thresholds};
@@ -45,22 +49,6 @@ use stats::{
 };
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Closed candidate sets for Tier T1 dispatch thresholds (strictly inside `eval/t1_thresholds.rs`
-/// tested bounds; `slc_strip_budget_mib` stays locked at `0`).
-pub const T1_GEMM_MIN_M_CANDIDATES: [u32; 4] = [5, 8, 12, 16];
-pub const T1_GEMM_MM64_MIN_M_CANDIDATES: [u32; 4] = [24, 32, 48, 64];
-pub const T1_GGUF_ACT_MM64_MIN_ROWS_CANDIDATES: [usize; 4] = [24, 32, 48, 64];
-pub const FLASH_DECODE_SPLITK_TARGET_TGS_CANDIDATES: [usize; 3] = [128, 256, 512];
-
-/// Closed candidate sets for opt-in `serve` knobs.
-pub const SPEC_K_CANDIDATES: [usize; 5] = [0, 1, 2, 3, 4];
-pub const KV_QUANT_CANDIDATES: [&str; 2] = ["none", "tq4"];
-pub const SLOTS_CANDIDATES: [usize; 3] = [1, 2, 4];
-pub const PREFILL_CHUNK_CANDIDATES: [usize; 5] = PREFILL_CHUNK_BUCKETS;
-#[cfg(test)]
-pub const PROFILE_CANDIDATES: [&str; 6] = ServeProfile::ALL_NAMES;
-pub const PRUNED_DRAFT_HEAD_CANDIDATES: [&str; 4] = ["off", "256", "512", "auto"];
 
 const USAGE: &str = "usage: tune --model <PATH|NAME> [OPTIONS]";
 pub const TUNE_EXACT_REFUSAL: &str = "tune: cannot tune under --exact, --t2, or --cpu (Tier T2 schedule is fixed)";
@@ -96,146 +84,6 @@ options:
 pub struct TuneConfig {
     pub t1: T1Thresholds,
     pub serve: ServeKnobs,
-}
-
-/// Capabilities/bounds constraining which serve knobs are legal for a specific model.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ModelKnobBounds {
-    pub has_mtp: bool,
-    pub has_rmvf_table: bool,
-    pub is_mla: bool,
-    pub is_gguf: bool,
-    pub max_slots: usize,
-}
-
-impl Default for ModelKnobBounds {
-    fn default() -> Self {
-        Self { has_mtp: false, has_rmvf_table: false, is_mla: false, is_gguf: false, max_slots: 4 }
-    }
-}
-
-/// One single-lever candidate step in the closed search space.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LeverCandidate {
-    pub lever: &'static str,
-    pub value_label: String,
-    pub config: TuneConfig,
-}
-
-/// Generate all legal one-lever-at-a-time candidate moves from `current` inside the closed set.
-pub fn closed_lever_candidates(
-    current: &TuneConfig,
-    bounds: ModelKnobBounds,
-) -> Vec<LeverCandidate> {
-    let mut out = Vec::new();
-    // On GGUF models, rows M > 7 always take fused T1 GEMM (`T1_GGUF_QMV_MAX_M = 7`), so
-    // `t1_gemm_min_m` values >= 8 are dispatch-equivalent; omit 12 and 16 to avoid noise promotion.
-    let gemm_min_m_cands: &[u32] = if bounds.is_gguf { &[5, 8] } else { &T1_GEMM_MIN_M_CANDIDATES };
-    for &v in gemm_min_m_cands {
-        if v != current.t1.t1_gemm_min_m {
-            let mut next = current.clone();
-            next.t1.t1_gemm_min_m = v;
-            out.push(LeverCandidate {
-                lever: "t1_gemm_min_m",
-                value_label: v.to_string(),
-                config: next,
-            });
-        }
-    }
-    for &v in &T1_GEMM_MM64_MIN_M_CANDIDATES {
-        if v != current.t1.t1_gemm_mm64_min_m {
-            let mut next = current.clone();
-            next.t1.t1_gemm_mm64_min_m = v;
-            out.push(LeverCandidate {
-                lever: "t1_gemm_mm64_min_m",
-                value_label: v.to_string(),
-                config: next,
-            });
-        }
-    }
-    for &v in &T1_GGUF_ACT_MM64_MIN_ROWS_CANDIDATES {
-        if v != current.t1.t1_gguf_act_mm64_min_rows {
-            let mut next = current.clone();
-            next.t1.t1_gguf_act_mm64_min_rows = v;
-            out.push(LeverCandidate {
-                lever: "t1_gguf_act_mm64_min_rows",
-                value_label: v.to_string(),
-                config: next,
-            });
-        }
-    }
-    for &v in &FLASH_DECODE_SPLITK_TARGET_TGS_CANDIDATES {
-        if v != current.t1.flash_decode_splitk_target_tgs {
-            let mut next = current.clone();
-            next.t1.flash_decode_splitk_target_tgs = v;
-            out.push(LeverCandidate {
-                lever: "flash_decode_splitk_target_tgs",
-                value_label: v.to_string(),
-                config: next,
-            });
-        }
-    }
-    if bounds.has_mtp {
-        for &v in &SPEC_K_CANDIDATES {
-            if v != current.serve.spec_k && !(v > 0 && current.serve.kv_quant == "tq4") {
-                let mut next = current.clone();
-                next.serve.spec_k = v;
-                out.push(LeverCandidate {
-                    lever: "spec_k",
-                    value_label: v.to_string(),
-                    config: next,
-                });
-            }
-        }
-    }
-    for &v in &KV_QUANT_CANDIDATES {
-        let tq4_forbidden = v == "tq4" && (bounds.is_mla || bounds.has_mtp || current.serve.spec_k > 0);
-        if v != current.serve.kv_quant && !tq4_forbidden {
-            let mut next = current.clone();
-            next.serve.kv_quant = v.into();
-            out.push(LeverCandidate {
-                lever: "kv_quant",
-                value_label: v.into(),
-                config: next,
-            });
-        }
-    }
-    for &v in &SLOTS_CANDIDATES {
-        if v != current.serve.slots && v <= bounds.max_slots.max(1) {
-            let mut next = current.clone();
-            next.serve.slots = v;
-            out.push(LeverCandidate {
-                lever: "slots",
-                value_label: v.to_string(),
-                config: next,
-            });
-        }
-    }
-    for &v in &PREFILL_CHUNK_CANDIDATES {
-        if v != current.serve.prefill_chunk {
-            let mut next = current.clone();
-            next.serve.prefill_chunk = v;
-            out.push(LeverCandidate {
-                lever: "prefill_chunk",
-                value_label: v.to_string(),
-                config: next,
-            });
-        }
-    }
-    if bounds.has_mtp && bounds.has_rmvf_table && current.serve.spec_k > 0 {
-        for &v in &PRUNED_DRAFT_HEAD_CANDIDATES {
-            if v != current.serve.pruned_draft_head {
-                let mut next = current.clone();
-                next.serve.pruned_draft_head = v.into();
-                out.push(LeverCandidate {
-                    lever: "pruned_draft_head",
-                    value_label: v.into(),
-                    config: next,
-                });
-            }
-        }
-    }
-    out
 }
 
 /// Trait abstracting staged live GPU evaluation (`A-B-A` -> held-out -> quality/watchdog gates)
@@ -646,15 +494,17 @@ pub fn run_cli(args: Vec<String>) {
             eprintln!("{e}");
             std::process::exit(1);
         });
-    let key = current_tune_profile_key(seed.inventory.model_arch.clone());
+    let key = current_tune_profile_key(&seed.inventory, cfg.profile);
     let mut init_serve = serve_knobs_from_roofline(seed.solved.as_ref(), seed.has_rmvf_table);
+    init_serve.spec_k = seed.solved.as_ref().map_or(seed.inventory.arch_caps.default_mtp_k, |s| s.spec_k);
     init_serve.profile = cfg.profile.as_str().into();
     let initial = TuneConfig { t1: T1Thresholds::DEFAULT, serve: init_serve };
     let mut bounds = ModelKnobBounds {
         has_mtp: seed.inventory.has_mtp,
         has_rmvf_table: seed.has_rmvf_table,
-        is_mla: seed.inventory.is_mla,
-        is_gguf: is_gguf_model_path(&model_path),
+        tq4_supported: seed.inventory.arch_caps.kv_quant_cap.supports_tq4(),
+        mtp_eval_wired: false,
+        is_gguf: seed.inventory.arch_caps.is_gguf,
         max_slots: seed.solved.as_ref().map_or(2, |s| s.slots.clamp(1, 4)),
     };
     let out_path = cfg
@@ -671,7 +521,7 @@ pub fn run_cli(args: Vec<String>) {
         let cand_count = closed_lever_candidates(&initial, bounds).len();
         println!(
             "tune (dry-run): arch={} chip={} os={} sha={} candidates={} out={}",
-            key.model_arch,
+            seed.inventory.model_arch,
             key.chip_name,
             key.macos_build,
             &key.rustymetal_git_sha[..key.rustymetal_git_sha.len().min(12)],

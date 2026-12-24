@@ -174,3 +174,55 @@ mod tests {
         );
     }
 }
+
+
+/// Per-model flags that can override both a models file and a cached tune entry.
+pub fn serve_override_flag(name: &str) -> Option<rustymetal::serve::config::ExplicitServeOverrides> {
+    use rustymetal::serve::config::ExplicitServeOverrides as Explicit;
+    Some(match name {
+        "-np" | "--slots" | "--parallel" => Explicit::SLOTS,
+        "--prefill-chunk" => Explicit::PREFILL_CHUNK,
+        "--kv-quant" | "--kv-dtype" => Explicit::KV_QUANT,
+        "--mtp" | "--no-mtp" => Explicit::SPEC_K,
+        "--pruned-draft-head" => Explicit::PRUNED_DRAFT_HEAD,
+        "--attn" => Explicit::ATTN,
+        "--profile" => Explicit::PROFILE,
+        _ => return None,
+    })
+}
+
+/// Copy parsed per-model CLI values onto a models-config entry before validation.
+pub fn apply_model_cli_overrides(
+    entry: &mut rustymetal::serve::ModelEntryConfig,
+    cli: &rustymetal::serve::ServeConfig,
+    flags: rustymetal::serve::profile::ExplicitServeFlags,
+    attn: Option<rustymetal::AttnImpl>,
+) {
+    use rustymetal::serve::config::ExplicitServeOverrides as Explicit;
+    let mask = cli.explicit_tune_overrides;
+    if mask.contains(Explicit::SLOTS) {
+        entry.serve.slots = cli.slots;
+    }
+    if mask.contains(Explicit::PREFILL_CHUNK) {
+        entry.serve.prefill_chunk = cli.prefill_chunk;
+    }
+    if flags.kv_quant {
+        entry.serve.kv_config.quant = cli.kv_config.quant;
+    }
+    if flags.kv_dtype {
+        entry.serve.kv_config.store_dtype = cli.kv_config.store_dtype;
+    }
+    if mask.contains(Explicit::SPEC_K) {
+        entry.serve.mtp_draft_k = cli.mtp_draft_k;
+    }
+    if mask.contains(Explicit::PRUNED_DRAFT_HEAD) {
+        entry.serve.pruned_draft_head = cli.pruned_draft_head;
+    }
+    if mask.contains(Explicit::ATTN) {
+        entry.attn_impl = attn.unwrap_or(rustymetal::AttnImpl::Exact);
+    }
+    if mask.contains(Explicit::PROFILE) {
+        entry.serve.profile = cli.profile;
+    }
+    entry.serve.explicit_tune_overrides.insert(mask);
+}

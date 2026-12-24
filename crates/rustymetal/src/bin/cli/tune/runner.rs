@@ -127,9 +127,9 @@ pub fn compute_roofline_seed(
     let req = KnobSolveRequest {
         target_slots: 2,
         target_ctx: ctx_len.max(64),
-        spec_k: usize::from(inventory.has_mtp),
+        spec_k: inventory.arch_caps.default_mtp_k,
         uses_mtp_or_draft: inventory.has_mtp,
-        tq4_supported: !inventory.is_mla,
+        tq4_supported: inventory.arch_caps.kv_quant_cap.supports_tq4(),
         ..KnobSolveRequest::default()
     };
     let solved = solve_knobs(&inventory, facts, &req).ok();

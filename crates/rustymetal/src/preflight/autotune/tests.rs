@@ -414,16 +414,18 @@ fn tune_profile_loader_stale_fallback_and_escape_hatches() {
         chip_name: "Apple M3 Ultra".into(),
         macos_build: "24D70".into(),
         rustymetal_git_sha: "c2f6b1dd105d".into(),
-        model_arch: "qwen3".into(),
+        topology_key: "qwen3".into(),
+        ..Default::default()
     };
     let good_json = r#"{
-        "schema_version": 1,
+        "schema_version": 2,
         "entries": [
             {
                 "chip_name": "Apple M3 Ultra",
                 "macos_build": "24D70",
                 "rustymetal_git_sha": "c2f6b1dd105d",
-                "model_arch": "qwen3",
+                "topology_key": "qwen3",
+                "draft_key": "", "serve_profile": "", "gpu_cores": 0, "wired_ram_bucket_gib": 0,
                 "t1_thresholds": {
                     "t1_gemm_min_m": 12,
                     "t1_gemm_mm64_min_m": 48,
@@ -684,7 +686,8 @@ fn headers_reject_bad_split_overflow_missing_config_fifo_and_classify_mlx_ple_en
             chip_name: "Apple M3 Ultra".into(),
             macos_build: "24D70".into(),
             rustymetal_git_sha: "c2f6b1dd".into(),
-            model_arch: "llama".into(),
+            topology_key: "llama".into(),
+            ..Default::default()
         };
         assert_eq!(
             resolve_tune_profile(Some(&fifo_prof), &key, ExecMode::Fast, false, false),
@@ -726,10 +729,11 @@ fn tune_profile_serve_knobs_parse_legacy_and_fail_closed() {
     // 2. Valid serve_knobs with legacy profile alias loads cleanly; absent/null serve_knobs -> Ok(None).
     let key = TuneProfileKey {
         chip_name: "Apple M3 Ultra".into(), macos_build: "24D70".into(),
-        rustymetal_git_sha: "c2f6b1dd105d".into(), model_arch: "qwen3".into(),
+        rustymetal_git_sha: "c2f6b1dd105d".into(), topology_key: "qwen3".into(),
+        ..Default::default()
     };
     let make_doc = |knobs_field: &str| format!(
-        r#"{{"schema_version":1,"entries":[{{"chip_name":"Apple M3 Ultra","macos_build":"24D70","rustymetal_git_sha":"c2f6b1dd105d","model_arch":"qwen3","t1_thresholds":{{"t1_gemm_min_m":12,"slc_strip_budget_mib":0}}{knobs_field}}}]}}"#
+        r#"{{"schema_version":2,"entries":[{{"chip_name":"Apple M3 Ultra","macos_build":"24D70","rustymetal_git_sha":"c2f6b1dd105d","topology_key":"qwen3","draft_key":"","serve_profile":"","gpu_cores":0,"wired_ram_bucket_gib":0,"t1_thresholds":{{"t1_gemm_min_m":12,"slc_strip_budget_mib":0}}{knobs_field}}}]}}"#
     );
     let p_full = TmpPath::new("tune_knobs", "full.json");
     fs::write(&p_full, make_doc(r#","serve_knobs":{"spec_k":2,"kv_quant":"tq4","slots":4,"prefill_chunk":512,"profile":"latency","pruned_draft_head":"auto"}"#)).unwrap();
