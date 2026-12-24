@@ -86,6 +86,10 @@ struct GlmFixtureOpts {
     e1_q_override: Option<u8>,
     e1_bad_shape: bool,
     e1_bad_dtype: bool,
+    n_routed_experts_override: Option<usize>,
+    router_rows_override: Option<usize>,
+    float_experts: bool,
+    omit_e1_gate: bool,
 }
 
 impl Default for GlmFixtureOpts {
@@ -100,6 +104,10 @@ impl Default for GlmFixtureOpts {
             e1_q_override: None,
             e1_bad_shape: false,
             e1_bad_dtype: false,
+            n_routed_experts_override: None,
+            router_rows_override: None,
+            float_experts: false,
+            omit_e1_gate: false,
         }
     }
 }
@@ -108,6 +116,8 @@ fn write_custom_glm_loop_dir(dir: &Path, o: &GlmFixtureOpts) {
     let (vocab, h, inter, moe_inter, n_layers, heads) = (16usize, 32, 32, 32, 3, 2);
     let (q_lora, kv_lora, d_nope, d_r, d_v) = (16usize, 16, 8, 8, 8);
     let (idx_hd, idx_rope, n_exp, top_k) = (16usize, 8, 2, 1);
+    let cfg_n_exp = o.n_routed_experts_override.unwrap_or(n_exp);
+    let router_rows = o.router_rows_override.unwrap_or(n_exp);
     let cfg = format!(
         r#"{{
   "model_type": "glm_loop",
@@ -123,7 +133,7 @@ fn write_custom_glm_loop_dir(dir: &Path, o: &GlmFixtureOpts) {
   "qk_rope_head_dim": {d_r},
   "v_head_dim": {d_v},
   "first_k_dense_replace": 1,
-  "n_routed_experts": {n_exp},
+  "n_routed_experts": {cfg_n_exp},
   "num_experts_per_tok": {top_k},
   "n_shared_experts": 1,
   "n_group": 1,
@@ -196,8 +206,9 @@ fn write_custom_glm_loop_dir(dir: &Path, o: &GlmFixtureOpts) {
             push(st, &mut wmap, sh, format!("{p}.mlp.up_proj.weight"), "BF16", vec![inter, h], bf16_bytes(61, inter * h, 0.03));
             push(st, &mut wmap, sh, format!("{p}.mlp.down_proj.weight"), "BF16", vec![h, inter], bf16_bytes(62, h * inter, 0.03));
         } else {
-            push(st, &mut wmap, sh, format!("{p}.mlp.gate.weight"), "BF16", vec![n_exp, h], bf16_bytes(70 + l, n_exp * h, 0.04));
-            push(st, &mut wmap, sh, format!("{p}.mlp.gate.e_score_correction_bias"), "F32", vec![n_exp], f32_bytes(&[0.1, -0.1]));
+            push(st, &mut wmap, sh, format!("{p}.mlp.gate.weight"), "BF16", vec![router_rows, h], bf16_bytes(70 + l, router_rows * h, 0.04));
+            let bias_vals: Vec<f32> = (0..router_rows).map(|r| if r % 2 == 0 { 0.1 } else { -0.1 }).collect();
+            push(st, &mut wmap, sh, format!("{p}.mlp.gate.e_score_correction_bias"), "F32", vec![router_rows], f32_bytes(&bias_vals));
             push(st, &mut wmap, sh, format!("{p}.mlp.shared_experts.gate_proj.weight"), "BF16", vec![moe_inter, h], bf16_bytes(71 + l, moe_inter * h, 0.03));
             push(st, &mut wmap, sh, format!("{p}.mlp.shared_experts.up_proj.weight"), "BF16", vec![moe_inter, h], bf16_bytes(72 + l, moe_inter * h, 0.03));
             push(st, &mut wmap, sh, format!("{p}.mlp.shared_experts.down_proj.weight"), "BF16", vec![h, moe_inter], bf16_bytes(73 + l, h * moe_inter, 0.03));
@@ -207,6 +218,13 @@ fn write_custom_glm_loop_dir(dir: &Path, o: &GlmFixtureOpts) {
                     ("up_proj", moe_inter, h, 90 + l * 4 + e),
                     ("down_proj", h, moe_inter, 100 + l * 4 + e),
                 ] {
+                    if l == 1 && e == 1 && proj == "gate_proj" && o.omit_e1_gate {
+                        continue;
+                    }
+                    if o.float_experts {
+                        push(st, &mut wmap, sh, format!("{p}.mlp.experts.{e}.{proj}.weight"), "BF16", vec![rows, cols], bf16_bytes(seed, rows * cols, 0.03));
+                        continue;
+                    }
                     if l == 1 && e == 1 && proj == "gate_proj" && o.e1_bad_dtype {
                         push(st, &mut wmap, sh, format!("{p}.mlp.experts.{e}.{proj}.weight"), "BF16", vec![rows, cols], bf16_bytes(seed, rows * cols, 0.03));
                         push(st, &mut wmap, sh, format!("{p}.mlp.experts.{e}.{proj}.weight_scale_inv"), "F8_E8M0", vec![rows, cols / 32], vec![123u8; rows * (cols / 32)]);
@@ -454,6 +472,37 @@ fn dense_prelude_uniform_swa_matches_llama_model_exact_0ulp_and_refuses_unsuppor
         "excluded pos-0 spike must separate SWA W=2 from full-causal attention"
     );
 
+    // Non-identity attn_temp_scale (floor_scale=2 < seq_len=5): run_model_prelude_exact matches
+    // ordinary LlamaModel::hidden_states_batch 0-ULP on GPU and CPU and diverges from scale=None.
+    let mut loaded_temp_gpu = loaded_swa;
+    loaded_temp_gpu.config.attn_temp_scale = Some((0.5, 2));
+    let mut loaded_temp_cpu = LlamaModel::load(&swa_dir, Device::Cpu).unwrap();
+    loaded_temp_cpu.config.attn_temp_scale = Some((0.5, 2));
+    let (pre_temp_gpu, _) = run_model_prelude_exact(&loaded_temp_gpu, &tok_vec, 2, 2).unwrap();
+    let (pre_temp_cpu, _) = run_model_prelude_exact(&loaded_temp_cpu, &tok_vec, 2, 2).unwrap();
+    let ord_temp_gpu = loaded_temp_gpu.hidden_states_batch(&tok_vec, 2).unwrap().try_astype(Dtype::BF16).unwrap();
+    let ord_temp_cpu = loaded_temp_cpu.hidden_states_batch(&tok_vec, 2).unwrap().try_astype(Dtype::BF16).unwrap();
+    assert_eq!(
+        pre_temp_gpu.to_bits().unwrap(),
+        ord_temp_gpu.to_bits().unwrap(),
+        "non-identity attn_temp_scale GPU prelude must match ordinary LlamaModel 0-ULP"
+    );
+    assert_eq!(
+        pre_temp_cpu.to_bits().unwrap(),
+        ord_temp_cpu.to_bits().unwrap(),
+        "non-identity attn_temp_scale CPU prelude must match ordinary LlamaModel 0-ULP"
+    );
+    assert_eq!(
+        pre_temp_gpu.to_bits().unwrap(),
+        pre_temp_cpu.to_bits().unwrap(),
+        "non-identity attn_temp_scale prelude GPU == CPU 0-ULP"
+    );
+    assert_ne!(
+        pre_temp_gpu.to_bits().unwrap(),
+        swa_gpu.x0.to_bits().unwrap(),
+        "non-identity attn_temp_scale must alter hidden states relative to scale=None"
+    );
+
     // 2. Unsupported dense architecture (`gemma2`) refused with Error::Unsupported.
     let bad_arch = tmp_path::TmpPath::dir("wsp-dense-bad-arch", "gemma2");
     write_synthetic_dense_dir(&bad_arch);
@@ -466,4 +515,69 @@ fn dense_prelude_uniform_swa_matches_llama_model_exact_0ulp_and_refuses_unsuppor
         slot: Some(2), batch_size: 1, seq_len: 4, device: Device::Cpu, skip_preflight: false,
     }).unwrap_err();
     assert!(matches!(err, Error::Unsupported(ref m) if m.contains("unsupported dense architecture \"gemma2\"")));
+}
+
+#[test]
+fn glm_loop_malformed_expert_count_refused_before_allocation() {
+    let _guard = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    alloc::clear_cache();
+
+    // Huge n_routed_experts (1 << 53 with 32x32 fits usize total_elems), router-vs-catalog
+    // mismatch (both MXFP8 and float BF16 stacks), and missing expert slot must all fail closed
+    // with Error::Format before allocating expert buffers (zero capacity panic).
+    let cases = [
+        (
+            "huge-mxfp8",
+            GlmFixtureOpts { n_routed_experts_override: Some(1usize << 53), ..GlmFixtureOpts::default() },
+            "mismatches n_routed_experts=",
+        ),
+        (
+            "catalog-short-mxfp8",
+            GlmFixtureOpts {
+                n_routed_experts_override: Some(4),
+                router_rows_override: Some(4),
+                ..GlmFixtureOpts::default()
+            },
+            "checkpoint tensors < n_routed_experts=4",
+        ),
+        (
+            "huge-float",
+            GlmFixtureOpts {
+                n_routed_experts_override: Some(1usize << 53),
+                float_experts: true,
+                ..GlmFixtureOpts::default()
+            },
+            "mismatches n_routed_experts=",
+        ),
+        (
+            "catalog-short-float",
+            GlmFixtureOpts {
+                n_routed_experts_override: Some(4),
+                router_rows_override: Some(4),
+                float_experts: true,
+                ..GlmFixtureOpts::default()
+            },
+            "checkpoint tensors < n_routed_experts=4",
+        ),
+        (
+            "missing-e1-slot",
+            GlmFixtureOpts { omit_e1_gate: true, ..GlmFixtureOpts::default() },
+            "checkpoint tensors < n_routed_experts=2",
+        ),
+    ];
+
+    for (tag, opts, expect_substr) in cases {
+        let d = tmp_path::TmpPath::dir("wsp-glm-bad-exp-count", tag);
+        write_custom_glm_loop_dir(&d, &opts);
+        let pr = d.join("cal.jsonl");
+        std::fs::write(&pr, "{\"prompt\":\"abcd\"}\n").unwrap();
+        let err = run_streaming_prelude_dir(&CachePreludeOpts {
+            model_dir: d.to_path_buf(), prompts_path: pr, out_path: d.join("x0.safetensors"),
+            slot: Some(2), batch_size: 1, seq_len: 4, device: Device::Cpu, skip_preflight: false,
+        }).unwrap_err();
+        assert!(
+            matches!(err, Error::Format(ref m) if m.contains(expect_substr)),
+            "{tag}: expected Error::Format containing {expect_substr:?}, got {err:?}"
+        );
+    }
 }

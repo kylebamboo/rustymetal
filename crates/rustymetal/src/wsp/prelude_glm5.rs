@@ -197,28 +197,24 @@ fn parse_glm_loop_cfg(root: &Json, num_layers: usize) -> Result<GlmLoopPreludeCf
     };
     loop_cfg.validate(num_layers, hc_mult, None)?;
 
+    let n_experts = match cfg.get("n_routed_experts").filter(|v| !v.is_null()) {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .and_then(|u| usize::try_from(u).ok())
+            .ok_or_else(|| Error::Format("config.json has invalid n_routed_experts".into()))?,
+    };
     Ok(GlmLoopPreludeCfg {
-        hidden,
-        mla,
-        rms_eps,
-        rope_theta,
-        rope_scaling,
+        hidden, mla, rms_eps, rope_theta, rope_scaling,
         first_dense: get_u("first_k_dense_replace").unwrap_or(0),
-        n_experts: get_u("n_routed_experts").unwrap_or(0),
+        n_experts,
         top_k: get_u("num_experts_per_tok").unwrap_or(1),
         n_group: get_u("n_group").unwrap_or(1),
         topk_group: get_u("topk_group").unwrap_or(1),
         routed_scale: get_f("routed_scaling_factor").unwrap_or(1.0) as f32,
         norm_topk: cfg.get("norm_topk_prob").and_then(Json::as_bool).unwrap_or(true),
-        idx_heads,
-        idx_head_dim,
-        idx_rope_dim,
-        idx_topk,
-        idx_k_norm_eps,
-        share_groups,
-        indexer_is_full,
-        loop_start,
-        hc_mult,
+        idx_heads, idx_head_dim, idx_rope_dim, idx_topk, idx_k_norm_eps,
+        share_groups, indexer_is_full, loop_start, hc_mult,
     })
 }
 
@@ -247,6 +243,58 @@ fn load_norm(lease: &RingLease, name: &str, eps: f32) -> Result<RmsNorm> {
     Ok(RmsNorm { weight: lease.array(&format!("{name}.weight"))?, eps, zc_raw: None })
 }
 
+fn validate_moe_layer_catalog(
+    catalog: &ShardCatalog,
+    lp: &str,
+    names: &[String],
+    n_experts: usize,
+    hidden: usize,
+) -> Result<()> {
+    let gate_name = format!("{lp}mlp.gate.weight");
+    let gate = catalog.get(&gate_name).ok_or_else(|| Error::Format(format!("wsp prelude: missing MoE router {gate_name:?}")))?;
+    if gate.info.shape != [n_experts, hidden] {
+        return Err(Error::Format(format!(
+            "wsp prelude: MoE router {gate_name:?} shape {:?} mismatches n_routed_experts={n_experts} hidden={hidden}",
+            gate.info.shape
+        )));
+    }
+    if let Some(bias) = catalog.get(&format!("{lp}mlp.gate.e_score_correction_bias"))
+        && bias.info.shape != [n_experts]
+    {
+        return Err(Error::Format(format!(
+            "wsp prelude: {lp}mlp.gate.e_score_correction_bias shape {:?} != [{n_experts}]",
+            bias.info.shape
+        )));
+    }
+    for proj in ["gate_proj", "up_proj", "down_proj"] {
+        let stacked = format!("{lp}mlp.experts.{proj}.weight");
+        if let Some(st) = catalog.get(&stacked) {
+            if st.info.shape.first() != Some(&n_experts) {
+                return Err(Error::Format(format!(
+                    "wsp prelude: stacked expert {stacked:?} shape {:?} mismatches n_routed_experts={n_experts}",
+                    st.info.shape
+                )));
+            }
+            continue;
+        }
+        let exp_prefix = format!("{lp}mlp.experts.");
+        let exp_suffix = format!(".{proj}.weight");
+        let avail = names.iter().filter(|n| n.starts_with(&exp_prefix) && n.ends_with(&exp_suffix)).count();
+        if avail < n_experts {
+            return Err(Error::Format(format!(
+                "wsp prelude: {lp}mlp.experts.{proj} has {avail} checkpoint tensors < n_routed_experts={n_experts}"
+            )));
+        }
+        for e in 0..n_experts {
+            let wn = format!("{exp_prefix}{e}{exp_suffix}");
+            if !catalog.contains(&wn) {
+                return Err(Error::Format(format!("wsp prelude: missing expert tensor {wn:?}")));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load_expert_stack(
     lease: &RingLease,
     lp: &str,
@@ -259,26 +307,35 @@ fn load_expert_stack(
     }
     let stacked = format!("{lp}.mlp.experts.{proj}.weight");
     if lease.contains(&stacked) {
-        return Ok(Experts::Dense { w: lease.array(&stacked)? });
-    }
-    let first = format!("{lp}.mlp.experts.0.{proj}.weight");
-    let first_info = lease
-        .info(&first)
-        .ok_or_else(|| Error::Format(format!("wsp prelude: missing expert tensor {first:?}")))?;
-    let (out_f, in_f) = match first_info.shape.as_slice() {
-        &[o, i] if o > 0 && i > 0 => (o, i),
-        other => {
+        let w = lease.array(&stacked)?;
+        if w.shape().first() != Some(&n_experts) {
             return Err(Error::Format(format!(
-                "wsp prelude: expert {first:?} expected non-empty 2-D shape, got {other:?}"
+                "wsp prelude: stacked expert {stacked:?} shape {:?} mismatches n_experts={n_experts}",
+                w.shape()
             )));
         }
+        return Ok(Experts::Dense { w });
+    }
+    let first = format!("{lp}.mlp.experts.0.{proj}.weight");
+    let first_info = lease.info(&first).ok_or_else(|| Error::Format(format!("wsp prelude: missing expert tensor {first:?}")))?;
+    let (out_f, in_f) = match first_info.shape.as_slice() {
+        &[o, i] if o > 0 && i > 0 => (o, i),
+        other => return Err(Error::Format(format!("wsp prelude: expert {first:?} expected non-empty 2-D shape, got {other:?}"))),
     };
-    let expected_w_bytes = out_f
-        .checked_mul(in_f)
+    let expected_w_bytes = out_f.checked_mul(in_f)
         .ok_or_else(|| Error::Format(format!("wsp prelude: expert {first:?} shape overflows usize")))?;
-    let total_elems = n_experts
-        .checked_mul(expected_w_bytes)
+    let total_elems = n_experts.checked_mul(expected_w_bytes)
         .ok_or_else(|| Error::Format(format!("wsp prelude: stacked expert {lp}.{proj} size overflows usize")))?;
+    for e in 0..n_experts {
+        let wn = format!("{lp}.mlp.experts.{e}.{proj}.weight");
+        let w_info = lease.info(&wn).ok_or_else(|| Error::Format(format!("wsp prelude: missing expert tensor {wn:?}")))?;
+        if w_info.dtype != first_info.dtype || w_info.shape != [out_f, in_f] {
+            return Err(Error::Format(format!(
+                "wsp prelude: expert {wn:?} dtype/shape ({}, {:?}) mismatches expected ({}, [{out_f}, {in_f}])",
+                w_info.dtype, w_info.shape, first_info.dtype
+            )));
+        }
+    }
 
     if first_info.dtype == "F8_E4M3" {
         const COLS_PER_BLK: usize = 32;
@@ -286,59 +343,36 @@ fn load_expert_stack(
             return Err(Error::Format(format!("wsp prelude: MXFP8 {first:?} in_f={in_f} not divisible by 32")));
         }
         let sb_cols = in_f / COLS_PER_BLK;
-        let mut all_bf16 = Vec::with_capacity(total_elems);
+        let mut all_bf16 = Vec::new();
+        all_bf16.try_reserve_exact(total_elems).map_err(|e| {
+            Error::Format(format!("wsp prelude: cannot reserve {total_elems} BF16 elements for {lp}.{proj}: {e}"))
+        })?;
         for e in 0..n_experts {
             let wn = format!("{lp}.mlp.experts.{e}.{proj}.weight");
             let sn = format!("{lp}.mlp.experts.{e}.{proj}.weight_scale_inv");
-            let w_info = lease
-                .info(&wn)
-                .ok_or_else(|| Error::Format(format!("wsp prelude: missing expert tensor {wn:?}")))?;
-            if w_info.dtype != "F8_E4M3" || w_info.shape != [out_f, in_f] {
-                return Err(Error::Format(format!(
-                    "wsp prelude: expert {wn:?} dtype/shape ({}, {:?}) mismatches expected (F8_E4M3, [{out_f}, {in_f}])",
-                    w_info.dtype, w_info.shape
-                )));
-            }
-            let s_info = lease
-                .info(&sn)
-                .ok_or_else(|| Error::Format(format!("wsp prelude: missing MXFP8 scale {sn:?}")))?;
+            let s_info = lease.info(&sn).ok_or_else(|| Error::Format(format!("wsp prelude: missing MXFP8 scale {sn:?}")))?;
             if !matches!(s_info.dtype.as_str(), "F8_E8M0" | "U8") {
-                return Err(Error::Unsupported(format!(
-                    "wsp prelude: MXFP8 scale {sn:?} unsupported dtype {}",
-                    s_info.dtype
-                )));
+                return Err(Error::Unsupported(format!("wsp prelude: MXFP8 scale {sn:?} unsupported dtype {}", s_info.dtype)));
             }
             let row_div = if s_info.shape == [out_f, sb_cols] {
                 1usize
             } else if out_f.is_multiple_of(32) && s_info.shape == [out_f / 32, sb_cols] {
                 32usize
             } else {
-                return Err(Error::Format(format!(
-                    "wsp prelude: MXFP8 scale {sn:?} unexpected shape {:?}",
-                    s_info.shape
-                )));
+                return Err(Error::Format(format!("wsp prelude: MXFP8 scale {sn:?} unexpected shape {:?}", s_info.shape)));
             };
-            let expected_s_bytes = (out_f / row_div)
-                .checked_mul(sb_cols)
+            let expected_s_bytes = (out_f / row_div).checked_mul(sb_cols)
                 .ok_or_else(|| Error::Format(format!("wsp prelude: MXFP8 scale {sn:?} size overflow")))?;
             let w_raw = lease.raw_bytes(&wn)?;
             let s_raw = lease.raw_bytes(&sn)?;
             if w_raw.len() != expected_w_bytes {
-                return Err(Error::Format(format!(
-                    "wsp prelude: expert {wn:?} byte length {} != expected {expected_w_bytes}",
-                    w_raw.len()
-                )));
+                return Err(Error::Format(format!("wsp prelude: expert {wn:?} byte length {} != expected {expected_w_bytes}", w_raw.len())));
             }
             if s_raw.len() != expected_s_bytes {
-                return Err(Error::Format(format!(
-                    "wsp prelude: MXFP8 scale {sn:?} byte length {} != expected {expected_s_bytes}",
-                    s_raw.len()
-                )));
+                return Err(Error::Format(format!("wsp prelude: MXFP8 scale {sn:?} byte length {} != expected {expected_s_bytes}", s_raw.len())));
             }
             if s_raw.contains(&0xff) {
-                return Err(Error::Format(format!(
-                    "glm_loop hf: {sn:?} contains UE8M0 NaN scale 0xff"
-                )));
+                return Err(Error::Format(format!("glm_loop hf: {sn:?} contains UE8M0 NaN scale 0xff")));
             }
             for r in 0..out_f {
                 let w_row = &w_raw[r * in_f..(r + 1) * in_f];
@@ -348,9 +382,7 @@ fn load_expert_stack(
                     for &q in &w_row[base..base + COLS_PER_BLK] {
                         let v = mxfp8_dequant(q, eb);
                         if !v.is_finite() {
-                            return Err(Error::Unsupported(format!(
-                                "tensor {wn:?} non-finite MXFP8 element"
-                            )));
+                            return Err(Error::Unsupported(format!("tensor {wn:?} non-finite MXFP8 element")));
                         }
                         all_bf16.push(reference::fp::f32_to_bf16(v));
                     }
@@ -361,20 +393,13 @@ fn load_expert_stack(
             w: Array::from_bits16(&all_bf16, &[n_experts, out_f, in_f], Dtype::BF16, device)?,
         });
     }
-    let mut parts = Vec::with_capacity(n_experts);
+    let mut parts = Vec::new();
+    parts.try_reserve_exact(n_experts).map_err(|e| {
+        Error::Format(format!("wsp prelude: cannot reserve {n_experts} expert arrays for {lp}.{proj}: {e}"))
+    })?;
     for e in 0..n_experts {
         let wn = format!("{lp}.mlp.experts.{e}.{proj}.weight");
-        let w_info = lease
-            .info(&wn)
-            .ok_or_else(|| Error::Format(format!("wsp prelude: missing expert tensor {wn:?}")))?;
-        if w_info.dtype != first_info.dtype || w_info.shape != [out_f, in_f] {
-            return Err(Error::Format(format!(
-                "wsp prelude: expert {wn:?} dtype/shape ({}, {:?}) mismatches expected ({}, [{out_f}, {in_f}])",
-                w_info.dtype, w_info.shape, first_info.dtype
-            )));
-        }
-        let a = lease.array(&wn)?.try_reshape(&[1, out_f, in_f])?;
-        parts.push(a);
+        parts.push(lease.array(&wn)?.try_reshape(&[1, out_f, in_f])?);
     }
     let refs: Vec<&Array> = parts.iter().collect();
     let stacked_arr = Array::try_concatenate(&refs, 0)?;
@@ -497,8 +522,21 @@ fn load_glm_loop_ffn(
         }));
     }
     let router = load_linear(lease, &format!("{lp}.mlp.gate"))?;
+    if router.out_features() != cfg.n_experts {
+        return Err(Error::Format(format!(
+            "wsp prelude: {lp}.mlp.gate out_features {} != n_routed_experts {}",
+            router.out_features(), cfg.n_experts
+        )));
+    }
     let exp_probs_b = if lease.contains(&format!("{lp}.mlp.gate.e_score_correction_bias")) {
-        Some(lease.array(&format!("{lp}.mlp.gate.e_score_correction_bias"))?.try_astype(Dtype::F32)?)
+        let b = lease.array(&format!("{lp}.mlp.gate.e_score_correction_bias"))?.try_astype(Dtype::F32)?;
+        if b.shape() != [cfg.n_experts] {
+            return Err(Error::Format(format!(
+                "wsp prelude: {lp}.mlp.gate.e_score_correction_bias shape {:?} != [{}]",
+                b.shape(), cfg.n_experts
+            )));
+        }
+        Some(b)
     } else {
         None
     };
@@ -570,6 +608,9 @@ pub(super) fn run_streaming_glm_loop_prelude(
             return Err(Error::Format(format!(
                 "wsp prelude: glm_loop checkpoint has no tensors for layer {i} (prefix {lp:?})"
             )));
+        }
+        if gcfg.n_experts > 0 && i >= gcfg.first_dense {
+            validate_moe_layer_catalog(&catalog, &lp, &names, gcfg.n_experts, gcfg.hidden)?;
         }
         plans.push(catalog.plan_layer(i, &names)?);
     }
@@ -685,33 +726,13 @@ pub(super) fn run_streaming_glm_loop_prelude(
     let seq_lens = Array::from_indices(seq_lens_vec, &[b], opts.device)?;
 
     let meta = PreludeMetadata {
-        format: PRELUDE_FORMAT_VERSION.to_string(),
-        w0_sha256: spec.w0_sha256,
-        prompts_sha256,
-        tokenizer_sha256,
-        model_arch: spec.model_arch,
-        slot,
-        num_layers: spec.num_layers,
-        hidden_size: spec.hidden_size,
-        batch_size: b,
-        seq_len: opts.seq_len,
-        loop_swa_window: spec.loop_swa_window,
-        exec_mode: PRELUDE_EXEC_MODE.to_string(),
+        format: PRELUDE_FORMAT_VERSION.to_string(), w0_sha256: spec.w0_sha256, prompts_sha256,
+        tokenizer_sha256, model_arch: spec.model_arch, slot, num_layers: spec.num_layers,
+        hidden_size: spec.hidden_size, batch_size: b, seq_len: opts.seq_len,
+        loop_swa_window: spec.loop_swa_window, exec_mode: PRELUDE_EXEC_MODE.to_string(),
         hc_mult: gcfg.hc_mult,
     };
-    let bundle = PreludeBundle {
-        meta: meta.clone(),
-        x0,
-        token_ids,
-        seq_lens,
-        x0_streams: None,
-    };
+    let bundle = PreludeBundle { meta: meta.clone(), x0, token_ids, seq_lens, x0_streams: None };
     save_prelude_atomic(&opts.out_path, &bundle, &[&opts.model_dir, &opts.prompts_path])?;
-
-    Ok(CachePreludeReport {
-        meta,
-        out_path: opts.out_path.clone(),
-        streamed_layers: slot,
-        slot_bytes,
-    })
+    Ok(CachePreludeReport { meta, out_path: opts.out_path.clone(), streamed_layers: slot, slot_bytes })
 }
