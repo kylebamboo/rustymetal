@@ -83,7 +83,7 @@ SentenceTransformers encoder directory exports to a GGUF that `BertModel::from_g
   `tokenizer_config.json` / `config.json` (ids outside the vocabulary refused), control type
   for those ids, and the BPE path allows `cls_token`/`sep_token` and `BertProcessing` /
   `RobertaProcessing` post-processors only for encoders (decoder BPE refusals stay).
-- **Tests** (`tests/hf_to_gguf_encoder.rs`): 0-ULP `to_bits()` F32/BF16 parity of `BertModel`,
+- **Tests** (`tests/hf_convert/hf_to_gguf_encoder.rs`): 0-ULP `to_bits()` F32/BF16 parity of `BertModel`,
   `T5EncoderModel`, `GemmaEncoderModel` and `EncoderModel` for directory vs GGUF (CPU and GPU),
   the SentenceTransformers layout and poolings, and the refusal list above.
 

@@ -135,7 +135,7 @@ such models. KLD and same-top are unaffected (the window cut drops terms of weig
 ## The eval_ppl example
 
 `crates/rustymetal/examples/eval_ppl/` (`main.rs` drives a model; `metrics.rs` is the engine-free
-replica of the tool's arithmetic and file format, unit-tested by `tests/eval_metrics.rs`).
+replica of the tool's arithmetic and file format, unit-tested by `tests/cli_suite/eval_metrics.rs`).
 
 ```
 cargo run --release -p rustymetal --example eval_ppl -- (-m MODEL.gguf | --logits FILE) [-f CORPUS] [-c 512] [--chunks N] [--cpu]
@@ -170,7 +170,7 @@ cargo run --release -p rustymetal --example eval_ppl -- (-m MODEL.gguf | --logit
 - Tokenising `-f` follows llama-perplexity: `Tokenizer::encode_with(text, false, false)`
   (`parse_special` off: the text of a control token such as `<|endoftext|>` or `<|im_start|>` is
   plain text, and only user-defined tokens such as Qwen3's `<think>` are split out; checked
-  against `llama-tokenize --no-parse-special`, `tests/gguf_tokenizer.rs`), then BOS by the
+  against `llama-tokenize --no-parse-special`, `tests/gguf/gguf_tokenizer.rs`), then BOS by the
   tokenizer's own rule (`Tokenizer::adds_bos`: `tokenizer.ggml.add_bos_token`, else the
   pre-tokenizer's default, true for Llama 3). The GGUF tokenizer is built only in this mode; with
   `--kl-divergence` or `--tokens-from` the tokens come from the file and only the BOS rule

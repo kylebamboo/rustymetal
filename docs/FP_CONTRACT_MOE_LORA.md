@@ -85,7 +85,7 @@ On a sparse MoE layer `i` (`config.moe.is_sparse(i)`), `Module::Gate`, `Module::
   `Error::Unsupported` on models without a shared expert. GGUF LoRA files (`LoraAdapter::load_gguf`,
   `serve --lora`) name them `blk.{i}.ffn_{gate,up,down}_shexp.weight.lora_{a,b}` and load onto the
   same modules, bit-identical to the PEFT adapter and reloading bit for bit after `save_peft`
-  (`tests/moe_lora_gguf.rs`); GGUF LoRA on packed routed experts (`ffn_*_exps`) is refused.
+  (`tests/moe_suite/lora_gguf.rs`); GGUF LoRA on packed routed experts (`ffn_*_exps`) is refused.
   When `general.architecture` is `llama`, `mistral3`, or `ministral3`, `load_gguf` un-permutes
   the Q/K `lora_b` rows (`unpermute_rows`, `lora/gguf.rs`) the same way the base loader
   un-permutes those architectures. Other architectures leave `lora_b` in file order.

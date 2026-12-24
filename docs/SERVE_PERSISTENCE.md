@@ -1,7 +1,7 @@
 # `rustymetal serve`: KV persistence & context management
 
 Code: `crates/rustymetal/src/serve/{slot_store,disk_cache,ctx_shift}.rs`,
-`crates/rustymetal/src/kvcache/{persist,shift}.rs`. Tests: `crates/rustymetal/tests/serve_persist/`.
+`crates/rustymetal/src/kvcache/{persist,shift}.rs`. Tests: `crates/rustymetal/tests/serve_tools_and_spec/persist/`.
 
 ## Slot save / restore / erase (`--slot-save-path DIR`, llama.cpp API)
 

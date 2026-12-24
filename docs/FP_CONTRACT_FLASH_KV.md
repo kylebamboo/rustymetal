@@ -298,7 +298,7 @@ D 256 with the 16-row tile (93891 vs 42750 µs at depth 8192): 3.5 TFLOP/s again
 
 ## Evidence: tests and mutants
 
-Tests: `rustymetal/tests/flash_kv/` (`main.rs`: window; `q8.rs`; `wide.rs`: D above 256; `models.rs`) unless
+Tests: `rustymetal/tests/attention_fast/flash_kv/` (`mod.rs`: window; `q8.rs`; `wide.rs`: D above 256; `models.rs`) unless
 named otherwise.
 
 **Exactness oracles (host references).**

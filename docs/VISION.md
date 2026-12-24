@@ -47,7 +47,7 @@ GIF, BMP, ...) ahead of stb_image (`nm libmtmd.dylib`: `wuffs_jpeg__decoder__*`,
 | WebP lossy, lossless, lossy+alpha | stb cannot decode | the system `ffmpeg` (`-f rawvideo -pix_fmt rgb24`, what the helper spawns): lossless is identical to it and to `dwebp`; lossy decodes to identical YUV planes but ffmpeg's swscale RGB conversion differs from `dwebp`'s (machine dependent); rustymetal follows `dwebp` (below) |
 
 Consequences for rustymetal (zero crates, so every decoder is ours). **Status: JPEG, PNG, GIF, BMP done; WebP done, verified against libwebp (lossy) and ffmpeg / libwebp (lossless), not against the reference's lossy route**
-(`rustymetal::image`, `crates/rustymetal/tests/image_decode.rs`): 110 fixtures — every JPEG sampling factor
+(`rustymetal::image`, `crates/rustymetal/tests/multimodal/image_decode.rs`): 110 fixtures — every JPEG sampling factor
 (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1, 4:2:1-style 4x2), baseline / progressive / restart intervals, gray, CMYK,
 image sizes from 1×1 to 640×481, PNG of every colour type and depth incl. Adam7 and odd widths at 1/2/4 bits,
 GIF transparency / background / interlace, BMP 1/4/8/16 (565, 4444)/24/32-bit — decode to exactly the
@@ -72,7 +72,7 @@ reference's bytes (FNV-1a hashes of the bottle's output in `tests/fixtures/image
 - **WebP** (phase 2b, **done**): the reference result depends on the machine's `ffmpeg` (its native VP8
   decoder + swscale to rgb24); without ffmpeg the reference itself cannot decode WebP. So rustymetal's WebP is an
   extension, verified against **libwebp 1.6.0** (`dwebp -nodither`, default fancy upsampling; Pillow 13's
-  bundled libwebp agrees) rather than against the bottle. `rustymetal::image::webp` (tests: `tests/image_webp.rs`, fixtures in `tests/fixtures/images/webp/` with libwebp's hashes; a lossless WebP of `p_rgb.png` is also pinned to the PNG's pixels through the media store):
+  bundled libwebp agrees) rather than against the bottle. `rustymetal::image::webp` (tests: `tests/multimodal/image_webp.rs`, fixtures in `tests/fixtures/images/webp/` with libwebp's hashes; a lossless WebP of `p_rgb.png` is also pinned to the PNG's pixels through the media store):
   - *Container*: RIFF; `VP8X` (canvas must equal the image size), unknown chunks and `ALPH` skipped, `VP8 ` /
     `VP8L`. Animation (`VP8X` flag, `ANIM` / `ANMF`) is refused with `Unsupported`. Alpha is dropped like every
     other format (lossless alpha is ignored, an `ALPH` plane is never decoded: the output is RGB8).
@@ -142,7 +142,7 @@ Shapes in row-major `[tokens, features]`; `P = (w̄/16)·(h̄/16)` patches.
   `[P/4, 2048]`. Merged-token order is row-major over the `(gw/2) × (gh/2)` grid.
 
 **Status (Qwen): done** — `rustymetal::vision::VisionModel` (`crates/rustymetal/src/vision/`). Tests
-(`tests/vision_encoder.rs`, `tests/vision_preprocess.rs`): GPU == CPU 0 ULP under `ExecMode::Exact` on
+(`tests/multimodal/vision_encoder.rs`, `tests/multimodal/vision_preprocess.rs`): GPU == CPU 0 ULP under `ExecMode::Exact` on
 synthetic BF16 and Q8_0 mmproj files and on the real file (`#[ignore]`d, `RUSTYMETAL_QWEN_MMPROJ`); an
 independent f64 forward written from this section agrees to 7e-8 relative RMS (swapping the RoPE axes,
 the 2×2 order, the merger layout or the position interpolation each fail it by 2.6e-2 or more); token grids
@@ -220,10 +220,10 @@ built-in Muse layout). Text that looks like a marker, `<__media__>` included, st
 refused (the sizing rule has no minimum); an image whose aspect ratio cannot fit `--image-max-tokens` (a 60000 x 28 strip
 at 1024) is refused with the cap in the message. Video (`<|vid_start|>`, two-frame patches, 2 x 2 pooling) is not supported.
 
-**Status: done (images).** Tests: `tests/vision_glimmer.rs` (GPU == CPU 0 ULP on F32 and Q8_0 synthetic files; an
+**Status: done (images).** Tests: `tests/multimodal/vision_glimmer.rs` (GPU == CPU 0 ULP on F32 and Q8_0 synthetic files; an
 independent f64 forward in raster order with window ids agrees to 5e-7 relative RMS, and split-half RoPE,
 swapped axes, no windows, aligned-corner positions and a spatial-outer shuffle each fail it; token grids),
-`tests/muse_glimmer.rs` (image rows replace embedding rows), `tests/muse15_template.rs` (marker expansion, on a synthetic template; the real one is checked locally, see [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)).
+`tests/models_misc/muse_glimmer.rs` (image rows replace embedding rows), `tests/tools_and_templates/muse15_template.rs` (marker expansion, on a synthetic template; the real one is checked locally, see [FP_CONTRACT_MUSE_GLIMMER.md](FP_CONTRACT_MUSE_GLIMMER.md)).
 End to end against llama.cpp master (2026-12-19, Metal) on the real `Muse-Glimmer-1.5-30B-INT4-Q4_K` + mmproj,
 a Golden Gate photo at three sizes (800x500, 300x200, 1600x400), `reasoning_effort: low`, first answer token
 (`Golden`, after ` to=user<|message|>`): prompt token counts identical (695 / 250 / 971), first-token KL
@@ -237,7 +237,7 @@ request (about 11 s of it decode + encode), 1 s when the image repeats; peak foo
 **Status: done for both models** (model side; end-to-end numbers in §8). Media token ids
 (`vision::media`, §5.4) carry images through the token stream; `KvCache::mm_pos`
 holds `(t, h, w)` rows once an image entered a cache (cloned with prefix snapshots; refused by disk
-persistence and context shift). Tests: `tests/qwen4_vision.rs`, `tests/gemma4/vision.rs` (a 1-token image of a
+persistence and context shift). Tests: `tests/multimodal/qwen4_vision.rs`, `tests/gemma4/vision.rs` (a 1-token image of a
 vocabulary row equals the text token; GPU == CPU 0 ULP; chunked == one-shot with the chunk boundary inside / at
 the image; prefill + decode == one prefill; batched == single decode; Gemma 4 non-causality with a mutation
 check), `qwen4::mm` unit tests (the position rule, the IMRoPE axis cycle).
@@ -303,7 +303,7 @@ bilinear, edges multiples of 28, 8..1024 merged patches (`--image-min-tokens` / 
 patches, not the break rows: a capped image has `rows - 1` more tokens). An `ImageEmbedding` is `nx = tokens, ny = 1`.
 `clip.vision.rope_theta` is read when present (default 10000). Prompt: `[IMG]` x tokens then `[IMG_END]` (no start token).
 The rows replace the embedding in the MLA forward (positions stay 1-D). Checked against transformers on a
-tiny random tower (`tests/pixtral_vision.rs`, f32 round-off, GPU == CPU).
+tiny random tower (`tests/multimodal/pixtral_vision.rs`, f32 round-off, GPU == CPU).
 
 ### 5.4 Prompt / prefix cache, persistence and request limits
 

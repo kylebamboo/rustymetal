@@ -320,7 +320,7 @@ Equal hashes across rows mean that chunked and one-call prefill gave identical b
 | q8 | yes, 3 of 3 | `a94a4e31…` / `a94a4e31…` | in the window+q8 run |
 | window 1024 + 4 sinks (chunk 512, evicting) | yes, 3 of 3 | `986be621…` | covered by window+q8 |
 | window 1024 + 4 sinks, q8 | yes, 3 of 3 | `788f2322…` | **yes**: window 16 + 2 sinks, q8, chunks of 32 (evicting), prompt + 1 step, 0 differing logits (CPU 3577 s) |
-| full, YaRN 4 (chunk 512) | yes, 3 of 3 | `9d9b50fd…` | not run (YaRN tables: `tests/rope_scaling.rs`) |
+| full, YaRN 4 (chunk 512) | yes, 3 of 3 | `9d9b50fd…` | not run (YaRN tables: `tests/attention_fast/rope_scaling.rs`) |
 
 The CPU stream is a single-threaded reference, 15-20 minutes per forward call of this 8B model,
 whatever its length up to a few hundred tokens. So GPU == CPU uses 64-token prompts and 1-2 decode

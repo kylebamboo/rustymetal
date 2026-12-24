@@ -184,8 +184,8 @@ reference pass, not a third distribution.
    (`accum == 1`) or `step_accum_indexed`. Cache hit / computation reports a key short id
    (`RefCacheKey::short_id`, 16 hex), not the dataset.
 
-Tests (`crates/rustymetal/tests/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
-`crates/rustymetal/tests/cli_refusals.rs`) pin a 0-ULP live → save → load round trip and GPU ↔ CPU load, 3-step
+Tests (`crates/rustymetal/tests/train_suite/dpo.rs`, `crates/rustymetal/src/dpo/ref_cache/tests.rs`,
+`crates/rustymetal/tests/cli_suite/refusals.rs`) pin a 0-ULP live → save → load round trip and GPU ↔ CPU load, 3-step
 training equivalence (loss, rewards, grad norm, final adapter bits) across shuffled orderings, batch sizes,
 `pad_id` and `LOSS_CHUNK_ROWS_FORCE`, the 1-ULP tamper kill, every refusal above, and the CLI
 create/hit/rewrite/corrupt sequence.

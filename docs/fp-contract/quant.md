@@ -82,7 +82,7 @@ chain with f32 weights.
   (`examples/qmm_quality`; docs/PERFORMANCE.md, "Performance analysis", split-K round): the f32 accumulator's
   mean error fell from about 1e-3 to about 1e-7 of the outputs' RMS, and the stored bf16 outputs' from
   1.2-1.7e-3 to 0.9-1.1e-3 (the floor of rounding the exact value to bf16).
-- Evidence: `rustymetal/tests/quant.rs`, `gguf_quant/`, `moe_ops.rs` (GPU == CPU == the unfused graph above
+- Evidence: `rustymetal/tests/quant.rs`, `gguf_quant/`, `moe_suite/ops.rs` (GPU == CPU == the unfused graph above
   == an independent host oracle, for every format in f32/f16/bf16; decode and prefill shapes, M = 16 and 17,
   K a multiple of S, K not a multiple of S, K < S; batched and strided x), the model, LoRA and MoE tests
   (cached decode == prefill, batched == single). Mutants caught: the merge-step kill matrix
@@ -376,19 +376,21 @@ Dense and MoE T1 tiled GGUF matmuls stage 16 weight elements per thread in the t
 | Q5_K | Cache the 16-byte header once per 256 weights (44-word stride). Reassemble the low nibble and fifth bit of each quant, compute `d1 = f32(d) * sc` and `m1 = f32(dmin) * m`, then narrow `fma(f32(q), d1, -m1)` to half once. For finite header scales, both scale products are exact in f32. |
 | Q8_0 | Convert signed byte quants to half and multiply by the half block scale. The 32-wide tile caches the second scale when there are two blocks and loads one scale for a trailing single block. |
 | Q4_0 | Unpack unsigned nibbles, subtract 8 in half and multiply by the half block scale. The 32-wide tile caches the second scale from the paired header. Segments beyond a trailing 32-weight block are zero-filled. |
-| MXFP4 | Decode the nibble to twice E2M1, yielding positive f32 zero for both `0x0` and `0x8`. For exponent byte `e < 2`, multiply by `2^-64` and then `2^(e - 64)` before narrowing to half. For `e >= 2`, use the f32 scale `2^(e - 128)`. The 32-wide tile caches the second exponent when there are two blocks. |
+| MXFP4 | Read twice E2M1 from the 16-entry `T1_MXFP4` lookup table. Multiply in f32 by `+0.0f` for exponent byte `e < 2` or by `2^(e - 128)` for `e >= 2`, then narrow once to half. Codes `0x0` and `0x8` stage as `0x0000` for every exponent. For `e < 2`, positive entries also stage as `0x0000` and negative entries as `0x8000`. The 32-wide tile caches the second exponent when there are two blocks. |
 | NVFP4 | Use the same nibble decoder. Multiply by the stored f32 scale per 16 weights, then narrow once to half. The stored scale already includes the factor of one half from the UE4M3 decode. |
 
 The generic `T1GgufLowBit::deq_word_half4` used for Q1_0, Q2_0 and PTQ1_0 extracts four codes
 with a single shift and mask, converts them to half, subtracts one and multiplies by the half scale.
 [Low-bit implementation](../../crates/kernels/src/msl/fast/gguf_lowbit_t1.metal)
 
-The raw staging test compares the FP4 half bits to the original table path and pins codes `0x0`
-and `0x8` to `0x0000` for its test scales. The dense identity-matmul tests include both tile
+The [MXFP4 staging regression](../../crates/rustymetal/src/moe/tests.rs) checks all 4,096 exponent
+and nibble pairs against the two-factor path on the host and both Metal tile widths. It also
+exercises the cached second exponent and an odd 32-weight tail. The raw FP4 staging test pins
+codes `0x0` and `0x8` to `0x0000` for its test scales. The dense identity-matmul tests include both tile
 widths and compare every element of two Q5_K super-blocks. The spill regression requires
 `kernelRegisterSpill = 0` for 168 pipelines (five dense and two MoE variants, eight formats,
 three dtypes). [Staging and spill tests](../../crates/kernels/tests/t1_deq_tiles_spill.rs),
-[dense tests](../../crates/rustymetal/tests/fast_t1_deq_tiles.rs)
+[dense tests](../../crates/rustymetal/tests/fast_t1_gguf/deq_tiles.rs)
 
 ### T1 dense GGUF `mm64` and fused `mm64_act` prefill
 
@@ -449,7 +451,7 @@ T1-supported GGUF formats and `{F32, F16, BF16}`:
   Same-schedule `to_bits()` repeat determinism holds on identical hardware; directed `Q8_0`
   bit-exact (`to_bits()`) regressions lock single-store `f32` retention across both vec4 (`N=64`)
   and scalar (`N=37`) epilogues for SwiGLU and GeGLU in `F16` and `BF16`; cross-tier (`T1 Fast`
-  vs `T2 Exact`) checks are tolerance-bounded (`tests/fast_t1_gguf_mm64.rs`,
-  `tests/fast_t1_gguf_mm64_act.rs`, `tests/fast_t1_gguf.rs`).
+  vs `T2 Exact`) checks are tolerance-bounded (`tests/fast_t1_gguf/gguf_mm64.rs`,
+  `tests/fast_t1_gguf/gguf_mm64_act.rs`, `tests/fast_t1_gguf/gguf_core.rs`).
   All 132 `t1_gguf_mm64[_act]_*` pipelines lock `static_threadgroup_memory_length == 10,240 B` and
   `kernelRegisterSpill == 0` (`crates/kernels/tests/t1_mm64_6kib.rs`, `spillcheck --include-gemm`).

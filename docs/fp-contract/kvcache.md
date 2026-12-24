@@ -254,10 +254,10 @@ call the pool.
 affine-quantised, hybrid/recurrent, or Fast-tier paged KV; 0-ULP of paged `Tq4` / `TqK8V4` attention against
 contiguous attention; 0-ULP of `gather_layer` against the pre-quant activation.
 
-**Evidence (paged pool):** `rustymetal/tests/paged_batch_decode/paged_kv_core.rs` (0-ULP GPU == CPU == contiguous
+**Evidence (paged pool):** `rustymetal/tests/kvcache/paged_batch_decode/paged_kv_core.rs` (0-ULP GPU == CPU == contiguous
 `try_kv_attention` with permuted block IDs, CoW forks, NaN tail rows, and non-contiguous index views; ragged batched decode
 with forked sequences, 0-ULP vs single-sequence; no full-pool copy / bounded live bytes; RAII drop, `truncate`,
-`fork_prefix`, rollback; refusal strings pinned; live-pool-alias refusal and rollback), `rustymetal/tests/paged_batch_decode/main.rs`
+`fork_prefix`, rollback; refusal strings pinned; live-pool-alias refusal and rollback), `rustymetal/tests/kvcache/paged_batch_decode/mod.rs`
 (`PagedKvPool` CoW fork, 0-ULP GPU == CPU, ragged batch decode vs single sequence with Fast parity), and the `kvcache::pool`
 unit test `paged_write_tx_alloc_fault_rolls_back_and_preserves_siblings` (injected allocation fault mid-commit rolls back
 and preserves sibling blocks).
@@ -265,7 +265,7 @@ and preserves sibling blocks).
 Slot and prompt-cache restore use the same stride-span limit as live arrays, including for
 zero-length trimmed payloads. See [KV persistence](../SERVE_PERSISTENCE.md#file-format-and-fingerprint).
 
-**Evidence:** `rustymetal/tests/kvcache/` (`main.rs`, `models.rs`), `rustymetal/tests/kvcache_shrink.rs`, `rustymetal/tests/indexing.rs`, and the `reference::kvcache` tests: KV quantise GPU == CPU ==
+**Evidence:** `rustymetal/tests/kvcache/` (`main.rs`, `models.rs`), `rustymetal/tests/kvcache/shrink.rs`, `rustymetal/tests/memory_budgets/indexing.rs`, and the `reference::kvcache` tests: KV quantise GPU == CPU ==
 `reference::quant::quantize` (all dtypes, groups 32/64, bits 4/8, ±0, subnormals, constant groups, non-finite
 poison); KV attention GPU == CPU == a hand-written reference over the visible set, in every mode and dtype,
 single and multi-row, with the ring wrapped many times; window cache == full cache + window mask (decode, S = 0);
@@ -273,7 +273,7 @@ window ≥ length == full cache; quantised attention == attention over the dequa
 (with forced -0 chains and 0 · inf at invisible keys); chunked == one-shot
 prefill on synthetic models in every mode; split multi-row blocks == one block; a failed chunked call (a
 persistent OOM too) keeps the length and visible rows; a retry equals a fresh run; ring layouts one row too small for a
-multi-row call refused; measured growth/rollback-copy peaks == the estimate; bounded live buffers over 10k+ decode steps; single-sequence ring no-hole property and shrink 0-ULP identity (`GPU == CPU == unshrunk`) across full, Q8, window/sinks, hybrid linear-attention, and rollback modes, with `POOL` bypass, peak-estimate bound, MLA fail-closed refusal, and 1000-step in-place write preservation (`rustymetal/tests/kvcache_shrink.rs`, `kvcache::shrink` unit tests); `take_rows` raw `U32`/`BF16` bit-pattern preservation including sNaN/qNaN payloads, `±0`, and subnormals (`rustymetal/tests/indexing.rs`); the
+multi-row call refused; measured growth/rollback-copy peaks == the estimate; bounded live buffers over 10k+ decode steps; single-sequence ring no-hole property and shrink 0-ULP identity (`GPU == CPU == unshrunk`) across full, Q8, window/sinks, hybrid linear-attention, and rollback modes, with `POOL` bypass, peak-estimate bound, MLA fail-closed refusal, and 1000-step in-place write preservation (`rustymetal/tests/kvcache/shrink.rs`, `kvcache::shrink` unit tests); `take_rows` raw `U32`/`BF16` bit-pattern preservation including sNaN/qNaN payloads, `±0`, and subnormals (`rustymetal/tests/memory_budgets/indexing.rs`); the
 mutation checks listed there.
 
 

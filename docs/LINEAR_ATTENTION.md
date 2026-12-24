@@ -134,7 +134,7 @@ MoE variants (`Qwen3_5MoeForConditionalGeneration`, `model_type: qwen3_5_moe_tex
 load from `qwen35moe` GGUF files and from safetensors (`qwen3_5_moe_text`, experts as per-expert 2-D
 tensors, `switch_mlp`, or the `transformers` v5 fused `experts.gate_up_proj`; [moe.md](moe.md)). The
 safetensors path is tested on synthetic checkpoints only
-(`tests/quantize_ext/main.rs`, `hf_to_gguf_qwen35_qwen2moe_qwen3moe_qwen35moe_roundtrip_bit_identical`);
+(`tests/quantize_suite/ext/mod.rs`, `hf_to_gguf_qwen35_qwen2moe_qwen3moe_qwen35moe_roundtrip_bit_identical`);
 no real A3B/A17B checkpoint was tried.
 
 ## Where our definitions differ from HF (all within bf16 rounding)
@@ -222,7 +222,7 @@ What is exact and how it is checked (`tests/linear_attention/`):
   KV stores on the CPU in window mode (7.21 MB, estimate 7.31 MB); a chunked window call's peak exceeds
   the same parts as separate calls by 5.54 MB on the GPU (estimate 6.95 MB) and 0.46 MB on the CPU
   (7.31 MB).
-- Measured memory (`tests/linear_memory.rs`, layers (L L L F) x 2 with 1 MiB of S per linear layer, so the
+- Measured memory (`tests/memory_budgets/linear_memory.rs`, layers (L L L F) x 2 with 1 MiB of S per linear layer, so the
   6.3 MiB of states dominate). The live bytes a cache holds after a prompt and decode steps equal
   `kv_estimate`'s stored bytes exactly in full, window and Q8 modes, under both `KvUse` values (each state
   and KV store a page-rounded buffer; after a decode step S shares its buffer with that step's output

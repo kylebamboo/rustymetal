@@ -91,7 +91,7 @@ the same tokens on both streams and on every run.
   `sample(logits_s, params, key.fold_in(s))`. With T = 0 it equals `generate_greedy` token for token.
 - **Not promised:** compatibility with MLX's or JAX's random streams. They use different key derivations
   and different bit-to-float maps.
-- **Evidence** (`rustymetal/tests/sampling.rs`, `reference::random` tests, `tests/model.rs`):
+- **Evidence** (`rustymetal/tests/sampling_suite/sampling.rs`, `reference::random` tests, `tests/memory_budgets/model.rs`):
   - the Random123 known-answer vectors for philox4x32 at 7 and 10 rounds;
   - GPU == CPU == independent oracle for `bits`, `uniform`, `argsort`, `argsort_ranks`, `sort`,
     `gather_last` and `cumsum`, in three dtypes, on rows around the power-of-two boundaries, with NaN

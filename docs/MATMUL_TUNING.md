@@ -273,7 +273,7 @@ row went from about 18 to 10-11 us); per-thread order and the tree are unchanged
 95.8; logits hashes unchanged (9B `e834e865fdc5804a`, 0.8B `d428b5f8736667a5`, 4B `c480f260ea2f7fa8`).
 
 Every region is fused == unfused by construction (same body, same roundings), checked by
-`tests/fusion_rows.rs` (fused == unfused == CPU on NaN, ±inf, subnormals, ±0, 3e38 and 1e-19 values,
+`tests/fast_t1_profiled/fusion_rows.rs` (fused == unfused == CPU on NaN, ±inf, subnormals, ±0, 3e38 and 1e-19 values,
 rows of 1 to 4096 around the 32/256 boundaries, exact dispatch counts). Mutants, all killed:
 
 | Mutant | Killed by |
@@ -283,7 +283,7 @@ rows of 1 to 4096 around the 32/256 boundaries, exact dispatch counts). Mutants,
 | RMSNorm output as `(x * w) * r` | `rms_norm_*`, `long_rows_*` |
 | sum prologue: a thread's elements summed in reverse | `long_rows_keep_the_tree` |
 | prologue members not stored | `residual_add_rms_norm`, `sum_prologue_member_written` |
-| every external indexed as contiguous (the new direct-index path) | `tests/fusion.rs` random graphs |
+| every external indexed as contiguous (the new direct-index path) | `tests/fast_t1_profiled/fusion.rs` random graphs |
 | conv taps applied in reverse order | `tests/linear_attention` |
 | no single-candidate fallback; no prologue join | dispatch-count assertions |
 
@@ -354,7 +354,7 @@ cache: `eval/plan.rs`); on the hybrids the planner
 now computes head kinds once and checks prologues on indices, so planning got cheaper. Logits
 hashes unchanged (9B `e834e865fdc5804a`, 0.8B `d428b5f8736667a5`, 4B `c480f260ea2f7fa8`).
 
-Evidence: `tests/fusion_rope.rs`. Mutants, each run against that file:
+Evidence: `tests/fast_t1_profiled/fusion_rope.rs`. Mutants, each run against that file:
 
 | Mutant | Killed by |
 |---|---|
@@ -478,7 +478,7 @@ which must be unchanged):
   - for fusion 2: g and u swapped in the pair epilogue, and SwiGLU from unrounded chain values (must
     differ from the unfused graph on bf16).
 - **Fused == unfused** (`eval_with` fusion on/off) for every new head and epilogue, on the adversarial
-  graphs of `tests/fusion.rs`.
+  graphs of `tests/fast_t1_profiled/fusion.rs`.
 - **Perf record.** Interleaved A/B medians on an idle GPU: `bench_matmul`, `bench_prefill
   --profile` (4B 4-bit, 512 and 2048 tokens) and a `lora_train` step at 2048 rows. Commit the tuning
   harness as an example only if the policy allows its raw encoder use outside the scheduler
@@ -526,7 +526,7 @@ single-dispatch time, which carries the command buffer's fixed cost (about 9 us:
 - Tests: `matvec_order_sensitive` (inputs where every small product's rounding depends on its
   position between large cancelling ones; the test first shows in the reference that k reversed in
   a 16-byte block, two neighbouring columns swapped and K split into two partials each change at
-  least a quarter of the outputs). Kernel mutants, each failing `tests/matvec.rs`: k reversed in a
+  least a quarter of the outputs). Kernel mutants, each failing `tests/quant_layouts/matvec.rs`: k reversed in a
   16-byte block, neighbouring columns' outputs swapped, each tile's partial added to the sum, a -0
   start, a 2^-20 start, the sum rounded to T per tile.
 

@@ -41,8 +41,8 @@ autoparser", which renders the template with and without a tool call and infers 
 or tagged-argument layout (`ll:common/chat.cpp:1767-1797`, `ll:common/chat-diff-analyzer.cpp`).
 
 "Checked" means the call layout was rendered by the model's own template and parsed by both
-servers. The rustymetal side is `tests/tool_reference.rs`, `tests/tool_messages.rs` and
-`tests/tool_formats/` (`grammars.rs`, `main.rs`, `parsers.rs`, `templates.rs`); `tests/serve_tool_messages.rs` and `tests/serve_tool_families.rs` run
+servers. The rustymetal side is `tests/tools_and_templates/tool_reference.rs`, `tests/tools_and_templates/tool_messages.rs` and
+`tests/tools_and_templates/` (`grammars.rs`, `main.rs`, `parsers.rs`, `templates.rs`); `tests/serve_tools_and_spec/tool_messages.rs` and `tests/serve_tools_and_spec/tool_families.rs` run
 whole turns (text answer, one call, parallel calls, a forced call then text) through the serve
 engine on a scripted model. Formats marked *ref* were also run through the reference parser
 (fixtures in `tests/fixtures/tool_reference.json`). Formats marked *parity* are replayed token by
@@ -125,7 +125,7 @@ token.
 | Inkling 2 (Inkling-2-Mini vocabulary and template) | the `<|content_invoke_tool_json|>` special token, thoughts included | text, never armed | arms (the thought is held to a call) | 72 |
 | gpt-oss (gpt-oss-20b vocabulary and template) | the header text `<|channel|>commentary to=functions.` (also `analysis`, and `<|start|>assistant to=functions.`) with the framing tokens spelled out, thoughts included | text, never armed in the reference; rustymetal arms on the spelled text too | an `analysis` message that mentions `to=functions.` does not arm (no framing tokens) | 121 |
 
-`tests/tool_parity.rs` replays every case (`tests/fixtures/tool_parity.json`, 599 cases, `tool_parity_mistral.json`, 311 cases on the Ministral 3, Devstral, Nemo and v0.3 vocabularies, and `tool_parity_gptoss.json`, 121 cases on the gpt-oss vocabulary)
+`tests/tools_and_templates/tool_parity.rs` replays every case (`tests/fixtures/tool_parity.json`, 599 cases, `tool_parity_mistral.json`, 311 cases on the Ministral 3, Devstral, Nemo and v0.3 vocabularies, and `tool_parity_gptoss.json`, 121 cases on the gpt-oss vocabulary)
 through the stream decoder, the call-open detector, the grammar and the parser in the engine's
 order. Each case is checked for three things: the token after which the grammar first constrains
 the output, the token the grammar rejects, and the final content, reasoning and calls. The cases
@@ -139,7 +139,7 @@ false`. How the fixtures were produced and how to regenerate them is in
 
 ### Known differences
 
-Each of these is deliberate, and `tests/tool_parity.rs` lists it explicitly:
+Each of these is deliberate, and `tests/tools_and_templates/tool_parity.rs` lists it explicitly:
 
 - **Forced `tool_choice`** (`required` / named): rustymetal constrains the answer from its first
   token. llama.cpp's grammar admits free text before the call, so it arms later and may never

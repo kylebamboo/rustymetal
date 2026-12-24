@@ -29,7 +29,7 @@ bytes and the 16-byte header from adjacent lines.
 Q4_K rows are the file's rows: 36 little-endian words per super-block, the 4 header words and the 128 quant bytes
 as stored (byte `32c + l` of the quants is element `64c + l` as its low nibble and `64c + 32 + l` as its high
 nibble). Loading is a copy, or nothing: a mapped file's tensor is the weight ([MAPPED_WEIGHTS.md](MAPPED_WEIGHTS.md)).
-The kernels read that order unchanged in value (every hash of `tests/q4k_layout.rs` and `tests/q4k_fast_golden.rs`
+The kernels read that order unchanged in value (every hash of `tests/quant_layouts/q4k_layout.rs` and `tests/quant_layouts/q4k_fast_golden.rs`
 was recorded before the move): `RxGgufQ4K` / `T1GgufQ4K` have `PER` 4 and carry the nibble shift in `Meta::sh`
 (0 for the low nibbles, 4 for the high ones; a function of `k / 32`, shared by a 16-element segment), so the generic
 word loops are unchanged; `RxQL<RxGgufQ4K>::at` addresses the file word of 4 elements; the fast segment path walks
@@ -50,7 +50,7 @@ Q6_K rows are also the file's rows verbatim: 105 little-endian `u16`s (210 bytes
 `try_split_expert_rows` falling back to an owned contiguous copy when `(offset * 2) % 4 != 0`). `RxGgufQ6K` and
 `T1GgufQ6K` have `PER = 4` (matching Q4_K) and carry `(d * sc, qh16, nibble_shift)` in `Meta`, with `RxQRead<RxGgufQ6K>`
 / `T1QRead<T1GgufQ6K>` performing 2-byte-aligned `packed_ushort2/4` loads so every generic T2 and T1 dense/MoE template
-stays structurally unchanged and every T2 hash in `tests/quant_layout.rs` stays bit-identical (0-ULP). The T1 decode
+stays structurally unchanged and every T2 hash in `tests/quant_layouts/quant_layout.rs` stays bit-identical (0-ULP). The T1 decode
 kernel (`msl/fast/gguf_q6k_t1.metal`) uses a quarter-per-lane, zero-shuffle `packed_ushort4` schedule over the 105-`ushort`
 super-block (eliminating `t1_q6k_hi_nibbles` and `simd_shuffle`).
 The T1 tile callers use `T1DeqTile<F, BK>` in `gguf_deq_tile_t1.metal`. The `BK = 64` callers
@@ -86,7 +86,7 @@ untouched, so every T2 result is bit-identical (pinned below).
 | CPU executors (`eval/quant.rs`, `moe/cpu.rs`) and the K derivations (`grad.rs`, `moe/vjp.rs`, `array/quant.rs`) | `k_of_qs_row`; the CPU reads the header from `qs` |
 | Other formats | unchanged (planes), see "Types not ported" |
 
-`tests/q4k_layout.rs` and `tests/quant_layout.rs` (Q6_K, recorded on the planar layout before the change) hash every consumer (dequantise f32/f16/bf16, T2 matmul at M = 1..70, row slice,
+`tests/quant_layouts/q4k_layout.rs` and `tests/quant_layouts/quant_layout.rs` (Q6_K, recorded on the planar layout before the change) hash every consumer (dequantise f32/f16/bf16, T2 matmul at M = 1..70, row slice,
 row gather, fused stack, the transposed product through autodiff, the gathered expert matmul; GPU and CPU)
 against values recorded before the change: all identical, and GPU == CPU.
 
@@ -231,7 +231,7 @@ words of block `2p` and of block `2p + 1` (legacy nibble order, word `w` = eleme
 (`d`, 4 words). A row is `9 * (K / 64) + 5 * (K / 32 % 2)` words (18 bytes per block, no padding; `k_of_qs_row` inverts it:
 a width of `9p` words is `64p` elements, `9p + 5` is `64p + 32`). One array bound as QS and META like the K-quants;
 `T1QL<T1GgufQ4_0>`, `RxQL<RxGgufQ4_0>`, `T1GgufQ4_0::seg` and `RxGgufQ4_0::meta` address the pair, so the generic T2 kernels, the
-prefill GEMM and the gathered MoE kernels (Gemma 4's Q4_0 experts) read it unchanged in value. `tests/q40_layout.rs` hashes every
+prefill GEMM and the gathered MoE kernels (Gemma 4's Q4_0 experts) read it unchanged in value. `tests/quant_layouts/q40_layout.rs` hashes every
 consumer (dequantise, T2 matmuls at M = 1..70, slice, gather, fused stack, transposed product, gathered experts, GPU and CPU; K of
 1 to 32 blocks, odd and even) as recorded on the planar layout before the change: identical.
 
@@ -253,10 +253,10 @@ outputs (`N >= 65536`, e.g. Gemma 4 `lm_head` `262144x2816`), `q40_schedule` sel
 12 cols/TG, cutting TGs from 65,536 to 21,846: cold-ring M3 Ultra `[262144, 2816]` 543.7 us / 764 GB/s F32 vs 593.6 us /
 700 GB/s for `(2, 2)`, and 539.4 us / 770 GB/s BF16 vs 547.1 us / 759 GB/s; 0-ULP identical to `(2, 2)` and 0 register
 spills). Smaller shapes use `(2, 2)` and fused gate/up uses `(2, 4)`. The `(4, 4)` plain QMV variant is
-available for direct dispatch and spill checking. `tests/fast_t1_moe_q40_and_bucket.rs` checks all 256
+available for direct dispatch and spill checking. `tests/fast_t1_profiled/moe_q40_and_bucket.rs` checks all 256
 packed byte values against Exact in isolated unpack cases, checks `(3, 4)` against `(2, 2)` for odd `N`
 and odd block count in F32, F16 and BF16, and checks fused `qmv_add` against the unfused Fast sequence.
-`tests/fast_t1_gguf.rs` covers the original Fast Q4_0 paths.
+`tests/fast_t1_gguf/gguf_core.rs` covers the original Fast Q4_0 paths.
 
 ## NVFP4, Q1_0, Q2_0 and PTQ1_0 (planar, no interleaving yet)
 
@@ -303,7 +303,7 @@ NVFP4 decodes like MXFP4 (about 1.3x the bytes, the same time), but 1.3 to 1.8x 
 weight from one stream: an interleaved NVFP4 row (scales then nibbles per 64 weights) is the next step; the 2-bit formats are
 limited by the segment loop, not bandwidth (Q2_0 reads a third of Q4_0's bytes in the same time on `qkv`, and is slower on
 `o` / `down`). Prefill goes through the fused `simdgroup_matrix` GEMM (`t1_gguf_mm*_{nvfp4,q1_0,q2_0,ptq1_0}`), within the
-tolerance of the exact tier (`tests/fast_t1_gguf.rs`); the decode kernels do not regroup `sum(q x) - c sum(x)`, so a
+tolerance of the exact tier (`tests/fast_t1_gguf/gguf_core.rs`); the decode kernels do not regroup `sum(q x) - c sum(x)`, so a
 massive activation does not cancel (`t1_new_formats_decode_does_not_cancel_on_a_massive_activation`).
 
 **Real files** (12 chunks x 512 tokens of `corpus.txt`, KLD against the reference's logits of the same file, Fast / Exact):

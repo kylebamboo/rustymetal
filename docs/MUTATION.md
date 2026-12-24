@@ -228,7 +228,8 @@ Rows longer than 2048 run `argmax_blocks` (one candidate per block) then `argmax
 Head dims 257 to 512 run the DC 4 decode kernels and the 8-row, 128-key-chunk prefill tile
 (`flash_attention.metal`, `flash_attention_prefill.metal`, `flash.rs`; FP_CONTRACT_FLASH_KV.md "Head
 dims above 256"). A script applied each mutant below, ran `cargo test --release -p rustymetal --test
-flash_attention wide` and `--test flash_kv wide`, and restored the file (2026-12, M3 Ultra). Each
+flash_attention wide` and `--test flash_kv wide` at the time, and restored the file (2026-12, M3 Ultra).
+Both regressions now run under `cargo test --release -p rustymetal --test attention_fast wide`. Each
 compiled and each made both runs fail:
 
 | mutant | killed by |
@@ -279,7 +280,7 @@ against an independent graph with explicit `Cast(F32 -> BF16)` master leaves on 
 
 ## Full dense fine-tuning (`FP_CONTRACT_FULL_FINETUNE.md`)
 
-Automated mutants and parity gates in `crates/rustymetal/tests/finetune.rs`:
+Automated mutants and parity gates in `crates/rustymetal/tests/train_suite/finetune/`:
 truncating f32 master weights back to bf16 after each step while keeping AdamW moments intact
 (diverges from persistent f32 masters), external weight replacement mid-training (caught by
 ABA-free installed handles), explicit `Cast(F32 -> BF16)` hand-graph gradient parity on both tied
@@ -288,7 +289,7 @@ central finite differences, and single-file + sharded safetensors checkpoint rou
 
 ## MoE expert LoRA (`FP_CONTRACT_MOE_LORA.md`)
 
-Automated mutants and parity gates in `crates/rustymetal/tests/moe_lora/` and `crates/rustymetal/src/moe/vjp.rs`:
+Automated mutants and parity gates in `crates/rustymetal/tests/moe_suite/lora/` and `crates/rustymetal/src/moe/vjp.rs`:
 `GatherMatmul` `dW` row-order permutation (`(1e8 + 1.0) - 1e8` vs `(1e8 - 1e8) + 1.0`), chunked vs
 unchunked `dW` bit-identity (`chunk = 1, 2, 3, 5, 13` vs `M` across `F32`/`BF16`/`F16`),
 active-primal pruning asserting zero `ScatterAddRows` nodes in `graph_stats` when experts are frozen,

@@ -64,7 +64,7 @@ On a dense `bf16`/`f16`/`f32` safetensors base model (including official Hugging
 `mlp.experts.{0..E}.*` MoE checkpoints), `rustymetal lora-merge` (`--base ... --adapter ... --out ...`)
 or `rustymetal lora-train --save-merged DIR` (`lora::save_merged_checkpoint`) merges `W + (B @ A) * scale` into
 a standalone Hugging Face safetensors directory (matching `PeftModel.merge_and_unload()`, verified
-against PyTorch + PEFT in `tests/peft_interop.rs`) that `transformers.AutoModelForCausalLM`, vLLM,
+against PyTorch + PEFT in `tests/lora_extra/peft_interop.rs`) that `transformers.AutoModelForCausalLM`, vLLM,
 Unsloth (`merged_16bit`), or `rustymetal` (`LlamaModel::load`, `quantize`) load directly with no
 adapter attached.
 
@@ -72,7 +72,7 @@ adapter attached.
 
 On the same base weights, a PEFT-written adapter applied in rustymetal gives PEFT's logits within
 2.3e-7 of each row's largest logit. The test tolerance is 1e-5, more than 6000 times below the
-smallest adapter effect. `tests/peft_interop.rs` checks this on every `make check` against fixtures
+smallest adapter effect. `tests/lora_extra/peft_interop.rs` checks this on every `make check` against fixtures
 written by PEFT itself (`scripts/peft_reference.py`).
 
 Training curves are not expected to match Unsloth's exactly: different kernels sum in different

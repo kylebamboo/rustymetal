@@ -26,7 +26,7 @@ the attention output gate's tensor layout, the tokenizer and the tool-call famil
 between them goes through the Llama 3 branches (contractions, one optional prefix character plus letters,
 punctuation with line breaks, blanks), with merges ignored for whole-token matches. The two-pass order matters
 (`"  123"` is one blank piece here, two for Llama 3). The ids equal llama.cpp's on 46 corpus strings in three
-parse modes (`tests/minicpm5.rs`, ignored test with `RUSTYMETAL_MINICPM5_VOCAB`).
+parse modes (`tests/models_misc/minicpm5.rs`, ignored test with `RUSTYMETAL_MINICPM5_VOCAB`).
 
 ## 3. Chat template and tool calls
 
@@ -40,7 +40,7 @@ The `MiniCpm` tool family (`serve/tools`) is chosen from the template; strict an
 
 ## 4. Tests
 
-`tests/minicpm5.rs`: a tiny random model (hidden 32, 4 heads, 2 KV heads, 8 experts, 3 blocks) against
+`tests/models_misc/minicpm5.rs`: a tiny random model (hidden 32, 4 heads, 2 KV heads, 8 experts, 3 blocks) against
 transformers' float64 `MiniCPM5MoeForCausalLM` (`scripts/gen_minicpm5_fixture.py`) to 3e-6 in the logits, GPU == CPU,
 prefill == decode; the tool family's parser, history rendering and grammar; the template; the tokenizer.
 Measurements against llama.cpp: [EVAL.md](EVAL.md), "MiniCPM5-15B-A2.5B".
