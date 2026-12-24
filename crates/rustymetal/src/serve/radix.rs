@@ -515,6 +515,7 @@ pub(super) fn step_slot(
             super::batch_prefill::PrefillOutcome::ReadyToDecode => {}
         }
     }
+    let active_slots = mtp_step::active_slots_for_step(slots, slot_idx);
     let slot = &mut slots[slot_idx];
 
     let sampled = if let Some(tok) = act.pending_token.take() {
@@ -609,7 +610,7 @@ pub(super) fn step_slot(
     // Lossless `0-ULP` MTP speculative verification (Qwen4, DeepSeek2 / GLM, GLM-5).
     if allow_spec_lookup
         && let Some(done) = mtp_step::mtp_verify_step(
-            model, tok, stop_ids, vocab_trie, mtp_draft_k, mtp_draft_p_min, mtp_min_accept, pruned_draft_head, mtp_head, rem_budget, slot, act, sampled, Some(&sched.metrics),
+            model, tok, stop_ids, vocab_trie, mtp_draft_k, mtp_draft_p_min, mtp_min_accept, active_slots, pruned_draft_head, mtp_head, rem_budget, slot, act, sampled, Some(&sched.metrics),
         )?
     {
         return Ok(done);

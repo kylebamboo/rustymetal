@@ -56,12 +56,32 @@ fn qwen4_propose(
     ks: &[usize],
     stop_ids: &[u32],
     vocab_trie: Option<&VocabByteTrie>,
+    pruned_head: Option<&PrunedDraftHead>,
 ) -> Result<Vec<Vec<u32>>> {
+    let allow_pruned: Vec<bool> = indices
+        .iter()
+        .map(|&idx| {
+            slots[idx]
+                .active
+                .as_ref()
+                .is_some_and(|a| !PrunedDraftHead::should_bypass_temperature(a.job.params.temperature))
+        })
+        .collect();
     let prev_refs: Vec<&Array> = prev_hcs.iter().collect();
     let (mut mtp_states, mut mtp_probes) = collect_mut_qwen4(slots, indices)?;
     let probe_args: Vec<Option<(&mut GrammarDraftProbe, &VocabByteTrie)>> =
         mtp_probes.iter_mut().map(|p| p.as_mut().zip(vocab_trie)).collect();
-    mtp.propose_draft_batch(model, &prev_refs, anchors, &mut mtp_states, stop_ids, ks, probe_args)
+    mtp.propose_draft_batch_with_head(
+        model,
+        &prev_refs,
+        anchors,
+        &mut mtp_states,
+        stop_ids,
+        ks,
+        probe_args,
+        pruned_head,
+        &allow_pruned,
+    )
 }
 
 /// Greedy (optionally grammar-constrained) drafts for `indices`, in that order. The per-slot
@@ -90,7 +110,18 @@ pub(super) fn propose_drafts(
         )));
     }
     if let MtpHeadRef::Qwen4(mtp) = head {
-        return qwen4_propose(mtp, model, slots, indices, prev_hcs, anchors, ks, stop_ids, vocab_trie);
+        return qwen4_propose(
+            mtp,
+            model,
+            slots,
+            indices,
+            prev_hcs,
+            anchors,
+            ks,
+            stop_ids,
+            vocab_trie,
+            pruned_head,
+        );
     }
     let mut drafts = Vec::with_capacity(n);
     for (i, &idx) in indices.iter().enumerate() {

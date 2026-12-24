@@ -240,23 +240,49 @@ pub fn parse_rmvf(
     Ok(RmvfTable { vocab_size, tokenizer_sha256: tok_sha, token_ids })
 }
 
-/// Read an `RMVF` file from disk (enforcing the `<= 16 MiB` ceiling before reading) and validate it.
-pub fn read_rmvf_file(
+fn read_rmvf_from_file(
     path: &Path,
+    file: std::fs::File,
     expected_vocab_size: usize,
     expected_tok_sha256: &[u8; 32],
 ) -> Result<RmvfTable> {
-    let meta = std::fs::metadata(path)
+    use std::io::Read;
+
+    let meta = file
+        .metadata()
         .map_err(|e| Error::Io(format!("read {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(rmvf_mismatch(path, "expected a regular file"));
+    }
     if meta.len() > RMVF_MAX_FILE_BYTES as u64 {
         return Err(rmvf_mismatch(
             path,
             format!("file size {} exceeds {} byte limit", meta.len(), RMVF_MAX_FILE_BYTES),
         ));
     }
-    let bytes = std::fs::read(path)
+    let cap = usize::try_from(meta.len().min(RMVF_MAX_FILE_BYTES as u64)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take((RMVF_MAX_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|e| Error::Io(format!("read {}: {e}", path.display())))?;
+    if bytes.len() > RMVF_MAX_FILE_BYTES {
+        return Err(rmvf_mismatch(
+            path,
+            format!("file size {} exceeds {} byte limit", bytes.len(), RMVF_MAX_FILE_BYTES),
+        ));
+    }
     parse_rmvf(path, &bytes, expected_vocab_size, expected_tok_sha256)
+}
+
+/// Read an `RMVF` file from disk (enforcing regular-file check and `<= 16 MiB` bounded read) and validate it.
+pub fn read_rmvf_file(
+    path: &Path,
+    expected_vocab_size: usize,
+    expected_tok_sha256: &[u8; 32],
+) -> Result<RmvfTable> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| Error::Io(format!("read {}: {e}", path.display())))?;
+    read_rmvf_from_file(path, file, expected_vocab_size, expected_tok_sha256)
 }
 
 /// Select the base LM-head [`Linear`] used by `model`'s MTP head (falls back to `model.head_linear()`).
@@ -395,7 +421,7 @@ impl PrunedDraftHead {
         let path = table_override
             .map(Path::to_path_buf)
             .unwrap_or_else(|| default_table_path(model_path));
-        match std::fs::metadata(&path) {
+        match std::fs::File::open(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => match mode {
                 PrunedDraftHeadMode::Blocks256 | PrunedDraftHeadMode::Blocks512 => {
                     Err(Error::Io(format!(
@@ -414,8 +440,8 @@ impl PrunedDraftHead {
                 PrunedDraftHeadMode::Off => Ok((None, None)),
             },
             Err(e) => Err(Error::Io(format!("read {}: {e}", path.display()))),
-            Ok(_) => {
-                let table = read_rmvf_file(&path, expected_vocab_size, expected_tok_sha256)?;
+            Ok(file) => {
+                let table = read_rmvf_from_file(&path, file, expected_vocab_size, expected_tok_sha256)?;
                 let pruned = Self::from_linear(base_head, block_count, &table.token_ids)?;
                 Ok((Some(pruned), None))
             }
@@ -441,7 +467,7 @@ impl PrunedDraftHead {
             .unwrap_or_else(|| default_table_path(model_path.or(model.source_dir.as_deref())));
         let tok_sha = tokenizer_sha256(tok);
         let expected_vocab = model.config.vocab_size;
-        match std::fs::metadata(&path) {
+        match std::fs::File::open(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => match mode {
                 PrunedDraftHeadMode::Blocks256 | PrunedDraftHeadMode::Blocks512 => {
                     Err(Error::Io(format!(
@@ -460,8 +486,8 @@ impl PrunedDraftHead {
                 PrunedDraftHeadMode::Off => Ok((None, None)),
             },
             Err(e) => Err(Error::Io(format!("read {}: {e}", path.display()))),
-            Ok(_) => {
-                let table = read_rmvf_file(&path, expected_vocab, &tok_sha)?;
+            Ok(file) => {
+                let table = read_rmvf_from_file(&path, file, expected_vocab, &tok_sha)?;
                 if model.mtp_head().is_none() {
                     return Ok((None, None));
                 }

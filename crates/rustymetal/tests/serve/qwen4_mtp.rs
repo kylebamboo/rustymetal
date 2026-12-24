@@ -294,10 +294,8 @@ fn run_pair(path: &Path, mtp: bool, max_tokens: usize) -> (Vec<String>, u64) {
 }
 
 /// The synthetic MTP head's drafts are rejected, so both batched slots back off after the
-/// 4-step warmup (at most `2 x 4 x 2 = 16` draft tokens, plus a step or two decoded alone while
-/// the other slot prefills or finishes). Re-probing proposes one more token per slot every
-/// `MTP_REPROBE_INTERVAL` (32) undrafted tokens: about 9 per slot over 300 tokens. Without it the
-/// draft count stays near 18; the outputs equal plain greedy decoding either way.
+/// 16-verify EWMA warmup and re-probe with one token every `MTP_REPROBE_INTERVAL` (32) undrafted
+/// tokens; the outputs equal plain greedy decoding either way.
 #[test]
 fn batched_mtp_backs_off_then_reprobes_and_matches_plain_decoding() {
     let max_tokens = 300;
@@ -306,7 +304,346 @@ fn batched_mtp_backs_off_then_reprobes_and_matches_plain_decoding() {
     assert_eq!(d0, 0);
     let (with_mtp, drafted) = run_pair(&model, true, max_tokens);
     assert_eq!(with_mtp, plain, "batched MTP changed the greedy outputs");
-    assert!(drafted >= 16 + 2 * 6, "backed-off batched slots never re-probed MTP: {drafted} draft tokens");
+    assert!(drafted >= 2 * 16 * 3 + 2 * 5, "backed-off batched slots never completed warmup + reprobe: {drafted} draft tokens");
+    assert!(drafted < 2 * 200, "backed-off batched slots never backed off after warmup: {drafted} draft tokens");
+}
+
+/// Two short-context non-grammar batched slots configured at `K=3` must honor EWMA's 16-verify
+/// warmup (NOT drop to `K=0` after 4 rejected verifies) while matching plain decoding bit-exact.
+#[test]
+fn batched_mtp_ewma_honors_16_step_warmup_on_dual_slot_serve() {
+    let max_tokens = 24;
+    let model = model_file();
+    let (plain, d0) = run_pair(&model, false, max_tokens);
+    assert_eq!(d0, 0);
+    let (with_mtp, drafted) = run_pair(&model, true, max_tokens);
+    assert_eq!(with_mtp, plain, "batched EWMA warmup changed greedy outputs");
+    // Legacy 4-step non-grammar limiter capped 2 rejecting slots at ~2*4*2 = 16 draft tokens.
+    // EWMA's 16-verify warmup at cap=3 proposes ~2*16*3 = 96 draft tokens.
+    assert!(
+        drafted >= 2 * 12 * 3,
+        "batched EWMA warmup must stay active past 4 rejected verifies (got {drafted} draft tokens)"
+    );
+}
+
+/// Dual-slot Qwen4 `PrunedDraftHead`:
+/// 1. Direct `propose_draft_batch_with_head` with a subset excluding `a..z` (`97..=122`) changes
+///    the greedy slot's draft argmax to a remapped subset token (matching single-slot bit-exact),
+///    while keeping both a sampled (`allow_pruned = false`) sibling and an active
+///    `DraftMaskPlan::Multiple` grammar sibling on full logits.
+/// 2. End-to-end dual-slot `serve_with_listener` (`slots: 2`, `PrunedDraftHeadMode::Blocks256`)
+///    keeps target emissions identical to `Off` across concurrent greedy + sampled and greedy +
+///    grammar pairs.
+#[test]
+fn batched_qwen4_pruned_head_remaps_greedy_bypasses_sampled_and_grammar_and_matches_target() {
+    use rustymetal::grammar::{GrammarActivation, GrammarSession, VocabByteTrie, compile_gbnf};
+    use rustymetal::kvcache::KvCacheConfig;
+    use rustymetal::mtp::{
+        PrunedDraftHead, PrunedDraftHeadMode, encode_rmvf, pruned_head_tokenizer_sha256,
+    };
+
+    let model_path = model_file();
+    let tok = tokenizer();
+    let model = Gguf::open(&model_path, Device::Gpu).unwrap().load_model().unwrap();
+    let mtp = model.qwen4.as_ref().unwrap().mtp.as_ref().unwrap();
+    // Subset excludes `a..z` (`97..=122`, which `output.weight` boosts) so pruning measurably
+    // changes the greedy draft argmax.
+    let subset: Vec<u32> = (10u32..74).collect();
+    let tbl_path = TmpPath::new("q4_pruned_rmvf", "bin");
+    std::fs::write(&tbl_path, encode_rmvf(V as u32, pruned_head_tokenizer_sha256(&tok), &subset)).unwrap();
+    let (pruned_opt, warn) = PrunedDraftHead::load_for_model(
+        PrunedDraftHeadMode::Blocks256,
+        Some(&tbl_path),
+        None,
+        &model,
+        &tok,
+    )
+    .unwrap();
+    assert!(warn.is_none());
+    let pruned = pruned_opt.expect("Qwen4 MTP model must gather PrunedDraftHead");
+
+    // Seed two distinct `[1, 1, Hc=4, D=64]` residual states and MTP KV caches.
+    let mut rng = Rng(0x7177_3450_5255);
+    let hc0 = rustymetal::Array::from_slice(&rng.vec(4 * 64, 0.5), &[1, 1, 4, 64], Device::Gpu).unwrap();
+    let hc1 = rustymetal::Array::from_slice(&rng.vec(4 * 64, 0.5), &[1, 1, 4, 64], Device::Gpu).unwrap();
+    let mut base_st0 = rustymetal::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+    let mut base_st1 = rustymetal::qwen4::Qwen4MtpState::new(KvCacheConfig::default());
+    mtp.populate_state_only(&model, &hc0, &[97], &mut base_st0).unwrap();
+    mtp.populate_state_only(&model, &hc1, &[98], &mut base_st1).unwrap();
+    let mut seed_roots = base_st0.arrays();
+    seed_roots.extend(base_st1.arrays());
+    rustymetal::eval(&seed_roots).unwrap();
+    let anchors = [97u32, 98u32];
+    let ks = [2usize, 2usize];
+    let stops = [257u32];
+
+    // Full-vocab baseline for both slots.
+    let (mut f0, mut f1) = (base_st0.clone(), base_st1.clone());
+    let full_batch = mtp
+        .propose_draft_batch(
+            &model,
+            &[&hc0, &hc1],
+            &anchors,
+            &mut [&mut f0, &mut f1],
+            &stops,
+            &ks,
+            vec![None, None],
+        )
+        .unwrap();
+    assert!(!full_batch[0].is_empty() && !full_batch[1].is_empty());
+    assert!(
+        !subset.contains(&full_batch[0][0]),
+        "fixture full-vocab draft argmax ({}) must lie outside subset so pruning changes it",
+        full_batch[0][0]
+    );
+
+    // Single-slot pruned reference for slot 0.
+    let mut seq_p0 = base_st0.clone();
+    let seq_pruned_0 = mtp
+        .propose_draft_with_sampling_and_head(
+            &model,
+            &hc0,
+            anchors[0],
+            &mut seq_p0,
+            &stops,
+            ks[0],
+            None,
+            None,
+            0.0,
+            Some(&pruned),
+        )
+        .unwrap();
+    assert!(!seq_pruned_0.is_empty());
+    assert!(subset.contains(&seq_pruned_0[0]), "pruned draft must come from subset");
+    assert_ne!(seq_pruned_0[0], full_batch[0][0], "pruned subset must change greedy draft argmax");
+
+    // Case 1: Dual-slot [greedy (pruned), sampled (allow_pruned = false -> full head)].
+    let (mut s0, mut s1) = (base_st0.clone(), base_st1.clone());
+    let mixed_sampled = mtp
+        .propose_draft_batch_with_head(
+            &model,
+            &[&hc0, &hc1],
+            &anchors,
+            &mut [&mut s0, &mut s1],
+            &stops,
+            &ks,
+            vec![None, None],
+            Some(&pruned),
+            &[true, false],
+        )
+        .unwrap();
+    assert_eq!(mixed_sampled[0], seq_pruned_0, "greedy batched Qwen4 slot must use PrunedDraftHead");
+    assert_eq!(mixed_sampled[1], full_batch[1], "sampled sibling must bypass PrunedDraftHead to full head");
+
+    // Case 2: Dual-slot [greedy (pruned), active Multiple grammar ("a"|"b"|"c" -> full head)].
+    let trie = VocabByteTrie::build(&tok, &stops, V).unwrap();
+    let gbnf = compile_gbnf(r#"root ::= ("a" | "b" | "c")+"#).unwrap();
+    let mut gs_seq = GrammarSession::new(&gbnf, GrammarActivation::OnAnswerStart, true, V).unwrap();
+    let mut seq_g1 = base_st1.clone();
+    let seq_gram_1 = {
+        let mut pr = gs_seq.draft_probe();
+        mtp.propose_draft_with_sampling_and_head(
+            &model,
+            &hc1,
+            anchors[1],
+            &mut seq_g1,
+            &stops,
+            ks[1],
+            Some((&mut pr, &trie)),
+            None,
+            0.0,
+            Some(&pruned),
+        )
+        .unwrap()
+    };
+    assert!(!seq_gram_1.is_empty());
+    assert!(
+        seq_gram_1.iter().all(|t| matches!(t, 97..=99)),
+        "active Multiple grammar must select from full head (a|b|c), got {seq_gram_1:?}"
+    );
+    let mut gs_bat = GrammarSession::new(&gbnf, GrammarActivation::OnAnswerStart, true, V).unwrap();
+    let (mut g0, mut g1) = (base_st0.clone(), base_st1.clone());
+    let mixed_gram = {
+        let mut pr = gs_bat.draft_probe();
+        mtp.propose_draft_batch_with_head(
+            &model,
+            &[&hc0, &hc1],
+            &anchors,
+            &mut [&mut g0, &mut g1],
+            &stops,
+            &ks,
+            vec![None, Some((&mut pr, &trie))],
+            Some(&pruned),
+            &[true, true],
+        )
+        .unwrap()
+    };
+    assert_eq!(mixed_gram[0], seq_pruned_0, "greedy sibling must still use PrunedDraftHead alongside grammar slot");
+    assert_eq!(mixed_gram[1], seq_gram_1, "active Multiple grammar sibling must bypass PrunedDraftHead");
+
+    // Case 3: Single-eligible-slot batch (`b == 1`) also respects `allow_pruned_per_slot`.
+    let mut b1_p = base_st0.clone();
+    let d_b1_p = mtp
+        .propose_draft_batch_with_head(
+            &model,
+            &[&hc0],
+            &[anchors[0]],
+            &mut [&mut b1_p],
+            &stops,
+            &[ks[0]],
+            vec![None],
+            Some(&pruned),
+            &[true],
+        )
+        .unwrap();
+    assert_eq!(d_b1_p[0], seq_pruned_0, "b==1 propose_draft_batch_with_head must honor pruned_head");
+    let mut b1_f = base_st0.clone();
+    let d_b1_f = mtp
+        .propose_draft_batch_with_head(
+            &model,
+            &[&hc0],
+            &[anchors[0]],
+            &mut [&mut b1_f],
+            &stops,
+            &[ks[0]],
+            vec![None],
+            Some(&pruned),
+            &[false],
+        )
+        .unwrap();
+    assert_eq!(d_b1_f[0], full_batch[0], "b==1 propose_draft_batch_with_head must honor allow_pruned=false");
+
+    // Case 4: Full dual-slot `serve_with_listener` HTTP parity (`Blocks256` vs `Off`).
+    let run_serve = |mode: PrunedDraftHeadMode, tbl: Option<PathBuf>| -> (String, String, String, String, u64) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let path_c = model_path.to_path_buf();
+        let jh = std::thread::spawn(move || {
+            let m = Gguf::open(&path_c, Device::Gpu).unwrap().load_model().unwrap();
+            let cfg = ServeConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                slots: 2,
+                ctx_size: 512,
+                alias: "q4-pruned".into(),
+                reasoning_split: false,
+                metrics: true,
+                mtp_draft_k: Some(3),
+                spec: SpecConfig { ngram: Some(false), ..SpecConfig::default() },
+                pruned_draft_head: mode,
+                pruned_draft_head_table: tbl,
+                ..ServeConfig::default()
+            };
+            let (_, res) = serve_with_listener(listener, &m, &tokenizer(), cfg, Some(tx)).unwrap();
+            res.unwrap();
+        });
+        let h = rx.recv().unwrap();
+        let addr = h.local_addr();
+        let post = |body: String| -> String {
+            let j = json::parse(&http(addr, "POST", "/v1/completions", &body)).unwrap();
+            j.get("choices").unwrap().as_array().unwrap()[0].get("text").unwrap().as_str().unwrap().to_string()
+        };
+        let (g_out, s_out) = std::thread::scope(|sc| {
+            let b0 = format!(
+                "{{\"prompt\":{},\"max_tokens\":10,\"temperature\":0,\"cache_prompt\":false}}",
+                rustymetal::serve::chat::json_quote(PROMPTS[0])
+            );
+            let b1 = format!(
+                "{{\"prompt\":{},\"max_tokens\":10,\"temperature\":0.8,\"top_k\":40,\"seed\":7,\"cache_prompt\":false}}",
+                rustymetal::serve::chat::json_quote(PROMPTS[1])
+            );
+            let h0 = sc.spawn(move || post(b0));
+            let h1 = sc.spawn(move || post(b1));
+            (h0.join().unwrap(), h1.join().unwrap())
+        });
+        let (g2_out, gram_out) = std::thread::scope(|sc| {
+            let b0 = format!(
+                "{{\"prompt\":{},\"max_tokens\":10,\"temperature\":0,\"cache_prompt\":false}}",
+                rustymetal::serve::chat::json_quote(PROMPTS[0])
+            );
+            let b1 = format!(
+                "{{\"prompt\":{},\"max_tokens\":10,\"temperature\":0,\"grammar\":\"root ::= (\\\"a\\\" | \\\"b\\\" | \\\"c\\\")+\",\"cache_prompt\":false}}",
+                rustymetal::serve::chat::json_quote(PROMPTS[1])
+            );
+            let h0 = sc.spawn(move || post(b0));
+            let h1 = sc.spawn(move || post(b1));
+            (h0.join().unwrap(), h1.join().unwrap())
+        });
+        let d = drafted(addr, 4);
+        h.shutdown();
+        jh.join().unwrap();
+        (g_out, s_out, g2_out, gram_out, d)
+    };
+
+    let off = run_serve(PrunedDraftHeadMode::Off, None);
+    let pruned_res = run_serve(PrunedDraftHeadMode::Blocks256, Some(tbl_path.to_path_buf()));
+    assert_eq!(pruned_res.0, off.0, "dual-slot greedy emission changed under PrunedDraftHead");
+    assert_eq!(pruned_res.1, off.1, "dual-slot sampled sibling emission changed under PrunedDraftHead");
+    assert_eq!(pruned_res.2, off.2, "dual-slot greedy emission alongside grammar changed under PrunedDraftHead");
+    assert_eq!(pruned_res.3, off.3, "dual-slot grammar sibling emission changed under PrunedDraftHead");
+    assert!(pruned_res.4 > 0, "batched Qwen4 serve with PrunedDraftHead must propose drafts");
+}
+
+/// High-concurrency serving (`slots = 17`: 16-slot batch chunk + 1 leftover singleton routed
+/// through `route_to_fallback -> step_slot -> mtp_verify_step`) must thread live concurrency
+/// `active_slots` into both the batched path and the fallback `mtp_verify_step` path so
+/// `ewma_depth_cap(..., active_slots >= 9) == 0` caps drafting instead of hardcoding `1`.
+#[test]
+fn fallback_mtp_serve_threads_live_concurrency_cap() {
+    let model_path = model_file();
+    let run_concurrent = |slots: usize, n_reqs: usize, mtp: bool| -> (Vec<String>, u64) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let path_c = model_path.to_path_buf();
+        let jh = std::thread::spawn(move || {
+            let m = Gguf::open(&path_c, Device::Gpu).unwrap().load_model().unwrap();
+            let cfg = ServeConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                slots,
+                ctx_size: 256,
+                prefill_chunk: 4,
+                alias: "q4-conc".into(),
+                reasoning_split: false,
+                metrics: true,
+                mtp_draft_k: if mtp { Some(3) } else { Some(0) },
+                spec: SpecConfig { ngram: Some(false), ..SpecConfig::default() },
+                ..ServeConfig::default()
+            };
+            let (_, res) = serve_with_listener(listener, &m, &tokenizer(), cfg, Some(tx)).unwrap();
+            res.unwrap();
+        });
+        let h = rx.recv().unwrap();
+        let addr = h.local_addr();
+        let prompt = "the quick brown fox jumps over the lazy dog again";
+        let outs: Vec<String> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..n_reqs)
+                .map(|_| sc.spawn(move || complete(addr, prompt, 10)))
+                .collect();
+            hs.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let d = drafted(addr, n_reqs as u64);
+        h.shutdown();
+        jh.join().unwrap();
+        (outs, d)
+    };
+
+    let (plain_1, _) = run_concurrent(1, 1, false);
+    let (mtp_1, d1) = run_concurrent(1, 1, true);
+    assert_eq!(mtp_1, plain_1);
+    assert!(d1 >= 20, "single slot must draft at K=3 (got {d1})");
+
+    // 17 concurrent slots (`MAX_DECODE_BATCH = 16` + 1 leftover singleton routed to fallback
+    // `step_slot -> mtp_verify_step`): live concurrency (`>= 9`) caps EWMA depth to `0` while
+    // slots overlap, keeping total drafts far below `17 * d1` and matching plain greedy outputs.
+    let (mtp_17, d17) = run_concurrent(17, 17, true);
+    for out in &mtp_17 {
+        assert_eq!(out, &plain_1[0], "17-slot concurrent MTP changed greedy output");
+    }
+    assert!(
+        d17 < 8 * d1,
+        "live concurrency cap must throttle 17-slot batch + fallback singleton (1-slot={d1}, 17-slot={d17})"
+    );
 }
 
 /// `generate --image --mtp`: the MTP prefill chunks never split an image (here a 6-token image
