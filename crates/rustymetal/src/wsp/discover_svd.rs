@@ -182,7 +182,8 @@ pub(crate) fn gram_transient_peak_bytes(
     let r_bytes = m_max.checked_mul(n_max)?.checked_mul(8)?;
     let strip_x = n_max.checked_mul(strip_w)?.checked_mul(8)?;
     let a_pos = p_max.checked_mul(n_max)?.checked_mul(8)?;
-    let e_pos = p_max.checked_mul(m_max)?.checked_mul(8)?;
+    let lam_pos = p_max.checked_mul(8)?;
+    let e_pos = p_max.checked_mul(m_max)?.checked_mul(8)?.checked_add(lam_pos)?;
     let mb = p_max.clamp(1, F_POS_MICRO_BATCH);
     let band_rows = (MAX_WEIGHT_BAND_BYTES / (in_dim.max(1).checked_mul(4)?)).clamp(1, out_dim.max(1));
     let p3_band_stage = weight_band_stage_bytes(band_rows, in_dim, mb, true)?;
@@ -200,11 +201,13 @@ pub(crate) fn gram_transient_peak_bytes(
     let p1_extract = mu_b.checked_add(tsqr_stack)?.checked_add(r_bytes)?;
     let p1 = p1_strip.max(p1_extract);
 
-    // Phase 2: mu_b + r_mat + max(c_diff + eigh(m), eigh(m) + a_pos + e_pos).
+    // Phase 2: mu_b + r_mat + s_weights + max(c_diff + eigh(m), eigh(m) + a_pos + e_pos + lam_pos).
+    let s_weights_b = n_max.checked_mul(8)?;
     let c_diff = m_max.checked_mul(m_max)?.checked_mul(8)?;
     let eigh_m = eigh_work_bytes(m_max)?;
     let p2 = mu_b
         .checked_add(r_bytes)?
+        .checked_add(s_weights_b)?
         .checked_add(eigh_m)?
         .checked_add(c_diff.max(a_pos.checked_add(e_pos)?))?;
 
@@ -461,15 +464,30 @@ pub(super) fn tsqr_positive_contrast_coords_t0(
         return Ok(TsqrPositiveModes { a_pos: Vec::new(), e_pos: Vec::new(), lam_pos: Vec::new() });
     }
 
-    let a_pos_bytes = p * n * 8;
-    let e_pos_bytes = if keep_e_pos { p * m * 8 } else { 0 };
-    if let Err(e) = tracker.reserve_transient(a_pos_bytes + e_pos_bytes) {
+    let sizes = p
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(8))
+        .and_then(|ap| {
+            let ep = if keep_e_pos {
+                p.checked_mul(m.checked_add(1)?)?.checked_mul(8)?
+            } else {
+                0
+            };
+            Some((ap, ep, ap.checked_add(ep)?))
+        });
+    let Some((a_pos_bytes, e_pos_bytes, total_pos_bytes)) = sizes else {
+        drop(e_vecs);
+        drop(c_evals);
+        tracker.release_transient(eigh_bytes);
+        return Err(Error::Format("wsp discover: a_pos/e_pos size overflow".into()));
+    };
+    if let Err(e) = tracker.reserve_transient(total_pos_bytes) {
         drop(e_vecs);
         drop(c_evals);
         tracker.release_transient(eigh_bytes);
         return Err(e);
     }
-    let build_res = (|| -> Result<Vec<Vec<f64>>> {
+    let build_res = (|| -> Result<(Vec<Vec<f64>>, Vec<f64>)> {
         let mut a_pos = Vec::with_capacity(p);
         for k in 0..p {
             let inv_sl = 1.0_f64 / sqrt_f64(c_evals[k]);
@@ -482,10 +500,17 @@ pub(super) fn tsqr_positive_contrast_coords_t0(
             }
             a_pos.push(ak);
         }
-        Ok(a_pos)
+        let lam_pos = if keep_e_pos {
+            let mut lp = try_vec_f64(p, "lam_pos")?;
+            lp.copy_from_slice(&c_evals[..p]);
+            lp
+        } else {
+            Vec::new()
+        };
+        Ok((a_pos, lam_pos))
     })();
-    let a_pos = match build_res {
-        Ok(a) => a,
+    let (a_pos, lam_pos) = match build_res {
+        Ok(pair) => pair,
         Err(e) => {
             drop(e_vecs);
             drop(c_evals);
@@ -493,11 +518,10 @@ pub(super) fn tsqr_positive_contrast_coords_t0(
             return Err(e);
         }
     };
-    let (e_pos, lam_pos) = if keep_e_pos {
-        let ep: Vec<Vec<f64>> = (0..p).map(|k| std::mem::take(&mut e_vecs[k])).collect();
-        (ep, c_evals[..p].to_vec())
+    let e_pos = if keep_e_pos {
+        (0..p).map(|k| std::mem::take(&mut e_vecs[k])).collect()
     } else {
-        (Vec::new(), Vec::new())
+        Vec::new()
     };
     drop(e_vecs);
     drop(c_evals);

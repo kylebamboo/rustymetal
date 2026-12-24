@@ -366,7 +366,30 @@ pub(crate) fn solve_gram_contrastive_t0(
     };
     let inv_h = if nh > 0 { w_cur / (nh as f64) } else { 0.0 };
     let inv_b = if nb > 0 { w_cur / (nb as f64) } else { 0.0 };
-    let mut s_weights = vec![0.0_f64; n];
+    let s_weights_bytes = match n.checked_mul(8) {
+        Some(b) => b,
+        None => {
+            drop(r_mat);
+            drop(mu_b);
+            tracker.release_transient(mu_bytes + r_bytes);
+            return Err(Error::Format("wsp discover: s_weights size overflow".into()));
+        }
+    };
+    if let Err(e) = tracker.reserve_transient(s_weights_bytes) {
+        drop(r_mat);
+        drop(mu_b);
+        tracker.release_transient(mu_bytes + r_bytes);
+        return Err(e);
+    }
+    let mut s_weights = match try_vec_f64(n, "s_weights") {
+        Ok(v) => v,
+        Err(e) => {
+            drop(r_mat);
+            drop(mu_b);
+            tracker.release_transient(s_weights_bytes + mu_bytes + r_bytes);
+            return Err(e);
+        }
+    };
     for slot in &mut s_weights[..nh] {
         *slot = inv_h;
     }
@@ -380,9 +403,12 @@ pub(crate) fn solve_gram_contrastive_t0(
 
     // Phase 2: Exact TSQR positive-contrast `C_diff = R S R^T` (zero unsigned Gram cutoff).
     let keep_e_pos = !is_final_visit;
-    let TsqrPositiveModes { a_pos, e_pos, lam_pos } = match tsqr_positive_contrast_coords_t0(
+    let p2_res = tsqr_positive_contrast_coords_t0(
         &r_mat, m, n, &s_weights, energy_ref, keep_e_pos, tracker,
-    ) {
+    );
+    drop(s_weights);
+    tracker.release_transient(s_weights_bytes);
+    let TsqrPositiveModes { a_pos, e_pos, lam_pos } = match p2_res {
         Ok(modes) => modes,
         Err(e) => {
             drop(r_mat);
@@ -402,7 +428,7 @@ pub(crate) fn solve_gram_contrastive_t0(
         return empty_outcome(tracker);
     }
     let a_pos_bytes = p * n * 8;
-    let e_pos_bytes = if keep_e_pos { p * m * 8 } else { 0 };
+    let e_pos_bytes = if keep_e_pos { p * (m + 1) * 8 } else { 0 };
     // On final visit, `r_mat` is no longer needed once `a_pos` is built.
     let r_opt = if is_final_visit {
         drop(r_mat);
@@ -417,6 +443,11 @@ pub(crate) fn solve_gram_contrastive_t0(
     if !is_final_visit && p <= rank {
         let out_bytes = p * in_dim * 8;
         if let Err(e) = tracker.reserve_transient(out_bytes) {
+            drop(a_pos);
+            drop(e_pos);
+            drop(lam_pos);
+            drop(r_opt);
+            drop(mu_b);
             tracker.release_transient(a_pos_bytes + e_pos_bytes + mu_bytes + r_bytes);
             return Err(e);
         }
@@ -428,6 +459,11 @@ pub(crate) fn solve_gram_contrastive_t0(
             reconstruct_f64_cols(batch, &mu_b, &a_pos, &mut carry_cols, tracker)?;
             Ok(carry_cols)
         })();
+        drop(a_pos);
+        drop(e_pos);
+        drop(lam_pos);
+        drop(r_opt);
+        drop(mu_b);
         tracker.release_transient(a_pos_bytes + e_pos_bytes + mu_bytes + r_bytes);
         return match res {
             Ok(carry_cols) => Ok(GramSolveOutcome::Carry { carry_cols }),
@@ -584,6 +620,7 @@ pub(crate) fn solve_gram_contrastive_t0(
     let dropped_v_bytes = v_bytes.saturating_sub(kept_carry_bytes);
     drop(b_cols);
     drop(e_pos);
+    drop(lam_pos);
     drop(r_opt);
     tracker.release_transient(dropped_v_bytes + br_bytes + e_pos_bytes + r_bytes);
     Ok(GramSolveOutcome::Carry { carry_cols })
