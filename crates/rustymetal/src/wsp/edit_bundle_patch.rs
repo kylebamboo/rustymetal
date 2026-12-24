@@ -2,9 +2,10 @@
 //! report formatter for `edit.safetensors` bundles (`< 500 MiB` peak RAM, zero GPU init).
 
 use super::io::{
-    STREAM_CHUNK_BYTES, StagedGuard, check_distinct_dirs, discover_shards_and_map,
-    patch_native_float_bytes, random_hex_16, read_config_num_layers,
-    read_config_weight_block_size, stage_cow_or_copy, write_bytes_at_chunked,
+    STREAM_CHUNK_BYTES, check_distinct_dirs, create_stage_dir, discover_shards_and_map,
+    patch_native_float_bytes, publish_stage_dir, random_hex_16, read_config_num_layers,
+    read_config_weight_block_size, split_publish_target, stage_all_sidecars,
+    stage_file_cow_or_copy, sync_staged_file, validate_publish_target, write_staged_tensor_bytes,
 };
 use super::targets::candidate_weight_names;
 use super::{EditBundle, EditBundleEntry, EditRegionScale};
@@ -101,13 +102,49 @@ struct PlannedTensorPatch<'a> {
 
 /// Offline streaming APFS CoW shard patcher applying an `edit.safetensors` [`EditBundle`] to a
 /// Hugging Face safetensors directory (`src_dir` -> `out_dir`) with `< 500 MiB` peak RAM and zero
-/// GPU initialization.
+/// GPU initialization. Stages the complete output directory in a sibling temporary directory and
+/// publishes it atomically in a single directory `rename` commit point.
 pub fn patch_safetensors_dir_from_edit_bundle(
     src_dir: &Path,
     bundle: &EditBundle,
     out_dir: &Path,
     opts: &PatchEditBundleOpts,
 ) -> Result<EditBundlePatchReport> {
+    opts.patch_safetensors_dir_with_sidecars(src_dir, bundle, out_dir, |_| Ok(Vec::new()))
+}
+
+impl PatchEditBundleOpts {
+    /// Patch `src_dir` with `bundle`, staging all modified shards, untouched shards, auxiliary
+    /// files, and caller-generated sidecars (e.g. `wsp_patch_report.json` / `patch_manifest.json`)
+    /// inside a sibling temporary directory before publishing `out_dir` atomically in a single
+    /// directory `rename` commit point.
+    pub fn patch_safetensors_dir_with_sidecars<F>(
+        &self,
+        src_dir: &Path,
+        bundle: &EditBundle,
+        out_dir: &Path,
+        build_sidecars: F,
+    ) -> Result<EditBundlePatchReport>
+    where
+        F: FnOnce(&EditBundlePatchReport) -> Result<Vec<(String, Vec<u8>)>>,
+    {
+        self.patch_safetensors_dir_with_hooks(src_dir, bundle, out_dir, build_sidecars, |_| Ok(()))
+    }
+
+    #[doc(hidden)]
+    pub fn patch_safetensors_dir_with_hooks<F, H>(
+        &self,
+        src_dir: &Path,
+        bundle: &EditBundle,
+        out_dir: &Path,
+        build_sidecars: F,
+        mut on_stage_event: H,
+    ) -> Result<EditBundlePatchReport>
+    where
+        F: FnOnce(&EditBundlePatchReport) -> Result<Vec<(String, Vec<u8>)>>,
+        H: FnMut(&str) -> Result<()>,
+    {
+    let opts = self;
     opts.region_scale.validate()?;
     if bundle.entries.is_empty() {
         return Err(Error::InvalidArgument("edit bundle contains no entries".into()));
@@ -314,15 +351,20 @@ pub fn patch_safetensors_dir_from_edit_bundle(
     }
     aux_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
-    let canon_out_dir = std::fs::canonicalize(out_dir)
-        .map_err(|e| Error::Io(format!("{}: {e}", out_dir.display())))?;
-    let dst_dir_fd = File::open(&canon_out_dir)
-        .map_err(|e| Error::Io(format!("{}: {e}", canon_out_dir.display())))?;
+    let (raw_parent, out_leaf) = split_publish_target(out_dir, &resolved_out)?;
+    validate_publish_target(&raw_parent.join(&out_leaf), out_dir)?;
+    if !raw_parent.exists() {
+        std::fs::create_dir_all(&raw_parent)
+            .map_err(|e| Error::Io(format!("{}: {e}", raw_parent.display())))?;
+    }
+    let canon_parent = std::fs::canonicalize(&raw_parent)
+        .map_err(|e| Error::Io(format!("{}: {e}", raw_parent.display())))?;
+    let publish_target = canon_parent.join(&out_leaf);
+    validate_publish_target(&publish_target, out_dir)?;
 
     let rand = random_hex_16();
-    let mut guard = StagedGuard::new();
+    let (mut stage_guard, stage_dir, stage_dir_fd, stage_id) =
+        create_stage_dir(&canon_parent, &rand)?;
     let mut copy_buf = vec![0u8; STREAM_CHUNK_BYTES];
 
     let mut staged_shards: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -334,20 +376,19 @@ pub fn patch_safetensors_dir_from_edit_bundle(
             untouched_shards.push(shard.clone());
             continue;
         }
-        let tmp = stage_cow_or_copy(
+        let staged = stage_file_cow_or_copy(
             canon_src_shard,
-            &canon_out_dir,
-            &dst_dir_fd,
-            &rand,
+            &stage_dir,
+            &stage_dir_fd,
+            shard,
             is_touched,
             opts.copy_shards,
-            &mut guard,
             &mut copy_buf,
         )?;
         if !is_touched {
             shards_cloned += 1;
         }
-        staged_shards.insert(shard.clone(), tmp);
+        staged_shards.insert(shard.clone(), staged);
     }
 
     let mut digest_hasher = Sha256::new();
@@ -401,24 +442,13 @@ pub fn patch_safetensors_dir_from_edit_bundle(
                 .map_err(|e| {
                     Error::InvalidArgument(format!("MXFP8 patch failed for {}: {e}", plan.hf_weight_name))
                 })?;
-                let w_file = OpenOptions::new()
-                    .write(true)
-                    .custom_flags(O_NOFOLLOW)
-                    .open(w_staged_path)
-                    .map_err(|e| Error::Io(format!("{}: {e}", w_staged_path.display())))?;
-                write_bytes_at_chunked(
-                    &w_file,
+                write_staged_tensor_bytes(
                     w_staged_path,
                     (plan.weight_data_start + plan.weight_info.begin) as u64,
                     &w_bytes,
                 )?;
-                let s_file = OpenOptions::new()
-                    .write(true)
-                    .custom_flags(O_NOFOLLOW)
-                    .open(s_staged_path)
-                    .map_err(|e| Error::Io(format!("{}: {e}", s_staged_path.display())))?;
-                write_bytes_at_chunked(
-                    &s_file,
+                on_stage_event("after_weight_write")?;
+                write_staged_tensor_bytes(
                     s_staged_path,
                     (*scale_data_start + scale_info.begin) as u64,
                     &s_bytes,
@@ -494,24 +524,13 @@ pub fn patch_safetensors_dir_from_edit_bundle(
                     }
                     ("FP8_BF16SCALE", audit)
                 };
-                let w_file = OpenOptions::new()
-                    .write(true)
-                    .custom_flags(O_NOFOLLOW)
-                    .open(w_staged_path)
-                    .map_err(|e| Error::Io(format!("{}: {e}", w_staged_path.display())))?;
-                write_bytes_at_chunked(
-                    &w_file,
+                write_staged_tensor_bytes(
                     w_staged_path,
                     (plan.weight_data_start + plan.weight_info.begin) as u64,
                     &w_bytes,
                 )?;
-                let s_file = OpenOptions::new()
-                    .write(true)
-                    .custom_flags(O_NOFOLLOW)
-                    .open(s_staged_path)
-                    .map_err(|e| Error::Io(format!("{}: {e}", s_staged_path.display())))?;
-                write_bytes_at_chunked(
-                    &s_file,
+                on_stage_event("after_weight_write")?;
+                write_staged_tensor_bytes(
                     s_staged_path,
                     (*scale_data_start + scale_info.begin) as u64,
                     &s_raw,
@@ -528,13 +547,7 @@ pub fn patch_safetensors_dir_from_edit_bundle(
                     &plan.entry.q_f64,
                     plan.entry.rank,
                 )?;
-                let w_file = OpenOptions::new()
-                    .write(true)
-                    .custom_flags(O_NOFOLLOW)
-                    .open(w_staged_path)
-                    .map_err(|e| Error::Io(format!("{}: {e}", w_staged_path.display())))?;
-                write_bytes_at_chunked(
-                    &w_file,
+                write_staged_tensor_bytes(
                     w_staged_path,
                     (plan.weight_data_start + plan.weight_info.begin) as u64,
                     &w_bytes,
@@ -561,49 +574,29 @@ pub fn patch_safetensors_dir_from_edit_bundle(
     }
 
     for shard in &touched_shards {
-        let p = &staged_shards[shard];
-        let f = OpenOptions::new()
-            .write(true)
-            .custom_flags(O_NOFOLLOW)
-            .open(p)
-            .map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
-        f.sync_all().map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
+        sync_staged_file(&staged_shards[shard], true)?;
     }
 
-    let mut staged_aux: Vec<(String, PathBuf)> = Vec::new();
+    let mut staged_aux_names: BTreeSet<String> = BTreeSet::new();
     if !opts.dirty_shards_only {
-        staged_aux.reserve(aux_files.len());
         for (fname, canon_src_aux) in &aux_files {
-            let tmp = stage_cow_or_copy(
+            let _ = stage_file_cow_or_copy(
                 canon_src_aux,
-                &canon_out_dir,
-                &dst_dir_fd,
-                &rand,
+                &stage_dir,
+                &stage_dir_fd,
+                fname,
                 false,
                 opts.copy_shards,
-                &mut guard,
                 &mut copy_buf,
             )?;
-            staged_aux.push((fname.clone(), tmp));
+            staged_aux_names.insert(fname.clone());
         }
     }
-
-    for (shard, tmp) in &staged_shards {
-        let dst = canon_out_dir.join(shard);
-        std::fs::rename(tmp, &dst).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
-        guard.disarm(tmp);
-    }
-    for (fname, tmp) in &staged_aux {
-        let dst = canon_out_dir.join(fname);
-        std::fs::rename(tmp, &dst).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
-        guard.disarm(tmp);
-    }
-    let _ = sync_parent_dir_with(&canon_out_dir, |dir| File::open(dir).and_then(|f| f.sync_all()))?;
+    on_stage_event("after_shards_synced")?;
 
     let wsp_patch_digest = digest_hasher.finalize_hex();
     let dirty_shards: Vec<String> = touched_shards.into_iter().collect();
-
-    Ok(EditBundlePatchReport {
+    let report = EditBundlePatchReport {
         wsp_patch_digest,
         dirty_shards_only: opts.dirty_shards_only,
         shards_patched: dirty_shards.len(),
@@ -611,7 +604,21 @@ pub fn patch_safetensors_dir_from_edit_bundle(
         dirty_shards,
         untouched_shards,
         tensors: reports,
-    })
+    };
+
+    let sidecars = build_sidecars(&report)?;
+    stage_all_sidecars(&stage_dir, &sidecars, &canon_shards, &staged_aux_names)?;
+
+    drop(stage_dir_fd);
+    let _ = sync_parent_dir_with(&stage_dir, |dir| {
+        OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(dir).and_then(|f| f.sync_all())
+    })?;
+    on_stage_event("before_dir_publish")?;
+    publish_stage_dir(&mut stage_guard, &stage_dir, stage_id, &publish_target, out_dir)?;
+    let _ = sync_parent_dir_with(&canon_parent, |dir| File::open(dir).and_then(|f| f.sync_all()))?;
+
+    Ok(report)
+    }
 }
 
 fn json_num(v: f64) -> String {

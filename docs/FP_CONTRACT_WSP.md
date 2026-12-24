@@ -1110,14 +1110,19 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   fails, it returns `Error::Internal`, marks the model mutated, clears the digest and
   advances `wsp_edit_epoch`. A successful apply inside an outer snapshot can still
   be rolled back through the normal session rules in §8.4.
-- The HF patcher refuses a source-aliasing output directory. It reads target bytes
-  without mmap (including raw one-byte `F8_E8M0`) and patches staged CoW shards.
-  Copy fallback covers `EPERM`, `EACCES`, `EXDEV`, `EINVAL`, `ENOTSUP` and `ENOSYS`;
-  `--copy-shards` forces streaming copies. It stages shard and auxiliary data before
-  publishing files through individual renames. An error during publication can leave
-  files already renamed in place. The CLI writes the report and optional dirty-shard
-  manifest after shard publication. HF patching still processes zero-gain entries.
-  Dirty-only output omits untouched shards and
+- The HF patcher refuses a source-aliasing output directory and refuses existing
+  symlinks, non-directory paths, and non-empty output directories. It reads target
+  bytes without mmap (including raw one-byte `F8_E8M0`) and patches shards staged
+  inside a sibling temporary directory (`O_NOFOLLOW`) guarded by RAII cleanup on
+  error. Copy fallback covers `EPERM`, `EACCES`, `EXDEV`, `EINVAL`, `ENOTSUP` and
+  `ENOSYS`; `--copy-shards` forces streaming copies. It stages all modified and
+  untouched shards, auxiliary files, and CLI sidecars (`wsp_patch_report.json` and
+  optional `patch_manifest.json`) into the staging directory, calls `sync_all` on
+  every staged file and `fsync` on the staging directory, and publishes the complete
+  generation in a single directory `rename` commit point followed by parent directory
+  `fsync`. An error before the directory rename leaves the output directory
+  unpublished (or untouched if empty) and removes the staging directory. HF patching
+  still processes zero-gain entries. Dirty-only output omits untouched shards and
   auxiliary files. See the [WSP CLI](CLI_WSP.md#rustymetal-wsp-apply-edits) for flag scope.
 
 #### Portable adapter export
@@ -1145,15 +1150,19 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
   unverified architectures.
 - General replay uses `RawColumnBits` and target-dtype rounding after each operation
   on columns touched by `ScaleColumns`, `ScaleAttentionHead` or `ProjectColumns`,
-  folding in additive ops that touch those columns. This path requires
-  `F32` / `F16` / `BF16` base weights. An isolated non-norm-preserving projection
-  with distinct columns uses a rank-one factorization with an ordered `f32` dot.
-  Additive components outside typed replay are concatenated as a single low-rank sum,
-  even when additive ops share those columns.
+  folding in additive ops that touch those columns. For `AddLowRank`, typed replay
+  elides columns whose `Q` row is all zero, whereas live session replay visits
+  explicit zero-factor columns and its `+0.0` accumulation/store can flip `-0.0`
+  to `+0.0`. This path requires `F32` / `F16` / `BF16` base weights. An isolated
+  non-norm-preserving projection with distinct columns uses a rank-one factorization
+  with an ordered `f32` dot. Additive components outside typed replay are
+  concatenated as a single low-rank sum, even when additive ops share those columns.
 - The result is one float factor delta. Region gains scale that delta. Sub-ULP
   additive ties, cancellation in the final subtraction (for example
-  `f32(2^-30 - 1.0) == -1.0`), projection factorization and factor storage can all
-  differ from ordered weight replay. Use session replay for per-op rounding.
+  `f32(2^-30 - 1.0) == -1.0`), all-zero `AddLowRank` `Q`-row elision / `-0.0` to
+  `+0.0` sign differences, projection factorization and factor storage can all
+  differ from ordered weight replay. Use session replay for per-op rounding and
+  raw-bit semantics.
 - PEFT emits `lora_alpha = r` by default and rank/alpha patterns for heterogeneous
   ranks. GGUF LoRA sets `adapter.lora.alpha` to the maximum rank and multiplies each
   `lora_b` by `r_i / max_r` in `f64` before storage. The `edit-safetensors` writer

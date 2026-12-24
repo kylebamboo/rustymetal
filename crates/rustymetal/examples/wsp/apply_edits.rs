@@ -23,8 +23,7 @@ use rustymetal::wsp::{
     EditRegionScale, MAX_WSP_JSON_BYTES, Mxfp8FeedbackOpts, ParsedSessionState,
     PatchEditBundleOpts, SESSION_JSON_FORMAT, WeightEditSession,
     detach_mapped_float_wsp_targets, format_patch_manifest_json, format_patch_report_json,
-    parse_edit_bundle_safetensors, patch_safetensors_dir_from_edit_bundle, read_bounded_utf8,
-    save_patched_gguf_cow, write_atomic_file,
+    parse_edit_bundle_safetensors, read_bounded_utf8, save_patched_gguf_cow,
 };
 use rustymetal::{Device, Error, Result};
 use std::ops::Range;
@@ -284,16 +283,24 @@ fn run_edit_bundle_safetensors_dir(args: &ApplyEditsArgs) -> Result<()> {
         copy_shards: args.copy_shards,
         dirty_shards_only: args.dirty_shards_only,
     };
-    let report = patch_safetensors_dir_from_edit_bundle(&args.model, &bundle, &args.out, &opts)?;
-    let active = [args.edits.as_path()];
-    let report_path = args.out.join("wsp_patch_report.json");
-    let report_json = format_patch_report_json(&args.model, &args.edits, &args.out, &report);
-    write_atomic_file(&report_path, "patch-report", report_json.as_bytes(), &active)?;
-    if args.dirty_shards_only {
-        let manifest_path = args.out.join("patch_manifest.json");
-        let manifest_json = format_patch_manifest_json(&args.model, &args.edits, &report);
-        write_atomic_file(&manifest_path, "patch-manifest", manifest_json.as_bytes(), &active)?;
-    }
+    let _report = opts.patch_safetensors_dir_with_sidecars(
+        &args.model,
+        &bundle,
+        &args.out,
+        |report| {
+            let mut sidecars = vec![(
+                "wsp_patch_report.json".to_string(),
+                format_patch_report_json(&args.model, &args.edits, &args.out, report).into_bytes(),
+            )];
+            if args.dirty_shards_only {
+                sidecars.push((
+                    "patch_manifest.json".to_string(),
+                    format_patch_manifest_json(&args.model, &args.edits, report).into_bytes(),
+                ));
+            }
+            Ok(sidecars)
+        },
+    )?;
     println!("{}", args.out.display());
     Ok(())
 }
