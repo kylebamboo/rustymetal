@@ -2,9 +2,10 @@
 //! checkpoints (`docs/FP_CONTRACT_WSP.md` §11.1).
 
 use super::atomic_io::read_bounded_file;
-use crate::finetune::export::{bad_weight_map_shard_name, parse_shard_header};
+use crate::finetune::export::bad_weight_map_shard_name;
 use crate::json::{self, Json};
 use crate::nn::{FeedForward, LlamaModel};
+use crate::safetensors::parse_header_from_file;
 use crate::sha256::Sha256;
 use crate::{Error, Result};
 use std::path::Path;
@@ -93,7 +94,11 @@ fn infer_moe_layout(model: &LlamaModel, tensor_names: &[&str]) -> String {
         || model
             .gemma4
             .as_ref()
-            .is_some_and(|g4| g4.layers.iter().any(|gl| gl.moe.is_some()));
+            .is_some_and(|g4| g4.layers.iter().any(|gl| gl.moe.is_some()))
+        || model
+            .glm5
+            .as_ref()
+            .is_some_and(|g5| g5.layers.iter().any(|gl| matches!(gl.mlp, FeedForward::Moe(_))));
     if !has_moe {
         return String::from("none");
     }
@@ -112,120 +117,224 @@ fn infer_moe_layout(model: &LlamaModel, tensor_names: &[&str]) -> String {
     }
 }
 
+fn infer_moe_layout_header_only(
+    is_gemma4: bool,
+    is_inkling2: bool,
+    tensor_names: &[&str],
+) -> String {
+    let has_any_experts = tensor_names.iter().any(|n| n.contains(".experts."));
+    if !is_inkling2 && !has_any_experts {
+        return String::from("none");
+    }
+    if is_inkling2 || is_gemma4 {
+        return String::from("fused_v5");
+    }
+    let has_per_expert = tensor_names.iter().any(|n| {
+        n.contains(".experts.")
+            && (n.ends_with(".down_proj.weight") || n.ends_with(".w2.weight"))
+            && !n.ends_with(".experts.down_proj.weight")
+    });
+    if has_per_expert {
+        String::from("per_expert")
+    } else {
+        String::from("fused_v5")
+    }
+}
+
+struct HeaderTensorEntry {
+    name: String,
+    dtype: String,
+    shape: Vec<usize>,
+    byte_len: u64,
+    shard_name: String,
+}
+
+struct HeaderShardMeta {
+    shard_name: String,
+    file_len: u64,
+    metadata: Vec<(String, String)>,
+}
+
+fn read_dir_headers(dir: &Path) -> Result<(Vec<u8>, Vec<HeaderTensorEntry>, Vec<HeaderShardMeta>)> {
+    if !dir.is_dir() {
+        return Err(Error::InvalidArgument(format!(
+            "{} is not a model directory",
+            dir.display()
+        )));
+    }
+    let cfg_bytes = read_bounded_file(&dir.join("config.json"), MAX_W0_CONFIG_BYTES)?;
+    let shards = discover_shards_bounded(dir)?;
+
+    let mut all_tensors: Vec<HeaderTensorEntry> = Vec::new();
+    let mut shard_metas: Vec<HeaderShardMeta> = Vec::with_capacity(shards.len());
+    for shard_name in &shards {
+        let sp = dir.join(shard_name);
+        let md = std::fs::metadata(&sp).map_err(|e| Error::Io(format!("{}: {e}", sp.display())))?;
+        if !md.is_file() {
+            return Err(Error::InvalidArgument(format!(
+                "{}: expected a regular shard file",
+                sp.display()
+            )));
+        }
+        let file_len = md.len();
+        let (_data_start, tensors, mut metadata) = parse_header_from_file(&sp)?;
+        for t in tensors {
+            all_tensors.push(HeaderTensorEntry {
+                name: t.name,
+                dtype: t.dtype,
+                shape: t.shape,
+                byte_len: (t.end - t.begin) as u64,
+                shard_name: shard_name.clone(),
+            });
+        }
+        metadata.sort();
+        shard_metas.push(HeaderShardMeta {
+            shard_name: shard_name.clone(),
+            file_len,
+            metadata,
+        });
+    }
+    all_tensors.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.shard_name.cmp(&b.shard_name)));
+    shard_metas.sort_by(|a, b| a.shard_name.cmp(&b.shard_name));
+    Ok((cfg_bytes, all_tensors, shard_metas))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_w0_identity(
+    num_layers: usize,
+    hidden_size: usize,
+    vocab_size: usize,
+    is_gemma4: bool,
+    decoder_prefix: String,
+    moe_layout: String,
+    cfg_bytes: &[u8],
+    all_tensors: &[HeaderTensorEntry],
+    shard_metas: &[HeaderShardMeta],
+) -> W0Identity {
+    let mut h = Sha256::new();
+    h.update(W0_ID_DOMAIN);
+    h.update_u64_le(num_layers as u64);
+    h.update_u64_le(hidden_size as u64);
+    h.update_u64_le(vocab_size as u64);
+    h.update(&[u8::from(is_gemma4)]);
+    h.update_len_prefixed(decoder_prefix.as_bytes());
+    h.update_len_prefixed(cfg_bytes);
+
+    h.update_u64_le(all_tensors.len() as u64);
+    for t in all_tensors {
+        h.update_len_prefixed(t.name.as_bytes());
+        h.update_len_prefixed(t.dtype.as_bytes());
+        h.update_u64_le(t.shape.len() as u64);
+        for &d in &t.shape {
+            h.update_u64_le(d as u64);
+        }
+        h.update_u64_le(t.byte_len);
+        h.update_len_prefixed(t.shard_name.as_bytes());
+    }
+
+    h.update_u64_le(shard_metas.len() as u64);
+    for s in shard_metas {
+        h.update_len_prefixed(s.shard_name.as_bytes());
+        h.update_u64_le(s.file_len);
+        h.update_u64_le(s.metadata.len() as u64);
+        for (k, v) in &s.metadata {
+            h.update_len_prefixed(k.as_bytes());
+            h.update_len_prefixed(v.as_bytes());
+        }
+    }
+
+    W0Identity {
+        w0_sha256: h.finalize_hex(),
+        num_layers,
+        hidden_size,
+        is_gemma4,
+        decoder_prefix,
+        moe_layout,
+    }
+}
+
 impl W0Identity {
     /// Compute the deterministic header-only [`W0Identity`] for a safetensors directory `dir` and
     /// its loaded [`LlamaModel`]. Uses zero mmap and allows symlinks on read while enforcing
     /// `is_file()`, `bad_weight_map_shard_name`, and bounded reads (`config.json <= 16 MiB`,
     /// `index.json <= 64 MiB`, shard headers `<= 100 MiB`).
     pub fn from_safetensors_dir(dir: &Path, model: &LlamaModel) -> Result<Self> {
-        if !dir.is_dir() {
-            return Err(Error::InvalidArgument(format!(
-                "{} is not a model directory",
-                dir.display()
-            )));
-        }
-        let cfg_bytes = read_bounded_file(&dir.join("config.json"), MAX_W0_CONFIG_BYTES)?;
-        let shards = discover_shards_bounded(dir)?;
-
-        let num_layers = model
-            .inkling2
-            .as_ref()
-            .map_or(model.layers.len(), |ink| ink.layers.len());
+        let (cfg_bytes, all_tensors, shard_metas) = read_dir_headers(dir)?;
+        let num_layers = if let Some(ink) = &model.inkling2 {
+            ink.layers.len()
+        } else if let Some(g5) = &model.glm5 {
+            g5.layers.len()
+        } else {
+            model.layers.len()
+        };
         let hidden_size = model.config.hidden_size;
         let vocab_size = model.config.vocab_size;
         let is_gemma4 = model.gemma4.is_some();
         let decoder_prefix = model.decoder_prefix.clone();
 
-        struct TensorEntry {
-            name: String,
-            dtype: String,
-            shape: Vec<usize>,
-            byte_len: u64,
-            shard_name: String,
-        }
-        struct ShardMetaEntry {
-            shard_name: String,
-            file_len: u64,
-            metadata: Vec<(String, String)>,
-        }
-
-        let mut all_tensors: Vec<TensorEntry> = Vec::new();
-        let mut shard_metas: Vec<ShardMetaEntry> = Vec::with_capacity(shards.len());
-        for shard_name in &shards {
-            let sp = dir.join(shard_name);
-            let md = std::fs::metadata(&sp)
-                .map_err(|e| Error::Io(format!("{}: {e}", sp.display())))?;
-            if !md.is_file() {
-                return Err(Error::InvalidArgument(format!(
-                    "{}: expected a regular shard file",
-                    sp.display()
-                )));
-            }
-            let file_len = md.len();
-            let hdr = parse_shard_header(&sp)?;
-            for t in hdr.tensors {
-                all_tensors.push(TensorEntry {
-                    name: t.name,
-                    dtype: t.dtype,
-                    shape: t.shape,
-                    byte_len: (t.end - t.begin) as u64,
-                    shard_name: shard_name.clone(),
-                });
-            }
-            let mut metadata = hdr.metadata;
-            metadata.sort();
-            shard_metas.push(ShardMetaEntry {
-                shard_name: shard_name.clone(),
-                file_len,
-                metadata,
-            });
-        }
-        all_tensors.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.shard_name.cmp(&b.shard_name)));
-        shard_metas.sort_by(|a, b| a.shard_name.cmp(&b.shard_name));
-
         let name_refs: Vec<&str> = all_tensors.iter().map(|t| t.name.as_str()).collect();
         let moe_layout = infer_moe_layout(model, &name_refs);
 
-        let mut h = Sha256::new();
-        h.update(W0_ID_DOMAIN);
-        h.update_u64_le(num_layers as u64);
-        h.update_u64_le(hidden_size as u64);
-        h.update_u64_le(vocab_size as u64);
-        h.update(&[u8::from(is_gemma4)]);
-        h.update_len_prefixed(decoder_prefix.as_bytes());
-        h.update_len_prefixed(&cfg_bytes);
-
-        h.update_u64_le(all_tensors.len() as u64);
-        for t in &all_tensors {
-            h.update_len_prefixed(t.name.as_bytes());
-            h.update_len_prefixed(t.dtype.as_bytes());
-            h.update_u64_le(t.shape.len() as u64);
-            for &d in &t.shape {
-                h.update_u64_le(d as u64);
-            }
-            h.update_u64_le(t.byte_len);
-            h.update_len_prefixed(t.shard_name.as_bytes());
-        }
-
-        h.update_u64_le(shard_metas.len() as u64);
-        for s in &shard_metas {
-            h.update_len_prefixed(s.shard_name.as_bytes());
-            h.update_u64_le(s.file_len);
-            h.update_u64_le(s.metadata.len() as u64);
-            for (k, v) in &s.metadata {
-                h.update_len_prefixed(k.as_bytes());
-                h.update_len_prefixed(v.as_bytes());
-            }
-        }
-
-        Ok(Self {
-            w0_sha256: h.finalize_hex(),
+        Ok(finalize_w0_identity(
             num_layers,
             hidden_size,
+            vocab_size,
             is_gemma4,
             decoder_prefix,
             moe_layout,
-        })
+            &cfg_bytes,
+            &all_tensors,
+            &shard_metas,
+        ))
+    }
+
+    /// Compute the exact same deterministic [`W0Identity`] purely from `config.json` and shard
+    /// headers without loading or mapping a [`LlamaModel`] (used by zero-`mmap` streaming passes).
+    pub fn from_safetensors_dir_header_only(dir: &Path) -> Result<Self> {
+        let (cfg_bytes, all_tensors, shard_metas) = read_dir_headers(dir)?;
+        let root = json::parse_bytes(&cfg_bytes)?;
+        let cfg = root.get("text_config").filter(|v| !v.is_null()).unwrap_or(&root);
+        let need_usize = |k: &str| -> Result<usize> {
+            cfg.get(k)
+                .and_then(Json::as_u64)
+                .and_then(|u| usize::try_from(u).ok())
+                .ok_or_else(|| Error::Format(format!("config.json missing integer {k}")))
+        };
+        let num_layers = need_usize("num_hidden_layers")?;
+        let hidden_size = need_usize("hidden_size")?;
+        let vocab_size = need_usize("vocab_size")?;
+        let mt_match = |pat: &[&str]| {
+            root.get("model_type")
+                .and_then(Json::as_str)
+                .is_some_and(|m| pat.contains(&m))
+                || cfg
+                    .get("model_type")
+                    .and_then(Json::as_str)
+                    .is_some_and(|m| pat.contains(&m))
+        };
+        let is_gemma4 = mt_match(&["gemma4", "gemma4_text"]);
+        let is_inkling2 = mt_match(&["inkling2", "inkling2_loop", "inkling2_text", "inkling2_loop_text"]);
+
+        let name_refs: Vec<&str> = all_tensors.iter().map(|t| t.name.as_str()).collect();
+        let decoder_prefix = name_refs
+            .iter()
+            .filter(|n| n.ends_with("embed_tokens.weight"))
+            .min_by_key(|n| n.len())
+            .map(|n| n.trim_end_matches("embed_tokens.weight").to_string())
+            .unwrap_or_else(|| String::from("model."));
+        let moe_layout = infer_moe_layout_header_only(is_gemma4, is_inkling2, &name_refs);
+
+        Ok(finalize_w0_identity(
+            num_layers,
+            hidden_size,
+            vocab_size,
+            is_gemma4,
+            decoder_prefix,
+            moe_layout,
+            &cfg_bytes,
+            &all_tensors,
+            &shard_metas,
+        ))
     }
 
     pub(crate) fn to_json(&self) -> Json {

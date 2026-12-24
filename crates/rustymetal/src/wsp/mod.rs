@@ -24,12 +24,16 @@ pub mod nullspace;
 pub mod ops;
 pub mod patch;
 pub mod path1;
+pub mod prelude;
+pub mod prelude_exec;
+mod prelude_glm5;
 pub mod report;
 mod report_replay;
 mod report_v3;
 pub mod session;
 pub mod state;
 mod state_ext;
+pub mod stream_ring;
 pub mod verify_quant;
 
 pub use atomic_io::{
@@ -46,6 +50,19 @@ pub use edit_bundle::{
     save_edit_bundle_safetensors_with_dtype,
 };
 pub use identity::{W0Identity, WSP_EXPORT_METADATA_KEY};
+pub use prelude::{
+    PRELUDE_EXEC_MODE, PRELUDE_FORMAT_VERSION, PreludeBundle, PreludeMetadata, PreludeModelSpec,
+    load_prelude, parse_prelude_metadata, save_prelude_atomic,
+};
+pub use prelude_exec::{
+    CachePreludeOpts, CachePreludeReport, read_prompts_jsonl, run_model_prelude_exact,
+    run_streaming_prelude_dir, tokenize_prelude_batch,
+};
+pub use stream_ring::{
+    CatalogTensor, LayerLoadPlan, PlannedSlotTensor, RING_SLOTS, RingLease, SLOT_TENSOR_ALIGN,
+    ShardCatalog, StreamRing, StreamRingConfig, check_slot_buffer_limit, check_stream_preflight,
+    truncated_read_error, try_enable_wsp_nocache,
+};
 pub use patch::{
     WSP_PATCH_SAVE_MERGED_ERR, WSP_PATCH_SESSION_MUTEX_ERR, WSP_PATCH_UNSUPPORTED_MODEL_ERR,
     WspPatchReport, apply_wsp_patch_file, apply_wsp_patch_file_with_scale, apply_wsp_patch_str,

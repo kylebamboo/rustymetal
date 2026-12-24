@@ -315,6 +315,20 @@ impl Storage {
         Ok(Storage { buf: Some(buf), kind: StorageKind::Pooled, bypass_pool: AtomicBool::new(false) })
     }
 
+    /// Allocate a fresh page-rounded shared Metal buffer outside `POOL` (`StorageKind::Unpooled`,
+    /// `bypass_pool = true`) so large streaming ring slots never enter or evict the idle pool and
+    /// return straight to Metal on `Drop`.
+    pub(crate) fn alloc_unpooled(bytes: usize) -> Result<Storage> {
+        let size = bucket(bytes);
+        check_buffer_bytes(size)?;
+        fault::check()?;
+        let buf = context()?.device.new_buffer(size, ResourceOptions::SHARED)?;
+        let live = LIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK.fetch_max(live, Ordering::Relaxed);
+        count_bytes(isize::try_from(buf.len()).unwrap_or(isize::MAX));
+        Ok(Storage { buf: Some(buf), kind: StorageKind::Unpooled, bypass_pool: AtomicBool::new(true) })
+    }
+
     /// Allocate (or reuse) the single resident exact-attention prefill score scratch buffer.
     /// When the requested page size changes (e.g. across growing chunks), any previous buffer is
     /// dropped before the new buffer is allocated so two multi-GiB scratches never overlap.
@@ -386,6 +400,21 @@ impl Storage {
     pub(crate) fn write<T: Pod>(&mut self, offset: usize, src: &[T]) -> Result<()> {
         match &mut self.buf {
             Some(b) => b.write(offset, src),
+            None => unreachable!("Storage buffer taken before drop"),
+        }
+    }
+
+    /// Read exactly `len` bytes from `file` at `file_off` directly into this uniquely-owned
+    /// storage at byte offset `dst_off` via `Buffer::read_exact_from_file_at`.
+    pub(crate) fn read_exact_from_file_at(
+        &mut self,
+        dst_off: usize,
+        file: &std::fs::File,
+        file_off: u64,
+        len: usize,
+    ) -> Result<()> {
+        match &mut self.buf {
+            Some(b) => b.read_exact_from_file_at(dst_off, file, file_off, len),
             None => unreachable!("Storage buffer taken before drop"),
         }
     }
