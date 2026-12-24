@@ -8,16 +8,16 @@ use super::encoder_ops::resolve_encoder_target_by_key;
 use super::super::gguf_export::CowGgufExportSummary;
 use super::super::ops::TargetKey;
 use crate::alloc::Storage;
-use crate::gguf::Gguf;
-use crate::nn::encoder_wsp::feed_gguf_provenance;
+use crate::gguf::{Header, header_usize, parse_header_from_open_file};
+use crate::nn::encoder_wsp::feed_gguf_header_provenance;
 use crate::nn::{EncoderWspArch, EncoderWspModel, EncoderWspTargetKind};
 use crate::sha256::Sha256;
-use crate::{Device, Dtype, Error, Result};
+use crate::{Dtype, Error, Result};
 use kernels::metal::sys::{ERRNO_ENOSYS, ERRNO_ENOTSUP, O_NOFOLLOW};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::CString;
 use std::fs::{File, Metadata, OpenOptions, Permissions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -80,10 +80,13 @@ fn encoder_gguf_tensor_name(arch: EncoderWspArch, key: TargetKey) -> Result<Stri
     }
 }
 
-fn check_encoder_gguf_arch<M: EncoderWspModel>(model: &M, gguf: &Gguf) -> Result<()> {
-    let arch = gguf
-        .get("general.architecture")
-        .and_then(|v| v.as_str())
+fn check_encoder_gguf_arch<M: EncoderWspModel>(model: &M, header: &Header) -> Result<()> {
+    let arch = header
+        .metadata
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "general.architecture")
+        .and_then(|(_, v)| v.as_str())
         .ok_or_else(|| Error::Format("save_patched_encoder_gguf_cow: missing general.architecture".into()))?;
     let ok = match model.wsp_arch() {
         EncoderWspArch::Gemma => arch == "gemma-embedding",
@@ -148,33 +151,31 @@ fn write_narrowed_f16_span(file: &File, sp: &EncoderPatchSpan, io_staged: impl F
     Ok(written)
 }
 
-fn stream_copy_8mib(src_path: &Path, dst: &mut File, dst_path: &Path, buf: &mut [u8]) -> Result<()> {
-    let mut src = File::open(src_path).map_err(|e| Error::Io(format!("{}: {e}", src_path.display())))?;
+fn stream_copy_8mib(src: &mut File, src_path: &Path, expected_len: u64, dst: &mut File, dst_path: &Path, buf: &mut [u8]) -> Result<()> {
+    src.seek(SeekFrom::Start(0)).map_err(|e| Error::Io(format!("{}: {e}", src_path.display())))?;
+    let mut copied = 0u64;
     loop {
         let n = src.read(buf).map_err(|e| Error::Io(format!("{}: {e}", src_path.display())))?;
         if n == 0 { break; }
         dst.write_all(&buf[..n]).map_err(|e| Error::Io(format!("{}: {e}", dst_path.display())))?;
+        copied += n as u64;
+    }
+    if copied != expected_len {
+        return Err(Error::Io(format!("{}: source length changed during copy ({copied} != {expected_len})", src_path.display())));
     }
     Ok(())
 }
 
-fn validate_export_paths(base_gguf: &Path, out_gguf: &Path) -> Result<(PathBuf, u64, PathBuf, PathBuf)> {
-    let base_canon = std::fs::canonicalize(base_gguf)
-        .map_err(|e| Error::Io(format!("{}: {e}", base_gguf.display())))?;
-    let base_md = std::fs::metadata(&base_canon)
-        .map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
+fn open_and_validate_export_paths(base_gguf: &Path, out_gguf: &Path) -> Result<(PathBuf, File, PathBuf, PathBuf)> {
+    let base_canon = std::fs::canonicalize(base_gguf).map_err(|e| Error::Io(format!("{}: {e}", base_gguf.display())))?;
+    let src_file = crate::filemap::open_file_nonblocking(&base_canon).map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
+    let base_md = src_file.metadata().map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
     if out_gguf.to_string_lossy().ends_with('/') {
-        return Err(Error::InvalidArgument(format!(
-            "save_patched_encoder_gguf_cow: out_gguf ({}) is a directory, expected a file path",
-            out_gguf.display()
-        )));
+        return Err(Error::InvalidArgument(format!("save_patched_encoder_gguf_cow: out_gguf ({}) is a directory, expected a file path", out_gguf.display())));
     }
     let out_parent_raw = out_gguf.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let out_fname = out_gguf.file_name().ok_or_else(|| {
-        Error::InvalidArgument(format!("save_patched_encoder_gguf_cow: out_gguf ({}) has no file name", out_gguf.display()))
-    })?;
-    let out_parent = std::fs::canonicalize(out_parent_raw)
-        .map_err(|e| Error::Io(format!("{}: {e}", out_parent_raw.display())))?;
+    let out_fname = out_gguf.file_name().ok_or_else(|| Error::InvalidArgument(format!("save_patched_encoder_gguf_cow: out_gguf ({}) has no file name", out_gguf.display())))?;
+    let out_parent = std::fs::canonicalize(out_parent_raw).map_err(|e| Error::Io(format!("{}: {e}", out_parent_raw.display())))?;
     if !out_parent.is_dir() {
         return Err(Error::Io(format!("{}: parent directory does not exist", out_gguf.display())));
     }
@@ -184,54 +185,42 @@ fn validate_export_paths(base_gguf: &Path, out_gguf: &Path) -> Result<(PathBuf, 
     }
     if let Ok(out_md) = std::fs::metadata(&out_resolved) {
         if out_md.is_dir() {
-            return Err(Error::InvalidArgument(format!(
-                "save_patched_encoder_gguf_cow: out_gguf ({}) is a directory, expected a file path",
-                out_gguf.display()
-            )));
+            return Err(Error::InvalidArgument(format!("save_patched_encoder_gguf_cow: out_gguf ({}) is a directory, expected a file path", out_gguf.display())));
         }
         if base_md.dev() == out_md.dev() && base_md.ino() == out_md.ino() {
-            return Err(Error::InvalidArgument(format!(
-                "save_patched_encoder_gguf_cow: refusing in-place overwrite: out_gguf ({}) resolves to base_gguf ({})",
-                out_gguf.display(), base_gguf.display()
-            )));
+            return Err(Error::InvalidArgument(format!("save_patched_encoder_gguf_cow: refusing in-place overwrite: out_gguf ({}) resolves to base_gguf ({})", out_gguf.display(), base_gguf.display())));
         }
     }
     if out_resolved == base_canon {
-        return Err(Error::InvalidArgument(format!(
-            "save_patched_encoder_gguf_cow: refusing in-place overwrite: out_gguf ({}) resolves to base_gguf ({})",
-            out_gguf.display(), base_gguf.display()
-        )));
+        return Err(Error::InvalidArgument(format!("save_patched_encoder_gguf_cow: refusing in-place overwrite: out_gguf ({}) resolves to base_gguf ({})", out_gguf.display(), base_gguf.display())));
     }
-    Ok((base_canon, base_md.len(), out_parent, out_resolved))
+    Ok((base_canon, src_file, out_parent, out_resolved))
 }
 
 fn collect_encoder_spans<M: EncoderWspModel>(
-    base_canon: &Path,
-    src_len: u64,
-    model: &M,
-    session: &EncoderEditSession,
+    header: &Header, src_len: u64, model: &M, session: &EncoderEditSession,
 ) -> Result<(Vec<EncoderPatchSpan>, usize)> {
-    let gguf = Gguf::open_header_only(base_canon, Device::Cpu)?;
-    if gguf.shard_count() != 1 {
-        return Err(Error::Unsupported(format!(
-            "save_patched_encoder_gguf_cow: multi-shard split GGUF ({} shards) is not supported",
-            gguf.shard_count()
-        )));
+    let split_count = header_usize(header, "split.count")?;
+    let split_no = header_usize(header, "split.no")?;
+    if split_count == Some(0) {
+        return Err(Error::Format("GGUF metadata: split.count must be positive".into()));
     }
-    check_encoder_gguf_arch(model, &gguf)?;
+    if let Some(c) = split_count.filter(|&c| c > 1) {
+        return Err(Error::Unsupported(format!("save_patched_encoder_gguf_cow: multi-shard split GGUF ({c} shards) is not supported")));
+    }
+    if let Some(no) = split_no.filter(|&n| n > 0) {
+        return Err(Error::Unsupported(format!("save_patched_encoder_gguf_cow: multi-shard split GGUF (shard {}) is not supported", no + 1)));
+    }
+    check_encoder_gguf_arch(model, header)?;
     let expected_prov = model.wsp_gguf_provenance().ok_or_else(|| {
-        Error::InvalidArgument(
-            "save_patched_encoder_gguf_cow: model was not loaded from a GGUF checkpoint (missing GGUF provenance)".into(),
-        )
+        Error::InvalidArgument("save_patched_encoder_gguf_cow: model was not loaded from a GGUF checkpoint (missing GGUF provenance)".into())
     })?;
     let mut prov_hasher = Sha256::new();
-    feed_gguf_provenance(&gguf, |b| prov_hasher.update(b));
+    feed_gguf_header_provenance(header, |b| prov_hasher.update(b));
     if prov_hasher.finalize() != expected_prov {
-        return Err(Error::InvalidArgument(
-            "save_patched_encoder_gguf_cow: base_gguf header provenance does not match the loaded encoder checkpoint".into(),
-        ));
+        return Err(Error::InvalidArgument("save_patched_encoder_gguf_cow: base_gguf header provenance does not match the loaded encoder checkpoint".into()));
     }
-    let data_start = gguf.header().data_start;
+    let data_start = header.data_start;
     let touched: BTreeSet<TargetKey> = session.applied_edits().iter().map(|e| e.target).collect();
     let mut spans = Vec::with_capacity(touched.len());
     let mut patched_names = HashSet::new();
@@ -244,7 +233,7 @@ fn collect_encoder_spans<M: EncoderWspModel>(
             _ => return Err(Error::Unsupported(format!("save_patched_encoder_gguf_cow: unsupported target {key:?}"))),
         };
         let (w, _rows, _in_f, src_dt) = resolve_encoder_target_by_key(model, key)?;
-        let t = gguf.info(&name).ok_or_else(|| {
+        let t = header.tensors.iter().find(|t| t.name == name).ok_or_else(|| {
             Error::Format(format!("save_patched_encoder_gguf_cow: tensor {name:?} not found in GGUF"))
         })?;
         let expected_ty_id = model.wsp_target_gguf_type_id(key.layer(), kind).ok_or_else(|| {
@@ -324,16 +313,28 @@ fn collect_encoder_spans<M: EncoderWspModel>(
 /// were promoted to `F32` in memory (`t5.rs:300-315`) by narrowing `F32 -> F16` with finite/range
 /// verification before atomic publication.
 pub fn save_patched_encoder_gguf_cow<M: EncoderWspModel>(
+    base_gguf: &Path, out_gguf: &Path, model: &M, session: &EncoderEditSession,
+) -> Result<CowGgufExportSummary> {
+    save_patched_encoder_gguf_cow_with_hook(base_gguf, out_gguf, model, session, false, None)
+}
+
+#[doc(hidden)]
+pub fn save_patched_encoder_gguf_cow_with_hook<M: EncoderWspModel>(
     base_gguf: &Path,
     out_gguf: &Path,
     model: &M,
     session: &EncoderEditSession,
+    force_stream_fallback: bool,
+    on_after_validate: Option<&mut dyn FnMut() -> Result<()>>,
 ) -> Result<CowGgufExportSummary> {
     session.verify_model(model)?;
-    let (base_canon, src_len, out_parent, out_resolved) = validate_export_paths(base_gguf, out_gguf)?;
-    let (spans, tensors_patched) = collect_encoder_spans(&base_canon, src_len, model, session)?;
+    let (base_canon, mut src_file, out_parent, out_resolved) = open_and_validate_export_paths(base_gguf, out_gguf)?;
+    let (header, src_len) = parse_header_from_open_file(&mut src_file, &base_canon)?;
+    let (spans, tensors_patched) = collect_encoder_spans(&header, src_len, model, session)?;
+    if let Some(hook) = on_after_validate {
+        hook()?;
+    }
 
-    let src_file = File::open(&base_canon).map_err(|e| Error::Io(format!("{}: {e}", base_canon.display())))?;
     let out_dir_fd = File::open(&out_parent);
     let rand16 = random_hex();
     let pid = std::process::id();
@@ -344,15 +345,19 @@ pub fn save_patched_encoder_gguf_cow<M: EncoderWspModel>(
         let seq = ENC_PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let fname = format!(".rxwsp-enc-{rand16}-{pid}-{seq}.partial");
         let staged = out_parent.join(&fname);
-        let cow_attempt: std::io::Result<()> = match &out_dir_fd {
-            Ok(dir_fd) => {
-                let c_fname = CString::new(fname.as_bytes()).map_err(|e| {
-                    Error::InvalidArgument(format!("invalid partial file name {fname:?}: {e}"))
-                })?;
-                kernels::metal::sys::clone_file_exclusive(&src_file, dir_fd, &c_fname)
+        let cow_attempt: std::io::Result<()> = if force_stream_fallback {
+            Err(std::io::Error::from_raw_os_error(ERRNO_ENOTSUP))
+        } else {
+            match &out_dir_fd {
+                Ok(dir_fd) => {
+                    let c_fname = CString::new(fname.as_bytes()).map_err(|e| {
+                        Error::InvalidArgument(format!("invalid partial file name {fname:?}: {e}"))
+                    })?;
+                    kernels::metal::sys::clone_file_exclusive(&src_file, dir_fd, &c_fname)
+                }
+                Err(e) if is_cow_fallback_errno(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error().unwrap_or(13))),
+                Err(e) => return Err(Error::Io(format!("{}: {e}", out_parent.display()))),
             }
-            Err(e) if is_cow_fallback_errno(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error().unwrap_or(13))),
-            Err(e) => return Err(Error::Io(format!("{}: {e}", out_parent.display()))),
         };
         match cow_attempt {
             Ok(()) => {
@@ -360,6 +365,9 @@ pub fn save_patched_encoder_gguf_cow<M: EncoderWspModel>(
                 let guard = StagedGuard::new(staged.clone(), &md);
                 if !md.file_type().is_file() || md.file_type().is_symlink() {
                     return Err(Error::Io(format!("{}: cloned partial is not a regular file", staged.display())));
+                }
+                if md.len() != src_len {
+                    return Err(Error::Io(format!("{}: cloned partial length {} != {src_len}", staged.display(), md.len())));
                 }
                 staged_opt = Some((staged, guard, true));
                 break;
@@ -376,7 +384,7 @@ pub fn save_patched_encoder_gguf_cow<M: EncoderWspModel>(
                 };
                 let md = f.metadata().map_err(|e| Error::Io(format!("{}: {e}", staged.display())))?;
                 let guard = StagedGuard::new(staged.clone(), &md);
-                stream_copy_8mib(&base_canon, &mut f, &staged, &mut scratch)?;
+                stream_copy_8mib(&mut src_file, &base_canon, src_len, &mut f, &staged, &mut scratch)?;
                 drop(f);
                 staged_opt = Some((staged, guard, false));
                 break;
