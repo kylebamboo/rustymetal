@@ -25,13 +25,13 @@ use std::fs::File;
 use std::path::Path;
 
 const V: usize = 32;
-const D: usize = 32;
+pub(super) const D: usize = 32;
 const I: usize = 48;
 const H: usize = 2;
 const HKV: usize = 1;
 const HD: usize = 16;
 const DK: usize = 8;
-const DV: usize = 8;
+pub(super) const DV: usize = 8;
 const KC: usize = 4;
 
 fn next_f32(state: &mut u64, scale: f32, center: f32) -> f32 {
@@ -44,7 +44,7 @@ fn gen_vec(state: &mut u64, n: usize, scale: f32, center: f32) -> Vec<f32> {
     (0..n).map(|_| next_f32(state, scale, center)).collect()
 }
 
-fn linear_out_bits(m: &LlamaModel, layer: usize) -> Vec<u32> {
+pub(super) fn linear_out_bits(m: &LlamaModel, layer: usize) -> Vec<u32> {
     let Mixer::Linear(la) = &m.layers[layer].mixer else {
         panic!("layer {layer} is not Mixer::Linear");
     };
@@ -74,18 +74,18 @@ fn attn_o_is_mapped(m: &LlamaModel, layer: usize) -> bool {
     w.is_mapped_weight()
 }
 
-fn exact_logits_bits(m: &LlamaModel, toks: &[u32]) -> Vec<u32> {
+pub(super) fn exact_logits_bits(m: &LlamaModel, toks: &[u32]) -> Vec<u32> {
     let mut cache = m.new_cache();
     m.forward(toks, &mut cache, false).unwrap().to_bits().unwrap()
 }
 
-struct HybridSpec {
-    hk: usize,
-    hv: usize,
+pub(super) struct HybridSpec {
+    pub(super) hk: usize,
+    pub(super) hv: usize,
     tensors: Vec<(String, Vec<f32>, Vec<usize>)>,
 }
 
-fn build_qwen35_hybrid(dir: &Path, dt: Dtype, hk: usize, hv: usize, seed: u64) -> HybridSpec {
+pub(super) fn build_qwen35_hybrid(dir: &Path, dt: Dtype, hk: usize, hv: usize, seed: u64) -> HybridSpec {
     let conv_c = 2 * hk * DK + hv * DV;
     let cfg = format!(
         r#"{{"model_type":"qwen3_5_text","hidden_size":{D},"num_hidden_layers":2,
@@ -244,17 +244,17 @@ fn hf_to_qwen35_gguf_name(hf: &str) -> String {
     format!("blk.{l}.{mapped}")
 }
 
-fn write_qwen35_gguf(
+pub(super) fn write_qwen35_gguf_custom(
     path: &Path,
     spec: &HybridSpec,
     mat_ty: GgmlType,
     ssm_out_ty: Option<GgmlType>,
-    override_group_count: Option<u32>,
+    mut mutate_md: impl FnMut(&mut Vec<(String, Value)>),
 ) {
     let a = "qwen35";
     let (hk, hv) = (spec.hk, spec.hv);
     let conv_c = 2 * hk * DK + hv * DV;
-    let md: Vec<(String, Value)> = vec![
+    let mut md: Vec<(String, Value)> = vec![
         ("general.architecture".into(), Value::String(a.into())),
         ("general.type".into(), Value::String("model".into())),
         (format!("{a}.block_count"), Value::U32(2)),
@@ -270,7 +270,7 @@ fn write_qwen35_gguf(
         (format!("{a}.rope.dimension_count"), Value::U32((HD / 2) as u32)),
         (format!("{a}.ssm.conv_kernel"), Value::U32(KC as u32)),
         (format!("{a}.ssm.state_size"), Value::U32(DK as u32)),
-        (format!("{a}.ssm.group_count"), Value::U32(override_group_count.unwrap_or(hk as u32))),
+        (format!("{a}.ssm.group_count"), Value::U32(hk as u32)),
         (format!("{a}.ssm.time_step_rank"), Value::U32(hv as u32)),
         (format!("{a}.ssm.inner_size"), Value::U32((hv * DV) as u32)),
         (format!("{a}.full_attention_interval"), Value::U32(2)),
@@ -279,6 +279,7 @@ fn write_qwen35_gguf(
             Value::Array(ArrayValue::Bool(vec![true, false])),
         ),
     ];
+    mutate_md(&mut md);
 
     let mut specs = Vec::new();
     let mut payloads = Vec::new();
@@ -324,12 +325,17 @@ fn write_qwen35_gguf(
     w.finish().unwrap();
 }
 
+pub(super) fn write_qwen35_gguf(path: &Path, spec: &HybridSpec, mat_ty: GgmlType, ssm_out_ty: Option<GgmlType>) {
+    write_qwen35_gguf_custom(path, spec, mat_ty, ssm_out_ty, |_| {});
+}
+
 #[test]
 fn gguf_export_retiles_qwen35_ssm_out_roundtrip() {
     let _g = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let toks = [2u32, 7, 13, 21, 5];
 
     for (tag, dt, mat_ty, hk, hv) in [
+        ("bf16-tiled-2x6", Dtype::BF16, GgmlType::BF16, 2usize, 6usize),
         ("bf16-tiled", Dtype::BF16, GgmlType::BF16, 2usize, 4usize),
         ("f32-tiled", Dtype::F32, GgmlType::F32, 2usize, 4usize),
         ("bf16-equal", Dtype::BF16, GgmlType::BF16, 2usize, 2usize),
@@ -339,7 +345,7 @@ fn gguf_export_retiles_qwen35_ssm_out_roundtrip() {
         let spec = build_qwen35_hybrid(&hf_dir, dt, hk, hv, 0x3501);
         let base_gguf = dir.join("base.gguf");
         let out_gguf = dir.join("patched.gguf");
-        write_qwen35_gguf(&base_gguf, &spec, mat_ty, None, None);
+        write_qwen35_gguf(&base_gguf, &spec, mat_ty, None);
 
         let mut mg = Gguf::open(&base_gguf, Device::Gpu).unwrap().load_model().unwrap();
         let mc_base = Gguf::open(&base_gguf, Device::Cpu).unwrap().load_model().unwrap();
@@ -407,11 +413,29 @@ fn gguf_export_retiles_qwen35_ssm_out_roundtrip() {
         assert_eq!(summary.tensors_patched, 1);
         assert_eq!(summary.bytes_written, (D * hv * DV * dt.size()) as u64);
 
-        // When Hk < Hv, verify the on-disk GGUF bytes are actually tiled (distinct from HF order).
+        // When Hk < Hv, verify exact disk head permutation (and non-involutory [0,3,1,4,2,5] on (2,6)).
         if hk < hv {
             let g_out = Gguf::open(&out_gguf, Device::Cpu).unwrap();
             let disk_bits = g_out.array("blk.0.ssm_out.weight").unwrap().to_bits().unwrap();
             assert_ne!(disk_bits, patched_w_bits, "{tag}: disk GGUF ssm_out must be re-tiled");
+            if (hk, hv) == (2, 6) {
+                let cols = hv * DV;
+                let want_disk_order = [0usize, 3, 1, 4, 2, 5];
+                let wrong_inverse = [0usize, 2, 4, 1, 3, 5];
+                let mut inv_differs = false;
+                for row in 0..D {
+                    for (disk_h, &hf_h) in want_disk_order.iter().enumerate() {
+                        let d_lo = row * cols + disk_h * DV;
+                        let s_lo = row * cols + hf_h * DV;
+                        assert_eq!(&disk_bits[d_lo..d_lo + DV], &patched_w_bits[s_lo..s_lo + DV], "(2,6) row {row} disk head {disk_h} != HF head {hf_h}");
+                        let inv_lo = row * cols + wrong_inverse[disk_h] * DV;
+                        if disk_bits[d_lo..d_lo + DV] != patched_w_bits[inv_lo..inv_lo + DV] {
+                            inv_differs = true;
+                        }
+                    }
+                }
+                assert!(inv_differs, "(2,6) must distinguish forward [0,3,1,4,2,5] from inverse [0,2,4,1,3,5]");
+            }
         }
 
         // Reload on BOTH GPU & CPU and prove 0-ULP weight & Exact forward parity.
@@ -440,18 +464,26 @@ fn gguf_export_retiles_qwen35_ssm_out_roundtrip() {
             la.out_tiled = None;
         }
 
-        // Failure case B: `save_patched_gguf_cow` refuses mismatched GGUF `ssm.group_count`.
-        if hk < hv {
-            let bad_meta_gguf = dir.join("bad-meta.gguf");
-            write_qwen35_gguf(&bad_meta_gguf, &spec, mat_ty, None, Some(1));
-            let bad_out2 = dir.join("should-not-exist-meta.gguf");
-            let err2 = save_patched_gguf_cow(&bad_meta_gguf, &bad_out2, &mg, &sess).unwrap_err();
-            assert!(matches!(err2, Error::Unsupported(_)), "got {err2:?}");
-            assert_eq!(
-                err_msg(err2),
-                "save_patched_gguf_cow: GGUF ssm_out re-tiling requires un-tiled linear_attn.out_proj shape [D, Hv*Dv]"
-            );
-            assert!(!bad_out2.exists());
+        // Failure case B: `save_patched_gguf_cow` refuses mismatched, absent, or wrong-typed metadata.
+        if (hk, hv) == (2, 6) {
+            type MdMut = fn(&mut Vec<(String, Value)>);
+            let mutators: [(&str, MdMut); 6] = [
+                ("bad-hk", |md| { md.retain(|(k, _)| k != "qwen35.ssm.group_count"); md.push(("qwen35.ssm.group_count".into(), Value::U32(1))); }),
+                ("missing-arch", |md| md.retain(|(k, _)| k != "general.architecture")),
+                ("wrong-arch", |md| { md.retain(|(k, _)| k != "general.architecture"); md.push(("general.architecture".into(), Value::String("llama".into()))); }),
+                ("missing-hk", |md| md.retain(|(k, _)| k != "qwen35.ssm.group_count")),
+                ("float-hv", |md| { md.retain(|(k, _)| k != "qwen35.ssm.time_step_rank"); md.push(("qwen35.ssm.time_step_rank".into(), Value::F32(6.0))); }),
+                ("neg-inner", |md| { md.retain(|(k, _)| k != "qwen35.ssm.inner_size"); md.push(("qwen35.ssm.inner_size".into(), Value::I32(-48))); }),
+            ];
+            for (case_tag, f) in mutators {
+                let bad_gguf = dir.join(format!("bad-{case_tag}.gguf"));
+                write_qwen35_gguf_custom(&bad_gguf, &spec, mat_ty, None, f);
+                let bad_out2 = dir.join(format!("should-not-exist-{case_tag}.gguf"));
+                let err2 = save_patched_gguf_cow(&bad_gguf, &bad_out2, &mg, &sess).unwrap_err();
+                assert!(matches!(err2, Error::Unsupported(_)), "{case_tag}: got {err2:?}");
+                assert_eq!(err_msg(err2), "save_patched_gguf_cow: GGUF ssm_out re-tiling requires un-tiled linear_attn.out_proj shape [D, Hv*Dv]");
+                assert!(!bad_out2.exists(), "{case_tag}: must not create output file");
+            }
         }
     }
 }
@@ -465,7 +497,7 @@ fn tiled_gguf_layout_and_decay_conv_gates_refused_verbatim() {
 
     // 1. Real Q8_0 quantized `blk.0.ssm_out.weight` sets `out_tiled = Some(2)` at GGUF load.
     let q8_gguf = dir.join("q8-ssm-out.gguf");
-    write_qwen35_gguf(&q8_gguf, &spec, GgmlType::BF16, Some(GgmlType::Q8_0), None);
+    write_qwen35_gguf(&q8_gguf, &spec, GgmlType::BF16, Some(GgmlType::Q8_0));
     let mut mq = Gguf::open(&q8_gguf, Device::Gpu).unwrap().load_model().unwrap();
     if let Mixer::Linear(la) = &mq.layers[0].mixer {
         assert_eq!(la.out_tiled, Some(2));
@@ -611,15 +643,27 @@ fn linear_attn_out_detach_rollback_replay_session_and_safetensors_0ulp() {
     assert!(attn_o_is_mapped(&m_mapped, 1), "scoped detach must leave layer 1 mapped");
     assert_eq!(linear_out_bits(&m_mapped, 0), w0_bits, "detach must be 0-ULP");
 
-    // 2. `ModelFingerprint` catches swapping a model whose `linear_attn.out_proj` differs.
+    // 2. `ModelFingerprint` catches replacing ONLY `gdn.out` with a bit-identical independent `Array`
+    //    (all other target `NodeId`s identical), proving `gdn.out` itself is fingerprinted.
     let mut m = LlamaModel::load(&hf_dir, Device::Gpu).unwrap();
-    let mut m_other = LlamaModel::load(&hf_dir, Device::Gpu).unwrap();
     detach_mapped_float_wsp_targets(&mut m).unwrap();
-    detach_mapped_float_wsp_targets(&mut m_other).unwrap();
     let mut sess = WeightEditSession::new(&m).unwrap();
-    let err_fp = sess.apply(&mut m_other, &op_scale).unwrap_err();
+    let orig_gdn_out = if let Mixer::Linear(la) = &mut m.layers[0].mixer {
+        let Linear::Dense { w, .. } = &mut la.out else { panic!() };
+        let cp = w.try_copy().unwrap();
+        rustymetal::eval(&[&cp]).unwrap();
+        std::mem::replace(w, cp)
+    } else {
+        panic!()
+    };
+    let err_fp = sess.apply(&mut m, &op_scale).unwrap_err();
     assert!(matches!(err_fp, Error::InvalidArgument(_)));
     assert!(err_msg(err_fp).contains("fingerprint"));
+    if let Mixer::Linear(la) = &mut m.layers[0].mixer
+        && let Linear::Dense { w, .. } = &mut la.out
+    {
+        *w = orig_gdn_out;
+    }
 
     // 3. `--targets routed-experts` forbids frozen trunk `LinearAttnOut`.
     sess.set_routed_experts_only(true);
@@ -708,8 +752,7 @@ fn linear_attn_out_detach_rollback_replay_session_and_safetensors_0ulp() {
 #[test]
 fn linear_attn_o_inputs_probe_exact_0ulp_gpu_eq_cpu_and_linear_identity() {
     let _g = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let toks = [3u32, 11, 19, 27, 4];
-    let pos = [1usize, 3];
+    let cases: [(&[u32], &[usize]); 2] = [(&[3u32, 11, 19, 27, 4], &[1usize, 3]), (&[7u32], &[0usize])];
 
     for dt in [Dtype::F32, Dtype::BF16] {
         let dir = TmpPath::dir("wsp-gdn-probe", &format!("{dt:?}"));
@@ -719,37 +762,35 @@ fn linear_attn_o_inputs_probe_exact_0ulp_gpu_eq_cpu_and_linear_identity() {
         let mut mf = LlamaModel::load(&dir, Device::Gpu).unwrap();
         mf.exec_mode = ExecMode::Fast;
 
-        let tg = mg.attention_o_inputs_at(&toks, &[0, 1], Some(&pos), 1).unwrap();
-        let tc = mc.attention_o_inputs_at(&toks, &[0, 1], Some(&pos), 2).unwrap();
-        let tf = mf.attention_o_inputs_at(&toks, &[0, 1], Some(&pos), 1).unwrap();
+        for (toks, pos) in cases {
+            let tg = mg.attention_o_inputs_at(toks, &[0, 1], Some(pos), 1).unwrap();
+            let tc = mc.attention_o_inputs_at(toks, &[0, 1], Some(pos), 2).unwrap();
+            let tf = mf.attention_o_inputs_at(toks, &[0, 1], Some(pos), 1).unwrap();
+            let (g0, c0, f0) = (tg[0].as_ref().unwrap(), tc[0].as_ref().unwrap(), tf[0].as_ref().unwrap());
+            assert_eq!((g0.layer, g0.num_heads, g0.head_dim), (0, 4, DV));
+            assert_eq!(g0.o_input.shape(), &[pos.len(), 4 * DV]);
+            assert_eq!(g0.o_input.to_bits().unwrap(), c0.o_input.to_bits().unwrap(), "{dt:?} T={}: L0 GPU!=CPU", toks.len());
+            assert_eq!(g0.o_input.to_bits().unwrap(), f0.o_input.to_bits().unwrap(), "{dt:?} T={}: L0 Fast!=Exact", toks.len());
+            let (g1, c1) = (tg[1].as_ref().unwrap(), tc[1].as_ref().unwrap());
+            assert_eq!((g1.layer, g1.num_heads, g1.head_dim), (1, H, HD));
+            assert_eq!(g1.o_input.to_bits().unwrap(), c1.o_input.to_bits().unwrap(), "{dt:?} T={}: L1 GPU!=CPU", toks.len());
 
-        let (g0, c0, f0) = (tg[0].as_ref().unwrap(), tc[0].as_ref().unwrap(), tf[0].as_ref().unwrap());
-        assert_eq!((g0.layer, g0.num_heads, g0.head_dim), (0, 4, DV));
-        assert_eq!(g0.o_input.shape(), &[pos.len(), 4 * DV]);
-        assert_eq!(g0.o_input.to_bits().unwrap(), c0.o_input.to_bits().unwrap(), "{dt:?}: L0 GPU!=CPU");
-        assert_eq!(g0.o_input.to_bits().unwrap(), f0.o_input.to_bits().unwrap(), "{dt:?}: L0 Fast!=Exact");
-
-        let (g1, c1) = (tg[1].as_ref().unwrap(), tc[1].as_ref().unwrap());
-        assert_eq!((g1.layer, g1.num_heads, g1.head_dim), (1, H, HD));
-        assert_eq!(g1.o_input.to_bits().unwrap(), c1.o_input.to_bits().unwrap(), "{dt:?}: L1 GPU!=CPU");
-
-        // Exact mathematical identity: `o_input @ out_proj^T == GatedDeltaNet::forward(h0)` at `pos`.
-        let x0 = mg.embed.forward(&toks, Device::Gpu).unwrap().try_reshape(&[1, toks.len(), D]).unwrap();
-        let h0 = mg.layers[0].input_norm.forward(&x0).unwrap();
-        let Mixer::Linear(la0) = &mg.layers[0].mixer else { panic!() };
-        let (y_full, _) = la0.forward(&h0, None).unwrap();
-        let y_from_tap = la0
-            .out
-            .forward_with(&g0.o_input.try_reshape(&[1, pos.len(), 4 * DV]).unwrap(), MatmulImpl::Exact)
-            .unwrap();
-        for (qi, &p) in pos.iter().enumerate() {
-            let want = y_full.try_slice(1, p, p + 1).unwrap().to_bits().unwrap();
-            let got = y_from_tap.try_slice(1, qi, qi + 1).unwrap().to_bits().unwrap();
-            assert_eq!(got, want, "{dt:?}: out_proj(tap[{qi}]) != GDN forward at pos {p}");
+            // Exact identity: `o_input @ out_proj^T == GatedDeltaNet::forward(h0)` at `pos` (T=1 and T>1).
+            let x0 = mg.embed.forward(toks, Device::Gpu).unwrap().try_reshape(&[1, toks.len(), D]).unwrap();
+            let h0 = mg.layers[0].input_norm.forward(&x0).unwrap();
+            let Mixer::Linear(la0) = &mg.layers[0].mixer else { panic!() };
+            let (y_full, _) = la0.forward(&h0, None).unwrap();
+            let y_from_tap = la0.out.forward_with(&g0.o_input.try_reshape(&[1, pos.len(), 4 * DV]).unwrap(), MatmulImpl::Exact).unwrap();
+            for (qi, &p) in pos.iter().enumerate() {
+                assert_eq!(
+                    y_from_tap.try_slice(1, qi, qi + 1).unwrap().to_bits().unwrap(),
+                    y_full.try_slice(1, p, p + 1).unwrap().to_bits().unwrap(),
+                    "{dt:?} T={}: out_proj(tap[{qi}]) != GDN forward at pos {p}",
+                    toks.len()
+                );
+            }
+            let aw = mg.attention_weights_at(toks, &[0, 1], pos, 1).unwrap();
+            assert!(aw[0].is_none() && aw[1].is_some());
         }
-
-        // `attention_weights_at` on `Mixer::Linear` remains `None`.
-        let aw = mg.attention_weights_at(&toks, &[0, 1], &pos, 1).unwrap();
-        assert!(aw[0].is_none() && aw[1].is_some());
     }
 }
