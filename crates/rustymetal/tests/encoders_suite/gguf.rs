@@ -6,7 +6,7 @@ use crate::host::{Tensors, temp_dir};
 use rustymetal::encoder::EncoderModel;
 use rustymetal::gguf::{GgmlType, Value};
 use rustymetal::gguf_write::{GgufWriter, TensorSpec};
-use rustymetal::Device;
+use rustymetal::{Device, Error};
 use std::path::Path;
 
 /// Write `(gguf_name, hf_name)` tensors from `t` as F32 (dims = HF shape reversed).
@@ -31,6 +31,68 @@ fn max_diff(a: &EncoderModel, b: &EncoderModel, toks: &[u32]) -> f32 {
     let (x, y) = (a.forward(toks).unwrap().to_vec().unwrap(), b.forward(toks).unwrap().to_vec().unwrap());
     assert_eq!(x.len(), y.len());
     reference::check::max_abs_diff(&x, &y)
+}
+
+#[test]
+fn encoder_gguf_rejects_maximum_split_index_without_count() {
+    let dir = temp_dir("encoder-gguf-split-index");
+    let path = dir.join("encoder.gguf");
+    write_gguf(
+        &path,
+        vec![
+            ("general.architecture", Value::String("t5encoder".into())),
+            ("split.no", Value::U64(usize::MAX as u64)),
+        ],
+        &Tensors::default(),
+        &[],
+    );
+    let err = EncoderModel::load(&path, Device::Cpu)
+        .err()
+        .expect("maximum split.no without split.count must be rejected");
+    assert!(
+        matches!(
+            &err,
+            Error::Format(msg) | Error::InvalidArgument(msg)
+                if (msg.contains("split.no") || msg.contains("split shard"))
+                    && !msg.contains("split shard 0:")
+        ),
+        "expected an error identifying the invalid split index, got {err}"
+    );
+}
+
+#[test]
+fn encoder_gguf_rejects_nonfirst_shards_with_exact_diagnostics() {
+    let dir = temp_dir("encoder-gguf-nonfirst-shard");
+    let shard_after_max = (usize::MAX as u128) + 1;
+    for (filename, no, count, expected) in [
+        (
+            "encoder.gguf",
+            usize::MAX as u64,
+            None,
+            format!("GGUF split shard {shard_after_max}: open shard 1 instead"),
+        ),
+        (
+            "encoder-00002-of-00002.gguf",
+            1,
+            Some(2),
+            "GGUF split shard 2 of 2: open shard 1 (*-00001-of-00002.gguf) instead".into(),
+        ),
+    ] {
+        let path = dir.join(filename);
+        let mut metadata = vec![
+            ("general.architecture", Value::String("t5encoder".into())),
+            ("split.no", Value::U64(no)),
+        ];
+        if let Some(count) = count {
+            metadata.push(("split.count", Value::U64(count)));
+        }
+        write_gguf(&path, metadata, &Tensors::default(), &[]);
+        match EncoderModel::load(&path, Device::Cpu) {
+            Err(Error::InvalidArgument(message)) => assert_eq!(message, expected, "{filename}"),
+            Err(err) => panic!("{filename}: expected InvalidArgument, got {err}"),
+            Ok(_) => panic!("{filename}: expected a nonfirst shard to be rejected"),
+        }
+    }
 }
 
 /// `attn_rel_b` is `{n_head, n_buckets}` in GGUF = HF `[buckets, heads]`; with heads == buckets

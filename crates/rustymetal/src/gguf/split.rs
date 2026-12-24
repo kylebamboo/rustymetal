@@ -89,13 +89,13 @@ pub(super) fn open_gguf_inner(
         return Err(Error::Format("GGUF metadata: split.count must be positive".into()));
     }
     if let Some(no) = split_no.filter(|&n| n > 0) {
+        let shard = (no as u128) + 1;
         let msg = match split_count {
             Some(c) if no < c => format!(
-                "GGUF split shard {} of {c}: open shard 1 (*-00001-of-{c:05}.gguf) instead",
-                no + 1
+                "GGUF split shard {shard} of {c}: open shard 1 (*-00001-of-{c:05}.gguf) instead"
             ),
             Some(c) => return Err(Error::Format(format!("GGUF metadata: split.no {no} >= split.count {c}"))),
-            None => format!("GGUF split shard {}: open shard 1 instead", no + 1),
+            None => format!("GGUF split shard {shard}: open shard 1 instead"),
         };
         return Err(Error::InvalidArgument(msg));
     }
