@@ -4,6 +4,7 @@
 //! and custom pre-router MoE branch (`docs/FP_CONTRACT_GEMMA4.md`).
 
 mod batch_decode;
+mod kv_estimate;
 mod probes;
 pub(crate) mod safetensors;
 pub(crate) use batch_decode::forward_batch_tokens_selected;
@@ -11,15 +12,16 @@ pub(crate) use batch_decode::{
     finish_gemma4_moe_down, post_attn_norms, run_gemma4_moe, run_gemma4_moe_and_post_ffn_norms,
     run_gemma4_moe_mode, run_gemma4_moe_pre_down,
 };
+pub(crate) use kv_estimate::adjust_kv_estimate;
 pub(crate) use probes::{probe_attention_o_inputs, probe_attention_weights, probe_mlp_activations};
 
 use crate::inkling2::tanh_f32;
-use crate::kvcache::{KvCache, KvCacheConfig, KvDims, KvEstimate, KvUse};
+use crate::kvcache::KvCache;
 use crate::llama4::scaled_tables_with_freqs;
 use crate::moe::{Experts, route};
-use crate::nn::{Config, FeedForward, Linear, LlamaModel, Mixer, RmsNorm};
+use crate::nn::{FeedForward, Linear, LlamaModel, Mixer, RmsNorm};
 use crate::steer;
-use crate::{Array, AttnImpl, AttnMask, BinaryOp, Device, Dtype, Error, MatmulImpl, Result};
+use crate::{Array, AttnImpl, AttnMask, BinaryOp, Dtype, Error, MatmulImpl, Result};
 
 /// `0.044715_f32` (`ggml` `GELU_COEF_A`, `docs/FP_CONTRACT_GEMMA4.md` §1).
 pub const GELU_COEF_A: f32 = 0.044_715;
@@ -69,7 +71,7 @@ pub fn geglu(gate: &Array, up: &Array) -> Result<Array> {
     Ok(out)
 }
 
-/// Gemma 4 (`gemma4`) architecture hyper-parameters beyond [`Config`].
+/// Gemma 4 (`gemma4`) architecture hyper-parameters beyond [`Config`](crate::nn::Config).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gemma4Config {
     pub sliding_window: usize, pub is_swa: Vec<bool>, pub head_dim_global: usize, pub head_dim_swa: usize,
@@ -243,85 +245,6 @@ pub struct Gemma4Extra {
     /// `rope_freqs.weight` (`F32 [head_dim_global / 2]`) applied to global (`!is_swa`) layers.
     pub rope_freqs_global: Option<Vec<f32>>,
     pub layers: Vec<Gemma4LayerExtra>,
-}
-
-/// Adjust [`KvEstimate`] for Gemma 4's heterogeneous SWA (`head_dim_swa`, `H_kv_swa`) and global
-/// (`head_dim_global`, `H_kv_global`) KV cache layers.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn adjust_kv_estimate(
-    est: &mut KvEstimate,
-    g4: &Gemma4Extra,
-    c: &Config,
-    dt: Dtype,
-    device: Device,
-    attn: AttnImpl,
-    prompt: usize,
-    context: usize,
-    reserve: usize,
-    config: &KvCacheConfig,
-    usage: KvUse,
-) {
-    let mut n_swa = 0usize;
-    let mut hkv_swa = 0usize;
-    let mut n_glo = 0usize;
-    let mut hkv_glo = 0usize;
-    for (i, &swa) in g4.config.is_swa[..g4.topology.cache_layers].iter().enumerate() {
-        if swa {
-            n_swa += 1;
-            hkv_swa = g4.config.num_kv_heads_per_layer[i];
-        } else {
-            n_glo += 1;
-            hkv_glo = g4.config.num_kv_heads_per_layer[i];
-        }
-    }
-    let swa_dims = KvDims {
-        layers: n_swa,
-        heads: c.num_heads,
-        kv_heads: hkv_swa.max(1),
-        head_dim: g4.config.head_dim_swa,
-        dt,
-        device,
-        attn,
-    };
-    let e_swa = crate::kvcache::estimate_reserved(&swa_dims, prompt, context, reserve, config, usage);
-    let swa_scratch = if device == Device::Gpu && g4.config.sliding_window > 0 && config.window.is_none() && config.quant.is_none() {
-        let align_pad = if attn == AttnImpl::Flash { 127 } else { 255 };
-        let call_max = config.chunk().unwrap_or(if usage == KvUse::PromptThenDecode { prompt } else { context }).max(1);
-        let swa_ctx = context.min(g4.config.sliding_window.saturating_add(align_pad).saturating_add(call_max));
-        let swa_usage = if prompt > swa_ctx { KvUse::MultiTurn } else { usage };
-        crate::kvcache::estimate(&swa_dims, prompt.min(swa_ctx), swa_ctx, config, swa_usage).attention_scratch_bytes
-    } else {
-        e_swa.attention_scratch_bytes
-    };
-    let e_glo = crate::kvcache::estimate_reserved(
-        &KvDims {
-            layers: n_glo,
-            heads: c.num_heads,
-            kv_heads: hkv_glo.max(1),
-            head_dim: g4.config.head_dim_global,
-            dt,
-            device,
-            attn,
-        },
-        prompt,
-        context,
-        reserve,
-        config,
-        usage,
-    );
-    est.bytes_per_token = (if n_swa > 0 { e_swa.bytes_per_token } else { 0 }) + (if n_glo > 0 { e_glo.bytes_per_token } else { 0 });
-    est.bytes = (if n_swa > 0 { e_swa.bytes } else { 0 }) + (if n_glo > 0 { e_glo.bytes } else { 0 });
-    est.growth_bytes = (if n_swa > 0 { e_swa.growth_bytes } else { 0 }) + (if n_glo > 0 { e_glo.growth_bytes } else { 0 });
-    est.checkpoint_bytes = (if n_swa > 0 { e_swa.checkpoint_bytes } else { 0 }) + (if n_glo > 0 { e_glo.checkpoint_bytes } else { 0 });
-    est.transient_bytes = (if n_swa > 0 { e_swa.transient_bytes } else { 0 }).max(if n_glo > 0 { e_glo.transient_bytes } else { 0 });
-    est.attention_scratch_bytes = (if n_swa > 0 { swa_scratch } else { 0 })
-        .max(if n_glo > 0 { e_glo.attention_scratch_bytes } else { 0 });
-    est.peak_bytes = est
-        .bytes
-        .saturating_add(est.growth_bytes)
-        .saturating_add(est.checkpoint_bytes)
-        .saturating_add(est.transient_bytes)
-        .saturating_add(est.attention_scratch_bytes);
 }
 
 /// Gemma 4 decoder hidden forward returning pre-final-norm `[b * T, hidden_size]`.
