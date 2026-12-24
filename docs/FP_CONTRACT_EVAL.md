@@ -137,7 +137,7 @@ Suite version literal: `"eval-v1"`. Required gate IDs (lexicographical order): `
 - Zero tolerance: exact SHA-256 equality required.
 
 ### 3.3 `payload_sha256` (`rustymetal-lb-v1`)
-- Dedicated canonical serializer in `crates/rustymetal/src/bin/cli/bench_share.rs` (NOT `src/json.rs` writer)
+- Dedicated canonical serializer in `crates/rustymetal/src/bin/cli/bench_share/mod.rs` (NOT `src/json.rs` writer)
   matching `site/leaderboard/lb_server.py:canonical_json` byte-for-byte:
   1. **Sorted keys:** Object keys sorted recursively by UTF-8 byte order (`sort_keys=True`).
   2. **Compact separators:** `,` and `:` with zero whitespace and no trailing newline.
@@ -154,6 +154,12 @@ Suite version literal: `"eval-v1"`. Required gate IDs (lexicographical order): `
   7. **Wire isolation:** `payload_sha256` is computed over the entire canonical object **excluding**
      `"payload_sha256"`. Client-derived `PublicScoreCard` / `FeelTier` fields and local `offload_mode`
      MUST NEVER appear in `rustymetal-lb-v1` or `payload_sha256`.
+
+The benchmark starts with the UTF-8 basename, using `unknown-model` if the
+basename is absent or invalid UTF-8. It removes a trailing `.gguf`, truncates
+at the last `-00001-of-` occurrence if present, and strips leading hyphens.
+An empty result becomes `model` before payload construction.
+[Slug derivation](../crates/rustymetal/src/bin/cli/bench.rs)
 
 ### 3.4 Physics & Footprint Accounting
 - `model.active_bytes`: `1 <= active_bytes <= file_bytes`. Equals `file_bytes` for dense models;

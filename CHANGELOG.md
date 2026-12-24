@@ -7,6 +7,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 
 ### Added
 
+- `embed` and `POST /v1/embeddings` accept images and ordered video frame images on supported models with an attached vision projector. [Embedding CLI](docs/CLI_REFERENCE.md#rustymetal-embed)
+- `wsp discover` streams GLM-5.4 Safetensors checkpoints in Exact mode and writes `wsp-lowrank-edit-v1` factors from two prompt cohorts. [WSP CLI](docs/CLI_WSP.md#8-cli-rustymetal-wsp-discover)
+
 - `rustymetal tune` explicitly measures bounded Fast T1 dispatch and eligible serving knobs. It uses matched A–B–A triplets, including six-token GGUF prefill, and writes a tune profile and candidate ledger. [Tune CLI](docs/CLI_REFERENCE.md#99-rustymetal-tune)
 - `wsp edit --contrastive-pairs` accepts plain-text JSONL and derives paired spans by comparing the full token sequences. It loads bundled protect anchors by default unless an explicit protect file or `--no-default-protect-spans` is supplied. [WSP CLI](docs/CLI_WSP.md#plain-text-pair-input)
 - Qwen3.5 WSP supports Exact Gated DeltaNet readout taps and Rust `LinearAttnOut` column edits, with JSON replay and float checkpoint writeback. CoW GGUF checkpoint export restores the on-disk `ssm_out` head order. Portable export from a GGUF base refuses readout JSON ops, and `wsp verify-quant` refuses readout targets. [WSP CLI](docs/CLI_WSP.md#qwen35-linear-attention-readout)
@@ -58,6 +61,9 @@ project is pre-1.0: a minor version may change flags and the Rust API (the C ABI
 - Fast Q4_K single-token decode (`de8c5bfa`, then `0db5743a`): dense `gguf_q4k_t1.metal` and MoE `moe_q4k_t1.metal` now use 8 lanes per super-block, `uint4` loads, no lane shuffles, and a localized per-super-block pairwise regroup ([fp-contract/fast_q4k.md](docs/fp-contract/fast_q4k.md), [QUANT_LAYOUT.md](docs/QUANT_LAYOUT.md)). `spillcheck` asserts 614 decode kernel names and 612 without simdgroup bf16 (`crates/kernels/src/bin/spillcheck.rs`; 601 / 599 before the Gemma 4 C1 kernels).
 
 ### Changed
+
+- GPU profiling labels distinguish actual T1 Fast flash attention dispatch from its T2 fallback.
+- `bench --share` reports curl and HTTP upload failures with specific diagnostics and limits the transfer time and response size. [Benchmark CLI](docs/CLI_REFERENCE.md#95-rustymetal-bench)
 
 - The C ABI now updates the WSP dirty flag and invalidates existing KV-cache handles when a failed apply or rollback may have changed weights. [C ABI weight-edit sessions](docs/capi.md#weight-edit-sessions-weighteditsession-rx_wsp_)
 - `wsp verify-quant` reads selected tensors from their owning GGUF shards, flags NaN p05 as a failed gate, and rejects non-finite pooled powers with imatrix weighting. The GGUF imatrix reader rejects non-finite counts before integer conversion. [WSP CLI](docs/CLI_WSP.md#4-cli-rustymetal-wsp-verify-quant)

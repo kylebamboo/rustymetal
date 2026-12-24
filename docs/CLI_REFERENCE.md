@@ -285,7 +285,7 @@ rustymetal eval-ppl -m candidate.gguf -f wikitext-2-raw/wiki.test.raw -c 8192 --
 ## 6. Residual-stream steering (`rustymetal steer` & `rustymetal::steer`)
 
 Moved to [CLI_STEER.md](CLI_STEER.md) to keep this file under the size cap: `rustymetal steer` (orthogonal Procrustes residual-stream steering; flag table, `ProcrustesConfig` defaults, Rust API, when to steer) and `rustymetal abliterate` (refusal-direction probing, steering, LoRA export, weight excision and verification; flag table and Rust API).
-See the [WSP CLI reference](CLI_WSP.md) for `rustymetal wsp auto-deloop`, `edit`, `build-cov`, `unlearn`, `probe-depth`, `implant`, `apply-edits`, `export`, `verify-quant`, [`cache-prelude`](CLI_WSP.md#7-cli-rustymetal-wsp-cache-prelude), and the C11/Python `WeightEditSession` API.
+See the [WSP CLI reference](CLI_WSP.md) for `rustymetal wsp auto-deloop`, `edit`, `build-cov`, `unlearn`, `probe-depth`, `implant`, `apply-edits`, `export`, `verify-quant`, [`cache-prelude`](CLI_WSP.md#7-cli-rustymetal-wsp-cache-prelude), [`discover`](CLI_WSP.md#8-cli-rustymetal-wsp-discover), and the C11/Python `WeightEditSession` API.
 For the `wsp edit --max-cum-kl` flag and cumulative metrics in `edits.json`, see
 [step and cumulative acceptance guards](CLI_WSP.md#step-and-cumulative-acceptance-guards).
 
@@ -305,6 +305,31 @@ For the `wsp edit --max-cum-kl` flag and cumulative metrics in `edits.json`, see
   // pooled + normalised batch: bert.embed_batch(...) (see FP_CONTRACT_BERT.md)
   ```
 - **Zero-dependency C11 ABI & Python `ctypes` bindings (`crates/capi`, [capi.md](capi.md)):** Build `librustymetal_capi` via `cargo build --release -p rustymetal-capi`, include `crates/capi/include/rustymetal.h` from C11/C++17, or run with `PYTHONPATH=crates/capi/python` in Python 3 (`rx.Array`, `rx.Tokenizer`, `rx.LlamaModel`, `rx.KvCache`, `rx.BertModel`).
+
+### `rustymetal embed`
+
+```sh
+rustymetal embed model.gguf --text "A short example" --json
+rustymetal embed model.gguf --mmproj projector.gguf --text "Describe the scene" \
+  --video-frames frame-01.png,frame-02.png --json
+```
+
+The CLI accepts a model directory or GGUF. It runs on GPU in Fast mode by default.
+Use `--exact` or `--t2` for Exact mode, or `--cpu` for the CPU reference in Exact mode.
+Use `--text` (repeatable) or `--batch-file` (one input per non-empty line) for text.
+
+With media, `--image PATH` can be repeated up to 16 times and produces one embedding
+per image. `--video-frames PATH[,PATH...]` accepts up to 32 ordered image paths across
+all occurrences and produces one embedding for the frame sequence. Choose one media
+flag per invocation. Supply no text prefix, one shared prefix, or one prefix per media
+item. Media requires a compatible vision `--mmproj`. The `--image-min-tokens` and
+`--image-max-tokens` overrides apply per frame or image. They require `--mmproj`
+and the maximum has a hard cap of 8192.
+
+`--pooling auto` uses the model default. Causal overrides are `last` and `mean`.
+`--dimensions N` truncates the vector before optional `--normalize` or
+`--no-normalize`. `--no-special` skips tokenizer special tokens. `--json` prints
+the embedding array. See [supported hosts and projector requirements](SERVE_REFERENCE.md#multimodal-embeddings).
 
 ---
 
@@ -549,6 +574,11 @@ rustymetal bench <model> [--ctx <N>] [--pp <N>] [--steps <N>] [--exact|--t2] [--
 | `--share` | Off (zero network I/O) | Requires `--eval`. Runs client zero-PII self-check (`bench: refused to share: PII rule "<r>" matched field "<f>"`, exit `1`), prompts TTY `[y/N]` (non-TTY without `--yes` exits `2`: `bench: --share requires interactive confirmation or explicit --yes`), and submits canonical `rustymetal-lb-v1` JSON to `https://rustymetal.org/api/v1/leaderboard` via hardened `/usr/bin/curl`. |
 | `--dry-run`, `--yes` | Off | `--dry-run` prints canonical `rustymetal-lb-v1` wire JSON with zero network I/O; `--yes` confirms `--share` non-interactively. |
 | `--json`, `--markdown` | Terminal ScoreCard-first | `--json` emits a sibling `"scorecard"` (`"scorecard_version":"scorecard-v1"`) alongside local telemetry (never included in `rustymetal-lb-v1` or `payload_sha256`). `--markdown` prints the ScoreCard table first, then raw telemetry. |
+
+The share transport allows up to 30 seconds total and a 64 KiB response. It emits
+diagnostics for DNS, connection, proxy, TLS, timeout, and HTTP failures. A failed
+transfer or non-2xx response exits with status 1 after local results have been
+printed. Use `--share --dry-run` to inspect the payload locally.
 
 **ScoreCard (`scorecard-v1`, `crates/rustymetal/src/bin/cli/scorecard.rs`).** Local presentation only. The weight class is `file_bytes / 1e9` (decimal gigabytes, not `active_bytes`): `Everyday` at `<= 6.2`, `Pro` at `<= 25.0`, `Ultra` above that. Reference anchors `(prefill tok/s, decode tok/s)` are Everyday `(450, 45)`, Pro `(250, 22)`, and Ultra `(140, 12)`. With `r = max(pp / ref_pp, 1e-6)` and `w = max(tg / ref_tg, 1e-6)`, quick mode (context under `32768`, or no positive finite 32K decode) scores `round(1000 * exp(0.375 * ln(r) + 0.625 * ln(w)))`. Full mode (`--ctx >= 32768` and `decode_long_tps` finite and `> 0`) uses `s = max(decode_long_tps / (ref_tg * 0.85), 1e-6)` and `round(1000 * exp(0.30 * ln(r) + 0.50 * ln(w) + 0.20 * ln(s)))`, and reports stamina `100 * decode_long_tps / tg`. Feel uses `turn_sec = 2000/pp + 250/tg` and `write_words_per_s = tg * 0.75`: Instant when `turn_sec < 2.5` and write `>= 90`, Snappy when `turn_sec <= 6` and write `>= 35`, Conversational when `turn_sec <= 15` and write `>= 15`, otherwise Heavy. Non-finite or non-positive prefill or decode fails with `bench: cannot compute scorecard: non-positive or non-finite throughput`. Contract: [FP_CONTRACT_EVAL.md](FP_CONTRACT_EVAL.md).
 

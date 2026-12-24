@@ -58,8 +58,19 @@ error naming the index.
 
 - HTTP workers are `4 * --slots`, clamped to `8..=ingress::MAX_GENERATION_WORKERS` (`512`). The dual-lane ingress queues at most `4 * workers` accepted TCP connections; overflow is `503` `server_busy` (`too many concurrent HTTP connections`). When the encoder work lane is full the request gets `429` (`encoder request queue is full`). One model thread runs every forward.
 - Per request: at most 2048 inputs and 300,000 tokens (`413 request_too_large`). Each forward may materialise at most 8 GiB of attention scores (`2B + 1` `F32` `[H, T, T]` tensors on the unfused path: Jina-v2 and T5 always, the others for ragged batches); a request over it runs as contiguous micro-batches, and an input that cannot fit alone is refused with `413`. `serve_encoder_with_limits` takes other bounds (`EncoderLimits`).
-- `--pooling auto|mean|cls|last|none` (default `auto`) is accepted. Startup `Pooling::None` and a request `pooling_type` / `pooling` of `"none"` are `"pooling_type \"none\" is not supported on /v1/embeddings"`. An omitted request uses `ctx.default_pooling`. An input longer than `max_seq` is HTTP 400 `"context_length_exceeded"` (`"input ({n} tokens) exceeds max_seq ({max_seq})"`). `--embeddings` is the causal-server mode (0 KV slots), not this encoder binary: pointing `-m` at an encoder already serves `/v1/embeddings`.
-- Decoder-only options are refused at startup rather than ignored: `--lora`, `--mtp`, `--slot-save-path`, `--cache-disk`, `--context-shift`, `--rewind-*`, `--no-arch-sampling-defaults`, sampling defaults (`--temp` / `--top-p` / `--top-k` / `--min-p` / `--presence-penalty`), KV-cache options (`--kv-*`), and in the CLI `--draft-model`, `--control-vector`, `--f32-residual`, `--attn flash`, `--mmproj`.
+- `--pooling auto|mean|cls|last|none` (default `auto`) is accepted. Startup `Pooling::None` and a request `pooling_type` / `pooling` of `"none"` are `"pooling_type \"none\" is not supported on /v1/embeddings"`. An omitted request uses `ctx.default_pooling`. Pointing `-m` at an encoder serves `/v1/embeddings` directly. The `--embeddings` flag selects the causal-server mode (0 KV slots).
+- The shared `/v1/embeddings` parser refuses inputs longer than the effective limit
+  with HTTP 400 `context_length_exceeded`. The error message includes
+  `multimodal sequence length {len} exceeds max_position_embeddings {limit}`
+  for text and token IDs as well as expanded media.
+- Decoder-only options are refused at startup rather than ignored: `--lora`, `--mtp`, `--slot-save-path`, `--cache-disk`, `--context-shift`, `--rewind-*`, `--no-arch-sampling-defaults`, sampling defaults (`--temp` / `--top-p` / `--top-k` / `--min-p` / `--presence-penalty`), KV-cache options (`--kv-*`), and in the CLI `--draft-model`, `--control-vector`, `--f32-residual` and `--attn flash`.
+- A compatible `qwen3vl_merger` projector can attach to `EncoderModel::Bert`.
+  Before preparing frame pixels, the HTTP worker checks post-expansion sequence
+  lengths against the encoder and server context, then checks request and
+  attention budgets. A micro-batch containing media materializes projector
+  rows on the model thread and uses the splice-aware embedding entry point.
+  [Encoder server](../crates/rustymetal/src/serve/encoder.rs) ·
+  [Splicing contract](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2)
 
 ## 8. Evidence
 

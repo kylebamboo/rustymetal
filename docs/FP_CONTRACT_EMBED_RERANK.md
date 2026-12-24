@@ -47,6 +47,12 @@ Let `H_32 = f32(H)` (`Array::try_astype(Dtype::F32)`) of shape `[T, D]`:
 
 ## 4. Wire Encoding (`encoding_format`)
 
+The embedding endpoint can splice frame or image projector rows into a compatible
+standard causal stack. The readout still runs without a KV cache. See the
+[multimodal contract](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2)
+for the expanded sequence and the
+[serving reference](SERVE_REFERENCE.md#multimodal-embeddings) for request formats.
+
 - **`"float"` (default):** Each `f32` element of $u$ is formatted as a finite JSON number (non-finite values fail closed with HTTP `500`).
 - **`"base64"`:** The `4 * d_out` IEEE-754 little-endian bytes (`f32::to_le_bytes()`) of $u$ are RFC 4648 standard-alphabet Base64-encoded (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=` padding).
 - Any other `encoding_format` is refused with HTTP `400 invalid_request_error`.
