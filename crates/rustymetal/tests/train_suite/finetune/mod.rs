@@ -494,4 +494,71 @@ fn full_finetune_gradients_match_cast_master_graph_and_fd() {
     }
 }
 
+/// Fail-closed non-finite loss / `grad_norm` commit guard in `FullTrainer::update`:
+/// bitwise (`to_bits()`) rollback of model weights, f32 masters, and AdamW `m`/`v` + `steps()`;
+/// direct `apply()` preserves `pending()` while `step_accum()` clears it.
+#[test]
+fn full_trainer_refuses_non_finite_loss_or_grad_norm_with_bitwise_rollback() {
+    let mask = lora::completion_mask(3, TOKENS.len());
+    let targets = mask.iter().skip(1).filter(|&&b| b).count();
+    let batch = Batch::single(&TOKENS, &mask).unwrap();
+    let snapshot = |m: &LlamaModel, tr: &FullTrainer| {
+        let master_bits: Vec<Vec<u32>> = tr.params().iter().map(bits).collect();
+        let model_bits = vec![
+            bits(&m.layers[0].input_norm.weight),
+            bits(&m.norm.weight),
+            bits(match m.lm_head.as_ref().unwrap() {
+                Linear::Dense { w, .. } => w,
+                _ => panic!("expected dense lm_head"),
+            }),
+        ];
+        let (ms, vs) = tr.opt.moments();
+        let m_bits: Vec<Vec<u32>> = ms.iter().map(bits).collect();
+        let v_bits: Vec<Vec<u32>> = vs.iter().map(bits).collect();
+        (master_bits, model_bits, m_bits, v_bits, tr.opt.steps())
+    };
+    let assert_refusal = |res: rustymetal::Result<lora::StepStats>, label: &str| match res {
+        Err(Error::Internal(msg)) => assert!(
+            msg.starts_with("full_train: non-finite loss or grad_norm (loss="),
+            "{label}: unexpected message: {msg}"
+        ),
+        other => panic!("{label}: expected Error::Internal, got {other:?}"),
+    };
+    for dev in [Device::Cpu, Device::Gpu] {
+        let cfg = Config::from_json(&json::parse(&cfg_json(DenseKind::UntiedBf16)).unwrap()).unwrap();
+        let mut m = LlamaModel::from_weights(cfg.clone(), &Weights::from_arrays(build_dense_arrays(DenseKind::UntiedBf16, dev)), dev).unwrap();
+        let mut tr = FullTrainer::new(&m, FullTrainConfig { lr: 1e-3, weight_decay: 0.01, freeze_embed: true, memory_budget_bytes: None }).unwrap();
+        let st0 = tr.step(&mut m, &TOKENS, &mask).unwrap();
+        assert!(st0.loss.is_finite() && st0.grad_norm.is_finite());
+        assert_eq!(tr.opt.steps(), 1);
+        let before = snapshot(&m, &tr);
+
+        // Replace frozen `embed` (untracked when `freeze_embed: true`) with NaN to force non-finite loss/grads.
+        let mut nan_arrays = build_dense_arrays(DenseKind::UntiedBf16, dev);
+        let nan_emb = Array::from_slice(&vec![f32::NAN; V * D], &[V, D], dev).unwrap().astype(Dtype::BF16);
+        nan_arrays.insert("model.embed_tokens.weight".into(), nan_emb);
+        m.embed = LlamaModel::from_weights(cfg, &Weights::from_arrays(nan_arrays), dev).unwrap().embed;
+
+        assert_refusal(tr.step(&mut m, &TOKENS, &mask), &format!("{dev:?} step"));
+        assert_eq!(snapshot(&m, &tr), before, "{dev:?}: step mutated state");
+        assert_eq!(tr.pending(), (0, 0));
+
+        assert_refusal(tr.step_batch(&mut m, &batch), &format!("{dev:?} step_batch"));
+        assert_eq!(snapshot(&m, &tr), before, "{dev:?}: step_batch mutated state");
+        assert_eq!(tr.pending(), (0, 0));
+
+        tr.accumulate(&m, &batch).unwrap();
+        assert_eq!(tr.pending(), (1, targets));
+        assert_refusal(tr.apply(&mut m), &format!("{dev:?} apply"));
+        assert_eq!(snapshot(&m, &tr), before, "{dev:?}: apply mutated state");
+        assert_eq!(tr.pending(), (1, targets), "{dev:?}: direct apply must preserve pending");
+        tr.discard();
+        assert_eq!(tr.pending(), (0, 0));
+
+        assert_refusal(tr.step_accum(&mut m, &[batch.clone(), batch.clone()]), &format!("{dev:?} step_accum"));
+        assert_eq!(snapshot(&m, &tr), before, "{dev:?}: step_accum mutated state");
+        assert_eq!(tr.pending(), (0, 0), "{dev:?}: step_accum must clear pending");
+    }
+}
+
 mod train_export;

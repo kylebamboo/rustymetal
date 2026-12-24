@@ -291,6 +291,12 @@ impl FullTrainer {
         all.extend(opt.state());
         crate::eval(&all)?;
         let stats = StepStats { loss: scalar_value(loss)?, grad_norm: scalar_value(&norm)?, targets };
+        if !stats.loss.is_finite() || !stats.grad_norm.is_finite() {
+            return Err(Error::Internal(format!(
+                "full_train: non-finite loss or grad_norm (loss={}, grad_norm={})",
+                stats.loss, stats.grad_norm
+            )));
+        }
         // Re-verify all slots before mutating model; resolve every slot target up front so the
         // subsequent commit cannot fail mid-loop.
         self.check_and_leaves(model)?;
@@ -399,5 +405,82 @@ impl FullTrainer {
             self.accum = None;
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::{Config, Weights};
+    use crate::{Device, json};
+    use std::collections::HashMap;
+
+    fn tiny_dense_model(dev: Device) -> Result<LlamaModel> {
+        let (v, d, h, hd, f) = (16, 16, 2, 8, 32);
+        let cfg_str = format!(
+            r#"{{"model_type":"qwen3","hidden_size":{d},"num_hidden_layers":1,"num_attention_heads":{h},
+            "num_key_value_heads":{h},"head_dim":{hd},"intermediate_size":{f},"vocab_size":{v},
+            "rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":false}}"#
+        );
+        let cfg = Config::from_json(&json::parse(&cfg_str)?)?;
+        let mut s = 54321u64;
+        let mut arrays = HashMap::new();
+        let mut put = |name: &str, shape: &[usize], scale: f32, center: f32| -> Result<()> {
+            let n: usize = shape.iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    center + (((s >> 40) as i32 - (1 << 23)) as f32 / (1 << 23) as f32) * scale
+                })
+                .collect();
+            arrays.insert(name.into(), Array::from_slice(&vals, shape, dev)?);
+            Ok(())
+        };
+        put("model.embed_tokens.weight", &[v, d], 0.4, 0.0)?;
+        for n in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            put(&format!("model.layers.0.self_attn.{n}.weight"), &[d, d], 0.2, 0.0)?;
+        }
+        put("model.layers.0.self_attn.q_norm.weight", &[hd], 0.1, 1.0)?;
+        put("model.layers.0.self_attn.k_norm.weight", &[hd], 0.1, 1.0)?;
+        put("model.layers.0.input_layernorm.weight", &[d], 0.1, 1.0)?;
+        put("model.layers.0.post_attention_layernorm.weight", &[d], 0.1, 1.0)?;
+        put("model.layers.0.mlp.gate_proj.weight", &[f, d], 0.2, 0.0)?;
+        put("model.layers.0.mlp.up_proj.weight", &[f, d], 0.2, 0.0)?;
+        put("model.layers.0.mlp.down_proj.weight", &[d, f], 0.2, 0.0)?;
+        put("model.norm.weight", &[d], 0.1, 1.0)?;
+        put("lm_head.weight", &[v, d], 0.3, 0.0)?;
+        LlamaModel::from_weights(cfg, &Weights::from_arrays(arrays), dev)
+    }
+
+    #[test]
+    fn full_trainer_update_isolated_non_finite_combinations_roll_back_bitwise() -> Result<()> {
+        let dev = Device::Cpu;
+        let mut m = tiny_dense_model(dev)?;
+        let mut tr = FullTrainer::new(&m, FullTrainConfig { lr: 1e-3, weight_decay: 0.01, ..Default::default() })?;
+        let snap = |tr: &FullTrainer, m: &LlamaModel| -> Result<_> {
+            let masters: Vec<Vec<u32>> = tr.params().iter().map(Array::to_bits).collect::<Result<_>>()?;
+            let (ms, vs) = tr.opt.moments();
+            let mb: Vec<Vec<u32>> = ms.iter().map(Array::to_bits).collect::<Result<_>>()?;
+            let vb: Vec<Vec<u32>> = vs.iter().map(Array::to_bits).collect::<Result<_>>()?;
+            Ok((masters, m.norm.weight.to_bits()?, mb, vb, tr.opt.steps()))
+        };
+        let before = snap(&tr, &m)?;
+        for (l_val, g_val) in [(1.5_f32, f32::NAN), (1.5, f32::INFINITY), (f32::NAN, 0.1), (f32::INFINITY, 0.1)] {
+            let l_arr = Array::scalar(l_val, dev)?;
+            let grads: Vec<Array> = tr
+                .params()
+                .iter()
+                .map(|p| Array::scalar(g_val, dev)?.try_broadcast_to(p.shape())?.try_contiguous())
+                .collect::<Result<_>>()?;
+            match tr.update(&mut m, &l_arr, &grads, 4) {
+                Err(Error::Internal(msg)) => assert!(
+                    msg.starts_with("full_train: non-finite loss or grad_norm (loss="),
+                    "unexpected message: {msg}"
+                ),
+                other => panic!("expected Error::Internal, got {other:?}"),
+            }
+            assert_eq!(snap(&tr, &m)?, before);
+        }
+        Ok(())
     }
 }

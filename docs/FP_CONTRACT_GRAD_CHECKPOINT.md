@@ -254,8 +254,12 @@ and returns the gate cotangent (when `gate` is active) and the up cotangent (whe
 It is therefore **0-ULP identical to differentiating the defining graph** (GPU and CPU) for every
 input, including large `|x|` where `tanh` saturates to `±1`: there the defining graph's own
 derivative (`0.5 * (1 + tanh) + ...` from the `tanh` chain) is what the rule reproduces, not a
-hand-simplified formula. `geglu_graph` is the non-registering forward used inside recomputation so
-the inner `vjp` does not re-enter registration.
+hand-simplified formula. Because `inkling2::tanh_f32` feeds its inactive polynomial branch with
+selector-guarded `x_small = select(|x| < 0.625_f32, x, +0.0_f32)` ([FP_CONTRACT_INKLING2.md](FP_CONTRACT_INKLING2.md) §1),
+saturated `geglu` cotangents stay finite across all finite `F32`/`BF16` gates (including `|gate| >= 70`
+where the unguarded polynomial overflowed `z * p` to `-inf` and produced `0 * (-inf) = NaN` in `Mul` VJP)
+for both unit and zero incoming cotangents. `geglu_graph` is the non-registering forward used inside
+recomputation so the inner `vjp` does not re-enter registration.
 
 ## 4. Sequential DPO Pair Backward
 
