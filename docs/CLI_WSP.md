@@ -68,12 +68,16 @@ through the Rust API. For mapped weights, call
 `detach_mapped_float_encoder_targets` before creating the session. Use
 `probe_encoder_layer_exact` to capture the projection inputs and residuals,
 and open a snapshot before applying edits you may need to roll back.
+Committing a nested snapshot keeps its edits within the parent snapshot.
+Rolling back the parent also undoes those edits.
 
 EmbeddingGemma supports column scaling, head scaling, and low-rank updates.
 T5 also supports column projection and rank-one updates. The encoder session
 refuses BERT-family models. For a supported single-file GGUF, call
 `save_patched_encoder_gguf_cow` with the source checkpoint and a separate output
-path. See the [encoder WSP contract](FP_CONTRACT_ENCODERS.md#8-encoder-weight-space-patching-wspencodereditsession).
+file. Export checks the source header against the loaded checkpoint and refuses
+output symlinks and hard links to the source.
+See the [encoder WSP contract](FP_CONTRACT_ENCODERS.md#8-encoder-weight-space-patching-wspencodereditsession).
 
 ## 1. CLI `rustymetal wsp auto-deloop`
 
