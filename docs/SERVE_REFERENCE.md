@@ -319,10 +319,15 @@ is case-insensitive). `audio_url` takes a `data:audio/wav;base64,...` URI string
 a `{"url":"..."}` object. The URI also accepts `audio/x-wav` and `audio/wave`.
 
 Each WAV must be 16 kHz, mono or stereo, with PCM16 or IEEE float32 samples, up
-to 30 seconds and 16 MiB. Each projector output is capped at 1500 tokens. Invalid
-media, missing projectors, remote URLs, and `file://` URLs receive HTTP 400.
-The server checks expanded token counts against the server context and model
-limit before pixel or PCM decoding. Usage counts include expanded media positions.
+to 30 seconds and 16 MiB. An odd-sized RIFF chunk needs its pad byte inside the
+declared RIFF extent, including the final chunk. Each projector output is capped
+at 1500 tokens. Invalid media, missing projectors, remote URLs, and `file://`
+URLs receive HTTP 400. For causal media requests, an unsupported host or absent
+`max_position_embeddings` returns HTTP 400 `invalid_request_error` before media
+header planning. The server checks expanded token counts against the server context
+and model limit before pixel or PCM decoding. A sequence over the effective
+limit, including an explicit zero, returns HTTP 400 `context_length_exceeded`.
+Usage counts include expanded media positions.
 
 See [multimodal splicing and pooling](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2).
 

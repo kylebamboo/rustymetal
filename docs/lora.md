@@ -172,8 +172,9 @@ let stats = trainer.apply(&mut model)?;                    // or trainer.discard
   and AdamW steps once. It equals one big batch in real arithmetic but not bit for bit (different
   rounding); it is still identical on GPU and CPU and across runs. Use it when a big batch does not fit
   in memory: only one micro-batch's activations are live at a time.
-- A failed step (e.g. an out-of-range token id) changes neither the adapter nor the optimizer;
-  `step_accum` also drops its partial accumulation. While an accumulation is pending, `step` and
+- A failed step preserves adapter and optimizer state. The trainer refuses a
+  non-finite loss or gradient norm before committing, and `step_accum` drops its
+  partial accumulation. While an accumulation is pending, `step` and
   `step_batch` refuse to run.
 
 A freshly created adapter has B = 0 and leaves the model's logits unchanged bit for bit. Every forward

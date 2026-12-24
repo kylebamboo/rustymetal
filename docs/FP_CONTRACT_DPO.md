@@ -9,6 +9,10 @@ reference-model weights**.
 
 ---
 
+A proposed DPO update with a non-finite reported loss or gradient norm returns
+`Error::Internal` before committing the adapter, optimizer, or dropout step.
+See [trainer commit checks](FP_CONTRACT_GRAD_CHECKPOINT.md#trainer-commit-checks).
+
 ## 1. Single-Model Zero-Extra-RAM Reference Pass (`DetachedRefGuard`)
 
 For **DPO**, the reference distribution $\pi_{\text{ref}}$ is the frozen base model before adapter

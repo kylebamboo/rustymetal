@@ -2,6 +2,11 @@
 
 Part of [FP_CONTRACT.md](FP_CONTRACT.md).
 
+The multimodal `encode_inputs_embeds` and `embed_batch_inputs_embeds`
+entry points require a positive `max_position_embeddings` and use checked addition
+for `T + pos_id_offset` before splicing. See the
+[multimodal context bounds](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2).
+
 ## 1. Post-LayerNorm Bidirectional Encoder (`rustymetal::bert`)
 
 - **Architectures (`BertArch`):**

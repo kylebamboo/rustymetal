@@ -15,6 +15,12 @@ Given a single non-empty token sequence `tokens` of length `T >= 1` (`1 <= T <= 
 
 ---
 
+Causal HTTP media requests check host admission and explicit position metadata
+before media header planning. The expanded limit is
+`min(max_position_embeddings, ctx_size)`, including an explicit zero. Ordinary text
+and token-ID inputs can use `ctx_size` when model metadata is absent. See the
+[multimodal context bounds](FP_CONTRACT_AUDIO_MULTIMODAL.md#3-multimodal-inputs_embeds-splicing--post-splice-readout-tier-t2).
+
 ## 2. Pooling Modes (`EmbedPooling`)
 
 Let `H_32 = f32(H)` (`Array::try_astype(Dtype::F32)`) of shape `[T, D]`:

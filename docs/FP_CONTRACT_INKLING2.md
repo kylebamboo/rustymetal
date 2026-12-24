@@ -44,8 +44,10 @@ Metal math-library `tanh` is forbidden under the T2 contract ([FP_CONTRACT.md](F
   - `mag = (1.0_f32 - e) / (1.0_f32 + e)`
   - `rat = select(x < 0.0_f32, neg(mag), mag)`
 - `tanh_f32(x) = select(small_cond, poly, rat)` (`<= 1 ULP` from exact `tanh` across `f32`, `0 ULP` `GPU == CPU`,
-  0-ULP forward identity with the unguarded polynomial, and finite reverse-mode cotangents for the tested unit and
-  zero upstream cotangents across finite `f32` inputs and `+-inf`).
+  0-ULP forward identity with the unguarded polynomial). With unit or zero upstream cotangents,
+  the VJP fixture covers signed zero, subnormals, both sides of the branch boundary, saturation,
+  infinities, and NaN. It checks finite derivatives on the tested non-NaN inputs, zero derivatives
+  at either infinity, and a NaN derivative for NaN input.
 
 ### Soft-capping and `SiTU` expert activation
 For positive finite `cap`, `beta = activation.situ_beta`, and `lb = activation.situ_linear_beta`:

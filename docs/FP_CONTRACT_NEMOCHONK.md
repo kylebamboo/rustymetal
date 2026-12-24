@@ -142,13 +142,12 @@ Parameters: `H = ssm.group_count == ssm.time_step_rank` (`num_groups == num_head
      - `conv` window freezes across pad rows (carrying pre-pad `K-1` rows bit-identically).
      - Both tiers skip the padded token's `q/k/v/alpha/beta` in the recurrence, bypass
        state arithmetic, and write `+0.0` to `y`.
-     - On an all-pad batch row, T2 CPU and GPU copy `s_in` as raw `u32` bits, preserving
-       NaN payloads, `-0.0`, and subnormals. On active T2 rows the recurrence arithmetic
-       treats subnormal operands as signed zero (DAZ) and flushes tiny results (FTZ).
-       T2 F32 stores on active rows canonicalize NaNs. T1 GPU carries state through
-       `float4` or `float` registers and uses floating-point stores for all rows.
-       The T1 vec4 c1/c2 pad fixtures check bitwise carry of finite all-pad state,
-       including `-0.0`.
+     - On an all-pad batch row, T2 CPU and GPU and both T1 GPU kernels copy the
+       raw `s_in` bits, preserving NaN payloads, `-0.0`, and subnormals. The T1
+       vector path copies `uint4` values and the scalar path copies `uint` values.
+       Active T1 rows store the FP32 recurrence result. On active T2 rows the
+       recurrence treats subnormal operands as signed zero (DAZ), flushes tiny
+       results (FTZ), and canonicalizes NaNs on F32 stores.
      - Pad rows emit `+0.0` for mixer output.
 7. **Post-recurrence gated group norm:**
    - Gate BEFORE norm: `g_y = mul(y, silu_f32(gate))` reshaped `[B, T, H, Dv]` (`num_groups == H`).

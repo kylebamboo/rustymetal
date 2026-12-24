@@ -136,6 +136,23 @@ breaks immediately after capturing `o_input` (skipping `o_proj`/`out_proj`, post
 MLP/MoE, remaining layers, and `lm_head`). Output is **0-ULP GPU == CPU** independent of
 `model.exec_mode`.
 
+### 2.4 Exact MLA and KDA readout probes
+
+DeepSeek2, non-looped GLM-5, and KimiLinear dispatch the three WSP probes
+through their architecture-owned trunk layers. `attention_o_inputs_at` captures
+the flattened MLA/DSA value readout or post-gate KDA output immediately before
+its output projection. MLA/DSA uses `num_heads * v_head_dim` columns and KDA uses
+`hv * dv`. `mlp_activations_at` captures the dense or MoE inputs to the down
+projections. The GLM-5 path runs Exact mHC pre/post mixing as it advances to the
+requested layers.
+
+For MLA attention weights, causal masking selects `-inf` with `Array::try_where`
+for future keys before softmax. This keeps future NaN and infinite scores out of
+visible rows. On GLM-5/KimiLinear, `attention_weights_at` returns `None` for KDA
+layers and refuses a requested DSA layer with an indexer or index-share group.
+Use `attention_o_inputs_at` to capture the readout on those sparse DSA layers.
+Looped GLM-5 is refused by the probe gate.
+
 ## 3. `LlamaModel::mlp_activations_at`
 
 ```rust
@@ -332,6 +349,10 @@ Locked by `crates/rustymetal/tests/wsp_session_and_probes/probes/` and `crates/r
   and checkpoint export. `tests/wsp_core/hybrid_gdn_round1_fixes.rs` covers the JSON portable-export
   and `verify-quant` refusals and checks the readout projection against the measured directional
   change of the post-Gated DeltaNet residual.
+- `tests/wsp_core/mla_and_kda_spine.rs` covers DeepSeek2, GLM-5 and KimiLinear
+  probes, readout edits, rollback and GGUF export. `mla_and_kda_round1_fixes.rs`
+  checks the DeepSeek2/KimiLinear directional finite-difference slopes and the
+  visible-prefix MLA mask with non-finite future keys.
 
 ## 8. `WeightEditSession`, `EditOp`s & T0 Locators
 
@@ -343,10 +364,26 @@ or a Gemma 4 PLE table. Individual operations also validate their target storage
 - `Error::Unsupported` if `model.adapter` is set (LoRA/IA³), `model.steer` is set (`ResidualSteer`),
   or `model.is_f32_residual()` (`--f32-residual`).
 - `Error::Unsupported` naming the architecture, in this order: `nemotron_h` (Nemotron-H),
-  `deepseek2` (DeepSeek2), `glm5` (GLM-5), `nanbeige` (Nanbeige), `qwen4` (Qwen4),
+  GLM-5 with `config.loop_cfg.is_some()` (`GLM-5 looped`), `nanbeige` (Nanbeige), `qwen4` (Qwen4),
   `muse` (Muse), `gpt_oss` (gpt-oss), `llama4` (Llama 4), `nemochonk` (NemoChonk).
-- `Error::Unsupported` when any `FeedForward::Moe(m)` layer has `m.sigmoid_pre_input == true`:
+- `Error::Unsupported` when a standard, DeepSeek2, or GLM-5 trunk layer uses
+  `FeedForward::Moe(m)` with `m.sigmoid_pre_input == true`:
   `"WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input"`.
+- **MLA/KDA trunk targets:** DeepSeek2 exposes the MLA `AttnOut`. Non-looped
+  GLM-5 and KimiLinear expose `AttnOut` on DSA/MLA blocks and
+  `LinearAttnOut` on KDA blocks. Each exposes `DenseMlp` or `SharedExpert`
+  when the corresponding down projection exists. The routed-expert safe-target
+  guard remains on by default. Opt-in session operations can target eligible
+  dense float `MoeDown` weights under the usual target and mHC rules. KDA
+  refuses attention-head edits. The session resolves against trunk layers, and
+  eligible mapped float readouts and down projections can be detached before mutation.
+- **GLM-5 mHC boundary:** If `hc_mult > 1` or any layer has `attn_mhc` or
+  `ffn_mhc`, the token-dependent `H_post` write gain invalidates the identity
+  residual-direction pullback. `ProjectColumns`, `ProjectExpertColumns`,
+  `AddRank1`, model-backed directional locators, and protected/committed MGS
+  basis operations fail closed with `Error::Unsupported`. Eligible
+  `ScaleColumns`, DSA `ScaleAttentionHead`, and `AddLowRank` still apply
+  under the standard session and rollback rules.
 - **Gemma 4 PLE / shared-KV boundary (`g4.ple.is_some()` or `num_kv_shared_layers > 0`):**
   Gemma 4 E2B/E4B models are admitted by `check_wsp_supported` (including all-quantized GGUF
   checkpoints that carry a host-only `PleTable`), Exact probes (`attention_weights_at`,
@@ -687,6 +724,10 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   `<decoder-prefix>layers.<layer>.linear_attn.out_proj.weight`, and GGUF `blk.<layer>.ssm_out.weight`.
   `canonical_ops_digest` encodes this column target as byte `3` for v2 column ops and the v3
   `AddLowRank` op. Safetensors checkpoint replay exports the whole edited readout tensor.
+  For KDA, safetensors collection checks these suffixes in order under the same
+  decoder layer prefix: `linear_attn.out_proj.weight`, `linear_attn.o_proj.weight`,
+  `kda.o_proj.weight`, `self_attn.o_proj.weight`, and `kda_out.weight`.
+  GGUF checkpoint export resolves the architecture-specific disk name in §9.5.
 - **`total_model_params`** (`wsp::detach::count_model_params`): float tensors once per `Node` id,
   plus the logical `shape` product of each `Linear::Gguf` / `Quantized` and
   `Experts::Gguf` / `Quantized` / `Offloaded` weight. Packed GGUF and quant planes are skipped
@@ -849,9 +890,15 @@ JSON integers; `applied[]` is a summary and is not the replay source.
   `[0, 3, 1, 4, 2, 5]`. The byte copy preserves `-0.0`, subnormals, and NaN payloads across
   `F32`/`F16`/`BF16`. Equal head counts use the verbatim row bytes.
 
-## 10. General Chain-Rule Invariants (All WSP-Enabled Architectures)
+- **KDA GGUF writeback for `LinearAttnOut`:** GLM-5 selects
+  `blk.{l}.kda_out.weight` when present, otherwise `blk.{l}.ssm_out.weight`,
+  after validating the GLM-5 GGUF architecture. KimiLinear requires
+  `general.architecture = "kimi-linear"` and uses `blk.{l}.attn_output.weight`.
+  Both paths write matching float tensor bytes in their existing column order.
 
-Every WSP-enabled architecture and upcoming unlock MUST satisfy these six invariants (verified by
+## 10. General Chain-Rule Invariants for Directional WSP
+
+Every WSP-enabled architecture and target that admits directional editing MUST satisfy these six invariants (verified by
 finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) / ε⟩` in
 `crates/rustymetal/tests/wsp_core/chain_rule.rs`):
 
@@ -921,6 +968,9 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
     product for Gemma 4 / Inkling 2 `committed_basis`).
   - On Gemma 4 with model-level or per-layer PLE, refuses nonempty `protected_ffn_basis`
     or `committed_basis` before detaching edit targets or replaying operations.
+  - GLM-5 mHC refuses live MGS operations (§8). Session restore can still install
+    saved basis vectors after format and model validation. Replayed directional
+    edit operations remain subject to the mHC refusal.
   - Validates that committed basis components are zero in pullback coordinates with zero gain.
   - Replays `ops[]` inside a `snapshot()` frame, then installs exact `f64::from_bits` basis maps
     in `BTreeMap` order without re-running MGS. If replay fails, a successful rollback restores
@@ -1251,11 +1301,13 @@ finite-difference directional-slope tests `⟨d_target, (f(W + ε ΔW) - f(W)) /
 - The bundle parser enforces the safe-target allowlist. It accepts attention output,
   dense and shared-expert down projections, and post-gate SSM / KDA / GDN readouts.
   Recurrent decay and convolution gates, MLA/DSA compression bottlenecks, mHC
-  Sinkhorn biases, and unlisted targets are refused. Loaded-model application
-  reaches `EditOp::AddLowRank` only for attention output, dense down, and shared-expert
-  down. It skips out-of-range layers when MTP is excluded and otherwise refuses them.
-- `WeightEditSession::apply_edit_bundle` uses the standard or Inkling 2 layer count
-  and opens a nested snapshot. On an error it rolls back that frame; if rollback
+  Sinkhorn biases, and unlisted targets are refused. For loaded models, bundle
+  readout modules `SsmOut` and `KdaOut` resolve to `LinearAttnOut` and use the
+  same target validation as other `EditOp::AddLowRank` calls.
+- `WeightEditSession::apply_edit_bundle` uses the standard, Inkling 2, DeepSeek2,
+  or GLM-5/KimiLinear trunk layer count and opens a nested snapshot. It skips
+  out-of-range bundle entries when MTP is excluded and refuses them when MTP
+  is included. On an error it rolls back that frame; if rollback
   fails, it returns `Error::Internal`, marks the model mutated, clears the digest and
   advances `wsp_edit_epoch`. A successful apply inside an outer snapshot can still
   be rolled back through the normal session rules in §8.4.

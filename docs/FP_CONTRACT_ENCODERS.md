@@ -62,7 +62,9 @@ error naming the index.
 - The shared `/v1/embeddings` parser refuses inputs longer than the effective limit
   with HTTP 400 `context_length_exceeded`. The error message includes
   `multimodal sequence length {len} exceeds max_position_embeddings {limit}`
-  for text and token IDs as well as expanded media.
+  for text and token IDs as well as expanded media. The bound is
+  `min(model.max_seq_len(), cfg.ctx_size)` and may be zero. For BERT,
+  `max_seq_len()` deducts `pos_id_offset` with saturating subtraction.
 - Decoder-only options are refused at startup rather than ignored: `--lora`, `--mtp`, `--slot-save-path`, `--cache-disk`, `--context-shift`, `--rewind-*`, `--no-arch-sampling-defaults`, sampling defaults (`--temp` / `--top-p` / `--top-k` / `--min-p` / `--presence-penalty`), KV-cache options (`--kv-*`), and in the CLI `--draft-model`, `--control-vector`, `--f32-residual` and `--attn flash`.
 - Compatible `qwen3vl_merger` vision and `qwen2.5o` audio projectors can attach to
   `EncoderModel::Bert`. Before preparing frame pixels or WAV samples, the HTTP

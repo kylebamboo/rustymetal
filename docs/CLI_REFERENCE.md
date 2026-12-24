@@ -341,7 +341,9 @@ media flag per invocation. Supply no text prefix, one shared prefix, or one pref
 media item. Images and frames require a compatible vision projector. WAV requires a
 compatible `qwen2.5o` projector. The `--image-min-tokens` and
 `--image-max-tokens` overrides apply per frame or image. They require `--mmproj`
-and the maximum has a hard cap of 8192.
+and the maximum has a hard cap of 8192. For causal models, the CLI checks host
+support, projector presence, and positive `max_position_embeddings` metadata
+before reading any image, frame, or WAV file.
 
 `--pooling auto` uses the model default. Causal overrides are `last` and `mean`.
 `--dimensions N` truncates the vector before optional `--normalize` or

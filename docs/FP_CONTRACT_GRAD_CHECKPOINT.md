@@ -266,6 +266,14 @@ reverse mode, matching the defining graph bit-for-bit; trainer commit guards ref
 non-finite loss or `grad_norm`. `geglu_graph` is the non-registering forward used inside
 recomputation so the inner `vjp` does not re-enter registration.
 
+### Trainer commit checks
+
+After evaluating the proposed update, `LoraTrainer`, `DpoTrainer`, and
+`FullTrainer` return `Error::Internal` if either the reported `loss` or
+`grad_norm` is NaN or infinite. This check precedes installing the proposed
+model weights or adapter parameters and committing the cloned optimizer state.
+LoRA and DPO also leave their dropout step unchanged on this refusal.
+
 ## 4. Sequential DPO Pair Backward
 
 `dpo::loss::pair_nll_sums` computes the chosen and the rejected sequence in two separate
