@@ -2,10 +2,96 @@
 //! MoE geometry, logit head post-processing, atomic forward predicates, and specialized decoder
 //! `forward_hidden` routing), split out of `nn/model.rs`.
 
-use super::{FeedForward, KvCache, KvCacheConfig, Linear, LlamaModel};
+use super::{ArchCapabilities, ArchId, DepthKind, FeedForward, KvCache, KvCacheConfig, Linear, LlamaModel, Mixer, NativeBatchKind};
 use crate::{Array, Error, Result};
 
 impl LlamaModel {
+    /// Exhaustive compile-time architecture discriminator for this model instance.
+    pub fn arch_id(&self) -> ArchId {
+        if self.qwen4.is_some() {
+            ArchId::Qwen4
+        } else if self.llama4.is_some() {
+            ArchId::Llama4
+        } else if self.inkling2.is_some() {
+            ArchId::Inkling2
+        } else if self.muse.is_some() {
+            ArchId::MuseGlimmer
+        } else if self.gemma4.is_some() {
+            ArchId::Gemma4
+        } else if self.deepseek2.is_some() {
+            ArchId::DeepSeek2
+        } else if self.glm5.is_some() {
+            ArchId::Glm5
+        } else if self.gpt_oss.is_some() {
+            ArchId::GptOss
+        } else if let Some(nh) = &self.nemotron_h {
+            if nh.config.lfm2.is_some() { ArchId::Lfm2 } else { ArchId::NemotronH }
+        } else if self.nemochonk.is_some() {
+            ArchId::NemoChonk
+        } else if self.nanbeige.is_some() {
+            ArchId::Nanbeige
+        } else if self.config.hybrid.is_some()
+            || self.layers.iter().any(|l| matches!(l.mixer, Mixer::Linear(_)))
+        {
+            ArchId::Qwen35Hybrid
+        } else if self.layers.iter().any(|l| l.attn().is_some_and(|a| a.output_gate)) {
+            ArchId::MiniCpm5
+        } else {
+            ArchId::Standard
+        }
+    }
+
+    /// Five-axis capability descriptor for this model instance (static [`ArchId::base_caps`]
+    /// refined by live per-instance config).
+    pub fn arch_caps(&self) -> ArchCapabilities {
+        let mut caps = self.arch_id().base_caps();
+        let (experts, top_k) = self.moe_geometry();
+        caps.ffn.moe_geometry = (experts, top_k);
+        caps.ffn.has_moe = experts > 1;
+        caps.depth.low_mem_flash &= self.config.head_dim <= crate::flash::MAX_D;
+
+        if self.llama4.as_ref().is_some_and(|l4| l4.config.attn_chunk_size > 0) {
+            caps.kv.supports_kv_window_and_quant = false;
+            caps.kv.supports_paged_kv = false;
+        }
+        if self.muse.as_ref().is_some_and(|mu| mu.config.sliding_window > 0 && mu.config.is_swa.iter().any(|&s| s)) {
+            caps.kv.supports_kv_window_and_quant = false;
+        }
+        if self.config.sliding_window.is_some() || self.config.layer_attn.is_some() {
+            caps.kv.supports_context_shift = false;
+            caps.kv.supports_paged_kv = false;
+        }
+        if self.config.attn_temp_scale.is_some()
+            || matches!(self.config.rope_scaling, crate::rope::Scaling::Dynamic { .. })
+        {
+            caps.kv.supports_context_shift = false;
+        }
+        if let Some(g4) = &self.gemma4
+            && g4.config.has_ple_or_kv_sharing()
+        {
+            caps.depth.native_batch_decode = NativeBatchKind::SingleSlotOnly;
+            caps.surgery.supports_imatrix = false;
+        } else if self.steer.is_some()
+            || (self.qwen4.is_some() && self.attn_impl == crate::AttnImpl::Flash)
+        {
+            caps.depth.native_batch_decode = NativeBatchKind::FallbackPerSlot;
+        }
+        if let Some(g5) = &self.glm5 {
+            if g5.config.loop_cfg.is_some() {
+                caps.depth.depth_kind = DepthKind::LoopedCore;
+                caps.surgery.supports_wsp = false;
+            } else if g5.config.hc_mult <= 1 {
+                caps.depth.depth_kind = DepthKind::UniformStack;
+            }
+        }
+        if let Some(ink) = &self.inkling2
+            && ink.config.loop_cfg.is_none()
+        {
+            caps.depth.depth_kind = DepthKind::UniformStack;
+        }
+        caps
+    }
+
     /// Active MoE offload rung and offloaded physical layer count (derived directly from live
     /// [`crate::moe::Experts::Offloaded`] handles).
     pub fn moe_offload_info(&self) -> (crate::offload::OffloadRung, usize) {
@@ -138,6 +224,27 @@ impl LlamaModel {
         }
     }
 
+    /// First and last attention layer indices protected as Q8 when TQ4 boundary protection is
+    /// active (`(0, 2L-1)` for looped Nanbeige; first/last `NhMixer::Attention` for Nemotron-H/LFM2).
+    pub(crate) fn tq4_boundary(&self) -> Option<(usize, usize)> {
+        if self.nanbeige.is_some() {
+            let n = self.cache_layers();
+            return (n > 0).then_some((0, n - 1));
+        }
+        if let Some(nh) = &self.nemotron_h {
+            let mut idx = nh.layers.iter().enumerate().filter_map(|(i, b)| {
+                matches!(b.mixer, crate::nemotron_h::NhMixer::Attention(_)).then_some(i)
+            });
+            return idx.next().map(|first| (first, idx.next_back().unwrap_or(first)));
+        }
+        let mut idx = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| matches!(l.mixer, Mixer::Attention(_)).then_some(i));
+        idx.next().map(|first| (first, idx.next_back().unwrap_or(first)))
+    }
+
     /// Whether prefill chunks must keep images whole: every model with image input (an image is
     /// identified by its start id, which a later chunk would not see; Gemma 4 also decodes the
     /// image block non-causally).
@@ -149,18 +256,7 @@ impl LlamaModel {
     /// `SharedKvTrunk` / Slice 3a Radix-Trunk MMA (excludes `qwen4`/`llama4`/`inkling2`/`nemochonk`/
     /// `gpt_oss`/MLA/Gemma4/hybrid-recurrent caches).
     pub(crate) fn supports_shared_kv_trunk(&self) -> bool {
-        self.qwen4.is_none()
-            && self.llama4.is_none()
-            && self.inkling2.is_none()
-            && self.muse.is_none()
-            && self.nemochonk.is_none()
-            && self.gpt_oss.is_none()
-            && self.deepseek2.is_none()
-            && self.glm5.is_none()
-            && self.gemma4.is_none()
-            && self.nemotron_h.is_none()
-            && self.nanbeige.is_none()
-            && self.layers.iter().all(|l| matches!(l.mixer, super::Mixer::Attention(_)))
+        self.arch_caps().kv.supports_shared_kv_trunk
     }
 
     /// An empty cache in the default (full) mode.
@@ -210,7 +306,7 @@ impl LlamaModel {
     /// honour the hint (not Qwen4, whose indexer / pool stores size themselves); the hint [`LlamaModel::kv_estimate_reserved`]
     /// assumes. Returns the tokens reserved (0: none).
     pub fn reserve_kv(&self, cache: &mut KvCache, tokens: usize) -> usize {
-        let tokens = if self.qwen4.is_some() || self.nemochonk.is_some() { 0 } else { tokens };
+        let tokens = if self.arch_caps().kv.honors_kv_reserve { tokens } else { 0 };
         cache.reserve(tokens);
         tokens
     }
@@ -235,6 +331,22 @@ impl LlamaModel {
         {
             return (nc.config.moe.num_experts.max(1), nc.config.moe.num_experts_per_tok.max(1));
         }
+        if let Some(nh) = &self.nemotron_h {
+            for blk in &nh.layers {
+                match &blk.mixer {
+                    crate::nemotron_h::NhMixer::Moe(m) => {
+                        return (m.down.num_experts().max(1), m.top_k.max(1));
+                    }
+                    crate::nemotron_h::NhMixer::Ffn(FeedForward::Moe(m)) => {
+                        return (m.down.num_experts().max(1), m.top_k.max(1));
+                    }
+                    _ => {}
+                }
+            }
+            if nh.config.num_experts > 0 && nh.config.num_experts_per_tok > 0 {
+                return (nh.config.num_experts, nh.config.num_experts_per_tok);
+            }
+        }
         for layer in &self.layers {
             if let FeedForward::Moe(m) = &layer.mlp {
                 return (m.down.num_experts().max(1), m.top_k.max(1));
@@ -246,12 +358,7 @@ impl LlamaModel {
     /// Whether unchunked multi-token `forward` must run inside `linear::atomic_call` so recurrent
     /// or multi-tier cache states roll back cleanly on error.
     pub(crate) fn requires_atomic_multi_token_forward(&self) -> bool {
-        self.config.hybrid.is_some()
-            || self.qwen4.is_some()
-            || self.inkling2.is_some()
-            || self.glm5.is_some()
-            || self.nemotron_h.is_some()
-            || self.nemochonk.is_some()
+        self.arch_caps().kv.has_recurrent_state
     }
 
     /// Final post-stack normalisation applied before the output head (identity on Qwen4).
@@ -474,17 +581,7 @@ impl LlamaModel {
                 "hidden_from_embeds needs at least one token".into(),
             ));
         }
-        if self.qwen4.is_some()
-            || self.llama4.is_some()
-            || self.inkling2.is_some()
-            || self.muse.is_some()
-            || self.gemma4.is_some()
-            || self.deepseek2.is_some()
-            || self.glm5.is_some()
-            || self.gpt_oss.is_some()
-            || self.nemotron_h.is_some()
-            || self.nemochonk.is_some()
-        {
+        if !self.arch_caps().depth.supports_hidden_from_embeds {
             return Err(Error::Unsupported(
                 "hidden_from_embeds is only supported on standard Llama/Qwen decoder stacks in Slice 1".into(),
             ));

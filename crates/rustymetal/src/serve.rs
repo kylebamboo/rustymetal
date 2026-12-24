@@ -273,7 +273,9 @@ pub fn serve_blocking(model: &LlamaModel, tok: &Tokenizer, cfg: ServeConfig) -> 
         crate::eval::t1_thresholds::reset_active_t1_thresholds();
     }
     let effective_slots = if cfg.embeddings_only { 0 } else { cfg.slots };
-    if effective_slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+    if effective_slots > 1
+        && model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::SingleSlotOnly
+    {
         return Err(Error::Unsupported(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));
@@ -328,7 +330,9 @@ pub fn serve_with_listener_spec(
         ));
     }
     let effective_slots = if cfg.embeddings_only { 0 } else { cfg.slots };
-    if effective_slots > 1 && model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
+    if effective_slots > 1
+        && model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::SingleSlotOnly
+    {
         return Err(Error::Unsupported(
             "Gemma 4 PLE / KV-sharing model requires --slots 1 in this build: batched shared-KV decode is not supported yet".into(),
         ));

@@ -7,6 +7,7 @@
 //! SiLU gate is computed in f32 and rounded once.
 
 pub(crate) mod activations;
+pub mod arch;
 mod arch_dispatch;
 mod batch_decode;
 pub(crate) mod encoder_wsp;
@@ -22,6 +23,10 @@ mod weights;
 use crate::json::Json;
 use crate::{Error, Result};
 pub use crate::kvcache::{KvCache, KvCacheConfig};
+pub use arch::{
+    ArchCapabilities, ArchId, DenseExpertDtypePolicy, DepthAxis, DepthKind, FfnAxis, FfnLayout,
+    KvAxis, KvCacheKind, LoraSupport, NativeBatchKind, SpecAxis, SurgeryAxis,
+};
 pub use encoder_wsp::{EncoderWspArch, EncoderWspModel, EncoderWspTargetKind};
 pub use layers::{
     Attention, Block, Embedding, FeedForward, Linear, Mixer, Mlp, Projections, RmsNorm,

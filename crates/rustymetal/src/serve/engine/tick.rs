@@ -142,7 +142,7 @@ impl<'a> EngineCtx<'a> {
         let default_breakers = dry_breakers_from_tokenizer(tok, &default_dry_breakers())?;
         let allow_prefix_reuse = kv_cfg.window.is_none()
             && !matches!(model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. });
-        let allow_spec_lookup = allow_prefix_reuse && model.nemotron_h.is_none();
+        let allow_spec_lookup = allow_prefix_reuse && model.arch_caps().spec.supports_spec_verify;
         let is_recurrent_model = profile_policy.is_recurrent_model;
         let (rw_slots, rw_mib) = sched.rewind_options();
         let rewind_ring = RewindRingConfig::for_model(rw_slots, rw_mib, allow_prefix_reuse, model, &kv_cfg);

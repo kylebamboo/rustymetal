@@ -8,7 +8,7 @@ impl LlamaModel {
     /// given): not Qwen4 (QSA), Inkling 2, Llama 4 or Gemma 4, and a head dim flash serves
     /// (`D <= 512`, T2 and T1).
     pub fn low_mem_flash(&self) -> bool {
-        self.qwen4.is_none() && self.inkling2.is_none() && self.llama4.is_none() && self.gemma4.is_none() && self.config.head_dim <= crate::flash::MAX_D
+        self.arch_caps().depth.low_mem_flash
     }
 
     /// Greedy decoding: feed `prompt`, then append argmax tokens until one of `stop` or

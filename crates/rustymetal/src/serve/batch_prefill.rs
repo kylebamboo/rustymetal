@@ -69,10 +69,8 @@ pub(super) fn select_piggyback_prefill(
         }
     }
     let slot = &mut slots[chosen];
-    let special = model.qwen4.is_some()
-        || model.gemma4.is_some()
-        || model.deepseek2.is_some()
-        || model.glm5.is_some();
+    let special =
+        model.arch_caps().depth.native_batch_decode == crate::nn::NativeBatchKind::Specialized;
     let cache_ok = !special
         || (slot.cache.config().window.is_none() && slot.cache.config().quant.is_none());
     if !cache_ok {

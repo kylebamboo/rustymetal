@@ -62,10 +62,10 @@ impl ServeModelCapabilities {
             .as_ref()
             .map_or_else(|| crate::mtp::default_pruned_head_table_path(Some(model_path)), Clone::clone)
             .is_file();
+        let arch_caps = model.arch_caps();
         let requires_single_slot =
-            model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing());
-        let supports_tq4_kv = model.deepseek2.is_none()
-            && model.glm5.is_none()
+            arch_caps.depth.native_batch_decode == crate::nn::NativeBatchKind::SingleSlotOnly;
+        let supports_tq4_kv = !arch_caps.kv.bypass_tq4_to_latent
             && !cfg.persist.context_shift
             && cfg.kv_config.window.is_none()
             && model
@@ -244,12 +244,7 @@ pub fn code_radix_max_bytes(headroom_bytes: u64, default_max_bytes: usize) -> us
 
 /// Whether `model` carries hybrid / recurrent state (GDN, ShortConv, Mamba, etc.).
 pub(super) fn is_recurrent_model(model: &LlamaModel) -> bool {
-    model.config.hybrid.is_some()
-        || model.qwen4.is_some()
-        || model.inkling2.is_some()
-        || model.glm5.is_some()
-        || model.nemotron_h.is_some()
-        || model.nemochonk.is_some()
+    model.arch_caps().kv.has_recurrent_state
 }
 
 impl ServeProfilePolicy {

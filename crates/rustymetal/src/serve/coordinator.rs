@@ -86,7 +86,7 @@ impl ModelRuntime {
         let allow_prefix_reuse = kv_cfg.window.is_none()
             && !matches!(bundle.model.config.rope_scaling, crate::rope::Scaling::Dynamic { .. });
         // Nemotron-H keeps no per-step recurrent snapshots: no rewinding speculative verify
-        let allow_spec_lookup = allow_prefix_reuse && bundle.model.nemotron_h.is_none();
+        let allow_spec_lookup = allow_prefix_reuse && bundle.model.arch_caps().spec.supports_spec_verify;
         let is_recurrent_model = profile_policy.is_recurrent_model;
         let (rw_slots, rw_mib) = bundle.sched.rewind_options();
         let rewind_ring = super::radix::RewindRingConfig::for_model(

@@ -117,16 +117,7 @@ impl LlamaModel {
     /// caches), and the same architecture extras. Only the replay-capable architectures (Gemma 4,
     /// Muse-Glimmer, Inkling 2 / Inkling 2 Loop, and the generic decoder) can be snapshotted.
     pub(crate) fn replay_snapshot(&self) -> Result<LlamaModel> {
-        if self.qwen4.is_some()
-            || self.llama4.is_some()
-            || self.deepseek2.is_some()
-            || self.glm5.is_some()
-            || self.gpt_oss.is_some()
-            || self.nemotron_h.is_some()
-            || self.nemochonk.is_some()
-            || self.nanbeige.is_some()
-            || self.media.is_some()
-        {
+        if !self.arch_caps().surgery.supports_grad_checkpoint || self.media.is_some() {
             return Err(Error::Unsupported("activation checkpoint replay is not supported on this architecture".into()));
         }
         if let Some(ink) = self.inkling2.as_deref()
@@ -194,11 +185,11 @@ pub(crate) struct GenericEnv {
     pub q_temp: Option<Array>,
 }
 
-/// One generic attention decoder layer (no KV cache: the checkpointed training path), the same
-/// op sequence as the unchunked loop in `nn/model.rs`.
-fn generic_layer(model: &LlamaModel, env: &GenericEnv, x: &Array, i: usize) -> Result<Array> {
+/// One generic attention decoder layer (no KV cache: the uncached / checkpointed training path),
+/// the same op sequence as the cached loop in `nn/model.rs`.
+pub(crate) fn generic_layer(model: &LlamaModel, env: &GenericEnv, x: &Array, i: usize) -> Result<Array> {
     let c = &model.config;
-    let layer = &model.layers[i];
+    let layer = &model.layers[i % model.layers.len()];
     let lora_ad = model.active_adapter();
     let lora = |m: crate::lora::Module| lora_ad.get(i, m);
     use crate::lora::Module as M;

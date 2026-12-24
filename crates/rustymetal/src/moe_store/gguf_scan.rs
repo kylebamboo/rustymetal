@@ -31,11 +31,16 @@ fn arch_kind(arch: Arch) -> MoeArchKind {
     }
 }
 
-fn visit_count(mc: &ModelConfig, phys_layer: usize) -> u8 {
+pub(crate) fn visit_count(mc: &ModelConfig, phys_layer: usize) -> u8 {
     if let Some(lp) = mc.inkling2.as_ref().and_then(|ic| ic.loop_cfg.as_ref())
         && (lp.core_start..lp.core_end).contains(&phys_layer)
     {
         return u8::try_from(lp.num_passes.max(1)).unwrap_or(u8::MAX);
+    }
+    if let Some(lp) = mc.glm5.as_ref().and_then(|g5| g5.loop_cfg.as_ref())
+        && (lp.loop_start..lp.loop_end).contains(&phys_layer)
+    {
+        return u8::try_from(lp.loop_cycles.max(1)).unwrap_or(u8::MAX);
     }
     1
 }
@@ -151,4 +156,67 @@ pub(super) fn scan_moe_layers(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visit_count;
+    use crate::gguf::{Arch, ModelConfig, RopeScaling};
+    use crate::glm5::{Glm5Config, Glm5LayerKind, Glm5LoopConfig};
+    use crate::moe_store::lookahead::build_logical_schedule;
+    use crate::nn::Config;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn glm_loop_visit_count_and_lookahead_schedule_reflect_loop_cycles() {
+        let loop_cfg = Glm5LoopConfig {
+            loop_start: 2,
+            loop_end: 5,
+            loop_cycles: 2,
+            loop_swa_window: 128,
+            loop_gate_norm_cast_bf16: true,
+        };
+        let glm5 = Glm5Config {
+            mla: crate::deepseek2::DeepSeek2Config {
+                q_lora_rank: None, kv_lora_rank: 32, qk_nope_head_dim: 16, qk_rope_head_dim: 16,
+                v_head_dim: 16, num_heads: 4, attn_scale: 0.25, rope_traditional: true,
+                mistral4: false, exact_moe_down: false,
+            },
+            layer_types: vec![Glm5LayerKind::Dsa; 7],
+            hc_mult: 1, mhc_sinkhorn_iters: 20, index_num_heads: 2, index_head_dim: 32,
+            index_rope_dim: 16, index_rope_traditional: true, index_rope_at_tail: false,
+            index_k_norm_eps: 1e-6, index_weights_scale: 1.0, index_score_scale: 1.0,
+            index_hadamard: true, index_topk: 16, index_kpool: 1,
+            index_kpool_always_select_tail: true, index_share_for_mtp_iteration: false,
+            index_share_groups: vec![None; 7], kda_num_k_heads: 4, kda_num_v_heads: 4,
+            kda_head_k_dim: 16, kda_head_v_dim: 16, kda_conv_kernel: 4, mla_nope: false,
+            loop_cfg: Some(loop_cfg.clone()),
+        };
+        let mc = ModelConfig {
+            arch: Arch::Glm5Next,
+            config: Config {
+                hidden_size: 64, num_layers: 7, num_heads: 4, num_kv_heads: 4, head_dim: 16,
+                intermediate_size: 64, vocab_size: 32, rms_norm_eps: 1e-5, rope_theta: 10000.0,
+                rope_scaling: crate::rope::Scaling::None, tie_word_embeddings: Some(false),
+                quantization: None, moe: None, hybrid: None, language_model_prefix: false,
+                layer_attn: None, attn_temp_scale: None, sliding_window: None,
+            },
+            context_length: Some(128), pooling_type: None, rope_scaling: RopeScaling::default(),
+            mtp_layers: 0, qwen4: None, llama4: None, inkling2: None, muse: None, gemma4: None,
+            deepseek2: None, glm5: Some(glm5), gpt_oss: None, nemotron_h: None, nemochonk: None,
+            nanbeige: None,
+        };
+        let counts: Vec<u8> = (0..7).map(|i| visit_count(&mc, i)).collect();
+        assert_eq!(counts, vec![1, 1, 2, 2, 2, 1, 1]);
+
+        let moe_layers: BTreeSet<u16> = (1..7u16).collect();
+        let sched = build_logical_schedule(
+            7,
+            &moe_layers,
+            Some((loop_cfg.loop_start, loop_cfg.loop_end, loop_cfg.loop_cycles)),
+        );
+        let phys: Vec<u16> = sched.iter().map(|s| s.phys_layer).collect();
+        assert_eq!(phys, vec![0, 1, 2, 3, 4, 2, 3, 4, 5, 6]);
+        assert!(!sched[0].is_moe && sched[1..].iter().all(|s| s.is_moe));
+    }
 }

@@ -280,7 +280,7 @@ impl Gguf {
     pub fn model_config(&self) -> Result<ModelConfig> {
         let name = self.get("general.architecture").and_then(Value::as_str).ok_or_else(|| md_err("missing general.architecture"))?;
         let mut arch = Arch::check_supported(name)?;
-        if name == "glm_moe_dsa" && self.has_glm_moe_dsa_indexer(name) {
+        if matches!(name, "glm_moe_dsa" | "deepseek2") && self.has_glm_moe_dsa_indexer(name) {
             arch = Arch::Glm5Next;
         }
         if arch.is_nemotron_h() {

@@ -528,10 +528,7 @@ impl LlamaModel {
     ) -> Result<Array> {
         let c = &self.config;
         let n = self.cache_layers();
-        let offset = match &cache {
-            Some(cache) => cache.len(),
-            None => 0,
-        };
+        let offset = cache.as_deref().map_or(0, KvCache::len);
         let dev = self.device;
         let off32 = u32::try_from(offset).map_err(|_| Error::Unsupported("context beyond 2^32 tokens".into()))?;
         let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
@@ -541,13 +538,22 @@ impl LlamaModel {
         let mask = AttnMask::Causal { offset: off32, window: self.swa_window()? };
         let q_temp = super::attn_temp_scale_array(c.attn_temp_scale, offset, t, x.dtype(), dev)?;
         steer::check(&self.steer, n, b)?;
-        if cache.is_none() && self.nanbeige.is_none() && n == self.layers.len() && crate::checkpoint::enabled(self) {
+        let Some(cache) = cache else {
             let genv = crate::checkpoint::GenericEnv { b, t, offset, end: end as usize, cos, sin, scale, mask, q_temp };
-            return crate::checkpoint::hidden_generic(self, x, &genv, n);
-        }
+            if self.nanbeige.is_none() && n == self.layers.len() && crate::checkpoint::enabled(self) {
+                return crate::checkpoint::hidden_generic(self, x, &genv, n);
+            }
+            for i in 0..n {
+                x = crate::checkpoint::generic_layer(self, &genv, &x, i)?;
+                if self.nanbeige.is_some_and(|nb| nb.norm_after(i)) {
+                    x = self.norm.forward(&x)?;
+                }
+            }
+            return x.try_reshape(&[b * t, c.hidden_size]);
+        };
         // new per-layer keys/values, committed to `cache` only if this whole graph is built (a
         // chunked `forward` rolls back its earlier chunks if a later one fails)
-        let cap_steps = cache.as_deref().is_some_and(|c| c.capture_spec_steps && t > 1);
+        let cap_steps = cache.capture_spec_steps && t > 1;
         let mut new_kv = Vec::with_capacity(n);
         let mut new_lin = Vec::with_capacity(n);
         let mut spec_lin: Vec<Vec<Option<crate::linear::LinearState>>> = if cap_steps {
@@ -562,12 +568,20 @@ impl LlamaModel {
             && dev == Device::Gpu
             && b * t <= crate::array::FAST_NORM_PAIR_MAX_ROWS
             && crate::eval::fast_norm::fast_fusion_caps().1;
-        let can_add_norm = |x: &Array, y: &Array, norm: &RmsNorm| -> bool {
+        let norm_fast_ok = |x: &Array, norm: &RmsNorm| -> bool {
             fast_add_norm_ok
-                && y.dtype() == x.dtype()
                 && norm.weight.shape() == [c.hidden_size]
                 && (norm.weight.dtype() == x.dtype() || norm.weight.dtype() == crate::Dtype::F32)
                 && norm.weight.device() == dev
+        };
+        let fast_or_unfused = |x: &Array, y: &Array, norm: &RmsNorm| -> Result<(Array, Array)> {
+            if norm_fast_ok(x, norm) && y.dtype() == x.dtype() {
+                x.try_fast_add_rms_norm(y, &norm.weight, norm.eps)
+            } else {
+                let s = add(x, y)?;
+                let h = norm.forward(&s)?;
+                Ok((s, h))
+            }
         };
         for i in 0..n {
             let layer = &self.layers[i % self.layers.len()];
@@ -578,7 +592,7 @@ impl LlamaModel {
             let a = match &layer.mixer {
                 Mixer::Attention(a) => a,
                 Mixer::Linear(la) => {
-                    let prev = cache.as_deref().and_then(|c| c.linear_state(i)).cloned();
+                    let prev = cache.linear_state(i).cloned();
                     let ads = [M::InProjQkv, M::InProjZ, M::InProjB, M::InProjA, M::OutProj].map(lora);
                     let (y, st, step_sts, lazy_keep) = la.forward_adapted_spec(&h, prev.as_ref(), &ads, self.effective_matmul(), cap_steps)?;
                     new_kv.push(None);
@@ -587,19 +601,9 @@ impl LlamaModel {
                         dst.push(Some(sl));
                     }
                     if cap_steps {
-                        if !lazy_keep.is_empty() {
-                            spec_lazy.extend(lazy_keep);
-                        } else {
-                            all_lin_lazy = false;
-                        }
+                        if !lazy_keep.is_empty() { spec_lazy.extend(lazy_keep); } else { all_lin_lazy = false; }
                     }
-                    let (x_next, hn) = if can_add_norm(&x, &y, &layer.post_attn_norm) {
-                        x.try_fast_add_rms_norm(&y, &layer.post_attn_norm.weight, layer.post_attn_norm.eps)?
-                    } else {
-                        let s = add(&x, &y)?;
-                        let h = layer.post_attn_norm.forward(&s)?;
-                        (s, h)
-                    };
+                    let (x_next, hn) = fast_or_unfused(&x, &y, &layer.post_attn_norm)?;
                     x = crate::lora::feed_forward_add(self, i, layer, &hn, &x_next)?;
                     x = steer::hook(&self.steer, i, x, offset, end as usize)?;
                     continue;
@@ -622,69 +626,32 @@ impl LlamaModel {
                 && q_temp.is_none()
                 && let (Some(qn), Some(kn)) = (&a.q_norm, &a.k_norm)
                 && let Some(qkv_out) = yq.try_fast_qkv_rms_norm_rope_if_eligible(
-                    true,
-                    yk,
-                    yv,
-                    &qn.weight,
-                    &kn.weight,
-                    &cos,
-                    &sin,
-                    c.head_dim,
-                    (qn.eps, kn.eps, 0.0),
-                    false,
-                    false,
+                    true, yk, yv, &qn.weight, &kn.weight, &cos, &sin, c.head_dim, (qn.eps, kn.eps, 0.0), false, false,
                 )?
             {
                 qkv_out
             } else {
                 let heads = |y: &Array, n: usize, norm: &Option<RmsNorm>| -> Result<Array> {
-                    let y = y.try_reshape(&[b, t, n, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?; // [1, n, T, hd]
-                    match norm {
-                        Some(nm) => nm.forward(&y),
-                        None => Ok(y),
-                    }
+                    let y = y.try_reshape(&[b, t, n, c.head_dim])?.try_transpose(&[0, 2, 1, 3])?;
+                    match norm { Some(nm) => nm.forward(&y), None => Ok(y) }
                 };
                 let q = heads(yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
-                let q = match &q_temp {
-                    Some(ts) => q.try_binary(ts, crate::BinaryOp::Mul)?,
-                    None => q,
-                };
+                let q = match &q_temp { Some(ts) => q.try_binary(ts, crate::BinaryOp::Mul)?, None => q };
                 let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
-                let v = heads(yv, c.num_kv_heads, &None)?;
-                (q, k, v)
+                (q, k, heads(yv, c.num_kv_heads, &None)?)
             };
-            let o = match cache.as_deref() {
-                // without a cache: the training/loss path, always the default (exact, differentiable)
-                // attention whatever `attn_impl` says; flash is for cached generation
-                None => crate::AttnImpl::Exact.attend(&q, &k, &v, scale, mask)?,
-                Some(cache) => {
-                    let (o, kv) = self.attend_swa(cache, i, &q, &k, &v, scale, self.exec_mode == crate::ExecMode::Fast)?;
-                    new_kv.push(Some(kv));
-                    new_lin.push(None);
-                    for dst in &mut spec_lin {
-                        dst.push(None);
-                    }
-                    o
-                }
-            };
+            let (o, kv) = self.attend_swa(cache, i, &q, &k, &v, scale, self.exec_mode == crate::ExecMode::Fast)?;
+            new_kv.push(Some(kv));
+            new_lin.push(None);
+            for dst in &mut spec_lin { dst.push(None); }
             let o = o.try_transpose(&[0, 2, 1, 3])?.try_reshape(&[b, t, c.num_heads * c.head_dim])?;
             let o = match &gate {
                 Some(g) => o.try_binary(&crate::linear::sigmoid_f32(&g.try_astype(crate::Dtype::F32)?)?.try_astype(o.dtype())?, crate::BinaryOp::Mul)?,
                 None => o,
             };
-            let (x_next, hn) = if fast_add_norm_ok
-                && layer.post_attn_norm.weight.shape() == [c.hidden_size]
-                && (layer.post_attn_norm.weight.dtype() == x.dtype() || layer.post_attn_norm.weight.dtype() == crate::Dtype::F32)
-                && layer.post_attn_norm.weight.device() == dev
-            {
+            let (x_next, hn) = if norm_fast_ok(&x, &layer.post_attn_norm) {
                 let yo = crate::lora::linear_adapted(&a.o, &o, lora(M::O), self.effective_matmul())?;
-                if yo.dtype() == x.dtype() {
-                    x.try_fast_add_rms_norm(&yo, &layer.post_attn_norm.weight, layer.post_attn_norm.eps)?
-                } else {
-                    let s = add(&x, &yo)?;
-                    let h = layer.post_attn_norm.forward(&s)?;
-                    (s, h)
-                }
+                fast_or_unfused(&x, &yo, &layer.post_attn_norm)?
             } else {
                 let s = crate::lora::linear_adapted_add(&a.o, &o, &x, lora(M::O), self.effective_matmul())?;
                 let h = layer.post_attn_norm.forward(&s)?;
@@ -696,11 +663,9 @@ impl LlamaModel {
                 x = self.norm.forward(&x)?;
             }
         }
-        if let Some(cache) = cache {
-            cache.commit_spec(new_kv, new_lin, t, spec_lin);
-            if all_lin_lazy && !spec_lazy.is_empty() {
-                cache.set_spec_lazy_keep(spec_lazy);
-            }
+        cache.commit_spec(new_kv, new_lin, t, spec_lin);
+        if all_lin_lazy && !spec_lazy.is_empty() {
+            cache.set_spec_lazy_keep(spec_lazy);
         }
         x.try_reshape(&[b * t, c.hidden_size])
     }
