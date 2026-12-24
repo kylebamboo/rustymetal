@@ -90,7 +90,7 @@ static inline uint t1_unpack_q5k_hi4_bytes(uint h4) {
 
 // LUT 0-ULP decode via `T1_MXFP4[16]` = 2 * E2M1 (`[0, 1, 2, 3, 4, 6, 8, 12]`,
 // with `T1_MXFP4[8] == +0.0f` holding bit-exact `+0.0h` for nibble `0x8` with zero compare+select).
-// CRITICAL: DO NOT multiply by 0.5f! MXFP4 already folds 0.5 into 2^(e-128), and NVFP4 bakes it into MT.
+// CRITICAL: DO NOT multiply by 0.5f! MXFP4 already folds 0.5 into 2^(e-128), and NVFP4 folds it in t1_ue4m3_to_f32_half.
 static inline float4 t1_decode_mxfp4_x4(uint x) {
     return float4(
         T1_MXFP4[x & 0xfu],

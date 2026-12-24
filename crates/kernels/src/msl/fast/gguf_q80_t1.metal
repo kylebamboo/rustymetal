@@ -4,10 +4,11 @@
 //   - Lane `l` (`0..31`) owns 32-weight blocks `blk = lane, lane + 32, ...`: streams `float4 x[4]`
 //     for each 16-weight half into registers and reuses across `NR` rows (`2 * NR` rows in `act`)
 //     for 0 register spills across all schedules.
-//   - Per row: two `packed_uint4` loads (32 `i8` weights) + one `half` scale `d`, accumulating
-//     `d * (dot_lo + dot_hi)` (1 scale multiply per 32 weights).
+//   - Per 16-weight half: one `packed_uint4` load (16 `i8` weights) + the block's `half` scale `d`,
+//     pre-scaling `float4(as_type<char4>(q.i)) * d` in `math_mode(safe)` BEFORE `dot` with `x` so
+//     large finite activations never overflow on unscaled `q * x`.
 //   - NR rows per simdgroup, NSG simdgroups per threadgroup (`0` B threadgroup SRAM, `0` barriers).
-// Not the exact tier: regroups per-block `d * sum(q * x)` across a 32-lane fixed `simd_sum`.
+// Not the exact tier: regroups per-16-weight pre-scaled dots across a 32-lane fixed `simd_sum`.
 
 template <typename T>
 static inline void t1_q80_load_x4(device const vec<T, 4>* xp, thread float4 (&x)[4]) {
@@ -17,12 +18,13 @@ static inline void t1_q80_load_x4(device const vec<T, 4>* xp, thread float4 (&x)
     x[3] = float4(xp[3]);
 }
 
-static inline float t1_q80_half_dot(device const uint* qp, const thread float4 (&x)[4]) {
+static inline float t1_q80_half_dot(device const uint* qp, float d, const thread float4 (&x)[4]) {
+#pragma METAL fp math_mode(safe)
     const packed_uint4 q = *reinterpret_cast<device const packed_uint4*>(qp);
-    return dot(x[0], float4(as_type<char4>(q.x)))
-         + dot(x[1], float4(as_type<char4>(q.y)))
-         + dot(x[2], float4(as_type<char4>(q.z)))
-         + dot(x[3], float4(as_type<char4>(q.w)));
+    return dot(x[0], float4(as_type<char4>(q.x)) * d)
+         + dot(x[1], float4(as_type<char4>(q.y)) * d)
+         + dot(x[2], float4(as_type<char4>(q.z)) * d)
+         + dot(x[3], float4(as_type<char4>(q.w)) * d);
 }
 
 template <typename T, uint NR, uint NSG, bool ADD_RES>
@@ -52,17 +54,16 @@ static inline void t1_q80_qmv_body(
         const ulong qb = ulong(blk) * 8ul;
         float4 x[4];
         t1_q80_load_x4<T>(xp, x);
-        float d0[NR];
         _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
             const ulong row = ulong(min(n_base + r, p.n - 1u));
-            d0[r] = t1_q80_half_dot(QS + row * q_row_w + qb, x);
+            const float d = float(as_type<half>(mt16[row * m_row_w + ulong(blk)]));
+            acc[r] += t1_q80_half_dot(QS + row * q_row_w + qb, d, x);
         }
         t1_q80_load_x4<T>(xp + 4u, x);
         _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
             const ulong row = ulong(min(n_base + r, p.n - 1u));
-            const float d1 = t1_q80_half_dot(QS + row * q_row_w + qb + 4ul, x);
             const float d = float(as_type<half>(mt16[row * m_row_w + ulong(blk)]));
-            acc[r] += d * (d0[r] + d1);
+            acc[r] += t1_q80_half_dot(QS + row * q_row_w + qb + 4ul, d, x);
         }
     }
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
@@ -134,10 +135,10 @@ template <typename T, uint NR, uint NSG>
         _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
             const ulong row = ulong(min(n_base + r, p.n - 1u));
             const ulong row_u = row + ulong(p.n);
-            const float dg = t1_q80_half_dot(QS + row * q_row_w + qb, x);
-            acc_g[r] += float(as_type<half>(mt16[row * m_row_w + blk])) * dg;
-            const float du = t1_q80_half_dot(QS + row_u * q_row_w + qb, x);
-            acc_u[r] += float(as_type<half>(mt16[row_u * m_row_w + blk])) * du;
+            const float dg = float(as_type<half>(mt16[row * m_row_w + blk]));
+            acc_g[r] += t1_q80_half_dot(QS + row * q_row_w + qb, dg, x);
+            const float du = float(as_type<half>(mt16[row_u * m_row_w + blk]));
+            acc_u[r] += t1_q80_half_dot(QS + row_u * q_row_w + qb, du, x);
         }
     }
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {

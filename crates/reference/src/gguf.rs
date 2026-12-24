@@ -668,7 +668,7 @@ pub fn dequant_f32(fmt: GgufFormat, p: &Planes, k_total: usize, n: usize, kk: us
         GgufFormat::TQ1_0 | GgufFormat::TQ2_0 | GgufFormat::Q1_0 | GgufFormat::Q2_0 | GgufFormat::PTQ1_0 => {
             mul((crumb() as i32 - 1) as f32, half(m[0]))
         }
-        GgufFormat::NVFP4 => nvfp4_value(m[kb / 16], KVALUES_MXFP4[nib() as usize]),
+        GgufFormat::NVFP4 => unreachable!("NVFP4 handled above"),
         GgufFormat::IQ1S | GgufFormat::IQ1M => {
             let h = e / 8;
             let idx = ((word >> (11 * h)) & 0x7ff) as usize;

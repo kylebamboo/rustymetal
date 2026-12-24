@@ -5,11 +5,12 @@
 //   - Lane `l` (`0..31`) walks 32-weight half-blocks `hblk = lane, lane + 32, ...`: streams
 //     `float4 x[4]` per 16-weight sub-block into registers and reuses across `NR` rows (`2 * NR`
 //     rows in `act`) for 0 register spills across all schedules.
-//   - Per 16-weight sub-block: one `packed_uint2` (16 E2M1 nibbles) + one `u8` `UE4M3` scale from
-//     the block's `d4` word, accumulating `sc * dot` via `t1_decode_mxfp4_x4` and
-//     `t1_ue4m3_to_f32_half` (0-ULP match to `reference::gguf::nvfp4::ue4m3_to_f32`).
-//   - `row_scale_2` is multiplied once at `lane == 0` after `simd_sum` (`0` B SRAM, `0` barriers).
-// Not the exact tier: regroups per-16-weight dots and applies `row_scale_2` once after `simd_sum`.
+//   - Per 16-weight sub-block: one `packed_uint2` (16 E2M1 nibbles), the row's `row_scale_2`
+//     (word `0`), and one `u8` `UE4M3` scale from the block's `d4` word; forms
+//     `sc = t1_ue4m3_to_f32_half(d) * row_scale_2` (with FTZ matching `gguf_fp4.metal`) and
+//     pre-scales `t1_nvfp4_x4(q) * sc` in `math_mode(safe)` BEFORE `dot` with `x` (`0` B SRAM,
+//     `0` barriers, `0` register spills across all schedules).
+// Not the exact tier: regroups per-16-weight pre-scaled dots across a 32-lane fixed `simd_sum`.
 
 template <typename T>
 static inline void t1_nvfp4_load_x4(device const vec<T, 4>* xp, thread float4 (&x)[4]) {
@@ -44,14 +45,18 @@ static inline float t1_nvfp4_sub16_dot(
     uint sub16,
     const thread float4 (&x)[4]
 ) {
+#pragma METAL fp math_mode(safe)
     const packed_uint2 q = *reinterpret_cast<device const packed_uint2*>(QS + row * q_row_w + ulong(sub16) * 2ul);
+    const float row_s2 = as_type<float>(MT[row * m_row_w]);
     const uint d4 = MT[row * m_row_w + 1ul + ulong(sub16 >> 2u)];
-    const float sc = t1_ue4m3_to_f32_half((d4 >> ((sub16 & 3u) << 3u)) & 0xffu);
-    const float d = dot(x[0], t1_nvfp4_x4(q.x))
-                  + dot(x[1], t1_nvfp4_x4(q.x >> 16u))
-                  + dot(x[2], t1_nvfp4_x4(q.y))
-                  + dot(x[3], t1_nvfp4_x4(q.y >> 16u));
-    return sc * d;
+    const float sc_raw = t1_ue4m3_to_f32_half((d4 >> ((sub16 & 3u) << 3u)) & 0xffu) * row_s2;
+    const float sc = ((as_type<uint>(sc_raw) & 0x7f800000u) == 0u)
+        ? as_type<float>(as_type<uint>(sc_raw) & 0x80000000u)
+        : sc_raw;
+    return dot(x[0], t1_nvfp4_x4(q.x) * sc)
+         + dot(x[1], t1_nvfp4_x4(q.x >> 16u) * sc)
+         + dot(x[2], t1_nvfp4_x4(q.y) * sc)
+         + dot(x[3], t1_nvfp4_x4(q.y >> 16u) * sc);
 }
 
 template <typename T, uint NR, uint NSG, bool ADD_RES>
@@ -93,10 +98,8 @@ static inline void t1_nvfp4_qmv_body(
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
         const float s = simd_sum(acc[r]);
         if (lane == 0u && n_base + r < p.n) {
-            const float row_s2 = as_type<float>(MT[ulong(n_base + r) * m_row_w]);
-            const float val = s * row_s2;
             const ulong idx = ulong(b) * p.n + n_base + r;
-            C[idx] = ADD_RES ? t1_matmul_add_store<T>(val, RES[idx]) : t1_from_f32<T>(val);
+            C[idx] = ADD_RES ? t1_matmul_add_store<T>(s, RES[idx]) : t1_from_f32<T>(s);
         }
     }
 }
@@ -170,12 +173,10 @@ template <typename T, uint NR, uint NSG>
         }
     }
     _Pragma("unroll") for (uint r = 0u; r < NR; ++r) {
-        const float g_sum = simd_sum(acc_g[r]);
-        const float u_sum = simd_sum(acc_u[r]);
+        const float g = simd_sum(acc_g[r]);
+        const float u = simd_sum(acc_u[r]);
         const uint col = n_base + r;
         if (lane == 0u && col < p.n) {
-            const float g = g_sum * as_type<float>(MT[ulong(col) * m_row_w]);
-            const float u = u_sum * as_type<float>(MT[(ulong(col) + ulong(p.n)) * m_row_w]);
             float act;
             if (p.m != 0u) {
                 const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);

@@ -54,10 +54,10 @@ fn raw_blocks(fmt: GgufFormat, r: &mut Rng) -> Vec<u8> {
     raw
 }
 
-/// Bits per weight of the repacked planes (`qs` words + meta).
+/// Bits per weight of the repacked planes (`qs` + `meta` per row of `K`).
 fn bpw(fmt: GgufFormat) -> f64 {
-    let bytes = 4 * fmt.block_elems() / fmt.per_word() + fmt.meta_dtype().size() * fmt.meta_per_block();
-    (8 * bytes) as f64 / fmt.block_elems() as f64
+    let bytes = fmt.qs_dtype().size() * fmt.qs_per_row(K) + fmt.meta_dtype().size() * fmt.meta_per_row(K);
+    (8 * bytes) as f64 / K as f64
 }
 
 fn main() {
