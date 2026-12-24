@@ -19,7 +19,7 @@ use kernels::metal::sys::O_NOFOLLOW;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const LAUNCH_USAGE: &str = "usage: launch <list|claude|aider|opencode|cline|open-webui|editor> [--host <H>] [--port <P>] [--model <ALIAS>] [--api-key <K>] [--config-dir <D>] [--dry-run] [--json] [-- <tool-args...>]";
+const LAUNCH_USAGE: &str = "usage: launch <list|claude|aider|opencode|cline|open-webui|editor> [--host <H>] [-p|--port <P>] [--model <ALIAS>] [--api-key <K>] [--config-dir <D>] [--dry-run] [--json] [-- <tool-args...>]";
 const DISCONNECT_USAGE: &str = "usage: disconnect [<tool> | --all] [--force] [--json]";
 
 const LAUNCH_HELP: &str = "\
@@ -40,7 +40,7 @@ tools:
 
 options:
   --host <HOST>          Target server host (default: 127.0.0.1)
-  --port <PORT>          Target server port (default: 8080)
+  -p, --port <PORT>      Target server port (default: 8080)
   -m, --model <ALIAS>    Model alias (default: config default_model or 'rustymetal')
   --api-key <KEY>        Bearer API key override
   --config-dir <DIR>     Override target config directory for config-backed tools

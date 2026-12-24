@@ -135,6 +135,11 @@ pub fn parse_router_config_json(text: &str) -> Result<LoadedRouterFile> {
                 "models[{idx}]: \"mtp_draft_k\" (> 0) cannot be combined with \"draft_model\" (choose one speculative decoder)"
             )));
         }
+        if entry.serve.kv_config.sinks > 0 && entry.serve.kv_config.window.is_none() {
+            return Err(Error::InvalidArgument(format!(
+                "models[{idx}]: \"kv_sinks\" requires \"kv_window\""
+            )));
+        }
         entry.serve.validate()?;
         models.push(entry);
     }

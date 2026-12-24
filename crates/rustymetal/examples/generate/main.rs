@@ -170,10 +170,6 @@ pub fn run_cli(raw_args: Vec<String>) -> Result<()> {
 
     let is_raw = parsed.flags.iter().any(|a| a == "--raw");
     let add_special = parsed.flags.iter().any(|a| a == "--add-special");
-    if add_special && !is_raw {
-        eprintln!("--add-special needs --raw (a chat-wrapped prompt already has its special tokens)");
-        std::process::exit(2);
-    }
     let jinja_ids = if !is_raw && parsed.use_jinja {
         rustymetal::serve::chat::encode_cli_chat_prompt(
             &tok,

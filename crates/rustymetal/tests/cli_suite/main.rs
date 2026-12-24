@@ -9,6 +9,7 @@ pub(crate) mod eval_ppl_bin;
 
 mod bench_matrix_auto;
 mod checkpoint_cli;
+mod cli_matrix;
 mod consumer_s1;
 mod consumer_s3;
 mod eval_metrics;

@@ -9,26 +9,24 @@ usage:
   rustymetal serve [OPTIONS] [--] <model-dir-or.gguf>
   rustymetal serve -m <model-dir-or.gguf> [OPTIONS]
 
-server & slot options:
+everyday options:
   -m, --model PATH                 Model safetensors directory or .gguf file (repeatable as alias=PATH for multi-model router)
-  --models-config FILE             Multi-model router JSON config (per-model slots, ctx, prefill_chunk, weight, pinned, preload)
-  --memory-budget BYTES            Total unified memory budget for multi-model router (e.g. 48G)
   --host ADDR                      Bind address (default: 127.0.0.1)
   -p, --port PORT                  Bind TCP port (default: 8080; 0 = ephemeral)
-  -np, --slots N|auto              Concurrent KV cache slots sharing the loaded model (default: 2;
+  -np, --slots, --parallel N|auto  Concurrent KV cache slots sharing the loaded model (default: 2;
                                    auto = min of RAM, split-K (32 / (1 + mtp_k)) and batch caps)
   -c, --ctx-size N                 Max context tokens (prompt + completion) per slot (default: 32768)
-  --prefill-chunk N                Prompt tokens processed per cooperative slot tick (default: 2048)
   --profile auto|interactive|code|desktop|team|batch
                                    Cooperative prefill sizing profile (default: auto)
-  --coop-prefill-chunk N           Pin cooperative prefill chunk cap while sibling slots decode (overrides --profile)
-  --prefill-time-budget-ms MS      Per-chunk prefill time budget while a sibling router model decodes (opt-in; default off)
-  --max-tokens N                   Default max_tokens when omitted in request JSON (default: 512)
+  -n, --max-tokens N               Default max_tokens when omitted in request JSON (default: 512)
   --alias NAME                     Model ID served in /v1/models and responses (default: file stem)
   --api-key KEY                    Optional Bearer API key required on HTTP requests (fallback: RUSTYMETAL_API_KEY env)
+  --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
+  -h, --help                       Print this help and exit
+
+chat, sampling & multimodal options:
   --reasoning-format deepseek|none Split <think>...</think> into reasoning_content (default: deepseek)
   --jinja / --no-jinja             Render GGUF/HF Jinja chat_template (default: --jinja on)
-  --metrics                        Expose Prometheus GET /metrics (default: off)
   --chat-template NAME_OR_JINJA    Override chat template (preset name or inline Jinja2 string)
   --chat-template-file PATH        Load override Jinja2 chat template from file
   --chat-template-kwargs JSON      Default JSON object kwargs passed to Jinja2 chat template
@@ -38,8 +36,21 @@ server & slot options:
   --top-k K                        Server default top-k >= 0 (0 = disabled)
   --min-p P                        Server default min-p in [0.0, 1.0]
   --presence-penalty, --pres-penalty P  Server default presence penalty in [-2.0, 2.0]
+  -mm, --mmproj PATH               Multimodal projector GGUF (repeatable for vision + audio;
+                                   with several models: -m ALIAS=PATH,mmproj=PATH,mmproj=PATH)
+  --allow-mmproj-mismatch          Override non-structural --mmproj task/name-tag mismatch warning
+  --embeddings, --embedding        Embeddings-only mode (0 KV slots, 0 rerank cache, skips warmup;
+                                   refuses chat/completions/messages/rerank with HTTP 400)
+  --pooling auto|mean|cls|last|none Default pooling mode for /v1/embeddings (default: auto)
+  --image-min-tokens N / --image-max-tokens N  Token budget per image (default: the projector's; cap 8192)
 
-adapter, attention & KV cache options:
+advanced / research options:
+  --models-config FILE             Multi-model router JSON config (per-model slots, ctx, prefill_chunk, weight, pinned, preload)
+  --memory-budget BYTES            Total unified memory budget for multi-model router (e.g. 48G)
+  --prefill-chunk N                Prompt tokens processed per cooperative slot tick (default: 2048)
+  --coop-prefill-chunk N           Pin cooperative prefill chunk cap while sibling slots decode (overrides --profile)
+  --prefill-time-budget-ms MS      Per-chunk prefill time budget while a sibling router model decodes (opt-in; default off)
+  --metrics                        Expose Prometheus GET /metrics (default: off)
   --lora PATH[,PATH...]            Load LoRA adapters (PEFT dir or llama.cpp GGUF; ids 0,1,.. in
                                    order; repeatable; --adapter is an alias). Requests pick a set
                                    with a `lora` field; see docs/CLI_REFERENCE.md
@@ -63,9 +74,9 @@ adapter, attention & KV cache options:
   --cache-disk DIR                 Persistent prompt cache across restarts (prefix KV files in DIR)
   --cache-disk-max-size BYTES      LRU bound of --cache-disk (K/M/G suffixes; default 0 = unbounded)
   --cache-disk-min-tokens N        Smallest prefix written to --cache-disk (default: 1024)
-  --context-shift                  On reaching ctx-size, drop half of the non-kept tokens and continue (default: off)
+  --[no-]context-shift             On reaching ctx-size, drop half of the non-kept tokens and continue (default: off)
   --keep N                         Prompt tokens kept by --context-shift (default: 0; -1 = whole prompt)
-  --mtp[=K]                        MTP speculative draft depth for Qwen4 / DeepSeek2 / GLM / GLM-5 heads
+  --mtp[=K], --no-mtp              MTP speculative draft depth for Qwen4 / DeepSeek2 / GLM / GLM-5 heads
                                    (default: 3; --no-mtp or --mtp 0 disables and skips loading the head)
   --mtp-p-min P                    Stop an MTP draft before a token whose top-1 probability is below P
                                    (default: 0.0, off; 0.35 is a starting value; single-slot path)
@@ -73,14 +84,7 @@ adapter, attention & KV cache options:
                                    to periodic one-token re-probing (range [0, 1], default: 0.12)
   --pruned-draft-head MODE         Pruned MTP draft LM head: off, 256, 512, or auto (default: off)
   --pruned-draft-head-table PATH   Explicit RMVF frequency table path (default: <model_dir>/mtp_vocab_freq.bin)
-  -mm, --mmproj PATH               Multimodal projector GGUF (repeatable for vision + audio;
-                                   with several models: -m ALIAS=PATH,mmproj=PATH,mmproj=PATH)
-  --allow-mmproj-mismatch          Override non-structural --mmproj task/name-tag mismatch warning
-  --embeddings, --embedding        Embeddings-only mode (0 KV slots, 0 rerank cache, skips warmup;
-                                   refuses chat/completions/messages/rerank with HTTP 400)
-  --pooling auto|mean|cls|last|none Default pooling mode for /v1/embeddings (default: auto)
-  --image-min-tokens N / --image-max-tokens N  Token budget per image (default: the projector's; cap 8192)
-  -md, --draft-model PATH          Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
+  -md, --draft-model, --model-draft PATH  Draft model (.gguf or dir, same vocab, attention-only) for speculative decoding
                                    (lossless; refuses explicit --mtp K > 0; refused for hybrid/recurrent targets)
   --draft-max, --draft-k N         Max draft tokens per verify step (1..=16, default: 4; alias --spec-draft-n-max)
   --draft-min N                    Skip speculation when the draft is shorter than N (default: 0)
@@ -96,7 +100,6 @@ adapter, attention & KV cache options:
   --pin-moe-layers L0,L1,...       Pin physical MoE layer IDs resident in RAM (repeatable)
   --ple, --shard PATH              External GGUF shard overriding per_layer_token_embd.weight (repeatable)
   --engram PATH                    External GGUF shard supplying Engram lookup tables (repeatable)
-  --low-mem                        Low-memory preset (256 MiB pool cap, 512 prefill chunk, flash + q8 KV where supported)
   --f32-residual                   F32 residual stream on F16/BF16 GGUF files
   --prefetch                       Read each GGUF's weights into the page cache in the background at load
                                    (sequential readahead; a cold first request otherwise pages weights in on demand)
@@ -106,7 +109,6 @@ adapter, attention & KV cache options:
   --exact, --t2                    Tier T2 pure-FMA bit-exact mode (0-ULP GPU == CPU; typically 2-3x slower on GEMMs)
   --no-tune-profile                Ignore tune_profile.json and force default static Tier T1 thresholds
   --cpu                            Run on pure-Rust CPU reference stream (implies --exact)
-  -h, --help                       Print this help and exit
 
 endpoints:
   GET  /health, /v1/models, /props, /slots
