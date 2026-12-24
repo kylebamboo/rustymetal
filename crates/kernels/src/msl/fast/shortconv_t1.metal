@@ -132,7 +132,9 @@ static inline float t1_lfm2_canon_f32(float x) {
 }
 
 // Tier T1 fused multi-token (`T >= 2`) LFM2 / LFM2-MoE gated short-convolution prefill (`ExecMode::Fast`,
-// `docs/FP_CONTRACT_LFM2.md` §5.1).
+// `docs/FP_CONTRACT_LFM2.md` §5.1). Scoped to `math_mode(safe)` + `contract(off)` so prefill matches T2
+// `conv_of_rows` + `c * conv` at 0-ULP (`to_bits()`) without affecting `t1_lfm2_shortconv_decode` or
+// downstream `Domain::FastAttn` kernels.
 // Grid: `(ceil(D / 32), ceil(T / 64), B)`, threadgroup `(32, 8, 1)` = 256 threads.
 [[kernel]] void t1_lfm2_shortconv_prefill(
     device const float*             PROJ   [[buffer(0)]],
@@ -143,6 +145,8 @@ static inline float t1_lfm2_canon_f32(float x) {
     uint3                           tg_id  [[threadgroup_position_in_grid]],
     uint3                           tid    [[thread_position_in_threadgroup]]
 ) {
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
     constexpr uint C_TILE = 32u;
     constexpr uint T_CHUNK = 64u;
     constexpr uint MAX_K_LOCAL = 8u;
@@ -196,19 +200,22 @@ static inline float t1_lfm2_canon_f32(float x) {
             for (uint r = ly; r < n_t; r += TY) {
                 float acc = s_bx[r][lx] * w0;
                 for (uint j = 1u; j < p.k; ++j) {
-                    acc += s_bx[r + j][lx] * s_w[j][lx];
+                    const float prod = s_bx[r + j][lx] * s_w[j][lx];
+                    acc = acc + prod;
                 }
                 const ulong row_idx = b_t_base + ulong(t0 + r);
                 const float cv = PROJ[row_idx * proj_stride + d_ul + ulong(d_idx)];
                 OUT[row_idx * d_ul + ulong(d_idx)] = t1_lfm2_canon_f32(cv * acc);
             }
-            if (is_last_chunk && ly < km1) {
-                const ulong next_idx = bt_elems + (b_past_base + ulong(ly)) * d_ul + ulong(d_idx);
-                if (p.t + ly < km1) {
-                    const ulong past_idx = (b_past_base + ulong(p.t + ly)) * d_ul + ulong(d_idx);
-                    out_u32[next_idx] = past_u32[past_idx];
-                } else {
-                    OUT[next_idx] = s_bx[n_t + ly][lx];
+            if (is_last_chunk) {
+                for (uint r = ly; r < km1; r += TY) {
+                    const ulong next_idx = bt_elems + (b_past_base + ulong(r)) * d_ul + ulong(d_idx);
+                    if (p.t + r < km1) {
+                        const ulong past_idx = (b_past_base + ulong(p.t + r)) * d_ul + ulong(d_idx);
+                        out_u32[next_idx] = past_u32[past_idx];
+                    } else {
+                        OUT[next_idx] = s_bx[n_t + r][lx];
+                    }
                 }
             }
         }
@@ -237,7 +244,8 @@ static inline float t1_lfm2_canon_f32(float x) {
                 const ulong prow = (b_t_base + ulong(pos - km1)) * proj_stride;
                 tap = t1_lfm2_canon_f32(PROJ[prow + ulong(d_idx)] * PROJ[prow + 2ul * d_ul + ulong(d_idx)]);
             }
-            acc += tap * CONV_W[w_base + ulong(j)];
+            const float prod = tap * CONV_W[w_base + ulong(j)];
+            acc = acc + prod;
         }
         const ulong row_idx = b_t_base + ulong(ti);
         const float cv = PROJ[row_idx * proj_stride + d_ul + ulong(d_idx)];
