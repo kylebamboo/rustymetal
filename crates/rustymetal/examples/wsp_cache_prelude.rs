@@ -1,6 +1,7 @@
 //! `rustymetal wsp cache-prelude` CLI subcommand (`M8 bin -> M6 wsp`).
 
 use rustymetal::Device;
+use rustymetal::json::Json;
 use rustymetal::preflight::PeakMemTracer;
 use rustymetal::wsp::{CachePreludeOpts, run_streaming_prelude_dir};
 use std::path::PathBuf;
@@ -131,18 +132,23 @@ pub fn run_cli(args: Vec<String>) {
                 let summary = t.finish();
                 eprintln!("{}", summary.summary_line());
             }
-            println!(
-                "{{\"format\":\"{}\",\"out\":\"{}\",\"slot\":{},\"shape\":[{},{},{}],\"w0_sha256\":\"{}\",\"exec_mode\":\"{}\",\"slot_bytes\":{}}}",
-                rep.meta.format,
-                rep.out_path.display(),
-                rep.meta.slot,
-                rep.meta.batch_size,
-                rep.meta.seq_len,
-                rep.meta.hidden_size,
-                rep.meta.w0_sha256,
-                rep.meta.exec_mode,
-                rep.slot_bytes,
-            );
+            let summary_json = Json::Object(vec![
+                ("format".into(), Json::String(rep.meta.format)),
+                ("out".into(), Json::String(rep.out_path.display().to_string())),
+                ("slot".into(), Json::from_u64(rep.meta.slot as u64)),
+                (
+                    "shape".into(),
+                    Json::Array(vec![
+                        Json::from_u64(rep.meta.batch_size as u64),
+                        Json::from_u64(rep.meta.seq_len as u64),
+                        Json::from_u64(rep.meta.hidden_size as u64),
+                    ]),
+                ),
+                ("w0_sha256".into(), Json::String(rep.meta.w0_sha256)),
+                ("exec_mode".into(), Json::String(rep.meta.exec_mode)),
+                ("slot_bytes".into(), Json::from_u64(rep.slot_bytes as u64)),
+            ]);
+            println!("{}", summary_json.to_json());
         }
         Err(e) => {
             if let Some(t) = tracer {

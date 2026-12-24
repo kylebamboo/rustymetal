@@ -8,8 +8,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "support/tmp_path.rs"]
-mod tmp_path;
+#[path = "../support/tmp_path.rs"]
+pub(crate) mod tmp_path;
+mod round1_fixes;
 
 use kernels::metal::HOSTMEM_MAPPED_LIVE;
 use rustymetal::alloc;
@@ -29,9 +30,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 /// Process-global telemetry lock serializing `HOSTMEM_MAPPED_LIVE` and `alloc::live_bytes` checks.
-static TELEMETRY_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static TELEMETRY_LOCK: Mutex<()> = Mutex::new(());
 
-fn bf16_bytes(seed: usize, count: usize, scale: f32) -> Vec<u8> {
+pub(crate) fn bf16_bytes(seed: usize, count: usize, scale: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(count * 2);
     for i in 0..count {
         let v = ((((seed * 131 + i * 17) % 19) as f32) - 9.0) * scale;
@@ -40,7 +41,7 @@ fn bf16_bytes(seed: usize, count: usize, scale: f32) -> Vec<u8> {
     out
 }
 
-fn bf16_ones(count: usize) -> Vec<u8> {
+pub(crate) fn bf16_ones(count: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(count * 2);
     let one = reference::fp::f32_to_bf16(1.0).to_le_bytes();
     for _ in 0..count {
@@ -49,7 +50,7 @@ fn bf16_ones(count: usize) -> Vec<u8> {
     out
 }
 
-fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+pub(crate) fn f32_bytes(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
         out.extend_from_slice(&v.to_le_bytes());
@@ -57,7 +58,7 @@ fn f32_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-fn write_minimal_tokenizer(dir: &Path) {
+pub(crate) fn write_minimal_tokenizer(dir: &Path) {
     let tok = r#"{
   "version": "1.0",
   "truncation": null,
@@ -80,7 +81,7 @@ fn write_minimal_tokenizer(dir: &Path) {
 }
 
 /// Write a 2-shard 4-layer dense BF16 Llama-style checkpoint directory.
-fn write_synthetic_dense_dir(dir: &Path) {
+pub(crate) fn write_synthetic_dense_dir(dir: &Path) {
     let (vocab, h, inter, n_layers, heads, kv_heads, hd) = (16usize, 8, 16, 4, 2, 2, 4);
     let cfg = format!(
         r#"{{
@@ -169,7 +170,7 @@ fn write_synthetic_dense_dir(dir: &Path) {
 
 /// Write a 2-shard 3-layer synthetic `glm_loop` HF checkpoint with `F8_E4M3` + `F8_E8M0` MXFP8
 /// routed experts on layer 1 (proving `F8_E8M0` header parsing + zero-`mmap` MXFP8 streaming).
-fn write_synthetic_glm_loop_mxfp8_dir(dir: &Path) {
+pub(crate) fn write_synthetic_glm_loop_mxfp8_dir(dir: &Path) {
     let (vocab, h, inter, moe_inter, n_layers, heads) = (16usize, 32, 32, 32, 3, 2);
     let (q_lora, kv_lora, d_nope, d_r, d_v) = (16usize, 16, 8, 8, 8);
     let (idx_heads, idx_hd, idx_rope, n_exp, top_k) = (2usize, 16, 8, 2, 1);
@@ -577,10 +578,12 @@ fn streaming_prelude_dense_and_glm_loop_mxfp8_exact_0ulp_and_cli() {
         "glm_loop MXFP8 streaming prelude GPU == CPU 0-ULP"
     );
 
-    // --- C. Optional 4-D x0_streams round-trip validation (`hc_mult = 4`) ---
+    // --- C. Optional 4-D x0_streams round-trip validation (`hc_mult = 4`, raw BF16 bit pinning) ---
     let stream_path = glm_dir.join("x0_streams.safetensors");
+    let special_bf16: [u16; 8] = [0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x7fc5, 0xffd3, 0x3f80];
+    let xs_pattern: Vec<u16> = (0..(2 * 4 * 4 * 8)).map(|i| special_bf16[i % special_bf16.len()]).collect();
     let x0_arr = Array::from_bits16(&[0x3f80u16; 2 * 4 * 8], &[2, 4, 8], Dtype::BF16, Device::Cpu).unwrap();
-    let xs_arr = Array::from_bits16(&[0x3f80u16; 2 * 4 * 4 * 8], &[2, 4, 4, 8], Dtype::BF16, Device::Cpu).unwrap();
+    let xs_arr = Array::from_bits16(&xs_pattern, &[2, 4, 4, 8], Dtype::BF16, Device::Cpu).unwrap();
     let ids_arr = Array::from_indices(&[1u32; 8], &[2, 4], Device::Cpu).unwrap();
     let lens_arr = Array::from_indices(&[4u32, 3], &[2], Device::Cpu).unwrap();
     let hc4_spec = PreludeModelSpec {
@@ -614,9 +617,16 @@ fn streaming_prelude_dense_and_glm_loop_mxfp8_exact_0ulp_and_cli() {
     };
     save_prelude_atomic(&stream_path, &hc4_bundle, &[]).unwrap();
     let reloaded = load_prelude(&stream_path, &hc4_spec, Device::Cpu).unwrap();
-    assert_eq!(reloaded.x0_streams.as_ref().unwrap().shape(), &[2, 4, 4, 8]);
+    let reloaded_xs = reloaded.x0_streams.as_ref().unwrap();
+    assert_eq!(reloaded_xs.shape(), &[2, 4, 4, 8]);
+    let want_u32: Vec<u32> = xs_pattern.iter().map(|&b| u32::from(b)).collect();
+    assert_eq!(
+        reloaded_xs.to_bits().unwrap(),
+        want_u32,
+        "x0_streams must preserve signed zero, subnormals, and payload NaN bits 0-ULP"
+    );
 
-    // --- D. CLI binary `rustymetal wsp cache-prelude` ---
+    // --- D. CLI binary `rustymetal wsp cache-prelude` (incl. JSON escaping on path with spaces) ---
     let bin = env!("CARGO_BIN_EXE_rustymetal");
     let help = Command::new(bin).args(["wsp", "cache-prelude", "--help"]).output().unwrap();
     assert!(help.status.success(), "help stderr: {}", String::from_utf8_lossy(&help.stderr));
@@ -624,7 +634,7 @@ fn streaming_prelude_dense_and_glm_loop_mxfp8_exact_0ulp_and_cli() {
     let bad = Command::new(bin).args(["wsp", "cache-prelude", "--slot", "0"]).output().unwrap();
     assert_eq!(bad.status.code(), Some(2), "invalid --slot 0 must exit 2");
 
-    let cli_out = dense_dir.join("x0_cli.safetensors");
+    let cli_out = dense_dir.join("x0 cli \"quoted\".safetensors");
     let run = Command::new(bin)
         .args([
             "wsp",
@@ -648,6 +658,12 @@ fn streaming_prelude_dense_and_glm_loop_mxfp8_exact_0ulp_and_cli() {
         run.status.success(),
         "cli failed: {}",
         String::from_utf8_lossy(&run.stderr)
+    );
+    let parsed_stdout = rustymetal::json::parse_bytes(&run.stdout).unwrap();
+    assert_eq!(
+        parsed_stdout.get("out").and_then(rustymetal::json::Json::as_str),
+        Some(cli_out.to_str().unwrap()),
+        "CLI JSON stdout must properly escape special characters in --out path"
     );
     let cli_loaded = load_prelude(&cli_out, &spec, Device::Cpu).unwrap();
     let ref_loaded = load_prelude(&out_cpu, &spec, Device::Cpu).unwrap();

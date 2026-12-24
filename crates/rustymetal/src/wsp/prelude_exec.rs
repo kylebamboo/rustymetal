@@ -140,6 +140,15 @@ pub fn tokenize_prelude_batch(
     Ok((b, token_ids, seq_lens, tokenizer_sha256))
 }
 
+/// Supported dense float HF `model_type` values for streaming `wsp cache-prelude`.
+const SUPPORTED_DENSE_PRELUDE_ARCHES: &[&str] = &["llama", "qwen2", "qwen3", "mistral"];
+
+fn uniform_swa_window(c: &Config) -> Result<u32> {
+    c.sliding_window.map_or(Ok(0), |w| {
+        u32::try_from(w).map_err(|_| Error::Unsupported(format!("sliding_window {w} is beyond 2^32")))
+    })
+}
+
 fn ensure_bf16(x: Array) -> Result<Array> {
     if x.dtype() == Dtype::BF16 {
         Ok(x)
@@ -178,6 +187,11 @@ pub fn run_model_prelude_exact(
     }
 
     let c = &model.config;
+    if c.layer_attn.is_some() {
+        return Err(Error::Unsupported(
+            "wsp prelude: per-layer heterogeneous layer_attn is unsupported in dense prelude".into(),
+        ));
+    }
     if slot == 0 || slot > model.layers.len() {
         return Err(Error::InvalidArgument(format!(
             "wsp prelude: invalid slot {slot} for {} layers",
@@ -189,9 +203,10 @@ pub fn run_model_prelude_exact(
     let rotary = c.hybrid.as_ref().map_or(c.head_dim, |h| h.rotary_dim);
     let (cos, sin) = crate::rope::scaled_tables(0, t, rotary, c.rope_theta, &c.rope_scaling, t as u64, dev)?;
     let scale = 1.0 / (c.head_dim as f32).sqrt();
-    let mask = AttnMask::Causal { offset: 0, window: 0 };
+    let mask = AttnMask::Causal { offset: 0, window: uniform_swa_window(c)? };
 
     let mut x = model.embed.forward(tokens, dev)?.try_reshape(&[batch_size, t, c.hidden_size])?;
+    let q_temp = crate::nn::attn_temp_scale_array(c.attn_temp_scale, 0, t, x.dtype(), dev)?;
     for i in 0..slot {
         let layer = &model.layers[i];
         let h = layer.input_norm.forward(&x)?;
@@ -219,6 +234,10 @@ pub fn run_model_prelude_exact(
             }
         };
         let q = heads(&yq, c.num_heads, &a.q_norm)?.try_rope(&cos, &sin, false)?;
+        let q = match &q_temp {
+            Some(ts) => q.try_binary(ts, BinaryOp::Mul)?,
+            None => q,
+        };
         let k = heads(yk, c.num_kv_heads, &a.k_norm)?.try_rope(&cos, &sin, false)?;
         let v = heads(yv, c.num_kv_heads, &None)?;
         let o = AttnImpl::Exact
@@ -271,6 +290,7 @@ fn run_streamed_dense_layer_exact(
     x: &Array,
     cos: &Array,
     sin: &Array,
+    q_temp: Option<&Array>,
     b: usize,
     t: usize,
     scale: f32,
@@ -302,6 +322,10 @@ fn run_streamed_dense_layer_exact(
         }
     };
     let q = heads(&yq, c.num_heads, &q_norm)?.try_rope(cos, sin, false)?;
+    let q = match q_temp {
+        Some(ts) => q.try_binary(ts, BinaryOp::Mul)?,
+        None => q,
+    };
     let k = heads(&yk, c.num_kv_heads, &k_norm)?.try_rope(cos, sin, false)?;
     let v = heads(&yv, c.num_kv_heads, &None)?;
     let o = AttnImpl::Exact
@@ -373,10 +397,27 @@ pub fn run_streaming_prelude_dir(opts: &CachePreludeOpts) -> Result<CachePrelude
         );
     }
 
-    let model_cfg = Config::from_json(&cfg_root)?;
-    if model_cfg.quantization.is_some() || model_cfg.moe.is_some() || model_cfg.hybrid.is_some() {
+    if !SUPPORTED_DENSE_PRELUDE_ARCHES.contains(&spec.model_arch.as_str()) {
         return Err(Error::Unsupported(format!(
-            "wsp prelude: streaming dir execution for architecture {:?} with quantized/hybrid/MoE config is deferred to Slice 3/4",
+            "wsp prelude: unsupported dense architecture {:?} for streaming prelude",
+            spec.model_arch
+        )));
+    }
+    if spec.hc_mult > 1 {
+        return Err(Error::Unsupported(format!(
+            "wsp prelude: streamed dense prelude does not support hc_mult={} > 1",
+            spec.hc_mult
+        )));
+    }
+
+    let model_cfg = Config::from_json(&cfg_root)?;
+    if model_cfg.quantization.is_some()
+        || model_cfg.moe.is_some()
+        || model_cfg.hybrid.is_some()
+        || model_cfg.layer_attn.is_some()
+    {
+        return Err(Error::Unsupported(format!(
+            "wsp prelude: streaming dir execution for architecture {:?} with quantized/hybrid/MoE/layer_attn config is unsupported in Slice 2",
             spec.model_arch
         )));
     }
@@ -419,7 +460,14 @@ pub fn run_streaming_prelude_dir(opts: &CachePreludeOpts) -> Result<CachePrelude
         opts.device,
     )?;
     let scale = 1.0 / (model_cfg.head_dim as f32).sqrt();
-    let mask = AttnMask::Causal { offset: 0, window: 0 };
+    let mask = AttnMask::Causal { offset: 0, window: uniform_swa_window(&model_cfg)? };
+    let q_temp = crate::nn::attn_temp_scale_array(
+        model_cfg.attn_temp_scale,
+        0,
+        opts.seq_len,
+        x.dtype(),
+        opts.device,
+    )?;
 
     let mut ring_cfg = StreamRingConfig::new(opts.device, slot_bytes);
     ring_cfg.skip_preflight = opts.skip_preflight;
@@ -441,6 +489,7 @@ pub fn run_streaming_prelude_dir(opts: &CachePreludeOpts) -> Result<CachePrelude
             &x,
             &cos,
             &sin,
+            q_temp.as_ref(),
             b,
             opts.seq_len,
             scale,

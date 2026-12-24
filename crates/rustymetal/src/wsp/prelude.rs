@@ -387,6 +387,15 @@ pub fn save_prelude_atomic(
             bundle.seq_lens.shape()
         )));
     }
+    if m.hc_mult == 0 {
+        return Err(Error::InvalidArgument("wsp prelude: hc_mult must be >= 1".into()));
+    }
+    if m.hc_mult > 1 && bundle.x0_streams.is_none() {
+        return Err(Error::InvalidArgument(format!(
+            "wsp prelude: hc_mult={} > 1 requires x0_streams tensor",
+            m.hc_mult
+        )));
+    }
     if let Some(xs) = &bundle.x0_streams {
         let want_xs = [m.batch_size, m.seq_len, m.hc_mult, m.hidden_size];
         if xs.dtype() != Dtype::BF16 || xs.shape() != want_xs {
