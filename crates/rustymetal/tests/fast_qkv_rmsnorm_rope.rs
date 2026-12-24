@@ -588,3 +588,164 @@ fn gemma4_swa_global_keqv_dispatches_fused_kernel_and_nan_isolation() {
     assert_eq!(lp_bits_g, lp_bits_c, "Gemma 4 Exact prefill GPU == CPU 0-ULP");
     assert_eq!(ld_bits_g, ld_bits_c, "Gemma 4 Exact decode GPU == CPU 0-ULP");
 }
+
+/// Directed FP regressions:
+/// 1. Subnormal-square FTZ witness (`D=64, x[0]=2^-60, x[1]=2^-64, rest +0, w=1, eps=2^-126, rd=0`):
+///    must match T2 `norm.metal` / `reference::norm` within `<= 1e-4` (actually `0-ULP`!).
+/// 2. K-head NaN, unit-V-head NaN, `±Inf` (with & without rotation), and signed `-0.0` witnesses
+///    alongside finite sibling controls matching T2 `norm.metal` + `rope.metal` bit-exact.
+/// 3. Raw-V (`!v_unit_norm`) bit-copy preservation of signed zeros, subnormals, `±Inf`, and
+///    noncanonical NaN payloads across packed and strided V inputs (`F32`, `F16`, `BF16`).
+#[test]
+fn fast_qkv_fp_subnormal_square_ftz_k_v_inf_signed_zero_and_raw_v_special_bits() {
+    let _serial = TELEMETRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rng = Rng::new(0x51a2_0004);
+
+    // 1. Directed subnormal-square underflow case (`D=64, x[0]=2^-60, x[1]=2^-64, eps=2^-126, rd=0`)
+    {
+        let d = 64usize;
+        let eps = f32::from_bits(0x0080_0000); // 2^-126
+        let mut x = vec![0.0f32; d];
+        x[0] = 2.0f32.powi(-60);
+        x[1] = 2.0f32.powi(-64); // x[1]^2 = 2^-128 (subnormal -> FTZ to 0 in T2)
+        let yq = Array::from_slice(&x, &[1, 1, d], Device::Gpu).unwrap();
+        let qw = Array::from_slice(&vec![1.0f32; d], &[d], Device::Gpu).unwrap();
+        let empty = Array::from_slice(&[], &[1, 0], Device::Gpu).unwrap();
+        let (qg, _, _) = yq
+            .try_fast_qkv_rms_norm_rope(None, None, &qw, None, &empty, &empty, d, (eps, 0.0, 0.0), false, false)
+            .unwrap();
+        let qr = yq
+            .try_reshape(&[1, 1, 1, d])
+            .unwrap()
+            .try_rms_norm(&qw, eps)
+            .unwrap();
+        let got = qg.to_vec().unwrap();
+        let want = qr.to_vec().unwrap();
+        check_close(&got, &want, 1e-4, "subnormal-square FTZ F32 witness");
+    }
+
+    // 2. K-head NaN, unit-V-head NaN, ±Inf (rotated & unrotated), and signed -0.0 alongside finite siblings
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let qnan = match dt {
+            Dtype::F32 => 0x7fc0_0000u32,
+            Dtype::F16 => 0x7e00u32,
+            Dtype::BF16 => 0x7fc0u32,
+            _ => unreachable!(),
+        };
+        let (b, t, hq, hk, d, rd) = (1usize, 1usize, 2usize, 2usize, 64usize, 32usize);
+        let qw = make_weights(&mut rng, d, dt, Device::Gpu);
+        let kw = make_weights(&mut rng, d, dt, Device::Gpu);
+        let (cos, sin) = rustymetal::rope_tables(3, t, rd, 10000.0, 1.0, Device::Gpu).unwrap();
+
+        // 2a. Poison K head 1 and unit-V head 1 with NaN; Q heads, K head 0, V head 0 stay 0-ULP clean
+        let yq = make_rand(&mut rng, &[b, t, hq * d], dt, Device::Gpu);
+        let k_clean_v: Vec<f32> = (0..hk * d).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        let v_clean_v: Vec<f32> = (0..hk * d).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        let mut k_bad_v = k_clean_v.clone();
+        let mut v_bad_v = v_clean_v.clone();
+        k_bad_v[d + 7] = f32::NAN;
+        v_bad_v[d + 11] = f32::NAN;
+        let yk_clean = Array::from_slice(&k_clean_v, &[b, t, hk * d], Device::Gpu).unwrap().try_astype(dt).unwrap().try_contiguous().unwrap();
+        let yv_clean = Array::from_slice(&v_clean_v, &[b, t, hk * d], Device::Gpu).unwrap().try_astype(dt).unwrap().try_contiguous().unwrap();
+        let yk_bad = Array::from_slice(&k_bad_v, &[b, t, hk * d], Device::Gpu).unwrap().try_astype(dt).unwrap().try_contiguous().unwrap();
+        let yv_bad = Array::from_slice(&v_bad_v, &[b, t, hk * d], Device::Gpu).unwrap().try_astype(dt).unwrap().try_contiguous().unwrap();
+
+        let (qc, kc, vc) = yq
+            .try_fast_qkv_rms_norm_rope(Some(&yk_clean), Some(&yv_clean), &qw, Some(&kw), &cos, &sin, d, (1e-6, 1e-6, 1e-6), false, true)
+            .unwrap();
+        let (qb, kb, vb) = yq
+            .try_fast_qkv_rms_norm_rope(Some(&yk_bad), Some(&yv_bad), &qw, Some(&kw), &cos, &sin, d, (1e-6, 1e-6, 1e-6), false, true)
+            .unwrap();
+        assert_eq!(qb.to_bits().unwrap(), qc.to_bits().unwrap(), "dt={dt:?} Q immune to K/V NaN");
+        let kc_b = kc.unwrap().to_bits().unwrap();
+        let kb_b = kb.unwrap().to_bits().unwrap();
+        assert_eq!(&kb_b[0..d], &kc_b[0..d], "dt={dt:?} K head 0 immune to K head 1 NaN");
+        assert!(kb_b[d..2 * d].iter().all(|&w| w == qnan), "dt={dt:?} K head 1 must be canonical qNaN");
+        let vc_b = vc.unwrap().to_bits().unwrap();
+        let vb_b = vb.unwrap().to_bits().unwrap();
+        assert_eq!(&vb_b[0..d], &vc_b[0..d], "dt={dt:?} V head 0 immune to V head 1 NaN");
+        assert!(vb_b[d..2 * d].iter().all(|&w| w == qnan), "dt={dt:?} unit-V head 1 must be canonical qNaN");
+
+        // 2b. ±Inf row (rot elem 0 = +Inf, unrot elem rd+2 = -Inf) + signed -0.0 row vs T2 exact bits
+        let mut q_spec = vec![0.0f32; hq * d];
+        for (i, slot) in q_spec.iter_mut().enumerate().take(d) {
+            *slot = if i % 2 == 0 { -0.0f32 } else { 0.0f32 }; // head 0: signed zeros
+        }
+        for i in 0..d {
+            q_spec[d + i] = rng.uniform(-1.0, 1.0);
+        }
+        q_spec[d] = f32::INFINITY;          // rotated pair (0, half_r) -> both become qNaN
+        q_spec[d + rd + 2] = f32::NEG_INFINITY; // unrotated -> qNaN; finite siblings -> ±0.0
+        let yq_spec = Array::from_slice(&q_spec, &[b, t, hq * d], Device::Gpu).unwrap().try_astype(dt).unwrap().try_contiguous().unwrap();
+        let (qs_g, _, _) = yq_spec
+            .try_fast_qkv_rms_norm_rope(None, None, &qw, None, &cos, &sin, d, (1e-6, 0.0, 0.0), false, false)
+            .unwrap();
+        let (qs_ref, _, _) = unfused_ref_qkv(&yq_spec, None, None, &qw, None, &cos, &sin, d, (1e-6, 0.0, 0.0), false, false);
+        assert_eq!(
+            qs_g.to_bits().unwrap(),
+            qs_ref.to_bits().unwrap(),
+            "dt={dt:?} signed-zero and ±Inf head bits must match T2 exact 0-ULP"
+        );
+    }
+
+    // 3. Raw-V (`!v_unit_norm`) exact bit-copy of signed zeros, subnormals, ±Inf, and noncanonical NaNs
+    //    across both contiguous and strided (stacked QKV slice) inputs for F32, F16, BF16.
+    let raw_f32: [u32; 8] = [
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x0000_0001, // +min subnormal
+        0x8000_0001, // -min subnormal
+        0x7f80_0000, // +Inf
+        0xff80_0000, // -Inf
+        0x7fc0_1234, // noncanonical +qNaN payload
+        0xffc0_abcd, // noncanonical -qNaN payload
+    ];
+    let raw_f16: [u16; 8] = [0x0000, 0x8000, 0x0001, 0x8001, 0x7c00, 0xfc00, 0x7e25, 0xfe5a];
+    let raw_bf16: [u16; 8] = [0x0000, 0x8000, 0x0001, 0x8001, 0x7f80, 0xff80, 0x7fc9, 0xffd3];
+    for dt in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        let (b, t, hq, hk, d, rd) = (1usize, 3usize, 2usize, 2usize, 64usize, 32usize);
+        let qw = make_weights(&mut rng, d, dt, Device::Gpu);
+        let kw = make_weights(&mut rng, d, dt, Device::Gpu);
+        let (cos, sin) = rustymetal::rope_tables(1, t, rd, 10000.0, 1.0, Device::Gpu).unwrap();
+        let yq = make_rand(&mut rng, &[b, t, hq * d], dt, Device::Gpu);
+        let yk = make_rand(&mut rng, &[b, t, hk * d], dt, Device::Gpu);
+        let n_v = b * t * hk * d;
+        let yv_contig = match dt {
+            Dtype::F32 => {
+                let vals: Vec<f32> = (0..n_v).map(|i| f32::from_bits(raw_f32[i % raw_f32.len()])).collect();
+                Array::from_slice(&vals, &[b, t, hk * d], Device::Gpu).unwrap()
+            }
+            Dtype::F16 => {
+                let bits: Vec<u16> = (0..n_v).map(|i| raw_f16[i % raw_f16.len()]).collect();
+                Array::from_bits16(&bits, &[b, t, hk * d], Dtype::F16, Device::Gpu).unwrap()
+            }
+            Dtype::BF16 => {
+                let bits: Vec<u16> = (0..n_v).map(|i| raw_bf16[i % raw_bf16.len()]).collect();
+                Array::from_bits16(&bits, &[b, t, hk * d], Dtype::BF16, Device::Gpu).unwrap()
+            }
+            _ => unreachable!(),
+        };
+        // Also build a stacked QKV tensor and slice out a strided V view (`!is_row_major()`)
+        let stacked = Array::try_concatenate(&[&yq, &yk, &yv_contig], 2).unwrap();
+        let yv_strided = stacked.try_slice(-1, (hq + hk) * d, (hq + 2 * hk) * d).unwrap();
+        assert!(!yv_strided.is_row_major(), "stacked V view at T=3 must be strided");
+
+        let want_bits = yv_contig
+            .try_reshape(&[b, t, hk, d])
+            .unwrap()
+            .try_transpose(&[0, 2, 1, 3])
+            .unwrap()
+            .to_bits()
+            .unwrap();
+        for (tag, yv_in) in [("contig", &yv_contig), ("strided", &yv_strided)] {
+            let (_, _, v_out) = yq
+                .try_fast_qkv_rms_norm_rope(Some(&yk), Some(yv_in), &qw, Some(&kw), &cos, &sin, d, (1e-6, 1e-6, 0.0), false, false)
+                .unwrap();
+            assert_eq!(
+                v_out.unwrap().to_bits().unwrap(),
+                want_bits,
+                "raw-V ({tag}) dt={dt:?} must preserve exact bit payloads (zeros/subnormals/Inf/NaN)"
+            );
+        }
+    }
+}
