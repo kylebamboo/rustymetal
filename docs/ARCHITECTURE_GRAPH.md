@@ -57,14 +57,14 @@ flowchart TD
 | ---: | :--- | :--- | ---: | :--- |
 | 1 | `serve` -> `lora` | `M7` -> `M5` | 743 | `crates/rustymetal/src/serve/engine/tick.rs:416` |
 | 2 | `lora` -> `nn` | `M5` -> `M3` | 539 | `crates/rustymetal/src/lora/active.rs:16` |
-| 3 | `nn` -> `linear` | `M3` -> `M1` | 228 | `crates/rustymetal/src/nn.rs:87` |
-| 4 | `nn` -> `moe` | `M3` -> `M1` | 228 | `crates/rustymetal/src/nn.rs:67` |
+| 3 | `nn` -> `linear` | `M3` -> `M1` | 228 | `crates/rustymetal/src/nn.rs:89` |
+| 4 | `nn` -> `moe` | `M3` -> `M1` | 228 | `crates/rustymetal/src/nn.rs:69` |
 | 5 | `lora` -> `mtp` | `M5` -> `M3` | 203 | `crates/rustymetal/src/lora/saved.rs:243` |
 | 6 | `serve` -> `qwen4` | `M7` -> `M4` | 171 | `crates/rustymetal/src/serve/batch_step/mtp_heads.rs:11` |
 | 7 | `wsp` -> `qwen4` | `M6` -> `M4` | 171 | `crates/rustymetal/src/wsp/path1.rs:12` |
 | 8 | `kvcache` -> `alloc` | `M2` -> `M0` | 161 | `crates/rustymetal/src/kvcache.rs:536` |
 | 9 | `kvcache` -> `layout` | `M2` -> `M0` | 161 | `crates/rustymetal/src/kvcache/encode.rs:15` |
-| 10 | `nn` -> `array` | `M3` -> `M1` | 152 | `crates/rustymetal/src/nn.rs:201` |
+| 10 | `nn` -> `array` | `M3` -> `M1` | 152 | `crates/rustymetal/src/nn.rs:203` |
 | 11 | `nn` -> `eval` | `M3` -> `M1` | 152 | `crates/rustymetal/src/nn/arch_dispatch.rs:353` |
 | 12 | `nn` -> `flash` | `M3` -> `M1` | 152 | `crates/rustymetal/src/nn/batch_decode.rs:29` |
 | 13 | `nn` -> `gguf_quant` | `M3` -> `M1` | 152 | `crates/rustymetal/src/nn/layers.rs:2` |
@@ -209,7 +209,7 @@ flowchart TD
 | `peer` | `nemotron_h` -> `lfm2` | `crates/rustymetal/src/nemotron_h.rs:16` |
 | `peer` | `prune` -> `hf_to_gguf` | `crates/rustymetal/src/prune/reap_slice.rs:28` |
 | `peer` | `t5` -> `bert` | `crates/rustymetal/src/t5.rs:8` |
-| `peer` | `t5` -> `gemma4` | `crates/rustymetal/src/t5.rs:504` |
+| `peer` | `t5` -> `gemma4` | `crates/rustymetal/src/t5.rs:537` |
 | `peer` | `wsp` -> `finetune` | `crates/rustymetal/src/wsp/detach.rs:24` |
 | `peer` | `wsp` -> `steer` | `crates/rustymetal/src/wsp/cov_build.rs:16` |
 | `kernels_bypass` | `glm5` | `crates/rustymetal/src/glm5/mhc_t1.rs:12` |

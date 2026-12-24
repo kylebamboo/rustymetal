@@ -14,6 +14,7 @@ pub mod discover_format;
 mod discover_pass;
 mod discover_svd;
 pub mod edit_bundle;
+pub mod encoder;
 pub mod gguf_export;
 pub mod guards;
 pub mod identity;
@@ -52,6 +53,10 @@ pub use edit_bundle::{
     format_patch_report_json, parse_edit_bundle_safetensors,
     patch_safetensors_dir_from_edit_bundle, save_edit_bundle_safetensors,
     save_edit_bundle_safetensors_with_dtype,
+};
+pub use encoder::{
+    EncoderEditSession, EncoderLayerProbe, check_encoder_wsp_supported,
+    detach_mapped_float_encoder_targets, probe_encoder_layer_exact, save_patched_encoder_gguf_cow,
 };
 pub use identity::{W0Identity, WSP_EXPORT_METADATA_KEY};
 pub use discover::{

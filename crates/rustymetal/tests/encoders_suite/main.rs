@@ -19,3 +19,4 @@ mod cross_encoder_rerank;
 mod encode_pair;
 mod encoder_tokenizers;
 mod encoders;
+mod wsp_encoders;

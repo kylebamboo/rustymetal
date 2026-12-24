@@ -9,6 +9,7 @@
 pub(crate) mod activations;
 mod arch_dispatch;
 mod batch_decode;
+pub(crate) mod encoder_wsp;
 mod generate;
 mod layers;
 mod mixtral_phi;
@@ -20,6 +21,7 @@ mod weights;
 use crate::json::Json;
 use crate::{Error, Result};
 pub use crate::kvcache::{KvCache, KvCacheConfig};
+pub use encoder_wsp::{EncoderWspArch, EncoderWspModel, EncoderWspTargetKind};
 pub use layers::{
     Attention, Block, Embedding, FeedForward, Linear, Mixer, Mlp, Projections, RmsNorm,
 };

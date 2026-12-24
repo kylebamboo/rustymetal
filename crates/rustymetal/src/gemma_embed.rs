@@ -9,7 +9,9 @@ use crate::bert::{
 };
 use crate::gguf::{Gguf, SUPPORTED_QUANT, Value};
 use crate::json::{self, Json};
-use crate::nn::{Embedding, Linear, Projections, Quantization, Weights};
+pub(crate) use crate::nn::{EncoderWspArch, EncoderWspModel, EncoderWspTargetKind, Linear};
+use crate::nn::encoder_wsp::{push_linear_arrays, push_proj_arrays};
+use crate::nn::{Embedding, Projections, Quantization, Weights};
 use crate::{Array, AttnMask, BinaryOp, Device, Dtype, Error, ExecMode, GgufFormat, GgufWeight, MatmulImpl, Result};
 use std::collections::HashMap;
 use std::path::Path;
@@ -60,6 +62,7 @@ pub struct GemmaEncoderModel {
     pub layers: Vec<GemmaEncoderLayer>,
     pub output_norm: Array,
     pub dense_head: Vec<Linear>,
+    pub encoder_prefix: String,
     pub device: Device,
     pub matmul_impl: MatmulImpl,
     pub exec_mode: ExecMode,
@@ -327,6 +330,7 @@ impl GemmaEncoderModel {
             layers,
             output_norm,
             dense_head,
+            encoder_prefix: p.to_string(),
             device,
             matmul_impl: MatmulImpl::Exact,
             exec_mode: ExecMode::Exact,
@@ -489,6 +493,164 @@ impl GemmaEncoderModel {
         }
 
         x.try_rms_norm(&self.output_norm, c.rms_norm_eps)
+    }
+
+    /// Run layers `0..=target_layer` strictly under `ExecMode::Exact` (`MatmulImpl::Exact`),
+    /// returning `(attn_o_in, ffn_down_in, residual_after_attn, residual_after_ffn)` at
+    /// `target_layer` with `0-ULP` GPU == CPU parity.
+    pub(crate) fn probe_layer_exact(
+        &self,
+        tokens: &[u32],
+        target_layer: usize,
+    ) -> Result<(Array, Array, Array, Array)> {
+        if tokens.is_empty() {
+            return Err(Error::InvalidArgument(
+                "GemmaEncoderModel::probe_layer_exact needs at least one token".into(),
+            ));
+        }
+        if target_layer >= self.layers.len() {
+            return Err(Error::InvalidArgument(format!(
+                "layer {target_layer} out of range for model with {} layers",
+                self.layers.len()
+            )));
+        }
+        let c = &self.config;
+        let t = tokens.len();
+        let dev = self.device;
+        let mm = MatmulImpl::Exact;
+
+        let mut x = self.word_embeddings.forward(tokens, dev)?.try_reshape(&[1, t, c.hidden_size])?;
+        let emb_scale = Array::scalar((c.hidden_size as f32).sqrt(), dev)?.try_astype(x.dtype())?;
+        x = x.try_binary(&emb_scale, BinaryOp::Mul)?;
+
+        let rope_global = crate::rope::scaled_tables(
+            0, t, c.head_dim, c.rope_theta_global, &crate::rope::Scaling::None, t as u64, dev,
+        )?;
+        let rope_swa = crate::rope::scaled_tables(
+            0, t, c.head_dim, c.rope_theta_swa, &crate::rope::Scaling::None, t as u64, dev,
+        )?;
+        let attn_scale = 1.0 / c.query_pre_attn_scalar.sqrt();
+        let swa_half = u32::try_from(c.sliding_window / 2)
+            .map_err(|_| Error::InvalidArgument(format!("sliding_window {} too large", c.sliding_window)))?;
+
+        for (i, layer) in self.layers.iter().enumerate().take(target_layer + 1) {
+            let h = x.try_rms_norm(&layer.attn_norm, c.rms_norm_eps)?;
+            let qkv = layer.qkv.forward_with(&h, mm)?;
+            let [yq, yk, yv] = qkv.as_slice() else {
+                return Err(Error::Internal("GemmaEncoderLayer qkv must yield 3 projections".into()));
+            };
+            let q = yq
+                .try_reshape(&[1, t, c.num_heads, c.head_dim])?
+                .try_rms_norm(&layer.q_norm, c.rms_norm_eps)?
+                .try_transpose(&[0, 2, 1, 3])?;
+            let k = yk
+                .try_reshape(&[1, t, c.num_kv_heads, c.head_dim])?
+                .try_rms_norm(&layer.k_norm, c.rms_norm_eps)?
+                .try_transpose(&[0, 2, 1, 3])?;
+            let v = yv
+                .try_reshape(&[1, t, c.num_kv_heads, c.head_dim])?
+                .try_transpose(&[0, 2, 1, 3])?;
+            let (cos, sin) = if layer.is_global { &rope_global } else { &rope_swa };
+            let q = q.try_rope(cos, sin, false)?;
+            let k = k.try_rope(cos, sin, false)?;
+            let mask = if layer.is_global || c.sliding_window == 0 {
+                AttnMask::None
+            } else {
+                AttnMask::BidirectionalWindow { half_window: swa_half }
+            };
+            let attn_out = bidirectional_attention_with(&q, &k, &v, attn_scale, mask, None, None, ExecMode::Exact)?;
+            let merged = attn_out
+                .try_transpose(&[0, 2, 1, 3])?
+                .try_reshape(&[1, t, c.num_heads * c.head_dim])?;
+            let o = layer.o.forward_with(&merged, mm)?;
+            let o_norm = o.try_rms_norm(&layer.post_attention_norm, c.rms_norm_eps)?;
+            let u = x.try_binary(&o_norm, BinaryOp::Add)?;
+
+            let fh = u.try_rms_norm(&layer.ffn_norm, c.rms_norm_eps)?;
+            let gate = layer.gate.forward_with(&fh, mm)?;
+            let up = layer.up.forward_with(&fh, mm)?;
+            let act = crate::gemma4::geglu(&gate, &up)?;
+            let down = layer.down.forward_with(&act, mm)?;
+            let down_norm = down.try_rms_norm(&layer.post_ffw_norm, c.rms_norm_eps)?;
+            let next_x = u.try_binary(&down_norm, BinaryOp::Add)?;
+
+            if i == target_layer {
+                let attn_in = merged.try_reshape(&[t, c.num_heads * c.head_dim])?;
+                let ffn_in = act.try_reshape(&[t, c.intermediate_size])?;
+                let res_attn = u.try_reshape(&[t, c.hidden_size])?;
+                let res_ffn = next_x.try_reshape(&[t, c.hidden_size])?;
+                crate::eval(&[&attn_in, &ffn_in, &res_attn, &res_ffn])?;
+                return Ok((attn_in, ffn_in, res_attn, res_ffn));
+            }
+            x = next_x;
+        }
+        Err(Error::Internal("GemmaEncoderModel::probe_layer_exact reached unreachable end".into()))
+    }
+}
+
+impl EncoderWspModel for GemmaEncoderModel {
+    fn wsp_arch(&self) -> EncoderWspArch { EncoderWspArch::Gemma }
+    fn wsp_arch_name(&self) -> &'static str { "gemma-embedding" }
+    fn wsp_num_layers(&self) -> usize { self.layers.len() }
+    fn wsp_hidden_size(&self) -> usize { self.config.hidden_size }
+    fn wsp_num_heads(&self) -> usize { self.config.num_heads }
+    fn wsp_head_dim(&self) -> usize { self.config.head_dim }
+
+    fn wsp_target_linear(&self, layer: usize, kind: EncoderWspTargetKind) -> Result<(&Linear, Option<Dtype>)> {
+        let l = self.layers.get(layer).ok_or_else(|| {
+            Error::InvalidArgument(format!("layer {layer} out of range for model with {} layers", self.layers.len()))
+        })?;
+        match kind {
+            EncoderWspTargetKind::AttnOut => Ok((&l.o, None)),
+            EncoderWspTargetKind::DenseMlp => Ok((&l.down, None)),
+        }
+    }
+
+    fn wsp_target_weight_mut(&mut self, layer: usize, kind: EncoderWspTargetKind) -> Option<&mut Array> {
+        let l = self.layers.get_mut(layer)?;
+        let lin = match kind {
+            EncoderWspTargetKind::AttnOut => &mut l.o,
+            EncoderWspTargetKind::DenseMlp => &mut l.down,
+        };
+        match lin {
+            Linear::Dense { w, .. } => Some(w),
+            _ => None,
+        }
+    }
+
+    fn wsp_post_norm(&self, layer: usize, kind: EncoderWspTargetKind) -> Result<Option<&Array>> {
+        let l = self.layers.get(layer).ok_or_else(|| {
+            Error::InvalidArgument(format!("layer {layer} out of range for model with {} layers", self.layers.len()))
+        })?;
+        Ok(Some(match kind {
+            EncoderWspTargetKind::AttnOut => &l.post_attention_norm,
+            EncoderWspTargetKind::DenseMlp => &l.post_ffw_norm,
+        }))
+    }
+
+    fn wsp_collect_arrays(&self, out: &mut Vec<Array>) {
+        push_linear_arrays(&self.word_embeddings.0, out);
+        for l in &self.layers {
+            out.push(l.attn_norm.clone());
+            push_proj_arrays(&l.qkv, out);
+            out.push(l.q_norm.clone());
+            out.push(l.k_norm.clone());
+            push_linear_arrays(&l.o, out);
+            out.push(l.post_attention_norm.clone());
+            out.push(l.ffn_norm.clone());
+            push_linear_arrays(&l.gate, out);
+            push_linear_arrays(&l.up, out);
+            push_linear_arrays(&l.down, out);
+            out.push(l.post_ffw_norm.clone());
+        }
+        out.push(self.output_norm.clone());
+        for lin in &self.dense_head {
+            push_linear_arrays(lin, out);
+        }
+    }
+
+    fn wsp_probe_layer_exact(&self, tokens: &[u32], layer: usize) -> Result<(Array, Array, Array, Array)> {
+        self.probe_layer_exact(tokens, layer)
     }
 }
 
