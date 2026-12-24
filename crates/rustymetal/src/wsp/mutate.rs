@@ -107,11 +107,6 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
         )));
     }
     let _supported = (&model.inkling2,);
-    if model.gemma4.as_ref().is_some_and(|g| g.config.has_ple_or_kv_sharing()) {
-        return Err(Error::Unsupported(
-            "Gemma 4 PLE / shared-KV models are not yet supported by wsp (deferred to Slice 2)".into(),
-        ));
-    }
     if model
         .layers
         .iter()
@@ -121,7 +116,8 @@ pub fn check_wsp_supported(model: &LlamaModel) -> Result<()> {
             "WSP weight editing is not supported on SparseMoe models with sigmoid_pre_input".into(),
         ));
     }
-    if !has_any_float_wsp_target(model) && !has_any_offloaded_moe(model) {
+    let has_g4_ple = model.gemma4.as_ref().is_some_and(|g| g.ple.is_some());
+    if !has_any_float_wsp_target(model) && !has_any_offloaded_moe(model) && !has_g4_ple {
         return Err(Error::Unsupported(
             "WSP requires at least one float F32/F16/BF16 target tensor; all-quantized GGUF models are not supported".into(),
         ));
@@ -169,6 +165,9 @@ pub(crate) fn check_exclusivity(model: &LlamaModel, w: &Array) -> Result<Arc<Sto
         stack.push(ink.unit_hd.clone());
     }
     if let Some(g4) = &model.gemma4 {
+        if let Some(ple) = &g4.ple {
+            stack.extend(ple.projection_norm.zc_raw.iter().cloned());
+        }
         for gl in &g4.layers {
             for zc in gl
                 .post_attn_norm
@@ -177,6 +176,9 @@ pub(crate) fn check_exclusivity(model: &LlamaModel, w: &Array) -> Result<Arc<Sto
                 .chain(&gl.post_ffn_norm.zc_raw)
             {
                 stack.push(zc.clone());
+            }
+            if let Some(lple) = &gl.ple {
+                stack.extend(lple.post_norm.zc_raw.iter().cloned());
             }
             if let Some(moe) = &gl.moe {
                 for zc in moe

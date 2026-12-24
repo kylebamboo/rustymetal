@@ -431,7 +431,7 @@ pub(crate) fn serialize_session_state_json(
         .iter()
         .zip(&session.applied_ops)
         .map(|(a, op)| {
-            serialize_replay_op(a, op, &session.decoder_prefix, session.moe_layout, is_inkling2)
+            serialize_replay_op(a, op, &session.decoder_prefix, session.moe_layout, is_inkling2, session.shared_expert_plural)
         })
         .collect();
 

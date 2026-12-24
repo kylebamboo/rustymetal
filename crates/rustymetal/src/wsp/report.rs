@@ -67,6 +67,22 @@ impl TargetKey {
             TargetKey::PleTable(id) => format!("blk.{id}.per_layer_token_embd.weight"),
         }
     }
+
+    /// Like [`TargetKey::hf_tensor_name_for`], emitting plural
+    /// `{prefix}layers.{l}.mlp.shared_experts.down_proj.weight` when `shared_plural == true`.
+    pub(crate) fn hf_tensor_name_with_shared(
+        self,
+        prefix: &str,
+        layout: MoeTensorLayout,
+        is_inkling2: bool,
+        shared_plural: bool,
+    ) -> String {
+        if shared_plural && matches!(self, TargetKey::SharedExpert(_)) {
+            format!("{prefix}layers.{}.mlp.shared_experts.down_proj.weight", self.layer())
+        } else {
+            self.hf_tensor_name_for(prefix, layout, is_inkling2)
+        }
+    }
 }
 
 fn json_f64(v: f64) -> Json {
@@ -83,6 +99,7 @@ pub(crate) fn serialize_replay_op(
     prefix: &str,
     layout: MoeTensorLayout,
     is_inkling2: bool,
+    shared_plural: bool,
 ) -> Json {
     let key = applied.target;
     let mut fields = vec![
@@ -91,7 +108,7 @@ pub(crate) fn serialize_replay_op(
         ("target_kind".into(), Json::String(key.kind_name().into())),
         (
             "safetensors_tensor_name".into(),
-            Json::String(key.hf_tensor_name_for(prefix, layout, is_inkling2)),
+            Json::String(key.hf_tensor_name_with_shared(prefix, layout, is_inkling2, shared_plural)),
         ),
         ("gguf_tensor_name".into(), Json::String(key.gguf_tensor_name())),
         (
@@ -207,7 +224,16 @@ pub(crate) fn edits_json(session: &WeightEditSession) -> String {
         .applied
         .iter()
         .zip(&session.applied_ops)
-        .map(|(a, op)| serialize_replay_op(a, op, &session.decoder_prefix, session.moe_layout, is_inkling2))
+        .map(|(a, op)| {
+            serialize_replay_op(
+                a,
+                op,
+                &session.decoder_prefix,
+                session.moe_layout,
+                is_inkling2,
+                session.shared_expert_plural,
+            )
+        })
         .collect();
 
     let per_layer_json = Json::Object(
@@ -564,7 +590,7 @@ pub(crate) fn parse_ops_array(
                 "attn_out" => Ok(ColumnTarget::AttnOut),
                 "linear_attn_out" => Ok(ColumnTarget::LinearAttnOut),
                 "dense_mlp" => Ok(ColumnTarget::DenseMlp),
-                "shared_expert" => Ok(ColumnTarget::SharedExpert),
+                "shared_expert" | "shared_experts" => Ok(ColumnTarget::SharedExpert),
                 other => Err(Error::InvalidArgument(format!(
                     "{label} ops[{i}]: target {} not found in model",
                     item_target_label(item, other)

@@ -175,6 +175,7 @@ pub fn moe_down_bits(m: &LlamaModel, layer: usize) -> Vec<u32> {
 }
 
 mod abliterate;
+mod arch_hygiene_gemma4_ple;
 mod chain_rule;
 mod edit_cli;
 mod edits_replay;

@@ -340,7 +340,10 @@ impl LayerPlan {
 }
 
 fn plan_cov_layers(model: &LlamaModel, mode: CovTargetMode, layers: Option<&[usize]>) -> Result<Vec<LayerPlan>> {
-    let n = model.layers.len();
+    let n = model
+        .inkling2
+        .as_ref()
+        .map_or(model.layers.len(), |ink| ink.layers.len());
     let layer_list: Vec<usize> = match layers {
         Some(ls) => {
             if ls.is_empty() {
@@ -363,6 +366,29 @@ fn plan_cov_layers(model: &LlamaModel, mode: CovTargetMode, layers: Option<&[usi
 
     let mut plans = Vec::with_capacity(layer_list.len());
     for l in layer_list {
+        if let Some(ink) = &model.inkling2 {
+            if mode == CovTargetMode::Dense {
+                return Err(Error::InvalidArgument(format!(
+                    "wsp build-cov: --target dense refused on Inkling 2 MoE layer {l}"
+                )));
+            }
+            let Experts::Dense { w } = &ink.layers[l].moe.down else {
+                return Err(Error::Unsupported(format!(
+                    "wsp build-cov: layer {l} Inkling 2 MoE down requires float Experts::Dense"
+                )));
+            };
+            let &[num_e, _, d_ff_exp] = w.shape() else {
+                return Err(Error::Internal("expected 3-D expert weight".into()));
+            };
+            plans.push(LayerPlan::Moe {
+                layer: l,
+                num_experts: num_e,
+                d_ff_exp,
+                target_kind: "moe_down",
+                sigmoid_pre_input: false,
+            });
+            continue;
+        }
         if let Some(g4) = &model.gemma4 {
             let gl = &g4.layers[l];
             let has_moe = gl.moe.as_ref().is_some_and(|m| matches!(m.down_exps, Experts::Dense { .. }));
@@ -569,6 +595,45 @@ pub fn build_cov_cache(
         }
 
         for batch in eff_tokens.chunks(step_len) {
+            if model.inkling2.is_some() {
+                let slot_taps = crate::inkling2::wsp_probe::probe_inkling2_moe_cov_taps(
+                    model,
+                    batch,
+                    &chunk_layers,
+                )?;
+                for tap in slot_taps {
+                    let Some(pos) = chunk_layers.iter().position(|&l| l == tap.phys_layer) else {
+                        continue;
+                    };
+                    let (
+                        LayerPlan::Moe { layer, d_ff_exp, sigmoid_pre_input, .. },
+                        ChunkAcc::Moe(grams),
+                    ) = (&chunk[pos], &mut accs[pos])
+                    else {
+                        return Err(Error::Internal(
+                            "wsp build-cov: tap kind mismatch against layer plan".into(),
+                        ));
+                    };
+                    let &[b_tok, top_k] = tap.w_eff.shape() else {
+                        return Err(Error::Internal("expected 2-D MoE router weights".into()));
+                    };
+                    let idx_u32 = tap.idx.to_bits()?;
+                    let w_f32 = tap.w_eff.try_astype(Dtype::F32)?.to_vec()?;
+                    let act_f32 = tap.act.try_astype(Dtype::F32)?.to_vec()?;
+                    accumulate_moe_gram_t0(
+                        grams,
+                        &idx_u32,
+                        &w_f32,
+                        &act_f32,
+                        b_tok,
+                        top_k,
+                        *d_ff_exp,
+                        *sigmoid_pre_input,
+                        *layer,
+                    )?;
+                }
+                continue;
+            }
             let taps = model.mlp_activations_at(batch, &chunk_layers, None, eff_chunk)?;
             for ((plan, acc), tap) in chunk.iter().zip(accs.iter_mut()).zip(taps.iter()) {
                 match (plan, acc, &tap.kind) {
