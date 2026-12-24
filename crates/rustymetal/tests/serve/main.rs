@@ -5,6 +5,8 @@
 pub(crate) mod agentic;
 #[path = "../support/scripted.rs"]
 pub(crate) mod scripted;
+#[path = "../support/tmp_path.rs"]
+mod tmp_path;
 
 mod batch_decode;
 mod core;
@@ -17,5 +19,6 @@ mod muse15;
 mod nemotron_think;
 mod ollama;
 mod qwen4_mtp;
+mod request_boundaries;
 mod responses;
 mod shutdown;
