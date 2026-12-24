@@ -514,6 +514,11 @@ pub(crate) fn load_parsed_session_state(
     {
         return Err(Error::Unsupported(super::ops::GEMMA4_PLE_DIRECTIONAL_ERR.into()));
     }
+    if super::ops::has_glm5_mhc(model)
+        && (!parsed.protected_ffn_basis.is_empty() || !parsed.committed_basis.is_empty())
+    {
+        return Err(Error::Unsupported(super::ops::GLM5_MHC_DIRECTIONAL_ERR.into()));
+    }
     for entry in &parsed.ops {
         super::ops::check_safe_edit_op(&entry.op, allow_routed_experts)?;
     }
